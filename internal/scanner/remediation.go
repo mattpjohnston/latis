@@ -19,7 +19,8 @@ var (
 	reGoModModuleLine = regexp.MustCompile(`(?m)^\s*module\s+\S+`)
 	reGoModGoVersion  = regexp.MustCompile(`(?m)^\s*go\s+\d+\.\d+`)
 	reDockerFromLine  = regexp.MustCompile(`(?im)^\s*FROM\s+\S+`)
-	reBlockComment    = regexp.MustCompile(`(?s)/\*.*?\*/`)
+	reNodeTLSContext  = regexp.MustCompile(`\b(?:https|tls|createServer|createSecureContext|connect|minVersion|ciphers|secureOptions|secureContext|TLSSocket)\b`)
+	reRustTLSContext  = regexp.MustCompile(`\brustls\b`)
 )
 
 // VerifyFileRemediation checks that headBytes preserves valid structure and satisfies
@@ -105,7 +106,7 @@ func VerifyFileRemediation(
 		overrideRemoval := isOverrideRemovalExt(ext) &&
 			basePosture.TLS.HasClassicalOnlyKEX &&
 			!headPosture.TLS.HasClassicalOnlyKEX &&
-			hasNonCommentCode(headBytes)
+			hasOverrideRemovalContext(ext, headBytes)
 		if !overrideRemoval {
 			return fmt.Sprintf("%s stripped all previously inventoried cryptographic configuration", rel)
 		}
@@ -130,12 +131,18 @@ func verifyTLSKEXRemediation(
 	}
 
 	switch ext {
-	case ".js", ".ts", ".mjs", ".cjs", ".rs":
-		// Removing a legacy ecdhCurve or rustls ring override lets the runtime's ML-KEM default take effect.
-		if hasNonCommentCode(headBytes) {
+	case ".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx":
+		// Removing a legacy ecdhCurve override lets OpenSSL 3.5's ML-KEM default take effect,
+		// provided the file still retains its TLS/HTTPS server or client context.
+		if hasOverrideRemovalContext(ext, headBytes) {
 			return ""
 		}
-		return fmt.Sprintf("%s retains no executable code after removing TLS key-exchange override", rel)
+		return fmt.Sprintf("%s retains no TLS/HTTPS configuration context after removing ecdhCurve override", rel)
+	case ".rs":
+		if hasOverrideRemovalContext(ext, headBytes) {
+			return ""
+		}
+		return fmt.Sprintf("%s retains no rustls TLS context after removing ring provider override", rel)
 	case ".go":
 		hadExplicitCurves := hasAssetSuffix(baseAssets, ":go-kex")
 		hadNilCurveWarning := hasFindingKey(basePosture.Findings, policy.RuleTLSKEX, "CurvePreferences nil")
@@ -315,23 +322,24 @@ func hasFindingKey(findings []model.Finding, rule model.RuleID, needle string) b
 
 func isOverrideRemovalExt(ext string) bool {
 	switch ext {
-	case ".js", ".ts", ".mjs", ".cjs", ".rs":
+	case ".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx", ".rs":
 		return true
 	default:
 		return false
 	}
 }
 
-func hasNonCommentCode(data []byte) bool {
-	stripped := reBlockComment.ReplaceAllString(string(data), "")
-	for _, line := range strings.Split(stripped, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		return true
+func hasOverrideRemovalContext(ext string, data []byte) bool {
+	switch ext {
+	case ".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx":
+		_, codeOnly := cleanJSSource(string(data))
+		return reNodeTLSContext.MatchString(codeOnly)
+	case ".rs":
+		_, codeOnly := cleanRustSource(string(data))
+		return reRustTLSContext.MatchString(codeOnly)
+	default:
+		return false
 	}
-	return false
 }
 
 func isValidGoSource(rel string, data []byte) bool {

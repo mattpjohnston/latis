@@ -140,6 +140,23 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 
 	abortedWave := map[int]string{}
 	statusByID := map[string]StepStatus{}
+	protectedBaseBranches := map[string]bool{
+		opts.BaseBranch: true,
+	}
+	for _, step := range steps {
+		if step.BaseBranch != "" {
+			protectedBaseBranches[step.BaseBranch] = true
+		}
+	}
+	runBaseSHAs := map[string]string{}
+	for branch := range protectedBaseBranches {
+		if sha, revErr := gitRevParse(ctx, opts.RepoRoot, branch); revErr == nil && sha != "" {
+			runBaseSHAs[branch] = sha
+		}
+	}
+	verifiedBranches := map[string]bool{}
+	verifiedCommits := map[string]string{}
+	var abortRunReason string
 	maxAttempts := 1 + opts.MaxRetries
 
 	for _, step := range steps {
@@ -158,6 +175,14 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		if step.Scope == plan.ScopeLiveInfra || step.Branch == "" {
 			sRep.Status = StatusSkipped
 			sRep.SkipReason = "live-infra steps require operator rollout and latis probe verification"
+			statusByID[step.ID] = sRep.Status
+			report.Steps = append(report.Steps, sRep)
+			continue
+		}
+
+		if abortRunReason != "" {
+			sRep.Status = StatusSkipped
+			sRep.SkipReason = abortRunReason
 			statusByID[step.ID] = sRep.Status
 			report.Steps = append(report.Steps, sRep)
 			continue
@@ -187,17 +212,42 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			continue
 		}
 
-		executed := executeStep(ctx, opts, runner, step, scanRes, prompts, maxAttempts, primaryHead)
+		wantBaseSHA := verifiedCommits[step.BaseBranch]
+		if wantBaseSHA == "" {
+			wantBaseSHA = runBaseSHAs[step.BaseBranch]
+		}
+		if wantBaseSHA != "" {
+			curBaseSHA, revErr := gitRevParse(ctx, opts.RepoRoot, step.BaseBranch)
+			if revErr != nil || curBaseSHA != wantBaseSHA {
+				abortRunReason = fmt.Sprintf("run aborted: base branch %s drifted from expected %s (now %s)", step.BaseBranch, shortSHA(wantBaseSHA), shortSHA(curBaseSHA))
+				sRep.Status = StatusSkipped
+				sRep.SkipReason = abortRunReason
+				statusByID[step.ID] = sRep.Status
+				report.Steps = append(report.Steps, sRep)
+				continue
+			}
+		}
+
+		executed := executeStep(ctx, opts, runner, step, scanRes, prompts, maxAttempts, primaryHead, protectedBaseBranches)
 		statusByID[step.ID] = executed.Status
 		if executed.Status == StatusPlateau || executed.Status == StatusFailed {
 			abortedWave[step.Wave] = step.ID
 		}
+		if hasBranchIntegrityFailure(executed) {
+			abortRunReason = fmt.Sprintf("run aborted after git branch integrity violation in step %s", step.ID)
+		}
+		if executed.Status == StatusVerified && executed.Verified {
+			verifiedBranches[step.Branch] = true
+			verifiedCommits[step.Branch] = executed.CommitSHA
+		}
 
 		if opts.OpenPRs && executed.Status == StatusVerified && executed.Verified {
-			prURL, prErr := openPullRequest(ctx, opts.RepoRoot, step, executed)
+			prURL, prErr := openPullRequest(ctx, opts.RepoRoot, step, executed, verifiedBranches[step.BaseBranch])
 			if prErr != nil {
 				executed.Status = StatusFailed
 				executed.Verified = false
+				delete(verifiedBranches, step.Branch)
+				delete(verifiedCommits, step.Branch)
 				executed.Attempts = append(executed.Attempts, AttemptTrace{
 					Attempt: len(executed.Attempts) + 1,
 					Checks: []CheckResult{{
@@ -227,15 +277,27 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 }
 
 type repoRefSnapshot struct {
-	primaryHead      primaryHeadState
-	origBranch       string // local branch checked out in primary repo, "" if detached HEAD
-	origBranchSHA    string
-	baseBranch       string
-	baseIsLocalRef   bool
-	baseSHA          string
-	stepBranch       string
-	priorStepSHA     string
-	initialLocalRefs map[string]string
+	primaryHead           primaryHeadState
+	origBranch            string // local branch checked out in primary repo, "" if detached HEAD
+	origBranchSHA         string
+	baseBranch            string
+	baseIsLocalRef        bool
+	baseSHA               string
+	stepBranch            string
+	priorStepSHA          string
+	initialLocalRefs      map[string]string
+	protectedBaseBranches map[string]bool
+}
+
+func hasBranchIntegrityFailure(rep StepReport) bool {
+	for _, att := range rep.Attempts {
+		for _, chk := range att.Checks {
+			if chk.Name == "git-branch-integrity" && !chk.Passed {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func executeStep(
@@ -247,6 +309,7 @@ func executeStep(
 	prompts PromptLayers,
 	maxAttempts int,
 	primaryHead primaryHeadState,
+	protectedBaseBranches map[string]bool,
 ) StepReport {
 	sRep := StepReport{
 		ID:         step.ID,
@@ -296,15 +359,16 @@ func executeStep(
 	}
 
 	snap := repoRefSnapshot{
-		primaryHead:      primaryHead,
-		origBranch:       origBranch,
-		origBranchSHA:    initialLocalRefs[origBranch],
-		baseBranch:       step.BaseBranch,
-		baseIsLocalRef:   initialLocalRefs[step.BaseBranch] != "",
-		baseSHA:          baseSHA,
-		stepBranch:       step.Branch,
-		priorStepSHA:     initialLocalRefs[step.Branch],
-		initialLocalRefs: initialLocalRefs,
+		primaryHead:           primaryHead,
+		origBranch:            origBranch,
+		origBranchSHA:         initialLocalRefs[origBranch],
+		baseBranch:            step.BaseBranch,
+		baseIsLocalRef:        initialLocalRefs[step.BaseBranch] != "",
+		baseSHA:               baseSHA,
+		stepBranch:            step.Branch,
+		priorStepSHA:          initialLocalRefs[step.Branch],
+		initialLocalRefs:      initialLocalRefs,
+		protectedBaseBranches: protectedBaseBranches,
 	}
 
 	wtParent, err := os.MkdirTemp("", "latis-wt-*")
@@ -344,13 +408,14 @@ func executeStep(
 		stepScan = refreshed
 	}
 
-	cleanupFailedStep := func() {
+	cleanupFailedStep := func() string {
 		if h, hErr := gitRevParse(context.Background(), wtDir, "HEAD"); hErr == nil && h != "" {
 			lastWtHeadSHA = h
 		}
 		gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
-		restoreProtectedRefs(context.Background(), opts.RepoRoot, snap, lastWtHeadSHA)
+		restoreErr := restoreProtectedRefs(context.Background(), opts.RepoRoot, snap, lastWtHeadSHA)
 		gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, step.Branch, snap.priorStepSHA)
+		return restoreErr
 	}
 
 	var prevFP string
@@ -386,42 +451,27 @@ func executeStep(
 		}
 
 		// Verify strict branch binding, ref integrity, primary HEAD, and primary checkout cleanliness BEFORE committing.
+		// Any git-branch-integrity violation aborts the step immediately without granting retries.
 		if branchViolation := checkBranchBinding(ctx, opts.RepoRoot, wtDir, snap); branchViolation != "" {
 			wtHead, _ := gitRevParse(ctx, wtDir, "HEAD")
 			if wtHead != "" {
 				lastWtHeadSHA = wtHead
 			}
 			gitResetWorktreeToBranch(ctx, wtDir, step.Branch, preAttemptSHA)
-			restoreProtectedRefs(ctx, opts.RepoRoot, snap, wtHead)
+			if restoreErr := cleanupFailedStep(); restoreErr != "" {
+				branchViolation += "; restore warning: " + restoreErr
+			}
 
 			trace.Checks = []CheckResult{{
 				Name:   "git-branch-integrity",
 				Passed: false,
 				Error:  branchViolation,
 			}}
-			fp := ComputeFailureFingerprint(wtDir, trace.Checks, agentErr)
-			trace.FailureFingerprint = fp
+			trace.FailureFingerprint = ComputeFailureFingerprint(wtDir, trace.Checks, agentErr)
 			trace.FailureSummary = SummarizeFailure(trace.Checks, agentErr)
 			sRep.Attempts = append(sRep.Attempts, trace)
-			last := sRep.Attempts[len(sRep.Attempts)-1]
-			priorTrace = &last
-
-			if prevFP != "" && fp == prevFP {
-				sRep.Status = StatusPlateau
-				sRep.Plateaued = true
-				sRep.PlateauReason = fmt.Sprintf("repeated identical failure fingerprint %s across attempts %d and %d", fp, attempt-1, attempt)
-				cleanupFailedStep()
-				return sRep
-			}
-			prevFP = fp
-			if attempt == maxAttempts {
-				sRep.Status = StatusPlateau
-				sRep.Plateaued = true
-				sRep.PlateauReason = fmt.Sprintf("exhausted max retries (%d) after %d attempt(s); last failure fingerprint %s", opts.MaxRetries, attempt, fp)
-				cleanupFailedStep()
-				return sRep
-			}
-			continue
+			sRep.Status = StatusFailed
+			return sRep
 		}
 
 		// Commit working-tree edits on step.Branch so deterministic diffgate and scanner checks inspect HEAD.
@@ -446,6 +496,9 @@ func executeStep(
 
 		if trace.Passed {
 			if branchViolation := checkBranchBinding(ctx, opts.RepoRoot, wtDir, snap); branchViolation != "" {
+				if restoreErr := cleanupFailedStep(); restoreErr != "" {
+					branchViolation += "; restore warning: " + restoreErr
+				}
 				trace.Passed = false
 				trace.Checks = append(trace.Checks, CheckResult{
 					Name:   "git-branch-integrity",
@@ -456,7 +509,6 @@ func executeStep(
 				trace.FailureSummary = SummarizeFailure(trace.Checks, nil)
 				sRep.Attempts = append(sRep.Attempts, trace)
 				sRep.Status = StatusFailed
-				cleanupFailedStep()
 				return sRep
 			}
 
@@ -617,35 +669,52 @@ func checkBranchBinding(ctx context.Context, repoRoot, wtDir string, snap repoRe
 	return ""
 }
 
-// restoreProtectedRefs recreates deleted branches, restores agent-mutated branches without
-// clobbering concurrent user fast-forward commits, restores primary checkout HEAD first,
-// and only then deletes rogue branches (never deleting the branch primary HEAD points at).
-func restoreProtectedRefs(ctx context.Context, repoRoot string, snap repoRefSnapshot, wtHeadSHA string) {
+// restoreProtectedRefs recreates deleted branches, unconditionally restores any protected
+// plan base branch (preserving its foreign tip at refs/latis/preserved/<branch> so no commit
+// is lost), preserves concurrent user fast-forward commits on unrelated non-base branches,
+// restores primary checkout HEAD first, and only then deletes rogue branches (never deleting
+// the branch primary HEAD points at). Any restore refusal/error is returned so callers surface it.
+func restoreProtectedRefs(ctx context.Context, repoRoot string, snap repoRefSnapshot, wtHeadSHA string) string {
 	currentRefs, listErr := gitListLocalBranches(ctx, repoRoot)
 	if listErr != nil {
 		currentRefs = map[string]string{}
 	}
 
+	var errs []string
+	handled := map[string]bool{}
 	restoreOne := func(name, wantSHA string) {
-		if name == "" || name == snap.stepBranch || wantSHA == "" {
+		if name == "" || name == snap.stepBranch || wantSHA == "" || handled[name] {
 			return
 		}
+		handled[name] = true
 		gotSHA, exists := currentRefs[name]
 		if !exists {
-			_ = gitForceBranch(ctx, repoRoot, name, wantSHA)
+			if err := gitForceBranch(ctx, repoRoot, name, wantSHA); err != nil {
+				errs = append(errs, err.Error())
+			}
 			return
 		}
 		if gotSHA == wantSHA {
 			return
 		}
-		// Preserve concurrent user fast-forward commits on non-step branches when the new tip
-		// is not part of the step worktree's commit history.
+		// Plan base branches (e.g. main or stacked pqc/* bases) MUST always be restored so a
+		// failing or malicious step can never poison subsequent waves or pushes.
+		if snap.protectedBaseBranches[name] || name == snap.baseBranch {
+			if err := gitRestoreProtectedBranch(ctx, repoRoot, name, wantSHA, gotSHA); err != nil {
+				errs = append(errs, err.Error())
+			}
+			return
+		}
+		// Preserve concurrent user fast-forward commits on unrelated non-base branches when the
+		// new tip is not part of the step worktree's commit history.
 		isFastForward := gitIsAncestor(ctx, repoRoot, wantSHA, gotSHA)
 		fromStepWorktree := wtHeadSHA != "" && gitIsAncestor(ctx, repoRoot, gotSHA, wtHeadSHA)
 		if isFastForward && !fromStepWorktree {
 			return
 		}
-		_ = gitForceBranch(ctx, repoRoot, name, wantSHA)
+		if err := gitForceBranch(ctx, repoRoot, name, wantSHA); err != nil {
+			errs = append(errs, err.Error())
+		}
 	}
 
 	if snap.baseIsLocalRef {
@@ -654,12 +723,19 @@ func restoreProtectedRefs(ctx context.Context, repoRoot string, snap repoRefSnap
 	if snap.origBranch != "" {
 		restoreOne(snap.origBranch, snap.origBranchSHA)
 	}
-	for name, sha := range snap.initialLocalRefs {
-		restoreOne(name, sha)
+	var names []string
+	for name := range snap.initialLocalRefs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		restoreOne(name, snap.initialLocalRefs[name])
 	}
 
 	// Restore primary checkout HEAD BEFORE removing any rogue branch so primary HEAD never dangles.
-	_ = gitRestorePrimaryHead(ctx, repoRoot, snap.primaryHead)
+	if err := gitRestorePrimaryHead(ctx, repoRoot, snap.primaryHead); err != nil {
+		errs = append(errs, err.Error())
+	}
 
 	// Refresh primary HEAD state before deleting rogue branches; gitDeleteBranchRef also refuses
 	// to delete whatever branch primary HEAD currently points at.
@@ -677,6 +753,8 @@ func restoreProtectedRefs(ctx context.Context, repoRoot string, snap repoRefSnap
 			}
 		}
 	}
+
+	return strings.Join(errs, "; ")
 }
 
 func runInstallGate(ctx context.Context, opts Options, report *Report) error {

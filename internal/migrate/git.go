@@ -176,6 +176,65 @@ func gitForceBranch(ctx context.Context, repoRoot, branch, sha string) error {
 	return err
 }
 
+func gitSavePreservedRef(ctx context.Context, repoRoot, branch, sha string) {
+	if branch == "" || sha == "" {
+		return
+	}
+	_, _ = runGit(ctx, repoRoot, "update-ref", "refs/latis/preserved/"+branch, sha)
+}
+
+func gitWorkingTreeMatchesCommit(ctx context.Context, repoRoot, sha string) bool {
+	if sha == "" {
+		return false
+	}
+	if _, err := runGit(ctx, repoRoot, "diff-index", "--quiet", sha); err != nil {
+		return false
+	}
+	if _, err := runGit(ctx, repoRoot, "diff-index", "--cached", "--quiet", sha); err != nil {
+		return false
+	}
+	untracked, err := runGit(ctx, repoRoot, "ls-files", "--others", "--exclude-standard")
+	return err == nil && untracked == ""
+}
+
+func gitRestoreProtectedBranch(ctx context.Context, repoRoot, branch, wantSHA, gotSHA string) error {
+	if branch == "" || wantSHA == "" {
+		return nil
+	}
+	if gotSHA != "" && gotSHA != wantSHA {
+		gitSavePreservedRef(ctx, repoRoot, branch, gotSHA)
+	}
+	curBranch, curSym := gitCurrentBranch(ctx, repoRoot)
+	if !curSym || curBranch != branch {
+		return gitForceBranch(ctx, repoRoot, branch, wantSHA)
+	}
+	// Primary checkout is currently on this protected base branch.
+	if gitWorkingTreeMatchesCommit(ctx, repoRoot, wantSHA) {
+		return gitForceBranch(ctx, repoRoot, branch, wantSHA)
+	}
+	status, err := gitStatusPorcelain(ctx, repoRoot)
+	if err != nil {
+		return err
+	}
+	if status == "" {
+		_, err = runGit(ctx, repoRoot, "reset", "--hard", "-q", wantSHA)
+		return err
+	}
+	// Primary checkout has uncommitted changes that do not match wantSHA:
+	// restore the branch ref without discarding working-tree files and report the warning.
+	if err := gitForceBranch(ctx, repoRoot, branch, wantSHA); err != nil {
+		return err
+	}
+	return fmt.Errorf("restored ref %s to %s (preserved %s at refs/latis/preserved/%s) without resetting dirty primary working tree", branch, shortSHA(wantSHA), shortSHA(gotSHA), branch)
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
+	}
+	return sha
+}
+
 func gitAddWorktree(ctx context.Context, repoRoot, wtDir, branch, baseRef string) error {
 	_, err := runGit(ctx, repoRoot, "worktree", "add", "--force", "-B", branch, wtDir, baseRef)
 	return err
@@ -312,7 +371,8 @@ func gitDiffUnifiedZero(ctx context.Context, repoRoot, baseRef, headRef string) 
 
 // openPullRequest enforces that pull requests are only opened for deterministically verified steps
 // whose committed fix actually lives on step.Branch above step.BaseBranch.
-func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep StepReport) (string, error) {
+// pushBase must only be true when step.BaseBranch was verified by this run.
+func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep StepReport, pushBase bool) (string, error) {
 	if rep.Status != StatusVerified || !rep.Verified || rep.CommitSHA == "" {
 		return "", fmt.Errorf("refusing to open PR for unverified step %s (status=%s)", step.ID, rep.Status)
 	}
@@ -345,7 +405,7 @@ func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep S
 	}
 
 	if gitHasRemote(ctx, repoRoot, "origin") {
-		if strings.HasPrefix(step.BaseBranch, "pqc/") && gitRefExists(ctx, repoRoot, "refs/heads/"+step.BaseBranch) {
+		if pushBase && strings.HasPrefix(step.BaseBranch, "pqc/") && gitRefExists(ctx, repoRoot, "refs/heads/"+step.BaseBranch) {
 			if pushErr := gitPushBranch(ctx, repoRoot, "origin", step.BaseBranch); pushErr != nil {
 				return "", fmt.Errorf("push base branch %s before gh pr create: %w", step.BaseBranch, pushErr)
 			}

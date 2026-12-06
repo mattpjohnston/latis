@@ -14,6 +14,7 @@ var (
 	reSSHKex    = regexp.MustCompile(`(?i)^\s*KexAlgorithms\s+([^\s#]+)`)
 	reSSHHost   = regexp.MustCompile(`(?i)^\s*HostKeyAlgorithms\s+([^\s#]+)`)
 	reSSHPubkey = regexp.MustCompile(`(?i)^\s*PubkeyAccepted(?:Algorithms|KeyTypes)\s+([^\s#]+)`)
+	reSSHMatch  = regexp.MustCompile(`(?i)^\s*Match\b`)
 )
 
 func isSSHConfigPath(relPath string) bool {
@@ -23,13 +24,18 @@ func isSSHConfigPath(relPath string) bool {
 
 func scanSSHConfig(relPath string, lines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset) {
 	isTest := isTestPath(relPath)
-	hasPubkeyDirective := false
+	hasGlobalPubkeyDirective := false
 	hasAnySSHDirective := false
+	inMatchBlock := false
 
 	for idx, line := range lines {
 		lineNo := idx + 1
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if reSSHMatch.MatchString(line) {
+			inMatchBlock = true
 			continue
 		}
 		exempt, exemptNote := hasInlineExemption(line)
@@ -131,14 +137,16 @@ func scanSSHConfig(relPath string, lines []string, pol policy.Policy, fp *model.
 					ExemptNote:  exemptNote,
 					IsTest:      isTest,
 				})
-			} else if pol.IsCompliantPosture(d.Posture) {
+			} else if !inMatchBlock && pol.IsCompliantPosture(d.Posture) {
 				fp.SSH.HasCompliantHostKey = true
 			}
 		}
 
 		if m := reSSHPubkey.FindStringSubmatch(line); m != nil {
 			hasAnySSHDirective = true
-			hasPubkeyDirective = true
+			if !inMatchBlock {
+				hasGlobalPubkeyDirective = true
+			}
 			val := strings.TrimSpace(m[1])
 			d := pol.EvaluateSSHPubkey(val)
 			*assets = append(*assets, model.Asset{
@@ -165,13 +173,13 @@ func scanSSHConfig(relPath string, lines []string, pol policy.Policy, fp *model.
 					ExemptNote:  exemptNote,
 					IsTest:      isTest,
 				})
-			} else if pol.IsCompliantPosture(d.Posture) {
+			} else if !inMatchBlock && pol.IsCompliantPosture(d.Posture) {
 				fp.SSH.HasCompliantPubkey = true
 			}
 		}
 	}
 
-	if hasAnySSHDirective && !hasPubkeyDirective && pol.RequireSSHPubkeyPinning && strings.Contains(strings.ToLower(filepath.Base(relPath)), "sshd_config") {
+	if hasAnySSHDirective && !hasGlobalPubkeyDirective && pol.RequireSSHPubkeyPinning && strings.Contains(strings.ToLower(filepath.Base(relPath)), "sshd_config") {
 		fp.SSH.PubkeyOmitted = true
 		fp.Findings = append(fp.Findings, model.Finding{
 			Fingerprint: policy.Fingerprint(policy.RuleSSHAuth, relPath, "ssh-pubkey-omitted"),

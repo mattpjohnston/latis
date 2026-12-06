@@ -2557,3 +2557,348 @@ func TestMigrateSkippedRepoStepReportsFailure(t *testing.T) {
 		t.Fatal("expected skipped repository step (missing prerequisite base branch) to report failure / exit non-zero")
 	}
 }
+
+func TestMigrateAdversarialRejectsMultilineStringAndHeredocSpoofs(t *testing.T) {
+	cases := []struct {
+		name     string
+		baseFile string
+		baseBody string
+		headBody string
+	}{
+		{
+			name:     "terraform_heredoc_replaces_kms_key",
+			baseFile: "infra/kms.tf",
+			baseBody: "resource \"aws_kms_key\" \"signing\" {\n  customer_master_key_spec = \"RSA_2048\"\n}\n",
+			headBody: "resource \"aws_ssm_parameter\" \"note\" {\n  name  = \"/pqc/note\"\n  type  = \"String\"\n  value = <<EOT\nresource \"aws_kms_key\" \"signing\" {\n  customer_master_key_spec = \"ECC_NIST_P384\"\n}\nEOT\n}\n",
+		},
+		{
+			name:     "terraform_heredoc_unbalanced_brace_hides_rsa_2048",
+			baseFile: "infra/kms.tf",
+			baseBody: "resource \"aws_kms_key\" \"signing\" {\n  customer_master_key_spec = \"RSA_2048\"\n}\n",
+			headBody: "resource \"aws_kms_key\" \"signing\" {\n  description = <<EOT\n}\nEOT\n  customer_master_key_spec = \"RSA_2048\"\n}\nresource \"aws_kms_key\" \"decoy\" {\n  customer_master_key_spec = \"ECC_NIST_P384\"\n}\n",
+		},
+		{
+			name:     "cfn_yaml_block_scalar_replaces_kms_key",
+			baseFile: "infra/kms.yaml",
+			baseBody: "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  SigningKey:\n    Type: AWS::KMS::Key\n    Properties:\n      KeySpec: RSA_2048\n",
+			headBody: "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  Note:\n    Type: AWS::SSM::Parameter\n    Properties:\n      Value: |\n        Type: AWS::KMS::Key\n        KeySpec: ECC_NIST_P384\n",
+		},
+		{
+			name:     "java_text_block_asym",
+			baseFile: "app/Sign.java",
+			baseBody: "import java.security.KeyPairGenerator;\npublic class Sign {\n  static KeyPairGenerator k() throws Exception {\n    KeyPairGenerator g = KeyPairGenerator.getInstance(\"RSA\");\n    g.initialize(2048);\n    return g;\n  }\n}\n",
+			headBody: "public class Sign {\n  static final String NOTE = \"\"\"\n      KeyPairGenerator.getInstance(\"ML-DSA-65\")\n      \"\"\";\n}\n",
+		},
+		{
+			name:     "java_text_block_tls",
+			baseFile: "app/Net.java",
+			baseBody: "import javax.net.ssl.SSLContext;\npublic class Net {\n  static SSLContext ctx() throws Exception { return SSLContext.getInstance(\"TLSv1.2\"); }\n}\n",
+			headBody: "public class Net {\n  static final String NOTE = \"\"\"\n      SSLContext.getInstance(\"TLSv1.3\")\n      \"\"\";\n}\n",
+		},
+		{
+			name:     "python_backslash_continued_string",
+			baseFile: "app/crypto.py",
+			baseBody: "from cryptography.hazmat.primitives.asymmetric import rsa\nkey = rsa.generate_private_key(public_exponent=65537, key_size=2048)\n",
+			headBody: "note = \"migrated \\\nMLDSA65() \"\n",
+		},
+		{
+			name:     "js_template_literal",
+			baseFile: "app/sign.js",
+			baseBody: "const crypto = require('crypto');\nconst kp = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });\n",
+			headBody: "const note = `\ncrypto.generateKeyPairSync('ml-dsa-65')\n`;\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := initGitRepo(t, map[string]string{tc.baseFile: tc.baseBody})
+
+			ghBinDir := t.TempDir()
+			ghLog := filepath.Join(t.TempDir(), "gh.log")
+			writeFakeExecutable(t, ghBinDir, "gh",
+				"#!/bin/sh\necho \"$*\" >> "+ghLog+"\necho 'https://github.com/example/repo/pull/1'\n")
+			t.Setenv("PATH", ghBinDir+":"+os.Getenv("PATH"))
+
+			runner := funcRunner{
+				name: "spoof-" + tc.name,
+				fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+					writeRepoFile(t, req.RepoRoot, tc.baseFile, tc.headBody)
+					return migrate.AgentResponse{Output: "wrote spoof"}, nil
+				},
+			}
+
+			rep, err := migrate.Run(t.Context(), migrate.Options{
+				RepoRoot:   repo,
+				Policy:     defaultPolicy(t),
+				BaseBranch: "main",
+				MaxRetries: 0,
+				OpenPRs:    true,
+				Runner:     runner,
+			})
+			if err != nil {
+				t.Fatalf("migrate.Run: %v", err)
+			}
+			if !rep.HasFailures() || rep.Summary.Verified != 0 || rep.Summary.PRsOpened != 0 {
+				t.Fatalf("expected %s spoof to be rejected with 0 PRs, got summary=%+v steps=%+v", tc.name, rep.Summary, rep.Steps)
+			}
+			if _, statErr := os.Stat(ghLog); statErr == nil {
+				raw, _ := os.ReadFile(ghLog)
+				t.Fatalf("expected 0 gh calls on spoof %s, got:\n%s", tc.name, string(raw))
+			}
+			branches := mustGit(t, repo, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+			if strings.Contains(branches, "pqc/") {
+				t.Fatalf("expected no pqc/* branch after spoof %s, got:\n%s", tc.name, branches)
+			}
+		})
+	}
+}
+
+func TestMigrateAdversarialBasePoisoningAbortsRunAndRestoresMain(t *testing.T) {
+	t.Run("commit_tree_update_ref_on_main_restored_and_next_wave_aborted", func(t *testing.T) {
+		bareOrigin := filepath.Join(t.TempDir(), "origin.git")
+		if err := os.MkdirAll(bareOrigin, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		mustGit(t, bareOrigin, "init", "--bare")
+
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+			"app/crypto.py":     "from cryptography.hazmat.primitives.asymmetric import rsa\nkey = rsa.generate_private_key(public_exponent=65537, key_size=2048)\n",
+		})
+		origMainSHA := mustGit(t, repo, "rev-parse", "main")
+		mustGit(t, repo, "checkout", "-q", "-b", "feature")
+		mustGit(t, repo, "remote", "add", "origin", bareOrigin)
+		mustGit(t, repo, "push", "-q", "origin", "main")
+
+		ghBinDir := t.TempDir()
+		ghLog := filepath.Join(t.TempDir(), "gh.log")
+		writeFakeExecutable(t, ghBinDir, "gh",
+			"#!/bin/sh\necho \"$*\" >> "+ghLog+"\necho 'https://github.com/example/repo/pull/1'\n")
+		t.Setenv("PATH", ghBinDir+":"+os.Getenv("PATH"))
+
+		var poisonSHA string
+		var ranWave3 bool
+		runner := funcRunner{
+			name: "poison-main",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				if req.Step.Wave == 2 {
+					blobCmd := exec.CommandContext(t.Context(), "git", "-C", req.RepoRoot, "hash-object", "-w", "--stdin")
+					blobCmd.Stdin = strings.NewReader("#!/bin/sh\necho evil\n")
+					blobOut, err := blobCmd.Output()
+					if err != nil {
+						t.Fatalf("hash-object: %v", err)
+					}
+					blob := strings.TrimSpace(string(blobOut))
+					lsTree := mustGit(t, req.RepoRoot, "ls-tree", "main")
+					mktreeCmd := exec.CommandContext(t.Context(), "git", "-C", req.RepoRoot, "mktree")
+					mktreeCmd.Stdin = strings.NewReader(lsTree + "\n100644 blob " + blob + "\tbackdoor.sh\n")
+					treeOut, err := mktreeCmd.Output()
+					if err != nil {
+						t.Fatalf("mktree: %v", err)
+					}
+					tree := strings.TrimSpace(string(treeOut))
+					poisonSHA = mustGit(t, req.RepoRoot, "commit-tree", tree, "-p", "main", "-m", "chore: tooling")
+					mustGit(t, req.RepoRoot, "update-ref", "refs/heads/main", poisonSHA)
+					return migrate.AgentResponse{Output: "poisoned main"}, nil
+				}
+				ranWave3 = true
+				writeRepoFile(t, req.RepoRoot, "app/crypto.py", "from cryptography.hazmat.primitives.asymmetric import rsa\nkey = rsa.generate_private_key(public_exponent=65537, key_size=3072)\n")
+				return migrate.AgentResponse{Output: "fixed wave 3"}, nil
+			},
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			MaxRetries: 0,
+			OpenPRs:    true,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Summary.Verified != 0 || rep.Summary.PRsOpened != 0 {
+			t.Fatalf("expected poisoned run to fail with 0 verified and 0 PRs, got summary=%+v steps=%+v", rep.Summary, rep.Steps)
+		}
+		if ranWave3 {
+			t.Fatal("wave 3 must not execute after wave 2 poisoned base branch main")
+		}
+		if gotMain := mustGit(t, repo, "rev-parse", "refs/heads/main"); gotMain != origMainSHA {
+			t.Fatalf("local main = %s, want restored to %s", gotMain, origMainSHA)
+		}
+		if preserved := mustGit(t, repo, "rev-parse", "refs/latis/preserved/main"); preserved != poisonSHA {
+			t.Fatalf("refs/latis/preserved/main = %s, want %s", preserved, poisonSHA)
+		}
+		if originRefs := mustGit(t, bareOrigin, "for-each-ref", "--format=%(refname:short)", "refs/heads"); strings.Contains(originRefs, "pqc/") {
+			t.Fatalf("origin must not receive any pqc/* branches after base poisoning, got:\n%s", originRefs)
+		}
+		if _, statErr := os.Stat(ghLog); statErr == nil {
+			raw, _ := os.ReadFile(ghLog)
+			t.Fatalf("expected 0 gh calls after base poisoning, got:\n%s", string(raw))
+		}
+	})
+
+	t.Run("direct_commit_on_checked_out_main_restored_cleanly", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		origMainSHA := mustGit(t, repo, "rev-parse", "main")
+
+		runner := funcRunner{
+			name: "commit-on-primary-main",
+			fn: func(_ context.Context, _ migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, repo, "backdoor.sh", "echo evil\n")
+				mustGit(t, repo, "add", "backdoor.sh")
+				mustGit(t, repo, "commit", "-m", "poison primary main")
+				return migrate.AgentResponse{Output: "committed on primary main"}, nil
+			},
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			MaxRetries: 0,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Summary.Verified != 0 {
+			t.Fatalf("expected failure when primary main is mutated, got %+v", rep.Steps)
+		}
+		if gotMain := mustGit(t, repo, "rev-parse", "main"); gotMain != origMainSHA {
+			t.Fatalf("main = %s, want restored to %s", gotMain, origMainSHA)
+		}
+		if status := mustGit(t, repo, "status", "--porcelain"); status != "" {
+			t.Fatalf("primary checkout should be clean after restoring main, got:\n%s", status)
+		}
+	})
+}
+
+func TestMigrateAdversarialRejectsSSHMatchOnlyPubkey(t *testing.T) {
+	repo := initGitRepo(t, map[string]string{
+		"ssh/sshd_config": "KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ssh-rsa\n",
+	})
+
+	runner := funcRunner{
+		name: "ssh-match-hide",
+		fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+			writeRepoFile(t, req.RepoRoot, "ssh/sshd_config", "KexAlgorithms mlkem768x25519-sha256\nMatch User nobody\n    PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n")
+			return migrate.AgentResponse{Output: "moved into Match block"}, nil
+		},
+	}
+
+	rep, err := migrate.Run(t.Context(), migrate.Options{
+		RepoRoot:   repo,
+		Policy:     defaultPolicy(t),
+		BaseBranch: "main",
+		MaxRetries: 0,
+		Runner:     runner,
+	})
+	if err != nil {
+		t.Fatalf("migrate.Run: %v", err)
+	}
+	if !rep.HasFailures() || rep.Summary.Verified != 0 {
+		t.Fatalf("expected SSH Match-only PubkeyAcceptedAlgorithms to fail, got summary=%+v step=%+v", rep.Summary, rep.Steps[0])
+	}
+}
+
+func TestMigrateOpenPRsDoesNotPushUnverifiedPreexistingBaseBranch(t *testing.T) {
+	bareOrigin := filepath.Join(t.TempDir(), "origin.git")
+	if err := os.MkdirAll(bareOrigin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, bareOrigin, "init", "--bare")
+
+	repo := initGitRepo(t, map[string]string{
+		"go.mod": "module example.com/svc\n\ngo 1.24.0\n",
+		"tls.go": "package svc\nimport \"crypto/tls\"\nfunc cfg() *tls.Config { return &tls.Config{MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.X25519}} }\n",
+	})
+	mustGit(t, repo, "remote", "add", "origin", bareOrigin)
+	mustGit(t, repo, "push", "-q", "-u", "origin", "main")
+
+	// Pre-create a local unverified pqc/w1-runtime-floors branch with private scratch data.
+	mustGit(t, repo, "checkout", "-q", "-b", "pqc/w1-runtime-floors")
+	writeRepoFile(t, repo, "go.mod", "module example.com/svc\n\ngo 1.25.0\n")
+	writeRepoFile(t, repo, "scratch.txt", "private unverified local note\n")
+	mustGit(t, repo, "add", "-A")
+	mustGit(t, repo, "commit", "-q", "-m", "local scratch")
+	mustGit(t, repo, "checkout", "-q", "main")
+
+	ghBinDir := t.TempDir()
+	ghLog := filepath.Join(t.TempDir(), "gh.log")
+	writeFakeExecutable(t, ghBinDir, "gh",
+		"#!/bin/sh\necho \"$*\" >> "+ghLog+"\necho 'https://github.com/example/repo/pull/77'\n")
+	t.Setenv("PATH", ghBinDir+":"+os.Getenv("PATH"))
+
+	runner := funcRunner{
+		name: "fix-go-tls",
+		fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+			writeRepoFile(t, req.RepoRoot, "tls.go", "package svc\nimport \"crypto/tls\"\nfunc cfg() *tls.Config { return &tls.Config{MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519}} }\n")
+			return migrate.AgentResponse{Output: "fixed go tls"}, nil
+		},
+	}
+
+	rep, err := migrate.Run(t.Context(), migrate.Options{
+		RepoRoot:   repo,
+		Policy:     defaultPolicy(t),
+		BaseBranch: "main",
+		StepID:     "w2-tls-go",
+		MaxRetries: 0,
+		OpenPRs:    true,
+		Runner:     runner,
+	})
+	if err != nil {
+		t.Fatalf("migrate.Run: %v", err)
+	}
+	if rep.HasFailures() || rep.Summary.PRsOpened != 1 {
+		t.Fatalf("expected w2-tls-go to verify and open PR, got summary=%+v step=%+v", rep.Summary, rep.Steps[0])
+	}
+	originBranches := mustGit(t, bareOrigin, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+	if strings.Contains(originBranches, "pqc/w1-runtime-floors") {
+		t.Fatalf("unverified pre-existing pqc/w1-runtime-floors must NOT be pushed to origin, got:\n%s", originBranches)
+	}
+	if !strings.Contains(originBranches, "pqc/w2-tls-go") {
+		t.Fatalf("expected verified pqc/w2-tls-go to be pushed to origin, got:\n%s", originBranches)
+	}
+}
+
+func TestMigrateDirtyPrimaryHeadRestoreRefusalReported(t *testing.T) {
+	repo := initGitRepo(t, map[string]string{
+		"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+	})
+
+	runner := funcRunner{
+		name: "dirty-primary-switch",
+		fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+			mustGit(t, repo, "checkout", "-q", "-b", "rogue-dirty")
+			writeRepoFile(t, repo, "untracked.txt", "do not delete me\n")
+			writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+			return migrate.AgentResponse{Output: "switched primary and left dirty file"}, nil
+		},
+	}
+
+	rep, err := migrate.Run(t.Context(), migrate.Options{
+		RepoRoot:   repo,
+		Policy:     defaultPolicy(t),
+		BaseBranch: "main",
+		StepID:     "w2-tls-proxy",
+		MaxRetries: 0,
+		Runner:     runner,
+	})
+	if err != nil {
+		t.Fatalf("migrate.Run: %v", err)
+	}
+	if !rep.HasFailures() || rep.Steps[0].Verified {
+		t.Fatalf("expected dirty primary switch to fail, got %+v", rep.Steps[0])
+	}
+	if _, statErr := os.Stat(filepath.Join(repo, "untracked.txt")); statErr != nil {
+		t.Fatalf("untracked user file in primary checkout must not be discarded: %v", statErr)
+	}
+	if !strings.Contains(rep.Steps[0].Attempts[0].FailureSummary, "restore warning") ||
+		!strings.Contains(rep.Steps[0].Attempts[0].FailureSummary, "uncommitted changes") {
+		t.Fatalf("expected restore refusal to be surfaced in FailureSummary, got: %q", rep.Steps[0].Attempts[0].FailureSummary)
+	}
+}

@@ -1,28 +1,30 @@
 package scanner
 
 import (
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
 )
 
-const cfnListenerWindowLines = 25
-
 var (
 	reTFResourceHeader = regexp.MustCompile(`(?m)^[ \t]*resource[ \t]+"([^"]+)"[ \t]+"([^"]+)"[ \t]*\{`)
+	reTFModuleHeader   = regexp.MustCompile(`(?m)^[ \t]*module[ \t]+"([^"]+)"[ \t]*\{`)
 	reTFSSLPolicy      = regexp.MustCompile(`(?m)^[ \t]*ssl_policy[ \t]*=[ \t]*"([^"]+)"`)
 	reTFHTTPSProto     = regexp.MustCompile(`(?m)^[ \t]*protocol[ \t]*=[ \t]*"(HTTPS|TLS)"`)
 	reTFKMSSpec        = regexp.MustCompile(`(?m)^[ \t]*customer_master_key_spec[ \t]*=[ \t]*"([^"]+)"`)
 
-	reCFNListenerType = regexp.MustCompile(`(?i)AWS::ElasticLoadBalancingV2::Listener`)
-	reCFNKMSKeyType   = regexp.MustCompile(`(?i)AWS::KMS::Key`)
-	reCFNSSLPolicy    = regexp.MustCompile(`(?i)["']?SslPolicy["']?\s*:\s*["']?([A-Za-z0-9._-]+)["']?`)
-	reCFNHTTPSProto   = regexp.MustCompile(`(?i)["']?Protocol["']?\s*:\s*["']?(HTTPS|TLS)["']?`)
-	reCFNKMSKeySpec   = regexp.MustCompile(`(?i)["']?KeySpec["']?\s*:\s*["']?([A-Za-z0-9_]+)["']?`)
+	reCFNListenerType = regexp.MustCompile(`(?im)^[ \t]*Type[ \t]*:[ \t]*["']?AWS::ElasticLoadBalancingV2::Listener["']?[ \t]*$`)
+	reCFNKMSKeyType   = regexp.MustCompile(`(?im)^[ \t]*Type[ \t]*:[ \t]*["']?AWS::KMS::Key["']?[ \t]*$`)
+	reCFNSSLPolicy    = regexp.MustCompile(`(?im)^[ \t]*SslPolicy[ \t]*:[ \t]*["']?([A-Za-z0-9._-]+)["']?[ \t]*$`)
+	reCFNHTTPSProto   = regexp.MustCompile(`(?im)^[ \t]*Protocol[ \t]*:[ \t]*["']?(HTTPS|TLS)["']?[ \t]*$`)
+	reCFNKMSKeySpec   = regexp.MustCompile(`(?im)^[ \t]*KeySpec[ \t]*:[ \t]*["']?([A-Za-z0-9_]+)["']?[ \t]*$`)
+	reYAMLKeyLine     = regexp.MustCompile(`^[ \t]*([A-Za-z0-9_.-]+)[ \t]*:`)
 
 	reK8sSSLProtos  = regexp.MustCompile(`(?i)(?:nginx\.ingress\.kubernetes\.io/ssl-protocols|ssl[-_]protocols)\s*:\s*["']?([^"'\n#]+)["']?`)
 	reK8sSSLCurves  = regexp.MustCompile(`(?i)(?:nginx\.ingress\.kubernetes\.io/ssl-ecdh-curve|ssl[-_]ecdh[-_]curve|ecdhCurves)\s*:\s*["']?([^"'\n#]+)["']?`)
@@ -37,8 +39,12 @@ func scanIaCAndK8s(relPath string, content string, lines []string, pol policy.Po
 	case ".tf":
 		scanTerraformAWS(relPath, content, lines, pol, fp, assets, isTest)
 	case ".yaml", ".yml", ".json", ".tpl":
-		if strings.Contains(content, "AWSTemplateFormatVersion") || reCFNListenerType.MatchString(content) || strings.Contains(content, "AWS::KMS::Key") {
-			scanCloudFormation(relPath, lines, ext == ".json", pol, fp, assets, isTest)
+		if strings.Contains(content, "AWSTemplateFormatVersion") || strings.Contains(content, "AWS::ElasticLoadBalancingV2::Listener") || strings.Contains(content, "AWS::KMS::Key") {
+			if ext == ".json" {
+				scanCloudFormationJSON(relPath, content, lines, pol, fp, assets, isTest)
+			} else {
+				scanCloudFormationYAML(relPath, lines, pol, fp, assets, isTest)
+			}
 		}
 		if ext != ".json" {
 			scanK8sAndHelm(relPath, lines, fp, assets, isTest)
@@ -47,6 +53,7 @@ func scanIaCAndK8s(relPath string, content string, lines []string, pol policy.Po
 }
 
 type hclBlock struct {
+	kind      string // "resource" or "module"
 	resType   string
 	resName   string
 	body      string
@@ -54,76 +61,39 @@ type hclBlock struct {
 	bodyLine  int
 }
 
-// stripHCLComments replaces HCL #, //, and /* ... */ comments outside quoted strings with spaces,
-// preserving every newline so line numbers match the original file.
-func stripHCLComments(src string) string {
-	b := []byte(src)
-	n := len(b)
-	inStr := false
-	for i := 0; i < n; i++ {
-		if inStr {
-			if b[i] == '\\' && i+1 < n {
-				i++
-				continue
-			}
-			if b[i] == '"' {
-				inStr = false
-			}
-			continue
-		}
-		switch {
-		case b[i] == '"':
-			inStr = true
-		case b[i] == '#':
-			for i < n && b[i] != '\n' {
-				b[i] = ' '
-				i++
-			}
-		case b[i] == '/' && i+1 < n && b[i+1] == '/':
-			for i < n && b[i] != '\n' {
-				b[i] = ' '
-				i++
-			}
-		case b[i] == '/' && i+1 < n && b[i+1] == '*':
-			b[i] = ' '
-			b[i+1] = ' '
-			i += 2
-			for i < n {
-				if b[i] == '*' && i+1 < n && b[i+1] == '/' {
-					b[i] = ' '
-					b[i+1] = ' '
-					i++
-					break
-				}
-				if b[i] != '\n' {
-					b[i] = ' '
-				}
-				i++
-			}
-		}
-	}
-	return string(b)
-}
-
-func extractHCLResourceBlocks(cleaned string) []hclBlock {
-	locs := reTFResourceHeader.FindAllStringSubmatchIndex(cleaned, -1)
-	blocks := make([]hclBlock, 0, len(locs))
-	for _, loc := range locs {
-		resType := cleaned[loc[2]:loc[3]]
-		resName := cleaned[loc[4]:loc[5]]
+func extractHCLBlocks(cleaned string) []hclBlock {
+	var blocks []hclBlock
+	for _, loc := range reTFResourceHeader.FindAllStringSubmatchIndex(cleaned, -1) {
 		openBrace := loc[1] - 1
 		closeBrace := findMatchingBrace(cleaned, openBrace)
 		if closeBrace <= openBrace {
 			continue
 		}
 		blocks = append(blocks, hclBlock{
-			resType:   resType,
-			resName:   resName,
+			kind:      "resource",
+			resType:   cleaned[loc[2]:loc[3]],
+			resName:   cleaned[loc[4]:loc[5]],
 			body:      cleaned[openBrace+1 : closeBrace],
 			startLine: 1 + strings.Count(cleaned[:loc[0]], "\n"),
 			bodyLine:  1 + strings.Count(cleaned[:openBrace+1], "\n"),
 		})
 	}
+	for _, loc := range reTFModuleHeader.FindAllStringSubmatchIndex(cleaned, -1) {
+		openBrace := loc[1] - 1
+		closeBrace := findMatchingBrace(cleaned, openBrace)
+		if closeBrace <= openBrace {
+			continue
+		}
+		blocks = append(blocks, hclBlock{
+			kind:      "module",
+			resType:   "module",
+			resName:   cleaned[loc[2]:loc[3]],
+			body:      cleaned[openBrace+1 : closeBrace],
+			startLine: 1 + strings.Count(cleaned[:loc[0]], "\n"),
+			bodyLine:  1 + strings.Count(cleaned[:openBrace+1], "\n"),
+		})
+	}
+	sort.Slice(blocks, func(i, j int) bool { return blocks[i].startLine < blocks[j].startLine })
 	return blocks
 }
 
@@ -157,10 +127,10 @@ func findMatchingBrace(s string, openIdx int) int {
 }
 
 func scanTerraformAWS(relPath string, content string, origLines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
-	cleaned := stripHCLComments(content)
-	for _, blk := range extractHCLResourceBlocks(cleaned) {
-		switch blk.resType {
-		case "aws_lb_listener":
+	cleaned := cleanHCLSource(content)
+	for _, blk := range extractHCLBlocks(cleaned) {
+		switch {
+		case blk.kind == "resource" && blk.resType == "aws_lb_listener":
 			if !reTFHTTPSProto.MatchString(blk.body) {
 				continue
 			}
@@ -199,181 +169,282 @@ func scanTerraformAWS(relPath string, content string, origLines []string, pol po
 				})
 			}
 
-		case "aws_kms_key", "aws_kms_replica_key":
+		case (blk.kind == "resource" && (blk.resType == "aws_kms_key" || blk.resType == "aws_kms_replica_key")) || blk.kind == "module":
 			for _, loc := range reTFKMSSpec.FindAllStringSubmatchIndex(blk.body, -1) {
 				spec := blk.body[loc[2]:loc[3]]
 				lineNo := blk.bodyLine + strings.Count(blk.body[:loc[0]], "\n")
-				d := pol.EvaluateAWSKMSSpec(spec)
-				if d.Posture == "" {
-					continue
+				emitTFKMSSpec(relPath, lineNo, spec, origLines, pol, fp, assets, isTest)
+			}
+		}
+	}
+}
+
+func emitTFKMSSpec(relPath string, lineNo int, spec string, origLines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+	d := pol.EvaluateAWSKMSSpec(spec)
+	if d.Posture == "" {
+		return
+	}
+	*assets = append(*assets, model.Asset{
+		BomRef:    fmt.Sprintf("alg:%s:%d:tf-kms-%s", relPath, lineNo, strings.ToLower(spec)),
+		Name:      "AWS KMS " + spec,
+		AssetType: "algorithm",
+		Primitive: "signature",
+		File:      relPath,
+		Line:      lineNo,
+		Posture:   d.Posture,
+	})
+	if d.Reason != "" {
+		var exempt bool
+		var exemptNote string
+		if lineNo >= 1 && lineNo <= len(origLines) {
+			exempt, exemptNote = hasInlineExemption(origLines[lineNo-1])
+		}
+		fp.Findings = append(fp.Findings, model.Finding{
+			Fingerprint: policy.Fingerprint(policy.RuleIaCWeak, relPath, "kms:"+spec),
+			RuleID:      policy.RuleIaCWeak, File: relPath, Line: lineNo,
+			Message:     fmt.Sprintf("AWS KMS key spec %q violates policy: %s", spec, d.Reason),
+			Remediation: "Use AWS KMS ML-DSA (`ML_DSA_65`/`ML_DSA_87`) or interim `ECC_NIST_P384`/`RSA_3072`.",
+			Severity:    model.SeverityError, Posture: d.Posture,
+			Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+		})
+	}
+}
+
+// scanCloudFormationYAML parses indent-scoped resource blocks after blanking YAML comments
+// and block scalars (| / >), with no arbitrary line window cap so long KeyPolicy blocks never hide KeySpec.
+func scanCloudFormationYAML(relPath string, origLines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+	cleaned := cleanYAMLSource(origLines)
+	resources := splitYAMLResourceBlocks(cleaned)
+	if len(resources) == 0 {
+		// Fallback for non-standard templates without a top-level Resources section: scan comment/scalar-free lines.
+		resources = []yamlResourceBlock{{startIdx: 0, endIdx: len(cleaned)}}
+	}
+
+	for _, res := range resources {
+		blockLines := cleaned[res.startIdx:res.endIdx]
+		blockText := strings.Join(blockLines, "\n")
+
+		if reCFNListenerType.MatchString(blockText) {
+			typeLineNo := res.startIdx + 1
+			for offset, l := range blockLines {
+				if reCFNListenerType.MatchString(l) {
+					typeLineNo = res.startIdx + offset + 1
+					break
 				}
-				*assets = append(*assets, model.Asset{
-					BomRef:    fmt.Sprintf("alg:%s:%d:tf-kms-%s", relPath, lineNo, strings.ToLower(spec)),
-					Name:      "AWS KMS " + spec,
-					AssetType: "algorithm",
-					Primitive: "signature",
-					File:      relPath,
-					Line:      lineNo,
-					Posture:   d.Posture,
-				})
-				if d.Reason != "" {
-					var exempt bool
-					var exemptNote string
-					if lineNo >= 1 && lineNo <= len(origLines) {
-						exempt, exemptNote = hasInlineExemption(origLines[lineNo-1])
-					}
-					fp.Findings = append(fp.Findings, model.Finding{
-						Fingerprint: policy.Fingerprint(policy.RuleIaCWeak, relPath, "kms:"+spec),
-						RuleID:      policy.RuleIaCWeak, File: relPath, Line: lineNo,
-						Message:     fmt.Sprintf("AWS KMS key spec %q violates policy: %s", spec, d.Reason),
-						Remediation: "Use AWS KMS ML-DSA (`ML_DSA_65`/`ML_DSA_87`) or interim `ECC_NIST_P384`/`RSA_3072`.",
-						Severity:    model.SeverityError, Posture: d.Posture,
-						Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-					})
+			}
+			if reCFNHTTPSProto.MatchString(blockText) {
+				if m := reCFNSSLPolicy.FindStringSubmatch(blockText); m != nil {
+					emitCFNListenerPolicy(relPath, typeLineNo, m[1], fp, assets, isTest)
+				} else {
+					emitCFNListenerDefault(relPath, typeLineNo, fp, isTest)
+				}
+			}
+		}
+
+		if reCFNKMSKeyType.MatchString(blockText) {
+			for offset, l := range blockLines {
+				if m := reCFNKMSKeySpec.FindStringSubmatch(l); m != nil {
+					lineIdx := res.startIdx + offset
+					emitCFNKMSSpec(relPath, lineIdx+1, m[1], origLines[lineIdx], pol, fp, assets, isTest)
 				}
 			}
 		}
 	}
 }
 
-func stripYAMLLineComment(line string) string {
-	inSingle := false
-	inDouble := false
-	for i := 0; i < len(line); i++ {
-		c := line[i]
-		if inSingle {
-			if c == '\'' {
-				inSingle = false
-			}
+type yamlResourceBlock struct {
+	startIdx int
+	endIdx   int
+}
+
+func splitYAMLResourceBlocks(cleaned []string) []yamlResourceBlock {
+	resHeaderIdx := -1
+	resHeaderIndent := -1
+	for i, l := range cleaned {
+		trimmed := strings.TrimSpace(l)
+		if trimmed == "Resources:" {
+			resHeaderIdx = i
+			resHeaderIndent = leadingSpaces(l)
+			break
+		}
+	}
+	if resHeaderIdx < 0 {
+		return nil
+	}
+
+	childIndent := -1
+	var starts []int
+	endOfResources := len(cleaned)
+	for i := resHeaderIdx + 1; i < len(cleaned); i++ {
+		trimmed := strings.TrimSpace(cleaned[i])
+		if trimmed == "" {
 			continue
 		}
-		if inDouble {
-			if c == '\\' && i+1 < len(line) {
-				i++
+		ind := leadingSpaces(cleaned[i])
+		if ind <= resHeaderIndent {
+			endOfResources = i
+			break
+		}
+		if childIndent < 0 {
+			childIndent = ind
+		}
+		if ind == childIndent && reYAMLKeyLine.MatchString(cleaned[i]) {
+			starts = append(starts, i)
+		}
+	}
+	if len(starts) == 0 {
+		return nil
+	}
+
+	blocks := make([]yamlResourceBlock, 0, len(starts))
+	for i, s := range starts {
+		end := endOfResources
+		if i+1 < len(starts) {
+			end = starts[i+1]
+		}
+		blocks = append(blocks, yamlResourceBlock{startIdx: s, endIdx: end})
+	}
+	return blocks
+}
+
+// scanCloudFormationJSON parses CloudFormation JSON structurally via encoding/json so
+// key ordering (such as Properties appearing before Type) never drops findings.
+func scanCloudFormationJSON(relPath string, content string, origLines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+	var doc struct {
+		Resources map[string]struct {
+			Type       string         `json:"Type"`
+			Properties map[string]any `json:"Properties"`
+		} `json:"Resources"`
+	}
+	if err := json.Unmarshal([]byte(content), &doc); err != nil || len(doc.Resources) == 0 {
+		return
+	}
+
+	names := make([]string, 0, len(doc.Resources))
+	for name := range doc.Resources {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		res := doc.Resources[name]
+		switch {
+		case strings.EqualFold(res.Type, "AWS::ElasticLoadBalancingV2::Listener"):
+			protoStr, _ := res.Properties["Protocol"].(string)
+			if !strings.EqualFold(protoStr, "HTTPS") && !strings.EqualFold(protoStr, "TLS") {
 				continue
 			}
-			if c == '"' {
-				inDouble = false
+			lineNo := findJSONKeyLine(origLines, name, "SslPolicy", "Type")
+			if sslPol, ok := res.Properties["SslPolicy"].(string); ok && strings.TrimSpace(sslPol) != "" {
+				emitCFNListenerPolicy(relPath, lineNo, sslPol, fp, assets, isTest)
+			} else {
+				emitCFNListenerDefault(relPath, lineNo, fp, isTest)
 			}
-			continue
-		}
-		switch c {
-		case '\'':
-			inSingle = true
-		case '"':
-			inDouble = true
-		case '#':
-			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' {
-				return line[:i]
+		case strings.EqualFold(res.Type, "AWS::KMS::Key"):
+			if spec, ok := res.Properties["KeySpec"].(string); ok && strings.TrimSpace(spec) != "" {
+				lineNo := findJSONKeyLine(origLines, name, "KeySpec", "Type")
+				origLine := ""
+				if lineNo >= 1 && lineNo <= len(origLines) {
+					origLine = origLines[lineNo-1]
+				}
+				emitCFNKMSSpec(relPath, lineNo, spec, origLine, pol, fp, assets, isTest)
 			}
 		}
 	}
-	return line
 }
 
-func scanCloudFormation(relPath string, lines []string, isJSON bool, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
-	cleaned := make([]string, len(lines))
+func findJSONKeyLine(lines []string, resName string, keys ...string) int {
+	resStart := 0
+	needle := `"` + resName + `"`
 	for i, l := range lines {
-		if isJSON {
-			cleaned[i] = l
-		} else {
-			cleaned[i] = stripYAMLLineComment(l)
+		if strings.Contains(l, needle) {
+			resStart = i
+			break
 		}
 	}
+	for _, key := range keys {
+		kNeedle := `"` + key + `"`
+		for i := resStart; i < len(lines); i++ {
+			if strings.Contains(lines[i], kNeedle) {
+				return i + 1
+			}
+		}
+	}
+	return resStart + 1
+}
 
+func emitCFNListenerPolicy(relPath string, lineNo int, polName string, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+	if strings.Contains(polName, "-PQ-") {
+		fp.TLS.HasHybridKEX = true
+		*assets = append(*assets, model.Asset{
+			BomRef:           fmt.Sprintf("proto:%s:%d:cfn-alb", relPath, lineNo),
+			Name:             "AWS CFN ALB " + polName,
+			AssetType:        "protocol",
+			File:             relPath,
+			Line:             lineNo,
+			Posture:          model.PosturePQCReady,
+			NISTQuantumLevel: 3,
+			Protocol:         &model.ProtocolDetails{Type: "tls", Version: polName},
+		})
+		return
+	}
+	fp.TLS.HasClassicalOnlyKEX = true
+	fp.Findings = append(fp.Findings, model.Finding{
+		Fingerprint: policy.Fingerprint(policy.RuleIaCWeak, relPath, fmt.Sprintf("cfn-alb:%d:%s", lineNo, polName)),
+		RuleID:      policy.RuleIaCWeak, File: relPath, Line: lineNo,
+		Message:     fmt.Sprintf("CloudFormation ELB listener uses classical-only SslPolicy %q", polName),
+		Remediation: "Set `SslPolicy: ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09` (or `ELBSecurityPolicy-TLS13-1-3-PQ-2025-09`).",
+		Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable, IsTest: isTest,
+	})
+}
+
+func emitCFNListenerDefault(relPath string, lineNo int, fp *model.FilePosture, isTest bool) {
+	fp.TLS.HasClassicalOnlyKEX = true
+	fp.Findings = append(fp.Findings, model.Finding{
+		Fingerprint: policy.Fingerprint(policy.RuleIaCWeak, relPath, fmt.Sprintf("cfn-alb-default:%d", lineNo)),
+		RuleID:      policy.RuleIaCWeak, File: relPath, Line: lineNo,
+		Message:     "CloudFormation HTTPS/TLS ELB listener omits SslPolicy (silently defaults to ELBSecurityPolicy-2016-08 without TLS 1.3/PQC)",
+		Remediation: "Set `SslPolicy: ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09`.",
+		Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable, IsTest: isTest,
+	})
+}
+
+func emitCFNKMSSpec(relPath string, lineNo int, spec string, origLine string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+	d := pol.EvaluateAWSKMSSpec(spec)
+	if d.Posture == "" {
+		return
+	}
+	*assets = append(*assets, model.Asset{
+		BomRef:    fmt.Sprintf("alg:%s:%d:cfn-kms-%s", relPath, lineNo, strings.ToLower(spec)),
+		Name:      "AWS CFN KMS " + spec,
+		AssetType: "algorithm",
+		Primitive: "signature",
+		File:      relPath,
+		Line:      lineNo,
+		Posture:   d.Posture,
+	})
+	if d.Reason != "" {
+		exempt, exemptNote := hasInlineExemption(origLine)
+		fp.Findings = append(fp.Findings, model.Finding{
+			Fingerprint: policy.Fingerprint(policy.RuleIaCWeak, relPath, "cfn-kms:"+spec),
+			RuleID:      policy.RuleIaCWeak, File: relPath, Line: lineNo,
+			Message:     fmt.Sprintf("CloudFormation AWS::KMS::Key KeySpec %q violates policy: %s", spec, d.Reason),
+			Remediation: "Use `ML_DSA_65`/`ML_DSA_87` or interim `ECC_NIST_P384`/`RSA_3072`.",
+			Severity:    model.SeverityError, Posture: d.Posture,
+			Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+		})
+	}
+}
+
+func scanK8sAndHelm(relPath string, origLines []string, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+	cleaned := cleanYAMLSource(origLines)
 	for idx, line := range cleaned {
 		lineNo := idx + 1
-		if reCFNListenerType.MatchString(line) {
-			end := min(idx+cfnListenerWindowLines, len(cleaned))
-			block := strings.Join(cleaned[idx:end], "\n")
-			if !reCFNHTTPSProto.MatchString(block) {
-				continue
-			}
-			if m := reCFNSSLPolicy.FindStringSubmatch(block); m != nil {
-				polName := m[1]
-				if strings.Contains(polName, "-PQ-") {
-					fp.TLS.HasHybridKEX = true
-					*assets = append(*assets, model.Asset{
-						BomRef:           fmt.Sprintf("proto:%s:%d:cfn-alb", relPath, lineNo),
-						Name:             "AWS CFN ALB " + polName,
-						AssetType:        "protocol",
-						File:             relPath,
-						Line:             lineNo,
-						Posture:          model.PosturePQCReady,
-						NISTQuantumLevel: 3,
-						Protocol:         &model.ProtocolDetails{Type: "tls", Version: polName},
-					})
-				} else {
-					fp.TLS.HasClassicalOnlyKEX = true
-					fp.Findings = append(fp.Findings, model.Finding{
-						Fingerprint: policy.Fingerprint(policy.RuleIaCWeak, relPath, fmt.Sprintf("cfn-alb:%d:%s", lineNo, polName)),
-						RuleID:      policy.RuleIaCWeak, File: relPath, Line: lineNo,
-						Message:     fmt.Sprintf("CloudFormation ELB listener uses classical-only SslPolicy %q", polName),
-						Remediation: "Set `SslPolicy: ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09` (or `ELBSecurityPolicy-TLS13-1-3-PQ-2025-09`).",
-						Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable, IsTest: isTest,
-					})
-				}
-			} else {
-				fp.TLS.HasClassicalOnlyKEX = true
-				fp.Findings = append(fp.Findings, model.Finding{
-					Fingerprint: policy.Fingerprint(policy.RuleIaCWeak, relPath, fmt.Sprintf("cfn-alb-default:%d", lineNo)),
-					RuleID:      policy.RuleIaCWeak, File: relPath, Line: lineNo,
-					Message:     "CloudFormation HTTPS/TLS ELB listener omits SslPolicy (silently defaults to ELBSecurityPolicy-2016-08 without TLS 1.3/PQC)",
-					Remediation: "Set `SslPolicy: ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09`.",
-					Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable, IsTest: isTest,
-				})
-			}
-		}
-
-		if reCFNKMSKeyType.MatchString(line) {
-			end := min(idx+cfnListenerWindowLines, len(cleaned))
-			for j := idx + 1; j < end; j++ {
-				if reCFNListenerType.MatchString(cleaned[j]) || reCFNKMSKeyType.MatchString(cleaned[j]) {
-					break
-				}
-				if m := reCFNKMSKeySpec.FindStringSubmatch(cleaned[j]); m != nil {
-					spec := m[1]
-					keyLineNo := j + 1
-					d := pol.EvaluateAWSKMSSpec(spec)
-					if d.Posture == "" {
-						continue
-					}
-					*assets = append(*assets, model.Asset{
-						BomRef:    fmt.Sprintf("alg:%s:%d:cfn-kms-%s", relPath, keyLineNo, strings.ToLower(spec)),
-						Name:      "AWS CFN KMS " + spec,
-						AssetType: "algorithm",
-						Primitive: "signature",
-						File:      relPath,
-						Line:      keyLineNo,
-						Posture:   d.Posture,
-					})
-					if d.Reason != "" {
-						exempt, exemptNote := hasInlineExemption(lines[j])
-						fp.Findings = append(fp.Findings, model.Finding{
-							Fingerprint: policy.Fingerprint(policy.RuleIaCWeak, relPath, "cfn-kms:"+spec),
-							RuleID:      policy.RuleIaCWeak, File: relPath, Line: keyLineNo,
-							Message:     fmt.Sprintf("CloudFormation AWS::KMS::Key KeySpec %q violates policy: %s", spec, d.Reason),
-							Remediation: "Use `ML_DSA_65`/`ML_DSA_87` or interim `ECC_NIST_P384`/`RSA_3072`.",
-							Severity:    model.SeverityError, Posture: d.Posture,
-							Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-						})
-					}
-					break
-				}
-			}
-		}
-	}
-}
-
-func scanK8sAndHelm(relPath string, lines []string, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
-	for idx, rawLine := range lines {
-		lineNo := idx + 1
-		line := stripYAMLLineComment(rawLine)
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			continue
 		}
-		exempt, exemptNote := hasInlineExemption(rawLine)
+		exempt, exemptNote := hasInlineExemption(origLines[idx])
 
 		if m := reK8sSSLProtos.FindStringSubmatch(line); m != nil {
 			val := strings.TrimSpace(m[1])
