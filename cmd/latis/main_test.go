@@ -1,0 +1,505 @@
+package main_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"time"
+)
+
+var latisBin string
+
+type cliResult struct {
+	exitCode int
+	stdout   string
+	stderr   string
+}
+
+func TestMain(m *testing.M) {
+	tmpDir, err := os.MkdirTemp("", "latis-cli-test-*")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mktemp for latis binary: %v\n", err)
+		os.Exit(1)
+	}
+
+	binPath := filepath.Join(tmpDir, "latis")
+	if runtime.GOOS == "windows" {
+		binPath += ".exe"
+	}
+
+	buildCmd := exec.CommandContext(context.Background(), "go", "build", "-o", binPath, ".")
+	if out, buildErr := buildCmd.CombinedOutput(); buildErr != nil {
+		_ = os.RemoveAll(tmpDir)
+		fmt.Fprintf(os.Stderr, "build latis binary: %v\n%s", buildErr, out)
+		os.Exit(1)
+	}
+
+	latisBin = binPath
+	code := m.Run()
+	_ = os.RemoveAll(tmpDir)
+	os.Exit(code)
+}
+
+func runLatis(t *testing.T, workDir string, args ...string) cliResult {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), latisBin, args...)
+	cmd.Dir = workDir
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	err := cmd.Run()
+	code := 0
+	if err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			t.Fatalf("exec latis %v failed unexpectedly: %v", args, err)
+		}
+		code = exitErr.ExitCode()
+	}
+	return cliResult{
+		exitCode: code,
+		stdout:   stdout.String(),
+		stderr:   stderr.String(),
+	}
+}
+
+func assertExitCode(t *testing.T, res cliResult, want int) {
+	t.Helper()
+	if res.exitCode != want {
+		t.Fatalf("exit code = %d, want %d\nstdout:\n%s\nstderr:\n%s", res.exitCode, want, res.stdout, res.stderr)
+	}
+}
+
+func writeTestFile(t *testing.T, root, rel, content string) string {
+	t.Helper()
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(full), err)
+	}
+	if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+		t.Fatalf("write %s: %v", full, err)
+	}
+	return full
+}
+
+func generateLoopbackCert(t *testing.T, curve elliptic.Curve, cn string) tls.Certificate {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(curve, rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: cn},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("create certificate: %v", err)
+	}
+	return tls.Certificate{
+		Certificate: [][]byte{der},
+		PrivateKey:  priv,
+	}
+}
+
+func startLoopbackTLS(t *testing.T, cert tls.Certificate, curves []tls.CurveID) net.Listener {
+	t.Helper()
+	ctx := t.Context()
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates:     []tls.Certificate{cert},
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: curves,
+	})
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			if tc, ok := conn.(*tls.Conn); ok {
+				_ = tc.HandshakeContext(ctx)
+			}
+			_ = conn.Close()
+		}
+	}()
+	return ln
+}
+
+func TestCLITopLevelExitCodes(t *testing.T) {
+	workDir := t.TempDir()
+
+	t.Run("no_args_usage_exit_2", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir), 2)
+	})
+	t.Run("unknown_command_exit_2", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "nonexistent-cmd"), 2)
+	})
+	t.Run("version_exit_0", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "version"), 0)
+	})
+	t.Run("help_exit_0", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "help"), 0)
+	})
+}
+
+func TestCLIScanExitCodes(t *testing.T) {
+	workDir := t.TempDir()
+
+	cleanRepo := filepath.Join(workDir, "clean")
+	writeTestFile(t, cleanRepo, "nginx/pqc.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+
+	vulnRepo := filepath.Join(workDir, "vulnerable")
+	writeTestFile(t, vulnRepo, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n")
+
+	t.Run("clean_repo_fail_on_error_exit_0", func(t *testing.T) {
+		cbomPath := filepath.Join(workDir, "clean.cbom.json")
+		sarifPath := filepath.Join(workDir, "clean.sarif")
+		res := runLatis(t, workDir, "scan", cleanRepo, "--fail-on-error", "--cbom", cbomPath, "--sarif", sarifPath)
+		assertExitCode(t, res, 0)
+		if _, err := os.Stat(cbomPath); err != nil {
+			t.Fatalf("expected CBOM output at %s: %v", cbomPath, err)
+		}
+		if _, err := os.Stat(sarifPath); err != nil {
+			t.Fatalf("expected SARIF output at %s: %v", sarifPath, err)
+		}
+	})
+
+	t.Run("vulnerable_repo_without_fail_on_error_exit_0", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "scan", vulnRepo), 0)
+	})
+
+	t.Run("vulnerable_repo_with_fail_on_error_exit_1", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "scan", vulnRepo, "--fail-on-error"), 1)
+	})
+
+	t.Run("missing_repo_exit_1", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "scan", filepath.Join(workDir, "does-not-exist")), 1)
+	})
+
+	t.Run("invalid_policy_exit_2", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "scan", cleanRepo, "--policy", "invalid-policy"), 2)
+	})
+
+	t.Run("unknown_flag_exit_2", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "scan", "--unknown-flag"), 2)
+	})
+}
+
+func TestCLIDiffExitCodes(t *testing.T) {
+	workDir := t.TempDir()
+	repo := filepath.Join(workDir, "repo")
+	if err := os.MkdirAll(repo, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	mustGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+
+	mustGit("init", "-b", "main")
+	mustGit("config", "user.name", "Latis Test")
+	mustGit("config", "user.email", "test@latis.invalid")
+	mustGit("config", "commit.gpgsign", "false")
+
+	writeTestFile(t, repo, "nginx/pqc.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+	writeTestFile(t, repo, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n")
+	writeTestFile(t, repo, "deploy/Dockerfile.legacy", "FROM alpine:3.19\nRUN apk add openssl=3.0.13-r0\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "base")
+
+	mustGit("checkout", "-b", "pr-clean")
+	writeTestFile(t, repo, "nginx/extra.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+	mustGit("add", "nginx/extra.conf")
+	mustGit("commit", "-m", "add pqc config")
+
+	mustGit("checkout", "main")
+	mustGit("checkout", "-b", "pr-downgrade")
+	writeTestFile(t, repo, "nginx/pqc.conf", "server {\n  ssl_protocols TLSv1.2 TLSv1.3;\n  ssl_ecdh_curve prime256v1:X25519;\n}\n")
+	mustGit("commit", "-am", "downgrade tls")
+
+	mustGit("checkout", "main")
+	mustGit("checkout", "-b", "pr-compat")
+	writeTestFile(t, repo, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+	mustGit("commit", "-am", "upgrade without openssl bump")
+
+	t.Run("clean_range_exit_0", func(t *testing.T) {
+		sarifPath := filepath.Join(workDir, "diff.sarif")
+		mdPath := filepath.Join(workDir, "diff.md")
+		res := runLatis(t, workDir, "diff", repo, "--range", "main..pr-clean", "--sarif", sarifPath, "--pr-comment", mdPath)
+		assertExitCode(t, res, 0)
+		if _, err := os.Stat(sarifPath); err != nil {
+			t.Fatalf("expected SARIF output at %s: %v", sarifPath, err)
+		}
+		if _, err := os.Stat(mdPath); err != nil {
+			t.Fatalf("expected PR comment output at %s: %v", mdPath, err)
+		}
+	})
+
+	t.Run("downgrade_exit_1", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "diff", repo, "--range", "main..pr-downgrade"), 1)
+	})
+
+	t.Run("compat_risk_without_flag_exit_0", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "diff", repo, "--range", "main..pr-compat"), 0)
+	})
+
+	t.Run("compat_risk_with_fail_on_compat_exit_1", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "diff", repo, "--range", "main..pr-compat", "--fail-on-compat"), 1)
+	})
+
+	t.Run("invalid_range_exit_1", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "diff", repo, "--range", "main..nonexistent-ref"), 1)
+	})
+
+	t.Run("invalid_policy_exit_2", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "diff", repo, "--range", "main..pr-clean", "--policy", "invalid-policy"), 2)
+	})
+
+	t.Run("unknown_flag_exit_2", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "diff", "--unknown-flag"), 2)
+	})
+}
+
+func TestCLIVerifyExitCodes(t *testing.T) {
+	workDir := t.TempDir()
+
+	p384Cert := generateLoopbackCert(t, elliptic.P384(), "verify-pqc.local")
+	pqcLn := startLoopbackTLS(t, p384Cert, []tls.CurveID{tls.X25519MLKEM768})
+	classicLn := startLoopbackTLS(t, p384Cert, []tls.CurveID{tls.X25519})
+
+	t.Run("loopback_exit_0", func(t *testing.T) {
+		res := runLatis(t, workDir, "verify", "--loopback")
+		assertExitCode(t, res, 0)
+		var report struct {
+			LoopbackPQC *struct {
+				PQCKEXActive bool `json:"pqc_kex_active"`
+			} `json:"loopback_pqc"`
+			LoopbackClassic *struct {
+				PQCKEXActive bool `json:"pqc_kex_active"`
+			} `json:"loopback_classical_downgrade"`
+		}
+		if err := json.Unmarshal([]byte(res.stdout), &report); err != nil {
+			t.Fatalf("parse verify JSON output: %v\n%s", err, res.stdout)
+		}
+		if report.LoopbackPQC == nil || !report.LoopbackPQC.PQCKEXActive {
+			t.Fatalf("expected loopback PQC probe active, got %+v", report.LoopbackPQC)
+		}
+		if report.LoopbackClassic == nil || report.LoopbackClassic.PQCKEXActive {
+			t.Fatalf("expected loopback classic probe inactive, got %+v", report.LoopbackClassic)
+		}
+	})
+
+	t.Run("tls_pqc_loopback_exit_0", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "verify", "--tls", pqcLn.Addr().String(), "--insecure"), 0)
+	})
+
+	t.Run("tls_classical_loopback_exit_1", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "verify", "--tls", classicLn.Addr().String(), "--insecure"), 1)
+	})
+
+	t.Run("unknown_flag_exit_2", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "verify", "--unknown-flag"), 2)
+	})
+}
+
+func TestCLIProbeExitCodes(t *testing.T) {
+	workDir := t.TempDir()
+
+	p384Cert := generateLoopbackCert(t, elliptic.P384(), "probe-pqc.local")
+	p256Cert := generateLoopbackCert(t, elliptic.P256(), "probe-classic.local")
+	pqcLn := startLoopbackTLS(t, p384Cert, []tls.CurveID{tls.X25519MLKEM768})
+	classicLn := startLoopbackTLS(t, p256Cert, []tls.CurveID{tls.X25519})
+
+	t.Run("pqc_loopback_fail_on_error_exit_0", func(t *testing.T) {
+		cbomPath := filepath.Join(workDir, "probe.cbom.json")
+		sarifPath := filepath.Join(workDir, "probe.sarif")
+		res := runLatis(t, workDir, "probe", "tls://"+pqcLn.Addr().String(), "--insecure", "--fail-on-error", "--cbom", cbomPath, "--sarif", sarifPath)
+		assertExitCode(t, res, 0)
+		if _, err := os.Stat(cbomPath); err != nil {
+			t.Fatalf("expected CBOM output at %s: %v", cbomPath, err)
+		}
+		if _, err := os.Stat(sarifPath); err != nil {
+			t.Fatalf("expected SARIF output at %s: %v", sarifPath, err)
+		}
+	})
+
+	t.Run("classical_loopback_without_fail_on_error_exit_0", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "probe", "tls://"+classicLn.Addr().String(), "--insecure"), 0)
+	})
+
+	t.Run("classical_loopback_with_fail_on_error_exit_1", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "probe", "tls://"+classicLn.Addr().String(), "--insecure", "--fail-on-error"), 1)
+	})
+
+	t.Run("missing_targets_exit_2", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "probe"), 2)
+	})
+
+	t.Run("invalid_scheme_exit_2", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "probe", "http://127.0.0.1:1"), 2)
+	})
+
+	t.Run("invalid_policy_exit_2", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "probe", "tls://"+pqcLn.Addr().String(), "--policy", "invalid-policy"), 2)
+	})
+
+	t.Run("unknown_flag_exit_2", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "probe", "--unknown-flag"), 2)
+	})
+}
+
+func TestCLIInitExitCodes(t *testing.T) {
+	workDir := t.TempDir()
+	targetRepo := filepath.Join(workDir, "target-repo")
+	if err := os.MkdirAll(targetRepo, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("valid_target_exit_0", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "init", targetRepo, "--target", "github-actions"), 0)
+		gatePath := filepath.Join(targetRepo, ".github", "workflows", "latis-pqc-gate.yml")
+		if _, err := os.Stat(gatePath); err != nil {
+			t.Fatalf("expected generated workflow at %s: %v", gatePath, err)
+		}
+	})
+
+	t.Run("invalid_target_exit_1", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "init", targetRepo, "--target", "nonexistent"), 1)
+	})
+
+	t.Run("unknown_flag_exit_2", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "init", "--unknown-flag"), 2)
+	})
+}
+
+func TestCLIRollupExitCodes(t *testing.T) {
+	workDir := t.TempDir()
+	repoDir := filepath.Join(workDir, "repo")
+	writeTestFile(t, repoDir, "nginx/pqc.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+
+	cbomDir := filepath.Join(workDir, "cboms")
+	if err := os.MkdirAll(cbomDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	cbomPath := filepath.Join(cbomDir, "repo.cbom.json")
+	assertExitCode(t, runLatis(t, workDir, "scan", repoDir, "--cbom", cbomPath), 0)
+
+	t.Run("valid_cbom_dir_exit_0", func(t *testing.T) {
+		ndjsonPath := filepath.Join(workDir, "estate.ndjson")
+		sqlPath := filepath.Join(workDir, "estate.sql")
+		assertExitCode(t, runLatis(t, workDir, "rollup", "--dir", cbomDir, "--ndjson", ndjsonPath, "--sql", sqlPath), 0)
+		if _, err := os.Stat(ndjsonPath); err != nil {
+			t.Fatalf("expected NDJSON output at %s: %v", ndjsonPath, err)
+		}
+		if _, err := os.Stat(sqlPath); err != nil {
+			t.Fatalf("expected DuckDB SQL output at %s: %v", sqlPath, err)
+		}
+	})
+
+	t.Run("missing_dir_exit_1", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "rollup", "--dir", filepath.Join(workDir, "missing-dir")), 1)
+	})
+
+	t.Run("no_inputs_exit_2", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "rollup"), 2)
+	})
+
+	t.Run("malformed_cbom_exit_2", func(t *testing.T) {
+		badPath := writeTestFile(t, workDir, "bad.cbom.json", "{not-valid-json")
+		assertExitCode(t, runLatis(t, workDir, "rollup", badPath), 2)
+	})
+
+	t.Run("unknown_flag_exit_2", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "rollup", "--unknown-flag"), 2)
+	})
+}
+
+func TestCLIFeedbackExitCodes(t *testing.T) {
+	workDir := t.TempDir()
+	repoDir := filepath.Join(workDir, "repo")
+	if err := os.MkdirAll(repoDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("valid_set_exit_0", func(t *testing.T) {
+		res := runLatis(t, workDir,
+			"feedback", "set",
+			"--repo", repoDir,
+			"--fingerprint", "latis-abc12345",
+			"--status", "false_positive",
+			"--rule", "LATIS-TLS-001",
+			"--file", "nginx/legacy.conf",
+			"--reason", "external client requires fallback",
+			"--expires", "2027-06-30",
+		)
+		assertExitCode(t, res, 0)
+		ledgerPath := filepath.Join(repoDir, ".latis", "feedback.json")
+		if _, err := os.Stat(ledgerPath); err != nil {
+			t.Fatalf("expected feedback ledger at %s: %v", ledgerPath, err)
+		}
+	})
+
+	t.Run("corrupt_ledger_exit_1", func(t *testing.T) {
+		brokenRepo := filepath.Join(workDir, "broken-repo")
+		writeTestFile(t, brokenRepo, ".latis/feedback.json", "{corrupt-json")
+		res := runLatis(t, workDir,
+			"feedback", "set",
+			"--repo", brokenRepo,
+			"--fingerprint", "latis-abc12345",
+			"--status", "useful",
+		)
+		assertExitCode(t, res, 1)
+	})
+
+	t.Run("missing_subcommand_exit_2", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "feedback"), 2)
+	})
+
+	t.Run("missing_required_flags_exit_2", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "feedback", "set", "--repo", repoDir), 2)
+	})
+
+	t.Run("invalid_status_exit_2", func(t *testing.T) {
+		res := runLatis(t, workDir,
+			"feedback", "set",
+			"--repo", repoDir,
+			"--fingerprint", "latis-abc12345",
+			"--status", "not-a-valid-status",
+		)
+		assertExitCode(t, res, 2)
+	})
+
+	t.Run("unknown_flag_exit_2", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "feedback", "set", "--unknown-flag"), 2)
+	})
+}
