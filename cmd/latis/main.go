@@ -9,16 +9,17 @@ import (
 	"strings"
 	"time"
 
-	"github.com/latis-sh/latis/internal/adapters"
-	"github.com/latis-sh/latis/internal/diffgate"
-	"github.com/latis-sh/latis/internal/model"
-	"github.com/latis-sh/latis/internal/output"
-	"github.com/latis-sh/latis/internal/policy"
-	"github.com/latis-sh/latis/internal/scanner"
-	"github.com/latis-sh/latis/internal/verify"
+	"github.com/mattpjohnston/latis/internal/adapters"
+	"github.com/mattpjohnston/latis/internal/diffgate"
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/output"
+	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/rollup"
+	"github.com/mattpjohnston/latis/internal/scanner"
+	"github.com/mattpjohnston/latis/internal/verify"
 )
 
-const version = "0.1.0-dev"
+var version = "0.1.0-dev"
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -47,6 +48,8 @@ func run(args []string) int {
 		exitCode, err = runInit(args[1:])
 	case "feedback":
 		exitCode, err = runFeedback(args[1:])
+	case "rollup":
+		exitCode, err = runRollup(args[1:])
 	case "version", "-v", "--version":
 		fmt.Printf("latis %s\n", version)
 		return 0
@@ -77,6 +80,7 @@ Usage:
   latis diff [path] [flags]      PR posture-delta downgrade gate (base..head)
   latis verify [flags]           Live native Go TLS 1.3 ML-KEM probe, loopback test & rootless sshd -T
   latis init [path] [flags]      Generate thin adapters (agentskills, codex, claude, agy, copilot, github-actions, gitlab, grok-build)
+  latis rollup [files...]        Aggregate multi-repo CycloneDX CBOMs into estate summary, NDJSON & DuckDB SQL
   latis feedback set [flags]     Record 3-state human triage/waiver in .latis/feedback.json
   latis version                  Print version`)
 }
@@ -331,6 +335,59 @@ func runFeedback(args []string) (int, error) {
 		return 1, err
 	}
 	fmt.Printf("saved feedback for %s (%s) in %s\n", *fp, *status, policy.LedgerPath(*repo))
+	return 0, nil
+}
+
+func runRollup(args []string) (int, error) {
+	fs := flag.NewFlagSet("rollup", flag.ContinueOnError)
+	dir := fs.String("dir", "", "directory containing *.json CycloneDX CBOM files")
+	ndjsonPath := fs.String("ndjson", "", "write flat estate NDJSON for DuckDB read_json_auto")
+	sqlPath := fs.String("sql", "", "write DuckDB SQL table and view definitions")
+
+	if err := fs.Parse(args); err != nil {
+		return 2, err
+	}
+
+	paths := append([]string{}, fs.Args()...)
+	if *dir != "" {
+		entries, err := os.ReadDir(*dir)
+		if err != nil {
+			return 1, err
+		}
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
+				paths = append(paths, *dir+string(os.PathSeparator)+e.Name())
+			}
+		}
+	}
+
+	sum, err := rollup.AggregateFiles(paths)
+	if err != nil {
+		return 2, err
+	}
+
+	if *ndjsonPath != "" {
+		b, err := rollup.RenderNDJSON(sum.Assets)
+		if err != nil {
+			return 1, err
+		}
+		if err := os.WriteFile(*ndjsonPath, b, 0o600); err != nil {
+			return 1, err
+		}
+	}
+	if *sqlPath != "" {
+		targetNDJSON := *ndjsonPath
+		if targetNDJSON == "" {
+			targetNDJSON = "estate-assets.ndjson"
+		}
+		if err := os.WriteFile(*sqlPath, []byte(rollup.RenderDuckDBSQL(targetNDJSON)), 0o600); err != nil {
+			return 1, err
+		}
+	}
+
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(sum)
 	return 0, nil
 }
 
