@@ -56,4 +56,4 @@ formatters:
   settings:
     goimports:
       local-prefixes:
-        - github.com/latis-sh/latis
+        - github.com/mattpjohnston/latis

@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/latis-sh/latis/internal/model"
-	"github.com/latis-sh/latis/internal/output"
-	"github.com/latis-sh/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/output"
+	"github.com/mattpjohnston/latis/internal/policy"
 )
 
 func TestRenderCBOMAndSARIF(t *testing.T) {

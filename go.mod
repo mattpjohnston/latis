@@ -1,3 +1,3 @@
-module github.com/latis-sh/latis
+module github.com/mattpjohnston/latis
 
 go 1.26

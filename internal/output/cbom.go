@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/latis-sh/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/model"
 )
 
 type cbomDoc struct {

@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/latis-sh/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/model"
 )
 
 // RenderPRMarkdown builds a concise zero-GHAS PR comment summarizing regressions and

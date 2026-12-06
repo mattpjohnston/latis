@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/latis-sh/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/model"
 )
 
 // Canonical RuleID constants shared across scanners, diff-gate, and SARIF output.

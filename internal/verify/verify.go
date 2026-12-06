@@ -19,8 +19,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/latis-sh/latis/internal/policy"
-	"github.com/latis-sh/latis/internal/scanner"
+	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/scanner"
 )
 
 // TLSProbeResult captures ground-truth wire-level TLS handshake negotiation.

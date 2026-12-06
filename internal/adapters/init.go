@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/latis-sh/latis/skills"
+	"github.com/mattpjohnston/latis/skills"
 )
 
 // ValidTargets enumerates supported peer platform adapters.
@@ -195,22 +195,27 @@ const copilotSetupWorkflow = `name: Copilot Setup Steps
 on:
   workflow_dispatch:
 
+env:
+  LATIS_REPO: mattpjohnston/latis
+  LATIS_VERSION: 0.1.0-rc.1
+
 jobs:
   copilot-setup-steps:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Go toolchain for Latis
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.26'
-      - name: Build or install pinned Latis binary (zero external MCP required)
+      - name: Install pinned Latis release binary with SHA-256 verification (zero external MCP)
+        env:
+          GH_TOKEN: ${{ secrets.LATIS_DOWNLOAD_TOKEN || github.token }}
         run: |
-          if [ -f go.mod ] && grep -q 'github.com/latis-sh/latis' go.mod; then
-            go build -o /usr/local/bin/latis ./cmd/latis
-          else
-            echo "Replace with pinned release binary download + SHA256 check in production"
-          fi
+          set -euo pipefail
+          ARCHIVE="latis_${LATIS_VERSION}_linux_amd64.tar.gz"
+          gh release download "v${LATIS_VERSION}" -R "${LATIS_REPO}" -p "${ARCHIVE}" -p "checksums.txt" --clobber
+          grep "  ${ARCHIVE}\$" checksums.txt | sha256sum -c -
+          tar -xzf "${ARCHIVE}" latis
+          sudo install -m 0755 latis /usr/local/bin/latis
+          rm -f "${ARCHIVE}" checksums.txt latis
+          latis version
 `
 
 const githubActionsGate = `name: Latis PQC PR Gate
@@ -223,6 +228,10 @@ permissions:
   pull-requests: write
   security-events: write
 
+env:
+  LATIS_REPO: mattpjohnston/latis
+  LATIS_VERSION: 0.1.0-rc.1
+
 jobs:
   pqc-diff-gate:
     runs-on: ubuntu-latest
@@ -231,12 +240,18 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.26'
-
-      - name: Install Latis
-        run: go install github.com/latis-sh/latis/cmd/latis@latest
+      - name: Install pinned Latis release binary with SHA-256 verification
+        env:
+          GH_TOKEN: ${{ secrets.LATIS_DOWNLOAD_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="latis_${LATIS_VERSION}_linux_amd64.tar.gz"
+          gh release download "v${LATIS_VERSION}" -R "${LATIS_REPO}" -p "${ARCHIVE}" -p "checksums.txt" --clobber
+          grep "  ${ARCHIVE}\$" checksums.txt | sha256sum -c -
+          tar -xzf "${ARCHIVE}" latis
+          sudo install -m 0755 latis /usr/local/bin/latis
+          rm -f "${ARCHIVE}" checksums.txt latis
+          latis version
 
       - name: Run deterministic PQC posture-delta gate
         id: latis
@@ -290,13 +305,22 @@ jobs:
 `
 
 const gitlabCIGate = `latis-pqc-gate:
-  image: golang:1.26-alpine
+  image: alpine:3.22
   stage: test
+  variables:
+    LATIS_REPO: mattpjohnston/latis
+    LATIS_VERSION: 0.1.0-rc.1
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
   script:
-    - apk add --no-cache git
-    - go install github.com/latis-sh/latis/cmd/latis@latest
+    - apk add --no-cache git curl tar
+    - ARCHIVE="latis_${LATIS_VERSION}_linux_amd64.tar.gz"
+    - BASE_URL="https://github.com/${LATIS_REPO}/releases/download/v${LATIS_VERSION}"
+    - curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${ARCHIVE}"
+    - curl -fsSL "${BASE_URL}/checksums.txt" -o checksums.txt
+    - grep "  ${ARCHIVE}\$" checksums.txt | sha256sum -c -
+    - tar -xzf "${ARCHIVE}" latis
+    - install -m 0755 latis /usr/local/bin/latis
     - git fetch origin "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
     - latis diff . --range "origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}..HEAD" --sarif latis-mr.sarif --fail-on-compat
   artifacts:

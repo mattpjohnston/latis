@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/latis-sh/latis/internal/model"
-	"github.com/latis-sh/latis/internal/policy"
-	"github.com/latis-sh/latis/internal/scanner"
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/scanner"
 )
 
 // EvaluateRange runs deterministic posture-delta PR downgrade gating across base..head.

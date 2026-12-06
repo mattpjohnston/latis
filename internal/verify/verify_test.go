@@ -3,7 +3,7 @@ package verify_test
 import (
 	"testing"
 
-	"github.com/latis-sh/latis/internal/verify"
+	"github.com/mattpjohnston/latis/internal/verify"
 )
 
 func TestLoopbackSelfTest(t *testing.T) {

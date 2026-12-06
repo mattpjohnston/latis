@@ -3,8 +3,8 @@ package output
 import (
 	"encoding/json"
 
-	"github.com/latis-sh/latis/internal/model"
-	"github.com/latis-sh/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/policy"
 )
 
 type sarifLog struct {
@@ -118,7 +118,7 @@ func RenderSARIF(findings []model.Finding, toolVersion string) ([]byte, error) {
 				Driver: sarifDriver{
 					Name:           "latis",
 					Version:        toolVersion,
-					InformationURI: "https://github.com/latis-sh/latis",
+					InformationURI: "https://github.com/mattpjohnston/latis",
 					Rules:          rules,
 				},
 			},
