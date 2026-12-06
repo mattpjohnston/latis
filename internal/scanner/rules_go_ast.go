@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -13,6 +14,9 @@ import (
 )
 
 var (
+	reGoDebugNoMLKEM = regexp.MustCompile(`GODEBUG[^"\n]*tlsmlkem=0`)
+	reSymCrypto      = regexp.MustCompile(`\b(AES-256-GCM|aes\.NewCipher|cipher\.NewGCM|sha512\.Sum384|sha256\.New|hmac\.New)\b`)
+
 	ianaPQCGroups = map[uint64]string{
 		4587: "SecP256r1MLKEM768",
 		4588: "X25519MLKEM768",
@@ -32,32 +36,8 @@ var (
 	}
 )
 
-func scanGoAST(relPath string, content string, lines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset) bool {
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, relPath, content, parser.ParseComments)
-	if err != nil {
-		return false
-	}
-
+func scanGoFile(relPath string, content string, lines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset) {
 	isTest := isTestPath(relPath) || strings.HasSuffix(relPath, "_test.go")
-	importsTLS := false
-	importsSym := false
-	for _, imp := range file.Imports {
-		pathVal, unqErr := strconv.Unquote(imp.Path.Value)
-		if unqErr != nil {
-			continue
-		}
-		switch pathVal {
-		case "crypto/tls":
-			importsTLS = true
-		case "crypto/aes", "crypto/hmac", "crypto/sha512", "crypto/sha256":
-			importsSym = true
-		}
-	}
-
-	if importsSym {
-		inventoryGoSymmetric(relPath, lines, assets)
-	}
 
 	for idx, line := range lines {
 		if strings.HasPrefix(strings.TrimSpace(line), "//") {
@@ -82,8 +62,33 @@ func scanGoAST(relPath string, content string, lines []string, pol policy.Policy
 		}
 	}
 
+	fset := token.NewFileSet()
+	file, _ := parser.ParseFile(fset, relPath, content, parser.ParseComments|parser.AllErrors)
+	if file == nil {
+		return
+	}
+
+	importsTLS := false
+	importsSym := false
+	for _, imp := range file.Imports {
+		pathVal, unqErr := strconv.Unquote(imp.Path.Value)
+		if unqErr != nil {
+			continue
+		}
+		switch pathVal {
+		case "crypto/tls":
+			importsTLS = true
+		case "crypto/aes", "crypto/hmac", "crypto/sha512", "crypto/sha256":
+			importsSym = true
+		}
+	}
+
+	if importsSym {
+		inventoryGoSymmetric(relPath, lines, assets)
+	}
+
 	if !importsTLS {
-		return true
+		return
 	}
 
 	hasTLSConfigLit := false
@@ -158,8 +163,6 @@ func scanGoAST(relPath string, content string, lines []string, pol policy.Policy
 			IsTest:      isTest,
 		})
 	}
-
-	return true
 }
 
 func inspectGoTLSVersionExpr(relPath string, lineNo int, field string, expr ast.Expr, exempt bool, exemptNote string, isTest bool, fp *model.FilePosture, assets *[]model.Asset) {
