@@ -15,35 +15,49 @@ var (
 	rePyRSAKeySize = regexp.MustCompile(`\bkey_size\s*=\s*(\d+)`)
 	rePyCurveWeak  = regexp.MustCompile(`\bec\.(SECP256R1|SECP256K1|SECP224R1|SECP192R1)\s*\(`)
 	rePyCurveStop  = regexp.MustCompile(`\bec\.(SECP384R1|SECP521R1)\s*\(`)
-	rePyMLDSA      = regexp.MustCompile(`(?i)\b(ml-?dsa-?(?:44|65|87))`)
-	reJWTAlg       = regexp.MustCompile(`algorithm\s*[:=]\s*["'](RS256|ES256|PS256|EdDSA|ES384|ES512|RS384|RS512|PS384|PS512|ML-DSA-\d+)["']`)
+	rePyMLDSACall  = regexp.MustCompile(`(?i)\b(?:mldsa\.)?MLDSA(44|65|87)(?:PrivateKey|PublicKey)?(?:\.generate)?\s*\(`)
+	rePyOQSSig     = regexp.MustCompile(`(?i)\boqs\.Signature\s*\(\s*["'](ML-DSA-(?:44|65|87))["']`)
+	reJWTAlg       = regexp.MustCompile(`\balgorithm\s*[:=]\s*["'](RS256|ES256|PS256|EdDSA|ES384|ES512|RS384|RS512|PS384|PS512|ML-DSA-\d+)["']`)
 
 	reNodeECDHCurve = regexp.MustCompile(`\becdhCurve\s*:\s*["']([^"']+)["']`)
 	reNodeModulus   = regexp.MustCompile(`\bmodulusLength\s*:\s*(\d+)`)
 	reNodeNamedCrv  = regexp.MustCompile(`\bnamedCurve\s*:\s*["'](P-256|prime256v1|secp256r1|secp256k1|Ed25519|P-384|secp384r1|P-521|secp521r1)["']`)
-	reNodeMLDSA     = regexp.MustCompile(`(?i)["'](ml-dsa-(?:44|65|87))["']`)
+	reNodeMLDSACall = regexp.MustCompile(`(?i)\b(?:generateKeyPair(?:Sync)?|generateKey|sign|verify|createSign|createVerify|importPKCS8|importSPKI|setProtectedHeader)\s*\([^;\n]*["'](ml-dsa-(?:44|65|87))["']`)
 
 	reJavaRSAInit  = regexp.MustCompile(`\.initialize\s*\(\s*(\d+)\b`)
-	reJavaCurve    = regexp.MustCompile(`ECGenParameterSpec\s*\(\s*["'](secp256r1|prime256v1|secp256k1|secp384r1|secp521r1)["']`)
-	reJavaTLS      = regexp.MustCompile(`SSLContext\.getInstance\s*\(\s*["'](TLSv1\.3|TLSv1\.2|TLSv1\.1|TLSv1)["']`)
-	reJavaSig      = regexp.MustCompile(`Signature\.getInstance\s*\(\s*["'](SHA256withRSA|SHA256withECDSA|Ed25519|SHA384withECDSA|SHA512withECDSA|SHA384withRSA|SHA512withRSA|ML-DSA(?:-(?:44|65|87))?)["']`)
-	reJavaMLDSAGen = regexp.MustCompile(`KeyPairGenerator\.getInstance\s*\(\s*["'](ML-DSA(?:-(?:44|65|87))?)["']`)
+	reJavaCurve    = regexp.MustCompile(`\bECGenParameterSpec\s*\(\s*["'](secp256r1|prime256v1|secp256k1|secp384r1|secp521r1)["']`)
+	reJavaTLS      = regexp.MustCompile(`\bSSLContext\.getInstance\s*\(\s*["'](TLSv1\.3|TLSv1\.2|TLSv1\.1|TLSv1)["']`)
+	reJavaSig      = regexp.MustCompile(`\bSignature\.getInstance\s*\(\s*["'](SHA256withRSA|SHA256withECDSA|Ed25519|SHA384withECDSA|SHA512withECDSA|SHA384withRSA|SHA512withRSA|ML-DSA(?:-(?:44|65|87))?)["']`)
+	reJavaMLDSAGen = regexp.MustCompile(`\bKeyPairGenerator\.getInstance\s*\(\s*["'](ML-DSA(?:-(?:44|65|87))?)["']`)
 
 	reRustRingProv  = regexp.MustCompile(`\brustls::crypto::ring\b`)
 	reRustAwsLCProv = regexp.MustCompile(`\brustls::crypto::aws_lc_rs\b`)
 )
 
-func scanAppSource(relPath string, lines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset) {
+func scanAppSource(relPath string, origLines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset) {
 	ext := strings.ToLower(filepath.Ext(relPath))
 	isTest := isTestPath(relPath)
 
-	for idx, line := range lines {
+	var cleanLines []string
+	switch ext {
+	case ".py":
+		cleanLines = strings.Split(stripPythonCommentsAndDocstrings(strings.Join(origLines, "\n")), "\n")
+	case ".js", ".ts", ".mjs", ".cjs", ".java", ".kt", ".rs":
+		cleanLines = strings.Split(stripCStyleComments(strings.Join(origLines, "\n")), "\n")
+	default:
+		return
+	}
+
+	for idx, line := range cleanLines {
 		lineNo := idx + 1
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "//") {
+		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		exempt, exemptNote := hasInlineExemption(line)
+		var exempt bool
+		var exemptNote string
+		if idx < len(origLines) {
+			exempt, exemptNote = hasInlineExemption(origLines[idx])
+		}
 
 		switch ext {
 		case ".py":
@@ -58,8 +72,190 @@ func scanAppSource(relPath string, lines []string, pol policy.Policy, fp *model.
 	}
 }
 
+// stripPythonCommentsAndDocstrings blanks # comments outside quotes and triple-quoted string blocks,
+// preserving newlines so line numbers remain exact.
+func stripPythonCommentsAndDocstrings(src string) string {
+	b := []byte(src)
+	n := len(b)
+	inSingle := false
+	inDouble := false
+	for i := 0; i < n; i++ {
+		if inSingle {
+			if b[i] == '\\' && i+1 < n {
+				i++
+				continue
+			}
+			if b[i] == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			if b[i] == '\\' && i+1 < n {
+				i++
+				continue
+			}
+			if b[i] == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if i+2 < n && ((b[i] == '"' && b[i+1] == '"' && b[i+2] == '"') || (b[i] == '\'' && b[i+1] == '\'' && b[i+2] == '\'')) {
+			q := b[i]
+			b[i], b[i+1], b[i+2] = ' ', ' ', ' '
+			i += 3
+			for i < n {
+				if b[i] == '\\' && i+1 < n {
+					if b[i] != '\n' {
+						b[i] = ' '
+					}
+					if b[i+1] != '\n' {
+						b[i+1] = ' '
+					}
+					i += 2
+					continue
+				}
+				if i+2 < n && b[i] == q && b[i+1] == q && b[i+2] == q {
+					b[i], b[i+1], b[i+2] = ' ', ' ', ' '
+					i += 2
+					break
+				}
+				if b[i] != '\n' {
+					b[i] = ' '
+				}
+				i++
+			}
+			continue
+		}
+		switch b[i] {
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '#':
+			for i < n && b[i] != '\n' {
+				b[i] = ' '
+				i++
+			}
+		}
+	}
+	return string(b)
+}
+
+// stripCStyleComments blanks // and /* ... */ comments outside string literals while preserving newlines.
+func stripCStyleComments(src string) string {
+	b := []byte(src)
+	n := len(b)
+	var quote byte
+	for i := 0; i < n; i++ {
+		if quote != 0 {
+			if b[i] == '\\' && i+1 < n {
+				i++
+				continue
+			}
+			if b[i] == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch {
+		case b[i] == '"' || b[i] == '\'' || b[i] == '`':
+			quote = b[i]
+		case b[i] == '/' && i+1 < n && b[i+1] == '/':
+			for i < n && b[i] != '\n' {
+				b[i] = ' '
+				i++
+			}
+		case b[i] == '/' && i+1 < n && b[i+1] == '*':
+			b[i] = ' '
+			b[i+1] = ' '
+			i += 2
+			for i < n {
+				if b[i] == '*' && i+1 < n && b[i+1] == '/' {
+					b[i] = ' '
+					b[i+1] = ' '
+					i++
+					break
+				}
+				if b[i] != '\n' {
+					b[i] = ' '
+				}
+				i++
+			}
+		}
+	}
+	return string(b)
+}
+
+// blankQuotedLiterals replaces the interior of quoted strings with spaces so identifier/call regexes
+// cannot be spoofed by code placed inside a string literal.
+func blankQuotedLiterals(line string) string {
+	b := []byte(line)
+	var quote byte
+	for i := 0; i < len(b); i++ {
+		if quote != 0 {
+			if b[i] == '\\' && i+1 < len(b) {
+				b[i] = ' '
+				b[i+1] = ' '
+				i++
+				continue
+			}
+			if b[i] == quote {
+				quote = 0
+				continue
+			}
+			b[i] = ' '
+			continue
+		}
+		if b[i] == '"' || b[i] == '\'' || b[i] == '`' {
+			quote = b[i]
+		}
+	}
+	return string(b)
+}
+
+// findUnquotedSubmatch finds a regex match whose starting token lies outside string literals
+// (while still allowing the regex to inspect a quoted argument inside a call or property).
+func findUnquotedSubmatch(re *regexp.Regexp, line string) []string {
+	loc := re.FindStringSubmatchIndex(line)
+	if loc == nil {
+		return nil
+	}
+	if isInsideQuotes(line, loc[0]) {
+		return nil
+	}
+	out := make([]string, len(loc)/2)
+	for i := 0; i < len(loc); i += 2 {
+		if loc[i] >= 0 && loc[i+1] >= 0 {
+			out[i/2] = line[loc[i]:loc[i+1]]
+		}
+	}
+	return out
+}
+
+func isInsideQuotes(line string, idx int) bool {
+	var quote byte
+	for i := 0; i < idx && i < len(line); i++ {
+		if quote != 0 {
+			if line[i] == '\\' && i+1 < len(line) {
+				i++
+				continue
+			}
+			if line[i] == quote {
+				quote = 0
+			}
+			continue
+		}
+		if line[i] == '"' || line[i] == '\'' || line[i] == '`' {
+			quote = line[i]
+		}
+	}
+	return quote != 0
+}
+
 func scanPythonLine(relPath string, lineNo int, line string, pol policy.Policy, exempt bool, exemptNote string, isTest bool, fp *model.FilePosture, assets *[]model.Asset) {
-	if m := rePyRSAKeySize.FindStringSubmatch(line); m != nil {
+	codeOnly := blankQuotedLiterals(line)
+	if m := rePyRSAKeySize.FindStringSubmatch(codeOnly); m != nil {
 		bits, _ := strconv.Atoi(m[1])
 		d := pol.EvaluateRSA(bits)
 		*assets = append(*assets, model.Asset{
@@ -77,7 +273,7 @@ func scanPythonLine(relPath string, lineNo int, line string, pol policy.Policy, 
 			})
 		}
 	}
-	if m := rePyCurveWeak.FindStringSubmatch(line); m != nil {
+	if m := rePyCurveWeak.FindStringSubmatch(codeOnly); m != nil {
 		*assets = append(*assets, model.Asset{
 			BomRef: fmt.Sprintf("alg:%s:%d:%s", relPath, lineNo, strings.ToLower(m[1])), Name: "ECDSA-" + m[1],
 			AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: model.PostureQuantumVulnerable,
@@ -91,7 +287,7 @@ func scanPythonLine(relPath string, lineNo int, line string, pol policy.Policy, 
 			Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
 		})
 	}
-	if m := rePyCurveStop.FindStringSubmatch(line); m != nil {
+	if m := rePyCurveStop.FindStringSubmatch(codeOnly); m != nil {
 		curveName := "P-384"
 		if m[1] == "SECP521R1" {
 			curveName = "P-521"
@@ -114,14 +310,17 @@ func scanPythonLine(relPath string, lineNo int, line string, pol policy.Policy, 
 	}
 	jwtMatched := checkJWTAlg(relPath, lineNo, line, pol, exempt, exemptNote, isTest, fp, assets)
 	if !jwtMatched {
-		if m := rePyMLDSA.FindStringSubmatch(line); m != nil {
+		if m := rePyMLDSACall.FindStringSubmatch(codeOnly); m != nil {
+			emitMLDSAAssetAndFinding(relPath, lineNo, "ML-DSA-"+m[1], pol, exempt, exemptNote, isTest, fp, assets)
+		} else if m := findUnquotedSubmatch(rePyOQSSig, line); m != nil {
 			emitMLDSAAssetAndFinding(relPath, lineNo, m[1], pol, exempt, exemptNote, isTest, fp, assets)
 		}
 	}
 }
 
 func scanNodeLine(relPath string, lineNo int, line string, pol policy.Policy, exempt bool, exemptNote string, isTest bool, fp *model.FilePosture, assets *[]model.Asset) {
-	if m := reNodeECDHCurve.FindStringSubmatch(line); m != nil {
+	codeOnly := blankQuotedLiterals(line)
+	if m := findUnquotedSubmatch(reNodeECDHCurve, line); m != nil {
 		if isPQCTLSGroup(m[1]) {
 			fp.TLS.HasHybridKEX = true
 			*assets = append(*assets, model.Asset{
@@ -146,7 +345,7 @@ func scanNodeLine(relPath string, lineNo int, line string, pol policy.Policy, ex
 			})
 		}
 	}
-	if m := reNodeModulus.FindStringSubmatch(line); m != nil {
+	if m := reNodeModulus.FindStringSubmatch(codeOnly); m != nil {
 		bits, _ := strconv.Atoi(m[1])
 		d := pol.EvaluateRSA(bits)
 		*assets = append(*assets, model.Asset{
@@ -164,7 +363,7 @@ func scanNodeLine(relPath string, lineNo int, line string, pol policy.Policy, ex
 			})
 		}
 	}
-	if m := reNodeNamedCrv.FindStringSubmatch(line); m != nil {
+	if m := findUnquotedSubmatch(reNodeNamedCrv, line); m != nil {
 		curveName := normalizeAppCurveName(m[1])
 		d := pol.EvaluateECDSACurve(curveName)
 		*assets = append(*assets, model.Asset{
@@ -184,14 +383,15 @@ func scanNodeLine(relPath string, lineNo int, line string, pol policy.Policy, ex
 	}
 	jwtMatched := checkJWTAlg(relPath, lineNo, line, pol, exempt, exemptNote, isTest, fp, assets)
 	if !jwtMatched {
-		if m := reNodeMLDSA.FindStringSubmatch(line); m != nil {
+		if m := findUnquotedSubmatch(reNodeMLDSACall, line); m != nil {
 			emitMLDSAAssetAndFinding(relPath, lineNo, strings.ToUpper(m[1]), pol, exempt, exemptNote, isTest, fp, assets)
 		}
 	}
 }
 
 func scanJavaLine(relPath string, lineNo int, line string, pol policy.Policy, exempt bool, exemptNote string, isTest bool, fp *model.FilePosture, assets *[]model.Asset) {
-	if m := reJavaRSAInit.FindStringSubmatch(line); m != nil {
+	codeOnly := blankQuotedLiterals(line)
+	if m := reJavaRSAInit.FindStringSubmatch(codeOnly); m != nil {
 		bits, _ := strconv.Atoi(m[1])
 		if bits >= 512 && bits <= 16384 {
 			d := pol.EvaluateRSA(bits)
@@ -211,7 +411,7 @@ func scanJavaLine(relPath string, lineNo int, line string, pol policy.Policy, ex
 			}
 		}
 	}
-	if m := reJavaCurve.FindStringSubmatch(line); m != nil {
+	if m := findUnquotedSubmatch(reJavaCurve, line); m != nil {
 		curveName := normalizeAppCurveName(m[1])
 		d := pol.EvaluateECDSACurve(curveName)
 		*assets = append(*assets, model.Asset{
@@ -229,7 +429,7 @@ func scanJavaLine(relPath string, lineNo int, line string, pol policy.Policy, ex
 			})
 		}
 	}
-	if m := reJavaTLS.FindStringSubmatch(line); m != nil {
+	if m := findUnquotedSubmatch(reJavaTLS, line); m != nil {
 		if m[1] == "TLSv1.3" {
 			fp.TLS.HasTLS13 = true
 			*assets = append(*assets, model.Asset{
@@ -254,7 +454,7 @@ func scanJavaLine(relPath string, lineNo int, line string, pol policy.Policy, ex
 			})
 		}
 	}
-	if m := reJavaSig.FindStringSubmatch(line); m != nil {
+	if m := findUnquotedSubmatch(reJavaSig, line); m != nil {
 		alg := m[1]
 		switch {
 		case strings.HasPrefix(alg, "ML-DSA"):
@@ -310,13 +510,14 @@ func scanJavaLine(relPath string, lineNo int, line string, pol policy.Policy, ex
 			})
 		}
 	}
-	if m := reJavaMLDSAGen.FindStringSubmatch(line); m != nil {
+	if m := findUnquotedSubmatch(reJavaMLDSAGen, line); m != nil {
 		emitMLDSAAssetAndFinding(relPath, lineNo, m[1], pol, exempt, exemptNote, isTest, fp, assets)
 	}
 }
 
 func scanRustLine(relPath string, lineNo int, line string, exempt bool, exemptNote string, isTest bool, fp *model.FilePosture, assets *[]model.Asset) {
-	if reRustRingProv.MatchString(line) {
+	codeOnly := blankQuotedLiterals(line)
+	if reRustRingProv.MatchString(codeOnly) {
 		fp.TLS.HasClassicalOnlyKEX = true
 		*assets = append(*assets, model.Asset{
 			BomRef: fmt.Sprintf("alg:%s:%d:rustls-ring", relPath, lineNo), Name: "rustls-ring",
@@ -332,7 +533,7 @@ func scanRustLine(relPath string, lineNo int, line string, exempt bool, exemptNo
 			Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
 		})
 	}
-	if reRustAwsLCProv.MatchString(line) {
+	if reRustAwsLCProv.MatchString(codeOnly) {
 		fp.TLS.HasHybridKEX = true
 		*assets = append(*assets, model.Asset{
 			BomRef: fmt.Sprintf("alg:%s:%d:rustls-aws-lc-rs", relPath, lineNo), Name: "rustls-aws-lc-rs",
@@ -389,7 +590,7 @@ func emitMLDSAAssetAndFinding(relPath string, lineNo int, rawAlg string, pol pol
 }
 
 func checkJWTAlg(relPath string, lineNo int, line string, pol policy.Policy, exempt bool, exemptNote string, isTest bool, fp *model.FilePosture, assets *[]model.Asset) bool {
-	m := reJWTAlg.FindStringSubmatch(line)
+	m := findUnquotedSubmatch(reJWTAlg, line)
 	if m == nil {
 		return false
 	}

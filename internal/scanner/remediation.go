@@ -84,14 +84,14 @@ func VerifyFileRemediation(
 	}
 
 	if ruleSet[policy.RuleIaCWeak] {
-		if !hasCompliantAsset(headAssets, pol) {
-			return fmt.Sprintf("%s lacks a %s-compliant IaC cryptographic asset after remediation", rel, pol.Profile)
+		if msg := verifyIaCRemediation(rel, basePosture, headAssets, pol); msg != "" {
+			return msg
 		}
 	}
 
 	if ruleSet[policy.RuleAsymWeak] {
-		if !hasCompliantAsymmetricAsset(headAssets, pol) {
-			return fmt.Sprintf("%s lacks positive %s-compliant asymmetric cryptography after remediation", rel, pol.Profile)
+		if msg := verifyAsymRemediation(rel, basePosture, headAssets, pol); msg != "" {
+			return msg
 		}
 	}
 
@@ -185,6 +185,76 @@ func verifySSHAuthRemediation(rel string, basePosture, headPosture model.FilePos
 		}
 	}
 	return ""
+}
+
+func verifyIaCRemediation(rel string, basePosture model.FilePosture, headAssets []model.Asset, pol policy.Policy) string {
+	var hadALB, hadKMS bool
+	for _, f := range basePosture.Findings {
+		if f.RuleID != policy.RuleIaCWeak {
+			continue
+		}
+		lower := strings.ToLower(f.Message)
+		if strings.Contains(lower, "listener") || strings.Contains(lower, "ssl_policy") || strings.Contains(lower, "sslpolicy") {
+			hadALB = true
+		}
+		if strings.Contains(lower, "kms") {
+			hadKMS = true
+		}
+	}
+	if hadALB && !hasCompliantAssetMatching(headAssets, pol, func(a model.Asset) bool {
+		return a.AssetType == "protocol" && (strings.Contains(a.BomRef, ":alb-") || strings.Contains(a.BomRef, ":cfn-alb"))
+	}) {
+		return fmt.Sprintf("%s lacks a %s-compliant IaC TLS listener policy after remediation", rel, pol.Profile)
+	}
+	if hadKMS && !hasCompliantAssetMatching(headAssets, pol, func(a model.Asset) bool {
+		return a.AssetType == "algorithm" && (strings.Contains(a.BomRef, ":tf-kms-") || strings.Contains(a.BomRef, ":cfn-kms-"))
+	}) {
+		return fmt.Sprintf("%s lacks a %s-compliant IaC KMS key specification after remediation", rel, pol.Profile)
+	}
+	if !hadALB && !hadKMS && !hasCompliantAsset(headAssets, pol) {
+		return fmt.Sprintf("%s lacks a %s-compliant IaC cryptographic asset after remediation", rel, pol.Profile)
+	}
+	return ""
+}
+
+func verifyAsymRemediation(rel string, basePosture model.FilePosture, headAssets []model.Asset, pol policy.Policy) string {
+	var hadJWT, hadOtherAsym bool
+	for _, f := range basePosture.Findings {
+		if f.RuleID != policy.RuleAsymWeak {
+			continue
+		}
+		if strings.Contains(strings.ToLower(f.Message), "jwt") {
+			hadJWT = true
+		} else {
+			hadOtherAsym = true
+		}
+	}
+	if hadJWT && !hasCompliantAssetMatching(headAssets, pol, func(a model.Asset) bool {
+		return a.AssetType == "algorithm" && (strings.Contains(a.BomRef, ":jwt-") || strings.HasPrefix(a.Name, "ML-DSA"))
+	}) {
+		return fmt.Sprintf("%s lacks a %s-compliant JWT signing algorithm after remediation", rel, pol.Profile)
+	}
+	if hadOtherAsym && !hasCompliantAssetMatching(headAssets, pol, func(a model.Asset) bool {
+		if a.AssetType != "algorithm" || strings.Contains(a.BomRef, ":jwt-") {
+			return false
+		}
+		return a.Primitive == "signature" || a.Primitive == "pke" || a.Primitive == "kem"
+	}) {
+		return fmt.Sprintf("%s lacks positive %s-compliant asymmetric cryptography after remediation", rel, pol.Profile)
+	}
+	if !hadJWT && !hadOtherAsym && !hasCompliantAsymmetricAsset(headAssets, pol) {
+		return fmt.Sprintf("%s lacks positive %s-compliant asymmetric cryptography after remediation", rel, pol.Profile)
+	}
+	return ""
+}
+
+func hasCompliantAssetMatching(assets []model.Asset, pol policy.Policy, match func(model.Asset) bool) bool {
+	for _, a := range assets {
+		if match(a) && pol.IsCompliantPosture(a.Posture) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasCompliantAsset(assets []model.Asset, pol policy.Policy) bool {

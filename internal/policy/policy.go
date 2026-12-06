@@ -228,7 +228,7 @@ func (p Policy) EvaluateAWSKMSSpec(spec string) Decision {
 
 // EvaluateSSHHostKey classifies an OpenSSH HostKeyAlgorithms directive value under this policy.
 func (p Policy) EvaluateSSHHostKey(algList string) Decision {
-	var hasWeak, hasMLDSA, hasNISTP384Plus, hasEd25519 bool
+	var hasWeak, hasMLDSA, hasNISTP384Plus, hasRSASHA2512, hasEd25519 bool
 	mldsaLevel := 0
 	for _, raw := range strings.Split(algList, ",") {
 		tok := strings.ToLower(strings.TrimSpace(raw))
@@ -245,6 +245,8 @@ func (p Policy) EvaluateSSHHostKey(algList string) Decision {
 			hasWeak = true
 		case strings.Contains(tok, "nistp384") || strings.Contains(tok, "nistp521"):
 			hasNISTP384Plus = true
+		case strings.Contains(tok, "rsa-sha2-512"):
+			hasRSASHA2512 = true
 		case strings.Contains(tok, "ssh-ed25519"):
 			hasEd25519 = true
 		}
@@ -256,7 +258,7 @@ func (p Policy) EvaluateSSHHostKey(algList string) Decision {
 			Reason:  fmt.Sprintf("quantum-vulnerable host key algorithms: %s", algList),
 		}
 	}
-	if !p.AllowClassicalStopgap && (hasNISTP384Plus || hasEd25519) {
+	if !p.AllowClassicalStopgap && (hasNISTP384Plus || hasRSASHA2512 || hasEd25519) {
 		return Decision{
 			Posture: model.PostureQuantumVulnerable,
 			Reason:  fmt.Sprintf("classical host key algorithms disallowed under %s: %s", p.Profile, algList),
@@ -268,6 +270,9 @@ func (p Policy) EvaluateSSHHostKey(algList string) Decision {
 	if hasNISTP384Plus {
 		return p.EvaluateECDSACurve("P-384")
 	}
+	if hasRSASHA2512 {
+		return p.EvaluateRSA(3072)
+	}
 	if hasEd25519 {
 		if !p.AllowBareEd25519HostKey {
 			return Decision{
@@ -275,7 +280,7 @@ func (p Policy) EvaluateSSHHostKey(algList string) Decision {
 				Reason:  fmt.Sprintf("bare ssh-ed25519 host key disallowed under %s", p.Profile),
 			}
 		}
-		return Decision{Posture: model.PostureQuantumVulnerable}
+		return Decision{Posture: model.PostureStopgap}
 	}
 	return Decision{Posture: model.PostureQuantumVulnerable}
 }

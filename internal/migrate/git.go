@@ -64,8 +64,82 @@ func gitListLocalBranches(ctx context.Context, repoRoot string) (map[string]stri
 	return refs, nil
 }
 
+// primaryHeadState captures whether the primary checkout HEAD is symbolic or detached
+// along with its resolved commit SHA.
+type primaryHeadState struct {
+	symbolicBranch string // local branch name when symbolic; "" when detached
+	commitSHA      string
+}
+
+func (p primaryHeadState) describe() string {
+	short := p.commitSHA
+	if len(short) > 12 {
+		short = short[:12]
+	}
+	if p.symbolicBranch != "" {
+		if short == "" {
+			return fmt.Sprintf("unborn branch %s", p.symbolicBranch)
+		}
+		return fmt.Sprintf("branch %s (%s)", p.symbolicBranch, short)
+	}
+	if short == "" {
+		return "detached HEAD (unknown)"
+	}
+	return fmt.Sprintf("detached HEAD (%s)", short)
+}
+
+func gitCapturePrimaryHead(ctx context.Context, repoRoot string) primaryHeadState {
+	branch, isSym := gitCurrentBranch(ctx, repoRoot)
+	sha, _ := gitRevParse(ctx, repoRoot, "HEAD")
+	if !isSym {
+		branch = ""
+	}
+	return primaryHeadState{
+		symbolicBranch: branch,
+		commitSHA:      sha,
+	}
+}
+
+func gitRestorePrimaryHead(ctx context.Context, repoRoot string, want primaryHeadState) error {
+	cur := gitCapturePrimaryHead(ctx, repoRoot)
+	if cur.symbolicBranch == want.symbolicBranch && cur.commitSHA == want.commitSHA {
+		return nil
+	}
+	// Fail closed if primary working tree has dirty uncommitted changes so we never discard user work.
+	status, err := gitStatusPorcelain(ctx, repoRoot)
+	if err != nil {
+		return err
+	}
+	if status != "" {
+		return fmt.Errorf("primary checkout has uncommitted changes; refusing to switch HEAD from %s to %s", cur.describe(), want.describe())
+	}
+	if want.symbolicBranch != "" {
+		_, err = runGit(ctx, repoRoot, "checkout", "-q", want.symbolicBranch)
+		return err
+	}
+	if want.commitSHA != "" {
+		_, err = runGit(ctx, repoRoot, "checkout", "--detach", "-q", want.commitSHA)
+		return err
+	}
+	return nil
+}
+
+func gitHasRemote(ctx context.Context, repoRoot, remote string) bool {
+	_, err := runGit(ctx, repoRoot, "remote", "get-url", remote)
+	return err == nil
+}
+
+func gitPushBranch(ctx context.Context, repoRoot, remote, branch string) error {
+	_, err := runGit(ctx, repoRoot, "push", "-u", remote, branch)
+	return err
+}
+
 func gitDeleteBranchRef(ctx context.Context, repoRoot, branch string) {
 	if branch == "" {
+		return
+	}
+	// Never delete a branch that primary checkout HEAD currently points at.
+	if curBranch, isSym := gitCurrentBranch(ctx, repoRoot); isSym && curBranch == branch {
 		return
 	}
 	_, _ = runGit(ctx, repoRoot, "update-ref", "-d", "refs/heads/"+branch)
@@ -270,6 +344,17 @@ func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep S
 		return "", fmt.Errorf("refusing to open PR for step %s: branch %s does not advance %s", step.ID, step.Branch, step.BaseBranch)
 	}
 
+	if gitHasRemote(ctx, repoRoot, "origin") {
+		if strings.HasPrefix(step.BaseBranch, "pqc/") && gitRefExists(ctx, repoRoot, "refs/heads/"+step.BaseBranch) {
+			if pushErr := gitPushBranch(ctx, repoRoot, "origin", step.BaseBranch); pushErr != nil {
+				return "", fmt.Errorf("push base branch %s before gh pr create: %w", step.BaseBranch, pushErr)
+			}
+		}
+		if pushErr := gitPushBranch(ctx, repoRoot, "origin", step.Branch); pushErr != nil {
+			return "", fmt.Errorf("push step branch %s before gh pr create: %w", step.Branch, pushErr)
+		}
+	}
+
 	var body strings.Builder
 	fmt.Fprintf(&body, "## Summary\n\n")
 	fmt.Fprintf(&body, "Autonomous Latis post-quantum remediation for wave %d step `%s`.\n\n", step.Wave, step.ID)
@@ -302,6 +387,11 @@ func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep S
 }
 
 func openGatePullRequest(ctx context.Context, repoRoot, baseBranch, gateBranch string, files []string) (string, error) {
+	if gitHasRemote(ctx, repoRoot, "origin") {
+		if pushErr := gitPushBranch(ctx, repoRoot, "origin", gateBranch); pushErr != nil {
+			return "", fmt.Errorf("push gate branch %s before gh pr create: %w", gateBranch, pushErr)
+		}
+	}
 	body := fmt.Sprintf("Installs the Latis post-quantum PR downgrade gate via `latis init`.\n\nFiles:\n- %s\n", strings.Join(files, "\n- "))
 	cmd := exec.CommandContext(ctx, "gh", "pr", "create",
 		"--base", baseBranch,

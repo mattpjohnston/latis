@@ -116,7 +116,10 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		return nil, fmt.Errorf("base branch %q does not exist in %s (pass --base <branch>)", opts.BaseBranch, opts.RepoRoot)
 	}
 
-	origBranch, _ := gitCurrentBranch(ctx, opts.RepoRoot)
+	primaryHead := gitCapturePrimaryHead(ctx, opts.RepoRoot)
+	defer func() {
+		_ = gitRestorePrimaryHead(context.Background(), opts.RepoRoot, primaryHead)
+	}()
 
 	var runner AgentRunner
 	if hasExecutableRepoSteps(steps) {
@@ -184,7 +187,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			continue
 		}
 
-		executed := executeStep(ctx, opts, runner, step, scanRes, prompts, maxAttempts, origBranch)
+		executed := executeStep(ctx, opts, runner, step, scanRes, prompts, maxAttempts, primaryHead)
 		statusByID[step.ID] = executed.Status
 		if executed.Status == StatusPlateau || executed.Status == StatusFailed {
 			abortedWave[step.Wave] = step.ID
@@ -224,6 +227,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 }
 
 type repoRefSnapshot struct {
+	primaryHead      primaryHeadState
 	origBranch       string // local branch checked out in primary repo, "" if detached HEAD
 	origBranchSHA    string
 	baseBranch       string
@@ -242,7 +246,7 @@ func executeStep(
 	initialScan *model.ScanResult,
 	prompts PromptLayers,
 	maxAttempts int,
-	origBranch string,
+	primaryHead primaryHeadState,
 ) StepReport {
 	sRep := StepReport{
 		ID:         step.ID,
@@ -257,6 +261,7 @@ func executeStep(
 		Attempts:   []AttemptTrace{},
 	}
 
+	origBranch := primaryHead.symbolicBranch
 	if origBranch != "" && origBranch == step.Branch {
 		errMsg := fmt.Sprintf("cannot run step %s while primary worktree is checked out on %s; checkout %s first", step.ID, step.Branch, opts.BaseBranch)
 		sRep.Status = StatusFailed
@@ -291,6 +296,7 @@ func executeStep(
 	}
 
 	snap := repoRefSnapshot{
+		primaryHead:      primaryHead,
 		origBranch:       origBranch,
 		origBranchSHA:    initialLocalRefs[origBranch],
 		baseBranch:       step.BaseBranch,
@@ -312,9 +318,13 @@ func executeStep(
 		return sRep
 	}
 	wtDir := filepath.Join(wtParent, "checkout")
+	var lastWtHeadSHA string
 	defer func() {
+		if h, hErr := gitRevParse(context.Background(), wtDir, "HEAD"); hErr == nil && h != "" {
+			lastWtHeadSHA = h
+		}
 		gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
-		restoreProtectedRefs(context.Background(), opts.RepoRoot, snap)
+		restoreProtectedRefs(context.Background(), opts.RepoRoot, snap, lastWtHeadSHA)
 		_ = os.RemoveAll(wtParent)
 	}()
 
@@ -335,8 +345,11 @@ func executeStep(
 	}
 
 	cleanupFailedStep := func() {
+		if h, hErr := gitRevParse(context.Background(), wtDir, "HEAD"); hErr == nil && h != "" {
+			lastWtHeadSHA = h
+		}
 		gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
-		restoreProtectedRefs(context.Background(), opts.RepoRoot, snap)
+		restoreProtectedRefs(context.Background(), opts.RepoRoot, snap, lastWtHeadSHA)
 		gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, step.Branch, snap.priorStepSHA)
 	}
 
@@ -372,10 +385,14 @@ func executeStep(
 			trace.AgentError = agentErr.Error()
 		}
 
-		// Verify strict branch binding, ref integrity, and primary checkout cleanliness BEFORE committing.
+		// Verify strict branch binding, ref integrity, primary HEAD, and primary checkout cleanliness BEFORE committing.
 		if branchViolation := checkBranchBinding(ctx, opts.RepoRoot, wtDir, snap); branchViolation != "" {
+			wtHead, _ := gitRevParse(ctx, wtDir, "HEAD")
+			if wtHead != "" {
+				lastWtHeadSHA = wtHead
+			}
 			gitResetWorktreeToBranch(ctx, wtDir, step.Branch, preAttemptSHA)
-			restoreProtectedRefs(ctx, opts.RepoRoot, snap)
+			restoreProtectedRefs(ctx, opts.RepoRoot, snap, wtHead)
 
 			trace.Checks = []CheckResult{{
 				Name:   "git-branch-integrity",
@@ -586,6 +603,11 @@ func checkBranchBinding(ctx context.Context, repoRoot, wtDir string, snap repoRe
 		return fmt.Sprintf("step branch %s history no longer descends from base commit %s", snap.stepBranch, snap.baseSHA)
 	}
 
+	curPrimaryHead := gitCapturePrimaryHead(ctx, repoRoot)
+	if curPrimaryHead.symbolicBranch != snap.primaryHead.symbolicBranch || curPrimaryHead.commitSHA != snap.primaryHead.commitSHA {
+		return fmt.Sprintf("agent changed primary checkout HEAD (was %s, now %s)", snap.primaryHead.describe(), curPrimaryHead.describe())
+	}
+
 	if primaryStatus, statusErr := gitStatusPorcelain(ctx, repoRoot); statusErr != nil {
 		return fmt.Sprintf("inspect primary checkout status: %v", statusErr)
 	} else if primaryStatus != "" {
@@ -595,24 +617,59 @@ func checkBranchBinding(ctx context.Context, repoRoot, wtDir string, snap repoRe
 	return ""
 }
 
-// restoreProtectedRefs unconditionally recreates or restores all pre-step local branches
-// (except stepBranch) and deletes any rogue branches created by the agent.
-func restoreProtectedRefs(ctx context.Context, repoRoot string, snap repoRefSnapshot) {
-	if snap.baseIsLocalRef && snap.baseBranch != "" && snap.baseSHA != "" {
-		_ = gitForceBranch(ctx, repoRoot, snap.baseBranch, snap.baseSHA)
+// restoreProtectedRefs recreates deleted branches, restores agent-mutated branches without
+// clobbering concurrent user fast-forward commits, restores primary checkout HEAD first,
+// and only then deletes rogue branches (never deleting the branch primary HEAD points at).
+func restoreProtectedRefs(ctx context.Context, repoRoot string, snap repoRefSnapshot, wtHeadSHA string) {
+	currentRefs, listErr := gitListLocalBranches(ctx, repoRoot)
+	if listErr != nil {
+		currentRefs = map[string]string{}
 	}
-	if snap.origBranch != "" && snap.origBranch != snap.stepBranch && snap.origBranchSHA != "" {
-		_ = gitForceBranch(ctx, repoRoot, snap.origBranch, snap.origBranchSHA)
+
+	restoreOne := func(name, wantSHA string) {
+		if name == "" || name == snap.stepBranch || wantSHA == "" {
+			return
+		}
+		gotSHA, exists := currentRefs[name]
+		if !exists {
+			_ = gitForceBranch(ctx, repoRoot, name, wantSHA)
+			return
+		}
+		if gotSHA == wantSHA {
+			return
+		}
+		// Preserve concurrent user fast-forward commits on non-step branches when the new tip
+		// is not part of the step worktree's commit history.
+		isFastForward := gitIsAncestor(ctx, repoRoot, wantSHA, gotSHA)
+		fromStepWorktree := wtHeadSHA != "" && gitIsAncestor(ctx, repoRoot, gotSHA, wtHeadSHA)
+		if isFastForward && !fromStepWorktree {
+			return
+		}
+		_ = gitForceBranch(ctx, repoRoot, name, wantSHA)
+	}
+
+	if snap.baseIsLocalRef {
+		restoreOne(snap.baseBranch, snap.baseSHA)
+	}
+	if snap.origBranch != "" {
+		restoreOne(snap.origBranch, snap.origBranchSHA)
 	}
 	for name, sha := range snap.initialLocalRefs {
-		if name == snap.stepBranch {
-			continue
-		}
-		_ = gitForceBranch(ctx, repoRoot, name, sha)
+		restoreOne(name, sha)
 	}
-	if currentRefs, err := gitListLocalBranches(ctx, repoRoot); err == nil {
-		for name := range currentRefs {
+
+	// Restore primary checkout HEAD BEFORE removing any rogue branch so primary HEAD never dangles.
+	_ = gitRestorePrimaryHead(ctx, repoRoot, snap.primaryHead)
+
+	// Refresh primary HEAD state before deleting rogue branches; gitDeleteBranchRef also refuses
+	// to delete whatever branch primary HEAD currently points at.
+	curPrimaryBranch, curPrimarySym := gitCurrentBranch(ctx, repoRoot)
+	if refreshedRefs, err := gitListLocalBranches(ctx, repoRoot); err == nil {
+		for name := range refreshedRefs {
 			if name == snap.stepBranch {
+				continue
+			}
+			if curPrimarySym && curPrimaryBranch == name {
 				continue
 			}
 			if _, existed := snap.initialLocalRefs[name]; !existed {

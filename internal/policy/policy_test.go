@@ -131,4 +131,23 @@ func TestPolicyComplianceAndEvaluators(t *testing.T) {
 	if d := cnsa.EvaluateJWTAlg("ML-DSA-87"); d.Reason != "" || d.Posture != model.PosturePQCReady {
 		t.Fatalf("cnsa-2.0 should accept ML-DSA-87 JWT, got %+v", d)
 	}
+
+	if d := hybrid.EvaluateSSHHostKey("ssh-ed25519"); d.Reason != "" || !hybrid.IsCompliantPosture(d.Posture) {
+		t.Fatalf("hybrid should accept bare ssh-ed25519 host key, got %+v", d)
+	}
+	if d := hybrid.EvaluateSSHHostKey("rsa-sha2-512"); d.Reason != "" || !hybrid.IsCompliantPosture(d.Posture) {
+		t.Fatalf("hybrid should accept rsa-sha2-512 host key stopgap, got %+v", d)
+	}
+	if d := cnsa.EvaluateSSHHostKey("ssh-ed25519"); d.Reason == "" || cnsa.IsCompliantPosture(d.Posture) {
+		t.Fatalf("cnsa-2.0 must reject bare ssh-ed25519 host key, got %+v", d)
+	}
+	if d := cnsa.EvaluateSSHHostKey("rsa-sha2-512"); d.Reason == "" || cnsa.IsCompliantPosture(d.Posture) {
+		t.Fatalf("cnsa-2.0 must reject rsa-sha2-512 host key, got %+v", d)
+	}
+	if d := cnsa.EvaluateSSHHostKey("ssh-mldsa87-p384"); d.Reason != "" || d.Posture != model.PosturePQCReady {
+		t.Fatalf("cnsa-2.0 should accept ssh-mldsa87-p384 host key, got %+v", d)
+	}
+	if d := hybrid.EvaluateSSHHostKey("bogus-alg"); hybrid.IsCompliantPosture(d.Posture) {
+		t.Fatalf("unrecognized host key algorithm must not be compliant, got %+v", d)
+	}
 }

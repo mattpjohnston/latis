@@ -140,7 +140,7 @@ func BuildStepBrief(in BriefInput) string {
 		fmt.Fprintf(&b, "- Stay on branch `%s`; do not switch branches, detach HEAD, or mutate `%s`.\n", in.Step.Branch, in.Step.BaseBranch)
 		fmt.Fprintf(&b, "- `latis diff . --range %s..HEAD --fail-on-compat` must return `PASS` with 0 regressions and 0 cross-file runtime compatibility issues.\n", in.Step.BaseBranch)
 	}
-	b.WriteString("- Edit only the target files listed above and directly paired lockfiles or package tests; out-of-scope edits or file deletions are rejected.\n")
+	b.WriteString("- Edit only the target files listed above (and directly paired lockfiles for runtime-floor steps); out-of-scope edits, test-file modifications, and file deletions are rejected.\n")
 	b.WriteString("- Target files must remain present, regular, non-empty files with positive post-quantum or compliant stopgap posture; deleting, blanking, renaming, or symlinking targets is rejected.\n")
 	b.WriteString("- All target findings listed in Section 1 must be resolved in a fresh deterministic `latis scan`.\n")
 	b.WriteString("- Masking exemptions (`pqc-exempt:`, `latis-exempt:`, or edits to `.latis/feedback.json`) are deterministically rejected.\n")

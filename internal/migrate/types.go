@@ -142,12 +142,20 @@ type Report struct {
 	ElapsedMS         float64       `json:"elapsed_ms"`
 }
 
-// HasFailures reports whether any step failed or hit a plateau stop.
+// HasFailures reports whether any step failed, hit a plateau stop, or skipped a repository step.
 func (r *Report) HasFailures() bool {
 	if r == nil {
 		return false
 	}
-	return r.Summary.Failed > 0 || r.Summary.Plateau > 0
+	if r.Summary.Failed > 0 || r.Summary.Plateau > 0 {
+		return true
+	}
+	for _, s := range r.Steps {
+		if s.Status == StatusSkipped && s.Scope != plan.ScopeLiveInfra {
+			return true
+		}
+	}
+	return false
 }
 
 // RenderMarkdown formats a migration Report for human-readable CLI output.
