@@ -135,6 +135,9 @@ func scanProxyTLSConfig(relPath string, lines []string, fp *model.FilePosture, a
 }
 
 func scanGoFile(relPath string, content string, lines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset) {
+	if scanGoAST(relPath, content, lines, pol, fp, assets) {
+		return
+	}
 	isTest := isTestPath(relPath) || strings.HasSuffix(relPath, "_test.go")
 
 	if strings.Contains(content, "crypto/aes") || strings.Contains(content, "crypto/hmac") || strings.Contains(content, "crypto/sha512") {

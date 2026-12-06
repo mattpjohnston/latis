@@ -128,3 +128,79 @@ const opts = { ecdhCurve: "prime256v1", modulusLength: 2048, namedCurve: "P-256"
 		}
 	}
 }
+
+func TestGoASTCatchesNumericIndirectTLS(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "go/tls_factory.go", `package server
+
+import (
+	"crypto/tls"
+	"encoding/json"
+	"os"
+)
+
+type PolicyProfile struct {
+	MinVer uint16
+	Groups []uint16
+}
+
+func LoadTLS() *tls.Config {
+	p := PolicyProfile{MinVer: 0x0303, Groups: []uint16{23}}
+	_ = json.Unmarshal([]byte(os.Getenv("TLS_POLICY_JSON")), &p)
+	return &tls.Config{MinVersion: p.MinVer}
+}
+`)
+	writeFile(t, dir, "go/tls_factory_pqc.go", `package server
+
+import "crypto/tls"
+
+type PolicyProfile struct {
+	MinVer uint16
+	Groups []uint16
+}
+
+func LoadPQC() *tls.Config {
+	p := PolicyProfile{MinVer: 0x0304, Groups: []uint16{4588}}
+	return &tls.Config{MinVersion: p.MinVer}
+}
+`)
+
+	writeFile(t, dir, "go/tls_assign.go", `package server
+
+import "crypto/tls"
+
+func MutateTLS(cfg *tls.Config) {
+	cfg.MinVersion = tls.VersionTLS12
+	cfg.CurvePreferences = []tls.CurveID{tls.X25519}
+}
+`)
+
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := scanner.ScanRepo(t.Context(), dir, pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gotFactory := map[model.RuleID]int{}
+	gotAssign := map[model.RuleID]int{}
+	for _, f := range res.ActiveFindings {
+		if f.File == "go/tls_factory_pqc.go" {
+			t.Fatalf("unexpected false positive on numeric PQC config: %+v", f)
+		}
+		if f.File == "go/tls_factory.go" {
+			gotFactory[f.RuleID]++
+		}
+		if f.File == "go/tls_assign.go" {
+			gotAssign[f.RuleID]++
+		}
+	}
+	if gotFactory[policy.RuleTLSVersion] == 0 || gotFactory[policy.RuleTLSKEX] == 0 {
+		t.Fatalf("expected Go AST scanner to flag numeric 0x0303 and group 23, got %v", gotFactory)
+	}
+	if gotAssign[policy.RuleTLSVersion] == 0 || gotAssign[policy.RuleTLSKEX] == 0 {
+		t.Fatalf("expected Go AST scanner to flag field assignments, got %v", gotAssign)
+	}
+}
