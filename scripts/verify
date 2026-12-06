@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+echo "==> Checking Go formatting (gofmt)"
+UNFMT="$(gofmt -l .)"
+if [[ -n "$UNFMT" ]]; then
+  echo "Unformatted Go files:"
+  echo "$UNFMT"
+  exit 1
+fi
+
+echo "==> Running go vet"
+go vet ./...
+
+echo "==> Running golangci-lint"
+if command -v golangci-lint >/dev/null 2>&1; then
+  golangci-lint run ./...
+else
+  echo "error: golangci-lint not found in PATH" >&2
+  exit 1
+fi
+
+echo "==> Running tests with race detector"
+go test -race -count=1 ./...
+
+echo "==> Building binary and running native loopback PQC self-test"
+TMP_BIN="$(mktemp "${TMPDIR:-/tmp}/latis-verify-XXXXXX")"
+trap 'rm -f "$TMP_BIN"' EXIT
+go build -o "$TMP_BIN" ./cmd/latis
+"$TMP_BIN" verify --loopback >/dev/null
+
+echo "==> PASS: all Latis verification checks green"

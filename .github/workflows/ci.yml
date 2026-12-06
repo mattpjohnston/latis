@@ -5,18 +5,26 @@ on:
   pull_request:
 
 jobs:
-  test-and-vet:
+  verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26'
-      - name: Vet & Test (with race detector)
+      - name: Check formatting
+        run: test -z "$(gofmt -l .)"
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2.15.0
+      - name: Run go vet and race tests
         run: |
           go vet ./...
-          go test -race -v ./...
-      - name: Build binary & run loopback PQC self-test
+          go test -race -count=1 -v ./...
+      - name: Build binary and run native PQC loopback self-test
         run: |
           go build -o ./latis ./cmd/latis
           ./latis verify --loopback
+      - name: Self-scan Latis repository
+        run: ./latis scan . --json=false --fail-on-error
