@@ -106,7 +106,7 @@ func runScan(args []string) (int, error) {
 		if err != nil {
 			return 1, err
 		}
-		if err := output.WriteFile(*cbomPath, b); err != nil {
+		if err := os.WriteFile(*cbomPath, b, 0o600); err != nil {
 			return 1, err
 		}
 	}
@@ -115,7 +115,7 @@ func runScan(args []string) (int, error) {
 		if err != nil {
 			return 1, err
 		}
-		if err := output.WriteFile(*sarifPath, b); err != nil {
+		if err := os.WriteFile(*sarifPath, b, 0o600); err != nil {
 			return 1, err
 		}
 	}
@@ -175,13 +175,13 @@ func runDiff(args []string) (int, error) {
 		if err != nil {
 			return 1, err
 		}
-		if err := output.WriteFile(*sarifPath, b); err != nil {
+		if err := os.WriteFile(*sarifPath, b, 0o600); err != nil {
 			return 1, err
 		}
 	}
 	if *prComment != "" {
 		md := output.RenderPRMarkdown(res)
-		if err := output.WriteFile(*prComment, []byte(md)); err != nil {
+		if err := os.WriteFile(*prComment, []byte(md), 0o600); err != nil {
 			return 1, err
 		}
 	}

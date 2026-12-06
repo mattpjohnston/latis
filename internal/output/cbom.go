@@ -4,7 +4,6 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
-	"os"
 	"time"
 
 	"github.com/latis-sh/latis/internal/model"
@@ -167,11 +166,6 @@ func RenderCBOM(res *model.ScanResult, toolVersion string) ([]byte, error) {
 		return nil, err
 	}
 	return append(b, '\n'), nil
-}
-
-// WriteFile writes bytes cleanly to path.
-func WriteFile(path string, data []byte) error {
-	return os.WriteFile(path, data, 0o644)
 }
 
 func randomUUIDv4() string {

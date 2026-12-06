@@ -33,7 +33,6 @@ type Finding struct {
 	Exempted    bool     `json:"exempted"`
 	ExemptNote  string   `json:"exempt_note,omitempty"`
 	IsTest      bool     `json:"is_test"`
-	Suppressed  bool     `json:"suppressed,omitempty"`
 	Feedback    string   `json:"feedback,omitempty"`
 }
 
@@ -54,9 +53,8 @@ type Asset struct {
 	CertNotAfter         string            `json:"cert_not_after,omitempty"`
 	CertSigAlgRef        string            `json:"cert_sig_alg_ref,omitempty"`
 	CertPubKeyRef        string            `json:"cert_pub_key_ref,omitempty"`
-	ProtocolType         string            `json:"protocol_type,omitempty"`
-	ProtocolVersion      string            `json:"protocol_version,omitempty"`
-	Properties           map[string]string `json:"properties,omitempty"`
+	ProtocolType         string `json:"protocol_type,omitempty"`
+	ProtocolVersion      string `json:"protocol_version,omitempty"`
 }
 
 // FilePosture captures parsed cryptographic posture for a single file to support
@@ -113,5 +111,4 @@ type RuleMeta struct {
 	ShortDescription string
 	FullDescription  string
 	DefaultSeverity  Severity
-	HelpURI          string
 }
