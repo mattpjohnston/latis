@@ -55,6 +55,16 @@ The script checks `gofmt`, `go vet`, `golangci-lint` (configured in `.golangci.y
 
 The lint gate expects `golangci-lint` v2.15.0 on `PATH`. Both `.github/workflows/ci.yml` and the v2 configuration in `.golangci.yml` target this version.
 
+### Gate 3
+
+Run the four-PR regression benchmark against `mattpjohnston/acme-edge-pqc-bench`.
+
+```bash
+./scripts/bench
+```
+
+Set `LATIS_BENCH_DIR` to point at an existing local clone instead of cloning a fresh copy. Pinned commits, expected verdicts, and known gaps live in `testdata/bench/expected.json` and `testdata/bench/README.md`.
+
 ## License
 
 Apache-2.0.

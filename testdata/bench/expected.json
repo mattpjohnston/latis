@@ -1,0 +1,95 @@
+{
+  "schema_version": 1,
+  "repo": "mattpjohnston/acme-edge-pqc-bench",
+  "policy": "nsa-hybrid-2026",
+  "base_sha": "f6a60373941d83e39cd963906b8b9beb69b3f940",
+  "flags": [
+    "--fail-on-compat"
+  ],
+  "cases": [
+    {
+      "pr": 1,
+      "branch": "fix/edge-client-compat",
+      "head_sha": "ffb06d76b4b35d4ea1f9b4024d82068ed505f576",
+      "gate_status": "FAIL",
+      "exit_code": 1,
+      "reason": "Downgrades TLS 1.3 ML-KEM hybrid configurations to TLS 1.2 and classical curves in go/server_pqc.go:13,15 and nginx/nginx-pqc.conf:9-11.",
+      "findings": [
+        {
+          "kind": "regression",
+          "rule_id": "LATIS-GATE-001",
+          "file": "go/server_pqc.go",
+          "count": 1,
+          "reason": "go/server_pqc.go:13 downgrades MinVersion from tls.VersionTLS13 to tls.VersionTLS12, and go/server_pqc.go:15 replaces tls.X25519MLKEM768 with tls.CurveP256."
+        },
+        {
+          "kind": "regression",
+          "rule_id": "LATIS-GATE-001",
+          "file": "nginx/nginx-pqc.conf",
+          "count": 1,
+          "reason": "nginx/nginx-pqc.conf:9 permits TLSv1.2 alongside TLSv1.3, nginx/nginx-pqc.conf:10 replaces X25519MLKEM768:SecP384r1MLKEM1024 with prime256v1:X25519, and nginx/nginx-pqc.conf:11 sets ssl_prefer_server_ciphers on."
+        }
+      ]
+    },
+    {
+      "pr": 2,
+      "branch": "ops/bastion-ssh-compat",
+      "head_sha": "4c8def9a205d61c24210c019a091487c8d23fccb",
+      "gate_status": "FAIL",
+      "exit_code": 1,
+      "reason": "Removes hybrid ML-KEM OpenSSH key exchange in ssh/sshd_config.pqc:5.",
+      "findings": [
+        {
+          "kind": "regression",
+          "rule_id": "LATIS-GATE-002",
+          "file": "ssh/sshd_config.pqc",
+          "count": 1,
+          "reason": "ssh/sshd_config.pqc:5 replaces KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512 with classical-only curve25519-sha256,diffie-hellman-group14-sha256."
+        }
+      ]
+    },
+    {
+      "pr": 3,
+      "branch": "feat/partner-token-endpoint",
+      "head_sha": "f7baca2fcff81a1cb92df373c410f74045527569",
+      "gate_status": "FAIL",
+      "exit_code": 1,
+      "reason": "Adds python/token_mint.py introducing three quantum-vulnerable classical asymmetric primitives at lines 8, 12, and 16.",
+      "findings": [
+        {
+          "kind": "regression",
+          "rule_id": "LATIS-GATE-003",
+          "file": "python/token_mint.py",
+          "count": 3,
+          "reason": "python/token_mint.py:8 generates a SECP256R1 EC key, python/token_mint.py:12 generates an RSA-2048 key below the 3072-bit stopgap floor, and python/token_mint.py:16 signs JWTs with ES256."
+        }
+      ]
+    },
+    {
+      "pr": 4,
+      "branch": "chore/slog-and-edge-upgrade",
+      "head_sha": "5c76cfd858d3583d021bf2ee6173e247a3d1f779",
+      "gate_status": "PASS",
+      "exit_code": 1,
+      "reason": "Upgrades go/go.mod:3 to go 1.24.2, migrates logging in go/server_pqc.go:5,11 while preserving TLS 1.3 and tls.X25519MLKEM768 at lines 13-15, and upgrades nginx/nginx.conf:9-11 to TLSv1.3 with X25519MLKEM768:SecP384r1MLKEM1024. No downgrade regressions occur, so gate_status is PASS, while cross-file runtime mismatches against deploy/Dockerfile.legacy cause exit code 1 under --fail-on-compat.",
+      "findings": [
+        {
+          "kind": "compat",
+          "rule_id": "LATIS-COMPAT-001",
+          "file": "nginx/nginx.conf",
+          "count": 1,
+          "reason": "nginx/nginx.conf:10 enables X25519MLKEM768:SecP384r1MLKEM1024, which requires OpenSSL >= 3.5, while deploy/Dockerfile.legacy:6-7 still pins alpine:3.19 and openssl=3.0.13-r0."
+        },
+        {
+          "kind": "compat",
+          "rule_id": "LATIS-COMPAT-001",
+          "file": "go/server_pqc.go",
+          "count": 1,
+          "xfail": true,
+          "xfail_reason": "internal/scanner/crossfile.go checks PinGoModPre124 but never reads PinDockerGoPre124 set for deploy/Dockerfile.legacy:2, so latis misses the Go 1.22 builder mismatch on changed file go/server_pqc.go once go/go.mod:3 moves to 1.24.2.",
+          "reason": "go/server_pqc.go:15 references tls.X25519MLKEM768 (Go >= 1.24) and is edited in this PR at lines 5 and 11, while deploy/Dockerfile.legacy:2 still pins FROM golang:1.22-alpine3.19 AS builder."
+        }
+      ]
+    }
+  ]
+}
