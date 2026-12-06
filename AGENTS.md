@@ -6,19 +6,20 @@ Latis is a deterministic post-quantum cryptography scanner, pull request downgra
 
 - Keep `go.mod` free of third-party Go dependencies so the CLI stays a single static binary with no OpenSSL or Python runtime requirements.
 - Keep policy thresholds and decisions in `internal/policy` and detection logic in `internal/scanner`. Do not copy rule lists into prose adapters or `skills/*.md`.
-- Keep outputs grounded in open formats. `latis scan` emits CycloneDX 1.7 CBOM and SARIF 2.1.0 with stable `bom-ref` identifiers that feed `latis rollup`.
+- Keep outputs grounded in open formats. `latis scan` and `latis probe` emit CycloneDX 1.7 CBOM and SARIF 2.1.0 with stable `bom-ref` identifiers that feed `latis rollup`.
 - Reject post-quantum config upgrades that break on the repository's pinned OpenSSL, Go, or Node runtime (`internal/scanner/crossfile.go`).
 - Run `./scripts/verify` and `latis scan . --fail-on-error` before claiming work is done.
 
 ## Key entry points
 
-- `cmd/latis/main.go`. CLI commands (`scan`, `diff`, `verify`, `init`, `rollup`, `feedback`, `version`).
+- `cmd/latis/main.go`. CLI commands (`scan`, `diff`, `verify`, `probe`, `init`, `rollup`, `feedback`, `version`).
 - `internal/model/`. Branded domain types (`RuleID`, `Fingerprint`, `GateStatus`, `FeedbackStatus`, `FilePosture`, `RuntimeNeed`, `RuntimePin`).
 - `internal/policy/`. Profiles (`nsa-hybrid-2026`, `cnsa-2.0`), canonical rule catalog, and `.latis/feedback.json` ledger.
-- `internal/scanner/`. Polyglot scanners, pure-Go X.509 and ML-DSA ASN.1 parser, IaC and Kubernetes rules, and cross-file runtime compatibility checks.
+- `internal/scanner/`. Polyglot scanners, pure-Go `go/ast` TLS scanner, pure-Go X.509 and ML-DSA ASN.1 parser, IaC and Kubernetes rules, and cross-file runtime compatibility checks.
 - `internal/diffgate/`. Git posture-delta pull request downgrade gate (`base..head`).
 - `internal/verify/`. Native Go TLS 1.3 `X25519MLKEM768` wire probe, loopback self-test, and rootless `sshd -T`.
-- `internal/rollup/`. Multi-repo CycloneDX CBOM aggregator emitting JSON, NDJSON, and DuckDB SQL views.
+- `internal/probe/`. Concurrent live TLS and RFC 4253 SSH `SSH_MSG_KEXINIT` estate prober emitting CycloneDX 1.7 CBOM and SARIF 2.1.0.
+- `internal/rollup/`. Multi-repo and live-estate CycloneDX CBOM aggregator emitting JSON, NDJSON, and DuckDB SQL views.
 - `internal/output/`. CycloneDX 1.7 CBOM, SARIF 2.1.0, and zero-GHAS GitHub pull request Markdown renderer.
 - `internal/adapters/`. Embedded adapter templates and `latis init` projector.
 - `skills/`. Embedded `agentskills.io` packages (`pqc-audit`, `pqc-review`, `pqc-remediate`).

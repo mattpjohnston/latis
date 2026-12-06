@@ -4,7 +4,7 @@ Latis is a deterministic post-quantum cryptography scanner, pull request downgra
 
 Latis separates post-quantum migration into two layers.
 
-1. The Go binary uses the Go standard library with zero third-party Go dependencies. It scans TLS configs, OpenSSH configs, X.509 and ML-DSA certificates, container and runtime version floors, Go, Python, Node, Java, Rust, Terraform, CloudFormation, and Kubernetes or Helm manifests. It emits CycloneDX 1.7 CBOM and SARIF 2.1.0, blocks pull request downgrades and cross-file runtime mismatches, rolls up multi-repo CBOMs for DuckDB, and verifies TLS 1.3 handshakes natively with Go `crypto/tls`.
+1. The Go binary uses the Go standard library with zero third-party Go dependencies. It scans Go `crypto/tls` ASTs (including numeric TLS versions and IANA curve IDs), TLS configs, OpenSSH configs, X.509 and ML-DSA certificates, container and runtime version floors, Python, Node, Java, Rust, Terraform, CloudFormation, and Kubernetes or Helm manifests. It emits CycloneDX 1.7 CBOM and SARIF 2.1.0, blocks pull request downgrades and cross-file runtime mismatches, probes live TLS and RFC 4253 SSH endpoints into the same CBOM and SARIF schema, rolls up source and live CBOMs for DuckDB, and verifies TLS 1.3 handshakes natively with Go `crypto/tls`.
 2. The embedded `agentskills.io` skills and generated adapters plug into OpenAI Codex, Claude Code and Cowork, Antigravity, GitHub Copilot, OpenCode, Pi, and Grok Build to trace indirect crypto references and open dependency-ordered migration pull requests.
 
 ## Quickstart
@@ -25,7 +25,10 @@ latis verify --loopback
 latis verify --tls api.example.com:443
 latis verify --sshd-config ssh/sshd_config.pqc
 
-# Aggregate multi-repo CBOMs into an estate summary, NDJSON, and DuckDB SQL
+# Probe live TLS and SSH endpoints into CycloneDX 1.7 CBOM and SARIF 2.1.0
+latis probe tls://api.example.com:443 ssh://bastion.example.com:22 --cbom live-cbom.json --sarif live.sarif
+
+# Aggregate repo and live-endpoint CBOMs into an estate summary, NDJSON, and DuckDB SQL
 latis rollup --dir cboms/ --ndjson estate-assets.ndjson --sql estate-rollup.sql
 
 # Generate thin CI and coding-agent adapters
