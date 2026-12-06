@@ -53,6 +53,8 @@ Run the repository verification script before opening a pull request.
 
 The script checks `gofmt`, `go vet`, `golangci-lint` (configured in `.golangci.yml`), `go test -race -count=1 ./...`, and `latis verify --loopback`.
 
+The lint gate expects `golangci-lint` v2.15.0 on `PATH`. Both `.github/workflows/ci.yml` and the v2 configuration in `.golangci.yml` target this version.
+
 ## License
 
 Apache-2.0.
