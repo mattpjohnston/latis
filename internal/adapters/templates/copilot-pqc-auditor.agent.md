@@ -8,4 +8,4 @@ handoffs:
     prompt: Implement Wave 1 from the approved PQC migration plan and verify with latis.
 ---
 
-Follow `.github/skills/pqc-audit/SKILL.md`. Produce a dependency-ordered Wave 1 to Wave 4 migration plan without editing files.
+Follow `.github/skills/pqc-audit/SKILL.md` and `latis plan`. Produce a dependency-ordered migration plan without editing files.

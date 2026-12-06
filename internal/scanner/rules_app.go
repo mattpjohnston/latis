@@ -198,7 +198,7 @@ func checkJWTAlg(relPath string, lineNo int, line string, exempt bool, exemptNot
 			Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "jwt:"+alg),
 			RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
 			Message:     fmt.Sprintf("Classical JWT signing algorithm '%s' is quantum-vulnerable", alg),
-			Remediation: "Use ML-DSA where supported (e.g. Node `jose >= 6.1.0`); for PyJWT (ML-DSA pending upstream PR #1256) or external OIDC IdPs, use `ES384` (P-384) / RSA-3072 stopgap with a dated exemption.",
+			Remediation: "Use ML-DSA where supported (such as Node `jose >= 6.1.0`); for PyJWT (ML-DSA pending upstream PR #1256) or external OIDC IdPs, use `ES384` (P-384) / RSA-3072 stopgap with a dated exemption.",
 			Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
 			Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
 		})

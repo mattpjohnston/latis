@@ -123,7 +123,7 @@ func (p Policy) EvaluateRSA(bits int) Decision {
 	return Decision{Posture: model.PostureStopgap}
 }
 
-// EvaluateECDSACurve classifies an ECDSA curve name (e.g. "P-384", "P-521", "P-256").
+// EvaluateECDSACurve classifies an ECDSA curve name such as "P-384", "P-521", or "P-256".
 func (p Policy) EvaluateECDSACurve(curveName string) Decision {
 	switch curveName {
 	case "P-384", "P-521":

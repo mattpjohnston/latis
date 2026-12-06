@@ -474,7 +474,11 @@ func runInit(args []string) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	fmt.Printf("latis init (%s): wrote %d file(s)\n", *target, len(written))
+	noun := "files"
+	if len(written) == 1 {
+		noun = "file"
+	}
+	fmt.Printf("latis init (%s): wrote %d %s\n", *target, len(written), noun)
 	for _, w := range written {
 		fmt.Printf("  - %s\n", w)
 	}
