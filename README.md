@@ -28,6 +28,9 @@ latis verify --sshd-config ssh/sshd_config.pqc
 # Probe live TLS and SSH endpoints into CycloneDX 1.7 CBOM and SARIF 2.1.0
 latis probe tls://api.example.com:443 ssh://bastion.example.com:22 --cbom live-cbom.json --sarif live.sarif
 
+# Build a dependency-ordered stacked-PR and infra remediation plan
+latis plan . --base main --markdown remediation-plan.md --json=false
+
 # Aggregate repo and live-endpoint CBOMs into an estate summary, NDJSON, and DuckDB SQL
 latis rollup --dir cboms/ --ndjson estate-assets.ndjson --sql estate-rollup.sql
 

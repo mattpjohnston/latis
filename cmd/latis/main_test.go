@@ -503,3 +503,52 @@ func TestCLIFeedbackExitCodes(t *testing.T) {
 		assertExitCode(t, runLatis(t, workDir, "feedback", "set", "--unknown-flag"), 2)
 	})
 }
+
+func TestCLIPlanExitCodes(t *testing.T) {
+	workDir := t.TempDir()
+	repoDir := filepath.Join(workDir, "repo")
+	writeTestFile(t, repoDir, "go/go.mod", "module example.com/app\n\ngo 1.22\n")
+	writeTestFile(t, repoDir, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n")
+
+	t.Run("scan_and_plan_repo_exit_0", func(t *testing.T) {
+		mdPath := filepath.Join(workDir, "plan.md")
+		res := runLatis(t, workDir, "plan", repoDir, "--base", "main", "--markdown", mdPath)
+		assertExitCode(t, res, 0)
+		var parsed struct {
+			TotalSteps int `json:"total_steps"`
+		}
+		if err := json.Unmarshal([]byte(res.stdout), &parsed); err != nil {
+			t.Fatalf("parse plan JSON: %v\n%s", err, res.stdout)
+		}
+		if parsed.TotalSteps < 2 {
+			t.Fatalf("expected at least 2 wave steps, got %d", parsed.TotalSteps)
+		}
+		if _, err := os.Stat(mdPath); err != nil {
+			t.Fatalf("expected markdown plan at %s: %v", mdPath, err)
+		}
+	})
+
+	t.Run("plan_from_probe_json_exit_0", func(t *testing.T) {
+		p256Cert := generateLoopbackCert(t, elliptic.P256(), "legacy.local")
+		ln := startLoopbackTLS(t, p256Cert, []tls.CurveID{tls.X25519}) // latis-exempt: classical loopback test fixture
+		probeRes := runLatis(t, workDir, "probe", "tls://"+ln.Addr().String(), "--insecure")
+		assertExitCode(t, probeRes, 0)
+
+		probeJSONPath := writeTestFile(t, workDir, "probe.json", probeRes.stdout)
+		planRes := runLatis(t, workDir, "plan", "--input", probeJSONPath, "--json=false")
+		assertExitCode(t, planRes, 0)
+	})
+
+	t.Run("bad_input_exit_1", func(t *testing.T) {
+		badPath := writeTestFile(t, workDir, "bad-plan-input.json", "{}")
+		assertExitCode(t, runLatis(t, workDir, "plan", "--input", badPath), 1)
+	})
+
+	t.Run("invalid_policy_exit_2", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "plan", repoDir, "--policy", "unknown"), 2)
+	})
+
+	t.Run("unknown_flag_exit_2", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "plan", "--unknown-flag"), 2)
+	})
+}

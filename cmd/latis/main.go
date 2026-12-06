@@ -13,6 +13,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/diffgate"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/output"
+	"github.com/mattpjohnston/latis/internal/plan"
 	"github.com/mattpjohnston/latis/internal/policy"
 	"github.com/mattpjohnston/latis/internal/probe"
 	"github.com/mattpjohnston/latis/internal/rollup"
@@ -47,6 +48,8 @@ func run(args []string) int {
 		exitCode, err = runVerify(ctx, args[1:])
 	case "probe":
 		exitCode, err = runProbe(ctx, args[1:])
+	case "plan":
+		exitCode, err = runPlan(ctx, args[1:])
 	case "init":
 		exitCode, err = runInit(args[1:])
 	case "feedback":
@@ -83,6 +86,7 @@ Usage:
   latis diff [path] [flags]      PR posture-delta downgrade gate (base..head)
   latis verify [flags]           Live native Go TLS 1.3 ML-KEM probe, loopback test, and rootless sshd -T
   latis probe [targets...]       Probe live TLS and SSH endpoints into CycloneDX 1.7 CBOM and SARIF 2.1.0
+  latis plan [path] [flags]      Build dependency-ordered stacked-PR and infra remediation plan
   latis init [path] [flags]      Generate thin adapters (agentskills, codex, claude, agy, copilot, github-actions, gitlab, grok-build)
   latis rollup [files...]        Aggregate multi-repo CycloneDX CBOMs into estate summary, NDJSON, and DuckDB SQL
   latis feedback set [flags]     Record 3-state human triage or waiver in .latis/feedback.json
@@ -98,7 +102,7 @@ func runScan(ctx context.Context, args []string) (int, error) {
 	failOnError := fs.Bool("fail-on-error", false, "exit 1 if any error-severity finding is active")
 	jsonOut := fs.Bool("json", true, "print JSON summary to stdout")
 
-	repo, rest := extractPositional(args, ".")
+	repo, rest := extractPositional(args)
 	if err := fs.Parse(rest); err != nil {
 		return 2, err
 	}
@@ -166,7 +170,7 @@ func runDiff(ctx context.Context, args []string) (int, error) {
 	prComment := fs.String("pr-comment", "", "write zero-GHAS Markdown PR comment to path")
 	failOnCompat := fs.Bool("fail-on-compat", false, "exit 1 on cross-file runtime compatibility warnings too")
 
-	repo, rest := extractPositional(args, ".")
+	repo, rest := extractPositional(args)
 	if err := fs.Parse(rest); err != nil {
 		return 2, err
 	}
@@ -389,11 +393,86 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 	return 0, nil
 }
 
+func runPlan(ctx context.Context, args []string) (int, error) {
+	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
+	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | cnsa-2.0)")
+	baseBranch := fs.String("base", "main", "base git branch for Wave 1 pull requests")
+	inputPath := fs.String("input", "", "optional JSON input from `latis scan` or `latis probe`")
+	flagTests := fs.Bool("include-tests", false, "include findings in test files when scanning a repo")
+	markdownPath := fs.String("markdown", "", "write Markdown remediation checklist to path")
+	jsonOut := fs.Bool("json", true, "print JSON remediation plan to stdout (false prints Markdown)")
+
+	repo, rest := extractPositional(args)
+	if err := fs.Parse(rest); err != nil {
+		return 2, err
+	}
+	if fs.NArg() > 0 {
+		repo = fs.Arg(0)
+	}
+
+	var scanRes *model.ScanResult
+	if *inputPath != "" {
+		loaded, loadErr := loadScanInput(*inputPath)
+		if loadErr != nil {
+			return 1, loadErr
+		}
+		scanRes = loaded
+	} else {
+		pol, err := policy.Default(*polName)
+		if err != nil {
+			return 2, err
+		}
+		pol.FlagTestFiles = *flagTests
+		scanned, scanErr := scanner.ScanRepo(ctx, repo, pol)
+		if scanErr != nil {
+			return 1, scanErr
+		}
+		scanRes = scanned
+	}
+
+	remPlan := plan.Build(scanRes, *baseBranch)
+	if *markdownPath != "" {
+		if err := os.WriteFile(*markdownPath, []byte(plan.RenderMarkdown(remPlan)), 0o600); err != nil {
+			return 1, err
+		}
+	}
+
+	if *jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(remPlan)
+	} else {
+		fmt.Print(plan.RenderMarkdown(remPlan))
+	}
+	return 0, nil
+}
+
+func loadScanInput(path string) (*model.ScanResult, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read plan input %s: %w", path, err)
+	}
+	var wrapped struct {
+		Scan *model.ScanResult `json:"scan"`
+	}
+	if err := json.Unmarshal(data, &wrapped); err == nil && wrapped.Scan != nil {
+		return wrapped.Scan, nil
+	}
+	var direct model.ScanResult
+	if err := json.Unmarshal(data, &direct); err != nil {
+		return nil, fmt.Errorf("parse plan input %s: %w", path, err)
+	}
+	if direct.Repo == "" && direct.Policy == "" && len(direct.ActiveFindings) == 0 && len(direct.Assets) == 0 {
+		return nil, fmt.Errorf("plan input %s does not contain a Latis scan or probe report", path)
+	}
+	return &direct, nil
+}
+
 func runInit(args []string) (int, error) {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	target := fs.String("target", "all", "adapter target ("+strings.Join(adapters.ValidTargets, " | ")+")")
 
-	repo, rest := extractPositional(args, ".")
+	repo, rest := extractPositional(args)
 	if err := fs.Parse(rest); err != nil {
 		return 2, err
 	}
@@ -507,9 +586,9 @@ func runRollup(args []string) (int, error) {
 	return 0, nil
 }
 
-func extractPositional(args []string, fallback string) (string, []string) {
+func extractPositional(args []string) (string, []string) {
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		return args[0], args[1:]
 	}
-	return fallback, args
+	return ".", args
 }

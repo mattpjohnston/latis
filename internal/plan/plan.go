@@ -1,0 +1,387 @@
+package plan
+
+import (
+	"fmt"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/policy"
+)
+
+// Scope identifies whether a remediation step targets repository code, cloud IaC, or live infrastructure.
+type Scope string
+
+// Supported Scope values.
+const (
+	ScopeRepoRuntime Scope = "repo-runtime"
+	ScopeRepoKEX     Scope = "repo-kex"
+	ScopeCloudIaC    Scope = "cloud-iac"
+	ScopeRepoAuth    Scope = "repo-auth"
+	ScopeLiveInfra   Scope = "live-infra"
+)
+
+// Step describes one bounded, dependency-ordered remediation unit (a stacked PR or infra rollout step).
+type Step struct {
+	ID           string          `json:"id"`
+	Wave         int             `json:"wave"`
+	Scope        Scope           `json:"scope"`
+	Title        string          `json:"title"`
+	Branch       string          `json:"branch,omitempty"`
+	BaseBranch   string          `json:"base_branch,omitempty"`
+	DependsOn    []string        `json:"depends_on"`
+	Files        []string        `json:"files"`
+	Rules        []model.RuleID  `json:"rules"`
+	FindingCount int             `json:"finding_count"`
+	Findings     []model.Finding `json:"findings"`
+	VerifyCmds   []string        `json:"verify_cmds"`
+}
+
+// Plan holds a deterministic wave-ordered remediation stack derived from a ScanResult.
+type Plan struct {
+	Repo          string `json:"repo"`
+	Policy        string `json:"policy"`
+	CommitSHA     string `json:"commit_sha,omitempty"`
+	BaseBranch    string `json:"base_branch"`
+	TotalFindings int    `json:"total_findings"`
+	TotalSteps    int    `json:"total_steps"`
+	Steps         []Step `json:"steps"`
+}
+
+type bucketDef struct {
+	id     string
+	wave   int
+	scope  Scope
+	title  string
+	branch string
+}
+
+var canonicalBuckets = []bucketDef{
+	{id: "w1-runtime-floors", wave: 1, scope: ScopeRepoRuntime, title: "Upgrade runtime, container, and dependency PQC floors", branch: "pqc/w1-runtime-floors"},
+	{id: "w2-tls-go", wave: 2, scope: ScopeRepoKEX, title: "Upgrade Go TLS 1.3 and hybrid ML-KEM key exchange", branch: "pqc/w2-tls-go"},
+	{id: "w2-tls-proxy", wave: 2, scope: ScopeRepoKEX, title: "Upgrade proxy and server TLS 1.3 ML-KEM key exchange", branch: "pqc/w2-tls-proxy"},
+	{id: "w2-ssh-kex", wave: 2, scope: ScopeRepoKEX, title: "Upgrade OpenSSH KexAlgorithms to ML-KEM hybrid", branch: "pqc/w2-ssh-kex"},
+	{id: "w2-cloud-iac", wave: 2, scope: ScopeCloudIaC, title: "Pin cloud and Kubernetes IaC TLS listeners to PQC policies", branch: "pqc/w2-cloud-iac"},
+	{id: "w2-live-tls", wave: 2, scope: ScopeLiveInfra, title: "Enable TLS 1.3 ML-KEM hybrid KEX on live TLS endpoints"},
+	{id: "w2-live-ssh", wave: 2, scope: ScopeLiveInfra, title: "Enable ML-KEM hybrid KEX on live SSH endpoints"},
+	{id: "w3-repo-certs", wave: 3, scope: ScopeRepoAuth, title: "Rotate quantum-vulnerable repository certificates", branch: "pqc/w3-repo-certs"},
+	{id: "w3-ssh-auth", wave: 3, scope: ScopeRepoAuth, title: "Harden OpenSSH host and user key algorithms", branch: "pqc/w3-ssh-auth"},
+	{id: "w3-app-asym", wave: 3, scope: ScopeRepoAuth, title: "Migrate classical asymmetric application cryptography", branch: "pqc/w3-app-asym"},
+	{id: "w3-live-certs", wave: 3, scope: ScopeLiveInfra, title: "Rotate quantum-vulnerable certificates on live TLS endpoints"},
+	{id: "w3-live-ssh-auth", wave: 3, scope: ScopeLiveInfra, title: "Harden host key algorithms on live SSH endpoints"},
+}
+
+// Build constructs a deterministic, dependency-ordered remediation plan from a ScanResult.
+func Build(res *model.ScanResult, baseBranch string) *Plan {
+	if strings.TrimSpace(baseBranch) == "" {
+		baseBranch = "main"
+	}
+	out := &Plan{
+		Repo:       res.Repo,
+		Policy:     res.Policy,
+		CommitSHA:  res.CommitSHA,
+		BaseBranch: baseBranch,
+		Steps:      []Step{},
+	}
+
+	grouped := map[string][]model.Finding{}
+	hasWave1Dep := false
+	hasCompat := false
+	for _, f := range res.ActiveFindings {
+		if f.RuleID == policy.RuleDepFloor {
+			hasWave1Dep = true
+		}
+		if f.RuleID == policy.RuleCompatMismatch {
+			hasCompat = true
+		}
+	}
+
+	for _, f := range res.ActiveFindings {
+		if f.Severity == model.SeverityNote {
+			continue
+		}
+		bucketID := classifyFinding(f, hasWave1Dep || hasCompat)
+		grouped[bucketID] = append(grouped[bucketID], f)
+	}
+
+	wave1Present := len(grouped["w1-runtime-floors"]) > 0
+	sshKexPresent := len(grouped["w2-ssh-kex"]) > 0
+	liveTLSPresent := len(grouped["w2-live-tls"]) > 0
+	liveSSHPresent := len(grouped["w2-live-ssh"]) > 0
+
+	branchByID := map[string]string{}
+	for _, def := range canonicalBuckets {
+		if def.branch != "" {
+			branchByID[def.id] = def.branch
+		}
+	}
+
+	for _, def := range canonicalBuckets {
+		findings := grouped[def.id]
+		if len(findings) == 0 {
+			continue
+		}
+
+		sort.Slice(findings, func(i, j int) bool {
+			if findings[i].File != findings[j].File {
+				return findings[i].File < findings[j].File
+			}
+			if findings[i].Line != findings[j].Line {
+				return findings[i].Line < findings[j].Line
+			}
+			return findings[i].RuleID < findings[j].RuleID
+		})
+
+		files := uniqueFiles(findings)
+		rules := uniqueRules(findings)
+		deps := computeDeps(def.id, wave1Present, sshKexPresent, liveTLSPresent, liveSSHPresent)
+
+		stepBase := ""
+		if def.scope != ScopeLiveInfra {
+			stepBase = baseBranch
+			for _, depID := range deps {
+				if depBranch := branchByID[depID]; depBranch != "" {
+					stepBase = depBranch
+					break
+				}
+			}
+		}
+
+		step := Step{
+			ID:           def.id,
+			Wave:         def.wave,
+			Scope:        def.scope,
+			Title:        def.title,
+			Branch:       def.branch,
+			BaseBranch:   stepBase,
+			DependsOn:    deps,
+			Files:        files,
+			Rules:        rules,
+			FindingCount: len(findings),
+			Findings:     findings,
+			VerifyCmds:   buildVerifyCmds(def.id, def.scope, stepBase, files),
+		}
+		out.Steps = append(out.Steps, step)
+		out.TotalFindings += len(findings)
+	}
+
+	out.TotalSteps = len(out.Steps)
+	return out
+}
+
+// RenderMarkdown formats a Plan as an actionable stacked-PR and infra rollout checklist.
+func RenderMarkdown(p *Plan) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# Latis PQC Remediation Plan\n\n")
+	fmt.Fprintf(&b, "- Target: `%s`\n", p.Repo)
+	fmt.Fprintf(&b, "- Policy: `%s`\n", p.Policy)
+	fmt.Fprintf(&b, "- Base branch: `%s`\n", p.BaseBranch)
+	fmt.Fprintf(&b, "- Planned steps: %d (%d actionable findings)\n\n", p.TotalSteps, p.TotalFindings)
+
+	if len(p.Steps) == 0 {
+		b.WriteString("No actionable remediation steps required.\n")
+		return b.String()
+	}
+
+	b.WriteString("| Wave | Step | Scope | Branch / Base | Depends on | Findings |\n")
+	b.WriteString("| --- | --- | --- | --- | --- | --- |\n")
+	for _, s := range p.Steps {
+		branchCol := "live rollout"
+		if s.Branch != "" {
+			branchCol = fmt.Sprintf("`%s` on `%s`", s.Branch, s.BaseBranch)
+		}
+		depsCol := "none"
+		if len(s.DependsOn) > 0 {
+			depsCol = strings.Join(s.DependsOn, ", ")
+		}
+		fmt.Fprintf(&b, "| %d | `%s` | `%s` | %s | %s | %d |\n",
+			s.Wave, s.ID, s.Scope, branchCol, depsCol, s.FindingCount)
+	}
+
+	for _, s := range p.Steps {
+		fmt.Fprintf(&b, "\n## Wave %d: %s (`%s`)\n\n", s.Wave, s.Title, s.ID)
+		if s.Branch != "" {
+			fmt.Fprintf(&b, "- Branch: `%s` (base: `%s`)\n", s.Branch, s.BaseBranch)
+		}
+		if len(s.DependsOn) > 0 {
+			fmt.Fprintf(&b, "- Depends on: %s\n", strings.Join(s.DependsOn, ", "))
+		}
+		fmt.Fprintf(&b, "- Targets: %s\n", strings.Join(formatCodeList(s.Files), ", "))
+		b.WriteString("- Findings:\n")
+		for _, f := range s.Findings {
+			if f.Line > 0 {
+				fmt.Fprintf(&b, "  - `%s:%d` (`%s`, %s): %s\n", f.File, f.Line, f.RuleID, f.Severity, f.Message)
+			} else {
+				fmt.Fprintf(&b, "  - `%s` (`%s`, %s): %s\n", f.File, f.RuleID, f.Severity, f.Message)
+			}
+		}
+		if len(s.VerifyCmds) > 0 {
+			b.WriteString("- Verify:\n")
+			for _, cmd := range s.VerifyCmds {
+				fmt.Fprintf(&b, "  - `%s`\n", cmd)
+			}
+		}
+	}
+	return b.String()
+}
+
+func classifyFinding(f model.Finding, hasRuntimeWave bool) string {
+	isLiveTLS := strings.HasPrefix(f.File, "tls://")
+	isLiveSSH := strings.HasPrefix(f.File, "ssh://")
+
+	switch f.RuleID {
+	case policy.RuleDepFloor:
+		return "w1-runtime-floors"
+	case policy.RuleCompatMismatch:
+		if hasRuntimeWave {
+			return "w1-runtime-floors"
+		}
+		if strings.HasSuffix(strings.ToLower(f.File), ".go") {
+			return "w2-tls-go"
+		}
+		return "w2-tls-proxy"
+	case policy.RuleTLSVersion, policy.RuleTLSKEX:
+		if isLiveTLS {
+			return "w2-live-tls"
+		}
+		if strings.HasSuffix(strings.ToLower(f.File), ".go") {
+			return "w2-tls-go"
+		}
+		return "w2-tls-proxy"
+	case policy.RuleSSHKEX:
+		if isLiveSSH {
+			return "w2-live-ssh"
+		}
+		return "w2-ssh-kex"
+	case policy.RuleIaCWeak:
+		return "w2-cloud-iac"
+	case policy.RuleCertWeak:
+		if isLiveTLS {
+			return "w3-live-certs"
+		}
+		return "w3-repo-certs"
+	case policy.RuleSSHAuth:
+		if isLiveSSH {
+			return "w3-live-ssh-auth"
+		}
+		return "w3-ssh-auth"
+	case policy.RuleAsymWeak:
+		return "w3-app-asym"
+	default:
+		return "w3-app-asym"
+	}
+}
+
+func computeDeps(id string, wave1Present, sshKexPresent, liveTLSPresent, liveSSHPresent bool) []string {
+	deps := []string{}
+	switch id {
+	case "w2-tls-go", "w2-tls-proxy", "w3-repo-certs", "w3-app-asym":
+		if wave1Present {
+			deps = append(deps, "w1-runtime-floors")
+		}
+	case "w3-ssh-auth":
+		if sshKexPresent {
+			deps = append(deps, "w2-ssh-kex")
+		}
+	case "w3-live-certs":
+		if liveTLSPresent {
+			deps = append(deps, "w2-live-tls")
+		}
+	case "w3-live-ssh-auth":
+		if liveSSHPresent {
+			deps = append(deps, "w2-live-ssh")
+		}
+	}
+	return deps
+}
+
+func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string) []string {
+	if scope == ScopeLiveInfra {
+		return []string{fmt.Sprintf("latis probe %s --fail-on-error", strings.Join(files, " "))}
+	}
+	diffCmd := fmt.Sprintf("latis diff . --range %s..HEAD --fail-on-compat", baseBranch)
+	switch id {
+	case "w1-runtime-floors":
+		cmds := []string{diffCmd}
+		for _, f := range files {
+			if strings.HasSuffix(strings.ToLower(f), "go.mod") {
+				dir := filepath.Dir(f)
+				if dir == "." {
+					cmds = append(cmds, "go build ./...")
+				} else {
+					cmds = append(cmds, fmt.Sprintf("cd %s && go build ./...", filepath.ToSlash(dir)))
+				}
+				break
+			}
+		}
+		return cmds
+	case "w2-tls-go":
+		cmds := []string{}
+		if dir := commonGoDir(files); dir != "" && dir != "." {
+			cmds = append(cmds, fmt.Sprintf("cd %s && go build ./... && go test ./...", dir))
+		} else {
+			cmds = append(cmds, "go build ./... && go test ./...")
+		}
+		cmds = append(cmds, diffCmd, "latis verify --loopback")
+		return cmds
+	case "w2-ssh-kex":
+		cmds := []string{}
+		for _, f := range files {
+			if strings.Contains(strings.ToLower(filepath.Base(f)), "sshd_config") {
+				cmds = append(cmds, fmt.Sprintf("latis verify --sshd-config %s", f))
+			}
+		}
+		cmds = append(cmds, diffCmd)
+		return cmds
+	default:
+		return []string{diffCmd, "latis scan . --fail-on-error"}
+	}
+}
+
+func commonGoDir(files []string) string {
+	dirs := map[string]bool{}
+	for _, f := range files {
+		dirs[filepath.ToSlash(filepath.Dir(f))] = true
+	}
+	if len(dirs) == 1 {
+		for d := range dirs {
+			return d
+		}
+	}
+	return "."
+}
+
+func uniqueFiles(findings []model.Finding) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(findings))
+	for _, f := range findings {
+		if !seen[f.File] {
+			seen[f.File] = true
+			out = append(out, f.File)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func uniqueRules(findings []model.Finding) []model.RuleID {
+	seen := map[model.RuleID]bool{}
+	out := make([]model.RuleID, 0, len(findings))
+	for _, f := range findings {
+		if !seen[f.RuleID] {
+			seen[f.RuleID] = true
+			out = append(out, f.RuleID)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+func formatCodeList(items []string) []string {
+	out := make([]string, len(items))
+	for i, s := range items {
+		out[i] = "`" + s + "`"
+	}
+	return out
+}
