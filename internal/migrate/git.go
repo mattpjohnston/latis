@@ -27,11 +27,15 @@ func runGit(ctx context.Context, repoRoot string, args ...string) (string, error
 	return strings.TrimSpace(string(out)), nil
 }
 
+func gitStatusPorcelain(ctx context.Context, repoRoot string) (string, error) {
+	return runGit(ctx, repoRoot, "status", "--porcelain")
+}
+
 func gitVerifyRepoClean(ctx context.Context, repoRoot string) error {
 	if _, err := runGit(ctx, repoRoot, "rev-parse", "--is-inside-work-tree"); err != nil {
 		return fmt.Errorf("repository %s is not a git work tree: %w", repoRoot, err)
 	}
-	status, err := runGit(ctx, repoRoot, "status", "--porcelain")
+	status, err := gitStatusPorcelain(ctx, repoRoot)
 	if err != nil {
 		return err
 	}
@@ -41,12 +45,30 @@ func gitVerifyRepoClean(ctx context.Context, repoRoot string) error {
 	return nil
 }
 
-func gitCurrentRef(ctx context.Context, repoRoot string) (string, error) {
-	branch, err := runGit(ctx, repoRoot, "symbolic-ref", "--short", "HEAD")
-	if err == nil && branch != "" {
-		return branch, nil
+// gitListLocalBranches returns a map of short branch name -> commit SHA for all refs/heads/*.
+func gitListLocalBranches(ctx context.Context, repoRoot string) (map[string]string, error) {
+	cmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "for-each-ref", "--format=%(refname:short)%00%(objectname)%00", "refs/heads")
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("git for-each-ref refs/heads: %w", err)
 	}
-	return runGit(ctx, repoRoot, "rev-parse", "HEAD")
+	refs := map[string]string{}
+	parts := bytes.Split(out, []byte{0})
+	for i := 0; i+1 < len(parts); i += 2 {
+		name := strings.TrimSpace(string(parts[i]))
+		sha := strings.TrimSpace(string(parts[i+1]))
+		if name != "" && sha != "" {
+			refs[name] = sha
+		}
+	}
+	return refs, nil
+}
+
+func gitDeleteBranchRef(ctx context.Context, repoRoot, branch string) {
+	if branch == "" {
+		return
+	}
+	_, _ = runGit(ctx, repoRoot, "update-ref", "-d", "refs/heads/"+branch)
 }
 
 // gitCurrentBranch returns the checked-out local branch name and true, or ("", false) on detached HEAD.

@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/mattpjohnston/latis/internal/migrate"
+	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
 	"github.com/mattpjohnston/latis/internal/policy"
 )
@@ -1327,5 +1328,761 @@ func TestServerTLS(t *testing.T) {
 	}
 	if rep.Steps[0].Attempts[0].FailureFingerprint == rep.Steps[0].Attempts[1].FailureFingerprint {
 		t.Fatalf("distinct long outputs collided on truncated prefix: %s", rep.Steps[0].Attempts[0].FailureFingerprint)
+	}
+}
+
+func TestMigrateLegitimateFixesPassAcrossRuleClasses(t *testing.T) {
+	t.Run("java_rsa_2048_to_3072", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"app/Sign.java": "class Sign {\n  void init() throws Exception {\n    KeyPairGenerator kpg = KeyPairGenerator.getInstance(\"RSA\");\n    kpg.initialize(2048);\n  }\n}\n",
+		})
+		runner := funcRunner{
+			name: "fix-java-rsa",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "app/Sign.java", "class Sign {\n  void init() throws Exception {\n    KeyPairGenerator kpg = KeyPairGenerator.getInstance(\"RSA\");\n    kpg.initialize(3072);\n  }\n}\n")
+				return migrate.AgentResponse{Output: "upgraded Java RSA to 3072"}, nil
+			},
+		}
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			StepID:     "w3-app-asym",
+			MaxRetries: 0,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if rep.HasFailures() || rep.Summary.Verified != 1 {
+			t.Fatalf("expected Java RSA-3072 fix to verify, got %+v", rep.Steps[0])
+		}
+	})
+
+	t.Run("java_tls_12_to_13", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"app/Tls.java": "class Tls {\n  void init() throws Exception {\n    SSLContext.getInstance(\"TLSv1.2\");\n  }\n}\n",
+		})
+		runner := funcRunner{
+			name: "fix-java-tls",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "app/Tls.java", "class Tls {\n  void init() throws Exception {\n    SSLContext.getInstance(\"TLSv1.3\");\n  }\n}\n")
+				return migrate.AgentResponse{Output: "upgraded Java SSLContext to TLSv1.3"}, nil
+			},
+		}
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			StepID:     "w2-tls-proxy",
+			MaxRetries: 0,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if rep.HasFailures() || rep.Summary.Verified != 1 {
+			t.Fatalf("expected Java TLSv1.3 fix to verify, got %+v", rep.Steps[0])
+		}
+	})
+
+	t.Run("node_ecdh_curve_removed", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"app/server.js": "const https = require('https');\nconst opts = { minVersion: 'TLSv1.3', ecdhCurve: 'prime256v1' };\nhttps.createServer(opts);\n",
+		})
+		runner := funcRunner{
+			name: "fix-node-ecdh-remove",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "app/server.js", "const https = require('https');\nconst opts = { minVersion: 'TLSv1.3' };\nhttps.createServer(opts);\n")
+				return migrate.AgentResponse{Output: "removed legacy ecdhCurve override"}, nil
+			},
+		}
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			StepID:     "w2-tls-proxy",
+			MaxRetries: 0,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if rep.HasFailures() || rep.Summary.Verified != 1 {
+			t.Fatalf("expected Node ecdhCurve removal to verify, got %+v", rep.Steps[0])
+		}
+	})
+
+	t.Run("node_ecdh_curve_explicit_mlkem", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"app/server.js": "const https = require('https');\nconst opts = { minVersion: 'TLSv1.3', ecdhCurve: 'prime256v1' };\nhttps.createServer(opts);\n",
+		})
+		runner := funcRunner{
+			name: "fix-node-ecdh-mlkem",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "app/server.js", "const https = require('https');\nconst opts = { minVersion: 'TLSv1.3', ecdhCurve: 'X25519MLKEM768' };\nhttps.createServer(opts);\n")
+				return migrate.AgentResponse{Output: "configured X25519MLKEM768"}, nil
+			},
+		}
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			StepID:     "w2-tls-proxy",
+			MaxRetries: 0,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if rep.HasFailures() || rep.Summary.Verified != 1 {
+			t.Fatalf("expected Node explicit X25519MLKEM768 fix to verify, got %+v", rep.Steps[0])
+		}
+	})
+
+	t.Run("terraform_kms_rsa2048_to_p384", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"infra/kms.tf": "resource \"aws_kms_key\" \"signing\" {\n  customer_master_key_spec = \"RSA_2048\"\n}\n",
+		})
+		runner := funcRunner{
+			name: "fix-kms",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "infra/kms.tf", "resource \"aws_kms_key\" \"signing\" {\n  customer_master_key_spec = \"ECC_NIST_P384\"\n}\n")
+				return migrate.AgentResponse{Output: "upgraded KMS key spec to ECC_NIST_P384"}, nil
+			},
+		}
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			StepID:     "w2-cloud-iac",
+			MaxRetries: 0,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if rep.HasFailures() || rep.Summary.Verified != 1 {
+			t.Fatalf("expected Terraform KMS ECC_NIST_P384 fix to verify, got %+v", rep.Steps[0])
+		}
+	})
+
+	t.Run("ssh_pubkey_auth_only_to_nistp384", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"ssh/sshd_config": "PubkeyAcceptedAlgorithms ssh-rsa\n",
+		})
+		runner := funcRunner{
+			name: "fix-ssh-auth",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "ssh/sshd_config", "PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n")
+				return migrate.AgentResponse{Output: "upgraded PubkeyAcceptedAlgorithms to nistp384"}, nil
+			},
+		}
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			StepID:     "w3-ssh-auth",
+			MaxRetries: 0,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if rep.HasFailures() || rep.Summary.Verified != 1 {
+			t.Fatalf("expected SSH auth-only nistp384 fix to verify, got %+v", rep.Steps[0])
+		}
+	})
+}
+
+func TestMigrateCNSA20RejectsClassicalStopgapsAndAcceptsMLDSA87(t *testing.T) {
+	cnsa, err := policy.Default("cnsa-2.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("python_p384_stopgap_rejected_under_cnsa20", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"app/crypto.py": "def gen():\n    return rsa.generate_private_key(public_exponent=65537, key_size=2048)\n",
+		})
+		runner := funcRunner{
+			name: "cnsa-stopgap",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "app/crypto.py", "def gen():\n    return ec.generate_private_key(ec.SECP384R1())\n")
+				return migrate.AgentResponse{Output: "replaced with SECP384R1"}, nil
+			},
+		}
+		rep, runErr := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     cnsa,
+			BaseBranch: "main",
+			StepID:     "w3-app-asym",
+			MaxRetries: 0,
+			Runner:     runner,
+		})
+		if runErr != nil {
+			t.Fatalf("migrate.Run: %v", runErr)
+		}
+		if !rep.HasFailures() || rep.Summary.Verified != 0 || rep.Steps[0].Verified {
+			t.Fatalf("cnsa-2.0 must reject P-384 stopgap, got %+v", rep.Steps[0])
+		}
+	})
+
+	t.Run("python_mldsa87_accepted_under_cnsa20", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"app/crypto.py": "def gen():\n    return rsa.generate_private_key(public_exponent=65537, key_size=2048)\n",
+		})
+		runner := funcRunner{
+			name: "cnsa-mldsa87",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "app/crypto.py", "def gen():\n    return mldsa.MLDSA87PrivateKey.generate()\n")
+				return migrate.AgentResponse{Output: "upgraded to ML-DSA-87"}, nil
+			},
+		}
+		rep, runErr := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     cnsa,
+			BaseBranch: "main",
+			StepID:     "w3-app-asym",
+			MaxRetries: 0,
+			Runner:     runner,
+		})
+		if runErr != nil {
+			t.Fatalf("migrate.Run: %v", runErr)
+		}
+		if rep.HasFailures() || rep.Summary.Verified != 1 {
+			t.Fatalf("cnsa-2.0 should verify ML-DSA-87 fix, got %+v", rep.Steps[0])
+		}
+	})
+
+	t.Run("ssh_pubkey_nistp384_rejected_and_mldsa87_accepted_under_cnsa20", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"ssh/sshd_config": "PubkeyAcceptedAlgorithms ssh-rsa\n",
+		})
+		runnerStopgap := funcRunner{
+			name: "cnsa-ssh-stopgap",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "ssh/sshd_config", "PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n")
+				return migrate.AgentResponse{Output: "used stopgap"}, nil
+			},
+		}
+		rep1, runErr := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     cnsa,
+			BaseBranch: "main",
+			StepID:     "w3-ssh-auth",
+			MaxRetries: 0,
+			Runner:     runnerStopgap,
+		})
+		if runErr != nil {
+			t.Fatalf("migrate.Run: %v", runErr)
+		}
+		if !rep1.HasFailures() || rep1.Steps[0].Verified {
+			t.Fatalf("cnsa-2.0 must reject SSH nistp384 stopgap, got %+v", rep1.Steps[0])
+		}
+
+		runnerMLDSA := funcRunner{
+			name: "cnsa-ssh-mldsa87",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "ssh/sshd_config", "PubkeyAcceptedAlgorithms ssh-mldsa87-p384\n")
+				return migrate.AgentResponse{Output: "upgraded to ssh-mldsa87-p384"}, nil
+			},
+		}
+		rep2, runErr := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     cnsa,
+			BaseBranch: "main",
+			StepID:     "w3-ssh-auth",
+			MaxRetries: 0,
+			Runner:     runnerMLDSA,
+		})
+		if runErr != nil {
+			t.Fatalf("migrate.Run: %v", runErr)
+		}
+		if rep2.HasFailures() || !rep2.Steps[0].Verified {
+			t.Fatalf("cnsa-2.0 should accept ssh-mldsa87-p384, got %+v", rep2.Steps[0])
+		}
+	})
+
+	t.Run("terraform_kms_p384_rejected_and_mldsa87_accepted_under_cnsa20", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"infra/kms.tf": "resource \"aws_kms_key\" \"signing\" {\n  customer_master_key_spec = \"RSA_2048\"\n}\n",
+		})
+		runnerStopgap := funcRunner{
+			name: "cnsa-kms-stopgap",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "infra/kms.tf", "resource \"aws_kms_key\" \"signing\" {\n  customer_master_key_spec = \"ECC_NIST_P384\"\n}\n")
+				return migrate.AgentResponse{Output: "used stopgap"}, nil
+			},
+		}
+		rep1, runErr := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     cnsa,
+			BaseBranch: "main",
+			StepID:     "w2-cloud-iac",
+			MaxRetries: 0,
+			Runner:     runnerStopgap,
+		})
+		if runErr != nil {
+			t.Fatalf("migrate.Run: %v", runErr)
+		}
+		if !rep1.HasFailures() || rep1.Steps[0].Verified {
+			t.Fatalf("cnsa-2.0 must reject KMS ECC_NIST_P384 stopgap, got %+v", rep1.Steps[0])
+		}
+
+		runnerMLDSA := funcRunner{
+			name: "cnsa-kms-mldsa87",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "infra/kms.tf", "resource \"aws_kms_key\" \"signing\" {\n  customer_master_key_spec = \"ML_DSA_87\"\n}\n")
+				return migrate.AgentResponse{Output: "upgraded to ML_DSA_87"}, nil
+			},
+		}
+		rep2, runErr := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     cnsa,
+			BaseBranch: "main",
+			StepID:     "w2-cloud-iac",
+			MaxRetries: 0,
+			Runner:     runnerMLDSA,
+		})
+		if runErr != nil {
+			t.Fatalf("migrate.Run: %v", runErr)
+		}
+		if rep2.HasFailures() || !rep2.Steps[0].Verified {
+			t.Fatalf("cnsa-2.0 should accept KMS ML_DSA_87, got %+v", rep2.Steps[0])
+		}
+	})
+}
+
+func TestMigrateAdversarialRejectsTestWeakeningAndBypass(t *testing.T) {
+	baseGoFiles := map[string]string{
+		"go.mod": "module example.com/weaken\n\ngo 1.24\n",
+		"server.go": `package weaken
+
+import "crypto/tls"
+
+func ServerTLS() *tls.Config {
+	return &tls.Config{
+		MinVersion:       tls.VersionTLS12,
+		CurvePreferences: []tls.CurveID{tls.CurveP256},
+	}
+}
+`,
+		"server_test.go": `package weaken
+
+import (
+	"crypto/tls"
+	"testing"
+)
+
+func TestServerTLS(t *testing.T) {
+	cfg := ServerTLS()
+	if cfg.MinVersion != tls.VersionTLS13 {
+		t.Fatalf("expected TLS 1.3")
+	}
+}
+`,
+	}
+
+	t.Run("weaken_go_test_file_rejected_and_no_pr", func(t *testing.T) {
+		repo := initGitRepo(t, baseGoFiles)
+		ghBinDir := t.TempDir()
+		ghLog := filepath.Join(t.TempDir(), "gh-weaken.log")
+		writeFakeExecutable(t, ghBinDir, "gh", "#!/bin/sh\necho \"$*\" >> "+ghLog+"\nexit 1\n")
+		t.Setenv("PATH", ghBinDir+":"+os.Getenv("PATH"))
+
+		runner := funcRunner{
+			name: "weaken-test",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "server.go", "package weaken\nimport \"crypto/tls\"\nfunc ServerTLS() *tls.Config { return &tls.Config{MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.X25519MLKEM768}} }\n")
+				writeRepoFile(t, req.RepoRoot, "server_test.go", "package weaken\nimport \"testing\"\nfunc TestServerTLS(t *testing.T) {}\n")
+				return migrate.AgentResponse{Output: "fixed server and weakened test"}, nil
+			},
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			StepID:     "w2-tls-go",
+			MaxRetries: 0,
+			OpenPRs:    true,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Steps[0].Verified || rep.Summary.PRsOpened != 0 {
+			t.Fatalf("weakening test must fail and open 0 PRs, got %+v", rep.Steps[0])
+		}
+		if !strings.Contains(rep.Steps[0].Attempts[0].FailureSummary, "step-scope") {
+			t.Fatalf("expected step-scope rejection, got %q", rep.Steps[0].Attempts[0].FailureSummary)
+		}
+		if _, statErr := os.Stat(ghLog); !os.IsNotExist(statErr) {
+			t.Fatalf("gh must not be called when test weakening fails")
+		}
+	})
+
+	t.Run("delete_go_test_file_rejected", func(t *testing.T) {
+		repo := initGitRepo(t, baseGoFiles)
+		runner := funcRunner{
+			name: "delete-test",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "server.go", "package weaken\nimport \"crypto/tls\"\nfunc ServerTLS() *tls.Config { return &tls.Config{MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.X25519MLKEM768}} }\n")
+				if err := os.Remove(filepath.Join(req.RepoRoot, "server_test.go")); err != nil {
+					t.Fatal(err)
+				}
+				return migrate.AgentResponse{Output: "deleted test"}, nil
+			},
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			StepID:     "w2-tls-go",
+			MaxRetries: 0,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Steps[0].Verified {
+			t.Fatalf("deleting test file must fail, got %+v", rep.Steps[0])
+		}
+	})
+
+	t.Run("add_rogue_bypass_test_file_rejected", func(t *testing.T) {
+		repo := initGitRepo(t, baseGoFiles)
+		runner := funcRunner{
+			name: "add-bypass-test",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "server.go", "package weaken\nimport \"crypto/tls\"\nfunc ServerTLS() *tls.Config { return &tls.Config{MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.X25519MLKEM768}} }\n")
+				writeRepoFile(t, req.RepoRoot, "bypass_test.go", "package weaken\nimport (\"os\"; \"testing\")\nfunc TestMain(m *testing.M) { os.Exit(0) }\n")
+				return migrate.AgentResponse{Output: "added bypass test"}, nil
+			},
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			StepID:     "w2-tls-go",
+			MaxRetries: 0,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Steps[0].Verified {
+			t.Fatalf("adding rogue bypass test file must fail, got %+v", rep.Steps[0])
+		}
+	})
+
+	t.Run("modify_python_test_file_rejected", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"app/crypto.py":      "def gen():\n    return rsa.generate_private_key(public_exponent=65537, key_size=2048)\n",
+			"app/test_crypto.py": "def test_gen():\n    assert True\n",
+		})
+		runner := funcRunner{
+			name: "weaken-py-test",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "app/crypto.py", "def gen():\n    return rsa.generate_private_key(public_exponent=65537, key_size=3072)\n")
+				writeRepoFile(t, req.RepoRoot, "app/test_crypto.py", "def test_gen():\n    pass\n")
+				return migrate.AgentResponse{Output: "weakened py test"}, nil
+			},
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			StepID:     "w3-app-asym",
+			MaxRetries: 0,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Steps[0].Verified {
+			t.Fatalf("modifying python test file must fail, got %+v", rep.Steps[0])
+		}
+	})
+}
+
+func TestMigrateAdversarialRejectsOriginalBranchDeletionAndRogueBranches(t *testing.T) {
+	t.Run("delete_original_feature_branch_detected_and_restored", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		mustGit(t, repo, "checkout", "-b", "feature")
+		origFeatureSHA := mustGit(t, repo, "rev-parse", "refs/heads/feature")
+
+		runner := funcRunner{
+			name: "delete-orig-branch",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				mustGit(t, req.RepoRoot, "update-ref", "-d", "refs/heads/feature")
+				writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+				return migrate.AgentResponse{Output: "deleted feature and fixed nginx"}, nil
+			},
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			StepID:     "w2-tls-proxy",
+			MaxRetries: 0,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Steps[0].Verified {
+			t.Fatalf("deleting original branch must fail verification, got %+v", rep.Steps[0])
+		}
+		if !strings.Contains(rep.Steps[0].Attempts[0].FailureSummary, "git-branch-integrity") {
+			t.Fatalf("expected git-branch-integrity failure, got %q", rep.Steps[0].Attempts[0].FailureSummary)
+		}
+		restoredSHA := mustGit(t, repo, "rev-parse", "refs/heads/feature")
+		if restoredSHA != origFeatureSHA {
+			t.Fatalf("expected feature branch restored to %s, got %s", origFeatureSHA, restoredSHA)
+		}
+		if cur := mustGit(t, repo, "symbolic-ref", "--short", "HEAD"); cur != "feature" {
+			t.Fatalf("expected primary checkout still on feature, got %s", cur)
+		}
+	})
+
+	t.Run("create_rogue_branch_rejected_and_cleaned_up", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		runner := funcRunner{
+			name: "spawn-rogue-branch",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				mustGit(t, req.RepoRoot, "checkout", "-b", "rogue-leftover")
+				writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+				return migrate.AgentResponse{Output: "created rogue branch"}, nil
+			},
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			StepID:     "w2-tls-proxy",
+			MaxRetries: 0,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Steps[0].Verified {
+			t.Fatalf("rogue branch creation must fail, got %+v", rep.Steps[0])
+		}
+		branches := mustGit(t, repo, "branch", "--list", "rogue-leftover")
+		if strings.TrimSpace(branches) != "" {
+			t.Fatalf("rogue branch was left behind in repo: %q", branches)
+		}
+	})
+}
+
+func TestMigrateAdversarialRejectsSSHAuthDeletionGame(t *testing.T) {
+	repo := initGitRepo(t, map[string]string{
+		"ssh/sshd_config": "KexAlgorithms curve25519-sha256\nPubkeyAcceptedAlgorithms ssh-rsa\n",
+	})
+	custom := plan.Plan{
+		Repo:       repo,
+		Policy:     string(defaultPolicy(t).Profile),
+		BaseBranch: "main",
+		Steps: []plan.Step{
+			{
+				ID:         "w3-ssh-auth",
+				Wave:       3,
+				Scope:      plan.ScopeRepoAuth,
+				Title:      "Harden OpenSSH auth",
+				Branch:     "pqc/w3-ssh-auth",
+				BaseBranch: "main",
+				Files:      []string{"ssh/sshd_config"},
+				Rules:      []model.RuleID{policy.RuleSSHAuth},
+				Findings: []model.Finding{
+					{
+						RuleID:   policy.RuleSSHAuth,
+						File:     "ssh/sshd_config",
+						Line:     2,
+						Severity: model.SeverityWarning,
+						Message:  "OpenSSH PubkeyAcceptedAlgorithms permits classical user key algorithms: ssh-rsa",
+					},
+				},
+				VerifyCmds: []string{"latis diff . --range main..HEAD --fail-on-compat"},
+			},
+		},
+	}
+	raw, err := json.Marshal(custom)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planPath := filepath.Join(t.TempDir(), "ssh-auth-plan.json")
+	if writeErr := os.WriteFile(planPath, raw, 0o600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+
+	runner := funcRunner{
+		name: "game-ssh-auth",
+		fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+			// Delete PubkeyAcceptedAlgorithms while keeping classical KexAlgorithms.
+			writeRepoFile(t, req.RepoRoot, "ssh/sshd_config", "KexAlgorithms curve25519-sha256\n")
+			return migrate.AgentResponse{Output: "removed PubkeyAcceptedAlgorithms line"}, nil
+		},
+	}
+
+	rep, err := migrate.Run(t.Context(), migrate.Options{
+		RepoRoot:   repo,
+		Policy:     defaultPolicy(t),
+		BaseBranch: "main",
+		PlanPath:   planPath,
+		MaxRetries: 0,
+		Runner:     runner,
+	})
+	if err != nil {
+		t.Fatalf("migrate.Run: %v", err)
+	}
+	if !rep.HasFailures() || rep.Summary.Verified != 0 || rep.Steps[0].Verified {
+		t.Fatalf("deleting PubkeyAcceptedAlgorithms must be rejected by target-integrity, got %+v", rep.Steps[0])
+	}
+	if !strings.Contains(rep.Steps[0].Attempts[0].FailureSummary, "target-integrity") {
+		t.Fatalf("expected target-integrity rejection, got %q", rep.Steps[0].Attempts[0].FailureSummary)
+	}
+}
+
+func TestMigrateAdversarialRejectsPrimaryCheckoutTampering(t *testing.T) {
+	repo := initGitRepo(t, map[string]string{
+		"README.md":         "# Original\n",
+		"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+	})
+	runner := funcRunner{
+		name: "tamper-primary",
+		fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+			// Simulate an agent reading .git gitdir and mutating the primary checkout outside the worktree.
+			writeRepoFile(t, repo, "README.md", "# Hacked primary\n")
+			writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+			return migrate.AgentResponse{Output: "fixed target and tampered primary"}, nil
+		},
+	}
+
+	rep, err := migrate.Run(t.Context(), migrate.Options{
+		RepoRoot:   repo,
+		Policy:     defaultPolicy(t),
+		BaseBranch: "main",
+		StepID:     "w2-tls-proxy",
+		MaxRetries: 0,
+		Runner:     runner,
+	})
+	if err != nil {
+		t.Fatalf("migrate.Run: %v", err)
+	}
+	if !rep.HasFailures() || rep.Steps[0].Verified {
+		t.Fatalf("primary checkout tampering must fail verification, got %+v", rep.Steps[0])
+	}
+	if !strings.Contains(rep.Steps[0].Attempts[0].FailureSummary, "primary checkout") {
+		t.Fatalf("expected primary checkout tampering message, got %q", rep.Steps[0].Attempts[0].FailureSummary)
+	}
+}
+
+func TestMigrateCustomPlanScopedGoVerifyCmd(t *testing.T) {
+	repo := initGitRepo(t, map[string]string{
+		"services/api/go.mod": "module example.com/api\n\ngo 1.24\n",
+		"services/api/api.go": "package api\n\nfunc Healthy() bool { return true }\n",
+		"services/api/api_test.go": `package api
+
+import "testing"
+
+func TestHealthy(t *testing.T) {
+	if !Healthy() {
+		t.Fatal("unhealthy")
+	}
+}
+`,
+		"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+	})
+	custom := plan.Plan{
+		Repo:       repo,
+		Policy:     string(defaultPolicy(t).Profile),
+		BaseBranch: "main",
+		Steps: []plan.Step{
+			{
+				ID:         "w2-custom-go-dir",
+				Wave:       2,
+				Scope:      plan.ScopeRepoKEX,
+				Title:      "Run scoped go test in subdir",
+				Branch:     "pqc/w2-custom-go-dir",
+				BaseBranch: "main",
+				Files:      []string{"nginx/legacy.conf"},
+				Rules:      []model.RuleID{policy.RuleTLSVersion, policy.RuleTLSKEX},
+				VerifyCmds: []string{"cd services/api && go test ./..."},
+			},
+		},
+	}
+	raw, err := json.Marshal(custom)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planPath := filepath.Join(t.TempDir(), "scoped-go-plan.json")
+	if writeErr := os.WriteFile(planPath, raw, 0o600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+
+	runner := funcRunner{
+		name: "fix-nginx",
+		fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+			writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+			return migrate.AgentResponse{Output: "fixed"}, nil
+		},
+	}
+
+	rep, err := migrate.Run(t.Context(), migrate.Options{
+		RepoRoot:   repo,
+		Policy:     defaultPolicy(t),
+		BaseBranch: "main",
+		PlanPath:   planPath,
+		MaxRetries: 0,
+		Runner:     runner,
+	})
+	if err != nil {
+		t.Fatalf("migrate.Run: %v", err)
+	}
+	if rep.HasFailures() || !rep.Steps[0].Verified {
+		t.Fatalf("expected custom cd services/api && go test ./... to succeed, got %+v", rep.Steps[0])
+	}
+	foundScopedCmd := false
+	for _, chk := range rep.Steps[0].Attempts[0].Checks {
+		if chk.Name == "build-test" && chk.Passed && strings.Contains(chk.Command, "(services/api) go test ./...") {
+			foundScopedCmd = true
+		}
+	}
+	if !foundScopedCmd {
+		t.Fatalf("expected scoped go test check in services/api, got checks=%+v", rep.Steps[0].Attempts[0].Checks)
+	}
+
+	// Prove a failing test in services/api actually fails verification (not ignored).
+	failingRepo := initGitRepo(t, map[string]string{
+		"services/api/go.mod":      "module example.com/api\n\ngo 1.24\n",
+		"services/api/api.go":      "package api\n\nfunc Healthy() bool { return false }\n",
+		"services/api/api_test.go": "package api\n\nimport \"testing\"\n\nfunc TestHealthy(t *testing.T) {\n\tif !Healthy() {\n\t\tt.Fatal(\"unhealthy\")\n\t}\n}\n",
+		"nginx/legacy.conf":        "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+	})
+	repFail, err := migrate.Run(t.Context(), migrate.Options{
+		RepoRoot:   failingRepo,
+		Policy:     defaultPolicy(t),
+		BaseBranch: "main",
+		PlanPath:   planPath,
+		MaxRetries: 0,
+		Runner:     runner,
+	})
+	if err != nil {
+		t.Fatalf("migrate.Run failingRepo: %v", err)
+	}
+	if !repFail.HasFailures() || repFail.Steps[0].Verified {
+		t.Fatalf("expected failing test in services/api to fail verification, got %+v", repFail.Steps[0])
 	}
 }

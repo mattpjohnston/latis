@@ -195,7 +195,7 @@ func ScanFileBytes(relPath string, data []byte, pol policy.Policy, assets *[]mod
 	}
 	scanAppSource(relPath, lines, pol, &fp, assets)
 	scanRuntimeManifest(relPath, lines, pol, &fp)
-	scanIaCAndK8s(relPath, content, lines, &fp, assets)
+	scanIaCAndK8s(relPath, content, lines, pol, &fp, assets)
 
 	return fp, 0
 }

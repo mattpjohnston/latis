@@ -15,18 +15,22 @@ var (
 	rePyRSAKeySize = regexp.MustCompile(`\bkey_size\s*=\s*(\d+)`)
 	rePyCurveWeak  = regexp.MustCompile(`\bec\.(SECP256R1|SECP256K1|SECP224R1|SECP192R1)\s*\(`)
 	rePyCurveStop  = regexp.MustCompile(`\bec\.(SECP384R1|SECP521R1)\s*\(`)
-	reJWTAlg       = regexp.MustCompile(`algorithm\s*[:=]\s*["'](RS256|ES256|PS256|EdDSA|ES384|ES512|RS384|ML-DSA-\d+)["']`)
+	rePyMLDSA      = regexp.MustCompile(`(?i)\b(ml-?dsa-?(?:44|65|87))`)
+	reJWTAlg       = regexp.MustCompile(`algorithm\s*[:=]\s*["'](RS256|ES256|PS256|EdDSA|ES384|ES512|RS384|RS512|PS384|PS512|ML-DSA-\d+)["']`)
 
 	reNodeECDHCurve = regexp.MustCompile(`\becdhCurve\s*:\s*["']([^"']+)["']`)
 	reNodeModulus   = regexp.MustCompile(`\bmodulusLength\s*:\s*(\d+)`)
-	reNodeNamedCrv  = regexp.MustCompile(`\bnamedCurve\s*:\s*["'](P-256|prime256v1|secp256r1|secp256k1|Ed25519)["']`)
+	reNodeNamedCrv  = regexp.MustCompile(`\bnamedCurve\s*:\s*["'](P-256|prime256v1|secp256r1|secp256k1|Ed25519|P-384|secp384r1|P-521|secp521r1)["']`)
+	reNodeMLDSA     = regexp.MustCompile(`(?i)["'](ml-dsa-(?:44|65|87))["']`)
 
-	reJavaRSAInit = regexp.MustCompile(`\.initialize\s*\(\s*(1024|2048)\b`)
-	reJavaWeakCrv = regexp.MustCompile(`ECGenParameterSpec\s*\(\s*["'](secp256r1|prime256v1|secp256k1)["']`)
-	reJavaTLS12   = regexp.MustCompile(`SSLContext\.getInstance\s*\(\s*["'](TLSv1\.2|TLSv1\.1|TLSv1)["']`)
-	reJavaWeakSig = regexp.MustCompile(`Signature\.getInstance\s*\(\s*["'](SHA256withRSA|SHA256withECDSA|Ed25519)["']`)
+	reJavaRSAInit  = regexp.MustCompile(`\.initialize\s*\(\s*(\d+)\b`)
+	reJavaCurve    = regexp.MustCompile(`ECGenParameterSpec\s*\(\s*["'](secp256r1|prime256v1|secp256k1|secp384r1|secp521r1)["']`)
+	reJavaTLS      = regexp.MustCompile(`SSLContext\.getInstance\s*\(\s*["'](TLSv1\.3|TLSv1\.2|TLSv1\.1|TLSv1)["']`)
+	reJavaSig      = regexp.MustCompile(`Signature\.getInstance\s*\(\s*["'](SHA256withRSA|SHA256withECDSA|Ed25519|SHA384withECDSA|SHA512withECDSA|SHA384withRSA|SHA512withRSA|ML-DSA(?:-(?:44|65|87))?)["']`)
+	reJavaMLDSAGen = regexp.MustCompile(`KeyPairGenerator\.getInstance\s*\(\s*["'](ML-DSA(?:-(?:44|65|87))?)["']`)
 
-	reRustRingProv = regexp.MustCompile(`\brustls::crypto::ring\b`)
+	reRustRingProv  = regexp.MustCompile(`\brustls::crypto::ring\b`)
+	reRustAwsLCProv = regexp.MustCompile(`\brustls::crypto::aws_lc_rs\b`)
 )
 
 func scanAppSource(relPath string, lines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset) {
@@ -43,176 +47,379 @@ func scanAppSource(relPath string, lines []string, pol policy.Policy, fp *model.
 
 		switch ext {
 		case ".py":
-			if m := rePyRSAKeySize.FindStringSubmatch(line); m != nil {
-				bits, _ := strconv.Atoi(m[1])
-				d := pol.EvaluateRSA(bits)
-				*assets = append(*assets, model.Asset{
-					BomRef: fmt.Sprintf("alg:%s:%d:rsa-%d", relPath, lineNo, bits), Name: fmt.Sprintf("RSA-%d", bits),
-					AssetType: "algorithm", Primitive: "pke", File: relPath, Line: lineNo, Posture: d.Posture,
-				})
-				if d.Reason != "" {
-					fp.Findings = append(fp.Findings, model.Finding{
-						Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, fmt.Sprintf("rsa-%d:%d", bits, lineNo)),
-						RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
-						Message:     fmt.Sprintf("RSA key generation uses %s", d.Reason),
-						Remediation: "Use ML-DSA (`cryptography.hazmat.primitives.asymmetric.mldsa` in cryptography >= 48) or RSA-3072 / P-384 stopgap with dated exemption.",
-						Severity:    model.SeverityError, Posture: d.Posture,
-						Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-					})
-				}
-			}
-			if m := rePyCurveWeak.FindStringSubmatch(line); m != nil {
-				*assets = append(*assets, model.Asset{
-					BomRef: fmt.Sprintf("alg:%s:%d:%s", relPath, lineNo, strings.ToLower(m[1])), Name: "ECDSA-" + m[1],
-					AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: model.PostureQuantumVulnerable,
-				})
-				fp.Findings = append(fp.Findings, model.Finding{
-					Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "curve:"+m[1]),
-					RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
-					Message:     fmt.Sprintf("ECDSA curve %s is quantum-vulnerable (not P-384/P-521 or ML-DSA)", m[1]),
-					Remediation: "Migrate to ML-DSA (`cryptography >= 48`) or P-384 (`ec.SECP384R1`) stopgap.",
-					Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
-					Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-				})
-			}
-			if m := rePyCurveStop.FindStringSubmatch(line); m != nil {
-				*assets = append(*assets, model.Asset{
-					BomRef: fmt.Sprintf("alg:%s:%d:%s", relPath, lineNo, strings.ToLower(m[1])), Name: "ECDSA-" + m[1],
-					AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: model.PostureStopgap,
-				})
-			}
-			checkJWTAlg(relPath, lineNo, line, exempt, exemptNote, isTest, fp, assets)
-
+			scanPythonLine(relPath, lineNo, line, pol, exempt, exemptNote, isTest, fp, assets)
 		case ".js", ".ts", ".mjs", ".cjs":
-			if m := reNodeECDHCurve.FindStringSubmatch(line); m != nil && !isPQCTLSGroup(m[1]) {
-				fp.TLS.HasClassicalOnlyKEX = true
-				fp.Findings = append(fp.Findings, model.Finding{
-					Fingerprint: policy.Fingerprint(policy.RuleTLSKEX, relPath, "node-ecdh:"+m[1]),
-					RuleID:      policy.RuleTLSKEX, File: relPath, Line: lineNo,
-					Message:     fmt.Sprintf("Node.js custom ecdhCurve silently suppresses OpenSSL 3.5 X25519MLKEM768 default: %s", m[1]),
-					Remediation: "Remove legacy `ecdhCurve` override on Node >= 24 or explicitly configure `X25519MLKEM768`.",
-					Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
-					Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-				})
-			}
-			if m := reNodeModulus.FindStringSubmatch(line); m != nil {
-				bits, _ := strconv.Atoi(m[1])
-				if d := pol.EvaluateRSA(bits); d.Reason != "" {
-					fp.Findings = append(fp.Findings, model.Finding{
-						Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, fmt.Sprintf("node-rsa-%d", bits)),
-						RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
-						Message:     fmt.Sprintf("Node.js RSA modulusLength uses %s", d.Reason),
-						Remediation: "Use Node >= 24.7 native ML-DSA or modulusLength >= 3072 stopgap.",
-						Severity:    model.SeverityError, Posture: d.Posture,
-						Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-					})
-				}
-			}
-			if m := reNodeNamedCrv.FindStringSubmatch(line); m != nil {
-				fp.Findings = append(fp.Findings, model.Finding{
-					Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "node-curve:"+m[1]),
-					RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
-					Message:     fmt.Sprintf("Node.js classical namedCurve %s is quantum-vulnerable", m[1]),
-					Remediation: "Use ML-DSA (Node >= 24.7 + jose >= 6.1.0) or P-384 stopgap.",
-					Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
-					Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-				})
-			}
-			checkJWTAlg(relPath, lineNo, line, exempt, exemptNote, isTest, fp, assets)
-
+			scanNodeLine(relPath, lineNo, line, pol, exempt, exemptNote, isTest, fp, assets)
 		case ".java", ".kt":
-			if m := reJavaRSAInit.FindStringSubmatch(line); m != nil {
-				bits, _ := strconv.Atoi(m[1])
-				if d := pol.EvaluateRSA(bits); d.Reason != "" {
-					fp.Findings = append(fp.Findings, model.Finding{
-						Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "java-rsa-"+m[1]),
-						RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
-						Message:     fmt.Sprintf("Java KeyPairGenerator initializes %s", d.Reason),
-						Remediation: "Use JDK 24+ ML-DSA (JEP 497) / BouncyCastle >= 1.79 or RSA-3072 stopgap.",
-						Severity:    model.SeverityError, Posture: d.Posture,
-						Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-					})
-				}
-			}
-			if m := reJavaWeakCrv.FindStringSubmatch(line); m != nil {
-				fp.Findings = append(fp.Findings, model.Finding{
-					Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "java-curve:"+m[1]),
-					RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
-					Message:     fmt.Sprintf("Java ECGenParameterSpec uses quantum-vulnerable curve %s", m[1]),
-					Remediation: "Migrate to ML-DSA (JDK 24+ / BouncyCastle >= 1.79) or secp384r1 stopgap.",
-					Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
-					Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-				})
-			}
-			if m := reJavaTLS12.FindStringSubmatch(line); m != nil {
-				fp.TLS.HasLegacyTLS = true
-				fp.Findings = append(fp.Findings, model.Finding{
-					Fingerprint: policy.Fingerprint(policy.RuleTLSVersion, relPath, "java-tls:"+m[1]),
-					RuleID:      policy.RuleTLSVersion, File: relPath, Line: lineNo,
-					Message:     fmt.Sprintf("Java SSLContext requests legacy protocol %s", m[1]),
-					Remediation: "Upgrade to JDK 25+ with `TLSv1.3` (native X25519MLKEM768).",
-					Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
-					Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-				})
-			}
-			if m := reJavaWeakSig.FindStringSubmatch(line); m != nil {
-				fp.Findings = append(fp.Findings, model.Finding{
-					Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "java-sig:"+m[1]),
-					RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
-					Message:     fmt.Sprintf("Java Signature algorithm %s uses classical asymmetric signing", m[1]),
-					Remediation: "Use `ML-DSA` (JDK 24+ / BC 1.79+) or `SHA384withECDSA` (P-384) stopgap.",
-					Severity:    model.SeverityWarning, Posture: model.PostureQuantumVulnerable,
-					Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-				})
-			}
-
+			scanJavaLine(relPath, lineNo, line, pol, exempt, exemptNote, isTest, fp, assets)
 		case ".rs":
-			if reRustRingProv.MatchString(line) {
-				fp.TLS.HasClassicalOnlyKEX = true
-				fp.Findings = append(fp.Findings, model.Finding{
-					Fingerprint: policy.Fingerprint(policy.RuleTLSKEX, relPath, "rustls-ring"),
-					RuleID:      policy.RuleTLSKEX, File: relPath, Line: lineNo,
-					Message:     "rustls explicitly selects the `ring` crypto provider which lacks post-quantum ML-KEM support",
-					Remediation: "Switch to `rustls >= 0.23.27` default `aws-lc-rs` provider for automatic X25519MLKEM768.",
-					Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
-					Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-				})
-			}
+			scanRustLine(relPath, lineNo, line, exempt, exemptNote, isTest, fp, assets)
 		}
 	}
 }
 
-func checkJWTAlg(relPath string, lineNo int, line string, exempt bool, exemptNote string, isTest bool, fp *model.FilePosture, assets *[]model.Asset) {
-	m := reJWTAlg.FindStringSubmatch(line)
-	if m == nil {
-		return
-	}
-	alg := m[1]
-	switch alg {
-	case "RS256", "ES256", "PS256", "EdDSA":
+func scanPythonLine(relPath string, lineNo int, line string, pol policy.Policy, exempt bool, exemptNote string, isTest bool, fp *model.FilePosture, assets *[]model.Asset) {
+	if m := rePyRSAKeySize.FindStringSubmatch(line); m != nil {
+		bits, _ := strconv.Atoi(m[1])
+		d := pol.EvaluateRSA(bits)
 		*assets = append(*assets, model.Asset{
-			BomRef: fmt.Sprintf("alg:%s:%d:jwt-%s", relPath, lineNo, strings.ToLower(alg)), Name: "JWT-" + alg,
-			AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: model.PostureQuantumVulnerable,
+			BomRef: fmt.Sprintf("alg:%s:%d:rsa-%d", relPath, lineNo, bits), Name: fmt.Sprintf("RSA-%d", bits),
+			AssetType: "algorithm", Primitive: "pke", File: relPath, Line: lineNo, Posture: d.Posture,
 		})
-		fp.Findings = append(fp.Findings, model.Finding{
-			Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "jwt:"+alg),
-			RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
-			Message:     fmt.Sprintf("Classical JWT signing algorithm '%s' is quantum-vulnerable", alg),
-			Remediation: "Use ML-DSA where supported (such as Node `jose >= 6.1.0`); for PyJWT (ML-DSA pending upstream PR #1256) or external OIDC IdPs, use `ES384` (P-384) / RSA-3072 stopgap with a dated exemption.",
-			Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
-			Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-		})
-	case "ES384", "ES512", "RS384":
-		*assets = append(*assets, model.Asset{
-			BomRef: fmt.Sprintf("alg:%s:%d:jwt-%s", relPath, lineNo, strings.ToLower(alg)), Name: "JWT-" + alg,
-			AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: model.PostureStopgap,
-		})
-	default:
-		if strings.HasPrefix(alg, "ML-DSA") {
-			*assets = append(*assets, model.Asset{
-				BomRef: fmt.Sprintf("alg:%s:%d:jwt-%s", relPath, lineNo, strings.ToLower(alg)), Name: "JWT-" + alg,
-				AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: model.PosturePQCReady, NISTQuantumLevel: 3,
+		if d.Reason != "" {
+			fp.Findings = append(fp.Findings, model.Finding{
+				Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, fmt.Sprintf("rsa-%d:%d", bits, lineNo)),
+				RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
+				Message:     fmt.Sprintf("RSA key generation uses %s", d.Reason),
+				Remediation: "Use ML-DSA (`cryptography.hazmat.primitives.asymmetric.mldsa` in cryptography >= 48) or RSA-3072 / P-384 stopgap with dated exemption.",
+				Severity:    model.SeverityError, Posture: d.Posture,
+				Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
 			})
 		}
 	}
+	if m := rePyCurveWeak.FindStringSubmatch(line); m != nil {
+		*assets = append(*assets, model.Asset{
+			BomRef: fmt.Sprintf("alg:%s:%d:%s", relPath, lineNo, strings.ToLower(m[1])), Name: "ECDSA-" + m[1],
+			AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: model.PostureQuantumVulnerable,
+		})
+		fp.Findings = append(fp.Findings, model.Finding{
+			Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "curve:"+m[1]),
+			RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
+			Message:     fmt.Sprintf("ECDSA curve %s is quantum-vulnerable (not P-384/P-521 or ML-DSA)", m[1]),
+			Remediation: "Migrate to ML-DSA (`cryptography >= 48`) or P-384 (`ec.SECP384R1`) stopgap.",
+			Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
+			Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+		})
+	}
+	if m := rePyCurveStop.FindStringSubmatch(line); m != nil {
+		curveName := "P-384"
+		if m[1] == "SECP521R1" {
+			curveName = "P-521"
+		}
+		d := pol.EvaluateECDSACurve(curveName)
+		*assets = append(*assets, model.Asset{
+			BomRef: fmt.Sprintf("alg:%s:%d:%s", relPath, lineNo, strings.ToLower(m[1])), Name: "ECDSA-" + m[1],
+			AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: d.Posture,
+		})
+		if d.Reason != "" {
+			fp.Findings = append(fp.Findings, model.Finding{
+				Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "curve:"+m[1]),
+				RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
+				Message:     fmt.Sprintf("ECDSA curve %s violates policy: %s", m[1], d.Reason),
+				Remediation: "Migrate to ML-DSA (`cryptography.hazmat.primitives.asymmetric.mldsa` in cryptography >= 48).",
+				Severity:    model.SeverityError, Posture: d.Posture,
+				Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+			})
+		}
+	}
+	jwtMatched := checkJWTAlg(relPath, lineNo, line, pol, exempt, exemptNote, isTest, fp, assets)
+	if !jwtMatched {
+		if m := rePyMLDSA.FindStringSubmatch(line); m != nil {
+			emitMLDSAAssetAndFinding(relPath, lineNo, m[1], pol, exempt, exemptNote, isTest, fp, assets)
+		}
+	}
+}
+
+func scanNodeLine(relPath string, lineNo int, line string, pol policy.Policy, exempt bool, exemptNote string, isTest bool, fp *model.FilePosture, assets *[]model.Asset) {
+	if m := reNodeECDHCurve.FindStringSubmatch(line); m != nil {
+		if isPQCTLSGroup(m[1]) {
+			fp.TLS.HasHybridKEX = true
+			*assets = append(*assets, model.Asset{
+				BomRef: fmt.Sprintf("alg:%s:%d:node-kex", relPath, lineNo), Name: m[1],
+				AssetType: "algorithm", Primitive: "kem", File: relPath, Line: lineNo,
+				Posture: model.PosturePQCReady, NISTQuantumLevel: 3,
+			})
+		} else {
+			fp.TLS.HasClassicalOnlyKEX = true
+			*assets = append(*assets, model.Asset{
+				BomRef: fmt.Sprintf("alg:%s:%d:node-kex", relPath, lineNo), Name: m[1],
+				AssetType: "algorithm", Primitive: "key-agree", File: relPath, Line: lineNo,
+				Posture: model.PostureQuantumVulnerable,
+			})
+			fp.Findings = append(fp.Findings, model.Finding{
+				Fingerprint: policy.Fingerprint(policy.RuleTLSKEX, relPath, "node-ecdh:"+m[1]),
+				RuleID:      policy.RuleTLSKEX, File: relPath, Line: lineNo,
+				Message:     fmt.Sprintf("Node.js custom ecdhCurve silently suppresses OpenSSL 3.5 X25519MLKEM768 default: %s", m[1]),
+				Remediation: "Remove legacy `ecdhCurve` override on Node >= 24 or explicitly configure `X25519MLKEM768`.",
+				Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
+				Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+			})
+		}
+	}
+	if m := reNodeModulus.FindStringSubmatch(line); m != nil {
+		bits, _ := strconv.Atoi(m[1])
+		d := pol.EvaluateRSA(bits)
+		*assets = append(*assets, model.Asset{
+			BomRef: fmt.Sprintf("alg:%s:%d:node-rsa-%d", relPath, lineNo, bits), Name: fmt.Sprintf("RSA-%d", bits),
+			AssetType: "algorithm", Primitive: "pke", File: relPath, Line: lineNo, Posture: d.Posture,
+		})
+		if d.Reason != "" {
+			fp.Findings = append(fp.Findings, model.Finding{
+				Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, fmt.Sprintf("node-rsa-%d", bits)),
+				RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
+				Message:     fmt.Sprintf("Node.js RSA modulusLength uses %s", d.Reason),
+				Remediation: "Use Node >= 24.7 native ML-DSA or modulusLength >= 3072 stopgap.",
+				Severity:    model.SeverityError, Posture: d.Posture,
+				Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+			})
+		}
+	}
+	if m := reNodeNamedCrv.FindStringSubmatch(line); m != nil {
+		curveName := normalizeAppCurveName(m[1])
+		d := pol.EvaluateECDSACurve(curveName)
+		*assets = append(*assets, model.Asset{
+			BomRef: fmt.Sprintf("alg:%s:%d:node-curve-%s", relPath, lineNo, strings.ToLower(m[1])), Name: "ECDSA-" + m[1],
+			AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: d.Posture,
+		})
+		if d.Reason != "" {
+			fp.Findings = append(fp.Findings, model.Finding{
+				Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "node-curve:"+m[1]),
+				RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
+				Message:     fmt.Sprintf("Node.js namedCurve %s violates policy: %s", m[1], d.Reason),
+				Remediation: "Use ML-DSA (Node >= 24.7 + jose >= 6.1.0) or P-384 stopgap.",
+				Severity:    model.SeverityError, Posture: d.Posture,
+				Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+			})
+		}
+	}
+	jwtMatched := checkJWTAlg(relPath, lineNo, line, pol, exempt, exemptNote, isTest, fp, assets)
+	if !jwtMatched {
+		if m := reNodeMLDSA.FindStringSubmatch(line); m != nil {
+			emitMLDSAAssetAndFinding(relPath, lineNo, strings.ToUpper(m[1]), pol, exempt, exemptNote, isTest, fp, assets)
+		}
+	}
+}
+
+func scanJavaLine(relPath string, lineNo int, line string, pol policy.Policy, exempt bool, exemptNote string, isTest bool, fp *model.FilePosture, assets *[]model.Asset) {
+	if m := reJavaRSAInit.FindStringSubmatch(line); m != nil {
+		bits, _ := strconv.Atoi(m[1])
+		if bits >= 512 && bits <= 16384 {
+			d := pol.EvaluateRSA(bits)
+			*assets = append(*assets, model.Asset{
+				BomRef: fmt.Sprintf("alg:%s:%d:java-rsa-%d", relPath, lineNo, bits), Name: fmt.Sprintf("RSA-%d", bits),
+				AssetType: "algorithm", Primitive: "pke", File: relPath, Line: lineNo, Posture: d.Posture,
+			})
+			if d.Reason != "" {
+				fp.Findings = append(fp.Findings, model.Finding{
+					Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "java-rsa-"+m[1]),
+					RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
+					Message:     fmt.Sprintf("Java KeyPairGenerator initializes %s", d.Reason),
+					Remediation: "Use JDK 24+ ML-DSA (JEP 497) / BouncyCastle >= 1.79 or RSA-3072 stopgap.",
+					Severity:    model.SeverityError, Posture: d.Posture,
+					Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+				})
+			}
+		}
+	}
+	if m := reJavaCurve.FindStringSubmatch(line); m != nil {
+		curveName := normalizeAppCurveName(m[1])
+		d := pol.EvaluateECDSACurve(curveName)
+		*assets = append(*assets, model.Asset{
+			BomRef: fmt.Sprintf("alg:%s:%d:java-curve-%s", relPath, lineNo, strings.ToLower(m[1])), Name: "ECDSA-" + m[1],
+			AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: d.Posture,
+		})
+		if d.Reason != "" {
+			fp.Findings = append(fp.Findings, model.Finding{
+				Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "java-curve:"+m[1]),
+				RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
+				Message:     fmt.Sprintf("Java ECGenParameterSpec curve %s violates policy: %s", m[1], d.Reason),
+				Remediation: "Migrate to ML-DSA (JDK 24+ / BouncyCastle >= 1.79) or secp384r1 stopgap.",
+				Severity:    model.SeverityError, Posture: d.Posture,
+				Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+			})
+		}
+	}
+	if m := reJavaTLS.FindStringSubmatch(line); m != nil {
+		if m[1] == "TLSv1.3" {
+			fp.TLS.HasTLS13 = true
+			*assets = append(*assets, model.Asset{
+				BomRef: fmt.Sprintf("proto:%s:%d:java-tls", relPath, lineNo), Name: "Java TLSv1.3",
+				AssetType: "protocol", File: relPath, Line: lineNo, Posture: model.PosturePQCReady,
+				Protocol: &model.ProtocolDetails{Type: "tls", Version: "1.3"},
+			})
+		} else {
+			fp.TLS.HasLegacyTLS = true
+			*assets = append(*assets, model.Asset{
+				BomRef: fmt.Sprintf("proto:%s:%d:java-tls", relPath, lineNo), Name: "Java " + m[1],
+				AssetType: "protocol", File: relPath, Line: lineNo, Posture: model.PostureQuantumVulnerable,
+				Protocol: &model.ProtocolDetails{Type: "tls", Version: m[1]},
+			})
+			fp.Findings = append(fp.Findings, model.Finding{
+				Fingerprint: policy.Fingerprint(policy.RuleTLSVersion, relPath, "java-tls:"+m[1]),
+				RuleID:      policy.RuleTLSVersion, File: relPath, Line: lineNo,
+				Message:     fmt.Sprintf("Java SSLContext requests legacy protocol %s", m[1]),
+				Remediation: "Upgrade to JDK 25+ with `TLSv1.3` (native X25519MLKEM768).",
+				Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
+				Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+			})
+		}
+	}
+	if m := reJavaSig.FindStringSubmatch(line); m != nil {
+		alg := m[1]
+		switch {
+		case strings.HasPrefix(alg, "ML-DSA"):
+			emitMLDSAAssetAndFinding(relPath, lineNo, alg, pol, exempt, exemptNote, isTest, fp, assets)
+		case alg == "SHA384withECDSA" || alg == "SHA512withECDSA":
+			curve := "P-384"
+			if alg == "SHA512withECDSA" {
+				curve = "P-521"
+			}
+			d := pol.EvaluateECDSACurve(curve)
+			*assets = append(*assets, model.Asset{
+				BomRef: fmt.Sprintf("alg:%s:%d:java-sig-%s", relPath, lineNo, strings.ToLower(alg)), Name: "Java-" + alg,
+				AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: d.Posture,
+			})
+			if d.Reason != "" {
+				fp.Findings = append(fp.Findings, model.Finding{
+					Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "java-sig:"+alg),
+					RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
+					Message:     fmt.Sprintf("Java Signature algorithm %s violates policy: %s", alg, d.Reason),
+					Remediation: "Use `ML-DSA` (JDK 24+ / BC 1.79+).",
+					Severity:    model.SeverityWarning, Posture: d.Posture,
+					Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+				})
+			}
+		case alg == "SHA384withRSA" || alg == "SHA512withRSA":
+			d := pol.EvaluateRSA(3072)
+			*assets = append(*assets, model.Asset{
+				BomRef: fmt.Sprintf("alg:%s:%d:java-sig-%s", relPath, lineNo, strings.ToLower(alg)), Name: "Java-" + alg,
+				AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: d.Posture,
+			})
+			if d.Reason != "" {
+				fp.Findings = append(fp.Findings, model.Finding{
+					Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "java-sig:"+alg),
+					RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
+					Message:     fmt.Sprintf("Java Signature algorithm %s violates policy: %s", alg, d.Reason),
+					Remediation: "Use `ML-DSA` (JDK 24+ / BC 1.79+).",
+					Severity:    model.SeverityWarning, Posture: d.Posture,
+					Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+				})
+			}
+		default:
+			*assets = append(*assets, model.Asset{
+				BomRef: fmt.Sprintf("alg:%s:%d:java-sig-%s", relPath, lineNo, strings.ToLower(alg)), Name: "Java-" + alg,
+				AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: model.PostureQuantumVulnerable,
+			})
+			fp.Findings = append(fp.Findings, model.Finding{
+				Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "java-sig:"+alg),
+				RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
+				Message:     fmt.Sprintf("Java Signature algorithm %s uses classical asymmetric signing", alg),
+				Remediation: "Use `ML-DSA` (JDK 24+ / BC 1.79+) or `SHA384withECDSA` (P-384) stopgap.",
+				Severity:    model.SeverityWarning, Posture: model.PostureQuantumVulnerable,
+				Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+			})
+		}
+	}
+	if m := reJavaMLDSAGen.FindStringSubmatch(line); m != nil {
+		emitMLDSAAssetAndFinding(relPath, lineNo, m[1], pol, exempt, exemptNote, isTest, fp, assets)
+	}
+}
+
+func scanRustLine(relPath string, lineNo int, line string, exempt bool, exemptNote string, isTest bool, fp *model.FilePosture, assets *[]model.Asset) {
+	if reRustRingProv.MatchString(line) {
+		fp.TLS.HasClassicalOnlyKEX = true
+		*assets = append(*assets, model.Asset{
+			BomRef: fmt.Sprintf("alg:%s:%d:rustls-ring", relPath, lineNo), Name: "rustls-ring",
+			AssetType: "algorithm", Primitive: "key-agree", File: relPath, Line: lineNo,
+			Posture: model.PostureQuantumVulnerable,
+		})
+		fp.Findings = append(fp.Findings, model.Finding{
+			Fingerprint: policy.Fingerprint(policy.RuleTLSKEX, relPath, "rustls-ring"),
+			RuleID:      policy.RuleTLSKEX, File: relPath, Line: lineNo,
+			Message:     "rustls explicitly selects the `ring` crypto provider which lacks post-quantum ML-KEM support",
+			Remediation: "Switch to `rustls >= 0.23.27` default `aws-lc-rs` provider for automatic X25519MLKEM768.",
+			Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
+			Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+		})
+	}
+	if reRustAwsLCProv.MatchString(line) {
+		fp.TLS.HasHybridKEX = true
+		*assets = append(*assets, model.Asset{
+			BomRef: fmt.Sprintf("alg:%s:%d:rustls-aws-lc-rs", relPath, lineNo), Name: "rustls-aws-lc-rs",
+			AssetType: "algorithm", Primitive: "kem", File: relPath, Line: lineNo,
+			Posture: model.PosturePQCReady, NISTQuantumLevel: 3,
+		})
+	}
+}
+
+func normalizeAppCurveName(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "p-384", "secp384r1":
+		return "P-384"
+	case "p-521", "secp521r1":
+		return "P-521"
+	case "p-256", "prime256v1", "secp256r1":
+		return "P-256"
+	default:
+		return raw
+	}
+}
+
+func emitMLDSAAssetAndFinding(relPath string, lineNo int, rawAlg string, pol policy.Policy, exempt bool, exemptNote string, isTest bool, fp *model.FilePosture, assets *[]model.Asset) {
+	upper := strings.ToUpper(strings.TrimSpace(rawAlg))
+	level := 3
+	canonical := "ML-DSA-65"
+	switch {
+	case strings.Contains(upper, "87"):
+		level = 5
+		canonical = "ML-DSA-87"
+	case strings.Contains(upper, "44"):
+		level = 2
+		canonical = "ML-DSA-44"
+	case strings.Contains(upper, "65"):
+		level = 3
+		canonical = "ML-DSA-65"
+	}
+	d := pol.EvaluatePQCSig(canonical, level)
+	*assets = append(*assets, model.Asset{
+		BomRef: fmt.Sprintf("alg:%s:%d:%s", relPath, lineNo, strings.ToLower(canonical)), Name: canonical,
+		AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo,
+		Posture: d.Posture, NISTQuantumLevel: level,
+	})
+	if d.Reason != "" {
+		fp.Findings = append(fp.Findings, model.Finding{
+			Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "mldsa:"+canonical),
+			RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
+			Message:     fmt.Sprintf("ML-DSA parameter set %s violates policy: %s", canonical, d.Reason),
+			Remediation: "Upgrade to `ML-DSA-87` (NIST level 5) when targeting strict CNSA 2.0.",
+			Severity:    model.SeverityError, Posture: d.Posture,
+			Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+		})
+	}
+}
+
+func checkJWTAlg(relPath string, lineNo int, line string, pol policy.Policy, exempt bool, exemptNote string, isTest bool, fp *model.FilePosture, assets *[]model.Asset) bool {
+	m := reJWTAlg.FindStringSubmatch(line)
+	if m == nil {
+		return false
+	}
+	alg := m[1]
+	d := pol.EvaluateJWTAlg(alg)
+	if d.Posture == "" {
+		return false
+	}
+	level := 0
+	switch alg {
+	case "ML-DSA-44":
+		level = 2
+	case "ML-DSA-65":
+		level = 3
+	case "ML-DSA-87":
+		level = 5
+	}
+	*assets = append(*assets, model.Asset{
+		BomRef: fmt.Sprintf("alg:%s:%d:jwt-%s", relPath, lineNo, strings.ToLower(alg)), Name: "JWT-" + alg,
+		AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: d.Posture, NISTQuantumLevel: level,
+	})
+	if d.Reason != "" {
+		fp.Findings = append(fp.Findings, model.Finding{
+			Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "jwt:"+alg),
+			RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
+			Message:     fmt.Sprintf("JWT signing algorithm '%s' violates policy: %s", alg, d.Reason),
+			Remediation: "Use ML-DSA where supported (such as Node `jose >= 6.1.0`); for PyJWT (ML-DSA pending upstream PR #1256) or external OIDC IdPs, use `ES384` (P-384) / RSA-3072 stopgap with a dated exemption.",
+			Severity:    model.SeverityError, Posture: d.Posture,
+			Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+		})
+	}
+	return true
 }

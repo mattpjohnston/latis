@@ -1,16 +1,13 @@
 package migrate
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 
@@ -20,12 +17,6 @@ import (
 	"github.com/mattpjohnston/latis/internal/policy"
 	"github.com/mattpjohnston/latis/internal/scanner"
 	"github.com/mattpjohnston/latis/internal/verify"
-)
-
-var (
-	reGoModModuleLine = regexp.MustCompile(`(?m)^\s*module\s+\S+`)
-	reGoModGoVersion  = regexp.MustCompile(`(?m)^\s*go\s+\d+\.\d+`)
-	reDockerFromLine  = regexp.MustCompile(`(?im)^\s*FROM\s+\S+`)
 )
 
 // VerifyStep runs deterministic adversarial verification over step.BaseBranch..HEAD
@@ -129,10 +120,10 @@ func VerifyStep(ctx context.Context, repoRoot string, step plan.Step, pol policy
 			continue
 		}
 
-		// Handle plan-generated Go build/test commands directly via exec.CommandContext + cmd.Dir
-		// so repository paths never enter a shell interpreter.
-		if isGeneratedGoVerifyCmd(cmdStr) {
-			goChecks := runStepGoVerify(ctx, repoRoot, step, strings.Contains(cmdStr, "go test"))
+		// Handle structured Go build/test verify commands (including `cd <dir> && go build/test ./...`)
+		// directly via exec.CommandContext + cmd.Dir so repository paths never enter a shell interpreter.
+		if goDir, doBuild, doTest, ok := parseGoVerifyCmd(cmdStr); ok {
+			goChecks := runGoVerifyInDir(ctx, repoRoot, goDir, doBuild, doTest)
 			for _, gc := range goChecks {
 				if strings.Contains(gc.Command, "go build") {
 					ranGoBuild = true
@@ -193,11 +184,9 @@ func VerifyStep(ctx context.Context, repoRoot string, step plan.Step, pol policy
 
 func checkStepScope(step plan.Step, changes []gitFileChange) CheckResult {
 	targetSet := map[string]bool{}
-	targetDirs := map[string]bool{}
 	for _, f := range step.Files {
 		norm := filepath.ToSlash(f)
 		targetSet[norm] = true
-		targetDirs[path.Dir(norm)] = true
 	}
 
 	violations := []string{}
@@ -210,7 +199,11 @@ func checkStepScope(step plan.Step, changes []gitFileChange) CheckResult {
 		if targetSet[norm] {
 			continue
 		}
-		if isAllowedPairedFile(step, norm, targetSet, targetDirs) {
+		if isAllowedPairedLockfile(step, norm, targetSet) {
+			continue
+		}
+		if isTestFilePath(norm) {
+			violations = append(violations, fmt.Sprintf("test file modification (%s) to %s is not permitted", ch.Status, norm))
 			continue
 		}
 		violations = append(violations, fmt.Sprintf("out-of-scope change (%s) to %s", ch.Status, norm))
@@ -229,34 +222,21 @@ func checkStepScope(step plan.Step, changes []gitFileChange) CheckResult {
 	}
 }
 
-func isAllowedPairedFile(step plan.Step, candidate string, targetSet, targetDirs map[string]bool) bool {
+func isAllowedPairedLockfile(step plan.Step, candidate string, targetSet map[string]bool) bool {
+	if step.Scope != plan.ScopeRepoRuntime {
+		return false
+	}
 	dir := path.Dir(candidate)
-	base := path.Base(candidate)
-	lowerBase := strings.ToLower(base)
-
-	switch step.Scope {
-	case plan.ScopeRepoRuntime:
-		switch lowerBase {
-		case "go.sum":
-			return hasFileInDir(targetSet, dir, "go.mod")
-		case "package-lock.json", "pnpm-lock.yaml", "yarn.lock":
-			return hasFileInDir(targetSet, dir, "package.json")
-		case "cargo.lock":
-			return hasFileInDir(targetSet, dir, "cargo.toml")
-		case "poetry.lock", "uv.lock":
-			return hasFileInDir(targetSet, dir, "pyproject.toml")
-		}
-		return false
-	case plan.ScopeRepoKEX:
-		if step.ID == "w2-tls-go" && targetDirs[dir] && strings.HasSuffix(lowerBase, "_test.go") {
-			return true
-		}
-		return false
-	case plan.ScopeRepoAuth:
-		if step.ID == "w3-app-asym" && targetDirs[dir] && isPairedTestFile(lowerBase) {
-			return true
-		}
-		return false
+	lowerBase := strings.ToLower(path.Base(candidate))
+	switch lowerBase {
+	case "go.sum":
+		return hasFileInDir(targetSet, dir, "go.mod")
+	case "package-lock.json", "pnpm-lock.yaml", "yarn.lock":
+		return hasFileInDir(targetSet, dir, "package.json")
+	case "cargo.lock":
+		return hasFileInDir(targetSet, dir, "cargo.toml")
+	case "poetry.lock", "uv.lock":
+		return hasFileInDir(targetSet, dir, "pyproject.toml")
 	default:
 		return false
 	}
@@ -271,24 +251,29 @@ func hasFileInDir(targetSet map[string]bool, dir, lowerName string) bool {
 	return false
 }
 
-func isPairedTestFile(lowerBase string) bool {
-	return strings.HasSuffix(lowerBase, "_test.go") ||
-		strings.HasPrefix(lowerBase, "test_") && strings.HasSuffix(lowerBase, ".py") ||
-		strings.HasSuffix(lowerBase, "_test.py") ||
-		strings.HasSuffix(lowerBase, ".test.ts") ||
-		strings.HasSuffix(lowerBase, ".spec.ts") ||
-		strings.HasSuffix(lowerBase, ".test.js") ||
-		strings.HasSuffix(lowerBase, ".spec.js")
+func isTestFilePath(rel string) bool {
+	lower := strings.ToLower(filepath.ToSlash(rel))
+	base := path.Base(lower)
+	return strings.HasPrefix(lower, "test/") ||
+		strings.HasPrefix(lower, "tests/") ||
+		strings.Contains(lower, "/test/") ||
+		strings.Contains(lower, "/tests/") ||
+		strings.HasSuffix(base, "_test.go") ||
+		(strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")) ||
+		strings.HasSuffix(base, "_test.py") ||
+		strings.HasSuffix(base, ".test.ts") ||
+		strings.HasSuffix(base, ".spec.ts") ||
+		strings.HasSuffix(base, ".test.js") ||
+		strings.HasSuffix(base, ".spec.js")
 }
 
 func checkTargetIntegrity(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy) CheckResult {
-	rulesByFile := map[string]map[model.RuleID]bool{}
+	rulesByFile := map[string][]model.RuleID{}
 	for _, f := range step.Findings {
 		rel := filepath.ToSlash(f.File)
-		if rulesByFile[rel] == nil {
-			rulesByFile[rel] = map[model.RuleID]bool{}
+		if !slices.Contains(rulesByFile[rel], f.RuleID) {
+			rulesByFile[rel] = append(rulesByFile[rel], f.RuleID)
 		}
-		rulesByFile[rel][f.RuleID] = true
 	}
 
 	violations := []string{}
@@ -323,21 +308,14 @@ func checkTargetIntegrity(ctx context.Context, repoRoot string, step plan.Step, 
 			violations = append(violations, fmt.Sprintf("unable to read %s at HEAD", rel))
 			continue
 		}
-		if len(bytes.TrimSpace(headBytes)) == 0 {
-			violations = append(violations, fmt.Sprintf("%s was blanked or emptied", rel))
-			continue
+
+		baseBytes, _ := gitShowFileBytes(ctx, repoRoot, step.BaseBranch, rel)
+		targetRules := rulesByFile[rel]
+		if len(targetRules) == 0 && len(step.Rules) > 0 {
+			targetRules = step.Rules
 		}
 
-		var headAssets []model.Asset
-		headPosture, headCerts := scanner.ScanFileBytes(rel, headBytes, pol, &headAssets)
-
-		var baseAssets []model.Asset
-		if baseBytes, baseOK := gitShowFileBytes(ctx, repoRoot, step.BaseBranch, rel); baseOK {
-			_, _ = scanner.ScanFileBytes(rel, baseBytes, pol, &baseAssets)
-		}
-
-		rules := rulesByFile[rel]
-		if msg := verifyPositivePosture(rel, headBytes, headPosture, headAssets, headCerts, len(baseAssets), rules, pol); msg != "" {
+		if msg := scanner.VerifyFileRemediation(rel, baseBytes, headBytes, targetRules, pol); msg != "" {
 			violations = append(violations, msg)
 		}
 	}
@@ -353,98 +331,6 @@ func checkTargetIntegrity(ctx context.Context, repoRoot string, step plan.Step, 
 		Name:   "target-integrity",
 		Passed: true,
 	}
-}
-
-func verifyPositivePosture(
-	rel string,
-	headBytes []byte,
-	headPosture model.FilePosture,
-	headAssets []model.Asset,
-	headCerts int,
-	baseAssetCount int,
-	rules map[model.RuleID]bool,
-	pol policy.Policy,
-) string {
-	isGo := strings.HasSuffix(strings.ToLower(rel), ".go")
-
-	if rules[policy.RuleTLSVersion] {
-		if !headPosture.TLS.HasTLS13 || headPosture.TLS.HasLegacyTLS {
-			return fmt.Sprintf("%s lacks positive TLS 1.3 posture after remediation", rel)
-		}
-	}
-	if rules[policy.RuleTLSKEX] {
-		validGoDefault := isGo && !pol.WarnNilGoCurvePrefs && headPosture.TLS.HasTLS13 && !headPosture.TLS.HasClassicalOnlyKEX
-		if (!headPosture.TLS.HasHybridKEX || headPosture.TLS.HasClassicalOnlyKEX) && !validGoDefault {
-			return fmt.Sprintf("%s lacks positive hybrid ML-KEM TLS key-exchange posture after remediation", rel)
-		}
-	}
-	if rules[policy.RuleSSHKEX] {
-		if !headPosture.SSH.HasMLKEMKEX || headPosture.SSH.HasClassicalOnlyKEX {
-			return fmt.Sprintf("%s lacks positive ML-KEM OpenSSH KexAlgorithms posture after remediation", rel)
-		}
-	}
-	if rules[policy.RuleSSHAuth] {
-		if len(headAssets) == 0 {
-			return fmt.Sprintf("%s retains no SSH cryptographic configuration after remediation", rel)
-		}
-	}
-	if rules[policy.RuleCertWeak] {
-		if headCerts == 0 || !hasCompliantAsset(headAssets) {
-			return fmt.Sprintf("%s lacks a valid compliant certificate after remediation", rel)
-		}
-	}
-	if rules[policy.RuleIaCWeak] {
-		if !hasCompliantAsset(headAssets) {
-			return fmt.Sprintf("%s lacks a compliant IaC TLS policy asset after remediation", rel)
-		}
-	}
-	if rules[policy.RuleAsymWeak] {
-		if !hasCompliantAsset(headAssets) {
-			return fmt.Sprintf("%s lacks positive compliant asymmetric cryptography after remediation", rel)
-		}
-	}
-	if rules[policy.RuleDepFloor] {
-		if msg := verifyManifestStructure(rel, headBytes); msg != "" {
-			return msg
-		}
-	}
-	if len(rules) == 0 && baseAssetCount > 0 && len(headAssets) == 0 {
-		return fmt.Sprintf("%s stripped all previously inventoried cryptographic configuration", rel)
-	}
-	return ""
-}
-
-func hasCompliantAsset(assets []model.Asset) bool {
-	for _, a := range assets {
-		if a.Posture == model.PosturePQCReady || a.Posture == model.PostureStopgap || a.Posture == model.PostureQuantumSafe {
-			return true
-		}
-	}
-	return false
-}
-
-func verifyManifestStructure(rel string, data []byte) string {
-	base := strings.ToLower(path.Base(rel))
-	switch {
-	case base == "go.mod":
-		if !reGoModModuleLine.Match(data) || !reGoModGoVersion.Match(data) {
-			return fmt.Sprintf("%s is missing required module or go version directives", rel)
-		}
-	case strings.HasPrefix(base, "dockerfile"):
-		if !reDockerFromLine.Match(data) {
-			return fmt.Sprintf("%s is missing a FROM instruction", rel)
-		}
-	case base == "package.json":
-		var obj map[string]any
-		if err := json.Unmarshal(data, &obj); err != nil || len(obj) == 0 {
-			return fmt.Sprintf("%s is not a valid non-empty JSON object", rel)
-		}
-	case base == "cargo.toml":
-		if !bytes.Contains(data, []byte("[")) {
-			return fmt.Sprintf("%s is missing TOML sections", rel)
-		}
-	}
-	return ""
 }
 
 func checkMaskingExemptions(ctx context.Context, repoRoot, baseRef string, changed []string) CheckResult {
@@ -698,10 +584,144 @@ func runLoopbackCheck(ctx context.Context) CheckResult {
 	}
 }
 
-func isGeneratedGoVerifyCmd(cmdStr string) bool {
-	return cmdStr == "go build ./..." ||
-		cmdStr == "go build ./... && go test ./..." ||
-		(strings.HasPrefix(cmdStr, "cd ") && strings.Contains(cmdStr, "go build ./..."))
+// parseGoVerifyCmd parses structured shell-free Go build/test commands:
+//   - "go build ./..."
+//   - "go test ./..."
+//   - "go build ./... && go test ./..."
+//   - "cd <dir> && go build ./..."
+//   - "cd <dir> && go test ./..."
+//   - "cd <dir> && go build ./... && go test ./..."
+func parseGoVerifyCmd(cmdStr string) (dir string, runBuild bool, runTest bool, ok bool) {
+	segments, splitOK := splitShellAndSegments(cmdStr)
+	if !splitOK || len(segments) == 0 || len(segments) > 3 {
+		return "", false, false, false
+	}
+
+	dir = "."
+	idx := 0
+	firstArgs, err := splitCommandArgs(segments[0])
+	if err != nil || len(firstArgs) == 0 {
+		return "", false, false, false
+	}
+	if firstArgs[0] == "cd" {
+		if len(firstArgs) != 2 || strings.TrimSpace(firstArgs[1]) == "" {
+			return "", false, false, false
+		}
+		dir = firstArgs[1]
+		idx = 1
+	}
+	if idx >= len(segments) {
+		return "", false, false, false
+	}
+
+	for ; idx < len(segments); idx++ {
+		args, parseErr := splitCommandArgs(segments[idx])
+		if parseErr != nil || len(args) != 3 || args[0] != "go" || args[2] != "./..." {
+			return "", false, false, false
+		}
+		switch args[1] {
+		case "build":
+			if runBuild {
+				return "", false, false, false
+			}
+			runBuild = true
+		case "test":
+			if runTest {
+				return "", false, false, false
+			}
+			runTest = true
+		default:
+			return "", false, false, false
+		}
+	}
+	return dir, runBuild, runTest, runBuild || runTest
+}
+
+// splitShellAndSegments splits s on unquoted "&&" tokens without invoking a shell.
+func splitShellAndSegments(s string) ([]string, bool) {
+	var segments []string
+	var cur strings.Builder
+	inSingle := false
+	inDouble := false
+
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case inSingle:
+			if c == '\'' {
+				inSingle = false
+			}
+			cur.WriteByte(c)
+		case inDouble:
+			if c == '\\' && i+1 < len(s) {
+				cur.WriteByte(c)
+				i++
+				cur.WriteByte(s[i])
+				continue
+			}
+			if c == '"' {
+				inDouble = false
+			}
+			cur.WriteByte(c)
+		default:
+			if c == '\'' {
+				inSingle = true
+				cur.WriteByte(c)
+				continue
+			}
+			if c == '"' {
+				inDouble = true
+				cur.WriteByte(c)
+				continue
+			}
+			if c == '\\' && i+1 < len(s) {
+				cur.WriteByte(c)
+				i++
+				cur.WriteByte(s[i])
+				continue
+			}
+			if c == '&' && i+1 < len(s) && s[i+1] == '&' {
+				seg := strings.TrimSpace(cur.String())
+				if seg == "" {
+					return nil, false
+				}
+				segments = append(segments, seg)
+				cur.Reset()
+				i++
+				continue
+			}
+			cur.WriteByte(c)
+		}
+	}
+	if inSingle || inDouble {
+		return nil, false
+	}
+	last := strings.TrimSpace(cur.String())
+	if last == "" {
+		return nil, false
+	}
+	segments = append(segments, last)
+	return segments, true
+}
+
+func runGoVerifyInDir(ctx context.Context, repoRoot, relDir string, runBuild, runTest bool) []CheckResult {
+	workDir, err := resolveSafeSubdir(repoRoot, relDir)
+	if err != nil {
+		return []CheckResult{{
+			Name:    "build-test",
+			Command: formatGoCmdLabel(relDir, "go build ./..."),
+			Passed:  false,
+			Error:   err.Error(),
+		}}
+	}
+	results := make([]CheckResult, 0, 2)
+	if runBuild {
+		results = append(results, execDirectCmd(ctx, workDir, formatGoCmdLabel(relDir, "go build ./..."), "go", "build", "./..."))
+	}
+	if runTest {
+		results = append(results, execDirectCmd(ctx, workDir, formatGoCmdLabel(relDir, "go test ./..."), "go", "test", "./..."))
+	}
+	return results
 }
 
 func hasGoModInStep(files []string) bool {
@@ -721,20 +741,7 @@ func runStepGoVerify(ctx context.Context, repoRoot string, step plan.Step, inclu
 
 	results := make([]CheckResult, 0, len(dirs)*2)
 	for _, relDir := range dirs {
-		workDir, err := resolveSafeSubdir(repoRoot, relDir)
-		if err != nil {
-			results = append(results, CheckResult{
-				Name:    "build-test",
-				Command: "go build ./...",
-				Passed:  false,
-				Error:   err.Error(),
-			})
-			continue
-		}
-		results = append(results, execDirectCmd(ctx, workDir, formatGoCmdLabel(relDir, "go build ./..."), "go", "build", "./..."))
-		if includeTest {
-			results = append(results, execDirectCmd(ctx, workDir, formatGoCmdLabel(relDir, "go test ./..."), "go", "test", "./..."))
-		}
+		results = append(results, runGoVerifyInDir(ctx, repoRoot, relDir, true, includeTest)...)
 	}
 	return results
 }
@@ -802,7 +809,7 @@ func runDirectVerifyCmd(ctx context.Context, repoRoot, cmdStr string) CheckResul
 			Name:    "build-test",
 			Command: cmdStr,
 			Passed:  false,
-			Error:   "refusing verify command containing shell metacharacters; provide direct executable arguments",
+			Error:   "refusing verify command containing shell metacharacters; provide direct executable arguments (or 'cd <dir> && go build/test ./...')",
 		}
 	}
 	argv, err := splitCommandArgs(cmdStr)

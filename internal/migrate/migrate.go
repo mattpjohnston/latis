@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -115,10 +116,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		return nil, fmt.Errorf("base branch %q does not exist in %s (pass --base <branch>)", opts.BaseBranch, opts.RepoRoot)
 	}
 
-	origRef, err := gitCurrentRef(ctx, opts.RepoRoot)
-	if err != nil {
-		return nil, fmt.Errorf("determine current git ref: %w", err)
-	}
+	origBranch, _ := gitCurrentBranch(ctx, opts.RepoRoot)
 
 	var runner AgentRunner
 	if hasExecutableRepoSteps(steps) {
@@ -186,7 +184,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			continue
 		}
 
-		executed := executeStep(ctx, opts, runner, step, scanRes, prompts, maxAttempts, origRef)
+		executed := executeStep(ctx, opts, runner, step, scanRes, prompts, maxAttempts, origBranch)
 		statusByID[step.ID] = executed.Status
 		if executed.Status == StatusPlateau || executed.Status == StatusFailed {
 			abortedWave[step.Wave] = step.ID
@@ -225,6 +223,17 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	return report, nil
 }
 
+type repoRefSnapshot struct {
+	origBranch       string // local branch checked out in primary repo, "" if detached HEAD
+	origBranchSHA    string
+	baseBranch       string
+	baseIsLocalRef   bool
+	baseSHA          string
+	stepBranch       string
+	priorStepSHA     string
+	initialLocalRefs map[string]string
+}
+
 func executeStep(
 	ctx context.Context,
 	opts Options,
@@ -233,7 +242,7 @@ func executeStep(
 	initialScan *model.ScanResult,
 	prompts PromptLayers,
 	maxAttempts int,
-	origRef string,
+	origBranch string,
 ) StepReport {
 	sRep := StepReport{
 		ID:         step.ID,
@@ -248,7 +257,7 @@ func executeStep(
 		Attempts:   []AttemptTrace{},
 	}
 
-	if origRef == step.Branch {
+	if origBranch != "" && origBranch == step.Branch {
 		errMsg := fmt.Sprintf("cannot run step %s while primary worktree is checked out on %s; checkout %s first", step.ID, step.Branch, opts.BaseBranch)
 		sRep.Status = StatusFailed
 		sRep.Attempts = append(sRep.Attempts, AttemptTrace{
@@ -259,9 +268,15 @@ func executeStep(
 		return sRep
 	}
 
-	var priorBranchSHA string
-	if gitRefExists(ctx, opts.RepoRoot, step.Branch) {
-		priorBranchSHA, _ = gitRevParse(ctx, opts.RepoRoot, step.Branch)
+	initialLocalRefs, listErr := gitListLocalBranches(ctx, opts.RepoRoot)
+	if listErr != nil {
+		sRep.Status = StatusFailed
+		sRep.Attempts = append(sRep.Attempts, AttemptTrace{
+			Attempt:        1,
+			Checks:         []CheckResult{{Name: "git-base", Passed: false, Error: listErr.Error()}},
+			FailureSummary: listErr.Error(),
+		})
+		return sRep
 	}
 
 	baseSHA, err := gitRevParse(ctx, opts.RepoRoot, step.BaseBranch)
@@ -274,7 +289,17 @@ func executeStep(
 		})
 		return sRep
 	}
-	origRefSHA, _ := gitRevParse(ctx, opts.RepoRoot, origRef)
+
+	snap := repoRefSnapshot{
+		origBranch:       origBranch,
+		origBranchSHA:    initialLocalRefs[origBranch],
+		baseBranch:       step.BaseBranch,
+		baseIsLocalRef:   initialLocalRefs[step.BaseBranch] != "",
+		baseSHA:          baseSHA,
+		stepBranch:       step.Branch,
+		priorStepSHA:     initialLocalRefs[step.Branch],
+		initialLocalRefs: initialLocalRefs,
+	}
 
 	wtParent, err := os.MkdirTemp("", "latis-wt-*")
 	if err != nil {
@@ -289,6 +314,7 @@ func executeStep(
 	wtDir := filepath.Join(wtParent, "checkout")
 	defer func() {
 		gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
+		restoreProtectedRefs(context.Background(), opts.RepoRoot, snap)
 		_ = os.RemoveAll(wtParent)
 	}()
 
@@ -310,12 +336,8 @@ func executeStep(
 
 	cleanupFailedStep := func() {
 		gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
-		// Restore base branch and original ref if a rogue runner mutated refs directly.
-		_ = gitForceBranch(context.Background(), opts.RepoRoot, step.BaseBranch, baseSHA)
-		if origRef != step.Branch && origRef != step.BaseBranch && origRefSHA != "" && gitRefExists(context.Background(), opts.RepoRoot, "refs/heads/"+origRef) {
-			_ = gitForceBranch(context.Background(), opts.RepoRoot, origRef, origRefSHA)
-		}
-		gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, step.Branch, priorBranchSHA)
+		restoreProtectedRefs(context.Background(), opts.RepoRoot, snap)
+		gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, step.Branch, snap.priorStepSHA)
 	}
 
 	var prevFP string
@@ -350,14 +372,10 @@ func executeStep(
 			trace.AgentError = agentErr.Error()
 		}
 
-		// Verify strict branch binding BEFORE committing or squashing anything.
-		if branchViolation := checkBranchBinding(ctx, opts.RepoRoot, wtDir, step.Branch, step.BaseBranch, baseSHA, origRef, origRefSHA); branchViolation != "" {
-			// Restore any mutated base/orig ref and reset the worktree back onto step.Branch.
-			_ = gitForceBranch(ctx, opts.RepoRoot, step.BaseBranch, baseSHA)
-			if origRef != step.Branch && origRef != step.BaseBranch && origRefSHA != "" && gitRefExists(ctx, opts.RepoRoot, "refs/heads/"+origRef) {
-				_ = gitForceBranch(ctx, opts.RepoRoot, origRef, origRefSHA)
-			}
+		// Verify strict branch binding, ref integrity, and primary checkout cleanliness BEFORE committing.
+		if branchViolation := checkBranchBinding(ctx, opts.RepoRoot, wtDir, snap); branchViolation != "" {
 			gitResetWorktreeToBranch(ctx, wtDir, step.Branch, preAttemptSHA)
+			restoreProtectedRefs(ctx, opts.RepoRoot, snap)
 
 			trace.Checks = []CheckResult{{
 				Name:   "git-branch-integrity",
@@ -410,7 +428,7 @@ func executeStep(
 		trace.Passed = agentErr == nil && allPassed
 
 		if trace.Passed {
-			if branchViolation := checkBranchBinding(ctx, opts.RepoRoot, wtDir, step.Branch, step.BaseBranch, baseSHA, origRef, origRefSHA); branchViolation != "" {
+			if branchViolation := checkBranchBinding(ctx, opts.RepoRoot, wtDir, snap); branchViolation != "" {
 				trace.Passed = false
 				trace.Checks = append(trace.Checks, CheckResult{
 					Name:   "git-branch-integrity",
@@ -496,28 +514,112 @@ func executeStep(
 	return sRep
 }
 
-func checkBranchBinding(ctx context.Context, repoRoot, wtDir, wantBranch, baseBranch, baseSHA, origRef, origRefSHA string) string {
+func checkBranchBinding(ctx context.Context, repoRoot, wtDir string, snap repoRefSnapshot) string {
 	curBranch, isSymbolic := gitCurrentBranch(ctx, wtDir)
 	if !isSymbolic {
-		return fmt.Sprintf("agent detached HEAD instead of staying on step branch %s", wantBranch)
+		return fmt.Sprintf("agent detached HEAD instead of staying on step branch %s", snap.stepBranch)
 	}
-	if curBranch != wantBranch {
-		return fmt.Sprintf("agent switched HEAD from step branch %s to %s", wantBranch, curBranch)
+	if curBranch != snap.stepBranch {
+		return fmt.Sprintf("agent switched HEAD from step branch %s to %s", snap.stepBranch, curBranch)
 	}
-	curBaseSHA, err := gitRevParse(ctx, repoRoot, baseBranch)
-	if err != nil || curBaseSHA != baseSHA {
-		return fmt.Sprintf("agent mutated base branch %s (was %s, now %s)", baseBranch, baseSHA, curBaseSHA)
+
+	baseRef := snap.baseBranch
+	if snap.baseIsLocalRef {
+		baseRef = "refs/heads/" + snap.baseBranch
 	}
-	if origRef != wantBranch && origRef != baseBranch && origRefSHA != "" && gitRefExists(ctx, repoRoot, "refs/heads/"+origRef) {
-		curOrigSHA, origErr := gitRevParse(ctx, repoRoot, "refs/heads/"+origRef)
-		if origErr != nil || curOrigSHA != origRefSHA {
-			return fmt.Sprintf("agent mutated original branch %s (was %s, now %s)", origRef, origRefSHA, curOrigSHA)
+	curBaseSHA, baseErr := gitRevParse(ctx, repoRoot, baseRef)
+	if baseErr != nil {
+		return fmt.Sprintf("agent deleted base branch %s (was %s)", snap.baseBranch, snap.baseSHA)
+	}
+	if curBaseSHA != snap.baseSHA {
+		return fmt.Sprintf("agent mutated base branch %s (was %s, now %s)", snap.baseBranch, snap.baseSHA, curBaseSHA)
+	}
+
+	if snap.origBranch != "" && snap.origBranch != snap.stepBranch && snap.origBranch != snap.baseBranch && snap.origBranchSHA != "" {
+		curOrigSHA, origErr := gitRevParse(ctx, repoRoot, "refs/heads/"+snap.origBranch)
+		if origErr != nil {
+			return fmt.Sprintf("agent deleted original branch %s (was %s)", snap.origBranch, snap.origBranchSHA)
+		}
+		if curOrigSHA != snap.origBranchSHA {
+			return fmt.Sprintf("agent mutated original branch %s (was %s, now %s)", snap.origBranch, snap.origBranchSHA, curOrigSHA)
 		}
 	}
-	if !gitIsAncestor(ctx, wtDir, baseSHA, "HEAD") {
-		return fmt.Sprintf("step branch %s history no longer descends from base commit %s", wantBranch, baseSHA)
+
+	currentRefs, listErr := gitListLocalBranches(ctx, repoRoot)
+	if listErr != nil {
+		return fmt.Sprintf("inspect local branches: %v", listErr)
 	}
+	var initialNames []string
+	for name := range snap.initialLocalRefs {
+		if name == snap.stepBranch {
+			continue
+		}
+		initialNames = append(initialNames, name)
+	}
+	sort.Strings(initialNames)
+	for _, name := range initialNames {
+		wantSHA := snap.initialLocalRefs[name]
+		gotSHA, ok := currentRefs[name]
+		if !ok {
+			return fmt.Sprintf("agent deleted branch %s (was %s)", name, wantSHA)
+		}
+		if gotSHA != wantSHA {
+			return fmt.Sprintf("agent mutated branch %s (was %s, now %s)", name, wantSHA, gotSHA)
+		}
+	}
+
+	var rogueNames []string
+	for name := range currentRefs {
+		if name == snap.stepBranch {
+			continue
+		}
+		if _, existed := snap.initialLocalRefs[name]; !existed {
+			rogueNames = append(rogueNames, name)
+		}
+	}
+	sort.Strings(rogueNames)
+	if len(rogueNames) > 0 {
+		return fmt.Sprintf("agent created unexpected branch(es): %s", strings.Join(rogueNames, ", "))
+	}
+
+	if !gitIsAncestor(ctx, wtDir, snap.baseSHA, "HEAD") {
+		return fmt.Sprintf("step branch %s history no longer descends from base commit %s", snap.stepBranch, snap.baseSHA)
+	}
+
+	if primaryStatus, statusErr := gitStatusPorcelain(ctx, repoRoot); statusErr != nil {
+		return fmt.Sprintf("inspect primary checkout status: %v", statusErr)
+	} else if primaryStatus != "" {
+		return fmt.Sprintf("agent modified primary checkout outside step worktree: %s", strings.ReplaceAll(primaryStatus, "\n", "; "))
+	}
+
 	return ""
+}
+
+// restoreProtectedRefs unconditionally recreates or restores all pre-step local branches
+// (except stepBranch) and deletes any rogue branches created by the agent.
+func restoreProtectedRefs(ctx context.Context, repoRoot string, snap repoRefSnapshot) {
+	if snap.baseIsLocalRef && snap.baseBranch != "" && snap.baseSHA != "" {
+		_ = gitForceBranch(ctx, repoRoot, snap.baseBranch, snap.baseSHA)
+	}
+	if snap.origBranch != "" && snap.origBranch != snap.stepBranch && snap.origBranchSHA != "" {
+		_ = gitForceBranch(ctx, repoRoot, snap.origBranch, snap.origBranchSHA)
+	}
+	for name, sha := range snap.initialLocalRefs {
+		if name == snap.stepBranch {
+			continue
+		}
+		_ = gitForceBranch(ctx, repoRoot, name, sha)
+	}
+	if currentRefs, err := gitListLocalBranches(ctx, repoRoot); err == nil {
+		for name := range currentRefs {
+			if name == snap.stepBranch {
+				continue
+			}
+			if _, existed := snap.initialLocalRefs[name]; !existed {
+				gitDeleteBranchRef(ctx, repoRoot, name)
+			}
+		}
+	}
 }
 
 func runInstallGate(ctx context.Context, opts Options, report *Report) error {

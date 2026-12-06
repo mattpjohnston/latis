@@ -106,15 +106,7 @@ func scanSSHConfig(relPath string, lines []string, pol policy.Policy, fp *model.
 		if m := reSSHHost.FindStringSubmatch(line); m != nil {
 			hasAnySSHDirective = true
 			val := strings.TrimSpace(m[1])
-			lower := strings.ToLower(val)
-			hasMLDSA := strings.Contains(lower, "mldsa")
-			hasWeak := strings.Contains(lower, "ssh-rsa") || strings.Contains(lower, "rsa-sha2-256") || strings.Contains(lower, "nistp256")
-			hasEd25519Only := strings.Contains(lower, "ssh-ed25519") && !hasMLDSA
-
-			posture := model.PosturePQCReady
-			if !hasMLDSA {
-				posture = model.PostureQuantumVulnerable
-			}
+			d := pol.EvaluateSSHHostKey(val)
 			*assets = append(*assets, model.Asset{
 				BomRef:    fmt.Sprintf("alg:%s:%d:ssh-hostkey", relPath, lineNo),
 				Name:      val,
@@ -122,22 +114,25 @@ func scanSSHConfig(relPath string, lines []string, pol policy.Policy, fp *model.
 				Primitive: "signature",
 				File:      relPath,
 				Line:      lineNo,
-				Posture:   posture,
+				Posture:   d.Posture,
 			})
-			if hasWeak || (!pol.AllowBareEd25519HostKey && hasEd25519Only) {
+			if d.Reason != "" {
+				fp.SSH.HasWeakAuth = true
 				fp.Findings = append(fp.Findings, model.Finding{
 					Fingerprint: policy.Fingerprint(policy.RuleSSHAuth, relPath, "ssh-hostkey:"+val),
 					RuleID:      policy.RuleSSHAuth,
 					File:        relPath,
 					Line:        lineNo,
-					Message:     fmt.Sprintf("OpenSSH HostKeyAlgorithms permits quantum-vulnerable host keys: %s", val),
+					Message:     fmt.Sprintf("OpenSSH HostKeyAlgorithms permits %s", d.Reason),
 					Remediation: "Migrate to OpenSSH 10.6+ composite `ssh-mldsa44-ed25519` / `ssh-mldsa87-p384`, or use `ecdsa-sha2-nistp384` / verified 3072-bit RSA stopgap where peers lag.",
 					Severity:    model.SeverityWarning,
-					Posture:     model.PostureQuantumVulnerable,
+					Posture:     d.Posture,
 					Exempted:    exempt,
 					ExemptNote:  exemptNote,
 					IsTest:      isTest,
 				})
+			} else if pol.IsCompliantPosture(d.Posture) {
+				fp.SSH.HasCompliantHostKey = true
 			}
 		}
 
@@ -145,25 +140,39 @@ func scanSSHConfig(relPath string, lines []string, pol policy.Policy, fp *model.
 			hasAnySSHDirective = true
 			hasPubkeyDirective = true
 			val := strings.TrimSpace(m[1])
-			if !strings.Contains(strings.ToLower(val), "mldsa") && !strings.Contains(strings.ToLower(val), "nistp384") {
+			d := pol.EvaluateSSHPubkey(val)
+			*assets = append(*assets, model.Asset{
+				BomRef:    fmt.Sprintf("alg:%s:%d:ssh-pubkey", relPath, lineNo),
+				Name:      val,
+				AssetType: "algorithm",
+				Primitive: "signature",
+				File:      relPath,
+				Line:      lineNo,
+				Posture:   d.Posture,
+			})
+			if d.Reason != "" {
+				fp.SSH.HasWeakAuth = true
 				fp.Findings = append(fp.Findings, model.Finding{
 					Fingerprint: policy.Fingerprint(policy.RuleSSHAuth, relPath, "ssh-pubkey:"+val),
 					RuleID:      policy.RuleSSHAuth,
 					File:        relPath,
 					Line:        lineNo,
-					Message:     fmt.Sprintf("OpenSSH PubkeyAcceptedAlgorithms permits classical user keys: %s", val),
+					Message:     fmt.Sprintf("OpenSSH PubkeyAcceptedAlgorithms permits %s", d.Reason),
 					Remediation: "Pin `PubkeyAcceptedAlgorithms` to composite ML-DSA (OpenSSH 10.6+) or `ecdsa-sha2-nistp384` interim stopgap.",
 					Severity:    model.SeverityWarning,
-					Posture:     model.PostureQuantumVulnerable,
+					Posture:     d.Posture,
 					Exempted:    exempt,
 					ExemptNote:  exemptNote,
 					IsTest:      isTest,
 				})
+			} else if pol.IsCompliantPosture(d.Posture) {
+				fp.SSH.HasCompliantPubkey = true
 			}
 		}
 	}
 
 	if hasAnySSHDirective && !hasPubkeyDirective && pol.RequireSSHPubkeyPinning && strings.Contains(strings.ToLower(filepath.Base(relPath)), "sshd_config") {
+		fp.SSH.PubkeyOmitted = true
 		fp.Findings = append(fp.Findings, model.Finding{
 			Fingerprint: policy.Fingerprint(policy.RuleSSHAuth, relPath, "ssh-pubkey-omitted"),
 			RuleID:      policy.RuleSSHAuth,

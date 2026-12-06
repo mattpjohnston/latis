@@ -78,3 +78,57 @@ func TestFeedbackBoundaryParsingAndExpiry(t *testing.T) {
 		t.Fatal("expected expired feedback entry to be ignored")
 	}
 }
+
+func TestPolicyComplianceAndEvaluators(t *testing.T) {
+	hybrid, err := policy.Default("nsa-hybrid-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cnsa, err := policy.Default("cnsa-2.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !hybrid.IsCompliantPosture(model.PostureStopgap) {
+		t.Fatal("hybrid profile should treat stopgap as compliant")
+	}
+	if cnsa.IsCompliantPosture(model.PostureStopgap) {
+		t.Fatal("cnsa-2.0 profile must reject stopgap posture")
+	}
+	if !cnsa.IsCompliantPosture(model.PosturePQCReady) || !cnsa.IsCompliantPosture(model.PostureQuantumSafe) {
+		t.Fatal("cnsa-2.0 must accept pqc-ready and quantum-safe postures")
+	}
+
+	if d := hybrid.EvaluateAWSKMSSpec("ECC_NIST_P384"); d.Reason != "" || !hybrid.IsCompliantPosture(d.Posture) {
+		t.Fatalf("hybrid should accept KMS ECC_NIST_P384 stopgap, got %+v", d)
+	}
+	if d := cnsa.EvaluateAWSKMSSpec("ECC_NIST_P384"); d.Reason == "" || cnsa.IsCompliantPosture(d.Posture) {
+		t.Fatalf("cnsa-2.0 must reject KMS ECC_NIST_P384 stopgap, got %+v", d)
+	}
+	if d := cnsa.EvaluateAWSKMSSpec("ML_DSA_87"); d.Reason != "" || d.Posture != model.PosturePQCReady {
+		t.Fatalf("cnsa-2.0 should accept KMS ML_DSA_87, got %+v", d)
+	}
+
+	if d := hybrid.EvaluateSSHPubkey("ecdsa-sha2-nistp384"); d.Reason != "" || !hybrid.IsCompliantPosture(d.Posture) {
+		t.Fatalf("hybrid should accept SSH pubkey nistp384 stopgap, got %+v", d)
+	}
+	if d := cnsa.EvaluateSSHPubkey("ecdsa-sha2-nistp384"); d.Reason == "" || cnsa.IsCompliantPosture(d.Posture) {
+		t.Fatalf("cnsa-2.0 must reject SSH pubkey nistp384 stopgap, got %+v", d)
+	}
+	if d := cnsa.EvaluateSSHPubkey("ssh-mldsa87-p384"); d.Reason != "" || d.Posture != model.PosturePQCReady {
+		t.Fatalf("cnsa-2.0 should accept SSH pubkey ssh-mldsa87-p384, got %+v", d)
+	}
+	if d := hybrid.EvaluateSSHPubkey("ecdsa-sha2-nistp384,ssh-rsa"); d.Reason == "" {
+		t.Fatalf("mixed weak ssh-rsa must be rejected, got %+v", d)
+	}
+
+	if d := hybrid.EvaluateJWTAlg("ES384"); d.Reason != "" || !hybrid.IsCompliantPosture(d.Posture) {
+		t.Fatalf("hybrid should accept ES384 stopgap, got %+v", d)
+	}
+	if d := cnsa.EvaluateJWTAlg("ES384"); d.Reason == "" || cnsa.IsCompliantPosture(d.Posture) {
+		t.Fatalf("cnsa-2.0 must reject ES384 stopgap, got %+v", d)
+	}
+	if d := cnsa.EvaluateJWTAlg("ML-DSA-87"); d.Reason != "" || d.Posture != model.PosturePQCReady {
+		t.Fatalf("cnsa-2.0 should accept ML-DSA-87 JWT, got %+v", d)
+	}
+}

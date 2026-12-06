@@ -16,28 +16,28 @@ var (
 	reTFALBListener = regexp.MustCompile(`(?s)resource\s+"aws_lb_listener"\s+"([^"]+)"\s*\{([^}]*)\}`)
 	reTFSSLPolicy   = regexp.MustCompile(`ssl_policy\s*=\s*"([^"]+)"`)
 	reTFHTTPSProto  = regexp.MustCompile(`protocol\s*=\s*"(HTTPS|TLS)"`)
-	reTFKMSWeakSpec = regexp.MustCompile(`customer_master_key_spec\s*=\s*"(RSA_2048|ECC_NIST_P256|ECC_SECG_P256K1)"`)
+	reTFKMSSpec     = regexp.MustCompile(`customer_master_key_spec\s*=\s*"([^"]+)"`)
 
 	reCFNListenerType = regexp.MustCompile(`(?i)AWS::ElasticLoadBalancingV2::Listener`)
 	reCFNSSLPolicy    = regexp.MustCompile(`(?i)["']?SslPolicy["']?\s*:\s*["']?([A-Za-z0-9._-]+)["']?`)
 	reCFNHTTPSProto   = regexp.MustCompile(`(?i)["']?Protocol["']?\s*:\s*["']?(HTTPS|TLS)["']?`)
-	reCFNKMSKeySpec   = regexp.MustCompile(`(?i)["']?KeySpec["']?\s*:\s*["']?(RSA_2048|ECC_NIST_P256|ECC_SECG_P256K1)["']?`)
+	reCFNKMSKeySpec   = regexp.MustCompile(`(?i)["']?KeySpec["']?\s*:\s*["']?([A-Za-z0-9_]+)["']?`)
 
 	reK8sSSLProtos  = regexp.MustCompile(`(?i)(?:nginx\.ingress\.kubernetes\.io/ssl-protocols|ssl[-_]protocols)\s*:\s*["']?([^"'\n#]+)["']?`)
 	reK8sSSLCurves  = regexp.MustCompile(`(?i)(?:nginx\.ingress\.kubernetes\.io/ssl-ecdh-curve|ssl[-_]ecdh[-_]curve|ecdhCurves)\s*:\s*["']?([^"'\n#]+)["']?`)
-	reEnvoyMinProto = regexp.MustCompile(`(?i)(?:minimumProtocolVersion|tls_minimum_protocol_version)\s*:\s*["']?(TLSv1_2|TLSv1_1|TLSv1_0|TLS_AUTO)["']?`)
+	reEnvoyMinProto = regexp.MustCompile(`(?i)(?:minimumProtocolVersion|tls_minimum_protocol_version)\s*:\s*["']?(TLSv1_3|TLSv1_2|TLSv1_1|TLSv1_0|TLS_AUTO)["']?`)
 )
 
-func scanIaCAndK8s(relPath string, content string, lines []string, fp *model.FilePosture, assets *[]model.Asset) {
+func scanIaCAndK8s(relPath string, content string, lines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset) {
 	ext := strings.ToLower(filepath.Ext(relPath))
 	isTest := isTestPath(relPath)
 
 	switch ext {
 	case ".tf":
-		scanTerraformAWS(relPath, content, lines, fp, assets, isTest)
+		scanTerraformAWS(relPath, content, lines, pol, fp, assets, isTest)
 	case ".yaml", ".yml", ".json", ".tpl":
 		if strings.Contains(content, "AWSTemplateFormatVersion") || reCFNListenerType.MatchString(content) || strings.Contains(content, "AWS::KMS::Key") {
-			scanCloudFormation(relPath, lines, fp, assets, isTest)
+			scanCloudFormation(relPath, lines, pol, fp, assets, isTest)
 		}
 		if ext != ".json" {
 			scanK8sAndHelm(relPath, lines, fp, assets, isTest)
@@ -45,7 +45,7 @@ func scanIaCAndK8s(relPath string, content string, lines []string, fp *model.Fil
 	}
 }
 
-func scanTerraformAWS(relPath string, content string, lines []string, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+func scanTerraformAWS(relPath string, content string, lines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
 	for _, loc := range reTFALBListener.FindAllStringSubmatchIndex(content, -1) {
 		resName := content[loc[2]:loc[3]]
 		body := content[loc[4]:loc[5]]
@@ -90,19 +90,38 @@ func scanTerraformAWS(relPath string, content string, lines []string, fp *model.
 	}
 
 	for idx, line := range lines {
-		if m := reTFKMSWeakSpec.FindStringSubmatch(line); m != nil {
-			fp.Findings = append(fp.Findings, model.Finding{
-				Fingerprint: policy.Fingerprint(policy.RuleIaCWeak, relPath, "kms:"+m[1]),
-				RuleID:      policy.RuleIaCWeak, File: relPath, Line: idx + 1,
-				Message:     fmt.Sprintf("AWS KMS key uses quantum-vulnerable spec %q", m[1]),
-				Remediation: "Use AWS KMS ML-DSA (`ML_DSA_65`/`ML_DSA_87`) or interim `ECC_NIST_P384`/`RSA_3072`.",
-				Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable, IsTest: isTest,
+		lineNo := idx + 1
+		if m := reTFKMSSpec.FindStringSubmatch(line); m != nil {
+			spec := m[1]
+			d := pol.EvaluateAWSKMSSpec(spec)
+			if d.Posture == "" {
+				continue
+			}
+			*assets = append(*assets, model.Asset{
+				BomRef:    fmt.Sprintf("alg:%s:%d:tf-kms-%s", relPath, lineNo, strings.ToLower(spec)),
+				Name:      "AWS KMS " + spec,
+				AssetType: "algorithm",
+				Primitive: "signature",
+				File:      relPath,
+				Line:      lineNo,
+				Posture:   d.Posture,
 			})
+			if d.Reason != "" {
+				exempt, exemptNote := hasInlineExemption(line)
+				fp.Findings = append(fp.Findings, model.Finding{
+					Fingerprint: policy.Fingerprint(policy.RuleIaCWeak, relPath, "kms:"+spec),
+					RuleID:      policy.RuleIaCWeak, File: relPath, Line: lineNo,
+					Message:     fmt.Sprintf("AWS KMS key spec %q violates policy: %s", spec, d.Reason),
+					Remediation: "Use AWS KMS ML-DSA (`ML_DSA_65`/`ML_DSA_87`) or interim `ECC_NIST_P384`/`RSA_3072`.",
+					Severity:    model.SeverityError, Posture: d.Posture,
+					Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+				})
+			}
 		}
 	}
 }
 
-func scanCloudFormation(relPath string, lines []string, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+func scanCloudFormation(relPath string, lines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
 	for idx, line := range lines {
 		lineNo := idx + 1
 		if reCFNListenerType.MatchString(line) {
@@ -148,15 +167,31 @@ func scanCloudFormation(relPath string, lines []string, fp *model.FilePosture, a
 		}
 
 		if m := reCFNKMSKeySpec.FindStringSubmatch(line); m != nil {
-			exempt, exemptNote := hasInlineExemption(line)
-			fp.Findings = append(fp.Findings, model.Finding{
-				Fingerprint: policy.Fingerprint(policy.RuleIaCWeak, relPath, "cfn-kms:"+m[1]),
-				RuleID:      policy.RuleIaCWeak, File: relPath, Line: lineNo,
-				Message:     fmt.Sprintf("CloudFormation AWS::KMS::Key uses quantum-vulnerable KeySpec %q", m[1]),
-				Remediation: "Use `ML_DSA_65`/`ML_DSA_87` or interim `ECC_NIST_P384`/`RSA_3072`.",
-				Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
-				Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+			spec := m[1]
+			d := pol.EvaluateAWSKMSSpec(spec)
+			if d.Posture == "" {
+				continue
+			}
+			*assets = append(*assets, model.Asset{
+				BomRef:    fmt.Sprintf("alg:%s:%d:cfn-kms-%s", relPath, lineNo, strings.ToLower(spec)),
+				Name:      "AWS CFN KMS " + spec,
+				AssetType: "algorithm",
+				Primitive: "signature",
+				File:      relPath,
+				Line:      lineNo,
+				Posture:   d.Posture,
 			})
+			if d.Reason != "" {
+				exempt, exemptNote := hasInlineExemption(line)
+				fp.Findings = append(fp.Findings, model.Finding{
+					Fingerprint: policy.Fingerprint(policy.RuleIaCWeak, relPath, "cfn-kms:"+spec),
+					RuleID:      policy.RuleIaCWeak, File: relPath, Line: lineNo,
+					Message:     fmt.Sprintf("CloudFormation AWS::KMS::Key KeySpec %q violates policy: %s", spec, d.Reason),
+					Remediation: "Use `ML_DSA_65`/`ML_DSA_87` or interim `ECC_NIST_P384`/`RSA_3072`.",
+					Severity:    model.SeverityError, Posture: d.Posture,
+					Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+				})
+			}
 		}
 	}
 }
@@ -184,6 +219,17 @@ func scanK8sAndHelm(relPath string, lines []string, fp *model.FilePosture, asset
 			}
 			if has13 {
 				fp.TLS.HasTLS13 = true
+				if !hasLegacy {
+					*assets = append(*assets, model.Asset{
+						BomRef:    fmt.Sprintf("proto:%s:%d:k8s-tls", relPath, lineNo),
+						Name:      "K8s TLS (" + val + ")",
+						AssetType: "protocol",
+						File:      relPath,
+						Line:      lineNo,
+						Posture:   model.PosturePQCReady,
+						Protocol:  &model.ProtocolDetails{Type: "tls", Version: val},
+					})
+				}
 			}
 			if hasLegacy {
 				fp.TLS.HasLegacyTLS = true
@@ -229,6 +275,19 @@ func scanK8sAndHelm(relPath string, lines []string, fp *model.FilePosture, asset
 		}
 
 		if m := reEnvoyMinProto.FindStringSubmatch(line); m != nil {
+			if strings.EqualFold(m[1], "TLSv1_3") {
+				fp.TLS.HasTLS13 = true
+				*assets = append(*assets, model.Asset{
+					BomRef:    fmt.Sprintf("proto:%s:%d:envoy-tls", relPath, lineNo),
+					Name:      "Envoy TLS (" + m[1] + ")",
+					AssetType: "protocol",
+					File:      relPath,
+					Line:      lineNo,
+					Posture:   model.PosturePQCReady,
+					Protocol:  &model.ProtocolDetails{Type: "tls", Version: m[1]},
+				})
+				continue
+			}
 			fp.TLS.HasLegacyTLS = true
 			fp.Findings = append(fp.Findings, model.Finding{
 				Fingerprint: policy.Fingerprint(policy.RuleTLSVersion, relPath, "envoy-min-proto:"+m[1]),
