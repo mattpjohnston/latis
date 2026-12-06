@@ -1,0 +1,22 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-vet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+      - name: Vet & Test (with race detector)
+        run: |
+          go vet ./...
+          go test -race -v ./...
+      - name: Build binary & run loopback PQC self-test
+        run: |
+          go build -o ./latis ./cmd/latis
+          ./latis verify --loopback
