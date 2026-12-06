@@ -1,112 +1,182 @@
 package model
 
+// RuleID brands canonical Latis rule identifiers so arbitrary strings cannot be mixed with rule IDs.
+type RuleID string
+
+// Fingerprint brands stable finding identifiers used for deduplication and feedback waivers.
+type Fingerprint string
+
+// GateStatus represents the binary pass or fail verdict of a PR downgrade gate.
+type GateStatus string
+
+// GateStatus values.
+const (
+	GatePass GateStatus = "PASS"
+	GateFail GateStatus = "FAIL"
+)
+
+// FeedbackStatus captures human triage signals persisted per finding fingerprint.
+type FeedbackStatus string
+
+// FeedbackStatus values.
+const (
+	FeedbackUseful      FeedbackStatus = "useful"
+	FeedbackFalsePos    FeedbackStatus = "false_positive"
+	FeedbackUnimportant FeedbackStatus = "technically_correct_but_unimportant"
+)
+
 // Posture describes the quantum-readiness classification of a cryptographic asset.
 type Posture string
 
+// Posture values.
 const (
 	PosturePQCReady          Posture = "pqc-ready"
 	PostureStopgap           Posture = "stopgap"
-	PostureQuantumSafe       Posture = "quantum-safe" // symmetric / hash primitives (AES-256, SHA-384, HMAC)
+	PostureQuantumSafe       Posture = "quantum-safe"
 	PostureQuantumVulnerable Posture = "quantum-vulnerable"
-	PostureMitigateExternal  Posture = "mitigate-external" // blocked by external ecosystem (e.g. WebPKI pre-MTC, PyJWT)
+	PostureMitigateExternal  Posture = "mitigate-external"
 )
 
 // Severity maps directly to SARIF 2.1.0 levels.
 type Severity string
 
+// Severity values.
 const (
 	SeverityError   Severity = "error"
 	SeverityWarning Severity = "warning"
 	SeverityNote    Severity = "note"
 )
 
-// Finding represents a single deterministic PQC issue or regression.
+// Finding represents a single deterministic PQC issue or PR regression.
 type Finding struct {
-	Fingerprint string   `json:"fingerprint"`
-	RuleID      string   `json:"rule_id"`
-	File        string   `json:"file"`
-	Line        int      `json:"line"`
-	Message     string   `json:"message"`
-	Remediation string   `json:"remediation,omitempty"`
-	Severity    Severity `json:"severity"`
-	Posture     Posture  `json:"posture"`
-	Exempted    bool     `json:"exempted"`
-	ExemptNote  string   `json:"exempt_note,omitempty"`
-	IsTest      bool     `json:"is_test"`
-	Feedback    string   `json:"feedback,omitempty"`
+	Fingerprint Fingerprint    `json:"fingerprint"`
+	RuleID      RuleID         `json:"rule_id"`
+	File        string         `json:"file"`
+	Line        int            `json:"line"`
+	Message     string         `json:"message"`
+	Remediation string         `json:"remediation,omitempty"`
+	Severity    Severity       `json:"severity"`
+	Posture     Posture        `json:"posture"`
+	Exempted    bool           `json:"exempted"`
+	ExemptNote  string         `json:"exempt_note,omitempty"`
+	IsTest      bool           `json:"is_test"`
+	Feedback    FeedbackStatus `json:"feedback,omitempty"`
+}
+
+// CertDetails holds X.509-specific asset fields when AssetType is "certificate".
+type CertDetails struct {
+	Subject   string `json:"subject,omitempty"`
+	Issuer    string `json:"issuer,omitempty"`
+	NotBefore string `json:"not_before,omitempty"`
+	NotAfter  string `json:"not_after,omitempty"`
+	SigAlgRef string `json:"sig_alg_ref,omitempty"`
+	PubKeyRef string `json:"pub_key_ref,omitempty"`
+}
+
+// ProtocolDetails holds protocol-specific asset fields when AssetType is "protocol".
+type ProtocolDetails struct {
+	Type    string `json:"type,omitempty"`
+	Version string `json:"version,omitempty"`
 }
 
 // Asset represents an inventoried cryptographic component for CycloneDX 1.7 CBOM output.
 type Asset struct {
-	BomRef               string            `json:"bom_ref"`
-	Name                 string            `json:"name"`
-	AssetType            string            `json:"asset_type"` // "algorithm", "certificate", "protocol", "related-crypto-material"
-	Primitive            string            `json:"primitive,omitempty"`
-	OID                  string            `json:"oid,omitempty"`
-	File                 string            `json:"file"`
-	Line                 int               `json:"line,omitempty"`
-	Posture              Posture           `json:"posture"`
-	NISTQuantumLevel     int               `json:"nist_quantum_level"`
-	CertSubject          string            `json:"cert_subject,omitempty"`
-	CertIssuer           string            `json:"cert_issuer,omitempty"`
-	CertNotBefore        string            `json:"cert_not_before,omitempty"`
-	CertNotAfter         string            `json:"cert_not_after,omitempty"`
-	CertSigAlgRef        string            `json:"cert_sig_alg_ref,omitempty"`
-	CertPubKeyRef        string            `json:"cert_pub_key_ref,omitempty"`
-	ProtocolType         string `json:"protocol_type,omitempty"`
-	ProtocolVersion      string `json:"protocol_version,omitempty"`
+	BomRef           string           `json:"bom_ref"`
+	Name             string           `json:"name"`
+	AssetType        string           `json:"asset_type"`
+	Primitive        string           `json:"primitive,omitempty"`
+	OID              string           `json:"oid,omitempty"`
+	File             string           `json:"file"`
+	Line             int              `json:"line,omitempty"`
+	Posture          Posture          `json:"posture"`
+	NISTQuantumLevel int              `json:"nist_quantum_level"`
+	Cert             *CertDetails     `json:"cert,omitempty"`
+	Protocol         *ProtocolDetails `json:"protocol,omitempty"`
 }
 
-// FilePosture captures parsed cryptographic posture for a single file to support
-// posture-delta PR downgrade gating without noisy line-regex false positives.
+// RuntimeNeed identifies PQC runtime capabilities required by code or config in a file.
+type RuntimeNeed uint8
+
+// RuntimeNeed bitflags.
+const (
+	NeedOpenSSL35   RuntimeNeed = 1 << iota // Proxy config requires OpenSSL >= 3.5 hybrid groups
+	NeedGo124                               // Go source references Go 1.24+ PQC TLS symbols
+	NeedMLDSADecode                         // Certificate requires OpenSSL >= 3.5 to decode ML-DSA
+)
+
+// Has reports whether n contains flag.
+func (n RuntimeNeed) Has(flag RuntimeNeed) bool { return n&flag != 0 }
+
+// RuntimePin identifies legacy runtime versions pinned in manifests or Dockerfiles.
+type RuntimePin uint8
+
+// RuntimePin bitflags.
+const (
+	PinOpenSSLPre35   RuntimePin = 1 << iota // Dockerfile or base image ships OpenSSL < 3.5
+	PinGoModPre124                           // go.mod targets Go < 1.24
+	PinDockerGoPre124                        // Dockerfile targets golang < 1.24
+	PinNodePre247                            // Manifest or Dockerfile targets Node < 24.7
+)
+
+// Has reports whether p contains flag.
+func (p RuntimePin) Has(flag RuntimePin) bool { return p&flag != 0 }
+
+// TLSState summarizes parsed TLS version and key-exchange posture for a single file.
+type TLSState struct {
+	HasTLS13            bool
+	HasLegacyTLS        bool
+	HasHybridKEX        bool
+	HasClassicalOnlyKEX bool
+}
+
+// SSHState summarizes parsed OpenSSH key-exchange posture for a single file.
+type SSHState struct {
+	HasMLKEMKEX         bool
+	HasClassicalOnlyKEX bool
+	HasSntrupFallback   bool
+}
+
+// FilePosture captures parsed cryptographic posture for one file to support
+// posture-delta PR downgrade gating and cross-file runtime compatibility checks.
 type FilePosture struct {
-	File                    string
-	HasTLS13                bool
-	HasLegacyTLS            bool
-	HasPQCKEX               bool
-	HasClassicalOnlyTLSKEX  bool
-	HasSSHPQCKEX            bool
-	HasSSHClassicalOnlyKEX  bool
-	HasSSHNonMLKEMPQC       bool // e.g., sntrup761x25519-sha512
-	HasOpenSSLPre35         bool
-	HasGoPre124             bool
-	HasNodePre247           bool
-	HasNginxPQCKEX          bool
-	HasGoPQCKEX             bool
-	HasMLDSACert            bool
-	Findings                []Finding
+	File     string
+	TLS      TLSState
+	SSH      SSHState
+	Needs    RuntimeNeed
+	Pins     RuntimePin
+	Findings []Finding
 }
 
 // ScanResult holds the full deterministic repository scan output.
 type ScanResult struct {
-	Repo             string    `json:"repo"`
-	Policy           string    `json:"policy"`
-	CommitSHA        string    `json:"commit_sha,omitempty"`
-	ElapsedMS        float64   `json:"elapsed_ms"`
-	FilesScanned     int       `json:"files_scanned"`
-	CertsInspected   int       `json:"certs_inspected"`
-	ActiveFindings   []Finding `json:"findings"`
-	ExemptedCount    int       `json:"exempted_count"`
-	TestSuppressed   int       `json:"test_suppressed"`
-	FeedbackMuted    int       `json:"feedback_muted"`
-	Assets           []Asset   `json:"assets"`
+	Repo           string    `json:"repo"`
+	Policy         string    `json:"policy"`
+	CommitSHA      string    `json:"commit_sha,omitempty"`
+	ElapsedMS      float64   `json:"elapsed_ms"`
+	FilesScanned   int       `json:"files_scanned"`
+	CertsInspected int       `json:"certs_inspected"`
+	ActiveFindings []Finding `json:"findings"`
+	ExemptedCount  int       `json:"exempted_count"`
+	TestSuppressed int       `json:"test_suppressed"`
+	FeedbackMuted  int       `json:"feedback_muted"`
+	Assets         []Asset   `json:"assets"`
 }
 
 // DiffResult holds the deterministic PR downgrade gate result.
 type DiffResult struct {
-	Repo          string    `json:"repo"`
-	Policy        string    `json:"policy"`
-	Range         string    `json:"range"`
-	ElapsedMS     float64   `json:"elapsed_ms"`
-	GateStatus    string    `json:"gate_status"` // "PASS" or "FAIL"
-	Regressions   []Finding `json:"regressions"`
-	CompatIssues  []Finding `json:"compat_issues"`
-	ChangedFiles  []string  `json:"changed_files"`
+	Repo         string     `json:"repo"`
+	Policy       string     `json:"policy"`
+	Range        string     `json:"range"`
+	ElapsedMS    float64    `json:"elapsed_ms"`
+	GateStatus   GateStatus `json:"gate_status"`
+	Regressions  []Finding  `json:"regressions"`
+	CompatIssues []Finding  `json:"compat_issues"`
+	ChangedFiles []string   `json:"changed_files"`
 }
 
 // RuleMeta describes a canonical Latis rule for SARIF and docs.
 type RuleMeta struct {
-	ID               string
+	ID               RuleID
 	Name             string
 	ShortDescription string
 	FullDescription  string

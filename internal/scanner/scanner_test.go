@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/latis-sh/latis/internal/model"
 	"github.com/latis-sh/latis/internal/policy"
 	"github.com/latis-sh/latis/internal/scanner"
 )
@@ -66,11 +67,11 @@ def test_old():
 	writeFile(t, dir, "certs/legacy.pem", string(makeSelfSignedRSA(t, 2048)))
 	writeFile(t, dir, "certs/stopgap.pem", string(makeSelfSignedP384(t)))
 
-	cfg, err := policy.DefaultConfig("")
+	pol, err := policy.Default("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := scanner.ScanRepo(dir, cfg)
+	res, err := scanner.ScanRepo(t.Context(), dir, pol)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,35 +86,40 @@ def test_old():
 		t.Fatalf("expected 1 test-suppressed finding, got %d", res.TestSuppressed)
 	}
 
-	rulesSeen := map[string]int{}
+	rulesSeen := map[model.RuleID]int{}
 	for _, f := range res.ActiveFindings {
 		if f.File == "go/crypto_sym.go" || f.File == "certs/stopgap.pem" {
 			t.Fatalf("unexpected false positive on %s: %s", f.File, f.Message)
 		}
 		rulesSeen[f.RuleID]++
 	}
-	for _, want := range []string{"LATIS-TLS-001", "LATIS-TLS-002", "LATIS-CERT-001", "LATIS-IAC-001", "LATIS-DEP-001", "LATIS-COMPAT-001"} {
+	for _, want := range []model.RuleID{
+		policy.RuleTLSVersion, policy.RuleTLSKEX, policy.RuleCertWeak,
+		policy.RuleIaCWeak, policy.RuleDepFloor, policy.RuleCompatMismatch,
+	} {
 		if rulesSeen[want] == 0 {
 			t.Errorf("expected rule %s to fire, got rules=%v", want, rulesSeen)
 		}
 	}
 
-	// Verify feedback ledger mutes a specific finding deterministically.
 	target := res.ActiveFindings[0]
-	ledger, _ := policy.LoadFeedback(dir)
-	if err := ledger.Upsert(policy.FeedbackEntry{
+	ledger, loadErr := policy.LoadFeedback(dir)
+	if loadErr != nil {
+		t.Fatal(loadErr)
+	}
+	if upErr := ledger.Upsert(policy.FeedbackEntry{
 		Fingerprint: target.Fingerprint,
 		RuleID:      target.RuleID,
 		File:        target.File,
-		Status:      policy.FeedbackFalsePos,
+		Status:      model.FeedbackFalsePos,
 		Reason:      "verified false positive",
-	}); err != nil {
-		t.Fatal(err)
+	}); upErr != nil {
+		t.Fatal(upErr)
 	}
-	if err := ledger.Save(dir); err != nil {
-		t.Fatal(err)
+	if saveErr := ledger.Save(dir); saveErr != nil {
+		t.Fatal(saveErr)
 	}
-	res2, err := scanner.ScanRepo(dir, cfg)
+	res2, err := scanner.ScanRepo(t.Context(), dir, pol)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,10 +132,10 @@ def test_old():
 func writeFile(t *testing.T, root, rel, body string) {
 	t.Helper()
 	p := filepath.Join(root, filepath.FromSlash(rel))
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
 }

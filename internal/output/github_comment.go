@@ -12,12 +12,12 @@ import (
 func RenderPRMarkdown(res *model.DiffResult) string {
 	var b strings.Builder
 	b.WriteString("<!-- latis-pqc-gate -->\n")
-	if res.GateStatus == "PASS" && len(res.CompatIssues) == 0 {
+	if res.GateStatus == model.GatePass && len(res.CompatIssues) == 0 {
 		fmt.Fprintf(&b, "### Latis PQC Gate: PASS (`%s`)\n\nNo post-quantum cryptography downgrades or runtime compatibility regressions detected across %d changed file(s) (%.1f ms).\n", res.Policy, len(res.ChangedFiles), res.ElapsedMS)
 		return b.String()
 	}
 
-	if res.GateStatus == "FAIL" {
+	if res.GateStatus == model.GateFail {
 		fmt.Fprintf(&b, "### Latis PQC Gate: FAIL — %d regression(s) (`%s`)\n\n", len(res.Regressions), res.Policy)
 		b.WriteString("| Rule | Location | Finding | Remediation |\n")
 		b.WriteString("| :--- | :--- | :--- | :--- |\n")

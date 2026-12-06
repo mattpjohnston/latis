@@ -30,7 +30,7 @@ func isPQCTLSGroup(s string) bool {
 	return strings.Contains(u, "MLKEM") || strings.Contains(u, "KYBER")
 }
 
-func scanProxyTLSConfig(relPath string, lines []string, cfg policy.Config, fp *model.FilePosture, assets *[]model.Asset) {
+func scanProxyTLSConfig(relPath string, lines []string, fp *model.FilePosture, assets *[]model.Asset) {
 	isTest := isTestPath(relPath)
 	for idx, line := range lines {
 		lineNo := idx + 1
@@ -53,29 +53,28 @@ func scanProxyTLSConfig(relPath string, lines []string, cfg policy.Config, fp *m
 				}
 			}
 			if has13 {
-				fp.HasTLS13 = true
+				fp.TLS.HasTLS13 = true
 			}
 			if hasLegacy {
-				fp.HasLegacyTLS = true
+				fp.TLS.HasLegacyTLS = true
 			}
 			posture := model.PosturePQCReady
 			if hasLegacy || !has13 {
 				posture = model.PostureQuantumVulnerable
 			}
 			*assets = append(*assets, model.Asset{
-				BomRef:          fmt.Sprintf("proto:%s:%d:tls", relPath, lineNo),
-				Name:            "TLS (" + val + ")",
-				AssetType:       "protocol",
-				ProtocolType:    "tls",
-				ProtocolVersion: val,
-				File:            relPath,
-				Line:            lineNo,
-				Posture:         posture,
+				BomRef:    fmt.Sprintf("proto:%s:%d:tls", relPath, lineNo),
+				Name:      "TLS (" + val + ")",
+				AssetType: "protocol",
+				File:      relPath,
+				Line:      lineNo,
+				Posture:   posture,
+				Protocol:  &model.ProtocolDetails{Type: "tls", Version: val},
 			})
 			if hasLegacy {
-				addFinding(fp, model.Finding{
-					Fingerprint: policy.Fingerprint("LATIS-TLS-001", relPath, "ssl_protocols:"+val),
-					RuleID:      "LATIS-TLS-001",
+				fp.Findings = append(fp.Findings, model.Finding{
+					Fingerprint: policy.Fingerprint(policy.RuleTLSVersion, relPath, "ssl_protocols:"+val),
+					RuleID:      policy.RuleTLSVersion,
 					File:        relPath,
 					Line:        lineNo,
 					Message:     fmt.Sprintf("Proxy ssl_protocols permits classical TLS < 1.3: %s", val),
@@ -93,8 +92,8 @@ func scanProxyTLSConfig(relPath string, lines []string, cfg policy.Config, fp *m
 			if m := rx.FindStringSubmatch(line); m != nil {
 				val := strings.TrimSpace(m[1])
 				if isPQCTLSGroup(val) {
-					fp.HasPQCKEX = true
-					fp.HasNginxPQCKEX = true
+					fp.TLS.HasHybridKEX = true
+					fp.Needs |= model.NeedOpenSSL35
 					*assets = append(*assets, model.Asset{
 						BomRef:           fmt.Sprintf("alg:%s:%d:tls-kex", relPath, lineNo),
 						Name:             val,
@@ -106,7 +105,7 @@ func scanProxyTLSConfig(relPath string, lines []string, cfg policy.Config, fp *m
 						NISTQuantumLevel: 3,
 					})
 				} else {
-					fp.HasClassicalOnlyTLSKEX = true
+					fp.TLS.HasClassicalOnlyKEX = true
 					*assets = append(*assets, model.Asset{
 						BomRef:    fmt.Sprintf("alg:%s:%d:tls-kex", relPath, lineNo),
 						Name:      val,
@@ -116,9 +115,9 @@ func scanProxyTLSConfig(relPath string, lines []string, cfg policy.Config, fp *m
 						Line:      lineNo,
 						Posture:   model.PostureQuantumVulnerable,
 					})
-					addFinding(fp, model.Finding{
-						Fingerprint: policy.Fingerprint("LATIS-TLS-002", relPath, "curve:"+val),
-						RuleID:      "LATIS-TLS-002",
+					fp.Findings = append(fp.Findings, model.Finding{
+						Fingerprint: policy.Fingerprint(policy.RuleTLSKEX, relPath, "curve:"+val),
+						RuleID:      policy.RuleTLSKEX,
 						File:        relPath,
 						Line:        lineNo,
 						Message:     fmt.Sprintf("Proxy TLS curve list restricts KEX to classical-only groups (suppresses PQC defaults): %s", val),
@@ -135,10 +134,9 @@ func scanProxyTLSConfig(relPath string, lines []string, cfg policy.Config, fp *m
 	}
 }
 
-func scanGoFile(relPath string, content string, lines []string, cfg policy.Config, fp *model.FilePosture, assets *[]model.Asset) {
+func scanGoFile(relPath string, content string, lines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset) {
 	isTest := isTestPath(relPath) || strings.HasSuffix(relPath, "_test.go")
 
-	// Inventory benign symmetric primitives without flagging them.
 	if strings.Contains(content, "crypto/aes") || strings.Contains(content, "crypto/hmac") || strings.Contains(content, "crypto/sha512") {
 		seenSym := map[string]bool{}
 		for idx, line := range lines {
@@ -162,20 +160,19 @@ func scanGoFile(relPath string, content string, lines []string, cfg policy.Confi
 
 	for idx, line := range lines {
 		lineNo := idx + 1
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "//") {
+		if strings.HasPrefix(strings.TrimSpace(line), "//") {
 			continue
 		}
 		exempt, exemptNote := hasInlineExemption(line)
 
 		if reGoDebugNoMLKEM.MatchString(line) {
-			fp.HasClassicalOnlyTLSKEX = true
-			addFinding(fp, model.Finding{
-				Fingerprint: policy.Fingerprint("LATIS-TLS-002", relPath, "godebug-tlsmlkem0"),
-				RuleID:      "LATIS-TLS-002",
+			fp.TLS.HasClassicalOnlyKEX = true
+			fp.Findings = append(fp.Findings, model.Finding{
+				Fingerprint: policy.Fingerprint(policy.RuleTLSKEX, relPath, "godebug-tlsmlkem0"),
+				RuleID:      policy.RuleTLSKEX,
 				File:        relPath,
 				Line:        lineNo,
-				Message:     "GODEBUG=tlsmlkem=0 explicitly disables Go's post-quantum X25519MLKEM768 key exchange",
+				Message:     "GODEBUG=tlsmlkem=0 explicitly disables Go's post-quantum X25519MLKEM768 key exchange", // latis-exempt: rule diagnostic text
 				Remediation: "Remove `tlsmlkem=0` from GODEBUG unless tied to a time-bounded middlebox incident waiver.",
 				Severity:    model.SeverityError,
 				Posture:     model.PostureQuantumVulnerable,
@@ -188,32 +185,30 @@ func scanGoFile(relPath string, content string, lines []string, cfg policy.Confi
 		if m := reGoMinVersion.FindStringSubmatch(line); m != nil {
 			ver := m[1]
 			if ver == "VersionTLS13" {
-				fp.HasTLS13 = true
+				fp.TLS.HasTLS13 = true
 				*assets = append(*assets, model.Asset{
-					BomRef:          fmt.Sprintf("proto:%s:%d:tls", relPath, lineNo),
-					Name:            "Go TLS 1.3",
-					AssetType:       "protocol",
-					ProtocolType:    "tls",
-					ProtocolVersion: "1.3",
-					File:            relPath,
-					Line:            lineNo,
-					Posture:         model.PosturePQCReady,
+					BomRef:    fmt.Sprintf("proto:%s:%d:tls", relPath, lineNo),
+					Name:      "Go TLS 1.3",
+					AssetType: "protocol",
+					File:      relPath,
+					Line:      lineNo,
+					Posture:   model.PosturePQCReady,
+					Protocol:  &model.ProtocolDetails{Type: "tls", Version: "1.3"},
 				})
 			} else {
-				fp.HasLegacyTLS = true
+				fp.TLS.HasLegacyTLS = true
 				*assets = append(*assets, model.Asset{
-					BomRef:          fmt.Sprintf("proto:%s:%d:tls", relPath, lineNo),
-					Name:            "Go " + ver,
-					AssetType:       "protocol",
-					ProtocolType:    "tls",
-					ProtocolVersion: ver,
-					File:            relPath,
-					Line:            lineNo,
-					Posture:         model.PostureQuantumVulnerable,
+					BomRef:    fmt.Sprintf("proto:%s:%d:tls", relPath, lineNo),
+					Name:      "Go " + ver,
+					AssetType: "protocol",
+					File:      relPath,
+					Line:      lineNo,
+					Posture:   model.PostureQuantumVulnerable,
+					Protocol:  &model.ProtocolDetails{Type: "tls", Version: ver},
 				})
-				addFinding(fp, model.Finding{
-					Fingerprint: policy.Fingerprint("LATIS-TLS-001", relPath, "minver:"+ver),
-					RuleID:      "LATIS-TLS-001",
+				fp.Findings = append(fp.Findings, model.Finding{
+					Fingerprint: policy.Fingerprint(policy.RuleTLSVersion, relPath, "minver:"+ver),
+					RuleID:      policy.RuleTLSVersion,
 					File:        relPath,
 					Line:        lineNo,
 					Message:     fmt.Sprintf("Go tls.Config permits classical TLS < 1.3: %s", strings.TrimSpace(line)),
@@ -228,7 +223,6 @@ func scanGoFile(relPath string, content string, lines []string, cfg policy.Confi
 		}
 	}
 
-	// Inspect CurvePreferences slices (handles multi-line declarations cleanly).
 	matches := reGoCurveBlock.FindAllStringSubmatchIndex(content, -1)
 	for _, loc := range matches {
 		blockBody := content[loc[2]:loc[3]]
@@ -246,11 +240,18 @@ func scanGoFile(relPath string, content string, lines []string, cfg policy.Confi
 			}
 		}
 		joined := strings.Join(names, ",")
-		exempt, exemptNote := hasInlineExemption(content[loc[0]:loc[1]])
+		endLineIdx := strings.IndexByte(content[loc[1]:], '\n')
+		spanEnd := loc[1]
+		if endLineIdx >= 0 {
+			spanEnd += endLineIdx
+		} else {
+			spanEnd = len(content)
+		}
+		exempt, exemptNote := hasInlineExemption(content[loc[0]:spanEnd])
 
 		if hasPQC {
-			fp.HasPQCKEX = true
-			fp.HasGoPQCKEX = true
+			fp.TLS.HasHybridKEX = true
+			fp.Needs |= model.NeedGo124
 			*assets = append(*assets, model.Asset{
 				BomRef:           fmt.Sprintf("alg:%s:%d:go-kex", relPath, startLine),
 				Name:             joined,
@@ -262,7 +263,7 @@ func scanGoFile(relPath string, content string, lines []string, cfg policy.Confi
 				NISTQuantumLevel: 3,
 			})
 		} else {
-			fp.HasClassicalOnlyTLSKEX = true
+			fp.TLS.HasClassicalOnlyKEX = true
 			*assets = append(*assets, model.Asset{
 				BomRef:    fmt.Sprintf("alg:%s:%d:go-kex", relPath, startLine),
 				Name:      joined,
@@ -272,9 +273,9 @@ func scanGoFile(relPath string, content string, lines []string, cfg policy.Confi
 				Line:      startLine,
 				Posture:   model.PostureQuantumVulnerable,
 			})
-			addFinding(fp, model.Finding{
-				Fingerprint: policy.Fingerprint("LATIS-TLS-002", relPath, "go-curves:"+joined),
-				RuleID:      "LATIS-TLS-002",
+			fp.Findings = append(fp.Findings, model.Finding{
+				Fingerprint: policy.Fingerprint(policy.RuleTLSKEX, relPath, "go-curves:"+joined),
+				RuleID:      policy.RuleTLSKEX,
 				File:        relPath,
 				Line:        startLine,
 				Message:     fmt.Sprintf("Go CurvePreferences restricts TLS KEX to classical curves (suppresses Go 1.24+ X25519MLKEM768 default): %s", joined),
@@ -288,11 +289,10 @@ func scanGoFile(relPath string, content string, lines []string, cfg policy.Confi
 		}
 	}
 
-	// Under strict CNSA 2.0, warn if tls.Config omits CurvePreferences (Go 1.24+ default still offers classical X25519 fallback).
-	if cfg.WarnNilGoCurvePrefs && reGoTLSConfig.MatchString(content) && len(matches) == 0 && !strings.Contains(content, "CurvePreferences") {
-		addFinding(fp, model.Finding{
-			Fingerprint: policy.Fingerprint("LATIS-TLS-002", relPath, "go-nil-curveprefs"),
-			RuleID:      "LATIS-TLS-002",
+	if pol.WarnNilGoCurvePrefs && reGoTLSConfig.MatchString(content) && len(matches) == 0 && !strings.Contains(content, "CurvePreferences") {
+		fp.Findings = append(fp.Findings, model.Finding{
+			Fingerprint: policy.Fingerprint(policy.RuleTLSKEX, relPath, "go-nil-curveprefs"),
+			RuleID:      policy.RuleTLSKEX,
 			File:        relPath,
 			Line:        1,
 			Message:     "Go tls.Config leaves CurvePreferences nil (Go 1.24+ default advertises classical X25519 fallback alongside hybrid KEX)",

@@ -9,7 +9,6 @@ import (
 	"github.com/latis-sh/latis/internal/model"
 )
 
-// CycloneDX 1.7 CBOM structures (ECMA-424).
 type cbomDoc struct {
 	Schema       string          `json:"$schema"`
 	BOMFormat    string          `json:"bomFormat"`
@@ -104,18 +103,22 @@ func RenderCBOM(res *model.ScanResult, toolVersion string) ([]byte, error) {
 				NISTQuantumSecurityLevel: a.NISTQuantumLevel,
 			}
 		case "certificate":
-			cp.CertificateProperties = &certificateProperties{
-				SubjectName:           a.CertSubject,
-				IssuerName:            a.CertIssuer,
-				NotValidBefore:        a.CertNotBefore,
-				NotValidAfter:         a.CertNotAfter,
-				SignatureAlgorithmRef: a.CertSigAlgRef,
-				SubjectPublicKeyRef:   a.CertPubKeyRef,
+			if a.Cert != nil {
+				cp.CertificateProperties = &certificateProperties{
+					SubjectName:           a.Cert.Subject,
+					IssuerName:            a.Cert.Issuer,
+					NotValidBefore:        a.Cert.NotBefore,
+					NotValidAfter:         a.Cert.NotAfter,
+					SignatureAlgorithmRef: a.Cert.SigAlgRef,
+					SubjectPublicKeyRef:   a.Cert.PubKeyRef,
+				}
 			}
 		case "protocol":
-			cp.ProtocolProperties = &protocolProperties{
-				Type:    a.ProtocolType,
-				Version: a.ProtocolVersion,
+			if a.Protocol != nil {
+				cp.ProtocolProperties = &protocolProperties{
+					Type:    a.Protocol.Type,
+					Version: a.Protocol.Version,
+				}
 			}
 		}
 

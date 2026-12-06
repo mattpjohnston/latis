@@ -76,7 +76,7 @@ func RenderSARIF(findings []model.Finding, toolVersion string) ([]byte, error) {
 	rules := make([]sarifRule, 0, len(catalog))
 	for _, r := range catalog {
 		rules = append(rules, sarifRule{
-			ID:               r.ID,
+			ID:               string(r.ID),
 			Name:             r.Name,
 			ShortDescription: sarifMessage{Text: r.ShortDescription},
 			FullDescription:  sarifMessage{Text: r.FullDescription},
@@ -95,7 +95,7 @@ func RenderSARIF(findings []model.Finding, toolVersion string) ([]byte, error) {
 			msg += " Remediation: " + f.Remediation
 		}
 		results = append(results, sarifResult{
-			RuleID:  f.RuleID,
+			RuleID:  string(f.RuleID),
 			Level:   string(f.Severity),
 			Message: sarifMessage{Text: msg},
 			Locations: []sarifLocation{{
@@ -105,7 +105,7 @@ func RenderSARIF(findings []model.Finding, toolVersion string) ([]byte, error) {
 				},
 			}},
 			PartialFingerprints: map[string]string{
-				"primaryLocationLineHash": f.Fingerprint,
+				"primaryLocationLineHash": string(f.Fingerprint),
 			},
 		})
 	}

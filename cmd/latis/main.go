@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -20,45 +21,52 @@ import (
 const version = "0.1.0-dev"
 
 func main() {
-	if len(os.Args) < 2 {
+	os.Exit(run(os.Args[1:]))
+}
+
+func run(args []string) int {
+	if len(args) < 1 {
 		usage()
-		os.Exit(2)
+		return 2
 	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
 
 	var err error
 	var exitCode int
 
-	switch os.Args[1] {
+	switch args[0] {
 	case "scan":
-		exitCode, err = runScan(os.Args[2:])
+		exitCode, err = runScan(ctx, args[1:])
 	case "diff":
-		exitCode, err = runDiff(os.Args[2:])
+		exitCode, err = runDiff(ctx, args[1:])
 	case "verify":
-		exitCode, err = runVerify(os.Args[2:])
+		exitCode, err = runVerify(ctx, args[1:])
 	case "init":
-		exitCode, err = runInit(os.Args[2:])
+		exitCode, err = runInit(args[1:])
 	case "feedback":
-		exitCode, err = runFeedback(os.Args[2:])
+		exitCode, err = runFeedback(args[1:])
 	case "version", "-v", "--version":
 		fmt.Printf("latis %s\n", version)
-		return
+		return 0
 	case "help", "-h", "--help":
 		usage()
-		return
+		return 0
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", os.Args[1])
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", args[0])
 		usage()
-		os.Exit(2)
+		return 2
 	}
 
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		if exitCode == 0 {
-			exitCode = 1
+			return 1
 		}
-		os.Exit(exitCode)
+		return exitCode
 	}
-	os.Exit(exitCode)
+	return exitCode
 }
 
 func usage() {
@@ -73,9 +81,9 @@ Usage:
   latis version                  Print version`)
 }
 
-func runScan(args []string) (int, error) {
+func runScan(ctx context.Context, args []string) (int, error) {
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
-	pol := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | cnsa-2.0)")
+	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | cnsa-2.0)")
 	cbomPath := fs.String("cbom", "", "write CycloneDX 1.7 CBOM JSON to path")
 	sarifPath := fs.String("sarif", "", "write SARIF 2.1.0 JSON to path")
 	flagTests := fs.Bool("include-tests", false, "include findings in test files")
@@ -90,13 +98,13 @@ func runScan(args []string) (int, error) {
 		repo = fs.Arg(0)
 	}
 
-	cfg, err := policy.DefaultConfig(*pol)
+	pol, err := policy.Default(*polName)
 	if err != nil {
 		return 2, err
 	}
-	cfg.FlagTestFiles = *flagTests
+	pol.FlagTestFiles = *flagTests
 
-	res, err := scanner.ScanRepo(repo, cfg)
+	res, err := scanner.ScanRepo(ctx, repo, pol)
 	if err != nil {
 		return 1, err
 	}
@@ -142,9 +150,9 @@ func runScan(args []string) (int, error) {
 	return 0, nil
 }
 
-func runDiff(args []string) (int, error) {
+func runDiff(ctx context.Context, args []string) (int, error) {
 	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
-	pol := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | cnsa-2.0)")
+	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | cnsa-2.0)")
 	gitRange := fs.String("range", "main..HEAD", "git range (base..head or base...head)")
 	sarifPath := fs.String("sarif", "", "write SARIF 2.1.0 JSON to path")
 	prComment := fs.String("pr-comment", "", "write zero-GHAS Markdown PR comment to path")
@@ -158,12 +166,12 @@ func runDiff(args []string) (int, error) {
 		repo = fs.Arg(0)
 	}
 
-	cfg, err := policy.DefaultConfig(*pol)
+	pol, err := policy.Default(*polName)
 	if err != nil {
 		return 2, err
 	}
 
-	res, err := diffgate.EvaluateRange(repo, *gitRange, cfg)
+	res, err := diffgate.EvaluateRange(ctx, repo, *gitRange, pol)
 	if err != nil {
 		return 1, err
 	}
@@ -190,13 +198,13 @@ func runDiff(args []string) (int, error) {
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(res)
 
-	if res.GateStatus == "FAIL" || (*failOnCompat && len(res.CompatIssues) > 0) {
+	if res.GateStatus == model.GateFail || (*failOnCompat && len(res.CompatIssues) > 0) {
 		return 1, nil
 	}
 	return 0, nil
 }
 
-func runVerify(args []string) (int, error) {
+func runVerify(ctx context.Context, args []string) (int, error) {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	tlsTargets := fs.String("tls", "", "comma-separated host:port endpoints to probe with native Go ML-KEM TLS 1.3")
 	insecure := fs.Bool("insecure", false, "skip TLS certificate chain verification for internal/self-signed probes")
@@ -208,7 +216,7 @@ func runVerify(args []string) (int, error) {
 	}
 
 	start := time.Now()
-	rep := verify.VerifyReport{}
+	rep := verify.Report{}
 	failed := false
 
 	if *tlsTargets != "" {
@@ -217,7 +225,7 @@ func runVerify(args []string) (int, error) {
 			if t == "" {
 				continue
 			}
-			r := verify.ProbeTLS(t, *insecure, 5*time.Second)
+			r := verify.ProbeTLS(ctx, t, *insecure, 5*time.Second)
 			rep.TLSProbes = append(rep.TLSProbes, r)
 			if r.Error != "" || !r.PQCKEXActive {
 				failed = true
@@ -231,7 +239,7 @@ func runVerify(args []string) (int, error) {
 			if p == "" {
 				continue
 			}
-			r := verify.VerifySSHConfig(p)
+			r := verify.SSHConfig(ctx, p)
 			rep.SSHChecks = append(rep.SSHChecks, r)
 			if r.Error != "" || !r.PQCKEXActive {
 				failed = true
@@ -240,7 +248,7 @@ func runVerify(args []string) (int, error) {
 	}
 
 	if *loopback && *tlsTargets == "" && *sshConfigs == "" {
-		pqcRes, classicRes, err := verify.LoopbackSelfTest()
+		pqcRes, classicRes, err := verify.LoopbackSelfTest(ctx)
 		if err != nil {
 			return 1, err
 		}
@@ -309,10 +317,10 @@ func runFeedback(args []string) (int, error) {
 		return 1, err
 	}
 	err = ledger.Upsert(policy.FeedbackEntry{
-		Fingerprint: *fp,
-		RuleID:      *rule,
+		Fingerprint: model.Fingerprint(*fp),
+		RuleID:      model.RuleID(*rule),
 		File:        *file,
-		Status:      policy.FeedbackStatus(*status),
+		Status:      model.FeedbackStatus(*status),
 		Reason:      *reason,
 		ExpiresAt:   *expires,
 	})
@@ -326,7 +334,6 @@ func runFeedback(args []string) (int, error) {
 	return 0, nil
 }
 
-// extractPositional handles `latis scan /path --flag` as well as `latis scan --flag /path`.
 func extractPositional(args []string, fallback string) (string, []string) {
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		return args[0], args[1:]

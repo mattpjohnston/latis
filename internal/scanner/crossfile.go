@@ -8,58 +8,57 @@ import (
 	"github.com/latis-sh/latis/internal/policy"
 )
 
-// CheckCrossFileCompat detects runtime-vs-config mismatches across the repository.
-// Directly motivated by the PR #4 empirical benchmark finding: enabling X25519MLKEM768
-// in nginx.conf or Go while Dockerfile pins OpenSSL 3.0 or go.mod pins Go 1.22 breaks startup/builds.
+// CheckCrossFileCompat matches file-level PQC runtime requirements against pinned legacy runtimes.
 func CheckCrossFileCompat(postures []model.FilePosture) []model.Finding {
 	var (
-		nginxPQCFiles []string
-		goPQCFiles    []string
-		mldsaCerts    []string
+		needOpenSSL35 []string
+		needMLDSA     []string
+		needGo124     []string
 		oldOpenSSL    []string
 		oldGoMod      []string
 	)
 
 	for _, p := range postures {
-		if p.HasNginxPQCKEX {
-			nginxPQCFiles = append(nginxPQCFiles, p.File)
+		if p.Needs.Has(model.NeedOpenSSL35) {
+			needOpenSSL35 = append(needOpenSSL35, p.File)
 		}
-		if p.HasGoPQCKEX {
-			goPQCFiles = append(goPQCFiles, p.File)
+		if p.Needs.Has(model.NeedMLDSADecode) {
+			needMLDSA = append(needMLDSA, p.File)
 		}
-		if p.HasMLDSACert {
-			mldsaCerts = append(mldsaCerts, p.File)
+		if p.Needs.Has(model.NeedGo124) {
+			needGo124 = append(needGo124, p.File)
 		}
-		if p.HasOpenSSLPre35 {
+		if p.Pins.Has(model.PinOpenSSLPre35) {
 			oldOpenSSL = append(oldOpenSSL, p.File)
 		}
-		if p.HasGoPre124 && strings.HasSuffix(p.File, "go.mod") {
+		if p.Pins.Has(model.PinGoModPre124) {
 			oldGoMod = append(oldGoMod, p.File)
 		}
 	}
 
-	var issues []model.Finding
+	issues := []model.Finding{}
 
 	if len(oldOpenSSL) > 0 {
-		for _, f := range nginxPQCFiles {
+		pinned := strings.Join(oldOpenSSL, ", ")
+		for _, f := range needOpenSSL35 {
 			issues = append(issues, model.Finding{
-				Fingerprint: policy.Fingerprint("LATIS-COMPAT-001", f, "nginx-pqc-vs-old-openssl"),
-				RuleID:      "LATIS-COMPAT-001",
+				Fingerprint: policy.Fingerprint(policy.RuleCompatMismatch, f, "nginx-pqc-vs-old-openssl"),
+				RuleID:      policy.RuleCompatMismatch,
 				File:        f,
 				Line:        1,
-				Message:     fmt.Sprintf("Cross-file runtime mismatch: PQC proxy config (%s) requires OpenSSL >= 3.5, but container manifest (%s) pins OpenSSL < 3.5 — nginx/proxy will fail to start or reload", f, strings.Join(oldOpenSSL, ", ")),
+				Message:     fmt.Sprintf("Cross-file runtime mismatch: PQC proxy config (%s) requires OpenSSL >= 3.5, but container manifest (%s) pins OpenSSL < 3.5 — nginx/proxy will fail to start or reload", f, pinned),
 				Remediation: "Upgrade the paired Dockerfile/runtime to OpenSSL >= 3.5 in the same PR (or stack this config PR on the toolchain upgrade PR).",
 				Severity:    model.SeverityError,
 				Posture:     model.PostureQuantumVulnerable,
 			})
 		}
-		for _, f := range mldsaCerts {
+		for _, f := range needMLDSA {
 			issues = append(issues, model.Finding{
-				Fingerprint: policy.Fingerprint("LATIS-COMPAT-001", f, "mldsa-cert-vs-old-openssl"),
-				RuleID:      "LATIS-COMPAT-001",
+				Fingerprint: policy.Fingerprint(policy.RuleCompatMismatch, f, "mldsa-cert-vs-old-openssl"),
+				RuleID:      policy.RuleCompatMismatch,
 				File:        f,
 				Line:        1,
-				Message:     fmt.Sprintf("Cross-file runtime mismatch: ML-DSA certificate (%s) cannot be decoded by OpenSSL < 3.5 pinned in (%s)", f, strings.Join(oldOpenSSL, ", ")),
+				Message:     fmt.Sprintf("Cross-file runtime mismatch: ML-DSA certificate (%s) cannot be decoded by OpenSSL < 3.5 pinned in (%s)", f, pinned),
 				Remediation: "Ensure every service consuming ML-DSA certificates runs OpenSSL >= 3.5.",
 				Severity:    model.SeverityWarning,
 				Posture:     model.PostureQuantumVulnerable,
@@ -68,13 +67,14 @@ func CheckCrossFileCompat(postures []model.FilePosture) []model.Finding {
 	}
 
 	if len(oldGoMod) > 0 {
-		for _, f := range goPQCFiles {
+		pinned := strings.Join(oldGoMod, ", ")
+		for _, f := range needGo124 {
 			issues = append(issues, model.Finding{
-				Fingerprint: policy.Fingerprint("LATIS-COMPAT-001", f, "go-pqc-vs-old-gomod"),
-				RuleID:      "LATIS-COMPAT-001",
+				Fingerprint: policy.Fingerprint(policy.RuleCompatMismatch, f, "go-pqc-vs-old-gomod"),
+				RuleID:      policy.RuleCompatMismatch,
 				File:        f,
 				Line:        1,
-				Message:     fmt.Sprintf("Cross-file build mismatch: Go PQC TLS config (%s) references Go 1.24+ symbols, but %s pins Go < 1.24 (will fail to compile)", f, strings.Join(oldGoMod, ", ")),
+				Message:     fmt.Sprintf("Cross-file build mismatch: Go PQC TLS config (%s) references Go 1.24+ symbols, but %s pins Go < 1.24 (will fail to compile)", f, pinned),
 				Remediation: "Upgrade `go.mod` to `go 1.24+` before or alongside enabling `tls.X25519MLKEM768`.",
 				Severity:    model.SeverityError,
 				Posture:     model.PostureQuantumVulnerable,

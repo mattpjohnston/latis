@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"context"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -22,8 +23,8 @@ var (
 	reExempt = regexp.MustCompile(`(?i)(?:pqc|latis)-exempt\s*:\s*(.+)`)
 )
 
-// ScanRepo performs a deterministic full-repository cryptographic inventory & audit.
-func ScanRepo(repoRoot string, cfg policy.Config) (*model.ScanResult, error) {
+// ScanRepo reads a repository through a symlink-confined os.Root and evaluates PQC posture.
+func ScanRepo(ctx context.Context, repoRoot string, pol policy.Policy) (*model.ScanResult, error) {
 	start := time.Now()
 	absRoot, err := filepath.Abs(repoRoot)
 	if err != nil {
@@ -35,17 +36,16 @@ func ScanRepo(repoRoot string, cfg policy.Config) (*model.ScanResult, error) {
 		return nil, err
 	}
 
-	var (
-		filesScanned   int
-		certsInspected int
-		postures       []model.FilePosture
-		assets         []model.Asset
-		allFindings    []model.Finding
-	)
+	root, err := os.OpenRoot(absRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
 
-	err = filepath.WalkDir(absRoot, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
+	files := map[string][]byte{}
+	walkErr := filepath.WalkDir(absRoot, func(path string, d fs.DirEntry, inErr error) error {
+		if inErr != nil {
+			return inErr
 		}
 		if d.IsDir() {
 			if skipDirs[d.Name()] {
@@ -53,37 +53,65 @@ func ScanRepo(repoRoot string, cfg policy.Config) (*model.ScanResult, error) {
 			}
 			return nil
 		}
-		info, err := d.Info()
-		if err != nil || info.Size() > 2*1024*1024 {
+		if d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
-		rel, err := filepath.Rel(absRoot, path)
-		if err != nil {
-			return err
+		info, infoErr := d.Info()
+		if infoErr != nil {
+			return infoErr
 		}
-		rel = filepath.ToSlash(rel)
-		if !shouldScanPath(rel) {
+		if info.Size() > 2*1024*1024 {
 			return nil
 		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
+		rel, relErr := filepath.Rel(absRoot, path)
+		if relErr != nil {
+			return relErr
 		}
-		filesScanned++
-		fp, cCount := ScanFileBytes(rel, data, cfg, &assets)
+		relSlash := filepath.ToSlash(rel)
+		if !ShouldScanPath(relSlash) {
+			return nil
+		}
+		data, readErr := root.ReadFile(rel)
+		if readErr != nil {
+			return readErr
+		}
+		files[relSlash] = data
+		return nil
+	})
+	if walkErr != nil {
+		return nil, walkErr
+	}
+
+	res := EvaluateFiles(absRoot, files, pol, ledger, time.Now().UTC())
+	res.CommitSHA = gitHeadSHA(ctx, absRoot)
+	res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
+	return res, nil
+}
+
+// EvaluateFiles is the pure core engine over an in-memory file map with no filesystem or git I/O.
+func EvaluateFiles(repoLabel string, files map[string][]byte, pol policy.Policy, ledger *policy.FeedbackLedger, now time.Time) *model.ScanResult {
+	paths := make([]string, 0, len(files))
+	for p := range files {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+
+	var (
+		certsInspected int
+		postures       = make([]model.FilePosture, 0, len(paths))
+		assets         = []model.Asset{}
+		allFindings    = []model.Finding{}
+	)
+
+	for _, rel := range paths {
+		fp, cCount := ScanFileBytes(rel, files[rel], pol, &assets)
 		certsInspected += cCount
 		postures = append(postures, fp)
 		allFindings = append(allFindings, fp.Findings...)
-		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
 
-	// Cross-file runtime compatibility checks (OpenSSL 3.0 vs nginx PQC, Go 1.22 vs X25519MLKEM768).
 	allFindings = append(allFindings, CheckCrossFileCompat(postures)...)
 
-	now := time.Now().UTC()
 	active := []model.Finding{}
 	var (
 		exemptedCount  int
@@ -95,13 +123,13 @@ func ScanRepo(repoRoot string, cfg policy.Config) (*model.ScanResult, error) {
 			exemptedCount++
 			continue
 		}
-		if f.IsTest && !cfg.FlagTestFiles {
+		if f.IsTest && !pol.FlagTestFiles {
 			testSuppressed++
 			continue
 		}
 		if fb, ok := ledger.Lookup(f.Fingerprint, now); ok {
-			f.Feedback = string(fb.Status)
-			if fb.Status == policy.FeedbackFalsePos || fb.Status == policy.FeedbackUnimportant {
+			f.Feedback = fb.Status
+			if fb.Status == model.FeedbackFalsePos || fb.Status == model.FeedbackUnimportant {
 				feedbackMuted++
 				continue
 			}
@@ -123,28 +151,26 @@ func ScanRepo(repoRoot string, cfg policy.Config) (*model.ScanResult, error) {
 	})
 
 	return &model.ScanResult{
-		Repo:           absRoot,
-		Policy:         string(cfg.Profile),
-		CommitSHA:      gitHeadSHA(absRoot),
-		ElapsedMS:      float64(time.Since(start).Microseconds()) / 1000.0,
-		FilesScanned:   filesScanned,
+		Repo:           repoLabel,
+		Policy:         string(pol.Profile),
+		FilesScanned:   len(paths),
 		CertsInspected: certsInspected,
 		ActiveFindings: active,
 		ExemptedCount:  exemptedCount,
 		TestSuppressed: testSuppressed,
 		FeedbackMuted:  feedbackMuted,
 		Assets:         assets,
-	}, nil
+	}
 }
 
-// ScanFileBytes evaluates a single file's contents in memory (shared by ScanRepo and DiffGate).
-func ScanFileBytes(relPath string, data []byte, cfg policy.Config, assets *[]model.Asset) (model.FilePosture, int) {
+// ScanFileBytes evaluates a single file's contents in memory (shared by EvaluateFiles and diffgate).
+func ScanFileBytes(relPath string, data []byte, pol policy.Policy, assets *[]model.Asset) (model.FilePosture, int) {
 	relPath = filepath.ToSlash(relPath)
 	fp := model.FilePosture{File: relPath}
 	ext := strings.ToLower(filepath.Ext(relPath))
 
 	if ext == ".pem" || ext == ".crt" || ext == ".cer" {
-		c := scanCertFile(relPath, data, cfg, &fp, assets)
+		c := scanCertFile(relPath, data, pol, &fp, assets)
 		return fp, c
 	}
 
@@ -152,21 +178,22 @@ func ScanFileBytes(relPath string, data []byte, cfg policy.Config, assets *[]mod
 	lines := strings.Split(content, "\n")
 
 	if isProxyConfigPath(relPath) {
-		scanProxyTLSConfig(relPath, lines, cfg, &fp, assets)
+		scanProxyTLSConfig(relPath, lines, &fp, assets)
 	}
 	if isSSHConfigPath(relPath) {
-		scanSSHConfig(relPath, lines, cfg, &fp, assets)
+		scanSSHConfig(relPath, lines, pol, &fp, assets)
 	}
 	if ext == ".go" {
-		scanGoFile(relPath, content, lines, cfg, &fp, assets)
+		scanGoFile(relPath, content, lines, pol, &fp, assets)
 	}
-	scanAppSource(relPath, lines, cfg, &fp, assets)
-	scanInfraAndManifest(relPath, content, lines, cfg, &fp, assets)
+	scanAppSource(relPath, lines, pol, &fp, assets)
+	scanInfraAndManifest(relPath, content, lines, pol, &fp, assets)
 
 	return fp, 0
 }
 
-func shouldScanPath(rel string) bool {
+// ShouldScanPath reports whether relPath is in scope for PQC static analysis.
+func ShouldScanPath(rel string) bool {
 	base := strings.ToLower(filepath.Base(rel))
 	ext := strings.ToLower(filepath.Ext(rel))
 	if strings.HasPrefix(base, "dockerfile") || strings.HasPrefix(base, "sshd_config") || strings.HasPrefix(base, "ssh_config") {
@@ -203,12 +230,8 @@ func hasInlineExemption(line string) (bool, string) {
 	return false, ""
 }
 
-func addFinding(fp *model.FilePosture, f model.Finding) {
-	fp.Findings = append(fp.Findings, f)
-}
-
-func gitHeadSHA(repoRoot string) string {
-	cmd := exec.Command("git", "-C", repoRoot, "rev-parse", "HEAD")
+func gitHeadSHA(ctx context.Context, repoRoot string) string {
+	cmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "rev-parse", "HEAD")
 	out, err := cmd.Output()
 	if err != nil {
 		return ""

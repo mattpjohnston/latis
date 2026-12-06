@@ -10,7 +10,7 @@ import (
 	"github.com/latis-sh/latis/skills"
 )
 
-// InitTarget enumerates supported peer platform adapters.
+// ValidTargets enumerates supported peer platform adapters.
 var ValidTargets = []string{
 	"all",
 	"agentskills",
@@ -38,10 +38,10 @@ func Init(repoRoot string, target string) ([]string, error) {
 		}
 		seen[rel] = true
 		dst := filepath.Join(repoRoot, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
 			return err
 		}
-		if err := os.WriteFile(dst, data, 0o644); err != nil {
+		if err := os.WriteFile(dst, data, 0o600); err != nil {
 			return err
 		}
 		written = append(written, rel)
@@ -190,6 +190,7 @@ description: Scoped PQC remediation agent that verifies changes with the local l
 Follow ` + "`.github/skills/pqc-remediate/SKILL.md`" + `. Always run ` + "`latis diff`" + ` and ` + "`latis verify`" + ` before declaring done.
 `
 
+//nolint:gosec // static workflow template, contains no credentials
 const copilotSetupWorkflow = `name: Copilot Setup Steps
 on:
   workflow_dispatch:

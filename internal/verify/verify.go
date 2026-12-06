@@ -1,6 +1,7 @@
 package verify
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -24,16 +25,16 @@ import (
 
 // TLSProbeResult captures ground-truth wire-level TLS handshake negotiation.
 type TLSProbeResult struct {
-	Target             string `json:"target"`
-	TLSVersion         string `json:"tls_version"`
-	CipherSuite        string `json:"cipher_suite"`
-	NegotiatedGroup    string `json:"negotiated_group"`
-	NegotiatedGroupID  uint16 `json:"negotiated_group_id"`
-	PQCKEXActive       bool   `json:"pqc_kex_active"`
-	ClassicalFallback  bool   `json:"classical_fallback_allowed"`
-	PeerCertAlgo       string `json:"peer_cert_algo,omitempty"`
-	PeerCertSubject    string `json:"peer_cert_subject,omitempty"`
-	Error              string `json:"error,omitempty"`
+	Target            string `json:"target"`
+	TLSVersion        string `json:"tls_version"`
+	CipherSuite       string `json:"cipher_suite"`
+	NegotiatedGroup   string `json:"negotiated_group"`
+	NegotiatedGroupID uint16 `json:"negotiated_group_id"`
+	PQCKEXActive      bool   `json:"pqc_kex_active"`
+	ClassicalFallback bool   `json:"classical_fallback_allowed"`
+	PeerCertAlgo      string `json:"peer_cert_algo,omitempty"`
+	PeerCertSubject   string `json:"peer_cert_subject,omitempty"`
+	Error             string `json:"error,omitempty"`
 }
 
 // SSHConfigResult captures offline rootless sshd -T effective config verification.
@@ -44,8 +45,8 @@ type SSHConfigResult struct {
 	Error        string   `json:"error,omitempty"`
 }
 
-// VerifyReport summarizes live wire and config verification checks.
-type VerifyReport struct {
+// Report summarizes live wire and offline config verification checks.
+type Report struct {
 	ElapsedMS       float64           `json:"elapsed_ms"`
 	TLSProbes       []TLSProbeResult  `json:"tls_probes,omitempty"`
 	SSHChecks       []SSHConfigResult `json:"ssh_checks,omitempty"`
@@ -53,30 +54,37 @@ type VerifyReport struct {
 	LoopbackClassic *TLSProbeResult   `json:"loopback_classical_downgrade,omitempty"`
 }
 
-// ProbeTLS performs a real native Go TLS 1.3 handshake against host:port using hybrid ML-KEM
-// and optionally runs a classical-only probe to check whether classical fallback is still open.
-func ProbeTLS(target string, insecureSkipVerify bool, timeout time.Duration) TLSProbeResult {
+// ProbeTLS performs a native Go TLS 1.3 handshake against host:port using hybrid ML-KEM
+// and a second classical-only handshake to check whether classical fallback remains open.
+func ProbeTLS(ctx context.Context, target string, insecureSkipVerify bool, timeout time.Duration) TLSProbeResult {
 	if !strings.Contains(target, ":") {
-		target = target + ":443"
+		target += ":443"
 	}
 	host, _, _ := net.SplitHostPort(target)
-	dialer := &net.Dialer{Timeout: timeout}
 
-	pqcCfg := &tls.Config{
-		ServerName:         host,
-		InsecureSkipVerify: insecureSkipVerify, //nolint:gosec // probe mode for internal/self-signed staging endpoints
-		MinVersion:         tls.VersionTLS12,
-		CurvePreferences: []tls.CurveID{
-			tls.X25519MLKEM768,
-			tls.SecP384r1MLKEM1024,
-			tls.X25519,
-			tls.CurveP256,
+	pqcDialer := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: timeout},
+		Config: &tls.Config{
+			ServerName:         host,
+			InsecureSkipVerify: insecureSkipVerify, //nolint:gosec // probe mode for internal or self-signed staging endpoints
+			MinVersion:         tls.VersionTLS12,   // latis-exempt: probe must connect to legacy TLS 1.2 endpoints to diagnose them
+			CurvePreferences: []tls.CurveID{
+				tls.X25519MLKEM768,
+				tls.SecP384r1MLKEM1024,
+				tls.X25519,
+				tls.CurveP256,
+			},
 		},
 	}
 
-	conn, err := tls.DialWithDialer(dialer, "tcp", target, pqcCfg)
+	rawConn, err := pqcDialer.DialContext(ctx, "tcp", target)
 	if err != nil {
 		return TLSProbeResult{Target: target, Error: err.Error()}
+	}
+	conn, ok := rawConn.(*tls.Conn)
+	if !ok {
+		_ = rawConn.Close()
+		return TLSProbeResult{Target: target, Error: "unexpected non-TLS connection"}
 	}
 	st := conn.ConnectionState()
 	_ = conn.Close()
@@ -94,21 +102,22 @@ func ProbeTLS(target string, insecureSkipVerify bool, timeout time.Duration) TLS
 		leaf := st.PeerCertificates[0]
 		res.PeerCertSubject = leaf.Subject.String()
 		pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw})
-		cfg, _ := policy.DefaultConfig("")
-		if parsed := scanner.InspectPEMCertificates(pemBytes, cfg); len(parsed) > 0 {
+		pol, _ := policy.Default("")
+		if parsed := scanner.InspectPEMCertificates(pemBytes, pol); len(parsed) > 0 {
 			res.PeerCertAlgo = parsed[0].KeyAlgo
 		}
 	}
 
-	// Second probe: test whether the server accepts a classical-only handshake (fallback check).
-	classicCfg := &tls.Config{
-		ServerName:         host,
-		InsecureSkipVerify: insecureSkipVerify, //nolint:gosec
-		MinVersion:         tls.VersionTLS12,
-		CurvePreferences:   []tls.CurveID{tls.X25519, tls.CurveP256},
+	classicDialer := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: timeout},
+		Config: &tls.Config{
+			ServerName:         host,
+			InsecureSkipVerify: insecureSkipVerify,                       //nolint:gosec // probe mode for internal or self-signed staging endpoints
+			MinVersion:         tls.VersionTLS12,                         // latis-exempt: probe must connect to legacy TLS 1.2 endpoints to diagnose them
+			CurvePreferences:   []tls.CurveID{tls.X25519, tls.CurveP256}, // latis-exempt: intentional classical-only fallback probe
+		},
 	}
-	c2, err2 := tls.DialWithDialer(dialer, "tcp", target, classicCfg)
-	if err2 == nil {
+	if c2, err2 := classicDialer.DialContext(ctx, "tcp", target); err2 == nil {
 		res.ClassicalFallback = true
 		_ = c2.Close()
 	}
@@ -116,15 +125,14 @@ func ProbeTLS(target string, insecureSkipVerify bool, timeout time.Duration) TLS
 	return res
 }
 
-// LoopbackSelfTest spins up an ephemeral native Go TLS 1.3 server with X25519MLKEM768 and proves
-// both hybrid PQC negotiation and classical-downgrade detection with zero external binaries.
-func LoopbackSelfTest() (TLSProbeResult, TLSProbeResult, error) {
+// LoopbackSelfTest spins up ephemeral native Go TLS 1.3 listeners and proves both
+// hybrid X25519MLKEM768 negotiation and classical-downgrade detection offline.
+func LoopbackSelfTest(ctx context.Context) (TLSProbeResult, TLSProbeResult, error) {
 	cert, err := generateEphemeralP384Cert()
 	if err != nil {
 		return TLSProbeResult{}, TLSProbeResult{}, err
 	}
 
-	// 1. PQC-only TLS 1.3 loopback server
 	pqcLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
 		Certificates:     []tls.Certificate{cert},
 		MinVersion:       tls.VersionTLS13,
@@ -133,29 +141,28 @@ func LoopbackSelfTest() (TLSProbeResult, TLSProbeResult, error) {
 	if err != nil {
 		return TLSProbeResult{}, TLSProbeResult{}, err
 	}
-	defer pqcLn.Close()
-	go serveLoopback(pqcLn, 2)
+	defer func() { _ = pqcLn.Close() }()
+	go serveLoopback(ctx, pqcLn, 2)
 
-	pqcRes := ProbeTLS(pqcLn.Addr().String(), true, 3*time.Second)
+	pqcRes := ProbeTLS(ctx, pqcLn.Addr().String(), true, 3*time.Second)
 
-	// 2. Simulated classical-downgrade server (X25519 only)
 	classicLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
 		Certificates:     []tls.Certificate{cert},
 		MinVersion:       tls.VersionTLS13,
-		CurvePreferences: []tls.CurveID{tls.X25519},
+		CurvePreferences: []tls.CurveID{tls.X25519}, // latis-exempt: intentional classical downgrade loopback fixture
 	})
 	if err != nil {
 		return pqcRes, TLSProbeResult{}, err
 	}
-	defer classicLn.Close()
-	go serveLoopback(classicLn, 2)
+	defer func() { _ = classicLn.Close() }()
+	go serveLoopback(ctx, classicLn, 2)
 
-	classicRes := ProbeTLS(classicLn.Addr().String(), true, 3*time.Second)
+	classicRes := ProbeTLS(ctx, classicLn.Addr().String(), true, 3*time.Second)
 	return pqcRes, classicRes, nil
 }
 
-// VerifySSHConfig runs rootless `sshd -T -f <file> -h <ephemeral-key>` to validate effective KEX.
-func VerifySSHConfig(cfgFile string) SSHConfigResult {
+// SSHConfig runs rootless `sshd -T -f <file> -h <ephemeral-key>` to validate effective KEX.
+func SSHConfig(ctx context.Context, cfgFile string) SSHConfigResult {
 	sshdBin, err := findSSHD()
 	if err != nil {
 		return SSHConfigResult{File: cfgFile, Error: err.Error()}
@@ -164,14 +171,14 @@ func VerifySSHConfig(cfgFile string) SSHConfigResult {
 	if err != nil {
 		return SSHConfigResult{File: cfgFile, Error: err.Error()}
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	keyPath := filepath.Join(tmpDir, "host_ed25519")
-	if err := writeTempEd25519OpenSSHKey(keyPath); err != nil {
-		return SSHConfigResult{File: cfgFile, Error: err.Error()}
+	if keyErr := writeTempEd25519OpenSSHKey(ctx, keyPath); keyErr != nil {
+		return SSHConfigResult{File: cfgFile, Error: keyErr.Error()}
 	}
 
-	cmd := exec.Command(sshdBin, "-T", "-f", cfgFile, "-h", keyPath)
+	cmd := exec.CommandContext(ctx, sshdBin, "-T", "-f", cfgFile, "-h", keyPath)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return SSHConfigResult{File: cfgFile, Error: fmt.Sprintf("sshd -T failed: %v (%s)", err, strings.TrimSpace(string(out)))}
@@ -200,14 +207,14 @@ func isPQCCurveID(id tls.CurveID) bool {
 	return id == tls.X25519MLKEM768 || id == tls.SecP256r1MLKEM768 || id == tls.SecP384r1MLKEM1024 || id == tls.CurveID(514)
 }
 
-func serveLoopback(ln net.Listener, maxConns int) {
+func serveLoopback(ctx context.Context, ln net.Listener, maxConns int) {
 	for range maxConns {
 		c, err := ln.Accept()
 		if err != nil {
 			return
 		}
 		if tc, ok := c.(*tls.Conn); ok {
-			_ = tc.Handshake()
+			_ = tc.HandshakeContext(ctx)
 		}
 		_ = c.Close()
 	}
@@ -246,10 +253,9 @@ func findSSHD() (string, error) {
 	return exec.LookPath("sshd")
 }
 
-func writeTempEd25519OpenSSHKey(path string) error {
-	// Prefer ssh-keygen if available so OpenSSH format matches local sshd exactly.
+func writeTempEd25519OpenSSHKey(ctx context.Context, path string) error {
 	if bin, err := exec.LookPath("ssh-keygen"); err == nil {
-		cmd := exec.Command(bin, "-q", "-t", "ed25519", "-N", "", "-f", path)
+		cmd := exec.CommandContext(ctx, bin, "-q", "-t", "ed25519", "-N", "", "-f", path)
 		if err := cmd.Run(); err == nil {
 			return nil
 		}

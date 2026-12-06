@@ -7,7 +7,7 @@ import (
 )
 
 func TestLoopbackSelfTest(t *testing.T) {
-	pqcRes, classicRes, err := verify.LoopbackSelfTest()
+	pqcRes, classicRes, err := verify.LoopbackSelfTest(t.Context())
 	if err != nil {
 		t.Fatalf("loopback self-test failed: %v", err)
 	}

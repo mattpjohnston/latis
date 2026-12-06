@@ -39,12 +39,10 @@ var pqcSigOIDs = map[string]struct {
 	"2.16.840.1.101.3.4.3.31": {Name: "SLH-DSA-SHAKE-256f", Level: 5},
 }
 
-// rawTBSCertificate lets us parse X.509 SubjectPublicKeyInfo & signature OIDs even when
-// a certificate uses a brand-new PQC OID that an older stdlib key decoder does not unpack.
 type rawCertificate struct {
-	TBS        rawTBSCertificate
-	SigAlg     pkix.AlgorithmIdentifier
-	SigBitStr  asn1.BitString
+	TBS       rawTBSCertificate
+	SigAlg    pkix.AlgorithmIdentifier
+	SigBitStr asn1.BitString
 }
 
 type rawTBSCertificate struct {
@@ -70,22 +68,22 @@ type rawSPKI struct {
 
 // CertInfo captures parsed X.509 metadata independent of external OpenSSL binaries.
 type CertInfo struct {
-	Subject     string
-	Issuer      string
-	NotBefore   time.Time
-	NotAfter    time.Time
-	KeyAlgo     string
-	KeyOID      string
-	SigAlgo     string
-	SigOID      string
-	Posture     model.Posture
-	NISTLevel   int
-	IsMLDSA     bool
+	Subject       string
+	Issuer        string
+	NotBefore     time.Time
+	NotAfter      time.Time
+	KeyAlgo       string
+	KeyOID        string
+	SigAlgo       string
+	SigOID        string
+	Posture       model.Posture
+	NISTLevel     int
+	IsMLDSA       bool
 	Vulnerability string
 }
 
 // InspectPEMCertificates parses all CERTIFICATE PEM blocks in data natively in Go.
-func InspectPEMCertificates(data []byte, cfg policy.Config) []CertInfo {
+func InspectPEMCertificates(data []byte, pol policy.Policy) []CertInfo {
 	var out []CertInfo
 	rest := data
 	for {
@@ -97,14 +95,14 @@ func InspectPEMCertificates(data []byte, cfg policy.Config) []CertInfo {
 		if block.Type != "CERTIFICATE" {
 			continue
 		}
-		if info, ok := inspectDERCertificate(block.Bytes, cfg); ok {
+		if info, ok := inspectDERCertificate(block.Bytes, pol); ok {
 			out = append(out, info)
 		}
 	}
 	return out
 }
 
-func inspectDERCertificate(der []byte, cfg policy.Config) (CertInfo, bool) {
+func inspectDERCertificate(der []byte, pol policy.Policy) (CertInfo, bool) {
 	var raw rawCertificate
 	if _, err := asn1.Unmarshal(der, &raw); err != nil {
 		return CertInfo{}, false
@@ -127,7 +125,6 @@ func inspectDERCertificate(der []byte, cfg policy.Config) (CertInfo, bool) {
 		SigAlgo:   sigOID,
 	}
 
-	// Check FIPS 204 / 205 PQC OIDs first (works regardless of Go x509 version support).
 	if pqc, ok := pqcSigOIDs[keyOID]; ok {
 		info.KeyAlgo = pqc.Name
 		info.NISTLevel = pqc.Level
@@ -135,19 +132,14 @@ func inspectDERCertificate(der []byte, cfg policy.Config) (CertInfo, bool) {
 		if sigPQC, ok := pqcSigOIDs[sigOID]; ok {
 			info.SigAlgo = sigPQC.Name
 		}
-		if cfg.Profile == policy.ProfileCNSA20 && pqc.Level < 5 {
-			info.Posture = model.PostureStopgap
-			info.Vulnerability = fmt.Sprintf("%s is NIST level %d (< CNSA 2.0 ML-DSA-87 level 5)", pqc.Name, pqc.Level)
-		} else {
-			info.Posture = model.PosturePQCReady
-		}
+		d := pol.EvaluatePQCSig(pqc.Name, pqc.Level)
+		info.Posture = d.Posture
+		info.Vulnerability = d.Reason
 		return info, true
 	}
 
-	// Standard classical X.509 parsing via crypto/x509.
 	cert, err := x509.ParseCertificate(der)
 	if err != nil {
-		// Unrecognized key OID fallback.
 		info.KeyAlgo = "OID:" + keyOID
 		info.Posture = model.PostureQuantumVulnerable
 		info.Vulnerability = fmt.Sprintf("unrecognized public key OID %s", keyOID)
@@ -164,43 +156,15 @@ func inspectDERCertificate(der []byte, cfg policy.Config) (CertInfo, bool) {
 	case *rsa.PublicKey:
 		bits := pub.N.BitLen()
 		info.KeyAlgo = fmt.Sprintf("RSA-%d", bits)
-		if bits < 3072 {
-			info.Posture = model.PostureQuantumVulnerable
-			info.Vulnerability = fmt.Sprintf("RSA-%d key (< 3072-bit stopgap minimum)", bits)
-		} else if cfg.Profile == policy.ProfileCNSA20 {
-			info.Posture = model.PostureQuantumVulnerable
-			info.Vulnerability = fmt.Sprintf("classical RSA-%d disallowed under strict CNSA 2.0", bits)
-		} else {
-			info.Posture = model.PostureStopgap
-		}
+		d := pol.EvaluateRSA(bits)
+		info.Posture = d.Posture
+		info.Vulnerability = d.Reason
 	case *ecdsa.PublicKey:
-		curve := pub.Curve
-		switch curve {
-		case elliptic.P384():
-			info.KeyAlgo = "ECDSA-P-384"
-			if cfg.Profile == policy.ProfileCNSA20 {
-				info.Posture = model.PostureQuantumVulnerable
-				info.Vulnerability = "classical ECDSA P-384 disallowed under strict CNSA 2.0"
-			} else {
-				info.Posture = model.PostureStopgap
-			}
-		case elliptic.P521():
-			info.KeyAlgo = "ECDSA-P-521"
-			if cfg.Profile == policy.ProfileCNSA20 {
-				info.Posture = model.PostureQuantumVulnerable
-				info.Vulnerability = "classical ECDSA P-521 disallowed under strict CNSA 2.0"
-			} else {
-				info.Posture = model.PostureStopgap
-			}
-		default:
-			name := curve.Params().Name
-			if name == "" {
-				name = fmt.Sprintf("%d-bit", curve.Params().BitSize)
-			}
-			info.KeyAlgo = "ECDSA-" + name
-			info.Posture = model.PostureQuantumVulnerable
-			info.Vulnerability = fmt.Sprintf("quantum-vulnerable curve %s (not P-384/P-521 or ML-DSA)", name)
-		}
+		curveName := canonicalCurveName(pub.Curve)
+		info.KeyAlgo = "ECDSA-" + curveName
+		d := pol.EvaluateECDSACurve(curveName)
+		info.Posture = d.Posture
+		info.Vulnerability = d.Reason
 	case ed25519.PublicKey:
 		info.KeyAlgo = "Ed25519"
 		info.Posture = model.PostureQuantumVulnerable
@@ -214,11 +178,27 @@ func inspectDERCertificate(der []byte, cfg policy.Config) (CertInfo, bool) {
 	return info, true
 }
 
-func scanCertFile(relPath string, data []byte, cfg policy.Config, fp *model.FilePosture, assets *[]model.Asset) int {
-	certs := InspectPEMCertificates(data, cfg)
+func canonicalCurveName(curve elliptic.Curve) string {
+	switch curve {
+	case elliptic.P384():
+		return "P-384"
+	case elliptic.P521():
+		return "P-521"
+	case elliptic.P256():
+		return "P-256"
+	default:
+		if name := curve.Params().Name; name != "" {
+			return name
+		}
+		return fmt.Sprintf("%d-bit", curve.Params().BitSize)
+	}
+}
+
+func scanCertFile(relPath string, data []byte, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset) int {
+	certs := InspectPEMCertificates(data, pol)
 	for i, c := range certs {
 		if c.IsMLDSA {
-			fp.HasMLDSACert = true
+			fp.Needs |= model.NeedMLDSADecode
 		}
 		algRef := fmt.Sprintf("alg:%s:%d:%s", relPath, i, strings.ToLower(c.KeyAlgo))
 		certRef := fmt.Sprintf("cert:%s:%d", relPath, i)
@@ -243,19 +223,21 @@ func scanCertFile(relPath string, data []byte, cfg policy.Config, fp *model.File
 				Line:             1,
 				Posture:          c.Posture,
 				NISTQuantumLevel: c.NISTLevel,
-				CertSubject:      c.Subject,
-				CertIssuer:       c.Issuer,
-				CertNotBefore:    c.NotBefore.Format(time.RFC3339),
-				CertNotAfter:     c.NotAfter.Format(time.RFC3339),
-				CertSigAlgRef:    algRef,
-				CertPubKeyRef:    algRef,
+				Cert: &model.CertDetails{
+					Subject:   c.Subject,
+					Issuer:    c.Issuer,
+					NotBefore: c.NotBefore.Format(time.RFC3339),
+					NotAfter:  c.NotAfter.Format(time.RFC3339),
+					SigAlgRef: algRef,
+					PubKeyRef: algRef,
+				},
 			},
 		)
 
 		if c.Posture == model.PostureQuantumVulnerable {
 			fp.Findings = append(fp.Findings, model.Finding{
-				Fingerprint: policy.Fingerprint("LATIS-CERT-001", relPath, c.KeyAlgo+"|"+c.Subject),
-				RuleID:      "LATIS-CERT-001",
+				Fingerprint: policy.Fingerprint(policy.RuleCertWeak, relPath, c.KeyAlgo+"|"+c.Subject),
+				RuleID:      policy.RuleCertWeak,
 				File:        relPath,
 				Line:        1,
 				Message:     fmt.Sprintf("X.509 certificate '%s' uses %s (sig=%s, expires=%s)", c.Subject, c.Vulnerability, c.SigAlgo, c.NotAfter.Format("2006-01-02")),

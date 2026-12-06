@@ -21,7 +21,7 @@ func isSSHConfigPath(relPath string) bool {
 	return strings.HasPrefix(base, "sshd_config") || strings.HasPrefix(base, "ssh_config") || strings.Contains(strings.ToLower(relPath), "/ssh/")
 }
 
-func scanSSHConfig(relPath string, lines []string, cfg policy.Config, fp *model.FilePosture, assets *[]model.Asset) {
+func scanSSHConfig(relPath string, lines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset) {
 	isTest := isTestPath(relPath)
 	hasPubkeyDirective := false
 	hasAnySSHDirective := false
@@ -50,7 +50,7 @@ func scanSSHConfig(relPath string, lines []string, cfg policy.Config, fp *model.
 			}
 
 			if hasMLKEM {
-				fp.HasSSHPQCKEX = true
+				fp.SSH.HasMLKEMKEX = true
 				*assets = append(*assets, model.Asset{
 					BomRef:           fmt.Sprintf("alg:%s:%d:ssh-kex", relPath, lineNo),
 					Name:             val,
@@ -62,11 +62,11 @@ func scanSSHConfig(relPath string, lines []string, cfg policy.Config, fp *model.
 					NISTQuantumLevel: 3,
 				})
 				if hasSntrup {
-					fp.HasSSHNonMLKEMPQC = true
-					if !cfg.AllowSntrupFallback {
-						addFinding(fp, model.Finding{
-							Fingerprint: policy.Fingerprint("LATIS-SSH-001", relPath, "ssh-sntrup:"+val),
-							RuleID:      "LATIS-SSH-001",
+					fp.SSH.HasSntrupFallback = true
+					if !pol.AllowSntrupFallback {
+						fp.Findings = append(fp.Findings, model.Finding{
+							Fingerprint: policy.Fingerprint(policy.RuleSSHKEX, relPath, "ssh-sntrup:"+val),
+							RuleID:      policy.RuleSSHKEX,
 							File:        relPath,
 							Line:        lineNo,
 							Message:     fmt.Sprintf("OpenSSH KexAlgorithms includes non-NIST fallback sntrup761x25519-sha512 under strict policy: %s", val),
@@ -80,7 +80,7 @@ func scanSSHConfig(relPath string, lines []string, cfg policy.Config, fp *model.
 					}
 				}
 			} else {
-				fp.HasSSHClassicalOnlyKEX = true
+				fp.SSH.HasClassicalOnlyKEX = true
 				*assets = append(*assets, model.Asset{
 					BomRef:    fmt.Sprintf("alg:%s:%d:ssh-kex", relPath, lineNo),
 					Name:      val,
@@ -90,9 +90,9 @@ func scanSSHConfig(relPath string, lines []string, cfg policy.Config, fp *model.
 					Line:      lineNo,
 					Posture:   model.PostureQuantumVulnerable,
 				})
-				addFinding(fp, model.Finding{
-					Fingerprint: policy.Fingerprint("LATIS-SSH-001", relPath, "ssh-kex:"+val),
-					RuleID:      "LATIS-SSH-001",
+				fp.Findings = append(fp.Findings, model.Finding{
+					Fingerprint: policy.Fingerprint(policy.RuleSSHKEX, relPath, "ssh-kex:"+val),
+					RuleID:      policy.RuleSSHKEX,
 					File:        relPath,
 					Line:        lineNo,
 					Message:     fmt.Sprintf("OpenSSH KexAlgorithms uses classical-only KEX: %s", val),
@@ -127,10 +127,10 @@ func scanSSHConfig(relPath string, lines []string, cfg policy.Config, fp *model.
 				Line:      lineNo,
 				Posture:   posture,
 			})
-			if hasWeak || (cfg.Profile == policy.ProfileCNSA20 && hasEd25519Only) {
-				addFinding(fp, model.Finding{
-					Fingerprint: policy.Fingerprint("LATIS-SSH-002", relPath, "ssh-hostkey:"+val),
-					RuleID:      "LATIS-SSH-002",
+			if hasWeak || (!pol.AllowBareEd25519HostKey && hasEd25519Only) {
+				fp.Findings = append(fp.Findings, model.Finding{
+					Fingerprint: policy.Fingerprint(policy.RuleSSHAuth, relPath, "ssh-hostkey:"+val),
+					RuleID:      policy.RuleSSHAuth,
 					File:        relPath,
 					Line:        lineNo,
 					Message:     fmt.Sprintf("OpenSSH HostKeyAlgorithms permits quantum-vulnerable host keys: %s", val),
@@ -149,9 +149,9 @@ func scanSSHConfig(relPath string, lines []string, cfg policy.Config, fp *model.
 			hasPubkeyDirective = true
 			val := strings.TrimSpace(m[1])
 			if !strings.Contains(strings.ToLower(val), "mldsa") && !strings.Contains(strings.ToLower(val), "nistp384") {
-				addFinding(fp, model.Finding{
-					Fingerprint: policy.Fingerprint("LATIS-SSH-002", relPath, "ssh-pubkey:"+val),
-					RuleID:      "LATIS-SSH-002",
+				fp.Findings = append(fp.Findings, model.Finding{
+					Fingerprint: policy.Fingerprint(policy.RuleSSHAuth, relPath, "ssh-pubkey:"+val),
+					RuleID:      policy.RuleSSHAuth,
 					File:        relPath,
 					Line:        lineNo,
 					Message:     fmt.Sprintf("OpenSSH PubkeyAcceptedAlgorithms permits classical user keys: %s", val),
@@ -166,11 +166,10 @@ func scanSSHConfig(relPath string, lines []string, cfg policy.Config, fp *model.
 		}
 	}
 
-	// Grok Build audit catch: sshd_config omitting PubkeyAcceptedAlgorithms leaves user auth classical by default.
-	if hasAnySSHDirective && !hasPubkeyDirective && cfg.RequireSSHPubkeyPinning && strings.Contains(strings.ToLower(filepath.Base(relPath)), "sshd_config") {
-		addFinding(fp, model.Finding{
-			Fingerprint: policy.Fingerprint("LATIS-SSH-002", relPath, "ssh-pubkey-omitted"),
-			RuleID:      "LATIS-SSH-002",
+	if hasAnySSHDirective && !hasPubkeyDirective && pol.RequireSSHPubkeyPinning && strings.Contains(strings.ToLower(filepath.Base(relPath)), "sshd_config") {
+		fp.Findings = append(fp.Findings, model.Finding{
+			Fingerprint: policy.Fingerprint(policy.RuleSSHAuth, relPath, "ssh-pubkey-omitted"),
+			RuleID:      policy.RuleSSHAuth,
 			File:        relPath,
 			Line:        1,
 			Message:     "OpenSSH sshd_config omits PubkeyAcceptedAlgorithms (user-key authentication defaults to classical algorithms)",
