@@ -11,7 +11,6 @@ import (
 func TestExpandedCloudFormationK8sJavaRustNodeRules(t *testing.T) {
 	dir := t.TempDir()
 
-	// CloudFormation: missing SslPolicy + weak KMS vs compliant PQ SslPolicy
 	writeFile(t, dir, "infra/cfn-legacy.yaml", `
 AWSTemplateFormatVersion: '2010-09-09'
 Resources:
@@ -36,7 +35,6 @@ Resources:
       SslPolicy: ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09
 `)
 
-	// Kubernetes Ingress & Helm values
 	writeFile(t, dir, "k8s/ingress-legacy.yaml", `
 apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -58,7 +56,6 @@ tls:
   minimumProtocolVersion: TLSv1_2
 `)
 
-	// Java vulnerable vs modern
 	writeFile(t, dir, "java/LegacyAuth.java", `
 class LegacyAuth {
   void init() throws Exception {
@@ -71,7 +68,6 @@ class LegacyAuth {
 }
 `)
 
-	// Rust rustls + ring vs modern aws-lc-rs
 	writeFile(t, dir, "rust-legacy/Cargo.toml", `
 [dependencies]
 rustls = { version = "0.23.20", features = ["ring"] }
@@ -84,7 +80,6 @@ fn setup() { let _ = rustls::crypto::ring::default_provider(); }
 rustls = "0.23.27"
 `)
 
-	// Node/TS vulnerable vs modern
 	writeFile(t, dir, "node-legacy/server.ts", `
 const opts = { ecdhCurve: "prime256v1", modulusLength: 2048, namedCurve: "P-256" };
 `)
@@ -106,7 +101,6 @@ const opts = { ecdhCurve: "prime256v1", modulusLength: 2048, namedCurve: "P-256"
 		byFile[f.File] = append(byFile[f.File], f.RuleID)
 	}
 
-	// Expected true positives
 	mustFlag := []string{
 		"infra/cfn-legacy.yaml",
 		"k8s/ingress-legacy.yaml",
@@ -122,7 +116,6 @@ const opts = { ecdhCurve: "prime256v1", modulusLength: 2048, namedCurve: "P-256"
 		}
 	}
 
-	// Expected true negatives (zero false positives)
 	mustBeClean := []string{
 		"infra/cfn-pqc.yaml",
 		"k8s/ingress-pqc.yaml",
