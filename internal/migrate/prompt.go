@@ -1,0 +1,268 @@
+package migrate
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/plan"
+	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/skills"
+)
+
+const repoPromptRelPath = ".latis/prompts/remediate.md"
+
+// PromptLayers holds the resolved prose skill and optional user prompt overrides.
+type PromptLayers struct {
+	EmbeddedSkill string
+	RepoOverride  string
+	RepoPath      string
+	FileOverride  string
+	FilePath      string
+}
+
+// LoadPromptLayers reads the embedded pqc-remediate skill, auto-layers .latis/prompts/remediate.md
+// when present in repoRoot, and loads explicit --prompt-file when provided.
+func LoadPromptLayers(repoRoot, promptFile string) (PromptLayers, error) {
+	skillBytes, err := skills.FS.ReadFile("pqc-remediate/SKILL.md")
+	if err != nil {
+		return PromptLayers{}, fmt.Errorf("read embedded pqc-remediate skill: %w", err)
+	}
+	layers := PromptLayers{
+		EmbeddedSkill: strings.TrimSpace(string(skillBytes)),
+	}
+
+	repoOverridePath := filepath.Join(repoRoot, filepath.FromSlash(repoPromptRelPath))
+	if data, readErr := os.ReadFile(repoOverridePath); readErr == nil {
+		layers.RepoOverride = strings.TrimSpace(string(data))
+		layers.RepoPath = repoPromptRelPath
+	} else if !errors.Is(readErr, os.ErrNotExist) {
+		return PromptLayers{}, fmt.Errorf("read %s: %w", repoOverridePath, readErr)
+	}
+
+	if strings.TrimSpace(promptFile) != "" {
+		data, readErr := os.ReadFile(promptFile)
+		if readErr != nil {
+			return PromptLayers{}, fmt.Errorf("read --prompt-file %s: %w", promptFile, readErr)
+		}
+		layers.FileOverride = strings.TrimSpace(string(data))
+		layers.FilePath = promptFile
+	}
+
+	return layers, nil
+}
+
+// BriefInput provides deterministic factual-tier inputs for rendering a step brief.
+type BriefInput struct {
+	Step        plan.Step
+	Scan        *model.ScanResult
+	PolicyName  string
+	Attempt     int
+	MaxAttempts int
+	PriorTrace  *AttemptTrace
+	Prompts     PromptLayers
+}
+
+// BuildStepBrief renders the factual-tier step brief with observed facts first,
+// followed by deterministic gate expectations, prior failure trace (on retries),
+// embedded remediation skill, and layered custom prompt overrides.
+func BuildStepBrief(in BriefInput) string {
+	var b strings.Builder
+
+	b.WriteString("# Latis Factual-Tier Remediation Brief\n\n")
+	fmt.Fprintf(&b, "- Step ID: `%s`\n", in.Step.ID)
+	fmt.Fprintf(&b, "- Wave: %d\n", in.Step.Wave)
+	fmt.Fprintf(&b, "- Scope: `%s`\n", in.Step.Scope)
+	fmt.Fprintf(&b, "- Title: %s\n", in.Step.Title)
+	if in.Step.Branch != "" {
+		fmt.Fprintf(&b, "- Branch: `%s` (base: `%s`)\n", in.Step.Branch, in.Step.BaseBranch)
+	}
+	if len(in.Step.DependsOn) > 0 {
+		fmt.Fprintf(&b, "- Depends on: %s\n", strings.Join(in.Step.DependsOn, ", "))
+	}
+	if in.PolicyName != "" {
+		fmt.Fprintf(&b, "- Policy: `%s`\n", in.PolicyName)
+	}
+	if in.MaxAttempts > 0 {
+		fmt.Fprintf(&b, "- Attempt: %d of %d\n", in.Attempt, in.MaxAttempts)
+	}
+
+	b.WriteString("\n## 1. Hard observed findings\n\n")
+	if len(in.Step.Findings) == 0 {
+		b.WriteString("No pre-populated findings attached to this custom step; resolve all active Latis findings on the target files.\n")
+	} else {
+		for _, f := range in.Step.Findings {
+			loc := f.File
+			if f.Line > 0 {
+				loc = fmt.Sprintf("%s:%d", f.File, f.Line)
+			}
+			fmt.Fprintf(&b, "- `%s` [%s / %s / %s] `%s`: %s\n",
+				loc, f.RuleID, f.Severity, f.Posture, f.Fingerprint, f.Message)
+			if f.Remediation != "" {
+				fmt.Fprintf(&b, "  - Required direction: %s\n", f.Remediation)
+			}
+		}
+	}
+
+	b.WriteString("\n## 2. Cross-file runtime constraints and control cases\n\n")
+	runtimeFacts := extractRuntimeConstraints(in.Scan)
+	if len(runtimeFacts) == 0 {
+		b.WriteString("- No active cross-file runtime pin or compatibility conflicts detected in the repository.\n")
+	} else {
+		for _, line := range runtimeFacts {
+			fmt.Fprintf(&b, "- %s\n", line)
+		}
+	}
+	controls := extractControlCases(in.Scan, in.Step.Files)
+	if len(controls) > 0 {
+		b.WriteString("\nPassing PQC-ready control-case files already present in this repository for direct comparison:\n")
+		for _, c := range controls {
+			fmt.Fprintf(&b, "- %s\n", c)
+		}
+	}
+
+	b.WriteString("\n## 3. Target files\n\n")
+	for _, f := range in.Step.Files {
+		fmt.Fprintf(&b, "- `%s`\n", f)
+	}
+
+	b.WriteString("\n## 4. Control-case diff and adversarial verification expectations\n\n")
+	if in.Step.BaseBranch != "" {
+		fmt.Fprintf(&b, "- `latis diff . --range %s..HEAD --fail-on-compat` must return `PASS` with 0 regressions and 0 cross-file runtime compatibility issues.\n", in.Step.BaseBranch)
+	}
+	b.WriteString("- All target findings listed in Section 1 must be resolved in a fresh deterministic `latis scan`.\n")
+	b.WriteString("- Masking exemptions (`# pqc-exempt:`, `latis-exempt:`, or edits to `.latis/feedback.json`) are deterministically rejected.\n")
+	if len(in.Step.VerifyCmds) > 0 {
+		b.WriteString("- Required verification commands:\n")
+		for _, cmd := range in.Step.VerifyCmds {
+			fmt.Fprintf(&b, "  - `%s`\n", cmd)
+		}
+	}
+
+	if in.PriorTrace != nil && !in.PriorTrace.Passed {
+		b.WriteString("\n## 5. Prior attempt deterministic failure trace (resolve these constraints)\n\n")
+		fmt.Fprintf(&b, "- Previous attempt: %d\n", in.PriorTrace.Attempt)
+		if in.PriorTrace.FailureFingerprint != "" {
+			fmt.Fprintf(&b, "- Failure fingerprint: `%s` (repeating the identical failure triggers immediate plateau stop)\n", in.PriorTrace.FailureFingerprint)
+		}
+		if in.PriorTrace.AgentError != "" {
+			fmt.Fprintf(&b, "- Runner error: %s\n", in.PriorTrace.AgentError)
+		}
+		for _, chk := range in.PriorTrace.Checks {
+			if chk.Passed {
+				continue
+			}
+			fmt.Fprintf(&b, "- Failed check `%s`", chk.Name)
+			if chk.Command != "" {
+				fmt.Fprintf(&b, " (`%s`)", chk.Command)
+			}
+			b.WriteString(":\n")
+			if chk.Error != "" {
+				fmt.Fprintf(&b, "  - Error: %s\n", chk.Error)
+			}
+			for _, f := range chk.Findings {
+				loc := f.File
+				if f.Line > 0 {
+					loc = fmt.Sprintf("%s:%d", f.File, f.Line)
+				}
+				fmt.Fprintf(&b, "  - Finding `%s` at `%s`: %s\n", f.RuleID, loc, f.Message)
+			}
+			if chk.Output != "" {
+				fmt.Fprintf(&b, "  - Output:\n```\n%s\n```\n", truncateText(chk.Output, 2048))
+			}
+		}
+	}
+
+	if in.Prompts.EmbeddedSkill != "" {
+		b.WriteString("\n## 6. Embedded remediation skill (`skills/pqc-remediate/SKILL.md`)\n\n")
+		b.WriteString(in.Prompts.EmbeddedSkill)
+		b.WriteString("\n")
+	}
+
+	if in.Prompts.RepoOverride != "" {
+		fmt.Fprintf(&b, "\n## 7. Repository prompt override (`%s`)\n\n", in.Prompts.RepoPath)
+		b.WriteString(in.Prompts.RepoOverride)
+		b.WriteString("\n")
+	}
+
+	if in.Prompts.FileOverride != "" {
+		fmt.Fprintf(&b, "\n## 8. Explicit prompt override (`%s`)\n\n", in.Prompts.FilePath)
+		b.WriteString(in.Prompts.FileOverride)
+		b.WriteString("\n")
+	}
+
+	return b.String()
+}
+
+func extractRuntimeConstraints(scan *model.ScanResult) []string {
+	if scan == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	out := []string{}
+	for _, f := range scan.ActiveFindings {
+		if f.RuleID != policy.RuleDepFloor && f.RuleID != policy.RuleCompatMismatch {
+			continue
+		}
+		loc := f.File
+		if f.Line > 0 {
+			loc = fmt.Sprintf("%s:%d", f.File, f.Line)
+		}
+		entry := fmt.Sprintf("`%s` (`%s`): %s", loc, f.RuleID, f.Message)
+		if !seen[entry] {
+			seen[entry] = true
+			out = append(out, entry)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func extractControlCases(scan *model.ScanResult, stepFiles []string) []string {
+	if scan == nil {
+		return nil
+	}
+	stepSet := map[string]bool{}
+	for _, f := range stepFiles {
+		stepSet[f] = true
+	}
+	byFile := map[string][]string{}
+	for _, a := range scan.Assets {
+		if a.Posture != model.PosturePQCReady {
+			continue
+		}
+		if stepSet[a.File] || strings.HasPrefix(a.File, "tls://") || strings.HasPrefix(a.File, "ssh://") {
+			continue
+		}
+		byFile[a.File] = append(byFile[a.File], a.Name)
+	}
+	files := make([]string, 0, len(byFile))
+	for f := range byFile {
+		files = append(files, f)
+	}
+	sort.Strings(files)
+
+	out := make([]string, 0, len(files))
+	for _, f := range files {
+		names := uniqueStrings(byFile[f])
+		out = append(out, fmt.Sprintf("`%s` (%s)", f, strings.Join(names, ", ")))
+	}
+	return out
+}
+
+func uniqueStrings(items []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(items))
+	for _, s := range items {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	sort.Strings(out)
+	return out
+}

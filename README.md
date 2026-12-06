@@ -31,6 +31,10 @@ latis probe tls://api.example.com:443 ssh://bastion.example.com:22 --cbom live-c
 # Build a dependency-ordered stacked-PR and infra remediation plan
 latis plan . --base main --markdown remediation-plan.md --json=false
 
+# Preview or execute bounded, adversarially verified remediation waves
+latis migrate . --dry-run --json=false
+latis migrate . --wave 1 --max-retries 2 --open-prs --install-gate
+
 # Aggregate repo and live-endpoint CBOMs into an estate summary, NDJSON, and DuckDB SQL
 latis rollup --dir cboms/ --ndjson estate-assets.ndjson --sql estate-rollup.sql
 
