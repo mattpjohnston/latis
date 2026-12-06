@@ -105,7 +105,7 @@ func RenderSARIF(findings []model.Finding, toolVersion string) ([]byte, error) {
 				},
 			}},
 			PartialFingerprints: map[string]string{
-				"primaryLocationLineHash": string(f.Fingerprint),
+				"latisFingerprint/v1": string(f.Fingerprint),
 			},
 		})
 	}

@@ -266,7 +266,7 @@ jobs:
       - name: Upload SARIF (public repos or GHAS-licensed private repos)
         if: always() && hashFiles('latis-pr.sarif') != ''
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: latis-pr.sarif
 
