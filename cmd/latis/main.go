@@ -73,15 +73,15 @@ func run(args []string) int {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, `latis — deterministic post-quantum cryptography scanner, PR downgrade gate & wire verifier
+	fmt.Fprintln(os.Stderr, `latis: deterministic post-quantum cryptography scanner, PR downgrade gate, and wire verifier
 
 Usage:
-  latis scan [path] [flags]      Inventory repo into CycloneDX 1.7 CBOM + SARIF 2.1.0
+  latis scan [path] [flags]      Inventory repo into CycloneDX 1.7 CBOM and SARIF 2.1.0
   latis diff [path] [flags]      PR posture-delta downgrade gate (base..head)
-  latis verify [flags]           Live native Go TLS 1.3 ML-KEM probe, loopback test & rootless sshd -T
+  latis verify [flags]           Live native Go TLS 1.3 ML-KEM probe, loopback test, and rootless sshd -T
   latis init [path] [flags]      Generate thin adapters (agentskills, codex, claude, agy, copilot, github-actions, gitlab, grok-build)
-  latis rollup [files...]        Aggregate multi-repo CycloneDX CBOMs into estate summary, NDJSON & DuckDB SQL
-  latis feedback set [flags]     Record 3-state human triage/waiver in .latis/feedback.json
+  latis rollup [files...]        Aggregate multi-repo CycloneDX CBOMs into estate summary, NDJSON, and DuckDB SQL
+  latis feedback set [flags]     Record 3-state human triage or waiver in .latis/feedback.json
   latis version                  Print version`)
 }
 

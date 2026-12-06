@@ -13,12 +13,12 @@ func RenderPRMarkdown(res *model.DiffResult) string {
 	var b strings.Builder
 	b.WriteString("<!-- latis-pqc-gate -->\n")
 	if res.GateStatus == model.GatePass && len(res.CompatIssues) == 0 {
-		fmt.Fprintf(&b, "### Latis PQC Gate: PASS (`%s`)\n\nNo post-quantum cryptography downgrades or runtime compatibility regressions detected across %d changed file(s) (%.1f ms).\n", res.Policy, len(res.ChangedFiles), res.ElapsedMS)
+		fmt.Fprintf(&b, "### Latis PQC gate: PASS (`%s`)\n\nNo post-quantum cryptography downgrades or runtime compatibility regressions found across %d changed files (%.1f ms).\n", res.Policy, len(res.ChangedFiles), res.ElapsedMS)
 		return b.String()
 	}
 
 	if res.GateStatus == model.GateFail {
-		fmt.Fprintf(&b, "### Latis PQC Gate: FAIL — %d regression(s) (`%s`)\n\n", len(res.Regressions), res.Policy)
+		fmt.Fprintf(&b, "### Latis PQC gate: FAIL (%d regressions, `%s`)\n\n", len(res.Regressions), res.Policy)
 		b.WriteString("| Rule | Location | Finding | Remediation |\n")
 		b.WriteString("| :--- | :--- | :--- | :--- |\n")
 		for _, r := range res.Regressions {
@@ -26,7 +26,7 @@ func RenderPRMarkdown(res *model.DiffResult) string {
 		}
 		b.WriteString("\n")
 	} else {
-		fmt.Fprintf(&b, "### Latis PQC Gate: PASS with %d runtime compatibility warning(s) (`%s`)\n\n", len(res.CompatIssues), res.Policy)
+		fmt.Fprintf(&b, "### Latis PQC gate: PASS with %d runtime compatibility warnings (`%s`)\n\n", len(res.CompatIssues), res.Policy)
 	}
 
 	if len(res.CompatIssues) > 0 {

@@ -46,7 +46,7 @@ func CheckCrossFileCompat(postures []model.FilePosture) []model.Finding {
 				RuleID:      policy.RuleCompatMismatch,
 				File:        f,
 				Line:        1,
-				Message:     fmt.Sprintf("Cross-file runtime mismatch: PQC proxy config (%s) requires OpenSSL >= 3.5, but container manifest (%s) pins OpenSSL < 3.5 — nginx/proxy will fail to start or reload", f, pinned),
+				Message:     fmt.Sprintf("Cross-file runtime mismatch: PQC proxy config (%s) requires OpenSSL >= 3.5, but container manifest (%s) pins OpenSSL < 3.5, so nginx or proxy startup will fail", f, pinned),
 				Remediation: "Upgrade the paired Dockerfile/runtime to OpenSSL >= 3.5 in the same PR (or stack this config PR on the toolchain upgrade PR).",
 				Severity:    model.SeverityError,
 				Posture:     model.PostureQuantumVulnerable,
