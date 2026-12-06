@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/latis-sh/latis/internal/model"
-	"github.com/latis-sh/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/policy"
 )
 
 // CheckCrossFileCompat matches file-level PQC runtime requirements against pinned legacy runtimes.

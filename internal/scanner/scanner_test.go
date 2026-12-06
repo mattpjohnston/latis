@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/latis-sh/latis/internal/model"
-	"github.com/latis-sh/latis/internal/policy"
-	"github.com/latis-sh/latis/internal/scanner"
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/scanner"
 )
 
 func TestScanRepoPolyglotAndCrossFileCompat(t *testing.T) {

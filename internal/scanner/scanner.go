@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/latis-sh/latis/internal/model"
-	"github.com/latis-sh/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/policy"
 )
 
 var (
@@ -202,9 +202,11 @@ func ShouldScanPath(rel string) bool {
 	switch base {
 	case "go.mod", "package.json", "cargo.toml":
 		return true
+	case "package-lock.json", "tsconfig.json", "composer.lock":
+		return false
 	}
 	switch ext {
-	case ".pem", ".crt", ".cer", ".conf", ".go", ".py", ".js", ".ts", ".mjs", ".cjs", ".java", ".kt", ".rs", ".tf", ".yaml", ".yml":
+	case ".pem", ".crt", ".cer", ".conf", ".go", ".py", ".js", ".ts", ".mjs", ".cjs", ".java", ".kt", ".rs", ".tf", ".yaml", ".yml", ".json", ".tpl":
 		return true
 	}
 	return false

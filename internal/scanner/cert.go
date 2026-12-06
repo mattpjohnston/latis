@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/latis-sh/latis/internal/model"
-	"github.com/latis-sh/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/policy"
 )
 
 // NIST FIPS 204 (ML-DSA) and FIPS 205 (SLH-DSA) OIDs.
