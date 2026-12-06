@@ -1,6 +1,7 @@
 package scanner_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/mattpjohnston/latis/internal/model"
@@ -202,5 +203,41 @@ func MutateTLS(cfg *tls.Config) {
 	}
 	if gotAssign[policy.RuleTLSVersion] == 0 || gotAssign[policy.RuleTLSKEX] == 0 {
 		t.Fatalf("expected Go AST scanner to flag field assignments, got %v", gotAssign)
+	}
+}
+
+func TestCrossFileCatchesDockerGoBuilderMismatch(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "go/go.mod", "module example.com/app\n\ngo 1.24.2\n")
+	writeFile(t, dir, "deploy/Dockerfile", "FROM golang:1.22-alpine3.19 AS builder\nWORKDIR /src\n")
+	writeFile(t, dir, "go/server_pqc.go", `package server
+
+import "crypto/tls"
+
+func NewTLS() *tls.Config {
+	return &tls.Config{
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
+	}
+}
+`)
+
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := scanner.ScanRepo(t.Context(), dir, pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	found := false
+	for _, f := range res.ActiveFindings {
+		if f.RuleID == policy.RuleCompatMismatch && f.File == "go/server_pqc.go" && strings.Contains(f.Message, "deploy/Dockerfile") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected LATIS-COMPAT-001 on go/server_pqc.go referencing deploy/Dockerfile, got %+v", res.ActiveFindings)
 	}
 }

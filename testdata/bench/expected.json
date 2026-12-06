@@ -85,8 +85,6 @@
           "rule_id": "LATIS-COMPAT-001",
           "file": "go/server_pqc.go",
           "count": 1,
-          "xfail": true,
-          "xfail_reason": "internal/scanner/crossfile.go checks PinGoModPre124 but never reads PinDockerGoPre124 set for deploy/Dockerfile.legacy:2, so latis misses the Go 1.22 builder mismatch on changed file go/server_pqc.go once go/go.mod:3 moves to 1.24.2.",
           "reason": "go/server_pqc.go:15 references tls.X25519MLKEM768 (Go >= 1.24) and is edited in this PR at lines 5 and 11, while deploy/Dockerfile.legacy:2 still pins FROM golang:1.22-alpine3.19 AS builder."
         }
       ]

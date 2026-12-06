@@ -26,17 +26,17 @@ func TestLoadCommittedExpectedJSON(t *testing.T) {
 	if pr4.PR != 4 || pr4.GateStatus != "PASS" || pr4.ExitCode != 1 {
 		t.Fatalf("unexpected PR #4 verdict: %+v", pr4)
 	}
-	foundXFail := false
+	foundCompat := false
 	for _, f := range pr4.Findings {
-		if f.File == "go/server_pqc.go" && f.RuleID == "LATIS-COMPAT-001" && f.XFail {
-			foundXFail = true
-			if strings.TrimSpace(f.XFailReason) == "" {
-				t.Fatalf("PR #4 xfail finding must include xfail_reason")
-			}
+		if f.XFail {
+			t.Fatalf("unexpected remaining xfail in committed expected.json: %+v", f)
+		}
+		if f.File == "go/server_pqc.go" && f.RuleID == "LATIS-COMPAT-001" {
+			foundCompat = true
 		}
 	}
-	if !foundXFail {
-		t.Fatalf("expected PR #4 to carry an xfail finding for go/server_pqc.go LATIS-COMPAT-001")
+	if !foundCompat {
+		t.Fatalf("expected PR #4 to require go/server_pqc.go LATIS-COMPAT-001")
 	}
 }
 

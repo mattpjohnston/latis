@@ -15,7 +15,7 @@ func CheckCrossFileCompat(postures []model.FilePosture) []model.Finding {
 		needMLDSA     []string
 		needGo124     []string
 		oldOpenSSL    []string
-		oldGoMod      []string
+		oldGoRuntime  []string
 	)
 
 	for _, p := range postures {
@@ -31,8 +31,8 @@ func CheckCrossFileCompat(postures []model.FilePosture) []model.Finding {
 		if p.Pins.Has(model.PinOpenSSLPre35) {
 			oldOpenSSL = append(oldOpenSSL, p.File)
 		}
-		if p.Pins.Has(model.PinGoModPre124) {
-			oldGoMod = append(oldGoMod, p.File)
+		if p.Pins.Has(model.PinGoModPre124) || p.Pins.Has(model.PinDockerGoPre124) {
+			oldGoRuntime = append(oldGoRuntime, p.File)
 		}
 	}
 
@@ -66,16 +66,16 @@ func CheckCrossFileCompat(postures []model.FilePosture) []model.Finding {
 		}
 	}
 
-	if len(oldGoMod) > 0 {
-		pinned := strings.Join(oldGoMod, ", ")
+	if len(oldGoRuntime) > 0 {
+		pinned := strings.Join(oldGoRuntime, ", ")
 		for _, f := range needGo124 {
 			issues = append(issues, model.Finding{
-				Fingerprint: policy.Fingerprint(policy.RuleCompatMismatch, f, "go-pqc-vs-old-gomod"),
+				Fingerprint: policy.Fingerprint(policy.RuleCompatMismatch, f, "go-pqc-vs-old-go"),
 				RuleID:      policy.RuleCompatMismatch,
 				File:        f,
 				Line:        1,
 				Message:     fmt.Sprintf("Cross-file build mismatch: Go PQC TLS config (%s) references Go 1.24+ symbols, but %s pins Go < 1.24 (will fail to compile)", f, pinned),
-				Remediation: "Upgrade `go.mod` to `go 1.24+` before or alongside enabling `tls.X25519MLKEM768`.",
+				Remediation: "Upgrade `go.mod` and Go builder images to Go >= 1.24 before or alongside enabling `tls.X25519MLKEM768`.",
 				Severity:    model.SeverityError,
 				Posture:     model.PostureQuantumVulnerable,
 			})
