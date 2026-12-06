@@ -53,6 +53,16 @@ Run the repository verification script before opening a pull request.
 
 The script checks `gofmt`, `go vet`, `golangci-lint` (configured in `.golangci.yml`), `go test -race -count=1 ./...`, and `latis verify --loopback`.
 
+### Gate 3
+
+Run the four-PR regression benchmark against `mattpjohnston/acme-edge-pqc-bench`.
+
+```bash
+./scripts/bench
+```
+
+Set `LATIS_BENCH_DIR` to point at an existing local clone instead of cloning a fresh copy. Pinned commits, expected verdicts, and known gaps live in `testdata/bench/expected.json` and `testdata/bench/README.md`.
+
 ## License
 
 Apache-2.0.
