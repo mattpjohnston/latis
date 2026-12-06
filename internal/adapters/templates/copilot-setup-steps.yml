@@ -10,7 +10,7 @@ jobs:
   copilot-setup-steps:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install pinned Latis release binary with SHA-256 verification
         env:
           GH_TOKEN: ${{ secrets.LATIS_DOWNLOAD_TOKEN || github.token }}

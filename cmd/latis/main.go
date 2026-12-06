@@ -141,9 +141,7 @@ func runScan(ctx context.Context, args []string) (int, error) {
 	}
 
 	if *jsonOut {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		_ = enc.Encode(res)
+		writeJSON(res)
 	} else {
 		fmt.Printf("latis scan (%s): %d files, %d certs, %d active findings, %d CBOM assets (%.1f ms)\n",
 			res.Policy, res.FilesScanned, res.CertsInspected, len(res.ActiveFindings), len(res.Assets), res.ElapsedMS)
@@ -206,9 +204,7 @@ func runDiff(ctx context.Context, args []string) (int, error) {
 		}
 	}
 
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-	_ = enc.Encode(res)
+	writeJSON(res)
 
 	if res.GateStatus == model.GateFail || (*failOnCompat && len(res.CompatIssues) > 0) {
 		return 1, nil
@@ -272,9 +268,7 @@ func runVerify(ctx context.Context, args []string) (int, error) {
 	}
 
 	rep.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-	_ = enc.Encode(rep)
+	writeJSON(rep)
 	if failed {
 		return 1, nil
 	}
@@ -372,9 +366,7 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 	}
 
 	if *jsonOut {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		_ = enc.Encode(rep)
+		writeJSON(rep)
 	} else {
 		fmt.Printf("latis probe (%s): %d targets (%d reachable, %d unreachable), %d findings, %d CBOM assets (%.1f ms)\n",
 			rep.Scan.Policy, rep.TargetsProbed, rep.Reachable, rep.Unreachable, len(rep.Scan.ActiveFindings), len(rep.Scan.Assets), rep.Scan.ElapsedMS)
@@ -438,9 +430,7 @@ func runPlan(ctx context.Context, args []string) (int, error) {
 	}
 
 	if *jsonOut {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		_ = enc.Encode(remPlan)
+		writeJSON(remPlan)
 	} else {
 		fmt.Print(plan.RenderMarkdown(remPlan))
 	}
@@ -484,7 +474,11 @@ func runInit(args []string) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	fmt.Printf("latis init (%s): wrote %d file(s)\n", *target, len(written))
+	noun := "files"
+	if len(written) == 1 {
+		noun = "file"
+	}
+	fmt.Printf("latis init (%s): wrote %d %s\n", *target, len(written), noun)
 	for _, w := range written {
 		fmt.Printf("  - %s\n", w)
 	}
@@ -580,10 +574,14 @@ func runRollup(args []string) (int, error) {
 		}
 	}
 
+	writeJSON(sum)
+	return 0, nil
+}
+
+func writeJSON(v any) {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
-	_ = enc.Encode(sum)
-	return 0, nil
+	_ = enc.Encode(v)
 }
 
 func extractPositional(args []string) (string, []string) {

@@ -61,23 +61,20 @@ func scanSSHConfig(relPath string, lines []string, pol policy.Policy, fp *model.
 					Posture:          model.PosturePQCReady,
 					NISTQuantumLevel: 3,
 				})
-				if hasSntrup {
-					fp.SSH.HasSntrupFallback = true
-					if !pol.AllowSntrupFallback {
-						fp.Findings = append(fp.Findings, model.Finding{
-							Fingerprint: policy.Fingerprint(policy.RuleSSHKEX, relPath, "ssh-sntrup:"+val),
-							RuleID:      policy.RuleSSHKEX,
-							File:        relPath,
-							Line:        lineNo,
-							Message:     fmt.Sprintf("OpenSSH KexAlgorithms includes non-NIST fallback sntrup761x25519-sha512 under strict policy: %s", val),
-							Remediation: "Remove `sntrup761x25519-sha512` once all peers run OpenSSH >= 9.9 (`mlkem768x25519-sha256`).",
-							Severity:    model.SeverityWarning,
-							Posture:     model.PostureStopgap,
-							Exempted:    exempt,
-							ExemptNote:  exemptNote,
-							IsTest:      isTest,
-						})
-					}
+				if hasSntrup && !pol.AllowSntrupFallback {
+					fp.Findings = append(fp.Findings, model.Finding{
+						Fingerprint: policy.Fingerprint(policy.RuleSSHKEX, relPath, "ssh-sntrup:"+val),
+						RuleID:      policy.RuleSSHKEX,
+						File:        relPath,
+						Line:        lineNo,
+						Message:     fmt.Sprintf("OpenSSH KexAlgorithms includes non-NIST fallback sntrup761x25519-sha512 under strict policy: %s", val),
+						Remediation: "Remove `sntrup761x25519-sha512` once all peers run OpenSSH >= 9.9 (`mlkem768x25519-sha256`).",
+						Severity:    model.SeverityWarning,
+						Posture:     model.PostureStopgap,
+						Exempted:    exempt,
+						ExemptNote:  exemptNote,
+						IsTest:      isTest,
+					})
 				}
 			} else {
 				fp.SSH.HasClassicalOnlyKEX = true

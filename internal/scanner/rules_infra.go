@@ -102,7 +102,6 @@ func scanRuntimeManifest(relPath string, lines []string, pol policy.Policy, fp *
 			if m := reDockerNode.FindStringSubmatch(line); m != nil {
 				maj, _ := strconv.Atoi(m[1])
 				if maj < pol.MinNodeMajor {
-					fp.Pins |= model.PinNodePre247
 					fp.Findings = append(fp.Findings, model.Finding{
 						Fingerprint: policy.Fingerprint(policy.RuleDepFloor, relPath, fmt.Sprintf("docker-node-%d", maj)),
 						RuleID:      policy.RuleDepFloor, File: relPath, Line: lineNo,
@@ -122,7 +121,6 @@ func scanRuntimeManifest(relPath string, lines []string, pol policy.Policy, fp *
 				maj, _ := strconv.Atoi(m[1])
 				minVer, _ := strconv.Atoi(m[2])
 				if maj < pol.MinNodeMajor {
-					fp.Pins |= model.PinNodePre247
 					fp.Findings = append(fp.Findings, model.Finding{
 						Fingerprint: policy.Fingerprint(policy.RuleDepFloor, relPath, fmt.Sprintf("node-engine-%d.%d", maj, minVer)),
 						RuleID:      policy.RuleDepFloor, File: relPath, Line: lineNo,
@@ -131,7 +129,6 @@ func scanRuntimeManifest(relPath string, lines []string, pol policy.Policy, fp *
 						Severity:    model.SeverityWarning, Posture: model.PostureQuantumVulnerable, IsTest: isTest,
 					})
 				} else if maj == pol.MinNodeMajor && minVer < pol.MinNodeMLDSAMinor {
-					fp.Pins |= model.PinNodePre247
 					fp.Findings = append(fp.Findings, model.Finding{
 						Fingerprint: policy.Fingerprint(policy.RuleDepFloor, relPath, "node-engine-24-pre-7"),
 						RuleID:      policy.RuleDepFloor, File: relPath, Line: lineNo,

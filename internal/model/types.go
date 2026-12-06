@@ -34,7 +34,6 @@ const (
 	PostureStopgap           Posture = "stopgap"
 	PostureQuantumSafe       Posture = "quantum-safe"
 	PostureQuantumVulnerable Posture = "quantum-vulnerable"
-	PostureMitigateExternal  Posture = "mitigate-external"
 )
 
 // Severity maps directly to SARIF 2.1.0 levels.
@@ -115,7 +114,6 @@ const (
 	PinOpenSSLPre35   RuntimePin = 1 << iota // Dockerfile or base image ships OpenSSL < 3.5
 	PinGoModPre124                           // go.mod targets Go < 1.24
 	PinDockerGoPre124                        // Dockerfile targets golang < 1.24
-	PinNodePre247                            // Manifest or Dockerfile targets Node < 24.7
 )
 
 // Has reports whether p contains flag.
@@ -133,7 +131,6 @@ type TLSState struct {
 type SSHState struct {
 	HasMLKEMKEX         bool
 	HasClassicalOnlyKEX bool
-	HasSntrupFallback   bool
 }
 
 // FilePosture captures parsed cryptographic posture for one file to support
