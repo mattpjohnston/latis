@@ -119,9 +119,6 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	if err != nil {
 		return nil, fmt.Errorf("determine current git ref: %w", err)
 	}
-	defer func() {
-		_ = gitCheckoutRef(context.Background(), opts.RepoRoot, origRef)
-	}()
 
 	var runner AgentRunner
 	if hasExecutableRepoSteps(steps) {
@@ -135,7 +132,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	}
 
 	if opts.InstallGate {
-		if err := runInstallGate(ctx, opts, report, origRef); err != nil {
+		if err := runInstallGate(ctx, opts, report); err != nil {
 			return nil, err
 		}
 	}
@@ -251,6 +248,17 @@ func executeStep(
 		Attempts:   []AttemptTrace{},
 	}
 
+	if origRef == step.Branch {
+		errMsg := fmt.Sprintf("cannot run step %s while primary worktree is checked out on %s; checkout %s first", step.ID, step.Branch, opts.BaseBranch)
+		sRep.Status = StatusFailed
+		sRep.Attempts = append(sRep.Attempts, AttemptTrace{
+			Attempt:        1,
+			Checks:         []CheckResult{{Name: "git-branch-integrity", Passed: false, Error: errMsg}},
+			FailureSummary: errMsg,
+		})
+		return sRep
+	}
+
 	var priorBranchSHA string
 	if gitRefExists(ctx, opts.RepoRoot, step.Branch) {
 		priorBranchSHA, _ = gitRevParse(ctx, opts.RepoRoot, step.Branch)
@@ -266,12 +274,29 @@ func executeStep(
 		})
 		return sRep
 	}
+	origRefSHA, _ := gitRevParse(ctx, opts.RepoRoot, origRef)
 
-	if err := gitCheckoutNewBranch(ctx, opts.RepoRoot, step.Branch, step.BaseBranch); err != nil {
+	wtParent, err := os.MkdirTemp("", "latis-wt-*")
+	if err != nil {
 		sRep.Status = StatusFailed
 		sRep.Attempts = append(sRep.Attempts, AttemptTrace{
 			Attempt:        1,
-			Checks:         []CheckResult{{Name: "git-branch", Passed: false, Error: err.Error()}},
+			Checks:         []CheckResult{{Name: "git-worktree", Passed: false, Error: err.Error()}},
+			FailureSummary: err.Error(),
+		})
+		return sRep
+	}
+	wtDir := filepath.Join(wtParent, "checkout")
+	defer func() {
+		gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
+		_ = os.RemoveAll(wtParent)
+	}()
+
+	if err := gitAddWorktree(ctx, opts.RepoRoot, wtDir, step.Branch, step.BaseBranch); err != nil {
+		sRep.Status = StatusFailed
+		sRep.Attempts = append(sRep.Attempts, AttemptTrace{
+			Attempt:        1,
+			Checks:         []CheckResult{{Name: "git-worktree", Passed: false, Error: err.Error()}},
 			FailureSummary: err.Error(),
 		})
 		return sRep
@@ -279,14 +304,26 @@ func executeStep(
 
 	// Refresh factual-tier scan on the actual base branch so stacked steps see Wave 1 upgrades.
 	stepScan := initialScan
-	if refreshed, scanErr := scanner.ScanRepo(ctx, opts.RepoRoot, opts.Policy); scanErr == nil {
+	if refreshed, scanErr := scanner.ScanRepo(ctx, wtDir, opts.Policy); scanErr == nil {
 		stepScan = refreshed
+	}
+
+	cleanupFailedStep := func() {
+		gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
+		// Restore base branch and original ref if a rogue runner mutated refs directly.
+		_ = gitForceBranch(context.Background(), opts.RepoRoot, step.BaseBranch, baseSHA)
+		if origRef != step.Branch && origRef != step.BaseBranch && origRefSHA != "" && gitRefExists(context.Background(), opts.RepoRoot, "refs/heads/"+origRef) {
+			_ = gitForceBranch(context.Background(), opts.RepoRoot, origRef, origRefSHA)
+		}
+		gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, step.Branch, priorBranchSHA)
 	}
 
 	var prevFP string
 	var priorTrace *AttemptTrace
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		preAttemptSHA, _ := gitRevParse(ctx, wtDir, "HEAD")
+
 		brief := BuildStepBrief(BriefInput{
 			Step:        step,
 			Scan:        stepScan,
@@ -298,7 +335,7 @@ func executeStep(
 		})
 
 		resp, agentErr := runner.Run(ctx, AgentRequest{
-			RepoRoot: opts.RepoRoot,
+			RepoRoot: wtDir,
 			Step:     step,
 			Attempt:  attempt,
 			Prompt:   brief,
@@ -313,29 +350,83 @@ func executeStep(
 			trace.AgentError = agentErr.Error()
 		}
 
-		// Commit any working-tree edits so deterministic diffgate and scanner checks inspect HEAD.
-		if _, commitErr := gitCommitWorkingTree(ctx, opts.RepoRoot, fmt.Sprintf("latis(migrate): %s attempt %d", step.ID, attempt)); commitErr != nil {
+		// Verify strict branch binding BEFORE committing or squashing anything.
+		if branchViolation := checkBranchBinding(ctx, opts.RepoRoot, wtDir, step.Branch, step.BaseBranch, baseSHA, origRef, origRefSHA); branchViolation != "" {
+			// Restore any mutated base/orig ref and reset the worktree back onto step.Branch.
+			_ = gitForceBranch(ctx, opts.RepoRoot, step.BaseBranch, baseSHA)
+			if origRef != step.Branch && origRef != step.BaseBranch && origRefSHA != "" && gitRefExists(ctx, opts.RepoRoot, "refs/heads/"+origRef) {
+				_ = gitForceBranch(ctx, opts.RepoRoot, origRef, origRefSHA)
+			}
+			gitResetWorktreeToBranch(ctx, wtDir, step.Branch, preAttemptSHA)
+
+			trace.Checks = []CheckResult{{
+				Name:   "git-branch-integrity",
+				Passed: false,
+				Error:  branchViolation,
+			}}
+			fp := ComputeFailureFingerprint(wtDir, trace.Checks, agentErr)
+			trace.FailureFingerprint = fp
+			trace.FailureSummary = SummarizeFailure(trace.Checks, agentErr)
+			sRep.Attempts = append(sRep.Attempts, trace)
+			last := sRep.Attempts[len(sRep.Attempts)-1]
+			priorTrace = &last
+
+			if prevFP != "" && fp == prevFP {
+				sRep.Status = StatusPlateau
+				sRep.Plateaued = true
+				sRep.PlateauReason = fmt.Sprintf("repeated identical failure fingerprint %s across attempts %d and %d", fp, attempt-1, attempt)
+				cleanupFailedStep()
+				return sRep
+			}
+			prevFP = fp
+			if attempt == maxAttempts {
+				sRep.Status = StatusPlateau
+				sRep.Plateaued = true
+				sRep.PlateauReason = fmt.Sprintf("exhausted max retries (%d) after %d attempt(s); last failure fingerprint %s", opts.MaxRetries, attempt, fp)
+				cleanupFailedStep()
+				return sRep
+			}
+			continue
+		}
+
+		// Commit working-tree edits on step.Branch so deterministic diffgate and scanner checks inspect HEAD.
+		if _, commitErr := gitCommitWorkingTree(ctx, wtDir, fmt.Sprintf("latis(migrate): %s attempt %d", step.ID, attempt)); commitErr != nil {
 			trace.Checks = []CheckResult{{
 				Name:   "git-commit",
 				Passed: false,
 				Error:  commitErr.Error(),
 			}}
-			trace.FailureFingerprint = ComputeFailureFingerprint(opts.RepoRoot, trace.Checks, agentErr)
+			trace.FailureFingerprint = ComputeFailureFingerprint(wtDir, trace.Checks, agentErr)
 			trace.FailureSummary = SummarizeFailure(trace.Checks, agentErr)
 			sRep.Attempts = append(sRep.Attempts, trace)
 			sRep.Status = StatusFailed
-			gitDiscardAndCleanupBranch(ctx, opts.RepoRoot, origRef, step.Branch, priorBranchSHA)
+			cleanupFailedStep()
 			return sRep
 		}
 
-		checks, changed, allPassed := VerifyStep(ctx, opts.RepoRoot, step, opts.Policy)
+		checks, changed, allPassed := VerifyStep(ctx, wtDir, step, opts.Policy)
 		trace.ChangedFiles = changed
 		trace.Checks = checks
 		trace.Passed = agentErr == nil && allPassed
 
 		if trace.Passed {
+			if branchViolation := checkBranchBinding(ctx, opts.RepoRoot, wtDir, step.Branch, step.BaseBranch, baseSHA, origRef, origRefSHA); branchViolation != "" {
+				trace.Passed = false
+				trace.Checks = append(trace.Checks, CheckResult{
+					Name:   "git-branch-integrity",
+					Passed: false,
+					Error:  branchViolation,
+				})
+				trace.FailureFingerprint = ComputeFailureFingerprint(wtDir, trace.Checks, nil)
+				trace.FailureSummary = SummarizeFailure(trace.Checks, nil)
+				sRep.Attempts = append(sRep.Attempts, trace)
+				sRep.Status = StatusFailed
+				cleanupFailedStep()
+				return sRep
+			}
+
 			commitMsg := fmt.Sprintf("pqc(%s): %s", step.ID, step.Title)
-			sha, squashErr := gitSquashOntoBase(ctx, opts.RepoRoot, baseSHA, commitMsg)
+			sha, squashErr := gitSquashOntoBase(ctx, wtDir, baseSHA, commitMsg)
 			if squashErr != nil {
 				trace.Passed = false
 				trace.Checks = append(trace.Checks, CheckResult{
@@ -343,11 +434,28 @@ func executeStep(
 					Passed: false,
 					Error:  squashErr.Error(),
 				})
-				trace.FailureFingerprint = ComputeFailureFingerprint(opts.RepoRoot, trace.Checks, nil)
+				trace.FailureFingerprint = ComputeFailureFingerprint(wtDir, trace.Checks, nil)
 				trace.FailureSummary = SummarizeFailure(trace.Checks, nil)
 				sRep.Attempts = append(sRep.Attempts, trace)
 				sRep.Status = StatusFailed
-				gitDiscardAndCleanupBranch(ctx, opts.RepoRoot, origRef, step.Branch, priorBranchSHA)
+				cleanupFailedStep()
+				return sRep
+			}
+
+			stepBranchSHA, revErr := gitRevParse(ctx, opts.RepoRoot, "refs/heads/"+step.Branch)
+			if revErr != nil || stepBranchSHA != sha || stepBranchSHA == baseSHA {
+				errMsg := fmt.Sprintf("verified commit %s is not anchored on %s (branch=%s, base=%s)", sha, step.Branch, stepBranchSHA, baseSHA)
+				trace.Passed = false
+				trace.Checks = append(trace.Checks, CheckResult{
+					Name:   "git-branch-integrity",
+					Passed: false,
+					Error:  errMsg,
+				})
+				trace.FailureFingerprint = ComputeFailureFingerprint(wtDir, trace.Checks, nil)
+				trace.FailureSummary = SummarizeFailure(trace.Checks, nil)
+				sRep.Attempts = append(sRep.Attempts, trace)
+				sRep.Status = StatusFailed
+				cleanupFailedStep()
 				return sRep
 			}
 
@@ -358,7 +466,7 @@ func executeStep(
 			return sRep
 		}
 
-		fp := ComputeFailureFingerprint(opts.RepoRoot, checks, agentErr)
+		fp := ComputeFailureFingerprint(wtDir, checks, agentErr)
 		trace.FailureFingerprint = fp
 		trace.FailureSummary = SummarizeFailure(checks, agentErr)
 		sRep.Attempts = append(sRep.Attempts, trace)
@@ -369,7 +477,7 @@ func executeStep(
 			sRep.Status = StatusPlateau
 			sRep.Plateaued = true
 			sRep.PlateauReason = fmt.Sprintf("repeated identical failure fingerprint %s across attempts %d and %d", fp, attempt-1, attempt)
-			gitDiscardAndCleanupBranch(ctx, opts.RepoRoot, origRef, step.Branch, priorBranchSHA)
+			cleanupFailedStep()
 			return sRep
 		}
 		prevFP = fp
@@ -378,35 +486,72 @@ func executeStep(
 			sRep.Status = StatusPlateau
 			sRep.Plateaued = true
 			sRep.PlateauReason = fmt.Sprintf("exhausted max retries (%d) after %d attempt(s); last failure fingerprint %s", opts.MaxRetries, attempt, fp)
-			gitDiscardAndCleanupBranch(ctx, opts.RepoRoot, origRef, step.Branch, priorBranchSHA)
+			cleanupFailedStep()
 			return sRep
 		}
 	}
 
 	sRep.Status = StatusFailed
-	gitDiscardAndCleanupBranch(ctx, opts.RepoRoot, origRef, step.Branch, priorBranchSHA)
+	cleanupFailedStep()
 	return sRep
 }
 
-func runInstallGate(ctx context.Context, opts Options, report *Report, origRef string) error {
+func checkBranchBinding(ctx context.Context, repoRoot, wtDir, wantBranch, baseBranch, baseSHA, origRef, origRefSHA string) string {
+	curBranch, isSymbolic := gitCurrentBranch(ctx, wtDir)
+	if !isSymbolic {
+		return fmt.Sprintf("agent detached HEAD instead of staying on step branch %s", wantBranch)
+	}
+	if curBranch != wantBranch {
+		return fmt.Sprintf("agent switched HEAD from step branch %s to %s", wantBranch, curBranch)
+	}
+	curBaseSHA, err := gitRevParse(ctx, repoRoot, baseBranch)
+	if err != nil || curBaseSHA != baseSHA {
+		return fmt.Sprintf("agent mutated base branch %s (was %s, now %s)", baseBranch, baseSHA, curBaseSHA)
+	}
+	if origRef != wantBranch && origRef != baseBranch && origRefSHA != "" && gitRefExists(ctx, repoRoot, "refs/heads/"+origRef) {
+		curOrigSHA, origErr := gitRevParse(ctx, repoRoot, "refs/heads/"+origRef)
+		if origErr != nil || curOrigSHA != origRefSHA {
+			return fmt.Sprintf("agent mutated original branch %s (was %s, now %s)", origRef, origRefSHA, curOrigSHA)
+		}
+	}
+	if !gitIsAncestor(ctx, wtDir, baseSHA, "HEAD") {
+		return fmt.Sprintf("step branch %s history no longer descends from base commit %s", wantBranch, baseSHA)
+	}
+	return ""
+}
+
+func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 	const gateBranch = "pqc/install-gate"
 	var priorSHA string
 	if gitRefExists(ctx, opts.RepoRoot, gateBranch) {
 		priorSHA, _ = gitRevParse(ctx, opts.RepoRoot, gateBranch)
 	}
-	if err := gitCheckoutNewBranch(ctx, opts.RepoRoot, gateBranch, opts.BaseBranch); err != nil {
-		return fmt.Errorf("checkout %s: %w", gateBranch, err)
+
+	wtParent, err := os.MkdirTemp("", "latis-gate-wt-*")
+	if err != nil {
+		return fmt.Errorf("create gate worktree temp dir: %w", err)
+	}
+	wtDir := filepath.Join(wtParent, "checkout")
+	defer func() {
+		gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
+		_ = os.RemoveAll(wtParent)
+	}()
+
+	if addErr := gitAddWorktree(ctx, opts.RepoRoot, wtDir, gateBranch, opts.BaseBranch); addErr != nil {
+		return fmt.Errorf("create worktree for %s: %w", gateBranch, addErr)
 	}
 
-	written, err := adapters.Init(opts.RepoRoot, "github-actions")
+	written, err := adapters.Init(wtDir, "github-actions")
 	if err != nil {
-		gitDiscardAndCleanupBranch(ctx, opts.RepoRoot, origRef, gateBranch, priorSHA)
+		gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
+		gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, gateBranch, priorSHA)
 		return fmt.Errorf("install gate via latis init: %w", err)
 	}
 
-	committed, err := gitCommitWorkingTree(ctx, opts.RepoRoot, "ci: install Latis PQC downgrade gate")
+	committed, err := gitCommitWorkingTree(ctx, wtDir, "ci: install Latis PQC downgrade gate")
 	if err != nil {
-		gitDiscardAndCleanupBranch(ctx, opts.RepoRoot, origRef, gateBranch, priorSHA)
+		gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
+		gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, gateBranch, priorSHA)
 		return fmt.Errorf("commit installed gate: %w", err)
 	}
 
@@ -414,9 +559,10 @@ func runInstallGate(ctx context.Context, opts Options, report *Report, origRef s
 	report.InstallGateFiles = written
 
 	if committed && opts.OpenPRs {
-		diffChk := checkDiffGate(ctx, opts.RepoRoot, opts.BaseBranch, opts.Policy)
+		diffChk := checkDiffGate(ctx, wtDir, opts.BaseBranch, opts.Policy)
 		if !diffChk.Passed {
-			gitDiscardAndCleanupBranch(ctx, opts.RepoRoot, origRef, gateBranch, priorSHA)
+			gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
+			gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, gateBranch, priorSHA)
 			return fmt.Errorf("installed gate failed diff check: %s", diffChk.Error)
 		}
 		prURL, prErr := openGatePullRequest(ctx, opts.RepoRoot, opts.BaseBranch, gateBranch, written)
@@ -426,7 +572,7 @@ func runInstallGate(ctx context.Context, opts Options, report *Report, origRef s
 		report.InstallGatePRURL = prURL
 	}
 
-	return gitCheckoutRef(ctx, opts.RepoRoot, origRef)
+	return nil
 }
 
 func loadOrBuildPlan(ctx context.Context, opts Options) (*plan.Plan, *model.ScanResult, error) {

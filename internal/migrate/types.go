@@ -72,12 +72,13 @@ type Options struct {
 
 // CheckResult records one deterministic verification gate result for an attempt.
 type CheckResult struct {
-	Name     string          `json:"name"`
-	Command  string          `json:"command,omitempty"`
-	Passed   bool            `json:"passed"`
-	Findings []model.Finding `json:"findings,omitempty"`
-	Output   string          `json:"output,omitempty"`
-	Error    string          `json:"error,omitempty"`
+	Name      string          `json:"name"`
+	Command   string          `json:"command,omitempty"`
+	Passed    bool            `json:"passed"`
+	Findings  []model.Finding `json:"findings,omitempty"`
+	Output    string          `json:"output,omitempty"`
+	Error     string          `json:"error,omitempty"`
+	rawOutput string
 }
 
 // AttemptTrace preserves the full factual evidence trace of a single remediation attempt.

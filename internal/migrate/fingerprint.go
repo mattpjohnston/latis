@@ -19,12 +19,17 @@ var (
 	reLoopbackPort  = regexp.MustCompile(`(?:127\.0\.0\.1|\[::1\]|localhost):\d+`)
 	reHexAddress    = regexp.MustCompile(`0x[0-9a-fA-F]{6,}`)
 	rePID           = regexp.MustCompile(`\bpid[=:\s]+\d+\b`)
+	reGoroutineID   = regexp.MustCompile(`\bgoroutine\s+\d+\b`)
+	reCoveragePct   = regexp.MustCompile(`\bcoverage:\s*\d+(?:\.\d+)?%`)
+	reFDNumber      = regexp.MustCompile(`\bfd[=:\s]+\d+\b`)
+	reMemorySize    = regexp.MustCompile(`(?i)\b\d+(?:\.\d+)?\s*(?:[kmgt]i?b|bytes?)\b`)
 	reMultiSpace    = regexp.MustCompile(`[ \t]+`)
 	reElapsedNumber = regexp.MustCompile(`(?i)elapsed[_a-z]*[=:\s]+\d+(?:\.\d+)?`)
 )
 
-// NormalizeFailureText strips volatile paths, timestamps, durations, ports, and pointer addresses
-// so logically identical failures across consecutive retries produce the same fingerprint.
+// NormalizeFailureText strips volatile paths, timestamps, durations, ports, pointer addresses,
+// goroutine IDs, coverage percentages, file descriptors, and byte sizes so logically identical
+// failures across consecutive retries produce the same fingerprint.
 func NormalizeFailureText(raw, repoRoot string) string {
 	s := strings.ReplaceAll(raw, "\r\n", "\n")
 	if repoRoot != "" {
@@ -39,6 +44,10 @@ func NormalizeFailureText(raw, repoRoot string) string {
 	s = reLoopbackPort.ReplaceAllString(s, "127.0.0.1:<PORT>")
 	s = reHexAddress.ReplaceAllString(s, "<ADDR>")
 	s = rePID.ReplaceAllString(s, "pid=<PID>")
+	s = reGoroutineID.ReplaceAllString(s, "goroutine <ID>")
+	s = reCoveragePct.ReplaceAllString(s, "coverage: <PCT>%")
+	s = reFDNumber.ReplaceAllString(s, "fd=<FD>")
+	s = reMemorySize.ReplaceAllString(s, "<BYTES>")
 	s = reElapsedNumber.ReplaceAllString(s, "elapsed=<DUR>")
 	s = reDuration.ReplaceAllString(s, "<DUR>")
 
@@ -54,6 +63,7 @@ func NormalizeFailureText(raw, repoRoot string) string {
 }
 
 // ComputeFailureFingerprint hashes normalized failure evidence across checks and runner errors.
+// When a check carries untruncated rawOutput, that full output is hashed to prevent prefix collisions.
 func ComputeFailureFingerprint(repoRoot string, checks []CheckResult, agentErr error) string {
 	parts := []string{}
 	if agentErr != nil {
@@ -90,8 +100,12 @@ func ComputeFailureFingerprint(repoRoot string, checks []CheckResult, agentErr e
 		if c.Error != "" {
 			parts = append(parts, "err:"+NormalizeFailureText(c.Error, repoRoot))
 		}
-		if c.Output != "" {
-			parts = append(parts, "out:"+NormalizeFailureText(c.Output, repoRoot))
+		outText := c.rawOutput
+		if outText == "" {
+			outText = c.Output
+		}
+		if outText != "" {
+			parts = append(parts, "out:"+NormalizeFailureText(outText, repoRoot))
 		}
 	}
 

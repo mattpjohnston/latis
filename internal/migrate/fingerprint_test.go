@@ -15,7 +15,7 @@ func TestFailureFingerprintNormalizesVolatileNoise(t *testing.T) {
 			Command: "go test ./...",
 			Passed:  false,
 			Error:   "exit status 1",
-			Output:  "2026-12-06T19:01:23Z FAIL /tmp/latis-test-111/repo/go (0.042s) 127.0.0.1:41234 pid=1001 0xdeadbeef /tmp/go-build12345/b001/test.bin",
+			Output:  "2026-12-06T19:01:23Z FAIL /tmp/latis-test-111/repo/go (0.042s) 127.0.0.1:41234 pid=1001 fd=7 goroutine 18 coverage: 10.0% 512 bytes 4.2 KiB 0xdeadbeef /tmp/go-build12345/b001/test.bin",
 		},
 		{
 			Name:   "latis-diff",
@@ -37,7 +37,7 @@ func TestFailureFingerprintNormalizesVolatileNoise(t *testing.T) {
 			Command: "go test ./...",
 			Passed:  false,
 			Error:   "exit status 1",
-			Output:  "2026-12-06T19:55:09Z FAIL /tmp/latis-test-999/repo/go (1.987s) 127.0.0.1:59001 pid=8842 0x1234abcd /tmp/go-build98765/b001/test.bin",
+			Output:  "2026-12-06T19:55:09Z FAIL /tmp/latis-test-999/repo/go (1.987s) 127.0.0.1:59001 pid=8842 fd=42 goroutine 99 coverage: 20.0% 1024 bytes 9.8 KiB 0x1234abcd /tmp/go-build98765/b001/test.bin",
 		},
 		{
 			Name:   "latis-diff",

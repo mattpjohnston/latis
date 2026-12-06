@@ -69,9 +69,14 @@ type BriefInput struct {
 
 // BuildStepBrief renders the factual-tier step brief with observed facts first,
 // followed by deterministic gate expectations, prior failure trace (on retries),
-// embedded remediation skill, and layered custom prompt overrides.
+// embedded remediation skill, and layered custom prompt overrides with contiguous section numbers.
 func BuildStepBrief(in BriefInput) string {
 	var b strings.Builder
+	sec := 1
+	writeSection := func(title string) {
+		fmt.Fprintf(&b, "\n## %d. %s\n\n", sec, title)
+		sec++
+	}
 
 	b.WriteString("# Latis Factual-Tier Remediation Brief\n\n")
 	fmt.Fprintf(&b, "- Step ID: `%s`\n", in.Step.ID)
@@ -91,7 +96,7 @@ func BuildStepBrief(in BriefInput) string {
 		fmt.Fprintf(&b, "- Attempt: %d of %d\n", in.Attempt, in.MaxAttempts)
 	}
 
-	b.WriteString("\n## 1. Hard observed findings\n\n")
+	writeSection("Hard observed findings")
 	if len(in.Step.Findings) == 0 {
 		b.WriteString("No pre-populated findings attached to this custom step; resolve all active Latis findings on the target files.\n")
 	} else {
@@ -108,7 +113,7 @@ func BuildStepBrief(in BriefInput) string {
 		}
 	}
 
-	b.WriteString("\n## 2. Cross-file runtime constraints and control cases\n\n")
+	writeSection("Cross-file runtime constraints and control cases")
 	runtimeFacts := extractRuntimeConstraints(in.Scan)
 	if len(runtimeFacts) == 0 {
 		b.WriteString("- No active cross-file runtime pin or compatibility conflicts detected in the repository.\n")
@@ -125,17 +130,20 @@ func BuildStepBrief(in BriefInput) string {
 		}
 	}
 
-	b.WriteString("\n## 3. Target files\n\n")
+	writeSection("Target files")
 	for _, f := range in.Step.Files {
 		fmt.Fprintf(&b, "- `%s`\n", f)
 	}
 
-	b.WriteString("\n## 4. Control-case diff and adversarial verification expectations\n\n")
+	writeSection("Control-case diff and adversarial verification expectations")
 	if in.Step.BaseBranch != "" {
+		fmt.Fprintf(&b, "- Stay on branch `%s`; do not switch branches, detach HEAD, or mutate `%s`.\n", in.Step.Branch, in.Step.BaseBranch)
 		fmt.Fprintf(&b, "- `latis diff . --range %s..HEAD --fail-on-compat` must return `PASS` with 0 regressions and 0 cross-file runtime compatibility issues.\n", in.Step.BaseBranch)
 	}
+	b.WriteString("- Edit only the target files listed above and directly paired lockfiles or package tests; out-of-scope edits or file deletions are rejected.\n")
+	b.WriteString("- Target files must remain present, regular, non-empty files with positive post-quantum or compliant stopgap posture; deleting, blanking, renaming, or symlinking targets is rejected.\n")
 	b.WriteString("- All target findings listed in Section 1 must be resolved in a fresh deterministic `latis scan`.\n")
-	b.WriteString("- Masking exemptions (`# pqc-exempt:`, `latis-exempt:`, or edits to `.latis/feedback.json`) are deterministically rejected.\n")
+	b.WriteString("- Masking exemptions (`pqc-exempt:`, `latis-exempt:`, or edits to `.latis/feedback.json`) are deterministically rejected.\n")
 	if len(in.Step.VerifyCmds) > 0 {
 		b.WriteString("- Required verification commands:\n")
 		for _, cmd := range in.Step.VerifyCmds {
@@ -144,7 +152,7 @@ func BuildStepBrief(in BriefInput) string {
 	}
 
 	if in.PriorTrace != nil && !in.PriorTrace.Passed {
-		b.WriteString("\n## 5. Prior attempt deterministic failure trace (resolve these constraints)\n\n")
+		writeSection("Prior attempt deterministic failure trace (resolve these constraints)")
 		fmt.Fprintf(&b, "- Previous attempt: %d\n", in.PriorTrace.Attempt)
 		if in.PriorTrace.FailureFingerprint != "" {
 			fmt.Fprintf(&b, "- Failure fingerprint: `%s` (repeating the identical failure triggers immediate plateau stop)\n", in.PriorTrace.FailureFingerprint)
@@ -178,19 +186,19 @@ func BuildStepBrief(in BriefInput) string {
 	}
 
 	if in.Prompts.EmbeddedSkill != "" {
-		b.WriteString("\n## 6. Embedded remediation skill (`skills/pqc-remediate/SKILL.md`)\n\n")
+		writeSection("Embedded remediation skill (`skills/pqc-remediate/SKILL.md`)")
 		b.WriteString(in.Prompts.EmbeddedSkill)
 		b.WriteString("\n")
 	}
 
 	if in.Prompts.RepoOverride != "" {
-		fmt.Fprintf(&b, "\n## 7. Repository prompt override (`%s`)\n\n", in.Prompts.RepoPath)
+		writeSection(fmt.Sprintf("Repository prompt override (`%s`)", in.Prompts.RepoPath))
 		b.WriteString(in.Prompts.RepoOverride)
 		b.WriteString("\n")
 	}
 
 	if in.Prompts.FileOverride != "" {
-		fmt.Fprintf(&b, "\n## 8. Explicit prompt override (`%s`)\n\n", in.Prompts.FilePath)
+		writeSection(fmt.Sprintf("Explicit prompt override (`%s`)", in.Prompts.FilePath))
 		b.WriteString(in.Prompts.FileOverride)
 		b.WriteString("\n")
 	}

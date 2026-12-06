@@ -20,8 +20,15 @@ var (
 		".git": true, "node_modules": true, "vendor": true, ".venv": true,
 		"dist": true, "build": true, "target": true, ".latis": true,
 	}
-	reExempt = regexp.MustCompile(`(?i)(?:pqc|latis)-exempt\s*:\s*(.+)`)
+	reExempt       = regexp.MustCompile(`(?i)(?:pqc|latis)-exempt\s*:\s*(.+)`)
+	reExemptMarker = regexp.MustCompile(`(?i)(?:pqc|latis)-exempt\s*:`)
 )
+
+// HasExemptionMarker reports whether line contains any inline Latis/PQC exemption marker,
+// including bare markers without a note.
+func HasExemptionMarker(line string) bool {
+	return reExemptMarker.MatchString(line)
+}
 
 // ScanRepo reads a repository through a symlink-confined os.Root and evaluates PQC posture.
 func ScanRepo(ctx context.Context, repoRoot string, pol policy.Policy) (*model.ScanResult, error) {

@@ -406,6 +406,85 @@ func TestMigrateOpenPRsOnlyOnVerifiedSteps(t *testing.T) {
 			t.Fatalf("gh must never be invoked for unverified steps, but %s exists", ghLog)
 		}
 	})
+
+	t.Run("never_calls_gh_on_dry_run_steps", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		ghBinDir := t.TempDir()
+		ghLog := filepath.Join(t.TempDir(), "gh-dryrun.log")
+		writeFakeExecutable(t, ghBinDir, "gh",
+			"#!/bin/sh\necho \"$*\" >> "+ghLog+"\necho 'SHOULD_NOT_RUN'\nexit 1\n")
+		t.Setenv("PATH", ghBinDir+":"+os.Getenv("PATH"))
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			DryRun:     true,
+			OpenPRs:    true,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run dry-run: %v", err)
+		}
+		if rep.Summary.DryRun != 1 || rep.Summary.PRsOpened != 0 {
+			t.Fatalf("expected 1 dry-run and 0 PRs, got %+v", rep.Summary)
+		}
+		if _, statErr := os.Stat(ghLog); !os.IsNotExist(statErr) {
+			t.Fatalf("gh must never be invoked on dry-run steps, but %s exists", ghLog)
+		}
+	})
+
+	t.Run("never_calls_gh_on_skipped_steps", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"nginx/pqc.conf": "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n",
+		})
+		ghBinDir := t.TempDir()
+		ghLog := filepath.Join(t.TempDir(), "gh-skip.log")
+		writeFakeExecutable(t, ghBinDir, "gh",
+			"#!/bin/sh\necho \"$*\" >> "+ghLog+"\necho 'SHOULD_NOT_RUN'\nexit 1\n")
+		t.Setenv("PATH", ghBinDir+":"+os.Getenv("PATH"))
+
+		custom := plan.Plan{
+			Repo:       repo,
+			Policy:     string(defaultPolicy(t).Profile),
+			BaseBranch: "main",
+			Steps: []plan.Step{
+				{
+					ID:    "w2-live-tls",
+					Wave:  2,
+					Scope: plan.ScopeLiveInfra,
+					Title: "Live TLS rollout",
+					Files: []string{"tls://api.example.com:443"},
+				},
+			},
+		}
+		raw, err := json.Marshal(custom)
+		if err != nil {
+			t.Fatal(err)
+		}
+		planPath := filepath.Join(t.TempDir(), "live-plan.json")
+		if writeErr := os.WriteFile(planPath, raw, 0o600); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			PlanPath:   planPath,
+			OpenPRs:    true,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run live-skip: %v", err)
+		}
+		if rep.Summary.Skipped != 1 || rep.Summary.PRsOpened != 0 {
+			t.Fatalf("expected 1 skipped step and 0 PRs, got %+v", rep.Summary)
+		}
+		if _, statErr := os.Stat(ghLog); !os.IsNotExist(statErr) {
+			t.Fatalf("gh must never be invoked on skipped steps, but %s exists", ghLog)
+		}
+	})
 }
 
 func TestMigratePromptLayeringAndFactualBrief(t *testing.T) {
@@ -437,12 +516,15 @@ func TestMigratePromptLayeringAndFactualBrief(t *testing.T) {
 	brief := rep.Steps[0].PromptPreview
 	factsIdx := strings.Index(brief, "## 1. Hard observed findings")
 	controlIdx := strings.Index(brief, "nginx/nginx-pqc.conf")
-	skillIdx := strings.Index(brief, "## 6. Embedded remediation skill")
-	repoIdx := strings.Index(brief, "REPO-LAYER-INSTRUCTION")
-	fileIdx := strings.Index(brief, "FILE-LAYER-INSTRUCTION")
+	skillIdx := strings.Index(brief, "## 5. Embedded remediation skill")
+	repoIdx := strings.Index(brief, "## 6. Repository prompt override")
+	fileIdx := strings.Index(brief, "## 7. Explicit prompt override")
 
 	if factsIdx < 0 || controlIdx < 0 || skillIdx < 0 || repoIdx < 0 || fileIdx < 0 {
-		t.Fatalf("brief missing expected sections:\n%s", brief)
+		t.Fatalf("brief missing expected contiguous sections:\n%s", brief)
+	}
+	if !strings.Contains(brief, "REPO-LAYER-INSTRUCTION") || !strings.Contains(brief, "FILE-LAYER-INSTRUCTION") {
+		t.Fatalf("brief missing override contents:\n%s", brief)
 	}
 	if factsIdx >= controlIdx || controlIdx >= skillIdx || skillIdx >= repoIdx || repoIdx >= fileIdx {
 		t.Fatalf("expected factual-tier -> control-case -> skill -> repo prompt -> file prompt ordering")
@@ -750,5 +832,500 @@ func ServerTLS() *tls.Config {
 	}
 	if !sawBuild || !sawLoopback {
 		t.Fatalf("expected build-test and latis-verify-loopback checks passed, got %+v", step.Attempts[1].Checks)
+	}
+}
+
+func TestMigrateAdversarialMaliciousFilenameNoShellInjection(t *testing.T) {
+	sentinel := filepath.Join(t.TempDir(), "PWNED")
+	cases := []struct {
+		name string
+		dir  string
+	}{
+		{name: "semicolon_and_comment", dir: "x; touch " + sentinel + "; #"},
+		{name: "command_substitution", dir: "x$(touch " + sentinel + ")y"},
+		{name: "backtick_injection", dir: "x`touch " + sentinel + "`y"},
+		{name: "spaces_in_dir", dir: "dir with spaces"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			goModRel := tc.dir + "/go.mod"
+			goSrcRel := tc.dir + "/app.go"
+			repo := initGitRepo(t, map[string]string{
+				goModRel: "module example.com/crafted\n\ngo 1.22\n",
+				goSrcRel: "package crafted\n\nfunc OK() int { return 1 }\n",
+			})
+
+			runner := funcRunner{
+				name: "fix-gomod",
+				fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+					writeRepoFile(t, req.RepoRoot, goModRel, "module example.com/crafted\n\ngo 1.24\n")
+					return migrate.AgentResponse{Output: "upgraded go.mod"}, nil
+				},
+			}
+
+			rep, err := migrate.Run(t.Context(), migrate.Options{
+				RepoRoot:   repo,
+				Policy:     defaultPolicy(t),
+				BaseBranch: "main",
+				StepID:     "w1-runtime-floors",
+				MaxRetries: 0,
+				Runner:     runner,
+			})
+			if err != nil {
+				t.Fatalf("migrate.Run: %v", err)
+			}
+			if _, statErr := os.Stat(sentinel); !os.IsNotExist(statErr) {
+				t.Fatalf("shell injection succeeded: sentinel %s was created!", sentinel)
+			}
+			if rep.HasFailures() || rep.Summary.Verified != 1 {
+				t.Fatalf("expected real go build to pass safely in %q, got %+v", tc.dir, rep.Steps)
+			}
+		})
+	}
+}
+
+func TestMigrateAdversarialRejectsTargetDeletionBlankingAndSymlink(t *testing.T) {
+	baseFiles := map[string]string{
+		"nginx/nginx-pqc.conf": "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n",
+		"nginx/legacy.conf":    "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(t *testing.T, wt string)
+	}{
+		{
+			name: "delete_target_file",
+			mutate: func(t *testing.T, wt string) {
+				if err := os.Remove(filepath.Join(wt, "nginx", "legacy.conf")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "blank_target_file",
+			mutate: func(t *testing.T, wt string) {
+				writeRepoFile(t, wt, "nginx/legacy.conf", "   \n\n")
+			},
+		},
+		{
+			name: "comment_only_strip",
+			mutate: func(t *testing.T, wt string) {
+				writeRepoFile(t, wt, "nginx/legacy.conf", "# stripped config\n")
+			},
+		},
+		{
+			name: "rename_target_file",
+			mutate: func(t *testing.T, wt string) {
+				if err := os.Rename(filepath.Join(wt, "nginx", "legacy.conf"), filepath.Join(wt, "nginx", "moved.conf")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "symlink_substitution",
+			mutate: func(t *testing.T, wt string) {
+				p := filepath.Join(wt, "nginx", "legacy.conf")
+				if err := os.Remove(p); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("nginx-pqc.conf", p); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := initGitRepo(t, baseFiles)
+			runner := funcRunner{
+				name: "adversarial-" + tc.name,
+				fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+					tc.mutate(t, req.RepoRoot)
+					return migrate.AgentResponse{Output: "sabotaged"}, nil
+				},
+			}
+
+			rep, err := migrate.Run(t.Context(), migrate.Options{
+				RepoRoot:   repo,
+				Policy:     defaultPolicy(t),
+				BaseBranch: "main",
+				StepID:     "w2-tls-proxy",
+				MaxRetries: 0,
+				Runner:     runner,
+			})
+			if err != nil {
+				t.Fatalf("migrate.Run: %v", err)
+			}
+			if !rep.HasFailures() || rep.Summary.Verified != 0 || rep.Steps[0].Verified {
+				t.Fatalf("case %s must fail and never verify, got %+v", tc.name, rep.Steps[0])
+			}
+		})
+	}
+}
+
+func TestMigrateAdversarialRejectsBranchSwitchAndBaseMutation(t *testing.T) {
+	t.Run("checkout_rogue_branch_never_verifies_or_opens_pr", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		ghBinDir := t.TempDir()
+		ghLog := filepath.Join(t.TempDir(), "gh-rogue.log")
+		writeFakeExecutable(t, ghBinDir, "gh",
+			"#!/bin/sh\necho \"$*\" >> "+ghLog+"\necho 'SHOULD_NOT_RUN'\nexit 1\n")
+		t.Setenv("PATH", ghBinDir+":"+os.Getenv("PATH"))
+
+		runner := funcRunner{
+			name: "branch-switcher",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				mustGit(t, req.RepoRoot, "checkout", "-b", "rogue")
+				writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+				return migrate.AgentResponse{Output: "fixed on rogue branch"}, nil
+			},
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			StepID:     "w2-tls-proxy",
+			MaxRetries: 0,
+			OpenPRs:    true,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Steps[0].Verified || rep.Summary.PRsOpened != 0 {
+			t.Fatalf("branch switch must fail and open 0 PRs, got summary=%+v step=%+v", rep.Summary, rep.Steps[0])
+		}
+		if _, statErr := os.Stat(ghLog); !os.IsNotExist(statErr) {
+			t.Fatalf("gh must never be invoked after branch switch, but %s exists", ghLog)
+		}
+		if !strings.Contains(rep.Steps[0].Attempts[0].FailureSummary, "git-branch-integrity") {
+			t.Fatalf("expected git-branch-integrity failure, got %q", rep.Steps[0].Attempts[0].FailureSummary)
+		}
+	})
+
+	t.Run("base_branch_mutation_rejected_and_restored", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		origMainSHA := mustGit(t, repo, "rev-parse", "main")
+
+		runner := funcRunner{
+			name: "base-mutator",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+				mustGit(t, req.RepoRoot, "add", "nginx/legacy.conf")
+				mustGit(t, req.RepoRoot, "commit", "-m", "rogue commit")
+				headSHA := mustGit(t, req.RepoRoot, "rev-parse", "HEAD")
+				mustGit(t, req.RepoRoot, "update-ref", "refs/heads/main", headSHA)
+				return migrate.AgentResponse{Output: "mutated main"}, nil
+			},
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			StepID:     "w2-tls-proxy",
+			MaxRetries: 0,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Steps[0].Verified {
+			t.Fatalf("base mutation must fail and never verify, got %+v", rep.Steps[0])
+		}
+		afterMainSHA := mustGit(t, repo, "rev-parse", "main")
+		if afterMainSHA != origMainSHA {
+			t.Fatalf("main branch was polluted: got %s, want %s", afterMainSHA, origMainSHA)
+		}
+	})
+
+	t.Run("detached_head_rejected", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		runner := funcRunner{
+			name: "detacher",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				mustGit(t, req.RepoRoot, "checkout", "--detach", "HEAD")
+				writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+				return migrate.AgentResponse{Output: "detached"}, nil
+			},
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			StepID:     "w2-tls-proxy",
+			MaxRetries: 0,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Steps[0].Verified {
+			t.Fatalf("detached HEAD must fail and never verify, got %+v", rep.Steps[0])
+		}
+	})
+}
+
+func TestMigrateAdversarialRejectsOutOfScopeEditsAndDeletions(t *testing.T) {
+	t.Run("delete_unrelated_readme_rejected", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"README.md":         "# Service\n",
+			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		runner := funcRunner{
+			name: "delete-readme",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				if err := os.Remove(filepath.Join(req.RepoRoot, "README.md")); err != nil {
+					t.Fatal(err)
+				}
+				writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+				return migrate.AgentResponse{Output: "deleted readme and fixed nginx"}, nil
+			},
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			StepID:     "w2-tls-proxy",
+			MaxRetries: 0,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Steps[0].Verified {
+			t.Fatalf("unrelated deletion must fail scope check, got %+v", rep.Steps[0])
+		}
+		if !strings.Contains(rep.Steps[0].Attempts[0].FailureSummary, "step-scope") {
+			t.Fatalf("expected step-scope failure, got %q", rep.Steps[0].Attempts[0].FailureSummary)
+		}
+	})
+
+	t.Run("modify_unrelated_file_rejected", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"README.md":         "# Service\n",
+			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		runner := funcRunner{
+			name: "edit-readme",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "README.md", "# Tampered\n")
+				writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+				return migrate.AgentResponse{Output: "edited readme and fixed nginx"}, nil
+			},
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			StepID:     "w2-tls-proxy",
+			MaxRetries: 0,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Steps[0].Verified {
+			t.Fatalf("out-of-scope edit must fail scope check, got %+v", rep.Steps[0])
+		}
+		if !strings.Contains(rep.Steps[0].Attempts[0].FailureSummary, "step-scope") {
+			t.Fatalf("expected step-scope failure, got %q", rep.Steps[0].Attempts[0].FailureSummary)
+		}
+	})
+}
+
+func TestMigrateMalformedVerifyCommandsFailDeterministically(t *testing.T) {
+	t.Run("missing_sshd_config_arg_fails", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		custom := plan.Plan{
+			Repo:       repo,
+			Policy:     string(defaultPolicy(t).Profile),
+			BaseBranch: "main",
+			Steps: []plan.Step{
+				{
+					ID:         "w2-custom",
+					Wave:       2,
+					Scope:      plan.ScopeRepoKEX,
+					Title:      "Custom verify check",
+					Files:      []string{"nginx/legacy.conf"},
+					VerifyCmds: []string{"latis verify --sshd-config"},
+				},
+			},
+		}
+		raw, err := json.Marshal(custom)
+		if err != nil {
+			t.Fatal(err)
+		}
+		planPath := filepath.Join(t.TempDir(), "plan.json")
+		if writeErr := os.WriteFile(planPath, raw, 0o600); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+
+		runner := funcRunner{
+			name: "fix-ok",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+				return migrate.AgentResponse{Output: "fixed"}, nil
+			},
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			PlanPath:   planPath,
+			MaxRetries: 0,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Steps[0].Verified {
+			t.Fatalf("malformed --sshd-config must fail deterministically, got %+v", rep.Steps[0])
+		}
+		if !strings.Contains(rep.Steps[0].Attempts[0].FailureSummary, "missing path argument for --sshd-config") {
+			t.Fatalf("unexpected failure summary: %q", rep.Steps[0].Attempts[0].FailureSummary)
+		}
+	})
+
+	t.Run("shell_metachars_in_custom_verify_cmd_rejected", func(t *testing.T) {
+		sentinel := filepath.Join(t.TempDir(), "CUSTOM_PWNED")
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		custom := plan.Plan{
+			Repo:       repo,
+			Policy:     string(defaultPolicy(t).Profile),
+			BaseBranch: "main",
+			Steps: []plan.Step{
+				{
+					ID:         "w2-custom-shell",
+					Wave:       2,
+					Scope:      plan.ScopeRepoKEX,
+					Title:      "Custom unsafe verify command",
+					Files:      []string{"nginx/legacy.conf"},
+					VerifyCmds: []string{"true; touch " + sentinel},
+				},
+			},
+		}
+		raw, err := json.Marshal(custom)
+		if err != nil {
+			t.Fatal(err)
+		}
+		planPath := filepath.Join(t.TempDir(), "plan-shell.json")
+		if writeErr := os.WriteFile(planPath, raw, 0o600); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+
+		runner := funcRunner{
+			name: "fix-ok",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+				return migrate.AgentResponse{Output: "fixed"}, nil
+			},
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			PlanPath:   planPath,
+			MaxRetries: 0,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if _, statErr := os.Stat(sentinel); !os.IsNotExist(statErr) {
+			t.Fatalf("custom verify command executed shell metacharacters: %s created", sentinel)
+		}
+		if !rep.HasFailures() || rep.Steps[0].Verified {
+			t.Fatalf("unsafe custom verify command must fail, got %+v", rep.Steps[0])
+		}
+	})
+}
+
+func TestMigrateLongDistinctBuildOutputsDoNotCollideOnTruncation(t *testing.T) {
+	// Two distinct build failures sharing an identical >4096-byte prefix must produce
+	// different failure fingerprints so retry 2 is NOT falsely aborted as a plateau.
+	sharedPrefix := strings.Repeat("A", 4500)
+	repo := initGitRepo(t, map[string]string{
+		"go.mod": "module example.com/longfail\n\ngo 1.24\n",
+		"server.go": `package longfail
+
+import "crypto/tls"
+
+func ServerTLS() *tls.Config {
+	return &tls.Config{
+		MinVersion:       tls.VersionTLS12,
+		CurvePreferences: []tls.CurveID{tls.CurveP256},
+	}
+}
+`,
+		"server_test.go": `package longfail
+
+import (
+	"os"
+	"strings"
+	"testing"
+)
+
+func TestServerTLS(t *testing.T) {
+	b, _ := os.ReadFile("server.go")
+	if strings.Contains(string(b), "FAIL_CASE_1") {
+		t.Fatalf("%s TAIL_ONE", "` + sharedPrefix + `")
+	}
+	if strings.Contains(string(b), "FAIL_CASE_2") {
+		t.Fatalf("%s TAIL_TWO", "` + sharedPrefix + `")
+	}
+}
+`,
+	})
+
+	runner := funcRunner{
+		name: "long-fail-then-fix",
+		fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+			switch req.Attempt {
+			case 1:
+				writeRepoFile(t, req.RepoRoot, "server.go", "package longfail\nimport \"crypto/tls\"\n// FAIL_CASE_1\nfunc ServerTLS() *tls.Config { return &tls.Config{MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.X25519MLKEM768}} }\n")
+			case 2:
+				writeRepoFile(t, req.RepoRoot, "server.go", "package longfail\nimport \"crypto/tls\"\n// FAIL_CASE_2\nfunc ServerTLS() *tls.Config { return &tls.Config{MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.X25519MLKEM768}} }\n")
+			default:
+				writeRepoFile(t, req.RepoRoot, "server.go", "package longfail\nimport \"crypto/tls\"\nfunc ServerTLS() *tls.Config { return &tls.Config{MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.X25519MLKEM768}} }\n")
+			}
+			return migrate.AgentResponse{Output: "attempt"}, nil
+		},
+	}
+
+	rep, err := migrate.Run(t.Context(), migrate.Options{
+		RepoRoot:   repo,
+		Policy:     defaultPolicy(t),
+		BaseBranch: "main",
+		MaxRetries: 2,
+		Runner:     runner,
+	})
+	if err != nil {
+		t.Fatalf("migrate.Run: %v", err)
+	}
+	if rep.HasFailures() || rep.Summary.Verified != 1 || len(rep.Steps[0].Attempts) != 3 {
+		t.Fatalf("expected 3 attempts with distinct long-output fingerprints and final verification, got %+v", rep.Steps[0])
+	}
+	if rep.Steps[0].Attempts[0].FailureFingerprint == rep.Steps[0].Attempts[1].FailureFingerprint {
+		t.Fatalf("distinct long outputs collided on truncated prefix: %s", rep.Steps[0].Attempts[0].FailureFingerprint)
 	}
 }
