@@ -14,6 +14,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/output"
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/probe"
 	"github.com/mattpjohnston/latis/internal/rollup"
 	"github.com/mattpjohnston/latis/internal/scanner"
 	"github.com/mattpjohnston/latis/internal/verify"
@@ -44,6 +45,8 @@ func run(args []string) int {
 		exitCode, err = runDiff(ctx, args[1:])
 	case "verify":
 		exitCode, err = runVerify(ctx, args[1:])
+	case "probe":
+		exitCode, err = runProbe(ctx, args[1:])
 	case "init":
 		exitCode, err = runInit(args[1:])
 	case "feedback":
@@ -79,6 +82,7 @@ Usage:
   latis scan [path] [flags]      Inventory repo into CycloneDX 1.7 CBOM and SARIF 2.1.0
   latis diff [path] [flags]      PR posture-delta downgrade gate (base..head)
   latis verify [flags]           Live native Go TLS 1.3 ML-KEM probe, loopback test, and rootless sshd -T
+  latis probe [targets...]       Probe live TLS and SSH endpoints into CycloneDX 1.7 CBOM and SARIF 2.1.0
   latis init [path] [flags]      Generate thin adapters (agentskills, codex, claude, agy, copilot, github-actions, gitlab, grok-build)
   latis rollup [files...]        Aggregate multi-repo CycloneDX CBOMs into estate summary, NDJSON, and DuckDB SQL
   latis feedback set [flags]     Record 3-state human triage or waiver in .latis/feedback.json
@@ -269,6 +273,118 @@ func runVerify(ctx context.Context, args []string) (int, error) {
 	_ = enc.Encode(rep)
 	if failed {
 		return 1, nil
+	}
+	return 0, nil
+}
+
+func runProbe(ctx context.Context, args []string) (int, error) {
+	fs := flag.NewFlagSet("probe", flag.ContinueOnError)
+	targetCSV := fs.String("target", "", "comma-separated endpoints (tls://host:port, ssh://host:port, or host:port)")
+	targetsFile := fs.String("targets", "", "newline-delimited file of live probe targets")
+	estateName := fs.String("name", "live-estate", "estate label written to CBOM metadata")
+	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | cnsa-2.0)")
+	insecure := fs.Bool("insecure", false, "skip TLS certificate chain verification for internal/self-signed targets")
+	timeout := fs.Duration("timeout", 5*time.Second, "per-endpoint dial and handshake timeout")
+	concurrency := fs.Int("concurrency", 8, "maximum concurrent live probes")
+	cbomPath := fs.String("cbom", "", "write CycloneDX 1.7 CBOM JSON to path")
+	sarifPath := fs.String("sarif", "", "write SARIF 2.1.0 JSON to path")
+	failOnError := fs.Bool("fail-on-error", false, "exit 1 if any error-severity finding is active")
+	jsonOut := fs.Bool("json", true, "print JSON report to stdout")
+
+	var leadingTargets []string
+	i := 0
+	for i < len(args) && !strings.HasPrefix(args[i], "-") {
+		leadingTargets = append(leadingTargets, args[i])
+		i++
+	}
+	if err := fs.Parse(args[i:]); err != nil {
+		return 2, err
+	}
+
+	pol, err := policy.Default(*polName)
+	if err != nil {
+		return 2, err
+	}
+
+	var targets []probe.Target
+	if *targetsFile != "" {
+		loaded, loadErr := probe.LoadTargetsFile(*targetsFile)
+		if loadErr != nil {
+			return 2, loadErr
+		}
+		targets = append(targets, loaded...)
+	}
+	if *targetCSV != "" {
+		for _, item := range strings.Split(*targetCSV, ",") {
+			item = strings.TrimSpace(item)
+			if item == "" {
+				continue
+			}
+			t, parseErr := probe.ParseTarget(item)
+			if parseErr != nil {
+				return 2, parseErr
+			}
+			targets = append(targets, t)
+		}
+	}
+	for _, arg := range append(leadingTargets, fs.Args()...) {
+		t, parseErr := probe.ParseTarget(arg)
+		if parseErr != nil {
+			return 2, parseErr
+		}
+		targets = append(targets, t)
+	}
+	if len(targets) == 0 {
+		return 2, fmt.Errorf("at least one target is required via positional args, --target, or --targets")
+	}
+
+	rep, err := probe.Run(ctx, targets, probe.Options{
+		Name:               *estateName,
+		InsecureSkipVerify: *insecure,
+		Timeout:            *timeout,
+		Concurrency:        *concurrency,
+	}, pol)
+	if err != nil {
+		return 1, err
+	}
+
+	if *cbomPath != "" {
+		b, err := output.RenderCBOM(rep.Scan, version)
+		if err != nil {
+			return 1, err
+		}
+		if err := os.WriteFile(*cbomPath, b, 0o600); err != nil {
+			return 1, err
+		}
+	}
+	if *sarifPath != "" {
+		b, err := output.RenderSARIF(rep.Scan.ActiveFindings, version)
+		if err != nil {
+			return 1, err
+		}
+		if err := os.WriteFile(*sarifPath, b, 0o600); err != nil {
+			return 1, err
+		}
+	}
+
+	if *jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(rep)
+	} else {
+		fmt.Printf("latis probe (%s): %d targets (%d reachable, %d unreachable), %d findings, %d CBOM assets (%.1f ms)\n",
+			rep.Scan.Policy, rep.TargetsProbed, rep.Reachable, rep.Unreachable, len(rep.Scan.ActiveFindings), len(rep.Scan.Assets), rep.Scan.ElapsedMS)
+		for _, f := range rep.Scan.ActiveFindings {
+			fmt.Printf("  [%s] %s (%s) %s\n", strings.ToUpper(string(f.Severity)), f.File, f.RuleID, f.Message)
+		}
+	}
+
+	if *failOnError {
+		for _, f := range rep.Scan.ActiveFindings {
+			if f.Severity == model.SeverityError {
+				return 1, nil
+			}
+		}
 	}
 	return 0, nil
 }

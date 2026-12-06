@@ -34,6 +34,7 @@ type TLSProbeResult struct {
 	ClassicalFallback bool   `json:"classical_fallback_allowed"`
 	PeerCertAlgo      string `json:"peer_cert_algo,omitempty"`
 	PeerCertSubject   string `json:"peer_cert_subject,omitempty"`
+	PeerCertDER       []byte `json:"-"`
 	Error             string `json:"error,omitempty"`
 }
 
@@ -101,6 +102,7 @@ func ProbeTLS(ctx context.Context, target string, insecureSkipVerify bool, timeo
 	if len(st.PeerCertificates) > 0 {
 		leaf := st.PeerCertificates[0]
 		res.PeerCertSubject = leaf.Subject.String()
+		res.PeerCertDER = append([]byte(nil), leaf.Raw...)
 		pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw})
 		pol, _ := policy.Default("")
 		if parsed := scanner.InspectPEMCertificates(pemBytes, pol); len(parsed) > 0 {
