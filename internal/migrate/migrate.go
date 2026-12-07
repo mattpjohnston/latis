@@ -469,7 +469,7 @@ func executeStep(
 
 		// Verify strict branch binding, ref integrity, primary HEAD, and primary checkout cleanliness BEFORE committing.
 		// Any git-branch-integrity violation aborts the step immediately without granting retries.
-		if branchViolation := checkBranchBinding(ctx, opts.RepoRoot, wtDir, snap); branchViolation != "" {
+		if branchViolation := checkBranchBinding(ctx, opts.RepoRoot, wtDir, snap, "", ""); branchViolation != "" {
 			wtHead, _ := gitRevParse(ctx, wtDir, "HEAD")
 			if wtHead != "" {
 				lastWtHeadSHA = wtHead
@@ -491,7 +491,8 @@ func executeStep(
 			return sRep
 		}
 
-		// Commit working-tree edits on step.Branch so deterministic diffgate and scanner checks inspect HEAD.
+		// Commit working-tree edits on step.Branch, then pin the exact commit SHA and tree SHA
+		// BEFORE any deterministic verification check runs.
 		if _, commitErr := gitCommitWorkingTree(ctx, wtDir, fmt.Sprintf("latis(migrate): %s attempt %d", step.ID, attempt)); commitErr != nil {
 			trace.Checks = []CheckResult{{
 				Name:   "git-commit",
@@ -506,48 +507,53 @@ func executeStep(
 			return sRep
 		}
 
-		checks, changed, allPassed := VerifyStep(ctx, wtDir, step, opts.Policy)
+		attemptCommitSHA, revErr := gitRevParse(ctx, wtDir, "HEAD")
+		attemptTreeSHA, treeErr := gitRevParse(ctx, wtDir, attemptCommitSHA+"^{tree}")
+		stepRefSHA, refErr := gitRevParse(ctx, opts.RepoRoot, "refs/heads/"+step.Branch)
+		if revErr != nil || treeErr != nil || refErr != nil || attemptCommitSHA == "" || attemptTreeSHA == "" || stepRefSHA != attemptCommitSHA {
+			errMsg := fmt.Sprintf("bind attempt commit/tree before verification failed (head=%s ref=%s tree=%s)", shortSHA(attemptCommitSHA), shortSHA(stepRefSHA), shortSHA(attemptTreeSHA))
+			if restoreErr := cleanupFailedStep(); restoreErr != "" {
+				errMsg += "; restore warning: " + restoreErr
+			}
+			trace.Checks = []CheckResult{{
+				Name:   "git-branch-integrity",
+				Passed: false,
+				Error:  errMsg,
+			}}
+			trace.FailureFingerprint = ComputeFailureFingerprint(wtDir, trace.Checks, agentErr)
+			trace.FailureSummary = SummarizeFailure(trace.Checks, agentErr)
+			sRep.Attempts = append(sRep.Attempts, trace)
+			sRep.Status = StatusFailed
+			return sRep
+		}
+
+		checks, changed, allPassed := verifyStepAtCommit(ctx, wtDir, step, opts.Policy, baseSHA, attemptCommitSHA, attemptTreeSHA)
 		trace.ChangedFiles = changed
 		trace.Checks = checks
 		trace.Passed = agentErr == nil && allPassed
 
+		// Re-check branch binding (including that refs/heads/<step.Branch> and worktree HEAD/tree
+		// did not move off attemptCommitSHA/attemptTreeSHA during verification) unconditionally.
+		if branchViolation := checkBranchBinding(ctx, opts.RepoRoot, wtDir, snap, attemptCommitSHA, attemptTreeSHA); branchViolation != "" {
+			if restoreErr := cleanupFailedStep(); restoreErr != "" {
+				branchViolation += "; restore warning: " + restoreErr
+			}
+			trace.Passed = false
+			trace.Checks = append(trace.Checks, CheckResult{
+				Name:   "git-branch-integrity",
+				Passed: false,
+				Error:  branchViolation,
+			})
+			trace.FailureFingerprint = ComputeFailureFingerprint(wtDir, trace.Checks, agentErr)
+			trace.FailureSummary = SummarizeFailure(trace.Checks, agentErr)
+			sRep.Attempts = append(sRep.Attempts, trace)
+			sRep.Status = StatusFailed
+			return sRep
+		}
+
 		if trace.Passed {
-			if branchViolation := checkBranchBinding(ctx, opts.RepoRoot, wtDir, snap); branchViolation != "" {
-				if restoreErr := cleanupFailedStep(); restoreErr != "" {
-					branchViolation += "; restore warning: " + restoreErr
-				}
-				trace.Passed = false
-				trace.Checks = append(trace.Checks, CheckResult{
-					Name:   "git-branch-integrity",
-					Passed: false,
-					Error:  branchViolation,
-				})
-				trace.FailureFingerprint = ComputeFailureFingerprint(wtDir, trace.Checks, nil)
-				trace.FailureSummary = SummarizeFailure(trace.Checks, nil)
-				sRep.Attempts = append(sRep.Attempts, trace)
-				sRep.Status = StatusFailed
-				return sRep
-			}
-
-			verifiedTreeSHA, treeErr := gitRevParse(ctx, wtDir, "HEAD^{tree}")
-			if treeErr != nil || verifiedTreeSHA == "" {
-				errMsg := fmt.Sprintf("capture verified tree SHA: %v", treeErr)
-				trace.Passed = false
-				trace.Checks = append(trace.Checks, CheckResult{
-					Name:   "git-squash",
-					Passed: false,
-					Error:  errMsg,
-				})
-				trace.FailureFingerprint = ComputeFailureFingerprint(wtDir, trace.Checks, nil)
-				trace.FailureSummary = SummarizeFailure(trace.Checks, nil)
-				sRep.Attempts = append(sRep.Attempts, trace)
-				sRep.Status = StatusFailed
-				cleanupFailedStep()
-				return sRep
-			}
-
 			commitMsg := fmt.Sprintf("pqc(%s): %s", step.ID, step.Title)
-			sha, squashErr := gitSquashOntoBasePlumbing(ctx, opts.RepoRoot, wtDir, step.Branch, baseSHA, verifiedTreeSHA, commitMsg)
+			sha, squashErr := gitSquashOntoBasePlumbing(ctx, opts.RepoRoot, wtDir, step.Branch, baseSHA, attemptCommitSHA, attemptTreeSHA, commitMsg)
 			if squashErr != nil {
 				trace.Passed = false
 				trace.Checks = append(trace.Checks, CheckResult{
@@ -565,8 +571,8 @@ func executeStep(
 
 			stepBranchSHA, revErr := gitRevParse(ctx, opts.RepoRoot, "refs/heads/"+step.Branch)
 			stepTreeSHA, stepTreeErr := gitRevParse(ctx, opts.RepoRoot, stepBranchSHA+"^{tree}")
-			if revErr != nil || stepTreeErr != nil || stepBranchSHA != sha || stepBranchSHA == baseSHA || stepTreeSHA != verifiedTreeSHA {
-				errMsg := fmt.Sprintf("verified commit %s (tree %s) is not anchored on %s (branch=%s, tree=%s, base=%s)", sha, verifiedTreeSHA, step.Branch, stepBranchSHA, stepTreeSHA, baseSHA)
+			if revErr != nil || stepTreeErr != nil || stepBranchSHA != sha || stepBranchSHA == baseSHA || stepTreeSHA != attemptTreeSHA {
+				errMsg := fmt.Sprintf("verified commit %s (tree %s) is not anchored on %s (branch=%s, tree=%s, base=%s)", sha, attemptTreeSHA, step.Branch, stepBranchSHA, stepTreeSHA, baseSHA)
 				trace.Passed = false
 				trace.Checks = append(trace.Checks, CheckResult{
 					Name:   "git-branch-integrity",
@@ -585,7 +591,7 @@ func executeStep(
 			sRep.Status = StatusVerified
 			sRep.Verified = true
 			sRep.CommitSHA = sha
-			sRep.VerifiedTreeSHA = verifiedTreeSHA
+			sRep.VerifiedTreeSHA = attemptTreeSHA
 			return sRep
 		}
 
@@ -619,13 +625,32 @@ func executeStep(
 	return sRep
 }
 
-func checkBranchBinding(ctx context.Context, repoRoot, wtDir string, snap repoRefSnapshot) string {
+func checkBranchBinding(ctx context.Context, repoRoot, wtDir string, snap repoRefSnapshot, expectedStepSHA, expectedTreeSHA string) string {
 	curBranch, isSymbolic := gitCurrentBranch(ctx, wtDir)
 	if !isSymbolic {
 		return fmt.Sprintf("agent detached HEAD instead of staying on step branch %s", snap.stepBranch)
 	}
 	if curBranch != snap.stepBranch {
 		return fmt.Sprintf("agent switched HEAD from step branch %s to %s", snap.stepBranch, curBranch)
+	}
+	if expectedStepSHA != "" {
+		curStepRefSHA, refErr := gitRevParse(ctx, repoRoot, "refs/heads/"+snap.stepBranch)
+		if refErr != nil || curStepRefSHA != expectedStepSHA {
+			return fmt.Sprintf("step branch %s moved during verification (expected %s, now %s)", snap.stepBranch, shortSHA(expectedStepSHA), shortSHA(curStepRefSHA))
+		}
+		curWtHead, headErr := gitRevParse(ctx, wtDir, "HEAD")
+		if headErr != nil || curWtHead != expectedStepSHA {
+			return fmt.Sprintf("step worktree HEAD moved during verification (expected %s, now %s)", shortSHA(expectedStepSHA), shortSHA(curWtHead))
+		}
+		if expectedTreeSHA != "" {
+			curTreeSHA, treeErr := gitRevParse(ctx, wtDir, curWtHead+"^{tree}")
+			if treeErr != nil || curTreeSHA != expectedTreeSHA {
+				return fmt.Sprintf("step worktree tree drifted during verification (expected %s, now %s)", shortSHA(expectedTreeSHA), shortSHA(curTreeSHA))
+			}
+		}
+		if !gitWorkingTreeMatchesCommit(ctx, wtDir, expectedStepSHA) {
+			return fmt.Sprintf("step worktree files changed during verification (expected clean %s)", shortSHA(expectedStepSHA))
+		}
 	}
 
 	baseRef := snap.baseBranch
@@ -696,7 +721,7 @@ func checkBranchBinding(ctx context.Context, repoRoot, wtDir string, snap repoRe
 		return fmt.Sprintf("agent changed primary checkout HEAD (was %s, now %s)", snap.primaryHead.describe(), curPrimaryHead.describe())
 	}
 
-	if metaViolation := checkGitMetaSnapshot(snap.gitMeta); metaViolation != "" {
+	if metaViolation := checkGitMetaSnapshot(ctx, repoRoot, snap.gitMeta); metaViolation != "" {
 		return metaViolation
 	}
 
@@ -772,8 +797,8 @@ func restoreProtectedRefs(ctx context.Context, repoRoot string, snap repoRefSnap
 		restoreOne(name, snap.initialLocalRefs[name])
 	}
 
-	// Restore shared .git/config and .git/hooks first so planted hooks never persist.
-	if err := restoreGitMetaSnapshot(snap.gitMeta); err != nil {
+	// Restore shared .git/config, .git/hooks, and refs/replace first so planted hooks or replace refs never persist.
+	if err := restoreGitMetaSnapshot(ctx, repoRoot, snap.gitMeta); err != nil {
 		errs = append(errs, err.Error())
 	}
 
@@ -844,15 +869,19 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 	report.InstallGateFiles = written
 
 	if committed && opts.OpenPRs {
-		diffChk := checkDiffGate(ctx, wtDir, opts.BaseBranch, opts.Policy)
-		if !diffChk.Passed {
-			gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
-			gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, gateBranch, priorSHA)
-			return fmt.Errorf("installed gate failed diff check: %s", diffChk.Error)
+		gateBaseSHA, baseErr := gitRevParse(ctx, wtDir, opts.BaseBranch)
+		if baseErr != nil {
+			return fmt.Errorf("resolve gate base branch %s: %w", opts.BaseBranch, baseErr)
 		}
 		gateCommitSHA, revErr := gitRevParse(ctx, wtDir, "HEAD")
 		if revErr != nil {
 			return fmt.Errorf("resolve installed gate commit SHA: %w", revErr)
+		}
+		diffChk := checkDiffGateAtCommit(ctx, wtDir, gateBaseSHA, gateCommitSHA, opts.Policy)
+		if !diffChk.Passed {
+			gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
+			gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, gateBranch, priorSHA)
+			return fmt.Errorf("installed gate failed diff check: %s", diffChk.Error)
 		}
 		prURL, prErr := openGatePullRequest(ctx, opts.RepoRoot, opts.BaseBranch, gateBranch, gateCommitSHA, written)
 		if prErr != nil {

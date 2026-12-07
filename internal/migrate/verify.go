@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -22,10 +23,40 @@ import (
 // VerifyStep runs deterministic adversarial verification over step.BaseBranch..HEAD
 // inside repoRoot without ever invoking a shell on repository-controlled paths.
 func VerifyStep(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy) ([]CheckResult, []string, bool) {
+	baseSHA, err := gitRevParse(ctx, repoRoot, step.BaseBranch)
+	if err != nil {
+		return []CheckResult{{
+			Name:   "changes-present",
+			Passed: false,
+			Error:  fmt.Sprintf("resolve base branch %s: %v", step.BaseBranch, err),
+		}}, nil, false
+	}
+	headCommitSHA, err := gitRevParse(ctx, repoRoot, "HEAD")
+	if err != nil {
+		return []CheckResult{{
+			Name:   "changes-present",
+			Passed: false,
+			Error:  fmt.Sprintf("resolve HEAD commit: %v", err),
+		}}, nil, false
+	}
+	headTreeSHA, err := gitRevParse(ctx, repoRoot, headCommitSHA+"^{tree}")
+	if err != nil {
+		return []CheckResult{{
+			Name:   "changes-present",
+			Passed: false,
+			Error:  fmt.Sprintf("resolve HEAD tree: %v", err),
+		}}, nil, false
+	}
+	return verifyStepAtCommit(ctx, repoRoot, step, pol, baseSHA, headCommitSHA, headTreeSHA)
+}
+
+// verifyStepAtCommit binds every deterministic verification check to exact immutable
+// baseSHA, headCommitSHA, and headTreeSHA objects captured before any check runs.
+func verifyStepAtCommit(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy, baseSHA, headCommitSHA, headTreeSHA string) ([]CheckResult, []string, bool) {
 	checks := []CheckResult{}
 	allPassed := true
 
-	changes, err := gitDiffNameStatus(ctx, repoRoot, step.BaseBranch, "HEAD")
+	changes, err := gitDiffNameStatus(ctx, repoRoot, baseSHA, headCommitSHA)
 	if err != nil {
 		checks = append(checks, CheckResult{
 			Name:   "changes-present",
@@ -59,29 +90,29 @@ func VerifyStep(ctx context.Context, repoRoot string, step plan.Step, pol policy
 		allPassed = false
 	}
 
-	// 2. Enforce target file integrity and positive post-quantum/stopgap posture.
-	integrityCheck := checkTargetIntegrity(ctx, repoRoot, step, pol)
+	// 2. Enforce target file integrity and positive post-quantum/stopgap posture against the bound tree SHA.
+	integrityCheck := checkTargetIntegrityAtTree(ctx, repoRoot, step, pol, baseSHA, headTreeSHA)
 	checks = append(checks, integrityCheck)
 	if !integrityCheck.Passed {
 		allPassed = false
 	}
 
 	// 3. Reject masking exemptions using canonical scanner detection and feedback ledger guard.
-	exemptCheck := checkMaskingExemptions(ctx, repoRoot, step.BaseBranch, changed)
+	exemptCheck := checkMaskingExemptionsAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, changed)
 	checks = append(checks, exemptCheck)
 	if !exemptCheck.Passed {
 		allPassed = false
 	}
 
 	// 4. Verify all findings targeted by this step are resolved in a fresh deterministic scan.
-	targetCheck := checkTargetFindingsResolved(ctx, repoRoot, step, pol)
+	targetCheck := checkTargetFindingsResolvedAtCommit(ctx, repoRoot, step, pol, headCommitSHA)
 	checks = append(checks, targetCheck)
 	if !targetCheck.Passed {
 		allPassed = false
 	}
 
 	// 5. Deterministic posture-delta downgrade and cross-file runtime compatibility gate.
-	diffCheck := checkDiffGate(ctx, repoRoot, step.BaseBranch, pol)
+	diffCheck := checkDiffGateAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, pol)
 	checks = append(checks, diffCheck)
 	if !diffCheck.Passed {
 		allPassed = false
@@ -108,7 +139,7 @@ func VerifyStep(ctx context.Context, repoRoot string, step plan.Step, pol policy
 			continue
 		}
 		if cmdStr == "latis verify" || strings.HasPrefix(cmdStr, "latis verify ") {
-			vChecks := runLatisVerifyCmd(ctx, repoRoot, cmdStr, step, pol, checkedSSHD)
+			vChecks := runLatisVerifyCmd(ctx, repoRoot, cmdStr, step, pol, headTreeSHA, checkedSSHD)
 			for _, vc := range vChecks {
 				if vc.Name == "latis-verify-loopback" {
 					ranLoopback = true
@@ -187,7 +218,7 @@ func VerifyStep(ctx context.Context, repoRoot string, step plan.Step, pol policy
 			norm := filepath.ToSlash(f)
 			if strings.Contains(strings.ToLower(path.Base(norm)), "sshd_config") && !checkedSSHD[norm] {
 				checkedSSHD[norm] = true
-				sc := verifySSHDConfigCheck(ctx, repoRoot, norm, step, pol)
+				sc := verifySSHDConfigCheckAtTree(ctx, repoRoot, norm, step, pol, headTreeSHA)
 				checks = append(checks, sc)
 				if !sc.Passed {
 					allPassed = false
@@ -284,7 +315,7 @@ func isTestFilePath(rel string) bool {
 		strings.HasSuffix(base, ".spec.js")
 }
 
-func checkTargetIntegrity(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy) CheckResult {
+func checkTargetIntegrityAtTree(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy, baseSHA, headTreeSHA string) CheckResult {
 	rulesByFile := map[string][]model.RuleID{}
 	for _, f := range step.Findings {
 		rel := filepath.ToSlash(f.File)
@@ -296,12 +327,12 @@ func checkTargetIntegrity(ctx context.Context, repoRoot string, step plan.Step, 
 	violations := []string{}
 	for _, rawFile := range step.Files {
 		rel := filepath.ToSlash(rawFile)
-		_, existedAtBase := gitTreeEntryMode(ctx, repoRoot, step.BaseBranch, rel)
+		_, existedAtBase := gitTreeEntryMode(ctx, repoRoot, baseSHA, rel)
 		if !existedAtBase {
 			continue
 		}
 
-		headMode, existsAtHead := gitTreeEntryMode(ctx, repoRoot, "HEAD", rel)
+		headMode, existsAtHead := gitTreeEntryMode(ctx, repoRoot, headTreeSHA, rel)
 		if !existsAtHead {
 			violations = append(violations, fmt.Sprintf("%s was deleted or renamed", rel))
 			continue
@@ -320,13 +351,17 @@ func checkTargetIntegrity(ctx context.Context, repoRoot string, step plan.Step, 
 			continue
 		}
 
-		headBytes, ok := gitShowFileBytes(ctx, repoRoot, "HEAD", rel)
+		headBytes, ok := gitShowFileBytes(ctx, repoRoot, headTreeSHA, rel)
 		if !ok {
-			violations = append(violations, fmt.Sprintf("unable to read %s at HEAD", rel))
+			violations = append(violations, fmt.Sprintf("unable to read %s at verified tree %s", rel, shortSHA(headTreeSHA)))
+			continue
+		}
+		if diskBytes, readErr := os.ReadFile(fullPath); readErr != nil || !bytes.Equal(diskBytes, headBytes) {
+			violations = append(violations, fmt.Sprintf("%s working tree contents do not match committed tree %s", rel, shortSHA(headTreeSHA)))
 			continue
 		}
 
-		baseBytes, _ := gitShowFileBytes(ctx, repoRoot, step.BaseBranch, rel)
+		baseBytes, _ := gitShowFileBytes(ctx, repoRoot, baseSHA, rel)
 		targetRules := rulesByFile[rel]
 		if len(targetRules) == 0 && len(step.Rules) > 0 {
 			targetRules = step.Rules
@@ -350,7 +385,7 @@ func checkTargetIntegrity(ctx context.Context, repoRoot string, step plan.Step, 
 	}
 }
 
-func checkMaskingExemptions(ctx context.Context, repoRoot, baseRef string, changed []string) CheckResult {
+func checkMaskingExemptionsAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA string, changed []string) CheckResult {
 	violations := []string{}
 	for _, rel := range changed {
 		if filepath.ToSlash(rel) == ".latis/feedback.json" {
@@ -358,7 +393,7 @@ func checkMaskingExemptions(ctx context.Context, repoRoot, baseRef string, chang
 		}
 	}
 
-	diffText, err := gitDiffUnifiedZero(ctx, repoRoot, baseRef, "HEAD")
+	diffText, err := gitDiffUnifiedZero(ctx, repoRoot, baseSHA, headCommitSHA)
 	if err != nil {
 		return CheckResult{
 			Name:   "masking-exemption-guard",
@@ -395,13 +430,27 @@ func checkMaskingExemptions(ctx context.Context, repoRoot, baseRef string, chang
 	}
 }
 
-func checkTargetFindingsResolved(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy) CheckResult {
+func checkTargetFindingsResolvedAtCommit(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy, headCommitSHA string) CheckResult {
+	if !gitWorkingTreeMatchesCommit(ctx, repoRoot, headCommitSHA) {
+		return CheckResult{
+			Name:   "target-findings",
+			Passed: false,
+			Error:  fmt.Sprintf("working tree drifted from bound commit %s before scan", shortSHA(headCommitSHA)),
+		}
+	}
 	scanRes, err := scanner.ScanRepo(ctx, repoRoot, pol)
 	if err != nil {
 		return CheckResult{
 			Name:   "target-findings",
 			Passed: false,
 			Error:  fmt.Sprintf("rescan repository: %v", err),
+		}
+	}
+	if !gitWorkingTreeMatchesCommit(ctx, repoRoot, headCommitSHA) {
+		return CheckResult{
+			Name:   "target-findings",
+			Passed: false,
+			Error:  fmt.Sprintf("working tree drifted from bound commit %s during scan", shortSHA(headCommitSHA)),
 		}
 	}
 
@@ -455,8 +504,8 @@ func checkTargetFindingsResolved(ctx context.Context, repoRoot string, step plan
 	}
 }
 
-func checkDiffGate(ctx context.Context, repoRoot, baseRef string, pol policy.Policy) CheckResult {
-	gitRange := baseRef + "..HEAD"
+func checkDiffGateAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA string, pol policy.Policy) CheckResult {
+	gitRange := baseSHA + ".." + headCommitSHA
 	cmdLabel := fmt.Sprintf("latis diff . --range %s --fail-on-compat", gitRange)
 	res, err := diffgate.EvaluateRange(ctx, repoRoot, gitRange, pol)
 	if err != nil {
@@ -489,7 +538,7 @@ func checkDiffGate(ctx context.Context, repoRoot, baseRef string, pol policy.Pol
 	}
 }
 
-func runLatisVerifyCmd(ctx context.Context, repoRoot, cmdStr string, step plan.Step, pol policy.Policy, checkedSSHD map[string]bool) []CheckResult {
+func runLatisVerifyCmd(ctx context.Context, repoRoot, cmdStr string, step plan.Step, pol policy.Policy, headTreeSHA string, checkedSSHD map[string]bool) []CheckResult {
 	fields, parseErr := splitCommandArgs(cmdStr)
 	if parseErr != nil {
 		return []CheckResult{{
@@ -530,7 +579,7 @@ func runLatisVerifyCmd(ctx context.Context, repoRoot, cmdStr string, step plan.S
 				if checkedSSHD != nil {
 					checkedSSHD[norm] = true
 				}
-				results = append(results, verifySSHDConfigCheck(ctx, repoRoot, rel, step, pol))
+				results = append(results, verifySSHDConfigCheckAtTree(ctx, repoRoot, rel, step, pol, headTreeSHA))
 			}
 			if added == 0 {
 				results = append(results, CheckResult{
@@ -556,7 +605,7 @@ func runLatisVerifyCmd(ctx context.Context, repoRoot, cmdStr string, step plan.S
 	return results
 }
 
-func verifySSHDConfigCheck(ctx context.Context, repoRoot, rel string, step plan.Step, pol policy.Policy) CheckResult {
+func verifySSHDConfigCheckAtTree(ctx context.Context, repoRoot, rel string, step plan.Step, pol policy.Policy, headTreeSHA string) CheckResult {
 	safeRel, relErr := sanitizeRepoRelPath(rel)
 	if relErr != nil {
 		return CheckResult{
@@ -567,7 +616,64 @@ func verifySSHDConfigCheck(ctx context.Context, repoRoot, rel string, step plan.
 		}
 	}
 	norm := filepath.ToSlash(safeRel)
-	full := filepath.Join(repoRoot, safeRel)
+
+	// Materialize the exact committed sshd_config bytes from headTreeSHA into an immutable temp file
+	// so sshd -T inspects the bound tree snapshot rather than a mutable working-tree path.
+	data, ok := gitShowFileBytes(ctx, repoRoot, headTreeSHA, norm)
+	if !ok {
+		return CheckResult{
+			Name:    "latis-verify-sshd",
+			Command: "latis verify --sshd-config " + rel,
+			Passed:  false,
+			Error:   fmt.Sprintf("unable to read %s from bound tree %s", norm, shortSHA(headTreeSHA)),
+		}
+	}
+	var preAssets []model.Asset
+	preFP, _ := scanner.ScanFileBytes(norm, data, pol, &preAssets)
+	if preFP.SSH.HasControlChar {
+		return CheckResult{
+			Name:    "latis-verify-sshd",
+			Command: "latis verify --sshd-config " + rel,
+			Passed:  false,
+			Error:   fmt.Sprintf("%s contains unsafe control characters in SSH directives", rel),
+		}
+	}
+	if preFP.SSH.HasInclude {
+		return CheckResult{
+			Name:    "latis-verify-sshd",
+			Command: "latis verify --sshd-config " + rel,
+			Passed:  false,
+			Error:   fmt.Sprintf("%s contains Include directive; refusing host-dependent or external include during verification", rel),
+		}
+	}
+	tmpCfg, tmpErr := os.CreateTemp("", "latis-sshd-cfg-*")
+	if tmpErr != nil {
+		return CheckResult{
+			Name:    "latis-verify-sshd",
+			Command: "latis verify --sshd-config " + rel,
+			Passed:  false,
+			Error:   fmt.Sprintf("create temp sshd_config snapshot: %v", tmpErr),
+		}
+	}
+	tmpPath := tmpCfg.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if _, writeErr := tmpCfg.Write(data); writeErr != nil {
+		_ = tmpCfg.Close()
+		return CheckResult{
+			Name:    "latis-verify-sshd",
+			Command: "latis verify --sshd-config " + rel,
+			Passed:  false,
+			Error:   fmt.Sprintf("write temp sshd_config snapshot: %v", writeErr),
+		}
+	}
+	if closeErr := tmpCfg.Close(); closeErr != nil {
+		return CheckResult{
+			Name:    "latis-verify-sshd",
+			Command: "latis verify --sshd-config " + rel,
+			Passed:  false,
+			Error:   fmt.Sprintf("close temp sshd_config snapshot: %v", closeErr),
+		}
+	}
 
 	needKEX := step.ID == "w2-ssh-kex" || slices.Contains(step.Rules, policy.RuleSSHKEX)
 	needHostKey := false
@@ -595,25 +701,23 @@ func verifySSHDConfigCheck(ctx context.Context, repoRoot, rel string, step plan.
 		needKEX = true
 	}
 
-	sshRes := verify.SSHConfig(ctx, full)
+	sshRes := verify.SSHConfig(ctx, tmpPath)
 	if sshRes.Error != "" {
 		// Older OpenSSH (< 10.6) rejects composite ML-DSA key types such as ssh-mldsa87-p384@openssh.com
 		// with "Bad key types". And hosts without openssh-server lack the sshd binary altogether.
 		// For SSH auth steps, fall back to our static OpenSSH parser (which enforces '=', first-value-wins,
-		// '+'/'^'/'-' modifiers, and Match scoping) only in those two cases.
+		// '+'/'^'/'-' modifiers, Match scoping, no Include directives, and no control characters) only in those two cases.
 		if !needKEX && (isFutureMLDSASSHDError(sshRes.Error) || isSSHDUnavailableError(sshRes.Error)) {
-			if data, readErr := os.ReadFile(full); readErr == nil {
-				var assets []model.Asset
-				fp, _ := scanner.ScanFileBytes(norm, data, pol, &assets)
-				hostOK := !needHostKey || fp.SSH.HasCompliantHostKey
-				pubOK := !needPubkey || (fp.SSH.HasCompliantPubkey && !fp.SSH.PubkeyOmitted)
-				if !fp.SSH.HasWeakAuth && hostOK && pubOK && (isSSHDUnavailableError(sshRes.Error) || hasMLDSASSHAsset(assets)) {
-					return CheckResult{
-						Name:    "latis-verify-sshd",
-						Command: "latis verify --sshd-config " + rel,
-						Passed:  true,
-						Output:  "validated via static OpenSSH parser (sshd -T unavailable or predates ML-DSA key types)",
-					}
+			var assets []model.Asset
+			fp, _ := scanner.ScanFileBytes(norm, data, pol, &assets)
+			hostOK := !needHostKey || fp.SSH.HasCompliantHostKey
+			pubOK := !needPubkey || (fp.SSH.HasCompliantPubkey && !fp.SSH.PubkeyOmitted)
+			if !fp.SSH.HasWeakAuth && !fp.SSH.HasInclude && !fp.SSH.HasControlChar && hostOK && pubOK && (isSSHDUnavailableError(sshRes.Error) || hasMLDSASSHAsset(assets)) {
+				return CheckResult{
+					Name:    "latis-verify-sshd",
+					Command: "latis verify --sshd-config " + rel,
+					Passed:  true,
+					Output:  "validated via static OpenSSH parser (sshd -T unavailable or predates ML-DSA key types)",
 				}
 			}
 		}

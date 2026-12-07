@@ -21,12 +21,14 @@ type gitFileChange struct {
 }
 
 func gitCommand(ctx context.Context, repoRoot string, args ...string) *exec.Cmd {
-	// Always disable repository git hooks for Latis's own git commands so an agent-planted
-	// hook in .git/hooks or core.hooksPath can never execute during verification, commit, or push.
-	fullArgs := make([]string, 0, len(args)+4)
-	fullArgs = append(fullArgs, "-c", "core.hooksPath=/dev/null", "-C", repoRoot)
+	// Always disable repository git hooks and replace objects for Latis's own git commands so an
+	// agent-planted hook or refs/replace entry can never execute or spoof verified blobs.
+	fullArgs := make([]string, 0, len(args)+5)
+	fullArgs = append(fullArgs, "--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-C", repoRoot)
 	fullArgs = append(fullArgs, args...)
-	return exec.CommandContext(ctx, "git", fullArgs...)
+	cmd := exec.CommandContext(ctx, "git", fullArgs...)
+	cmd.Env = append(os.Environ(), "GIT_NO_REPLACE_OBJECTS=1")
+	return cmd
 }
 
 func runGit(ctx context.Context, repoRoot string, args ...string) (string, error) {
@@ -75,13 +77,33 @@ func gitListLocalBranches(ctx context.Context, repoRoot string) (map[string]stri
 	return refs, nil
 }
 
-// gitMetaSnapshot captures .git/config and .git/hooks so agent tampering is detected and reverted.
+// gitListReplaceRefs returns a map of full ref name -> object SHA for all refs/replace/*.
+func gitListReplaceRefs(ctx context.Context, repoRoot string) (map[string]string, error) {
+	cmd := gitCommand(ctx, repoRoot, "for-each-ref", "--format=%(refname)%00%(objectname)%00", "refs/replace")
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("git for-each-ref refs/replace: %w", err)
+	}
+	refs := map[string]string{}
+	parts := bytes.Split(out, []byte{0})
+	for i := 0; i+1 < len(parts); i += 2 {
+		name := strings.TrimSpace(string(parts[i]))
+		sha := strings.TrimSpace(string(parts[i+1]))
+		if name != "" && sha != "" {
+			refs[name] = sha
+		}
+	}
+	return refs, nil
+}
+
+// gitMetaSnapshot captures .git/config, .git/hooks, and refs/replace so agent tampering is detected and reverted.
 type gitMetaSnapshot struct {
 	commonDir   string
 	configBytes []byte
 	configMode  fs.FileMode
 	hasConfig   bool
 	hooks       map[string]hookEntry
+	replaceRefs map[string]string
 }
 
 type hookEntry struct {
@@ -108,8 +130,9 @@ func captureGitMetaSnapshot(ctx context.Context, repoRoot string) (gitMetaSnapsh
 		return gitMetaSnapshot{}, err
 	}
 	snap := gitMetaSnapshot{
-		commonDir: commonDir,
-		hooks:     map[string]hookEntry{},
+		commonDir:   commonDir,
+		hooks:       map[string]hookEntry{},
+		replaceRefs: map[string]string{},
 	}
 
 	cfgPath := filepath.Join(commonDir, "config")
@@ -124,6 +147,9 @@ func captureGitMetaSnapshot(ctx context.Context, repoRoot string) (gitMetaSnapsh
 	hooksDir := filepath.Join(commonDir, "hooks")
 	if entries, walkErr := readHooksTree(hooksDir); walkErr == nil {
 		snap.hooks = entries
+	}
+	if replRefs, replErr := gitListReplaceRefs(ctx, repoRoot); replErr == nil {
+		snap.replaceRefs = replRefs
 	}
 	return snap, nil
 }
@@ -180,7 +206,7 @@ func readHooksTree(hooksDir string) (map[string]hookEntry, error) {
 	return out, err
 }
 
-func checkGitMetaSnapshot(snap gitMetaSnapshot) string {
+func checkGitMetaSnapshot(ctx context.Context, repoRoot string, snap gitMetaSnapshot) string {
 	if snap.commonDir == "" {
 		return ""
 	}
@@ -212,10 +238,30 @@ func checkGitMetaSnapshot(snap gitMetaSnapshot) string {
 		sort.Strings(changed)
 		return fmt.Sprintf("agent modified shared .git/hooks (%s)", strings.Join(changed, ", "))
 	}
+
+	curReplace, replErr := gitListReplaceRefs(ctx, repoRoot)
+	if replErr != nil {
+		return fmt.Sprintf("inspect refs/replace: %v", replErr)
+	}
+	var changedReplace []string
+	for ref, sha := range curReplace {
+		if origSHA, ok := snap.replaceRefs[ref]; !ok || origSHA != sha {
+			changedReplace = append(changedReplace, ref)
+		}
+	}
+	for ref := range snap.replaceRefs {
+		if _, ok := curReplace[ref]; !ok {
+			changedReplace = append(changedReplace, ref)
+		}
+	}
+	if len(changedReplace) > 0 {
+		sort.Strings(changedReplace)
+		return fmt.Sprintf("agent modified refs/replace (%s)", strings.Join(changedReplace, ", "))
+	}
 	return ""
 }
 
-func restoreGitMetaSnapshot(snap gitMetaSnapshot) error {
+func restoreGitMetaSnapshot(ctx context.Context, repoRoot string, snap gitMetaSnapshot) error {
 	if snap.commonDir == "" {
 		return nil
 	}
@@ -266,6 +312,26 @@ func restoreGitMetaSnapshot(snap gitMetaSnapshot) error {
 		}
 		if writeErr := os.WriteFile(targetPath, orig.data, mode); writeErr != nil {
 			errs = append(errs, fmt.Sprintf("restore hook %s: %v", rel, writeErr))
+		}
+	}
+
+	curReplace, replErr := gitListReplaceRefs(ctx, repoRoot)
+	if replErr != nil {
+		errs = append(errs, fmt.Sprintf("inspect refs/replace during restore: %v", replErr))
+	} else {
+		for ref := range curReplace {
+			if _, ok := snap.replaceRefs[ref]; !ok {
+				if _, delErr := runGit(ctx, repoRoot, "update-ref", "-d", ref); delErr != nil {
+					errs = append(errs, fmt.Sprintf("remove %s: %v", ref, delErr))
+				}
+			}
+		}
+		for ref, origSHA := range snap.replaceRefs {
+			if curReplace[ref] != origSHA {
+				if _, setErr := runGit(ctx, repoRoot, "update-ref", ref, origSHA); setErr != nil {
+					errs = append(errs, fmt.Sprintf("restore %s: %v", ref, setErr))
+				}
+			}
 		}
 	}
 	if len(errs) > 0 {
@@ -336,7 +402,8 @@ func gitRestorePrimaryHead(ctx context.Context, repoRoot string, want primaryHea
 
 // gitRestorePrimaryTrackedEdits preserves any tracked primary working-tree or index
 // modifications under refs/latis/preserved/primary-dirty-<short> and restores tracked
-// files back to HEAD without deleting untracked user files.
+// files back to HEAD without deleting untracked user files. If preservation fails, it
+// refuses to discard the working-tree edits.
 func gitRestorePrimaryTrackedEdits(ctx context.Context, repoRoot string, want primaryHeadState) string {
 	cur := gitCapturePrimaryHead(ctx, repoRoot)
 	if cur.symbolicBranch != want.symbolicBranch || cur.commitSHA != want.commitSHA || cur.commitSHA == "" {
@@ -347,19 +414,29 @@ func gitRestorePrimaryTrackedEdits(ctx context.Context, repoRoot string, want pr
 	if wtErr == nil && idxErr == nil {
 		return ""
 	}
-	preservedRef := ""
-	if stashSHA, stashErr := runGit(ctx, repoRoot, "stash", "create", "latis-preserved-primary-dirty"); stashErr == nil && stashSHA != "" {
-		preservedRef = "refs/latis/preserved/primary-dirty-" + shortSHA(stashSHA)
-		_, _ = runGit(ctx, repoRoot, "update-ref", preservedRef, stashSHA)
+	stashArgs := []string{"-c", "commit.gpgsign=false"}
+	if name, _ := runGit(ctx, repoRoot, "config", "user.name"); name == "" {
+		stashArgs = append(stashArgs, "-c", "user.name=Latis")
 	}
-	_, _ = runGit(ctx, repoRoot, "reset", "-q", "HEAD")
+	if email, _ := runGit(ctx, repoRoot, "config", "user.email"); email == "" {
+		stashArgs = append(stashArgs, "-c", "user.email=latis@local")
+	}
+	stashArgs = append(stashArgs, "stash", "create", "latis-preserved-primary-dirty")
+	stashSHA, stashErr := runGit(ctx, repoRoot, stashArgs...)
+	if stashErr != nil || stashSHA == "" {
+		return fmt.Sprintf("refused to restore tracked primary files because dirty edits could not be preserved: %v", stashErr)
+	}
+	preservedRef := "refs/latis/preserved/primary-dirty-" + shortSHA(stashSHA)
+	if _, refErr := runGit(ctx, repoRoot, "update-ref", preservedRef, stashSHA); refErr != nil {
+		return fmt.Sprintf("refused to restore tracked primary files because preservation ref %s could not be written: %v", preservedRef, refErr)
+	}
+	if _, resetErr := runGit(ctx, repoRoot, "reset", "-q", "HEAD"); resetErr != nil {
+		return fmt.Sprintf("restore tracked primary index (dirty diff preserved at %s): %v", preservedRef, resetErr)
+	}
 	if _, coErr := runGit(ctx, repoRoot, "checkout", "--", "."); coErr != nil {
-		return fmt.Sprintf("restore tracked primary files: %v", coErr)
+		return fmt.Sprintf("restore tracked primary files (dirty diff preserved at %s): %v", preservedRef, coErr)
 	}
-	if preservedRef != "" {
-		return fmt.Sprintf("restored tracked primary files (dirty diff preserved at %s)", preservedRef)
-	}
-	return ""
+	return fmt.Sprintf("restored tracked primary files (dirty diff preserved at %s)", preservedRef)
 }
 
 func gitHasRemote(ctx context.Context, repoRoot, remote string) bool {
@@ -556,22 +633,36 @@ func gitCommitWorkingTree(ctx context.Context, repoRoot, message string) (bool, 
 	return true, nil
 }
 
-// gitSquashOntoBasePlumbing builds the squashed commit directly from verifiedTreeSHA
-// using hook-free git plumbing (commit-tree + update-ref) and asserts tree equality.
-func gitSquashOntoBasePlumbing(ctx context.Context, repoRoot, wtDir, branch, baseSHA, verifiedTreeSHA, message string) (string, error) {
+// gitSquashOntoBasePlumbing builds the squashed commit directly from the pre-verified
+// verifiedTreeSHA using hook-free git plumbing (commit-tree + atomic compare-and-swap update-ref)
+// against expectedStepSHA and asserts tree equality throughout.
+func gitSquashOntoBasePlumbing(ctx context.Context, repoRoot, wtDir, branch, baseSHA, expectedStepSHA, verifiedTreeSHA, message string) (string, error) {
+	if expectedStepSHA == "" || verifiedTreeSHA == "" {
+		return "", errors.New("verified commit SHA and tree SHA are required before squash")
+	}
+	if expectedStepSHA == baseSHA {
+		return "", errors.New("no commits above base branch to squash")
+	}
 	headSHA, err := gitRevParse(ctx, wtDir, "HEAD")
 	if err != nil {
 		return "", err
 	}
-	if headSHA == baseSHA {
-		return "", errors.New("no commits above base branch to squash")
+	if headSHA != expectedStepSHA {
+		return "", fmt.Errorf("worktree HEAD %s drifted from verified commit %s before squash", headSHA, expectedStepSHA)
 	}
-	curTree, err := gitRevParse(ctx, wtDir, "HEAD^{tree}")
+	branchSHA, err := gitRevParse(ctx, repoRoot, "refs/heads/"+branch)
+	if err != nil {
+		return "", err
+	}
+	if branchSHA != expectedStepSHA {
+		return "", fmt.Errorf("step branch %s moved from verified commit %s to %s before squash", branch, expectedStepSHA, branchSHA)
+	}
+	curTree, err := gitRevParse(ctx, wtDir, expectedStepSHA+"^{tree}")
 	if err != nil {
 		return "", err
 	}
 	if curTree != verifiedTreeSHA {
-		return "", fmt.Errorf("worktree tree %s drifted from verified tree %s before squash", curTree, verifiedTreeSHA)
+		return "", fmt.Errorf("verified commit %s tree %s drifted from expected tree %s before squash", expectedStepSHA, curTree, verifiedTreeSHA)
 	}
 
 	commitArgs := []string{"-c", "commit.gpgsign=false"}
@@ -595,8 +686,10 @@ func gitSquashOntoBasePlumbing(ctx context.Context, repoRoot, wtDir, branch, bas
 		return "", fmt.Errorf("squashed commit %s has tree %s, expected verified tree %s", newSHA, squashedTree, verifiedTreeSHA)
 	}
 
-	if _, err := runGit(ctx, repoRoot, "update-ref", "refs/heads/"+branch, newSHA); err != nil {
-		return "", err
+	// Compare-and-swap update-ref refuses to overwrite refs/heads/<branch> if anything moved it
+	// off expectedStepSHA between verification and squash.
+	if _, err := runGit(ctx, repoRoot, "update-ref", "refs/heads/"+branch, newSHA, expectedStepSHA); err != nil {
+		return "", fmt.Errorf("atomic branch update for %s failed (ref moved off %s): %w", branch, shortSHA(expectedStepSHA), err)
 	}
 	_, _ = runGit(ctx, wtDir, "reset", "--hard", "-q", newSHA)
 	return newSHA, nil

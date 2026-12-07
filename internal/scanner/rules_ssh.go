@@ -14,17 +14,36 @@ func isSSHConfigPath(relPath string) bool {
 	return strings.HasPrefix(base, "sshd_config") || strings.HasPrefix(base, "ssh_config") || strings.Contains(strings.ToLower(relPath), "/ssh/")
 }
 
-// parseSSHDirective parses an OpenSSH config line according to sshd_config(5):
-// keywords are case-insensitive and separated from arguments by whitespace or
-// optional whitespace around a single '='.
+func isSSHWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+// hasSSHControlChar reports whether line contains any ASCII control byte other than tab
+// (after stripping at most one trailing CR for standard CRLF line endings).
+func hasSSHControlChar(line string) bool {
+	trimmed := strings.TrimSuffix(line, "\r")
+	for i := 0; i < len(trimmed); i++ {
+		b := trimmed[i]
+		if (b < 0x20 && b != '\t') || b == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// parseSSHDirective parses an OpenSSH config line according to sshd_config(5) and
+// OpenSSH's WHITESPACE (" \t\r\n") tokeniser: keywords are case-insensitive and
+// separated from arguments by whitespace (including CR) or optional whitespace around '='.
 func parseSSHDirective(line string) (keyword, value string, ok bool) {
-	s := strings.TrimSpace(line)
+	s := strings.TrimFunc(line, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\r' || r == '\n'
+	})
 	if s == "" || strings.HasPrefix(s, "#") {
 		return "", "", false
 	}
 
 	i := 0
-	for i < len(s) && s[i] != ' ' && s[i] != '\t' && s[i] != '=' {
+	for i < len(s) && !isSSHWhitespace(s[i]) && s[i] != '=' {
 		i++
 	}
 	if i == 0 || i >= len(s) {
@@ -35,12 +54,12 @@ func parseSSHDirective(line string) (keyword, value string, ok bool) {
 
 	// Skip whitespace before optional '='.
 	j := 0
-	for j < len(rest) && (rest[j] == ' ' || rest[j] == '\t') {
+	for j < len(rest) && isSSHWhitespace(rest[j]) {
 		j++
 	}
 	if j < len(rest) && rest[j] == '=' {
 		j++
-		for j < len(rest) && (rest[j] == ' ' || rest[j] == '\t') {
+		for j < len(rest) && isSSHWhitespace(rest[j]) {
 			j++
 		}
 	} else if j == 0 {
@@ -60,9 +79,9 @@ func parseSSHDirective(line string) (keyword, value string, ok bool) {
 		return keyword, strings.TrimSpace(rest[1:]), true
 	}
 
-	// Unquoted single-token value (stops at whitespace or '#').
+	// Unquoted single-token value (stops at OpenSSH whitespace or '#').
 	k := 0
-	for k < len(rest) && rest[k] != ' ' && rest[k] != '\t' && rest[k] != '#' {
+	for k < len(rest) && !isSSHWhitespace(rest[k]) && rest[k] != '#' {
 		k++
 	}
 	value = strings.TrimSpace(rest[:k])
@@ -77,21 +96,37 @@ func scanSSHConfig(relPath string, lines []string, pol policy.Policy, fp *model.
 	hasGlobalPubkeyDirective := false
 	hasAnySSHDirective := false
 	inMatchBlock := false
+	seenGlobalInclude := false
 	seenGlobalKex := false
 	seenGlobalHostKey := false
 	seenGlobalPubkey := false
 
 	for idx, line := range lines {
 		lineNo := idx + 1
+		lineHasCtrl := hasSSHControlChar(line)
 		kw, val, ok := parseSSHDirective(line)
 		if !ok {
+			if lineHasCtrl && strings.TrimSpace(line) != "" && !strings.HasPrefix(strings.TrimSpace(line), "#") {
+				fp.SSH.HasControlChar = true
+			}
 			continue
+		}
+		if lineHasCtrl {
+			fp.SSH.HasControlChar = true
 		}
 		if kw == "match" {
 			inMatchBlock = true
 			continue
 		}
+		if kw == "include" {
+			fp.SSH.HasInclude = true
+			if !inMatchBlock {
+				seenGlobalInclude = true
+			}
+			continue
+		}
 		exempt, exemptNote := hasInlineExemption(line)
+		allowPositive := !lineHasCtrl && !seenGlobalInclude
 
 		switch kw {
 		case "kexalgorithms":
@@ -113,7 +148,7 @@ func scanSSHConfig(relPath string, lines []string, pol policy.Policy, fp *model.
 			}
 
 			if hasMLKEM {
-				if isFirstGlobal {
+				if isFirstGlobal && allowPositive {
 					fp.SSH.HasMLKEMKEX = true
 					*assets = append(*assets, model.Asset{
 						BomRef:           fmt.Sprintf("alg:%s:%d:ssh-kex", relPath, lineNo),
@@ -202,7 +237,7 @@ func scanSSHConfig(relPath string, lines []string, pol policy.Policy, fp *model.
 					ExemptNote:  exemptNote,
 					IsTest:      isTest,
 				})
-			} else if isFirstGlobal && pol.IsCompliantPosture(d.Posture) {
+			} else if isFirstGlobal && allowPositive && pol.IsCompliantPosture(d.Posture) {
 				fp.SSH.HasCompliantHostKey = true
 			}
 
@@ -242,7 +277,7 @@ func scanSSHConfig(relPath string, lines []string, pol policy.Policy, fp *model.
 					ExemptNote:  exemptNote,
 					IsTest:      isTest,
 				})
-			} else if isFirstGlobal && pol.IsCompliantPosture(d.Posture) {
+			} else if isFirstGlobal && allowPositive && pol.IsCompliantPosture(d.Posture) {
 				fp.SSH.HasCompliantPubkey = true
 			}
 		}

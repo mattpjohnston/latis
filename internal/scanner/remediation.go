@@ -51,7 +51,12 @@ func VerifyFileRemediation(
 	}
 
 	ext := strings.ToLower(path.Ext(rel))
-	if !isValidStructuredIaC(rel, headBytes) || !isValidAppAST(ext, headBytes) {
+	if ext == ".py" {
+		if enc, bad := pythonNonUTF8CodingCookie(headBytes); bad {
+			return fmt.Sprintf("%s declares unsupported non-UTF-8 Python encoding %q (PEP 263) and cannot be positively verified", rel, enc)
+		}
+	}
+	if !isValidStructuredIaC(rel, headBytes) || !isValidProxyConfig(rel, headBytes) || !isValidAppAST(ext, headBytes) {
 		return fmt.Sprintf("%s has syntax errors and cannot be positively verified", rel)
 	}
 
@@ -68,6 +73,12 @@ func VerifyFileRemediation(
 	}
 
 	if ruleSet[policy.RuleSSHKEX] {
+		if headPosture.SSH.HasControlChar {
+			return fmt.Sprintf("%s contains unsafe control characters in SSH directives", rel)
+		}
+		if headPosture.SSH.HasInclude {
+			return fmt.Sprintf("%s uses an SSH Include directive whose deploy-host effective config cannot be proven statically", rel)
+		}
 		if !headPosture.SSH.HasMLKEMKEX || headPosture.SSH.HasClassicalOnlyKEX {
 			return fmt.Sprintf("%s lacks positive ML-KEM OpenSSH KexAlgorithms posture after remediation", rel)
 		}
@@ -164,6 +175,12 @@ func verifyTLSKEXRemediation(
 }
 
 func verifySSHAuthRemediation(rel string, basePosture, headPosture model.FilePosture, pol policy.Policy) string {
+	if headPosture.SSH.HasControlChar {
+		return fmt.Sprintf("%s contains unsafe control characters in SSH directives", rel)
+	}
+	if headPosture.SSH.HasInclude {
+		return fmt.Sprintf("%s uses an SSH Include directive whose deploy-host effective config cannot be proven statically", rel)
+	}
 	if headPosture.SSH.HasWeakAuth {
 		return fmt.Sprintf("%s still permits non-compliant SSH authentication algorithms under %s", rel, pol.Profile)
 	}

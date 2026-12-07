@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // CanonicalCLIAdapters lists supported local coding-agent CLIs in auto-detection priority order.
@@ -101,7 +102,7 @@ func (r *CLIRunner) Run(ctx context.Context, req AgentRequest) (AgentResponse, e
 	cmd.Dir = req.RepoRoot
 	cmd.Env = append(os.Environ(), stepEnv(req, promptPath)...)
 
-	out, runErr := cmd.CombinedOutput()
+	out, runErr := runAgentCommand(cmd)
 	resp := AgentResponse{Output: truncateText(string(out), 8192)}
 	if runErr != nil {
 		return resp, fmt.Errorf("%s CLI failed: %w", r.adapter, runErr)
@@ -176,12 +177,35 @@ func (r *CommandRunner) Run(ctx context.Context, req AgentRequest) (AgentRespons
 		cmd.Stdin = bytes.NewBufferString(req.Prompt)
 	}
 
-	out, runErr := cmd.CombinedOutput()
+	out, runErr := runAgentCommand(cmd)
 	resp := AgentResponse{Output: truncateText(string(out), 8192)}
 	if runErr != nil {
 		return resp, fmt.Errorf("agent-cmd failed: %w", runErr)
 	}
 	return resp, nil
+}
+
+// runAgentCommand executes an agent command in its own process group and terminates
+// the entire process group before returning so lingering child helpers cannot race
+// with deterministic verification.
+func runAgentCommand(cmd *exec.Cmd) ([]byte, error) {
+	setAgentProcessGroup(cmd)
+	cmd.Cancel = func() error {
+		killAgentProcessGroup(cmd)
+		return nil
+	}
+	cmd.WaitDelay = 2 * time.Second
+
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	err := cmd.Wait()
+	killAgentProcessGroup(cmd)
+	return out.Bytes(), err
 }
 
 func stepEnv(req AgentRequest, promptPath string) []string {

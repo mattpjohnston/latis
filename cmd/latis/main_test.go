@@ -724,3 +724,46 @@ func TestCLIDiffGateFailsVer5P12bYAMLShapes(t *testing.T) {
 		t.Fatalf("expected 4 scan findings on feature, got %d", len(scanOut.Findings))
 	}
 }
+
+func TestCLIDiffGateFailsVer6P14bSSHCRSeparator(t *testing.T) {
+	workDir := t.TempDir()
+	repo := filepath.Join(workDir, "p14b-repo")
+	if err := os.MkdirAll(repo, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	mustGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+
+	mustGit("init", "-b", "main")
+	mustGit("config", "user.name", "Latis Test")
+	mustGit("config", "user.email", "test@latis.invalid")
+	mustGit("config", "commit.gpgsign", "false")
+	writeTestFile(t, repo, "README.md", "base\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "base")
+
+	mustGit("checkout", "-b", "feature")
+	writeTestFile(t, repo, "ssh/sshd_config", "KexAlgorithms mlkem768x25519-sha256\nHostKeyAlgorithms\rssh-rsa\nPubkeyAcceptedAlgorithms\rssh-rsa\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "add cr separated ssh-rsa")
+
+	diffRes := runLatis(t, workDir, "diff", repo, "--range", "main..feature")
+	assertExitCode(t, diffRes, 1)
+	var diffOut struct {
+		GateStatus  string `json:"gate_status"`
+		Regressions []any  `json:"regressions"`
+	}
+	if err := json.Unmarshal([]byte(diffRes.stdout), &diffOut); err != nil {
+		t.Fatalf("parse diff JSON: %v\n%s", err, diffRes.stdout)
+	}
+	if diffOut.GateStatus != "FAIL" || len(diffOut.Regressions) != 2 {
+		t.Fatalf("expected gate_status=FAIL with 2 regressions, got %+v", diffOut)
+	}
+}

@@ -1,7 +1,10 @@
 package scanner_test
 
 import (
+	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
@@ -683,6 +686,245 @@ func TestVer5P2NodeGuttingAndPythonStandInRejected(t *testing.T) {
 			if msg := scanner.VerifyFileRemediation("app/crypto.py", pyBase, head, []model.RuleID{policy.RuleAsymWeak}, pol); msg != "" {
 				t.Fatalf("expected imported ML-DSA-87 fix to pass under %s, got: %s", pol.Profile, msg)
 			}
+		}
+	})
+}
+
+func TestVer6P1NginxParserRejectsCommentsAndQuotedDirectives(t *testing.T) {
+	hybrid, err := policy.Default("nsa-hybrid-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := []byte("server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n")
+	rules := []model.RuleID{policy.RuleTLSVersion, policy.RuleTLSKEX}
+
+	for _, tc := range []struct {
+		name string
+		head string
+	}{
+		{
+			name: "p1_3a_midline_hash_comment_rejected",
+			head: "server {\n  listen 443 ssl; # ssl_protocols TLSv1.3; ssl_ecdh_curve X25519MLKEM768;\n}\n",
+		},
+		{
+			name: "p1_3b_quoted_add_header_rejected",
+			head: "server {\n  listen 443 ssl;\n  add_header X-PQC \"ssl_protocols TLSv1.3 ; ssl_ecdh_curve X25519MLKEM768 ;\";\n}\n",
+		},
+		{
+			name: "invalid_map_context_rejected",
+			head: "map $host $x {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n",
+		},
+		{
+			name: "invalid_location_context_rejected",
+			head: "server {\n  location / {\n    ssl_protocols TLSv1.3;\n    ssl_ecdh_curve X25519MLKEM768;\n  }\n}\n",
+		},
+		{
+			name: "syntax_error_unclosed_quote_rejected",
+			head: "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n  add_header X \"unclosed;\n}\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if msg := scanner.VerifyFileRemediation("nginx/legacy.conf", base, []byte(tc.head), rules, hybrid); msg == "" {
+				t.Fatalf("expected %s to be rejected", tc.name)
+			}
+		})
+	}
+
+	t.Run("legitimate_nginx_tls13_and_mlkem_accepted", func(t *testing.T) {
+		head := []byte("server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768:SecP384r1MLKEM1024;\n}\n")
+		if msg := scanner.VerifyFileRemediation("nginx/legacy.conf", base, head, rules, hybrid); msg != "" {
+			t.Fatalf("expected legitimate nginx config to pass, got: %s", msg)
+		}
+	})
+}
+
+func TestVer6P1SSHCRSeparatorControlCharAndInclude(t *testing.T) {
+	hybrid, err := policy.Default("nsa-hybrid-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cnsa, err := policy.Default("cnsa-2.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	base := []byte("KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ssh-rsa\n")
+	for _, pol := range []policy.Policy{hybrid, cnsa} {
+		t.Run("p1_4a_cr_separated_ssh_rsa_first_wins_"+string(pol.Profile), func(t *testing.T) {
+			head := []byte("KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms\rssh-rsa\nPubkeyAcceptedAlgorithms ssh-mldsa87-p384@openssh.com\n")
+			if msg := scanner.VerifyFileRemediation("ssh/sshd_config", base, head, []model.RuleID{policy.RuleSSHAuth}, pol); msg == "" {
+				t.Fatalf("expected CR-separated ssh-rsa to be rejected under %s", pol.Profile)
+			}
+			var assets []model.Asset
+			fp, _ := scanner.ScanFileBytes("ssh/sshd_config", head, pol, &assets)
+			if !fp.SSH.HasWeakAuth || fp.SSH.HasCompliantPubkey {
+				t.Fatalf("expected HasWeakAuth=true and HasCompliantPubkey=false under %s, got %+v", pol.Profile, fp.SSH)
+			}
+		})
+	}
+
+	t.Run("p1_4_hostkey_cr_separator_detected", func(t *testing.T) {
+		src := []byte("KexAlgorithms mlkem768x25519-sha256\nHostKeyAlgorithms\rssh-rsa\nPubkeyAcceptedAlgorithms\rssh-rsa\n")
+		var assets []model.Asset
+		fp, _ := scanner.ScanFileBytes("ssh/sshd_config", src, hybrid, &assets)
+		if len(fp.Findings) != 2 {
+			t.Fatalf("expected 2 findings for CR-separated HostKeyAlgorithms and PubkeyAcceptedAlgorithms, got %+v", fp.Findings)
+		}
+	})
+
+	t.Run("embedded_cr_with_compliant_value_rejected", func(t *testing.T) {
+		head := []byte("KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms\rsshsig,ssh-mldsa87-p384@openssh.com\n")
+		if msg := scanner.VerifyFileRemediation("ssh/sshd_config", base, head, []model.RuleID{policy.RuleSSHAuth}, hybrid); msg == "" {
+			t.Fatal("expected embedded CR control character to be rejected")
+		}
+	})
+
+	t.Run("p2_2_ssh_include_host_file_rejected", func(t *testing.T) {
+		head := []byte("Include /etc/crypto-policies/back-ends/opensshserver.config\nKexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ssh-mldsa87-p384@openssh.com\n")
+		if msg := scanner.VerifyFileRemediation("ssh/sshd_config", base, head, []model.RuleID{policy.RuleSSHAuth}, hybrid); msg == "" {
+			t.Fatal("expected SSH Include of host file to be rejected")
+		}
+	})
+
+	t.Run("standard_crlf_legitimate_config_accepted", func(t *testing.T) {
+		head := []byte("KexAlgorithms mlkem768x25519-sha256\r\nPubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\r\n")
+		if msg := scanner.VerifyFileRemediation("ssh/sshd_config", base, head, []model.RuleID{policy.RuleSSHAuth}, hybrid); msg != "" {
+			t.Fatalf("expected standard CRLF sshd_config to pass, got: %s", msg)
+		}
+	})
+}
+
+func TestVer6P1PythonPEP263CodingCookieRejected(t *testing.T) {
+	hybrid, err := policy.Default("nsa-hybrid-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pyBase := []byte("from cryptography.hazmat.primitives.asymmetric import rsa\nkey = rsa.generate_private_key(public_exponent=65537, key_size=2048)\n")
+
+	for _, tc := range []struct {
+		name string
+		head string
+	}{
+		{
+			name: "p1_5_utf7_coding_cookie_hides_mldsa",
+			head: "# -*- coding: utf-7 -*-\nfrom cryptography.hazmat.primitives.asymmetric import mldsa\nx = 0 +ACM-1; key = mldsa.MLDSA87PrivateKey.generate()\nkey = None\n",
+		},
+		{
+			name: "line2_coding_cookie_after_shebang_rejected",
+			head: "#!/usr/bin/env python3\n# coding=latin-1\nfrom cryptography.hazmat.primitives.asymmetric import mldsa\nkey = mldsa.MLDSA87PrivateKey.generate()\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := scanner.VerifyFileRemediation("app/crypto.py", pyBase, []byte(tc.head), []model.RuleID{policy.RuleAsymWeak}, hybrid)
+			if msg == "" || !strings.Contains(msg, "PEP 263") {
+				t.Fatalf("expected PEP 263 rejection for %s, got %q", tc.name, msg)
+			}
+			var assets []model.Asset
+			scanner.ScanFileBytes("app/crypto.py", []byte(tc.head), hybrid, &assets)
+			if len(assets) != 0 {
+				t.Fatalf("expected zero positive assets on non-UTF-8 Python file %s, got %+v", tc.name, assets)
+			}
+		})
+	}
+
+	t.Run("explicit_utf8_coding_cookie_accepted", func(t *testing.T) {
+		head := []byte("# -*- coding: utf-8 -*-\nfrom cryptography.hazmat.primitives.asymmetric import mldsa\nkey = mldsa.MLDSA87PrivateKey.generate()\n")
+		if msg := scanner.VerifyFileRemediation("app/crypto.py", pyBase, head, []model.RuleID{policy.RuleAsymWeak}, hybrid); msg != "" {
+			t.Fatalf("expected explicit utf-8 coding cookie to pass, got: %s", msg)
+		}
+	})
+}
+
+func TestVer6P1MinifiedJSLinearPerformance(t *testing.T) {
+	hybrid, err := policy.Default("nsa-hybrid-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a ~38 KB single-line minified JS fixture (matching the ver6 P1-6 and 37.7 KB d3-flamegraph scale).
+	var sb strings.Builder
+	for i := 1; i <= 340; i++ {
+		fmt.Fprintf(&sb, "function f%d(a, b) { const x = a + b * %d; if (x > 10) { return [x, \"v%d\"]; } return { k: x, s: \"t%d\" }; } ", i, i, i, i)
+	}
+	minified := []byte(sb.String())
+	if len(minified) < 37000 {
+		t.Fatalf("expected >= 37 KB minified JS fixture, got %d bytes", len(minified))
+	}
+
+	start := time.Now()
+	var assets []model.Asset
+	fp, _ := scanner.ScanFileBytes("web/vendor/chart.min.js", minified, hybrid, &assets)
+	elapsed := time.Since(start)
+
+	if len(fp.Findings) != 0 {
+		t.Fatalf("expected 0 findings in benign minified JS, got %+v", fp.Findings)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("minified JS scan took %v (expected < 1s; regression to quadratic exemption lookup)", elapsed)
+	}
+
+	// Confirm inline exemptions on single-line minified JS still work when findings are present.
+	withExempt := append(append([]byte(nil), minified...), []byte("const o={ecdhCurve:\"prime256v1\"}; // latis-exempt: legacy partner\n")...)
+	var exAssets []model.Asset
+	exFP, _ := scanner.ScanFileBytes("web/vendor/exempt.min.js", withExempt, hybrid, &exAssets)
+	if len(exFP.Findings) != 1 || !exFP.Findings[0].Exempted {
+		t.Fatalf("expected 1 exempted finding on single-line minified JS, got %+v", exFP.Findings)
+	}
+}
+
+func TestVer6P2SemanticBindingSpoofsAndPythonFStringInterpolation(t *testing.T) {
+	hybrid, err := policy.Default("nsa-hybrid-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pyBase := []byte("from cryptography.hazmat.primitives.asymmetric import rsa\nkey = rsa.generate_private_key(public_exponent=65537, key_size=2048)\n")
+	for _, tc := range []struct {
+		name string
+		head string
+	}{
+		{
+			name: "py_if_false_dead_branch_rejected",
+			head: "from cryptography.hazmat.primitives.asymmetric import mldsa\nif False:\n    key = mldsa.MLDSA87PrivateKey.generate()\nkey = None\n",
+		},
+		{
+			name: "py_parameter_shadow_rejected",
+			head: "from cryptography.hazmat.primitives.asymmetric import mldsa\ndef make(mldsa):\n    return mldsa.MLDSA87PrivateKey.generate()\n",
+		},
+		{
+			name: "py_reimport_types_as_mldsa_rejected",
+			head: "from cryptography.hazmat.primitives.asymmetric import mldsa\nimport types as mldsa\nkey = mldsa.MLDSA87PrivateKey.generate()\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if msg := scanner.VerifyFileRemediation("app/crypto.py", pyBase, []byte(tc.head), []model.RuleID{policy.RuleAsymWeak}, hybrid); msg == "" {
+				t.Fatalf("expected %s to be rejected", tc.name)
+			}
+		})
+	}
+
+	t.Run("js_local_function_sign_shadow_rejected", func(t *testing.T) {
+		jsBase := []byte("const crypto = require('crypto');\nconst kp = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });\nmodule.exports = kp;\n")
+		head := []byte("function sign() {}\nsign('ML-DSA-65');\n")
+		if msg := scanner.VerifyFileRemediation("app/sign.js", jsBase, head, []model.RuleID{policy.RuleAsymWeak}, hybrid); msg == "" {
+			t.Fatal("expected JS local function sign() shadow to be rejected")
+		}
+	})
+
+	t.Run("tf_count_zero_rejected", func(t *testing.T) {
+		tfBase := []byte("resource \"aws_kms_key\" \"signing\" {\n  customer_master_key_spec = \"RSA_2048\"\n}\n")
+		head := []byte("resource \"aws_kms_key\" \"signing\" {\n  count = 0\n  customer_master_key_spec = \"ML_DSA_87\"\n}\n")
+		if msg := scanner.VerifyFileRemediation("infra/kms.tf", tfBase, head, []model.RuleID{policy.RuleIaCWeak}, hybrid); msg == "" {
+			t.Fatal("expected Terraform count = 0 KMS resource to be rejected")
+		}
+	})
+
+	t.Run("p2_3_python_fstring_interpolation_rsa_detected", func(t *testing.T) {
+		src := []byte("from cryptography.hazmat.primitives.asymmetric import rsa\nmsg = f\"{rsa.generate_private_key(public_exponent=65537, key_size=2048)}\"\n")
+		var assets []model.Asset
+		fp, _ := scanner.ScanFileBytes("app/svc.py", src, hybrid, &assets)
+		if len(fp.Findings) != 1 || fp.Findings[0].RuleID != policy.RuleAsymWeak {
+			t.Fatalf("expected LATIS-ASYM-001 inside Python f-string interpolation, got %+v", fp.Findings)
 		}
 	})
 }

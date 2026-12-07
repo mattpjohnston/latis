@@ -185,7 +185,7 @@ func ScanFileBytes(relPath string, data []byte, pol policy.Policy, assets *[]mod
 	lines := strings.Split(content, "\n")
 
 	if isProxyConfigPath(relPath) {
-		scanProxyTLSConfig(relPath, lines, &fp, assets)
+		scanProxyTLSConfig(relPath, data, lines, &fp, assets)
 	}
 	if isSSHConfigPath(relPath) {
 		scanSSHConfig(relPath, lines, pol, &fp, assets)
@@ -240,8 +240,41 @@ func hasInlineExemption(line string) (bool, string) {
 	return false, ""
 }
 
+type lineExemption struct {
+	exempt bool
+	note   string
+}
+
+// fileExemptionCache computes inline exemption annotations at most once per source line
+// so AST walks over single-line or minified files remain O(file_bytes) instead of quadratic.
+type fileExemptionCache struct {
+	lines []string
+	cache map[int]lineExemption
+}
+
+func newFileExemptionCache(lines []string) *fileExemptionCache {
+	return &fileExemptionCache{lines: lines}
+}
+
+func (c *fileExemptionCache) lookup(lineNo int) (bool, string) {
+	if c == nil || lineNo < 1 || lineNo > len(c.lines) {
+		return false, ""
+	}
+	if c.cache != nil {
+		if hit, ok := c.cache[lineNo]; ok {
+			return hit.exempt, hit.note
+		}
+	} else {
+		c.cache = make(map[int]lineExemption, 4)
+	}
+	ex, note := hasInlineExemption(c.lines[lineNo-1])
+	c.cache[lineNo] = lineExemption{exempt: ex, note: note}
+	return ex, note
+}
+
 func gitHeadSHA(ctx context.Context, repoRoot string) string {
-	cmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "rev-parse", "HEAD")
+	cmd := exec.CommandContext(ctx, "git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-C", repoRoot, "rev-parse", "HEAD")
+	cmd.Env = append(os.Environ(), "GIT_NO_REPLACE_OBJECTS=1")
 	out, err := cmd.Output()
 	if err != nil {
 		return ""

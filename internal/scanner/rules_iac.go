@@ -115,6 +115,7 @@ func scanTerraformAWS(relPath string, data []byte, origLines []string, pol polic
 
 	for _, blk := range blocks {
 		startLine := blk.TypeRange.Start.Line
+		blockAllowPositive := allowPositive && !hclAttrStaticZero(blk.Body, "count")
 		switch {
 		case blk.Type == "resource" && len(blk.Labels) >= 2 && blk.Labels[0] == "aws_lb_listener":
 			resName := blk.Labels[1]
@@ -124,7 +125,7 @@ func scanTerraformAWS(relPath string, data []byte, origLines []string, pol polic
 			}
 			if polName, _, hasPol := hclAttrStaticString(blk.Body, "ssl_policy"); hasPol && strings.TrimSpace(polName) != "" {
 				if strings.Contains(polName, "-PQ-") {
-					if allowPositive {
+					if blockAllowPositive {
 						fp.TLS.HasHybridKEX = true
 						*assets = append(*assets, model.Asset{
 							BomRef:           fmt.Sprintf("proto:%s:%d:alb-%s", relPath, startLine, resName),
@@ -161,10 +162,26 @@ func scanTerraformAWS(relPath string, data []byte, origLines []string, pol polic
 		case (blk.Type == "resource" && len(blk.Labels) >= 2 && (blk.Labels[0] == "aws_kms_key" || blk.Labels[0] == "aws_kms_replica_key")) ||
 			(blk.Type == "module" && len(blk.Labels) >= 1):
 			if spec, lineNo, ok := hclAttrStaticString(blk.Body, "customer_master_key_spec"); ok && strings.TrimSpace(spec) != "" {
-				emitTFKMSSpec(relPath, lineNo, spec, origLines, pol, fp, assets, isTest, allowPositive)
+				emitTFKMSSpec(relPath, lineNo, spec, origLines, pol, fp, assets, isTest, blockAllowPositive)
 			}
 		}
 	}
+}
+
+func hclAttrStaticZero(body *hclsyntax.Body, name string) bool {
+	if body == nil {
+		return false
+	}
+	attr, ok := body.Attributes[name]
+	if !ok || attr == nil || attr.Expr == nil {
+		return false
+	}
+	val, diags := attr.Expr.Value(nil)
+	if diags.HasErrors() || !val.IsKnown() || val.IsNull() || val.Type() != cty.Number {
+		return false
+	}
+	bf := val.AsBigFloat()
+	return bf.Sign() == 0
 }
 
 func hclAttrStaticString(body *hclsyntax.Body, name string) (string, int, bool) {
@@ -454,35 +471,37 @@ func emitCFNKMSSpec(relPath string, lineNo int, spec string, origLine string, po
 }
 
 func scanK8sAndHelmYAMLDocs(relPath string, docs []*yaml.Node, origLines []string, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+	exempts := newFileExemptionCache(origLines)
 	for _, doc := range docs {
-		walkYAMLK8sNode(relPath, doc, origLines, fp, assets, isTest)
+		walkYAMLK8sNode(relPath, doc, exempts, fp, assets, isTest)
 	}
 }
 
-func walkYAMLK8sNode(relPath string, node *yaml.Node, origLines []string, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+func walkYAMLK8sNode(relPath string, node *yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
 	if node == nil {
 		return
 	}
 	switch node.Kind {
 	case yaml.DocumentNode, yaml.SequenceNode:
 		for _, child := range node.Content {
-			walkYAMLK8sNode(relPath, child, origLines, fp, assets, isTest)
+			walkYAMLK8sNode(relPath, child, exempts, fp, assets, isTest)
 		}
 	case yaml.MappingNode:
 		for i := 0; i+1 < len(node.Content); i += 2 {
 			kNode := resolveYAMLAlias(node.Content[i])
 			vNode := resolveYAMLAlias(node.Content[i+1])
 			if kNode != nil && kNode.Kind == yaml.ScalarNode && vNode != nil {
+				keyLower := strings.ToLower(strings.TrimSpace(kNode.Value))
 				if val, ok := yamlPlainStringScalar(vNode); ok {
-					lineNo := vNode.Line
-					origLine := ""
-					if lineNo >= 1 && lineNo <= len(origLines) {
-						origLine = origLines[lineNo-1]
+					inspectK8sKeyValue(relPath, vNode.Line, keyLower, val, exempts, isTest, true, fp, assets)
+				} else if keyLower == "ecdh_curves" || keyLower == "ecdhcurves" {
+					if seqVal, ok := yamlPlainStringSequence(vNode); ok {
+						inspectK8sKeyValue(relPath, vNode.Line, keyLower, seqVal, exempts, isTest, true, fp, assets)
+					} else {
+						walkYAMLK8sNode(relPath, vNode, exempts, fp, assets, isTest)
 					}
-					exempt, exemptNote := hasInlineExemption(origLine)
-					inspectK8sKeyValue(relPath, lineNo, strings.ToLower(strings.TrimSpace(kNode.Value)), val, exempt, exemptNote, isTest, true, fp, assets)
 				} else {
-					walkYAMLK8sNode(relPath, vNode, origLines, fp, assets, isTest)
+					walkYAMLK8sNode(relPath, vNode, exempts, fp, assets, isTest)
 				}
 			}
 		}
@@ -491,7 +510,24 @@ func walkYAMLK8sNode(relPath string, node *yaml.Node, origLines []string, fp *mo
 	}
 }
 
-func inspectK8sKeyValue(relPath string, lineNo int, keyLower, val string, exempt bool, exemptNote string, isTest, allowPositive bool, fp *model.FilePosture, assets *[]model.Asset) {
+func yamlPlainStringSequence(node *yaml.Node) (string, bool) {
+	node = resolveYAMLAlias(node)
+	if node == nil || node.Kind != yaml.SequenceNode || len(node.Content) == 0 {
+		return "", false
+	}
+	parts := make([]string, 0, len(node.Content))
+	for _, elem := range node.Content {
+		if s, ok := yamlPlainStringScalar(elem); ok && s != "" {
+			parts = append(parts, s)
+		}
+	}
+	if len(parts) == 0 {
+		return "", false
+	}
+	return strings.Join(parts, ":"), true
+}
+
+func inspectK8sKeyValue(relPath string, lineNo int, keyLower, val string, exempts *fileExemptionCache, isTest, allowPositive bool, fp *model.FilePosture, assets *[]model.Asset) {
 	val = strings.TrimSpace(val)
 	if val == "" {
 		return
@@ -523,6 +559,7 @@ func inspectK8sKeyValue(relPath string, lineNo int, keyLower, val string, exempt
 			}
 		}
 		if hasLegacy {
+			exempt, exemptNote := exempts.lookup(lineNo)
 			fp.TLS.HasLegacyTLS = true
 			fp.Findings = append(fp.Findings, model.Finding{
 				Fingerprint: policy.Fingerprint(policy.RuleTLSVersion, relPath, "k8s-ssl-protocols:"+val),
@@ -534,7 +571,7 @@ func inspectK8sKeyValue(relPath string, lineNo int, keyLower, val string, exempt
 			})
 		}
 
-	case "nginx.ingress.kubernetes.io/ssl-ecdh-curve", "ssl-ecdh-curve", "ssl_ecdh_curve", "ecdhcurves":
+	case "nginx.ingress.kubernetes.io/ssl-ecdh-curve", "ssl-ecdh-curve", "ssl_ecdh_curve", "ecdhcurves", "ecdh_curves":
 		if val == "[" {
 			return
 		}
@@ -555,6 +592,7 @@ func inspectK8sKeyValue(relPath string, lineNo int, keyLower, val string, exempt
 				}
 			}
 		} else {
+			exempt, exemptNote := exempts.lookup(lineNo)
 			fp.TLS.HasClassicalOnlyKEX = true
 			if assets != nil {
 				*assets = append(*assets, model.Asset{
@@ -595,6 +633,7 @@ func inspectK8sKeyValue(relPath string, lineNo int, keyLower, val string, exempt
 				}
 			}
 		case "TLSV1_2", "TLSV1_1", "TLSV1_0", "TLS_AUTO":
+			exempt, exemptNote := exempts.lookup(lineNo)
 			fp.TLS.HasLegacyTLS = true
 			fp.Findings = append(fp.Findings, model.Finding{
 				Fingerprint: policy.Fingerprint(policy.RuleTLSVersion, relPath, "envoy-min-proto:"+val),
@@ -611,21 +650,21 @@ func inspectK8sKeyValue(relPath string, lineNo int, keyLower, val string, exempt
 // scanK8sAndHelmRawFindingsOnly scans unparseable Helm/Go templates for weak findings only.
 // Positive posture is never granted from raw-line fallback.
 func scanK8sAndHelmRawFindingsOnly(relPath string, origLines []string, fp *model.FilePosture, isTest bool) {
+	exempts := newFileExemptionCache(origLines)
 	for idx, line := range origLines {
 		lineNo := idx + 1
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		exempt, exemptNote := hasInlineExemption(line)
 		if m := reK8sSSLProtos.FindStringSubmatch(line); m != nil {
-			inspectK8sKeyValue(relPath, lineNo, "ssl-protocols", m[1], exempt, exemptNote, isTest, false, fp, nil)
+			inspectK8sKeyValue(relPath, lineNo, "ssl-protocols", m[1], exempts, isTest, false, fp, nil)
 		}
 		if m := reK8sSSLCurves.FindStringSubmatch(line); m != nil {
-			inspectK8sKeyValue(relPath, lineNo, "ssl-ecdh-curve", m[1], exempt, exemptNote, isTest, false, fp, nil)
+			inspectK8sKeyValue(relPath, lineNo, "ssl-ecdh-curve", m[1], exempts, isTest, false, fp, nil)
 		}
 		if m := reEnvoyMinProto.FindStringSubmatch(line); m != nil {
-			inspectK8sKeyValue(relPath, lineNo, "minimumprotocolversion", m[1], exempt, exemptNote, isTest, false, fp, nil)
+			inspectK8sKeyValue(relPath, lineNo, "minimumprotocolversion", m[1], exempts, isTest, false, fp, nil)
 		}
 	}
 }

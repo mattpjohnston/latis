@@ -135,6 +135,8 @@ type SSHState struct {
 	HasCompliantPubkey  bool
 	HasWeakAuth         bool
 	PubkeyOmitted       bool
+	HasInclude          bool
+	HasControlChar      bool
 }
 
 // FilePosture captures parsed cryptographic posture for one file to support

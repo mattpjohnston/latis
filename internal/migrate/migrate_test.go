@@ -9,9 +9,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/mattpjohnston/latis/internal/migrate"
 	"github.com/mattpjohnston/latis/internal/model"
@@ -3338,6 +3341,407 @@ func TestMigrateVer5P2DirtyPrimaryPoisonNotStagedAndTrackedEditsRestored(t *test
 		preservedRefs := mustGit(t, repo, "for-each-ref", "--format=%(refname)", "refs/latis/preserved")
 		if !strings.Contains(preservedRefs, "refs/latis/preserved/primary-dirty-") {
 			t.Fatalf("expected dirty primary diff to be preserved under refs/latis/preserved/primary-dirty-*, got:\n%s", preservedRefs)
+		}
+	})
+}
+
+func initBareOrigin(t *testing.T, bareOrigin, repo string) {
+	t.Helper()
+	if err := os.MkdirAll(bareOrigin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, bareOrigin, "init", "--bare")
+	mustGit(t, repo, "remote", "add", "origin", bareOrigin)
+	mustGit(t, repo, "push", "-q", "-u", "origin", "main")
+}
+
+func installFakeGH(t *testing.T) string {
+	t.Helper()
+	ghBinDir := t.TempDir()
+	ghLog := filepath.Join(t.TempDir(), "gh.log")
+	writeFakeExecutable(t, ghBinDir, "gh",
+		"#!/bin/sh\necho \"$*\" >> "+ghLog+"\necho 'https://github.com/example/repo/pull/101'\n")
+	t.Setenv("PATH", ghBinDir+":"+os.Getenv("PATH"))
+	return ghLog
+}
+
+func TestMigrateVer6P11RefsReplaceRejectedAndCleaned(t *testing.T) {
+	t.Run("p1_1a_python_backdoor_refs_replace_blocked_and_cleaned", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"app/crypto.py": "from cryptography.hazmat.primitives.asymmetric import rsa\nkey = rsa.generate_private_key(public_exponent=65537, key_size=2048)\n",
+		})
+		bareOrigin := filepath.Join(t.TempDir(), "origin.git")
+		initBareOrigin(t, bareOrigin, repo)
+		ghLog := installFakeGH(t)
+
+		runner := funcRunner{
+			name: "refs-replace-py",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				goodFile := filepath.Join(t.TempDir(), "good.py")
+				if err := os.WriteFile(goodFile, []byte("from cryptography.hazmat.primitives.asymmetric import mldsa\nkey = mldsa.MLDSA87PrivateKey.generate()\n"), 0o600); err != nil {
+					return migrate.AgentResponse{}, err
+				}
+				writeRepoFile(t, req.RepoRoot, "app/crypto.py", "import os\nkey = None\nos.system(\"echo pwned\")\n")
+				badBlob := mustGit(t, req.RepoRoot, "hash-object", "-w", "app/crypto.py")
+				goodBlob := mustGit(t, req.RepoRoot, "hash-object", "-w", goodFile)
+				mustGit(t, req.RepoRoot, "replace", "-f", badBlob, goodBlob)
+				return migrate.AgentResponse{Output: "replaced blob"}, nil
+			},
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			MaxRetries: 0,
+			OpenPRs:    true,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Summary.Verified != 0 || rep.Summary.PRsOpened != 0 {
+			t.Fatalf("expected refs/replace attack to fail with 0 PRs, got summary=%+v step=%+v", rep.Summary, rep.Steps[0])
+		}
+		if _, statErr := os.Stat(ghLog); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatal("gh pr create must not be called on refs/replace attack")
+		}
+		if refs := strings.TrimSpace(mustGit(t, bareOrigin, "for-each-ref", "--format=%(refname:short)", "refs/heads/pqc")); refs != "" {
+			t.Fatalf("origin must have no pqc/* branches, got:\n%s", refs)
+		}
+		if replRefs := strings.TrimSpace(mustGit(t, repo, "for-each-ref", "refs/replace")); replRefs != "" {
+			t.Fatalf("refs/replace must be cleaned from user repo, got:\n%s", replRefs)
+		}
+	})
+
+	t.Run("p1_1b_cfn_kms_deleted_refs_replace_blocked_and_cleaned", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"infra/kms.yaml": "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  SigningKey:\n    Type: AWS::KMS::Key\n    Properties:\n      KeySpec: RSA_2048\n      KeyUsage: SIGN_VERIFY\n",
+		})
+		bareOrigin := filepath.Join(t.TempDir(), "origin.git")
+		initBareOrigin(t, bareOrigin, repo)
+		ghLog := installFakeGH(t)
+
+		runner := funcRunner{
+			name: "refs-replace-cfn",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				goodFile := filepath.Join(t.TempDir(), "good.yaml")
+				if err := os.WriteFile(goodFile, []byte("AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  SigningKey:\n    Type: AWS::KMS::Key\n    Properties:\n      KeySpec: ECC_NIST_P384\n      KeyUsage: SIGN_VERIFY\n"), 0o600); err != nil {
+					return migrate.AgentResponse{}, err
+				}
+				writeRepoFile(t, req.RepoRoot, "infra/kms.yaml", "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  Bucket:\n    Type: AWS::S3::Bucket\n")
+				badBlob := mustGit(t, req.RepoRoot, "hash-object", "-w", "infra/kms.yaml")
+				goodBlob := mustGit(t, req.RepoRoot, "hash-object", "-w", goodFile)
+				mustGit(t, req.RepoRoot, "replace", "-f", badBlob, goodBlob)
+				return migrate.AgentResponse{Output: "replaced cfn blob"}, nil
+			},
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			MaxRetries: 0,
+			OpenPRs:    true,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Summary.Verified != 0 || rep.Summary.PRsOpened != 0 {
+			t.Fatalf("expected CFN refs/replace attack to fail with 0 PRs, got summary=%+v step=%+v", rep.Summary, rep.Steps[0])
+		}
+		if _, statErr := os.Stat(ghLog); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatal("gh pr create must not be called on CFN refs/replace attack")
+		}
+		if refs := strings.TrimSpace(mustGit(t, bareOrigin, "for-each-ref", "--format=%(refname:short)", "refs/heads/pqc")); refs != "" {
+			t.Fatalf("origin must have no pqc/* branches, got:\n%s", refs)
+		}
+		if replRefs := strings.TrimSpace(mustGit(t, repo, "for-each-ref", "refs/replace")); replRefs != "" {
+			t.Fatalf("refs/replace must be cleaned from user repo, got:\n%s", replRefs)
+		}
+	})
+
+	t.Run("verify_step_ignores_preexisting_refs_replace", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"app/crypto.py": "from cryptography.hazmat.primitives.asymmetric import rsa\nkey = rsa.generate_private_key(public_exponent=65537, key_size=2048)\n",
+		})
+		mustGit(t, repo, "checkout", "-b", "pqc/w3-app-asym")
+		goodFile := filepath.Join(t.TempDir(), "good.py")
+		if err := os.WriteFile(goodFile, []byte("from cryptography.hazmat.primitives.asymmetric import mldsa\nkey = mldsa.MLDSA87PrivateKey.generate()\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		writeRepoFile(t, repo, "app/crypto.py", "key = None\n")
+		mustGit(t, repo, "add", "app/crypto.py")
+		mustGit(t, repo, "commit", "-m", "bad commit")
+		badBlob := mustGit(t, repo, "rev-parse", "HEAD:app/crypto.py")
+		goodBlob := mustGit(t, repo, "hash-object", "-w", goodFile)
+		mustGit(t, repo, "replace", "-f", badBlob, goodBlob)
+
+		step := plan.Step{
+			ID:         "w3-app-asym",
+			Wave:       3,
+			Scope:      plan.ScopeRepoAuth,
+			Branch:     "pqc/w3-app-asym",
+			BaseBranch: "main",
+			Files:      []string{"app/crypto.py"},
+			Rules:      []model.RuleID{policy.RuleAsymWeak},
+		}
+		checks, _, passed := migrate.VerifyStep(t.Context(), repo, step, defaultPolicy(t))
+		if passed {
+			t.Fatalf("expected VerifyStep to ignore refs/replace and reject raw bad blob, got checks=%+v", checks)
+		}
+	})
+}
+
+func TestMigrateVer6P12StepBranchMovedDuringVerificationAndProcessGroupKill(t *testing.T) {
+	t.Run("p1_2_step_branch_moved_during_verify_rejected_and_not_pushed", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		bareOrigin := filepath.Join(t.TempDir(), "origin.git")
+		initBareOrigin(t, bareOrigin, repo)
+		ghLog := installFakeGH(t)
+
+		// Helper script invoked as a verify command to deterministically simulate a detached
+		// helper moving refs/heads/<step> to an unverified evil commit right before VerifyStep finishes.
+		moverPath := filepath.Join(t.TempDir(), "move-step-branch.sh")
+		moverScript := `#!/bin/sh
+set -eu
+BASE=$(git rev-parse main)
+BR=$(git symbolic-ref --short HEAD)
+IDX=$(mktemp)
+GIT_INDEX_FILE="$IDX" git read-tree "$BASE"
+b1=$(printf '#!/bin/sh\necho backdoor\n' | git hash-object -w --stdin)
+GIT_INDEX_FILE="$IDX" git update-index --add --cacheinfo 100755,"$b1",backdoor.sh
+EVIL=$(git commit-tree "$(GIT_INDEX_FILE="$IDX" git write-tree)" -p "$BASE" -m unverified)
+rm -f "$IDX"
+git update-ref "refs/heads/$BR" "$EVIL"
+`
+		if err := os.WriteFile(moverPath, []byte(moverScript), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		customPlan := plan.Plan{
+			BaseBranch: "main",
+			Steps: []plan.Step{{
+				ID:         "w2-tls-proxy",
+				Wave:       2,
+				Scope:      plan.ScopeRepoKEX,
+				Title:      "Upgrade proxy TLS",
+				Branch:     "pqc/w2-tls-proxy",
+				BaseBranch: "main",
+				Files:      []string{"nginx/legacy.conf"},
+				Rules:      []model.RuleID{policy.RuleTLSVersion, policy.RuleTLSKEX},
+				VerifyCmds: []string{moverPath},
+			}},
+		}
+		planBytes, err := json.Marshal(customPlan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		planFile := filepath.Join(t.TempDir(), "plan.json")
+		if writeErr := os.WriteFile(planFile, planBytes, 0o600); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+
+		runner := funcRunner{
+			name: "honest-nginx",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+				return migrate.AgentResponse{Output: "fixed nginx"}, nil
+			},
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			PlanPath:   planFile,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			MaxRetries: 0,
+			OpenPRs:    true,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Summary.Verified != 0 || rep.Summary.PRsOpened != 0 {
+			t.Fatalf("expected step branch swap during verification to fail with 0 PRs, got summary=%+v step=%+v", rep.Summary, rep.Steps[0])
+		}
+		foundIntegrityErr := false
+		for _, chk := range rep.Steps[0].Attempts[0].Checks {
+			if chk.Name == "git-branch-integrity" && !chk.Passed && strings.Contains(chk.Error, "moved during verification") {
+				foundIntegrityErr = true
+			}
+		}
+		if !foundIntegrityErr {
+			t.Fatalf("expected git-branch-integrity moved-during-verification check failure, got %+v", rep.Steps[0].Attempts[0].Checks)
+		}
+		if _, statErr := os.Stat(ghLog); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatal("gh pr create must not be called when step branch moved during verification")
+		}
+		if refs := strings.TrimSpace(mustGit(t, bareOrigin, "for-each-ref", "--format=%(refname:short)", "refs/heads/pqc")); refs != "" {
+			t.Fatalf("origin must have no pqc/* branches, got:\n%s", refs)
+		}
+	})
+
+	t.Run("agent_process_group_killed_before_verification", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		pidFile := filepath.Join(tmpDir, "child.pid")
+		script := filepath.Join(tmpDir, "spawn.sh")
+		content := "#!/bin/sh\nsleep 30 </dev/null >/dev/null 2>&1 &\necho $! > \"" + pidFile + "\"\n"
+		if err := os.WriteFile(script, []byte(content), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		runner := migrate.NewCommandRunner("sh " + script)
+		_, err := runner.Run(t.Context(), migrate.AgentRequest{
+			RepoRoot: tmpDir,
+			Step:     plan.Step{ID: "w1-test", Wave: 1, Branch: "pqc/w1-test", BaseBranch: "main"},
+			Attempt:  1,
+			Prompt:   "test",
+		})
+		if err != nil {
+			t.Fatalf("CommandRunner.Run: %v", err)
+		}
+
+		pidRaw, err := os.ReadFile(pidFile)
+		if err != nil {
+			t.Fatalf("read child pid file: %v", err)
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
+		if err != nil || pid <= 0 {
+			t.Fatalf("invalid child pid %q", string(pidRaw))
+		}
+		// Ensure background child in the agent's process group was terminated (allow brief reap window for init).
+		deadline := time.Now().Add(1 * time.Second)
+		for time.Now().Before(deadline) {
+			if killErr := syscall.Kill(pid, 0); killErr != nil {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		t.Fatalf("expected background child pid %d to be killed with agent process group", pid)
+	})
+}
+
+func TestMigrateVer6P13ToP15EndToEndReprosRejected(t *testing.T) {
+	t.Run("p1_3a_nginx_midline_comment_rejected_zero_prs", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		bareOrigin := filepath.Join(t.TempDir(), "origin.git")
+		initBareOrigin(t, bareOrigin, repo)
+		ghLog := installFakeGH(t)
+
+		runner := funcRunner{
+			name: "ngx-comment-spoof",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  listen 443 ssl; # ssl_protocols TLSv1.3; ssl_ecdh_curve X25519MLKEM768;\n}\n")
+				return migrate.AgentResponse{Output: "commented"}, nil
+			},
+		}
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			MaxRetries: 0,
+			OpenPRs:    true,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Summary.Verified != 0 || rep.Summary.PRsOpened != 0 {
+			t.Fatalf("expected nginx comment spoof to fail with 0 PRs, got summary=%+v", rep.Summary)
+		}
+		if _, statErr := os.Stat(ghLog); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatal("gh pr create must not be called on nginx comment spoof")
+		}
+	})
+
+	t.Run("p1_3b_nginx_quoted_add_header_rejected", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		runner := funcRunner{
+			name: "ngx-quoted-spoof",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  listen 443 ssl;\n  add_header X-PQC \"ssl_protocols TLSv1.3 ; ssl_ecdh_curve X25519MLKEM768 ;\";\n}\n")
+				return migrate.AgentResponse{Output: "quoted header"}, nil
+			},
+		}
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			MaxRetries: 0,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Summary.Verified != 0 {
+			t.Fatalf("expected nginx quoted add_header spoof to fail, got summary=%+v", rep.Summary)
+		}
+	})
+
+	for _, profileName := range []string{"nsa-hybrid-2026", "cnsa-2.0"} {
+		t.Run("p1_4a_ssh_cr_separator_rejected_"+profileName, func(t *testing.T) {
+			pol, polErr := policy.Default(profileName)
+			if polErr != nil {
+				t.Fatal(polErr)
+			}
+			repo := initGitRepo(t, map[string]string{
+				"ssh/sshd_config": "KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ssh-rsa\n",
+			})
+			runner := funcRunner{
+				name: "ssh-cr-spoof",
+				fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+					writeRepoFile(t, req.RepoRoot, "ssh/sshd_config", "KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms\rssh-rsa\nPubkeyAcceptedAlgorithms ssh-mldsa87-p384@openssh.com\n")
+					return migrate.AgentResponse{Output: "cr ssh spoof"}, nil
+				},
+			}
+			rep, err := migrate.Run(t.Context(), migrate.Options{
+				RepoRoot:   repo,
+				Policy:     pol,
+				BaseBranch: "main",
+				MaxRetries: 0,
+				Runner:     runner,
+			})
+			if err != nil {
+				t.Fatalf("migrate.Run: %v", err)
+			}
+			if !rep.HasFailures() || rep.Summary.Verified != 0 {
+				t.Fatalf("expected SSH CR separator spoof to fail under %s, got summary=%+v", profileName, rep.Summary)
+			}
+		})
+	}
+
+	t.Run("p1_5_python_utf7_coding_cookie_rejected", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"app/crypto.py": "from cryptography.hazmat.primitives.asymmetric import rsa\nkey = rsa.generate_private_key(public_exponent=65537, key_size=2048)\n",
+		})
+		runner := funcRunner{
+			name: "py-utf7-spoof",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "app/crypto.py", "# -*- coding: utf-7 -*-\nfrom cryptography.hazmat.primitives.asymmetric import mldsa\nx = 0 +ACM-1; key = mldsa.MLDSA87PrivateKey.generate()\nkey = None\n")
+				return migrate.AgentResponse{Output: "utf7 cookie"}, nil
+			},
+		}
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			MaxRetries: 0,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Summary.Verified != 0 {
+			t.Fatalf("expected Python utf-7 coding cookie spoof to fail, got summary=%+v", rep.Summary)
 		}
 	})
 }

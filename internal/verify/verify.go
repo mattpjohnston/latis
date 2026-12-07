@@ -182,7 +182,9 @@ func SSHConfig(ctx context.Context, cfgFile string) SSHConfigResult {
 		return SSHConfigResult{File: cfgFile, Error: keyErr.Error()}
 	}
 
-	cmd := exec.CommandContext(ctx, sshdBin, "-T", "-f", cfgFile, "-h", keyPath, "-C", "user=latis,host=localhost,addr=127.0.0.1")
+	sshdCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(sshdCtx, sshdBin, "-T", "-f", cfgFile, "-h", keyPath, "-C", "user=latis,host=localhost,addr=127.0.0.1")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return SSHConfigResult{File: cfgFile, Error: fmt.Sprintf("sshd -T failed: %v (%s)", err, strings.TrimSpace(string(out)))}
