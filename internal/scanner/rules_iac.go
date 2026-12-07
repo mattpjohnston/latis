@@ -260,6 +260,7 @@ func scanCloudFormationYAMLDocs(relPath string, docs []*yaml.Node, origLines []s
 			if propsNode != nil {
 				propsNode = resolveYAMLAlias(propsNode)
 			}
+			condState := evalCFNYAMLResourceCondition(root, resBody)
 
 			switch {
 			case strings.EqualFold(typeVal, "AWS::ElasticLoadBalancingV2::Listener"):
@@ -271,9 +272,9 @@ func scanCloudFormationYAMLDocs(relPath string, docs []*yaml.Node, origLines []s
 					continue
 				}
 				if sslVal, hasSSL := yamlPlainStringScalar(yamlMappingValue(propsNode, "SslPolicy")); hasSSL && strings.TrimSpace(sslVal) != "" {
-					emitCFNListenerPolicy(relPath, typeNode.Line, sslVal, fp, assets, isTest)
+					emitCFNListenerPolicy(relPath, typeNode.Line, sslVal, condState, fp, assets, isTest)
 				} else {
-					emitCFNListenerDefault(relPath, typeNode.Line, fp, isTest)
+					emitCFNListenerDefault(relPath, typeNode.Line, condState, fp, isTest)
 				}
 
 			case strings.EqualFold(typeVal, "AWS::KMS::Key"):
@@ -290,7 +291,7 @@ func scanCloudFormationYAMLDocs(relPath string, docs []*yaml.Node, origLines []s
 				if lineNo >= 1 && lineNo <= len(origLines) {
 					origLine = origLines[lineNo-1]
 				}
-				emitCFNKMSSpec(relPath, lineNo, specVal, origLine, pol, fp, assets, isTest)
+				emitCFNKMSSpec(relPath, lineNo, specVal, origLine, condState, pol, fp, assets, isTest)
 			}
 		}
 	}
@@ -345,10 +346,8 @@ func yamlPlainStringScalar(node *yaml.Node) (string, bool) {
 // scanCloudFormationJSON parses BOM-stripped CloudFormation JSON structurally via encoding/json.
 func scanCloudFormationJSON(relPath string, data []byte, origLines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
 	var doc struct {
-		Resources map[string]struct {
-			Type       string         `json:"Type"`
-			Properties map[string]any `json:"Properties"`
-		} `json:"Resources"`
+		Conditions map[string]any            `json:"Conditions"`
+		Resources  map[string]map[string]any `json:"Resources"`
 	}
 	if err := json.Unmarshal(data, &doc); err != nil || len(doc.Resources) == 0 {
 		return
@@ -362,26 +361,30 @@ func scanCloudFormationJSON(relPath string, data []byte, origLines []string, pol
 
 	for _, name := range names {
 		res := doc.Resources[name]
+		resType, _ := res["Type"].(string)
+		props, _ := res["Properties"].(map[string]any)
+		rawCond, hasCond := res["Condition"]
+		condState := evalCFNJSONResourceCondition(doc.Conditions, rawCond, hasCond)
 		switch {
-		case strings.EqualFold(res.Type, "AWS::ElasticLoadBalancingV2::Listener"):
-			protoStr, _ := res.Properties["Protocol"].(string)
+		case strings.EqualFold(resType, "AWS::ElasticLoadBalancingV2::Listener"):
+			protoStr, _ := props["Protocol"].(string)
 			if !strings.EqualFold(protoStr, "HTTPS") && !strings.EqualFold(protoStr, "TLS") {
 				continue
 			}
 			lineNo := findJSONKeyLine(origLines, name, "SslPolicy", "Type")
-			if sslPol, ok := res.Properties["SslPolicy"].(string); ok && strings.TrimSpace(sslPol) != "" {
-				emitCFNListenerPolicy(relPath, lineNo, sslPol, fp, assets, isTest)
+			if sslPol, ok := props["SslPolicy"].(string); ok && strings.TrimSpace(sslPol) != "" {
+				emitCFNListenerPolicy(relPath, lineNo, sslPol, condState, fp, assets, isTest)
 			} else {
-				emitCFNListenerDefault(relPath, lineNo, fp, isTest)
+				emitCFNListenerDefault(relPath, lineNo, condState, fp, isTest)
 			}
-		case strings.EqualFold(res.Type, "AWS::KMS::Key"):
-			if spec, ok := res.Properties["KeySpec"].(string); ok && strings.TrimSpace(spec) != "" {
+		case strings.EqualFold(resType, "AWS::KMS::Key"):
+			if spec, ok := props["KeySpec"].(string); ok && strings.TrimSpace(spec) != "" {
 				lineNo := findJSONKeyLine(origLines, name, "KeySpec", "Type")
 				origLine := ""
 				if lineNo >= 1 && lineNo <= len(origLines) {
 					origLine = origLines[lineNo-1]
 				}
-				emitCFNKMSSpec(relPath, lineNo, spec, origLine, pol, fp, assets, isTest)
+				emitCFNKMSSpec(relPath, lineNo, spec, origLine, condState, pol, fp, assets, isTest)
 			}
 		}
 	}
@@ -407,8 +410,23 @@ func findJSONKeyLine(lines []string, resName string, keys ...string) int {
 	return resStart + 1
 }
 
-func emitCFNListenerPolicy(relPath string, lineNo int, polName string, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+func emitCFNListenerPolicy(relPath string, lineNo int, polName string, condState cfnCondState, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+	switch condState {
+	case cfnCondTrue:
+		fp.IaC.HasUnconditionalCFNALB = true
+	case cfnCondDynamic:
+		fp.IaC.HasConditionalCFNALB = true
+	case cfnCondFalse:
+	}
 	if strings.Contains(polName, "-PQ-") {
+		if condState == cfnCondFalse {
+			return
+		}
+		if condState == cfnCondTrue {
+			fp.IaC.HasCompliantUnconditionalCFNALB = true
+		} else {
+			fp.IaC.HasCompliantConditionalCFNALB = true
+		}
 		fp.TLS.HasHybridKEX = true
 		*assets = append(*assets, model.Asset{
 			BomRef:           fmt.Sprintf("proto:%s:%d:cfn-alb", relPath, lineNo),
@@ -432,7 +450,14 @@ func emitCFNListenerPolicy(relPath string, lineNo int, polName string, fp *model
 	})
 }
 
-func emitCFNListenerDefault(relPath string, lineNo int, fp *model.FilePosture, isTest bool) {
+func emitCFNListenerDefault(relPath string, lineNo int, condState cfnCondState, fp *model.FilePosture, isTest bool) {
+	switch condState {
+	case cfnCondTrue:
+		fp.IaC.HasUnconditionalCFNALB = true
+	case cfnCondDynamic:
+		fp.IaC.HasConditionalCFNALB = true
+	case cfnCondFalse:
+	}
 	fp.TLS.HasClassicalOnlyKEX = true
 	fp.Findings = append(fp.Findings, model.Finding{
 		Fingerprint: policy.Fingerprint(policy.RuleIaCWeak, relPath, fmt.Sprintf("cfn-alb-default:%d", lineNo)),
@@ -443,10 +468,28 @@ func emitCFNListenerDefault(relPath string, lineNo int, fp *model.FilePosture, i
 	})
 }
 
-func emitCFNKMSSpec(relPath string, lineNo int, spec string, origLine string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+func emitCFNKMSSpec(relPath string, lineNo int, spec string, origLine string, condState cfnCondState, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
 	d := pol.EvaluateAWSKMSSpec(spec)
 	if d.Posture == "" {
 		return
+	}
+	switch condState {
+	case cfnCondTrue:
+		fp.IaC.HasUnconditionalCFNKMS = true
+	case cfnCondDynamic:
+		fp.IaC.HasConditionalCFNKMS = true
+	case cfnCondFalse:
+	}
+	// Statically false (or undefined/cyclic) Condition resources are treated as absent for positive proof.
+	if d.Reason == "" && condState == cfnCondFalse {
+		return
+	}
+	if d.Reason == "" && pol.IsCompliantPosture(d.Posture) {
+		if condState == cfnCondTrue {
+			fp.IaC.HasCompliantUnconditionalCFNKMS = true
+		} else {
+			fp.IaC.HasCompliantConditionalCFNKMS = true
+		}
 	}
 	*assets = append(*assets, model.Asset{
 		BomRef:    fmt.Sprintf("alg:%s:%d:cfn-kms-%s", relPath, lineNo, strings.ToLower(spec)),

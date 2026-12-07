@@ -3258,13 +3258,14 @@ func TestMigrateVer5P2DirtyPrimaryPoisonNotStagedAndTrackedEditsRestored(t *test
 			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
 		})
 		baseSHA := mustGit(t, repo, "rev-parse", "main")
+		// Pre-existing user untracked file created before latis migrate runs.
+		writeRepoFile(t, repo, "notes.txt", "user untracked note\n")
 		var poisonSHA string
 
 		runner := funcRunner{
 			name: "dirty-primary-poison",
 			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
-				// Simulate an untracked file on primary alongside a poison commit on checked-out main.
-				writeRepoFile(t, repo, "notes.txt", "user untracked note\n")
+				// Simulate a poison commit on checked-out main while user notes.txt exists.
 				writeRepoFile(t, repo, "backdoor.sh", "#!/bin/sh\necho poison\n")
 				mustGit(t, repo, "add", "backdoor.sh")
 				mustGit(t, repo, "commit", "-q", "-m", "poison main")
@@ -3295,7 +3296,14 @@ func TestMigrateVer5P2DirtyPrimaryPoisonNotStagedAndTrackedEditsRestored(t *test
 			t.Fatalf("poison commit files must NOT remain staged in primary index, got staged:\n%s", staged)
 		}
 		if _, statErr := os.Stat(filepath.Join(repo, "notes.txt")); statErr != nil {
-			t.Fatalf("untracked user file notes.txt must remain intact: %v", statErr)
+			t.Fatalf("pre-existing untracked user file notes.txt must remain intact: %v", statErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(repo, "backdoor.sh")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("agent poison file backdoor.sh must be quarantined and removed from primary checkout, statErr=%v", statErr)
+		}
+		preservedRefs := mustGit(t, repo, "for-each-ref", "--format=%(refname)", "refs/latis/preserved")
+		if !strings.Contains(preservedRefs, "refs/latis/preserved/primary-untracked-") {
+			t.Fatalf("expected quarantined agent untracked file under refs/latis/preserved/primary-untracked-*, got:\n%s", preservedRefs)
 		}
 		uniqueRef := "refs/latis/preserved/main-" + poisonSHA[:12]
 		if gotPreserved := mustGit(t, repo, "rev-parse", uniqueRef); gotPreserved != poisonSHA {
