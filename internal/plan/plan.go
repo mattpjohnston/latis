@@ -334,6 +334,15 @@ func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string) 
 		}
 		cmds = append(cmds, diffCmd)
 		return cmds
+	case "w3-ssh-auth":
+		cmds := []string{}
+		for _, f := range files {
+			if strings.Contains(strings.ToLower(filepath.Base(f)), "sshd_config") {
+				cmds = append(cmds, fmt.Sprintf("latis verify --sshd-config %s", shellQuoteIfNeeded(f)))
+			}
+		}
+		cmds = append(cmds, diffCmd, "latis scan . --fail-on-error")
+		return cmds
 	default:
 		return []string{diffCmd, "latis scan . --fail-on-error"}
 	}

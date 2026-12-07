@@ -1,159 +1,148 @@
 package scanner
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/zclconf/go-cty/cty"
+	"go.yaml.in/yaml/v3"
 
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
 )
 
 var (
-	reTFResourceHeader = regexp.MustCompile(`(?m)^[ \t]*resource[ \t]+"([^"]+)"[ \t]+"([^"]+)"[ \t]*\{`)
-	reTFModuleHeader   = regexp.MustCompile(`(?m)^[ \t]*module[ \t]+"([^"]+)"[ \t]*\{`)
-	reTFSSLPolicy      = regexp.MustCompile(`(?m)^[ \t]*ssl_policy[ \t]*=[ \t]*"([^"]+)"`)
-	reTFHTTPSProto     = regexp.MustCompile(`(?m)^[ \t]*protocol[ \t]*=[ \t]*"(HTTPS|TLS)"`)
-	reTFKMSSpec        = regexp.MustCompile(`(?m)^[ \t]*customer_master_key_spec[ \t]*=[ \t]*"([^"]+)"`)
-
-	reCFNListenerType = regexp.MustCompile(`(?im)^[ \t]*Type[ \t]*:[ \t]*["']?AWS::ElasticLoadBalancingV2::Listener["']?[ \t]*$`)
-	reCFNKMSKeyType   = regexp.MustCompile(`(?im)^[ \t]*Type[ \t]*:[ \t]*["']?AWS::KMS::Key["']?[ \t]*$`)
-	reCFNSSLPolicy    = regexp.MustCompile(`(?im)^[ \t]*SslPolicy[ \t]*:[ \t]*["']?([A-Za-z0-9._-]+)["']?[ \t]*$`)
-	reCFNHTTPSProto   = regexp.MustCompile(`(?im)^[ \t]*Protocol[ \t]*:[ \t]*["']?(HTTPS|TLS)["']?[ \t]*$`)
-	reCFNKMSKeySpec   = regexp.MustCompile(`(?im)^[ \t]*KeySpec[ \t]*:[ \t]*["']?([A-Za-z0-9_]+)["']?[ \t]*$`)
-	reYAMLKeyLine     = regexp.MustCompile(`^[ \t]*([A-Za-z0-9_.-]+)[ \t]*:`)
-
+	// Fallback raw-line regexes used ONLY when a Helm/Go template (.tpl or templated YAML)
+	// fails YAML parsing; fallback mode detects weak findings only and never grants positive posture.
 	reK8sSSLProtos  = regexp.MustCompile(`(?i)(?:nginx\.ingress\.kubernetes\.io/ssl-protocols|ssl[-_]protocols)\s*:\s*["']?([^"'\n#]+)["']?`)
 	reK8sSSLCurves  = regexp.MustCompile(`(?i)(?:nginx\.ingress\.kubernetes\.io/ssl-ecdh-curve|ssl[-_]ecdh[-_]curve|ecdhCurves)\s*:\s*["']?([^"'\n#]+)["']?`)
 	reEnvoyMinProto = regexp.MustCompile(`(?i)(?:minimumProtocolVersion|tls_minimum_protocol_version)\s*:\s*["']?(TLSv1_3|TLSv1_2|TLSv1_1|TLSv1_0|TLS_AUTO)["']?`)
+
+	utf8BOM = []byte{0xEF, 0xBB, 0xBF}
 )
 
-func scanIaCAndK8s(relPath string, content string, lines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset) {
+func stripUTF8BOM(b []byte) []byte {
+	return bytes.TrimPrefix(b, utf8BOM)
+}
+
+func scanIaCAndK8s(relPath string, data []byte, origLines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset) {
 	ext := strings.ToLower(filepath.Ext(relPath))
 	isTest := isTestPath(relPath)
+	stripped := stripUTF8BOM(data)
 
 	switch ext {
 	case ".tf":
-		scanTerraformAWS(relPath, content, lines, pol, fp, assets, isTest)
-	case ".yaml", ".yml", ".json", ".tpl":
+		scanTerraformAWS(relPath, stripped, origLines, pol, fp, assets, isTest)
+	case ".json":
+		content := string(stripped)
 		if strings.Contains(content, "AWSTemplateFormatVersion") || strings.Contains(content, "AWS::ElasticLoadBalancingV2::Listener") || strings.Contains(content, "AWS::KMS::Key") {
-			if ext == ".json" {
-				scanCloudFormationJSON(relPath, content, lines, pol, fp, assets, isTest)
-			} else {
-				scanCloudFormationYAML(relPath, lines, pol, fp, assets, isTest)
-			}
+			scanCloudFormationJSON(relPath, stripped, origLines, pol, fp, assets, isTest)
 		}
-		if ext != ".json" {
-			scanK8sAndHelm(relPath, lines, fp, assets, isTest)
+	case ".yaml", ".yml", ".tpl":
+		docs, parseErr := parseYAMLDocuments(stripped)
+		if parseErr == nil && ext != ".tpl" {
+			scanCloudFormationYAMLDocs(relPath, docs, origLines, pol, fp, assets, isTest)
+			scanK8sAndHelmYAMLDocs(relPath, docs, origLines, fp, assets, isTest)
+		} else {
+			// Unparseable Helm/Go template fallback: detect weak K8s/Helm findings only, never emit positive posture.
+			scanK8sAndHelmRawFindingsOnly(relPath, origLines, fp, isTest)
 		}
 	}
 }
 
-type hclBlock struct {
-	kind      string // "resource" or "module"
-	resType   string
-	resName   string
-	body      string
-	startLine int
-	bodyLine  int
-}
-
-func extractHCLBlocks(cleaned string) []hclBlock {
-	var blocks []hclBlock
-	for _, loc := range reTFResourceHeader.FindAllStringSubmatchIndex(cleaned, -1) {
-		openBrace := loc[1] - 1
-		closeBrace := findMatchingBrace(cleaned, openBrace)
-		if closeBrace <= openBrace {
-			continue
+func parseYAMLDocuments(data []byte) ([]*yaml.Node, error) {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	var docs []*yaml.Node
+	for {
+		var doc yaml.Node
+		err := dec.Decode(&doc)
+		if errors.Is(err, io.EOF) {
+			break
 		}
-		blocks = append(blocks, hclBlock{
-			kind:      "resource",
-			resType:   cleaned[loc[2]:loc[3]],
-			resName:   cleaned[loc[4]:loc[5]],
-			body:      cleaned[openBrace+1 : closeBrace],
-			startLine: 1 + strings.Count(cleaned[:loc[0]], "\n"),
-			bodyLine:  1 + strings.Count(cleaned[:openBrace+1], "\n"),
-		})
-	}
-	for _, loc := range reTFModuleHeader.FindAllStringSubmatchIndex(cleaned, -1) {
-		openBrace := loc[1] - 1
-		closeBrace := findMatchingBrace(cleaned, openBrace)
-		if closeBrace <= openBrace {
-			continue
+		if err != nil {
+			return nil, err
 		}
-		blocks = append(blocks, hclBlock{
-			kind:      "module",
-			resType:   "module",
-			resName:   cleaned[loc[2]:loc[3]],
-			body:      cleaned[openBrace+1 : closeBrace],
-			startLine: 1 + strings.Count(cleaned[:loc[0]], "\n"),
-			bodyLine:  1 + strings.Count(cleaned[:openBrace+1], "\n"),
-		})
-	}
-	sort.Slice(blocks, func(i, j int) bool { return blocks[i].startLine < blocks[j].startLine })
-	return blocks
-}
-
-func findMatchingBrace(s string, openIdx int) int {
-	depth := 0
-	inStr := false
-	for i := openIdx; i < len(s); i++ {
-		if inStr {
-			if s[i] == '\\' && i+1 < len(s) {
-				i++
-				continue
-			}
-			if s[i] == '"' {
-				inStr = false
-			}
-			continue
-		}
-		switch s[i] {
-		case '"':
-			inStr = true
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				return i
-			}
+		if doc.Kind != 0 {
+			docs = append(docs, &doc)
 		}
 	}
-	return -1
+	return docs, nil
 }
 
-func scanTerraformAWS(relPath string, content string, origLines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
-	cleaned := cleanHCLSource(content)
-	for _, blk := range extractHCLBlocks(cleaned) {
+// isValidStructuredIaC reports whether relPath parses cleanly with its real parser.
+func isValidStructuredIaC(relPath string, data []byte) bool {
+	ext := strings.ToLower(filepath.Ext(relPath))
+	stripped := stripUTF8BOM(data)
+	switch ext {
+	case ".tf":
+		_, diags := hclsyntax.ParseConfig(stripped, relPath, hcl.Pos{Line: 1, Column: 1})
+		return !diags.HasErrors()
+	case ".json":
+		var v any
+		return json.Unmarshal(stripped, &v) == nil
+	case ".yaml", ".yml":
+		_, err := parseYAMLDocuments(stripped)
+		return err == nil
+	default:
+		return true
+	}
+}
+
+func scanTerraformAWS(relPath string, data []byte, origLines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+	file, diags := hclsyntax.ParseConfig(data, relPath, hcl.Pos{Line: 1, Column: 1})
+	if file == nil || file.Body == nil {
+		return
+	}
+	body, ok := file.Body.(*hclsyntax.Body)
+	if !ok {
+		return
+	}
+	allowPositive := !diags.HasErrors()
+
+	blocks := append([]*hclsyntax.Block(nil), body.Blocks...)
+	sort.Slice(blocks, func(i, j int) bool {
+		return blocks[i].TypeRange.Start.Line < blocks[j].TypeRange.Start.Line
+	})
+
+	for _, blk := range blocks {
+		startLine := blk.TypeRange.Start.Line
 		switch {
-		case blk.kind == "resource" && blk.resType == "aws_lb_listener":
-			if !reTFHTTPSProto.MatchString(blk.body) {
+		case blk.Type == "resource" && len(blk.Labels) >= 2 && blk.Labels[0] == "aws_lb_listener":
+			resName := blk.Labels[1]
+			proto, _, hasProto := hclAttrStaticString(blk.Body, "protocol")
+			if !hasProto || (!strings.EqualFold(proto, "HTTPS") && !strings.EqualFold(proto, "TLS")) {
 				continue
 			}
-			if m := reTFSSLPolicy.FindStringSubmatch(blk.body); m != nil {
-				polName := m[1]
+			if polName, _, hasPol := hclAttrStaticString(blk.Body, "ssl_policy"); hasPol && strings.TrimSpace(polName) != "" {
 				if strings.Contains(polName, "-PQ-") {
-					fp.TLS.HasHybridKEX = true
-					*assets = append(*assets, model.Asset{
-						BomRef:           fmt.Sprintf("proto:%s:%d:alb-%s", relPath, blk.startLine, blk.resName),
-						Name:             "AWS ALB " + polName,
-						AssetType:        "protocol",
-						File:             relPath,
-						Line:             blk.startLine,
-						Posture:          model.PosturePQCReady,
-						NISTQuantumLevel: 3,
-						Protocol:         &model.ProtocolDetails{Type: "tls", Version: polName},
-					})
+					if allowPositive {
+						fp.TLS.HasHybridKEX = true
+						*assets = append(*assets, model.Asset{
+							BomRef:           fmt.Sprintf("proto:%s:%d:alb-%s", relPath, startLine, resName),
+							Name:             "AWS ALB " + polName,
+							AssetType:        "protocol",
+							File:             relPath,
+							Line:             startLine,
+							Posture:          model.PosturePQCReady,
+							NISTQuantumLevel: 3,
+							Protocol:         &model.ProtocolDetails{Type: "tls", Version: polName},
+						})
+					}
 				} else {
 					fp.TLS.HasClassicalOnlyKEX = true
 					fp.Findings = append(fp.Findings, model.Finding{
-						Fingerprint: policy.Fingerprint(policy.RuleIaCWeak, relPath, "alb-policy:"+blk.resName+":"+polName),
-						RuleID:      policy.RuleIaCWeak, File: relPath, Line: blk.startLine,
-						Message:     fmt.Sprintf("AWS ALB listener %q uses classical-only ssl_policy %q", blk.resName, polName),
+						Fingerprint: policy.Fingerprint(policy.RuleIaCWeak, relPath, "alb-policy:"+resName+":"+polName),
+						RuleID:      policy.RuleIaCWeak, File: relPath, Line: startLine,
+						Message:     fmt.Sprintf("AWS ALB listener %q uses classical-only ssl_policy %q", resName, polName),
 						Remediation: "Set `ssl_policy = \"ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09\"` (or `ELBSecurityPolicy-TLS13-1-3-PQ-2025-09` for TLS 1.3 only).",
 						Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable, IsTest: isTest,
 					})
@@ -161,27 +150,44 @@ func scanTerraformAWS(relPath string, content string, origLines []string, pol po
 			} else {
 				fp.TLS.HasClassicalOnlyKEX = true
 				fp.Findings = append(fp.Findings, model.Finding{
-					Fingerprint: policy.Fingerprint(policy.RuleIaCWeak, relPath, "alb-default-policy:"+blk.resName),
-					RuleID:      policy.RuleIaCWeak, File: relPath, Line: blk.startLine,
-					Message:     fmt.Sprintf("AWS ALB HTTPS/TLS listener %q omits ssl_policy (silently defaults to legacy ELBSecurityPolicy-2016-08 without TLS 1.3/PQC)", blk.resName),
+					Fingerprint: policy.Fingerprint(policy.RuleIaCWeak, relPath, "alb-default-policy:"+resName),
+					RuleID:      policy.RuleIaCWeak, File: relPath, Line: startLine,
+					Message:     fmt.Sprintf("AWS ALB HTTPS/TLS listener %q omits ssl_policy (silently defaults to legacy ELBSecurityPolicy-2016-08 without TLS 1.3/PQC)", resName),
 					Remediation: "Explicitly set `ssl_policy = \"ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09\"`.",
 					Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable, IsTest: isTest,
 				})
 			}
 
-		case (blk.kind == "resource" && (blk.resType == "aws_kms_key" || blk.resType == "aws_kms_replica_key")) || blk.kind == "module":
-			for _, loc := range reTFKMSSpec.FindAllStringSubmatchIndex(blk.body, -1) {
-				spec := blk.body[loc[2]:loc[3]]
-				lineNo := blk.bodyLine + strings.Count(blk.body[:loc[0]], "\n")
-				emitTFKMSSpec(relPath, lineNo, spec, origLines, pol, fp, assets, isTest)
+		case (blk.Type == "resource" && len(blk.Labels) >= 2 && (blk.Labels[0] == "aws_kms_key" || blk.Labels[0] == "aws_kms_replica_key")) ||
+			(blk.Type == "module" && len(blk.Labels) >= 1):
+			if spec, lineNo, ok := hclAttrStaticString(blk.Body, "customer_master_key_spec"); ok && strings.TrimSpace(spec) != "" {
+				emitTFKMSSpec(relPath, lineNo, spec, origLines, pol, fp, assets, isTest, allowPositive)
 			}
 		}
 	}
 }
 
-func emitTFKMSSpec(relPath string, lineNo int, spec string, origLines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+func hclAttrStaticString(body *hclsyntax.Body, name string) (string, int, bool) {
+	if body == nil {
+		return "", 0, false
+	}
+	attr, ok := body.Attributes[name]
+	if !ok || attr == nil || attr.Expr == nil {
+		return "", 0, false
+	}
+	val, diags := attr.Expr.Value(nil)
+	if diags.HasErrors() || !val.IsKnown() || val.IsNull() || val.Type() != cty.String {
+		return "", 0, false
+	}
+	return val.AsString(), attr.SrcRange.Start.Line, true
+}
+
+func emitTFKMSSpec(relPath string, lineNo int, spec string, origLines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool, allowPositive bool) {
 	d := pol.EvaluateAWSKMSSpec(spec)
 	if d.Posture == "" {
+		return
+	}
+	if d.Reason == "" && !allowPositive {
 		return
 	}
 	*assets = append(*assets, model.Asset{
@@ -210,113 +216,124 @@ func emitTFKMSSpec(relPath string, lineNo int, spec string, origLines []string, 
 	}
 }
 
-// scanCloudFormationYAML parses indent-scoped resource blocks after blanking YAML comments
-// and block scalars (| / >), with no arbitrary line window cap so long KeyPolicy blocks never hide KeySpec.
-func scanCloudFormationYAML(relPath string, origLines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
-	cleaned := cleanYAMLSource(origLines)
-	resources := splitYAMLResourceBlocks(cleaned)
-	if len(resources) == 0 {
-		// Fallback for non-standard templates without a top-level Resources section: scan comment/scalar-free lines.
-		resources = []yamlResourceBlock{{startIdx: 0, endIdx: len(cleaned)}}
-	}
-
-	for _, res := range resources {
-		blockLines := cleaned[res.startIdx:res.endIdx]
-		blockText := strings.Join(blockLines, "\n")
-
-		if reCFNListenerType.MatchString(blockText) {
-			typeLineNo := res.startIdx + 1
-			for offset, l := range blockLines {
-				if reCFNListenerType.MatchString(l) {
-					typeLineNo = res.startIdx + offset + 1
-					break
-				}
-			}
-			if reCFNHTTPSProto.MatchString(blockText) {
-				if m := reCFNSSLPolicy.FindStringSubmatch(blockText); m != nil {
-					emitCFNListenerPolicy(relPath, typeLineNo, m[1], fp, assets, isTest)
-				} else {
-					emitCFNListenerDefault(relPath, typeLineNo, fp, isTest)
-				}
-			}
-		}
-
-		if reCFNKMSKeyType.MatchString(blockText) {
-			for offset, l := range blockLines {
-				if m := reCFNKMSKeySpec.FindStringSubmatch(l); m != nil {
-					lineIdx := res.startIdx + offset
-					emitCFNKMSSpec(relPath, lineIdx+1, m[1], origLines[lineIdx], pol, fp, assets, isTest)
-				}
-			}
-		}
-	}
-}
-
-type yamlResourceBlock struct {
-	startIdx int
-	endIdx   int
-}
-
-func splitYAMLResourceBlocks(cleaned []string) []yamlResourceBlock {
-	resHeaderIdx := -1
-	resHeaderIndent := -1
-	for i, l := range cleaned {
-		trimmed := strings.TrimSpace(l)
-		if trimmed == "Resources:" {
-			resHeaderIdx = i
-			resHeaderIndent = leadingSpaces(l)
-			break
-		}
-	}
-	if resHeaderIdx < 0 {
-		return nil
-	}
-
-	childIndent := -1
-	var starts []int
-	endOfResources := len(cleaned)
-	for i := resHeaderIdx + 1; i < len(cleaned); i++ {
-		trimmed := strings.TrimSpace(cleaned[i])
-		if trimmed == "" {
+// scanCloudFormationYAMLDocs inspects parsed YAML AST documents for CloudFormation
+// Resources entries without any hand-written lexer or line window cap.
+func scanCloudFormationYAMLDocs(relPath string, docs []*yaml.Node, origLines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+	for _, doc := range docs {
+		root := unwrapYAMLDocument(doc)
+		if root == nil || root.Kind != yaml.MappingNode {
 			continue
 		}
-		ind := leadingSpaces(cleaned[i])
-		if ind <= resHeaderIndent {
-			endOfResources = i
-			break
+		resNode := yamlMappingValue(root, "Resources")
+		if resNode == nil || resNode.Kind != yaml.MappingNode {
+			continue
 		}
-		if childIndent < 0 {
-			childIndent = ind
-		}
-		if ind == childIndent && reYAMLKeyLine.MatchString(cleaned[i]) {
-			starts = append(starts, i)
-		}
-	}
-	if len(starts) == 0 {
-		return nil
-	}
 
-	blocks := make([]yamlResourceBlock, 0, len(starts))
-	for i, s := range starts {
-		end := endOfResources
-		if i+1 < len(starts) {
-			end = starts[i+1]
+		for i := 0; i+1 < len(resNode.Content); i += 2 {
+			resBody := resolveYAMLAlias(resNode.Content[i+1])
+			if resBody == nil || resBody.Kind != yaml.MappingNode {
+				continue
+			}
+			typeNode := yamlMappingValue(resBody, "Type")
+			typeVal, ok := yamlPlainStringScalar(typeNode)
+			if !ok {
+				continue
+			}
+			propsNode := yamlMappingValue(resBody, "Properties")
+			if propsNode != nil {
+				propsNode = resolveYAMLAlias(propsNode)
+			}
+
+			switch {
+			case strings.EqualFold(typeVal, "AWS::ElasticLoadBalancingV2::Listener"):
+				if propsNode == nil || propsNode.Kind != yaml.MappingNode {
+					continue
+				}
+				protoVal, hasProto := yamlPlainStringScalar(yamlMappingValue(propsNode, "Protocol"))
+				if !hasProto || (!strings.EqualFold(protoVal, "HTTPS") && !strings.EqualFold(protoVal, "TLS")) {
+					continue
+				}
+				if sslVal, hasSSL := yamlPlainStringScalar(yamlMappingValue(propsNode, "SslPolicy")); hasSSL && strings.TrimSpace(sslVal) != "" {
+					emitCFNListenerPolicy(relPath, typeNode.Line, sslVal, fp, assets, isTest)
+				} else {
+					emitCFNListenerDefault(relPath, typeNode.Line, fp, isTest)
+				}
+
+			case strings.EqualFold(typeVal, "AWS::KMS::Key"):
+				if propsNode == nil || propsNode.Kind != yaml.MappingNode {
+					continue
+				}
+				keySpecNode := yamlMappingValue(propsNode, "KeySpec")
+				specVal, hasSpec := yamlPlainStringScalar(keySpecNode)
+				if !hasSpec || strings.TrimSpace(specVal) == "" {
+					continue
+				}
+				lineNo := keySpecNode.Line
+				origLine := ""
+				if lineNo >= 1 && lineNo <= len(origLines) {
+					origLine = origLines[lineNo-1]
+				}
+				emitCFNKMSSpec(relPath, lineNo, specVal, origLine, pol, fp, assets, isTest)
+			}
 		}
-		blocks = append(blocks, yamlResourceBlock{startIdx: s, endIdx: end})
 	}
-	return blocks
 }
 
-// scanCloudFormationJSON parses CloudFormation JSON structurally via encoding/json so
-// key ordering (such as Properties appearing before Type) never drops findings.
-func scanCloudFormationJSON(relPath string, content string, origLines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+func unwrapYAMLDocument(node *yaml.Node) *yaml.Node {
+	if node == nil {
+		return nil
+	}
+	if node.Kind == yaml.DocumentNode {
+		if len(node.Content) == 0 {
+			return nil
+		}
+		return resolveYAMLAlias(node.Content[0])
+	}
+	return resolveYAMLAlias(node)
+}
+
+func resolveYAMLAlias(node *yaml.Node) *yaml.Node {
+	if node != nil && node.Kind == yaml.AliasNode && node.Alias != nil {
+		return node.Alias
+	}
+	return node
+}
+
+func yamlMappingValue(mapping *yaml.Node, wantKey string) *yaml.Node {
+	if mapping == nil || mapping.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		k := resolveYAMLAlias(mapping.Content[i])
+		if k != nil && k.Kind == yaml.ScalarNode && strings.EqualFold(strings.TrimSpace(k.Value), wantKey) {
+			return resolveYAMLAlias(mapping.Content[i+1])
+		}
+	}
+	return nil
+}
+
+// yamlPlainStringScalar extracts a string scalar only when it is a genuine string value
+// (no custom CloudFormation tag such as !Sub or !Ref, and not a mapping/sequence).
+func yamlPlainStringScalar(node *yaml.Node) (string, bool) {
+	node = resolveYAMLAlias(node)
+	if node == nil || node.Kind != yaml.ScalarNode {
+		return "", false
+	}
+	if node.Tag != "" && node.Tag != "!!str" {
+		return "", false
+	}
+	return strings.TrimSpace(node.Value), true
+}
+
+// scanCloudFormationJSON parses BOM-stripped CloudFormation JSON structurally via encoding/json.
+func scanCloudFormationJSON(relPath string, data []byte, origLines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
 	var doc struct {
 		Resources map[string]struct {
 			Type       string         `json:"Type"`
 			Properties map[string]any `json:"Properties"`
 		} `json:"Resources"`
 	}
-	if err := json.Unmarshal([]byte(content), &doc); err != nil || len(doc.Resources) == 0 {
+	if err := json.Unmarshal(data, &doc); err != nil || len(doc.Resources) == 0 {
 		return
 	}
 
@@ -436,34 +453,139 @@ func emitCFNKMSSpec(relPath string, lineNo int, spec string, origLine string, po
 	}
 }
 
-func scanK8sAndHelm(relPath string, origLines []string, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
-	cleaned := cleanYAMLSource(origLines)
-	for idx, line := range cleaned {
-		lineNo := idx + 1
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		exempt, exemptNote := hasInlineExemption(origLines[idx])
+func scanK8sAndHelmYAMLDocs(relPath string, docs []*yaml.Node, origLines []string, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+	for _, doc := range docs {
+		walkYAMLK8sNode(relPath, doc, origLines, fp, assets, isTest)
+	}
+}
 
-		if m := reK8sSSLProtos.FindStringSubmatch(line); m != nil {
-			val := strings.TrimSpace(m[1])
-			has13 := false
-			hasLegacy := false
-			for _, tok := range strings.Fields(strings.ReplaceAll(val, ",", " ")) {
-				switch tok {
-				case "TLSv1.3":
-					has13 = true
-				case "TLSv1", "TLSv1.0", "TLSv1.1", "TLSv1.2":
-					hasLegacy = true
+func walkYAMLK8sNode(relPath string, node *yaml.Node, origLines []string, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+	if node == nil {
+		return
+	}
+	switch node.Kind {
+	case yaml.DocumentNode, yaml.SequenceNode:
+		for _, child := range node.Content {
+			walkYAMLK8sNode(relPath, child, origLines, fp, assets, isTest)
+		}
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			kNode := resolveYAMLAlias(node.Content[i])
+			vNode := resolveYAMLAlias(node.Content[i+1])
+			if kNode != nil && kNode.Kind == yaml.ScalarNode && vNode != nil {
+				if val, ok := yamlPlainStringScalar(vNode); ok {
+					lineNo := vNode.Line
+					origLine := ""
+					if lineNo >= 1 && lineNo <= len(origLines) {
+						origLine = origLines[lineNo-1]
+					}
+					exempt, exemptNote := hasInlineExemption(origLine)
+					inspectK8sKeyValue(relPath, lineNo, strings.ToLower(strings.TrimSpace(kNode.Value)), val, exempt, exemptNote, isTest, true, fp, assets)
+				} else {
+					walkYAMLK8sNode(relPath, vNode, origLines, fp, assets, isTest)
 				}
 			}
-			if has13 {
-				fp.TLS.HasTLS13 = true
-				if !hasLegacy {
+		}
+	case yaml.ScalarNode, yaml.AliasNode:
+		// Scalars and aliases are inspected via their enclosing mapping pairs.
+	}
+}
+
+func inspectK8sKeyValue(relPath string, lineNo int, keyLower, val string, exempt bool, exemptNote string, isTest, allowPositive bool, fp *model.FilePosture, assets *[]model.Asset) {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return
+	}
+	switch keyLower {
+	case "nginx.ingress.kubernetes.io/ssl-protocols", "ssl-protocols", "ssl_protocols":
+		has13 := false
+		hasLegacy := false
+		for _, tok := range strings.Fields(strings.ReplaceAll(val, ",", " ")) {
+			switch tok {
+			case "TLSv1.3":
+				has13 = true
+			case "TLSv1", "TLSv1.0", "TLSv1.1", "TLSv1.2":
+				hasLegacy = true
+			}
+		}
+		if has13 && allowPositive {
+			fp.TLS.HasTLS13 = true
+			if !hasLegacy && assets != nil {
+				*assets = append(*assets, model.Asset{
+					BomRef:    fmt.Sprintf("proto:%s:%d:k8s-tls", relPath, lineNo),
+					Name:      "K8s TLS (" + val + ")",
+					AssetType: "protocol",
+					File:      relPath,
+					Line:      lineNo,
+					Posture:   model.PosturePQCReady,
+					Protocol:  &model.ProtocolDetails{Type: "tls", Version: val},
+				})
+			}
+		}
+		if hasLegacy {
+			fp.TLS.HasLegacyTLS = true
+			fp.Findings = append(fp.Findings, model.Finding{
+				Fingerprint: policy.Fingerprint(policy.RuleTLSVersion, relPath, "k8s-ssl-protocols:"+val),
+				RuleID:      policy.RuleTLSVersion, File: relPath, Line: lineNo,
+				Message:     fmt.Sprintf("Kubernetes/Helm TLS configuration permits classical TLS < 1.3: %s", val),
+				Remediation: "Restrict ingress/mesh TLS protocol to `TLSv1.3` where peers allow.",
+				Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
+				Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+			})
+		}
+
+	case "nginx.ingress.kubernetes.io/ssl-ecdh-curve", "ssl-ecdh-curve", "ssl_ecdh_curve", "ecdhcurves":
+		if val == "[" {
+			return
+		}
+		if isPQCTLSGroup(val) {
+			if allowPositive {
+				fp.TLS.HasHybridKEX = true
+				if assets != nil {
 					*assets = append(*assets, model.Asset{
-						BomRef:    fmt.Sprintf("proto:%s:%d:k8s-tls", relPath, lineNo),
-						Name:      "K8s TLS (" + val + ")",
+						BomRef:           fmt.Sprintf("alg:%s:%d:k8s-kex", relPath, lineNo),
+						Name:             val,
+						AssetType:        "algorithm",
+						Primitive:        "kem",
+						File:             relPath,
+						Line:             lineNo,
+						Posture:          model.PosturePQCReady,
+						NISTQuantumLevel: 3,
+					})
+				}
+			}
+		} else {
+			fp.TLS.HasClassicalOnlyKEX = true
+			if assets != nil {
+				*assets = append(*assets, model.Asset{
+					BomRef:    fmt.Sprintf("alg:%s:%d:k8s-kex", relPath, lineNo),
+					Name:      val,
+					AssetType: "algorithm",
+					Primitive: "key-agree",
+					File:      relPath,
+					Line:      lineNo,
+					Posture:   model.PostureQuantumVulnerable,
+				})
+			}
+			fp.Findings = append(fp.Findings, model.Finding{
+				Fingerprint: policy.Fingerprint(policy.RuleTLSKEX, relPath, "k8s-curves:"+val),
+				RuleID:      policy.RuleTLSKEX, File: relPath, Line: lineNo,
+				Message:     fmt.Sprintf("Kubernetes/Helm TLS curve list restricts KEX to classical-only groups: %s", val),
+				Remediation: "Set `X25519MLKEM768:SecP384r1MLKEM1024` on ingress controllers built with OpenSSL >= 3.5 or Envoy >= 1.34.",
+				Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
+				Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+			})
+		}
+
+	case "minimumprotocolversion", "tls_minimum_protocol_version":
+		switch strings.ToUpper(val) {
+		case "TLSV1_3":
+			if allowPositive {
+				fp.TLS.HasTLS13 = true
+				if assets != nil {
+					*assets = append(*assets, model.Asset{
+						BomRef:    fmt.Sprintf("proto:%s:%d:envoy-tls", relPath, lineNo),
+						Name:      "Envoy TLS (" + val + ")",
 						AssetType: "protocol",
 						File:      relPath,
 						Line:      lineNo,
@@ -472,72 +594,38 @@ func scanK8sAndHelm(relPath string, origLines []string, fp *model.FilePosture, a
 					})
 				}
 			}
-			if hasLegacy {
-				fp.TLS.HasLegacyTLS = true
-				fp.Findings = append(fp.Findings, model.Finding{
-					Fingerprint: policy.Fingerprint(policy.RuleTLSVersion, relPath, "k8s-ssl-protocols:"+val),
-					RuleID:      policy.RuleTLSVersion, File: relPath, Line: lineNo,
-					Message:     fmt.Sprintf("Kubernetes/Helm TLS configuration permits classical TLS < 1.3: %s", val),
-					Remediation: "Restrict ingress/mesh TLS protocol to `TLSv1.3` where peers allow.",
-					Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
-					Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-				})
-			}
-		}
-
-		if m := reK8sSSLCurves.FindStringSubmatch(line); m != nil {
-			val := strings.TrimSpace(m[1])
-			if val == "" || val == "[" {
-				continue
-			}
-			if isPQCTLSGroup(val) {
-				fp.TLS.HasHybridKEX = true
-				*assets = append(*assets, model.Asset{
-					BomRef:           fmt.Sprintf("alg:%s:%d:k8s-kex", relPath, lineNo),
-					Name:             val,
-					AssetType:        "algorithm",
-					Primitive:        "kem",
-					File:             relPath,
-					Line:             lineNo,
-					Posture:          model.PosturePQCReady,
-					NISTQuantumLevel: 3,
-				})
-			} else {
-				fp.TLS.HasClassicalOnlyKEX = true
-				fp.Findings = append(fp.Findings, model.Finding{
-					Fingerprint: policy.Fingerprint(policy.RuleTLSKEX, relPath, "k8s-curves:"+val),
-					RuleID:      policy.RuleTLSKEX, File: relPath, Line: lineNo,
-					Message:     fmt.Sprintf("Kubernetes/Helm TLS curve list restricts KEX to classical-only groups: %s", val),
-					Remediation: "Set `X25519MLKEM768:SecP384r1MLKEM1024` on ingress controllers built with OpenSSL >= 3.5 or Envoy >= 1.34.",
-					Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
-					Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-				})
-			}
-		}
-
-		if m := reEnvoyMinProto.FindStringSubmatch(line); m != nil {
-			if strings.EqualFold(m[1], "TLSv1_3") {
-				fp.TLS.HasTLS13 = true
-				*assets = append(*assets, model.Asset{
-					BomRef:    fmt.Sprintf("proto:%s:%d:envoy-tls", relPath, lineNo),
-					Name:      "Envoy TLS (" + m[1] + ")",
-					AssetType: "protocol",
-					File:      relPath,
-					Line:      lineNo,
-					Posture:   model.PosturePQCReady,
-					Protocol:  &model.ProtocolDetails{Type: "tls", Version: m[1]},
-				})
-				continue
-			}
+		case "TLSV1_2", "TLSV1_1", "TLSV1_0", "TLS_AUTO":
 			fp.TLS.HasLegacyTLS = true
 			fp.Findings = append(fp.Findings, model.Finding{
-				Fingerprint: policy.Fingerprint(policy.RuleTLSVersion, relPath, "envoy-min-proto:"+m[1]),
+				Fingerprint: policy.Fingerprint(policy.RuleTLSVersion, relPath, "envoy-min-proto:"+val),
 				RuleID:      policy.RuleTLSVersion, File: relPath, Line: lineNo,
-				Message:     fmt.Sprintf("Envoy/Istio TLS minimum protocol %q permits classical TLS < 1.3", m[1]),
+				Message:     fmt.Sprintf("Envoy/Istio TLS minimum protocol %q permits classical TLS < 1.3", val),
 				Remediation: "Set `minimumProtocolVersion: TLSv1_3` (Envoy >= 1.34 enables X25519MLKEM768).",
 				Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
 				Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
 			})
+		}
+	}
+}
+
+// scanK8sAndHelmRawFindingsOnly scans unparseable Helm/Go templates for weak findings only.
+// Positive posture is never granted from raw-line fallback.
+func scanK8sAndHelmRawFindingsOnly(relPath string, origLines []string, fp *model.FilePosture, isTest bool) {
+	for idx, line := range origLines {
+		lineNo := idx + 1
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		exempt, exemptNote := hasInlineExemption(line)
+		if m := reK8sSSLProtos.FindStringSubmatch(line); m != nil {
+			inspectK8sKeyValue(relPath, lineNo, "ssl-protocols", m[1], exempt, exemptNote, isTest, false, fp, nil)
+		}
+		if m := reK8sSSLCurves.FindStringSubmatch(line); m != nil {
+			inspectK8sKeyValue(relPath, lineNo, "ssl-ecdh-curve", m[1], exempt, exemptNote, isTest, false, fp, nil)
+		}
+		if m := reEnvoyMinProto.FindStringSubmatch(line); m != nil {
+			inspectK8sKeyValue(relPath, lineNo, "minimumprotocolversion", m[1], exempt, exemptNote, isTest, false, fp, nil)
 		}
 	}
 }

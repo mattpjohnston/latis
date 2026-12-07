@@ -5,8 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/mattpjohnston/latis/internal/plan"
@@ -17,9 +20,17 @@ type gitFileChange struct {
 	Path   string
 }
 
+func gitCommand(ctx context.Context, repoRoot string, args ...string) *exec.Cmd {
+	// Always disable repository git hooks for Latis's own git commands so an agent-planted
+	// hook in .git/hooks or core.hooksPath can never execute during verification, commit, or push.
+	fullArgs := make([]string, 0, len(args)+4)
+	fullArgs = append(fullArgs, "-c", "core.hooksPath=/dev/null", "-C", repoRoot)
+	fullArgs = append(fullArgs, args...)
+	return exec.CommandContext(ctx, "git", fullArgs...)
+}
+
 func runGit(ctx context.Context, repoRoot string, args ...string) (string, error) {
-	fullArgs := append([]string{"-C", repoRoot}, args...)
-	cmd := exec.CommandContext(ctx, "git", fullArgs...)
+	cmd := gitCommand(ctx, repoRoot, args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return strings.TrimSpace(string(out)), fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
@@ -47,7 +58,7 @@ func gitVerifyRepoClean(ctx context.Context, repoRoot string) error {
 
 // gitListLocalBranches returns a map of short branch name -> commit SHA for all refs/heads/*.
 func gitListLocalBranches(ctx context.Context, repoRoot string) (map[string]string, error) {
-	cmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "for-each-ref", "--format=%(refname:short)%00%(objectname)%00", "refs/heads")
+	cmd := gitCommand(ctx, repoRoot, "for-each-ref", "--format=%(refname:short)%00%(objectname)%00", "refs/heads")
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("git for-each-ref refs/heads: %w", err)
@@ -62,6 +73,205 @@ func gitListLocalBranches(ctx context.Context, repoRoot string) (map[string]stri
 		}
 	}
 	return refs, nil
+}
+
+// gitMetaSnapshot captures .git/config and .git/hooks so agent tampering is detected and reverted.
+type gitMetaSnapshot struct {
+	commonDir   string
+	configBytes []byte
+	configMode  fs.FileMode
+	hasConfig   bool
+	hooks       map[string]hookEntry
+}
+
+type hookEntry struct {
+	isSymlink  bool
+	linkTarget string
+	data       []byte
+	mode       fs.FileMode
+}
+
+func gitCommonDir(ctx context.Context, repoRoot string) (string, error) {
+	raw, err := runGit(ctx, repoRoot, "rev-parse", "--git-common-dir")
+	if err != nil {
+		return "", err
+	}
+	if filepath.IsAbs(raw) {
+		return filepath.Clean(raw), nil
+	}
+	return filepath.Clean(filepath.Join(repoRoot, raw)), nil
+}
+
+func captureGitMetaSnapshot(ctx context.Context, repoRoot string) (gitMetaSnapshot, error) {
+	commonDir, err := gitCommonDir(ctx, repoRoot)
+	if err != nil {
+		return gitMetaSnapshot{}, err
+	}
+	snap := gitMetaSnapshot{
+		commonDir: commonDir,
+		hooks:     map[string]hookEntry{},
+	}
+
+	cfgPath := filepath.Join(commonDir, "config")
+	if info, statErr := os.Stat(cfgPath); statErr == nil && info.Mode().IsRegular() {
+		if data, readErr := os.ReadFile(cfgPath); readErr == nil {
+			snap.hasConfig = true
+			snap.configBytes = data
+			snap.configMode = info.Mode().Perm()
+		}
+	}
+
+	hooksDir := filepath.Join(commonDir, "hooks")
+	if entries, walkErr := readHooksTree(hooksDir); walkErr == nil {
+		snap.hooks = entries
+	}
+	return snap, nil
+}
+
+func readHooksTree(hooksDir string) (map[string]hookEntry, error) {
+	out := map[string]hookEntry{}
+	info, err := os.Lstat(hooksDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return out, nil
+		}
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("hooks path %s is not a directory", hooksDir)
+	}
+	root, openErr := os.OpenRoot(hooksDir)
+	if openErr != nil {
+		return nil, openErr
+	}
+	defer func() { _ = root.Close() }()
+
+	err = filepath.WalkDir(hooksDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if p == hooksDir {
+			return nil
+		}
+		rel, relErr := filepath.Rel(hooksDir, p)
+		if relErr != nil {
+			return relErr
+		}
+		relSlash := filepath.ToSlash(rel)
+		if d.IsDir() {
+			return nil
+		}
+		fi, infoErr := root.Lstat(rel)
+		if infoErr != nil {
+			return infoErr
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			target, _ := root.Readlink(rel)
+			out[relSlash] = hookEntry{isSymlink: true, linkTarget: target, mode: fi.Mode().Perm()}
+			return nil
+		}
+		data, readErr := root.ReadFile(rel)
+		if readErr != nil {
+			return readErr
+		}
+		out[relSlash] = hookEntry{data: data, mode: fi.Mode().Perm()}
+		return nil
+	})
+	return out, err
+}
+
+func checkGitMetaSnapshot(snap gitMetaSnapshot) string {
+	if snap.commonDir == "" {
+		return ""
+	}
+	if snap.hasConfig {
+		cfgPath := filepath.Join(snap.commonDir, "config")
+		curBytes, err := os.ReadFile(cfgPath)
+		if err != nil || !bytes.Equal(curBytes, snap.configBytes) {
+			return "agent modified shared .git/config"
+		}
+	}
+	hooksDir := filepath.Join(snap.commonDir, "hooks")
+	curHooks, err := readHooksTree(hooksDir)
+	if err != nil {
+		return fmt.Sprintf("agent tampered with shared .git/hooks: %v", err)
+	}
+	var changed []string
+	for rel, cur := range curHooks {
+		orig, ok := snap.hooks[rel]
+		if !ok || orig.isSymlink != cur.isSymlink || orig.linkTarget != cur.linkTarget || orig.mode != cur.mode || !bytes.Equal(orig.data, cur.data) {
+			changed = append(changed, rel)
+		}
+	}
+	for rel := range snap.hooks {
+		if _, ok := curHooks[rel]; !ok {
+			changed = append(changed, rel)
+		}
+	}
+	if len(changed) > 0 {
+		sort.Strings(changed)
+		return fmt.Sprintf("agent modified shared .git/hooks (%s)", strings.Join(changed, ", "))
+	}
+	return ""
+}
+
+func restoreGitMetaSnapshot(snap gitMetaSnapshot) error {
+	if snap.commonDir == "" {
+		return nil
+	}
+	var errs []string
+	if snap.hasConfig {
+		cfgPath := filepath.Join(snap.commonDir, "config")
+		curBytes, err := os.ReadFile(cfgPath)
+		if err != nil || !bytes.Equal(curBytes, snap.configBytes) {
+			mode := snap.configMode
+			if mode == 0 {
+				mode = 0o600
+			}
+			if writeErr := os.WriteFile(cfgPath, snap.configBytes, mode); writeErr != nil {
+				errs = append(errs, fmt.Sprintf("restore .git/config: %v", writeErr))
+			}
+		}
+	}
+
+	hooksDir := filepath.Join(snap.commonDir, "hooks")
+	curHooks, err := readHooksTree(hooksDir)
+	if err == nil {
+		for rel := range curHooks {
+			if _, ok := snap.hooks[rel]; !ok {
+				_ = os.Remove(filepath.Join(hooksDir, filepath.FromSlash(rel)))
+			}
+		}
+	}
+	for rel, orig := range snap.hooks {
+		targetPath := filepath.Join(hooksDir, filepath.FromSlash(rel))
+		cur, exists := curHooks[rel]
+		if exists && orig.isSymlink == cur.isSymlink && orig.linkTarget == cur.linkTarget && orig.mode == cur.mode && bytes.Equal(orig.data, cur.data) {
+			continue
+		}
+		if mkErr := os.MkdirAll(filepath.Dir(targetPath), 0o750); mkErr != nil {
+			errs = append(errs, fmt.Sprintf("restore hook dir %s: %v", rel, mkErr))
+			continue
+		}
+		_ = os.Remove(targetPath)
+		if orig.isSymlink {
+			if linkErr := os.Symlink(orig.linkTarget, targetPath); linkErr != nil {
+				errs = append(errs, fmt.Sprintf("restore hook symlink %s: %v", rel, linkErr))
+			}
+			continue
+		}
+		mode := orig.mode
+		if mode == 0 {
+			mode = 0o755
+		}
+		if writeErr := os.WriteFile(targetPath, orig.data, mode); writeErr != nil {
+			errs = append(errs, fmt.Sprintf("restore hook %s: %v", rel, writeErr))
+		}
+	}
+	if len(errs) > 0 {
+		return errors.New(strings.Join(errs, "; "))
+	}
+	return nil
 }
 
 // primaryHeadState captures whether the primary checkout HEAD is symbolic or detached
@@ -124,13 +334,60 @@ func gitRestorePrimaryHead(ctx context.Context, repoRoot string, want primaryHea
 	return nil
 }
 
+// gitRestorePrimaryTrackedEdits preserves any tracked primary working-tree or index
+// modifications under refs/latis/preserved/primary-dirty-<short> and restores tracked
+// files back to HEAD without deleting untracked user files.
+func gitRestorePrimaryTrackedEdits(ctx context.Context, repoRoot string, want primaryHeadState) string {
+	cur := gitCapturePrimaryHead(ctx, repoRoot)
+	if cur.symbolicBranch != want.symbolicBranch || cur.commitSHA != want.commitSHA || cur.commitSHA == "" {
+		return ""
+	}
+	_, wtErr := runGit(ctx, repoRoot, "diff-index", "--quiet", "HEAD")
+	_, idxErr := runGit(ctx, repoRoot, "diff-index", "--cached", "--quiet", "HEAD")
+	if wtErr == nil && idxErr == nil {
+		return ""
+	}
+	preservedRef := ""
+	if stashSHA, stashErr := runGit(ctx, repoRoot, "stash", "create", "latis-preserved-primary-dirty"); stashErr == nil && stashSHA != "" {
+		preservedRef = "refs/latis/preserved/primary-dirty-" + shortSHA(stashSHA)
+		_, _ = runGit(ctx, repoRoot, "update-ref", preservedRef, stashSHA)
+	}
+	_, _ = runGit(ctx, repoRoot, "reset", "-q", "HEAD")
+	if _, coErr := runGit(ctx, repoRoot, "checkout", "--", "."); coErr != nil {
+		return fmt.Sprintf("restore tracked primary files: %v", coErr)
+	}
+	if preservedRef != "" {
+		return fmt.Sprintf("restored tracked primary files (dirty diff preserved at %s)", preservedRef)
+	}
+	return ""
+}
+
 func gitHasRemote(ctx context.Context, repoRoot, remote string) bool {
 	_, err := runGit(ctx, repoRoot, "remote", "get-url", remote)
 	return err == nil
 }
 
-func gitPushBranch(ctx context.Context, repoRoot, remote, branch string) error {
-	_, err := runGit(ctx, repoRoot, "push", "-u", remote, branch)
+func gitLSRemoteBranch(ctx context.Context, repoRoot, remote, branch string) (string, bool) {
+	ref := "refs/heads/" + branch
+	out, err := runGit(ctx, repoRoot, "ls-remote", "--heads", remote, ref)
+	if err != nil || out == "" {
+		return "", false
+	}
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[1] == ref {
+			return fields[0], true
+		}
+	}
+	return "", false
+}
+
+// gitPushCommitRef pushes an exact verified commit SHA to refs/heads/<branch> on remote.
+func gitPushCommitRef(ctx context.Context, repoRoot, remote, commitSHA, branch string) error {
+	if commitSHA == "" || branch == "" {
+		return errors.New("commit SHA and branch name are required for push")
+	}
+	_, err := runGit(ctx, repoRoot, "push", "-u", remote, commitSHA+":refs/heads/"+branch)
 	return err
 }
 
@@ -176,11 +433,16 @@ func gitForceBranch(ctx context.Context, repoRoot, branch, sha string) error {
 	return err
 }
 
-func gitSavePreservedRef(ctx context.Context, repoRoot, branch, sha string) {
+// gitSavePreservedRef saves sha at both refs/latis/preserved/<branch> (latest) and a unique
+// collision-free refs/latis/preserved/<branch>-<shortSHA> so later runs never overwrite earlier user commits.
+func gitSavePreservedRef(ctx context.Context, repoRoot, branch, sha string) string {
 	if branch == "" || sha == "" {
-		return
+		return ""
 	}
 	_, _ = runGit(ctx, repoRoot, "update-ref", "refs/latis/preserved/"+branch, sha)
+	uniqueRef := "refs/latis/preserved/" + branch + "-" + shortSHA(sha)
+	_, _ = runGit(ctx, repoRoot, "update-ref", uniqueRef, sha)
+	return uniqueRef
 }
 
 func gitWorkingTreeMatchesCommit(ctx context.Context, repoRoot, sha string) bool {
@@ -201,8 +463,9 @@ func gitRestoreProtectedBranch(ctx context.Context, repoRoot, branch, wantSHA, g
 	if branch == "" || wantSHA == "" {
 		return nil
 	}
+	uniqueRef := ""
 	if gotSHA != "" && gotSHA != wantSHA {
-		gitSavePreservedRef(ctx, repoRoot, branch, gotSHA)
+		uniqueRef = gitSavePreservedRef(ctx, repoRoot, branch, gotSHA)
 	}
 	curBranch, curSym := gitCurrentBranch(ctx, repoRoot)
 	if !curSym || curBranch != branch {
@@ -220,12 +483,16 @@ func gitRestoreProtectedBranch(ctx context.Context, repoRoot, branch, wantSHA, g
 		_, err = runGit(ctx, repoRoot, "reset", "--hard", "-q", wantSHA)
 		return err
 	}
-	// Primary checkout has uncommitted changes that do not match wantSHA:
-	// restore the branch ref without discarding working-tree files and report the warning.
-	if err := gitForceBranch(ctx, repoRoot, branch, wantSHA); err != nil {
+	// Primary checkout has uncommitted changes (for example untracked user files) alongside the
+	// moved ref: use mixed reset so refs/heads/<branch> AND the index return to wantSHA (never
+	// leaving poisoned files staged in the index) without deleting working-tree files.
+	if _, err := runGit(ctx, repoRoot, "reset", "--mixed", "-q", wantSHA); err != nil {
 		return err
 	}
-	return fmt.Errorf("restored ref %s to %s (preserved %s at refs/latis/preserved/%s) without resetting dirty primary working tree", branch, shortSHA(wantSHA), shortSHA(gotSHA), branch)
+	if uniqueRef == "" {
+		uniqueRef = "refs/latis/preserved/" + branch
+	}
+	return fmt.Errorf("restored ref and index of %s to %s (preserved %s at %s) without deleting dirty primary working-tree files", branch, shortSHA(wantSHA), shortSHA(gotSHA), uniqueRef)
 }
 
 func shortSHA(sha string) string {
@@ -282,24 +549,31 @@ func gitCommitWorkingTree(ctx context.Context, repoRoot, message string) (bool, 
 	if email, _ := runGit(ctx, repoRoot, "config", "user.email"); email == "" {
 		commitArgs = append(commitArgs, "-c", "user.email=latis@local")
 	}
-	commitArgs = append(commitArgs, "commit", "-m", message)
+	commitArgs = append(commitArgs, "commit", "--no-verify", "-m", message)
 	if _, err := runGit(ctx, repoRoot, commitArgs...); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-func gitSquashOntoBase(ctx context.Context, repoRoot, baseSHA, message string) (string, error) {
-	headSHA, err := gitRevParse(ctx, repoRoot, "HEAD")
+// gitSquashOntoBasePlumbing builds the squashed commit directly from verifiedTreeSHA
+// using hook-free git plumbing (commit-tree + update-ref) and asserts tree equality.
+func gitSquashOntoBasePlumbing(ctx context.Context, repoRoot, wtDir, branch, baseSHA, verifiedTreeSHA, message string) (string, error) {
+	headSHA, err := gitRevParse(ctx, wtDir, "HEAD")
 	if err != nil {
 		return "", err
 	}
 	if headSHA == baseSHA {
 		return "", errors.New("no commits above base branch to squash")
 	}
-	if _, err := runGit(ctx, repoRoot, "reset", "--soft", baseSHA); err != nil {
+	curTree, err := gitRevParse(ctx, wtDir, "HEAD^{tree}")
+	if err != nil {
 		return "", err
 	}
+	if curTree != verifiedTreeSHA {
+		return "", fmt.Errorf("worktree tree %s drifted from verified tree %s before squash", curTree, verifiedTreeSHA)
+	}
+
 	commitArgs := []string{"-c", "commit.gpgsign=false"}
 	if name, _ := runGit(ctx, repoRoot, "config", "user.name"); name == "" {
 		commitArgs = append(commitArgs, "-c", "user.name=Latis")
@@ -307,16 +581,30 @@ func gitSquashOntoBase(ctx context.Context, repoRoot, baseSHA, message string) (
 	if email, _ := runGit(ctx, repoRoot, "config", "user.email"); email == "" {
 		commitArgs = append(commitArgs, "-c", "user.email=latis@local")
 	}
-	commitArgs = append(commitArgs, "commit", "-m", message)
-	if _, err := runGit(ctx, repoRoot, commitArgs...); err != nil {
+	commitArgs = append(commitArgs, "commit-tree", verifiedTreeSHA, "-p", baseSHA, "-m", message)
+	newSHA, err := runGit(ctx, repoRoot, commitArgs...)
+	if err != nil {
 		return "", err
 	}
-	return gitRevParse(ctx, repoRoot, "HEAD")
+
+	squashedTree, err := gitRevParse(ctx, repoRoot, newSHA+"^{tree}")
+	if err != nil {
+		return "", err
+	}
+	if squashedTree != verifiedTreeSHA {
+		return "", fmt.Errorf("squashed commit %s has tree %s, expected verified tree %s", newSHA, squashedTree, verifiedTreeSHA)
+	}
+
+	if _, err := runGit(ctx, repoRoot, "update-ref", "refs/heads/"+branch, newSHA); err != nil {
+		return "", err
+	}
+	_, _ = runGit(ctx, wtDir, "reset", "--hard", "-q", newSHA)
+	return newSHA, nil
 }
 
 func gitDiffNameStatus(ctx context.Context, repoRoot, baseRef, headRef string) ([]gitFileChange, error) {
 	// -z and --no-renames give unambiguous NUL-delimited status and raw paths (including paths with spaces/metacharacters).
-	cmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "diff", "--name-status", "--no-renames", "-z", baseRef+".."+headRef)
+	cmd := gitCommand(ctx, repoRoot, "diff", "--name-status", "--no-renames", "-z", baseRef+".."+headRef)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("git diff --name-status %s..%s: %w", baseRef, headRef, err)
@@ -338,7 +626,7 @@ func gitDiffNameStatus(ctx context.Context, repoRoot, baseRef, headRef string) (
 }
 
 func gitTreeEntryMode(ctx context.Context, repoRoot, ref, relPath string) (string, bool) {
-	cmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "ls-tree", "-z", ref, "--", filepath.ToSlash(relPath))
+	cmd := gitCommand(ctx, repoRoot, "ls-tree", "-z", ref, "--", filepath.ToSlash(relPath))
 	out, err := cmd.Output()
 	if err != nil || len(out) == 0 {
 		return "", false
@@ -356,7 +644,7 @@ func gitTreeEntryMode(ctx context.Context, repoRoot, ref, relPath string) (strin
 }
 
 func gitShowFileBytes(ctx context.Context, repoRoot, ref, relPath string) ([]byte, bool) {
-	cmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "show", ref+":"+filepath.ToSlash(relPath))
+	cmd := gitCommand(ctx, repoRoot, "show", ref+":"+filepath.ToSlash(relPath))
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	if err := cmd.Run(); err != nil {
@@ -370,10 +658,10 @@ func gitDiffUnifiedZero(ctx context.Context, repoRoot, baseRef, headRef string) 
 }
 
 // openPullRequest enforces that pull requests are only opened for deterministically verified steps
-// whose committed fix actually lives on step.Branch above step.BaseBranch.
-// pushBase must only be true when step.BaseBranch was verified by this run.
-func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep StepReport, pushBase bool) (string, error) {
-	if rep.Status != StatusVerified || !rep.Verified || rep.CommitSHA == "" {
+// whose exact verified commit and tree live on step.Branch above a verified or origin-matched base.
+// verifiedBaseSHA is non-empty only when step.BaseBranch was verified in this run.
+func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep StepReport, verifiedBaseSHA string) (string, error) {
+	if rep.Status != StatusVerified || !rep.Verified || rep.CommitSHA == "" || rep.VerifiedTreeSHA == "" {
 		return "", fmt.Errorf("refusing to open PR for unverified step %s (status=%s)", step.ID, rep.Status)
 	}
 	if step.Branch == "" || step.BaseBranch == "" {
@@ -396,6 +684,10 @@ func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep S
 	if branchSHA != rep.CommitSHA {
 		return "", fmt.Errorf("refusing to open PR for step %s: branch %s is at %s, expected verified commit %s", step.ID, step.Branch, branchSHA, rep.CommitSHA)
 	}
+	branchTreeSHA, err := gitRevParse(ctx, repoRoot, branchSHA+"^{tree}")
+	if err != nil || branchTreeSHA != rep.VerifiedTreeSHA {
+		return "", fmt.Errorf("refusing to open PR for step %s: commit %s tree %s does not match verified tree %s", step.ID, branchSHA, branchTreeSHA, rep.VerifiedTreeSHA)
+	}
 	baseSHA, err := gitRevParse(ctx, repoRoot, step.BaseBranch)
 	if err != nil {
 		return "", fmt.Errorf("refusing to open PR for step %s: base branch %s missing (%w)", step.ID, step.BaseBranch, err)
@@ -405,12 +697,23 @@ func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep S
 	}
 
 	if gitHasRemote(ctx, repoRoot, "origin") {
-		if pushBase && strings.HasPrefix(step.BaseBranch, "pqc/") && gitRefExists(ctx, repoRoot, "refs/heads/"+step.BaseBranch) {
-			if pushErr := gitPushBranch(ctx, repoRoot, "origin", step.BaseBranch); pushErr != nil {
+		if verifiedBaseSHA != "" {
+			if baseSHA != verifiedBaseSHA {
+				return "", fmt.Errorf("refusing to push %s: verified base branch %s drifted from %s to %s", step.Branch, step.BaseBranch, shortSHA(verifiedBaseSHA), shortSHA(baseSHA))
+			}
+			if pushErr := gitPushCommitRef(ctx, repoRoot, "origin", verifiedBaseSHA, step.BaseBranch); pushErr != nil {
 				return "", fmt.Errorf("push base branch %s before gh pr create: %w", step.BaseBranch, pushErr)
 			}
+		} else {
+			// Refuse to push any step whose base branch was neither verified this run nor already
+			// present on origin at the exact same commit (prevents unverified local commits from
+			// reaching origin as ancestors of step.Branch).
+			originBaseSHA, exists := gitLSRemoteBranch(ctx, repoRoot, "origin", step.BaseBranch)
+			if !exists || originBaseSHA != baseSHA {
+				return "", fmt.Errorf("refusing to push %s: base branch %s (%s) was neither verified in this run nor present on origin at the same commit", step.Branch, step.BaseBranch, shortSHA(baseSHA))
+			}
 		}
-		if pushErr := gitPushBranch(ctx, repoRoot, "origin", step.Branch); pushErr != nil {
+		if pushErr := gitPushCommitRef(ctx, repoRoot, "origin", rep.CommitSHA, step.Branch); pushErr != nil {
 			return "", fmt.Errorf("push step branch %s before gh pr create: %w", step.Branch, pushErr)
 		}
 	}
@@ -421,6 +724,7 @@ func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep S
 	fmt.Fprintf(&body, "- Branch: `%s`\n", step.Branch)
 	fmt.Fprintf(&body, "- Base branch: `%s`\n", step.BaseBranch)
 	fmt.Fprintf(&body, "- Verified commit: `%s`\n", rep.CommitSHA)
+	fmt.Fprintf(&body, "- Verified tree: `%s`\n", rep.VerifiedTreeSHA)
 	fmt.Fprintf(&body, "- Target files: %s\n\n", strings.Join(step.Files, ", "))
 	body.WriteString("## Deterministic verification\n\n")
 	for _, chk := range lastAttempt.Checks {
@@ -446,9 +750,9 @@ func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep S
 	return strings.TrimSpace(string(out)), nil
 }
 
-func openGatePullRequest(ctx context.Context, repoRoot, baseBranch, gateBranch string, files []string) (string, error) {
+func openGatePullRequest(ctx context.Context, repoRoot, baseBranch, gateBranch, gateCommitSHA string, files []string) (string, error) {
 	if gitHasRemote(ctx, repoRoot, "origin") {
-		if pushErr := gitPushBranch(ctx, repoRoot, "origin", gateBranch); pushErr != nil {
+		if pushErr := gitPushCommitRef(ctx, repoRoot, "origin", gateCommitSHA, gateBranch); pushErr != nil {
 			return "", fmt.Errorf("push gate branch %s before gh pr create: %w", gateBranch, pushErr)
 		}
 	}

@@ -95,24 +95,25 @@ type AttemptTrace struct {
 
 // StepReport captures the deterministic outcome and evidence trace for one plan step.
 type StepReport struct {
-	ID            string         `json:"id"`
-	Wave          int            `json:"wave"`
-	Scope         plan.Scope     `json:"scope"`
-	Title         string         `json:"title"`
-	Branch        string         `json:"branch,omitempty"`
-	BaseBranch    string         `json:"base_branch,omitempty"`
-	DependsOn     []string       `json:"depends_on"`
-	Files         []string       `json:"files"`
-	VerifyCmds    []string       `json:"verify_cmds,omitempty"`
-	Status        StepStatus     `json:"status"`
-	Verified      bool           `json:"verified"`
-	Plateaued     bool           `json:"plateaued,omitempty"`
-	PlateauReason string         `json:"plateau_reason,omitempty"`
-	SkipReason    string         `json:"skip_reason,omitempty"`
-	CommitSHA     string         `json:"commit_sha,omitempty"`
-	PRURL         string         `json:"pr_url,omitempty"`
-	PromptPreview string         `json:"prompt_preview,omitempty"`
-	Attempts      []AttemptTrace `json:"attempts,omitempty"`
+	ID              string         `json:"id"`
+	Wave            int            `json:"wave"`
+	Scope           plan.Scope     `json:"scope"`
+	Title           string         `json:"title"`
+	Branch          string         `json:"branch,omitempty"`
+	BaseBranch      string         `json:"base_branch,omitempty"`
+	DependsOn       []string       `json:"depends_on"`
+	Files           []string       `json:"files"`
+	VerifyCmds      []string       `json:"verify_cmds,omitempty"`
+	Status          StepStatus     `json:"status"`
+	Verified        bool           `json:"verified"`
+	Plateaued       bool           `json:"plateaued,omitempty"`
+	PlateauReason   string         `json:"plateau_reason,omitempty"`
+	SkipReason      string         `json:"skip_reason,omitempty"`
+	CommitSHA       string         `json:"commit_sha,omitempty"`
+	VerifiedTreeSHA string         `json:"verified_tree_sha,omitempty"`
+	PRURL           string         `json:"pr_url,omitempty"`
+	PromptPreview   string         `json:"prompt_preview,omitempty"`
+	Attempts        []AttemptTrace `json:"attempts,omitempty"`
 }
 
 // ReportSummary aggregates step counts across a migration run.

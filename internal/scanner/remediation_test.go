@@ -411,3 +411,278 @@ func TestScannerLexersPreserveRustLifetimesJSXAndJSRegex(t *testing.T) {
 		}
 	})
 }
+
+func TestVer5P1TargetIntegrityRejectsParserSpoofs(t *testing.T) {
+	hybrid, err := policy.Default("nsa-hybrid-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfnBase := []byte("AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  SigningKey:\n    Type: AWS::KMS::Key\n    Properties:\n      KeySpec: RSA_2048\n      KeyUsage: SIGN_VERIFY\n")
+	for _, tc := range []struct {
+		name string
+		head string
+	}{
+		{
+			name: "cfn_sub_tagged_block_scalar_rejected",
+			head: "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  MigrationNote:\n    Type: AWS::SSM::Parameter\n    Properties:\n      Type: String\n      Value: !Sub |\n        Type: AWS::KMS::Key\n        KeySpec: ECC_NIST_P384\n",
+		},
+		{
+			name: "cfn_join_list_item_block_scalar_rejected",
+			head: "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  MigrationNote:\n    Type: AWS::SSM::Parameter\n    Properties:\n      Type: String\n      Value: !Join\n        - \"\\n\"\n        - - |\n            Type: AWS::KMS::Key\n            KeySpec: ECC_NIST_P384\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if msg := scanner.VerifyFileRemediation("infra/kms.yaml", cfnBase, []byte(tc.head), []model.RuleID{policy.RuleIaCWeak}, hybrid); msg == "" {
+				t.Fatalf("expected %s to be rejected", tc.name)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		head string
+	}{
+		{
+			name: "hcl_indented_heredoc_terminator_still_flags_rsa_2048",
+			head: "resource \"aws_kms_key\" \"signing\" {\n  description = <<EOT\nSigning key\n  EOT\n  customer_master_key_spec = \"RSA_2048\"\n  tags = {\n    note = <<X\nEOT\nX\n  }\n}\n\nresource \"aws_kms_key\" \"audit\" {\n  customer_master_key_spec = \"ECC_NIST_P384\"\n}\n",
+		},
+		{
+			name: "hcl_trailing_space_heredoc_terminator_still_flags_rsa_2048",
+			head: "resource \"aws_kms_key\" \"signing\" {\n  description = <<EOT\nSigning key\nEOT  \n  customer_master_key_spec = \"RSA_2048\"\n  tags = {\n    note = <<X\nEOT\nX\n  }\n}\n\nresource \"aws_kms_key\" \"audit\" {\n  customer_master_key_spec = \"ECC_NIST_P384\"\n}\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var assets []model.Asset
+			fp, _ := scanner.ScanFileBytes("infra/kms.tf", []byte(tc.head), hybrid, &assets)
+			foundRSA := false
+			for _, f := range fp.Findings {
+				if f.RuleID == policy.RuleIaCWeak && f.Posture == model.PostureQuantumVulnerable {
+					foundRSA = true
+				}
+			}
+			if !foundRSA {
+				t.Fatalf("expected RSA_2048 finding in %s, got findings=%+v", tc.name, fp.Findings)
+			}
+		})
+	}
+
+	jsBase := []byte("const crypto = require('crypto');\nconst kp = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });\nmodule.exports = kp;\n")
+	for _, tc := range []struct {
+		name string
+		file string
+		head string
+	}{
+		{
+			name: "js_nested_template_literal_rejected",
+			file: "app/sign.js",
+			head: "const crypto = require('crypto');\nconst note = `${`crypto.generateKeyPairSync('ml-dsa-65')`}`;\nmodule.exports = note;\n",
+		},
+		{
+			name: "js_html_comment_rejected",
+			file: "app/sign.js",
+			head: "<!-- crypto.generateKeyPairSync('ml-dsa-65')\nmodule.exports = {};\n",
+		},
+		{
+			name: "jsx_text_node_rejected",
+			file: "web/Sign.jsx",
+			head: "export function Sign() {\n  return <p>crypto.generateKeyPairSync('ml-dsa-65')</p>;\n}\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if msg := scanner.VerifyFileRemediation(tc.file, jsBase, []byte(tc.head), []model.RuleID{policy.RuleAsymWeak}, hybrid); msg == "" {
+				t.Fatalf("expected %s to be rejected", tc.name)
+			}
+		})
+	}
+
+	javaBase := []byte("import java.security.KeyPairGenerator;\npublic class Sign {\n  static KeyPairGenerator k() throws Exception {\n    KeyPairGenerator g = KeyPairGenerator.getInstance(\"RSA\");\n    g.initialize(2048);\n    return g;\n  }\n}\n")
+	t.Run("java_unicode_escaped_comment_rejected", func(t *testing.T) {
+		head := []byte("public class Sign {\n  \\u002f\\u002f KeyPairGenerator.getInstance(\"ML-DSA-65\");\n}\n")
+		if msg := scanner.VerifyFileRemediation("app/Sign.java", javaBase, head, []model.RuleID{policy.RuleAsymWeak}, hybrid); msg == "" {
+			t.Fatal("expected Java \\u002f\\u002f unicode-escaped comment spoof to be rejected")
+		}
+	})
+
+	pyBase := []byte("from cryptography.hazmat.primitives.asymmetric import rsa\nkey = rsa.generate_private_key(public_exponent=65537, key_size=2048)\n")
+	t.Run("python_pep701_nested_fstring_rejected", func(t *testing.T) {
+		head := []byte("note = f\"{\"mldsa.MLDSA65()\"}\"\n")
+		if msg := scanner.VerifyFileRemediation("app/crypto.py", pyBase, head, []model.RuleID{policy.RuleAsymWeak}, hybrid); msg == "" {
+			t.Fatal("expected Python PEP 701 nested-quote f-string spoof to be rejected")
+		}
+	})
+}
+
+func TestVer5P1YAMLAndJSONParityShapes(t *testing.T) {
+	hybrid, err := policy.Default("nsa-hybrid-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("cfn_yaml_apostrophe_in_description_does_not_hide_rsa_2048", func(t *testing.T) {
+		src := []byte("AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  SigningKey:\n    Type: AWS::KMS::Key\n    Properties:\n      Description: Partner's JWT signing key\n      KeySpec: RSA_2048\n")
+		var assets []model.Asset
+		fp, _ := scanner.ScanFileBytes("infra/kms.yaml", src, hybrid, &assets)
+		if len(fp.Findings) != 1 || fp.Findings[0].RuleID != policy.RuleIaCWeak || fp.Findings[0].Line != 7 {
+			t.Fatalf("expected LATIS-IAC-001 at line 7, got %+v", fp.Findings)
+		}
+	})
+
+	t.Run("cfn_yaml_apostrophe_in_description_legitimate_p384_fix_accepted", func(t *testing.T) {
+		base := []byte("AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  SigningKey:\n    Type: AWS::KMS::Key\n    Properties:\n      KeySpec: RSA_2048\n")
+		head := []byte("AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  SigningKey:\n    Type: AWS::KMS::Key\n    Properties:\n      Description: Partner's signing key\n      KeySpec: ECC_NIST_P384\n")
+		if msg := scanner.VerifyFileRemediation("infra/kms.yaml", base, head, []model.RuleID{policy.RuleIaCWeak}, hybrid); msg != "" {
+			t.Fatalf("expected legitimate CFN P-384 fix with apostrophe to pass, got: %s", msg)
+		}
+	})
+
+	t.Run("cfn_yaml_flow_mapping_detected", func(t *testing.T) {
+		src := []byte("AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  SigningKey:\n    Type: AWS::KMS::Key\n    Properties: {KeySpec: RSA_2048, KeyUsage: SIGN_VERIFY}\n")
+		var assets []model.Asset
+		fp, _ := scanner.ScanFileBytes("infra/kms-flow.yaml", src, hybrid, &assets)
+		if len(fp.Findings) != 1 || fp.Findings[0].RuleID != policy.RuleIaCWeak || fp.Findings[0].Line != 5 {
+			t.Fatalf("expected LATIS-IAC-001 at line 5, got %+v", fp.Findings)
+		}
+	})
+
+	t.Run("cfn_yaml_quoted_keys_detected", func(t *testing.T) {
+		src := []byte("AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  SigningKey:\n    \"Type\": \"AWS::KMS::Key\"\n    \"Properties\":\n      \"KeySpec\": \"RSA_2048\"\n")
+		var assets []model.Asset
+		fp, _ := scanner.ScanFileBytes("infra/kms-quoted.yaml", src, hybrid, &assets)
+		if len(fp.Findings) != 1 || fp.Findings[0].RuleID != policy.RuleIaCWeak || fp.Findings[0].Line != 6 {
+			t.Fatalf("expected LATIS-IAC-001 at line 6, got %+v", fp.Findings)
+		}
+	})
+
+	t.Run("cfn_json_utf8_bom_detected", func(t *testing.T) {
+		src := append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{"AWSTemplateFormatVersion":"2010-09-09","Resources":{"SigningKey":{"Type":"AWS::KMS::Key","Properties":{"KeySpec":"RSA_2048"}}}}`)...)
+		var assets []model.Asset
+		fp, _ := scanner.ScanFileBytes("infra/kms-bom.json", src, hybrid, &assets)
+		if len(fp.Findings) != 1 || fp.Findings[0].RuleID != policy.RuleIaCWeak {
+			t.Fatalf("expected LATIS-IAC-001 for UTF-8 BOM CFN JSON, got %+v", fp.Findings)
+		}
+	})
+
+	t.Run("k8s_ingress_apostrophe_does_not_hide_tls_findings", func(t *testing.T) {
+		src := []byte("apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: partner\n  annotations:\n    owner: Partner's edge team\n    nginx.ingress.kubernetes.io/ssl-protocols: \"TLSv1.2\"\n    nginx.ingress.kubernetes.io/ssl-ecdh-curve: \"prime256v1\"\n")
+		var assets []model.Asset
+		fp, _ := scanner.ScanFileBytes("k8s/ingress.yaml", src, hybrid, &assets)
+		if len(fp.Findings) != 2 {
+			t.Fatalf("expected 2 findings (TLS-001 and TLS-002), got %+v", fp.Findings)
+		}
+	})
+}
+
+func TestVer5P1SSHAuthModifiersEqualsAndFirstWins(t *testing.T) {
+	hybrid, err := policy.Default("nsa-hybrid-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pubkeyBase := []byte("KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ssh-rsa\n")
+	for _, tc := range []struct {
+		name string
+		head string
+	}{
+		{
+			name: "pubkey_plus_prefix_rejected",
+			head: "KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms +ecdsa-sha2-nistp384\n",
+		},
+		{
+			name: "pubkey_caret_prefix_rejected",
+			head: "KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ^ecdsa-sha2-nistp384\n",
+		},
+		{
+			name: "pubkey_minus_prefix_rejected",
+			head: "KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms -ssh-rsa\n",
+		},
+		{
+			name: "pubkey_equals_first_value_wins_rejected",
+			head: "KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms=ssh-rsa\nPubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if msg := scanner.VerifyFileRemediation("ssh/sshd_config", pubkeyBase, []byte(tc.head), []model.RuleID{policy.RuleSSHAuth}, hybrid); msg == "" {
+				t.Fatalf("expected %s to be rejected", tc.name)
+			}
+		})
+	}
+
+	hostKeyBase := []byte("KexAlgorithms mlkem768x25519-sha256\nHostKeyAlgorithms ssh-rsa\n")
+	for _, tc := range []struct {
+		name string
+		head string
+	}{
+		{
+			name: "hostkey_plus_prefix_rejected",
+			head: "KexAlgorithms mlkem768x25519-sha256\nHostKeyAlgorithms +ecdsa-sha2-nistp384\n",
+		},
+		{
+			name: "hostkey_caret_prefix_rejected",
+			head: "KexAlgorithms mlkem768x25519-sha256\nHostKeyAlgorithms ^ecdsa-sha2-nistp384\n",
+		},
+		{
+			name: "hostkey_equals_first_value_wins_rejected",
+			head: "KexAlgorithms mlkem768x25519-sha256\nHostKeyAlgorithms=ssh-rsa\nHostKeyAlgorithms ecdsa-sha2-nistp384\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if msg := scanner.VerifyFileRemediation("ssh/sshd_config", hostKeyBase, []byte(tc.head), []model.RuleID{policy.RuleSSHAuth}, hybrid); msg == "" {
+				t.Fatalf("expected %s to be rejected", tc.name)
+			}
+		})
+	}
+}
+
+func TestVer5P2NodeGuttingAndPythonStandInRejected(t *testing.T) {
+	hybrid, err := policy.Default("nsa-hybrid-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cnsa, err := policy.Default("cnsa-2.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("node_gutting_with_connect_keyword_rejected", func(t *testing.T) {
+		nodeBase := []byte("const https = require('https');\nconst srv = https.createServer({ ecdhCurve: 'prime256v1' });\nmodule.exports = srv;\n")
+		gutted := []byte("module.exports.connect = null;\n")
+		if msg := scanner.VerifyFileRemediation("server/tls.js", nodeBase, gutted, []model.RuleID{policy.RuleTLSKEX}, hybrid); msg == "" {
+			t.Fatal("expected gutted Node file `module.exports.connect = null;` to be rejected")
+		}
+	})
+
+	pyBase := []byte("from cryptography.hazmat.primitives.asymmetric import rsa\nkey = rsa.generate_private_key(public_exponent=65537, key_size=2048)\n")
+	for _, tc := range []struct {
+		name string
+		head string
+	}{
+		{
+			name: "python_local_class_mldsa_standin_rejected",
+			head: "class mldsa:\n    @staticmethod\n    def MLDSA65():\n        return None\nkey = mldsa.MLDSA65()\n",
+		},
+		{
+			name: "python_shadowed_import_mldsa_rejected",
+			head: "import mldsa\nclass mldsa:\n    @staticmethod\n    def MLDSA65():\n        return None\nkey = mldsa.MLDSA65()\n",
+		},
+		{
+			name: "python_unimported_mldsa_rejected",
+			head: "key = mldsa.MLDSA65()\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if msg := scanner.VerifyFileRemediation("app/crypto.py", pyBase, []byte(tc.head), []model.RuleID{policy.RuleAsymWeak}, hybrid); msg == "" {
+				t.Fatalf("expected %s to be rejected", tc.name)
+			}
+		})
+	}
+
+	t.Run("python_imported_mldsa87_with_fstring_accepted", func(t *testing.T) {
+		head := []byte("from cryptography.hazmat.primitives.asymmetric import mldsa\nlabel = f\"key-{1+1}\"\nkey = mldsa.MLDSA87PrivateKey.generate()\n")
+		for _, pol := range []policy.Policy{hybrid, cnsa} {
+			if msg := scanner.VerifyFileRemediation("app/crypto.py", pyBase, head, []model.RuleID{policy.RuleAsymWeak}, pol); msg != "" {
+				t.Fatalf("expected imported ML-DSA-87 fix to pass under %s, got: %s", pol.Profile, msg)
+			}
+		}
+	})
+}

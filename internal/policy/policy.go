@@ -228,6 +228,13 @@ func (p Policy) EvaluateAWSKMSSpec(spec string) Decision {
 
 // EvaluateSSHHostKey classifies an OpenSSH HostKeyAlgorithms directive value under this policy.
 func (p Policy) EvaluateSSHHostKey(algList string) Decision {
+	trimmedList := strings.TrimSpace(algList)
+	if strings.HasPrefix(trimmedList, "+") || strings.HasPrefix(trimmedList, "^") || strings.HasPrefix(trimmedList, "-") {
+		return Decision{
+			Posture: model.PostureQuantumVulnerable,
+			Reason:  fmt.Sprintf("default-list modifier (%s) retains OpenSSH classical host key defaults: %s", trimmedList[:1], algList),
+		}
+	}
 	var hasWeak, hasMLDSA, hasNISTP384Plus, hasRSASHA2512, hasEd25519 bool
 	mldsaLevel := 0
 	for _, raw := range strings.Split(algList, ",") {
@@ -287,6 +294,13 @@ func (p Policy) EvaluateSSHHostKey(algList string) Decision {
 
 // EvaluateSSHPubkey classifies an OpenSSH PubkeyAcceptedAlgorithms directive value under this policy.
 func (p Policy) EvaluateSSHPubkey(algList string) Decision {
+	trimmedList := strings.TrimSpace(algList)
+	if strings.HasPrefix(trimmedList, "+") || strings.HasPrefix(trimmedList, "^") || strings.HasPrefix(trimmedList, "-") {
+		return Decision{
+			Posture: model.PostureQuantumVulnerable,
+			Reason:  fmt.Sprintf("default-list modifier (%s) retains OpenSSH classical user key defaults: %s", trimmedList[:1], algList),
+		}
+	}
 	var hasWeak, hasMLDSA, hasNISTP384Plus, hasOtherClassical bool
 	mldsaLevel := 0
 	for _, raw := range strings.Split(algList, ",") {

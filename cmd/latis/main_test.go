@@ -667,3 +667,60 @@ func TestCLIMigrateExitCodes(t *testing.T) {
 		assertExitCode(t, runLatis(t, workDir, "migrate", "--unknown-flag"), 2)
 	})
 }
+
+func TestCLIDiffGateFailsVer5P12bYAMLShapes(t *testing.T) {
+	workDir := t.TempDir()
+	repo := filepath.Join(workDir, "p12b-repo")
+	if err := os.MkdirAll(repo, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	mustGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+
+	mustGit("init", "-b", "main")
+	mustGit("config", "user.name", "Latis Test")
+	mustGit("config", "user.email", "test@latis.invalid")
+	mustGit("config", "commit.gpgsign", "false")
+	writeTestFile(t, repo, "README.md", "base\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "base")
+
+	mustGit("checkout", "-b", "feature")
+	writeTestFile(t, repo, "infra/kms.yaml", "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  SigningKey:\n    Type: AWS::KMS::Key\n    Properties:\n      Description: Partner's JWT signing key\n      KeySpec: RSA_2048\n")
+	writeTestFile(t, repo, "infra/kms-flow.yaml", "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  SigningKey:\n    Type: AWS::KMS::Key\n    Properties: {KeySpec: RSA_2048, KeyUsage: SIGN_VERIFY}\n")
+	writeTestFile(t, repo, "k8s/ingress.yaml", "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: partner\n  annotations:\n    owner: Partner's edge team\n    nginx.ingress.kubernetes.io/ssl-protocols: \"TLSv1.2\"\n    nginx.ingress.kubernetes.io/ssl-ecdh-curve: \"prime256v1\"\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "add weak yaml")
+
+	diffRes := runLatis(t, workDir, "diff", repo, "--range", "main..feature")
+	assertExitCode(t, diffRes, 1)
+	var diffOut struct {
+		GateStatus  string `json:"gate_status"`
+		Regressions []any  `json:"regressions"`
+	}
+	if err := json.Unmarshal([]byte(diffRes.stdout), &diffOut); err != nil {
+		t.Fatalf("parse diff JSON: %v\n%s", err, diffRes.stdout)
+	}
+	if diffOut.GateStatus != "FAIL" || len(diffOut.Regressions) != 4 {
+		t.Fatalf("expected gate_status=FAIL with 4 regressions, got %+v", diffOut)
+	}
+
+	scanRes := runLatis(t, workDir, "scan", repo)
+	assertExitCode(t, scanRes, 0)
+	var scanOut struct {
+		Findings []any `json:"findings"`
+	}
+	if err := json.Unmarshal([]byte(scanRes.stdout), &scanOut); err != nil {
+		t.Fatalf("parse scan JSON: %v\n%s", err, scanRes.stdout)
+	}
+	if len(scanOut.Findings) != 4 {
+		t.Fatalf("expected 4 scan findings on feature, got %d", len(scanOut.Findings))
+	}
+}

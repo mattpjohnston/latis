@@ -19,8 +19,6 @@ var (
 	reGoModModuleLine = regexp.MustCompile(`(?m)^\s*module\s+\S+`)
 	reGoModGoVersion  = regexp.MustCompile(`(?m)^\s*go\s+\d+\.\d+`)
 	reDockerFromLine  = regexp.MustCompile(`(?im)^\s*FROM\s+\S+`)
-	reNodeTLSContext  = regexp.MustCompile(`\b(?:https|tls|createServer|createSecureContext|connect|minVersion|ciphers|secureOptions|secureContext|TLSSocket)\b`)
-	reRustTLSContext  = regexp.MustCompile(`\brustls\b`)
 )
 
 // VerifyFileRemediation checks that headBytes preserves valid structure and satisfies
@@ -53,6 +51,9 @@ func VerifyFileRemediation(
 	}
 
 	ext := strings.ToLower(path.Ext(rel))
+	if !isValidStructuredIaC(rel, headBytes) || !isValidAppAST(ext, headBytes) {
+		return fmt.Sprintf("%s has syntax errors and cannot be positively verified", rel)
+	}
 
 	if ruleSet[policy.RuleTLSVersion] {
 		if !headPosture.TLS.HasTLS13 || headPosture.TLS.HasLegacyTLS {
@@ -332,11 +333,9 @@ func isOverrideRemovalExt(ext string) bool {
 func hasOverrideRemovalContext(ext string, data []byte) bool {
 	switch ext {
 	case ".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx":
-		_, codeOnly := cleanJSSource(string(data))
-		return reNodeTLSContext.MatchString(codeOnly)
+		return hasNodeTLSContextAST(ext, data)
 	case ".rs":
-		_, codeOnly := cleanRustSource(string(data))
-		return reRustTLSContext.MatchString(codeOnly)
+		return hasRustTLSContextAST(data)
 	default:
 		return false
 	}
@@ -361,7 +360,7 @@ func verifyManifestStructure(rel string, data []byte) string {
 		}
 	case base == "package.json":
 		var obj map[string]any
-		if err := json.Unmarshal(data, &obj); err != nil || len(obj) == 0 {
+		if err := json.Unmarshal(stripUTF8BOM(data), &obj); err != nil || len(obj) == 0 {
 			return fmt.Sprintf("%s is not a valid non-empty JSON object", rel)
 		}
 	case base == "cargo.toml":

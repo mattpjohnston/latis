@@ -91,6 +91,7 @@ func VerifyStep(ctx context.Context, repoRoot string, step plan.Step, pol policy
 	ranLoopback := false
 	ranGoBuild := false
 	ranGoTest := false
+	checkedSSHD := map[string]bool{}
 
 	for _, rawCmd := range step.VerifyCmds {
 		cmdStr := strings.TrimSpace(rawCmd)
@@ -107,7 +108,7 @@ func VerifyStep(ctx context.Context, repoRoot string, step plan.Step, pol policy
 			continue
 		}
 		if cmdStr == "latis verify" || strings.HasPrefix(cmdStr, "latis verify ") {
-			vChecks := runLatisVerifyCmd(ctx, repoRoot, cmdStr)
+			vChecks := runLatisVerifyCmd(ctx, repoRoot, cmdStr, step, pol, checkedSSHD)
 			for _, vc := range vChecks {
 				if vc.Name == "latis-verify-loopback" {
 					ranLoopback = true
@@ -176,6 +177,22 @@ func VerifyStep(ctx context.Context, repoRoot string, step plan.Step, pol policy
 		checks = append(checks, lb)
 		if !lb.Passed {
 			allPassed = false
+		}
+	}
+
+	// Ensure sshd -T effective-config verification always runs on sshd_config targets
+	// for SSH KEX and SSH auth steps even when a custom plan omits verify_cmds.
+	if step.ID == "w2-ssh-kex" || step.ID == "w3-ssh-auth" || slices.Contains(step.Rules, policy.RuleSSHKEX) || slices.Contains(step.Rules, policy.RuleSSHAuth) {
+		for _, f := range step.Files {
+			norm := filepath.ToSlash(f)
+			if strings.Contains(strings.ToLower(path.Base(norm)), "sshd_config") && !checkedSSHD[norm] {
+				checkedSSHD[norm] = true
+				sc := verifySSHDConfigCheck(ctx, repoRoot, norm, step, pol)
+				checks = append(checks, sc)
+				if !sc.Passed {
+					allPassed = false
+				}
+			}
 		}
 	}
 
@@ -472,7 +489,7 @@ func checkDiffGate(ctx context.Context, repoRoot, baseRef string, pol policy.Pol
 	}
 }
 
-func runLatisVerifyCmd(ctx context.Context, repoRoot, cmdStr string) []CheckResult {
+func runLatisVerifyCmd(ctx context.Context, repoRoot, cmdStr string, step plan.Step, pol policy.Policy, checkedSSHD map[string]bool) []CheckResult {
 	fields, parseErr := splitCommandArgs(cmdStr)
 	if parseErr != nil {
 		return []CheckResult{{
@@ -509,30 +526,11 @@ func runLatisVerifyCmd(ctx context.Context, repoRoot, cmdStr string) []CheckResu
 					continue
 				}
 				added++
-				safeRel, relErr := sanitizeRepoRelPath(rel)
-				if relErr != nil {
-					results = append(results, CheckResult{
-						Name:    "latis-verify-sshd",
-						Command: "latis verify --sshd-config " + rel,
-						Passed:  false,
-						Error:   relErr.Error(),
-					})
-					continue
+				norm := filepath.ToSlash(rel)
+				if checkedSSHD != nil {
+					checkedSSHD[norm] = true
 				}
-				full := filepath.Join(repoRoot, safeRel)
-				sshRes := verify.SSHConfig(ctx, full)
-				passed := sshRes.Error == "" && sshRes.PQCKEXActive
-				errMsg := sshRes.Error
-				if errMsg == "" && !sshRes.PQCKEXActive {
-					errMsg = fmt.Sprintf("effective KexAlgorithms in %s lacks ML-KEM hybrid KEX: %s", rel, strings.Join(sshRes.EffectiveKEX, ","))
-				}
-				results = append(results, CheckResult{
-					Name:    "latis-verify-sshd",
-					Command: "latis verify --sshd-config " + rel,
-					Passed:  passed,
-					Output:  strings.Join(sshRes.EffectiveKEX, ","),
-					Error:   errMsg,
-				})
+				results = append(results, verifySSHDConfigCheck(ctx, repoRoot, rel, step, pol))
 			}
 			if added == 0 {
 				results = append(results, CheckResult{
@@ -556,6 +554,137 @@ func runLatisVerifyCmd(ctx context.Context, repoRoot, cmdStr string) []CheckResu
 		results = append(results, runLoopbackCheck(ctx))
 	}
 	return results
+}
+
+func verifySSHDConfigCheck(ctx context.Context, repoRoot, rel string, step plan.Step, pol policy.Policy) CheckResult {
+	safeRel, relErr := sanitizeRepoRelPath(rel)
+	if relErr != nil {
+		return CheckResult{
+			Name:    "latis-verify-sshd",
+			Command: "latis verify --sshd-config " + rel,
+			Passed:  false,
+			Error:   relErr.Error(),
+		}
+	}
+	norm := filepath.ToSlash(safeRel)
+	full := filepath.Join(repoRoot, safeRel)
+
+	needKEX := step.ID == "w2-ssh-kex" || slices.Contains(step.Rules, policy.RuleSSHKEX)
+	needHostKey := false
+	needPubkey := false
+	for _, f := range step.Findings {
+		if filepath.ToSlash(f.File) != norm {
+			continue
+		}
+		if f.RuleID == policy.RuleSSHKEX {
+			needKEX = true
+		}
+		if f.RuleID == policy.RuleSSHAuth && f.Severity != model.SeverityNote {
+			if strings.Contains(f.Message, "HostKeyAlgorithms") {
+				needHostKey = true
+			}
+			if strings.Contains(f.Message, "PubkeyAcceptedAlgorithms") {
+				needPubkey = true
+			}
+		}
+	}
+	if (step.ID == "w3-ssh-auth" || slices.Contains(step.Rules, policy.RuleSSHAuth)) && !needHostKey && !needPubkey {
+		needPubkey = true
+	}
+	if !needKEX && !needHostKey && !needPubkey {
+		needKEX = true
+	}
+
+	sshRes := verify.SSHConfig(ctx, full)
+	if sshRes.Error != "" {
+		// Older OpenSSH (< 10.6) rejects composite ML-DSA key types such as ssh-mldsa87-p384@openssh.com
+		// with "Bad key types". And hosts without openssh-server lack the sshd binary altogether.
+		// For SSH auth steps, fall back to our static OpenSSH parser (which enforces '=', first-value-wins,
+		// '+'/'^'/'-' modifiers, and Match scoping) only in those two cases.
+		if !needKEX && (isFutureMLDSASSHDError(sshRes.Error) || isSSHDUnavailableError(sshRes.Error)) {
+			if data, readErr := os.ReadFile(full); readErr == nil {
+				var assets []model.Asset
+				fp, _ := scanner.ScanFileBytes(norm, data, pol, &assets)
+				hostOK := !needHostKey || fp.SSH.HasCompliantHostKey
+				pubOK := !needPubkey || (fp.SSH.HasCompliantPubkey && !fp.SSH.PubkeyOmitted)
+				if !fp.SSH.HasWeakAuth && hostOK && pubOK && (isSSHDUnavailableError(sshRes.Error) || hasMLDSASSHAsset(assets)) {
+					return CheckResult{
+						Name:    "latis-verify-sshd",
+						Command: "latis verify --sshd-config " + rel,
+						Passed:  true,
+						Output:  "validated via static OpenSSH parser (sshd -T unavailable or predates ML-DSA key types)",
+					}
+				}
+			}
+		}
+		return CheckResult{
+			Name:    "latis-verify-sshd",
+			Command: "latis verify --sshd-config " + rel,
+			Passed:  false,
+			Error:   sshRes.Error,
+		}
+	}
+
+	var failures []string
+	var outputs []string
+	if needKEX {
+		outputs = append(outputs, "kex="+strings.Join(sshRes.EffectiveKEX, ","))
+		if !sshRes.PQCKEXActive {
+			failures = append(failures, fmt.Sprintf("effective KexAlgorithms in %s lacks ML-KEM hybrid KEX: %s", rel, strings.Join(sshRes.EffectiveKEX, ",")))
+		}
+	}
+	if needHostKey {
+		hkJoined := strings.Join(sshRes.EffectiveHostKey, ",")
+		outputs = append(outputs, "hostkey="+hkJoined)
+		d := pol.EvaluateSSHHostKey(hkJoined)
+		if d.Reason != "" || !pol.IsCompliantPosture(d.Posture) {
+			reason := d.Reason
+			if reason == "" {
+				reason = fmt.Sprintf("non-compliant effective HostKeyAlgorithms under %s: %s", pol.Profile, hkJoined)
+			}
+			failures = append(failures, fmt.Sprintf("effective HostKeyAlgorithms in %s failed policy: %s", rel, reason))
+		}
+	}
+	if needPubkey {
+		pkJoined := strings.Join(sshRes.EffectivePubkey, ",")
+		outputs = append(outputs, "pubkey="+pkJoined)
+		d := pol.EvaluateSSHPubkey(pkJoined)
+		if d.Reason != "" || !pol.IsCompliantPosture(d.Posture) {
+			reason := d.Reason
+			if reason == "" {
+				reason = fmt.Sprintf("non-compliant effective PubkeyAcceptedAlgorithms under %s: %s", pol.Profile, pkJoined)
+			}
+			failures = append(failures, fmt.Sprintf("effective PubkeyAcceptedAlgorithms in %s failed policy: %s", rel, reason))
+		}
+	}
+
+	return CheckResult{
+		Name:    "latis-verify-sshd",
+		Command: "latis verify --sshd-config " + rel,
+		Passed:  len(failures) == 0,
+		Output:  strings.Join(outputs, "; "),
+		Error:   strings.Join(failures, "; "),
+	}
+}
+
+func isFutureMLDSASSHDError(errMsg string) bool {
+	lower := strings.ToLower(errMsg)
+	return strings.Contains(lower, "bad key types") && strings.Contains(lower, "mldsa")
+}
+
+func isSSHDUnavailableError(errMsg string) bool {
+	lower := strings.ToLower(errMsg)
+	return strings.Contains(lower, "executable file not found") || strings.Contains(lower, "no such file or directory")
+}
+
+func hasMLDSASSHAsset(assets []model.Asset) bool {
+	for _, a := range assets {
+		if (strings.HasSuffix(a.BomRef, ":ssh-hostkey") || strings.HasSuffix(a.BomRef, ":ssh-pubkey")) &&
+			strings.Contains(strings.ToLower(a.Name), "mldsa") {
+			return true
+		}
+	}
+	return false
 }
 
 func runLoopbackCheck(ctx context.Context) CheckResult {

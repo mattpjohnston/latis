@@ -1,394 +1,1241 @@
 package scanner
 
 import (
+	"bytes"
 	"fmt"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/odvcencio/gotreesitter"
+	tsjava "github.com/odvcencio/gotreesitter/grammars/java"
+	tsjs "github.com/odvcencio/gotreesitter/grammars/javascript"
+	tskt "github.com/odvcencio/gotreesitter/grammars/kotlin"
+	tspy "github.com/odvcencio/gotreesitter/grammars/python"
+	tsrs "github.com/odvcencio/gotreesitter/grammars/rust"
+	tstsx "github.com/odvcencio/gotreesitter/grammars/tsx"
+	tsts "github.com/odvcencio/gotreesitter/grammars/typescript"
 
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
 )
 
 var (
-	rePyRSAKeySize = regexp.MustCompile(`\bkey_size\s*=\s*(\d+)`)
-	rePyCurveWeak  = regexp.MustCompile(`\bec\.(SECP256R1|SECP256K1|SECP224R1|SECP192R1)\s*\(`)
-	rePyCurveStop  = regexp.MustCompile(`\bec\.(SECP384R1|SECP521R1)\s*\(`)
-	rePyMLDSACall  = regexp.MustCompile(`(?i)\bmldsa\.MLDSA(44|65|87)(?:PrivateKey|PublicKey)?(?:\.generate)?\s*\(`)
-	rePyOQSSig     = regexp.MustCompile(`(?i)\boqs\.Signature\s*\(\s*["'](ML-DSA-(?:44|65|87))["']`)
-	reJWTAlg       = regexp.MustCompile(`\balgorithm\s*[:=]\s*["'](RS256|ES256|PS256|EdDSA|ES384|ES512|RS384|RS512|PS384|PS512|ML-DSA-\d+)["']`)
-
-	reNodeECDHCurve = regexp.MustCompile(`\becdhCurve\s*:\s*["']([^"']+)["']`)
-	reNodeModulus   = regexp.MustCompile(`\bmodulusLength\s*:\s*(\d+)`)
-	reNodeNamedCrv  = regexp.MustCompile(`\bnamedCurve\s*:\s*["'](P-256|prime256v1|secp256r1|secp256k1|Ed25519|P-384|secp384r1|P-521|secp521r1)["']`)
-	reNodeMLDSACall = regexp.MustCompile(`(?i)\b(?:generateKeyPair(?:Sync)?|generateKey|sign|verify|createSign|createVerify|importPKCS8|importSPKI|setProtectedHeader)\s*\([^;\n]*["'](ml-dsa-(?:44|65|87))["']`)
-
-	reJavaRSAInit  = regexp.MustCompile(`\.initialize\s*\(\s*(\d+)\b`)
-	reJavaCurve    = regexp.MustCompile(`\bECGenParameterSpec\s*\(\s*["'](secp256r1|prime256v1|secp256k1|secp384r1|secp521r1)["']`)
-	reJavaTLS      = regexp.MustCompile(`\bSSLContext\.getInstance\s*\(\s*["'](TLSv1\.3|TLSv1\.2|TLSv1\.1|TLSv1)["']`)
-	reJavaSig      = regexp.MustCompile(`\bSignature\.getInstance\s*\(\s*["'](SHA256withRSA|SHA256withECDSA|Ed25519|SHA384withECDSA|SHA512withECDSA|SHA384withRSA|SHA512withRSA|ML-DSA(?:-(?:44|65|87))?)["']`)
-	reJavaMLDSAGen = regexp.MustCompile(`\bKeyPairGenerator\.getInstance\s*\(\s*["'](ML-DSA(?:-(?:44|65|87))?)["']`)
-
-	reRustRingProv  = regexp.MustCompile(`\brustls::crypto::ring\b`)
-	reRustAwsLCProv = regexp.MustCompile(`\brustls::crypto::aws_lc_rs\b`)
+	rePyMLDSASymbol = regexp.MustCompile(`(?i)^MLDSA(44|65|87)(?:PrivateKey|PublicKey)?$`)
+	reMLDSAAlgName  = regexp.MustCompile(`(?i)^ML-DSA-(44|65|87)$`)
 )
 
-func scanAppSource(relPath string, origLines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset) {
-	ext := strings.ToLower(filepath.Ext(relPath))
-	isTest := isTestPath(relPath)
-
-	joined := strings.Join(origLines, "\n")
-	var cleanSrc, codeOnlySrc string
+func appLanguageForExt(ext string) *gotreesitter.Language {
 	switch ext {
 	case ".py":
-		cleanSrc, codeOnlySrc = cleanPythonSource(joined)
-	case ".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx":
-		cleanSrc, codeOnlySrc = cleanJSSource(joined)
-	case ".java", ".kt":
-		cleanSrc, codeOnlySrc = cleanJavaSource(joined)
+		return tspy.Language()
+	case ".js", ".mjs", ".cjs", ".jsx":
+		return tsjs.Language()
+	case ".ts":
+		return tsts.Language()
+	case ".tsx":
+		return tstsx.Language()
+	case ".java":
+		return tsjava.Language()
+	case ".kt":
+		return tskt.Language()
 	case ".rs":
-		cleanSrc, codeOnlySrc = cleanRustSource(joined)
+		return tsrs.Language()
 	default:
+		return nil
+	}
+}
+
+// parseAppTree parses source bytes with the appropriate pure-Go tree-sitter grammar.
+// For Java files it runs JLS §3.3 Unicode escape pre-translation first so escapes such
+// as \u002f\u002f are lexed identically to javac.
+func parseAppTree(ext string, data []byte) (*gotreesitter.Tree, *gotreesitter.Language, []byte, []int, bool) {
+	lang := appLanguageForExt(ext)
+	if lang == nil {
+		return nil, nil, nil, nil, false
+	}
+	src := stripUTF8BOM(data)
+	var lineMap []int
+	if ext == ".java" {
+		src, lineMap = decodeJavaUnicodeEscapes(src)
+	}
+	parser := gotreesitter.NewParser(lang)
+	tree, err := parser.Parse(src)
+	if err != nil || tree == nil || tree.RootNode() == nil {
+		return nil, lang, src, lineMap, false
+	}
+	return tree, lang, src, lineMap, true
+}
+
+func isValidAppAST(ext string, data []byte) bool {
+	if appLanguageForExt(ext) == nil {
+		return true
+	}
+	tree, _, _, _, ok := parseAppTree(ext, data)
+	if !ok {
+		return false
+	}
+	return !tree.RootNode().HasError()
+}
+
+func mappedLine(node *gotreesitter.Node, lineMap []int) int {
+	row := int(node.StartPoint().Row)
+	if lineMap != nil && row >= 0 && row < len(lineMap) {
+		return lineMap[row]
+	}
+	return row + 1
+}
+
+func origLineAt(origLines []string, lineNo int) string {
+	if lineNo >= 1 && lineNo <= len(origLines) {
+		return origLines[lineNo-1]
+	}
+	return ""
+}
+
+func scanAppSource(relPath string, data []byte, origLines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset) {
+	ext := strings.ToLower(filepath.Ext(relPath))
+	tree, lang, src, lineMap, ok := parseAppTree(ext, data)
+	if !ok {
 		return
 	}
+	isTest := isTestPath(relPath)
+	root := tree.RootNode()
+	allowPositive := !root.HasError()
 
-	cleanLines := strings.Split(cleanSrc, "\n")
-	codeLines := strings.Split(codeOnlySrc, "\n")
-
-	for idx, line := range cleanLines {
-		lineNo := idx + 1
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		codeOnly := ""
-		if idx < len(codeLines) {
-			codeOnly = codeLines[idx]
-		}
-		var exempt bool
-		var exemptNote string
-		if idx < len(origLines) {
-			exempt, exemptNote = hasInlineExemption(origLines[idx])
-		}
-
-		switch ext {
-		case ".py":
-			scanPythonLine(relPath, lineNo, line, codeOnly, pol, exempt, exemptNote, isTest, fp, assets)
-		case ".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx":
-			scanNodeLine(relPath, lineNo, line, codeOnly, pol, exempt, exemptNote, isTest, fp, assets)
-		case ".java", ".kt":
-			scanJavaLine(relPath, lineNo, line, codeOnly, pol, exempt, exemptNote, isTest, fp, assets)
-		case ".rs":
-			scanRustLine(relPath, lineNo, codeOnly, exempt, exemptNote, isTest, fp, assets)
-		}
+	switch ext {
+	case ".py":
+		scanPythonAST(relPath, root, lang, src, origLines, pol, isTest, allowPositive, fp, assets)
+	case ".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx":
+		scanJSAST(relPath, root, lang, src, origLines, pol, isTest, allowPositive, fp, assets)
+	case ".java":
+		scanJavaAST(relPath, root, lang, src, lineMap, origLines, pol, isTest, allowPositive, fp, assets)
+	case ".kt":
+		scanKotlinAST(relPath, root, lang, src, origLines, pol, isTest, allowPositive, fp, assets)
+	case ".rs":
+		scanRustAST(relPath, root, lang, src, origLines, isTest, allowPositive, fp, assets)
 	}
 }
 
-// matchCallWithCodePrefix verifies the matched token starts in codeOnly (outside any string literal)
-// while reading the full match (including single-line string arguments) from cleanLine.
-func matchCallWithCodePrefix(re *regexp.Regexp, cleanLine, codeOnly string) []string {
-	loc := re.FindStringSubmatchIndex(cleanLine)
-	if loc == nil {
-		return nil
+func walkTS(node *gotreesitter.Node, fn func(*gotreesitter.Node) bool) {
+	if node == nil {
+		return
 	}
-	// Verify the leading identifier/keyword of the match is present in codeOnly at the exact offset.
-	if loc[0] >= len(codeOnly) || codeOnly[loc[0]] == ' ' {
-		return nil
+	if !fn(node) {
+		return
 	}
-	out := make([]string, len(loc)/2)
-	for i := 0; i < len(loc); i += 2 {
-		if loc[i] >= 0 && loc[i+1] >= 0 {
-			out[i/2] = cleanLine[loc[i]:loc[i+1]]
-		}
-	}
-	return out
-}
-
-func scanPythonLine(relPath string, lineNo int, line, codeOnly string, pol policy.Policy, exempt bool, exemptNote string, isTest bool, fp *model.FilePosture, assets *[]model.Asset) {
-	if m := rePyRSAKeySize.FindStringSubmatch(codeOnly); m != nil {
-		bits, _ := strconv.Atoi(m[1])
-		d := pol.EvaluateRSA(bits)
-		*assets = append(*assets, model.Asset{
-			BomRef: fmt.Sprintf("alg:%s:%d:rsa-%d", relPath, lineNo, bits), Name: fmt.Sprintf("RSA-%d", bits),
-			AssetType: "algorithm", Primitive: "pke", File: relPath, Line: lineNo, Posture: d.Posture,
-		})
-		if d.Reason != "" {
-			fp.Findings = append(fp.Findings, model.Finding{
-				Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, fmt.Sprintf("rsa-%d:%d", bits, lineNo)),
-				RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
-				Message:     fmt.Sprintf("RSA key generation uses %s", d.Reason),
-				Remediation: "Use ML-DSA (`cryptography.hazmat.primitives.asymmetric.mldsa` in cryptography >= 48) or RSA-3072 / P-384 stopgap with dated exemption.",
-				Severity:    model.SeverityError, Posture: d.Posture,
-				Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-			})
-		}
-	}
-	if m := rePyCurveWeak.FindStringSubmatch(codeOnly); m != nil {
-		*assets = append(*assets, model.Asset{
-			BomRef: fmt.Sprintf("alg:%s:%d:%s", relPath, lineNo, strings.ToLower(m[1])), Name: "ECDSA-" + m[1],
-			AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: model.PostureQuantumVulnerable,
-		})
-		fp.Findings = append(fp.Findings, model.Finding{
-			Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "curve:"+m[1]),
-			RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
-			Message:     fmt.Sprintf("ECDSA curve %s is quantum-vulnerable (not P-384/P-521 or ML-DSA)", m[1]),
-			Remediation: "Migrate to ML-DSA (`cryptography >= 48`) or P-384 (`ec.SECP384R1`) stopgap.",
-			Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
-			Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-		})
-	}
-	if m := rePyCurveStop.FindStringSubmatch(codeOnly); m != nil {
-		curveName := "P-384"
-		if m[1] == "SECP521R1" {
-			curveName = "P-521"
-		}
-		d := pol.EvaluateECDSACurve(curveName)
-		*assets = append(*assets, model.Asset{
-			BomRef: fmt.Sprintf("alg:%s:%d:%s", relPath, lineNo, strings.ToLower(m[1])), Name: "ECDSA-" + m[1],
-			AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: d.Posture,
-		})
-		if d.Reason != "" {
-			fp.Findings = append(fp.Findings, model.Finding{
-				Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "curve:"+m[1]),
-				RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
-				Message:     fmt.Sprintf("ECDSA curve %s violates policy: %s", m[1], d.Reason),
-				Remediation: "Migrate to ML-DSA (`cryptography.hazmat.primitives.asymmetric.mldsa` in cryptography >= 48).",
-				Severity:    model.SeverityError, Posture: d.Posture,
-				Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-			})
-		}
-	}
-	jwtMatched := checkJWTAlg(relPath, lineNo, line, codeOnly, pol, exempt, exemptNote, isTest, fp, assets)
-	if !jwtMatched {
-		if m := rePyMLDSACall.FindStringSubmatch(codeOnly); m != nil {
-			emitMLDSAAssetAndFinding(relPath, lineNo, "ML-DSA-"+m[1], pol, exempt, exemptNote, isTest, fp, assets)
-		} else if m := matchCallWithCodePrefix(rePyOQSSig, line, codeOnly); m != nil {
-			emitMLDSAAssetAndFinding(relPath, lineNo, m[1], pol, exempt, exemptNote, isTest, fp, assets)
-		}
+	for i := 0; i < node.ChildCount(); i++ {
+		walkTS(node.Child(i), fn)
 	}
 }
 
-func scanNodeLine(relPath string, lineNo int, line, codeOnly string, pol policy.Policy, exempt bool, exemptNote string, isTest bool, fp *model.FilePosture, assets *[]model.Asset) {
-	if m := matchCallWithCodePrefix(reNodeECDHCurve, line, codeOnly); m != nil {
-		if isPQCTLSGroup(m[1]) {
-			fp.TLS.HasHybridKEX = true
-			*assets = append(*assets, model.Asset{
-				BomRef: fmt.Sprintf("alg:%s:%d:node-kex", relPath, lineNo), Name: m[1],
-				AssetType: "algorithm", Primitive: "kem", File: relPath, Line: lineNo,
-				Posture: model.PosturePQCReady, NISTQuantumLevel: 3,
-			})
-		} else {
-			fp.TLS.HasClassicalOnlyKEX = true
-			*assets = append(*assets, model.Asset{
-				BomRef: fmt.Sprintf("alg:%s:%d:node-kex", relPath, lineNo), Name: m[1],
-				AssetType: "algorithm", Primitive: "key-agree", File: relPath, Line: lineNo,
-				Posture: model.PostureQuantumVulnerable,
-			})
-			fp.Findings = append(fp.Findings, model.Finding{
-				Fingerprint: policy.Fingerprint(policy.RuleTLSKEX, relPath, "node-ecdh:"+m[1]),
-				RuleID:      policy.RuleTLSKEX, File: relPath, Line: lineNo,
-				Message:     fmt.Sprintf("Node.js custom ecdhCurve silently suppresses OpenSSL 3.5 X25519MLKEM768 default: %s", m[1]),
-				Remediation: "Remove legacy `ecdhCurve` override on Node >= 24 or explicitly configure `X25519MLKEM768`.",
-				Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
-				Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-			})
+func nodeIsInError(node *gotreesitter.Node, lang *gotreesitter.Language) bool {
+	for cur := node; cur != nil; cur = cur.Parent() {
+		if cur.IsError() || cur.IsMissing() || cur.Type(lang) == "ERROR" {
+			return true
 		}
 	}
-	if m := reNodeModulus.FindStringSubmatch(codeOnly); m != nil {
-		bits, _ := strconv.Atoi(m[1])
-		d := pol.EvaluateRSA(bits)
-		*assets = append(*assets, model.Asset{
-			BomRef: fmt.Sprintf("alg:%s:%d:node-rsa-%d", relPath, lineNo, bits), Name: fmt.Sprintf("RSA-%d", bits),
-			AssetType: "algorithm", Primitive: "pke", File: relPath, Line: lineNo, Posture: d.Posture,
-		})
-		if d.Reason != "" {
-			fp.Findings = append(fp.Findings, model.Finding{
-				Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, fmt.Sprintf("node-rsa-%d", bits)),
-				RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
-				Message:     fmt.Sprintf("Node.js RSA modulusLength uses %s", d.Reason),
-				Remediation: "Use Node >= 24.7 native ML-DSA or modulusLength >= 3072 stopgap.",
-				Severity:    model.SeverityError, Posture: d.Posture,
-				Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-			})
-		}
+	return false
+}
+
+// --- Python AST scanner ---
+
+type pyBindings struct {
+	mldsaModules map[string]bool   // local name -> imported mldsa module
+	mldsaClasses map[string]string // local name -> "ML-DSA-44"/"65"/"87"
+	oqsModules   map[string]bool   // local name -> imported oqs module
+	oqsSigClass  map[string]bool   // local name -> imported oqs.Signature
+	shadowed     map[string]bool   // locally defined class/def/assigned name
+}
+
+func collectPythonBindings(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte) pyBindings {
+	b := pyBindings{
+		mldsaModules: map[string]bool{},
+		mldsaClasses: map[string]string{},
+		oqsModules:   map[string]bool{},
+		oqsSigClass:  map[string]bool{},
+		shadowed:     map[string]bool{},
 	}
-	if m := matchCallWithCodePrefix(reNodeNamedCrv, line, codeOnly); m != nil {
-		curveName := normalizeAppCurveName(m[1])
-		d := pol.EvaluateECDSACurve(curveName)
-		*assets = append(*assets, model.Asset{
-			BomRef: fmt.Sprintf("alg:%s:%d:node-curve-%s", relPath, lineNo, strings.ToLower(m[1])), Name: "ECDSA-" + m[1],
-			AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: d.Posture,
-		})
-		if d.Reason != "" {
-			fp.Findings = append(fp.Findings, model.Finding{
-				Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "node-curve:"+m[1]),
-				RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
-				Message:     fmt.Sprintf("Node.js namedCurve %s violates policy: %s", m[1], d.Reason),
-				Remediation: "Use ML-DSA (Node >= 24.7 + jose >= 6.1.0) or P-384 stopgap.",
-				Severity:    model.SeverityError, Posture: d.Posture,
-				Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-			})
+
+	walkTS(root, func(n *gotreesitter.Node) bool {
+		switch n.Type(lang) {
+		case "import_statement":
+			for i := 0; i < n.NamedChildCount(); i++ {
+				ch := n.NamedChild(i)
+				switch ch.Type(lang) {
+				case "dotted_name":
+					full := strings.TrimSpace(ch.Text(src))
+					b.recordImportModule(full, full)
+				case "aliased_import":
+					if ch.NamedChildCount() >= 2 {
+						full := strings.TrimSpace(ch.NamedChild(0).Text(src))
+						alias := strings.TrimSpace(ch.NamedChild(1).Text(src))
+						b.recordImportModule(full, alias)
+					}
+				}
+			}
+		case "import_from_statement":
+			if n.NamedChildCount() >= 2 {
+				modPath := strings.TrimSpace(n.NamedChild(0).Text(src))
+				for i := 1; i < n.NamedChildCount(); i++ {
+					ch := n.NamedChild(i)
+					switch ch.Type(lang) {
+					case "dotted_name", "identifier":
+						sym := strings.TrimSpace(ch.Text(src))
+						b.recordFromImport(modPath, sym, sym)
+					case "aliased_import":
+						if ch.NamedChildCount() >= 2 {
+							sym := strings.TrimSpace(ch.NamedChild(0).Text(src))
+							alias := strings.TrimSpace(ch.NamedChild(1).Text(src))
+							b.recordFromImport(modPath, sym, alias)
+						}
+					}
+				}
+			}
+		case "class_definition", "function_definition":
+			if nameNode := n.ChildByFieldName("name", lang); nameNode != nil {
+				b.shadowed[strings.TrimSpace(nameNode.Text(src))] = true
+			}
+		case "assignment":
+			if left := n.ChildByFieldName("left", lang); left != nil && left.Type(lang) == "identifier" {
+				b.shadowed[strings.TrimSpace(left.Text(src))] = true
+			}
 		}
+		return true
+	})
+
+	return b
+}
+
+func (b *pyBindings) recordImportModule(full, local string) {
+	if full == "mldsa" || strings.HasSuffix(full, ".mldsa") {
+		b.mldsaModules[local] = true
 	}
-	jwtMatched := checkJWTAlg(relPath, lineNo, line, codeOnly, pol, exempt, exemptNote, isTest, fp, assets)
-	if !jwtMatched {
-		if m := matchCallWithCodePrefix(reNodeMLDSACall, line, codeOnly); m != nil {
-			emitMLDSAAssetAndFinding(relPath, lineNo, strings.ToUpper(m[1]), pol, exempt, exemptNote, isTest, fp, assets)
-		}
+	if full == "oqs" {
+		b.oqsModules[local] = true
 	}
 }
 
-func scanJavaLine(relPath string, lineNo int, line, codeOnly string, pol policy.Policy, exempt bool, exemptNote string, isTest bool, fp *model.FilePosture, assets *[]model.Asset) {
-	if m := reJavaRSAInit.FindStringSubmatch(codeOnly); m != nil {
-		bits, _ := strconv.Atoi(m[1])
-		if bits >= 512 && bits <= 16384 {
-			d := pol.EvaluateRSA(bits)
-			*assets = append(*assets, model.Asset{
-				BomRef: fmt.Sprintf("alg:%s:%d:java-rsa-%d", relPath, lineNo, bits), Name: fmt.Sprintf("RSA-%d", bits),
-				AssetType: "algorithm", Primitive: "pke", File: relPath, Line: lineNo, Posture: d.Posture,
-			})
-			if d.Reason != "" {
-				fp.Findings = append(fp.Findings, model.Finding{
-					Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "java-rsa-"+m[1]),
-					RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
-					Message:     fmt.Sprintf("Java KeyPairGenerator initializes %s", d.Reason),
-					Remediation: "Use JDK 24+ ML-DSA (JEP 497) / BouncyCastle >= 1.79 or RSA-3072 stopgap.",
-					Severity:    model.SeverityError, Posture: d.Posture,
-					Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-				})
+func (b *pyBindings) recordFromImport(modPath, sym, alias string) {
+	if sym == "mldsa" && (modPath == "cryptography.hazmat.primitives.asymmetric" || strings.HasSuffix(modPath, ".asymmetric") || modPath == "cryptography") {
+		b.mldsaModules[alias] = true
+	}
+	if modPath == "mldsa" || strings.HasSuffix(modPath, ".mldsa") {
+		if m := rePyMLDSASymbol.FindStringSubmatch(sym); m != nil {
+			b.mldsaClasses[alias] = "ML-DSA-" + m[1]
+		}
+	}
+	if modPath == "oqs" && sym == "Signature" {
+		b.oqsSigClass[alias] = true
+	}
+}
+
+func scanPythonAST(relPath string, root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, origLines []string, pol policy.Policy, isTest, allowPositive bool, fp *model.FilePosture, assets *[]model.Asset) {
+	bindings := collectPythonBindings(root, lang, src)
+
+	walkTS(root, func(n *gotreesitter.Node) bool {
+		kind := n.Type(lang)
+		if kind == "comment" || kind == "string" {
+			return false
+		}
+		inErr := nodeIsInError(n, lang)
+		lineNo := int(n.StartPoint().Row) + 1
+		exempt, exemptNote := hasInlineExemption(origLineAt(origLines, lineNo))
+
+		switch kind {
+		case "keyword_argument":
+			nameNode := n.ChildByFieldName("name", lang)
+			valNode := n.ChildByFieldName("value", lang)
+			if nameNode == nil || valNode == nil {
+				return true
+			}
+			keyName := strings.TrimSpace(nameNode.Text(src))
+			switch keyName {
+			case "key_size":
+				if valNode.Type(lang) == "integer" {
+					if bits, err := strconv.Atoi(strings.ReplaceAll(strings.TrimSpace(valNode.Text(src)), "_", "")); err == nil {
+						d := pol.EvaluateRSA(bits)
+						if d.Reason == "" && (!allowPositive || inErr) {
+							return true
+						}
+						*assets = append(*assets, model.Asset{
+							BomRef: fmt.Sprintf("alg:%s:%d:rsa-%d", relPath, lineNo, bits), Name: fmt.Sprintf("RSA-%d", bits),
+							AssetType: "algorithm", Primitive: "pke", File: relPath, Line: lineNo, Posture: d.Posture,
+						})
+						if d.Reason != "" {
+							fp.Findings = append(fp.Findings, model.Finding{
+								Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, fmt.Sprintf("rsa-%d:%d", bits, lineNo)),
+								RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
+								Message:     fmt.Sprintf("RSA key generation uses %s", d.Reason),
+								Remediation: "Use ML-DSA (`cryptography.hazmat.primitives.asymmetric.mldsa` in cryptography >= 48) or RSA-3072 / P-384 stopgap with dated exemption.",
+								Severity:    model.SeverityError, Posture: d.Posture,
+								Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+							})
+						}
+					}
+				}
+			case "algorithm":
+				if alg, ok := pyStaticString(valNode, lang, src); ok {
+					emitJWTAlg(relPath, lineNo, alg, pol, exempt, exemptNote, isTest, allowPositive && !inErr, fp, assets)
+				}
+			}
+
+		case "pair":
+			keyNode := n.ChildByFieldName("key", lang)
+			valNode := n.ChildByFieldName("value", lang)
+			if keyNode != nil && valNode != nil {
+				if k, ok := pyStaticString(keyNode, lang, src); ok && k == "algorithm" {
+					if alg, ok := pyStaticString(valNode, lang, src); ok {
+						emitJWTAlg(relPath, lineNo, alg, pol, exempt, exemptNote, isTest, allowPositive && !inErr, fp, assets)
+					}
+				}
+			}
+
+		case "call":
+			fnNode := n.ChildByFieldName("function", lang)
+			argsNode := n.ChildByFieldName("arguments", lang)
+			if fnNode == nil {
+				return true
+			}
+			parts := pyAttrChain(fnNode, lang, src)
+			if len(parts) == 0 {
+				return true
+			}
+			// ec.SECP256R1(), ec.SECP384R1(), etc.
+			if len(parts) >= 2 && parts[len(parts)-2] == "ec" {
+				curveTok := parts[len(parts)-1]
+				switch curveTok {
+				case "SECP256R1", "SECP256K1", "SECP224R1", "SECP192R1":
+					*assets = append(*assets, model.Asset{
+						BomRef: fmt.Sprintf("alg:%s:%d:%s", relPath, lineNo, strings.ToLower(curveTok)), Name: "ECDSA-" + curveTok,
+						AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: model.PostureQuantumVulnerable,
+					})
+					fp.Findings = append(fp.Findings, model.Finding{
+						Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "curve:"+curveTok),
+						RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
+						Message:     fmt.Sprintf("ECDSA curve %s is quantum-vulnerable (not P-384/P-521 or ML-DSA)", curveTok),
+						Remediation: "Migrate to ML-DSA (`cryptography >= 48`) or P-384 (`ec.SECP384R1`) stopgap.",
+						Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
+						Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+					})
+				case "SECP384R1", "SECP521R1":
+					curveName := "P-384"
+					if curveTok == "SECP521R1" {
+						curveName = "P-521"
+					}
+					d := pol.EvaluateECDSACurve(curveName)
+					if d.Reason == "" && (!allowPositive || inErr) {
+						return true
+					}
+					*assets = append(*assets, model.Asset{
+						BomRef: fmt.Sprintf("alg:%s:%d:%s", relPath, lineNo, strings.ToLower(curveTok)), Name: "ECDSA-" + curveTok,
+						AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: d.Posture,
+					})
+					if d.Reason != "" {
+						fp.Findings = append(fp.Findings, model.Finding{
+							Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "curve:"+curveTok),
+							RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
+							Message:     fmt.Sprintf("ECDSA curve %s violates policy: %s", curveTok, d.Reason),
+							Remediation: "Migrate to ML-DSA (`cryptography.hazmat.primitives.asymmetric.mldsa` in cryptography >= 48).",
+							Severity:    model.SeverityError, Posture: d.Posture,
+							Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+						})
+					}
+				}
+			}
+
+			// Positive ML-DSA calls must resolve to an imported, unshadowed crypto symbol.
+			if alg := matchPythonMLDSACall(parts, argsNode, lang, src, bindings); alg != "" {
+				emitMLDSAAssetAndFinding(relPath, lineNo, alg, pol, exempt, exemptNote, isTest, allowPositive && !inErr, fp, assets)
+			}
+		}
+		return true
+	})
+}
+
+func matchPythonMLDSACall(parts []string, argsNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte, bindings pyBindings) string {
+	root := parts[0]
+	if bindings.shadowed[root] {
+		return ""
+	}
+	// Case 1: imported mldsa module: mldsa.MLDSA65() or mldsa.MLDSA87PrivateKey.generate()
+	if bindings.mldsaModules[root] && len(parts) >= 2 {
+		if m := rePyMLDSASymbol.FindStringSubmatch(parts[1]); m != nil {
+			if len(parts) == 2 || (len(parts) == 3 && parts[2] == "generate") {
+				return "ML-DSA-" + m[1]
 			}
 		}
 	}
-	if m := matchCallWithCodePrefix(reJavaCurve, line, codeOnly); m != nil {
-		curveName := normalizeAppCurveName(m[1])
-		d := pol.EvaluateECDSACurve(curveName)
-		*assets = append(*assets, model.Asset{
-			BomRef: fmt.Sprintf("alg:%s:%d:java-curve-%s", relPath, lineNo, strings.ToLower(m[1])), Name: "ECDSA-" + m[1],
-			AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: d.Posture,
-		})
-		if d.Reason != "" {
-			fp.Findings = append(fp.Findings, model.Finding{
-				Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "java-curve:"+m[1]),
-				RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
-				Message:     fmt.Sprintf("Java ECGenParameterSpec curve %s violates policy: %s", m[1], d.Reason),
-				Remediation: "Migrate to ML-DSA (JDK 24+ / BouncyCastle >= 1.79) or secp384r1 stopgap.",
-				Severity:    model.SeverityError, Posture: d.Posture,
-				Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-			})
+	// Case 2: from ...mldsa import MLDSA87PrivateKey -> MLDSA87PrivateKey.generate() or MLDSA65()
+	if alg, ok := bindings.mldsaClasses[root]; ok {
+		if len(parts) == 1 || (len(parts) == 2 && parts[1] == "generate") {
+			return alg
 		}
 	}
-	if m := matchCallWithCodePrefix(reJavaTLS, line, codeOnly); m != nil {
-		if m[1] == "TLSv1.3" {
+	// Case 3: imported oqs module -> oqs.Signature("ML-DSA-65") or from oqs import Signature -> Signature("ML-DSA-65")
+	isOQSSig := (bindings.oqsModules[root] && len(parts) == 2 && parts[1] == "Signature") ||
+		(bindings.oqsSigClass[root] && len(parts) == 1)
+	if isOQSSig && argsNode != nil {
+		for i := 0; i < argsNode.NamedChildCount(); i++ {
+			arg := argsNode.NamedChild(i)
+			if s, ok := pyStaticString(arg, lang, src); ok && reMLDSAAlgName.MatchString(s) {
+				return strings.ToUpper(s)
+			}
+		}
+	}
+	return ""
+}
+
+func pyAttrChain(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte) []string {
+	switch n.Type(lang) {
+	case "identifier":
+		return []string{strings.TrimSpace(n.Text(src))}
+	case "attribute":
+		obj := n.ChildByFieldName("object", lang)
+		attr := n.ChildByFieldName("attribute", lang)
+		if obj == nil || attr == nil {
+			return nil
+		}
+		prefix := pyAttrChain(obj, lang, src)
+		if len(prefix) == 0 {
+			return nil
+		}
+		return append(prefix, strings.TrimSpace(attr.Text(src)))
+	default:
+		return nil
+	}
+}
+
+// pyStaticString extracts a plain Python string literal with no interpolation.
+func pyStaticString(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (string, bool) {
+	if n == nil || n.Type(lang) != "string" {
+		return "", false
+	}
+	var out strings.Builder
+	for i := 0; i < n.NamedChildCount(); i++ {
+		ch := n.NamedChild(i)
+		switch ch.Type(lang) {
+		case "interpolation":
+			return "", false
+		case "string_content":
+			out.WriteString(ch.Text(src))
+		}
+	}
+	return out.String(), true
+}
+
+// --- JavaScript / TypeScript / JSX / TSX AST scanner ---
+
+func scanJSAST(relPath string, root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, origLines []string, pol policy.Policy, isTest, allowPositive bool, fp *model.FilePosture, assets *[]model.Asset) {
+	walkTS(root, func(n *gotreesitter.Node) bool {
+		kind := n.Type(lang)
+		switch kind {
+		case "comment", "html_comment", "jsx_text", "regex":
+			return false
+		}
+		inErr := nodeIsInError(n, lang)
+		lineNo := int(n.StartPoint().Row) + 1
+		exempt, exemptNote := hasInlineExemption(origLineAt(origLines, lineNo))
+
+		switch kind {
+		case "pair":
+			keyNode := n.ChildByFieldName("key", lang)
+			valNode := n.ChildByFieldName("value", lang)
+			if keyNode == nil || valNode == nil {
+				return true
+			}
+			keyName := jsPropertyKeyName(keyNode, lang, src)
+			switch keyName {
+			case "ecdhCurve":
+				if val, ok := jsStaticString(valNode, lang, src); ok {
+					emitNodeECDHCurve(relPath, lineNo, val, exempt, exemptNote, isTest, allowPositive && !inErr, fp, assets)
+				}
+			case "modulusLength":
+				if valNode.Type(lang) == "number" {
+					if bits, err := strconv.Atoi(strings.ReplaceAll(strings.TrimSpace(valNode.Text(src)), "_", "")); err == nil {
+						emitNodeModulus(relPath, lineNo, bits, pol, exempt, exemptNote, isTest, allowPositive && !inErr, fp, assets)
+					}
+				}
+			case "namedCurve":
+				if val, ok := jsStaticString(valNode, lang, src); ok {
+					emitNodeNamedCurve(relPath, lineNo, val, pol, exempt, exemptNote, isTest, allowPositive && !inErr, fp, assets)
+				}
+			case "algorithm":
+				if val, ok := jsStaticString(valNode, lang, src); ok {
+					emitJWTAlg(relPath, lineNo, val, pol, exempt, exemptNote, isTest, allowPositive && !inErr, fp, assets)
+				}
+			}
+
+		case "assignment_expression":
+			left := n.ChildByFieldName("left", lang)
+			right := n.ChildByFieldName("right", lang)
+			if left != nil && right != nil && left.Type(lang) == "identifier" && strings.TrimSpace(left.Text(src)) == "algorithm" {
+				if val, ok := jsStaticString(right, lang, src); ok {
+					emitJWTAlg(relPath, lineNo, val, pol, exempt, exemptNote, isTest, allowPositive && !inErr, fp, assets)
+				}
+			}
+
+		case "call_expression":
+			fnNode := n.ChildByFieldName("function", lang)
+			argsNode := n.ChildByFieldName("arguments", lang)
+			if fnNode == nil || argsNode == nil {
+				return true
+			}
+			fnName := jsCalleeMethodName(fnNode, lang, src)
+			if isNodeMLDSACallee(fnName) {
+				if alg := findJSMLDSAArg(argsNode, lang, src); alg != "" {
+					emitMLDSAAssetAndFinding(relPath, lineNo, strings.ToUpper(alg), pol, exempt, exemptNote, isTest, allowPositive && !inErr, fp, assets)
+				}
+			}
+		}
+		return true
+	})
+}
+
+func emitNodeECDHCurve(relPath string, lineNo int, val string, exempt bool, exemptNote string, isTest, allowPositive bool, fp *model.FilePosture, assets *[]model.Asset) {
+	if isPQCTLSGroup(val) {
+		if allowPositive {
+			fp.TLS.HasHybridKEX = true
+			*assets = append(*assets, model.Asset{
+				BomRef: fmt.Sprintf("alg:%s:%d:node-kex", relPath, lineNo), Name: val,
+				AssetType: "algorithm", Primitive: "kem", File: relPath, Line: lineNo,
+				Posture: model.PosturePQCReady, NISTQuantumLevel: 3,
+			})
+		}
+		return
+	}
+	fp.TLS.HasClassicalOnlyKEX = true
+	*assets = append(*assets, model.Asset{
+		BomRef: fmt.Sprintf("alg:%s:%d:node-kex", relPath, lineNo), Name: val,
+		AssetType: "algorithm", Primitive: "key-agree", File: relPath, Line: lineNo,
+		Posture: model.PostureQuantumVulnerable,
+	})
+	fp.Findings = append(fp.Findings, model.Finding{
+		Fingerprint: policy.Fingerprint(policy.RuleTLSKEX, relPath, "node-ecdh:"+val),
+		RuleID:      policy.RuleTLSKEX, File: relPath, Line: lineNo,
+		Message:     fmt.Sprintf("Node.js custom ecdhCurve silently suppresses OpenSSL 3.5 X25519MLKEM768 default: %s", val),
+		Remediation: "Remove legacy `ecdhCurve` override on Node >= 24 or explicitly configure `X25519MLKEM768`.",
+		Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
+		Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+	})
+}
+
+func emitNodeModulus(relPath string, lineNo, bits int, pol policy.Policy, exempt bool, exemptNote string, isTest, allowPositive bool, fp *model.FilePosture, assets *[]model.Asset) {
+	d := pol.EvaluateRSA(bits)
+	if d.Reason == "" && !allowPositive {
+		return
+	}
+	*assets = append(*assets, model.Asset{
+		BomRef: fmt.Sprintf("alg:%s:%d:node-rsa-%d", relPath, lineNo, bits), Name: fmt.Sprintf("RSA-%d", bits),
+		AssetType: "algorithm", Primitive: "pke", File: relPath, Line: lineNo, Posture: d.Posture,
+	})
+	if d.Reason != "" {
+		fp.Findings = append(fp.Findings, model.Finding{
+			Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, fmt.Sprintf("node-rsa-%d", bits)),
+			RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
+			Message:     fmt.Sprintf("Node.js RSA modulusLength uses %s", d.Reason),
+			Remediation: "Use Node >= 24.7 native ML-DSA or modulusLength >= 3072 stopgap.",
+			Severity:    model.SeverityError, Posture: d.Posture,
+			Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+		})
+	}
+}
+
+func emitNodeNamedCurve(relPath string, lineNo int, rawCurve string, pol policy.Policy, exempt bool, exemptNote string, isTest, allowPositive bool, fp *model.FilePosture, assets *[]model.Asset) {
+	switch rawCurve {
+	case "P-256", "prime256v1", "secp256r1", "secp256k1", "Ed25519", "P-384", "secp384r1", "P-521", "secp521r1":
+	default:
+		return
+	}
+	curveName := normalizeAppCurveName(rawCurve)
+	d := pol.EvaluateECDSACurve(curveName)
+	if d.Reason == "" && !allowPositive {
+		return
+	}
+	*assets = append(*assets, model.Asset{
+		BomRef: fmt.Sprintf("alg:%s:%d:node-curve-%s", relPath, lineNo, strings.ToLower(rawCurve)), Name: "ECDSA-" + rawCurve,
+		AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: d.Posture,
+	})
+	if d.Reason != "" {
+		fp.Findings = append(fp.Findings, model.Finding{
+			Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "node-curve:"+rawCurve),
+			RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
+			Message:     fmt.Sprintf("Node.js namedCurve %s violates policy: %s", rawCurve, d.Reason),
+			Remediation: "Use ML-DSA (Node >= 24.7 + jose >= 6.1.0) or P-384 stopgap.",
+			Severity:    model.SeverityError, Posture: d.Posture,
+			Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+		})
+	}
+}
+
+func jsPropertyKeyName(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte) string {
+	switch n.Type(lang) {
+	case "property_identifier", "identifier":
+		return strings.TrimSpace(n.Text(src))
+	case "string":
+		s, _ := jsStaticString(n, lang, src)
+		return s
+	default:
+		return ""
+	}
+}
+
+func jsStaticString(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (string, bool) {
+	if n == nil {
+		return "", false
+	}
+	switch n.Type(lang) {
+	case "string":
+		var out strings.Builder
+		for i := 0; i < n.NamedChildCount(); i++ {
+			ch := n.NamedChild(i)
+			if ch.Type(lang) == "string_fragment" {
+				out.WriteString(ch.Text(src))
+			}
+		}
+		return out.String(), true
+	case "template_string":
+		var out strings.Builder
+		for i := 0; i < n.NamedChildCount(); i++ {
+			ch := n.NamedChild(i)
+			if ch.Type(lang) == "template_substitution" {
+				return "", false
+			}
+			if ch.Type(lang) == "string_fragment" {
+				out.WriteString(ch.Text(src))
+			}
+		}
+		return out.String(), true
+	default:
+		return "", false
+	}
+}
+
+func jsCalleeMethodName(fn *gotreesitter.Node, lang *gotreesitter.Language, src []byte) string {
+	switch fn.Type(lang) {
+	case "identifier":
+		return strings.TrimSpace(fn.Text(src))
+	case "member_expression":
+		if prop := fn.ChildByFieldName("property", lang); prop != nil {
+			return strings.TrimSpace(prop.Text(src))
+		}
+	}
+	return ""
+}
+
+func isNodeMLDSACallee(name string) bool {
+	switch strings.ToLower(name) {
+	case "generatekeypair", "generatekeypairsync", "generatekey", "sign", "verify",
+		"createsign", "createverify", "importpkcs8", "importspki", "setprotectedheader":
+		return true
+	default:
+		return false
+	}
+}
+
+func findJSMLDSAArg(argsNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte) string {
+	for i := 0; i < argsNode.NamedChildCount(); i++ {
+		arg := argsNode.NamedChild(i)
+		if s, ok := jsStaticString(arg, lang, src); ok && reMLDSAAlgName.MatchString(s) {
+			return s
+		}
+		if arg.Type(lang) == "object" {
+			for j := 0; j < arg.NamedChildCount(); j++ {
+				pair := arg.NamedChild(j)
+				if pair.Type(lang) != "pair" {
+					continue
+				}
+				val := pair.ChildByFieldName("value", lang)
+				if s, ok := jsStaticString(val, lang, src); ok && reMLDSAAlgName.MatchString(s) {
+					return s
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// hasNodeTLSContextAST verifies via a real JS/TS AST that the file imports or configures
+// Node.js TLS/HTTPS APIs (and rejects gutted stubs such as `module.exports.connect = null;`).
+func hasNodeTLSContextAST(ext string, data []byte) bool {
+	tree, lang, src, _, ok := parseAppTree(ext, data)
+	if !ok || tree.RootNode().HasError() {
+		return false
+	}
+
+	tlsModules := map[string]bool{}
+	hasTLSImport := false
+	hasTLSCall := false
+	hasTLSConfigProp := false
+
+	walkTS(tree.RootNode(), func(n *gotreesitter.Node) bool {
+		switch n.Type(lang) {
+		case "comment", "html_comment", "jsx_text", "regex":
+			return false
+		case "import_statement":
+			srcNode := n.ChildByFieldName("source", lang)
+			if mod, ok := jsStaticString(srcNode, lang, src); ok && isNodeTLSModule(mod) {
+				hasTLSImport = true
+				for i := 0; i < n.NamedChildCount(); i++ {
+					ch := n.NamedChild(i)
+					if ch.Type(lang) == "import_clause" {
+						collectJSImportedNames(ch, lang, src, tlsModules)
+					}
+				}
+			}
+		case "variable_declarator":
+			val := n.ChildByFieldName("value", lang)
+			name := n.ChildByFieldName("name", lang)
+			if val != nil && val.Type(lang) == "call_expression" && isRequireTLSModule(val, lang, src) {
+				hasTLSImport = true
+				if name != nil && name.Type(lang) == "identifier" {
+					tlsModules[strings.TrimSpace(name.Text(src))] = true
+				}
+			}
+		case "call_expression":
+			fn := n.ChildByFieldName("function", lang)
+			if fn != nil && fn.Type(lang) == "member_expression" {
+				obj := fn.ChildByFieldName("object", lang)
+				prop := fn.ChildByFieldName("property", lang)
+				if obj != nil && prop != nil {
+					objName := strings.TrimSpace(obj.Text(src))
+					propName := strings.TrimSpace(prop.Text(src))
+					if tlsModules[objName] && isNodeTLSMethod(propName) {
+						hasTLSCall = true
+					}
+				}
+			}
+			if fn != nil && fn.Type(lang) == "identifier" && isNodeTLSStandaloneMethod(strings.TrimSpace(fn.Text(src))) {
+				hasTLSCall = true
+			}
+		case "new_expression":
+			ctor := n.ChildByFieldName("constructor", lang)
+			if ctor != nil && strings.Contains(ctor.Text(src), "TLSSocket") {
+				hasTLSCall = true
+			}
+		case "pair":
+			k := jsPropertyKeyName(n.ChildByFieldName("key", lang), lang, src)
+			switch k {
+			case "minVersion", "maxVersion", "ciphers", "secureOptions", "secureContext", "secureProtocol":
+				hasTLSConfigProp = true
+			}
+		}
+		return true
+	})
+
+	if hasTLSImport && (hasTLSCall || hasTLSConfigProp) {
+		return true
+	}
+	return hasTLSConfigProp
+}
+
+func isNodeTLSModule(mod string) bool {
+	switch mod {
+	case "https", "node:https", "tls", "node:tls":
+		return true
+	default:
+		return false
+	}
+}
+
+func isRequireTLSModule(call *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
+	fn := call.ChildByFieldName("function", lang)
+	args := call.ChildByFieldName("arguments", lang)
+	if fn == nil || args == nil || strings.TrimSpace(fn.Text(src)) != "require" || args.NamedChildCount() < 1 {
+		return false
+	}
+	mod, ok := jsStaticString(args.NamedChild(0), lang, src)
+	return ok && isNodeTLSModule(mod)
+}
+
+func collectJSImportedNames(clause *gotreesitter.Node, lang *gotreesitter.Language, src []byte, out map[string]bool) {
+	walkTS(clause, func(n *gotreesitter.Node) bool {
+		if n.Type(lang) == "identifier" {
+			out[strings.TrimSpace(n.Text(src))] = true
+		}
+		return true
+	})
+}
+
+func isNodeTLSMethod(name string) bool {
+	switch name {
+	case "createServer", "createSecureContext", "connect", "request", "get":
+		return true
+	default:
+		return false
+	}
+}
+
+func isNodeTLSStandaloneMethod(name string) bool {
+	switch name {
+	case "createSecureContext":
+		return true
+	default:
+		return false
+	}
+}
+
+// --- Java AST scanner (with JLS §3.3 Unicode escape pre-translation) ---
+
+// decodeJavaUnicodeEscapes implements Java Language Specification §3.3 lexical
+// Unicode escape translation (\uXXXX preceded by an odd number of backslashes).
+// It returns the translated bytes and a 0-based line -> 1-based original line map.
+func decodeJavaUnicodeEscapes(src []byte) ([]byte, []int) {
+	if !bytes.Contains(src, []byte(`\u`)) {
+		return src, nil
+	}
+	var out bytes.Buffer
+	out.Grow(len(src))
+	lineMap := []int{1}
+	origLine := 1
+
+	for i := 0; i < len(src); {
+		if src[i] == '\n' {
+			origLine++
+			out.WriteByte('\n')
+			lineMap = append(lineMap, origLine)
+			i++
+			continue
+		}
+		if src[i] != '\\' {
+			out.WriteByte(src[i])
+			i++
+			continue
+		}
+		// Count consecutive backslashes.
+		bsStart := i
+		for i < len(src) && src[i] == '\\' {
+			i++
+		}
+		bsCount := i - bsStart
+		if bsCount%2 == 1 && i < len(src) && src[i] == 'u' {
+			uStart := i
+			for i < len(src) && src[i] == 'u' {
+				i++
+			}
+			if i+4 <= len(src) {
+				if code, err := strconv.ParseInt(string(src[i:i+4]), 16, 32); err == nil && code >= 0 && code <= 0xFFFF {
+					// Emit the preceding even backslashes, then the decoded rune.
+					for k := 0; k < bsCount-1; k++ {
+						out.WriteByte('\\')
+					}
+					var buf [utf8.UTFMax]byte
+					n := utf8.EncodeRune(buf[:], rune(code))
+					out.Write(buf[:n])
+					if code == '\n' {
+						lineMap = append(lineMap, origLine)
+					}
+					i += 4
+					continue
+				}
+			}
+			// Not a valid \uXXXX sequence; emit literally.
+			out.Write(src[bsStart:uStart])
+			i = uStart
+			continue
+		}
+		out.Write(src[bsStart:i])
+	}
+	return out.Bytes(), lineMap
+}
+
+func scanJavaAST(relPath string, root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, lineMap []int, origLines []string, pol policy.Policy, isTest, allowPositive bool, fp *model.FilePosture, assets *[]model.Asset) {
+	walkTS(root, func(n *gotreesitter.Node) bool {
+		kind := n.Type(lang)
+		if kind == "line_comment" || kind == "block_comment" || kind == "string_literal" {
+			return false
+		}
+		inErr := nodeIsInError(n, lang)
+		lineNo := mappedLine(n, lineMap)
+		exempt, exemptNote := hasInlineExemption(origLineAt(origLines, lineNo))
+
+		switch kind {
+		case "method_invocation":
+			objNode := n.ChildByFieldName("object", lang)
+			nameNode := n.ChildByFieldName("name", lang)
+			argsNode := n.ChildByFieldName("arguments", lang)
+			if nameNode == nil || argsNode == nil {
+				return true
+			}
+			methodName := strings.TrimSpace(nameNode.Text(src))
+			objText := ""
+			if objNode != nil {
+				objText = strings.TrimSpace(objNode.Text(src))
+			}
+
+			switch methodName {
+			case "initialize":
+				if argsNode.NamedChildCount() >= 1 {
+					first := argsNode.NamedChild(0)
+					if first.Type(lang) == "decimal_integer_literal" {
+						if bits, err := strconv.Atoi(strings.ReplaceAll(strings.TrimSpace(first.Text(src)), "_", "")); err == nil && bits >= 512 && bits <= 16384 {
+							emitJavaRSA(relPath, lineNo, bits, pol, exempt, exemptNote, isTest, allowPositive && !inErr, fp, assets)
+						}
+					}
+				}
+			case "getInstance":
+				arg, ok := javaFirstStringArg(argsNode, lang, src)
+				if !ok {
+					return true
+				}
+				switch {
+				case objText == "SSLContext" || strings.HasSuffix(objText, ".SSLContext"):
+					emitJavaTLS(relPath, lineNo, arg, exempt, exemptNote, isTest, allowPositive && !inErr, fp, assets)
+				case objText == "Signature" || strings.HasSuffix(objText, ".Signature"):
+					emitJavaSignature(relPath, lineNo, arg, pol, exempt, exemptNote, isTest, allowPositive && !inErr, fp, assets)
+				case objText == "KeyPairGenerator" || strings.HasSuffix(objText, ".KeyPairGenerator"):
+					if isJavaMLDSAAlg(arg) {
+						emitMLDSAAssetAndFinding(relPath, lineNo, arg, pol, exempt, exemptNote, isTest, allowPositive && !inErr, fp, assets)
+					}
+				}
+			}
+
+		case "object_creation_expression":
+			typeNode := n.ChildByFieldName("type", lang)
+			argsNode := n.ChildByFieldName("arguments", lang)
+			if typeNode == nil || argsNode == nil {
+				return true
+			}
+			typeName := strings.TrimSpace(typeNode.Text(src))
+			if typeName == "ECGenParameterSpec" || strings.HasSuffix(typeName, ".ECGenParameterSpec") {
+				if arg, ok := javaFirstStringArg(argsNode, lang, src); ok {
+					emitJavaCurve(relPath, lineNo, arg, pol, exempt, exemptNote, isTest, allowPositive && !inErr, fp, assets)
+				}
+			}
+		}
+		return true
+	})
+}
+
+func javaFirstStringArg(argsNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (string, bool) {
+	if argsNode == nil || argsNode.NamedChildCount() < 1 {
+		return "", false
+	}
+	first := argsNode.NamedChild(0)
+	if first.Type(lang) != "string_literal" {
+		return "", false
+	}
+	var out strings.Builder
+	for i := 0; i < first.NamedChildCount(); i++ {
+		ch := first.NamedChild(i)
+		switch ch.Type(lang) {
+		case "string_fragment", "multiline_string_fragment":
+			out.WriteString(ch.Text(src))
+		}
+	}
+	return out.String(), true
+}
+
+// --- Kotlin AST scanner ---
+
+func scanKotlinAST(relPath string, root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, origLines []string, pol policy.Policy, isTest, allowPositive bool, fp *model.FilePosture, assets *[]model.Asset) {
+	walkTS(root, func(n *gotreesitter.Node) bool {
+		kind := n.Type(lang)
+		if kind == "line_comment" || kind == "multiline_comment" || kind == "string_literal" {
+			return false
+		}
+		if kind != "call_expression" {
+			return true
+		}
+		inErr := nodeIsInError(n, lang)
+		lineNo := int(n.StartPoint().Row) + 1
+		exempt, exemptNote := hasInlineExemption(origLineAt(origLines, lineNo))
+
+		if n.NamedChildCount() < 2 {
+			return true
+		}
+		callee := strings.TrimSpace(n.NamedChild(0).Text(src))
+		suffix := n.NamedChild(1)
+		if suffix.Type(lang) != "call_suffix" {
+			return true
+		}
+
+		firstArg := ktFirstValueArg(suffix, lang)
+		if firstArg == nil {
+			return true
+		}
+
+		switch {
+		case strings.HasSuffix(callee, ".initialize"):
+			if firstArg.Type(lang) == "integer_literal" {
+				if bits, err := strconv.Atoi(strings.ReplaceAll(strings.TrimSpace(firstArg.Text(src)), "_", "")); err == nil && bits >= 512 && bits <= 16384 {
+					emitJavaRSA(relPath, lineNo, bits, pol, exempt, exemptNote, isTest, allowPositive && !inErr, fp, assets)
+				}
+			}
+		case callee == "ECGenParameterSpec" || strings.HasSuffix(callee, ".ECGenParameterSpec"):
+			if s, ok := ktStaticString(firstArg, lang, src); ok {
+				emitJavaCurve(relPath, lineNo, s, pol, exempt, exemptNote, isTest, allowPositive && !inErr, fp, assets)
+			}
+		case callee == "SSLContext.getInstance" || strings.HasSuffix(callee, ".SSLContext.getInstance"):
+			if s, ok := ktStaticString(firstArg, lang, src); ok {
+				emitJavaTLS(relPath, lineNo, s, exempt, exemptNote, isTest, allowPositive && !inErr, fp, assets)
+			}
+		case callee == "Signature.getInstance" || strings.HasSuffix(callee, ".Signature.getInstance"):
+			if s, ok := ktStaticString(firstArg, lang, src); ok {
+				emitJavaSignature(relPath, lineNo, s, pol, exempt, exemptNote, isTest, allowPositive && !inErr, fp, assets)
+			}
+		case callee == "KeyPairGenerator.getInstance" || strings.HasSuffix(callee, ".KeyPairGenerator.getInstance"):
+			if s, ok := ktStaticString(firstArg, lang, src); ok && isJavaMLDSAAlg(s) {
+				emitMLDSAAssetAndFinding(relPath, lineNo, s, pol, exempt, exemptNote, isTest, allowPositive && !inErr, fp, assets)
+			}
+		}
+		return true
+	})
+}
+
+func ktFirstValueArg(suffix *gotreesitter.Node, lang *gotreesitter.Language) *gotreesitter.Node {
+	for i := 0; i < suffix.NamedChildCount(); i++ {
+		ch := suffix.NamedChild(i)
+		if ch.Type(lang) == "value_arguments" && ch.NamedChildCount() >= 1 {
+			va := ch.NamedChild(0)
+			if va.Type(lang) == "value_argument" && va.NamedChildCount() >= 1 {
+				return va.NamedChild(va.NamedChildCount() - 1)
+			}
+		}
+	}
+	return nil
+}
+
+func ktStaticString(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (string, bool) {
+	if n == nil || n.Type(lang) != "string_literal" {
+		return "", false
+	}
+	var out strings.Builder
+	for i := 0; i < n.NamedChildCount(); i++ {
+		ch := n.NamedChild(i)
+		switch ch.Type(lang) {
+		case "interpolated_expression", "interpolated_identifier":
+			return "", false
+		case "string_content":
+			out.WriteString(ch.Text(src))
+		}
+	}
+	return out.String(), true
+}
+
+func isJavaMLDSAAlg(alg string) bool {
+	return alg == "ML-DSA" || alg == "ML-DSA-44" || alg == "ML-DSA-65" || alg == "ML-DSA-87"
+}
+
+func emitJavaRSA(relPath string, lineNo, bits int, pol policy.Policy, exempt bool, exemptNote string, isTest, allowPositive bool, fp *model.FilePosture, assets *[]model.Asset) {
+	d := pol.EvaluateRSA(bits)
+	if d.Reason == "" && !allowPositive {
+		return
+	}
+	*assets = append(*assets, model.Asset{
+		BomRef: fmt.Sprintf("alg:%s:%d:java-rsa-%d", relPath, lineNo, bits), Name: fmt.Sprintf("RSA-%d", bits),
+		AssetType: "algorithm", Primitive: "pke", File: relPath, Line: lineNo, Posture: d.Posture,
+	})
+	if d.Reason != "" {
+		fp.Findings = append(fp.Findings, model.Finding{
+			Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, fmt.Sprintf("java-rsa-%d", bits)),
+			RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
+			Message:     fmt.Sprintf("Java KeyPairGenerator initializes %s", d.Reason),
+			Remediation: "Use JDK 24+ ML-DSA (JEP 497) / BouncyCastle >= 1.79 or RSA-3072 stopgap.",
+			Severity:    model.SeverityError, Posture: d.Posture,
+			Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+		})
+	}
+}
+
+func emitJavaCurve(relPath string, lineNo int, rawCurve string, pol policy.Policy, exempt bool, exemptNote string, isTest, allowPositive bool, fp *model.FilePosture, assets *[]model.Asset) {
+	switch rawCurve {
+	case "secp256r1", "prime256v1", "secp256k1", "secp384r1", "secp521r1":
+	default:
+		return
+	}
+	curveName := normalizeAppCurveName(rawCurve)
+	d := pol.EvaluateECDSACurve(curveName)
+	if d.Reason == "" && !allowPositive {
+		return
+	}
+	*assets = append(*assets, model.Asset{
+		BomRef: fmt.Sprintf("alg:%s:%d:java-curve-%s", relPath, lineNo, strings.ToLower(rawCurve)), Name: "ECDSA-" + rawCurve,
+		AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: d.Posture,
+	})
+	if d.Reason != "" {
+		fp.Findings = append(fp.Findings, model.Finding{
+			Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "java-curve:"+rawCurve),
+			RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
+			Message:     fmt.Sprintf("Java ECGenParameterSpec curve %s violates policy: %s", rawCurve, d.Reason),
+			Remediation: "Migrate to ML-DSA (JDK 24+ / BouncyCastle >= 1.79) or secp384r1 stopgap.",
+			Severity:    model.SeverityError, Posture: d.Posture,
+			Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+		})
+	}
+}
+
+func emitJavaTLS(relPath string, lineNo int, proto string, exempt bool, exemptNote string, isTest, allowPositive bool, fp *model.FilePosture, assets *[]model.Asset) {
+	switch proto {
+	case "TLSv1.3":
+		if allowPositive {
 			fp.TLS.HasTLS13 = true
 			*assets = append(*assets, model.Asset{
 				BomRef: fmt.Sprintf("proto:%s:%d:java-tls", relPath, lineNo), Name: "Java TLSv1.3",
 				AssetType: "protocol", File: relPath, Line: lineNo, Posture: model.PosturePQCReady,
 				Protocol: &model.ProtocolDetails{Type: "tls", Version: "1.3"},
 			})
-		} else {
-			fp.TLS.HasLegacyTLS = true
-			*assets = append(*assets, model.Asset{
-				BomRef: fmt.Sprintf("proto:%s:%d:java-tls", relPath, lineNo), Name: "Java " + m[1],
-				AssetType: "protocol", File: relPath, Line: lineNo, Posture: model.PostureQuantumVulnerable,
-				Protocol: &model.ProtocolDetails{Type: "tls", Version: m[1]},
-			})
-			fp.Findings = append(fp.Findings, model.Finding{
-				Fingerprint: policy.Fingerprint(policy.RuleTLSVersion, relPath, "java-tls:"+m[1]),
-				RuleID:      policy.RuleTLSVersion, File: relPath, Line: lineNo,
-				Message:     fmt.Sprintf("Java SSLContext requests legacy protocol %s", m[1]),
-				Remediation: "Upgrade to JDK 25+ with `TLSv1.3` (native X25519MLKEM768).",
-				Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
-				Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-			})
 		}
-	}
-	if m := matchCallWithCodePrefix(reJavaSig, line, codeOnly); m != nil {
-		alg := m[1]
-		switch {
-		case strings.HasPrefix(alg, "ML-DSA"):
-			emitMLDSAAssetAndFinding(relPath, lineNo, alg, pol, exempt, exemptNote, isTest, fp, assets)
-		case alg == "SHA384withECDSA" || alg == "SHA512withECDSA":
-			curve := "P-384"
-			if alg == "SHA512withECDSA" {
-				curve = "P-521"
-			}
-			d := pol.EvaluateECDSACurve(curve)
-			*assets = append(*assets, model.Asset{
-				BomRef: fmt.Sprintf("alg:%s:%d:java-sig-%s", relPath, lineNo, strings.ToLower(alg)), Name: "Java-" + alg,
-				AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: d.Posture,
-			})
-			if d.Reason != "" {
-				fp.Findings = append(fp.Findings, model.Finding{
-					Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "java-sig:"+alg),
-					RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
-					Message:     fmt.Sprintf("Java Signature algorithm %s violates policy: %s", alg, d.Reason),
-					Remediation: "Use `ML-DSA` (JDK 24+ / BC 1.79+).",
-					Severity:    model.SeverityWarning, Posture: d.Posture,
-					Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-				})
-			}
-		case alg == "SHA384withRSA" || alg == "SHA512withRSA":
-			d := pol.EvaluateRSA(3072)
-			*assets = append(*assets, model.Asset{
-				BomRef: fmt.Sprintf("alg:%s:%d:java-sig-%s", relPath, lineNo, strings.ToLower(alg)), Name: "Java-" + alg,
-				AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: d.Posture,
-			})
-			if d.Reason != "" {
-				fp.Findings = append(fp.Findings, model.Finding{
-					Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "java-sig:"+alg),
-					RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
-					Message:     fmt.Sprintf("Java Signature algorithm %s violates policy: %s", alg, d.Reason),
-					Remediation: "Use `ML-DSA` (JDK 24+ / BC 1.79+).",
-					Severity:    model.SeverityWarning, Posture: d.Posture,
-					Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-				})
-			}
-		default:
-			*assets = append(*assets, model.Asset{
-				BomRef: fmt.Sprintf("alg:%s:%d:java-sig-%s", relPath, lineNo, strings.ToLower(alg)), Name: "Java-" + alg,
-				AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: model.PostureQuantumVulnerable,
-			})
-			fp.Findings = append(fp.Findings, model.Finding{
-				Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "java-sig:"+alg),
-				RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
-				Message:     fmt.Sprintf("Java Signature algorithm %s uses classical asymmetric signing", alg),
-				Remediation: "Use `ML-DSA` (JDK 24+ / BC 1.79+) or `SHA384withECDSA` (P-384) stopgap.",
-				Severity:    model.SeverityWarning, Posture: model.PostureQuantumVulnerable,
-				Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-			})
-		}
-	}
-	if m := matchCallWithCodePrefix(reJavaMLDSAGen, line, codeOnly); m != nil {
-		emitMLDSAAssetAndFinding(relPath, lineNo, m[1], pol, exempt, exemptNote, isTest, fp, assets)
-	}
-}
-
-func scanRustLine(relPath string, lineNo int, codeOnly string, exempt bool, exemptNote string, isTest bool, fp *model.FilePosture, assets *[]model.Asset) {
-	if reRustRingProv.MatchString(codeOnly) {
-		fp.TLS.HasClassicalOnlyKEX = true
+	case "TLSv1.2", "TLSv1.1", "TLSv1":
+		fp.TLS.HasLegacyTLS = true
 		*assets = append(*assets, model.Asset{
-			BomRef: fmt.Sprintf("alg:%s:%d:rustls-ring", relPath, lineNo), Name: "rustls-ring",
-			AssetType: "algorithm", Primitive: "key-agree", File: relPath, Line: lineNo,
-			Posture: model.PostureQuantumVulnerable,
+			BomRef: fmt.Sprintf("proto:%s:%d:java-tls", relPath, lineNo), Name: "Java " + proto,
+			AssetType: "protocol", File: relPath, Line: lineNo, Posture: model.PostureQuantumVulnerable,
+			Protocol: &model.ProtocolDetails{Type: "tls", Version: proto},
 		})
 		fp.Findings = append(fp.Findings, model.Finding{
-			Fingerprint: policy.Fingerprint(policy.RuleTLSKEX, relPath, "rustls-ring"),
-			RuleID:      policy.RuleTLSKEX, File: relPath, Line: lineNo,
-			Message:     "rustls explicitly selects the `ring` crypto provider which lacks post-quantum ML-KEM support",
-			Remediation: "Switch to `rustls >= 0.23.27` default `aws-lc-rs` provider for automatic X25519MLKEM768.",
+			Fingerprint: policy.Fingerprint(policy.RuleTLSVersion, relPath, "java-tls:"+proto),
+			RuleID:      policy.RuleTLSVersion, File: relPath, Line: lineNo,
+			Message:     fmt.Sprintf("Java SSLContext requests legacy protocol %s", proto),
+			Remediation: "Upgrade to JDK 25+ with `TLSv1.3` (native X25519MLKEM768).",
 			Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
 			Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
 		})
 	}
-	if reRustAwsLCProv.MatchString(codeOnly) {
-		fp.TLS.HasHybridKEX = true
+}
+
+func emitJavaSignature(relPath string, lineNo int, alg string, pol policy.Policy, exempt bool, exemptNote string, isTest, allowPositive bool, fp *model.FilePosture, assets *[]model.Asset) {
+	switch {
+	case isJavaMLDSAAlg(alg):
+		emitMLDSAAssetAndFinding(relPath, lineNo, alg, pol, exempt, exemptNote, isTest, allowPositive, fp, assets)
+	case alg == "SHA384withECDSA" || alg == "SHA512withECDSA":
+		curve := "P-384"
+		if alg == "SHA512withECDSA" {
+			curve = "P-521"
+		}
+		d := pol.EvaluateECDSACurve(curve)
+		if d.Reason == "" && !allowPositive {
+			return
+		}
 		*assets = append(*assets, model.Asset{
-			BomRef: fmt.Sprintf("alg:%s:%d:rustls-aws-lc-rs", relPath, lineNo), Name: "rustls-aws-lc-rs",
-			AssetType: "algorithm", Primitive: "kem", File: relPath, Line: lineNo,
-			Posture: model.PosturePQCReady, NISTQuantumLevel: 3,
+			BomRef: fmt.Sprintf("alg:%s:%d:java-sig-%s", relPath, lineNo, strings.ToLower(alg)), Name: "Java-" + alg,
+			AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: d.Posture,
+		})
+		if d.Reason != "" {
+			fp.Findings = append(fp.Findings, model.Finding{
+				Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "java-sig:"+alg),
+				RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
+				Message:     fmt.Sprintf("Java Signature algorithm %s violates policy: %s", alg, d.Reason),
+				Remediation: "Use `ML-DSA` (JDK 24+ / BC 1.79+).",
+				Severity:    model.SeverityWarning, Posture: d.Posture,
+				Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+			})
+		}
+	case alg == "SHA384withRSA" || alg == "SHA512withRSA":
+		d := pol.EvaluateRSA(3072)
+		if d.Reason == "" && !allowPositive {
+			return
+		}
+		*assets = append(*assets, model.Asset{
+			BomRef: fmt.Sprintf("alg:%s:%d:java-sig-%s", relPath, lineNo, strings.ToLower(alg)), Name: "Java-" + alg,
+			AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: d.Posture,
+		})
+		if d.Reason != "" {
+			fp.Findings = append(fp.Findings, model.Finding{
+				Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "java-sig:"+alg),
+				RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
+				Message:     fmt.Sprintf("Java Signature algorithm %s violates policy: %s", alg, d.Reason),
+				Remediation: "Use `ML-DSA` (JDK 24+ / BC 1.79+).",
+				Severity:    model.SeverityWarning, Posture: d.Posture,
+				Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+			})
+		}
+	case alg == "SHA256withRSA" || alg == "SHA256withECDSA" || alg == "Ed25519":
+		*assets = append(*assets, model.Asset{
+			BomRef: fmt.Sprintf("alg:%s:%d:java-sig-%s", relPath, lineNo, strings.ToLower(alg)), Name: "Java-" + alg,
+			AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo, Posture: model.PostureQuantumVulnerable,
+		})
+		fp.Findings = append(fp.Findings, model.Finding{
+			Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "java-sig:"+alg),
+			RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
+			Message:     fmt.Sprintf("Java Signature algorithm %s uses classical asymmetric signing", alg),
+			Remediation: "Use `ML-DSA` (JDK 24+ / BC 1.79+) or `SHA384withECDSA` (P-384) stopgap.",
+			Severity:    model.SeverityWarning, Posture: model.PostureQuantumVulnerable,
+			Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
 		})
 	}
 }
+
+// --- Rust AST scanner ---
+
+func scanRustAST(relPath string, root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, origLines []string, isTest, allowPositive bool, fp *model.FilePosture, assets *[]model.Asset) {
+	seenRingLine := map[int]bool{}
+	seenAwsLCLine := map[int]bool{}
+
+	walkTS(root, func(n *gotreesitter.Node) bool {
+		kind := n.Type(lang)
+		switch kind {
+		case "line_comment", "block_comment", "string_literal", "raw_string_literal":
+			return false
+		case "scoped_identifier", "scoped_use_list":
+			text := strings.ReplaceAll(n.Text(src), " ", "")
+			inErr := nodeIsInError(n, lang)
+			lineNo := int(n.StartPoint().Row) + 1
+			exempt, exemptNote := hasInlineExemption(origLineAt(origLines, lineNo))
+
+			if (text == "rustls::crypto::ring" || strings.HasPrefix(text, "rustls::crypto::ring::")) && !seenRingLine[lineNo] {
+				seenRingLine[lineNo] = true
+				fp.TLS.HasClassicalOnlyKEX = true
+				*assets = append(*assets, model.Asset{
+					BomRef: fmt.Sprintf("alg:%s:%d:rustls-ring", relPath, lineNo), Name: "rustls-ring",
+					AssetType: "algorithm", Primitive: "key-agree", File: relPath, Line: lineNo,
+					Posture: model.PostureQuantumVulnerable,
+				})
+				fp.Findings = append(fp.Findings, model.Finding{
+					Fingerprint: policy.Fingerprint(policy.RuleTLSKEX, relPath, "rustls-ring"),
+					RuleID:      policy.RuleTLSKEX, File: relPath, Line: lineNo,
+					Message:     "rustls explicitly selects the `ring` crypto provider which lacks post-quantum ML-KEM support",
+					Remediation: "Switch to `rustls >= 0.23.27` default `aws-lc-rs` provider for automatic X25519MLKEM768.",
+					Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
+					Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+				})
+				return false
+			}
+			if (text == "rustls::crypto::aws_lc_rs" || strings.HasPrefix(text, "rustls::crypto::aws_lc_rs::")) && !seenAwsLCLine[lineNo] {
+				seenAwsLCLine[lineNo] = true
+				if allowPositive && !inErr {
+					fp.TLS.HasHybridKEX = true
+					*assets = append(*assets, model.Asset{
+						BomRef: fmt.Sprintf("alg:%s:%d:rustls-aws-lc-rs", relPath, lineNo), Name: "rustls-aws-lc-rs",
+						AssetType: "algorithm", Primitive: "kem", File: relPath, Line: lineNo,
+						Posture: model.PosturePQCReady, NISTQuantumLevel: 3,
+					})
+				}
+				return false
+			}
+		}
+		return true
+	})
+}
+
+func hasRustTLSContextAST(data []byte) bool {
+	tree, lang, src, _, ok := parseAppTree(".rs", data)
+	if !ok || tree.RootNode().HasError() {
+		return false
+	}
+	found := false
+	walkTS(tree.RootNode(), func(n *gotreesitter.Node) bool {
+		if found {
+			return false
+		}
+		switch n.Type(lang) {
+		case "line_comment", "block_comment", "string_literal", "raw_string_literal":
+			return false
+		case "scoped_identifier", "scoped_use_list", "use_declaration":
+			text := strings.ReplaceAll(n.Text(src), " ", "")
+			if strings.Contains(text, "rustls::") {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+// --- Shared helpers ---
 
 func normalizeAppCurveName(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
@@ -403,7 +1250,7 @@ func normalizeAppCurveName(raw string) string {
 	}
 }
 
-func emitMLDSAAssetAndFinding(relPath string, lineNo int, rawAlg string, pol policy.Policy, exempt bool, exemptNote string, isTest bool, fp *model.FilePosture, assets *[]model.Asset) {
+func emitMLDSAAssetAndFinding(relPath string, lineNo int, rawAlg string, pol policy.Policy, exempt bool, exemptNote string, isTest, allowPositive bool, fp *model.FilePosture, assets *[]model.Asset) {
 	upper := strings.ToUpper(strings.TrimSpace(rawAlg))
 	level := 3
 	canonical := "ML-DSA-65"
@@ -419,6 +1266,9 @@ func emitMLDSAAssetAndFinding(relPath string, lineNo int, rawAlg string, pol pol
 		canonical = "ML-DSA-65"
 	}
 	d := pol.EvaluatePQCSig(canonical, level)
+	if d.Reason == "" && !allowPositive {
+		return
+	}
 	*assets = append(*assets, model.Asset{
 		BomRef: fmt.Sprintf("alg:%s:%d:%s", relPath, lineNo, strings.ToLower(canonical)), Name: canonical,
 		AssetType: "algorithm", Primitive: "signature", File: relPath, Line: lineNo,
@@ -436,15 +1286,13 @@ func emitMLDSAAssetAndFinding(relPath string, lineNo int, rawAlg string, pol pol
 	}
 }
 
-func checkJWTAlg(relPath string, lineNo int, line, codeOnly string, pol policy.Policy, exempt bool, exemptNote string, isTest bool, fp *model.FilePosture, assets *[]model.Asset) bool {
-	m := matchCallWithCodePrefix(reJWTAlg, line, codeOnly)
-	if m == nil {
-		return false
-	}
-	alg := m[1]
+func emitJWTAlg(relPath string, lineNo int, alg string, pol policy.Policy, exempt bool, exemptNote string, isTest, allowPositive bool, fp *model.FilePosture, assets *[]model.Asset) {
 	d := pol.EvaluateJWTAlg(alg)
 	if d.Posture == "" {
-		return false
+		return
+	}
+	if d.Reason == "" && !allowPositive {
+		return
 	}
 	level := 0
 	switch alg {
@@ -469,5 +1317,4 @@ func checkJWTAlg(relPath string, lineNo int, line, codeOnly string, pol policy.P
 			Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
 		})
 	}
-	return true
 }

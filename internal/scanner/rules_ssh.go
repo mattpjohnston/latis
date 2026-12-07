@@ -3,18 +3,10 @@ package scanner
 import (
 	"fmt"
 	"path/filepath"
-	"regexp"
 	"strings"
 
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
-)
-
-var (
-	reSSHKex    = regexp.MustCompile(`(?i)^\s*KexAlgorithms\s+([^\s#]+)`)
-	reSSHHost   = regexp.MustCompile(`(?i)^\s*HostKeyAlgorithms\s+([^\s#]+)`)
-	reSSHPubkey = regexp.MustCompile(`(?i)^\s*PubkeyAccepted(?:Algorithms|KeyTypes)\s+([^\s#]+)`)
-	reSSHMatch  = regexp.MustCompile(`(?i)^\s*Match\b`)
 )
 
 func isSSHConfigPath(relPath string) bool {
@@ -22,27 +14,92 @@ func isSSHConfigPath(relPath string) bool {
 	return strings.HasPrefix(base, "sshd_config") || strings.HasPrefix(base, "ssh_config") || strings.Contains(strings.ToLower(relPath), "/ssh/")
 }
 
+// parseSSHDirective parses an OpenSSH config line according to sshd_config(5):
+// keywords are case-insensitive and separated from arguments by whitespace or
+// optional whitespace around a single '='.
+func parseSSHDirective(line string) (keyword, value string, ok bool) {
+	s := strings.TrimSpace(line)
+	if s == "" || strings.HasPrefix(s, "#") {
+		return "", "", false
+	}
+
+	i := 0
+	for i < len(s) && s[i] != ' ' && s[i] != '\t' && s[i] != '=' {
+		i++
+	}
+	if i == 0 || i >= len(s) {
+		return "", "", false
+	}
+	keyword = strings.ToLower(s[:i])
+	rest := s[i:]
+
+	// Skip whitespace before optional '='.
+	j := 0
+	for j < len(rest) && (rest[j] == ' ' || rest[j] == '\t') {
+		j++
+	}
+	if j < len(rest) && rest[j] == '=' {
+		j++
+		for j < len(rest) && (rest[j] == ' ' || rest[j] == '\t') {
+			j++
+		}
+	} else if j == 0 {
+		return "", "", false
+	}
+	if j >= len(rest) {
+		return "", "", false
+	}
+	rest = rest[j:]
+
+	// Quoted argument value.
+	if rest[0] == '"' {
+		end := strings.IndexByte(rest[1:], '"')
+		if end >= 0 {
+			return keyword, strings.TrimSpace(rest[1 : 1+end]), true
+		}
+		return keyword, strings.TrimSpace(rest[1:]), true
+	}
+
+	// Unquoted single-token value (stops at whitespace or '#').
+	k := 0
+	for k < len(rest) && rest[k] != ' ' && rest[k] != '\t' && rest[k] != '#' {
+		k++
+	}
+	value = strings.TrimSpace(rest[:k])
+	if value == "" {
+		return "", "", false
+	}
+	return keyword, value, true
+}
+
 func scanSSHConfig(relPath string, lines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset) {
 	isTest := isTestPath(relPath)
 	hasGlobalPubkeyDirective := false
 	hasAnySSHDirective := false
 	inMatchBlock := false
+	seenGlobalKex := false
+	seenGlobalHostKey := false
+	seenGlobalPubkey := false
 
 	for idx, line := range lines {
 		lineNo := idx + 1
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		kw, val, ok := parseSSHDirective(line)
+		if !ok {
 			continue
 		}
-		if reSSHMatch.MatchString(line) {
+		if kw == "match" {
 			inMatchBlock = true
 			continue
 		}
 		exempt, exemptNote := hasInlineExemption(line)
 
-		if m := reSSHKex.FindStringSubmatch(line); m != nil {
+		switch kw {
+		case "kexalgorithms":
 			hasAnySSHDirective = true
-			val := strings.TrimSpace(m[1])
+			isFirstGlobal := !inMatchBlock && !seenGlobalKex
+			if isFirstGlobal {
+				seenGlobalKex = true
+			}
 			algos := strings.Split(val, ",")
 			hasMLKEM := false
 			hasSntrup := false
@@ -56,18 +113,20 @@ func scanSSHConfig(relPath string, lines []string, pol policy.Policy, fp *model.
 			}
 
 			if hasMLKEM {
-				fp.SSH.HasMLKEMKEX = true
-				*assets = append(*assets, model.Asset{
-					BomRef:           fmt.Sprintf("alg:%s:%d:ssh-kex", relPath, lineNo),
-					Name:             val,
-					AssetType:        "algorithm",
-					Primitive:        "kem",
-					File:             relPath,
-					Line:             lineNo,
-					Posture:          model.PosturePQCReady,
-					NISTQuantumLevel: 3,
-				})
-				if hasSntrup && !pol.AllowSntrupFallback {
+				if isFirstGlobal {
+					fp.SSH.HasMLKEMKEX = true
+					*assets = append(*assets, model.Asset{
+						BomRef:           fmt.Sprintf("alg:%s:%d:ssh-kex", relPath, lineNo),
+						Name:             val,
+						AssetType:        "algorithm",
+						Primitive:        "kem",
+						File:             relPath,
+						Line:             lineNo,
+						Posture:          model.PosturePQCReady,
+						NISTQuantumLevel: 3,
+					})
+				}
+				if hasSntrup && !pol.AllowSntrupFallback && (isFirstGlobal || inMatchBlock) {
 					fp.Findings = append(fp.Findings, model.Finding{
 						Fingerprint: policy.Fingerprint(policy.RuleSSHKEX, relPath, "ssh-sntrup:"+val),
 						RuleID:      policy.RuleSSHKEX,
@@ -82,7 +141,7 @@ func scanSSHConfig(relPath string, lines []string, pol policy.Policy, fp *model.
 						IsTest:      isTest,
 					})
 				}
-			} else {
+			} else if isFirstGlobal || inMatchBlock {
 				fp.SSH.HasClassicalOnlyKEX = true
 				*assets = append(*assets, model.Asset{
 					BomRef:    fmt.Sprintf("alg:%s:%d:ssh-kex", relPath, lineNo),
@@ -107,11 +166,17 @@ func scanSSHConfig(relPath string, lines []string, pol policy.Policy, fp *model.
 					IsTest:      isTest,
 				})
 			}
-		}
 
-		if m := reSSHHost.FindStringSubmatch(line); m != nil {
+		case "hostkeyalgorithms":
 			hasAnySSHDirective = true
-			val := strings.TrimSpace(m[1])
+			isFirstGlobal := !inMatchBlock && !seenGlobalHostKey
+			if isFirstGlobal {
+				seenGlobalHostKey = true
+			}
+			// OpenSSH first-value-wins: ignore duplicate global directives after the first one.
+			if !inMatchBlock && !isFirstGlobal {
+				continue
+			}
 			d := pol.EvaluateSSHHostKey(val)
 			*assets = append(*assets, model.Asset{
 				BomRef:    fmt.Sprintf("alg:%s:%d:ssh-hostkey", relPath, lineNo),
@@ -137,17 +202,21 @@ func scanSSHConfig(relPath string, lines []string, pol policy.Policy, fp *model.
 					ExemptNote:  exemptNote,
 					IsTest:      isTest,
 				})
-			} else if !inMatchBlock && pol.IsCompliantPosture(d.Posture) {
+			} else if isFirstGlobal && pol.IsCompliantPosture(d.Posture) {
 				fp.SSH.HasCompliantHostKey = true
 			}
-		}
 
-		if m := reSSHPubkey.FindStringSubmatch(line); m != nil {
+		case "pubkeyacceptedalgorithms", "pubkeyacceptedkeytypes":
 			hasAnySSHDirective = true
-			if !inMatchBlock {
+			isFirstGlobal := !inMatchBlock && !seenGlobalPubkey
+			if isFirstGlobal {
+				seenGlobalPubkey = true
 				hasGlobalPubkeyDirective = true
 			}
-			val := strings.TrimSpace(m[1])
+			// OpenSSH first-value-wins: ignore duplicate global directives after the first one.
+			if !inMatchBlock && !isFirstGlobal {
+				continue
+			}
 			d := pol.EvaluateSSHPubkey(val)
 			*assets = append(*assets, model.Asset{
 				BomRef:    fmt.Sprintf("alg:%s:%d:ssh-pubkey", relPath, lineNo),
@@ -173,7 +242,7 @@ func scanSSHConfig(relPath string, lines []string, pol policy.Policy, fp *model.
 					ExemptNote:  exemptNote,
 					IsTest:      isTest,
 				})
-			} else if !inMatchBlock && pol.IsCompliantPosture(d.Posture) {
+			} else if isFirstGlobal && pol.IsCompliantPosture(d.Posture) {
 				fp.SSH.HasCompliantPubkey = true
 			}
 		}
