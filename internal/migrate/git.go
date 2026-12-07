@@ -44,16 +44,49 @@ func gitStatusPorcelain(ctx context.Context, repoRoot string) (string, error) {
 	return runGit(ctx, repoRoot, "status", "--porcelain")
 }
 
+func gitStatusTrackedPorcelain(ctx context.Context, repoRoot string) (string, error) {
+	return runGit(ctx, repoRoot, "status", "--porcelain", "--untracked-files=no")
+}
+
+// gitListUntrackedFiles returns slash-normalized paths of non-ignored untracked files
+// in repoRoot using NUL-delimited plumbing output.
+func gitListUntrackedFiles(ctx context.Context, repoRoot string) (map[string]bool, error) {
+	cmd := gitCommand(ctx, repoRoot, "ls-files", "--others", "--exclude-standard", "-z")
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("git ls-files --others: %w", err)
+	}
+	files := map[string]bool{}
+	for _, raw := range bytes.Split(out, []byte{0}) {
+		rel := strings.TrimPrefix(filepath.ToSlash(string(raw)), "./")
+		if rel != "" {
+			files[rel] = true
+		}
+	}
+	return files, nil
+}
+
+func diffNewUntracked(current, initial map[string]bool) []string {
+	var added []string
+	for rel := range current {
+		if !initial[rel] {
+			added = append(added, rel)
+		}
+	}
+	sort.Strings(added)
+	return added
+}
+
 func gitVerifyRepoClean(ctx context.Context, repoRoot string) error {
 	if _, err := runGit(ctx, repoRoot, "rev-parse", "--is-inside-work-tree"); err != nil {
 		return fmt.Errorf("repository %s is not a git work tree: %w", repoRoot, err)
 	}
-	status, err := gitStatusPorcelain(ctx, repoRoot)
+	status, err := gitStatusTrackedPorcelain(ctx, repoRoot)
 	if err != nil {
 		return err
 	}
 	if status != "" {
-		return fmt.Errorf("git working tree in %s is dirty; commit or stash changes before running latis migrate", repoRoot)
+		return fmt.Errorf("git working tree in %s is dirty; commit or stash tracked changes before running latis migrate", repoRoot)
 	}
 	return nil
 }
@@ -437,6 +470,144 @@ func gitRestorePrimaryTrackedEdits(ctx context.Context, repoRoot string, want pr
 		return fmt.Sprintf("restore tracked primary files (dirty diff preserved at %s): %v", preservedRef, coErr)
 	}
 	return fmt.Sprintf("restored tracked primary files (dirty diff preserved at %s)", preservedRef)
+}
+
+// gitPreserveAndCleanPrimaryUntracked snapshots any untracked files created in the primary
+// checkout during the run (excluding paths present in initialUntracked before the run) into
+// a plumbing commit at refs/latis/preserved/primary-untracked-<short>, then removes only those
+// preserved files from disk via a root-confined os.Root. Pre-existing user untracked files are
+// never modified or deleted. If preservation fails, nothing is deleted.
+func gitPreserveAndCleanPrimaryUntracked(ctx context.Context, repoRoot string, want primaryHeadState, initialUntracked map[string]bool) string {
+	cur := gitCapturePrimaryHead(ctx, repoRoot)
+	if cur.symbolicBranch != want.symbolicBranch || cur.commitSHA != want.commitSHA || cur.commitSHA == "" {
+		return ""
+	}
+	curUntracked, err := gitListUntrackedFiles(ctx, repoRoot)
+	if err != nil {
+		return fmt.Sprintf("inspect primary untracked files: %v", err)
+	}
+	newPaths := diffNewUntracked(curUntracked, initialUntracked)
+	if len(newPaths) == 0 {
+		return ""
+	}
+
+	root, openErr := os.OpenRoot(repoRoot)
+	if openErr != nil {
+		return fmt.Sprintf("refused to clean untracked primary files (%s): open root: %v", strings.Join(newPaths, ", "), openErr)
+	}
+	defer func() { _ = root.Close() }()
+
+	tmpIdxDir, tmpErr := os.MkdirTemp("", "latis-untracked-idx-*")
+	if tmpErr != nil {
+		return fmt.Sprintf("refused to clean untracked primary files (%s): create temp index dir: %v", strings.Join(newPaths, ", "), tmpErr)
+	}
+	defer func() { _ = os.RemoveAll(tmpIdxDir) }()
+	tmpIdxPath := filepath.Join(tmpIdxDir, "index")
+
+	for _, rel := range newPaths {
+		nativeRel := filepath.FromSlash(rel)
+		fi, lstatErr := root.Lstat(nativeRel)
+		if lstatErr != nil {
+			return fmt.Sprintf("refused to clean untracked primary files: stat %s: %v", rel, lstatErr)
+		}
+		var mode string
+		var blobData []byte
+		switch {
+		case fi.Mode()&os.ModeSymlink != 0:
+			target, linkErr := root.Readlink(nativeRel)
+			if linkErr != nil {
+				return fmt.Sprintf("refused to clean untracked primary files: readlink %s: %v", rel, linkErr)
+			}
+			mode = "120000"
+			blobData = []byte(target)
+		case fi.Mode().IsRegular():
+			data, readErr := root.ReadFile(nativeRel)
+			if readErr != nil {
+				return fmt.Sprintf("refused to clean untracked primary files: read %s: %v", rel, readErr)
+			}
+			mode = "100644"
+			if fi.Mode()&0o111 != 0 {
+				mode = "100755"
+			}
+			blobData = data
+		default:
+			return fmt.Sprintf("refused to clean untracked primary files: unsupported file mode for %s", rel)
+		}
+
+		blobSHA, hashErr := gitHashObjectBytes(ctx, repoRoot, blobData)
+		if hashErr != nil {
+			return fmt.Sprintf("refused to clean untracked primary files: hash %s: %v", rel, hashErr)
+		}
+		updCmd := gitCommand(ctx, repoRoot, "update-index", "--add", "--cacheinfo", fmt.Sprintf("%s,%s,%s", mode, blobSHA, rel))
+		updCmd.Env = append(updCmd.Env, "GIT_INDEX_FILE="+tmpIdxPath)
+		if out, updErr := updCmd.CombinedOutput(); updErr != nil {
+			return fmt.Sprintf("refused to clean untracked primary files: index %s: %v (%s)", rel, updErr, strings.TrimSpace(string(out)))
+		}
+	}
+
+	writeTreeCmd := gitCommand(ctx, repoRoot, "write-tree")
+	writeTreeCmd.Env = append(writeTreeCmd.Env, "GIT_INDEX_FILE="+tmpIdxPath)
+	treeOut, treeErr := writeTreeCmd.CombinedOutput()
+	if treeErr != nil {
+		return fmt.Sprintf("refused to clean untracked primary files: write-tree: %v (%s)", treeErr, strings.TrimSpace(string(treeOut)))
+	}
+	treeSHA := strings.TrimSpace(string(treeOut))
+
+	commitArgs := []string{"-c", "commit.gpgsign=false"}
+	if name, _ := runGit(ctx, repoRoot, "config", "user.name"); name == "" {
+		commitArgs = append(commitArgs, "-c", "user.name=Latis")
+	}
+	if email, _ := runGit(ctx, repoRoot, "config", "user.email"); email == "" {
+		commitArgs = append(commitArgs, "-c", "user.email=latis@local")
+	}
+	commitArgs = append(commitArgs, "commit-tree", treeSHA, "-p", want.commitSHA, "-m", "latis-preserved-primary-untracked")
+	commitSHA, commitErr := runGit(ctx, repoRoot, commitArgs...)
+	if commitErr != nil || commitSHA == "" {
+		return fmt.Sprintf("refused to clean untracked primary files: commit-tree: %v", commitErr)
+	}
+
+	preservedRef := "refs/latis/preserved/primary-untracked-" + shortSHA(commitSHA)
+	if _, refErr := runGit(ctx, repoRoot, "update-ref", preservedRef, commitSHA); refErr != nil {
+		return fmt.Sprintf("refused to clean untracked primary files: update-ref %s: %v", preservedRef, refErr)
+	}
+	if gotSHA, revErr := gitRevParse(ctx, repoRoot, preservedRef); revErr != nil || gotSHA != commitSHA {
+		return fmt.Sprintf("refused to clean untracked primary files: verify %s failed", preservedRef)
+	}
+
+	var removeErrs []string
+	for _, rel := range newPaths {
+		if initialUntracked[rel] {
+			continue
+		}
+		nativeRel := filepath.FromSlash(rel)
+		if remErr := root.Remove(nativeRel); remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
+			removeErrs = append(removeErrs, fmt.Sprintf("%s: %v", rel, remErr))
+			continue
+		}
+		// Prune empty parent directories strictly inside repoRoot.
+		for dir := filepath.Dir(nativeRel); dir != "." && dir != "" && dir != string(filepath.Separator); dir = filepath.Dir(dir) {
+			if strings.HasPrefix(filepath.ToSlash(dir), ".git") {
+				break
+			}
+			if err := root.Remove(dir); err != nil {
+				break
+			}
+		}
+	}
+	if len(removeErrs) > 0 {
+		return fmt.Sprintf("preserved untracked primary files at %s but failed to remove: %s", preservedRef, strings.Join(removeErrs, "; "))
+	}
+	return fmt.Sprintf("quarantined %d untracked primary file(s) at %s (%s)", len(newPaths), preservedRef, strings.Join(newPaths, ", "))
+}
+
+func gitHashObjectBytes(ctx context.Context, repoRoot string, data []byte) (string, error) {
+	cmd := gitCommand(ctx, repoRoot, "hash-object", "-w", "--stdin")
+	cmd.Stdin = bytes.NewReader(data)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("git hash-object: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 func gitHasRemote(ctx context.Context, repoRoot, remote string) bool {

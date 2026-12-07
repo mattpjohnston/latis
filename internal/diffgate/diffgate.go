@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -40,6 +41,8 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 
 	regressions := []model.Finding{}
 	now := time.Now().UTC()
+	baseTree := newDiffGitSSHTree(ctx, absRoot, baseRef)
+	headTree := newDiffGitSSHTree(ctx, absRoot, headRef)
 
 	for _, rel := range changed {
 		rel = filepath.ToSlash(rel)
@@ -52,9 +55,9 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 		var baseAssets, headAssets []model.Asset
 		var baseP model.FilePosture
 		if baseExists {
-			baseP, _ = scanner.ScanFileBytes(rel, baseBytes, pol, &baseAssets)
+			baseP, _ = scanner.ScanFileBytesWithTree(rel, baseBytes, pol, &baseAssets, baseTree)
 		}
-		headP, _ := scanner.ScanFileBytes(rel, headBytes, pol, &headAssets)
+		headP, _ := scanner.ScanFileBytesWithTree(rel, headBytes, pol, &headAssets, headTree)
 
 		if baseP.TLS.HasHybridKEX && !headP.TLS.HasHybridKEX {
 			regressions = append(regressions, model.Finding{
@@ -263,4 +266,81 @@ func firstFindingLine(findings []model.Finding, fallback int) int {
 		}
 	}
 	return fallback
+}
+
+type diffGitSSHTree struct {
+	ctx      context.Context
+	repoRoot string
+	ref      string
+	loaded   bool
+	modes    map[string]string
+	paths    []string
+}
+
+func newDiffGitSSHTree(ctx context.Context, repoRoot, ref string) *diffGitSSHTree {
+	return &diffGitSSHTree{ctx: ctx, repoRoot: repoRoot, ref: ref}
+}
+
+func (g *diffGitSSHTree) load() error {
+	if g.loaded {
+		return nil
+	}
+	cmd := gitCommand(g.ctx, g.repoRoot, "ls-tree", "-r", "-z", g.ref)
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("git ls-tree %s: %w", g.ref, err)
+	}
+	g.modes = map[string]string{}
+	g.paths = nil
+	for _, entry := range bytes.Split(out, []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		tabIdx := bytes.IndexByte(entry, '\t')
+		if tabIdx <= 0 || tabIdx+1 >= len(entry) {
+			continue
+		}
+		meta := strings.Fields(string(entry[:tabIdx]))
+		if len(meta) < 2 || meta[1] != "blob" {
+			continue
+		}
+		rel := strings.TrimPrefix(filepath.ToSlash(string(entry[tabIdx+1:])), "./")
+		if rel == "" {
+			continue
+		}
+		g.modes[rel] = meta[0]
+		g.paths = append(g.paths, rel)
+	}
+	sort.Strings(g.paths)
+	g.loaded = true
+	return nil
+}
+
+func (g *diffGitSSHTree) ListPaths() ([]string, error) {
+	if err := g.load(); err != nil {
+		return nil, err
+	}
+	return g.paths, nil
+}
+
+func (g *diffGitSSHTree) ReadEntry(rel string) ([]byte, bool, string, error) {
+	if err := g.load(); err != nil {
+		return nil, false, "", err
+	}
+	norm := strings.TrimPrefix(filepath.ToSlash(rel), "./")
+	mode, ok := g.modes[norm]
+	if !ok {
+		return nil, false, "", fmt.Errorf("file %s does not exist in git ref %s", norm, g.ref)
+	}
+	data, showOK := gitShowFile(g.ctx, g.repoRoot, g.ref, norm)
+	if !showOK {
+		return nil, false, "", fmt.Errorf("unable to read %s from git ref %s", norm, g.ref)
+	}
+	if mode == "120000" {
+		return nil, true, strings.TrimSpace(string(data)), nil
+	}
+	if mode != "100644" && mode != "100755" {
+		return nil, false, "", fmt.Errorf("unsupported git mode %s for %s", mode, norm)
+	}
+	return data, false, "", nil
 }

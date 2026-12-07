@@ -810,8 +810,8 @@ func TestVer6P1PythonPEP263CodingCookieRejected(t *testing.T) {
 			head: "# -*- coding: utf-7 -*-\nfrom cryptography.hazmat.primitives.asymmetric import mldsa\nx = 0 +ACM-1; key = mldsa.MLDSA87PrivateKey.generate()\nkey = None\n",
 		},
 		{
-			name: "line2_coding_cookie_after_shebang_rejected",
-			head: "#!/usr/bin/env python3\n# coding=latin-1\nfrom cryptography.hazmat.primitives.asymmetric import mldsa\nkey = mldsa.MLDSA87PrivateKey.generate()\n",
+			name: "line2_disallowed_coding_cookie_after_shebang_rejected",
+			head: "#!/usr/bin/env python3\n# coding=utf-7\nfrom cryptography.hazmat.primitives.asymmetric import mldsa\nx = 0 +ACM-1; key = mldsa.MLDSA87PrivateKey.generate()\n",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

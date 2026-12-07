@@ -324,6 +324,7 @@ func checkTargetIntegrityAtTree(ctx context.Context, repoRoot string, step plan.
 		}
 	}
 
+	var sshTree *gitSSHTree
 	violations := []string{}
 	for _, rawFile := range step.Files {
 		rel := filepath.ToSlash(rawFile)
@@ -367,7 +368,10 @@ func checkTargetIntegrityAtTree(ctx context.Context, repoRoot string, step plan.
 			targetRules = step.Rules
 		}
 
-		if msg := scanner.VerifyFileRemediation(rel, baseBytes, headBytes, targetRules, pol); msg != "" {
+		if sshTree == nil {
+			sshTree = newGitSSHTree(ctx, repoRoot, headTreeSHA)
+		}
+		if msg := scanner.VerifyFileRemediationWithTree(rel, baseBytes, headBytes, targetRules, pol, sshTree); msg != "" {
 			violations = append(violations, msg)
 		}
 	}
@@ -605,6 +609,92 @@ func runLatisVerifyCmd(ctx context.Context, repoRoot, cmdStr string, step plan.S
 	return results
 }
 
+// gitSSHTree implements scanner.SSHFileTree strictly over an immutable git tree SHA
+// using --no-replace-objects so SSH Include resolution never reads the host filesystem
+// or mutable working tree.
+type gitSSHTree struct {
+	ctx      context.Context
+	repoRoot string
+	treeSHA  string
+	loaded   bool
+	modes    map[string]string
+	paths    []string
+}
+
+func newGitSSHTree(ctx context.Context, repoRoot, treeSHA string) *gitSSHTree {
+	return &gitSSHTree{
+		ctx:      ctx,
+		repoRoot: repoRoot,
+		treeSHA:  treeSHA,
+	}
+}
+
+func (g *gitSSHTree) load() error {
+	if g.loaded {
+		return nil
+	}
+	cmd := gitCommand(g.ctx, g.repoRoot, "ls-tree", "-r", "-z", g.treeSHA)
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("git ls-tree %s: %w", shortSHA(g.treeSHA), err)
+	}
+	g.modes = map[string]string{}
+	g.paths = nil
+	for _, entry := range bytes.Split(out, []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		tabIdx := bytes.IndexByte(entry, '\t')
+		if tabIdx <= 0 || tabIdx+1 >= len(entry) {
+			continue
+		}
+		meta := strings.Fields(string(entry[:tabIdx]))
+		if len(meta) < 2 {
+			continue
+		}
+		mode := meta[0]
+		objType := meta[1]
+		rel := strings.TrimPrefix(filepath.ToSlash(string(entry[tabIdx+1:])), "./")
+		if rel == "" || objType != "blob" {
+			continue
+		}
+		g.modes[rel] = mode
+		g.paths = append(g.paths, rel)
+	}
+	slices.Sort(g.paths)
+	g.loaded = true
+	return nil
+}
+
+func (g *gitSSHTree) ListPaths() ([]string, error) {
+	if err := g.load(); err != nil {
+		return nil, err
+	}
+	return g.paths, nil
+}
+
+func (g *gitSSHTree) ReadEntry(rel string) ([]byte, bool, string, error) {
+	if err := g.load(); err != nil {
+		return nil, false, "", err
+	}
+	norm := strings.TrimPrefix(filepath.ToSlash(rel), "./")
+	mode, ok := g.modes[norm]
+	if !ok {
+		return nil, false, "", fmt.Errorf("file %s does not exist in bound tree %s", norm, shortSHA(g.treeSHA))
+	}
+	data, showOK := gitShowFileBytes(g.ctx, g.repoRoot, g.treeSHA, norm)
+	if !showOK {
+		return nil, false, "", fmt.Errorf("unable to read %s from bound tree %s", norm, shortSHA(g.treeSHA))
+	}
+	if mode == "120000" {
+		return nil, true, strings.TrimSpace(string(data)), nil
+	}
+	if mode != "100644" && mode != "100755" {
+		return nil, false, "", fmt.Errorf("unsupported git mode %s for SSH include %s", mode, norm)
+	}
+	return data, false, "", nil
+}
+
 func verifySSHDConfigCheckAtTree(ctx context.Context, repoRoot, rel string, step plan.Step, pol policy.Policy, headTreeSHA string) CheckResult {
 	safeRel, relErr := sanitizeRepoRelPath(rel)
 	if relErr != nil {
@@ -617,8 +707,8 @@ func verifySSHDConfigCheckAtTree(ctx context.Context, repoRoot, rel string, step
 	}
 	norm := filepath.ToSlash(safeRel)
 
-	// Materialize the exact committed sshd_config bytes from headTreeSHA into an immutable temp file
-	// so sshd -T inspects the bound tree snapshot rather than a mutable working-tree path.
+	// Read and resolve the exact committed sshd_config (and any tree-confined Include files)
+	// from headTreeSHA so sshd -T inspects only the immutable bound tree snapshot.
 	data, ok := gitShowFileBytes(ctx, repoRoot, headTreeSHA, norm)
 	if !ok {
 		return CheckResult{
@@ -628,50 +718,26 @@ func verifySSHDConfigCheckAtTree(ctx context.Context, repoRoot, rel string, step
 			Error:   fmt.Sprintf("unable to read %s from bound tree %s", norm, shortSHA(headTreeSHA)),
 		}
 	}
-	var preAssets []model.Asset
-	preFP, _ := scanner.ScanFileBytes(norm, data, pol, &preAssets)
-	if preFP.SSH.HasControlChar {
+
+	sshTree := newGitSSHTree(ctx, repoRoot, headTreeSHA)
+	resolved, resErr := scanner.ResolveSSHConfig(norm, data, sshTree)
+	if resErr != nil {
 		return CheckResult{
 			Name:    "latis-verify-sshd",
 			Command: "latis verify --sshd-config " + rel,
 			Passed:  false,
-			Error:   fmt.Sprintf("%s contains unsafe control characters in SSH directives", rel),
+			Error:   fmt.Sprintf("%s failed SSH Include resolution: %v", rel, resErr),
 		}
 	}
-	if preFP.SSH.HasInclude {
+
+	var effAssets []model.Asset
+	effFP := scanner.ScanResolvedSSHConfig(resolved, pol, &effAssets)
+	if effFP.SSH.HasControlChar {
 		return CheckResult{
 			Name:    "latis-verify-sshd",
 			Command: "latis verify --sshd-config " + rel,
 			Passed:  false,
-			Error:   fmt.Sprintf("%s contains Include directive; refusing host-dependent or external include during verification", rel),
-		}
-	}
-	tmpCfg, tmpErr := os.CreateTemp("", "latis-sshd-cfg-*")
-	if tmpErr != nil {
-		return CheckResult{
-			Name:    "latis-verify-sshd",
-			Command: "latis verify --sshd-config " + rel,
-			Passed:  false,
-			Error:   fmt.Sprintf("create temp sshd_config snapshot: %v", tmpErr),
-		}
-	}
-	tmpPath := tmpCfg.Name()
-	defer func() { _ = os.Remove(tmpPath) }()
-	if _, writeErr := tmpCfg.Write(data); writeErr != nil {
-		_ = tmpCfg.Close()
-		return CheckResult{
-			Name:    "latis-verify-sshd",
-			Command: "latis verify --sshd-config " + rel,
-			Passed:  false,
-			Error:   fmt.Sprintf("write temp sshd_config snapshot: %v", writeErr),
-		}
-	}
-	if closeErr := tmpCfg.Close(); closeErr != nil {
-		return CheckResult{
-			Name:    "latis-verify-sshd",
-			Command: "latis verify --sshd-config " + rel,
-			Passed:  false,
-			Error:   fmt.Sprintf("close temp sshd_config snapshot: %v", closeErr),
+			Error:   fmt.Sprintf("%s (or an included file) contains unsafe control characters in SSH directives", rel),
 		}
 	}
 
@@ -701,18 +767,55 @@ func verifySSHDConfigCheckAtTree(ctx context.Context, repoRoot, rel string, step
 		needKEX = true
 	}
 
+	if needKEX && effFP.SSH.HasClassicalOnlyKEX {
+		return CheckResult{
+			Name:    "latis-verify-sshd",
+			Command: "latis verify --sshd-config " + rel,
+			Passed:  false,
+			Error:   fmt.Sprintf("%s (or an included file) contains classical-only KexAlgorithms", rel),
+		}
+	}
+	if (needHostKey || needPubkey) && effFP.SSH.HasWeakAuth {
+		return CheckResult{
+			Name:    "latis-verify-sshd",
+			Command: "latis verify --sshd-config " + rel,
+			Passed:  false,
+			Error:   fmt.Sprintf("%s (or an included file) permits non-compliant SSH authentication algorithms under %s", rel, pol.Profile),
+		}
+	}
+
+	tmpDir, tmpErr := os.MkdirTemp("", "latis-sshd-tree-*")
+	if tmpErr != nil {
+		return CheckResult{
+			Name:    "latis-verify-sshd",
+			Command: "latis verify --sshd-config " + rel,
+			Passed:  false,
+			Error:   fmt.Sprintf("create temp sshd_config dir: %v", tmpErr),
+		}
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	tmpPath, matErr := resolved.Materialize(tmpDir)
+	if matErr != nil {
+		return CheckResult{
+			Name:    "latis-verify-sshd",
+			Command: "latis verify --sshd-config " + rel,
+			Passed:  false,
+			Error:   fmt.Sprintf("materialize sshd_config snapshot: %v", matErr),
+		}
+	}
+
 	sshRes := verify.SSHConfig(ctx, tmpPath)
 	if sshRes.Error != "" {
 		// Older OpenSSH (< 10.6) rejects composite ML-DSA key types such as ssh-mldsa87-p384@openssh.com
 		// with "Bad key types". And hosts without openssh-server lack the sshd binary altogether.
-		// For SSH auth steps, fall back to our static OpenSSH parser (which enforces '=', first-value-wins,
-		// '+'/'^'/'-' modifiers, Match scoping, no Include directives, and no control characters) only in those two cases.
+		// For SSH auth steps, fall back to our resolved static OpenSSH parser (which enforces '=',
+		// first-value-wins, '+'/'^'/'-' modifiers, Match scoping, tree-confined Includes, and no
+		// control characters) only in those two cases.
 		if !needKEX && (isFutureMLDSASSHDError(sshRes.Error) || isSSHDUnavailableError(sshRes.Error)) {
-			var assets []model.Asset
-			fp, _ := scanner.ScanFileBytes(norm, data, pol, &assets)
-			hostOK := !needHostKey || fp.SSH.HasCompliantHostKey
-			pubOK := !needPubkey || (fp.SSH.HasCompliantPubkey && !fp.SSH.PubkeyOmitted)
-			if !fp.SSH.HasWeakAuth && !fp.SSH.HasInclude && !fp.SSH.HasControlChar && hostOK && pubOK && (isSSHDUnavailableError(sshRes.Error) || hasMLDSASSHAsset(assets)) {
+			hostOK := !needHostKey || effFP.SSH.HasCompliantHostKey
+			pubOK := !needPubkey || (effFP.SSH.HasCompliantPubkey && !effFP.SSH.PubkeyOmitted)
+			if !effFP.SSH.HasWeakAuth && !effFP.SSH.HasControlChar && hostOK && pubOK && (isSSHDUnavailableError(sshRes.Error) || hasMLDSASSHAsset(effAssets)) {
 				return CheckResult{
 					Name:    "latis-verify-sshd",
 					Command: "latis verify --sshd-config " + rel,

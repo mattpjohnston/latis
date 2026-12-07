@@ -121,6 +121,11 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		_ = gitRestorePrimaryHead(context.Background(), opts.RepoRoot, primaryHead)
 	}()
 
+	initialPrimaryUntracked, untrackedErr := gitListUntrackedFiles(ctx, opts.RepoRoot)
+	if untrackedErr != nil {
+		return nil, fmt.Errorf("snapshot pre-run untracked files: %w", untrackedErr)
+	}
+
 	var runner AgentRunner
 	if hasExecutableRepoSteps(steps) {
 		runner, err = ResolveRunner(opts)
@@ -228,7 +233,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			}
 		}
 
-		executed := executeStep(ctx, opts, runner, step, scanRes, prompts, maxAttempts, primaryHead, protectedBaseBranches)
+		executed := executeStep(ctx, opts, runner, step, scanRes, prompts, maxAttempts, primaryHead, protectedBaseBranches, initialPrimaryUntracked)
 		statusByID[step.ID] = executed.Status
 		if executed.Status == StatusPlateau || executed.Status == StatusFailed {
 			abortedWave[step.Wave] = step.ID
@@ -281,17 +286,18 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 }
 
 type repoRefSnapshot struct {
-	primaryHead           primaryHeadState
-	origBranch            string // local branch checked out in primary repo, "" if detached HEAD
-	origBranchSHA         string
-	baseBranch            string
-	baseIsLocalRef        bool
-	baseSHA               string
-	stepBranch            string
-	priorStepSHA          string
-	initialLocalRefs      map[string]string
-	protectedBaseBranches map[string]bool
-	gitMeta               gitMetaSnapshot
+	primaryHead             primaryHeadState
+	origBranch              string // local branch checked out in primary repo, "" if detached HEAD
+	origBranchSHA           string
+	baseBranch              string
+	baseIsLocalRef          bool
+	baseSHA                 string
+	stepBranch              string
+	priorStepSHA            string
+	initialLocalRefs        map[string]string
+	protectedBaseBranches   map[string]bool
+	initialPrimaryUntracked map[string]bool
+	gitMeta                 gitMetaSnapshot
 }
 
 func hasBranchIntegrityFailure(rep StepReport) bool {
@@ -315,6 +321,7 @@ func executeStep(
 	maxAttempts int,
 	primaryHead primaryHeadState,
 	protectedBaseBranches map[string]bool,
+	initialPrimaryUntracked map[string]bool,
 ) StepReport {
 	sRep := StepReport{
 		ID:         step.ID,
@@ -375,17 +382,18 @@ func executeStep(
 	}
 
 	snap := repoRefSnapshot{
-		primaryHead:           primaryHead,
-		origBranch:            origBranch,
-		origBranchSHA:         initialLocalRefs[origBranch],
-		baseBranch:            step.BaseBranch,
-		baseIsLocalRef:        initialLocalRefs[step.BaseBranch] != "",
-		baseSHA:               baseSHA,
-		stepBranch:            step.Branch,
-		priorStepSHA:          initialLocalRefs[step.Branch],
-		initialLocalRefs:      initialLocalRefs,
-		protectedBaseBranches: protectedBaseBranches,
-		gitMeta:               gitMeta,
+		primaryHead:             primaryHead,
+		origBranch:              origBranch,
+		origBranchSHA:           initialLocalRefs[origBranch],
+		baseBranch:              step.BaseBranch,
+		baseIsLocalRef:          initialLocalRefs[step.BaseBranch] != "",
+		baseSHA:                 baseSHA,
+		stepBranch:              step.Branch,
+		priorStepSHA:            initialLocalRefs[step.Branch],
+		initialLocalRefs:        initialLocalRefs,
+		protectedBaseBranches:   protectedBaseBranches,
+		initialPrimaryUntracked: initialPrimaryUntracked,
+		gitMeta:                 gitMeta,
 	}
 
 	wtParent, err := os.MkdirTemp("", "latis-wt-*")
@@ -725,10 +733,15 @@ func checkBranchBinding(ctx context.Context, repoRoot, wtDir string, snap repoRe
 		return metaViolation
 	}
 
-	if primaryStatus, statusErr := gitStatusPorcelain(ctx, repoRoot); statusErr != nil {
-		return fmt.Sprintf("inspect primary checkout status: %v", statusErr)
-	} else if primaryStatus != "" {
-		return fmt.Sprintf("agent modified primary checkout outside step worktree: %s", strings.ReplaceAll(primaryStatus, "\n", "; "))
+	if trackedStatus, statusErr := gitStatusTrackedPorcelain(ctx, repoRoot); statusErr != nil {
+		return fmt.Sprintf("inspect primary checkout tracked status: %v", statusErr)
+	} else if trackedStatus != "" {
+		return fmt.Sprintf("agent modified primary checkout outside step worktree: %s", strings.ReplaceAll(trackedStatus, "\n", "; "))
+	}
+	if curUntracked, uErr := gitListUntrackedFiles(ctx, repoRoot); uErr != nil {
+		return fmt.Sprintf("inspect primary checkout untracked files: %v", uErr)
+	} else if added := diffNewUntracked(curUntracked, snap.initialPrimaryUntracked); len(added) > 0 {
+		return fmt.Sprintf("agent left untracked file(s) in primary checkout: %s", strings.Join(added, ", "))
 	}
 
 	return ""
@@ -807,6 +820,9 @@ func restoreProtectedRefs(ctx context.Context, repoRoot string, snap repoRefSnap
 		errs = append(errs, err.Error())
 	}
 	if note := gitRestorePrimaryTrackedEdits(ctx, repoRoot, snap.primaryHead); note != "" {
+		errs = append(errs, note)
+	}
+	if note := gitPreserveAndCleanPrimaryUntracked(ctx, repoRoot, snap.primaryHead, snap.initialPrimaryUntracked); note != "" {
 		errs = append(errs, note)
 	}
 

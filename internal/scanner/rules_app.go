@@ -23,52 +23,9 @@ import (
 )
 
 var (
-	rePyMLDSASymbol  = regexp.MustCompile(`(?i)^MLDSA(44|65|87)(?:PrivateKey|PublicKey)?$`)
-	reMLDSAAlgName   = regexp.MustCompile(`(?i)^ML-DSA-(44|65|87)$`)
-	rePyCodingCookie = regexp.MustCompile(`^[ \t\f]*#.*?coding[:=][ \t]*([-_.a-zA-Z0-9]+)`)
+	rePyMLDSASymbol = regexp.MustCompile(`(?i)^MLDSA(44|65|87)(?:PrivateKey|PublicKey)?$`)
+	reMLDSAAlgName  = regexp.MustCompile(`(?i)^ML-DSA-(44|65|87)$`)
 )
-
-// pythonNonUTF8CodingCookie checks PEP 263 encoding declarations in the first two lines
-// of a Python source file (splitting on CRLF, LF, or CR) and rejects any encoding other
-// than UTF-8 so a non-UTF-8 codec (such as utf-7) cannot diverge from CPython's parser.
-func pythonNonUTF8CodingCookie(data []byte) (string, bool) {
-	stripped := stripUTF8BOM(data)
-	for _, line := range firstTwoRawLines(stripped) {
-		if m := rePyCodingCookie.FindSubmatch(line); m != nil {
-			enc := string(m[1])
-			norm := strings.ReplaceAll(strings.ToLower(enc), "_", "-")
-			if norm != "utf-8" && norm != "utf8" {
-				return enc, true
-			}
-		}
-	}
-	if !utf8.Valid(stripped) {
-		return "non-utf-8", true
-	}
-	return "", false
-}
-
-func firstTwoRawLines(src []byte) [][]byte {
-	var out [][]byte
-	start := 0
-	for i := 0; i < len(src) && len(out) < 2; i++ {
-		switch src[i] {
-		case '\n':
-			out = append(out, src[start:i])
-			start = i + 1
-		case '\r':
-			out = append(out, src[start:i])
-			if i+1 < len(src) && src[i+1] == '\n' {
-				i++
-			}
-			start = i + 1
-		}
-	}
-	if len(out) < 2 && start <= len(src) {
-		out = append(out, src[start:])
-	}
-	return out
-}
 
 func appLanguageForExt(ext string) *gotreesitter.Language {
 	switch ext {
@@ -92,6 +49,8 @@ func appLanguageForExt(ext string) *gotreesitter.Language {
 }
 
 // parseAppTree parses source bytes with the appropriate pure-Go tree-sitter grammar.
+// For Python files it decodes PEP 263 / BOM-prefixed sources into UTF-8 first (failing
+// closed on unsupported, conflicting, or undecodable encodings).
 // For Java files it runs JLS §3.3 Unicode escape pre-translation first so escapes such
 // as \u002f\u002f are lexed identically to javac.
 func parseAppTree(ext string, data []byte) (*gotreesitter.Tree, *gotreesitter.Language, []byte, []int, bool) {
@@ -99,10 +58,19 @@ func parseAppTree(ext string, data []byte) (*gotreesitter.Tree, *gotreesitter.La
 	if lang == nil {
 		return nil, nil, nil, nil, false
 	}
-	src := stripUTF8BOM(data)
+	var src []byte
 	var lineMap []int
-	if ext == ".java" {
-		src, lineMap = decodeJavaUnicodeEscapes(src)
+	switch ext {
+	case ".py":
+		decoded, err := decodePythonSource(data)
+		if err != nil {
+			return nil, lang, nil, nil, false
+		}
+		src = decoded
+	case ".java":
+		src, lineMap = decodeJavaUnicodeEscapes(stripUTF8BOM(data))
+	default:
+		src = stripUTF8BOM(data)
 	}
 	parser := gotreesitter.NewParser(lang)
 	tree, err := parser.Parse(src)
@@ -115,11 +83,6 @@ func parseAppTree(ext string, data []byte) (*gotreesitter.Tree, *gotreesitter.La
 func isValidAppAST(ext string, data []byte) bool {
 	if appLanguageForExt(ext) == nil {
 		return true
-	}
-	if ext == ".py" {
-		if _, bad := pythonNonUTF8CodingCookie(data); bad {
-			return false
-		}
 	}
 	tree, _, _, _, ok := parseAppTree(ext, data)
 	if !ok {
@@ -145,12 +108,11 @@ func scanAppSource(relPath string, data []byte, origLines []string, pol policy.P
 	isTest := isTestPath(relPath)
 	root := tree.RootNode()
 	allowPositive := !root.HasError()
+	exLines := origLines
 	if ext == ".py" {
-		if _, bad := pythonNonUTF8CodingCookie(data); bad {
-			allowPositive = false
-		}
+		exLines = strings.Split(string(src), "\n")
 	}
-	exempts := newFileExemptionCache(origLines)
+	exempts := newFileExemptionCache(exLines)
 
 	switch ext {
 	case ".py":
