@@ -841,26 +841,36 @@ func TestVer6P1MinifiedJSLinearPerformance(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Build a ~38 KB single-line minified JS fixture (matching the ver6 P1-6 and 37.7 KB d3-flamegraph scale).
-	var sb strings.Builder
+	// Build a ~39 KB multi-line JS fixture and its identical single-line minified copy
+	// (matching the ver6 P1-6 and 37.7 KB d3-flamegraph-tooltip.min.js scale).
+	var multiSB strings.Builder
 	for i := 1; i <= 340; i++ {
-		fmt.Fprintf(&sb, "function f%d(a, b) { const x = a + b * %d; if (x > 10) { return [x, \"v%d\"]; } return { k: x, s: \"t%d\" }; } ", i, i, i, i)
+		fmt.Fprintf(&multiSB, "function f%d(a, b) {\n  const x = a + b * %d;\n  if (x > 10) { return [x, \"v%d\"]; }\n  return { k: x, s: \"t%d\" };\n}\n", i, i, i, i)
 	}
-	minified := []byte(sb.String())
+	multiLine := []byte(multiSB.String())
+	minified := []byte(strings.ReplaceAll(multiSB.String(), "\n", " "))
 	if len(minified) < 37000 {
 		t.Fatalf("expected >= 37 KB minified JS fixture, got %d bytes", len(minified))
 	}
 
-	start := time.Now()
+	multiStart := time.Now()
+	var multiAssets []model.Asset
+	multiFP, _ := scanner.ScanFileBytes("web/vendor/chart.js", multiLine, hybrid, &multiAssets)
+	multiElapsed := time.Since(multiStart)
+
+	oneStart := time.Now()
 	var assets []model.Asset
 	fp, _ := scanner.ScanFileBytes("web/vendor/chart.min.js", minified, hybrid, &assets)
-	elapsed := time.Since(start)
+	oneElapsed := time.Since(oneStart)
 
-	if len(fp.Findings) != 0 {
-		t.Fatalf("expected 0 findings in benign minified JS, got %+v", fp.Findings)
+	if len(multiFP.Findings) != 0 || len(fp.Findings) != 0 {
+		t.Fatalf("expected 0 findings in benign JS, got multi=%d one=%d", len(multiFP.Findings), len(fp.Findings))
 	}
-	if elapsed > time.Second {
-		t.Fatalf("minified JS scan took %v (expected < 1s; regression to quadratic exemption lookup)", elapsed)
+	// On 61de4e4 the single-line copy was >340x slower than the multi-line copy (17.5s-38s vs ~50ms).
+	// Assert both linearity relative to the multi-line copy and an absolute cap (generous for -race).
+	ratioLimit := max(3*multiElapsed, 250*time.Millisecond)
+	if oneElapsed > ratioLimit || oneElapsed > 4*time.Second {
+		t.Fatalf("minified JS scan took %v vs multi-line %v (limit: <=%v and <=4s; regression to quadratic exemption lookup)", oneElapsed, multiElapsed, ratioLimit)
 	}
 
 	// Confirm inline exemptions on single-line minified JS still work when findings are present.

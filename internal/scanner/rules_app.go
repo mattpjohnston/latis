@@ -590,7 +590,7 @@ func collectJSShadowedCallees(root *gotreesitter.Node, lang *gotreesitter.Langua
 }
 
 func scanJSAST(relPath string, root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, exempts *fileExemptionCache, pol policy.Policy, isTest, allowPositive bool, fp *model.FilePosture, assets *[]model.Asset) {
-	shadowedCallees := collectJSShadowedCallees(root, lang, src)
+	var shadowedCallees map[string]bool
 
 	walkTS(root, func(n *gotreesitter.Node) bool {
 		kind := n.Type(lang)
@@ -647,8 +647,13 @@ func scanJSAST(relPath string, root *gotreesitter.Node, lang *gotreesitter.Langu
 			}
 			fnName := jsCalleeMethodName(fnNode, lang, src)
 			if isNodeMLDSACallee(fnName) {
-				if fnNode.Type(lang) == "identifier" && shadowedCallees[fnName] {
-					return true
+				if fnNode.Type(lang) == "identifier" {
+					if shadowedCallees == nil {
+						shadowedCallees = collectJSShadowedCallees(root, lang, src)
+					}
+					if shadowedCallees[fnName] {
+						return true
+					}
 				}
 				if alg := findJSMLDSAArg(argsNode, lang, src); alg != "" {
 					lineNo := int(n.StartPoint().Row) + 1
