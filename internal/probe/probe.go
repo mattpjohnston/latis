@@ -48,6 +48,7 @@ type Options struct {
 // Report bundles raw TLS/SSH wire probes with a canonical ScanResult for CBOM, SARIF, and rollup.
 type Report struct {
 	Scan          *model.ScanResult       `json:"scan"`
+	Discovered    []DiscoveredTarget      `json:"discovered,omitempty"`
 	TLSProbes     []verify.TLSProbeResult `json:"tls_probes"`
 	SSHProbes     []SSHProbeResult        `json:"ssh_probes"`
 	TargetsProbed int                     `json:"targets_probed"`
@@ -252,6 +253,24 @@ func evaluateTLSProbe(r verify.TLSProbeResult, pol policy.Policy, scan *model.Sc
 			Posture:   model.PosturePQCReady,
 			Protocol:  &model.ProtocolDetails{Type: "tls", Version: "1.3"},
 		})
+		if r.TLS12DowngradeAllowed {
+			sev := model.SeverityWarning
+			posture := model.PostureStopgap
+			if pol.Profile == policy.ProfileCNSA20 {
+				sev = model.SeverityError
+				posture = model.PostureQuantumVulnerable
+			}
+			scan.ActiveFindings = append(scan.ActiveFindings, model.Finding{
+				Fingerprint: policy.Fingerprint(policy.RuleTLSVersion, fileRef, "live-tls12-downgrade"),
+				RuleID:      policy.RuleTLSVersion,
+				File:        fileRef,
+				Line:        1,
+				Message:     fmt.Sprintf("Live endpoint %s negotiated TLS 1.3 but still allows TLS 1.2 downgrade", r.Target),
+				Remediation: "Disable TLS 1.2 on this listener (set minimum protocol version to TLS 1.3) to prevent downgrade to classical-only key exchange.",
+				Severity:    sev,
+				Posture:     posture,
+			})
+		}
 	} else {
 		scan.Assets = append(scan.Assets, model.Asset{
 			BomRef:    fmt.Sprintf("proto:%s:tls", fileRef),
@@ -320,39 +339,53 @@ func evaluateTLSProbe(r verify.TLSProbeResult, pol policy.Policy, scan *model.Sc
 		})
 	}
 
-	if len(r.PeerCertDER) > 0 {
-		pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: r.PeerCertDER})
-		for i, c := range scanner.InspectPEMCertificates(pemBytes, pol) {
-			scan.CertsInspected++
-			scan.Assets = append(scan.Assets, model.Asset{
-				BomRef:           fmt.Sprintf("cert:%s:%d", fileRef, i),
-				Name:             fmt.Sprintf("%s (%s)", c.Subject, c.KeyAlgo),
-				AssetType:        "certificate",
-				OID:              c.KeyOID,
-				File:             fileRef,
-				Posture:          c.Posture,
-				NISTQuantumLevel: c.NISTLevel,
-				Cert: &model.CertDetails{
-					Subject:   c.Subject,
-					Issuer:    c.Issuer,
-					NotBefore: c.NotBefore.UTC().Format(time.RFC3339),
-					NotAfter:  c.NotAfter.UTC().Format(time.RFC3339),
-					SigAlgRef: c.SigAlgo,
-					PubKeyRef: c.KeyAlgo,
-				},
-			})
-			if c.Vulnerability != "" {
-				scan.ActiveFindings = append(scan.ActiveFindings, model.Finding{
-					Fingerprint: policy.Fingerprint(policy.RuleCertWeak, fileRef, fmt.Sprintf("live-cert:%s:%s", c.Subject, c.KeyAlgo)),
-					RuleID:      policy.RuleCertWeak,
-					File:        fileRef,
-					Line:        1,
-					Message:     fmt.Sprintf("Live TLS certificate on %s ('%s') uses %s (sig=%s, expires=%s)", r.Target, c.Subject, c.Vulnerability, c.SigAlgo, c.NotAfter.UTC().Format("2006-01-02")),
-					Remediation: "Issue ML-DSA certificates for private PKI/mTLS or ECDSA P-384 / RSA-3072 interim stopgap certificates for public WebPKI.",
-					Severity:    model.SeverityError,
-					Posture:     c.Posture,
-				})
+	chainDER := r.PeerCertChainDER
+	if len(chainDER) == 0 && len(r.PeerCertDER) > 0 {
+		chainDER = [][]byte{r.PeerCertDER}
+	}
+	for chainIdx, certDER := range chainDER {
+		if len(certDER) == 0 {
+			continue
+		}
+		pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+		parsed := scanner.InspectPEMCertificates(pemBytes, pol)
+		if len(parsed) == 0 {
+			continue
+		}
+		c := parsed[0]
+		scan.CertsInspected++
+		scan.Assets = append(scan.Assets, model.Asset{
+			BomRef:           fmt.Sprintf("cert:%s:%d", fileRef, chainIdx),
+			Name:             fmt.Sprintf("%s (%s)", c.Subject, c.KeyAlgo),
+			AssetType:        "certificate",
+			OID:              c.KeyOID,
+			File:             fileRef,
+			Posture:          c.Posture,
+			NISTQuantumLevel: c.NISTLevel,
+			Cert: &model.CertDetails{
+				Subject:   c.Subject,
+				Issuer:    c.Issuer,
+				NotBefore: c.NotBefore.UTC().Format(time.RFC3339),
+				NotAfter:  c.NotAfter.UTC().Format(time.RFC3339),
+				SigAlgRef: c.SigAlgo,
+				PubKeyRef: c.KeyAlgo,
+			},
+		})
+		if c.Vulnerability != "" {
+			role := "leaf"
+			if chainIdx > 0 {
+				role = fmt.Sprintf("intermediate #%d", chainIdx)
 			}
+			scan.ActiveFindings = append(scan.ActiveFindings, model.Finding{
+				Fingerprint: policy.Fingerprint(policy.RuleCertWeak, fileRef, fmt.Sprintf("live-cert:%d:%s:%s", chainIdx, c.Subject, c.KeyAlgo)),
+				RuleID:      policy.RuleCertWeak,
+				File:        fileRef,
+				Line:        1,
+				Message:     fmt.Sprintf("Live TLS %s certificate on %s ('%s') uses %s (sig=%s, expires=%s)", role, r.Target, c.Subject, c.Vulnerability, c.SigAlgo, c.NotAfter.UTC().Format("2006-01-02")),
+				Remediation: "Issue ML-DSA certificates for private PKI/mTLS or ECDSA P-384 / RSA-3072 interim stopgap certificates for public WebPKI across the full certificate chain.",
+				Severity:    model.SeverityError,
+				Posture:     c.Posture,
+			})
 		}
 	}
 }

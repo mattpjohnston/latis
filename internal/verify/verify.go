@@ -23,19 +23,31 @@ import (
 	"github.com/mattpjohnston/latis/internal/scanner"
 )
 
+// CertSummary summarizes one X.509 certificate in a live TLS peer chain.
+type CertSummary struct {
+	Position int    `json:"position"` // 0 = leaf, 1+ = intermediate/root
+	Subject  string `json:"subject"`
+	Issuer   string `json:"issuer"`
+	KeyAlgo  string `json:"key_algo,omitempty"`
+	SigAlgo  string `json:"sig_algo,omitempty"`
+}
+
 // TLSProbeResult captures ground-truth wire-level TLS handshake negotiation.
 type TLSProbeResult struct {
-	Target            string `json:"target"`
-	TLSVersion        string `json:"tls_version"`
-	CipherSuite       string `json:"cipher_suite"`
-	NegotiatedGroup   string `json:"negotiated_group"`
-	NegotiatedGroupID uint16 `json:"negotiated_group_id"`
-	PQCKEXActive      bool   `json:"pqc_kex_active"`
-	ClassicalFallback bool   `json:"classical_fallback_allowed"`
-	PeerCertAlgo      string `json:"peer_cert_algo,omitempty"`
-	PeerCertSubject   string `json:"peer_cert_subject,omitempty"`
-	PeerCertDER       []byte `json:"-"`
-	Error             string `json:"error,omitempty"`
+	Target                string        `json:"target"`
+	TLSVersion            string        `json:"tls_version"`
+	CipherSuite           string        `json:"cipher_suite"`
+	NegotiatedGroup       string        `json:"negotiated_group"`
+	NegotiatedGroupID     uint16        `json:"negotiated_group_id"`
+	PQCKEXActive          bool          `json:"pqc_kex_active"`
+	ClassicalFallback     bool          `json:"classical_fallback_allowed"`
+	TLS12DowngradeAllowed bool          `json:"tls12_downgrade_allowed"`
+	PeerCertAlgo          string        `json:"peer_cert_algo,omitempty"`
+	PeerCertSubject       string        `json:"peer_cert_subject,omitempty"`
+	PeerCertChain         []CertSummary `json:"peer_cert_chain,omitempty"`
+	PeerCertDER           []byte        `json:"-"`
+	PeerCertChainDER      [][]byte      `json:"-"`
+	Error                 string        `json:"error,omitempty"`
 }
 
 // SSHConfigResult captures offline rootless sshd -T effective config verification.
@@ -57,8 +69,9 @@ type Report struct {
 	LoopbackClassic *TLSProbeResult   `json:"loopback_classical_downgrade,omitempty"`
 }
 
-// ProbeTLS performs a native Go TLS 1.3 handshake against host:port using hybrid ML-KEM
-// and a second classical-only handshake to check whether classical fallback remains open.
+// ProbeTLS performs a native Go TLS 1.3 handshake against host:port using hybrid ML-KEM,
+// captures the full peer certificate chain, and runs classical-only and TLS 1.2 downgrade
+// probes to determine ground-truth fallback posture on the wire.
 func ProbeTLS(ctx context.Context, target string, insecureSkipVerify bool, timeout time.Duration) TLSProbeResult {
 	if !strings.Contains(target, ":") {
 		target += ":443"
@@ -102,13 +115,33 @@ func ProbeTLS(ctx context.Context, target string, insecureSkipVerify bool, timeo
 	}
 
 	if len(st.PeerCertificates) > 0 {
-		leaf := st.PeerCertificates[0]
-		res.PeerCertSubject = leaf.Subject.String()
-		res.PeerCertDER = append([]byte(nil), leaf.Raw...)
-		pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw})
 		pol, _ := policy.Default("")
-		if parsed := scanner.InspectPEMCertificates(pemBytes, pol); len(parsed) > 0 {
-			res.PeerCertAlgo = parsed[0].KeyAlgo
+		res.PeerCertChain = make([]CertSummary, 0, len(st.PeerCertificates))
+		res.PeerCertChainDER = make([][]byte, 0, len(st.PeerCertificates))
+		for idx, cert := range st.PeerCertificates {
+			derCopy := append([]byte(nil), cert.Raw...)
+			res.PeerCertChainDER = append(res.PeerCertChainDER, derCopy)
+
+			summary := CertSummary{
+				Position: idx,
+				Subject:  cert.Subject.String(),
+				Issuer:   cert.Issuer.String(),
+				SigAlgo:  cert.SignatureAlgorithm.String(),
+			}
+			pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: derCopy})
+			if parsed := scanner.InspectPEMCertificates(pemBytes, pol); len(parsed) > 0 {
+				summary.KeyAlgo = parsed[0].KeyAlgo
+				if parsed[0].SigAlgo != "" {
+					summary.SigAlgo = parsed[0].SigAlgo
+				}
+			}
+			res.PeerCertChain = append(res.PeerCertChain, summary)
+
+			if idx == 0 {
+				res.PeerCertSubject = summary.Subject
+				res.PeerCertDER = derCopy
+				res.PeerCertAlgo = summary.KeyAlgo
+			}
 		}
 	}
 
@@ -124,6 +157,22 @@ func ProbeTLS(ctx context.Context, target string, insecureSkipVerify bool, timeo
 	if c2, err2 := classicDialer.DialContext(ctx, "tcp", target); err2 == nil {
 		res.ClassicalFallback = true
 		_ = c2.Close()
+	}
+
+	tls12Dialer := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: timeout},
+		Config: &tls.Config{
+			ServerName:         host,
+			InsecureSkipVerify: insecureSkipVerify, //nolint:gosec // probe mode for internal or self-signed staging endpoints
+			MinVersion:         tls.VersionTLS12,   // latis-exempt: intentional TLS 1.2 downgrade probe
+			MaxVersion:         tls.VersionTLS12,   // latis-exempt: intentional TLS 1.2 downgrade probe
+		},
+	}
+	if c3, err3 := tls12Dialer.DialContext(ctx, "tcp", target); err3 == nil {
+		if tc, ok := c3.(*tls.Conn); ok && tc.ConnectionState().Version == tls.VersionTLS12 {
+			res.TLS12DowngradeAllowed = true
+		}
+		_ = c3.Close()
 	}
 
 	return res
@@ -146,7 +195,7 @@ func LoopbackSelfTest(ctx context.Context) (TLSProbeResult, TLSProbeResult, erro
 		return TLSProbeResult{}, TLSProbeResult{}, err
 	}
 	defer func() { _ = pqcLn.Close() }()
-	go serveLoopback(ctx, pqcLn, 2)
+	go serveLoopback(ctx, pqcLn, 3)
 
 	pqcRes := ProbeTLS(ctx, pqcLn.Addr().String(), true, 3*time.Second)
 
@@ -159,7 +208,7 @@ func LoopbackSelfTest(ctx context.Context) (TLSProbeResult, TLSProbeResult, erro
 		return pqcRes, TLSProbeResult{}, err
 	}
 	defer func() { _ = classicLn.Close() }()
-	go serveLoopback(ctx, classicLn, 2)
+	go serveLoopback(ctx, classicLn, 3)
 
 	classicRes := ProbeTLS(ctx, classicLn.Addr().String(), true, 3*time.Second)
 	return pqcRes, classicRes, nil

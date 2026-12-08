@@ -4,7 +4,7 @@ Latis is a deterministic post-quantum cryptography scanner, pull request downgra
 
 Latis separates post-quantum migration into three tiers.
 
-1. Deterministic factual tier. The CLI builds as a single static `CGO_ENABLED=0` Go binary using pure-Go permissively licensed parsers, with zero OpenSSL, Python, or C runtime dependencies. It scans Go `crypto/tls` ASTs (including numeric TLS versions and IANA curve IDs), TLS configs, OpenSSH configs, X.509 and ML-DSA certificates, container and runtime version floors, Python, Node, Java, Kotlin, Rust, Terraform, CloudFormation, and Kubernetes or Helm manifests. It emits CycloneDX 1.7 CBOM and SARIF 2.1.0, blocks pull request downgrades and cross-file runtime mismatches, probes live TLS and RFC 4253 SSH endpoints into the same schema, rolls up source and live CBOMs for DuckDB, verifies TLS 1.3 handshakes natively with Go `crypto/tls`, and builds dependency-ordered wave plans.
+1. Deterministic factual tier. The CLI builds as a single static `CGO_ENABLED=0` Go binary with pure-Go permissively licensed parsers and zero OpenSSL, Python, or C runtime dependencies. It scans Go `crypto/tls` ASTs including numeric TLS versions and IANA curve IDs, Nginx, HAProxy, Envoy, and Traefik proxy configs, OpenSSH configs, X.509 and ML-DSA certificates, container and runtime version floors, Python, Node, Java, Kotlin, and Rust code, AWS, Azure, and GCP Terraform and CloudFormation templates, and Kubernetes or Helm manifests. It emits CycloneDX 1.7 CBOM and SARIF 2.1.0, blocks pull request downgrades and cross-file runtime mismatches, and builds dependency-ordered wave plans. It discovers live endpoints from repository configs, probes live TLS endpoints for full certificate chains and TLS 1.2 downgrade acceptance alongside RFC 4253 SSH handshakes into the same schema, verifies TLS 1.3 handshakes natively with Go `crypto/tls`, and rolls up source and live CBOMs for DuckDB.
 2. Constrained agentic tier. `latis migrate`, the embedded `agentskills.io` skills, and generated adapters plug into Claude Code and Cowork, OpenAI Codex, OpenCode, Antigravity, Pi, GitHub Copilot, and Grok Build (plus a built-in Go stdlib HTTP BYOK fallback). Agents receive factual-tier step briefs and control cases, stay scoped to one wave step's target files, and trace indirect cryptography that static rules cannot resolve directly.
 3. Adversarial validation and plateau stop. After every edit, Latis re-runs `latis scan`, `latis diff --fail-on-compat`, native `latis verify` checks, and step verification commands. It rejects out-of-scope edits, file deletions, and masking exemptions, and stops if a retry repeats the same failure fingerprint or exhausts the retry budget.
 
@@ -28,6 +28,10 @@ latis verify --sshd-config ssh/sshd_config.pqc
 
 # Probe live TLS and SSH endpoints into CycloneDX 1.7 CBOM and SARIF 2.1.0
 latis probe tls://api.example.com:443 ssh://bastion.example.com:22 --cbom live-cbom.json --sarif live.sarif
+
+# Discover live endpoints from repo configs and probe them without manual target lists
+latis probe --discover . --discover-only
+latis probe --discover . --cbom live-cbom.json --sarif live.sarif
 
 # Build a dependency-ordered stacked-PR and infra remediation plan
 latis plan . --base main --markdown remediation-plan.md --json=false

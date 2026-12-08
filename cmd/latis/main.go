@@ -96,7 +96,7 @@ Usage:
   latis scan [path] [flags]      Inventory repo into CycloneDX 1.7 CBOM and SARIF 2.1.0
   latis diff [path] [flags]      PR posture-delta downgrade gate (base..head)
   latis verify [flags]           Live native Go TLS 1.3 ML-KEM probe, loopback test, and rootless sshd -T
-  latis probe [targets...]       Probe live TLS and SSH endpoints into CycloneDX 1.7 CBOM and SARIF 2.1.0
+  latis probe [targets...]       Probe live TLS and SSH endpoints (or --discover <path>) into CycloneDX 1.7 CBOM and SARIF 2.1.0
   latis plan [path] [flags]      Build dependency-ordered stacked-PR and infra remediation plan
   latis migrate [path] [flags]   Execute bounded, adversarially verified wave remediation steps
   latis init [path] [flags]      Generate thin adapters (agentskills, codex, claude, agy, copilot, github-actions, gitlab, grok-build)
@@ -266,6 +266,8 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 	fs := flag.NewFlagSet("probe", flag.ContinueOnError)
 	targetCSV := fs.String("target", "", "comma-separated endpoints (tls://host:port, ssh://host:port, or host:port)")
 	targetsFile := fs.String("targets", "", "newline-delimited file of live probe targets")
+	discoverPath := fs.String("discover", "", "directory to scan for zero-config live TLS/SSH endpoints")
+	discoverOnly := fs.Bool("discover-only", false, "print discovered endpoints without dialing the network and exit 0")
 	estateName := fs.String("name", "live-estate", "estate label written to CBOM metadata")
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | cnsa-2.0)")
 	insecure := fs.Bool("insecure", false, "skip TLS certificate chain verification for internal/self-signed targets")
@@ -291,13 +293,61 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 		return 2, err
 	}
 
+	var discovered []probe.DiscoveredTarget
+	discRoot := *discoverPath
+	if *discoverOnly && discRoot == "" {
+		discRoot = "."
+	}
+	if discRoot != "" {
+		var discErr error
+		discovered, discErr = probe.Discover(discRoot)
+		if discErr != nil {
+			return 1, discErr
+		}
+	}
+
+	if *discoverOnly {
+		if *jsonOut {
+			writeJSON(struct {
+				Root       string                   `json:"root"`
+				Count      int                      `json:"count"`
+				Discovered []probe.DiscoveredTarget `json:"discovered"`
+			}{
+				Root:       discRoot,
+				Count:      len(discovered),
+				Discovered: discovered,
+			})
+		} else {
+			for _, d := range discovered {
+				if d.Line > 0 {
+					fmt.Printf("%s\t%s:%d\t%s\n", d.Target.String(), d.SourceFile, d.Line, d.SourceKind)
+				} else {
+					fmt.Printf("%s\t%s\t%s\n", d.Target.String(), d.SourceFile, d.SourceKind)
+				}
+			}
+		}
+		return 0, nil
+	}
+
 	var targets []probe.Target
+	seenTarget := map[string]bool{}
+	appendTarget := func(t probe.Target) {
+		key := t.String()
+		if seenTarget[key] {
+			return
+		}
+		seenTarget[key] = true
+		targets = append(targets, t)
+	}
+
 	if *targetsFile != "" {
 		loaded, loadErr := probe.LoadTargetsFile(*targetsFile)
 		if loadErr != nil {
 			return 2, loadErr
 		}
-		targets = append(targets, loaded...)
+		for _, t := range loaded {
+			appendTarget(t)
+		}
 	}
 	if *targetCSV != "" {
 		for _, item := range strings.Split(*targetCSV, ",") {
@@ -309,7 +359,7 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 			if parseErr != nil {
 				return 2, parseErr
 			}
-			targets = append(targets, t)
+			appendTarget(t)
 		}
 	}
 	for _, arg := range append(leadingTargets, fs.Args()...) {
@@ -317,10 +367,16 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 		if parseErr != nil {
 			return 2, parseErr
 		}
-		targets = append(targets, t)
+		appendTarget(t)
+	}
+	for _, d := range discovered {
+		appendTarget(d.Target)
 	}
 	if len(targets) == 0 {
-		return 2, fmt.Errorf("at least one target is required via positional args, --target, or --targets")
+		if discRoot != "" {
+			return 2, fmt.Errorf("no probe targets found via positional args, --target, --targets, or --discover %q", discRoot)
+		}
+		return 2, fmt.Errorf("at least one target is required via positional args, --target, --targets, or --discover")
 	}
 
 	rep, err := probe.Run(ctx, targets, probe.Options{
@@ -331,6 +387,9 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 	}, pol)
 	if err != nil {
 		return 1, err
+	}
+	if len(discovered) > 0 {
+		rep.Discovered = discovered
 	}
 
 	if err := writeScanArtifacts(rep.Scan, *cbomPath, *sarifPath); err != nil {
