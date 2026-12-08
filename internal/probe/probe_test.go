@@ -7,6 +7,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -182,11 +183,142 @@ func TestLiveEstateProbeTLSAndSSHIntoUnifiedRollup(t *testing.T) {
 	}
 }
 
+func TestLiveProbeInspectsFullCertChainWeakIntermediate(t *testing.T) {
+	ctx := t.Context()
+	chainCert := generateP384LeafWithRSA2048Intermediate(t)
+
+	ln := startLoopbackTLSWithMinVersion(t, ctx, chainCert, tls.VersionTLS13, []tls.CurveID{tls.X25519MLKEM768})
+	pol, err := policy.Default(string(policy.ProfileNSAHybrid2026))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := probe.Run(ctx, []probe.Target{{Kind: probe.TargetTLS, Addr: ln.Addr().String()}}, probe.Options{
+		Name:               "chain-test",
+		InsecureSkipVerify: true,
+		Timeout:            3 * time.Second,
+		Concurrency:        1,
+	}, pol)
+	if err != nil {
+		t.Fatalf("probe.Run: %v", err)
+	}
+
+	if rep.Scan.CertsInspected != 2 {
+		t.Fatalf("expected 2 certs inspected (leaf + intermediate), got %d", rep.Scan.CertsInspected)
+	}
+
+	fileRef := "tls://" + ln.Addr().String()
+	wantBomRefs := map[string]bool{
+		"cert:" + fileRef + ":0": false,
+		"cert:" + fileRef + ":1": false,
+	}
+	for _, a := range rep.Scan.Assets {
+		if _, ok := wantBomRefs[a.BomRef]; ok && a.AssetType == "certificate" {
+			wantBomRefs[a.BomRef] = true
+		}
+	}
+	for ref, seen := range wantBomRefs {
+		if !seen {
+			t.Fatalf("missing expected certificate asset %s in %+v", ref, rep.Scan.Assets)
+		}
+	}
+
+	var certFindings []model.Finding
+	for _, f := range rep.Scan.ActiveFindings {
+		if f.RuleID == policy.RuleCertWeak {
+			certFindings = append(certFindings, f)
+		}
+	}
+	if len(certFindings) != 1 {
+		t.Fatalf("expected exactly 1 LATIS-CERT-001 finding for weak RSA-2048 intermediate, got %d: %+v", len(certFindings), certFindings)
+	}
+	if !strings.Contains(certFindings[0].Message, "intermediate #1") || !strings.Contains(certFindings[0].Message, "weak-intermediate.local") {
+		t.Fatalf("expected finding message to identify intermediate #1 and subject, got: %s", certFindings[0].Message)
+	}
+	if certFindings[0].Severity != model.SeverityError {
+		t.Fatalf("expected SeverityError for weak intermediate cert, got %s", certFindings[0].Severity)
+	}
+}
+
+func TestLiveProbeTLS12DowngradeSeverityByPolicy(t *testing.T) {
+	ctx := t.Context()
+	p384Cert := generateTestCert(t, elliptic.P384(), "downgrade-edge.local")
+
+	downgradeLn := startLoopbackTLSWithMinVersion(t, ctx, p384Cert, tls.VersionTLS12, []tls.CurveID{tls.X25519MLKEM768, tls.X25519}) // latis-exempt: intentional TLS 1.2 downgrade test fixture
+	strictLn := startLoopbackTLSWithMinVersion(t, ctx, p384Cert, tls.VersionTLS13, []tls.CurveID{tls.X25519MLKEM768, tls.X25519})
+
+	hybridPol, err := policy.Default(string(policy.ProfileNSAHybrid2026))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cnsaPol, err := policy.Default(string(policy.ProfileCNSA20))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hybridRep, err := probe.Run(ctx, []probe.Target{
+		{Kind: probe.TargetTLS, Addr: downgradeLn.Addr().String()},
+		{Kind: probe.TargetTLS, Addr: strictLn.Addr().String()},
+	}, probe.Options{InsecureSkipVerify: true, Timeout: 3 * time.Second, Concurrency: 2}, hybridPol)
+	if err != nil {
+		t.Fatalf("probe.Run (hybrid): %v", err)
+	}
+
+	downgradeFile := "tls://" + downgradeLn.Addr().String()
+	strictFile := "tls://" + strictLn.Addr().String()
+	wantFP := policy.Fingerprint(policy.RuleTLSVersion, downgradeFile, "live-tls12-downgrade")
+
+	foundHybridDowngrade := false
+	for _, f := range hybridRep.Scan.ActiveFindings {
+		if f.File == strictFile && f.RuleID == policy.RuleTLSVersion {
+			t.Fatalf("unexpected TLS version finding on TLS 1.3-only endpoint: %+v", f)
+		}
+		if f.File == downgradeFile && f.RuleID == policy.RuleTLSVersion && f.Fingerprint == wantFP {
+			foundHybridDowngrade = true
+			if f.Severity != model.SeverityWarning {
+				t.Fatalf("expected SeverityWarning under nsa-hybrid-2026, got %s", f.Severity)
+			}
+		}
+	}
+	if !foundHybridDowngrade {
+		t.Fatalf("expected live-tls12-downgrade finding under nsa-hybrid-2026, got %+v", hybridRep.Scan.ActiveFindings)
+	}
+
+	cnsaRep, err := probe.Run(ctx, []probe.Target{
+		{Kind: probe.TargetTLS, Addr: downgradeLn.Addr().String()},
+		{Kind: probe.TargetTLS, Addr: strictLn.Addr().String()},
+	}, probe.Options{InsecureSkipVerify: true, Timeout: 3 * time.Second, Concurrency: 2}, cnsaPol)
+	if err != nil {
+		t.Fatalf("probe.Run (cnsa-2.0): %v", err)
+	}
+
+	foundCNSADowngrade := false
+	for _, f := range cnsaRep.Scan.ActiveFindings {
+		if f.File == strictFile && f.RuleID == policy.RuleTLSVersion {
+			t.Fatalf("unexpected TLS version finding on TLS 1.3-only endpoint under cnsa-2.0: %+v", f)
+		}
+		if f.File == downgradeFile && f.RuleID == policy.RuleTLSVersion && f.Fingerprint == wantFP {
+			foundCNSADowngrade = true
+			if f.Severity != model.SeverityError {
+				t.Fatalf("expected SeverityError under cnsa-2.0, got %s", f.Severity)
+			}
+		}
+	}
+	if !foundCNSADowngrade {
+		t.Fatalf("expected live-tls12-downgrade finding under cnsa-2.0, got %+v", cnsaRep.Scan.ActiveFindings)
+	}
+}
+
 func startLoopbackTLS(t *testing.T, ctx context.Context, cert tls.Certificate, curves []tls.CurveID) net.Listener {
+	t.Helper()
+	return startLoopbackTLSWithMinVersion(t, ctx, cert, tls.VersionTLS13, curves)
+}
+
+func startLoopbackTLSWithMinVersion(t *testing.T, ctx context.Context, cert tls.Certificate, minVer uint16, curves []tls.CurveID) net.Listener {
 	t.Helper()
 	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
 		Certificates:     []tls.Certificate{cert},
-		MinVersion:       tls.VersionTLS13,
+		MinVersion:       minVer,
 		CurvePreferences: curves,
 	})
 	if err != nil {
@@ -206,6 +338,49 @@ func startLoopbackTLS(t *testing.T, ctx context.Context, cert tls.Certificate, c
 		}
 	}()
 	return ln
+}
+
+func generateP384LeafWithRSA2048Intermediate(t *testing.T) tls.Certificate {
+	t.Helper()
+	caKey, err := rsa.GenerateKey(rand.Reader, 2048) // latis-exempt: intentional weak RSA-2048 intermediate test fixture
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey: %v", err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(10),
+		Subject:               pkix.Name{CommonName: "weak-intermediate.local"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create intermediate: %v", err)
+	}
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
+	}
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(11),
+		Subject:      pkix.Name{CommonName: "p384-leaf.local"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caTmpl, &leafKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create leaf: %v", err)
+	}
+	return tls.Certificate{
+		Certificate: [][]byte{leafDER, caDER},
+		PrivateKey:  leafKey,
+	}
 }
 
 func startLoopbackSSH(t *testing.T, ctx context.Context, banner string, kex []string, hostKeys []string) net.Listener {

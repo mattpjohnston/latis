@@ -13,6 +13,7 @@ import (
 )
 
 func scanCloudFormationYAMLDocs(relPath string, docs []*yaml.Node, origLines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+	exempts := newFileExemptionCache(origLines)
 	for _, doc := range docs {
 		root := unwrapYAMLDocument(doc)
 		if root == nil || root.Kind != yaml.MappingNode {
@@ -24,6 +25,11 @@ func scanCloudFormationYAMLDocs(relPath string, docs []*yaml.Node, origLines []s
 		}
 
 		for i := 0; i+1 < len(resNode.Content); i += 2 {
+			resKeyNode := resolveYAMLAlias(resNode.Content[i])
+			resName := ""
+			if resKeyNode != nil {
+				resName = strings.TrimSpace(resKeyNode.Value)
+			}
 			resBody := resolveYAMLAlias(resNode.Content[i+1])
 			if resBody == nil || resBody.Kind != yaml.MappingNode {
 				continue
@@ -69,8 +75,125 @@ func scanCloudFormationYAMLDocs(relPath string, docs []*yaml.Node, origLines []s
 					origLine = origLines[lineNo-1]
 				}
 				emitCFNKMSSpec(relPath, lineNo, specVal, origLine, condState, pol, fp, assets, isTest)
+
+			case strings.EqualFold(typeVal, "AWS::CloudFront::Distribution"):
+				scanCFNYAMLCloudFront(relPath, resName, typeNode.Line, propsNode, condState, exempts, fp, assets, isTest)
+
+			case strings.EqualFold(typeVal, "AWS::ApiGateway::DomainName"):
+				scanCFNYAMLAPIGatewayV1(relPath, resName, typeNode.Line, propsNode, condState, exempts, fp, assets, isTest)
+
+			case strings.EqualFold(typeVal, "AWS::ApiGatewayV2::DomainName"):
+				scanCFNYAMLAPIGatewayV2(relPath, resName, typeNode.Line, propsNode, condState, exempts, fp, assets, isTest)
+
+			case strings.EqualFold(typeVal, "AWS::Transfer::Server"):
+				scanCFNYAMLTransferServer(relPath, resName, typeNode.Line, propsNode, condState, exempts, fp, assets, isTest)
 			}
 		}
+	}
+}
+
+func isYAMLNullScalar(node *yaml.Node) bool {
+	node = resolveYAMLAlias(node)
+	return node != nil && node.Kind == yaml.ScalarNode && node.Tag == "!!null"
+}
+
+func scanCFNYAMLCloudFront(relPath, resName string, typeLine int, propsNode *yaml.Node, condState cfnCondVal, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+	if propsNode == nil || propsNode.Kind != yaml.MappingNode {
+		emitCFNCloudFrontMinProtocol(relPath, resName, typeLine, "", true, condState, exempts, fp, assets, isTest)
+		return
+	}
+	vcParent := propsNode
+	if distCfg := yamlMappingValue(propsNode, "DistributionConfig"); distCfg != nil && distCfg.Kind == yaml.MappingNode {
+		vcParent = distCfg
+	}
+	vcNode := yamlMappingValue(vcParent, "ViewerCertificate")
+	if vcNode == nil || vcNode.Kind != yaml.MappingNode {
+		emitCFNCloudFrontMinProtocol(relPath, resName, typeLine, "", true, condState, exempts, fp, assets, isTest)
+		return
+	}
+	minNode := yamlMappingValue(vcNode, "MinimumProtocolVersion")
+	if minNode == nil {
+		lineNo := vcNode.Line
+		if lineNo <= 0 {
+			lineNo = typeLine
+		}
+		emitCFNCloudFrontMinProtocol(relPath, resName, lineNo, "", true, condState, exempts, fp, assets, isTest)
+		return
+	}
+	if val, ok := yamlPlainStringScalar(minNode); ok {
+		trimmed := strings.TrimSpace(val)
+		emitCFNCloudFrontMinProtocol(relPath, resName, minNode.Line, trimmed, trimmed == "", condState, exempts, fp, assets, isTest)
+	} else if isYAMLNullScalar(minNode) {
+		emitCFNCloudFrontMinProtocol(relPath, resName, minNode.Line, "", true, condState, exempts, fp, assets, isTest)
+	}
+}
+
+func scanCFNYAMLAPIGatewayV1(relPath, resName string, typeLine int, propsNode *yaml.Node, condState cfnCondVal, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+	if propsNode == nil || propsNode.Kind != yaml.MappingNode {
+		emitCFNAPIGatewaySecurityPolicy(relPath, resName, "v1", typeLine, "", true, condState, exempts, fp, assets, isTest)
+		return
+	}
+	spNode := yamlMappingValue(propsNode, "SecurityPolicy")
+	if spNode == nil {
+		emitCFNAPIGatewaySecurityPolicy(relPath, resName, "v1", typeLine, "", true, condState, exempts, fp, assets, isTest)
+		return
+	}
+	if val, ok := yamlPlainStringScalar(spNode); ok {
+		trimmed := strings.TrimSpace(val)
+		emitCFNAPIGatewaySecurityPolicy(relPath, resName, "v1", spNode.Line, trimmed, trimmed == "", condState, exempts, fp, assets, isTest)
+	} else if isYAMLNullScalar(spNode) {
+		emitCFNAPIGatewaySecurityPolicy(relPath, resName, "v1", spNode.Line, "", true, condState, exempts, fp, assets, isTest)
+	}
+}
+
+func scanCFNYAMLAPIGatewayV2(relPath, resName string, typeLine int, propsNode *yaml.Node, condState cfnCondVal, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+	if propsNode == nil || propsNode.Kind != yaml.MappingNode {
+		emitCFNAPIGatewaySecurityPolicy(relPath, resName, "v2", typeLine, "", true, condState, exempts, fp, assets, isTest)
+		return
+	}
+	cfgsNode := yamlMappingValue(propsNode, "DomainNameConfigurations")
+	if cfgsNode == nil || cfgsNode.Kind != yaml.SequenceNode || len(cfgsNode.Content) == 0 {
+		emitCFNAPIGatewaySecurityPolicy(relPath, resName, "v2", typeLine, "", true, condState, exempts, fp, assets, isTest)
+		return
+	}
+	for _, elem := range cfgsNode.Content {
+		cfg := resolveYAMLAlias(elem)
+		if cfg == nil || cfg.Kind != yaml.MappingNode {
+			continue
+		}
+		spNode := yamlMappingValue(cfg, "SecurityPolicy")
+		if spNode == nil {
+			lineNo := cfg.Line
+			if lineNo <= 0 {
+				lineNo = typeLine
+			}
+			emitCFNAPIGatewaySecurityPolicy(relPath, resName, "v2", lineNo, "", true, condState, exempts, fp, assets, isTest)
+			continue
+		}
+		if val, ok := yamlPlainStringScalar(spNode); ok {
+			trimmed := strings.TrimSpace(val)
+			emitCFNAPIGatewaySecurityPolicy(relPath, resName, "v2", spNode.Line, trimmed, trimmed == "", condState, exempts, fp, assets, isTest)
+		} else if isYAMLNullScalar(spNode) {
+			emitCFNAPIGatewaySecurityPolicy(relPath, resName, "v2", spNode.Line, "", true, condState, exempts, fp, assets, isTest)
+		}
+	}
+}
+
+func scanCFNYAMLTransferServer(relPath, resName string, typeLine int, propsNode *yaml.Node, condState cfnCondVal, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+	if propsNode == nil || propsNode.Kind != yaml.MappingNode {
+		emitCFNTransferSecurityPolicy(relPath, resName, typeLine, "", true, condState, exempts, fp, assets, isTest)
+		return
+	}
+	spNode := yamlMappingValue(propsNode, "SecurityPolicyName")
+	if spNode == nil {
+		emitCFNTransferSecurityPolicy(relPath, resName, typeLine, "", true, condState, exempts, fp, assets, isTest)
+		return
+	}
+	if val, ok := yamlPlainStringScalar(spNode); ok {
+		trimmed := strings.TrimSpace(val)
+		emitCFNTransferSecurityPolicy(relPath, resName, spNode.Line, trimmed, trimmed == "", condState, exempts, fp, assets, isTest)
+	} else if isYAMLNullScalar(spNode) {
+		emitCFNTransferSecurityPolicy(relPath, resName, spNode.Line, "", true, condState, exempts, fp, assets, isTest)
 	}
 }
 
@@ -82,6 +205,7 @@ func scanCloudFormationJSON(relPath string, data []byte, origLines []string, pol
 	if err := json.Unmarshal(data, &doc); err != nil || len(doc.Resources) == 0 {
 		return
 	}
+	exempts := newFileExemptionCache(origLines)
 
 	names := make([]string, 0, len(doc.Resources))
 	for name := range doc.Resources {
@@ -116,7 +240,110 @@ func scanCloudFormationJSON(relPath string, data []byte, origLines []string, pol
 				}
 				emitCFNKMSSpec(relPath, lineNo, spec, origLine, condState, pol, fp, assets, isTest)
 			}
+		case strings.EqualFold(resType, "AWS::CloudFront::Distribution"):
+			scanCFNJSONCloudFront(relPath, name, origLines, props, condState, exempts, fp, assets, isTest)
+		case strings.EqualFold(resType, "AWS::ApiGateway::DomainName"):
+			scanCFNJSONAPIGatewayV1(relPath, name, origLines, props, condState, exempts, fp, assets, isTest)
+		case strings.EqualFold(resType, "AWS::ApiGatewayV2::DomainName"):
+			scanCFNJSONAPIGatewayV2(relPath, name, origLines, props, condState, exempts, fp, assets, isTest)
+		case strings.EqualFold(resType, "AWS::Transfer::Server"):
+			scanCFNJSONTransferServer(relPath, name, origLines, props, condState, exempts, fp, assets, isTest)
 		}
+	}
+}
+
+func jsonMapLookup(m map[string]any, key string) (any, bool) {
+	if m == nil {
+		return nil, false
+	}
+	if v, ok := m[key]; ok {
+		return v, true
+	}
+	for k, v := range m {
+		if strings.EqualFold(k, key) {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
+func scanCFNJSONCloudFront(relPath, resName string, origLines []string, props map[string]any, condState cfnCondVal, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+	lineNo := findJSONKeyLine(origLines, resName, "MinimumProtocolVersion", "ViewerCertificate", "Type")
+	vcParent := props
+	if rawDist, ok := jsonMapLookup(props, "DistributionConfig"); ok {
+		if distMap, okMap := rawDist.(map[string]any); okMap {
+			vcParent = distMap
+		}
+	}
+	rawVC, hasVC := jsonMapLookup(vcParent, "ViewerCertificate")
+	if !hasVC {
+		emitCFNCloudFrontMinProtocol(relPath, resName, lineNo, "", true, condState, exempts, fp, assets, isTest)
+		return
+	}
+	vcMap, okVC := rawVC.(map[string]any)
+	if !okVC {
+		emitCFNCloudFrontMinProtocol(relPath, resName, lineNo, "", true, condState, exempts, fp, assets, isTest)
+		return
+	}
+	rawMin, hasMin := jsonMapLookup(vcMap, "MinimumProtocolVersion")
+	if !hasMin || rawMin == nil {
+		emitCFNCloudFrontMinProtocol(relPath, resName, lineNo, "", true, condState, exempts, fp, assets, isTest)
+		return
+	}
+	if val, ok := rawMin.(string); ok {
+		trimmed := strings.TrimSpace(val)
+		emitCFNCloudFrontMinProtocol(relPath, resName, lineNo, trimmed, trimmed == "", condState, exempts, fp, assets, isTest)
+	}
+}
+
+func scanCFNJSONAPIGatewayV1(relPath, resName string, origLines []string, props map[string]any, condState cfnCondVal, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+	lineNo := findJSONKeyLine(origLines, resName, "SecurityPolicy", "Type")
+	rawSP, hasSP := jsonMapLookup(props, "SecurityPolicy")
+	if !hasSP || rawSP == nil {
+		emitCFNAPIGatewaySecurityPolicy(relPath, resName, "v1", lineNo, "", true, condState, exempts, fp, assets, isTest)
+		return
+	}
+	if val, ok := rawSP.(string); ok {
+		trimmed := strings.TrimSpace(val)
+		emitCFNAPIGatewaySecurityPolicy(relPath, resName, "v1", lineNo, trimmed, trimmed == "", condState, exempts, fp, assets, isTest)
+	}
+}
+
+func scanCFNJSONAPIGatewayV2(relPath, resName string, origLines []string, props map[string]any, condState cfnCondVal, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+	lineNo := findJSONKeyLine(origLines, resName, "SecurityPolicy", "DomainNameConfigurations", "Type")
+	rawCfgs, hasCfgs := jsonMapLookup(props, "DomainNameConfigurations")
+	cfgs, okSlice := rawCfgs.([]any)
+	if !hasCfgs || !okSlice || len(cfgs) == 0 {
+		emitCFNAPIGatewaySecurityPolicy(relPath, resName, "v2", lineNo, "", true, condState, exempts, fp, assets, isTest)
+		return
+	}
+	for _, elem := range cfgs {
+		cfgMap, okMap := elem.(map[string]any)
+		if !okMap {
+			continue
+		}
+		rawSP, hasSP := jsonMapLookup(cfgMap, "SecurityPolicy")
+		if !hasSP || rawSP == nil {
+			emitCFNAPIGatewaySecurityPolicy(relPath, resName, "v2", lineNo, "", true, condState, exempts, fp, assets, isTest)
+			continue
+		}
+		if val, ok := rawSP.(string); ok {
+			trimmed := strings.TrimSpace(val)
+			emitCFNAPIGatewaySecurityPolicy(relPath, resName, "v2", lineNo, trimmed, trimmed == "", condState, exempts, fp, assets, isTest)
+		}
+	}
+}
+
+func scanCFNJSONTransferServer(relPath, resName string, origLines []string, props map[string]any, condState cfnCondVal, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+	lineNo := findJSONKeyLine(origLines, resName, "SecurityPolicyName", "Type")
+	rawSP, hasSP := jsonMapLookup(props, "SecurityPolicyName")
+	if !hasSP || rawSP == nil {
+		emitCFNTransferSecurityPolicy(relPath, resName, lineNo, "", true, condState, exempts, fp, assets, isTest)
+		return
+	}
+	if val, ok := rawSP.(string); ok {
+		trimmed := strings.TrimSpace(val)
+		emitCFNTransferSecurityPolicy(relPath, resName, lineNo, trimmed, trimmed == "", condState, exempts, fp, assets, isTest)
 	}
 }
 
@@ -143,6 +370,7 @@ func findJSONKeyLine(lines []string, resName string, keys ...string) int {
 func emitCFNListenerPolicy(relPath string, lineNo int, polName string, condState cfnCondVal, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
 	if condState == cfnCondTrue {
 		fp.IaC.HasUnconditionalCFNALB = true
+		fp.IaC.HasUnconditionalCFNTLS = true
 	}
 	if strings.Contains(polName, "-PQ-") {
 		if condState == cfnCondFalse || condState == cfnCondInvalid {
@@ -150,6 +378,7 @@ func emitCFNListenerPolicy(relPath string, lineNo int, polName string, condState
 		}
 		if condState == cfnCondTrue {
 			fp.IaC.HasCompliantUnconditionalCFNALB = true
+			fp.IaC.HasCompliantUnconditionalCFNTLS = true
 		}
 		fp.TLS.HasHybridKEX = true
 		*assets = append(*assets, model.Asset{
@@ -177,6 +406,7 @@ func emitCFNListenerPolicy(relPath string, lineNo int, polName string, condState
 func emitCFNListenerDefault(relPath string, lineNo int, condState cfnCondVal, fp *model.FilePosture, isTest bool) {
 	if condState == cfnCondTrue {
 		fp.IaC.HasUnconditionalCFNALB = true
+		fp.IaC.HasUnconditionalCFNTLS = true
 	}
 	fp.TLS.HasClassicalOnlyKEX = true
 	fp.Findings = append(fp.Findings, model.Finding{

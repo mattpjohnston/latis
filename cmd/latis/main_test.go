@@ -380,7 +380,11 @@ func TestCLIProbeExitCodes(t *testing.T) {
 	})
 
 	t.Run("missing_targets_exit_2", func(t *testing.T) {
-		assertExitCode(t, runLatis(t, workDir, "probe"), 2)
+		res := runLatis(t, workDir, "probe")
+		assertExitCode(t, res, 2)
+		if !strings.Contains(res.stderr, "--discover") {
+			t.Fatalf("expected missing targets error to mention --discover, got:\n%s", res.stderr)
+		}
 	})
 
 	t.Run("invalid_scheme_exit_2", func(t *testing.T) {
@@ -805,4 +809,97 @@ func TestCLIDiffGateFailsSSHCRSeparator(t *testing.T) {
 	if diffOut.GateStatus != "FAIL" || len(diffOut.Regressions) != 2 {
 		t.Fatalf("expected gate_status=FAIL with 2 regressions, got %+v", diffOut)
 	}
+}
+
+func TestCLIProbeDiscover(t *testing.T) {
+	workDir := t.TempDir()
+	discDir := filepath.Join(workDir, "infra-repo")
+	writeTestFile(t, discDir, "nginx/edge.conf", "server {\n  listen 443 ssl;\n  server_name edge.example.com _ *.wild.example.com;\n}\n")
+	writeTestFile(t, discDir, "infra/dns.tf", "resource \"aws_route53_record\" \"api\" {\n  name = \"api.example.com.\"\n  type = \"A\"\n}\n")
+	writeTestFile(t, discDir, ".ssh/config", "Host bastion\n  HostName bastion.example.com\n  Port 2222\n")
+
+	t.Run("discover_only_json_exit_0", func(t *testing.T) {
+		res := runLatis(t, workDir, "probe", "--discover", discDir, "--discover-only")
+		assertExitCode(t, res, 0)
+
+		var out struct {
+			Count      int `json:"count"`
+			Discovered []struct {
+				Target struct {
+					Kind string `json:"kind"`
+					Addr string `json:"addr"`
+				} `json:"target"`
+				SourceFile string `json:"source_file"`
+				SourceKind string `json:"source_kind"`
+			} `json:"discovered"`
+		}
+		if err := json.Unmarshal([]byte(res.stdout), &out); err != nil {
+			t.Fatalf("parse --discover-only JSON: %v\n%s", err, res.stdout)
+		}
+		if out.Count != 3 || len(out.Discovered) != 3 {
+			t.Fatalf("expected 3 discovered targets, got %+v", out)
+		}
+		got := []string{
+			out.Discovered[0].Target.Kind + "://" + out.Discovered[0].Target.Addr,
+			out.Discovered[1].Target.Kind + "://" + out.Discovered[1].Target.Addr,
+			out.Discovered[2].Target.Kind + "://" + out.Discovered[2].Target.Addr,
+		}
+		want := []string{
+			"ssh://bastion.example.com:2222",
+			"tls://api.example.com:443",
+			"tls://edge.example.com:443",
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("discovered[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
+			}
+		}
+	})
+
+	t.Run("discover_only_plain_text_exit_0", func(t *testing.T) {
+		res := runLatis(t, workDir, "probe", "--discover", discDir, "--discover-only", "--json=false")
+		assertExitCode(t, res, 0)
+		for _, want := range []string{"ssh://bastion.example.com:2222", "tls://api.example.com:443", "tls://edge.example.com:443"} {
+			if !strings.Contains(res.stdout, want) {
+				t.Fatalf("expected plain text discover output to contain %q, got:\n%s", want, res.stdout)
+			}
+		}
+	})
+
+	t.Run("discover_combined_with_live_loopback_tls_probes_cleanly", func(t *testing.T) {
+		emptyDiscDir := filepath.Join(workDir, "local-only-repo")
+		writeTestFile(t, emptyDiscDir, "nginx/local.conf", "server {\n  listen 443 ssl;\n  server_name localhost;\n}\n")
+
+		p384Cert := generateLoopbackCert(t, elliptic.P384(), "discover-pqc.local")
+		pqcLn := startLoopbackTLS(t, p384Cert, []tls.CurveID{tls.X25519MLKEM768})
+		addr := "tls://" + pqcLn.Addr().String()
+
+		res := runLatis(t, workDir, "probe", "--discover", emptyDiscDir, "--target", addr+","+addr, "--insecure", "--fail-on-error")
+		assertExitCode(t, res, 0)
+
+		var rep struct {
+			TargetsProbed int `json:"targets_probed"`
+			Reachable     int `json:"reachable"`
+			TLSProbes     []struct {
+				PQCKEXActive          bool `json:"pqc_kex_active"`
+				TLS12DowngradeAllowed bool `json:"tls12_downgrade_allowed"`
+				PeerCertChain         []struct {
+					Position int `json:"position"`
+				} `json:"peer_cert_chain"`
+			} `json:"tls_probes"`
+		}
+		if err := json.Unmarshal([]byte(res.stdout), &rep); err != nil {
+			t.Fatalf("parse probe JSON: %v\n%s", err, res.stdout)
+		}
+		if rep.TargetsProbed != 1 || rep.Reachable != 1 || len(rep.TLSProbes) != 1 {
+			t.Fatalf("expected 1 deduplicated reachable TLS probe, got %+v", rep)
+		}
+		if !rep.TLSProbes[0].PQCKEXActive || rep.TLSProbes[0].TLS12DowngradeAllowed || len(rep.TLSProbes[0].PeerCertChain) != 1 {
+			t.Fatalf("unexpected TLS probe metadata: %+v", rep.TLSProbes[0])
+		}
+	})
+
+	t.Run("discover_missing_dir_exit_1", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "probe", "--discover", filepath.Join(workDir, "missing-dir"), "--discover-only"), 1)
+	})
 }

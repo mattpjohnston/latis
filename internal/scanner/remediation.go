@@ -252,55 +252,233 @@ func verifySSHAuthRemediation(rel string, basePosture, headPosture model.FilePos
 	return ""
 }
 
+type iacKindSpec struct {
+	name           string
+	matchesFinding func(lowerMsg string) bool
+	matchesAsset   func(a model.Asset) bool
+	cfnUncondLost  func(base, head model.IaCState) bool
+	cfnUncondLabel string
+}
+
+var iacRemediationKinds = []iacKindSpec{
+	{
+		name: "AWS CloudFront TLS policy",
+		matchesFinding: func(lower string) bool {
+			return strings.Contains(lower, "cloudfront")
+		},
+		matchesAsset: func(a model.Asset) bool {
+			return a.AssetType == "protocol" && (strings.Contains(a.BomRef, ":cloudfront-") || strings.Contains(a.BomRef, ":cfn-cloudfront-"))
+		},
+		cfnUncondLost: func(base, head model.IaCState) bool {
+			return base.HasUnconditionalCFNCloudFront && !head.HasCompliantUnconditionalCFNCloudFront
+		},
+		cfnUncondLabel: "CloudFormation CloudFront distribution",
+	},
+	{
+		name: "AWS API Gateway v2 TLS policy",
+		matchesFinding: func(lower string) bool {
+			return strings.Contains(lower, "api gateway v2")
+		},
+		matchesAsset: func(a model.Asset) bool {
+			return a.AssetType == "protocol" && (strings.Contains(a.BomRef, ":apigwv2-") || strings.Contains(a.BomRef, ":cfn-apigwv2-"))
+		},
+		cfnUncondLost: func(base, head model.IaCState) bool {
+			return base.HasUnconditionalCFNAPIGWV2 && !head.HasCompliantUnconditionalCFNAPIGWV2
+		},
+		cfnUncondLabel: "CloudFormation API Gateway v2 domain",
+	},
+	{
+		name: "AWS API Gateway TLS policy",
+		matchesFinding: func(lower string) bool {
+			return strings.Contains(lower, "api gateway") && !strings.Contains(lower, "api gateway v2")
+		},
+		matchesAsset: func(a model.Asset) bool {
+			return a.AssetType == "protocol" && (strings.Contains(a.BomRef, ":apigw-") || strings.Contains(a.BomRef, ":cfn-apigw-"))
+		},
+		cfnUncondLost: func(base, head model.IaCState) bool {
+			return base.HasUnconditionalCFNAPIGW && !head.HasCompliantUnconditionalCFNAPIGW
+		},
+		cfnUncondLabel: "CloudFormation API Gateway domain",
+	},
+	{
+		name: "AWS Transfer security policy",
+		matchesFinding: func(lower string) bool {
+			return strings.Contains(lower, "aws transfer") || strings.Contains(lower, "aws::transfer::server")
+		},
+		matchesAsset: func(a model.Asset) bool {
+			return a.AssetType == "protocol" && (strings.Contains(a.BomRef, ":transfer-") || strings.Contains(a.BomRef, ":cfn-transfer-"))
+		},
+		cfnUncondLost: func(base, head model.IaCState) bool {
+			return base.HasUnconditionalCFNTransfer && !head.HasCompliantUnconditionalCFNTransfer
+		},
+		cfnUncondLabel: "CloudFormation Transfer server",
+	},
+	{
+		name: "AWS OpenSearch TLS policy",
+		matchesFinding: func(lower string) bool {
+			return strings.Contains(lower, "opensearch")
+		},
+		matchesAsset: func(a model.Asset) bool {
+			return a.AssetType == "protocol" && strings.Contains(a.BomRef, ":opensearch-")
+		},
+	},
+	{
+		name: "Azure Application Gateway TLS policy",
+		matchesFinding: func(lower string) bool {
+			return strings.Contains(lower, "azure application gateway")
+		},
+		matchesAsset: func(a model.Asset) bool {
+			return a.AssetType == "protocol" && strings.Contains(a.BomRef, ":az-appgw-")
+		},
+	},
+	{
+		name: "Azure Front Door TLS policy",
+		matchesFinding: func(lower string) bool {
+			return strings.Contains(lower, "azure front door")
+		},
+		matchesAsset: func(a model.Asset) bool {
+			return a.AssetType == "protocol" && strings.Contains(a.BomRef, ":az-frontdoor-")
+		},
+	},
+	{
+		name: "GCP Compute SSL policy",
+		matchesFinding: func(lower string) bool {
+			return strings.Contains(lower, "gcp compute ssl policy")
+		},
+		matchesAsset: func(a model.Asset) bool {
+			return a.AssetType == "protocol" && strings.Contains(a.BomRef, ":gcp-ssl-")
+		},
+	},
+	{
+		name: "IaC TLS listener policy",
+		matchesFinding: func(lower string) bool {
+			return strings.Contains(lower, "listener") || strings.Contains(lower, "ssl_policy") || strings.Contains(lower, "sslpolicy")
+		},
+		matchesAsset: func(a model.Asset) bool {
+			return a.AssetType == "protocol" && (strings.Contains(a.BomRef, ":alb-") || strings.Contains(a.BomRef, ":cfn-alb"))
+		},
+		cfnUncondLost: func(base, head model.IaCState) bool {
+			return base.HasUnconditionalCFNALB && !head.HasCompliantUnconditionalCFNALB
+		},
+		cfnUncondLabel: "CloudFormation ELB listener",
+	},
+	{
+		name: "IaC KMS key specification",
+		matchesFinding: func(lower string) bool {
+			return strings.Contains(lower, "kms")
+		},
+		matchesAsset: func(a model.Asset) bool {
+			return a.AssetType == "algorithm" && (strings.Contains(a.BomRef, ":tf-kms-") || strings.Contains(a.BomRef, ":cfn-kms-"))
+		},
+		cfnUncondLost: func(base, head model.IaCState) bool {
+			return base.HasUnconditionalCFNKMS && !head.HasCompliantUnconditionalCFNKMS
+		},
+		cfnUncondLabel: "CloudFormation KMS key",
+	},
+}
+
 func verifyIaCRemediation(rel string, basePosture, headPosture model.FilePosture, headAssets []model.Asset, pol policy.Policy) string {
-	var hadALB, hadKMS bool
+	matched := make([]bool, len(iacRemediationKinds))
+	matchedAny := false
 	for _, f := range basePosture.Findings {
 		if f.RuleID != policy.RuleIaCWeak {
 			continue
 		}
 		lower := strings.ToLower(f.Message)
-		if strings.Contains(lower, "listener") || strings.Contains(lower, "ssl_policy") || strings.Contains(lower, "sslpolicy") {
-			hadALB = true
-		}
-		if strings.Contains(lower, "kms") {
-			hadKMS = true
-		}
-	}
-	if hadALB {
-		if !hasCompliantAssetMatching(headAssets, pol, func(a model.Asset) bool {
-			return a.AssetType == "protocol" && (strings.Contains(a.BomRef, ":alb-") || strings.Contains(a.BomRef, ":cfn-alb"))
-		}) {
-			return fmt.Sprintf("%s lacks a %s-compliant IaC TLS listener policy after remediation", rel, pol.Profile)
-		}
-		if basePosture.IaC.HasUnconditionalCFNALB && !headPosture.IaC.HasCompliantUnconditionalCFNALB {
-			return fmt.Sprintf("%s gates a previously unconditional CloudFormation ELB listener behind a parameter-driven Condition and cannot be proven compliant from the template alone", rel)
+		for i, kind := range iacRemediationKinds {
+			if kind.matchesFinding(lower) {
+				matched[i] = true
+				matchedAny = true
+				break
+			}
 		}
 	}
-	if hadKMS {
-		if !hasCompliantAssetMatching(headAssets, pol, func(a model.Asset) bool {
-			return a.AssetType == "algorithm" && (strings.Contains(a.BomRef, ":tf-kms-") || strings.Contains(a.BomRef, ":cfn-kms-"))
-		}) {
-			return fmt.Sprintf("%s lacks a %s-compliant IaC KMS key specification after remediation", rel, pol.Profile)
+	for i, kind := range iacRemediationKinds {
+		if !matched[i] {
+			continue
 		}
-		if basePosture.IaC.HasUnconditionalCFNKMS && !headPosture.IaC.HasCompliantUnconditionalCFNKMS {
-			return fmt.Sprintf("%s gates a previously unconditional CloudFormation KMS key behind a parameter-driven Condition and cannot be proven compliant from the template alone", rel)
+		if !hasCompliantAssetMatching(headAssets, pol, kind.matchesAsset) {
+			return fmt.Sprintf("%s lacks a %s-compliant %s after remediation", rel, pol.Profile, kind.name)
+		}
+		if kind.cfnUncondLost != nil && kind.cfnUncondLost(basePosture.IaC, headPosture.IaC) {
+			return fmt.Sprintf("%s gates a previously unconditional %s behind a parameter-driven Condition and cannot be proven compliant from the template alone", rel, kind.cfnUncondLabel)
 		}
 	}
-	if !hadALB && !hadKMS && !hasCompliantAsset(headAssets, pol) {
+	if basePosture.IaC.HasUnconditionalCFNTLS && !headPosture.IaC.HasCompliantUnconditionalCFNTLS {
+		return fmt.Sprintf("%s gates a previously unconditional CloudFormation TLS resource behind a parameter-driven Condition and cannot be proven compliant from the template alone", rel)
+	}
+	if !matchedAny && !hasCompliantAsset(headAssets, pol) {
 		return fmt.Sprintf("%s lacks a %s-compliant IaC cryptographic asset after remediation", rel, pol.Profile)
 	}
 	return ""
 }
 
+type cloudAsymKindSpec struct {
+	name           string
+	matchesFinding func(lowerMsg string) bool
+	bomRefMarker   string
+}
+
+var cloudAsymRemediationKinds = []cloudAsymKindSpec{
+	{
+		name: "AWS ACM PCA",
+		matchesFinding: func(lower string) bool {
+			return strings.Contains(lower, "aws acm pca")
+		},
+		bomRefMarker: ":acmpca-",
+	},
+	{
+		name: "AWS ACM certificate",
+		matchesFinding: func(lower string) bool {
+			return strings.Contains(lower, "aws acm certificate")
+		},
+		bomRefMarker: ":acm-",
+	},
+	{
+		name: "Azure Key Vault",
+		matchesFinding: func(lower string) bool {
+			return strings.Contains(lower, "azure key vault")
+		},
+		bomRefMarker: ":az-kv-",
+	},
+	{
+		name: "GCP Cloud KMS",
+		matchesFinding: func(lower string) bool {
+			return strings.Contains(lower, "gcp cloud kms")
+		},
+		bomRefMarker: ":gcp-kms-",
+	},
+	{
+		name: "GCP PrivateCA",
+		matchesFinding: func(lower string) bool {
+			return strings.Contains(lower, "gcp privateca")
+		},
+		bomRefMarker: ":gcp-privateca-",
+	},
+}
+
 func verifyAsymRemediation(rel string, basePosture model.FilePosture, headAssets []model.Asset, pol policy.Policy) string {
-	var hadJWT, hadOtherAsym bool
+	var hadJWT, hadOtherAsym, hadAnyCloudAsym bool
+	matchedCloud := make([]bool, len(cloudAsymRemediationKinds))
 	for _, f := range basePosture.Findings {
 		if f.RuleID != policy.RuleAsymWeak {
 			continue
 		}
-		if strings.Contains(strings.ToLower(f.Message), "jwt") {
+		lower := strings.ToLower(f.Message)
+		if strings.Contains(lower, "jwt") {
 			hadJWT = true
-		} else {
+			continue
+		}
+		matchedKind := false
+		for i, kind := range cloudAsymRemediationKinds {
+			if kind.matchesFinding(lower) {
+				matchedCloud[i] = true
+				hadAnyCloudAsym = true
+				matchedKind = true
+				break
+			}
+		}
+		if !matchedKind {
 			hadOtherAsym = true
 		}
 	}
@@ -308,6 +486,17 @@ func verifyAsymRemediation(rel string, basePosture model.FilePosture, headAssets
 		return a.AssetType == "algorithm" && (strings.Contains(a.BomRef, ":jwt-") || strings.HasPrefix(a.Name, "ML-DSA"))
 	}) {
 		return fmt.Sprintf("%s lacks a %s-compliant JWT signing algorithm after remediation", rel, pol.Profile)
+	}
+	for i, kind := range cloudAsymRemediationKinds {
+		if !matchedCloud[i] {
+			continue
+		}
+		marker := kind.bomRefMarker
+		if !hasCompliantAssetMatching(headAssets, pol, func(a model.Asset) bool {
+			return a.AssetType == "algorithm" && strings.Contains(a.BomRef, marker)
+		}) {
+			return fmt.Sprintf("%s lacks a %s-compliant %s key algorithm after remediation", rel, pol.Profile, kind.name)
+		}
 	}
 	if hadOtherAsym && !hasCompliantAssetMatching(headAssets, pol, func(a model.Asset) bool {
 		if a.AssetType != "algorithm" || strings.Contains(a.BomRef, ":jwt-") {
@@ -317,7 +506,7 @@ func verifyAsymRemediation(rel string, basePosture model.FilePosture, headAssets
 	}) {
 		return fmt.Sprintf("%s lacks positive %s-compliant asymmetric cryptography after remediation", rel, pol.Profile)
 	}
-	if !hadJWT && !hadOtherAsym && !hasCompliantAsymmetricAsset(headAssets, pol) {
+	if !hadJWT && !hadAnyCloudAsym && !hadOtherAsym && !hasCompliantAsymmetricAsset(headAssets, pol) {
 		return fmt.Sprintf("%s lacks positive %s-compliant asymmetric cryptography after remediation", rel, pol.Profile)
 	}
 	return ""

@@ -234,7 +234,7 @@ func TestNginxCrossplaneWeakDetectionSurvivesSyntaxError(t *testing.T) {
 	}
 }
 
-func TestNonNginxProxyFallbackWeakOnly(t *testing.T) {
+func TestNonNginxProxyStructuredAndUnstructuredBoundaries(t *testing.T) {
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -248,8 +248,39 @@ func TestNonNginxProxyFallbackWeakOnly(t *testing.T) {
 
 	var pqcAssets []model.Asset
 	fpPQC, _ := ScanFileBytes("proxy/haproxy.cfg", []byte("global\n  ssl-default-bind-curves X25519MLKEM768\n"), hybrid, &pqcAssets)
-	if fpPQC.TLS.HasHybridKEX || fpPQC.TLS.HasTLS13 {
-		t.Fatalf("non-nginx fallback must never grant positive TLS proof, got %+v", fpPQC.TLS)
+	if !fpPQC.TLS.HasHybridKEX || fpPQC.TLS.HasClassicalOnlyKEX || len(fpPQC.Findings) != 0 {
+		t.Fatalf("expected structured HAProxy config to grant positive hybrid KEX posture, got tls=%+v findings=%+v", fpPQC.TLS, fpPQC.Findings)
+	}
+
+	// Commented or malformed/unstructured non-nginx configs must never grant positive TLS proof.
+	for _, tc := range []struct {
+		name string
+		path string
+		src  string
+	}{
+		{
+			name: "haproxy_comment_spoof",
+			path: "proxy/haproxy.cfg",
+			src:  "global\n  # ssl-default-bind-options ssl-min-ver TLSv1.3\n  # ssl-default-bind-curves X25519MLKEM768\n",
+		},
+		{
+			name: "haproxy_syntax_error_unclosed_quote",
+			path: "proxy/haproxy.cfg",
+			src:  "global\n  ssl-default-bind-options ssl-min-ver TLSv1.3\n  ssl-default-bind-curves X25519MLKEM768\n  description \"unclosed\n",
+		},
+		{
+			name: "unstructured_envoy_text",
+			path: "proxy/envoy.txt",
+			src:  "tls_minimum_protocol_version: TLSv1_3\necdh_curves: X25519MLKEM768\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var spoofAssets []model.Asset
+			fpSpoof, _ := ScanFileBytes(tc.path, []byte(tc.src), hybrid, &spoofAssets)
+			if fpSpoof.TLS.HasHybridKEX || fpSpoof.TLS.HasTLS13 {
+				t.Fatalf("%s must never grant positive TLS proof, got %+v", tc.name, fpSpoof.TLS)
+			}
+		})
 	}
 }
 

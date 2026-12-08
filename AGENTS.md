@@ -15,10 +15,10 @@ Latis is a deterministic post-quantum cryptography scanner, pull request downgra
 - `cmd/latis/main.go`. CLI commands (`scan`, `diff`, `verify`, `probe`, `plan`, `migrate`, `init`, `rollup`, `feedback`, `version`).
 - `internal/model/`. Branded domain types (`RuleID`, `Fingerprint`, `GateStatus`, `FeedbackStatus`, `FilePosture`, `RuntimeNeed`, `RuntimePin`).
 - `internal/policy/`. Profiles (`nsa-hybrid-2026`, `cnsa-2.0`), canonical rule catalog, and `.latis/feedback.json` ledger.
-- `internal/scanner/`. Polyglot scanners, pure-Go `go/ast` TLS scanner, pure-Go X.509 and ML-DSA ASN.1 parser, IaC and Kubernetes rules, and cross-file runtime compatibility checks.
+- `internal/scanner/`. Polyglot scanners, pure-Go `go/ast` TLS scanner, pure-Go X.509 and ML-DSA ASN.1 parser, Nginx, HAProxy, Envoy, and Traefik proxy rules, AWS, Azure, and GCP IaC and Kubernetes rules, and cross-file runtime compatibility checks.
 - `internal/diffgate/`. Git posture-delta pull request downgrade gate (`base..head`).
-- `internal/verify/`. Native Go TLS 1.3 `X25519MLKEM768` wire probe, loopback self-test, and rootless `sshd -T`.
-- `internal/probe/`. Concurrent live TLS and RFC 4253 SSH `SSH_MSG_KEXINIT` estate prober emitting CycloneDX 1.7 CBOM and SARIF 2.1.0.
+- `internal/verify/`. Native Go TLS 1.3 `X25519MLKEM768` wire probe with full certificate chain inspection and TLS 1.2 downgrade checks, loopback self-test, and rootless `sshd -T`.
+- `internal/probe/`. Repository endpoint discovery via `--discover`, concurrent live TLS probing with full certificate chain and TLS 1.2 downgrade checks, and RFC 4253 SSH `SSH_MSG_KEXINIT` probing into CycloneDX 1.7 CBOM and SARIF 2.1.0.
 - `internal/plan/`. Deterministic wave-ordered remediation planner projecting `ScanResult` and live probe reports into stacked PRs and infra rollout steps.
 - `internal/migrate/`. Autonomous closed-loop remediation runner with pluggable CLI adapters (`claude`, `codex`, `opencode`, `agy`, `pi`, `--agent-cmd`), stdlib HTTP BYOK fallback, factual-tier briefs, adversarial verification, and plateau stop.
 - `internal/rollup/`. Multi-repo and live-estate CycloneDX CBOM aggregator emitting JSON, NDJSON, and DuckDB SQL views.

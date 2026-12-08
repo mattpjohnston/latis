@@ -62,6 +62,7 @@ func scanTerraformAWS(relPath string, data []byte, origLines []string, pol polic
 	}
 	root := tree.RootNode()
 	allowPositive := !root.HasError() && !hclTreeHasDuplicateAttrs(root, lang, data)
+	exempts := newFileExemptionCache(origLines)
 
 	blocks := hclTopLevelBlocks(root, lang)
 	for _, blk := range blocks {
@@ -73,7 +74,7 @@ func scanTerraformAWS(relPath string, data []byte, origLines []string, pol polic
 		blockAllowPositive := allowPositive && !hclBodyAttrStaticZero(blkBody, lang, data, "count")
 
 		switch {
-		case blkType == "resource" && len(labels) >= 2 && labels[0] == "aws_lb_listener":
+		case blkType == "resource" && len(labels) >= 2 && (labels[0] == "aws_lb_listener" || labels[0] == "aws_alb_listener"):
 			resName := labels[1]
 			protoAttrs := hclBodyAttrs(blkBody, lang, data, "protocol")
 			isHTTPSTLS := false
@@ -98,36 +99,45 @@ func scanTerraformAWS(relPath string, data []byte, origLines []string, pol polic
 				if strings.Contains(polName, "-PQ-") {
 					if blockAllowPositive {
 						fp.TLS.HasHybridKEX = true
-						*assets = append(*assets, model.Asset{
-							BomRef:           fmt.Sprintf("proto:%s:%d:alb-%s", relPath, startLine, resName),
-							Name:             "AWS ALB " + polName,
-							AssetType:        "protocol",
-							File:             relPath,
-							Line:             startLine,
-							Posture:          model.PosturePQCReady,
-							NISTQuantumLevel: 3,
-							Protocol:         &model.ProtocolDetails{Type: "tls", Version: polName},
-						})
+						if assets != nil {
+							*assets = append(*assets, model.Asset{
+								BomRef:           fmt.Sprintf("proto:%s:%d:alb-%s", relPath, startLine, resName),
+								Name:             "AWS ALB " + polName,
+								AssetType:        "protocol",
+								File:             relPath,
+								Line:             startLine,
+								Posture:          model.PosturePQCReady,
+								NISTQuantumLevel: 3,
+								Protocol:         &model.ProtocolDetails{Type: "tls", Version: polName},
+							})
+						}
 					}
 				} else {
+					exempt, exemptNote := exempts.lookup(pa.lineNo)
+					if !exempt {
+						exempt, exemptNote = exempts.lookup(startLine)
+					}
 					fp.TLS.HasClassicalOnlyKEX = true
 					fp.Findings = append(fp.Findings, model.Finding{
 						Fingerprint: policy.Fingerprint(policy.RuleIaCWeak, relPath, "alb-policy:"+resName+":"+polName),
 						RuleID:      policy.RuleIaCWeak, File: relPath, Line: startLine,
 						Message:     fmt.Sprintf("AWS ALB listener %q uses classical-only ssl_policy %q", resName, polName),
 						Remediation: "Set `ssl_policy = \"ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09\"` (or `ELBSecurityPolicy-TLS13-1-3-PQ-2025-09` for TLS 1.3 only).",
-						Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable, IsTest: isTest,
+						Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
+						Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
 					})
 				}
 			}
 			if !emittedPol {
+				exempt, exemptNote := exempts.lookup(startLine)
 				fp.TLS.HasClassicalOnlyKEX = true
 				fp.Findings = append(fp.Findings, model.Finding{
 					Fingerprint: policy.Fingerprint(policy.RuleIaCWeak, relPath, "alb-default-policy:"+resName),
 					RuleID:      policy.RuleIaCWeak, File: relPath, Line: startLine,
 					Message:     fmt.Sprintf("AWS ALB HTTPS/TLS listener %q omits ssl_policy (silently defaults to legacy ELBSecurityPolicy-2016-08 without TLS 1.3/PQC)", resName),
 					Remediation: "Explicitly set `ssl_policy = \"ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09\"`.",
-					Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable, IsTest: isTest,
+					Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
+					Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
 				})
 			}
 
@@ -138,6 +148,9 @@ func scanTerraformAWS(relPath string, data []byte, origLines []string, pol polic
 					emitTFKMSSpec(relPath, attr.lineNo, spec, origLines, pol, fp, assets, isTest, blockAllowPositive)
 				}
 			}
+
+		case blkType == "resource" && len(labels) >= 2:
+			scanTerraformCloudResource(relPath, labels[0], labels[1], startLine, blkBody, lang, data, exempts, pol, fp, assets, isTest, blockAllowPositive)
 		}
 	}
 }
@@ -202,6 +215,24 @@ func hclBlockHeader(blk *gotreesitter.Node, lang *gotreesitter.Language, src []b
 		}
 	}
 	return blkType, labels, blkBody
+}
+
+func hclSubBlocks(body *gotreesitter.Node, lang *gotreesitter.Language, src []byte, blockType string) []*gotreesitter.Node {
+	if body == nil {
+		return nil
+	}
+	var out []*gotreesitter.Node
+	for i := 0; i < body.ChildCount(); i++ {
+		ch := body.Child(i)
+		if ch.Type(lang) != "block" {
+			continue
+		}
+		bt, _, _ := hclBlockHeader(ch, lang, src)
+		if bt == blockType {
+			out = append(out, ch)
+		}
+	}
+	return out
 }
 
 func hclBodyAttrs(body *gotreesitter.Node, lang *gotreesitter.Language, src []byte, wantName string) []hclAttrMatch {

@@ -254,7 +254,7 @@ func ShouldScanPath(rel string) bool {
 		return false
 	}
 	switch ext {
-	case ".pem", ".crt", ".cer", ".conf", ".go", ".py", ".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx", ".java", ".kt", ".rs", ".tf", ".yaml", ".yml", ".json", ".tpl":
+	case ".pem", ".crt", ".cer", ".conf", ".cfg", ".haproxy", ".toml", ".go", ".py", ".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx", ".java", ".kt", ".rs", ".tf", ".yaml", ".yml", ".json", ".tpl":
 		return true
 	}
 	return false

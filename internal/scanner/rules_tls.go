@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 
@@ -17,13 +16,6 @@ import (
 )
 
 const virtualNginxFilename = "nginx.conf"
-
-var (
-	// Fallback line regexes for non-nginx proxy configs (HAProxy / non-YAML Envoy).
-	// These detect weak findings only and never grant positive TLS proof.
-	reHAProxyCurve = regexp.MustCompile(`(?i)\b(?:ssl-default-bind-curves|curves)\s+([^\s;#]+)`)
-	reEnvoyCurve   = regexp.MustCompile(`(?i)\becdh_curves\s*:\s*(.+)`)
-)
 
 func isPQCTLSGroup(s string) bool {
 	u := strings.ToUpper(s)
@@ -202,7 +194,7 @@ func isValidNginxTLSContext(ctx []string) bool {
 
 func isNginxConfigPath(relPath string) bool {
 	base := strings.ToLower(filepath.Base(relPath))
-	if strings.Contains(base, "haproxy") || strings.Contains(base, "envoy") {
+	if strings.Contains(base, "haproxy") || strings.Contains(base, "envoy") || strings.Contains(base, "traefik") {
 		return false
 	}
 	ext := strings.ToLower(filepath.Ext(relPath))
@@ -213,62 +205,31 @@ func isValidProxyConfig(relPath string, data []byte) bool {
 	if !isProxyConfigPath(relPath) {
 		return true
 	}
-	if isNginxConfigPath(relPath) {
+	switch {
+	case isNginxConfigPath(relPath):
 		return isValidNginxConfig(data)
+	case isHAProxyConfig(relPath, data):
+		_, ok := parseHAProxyConfig(data)
+		return ok
+	case isTraefikTOML(relPath, data):
+		_, ok := parseTraefikTOML(data)
+		return ok
+	default:
+		return true
 	}
-	return true
 }
 
 func scanProxyTLSConfig(relPath string, data []byte, lines []string, fp *model.FilePosture, assets *[]model.Asset) {
 	isTest := isTestPath(relPath)
 	exempts := newFileExemptionCache(lines)
 
-	if isNginxConfigPath(relPath) {
+	switch {
+	case isNginxConfigPath(relPath):
 		scanNginxConfig(relPath, data, exempts, isTest, fp, assets)
-		return
-	}
-
-	// Non-nginx fallback proxy configs (HAProxy / non-YAML Envoy):
-	// detect weak findings only; never grant positive TLS proof from line regexes.
-	for idx, line := range lines {
-		lineNo := idx + 1
-		code := stripHashCommentOutsideQuotes(line)
-		trimmed := strings.TrimSpace(code)
-		if trimmed == "" {
-			continue
-		}
-		for _, rx := range []*regexp.Regexp{reHAProxyCurve, reEnvoyCurve} {
-			if m := rx.FindStringSubmatch(trimmed); m != nil {
-				val := strings.TrimSpace(m[1])
-				if val == "" || isPQCTLSGroup(val) {
-					continue
-				}
-				exempt, exemptNote := exempts.lookup(lineNo)
-				fp.TLS.HasClassicalOnlyKEX = true
-				*assets = append(*assets, model.Asset{
-					BomRef:    fmt.Sprintf("alg:%s:%d:tls-kex", relPath, lineNo),
-					Name:      val,
-					AssetType: "algorithm",
-					Primitive: "key-agree",
-					File:      relPath,
-					Line:      lineNo,
-					Posture:   model.PostureQuantumVulnerable,
-				})
-				fp.Findings = append(fp.Findings, model.Finding{
-					Fingerprint: policy.Fingerprint(policy.RuleTLSKEX, relPath, "curve:"+val),
-					RuleID:      policy.RuleTLSKEX,
-					File:        relPath,
-					Line:        lineNo,
-					Message:     fmt.Sprintf("Proxy TLS curve list restricts KEX to classical-only groups (suppresses PQC defaults): %s", val),
-					Remediation: "Configure `X25519MLKEM768:SecP384r1MLKEM1024` (with OpenSSL >= 3.5 / Envoy >= 1.34 / HAProxy >= 3.2).",
-					Severity:    model.SeverityError,
-					Posture:     model.PostureQuantumVulnerable,
-					Exempted:    exempt,
-					ExemptNote:  exemptNote,
-					IsTest:      isTest,
-				})
-			}
-		}
+	case isHAProxyConfig(relPath, data):
+		scanHAProxyConfig(relPath, data, exempts, isTest, fp, assets)
+	case isTraefikTOML(relPath, data):
+		scanTraefikTOML(relPath, data, exempts, isTest, fp, assets)
 	}
 }
 
@@ -414,10 +375,15 @@ func isProxyConfigPath(relPath string) bool {
 		return false
 	}
 	base := strings.ToLower(filepath.Base(relPath))
+	if base == "cargo.toml" || base == "pyproject.toml" {
+		return false
+	}
 	ext := strings.ToLower(filepath.Ext(relPath))
 	switch ext {
 	case ".yaml", ".yml", ".json", ".tpl", ".tf", ".go", ".py", ".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx", ".java", ".kt", ".rs", ".pem", ".crt", ".cer":
 		return false
 	}
-	return ext == ".conf" || strings.Contains(base, "nginx") || strings.Contains(base, "haproxy") || strings.Contains(base, "envoy")
+	return ext == ".conf" || ext == ".cfg" || ext == ".haproxy" || ext == ".toml" ||
+		strings.Contains(base, "nginx") || strings.Contains(base, "haproxy") ||
+		strings.Contains(base, "envoy") || strings.Contains(base, "traefik")
 }
