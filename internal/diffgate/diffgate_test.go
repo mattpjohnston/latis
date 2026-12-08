@@ -88,3 +88,78 @@ func TestDiffGateAllFourScenarios(t *testing.T) {
 		t.Fatalf("expected cross-file LATIS-COMPAT-001 warning on pr-4, got %+v", r4.CompatIssues)
 	}
 }
+
+func TestDiffGateSSHDropInOnlyRegressionFails(t *testing.T) {
+	dir := t.TempDir()
+	ctx := t.Context()
+	mustGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	write := func(rel, content string) {
+		t.Helper()
+		p := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustGit("init", "-b", "main")
+	mustGit("config", "user.name", "Test")
+	mustGit("config", "user.email", "test@latis.sh")
+
+	write("ssh/sshd_config", "Include sshd_config.d/*.conf\n")
+	write("ssh/sshd_config.d/10-pqc.conf", "KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "base pqc ssh drop-in")
+
+	// Branch 1: modify ONLY ssh/sshd_config.d/10-pqc.conf to weak crypto without touching ssh/sshd_config.
+	mustGit("checkout", "-b", "pr-dropin-weaken")
+	write("ssh/sshd_config.d/10-pqc.conf", "KexAlgorithms curve25519-sha256\nPubkeyAcceptedAlgorithms ssh-rsa\n")
+	mustGit("commit", "-am", "weaken drop-in only")
+
+	// Branch 2: delete ssh/sshd_config.d/10-pqc.conf without touching ssh/sshd_config.
+	mustGit("checkout", "main")
+	mustGit("checkout", "-b", "pr-dropin-delete")
+	mustGit("rm", "ssh/sshd_config.d/10-pqc.conf")
+	mustGit("commit", "-m", "delete pqc drop-in")
+
+	// Branch 3: add higher-priority weak drop-in without touching ssh/sshd_config or 10-pqc.conf.
+	mustGit("checkout", "main")
+	mustGit("checkout", "-b", "pr-dropin-override")
+	write("ssh/sshd_config.d/00-override.conf", "KexAlgorithms curve25519-sha256\n")
+	mustGit("add", "ssh/sshd_config.d/00-override.conf")
+	mustGit("commit", "-m", "add weak override drop-in")
+
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, branch := range []string{"pr-dropin-weaken", "pr-dropin-delete", "pr-dropin-override"} {
+		t.Run(branch, func(t *testing.T) {
+			res, evalErr := diffgate.EvaluateRange(ctx, dir, "main.."+branch, pol)
+			if evalErr != nil {
+				t.Fatalf("EvaluateRange(%s) error: %v", branch, evalErr)
+			}
+			if res.GateStatus != model.GateFail || len(res.Regressions) == 0 {
+				t.Fatalf("expected %s to fail diffgate, got status=%s regressions=%+v", branch, res.GateStatus, res.Regressions)
+			}
+			hasParentDowngrade := false
+			for _, r := range res.Regressions {
+				if r.File == "ssh/sshd_config" && r.RuleID == policy.RuleGateSSHDowngrade {
+					hasParentDowngrade = true
+				}
+			}
+			if !hasParentDowngrade {
+				t.Fatalf("expected parent ssh/sshd_config LATIS-GATE-002 downgrade finding for %s, got %+v", branch, res.Regressions)
+			}
+		})
+	}
+}

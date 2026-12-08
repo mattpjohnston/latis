@@ -68,16 +68,20 @@ func TestVer7P2PythonPEP263LegitEncodingsVerify(t *testing.T) {
 			head: append([]byte("# coding: iso-8859-15\n# prix: 10\xa4\n"), []byte(mldsaBody)...),
 		},
 		{
-			name: "utf16_le_with_bom",
-			head: encodeUTF16WithBOM("# café key\n"+mldsaBody, binary.LittleEndian),
+			name: "koi8_r_legit_alias",
+			head: append([]byte("# coding: koi8-r\n# \xc1\xc2\n"), []byte(mldsaBody)...),
 		},
 		{
-			name: "utf16_le_with_bom_and_matching_cookie",
-			head: encodeUTF16WithBOM("# -*- coding: utf-16-le -*-\n"+mldsaBody, binary.LittleEndian),
+			name: "koi8_u_legit_alias",
+			head: append([]byte("# coding: koi8-u\n# \xc1\xc2\n"), []byte(mldsaBody)...),
 		},
 		{
-			name: "utf16_be_with_bom",
-			head: encodeUTF16WithBOM("# café key\n"+mldsaBody, binary.BigEndian),
+			name: "us_ascii_legit_alias",
+			head: []byte("# coding: us-ascii\n" + mldsaBody),
+		},
+		{
+			name: "utf8_sig_cookie",
+			head: []byte("# coding: utf-8-sig\n# café\n" + mldsaBody),
 		},
 		{
 			name: "utf8_with_bom",
@@ -103,11 +107,11 @@ func TestVer7P2PythonPEP263LegitEncodingsVerify(t *testing.T) {
 		})
 	}
 
-	// Ensure weak RSA detection also works on legitimately encoded latin-1 and UTF-16 BOM files.
-	t.Run("weak_rsa_detected_in_latin1_and_utf16_bom", func(t *testing.T) {
+	// Ensure weak RSA detection also works on legitimately encoded latin-1 and cp1252 files.
+	t.Run("weak_rsa_detected_in_latin1_and_cp1252", func(t *testing.T) {
 		latin1RSA := append([]byte("# coding: latin-1\n# cl\xe9 faible\n"), pyBase...)
-		utf16RSA := encodeUTF16WithBOM("# weak key\n"+string(pyBase), binary.LittleEndian)
-		for label, src := range map[string][]byte{"latin-1": latin1RSA, "utf-16-le": utf16RSA} {
+		cp1252RSA := append([]byte("# coding: cp1252\n# cost 10\x80\n"), pyBase...)
+		for label, src := range map[string][]byte{"latin-1": latin1RSA, "cp1252": cp1252RSA} {
 			var assets []model.Asset
 			fp, _ := ScanFileBytes("app/crypto.py", src, hybrid, &assets)
 			if len(fp.Findings) != 1 || fp.Findings[0].RuleID != policy.RuleAsymWeak {
@@ -183,12 +187,48 @@ func TestVer7P2PythonPEP263SpoofsFailClosed(t *testing.T) {
 			head: append([]byte{0xEF, 0xBB, 0xBF}, []byte("# coding: utf8\n"+mldsaBody)...),
 		},
 		{
+			name: "utf16_le_bom_rejected",
+			head: encodeUTF16WithBOM("# café key\n"+mldsaBody, binary.LittleEndian),
+		},
+		{
+			name: "utf16_le_bom_with_matching_cookie_rejected",
+			head: encodeUTF16WithBOM("# -*- coding: utf-16-le -*-\n"+mldsaBody, binary.LittleEndian),
+		},
+		{
+			name: "utf16_be_bom_rejected",
+			head: encodeUTF16WithBOM("# café key\n"+mldsaBody, binary.BigEndian),
+		},
+		{
 			name: "utf16_le_bom_conflicts_with_latin1_cookie",
 			head: encodeUTF16WithBOM("# coding: latin-1\n"+mldsaBody, binary.LittleEndian),
 		},
 		{
 			name: "utf16_le_bom_conflicts_with_utf16_be_cookie",
 			head: encodeUTF16WithBOM("# coding: utf-16-be\n"+mldsaBody, binary.LittleEndian),
+		},
+		{
+			name: "utf32_le_bom_rejected",
+			head: append([]byte{0xFF, 0xFE, 0x00, 0x00}, []byte(mldsaBody)...),
+		},
+		{
+			name: "embedded_nul_byte_rejected",
+			head: append([]byte("# comment\x00\n"), []byte(mldsaBody)...),
+		},
+		{
+			name: "non_cpython_alias_iso_latin_1_rejected",
+			head: []byte("# coding: iso-latin-1\n" + mldsaBody),
+		},
+		{
+			name: "non_cpython_alias_koi8r_rejected",
+			head: []byte("# coding: koi8r\n" + mldsaBody),
+		},
+		{
+			name: "non_cpython_alias_koi8u_rejected",
+			head: []byte("# coding: koi8u\n" + mldsaBody),
+		},
+		{
+			name: "non_cpython_alias_usascii_rejected",
+			head: []byte("# coding: usascii\n" + mldsaBody),
 		},
 		{
 			name: "utf16_without_bom_rejected",

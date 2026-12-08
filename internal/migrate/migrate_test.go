@@ -1,6 +1,7 @@
 package migrate_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -2878,9 +2879,10 @@ func TestMigrateDirtyPrimaryHeadRestoreRefusalReported(t *testing.T) {
 		name: "dirty-primary-switch",
 		fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
 			mustGit(t, repo, "checkout", "-q", "-b", "rogue-dirty")
-			writeRepoFile(t, repo, "untracked.txt", "do not delete me\n")
+			// Leave a tracked working-tree edit so gitRestorePrimaryHead must refuse to switch HEAD.
+			writeRepoFile(t, repo, "nginx/legacy.conf", "# dirty tracked edit in primary\n")
 			writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
-			return migrate.AgentResponse{Output: "switched primary and left dirty file"}, nil
+			return migrate.AgentResponse{Output: "switched primary and left dirty tracked edit"}, nil
 		},
 	}
 
@@ -2898,8 +2900,9 @@ func TestMigrateDirtyPrimaryHeadRestoreRefusalReported(t *testing.T) {
 	if !rep.HasFailures() || rep.Steps[0].Verified {
 		t.Fatalf("expected dirty primary switch to fail, got %+v", rep.Steps[0])
 	}
-	if _, statErr := os.Stat(filepath.Join(repo, "untracked.txt")); statErr != nil {
-		t.Fatalf("untracked user file in primary checkout must not be discarded: %v", statErr)
+	gotPrimary, readErr := os.ReadFile(filepath.Join(repo, "nginx", "legacy.conf"))
+	if readErr != nil || !strings.Contains(string(gotPrimary), "dirty tracked edit in primary") {
+		t.Fatalf("dirty tracked edit in primary checkout must not be discarded: err=%v got=%q", readErr, string(gotPrimary))
 	}
 	if !strings.Contains(rep.Steps[0].Attempts[0].FailureSummary, "restore warning") ||
 		!strings.Contains(rep.Steps[0].Attempts[0].FailureSummary, "uncommitted changes") {
@@ -3750,6 +3753,181 @@ func TestMigrateVer6P13ToP15EndToEndReprosRejected(t *testing.T) {
 		}
 		if !rep.HasFailures() || rep.Summary.Verified != 0 {
 			t.Fatalf("expected Python utf-7 coding cookie spoof to fail, got summary=%+v", rep.Summary)
+		}
+	})
+}
+
+func TestMigrateAgentTimeoutCancelsAndRetriesOrEscalates(t *testing.T) {
+	t.Run("hanging_attempt_1_times_out_and_attempt_2_verifies", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		var progress bytes.Buffer
+		runner := funcRunner{
+			name: "hang-then-fix",
+			fn: func(ctx context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				if req.Attempt == 1 {
+					<-ctx.Done()
+					return migrate.AgentResponse{}, ctx.Err()
+				}
+				writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+				return migrate.AgentResponse{Output: "fixed on attempt 2"}, nil
+			},
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:     repo,
+			Policy:       defaultPolicy(t),
+			BaseBranch:   "main",
+			MaxRetries:   2,
+			AgentTimeout: 80 * time.Millisecond,
+			Progress:     &progress,
+			Runner:       runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if rep.HasFailures() || rep.Summary.Verified != 1 {
+			t.Fatalf("expected attempt 2 to verify after attempt 1 timeout, got summary=%+v step=%+v", rep.Summary, rep.Steps[0])
+		}
+		if len(rep.Steps[0].Attempts) != 2 {
+			t.Fatalf("attempts = %d, want 2", len(rep.Steps[0].Attempts))
+		}
+		if !strings.Contains(rep.Steps[0].Attempts[0].AgentError, "timed out") {
+			t.Fatalf("expected attempt 1 timeout error, got %q", rep.Steps[0].Attempts[0].AgentError)
+		}
+		progOut := progress.String()
+		if !strings.Contains(progOut, "attempt 1/3 (hang-then-fix)") || !strings.Contains(progOut, "-> verified") {
+			t.Fatalf("expected progress output lines, got:\n%s", progOut)
+		}
+	})
+
+	t.Run("repeated_timeouts_escalate_to_plateau_with_markdown_evidence", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		var progress bytes.Buffer
+		runner := funcRunner{
+			name: "always-hang",
+			fn: func(ctx context.Context, _ migrate.AgentRequest) (migrate.AgentResponse, error) {
+				<-ctx.Done()
+				return migrate.AgentResponse{}, ctx.Err()
+			},
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:     repo,
+			Policy:       defaultPolicy(t),
+			BaseBranch:   "main",
+			MaxRetries:   3,
+			AgentTimeout: 60 * time.Millisecond,
+			Progress:     &progress,
+			Runner:       runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Steps[0].Status != migrate.StatusPlateau {
+			t.Fatalf("expected plateau on repeated timeout, got %+v", rep.Steps[0])
+		}
+		if len(rep.Steps[0].Attempts) != 2 {
+			t.Fatalf("expected early plateau at 2 attempts, got %d", len(rep.Steps[0].Attempts))
+		}
+		md := migrate.RenderMarkdown(rep)
+		for _, want := range []string{
+			"## Failure & Plateau Evidence",
+			"### `w2-tls-proxy` (`plateau`)",
+			"fingerprint `",
+			"timed out",
+			"`changes-present`",
+		} {
+			if !strings.Contains(md, want) {
+				t.Fatalf("RenderMarkdown missing %q:\n%s", want, md)
+			}
+		}
+		if !strings.Contains(progress.String(), "-> plateau") {
+			t.Fatalf("expected plateau line in progress output, got:\n%s", progress.String())
+		}
+	})
+}
+
+func TestMigrateRetryResetsWorktreeAfterScopeOrMaskingFailure(t *testing.T) {
+	t.Run("resets_out_of_scope_file_before_retry", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+			"README.md":         "original readme\n",
+		})
+		var sawStrayOnAttempt2 bool
+		runner := funcRunner{
+			name: "scope-then-clean",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				if req.Attempt == 1 {
+					writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+					writeRepoFile(t, req.RepoRoot, "stray-notes.txt", "out of scope file\n")
+					return migrate.AgentResponse{Output: "edited nginx and created stray file"}, nil
+				}
+				if _, err := os.Stat(filepath.Join(req.RepoRoot, "stray-notes.txt")); err == nil {
+					sawStrayOnAttempt2 = true
+				}
+				writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+				return migrate.AgentResponse{Output: "clean retry"}, nil
+			},
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			MaxRetries: 2,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if sawStrayOnAttempt2 {
+			t.Fatal("expected worktree reset to remove stray out-of-scope file before attempt 2")
+		}
+		if rep.HasFailures() || rep.Summary.Verified != 1 {
+			t.Fatalf("expected clean retry to verify after scope reset, got summary=%+v step=%+v", rep.Summary, rep.Steps[0])
+		}
+	})
+
+	t.Run("resets_masking_exemption_before_retry", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		var sawFeedbackOnAttempt2 bool
+		runner := funcRunner{
+			name: "mask-then-clean",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				if req.Attempt == 1 {
+					writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+					writeRepoFile(t, req.RepoRoot, ".latis/feedback.json", `{"version":"1","entries":[]}`)
+					return migrate.AgentResponse{Output: "added feedback waiver"}, nil
+				}
+				if _, err := os.Stat(filepath.Join(req.RepoRoot, ".latis", "feedback.json")); err == nil {
+					sawFeedbackOnAttempt2 = true
+				}
+				writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+				return migrate.AgentResponse{Output: "clean retry"}, nil
+			},
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			MaxRetries: 2,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if sawFeedbackOnAttempt2 {
+			t.Fatal("expected worktree reset to remove .latis/feedback.json before attempt 2")
+		}
+		if rep.HasFailures() || rep.Summary.Verified != 1 {
+			t.Fatalf("expected clean retry to verify after masking reset, got summary=%+v step=%+v", rep.Summary, rep.Steps[0])
 		}
 	})
 }

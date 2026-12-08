@@ -142,13 +142,9 @@ type SSHState struct {
 // IaCState summarizes CloudFormation/IaC condition state for remediation verification.
 type IaCState struct {
 	HasUnconditionalCFNKMS          bool
-	HasConditionalCFNKMS            bool
 	HasCompliantUnconditionalCFNKMS bool
-	HasCompliantConditionalCFNKMS   bool
 	HasUnconditionalCFNALB          bool
-	HasConditionalCFNALB            bool
 	HasCompliantUnconditionalCFNALB bool
-	HasCompliantConditionalCFNALB   bool
 }
 
 // FilePosture captures parsed cryptographic posture for one file to support

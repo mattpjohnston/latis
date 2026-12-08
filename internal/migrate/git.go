@@ -414,8 +414,10 @@ func gitRestorePrimaryHead(ctx context.Context, repoRoot string, want primaryHea
 	if cur.symbolicBranch == want.symbolicBranch && cur.commitSHA == want.commitSHA {
 		return nil
 	}
-	// Fail closed if primary working tree has dirty uncommitted changes so we never discard user work.
-	status, err := gitStatusPorcelain(ctx, repoRoot)
+	// Fail closed if primary working tree has dirty tracked uncommitted changes so we never
+	// discard user work, while allowing untracked files (pre-existing user files or agent drops)
+	// not to deadlock restoring HEAD back to the saved branch/commit.
+	status, err := gitStatusTrackedPorcelain(ctx, repoRoot)
 	if err != nil {
 		return err
 	}
@@ -476,12 +478,16 @@ func gitRestorePrimaryTrackedEdits(ctx context.Context, repoRoot string, want pr
 // checkout during the run (excluding paths present in initialUntracked before the run) into
 // a plumbing commit at refs/latis/preserved/primary-untracked-<short>, then removes only those
 // preserved files from disk via a root-confined os.Root. Pre-existing user untracked files are
-// never modified or deleted. If preservation fails, nothing is deleted.
+// never modified or deleted. Untracked directories (such as nested git repositories) and
+// non-regular entries are reported as warnings without aborting quarantine of other regular
+// files or symlinks. If git preservation fails, nothing is deleted.
 func gitPreserveAndCleanPrimaryUntracked(ctx context.Context, repoRoot string, want primaryHeadState, initialUntracked map[string]bool) string {
 	cur := gitCapturePrimaryHead(ctx, repoRoot)
-	if cur.symbolicBranch != want.symbolicBranch || cur.commitSHA != want.commitSHA || cur.commitSHA == "" {
-		return ""
+	parentSHA := want.commitSHA
+	if parentSHA == "" {
+		parentSHA = cur.commitSHA
 	}
+
 	curUntracked, err := gitListUntrackedFiles(ctx, repoRoot)
 	if err != nil {
 		return fmt.Sprintf("inspect primary untracked files: %v", err)
@@ -504,11 +510,16 @@ func gitPreserveAndCleanPrimaryUntracked(ctx context.Context, repoRoot string, w
 	defer func() { _ = os.RemoveAll(tmpIdxDir) }()
 	tmpIdxPath := filepath.Join(tmpIdxDir, "index")
 
+	var preservedPaths []string
+	var skippedWarnings []string
+
 	for _, rel := range newPaths {
-		nativeRel := filepath.FromSlash(rel)
+		cleanRel := strings.TrimSuffix(rel, "/")
+		nativeRel := filepath.FromSlash(cleanRel)
 		fi, lstatErr := root.Lstat(nativeRel)
 		if lstatErr != nil {
-			return fmt.Sprintf("refused to clean untracked primary files: stat %s: %v", rel, lstatErr)
+			skippedWarnings = append(skippedWarnings, fmt.Sprintf("skipped untracked path %s (stat: %v)", rel, lstatErr))
+			continue
 		}
 		var mode string
 		var blobData []byte
@@ -516,33 +527,44 @@ func gitPreserveAndCleanPrimaryUntracked(ctx context.Context, repoRoot string, w
 		case fi.Mode()&os.ModeSymlink != 0:
 			target, linkErr := root.Readlink(nativeRel)
 			if linkErr != nil {
-				return fmt.Sprintf("refused to clean untracked primary files: readlink %s: %v", rel, linkErr)
+				skippedWarnings = append(skippedWarnings, fmt.Sprintf("skipped untracked symlink %s (readlink: %v)", rel, linkErr))
+				continue
 			}
 			mode = "120000"
 			blobData = []byte(target)
 		case fi.Mode().IsRegular():
 			data, readErr := root.ReadFile(nativeRel)
 			if readErr != nil {
-				return fmt.Sprintf("refused to clean untracked primary files: read %s: %v", rel, readErr)
+				skippedWarnings = append(skippedWarnings, fmt.Sprintf("skipped untracked file %s (read: %v)", rel, readErr))
+				continue
 			}
 			mode = "100644"
 			if fi.Mode()&0o111 != 0 {
 				mode = "100755"
 			}
 			blobData = data
+		case fi.IsDir():
+			skippedWarnings = append(skippedWarnings, fmt.Sprintf("skipped untracked directory %s (manual cleanup required)", rel))
+			continue
 		default:
-			return fmt.Sprintf("refused to clean untracked primary files: unsupported file mode for %s", rel)
+			skippedWarnings = append(skippedWarnings, fmt.Sprintf("skipped non-regular untracked path %s (%s)", rel, fi.Mode().Type()))
+			continue
 		}
 
 		blobSHA, hashErr := gitHashObjectBytes(ctx, repoRoot, blobData)
 		if hashErr != nil {
-			return fmt.Sprintf("refused to clean untracked primary files: hash %s: %v", rel, hashErr)
+			return fmt.Sprintf("refused to clean untracked primary files: hash %s: %v", cleanRel, hashErr)
 		}
-		updCmd := gitCommand(ctx, repoRoot, "update-index", "--add", "--cacheinfo", fmt.Sprintf("%s,%s,%s", mode, blobSHA, rel))
+		updCmd := gitCommand(ctx, repoRoot, "update-index", "--add", "--cacheinfo", mode, blobSHA, cleanRel)
 		updCmd.Env = append(updCmd.Env, "GIT_INDEX_FILE="+tmpIdxPath)
 		if out, updErr := updCmd.CombinedOutput(); updErr != nil {
-			return fmt.Sprintf("refused to clean untracked primary files: index %s: %v (%s)", rel, updErr, strings.TrimSpace(string(out)))
+			return fmt.Sprintf("refused to clean untracked primary files: index %s: %v (%s)", cleanRel, updErr, strings.TrimSpace(string(out)))
 		}
+		preservedPaths = append(preservedPaths, cleanRel)
+	}
+
+	if len(preservedPaths) == 0 {
+		return strings.Join(skippedWarnings, "; ")
 	}
 
 	writeTreeCmd := gitCommand(ctx, repoRoot, "write-tree")
@@ -560,7 +582,11 @@ func gitPreserveAndCleanPrimaryUntracked(ctx context.Context, repoRoot string, w
 	if email, _ := runGit(ctx, repoRoot, "config", "user.email"); email == "" {
 		commitArgs = append(commitArgs, "-c", "user.email=latis@local")
 	}
-	commitArgs = append(commitArgs, "commit-tree", treeSHA, "-p", want.commitSHA, "-m", "latis-preserved-primary-untracked")
+	commitArgs = append(commitArgs, "commit-tree", treeSHA)
+	if parentSHA != "" {
+		commitArgs = append(commitArgs, "-p", parentSHA)
+	}
+	commitArgs = append(commitArgs, "-m", "latis-preserved-primary-untracked")
 	commitSHA, commitErr := runGit(ctx, repoRoot, commitArgs...)
 	if commitErr != nil || commitSHA == "" {
 		return fmt.Sprintf("refused to clean untracked primary files: commit-tree: %v", commitErr)
@@ -575,7 +601,7 @@ func gitPreserveAndCleanPrimaryUntracked(ctx context.Context, repoRoot string, w
 	}
 
 	var removeErrs []string
-	for _, rel := range newPaths {
+	for _, rel := range preservedPaths {
 		if initialUntracked[rel] {
 			continue
 		}
@@ -586,7 +612,8 @@ func gitPreserveAndCleanPrimaryUntracked(ctx context.Context, repoRoot string, w
 		}
 		// Prune empty parent directories strictly inside repoRoot.
 		for dir := filepath.Dir(nativeRel); dir != "." && dir != "" && dir != string(filepath.Separator); dir = filepath.Dir(dir) {
-			if strings.HasPrefix(filepath.ToSlash(dir), ".git") {
+			slashDir := filepath.ToSlash(dir)
+			if slashDir == ".git" || strings.HasPrefix(slashDir, ".git/") {
 				break
 			}
 			if err := root.Remove(dir); err != nil {
@@ -594,10 +621,15 @@ func gitPreserveAndCleanPrimaryUntracked(ctx context.Context, repoRoot string, w
 			}
 		}
 	}
+
+	var notes []string
 	if len(removeErrs) > 0 {
-		return fmt.Sprintf("preserved untracked primary files at %s but failed to remove: %s", preservedRef, strings.Join(removeErrs, "; "))
+		notes = append(notes, fmt.Sprintf("preserved untracked primary files at %s but failed to remove: %s", preservedRef, strings.Join(removeErrs, "; ")))
+	} else {
+		notes = append(notes, fmt.Sprintf("quarantined %d untracked primary file(s) at %s (%s)", len(preservedPaths), preservedRef, strings.Join(preservedPaths, ", ")))
 	}
-	return fmt.Sprintf("quarantined %d untracked primary file(s) at %s (%s)", len(newPaths), preservedRef, strings.Join(newPaths, ", "))
+	notes = append(notes, skippedWarnings...)
+	return strings.Join(notes, "; ")
 }
 
 func gitHashObjectBytes(ctx context.Context, repoRoot string, data []byte) (string, error) {
@@ -707,7 +739,25 @@ func gitWorkingTreeMatchesCommit(ctx context.Context, repoRoot, sha string) bool
 	return err == nil && untracked == ""
 }
 
-func gitRestoreProtectedBranch(ctx context.Context, repoRoot, branch, wantSHA, gotSHA string) error {
+func gitCommitTouchesPaths(ctx context.Context, repoRoot, wantSHA, gotSHA string, paths map[string]bool) bool {
+	if len(paths) == 0 || gotSHA == "" || gotSHA == wantSHA {
+		return false
+	}
+	changes, err := gitDiffNameStatus(ctx, repoRoot, wantSHA, gotSHA)
+	if err != nil {
+		// Fail safe: if the diff cannot be inspected, assume it may touch pre-existing
+		// untracked paths so reset --mixed is used instead of reset --hard.
+		return true
+	}
+	for _, ch := range changes {
+		if paths[filepath.ToSlash(ch.Path)] {
+			return true
+		}
+	}
+	return false
+}
+
+func gitRestoreProtectedBranch(ctx context.Context, repoRoot, branch, wantSHA, gotSHA string, initialPrimaryUntracked map[string]bool) error {
 	if branch == "" || wantSHA == "" {
 		return nil
 	}
@@ -727,13 +777,14 @@ func gitRestoreProtectedBranch(ctx context.Context, repoRoot, branch, wantSHA, g
 	if err != nil {
 		return err
 	}
-	if status == "" {
+	touchesUserUntracked := gitCommitTouchesPaths(ctx, repoRoot, wantSHA, gotSHA, initialPrimaryUntracked)
+	if status == "" && !touchesUserUntracked {
 		_, err = runGit(ctx, repoRoot, "reset", "--hard", "-q", wantSHA)
 		return err
 	}
-	// Primary checkout has uncommitted changes (for example untracked user files) alongside the
-	// moved ref: use mixed reset so refs/heads/<branch> AND the index return to wantSHA (never
-	// leaving poisoned files staged in the index) without deleting working-tree files.
+	// Primary checkout has uncommitted changes OR gotSHA committed a pre-existing user
+	// untracked file: use mixed reset so refs/heads/<branch> AND the index return to wantSHA
+	// (never leaving poisoned files staged in the index) without deleting working-tree files.
 	if _, err := runGit(ctx, repoRoot, "reset", "--mixed", "-q", wantSHA); err != nil {
 		return err
 	}
@@ -918,7 +969,31 @@ func gitShowFileBytes(ctx context.Context, repoRoot, ref, relPath string) ([]byt
 }
 
 func gitDiffUnifiedZero(ctx context.Context, repoRoot, baseRef, headRef string) (string, error) {
-	return runGit(ctx, repoRoot, "diff", "--unified=0", "--no-color", baseRef+".."+headRef)
+	return runGit(ctx, repoRoot, "diff", "--unified=0", "--no-color", "--no-ext-diff", "--no-textconv", baseRef+".."+headRef)
+}
+
+func gitDiffBinaryFiles(ctx context.Context, repoRoot, baseRef, headRef string) ([]string, error) {
+	cmd := gitCommand(ctx, repoRoot, "diff", "--numstat", "--no-renames", "--no-ext-diff", "--no-textconv", "-z", baseRef+".."+headRef)
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("git diff --numstat %s..%s: %w", baseRef, headRef, err)
+	}
+	var binaries []string
+	for _, raw := range bytes.Split(out, []byte{0}) {
+		if len(raw) == 0 {
+			continue
+		}
+		entry := string(raw)
+		if !strings.HasPrefix(entry, "-\t-\t") {
+			continue
+		}
+		rel := strings.TrimPrefix(filepath.ToSlash(strings.TrimPrefix(entry, "-\t-\t")), "./")
+		if rel != "" {
+			binaries = append(binaries, rel)
+		}
+	}
+	sort.Strings(binaries)
+	return binaries, nil
 }
 
 // openPullRequest enforces that pull requests are only opened for deterministically verified steps

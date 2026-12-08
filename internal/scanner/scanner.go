@@ -213,16 +213,19 @@ func ScanFileBytesWithTree(relPath string, data []byte, pol policy.Policy, asset
 	}
 	if isSSHConfigPath(relPath) {
 		var sshAssets []model.Asset
-		scanSSHConfig(relPath, lines, pol, &fp, &sshAssets)
-		if fp.SSH.HasInclude && sshTree != nil {
+		sshFP := model.FilePosture{File: relPath}
+		scanSSHConfig(relPath, lines, pol, &sshFP, &sshAssets)
+		if sshFP.SSH.HasInclude && sshTree != nil {
 			if resolved, resErr := ResolveSSHConfig(relPath, data, sshTree); resErr == nil {
 				var resolvedAssets []model.Asset
 				effFP := ScanResolvedSSHConfig(resolved, pol, &resolvedAssets)
-				fp.SSH = effFP.SSH
-				fp.Findings = effFP.Findings
+				sshFP.SSH = effFP.SSH
+				sshFP.Findings = effFP.Findings
 				sshAssets = resolvedAssets
 			}
 		}
+		fp.SSH = sshFP.SSH
+		fp.Findings = append(fp.Findings, sshFP.Findings...)
 		if assets != nil {
 			*assets = append(*assets, sshAssets...)
 		}
