@@ -937,4 +937,122 @@ func TestVer6P2SemanticBindingSpoofsAndPythonFStringInterpolation(t *testing.T) 
 			t.Fatalf("expected LATIS-ASYM-001 inside Python f-string interpolation, got %+v", fp.Findings)
 		}
 	})
+
+	t.Run("pr7_p1_python_decode_error_still_reports_weak_rsa_and_fails_remediation", func(t *testing.T) {
+		cases := []struct {
+			name string
+			src  []byte
+		}{
+			{
+				name: "utf7_cookie_with_rsa_2048",
+				src:  []byte("# coding: utf-7\nfrom cryptography.hazmat.primitives.asymmetric import rsa\nkey = rsa.generate_private_key(public_exponent=65537, key_size=2048)\n"),
+			},
+			{
+				name: "stray_non_utf8_byte_with_rsa_2048",
+				src:  []byte("# caf\xe9\nfrom cryptography.hazmat.primitives.asymmetric import rsa\nkey = rsa.generate_private_key(public_exponent=65537, key_size=2048)\n"),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var assets []model.Asset
+				fp, _ := scanner.ScanFileBytes("app/crypto.py", tc.src, hybrid, &assets)
+				foundWeak := false
+				for _, f := range fp.Findings {
+					if f.RuleID == policy.RuleAsymWeak {
+						foundWeak = true
+					}
+				}
+				if !foundWeak {
+					t.Fatalf("expected LATIS-ASYM-001 finding despite decodePythonSource error in %s, got findings=%+v", tc.name, fp.Findings)
+				}
+				if msg := scanner.VerifyFileRemediation("app/crypto.py", pyBase, tc.src, []model.RuleID{policy.RuleAsymWeak}, hybrid); msg == "" {
+					t.Fatalf("expected VerifyFileRemediation to fail closed on %s", tc.name)
+				}
+			})
+		}
+	})
+}
+
+func TestTerraformHCLGotreesitterParity(t *testing.T) {
+	hybrid, err := policy.Default("nsa-hybrid-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tfKMSBase := []byte("resource \"aws_kms_key\" \"signing\" {\n  customer_master_key_spec = \"RSA_2048\"\n}\n")
+	tfALBBase := []byte("resource \"aws_lb_listener\" \"https\" {\n  protocol = \"HTTPS\"\n  ssl_policy = \"ELBSecurityPolicy-2016-08\"\n}\n")
+
+	for _, tc := range []struct {
+		name string
+		head string
+	}{
+		{
+			name: "count_zero_float",
+			head: "resource \"aws_kms_key\" \"signing\" {\n  count = 0.0\n  customer_master_key_spec = \"ML_DSA_87\"\n}\n",
+		},
+		{
+			name: "count_zero_parens",
+			head: "resource \"aws_kms_key\" \"signing\" {\n  count = (0)\n  customer_master_key_spec = \"ML_DSA_87\"\n}\n",
+		},
+		{
+			name: "count_zero_neg",
+			head: "resource \"aws_kms_key\" \"signing\" {\n  count = -0\n  customer_master_key_spec = \"ML_DSA_87\"\n}\n",
+		},
+		{
+			name: "count_zero_sub",
+			head: "resource \"aws_kms_key\" \"signing\" {\n  count = 1 - 1\n  customer_master_key_spec = \"ML_DSA_87\"\n}\n",
+		},
+		{
+			name: "interpolated_key_spec_rejected",
+			head: "resource \"aws_kms_key\" \"signing\" {\n  customer_master_key_spec = \"${var.key_spec}\"\n}\n",
+		},
+		{
+			name: "interpolated_heredoc_key_spec_rejected",
+			head: "resource \"aws_kms_key\" \"signing\" {\n  customer_master_key_spec = <<EOT\n${var.key_spec}\nEOT\n}\n",
+		},
+		{
+			name: "invalid_hcl_syntax_rejected_for_positive",
+			head: "resource \"aws_kms_key\" \"signing\" {\n  customer_master_key_spec = \"ML_DSA_87\"\n",
+		},
+		{
+			name: "duplicate_attr_rejected_for_positive",
+			head: "resource \"aws_kms_key\" \"signing\" {\n  customer_master_key_spec = \"RSA_2048\"\n  customer_master_key_spec = \"ML_DSA_87\"\n}\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if msg := scanner.VerifyFileRemediation("infra/kms.tf", tfKMSBase, []byte(tc.head), []model.RuleID{policy.RuleIaCWeak}, hybrid); msg == "" {
+				t.Fatalf("expected %s to fail closed", tc.name)
+			}
+		})
+	}
+
+	t.Run("static_heredoc_key_spec_accepted", func(t *testing.T) {
+		head := []byte("resource \"aws_kms_key\" \"signing\" {\n  customer_master_key_spec = <<EOT\nML_DSA_87\nEOT\n}\n")
+		if msg := scanner.VerifyFileRemediation("infra/kms.tf", tfKMSBase, head, []model.RuleID{policy.RuleIaCWeak}, hybrid); msg != "" {
+			t.Fatalf("expected static heredoc ML_DSA_87 to verify, got: %s", msg)
+		}
+	})
+
+	t.Run("invalid_hcl_still_detects_weak_rsa_and_exact_line", func(t *testing.T) {
+		src := []byte("# header\nresource \"aws_kms_key\" \"signing\" {\n  customer_master_key_spec = \"RSA_2048\"\n  broken = [\n}\n")
+		var assets []model.Asset
+		fp, _ := scanner.ScanFileBytes("infra/kms.tf", src, hybrid, &assets)
+		if len(fp.Findings) != 1 || fp.Findings[0].RuleID != policy.RuleIaCWeak || fp.Findings[0].Line != 3 {
+			t.Fatalf("expected 1 RuleIaCWeak finding at line 3 on invalid HCL, got %+v", fp.Findings)
+		}
+	})
+
+	t.Run("alb_listener_pq_policy_and_exact_line_numbers", func(t *testing.T) {
+		head := []byte("# alb\nresource \"aws_lb_listener\" \"https\" {\n  protocol   = \"HTTPS\"\n  ssl_policy = \"ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09\"\n}\n")
+		if msg := scanner.VerifyFileRemediation("infra/alb.tf", tfALBBase, head, []model.RuleID{policy.RuleIaCWeak}, hybrid); msg != "" {
+			t.Fatalf("expected PQ ALB listener to verify, got: %s", msg)
+		}
+
+		weak := []byte("# alb\n\nresource \"aws_lb_listener\" \"https\" {\n  protocol = \"HTTPS\"\n}\n")
+		var assets []model.Asset
+		fp, _ := scanner.ScanFileBytes("infra/alb.tf", weak, hybrid, &assets)
+		if len(fp.Findings) != 1 || fp.Findings[0].RuleID != policy.RuleIaCWeak || fp.Findings[0].Line != 3 {
+			t.Fatalf("expected 1 ALB default-policy finding at line 3, got %+v", fp.Findings)
+		}
+	})
 }

@@ -1,15 +1,22 @@
 package scanner
 
 import (
+	"bytes"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 
+	crossplane "github.com/nginxinc/nginx-go-crossplane"
+
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
 )
+
+const virtualNginxFilename = "nginx.conf"
 
 var (
 	// Fallback line regexes for non-nginx proxy configs (HAProxy / non-YAML Envoy).
@@ -30,168 +37,153 @@ type nginxDirective struct {
 	Context []string
 }
 
-// parseNginxConfig parses nginx configuration syntax per ngx_conf_read_token:
-// whitespace separates tokens, '#' starts a comment when outside quotes at a token
-// boundary, single and double quoted strings are single tokens (with backslash escapes),
-// ';' terminates simple directives, and '{' / '}' delimit blocks.
-// It returns ok=false on syntax errors (unclosed quotes, unbalanced braces, or trailing tokens).
-func parseNginxConfig(data []byte) ([]nginxDirective, bool) {
+// parseNginxWithCrossplane parses nginx configuration syntax strictly in memory using
+// nginx-go-crossplane without ever accessing the host filesystem.
+// It returns ok=false on any crossplane parse/syntax error. When a fatal syntax error
+// causes crossplane.Parse to return an empty AST, it falls back to crossplane.Lex for
+// weak-finding recovery while still returning ok=false so positive TLS proof is never granted.
+func parseNginxWithCrossplane(data []byte) ([]nginxDirective, bool) {
 	src := stripUTF8BOM(data)
-	var dirs []nginxDirective
-	var blockStack []string
-	var curTokens []string
-	stmtLine := 0
-	line := 1
-	lastSpace := true
-	ok := true
-
-	flushDirective := func() {
-		if len(curTokens) == 0 {
-			return
-		}
-		dirs = append(dirs, nginxDirective{
-			Name:    strings.ToLower(curTokens[0]),
-			Args:    append([]string(nil), curTokens[1:]...),
-			Line:    stmtLine,
-			Context: slices.Clone(blockStack),
-		})
-		curTokens = curTokens[:0]
-		stmtLine = 0
+	opts := &crossplane.ParseOptions{
+		SingleFile:                true,
+		StopParsingOnError:        false,
+		SkipDirectiveContextCheck: true,
+		Open: func(p string) (io.ReadCloser, error) {
+			if p != virtualNginxFilename {
+				return nil, os.ErrNotExist
+			}
+			return io.NopCloser(bytes.NewReader(src)), nil
+		},
+		Glob: func(string) ([]string, error) {
+			return nil, os.ErrNotExist
+		},
 	}
 
-	i := 0
-	n := len(src)
-	for i < n {
-		b := src[i]
-		switch b {
-		case ' ', '\t', '\r':
-			lastSpace = true
-			i++
-		case '\n':
-			line++
-			lastSpace = true
-			i++
-		case '#':
-			if lastSpace {
-				for i < n && src[i] != '\n' {
-					i++
+	payload, err := crossplane.Parse(virtualNginxFilename, opts)
+	if err != nil || payload == nil {
+		return recoverNginxDirectivesFromLex(src), false
+	}
+
+	parseOK := payload.Status == "ok" && len(payload.Errors) == 0 && len(payload.Config) > 0
+	var dirs []nginxDirective
+	for _, cfg := range payload.Config {
+		if cfg.Status != "ok" || len(cfg.Errors) > 0 {
+			parseOK = false
+		}
+		collectCrossplaneDirectives(cfg.Parsed, nil, &dirs)
+	}
+	if parseOK && !hasValidNginxTokenStructure(src) {
+		parseOK = false
+	}
+
+	if !parseOK && len(dirs) == 0 {
+		dirs = recoverNginxDirectivesFromLex(src)
+	}
+	return dirs, parseOK
+}
+
+// hasValidNginxTokenStructure verifies statement terminators using crossplane's lexer
+// for contexts where crossplane skips directive analysis (such as top-level `server {}`
+// snippet files outside an enclosing `http {}` block).
+func hasValidNginxTokenStructure(src []byte) bool {
+	inStatement := false
+	ok := true
+	for tok := range crossplane.Lex(bytes.NewReader(src)) {
+		if !ok {
+			continue
+		}
+		if tok.Error != nil {
+			ok = false
+			continue
+		}
+		if !tok.IsQuoted && strings.HasPrefix(tok.Value, "#") {
+			continue
+		}
+		if !tok.IsQuoted {
+			switch tok.Value {
+			case ";":
+				inStatement = false
+				continue
+			case "{":
+				if !inStatement {
+					ok = false
 				}
+				inStatement = false
+				continue
+			case "}":
+				if inStatement {
+					ok = false
+				}
+				inStatement = false
 				continue
 			}
-			// '#' inside an unquoted word is part of the word.
-			if len(curTokens) == 0 {
-				stmtLine = line
-			}
-			tok, next, nextLine := readNginxUnquotedToken(src, i, line)
-			curTokens = append(curTokens, tok)
-			i = next
-			line = nextLine
-			lastSpace = false
-		case ';':
-			flushDirective()
-			lastSpace = true
-			i++
-		case '{':
-			if len(curTokens) == 0 {
-				ok = false
-			} else {
-				blockStack = append(blockStack, strings.ToLower(curTokens[0]))
-				curTokens = curTokens[:0]
-				stmtLine = 0
-			}
-			lastSpace = true
-			i++
-		case '}':
-			if len(curTokens) > 0 || len(blockStack) == 0 {
-				ok = false
-				curTokens = curTokens[:0]
-				stmtLine = 0
-			}
-			if len(blockStack) > 0 {
-				blockStack = blockStack[:len(blockStack)-1]
-			}
-			lastSpace = true
-			i++
-		case '"', '\'':
-			if len(curTokens) == 0 {
-				stmtLine = line
-			}
-			tok, next, nextLine, closed := readNginxQuotedToken(src, i, line)
-			if !closed {
-				ok = false
-			}
-			curTokens = append(curTokens, tok)
-			i = next
-			line = nextLine
-			lastSpace = false
-		default:
-			if len(curTokens) == 0 {
-				stmtLine = line
-			}
-			tok, next, nextLine := readNginxUnquotedToken(src, i, line)
-			curTokens = append(curTokens, tok)
-			i = next
-			line = nextLine
-			lastSpace = false
 		}
+		inStatement = true
 	}
-
-	if len(curTokens) > 0 || len(blockStack) > 0 {
-		ok = false
-	}
-	return dirs, ok
+	return ok && !inStatement
 }
 
-func readNginxQuotedToken(src []byte, start, line int) (string, int, int, bool) {
-	quote := src[start]
-	var sb strings.Builder
-	i := start + 1
-	n := len(src)
-	for i < n {
-		b := src[i]
-		if b == '\\' && i+1 < n {
-			next := src[i+1]
-			if next == '\n' {
-				line++
-			}
-			sb.WriteByte(next)
-			i += 2
+func collectCrossplaneDirectives(list crossplane.Directives, ctx []string, out *[]nginxDirective) {
+	for _, d := range list {
+		if d == nil || d.IsComment() {
 			continue
 		}
-		if b == quote {
-			return sb.String(), i + 1, line, true
+		name := strings.ToLower(d.Directive)
+		if d.IsBlock() {
+			nextCtx := make([]string, len(ctx)+1)
+			copy(nextCtx, ctx)
+			nextCtx[len(ctx)] = name
+			collectCrossplaneDirectives(d.Block, nextCtx, out)
+			continue
 		}
-		if b == '\n' {
-			line++
-		}
-		sb.WriteByte(b)
-		i++
+		*out = append(*out, nginxDirective{
+			Name:    name,
+			Args:    append([]string(nil), d.Args...),
+			Line:    d.Line,
+			Context: slices.Clone(ctx),
+		})
 	}
-	return sb.String(), i, line, false
 }
 
-func readNginxUnquotedToken(src []byte, start, line int) (string, int, int) {
-	var sb strings.Builder
-	i := start
-	n := len(src)
-	for i < n {
-		b := src[i]
-		if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == ';' || b == '{' || b == '}' {
-			break
-		}
-		if b == '\\' && i+1 < n {
-			next := src[i+1]
-			if next == '\n' {
-				line++
-			}
-			sb.WriteByte(next)
-			i += 2
+func recoverNginxDirectivesFromLex(src []byte) []nginxDirective {
+	var dirs []nginxDirective
+	var cur []string
+	stmtLine := 0
+	stopped := false
+	for tok := range crossplane.Lex(bytes.NewReader(src)) {
+		if stopped {
 			continue
 		}
-		sb.WriteByte(b)
-		i++
+		if tok.Error != nil {
+			stopped = true
+			continue
+		}
+		if !tok.IsQuoted && strings.HasPrefix(tok.Value, "#") {
+			continue
+		}
+		if !tok.IsQuoted && (tok.Value == ";" || tok.Value == "{" || tok.Value == "}") {
+			if tok.Value == ";" && len(cur) > 0 {
+				dirs = append(dirs, nginxDirective{
+					Name: strings.ToLower(cur[0]),
+					Args: append([]string(nil), cur[1:]...),
+					Line: stmtLine,
+				})
+			}
+			cur = cur[:0]
+			stmtLine = 0
+			continue
+		}
+		if len(cur) == 0 {
+			stmtLine = tok.Line
+		}
+		cur = append(cur, tok.Value)
 	}
-	return sb.String(), i, line
+	return dirs
+}
+
+func isValidNginxConfig(data []byte) bool {
+	_, ok := parseNginxWithCrossplane(data)
+	return ok
 }
 
 // isValidNginxTLSContext reports whether ssl_protocols and ssl_ecdh_curve are valid in ctx.
@@ -222,8 +214,7 @@ func isValidProxyConfig(relPath string, data []byte) bool {
 		return true
 	}
 	if isNginxConfigPath(relPath) {
-		_, ok := parseNginxConfig(data)
-		return ok
+		return isValidNginxConfig(data)
 	}
 	return true
 }
@@ -282,7 +273,7 @@ func scanProxyTLSConfig(relPath string, data []byte, lines []string, fp *model.F
 }
 
 func scanNginxConfig(relPath string, data []byte, exempts *fileExemptionCache, isTest bool, fp *model.FilePosture, assets *[]model.Asset) {
-	dirs, parseOK := parseNginxConfig(data)
+	dirs, parseOK := parseNginxWithCrossplane(data)
 
 	for _, d := range dirs {
 		lineNo := d.Line
@@ -419,6 +410,9 @@ func stripHashCommentOutsideQuotes(line string) string {
 }
 
 func isProxyConfigPath(relPath string) bool {
+	if isSSHConfigPath(relPath) {
+		return false
+	}
 	base := strings.ToLower(filepath.Base(relPath))
 	ext := strings.ToLower(filepath.Ext(relPath))
 	switch ext {

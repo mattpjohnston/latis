@@ -3,7 +3,9 @@ package migrate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -28,6 +30,9 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	}
 	if opts.MaxRetries < 0 {
 		opts.MaxRetries = DefaultMaxRetries
+	}
+	if opts.AgentTimeout <= 0 {
+		opts.AgentTimeout = DefaultAgentTimeout
 	}
 	if strings.TrimSpace(opts.RepoRoot) == "" {
 		opts.RepoRoot = "."
@@ -181,6 +186,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			sRep.Status = StatusSkipped
 			sRep.SkipReason = "live-infra steps require operator rollout and latis probe verification"
 			statusByID[step.ID] = sRep.Status
+			logProgress(opts.Progress, "latis migrate: step %s -> skipped (%s)", step.ID, sRep.SkipReason)
 			report.Steps = append(report.Steps, sRep)
 			continue
 		}
@@ -189,6 +195,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			sRep.Status = StatusSkipped
 			sRep.SkipReason = abortRunReason
 			statusByID[step.ID] = sRep.Status
+			logProgress(opts.Progress, "latis migrate: step %s -> skipped (%s)", step.ID, sRep.SkipReason)
 			report.Steps = append(report.Steps, sRep)
 			continue
 		}
@@ -197,6 +204,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			sRep.Status = StatusSkipped
 			sRep.SkipReason = fmt.Sprintf("wave %d aborted after %s", step.Wave, culprit)
 			statusByID[step.ID] = sRep.Status
+			logProgress(opts.Progress, "latis migrate: step %s -> skipped (%s)", step.ID, sRep.SkipReason)
 			report.Steps = append(report.Steps, sRep)
 			continue
 		}
@@ -205,6 +213,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			sRep.Status = StatusSkipped
 			sRep.SkipReason = fmt.Sprintf("dependency %s did not verify (%s)", unmetDep, statusByID[unmetDep])
 			statusByID[step.ID] = sRep.Status
+			logProgress(opts.Progress, "latis migrate: step %s -> skipped (%s)", step.ID, sRep.SkipReason)
 			report.Steps = append(report.Steps, sRep)
 			continue
 		}
@@ -213,6 +222,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			sRep.Status = StatusSkipped
 			sRep.SkipReason = fmt.Sprintf("base branch %s does not exist in git", step.BaseBranch)
 			statusByID[step.ID] = sRep.Status
+			logProgress(opts.Progress, "latis migrate: step %s -> skipped (%s)", step.ID, sRep.SkipReason)
 			report.Steps = append(report.Steps, sRep)
 			continue
 		}
@@ -459,13 +469,25 @@ func executeStep(
 			Prompts:     prompts,
 		})
 
-		resp, agentErr := runner.Run(ctx, AgentRequest{
+		logProgress(opts.Progress, "latis migrate: step %s attempt %d/%d (%s)...", step.ID, attempt, maxAttempts, runner.Name())
+
+		attemptCtx, attemptCancel := context.WithTimeout(ctx, opts.AgentTimeout)
+		resp, agentErr := runner.Run(attemptCtx, AgentRequest{
 			RepoRoot: wtDir,
 			Step:     step,
 			Attempt:  attempt,
 			Prompt:   brief,
 			Model:    opts.Model,
 		})
+		timedOut := errors.Is(attemptCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+		attemptCancel()
+		if timedOut {
+			if agentErr != nil {
+				agentErr = fmt.Errorf("agent attempt timed out after %s: %w", opts.AgentTimeout, agentErr)
+			} else {
+				agentErr = fmt.Errorf("agent attempt timed out after %s", opts.AgentTimeout)
+			}
+		}
 
 		trace := AttemptTrace{
 			Attempt:     attempt,
@@ -494,6 +516,7 @@ func executeStep(
 			}}
 			trace.FailureFingerprint = ComputeFailureFingerprint(wtDir, trace.Checks, agentErr)
 			trace.FailureSummary = SummarizeFailure(trace.Checks, agentErr)
+			logProgress(opts.Progress, "latis migrate: step %s attempt %d/%d -> failed: %s", step.ID, attempt, maxAttempts, compactEvidenceLine(trace.FailureSummary, 160))
 			sRep.Attempts = append(sRep.Attempts, trace)
 			sRep.Status = StatusFailed
 			return sRep
@@ -509,6 +532,7 @@ func executeStep(
 			}}
 			trace.FailureFingerprint = ComputeFailureFingerprint(wtDir, trace.Checks, agentErr)
 			trace.FailureSummary = SummarizeFailure(trace.Checks, agentErr)
+			logProgress(opts.Progress, "latis migrate: step %s attempt %d/%d -> failed: %s", step.ID, attempt, maxAttempts, compactEvidenceLine(trace.FailureSummary, 160))
 			sRep.Attempts = append(sRep.Attempts, trace)
 			sRep.Status = StatusFailed
 			cleanupFailedStep()
@@ -530,6 +554,7 @@ func executeStep(
 			}}
 			trace.FailureFingerprint = ComputeFailureFingerprint(wtDir, trace.Checks, agentErr)
 			trace.FailureSummary = SummarizeFailure(trace.Checks, agentErr)
+			logProgress(opts.Progress, "latis migrate: step %s attempt %d/%d -> failed: %s", step.ID, attempt, maxAttempts, compactEvidenceLine(trace.FailureSummary, 160))
 			sRep.Attempts = append(sRep.Attempts, trace)
 			sRep.Status = StatusFailed
 			return sRep
@@ -554,6 +579,7 @@ func executeStep(
 			})
 			trace.FailureFingerprint = ComputeFailureFingerprint(wtDir, trace.Checks, agentErr)
 			trace.FailureSummary = SummarizeFailure(trace.Checks, agentErr)
+			logProgress(opts.Progress, "latis migrate: step %s attempt %d/%d -> failed: %s", step.ID, attempt, maxAttempts, compactEvidenceLine(trace.FailureSummary, 160))
 			sRep.Attempts = append(sRep.Attempts, trace)
 			sRep.Status = StatusFailed
 			return sRep
@@ -571,6 +597,7 @@ func executeStep(
 				})
 				trace.FailureFingerprint = ComputeFailureFingerprint(wtDir, trace.Checks, nil)
 				trace.FailureSummary = SummarizeFailure(trace.Checks, nil)
+				logProgress(opts.Progress, "latis migrate: step %s attempt %d/%d -> failed: %s", step.ID, attempt, maxAttempts, compactEvidenceLine(trace.FailureSummary, 160))
 				sRep.Attempts = append(sRep.Attempts, trace)
 				sRep.Status = StatusFailed
 				cleanupFailedStep()
@@ -589,12 +616,14 @@ func executeStep(
 				})
 				trace.FailureFingerprint = ComputeFailureFingerprint(wtDir, trace.Checks, nil)
 				trace.FailureSummary = SummarizeFailure(trace.Checks, nil)
+				logProgress(opts.Progress, "latis migrate: step %s attempt %d/%d -> failed: %s", step.ID, attempt, maxAttempts, compactEvidenceLine(trace.FailureSummary, 160))
 				sRep.Attempts = append(sRep.Attempts, trace)
 				sRep.Status = StatusFailed
 				cleanupFailedStep()
 				return sRep
 			}
 
+			logProgress(opts.Progress, "latis migrate: step %s attempt %d/%d -> verified (%s)", step.ID, attempt, maxAttempts, shortSHA(sha))
 			sRep.Attempts = append(sRep.Attempts, trace)
 			sRep.Status = StatusVerified
 			sRep.Verified = true
@@ -614,6 +643,7 @@ func executeStep(
 			sRep.Status = StatusPlateau
 			sRep.Plateaued = true
 			sRep.PlateauReason = fmt.Sprintf("repeated identical failure fingerprint %s across attempts %d and %d", fp, attempt-1, attempt)
+			logProgress(opts.Progress, "latis migrate: step %s attempt %d/%d -> plateau (%s)", step.ID, attempt, maxAttempts, sRep.PlateauReason)
 			cleanupFailedStep()
 			return sRep
 		}
@@ -623,8 +653,14 @@ func executeStep(
 			sRep.Status = StatusPlateau
 			sRep.Plateaued = true
 			sRep.PlateauReason = fmt.Sprintf("exhausted max retries (%d) after %d attempt(s); last failure fingerprint %s", opts.MaxRetries, attempt, fp)
+			logProgress(opts.Progress, "latis migrate: step %s attempt %d/%d -> plateau (%s)", step.ID, attempt, maxAttempts, sRep.PlateauReason)
 			cleanupFailedStep()
 			return sRep
+		}
+
+		logProgress(opts.Progress, "latis migrate: step %s attempt %d/%d -> failed: %s", step.ID, attempt, maxAttempts, compactEvidenceLine(trace.FailureSummary, 160))
+		if shouldResetWorktreeForRetry(checks) {
+			gitResetWorktreeToBranch(ctx, wtDir, step.Branch, baseSHA)
 		}
 	}
 
@@ -778,7 +814,7 @@ func restoreProtectedRefs(ctx context.Context, repoRoot string, snap repoRefSnap
 		// Plan base branches (e.g. main or stacked pqc/* bases) MUST always be restored so a
 		// failing or malicious step can never poison subsequent waves or pushes.
 		if snap.protectedBaseBranches[name] || name == snap.baseBranch {
-			if err := gitRestoreProtectedBranch(ctx, repoRoot, name, wantSHA, gotSHA); err != nil {
+			if err := gitRestoreProtectedBranch(ctx, repoRoot, name, wantSHA, gotSHA, snap.initialPrimaryUntracked); err != nil {
 				errs = append(errs, err.Error())
 			}
 			return
@@ -1062,6 +1098,22 @@ func summarizeSteps(steps []StepReport) ReportSummary {
 		}
 	}
 	return sum
+}
+
+func logProgress(w io.Writer, format string, args ...any) {
+	if w == nil {
+		return
+	}
+	_, _ = fmt.Fprintf(w, format+"\n", args...)
+}
+
+func shouldResetWorktreeForRetry(checks []CheckResult) bool {
+	for _, chk := range checks {
+		if !chk.Passed && (chk.Name == "step-scope" || chk.Name == "masking-exemption-guard") {
+			return true
+		}
+	}
+	return false
 }
 
 func elapsedMS(start time.Time) float64 {

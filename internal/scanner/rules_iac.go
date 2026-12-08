@@ -9,11 +9,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
-	"github.com/hashicorp/hcl/v2"
-	"github.com/hashicorp/hcl/v2/hclsyntax"
-	"github.com/zclconf/go-cty/cty"
+	"github.com/odvcencio/gotreesitter"
+	tshcl "github.com/odvcencio/gotreesitter/grammars/hcl"
 	"go.yaml.in/yaml/v3"
 
 	"github.com/mattpjohnston/latis/internal/model"
@@ -84,8 +84,8 @@ func isValidStructuredIaC(relPath string, data []byte) bool {
 	stripped := stripUTF8BOM(data)
 	switch ext {
 	case ".tf":
-		_, diags := hclsyntax.ParseConfig(stripped, relPath, hcl.Pos{Line: 1, Column: 1})
-		return !diags.HasErrors()
+		tree, lang := parseHCLTree(stripped)
+		return tree != nil && !tree.RootNode().HasError() && !hclTreeHasDuplicateAttrs(tree.RootNode(), lang, stripped)
 	case ".json":
 		var v any
 		return json.Unmarshal(stripped, &v) == nil
@@ -97,33 +97,89 @@ func isValidStructuredIaC(relPath string, data []byte) bool {
 	}
 }
 
-func scanTerraformAWS(relPath string, data []byte, origLines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
-	file, diags := hclsyntax.ParseConfig(data, relPath, hcl.Pos{Line: 1, Column: 1})
-	if file == nil || file.Body == nil {
-		return
+func parseHCLTree(data []byte) (*gotreesitter.Tree, *gotreesitter.Language) {
+	lang := tshcl.Language()
+	parser := gotreesitter.NewParser(lang)
+	tree, err := parser.Parse(data)
+	if err != nil || tree == nil || tree.RootNode() == nil {
+		return nil, lang
 	}
-	body, ok := file.Body.(*hclsyntax.Body)
-	if !ok {
-		return
-	}
-	allowPositive := !diags.HasErrors()
+	return tree, lang
+}
 
-	blocks := append([]*hclsyntax.Block(nil), body.Blocks...)
-	sort.Slice(blocks, func(i, j int) bool {
-		return blocks[i].TypeRange.Start.Line < blocks[j].TypeRange.Start.Line
-	})
-
-	for _, blk := range blocks {
-		startLine := blk.TypeRange.Start.Line
-		blockAllowPositive := allowPositive && !hclAttrStaticZero(blk.Body, "count")
-		switch {
-		case blk.Type == "resource" && len(blk.Labels) >= 2 && blk.Labels[0] == "aws_lb_listener":
-			resName := blk.Labels[1]
-			proto, _, hasProto := hclAttrStaticString(blk.Body, "protocol")
-			if !hasProto || (!strings.EqualFold(proto, "HTTPS") && !strings.EqualFold(proto, "TLS")) {
+func hclTreeHasDuplicateAttrs(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
+	found := false
+	walkTS(root, func(n *gotreesitter.Node) bool {
+		if found {
+			return false
+		}
+		if n.Type(lang) != "body" {
+			return true
+		}
+		seen := make(map[string]bool)
+		for i := 0; i < n.ChildCount(); i++ {
+			ch := n.Child(i)
+			if ch.Type(lang) != "attribute" {
 				continue
 			}
-			if polName, _, hasPol := hclAttrStaticString(blk.Body, "ssl_policy"); hasPol && strings.TrimSpace(polName) != "" {
+			for j := 0; j < ch.ChildCount(); j++ {
+				id := ch.Child(j)
+				if id.Type(lang) == "identifier" {
+					name := strings.TrimSpace(id.Text(src))
+					if seen[name] {
+						found = true
+						return false
+					}
+					seen[name] = true
+					break
+				}
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func scanTerraformAWS(relPath string, data []byte, origLines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+	tree, lang := parseHCLTree(data)
+	if tree == nil {
+		return
+	}
+	root := tree.RootNode()
+	allowPositive := !root.HasError() && !hclTreeHasDuplicateAttrs(root, lang, data)
+
+	blocks := hclTopLevelBlocks(root, lang)
+	for _, blk := range blocks {
+		blkType, labels, blkBody := hclBlockHeader(blk, lang, data)
+		if blkType == "" || blkBody == nil {
+			continue
+		}
+		startLine := int(blk.StartPoint().Row) + 1
+		blockAllowPositive := allowPositive && !hclBodyAttrStaticZero(blkBody, lang, data, "count")
+
+		switch {
+		case blkType == "resource" && len(labels) >= 2 && labels[0] == "aws_lb_listener":
+			resName := labels[1]
+			protoAttrs := hclBodyAttrs(blkBody, lang, data, "protocol")
+			isHTTPSTLS := false
+			for _, pa := range protoAttrs {
+				if proto, ok := hclExprStaticString(pa.expr, lang, data); ok &&
+					(strings.EqualFold(proto, "HTTPS") || strings.EqualFold(proto, "TLS")) {
+					isHTTPSTLS = true
+					break
+				}
+			}
+			if !isHTTPSTLS {
+				continue
+			}
+			polAttrs := hclBodyAttrs(blkBody, lang, data, "ssl_policy")
+			emittedPol := false
+			for _, pa := range polAttrs {
+				polName, ok := hclExprStaticString(pa.expr, lang, data)
+				if !ok || strings.TrimSpace(polName) == "" {
+					continue
+				}
+				emittedPol = true
 				if strings.Contains(polName, "-PQ-") {
 					if blockAllowPositive {
 						fp.TLS.HasHybridKEX = true
@@ -148,7 +204,8 @@ func scanTerraformAWS(relPath string, data []byte, origLines []string, pol polic
 						Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable, IsTest: isTest,
 					})
 				}
-			} else {
+			}
+			if !emittedPol {
 				fp.TLS.HasClassicalOnlyKEX = true
 				fp.Findings = append(fp.Findings, model.Finding{
 					Fingerprint: policy.Fingerprint(policy.RuleIaCWeak, relPath, "alb-default-policy:"+resName),
@@ -159,44 +216,329 @@ func scanTerraformAWS(relPath string, data []byte, origLines []string, pol polic
 				})
 			}
 
-		case (blk.Type == "resource" && len(blk.Labels) >= 2 && (blk.Labels[0] == "aws_kms_key" || blk.Labels[0] == "aws_kms_replica_key")) ||
-			(blk.Type == "module" && len(blk.Labels) >= 1):
-			if spec, lineNo, ok := hclAttrStaticString(blk.Body, "customer_master_key_spec"); ok && strings.TrimSpace(spec) != "" {
-				emitTFKMSSpec(relPath, lineNo, spec, origLines, pol, fp, assets, isTest, blockAllowPositive)
+		case (blkType == "resource" && len(labels) >= 2 && (labels[0] == "aws_kms_key" || labels[0] == "aws_kms_replica_key")) ||
+			(blkType == "module" && len(labels) >= 1):
+			for _, attr := range hclBodyAttrs(blkBody, lang, data, "customer_master_key_spec") {
+				if spec, ok := hclExprStaticString(attr.expr, lang, data); ok && strings.TrimSpace(spec) != "" {
+					emitTFKMSSpec(relPath, attr.lineNo, spec, origLines, pol, fp, assets, isTest, blockAllowPositive)
+				}
 			}
 		}
 	}
 }
 
-func hclAttrStaticZero(body *hclsyntax.Body, name string) bool {
-	if body == nil {
-		return false
-	}
-	attr, ok := body.Attributes[name]
-	if !ok || attr == nil || attr.Expr == nil {
-		return false
-	}
-	val, diags := attr.Expr.Value(nil)
-	if diags.HasErrors() || !val.IsKnown() || val.IsNull() || val.Type() != cty.Number {
-		return false
-	}
-	bf := val.AsBigFloat()
-	return bf.Sign() == 0
+type hclAttrMatch struct {
+	expr   *gotreesitter.Node
+	lineNo int
 }
 
-func hclAttrStaticString(body *hclsyntax.Body, name string) (string, int, bool) {
+func hclTopLevelBlocks(root *gotreesitter.Node, lang *gotreesitter.Language) []*gotreesitter.Node {
+	var blocks []*gotreesitter.Node
+	for i := 0; i < root.ChildCount(); i++ {
+		ch := root.Child(i)
+		switch ch.Type(lang) {
+		case "body":
+			for j := 0; j < ch.ChildCount(); j++ {
+				b := ch.Child(j)
+				if b.Type(lang) == "block" {
+					blocks = append(blocks, b)
+				}
+			}
+		case "block":
+			blocks = append(blocks, ch)
+		}
+	}
+	return blocks
+}
+
+func hclBlockHeader(blk *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (string, []string, *gotreesitter.Node) {
+	var blkType string
+	var labels []string
+	var blkBody *gotreesitter.Node
+	inHeader := true
+
+	for i := 0; i < blk.ChildCount(); i++ {
+		ch := blk.Child(i)
+		kind := ch.Type(lang)
+		switch kind {
+		case "block_start":
+			inHeader = false
+		case "body":
+			blkBody = ch
+		case "identifier":
+			if !inHeader {
+				continue
+			}
+			val := strings.TrimSpace(ch.Text(src))
+			if blkType == "" {
+				blkType = val
+			} else {
+				labels = append(labels, val)
+			}
+		case "string_lit":
+			if !inHeader {
+				continue
+			}
+			val, ok := hclExtractStringLit(ch, lang, src)
+			if !ok {
+				return "", nil, nil
+			}
+			labels = append(labels, val)
+		}
+	}
+	return blkType, labels, blkBody
+}
+
+func hclBodyAttrs(body *gotreesitter.Node, lang *gotreesitter.Language, src []byte, wantName string) []hclAttrMatch {
 	if body == nil {
-		return "", 0, false
+		return nil
 	}
-	attr, ok := body.Attributes[name]
-	if !ok || attr == nil || attr.Expr == nil {
-		return "", 0, false
+	var out []hclAttrMatch
+	for i := 0; i < body.ChildCount(); i++ {
+		ch := body.Child(i)
+		if ch.Type(lang) != "attribute" {
+			continue
+		}
+		var attrName string
+		var exprNode *gotreesitter.Node
+		for j := 0; j < ch.ChildCount(); j++ {
+			part := ch.Child(j)
+			switch part.Type(lang) {
+			case "identifier":
+				if attrName == "" {
+					attrName = strings.TrimSpace(part.Text(src))
+				}
+			case "expression":
+				exprNode = part
+			}
+		}
+		if attrName == wantName && exprNode != nil {
+			out = append(out, hclAttrMatch{
+				expr:   exprNode,
+				lineNo: int(ch.StartPoint().Row) + 1,
+			})
+		}
 	}
-	val, diags := attr.Expr.Value(nil)
-	if diags.HasErrors() || !val.IsKnown() || val.IsNull() || val.Type() != cty.String {
-		return "", 0, false
+	return out
+}
+
+func hclBodyAttrStaticZero(body *gotreesitter.Node, lang *gotreesitter.Language, src []byte, name string) bool {
+	for _, attr := range hclBodyAttrs(body, lang, src, name) {
+		if v, ok := hclEvalStaticNumber(attr.expr, lang, src); ok && v == 0 {
+			return true
+		}
 	}
-	return val.AsString(), attr.SrcRange.Start.Line, true
+	return false
+}
+
+func hclUnwrapExpr(n *gotreesitter.Node, lang *gotreesitter.Language) *gotreesitter.Node {
+	for n != nil && n.Type(lang) == "expression" && n.NamedChildCount() == 1 {
+		n = n.NamedChild(0)
+	}
+	return n
+}
+
+func hclExprStaticString(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (string, bool) {
+	n := hclUnwrapExpr(expr, lang)
+	if n == nil || n.HasError() {
+		return "", false
+	}
+	switch n.Type(lang) {
+	case "literal_value":
+		if n.NamedChildCount() == 1 && n.NamedChild(0).Type(lang) == "string_lit" {
+			return hclExtractStringLit(n.NamedChild(0), lang, src)
+		}
+	case "string_lit":
+		return hclExtractStringLit(n, lang, src)
+	case "template_expr":
+		if n.NamedChildCount() == 1 {
+			ch := n.NamedChild(0)
+			switch ch.Type(lang) {
+			case "quoted_template":
+				return hclExtractStringLit(ch, lang, src)
+			case "heredoc_template":
+				return hclExtractHeredoc(ch, lang, src)
+			}
+		}
+	}
+	return "", false
+}
+
+func hclExtractStringLit(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (string, bool) {
+	if n == nil || n.HasError() {
+		return "", false
+	}
+	var raw strings.Builder
+	for i := 0; i < n.ChildCount(); i++ {
+		ch := n.Child(i)
+		switch ch.Type(lang) {
+		case "quoted_template_start", "quoted_template_end":
+		case "template_literal":
+			raw.WriteString(ch.Text(src))
+		case "template_interpolation", "template_directive":
+			return "", false
+		default:
+			if ch.IsError() || ch.HasError() {
+				return "", false
+			}
+		}
+	}
+	return hclUnescapeQuoted(raw.String())
+}
+
+func hclExtractHeredoc(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (string, bool) {
+	if n == nil || n.HasError() {
+		return "", false
+	}
+	var raw strings.Builder
+	for i := 0; i < n.ChildCount(); i++ {
+		ch := n.Child(i)
+		switch ch.Type(lang) {
+		case "heredoc_start", "heredoc_identifier":
+		case "template_literal":
+			raw.WriteString(ch.Text(src))
+		case "template_interpolation", "template_directive":
+			return "", false
+		default:
+			if ch.IsError() || ch.HasError() {
+				return "", false
+			}
+		}
+	}
+	s := strings.ReplaceAll(raw.String(), "$${", "${")
+	s = strings.ReplaceAll(s, "%%{", "%{")
+	return s, true
+}
+
+func hclUnescapeQuoted(s string) (string, bool) {
+	if !strings.ContainsAny(s, `\$%`) {
+		return s, true
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == '\\' {
+			if i+1 >= len(s) {
+				return "", false
+			}
+			switch s[i+1] {
+			case 'n':
+				out.WriteByte('\n')
+				i += 2
+			case 'r':
+				out.WriteByte('\r')
+				i += 2
+			case 't':
+				out.WriteByte('\t')
+				i += 2
+			case '"':
+				out.WriteByte('"')
+				i += 2
+			case '\\':
+				out.WriteByte('\\')
+				i += 2
+			case 'u':
+				if i+6 > len(s) {
+					return "", false
+				}
+				v, err := strconv.ParseInt(s[i+2:i+6], 16, 32)
+				if err != nil || v < 0 || v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF) {
+					return "", false
+				}
+				out.WriteRune(rune(v))
+				i += 6
+			case 'U':
+				if i+10 > len(s) {
+					return "", false
+				}
+				v, err := strconv.ParseInt(s[i+2:i+10], 16, 32)
+				if err != nil || v < 0 || v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF) {
+					return "", false
+				}
+				out.WriteRune(rune(v))
+				i += 10
+			default:
+				return "", false
+			}
+			continue
+		}
+		if s[i] == '$' && i+2 < len(s) && s[i+1] == '$' && s[i+2] == '{' {
+			out.WriteString("${")
+			i += 3
+			continue
+		}
+		if s[i] == '%' && i+2 < len(s) && s[i+1] == '%' && s[i+2] == '{' {
+			out.WriteString("%{")
+			i += 3
+			continue
+		}
+		out.WriteByte(s[i])
+		i++
+	}
+	return out.String(), true
+}
+
+func hclEvalStaticNumber(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (float64, bool) {
+	n = hclUnwrapExpr(n, lang)
+	if n == nil || n.HasError() {
+		return 0, false
+	}
+	switch n.Type(lang) {
+	case "literal_value":
+		if n.NamedChildCount() == 1 && n.NamedChild(0).Type(lang) == "numeric_lit" {
+			v, err := strconv.ParseFloat(strings.TrimSpace(n.NamedChild(0).Text(src)), 64)
+			return v, err == nil
+		}
+	case "numeric_lit":
+		v, err := strconv.ParseFloat(strings.TrimSpace(n.Text(src)), 64)
+		return v, err == nil
+	case "operation":
+		if n.NamedChildCount() == 1 {
+			return hclEvalStaticNumber(n.NamedChild(0), lang, src)
+		}
+	case "unary_operation":
+		if n.ChildCount() >= 2 && n.NamedChildCount() == 1 {
+			op := strings.TrimSpace(n.Child(0).Text(src))
+			v, ok := hclEvalStaticNumber(n.NamedChild(0), lang, src)
+			if !ok {
+				return 0, false
+			}
+			switch op {
+			case "-":
+				return -v, true
+			case "+":
+				return v, true
+			}
+		}
+	case "binary_operation":
+		if n.NamedChildCount() == 2 {
+			lhs, okL := hclEvalStaticNumber(n.NamedChild(0), lang, src)
+			rhs, okR := hclEvalStaticNumber(n.NamedChild(1), lang, src)
+			if !okL || !okR {
+				return 0, false
+			}
+			for i := 0; i < n.ChildCount(); i++ {
+				ch := n.Child(i)
+				if ch.IsNamed() {
+					continue
+				}
+				switch strings.TrimSpace(ch.Text(src)) {
+				case "+":
+					return lhs + rhs, true
+				case "-":
+					return lhs - rhs, true
+				case "*":
+					return lhs * rhs, true
+				case "/":
+					if rhs == 0 {
+						return 0, false
+					}
+					return lhs / rhs, true
+				}
+			}
+		}
+	}
+	return 0, false
 }
 
 func emitTFKMSSpec(relPath string, lineNo int, spec string, origLines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool, allowPositive bool) {
@@ -410,22 +752,16 @@ func findJSONKeyLine(lines []string, resName string, keys ...string) int {
 	return resStart + 1
 }
 
-func emitCFNListenerPolicy(relPath string, lineNo int, polName string, condState cfnCondState, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
-	switch condState {
-	case cfnCondTrue:
+func emitCFNListenerPolicy(relPath string, lineNo int, polName string, condState cfnCondVal, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+	if condState == cfnCondTrue {
 		fp.IaC.HasUnconditionalCFNALB = true
-	case cfnCondDynamic:
-		fp.IaC.HasConditionalCFNALB = true
-	case cfnCondFalse:
 	}
 	if strings.Contains(polName, "-PQ-") {
-		if condState == cfnCondFalse {
+		if condState == cfnCondFalse || condState == cfnCondInvalid {
 			return
 		}
 		if condState == cfnCondTrue {
 			fp.IaC.HasCompliantUnconditionalCFNALB = true
-		} else {
-			fp.IaC.HasCompliantConditionalCFNALB = true
 		}
 		fp.TLS.HasHybridKEX = true
 		*assets = append(*assets, model.Asset{
@@ -450,13 +786,9 @@ func emitCFNListenerPolicy(relPath string, lineNo int, polName string, condState
 	})
 }
 
-func emitCFNListenerDefault(relPath string, lineNo int, condState cfnCondState, fp *model.FilePosture, isTest bool) {
-	switch condState {
-	case cfnCondTrue:
+func emitCFNListenerDefault(relPath string, lineNo int, condState cfnCondVal, fp *model.FilePosture, isTest bool) {
+	if condState == cfnCondTrue {
 		fp.IaC.HasUnconditionalCFNALB = true
-	case cfnCondDynamic:
-		fp.IaC.HasConditionalCFNALB = true
-	case cfnCondFalse:
 	}
 	fp.TLS.HasClassicalOnlyKEX = true
 	fp.Findings = append(fp.Findings, model.Finding{
@@ -468,28 +800,20 @@ func emitCFNListenerDefault(relPath string, lineNo int, condState cfnCondState, 
 	})
 }
 
-func emitCFNKMSSpec(relPath string, lineNo int, spec string, origLine string, condState cfnCondState, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+func emitCFNKMSSpec(relPath string, lineNo int, spec string, origLine string, condState cfnCondVal, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
 	d := pol.EvaluateAWSKMSSpec(spec)
 	if d.Posture == "" {
 		return
 	}
-	switch condState {
-	case cfnCondTrue:
+	if condState == cfnCondTrue {
 		fp.IaC.HasUnconditionalCFNKMS = true
-	case cfnCondDynamic:
-		fp.IaC.HasConditionalCFNKMS = true
-	case cfnCondFalse:
 	}
-	// Statically false (or undefined/cyclic) Condition resources are treated as absent for positive proof.
-	if d.Reason == "" && condState == cfnCondFalse {
+	// Statically false or invalid (undefined/cyclic/malformed) Condition resources are treated as absent for positive proof.
+	if d.Reason == "" && (condState == cfnCondFalse || condState == cfnCondInvalid) {
 		return
 	}
-	if d.Reason == "" && pol.IsCompliantPosture(d.Posture) {
-		if condState == cfnCondTrue {
-			fp.IaC.HasCompliantUnconditionalCFNKMS = true
-		} else {
-			fp.IaC.HasCompliantConditionalCFNKMS = true
-		}
+	if d.Reason == "" && pol.IsCompliantPosture(d.Posture) && condState == cfnCondTrue {
+		fp.IaC.HasCompliantUnconditionalCFNKMS = true
 	}
 	*assets = append(*assets, model.Asset{
 		BomRef:    fmt.Sprintf("alg:%s:%d:cfn-kms-%s", relPath, lineNo, strings.ToLower(spec)),

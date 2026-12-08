@@ -67,8 +67,22 @@ func VerifyFileRemediationWithTree(
 		var resolvedAssets []model.Asset
 		effPosture := ScanResolvedSSHConfig(resolved, pol, &resolvedAssets)
 		headPosture.SSH = effPosture.SSH
-		headPosture.Findings = effPosture.Findings
-		headAssets = resolvedAssets
+		mergedFindings := make([]model.Finding, 0, len(headPosture.Findings)+len(effPosture.Findings))
+		for _, f := range headPosture.Findings {
+			if f.RuleID != policy.RuleSSHKEX && f.RuleID != policy.RuleSSHAuth {
+				mergedFindings = append(mergedFindings, f)
+			}
+		}
+		mergedFindings = append(mergedFindings, effPosture.Findings...)
+		headPosture.Findings = mergedFindings
+		mergedAssets := make([]model.Asset, 0, len(headAssets)+len(resolvedAssets))
+		for _, a := range headAssets {
+			if !strings.Contains(a.BomRef, ":ssh-") {
+				mergedAssets = append(mergedAssets, a)
+			}
+		}
+		mergedAssets = append(mergedAssets, resolvedAssets...)
+		headAssets = mergedAssets
 	}
 
 	ruleSet := make(map[model.RuleID]bool, len(targetRules))

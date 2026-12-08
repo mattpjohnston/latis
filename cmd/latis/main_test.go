@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -163,7 +164,20 @@ func TestCLITopLevelExitCodes(t *testing.T) {
 		assertExitCode(t, runLatis(t, workDir, "version"), 0)
 	})
 	t.Run("help_exit_0", func(t *testing.T) {
-		assertExitCode(t, runLatis(t, workDir, "help"), 0)
+		res := runLatis(t, workDir, "help")
+		assertExitCode(t, res, 0)
+		if !strings.Contains(res.stderr, "planner") || !strings.Contains(res.stderr, "migration") {
+			t.Fatalf("expected usage banner to mention planner and migration, got:\n%s", res.stderr)
+		}
+	})
+	t.Run("subcommand_help_exit_0_clean", func(t *testing.T) {
+		for _, sub := range []string{"scan", "migrate", "plan"} {
+			res := runLatis(t, workDir, sub, "--help")
+			assertExitCode(t, res, 0)
+			if strings.Contains(res.stderr, "flag: help requested") {
+				t.Fatalf("latis %s --help leaked flag.ErrHelp error:\n%s", sub, res.stderr)
+			}
+		}
 	})
 }
 
@@ -661,6 +675,70 @@ func TestCLIMigrateExitCodes(t *testing.T) {
 
 	t.Run("missing_plan_exit_1", func(t *testing.T) {
 		assertExitCode(t, runLatis(t, workDir, "migrate", workDir, "--dry-run", "--plan", filepath.Join(workDir, "missing.json")), 1)
+	})
+
+	t.Run("report_flag_and_markdown_failure_evidence", func(t *testing.T) {
+		repo := initRepo(t, "report-md-repo")
+		reportPath := filepath.Join(workDir, "migrate-report.json")
+		res := runLatis(t, workDir, "migrate", repo, "--step", "w2-tls-proxy", "--max-retries", "1", "--json=false", "--report", reportPath, "--agent-cmd", "true")
+		assertExitCode(t, res, 1)
+
+		if !strings.Contains(res.stdout, "# Latis PQC Migration Report") || !strings.Contains(res.stdout, "## Failure & Plateau Evidence") {
+			t.Fatalf("expected Markdown report with failure evidence on stdout, got:\n%s", res.stdout)
+		}
+		if !strings.Contains(res.stderr, "latis migrate: step w2-tls-proxy") {
+			t.Fatalf("expected progress output on stderr, got:\n%s", res.stderr)
+		}
+
+		raw, err := os.ReadFile(reportPath)
+		if err != nil {
+			t.Fatalf("read --report %s: %v", reportPath, err)
+		}
+		var rep struct {
+			Steps []struct {
+				ID       string `json:"id"`
+				Status   string `json:"status"`
+				Attempts []struct {
+					FailureFingerprint string `json:"failure_fingerprint"`
+				} `json:"attempts"`
+			} `json:"steps"`
+		}
+		if err := json.Unmarshal(raw, &rep); err != nil {
+			t.Fatalf("parse --report JSON: %v\n%s", err, string(raw))
+		}
+		if len(rep.Steps) != 1 || rep.Steps[0].ID != "w2-tls-proxy" || rep.Steps[0].Status != "plateau" || len(rep.Steps[0].Attempts) == 0 || rep.Steps[0].Attempts[0].FailureFingerprint == "" {
+			t.Fatalf("unexpected --report JSON contents: %+v", rep)
+		}
+	})
+
+	t.Run("agent_timeout_flag_cancels_hanging_command", func(t *testing.T) {
+		repo := initRepo(t, "timeout-repo")
+		res := runLatis(t, workDir, "migrate", repo, "--step", "w2-tls-proxy", "--max-retries", "0", "--agent-timeout", "150ms", "--agent-cmd", "sleep 10")
+		assertExitCode(t, res, 1)
+		if !strings.Contains(res.stdout, "timed out") {
+			t.Fatalf("expected timeout error in migrate JSON output, got:\n%s", res.stdout)
+		}
+	})
+
+	t.Run("targets_csv_splits_cleanly", func(t *testing.T) {
+		repo := initRepo(t, "targets-csv-repo")
+		res := runLatis(t, workDir, "migrate", repo, "--dry-run", "--targets", "nginx/, ssh/")
+		assertExitCode(t, res, 0)
+		var rep struct {
+			Steps []struct {
+				ID string `json:"id"`
+			} `json:"steps"`
+		}
+		if err := json.Unmarshal([]byte(res.stdout), &rep); err != nil {
+			t.Fatalf("parse migrate JSON: %v\n%s", err, res.stdout)
+		}
+		if len(rep.Steps) != 2 {
+			t.Fatalf("expected 2 steps matched by CSV --targets, got %+v", rep.Steps)
+		}
+	})
+
+	t.Run("invalid_agent_timeout_exit_2", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "migrate", workDir, "--agent-timeout", "0s"), 2)
 	})
 
 	t.Run("unknown_flag_exit_2", func(t *testing.T) {

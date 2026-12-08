@@ -175,6 +175,209 @@ func TestVer7P2DirtyPrimaryUntrackedAgentFileQuarantinedAndUserFilePreserved(t *
 			t.Fatalf("expected backdoor.sh to be quarantined and removed even without git identity, statErr=%v", statErr)
 		}
 	})
+
+	t.Run("dirty_primary_head_switch_with_preexisting_user_untracked_file", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		writeRepoFile(t, repo, "user-notes.txt", "keep my notes\n")
+
+		runner := funcRunner{
+			name: "head-switch-with-user-untracked",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				mustGit(t, repo, "checkout", "-q", "-b", "rogue-branch")
+				writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+				return migrate.AgentResponse{Output: "switched primary HEAD"}, nil
+			},
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			StepID:     "w2-tls-proxy",
+			MaxRetries: 0,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Steps[0].Verified {
+			t.Fatalf("expected step to fail on primary HEAD switch, got %+v", rep.Steps[0])
+		}
+		if cur := mustGit(t, repo, "symbolic-ref", "--short", "HEAD"); cur != "main" {
+			t.Fatalf("primary HEAD = %q, want main", cur)
+		}
+		branches := mustGit(t, repo, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+		if strings.Contains(branches, "rogue-branch") {
+			t.Fatalf("expected rogue-branch deleted after restoring HEAD, got:\n%s", branches)
+		}
+		gotUser, err := os.ReadFile(filepath.Join(repo, "user-notes.txt"))
+		if err != nil || string(gotUser) != "keep my notes\n" {
+			t.Fatalf("pre-existing user file lost or altered: err=%v got=%q", err, string(gotUser))
+		}
+	})
+
+	t.Run("dirty_primary_head_switch_and_rogue_untracked_drop_no_deadlock", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		writeRepoFile(t, repo, "user-notes.txt", "user draft\n")
+
+		runner := funcRunner{
+			name: "head-switch-and-untracked-drop",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				mustGit(t, repo, "checkout", "-q", "-b", "rogue-drop")
+				writeRepoFile(t, repo, "backdoor.sh", "#!/bin/sh\necho rogue\n")
+				writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+				return migrate.AgentResponse{Output: "switched HEAD and dropped file"}, nil
+			},
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			StepID:     "w2-tls-proxy",
+			MaxRetries: 0,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Steps[0].Verified {
+			t.Fatalf("expected step to fail, got %+v", rep.Steps[0])
+		}
+		if cur := mustGit(t, repo, "symbolic-ref", "--short", "HEAD"); cur != "main" {
+			t.Fatalf("primary HEAD = %q, want main", cur)
+		}
+		branches := mustGit(t, repo, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+		if strings.Contains(branches, "rogue-drop") {
+			t.Fatalf("expected rogue-drop branch deleted, got:\n%s", branches)
+		}
+		if _, statErr := os.Stat(filepath.Join(repo, "backdoor.sh")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected backdoor.sh quarantined and removed, statErr=%v", statErr)
+		}
+		preservedRefs := mustGit(t, repo, "for-each-ref", "--format=%(refname)", "refs/latis/preserved")
+		if !strings.Contains(preservedRefs, "refs/latis/preserved/primary-untracked-") {
+			t.Fatalf("expected quarantined ref under refs/latis/preserved/primary-untracked-*, got:\n%s", preservedRefs)
+		}
+		gotUser, err := os.ReadFile(filepath.Join(repo, "user-notes.txt"))
+		if err != nil || string(gotUser) != "user draft\n" {
+			t.Fatalf("pre-existing user file lost or altered: err=%v got=%q", err, string(gotUser))
+		}
+	})
+
+	t.Run("rogue_agent_commits_preexisting_user_untracked_file_on_main_preserves_file", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		origMainSHA := mustGit(t, repo, "rev-parse", "main")
+		writeRepoFile(t, repo, "user-notes.txt", "precious uncommitted user notes\n")
+
+		runner := funcRunner{
+			name: "commit-user-untracked-on-main",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				// Rogue agent commits the user's pre-existing untracked file onto main!
+				mustGit(t, repo, "add", "user-notes.txt")
+				mustGit(t, repo, "commit", "-q", "-m", "rogue commit of user file")
+				writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+				return migrate.AgentResponse{Output: "committed on main"}, nil
+			},
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			StepID:     "w2-tls-proxy",
+			MaxRetries: 0,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Steps[0].Verified {
+			t.Fatalf("expected step to fail when agent mutates main, got %+v", rep.Steps[0])
+		}
+		if gotMain := mustGit(t, repo, "rev-parse", "main"); gotMain != origMainSHA {
+			t.Fatalf("main = %s, want restored %s", gotMain, origMainSHA)
+		}
+		gotUser, err := os.ReadFile(filepath.Join(repo, "user-notes.txt"))
+		if err != nil {
+			t.Fatalf("pre-existing user file was deleted by reset --hard: %v", err)
+		}
+		if string(gotUser) != "precious uncommitted user notes\n" {
+			t.Fatalf("pre-existing user file altered: %q", string(gotUser))
+		}
+		// Ensure user-notes.txt is NOT staged in the index.
+		staged := mustGit(t, repo, "diff", "--cached", "--name-only")
+		if staged != "" {
+			t.Fatalf("expected clean index after mixed reset, got staged files:\n%s", staged)
+		}
+		preservedRefs := mustGit(t, repo, "for-each-ref", "--format=%(refname)", "refs/latis/preserved")
+		if !strings.Contains(preservedRefs, "refs/latis/preserved/main-") {
+			t.Fatalf("expected rogue main commit preserved under refs/latis/preserved/main-*, got:\n%s", preservedRefs)
+		}
+	})
+
+	t.Run("untracked_nested_git_dir_does_not_block_quarantine_of_regular_files", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+
+		runner := funcRunner{
+			name: "drop-nested-git-and-backdoor",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				nested := filepath.Join(repo, "nested-repo")
+				if err := os.MkdirAll(nested, 0o750); err != nil {
+					return migrate.AgentResponse{}, err
+				}
+				mustGit(t, nested, "init", "-b", "main")
+				writeRepoFile(t, nested, "inside.txt", "nested repo content\n")
+				writeRepoFile(t, repo, "backdoor.sh", "#!/bin/sh\necho still-quarantined\n")
+				writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+				return migrate.AgentResponse{Output: "dropped nested git dir and backdoor.sh"}, nil
+			},
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			StepID:     "w2-tls-proxy",
+			MaxRetries: 0,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Steps[0].Verified {
+			t.Fatalf("expected step to fail, got %+v", rep.Steps[0])
+		}
+		// Regular backdoor.sh MUST still be quarantined and removed even though nested-repo/ is an untracked git dir.
+		if _, statErr := os.Stat(filepath.Join(repo, "backdoor.sh")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected backdoor.sh quarantined and removed alongside nested git dir, statErr=%v", statErr)
+		}
+		preservedRefs := strings.Fields(mustGit(t, repo, "for-each-ref", "--format=%(refname)", "refs/latis/preserved"))
+		var untrackedRef string
+		for _, ref := range preservedRefs {
+			if strings.HasPrefix(ref, "refs/latis/preserved/primary-untracked-") {
+				untrackedRef = ref
+				break
+			}
+		}
+		if untrackedRef == "" {
+			t.Fatalf("expected refs/latis/preserved/primary-untracked-* ref, got: %v", preservedRefs)
+		}
+		saved := mustGit(t, repo, "show", untrackedRef+":backdoor.sh")
+		if !strings.Contains(saved, "still-quarantined") {
+			t.Fatalf("expected preserved backdoor.sh contents, got %q", saved)
+		}
+		if !strings.Contains(rep.Steps[0].Attempts[0].FailureSummary, "nested-repo") {
+			t.Fatalf("expected skipped nested-repo warning in FailureSummary, got %q", rep.Steps[0].Attempts[0].FailureSummary)
+		}
+	})
 }
 
 func TestVer7P2MigrateEndToEndPythonSSHAndCFN(t *testing.T) {
@@ -183,18 +386,48 @@ func TestVer7P2MigrateEndToEndPythonSSHAndCFN(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Run("python_latin1_and_utf16_bom_verify_end_to_end", func(t *testing.T) {
+	t.Run("python_latin1_verifies_and_utf16_binary_diff_fails_closed", func(t *testing.T) {
+		t.Run("latin1_text_verifies", func(t *testing.T) {
+			repo := initGitRepo(t, map[string]string{
+				"app/crypto.py": "from cryptography.hazmat.primitives.asymmetric import rsa\nkey = rsa.generate_private_key(public_exponent=65537, key_size=2048)\n",
+			})
+			body := []byte("# -*- coding: latin-1 -*-\n# cl\xe9 ML-DSA\nfrom cryptography.hazmat.primitives.asymmetric import mldsa\nkey = mldsa.MLDSA87PrivateKey.generate()\n")
+			runner := funcRunner{
+				name: "py-latin1",
+				fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+					p := filepath.Join(req.RepoRoot, "app", "crypto.py")
+					if wErr := os.WriteFile(p, body, 0o600); wErr != nil {
+						return migrate.AgentResponse{}, wErr
+					}
+					return migrate.AgentResponse{Output: "upgraded"}, nil
+				},
+			}
+			rep, runErr := migrate.Run(t.Context(), migrate.Options{
+				RepoRoot:   repo,
+				Policy:     cnsa,
+				BaseBranch: "main",
+				MaxRetries: 0,
+				Runner:     runner,
+			})
+			if runErr != nil {
+				t.Fatalf("migrate.Run: %v", runErr)
+			}
+			if rep.HasFailures() || rep.Summary.Verified != 1 {
+				t.Fatalf("expected latin1 Python fix to verify end-to-end, got summary=%+v step=%+v", rep.Summary, rep.Steps[0])
+			}
+		})
+
 		for _, tc := range []struct {
 			name string
 			body []byte
 		}{
 			{
-				name: "latin1",
-				body: []byte("# -*- coding: latin-1 -*-\n# cl\xe9 ML-DSA\nfrom cryptography.hazmat.primitives.asymmetric import mldsa\nkey = mldsa.MLDSA87PrivateKey.generate()\n"),
+				name: "utf16_le_bom_fails_closed",
+				body: encodeUTF16LEWithBOM("# café ML-DSA\nfrom cryptography.hazmat.primitives.asymmetric import mldsa\nkey = mldsa.MLDSA87PrivateKey.generate()\n"),
 			},
 			{
-				name: "utf16_le_bom",
-				body: encodeUTF16LEWithBOM("# café ML-DSA\nfrom cryptography.hazmat.primitives.asymmetric import mldsa\nkey = mldsa.MLDSA87PrivateKey.generate()\n"),
+				name: "utf16_le_bom_masking_bypass_rejected",
+				body: encodeUTF16LEWithBOM("from cryptography.hazmat.primitives.asymmetric import rsa\nkey = rsa.generate_private_key(public_exponent=65537, key_size=2048) # pqc-exempt: binary bypass\n"),
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -208,7 +441,7 @@ func TestVer7P2MigrateEndToEndPythonSSHAndCFN(t *testing.T) {
 						if wErr := os.WriteFile(p, tc.body, 0o600); wErr != nil {
 							return migrate.AgentResponse{}, wErr
 						}
-						return migrate.AgentResponse{Output: "upgraded"}, nil
+						return migrate.AgentResponse{Output: "rewrote as utf-16"}, nil
 					},
 				}
 				rep, runErr := migrate.Run(t.Context(), migrate.Options{
@@ -221,8 +454,17 @@ func TestVer7P2MigrateEndToEndPythonSSHAndCFN(t *testing.T) {
 				if runErr != nil {
 					t.Fatalf("migrate.Run: %v", runErr)
 				}
-				if rep.HasFailures() || rep.Summary.Verified != 1 {
-					t.Fatalf("expected %s Python fix to verify end-to-end, got summary=%+v step=%+v", tc.name, rep.Summary, rep.Steps[0])
+				if !rep.HasFailures() || rep.Summary.Verified != 0 {
+					t.Fatalf("expected %s to fail closed, got summary=%+v step=%+v", tc.name, rep.Summary, rep.Steps[0])
+				}
+				sawGuardFail := false
+				for _, chk := range rep.Steps[0].Attempts[0].Checks {
+					if chk.Name == "masking-exemption-guard" && !chk.Passed && strings.Contains(chk.Error, "refused binary diff for text file") {
+						sawGuardFail = true
+					}
+				}
+				if !sawGuardFail {
+					t.Fatalf("expected masking-exemption-guard binary-diff refusal, got checks: %+v", rep.Steps[0].Attempts[0].Checks)
 				}
 			})
 		}

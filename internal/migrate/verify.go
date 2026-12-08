@@ -389,12 +389,62 @@ func checkTargetIntegrityAtTree(ctx context.Context, repoRoot string, step plan.
 	}
 }
 
+func isExpectedBinaryExt(rel string) bool {
+	switch strings.ToLower(path.Ext(filepath.ToSlash(rel))) {
+	case ".der", ".p12", ".pfx", ".jks", ".keystore", ".bks":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractBinaryDiffPath(line string) (string, bool) {
+	if !strings.HasPrefix(line, "Binary files ") || !strings.HasSuffix(line, " differ") {
+		return "", false
+	}
+	body := strings.TrimSuffix(strings.TrimPrefix(line, "Binary files "), " differ")
+	idx := strings.LastIndex(body, " and ")
+	if idx < 0 {
+		return "", true
+	}
+	right := strings.TrimSpace(body[idx+len(" and "):])
+	left := strings.TrimSpace(body[:idx])
+	for _, side := range []string{right, left} {
+		side = strings.Trim(side, `"`)
+		if strings.HasPrefix(side, "b/") {
+			return filepath.ToSlash(strings.TrimPrefix(side, "b/")), true
+		}
+		if strings.HasPrefix(side, "a/") {
+			return filepath.ToSlash(strings.TrimPrefix(side, "a/")), true
+		}
+	}
+	return "", true
+}
+
 func checkMaskingExemptionsAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA string, changed []string) CheckResult {
 	violations := []string{}
 	for _, rel := range changed {
 		if filepath.ToSlash(rel) == ".latis/feedback.json" {
 			violations = append(violations, "modified .latis/feedback.json waiver ledger")
 		}
+	}
+
+	binaryReported := map[string]bool{}
+	binaryFiles, binErr := gitDiffBinaryFiles(ctx, repoRoot, baseSHA, headCommitSHA)
+	if binErr != nil {
+		return CheckResult{
+			Name:   "masking-exemption-guard",
+			Passed: false,
+			Error:  fmt.Sprintf("inspect diff for binary files: %v", binErr),
+		}
+	}
+	for _, rel := range binaryFiles {
+		norm := filepath.ToSlash(rel)
+		if isExpectedBinaryExt(norm) {
+			continue
+		}
+		binaryReported[norm] = true
+		violations = append(violations, fmt.Sprintf("refused binary diff for text file %s (cannot inspect for inline masking exemptions)", norm))
 	}
 
 	diffText, err := gitDiffUnifiedZero(ctx, repoRoot, baseSHA, headCommitSHA)
@@ -408,6 +458,24 @@ func checkMaskingExemptionsAtCommit(ctx context.Context, repoRoot, baseSHA, head
 
 	curFile := ""
 	for _, line := range strings.Split(diffText, "\n") {
+		if binPath, isBin := extractBinaryDiffPath(line); isBin {
+			target := binPath
+			if target == "" {
+				target = curFile
+			}
+			if target == "" {
+				if !binaryReported["<unknown>"] {
+					binaryReported["<unknown>"] = true
+					violations = append(violations, "refused binary diff for text file (cannot inspect for inline masking exemptions)")
+				}
+				continue
+			}
+			if !isExpectedBinaryExt(target) && !binaryReported[target] {
+				binaryReported[target] = true
+				violations = append(violations, fmt.Sprintf("refused binary diff for text file %s (cannot inspect for inline masking exemptions)", target))
+			}
+			continue
+		}
 		if strings.HasPrefix(line, "+++ b/") {
 			curFile = strings.TrimPrefix(line, "+++ b/")
 			continue
@@ -687,7 +755,7 @@ func (g *gitSSHTree) ReadEntry(rel string) ([]byte, bool, string, error) {
 		return nil, false, "", fmt.Errorf("unable to read %s from bound tree %s", norm, shortSHA(g.treeSHA))
 	}
 	if mode == "120000" {
-		return nil, true, strings.TrimSpace(string(data)), nil
+		return nil, true, string(data), nil
 	}
 	if mode != "100644" && mode != "100755" {
 		return nil, false, "", fmt.Errorf("unsupported git mode %s for SSH include %s", mode, norm)
@@ -741,11 +809,19 @@ func verifySSHDConfigCheckAtTree(ctx context.Context, repoRoot, rel string, step
 		}
 	}
 
+	resolvedPaths := map[string]bool{norm: true}
+	collectResolvedSSHPaths(resolved, resolvedPaths)
+	sshRoot := path.Dir(norm)
+
 	needKEX := step.ID == "w2-ssh-kex" || slices.Contains(step.Rules, policy.RuleSSHKEX)
 	needHostKey := false
 	needPubkey := false
 	for _, f := range step.Findings {
-		if filepath.ToSlash(f.File) != norm {
+		fRel := strings.TrimPrefix(filepath.ToSlash(f.File), "./")
+		matchesConfig := fRel == norm || resolvedPaths[fRel] ||
+			(sshRoot != "." && strings.HasPrefix(fRel, sshRoot+"/")) ||
+			(sshRoot == "." && strings.HasPrefix(fRel, "sshd_config.d/"))
+		if !matchesConfig {
 			continue
 		}
 		if f.RuleID == policy.RuleSSHKEX {
@@ -871,6 +947,20 @@ func verifySSHDConfigCheckAtTree(ctx context.Context, repoRoot, rel string, step
 		Passed:  len(failures) == 0,
 		Output:  strings.Join(outputs, "; "),
 		Error:   strings.Join(failures, "; "),
+	}
+}
+
+func collectResolvedSSHPaths(node *scanner.ResolvedSSHFile, out map[string]bool) {
+	if node == nil {
+		return
+	}
+	if node.RelPath != "" {
+		out[strings.TrimPrefix(filepath.ToSlash(node.RelPath), "./")] = true
+	}
+	for _, group := range node.Includes {
+		for _, child := range group {
+			collectResolvedSSHPaths(child, out)
+		}
 	}
 }
 

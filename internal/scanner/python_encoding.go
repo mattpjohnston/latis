@@ -2,11 +2,9 @@ package scanner
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 	"regexp"
 	"strings"
-	"unicode/utf16"
 	"unicode/utf8"
 
 	"golang.org/x/text/encoding/charmap"
@@ -39,7 +37,6 @@ var pythonAllowedCharmaps = map[string]*charmap.Charmap{
 	"l1":           charmap.ISO8859_1,
 	"iso-8859-1":   charmap.ISO8859_1,
 	"iso8859-1":    charmap.ISO8859_1,
-	"iso-latin-1":  charmap.ISO8859_1,
 	"cp819":        charmap.ISO8859_1,
 	"iso-8859-2":   charmap.ISO8859_2,
 	"iso8859-2":    charmap.ISO8859_2,
@@ -119,25 +116,23 @@ var pythonAllowedCharmaps = map[string]*charmap.Charmap{
 	"cp874":        charmap.Windows874,
 	"windows-874":  charmap.Windows874,
 	"koi8-r":       charmap.KOI8R,
-	"koi8r":        charmap.KOI8R,
 	"koi8-u":       charmap.KOI8U,
-	"koi8u":        charmap.KOI8U,
 	"mac-roman":    charmap.Macintosh,
 	"macroman":     charmap.Macintosh,
 	"macintosh":    charmap.Macintosh,
 }
 
 // decodePythonSource decodes a Python source file to newline-normalized UTF-8 following
-// PEP 263 and CPython's tokenize.detect_encoding rules, plus BOM-prefixed UTF-16 LE/BE.
+// PEP 263 and CPython's tokenize.detect_encoding rules.
 //
 // It enforces:
 //   - UTF-8 BOM only permits no cookie or a utf-8 / utf-8-sig cookie (matching CPython).
-//   - UTF-16 LE/BE BOM strictly decodes UTF-16 without unpaired surrogates or U+0000 and
-//     rejects any conflicting coding cookie. UTF-16 without a BOM fails closed.
+//   - UTF-16 and UTF-32 BOMs fail closed (PEP 263 requires ASCII-compatible encodings;
+//     CPython rejects UTF-16 source files with SyntaxError on null bytes).
 //   - Line 2 is inspected for a coding cookie only when line 1 is blank or a '#' comment
 //     (preventing cookies hidden inside strings, code, or line continuations from activating).
-//   - Only codecs in the explicit ASCII-compatible allow-list (plus UTF-8 and BOM-prefixed
-//     UTF-16) are accepted; unknown, non-text, escape, or stateful codecs fail closed.
+//   - Only codecs in the explicit CPython ASCII-compatible allow-list (plus UTF-8/ASCII)
+//     are accepted; unknown, non-text, escape, or stateful codecs fail closed.
 //   - Undecodable bytes and embedded NUL bytes fail closed.
 func decodePythonSource(data []byte) ([]byte, error) {
 	if len(data) == 0 {
@@ -149,11 +144,8 @@ func decodePythonSource(data []byte) ([]byte, error) {
 		return nil, fmt.Errorf("unsupported UTF-32 BOM encoding (PEP 263)")
 	}
 
-	if bytes.HasPrefix(data, utf16LEBOM) {
-		return decodePythonUTF16BOM(data[2:], binary.LittleEndian, "utf-16-le")
-	}
-	if bytes.HasPrefix(data, utf16BEBOM) {
-		return decodePythonUTF16BOM(data[2:], binary.BigEndian, "utf-16-be")
+	if bytes.HasPrefix(data, utf16LEBOM) || bytes.HasPrefix(data, utf16BEBOM) {
+		return nil, fmt.Errorf("unsupported UTF-16 BOM encoding (PEP 263 requires ASCII-compatible encodings)")
 	}
 
 	hasUTF8BOM := false
@@ -196,7 +188,7 @@ func decodePythonSource(data []byte) ([]byte, error) {
 		}
 		return normalizePythonNewlines(payload), nil
 
-	case "ascii", "us-ascii", "usascii", "646", "ansi-x3.4-1968":
+	case "ascii", "us-ascii", "646", "ansi-x3.4-1968":
 		for i, b := range payload {
 			if b >= 0x80 {
 				return nil, fmt.Errorf("non-ASCII byte 0x%02x at offset %d for PEP 263 encoding %q", b, i, rawEnc)
@@ -215,47 +207,6 @@ func decodePythonSource(data []byte) ([]byte, error) {
 		return nil, err
 	}
 	return normalizePythonNewlines(decoded), nil
-}
-
-func decodePythonUTF16BOM(payload []byte, order binary.ByteOrder, label string) ([]byte, error) {
-	if len(payload)%2 != 0 {
-		return nil, fmt.Errorf("truncated %s payload with odd byte length (PEP 263)", label)
-	}
-	out := make([]byte, 0, len(payload))
-	for i := 0; i < len(payload); i += 2 {
-		u := order.Uint16(payload[i : i+2])
-		if u == 0 {
-			return nil, fmt.Errorf("null code point in %s Python source (PEP 263)", label)
-		}
-		if u >= 0xD800 && u <= 0xDBFF {
-			if i+2 >= len(payload) {
-				return nil, fmt.Errorf("unpaired high surrogate in %s Python source (PEP 263)", label)
-			}
-			low := order.Uint16(payload[i+2 : i+4])
-			if low < 0xDC00 || low > 0xDFFF {
-				return nil, fmt.Errorf("invalid surrogate pair in %s Python source (PEP 263)", label)
-			}
-			i += 2
-			out = utf8.AppendRune(out, utf16.DecodeRune(rune(u), rune(low)))
-			continue
-		}
-		if u >= 0xDC00 && u <= 0xDFFF {
-			return nil, fmt.Errorf("unpaired low surrogate in %s Python source (PEP 263)", label)
-		}
-		out = utf8.AppendRune(out, rune(u))
-	}
-
-	if rawEnc, hasCookie := findPythonCodingCookie(out); hasCookie {
-		norm := normalizePythonEncodingName(rawEnc)
-		compatible := norm == "utf-16" || norm == "utf16" ||
-			(label == "utf-16-le" && (norm == "utf-16-le" || norm == "utf16le")) ||
-			(label == "utf-16-be" && (norm == "utf-16-be" || norm == "utf16be"))
-		if !compatible {
-			return nil, fmt.Errorf("%s BOM conflicts with PEP 263 coding cookie %q", label, rawEnc)
-		}
-	}
-
-	return normalizePythonNewlines(out), nil
 }
 
 func decodeStrictCharmap(src []byte, cm *charmap.Charmap, rawEnc string) ([]byte, error) {

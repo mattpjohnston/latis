@@ -6,8 +6,10 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
@@ -93,6 +95,9 @@ func (m *MapSSHTree) ReadEntry(rel string) ([]byte, bool, string, error) {
 // RootSSHTree implements SSHFileTree over a directory on disk confined by os.OpenRoot.
 type RootSSHTree struct {
 	rootDir string
+	mu      sync.Mutex
+	loaded  bool
+	paths   []string
 }
 
 // NewRootSSHTree creates a directory-confined SSHFileTree rooted at rootDir.
@@ -102,6 +107,11 @@ func NewRootSSHTree(rootDir string) *RootSSHTree {
 
 // ListPaths implements SSHFileTree.
 func (r *RootSSHTree) ListPaths() ([]string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.loaded {
+		return r.paths, nil
+	}
 	var out []string
 	err := filepath.WalkDir(r.rootDir, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -113,7 +123,7 @@ func (r *RootSSHTree) ListPaths() ([]string, error) {
 			return nil
 		}
 		if d.IsDir() {
-			if d.Name() == ".git" {
+			if p != r.rootDir && skipDirs[d.Name()] {
 				return filepath.SkipDir
 			}
 			return nil
@@ -129,7 +139,9 @@ func (r *RootSSHTree) ListPaths() ([]string, error) {
 		return nil, err
 	}
 	sort.Strings(out)
-	return out, nil
+	r.paths = out
+	r.loaded = true
+	return r.paths, nil
 }
 
 // ReadEntry implements SSHFileTree using os.Lstat on every path component and os.OpenRoot
@@ -197,17 +209,42 @@ func ResolveSSHConfig(mainRel string, mainData []byte, tree SSHFileTree) (*Resol
 		return nil, fmt.Errorf("no verified tree available to resolve SSH Include directives")
 	}
 	normMain := strings.TrimPrefix(path.Clean(filepath.ToSlash(mainRel)), "./")
-	sshRoot := path.Dir(normMain)
+	sshRoot := computeSSHRoot(normMain)
 
 	allPaths, err := tree.ListPaths()
 	if err != nil {
 		return nil, fmt.Errorf("list verified tree for SSH Include: %w", err)
 	}
-	sort.Strings(allPaths)
+	if !sort.StringsAreSorted(allPaths) {
+		allPaths = slices.Clone(allPaths)
+		sort.Strings(allPaths)
+	}
 
 	inStack := map[string]bool{normMain: true}
 	visits := 0
 	return resolveSSHFile(normMain, mainData, sshRoot, tree, allPaths, 0, inStack, &visits)
+}
+
+// computeSSHRoot maps the entry config path to its virtual /etc/ssh root inside the tree.
+// If normMain lives inside a sshd_config.d/ or ssh_config.d/ drop-in directory (e.g.
+// etc/ssh/sshd_config.d/00-entry.conf), sshRoot is the parent of the .d directory so
+// relative Include patterns (like `Include sshd_config.d/nested/*.conf`) resolve the way
+// OpenSSH resolves them relative to /etc/ssh.
+func computeSSHRoot(normMain string) string {
+	dir := path.Dir(normMain)
+	if dir == "." || dir == "" {
+		return "."
+	}
+	parts := strings.Split(dir, "/")
+	for i := len(parts) - 1; i >= 0; i-- {
+		if strings.EqualFold(parts[i], "sshd_config.d") || strings.EqualFold(parts[i], "ssh_config.d") {
+			if i == 0 {
+				return "."
+			}
+			return strings.Join(parts[:i], "/")
+		}
+	}
+	return dir
 }
 
 func resolveSSHFile(
@@ -232,8 +269,7 @@ func resolveSSHFile(
 	}
 
 	for idx, line := range lines {
-		kw, _, ok := parseSSHDirective(line)
-		if !ok || kw != "include" {
+		if !isSSHIncludeLine(line) {
 			continue
 		}
 		if hasSSHControlChar(line) {
@@ -318,8 +354,14 @@ func parseSSHIncludePatterns(line string) ([]string, error) {
 			k++
 		}
 		rest = rest[k:]
-		if len(rest) == 0 || rest[0] == '#' {
+		if len(rest) == 0 {
 			break
+		}
+		if rest[0] == '#' {
+			return nil, fmt.Errorf("unquoted '#' is not permitted in Include directive")
+		}
+		if rest[0] == '\'' {
+			return nil, fmt.Errorf("single-quoted arguments are not supported in Include directive")
 		}
 		if rest[0] == '"' {
 			end := strings.IndexByte(rest[1:], '"')
@@ -330,12 +372,23 @@ func parseSSHIncludePatterns(line string) ([]string, error) {
 			if pat == "" {
 				return nil, fmt.Errorf("empty quoted pattern in Include directive")
 			}
-			patterns = append(patterns, pat)
 			rest = rest[end+2:]
+			if len(rest) > 0 && !isSSHWhitespace(rest[0]) {
+				return nil, fmt.Errorf("unexpected trailing characters %q after quoted argument in Include directive", rest)
+			}
+			patterns = append(patterns, pat)
 			continue
 		}
 		end := 0
-		for end < len(rest) && !isSSHWhitespace(rest[end]) && rest[end] != '#' {
+		for end < len(rest) && !isSSHWhitespace(rest[end]) {
+			switch rest[end] {
+			case '#':
+				return nil, fmt.Errorf("unquoted '#' is not permitted in Include directive")
+			case '\'':
+				return nil, fmt.Errorf("single-quoted arguments are not supported in Include directive")
+			case '"':
+				return nil, fmt.Errorf("mid-token double quote is not supported in Include directive")
+			}
 			end++
 		}
 		pat := rest[:end]
@@ -555,233 +608,16 @@ func (r *ResolvedSSHFile) Materialize(dir string) (string, error) {
 //     findings so included non-compliant configs always fail closed.
 func ScanResolvedSSHConfig(root *ResolvedSSHFile, pol policy.Policy, assets *[]model.Asset) model.FilePosture {
 	fp := model.FilePosture{File: root.RelPath}
-	state := &sshEffectiveState{}
-	scanResolvedSSHNode(root, 0, false, pol, state, &fp, assets)
-
-	if state.hasAnySSHDirective && !state.hasGlobalPubkeyDirective && pol.RequireSSHPubkeyPinning &&
-		strings.Contains(strings.ToLower(filepath.Base(root.RelPath)), "sshd_config") {
-		fp.SSH.PubkeyOmitted = true
-		fp.Findings = append(fp.Findings, model.Finding{
-			Fingerprint: policy.Fingerprint(policy.RuleSSHAuth, root.RelPath, "ssh-pubkey-omitted"),
-			RuleID:      policy.RuleSSHAuth,
-			File:        root.RelPath,
-			Line:        1,
-			Message:     "OpenSSH sshd_config omits PubkeyAcceptedAlgorithms (user-key authentication defaults to classical algorithms)",
-			Remediation: "Add explicit `PubkeyAcceptedAlgorithms` once client fleet supports composite ML-DSA or P-384 user keys.",
-			Severity:    model.SeverityNote,
-			Posture:     model.PostureStopgap,
-			IsTest:      isTestPath(root.RelPath),
+	state := &sshEvalState{}
+	var walk func(node *ResolvedSSHFile, depth int, parentInMatch bool)
+	walk = func(node *ResolvedSSHFile, depth int, parentInMatch bool) {
+		evalSSHDirectives(node.RelPath, node.Lines, parentInMatch, depth > 0, pol, state, &fp, assets, func(lineIdx int, inMatchBlock bool) {
+			for _, child := range node.Includes[lineIdx] {
+				walk(child, depth+1, inMatchBlock)
+			}
 		})
 	}
+	walk(root, 0, false)
+	finalizeSSHPubkeyOmitted(root.RelPath, pol, state, &fp)
 	return fp
-}
-
-type sshEffectiveState struct {
-	hasAnySSHDirective       bool
-	hasGlobalPubkeyDirective bool
-	seenGlobalKex            bool
-	seenGlobalHostKey        bool
-	seenGlobalPubkey         bool
-}
-
-func scanResolvedSSHNode(
-	node *ResolvedSSHFile,
-	depth int,
-	parentInMatch bool,
-	pol policy.Policy,
-	state *sshEffectiveState,
-	fp *model.FilePosture,
-	assets *[]model.Asset,
-) {
-	inMatchBlock := parentInMatch
-	isTest := isTestPath(node.RelPath)
-
-	for idx, line := range node.Lines {
-		lineNo := idx + 1
-		lineHasCtrl := hasSSHControlChar(line)
-		kw, val, ok := parseSSHDirective(line)
-		if !ok {
-			if lineHasCtrl && strings.TrimSpace(line) != "" && !strings.HasPrefix(strings.TrimSpace(line), "#") {
-				fp.SSH.HasControlChar = true
-			}
-			continue
-		}
-		if lineHasCtrl {
-			fp.SSH.HasControlChar = true
-		}
-		if kw == "match" {
-			inMatchBlock = true
-			continue
-		}
-		if kw == "include" {
-			for _, child := range node.Includes[idx] {
-				scanResolvedSSHNode(child, depth+1, inMatchBlock, pol, state, fp, assets)
-			}
-			continue
-		}
-
-		exempt, exemptNote := hasInlineExemption(line)
-		allowPositive := !lineHasCtrl
-		isIncluded := depth > 0
-
-		switch kw {
-		case "kexalgorithms":
-			state.hasAnySSHDirective = true
-			isFirstGlobal := !inMatchBlock && !state.seenGlobalKex
-			if isFirstGlobal {
-				state.seenGlobalKex = true
-			}
-			algos := strings.Split(val, ",")
-			hasMLKEM := false
-			hasSntrup := false
-			for _, a := range algos {
-				la := strings.ToLower(strings.TrimSpace(a))
-				if strings.Contains(la, "mlkem") {
-					hasMLKEM = true
-				} else if strings.Contains(la, "sntrup761") {
-					hasSntrup = true
-				}
-			}
-
-			if hasMLKEM {
-				if isFirstGlobal && allowPositive {
-					fp.SSH.HasMLKEMKEX = true
-					if assets != nil {
-						*assets = append(*assets, model.Asset{
-							BomRef:           fmt.Sprintf("alg:%s:%d:ssh-kex", node.RelPath, lineNo),
-							Name:             val,
-							AssetType:        "algorithm",
-							Primitive:        "kem",
-							File:             node.RelPath,
-							Line:             lineNo,
-							Posture:          model.PosturePQCReady,
-							NISTQuantumLevel: 3,
-						})
-					}
-				}
-				if hasSntrup && !pol.AllowSntrupFallback && (isFirstGlobal || inMatchBlock || isIncluded) {
-					fp.Findings = append(fp.Findings, model.Finding{
-						Fingerprint: policy.Fingerprint(policy.RuleSSHKEX, node.RelPath, "ssh-sntrup:"+val),
-						RuleID:      policy.RuleSSHKEX,
-						File:        node.RelPath,
-						Line:        lineNo,
-						Message:     fmt.Sprintf("OpenSSH KexAlgorithms includes non-NIST fallback sntrup761x25519-sha512 under strict policy: %s", val),
-						Remediation: "Remove `sntrup761x25519-sha512` once all peers run OpenSSH >= 9.9 (`mlkem768x25519-sha256`).",
-						Severity:    model.SeverityWarning,
-						Posture:     model.PostureStopgap,
-						Exempted:    exempt,
-						ExemptNote:  exemptNote,
-						IsTest:      isTest,
-					})
-				}
-			} else if isFirstGlobal || inMatchBlock || isIncluded {
-				fp.SSH.HasClassicalOnlyKEX = true
-				if assets != nil {
-					*assets = append(*assets, model.Asset{
-						BomRef:    fmt.Sprintf("alg:%s:%d:ssh-kex", node.RelPath, lineNo),
-						Name:      val,
-						AssetType: "algorithm",
-						Primitive: "key-agree",
-						File:      node.RelPath,
-						Line:      lineNo,
-						Posture:   model.PostureQuantumVulnerable,
-					})
-				}
-				fp.Findings = append(fp.Findings, model.Finding{
-					Fingerprint: policy.Fingerprint(policy.RuleSSHKEX, node.RelPath, "ssh-kex:"+val),
-					RuleID:      policy.RuleSSHKEX,
-					File:        node.RelPath,
-					Line:        lineNo,
-					Message:     fmt.Sprintf("OpenSSH KexAlgorithms uses classical-only KEX: %s", val),
-					Remediation: "Set `KexAlgorithms mlkem768x25519-sha256` (OpenSSH >= 9.9; optionally keep `sntrup761x25519-sha512` only for OpenSSH 9.0-9.8 transition peers).",
-					Severity:    model.SeverityError,
-					Posture:     model.PostureQuantumVulnerable,
-					Exempted:    exempt,
-					ExemptNote:  exemptNote,
-					IsTest:      isTest,
-				})
-			}
-
-		case "hostkeyalgorithms":
-			state.hasAnySSHDirective = true
-			isFirstGlobal := !inMatchBlock && !state.seenGlobalHostKey
-			if isFirstGlobal {
-				state.seenGlobalHostKey = true
-			}
-			if !inMatchBlock && !isFirstGlobal && !isIncluded {
-				continue
-			}
-			d := pol.EvaluateSSHHostKey(val)
-			if assets != nil {
-				*assets = append(*assets, model.Asset{
-					BomRef:    fmt.Sprintf("alg:%s:%d:ssh-hostkey", node.RelPath, lineNo),
-					Name:      val,
-					AssetType: "algorithm",
-					Primitive: "signature",
-					File:      node.RelPath,
-					Line:      lineNo,
-					Posture:   d.Posture,
-				})
-			}
-			if d.Reason != "" {
-				fp.SSH.HasWeakAuth = true
-				fp.Findings = append(fp.Findings, model.Finding{
-					Fingerprint: policy.Fingerprint(policy.RuleSSHAuth, node.RelPath, "ssh-hostkey:"+val),
-					RuleID:      policy.RuleSSHAuth,
-					File:        node.RelPath,
-					Line:        lineNo,
-					Message:     fmt.Sprintf("OpenSSH HostKeyAlgorithms permits %s", d.Reason),
-					Remediation: "Migrate to OpenSSH 10.6+ composite `ssh-mldsa44-ed25519` / `ssh-mldsa87-p384`, or use `ecdsa-sha2-nistp384` / verified 3072-bit RSA stopgap where peers lag.",
-					Severity:    model.SeverityWarning,
-					Posture:     d.Posture,
-					Exempted:    exempt,
-					ExemptNote:  exemptNote,
-					IsTest:      isTest,
-				})
-			} else if isFirstGlobal && allowPositive && pol.IsCompliantPosture(d.Posture) {
-				fp.SSH.HasCompliantHostKey = true
-			}
-
-		case "pubkeyacceptedalgorithms", "pubkeyacceptedkeytypes":
-			state.hasAnySSHDirective = true
-			isFirstGlobal := !inMatchBlock && !state.seenGlobalPubkey
-			if isFirstGlobal {
-				state.seenGlobalPubkey = true
-				state.hasGlobalPubkeyDirective = true
-			}
-			if !inMatchBlock && !isFirstGlobal && !isIncluded {
-				continue
-			}
-			d := pol.EvaluateSSHPubkey(val)
-			if assets != nil {
-				*assets = append(*assets, model.Asset{
-					BomRef:    fmt.Sprintf("alg:%s:%d:ssh-pubkey", node.RelPath, lineNo),
-					Name:      val,
-					AssetType: "algorithm",
-					Primitive: "signature",
-					File:      node.RelPath,
-					Line:      lineNo,
-					Posture:   d.Posture,
-				})
-			}
-			if d.Reason != "" {
-				fp.SSH.HasWeakAuth = true
-				fp.Findings = append(fp.Findings, model.Finding{
-					Fingerprint: policy.Fingerprint(policy.RuleSSHAuth, node.RelPath, "ssh-pubkey:"+val),
-					RuleID:      policy.RuleSSHAuth,
-					File:        node.RelPath,
-					Line:        lineNo,
-					Message:     fmt.Sprintf("OpenSSH PubkeyAcceptedAlgorithms permits %s", d.Reason),
-					Remediation: "Pin `PubkeyAcceptedAlgorithms` to composite ML-DSA (OpenSSH 10.6+) or `ecdsa-sha2-nistp384` interim stopgap.",
-					Severity:    model.SeverityWarning,
-					Posture:     d.Posture,
-					Exempted:    exempt,
-					ExemptNote:  exemptNote,
-					IsTest:      isTest,
-				})
-			} else if isFirstGlobal && allowPositive && pol.IsCompliantPosture(d.Posture) {
-				fp.SSH.HasCompliantPubkey = true
-			}
-		}
-	}
 }

@@ -1,7 +1,10 @@
 package scanner
 
 import (
+	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
@@ -401,6 +404,293 @@ Resources:
 `)
 		if msg := VerifyFileRemediation("infra/kms.yaml", base, head, []model.RuleID{policy.RuleIaCWeak}, hybrid); msg == "" {
 			t.Fatal("expected condition mutated to statically false to fail closed")
+		}
+	})
+}
+
+func TestVer7P2CloudFormationInvalidNeverFlipsAndDiamondDAGMemoized(t *testing.T) {
+	hybrid, err := policy.Default("nsa-hybrid-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cnsa, err := policy.Default("cnsa-2.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	yamlBase := []byte(`AWSTemplateFormatVersion: '2010-09-09'
+Resources:
+  SigningKey:
+    Type: AWS::KMS::Key
+    Properties:
+      KeySpec: RSA_2048
+      KeyUsage: SIGN_VERIFY
+`)
+	jsonBase := []byte(`{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Resources": {
+    "SigningKey": {
+      "Type": "AWS::KMS::Key",
+      "Properties": {
+        "KeySpec": "RSA_2048",
+        "KeyUsage": "SIGN_VERIFY"
+      }
+    }
+  }
+}`)
+
+	invalidCases := []struct {
+		name string
+		file string
+		base []byte
+		head string
+	}{
+		{
+			name: "yaml_not_undefined_condition",
+			file: "infra/kms.yaml",
+			base: yamlBase,
+			head: `AWSTemplateFormatVersion: '2010-09-09'
+Conditions:
+  Spoof: !Not [!Condition DoesNotExist]
+Resources:
+  SigningKey:
+    Type: AWS::KMS::Key
+    Condition: Spoof
+    Properties:
+      KeySpec: ML_DSA_87
+      KeyUsage: SIGN_VERIFY
+`,
+		},
+		{
+			name: "yaml_not_cyclic_condition",
+			file: "infra/kms.yaml",
+			base: yamlBase,
+			head: `AWSTemplateFormatVersion: '2010-09-09'
+Conditions:
+  Loop: !Condition Loop
+  Spoof: !Not [!Condition Loop]
+Resources:
+  SigningKey:
+    Type: AWS::KMS::Key
+    Condition: Spoof
+    Properties:
+      KeySpec: ML_DSA_87
+      KeyUsage: SIGN_VERIFY
+`,
+		},
+		{
+			name: "yaml_not_garbage_scalar",
+			file: "infra/kms.yaml",
+			base: yamlBase,
+			head: `AWSTemplateFormatVersion: '2010-09-09'
+Conditions:
+  Spoof: !Not ["garbage"]
+Resources:
+  SigningKey:
+    Type: AWS::KMS::Key
+    Condition: Spoof
+    Properties:
+      KeySpec: ML_DSA_87
+      KeyUsage: SIGN_VERIFY
+`,
+		},
+		{
+			name: "yaml_not_equals_wrong_arity",
+			file: "infra/kms.yaml",
+			base: yamlBase,
+			head: `AWSTemplateFormatVersion: '2010-09-09'
+Conditions:
+  Spoof: !Not [!Equals [a, b, c]]
+Resources:
+  SigningKey:
+    Type: AWS::KMS::Key
+    Condition: Spoof
+    Properties:
+      KeySpec: ML_DSA_87
+      KeyUsage: SIGN_VERIFY
+`,
+		},
+		{
+			name: "yaml_not_and_with_false_and_undefined",
+			file: "infra/kms.yaml",
+			base: yamlBase,
+			head: `AWSTemplateFormatVersion: '2010-09-09'
+Conditions:
+  Spoof: !Not
+    - !And
+      - !Equals [a, b]
+      - !Condition DoesNotExist
+Resources:
+  SigningKey:
+    Type: AWS::KMS::Key
+    Condition: Spoof
+    Properties:
+      KeySpec: ML_DSA_87
+      KeyUsage: SIGN_VERIFY
+`,
+		},
+		{
+			name: "yaml_or_with_true_and_undefined",
+			file: "infra/kms.yaml",
+			base: yamlBase,
+			head: `AWSTemplateFormatVersion: '2010-09-09'
+Conditions:
+  Spoof: !Or
+    - !Equals [a, a]
+    - !Condition DoesNotExist
+Resources:
+  SigningKey:
+    Type: AWS::KMS::Key
+    Condition: Spoof
+    Properties:
+      KeySpec: ML_DSA_87
+      KeyUsage: SIGN_VERIFY
+`,
+		},
+		{
+			name: "yaml_null_in_equals",
+			file: "infra/kms.yaml",
+			base: yamlBase,
+			head: `AWSTemplateFormatVersion: '2010-09-09'
+Conditions:
+  Spoof: !Equals [!!null ~, "a"]
+Resources:
+  SigningKey:
+    Type: AWS::KMS::Key
+    Condition: Spoof
+    Properties:
+      KeySpec: ML_DSA_87
+      KeyUsage: SIGN_VERIFY
+`,
+		},
+		{
+			name: "yaml_not_null_in_equals",
+			file: "infra/kms.yaml",
+			base: yamlBase,
+			head: `AWSTemplateFormatVersion: '2010-09-09'
+Conditions:
+  Spoof: !Not [!Equals [!!null ~, "a"]]
+Resources:
+  SigningKey:
+    Type: AWS::KMS::Key
+    Condition: Spoof
+    Properties:
+      KeySpec: ML_DSA_87
+      KeyUsage: SIGN_VERIFY
+`,
+		},
+		{
+			name: "json_not_undefined_condition",
+			file: "infra/kms.json",
+			base: jsonBase,
+			head: `{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Conditions": {
+    "Spoof": {"Fn::Not": [{"Condition": "DoesNotExist"}]}
+  },
+  "Resources": {
+    "SigningKey": {
+      "Type": "AWS::KMS::Key",
+      "Condition": "Spoof",
+      "Properties": {"KeySpec": "ML_DSA_87", "KeyUsage": "SIGN_VERIFY"}
+    }
+  }
+}`,
+		},
+		{
+			name: "json_not_null_in_equals",
+			file: "infra/kms.json",
+			base: jsonBase,
+			head: `{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Conditions": {
+    "Spoof": {"Fn::Not": [{"Fn::Equals": [null, "a"]}]}
+  },
+  "Resources": {
+    "SigningKey": {
+      "Type": "AWS::KMS::Key",
+      "Condition": "Spoof",
+      "Properties": {"KeySpec": "ML_DSA_87", "KeyUsage": "SIGN_VERIFY"}
+    }
+  }
+}`,
+		},
+		{
+			name: "json_not_equals_wrong_arity",
+			file: "infra/kms.json",
+			base: jsonBase,
+			head: `{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Conditions": {
+    "Spoof": {"Fn::Not": [{"Fn::Equals": ["a", "b", "c"]}]}
+  },
+  "Resources": {
+    "SigningKey": {
+      "Type": "AWS::KMS::Key",
+      "Condition": "Spoof",
+      "Properties": {"KeySpec": "ML_DSA_87", "KeyUsage": "SIGN_VERIFY"}
+    }
+  }
+}`,
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, pol := range []policy.Policy{hybrid, cnsa} {
+				if msg := VerifyFileRemediation(tc.file, tc.base, []byte(tc.head), []model.RuleID{policy.RuleIaCWeak}, pol); msg == "" {
+					t.Fatalf("expected invalid CloudFormation condition %s to fail closed under %s", tc.name, pol.Profile)
+				}
+			}
+		})
+	}
+
+	t.Run("yaml_20_node_diamond_dag_memoized", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("AWSTemplateFormatVersion: '2010-09-09'\nConditions:\n")
+		sb.WriteString("  C0: !Equals [same, same]\n")
+		for i := 1; i <= 20; i++ {
+			fmt.Fprintf(&sb, "  C%d: !And [!Condition C%d, !Condition C%d]\n", i, i-1, i-1)
+		}
+		sb.WriteString("Resources:\n  SigningKey:\n    Type: AWS::KMS::Key\n    Condition: C20\n    Properties:\n      KeySpec: ML_DSA_87\n      KeyUsage: SIGN_VERIFY\n")
+
+		start := time.Now()
+		msg := VerifyFileRemediation("infra/kms.yaml", yamlBase, []byte(sb.String()), []model.RuleID{policy.RuleIaCWeak}, cnsa)
+		elapsed := time.Since(start)
+		if msg != "" {
+			t.Fatalf("expected statically-true 20-node diamond DAG to verify, got: %s", msg)
+		}
+		if elapsed > 200*time.Millisecond {
+			t.Fatalf("20-node YAML diamond DAG took %v (expected <200ms with memoization)", elapsed)
+		}
+	})
+
+	t.Run("json_20_node_diamond_dag_memoized", func(t *testing.T) {
+		var conds []string
+		conds = append(conds, `"C0": {"Fn::Equals": ["same", "same"]}`)
+		for i := 1; i <= 20; i++ {
+			conds = append(conds, fmt.Sprintf(`"C%d": {"Fn::And": [{"Condition": "C%d"}, {"Condition": "C%d"}]}`, i, i-1, i-1))
+		}
+		head := fmt.Sprintf(`{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Conditions": {%s},
+  "Resources": {
+    "SigningKey": {
+      "Type": "AWS::KMS::Key",
+      "Condition": "C20",
+      "Properties": {"KeySpec": "ML_DSA_87", "KeyUsage": "SIGN_VERIFY"}
+    }
+  }
+}`, strings.Join(conds, ",\n"))
+
+		start := time.Now()
+		msg := VerifyFileRemediation("infra/kms.json", jsonBase, []byte(head), []model.RuleID{policy.RuleIaCWeak}, cnsa)
+		elapsed := time.Since(start)
+		if msg != "" {
+			t.Fatalf("expected statically-true JSON 20-node diamond DAG to verify, got: %s", msg)
+		}
+		if elapsed > 200*time.Millisecond {
+			t.Fatalf("20-node JSON diamond DAG took %v (expected <200ms with memoization)", elapsed)
 		}
 	})
 }

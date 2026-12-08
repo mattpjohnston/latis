@@ -49,24 +49,33 @@ func appLanguageForExt(ext string) *gotreesitter.Language {
 }
 
 // parseAppTree parses source bytes with the appropriate pure-Go tree-sitter grammar.
-// For Python files it decodes PEP 263 / BOM-prefixed sources into UTF-8 first (failing
-// closed on unsupported, conflicting, or undecodable encodings).
+// For Python files it decodes PEP 263 sources into UTF-8 first. When allowDecodeFallback
+// is false (strict verification via isValidAppAST), decodePythonSource errors fail closed;
+// when allowDecodeFallback is true (scanning), decoding errors fall back to parsing
+// stripUTF8BOM(data) with decodedOK = false so weak-crypto findings are never suppressed
+// while positive posture is withheld.
 // For Java files it runs JLS §3.3 Unicode escape pre-translation first so escapes such
 // as \u002f\u002f are lexed identically to javac.
-func parseAppTree(ext string, data []byte) (*gotreesitter.Tree, *gotreesitter.Language, []byte, []int, bool) {
+func parseAppTree(ext string, data []byte, allowDecodeFallback bool) (*gotreesitter.Tree, *gotreesitter.Language, []byte, []int, bool, bool) {
 	lang := appLanguageForExt(ext)
 	if lang == nil {
-		return nil, nil, nil, nil, false
+		return nil, nil, nil, nil, false, false
 	}
 	var src []byte
 	var lineMap []int
+	decodedOK := true
 	switch ext {
 	case ".py":
 		decoded, err := decodePythonSource(data)
 		if err != nil {
-			return nil, lang, nil, nil, false
+			if !allowDecodeFallback {
+				return nil, lang, nil, nil, false, false
+			}
+			decodedOK = false
+			src = stripUTF8BOM(data)
+		} else {
+			src = decoded
 		}
-		src = decoded
 	case ".java":
 		src, lineMap = decodeJavaUnicodeEscapes(stripUTF8BOM(data))
 	default:
@@ -75,17 +84,17 @@ func parseAppTree(ext string, data []byte) (*gotreesitter.Tree, *gotreesitter.La
 	parser := gotreesitter.NewParser(lang)
 	tree, err := parser.Parse(src)
 	if err != nil || tree == nil || tree.RootNode() == nil {
-		return nil, lang, src, lineMap, false
+		return nil, lang, src, lineMap, decodedOK, false
 	}
-	return tree, lang, src, lineMap, true
+	return tree, lang, src, lineMap, decodedOK, true
 }
 
 func isValidAppAST(ext string, data []byte) bool {
 	if appLanguageForExt(ext) == nil {
 		return true
 	}
-	tree, _, _, _, ok := parseAppTree(ext, data)
-	if !ok {
+	tree, _, _, _, decodedOK, ok := parseAppTree(ext, data, false)
+	if !ok || !decodedOK {
 		return false
 	}
 	return !tree.RootNode().HasError()
@@ -101,15 +110,15 @@ func mappedLine(node *gotreesitter.Node, lineMap []int) int {
 
 func scanAppSource(relPath string, data []byte, origLines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset) {
 	ext := strings.ToLower(filepath.Ext(relPath))
-	tree, lang, src, lineMap, ok := parseAppTree(ext, data)
+	tree, lang, src, lineMap, decodedOK, ok := parseAppTree(ext, data, true)
 	if !ok {
 		return
 	}
 	isTest := isTestPath(relPath)
 	root := tree.RootNode()
-	allowPositive := !root.HasError()
+	allowPositive := decodedOK && !root.HasError()
 	exLines := origLines
-	if ext == ".py" {
+	if ext == ".py" && decodedOK {
 		exLines = strings.Split(string(src), "\n")
 	}
 	exempts := newFileExemptionCache(exLines)
@@ -796,7 +805,7 @@ func findJSMLDSAArg(argsNode *gotreesitter.Node, lang *gotreesitter.Language, sr
 // hasNodeTLSContextAST verifies via a real JS/TS AST that the file imports or configures
 // Node.js TLS/HTTPS APIs (and rejects gutted stubs such as `module.exports.connect = null;`).
 func hasNodeTLSContextAST(ext string, data []byte) bool {
-	tree, lang, src, _, ok := parseAppTree(ext, data)
+	tree, lang, src, _, _, ok := parseAppTree(ext, data, false)
 	if !ok || tree.RootNode().HasError() {
 		return false
 	}
@@ -1347,7 +1356,7 @@ func scanRustAST(relPath string, root *gotreesitter.Node, lang *gotreesitter.Lan
 }
 
 func hasRustTLSContextAST(data []byte) bool {
-	tree, lang, src, _, ok := parseAppTree(".rs", data)
+	tree, lang, src, _, _, ok := parseAppTree(".rs", data, false)
 	if !ok || tree.RootNode().HasError() {
 		return false
 	}

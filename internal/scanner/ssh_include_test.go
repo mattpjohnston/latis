@@ -276,3 +276,150 @@ func TestVer7P2SSHIncludeFailsClosed(t *testing.T) {
 		}
 	})
 }
+
+func TestSSHIncludeInlineHashQuotesDropInRootModifiersAndTreeCache(t *testing.T) {
+	hybrid, err := policy.Default("nsa-hybrid-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseAuth := []byte("KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ssh-rsa\n")
+	baseKEX := []byte("KexAlgorithms curve25519-sha256\nPubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n")
+
+	t.Run("include_inline_hash_and_quotes_fail_closed", func(t *testing.T) {
+		pqcDropIn := []byte("KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n")
+		badMains := []struct {
+			name string
+			body string
+		}{
+			{
+				name: "include_inline_hash_before_host_path",
+				body: "Include # /etc/crypto-policies/back-ends/opensshserver.config\nKexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n",
+			},
+			{
+				name: "include_equals_empty",
+				body: "Include =\nKexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n",
+			},
+			{
+				name: "include_quoted_followed_by_hash_and_path",
+				body: "Include \"sshd_config.d/10-pqc.conf\"# /etc/foo\n",
+			},
+			{
+				name: "include_single_quoted",
+				body: "Include 'sshd_config.d/10-pqc.conf'\n",
+			},
+		}
+
+		for _, tc := range badMains {
+			t.Run(tc.name, func(t *testing.T) {
+				tree := NewMapSSHTree(map[string][]byte{
+					"ssh/sshd_config":               []byte(tc.body),
+					"ssh/sshd_config.d/10-pqc.conf": pqcDropIn,
+				})
+				if _, resErr := ResolveSSHConfig("ssh/sshd_config", []byte(tc.body), tree); resErr == nil {
+					t.Fatalf("expected ResolveSSHConfig to reject %s", tc.name)
+				}
+				var assets []model.Asset
+				fp, _ := ScanFileBytes("ssh/sshd_config", []byte(tc.body), hybrid, &assets)
+				if !fp.SSH.HasInclude {
+					t.Fatalf("expected HasInclude=true for %s so unresolved include cannot pass", tc.name)
+				}
+				if msg := VerifyFileRemediationWithTree("ssh/sshd_config", baseAuth, []byte(tc.body), []model.RuleID{policy.RuleSSHAuth}, hybrid, tree); msg == "" {
+					t.Fatalf("expected VerifyFileRemediationWithTree to reject %s", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("dropin_entry_computes_parent_ssh_root", func(t *testing.T) {
+		entry := []byte("KexAlgorithms mlkem768x25519-sha256\nInclude sshd_config.d/nested/*.conf\n")
+		tree := NewMapSSHTree(map[string][]byte{
+			"etc/ssh/sshd_config.d/00-entry.conf":       entry,
+			"etc/ssh/sshd_config.d/nested/10-auth.conf": []byte("PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n"),
+		})
+		resolved, resErr := ResolveSSHConfig("etc/ssh/sshd_config.d/00-entry.conf", entry, tree)
+		if resErr != nil {
+			t.Fatalf("expected drop-in relative Include to resolve against etc/ssh, got: %v", resErr)
+		}
+		var assets []model.Asset
+		eff := ScanResolvedSSHConfig(resolved, hybrid, &assets)
+		if !eff.SSH.HasMLKEMKEX || !eff.SSH.HasCompliantPubkey || eff.SSH.HasWeakAuth {
+			t.Fatalf("unexpected effective posture from drop-in root: %+v", eff.SSH)
+		}
+		if msg := VerifyFileRemediationWithTree("etc/ssh/sshd_config.d/00-entry.conf", baseAuth, entry, []model.RuleID{policy.RuleSSHAuth}, hybrid, tree); msg != "" {
+			t.Fatalf("expected drop-in entry verification to pass, got: %s", msg)
+		}
+	})
+
+	t.Run("kex_exclusion_and_modifier_prefixes_rejected", func(t *testing.T) {
+		for _, val := range []string{
+			"-mlkem768x25519-sha256",
+			"+mlkem768x25519-sha256",
+			"^mlkem768x25519-sha256",
+		} {
+			body := []byte("KexAlgorithms " + val + "\nPubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n")
+			var assets []model.Asset
+			fp, _ := ScanFileBytes("ssh/sshd_config", body, hybrid, &assets)
+			if fp.SSH.HasMLKEMKEX || !fp.SSH.HasClassicalOnlyKEX {
+				t.Fatalf("KexAlgorithms %s must not grant HasMLKEMKEX and must flag HasClassicalOnlyKEX, got %+v", val, fp.SSH)
+			}
+			if msg := VerifyFileRemediation("ssh/sshd_config", baseKEX, body, []model.RuleID{policy.RuleSSHKEX}, hybrid); msg == "" {
+				t.Fatalf("expected VerifyFileRemediation to reject KexAlgorithms %s", val)
+			}
+		}
+	})
+
+	t.Run("isSSHConfigPath_root_relative_and_not_proxy", func(t *testing.T) {
+		for _, p := range []string{
+			"ssh/sshd_config.d/10-pqc.conf",
+			"etc/ssh/sshd_config.d/10-pqc.conf",
+			"sshd_config.d/10-pqc.conf",
+			"ssh_config.d/10-client.conf",
+		} {
+			if !isSSHConfigPath(p) {
+				t.Fatalf("expected isSSHConfigPath(%q) = true", p)
+			}
+			if isProxyConfigPath(p) {
+				t.Fatalf("expected isProxyConfigPath(%q) = false for SSH drop-in", p)
+			}
+		}
+	})
+
+	t.Run("root_ssh_tree_skips_node_modules_and_caches", func(t *testing.T) {
+		repoDir := t.TempDir()
+		mustWrite := func(rel, content string) {
+			t.Helper()
+			p := filepath.Join(repoDir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mustWrite("ssh/sshd_config", "Include sshd_config.d/*.conf\n")
+		mustWrite("ssh/sshd_config.d/10-pqc.conf", "KexAlgorithms mlkem768x25519-sha256\n")
+		mustWrite("node_modules/pkg/sshd_config.d/bad.conf", "KexAlgorithms curve25519-sha256\n")
+		mustWrite("vendor/pkg/bad.conf", "KexAlgorithms curve25519-sha256\n")
+
+		tree := NewRootSSHTree(repoDir)
+		paths1, err := tree.ListPaths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range paths1 {
+			if filepath.ToSlash(p) == "node_modules/pkg/sshd_config.d/bad.conf" || filepath.ToSlash(p) == "vendor/pkg/bad.conf" {
+				t.Fatalf("expected RootSSHTree.ListPaths to skip node_modules/vendor, got %v", paths1)
+			}
+		}
+		// Add a new file after the first walk; cached ListPaths must return the cached list.
+		mustWrite("ssh/sshd_config.d/20-later.conf", "KexAlgorithms mlkem768x25519-sha256\n")
+		paths2, err := tree.ListPaths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(paths2) != len(paths1) {
+			t.Fatalf("expected cached ListPaths length %d, got %d (%v)", len(paths1), len(paths2), paths2)
+		}
+	})
+}

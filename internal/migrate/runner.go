@@ -88,6 +88,8 @@ func (r *CLIRunner) Name() string {
 	return r.adapter
 }
 
+const attachedBriefInstruction = "Follow the remediation brief in the attached file."
+
 // Run writes the step brief to a temporary file, sets structured environment variables,
 // and executes the local agent CLI non-interactively in req.RepoRoot.
 func (r *CLIRunner) Run(ctx context.Context, req AgentRequest) (AgentResponse, error) {
@@ -97,10 +99,13 @@ func (r *CLIRunner) Run(ctx context.Context, req AgentRequest) (AgentResponse, e
 	}
 	defer cleanup()
 
-	args := buildCLIArgs(r.adapter, req.Prompt, req.Model)
+	args, useStdin := buildCLIInvocation(r.adapter, promptPath, req.Model)
 	cmd := exec.CommandContext(ctx, r.binPath, args...)
 	cmd.Dir = req.RepoRoot
-	cmd.Env = append(os.Environ(), stepEnv(req, promptPath)...)
+	cmd.Env = append(os.Environ(), stepEnv(req, promptPath, false)...)
+	if useStdin {
+		cmd.Stdin = strings.NewReader(req.Prompt)
+	}
 
 	out, runErr := runAgentCommand(cmd)
 	resp := AgentResponse{Output: truncateText(string(out), 8192)}
@@ -110,29 +115,49 @@ func (r *CLIRunner) Run(ctx context.Context, req AgentRequest) (AgentResponse, e
 	return resp, nil
 }
 
-func buildCLIArgs(adapter, prompt, modelName string) []string {
+func buildCLIInvocation(adapter, promptPath, modelName string) ([]string, bool) {
 	var args []string
 	switch adapter {
+	case "claude":
+		args = append(args, "-p", "--permission-mode", "acceptEdits", "--no-session-persistence")
+		if modelName != "" {
+			args = append(args, "--model", modelName)
+		}
+		return args, true
 	case "codex":
-		args = append(args, "exec")
+		args = append(args, "exec", "--sandbox", "workspace-write", "--ephemeral", "--skip-git-repo-check")
 		if modelName != "" {
 			args = append(args, "--model", modelName)
 		}
-		args = append(args, prompt)
-	case "opencode", "agy":
-		args = append(args, "run")
+		args = append(args, "-")
+		return args, true
+	case "opencode":
+		args = append(args, "run", "--auto", "--archived")
 		if modelName != "" {
 			args = append(args, "--model", modelName)
 		}
-		args = append(args, prompt)
+		args = append(args, "--file", promptPath, attachedBriefInstruction)
+		return args, false
+	case "agy":
+		args = append(args, "-p", "--mode", "accept-edits")
+		if modelName != "" {
+			args = append(args, "--model", modelName)
+		}
+		return args, true
+	case "pi":
+		args = append(args, "-p", "--no-session")
+		if modelName != "" {
+			args = append(args, "--model", modelName)
+		}
+		args = append(args, "--", "@"+promptPath, attachedBriefInstruction)
+		return args, false
 	default:
-		// claude and pi accept -p <prompt> with optional --model.
 		if modelName != "" {
 			args = append(args, "--model", modelName)
 		}
-		args = append(args, "-p", prompt)
+		args = append(args, "-p")
+		return args, true
 	}
-	return args
 }
 
 // CommandRunner executes a user-supplied --agent-cmd template safely via environment expansion.
@@ -158,7 +183,8 @@ func (r *CommandRunner) Run(ctx context.Context, req AgentRequest) (AgentRespons
 	}
 	defer cleanup()
 
-	hasPromptPlaceholder := strings.Contains(r.template, "{prompt_file}") || strings.Contains(r.template, "{prompt}")
+	usesPromptEnv := strings.Contains(r.template, "{prompt}")
+	hasPromptPlaceholder := strings.Contains(r.template, "{prompt_file}") || usesPromptEnv
 	expanded := strings.NewReplacer(
 		"{prompt_file}", `"$LATIS_PROMPT_FILE"`,
 		"{prompt}", `"$LATIS_PROMPT"`,
@@ -172,7 +198,7 @@ func (r *CommandRunner) Run(ctx context.Context, req AgentRequest) (AgentRespons
 
 	cmd := exec.CommandContext(ctx, "sh", "-c", expanded)
 	cmd.Dir = req.RepoRoot
-	cmd.Env = append(os.Environ(), stepEnv(req, promptPath)...)
+	cmd.Env = append(os.Environ(), stepEnv(req, promptPath, usesPromptEnv)...)
 	if !hasPromptPlaceholder {
 		cmd.Stdin = bytes.NewBufferString(req.Prompt)
 	}
@@ -208,10 +234,9 @@ func runAgentCommand(cmd *exec.Cmd) ([]byte, error) {
 	return out.Bytes(), err
 }
 
-func stepEnv(req AgentRequest, promptPath string) []string {
-	return []string{
+func stepEnv(req AgentRequest, promptPath string, includePromptEnv bool) []string {
+	env := []string{
 		"LATIS_PROMPT_FILE=" + promptPath,
-		"LATIS_PROMPT=" + req.Prompt,
 		"LATIS_REPO_ROOT=" + req.RepoRoot,
 		"LATIS_STEP_ID=" + req.Step.ID,
 		"LATIS_STEP_WAVE=" + strconv.Itoa(req.Step.Wave),
@@ -220,6 +245,10 @@ func stepEnv(req AgentRequest, promptPath string) []string {
 		"LATIS_ATTEMPT=" + strconv.Itoa(req.Attempt),
 		"LATIS_MODEL=" + req.Model,
 	}
+	if includePromptEnv {
+		env = append(env, "LATIS_PROMPT="+req.Prompt)
+	}
+	return env
 }
 
 func writeTempPrompt(prompt string) (string, func(), error) {

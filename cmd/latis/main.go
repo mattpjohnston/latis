@@ -3,9 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -74,6 +77,9 @@ func run(args []string) int {
 	}
 
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		if exitCode == 0 {
 			return 1
@@ -84,7 +90,7 @@ func run(args []string) int {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, `latis: deterministic post-quantum cryptography scanner, PR downgrade gate, and wire verifier
+	fmt.Fprintln(os.Stderr, `latis: deterministic post-quantum cryptography scanner, PR downgrade gate, wire verifier, planner, and migration runner
 
 Usage:
   latis scan [path] [flags]      Inventory repo into CycloneDX 1.7 CBOM and SARIF 2.1.0
@@ -108,12 +114,9 @@ func runScan(ctx context.Context, args []string) (int, error) {
 	failOnError := fs.Bool("fail-on-error", false, "exit 1 if any error-severity finding is active")
 	jsonOut := fs.Bool("json", true, "print JSON summary to stdout")
 
-	repo, rest := extractPositional(args)
-	if err := fs.Parse(rest); err != nil {
+	repo, err := parseRepoFlags(fs, args)
+	if err != nil {
 		return 2, err
-	}
-	if fs.NArg() > 0 {
-		repo = fs.Arg(0)
 	}
 
 	pol, err := policy.Default(*polName)
@@ -127,23 +130,8 @@ func runScan(ctx context.Context, args []string) (int, error) {
 		return 1, err
 	}
 
-	if *cbomPath != "" {
-		b, err := output.RenderCBOM(res, version)
-		if err != nil {
-			return 1, err
-		}
-		if err := os.WriteFile(*cbomPath, b, 0o600); err != nil {
-			return 1, err
-		}
-	}
-	if *sarifPath != "" {
-		b, err := output.RenderSARIF(res.ActiveFindings, version)
-		if err != nil {
-			return 1, err
-		}
-		if err := os.WriteFile(*sarifPath, b, 0o600); err != nil {
-			return 1, err
-		}
+	if err := writeScanArtifacts(res, *cbomPath, *sarifPath); err != nil {
+		return 1, err
 	}
 
 	if *jsonOut {
@@ -174,12 +162,9 @@ func runDiff(ctx context.Context, args []string) (int, error) {
 	prComment := fs.String("pr-comment", "", "write zero-GHAS Markdown PR comment to path")
 	failOnCompat := fs.Bool("fail-on-compat", false, "exit 1 on cross-file runtime compatibility warnings too")
 
-	repo, rest := extractPositional(args)
-	if err := fs.Parse(rest); err != nil {
+	repo, err := parseRepoFlags(fs, args)
+	if err != nil {
 		return 2, err
-	}
-	if fs.NArg() > 0 {
-		repo = fs.Arg(0)
 	}
 
 	pol, err := policy.Default(*polName)
@@ -195,11 +180,7 @@ func runDiff(ctx context.Context, args []string) (int, error) {
 	if *sarifPath != "" {
 		combined := append([]model.Finding{}, res.Regressions...)
 		combined = append(combined, res.CompatIssues...)
-		b, err := output.RenderSARIF(combined, version)
-		if err != nil {
-			return 1, err
-		}
-		if err := os.WriteFile(*sarifPath, b, 0o600); err != nil {
+		if err := writeSARIFArtifact(combined, *sarifPath); err != nil {
 			return 1, err
 		}
 	}
@@ -352,23 +333,8 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 		return 1, err
 	}
 
-	if *cbomPath != "" {
-		b, err := output.RenderCBOM(rep.Scan, version)
-		if err != nil {
-			return 1, err
-		}
-		if err := os.WriteFile(*cbomPath, b, 0o600); err != nil {
-			return 1, err
-		}
-	}
-	if *sarifPath != "" {
-		b, err := output.RenderSARIF(rep.Scan.ActiveFindings, version)
-		if err != nil {
-			return 1, err
-		}
-		if err := os.WriteFile(*sarifPath, b, 0o600); err != nil {
-			return 1, err
-		}
+	if err := writeScanArtifacts(rep.Scan, *cbomPath, *sarifPath); err != nil {
+		return 1, err
 	}
 
 	if *jsonOut {
@@ -400,12 +366,9 @@ func runPlan(ctx context.Context, args []string) (int, error) {
 	markdownPath := fs.String("markdown", "", "write Markdown remediation checklist to path")
 	jsonOut := fs.Bool("json", true, "print JSON remediation plan to stdout (false prints Markdown)")
 
-	repo, rest := extractPositional(args)
-	if err := fs.Parse(rest); err != nil {
+	repo, err := parseRepoFlags(fs, args)
+	if err != nil {
 		return 2, err
-	}
-	if fs.NArg() > 0 {
-		repo = fs.Arg(0)
 	}
 
 	var scanRes *model.ScanResult
@@ -474,20 +437,19 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 	targetsCSV := fs.String("targets", "", "comma-separated relative paths, directory prefixes, or globs to filter steps")
 	dryRun := fs.Bool("dry-run", false, "emit factual-tier briefs and execution plan without editing files, creating branches, or invoking an agent")
 	maxRetries := fs.Int("max-retries", migrate.DefaultMaxRetries, "maximum retries per step before plateau stop")
+	agentTimeout := fs.Duration("agent-timeout", migrate.DefaultAgentTimeout, "per-attempt timeout for each agent invocation")
 	openPRs := fs.Bool("open-prs", false, "open pull requests with `gh pr create --base <step.BaseBranch>` only on verified steps")
 	installGate := fs.Bool("install-gate", false, "install the Latis PR downgrade gate via `latis init` on branch pqc/install-gate")
 	agent := fs.String("agent", "auto", "agent runner (auto | claude | codex | opencode | agy | pi | byok | openai | anthropic)")
 	agentCmd := fs.String("agent-cmd", "", "custom agent command template (placeholders: {prompt_file}, {prompt}, {repo}, {step}, {wave}, {branch}, {base}, {model})")
 	modelName := fs.String("model", "", "optional model override for the agent runner or BYOK API")
 	promptFile := fs.String("prompt-file", "", "optional Markdown prompt override layered after .latis/prompts/remediate.md")
+	reportPath := fs.String("report", "", "write full structured JSON migration report to path")
 	jsonOut := fs.Bool("json", true, "print structured JSON report to stdout (false prints Markdown)")
 
-	repo, rest := extractPositional(args)
-	if err := fs.Parse(rest); err != nil {
+	repo, err := parseRepoFlags(fs, args)
+	if err != nil {
 		return 2, err
-	}
-	if fs.NArg() > 0 {
-		repo = fs.Arg(0)
 	}
 
 	if *wave < 0 || *wave > 3 {
@@ -496,6 +458,9 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 	if *maxRetries < 0 {
 		return 2, fmt.Errorf("invalid --max-retries %d (must be >= 0)", *maxRetries)
 	}
+	if *agentTimeout <= 0 {
+		return 2, fmt.Errorf("invalid --agent-timeout %s (must be > 0)", *agentTimeout)
+	}
 
 	pol, err := policy.Default(*polName)
 	if err != nil {
@@ -503,29 +468,49 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 	}
 
 	var targets []string
-	if strings.TrimSpace(*targetsCSV) != "" {
-		targets = []string{*targetsCSV}
+	for _, tok := range strings.Split(*targetsCSV, ",") {
+		if tok = strings.TrimSpace(tok); tok != "" {
+			targets = append(targets, tok)
+		}
+	}
+
+	var progress io.Writer
+	if !*dryRun {
+		progress = os.Stderr
 	}
 
 	rep, err := migrate.Run(ctx, migrate.Options{
-		RepoRoot:    repo,
-		Policy:      pol,
-		BaseBranch:  *baseBranch,
-		PlanPath:    *planPath,
-		Wave:        *wave,
-		StepID:      *stepID,
-		Targets:     targets,
-		DryRun:      *dryRun,
-		MaxRetries:  *maxRetries,
-		OpenPRs:     *openPRs,
-		InstallGate: *installGate,
-		Agent:       *agent,
-		AgentCmd:    *agentCmd,
-		Model:       *modelName,
-		PromptFile:  *promptFile,
+		RepoRoot:     repo,
+		Policy:       pol,
+		BaseBranch:   *baseBranch,
+		PlanPath:     *planPath,
+		Wave:         *wave,
+		StepID:       *stepID,
+		Targets:      targets,
+		DryRun:       *dryRun,
+		MaxRetries:   *maxRetries,
+		AgentTimeout: *agentTimeout,
+		OpenPRs:      *openPRs,
+		InstallGate:  *installGate,
+		Agent:        *agent,
+		AgentCmd:     *agentCmd,
+		Model:        *modelName,
+		PromptFile:   *promptFile,
+		Progress:     progress,
 	})
 	if err != nil {
 		return 1, err
+	}
+
+	if *reportPath != "" {
+		b, marshalErr := json.MarshalIndent(rep, "", "  ")
+		if marshalErr != nil {
+			return 1, fmt.Errorf("marshal migration report: %w", marshalErr)
+		}
+		b = append(b, '\n')
+		if writeErr := os.WriteFile(*reportPath, b, 0o600); writeErr != nil {
+			return 1, writeErr
+		}
 	}
 
 	if *jsonOut {
@@ -544,12 +529,9 @@ func runInit(args []string) (int, error) {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	target := fs.String("target", "all", "adapter target ("+strings.Join(adapters.ValidTargets, " | ")+")")
 
-	repo, rest := extractPositional(args)
-	if err := fs.Parse(rest); err != nil {
+	repo, err := parseRepoFlags(fs, args)
+	if err != nil {
 		return 2, err
-	}
-	if fs.NArg() > 0 {
-		repo = fs.Arg(0)
 	}
 
 	written, err := adapters.Init(repo, *target)
@@ -627,7 +609,7 @@ func runRollup(args []string) (int, error) {
 		}
 		for _, e := range entries {
 			if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
-				paths = append(paths, *dir+string(os.PathSeparator)+e.Name())
+				paths = append(paths, filepath.Join(*dir, e.Name()))
 			}
 		}
 	}
@@ -658,6 +640,43 @@ func runRollup(args []string) (int, error) {
 
 	writeJSON(sum)
 	return 0, nil
+}
+
+func writeScanArtifacts(res *model.ScanResult, cbomPath, sarifPath string) error {
+	if cbomPath != "" {
+		b, err := output.RenderCBOM(res, version)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(cbomPath, b, 0o600); err != nil {
+			return err
+		}
+	}
+	if sarifPath != "" {
+		if err := writeSARIFArtifact(res.ActiveFindings, sarifPath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeSARIFArtifact(findings []model.Finding, sarifPath string) error {
+	b, err := output.RenderSARIF(findings, version)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(sarifPath, b, 0o600)
+}
+
+func parseRepoFlags(fs *flag.FlagSet, args []string) (string, error) {
+	repo, rest := extractPositional(args)
+	if err := fs.Parse(rest); err != nil {
+		return "", err
+	}
+	if fs.NArg() > 0 {
+		repo = fs.Arg(0)
+	}
+	return repo, nil
 }
 
 func writeJSON(v any) {
