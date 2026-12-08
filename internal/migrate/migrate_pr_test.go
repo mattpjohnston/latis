@@ -1,0 +1,291 @@
+package migrate_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/mattpjohnston/latis/internal/migrate"
+	"github.com/mattpjohnston/latis/internal/plan"
+)
+
+func TestMigrateOpenPRsOnlyOnVerifiedSteps(t *testing.T) {
+	t.Run("opens_pr_on_verified_step", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		ghLog := installFakeGH(t)
+
+		runner := funcRunner{
+			name: "fix-ok",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+				return migrate.AgentResponse{Output: "fixed"}, nil
+			},
+		}
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			MaxRetries: 1,
+			OpenPRs:    true,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if rep.Summary.PRsOpened != 1 || rep.Steps[0].PRURL != "https://github.com/example/repo/pull/101" {
+			t.Fatalf("expected 1 PR opened, got summary=%+v step=%+v", rep.Summary, rep.Steps[0])
+		}
+		logged, err := os.ReadFile(ghLog)
+		if err != nil {
+			t.Fatalf("read gh.log: %v", err)
+		}
+		if !strings.Contains(string(logged), "pr create --base main --head pqc/w2-tls-proxy") {
+			t.Fatalf("unexpected gh invocation: %s", string(logged))
+		}
+	})
+
+	t.Run("never_calls_gh_on_failed_step", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		ghLog := installFakeGH(t)
+
+		runner := funcRunner{
+			name: "always-fails",
+			fn: func(_ context.Context, _ migrate.AgentRequest) (migrate.AgentResponse, error) {
+				return migrate.AgentResponse{Output: "no changes"}, nil
+			},
+		}
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			MaxRetries: 1,
+			OpenPRs:    true,
+			Runner:     runner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Summary.PRsOpened != 0 || rep.Steps[0].PRURL != "" {
+			t.Fatalf("expected no PRs opened for failed step, got summary=%+v step=%+v", rep.Summary, rep.Steps[0])
+		}
+		if _, statErr := os.Stat(ghLog); !os.IsNotExist(statErr) {
+			t.Fatalf("gh must never be invoked for unverified steps, but %s exists", ghLog)
+		}
+	})
+
+	t.Run("never_calls_gh_on_dry_run_steps", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		ghLog := installFakeGH(t)
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			DryRun:     true,
+			OpenPRs:    true,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run dry-run: %v", err)
+		}
+		if rep.Summary.DryRun != 1 || rep.Summary.PRsOpened != 0 {
+			t.Fatalf("expected 1 dry-run and 0 PRs, got %+v", rep.Summary)
+		}
+		if _, statErr := os.Stat(ghLog); !os.IsNotExist(statErr) {
+			t.Fatalf("gh must never be invoked on dry-run steps, but %s exists", ghLog)
+		}
+	})
+
+	t.Run("never_calls_gh_on_skipped_steps", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"nginx/pqc.conf": "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n",
+		})
+		ghLog := installFakeGH(t)
+
+		custom := plan.Plan{
+			Repo:       repo,
+			Policy:     string(defaultPolicy(t).Profile),
+			BaseBranch: "main",
+			Steps: []plan.Step{
+				{
+					ID:    "w2-live-tls",
+					Wave:  2,
+					Scope: plan.ScopeLiveInfra,
+					Title: "Live TLS rollout",
+					Files: []string{"tls://api.example.com:443"},
+				},
+			},
+		}
+		raw, err := json.Marshal(custom)
+		if err != nil {
+			t.Fatal(err)
+		}
+		planPath := filepath.Join(t.TempDir(), "live-plan.json")
+		if writeErr := os.WriteFile(planPath, raw, 0o600); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			PlanPath:   planPath,
+			OpenPRs:    true,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run live-skip: %v", err)
+		}
+		if rep.Summary.Skipped != 1 || rep.Summary.PRsOpened != 0 {
+			t.Fatalf("expected 1 skipped step and 0 PRs, got %+v", rep.Summary)
+		}
+		if _, statErr := os.Stat(ghLog); !os.IsNotExist(statErr) {
+			t.Fatalf("gh must never be invoked on skipped steps, but %s exists", ghLog)
+		}
+	})
+}
+
+func TestMigrateOpenPRsPushesVerifiedBranchToOrigin(t *testing.T) {
+	bareOrigin := filepath.Join(t.TempDir(), "origin.git")
+	repo := initGitRepo(t, map[string]string{
+		"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+	})
+	initBareOrigin(t, bareOrigin, repo)
+	_ = installFakeGH(t)
+
+	runner := funcRunner{
+		name: "fix-ok",
+		fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+			writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+			return migrate.AgentResponse{Output: "fixed"}, nil
+		},
+	}
+
+	rep, err := migrate.Run(t.Context(), migrate.Options{
+		RepoRoot:   repo,
+		Policy:     defaultPolicy(t),
+		BaseBranch: "main",
+		StepID:     "w2-tls-proxy",
+		MaxRetries: 0,
+		OpenPRs:    true,
+		Runner:     runner,
+	})
+	if err != nil {
+		t.Fatalf("migrate.Run: %v", err)
+	}
+	if rep.HasFailures() || rep.Summary.PRsOpened != 1 {
+		t.Fatalf("expected 1 PR opened after push, got summary=%+v step=%+v", rep.Summary, rep.Steps[0])
+	}
+	remoteSHA := mustGit(t, bareOrigin, "rev-parse", "refs/heads/pqc/w2-tls-proxy")
+	if remoteSHA != rep.Steps[0].CommitSHA {
+		t.Fatalf("origin branch SHA = %s, want verified commit %s", remoteSHA, rep.Steps[0].CommitSHA)
+	}
+}
+
+func TestMigrateOpenPRsDoesNotPushUnverifiedPreexistingBaseBranch(t *testing.T) {
+	bareOrigin := filepath.Join(t.TempDir(), "origin.git")
+	repo := initGitRepo(t, map[string]string{
+		"go.mod": "module example.com/svc\n\ngo 1.24.0\n",
+		"tls.go": "package svc\nimport \"crypto/tls\"\nfunc cfg() *tls.Config { return &tls.Config{MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.X25519}} }\n",
+	})
+	initBareOrigin(t, bareOrigin, repo)
+
+	// Pre-create a local unverified pqc/w1-runtime-floors branch with private scratch data.
+	mustGit(t, repo, "checkout", "-q", "-b", "pqc/w1-runtime-floors")
+	writeRepoFile(t, repo, "go.mod", "module example.com/svc\n\ngo 1.25.0\n")
+	writeRepoFile(t, repo, "scratch.txt", "private unverified local note\n")
+	mustGit(t, repo, "add", "-A")
+	mustGit(t, repo, "commit", "-q", "-m", "local scratch")
+	mustGit(t, repo, "checkout", "-q", "main")
+
+	_ = installFakeGH(t)
+
+	runner := funcRunner{
+		name: "fix-go-tls",
+		fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+			writeRepoFile(t, req.RepoRoot, "tls.go", "package svc\nimport \"crypto/tls\"\nfunc cfg() *tls.Config { return &tls.Config{MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519}} }\n")
+			return migrate.AgentResponse{Output: "fixed go tls"}, nil
+		},
+	}
+
+	rep, err := migrate.Run(t.Context(), migrate.Options{
+		RepoRoot:   repo,
+		Policy:     defaultPolicy(t),
+		BaseBranch: "main",
+		StepID:     "w2-tls-go",
+		MaxRetries: 0,
+		OpenPRs:    true,
+		Runner:     runner,
+	})
+	if err != nil {
+		t.Fatalf("migrate.Run: %v", err)
+	}
+	if rep.HasFailures() || rep.Summary.PRsOpened != 1 {
+		t.Fatalf("expected w2-tls-go to verify and open PR, got summary=%+v step=%+v", rep.Summary, rep.Steps[0])
+	}
+	originBranches := mustGit(t, bareOrigin, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+	if strings.Contains(originBranches, "pqc/w1-runtime-floors") {
+		t.Fatalf("unverified pre-existing pqc/w1-runtime-floors must NOT be pushed to origin, got:\n%s", originBranches)
+	}
+	if !strings.Contains(originBranches, "pqc/w2-tls-go") {
+		t.Fatalf("expected verified pqc/w2-tls-go to be pushed to origin, got:\n%s", originBranches)
+	}
+}
+
+func TestMigrateOpenPRsRejectsUnverifiedStackedBaseAncestry(t *testing.T) {
+	bareOrigin := filepath.Join(t.TempDir(), "origin.git")
+	repo := initGitRepo(t, map[string]string{
+		"go.mod": "module example.com/svc\n\ngo 1.22.0\n",
+		"tls.go": "package svc\nimport \"crypto/tls\"\nfunc cfg() *tls.Config { return &tls.Config{MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.X25519}} }\n",
+	})
+	initBareOrigin(t, bareOrigin, repo)
+
+	// Pre-create local unverified pqc/w1-runtime-floors with private WIP scratch file (NOT on origin).
+	mustGit(t, repo, "checkout", "-q", "-b", "pqc/w1-runtime-floors")
+	writeRepoFile(t, repo, "go.mod", "module example.com/svc\n\ngo 1.24.0\n")
+	writeRepoFile(t, repo, "scratch.txt", "WIP unreviewed\n")
+	mustGit(t, repo, "add", "-A")
+	mustGit(t, repo, "commit", "-q", "-m", "WIP unreviewed")
+	mustGit(t, repo, "checkout", "-q", "main")
+
+	ghLog := installFakeGH(t)
+
+	runner := funcRunner{
+		name: "fix-go-tls",
+		fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+			writeRepoFile(t, req.RepoRoot, "tls.go", "package svc\nimport \"crypto/tls\"\nfunc cfg() *tls.Config { return &tls.Config{MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519}} }\n")
+			return migrate.AgentResponse{Output: "fixed go tls"}, nil
+		},
+	}
+
+	rep, err := migrate.Run(t.Context(), migrate.Options{
+		RepoRoot:   repo,
+		Policy:     defaultPolicy(t),
+		BaseBranch: "main",
+		StepID:     "w2-tls-go",
+		MaxRetries: 0,
+		OpenPRs:    true,
+		Runner:     runner,
+	})
+	if err != nil {
+		t.Fatalf("migrate.Run: %v", err)
+	}
+	if !rep.HasFailures() || rep.Summary.PRsOpened != 0 {
+		t.Fatalf("expected --open-prs to refuse pushing w2-tls-go above unverified local base, got summary=%+v step=%+v", rep.Summary, rep.Steps[0])
+	}
+	if _, statErr := os.Stat(ghLog); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatal("gh pr create must not be called when stacked base branch is absent from origin and unverified")
+	}
+	originRefs := mustGit(t, bareOrigin, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+	if strings.TrimSpace(originRefs) != "main" {
+		t.Fatalf("origin must contain only main (no unverified ancestry leaked), got:\n%s", originRefs)
+	}
+}

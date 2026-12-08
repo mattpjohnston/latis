@@ -10,7 +10,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/policy"
 )
 
-func TestVer7P2CloudFormationConditionStaticallyFalseFailsClosed(t *testing.T) {
+func TestCloudFormationConditionStaticallyFalseFailsClosed(t *testing.T) {
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -231,7 +231,7 @@ Resources:
 	}
 }
 
-func TestVer7P2CloudFormationConditionParameterDrivenAndStaticallyTrue(t *testing.T) {
+func TestCloudFormationConditionParameterDrivenAndStaticallyTrue(t *testing.T) {
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -408,7 +408,7 @@ Resources:
 	})
 }
 
-func TestVer7P2CloudFormationInvalidNeverFlipsAndDiamondDAGMemoized(t *testing.T) {
+func TestCloudFormationInvalidNeverFlipsAndDiamondDAGMemoized(t *testing.T) {
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)

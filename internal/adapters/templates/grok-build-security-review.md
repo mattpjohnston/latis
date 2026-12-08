@@ -2,6 +2,6 @@
 
 Enforce the Latis post-quantum policy alongside standard security review:
 
-1. Run `latis diff . --range origin/main..HEAD --fail-on-compat` when `latis` is installed.
-2. Flag pull requests that remove `X25519MLKEM768` or `mlkem768x25519-sha256`, permit TLS below 1.3, introduce RSA keys under 3072 bits, P-256 (`ES256`), or Ed25519 on production signing paths, or create cross-file OpenSSL or Go version mismatches.
+1. Run `latis diff . --range origin/main..HEAD --fail-on-compat` and `latis scan . --json=false` when `latis` is installed to enforce the active policy thresholds and cross-file runtime compatibility checks.
+2. Follow `.agents/skills/pqc-review/SKILL.md` (or `skills/pqc-review/SKILL.md`) to catch hybrid key-exchange downgrades, indirect crypto constants, cross-file runtime mismatches, and masking exemptions.
 3. Do not dismiss newly added quantum-vulnerable signing helpers because no HTTP route calls them yet.

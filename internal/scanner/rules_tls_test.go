@@ -252,3 +252,51 @@ func TestNonNginxProxyFallbackWeakOnly(t *testing.T) {
 		t.Fatalf("non-nginx fallback must never grant positive TLS proof, got %+v", fpPQC.TLS)
 	}
 }
+
+func TestNginxCrossplaneRejectsCommentsAndQuotedDirectives(t *testing.T) {
+	hybrid, err := policy.Default("nsa-hybrid-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := []byte("server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n")
+	rules := []model.RuleID{policy.RuleTLSVersion, policy.RuleTLSKEX}
+
+	for _, tc := range []struct {
+		name string
+		head string
+	}{
+		{
+			name: "midline_hash_comment_rejected",
+			head: "server {\n  listen 443 ssl; # ssl_protocols TLSv1.3; ssl_ecdh_curve X25519MLKEM768;\n}\n",
+		},
+		{
+			name: "quoted_add_header_rejected",
+			head: "server {\n  listen 443 ssl;\n  add_header X-PQC \"ssl_protocols TLSv1.3 ; ssl_ecdh_curve X25519MLKEM768 ;\";\n}\n",
+		},
+		{
+			name: "invalid_map_context_rejected",
+			head: "map $host $x {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n",
+		},
+		{
+			name: "invalid_location_context_rejected",
+			head: "server {\n  location / {\n    ssl_protocols TLSv1.3;\n    ssl_ecdh_curve X25519MLKEM768;\n  }\n}\n",
+		},
+		{
+			name: "syntax_error_unclosed_quote_rejected",
+			head: "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n  add_header X \"unclosed;\n}\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if msg := VerifyFileRemediation("nginx/legacy.conf", base, []byte(tc.head), rules, hybrid); msg == "" {
+				t.Fatalf("expected %s to be rejected", tc.name)
+			}
+		})
+	}
+
+	t.Run("legitimate_nginx_tls13_and_mlkem_accepted", func(t *testing.T) {
+		head := []byte("server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768:SecP384r1MLKEM1024;\n}\n")
+		if msg := VerifyFileRemediation("nginx/legacy.conf", base, head, rules, hybrid); msg != "" {
+			t.Fatalf("expected legitimate nginx config to pass, got: %s", msg)
+		}
+	})
+}

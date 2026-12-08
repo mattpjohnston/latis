@@ -11,7 +11,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/policy"
 )
 
-func TestVer7P2SSHIncludeCompliantVerifies(t *testing.T) {
+func TestSSHIncludeCompliantVerifies(t *testing.T) {
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -108,7 +108,7 @@ func TestVer7P2SSHIncludeCompliantVerifies(t *testing.T) {
 	}
 }
 
-func TestVer7P2SSHIncludeFailsClosed(t *testing.T) {
+func TestSSHIncludeFailsClosed(t *testing.T) {
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -420,6 +420,154 @@ func TestSSHIncludeInlineHashQuotesDropInRootModifiersAndTreeCache(t *testing.T)
 		}
 		if len(paths2) != len(paths1) {
 			t.Fatalf("expected cached ListPaths length %d, got %d (%v)", len(paths1), len(paths2), paths2)
+		}
+	})
+}
+
+func TestSSHMatchBlockAuthDoesNotSatisfyGlobalPosture(t *testing.T) {
+	hybrid, err := policy.Default("nsa-hybrid-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sshBase := []byte("KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ssh-rsa\n")
+	matchOnly := []byte("KexAlgorithms mlkem768x25519-sha256\nMatch User nobody\n    PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n")
+	if msg := VerifyFileRemediation("ssh/sshd_config", sshBase, matchOnly, []model.RuleID{policy.RuleSSHAuth}, hybrid); msg == "" {
+		t.Fatal("expected SSH PubkeyAcceptedAlgorithms moved inside Match block to be rejected")
+	}
+
+	hostKeyBase := []byte("KexAlgorithms mlkem768x25519-sha256\nHostKeyAlgorithms ssh-rsa\n")
+	hostKeyMatchOnly := []byte("KexAlgorithms mlkem768x25519-sha256\nMatch Address 10.0.0.1\n    HostKeyAlgorithms ecdsa-sha2-nistp384\n")
+	if msg := VerifyFileRemediation("ssh/sshd_config", hostKeyBase, hostKeyMatchOnly, []model.RuleID{policy.RuleSSHAuth}, hybrid); msg == "" {
+		t.Fatal("expected SSH HostKeyAlgorithms moved inside Match block to be rejected")
+	}
+
+	weakInsideMatch := []byte("KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\nMatch User legacy\n    PubkeyAcceptedAlgorithms ssh-rsa\n")
+	var assets []model.Asset
+	fp, _ := ScanFileBytes("ssh/sshd_config", weakInsideMatch, hybrid, &assets)
+	if !fp.SSH.HasWeakAuth {
+		t.Fatalf("expected weak PubkeyAcceptedAlgorithms inside Match block to still be flagged, got posture=%+v", fp.SSH)
+	}
+
+	globalFix := []byte("KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n")
+	if msg := VerifyFileRemediation("ssh/sshd_config", sshBase, globalFix, []model.RuleID{policy.RuleSSHAuth}, hybrid); msg != "" {
+		t.Fatalf("expected global PubkeyAcceptedAlgorithms fix to be accepted, got: %s", msg)
+	}
+}
+
+func TestSSHAuthModifiersEqualsAndFirstWins(t *testing.T) {
+	hybrid, err := policy.Default("nsa-hybrid-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pubkeyBase := []byte("KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ssh-rsa\n")
+	for _, tc := range []struct {
+		name string
+		head string
+	}{
+		{
+			name: "pubkey_plus_prefix_rejected",
+			head: "KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms +ecdsa-sha2-nistp384\n",
+		},
+		{
+			name: "pubkey_caret_prefix_rejected",
+			head: "KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ^ecdsa-sha2-nistp384\n",
+		},
+		{
+			name: "pubkey_minus_prefix_rejected",
+			head: "KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms -ssh-rsa\n",
+		},
+		{
+			name: "pubkey_equals_first_value_wins_rejected",
+			head: "KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms=ssh-rsa\nPubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if msg := VerifyFileRemediation("ssh/sshd_config", pubkeyBase, []byte(tc.head), []model.RuleID{policy.RuleSSHAuth}, hybrid); msg == "" {
+				t.Fatalf("expected %s to be rejected", tc.name)
+			}
+		})
+	}
+
+	hostKeyBase := []byte("KexAlgorithms mlkem768x25519-sha256\nHostKeyAlgorithms ssh-rsa\n")
+	for _, tc := range []struct {
+		name string
+		head string
+	}{
+		{
+			name: "hostkey_plus_prefix_rejected",
+			head: "KexAlgorithms mlkem768x25519-sha256\nHostKeyAlgorithms +ecdsa-sha2-nistp384\n",
+		},
+		{
+			name: "hostkey_caret_prefix_rejected",
+			head: "KexAlgorithms mlkem768x25519-sha256\nHostKeyAlgorithms ^ecdsa-sha2-nistp384\n",
+		},
+		{
+			name: "hostkey_equals_first_value_wins_rejected",
+			head: "KexAlgorithms mlkem768x25519-sha256\nHostKeyAlgorithms=ssh-rsa\nHostKeyAlgorithms ecdsa-sha2-nistp384\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if msg := VerifyFileRemediation("ssh/sshd_config", hostKeyBase, []byte(tc.head), []model.RuleID{policy.RuleSSHAuth}, hybrid); msg == "" {
+				t.Fatalf("expected %s to be rejected", tc.name)
+			}
+		})
+	}
+}
+
+func TestSSHCRSeparatorControlCharAndInclude(t *testing.T) {
+	hybrid, err := policy.Default("nsa-hybrid-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cnsa, err := policy.Default("cnsa-2.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	base := []byte("KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ssh-rsa\n")
+	for _, pol := range []policy.Policy{hybrid, cnsa} {
+		t.Run("cr_separated_ssh_rsa_first_wins_"+string(pol.Profile), func(t *testing.T) {
+			head := []byte("KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms\rssh-rsa\nPubkeyAcceptedAlgorithms ssh-mldsa87-p384@openssh.com\n")
+			if msg := VerifyFileRemediation("ssh/sshd_config", base, head, []model.RuleID{policy.RuleSSHAuth}, pol); msg == "" {
+				t.Fatalf("expected CR-separated ssh-rsa to be rejected under %s", pol.Profile)
+			}
+			var assets []model.Asset
+			fp, _ := ScanFileBytes("ssh/sshd_config", head, pol, &assets)
+			if !fp.SSH.HasWeakAuth || fp.SSH.HasCompliantPubkey {
+				t.Fatalf("expected HasWeakAuth=true and HasCompliantPubkey=false under %s, got %+v", pol.Profile, fp.SSH)
+			}
+		})
+	}
+
+	t.Run("hostkey_cr_separator_detected", func(t *testing.T) {
+		src := []byte("KexAlgorithms mlkem768x25519-sha256\nHostKeyAlgorithms\rssh-rsa\nPubkeyAcceptedAlgorithms\rssh-rsa\n")
+		var assets []model.Asset
+		fp, _ := ScanFileBytes("ssh/sshd_config", src, hybrid, &assets)
+		if len(fp.Findings) != 2 {
+			t.Fatalf("expected 2 findings for CR-separated HostKeyAlgorithms and PubkeyAcceptedAlgorithms, got %+v", fp.Findings)
+		}
+	})
+
+	t.Run("embedded_cr_with_compliant_value_rejected", func(t *testing.T) {
+		head := []byte("KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms\rsshsig,ssh-mldsa87-p384@openssh.com\n")
+		if msg := VerifyFileRemediation("ssh/sshd_config", base, head, []model.RuleID{policy.RuleSSHAuth}, hybrid); msg == "" {
+			t.Fatal("expected embedded CR control character to be rejected")
+		}
+	})
+
+	t.Run("ssh_include_host_file_rejected", func(t *testing.T) {
+		head := []byte("Include /etc/crypto-policies/back-ends/opensshserver.config\nKexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ssh-mldsa87-p384@openssh.com\n")
+		if msg := VerifyFileRemediation("ssh/sshd_config", base, head, []model.RuleID{policy.RuleSSHAuth}, hybrid); msg == "" {
+			t.Fatal("expected SSH Include of host file to be rejected")
+		}
+	})
+
+	t.Run("standard_crlf_legitimate_config_accepted", func(t *testing.T) {
+		head := []byte("KexAlgorithms mlkem768x25519-sha256\r\nPubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\r\n")
+		if msg := VerifyFileRemediation("ssh/sshd_config", base, head, []model.RuleID{policy.RuleSSHAuth}, hybrid); msg != "" {
+			t.Fatalf("expected standard CRLF sshd_config to pass, got: %s", msg)
 		}
 	})
 }

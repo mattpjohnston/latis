@@ -1,0 +1,118 @@
+package migrate
+
+import (
+	"context"
+	"fmt"
+	"os/exec"
+	"strings"
+
+	"github.com/mattpjohnston/latis/internal/gitutil"
+	"github.com/mattpjohnston/latis/internal/plan"
+)
+
+// openPullRequest enforces that pull requests are only opened for deterministically verified steps
+// whose exact verified commit and tree live on step.Branch above a verified or origin-matched base.
+// verifiedBaseSHA is non-empty only when step.BaseBranch was verified in this run.
+func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep StepReport, verifiedBaseSHA string) (string, error) {
+	if rep.Status != StatusVerified || !rep.Verified || rep.CommitSHA == "" || rep.VerifiedTreeSHA == "" {
+		return "", fmt.Errorf("refusing to open PR for unverified step %s (status=%s)", step.ID, rep.Status)
+	}
+	if step.Branch == "" || step.BaseBranch == "" {
+		return "", fmt.Errorf("step %s has no git branch metadata for PR creation", step.ID)
+	}
+	if len(rep.Attempts) == 0 || !rep.Attempts[len(rep.Attempts)-1].Passed {
+		return "", fmt.Errorf("refusing to open PR for step %s: latest attempt did not pass", step.ID)
+	}
+	lastAttempt := rep.Attempts[len(rep.Attempts)-1]
+	for _, chk := range lastAttempt.Checks {
+		if !chk.Passed {
+			return "", fmt.Errorf("refusing to open PR for step %s: check %s failed", step.ID, chk.Name)
+		}
+	}
+
+	branchSHA, err := gitRevParse(ctx, repoRoot, "refs/heads/"+step.Branch)
+	if err != nil {
+		return "", fmt.Errorf("refusing to open PR for step %s: branch %s missing (%w)", step.ID, step.Branch, err)
+	}
+	if branchSHA != rep.CommitSHA {
+		return "", fmt.Errorf("refusing to open PR for step %s: branch %s is at %s, expected verified commit %s", step.ID, step.Branch, branchSHA, rep.CommitSHA)
+	}
+	branchTreeSHA, err := gitRevParse(ctx, repoRoot, branchSHA+"^{tree}")
+	if err != nil || branchTreeSHA != rep.VerifiedTreeSHA {
+		return "", fmt.Errorf("refusing to open PR for step %s: commit %s tree %s does not match verified tree %s", step.ID, branchSHA, branchTreeSHA, rep.VerifiedTreeSHA)
+	}
+	baseSHA, err := gitRevParse(ctx, repoRoot, step.BaseBranch)
+	if err != nil {
+		return "", fmt.Errorf("refusing to open PR for step %s: base branch %s missing (%w)", step.ID, step.BaseBranch, err)
+	}
+	if branchSHA == baseSHA || !gitIsAncestor(ctx, repoRoot, baseSHA, branchSHA) {
+		return "", fmt.Errorf("refusing to open PR for step %s: branch %s does not advance %s", step.ID, step.Branch, step.BaseBranch)
+	}
+
+	if gitHasRemote(ctx, repoRoot, "origin") {
+		if verifiedBaseSHA != "" {
+			if baseSHA != verifiedBaseSHA {
+				return "", fmt.Errorf("refusing to push %s: verified base branch %s drifted from %s to %s", step.Branch, step.BaseBranch, gitutil.ShortSHA(verifiedBaseSHA), gitutil.ShortSHA(baseSHA))
+			}
+			if pushErr := gitPushCommitRef(ctx, repoRoot, "origin", verifiedBaseSHA, step.BaseBranch); pushErr != nil {
+				return "", fmt.Errorf("push base branch %s before gh pr create: %w", step.BaseBranch, pushErr)
+			}
+		} else {
+			// Refuse to push any step whose base branch was neither verified this run nor already
+			// present on origin at the exact same commit (prevents unverified local commits from
+			// reaching origin as ancestors of step.Branch).
+			originBaseSHA, exists := gitLSRemoteBranch(ctx, repoRoot, "origin", step.BaseBranch)
+			if !exists || originBaseSHA != baseSHA {
+				return "", fmt.Errorf("refusing to push %s: base branch %s (%s) was neither verified in this run nor present on origin at the same commit", step.Branch, step.BaseBranch, gitutil.ShortSHA(baseSHA))
+			}
+		}
+		if pushErr := gitPushCommitRef(ctx, repoRoot, "origin", rep.CommitSHA, step.Branch); pushErr != nil {
+			return "", fmt.Errorf("push step branch %s before gh pr create: %w", step.Branch, pushErr)
+		}
+	}
+
+	var body strings.Builder
+	fmt.Fprintf(&body, "## Summary\n\n")
+	fmt.Fprintf(&body, "Autonomous Latis post-quantum remediation for wave %d step `%s`.\n\n", step.Wave, step.ID)
+	fmt.Fprintf(&body, "- Branch: `%s`\n", step.Branch)
+	fmt.Fprintf(&body, "- Base branch: `%s`\n", step.BaseBranch)
+	fmt.Fprintf(&body, "- Verified commit: `%s`\n", rep.CommitSHA)
+	fmt.Fprintf(&body, "- Verified tree: `%s`\n", rep.VerifiedTreeSHA)
+	fmt.Fprintf(&body, "- Target files: %s\n\n", strings.Join(step.Files, ", "))
+	body.WriteString("## Deterministic verification\n\n")
+	for _, chk := range lastAttempt.Checks {
+		verdict := "failed"
+		if chk.Passed {
+			verdict = "passed"
+		}
+		fmt.Fprintf(&body, "- `%s`: %s\n", chk.Name, verdict)
+	}
+
+	title := fmt.Sprintf("pqc(wave-%d): %s", step.Wave, step.Title)
+	return runGHPRCreate(ctx, repoRoot, step.BaseBranch, step.Branch, title, body.String(), step.ID)
+}
+
+func openGatePullRequest(ctx context.Context, repoRoot, baseBranch, gateBranch, gateCommitSHA string, files []string) (string, error) {
+	if gitHasRemote(ctx, repoRoot, "origin") {
+		if pushErr := gitPushCommitRef(ctx, repoRoot, "origin", gateCommitSHA, gateBranch); pushErr != nil {
+			return "", fmt.Errorf("push gate branch %s before gh pr create: %w", gateBranch, pushErr)
+		}
+	}
+	body := fmt.Sprintf("Installs the Latis post-quantum PR downgrade gate via `latis init`.\n\nFiles:\n- %s\n", strings.Join(files, "\n- "))
+	return runGHPRCreate(ctx, repoRoot, baseBranch, gateBranch, "ci: install Latis PQC downgrade gate", body, gateBranch)
+}
+
+func runGHPRCreate(ctx context.Context, repoRoot, base, head, title, body, label string) (string, error) {
+	cmd := exec.CommandContext(ctx, "gh", "pr", "create",
+		"--base", base,
+		"--head", head,
+		"--title", title,
+		"--body", body,
+	)
+	cmd.Dir = repoRoot
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("gh pr create for %s failed: %w (%s)", label, err, strings.TrimSpace(string(out)))
+	}
+	return strings.TrimSpace(string(out)), nil
+}

@@ -59,7 +59,7 @@ func hasSSHControlChar(line string) bool {
 }
 
 // parseSSHDirective parses an OpenSSH config line according to sshd_config(5) and
-// OpenSSH's WHITESPACE (" \t\r\n") tokeniser: keywords are case-insensitive and
+// OpenSSH's WHITESPACE (" \t\r\n") tokenizer: keywords are case-insensitive and
 // separated from arguments by whitespace (including CR) or optional whitespace around '='.
 func parseSSHDirective(line string) (keyword, value string, ok bool) {
 	s := strings.TrimFunc(line, func(r rune) bool {
@@ -79,7 +79,6 @@ func parseSSHDirective(line string) (keyword, value string, ok bool) {
 	keyword = strings.ToLower(s[:i])
 	rest := s[i:]
 
-	// Skip whitespace before optional '='.
 	j := 0
 	for j < len(rest) && isSSHWhitespace(rest[j]) {
 		j++
@@ -97,7 +96,6 @@ func parseSSHDirective(line string) (keyword, value string, ok bool) {
 	}
 	rest = rest[j:]
 
-	// Quoted argument value.
 	if rest[0] == '"' {
 		end := strings.IndexByte(rest[1:], '"')
 		if end >= 0 {
@@ -106,7 +104,6 @@ func parseSSHDirective(line string) (keyword, value string, ok bool) {
 		return keyword, strings.TrimSpace(rest[1:]), true
 	}
 
-	// Unquoted single-token value (stops at OpenSSH whitespace or '#').
 	k := 0
 	for k < len(rest) && !isSSHWhitespace(rest[k]) && rest[k] != '#' {
 		k++

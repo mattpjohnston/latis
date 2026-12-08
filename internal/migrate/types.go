@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mattpjohnston/latis/internal/gitutil"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
 	"github.com/mattpjohnston/latis/internal/policy"
@@ -206,11 +207,7 @@ func RenderMarkdown(r *Report) string {
 			detail = s.PRURL
 		}
 		if detail == "" && s.CommitSHA != "" {
-			shortSHA := s.CommitSHA
-			if len(shortSHA) > 10 {
-				shortSHA = shortSHA[:10]
-			}
-			detail = "commit `" + shortSHA + "`"
+			detail = "commit `" + gitutil.ShortSHA(s.CommitSHA) + "`"
 		}
 		if detail == "" && s.Status == StatusDryRun {
 			detail = fmt.Sprintf("%d target file(s)", len(s.Files))

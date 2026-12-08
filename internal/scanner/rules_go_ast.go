@@ -37,7 +37,7 @@ var (
 )
 
 func scanGoFile(relPath string, content string, lines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset) {
-	isTest := isTestPath(relPath) || strings.HasSuffix(relPath, "_test.go")
+	isTest := isTestPath(relPath)
 
 	for idx, line := range lines {
 		if strings.HasPrefix(strings.TrimSpace(line), "//") {
