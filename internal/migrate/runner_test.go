@@ -72,9 +72,9 @@ func TestResolveRunnerAutoDetectCLIAdapters(t *testing.T) {
 			{
 				name:        "agy",
 				model:       "agy-model",
-				expectStdin: true,
-				wantArgs: func(_ string) []string {
-					return []string{"-p", "--mode", "accept-edits", "--model", "agy-model"}
+				expectStdin: false,
+				wantArgs: func(pf string) []string {
+					return []string{"--mode", "accept-edits", "--disable-slash-commands", "--model", "agy-model", "-p", "Read and follow the remediation brief at " + pf + "."}
 				},
 			},
 			{
@@ -339,6 +339,31 @@ func TestCommandRunnerSafePlaceholderAndStdin(t *testing.T) {
 			t.Fatalf("prompt-env.txt = %q, want inline-prompt-value", string(got))
 		}
 	})
+
+	t.Run("preserves_trailing_errors_on_long_runner_output", func(t *testing.T) {
+		head := "OpenAI Codex banner\n" + strings.Repeat("prompt line\n", 900)
+		tail := "\nERROR: You've hit your usage limit.\n"
+		runner := migrate.NewCommandRunner("cat && printf '%s' " + shellQuoteForTest(head+tail))
+		resp, err := runner.Run(t.Context(), migrate.AgentRequest{
+			RepoRoot: repoDir,
+			Step:     plan.Step{ID: "w1-runtime-floors", Wave: 1},
+			Attempt:  1,
+			Prompt:   "ignored",
+		})
+		if err != nil {
+			t.Fatalf("CommandRunner long output: %v", err)
+		}
+		if !strings.Contains(resp.Output, "OpenAI Codex banner") || !strings.Contains(resp.Output, "ERROR: You've hit your usage limit.") {
+			t.Fatalf("expected truncated output to retain head and tail error, got:\n%s", resp.Output)
+		}
+		if len(resp.Output) > 8192 {
+			t.Fatalf("expected truncated output <= 8192 bytes, got %d", len(resp.Output))
+		}
+	})
+}
+
+func shellQuoteForTest(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
 }
 
 func writeFakeExecutable(t *testing.T, dir, name, content string) string {

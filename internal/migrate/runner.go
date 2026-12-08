@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // CanonicalCLIAdapters lists supported local coding-agent CLIs in auto-detection priority order.
@@ -139,11 +140,12 @@ func buildCLIInvocation(adapter, promptPath, modelName string) ([]string, bool) 
 		args = append(args, "--file", promptPath, attachedBriefInstruction)
 		return args, false
 	case "agy":
-		args = append(args, "-p", "--mode", "accept-edits")
+		args = append(args, "--mode", "accept-edits", "--disable-slash-commands")
 		if modelName != "" {
 			args = append(args, "--model", modelName)
 		}
-		return args, true
+		args = append(args, "-p", fmt.Sprintf("Read and follow the remediation brief at %s.", promptPath))
+		return args, false
 	case "pi":
 		args = append(args, "-p", "--no-session")
 		if modelName != "" {
@@ -271,8 +273,28 @@ func writeTempPrompt(prompt string) (string, func(), error) {
 
 func truncateText(s string, maxLen int) string {
 	trimmed := strings.TrimSpace(s)
+	if maxLen <= 0 {
+		return ""
+	}
 	if len(trimmed) <= maxLen {
 		return trimmed
 	}
-	return trimmed[:maxLen] + "\n... (truncated)"
+	const sep = "\n... (truncated) ...\n"
+	if maxLen <= len(sep)+2 {
+		start := len(trimmed) - maxLen
+		for start < len(trimmed) && !utf8.RuneStart(trimmed[start]) {
+			start++
+		}
+		return trimmed[start:]
+	}
+	headLen := (maxLen - len(sep)) / 2
+	tailLen := maxLen - len(sep) - headLen
+	for headLen > 0 && !utf8.RuneStart(trimmed[headLen]) {
+		headLen--
+	}
+	tailStart := len(trimmed) - tailLen
+	for tailStart < len(trimmed) && !utf8.RuneStart(trimmed[tailStart]) {
+		tailStart++
+	}
+	return trimmed[:headLen] + sep + trimmed[tailStart:]
 }
