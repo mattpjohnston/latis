@@ -27,6 +27,7 @@ type Policy struct {
 	FlagTestFiles           bool
 	MinRSABits              int
 	MinPQCSigLevel          int
+	MinPQCKEMLevel          int
 	MinGoMinor              int // Go 1.<MinGoMinor>
 	MinOpenSSLMinor         int // OpenSSL 3.<MinOpenSSLMinor>
 	MinAlpineMinor          int // Alpine 3.<MinAlpineMinor>
@@ -63,6 +64,7 @@ func Default(name string) (Policy, error) {
 	case "", ProfileNSAHybrid2026:
 		base.Profile = ProfileNSAHybrid2026
 		base.MinPQCSigLevel = 2
+		base.MinPQCKEMLevel = 3
 		base.AllowClassicalStopgap = true
 		base.AllowSntrupFallback = true
 		base.AllowBareEd25519HostKey = true
@@ -70,6 +72,7 @@ func Default(name string) (Policy, error) {
 	case ProfileCNSA20:
 		base.Profile = ProfileCNSA20
 		base.MinPQCSigLevel = 5
+		base.MinPQCKEMLevel = 5
 		base.AllowClassicalStopgap = false
 		base.AllowSntrupFallback = false
 		base.AllowBareEd25519HostKey = false
@@ -128,6 +131,17 @@ func (p Policy) EvaluatePQCSig(name string, nistLevel int) Decision {
 		return Decision{
 			Posture: model.PostureStopgap,
 			Reason:  fmt.Sprintf("%s is NIST level %d (< %s level %d)", name, nistLevel, p.Profile, p.MinPQCSigLevel),
+		}
+	}
+	return Decision{Posture: model.PosturePQCReady}
+}
+
+// EvaluatePQCKEM classifies a FIPS 203 post-quantum key encapsulation mechanism.
+func (p Policy) EvaluatePQCKEM(name string, nistLevel int) Decision {
+	if nistLevel < p.MinPQCKEMLevel {
+		return Decision{
+			Posture: model.PostureStopgap,
+			Reason:  fmt.Sprintf("%s is NIST level %d (< %s level %d)", name, nistLevel, p.Profile, p.MinPQCKEMLevel),
 		}
 	}
 	return Decision{Posture: model.PosturePQCReady}
