@@ -37,59 +37,178 @@ func TestResolveRunnerAutoDetectCLIAdapters(t *testing.T) {
 		}
 	})
 
-	t.Run("executes_fake_cli_script_from_test_path", func(t *testing.T) {
-		binDir := t.TempDir()
-		repoDir := t.TempDir()
-		logPath := filepath.Join(t.TempDir(), "invoked.txt")
-		script := "#!/bin/sh\n" +
-			"printf 'STEP=%s\\nBRANCH=%s\\nARGS=%s\\n' \"$LATIS_STEP_ID\" \"$LATIS_STEP_BRANCH\" \"$*\" > " + logPath + "\n" +
-			"cat \"$LATIS_PROMPT_FILE\" >> " + logPath + "\n" +
-			"echo 'fake-pi-done'\n"
-		writeFakeExecutable(t, binDir, "pi", script)
-
-		// Restrict PATH strictly to our temp binDir plus /bin:/usr/bin so no real agent CLI can match.
-		t.Setenv("PATH", binDir+":/bin:/usr/bin")
-
-		runner, err := migrate.ResolveRunner(migrate.Options{
-			Agent: "pi",
-			LookPath: func(file string) (string, error) {
-				if file == "pi" {
-					return filepath.Join(binDir, "pi"), nil
-				}
-				return "", errors.New("not found")
+	t.Run("canonical_cli_invocations_args_stdin_and_env", func(t *testing.T) {
+		type adapterCase struct {
+			name        string
+			model       string
+			expectStdin bool
+			wantArgs    func(promptFile string) []string
+		}
+		cases := []adapterCase{
+			{
+				name:        "claude",
+				model:       "claude-sonnet",
+				expectStdin: true,
+				wantArgs: func(_ string) []string {
+					return []string{"-p", "--permission-mode", "acceptEdits", "--no-session-persistence", "--model", "claude-sonnet"}
+				},
 			},
-			Getenv: func(string) string { return "" },
-		})
-		if err != nil {
-			t.Fatalf("ResolveRunner(pi): %v", err)
+			{
+				name:        "codex",
+				model:       "gpt-5",
+				expectStdin: true,
+				wantArgs: func(_ string) []string {
+					return []string{"exec", "--sandbox", "workspace-write", "--ephemeral", "--skip-git-repo-check", "--model", "gpt-5", "-"}
+				},
+			},
+			{
+				name:        "opencode",
+				model:       "oc-model",
+				expectStdin: false,
+				wantArgs: func(pf string) []string {
+					return []string{"run", "--auto", "--archived", "--model", "oc-model", "--file", pf, "Follow the remediation brief in the attached file."}
+				},
+			},
+			{
+				name:        "agy",
+				model:       "agy-model",
+				expectStdin: true,
+				wantArgs: func(_ string) []string {
+					return []string{"-p", "--mode", "accept-edits", "--model", "agy-model"}
+				},
+			},
+			{
+				name:        "pi",
+				model:       "pi-model",
+				expectStdin: false,
+				wantArgs: func(pf string) []string {
+					return []string{"-p", "--no-session", "--model", "pi-model", "--", "@" + pf, "Follow the remediation brief in the attached file."}
+				},
+			},
+			{
+				name:        "codex",
+				model:       "",
+				expectStdin: true,
+				wantArgs: func(_ string) []string {
+					return []string{"exec", "--sandbox", "workspace-write", "--ephemeral", "--skip-git-repo-check", "-"}
+				},
+			},
 		}
 
-		resp, err := runner.Run(t.Context(), migrate.AgentRequest{
-			RepoRoot: repoDir,
-			Step: plan.Step{
-				ID:         "w2-tls-proxy",
-				Wave:       2,
-				Branch:     "pqc/w2-tls-proxy",
-				BaseBranch: "main",
-			},
-			Attempt: 1,
-			Prompt:  "factual-brief-body",
-			Model:   "test-model",
-		})
-		if err != nil {
-			t.Fatalf("CLIRunner.Run: %v", err)
-		}
-		if !strings.Contains(resp.Output, "fake-pi-done") {
-			t.Fatalf("unexpected runner output: %q", resp.Output)
-		}
-		logged, err := os.ReadFile(logPath)
-		if err != nil {
-			t.Fatalf("read invocation log: %v", err)
-		}
-		for _, want := range []string{"STEP=w2-tls-proxy", "BRANCH=pqc/w2-tls-proxy", "--model test-model", "factual-brief-body"} {
-			if !strings.Contains(string(logged), want) {
-				t.Fatalf("invocation log missing %q:\n%s", want, string(logged))
+		for _, tc := range cases {
+			label := tc.name
+			if tc.model == "" {
+				label += "_no_model"
 			}
+			t.Run(label, func(t *testing.T) {
+				binDir := t.TempDir()
+				repoDir := t.TempDir()
+				argsFile := filepath.Join(t.TempDir(), "args.txt")
+				envFile := filepath.Join(t.TempDir(), "env.txt")
+				stdinFile := filepath.Join(t.TempDir(), "stdin.txt")
+				promptCopy := filepath.Join(t.TempDir(), "prompt-copy.txt")
+
+				script := "#!/bin/sh\n" +
+					"for a in \"$@\"; do printf '%s\\n' \"$a\"; done > " + argsFile + "\n" +
+					"printf 'STEP=%s\\nBRANCH=%s\\nPROMPT_FILE=%s\\nHAS_LATIS_PROMPT=%s\\n' \"$LATIS_STEP_ID\" \"$LATIS_STEP_BRANCH\" \"$LATIS_PROMPT_FILE\" \"${LATIS_PROMPT+yes}\" > " + envFile + "\n" +
+					"cp \"$LATIS_PROMPT_FILE\" " + promptCopy + "\n"
+				if tc.expectStdin {
+					script += "cat > " + stdinFile + "\n"
+				}
+				script += "echo 'ok-" + tc.name + "'\n"
+				writeFakeExecutable(t, binDir, tc.name, script)
+
+				t.Setenv("PATH", binDir+":/bin:/usr/bin")
+
+				runner, err := migrate.ResolveRunner(migrate.Options{
+					Agent: tc.name,
+					LookPath: func(file string) (string, error) {
+						if file == tc.name {
+							return filepath.Join(binDir, tc.name), nil
+						}
+						return "", errors.New("not found")
+					},
+					Getenv: func(string) string { return "" },
+				})
+				if err != nil {
+					t.Fatalf("ResolveRunner(%s): %v", tc.name, err)
+				}
+
+				const promptBody = "factual-brief-body-for-"
+				fullPrompt := promptBody + tc.name
+				resp, err := runner.Run(t.Context(), migrate.AgentRequest{
+					RepoRoot: repoDir,
+					Step: plan.Step{
+						ID:         "w2-tls-proxy",
+						Wave:       2,
+						Branch:     "pqc/w2-tls-proxy",
+						BaseBranch: "main",
+					},
+					Attempt: 1,
+					Prompt:  fullPrompt,
+					Model:   tc.model,
+				})
+				if err != nil {
+					t.Fatalf("CLIRunner(%s).Run: %v", tc.name, err)
+				}
+				if !strings.Contains(resp.Output, "ok-"+tc.name) {
+					t.Fatalf("unexpected runner output: %q", resp.Output)
+				}
+
+				envRaw, err := os.ReadFile(envFile)
+				if err != nil {
+					t.Fatalf("read env file: %v", err)
+				}
+				envStr := string(envRaw)
+				var promptFile string
+				for _, line := range strings.Split(strings.TrimSpace(envStr), "\n") {
+					if after, ok := strings.CutPrefix(line, "PROMPT_FILE="); ok {
+						promptFile = after
+					}
+				}
+				if promptFile == "" {
+					t.Fatalf("LATIS_PROMPT_FILE was empty in env:\n%s", envStr)
+				}
+				if !strings.Contains(envStr, "STEP=w2-tls-proxy") || !strings.Contains(envStr, "BRANCH=pqc/w2-tls-proxy") {
+					t.Fatalf("missing step/branch env:\n%s", envStr)
+				}
+				if !strings.Contains(envStr, "HAS_LATIS_PROMPT=\n") && !strings.HasSuffix(strings.TrimSpace(envStr), "HAS_LATIS_PROMPT=") {
+					t.Fatalf("expected LATIS_PROMPT unset for canonical CLI adapter to avoid E2BIG, got:\n%s", envStr)
+				}
+
+				copiedPrompt, err := os.ReadFile(promptCopy)
+				if err != nil {
+					t.Fatalf("read copied prompt: %v", err)
+				}
+				if string(copiedPrompt) != fullPrompt {
+					t.Fatalf("LATIS_PROMPT_FILE content = %q, want %q", string(copiedPrompt), fullPrompt)
+				}
+
+				argsRaw, err := os.ReadFile(argsFile)
+				if err != nil {
+					t.Fatalf("read args file: %v", err)
+				}
+				gotArgs := strings.Split(strings.TrimSuffix(string(argsRaw), "\n"), "\n")
+				wantArgs := tc.wantArgs(promptFile)
+				if len(gotArgs) != len(wantArgs) {
+					t.Fatalf("%s argv = %q, want %q", tc.name, gotArgs, wantArgs)
+				}
+				for i := range wantArgs {
+					if gotArgs[i] != wantArgs[i] {
+						t.Fatalf("%s argv[%d] = %q, want %q (full=%q)", tc.name, i, gotArgs[i], wantArgs[i], gotArgs)
+					}
+				}
+
+				if tc.expectStdin {
+					stdinRaw, err := os.ReadFile(stdinFile)
+					if err != nil {
+						t.Fatalf("read stdin file: %v", err)
+					}
+					if string(stdinRaw) != fullPrompt {
+						t.Fatalf("%s stdin = %q, want %q", tc.name, string(stdinRaw), fullPrompt)
+					}
+				}
+			})
 		}
 	})
 }
@@ -198,6 +317,26 @@ func TestCommandRunnerSafePlaceholderAndStdin(t *testing.T) {
 		}
 		if string(got) != "hello-from-stdin" {
 			t.Fatalf("stdin.txt = %q, want hello-from-stdin", string(got))
+		}
+	})
+
+	t.Run("prompt_placeholder_sets_latis_prompt_env", func(t *testing.T) {
+		runner := migrate.NewCommandRunner("printf '%s' {prompt} > prompt-env.txt")
+		_, err := runner.Run(t.Context(), migrate.AgentRequest{
+			RepoRoot: repoDir,
+			Step:     plan.Step{ID: "w1-runtime-floors", Wave: 1},
+			Attempt:  1,
+			Prompt:   "inline-prompt-value",
+		})
+		if err != nil {
+			t.Fatalf("CommandRunner {prompt}: %v", err)
+		}
+		got, err := os.ReadFile(filepath.Join(repoDir, "prompt-env.txt"))
+		if err != nil {
+			t.Fatalf("read prompt-env.txt: %v", err)
+		}
+		if string(got) != "inline-prompt-value" {
+			t.Fatalf("prompt-env.txt = %q, want inline-prompt-value", string(got))
 		}
 	})
 }

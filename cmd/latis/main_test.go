@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -98,6 +99,26 @@ func writeTestFile(t *testing.T, root, rel, content string) string {
 	return full
 }
 
+func initTestGitRepo(t *testing.T, repo string) func(args ...string) {
+	t.Helper()
+	if err := os.MkdirAll(repo, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	mustGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	mustGit("init", "-b", "main")
+	mustGit("config", "user.name", "Latis Test")
+	mustGit("config", "user.email", "test@latis.invalid")
+	mustGit("config", "commit.gpgsign", "false")
+	return mustGit
+}
+
 func generateLoopbackCert(t *testing.T, curve elliptic.Curve, cn string) tls.Certificate {
 	t.Helper()
 	priv, err := ecdsa.GenerateKey(curve, rand.Reader)
@@ -163,7 +184,20 @@ func TestCLITopLevelExitCodes(t *testing.T) {
 		assertExitCode(t, runLatis(t, workDir, "version"), 0)
 	})
 	t.Run("help_exit_0", func(t *testing.T) {
-		assertExitCode(t, runLatis(t, workDir, "help"), 0)
+		res := runLatis(t, workDir, "help")
+		assertExitCode(t, res, 0)
+		if !strings.Contains(res.stderr, "planner") || !strings.Contains(res.stderr, "migration") {
+			t.Fatalf("expected usage banner to mention planner and migration, got:\n%s", res.stderr)
+		}
+	})
+	t.Run("subcommand_help_exit_0_clean", func(t *testing.T) {
+		for _, sub := range []string{"scan", "migrate", "plan"} {
+			res := runLatis(t, workDir, sub, "--help")
+			assertExitCode(t, res, 0)
+			if strings.Contains(res.stderr, "flag: help requested") {
+				t.Fatalf("latis %s --help leaked flag.ErrHelp error:\n%s", sub, res.stderr)
+			}
+		}
 	})
 }
 
@@ -213,23 +247,7 @@ func TestCLIScanExitCodes(t *testing.T) {
 func TestCLIDiffExitCodes(t *testing.T) {
 	workDir := t.TempDir()
 	repo := filepath.Join(workDir, "repo")
-	if err := os.MkdirAll(repo, 0o750); err != nil {
-		t.Fatal(err)
-	}
-
-	mustGit := func(args ...string) {
-		t.Helper()
-		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...)
-		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v failed: %v\n%s", args, err, out)
-		}
-	}
-
-	mustGit("init", "-b", "main")
-	mustGit("config", "user.name", "Latis Test")
-	mustGit("config", "user.email", "test@latis.invalid")
-	mustGit("config", "commit.gpgsign", "false")
+	mustGit := initTestGitRepo(t, repo)
 
 	writeTestFile(t, repo, "nginx/pqc.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
 	writeTestFile(t, repo, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n")
@@ -559,20 +577,9 @@ func TestCLIMigrateExitCodes(t *testing.T) {
 	initRepo := func(t *testing.T, name string) string {
 		t.Helper()
 		repo := filepath.Join(workDir, name)
+		mustGit := initTestGitRepo(t, repo)
 		writeTestFile(t, repo, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n")
 		writeTestFile(t, repo, "ssh/sshd_config", "KexAlgorithms curve25519-sha256\n")
-		mustGit := func(args ...string) {
-			t.Helper()
-			cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...)
-			cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("git %v failed: %v\n%s", args, err, out)
-			}
-		}
-		mustGit("init", "-b", "main")
-		mustGit("config", "user.name", "Latis Test")
-		mustGit("config", "user.email", "test@latis.invalid")
-		mustGit("config", "commit.gpgsign", "false")
 		mustGit("add", ".")
 		mustGit("commit", "-m", "base")
 		return repo
@@ -663,31 +670,79 @@ func TestCLIMigrateExitCodes(t *testing.T) {
 		assertExitCode(t, runLatis(t, workDir, "migrate", workDir, "--dry-run", "--plan", filepath.Join(workDir, "missing.json")), 1)
 	})
 
+	t.Run("report_flag_and_markdown_failure_evidence", func(t *testing.T) {
+		repo := initRepo(t, "report-md-repo")
+		reportPath := filepath.Join(workDir, "migrate-report.json")
+		res := runLatis(t, workDir, "migrate", repo, "--step", "w2-tls-proxy", "--max-retries", "1", "--json=false", "--report", reportPath, "--agent-cmd", "true")
+		assertExitCode(t, res, 1)
+
+		if !strings.Contains(res.stdout, "# Latis PQC Migration Report") || !strings.Contains(res.stdout, "## Failure & Plateau Evidence") {
+			t.Fatalf("expected Markdown report with failure evidence on stdout, got:\n%s", res.stdout)
+		}
+		if !strings.Contains(res.stderr, "latis migrate: step w2-tls-proxy") {
+			t.Fatalf("expected progress output on stderr, got:\n%s", res.stderr)
+		}
+
+		raw, err := os.ReadFile(reportPath)
+		if err != nil {
+			t.Fatalf("read --report %s: %v", reportPath, err)
+		}
+		var rep struct {
+			Steps []struct {
+				ID       string `json:"id"`
+				Status   string `json:"status"`
+				Attempts []struct {
+					FailureFingerprint string `json:"failure_fingerprint"`
+				} `json:"attempts"`
+			} `json:"steps"`
+		}
+		if err := json.Unmarshal(raw, &rep); err != nil {
+			t.Fatalf("parse --report JSON: %v\n%s", err, string(raw))
+		}
+		if len(rep.Steps) != 1 || rep.Steps[0].ID != "w2-tls-proxy" || rep.Steps[0].Status != "plateau" || len(rep.Steps[0].Attempts) == 0 || rep.Steps[0].Attempts[0].FailureFingerprint == "" {
+			t.Fatalf("unexpected --report JSON contents: %+v", rep)
+		}
+	})
+
+	t.Run("agent_timeout_flag_cancels_hanging_command", func(t *testing.T) {
+		repo := initRepo(t, "timeout-repo")
+		res := runLatis(t, workDir, "migrate", repo, "--step", "w2-tls-proxy", "--max-retries", "0", "--agent-timeout", "150ms", "--agent-cmd", "sleep 10")
+		assertExitCode(t, res, 1)
+		if !strings.Contains(res.stdout, "timed out") {
+			t.Fatalf("expected timeout error in migrate JSON output, got:\n%s", res.stdout)
+		}
+	})
+
+	t.Run("targets_csv_splits_cleanly", func(t *testing.T) {
+		repo := initRepo(t, "targets-csv-repo")
+		res := runLatis(t, workDir, "migrate", repo, "--dry-run", "--targets", "nginx/, ssh/")
+		assertExitCode(t, res, 0)
+		var rep struct {
+			Steps []struct {
+				ID string `json:"id"`
+			} `json:"steps"`
+		}
+		if err := json.Unmarshal([]byte(res.stdout), &rep); err != nil {
+			t.Fatalf("parse migrate JSON: %v\n%s", err, res.stdout)
+		}
+		if len(rep.Steps) != 2 {
+			t.Fatalf("expected 2 steps matched by CSV --targets, got %+v", rep.Steps)
+		}
+	})
+
+	t.Run("invalid_agent_timeout_exit_2", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "migrate", workDir, "--agent-timeout", "0s"), 2)
+	})
+
 	t.Run("unknown_flag_exit_2", func(t *testing.T) {
 		assertExitCode(t, runLatis(t, workDir, "migrate", "--unknown-flag"), 2)
 	})
 }
 
-func TestCLIDiffGateFailsVer5P12bYAMLShapes(t *testing.T) {
+func TestCLIDiffGateFailsYAMLShapes(t *testing.T) {
 	workDir := t.TempDir()
-	repo := filepath.Join(workDir, "p12b-repo")
-	if err := os.MkdirAll(repo, 0o750); err != nil {
-		t.Fatal(err)
-	}
-
-	mustGit := func(args ...string) {
-		t.Helper()
-		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...)
-		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v failed: %v\n%s", args, err, out)
-		}
-	}
-
-	mustGit("init", "-b", "main")
-	mustGit("config", "user.name", "Latis Test")
-	mustGit("config", "user.email", "test@latis.invalid")
-	mustGit("config", "commit.gpgsign", "false")
+	repo := filepath.Join(workDir, "yaml-shapes-repo")
+	mustGit := initTestGitRepo(t, repo)
 	writeTestFile(t, repo, "README.md", "base\n")
 	mustGit("add", ".")
 	mustGit("commit", "-m", "base")
@@ -725,26 +780,10 @@ func TestCLIDiffGateFailsVer5P12bYAMLShapes(t *testing.T) {
 	}
 }
 
-func TestCLIDiffGateFailsVer6P14bSSHCRSeparator(t *testing.T) {
+func TestCLIDiffGateFailsSSHCRSeparator(t *testing.T) {
 	workDir := t.TempDir()
-	repo := filepath.Join(workDir, "p14b-repo")
-	if err := os.MkdirAll(repo, 0o750); err != nil {
-		t.Fatal(err)
-	}
-
-	mustGit := func(args ...string) {
-		t.Helper()
-		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...)
-		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v failed: %v\n%s", args, err, out)
-		}
-	}
-
-	mustGit("init", "-b", "main")
-	mustGit("config", "user.name", "Latis Test")
-	mustGit("config", "user.email", "test@latis.invalid")
-	mustGit("config", "commit.gpgsign", "false")
+	repo := filepath.Join(workDir, "ssh-cr-repo")
+	mustGit := initTestGitRepo(t, repo)
 	writeTestFile(t, repo, "README.md", "base\n")
 	mustGit("add", ".")
 	mustGit("commit", "-m", "base")

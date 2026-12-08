@@ -4,7 +4,7 @@ Latis is a deterministic post-quantum cryptography scanner, pull request downgra
 
 ## Architecture invariants
 
-- Keep the CLI a single static binary (`CGO_ENABLED=0`) with no OpenSSL, Python, or C runtime requirements. Third-party Go modules must be pure-Go, justified (such as real language and config parsers in `internal/scanner`), and permissively licensed (MIT, Apache-2.0, or BSD) or explicitly approved weak file-level copyleft (MPL-2.0, currently `github.com/hashicorp/hcl/v2` only).
+- Keep the CLI a single static `CGO_ENABLED=0` binary with no OpenSSL, Python, or C runtime requirements. Third-party Go modules must be pure-Go, justified (such as real language and config parsers in `internal/scanner`), and permissively licensed (MIT, Apache-2.0, or BSD).
 - Keep policy thresholds and decisions in `internal/policy` and detection logic in `internal/scanner`. Do not copy rule lists into prose adapters or `skills/*.md`.
 - Keep outputs grounded in open formats. `latis scan` and `latis probe` emit CycloneDX 1.7 CBOM and SARIF 2.1.0 with stable `bom-ref` identifiers that feed `latis rollup`.
 - Reject post-quantum config upgrades that break on the repository's pinned OpenSSL, Go, or Node runtime (`internal/scanner/crossfile.go`).

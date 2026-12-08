@@ -89,7 +89,7 @@ func ScanRepo(ctx context.Context, repoRoot string, pol policy.Policy) (*model.S
 		return nil, walkErr
 	}
 
-	res := EvaluateFiles(absRoot, files, pol, ledger, time.Now().UTC())
+	res := evaluateFilesWithTree(absRoot, files, pol, ledger, time.Now().UTC(), NewRootSSHTree(absRoot))
 	res.CommitSHA = gitHeadSHA(ctx, absRoot)
 	res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 	return res, nil
@@ -97,6 +97,10 @@ func ScanRepo(ctx context.Context, repoRoot string, pol policy.Policy) (*model.S
 
 // EvaluateFiles is the pure core engine over an in-memory file map with no filesystem or git I/O.
 func EvaluateFiles(repoLabel string, files map[string][]byte, pol policy.Policy, ledger *policy.FeedbackLedger, now time.Time) *model.ScanResult {
+	return evaluateFilesWithTree(repoLabel, files, pol, ledger, now, NewMapSSHTree(files))
+}
+
+func evaluateFilesWithTree(repoLabel string, files map[string][]byte, pol policy.Policy, ledger *policy.FeedbackLedger, now time.Time, sshTree SSHFileTree) *model.ScanResult {
 	paths := make([]string, 0, len(files))
 	for p := range files {
 		paths = append(paths, p)
@@ -111,14 +115,23 @@ func EvaluateFiles(repoLabel string, files map[string][]byte, pol policy.Policy,
 	)
 
 	for _, rel := range paths {
-		fp, cCount := ScanFileBytes(rel, files[rel], pol, &assets)
+		var fileAssets []model.Asset
+		fp, cCount := ScanFileBytesWithTree(rel, files[rel], pol, &fileAssets, sshTree)
 		certsInspected += cCount
 		postures = append(postures, fp)
+		assets = append(assets, fileAssets...)
 		allFindings = append(allFindings, fp.Findings...)
 	}
 
 	allFindings = append(allFindings, CheckCrossFileCompat(postures)...)
 
+	type findingKey struct {
+		rule model.RuleID
+		file string
+		line int
+		fp   model.Fingerprint
+	}
+	seenFinding := make(map[findingKey]bool, len(allFindings))
 	active := []model.Finding{}
 	var (
 		exemptedCount  int
@@ -126,6 +139,11 @@ func EvaluateFiles(repoLabel string, files map[string][]byte, pol policy.Policy,
 		feedbackMuted  int
 	)
 	for _, f := range allFindings {
+		fk := findingKey{rule: f.RuleID, file: f.File, line: f.Line, fp: f.Fingerprint}
+		if seenFinding[fk] {
+			continue
+		}
+		seenFinding[fk] = true
 		if f.Exempted {
 			exemptedCount++
 			continue
@@ -172,6 +190,12 @@ func EvaluateFiles(repoLabel string, files map[string][]byte, pol policy.Policy,
 
 // ScanFileBytes evaluates a single file's contents in memory (shared by EvaluateFiles and diffgate).
 func ScanFileBytes(relPath string, data []byte, pol policy.Policy, assets *[]model.Asset) (model.FilePosture, int) {
+	return ScanFileBytesWithTree(relPath, data, pol, assets, nil)
+}
+
+// ScanFileBytesWithTree evaluates a file's contents in memory and, when sshTree is non-nil,
+// resolves OpenSSH Include directives strictly within that verified tree.
+func ScanFileBytesWithTree(relPath string, data []byte, pol policy.Policy, assets *[]model.Asset, sshTree SSHFileTree) (model.FilePosture, int) {
 	relPath = filepath.ToSlash(relPath)
 	fp := model.FilePosture{File: relPath}
 	ext := strings.ToLower(filepath.Ext(relPath))
@@ -188,7 +212,23 @@ func ScanFileBytes(relPath string, data []byte, pol policy.Policy, assets *[]mod
 		scanProxyTLSConfig(relPath, data, lines, &fp, assets)
 	}
 	if isSSHConfigPath(relPath) {
-		scanSSHConfig(relPath, lines, pol, &fp, assets)
+		var sshAssets []model.Asset
+		sshFP := model.FilePosture{File: relPath}
+		scanSSHConfig(relPath, lines, pol, &sshFP, &sshAssets)
+		if sshFP.SSH.HasInclude && sshTree != nil {
+			if resolved, resErr := ResolveSSHConfig(relPath, data, sshTree); resErr == nil {
+				var resolvedAssets []model.Asset
+				effFP := ScanResolvedSSHConfig(resolved, pol, &resolvedAssets)
+				sshFP.SSH = effFP.SSH
+				sshFP.Findings = effFP.Findings
+				sshAssets = resolvedAssets
+			}
+		}
+		fp.SSH = sshFP.SSH
+		fp.Findings = append(fp.Findings, sshFP.Findings...)
+		if assets != nil {
+			*assets = append(*assets, sshAssets...)
+		}
 	}
 	if ext == ".go" {
 		scanGoFile(relPath, content, lines, pol, &fp, assets)

@@ -4,8 +4,11 @@ package migrate
 import (
 	"context"
 	"fmt"
+	"io"
 	"strings"
+	"time"
 
+	"github.com/mattpjohnston/latis/internal/gitutil"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
 	"github.com/mattpjohnston/latis/internal/policy"
@@ -13,6 +16,9 @@ import (
 
 // DefaultMaxRetries is the default retry budget per wave step before plateau escalation.
 const DefaultMaxRetries = 2
+
+// DefaultAgentTimeout is the default per-attempt timeout for each agent invocation.
+const DefaultAgentTimeout = 5 * time.Minute
 
 // StepStatus captures the deterministic outcome of one remediation step.
 type StepStatus string
@@ -48,21 +54,23 @@ type AgentRunner interface {
 
 // Options configures a latis migrate run.
 type Options struct {
-	RepoRoot    string
-	Policy      policy.Policy
-	BaseBranch  string
-	PlanPath    string
-	Wave        int
-	StepID      string
-	Targets     []string
-	DryRun      bool
-	MaxRetries  int
-	OpenPRs     bool
-	InstallGate bool
-	Agent       string
-	AgentCmd    string
-	Model       string
-	PromptFile  string
+	RepoRoot     string
+	Policy       policy.Policy
+	BaseBranch   string
+	PlanPath     string
+	Wave         int
+	StepID       string
+	Targets      []string
+	DryRun       bool
+	MaxRetries   int
+	AgentTimeout time.Duration
+	OpenPRs      bool
+	InstallGate  bool
+	Agent        string
+	AgentCmd     string
+	Model        string
+	PromptFile   string
+	Progress     io.Writer
 
 	// Optional dependency hooks for hermetic testing. Nil uses standard OS defaults.
 	Runner   AgentRunner
@@ -199,11 +207,7 @@ func RenderMarkdown(r *Report) string {
 			detail = s.PRURL
 		}
 		if detail == "" && s.CommitSHA != "" {
-			shortSHA := s.CommitSHA
-			if len(shortSHA) > 10 {
-				shortSHA = shortSHA[:10]
-			}
-			detail = "commit `" + shortSHA + "`"
+			detail = "commit `" + gitutil.ShortSHA(s.CommitSHA) + "`"
 		}
 		if detail == "" && s.Status == StatusDryRun {
 			detail = fmt.Sprintf("%d target file(s)", len(s.Files))
@@ -211,5 +215,65 @@ func RenderMarkdown(r *Report) string {
 		fmt.Fprintf(&b, "| %d | `%s` | %s | `%s` | %d | %s |\n",
 			s.Wave, s.ID, branchCol, s.Status, len(s.Attempts), detail)
 	}
+
+	var problemSteps []StepReport
+	for _, s := range r.Steps {
+		if s.Status == StatusFailed || s.Status == StatusPlateau {
+			problemSteps = append(problemSteps, s)
+		}
+	}
+	if len(problemSteps) > 0 {
+		b.WriteString("\n## Failure & Plateau Evidence\n")
+		for _, s := range problemSteps {
+			fmt.Fprintf(&b, "\n### `%s` (`%s`)\n", s.ID, s.Status)
+			if s.PlateauReason != "" {
+				fmt.Fprintf(&b, "- Plateau: %s\n", s.PlateauReason)
+			}
+			for _, att := range s.Attempts {
+				fpNote := ""
+				if att.FailureFingerprint != "" {
+					fpNote = fmt.Sprintf(" (fingerprint `%s`)", att.FailureFingerprint)
+				}
+				fmt.Fprintf(&b, "- Attempt %d%s:\n", att.Attempt, fpNote)
+				if att.AgentError != "" {
+					fmt.Fprintf(&b, "  - agent error: %s\n", compactEvidenceLine(att.AgentError, 240))
+				}
+				wroteCheck := false
+				for _, chk := range att.Checks {
+					if chk.Passed {
+						continue
+					}
+					wroteCheck = true
+					detail := compactEvidenceLine(chk.Error, 240)
+					if detail == "" {
+						detail = compactEvidenceLine(chk.Output, 240)
+					}
+					if detail == "" {
+						detail = "failed"
+					}
+					fmt.Fprintf(&b, "  - `%s`: %s\n", chk.Name, detail)
+					limit := min(len(chk.Findings), 5)
+					for i := range limit {
+						f := chk.Findings[i]
+						fmt.Fprintf(&b, "    - `[%s]` `%s:%d`: %s\n", f.RuleID, f.File, f.Line, compactEvidenceLine(f.Message, 180))
+					}
+					if len(chk.Findings) > limit {
+						fmt.Fprintf(&b, "    - ... and %d more finding(s)\n", len(chk.Findings)-limit)
+					}
+				}
+				if !wroteCheck && att.FailureSummary != "" {
+					fmt.Fprintf(&b, "  - summary: %s\n", compactEvidenceLine(att.FailureSummary, 240))
+				}
+			}
+		}
+	}
 	return b.String()
+}
+
+func compactEvidenceLine(s string, maxLen int) string {
+	collapsed := strings.Join(strings.Fields(s), " ")
+	if len(collapsed) <= maxLen {
+		return collapsed
+	}
+	return collapsed[:maxLen] + "..."
 }

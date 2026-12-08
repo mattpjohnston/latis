@@ -139,12 +139,21 @@ type SSHState struct {
 	HasControlChar      bool
 }
 
+// IaCState summarizes CloudFormation/IaC condition state for remediation verification.
+type IaCState struct {
+	HasUnconditionalCFNKMS          bool
+	HasCompliantUnconditionalCFNKMS bool
+	HasUnconditionalCFNALB          bool
+	HasCompliantUnconditionalCFNALB bool
+}
+
 // FilePosture captures parsed cryptographic posture for one file to support
 // posture-delta PR downgrade gating and cross-file runtime compatibility checks.
 type FilePosture struct {
 	File     string
 	TLS      TLSState
 	SSH      SSHState
+	IaC      IaCState
 	Needs    RuntimeNeed
 	Pins     RuntimePin
 	Findings []Finding

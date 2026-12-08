@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"os"
-	"os/exec"
+	"path"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 
+	"github.com/mattpjohnston/latis/internal/gitutil"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
 	"github.com/mattpjohnston/latis/internal/scanner"
@@ -40,11 +42,15 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 
 	regressions := []model.Finding{}
 	now := time.Now().UTC()
+	baseTree := gitutil.NewSSHTree(ctx, absRoot, baseRef)
+	headTree := gitutil.NewSSHTree(ctx, absRoot, headRef)
 
-	for _, rel := range changed {
+	evalTargets := append(slices.Clone(changed), discoverAffectedSSHParents(changed, baseTree, headTree)...)
+
+	for _, rel := range evalTargets {
 		rel = filepath.ToSlash(rel)
-		baseBytes, baseExists := gitShowFile(ctx, absRoot, baseRef, rel)
-		headBytes, headExists := gitShowFile(ctx, absRoot, headRef, rel)
+		baseBytes, baseExists := gitutil.ShowFile(ctx, absRoot, baseRef, rel)
+		headBytes, headExists := gitutil.ShowFile(ctx, absRoot, headRef, rel)
 		if !headExists {
 			continue
 		}
@@ -52,9 +58,9 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 		var baseAssets, headAssets []model.Asset
 		var baseP model.FilePosture
 		if baseExists {
-			baseP, _ = scanner.ScanFileBytes(rel, baseBytes, pol, &baseAssets)
+			baseP, _ = scanner.ScanFileBytesWithTree(rel, baseBytes, pol, &baseAssets, baseTree)
 		}
-		headP, _ := scanner.ScanFileBytes(rel, headBytes, pol, &headAssets)
+		headP, _ := scanner.ScanFileBytesWithTree(rel, headBytes, pol, &headAssets, headTree)
 
 		if baseP.TLS.HasHybridKEX && !headP.TLS.HasHybridKEX {
 			regressions = append(regressions, model.Finding{
@@ -126,7 +132,7 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 		}
 	}
 
-	compatIssues := evaluateCrossFileDelta(ctx, absRoot, baseRef, headRef, changed, pol)
+	compatIssues := evaluateCrossFileDelta(ctx, absRoot, baseRef, headRef, changed, pol, baseTree, headTree)
 
 	status := model.GatePass
 	if len(regressions) > 0 {
@@ -145,12 +151,88 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 	}, nil
 }
 
-func evaluateCrossFileDelta(ctx context.Context, repoRoot, baseRef, headRef string, changed []string, pol policy.Policy) []model.Finding {
-	headTreeFiles, err := gitListTree(ctx, repoRoot, headRef)
+func isSSHParentConfigName(rel string) bool {
+	base := strings.ToLower(path.Base(filepath.ToSlash(rel)))
+	return strings.HasPrefix(base, "sshd_config") || strings.HasPrefix(base, "ssh_config")
+}
+
+func isSSHDropInCandidate(rel string) bool {
+	lower := strings.ToLower(filepath.ToSlash(rel))
+	return strings.HasPrefix(lower, "ssh/") ||
+		strings.Contains(lower, "/ssh/") ||
+		strings.HasPrefix(lower, "sshd_config.d/") ||
+		strings.Contains(lower, "/sshd_config.d/") ||
+		strings.HasPrefix(lower, "ssh_config.d/") ||
+		strings.Contains(lower, "/ssh_config.d/") ||
+		strings.HasSuffix(lower, ".conf")
+}
+
+// discoverAffectedSSHParents finds parent sshd_config/ssh_config files in baseTree or headTree
+// whose directory encloses any modified, added, or deleted SSH drop-in file in changed, so
+// drop-in regressions (including deletions or newly added higher-precedence drop-ins) cannot
+// bypass diffgate when the parent config itself was not edited.
+func discoverAffectedSSHParents(changed []string, baseTree, headTree *gitutil.SSHTree) []string {
+	changedSet := make(map[string]bool, len(changed))
+	var sshChanges []string
+	for _, c := range changed {
+		norm := strings.TrimPrefix(filepath.ToSlash(c), "./")
+		changedSet[norm] = true
+		if isSSHDropInCandidate(norm) {
+			sshChanges = append(sshChanges, norm)
+		}
+	}
+	if len(sshChanges) == 0 {
+		return nil
+	}
+
+	candidates := map[string]bool{}
+	for _, tree := range []*gitutil.SSHTree{baseTree, headTree} {
+		if tree == nil {
+			continue
+		}
+		paths, err := tree.ListPaths()
+		if err != nil {
+			continue
+		}
+		for _, p := range paths {
+			if changedSet[p] || !isSSHParentConfigName(p) {
+				continue
+			}
+			parentDir := path.Dir(p)
+			for _, c := range sshChanges {
+				if parentDir == "." {
+					lower := strings.ToLower(c)
+					if strings.HasPrefix(lower, "sshd_config.d/") || strings.HasPrefix(lower, "ssh_config.d/") {
+						candidates[p] = true
+						break
+					}
+					continue
+				}
+				if strings.HasPrefix(c, parentDir+"/") {
+					candidates[p] = true
+					break
+				}
+			}
+		}
+	}
+
+	if len(candidates) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(candidates))
+	for p := range candidates {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func evaluateCrossFileDelta(ctx context.Context, repoRoot, baseRef, headRef string, changed []string, pol policy.Policy, baseTree, headTree *gitutil.SSHTree) []model.Finding {
+	headTreeFiles, err := headTree.ListPaths()
 	if err != nil {
 		return []model.Finding{}
 	}
-	baseTreeFiles, err := gitListTree(ctx, repoRoot, baseRef)
+	baseTreeFiles, err := baseTree.ListPaths()
 	if err != nil {
 		return []model.Finding{}
 	}
@@ -160,25 +242,25 @@ func evaluateCrossFileDelta(ctx context.Context, repoRoot, baseRef, headRef stri
 		changedSet[filepath.ToSlash(c)] = true
 	}
 
-	scanTree := func(ref string, files []string) []model.FilePosture {
+	scanTree := func(ref string, files []string, tree *gitutil.SSHTree) []model.FilePosture {
 		var postures []model.FilePosture
 		var dummyAssets []model.Asset
 		for _, f := range files {
 			if !scanner.ShouldScanPath(f) {
 				continue
 			}
-			b, ok := gitShowFile(ctx, repoRoot, ref, f)
+			b, ok := gitutil.ShowFile(ctx, repoRoot, ref, f)
 			if !ok {
 				continue
 			}
-			p, _ := scanner.ScanFileBytes(f, b, pol, &dummyAssets)
+			p, _ := scanner.ScanFileBytesWithTree(f, b, pol, &dummyAssets, tree)
 			postures = append(postures, p)
 		}
 		return postures
 	}
 
-	basePostures := scanTree(baseRef, baseTreeFiles)
-	headPostures := scanTree(headRef, headTreeFiles)
+	basePostures := scanTree(baseRef, baseTreeFiles, baseTree)
+	headPostures := scanTree(headRef, headTreeFiles, headTree)
 
 	baseIssues := map[model.Fingerprint]bool{}
 	for _, i := range scanner.CheckCrossFileCompat(basePostures) {
@@ -206,52 +288,18 @@ func splitRange(r string) (string, string, error) {
 	return "", "", fmt.Errorf("invalid git range %q (expected base..head or base...head)", r)
 }
 
-func gitCommand(ctx context.Context, repoRoot string, args ...string) *exec.Cmd {
-	fullArgs := make([]string, 0, len(args)+5)
-	fullArgs = append(fullArgs, "--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-C", repoRoot)
-	fullArgs = append(fullArgs, args...)
-	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	cmd.Env = append(os.Environ(), "GIT_NO_REPLACE_OBJECTS=1")
-	return cmd
-}
-
 func gitChangedFiles(ctx context.Context, repoRoot, baseRef, headRef string) ([]string, error) {
-	cmd := gitCommand(ctx, repoRoot, "diff", "--name-only", baseRef+".."+headRef)
+	cmd := gitutil.Command(ctx, repoRoot, "diff", "--name-only", "-z", baseRef+".."+headRef)
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("git diff --name-only %s..%s: %w", baseRef, headRef, err)
+		return nil, fmt.Errorf("git diff --name-only -z %s..%s: %w", baseRef, headRef, err)
 	}
 	files := []string{}
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		line = strings.TrimSpace(line)
-		if line != "" {
-			files = append(files, line)
+	for _, raw := range bytes.Split(out, []byte{0}) {
+		if len(raw) == 0 {
+			continue
 		}
-	}
-	return files, nil
-}
-
-func gitShowFile(ctx context.Context, repoRoot, ref, relPath string) ([]byte, bool) {
-	cmd := gitCommand(ctx, repoRoot, "show", ref+":"+filepath.ToSlash(relPath))
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
-	if err := cmd.Run(); err != nil {
-		return nil, false
-	}
-	return stdout.Bytes(), true
-}
-
-func gitListTree(ctx context.Context, repoRoot, ref string) ([]string, error) {
-	cmd := gitCommand(ctx, repoRoot, "ls-tree", "-r", "--name-only", ref)
-	out, err := cmd.Output()
-	if err != nil {
-		return nil, err
-	}
-	files := []string{}
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if line != "" {
-			files = append(files, line)
-		}
+		files = append(files, string(raw))
 	}
 	return files, nil
 }

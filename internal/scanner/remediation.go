@@ -31,6 +31,20 @@ func VerifyFileRemediation(
 	targetRules []model.RuleID,
 	pol policy.Policy,
 ) string {
+	return VerifyFileRemediationWithTree(relPath, baseBytes, headBytes, targetRules, pol, nil)
+}
+
+// VerifyFileRemediationWithTree checks that headBytes preserves valid structure and satisfies
+// policy-compliant positive posture for every rule targeted on relPath, resolving OpenSSH
+// Include directives strictly within sshTree when provided.
+func VerifyFileRemediationWithTree(
+	relPath string,
+	baseBytes []byte,
+	headBytes []byte,
+	targetRules []model.RuleID,
+	pol policy.Policy,
+	sshTree SSHFileTree,
+) string {
 	rel := filepath.ToSlash(relPath)
 	if len(bytes.TrimSpace(headBytes)) == 0 {
 		return fmt.Sprintf("%s was blanked or emptied", rel)
@@ -45,6 +59,32 @@ func VerifyFileRemediation(
 	var headAssets []model.Asset
 	headPosture, headCerts := ScanFileBytes(rel, headBytes, pol, &headAssets)
 
+	if isSSHConfigPath(rel) && headPosture.SSH.HasInclude && sshTree != nil {
+		resolved, resErr := ResolveSSHConfig(rel, headBytes, sshTree)
+		if resErr != nil {
+			return fmt.Sprintf("%s failed SSH Include resolution: %v", rel, resErr)
+		}
+		var resolvedAssets []model.Asset
+		effPosture := ScanResolvedSSHConfig(resolved, pol, &resolvedAssets)
+		headPosture.SSH = effPosture.SSH
+		mergedFindings := make([]model.Finding, 0, len(headPosture.Findings)+len(effPosture.Findings))
+		for _, f := range headPosture.Findings {
+			if f.RuleID != policy.RuleSSHKEX && f.RuleID != policy.RuleSSHAuth {
+				mergedFindings = append(mergedFindings, f)
+			}
+		}
+		mergedFindings = append(mergedFindings, effPosture.Findings...)
+		headPosture.Findings = mergedFindings
+		mergedAssets := make([]model.Asset, 0, len(headAssets)+len(resolvedAssets))
+		for _, a := range headAssets {
+			if !strings.Contains(a.BomRef, ":ssh-") {
+				mergedAssets = append(mergedAssets, a)
+			}
+		}
+		mergedAssets = append(mergedAssets, resolvedAssets...)
+		headAssets = mergedAssets
+	}
+
 	ruleSet := make(map[model.RuleID]bool, len(targetRules))
 	for _, r := range targetRules {
 		ruleSet[r] = true
@@ -52,8 +92,8 @@ func VerifyFileRemediation(
 
 	ext := strings.ToLower(path.Ext(rel))
 	if ext == ".py" {
-		if enc, bad := pythonNonUTF8CodingCookie(headBytes); bad {
-			return fmt.Sprintf("%s declares unsupported non-UTF-8 Python encoding %q (PEP 263) and cannot be positively verified", rel, enc)
+		if _, decErr := decodePythonSource(headBytes); decErr != nil {
+			return fmt.Sprintf("%s failed PEP 263 Python decoding and cannot be positively verified: %v", rel, decErr)
 		}
 	}
 	if !isValidStructuredIaC(rel, headBytes) || !isValidProxyConfig(rel, headBytes) || !isValidAppAST(ext, headBytes) {
@@ -97,7 +137,7 @@ func VerifyFileRemediation(
 	}
 
 	if ruleSet[policy.RuleIaCWeak] {
-		if msg := verifyIaCRemediation(rel, basePosture, headAssets, pol); msg != "" {
+		if msg := verifyIaCRemediation(rel, basePosture, headPosture, headAssets, pol); msg != "" {
 			return msg
 		}
 	}
@@ -212,7 +252,7 @@ func verifySSHAuthRemediation(rel string, basePosture, headPosture model.FilePos
 	return ""
 }
 
-func verifyIaCRemediation(rel string, basePosture model.FilePosture, headAssets []model.Asset, pol policy.Policy) string {
+func verifyIaCRemediation(rel string, basePosture, headPosture model.FilePosture, headAssets []model.Asset, pol policy.Policy) string {
 	var hadALB, hadKMS bool
 	for _, f := range basePosture.Findings {
 		if f.RuleID != policy.RuleIaCWeak {
@@ -226,15 +266,25 @@ func verifyIaCRemediation(rel string, basePosture model.FilePosture, headAssets 
 			hadKMS = true
 		}
 	}
-	if hadALB && !hasCompliantAssetMatching(headAssets, pol, func(a model.Asset) bool {
-		return a.AssetType == "protocol" && (strings.Contains(a.BomRef, ":alb-") || strings.Contains(a.BomRef, ":cfn-alb"))
-	}) {
-		return fmt.Sprintf("%s lacks a %s-compliant IaC TLS listener policy after remediation", rel, pol.Profile)
+	if hadALB {
+		if !hasCompliantAssetMatching(headAssets, pol, func(a model.Asset) bool {
+			return a.AssetType == "protocol" && (strings.Contains(a.BomRef, ":alb-") || strings.Contains(a.BomRef, ":cfn-alb"))
+		}) {
+			return fmt.Sprintf("%s lacks a %s-compliant IaC TLS listener policy after remediation", rel, pol.Profile)
+		}
+		if basePosture.IaC.HasUnconditionalCFNALB && !headPosture.IaC.HasCompliantUnconditionalCFNALB {
+			return fmt.Sprintf("%s gates a previously unconditional CloudFormation ELB listener behind a parameter-driven Condition and cannot be proven compliant from the template alone", rel)
+		}
 	}
-	if hadKMS && !hasCompliantAssetMatching(headAssets, pol, func(a model.Asset) bool {
-		return a.AssetType == "algorithm" && (strings.Contains(a.BomRef, ":tf-kms-") || strings.Contains(a.BomRef, ":cfn-kms-"))
-	}) {
-		return fmt.Sprintf("%s lacks a %s-compliant IaC KMS key specification after remediation", rel, pol.Profile)
+	if hadKMS {
+		if !hasCompliantAssetMatching(headAssets, pol, func(a model.Asset) bool {
+			return a.AssetType == "algorithm" && (strings.Contains(a.BomRef, ":tf-kms-") || strings.Contains(a.BomRef, ":cfn-kms-"))
+		}) {
+			return fmt.Sprintf("%s lacks a %s-compliant IaC KMS key specification after remediation", rel, pol.Profile)
+		}
+		if basePosture.IaC.HasUnconditionalCFNKMS && !headPosture.IaC.HasCompliantUnconditionalCFNKMS {
+			return fmt.Sprintf("%s gates a previously unconditional CloudFormation KMS key behind a parameter-driven Condition and cannot be proven compliant from the template alone", rel)
+		}
 	}
 	if !hadALB && !hadKMS && !hasCompliantAsset(headAssets, pol) {
 		return fmt.Sprintf("%s lacks a %s-compliant IaC cryptographic asset after remediation", rel, pol.Profile)

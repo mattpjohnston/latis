@@ -1,0 +1,332 @@
+package migrate
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/mattpjohnston/latis/internal/gitutil"
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/plan"
+	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/scanner"
+	"github.com/mattpjohnston/latis/internal/verify"
+)
+
+func runLatisVerifyCmd(ctx context.Context, repoRoot, cmdStr string, step plan.Step, pol policy.Policy, headTreeSHA string, checkedSSHD map[string]bool) []CheckResult {
+	fields, parseErr := splitCommandArgs(cmdStr)
+	if parseErr != nil {
+		return []CheckResult{{
+			Name:    "latis-verify",
+			Command: cmdStr,
+			Passed:  false,
+			Error:   fmt.Sprintf("invalid latis verify command: %v", parseErr),
+		}}
+	}
+
+	results := []CheckResult{}
+	hasSpecific := false
+	for i := 2; i < len(fields); i++ {
+		switch fields[i] {
+		case "--loopback":
+			hasSpecific = true
+			results = append(results, runLoopbackCheck(ctx))
+		case "--sshd-config":
+			hasSpecific = true
+			if i+1 >= len(fields) || strings.HasPrefix(fields[i+1], "-") {
+				results = append(results, CheckResult{
+					Name:    "latis-verify-sshd",
+					Command: cmdStr,
+					Passed:  false,
+					Error:   "missing path argument for --sshd-config",
+				})
+				continue
+			}
+			i++
+			added := 0
+			for _, rel := range strings.Split(fields[i], ",") {
+				rel = strings.TrimSpace(rel)
+				if rel == "" {
+					continue
+				}
+				added++
+				norm := filepath.ToSlash(rel)
+				if checkedSSHD != nil {
+					checkedSSHD[norm] = true
+				}
+				results = append(results, verifySSHDConfigCheckAtTree(ctx, repoRoot, rel, step, pol, headTreeSHA))
+			}
+			if added == 0 {
+				results = append(results, CheckResult{
+					Name:    "latis-verify-sshd",
+					Command: cmdStr,
+					Passed:  false,
+					Error:   "empty path argument for --sshd-config",
+				})
+			}
+		default:
+			hasSpecific = true
+			results = append(results, CheckResult{
+				Name:    "latis-verify",
+				Command: cmdStr,
+				Passed:  false,
+				Error:   fmt.Sprintf("unsupported latis verify flag %q in offline migration verification", fields[i]),
+			})
+		}
+	}
+	if !hasSpecific {
+		results = append(results, runLoopbackCheck(ctx))
+	}
+	return results
+}
+
+func verifySSHDConfigCheckAtTree(ctx context.Context, repoRoot, rel string, step plan.Step, pol policy.Policy, headTreeSHA string) CheckResult {
+	safeRel, relErr := sanitizeRepoRelPath(rel)
+	if relErr != nil {
+		return CheckResult{
+			Name:    "latis-verify-sshd",
+			Command: "latis verify --sshd-config " + rel,
+			Passed:  false,
+			Error:   relErr.Error(),
+		}
+	}
+	norm := filepath.ToSlash(safeRel)
+
+	// Read and resolve the exact committed sshd_config (and any tree-confined Include files)
+	// from headTreeSHA so sshd -T inspects only the immutable bound tree snapshot.
+	data, ok := gitutil.ShowFile(ctx, repoRoot, headTreeSHA, norm)
+	if !ok {
+		return CheckResult{
+			Name:    "latis-verify-sshd",
+			Command: "latis verify --sshd-config " + rel,
+			Passed:  false,
+			Error:   fmt.Sprintf("unable to read %s from bound tree %s", norm, gitutil.ShortSHA(headTreeSHA)),
+		}
+	}
+
+	sshTree := gitutil.NewSSHTree(ctx, repoRoot, headTreeSHA)
+	resolved, resErr := scanner.ResolveSSHConfig(norm, data, sshTree)
+	if resErr != nil {
+		return CheckResult{
+			Name:    "latis-verify-sshd",
+			Command: "latis verify --sshd-config " + rel,
+			Passed:  false,
+			Error:   fmt.Sprintf("%s failed SSH Include resolution: %v", rel, resErr),
+		}
+	}
+
+	var effAssets []model.Asset
+	effFP := scanner.ScanResolvedSSHConfig(resolved, pol, &effAssets)
+	if effFP.SSH.HasControlChar {
+		return CheckResult{
+			Name:    "latis-verify-sshd",
+			Command: "latis verify --sshd-config " + rel,
+			Passed:  false,
+			Error:   fmt.Sprintf("%s (or an included file) contains unsafe control characters in SSH directives", rel),
+		}
+	}
+
+	resolvedPaths := map[string]bool{norm: true}
+	collectResolvedSSHPaths(resolved, resolvedPaths)
+	sshRoot := path.Dir(norm)
+
+	needKEX := step.ID == "w2-ssh-kex" || slices.Contains(step.Rules, policy.RuleSSHKEX)
+	needHostKey := false
+	needPubkey := false
+	for _, f := range step.Findings {
+		fRel := strings.TrimPrefix(filepath.ToSlash(f.File), "./")
+		matchesConfig := fRel == norm || resolvedPaths[fRel] ||
+			(sshRoot != "." && strings.HasPrefix(fRel, sshRoot+"/")) ||
+			(sshRoot == "." && strings.HasPrefix(fRel, "sshd_config.d/"))
+		if !matchesConfig {
+			continue
+		}
+		if f.RuleID == policy.RuleSSHKEX {
+			needKEX = true
+		}
+		if f.RuleID == policy.RuleSSHAuth && f.Severity != model.SeverityNote {
+			if strings.Contains(f.Message, "HostKeyAlgorithms") {
+				needHostKey = true
+			}
+			if strings.Contains(f.Message, "PubkeyAcceptedAlgorithms") {
+				needPubkey = true
+			}
+		}
+	}
+	if (step.ID == "w3-ssh-auth" || slices.Contains(step.Rules, policy.RuleSSHAuth)) && !needHostKey && !needPubkey {
+		needPubkey = true
+	}
+	if !needKEX && !needHostKey && !needPubkey {
+		needKEX = true
+	}
+
+	if needKEX && effFP.SSH.HasClassicalOnlyKEX {
+		return CheckResult{
+			Name:    "latis-verify-sshd",
+			Command: "latis verify --sshd-config " + rel,
+			Passed:  false,
+			Error:   fmt.Sprintf("%s (or an included file) contains classical-only KexAlgorithms", rel),
+		}
+	}
+	if (needHostKey || needPubkey) && effFP.SSH.HasWeakAuth {
+		return CheckResult{
+			Name:    "latis-verify-sshd",
+			Command: "latis verify --sshd-config " + rel,
+			Passed:  false,
+			Error:   fmt.Sprintf("%s (or an included file) permits non-compliant SSH authentication algorithms under %s", rel, pol.Profile),
+		}
+	}
+
+	tmpDir, tmpErr := os.MkdirTemp("", "latis-sshd-tree-*")
+	if tmpErr != nil {
+		return CheckResult{
+			Name:    "latis-verify-sshd",
+			Command: "latis verify --sshd-config " + rel,
+			Passed:  false,
+			Error:   fmt.Sprintf("create temp sshd_config dir: %v", tmpErr),
+		}
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	tmpPath, matErr := resolved.Materialize(tmpDir)
+	if matErr != nil {
+		return CheckResult{
+			Name:    "latis-verify-sshd",
+			Command: "latis verify --sshd-config " + rel,
+			Passed:  false,
+			Error:   fmt.Sprintf("materialize sshd_config snapshot: %v", matErr),
+		}
+	}
+
+	sshRes := verify.SSHConfig(ctx, tmpPath)
+	if sshRes.Error != "" {
+		// Older OpenSSH (< 10.6) rejects composite ML-DSA key types such as ssh-mldsa87-p384@openssh.com
+		// with "Bad key types". And hosts without openssh-server lack the sshd binary altogether.
+		// For SSH auth steps, fall back to our resolved static OpenSSH parser (which enforces '=',
+		// first-value-wins, '+'/'^'/'-' modifiers, Match scoping, tree-confined Includes, and no
+		// control characters) only in those two cases.
+		if !needKEX && (isFutureMLDSASSHDError(sshRes.Error) || isSSHDUnavailableError(sshRes.Error)) {
+			hostOK := !needHostKey || effFP.SSH.HasCompliantHostKey
+			pubOK := !needPubkey || (effFP.SSH.HasCompliantPubkey && !effFP.SSH.PubkeyOmitted)
+			if !effFP.SSH.HasWeakAuth && !effFP.SSH.HasControlChar && hostOK && pubOK && (isSSHDUnavailableError(sshRes.Error) || hasMLDSASSHAsset(effAssets)) {
+				return CheckResult{
+					Name:    "latis-verify-sshd",
+					Command: "latis verify --sshd-config " + rel,
+					Passed:  true,
+					Output:  "validated via static OpenSSH parser (sshd -T unavailable or predates ML-DSA key types)",
+				}
+			}
+		}
+		return CheckResult{
+			Name:    "latis-verify-sshd",
+			Command: "latis verify --sshd-config " + rel,
+			Passed:  false,
+			Error:   sshRes.Error,
+		}
+	}
+
+	var failures []string
+	var outputs []string
+	if needKEX {
+		outputs = append(outputs, "kex="+strings.Join(sshRes.EffectiveKEX, ","))
+		if !sshRes.PQCKEXActive {
+			failures = append(failures, fmt.Sprintf("effective KexAlgorithms in %s lacks ML-KEM hybrid KEX: %s", rel, strings.Join(sshRes.EffectiveKEX, ",")))
+		}
+	}
+	if needHostKey {
+		hkJoined := strings.Join(sshRes.EffectiveHostKey, ",")
+		outputs = append(outputs, "hostkey="+hkJoined)
+		d := pol.EvaluateSSHHostKey(hkJoined)
+		if d.Reason != "" || !pol.IsCompliantPosture(d.Posture) {
+			reason := d.Reason
+			if reason == "" {
+				reason = fmt.Sprintf("non-compliant effective HostKeyAlgorithms under %s: %s", pol.Profile, hkJoined)
+			}
+			failures = append(failures, fmt.Sprintf("effective HostKeyAlgorithms in %s failed policy: %s", rel, reason))
+		}
+	}
+	if needPubkey {
+		pkJoined := strings.Join(sshRes.EffectivePubkey, ",")
+		outputs = append(outputs, "pubkey="+pkJoined)
+		d := pol.EvaluateSSHPubkey(pkJoined)
+		if d.Reason != "" || !pol.IsCompliantPosture(d.Posture) {
+			reason := d.Reason
+			if reason == "" {
+				reason = fmt.Sprintf("non-compliant effective PubkeyAcceptedAlgorithms under %s: %s", pol.Profile, pkJoined)
+			}
+			failures = append(failures, fmt.Sprintf("effective PubkeyAcceptedAlgorithms in %s failed policy: %s", rel, reason))
+		}
+	}
+
+	return CheckResult{
+		Name:    "latis-verify-sshd",
+		Command: "latis verify --sshd-config " + rel,
+		Passed:  len(failures) == 0,
+		Output:  strings.Join(outputs, "; "),
+		Error:   strings.Join(failures, "; "),
+	}
+}
+
+func collectResolvedSSHPaths(node *scanner.ResolvedSSHFile, out map[string]bool) {
+	if node == nil {
+		return
+	}
+	if node.RelPath != "" {
+		out[strings.TrimPrefix(filepath.ToSlash(node.RelPath), "./")] = true
+	}
+	for _, group := range node.Includes {
+		for _, child := range group {
+			collectResolvedSSHPaths(child, out)
+		}
+	}
+}
+
+func isFutureMLDSASSHDError(errMsg string) bool {
+	lower := strings.ToLower(errMsg)
+	return strings.Contains(lower, "bad key types") && strings.Contains(lower, "mldsa")
+}
+
+func isSSHDUnavailableError(errMsg string) bool {
+	lower := strings.ToLower(errMsg)
+	return strings.Contains(lower, "executable file not found") || strings.Contains(lower, "no such file or directory")
+}
+
+func hasMLDSASSHAsset(assets []model.Asset) bool {
+	for _, a := range assets {
+		if (strings.HasSuffix(a.BomRef, ":ssh-hostkey") || strings.HasSuffix(a.BomRef, ":ssh-pubkey")) &&
+			strings.Contains(strings.ToLower(a.Name), "mldsa") {
+			return true
+		}
+	}
+	return false
+}
+
+func runLoopbackCheck(ctx context.Context) CheckResult {
+	pqcRes, classicRes, err := verify.LoopbackSelfTest(ctx)
+	if err != nil {
+		return CheckResult{
+			Name:    "latis-verify-loopback",
+			Command: "latis verify --loopback",
+			Passed:  false,
+			Error:   err.Error(),
+		}
+	}
+	if !pqcRes.PQCKEXActive || classicRes.PQCKEXActive {
+		return CheckResult{
+			Name:    "latis-verify-loopback",
+			Command: "latis verify --loopback",
+			Passed:  false,
+			Error:   fmt.Sprintf("loopback self-test failed: pqc_active=%t classic_active=%t", pqcRes.PQCKEXActive, classicRes.PQCKEXActive),
+		}
+	}
+	return CheckResult{
+		Name:    "latis-verify-loopback",
+		Command: "latis verify --loopback",
+		Passed:  true,
+		Output:  fmt.Sprintf("negotiated=%s", pqcRes.NegotiatedGroup),
+	}
+}

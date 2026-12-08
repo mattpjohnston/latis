@@ -305,3 +305,278 @@ func TestBYOKToolConfinementAndMaxTurns(t *testing.T) {
 		t.Fatalf("expected path escape rejection, got tool result: %q", toolResultSeen)
 	}
 }
+
+func TestBYOKPreservesExecutableModeAndDefaultsTo0644(t *testing.T) {
+	repoDir := t.TempDir()
+	scriptPath := filepath.Join(repoDir, "scripts", "deploy.sh")
+	if err := os.MkdirAll(filepath.Dir(scriptPath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\necho old\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(scriptPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	overwritePath := filepath.Join(repoDir, "scripts", "run.sh")
+	if err := os.WriteFile(overwritePath, []byte("#!/bin/sh\necho oldrun\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(overwritePath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var turns atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch turns.Add(1) {
+		case 1:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{
+					map[string]any{
+						"finish_reason": "tool_calls",
+						"message": map[string]any{
+							"role": "assistant",
+							"tool_calls": []any{
+								map[string]any{
+									"id":   "c1",
+									"type": "function",
+									"function": map[string]any{
+										"name":      "edit_file",
+										"arguments": `{"path":"scripts/deploy.sh","old_text":"echo old","new_text":"echo new"}`,
+									},
+								},
+								map[string]any{
+									"id":   "c2",
+									"type": "function",
+									"function": map[string]any{
+										"name":      "write_file",
+										"arguments": `{"path":"scripts/run.sh","content":"#!/bin/sh\necho newrun\n"}`,
+									},
+								},
+								map[string]any{
+									"id":   "c3",
+									"type": "function",
+									"function": map[string]any{
+										"name":      "write_file",
+										"arguments": `{"path":"scripts/new.conf","content":"ssl_protocols TLSv1.3;\n"}`,
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{
+					map[string]any{
+						"finish_reason": "stop",
+						"message": map[string]any{
+							"role":    "assistant",
+							"content": "done",
+						},
+					},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	runner, err := migrate.NewBYOKRunner(migrate.BYOKConfig{
+		Provider:   "openai",
+		BaseURL:    srv.URL,
+		APIKey:     "dummy",
+		Model:      "test-model",
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, runErr := runner.Run(t.Context(), migrate.AgentRequest{
+		RepoRoot: repoDir,
+		Step:     plan.Step{ID: "w2-tls-proxy", Wave: 2},
+		Attempt:  1,
+		Prompt:   "preserve file modes",
+	}); runErr != nil {
+		t.Fatalf("BYOK Run: %v", runErr)
+	}
+
+	for _, p := range []string{scriptPath, overwritePath} {
+		info, statErr := os.Stat(p)
+		if statErr != nil {
+			t.Fatal(statErr)
+		}
+		if info.Mode().Perm() != 0o755 {
+			t.Fatalf("%s perm = %#o, want 0755", p, info.Mode().Perm())
+		}
+	}
+	newInfo, err := os.Stat(filepath.Join(repoDir, "scripts", "new.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if newInfo.Mode().Perm()&0o600 != 0o600 || newInfo.Mode().Perm() == 0o600 {
+		t.Fatalf("new file perm = %#o, want group/other readable (0644 modulo umask, not 0600)", newInfo.Mode().Perm())
+	}
+}
+
+func TestBYOKRetriesTransientHTTPAndFallbackBaseURL(t *testing.T) {
+	t.Run("openai_base_url_fallback_and_retries_429_503", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			switch calls.Add(1) {
+			case 1:
+				http.Error(w, "rate limited", http.StatusTooManyRequests)
+				return
+			case 2:
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []any{
+						map[string]any{
+							"finish_reason": "stop",
+							"message": map[string]any{
+								"role":    "assistant",
+								"content": "recovered after retries",
+							},
+						},
+					},
+				})
+			}
+		}))
+		defer srv.Close()
+
+		env := map[string]string{
+			"OPENAI_API_KEY":  "test-key",
+			"OPENAI_BASE_URL": srv.URL,
+		}
+		runner, err := migrate.NewOpenAIBYOKRunnerFromEnv("", func(k string) string { return env[k] }, srv.Client())
+		if err != nil {
+			t.Fatalf("NewOpenAIBYOKRunnerFromEnv: %v", err)
+		}
+		resp, err := runner.Run(t.Context(), migrate.AgentRequest{
+			RepoRoot: t.TempDir(),
+			Step:     plan.Step{ID: "w1-runtime-floors", Wave: 1},
+			Attempt:  1,
+			Prompt:   "retry test",
+		})
+		if err != nil {
+			t.Fatalf("expected recovery after 2 transient retries, got: %v", err)
+		}
+		if calls.Load() != 3 {
+			t.Fatalf("HTTP attempts = %d, want 3", calls.Load())
+		}
+		if !strings.Contains(resp.Output, "recovered") {
+			t.Fatalf("unexpected output: %q", resp.Output)
+		}
+	})
+
+	t.Run("anthropic_base_url_fallback_and_max_tokens_16384", func(t *testing.T) {
+		var gotMaxTokens int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				MaxTokens int `json:"max_tokens"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			gotMaxTokens = req.MaxTokens
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"stop_reason": "end_turn",
+				"content": []any{
+					map[string]any{"type": "text", "text": "anthropic ok"},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		env := map[string]string{
+			"ANTHROPIC_API_KEY":  "test-key",
+			"ANTHROPIC_BASE_URL": srv.URL,
+		}
+		runner, err := migrate.NewAnthropicBYOKRunnerFromEnv("", func(k string) string { return env[k] }, srv.Client())
+		if err != nil {
+			t.Fatalf("NewAnthropicBYOKRunnerFromEnv: %v", err)
+		}
+		if _, err := runner.Run(t.Context(), migrate.AgentRequest{
+			RepoRoot: t.TempDir(),
+			Step:     plan.Step{ID: "w1-runtime-floors", Wave: 1},
+			Attempt:  1,
+			Prompt:   "test anthropic base url",
+		}); err != nil {
+			t.Fatalf("Anthropic Run: %v", err)
+		}
+		if gotMaxTokens != 16384 {
+			t.Fatalf("anthropic max_tokens = %d, want 16384", gotMaxTokens)
+		}
+	})
+}
+
+func TestBYOKTruncationErrors(t *testing.T) {
+	t.Run("openai_finish_reason_length_errors", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{
+					map[string]any{
+						"finish_reason": "length",
+						"message":       map[string]any{"role": "assistant", "content": "partial..."},
+					},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		runner, err := migrate.NewBYOKRunner(migrate.BYOKConfig{
+			Provider:   "openai",
+			BaseURL:    srv.URL,
+			APIKey:     "k",
+			HTTPClient: srv.Client(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, runErr := runner.Run(t.Context(), migrate.AgentRequest{
+			RepoRoot: t.TempDir(),
+			Step:     plan.Step{ID: "w1-runtime-floors", Wave: 1},
+			Attempt:  1,
+			Prompt:   "test truncation",
+		})
+		if runErr == nil || !strings.Contains(runErr.Error(), "finish_reason=length") {
+			t.Fatalf("expected finish_reason=length error, got %v", runErr)
+		}
+	})
+
+	t.Run("anthropic_stop_reason_max_tokens_errors", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"stop_reason": "max_tokens",
+				"content": []any{
+					map[string]any{"type": "text", "text": "truncated..."},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		runner, err := migrate.NewBYOKRunner(migrate.BYOKConfig{
+			Provider:   "anthropic",
+			BaseURL:    srv.URL,
+			APIKey:     "k",
+			HTTPClient: srv.Client(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, runErr := runner.Run(t.Context(), migrate.AgentRequest{
+			RepoRoot: t.TempDir(),
+			Step:     plan.Step{ID: "w1-runtime-floors", Wave: 1},
+			Attempt:  1,
+			Prompt:   "test truncation",
+		})
+		if runErr == nil || !strings.Contains(runErr.Error(), "stop_reason=max_tokens") {
+			t.Fatalf("expected stop_reason=max_tokens error, got %v", runErr)
+		}
+	})
+}

@@ -28,7 +28,7 @@ jobs:
           go test -race -count=1 -v ./...
       - name: Build binary and run native PQC loopback self-test
         run: |
-          go build -o ./latis ./cmd/latis
+          CGO_ENABLED=0 go build -tags=grammar_subset,grammar_subset_python,grammar_subset_java,grammar_subset_kotlin,grammar_subset_rust,grammar_subset_javascript,grammar_subset_typescript,grammar_subset_tsx,grammar_subset_hcl -o ./latis ./cmd/latis
           ./latis verify --loopback
       - name: Self-scan Latis repository
         run: ./latis scan . --json=false --fail-on-error
