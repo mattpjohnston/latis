@@ -34,7 +34,7 @@ func TestPythonAllowedCharmapsAreASCIISupersets(t *testing.T) {
 	}
 }
 
-func TestVer7P2PythonPEP263LegitEncodingsVerify(t *testing.T) {
+func TestPythonPEP263LegitEncodingsVerify(t *testing.T) {
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -121,7 +121,7 @@ func TestVer7P2PythonPEP263LegitEncodingsVerify(t *testing.T) {
 	})
 }
 
-func TestVer7P2PythonPEP263SpoofsFailClosed(t *testing.T) {
+func TestPythonPEP263SpoofsFailClosed(t *testing.T) {
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -276,6 +276,87 @@ func TestVer7P2PythonPEP263SpoofsFailClosed(t *testing.T) {
 				if strings.HasPrefix(a.Name, "ML-DSA") {
 					t.Fatalf("expected no positive ML-DSA asset for %s, got %+v", tc.name, assets)
 				}
+			}
+		})
+	}
+}
+
+func TestPythonPEP263CodingCookieRejected(t *testing.T) {
+	hybrid, err := policy.Default("nsa-hybrid-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pyBase := []byte("from cryptography.hazmat.primitives.asymmetric import rsa\nkey = rsa.generate_private_key(public_exponent=65537, key_size=2048)\n")
+
+	for _, tc := range []struct {
+		name string
+		head string
+	}{
+		{
+			name: "utf7_coding_cookie_hides_mldsa",
+			head: "# -*- coding: utf-7 -*-\nfrom cryptography.hazmat.primitives.asymmetric import mldsa\nx = 0 +ACM-1; key = mldsa.MLDSA87PrivateKey.generate()\nkey = None\n",
+		},
+		{
+			name: "line2_disallowed_coding_cookie_after_shebang_rejected",
+			head: "#!/usr/bin/env python3\n# coding=utf-7\nfrom cryptography.hazmat.primitives.asymmetric import mldsa\nx = 0 +ACM-1; key = mldsa.MLDSA87PrivateKey.generate()\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := VerifyFileRemediation("app/crypto.py", pyBase, []byte(tc.head), []model.RuleID{policy.RuleAsymWeak}, hybrid)
+			if msg == "" || !strings.Contains(msg, "PEP 263") {
+				t.Fatalf("expected PEP 263 rejection for %s, got %q", tc.name, msg)
+			}
+			var assets []model.Asset
+			ScanFileBytes("app/crypto.py", []byte(tc.head), hybrid, &assets)
+			if len(assets) != 0 {
+				t.Fatalf("expected zero positive assets on non-UTF-8 Python file %s, got %+v", tc.name, assets)
+			}
+		})
+	}
+
+	t.Run("explicit_utf8_coding_cookie_accepted", func(t *testing.T) {
+		head := []byte("# -*- coding: utf-8 -*-\nfrom cryptography.hazmat.primitives.asymmetric import mldsa\nkey = mldsa.MLDSA87PrivateKey.generate()\n")
+		if msg := VerifyFileRemediation("app/crypto.py", pyBase, head, []model.RuleID{policy.RuleAsymWeak}, hybrid); msg != "" {
+			t.Fatalf("expected explicit utf-8 coding cookie to pass, got: %s", msg)
+		}
+	})
+}
+
+func TestPythonDecodeErrorStillReportsWeakRSA(t *testing.T) {
+	hybrid, err := policy.Default("nsa-hybrid-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pyBase := []byte("from cryptography.hazmat.primitives.asymmetric import rsa\nkey = rsa.generate_private_key(public_exponent=65537, key_size=2048)\n")
+
+	cases := []struct {
+		name string
+		src  []byte
+	}{
+		{
+			name: "utf7_cookie_with_rsa_2048",
+			src:  []byte("# coding: utf-7\nfrom cryptography.hazmat.primitives.asymmetric import rsa\nkey = rsa.generate_private_key(public_exponent=65537, key_size=2048)\n"),
+		},
+		{
+			name: "stray_non_utf8_byte_with_rsa_2048",
+			src:  []byte("# caf\xe9\nfrom cryptography.hazmat.primitives.asymmetric import rsa\nkey = rsa.generate_private_key(public_exponent=65537, key_size=2048)\n"),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var assets []model.Asset
+			fp, _ := ScanFileBytes("app/crypto.py", tc.src, hybrid, &assets)
+			foundWeak := false
+			for _, f := range fp.Findings {
+				if f.RuleID == policy.RuleAsymWeak {
+					foundWeak = true
+				}
+			}
+			if !foundWeak {
+				t.Fatalf("expected LATIS-ASYM-001 finding despite decodePythonSource error in %s, got findings=%+v", tc.name, fp.Findings)
+			}
+			if msg := VerifyFileRemediation("app/crypto.py", pyBase, tc.src, []model.RuleID{policy.RuleAsymWeak}, hybrid); msg == "" {
+				t.Fatalf("expected VerifyFileRemediation to fail closed on %s", tc.name)
 			}
 		})
 	}

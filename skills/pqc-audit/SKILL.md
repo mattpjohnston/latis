@@ -1,22 +1,22 @@
 ---
 name: pqc-audit
-description: "Audit a repository and live endpoints for post-quantum cryptography readiness starting from deterministic Latis factual-tier output, control-case comparisons, and a dependency-ordered migration plan."
+description: "Audit a repository and live endpoints for post-quantum cryptography readiness using Latis scan, verify, probe, and plan output, control-case comparisons, and a dependency-ordered migration plan."
 ---
 
 # Post-quantum readiness audit
 
-Source code is an unreliable narrator. Run deterministic Latis checks before reading source files, compare failing targets against passing control cases, and stop if evidence plateaus.
+Run Latis deterministic checks before reading source files, compare failing targets against passing control cases, and stop if evidence plateaus.
 
-## Step 1. Run the deterministic factual tier first
+## Step 1. Run deterministic checks first
 
-Collect hard observed facts before opening repository files:
+Collect observed facts before opening repository files:
 
 ```bash
 latis scan . --cbom latis-cbom.json --sarif latis-scan.sarif
 latis plan . --base main --json=false
 ```
 
-When live endpoints or SSH configs are in scope, run deterministic wire and effective-config checks first:
+When live endpoints or SSH configs are in scope, run wire and effective-config checks first:
 
 ```bash
 latis verify --loopback
@@ -24,7 +24,7 @@ latis verify --sshd-config <path>
 latis probe <targets...> --cbom live-cbom.json --sarif live.sarif
 ```
 
-Read the active findings, cross-file runtime compatibility constraints, CBOM assets, and emitted wave plan before inspecting code.
+Read the active findings, cross-file runtime compatibility constraints, CBOM assets, and wave plan before inspecting code.
 
 ## Step 2. Compare failing targets against control cases
 
@@ -40,6 +40,6 @@ Discard any hypothesis that contradicts observed scanner, AST, ASN.1, `sshd -T`,
 
 Check `latis scan` and `latis plan` cross-file runtime constraints before proposing post-quantum configuration edits. Never schedule TLS, proxy, Go, or certificate upgrades ahead of the Wave 1 runtime and container floor step they depend on.
 
-## Step 4. Finalise the wave plan and pause
+## Step 4. Finalize the wave plan and pause
 
 Start from `latis plan` output (Wave 1 runtime floors, Wave 2 key exchange and IaC, Wave 3 certificates and asymmetric application code), attach only evidence-backed semantic findings from Step 2, and stop for human confirmation before running `latis migrate` or opening pull requests. If an audit check repeats an unresolved failure without new evidence, stop and escalate the factual trace.

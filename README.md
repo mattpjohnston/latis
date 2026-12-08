@@ -1,11 +1,12 @@
 # Latis
 
-Latis is a deterministic post-quantum cryptography scanner, pull request downgrade gate, live wire verifier, and portable skill pack.
+Latis is a deterministic post-quantum cryptography scanner, pull request downgrade gate, live wire verifier, remediation planner, autonomous migration runner, and portable skill pack.
 
-Latis separates post-quantum migration into two layers.
+Latis separates post-quantum migration into three tiers.
 
-1. The Go binary uses the Go standard library with zero third-party Go dependencies. It scans Go `crypto/tls` ASTs (including numeric TLS versions and IANA curve IDs), TLS configs, OpenSSH configs, X.509 and ML-DSA certificates, container and runtime version floors, Python, Node, Java, Rust, Terraform, CloudFormation, and Kubernetes or Helm manifests. It emits CycloneDX 1.7 CBOM and SARIF 2.1.0, blocks pull request downgrades and cross-file runtime mismatches, probes live TLS and RFC 4253 SSH endpoints into the same CBOM and SARIF schema, rolls up source and live CBOMs for DuckDB, and verifies TLS 1.3 handshakes natively with Go `crypto/tls`.
-2. The embedded `agentskills.io` skills and generated adapters plug into OpenAI Codex, Claude Code and Cowork, Antigravity, GitHub Copilot, OpenCode, Pi, and Grok Build to trace indirect crypto references and open dependency-ordered migration pull requests.
+1. Deterministic factual tier. The CLI builds as a single static `CGO_ENABLED=0` Go binary using pure-Go permissively licensed parsers, with zero OpenSSL, Python, or C runtime dependencies. It scans Go `crypto/tls` ASTs (including numeric TLS versions and IANA curve IDs), TLS configs, OpenSSH configs, X.509 and ML-DSA certificates, container and runtime version floors, Python, Node, Java, Kotlin, Rust, Terraform, CloudFormation, and Kubernetes or Helm manifests. It emits CycloneDX 1.7 CBOM and SARIF 2.1.0, blocks pull request downgrades and cross-file runtime mismatches, probes live TLS and RFC 4253 SSH endpoints into the same schema, rolls up source and live CBOMs for DuckDB, verifies TLS 1.3 handshakes natively with Go `crypto/tls`, and builds dependency-ordered wave plans.
+2. Constrained agentic tier. `latis migrate`, the embedded `agentskills.io` skills, and generated adapters plug into Claude Code and Cowork, OpenAI Codex, OpenCode, Antigravity, Pi, GitHub Copilot, and Grok Build (plus a built-in Go stdlib HTTP BYOK fallback). Agents receive factual-tier step briefs and control cases, stay scoped to one wave step's target files, and trace indirect cryptography that static rules cannot resolve directly.
+3. Adversarial validation and plateau stop. After every edit, Latis re-runs `latis scan`, `latis diff --fail-on-compat`, native `latis verify` checks, and step verification commands. It rejects out-of-scope edits, file deletions, and masking exemptions, and stops if a retry repeats the same failure fingerprint or exhausts the retry budget.
 
 ## Quickstart
 
@@ -44,6 +45,15 @@ latis init . --target all
 # Record a dated triage decision or waiver in .latis/feedback.json
 latis feedback set --fingerprint latis-xxxxxxxx --status false_positive --expires 2027-06-30 --reason "External OIDC IdP requires ES256"
 ```
+
+## Autonomous migration (`latis migrate`)
+
+`latis migrate` executes bounded remediation steps from a wave plan on stacked git branches and verifies each edit before advancing or opening pull requests.
+
+- Agent runners. By default (`--agent auto`), Latis detects local coding-agent CLIs on `PATH` in order (`claude`, `codex`, `opencode`, `agy`, `pi`). Pass `--agent <name>` to pin one CLI, or pass `--agent-cmd "<template>"` with placeholders such as `{prompt_file}`, `{repo}`, `{step}`, `{branch}`, `{base}`, and `{model}` for a custom runner.
+- Stdlib HTTP BYOK fallback. When no CLI is installed or `--agent byok|openai|anthropic` is selected, Latis runs a Go `net/http` file-edit loop using `OPENAI_API_KEY` (checked first) or `ANTHROPIC_API_KEY`. Override the endpoint or model with `LATIS_LLM_BASE_URL` and `LATIS_LLM_MODEL` (or `--model`).
+- Prompt customization. Each step brief layers the embedded `skills/pqc-remediate/SKILL.md`, an optional `.latis/prompts/remediate.md` in the repository root, and an explicit `--prompt-file <path>`.
+- Key flags. Scope runs with `--plan <file>`, `--wave <1|2|3>`, `--step <id>`, or `--targets <paths-or-globs>`. Preview briefs and planned steps without modifying files using `--dry-run`. Set bounds and outputs with `--max-retries` (default `2`), `--agent-timeout` (default `5m`), `--report <path>`, `--open-prs` (runs `gh pr create` for verified steps only), and `--install-gate` (installs the Latis PR downgrade gate on branch `pqc/install-gate`).
 
 ## Policy profiles
 

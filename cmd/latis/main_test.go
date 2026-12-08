@@ -99,6 +99,26 @@ func writeTestFile(t *testing.T, root, rel, content string) string {
 	return full
 }
 
+func initTestGitRepo(t *testing.T, repo string) func(args ...string) {
+	t.Helper()
+	if err := os.MkdirAll(repo, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	mustGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	mustGit("init", "-b", "main")
+	mustGit("config", "user.name", "Latis Test")
+	mustGit("config", "user.email", "test@latis.invalid")
+	mustGit("config", "commit.gpgsign", "false")
+	return mustGit
+}
+
 func generateLoopbackCert(t *testing.T, curve elliptic.Curve, cn string) tls.Certificate {
 	t.Helper()
 	priv, err := ecdsa.GenerateKey(curve, rand.Reader)
@@ -227,23 +247,7 @@ func TestCLIScanExitCodes(t *testing.T) {
 func TestCLIDiffExitCodes(t *testing.T) {
 	workDir := t.TempDir()
 	repo := filepath.Join(workDir, "repo")
-	if err := os.MkdirAll(repo, 0o750); err != nil {
-		t.Fatal(err)
-	}
-
-	mustGit := func(args ...string) {
-		t.Helper()
-		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...)
-		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v failed: %v\n%s", args, err, out)
-		}
-	}
-
-	mustGit("init", "-b", "main")
-	mustGit("config", "user.name", "Latis Test")
-	mustGit("config", "user.email", "test@latis.invalid")
-	mustGit("config", "commit.gpgsign", "false")
+	mustGit := initTestGitRepo(t, repo)
 
 	writeTestFile(t, repo, "nginx/pqc.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
 	writeTestFile(t, repo, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n")
@@ -573,20 +577,9 @@ func TestCLIMigrateExitCodes(t *testing.T) {
 	initRepo := func(t *testing.T, name string) string {
 		t.Helper()
 		repo := filepath.Join(workDir, name)
+		mustGit := initTestGitRepo(t, repo)
 		writeTestFile(t, repo, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n")
 		writeTestFile(t, repo, "ssh/sshd_config", "KexAlgorithms curve25519-sha256\n")
-		mustGit := func(args ...string) {
-			t.Helper()
-			cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...)
-			cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("git %v failed: %v\n%s", args, err, out)
-			}
-		}
-		mustGit("init", "-b", "main")
-		mustGit("config", "user.name", "Latis Test")
-		mustGit("config", "user.email", "test@latis.invalid")
-		mustGit("config", "commit.gpgsign", "false")
 		mustGit("add", ".")
 		mustGit("commit", "-m", "base")
 		return repo
@@ -746,26 +739,10 @@ func TestCLIMigrateExitCodes(t *testing.T) {
 	})
 }
 
-func TestCLIDiffGateFailsVer5P12bYAMLShapes(t *testing.T) {
+func TestCLIDiffGateFailsYAMLShapes(t *testing.T) {
 	workDir := t.TempDir()
-	repo := filepath.Join(workDir, "p12b-repo")
-	if err := os.MkdirAll(repo, 0o750); err != nil {
-		t.Fatal(err)
-	}
-
-	mustGit := func(args ...string) {
-		t.Helper()
-		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...)
-		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v failed: %v\n%s", args, err, out)
-		}
-	}
-
-	mustGit("init", "-b", "main")
-	mustGit("config", "user.name", "Latis Test")
-	mustGit("config", "user.email", "test@latis.invalid")
-	mustGit("config", "commit.gpgsign", "false")
+	repo := filepath.Join(workDir, "yaml-shapes-repo")
+	mustGit := initTestGitRepo(t, repo)
 	writeTestFile(t, repo, "README.md", "base\n")
 	mustGit("add", ".")
 	mustGit("commit", "-m", "base")
@@ -803,26 +780,10 @@ func TestCLIDiffGateFailsVer5P12bYAMLShapes(t *testing.T) {
 	}
 }
 
-func TestCLIDiffGateFailsVer6P14bSSHCRSeparator(t *testing.T) {
+func TestCLIDiffGateFailsSSHCRSeparator(t *testing.T) {
 	workDir := t.TempDir()
-	repo := filepath.Join(workDir, "p14b-repo")
-	if err := os.MkdirAll(repo, 0o750); err != nil {
-		t.Fatal(err)
-	}
-
-	mustGit := func(args ...string) {
-		t.Helper()
-		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...)
-		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v failed: %v\n%s", args, err, out)
-		}
-	}
-
-	mustGit("init", "-b", "main")
-	mustGit("config", "user.name", "Latis Test")
-	mustGit("config", "user.email", "test@latis.invalid")
-	mustGit("config", "commit.gpgsign", "false")
+	repo := filepath.Join(workDir, "ssh-cr-repo")
+	mustGit := initTestGitRepo(t, repo)
 	writeTestFile(t, repo, "README.md", "base\n")
 	mustGit("add", ".")
 	mustGit("commit", "-m", "base")
