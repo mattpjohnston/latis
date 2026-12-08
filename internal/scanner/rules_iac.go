@@ -30,19 +30,34 @@ func scanIaCAndK8s(relPath string, data []byte, origLines []string, pol policy.P
 		scanTerraformAWS(relPath, stripped, origLines, pol, fp, assets, isTest)
 	case ".json":
 		content := string(stripped)
-		if strings.Contains(content, "AWSTemplateFormatVersion") || strings.Contains(content, "AWS::ElasticLoadBalancingV2::Listener") || strings.Contains(content, "AWS::KMS::Key") {
+		if isCloudFormationJSONContent(content) {
 			scanCloudFormationJSON(relPath, stripped, origLines, pol, fp, assets, isTest)
+		}
+		if isEnvoyJSONContent(content) {
+			scanEnvoyJSON(relPath, stripped, origLines, fp, assets, isTest)
 		}
 	case ".yaml", ".yml", ".tpl":
 		docs, parseErr := parseYAMLDocuments(stripped)
 		if parseErr == nil && ext != ".tpl" {
 			scanCloudFormationYAMLDocs(relPath, docs, origLines, pol, fp, assets, isTest)
 			scanK8sAndHelmYAMLDocs(relPath, docs, origLines, fp, assets, isTest)
+			scanEnvoyYAMLDocs(relPath, docs, origLines, fp, assets, isTest)
+			scanTraefikYAMLDocs(relPath, docs, origLines, fp, assets, isTest)
 		} else {
 			// Unparseable Helm/Go template fallback: detect weak K8s/Helm findings only, never emit positive posture.
 			scanK8sAndHelmRawFindingsOnly(relPath, origLines, fp, isTest)
 		}
 	}
+}
+
+func isCloudFormationJSONContent(content string) bool {
+	return strings.Contains(content, "AWSTemplateFormatVersion") ||
+		strings.Contains(content, "AWS::ElasticLoadBalancingV2::Listener") ||
+		strings.Contains(content, "AWS::KMS::Key") ||
+		strings.Contains(content, "AWS::CloudFront::Distribution") ||
+		strings.Contains(content, "AWS::ApiGateway::DomainName") ||
+		strings.Contains(content, "AWS::ApiGatewayV2::DomainName") ||
+		strings.Contains(content, "AWS::Transfer::Server")
 }
 
 func parseYAMLDocuments(data []byte) ([]*yaml.Node, error) {

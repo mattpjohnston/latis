@@ -15,8 +15,8 @@ var (
 	// Fallback raw-line regexes used ONLY when a Helm/Go template (.tpl or templated YAML)
 	// fails YAML parsing; fallback mode detects weak findings only and never grants positive posture.
 	reK8sSSLProtos  = regexp.MustCompile(`(?i)(?:nginx\.ingress\.kubernetes\.io/ssl-protocols|ssl[-_]protocols)\s*:\s*["']?([^"'\n#]+)["']?`)
-	reK8sSSLCurves  = regexp.MustCompile(`(?i)(?:nginx\.ingress\.kubernetes\.io/ssl-ecdh-curve|ssl[-_]ecdh[-_]curve|ecdhCurves)\s*:\s*["']?([^"'\n#]+)["']?`)
-	reEnvoyMinProto = regexp.MustCompile(`(?i)(?:minimumProtocolVersion|tls_minimum_protocol_version)\s*:\s*["']?(TLSv1_3|TLSv1_2|TLSv1_1|TLSv1_0|TLS_AUTO)["']?`)
+	reK8sSSLCurves  = regexp.MustCompile(`(?i)(?:nginx\.ingress\.kubernetes\.io/ssl-ecdh-curve|ssl[-_]ecdh[-_]curve|ecdhCurves|ecdh_curves)\s*:\s*["']?([^"'\n#]+)["']?`)
+	reEnvoyMinProto = regexp.MustCompile(`(?i)(?:minimumProtocolVersion|tls_minimum_protocol_version|tlsMinimumProtocolVersion)\s*:\s*["']?(TLSv1_3|TLSv1_2|TLSv1_1|TLSv1_0|TLS_AUTO)["']?`)
 )
 
 func scanK8sAndHelmYAMLDocs(relPath string, docs []*yaml.Node, origLines []string, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
@@ -43,12 +43,6 @@ func walkYAMLK8sNode(relPath string, node *yaml.Node, exempts *fileExemptionCach
 				keyLower := strings.ToLower(strings.TrimSpace(kNode.Value))
 				if val, ok := yamlPlainStringScalar(vNode); ok {
 					inspectK8sKeyValue(relPath, vNode.Line, keyLower, val, exempts, isTest, true, fp, assets)
-				} else if keyLower == "ecdh_curves" || keyLower == "ecdhcurves" {
-					if seqVal, ok := yamlPlainStringSequence(vNode); ok {
-						inspectK8sKeyValue(relPath, vNode.Line, keyLower, seqVal, exempts, isTest, true, fp, assets)
-					} else {
-						walkYAMLK8sNode(relPath, vNode, exempts, fp, assets, isTest)
-					}
 				} else {
 					walkYAMLK8sNode(relPath, vNode, exempts, fp, assets, isTest)
 				}
@@ -56,23 +50,6 @@ func walkYAMLK8sNode(relPath string, node *yaml.Node, exempts *fileExemptionCach
 		}
 	case yaml.ScalarNode, yaml.AliasNode:
 	}
-}
-
-func yamlPlainStringSequence(node *yaml.Node) (string, bool) {
-	node = resolveYAMLAlias(node)
-	if node == nil || node.Kind != yaml.SequenceNode || len(node.Content) == 0 {
-		return "", false
-	}
-	parts := make([]string, 0, len(node.Content))
-	for _, elem := range node.Content {
-		if s, ok := yamlPlainStringScalar(elem); ok && s != "" {
-			parts = append(parts, s)
-		}
-	}
-	if len(parts) == 0 {
-		return "", false
-	}
-	return strings.Join(parts, ":"), true
 }
 
 func inspectK8sKeyValue(relPath string, lineNo int, keyLower, val string, exempts *fileExemptionCache, isTest, allowPositive bool, fp *model.FilePosture, assets *[]model.Asset) {
@@ -119,7 +96,7 @@ func inspectK8sKeyValue(relPath string, lineNo int, keyLower, val string, exempt
 			})
 		}
 
-	case "nginx.ingress.kubernetes.io/ssl-ecdh-curve", "ssl-ecdh-curve", "ssl_ecdh_curve", "ecdhcurves", "ecdh_curves":
+	case "nginx.ingress.kubernetes.io/ssl-ecdh-curve", "ssl-ecdh-curve", "ssl_ecdh_curve":
 		if val == "[" {
 			return
 		}
@@ -162,36 +139,6 @@ func inspectK8sKeyValue(relPath string, lineNo int, keyLower, val string, exempt
 				Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
 			})
 		}
-
-	case "minimumprotocolversion", "tls_minimum_protocol_version":
-		switch strings.ToUpper(val) {
-		case "TLSV1_3":
-			if allowPositive {
-				fp.TLS.HasTLS13 = true
-				if assets != nil {
-					*assets = append(*assets, model.Asset{
-						BomRef:    fmt.Sprintf("proto:%s:%d:envoy-tls", relPath, lineNo),
-						Name:      "Envoy TLS (" + val + ")",
-						AssetType: "protocol",
-						File:      relPath,
-						Line:      lineNo,
-						Posture:   model.PosturePQCReady,
-						Protocol:  &model.ProtocolDetails{Type: "tls", Version: val},
-					})
-				}
-			}
-		case "TLSV1_2", "TLSV1_1", "TLSV1_0", "TLS_AUTO":
-			exempt, exemptNote := exempts.lookup(lineNo)
-			fp.TLS.HasLegacyTLS = true
-			fp.Findings = append(fp.Findings, model.Finding{
-				Fingerprint: policy.Fingerprint(policy.RuleTLSVersion, relPath, "envoy-min-proto:"+val),
-				RuleID:      policy.RuleTLSVersion, File: relPath, Line: lineNo,
-				Message:     fmt.Sprintf("Envoy/Istio TLS minimum protocol %q permits classical TLS < 1.3", val),
-				Remediation: "Set `minimumProtocolVersion: TLSv1_3` (Envoy >= 1.34 enables X25519MLKEM768).",
-				Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
-				Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
-			})
-		}
 	}
 }
 
@@ -212,7 +159,7 @@ func scanK8sAndHelmRawFindingsOnly(relPath string, origLines []string, fp *model
 			inspectK8sKeyValue(relPath, lineNo, "ssl-ecdh-curve", m[1], exempts, isTest, false, fp, nil)
 		}
 		if m := reEnvoyMinProto.FindStringSubmatch(line); m != nil {
-			inspectK8sKeyValue(relPath, lineNo, "minimumprotocolversion", m[1], exempts, isTest, false, fp, nil)
+			inspectEnvoyMinProtocol(relPath, lineNo, lineNo, m[1], exempts, isTest, false, fp, nil)
 		}
 	}
 }
