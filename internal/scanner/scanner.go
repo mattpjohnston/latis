@@ -20,8 +20,15 @@ var (
 		".git": true, "node_modules": true, "vendor": true, ".venv": true,
 		"dist": true, "build": true, "target": true, ".latis": true,
 	}
-	reExempt = regexp.MustCompile(`(?i)(?:pqc|latis)-exempt\s*:\s*(.+)`)
+	reExempt       = regexp.MustCompile(`(?i)(?:pqc|latis)-exempt\s*:\s*(.+)`)
+	reExemptMarker = regexp.MustCompile(`(?i)(?:pqc|latis)-exempt\s*:`)
 )
+
+// HasExemptionMarker reports whether line contains any inline Latis/PQC exemption marker,
+// including bare markers without a note.
+func HasExemptionMarker(line string) bool {
+	return reExemptMarker.MatchString(line)
+}
 
 // ScanRepo reads a repository through a symlink-confined os.Root and evaluates PQC posture.
 func ScanRepo(ctx context.Context, repoRoot string, pol policy.Policy) (*model.ScanResult, error) {
@@ -178,7 +185,7 @@ func ScanFileBytes(relPath string, data []byte, pol policy.Policy, assets *[]mod
 	lines := strings.Split(content, "\n")
 
 	if isProxyConfigPath(relPath) {
-		scanProxyTLSConfig(relPath, lines, &fp, assets)
+		scanProxyTLSConfig(relPath, data, lines, &fp, assets)
 	}
 	if isSSHConfigPath(relPath) {
 		scanSSHConfig(relPath, lines, pol, &fp, assets)
@@ -186,9 +193,9 @@ func ScanFileBytes(relPath string, data []byte, pol policy.Policy, assets *[]mod
 	if ext == ".go" {
 		scanGoFile(relPath, content, lines, pol, &fp, assets)
 	}
-	scanAppSource(relPath, lines, pol, &fp, assets)
+	scanAppSource(relPath, data, lines, pol, &fp, assets)
 	scanRuntimeManifest(relPath, lines, pol, &fp)
-	scanIaCAndK8s(relPath, content, lines, &fp, assets)
+	scanIaCAndK8s(relPath, data, lines, pol, &fp, assets)
 
 	return fp, 0
 }
@@ -207,7 +214,7 @@ func ShouldScanPath(rel string) bool {
 		return false
 	}
 	switch ext {
-	case ".pem", ".crt", ".cer", ".conf", ".go", ".py", ".js", ".ts", ".mjs", ".cjs", ".java", ".kt", ".rs", ".tf", ".yaml", ".yml", ".json", ".tpl":
+	case ".pem", ".crt", ".cer", ".conf", ".go", ".py", ".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx", ".java", ".kt", ".rs", ".tf", ".yaml", ".yml", ".json", ".tpl":
 		return true
 	}
 	return false
@@ -233,8 +240,41 @@ func hasInlineExemption(line string) (bool, string) {
 	return false, ""
 }
 
+type lineExemption struct {
+	exempt bool
+	note   string
+}
+
+// fileExemptionCache computes inline exemption annotations at most once per source line
+// so AST walks over single-line or minified files remain O(file_bytes) instead of quadratic.
+type fileExemptionCache struct {
+	lines []string
+	cache map[int]lineExemption
+}
+
+func newFileExemptionCache(lines []string) *fileExemptionCache {
+	return &fileExemptionCache{lines: lines}
+}
+
+func (c *fileExemptionCache) lookup(lineNo int) (bool, string) {
+	if c == nil || lineNo < 1 || lineNo > len(c.lines) {
+		return false, ""
+	}
+	if c.cache != nil {
+		if hit, ok := c.cache[lineNo]; ok {
+			return hit.exempt, hit.note
+		}
+	} else {
+		c.cache = make(map[int]lineExemption, 4)
+	}
+	ex, note := hasInlineExemption(c.lines[lineNo-1])
+	c.cache[lineNo] = lineExemption{exempt: ex, note: note}
+	return ex, note
+}
+
 func gitHeadSHA(ctx context.Context, repoRoot string) string {
-	cmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "rev-parse", "HEAD")
+	cmd := exec.CommandContext(ctx, "git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-C", repoRoot, "rev-parse", "HEAD")
+	cmd.Env = append(os.Environ(), "GIT_NO_REPLACE_OBJECTS=1")
 	out, err := cmd.Output()
 	if err != nil {
 		return ""

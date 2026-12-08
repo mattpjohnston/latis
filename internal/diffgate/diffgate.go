@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -205,8 +206,17 @@ func splitRange(r string) (string, string, error) {
 	return "", "", fmt.Errorf("invalid git range %q (expected base..head or base...head)", r)
 }
 
+func gitCommand(ctx context.Context, repoRoot string, args ...string) *exec.Cmd {
+	fullArgs := make([]string, 0, len(args)+5)
+	fullArgs = append(fullArgs, "--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-C", repoRoot)
+	fullArgs = append(fullArgs, args...)
+	cmd := exec.CommandContext(ctx, "git", fullArgs...)
+	cmd.Env = append(os.Environ(), "GIT_NO_REPLACE_OBJECTS=1")
+	return cmd
+}
+
 func gitChangedFiles(ctx context.Context, repoRoot, baseRef, headRef string) ([]string, error) {
-	cmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "diff", "--name-only", baseRef+".."+headRef)
+	cmd := gitCommand(ctx, repoRoot, "diff", "--name-only", baseRef+".."+headRef)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("git diff --name-only %s..%s: %w", baseRef, headRef, err)
@@ -222,7 +232,7 @@ func gitChangedFiles(ctx context.Context, repoRoot, baseRef, headRef string) ([]
 }
 
 func gitShowFile(ctx context.Context, repoRoot, ref, relPath string) ([]byte, bool) {
-	cmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "show", ref+":"+filepath.ToSlash(relPath))
+	cmd := gitCommand(ctx, repoRoot, "show", ref+":"+filepath.ToSlash(relPath))
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	if err := cmd.Run(); err != nil {
@@ -232,7 +242,7 @@ func gitShowFile(ctx context.Context, repoRoot, ref, relPath string) ([]byte, bo
 }
 
 func gitListTree(ctx context.Context, repoRoot, ref string) ([]string, error) {
-	cmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "ls-tree", "-r", "--name-only", ref)
+	cmd := gitCommand(ctx, repoRoot, "ls-tree", "-r", "--name-only", ref)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err

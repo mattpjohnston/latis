@@ -1,0 +1,389 @@
+package scanner
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"go/parser"
+	"go/token"
+	"path"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/policy"
+)
+
+var (
+	reGoModModuleLine = regexp.MustCompile(`(?m)^\s*module\s+\S+`)
+	reGoModGoVersion  = regexp.MustCompile(`(?m)^\s*go\s+\d+\.\d+`)
+	reDockerFromLine  = regexp.MustCompile(`(?im)^\s*FROM\s+\S+`)
+)
+
+// VerifyFileRemediation checks that headBytes preserves valid structure and satisfies
+// policy-compliant positive posture for every rule targeted on relPath.
+// It returns a non-empty violation message on failure, or "" when satisfied.
+func VerifyFileRemediation(
+	relPath string,
+	baseBytes []byte,
+	headBytes []byte,
+	targetRules []model.RuleID,
+	pol policy.Policy,
+) string {
+	rel := filepath.ToSlash(relPath)
+	if len(bytes.TrimSpace(headBytes)) == 0 {
+		return fmt.Sprintf("%s was blanked or emptied", rel)
+	}
+
+	var baseAssets []model.Asset
+	var basePosture model.FilePosture
+	if len(baseBytes) > 0 {
+		basePosture, _ = ScanFileBytes(rel, baseBytes, pol, &baseAssets)
+	}
+
+	var headAssets []model.Asset
+	headPosture, headCerts := ScanFileBytes(rel, headBytes, pol, &headAssets)
+
+	ruleSet := make(map[model.RuleID]bool, len(targetRules))
+	for _, r := range targetRules {
+		ruleSet[r] = true
+	}
+
+	ext := strings.ToLower(path.Ext(rel))
+	if ext == ".py" {
+		if enc, bad := pythonNonUTF8CodingCookie(headBytes); bad {
+			return fmt.Sprintf("%s declares unsupported non-UTF-8 Python encoding %q (PEP 263) and cannot be positively verified", rel, enc)
+		}
+	}
+	if !isValidStructuredIaC(rel, headBytes) || !isValidProxyConfig(rel, headBytes) || !isValidAppAST(ext, headBytes) {
+		return fmt.Sprintf("%s has syntax errors and cannot be positively verified", rel)
+	}
+
+	if ruleSet[policy.RuleTLSVersion] {
+		if !headPosture.TLS.HasTLS13 || headPosture.TLS.HasLegacyTLS {
+			return fmt.Sprintf("%s lacks positive TLS 1.3 posture after remediation", rel)
+		}
+	}
+
+	if ruleSet[policy.RuleTLSKEX] {
+		if msg := verifyTLSKEXRemediation(rel, ext, basePosture, baseAssets, headBytes, headPosture, pol); msg != "" {
+			return msg
+		}
+	}
+
+	if ruleSet[policy.RuleSSHKEX] {
+		if headPosture.SSH.HasControlChar {
+			return fmt.Sprintf("%s contains unsafe control characters in SSH directives", rel)
+		}
+		if headPosture.SSH.HasInclude {
+			return fmt.Sprintf("%s uses an SSH Include directive whose deploy-host effective config cannot be proven statically", rel)
+		}
+		if !headPosture.SSH.HasMLKEMKEX || headPosture.SSH.HasClassicalOnlyKEX {
+			return fmt.Sprintf("%s lacks positive ML-KEM OpenSSH KexAlgorithms posture after remediation", rel)
+		}
+	}
+
+	if ruleSet[policy.RuleSSHAuth] {
+		if msg := verifySSHAuthRemediation(rel, basePosture, headPosture, pol); msg != "" {
+			return msg
+		}
+	}
+
+	if ruleSet[policy.RuleCertWeak] {
+		if headCerts == 0 || !hasAllCompliantCertAssets(headAssets, pol) {
+			return fmt.Sprintf("%s lacks a valid %s-compliant certificate after remediation", rel, pol.Profile)
+		}
+	}
+
+	if ruleSet[policy.RuleIaCWeak] {
+		if msg := verifyIaCRemediation(rel, basePosture, headAssets, pol); msg != "" {
+			return msg
+		}
+	}
+
+	if ruleSet[policy.RuleAsymWeak] {
+		if msg := verifyAsymRemediation(rel, basePosture, headAssets, pol); msg != "" {
+			return msg
+		}
+	}
+
+	if ruleSet[policy.RuleDepFloor] {
+		if msg := verifyManifestStructure(rel, headBytes); msg != "" {
+			return msg
+		}
+	}
+
+	if len(ruleSet) == 0 && len(baseAssets) > 0 && len(headAssets) == 0 {
+		overrideRemoval := isOverrideRemovalExt(ext) &&
+			basePosture.TLS.HasClassicalOnlyKEX &&
+			!headPosture.TLS.HasClassicalOnlyKEX &&
+			hasOverrideRemovalContext(ext, headBytes)
+		if !overrideRemoval {
+			return fmt.Sprintf("%s stripped all previously inventoried cryptographic configuration", rel)
+		}
+	}
+
+	return ""
+}
+
+func verifyTLSKEXRemediation(
+	rel, ext string,
+	basePosture model.FilePosture,
+	baseAssets []model.Asset,
+	headBytes []byte,
+	headPosture model.FilePosture,
+	pol policy.Policy,
+) string {
+	if headPosture.TLS.HasClassicalOnlyKEX {
+		return fmt.Sprintf("%s still restricts TLS key exchange to classical-only algorithms", rel)
+	}
+	if headPosture.TLS.HasHybridKEX {
+		return ""
+	}
+
+	switch ext {
+	case ".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx":
+		// Removing a legacy ecdhCurve override lets OpenSSL 3.5's ML-KEM default take effect,
+		// provided the file still retains its TLS/HTTPS server or client context.
+		if hasOverrideRemovalContext(ext, headBytes) {
+			return ""
+		}
+		return fmt.Sprintf("%s retains no TLS/HTTPS configuration context after removing ecdhCurve override", rel)
+	case ".rs":
+		if hasOverrideRemovalContext(ext, headBytes) {
+			return ""
+		}
+		return fmt.Sprintf("%s retains no rustls TLS context after removing ring provider override", rel)
+	case ".go":
+		hadExplicitCurves := hasAssetSuffix(baseAssets, ":go-kex")
+		hadNilCurveWarning := hasFindingKey(basePosture.Findings, policy.RuleTLSKEX, "CurvePreferences nil")
+		if hadExplicitCurves || hadNilCurveWarning {
+			if !pol.WarnNilGoCurvePrefs && headPosture.TLS.HasTLS13 {
+				return ""
+			}
+			return fmt.Sprintf("%s lacks positive hybrid ML-KEM TLS key-exchange posture after remediation", rel)
+		}
+		// GODEBUG=tlsmlkem=0 removal only needs valid Go source without the override.
+		if isValidGoSource(rel, headBytes) {
+			return ""
+		}
+		return fmt.Sprintf("%s is not valid Go source after remediation", rel)
+	default:
+		return fmt.Sprintf("%s lacks positive hybrid ML-KEM TLS key-exchange posture after remediation", rel)
+	}
+}
+
+func verifySSHAuthRemediation(rel string, basePosture, headPosture model.FilePosture, pol policy.Policy) string {
+	if headPosture.SSH.HasControlChar {
+		return fmt.Sprintf("%s contains unsafe control characters in SSH directives", rel)
+	}
+	if headPosture.SSH.HasInclude {
+		return fmt.Sprintf("%s uses an SSH Include directive whose deploy-host effective config cannot be proven statically", rel)
+	}
+	if headPosture.SSH.HasWeakAuth {
+		return fmt.Sprintf("%s still permits non-compliant SSH authentication algorithms under %s", rel, pol.Profile)
+	}
+
+	var hadHostKey, hadPubkey bool
+	for _, f := range basePosture.Findings {
+		if f.RuleID != policy.RuleSSHAuth || f.Severity == model.SeverityNote {
+			continue
+		}
+		if strings.Contains(f.Message, "HostKeyAlgorithms") {
+			hadHostKey = true
+		}
+		if strings.Contains(f.Message, "PubkeyAcceptedAlgorithms") {
+			hadPubkey = true
+		}
+	}
+
+	if hadHostKey && !headPosture.SSH.HasCompliantHostKey {
+		return fmt.Sprintf("%s lacks %s-compliant HostKeyAlgorithms after remediation", rel, pol.Profile)
+	}
+	if hadPubkey && (!headPosture.SSH.HasCompliantPubkey || headPosture.SSH.PubkeyOmitted) {
+		return fmt.Sprintf("%s lacks %s-compliant PubkeyAcceptedAlgorithms after remediation (omitting it defaults to classical algorithms)", rel, pol.Profile)
+	}
+	if !hadHostKey && !hadPubkey {
+		if (!headPosture.SSH.HasCompliantHostKey && !headPosture.SSH.HasCompliantPubkey) || headPosture.SSH.PubkeyOmitted {
+			return fmt.Sprintf("%s lacks %s-compliant SSH authentication configuration after remediation", rel, pol.Profile)
+		}
+	}
+	return ""
+}
+
+func verifyIaCRemediation(rel string, basePosture model.FilePosture, headAssets []model.Asset, pol policy.Policy) string {
+	var hadALB, hadKMS bool
+	for _, f := range basePosture.Findings {
+		if f.RuleID != policy.RuleIaCWeak {
+			continue
+		}
+		lower := strings.ToLower(f.Message)
+		if strings.Contains(lower, "listener") || strings.Contains(lower, "ssl_policy") || strings.Contains(lower, "sslpolicy") {
+			hadALB = true
+		}
+		if strings.Contains(lower, "kms") {
+			hadKMS = true
+		}
+	}
+	if hadALB && !hasCompliantAssetMatching(headAssets, pol, func(a model.Asset) bool {
+		return a.AssetType == "protocol" && (strings.Contains(a.BomRef, ":alb-") || strings.Contains(a.BomRef, ":cfn-alb"))
+	}) {
+		return fmt.Sprintf("%s lacks a %s-compliant IaC TLS listener policy after remediation", rel, pol.Profile)
+	}
+	if hadKMS && !hasCompliantAssetMatching(headAssets, pol, func(a model.Asset) bool {
+		return a.AssetType == "algorithm" && (strings.Contains(a.BomRef, ":tf-kms-") || strings.Contains(a.BomRef, ":cfn-kms-"))
+	}) {
+		return fmt.Sprintf("%s lacks a %s-compliant IaC KMS key specification after remediation", rel, pol.Profile)
+	}
+	if !hadALB && !hadKMS && !hasCompliantAsset(headAssets, pol) {
+		return fmt.Sprintf("%s lacks a %s-compliant IaC cryptographic asset after remediation", rel, pol.Profile)
+	}
+	return ""
+}
+
+func verifyAsymRemediation(rel string, basePosture model.FilePosture, headAssets []model.Asset, pol policy.Policy) string {
+	var hadJWT, hadOtherAsym bool
+	for _, f := range basePosture.Findings {
+		if f.RuleID != policy.RuleAsymWeak {
+			continue
+		}
+		if strings.Contains(strings.ToLower(f.Message), "jwt") {
+			hadJWT = true
+		} else {
+			hadOtherAsym = true
+		}
+	}
+	if hadJWT && !hasCompliantAssetMatching(headAssets, pol, func(a model.Asset) bool {
+		return a.AssetType == "algorithm" && (strings.Contains(a.BomRef, ":jwt-") || strings.HasPrefix(a.Name, "ML-DSA"))
+	}) {
+		return fmt.Sprintf("%s lacks a %s-compliant JWT signing algorithm after remediation", rel, pol.Profile)
+	}
+	if hadOtherAsym && !hasCompliantAssetMatching(headAssets, pol, func(a model.Asset) bool {
+		if a.AssetType != "algorithm" || strings.Contains(a.BomRef, ":jwt-") {
+			return false
+		}
+		return a.Primitive == "signature" || a.Primitive == "pke" || a.Primitive == "kem"
+	}) {
+		return fmt.Sprintf("%s lacks positive %s-compliant asymmetric cryptography after remediation", rel, pol.Profile)
+	}
+	if !hadJWT && !hadOtherAsym && !hasCompliantAsymmetricAsset(headAssets, pol) {
+		return fmt.Sprintf("%s lacks positive %s-compliant asymmetric cryptography after remediation", rel, pol.Profile)
+	}
+	return ""
+}
+
+func hasCompliantAssetMatching(assets []model.Asset, pol policy.Policy, match func(model.Asset) bool) bool {
+	for _, a := range assets {
+		if match(a) && pol.IsCompliantPosture(a.Posture) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCompliantAsset(assets []model.Asset, pol policy.Policy) bool {
+	for _, a := range assets {
+		if pol.IsCompliantPosture(a.Posture) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAllCompliantCertAssets(assets []model.Asset, pol policy.Policy) bool {
+	seenCert := false
+	for _, a := range assets {
+		if a.AssetType != "certificate" {
+			continue
+		}
+		seenCert = true
+		if !pol.IsCompliantPosture(a.Posture) {
+			return false
+		}
+	}
+	return seenCert
+}
+
+func hasCompliantAsymmetricAsset(assets []model.Asset, pol policy.Policy) bool {
+	for _, a := range assets {
+		if a.AssetType != "algorithm" {
+			continue
+		}
+		switch a.Primitive {
+		case "signature", "pke", "kem":
+			if pol.IsCompliantPosture(a.Posture) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasAssetSuffix(assets []model.Asset, suffix string) bool {
+	for _, a := range assets {
+		if strings.HasSuffix(a.BomRef, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasFindingKey(findings []model.Finding, rule model.RuleID, needle string) bool {
+	for _, f := range findings {
+		if f.RuleID == rule && strings.Contains(f.Message, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func isOverrideRemovalExt(ext string) bool {
+	switch ext {
+	case ".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx", ".rs":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasOverrideRemovalContext(ext string, data []byte) bool {
+	switch ext {
+	case ".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx":
+		return hasNodeTLSContextAST(ext, data)
+	case ".rs":
+		return hasRustTLSContextAST(data)
+	default:
+		return false
+	}
+}
+
+func isValidGoSource(rel string, data []byte) bool {
+	fset := token.NewFileSet()
+	_, err := parser.ParseFile(fset, rel, data, 0)
+	return err == nil
+}
+
+func verifyManifestStructure(rel string, data []byte) string {
+	base := strings.ToLower(path.Base(rel))
+	switch {
+	case base == "go.mod":
+		if !reGoModModuleLine.Match(data) || !reGoModGoVersion.Match(data) {
+			return fmt.Sprintf("%s is missing required module or go version directives", rel)
+		}
+	case strings.HasPrefix(base, "dockerfile"):
+		if !reDockerFromLine.Match(data) {
+			return fmt.Sprintf("%s is missing a FROM instruction", rel)
+		}
+	case base == "package.json":
+		var obj map[string]any
+		if err := json.Unmarshal(stripUTF8BOM(data), &obj); err != nil || len(obj) == 0 {
+			return fmt.Sprintf("%s is not a valid non-empty JSON object", rel)
+		}
+	case base == "cargo.toml":
+		if !bytes.Contains(data, []byte("[")) {
+			return fmt.Sprintf("%s is missing TOML sections", rel)
+		}
+	}
+	return ""
+}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/mattpjohnston/latis/internal/adapters"
 	"github.com/mattpjohnston/latis/internal/diffgate"
+	"github.com/mattpjohnston/latis/internal/migrate"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/output"
 	"github.com/mattpjohnston/latis/internal/plan"
@@ -50,6 +51,10 @@ func run(args []string) int {
 		exitCode, err = runProbe(ctx, args[1:])
 	case "plan":
 		exitCode, err = runPlan(ctx, args[1:])
+	case "migrate":
+		migrateCtx, migrateCancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		defer migrateCancel()
+		exitCode, err = runMigrate(migrateCtx, args[1:])
 	case "init":
 		exitCode, err = runInit(args[1:])
 	case "feedback":
@@ -87,6 +92,7 @@ Usage:
   latis verify [flags]           Live native Go TLS 1.3 ML-KEM probe, loopback test, and rootless sshd -T
   latis probe [targets...]       Probe live TLS and SSH endpoints into CycloneDX 1.7 CBOM and SARIF 2.1.0
   latis plan [path] [flags]      Build dependency-ordered stacked-PR and infra remediation plan
+  latis migrate [path] [flags]   Execute bounded, adversarially verified wave remediation steps
   latis init [path] [flags]      Generate thin adapters (agentskills, codex, claude, agy, copilot, github-actions, gitlab, grok-build)
   latis rollup [files...]        Aggregate multi-repo CycloneDX CBOMs into estate summary, NDJSON, and DuckDB SQL
   latis feedback set [flags]     Record 3-state human triage or waiver in .latis/feedback.json
@@ -456,6 +462,82 @@ func loadScanInput(path string) (*model.ScanResult, error) {
 		return nil, fmt.Errorf("plan input %s does not contain a Latis scan or probe report", path)
 	}
 	return &direct, nil
+}
+
+func runMigrate(ctx context.Context, args []string) (int, error) {
+	fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
+	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | cnsa-2.0)")
+	baseBranch := fs.String("base", "main", "base git branch for Wave 1 stacked branches")
+	planPath := fs.String("plan", "", "optional JSON plan from `latis plan`")
+	wave := fs.Int("wave", 0, "restrict execution to one wave (1, 2, or 3)")
+	stepID := fs.String("step", "", "restrict execution to one plan step ID")
+	targetsCSV := fs.String("targets", "", "comma-separated relative paths, directory prefixes, or globs to filter steps")
+	dryRun := fs.Bool("dry-run", false, "emit factual-tier briefs and execution plan without editing files, creating branches, or invoking an agent")
+	maxRetries := fs.Int("max-retries", migrate.DefaultMaxRetries, "maximum retries per step before plateau stop")
+	openPRs := fs.Bool("open-prs", false, "open pull requests with `gh pr create --base <step.BaseBranch>` only on verified steps")
+	installGate := fs.Bool("install-gate", false, "install the Latis PR downgrade gate via `latis init` on branch pqc/install-gate")
+	agent := fs.String("agent", "auto", "agent runner (auto | claude | codex | opencode | agy | pi | byok | openai | anthropic)")
+	agentCmd := fs.String("agent-cmd", "", "custom agent command template (placeholders: {prompt_file}, {prompt}, {repo}, {step}, {wave}, {branch}, {base}, {model})")
+	modelName := fs.String("model", "", "optional model override for the agent runner or BYOK API")
+	promptFile := fs.String("prompt-file", "", "optional Markdown prompt override layered after .latis/prompts/remediate.md")
+	jsonOut := fs.Bool("json", true, "print structured JSON report to stdout (false prints Markdown)")
+
+	repo, rest := extractPositional(args)
+	if err := fs.Parse(rest); err != nil {
+		return 2, err
+	}
+	if fs.NArg() > 0 {
+		repo = fs.Arg(0)
+	}
+
+	if *wave < 0 || *wave > 3 {
+		return 2, fmt.Errorf("invalid --wave %d (valid: 1, 2, 3)", *wave)
+	}
+	if *maxRetries < 0 {
+		return 2, fmt.Errorf("invalid --max-retries %d (must be >= 0)", *maxRetries)
+	}
+
+	pol, err := policy.Default(*polName)
+	if err != nil {
+		return 2, err
+	}
+
+	var targets []string
+	if strings.TrimSpace(*targetsCSV) != "" {
+		targets = []string{*targetsCSV}
+	}
+
+	rep, err := migrate.Run(ctx, migrate.Options{
+		RepoRoot:    repo,
+		Policy:      pol,
+		BaseBranch:  *baseBranch,
+		PlanPath:    *planPath,
+		Wave:        *wave,
+		StepID:      *stepID,
+		Targets:     targets,
+		DryRun:      *dryRun,
+		MaxRetries:  *maxRetries,
+		OpenPRs:     *openPRs,
+		InstallGate: *installGate,
+		Agent:       *agent,
+		AgentCmd:    *agentCmd,
+		Model:       *modelName,
+		PromptFile:  *promptFile,
+	})
+	if err != nil {
+		return 1, err
+	}
+
+	if *jsonOut {
+		writeJSON(rep)
+	} else {
+		fmt.Print(migrate.RenderMarkdown(rep))
+	}
+
+	if rep.HasFailures() {
+		return 1, nil
+	}
+	return 0, nil
 }
 
 func runInit(args []string) (int, error) {

@@ -552,3 +552,218 @@ func TestCLIPlanExitCodes(t *testing.T) {
 		assertExitCode(t, runLatis(t, workDir, "plan", "--unknown-flag"), 2)
 	})
 }
+
+func TestCLIMigrateExitCodes(t *testing.T) {
+	workDir := t.TempDir()
+
+	initRepo := func(t *testing.T, name string) string {
+		t.Helper()
+		repo := filepath.Join(workDir, name)
+		writeTestFile(t, repo, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n")
+		writeTestFile(t, repo, "ssh/sshd_config", "KexAlgorithms curve25519-sha256\n")
+		mustGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...)
+			cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v failed: %v\n%s", args, err, out)
+			}
+		}
+		mustGit("init", "-b", "main")
+		mustGit("config", "user.name", "Latis Test")
+		mustGit("config", "user.email", "test@latis.invalid")
+		mustGit("config", "commit.gpgsign", "false")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "base")
+		return repo
+	}
+
+	t.Run("dry_run_and_filters_exit_0", func(t *testing.T) {
+		repo := initRepo(t, "dry-run-repo")
+		res := runLatis(t, workDir, "migrate", repo, "--dry-run", "--wave", "2", "--targets", "nginx/")
+		assertExitCode(t, res, 0)
+
+		var rep struct {
+			DryRun bool   `json:"dry_run"`
+			Runner string `json:"runner"`
+			Steps  []struct {
+				ID            string `json:"id"`
+				Status        string `json:"status"`
+				PromptPreview string `json:"prompt_preview"`
+			} `json:"steps"`
+		}
+		if err := json.Unmarshal([]byte(res.stdout), &rep); err != nil {
+			t.Fatalf("parse migrate dry-run JSON: %v\n%s", err, res.stdout)
+		}
+		if !rep.DryRun || rep.Runner != "dry-run" || len(rep.Steps) != 1 || rep.Steps[0].ID != "w2-tls-proxy" {
+			t.Fatalf("unexpected dry-run report: %+v", rep)
+		}
+		if rep.Steps[0].PromptPreview == "" {
+			t.Fatal("expected non-empty factual-tier prompt preview in dry-run output")
+		}
+	})
+
+	t.Run("custom_agent_cmd_verified_exit_0", func(t *testing.T) {
+		repo := initRepo(t, "agent-cmd-repo")
+		agentScript := writeTestFile(t, workDir, "fix-nginx.sh",
+			"#!/bin/sh\ncat <<'EOF' > nginx/legacy.conf\nserver {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\nEOF\n")
+		if err := os.Chmod(agentScript, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		res := runLatis(t, workDir, "migrate", repo, "--step", "w2-tls-proxy", "--agent-cmd", agentScript)
+		assertExitCode(t, res, 0)
+
+		var rep struct {
+			Summary struct {
+				Verified int `json:"verified"`
+			} `json:"summary"`
+		}
+		if err := json.Unmarshal([]byte(res.stdout), &rep); err != nil {
+			t.Fatalf("parse migrate JSON: %v\n%s", err, res.stdout)
+		}
+		if rep.Summary.Verified != 1 {
+			t.Fatalf("expected 1 verified step, got %+v", rep.Summary)
+		}
+	})
+
+	t.Run("plateau_abort_exit_1", func(t *testing.T) {
+		repo := initRepo(t, "plateau-repo")
+		res := runLatis(t, workDir, "migrate", repo, "--step", "w2-tls-proxy", "--max-retries", "3", "--agent-cmd", "true")
+		assertExitCode(t, res, 1)
+
+		var rep struct {
+			Steps []struct {
+				Status    string `json:"status"`
+				Verified  bool   `json:"verified"`
+				Plateaued bool   `json:"plateaued"`
+				Attempts  []any  `json:"attempts"`
+			} `json:"steps"`
+		}
+		if err := json.Unmarshal([]byte(res.stdout), &rep); err != nil {
+			t.Fatalf("parse plateau JSON: %v\n%s", err, res.stdout)
+		}
+		if len(rep.Steps) != 1 || rep.Steps[0].Status != "plateau" || rep.Steps[0].Verified || !rep.Steps[0].Plateaued {
+			t.Fatalf("expected plateau step never marked verified, got %+v", rep.Steps)
+		}
+		if len(rep.Steps[0].Attempts) != 2 {
+			t.Fatalf("expected early plateau abort at 2 attempts before max-retries=3, got %d", len(rep.Steps[0].Attempts))
+		}
+	})
+
+	t.Run("invalid_wave_exit_2", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "migrate", workDir, "--wave", "9"), 2)
+	})
+
+	t.Run("invalid_policy_exit_2", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "migrate", workDir, "--policy", "unknown"), 2)
+	})
+
+	t.Run("missing_plan_exit_1", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "migrate", workDir, "--dry-run", "--plan", filepath.Join(workDir, "missing.json")), 1)
+	})
+
+	t.Run("unknown_flag_exit_2", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "migrate", "--unknown-flag"), 2)
+	})
+}
+
+func TestCLIDiffGateFailsVer5P12bYAMLShapes(t *testing.T) {
+	workDir := t.TempDir()
+	repo := filepath.Join(workDir, "p12b-repo")
+	if err := os.MkdirAll(repo, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	mustGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+
+	mustGit("init", "-b", "main")
+	mustGit("config", "user.name", "Latis Test")
+	mustGit("config", "user.email", "test@latis.invalid")
+	mustGit("config", "commit.gpgsign", "false")
+	writeTestFile(t, repo, "README.md", "base\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "base")
+
+	mustGit("checkout", "-b", "feature")
+	writeTestFile(t, repo, "infra/kms.yaml", "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  SigningKey:\n    Type: AWS::KMS::Key\n    Properties:\n      Description: Partner's JWT signing key\n      KeySpec: RSA_2048\n")
+	writeTestFile(t, repo, "infra/kms-flow.yaml", "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  SigningKey:\n    Type: AWS::KMS::Key\n    Properties: {KeySpec: RSA_2048, KeyUsage: SIGN_VERIFY}\n")
+	writeTestFile(t, repo, "k8s/ingress.yaml", "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: partner\n  annotations:\n    owner: Partner's edge team\n    nginx.ingress.kubernetes.io/ssl-protocols: \"TLSv1.2\"\n    nginx.ingress.kubernetes.io/ssl-ecdh-curve: \"prime256v1\"\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "add weak yaml")
+
+	diffRes := runLatis(t, workDir, "diff", repo, "--range", "main..feature")
+	assertExitCode(t, diffRes, 1)
+	var diffOut struct {
+		GateStatus  string `json:"gate_status"`
+		Regressions []any  `json:"regressions"`
+	}
+	if err := json.Unmarshal([]byte(diffRes.stdout), &diffOut); err != nil {
+		t.Fatalf("parse diff JSON: %v\n%s", err, diffRes.stdout)
+	}
+	if diffOut.GateStatus != "FAIL" || len(diffOut.Regressions) != 4 {
+		t.Fatalf("expected gate_status=FAIL with 4 regressions, got %+v", diffOut)
+	}
+
+	scanRes := runLatis(t, workDir, "scan", repo)
+	assertExitCode(t, scanRes, 0)
+	var scanOut struct {
+		Findings []any `json:"findings"`
+	}
+	if err := json.Unmarshal([]byte(scanRes.stdout), &scanOut); err != nil {
+		t.Fatalf("parse scan JSON: %v\n%s", err, scanRes.stdout)
+	}
+	if len(scanOut.Findings) != 4 {
+		t.Fatalf("expected 4 scan findings on feature, got %d", len(scanOut.Findings))
+	}
+}
+
+func TestCLIDiffGateFailsVer6P14bSSHCRSeparator(t *testing.T) {
+	workDir := t.TempDir()
+	repo := filepath.Join(workDir, "p14b-repo")
+	if err := os.MkdirAll(repo, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	mustGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+
+	mustGit("init", "-b", "main")
+	mustGit("config", "user.name", "Latis Test")
+	mustGit("config", "user.email", "test@latis.invalid")
+	mustGit("config", "commit.gpgsign", "false")
+	writeTestFile(t, repo, "README.md", "base\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "base")
+
+	mustGit("checkout", "-b", "feature")
+	writeTestFile(t, repo, "ssh/sshd_config", "KexAlgorithms mlkem768x25519-sha256\nHostKeyAlgorithms\rssh-rsa\nPubkeyAcceptedAlgorithms\rssh-rsa\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "add cr separated ssh-rsa")
+
+	diffRes := runLatis(t, workDir, "diff", repo, "--range", "main..feature")
+	assertExitCode(t, diffRes, 1)
+	var diffOut struct {
+		GateStatus  string `json:"gate_status"`
+		Regressions []any  `json:"regressions"`
+	}
+	if err := json.Unmarshal([]byte(diffRes.stdout), &diffOut); err != nil {
+		t.Fatalf("parse diff JSON: %v\n%s", err, diffRes.stdout)
+	}
+	if diffOut.GateStatus != "FAIL" || len(diffOut.Regressions) != 2 {
+		t.Fatalf("expected gate_status=FAIL with 2 regressions, got %+v", diffOut)
+	}
+}

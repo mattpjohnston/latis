@@ -153,6 +153,213 @@ func (p Policy) EvaluatePQCSig(name string, nistLevel int) Decision {
 	return Decision{Posture: model.PosturePQCReady}
 }
 
+// IsCompliantPosture reports whether posture satisfies this policy profile.
+func (p Policy) IsCompliantPosture(posture model.Posture) bool {
+	switch posture {
+	case model.PosturePQCReady, model.PostureQuantumSafe:
+		return true
+	case model.PostureStopgap:
+		return p.AllowClassicalStopgap
+	default:
+		return false
+	}
+}
+
+// EvaluateJWTAlg classifies a JWS/JWT asymmetric signing algorithm under this policy.
+func (p Policy) EvaluateJWTAlg(alg string) Decision {
+	switch alg {
+	case "RS256", "ES256", "PS256", "EdDSA":
+		return Decision{
+			Posture: model.PostureQuantumVulnerable,
+			Reason:  fmt.Sprintf("classical JWT signing algorithm '%s' is quantum-vulnerable", alg),
+		}
+	case "ES384":
+		return p.EvaluateECDSACurve("P-384")
+	case "ES512":
+		return p.EvaluateECDSACurve("P-521")
+	case "RS384", "RS512", "PS384", "PS512":
+		return p.EvaluateRSA(3072)
+	case "ML-DSA-44":
+		return p.EvaluatePQCSig(alg, 2)
+	case "ML-DSA-65":
+		return p.EvaluatePQCSig(alg, 3)
+	case "ML-DSA-87":
+		return p.EvaluatePQCSig(alg, 5)
+	default:
+		if strings.HasPrefix(alg, "ML-DSA") {
+			return p.EvaluatePQCSig(alg, 3)
+		}
+		return Decision{}
+	}
+}
+
+// EvaluateAWSKMSSpec classifies an AWS KMS KeySpec / customer_master_key_spec under this policy.
+// Unrecognized or dynamic expressions return an empty Decision (Posture == "").
+func (p Policy) EvaluateAWSKMSSpec(spec string) Decision {
+	upper := strings.ToUpper(strings.TrimSpace(spec))
+	switch upper {
+	case "ML_DSA_44":
+		return p.EvaluatePQCSig("ML-DSA-44", 2)
+	case "ML_DSA_65":
+		return p.EvaluatePQCSig("ML-DSA-65", 3)
+	case "ML_DSA_87":
+		return p.EvaluatePQCSig("ML-DSA-87", 5)
+	case "ECC_NIST_P384":
+		return p.EvaluateECDSACurve("P-384")
+	case "ECC_NIST_P521":
+		return p.EvaluateECDSACurve("P-521")
+	case "ECC_NIST_P256", "ECC_SECG_P256K1":
+		return p.EvaluateECDSACurve("P-256")
+	case "RSA_2048":
+		return p.EvaluateRSA(2048)
+	case "RSA_3072":
+		return p.EvaluateRSA(3072)
+	case "RSA_4096":
+		return p.EvaluateRSA(4096)
+	case "SYMMETRIC_DEFAULT":
+		return Decision{Posture: model.PostureQuantumSafe}
+	default:
+		if strings.HasPrefix(upper, "HMAC_") {
+			return Decision{Posture: model.PostureQuantumSafe}
+		}
+		return Decision{}
+	}
+}
+
+// EvaluateSSHHostKey classifies an OpenSSH HostKeyAlgorithms directive value under this policy.
+func (p Policy) EvaluateSSHHostKey(algList string) Decision {
+	trimmedList := strings.TrimSpace(algList)
+	if strings.HasPrefix(trimmedList, "+") || strings.HasPrefix(trimmedList, "^") || strings.HasPrefix(trimmedList, "-") {
+		return Decision{
+			Posture: model.PostureQuantumVulnerable,
+			Reason:  fmt.Sprintf("default-list modifier (%s) retains OpenSSH classical host key defaults: %s", trimmedList[:1], algList),
+		}
+	}
+	var hasWeak, hasMLDSA, hasNISTP384Plus, hasRSASHA2512, hasEd25519 bool
+	mldsaLevel := 0
+	for _, raw := range strings.Split(algList, ",") {
+		tok := strings.ToLower(strings.TrimSpace(raw))
+		if tok == "" {
+			continue
+		}
+		switch {
+		case strings.Contains(tok, "mldsa"):
+			hasMLDSA = true
+			if lvl := sshMLDSALevel(tok); lvl > mldsaLevel {
+				mldsaLevel = lvl
+			}
+		case strings.Contains(tok, "ssh-rsa") || strings.Contains(tok, "rsa-sha2-256") || strings.Contains(tok, "nistp256") || strings.Contains(tok, "ssh-dss"):
+			hasWeak = true
+		case strings.Contains(tok, "nistp384") || strings.Contains(tok, "nistp521"):
+			hasNISTP384Plus = true
+		case strings.Contains(tok, "rsa-sha2-512"):
+			hasRSASHA2512 = true
+		case strings.Contains(tok, "ssh-ed25519"):
+			hasEd25519 = true
+		}
+	}
+
+	if hasWeak {
+		return Decision{
+			Posture: model.PostureQuantumVulnerable,
+			Reason:  fmt.Sprintf("quantum-vulnerable host key algorithms: %s", algList),
+		}
+	}
+	if !p.AllowClassicalStopgap && (hasNISTP384Plus || hasRSASHA2512 || hasEd25519) {
+		return Decision{
+			Posture: model.PostureQuantumVulnerable,
+			Reason:  fmt.Sprintf("classical host key algorithms disallowed under %s: %s", p.Profile, algList),
+		}
+	}
+	if hasMLDSA {
+		return p.EvaluatePQCSig("SSH-ML-DSA", mldsaLevel)
+	}
+	if hasNISTP384Plus {
+		return p.EvaluateECDSACurve("P-384")
+	}
+	if hasRSASHA2512 {
+		return p.EvaluateRSA(3072)
+	}
+	if hasEd25519 {
+		if !p.AllowBareEd25519HostKey {
+			return Decision{
+				Posture: model.PostureQuantumVulnerable,
+				Reason:  fmt.Sprintf("bare ssh-ed25519 host key disallowed under %s", p.Profile),
+			}
+		}
+		return Decision{Posture: model.PostureStopgap}
+	}
+	return Decision{Posture: model.PostureQuantumVulnerable}
+}
+
+// EvaluateSSHPubkey classifies an OpenSSH PubkeyAcceptedAlgorithms directive value under this policy.
+func (p Policy) EvaluateSSHPubkey(algList string) Decision {
+	trimmedList := strings.TrimSpace(algList)
+	if strings.HasPrefix(trimmedList, "+") || strings.HasPrefix(trimmedList, "^") || strings.HasPrefix(trimmedList, "-") {
+		return Decision{
+			Posture: model.PostureQuantumVulnerable,
+			Reason:  fmt.Sprintf("default-list modifier (%s) retains OpenSSH classical user key defaults: %s", trimmedList[:1], algList),
+		}
+	}
+	var hasWeak, hasMLDSA, hasNISTP384Plus, hasOtherClassical bool
+	mldsaLevel := 0
+	for _, raw := range strings.Split(algList, ",") {
+		tok := strings.ToLower(strings.TrimSpace(raw))
+		if tok == "" {
+			continue
+		}
+		switch {
+		case strings.Contains(tok, "mldsa"):
+			hasMLDSA = true
+			if lvl := sshMLDSALevel(tok); lvl > mldsaLevel {
+				mldsaLevel = lvl
+			}
+		case strings.Contains(tok, "ssh-rsa") || strings.Contains(tok, "rsa-sha2-256") || strings.Contains(tok, "nistp256") || strings.Contains(tok, "ssh-dss"):
+			hasWeak = true
+		case strings.Contains(tok, "nistp384") || strings.Contains(tok, "nistp521"):
+			hasNISTP384Plus = true
+		default:
+			hasOtherClassical = true
+		}
+	}
+
+	if hasWeak {
+		return Decision{
+			Posture: model.PostureQuantumVulnerable,
+			Reason:  fmt.Sprintf("classical user key algorithms: %s", algList),
+		}
+	}
+	if !p.AllowClassicalStopgap && (hasNISTP384Plus || hasOtherClassical) {
+		return Decision{
+			Posture: model.PostureQuantumVulnerable,
+			Reason:  fmt.Sprintf("classical user key algorithms disallowed under %s: %s", p.Profile, algList),
+		}
+	}
+	if hasMLDSA {
+		return p.EvaluatePQCSig("SSH-ML-DSA", mldsaLevel)
+	}
+	if hasNISTP384Plus {
+		return p.EvaluateECDSACurve("P-384")
+	}
+	return Decision{
+		Posture: model.PostureQuantumVulnerable,
+		Reason:  fmt.Sprintf("classical user key algorithms: %s", algList),
+	}
+}
+
+func sshMLDSALevel(tok string) int {
+	switch {
+	case strings.Contains(tok, "mldsa87"):
+		return 5
+	case strings.Contains(tok, "mldsa65"):
+		return 3
+	case strings.Contains(tok, "mldsa44"):
+		return 2
+	default:
+		return 3
+	}
+}
+
 // FeedbackEntry records human triage or a time-bounded waiver in .latis/feedback.json.
 type FeedbackEntry struct {
 	Fingerprint model.Fingerprint    `json:"fingerprint"`

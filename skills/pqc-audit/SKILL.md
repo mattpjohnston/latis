@@ -1,44 +1,45 @@
 ---
 name: pqc-audit
-description: "Audit a repository for post-quantum cryptography readiness using Latis CBOM and SARIF output plus semantic indirection tracing, then produce a dependency-ordered migration plan."
+description: "Audit a repository and live endpoints for post-quantum cryptography readiness starting from deterministic Latis factual-tier output, control-case comparisons, and a dependency-ordered migration plan."
 ---
 
 # Post-quantum readiness audit
 
-Follow these four steps in order. Do not rely on text search alone, and do not hand-roll cryptography.
+Source code is an unreliable narrator. Run deterministic Latis checks before reading source files, compare failing targets against passing control cases, and stop if evidence plateaus.
 
-## Step 1. Run the deterministic baseline
+## Step 1. Run the deterministic factual tier first
 
-Run Latis first and read its findings, cross-file compatibility errors (`LATIS-COMPAT-001`), CBOM assets, and wave plan before opening source files.
+Collect hard observed facts before opening repository files:
 
 ```bash
 latis scan . --cbom latis-cbom.json --sarif latis-scan.sarif
 latis plan . --base main --json=false
 ```
 
-## Step 2. Trace indirect cryptography
+When live endpoints or SSH configs are in scope, run deterministic wire and effective-config checks first:
 
-Inspect code paths that static rules miss:
+```bash
+latis verify --loopback
+latis verify --sshd-config <path>
+latis probe <targets...> --cbom live-cbom.json --sarif live.sarif
+```
 
-1. Numeric TLS version or group constants (`0x0303` for TLS 1.2, IANA group `23` for P-256, `29` for X25519, `4588` for `X25519MLKEM768`).
-2. Environment-driven policies (`os.Getenv`), dynamically constructed OIDs, and computed key lengths (`1 << 11`).
-3. Cross-file wrappers calling legacy signers or custom TLS factories.
-4. External ecosystem limits such as public WebPKI leaf certificates before Merkle Tree Certificates ship, external OIDC providers, FIDO2 P-256 authenticators, and unreleased library ML-DSA support. Record these as NSA Action 6 external mitigations with RSA-3072 or P-384 stopgaps and dated waivers in `.latis/feedback.json` instead of breaking production.
+Read the active findings, cross-file runtime compatibility constraints, CBOM assets, and emitted wave plan before inspecting code.
 
-## Step 3. Check runtime version floors
+## Step 2. Compare failing targets against control cases
 
-Confirm paired runtimes meet minimum versions before proposing post-quantum config edits:
+Use PQC-ready assets already inventoried in the repository or live probes as passing control cases alongside failing targets. Trace only the indirect cryptography that static scanning cannot resolve directly:
 
-- OpenSSL 3.5 or newer
-- Go 1.24 or newer (1.26 for P-384 hybrid)
-- OpenSSH 9.9 or newer (10.6 for composite ML-DSA host keys)
-- Node 24.7 or newer with `jose` 6.1.0 or newer
-- `rustls` 0.23.27 or newer with `aws-lc-rs`, not `ring`
-- JDK 24 or newer, or BouncyCastle 1.79 or newer
-- AWS ALB `ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09`
+1. Numeric TLS version or group constants, environment-driven policy overrides, dynamically constructed OIDs, and computed key lengths.
+2. Cross-file wrappers calling legacy signers or custom TLS factories.
+3. External ecosystem limits such as public WebPKI leaf certificates before Merkle Tree Certificates ship, external OIDC providers, FIDO2 authenticators, and upstream libraries without ML-DSA support. Record verified external mitigations as dated waivers in `.latis/feedback.json` rather than masking broken internal code.
 
-## Step 4. Finalize the wave-ordered plan and pause
+Discard any hypothesis that contradicts observed scanner, AST, ASN.1, `sshd -T`, or live wire output.
 
-Start from the `latis plan` output (Wave 1 runtime and container floors, Wave 2 TLS, SSH, and IaC key exchange, Wave 3 certificates and asymmetric application code), add any semantic findings from Step 2, and record external mitigations as dated waivers in `.latis/feedback.json`.
+## Step 3. Verify runtime compatibility before proposing edits
 
-Stop after presenting the plan and ask the user whether to start opening scoped pull requests.
+Check `latis scan` and `latis plan` cross-file runtime constraints before proposing post-quantum configuration edits. Never schedule TLS, proxy, Go, or certificate upgrades ahead of the Wave 1 runtime and container floor step they depend on.
+
+## Step 4. Finalise the wave plan and pause
+
+Start from `latis plan` output (Wave 1 runtime floors, Wave 2 key exchange and IaC, Wave 3 certificates and asymmetric application code), attach only evidence-backed semantic findings from Step 2, and stop for human confirmation before running `latis migrate` or opening pull requests. If an audit check repeats an unresolved failure without new evidence, stop and escalate the factual trace.

@@ -1,31 +1,39 @@
 ---
 name: pqc-review
-description: "Review a pull request diff for post-quantum cryptography downgrades, new classical cryptography, and cross-file runtime mismatches using Latis."
+description: "Review a pull request diff for post-quantum cryptography downgrades, new classical cryptography, masking exemptions, and cross-file runtime mismatches using deterministic Latis output first."
 ---
 
 # Post-quantum pull request review
 
-Run this review as a semantic second pass on top of the deterministic CI gate.
+Source code is an unreliable narrator. Run the deterministic Latis posture-delta gate before inspecting diff hunks, compare changed files against passing control cases, and reject unverified claims or masking exemptions.
 
-## Step 1. Run deterministic posture-delta diffing
+## Step 1. Run deterministic factual-tier checks first
 
 ```bash
 latis diff . --range origin/main..HEAD --fail-on-compat
 ```
 
-Inspect every `LATIS-GATE-001` (TLS downgrade), `LATIS-GATE-002` (SSH downgrade), `LATIS-GATE-003` (new classical crypto), and `LATIS-COMPAT-001` (cross-file runtime mismatch).
+When the pull request modifies TLS code or OpenSSH configuration, run deterministic runtime verification as well:
 
-## Step 2. Check indirect bypasses
+```bash
+latis verify --loopback
+latis verify --sshd-config <changed-sshd-config>
+```
 
-Inspect changed and directly called files for:
+Inspect every reported downgrade, new classical crypto finding, and cross-file runtime compatibility mismatch before reading prose or commit descriptions. Discard any PR claim that contradicts deterministic gate output.
 
-1. Replaced curve or KEX allowlists that drop hybrid groups instead of appending classical fallbacks after hybrid groups.
-2. Numeric TLS versions or group IDs (`0x0303`, `23`, `29`), computed OIDs, or unvalidated environment overrides that reintroduce classical crypto.
-3. Cross-file mismatches where proxy or application configs enable `X25519MLKEM768` while paired Dockerfiles pin OpenSSL below 3.5 or `go.mod` pins Go below 1.24.
-4. Breaking changes to exported signatures or clearing Go `CurvePreferences` to `nil` when strict hybrid-only policy applies.
+## Step 2. Compare changed paths against control cases and check bypasses
 
-## Step 3. Report concisely
+Compare modified configurations against passing PQC-ready control cases in the repository and inspect changed or directly called files for:
 
-- Report only concrete findings with exact file path, line number, and a minimal fix.
-- Do not flag symmetric algorithms (`AES-256-GCM`, `SHA-384`, `HMAC-SHA256`), annotated `# pqc-exempt:` stopgaps, or test-only vectors unless they enter production paths.
-- For legitimate compatibility stopgaps, recommend recording a dated waiver with `latis feedback set`.
+1. Curve or KEX allowlists that drop hybrid post-quantum groups instead of preserving hybrid preference.
+2. Indirect bypasses such as numeric TLS versions or group IDs, computed OIDs, or unvalidated environment overrides that reintroduce classical cryptography.
+3. Cross-file runtime mismatches where PQC configuration is enabled on top of an un-upgraded runtime or container manifest.
+4. Masking exemptions added to silence a failing gate (unjustified inline exemption comments or unapproved `.latis/feedback.json` edits) instead of fixing the underlying defect.
+5. Breaking changes to exported API signatures or removing explicit hybrid group preferences where strict policy applies.
+
+## Step 3. Report concisely and escalate cleanly
+
+- Report only concrete, evidence-backed findings with exact file path, line number, observed gate output, and a minimal fix.
+- Do not flag approved symmetric algorithms, pre-existing dated waivers, or isolated test vectors that never enter production paths.
+- If repeated review cycles hit the same unresolved gate failure without new evidence, stop iterating, preserve the factual trace, and escalate for human decision.

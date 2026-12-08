@@ -127,10 +127,16 @@ type TLSState struct {
 	HasClassicalOnlyKEX bool
 }
 
-// SSHState summarizes parsed OpenSSH key-exchange posture for a single file.
+// SSHState summarizes parsed OpenSSH key-exchange and authentication posture for a single file.
 type SSHState struct {
 	HasMLKEMKEX         bool
 	HasClassicalOnlyKEX bool
+	HasCompliantHostKey bool
+	HasCompliantPubkey  bool
+	HasWeakAuth         bool
+	PubkeyOmitted       bool
+	HasInclude          bool
+	HasControlChar      bool
 }
 
 // FilePosture captures parsed cryptographic posture for one file to support

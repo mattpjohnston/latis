@@ -310,7 +310,7 @@ func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string) 
 				if dir == "." {
 					cmds = append(cmds, "go build ./...")
 				} else {
-					cmds = append(cmds, fmt.Sprintf("cd %s && go build ./...", filepath.ToSlash(dir)))
+					cmds = append(cmds, fmt.Sprintf("cd %s && go build ./...", shellQuoteIfNeeded(filepath.ToSlash(dir))))
 				}
 				break
 			}
@@ -319,7 +319,7 @@ func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string) 
 	case "w2-tls-go":
 		cmds := []string{}
 		if dir := commonGoDir(files); dir != "" && dir != "." {
-			cmds = append(cmds, fmt.Sprintf("cd %s && go build ./... && go test ./...", dir))
+			cmds = append(cmds, fmt.Sprintf("cd %s && go build ./... && go test ./...", shellQuoteIfNeeded(dir)))
 		} else {
 			cmds = append(cmds, "go build ./... && go test ./...")
 		}
@@ -329,10 +329,19 @@ func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string) 
 		cmds := []string{}
 		for _, f := range files {
 			if strings.Contains(strings.ToLower(filepath.Base(f)), "sshd_config") {
-				cmds = append(cmds, fmt.Sprintf("latis verify --sshd-config %s", f))
+				cmds = append(cmds, fmt.Sprintf("latis verify --sshd-config %s", shellQuoteIfNeeded(f)))
 			}
 		}
 		cmds = append(cmds, diffCmd)
+		return cmds
+	case "w3-ssh-auth":
+		cmds := []string{}
+		for _, f := range files {
+			if strings.Contains(strings.ToLower(filepath.Base(f)), "sshd_config") {
+				cmds = append(cmds, fmt.Sprintf("latis verify --sshd-config %s", shellQuoteIfNeeded(f)))
+			}
+		}
+		cmds = append(cmds, diffCmd, "latis scan . --fail-on-error")
 		return cmds
 	default:
 		return []string{diffCmd, "latis scan . --fail-on-error"}
@@ -384,4 +393,21 @@ func formatCodeList(items []string) []string {
 		out[i] = "`" + s + "`"
 	}
 	return out
+}
+
+func shellQuoteIfNeeded(s string) string {
+	safe := s != ""
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '/' || c == '.' || c == '_' || c == '-' || c == ':' {
+			continue
+		}
+		safe = false
+		break
+	}
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

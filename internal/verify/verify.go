@@ -40,10 +40,12 @@ type TLSProbeResult struct {
 
 // SSHConfigResult captures offline rootless sshd -T effective config verification.
 type SSHConfigResult struct {
-	File         string   `json:"file"`
-	EffectiveKEX []string `json:"effective_kex"`
-	PQCKEXActive bool     `json:"pqc_kex_active"`
-	Error        string   `json:"error,omitempty"`
+	File             string   `json:"file"`
+	EffectiveKEX     []string `json:"effective_kex"`
+	EffectiveHostKey []string `json:"effective_host_key,omitempty"`
+	EffectivePubkey  []string `json:"effective_pubkey,omitempty"`
+	PQCKEXActive     bool     `json:"pqc_kex_active"`
+	Error            string   `json:"error,omitempty"`
 }
 
 // Report summarizes live wire and offline config verification checks.
@@ -180,29 +182,39 @@ func SSHConfig(ctx context.Context, cfgFile string) SSHConfigResult {
 		return SSHConfigResult{File: cfgFile, Error: keyErr.Error()}
 	}
 
-	cmd := exec.CommandContext(ctx, sshdBin, "-T", "-f", cfgFile, "-h", keyPath)
+	sshdCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(sshdCtx, sshdBin, "-T", "-f", cfgFile, "-h", keyPath, "-C", "user=latis,host=localhost,addr=127.0.0.1")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return SSHConfigResult{File: cfgFile, Error: fmt.Sprintf("sshd -T failed: %v (%s)", err, strings.TrimSpace(string(out)))}
 	}
+	res := SSHConfigResult{File: cfgFile}
+	foundKEX := false
 	for _, line := range strings.Split(string(out), "\n") {
-		if strings.HasPrefix(strings.ToLower(line), "kexalgorithms ") {
+		lower := strings.ToLower(strings.TrimSpace(line))
+		switch {
+		case strings.HasPrefix(lower, "kexalgorithms "):
 			val := strings.TrimSpace(line[len("kexalgorithms "):])
-			kexList := strings.Split(val, ",")
-			active := false
-			for _, k := range kexList {
+			res.EffectiveKEX = strings.Split(val, ",")
+			foundKEX = true
+			for _, k := range res.EffectiveKEX {
 				if strings.Contains(strings.ToLower(k), "mlkem") {
-					active = true
+					res.PQCKEXActive = true
 				}
 			}
-			return SSHConfigResult{
-				File:         cfgFile,
-				EffectiveKEX: kexList,
-				PQCKEXActive: active,
-			}
+		case strings.HasPrefix(lower, "hostkeyalgorithms "):
+			val := strings.TrimSpace(line[len("hostkeyalgorithms "):])
+			res.EffectiveHostKey = strings.Split(val, ",")
+		case strings.HasPrefix(lower, "pubkeyacceptedalgorithms "):
+			val := strings.TrimSpace(line[len("pubkeyacceptedalgorithms "):])
+			res.EffectivePubkey = strings.Split(val, ",")
 		}
 	}
-	return SSHConfigResult{File: cfgFile, Error: "kexalgorithms not found in sshd -T output"}
+	if !foundKEX {
+		return SSHConfigResult{File: cfgFile, Error: "kexalgorithms not found in sshd -T output"}
+	}
+	return res
 }
 
 func isPQCCurveID(id tls.CurveID) bool {
