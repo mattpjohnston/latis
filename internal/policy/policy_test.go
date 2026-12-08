@@ -36,8 +36,8 @@ func TestPolicyDecisionsByProfile(t *testing.T) {
 	if d := strict.EvaluatePQCSig("ML-DSA-65", 3); d.Posture != model.PostureStopgap || d.Reason == "" {
 		t.Fatalf("cnsa-2.0 ML-DSA-65 should warn below level 5, got %+v", d)
 	}
-	if d := hybrid.EvaluatePQCKEM("ML-KEM-512", 1); d.Posture != model.PostureStopgap || d.Reason == "" {
-		t.Fatalf("hybrid ML-KEM-512 should warn below level 3, got %+v", d)
+	if d := hybrid.EvaluatePQCKEM("ML-KEM-512", 1); d.Posture != model.PostureQuantumVulnerable || d.Reason == "" || hybrid.IsCompliantPosture(d.Posture) {
+		t.Fatalf("hybrid ML-KEM-512 should be non-compliant quantum-vulnerable below level 3, got %+v", d)
 	}
 	if d := hybrid.EvaluatePQCKEM("ML-KEM-768", 3); d.Posture != model.PosturePQCReady || d.Reason != "" {
 		t.Fatalf("hybrid ML-KEM-768 should be ready, got %+v", d)

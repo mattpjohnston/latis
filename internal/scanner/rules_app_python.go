@@ -430,6 +430,10 @@ func (b *pyBindings) recordImportModule(full, local string, scope *gotreesitter.
 		}
 		matched = true
 	}
+	if (full == "cryptography" || strings.HasPrefix(full, "cryptography.")) &&
+		local != "mldsa" && local != "oqs" && local != "ssl" {
+		matched = true
+	}
 	if !matched && local != "" {
 		// Any non-crypto import binding the same local name (for example `import types as mldsa`)
 		// shadows or rebinds the crypto import.
@@ -466,6 +470,10 @@ func (b *pyBindings) recordFromImport(modPath, sym, alias string, scope *gotrees
 		if !dead {
 			b.addScopedImport(b.sslSymbols, alias, scope, sym)
 		}
+		matched = true
+	}
+	if !matched && (modPath == "cryptography" || strings.HasPrefix(modPath, "cryptography.")) &&
+		alias != "mldsa" && alias != "oqs" && alias != "ssl" && alias != "Signature" && !pyKnownSSLSymbols[alias] {
 		matched = true
 	}
 	if !matched && alias != "" {
@@ -862,7 +870,8 @@ func scanPythonAST(relPath string, root *gotreesitter.Node, lang *gotreesitter.L
 							if val, ok := pyEvalStaticString(arg, lang, src, bindings, n); ok {
 								if curveTok, oidStr, matched := resolvePythonCurveValue(val, true); matched {
 									markPyHandledSpan(handledOIDSpans, arg, lang)
-									emitPythonCurve(relPath, lineNo, curveTok, oidStr, pol, exempts, isTest, nodePos, seenCurveOnLine, fp, assets)
+									posAllowed := nodePos && !bindings.isShadowedAt(n, parts[0], lang, src)
+									emitPythonCurve(relPath, lineNo, curveTok, oidStr, pol, exempts, isTest, posAllowed, seenCurveOnLine, fp, assets)
 								}
 							}
 						}
@@ -893,7 +902,7 @@ func scanPythonAST(relPath string, root *gotreesitter.Node, lang *gotreesitter.L
 					return true
 				}
 			} else if pyIsStandaloneDocstring(n, lang) {
-				return false
+				return true
 			}
 			if s, ok := pyEvalStaticString(n, lang, src, bindings, n); ok {
 				if curveTok, oidStr, matched := resolvePythonCurveValue(s, false); matched {
@@ -926,7 +935,7 @@ func pyUnwrapChainedAssignRight(n *gotreesitter.Node, lang *gotreesitter.Languag
 
 func pyIsStandaloneDocstring(n *gotreesitter.Node, lang *gotreesitter.Language) bool {
 	cur := n.Parent()
-	for cur != nil && cur.Type(lang) == "parenthesized_expression" {
+	for cur != nil && (cur.Type(lang) == "parenthesized_expression" || cur.Type(lang) == "concatenated_string") {
 		cur = cur.Parent()
 	}
 	if cur == nil {

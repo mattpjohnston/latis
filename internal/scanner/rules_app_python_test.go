@@ -669,5 +669,24 @@ func TestPythonBitshiftAndConstantFoldedRSA(t *testing.T) {
 		if msg := scanner.VerifyFileRemediation("app/crypto.py", pyBase, localShadowMLDSA, []model.RuleID{policy.RuleAsymWeak}, hybrid); msg == "" {
 			t.Fatal("expected local assignment shadowing mldsa inside function to fail closed")
 		}
+
+		shadowedObjID := []byte("def ObjectIdentifier(x):\n    return None\nObjectIdentifier(\"1.3.132.0.34\")\n")
+		if msg := scanner.VerifyFileRemediation("app/oid.py", pyBase, shadowedObjID, []model.RuleID{policy.RuleAsymWeak}, hybrid); msg == "" {
+			t.Fatal("expected shadowed ObjectIdentifier(P-384 OID) to fail closed")
+		}
+
+		standaloneFStr := []byte("from cryptography.hazmat.primitives.asymmetric import rsa\nf\"{rsa.generate_private_key(public_exponent=65537, key_size=2048)}\"\n")
+		var fAssets []model.Asset
+		fFP, _ := scanner.ScanFileBytes("app/fstr.py", standaloneFStr, hybrid, &fAssets)
+		if len(fFP.Findings) != 1 || fFP.Findings[0].RuleID != policy.RuleAsymWeak {
+			t.Fatalf("expected standalone f-string interpolation RSA-2048 to be flagged, got %+v", fFP.Findings)
+		}
+
+		concatDoc := []byte("\"\"\"1.2.840.10045.3.1.7\"\"\" \" ignored\"\nx = 1\n")
+		var dAssets []model.Asset
+		dFP, _ := scanner.ScanFileBytes("app/doc.py", concatDoc, hybrid, &dAssets)
+		if len(dFP.Findings) != 0 {
+			t.Fatalf("expected concatenated standalone docstring OID to be ignored, got %+v", dFP.Findings)
+		}
 	})
 }

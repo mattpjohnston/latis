@@ -550,6 +550,27 @@ public class Sign {
 }`,
 				pol: hybrid,
 			},
+			{
+				name: "var_kpg_rsa3072_hybrid",
+				src: `import java.security.KeyPairGenerator;
+public class Sign {
+  void init() throws Exception {
+    var kpg = KeyPairGenerator.getInstance("RSA");
+    kpg.initialize(3072);
+  }
+}`,
+				pol: hybrid,
+			},
+			{
+				name: "chained_kpg_rsa3072_hybrid",
+				src: `import java.security.KeyPairGenerator;
+public class Sign {
+  void init() throws Exception {
+    KeyPairGenerator.getInstance("RSA").initialize(3072);
+  }
+}`,
+				pol: hybrid,
+			},
 		}
 		for _, tc := range asymFixes {
 			if msg := scanner.VerifyFileRemediation("app/Sign.java", javaAsymBase, []byte(tc.src), []model.RuleID{policy.RuleAsymWeak}, tc.pol); msg != "" {
@@ -838,6 +859,73 @@ public class Sign {
   }
 `,
 				pol: cnsa,
+			},
+			{
+				name: "mlkem512_rejected_under_hybrid",
+				head: `import javax.crypto.KEM;
+public class Sign {
+  KEM f() throws Exception {
+    return KEM.getInstance("ML-KEM-512");
+  }
+}`,
+				pol: hybrid,
+			},
+			{
+				name: "kpg_mlkem512_rejected_under_hybrid",
+				head: `import java.security.KeyPairGenerator;
+public class Sign {
+  KeyPairGenerator f() throws Exception {
+    return KeyPairGenerator.getInstance("ML-KEM-512");
+  }
+}`,
+				pol: hybrid,
+			},
+			{
+				name: "bare_initialize_rejected",
+				head: `public class Sign {
+  void initialize(int n) {}
+  void f() { initialize(3072); }
+}`,
+				pol: hybrid,
+			},
+			{
+				name: "this_initialize_rejected",
+				head: `public class Sign {
+  void initialize(int n) {}
+  void f() { this.initialize(3072); }
+}`,
+				pol: hybrid,
+			},
+			{
+				name: "non_kpg_pool_initialize_rejected",
+				head: `public class Sign {
+  static class Pool { void initialize(int n) {} }
+  void f() {
+    Pool p = new Pool();
+    p.initialize(3072);
+  }
+}`,
+				pol: hybrid,
+			},
+			{
+				name: "new_non_kpg_initialize_rejected",
+				head: `public class Sign {
+  static class Pool { void initialize(int n) {} }
+  void f() { new Pool().initialize(3072); }
+}`,
+				pol: hybrid,
+			},
+			{
+				name: "for_loop_header_const_does_not_leak",
+				head: `import java.security.KeyPairGenerator;
+public class Sign {
+  void f() throws Exception {
+    for (int BITS = 3072; false; ) {}
+    KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+    kpg.initialize(BITS);
+  }
+}`,
+				pol: hybrid,
 			},
 		}
 		for _, tc := range cases {

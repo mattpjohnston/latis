@@ -128,8 +128,12 @@ func (p Policy) EvaluateECDSACurve(curveName string) Decision {
 // EvaluatePQCSig classifies a FIPS 204/205 post-quantum signature algorithm.
 func (p Policy) EvaluatePQCSig(name string, nistLevel int) Decision {
 	if nistLevel < p.MinPQCSigLevel {
+		posture := model.PostureStopgap
+		if p.AllowClassicalStopgap {
+			posture = model.PostureQuantumVulnerable
+		}
 		return Decision{
-			Posture: model.PostureStopgap,
+			Posture: posture,
 			Reason:  fmt.Sprintf("%s is NIST level %d (< %s level %d)", name, nistLevel, p.Profile, p.MinPQCSigLevel),
 		}
 	}
@@ -139,8 +143,12 @@ func (p Policy) EvaluatePQCSig(name string, nistLevel int) Decision {
 // EvaluatePQCKEM classifies a FIPS 203 post-quantum key encapsulation mechanism.
 func (p Policy) EvaluatePQCKEM(name string, nistLevel int) Decision {
 	if nistLevel < p.MinPQCKEMLevel {
+		posture := model.PostureStopgap
+		if p.AllowClassicalStopgap {
+			posture = model.PostureQuantumVulnerable
+		}
 		return Decision{
-			Posture: model.PostureStopgap,
+			Posture: posture,
 			Reason:  fmt.Sprintf("%s is NIST level %d (< %s level %d)", name, nistLevel, p.Profile, p.MinPQCKEMLevel),
 		}
 	}

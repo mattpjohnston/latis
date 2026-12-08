@@ -103,6 +103,7 @@ type javaEnv struct {
 	kpgAlgs        map[*gotreesitter.Node]map[string]string
 	kpgAmbiguous   map[*gotreesitter.Node]map[string]bool
 	varTypes       map[*gotreesitter.Node]map[string]string
+	declared       map[*gotreesitter.Node]map[string]bool
 }
 
 func isJavaTrackedCryptoType(name string) bool {
@@ -132,7 +133,8 @@ func javaVarScope(node *gotreesitter.Node, lang *gotreesitter.Language, isField 
 		}
 		switch kind {
 		case "block", "constructor_body", "lambda_expression", "method_declaration",
-			"constructor_declaration", "compact_constructor_declaration", "static_initializer":
+			"constructor_declaration", "compact_constructor_declaration", "static_initializer",
+			"for_statement":
 			return cur
 		}
 	}
@@ -153,7 +155,7 @@ func javaScopeChain(node *gotreesitter.Node, lang *gotreesitter.Language, fieldO
 		switch kind {
 		case "block", "constructor_body", "lambda_expression", "method_declaration",
 			"constructor_declaration", "compact_constructor_declaration", "static_initializer",
-			"class_body", "interface_body", "enum_body", "annotation_type_body", "program":
+			"for_statement", "class_body", "interface_body", "enum_body", "annotation_type_body", "program":
 			scopes = append(scopes, cur)
 		}
 	}
@@ -280,10 +282,11 @@ func collectJavaEnv(root *gotreesitter.Node, lang *gotreesitter.Language, src []
 		kpgAlgs:        map[*gotreesitter.Node]map[string]string{},
 		kpgAmbiguous:   map[*gotreesitter.Node]map[string]bool{},
 		varTypes:       map[*gotreesitter.Node]map[string]string{},
+		declared:       map[*gotreesitter.Node]map[string]bool{},
 	}
 
 	declCount := map[string]int{}
-	declaredInScope := map[*gotreesitter.Node]map[string]bool{}
+	declaredInScope := env.declared
 	var kpgAssigns []javaKPGAssign
 
 	recordVarType := func(scope *gotreesitter.Node, name, typeName string) {
@@ -368,6 +371,9 @@ func collectJavaEnv(root *gotreesitter.Node, lang *gotreesitter.Language, src []
 				startB:   parent.StartByte(),
 			}
 			if algNode, callNode, ok := javaMatchKPGGetInstanceCall(valNode, lang, src); ok {
+				if declType == "" {
+					recordVarType(scope, varName, "KeyPairGenerator")
+				}
 				kpgAssigns = append(kpgAssigns, javaKPGAssign{
 					scope:    scope,
 					varName:  varName,
@@ -572,6 +578,33 @@ func (e *javaEnv) lookupKPGAlg(callNode, objNode *gotreesitter.Node, lang *gotre
 		}
 	}
 	return ""
+}
+
+func (e *javaEnv) kpgReceiverShadowed(callNode, objNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
+	if e == nil {
+		return false
+	}
+	if e.shadowedTypes["KeyPairGenerator"] {
+		return true
+	}
+	if objNode == nil || objNode.Type(lang) == "this" || objNode.Type(lang) == "object_creation_expression" {
+		return true
+	}
+	if _, _, ok := javaMatchKPGGetInstanceCall(objNode, lang, src); ok {
+		return false
+	}
+	if varName, isThisField, ok := javaAssignTargetIdent(objNode, lang, src); ok {
+		for _, sc := range javaScopeChain(callNode, lang, isThisField) {
+			if e.declared[sc][varName] {
+				return e.varTypes[sc][varName] != "KeyPairGenerator"
+			}
+		}
+		if _, foundAlg := e.kpgAlgs[javaVarScope(callNode, lang, isThisField)][varName]; foundAlg {
+			return false
+		}
+		return true
+	}
+	return true
 }
 
 func (e *javaEnv) receiverShadowed(callNode, objNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
@@ -1222,7 +1255,7 @@ func scanJavaMethodInvocation(relPath string, n *gotreesitter.Node, lang *gotree
 		if !ok {
 			return
 		}
-		pos := basePos && !env.shadowedTypes["KeyPairGenerator"]
+		pos := basePos && !env.kpgReceiverShadowed(n, objNode, lang, src)
 		kpgAlg := env.lookupKPGAlg(n, objNode, lang, src)
 		if strings.EqualFold(kpgAlg, "EC") || strings.EqualFold(kpgAlg, "ECDSA") {
 			if curve, mapped := javaECCurveForBits(bits); mapped {
