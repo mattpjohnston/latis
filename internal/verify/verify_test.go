@@ -259,6 +259,38 @@ func TestParseServerHelloExtensionsMTCAndCompression(t *testing.T) {
 	if verify.FormatTLSExtensionID(verify.TLSExtCompressCertificate) != "compress_certificate" {
 		t.Fatalf("expected compress_certificate for 0x001b")
 	}
+
+	// Prepend a TLS 1.3 HelloRetryRequest record (RFC 8446 sentinel random) with only key_share;
+	// ParseServerHelloExtensions must skip HRR and return the real ServerHello's 4 extensions.
+	hrrRandom := []byte{
+		0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11,
+		0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+		0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e,
+		0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+	}
+	var hrrBody []byte
+	hrrBody = append(hrrBody, 0x03, 0x03)
+	hrrBody = append(hrrBody, hrrRandom...)
+	hrrBody = append(hrrBody, 0x00, 0x13, 0x01, 0x00, 0x00, 0x06, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04)
+	hrrHS := make([]byte, 4+len(hrrBody))
+	hrrHS[0] = 0x02
+	hrrHS[1] = byte(len(hrrBody) >> 16)
+	hrrHS[2] = byte(len(hrrBody) >> 8)
+	hrrHS[3] = byte(len(hrrBody))
+	copy(hrrHS[4:], hrrBody)
+	hrrRec := make([]byte, 5+len(hrrHS))
+	hrrRec[0] = 0x16
+	hrrRec[1] = 0x03
+	hrrRec[2] = 0x03
+	hrrRec[3] = byte(len(hrrHS) >> 8)
+	hrrRec[4] = byte(len(hrrHS))
+	copy(hrrRec[5:], hrrHS)
+
+	combined := append(append([]byte(nil), hrrRec...), rec...)
+	gotAfterHRR := verify.ParseServerHelloExtensions(combined)
+	if len(gotAfterHRR) != len(want) {
+		t.Fatalf("expected HRR to be skipped and real ServerHello parsed, got %x", gotAfterHRR)
+	}
 }
 
 func TestProbeTLSLargeFlightMTURisk(t *testing.T) {

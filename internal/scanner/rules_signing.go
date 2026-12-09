@@ -21,7 +21,7 @@ import (
 
 var (
 	reCosignAlgFlag = regexp.MustCompile(`(?i)--(?:key-algorithm|signing-algorithm|default-signing-algorithm|algorithm)(?:=|\s+)([^\s"'` + "`" + `]+)`)
-	reGPGAlgoToken  = regexp.MustCompile(`(?i)\b(ml-?dsa-?(?:44|65|87)|slh-?dsa-[a-z0-9-]+|rsa-?(?:1024|2048|3072|4096)|ed25519|ed448|nistp(?:256|384|521)|brainpoolp(?:256|384|512)r1|cv25519|default|future-default)\b`)
+	reGPGAlgoToken  = regexp.MustCompile(`(?i)\b(ml-?dsa-?(?:44|65|87)|slh-?dsa-[a-z0-9-]+|rsa-?(?:1024|2048|3072|4096)|ed25519|ed448|nistp(?:256|384|521)|brainpoolp(?:256|384|512)r1|cv25519|future-default)\b`)
 	reGPGKeyType    = regexp.MustCompile(`(?i)\bKey-Type\s*:\s*([A-Za-z0-9_-]+)`)
 	reGPGKeyLength  = regexp.MustCompile(`(?i)\bKey-Length\s*:\s*(\d+)`)
 	reGPGKeyCurve   = regexp.MustCompile(`(?i)\bKey-Curve\s*:\s*([A-Za-z0-9_-]+)`)
@@ -39,8 +39,9 @@ func scanSigningYAMLDocs(relPath string, docs []*yaml.Node, origLines []string, 
 		if root == nil || root.Kind != yaml.MappingNode {
 			continue
 		}
+		allowPositive := !yamlNodeHasDuplicateKeys(root)
 		if isGHAWorkflow {
-			scanGitHubActionsSigningDoc(relPath, root, pol, exempts, fp, assets, isTest)
+			scanGitHubActionsSigningDoc(relPath, root, pol, exempts, fp, assets, isTest, allowPositive)
 		}
 
 		apiVersion, _ := yamlPlainStringScalar(yamlMappingValue(root, "apiVersion"))
@@ -50,14 +51,14 @@ func scanSigningYAMLDocs(relPath string, docs []*yaml.Node, origLines []string, 
 
 		switch {
 		case strings.HasPrefix(apiLower, "policy.sigstore.dev/") && kindLower == "clusterimagepolicy":
-			scanSigstoreClusterImagePolicy(relPath, root, pol, exempts, fp, assets, isTest)
+			scanSigstoreClusterImagePolicy(relPath, root, pol, exempts, fp, assets, isTest, allowPositive)
 		case strings.HasPrefix(apiLower, "kyverno.io/") && (kindLower == "clusterpolicy" || kindLower == "policy"):
-			scanKyvernoVerifyImagesPolicy(relPath, root, pol, exempts, fp, assets, isTest)
+			scanKyvernoVerifyImagesPolicy(relPath, root, pol, exempts, fp, assets, isTest, allowPositive)
 		}
 	}
 }
 
-func scanSigstoreClusterImagePolicy(relPath string, root *yaml.Node, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+func scanSigstoreClusterImagePolicy(relPath string, root *yaml.Node, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest, allowPositive bool) {
 	spec := yamlMappingValue(root, "spec")
 	if spec == nil {
 		return
@@ -73,15 +74,18 @@ func scanSigstoreClusterImagePolicy(relPath string, root *yaml.Node, pol policy.
 			continue
 		}
 		if keyNode := yamlMappingValue(auth, "key"); keyNode != nil && keyNode.Kind == yaml.MappingNode {
+			hasKeyData := false
 			if dataNode := yamlMappingValue(keyNode, "data"); dataNode != nil {
 				if pemText, ok := yamlPlainStringScalar(dataNode); ok && strings.Contains(pemText, "BEGIN ") {
-					inspectEmbeddedSigningPEM(relPath, "Sigstore", fmt.Sprintf("%s[%d]", resName, idx), dataNode.Line, pemText, pol, exempts, fp, assets, isTest)
+					hasKeyData = true
+					inspectEmbeddedSigningPEM(relPath, "Sigstore", fmt.Sprintf("%s[%d]", resName, idx), dataNode.Line, pemText, pol, exempts, fp, assets, isTest, allowPositive)
 				}
 			}
 			if hashNode := yamlMappingValue(keyNode, "hashAlgorithm"); hashNode != nil {
 				if hashAlg, ok := yamlPlainStringScalar(hashNode); ok {
 					lowerHash := strings.ToLower(strings.TrimSpace(hashAlg))
-					if lowerHash == "sha1" || lowerHash == "md5" {
+					switch lowerHash {
+					case "sha1", "md5":
 						emitCloudAsymSpec(relPath, cloudAsymCheck{
 							Provider:      "Sigstore signing",
 							RawSpec:       hashAlg,
@@ -91,9 +95,21 @@ func scanSigstoreClusterImagePolicy(relPath string, root *yaml.Node, pol policy.
 							FingerprintID: fmt.Sprintf("signing-sigstore-hash:%s:%d:%s", resName, idx, lowerHash),
 							WeakPrefix:    fmt.Sprintf("Sigstore ClusterImagePolicy %q signing authority uses weak hashAlgorithm %q", resName, hashAlg),
 							Remediation:   "Upgrade Sigstore signing key to ML-DSA-65/87 (once supported) or ECDSA P-384 with `hashAlgorithm: sha384`.",
-							AllowPositive: true,
+							AllowPositive: allowPositive,
 							IsTest:        isTest,
 						}, pol, exempts, fp, assets)
+					case "sha384", "sha512":
+						if !hasKeyData && allowPositive && assets != nil {
+							*assets = append(*assets, model.Asset{
+								BomRef:    fmt.Sprintf("alg:%s:%d:signing-sigstore-%s-%d-hash", relPath, hashNode.Line, resName, idx),
+								Name:      "Sigstore signing hash " + hashAlg,
+								AssetType: "algorithm",
+								Primitive: "signature",
+								File:      relPath,
+								Line:      hashNode.Line,
+								Posture:   model.PostureQuantumSafe,
+							})
+						}
 					}
 				}
 			}
@@ -109,14 +125,14 @@ func scanSigstoreClusterImagePolicy(relPath string, root *yaml.Node, pol policy.
 				WeakPrefix:    fmt.Sprintf("Sigstore ClusterImagePolicy %q keyless Fulcio signing defaults to classical ECDSA P-256 ephemeral certs", resName),
 				Remediation:   "Plan migration to PQ Sigstore trust roots (ML-DSA-65/87) or explicit P-384/ML-DSA signing keys.",
 				Severity:      pol.AuthFindingSeverity(model.SeverityWarning),
-				AllowPositive: true,
+				AllowPositive: allowPositive,
 				IsTest:        isTest,
 			}, pol, exempts, fp, assets)
 		}
 	}
 }
 
-func scanKyvernoVerifyImagesPolicy(relPath string, root *yaml.Node, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+func scanKyvernoVerifyImagesPolicy(relPath string, root *yaml.Node, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest, allowPositive bool) {
 	spec := yamlMappingValue(root, "spec")
 	if spec == nil {
 		return
@@ -150,7 +166,7 @@ func scanKyvernoVerifyImagesPolicy(relPath string, root *yaml.Node, pol policy.P
 					if keysNode := yamlMappingValue(entry, "keys"); keysNode != nil {
 						if pubNode := yamlMappingValue(keysNode, "publicKeys"); pubNode != nil {
 							if pemText, ok := yamlPlainStringScalar(pubNode); ok && strings.Contains(pemText, "BEGIN ") {
-								inspectEmbeddedSigningPEM(relPath, "Kyverno", tag, pubNode.Line, pemText, pol, exempts, fp, assets, isTest)
+								inspectEmbeddedSigningPEM(relPath, "Kyverno", tag, pubNode.Line, pemText, pol, exempts, fp, assets, isTest, allowPositive)
 							}
 						}
 					}
@@ -165,7 +181,7 @@ func scanKyvernoVerifyImagesPolicy(relPath string, root *yaml.Node, pol policy.P
 							WeakPrefix:    fmt.Sprintf("Kyverno verifyImages policy %q keyless signing defaults to classical ECDSA P-256 ephemeral certs", resName),
 							Remediation:   "Migrate container image signing verification to PQ ML-DSA-65/87 keys or P-384 stopgap keys.",
 							Severity:      pol.AuthFindingSeverity(model.SeverityWarning),
-							AllowPositive: true,
+							AllowPositive: allowPositive,
 							IsTest:        isTest,
 						}, pol, exempts, fp, assets)
 					}
@@ -175,7 +191,7 @@ func scanKyvernoVerifyImagesPolicy(relPath string, root *yaml.Node, pol policy.P
 	}
 }
 
-func inspectEmbeddedSigningPEM(relPath, provider, tag string, lineNo int, pemText string, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+func inspectEmbeddedSigningPEM(relPath, provider, tag string, lineNo int, pemText string, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest, allowPositive bool) {
 	rest := []byte(pemText)
 	idx := 0
 	for {
@@ -187,7 +203,7 @@ func inspectEmbeddedSigningPEM(relPath, provider, tag string, lineNo int, pemTex
 		if !strings.Contains(block.Type, "PUBLIC KEY") {
 			continue
 		}
-		spec, rawSpec, ok := parseSPKIPublicKeySpec(block.Bytes)
+		spec, rawSpec, ok := parseSPKIPublicKeySpec(block.Type, block.Bytes)
 		if !ok {
 			continue
 		}
@@ -200,14 +216,21 @@ func inspectEmbeddedSigningPEM(relPath, provider, tag string, lineNo int, pemTex
 			FingerprintID: fmt.Sprintf("signing-%s-key:%s:%d:%s", strings.ToLower(provider), tag, idx, rawSpec),
 			WeakPrefix:    fmt.Sprintf("%s container signing policy %q pins %s public key", provider, tag, rawSpec),
 			Remediation:   "Rotate container signing keys to ML-DSA-65/87 (once supported) or interim ECDSA P-384 / RSA-3072.",
-			AllowPositive: true,
+			AllowPositive: allowPositive,
 			IsTest:        isTest,
 		}, pol, exempts, fp, assets)
 		idx++
 	}
 }
 
-func parseSPKIPublicKeySpec(der []byte) (cloudAsymSpec, string, bool) {
+func parseSPKIPublicKeySpec(blockType string, der []byte) (cloudAsymSpec, string, bool) {
+	if blockType == "RSA PUBLIC KEY" {
+		if rsaKey, err := x509.ParsePKCS1PublicKey(der); err == nil {
+			bits := rsaKey.N.BitLen()
+			name := fmt.Sprintf("RSA-%d", bits)
+			return cloudAsymSpec{Kind: cloudAsymRSA, Algo: name, Bits: bits, Primitive: "signature"}, name, true
+		}
+	}
 	var spki rawSPKI
 	if _, err := asn1.Unmarshal(der, &spki); err == nil {
 		oid := spki.Algorithm.Algorithm.String()
@@ -239,7 +262,19 @@ func parseSPKIPublicKeySpec(der []byte) (cloudAsymSpec, string, bool) {
 	}
 }
 
-func scanGitHubActionsSigningDoc(relPath string, root *yaml.Node, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+func isStaticFalseGHAIf(node *yaml.Node) bool {
+	node = resolveYAMLAlias(node)
+	if node == nil || node.Kind != yaml.ScalarNode {
+		return false
+	}
+	s := strings.ToLower(strings.TrimSpace(node.Value))
+	s = strings.TrimPrefix(s, "${{")
+	s = strings.TrimSuffix(s, "}}")
+	s = strings.TrimSpace(s)
+	return s == "false" || s == "0"
+}
+
+func scanGitHubActionsSigningDoc(relPath string, root *yaml.Node, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest, allowPositive bool) {
 	jobs := yamlMappingValue(root, "jobs")
 	if jobs == nil || jobs.Kind != yaml.MappingNode {
 		return
@@ -251,6 +286,7 @@ func scanGitHubActionsSigningDoc(relPath string, root *yaml.Node, pol policy.Pol
 			continue
 		}
 		jobName := strings.TrimSpace(jobKey.Value)
+		jobAllowPositive := allowPositive && !isStaticFalseGHAIf(yamlMappingValue(jobVal, "if"))
 		steps := yamlMappingValue(jobVal, "steps")
 		if steps == nil || steps.Kind != yaml.SequenceNode {
 			continue
@@ -260,6 +296,7 @@ func scanGitHubActionsSigningDoc(relPath string, root *yaml.Node, pol policy.Pol
 			if step == nil || step.Kind != yaml.MappingNode {
 				continue
 			}
+			stepAllowPositive := jobAllowPositive && !isStaticFalseGHAIf(yamlMappingValue(step, "if"))
 			if usesNode := yamlMappingValue(step, "uses"); usesNode != nil {
 				if usesVal, ok := yamlPlainStringScalar(usesNode); ok {
 					usesLower := strings.ToLower(strings.TrimSpace(usesVal))
@@ -274,7 +311,7 @@ func scanGitHubActionsSigningDoc(relPath string, root *yaml.Node, pol policy.Pol
 							WeakPrefix:    fmt.Sprintf("GitHub Actions job %q imports classical GPG signing key via %s", jobName, usesVal),
 							Remediation:   "Migrate release signing from classical GPG keys to PQ ML-DSA-65/87 signing (e.g. cosign with ML-DSA or PQC OpenPGP).",
 							Severity:      pol.AuthFindingSeverity(model.SeverityWarning),
-							AllowPositive: true,
+							AllowPositive: stepAllowPositive,
 							IsTest:        isTest,
 						}, pol, exempts, fp, assets)
 					}
@@ -283,19 +320,270 @@ func scanGitHubActionsSigningDoc(relPath string, root *yaml.Node, pol policy.Pol
 
 			if runNode := yamlMappingValue(step, "run"); runNode != nil {
 				if runScript, ok := yamlPlainStringScalar(runNode); ok {
-					scanSigningShellCommands(relPath, jobName, sIdx, runNode.Line, runScript, pol, exempts, fp, assets, isTest)
+					scanSigningShellCommands(relPath, jobName, sIdx, runNode.Line, runScript, pol, exempts, fp, assets, isTest, stepAllowPositive)
 				}
 			}
 		}
 	}
 }
 
-func scanSigningShellCommands(relPath, jobName string, stepIdx, baseLine int, script string, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
-	// Check batch GPG key-generation blocks first across the script.
-	if strings.Contains(script, "Key-Type:") && strings.Contains(strings.ToLower(script), "gpg") {
-		ktMatch := reGPGKeyType.FindStringSubmatch(script)
-		klMatch := reGPGKeyLength.FindStringSubmatch(script)
-		kcMatch := reGPGKeyCurve.FindStringSubmatch(script)
+// stripShellInlineComment removes an unquoted `# ...` shell comment from a line.
+func stripShellInlineComment(line string) string {
+	var inSingle, inDouble, escaped bool
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' && !inSingle {
+			escaped = true
+			continue
+		}
+		if c == '\'' && !inDouble {
+			inSingle = !inSingle
+			continue
+		}
+		if c == '"' && !inSingle {
+			inDouble = !inDouble
+			continue
+		}
+		if c == '#' && !inSingle && !inDouble {
+			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' || line[i-1] == ';' {
+				return strings.TrimSpace(line[:i])
+			}
+		}
+	}
+	return strings.TrimSpace(line)
+}
+
+// splitShellSegments splits a shell line into command segments at unquoted `;`, `&&`, `||`, `|`.
+func splitShellSegments(line string) []string {
+	var segs []string
+	var cur strings.Builder
+	var inSingle, inDouble, escaped bool
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if escaped {
+			cur.WriteByte(c)
+			escaped = false
+			continue
+		}
+		if c == '\\' && !inSingle {
+			cur.WriteByte(c)
+			escaped = true
+			continue
+		}
+		if c == '\'' && !inDouble {
+			inSingle = !inSingle
+			cur.WriteByte(c)
+			continue
+		}
+		if c == '"' && !inSingle {
+			inDouble = !inDouble
+			cur.WriteByte(c)
+			continue
+		}
+		if !inSingle && !inDouble {
+			if c == ';' {
+				segs = append(segs, strings.TrimSpace(cur.String()))
+				cur.Reset()
+				continue
+			}
+			if (c == '&' && i+1 < len(line) && line[i+1] == '&') || (c == '|' && i+1 < len(line) && line[i+1] == '|') {
+				segs = append(segs, strings.TrimSpace(cur.String()))
+				cur.Reset()
+				i++
+				continue
+			}
+			if c == '|' {
+				segs = append(segs, strings.TrimSpace(cur.String()))
+				cur.Reset()
+				continue
+			}
+		}
+		cur.WriteByte(c)
+	}
+	if s := strings.TrimSpace(cur.String()); s != "" {
+		segs = append(segs, s)
+	}
+	return segs
+}
+
+// segmentCommandBin returns the executable basename at command position (skipping leading env assignments and sudo/env).
+func segmentCommandBin(seg string) (string, []string) {
+	tokens := tokenizeShellWords(seg)
+	i := 0
+	for i < len(tokens) {
+		tok := tokens[i]
+		if strings.Contains(tok, "=") && !strings.HasPrefix(tok, "-") {
+			i++
+			continue
+		}
+		base := strings.ToLower(filepath.Base(tok))
+		if base == "sudo" || base == "env" || base == "time" || base == "nohup" {
+			i++
+			continue
+		}
+		return base, tokens[i+1:]
+	}
+	return "", nil
+}
+
+func tokenizeShellWords(s string) []string {
+	var words []string
+	var cur strings.Builder
+	var inSingle, inDouble, escaped bool
+	flush := func() {
+		if cur.Len() > 0 {
+			words = append(words, cur.String())
+			cur.Reset()
+		}
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			cur.WriteByte(c)
+			escaped = false
+			continue
+		}
+		if c == '\\' && !inSingle {
+			escaped = true
+			continue
+		}
+		if c == '\'' && !inDouble {
+			inSingle = !inSingle
+			continue
+		}
+		if c == '"' && !inSingle {
+			inDouble = !inDouble
+			continue
+		}
+		if !inSingle && !inDouble && (c == ' ' || c == '\t') {
+			flush()
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	flush()
+	return words
+}
+
+func scanSigningShellCommands(relPath, jobName string, stepIdx, baseLine int, script string, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest, allowPositive bool) {
+	// Join backslash-continued lines and strip unquoted inline comments first.
+	rawLines := strings.Split(script, "\n")
+	var uncommented []string
+	hasGPGCommand := false
+
+	for i := 0; i < len(rawLines); i++ {
+		lineNo := baseLine + i
+		cmdLine := stripShellInlineComment(rawLines[i])
+		if cmdLine == "" {
+			continue
+		}
+		for strings.HasSuffix(cmdLine, `\`) && i+1 < len(rawLines) {
+			i++
+			nextPart := stripShellInlineComment(rawLines[i])
+			cmdLine = strings.TrimSuffix(cmdLine, `\`) + " " + nextPart
+		}
+		uncommented = append(uncommented, cmdLine)
+
+		for _, seg := range splitShellSegments(cmdLine) {
+			bin, args := segmentCommandBin(seg)
+			if bin == "" {
+				continue
+			}
+			lowerSeg := strings.ToLower(seg)
+
+			switch bin {
+			case "cosign":
+				if len(args) == 0 {
+					continue
+				}
+				subcmd := strings.ToLower(args[0])
+				switch subcmd {
+				case "generate-key-pair":
+					algSpec := "ecdsa-p256"
+					if m := reCosignAlgFlag.FindStringSubmatch(seg); m != nil {
+						algSpec = m[1]
+					}
+					if spec, raw, ok := parseSigningAlgoToken(algSpec); ok {
+						emitCloudAsymSpec(relPath, cloudAsymCheck{
+							Provider:      "cosign signing",
+							RawSpec:       raw,
+							Spec:          spec,
+							Line:          lineNo,
+							BomRefKey:     fmt.Sprintf("signing-cosign-%s-%d-%d", jobName, stepIdx, lineNo),
+							FingerprintID: fmt.Sprintf("signing-cosign-gen:%s:%d:%s", jobName, stepIdx, raw),
+							WeakPrefix:    fmt.Sprintf("GitHub Actions job %q runs cosign signing generate-key-pair (%s)", jobName, raw),
+							Remediation:   "Pass `--key-algorithm ml-dsa-65` (once supported) or interim `ecdsa-p384` / `rsa-3072`.",
+							AllowPositive: allowPositive,
+							IsTest:        isTest,
+						}, pol, exempts, fp, assets)
+					}
+				case "sign", "sign-blob", "attest":
+					if m := reCosignAlgFlag.FindStringSubmatch(seg); m != nil {
+						if spec, raw, ok := parseSigningAlgoToken(m[1]); ok {
+							emitCloudAsymSpec(relPath, cloudAsymCheck{
+								Provider:      "cosign signing",
+								RawSpec:       raw,
+								Spec:          spec,
+								Line:          lineNo,
+								BomRefKey:     fmt.Sprintf("signing-cosign-%s-%d-%d", jobName, stepIdx, lineNo),
+								FingerprintID: fmt.Sprintf("signing-cosign-sign:%s:%d:%s", jobName, stepIdx, raw),
+								WeakPrefix:    fmt.Sprintf("GitHub Actions job %q runs cosign signing (%s)", jobName, raw),
+								Remediation:   "Configure cosign signing with ML-DSA-65/87 (once supported) or interim ECDSA P-384.",
+								AllowPositive: allowPositive,
+								IsTest:        isTest,
+							}, pol, exempts, fp, assets)
+						}
+					} else if !hasCosignKeyFlag(args) {
+						// Keyless Fulcio OIDC signing defaults to classical ECDSA P-256 ephemeral certs.
+						emitCloudAsymSpec(relPath, cloudAsymCheck{
+							Provider:      "cosign signing",
+							RawSpec:       "keyless-fulcio-p256",
+							Spec:          cloudAsymSpec{Kind: cloudAsymEC, Algo: "P-256", Curve: "P-256", Primitive: "signature"},
+							Line:          lineNo,
+							BomRefKey:     fmt.Sprintf("signing-cosign-%s-%d-%d", jobName, stepIdx, lineNo),
+							FingerprintID: fmt.Sprintf("signing-cosign-keyless:%s:%d", jobName, stepIdx),
+							WeakPrefix:    fmt.Sprintf("GitHub Actions job %q uses keyless cosign/Fulcio signing (defaults to classical ECDSA P-256)", jobName),
+							Remediation:   "Migrate to PQ Sigstore trust roots or pass `--signing-algorithm ml-dsa-65` with a PQC KMS/key.",
+							Severity:      pol.AuthFindingSeverity(model.SeverityWarning),
+							AllowPositive: allowPositive,
+							IsTest:        isTest,
+						}, pol, exempts, fp, assets)
+					}
+				}
+
+			case "gpg", "gpg2":
+				hasGPGCommand = true
+				if strings.Contains(lowerSeg, "--quick-generate-key") || strings.Contains(lowerSeg, "--quick-gen-key") {
+					algTok := extractGPGQuickGenAlgo(args)
+					if spec, raw, ok := parseSigningAlgoToken(algTok); ok {
+						emitCloudAsymSpec(relPath, cloudAsymCheck{
+							Provider:      "GPG signing",
+							RawSpec:       raw,
+							Spec:          spec,
+							Line:          lineNo,
+							BomRefKey:     fmt.Sprintf("signing-gpg-%s-%d-%d", jobName, stepIdx, lineNo),
+							FingerprintID: fmt.Sprintf("signing-gpg-quick:%s:%d:%s", jobName, stepIdx, raw),
+							WeakPrefix:    fmt.Sprintf("GitHub Actions job %q generates GPG signing key (%s)", jobName, raw),
+							Remediation:   "Use ML-DSA-65/87 signing keys or interim `nistp384` / `rsa3072`+.",
+							AllowPositive: allowPositive,
+							IsTest:        isTest,
+						}, pol, exempts, fp, assets)
+					}
+				}
+			}
+		}
+	}
+
+	// Check batch GPG key-generation blocks across uncommented script lines only when gpg is invoked at command position.
+	cleanedScript := strings.Join(uncommented, "\n")
+	if hasGPGCommand && strings.Contains(cleanedScript, "Key-Type:") {
+		ktMatch := reGPGKeyType.FindStringSubmatch(cleanedScript)
+		klMatch := reGPGKeyLength.FindStringSubmatch(cleanedScript)
+		kcMatch := reGPGKeyCurve.FindStringSubmatch(cleanedScript)
 		if ktMatch != nil {
 			spec, rawSpec, ok := parseGPGKeySpec(ktMatch[1], klMatch, kcMatch)
 			if ok {
@@ -308,120 +596,53 @@ func scanSigningShellCommands(relPath, jobName string, stepIdx, baseLine int, sc
 					FingerprintID: fmt.Sprintf("signing-gpg-batch:%s:%d:%s", jobName, stepIdx, rawSpec),
 					WeakPrefix:    fmt.Sprintf("GitHub Actions job %q generates GPG signing key (%s)", jobName, rawSpec),
 					Remediation:   "Use ML-DSA-65/87 signing keys or interim ECDSA P-384 / RSA-3072+.",
-					AllowPositive: true,
+					AllowPositive: allowPositive,
 					IsTest:        isTest,
 				}, pol, exempts, fp, assets)
 			}
 		}
 	}
-
-	// Join backslash-continued lines for command parsing.
-	rawLines := strings.Split(script, "\n")
-	for i := 0; i < len(rawLines); i++ {
-		lineNo := baseLine + i
-		cmdLine := strings.TrimSpace(rawLines[i])
-		if cmdLine == "" || strings.HasPrefix(cmdLine, "#") {
-			continue
-		}
-		for strings.HasSuffix(cmdLine, `\`) && i+1 < len(rawLines) {
-			i++
-			cmdLine = strings.TrimSuffix(cmdLine, `\`) + " " + strings.TrimSpace(rawLines[i])
-		}
-		lower := strings.ToLower(cmdLine)
-
-		// cosign signing / key generation
-		if hasShellCommand(lower, "cosign") {
-			switch {
-			case strings.Contains(lower, "generate-key-pair"):
-				algSpec := "ecdsa-p256"
-				if m := reCosignAlgFlag.FindStringSubmatch(cmdLine); m != nil {
-					algSpec = m[1]
-				}
-				if spec, raw, ok := parseSigningAlgoToken(algSpec); ok {
-					emitCloudAsymSpec(relPath, cloudAsymCheck{
-						Provider:      "cosign signing",
-						RawSpec:       raw,
-						Spec:          spec,
-						Line:          lineNo,
-						BomRefKey:     fmt.Sprintf("signing-cosign-%s-%d-%d", jobName, stepIdx, lineNo),
-						FingerprintID: fmt.Sprintf("signing-cosign-gen:%s:%d:%s", jobName, stepIdx, raw),
-						WeakPrefix:    fmt.Sprintf("GitHub Actions job %q runs cosign generate-key-pair (%s)", jobName, raw),
-						Remediation:   "Pass `--key-algorithm ml-dsa-65` (once supported) or interim `ecdsa-p384` / `rsa-3072`.",
-						AllowPositive: true,
-						IsTest:        isTest,
-					}, pol, exempts, fp, assets)
-				}
-			case strings.Contains(lower, "cosign sign") || strings.Contains(lower, "cosign attest"):
-				if m := reCosignAlgFlag.FindStringSubmatch(cmdLine); m != nil {
-					if spec, raw, ok := parseSigningAlgoToken(m[1]); ok {
-						emitCloudAsymSpec(relPath, cloudAsymCheck{
-							Provider:      "cosign signing",
-							RawSpec:       raw,
-							Spec:          spec,
-							Line:          lineNo,
-							BomRefKey:     fmt.Sprintf("signing-cosign-%s-%d-%d", jobName, stepIdx, lineNo),
-							FingerprintID: fmt.Sprintf("signing-cosign-sign:%s:%d:%s", jobName, stepIdx, raw),
-							WeakPrefix:    fmt.Sprintf("GitHub Actions job %q signs artifact with cosign (%s)", jobName, raw),
-							Remediation:   "Configure cosign signing with ML-DSA-65/87 (once supported) or interim ECDSA P-384.",
-							AllowPositive: true,
-							IsTest:        isTest,
-						}, pol, exempts, fp, assets)
-					}
-				} else if !strings.Contains(lower, "--key") && !strings.Contains(lower, " -k ") {
-					// Keyless Fulcio OIDC signing defaults to classical ECDSA P-256 ephemeral certs.
-					emitCloudAsymSpec(relPath, cloudAsymCheck{
-						Provider:      "cosign signing",
-						RawSpec:       "keyless-fulcio-p256",
-						Spec:          cloudAsymSpec{Kind: cloudAsymEC, Algo: "P-256", Curve: "P-256", Primitive: "signature"},
-						Line:          lineNo,
-						BomRefKey:     fmt.Sprintf("signing-cosign-%s-%d-%d", jobName, stepIdx, lineNo),
-						FingerprintID: fmt.Sprintf("signing-cosign-keyless:%s:%d", jobName, stepIdx),
-						WeakPrefix:    fmt.Sprintf("GitHub Actions job %q uses keyless cosign/Fulcio signing (defaults to classical ECDSA P-256)", jobName),
-						Remediation:   "Migrate to PQ Sigstore trust roots or pass `--signing-algorithm ml-dsa-65` with a PQC KMS/key.",
-						Severity:      pol.AuthFindingSeverity(model.SeverityWarning),
-						AllowPositive: true,
-						IsTest:        isTest,
-					}, pol, exempts, fp, assets)
-				}
-			}
-		}
-
-		// gpg quick-generate-key
-		if hasShellCommand(lower, "gpg") || hasShellCommand(lower, "gpg2") {
-			if strings.Contains(lower, "--quick-generate-key") || strings.Contains(lower, "--quick-gen-key") {
-				algTok := "rsa2048"
-				if m := reGPGAlgoToken.FindStringSubmatch(cmdLine); m != nil {
-					algTok = m[1]
-				}
-				if spec, raw, ok := parseSigningAlgoToken(algTok); ok {
-					emitCloudAsymSpec(relPath, cloudAsymCheck{
-						Provider:      "GPG signing",
-						RawSpec:       raw,
-						Spec:          spec,
-						Line:          lineNo,
-						BomRefKey:     fmt.Sprintf("signing-gpg-%s-%d-%d", jobName, stepIdx, lineNo),
-						FingerprintID: fmt.Sprintf("signing-gpg-quick:%s:%d:%s", jobName, stepIdx, raw),
-						WeakPrefix:    fmt.Sprintf("GitHub Actions job %q generates GPG signing key (%s)", jobName, raw),
-						Remediation:   "Use ML-DSA-65/87 signing keys or interim `nistp384` / `rsa3072`+.",
-						AllowPositive: true,
-						IsTest:        isTest,
-					}, pol, exempts, fp, assets)
-				}
-			}
-		}
-	}
 }
 
-func hasShellCommand(lowerLine, bin string) bool {
-	fields := strings.FieldsFunc(lowerLine, func(r rune) bool {
-		return r == ' ' || r == '\t' || r == ';' || r == '&' || r == '|' || r == '(' || r == ')'
-	})
-	for _, f := range fields {
-		if f == bin || strings.HasSuffix(f, "/"+bin) {
+func hasCosignKeyFlag(args []string) bool {
+	for _, a := range args {
+		lower := strings.ToLower(a)
+		if lower == "--key" || strings.HasPrefix(lower, "--key=") || lower == "-k" || strings.HasPrefix(lower, "-k=") {
 			return true
 		}
 	}
 	return false
+}
+
+// extractGPGQuickGenAlgo extracts the algorithm positional argument after the UID in
+// `gpg --quick-generate-key <uid> [algo] [usage] [expire]`, defaulting to rsa2048.
+func extractGPGQuickGenAlgo(args []string) string {
+	var posArgs []string
+	skipNext := false
+	for _, a := range args {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			if a == "--passphrase" || a == "--homedir" || a == "-u" || a == "--local-user" {
+				skipNext = true
+			}
+			continue
+		}
+		posArgs = append(posArgs, a)
+	}
+	// posArgs[0] is the UID; posArgs[1] (if present) is the algorithm.
+	if len(posArgs) >= 2 {
+		tok := strings.TrimSpace(posArgs[1])
+		if strings.EqualFold(tok, "default") || strings.EqualFold(tok, "future-default") {
+			return tok
+		}
+		if m := reGPGAlgoToken.FindStringSubmatch(tok); m != nil {
+			return m[1]
+		}
+	}
+	return "rsa2048"
 }
 
 // scanGPGConf inspects standalone gpg.conf configuration files.
@@ -429,8 +650,8 @@ func scanGPGConf(relPath string, origLines []string, pol policy.Policy, fp *mode
 	exempts := newFileExemptionCache(origLines)
 	for idx, raw := range origLines {
 		lineNo := idx + 1
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		trimmed := stripShellInlineComment(raw)
+		if trimmed == "" {
 			continue
 		}
 		fields := strings.Fields(trimmed)
@@ -442,38 +663,61 @@ func scanGPGConf(relPath string, origLines []string, pol policy.Policy, fp *mode
 
 		switch directive {
 		case "default-new-key-algo":
-			if spec, rawSpec, ok := parseSigningAlgoToken(fields[1]); ok {
-				emitCloudAsymSpec(relPath, cloudAsymCheck{
-					Provider:      "GPG signing",
-					RawSpec:       rawSpec,
-					Spec:          spec,
-					Line:          lineNo,
-					BomRefKey:     fmt.Sprintf("signing-gpg-conf-%d", lineNo),
-					FingerprintID: "signing-gpg-default-algo:" + rawSpec,
-					WeakPrefix:    fmt.Sprintf("gpg.conf sets default-new-key-algo %q for code/commit signing", rawSpec),
-					Remediation:   "Set `default-new-key-algo ml-dsa-65` (once supported) or interim `nistp384` / `rsa3072`.",
-					AllowPositive: true,
-					IsTest:        isTest,
-				}, pol, exempts, fp, assets)
-			}
-		case "personal-digest-preferences", "cert-digest-algo", "default-preference-list":
-			upper := strings.ToUpper(val)
-			for _, tok := range strings.Fields(upper) {
-				if tok == "SHA1" || tok == "MD5" {
+			// Support compound specs like `rsa2048/cert,sign+rsa2048/encr`.
+			for partIdx, part := range strings.Split(fields[1], "+") {
+				algTok := strings.Split(part, "/")[0]
+				if spec, rawSpec, ok := parseSigningAlgoToken(algTok); ok {
 					emitCloudAsymSpec(relPath, cloudAsymCheck{
 						Provider:      "GPG signing",
-						RawSpec:       tok,
-						Spec:          cloudAsymSpec{Kind: cloudAsymRSA, Algo: "weak-digest-" + tok, Bits: 1024, Primitive: "signature"},
+						RawSpec:       rawSpec,
+						Spec:          spec,
 						Line:          lineNo,
-						BomRefKey:     fmt.Sprintf("signing-gpg-digest-%d", lineNo),
-						FingerprintID: fmt.Sprintf("signing-gpg-digest:%s:%s", directive, tok),
-						WeakPrefix:    fmt.Sprintf("gpg.conf %s permits legacy digest %s for signing", directive, tok),
-						Remediation:   "Restrict GPG signing digest preferences to `SHA384` or `SHA512`.",
+						BomRefKey:     fmt.Sprintf("signing-gpg-conf-%d-%d", lineNo, partIdx),
+						FingerprintID: fmt.Sprintf("signing-gpg-default-algo:%d:%s", partIdx, rawSpec),
+						WeakPrefix:    fmt.Sprintf("gpg.conf sets default-new-key-algo %q for code/commit signing", rawSpec),
+						Remediation:   "Set `default-new-key-algo ml-dsa-65` (once supported) or interim `nistp384` / `rsa3072`.",
 						AllowPositive: true,
 						IsTest:        isTest,
 					}, pol, exempts, fp, assets)
-					break
 				}
+			}
+		case "personal-digest-preferences", "cert-digest-algo", "default-preference-list":
+			upper := strings.ToUpper(val)
+			weakTok := ""
+			hasStrongDigest := false
+			for _, tok := range strings.Fields(upper) {
+				switch tok {
+				case "SHA1", "MD5":
+					if weakTok == "" {
+						weakTok = tok
+					}
+				case "SHA384", "SHA512":
+					hasStrongDigest = true
+				}
+			}
+			if weakTok != "" {
+				emitCloudAsymSpec(relPath, cloudAsymCheck{
+					Provider:      "GPG signing",
+					RawSpec:       weakTok,
+					Spec:          cloudAsymSpec{Kind: cloudAsymRSA, Algo: "weak-digest-" + weakTok, Bits: 1024, Primitive: "signature"},
+					Line:          lineNo,
+					BomRefKey:     fmt.Sprintf("signing-gpg-digest-%d", lineNo),
+					FingerprintID: fmt.Sprintf("signing-gpg-digest:%s:%s", directive, weakTok),
+					WeakPrefix:    fmt.Sprintf("gpg.conf %s permits legacy digest %s for signing", directive, weakTok),
+					Remediation:   "Restrict GPG signing digest preferences to `SHA384` or `SHA512`.",
+					AllowPositive: true,
+					IsTest:        isTest,
+				}, pol, exempts, fp, assets)
+			} else if hasStrongDigest && assets != nil {
+				*assets = append(*assets, model.Asset{
+					BomRef:    fmt.Sprintf("alg:%s:%d:signing-gpg-digest", relPath, lineNo),
+					Name:      "GPG signing digest " + val,
+					AssetType: "algorithm",
+					Primitive: "signature",
+					File:      relPath,
+					Line:      lineNo,
+					Posture:   model.PostureQuantumSafe,
+				})
 			}
 		}
 	}
@@ -512,11 +756,11 @@ func parseSigningAlgoToken(raw string) (cloudAsymSpec, string, bool) {
 	if trimmed == "" {
 		return cloudAsymSpec{}, "", false
 	}
+	if spec, ok := parsePQCSigCloudSpec(trimmed); ok {
+		return spec, spec.Algo, true
+	}
 	norm := strings.ToUpper(strings.ReplaceAll(trimmed, "_", "-"))
 	switch {
-	case strings.HasPrefix(norm, "ML-DSA") || strings.HasPrefix(norm, "MLDSA") ||
-		strings.HasPrefix(norm, "SLH-DSA") || strings.HasPrefix(norm, "SLHDSA"):
-		return parsePQCSigCloudSpec(norm, trimmed), trimmed, true
 	case norm == "RSA-1024" || norm == "RSA1024":
 		return cloudAsymSpec{Kind: cloudAsymRSA, Algo: "RSA-1024", Bits: 1024, Primitive: "signature"}, "RSA-1024", true
 	case norm == "RSA-2048" || norm == "RSA2048" || norm == "RSA" || norm == "DEFAULT" || norm == "FUTURE-DEFAULT":
@@ -531,7 +775,7 @@ func parseSigningAlgoToken(raw string) (cloudAsymSpec, string, bool) {
 		return cloudAsymSpec{Kind: cloudAsymEC, Algo: "P-384", Curve: "P-384", Primitive: "signature"}, "ECDSA-P384", true
 	case norm == "ECDSA-P521" || norm == "P-521" || norm == "P521" || norm == "NISTP521" || norm == "SECP521R1" || norm == "ES512":
 		return cloudAsymSpec{Kind: cloudAsymEC, Algo: "P-521", Curve: "P-521", Primitive: "signature"}, "ECDSA-P521", true
-	case norm == "ED25519" || norm == "ED448" || norm == "EDDSA" || norm == "CV25519":
+	case norm == "ED25519" || norm == "ED448" || norm == "EDDSA" || norm == "CV25519" || strings.HasPrefix(norm, "BRAINPOOLP"):
 		return cloudAsymSpec{Kind: cloudAsymEC, Algo: trimmed, Curve: trimmed, Primitive: "signature"}, trimmed, true
 	default:
 		return cloudAsymSpec{}, "", false

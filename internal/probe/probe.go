@@ -192,7 +192,7 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 					r := SSH(ctx, t.Addr, opts.Timeout)
 					outcomes[idx] = probeOutcome{target: t, sshRes: &r}
 				case TargetJWKS, TargetOIDC:
-					r := ProbeJWKS(ctx, t, opts.InsecureSkipVerify, opts.Timeout, pol)
+					r := JWKS(ctx, t, opts.InsecureSkipVerify, opts.Timeout, pol)
 					outcomes[idx] = probeOutcome{target: t, jwksRes: &r}
 				}
 			}

@@ -22,6 +22,7 @@ func scanPKIAndMeshYAMLDocs(relPath string, docs []*yaml.Node, origLines []strin
 		if root == nil || root.Kind != yaml.MappingNode {
 			continue
 		}
+		allowPositive := !yamlNodeHasDuplicateKeys(root)
 		apiVersion, _ := yamlPlainStringScalar(yamlMappingValue(root, "apiVersion"))
 		kind, _ := yamlPlainStringScalar(yamlMappingValue(root, "kind"))
 		apiLower := strings.ToLower(strings.TrimSpace(apiVersion))
@@ -29,11 +30,11 @@ func scanPKIAndMeshYAMLDocs(relPath string, docs []*yaml.Node, origLines []strin
 
 		switch {
 		case strings.HasPrefix(apiLower, "cert-manager.io/"):
-			scanCertManagerDoc(relPath, root, kindLower, pol, exempts, fp, assets, isTest)
+			scanCertManagerDoc(relPath, root, kindLower, pol, exempts, fp, assets, isTest, allowPositive)
 		case strings.Contains(apiLower, "istio.io/"):
-			scanIstioDoc(relPath, root, kindLower, pol, exempts, fp, assets, isTest)
+			scanIstioDoc(relPath, root, kindLower, pol, exempts, fp, assets, isTest, allowPositive)
 		case kindLower == "configmap":
-			scanMeshConfigMapDoc(relPath, root, origLines, pol, exempts, fp, assets, isTest)
+			scanMeshConfigMapDoc(relPath, root, origLines, pol, exempts, fp, assets, isTest, allowPositive)
 		}
 	}
 }
@@ -61,7 +62,7 @@ func yamlPlainIntScalar(node *yaml.Node) (int, bool) {
 	return v, true
 }
 
-func scanCertManagerDoc(relPath string, root *yaml.Node, kindLower string, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+func scanCertManagerDoc(relPath string, root *yaml.Node, kindLower string, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest, allowPositive bool) {
 	spec := yamlMappingValue(root, "spec")
 	if spec == nil || spec.Kind != yaml.MappingNode {
 		return
@@ -107,16 +108,16 @@ func scanCertManagerDoc(relPath string, root *yaml.Node, kindLower string, pol p
 			FingerprintID: "cert-manager-cert:" + resName + ":" + rawSpec,
 			WeakPrefix:    fmt.Sprintf("cert-manager Certificate %q configures %s privateKey", resName, rawSpec),
 			Remediation:   "Configure `spec.privateKey` with ML-DSA-65/87 (once supported by your issuer) or interim ECDSA P-384 (`algorithm: ECDSA`, `size: 384`) / RSA-3072.",
-			AllowPositive: true,
+			AllowPositive: allowPositive,
 			IsTest:        isTest,
 		}, pol, exempts, fp, assets)
 
 	case "issuer", "clusterissuer":
-		inspectCertManagerIssuerKey(relPath, resName, kindLower, spec, pol, exempts, fp, assets, isTest)
+		inspectCertManagerIssuerKey(relPath, resName, kindLower, spec, pol, exempts, fp, assets, isTest, allowPositive)
 	}
 }
 
-func inspectCertManagerIssuerKey(relPath, resName, kindLower string, spec *yaml.Node, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+func inspectCertManagerIssuerKey(relPath, resName, kindLower string, spec *yaml.Node, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest, allowPositive bool) {
 	containers := []*yaml.Node{spec}
 	for _, subKey := range []string{"privateKey", "acme", "ca", "vault", "selfSigned", "venafi"} {
 		if sub := yamlMappingValue(spec, subKey); sub != nil && sub.Kind == yaml.MappingNode {
@@ -172,7 +173,7 @@ func inspectCertManagerIssuerKey(relPath, resName, kindLower string, spec *yaml.
 			FingerprintID: fmt.Sprintf("cert-manager-%s:%s:%s", kindLower, resName, rawSpec),
 			WeakPrefix:    fmt.Sprintf("cert-manager %s %q configures %s key algorithm", kindLower, resName, rawSpec),
 			Remediation:   "Configure cert-manager issuer key algorithm to ML-DSA-65/87 (once supported) or interim ECDSA P-384 / RSA-3072.",
-			AllowPositive: true,
+			AllowPositive: allowPositive,
 			IsTest:        isTest,
 		}, pol, exempts, fp, assets)
 	}
@@ -219,38 +220,23 @@ func parseCertManagerKeySpec(alg string, size int, hasSize bool) (cloudAsymSpec,
 			Curve:     "Ed25519",
 			Primitive: "signature",
 		}, "Ed25519", true
-	case strings.HasPrefix(norm, "ML-DSA") || strings.HasPrefix(norm, "MLDSA"):
-		return parsePQCSigCloudSpec(norm, alg), norm, true
-	case strings.HasPrefix(norm, "SLH-DSA") || strings.HasPrefix(norm, "SLHDSA"):
-		return parsePQCSigCloudSpec(norm, alg), norm, true
+	case strings.HasPrefix(norm, "ML-DSA") || strings.HasPrefix(norm, "MLDSA") ||
+		strings.HasPrefix(norm, "SLH-DSA") || strings.HasPrefix(norm, "SLHDSA"):
+		if spec, ok := parsePQCSigCloudSpec(alg); ok {
+			return spec, spec.Algo, true
+		}
+		return cloudAsymSpec{}, "", false
 	default:
 		return cloudAsymSpec{}, "", false
 	}
 }
 
-func parsePQCSigCloudSpec(normUpper, raw string) cloudAsymSpec {
-	if strings.HasPrefix(normUpper, "ML-DSA") || strings.HasPrefix(normUpper, "MLDSA") {
-		switch {
-		case strings.Contains(normUpper, "87"):
-			return cloudAsymSpec{Kind: cloudAsymPQCSig, Algo: "ML-DSA-87", NISTLevel: 5, Primitive: "signature"}
-		case strings.Contains(normUpper, "65"):
-			return cloudAsymSpec{Kind: cloudAsymPQCSig, Algo: "ML-DSA-65", NISTLevel: 3, Primitive: "signature"}
-		case strings.Contains(normUpper, "44"):
-			return cloudAsymSpec{Kind: cloudAsymPQCSig, Algo: "ML-DSA-44", NISTLevel: 2, Primitive: "signature"}
-		default:
-			return cloudAsymSpec{Kind: cloudAsymPQCSig, Algo: "ML-DSA-65", NISTLevel: 3, Primitive: "signature"}
-		}
+func parsePQCSigCloudSpec(raw string) (cloudAsymSpec, bool) {
+	canon, level, ok := policy.LookupPQCSigLevel(raw)
+	if !ok {
+		return cloudAsymSpec{}, false
 	}
-	switch {
-	case strings.Contains(normUpper, "256"):
-		return cloudAsymSpec{Kind: cloudAsymPQCSig, Algo: strings.TrimSpace(raw), NISTLevel: 5, Primitive: "signature"}
-	case strings.Contains(normUpper, "192"):
-		return cloudAsymSpec{Kind: cloudAsymPQCSig, Algo: strings.TrimSpace(raw), NISTLevel: 3, Primitive: "signature"}
-	case strings.Contains(normUpper, "128"):
-		return cloudAsymSpec{Kind: cloudAsymPQCSig, Algo: strings.TrimSpace(raw), NISTLevel: 1, Primitive: "signature"}
-	default:
-		return cloudAsymSpec{Kind: cloudAsymPQCSig, Algo: strings.TrimSpace(raw), NISTLevel: 3, Primitive: "signature"}
-	}
+	return cloudAsymSpec{Kind: cloudAsymPQCSig, Algo: canon, NISTLevel: level, Primitive: "signature"}, true
 }
 
 // scanTFVaultPKI inspects HashiCorp Vault PKI Terraform resources.
@@ -360,13 +346,16 @@ func parseVaultPKIKeySpec(keyType string, keyBits int, hasBits bool) (cloudAsymS
 		}, "ed25519", true
 	case strings.HasPrefix(normUpper, "ML-DSA") || strings.HasPrefix(normUpper, "MLDSA") ||
 		strings.HasPrefix(normUpper, "SLH-DSA") || strings.HasPrefix(normUpper, "SLHDSA"):
-		return parsePQCSigCloudSpec(normUpper, keyType), keyType, true
+		if spec, ok := parsePQCSigCloudSpec(keyType); ok {
+			return spec, spec.Algo, true
+		}
+		return cloudAsymSpec{}, "", false
 	default:
 		return cloudAsymSpec{}, "", false
 	}
 }
 
-func scanIstioDoc(relPath string, root *yaml.Node, kindLower string, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+func scanIstioDoc(relPath string, root *yaml.Node, kindLower string, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest, allowPositive bool) {
 	spec := yamlMappingValue(root, "spec")
 	if spec == nil || spec.Kind != yaml.MappingNode {
 		return
@@ -378,7 +367,7 @@ func scanIstioDoc(relPath string, root *yaml.Node, kindLower string, pol policy.
 		if mtls := yamlMappingValue(spec, "mtls"); mtls != nil {
 			if modeNode := yamlMappingValue(mtls, "mode"); modeNode != nil {
 				if mode, ok := yamlPlainStringScalar(modeNode); ok {
-					inspectIstioPeerAuthMode(relPath, resName, modeNode.Line, mode, exempts, fp, assets, isTest)
+					inspectIstioPeerAuthMode(relPath, resName, modeNode.Line, mode, exempts, fp, assets, isTest, allowPositive)
 				}
 			}
 		}
@@ -387,7 +376,7 @@ func scanIstioDoc(relPath string, root *yaml.Node, kindLower string, pol policy.
 				portVal := resolveYAMLAlias(portMap.Content[i+1])
 				if modeNode := yamlMappingValue(portVal, "mode"); modeNode != nil {
 					if mode, ok := yamlPlainStringScalar(modeNode); ok {
-						inspectIstioPeerAuthMode(relPath, resName, modeNode.Line, mode, exempts, fp, assets, isTest)
+						inspectIstioPeerAuthMode(relPath, resName, modeNode.Line, mode, exempts, fp, assets, isTest, allowPositive)
 					}
 				}
 			}
@@ -395,13 +384,13 @@ func scanIstioDoc(relPath string, root *yaml.Node, kindLower string, pol policy.
 
 	case "destinationrule":
 		if tp := yamlMappingValue(spec, "trafficPolicy"); tp != nil {
-			inspectIstioTLSBlock(relPath, "DestinationRule", resName, yamlMappingValue(tp, "tls"), exempts, fp, assets, isTest)
+			inspectIstioTLSBlock(relPath, "DestinationRule", resName, yamlMappingValue(tp, "tls"), exempts, fp, assets, isTest, allowPositive)
 		}
 		if subsets := yamlMappingValue(spec, "subsets"); subsets != nil && subsets.Kind == yaml.SequenceNode {
 			for _, sub := range subsets.Content {
 				sub = resolveYAMLAlias(sub)
 				if tp := yamlMappingValue(sub, "trafficPolicy"); tp != nil {
-					inspectIstioTLSBlock(relPath, "DestinationRule", resName, yamlMappingValue(tp, "tls"), exempts, fp, assets, isTest)
+					inspectIstioTLSBlock(relPath, "DestinationRule", resName, yamlMappingValue(tp, "tls"), exempts, fp, assets, isTest, allowPositive)
 				}
 			}
 		}
@@ -410,33 +399,35 @@ func scanIstioDoc(relPath string, root *yaml.Node, kindLower string, pol policy.
 		if servers := yamlMappingValue(spec, "servers"); servers != nil && servers.Kind == yaml.SequenceNode {
 			for _, srv := range servers.Content {
 				srv = resolveYAMLAlias(srv)
-				inspectIstioTLSBlock(relPath, "Gateway", resName, yamlMappingValue(srv, "tls"), exempts, fp, assets, isTest)
+				inspectIstioTLSBlock(relPath, "Gateway", resName, yamlMappingValue(srv, "tls"), exempts, fp, assets, isTest, allowPositive)
 			}
 		}
 
 	case "istiooperator":
 		if meshCfg := yamlMappingValue(spec, "meshConfig"); meshCfg != nil {
-			inspectIstioMeshConfigNode(relPath, resName, meshCfg, exempts, fp, assets, isTest)
+			inspectIstioMeshConfigNode(relPath, resName, meshCfg, 0, exempts, fp, assets, isTest, allowPositive)
 		}
-		inspectIstioOperatorPilotEnv(relPath, resName, spec, pol, exempts, fp, assets, isTest)
+		inspectIstioOperatorPilotEnv(relPath, resName, spec, pol, exempts, fp, assets, isTest, allowPositive)
 	}
 }
 
-func inspectIstioPeerAuthMode(relPath, resName string, lineNo int, mode string, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+func inspectIstioPeerAuthMode(relPath, resName string, lineNo int, mode string, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest, allowPositive bool) {
 	upper := strings.ToUpper(strings.TrimSpace(mode))
 	switch upper {
 	case "STRICT":
-		fp.TLS.HasTLS13 = true
-		if assets != nil {
-			*assets = append(*assets, model.Asset{
-				BomRef:    fmt.Sprintf("proto:%s:%d:istio-mtls-%s", relPath, lineNo, resName),
-				Name:      "Istio PeerAuthentication STRICT mTLS",
-				AssetType: "protocol",
-				File:      relPath,
-				Line:      lineNo,
-				Posture:   model.PosturePQCReady,
-				Protocol:  &model.ProtocolDetails{Type: "mtls", Version: "STRICT"},
-			})
+		if allowPositive {
+			fp.TLS.HasTLS13 = true
+			if assets != nil {
+				*assets = append(*assets, model.Asset{
+					BomRef:    fmt.Sprintf("proto:%s:%d:istio-mtls-%s", relPath, lineNo, resName),
+					Name:      "Istio PeerAuthentication STRICT mTLS",
+					AssetType: "protocol",
+					File:      relPath,
+					Line:      lineNo,
+					Posture:   model.PosturePQCReady,
+					Protocol:  &model.ProtocolDetails{Type: "mtls", Version: "STRICT"},
+				})
+			}
 		}
 	case "PERMISSIVE", "DISABLE":
 		exempt, exemptNote := exempts.lookup(lineNo)
@@ -457,7 +448,7 @@ func inspectIstioPeerAuthMode(relPath, resName string, lineNo int, mode string, 
 	}
 }
 
-func inspectIstioTLSBlock(relPath, kind, resName string, tlsNode *yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+func inspectIstioTLSBlock(relPath, kind, resName string, tlsNode *yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest, allowPositive bool) {
 	tlsNode = resolveYAMLAlias(tlsNode)
 	if tlsNode == nil || tlsNode.Kind != yaml.MappingNode {
 		return
@@ -481,44 +472,33 @@ func inspectIstioTLSBlock(relPath, kind, resName string, tlsNode *yaml.Node, exe
 					ExemptNote:  exemptNote,
 					IsTest:      isTest,
 				})
-			} else if upper == "ISTIO_MUTUAL" && yamlMappingValue(tlsNode, "minProtocolVersion") == nil {
-				fp.TLS.HasTLS13 = true
-				if assets != nil {
-					*assets = append(*assets, model.Asset{
-						BomRef:    fmt.Sprintf("proto:%s:%d:istio-%s-%s", relPath, modeNode.Line, strings.ToLower(kind), resName),
-						Name:      fmt.Sprintf("Istio %s ISTIO_MUTUAL", kind),
-						AssetType: "protocol",
-						File:      relPath,
-						Line:      modeNode.Line,
-						Posture:   model.PosturePQCReady,
-						Protocol:  &model.ProtocolDetails{Type: "mtls", Version: "ISTIO_MUTUAL"},
-					})
-				}
 			}
 		}
 	}
 	if minNode := yamlMappingValue(tlsNode, "minProtocolVersion"); minNode != nil {
 		if minProto, ok := yamlPlainStringScalar(minNode); ok {
-			inspectIstioMinProtocol(relPath, kind, resName, minNode.Line, minProto, exempts, fp, assets, isTest)
+			inspectIstioMinProtocol(relPath, kind, resName, minNode.Line, minProto, exempts, fp, assets, isTest, allowPositive)
 		}
 	}
 }
 
-func inspectIstioMinProtocol(relPath, kind, resName string, lineNo int, rawVal string, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+func inspectIstioMinProtocol(relPath, kind, resName string, lineNo int, rawVal string, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest, allowPositive bool) {
 	upper := strings.ToUpper(strings.TrimSpace(rawVal))
 	switch upper {
 	case "TLSV1_3", "TLSV1.3":
-		fp.TLS.HasTLS13 = true
-		if assets != nil {
-			*assets = append(*assets, model.Asset{
-				BomRef:    fmt.Sprintf("proto:%s:%d:istio-%s-tls", relPath, lineNo, strings.ToLower(kind)),
-				Name:      fmt.Sprintf("Istio %s TLSv1.3", kind),
-				AssetType: "protocol",
-				File:      relPath,
-				Line:      lineNo,
-				Posture:   model.PosturePQCReady,
-				Protocol:  &model.ProtocolDetails{Type: "tls", Version: "1.3"},
-			})
+		if allowPositive {
+			fp.TLS.HasTLS13 = true
+			if assets != nil {
+				*assets = append(*assets, model.Asset{
+					BomRef:    fmt.Sprintf("proto:%s:%d:istio-%s-tls", relPath, lineNo, strings.ToLower(kind)),
+					Name:      fmt.Sprintf("Istio %s TLSv1.3", kind),
+					AssetType: "protocol",
+					File:      relPath,
+					Line:      lineNo,
+					Posture:   model.PosturePQCReady,
+					Protocol:  &model.ProtocolDetails{Type: "tls", Version: "1.3"},
+				})
+			}
 		}
 	case "TLSV1_0", "TLSV1_1", "TLSV1_2", "TLSV1.0", "TLSV1.1", "TLSV1.2", "TLS_AUTO":
 		exempt, exemptNote := exempts.lookup(lineNo)
@@ -539,19 +519,23 @@ func inspectIstioMinProtocol(relPath, kind, resName string, lineNo int, rawVal s
 	}
 }
 
-func inspectIstioMeshConfigNode(relPath, resName string, meshCfg *yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+func inspectIstioMeshConfigNode(relPath, resName string, meshCfg *yaml.Node, baseLineOffset int, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest, allowPositive bool) {
 	meshMTLS := yamlMappingValue(meshCfg, "meshMTLS")
 	if meshMTLS == nil {
 		return
 	}
 	if minNode := yamlMappingValue(meshMTLS, "minProtocolVersion"); minNode != nil {
 		if minProto, ok := yamlPlainStringScalar(minNode); ok {
-			inspectIstioMinProtocol(relPath, "meshMTLS", resName, minNode.Line, minProto, exempts, fp, assets, isTest)
+			lineNo := minNode.Line
+			if baseLineOffset > 0 {
+				lineNo = baseLineOffset + minNode.Line
+			}
+			inspectIstioMinProtocol(relPath, "meshMTLS", resName, lineNo, minProto, exempts, fp, assets, isTest, allowPositive)
 		}
 	}
 }
 
-func inspectIstioOperatorPilotEnv(relPath, resName string, spec *yaml.Node, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+func inspectIstioOperatorPilotEnv(relPath, resName string, spec *yaml.Node, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest, allowPositive bool) {
 	values := yamlMappingValue(spec, "values")
 	pilot := yamlMappingValue(values, "pilot")
 	env := yamlMappingValue(pilot, "env")
@@ -582,14 +566,14 @@ func inspectIstioOperatorPilotEnv(relPath, resName string, spec *yaml.Node, pol 
 				FingerprintID: "istio-ca-ecc:" + resName + ":" + val,
 				WeakPrefix:    fmt.Sprintf("Istio CA (%s) sets ECC_SIGNATURE_ALGORITHM=%q", resName, val),
 				Remediation:   "Configure Istio CA workload certificates with ECDSA P-384 stopgap or ML-DSA-65/87 once supported.",
-				AllowPositive: true,
+				AllowPositive: allowPositive,
 				IsTest:        isTest,
 			}, pol, exempts, fp, assets)
 		}
 	}
 }
 
-func scanMeshConfigMapDoc(relPath string, root *yaml.Node, origLines []string, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest bool) {
+func scanMeshConfigMapDoc(relPath string, root *yaml.Node, origLines []string, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest, allowPositive bool) {
 	dataNode := yamlMappingValue(root, "data")
 	if dataNode == nil || dataNode.Kind != yaml.MappingNode {
 		return
@@ -599,9 +583,12 @@ func scanMeshConfigMapDoc(relPath string, root *yaml.Node, origLines []string, p
 	// Istio mesh ConfigMap (`data.mesh` embedded YAML)
 	if meshValNode := yamlMappingValue(dataNode, "mesh"); meshValNode != nil {
 		if meshText, ok := yamlPlainStringScalar(meshValNode); ok && strings.Contains(meshText, "meshMTLS") {
-			if subDocs, err := parseYAMLDocuments([]byte(meshText)); err == nil && len(subDocs) > 0 {
-				if subRoot := unwrapYAMLDocument(subDocs[0]); subRoot != nil {
-					inspectIstioMeshConfigNode(relPath, resName, subRoot, exempts, fp, assets, isTest)
+			if subDocs, err := parseYAMLDocuments([]byte(meshText)); err == nil {
+				for _, subDoc := range subDocs {
+					if subRoot := unwrapYAMLDocument(subDoc); subRoot != nil {
+						subAllow := allowPositive && !yamlNodeHasDuplicateKeys(subRoot)
+						inspectIstioMeshConfigNode(relPath, resName, subRoot, meshValNode.Line, exempts, fp, assets, isTest, subAllow)
+					}
 				}
 			}
 		}
@@ -615,9 +602,36 @@ func scanMeshConfigMapDoc(relPath string, root *yaml.Node, origLines []string, p
 	}
 }
 
+// isSPIREServerContent reports whether data is a SPIRE Server HCL configuration
+// (either cleanly parsed with a top-level `server { trust_domain = ... }` block, or
+// a syntactically broken HCL file with uncommented `server {` and `trust_domain =` lines).
+// Comments or Nginx directives mentioning "trust_domain" do not match.
 func isSPIREServerContent(data []byte) bool {
-	s := string(data)
-	return strings.Contains(s, "trust_domain") && strings.Contains(s, "server")
+	s := string(stripUTF8BOM(data))
+	if !strings.Contains(s, "trust_domain") {
+		return false
+	}
+	hasServerBlock := false
+	hasTrustDomainAssign := false
+	for _, rawLine := range strings.Split(s, "\n") {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "//") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "server") {
+			rest := strings.TrimSpace(trimmed[len("server"):])
+			if strings.HasPrefix(rest, "{") {
+				hasServerBlock = true
+			}
+		}
+		if strings.HasPrefix(trimmed, "trust_domain") {
+			rest := strings.TrimSpace(trimmed[len("trust_domain"):])
+			if strings.HasPrefix(rest, "=") && !strings.HasSuffix(trimmed, ";") {
+				hasTrustDomainAssign = true
+			}
+		}
+	}
+	return hasServerBlock && hasTrustDomainAssign
 }
 
 // scanSPIREServerHCL parses standalone SPIRE server.conf / server.hcl files (or embedded ConfigMap snippets).
@@ -652,8 +666,8 @@ func scanSPIREServerHCL(relPath string, data []byte, origLines []string, pol pol
 		caKeyType := "ec-p256"
 		lineNo := int(blk.StartPoint().Row) + 1
 		if ktAttrs := hclBodyAttrs(blkBody, lang, data, "ca_key_type"); len(ktAttrs) > 0 {
-			val, ok := hclExprStaticString(ktAttrs[0].expr, lang, data)
-			if !ok {
+			val, ktOK := hclExprStaticString(ktAttrs[0].expr, lang, data)
+			if !ktOK {
 				continue
 			}
 			if trimmed := strings.TrimSpace(val); trimmed != "" {
@@ -704,7 +718,10 @@ func parseSPIRECAKeyType(raw string) (cloudAsymSpec, string, bool) {
 		return cloudAsymSpec{Kind: cloudAsymEC, Algo: "P-521", Curve: "P-521", Primitive: "signature"}, lower, true
 	case strings.HasPrefix(normUpper, "ML-DSA") || strings.HasPrefix(normUpper, "MLDSA") ||
 		strings.HasPrefix(normUpper, "SLH-DSA") || strings.HasPrefix(normUpper, "SLHDSA"):
-		return parsePQCSigCloudSpec(normUpper, raw), raw, true
+		if spec, ok := parsePQCSigCloudSpec(raw); ok {
+			return spec, spec.Algo, true
+		}
+		return cloudAsymSpec{}, "", false
 	default:
 		return cloudAsymSpec{}, "", false
 	}

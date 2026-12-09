@@ -11,7 +11,9 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,6 +28,8 @@ const (
 	maxJWKSRedirects = 5
 )
 
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
 // JWKSKeySummary captures one public signing key discovered from a live JWKS endpoint.
 type JWKSKeySummary struct {
 	Kid       string `json:"kid,omitempty"`
@@ -34,6 +38,7 @@ type JWKSKeySummary struct {
 	Use       string `json:"use,omitempty"`
 	Curve     string `json:"crv,omitempty"`
 	RSABits   int    `json:"rsa_bits,omitempty"`
+	NISTLevel int    `json:"nist_quantum_level,omitempty"`
 	Canonical string `json:"canonical"`
 	Posture   string `json:"posture"`
 	Reason    string `json:"reason,omitempty"`
@@ -103,6 +108,12 @@ func parseJWKSOrOIDCTarget(kind TargetKind, raw, rest string) (Target, error) {
 	port := u.Port()
 	if port == "" {
 		port = "443"
+	} else {
+		pNum, pErr := strconv.Atoi(port)
+		if pErr != nil || pNum < 1 || pNum > 65535 {
+			return Target{}, fmt.Errorf("invalid port %q in probe target %q", port, raw)
+		}
+		port = strconv.Itoa(pNum)
 	}
 	p := u.EscapedPath()
 	if kind == TargetOIDC {
@@ -126,8 +137,48 @@ func parseJWKSOrOIDCTarget(kind TargetKind, raw, rest string) (Target, error) {
 	}, nil
 }
 
-// ProbeJWKS fetches and evaluates a live JWKS or OIDC discovery endpoint over HTTPS.
-func ProbeJWKS(ctx context.Context, target Target, insecure bool, timeout time.Duration, pol policy.Policy) JWKSProbeResult {
+func isBlockedIMDSHostname(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	switch h {
+	case "metadata.google.internal", "metadata.goog", "instance-data",
+		"metadata.azure.internal", "metadata.azure.com", "169.254.169.254":
+		return true
+	}
+	return false
+}
+
+func isDisallowedSSRFIP(ip net.IP, allowLoopback bool) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+		return true
+	}
+	if ip.IsLoopback() {
+		return !allowLoopback
+	}
+	if ip.IsPrivate() {
+		return true
+	}
+	if addr, ok := netip.AddrFromSlice(ip); ok && cgnatPrefix.Contains(addr.Unmap()) {
+		return true
+	}
+	return false
+}
+
+func isExplicitLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+// JWKS fetches and evaluates a live JWKS or OIDC discovery endpoint over HTTPS.
+func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Duration, pol policy.Policy) JWKSProbeResult {
 	start := time.Now()
 	endpointURL := "https://" + target.Addr
 	res := JWKSProbeResult{
@@ -138,20 +189,64 @@ func ProbeJWKS(ctx context.Context, target Target, insecure bool, timeout time.D
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	client := &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
-				MinVersion:         tls.VersionTLS12,
-				InsecureSkipVerify: insecure, //nolint:gosec // explicit opt-in for internal/self-signed staging endpoints
-			},
+	parsedEndpoint, err := url.Parse(endpointURL)
+	if err != nil || parsedEndpoint.Hostname() == "" {
+		res.Error = fmt.Sprintf("invalid JWKS endpoint URL %q", endpointURL)
+		res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
+		return res
+	}
+	allowLoopback := isExplicitLoopbackHost(parsedEndpoint.Hostname())
+	baseDialer := &net.Dialer{Timeout: timeout}
+
+	tr := &http.Transport{
+		DisableKeepAlives: true,
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS12, // latis-exempt: diagnostic JWKS/OIDC prober must inspect legacy TLS 1.2 IdPs
+			InsecureSkipVerify: insecure,         //nolint:gosec // explicit opt-in for internal/self-signed staging endpoints
 		},
+		DialContext: func(dialCtx context.Context, network, address string) (net.Conn, error) {
+			host, port, splitErr := net.SplitHostPort(address)
+			if splitErr != nil {
+				return nil, splitErr
+			}
+			if isBlockedIMDSHostname(host) {
+				return nil, fmt.Errorf("refusing connection to blocked metadata host %q", host)
+			}
+			if ip := net.ParseIP(host); ip != nil {
+				if isDisallowedSSRFIP(ip, allowLoopback) {
+					return nil, fmt.Errorf("refusing connection to disallowed IP %s", ip.String())
+				}
+				return baseDialer.DialContext(dialCtx, network, net.JoinHostPort(ip.String(), port))
+			}
+			ips, lookupErr := net.DefaultResolver.LookupIPAddr(dialCtx, host)
+			if lookupErr != nil {
+				return nil, lookupErr
+			}
+			for _, ipAddr := range ips {
+				if isDisallowedSSRFIP(ipAddr.IP, allowLoopback) {
+					return nil, fmt.Errorf("refusing connection to host %q resolving to disallowed IP %s", host, ipAddr.IP.String())
+				}
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("no IP addresses resolved for %q", host)
+			}
+			return baseDialer.DialContext(dialCtx, network, net.JoinHostPort(ips[0].IP.String(), port))
+		},
+	}
+	defer tr.CloseIdleConnections()
+
+	client := &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= maxJWKSRedirects {
 				return fmt.Errorf("stopped after %d redirects", maxJWKSRedirects)
 			}
 			if !strings.EqualFold(req.URL.Scheme, "https") {
 				return fmt.Errorf("refusing redirect to non-HTTPS scheme %q", req.URL.Scheme)
+			}
+			if isBlockedIMDSHostname(req.URL.Hostname()) {
+				return fmt.Errorf("refusing redirect to metadata host %q", req.URL.Hostname())
 			}
 			return nil
 		},
@@ -167,8 +262,8 @@ func ProbeJWKS(ctx context.Context, target Target, insecure bool, timeout time.D
 	jwksBody := body
 	if target.Kind == TargetOIDC {
 		var disc oidcDiscoveryDoc
-		if err := json.Unmarshal(body, &disc); err != nil {
-			res.Error = fmt.Sprintf("parse OIDC discovery JSON: %v", err)
+		if unmarshalErr := json.Unmarshal(body, &disc); unmarshalErr != nil {
+			res.Error = fmt.Sprintf("parse OIDC discovery JSON: %v", unmarshalErr)
 			res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 			return res
 		}
@@ -180,15 +275,15 @@ func ProbeJWKS(ctx context.Context, target Target, insecure bool, timeout time.D
 			res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 			return res
 		}
-		jwksURL, parseErr := url.Parse(res.JWKSURI)
-		if parseErr != nil || !strings.EqualFold(jwksURL.Scheme, "https") || jwksURL.Hostname() == "" {
-			res.Error = fmt.Sprintf("invalid or non-HTTPS jwks_uri %q", res.JWKSURI)
+		jwksURL, parseErr := validateJWKSFollowURL(res.JWKSURI)
+		if parseErr != nil {
+			res.Error = parseErr.Error()
 			res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 			return res
 		}
-		jwksBody, err = fetchJWKSBytes(ctx, client, jwksURL.String())
+		jwksBody, err = fetchJWKSBytes(ctx, client, jwksURL)
 		if err != nil {
-			res.Error = fmt.Sprintf("fetch jwks_uri %s: %v", jwksURL.String(), err)
+			res.Error = fmt.Sprintf("fetch jwks_uri %s: %v", jwksURL, err)
 			res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 			return res
 		}
@@ -204,16 +299,34 @@ func ProbeJWKS(ctx context.Context, target Target, insecure bool, timeout time.D
 	// Handle case where a jwks:// target actually returned an OIDC discovery document.
 	if len(doc.Keys) == 0 && target.Kind == TargetJWKS {
 		var disc oidcDiscoveryDoc
-		if json.Unmarshal(jwksBody, &disc) == nil && disc.JWKSURI != "" {
+		if json.Unmarshal(jwksBody, &disc) == nil && strings.TrimSpace(disc.JWKSURI) != "" {
 			res.Issuer = strings.TrimSpace(disc.Issuer)
 			res.JWKSURI = strings.TrimSpace(disc.JWKSURI)
 			res.SupportedSigningAlgs = disc.IDTokenSigningAlgValuesSupported
-			if jwksURL, parseErr := url.Parse(res.JWKSURI); parseErr == nil && strings.EqualFold(jwksURL.Scheme, "https") && jwksURL.Hostname() != "" {
-				if fetched, fetchErr := fetchJWKSBytes(ctx, client, jwksURL.String()); fetchErr == nil {
-					_ = json.Unmarshal(fetched, &doc)
-				}
+			jwksURL, parseErr := validateJWKSFollowURL(res.JWKSURI)
+			if parseErr != nil {
+				res.Error = parseErr.Error()
+				res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
+				return res
+			}
+			fetched, fetchErr := fetchJWKSBytes(ctx, client, jwksURL)
+			if fetchErr != nil {
+				res.Error = fmt.Sprintf("fetch jwks_uri %s: %v", jwksURL, fetchErr)
+				res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
+				return res
+			}
+			if unmarshalErr := json.Unmarshal(fetched, &doc); unmarshalErr != nil {
+				res.Error = fmt.Sprintf("parse JWKS JSON from %s: %v", jwksURL, unmarshalErr)
+				res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
+				return res
 			}
 		}
+	}
+
+	if len(doc.Keys) == 0 && len(res.SupportedSigningAlgs) == 0 {
+		res.Error = "JWKS document contains no keys"
+		res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
+		return res
 	}
 
 	for _, k := range doc.Keys {
@@ -234,6 +347,17 @@ func ProbeJWKS(ctx context.Context, target Target, insecure bool, timeout time.D
 
 	res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 	return res
+}
+
+func validateJWKSFollowURL(raw string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Hostname() == "" {
+		return "", fmt.Errorf("invalid or non-HTTPS jwks_uri %q", raw)
+	}
+	if isBlockedIMDSHostname(u.Hostname()) {
+		return "", fmt.Errorf("refusing jwks_uri targeting metadata host %q", u.Hostname())
+	}
+	return u.String(), nil
 }
 
 func fetchJWKSBytes(ctx context.Context, client *http.Client, rawURL string) ([]byte, error) {
@@ -332,6 +456,7 @@ func evaluateJWKEntry(k jwkEntry, pol policy.Policy) JWKSKeySummary {
 		}
 	}
 	s.Posture = string(d.Posture)
+	s.NISTLevel = d.NISTLevel
 	s.Reason = d.Reason
 	return s
 }
@@ -387,13 +512,6 @@ func evaluateJWKSProbe(r JWKSProbeResult, pol policy.Policy, scan *model.ScanRes
 
 	for idx, k := range r.Keys {
 		posture := model.Posture(k.Posture)
-		level := 0
-		if posture == model.PosturePQCReady {
-			level = 3
-			if strings.Contains(strings.ToUpper(k.Canonical), "87") || strings.Contains(strings.ToUpper(k.Canonical), "256") {
-				level = 5
-			}
-		}
 		scan.Assets = append(scan.Assets, model.Asset{
 			BomRef:           fmt.Sprintf("alg:%s:jwk-%d", fileRef, idx),
 			Name:             fmt.Sprintf("JWKS %s (kid=%s)", k.Canonical, k.Kid),
@@ -401,7 +519,7 @@ func evaluateJWKSProbe(r JWKSProbeResult, pol policy.Policy, scan *model.ScanRes
 			Primitive:        "signature",
 			File:             fileRef,
 			Posture:          posture,
-			NISTQuantumLevel: level,
+			NISTQuantumLevel: k.NISTLevel,
 		})
 		if k.Reason != "" {
 			kidLabel := k.Kid
@@ -454,7 +572,7 @@ func extractJWKSTargets(relPath string, data []byte) []DiscoveredTarget {
 	}
 	var out []DiscoveredTarget
 	for _, doc := range docs {
-		walkYAMLForJWKSTargets(relPath, doc, false, 0, &out)
+		walkYAMLForJWKSTargets(relPath, doc, false, make(map[*yaml.Node]bool), 0, &out)
 	}
 	return out
 }
@@ -478,22 +596,34 @@ func decodeYAMLDocumentsForDiscover(data []byte) ([]*yaml.Node, error) {
 	return docs, nil
 }
 
-func walkYAMLForJWKSTargets(relPath string, node *yaml.Node, inJWTRules bool, depth int, out *[]DiscoveredTarget) {
+func walkYAMLForJWKSTargets(relPath string, node *yaml.Node, inJWTRules bool, active map[*yaml.Node]bool, depth int, out *[]DiscoveredTarget) {
 	if node == nil || depth > maxDiscoverYAMLDepth {
 		return
 	}
 	if node.Kind == yaml.AliasNode && node.Alias != nil {
-		node = node.Alias
+		if active[node.Alias] {
+			return
+		}
+		active[node.Alias] = true
+		defer delete(active, node.Alias)
+		walkYAMLForJWKSTargets(relPath, node.Alias, inJWTRules, active, depth+1, out)
+		return
 	}
 	switch node.Kind {
 	case yaml.DocumentNode, yaml.SequenceNode:
 		for _, ch := range node.Content {
-			walkYAMLForJWKSTargets(relPath, ch, inJWTRules, depth+1, out)
+			walkYAMLForJWKSTargets(relPath, ch, inJWTRules, active, depth+1, out)
 		}
 	case yaml.MappingNode:
 		for i := 0; i+1 < len(node.Content); i += 2 {
 			kNode := node.Content[i]
+			if kNode != nil && kNode.Kind == yaml.AliasNode && kNode.Alias != nil {
+				kNode = kNode.Alias
+			}
 			vNode := node.Content[i+1]
+			if vNode != nil && vNode.Kind == yaml.AliasNode && vNode.Alias != nil {
+				vNode = vNode.Alias
+			}
 			if kNode == nil || vNode == nil || kNode.Kind != yaml.ScalarNode {
 				continue
 			}
@@ -514,9 +644,10 @@ func walkYAMLForJWKSTargets(relPath string, node *yaml.Node, inJWTRules bool, de
 					}
 				}
 			} else {
-				walkYAMLForJWKSTargets(relPath, vNode, nextInJWTRules, depth+1, out)
+				walkYAMLForJWKSTargets(relPath, vNode, nextInJWTRules, active, depth+1, out)
 			}
 		}
+	case yaml.ScalarNode, yaml.AliasNode:
 	}
 }
 
@@ -536,9 +667,21 @@ func buildDiscoveredJWKSURL(kind TargetKind, rawURL, relPath string, line int) (
 	if !ok {
 		return DiscoveredTarget{}, false
 	}
+	if isBlockedIMDSHostname(host) {
+		return DiscoveredTarget{}, false
+	}
+	if ip := net.ParseIP(host); ip != nil && isDisallowedSSRFIP(ip, false) {
+		return DiscoveredTarget{}, false
+	}
 	port := u.Port()
 	if port == "" {
 		port = "443"
+	} else {
+		pNum, pErr := strconv.Atoi(port)
+		if pErr != nil || pNum < 1 || pNum > 65535 {
+			return DiscoveredTarget{}, false
+		}
+		port = strconv.Itoa(pNum)
 	}
 	rest := net.JoinHostPort(host, port) + u.EscapedPath()
 	if u.RawQuery != "" {

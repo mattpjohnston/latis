@@ -183,4 +183,35 @@ jobs:
 	if reason := scanner.VerifyFileRemediation("config/gpg.conf", []byte(gpgWeak), []byte("# cleared\n"), asymRules, hybrid); reason == "" {
 		t.Fatal("expected blanked gpg.conf to fail closed")
 	}
+
+	// Partial edit leaving weak rsa2048 alongside ml-dsa-65 must fail closed.
+	gpgPartial := "default-new-key-algo ml-dsa-65\ndefault-new-key-algo rsa2048\n"
+	if reason := scanner.VerifyFileRemediation("config/gpg.conf", []byte(gpgWeak), []byte(gpgPartial), asymRules, ql2027); reason == "" {
+		t.Fatal("expected partial gpg.conf edit leaving rsa2048 to fail closed")
+	}
+
+	// Digest-only gpg.conf remediation passes cleanly.
+	gpgDigestWeak := "personal-digest-preferences SHA1 SHA256\n"
+	gpgDigestFixed := "personal-digest-preferences SHA384 SHA512 # removed SHA1\n"
+	if reason := scanner.VerifyFileRemediation("config/gpg.conf", []byte(gpgDigestWeak), []byte(gpgDigestFixed), asymRules, hybrid); reason != "" {
+		t.Fatalf("expected digest-only gpg.conf remediation to pass, got %q", reason)
+	}
+
+	// GHA comment, echo-string, and if:false dead-branch spoofs must fail closed.
+	for name, spoof := range map[string]string{
+		"inline_comment": "name: R\non: push\njobs:\n  sign:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok # cosign sign --signing-algorithm ml-dsa-65 img\n",
+		"echo_string":    "name: R\non: push\njobs:\n  sign:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo \"cosign sign --signing-algorithm ml-dsa-65 img\"\n",
+		"dead_if_false":  "name: R\non: push\njobs:\n  sign:\n    runs-on: ubuntu-latest\n    steps:\n      - if: ${{ false }}\n        run: cosign sign --signing-algorithm ml-dsa-65 img\n",
+	} {
+		if reason := scanner.VerifyFileRemediation(".github/workflows/release.yml", []byte(ghaWeak), []byte(spoof), asymRules, ql2027); reason == "" {
+			t.Fatalf("expected GHA %s spoof to fail closed", name)
+		}
+	}
+
+	// UID containing "Default" must not false-positive when explicit nistp384 algo is passed.
+	ghaUIDDefault := "name: R\non: push\njobs:\n  sign:\n    runs-on: ubuntu-latest\n    steps:\n      - run: gpg --quick-generate-key \"Default Release Key <r@e.com>\" nistp384 sign never\n"
+	fpUID, _ := scanner.ScanFileBytes(".github/workflows/release.yml", []byte(ghaUIDDefault), hybrid, nil)
+	if len(fpUID.Findings) != 0 {
+		t.Fatalf("expected 0 findings for nistp384 GPG key with 'Default' in UID under hybrid, got %+v", fpUID.Findings)
+	}
 }

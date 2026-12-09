@@ -143,7 +143,7 @@ func VerifyFileRemediationWithTree(
 	}
 
 	if ruleSet[policy.RuleAsymWeak] {
-		if msg := verifyAsymRemediation(rel, basePosture, headAssets, pol); msg != "" {
+		if msg := verifyAsymRemediation(rel, basePosture, headPosture, headAssets, pol); msg != "" {
 			return msg
 		}
 	}
@@ -494,7 +494,12 @@ var cloudAsymRemediationKinds = []cloudAsymKindSpec{
 	},
 }
 
-func verifyAsymRemediation(rel string, basePosture model.FilePosture, headAssets []model.Asset, pol policy.Policy) string {
+func verifyAsymRemediation(rel string, basePosture, headPosture model.FilePosture, headAssets []model.Asset, pol policy.Policy) string {
+	for _, f := range headPosture.Findings {
+		if f.RuleID == policy.RuleAsymWeak && !f.Exempted {
+			return fmt.Sprintf("%s still has active asymmetric cryptography finding after remediation: %s", rel, f.Message)
+		}
+	}
 	var hadJWT, hadOtherAsym, hadAnyCloudAsym bool
 	matchedCloud := make([]bool, len(cloudAsymRemediationKinds))
 	for _, f := range basePosture.Findings {

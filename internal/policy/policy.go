@@ -102,8 +102,9 @@ func Default(name string) (Policy, error) {
 
 // Decision captures a pure cryptographic policy evaluation result.
 type Decision struct {
-	Posture model.Posture
-	Reason  string // non-empty when the asset violates policy
+	Posture   model.Posture
+	NISTLevel int
+	Reason    string // non-empty when the asset violates policy
 }
 
 // EvaluateRSA classifies an RSA key length under this policy.
@@ -150,11 +151,12 @@ func (p Policy) EvaluatePQCSig(name string, nistLevel int) Decision {
 			posture = model.PostureQuantumVulnerable
 		}
 		return Decision{
-			Posture: posture,
-			Reason:  fmt.Sprintf("%s is NIST level %d (< %s level %d)", name, nistLevel, p.Profile, p.MinPQCSigLevel),
+			Posture:   posture,
+			NISTLevel: nistLevel,
+			Reason:    fmt.Sprintf("%s is NIST level %d (< %s level %d)", name, nistLevel, p.Profile, p.MinPQCSigLevel),
 		}
 	}
-	return Decision{Posture: model.PosturePQCReady}
+	return Decision{Posture: model.PosturePQCReady, NISTLevel: nistLevel}
 }
 
 // EvaluatePQCKEM classifies a FIPS 203 post-quantum key encapsulation mechanism.
@@ -165,11 +167,12 @@ func (p Policy) EvaluatePQCKEM(name string, nistLevel int) Decision {
 			posture = model.PostureQuantumVulnerable
 		}
 		return Decision{
-			Posture: posture,
-			Reason:  fmt.Sprintf("%s is NIST level %d (< %s level %d)", name, nistLevel, p.Profile, p.MinPQCKEMLevel),
+			Posture:   posture,
+			NISTLevel: nistLevel,
+			Reason:    fmt.Sprintf("%s is NIST level %d (< %s level %d)", name, nistLevel, p.Profile, p.MinPQCKEMLevel),
 		}
 	}
-	return Decision{Posture: model.PosturePQCReady}
+	return Decision{Posture: model.PosturePQCReady, NISTLevel: nistLevel}
 }
 
 // IsCompliantPosture reports whether posture satisfies this policy profile.
@@ -222,6 +225,28 @@ func (p Policy) EvaluateTLSFlightBytes(serverFlightBytes int) (string, bool) {
 	}
 }
 
+// LookupPQCSigLevel maps exact FIPS 204 (ML-DSA) and FIPS 205 (SLH-DSA) parameter set names
+// to their canonical display name and NIST security category (1, 2, 3, or 5).
+func LookupPQCSigLevel(raw string) (canonical string, nistLevel int, ok bool) {
+	norm := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(raw), "_", "-"))
+	switch norm {
+	case "ML-DSA-44", "MLDSA44":
+		return "ML-DSA-44", 2, true
+	case "ML-DSA-65", "MLDSA65":
+		return "ML-DSA-65", 3, true
+	case "ML-DSA-87", "MLDSA87":
+		return "ML-DSA-87", 5, true
+	case "SLH-DSA-128", "SLH-DSA-SHA2-128S", "SLH-DSA-SHA2-128F", "SLH-DSA-SHAKE-128S", "SLH-DSA-SHAKE-128F":
+		return strings.TrimSpace(raw), 1, true
+	case "SLH-DSA-192", "SLH-DSA-SHA2-192S", "SLH-DSA-SHA2-192F", "SLH-DSA-SHAKE-192S", "SLH-DSA-SHAKE-192F":
+		return strings.TrimSpace(raw), 3, true
+	case "SLH-DSA-256", "SLH-DSA-SHA2-256S", "SLH-DSA-SHA2-256F", "SLH-DSA-SHAKE-256S", "SLH-DSA-SHAKE-256F":
+		return strings.TrimSpace(raw), 5, true
+	default:
+		return "", 0, false
+	}
+}
+
 // EvaluateSigningAlg classifies a signing algorithm across PKI, container signing, GPG, and JWKS/OIDC.
 // Unrecognized inputs return an empty Decision (Posture == "").
 func (p Policy) EvaluateSigningAlg(alg string) Decision {
@@ -229,32 +254,10 @@ func (p Policy) EvaluateSigningAlg(alg string) Decision {
 	if trimmed == "" {
 		return Decision{}
 	}
+	if canon, level, ok := LookupPQCSigLevel(trimmed); ok {
+		return p.EvaluatePQCSig(canon, level)
+	}
 	norm := strings.ToUpper(strings.ReplaceAll(trimmed, "_", "-"))
-
-	if strings.HasPrefix(norm, "ML-DSA") || strings.HasPrefix(norm, "MLDSA") {
-		switch {
-		case strings.Contains(norm, "87"):
-			return p.EvaluatePQCSig("ML-DSA-87", 5)
-		case strings.Contains(norm, "65"):
-			return p.EvaluatePQCSig("ML-DSA-65", 3)
-		case strings.Contains(norm, "44"):
-			return p.EvaluatePQCSig("ML-DSA-44", 2)
-		default:
-			return p.EvaluatePQCSig("ML-DSA-65", 3)
-		}
-	}
-	if strings.HasPrefix(norm, "SLH-DSA") || strings.HasPrefix(norm, "SLHDSA") {
-		switch {
-		case strings.Contains(norm, "256"):
-			return p.EvaluatePQCSig(trimmed, 5)
-		case strings.Contains(norm, "192"):
-			return p.EvaluatePQCSig(trimmed, 3)
-		case strings.Contains(norm, "128"):
-			return p.EvaluatePQCSig(trimmed, 1)
-		default:
-			return p.EvaluatePQCSig(trimmed, 3)
-		}
-	}
 
 	switch norm {
 	case "RS256", "ES256", "PS256", "ES256K", "EDDSA", "ED25519", "ED448", "DSA",

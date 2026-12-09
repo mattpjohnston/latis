@@ -60,8 +60,8 @@ func TestLiveJWKSAndOIDCProbe(t *testing.T) {
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"issuer":                              srv.URL,
-			"jwks_uri":                            srv.URL + "/jwks-mixed.json",
+			"issuer":                                srv.URL,
+			"jwks_uri":                              srv.URL + "/jwks-mixed.json",
 			"id_token_signing_alg_values_supported": []string{"RS256", "ES384", "ML-DSA-65"},
 		})
 	})
@@ -82,6 +82,17 @@ func TestLiveJWKSAndOIDCProbe(t *testing.T) {
 			"keys": []map[string]any{
 				{"kty": "AKP", "kid": "pq-only", "use": "sig", "alg": "ML-DSA-65"},
 			},
+		})
+	})
+	mux.HandleFunc("/jwks-empty.json", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	})
+	mux.HandleFunc("/ssrf/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":   srv.URL,
+			"jwks_uri": "https://169.254.169.254/latest/meta-data",
 		})
 	})
 
@@ -128,10 +139,12 @@ func TestLiveJWKSAndOIDCProbe(t *testing.T) {
 		if f.RuleID != policy.RuleAsymWeak {
 			t.Fatalf("unexpected rule %s on JWKS finding: %+v", f.RuleID, f)
 		}
-		if f.Severity == model.SeverityError {
+		switch f.Severity {
+		case model.SeverityError:
 			errCount++
-		} else if f.Severity == model.SeverityWarning {
+		case model.SeverityWarning:
 			warnCount++
+		case model.SeverityNote:
 		}
 	}
 	if errCount != 1 || warnCount != 1 {
@@ -155,6 +168,20 @@ func TestLiveJWKSAndOIDCProbe(t *testing.T) {
 			t.Fatalf("under quantum-leap-2027 all JWKS/OIDC findings should elevate to error, got %+v", f)
 		}
 	}
+
+	// Empty {} JWKS must fail closed.
+	emptyTarget, _ := probe.ParseTarget("jwks://" + hostPort + "/jwks-empty.json")
+	repEmpty := probe.JWKS(t.Context(), emptyTarget, true, 3*time.Second, hybrid)
+	if repEmpty.Error == "" {
+		t.Fatal("expected empty {} JWKS document to fail closed with an error")
+	}
+
+	// OIDC jwks_uri targeting IMDS 169.254.169.254 must be refused.
+	ssrfTarget, _ := probe.ParseTarget("oidc://" + hostPort + "/ssrf")
+	repSSRF := probe.JWKS(t.Context(), ssrfTarget, true, 3*time.Second, hybrid)
+	if repSSRF.Error == "" {
+		t.Fatal("expected OIDC jwks_uri targeting IMDS 169.254.169.254 to be refused")
+	}
 }
 
 func TestDiscoverJWKSTargets(t *testing.T) {
@@ -170,6 +197,10 @@ spec:
     - issuer: http://insecure.acme.example
       jwksUri: https://169.254.169.254/latest/meta-data
     - jwksUri: https://localhost:8443/jwks.json
+    - jwksUri: https://[fd00:ec2::254]/latest/meta-data
+    - jwksUri: https://100.100.100.200/latest/meta-data
+    - jwksUri: https://metadata.google.internal/computeMetadata/v1/
+    - jwksUri: https://10.0.0.1/jwks.json
 `
 	if err := os.MkdirAll(filepath.Join(dir, "mesh"), 0o750); err != nil {
 		t.Fatal(err)

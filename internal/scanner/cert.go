@@ -89,12 +89,10 @@ type CertInfo struct {
 	Vulnerability string
 }
 
-// isMTCOID identifies Merkle Tree Certificate (IETF PLANTS / Let's Encrypt TAI / experimental MTC) OIDs.
+// isMTCOID identifies Merkle Tree Certificate (IETF PLANTS / Let's Encrypt TAI / Cloudflare MTC) OIDs.
 func isMTCOID(oid string) bool {
 	return strings.HasPrefix(oid, "1.3.6.1.4.1.44947.2.") ||
-		strings.HasPrefix(oid, "1.3.6.1.4.1.57683.") ||
-		oid == "1.3.6.1.5.5.7.1.35" ||
-		oid == "1.3.6.1.5.5.7.6.38"
+		strings.HasPrefix(oid, "1.3.6.1.4.1.44363.47.")
 }
 
 // InspectPEMCertificates parses all CERTIFICATE PEM blocks in data natively in Go.
@@ -121,27 +119,8 @@ func InspectPEMCertificates(data []byte, pol policy.Policy) []CertInfo {
 // including FIPS 204 ML-DSA, FIPS 205 SLH-DSA, and Merkle Tree Certificate (MTC) OIDs.
 func InspectDERCertificate(der []byte, pol policy.Policy) (CertInfo, bool) {
 	var raw rawCertificate
-	if _, err := asn1.Unmarshal(der, &raw); err != nil {
-		return CertInfo{}, false
-	}
-
-	keyOID := raw.TBS.SPKI.Algorithm.Algorithm.String()
-	sigOID := raw.SigAlg.Algorithm.String()
-
-	var subj, iss pkix.Name
-	subj.FillFromRDNSequence(&raw.TBS.Subject)
-	iss.FillFromRDNSequence(&raw.TBS.Issuer)
-
-	info := CertInfo{
-		Subject:   subj.String(),
-		Issuer:    iss.String(),
-		NotBefore: raw.TBS.Validity.NotBefore.UTC(),
-		NotAfter:  raw.TBS.Validity.NotAfter.UTC(),
-		KeyOID:    keyOID,
-		SigOID:    sigOID,
-		SigAlgo:   sigOID,
-	}
-
+	var info CertInfo
+	var keyOID, sigOID string
 	seenMTC := make(map[string]bool)
 	recordMTC := func(oid string) {
 		if isMTCOID(oid) && !seenMTC[oid] {
@@ -150,32 +129,64 @@ func InspectDERCertificate(der []byte, pol policy.Policy) (CertInfo, bool) {
 			info.IsMTC = true
 		}
 	}
-	recordMTC(sigOID)
-	recordMTC(raw.TBS.SigAlg.Algorithm.String())
-	for _, ext := range raw.TBS.Extensions {
-		oid := ext.Id.String()
-		info.ExtensionOIDs = append(info.ExtensionOIDs, oid)
-		recordMTC(oid)
-	}
 
-	if pqc, ok := pqcSigOIDs[keyOID]; ok {
-		info.KeyAlgo = pqc.Name
-		info.NISTLevel = pqc.Level
-		info.IsMLDSA = strings.HasPrefix(pqc.Name, "ML-DSA")
-		info.IsSLHDSA = strings.HasPrefix(pqc.Name, "SLH-DSA")
-		if sigPQC, ok := pqcSigOIDs[sigOID]; ok {
-			info.SigAlgo = sigPQC.Name
-		} else if isMTCOID(sigOID) {
-			info.SigAlgo = "MTC-Signatureless(" + sigOID + ")"
+	if _, err := asn1.Unmarshal(der, &raw); err == nil {
+		keyOID = raw.TBS.SPKI.Algorithm.Algorithm.String()
+		sigOID = raw.SigAlg.Algorithm.String()
+
+		var subj, iss pkix.Name
+		subj.FillFromRDNSequence(&raw.TBS.Subject)
+		iss.FillFromRDNSequence(&raw.TBS.Issuer)
+
+		info = CertInfo{
+			Subject:   subj.String(),
+			Issuer:    iss.String(),
+			NotBefore: raw.TBS.Validity.NotBefore.UTC(),
+			NotAfter:  raw.TBS.Validity.NotAfter.UTC(),
+			KeyOID:    keyOID,
+			SigOID:    sigOID,
+			SigAlgo:   sigOID,
 		}
-		d := pol.EvaluatePQCSig(pqc.Name, pqc.Level)
-		info.Posture = d.Posture
-		info.Vulnerability = d.Reason
-		return info, true
+		recordMTC(sigOID)
+		recordMTC(raw.TBS.SigAlg.Algorithm.String())
+		for _, ext := range raw.TBS.Extensions {
+			oid := ext.Id.String()
+			info.ExtensionOIDs = append(info.ExtensionOIDs, oid)
+			recordMTC(oid)
+		}
+
+		if pqc, ok := pqcSigOIDs[keyOID]; ok {
+			info.KeyAlgo = pqc.Name
+			info.NISTLevel = pqc.Level
+			info.IsMLDSA = strings.HasPrefix(pqc.Name, "ML-DSA")
+			info.IsSLHDSA = strings.HasPrefix(pqc.Name, "SLH-DSA")
+			d := pol.EvaluatePQCSig(pqc.Name, pqc.Level)
+			info.Posture = d.Posture
+			info.Vulnerability = d.Reason
+
+			if sigPQC, ok := pqcSigOIDs[sigOID]; ok {
+				info.SigAlgo = sigPQC.Name
+				if info.Vulnerability == "" {
+					if sigDec := pol.EvaluatePQCSig(sigPQC.Name, sigPQC.Level); sigDec.Reason != "" {
+						info.Posture = sigDec.Posture
+						info.Vulnerability = "issuer signature " + sigDec.Reason
+					}
+				}
+			} else if isMTCOID(sigOID) {
+				info.SigAlgo = "MTC-Signatureless(" + sigOID + ")"
+			} else if info.Vulnerability == "" && !pol.AllowClassicalStopgap && sigOID != "" {
+				info.Posture = model.PostureQuantumVulnerable
+				info.Vulnerability = fmt.Sprintf("PQC certificate signed by non-PQC issuer signature OID %s under %s", sigOID, pol.Profile)
+			}
+			return info, true
+		}
 	}
 
 	cert, err := x509.ParseCertificate(der)
 	if err != nil {
+		if keyOID == "" {
+			return CertInfo{}, false
+		}
 		info.KeyAlgo = "OID:" + keyOID
 		info.Posture = model.PostureQuantumVulnerable
 		info.Vulnerability = fmt.Sprintf("unrecognized public key OID %s", keyOID)
@@ -186,7 +197,16 @@ func InspectDERCertificate(der []byte, pol policy.Policy) (CertInfo, bool) {
 	info.Issuer = cert.Issuer.String()
 	info.NotBefore = cert.NotBefore.UTC()
 	info.NotAfter = cert.NotAfter.UTC()
-	info.SigAlgo = cert.SignatureAlgorithm.String()
+	for _, ext := range cert.Extensions {
+		recordMTC(ext.Id.String())
+	}
+	if cert.SignatureAlgorithm != x509.UnknownSignatureAlgorithm {
+		info.SigAlgo = cert.SignatureAlgorithm.String()
+	} else if sigPQC, ok := pqcSigOIDs[sigOID]; ok {
+		info.SigAlgo = sigPQC.Name
+	} else if isMTCOID(sigOID) {
+		info.SigAlgo = "MTC-Signatureless(" + sigOID + ")"
+	}
 
 	switch pub := cert.PublicKey.(type) {
 	case *rsa.PublicKey:

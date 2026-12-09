@@ -263,4 +263,32 @@ data:
 	if len(fpCM.Findings) != 1 || fpCM.Findings[0].RuleID != policy.RuleAsymWeak {
 		t.Fatalf("expected 1 RuleAsymWeak for SPIRE ConfigMap rsa-2048, got %+v", fpCM.Findings)
 	}
+
+	// Nginx config mentioning trust_domain in a comment must NOT be misrouted to SPIRE.
+	nginxWithComment := `server {
+  # trust_domain = "not-spire"
+  listen 443 ssl;
+  ssl_protocols TLSv1.2;
+}
+`
+	var nginxAssets []model.Asset
+	fpNginx, _ := scanner.ScanFileBytes("nginx/site.conf", []byte(nginxWithComment), hybrid, &nginxAssets)
+	if !fpNginx.TLS.HasLegacyTLS {
+		t.Fatalf("expected Nginx config with trust_domain comment to still be scanned by Nginx scanner, got %+v", fpNginx)
+	}
+
+	// YAML duplicate-key spoof in cert-manager must fail closed.
+	dupCert := `apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: api-tls
+spec:
+  privateKey:
+    algorithm: ML-DSA-65
+    algorithm: RSA
+    size: 2048
+`
+	if reason := scanner.VerifyFileRemediation("k8s/cert.yaml", []byte(defaultSpire), []byte(dupCert), asymRules, ql2027); reason == "" {
+		t.Fatal("expected duplicate-key cert-manager YAML spoof to fail closed")
+	}
 }
