@@ -234,7 +234,7 @@ func scanCertFile(relPath string, data []byte, pol policy.Policy, fp *model.File
 			},
 		)
 
-		if c.Posture == model.PostureQuantumVulnerable {
+		if c.Vulnerability != "" {
 			fp.Findings = append(fp.Findings, model.Finding{
 				Fingerprint: policy.Fingerprint(policy.RuleCertWeak, relPath, c.KeyAlgo+"|"+c.Subject),
 				RuleID:      policy.RuleCertWeak,
@@ -243,7 +243,7 @@ func scanCertFile(relPath string, data []byte, pol policy.Policy, fp *model.File
 				Message:     fmt.Sprintf("X.509 certificate '%s' uses %s (sig=%s, expires=%s)", c.Subject, c.Vulnerability, c.SigAlgo, c.NotAfter.Format("2006-01-02")),
 				Remediation: "Reissue private PKI/mTLS certificates with ML-DSA-65/87 (OpenSSL 3.5+); for public WebPKI prior to MTC GA (Feb 2027), use P-384 or RSA-3072 stopgap and track under NSA Action 6.",
 				Severity:    model.SeverityError,
-				Posture:     model.PostureQuantumVulnerable,
+				Posture:     c.Posture,
 			})
 		}
 	}

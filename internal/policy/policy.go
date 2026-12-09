@@ -17,6 +17,8 @@ type ProfileName string
 const (
 	// ProfileNSAHybrid2026 mirrors NSA PP-26-4956 (Dec 2026) and IETF RFC 9954/10024/10042.
 	ProfileNSAHybrid2026 ProfileName = "nsa-hybrid-2026"
+	// ProfileQuantumLeap2027 accelerates full PQ authentication, certificate, and signing targets ahead of end-of-2027.
+	ProfileQuantumLeap2027 ProfileName = "quantum-leap-2027"
 	// ProfileCNSA20 enforces strict NSA CNSA 2.0 (ML-KEM-1024, ML-DSA-87, no classical stopgaps).
 	ProfileCNSA20 ProfileName = "cnsa-2.0"
 )
@@ -42,6 +44,9 @@ type Policy struct {
 	AllowBareEd25519HostKey bool
 	WarnNilGoCurvePrefs     bool
 	RequireSSHPubkeyPinning bool
+	ElevateAuthFindings     bool
+	TLSFlightWarnBytes      int
+	TLSFlightHighRiskBytes  int
 }
 
 // Default returns the canonical Policy for a named profile.
@@ -58,6 +63,8 @@ func Default(name string) (Policy, error) {
 		MinRustlsMinor:          23,
 		MinRustlsPatch:          27,
 		RequireSSHPubkeyPinning: true,
+		TLSFlightWarnBytes:      4096,
+		TLSFlightHighRiskBytes:  10000,
 	}
 
 	switch ProfileName(strings.ToLower(strings.TrimSpace(name))) {
@@ -69,6 +76,16 @@ func Default(name string) (Policy, error) {
 		base.AllowSntrupFallback = true
 		base.AllowBareEd25519HostKey = true
 		return base, nil
+	case ProfileQuantumLeap2027:
+		base.Profile = ProfileQuantumLeap2027
+		base.MinPQCSigLevel = 3
+		base.MinPQCKEMLevel = 3
+		base.AllowClassicalStopgap = false
+		base.AllowSntrupFallback = false
+		base.AllowBareEd25519HostKey = false
+		base.WarnNilGoCurvePrefs = false
+		base.ElevateAuthFindings = true
+		return base, nil
 	case ProfileCNSA20:
 		base.Profile = ProfileCNSA20
 		base.MinPQCSigLevel = 5
@@ -79,7 +96,7 @@ func Default(name string) (Policy, error) {
 		base.WarnNilGoCurvePrefs = true
 		return base, nil
 	default:
-		return Policy{}, fmt.Errorf("unknown policy profile %q (valid: %s, %s)", name, ProfileNSAHybrid2026, ProfileCNSA20)
+		return Policy{}, fmt.Errorf("unknown policy profile %q (valid: %s, %s, %s)", name, ProfileNSAHybrid2026, ProfileQuantumLeap2027, ProfileCNSA20)
 	}
 }
 
@@ -164,6 +181,102 @@ func (p Policy) IsCompliantPosture(posture model.Posture) bool {
 		return p.AllowClassicalStopgap
 	default:
 		return false
+	}
+}
+
+// AuthFindingSeverity elevates authentication, certificate, and signing severities
+// when the active profile enforces accelerated PQ auth deadlines.
+func (p Policy) AuthFindingSeverity(defaultSev model.Severity) model.Severity {
+	if !p.ElevateAuthFindings {
+		return defaultSev
+	}
+	switch defaultSev {
+	case model.SeverityWarning:
+		return model.SeverityError
+	case model.SeverityNote:
+		return model.SeverityWarning
+	default:
+		return defaultSev
+	}
+}
+
+// EvaluateTLSFlightBytes classifies a TLS server handshake flight size for PQ MTU/middlebox risk.
+func (p Policy) EvaluateTLSFlightBytes(serverFlightBytes int) (string, bool) {
+	warnThreshold := p.TLSFlightWarnBytes
+	if warnThreshold <= 0 {
+		warnThreshold = 4096
+	}
+	highThreshold := p.TLSFlightHighRiskBytes
+	if highThreshold <= 0 {
+		highThreshold = 10000
+	}
+	switch {
+	case serverFlightBytes <= 0:
+		return "unknown", false
+	case serverFlightBytes >= highThreshold:
+		return "high", true
+	case serverFlightBytes >= warnThreshold:
+		return "moderate", true
+	default:
+		return "low", false
+	}
+}
+
+// EvaluateSigningAlg classifies a signing algorithm across PKI, container signing, GPG, and JWKS/OIDC.
+// Unrecognized inputs return an empty Decision (Posture == "").
+func (p Policy) EvaluateSigningAlg(alg string) Decision {
+	trimmed := strings.TrimSpace(alg)
+	if trimmed == "" {
+		return Decision{}
+	}
+	norm := strings.ToUpper(strings.ReplaceAll(trimmed, "_", "-"))
+
+	if strings.HasPrefix(norm, "ML-DSA") || strings.HasPrefix(norm, "MLDSA") {
+		switch {
+		case strings.Contains(norm, "87"):
+			return p.EvaluatePQCSig("ML-DSA-87", 5)
+		case strings.Contains(norm, "65"):
+			return p.EvaluatePQCSig("ML-DSA-65", 3)
+		case strings.Contains(norm, "44"):
+			return p.EvaluatePQCSig("ML-DSA-44", 2)
+		default:
+			return p.EvaluatePQCSig("ML-DSA-65", 3)
+		}
+	}
+	if strings.HasPrefix(norm, "SLH-DSA") || strings.HasPrefix(norm, "SLHDSA") {
+		switch {
+		case strings.Contains(norm, "256"):
+			return p.EvaluatePQCSig(trimmed, 5)
+		case strings.Contains(norm, "192"):
+			return p.EvaluatePQCSig(trimmed, 3)
+		case strings.Contains(norm, "128"):
+			return p.EvaluatePQCSig(trimmed, 1)
+		default:
+			return p.EvaluatePQCSig(trimmed, 3)
+		}
+	}
+
+	switch norm {
+	case "RS256", "ES256", "PS256", "ES256K", "EDDSA", "ED25519", "ED448", "DSA",
+		"ECDSA-P256", "P-256", "P256", "SECP256R1", "PRIME256V1", "NISTP256", "ECDSA-SHA2-NISTP256":
+		return Decision{
+			Posture: model.PostureQuantumVulnerable,
+			Reason:  fmt.Sprintf("classical signing algorithm %q is quantum-vulnerable", trimmed),
+		}
+	case "ES384", "ECDSA-P384", "P-384", "P384", "SECP384R1", "NISTP384", "ECDSA-SHA2-NISTP384":
+		return p.EvaluateECDSACurve("P-384")
+	case "ES512", "ECDSA-P521", "P-521", "P521", "SECP521R1", "NISTP521", "ECDSA-SHA2-NISTP521":
+		return p.EvaluateECDSACurve("P-521")
+	case "RS384", "RS512", "PS384", "PS512", "RSA-3072", "RSA3072":
+		return p.EvaluateRSA(3072)
+	case "RSA-4096", "RSA4096":
+		return p.EvaluateRSA(4096)
+	case "RSA-2048", "RSA2048", "RSA":
+		return p.EvaluateRSA(2048)
+	case "RSA-1024", "RSA1024":
+		return p.EvaluateRSA(1024)
+	default:
+		return Decision{}
 	}
 }
 

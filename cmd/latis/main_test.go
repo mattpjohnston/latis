@@ -903,3 +903,24 @@ func TestCLIProbeDiscover(t *testing.T) {
 		assertExitCode(t, runLatis(t, workDir, "probe", "--discover", filepath.Join(workDir, "missing-dir"), "--discover-only"), 1)
 	})
 }
+
+func TestCLIQuantumLeap2027PolicyEscalation(t *testing.T) {
+	repo := t.TempDir()
+	writeTestFile(t, repo, "etc/ssh/sshd_config", strings.Join([]string{
+		"KexAlgorithms mlkem768x25519-sha256",
+		"HostKeyAlgorithms ecdsa-sha2-nistp384",
+		"PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384",
+		"",
+	}, "\n"))
+
+	// Under nsa-hybrid-2026, P-384 SSH auth is an allowed stopgap.
+	resHybrid := runLatis(t, repo, "scan", ".", "--policy", "nsa-hybrid-2026", "--fail-on-error")
+	assertExitCode(t, resHybrid, 0)
+
+	// Under quantum-leap-2027, P-384 SSH auth is disallowed and elevated to error.
+	resQL := runLatis(t, repo, "scan", ".", "--policy", "quantum-leap-2027", "--fail-on-error")
+	assertExitCode(t, resQL, 1)
+	if !strings.Contains(resQL.stdout, `"severity": "error"`) || !strings.Contains(resQL.stdout, `"rule_id": "LATIS-SSH-002"`) {
+		t.Fatalf("expected elevated LATIS-SSH-002 error under quantum-leap-2027, got:\n%s", resQL.stdout)
+	}
+}

@@ -256,7 +256,7 @@ func evaluateTLSProbe(r verify.TLSProbeResult, pol policy.Policy, scan *model.Sc
 		if r.TLS12DowngradeAllowed {
 			sev := model.SeverityWarning
 			posture := model.PostureStopgap
-			if pol.Profile == policy.ProfileCNSA20 {
+			if pol.Profile == policy.ProfileCNSA20 || pol.ElevateAuthFindings {
 				sev = model.SeverityError
 				posture = model.PostureQuantumVulnerable
 			}
@@ -487,7 +487,7 @@ func evaluateSSHProbe(r SSHProbeResult, pol policy.Policy, scan *model.ScanResul
 				Line:        1,
 				Message:     fmt.Sprintf("Live SSH endpoint %s advertises quantum-vulnerable host key algorithms: %s", r.Target, hkJoined),
 				Remediation: "Migrate to OpenSSH 10.6+ composite ML-DSA host keys or `ecdsa-sha2-nistp384` interim stopgaps.",
-				Severity:    model.SeverityWarning,
+				Severity:    pol.AuthFindingSeverity(model.SeverityWarning),
 				Posture:     model.PostureQuantumVulnerable,
 			})
 		}
