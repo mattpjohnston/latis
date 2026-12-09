@@ -22,8 +22,10 @@ type TargetKind string
 
 // Supported TargetKind values.
 const (
-	TargetTLS TargetKind = "tls"
-	TargetSSH TargetKind = "ssh"
+	TargetTLS  TargetKind = "tls"
+	TargetSSH  TargetKind = "ssh"
+	TargetJWKS TargetKind = "jwks"
+	TargetOIDC TargetKind = "oidc"
 )
 
 // Target represents a validated live network endpoint to probe.
@@ -45,19 +47,21 @@ type Options struct {
 	Concurrency        int
 }
 
-// Report bundles raw TLS/SSH wire probes with a canonical ScanResult for CBOM, SARIF, and rollup.
+// Report bundles raw TLS/SSH/JWKS wire probes with a canonical ScanResult for CBOM, SARIF, and rollup.
 type Report struct {
 	Scan          *model.ScanResult       `json:"scan"`
 	Discovered    []DiscoveredTarget      `json:"discovered,omitempty"`
 	TLSProbes     []verify.TLSProbeResult `json:"tls_probes"`
 	SSHProbes     []SSHProbeResult        `json:"ssh_probes"`
+	JWKSProbes    []JWKSProbeResult       `json:"jwks_probes,omitempty"`
 	TargetsProbed int                     `json:"targets_probed"`
 	Reachable     int                     `json:"reachable"`
 	Unreachable   int                     `json:"unreachable"`
 }
 
 // ParseTarget validates and normalizes a live endpoint specification at the boundary.
-// Supported forms: "tls://host[:port]", "ssh://host[:port]", or "host[:port]" (defaults to tls).
+// Supported forms: "tls://host[:port]", "ssh://host[:port]", "jwks://host[:port][/path]",
+// "oidc://host[:port][/path]", or "host[:port]" (defaults to tls).
 func ParseTarget(raw string) (Target, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -78,8 +82,12 @@ func ParseTarget(raw string) (Target, error) {
 		case TargetSSH:
 			kind = TargetSSH
 			defaultPort = "22"
+		case TargetJWKS:
+			return parseJWKSOrOIDCTarget(TargetJWKS, raw, addr)
+		case TargetOIDC:
+			return parseJWKSOrOIDCTarget(TargetOIDC, raw, addr)
 		default:
-			return Target{}, fmt.Errorf("unsupported probe scheme %q (valid: tls, ssh)", scheme)
+			return Target{}, fmt.Errorf("unsupported probe scheme %q (valid: tls, ssh, jwks, oidc)", scheme)
 		}
 	}
 
@@ -157,9 +165,10 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 
 	start := time.Now()
 	type probeOutcome struct {
-		target Target
-		tlsRes *verify.TLSProbeResult
-		sshRes *SSHProbeResult
+		target  Target
+		tlsRes  *verify.TLSProbeResult
+		sshRes  *SSHProbeResult
+		jwksRes *JWKSProbeResult
 	}
 	outcomes := make([]probeOutcome, len(targets))
 
@@ -183,6 +192,9 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 				case TargetSSH:
 					r := SSH(ctx, t.Addr, opts.Timeout)
 					outcomes[idx] = probeOutcome{target: t, sshRes: &r}
+				case TargetJWKS, TargetOIDC:
+					r := ProbeJWKS(ctx, t, opts.InsecureSkipVerify, opts.Timeout, pol)
+					outcomes[idx] = probeOutcome{target: t, jwksRes: &r}
 				}
 			}
 		}()
@@ -200,6 +212,7 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 		Scan:          scan,
 		TLSProbes:     []verify.TLSProbeResult{},
 		SSHProbes:     []SSHProbeResult{},
+		JWKSProbes:    []JWKSProbeResult{},
 		TargetsProbed: len(targets),
 	}
 
@@ -221,6 +234,15 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 				rep.Reachable++
 			}
 			evaluateSSHProbe(*o.sshRes, pol, scan)
+		}
+		if o.jwksRes != nil {
+			rep.JWKSProbes = append(rep.JWKSProbes, *o.jwksRes)
+			if o.jwksRes.Error != "" {
+				rep.Unreachable++
+			} else {
+				rep.Reachable++
+			}
+			evaluateJWKSProbe(*o.jwksRes, pol, scan)
 		}
 	}
 

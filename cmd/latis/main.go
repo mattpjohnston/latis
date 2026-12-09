@@ -96,7 +96,7 @@ Usage:
   latis scan [path] [flags]      Inventory repo into CycloneDX 1.7 CBOM and SARIF 2.1.0
   latis diff [path] [flags]      PR posture-delta downgrade gate (base..head)
   latis verify [flags]           Live native Go TLS 1.3 ML-KEM probe, loopback test, and rootless sshd -T
-  latis probe [targets...]       Probe live TLS and SSH endpoints (or --discover <path>) into CycloneDX 1.7 CBOM and SARIF 2.1.0
+  latis probe [targets...]       Probe live TLS, SSH, and JWKS/OIDC endpoints (or --discover <path>) into CycloneDX 1.7 CBOM and SARIF 2.1.0
   latis plan [path] [flags]      Build dependency-ordered stacked-PR and infra remediation plan
   latis migrate [path] [flags]   Execute bounded, adversarially verified wave remediation steps
   latis init [path] [flags]      Generate thin adapters (agentskills, codex, claude, agy, copilot, github-actions, gitlab, grok-build)
@@ -264,7 +264,8 @@ func runVerify(ctx context.Context, args []string) (int, error) {
 
 func runProbe(ctx context.Context, args []string) (int, error) {
 	fs := flag.NewFlagSet("probe", flag.ContinueOnError)
-	targetCSV := fs.String("target", "", "comma-separated endpoints (tls://host:port, ssh://host:port, or host:port)")
+	targetCSV := fs.String("target", "", "comma-separated endpoints (tls://host:port, ssh://host:port, jwks://host/path, oidc://host, or host:port)")
+	jwksCSV := fs.String("jwks", "", "comma-separated JWKS or OIDC discovery URLs (https://..., jwks://..., oidc://...)")
 	targetsFile := fs.String("targets", "", "newline-delimited file of live probe targets")
 	discoverPath := fs.String("discover", "", "directory to scan for zero-config live TLS/SSH endpoints")
 	discoverOnly := fs.Bool("discover-only", false, "print discovered endpoints without dialing the network and exit 0")
@@ -356,6 +357,19 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 				continue
 			}
 			t, parseErr := probe.ParseTarget(item)
+			if parseErr != nil {
+				return 2, parseErr
+			}
+			appendTarget(t)
+		}
+	}
+	if *jwksCSV != "" {
+		for _, item := range strings.Split(*jwksCSV, ",") {
+			item = strings.TrimSpace(item)
+			if item == "" {
+				continue
+			}
+			t, parseErr := probe.ParseJWKSTarget(item)
 			if parseErr != nil {
 				return 2, parseErr
 			}

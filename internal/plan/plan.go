@@ -70,6 +70,7 @@ var canonicalBuckets = []bucketDef{
 	{id: "w3-app-asym", wave: 3, scope: ScopeRepoAuth, title: "Migrate classical asymmetric application cryptography", branch: "pqc/w3-app-asym"},
 	{id: "w3-live-certs", wave: 3, scope: ScopeLiveInfra, title: "Rotate quantum-vulnerable certificates on live TLS endpoints"},
 	{id: "w3-live-ssh-auth", wave: 3, scope: ScopeLiveInfra, title: "Harden host key algorithms on live SSH endpoints"},
+	{id: "w3-live-jwks", wave: 3, scope: ScopeLiveInfra, title: "Rotate classical signing keys on live JWKS and OIDC endpoints"},
 }
 
 // Build constructs a deterministic, dependency-ordered remediation plan from a ScanResult.
@@ -229,6 +230,7 @@ func RenderMarkdown(p *Plan) string {
 func classifyFinding(f model.Finding, hasRuntimeWave bool) string {
 	isLiveTLS := strings.HasPrefix(f.File, "tls://")
 	isLiveSSH := strings.HasPrefix(f.File, "ssh://")
+	isLiveJWKS := strings.HasPrefix(f.File, "jwks://") || strings.HasPrefix(f.File, "oidc://")
 
 	switch f.RuleID {
 	case policy.RuleDepFloor:
@@ -267,6 +269,9 @@ func classifyFinding(f model.Finding, hasRuntimeWave bool) string {
 		}
 		return "w3-ssh-auth"
 	case policy.RuleAsymWeak:
+		if isLiveJWKS {
+			return "w3-live-jwks"
+		}
 		return "w3-app-asym"
 	default:
 		return "w3-app-asym"

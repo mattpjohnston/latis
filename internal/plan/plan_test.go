@@ -113,3 +113,37 @@ func TestBuildCleanRepoEmptyPlan(t *testing.T) {
 		t.Fatalf("unexpected clean markdown:\n%s", md)
 	}
 }
+
+func TestBuildLiveJWKSPlanBucket(t *testing.T) {
+	scan := &model.ScanResult{
+		Repo:   "live-jwks",
+		Policy: "quantum-leap-2027",
+		ActiveFindings: []model.Finding{
+			{
+				RuleID:   policy.RuleAsymWeak,
+				File:     "jwks://auth.acme.example:443/.well-known/jwks.json",
+				Line:     1,
+				Severity: model.SeverityError,
+				Message:  "Live JWKS endpoint publishes RSA-2048 key",
+			},
+			{
+				RuleID:   policy.RuleAsymWeak,
+				File:     "oidc://auth.acme.example:443/.well-known/openid-configuration",
+				Line:     1,
+				Severity: model.SeverityError,
+				Message:  "Live OIDC endpoint advertises RS256",
+			},
+		},
+	}
+	p := plan.Build(scan, "main")
+	if p.TotalSteps != 1 {
+		t.Fatalf("expected 1 live JWKS step, got %+v", p)
+	}
+	step := p.Steps[0]
+	if step.ID != "w3-live-jwks" || step.Scope != plan.ScopeLiveInfra || step.Branch != "" {
+		t.Fatalf("unexpected live JWKS step: %+v", step)
+	}
+	if len(step.VerifyCmds) == 0 || !strings.HasPrefix(step.VerifyCmds[0], "latis probe ") {
+		t.Fatalf("expected latis probe verify command, got %v", step.VerifyCmds)
+	}
+}

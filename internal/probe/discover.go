@@ -79,6 +79,7 @@ var discoverRegistry = []discoverExtractor{
 	{kind: "terraform", matches: isDiscoverTerraformPath, extract: extractTerraformTargets},
 	{kind: "cloudformation", matches: isDiscoverYAMLOrJSONPath, extract: extractCloudFormationTargets},
 	{kind: "ssh", matches: isDiscoverSSHPath, extract: extractSSHTargets},
+	{kind: "jwks", matches: isDiscoverYAMLOrJSONPath, extract: extractJWKSTargets},
 }
 
 // Discover walks rootDir through a symlink-confined os.Root, runs format-specific
