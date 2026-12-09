@@ -32,6 +32,35 @@ const (
 	StatusSkipped  StepStatus = "skipped"
 )
 
+// ChallengerVerdict captures the structured decision from a fresh-context adversarial challenger.
+type ChallengerVerdict string
+
+// Supported ChallengerVerdict values.
+const (
+	VerdictConfirmed    ChallengerVerdict = "confirmed"
+	VerdictRejected     ChallengerVerdict = "rejected"
+	VerdictInconclusive ChallengerVerdict = "inconclusive"
+)
+
+// ChallengerFinding records one concrete issue raised by the adversarial challenger.
+type ChallengerFinding struct {
+	File     string `json:"file,omitempty"`
+	Line     int    `json:"line,omitempty"`
+	Issue    string `json:"issue"`
+	Evidence string `json:"evidence,omitempty"`
+}
+
+// ChallengerResult preserves the verdict and evidence from a fresh-context challenger review.
+type ChallengerResult struct {
+	Runner    string              `json:"runner,omitempty"`
+	Model     string              `json:"model,omitempty"`
+	Verdict   ChallengerVerdict   `json:"verdict"`
+	Summary   string              `json:"summary,omitempty"`
+	Issues    []ChallengerFinding `json:"issues,omitempty"`
+	RawOutput string              `json:"raw_output,omitempty"`
+	Error     string              `json:"error,omitempty"`
+}
+
 // AgentRequest carries the factual-tier step brief and execution bounds to an AgentRunner.
 type AgentRequest struct {
 	RepoRoot string
@@ -54,28 +83,32 @@ type AgentRunner interface {
 
 // Options configures a latis migrate run.
 type Options struct {
-	RepoRoot     string
-	Policy       policy.Policy
-	BaseBranch   string
-	PlanPath     string
-	Wave         int
-	StepID       string
-	Targets      []string
-	DryRun       bool
-	MaxRetries   int
-	AgentTimeout time.Duration
-	OpenPRs      bool
-	InstallGate  bool
-	Agent        string
-	AgentCmd     string
-	Model        string
-	PromptFile   string
-	Progress     io.Writer
+	RepoRoot        string
+	Policy          policy.Policy
+	BaseBranch      string
+	PlanPath        string
+	Wave            int
+	StepID          string
+	Targets         []string
+	DryRun          bool
+	MaxRetries      int
+	AgentTimeout    time.Duration
+	OpenPRs         bool
+	InstallGate     bool
+	Agent           string
+	AgentCmd        string
+	Model           string
+	Challenger      string
+	ChallengerCmd   string
+	ChallengerModel string
+	PromptFile      string
+	Progress        io.Writer
 
 	// Optional dependency hooks for hermetic testing. Nil uses standard OS defaults.
-	Runner   AgentRunner
-	LookPath func(file string) (string, error)
-	Getenv   func(key string) string
+	Runner           AgentRunner
+	ChallengerRunner AgentRunner
+	LookPath         func(file string) (string, error)
+	Getenv           func(key string) string
 }
 
 // CheckResult records one deterministic verification gate result for an attempt.
@@ -91,14 +124,15 @@ type CheckResult struct {
 
 // AttemptTrace preserves the full factual evidence trace of a single remediation attempt.
 type AttemptTrace struct {
-	Attempt            int           `json:"attempt"`
-	AgentOutput        string        `json:"agent_output,omitempty"`
-	AgentError         string        `json:"agent_error,omitempty"`
-	ChangedFiles       []string      `json:"changed_files,omitempty"`
-	Checks             []CheckResult `json:"checks"`
-	FailureFingerprint string        `json:"failure_fingerprint,omitempty"`
-	FailureSummary     string        `json:"failure_summary,omitempty"`
-	Passed             bool          `json:"passed"`
+	Attempt            int               `json:"attempt"`
+	AgentOutput        string            `json:"agent_output,omitempty"`
+	AgentError         string            `json:"agent_error,omitempty"`
+	ChangedFiles       []string          `json:"changed_files,omitempty"`
+	Checks             []CheckResult     `json:"checks"`
+	Challenger         *ChallengerResult `json:"challenger,omitempty"`
+	FailureFingerprint string            `json:"failure_fingerprint,omitempty"`
+	FailureSummary     string            `json:"failure_summary,omitempty"`
+	Passed             bool              `json:"passed"`
 }
 
 // StepReport captures the deterministic outcome and evidence trace for one plan step.
@@ -141,6 +175,7 @@ type Report struct {
 	Policy            string        `json:"policy"`
 	BaseBranch        string        `json:"base_branch"`
 	Runner            string        `json:"runner"`
+	Challenger        string        `json:"challenger,omitempty"`
 	DryRun            bool          `json:"dry_run"`
 	MaxRetries        int           `json:"max_retries"`
 	InstallGateBranch string        `json:"install_gate_branch,omitempty"`
@@ -179,6 +214,9 @@ func RenderMarkdown(r *Report) string {
 	fmt.Fprintf(&b, "- Policy: `%s`\n", r.Policy)
 	fmt.Fprintf(&b, "- Base branch: `%s`\n", r.BaseBranch)
 	fmt.Fprintf(&b, "- Runner: `%s`\n", r.Runner)
+	if r.Challenger != "" {
+		fmt.Fprintf(&b, "- Challenger: `%s`\n", r.Challenger)
+	}
 	fmt.Fprintf(&b, "- Max retries: %d\n", r.MaxRetries)
 	fmt.Fprintf(&b, "- Steps: %d total (%d verified, %d dry-run, %d plateau, %d failed, %d skipped)\n",
 		r.Summary.Total, r.Summary.Verified, r.Summary.DryRun, r.Summary.Plateau, r.Summary.Failed, r.Summary.Skipped)

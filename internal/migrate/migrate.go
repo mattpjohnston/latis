@@ -70,6 +70,11 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		return nil, err
 	}
 
+	challengerRunner, err := ResolveChallengerRunner(opts)
+	if err != nil {
+		return nil, err
+	}
+
 	report := &Report{
 		Repo:       opts.RepoRoot,
 		Policy:     string(opts.Policy.Profile),
@@ -77,6 +82,9 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		DryRun:     opts.DryRun,
 		MaxRetries: opts.MaxRetries,
 		Steps:      make([]StepReport, 0, len(steps)),
+	}
+	if challengerRunner != nil {
+		report.Challenger = challengerRunner.Name()
 	}
 
 	if opts.DryRun {
@@ -241,7 +249,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			}
 		}
 
-		executed := executeStep(ctx, opts, runner, step, scanRes, prompts, maxAttempts, primaryHead, protectedBaseBranches, initialPrimaryUntracked)
+		executed := executeStep(ctx, opts, runner, challengerRunner, step, scanRes, prompts, maxAttempts, primaryHead, protectedBaseBranches, initialPrimaryUntracked)
 		statusByID[step.ID] = executed.Status
 		if executed.Status == StatusPlateau || executed.Status == StatusFailed {
 			abortedWave[step.Wave] = step.ID
@@ -297,6 +305,7 @@ func executeStep(
 	ctx context.Context,
 	opts Options,
 	runner AgentRunner,
+	challengerRunner AgentRunner,
 	step plan.Step,
 	initialScan *model.ScanResult,
 	prompts PromptLayers,
@@ -505,6 +514,20 @@ func executeStep(
 		// did not move off attemptCommitSHA/attemptTreeSHA during verification) unconditionally.
 		if branchViolation := checkBranchBinding(ctx, opts.RepoRoot, wtDir, snap, attemptCommitSHA, attemptTreeSHA); branchViolation != "" {
 			return failStepAttempt(trace, "git-branch-integrity", branchViolation, true, true, agentErr)
+		}
+
+		if trace.Passed && challengerRunner != nil {
+			logProgress(opts.Progress, "latis migrate: step %s attempt %d/%d -> challenger review (%s)...", step.ID, attempt, maxAttempts, challengerRunner.Name())
+			chalRes, chalCheck := runChallengerAtCommit(ctx, opts, challengerRunner, step, attempt, baseSHA, attemptCommitSHA, checks)
+			trace.Challenger = &chalRes
+			trace.Checks = append(trace.Checks, chalCheck)
+			checks = trace.Checks
+			trace.Passed = trace.Passed && chalCheck.Passed
+
+			// Re-verify branch binding unconditionally after challenger execution.
+			if branchViolation := checkBranchBinding(ctx, opts.RepoRoot, wtDir, snap, attemptCommitSHA, attemptTreeSHA); branchViolation != "" {
+				return failStepAttempt(trace, "git-branch-integrity", branchViolation, true, true, agentErr)
+			}
 		}
 
 		if trace.Passed {

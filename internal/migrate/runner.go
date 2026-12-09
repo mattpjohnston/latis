@@ -70,10 +70,53 @@ func ResolveRunner(opts Options) (AgentRunner, error) {
 	}
 }
 
+// ResolveChallengerRunner selects an optional fresh-context adversarial challenger runner.
+// Returns (nil, nil) when no challenger is configured.
+func ResolveChallengerRunner(opts Options) (AgentRunner, error) {
+	if opts.ChallengerRunner == nil && strings.TrimSpace(opts.Challenger) == "" && strings.TrimSpace(opts.ChallengerCmd) == "" {
+		return nil, nil
+	}
+	if opts.ChallengerRunner != nil {
+		return opts.ChallengerRunner, nil
+	}
+	if strings.TrimSpace(opts.ChallengerCmd) != "" {
+		return NewCommandRunner(opts.ChallengerCmd), nil
+	}
+
+	lookPath := opts.LookPath
+	if lookPath == nil {
+		lookPath = exec.LookPath
+	}
+	getenv := opts.Getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+
+	challenger := strings.ToLower(strings.TrimSpace(opts.Challenger))
+	switch challenger {
+	case "claude", "codex", "opencode", "agy", "pi":
+		bin, err := lookPath(challenger)
+		if err != nil {
+			return nil, fmt.Errorf("challenger CLI %q not found on PATH: %w", challenger, err)
+		}
+		return NewReadOnlyCLIRunner(challenger, bin), nil
+	case "byok":
+		return ResolveBYOKRunner(opts.ChallengerModel, getenv, nil)
+	case "openai":
+		return NewOpenAIBYOKRunnerFromEnv(opts.ChallengerModel, getenv, nil)
+	case "anthropic":
+		return NewAnthropicBYOKRunnerFromEnv(opts.ChallengerModel, getenv, nil)
+	default:
+		valid := append(slices.Clone(CanonicalCLIAdapters), "byok", "openai", "anthropic")
+		return nil, fmt.Errorf("unknown --challenger %q (valid: %s)", opts.Challenger, strings.Join(valid, ", "))
+	}
+}
+
 // CLIRunner invokes an installed local coding-agent CLI directly with explicit argument slices.
 type CLIRunner struct {
-	adapter string
-	binPath string
+	adapter  string
+	binPath  string
+	readOnly bool
 }
 
 // NewCLIRunner returns a native CLI adapter for one of CanonicalCLIAdapters.
@@ -84,12 +127,24 @@ func NewCLIRunner(adapter, binPath string) *CLIRunner {
 	}
 }
 
+// NewReadOnlyCLIRunner returns a read-only native CLI adapter for adversarial challenger reviews.
+func NewReadOnlyCLIRunner(adapter, binPath string) *CLIRunner {
+	return &CLIRunner{
+		adapter:  adapter,
+		binPath:  binPath,
+		readOnly: true,
+	}
+}
+
 // Name returns the CLI adapter name.
 func (r *CLIRunner) Name() string {
 	return r.adapter
 }
 
-const attachedBriefInstruction = "Follow the remediation brief in the attached file."
+const (
+	attachedBriefInstruction = "Follow the remediation brief in the attached file."
+	readOnlyBriefInstruction = "Follow the read-only review brief in the attached file. Do not edit any files."
+)
 
 // Run writes the step brief to a temporary file, sets structured environment variables,
 // and executes the local agent CLI non-interactively in req.RepoRoot.
@@ -100,7 +155,7 @@ func (r *CLIRunner) Run(ctx context.Context, req AgentRequest) (AgentResponse, e
 	}
 	defer cleanup()
 
-	args, useStdin := buildCLIInvocation(r.adapter, promptPath, req.Model)
+	args, useStdin := buildCLIInvocation(r.adapter, promptPath, req.Model, r.readOnly)
 	cmd := exec.CommandContext(ctx, r.binPath, args...)
 	cmd.Dir = req.RepoRoot
 	cmd.Env = append(os.Environ(), stepEnv(req, promptPath, false)...)
@@ -116,42 +171,70 @@ func (r *CLIRunner) Run(ctx context.Context, req AgentRequest) (AgentResponse, e
 	return resp, nil
 }
 
-func buildCLIInvocation(adapter, promptPath, modelName string) ([]string, bool) {
+func buildCLIInvocation(adapter, promptPath, modelName string, readOnly bool) ([]string, bool) {
 	var args []string
 	switch adapter {
 	case "claude":
-		args = append(args, "-p", "--permission-mode", "acceptEdits", "--no-session-persistence")
+		permMode := "acceptEdits"
+		if readOnly {
+			permMode = "plan"
+		}
+		args = append(args, "-p", "--permission-mode", permMode, "--no-session-persistence")
 		if modelName != "" {
 			args = append(args, "--model", modelName)
 		}
 		return args, true
 	case "codex":
-		args = append(args, "exec", "--sandbox", "workspace-write", "--ephemeral", "--skip-git-repo-check")
+		sandboxMode := "workspace-write"
+		if readOnly {
+			sandboxMode = "read-only"
+		}
+		args = append(args, "exec", "--sandbox", sandboxMode, "--ephemeral", "--skip-git-repo-check")
 		if modelName != "" {
 			args = append(args, "--model", modelName)
 		}
 		args = append(args, "-")
 		return args, true
 	case "opencode":
-		args = append(args, "run", "--auto", "--archived")
+		if readOnly {
+			args = append(args, "run", "--archived")
+		} else {
+			args = append(args, "run", "--auto", "--archived")
+		}
 		if modelName != "" {
 			args = append(args, "--model", modelName)
 		}
-		args = append(args, "--file", promptPath, attachedBriefInstruction)
+		instruction := attachedBriefInstruction
+		if readOnly {
+			instruction = readOnlyBriefInstruction
+		}
+		args = append(args, "--file", promptPath, instruction)
 		return args, false
 	case "agy":
-		args = append(args, "--mode", "accept-edits", "--disable-slash-commands")
+		if readOnly {
+			args = append(args, "--sandbox", "--dangerously-skip-permissions", "--disable-slash-commands")
+		} else {
+			args = append(args, "--mode", "accept-edits", "--disable-slash-commands")
+		}
 		if modelName != "" {
 			args = append(args, "--model", modelName)
 		}
-		args = append(args, "-p", fmt.Sprintf("Read and follow the remediation brief at %s.", promptPath))
+		if readOnly {
+			args = append(args, "-p", fmt.Sprintf("Read and follow the review brief at %s. Do not edit any files.", promptPath))
+		} else {
+			args = append(args, "-p", fmt.Sprintf("Read and follow the remediation brief at %s.", promptPath))
+		}
 		return args, false
 	case "pi":
 		args = append(args, "-p", "--no-session")
 		if modelName != "" {
 			args = append(args, "--model", modelName)
 		}
-		args = append(args, "--", "@"+promptPath, attachedBriefInstruction)
+		instruction := attachedBriefInstruction
+		if readOnly {
+			instruction = readOnlyBriefInstruction
+		}
+		args = append(args, "--", "@"+promptPath, instruction)
 		return args, false
 	default:
 		if modelName != "" {
