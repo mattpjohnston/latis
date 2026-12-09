@@ -36,6 +36,15 @@ func TestLoopbackSelfTest(t *testing.T) {
 	if len(pqcRes.PeerCertChain) != 1 || len(pqcRes.PeerCertChainDER) != 1 {
 		t.Fatalf("expected 1 cert in loopback peer chain, got summaries=%d der=%d", len(pqcRes.PeerCertChain), len(pqcRes.PeerCertChainDER))
 	}
+	if pqcRes.ClientFlightBytes <= 0 || pqcRes.ServerFlightBytes <= 0 || pqcRes.TotalHandshakeBytes != pqcRes.ClientFlightBytes+pqcRes.ServerFlightBytes {
+		t.Fatalf("expected positive flight byte counters, got client=%d server=%d total=%d", pqcRes.ClientFlightBytes, pqcRes.ServerFlightBytes, pqcRes.TotalHandshakeBytes)
+	}
+	if pqcRes.CertChainBytes <= 0 || pqcRes.ServerFlightSegmentsEst < 1 || pqcRes.FlightMTURisk != "low" {
+		t.Fatalf("unexpected loopback flight metrics: chain=%d segs=%d risk=%q", pqcRes.CertChainBytes, pqcRes.ServerFlightSegmentsEst, pqcRes.FlightMTURisk)
+	}
+	if len(pqcRes.ServerExtensions) == 0 {
+		t.Fatalf("expected parsed ServerHello extensions on TLS 1.3 loopback, got none")
+	}
 	if classicRes.Error != "" {
 		t.Fatalf("unexpected classical probe error: %s", classicRes.Error)
 	}
@@ -189,5 +198,112 @@ func generateTwoCertChain(t *testing.T) tls.Certificate {
 	return tls.Certificate{
 		Certificate: [][]byte{leafDER, caDER},
 		PrivateKey:  leafKey,
+	}
+}
+
+func TestParseServerHelloExtensionsMTCAndCompression(t *testing.T) {
+	// Build a synthetic TLS 1.3 ServerHello record with supported_versions (0x002b),
+	// key_share (0x0033), compress_certificate (0x001b), and trust_anchors (0xca34).
+	var exts []byte
+	addExt := func(id uint16, payload []byte) {
+		exts = append(exts, byte(id>>8), byte(id), byte(len(payload)>>8), byte(len(payload)))
+		exts = append(exts, payload...)
+	}
+	addExt(verify.TLSExtSupportedVersions, []byte{0x03, 0x04})
+	addExt(verify.TLSExtKeyShare, []byte{0x11, 0xec, 0x00, 0x02, 0xaa, 0xbb})
+	addExt(verify.TLSExtCompressCertificate, []byte{0x00, 0x02})
+	addExt(verify.TLSExtTrustAnchors, []byte{0x00, 0x03, 0x01, 0x02, 0x03})
+
+	var body []byte
+	body = append(body, 0x03, 0x03) // legacy_version TLS 1.2
+	body = append(body, make([]byte, 32)...)
+	body = append(body, 0x00)       // session_id length 0
+	body = append(body, 0x13, 0x01) // TLS_AES_128_GCM_SHA256
+	body = append(body, 0x00)       // compression method null
+	body = append(body, byte(len(exts)>>8), byte(len(exts)))
+	body = append(body, exts...)
+
+	hs := make([]byte, 4+len(body))
+	hs[0] = 0x02 // server_hello
+	hs[1] = byte(len(body) >> 16)
+	hs[2] = byte(len(body) >> 8)
+	hs[3] = byte(len(body))
+	copy(hs[4:], body)
+
+	rec := make([]byte, 5+len(hs))
+	rec[0] = 0x16 // Handshake
+	rec[1] = 0x03
+	rec[2] = 0x03
+	rec[3] = byte(len(hs) >> 8)
+	rec[4] = byte(len(hs))
+	copy(rec[5:], hs)
+
+	got := verify.ParseServerHelloExtensions(rec)
+	want := []uint16{
+		verify.TLSExtSupportedVersions,
+		verify.TLSExtKeyShare,
+		verify.TLSExtCompressCertificate,
+		verify.TLSExtTrustAnchors,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("ParseServerHelloExtensions = %x, want %x", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("ext[%d] = 0x%04x, want 0x%04x", i, got[i], want[i])
+		}
+	}
+	if verify.FormatTLSExtensionID(verify.TLSExtTrustAnchors) != "trust_anchors" {
+		t.Fatalf("expected trust_anchors for 0xca34")
+	}
+	if verify.FormatTLSExtensionID(verify.TLSExtCompressCertificate) != "compress_certificate" {
+		t.Fatalf("expected compress_certificate for 0x001b")
+	}
+}
+
+func TestProbeTLSLargeFlightMTURisk(t *testing.T) {
+	// Generate a 4-certificate RSA-4096 chain so ServerFlightBytes > 4096 bytes.
+	key, err := rsa.GenerateKey(rand.Reader, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "large-flight.latis.local"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	largeChain := tls.Certificate{
+		Certificate: [][]byte{der, der, der, der},
+		PrivateKey:  key,
+	}
+
+	ln := startLoopbackTLSServer(t, &tls.Config{
+		Certificates:     []tls.Certificate{largeChain},
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
+	})
+
+	res := verify.ProbeTLS(t.Context(), ln.Addr().String(), true, 3*time.Second)
+	if res.Error != "" {
+		t.Fatalf("unexpected probe error: %s", res.Error)
+	}
+	if res.ServerFlightBytes < 4096 {
+		t.Fatalf("expected ServerFlightBytes >= 4096 for large chain, got %d", res.ServerFlightBytes)
+	}
+	if res.FlightMTURisk != "moderate" && res.FlightMTURisk != "high" {
+		t.Fatalf("expected moderate or high FlightMTURisk, got %q (bytes=%d)", res.FlightMTURisk, res.ServerFlightBytes)
+	}
+	if res.ServerFlightSegmentsEst < 3 {
+		t.Fatalf("expected >= 3 TCP MSS segments, got %d", res.ServerFlightSegmentsEst)
 	}
 }

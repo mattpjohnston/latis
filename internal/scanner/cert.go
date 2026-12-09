@@ -46,14 +46,17 @@ type rawCertificate struct {
 }
 
 type rawTBSCertificate struct {
-	Raw          asn1.RawContent
-	Version      int `asn1:"optional,explicit,default:0,tag:0"`
-	SerialNumber asn1.RawValue
-	SigAlg       pkix.AlgorithmIdentifier
-	Issuer       pkix.RDNSequence
-	Validity     rawValidity
-	Subject      pkix.RDNSequence
-	SPKI         rawSPKI
+	Raw           asn1.RawContent
+	Version       int `asn1:"optional,explicit,default:0,tag:0"`
+	SerialNumber  asn1.RawValue
+	SigAlg        pkix.AlgorithmIdentifier
+	Issuer        pkix.RDNSequence
+	Validity      rawValidity
+	Subject       pkix.RDNSequence
+	SPKI          rawSPKI
+	IssuerUnique  asn1.BitString   `asn1:"optional,tag:1"`
+	SubjectUnique asn1.BitString   `asn1:"optional,tag:2"`
+	Extensions    []pkix.Extension `asn1:"optional,explicit,tag:3"`
 }
 
 type rawValidity struct {
@@ -79,7 +82,19 @@ type CertInfo struct {
 	Posture       model.Posture
 	NISTLevel     int
 	IsMLDSA       bool
+	IsSLHDSA      bool
+	IsMTC         bool
+	MTCOIDs       []string
+	ExtensionOIDs []string
 	Vulnerability string
+}
+
+// isMTCOID identifies Merkle Tree Certificate (IETF PLANTS / Let's Encrypt TAI / experimental MTC) OIDs.
+func isMTCOID(oid string) bool {
+	return strings.HasPrefix(oid, "1.3.6.1.4.1.44947.2.") ||
+		strings.HasPrefix(oid, "1.3.6.1.4.1.57683.") ||
+		oid == "1.3.6.1.5.5.7.1.35" ||
+		oid == "1.3.6.1.5.5.7.6.38"
 }
 
 // InspectPEMCertificates parses all CERTIFICATE PEM blocks in data natively in Go.
@@ -95,14 +110,16 @@ func InspectPEMCertificates(data []byte, pol policy.Policy) []CertInfo {
 		if block.Type != "CERTIFICATE" {
 			continue
 		}
-		if info, ok := inspectDERCertificate(block.Bytes, pol); ok {
+		if info, ok := InspectDERCertificate(block.Bytes, pol); ok {
 			out = append(out, info)
 		}
 	}
 	return out
 }
 
-func inspectDERCertificate(der []byte, pol policy.Policy) (CertInfo, bool) {
+// InspectDERCertificate parses one DER-encoded X.509 certificate natively in Go,
+// including FIPS 204 ML-DSA, FIPS 205 SLH-DSA, and Merkle Tree Certificate (MTC) OIDs.
+func InspectDERCertificate(der []byte, pol policy.Policy) (CertInfo, bool) {
 	var raw rawCertificate
 	if _, err := asn1.Unmarshal(der, &raw); err != nil {
 		return CertInfo{}, false
@@ -125,12 +142,31 @@ func inspectDERCertificate(der []byte, pol policy.Policy) (CertInfo, bool) {
 		SigAlgo:   sigOID,
 	}
 
+	seenMTC := make(map[string]bool)
+	recordMTC := func(oid string) {
+		if isMTCOID(oid) && !seenMTC[oid] {
+			seenMTC[oid] = true
+			info.MTCOIDs = append(info.MTCOIDs, oid)
+			info.IsMTC = true
+		}
+	}
+	recordMTC(sigOID)
+	recordMTC(raw.TBS.SigAlg.Algorithm.String())
+	for _, ext := range raw.TBS.Extensions {
+		oid := ext.Id.String()
+		info.ExtensionOIDs = append(info.ExtensionOIDs, oid)
+		recordMTC(oid)
+	}
+
 	if pqc, ok := pqcSigOIDs[keyOID]; ok {
 		info.KeyAlgo = pqc.Name
 		info.NISTLevel = pqc.Level
 		info.IsMLDSA = strings.HasPrefix(pqc.Name, "ML-DSA")
+		info.IsSLHDSA = strings.HasPrefix(pqc.Name, "SLH-DSA")
 		if sigPQC, ok := pqcSigOIDs[sigOID]; ok {
 			info.SigAlgo = sigPQC.Name
+		} else if isMTCOID(sigOID) {
+			info.SigAlgo = "MTC-Signatureless(" + sigOID + ")"
 		}
 		d := pol.EvaluatePQCSig(pqc.Name, pqc.Level)
 		info.Posture = d.Posture
@@ -197,7 +233,7 @@ func canonicalCurveName(curve elliptic.Curve) string {
 func scanCertFile(relPath string, data []byte, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset) int {
 	certs := InspectPEMCertificates(data, pol)
 	for i, c := range certs {
-		if c.IsMLDSA {
+		if c.IsMLDSA || c.IsSLHDSA {
 			fp.Needs |= model.NeedMLDSADecode
 		}
 		algRef := fmt.Sprintf("alg:%s:%d:%s", relPath, i, strings.ToLower(c.KeyAlgo))

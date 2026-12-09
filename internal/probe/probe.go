@@ -2,7 +2,6 @@ package probe
 
 import (
 	"context"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -361,6 +360,30 @@ func evaluateTLSProbe(r verify.TLSProbeResult, pol policy.Policy, scan *model.Sc
 		})
 	}
 
+	if r.MTCActive {
+		scan.Assets = append(scan.Assets, model.Asset{
+			BomRef:           fmt.Sprintf("proto:%s:mtc", fileRef),
+			Name:             "Merkle Tree Certificate (MTC)",
+			AssetType:        "protocol",
+			File:             fileRef,
+			Posture:          model.PosturePQCReady,
+			NISTQuantumLevel: 3,
+			Protocol:         &model.ProtocolDetails{Type: "tls-mtc", Version: "draft-ietf-plants-merkle-tree-certs"},
+		})
+	}
+	if flightRisk, warn := pol.EvaluateTLSFlightBytes(r.ServerFlightBytes); warn {
+		scan.ActiveFindings = append(scan.ActiveFindings, model.Finding{
+			Fingerprint: policy.Fingerprint(policy.RuleCertWeak, fileRef, "live-tls-flight-mtu"),
+			RuleID:      policy.RuleCertWeak,
+			File:        fileRef,
+			Line:        1,
+			Message:     fmt.Sprintf("Live TLS server handshake flight on %s is %d bytes (~%d TCP MSS segments, %s MTU/middlebox risk; cert chain %d bytes)", r.Target, r.ServerFlightBytes, r.ServerFlightSegmentsEst, flightRisk, r.CertChainBytes),
+			Remediation: "Adopt Merkle Tree Certificates (draft-ietf-plants-merkle-tree-certs / TLS trust_anchors), enable RFC 8879 compress_certificate, or trim redundant intermediate certificates to keep PQ handshake flights within initial CWND.",
+			Severity:    model.SeverityWarning,
+			Posture:     model.PostureStopgap,
+		})
+	}
+
 	chainDER := r.PeerCertChainDER
 	if len(chainDER) == 0 && len(r.PeerCertDER) > 0 {
 		chainDER = [][]byte{r.PeerCertDER}
@@ -369,16 +392,18 @@ func evaluateTLSProbe(r verify.TLSProbeResult, pol policy.Policy, scan *model.Sc
 		if len(certDER) == 0 {
 			continue
 		}
-		pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
-		parsed := scanner.InspectPEMCertificates(pemBytes, pol)
-		if len(parsed) == 0 {
+		c, ok := scanner.InspectDERCertificate(certDER, pol)
+		if !ok {
 			continue
 		}
-		c := parsed[0]
 		scan.CertsInspected++
+		assetName := fmt.Sprintf("%s (%s)", c.Subject, c.KeyAlgo)
+		if c.IsMTC {
+			assetName += " [MTC]"
+		}
 		scan.Assets = append(scan.Assets, model.Asset{
 			BomRef:           fmt.Sprintf("cert:%s:%d", fileRef, chainIdx),
-			Name:             fmt.Sprintf("%s (%s)", c.Subject, c.KeyAlgo),
+			Name:             assetName,
 			AssetType:        "certificate",
 			OID:              c.KeyOID,
 			File:             fileRef,
