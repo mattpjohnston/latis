@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/odvcencio/gotreesitter"
@@ -19,7 +20,106 @@ import (
 	"github.com/mattpjohnston/latis/internal/policy"
 )
 
-var reMLDSAAlgName = regexp.MustCompile(`(?i)^ML-DSA-(44|65|87)$`)
+var (
+	reMLDSAAlgName = regexp.MustCompile(`(?i)^ML-DSA-(44|65|87)$`)
+	reMLKEMAlgName = regexp.MustCompile(`(?i)^ML-KEM(?:-(512|768|1024))?$`)
+
+	curveOIDTable = map[string]string{
+		"1.2.840.10045.3.1.7": "secp256r1",
+		"1.3.132.0.10":        "secp256k1",
+		"1.3.132.0.33":        "secp224r1",
+		"1.2.840.10045.3.1.1": "secp192r1",
+		"1.3.132.0.34":        "secp384r1",
+		"1.3.132.0.35":        "secp521r1",
+	}
+)
+
+const (
+	maxAppConstInt    = int64(1) << 30
+	maxAppConstStrLen = 4096
+)
+
+func concatBoundedAppStr(lhs, rhs string) (string, bool) {
+	if len(lhs) > maxAppConstStrLen || len(rhs) > maxAppConstStrLen || len(lhs)+len(rhs) > maxAppConstStrLen {
+		return "", false
+	}
+	return lhs + rhs, true
+}
+
+func inAppConstIntRange(v int64) bool {
+	return v >= -maxAppConstInt && v <= maxAppConstInt
+}
+
+func parseAppIntLiteral(raw string) (int64, bool) {
+	clean := strings.ReplaceAll(strings.TrimSpace(raw), "_", "")
+	if clean == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(clean, 0, 64)
+	if err != nil || !inAppConstIntRange(v) {
+		return 0, false
+	}
+	return v, true
+}
+
+func evalConstIntBinOp(op string, lhs, rhs int64) (int64, bool) {
+	if !inAppConstIntRange(lhs) || !inAppConstIntRange(rhs) {
+		return 0, false
+	}
+	var res int64
+	switch op {
+	case "+":
+		res = lhs + rhs
+	case "-":
+		res = lhs - rhs
+	case "*":
+		res = lhs * rhs
+	case "/", "//":
+		if rhs == 0 {
+			return 0, false
+		}
+		res = lhs / rhs
+		if op == "//" && (lhs < 0) != (rhs < 0) && lhs%rhs != 0 {
+			res--
+		}
+	case "<<":
+		if lhs < 0 || rhs < 0 || rhs > 30 {
+			return 0, false
+		}
+		res = lhs
+		for i := int64(0); i < rhs; i++ {
+			res *= 2
+			if !inAppConstIntRange(res) {
+				return 0, false
+			}
+		}
+	case ">>":
+		if lhs < 0 || rhs < 0 || rhs > 30 {
+			return 0, false
+		}
+		res = lhs
+		for i := int64(0); i < rhs; i++ {
+			res /= 2
+		}
+	case "**":
+		if rhs < 0 || rhs > 20 {
+			return 0, false
+		}
+		res = 1
+		for i := int64(0); i < rhs; i++ {
+			res *= lhs
+			if !inAppConstIntRange(res) {
+				return 0, false
+			}
+		}
+	default:
+		return 0, false
+	}
+	if !inAppConstIntRange(res) {
+		return 0, false
+	}
+	return res, true
+}
 
 func appLanguageForExt(ext string) *gotreesitter.Language {
 	switch ext {
@@ -187,6 +287,43 @@ func emitMLDSAAssetAndFinding(relPath string, lineNo int, rawAlg string, pol pol
 			RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
 			Message:     fmt.Sprintf("ML-DSA parameter set %s violates policy: %s", canonical, d.Reason),
 			Remediation: "Upgrade to `ML-DSA-87` (NIST level 5) when targeting strict CNSA 2.0.",
+			Severity:    model.SeverityError, Posture: d.Posture,
+			Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
+		})
+	}
+}
+
+func emitMLKEMAssetAndFinding(relPath string, lineNo int, rawAlg string, pol policy.Policy, exempts *fileExemptionCache, isTest, allowPositive bool, fp *model.FilePosture, assets *[]model.Asset) {
+	upper := strings.ToUpper(strings.TrimSpace(rawAlg))
+	level := 3
+	canonical := "ML-KEM-768"
+	switch {
+	case strings.Contains(upper, "1024"):
+		level = 5
+		canonical = "ML-KEM-1024"
+	case strings.Contains(upper, "512"):
+		level = 1
+		canonical = "ML-KEM-512"
+	case strings.Contains(upper, "768"):
+		level = 3
+		canonical = "ML-KEM-768"
+	}
+	d := pol.EvaluatePQCKEM(canonical, level)
+	if d.Reason == "" && !allowPositive {
+		return
+	}
+	*assets = append(*assets, model.Asset{
+		BomRef: fmt.Sprintf("alg:%s:%d:%s", relPath, lineNo, strings.ToLower(canonical)), Name: canonical,
+		AssetType: "algorithm", Primitive: "kem", File: relPath, Line: lineNo,
+		Posture: d.Posture, NISTQuantumLevel: level,
+	})
+	if d.Reason != "" {
+		exempt, exemptNote := exempts.lookup(lineNo)
+		fp.Findings = append(fp.Findings, model.Finding{
+			Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, "mlkem:"+canonical),
+			RuleID:      policy.RuleAsymWeak, File: relPath, Line: lineNo,
+			Message:     fmt.Sprintf("ML-KEM parameter set %s violates policy: %s", canonical, d.Reason),
+			Remediation: "Upgrade to `ML-KEM-1024` (NIST level 5) when targeting strict CNSA 2.0, or `ML-KEM-768`+ under hybrid policy.",
 			Severity:    model.SeverityError, Posture: d.Posture,
 			Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
 		})
