@@ -29,7 +29,11 @@ func scanIaCAndK8s(relPath string, data []byte, origLines []string, pol policy.P
 	case ".tf":
 		scanTerraformAWS(relPath, stripped, origLines, pol, fp, assets, isTest)
 	case ".hcl", ".conf":
-		scanSPIREServerHCL(relPath, stripped, origLines, pol, fp, assets, isTest, 0)
+		if strings.EqualFold(filepath.Base(relPath), "gpg.conf") {
+			scanGPGConf(relPath, origLines, pol, fp, assets, isTest)
+		} else {
+			scanSPIREServerHCL(relPath, stripped, origLines, pol, fp, assets, isTest, 0)
+		}
 	case ".json":
 		content := string(stripped)
 		if isCloudFormationJSONContent(content) {
@@ -44,6 +48,7 @@ func scanIaCAndK8s(relPath string, data []byte, origLines []string, pol policy.P
 			scanCloudFormationYAMLDocs(relPath, docs, origLines, pol, fp, assets, isTest)
 			scanK8sAndHelmYAMLDocs(relPath, docs, origLines, fp, assets, isTest)
 			scanPKIAndMeshYAMLDocs(relPath, docs, origLines, pol, fp, assets, isTest)
+			scanSigningYAMLDocs(relPath, docs, origLines, pol, fp, assets, isTest)
 			scanEnvoyYAMLDocs(relPath, docs, origLines, fp, assets, isTest)
 			scanTraefikYAMLDocs(relPath, docs, origLines, fp, assets, isTest)
 		} else {

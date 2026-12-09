@@ -122,6 +122,7 @@ type cloudAsymCheck struct {
 	FingerprintID string
 	WeakPrefix    string
 	Remediation   string
+	Severity      model.Severity // optional; defaults to SeverityError
 	AllowPositive bool
 	IsTest        bool
 }
@@ -151,6 +152,10 @@ func emitCloudAsymSpec(relPath string, chk cloudAsymCheck, pol policy.Policy, ex
 		})
 	}
 	if d.Reason != "" {
+		sev := chk.Severity
+		if sev == "" {
+			sev = model.SeverityError
+		}
 		exempt, exemptNote := exempts.lookup(chk.Line)
 		fp.Findings = append(fp.Findings, model.Finding{
 			Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, chk.FingerprintID),
@@ -159,7 +164,7 @@ func emitCloudAsymSpec(relPath string, chk cloudAsymCheck, pol policy.Policy, ex
 			Line:        chk.Line,
 			Message:     fmt.Sprintf("%s: %s", chk.WeakPrefix, d.Reason),
 			Remediation: chk.Remediation,
-			Severity:    model.SeverityError,
+			Severity:    sev,
 			Posture:     d.Posture,
 			Exempted:    exempt,
 			ExemptNote:  exemptNote,

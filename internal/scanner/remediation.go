@@ -483,6 +483,15 @@ var cloudAsymRemediationKinds = []cloudAsymKindSpec{
 		},
 		bomRefMarker: ":istio-ca-",
 	},
+	{
+		name: "container/code signing",
+		matchesFinding: func(lower string) bool {
+			return strings.Contains(lower, "signing") &&
+				(strings.Contains(lower, "cosign") || strings.Contains(lower, "sigstore") ||
+					strings.Contains(lower, "kyverno") || strings.Contains(lower, "gpg"))
+		},
+		bomRefMarker: ":signing-",
+	},
 }
 
 func verifyAsymRemediation(rel string, basePosture model.FilePosture, headAssets []model.Asset, pol policy.Policy) string {
