@@ -34,7 +34,17 @@ var (
 	}
 )
 
-const maxAppConstInt = int64(1) << 30
+const (
+	maxAppConstInt    = int64(1) << 30
+	maxAppConstStrLen = 4096
+)
+
+func concatBoundedAppStr(lhs, rhs string) (string, bool) {
+	if len(lhs) > maxAppConstStrLen || len(rhs) > maxAppConstStrLen || len(lhs)+len(rhs) > maxAppConstStrLen {
+		return "", false
+	}
+	return lhs + rhs, true
+}
 
 func inAppConstIntRange(v int64) bool {
 	return v >= -maxAppConstInt && v <= maxAppConstInt

@@ -1,6 +1,8 @@
 package scanner_test
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/mattpjohnston/latis/internal/model"
@@ -163,11 +165,23 @@ class Net {
 			wantFindings:  1,
 		},
 		{
-			name: "set_enabled_protocols_list_of_direct",
+			name: "set_enabled_protocols_fake_wrapper_rejected",
 			src: `import java.util.List;
 class Net {
   void connect(FakeWrapper w) {
     w.setEnabledProtocols(List.of("TLSv1.3"));
+  }
+}`,
+			wantTLS13:      false,
+			wantReadyAsset: false,
+		},
+		{
+			name: "set_enabled_protocols_list_of_ssl_params",
+			src: `import java.util.List;
+import javax.net.ssl.SSLParameters;
+class Net {
+  void connect(SSLParameters params) {
+    params.setEnabledProtocols(List.of("TLSv1.3"));
   }
 }`,
 			wantTLS13:      true,
@@ -511,6 +525,15 @@ public class Net {
   }
 }`,
 			},
+			{
+				name: "get_ssl_parameters_accessor",
+				src: `import javax.net.ssl.SSLSocket;
+public class Net {
+  void cfg(SSLSocket s) {
+    s.getSSLParameters().setEnabledProtocols(new String[] {"TLSv1.3"});
+  }
+}`,
+			},
 		}
 		for _, tc := range tlsFixes {
 			if msg := scanner.VerifyFileRemediation("app/Net.java", javaTLSBase, []byte(tc.src), []model.RuleID{policy.RuleTLSVersion}, hybrid); msg != "" {
@@ -528,6 +551,13 @@ public class Net {
 				src: `import java.security.KeyPairGenerator;
 public class Sign {
   KeyPairGenerator init() throws Exception { return KeyPairGenerator.getInstance("ML-DSA-87"); }
+}`,
+				pol: cnsa,
+			},
+			{
+				name: "fqn_java_security_kpg_mldsa87",
+				src: `public class Sign {
+  void init() throws Exception { java.security.KeyPairGenerator.getInstance("ML-DSA-87"); }
 }`,
 				pol: cnsa,
 			},
@@ -690,6 +720,63 @@ public class Net {
     SSLContext.getInstance("TLSv1.3");
   }
 `,
+			},
+			{
+				name: "object_receiver_set_enabled_protocols",
+				head: `public class Net {
+  void f() {
+    Object o = new Object();
+    o.setEnabledProtocols(new String[] {"TLSv1.3"});
+  }
+}`,
+			},
+			{
+				name: "parenthesized_fake_tls_receiver",
+				head: `public class Net {
+  static class FakeTLS { void setEnabledProtocols(String[] p) {} }
+  void f() { (new FakeTLS()).setEnabledProtocols(new String[] {"TLSv1.3"}); }
+}`,
+			},
+			{
+				name: "enhanced_for_fake_tls_receiver",
+				head: `public class Net {
+  static class FakeTLS { void setEnabledProtocols(String[] p) {} }
+  void f(java.util.List<FakeTLS> xs) {
+    for (FakeTLS t : xs) { t.setEnabledProtocols(new String[] {"TLSv1.3"}); }
+  }
+}`,
+			},
+			{
+				name: "try_with_resources_fake_tls_receiver",
+				head: `public class Net {
+  static class FakeTLS implements AutoCloseable {
+    void setEnabledProtocols(String[] p) {}
+    public void close() {}
+  }
+  void f() {
+    try (FakeTLS t = new FakeTLS()) { t.setEnabledProtocols(new String[] {"TLSv1.3"}); }
+  }
+}`,
+			},
+			{
+				name: "dead_branch_while_false",
+				head: `import javax.net.ssl.SSLContext;
+public class Net {
+  void f() throws Exception {
+    while (false) { SSLContext.getInstance("TLSv1.3"); }
+  }
+}`,
+			},
+			{
+				name: "dead_branch_for_false_and_1_eq_0",
+				head: `import javax.net.ssl.SSLContext;
+public class Net {
+  void f() throws Exception {
+    for (; false; ) { SSLContext.getInstance("TLSv1.3"); }
+    if (1 == 0) { SSLContext.getInstance("TLSv1.3"); }
+    boolean ok = false && (SSLContext.getInstance("TLSv1.3") != null);
+  }
+}`,
 			},
 		}
 		for _, tc := range cases {
@@ -927,6 +1014,48 @@ public class Sign {
 }`,
 				pol: hybrid,
 			},
+			{
+				name: "undeclared_kpg_does_not_inherit_other_kpg_ec",
+				head: `import java.security.KeyPairGenerator;
+public class Sign {
+  static class Holder { KeyPairGenerator kpg; }
+  void f(Holder other, Holder kpg) throws Exception {
+    other.kpg = KeyPairGenerator.getInstance("EC");
+    kpg.initialize(384);
+  }
+}`,
+				pol: hybrid,
+			},
+			{
+				name: "evil_fqn_keypairgenerator",
+				head: `public class Sign {
+  void f() {
+    com.evil.KeyPairGenerator.getInstance("ML-DSA-87");
+  }
+}`,
+				pol: cnsa,
+			},
+			{
+				name: "imported_evil_keypairgenerator",
+				head: `import com.evil.KeyPairGenerator;
+public class Sign {
+  void f() {
+    KeyPairGenerator.getInstance("ML-DSA-87");
+  }
+}`,
+				pol: cnsa,
+			},
+			{
+				name: "local_var_named_keypairgenerator",
+				head: `public class Sign {
+  static class Helper { Object getInstance(String a) { return null; } }
+  void f() {
+    Helper KeyPairGenerator = new Helper();
+    KeyPairGenerator.getInstance("ML-DSA-87");
+  }
+}`,
+				pol: cnsa,
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -943,6 +1072,41 @@ public class Sign {
 		fp, _ := scanner.ScanFileBytes("app/Broken.java", src, hybrid, &assets)
 		if len(fp.Findings) != 1 || fp.Findings[0].RuleID != policy.RuleTLSVersion || fp.Findings[0].Line != 5 {
 			t.Fatalf("expected 1 TLSv1.2 finding at line 5 despite syntax error + \\u000a, got %+v", fp.Findings)
+		}
+	})
+
+	t.Run("invalid_unicode_escape_not_decoded_and_const_string_growth_bounded", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("import javax.net.ssl.SSLContext;\npublic class Bound {\n")
+		sb.WriteString("  // \\u+02f\\u+02f invalid escape should stay literal\n")
+		sb.WriteString("  private static final String S0 = \"" + strings.Repeat("a", 64) + "\";\n")
+		for i := 1; i <= 24; i++ {
+			fmt.Fprintf(&sb, "  private static final String S%d = S%d + S%d;\n", i, i-1, i-1)
+		}
+		sb.WriteString("  void f() throws Exception { SSLContext.getInstance(S24); }\n}\n")
+
+		var assets []model.Asset
+		fp, _ := scanner.ScanFileBytes("app/Bound.java", []byte(sb.String()), hybrid, &assets)
+		if fp.TLS.HasTLS13 || len(assets) != 0 {
+			t.Fatalf("expected exponential const string chain to cap cleanly with 0 assets, got fp=%+v assets=%+v", fp.TLS, assets)
+		}
+		badEsc := []byte("public class BadEsc {\n  String s = \"\\u+123\";\n  void f() { \\u+02f\\u+02f SSLContext.getInstance(\"TLSv1.3\"); }\n}\n")
+		if msg := scanner.VerifyFileRemediation("app/BadEsc.java", javaTLSBase, badEsc, []model.RuleID{policy.RuleTLSVersion}, hybrid); msg == "" {
+			t.Fatal("expected invalid \\u+123 unicode escape to fail closed")
+		}
+
+		// Assigning `other.kpg = ...` must not poison an independent local `KeyPairGenerator kpg`.
+		iso := []byte(`import java.security.KeyPairGenerator;
+public class Sign {
+  static class Holder { KeyPairGenerator kpg; }
+  void f(Holder other) throws Exception {
+    other.kpg = KeyPairGenerator.getInstance("RSA");
+    KeyPairGenerator kpg = KeyPairGenerator.getInstance("EC");
+    kpg.initialize(384);
+  }
+}`)
+		if msg := scanner.VerifyFileRemediation("app/Sign.java", javaAsymBase, iso, []model.RuleID{policy.RuleAsymWeak}, hybrid); msg != "" {
+			t.Fatalf("expected local KeyPairGenerator kpg unaffected by other.kpg assignment, got: %s", msg)
 		}
 	})
 }

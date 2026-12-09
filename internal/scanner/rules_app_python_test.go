@@ -299,6 +299,50 @@ func TestPythonSSLContextAndTLSVersionRules(t *testing.T) {
 				name: "legacy_context_plus_minimum_version_tlsv1_3",
 				head: "import ssl\nctx = ssl.SSLContext(ssl.PROTOCOL_TLSv1_2)\nctx.minimum_version = ssl.TLSVersion.TLSv1_3\n",
 			},
+			{
+				name: "typed_splat_args_shadows_ssl",
+				head: "import ssl\ndef cfg(*ssl: object, ctx=None):\n    ctx.minimum_version = ssl.TLSVersion.TLSv1_3\n",
+			},
+			{
+				name: "typed_kw_splat_kwargs_shadows_ssl",
+				head: "import ssl\ndef cfg(ctx, **ssl: object):\n    ctx.minimum_version = ssl.TLSVersion.TLSv1_3\n",
+			},
+			{
+				name: "comprehension_shadows_ssl",
+				head: "import ssl\nout = [ctx for ssl in [fake] if (ctx.minimum_version := ssl.TLSVersion.TLSv1_3)]\n",
+			},
+			{
+				name: "class_body_import_ssl_does_not_leak_to_method",
+				head: "class Decoy:\n    import ssl\n    def cfg(self, ctx):\n        ctx.minimum_version = ssl.TLSVersion.TLSv1_3\n",
+			},
+			{
+				name: "class_body_wildcard_ssl_does_not_leak_to_method",
+				head: "class Decoy:\n    from ssl import *\n    def cfg(self, ctx):\n        ctx.minimum_version = TLSVersion.TLSv1_3\n",
+			},
+			{
+				name: "monkeypatch_before_import_shadows_ssl",
+				head: "def poison():\n    ssl.TLSVersion = object()\nimport ssl\nctx.minimum_version = ssl.TLSVersion.TLSv1_3\n",
+			},
+			{
+				name: "cryptography_from_import_as_tls_mod_shadows",
+				head: "import ssl as tls_mod\nfrom cryptography.hazmat.primitives.asymmetric import rsa as tls_mod\nctx.minimum_version = tls_mod.TLSVersion.TLSv1_3\n",
+			},
+			{
+				name: "delete_ssl_shadows",
+				head: "import ssl\ndel ssl\nctx.minimum_version = ssl.TLSVersion.TLSv1_3\n",
+			},
+			{
+				name: "import_dotted_ssl_fake_shadows_ssl",
+				head: "import ssl\nimport ssl.fake\nctx.minimum_version = ssl.TLSVersion.TLSv1_3\n",
+			},
+			{
+				name: "dead_branch_comparison_1_eq_0",
+				head: "import ssl\nif 1 == 0:\n    ctx.minimum_version = ssl.TLSVersion.TLSv1_3\n",
+			},
+			{
+				name: "dead_branch_empty_list_and_ternary",
+				head: "import ssl\nif []:\n    ctx.minimum_version = ssl.TLSVersion.TLSv1_3\nx = (ctx := ssl.TLSVersion.TLSv1_3) if False else None\n",
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				if msg := scanner.VerifyFileRemediation("app/tls.py", tlsBase, []byte(tc.head), []model.RuleID{policy.RuleTLSVersion}, hybrid); msg == "" {
@@ -510,6 +554,9 @@ class C:
 			{name: "dead_branch_curve_oid", head: "if not True:\n    curve_oid = \"1.3.132.0.34\"\n"},
 			{name: "note_inside_curve_func", head: "def get_curve():\n    note = \"1.3.132.0.34\"\n    return None\n"},
 			{name: "param_shadowed_oid_const", head: "RAW = \"1.3.132.0.34\"\ndef resolve(RAW):\n    return ObjectIdentifier(RAW)\n"},
+			{name: "instance_call_fake_object_identifier", head: "class Fake:\n    def ObjectIdentifier(self, x):\n        return None\nFake().ObjectIdentifier(\"1.3.132.0.34\")\n"},
+			{name: "shadowed_object_identifier_kwarg", head: "def ObjectIdentifier(oid=None):\n    return None\nObjectIdentifier(oid=\"1.3.132.0.34\")\n"},
+			{name: "shadowed_ec_class_secp384r1", head: "class ec:\n    @staticmethod\n    def SECP384R1():\n        return None\nec.SECP384R1()\n"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				if msg := scanner.VerifyFileRemediation("app/curves.py", oidBase, []byte(tc.head), []model.RuleID{policy.RuleAsymWeak}, hybrid); msg == "" {
@@ -687,6 +734,33 @@ func TestPythonBitshiftAndConstantFoldedRSA(t *testing.T) {
 		dFP, _ := scanner.ScanFileBytes("app/doc.py", concatDoc, hybrid, &dAssets)
 		if len(dFP.Findings) != 0 {
 			t.Fatalf("expected concatenated standalone docstring OID to be ignored, got %+v", dFP.Findings)
+		}
+
+		// Python `/` performs float division and must not fold as integer RSA key size; `//` does fold.
+		divSrc := []byte("from cryptography.hazmat.primitives.asymmetric import rsa\nkey = rsa.generate_private_key(public_exponent=65537, key_size=4096 / 2)\n")
+		var divAssets []model.Asset
+		divFP, _ := scanner.ScanFileBytes("app/div.py", divSrc, hybrid, &divAssets)
+		if len(divFP.Findings) != 0 || len(divAssets) != 0 {
+			t.Fatalf("expected Python float division 4096 / 2 not to fold as RSA-2048, got findings=%+v assets=%+v", divFP.Findings, divAssets)
+		}
+		floorDivSrc := []byte("from cryptography.hazmat.primitives.asymmetric import rsa\nkey = rsa.generate_private_key(public_exponent=65537, key_size=4096 // 2)\n")
+		var floorAssets []model.Asset
+		floorFP, _ := scanner.ScanFileBytes("app/floordiv.py", floorDivSrc, hybrid, &floorAssets)
+		if len(floorFP.Findings) != 1 || floorFP.Findings[0].RuleID != policy.RuleAsymWeak {
+			t.Fatalf("expected floor division 4096 // 2 to fold as RSA-2048 finding, got %+v", floorFP.Findings)
+		}
+
+		// Exponential constant string growth must remain bounded without OOM.
+		var oomSB strings.Builder
+		oomSB.WriteString("from cryptography import x509\nS0 = \"" + strings.Repeat("a", 64) + "\"\n")
+		for i := 1; i <= 24; i++ {
+			fmt.Fprintf(&oomSB, "S%d = S%d + S%d\n", i, i-1, i-1)
+		}
+		oomSB.WriteString("oid = x509.ObjectIdentifier(S24)\n")
+		var oomAssets []model.Asset
+		oomFP, _ := scanner.ScanFileBytes("app/oom.py", []byte(oomSB.String()), hybrid, &oomAssets)
+		if len(oomFP.Findings) != 0 || len(oomAssets) != 0 {
+			t.Fatalf("expected bounded string folding to emit 0 assets, got findings=%+v assets=%+v", oomFP.Findings, oomAssets)
 		}
 	})
 }

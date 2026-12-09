@@ -48,7 +48,7 @@ func decodeJavaUnicodeEscapes(src []byte) ([]byte, []int) {
 			for i < len(src) && src[i] == 'u' {
 				i++
 			}
-			if i+4 <= len(src) {
+			if i+4 <= len(src) && isJavaHexDigits(src[i:i+4]) {
 				if code, err := strconv.ParseInt(string(src[i:i+4]), 16, 32); err == nil && code >= 0 && code <= 0xFFFF {
 					for k := 0; k < bsCount-1; k++ {
 						out.WriteByte('\\')
@@ -99,21 +99,79 @@ type javaEnv struct {
 	strArrayConsts map[string][]string
 	constScopes    map[string]javaConstDecl
 	ambiguousNames map[string]bool
-	visiting       map[string]bool
+	constState     map[string]uint8
 	kpgAlgs        map[*gotreesitter.Node]map[string]string
 	kpgAmbiguous   map[*gotreesitter.Node]map[string]bool
 	varTypes       map[*gotreesitter.Node]map[string]string
 	declared       map[*gotreesitter.Node]map[string]bool
 }
 
+func isJavaHexDigits(b []byte) bool {
+	if len(b) != 4 {
+		return false
+	}
+	for _, c := range b {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+func javaCanonicalCryptoFullName(simple string) string {
+	switch simple {
+	case "SSLContext":
+		return "javax.net.ssl.SSLContext"
+	case "SSLSocket":
+		return "javax.net.ssl.SSLSocket"
+	case "SSLServerSocket":
+		return "javax.net.ssl.SSLServerSocket"
+	case "SSLParameters":
+		return "javax.net.ssl.SSLParameters"
+	case "SSLEngine":
+		return "javax.net.ssl.SSLEngine"
+	case "Signature":
+		return "java.security.Signature"
+	case "KeyPairGenerator":
+		return "java.security.KeyPairGenerator"
+	case "KEM":
+		return "javax.crypto.KEM"
+	case "ECGenParameterSpec":
+		return "java.security.spec.ECGenParameterSpec"
+	case "RSAKeyGenParameterSpec":
+		return "java.security.spec.RSAKeyGenParameterSpec"
+	default:
+		return ""
+	}
+}
+
+func isJavaCanonicalCryptoClass(simple, full string) bool {
+	want := javaCanonicalCryptoFullName(simple)
+	return want != "" && want == full
+}
+
 func isJavaTrackedCryptoType(name string) bool {
-	switch name {
-	case "SSLContext", "KeyPairGenerator", "ECGenParameterSpec", "RSAKeyGenParameterSpec",
-		"Signature", "KEM", "SSLSocket", "SSLServerSocket", "SSLParameters", "SSLEngine":
+	return javaCanonicalCryptoFullName(name) != ""
+}
+
+func isJavaTLSProtocolReceiverType(t string) bool {
+	switch t {
+	case "SSLSocket", "SSLServerSocket", "SSLParameters", "SSLEngine":
 		return true
 	default:
 		return false
 	}
+}
+
+func isJavaTLSFactoryOrSocketType(t string) bool {
+	return isJavaTLSProtocolReceiverType(t) || t == "SSLContext" || t == "SSLSocketFactory" || t == "SSLServerSocketFactory"
+}
+
+func javaUnwrapParens(n *gotreesitter.Node, lang *gotreesitter.Language) *gotreesitter.Node {
+	for n != nil && n.Type(lang) == "parenthesized_expression" && n.NamedChildCount() > 0 {
+		n = n.NamedChild(0)
+	}
+	return n
 }
 
 func javaVarScope(node *gotreesitter.Node, lang *gotreesitter.Language, isField bool) *gotreesitter.Node {
@@ -134,7 +192,7 @@ func javaVarScope(node *gotreesitter.Node, lang *gotreesitter.Language, isField 
 		switch kind {
 		case "block", "constructor_body", "lambda_expression", "method_declaration",
 			"constructor_declaration", "compact_constructor_declaration", "static_initializer",
-			"for_statement":
+			"for_statement", "enhanced_for_statement", "try_with_resources_statement", "catch_clause":
 			return cur
 		}
 	}
@@ -155,7 +213,8 @@ func javaScopeChain(node *gotreesitter.Node, lang *gotreesitter.Language, fieldO
 		switch kind {
 		case "block", "constructor_body", "lambda_expression", "method_declaration",
 			"constructor_declaration", "compact_constructor_declaration", "static_initializer",
-			"for_statement", "class_body", "interface_body", "enum_body", "annotation_type_body", "program":
+			"for_statement", "enhanced_for_statement", "try_with_resources_statement", "catch_clause",
+			"class_body", "interface_body", "enum_body", "annotation_type_body", "program":
 			scopes = append(scopes, cur)
 		}
 	}
@@ -198,35 +257,107 @@ func javaSimpleTypeName(typeNode *gotreesitter.Node, lang *gotreesitter.Language
 	return raw
 }
 
-func javaQualifiedObjEnd(objNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (simpleName string, isBareIdent bool, ok bool) {
+func javaFullTypeName(typeNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte) string {
+	if typeNode == nil {
+		return ""
+	}
+	switch typeNode.Type(lang) {
+	case "type_identifier", "identifier":
+		return strings.TrimSpace(typeNode.Text(src))
+	case "scoped_type_identifier":
+		var parts []string
+		for cur := typeNode; cur != nil; {
+			switch cur.Type(lang) {
+			case "scoped_type_identifier":
+				if cur.NamedChildCount() >= 2 {
+					right := javaSimpleTypeName(cur.NamedChild(cur.NamedChildCount()-1), lang, src)
+					if right != "" {
+						parts = append(parts, right)
+					}
+					cur = cur.NamedChild(0)
+					continue
+				}
+				return strings.TrimSpace(cur.Text(src))
+			default:
+				head := javaSimpleTypeName(cur, lang, src)
+				if head != "" {
+					parts = append(parts, head)
+				}
+				cur = nil
+			}
+		}
+		for i, j := 0, len(parts)-1; i < j; i, j = i+1, j-1 {
+			parts[i], parts[j] = parts[j], parts[i]
+		}
+		return strings.Join(parts, ".")
+	case "generic_type":
+		if typeNode.NamedChildCount() > 0 {
+			return javaFullTypeName(typeNode.NamedChild(0), lang, src)
+		}
+	}
+	return javaSimpleTypeName(typeNode, lang, src)
+}
+
+func javaFullQualifiedName(objNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (full, simple string, isBareIdent, ok bool) {
 	if objNode == nil {
-		return "", false, false
+		return "", "", false, false
 	}
 	switch objNode.Type(lang) {
-	case "identifier":
-		return strings.TrimSpace(objNode.Text(src)), true, true
-	case "field_access":
+	case "identifier", "type_identifier":
+		s := strings.TrimSpace(objNode.Text(src))
+		return s, s, true, s != ""
+	case "field_access", "scoped_identifier":
+		var parts []string
 		cur := objNode
-		for cur != nil && cur.Type(lang) == "field_access" {
-			cur = cur.ChildByFieldName("object", lang)
+		for cur != nil {
+			switch cur.Type(lang) {
+			case "field_access":
+				field := cur.ChildByFieldName("field", lang)
+				if field == nil || field.Type(lang) != "identifier" {
+					return "", "", false, false
+				}
+				parts = append(parts, strings.TrimSpace(field.Text(src)))
+				cur = cur.ChildByFieldName("object", lang)
+			case "scoped_identifier":
+				if cur.NamedChildCount() < 2 {
+					return "", "", false, false
+				}
+				name := cur.ChildByFieldName("name", lang)
+				if name == nil {
+					name = cur.NamedChild(cur.NamedChildCount() - 1)
+				}
+				parts = append(parts, strings.TrimSpace(name.Text(src)))
+				scope := cur.ChildByFieldName("scope", lang)
+				if scope == nil {
+					scope = cur.NamedChild(0)
+				}
+				cur = scope
+			case "identifier", "type_identifier":
+				parts = append(parts, strings.TrimSpace(cur.Text(src)))
+				cur = nil
+			default:
+				return "", "", false, false
+			}
 		}
-		if cur == nil || cur.Type(lang) != "identifier" {
-			return "", false, false
+		if len(parts) == 0 {
+			return "", "", false, false
 		}
-		field := objNode.ChildByFieldName("field", lang)
-		if field == nil || field.Type(lang) != "identifier" {
-			return "", false, false
+		for i, j := 0, len(parts)-1; i < j; i, j = i+1, j-1 {
+			parts[i], parts[j] = parts[j], parts[i]
 		}
-		return strings.TrimSpace(field.Text(src)), false, true
+		return strings.Join(parts, "."), parts[len(parts)-1], len(parts) == 1, true
 	default:
-		return "", false, false
+		return "", "", false, false
 	}
 }
 
+func javaQualifiedObjEnd(objNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (simpleName string, isBareIdent bool, ok bool) {
+	_, simpleName, isBareIdent, ok = javaFullQualifiedName(objNode, lang, src)
+	return simpleName, isBareIdent, ok
+}
+
 func javaMatchKPGGetInstanceCall(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (algNode, callNode *gotreesitter.Node, ok bool) {
-	for expr != nil && expr.Type(lang) == "parenthesized_expression" && expr.NamedChildCount() > 0 {
-		expr = expr.NamedChild(0)
-	}
+	expr = javaUnwrapParens(expr, lang)
 	if expr == nil || expr.Type(lang) != "method_invocation" {
 		return nil, nil, false
 	}
@@ -239,14 +370,15 @@ func javaMatchKPGGetInstanceCall(expr *gotreesitter.Node, lang *gotreesitter.Lan
 	if strings.TrimSpace(nameNode.Text(src)) != "getInstance" {
 		return nil, nil, false
 	}
-	simple, _, matched := javaQualifiedObjEnd(objNode, lang, src)
-	if !matched || simple != "KeyPairGenerator" {
+	full, simple, isBare, matched := javaFullQualifiedName(objNode, lang, src)
+	if !matched || simple != "KeyPairGenerator" || (!isBare && !isJavaCanonicalCryptoClass(simple, full)) {
 		return nil, nil, false
 	}
 	return argsNode.NamedChild(0), expr, true
 }
 
 func javaAssignTargetIdent(left *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (ident string, isThisField bool, ok bool) {
+	left = javaUnwrapParens(left, lang)
 	if left == nil {
 		return "", false, false
 	}
@@ -256,13 +388,10 @@ func javaAssignTargetIdent(left *gotreesitter.Node, lang *gotreesitter.Language,
 	case "field_access":
 		obj := left.ChildByFieldName("object", lang)
 		field := left.ChildByFieldName("field", lang)
-		if field == nil || field.Type(lang) != "identifier" {
-			return "", false, false
-		}
-		if obj != nil && obj.Type(lang) == "this" {
+		if obj != nil && obj.Type(lang) == "this" && field != nil && field.Type(lang) == "identifier" {
 			return strings.TrimSpace(field.Text(src)), true, true
 		}
-		return strings.TrimSpace(field.Text(src)), false, true
+		return "", false, false
 	default:
 		return "", false, false
 	}
@@ -278,7 +407,7 @@ func collectJavaEnv(root *gotreesitter.Node, lang *gotreesitter.Language, src []
 		strArrayConsts: map[string][]string{},
 		constScopes:    map[string]javaConstDecl{},
 		ambiguousNames: map[string]bool{},
-		visiting:       map[string]bool{},
+		constState:     map[string]uint8{},
 		kpgAlgs:        map[*gotreesitter.Node]map[string]string{},
 		kpgAmbiguous:   map[*gotreesitter.Node]map[string]bool{},
 		varTypes:       map[*gotreesitter.Node]map[string]string{},
@@ -315,6 +444,18 @@ func collectJavaEnv(root *gotreesitter.Node, lang *gotreesitter.Language, src []
 		switch kind {
 		case "line_comment", "block_comment", "string_literal":
 			return false
+		case "import_declaration":
+			if !hasDirectAnonToken(n, lang, "static") && !hasDirectAnonToken(n, lang, "asterisk") {
+				for i := 0; i < n.NamedChildCount(); i++ {
+					ch := n.NamedChild(i)
+					if ch.Type(lang) == "scoped_identifier" || ch.Type(lang) == "identifier" {
+						if full, simple, _, ok := javaFullQualifiedName(ch, lang, src); ok && isJavaTrackedCryptoType(simple) && !isJavaCanonicalCryptoClass(simple, full) {
+							env.shadowedTypes[simple] = true
+						}
+					}
+				}
+			}
+			return false
 		case "class_declaration", "interface_declaration", "enum_declaration", "record_declaration", "annotation_type_declaration":
 			if nameNode := n.ChildByFieldName("name", lang); nameNode != nil {
 				typeName := strings.TrimSpace(nameNode.Text(src))
@@ -323,12 +464,39 @@ func collectJavaEnv(root *gotreesitter.Node, lang *gotreesitter.Language, src []
 					env.shadowedTypes[typeName] = true
 				}
 			}
-		case "formal_parameter":
+		case "formal_parameter", "catch_formal_parameter":
 			if nameNode := n.ChildByFieldName("name", lang); nameNode != nil {
 				paramName := strings.TrimSpace(nameNode.Text(src))
 				paramType := javaSimpleTypeName(n.ChildByFieldName("type", lang), lang, src)
 				scope := javaVarScope(n, lang, false)
 				recordVarType(scope, paramName, paramType)
+			}
+		case "enhanced_for_statement":
+			if nameNode := n.ChildByFieldName("name", lang); nameNode != nil {
+				varName := strings.TrimSpace(nameNode.Text(src))
+				varType := javaSimpleTypeName(n.ChildByFieldName("type", lang), lang, src)
+				if varType == "var" {
+					varType = ""
+				}
+				recordVarType(n, varName, varType)
+			}
+		case "resource":
+			if nameNode := n.ChildByFieldName("name", lang); nameNode != nil {
+				varName := strings.TrimSpace(nameNode.Text(src))
+				resType := javaSimpleTypeName(n.ChildByFieldName("type", lang), lang, src)
+				if resType == "var" || resType == "" {
+					if valNode := n.ChildByFieldName("value", lang); valNode != nil {
+						unwrapped := javaUnwrapParens(valNode, lang)
+						if unwrapped != nil && unwrapped.Type(lang) == "object_creation_expression" {
+							resType = javaSimpleTypeName(unwrapped.ChildByFieldName("type", lang), lang, src)
+						}
+					}
+					if resType == "var" {
+						resType = ""
+					}
+				}
+				scope := javaVarScope(n, lang, false)
+				recordVarType(scope, varName, resType)
 			}
 		case "variable_declarator":
 			nameNode := n.ChildByFieldName("name", lang)
@@ -446,7 +614,7 @@ func collectJavaEnv(root *gotreesitter.Node, lang *gotreesitter.Language, src []
 		env.constScopes[name] = decl
 	}
 	for name := range env.rawConsts {
-		env.resolveConst(name, lang, src)
+		env.resolveConst(name, lang, src, 0)
 	}
 
 	resolveAssignScope := func(ka javaKPGAssign) *gotreesitter.Node {
@@ -497,35 +665,27 @@ func collectJavaEnv(root *gotreesitter.Node, lang *gotreesitter.Language, src []
 	return env
 }
 
-func (e *javaEnv) resolveConst(name string, lang *gotreesitter.Language, src []byte) {
-	if e.ambiguousNames[name] || e.visiting[name] {
-		return
-	}
-	if _, ok := e.strConsts[name]; ok {
-		return
-	}
-	if _, ok := e.intConsts[name]; ok {
-		return
-	}
-	if _, ok := e.strArrayConsts[name]; ok {
+func (e *javaEnv) resolveConst(name string, lang *gotreesitter.Language, src []byte, depth int) {
+	if depth > 64 || e.ambiguousNames[name] || e.constState[name] != 0 {
 		return
 	}
 	decl, ok := e.rawConsts[name]
 	if !ok {
+		e.constState[name] = 2
 		return
 	}
-	e.visiting[name] = true
-	defer delete(e.visiting, name)
+	e.constState[name] = 1
+	defer func() { e.constState[name] = 2 }()
 
-	if s, ok := javaEvalStringExpr(decl.valNode, lang, src, e, decl.declNode); ok {
+	if s, ok := javaEvalStringExprDepth(decl.valNode, lang, src, e, decl.declNode, depth+1); ok {
 		e.strConsts[name] = s
 		return
 	}
-	if v, ok := javaEvalIntExpr(decl.valNode, lang, src, e, decl.declNode); ok {
+	if v, ok := javaEvalIntExprDepth(decl.valNode, lang, src, e, decl.declNode, depth+1); ok {
 		e.intConsts[name] = v
 		return
 	}
-	if arr, ok := javaEvalStringArrayExpr(decl.valNode, lang, src, e, decl.declNode); ok {
+	if arr, ok := javaEvalStringArrayExprDepth(decl.valNode, lang, src, e, decl.declNode, depth+1); ok {
 		e.strArrayConsts[name] = arr
 	}
 }
@@ -607,26 +767,99 @@ func (e *javaEnv) kpgReceiverShadowed(callNode, objNode *gotreesitter.Node, lang
 	return true
 }
 
-func (e *javaEnv) receiverShadowed(callNode, objNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
-	if e == nil {
+func (e *javaEnv) isLocalOrFieldDeclared(node *gotreesitter.Node, ident string, lang *gotreesitter.Language) bool {
+	if e == nil || ident == "" {
 		return false
 	}
+	for _, sc := range javaScopeChain(node, lang, false) {
+		if e.declared[sc][ident] {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *javaEnv) receiverShadowed(callNode, objNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
+	if e == nil {
+		return true
+	}
+	objNode = javaUnwrapParens(objNode, lang)
 	if objNode == nil || objNode.Type(lang) == "this" {
 		return true
 	}
-	if objNode.Type(lang) == "object_creation_expression" {
-		recvType := javaSimpleTypeName(objNode.ChildByFieldName("type", lang), lang, src)
-		return e.shadowedTypes[recvType] || e.localTypes[recvType]
+	switch objNode.Type(lang) {
+	case "cast_expression":
+		t := javaSimpleTypeName(objNode.ChildByFieldName("type", lang), lang, src)
+		return !isJavaTLSProtocolReceiverType(t) || e.shadowedTypes[t] || e.localTypes[t]
+	case "object_creation_expression":
+		typeNode := objNode.ChildByFieldName("type", lang)
+		recvType := javaSimpleTypeName(typeNode, lang, src)
+		if typeNode != nil && typeNode.Type(lang) == "scoped_type_identifier" && !isJavaCanonicalCryptoClass(recvType, javaFullTypeName(typeNode, lang, src)) {
+			return true
+		}
+		return !isJavaTLSProtocolReceiverType(recvType) || e.shadowedTypes[recvType] || e.localTypes[recvType]
+	case "method_invocation":
+		return e.tlsAccessorReceiverShadowed(callNode, objNode, lang, src)
 	}
 	if varName, isThisField, ok := javaAssignTargetIdent(objNode, lang, src); ok {
 		for _, sc := range javaScopeChain(callNode, lang, isThisField) {
-			if recvType, exists := e.varTypes[sc][varName]; exists && recvType != "" {
-				return e.shadowedTypes[recvType] || e.localTypes[recvType]
+			if e.declared[sc][varName] {
+				recvType := e.varTypes[sc][varName]
+				return !isJavaTLSProtocolReceiverType(recvType) || e.shadowedTypes[recvType] || e.localTypes[recvType]
 			}
 		}
+		return true
 	}
-	return e.shadowedTypes["SSLSocket"] || e.shadowedTypes["SSLServerSocket"] ||
-		e.shadowedTypes["SSLParameters"] || e.shadowedTypes["SSLEngine"]
+	return true
+}
+
+func (e *javaEnv) tlsAccessorReceiverShadowed(callNode, inv *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
+	if inv == nil {
+		return true
+	}
+	nameNode := inv.ChildByFieldName("name", lang)
+	if nameNode == nil {
+		return true
+	}
+	switch strings.TrimSpace(nameNode.Text(src)) {
+	case "getSSLParameters", "getDefaultSSLParameters", "getSupportedSSLParameters",
+		"createSSLEngine", "createSocket", "createServerSocket",
+		"getSocketFactory", "getServerSocketFactory":
+	default:
+		return true
+	}
+	subObj := javaUnwrapParens(inv.ChildByFieldName("object", lang), lang)
+	if subObj == nil || subObj.Type(lang) == "this" {
+		return true
+	}
+	switch subObj.Type(lang) {
+	case "method_invocation":
+		// Handle `SSLContext.getInstance("TLSv1.3").createSSLEngine()` / `ctx.getSocketFactory().createSocket(...)`.
+		subName := subObj.ChildByFieldName("name", lang)
+		if subName != nil && strings.TrimSpace(subName.Text(src)) == "getInstance" {
+			full, simple, isBare, ok := javaFullQualifiedName(subObj.ChildByFieldName("object", lang), lang, src)
+			if !ok || simple != "SSLContext" || e.shadowedTypes["SSLContext"] ||
+				(!isBare && !isJavaCanonicalCryptoClass(simple, full)) ||
+				(isBare && (e.isLocalOrFieldDeclared(callNode, simple, lang) || javaIdentShadowedByEnclosing(callNode, simple, lang, src))) {
+				return true
+			}
+			return false
+		}
+		return e.tlsAccessorReceiverShadowed(callNode, subObj, lang, src)
+	case "cast_expression":
+		t := javaSimpleTypeName(subObj.ChildByFieldName("type", lang), lang, src)
+		return !isJavaTLSFactoryOrSocketType(t) || e.shadowedTypes[t] || e.localTypes[t]
+	default:
+		if varName, isThisField, ok := javaAssignTargetIdent(subObj, lang, src); ok {
+			for _, sc := range javaScopeChain(callNode, lang, isThisField) {
+				if e.declared[sc][varName] {
+					recvType := e.varTypes[sc][varName]
+					return !isJavaTLSFactoryOrSocketType(recvType) || e.shadowedTypes[recvType] || e.localTypes[recvType]
+				}
+			}
+		}
+		return true
+	}
 }
 
 func javaIdentShadowedByEnclosing(node *gotreesitter.Node, ident string, lang *gotreesitter.Language, src []byte) bool {
@@ -712,14 +945,37 @@ func javaNodeInDeadBranch(node *gotreesitter.Node, lang *gotreesitter.Language, 
 	}
 	prev := node
 	for cur := node.Parent(); cur != nil; cur = cur.Parent() {
-		if cur.Type(lang) == "if_statement" {
+		switch cur.Type(lang) {
+		case "if_statement", "ternary_expression":
 			cond := cur.ChildByFieldName("condition", lang)
-			if val, ok := javaEvalStaticBoolExpr(cond, lang, src); ok {
+			if val, ok := javaEvalStaticBoolExpr(cond, lang, src, 0); ok {
 				if !val && cur.ChildByFieldName("consequence", lang) == prev {
 					return true
 				}
 				if val && cur.ChildByFieldName("alternative", lang) == prev {
 					return true
+				}
+			}
+		case "while_statement":
+			cond := cur.ChildByFieldName("condition", lang)
+			if val, ok := javaEvalStaticBoolExpr(cond, lang, src, 0); ok && !val && cur.ChildByFieldName("body", lang) == prev {
+				return true
+			}
+		case "for_statement":
+			cond := cur.ChildByFieldName("condition", lang)
+			if val, ok := javaEvalStaticBoolExpr(cond, lang, src, 0); ok && !val &&
+				(cur.ChildByFieldName("body", lang) == prev || cur.ChildByFieldName("update", lang) == prev) {
+				return true
+			}
+		case "binary_expression":
+			if cur.ChildByFieldName("right", lang) == prev {
+				if opNode := cur.ChildByFieldName("operator", lang); opNode != nil {
+					op := strings.TrimSpace(opNode.Text(src))
+					if lhs, ok := javaEvalStaticBoolExpr(cur.ChildByFieldName("left", lang), lang, src, 0); ok {
+						if (op == "&&" && !lhs) || (op == "||" && lhs) {
+							return true
+						}
+					}
 				}
 			}
 		}
@@ -728,7 +984,11 @@ func javaNodeInDeadBranch(node *gotreesitter.Node, lang *gotreesitter.Language, 
 	return false
 }
 
-func javaEvalStaticBoolExpr(cond *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (bool, bool) {
+func javaEvalStaticBoolExpr(cond *gotreesitter.Node, lang *gotreesitter.Language, src []byte, depth int) (bool, bool) {
+	if cond == nil || depth > 32 {
+		return false, false
+	}
+	cond = javaUnwrapParens(cond, lang)
 	if cond == nil {
 		return false, false
 	}
@@ -737,16 +997,60 @@ func javaEvalStaticBoolExpr(cond *gotreesitter.Node, lang *gotreesitter.Language
 		return false, true
 	case "true":
 		return true, true
-	case "parenthesized_expression":
-		if cond.NamedChildCount() == 1 {
-			return javaEvalStaticBoolExpr(cond.NamedChild(0), lang, src)
-		}
 	case "unary_expression":
 		op := cond.ChildByFieldName("operator", lang)
 		operand := cond.ChildByFieldName("operand", lang)
 		if op != nil && operand != nil && strings.TrimSpace(op.Text(src)) == "!" {
-			if v, ok := javaEvalStaticBoolExpr(operand, lang, src); ok {
+			if v, ok := javaEvalStaticBoolExpr(operand, lang, src, depth+1); ok {
 				return !v, true
+			}
+		}
+	case "binary_expression":
+		opNode := cond.ChildByFieldName("operator", lang)
+		if opNode == nil {
+			return false, false
+		}
+		op := strings.TrimSpace(opNode.Text(src))
+		lhsNode := cond.ChildByFieldName("left", lang)
+		rhsNode := cond.ChildByFieldName("right", lang)
+		switch op {
+		case "&&":
+			lhs, ok := javaEvalStaticBoolExpr(lhsNode, lang, src, depth+1)
+			if !ok {
+				return false, false
+			}
+			if !lhs {
+				return false, true
+			}
+			return javaEvalStaticBoolExpr(rhsNode, lang, src, depth+1)
+		case "||":
+			lhs, ok := javaEvalStaticBoolExpr(lhsNode, lang, src, depth+1)
+			if !ok {
+				return false, false
+			}
+			if lhs {
+				return true, true
+			}
+			return javaEvalStaticBoolExpr(rhsNode, lang, src, depth+1)
+		case "==", "!=", "<", "<=", ">", ">=":
+			li, okL := javaEvalIntExprDepth(lhsNode, lang, src, nil, nil, depth+1)
+			ri, okR := javaEvalIntExprDepth(rhsNode, lang, src, nil, nil, depth+1)
+			if !okL || !okR {
+				return false, false
+			}
+			switch op {
+			case "==":
+				return li == ri, true
+			case "!=":
+				return li != ri, true
+			case "<":
+				return li < ri, true
+			case "<=":
+				return li <= ri, true
+			case ">":
+				return li > ri, true
+			case ">=":
+				return li >= ri, true
 			}
 		}
 	}
@@ -754,7 +1058,11 @@ func javaEvalStaticBoolExpr(cond *gotreesitter.Node, lang *gotreesitter.Language
 }
 
 func javaEvalStringExpr(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, env *javaEnv, curNode *gotreesitter.Node) (string, bool) {
-	if n == nil {
+	return javaEvalStringExprDepth(n, lang, src, env, curNode, 0)
+}
+
+func javaEvalStringExprDepth(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, env *javaEnv, curNode *gotreesitter.Node, depth int) (string, bool) {
+	if n == nil || depth > 64 {
 		return "", false
 	}
 	switch n.Type(lang) {
@@ -762,7 +1070,7 @@ func javaEvalStringExpr(n *gotreesitter.Node, lang *gotreesitter.Language, src [
 		return javaExtractStringLiteral(n, lang, src)
 	case "parenthesized_expression":
 		if n.NamedChildCount() == 1 {
-			return javaEvalStringExpr(n.NamedChild(0), lang, src, env, curNode)
+			return javaEvalStringExprDepth(n.NamedChild(0), lang, src, env, curNode, depth+1)
 		}
 	case "binary_expression":
 		opNode := n.ChildByFieldName("operator", lang)
@@ -774,19 +1082,19 @@ func javaEvalStringExpr(n *gotreesitter.Node, lang *gotreesitter.Language, src [
 		if lhsNode == nil || rhsNode == nil {
 			return "", false
 		}
-		ls, lok := javaEvalStringExpr(lhsNode, lang, src, env, curNode)
-		rs, rok := javaEvalStringExpr(rhsNode, lang, src, env, curNode)
+		ls, lok := javaEvalStringExprDepth(lhsNode, lang, src, env, curNode, depth+1)
+		rs, rok := javaEvalStringExprDepth(rhsNode, lang, src, env, curNode, depth+1)
 		if lok && rok {
-			return ls + rs, true
+			return concatBoundedAppStr(ls, rs)
 		}
 		if lok {
-			if ri, ok := javaEvalIntExpr(rhsNode, lang, src, env, curNode); ok {
-				return ls + strconv.FormatInt(ri, 10), true
+			if ri, ok := javaEvalIntExprDepth(rhsNode, lang, src, env, curNode, depth+1); ok {
+				return concatBoundedAppStr(ls, strconv.FormatInt(ri, 10))
 			}
 		}
 		if rok {
-			if li, ok := javaEvalIntExpr(lhsNode, lang, src, env, curNode); ok {
-				return strconv.FormatInt(li, 10) + rs, true
+			if li, ok := javaEvalIntExprDepth(lhsNode, lang, src, env, curNode, depth+1); ok {
+				return concatBoundedAppStr(strconv.FormatInt(li, 10), rs)
 			}
 		}
 	case "identifier":
@@ -800,8 +1108,8 @@ func javaEvalStringExpr(n *gotreesitter.Node, lang *gotreesitter.Language, src [
 		if s, ok := env.strConsts[ident]; ok {
 			return s, true
 		}
-		if _, ok := env.rawConsts[ident]; ok && !env.visiting[ident] {
-			env.resolveConst(ident, lang, src)
+		if _, ok := env.rawConsts[ident]; ok && env.constState[ident] == 0 {
+			env.resolveConst(ident, lang, src, depth+1)
 			if s, ok := env.strConsts[ident]; ok {
 				return s, true
 			}
@@ -820,10 +1128,14 @@ func javaExtractStringLiteral(n *gotreesitter.Node, lang *gotreesitter.Language,
 		ch := n.NamedChild(i)
 		switch ch.Type(lang) {
 		case "string_fragment", "multiline_string_fragment":
-			out.WriteString(ch.Text(src))
+			frag := ch.Text(src)
+			if out.Len()+len(frag) > maxAppConstStrLen {
+				return "", false
+			}
+			out.WriteString(frag)
 		case "escape_sequence":
 			u, ok := javaUnescapeSequence(ch.Text(src), false)
-			if !ok {
+			if !ok || out.Len()+len(u) > maxAppConstStrLen {
 				return "", false
 			}
 			out.WriteString(u)
@@ -888,7 +1200,11 @@ func javaExtractTextBlock(raw string) (string, bool) {
 		}
 		lines[idx] = strings.TrimRight(line, " \t\f")
 	}
-	return javaUnescapeTextBlock(strings.Join(lines, "\n"))
+	res, ok := javaUnescapeTextBlock(strings.Join(lines, "\n"))
+	if !ok || len(res) > maxAppConstStrLen {
+		return "", false
+	}
+	return res, true
 }
 
 func javaUnescapeTextBlock(s string) (string, bool) {
@@ -978,7 +1294,11 @@ func javaUnescapeSequence(tok string, textBlock bool) (string, bool) {
 }
 
 func javaEvalIntExpr(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, env *javaEnv, curNode *gotreesitter.Node) (int64, bool) {
-	if n == nil {
+	return javaEvalIntExprDepth(n, lang, src, env, curNode, 0)
+}
+
+func javaEvalIntExprDepth(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, env *javaEnv, curNode *gotreesitter.Node, depth int) (int64, bool) {
+	if n == nil || depth > 64 {
 		return 0, false
 	}
 	switch n.Type(lang) {
@@ -990,7 +1310,7 @@ func javaEvalIntExpr(n *gotreesitter.Node, lang *gotreesitter.Language, src []by
 		return parseAppIntLiteral(raw)
 	case "parenthesized_expression":
 		if n.NamedChildCount() == 1 {
-			return javaEvalIntExpr(n.NamedChild(0), lang, src, env, curNode)
+			return javaEvalIntExprDepth(n.NamedChild(0), lang, src, env, curNode, depth+1)
 		}
 	case "unary_expression":
 		opNode := n.ChildByFieldName("operator", lang)
@@ -998,7 +1318,7 @@ func javaEvalIntExpr(n *gotreesitter.Node, lang *gotreesitter.Language, src []by
 		if opNode == nil || argNode == nil {
 			return 0, false
 		}
-		val, ok := javaEvalIntExpr(argNode, lang, src, env, curNode)
+		val, ok := javaEvalIntExprDepth(argNode, lang, src, env, curNode, depth+1)
 		if !ok {
 			return 0, false
 		}
@@ -1006,6 +1326,9 @@ func javaEvalIntExpr(n *gotreesitter.Node, lang *gotreesitter.Language, src []by
 		case "+":
 			return val, true
 		case "-":
+			if !inAppConstIntRange(-val) {
+				return 0, false
+			}
 			return -val, true
 		}
 	case "binary_expression":
@@ -1018,8 +1341,8 @@ func javaEvalIntExpr(n *gotreesitter.Node, lang *gotreesitter.Language, src []by
 		op := strings.TrimSpace(opNode.Text(src))
 		switch op {
 		case "+", "-", "*", "/", "<<", ">>":
-			lhs, lok := javaEvalIntExpr(lhsNode, lang, src, env, curNode)
-			rhs, rok := javaEvalIntExpr(rhsNode, lang, src, env, curNode)
+			lhs, lok := javaEvalIntExprDepth(lhsNode, lang, src, env, curNode, depth+1)
+			rhs, rok := javaEvalIntExprDepth(rhsNode, lang, src, env, curNode, depth+1)
 			if !lok || !rok {
 				return 0, false
 			}
@@ -1036,8 +1359,8 @@ func javaEvalIntExpr(n *gotreesitter.Node, lang *gotreesitter.Language, src []by
 		if v, ok := env.intConsts[ident]; ok {
 			return v, true
 		}
-		if _, ok := env.rawConsts[ident]; ok && !env.visiting[ident] {
-			env.resolveConst(ident, lang, src)
+		if _, ok := env.rawConsts[ident]; ok && env.constState[ident] == 0 {
+			env.resolveConst(ident, lang, src, depth+1)
 			if v, ok := env.intConsts[ident]; ok {
 				return v, true
 			}
@@ -1047,18 +1370,22 @@ func javaEvalIntExpr(n *gotreesitter.Node, lang *gotreesitter.Language, src []by
 }
 
 func javaEvalStringArrayExpr(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, env *javaEnv, curNode *gotreesitter.Node) ([]string, bool) {
-	if n == nil {
+	return javaEvalStringArrayExprDepth(n, lang, src, env, curNode, 0)
+}
+
+func javaEvalStringArrayExprDepth(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, env *javaEnv, curNode *gotreesitter.Node, depth int) ([]string, bool) {
+	if n == nil || depth > 64 {
 		return nil, false
 	}
 	switch n.Type(lang) {
 	case "parenthesized_expression":
 		if n.NamedChildCount() == 1 {
-			return javaEvalStringArrayExpr(n.NamedChild(0), lang, src, env, curNode)
+			return javaEvalStringArrayExprDepth(n.NamedChild(0), lang, src, env, curNode, depth+1)
 		}
 	case "array_initializer":
 		out := make([]string, 0, n.NamedChildCount())
 		for i := 0; i < n.NamedChildCount(); i++ {
-			s, ok := javaEvalStringExpr(n.NamedChild(i), lang, src, env, curNode)
+			s, ok := javaEvalStringExprDepth(n.NamedChild(i), lang, src, env, curNode, depth+1)
 			if !ok {
 				return nil, false
 			}
@@ -1077,7 +1404,7 @@ func javaEvalStringArrayExpr(n *gotreesitter.Node, lang *gotreesitter.Language, 
 				return nil, false
 			}
 		}
-		return javaEvalStringArrayExpr(valNode, lang, src, env, curNode)
+		return javaEvalStringArrayExprDepth(valNode, lang, src, env, curNode, depth+1)
 	case "identifier":
 		if env == nil {
 			return nil, false
@@ -1089,19 +1416,22 @@ func javaEvalStringArrayExpr(n *gotreesitter.Node, lang *gotreesitter.Language, 
 		if arr, ok := env.strArrayConsts[ident]; ok {
 			return arr, true
 		}
-		if _, ok := env.rawConsts[ident]; ok && !env.visiting[ident] {
-			env.resolveConst(ident, lang, src)
+		if _, ok := env.rawConsts[ident]; ok && env.constState[ident] == 0 {
+			env.resolveConst(ident, lang, src, depth+1)
 			if arr, ok := env.strArrayConsts[ident]; ok {
 				return arr, true
 			}
 		}
 	case "method_invocation":
-		return javaEvalStringArrayMethod(n, lang, src, env, curNode)
+		return javaEvalStringArrayMethod(n, lang, src, env, curNode, depth+1)
 	}
 	return nil, false
 }
 
-func javaEvalStringArrayMethod(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, env *javaEnv, curNode *gotreesitter.Node) ([]string, bool) {
+func javaEvalStringArrayMethod(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, env *javaEnv, curNode *gotreesitter.Node, depth int) ([]string, bool) {
+	if depth > 32 {
+		return nil, false
+	}
 	objNode := n.ChildByFieldName("object", lang)
 	nameNode := n.ChildByFieldName("name", lang)
 	argsNode := n.ChildByFieldName("arguments", lang)
@@ -1111,21 +1441,24 @@ func javaEvalStringArrayMethod(n *gotreesitter.Node, lang *gotreesitter.Language
 	methodName := strings.TrimSpace(nameNode.Text(src))
 	switch methodName {
 	case "of", "asList":
-		objSimple, _, ok := javaQualifiedObjEnd(objNode, lang, src)
+		full, objSimple, isBare, ok := javaFullQualifiedName(objNode, lang, src)
 		if !ok {
 			return nil, false
 		}
-		if (methodName == "of" && objSimple != "List") || (methodName == "asList" && objSimple != "Arrays") {
+		if methodName == "of" && (objSimple != "List" || (!isBare && full != "java.util.List")) {
+			return nil, false
+		}
+		if methodName == "asList" && (objSimple != "Arrays" || (!isBare && full != "java.util.Arrays")) {
 			return nil, false
 		}
 		if argsNode.NamedChildCount() == 1 {
-			if arr, ok := javaEvalStringArrayExpr(argsNode.NamedChild(0), lang, src, env, curNode); ok {
+			if arr, ok := javaEvalStringArrayExprDepth(argsNode.NamedChild(0), lang, src, env, curNode, depth+1); ok {
 				return arr, true
 			}
 		}
 		out := make([]string, 0, argsNode.NamedChildCount())
 		for i := 0; i < argsNode.NamedChildCount(); i++ {
-			s, ok := javaEvalStringExpr(argsNode.NamedChild(i), lang, src, env, curNode)
+			s, ok := javaEvalStringExprDepth(argsNode.NamedChild(i), lang, src, env, curNode, depth+1)
 			if !ok {
 				return nil, false
 			}
@@ -1139,7 +1472,7 @@ func javaEvalStringArrayMethod(n *gotreesitter.Node, lang *gotreesitter.Language
 		if !javaIsEmptyStringArrayFactoryArg(argsNode.NamedChild(0), lang, src, env, curNode) {
 			return nil, false
 		}
-		return javaEvalStringArrayExpr(objNode, lang, src, env, curNode)
+		return javaEvalStringArrayExprDepth(objNode, lang, src, env, curNode, depth+1)
 	}
 	return nil, false
 }
@@ -1280,7 +1613,7 @@ func scanJavaMethodInvocation(relPath string, n *gotreesitter.Node, lang *gotree
 		}
 
 	case "getInstance":
-		objSimple, isBareIdent, ok := javaQualifiedObjEnd(objNode, lang, src)
+		full, objSimple, isBareIdent, ok := javaFullQualifiedName(objNode, lang, src)
 		if !ok {
 			return
 		}
@@ -1288,8 +1621,13 @@ func scanJavaMethodInvocation(relPath string, n *gotreesitter.Node, lang *gotree
 		if !ok {
 			return
 		}
-		identShadowed := isBareIdent && javaIdentShadowedByEnclosing(n, objSimple, lang, src)
-		pos := basePos && !env.shadowedTypes[objSimple] && !identShadowed
+		var pos bool
+		if isBareIdent {
+			identShadowed := env.isLocalOrFieldDeclared(n, objSimple, lang) || javaIdentShadowedByEnclosing(n, objSimple, lang, src)
+			pos = basePos && !env.shadowedTypes[objSimple] && !identShadowed
+		} else {
+			pos = basePos && !env.shadowedTypes[objSimple] && isJavaCanonicalCryptoClass(objSimple, full)
+		}
 		switch objSimple {
 		case "SSLContext":
 			emitJavaTLS(relPath, lineNo, arg, exempts, isTest, pos, fp, assets)
@@ -1316,9 +1654,11 @@ func scanJavaObjectCreation(relPath string, n *gotreesitter.Node, lang *gotreesi
 		return
 	}
 	simpleType := javaSimpleTypeName(typeNode, lang, src)
+	fullType := javaFullTypeName(typeNode, lang, src)
 	lineNo := mappedLine(n, lineMap)
 	deadBranch := javaNodeInDeadBranch(n, lang, src)
-	pos := allowPositive && !deadBranch && !env.shadowedTypes[simpleType]
+	scopedOK := fullType == simpleType || isJavaCanonicalCryptoClass(simpleType, fullType)
+	pos := allowPositive && !deadBranch && !env.shadowedTypes[simpleType] && scopedOK
 
 	switch simpleType {
 	case "ECGenParameterSpec":

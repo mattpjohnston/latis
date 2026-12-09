@@ -3,6 +3,7 @@ package scanner
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -89,18 +90,19 @@ type pyScopedImport struct {
 }
 
 type pyBindings struct {
-	mldsaModules    map[string][]pyScopedImport // local name -> imported mldsa module
-	mldsaClasses    map[string][]pyScopedImport // local name -> "ML-DSA-44"/"65"/"87"
-	oqsModules      map[string][]pyScopedImport // local name -> imported oqs module
-	oqsSigClass     map[string][]pyScopedImport // local name -> imported oqs.Signature
-	sslModules      map[string][]pyScopedImport // local name -> imported ssl module
-	sslSymbols      map[string][]pyScopedImport // local name -> canonical ssl symbol
-	wildcardSSL     []*gotreesitter.Node        // scopes containing `from ssl import *`
-	shadowed        map[string]bool             // module-level local class/def/non-crypto import/assignment
-	localShadows    map[pyNodeKey]map[string]bool
-	intConsts       map[string]int64
-	strConsts       map[string]string
-	ambiguousConsts map[string]bool
+	mldsaModules     map[string][]pyScopedImport // local name -> imported mldsa module
+	mldsaClasses     map[string][]pyScopedImport // local name -> "ML-DSA-44"/"65"/"87"
+	oqsModules       map[string][]pyScopedImport // local name -> imported oqs module
+	oqsSigClass      map[string][]pyScopedImport // local name -> imported oqs.Signature
+	sslModules       map[string][]pyScopedImport // local name -> imported ssl module
+	sslSymbols       map[string][]pyScopedImport // local name -> canonical ssl symbol
+	cryptoAuxImports map[string]bool             // canonical cryptography OID/EC helpers
+	wildcardSSL      []*gotreesitter.Node        // scopes containing `from ssl import *`
+	shadowed         map[string]bool             // module-level local class/def/non-crypto import/assignment
+	localShadows     map[pyNodeKey]map[string]bool
+	intConsts        map[string]int64
+	strConsts        map[string]string
+	ambiguousConsts  map[string]bool
 }
 
 func makePyNodeKey(n *gotreesitter.Node, lang *gotreesitter.Language) pyNodeKey {
@@ -113,21 +115,23 @@ func makePyNodeKey(n *gotreesitter.Node, lang *gotreesitter.Language) pyNodeKey 
 
 func collectPythonBindings(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte) pyBindings {
 	b := pyBindings{
-		mldsaModules:    map[string][]pyScopedImport{},
-		mldsaClasses:    map[string][]pyScopedImport{},
-		oqsModules:      map[string][]pyScopedImport{},
-		oqsSigClass:     map[string][]pyScopedImport{},
-		sslModules:      map[string][]pyScopedImport{},
-		sslSymbols:      map[string][]pyScopedImport{},
-		shadowed:        map[string]bool{},
-		localShadows:    map[pyNodeKey]map[string]bool{},
-		intConsts:       map[string]int64{},
-		strConsts:       map[string]string{},
-		ambiguousConsts: map[string]bool{},
+		mldsaModules:     map[string][]pyScopedImport{},
+		mldsaClasses:     map[string][]pyScopedImport{},
+		oqsModules:       map[string][]pyScopedImport{},
+		oqsSigClass:      map[string][]pyScopedImport{},
+		sslModules:       map[string][]pyScopedImport{},
+		sslSymbols:       map[string][]pyScopedImport{},
+		cryptoAuxImports: map[string]bool{},
+		shadowed:         map[string]bool{},
+		localShadows:     map[pyNodeKey]map[string]bool{},
+		intConsts:        map[string]int64{},
+		strConsts:        map[string]string{},
+		ambiguousConsts:  map[string]bool{},
 	}
 
 	assignCount := map[string]int{}
 	var topAssigns []*gotreesitter.Node
+	var attrMutatedObjs []string
 
 	// Pass 1: collect imports, local/module shadows, and unambiguous constant candidates.
 	walkTS(root, func(n *gotreesitter.Node) bool {
@@ -145,7 +149,11 @@ func collectPythonBindings(root *gotreesitter.Node, lang *gotreesitter.Language,
 				switch ch.Type(lang) {
 				case "dotted_name":
 					full := strings.TrimSpace(ch.Text(src))
-					b.recordImportModule(full, full, scope, dead, lang)
+					local := full
+					if dot := strings.IndexByte(full, '.'); dot >= 0 {
+						local = full[:dot]
+					}
+					b.recordImportModule(full, local, scope, dead, lang)
 				case "aliased_import":
 					if ch.NamedChildCount() >= 2 {
 						full := strings.TrimSpace(ch.NamedChild(0).Text(src))
@@ -209,13 +217,10 @@ func collectPythonBindings(root *gotreesitter.Node, lang *gotreesitter.Language,
 			if left == nil {
 				return true
 			}
-			// Attribute monkeypatching such as `ssl.TLSVersion = Fake` shadows the module/symbol.
-			if left.Type(lang) == "attribute" {
-				if obj := left.ChildByFieldName("object", lang); obj != nil && obj.Type(lang) == "identifier" {
-					objName := strings.TrimSpace(obj.Text(src))
-					if len(b.sslModules[objName]) > 0 || len(b.sslSymbols[objName]) > 0 || len(b.mldsaModules[objName]) > 0 || len(b.oqsModules[objName]) > 0 {
-						b.addShadow(scope, objName, lang)
-					}
+			// Attribute monkeypatching such as `ssl.TLSVersion = Fake` mutates the module globally.
+			if left.Type(lang) == "attribute" && !dead {
+				if base := pyAttrBaseIdent(left, lang, src); base != "" {
+					attrMutatedObjs = append(attrMutatedObjs, base)
 				}
 			}
 			var targets []string
@@ -278,6 +283,39 @@ func collectPythonBindings(root *gotreesitter.Node, lang *gotreesitter.Language,
 				}
 			}
 
+		case "for_in_clause":
+			if comp := pyEnclosingComprehension(n, lang); comp != nil {
+				if left := n.ChildByFieldName("left", lang); left != nil {
+					var targets []string
+					pyCollectTargetIdents(left, lang, src, &targets)
+					for _, name := range targets {
+						b.addShadow(comp, name, lang)
+						if !dead {
+							b.ambiguousConsts[name] = true
+						}
+					}
+				}
+			}
+
+		case "delete_statement":
+			for i := 0; i < n.NamedChildCount(); i++ {
+				ch := n.NamedChild(i)
+				if ch.Type(lang) == "attribute" && !dead {
+					if base := pyAttrBaseIdent(ch, lang, src); base != "" {
+						attrMutatedObjs = append(attrMutatedObjs, base)
+					}
+					continue
+				}
+				var targets []string
+				pyCollectTargetIdents(ch, lang, src, &targets)
+				for _, name := range targets {
+					b.addShadow(scope, name, lang)
+					if !dead {
+						b.ambiguousConsts[name] = true
+					}
+				}
+			}
+
 		case "as_pattern_target":
 			var targets []string
 			pyCollectTargetIdents(n, lang, src, &targets)
@@ -290,6 +328,21 @@ func collectPythonBindings(root *gotreesitter.Node, lang *gotreesitter.Language,
 		}
 		return true
 	})
+
+	for _, objName := range attrMutatedObjs {
+		if objName == "ssl" || len(b.sslModules[objName]) > 0 || len(b.sslSymbols[objName]) > 0 ||
+			len(b.mldsaModules[objName]) > 0 || len(b.mldsaClasses[objName]) > 0 ||
+			len(b.oqsModules[objName]) > 0 || len(b.oqsSigClass[objName]) > 0 {
+			b.shadowed[objName] = true
+		}
+	}
+	for name := range b.cryptoAuxImports {
+		if len(b.sslModules[name]) > 0 || len(b.sslSymbols[name]) > 0 ||
+			len(b.mldsaModules[name]) > 0 || len(b.mldsaClasses[name]) > 0 ||
+			len(b.oqsModules[name]) > 0 || len(b.oqsSigClass[name]) > 0 {
+			b.shadowed[name] = true
+		}
+	}
 
 	// Pass 2: fold unambiguous single-assignment module-level constants in source order.
 	for _, assign := range topAssigns {
@@ -324,6 +377,26 @@ func pyEnclosingDefScope(node *gotreesitter.Node, lang *gotreesitter.Language) *
 	return nil
 }
 
+func pyEnclosingComprehension(node *gotreesitter.Node, lang *gotreesitter.Language) *gotreesitter.Node {
+	for cur := node.Parent(); cur != nil; cur = cur.Parent() {
+		switch cur.Type(lang) {
+		case "list_comprehension", "dictionary_comprehension", "set_comprehension", "generator_expression":
+			return cur
+		}
+	}
+	return nil
+}
+
+func pyAttrBaseIdent(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte) string {
+	for n != nil && n.Type(lang) == "attribute" {
+		n = n.ChildByFieldName("object", lang)
+	}
+	if n != nil && n.Type(lang) == "identifier" {
+		return strings.TrimSpace(n.Text(src))
+	}
+	return ""
+}
+
 func pyInControlFlow(node *gotreesitter.Node, lang *gotreesitter.Language) bool {
 	for cur := node.Parent(); cur != nil; cur = cur.Parent() {
 		switch cur.Type(lang) {
@@ -347,7 +420,8 @@ func pyCollectTargetIdents(n *gotreesitter.Node, lang *gotreesitter.Language, sr
 		if name := strings.TrimSpace(n.Text(src)); name != "" && name != "_" {
 			*out = append(*out, name)
 		}
-	case "pattern_list", "tuple_pattern", "list_pattern", "as_pattern_target", "list_splat_pattern":
+	case "pattern_list", "tuple_pattern", "list_pattern", "as_pattern_target",
+		"list_splat_pattern", "dictionary_splat_pattern", "expression_list", "parenthesized_expression":
 		for i := 0; i < n.NamedChildCount(); i++ {
 			pyCollectTargetIdents(n.NamedChild(i), lang, src, out)
 		}
@@ -378,6 +452,60 @@ func (b *pyBindings) addShadow(scope *gotreesitter.Node, name string, lang *gotr
 	m[name] = true
 }
 
+func pyCollectParamNames(params *gotreesitter.Node, lang *gotreesitter.Language, src []byte, emit func(string)) {
+	if params == nil {
+		return
+	}
+	walkTS(params, func(p *gotreesitter.Node) bool {
+		// Skip default value expressions and type annotations; only parameter names bind locals.
+		switch p.Type(lang) {
+		case "default_parameter", "typed_default_parameter":
+			if name := p.ChildByFieldName("name", lang); name != nil {
+				if id := strings.TrimSpace(name.Text(src)); id != "" {
+					emit(id)
+				}
+			}
+			return false
+		case "typed_parameter":
+			if p.NamedChildCount() > 0 {
+				first := p.NamedChild(0)
+				switch first.Type(lang) {
+				case "identifier":
+					if id := strings.TrimSpace(first.Text(src)); id != "" {
+						emit(id)
+					}
+				case "list_splat_pattern", "dictionary_splat_pattern":
+					for i := 0; i < first.NamedChildCount(); i++ {
+						ch := first.NamedChild(i)
+						if ch.Type(lang) == "identifier" {
+							if id := strings.TrimSpace(ch.Text(src)); id != "" {
+								emit(id)
+							}
+						}
+					}
+				}
+			}
+			return false
+		case "list_splat_pattern", "dictionary_splat_pattern":
+			for i := 0; i < p.NamedChildCount(); i++ {
+				ch := p.NamedChild(i)
+				if ch.Type(lang) == "identifier" {
+					if id := strings.TrimSpace(ch.Text(src)); id != "" {
+						emit(id)
+					}
+				}
+			}
+			return false
+		case "identifier":
+			if id := strings.TrimSpace(p.Text(src)); id != "" {
+				emit(id)
+			}
+			return false
+		}
+		return true
+	})
+}
+
 func (b *pyBindings) recordParamShadows(fn *gotreesitter.Node, lang *gotreesitter.Language, src []byte) {
 	params := fn.ChildByFieldName("parameters", lang)
 	if params == nil {
@@ -389,25 +517,36 @@ func (b *pyBindings) recordParamShadows(fn *gotreesitter.Node, lang *gotreesitte
 		m = map[string]bool{}
 		b.localShadows[key] = m
 	}
-	walkTS(params, func(p *gotreesitter.Node) bool {
-		// Skip default value expressions and type annotations; only parameter names bind locals.
-		switch p.Type(lang) {
-		case "default_parameter", "typed_default_parameter":
-			if name := p.ChildByFieldName("name", lang); name != nil {
-				m[strings.TrimSpace(name.Text(src))] = true
-			}
-			return false
-		case "typed_parameter":
-			if p.NamedChildCount() > 0 && p.NamedChild(0).Type(lang) == "identifier" {
-				m[strings.TrimSpace(p.NamedChild(0).Text(src))] = true
-			}
-			return false
-		case "identifier":
-			m[strings.TrimSpace(p.Text(src))] = true
-			return false
-		}
-		return true
+	pyCollectParamNames(params, lang, src, func(name string) {
+		m[name] = true
 	})
+}
+
+func pyIsCanonicalCryptoHelperModule(full string) bool {
+	switch full {
+	case "cryptography", "cryptography.x509", "cryptography.x509.oid",
+		"cryptography.hazmat.primitives.asymmetric.ec":
+		return true
+	default:
+		return false
+	}
+}
+
+func pyIsCanonicalCryptoHelperFromImport(modPath, sym string) bool {
+	switch modPath {
+	case "cryptography":
+		return sym == "x509"
+	case "cryptography.x509":
+		return sym == "oid" || sym == "ObjectIdentifier"
+	case "cryptography.x509.oid":
+		return sym == "ObjectIdentifier" || sym == "EllipticCurveOID"
+	case "cryptography.hazmat.primitives.asymmetric":
+		return sym == "ec"
+	case "cryptography.hazmat.primitives.asymmetric.ec":
+		return sym == "get_curve_for_oid" || strings.HasPrefix(sym, "SECP")
+	default:
+		return false
+	}
 }
 
 func (b *pyBindings) recordImportModule(full, local string, scope *gotreesitter.Node, dead bool, lang *gotreesitter.Language) {
@@ -430,8 +569,10 @@ func (b *pyBindings) recordImportModule(full, local string, scope *gotreesitter.
 		}
 		matched = true
 	}
-	if (full == "cryptography" || strings.HasPrefix(full, "cryptography.")) &&
-		local != "mldsa" && local != "oqs" && local != "ssl" {
+	if !matched && pyIsCanonicalCryptoHelperModule(full) {
+		if !dead && local != "" {
+			b.cryptoAuxImports[local] = true
+		}
 		matched = true
 	}
 	if !matched && local != "" {
@@ -472,8 +613,10 @@ func (b *pyBindings) recordFromImport(modPath, sym, alias string, scope *gotrees
 		}
 		matched = true
 	}
-	if !matched && (modPath == "cryptography" || strings.HasPrefix(modPath, "cryptography.")) &&
-		alias != "mldsa" && alias != "oqs" && alias != "ssl" && alias != "Signature" && !pyKnownSSLSymbols[alias] {
+	if !matched && pyIsCanonicalCryptoHelperFromImport(modPath, sym) {
+		if !dead && alias != "" {
+			b.cryptoAuxImports[alias] = true
+		}
 		matched = true
 	}
 	if !matched && alias != "" {
@@ -484,21 +627,30 @@ func (b *pyBindings) recordFromImport(modPath, sym, alias string, scope *gotrees
 	}
 }
 
-func pyIsAncestor(ancestor, node *gotreesitter.Node) bool {
-	if ancestor == nil {
+func pyScopeVisible(impScope, useNode *gotreesitter.Node, lang *gotreesitter.Language) bool {
+	if impScope == nil {
 		return true
 	}
-	for cur := node; cur != nil; cur = cur.Parent() {
-		if cur == ancestor {
-			return true
+	passedFunc := false
+	prev := useNode
+	for cur := useNode; cur != nil; cur = cur.Parent() {
+		kind := cur.Type(lang)
+		if cur == impScope {
+			return kind != "class_definition" || !passedFunc
 		}
+		if kind == "function_definition" || kind == "lambda" {
+			if kind != "function_definition" || cur.ChildByFieldName("parameters", lang) != prev {
+				passedFunc = true
+			}
+		}
+		prev = cur
 	}
 	return false
 }
 
-func (b *pyBindings) hasScopedImport(entries []pyScopedImport, node *gotreesitter.Node) (string, bool) {
+func (b *pyBindings) hasScopedImport(entries []pyScopedImport, node *gotreesitter.Node, lang *gotreesitter.Language) (string, bool) {
 	for _, imp := range entries {
-		if pyIsAncestor(imp.scope, node) {
+		if pyScopeVisible(imp.scope, node, lang) {
 			return imp.value, true
 		}
 	}
@@ -543,6 +695,10 @@ func (b *pyBindings) hasEnclosingScopeShadow(node *gotreesitter.Node, ident stri
 					return true
 				}
 			}
+		case "list_comprehension", "dictionary_comprehension", "set_comprehension", "generator_expression":
+			if m := b.localShadows[makePyNodeKey(cur, lang)]; m != nil && m[ident] {
+				return true
+			}
 		}
 		prev = cur
 	}
@@ -553,7 +709,7 @@ func (b *pyBindings) isSSLModule(node *gotreesitter.Node, name string, lang *got
 	if name == "" || b.isShadowedAt(node, name, lang, src) {
 		return false
 	}
-	if _, ok := b.hasScopedImport(b.sslModules[name], node); ok {
+	if _, ok := b.hasScopedImport(b.sslModules[name], node, lang); ok {
 		return true
 	}
 	return !requireImport && name == "ssl"
@@ -563,12 +719,12 @@ func (b *pyBindings) resolveSSLSymbol(node *gotreesitter.Node, name string, lang
 	if name == "" || b.isShadowedAt(node, name, lang, src) {
 		return ""
 	}
-	if sym, ok := b.hasScopedImport(b.sslSymbols[name], node); ok {
+	if sym, ok := b.hasScopedImport(b.sslSymbols[name], node, lang); ok {
 		return sym
 	}
 	if pyKnownSSLSymbols[name] {
 		for _, scope := range b.wildcardSSL {
-			if pyIsAncestor(scope, node) {
+			if pyScopeVisible(scope, node, lang) {
 				return name
 			}
 		}
@@ -590,29 +746,10 @@ func pyNodeShadowedByEnclosingFunc(node *gotreesitter.Node, ident string, lang *
 			continue
 		}
 		shadowed := false
-		walkTS(params, func(p *gotreesitter.Node) bool {
-			if shadowed {
-				return false
+		pyCollectParamNames(params, lang, src, func(name string) {
+			if name == ident {
+				shadowed = true
 			}
-			// Skip default value expressions and type annotations; only parameter names bind locals.
-			switch p.Type(lang) {
-			case "default_parameter", "typed_default_parameter":
-				if name := p.ChildByFieldName("name", lang); name != nil && strings.TrimSpace(name.Text(src)) == ident {
-					shadowed = true
-				}
-				return false
-			case "typed_parameter":
-				if p.NamedChildCount() > 0 && p.NamedChild(0).Type(lang) == "identifier" && strings.TrimSpace(p.NamedChild(0).Text(src)) == ident {
-					shadowed = true
-				}
-				return false
-			case "identifier":
-				if strings.TrimSpace(p.Text(src)) == ident {
-					shadowed = true
-					return false
-				}
-			}
-			return true
 		})
 		if shadowed {
 			return true
@@ -651,6 +788,19 @@ func pyNodeInDeadBranch(node *gotreesitter.Node, lang *gotreesitter.Language, sr
 					return true
 				}
 			}
+		case "conditional_expression":
+			// In tree-sitter Python: children are (body, test, alternative).
+			if cur.NamedChildCount() >= 3 {
+				body := cur.NamedChild(0)
+				cond := cur.NamedChild(1)
+				alt := cur.NamedChild(2)
+				if prev == body && pyIsStaticFalseExpr(cond, lang, src) {
+					return true
+				}
+				if prev == alt && pyIsStaticTrueExpr(cond, lang, src) {
+					return true
+				}
+			}
 		}
 		prev = cur
 	}
@@ -684,45 +834,131 @@ func pyFirstNonCommentChild(n *gotreesitter.Node, lang *gotreesitter.Language) *
 }
 
 func pyIsStaticFalseExpr(cond *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
-	if cond == nil {
-		return false
-	}
-	switch cond.Type(lang) {
-	case "false", "none":
-		return true
-	case "integer":
-		v, ok := parseAppIntLiteral(cond.Text(src))
-		return ok && v == 0
-	case "string":
-		s, ok := pyStaticString(cond, lang, src)
-		return ok && s == ""
-	case "parenthesized_expression":
-		return pyIsStaticFalseExpr(pyFirstNonCommentChild(cond, lang), lang, src)
-	case "not_operator":
-		return pyIsStaticTrueExpr(cond.ChildByFieldName("argument", lang), lang, src)
-	}
-	return false
+	v, ok := pyEvalStaticBool(cond, lang, src, 0)
+	return ok && !v
 }
 
 func pyIsStaticTrueExpr(cond *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
-	if cond == nil {
-		return false
+	v, ok := pyEvalStaticBool(cond, lang, src, 0)
+	return ok && v
+}
+
+func pyEvalStaticBool(cond *gotreesitter.Node, lang *gotreesitter.Language, src []byte, depth int) (bool, bool) {
+	if cond == nil || depth > 32 {
+		return false, false
 	}
 	switch cond.Type(lang) {
+	case "false", "none":
+		return false, true
 	case "true":
-		return true
+		return true, true
 	case "integer":
 		v, ok := parseAppIntLiteral(cond.Text(src))
-		return ok && v != 0
+		return v != 0, ok
+	case "float":
+		clean := strings.ReplaceAll(strings.TrimSpace(cond.Text(src)), "_", "")
+		if f, err := strconv.ParseFloat(clean, 64); err == nil {
+			return f != 0, true
+		}
+		return false, false
 	case "string":
 		s, ok := pyStaticString(cond, lang, src)
-		return ok && s != ""
+		return s != "", ok
+	case "list", "tuple", "dictionary":
+		if cond.NamedChildCount() == 0 {
+			return false, true
+		}
+		return false, false
 	case "parenthesized_expression":
-		return pyIsStaticTrueExpr(pyFirstNonCommentChild(cond, lang), lang, src)
+		return pyEvalStaticBool(pyFirstNonCommentChild(cond, lang), lang, src, depth+1)
 	case "not_operator":
-		return pyIsStaticFalseExpr(cond.ChildByFieldName("argument", lang), lang, src)
+		v, ok := pyEvalStaticBool(cond.ChildByFieldName("argument", lang), lang, src, depth+1)
+		if !ok {
+			return false, false
+		}
+		return !v, true
+	case "boolean_operator":
+		opNode := cond.ChildByFieldName("operator", lang)
+		if opNode == nil {
+			return false, false
+		}
+		op := strings.TrimSpace(opNode.Text(src))
+		lhs, ok := pyEvalStaticBool(cond.ChildByFieldName("left", lang), lang, src, depth+1)
+		if !ok {
+			return false, false
+		}
+		switch op {
+		case "and":
+			if !lhs {
+				return false, true
+			}
+			return pyEvalStaticBool(cond.ChildByFieldName("right", lang), lang, src, depth+1)
+		case "or":
+			if lhs {
+				return true, true
+			}
+			return pyEvalStaticBool(cond.ChildByFieldName("right", lang), lang, src, depth+1)
+		}
+	case "comparison_operator":
+		// Handle simple two-operand literal comparisons (`1 == 0`, `'a' != 'a'`).
+		var exprs []*gotreesitter.Node
+		var ops []string
+		for i := 0; i < cond.ChildCount(); i++ {
+			ch := cond.Child(i)
+			if ch.Type(lang) == "comment" {
+				continue
+			}
+			if ch.IsNamed() {
+				exprs = append(exprs, ch)
+			} else {
+				tok := strings.TrimSpace(ch.Text(src))
+				switch tok {
+				case "==", "!=", "<", "<=", ">", ">=":
+					ops = append(ops, tok)
+				default:
+					return false, false
+				}
+			}
+		}
+		if len(exprs) != 2 || len(ops) != 1 {
+			return false, false
+		}
+		return pyEvalStaticCompare(ops[0], exprs[0], exprs[1], lang, src, depth+1)
 	}
-	return false
+	return false, false
+}
+
+func pyEvalStaticCompare(op string, lhs, rhs *gotreesitter.Node, lang *gotreesitter.Language, src []byte, depth int) (bool, bool) {
+	if li, okL := pyEvalIntExprDepth(lhs, lang, src, pyBindings{}, nil, depth+1); okL {
+		if ri, okR := pyEvalIntExprDepth(rhs, lang, src, pyBindings{}, nil, depth+1); okR {
+			switch op {
+			case "==":
+				return li == ri, true
+			case "!=":
+				return li != ri, true
+			case "<":
+				return li < ri, true
+			case "<=":
+				return li <= ri, true
+			case ">":
+				return li > ri, true
+			case ">=":
+				return li >= ri, true
+			}
+		}
+		return false, false
+	}
+	if ls, okL := pyStaticString(lhs, lang, src); okL {
+		if rs, okR := pyStaticString(rhs, lang, src); okR {
+			switch op {
+			case "==":
+				return ls == rs, true
+			case "!=":
+				return ls != rs, true
+			}
+		}
+	}
+	return false, false
 }
 
 func scanPythonAST(relPath string, root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, exempts *fileExemptionCache, pol policy.Policy, isTest, allowPositive bool, fp *model.FilePosture, assets *[]model.Asset) {
@@ -767,7 +1003,8 @@ func scanPythonAST(relPath string, root *gotreesitter.Node, lang *gotreesitter.L
 					if val, ok := pyEvalStaticString(valNode, lang, src, bindings, n); ok {
 						if curveTok, oidStr, matched := resolvePythonCurveValue(val, true); matched {
 							markPyHandledSpan(handledOIDSpans, valNode, lang)
-							emitPythonCurve(relPath, lineNo, curveTok, oidStr, pol, exempts, isTest, nodePos, seenCurveOnLine, fp, assets)
+							posAllowed := nodePos && !pyEnclosingCallShadowed(n, lang, src, bindings)
+							emitPythonCurve(relPath, lineNo, curveTok, oidStr, pol, exempts, isTest, posAllowed, seenCurveOnLine, fp, assets)
 						}
 					}
 				}
@@ -802,7 +1039,7 @@ func scanPythonAST(relPath string, root *gotreesitter.Node, lang *gotreesitter.L
 				if val, ok := pyEvalStaticString(valNode, lang, src, bindings, n); ok {
 					if curveTok, oidStr, matched := resolvePythonCurveValue(val, allowNamed); matched {
 						markPyHandledSpan(handledOIDSpans, valNode, lang)
-						posAllowed := nodePos && (allowNamed || pyIsCurveOIDContext(valNode, lang, src))
+						posAllowed := nodePos && (allowNamed || pyIsCurveOIDContext(valNode, lang, src, bindings))
 						emitPythonCurve(relPath, lineNo, curveTok, oidStr, pol, exempts, isTest, posAllowed, seenCurveOnLine, fp, assets)
 					}
 				}
@@ -846,7 +1083,8 @@ func scanPythonAST(relPath string, root *gotreesitter.Node, lang *gotreesitter.L
 			parts := pyAttrChain(fnNode, lang, src)
 			if len(parts) > 0 {
 				if len(parts) >= 2 && parts[len(parts)-2] == "ec" {
-					if curveTok := parts[len(parts)-1]; pyHandleStdlibECCurve(relPath, lineNo, curveTok, pol, exempts, isTest, nodePos, seenCurveOnLine, fp, assets) {
+					posAllowed := nodePos && !bindings.isShadowedAt(n, parts[0], lang, src)
+					if curveTok := parts[len(parts)-1]; pyHandleStdlibECCurve(relPath, lineNo, curveTok, pol, exempts, isTest, posAllowed, seenCurveOnLine, fp, assets) {
 						return true
 					}
 				}
@@ -885,7 +1123,7 @@ func scanPythonAST(relPath string, root *gotreesitter.Node, lang *gotreesitter.L
 				}
 				if s, ok := pyEvalStaticString(n, lang, src, bindings, n); ok {
 					if curveTok, oidStr, matched := resolvePythonCurveValue(s, false); matched {
-						posAllowed := nodePos && pyIsCurveOIDContext(n, lang, src)
+						posAllowed := nodePos && pyIsCurveOIDContext(n, lang, src, bindings)
 						emitPythonCurve(relPath, lineNo, curveTok, oidStr, pol, exempts, isTest, posAllowed, seenCurveOnLine, fp, assets)
 						return false
 					}
@@ -906,7 +1144,7 @@ func scanPythonAST(relPath string, root *gotreesitter.Node, lang *gotreesitter.L
 			}
 			if s, ok := pyEvalStaticString(n, lang, src, bindings, n); ok {
 				if curveTok, oidStr, matched := resolvePythonCurveValue(s, false); matched {
-					posAllowed := nodePos && pyIsCurveOIDContext(n, lang, src)
+					posAllowed := nodePos && pyIsCurveOIDContext(n, lang, src, bindings)
 					emitPythonCurve(relPath, lineNo, curveTok, oidStr, pol, exempts, isTest, posAllowed, seenCurveOnLine, fp, assets)
 					return false
 				}
@@ -973,7 +1211,11 @@ func pyEvalStaticStringDepth(n *gotreesitter.Node, lang *gotreesitter.Language, 
 	}
 	switch n.Type(lang) {
 	case "string":
-		return pyStaticString(n, lang, src)
+		s, ok := pyStaticString(n, lang, src)
+		if !ok || len(s) > maxAppConstStrLen {
+			return "", false
+		}
+		return s, true
 	case "concatenated_string":
 		var out strings.Builder
 		for i := 0; i < n.NamedChildCount(); i++ {
@@ -982,7 +1224,7 @@ func pyEvalStaticStringDepth(n *gotreesitter.Node, lang *gotreesitter.Language, 
 				continue
 			}
 			s, ok := pyEvalStaticStringDepth(ch, lang, src, bindings, curNode, depth+1)
-			if !ok {
+			if !ok || out.Len()+len(s) > maxAppConstStrLen {
 				return "", false
 			}
 			out.WriteString(s)
@@ -1003,7 +1245,7 @@ func pyEvalStaticStringDepth(n *gotreesitter.Node, lang *gotreesitter.Language, 
 		if !okR {
 			return "", false
 		}
-		return lhs + rhs, true
+		return concatBoundedAppStr(lhs, rhs)
 	case "call":
 		fn := n.ChildByFieldName("function", lang)
 		args := n.ChildByFieldName("arguments", lang)
@@ -1027,6 +1269,7 @@ func pyEvalStaticStringDepth(n *gotreesitter.Node, lang *gotreesitter.Language, 
 			return "", false
 		}
 		parts := make([]string, 0, seq.NamedChildCount())
+		totalLen := 0
 		for i := 0; i < seq.NamedChildCount(); i++ {
 			ch := seq.NamedChild(i)
 			if ch.Type(lang) == "comment" {
@@ -1036,6 +1279,17 @@ func pyEvalStaticStringDepth(n *gotreesitter.Node, lang *gotreesitter.Language, 
 			if !okElem {
 				return "", false
 			}
+			addLen := len(elem)
+			if len(parts) > 0 {
+				if len(sep) > maxAppConstStrLen || addLen > maxAppConstStrLen-len(sep) {
+					return "", false
+				}
+				addLen += len(sep)
+			}
+			if totalLen > maxAppConstStrLen-addLen {
+				return "", false
+			}
+			totalLen += addLen
 			parts = append(parts, elem)
 		}
 		return strings.Join(parts, sep), true
@@ -1090,6 +1344,11 @@ func pyEvalIntExprDepth(n *gotreesitter.Node, lang *gotreesitter.Language, src [
 		if opNode == nil {
 			return 0, false
 		}
+		op := strings.TrimSpace(opNode.Text(src))
+		if op == "/" {
+			// Python 3 `/` performs float division, which is invalid for integer key sizes.
+			return 0, false
+		}
 		lhs, okL := pyEvalIntExprDepth(n.ChildByFieldName("left", lang), lang, src, bindings, curNode, depth+1)
 		if !okL {
 			return 0, false
@@ -1098,7 +1357,7 @@ func pyEvalIntExprDepth(n *gotreesitter.Node, lang *gotreesitter.Language, src [
 		if !okR {
 			return 0, false
 		}
-		return evalConstIntBinOp(strings.TrimSpace(opNode.Text(src)), lhs, rhs)
+		return evalConstIntBinOp(op, lhs, rhs)
 	case "identifier":
 		name := strings.TrimSpace(n.Text(src))
 		if !bindings.isConstUnshadowedAt(curNode, name, lang, src) {
@@ -1488,11 +1747,43 @@ func emitPythonOPNoTLSv13(relPath string, lineNo int, exempts *fileExemptionCach
 	})
 }
 
-func pyIsCurveOIDContext(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
+func pyIsCallCalleeShadowed(call *gotreesitter.Node, lang *gotreesitter.Language, src []byte, bindings pyBindings) bool {
+	if call == nil {
+		return false
+	}
+	fn := call.ChildByFieldName("function", lang)
+	if fn == nil {
+		return true
+	}
+	parts := pyAttrChain(fn, lang, src)
+	if len(parts) == 0 {
+		return true
+	}
+	return bindings.isShadowedAt(call, parts[0], lang, src)
+}
+
+func pyEnclosingCallShadowed(kwNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte, bindings pyBindings) bool {
+	args := kwNode.Parent()
+	if args == nil || args.Type(lang) != "argument_list" {
+		return false
+	}
+	call := args.Parent()
+	if call == nil || call.Type(lang) != "call" {
+		return false
+	}
+	return pyIsCallCalleeShadowed(call, lang, src, bindings)
+}
+
+func pyIsCurveOIDContext(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, bindings pyBindings) bool {
 	if pyIsDotJoinExpr(n, lang, src) {
 		if fn := n.ChildByFieldName("function", lang); fn != nil {
 			if obj := fn.ChildByFieldName("object", lang); obj != nil {
 				if sep, ok := pyStaticString(obj, lang, src); ok && sep == "." {
+					for cur := n.Parent(); cur != nil; cur = cur.Parent() {
+						if cur.Type(lang) == "call" && pyIsCallCalleeShadowed(cur, lang, src, bindings) {
+							return false
+						}
+					}
 					return true
 				}
 			}
@@ -1501,6 +1792,9 @@ func pyIsCurveOIDContext(n *gotreesitter.Node, lang *gotreesitter.Language, src 
 	for cur := n.Parent(); cur != nil; cur = cur.Parent() {
 		switch cur.Type(lang) {
 		case "call":
+			if pyIsCallCalleeShadowed(cur, lang, src, bindings) {
+				return false
+			}
 			if fn := cur.ChildByFieldName("function", lang); fn != nil {
 				fnLower := strings.ToLower(fn.Text(src))
 				if strings.Contains(fnLower, "objectidentifier") || strings.Contains(fnLower, "get_curve_for_oid") {
@@ -1652,20 +1946,20 @@ func matchPythonMLDSACall(callNode *gotreesitter.Node, parts []string, argsNode 
 	if bindings.isShadowedAt(callNode, root, lang, src) {
 		return ""
 	}
-	if _, ok := bindings.hasScopedImport(bindings.mldsaModules[root], callNode); ok && len(parts) >= 2 {
+	if _, ok := bindings.hasScopedImport(bindings.mldsaModules[root], callNode, lang); ok && len(parts) >= 2 {
 		if m := rePyMLDSASymbol.FindStringSubmatch(parts[1]); m != nil {
 			if len(parts) == 2 || (len(parts) == 3 && parts[2] == "generate") {
 				return "ML-DSA-" + m[1]
 			}
 		}
 	}
-	if alg, ok := bindings.hasScopedImport(bindings.mldsaClasses[root], callNode); ok {
+	if alg, ok := bindings.hasScopedImport(bindings.mldsaClasses[root], callNode, lang); ok {
 		if len(parts) == 1 || (len(parts) == 2 && parts[1] == "generate") {
 			return alg
 		}
 	}
-	_, hasOQSMod := bindings.hasScopedImport(bindings.oqsModules[root], callNode)
-	_, hasOQSSig := bindings.hasScopedImport(bindings.oqsSigClass[root], callNode)
+	_, hasOQSMod := bindings.hasScopedImport(bindings.oqsModules[root], callNode, lang)
+	_, hasOQSSig := bindings.hasScopedImport(bindings.oqsSigClass[root], callNode, lang)
 	isOQSSig := (hasOQSMod && len(parts) == 2 && parts[1] == "Signature") ||
 		(hasOQSSig && len(parts) == 1)
 	if isOQSSig && argsNode != nil {
@@ -1710,7 +2004,11 @@ func pyStaticString(n *gotreesitter.Node, lang *gotreesitter.Language, src []byt
 		case "interpolation":
 			return "", false
 		case "string_content":
-			out.WriteString(ch.Text(src))
+			frag := ch.Text(src)
+			if out.Len()+len(frag) > maxAppConstStrLen {
+				return "", false
+			}
+			out.WriteString(frag)
 		}
 	}
 	return out.String(), true

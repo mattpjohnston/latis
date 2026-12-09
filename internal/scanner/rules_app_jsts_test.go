@@ -129,6 +129,13 @@ export const srv = https.createServer({ minVersion });
 module.exports = srv;
 `,
 		},
+		{
+			name: "esm_hoisted_call_before_import",
+			file: "srv/hoist.mjs",
+			src: `export function mk() { return createServer({ minVersion: 'TLSv1.3' }); }
+import { createServer } from 'node:https';
+`,
+		},
 	}
 
 	tlsBase := []byte("const https = require('https');\nconst srv = https.createServer({ minVersion: 'TLSv1.2' });\n")
@@ -506,6 +513,61 @@ func TestNodeVerifyFileRemediationFailClosed(t *testing.T) {
 			file: "srv/tls.js",
 			head: "import https from 'https';\nhttps.get('https://example.com');\nfunction decoy(https) { return https.createServer({ minVersion: 'TLSv1.3' }); }\n",
 		},
+		{
+			name: "https_default_min_version_noop_rejected",
+			file: "srv/tls.js",
+			head: "import https from 'node:https';\nhttps.DEFAULT_MIN_VERSION = 'TLSv1.3';\n",
+		},
+		{
+			name: "tls_default_min_version_bogus_with_detached_opts",
+			file: "srv/tls.js",
+			head: "import tls from 'node:tls';\ntls.DEFAULT_MIN_VERSION = 'bogus';\nexport const opts = { minVersion: 'TLSv1.3' };\n",
+		},
+		{
+			name: "shadowed_require_function_hoisted",
+			file: "srv/tls.js",
+			head: "const tls = require('tls');\ntls.createServer({ minVersion: 'TLSv1.3' });\nfunction require() { return {}; }\n",
+		},
+		{
+			name: "shadowed_require_param_inline",
+			file: "srv/tls.js",
+			head: "export const f = (require) => require('https').createServer({ minVersion: 'TLSv1.3' });\n",
+		},
+		{
+			name: "dead_branch_while_false",
+			file: "srv/tls.js",
+			head: "import tls from 'node:tls';\nwhile (false) { tls.createServer({ minVersion: 'TLSv1.3' }); }\n",
+		},
+		{
+			name: "dead_branch_for_false",
+			file: "srv/tls.js",
+			head: "import tls from 'node:tls';\nfor (let i = 0; false; i++) { tls.createServer({ minVersion: 'TLSv1.3' }); }\n",
+		},
+		{
+			name: "dead_branch_ternary_false",
+			file: "srv/tls.js",
+			head: "import tls from 'node:tls';\nexport const s = false ? tls.createServer({ minVersion: 'TLSv1.3' }) : null;\n",
+		},
+		{
+			name: "dead_branch_and_false_or_true",
+			file: "srv/tls.js",
+			head: "import tls from 'node:tls';\nfalse && tls.createServer({ minVersion: 'TLSv1.3' });\ntrue || tls.createServer({ minVersion: 'TLSv1.3' });\n",
+		},
+		{
+			name: "ts_abstract_class_shadows_tls",
+			file: "srv/tls.ts",
+			head: "import tls from 'node:tls';\nabstract class tls {}\ntls.createServer({ minVersion: 'TLSv1.3' });\n",
+		},
+		{
+			name: "ts_enum_shadows_tls",
+			file: "srv/tls.ts",
+			head: "import tls from 'node:tls';\nenum tls { A }\ntls.createServer({ minVersion: 'TLSv1.3' });\n",
+		},
+		{
+			name: "for_of_rebinds_tls",
+			file: "srv/tls.js",
+			head: "import tls from 'node:tls';\nfor (tls of [fake]) {}\ntls.createServer({ minVersion: 'TLSv1.3' });\n",
+		},
 	}
 
 	for _, tc := range tlsRejects {
@@ -620,12 +682,62 @@ func TestNodeVerifyFileRemediationFailClosed(t *testing.T) {
 			file: "app/rsa.js",
 			head: "const BITS = 4096;\nexport function gen(BITS) { return { modulusLength: BITS }; }\n",
 		},
+		{
+			name: "mldsa_param_shadow_crypto_member",
+			file: "app/sign.js",
+			head: "import crypto from 'node:crypto';\nexport function run(crypto) { return crypto.generateKeyPairSync('ML-DSA-87'); }\n",
+		},
+		{
+			name: "mldsa_fake_object_sign",
+			file: "app/sign.js",
+			head: "const fake = {};\nfake.sign('ML-DSA-87');\n",
+		},
 	}
 
 	for _, tc := range asymRejects {
 		t.Run("asym_reject_"+tc.name, func(t *testing.T) {
 			if msg := scanner.VerifyFileRemediation(tc.file, asymBase, []byte(tc.head), []model.RuleID{policy.RuleAsymWeak}, hybrid); msg == "" {
 				t.Fatalf("expected %s to fail closed, but it verified", tc.name)
+			}
+		})
+	}
+
+	asymAccepts := []struct {
+		name string
+		file string
+		head string
+	}{
+		{
+			name: "named_import_node_crypto_generateKeyPairSync",
+			file: "app/sign.mjs",
+			head: "import { generateKeyPairSync } from 'node:crypto';\nexport const kp = generateKeyPairSync('ml-dsa-87');\n",
+		},
+		{
+			name: "named_import_jose_importPKCS8",
+			file: "app/jwt.mjs",
+			head: "import { importPKCS8 } from 'jose';\nexport const k = importPKCS8(pem, 'ML-DSA-65');\n",
+		},
+		{
+			name: "named_import_jose_SignJWT_chain",
+			file: "app/jwt.ts",
+			head: "import { SignJWT } from 'jose';\nexport const tok = new SignJWT({}).setProtectedHeader({ alg: 'ML-DSA-87' });\n",
+		},
+		{
+			name: "destructured_aliased_require_crypto",
+			file: "app/sign.cjs",
+			head: "const { generateKeyPairSync: gen } = require('node:crypto');\nmodule.exports = gen('ml-dsa-65');\n",
+		},
+		{
+			name: "named_import_subtle_webcrypto",
+			file: "app/webcrypto.mjs",
+			head: "import { subtle } from 'node:crypto';\nexport const k = subtle.generateKey({ name: 'ML-DSA-65' }, true, ['sign']);\n",
+		},
+	}
+
+	for _, tc := range asymAccepts {
+		t.Run("asym_accept_"+tc.name, func(t *testing.T) {
+			if msg := scanner.VerifyFileRemediation(tc.file, asymBase, []byte(tc.head), []model.RuleID{policy.RuleAsymWeak}, hybrid); msg != "" {
+				t.Fatalf("expected %s to verify, got: %s", tc.name, msg)
 			}
 		})
 	}

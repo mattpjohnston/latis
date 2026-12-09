@@ -12,11 +12,21 @@ import (
 	"github.com/mattpjohnston/latis/internal/policy"
 )
 
-const maxJSConstStrLen = 4096
+type jsTLSModuleBinding struct {
+	isTLSOnly bool
+	scope     *gotreesitter.Node
+	reqCall   *gotreesitter.Node
+}
+
+type jsScopedModuleBinding struct {
+	scope   *gotreesitter.Node
+	reqCall *gotreesitter.Node
+}
 
 type jsMethodBinding struct {
-	orig  string
-	scope *gotreesitter.Node
+	orig    string
+	scope   *gotreesitter.Node
+	reqCall *gotreesitter.Node
 }
 
 type jsConstDef struct {
@@ -41,12 +51,15 @@ type jsTLSCandidate struct {
 	node    *gotreesitter.Node
 	ident   string
 	rhsNode *gotreesitter.Node
+	reqCall *gotreesitter.Node
 }
 
 type jsEnv struct {
 	root                    *gotreesitter.Node
-	tlsModules              map[string][]*gotreesitter.Node
+	tlsModules              map[string][]jsTLSModuleBinding
 	tlsMethods              map[string][]jsMethodBinding
+	cryptoModules           map[string][]jsScopedModuleBinding
+	cryptoMethods           map[string][]jsMethodBinding
 	shadowed                map[string]bool
 	ambiguous               map[string]bool
 	declCount               map[string]int
@@ -60,15 +73,17 @@ type jsEnv struct {
 
 func collectJSEnv(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte) jsEnv {
 	env := jsEnv{
-		root:       root,
-		tlsModules: map[string][]*gotreesitter.Node{},
-		tlsMethods: map[string][]jsMethodBinding{},
-		shadowed:   map[string]bool{},
-		ambiguous:  map[string]bool{},
-		declCount:  map[string]int{},
-		constDefs:  map[string]jsConstDef{},
-		intConsts:  map[string]int64{},
-		strConsts:  map[string]string{},
+		root:          root,
+		tlsModules:    map[string][]jsTLSModuleBinding{},
+		tlsMethods:    map[string][]jsMethodBinding{},
+		cryptoModules: map[string][]jsScopedModuleBinding{},
+		cryptoMethods: map[string][]jsMethodBinding{},
+		shadowed:      map[string]bool{},
+		ambiguous:     map[string]bool{},
+		declCount:     map[string]int{},
+		constDefs:     map[string]jsConstDef{},
+		intConsts:     map[string]int64{},
+		strConsts:     map[string]string{},
 	}
 
 	env.walkPrepass(root, lang, src, false)
@@ -97,29 +112,12 @@ func (e *jsEnv) walkPrepass(n *gotreesitter.Node, lang *gotreesitter.Language, s
 	}
 
 	switch kind {
-	case "if_statement":
-		cond := n.ChildByFieldName("condition", lang)
-		conseq := n.ChildByFieldName("consequence", lang)
-		alt := n.ChildByFieldName("alternative", lang)
-		condVal, condKnown := jsStaticBool(cond, lang, src)
-		for i := 0; i < n.ChildCount(); i++ {
-			ch := n.Child(i)
-			switch ch {
-			case conseq:
-				e.walkPrepass(ch, lang, src, inDead || (condKnown && !condVal))
-			case alt:
-				e.walkPrepass(ch, lang, src, inDead || (condKnown && condVal))
-			default:
-				e.walkPrepass(ch, lang, src, inDead)
-			}
-		}
-		return
-
 	case "import_statement":
 		e.collectImport(n, lang, src, inDead)
 		return
 
-	case "function_declaration", "generator_function_declaration", "class_declaration":
+	case "function_declaration", "generator_function_declaration", "class_declaration",
+		"abstract_class_declaration", "enum_declaration":
 		if nameNode := n.ChildByFieldName("name", lang); nameNode != nil {
 			name := strings.TrimSpace(nameNode.Text(src))
 			if name != "" {
@@ -135,7 +133,7 @@ func (e *jsEnv) walkPrepass(n *gotreesitter.Node, lang *gotreesitter.Language, s
 		e.markPatternAmbiguous(n.ChildByFieldName("parameter", lang), lang, src)
 
 	case "for_in_statement":
-		e.markPatternAmbiguous(n.ChildByFieldName("left", lang), lang, src)
+		e.markPatternShadowedAndAmbiguous(n.ChildByFieldName("left", lang), lang, src)
 
 	case "assignment_expression", "augmented_assignment_expression":
 		left := n.ChildByFieldName("left", lang)
@@ -157,7 +155,8 @@ func (e *jsEnv) walkPrepass(n *gotreesitter.Node, lang *gotreesitter.Language, s
 	}
 
 	for i := 0; i < n.ChildCount(); i++ {
-		e.walkPrepass(n.Child(i), lang, src, inDead)
+		ch := n.Child(i)
+		e.walkPrepass(ch, lang, src, inDead || jsChildIsDead(n, ch, lang, src))
 	}
 }
 
@@ -180,7 +179,7 @@ func (e *jsEnv) collectImport(n *gotreesitter.Node, lang *gotreesitter.Language,
 	}
 	srcNode := n.ChildByFieldName("source", lang)
 	mod, okMod := jsStaticString(srcNode, lang, src)
-	isTLS := !inDead && okMod && isNodeTLSModule(mod)
+	modKind := jsClassifyImportedModule(mod, okMod && !inDead)
 
 	for i := 0; i < n.NamedChildCount(); i++ {
 		ch := n.NamedChild(i)
@@ -197,43 +196,67 @@ func (e *jsEnv) collectImport(n *gotreesitter.Node, lang *gotreesitter.Language,
 					reqMod, okReq = jsStaticString(sub, lang, src)
 				}
 			}
-			if idName != "" {
-				e.ambiguous[idName] = true
-				if !inDead && okReq && isNodeTLSModule(reqMod) {
-					e.tlsModules[idName] = append(e.tlsModules[idName], e.root)
-				} else {
-					e.shadowed[idName] = true
-				}
-			}
+			reqKind := jsClassifyImportedModule(reqMod, okReq && !inDead)
+			e.recordImportModuleIdent(idName, reqKind, nil)
 		case "import_clause":
-			e.collectImportClause(ch, lang, src, isTLS)
+			e.collectImportClause(ch, lang, src, modKind)
 		}
 	}
 }
 
-func (e *jsEnv) recordImportModuleIdent(name string, isTLS bool) {
+type jsImportedModuleKind int
+
+const (
+	jsModOther jsImportedModuleKind = iota
+	jsModTLSOnly
+	jsModHTTPS
+	jsModCrypto
+)
+
+func jsClassifyImportedModule(mod string, active bool) jsImportedModuleKind {
+	if !active {
+		return jsModOther
+	}
+	if isTLS, isTLSOnly := nodeTLSModuleKind(mod); isTLS {
+		if isTLSOnly {
+			return jsModTLSOnly
+		}
+		return jsModHTTPS
+	}
+	if isNodeCryptoModule(mod) {
+		return jsModCrypto
+	}
+	return jsModOther
+}
+
+func (e *jsEnv) recordImportModuleIdent(name string, modKind jsImportedModuleKind, reqCall *gotreesitter.Node) {
 	if name == "" {
 		return
 	}
 	e.ambiguous[name] = true
-	if isTLS {
-		e.tlsModules[name] = append(e.tlsModules[name], e.root)
-	} else {
+	switch modKind {
+	case jsModTLSOnly:
+		e.tlsModules[name] = append(e.tlsModules[name], jsTLSModuleBinding{isTLSOnly: true, scope: e.root, reqCall: reqCall})
+	case jsModHTTPS:
+		e.tlsModules[name] = append(e.tlsModules[name], jsTLSModuleBinding{isTLSOnly: false, scope: e.root, reqCall: reqCall})
+	case jsModCrypto:
+		e.cryptoModules[name] = append(e.cryptoModules[name], jsScopedModuleBinding{scope: e.root, reqCall: reqCall})
+	default:
 		e.shadowed[name] = true
 	}
 }
 
-func (e *jsEnv) collectImportClause(clause *gotreesitter.Node, lang *gotreesitter.Language, src []byte, isTLS bool) {
+func (e *jsEnv) collectImportClause(clause *gotreesitter.Node, lang *gotreesitter.Language, src []byte, modKind jsImportedModuleKind) {
 	for i := 0; i < clause.NamedChildCount(); i++ {
 		ch := clause.NamedChild(i)
 		switch ch.Type(lang) {
 		case "identifier":
-			e.recordImportModuleIdent(strings.TrimSpace(ch.Text(src)), isTLS)
+			e.recordImportModuleIdent(strings.TrimSpace(ch.Text(src)), modKind, nil)
 		case "namespace_import":
 			for j := 0; j < ch.NamedChildCount(); j++ {
 				sub := ch.NamedChild(j)
 				if sub.Type(lang) == "identifier" {
-					e.recordImportModuleIdent(strings.TrimSpace(sub.Text(src)), isTLS)
+					e.recordImportModuleIdent(strings.TrimSpace(sub.Text(src)), modKind, nil)
 				}
 			}
 		case "named_imports":
@@ -256,16 +279,29 @@ func (e *jsEnv) collectImportClause(clause *gotreesitter.Node, lang *gotreesitte
 					continue
 				}
 				e.ambiguous[localName] = true
-				if isTLS {
+				switch modKind {
+				case jsModTLSOnly, jsModHTTPS:
 					switch {
 					case origName == "default":
-						e.tlsModules[localName] = append(e.tlsModules[localName], e.root)
+						e.tlsModules[localName] = append(e.tlsModules[localName], jsTLSModuleBinding{
+							isTLSOnly: modKind == jsModTLSOnly,
+							scope:     e.root,
+						})
 					case isNodeTLSAPISymbol(origName):
 						e.tlsMethods[localName] = append(e.tlsMethods[localName], jsMethodBinding{orig: origName, scope: e.root})
 					default:
 						e.shadowed[localName] = true
 					}
-				} else {
+				case jsModCrypto:
+					switch {
+					case origName == "default":
+						e.cryptoModules[localName] = append(e.cryptoModules[localName], jsScopedModuleBinding{scope: e.root})
+					case isNodeCryptoAPISymbol(origName):
+						e.cryptoMethods[localName] = append(e.cryptoMethods[localName], jsMethodBinding{orig: origName, scope: e.root})
+					default:
+						e.shadowed[localName] = true
+					}
+				default:
 					e.shadowed[localName] = true
 				}
 			}
@@ -285,18 +321,30 @@ func (e *jsEnv) collectVarDeclarator(n *gotreesitter.Node, lang *gotreesitter.La
 		return
 	}
 
-	if mod, ok := jsRequireModule(valNode, lang, src); ok && isNodeTLSModule(mod) && !inDead {
-		switch nameNode.Type(lang) {
-		case "identifier":
-			local := strings.TrimSpace(nameNode.Text(src))
-			if local != "" {
-				e.ambiguous[local] = true
-				e.tlsModules[local] = append(e.tlsModules[local], scopeNode)
+	if mod, reqCall, ok := jsRequireModule(valNode, lang, src); ok && !inDead {
+		modKind := jsClassifyImportedModule(mod, true)
+		if modKind != jsModOther {
+			switch nameNode.Type(lang) {
+			case "identifier":
+				local := strings.TrimSpace(nameNode.Text(src))
+				if local != "" {
+					e.ambiguous[local] = true
+					switch modKind {
+					case jsModTLSOnly:
+						e.tlsModules[local] = append(e.tlsModules[local], jsTLSModuleBinding{isTLSOnly: true, scope: scopeNode, reqCall: reqCall})
+					case jsModHTTPS:
+						e.tlsModules[local] = append(e.tlsModules[local], jsTLSModuleBinding{isTLSOnly: false, scope: scopeNode, reqCall: reqCall})
+					case jsModCrypto:
+						e.cryptoModules[local] = append(e.cryptoModules[local], jsScopedModuleBinding{scope: scopeNode, reqCall: reqCall})
+					case jsModOther:
+						e.shadowed[local] = true
+					}
+				}
+				return
+			case "object_pattern":
+				e.collectDestructuredRequire(nameNode, scopeNode, modKind, reqCall, lang, src)
+				return
 			}
-			return
-		case "object_pattern":
-			e.collectDestructuredTLSRequire(nameNode, scopeNode, lang, src)
-			return
 		}
 	}
 
@@ -323,28 +371,40 @@ func (e *jsEnv) collectVarDeclarator(n *gotreesitter.Node, lang *gotreesitter.La
 	e.markPatternShadowedAndAmbiguous(nameNode, lang, src)
 }
 
-func (e *jsEnv) collectDestructuredTLSRequire(pat, scopeNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte) {
+func (e *jsEnv) collectDestructuredRequire(pat, scopeNode *gotreesitter.Node, modKind jsImportedModuleKind, reqCall *gotreesitter.Node, lang *gotreesitter.Language, src []byte) {
+	bindProp := func(local, orig string) {
+		e.ambiguous[local] = true
+		switch modKind {
+		case jsModTLSOnly, jsModHTTPS:
+			if isNodeTLSAPISymbol(orig) {
+				e.tlsMethods[local] = append(e.tlsMethods[local], jsMethodBinding{orig: orig, scope: scopeNode, reqCall: reqCall})
+				return
+			}
+		case jsModCrypto:
+			if isNodeCryptoAPISymbol(orig) {
+				e.cryptoMethods[local] = append(e.cryptoMethods[local], jsMethodBinding{orig: orig, scope: scopeNode, reqCall: reqCall})
+				return
+			}
+		case jsModOther:
+		}
+		e.shadowed[local] = true
+	}
+
 	for i := 0; i < pat.NamedChildCount(); i++ {
 		ch := pat.NamedChild(i)
 		switch ch.Type(lang) {
 		case "shorthand_property_identifier_pattern":
 			prop := strings.TrimSpace(ch.Text(src))
 			if prop != "" {
-				e.ambiguous[prop] = true
-				if isNodeTLSAPISymbol(prop) {
-					e.tlsMethods[prop] = append(e.tlsMethods[prop], jsMethodBinding{orig: prop, scope: scopeNode})
-				} else {
-					e.shadowed[prop] = true
-				}
+				bindProp(prop, prop)
 			}
 		case "pair_pattern":
 			key := jsPropertyKeyName(ch.ChildByFieldName("key", lang), lang, src)
 			val := ch.ChildByFieldName("value", lang)
-			if val != nil && val.Type(lang) == "identifier" && isNodeTLSAPISymbol(key) {
+			if val != nil && val.Type(lang) == "identifier" {
 				local := strings.TrimSpace(val.Text(src))
-				if local != "" {
-					e.ambiguous[local] = true
-					e.tlsMethods[local] = append(e.tlsMethods[local], jsMethodBinding{orig: key, scope: scopeNode})
+				if local != "" && ((modKind == jsModCrypto && isNodeCryptoAPISymbol(key)) || ((modKind == jsModTLSOnly || modKind == jsModHTTPS) && isNodeTLSAPISymbol(key))) {
+					bindProp(local, key)
 					continue
 				}
 			}
@@ -376,7 +436,7 @@ func (e *jsEnv) collectAssignment(assignNode, left, right *gotreesitter.Node, la
 				}
 				return
 			}
-			if isNodeTLSAPISymbol(propName) {
+			if isNodeTLSAPISymbol(propName) || isNodeCryptoAPISymbol(propName) {
 				e.shadowed[objName] = true
 			}
 		}
@@ -397,7 +457,7 @@ func (e *jsEnv) collectInvocationCandidate(node, target *gotreesitter.Node, want
 	switch target.Type(lang) {
 	case "identifier":
 		name := strings.TrimSpace(target.Text(src))
-		if len(e.tlsMethods[name]) > 0 {
+		if name != "" {
 			e.tlsCandidates = append(e.tlsCandidates, jsTLSCandidate{
 				kind:  identKind,
 				node:  node,
@@ -422,11 +482,14 @@ func (e *jsEnv) collectInvocationCandidate(node, target *gotreesitter.Node, want
 				ident: strings.TrimSpace(obj.Text(src)),
 			})
 		case "call_expression":
-			if mod, ok := jsRequireModule(obj, lang, src); ok && isNodeTLSModule(mod) {
-				e.tlsCandidates = append(e.tlsCandidates, jsTLSCandidate{
-					kind: reqKind,
-					node: node,
-				})
+			if mod, reqCall, ok := jsRequireModule(obj, lang, src); ok {
+				if isTLS, _ := nodeTLSModuleKind(mod); isTLS {
+					e.tlsCandidates = append(e.tlsCandidates, jsTLSCandidate{
+						kind:    reqKind,
+						node:    node,
+						reqCall: reqCall,
+					})
+				}
 			}
 		}
 	}
@@ -450,12 +513,12 @@ func (e *jsEnv) markPatternShadowedAndAmbiguous(pat *gotreesitter.Node, lang *go
 func (e *jsEnv) resolveAllConsts(lang *gotreesitter.Language, src []byte) {
 	state := make(map[string]uint8, len(e.constOrder))
 	for _, name := range e.constOrder {
-		e.resolveConst(name, lang, src, state)
+		e.resolveConst(name, lang, src, state, 0)
 	}
 }
 
-func (e *jsEnv) resolveConst(name string, lang *gotreesitter.Language, src []byte, state map[string]uint8) {
-	if e.ambiguous[name] || e.declCount[name] > 1 {
+func (e *jsEnv) resolveConst(name string, lang *gotreesitter.Language, src []byte, state map[string]uint8, depth int) {
+	if depth > 32 || e.ambiguous[name] || e.declCount[name] > 1 {
 		state[name] = 2
 		return
 	}
@@ -472,9 +535,9 @@ func (e *jsEnv) resolveConst(name string, lang *gotreesitter.Language, src []byt
 		return
 	}
 	state[name] = 1
-	if v, okInt := e.evalInt(def.valNode, lang, src, def.declNode, state); okInt {
+	if v, okInt := e.evalInt(def.valNode, lang, src, def.declNode, state, depth+1); okInt {
 		e.intConsts[name] = v
-	} else if s, okStr := e.evalString(def.valNode, lang, src, def.declNode, state); okStr {
+	} else if s, okStr := e.evalString(def.valNode, lang, src, def.declNode, state, depth+1); okStr {
 		e.strConsts[name] = s
 	}
 	state[name] = 2
@@ -484,8 +547,10 @@ func (e *jsEnv) evaluateTLSCandidates(lang *gotreesitter.Language, src []byte) {
 	for _, c := range e.tlsCandidates {
 		switch c.kind {
 		case candInlineReqCall, candInlineReqNew:
-			e.hasUnshadowedTLSContext = true
-			return
+			if e.isRequireUnshadowedAt(c.reqCall, lang, src) {
+				e.hasUnshadowedTLSContext = true
+				return
+			}
 		case candTLSCall:
 			if _, ok := e.classifyTLSInvocation(c.node, c.node.ChildByFieldName("function", lang), false, lang, src); ok {
 				e.hasUnshadowedTLSContext = true
@@ -497,8 +562,8 @@ func (e *jsEnv) evaluateTLSCandidates(lang *gotreesitter.Language, src []byte) {
 				return
 			}
 		case candDefaultMinVer:
-			if e.isUnshadowedTLSModuleIdent(c.node, c.ident, lang, src) {
-				if v, ok := jsEvalStringExpr(c.rhsNode, lang, src, e, c.node); ok && strings.TrimSpace(v) != "" {
+			if b, ok := e.unshadowedTLSModuleBinding(c.node, c.ident, lang, src); ok && b.isTLSOnly {
+				if v, okStr := jsEvalStringExpr(c.rhsNode, lang, src, e, c.node); okStr && isNodeTLSVersionString(v) {
 					e.hasUnshadowedTLSContext = true
 					return
 				}
@@ -519,12 +584,12 @@ func (e *jsEnv) isScopeAncestor(scopeNode, useNode *gotreesitter.Node) bool {
 	return false
 }
 
-func (e *jsEnv) isConstVisible(name string, curNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte, state map[string]uint8) bool {
+func (e *jsEnv) isConstVisible(name string, curNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte, state map[string]uint8, depth int) bool {
 	if e.ambiguous[name] || e.declCount[name] > 1 {
 		return false
 	}
 	if state != nil {
-		e.resolveConst(name, lang, src, state)
+		e.resolveConst(name, lang, src, state, depth+1)
 		if e.ambiguous[name] {
 			return false
 		}
@@ -536,23 +601,55 @@ func (e *jsEnv) isConstVisible(name string, curNode *gotreesitter.Node, lang *go
 	return !jsNodeShadowedByEnclosingFunc(curNode, name, lang, src)
 }
 
-func (e *jsEnv) isUnshadowedTLSModuleIdent(useNode *gotreesitter.Node, name string, lang *gotreesitter.Language, src []byte) bool {
-	if name == "" || e.shadowed[name] {
+func (e *jsEnv) isRequireUnshadowedAt(reqCall *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
+	if reqCall == nil || e.shadowed["require"] ||
+		len(e.tlsModules["require"]) > 0 || len(e.tlsMethods["require"]) > 0 ||
+		len(e.cryptoModules["require"]) > 0 || len(e.cryptoMethods["require"]) > 0 {
 		return false
 	}
-	scopes := e.tlsModules[name]
-	if len(scopes) == 0 {
-		return false
+	return !jsNodeShadowedByEnclosingFunc(reqCall, "require", lang, src)
+}
+
+func (e *jsEnv) hasBindingCollision(name string) bool {
+	// Reject if multiple incompatible module/method categories claim the same local name.
+	cats := 0
+	if len(e.tlsModules[name]) > 0 {
+		cats++
 	}
-	if jsNodeShadowedByEnclosingFunc(useNode, name, lang, src) {
-		return false
+	if len(e.tlsMethods[name]) > 0 {
+		cats++
 	}
-	for _, sc := range scopes {
-		if e.isScopeAncestor(sc, useNode) {
-			return true
+	if len(e.cryptoModules[name]) > 0 {
+		cats++
+	}
+	if len(e.cryptoMethods[name]) > 0 {
+		cats++
+	}
+	return cats > 1
+}
+
+func (e *jsEnv) unshadowedTLSModuleBinding(useNode *gotreesitter.Node, name string, lang *gotreesitter.Language, src []byte) (jsTLSModuleBinding, bool) {
+	if name == "" || e.shadowed[name] || e.hasBindingCollision(name) {
+		return jsTLSModuleBinding{}, false
+	}
+	bindings := e.tlsModules[name]
+	if len(bindings) == 0 || jsNodeShadowedByEnclosingFunc(useNode, name, lang, src) {
+		return jsTLSModuleBinding{}, false
+	}
+	for _, b := range bindings {
+		if b.reqCall != nil && !e.isRequireUnshadowedAt(b.reqCall, lang, src) {
+			continue
+		}
+		if e.isScopeAncestor(b.scope, useNode) {
+			return b, true
 		}
 	}
-	return false
+	return jsTLSModuleBinding{}, false
+}
+
+func (e *jsEnv) isUnshadowedTLSModuleIdent(useNode *gotreesitter.Node, name string, lang *gotreesitter.Language, src []byte) bool {
+	_, ok := e.unshadowedTLSModuleBinding(useNode, name, lang, src)
+	return ok
 }
 
 func (e *jsEnv) isUnshadowedTLSMethodIdent(useNode *gotreesitter.Node, name string, wantCtor bool, lang *gotreesitter.Language, src []byte) (matchedBinding bool, unshadowed bool) {
@@ -568,6 +665,9 @@ func (e *jsEnv) isUnshadowedTLSMethodIdent(useNode *gotreesitter.Node, name stri
 			continue
 		}
 		hasKindMatch = true
+		if b.reqCall != nil && !e.isRequireUnshadowedAt(b.reqCall, lang, src) {
+			continue
+		}
 		if e.isScopeAncestor(b.scope, useNode) {
 			hasScopeMatch = true
 			break
@@ -576,10 +676,48 @@ func (e *jsEnv) isUnshadowedTLSMethodIdent(useNode *gotreesitter.Node, name stri
 	if !hasKindMatch {
 		return false, false
 	}
-	if e.shadowed[name] || !hasScopeMatch || jsNodeShadowedByEnclosingFunc(useNode, name, lang, src) {
+	if e.shadowed[name] || e.hasBindingCollision(name) || !hasScopeMatch || jsNodeShadowedByEnclosingFunc(useNode, name, lang, src) {
 		return true, false
 	}
 	return true, true
+}
+
+func (e *jsEnv) isUnshadowedCryptoModuleIdent(useNode *gotreesitter.Node, name string, lang *gotreesitter.Language, src []byte) bool {
+	if name == "" || e.shadowed[name] || e.hasBindingCollision(name) {
+		return false
+	}
+	bindings := e.cryptoModules[name]
+	if len(bindings) == 0 || jsNodeShadowedByEnclosingFunc(useNode, name, lang, src) {
+		return false
+	}
+	for _, b := range bindings {
+		if b.reqCall != nil && !e.isRequireUnshadowedAt(b.reqCall, lang, src) {
+			continue
+		}
+		if e.isScopeAncestor(b.scope, useNode) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *jsEnv) findUnshadowedCryptoMethod(useNode *gotreesitter.Node, name string, lang *gotreesitter.Language, src []byte) (jsMethodBinding, bool) {
+	if name == "" || e.shadowed[name] || e.hasBindingCollision(name) {
+		return jsMethodBinding{}, false
+	}
+	bindings := e.cryptoMethods[name]
+	if len(bindings) == 0 || jsNodeShadowedByEnclosingFunc(useNode, name, lang, src) {
+		return jsMethodBinding{}, false
+	}
+	for _, b := range bindings {
+		if b.reqCall != nil && !e.isRequireUnshadowedAt(b.reqCall, lang, src) {
+			continue
+		}
+		if e.isScopeAncestor(b.scope, useNode) {
+			return b, true
+		}
+	}
+	return jsMethodBinding{}, false
 }
 
 func (e *jsEnv) classifyTLSInvocation(node, target *gotreesitter.Node, wantCtor bool, lang *gotreesitter.Language, src []byte) (isTLSAPI bool, unshadowed bool) {
@@ -609,8 +747,10 @@ func (e *jsEnv) classifyTLSInvocation(node, target *gotreesitter.Node, wantCtor 
 			}
 			return true, e.isUnshadowedTLSModuleIdent(node, objName, lang, src)
 		case "call_expression":
-			if mod, ok := jsRequireModule(obj, lang, src); ok && isNodeTLSModule(mod) {
-				return true, true
+			if mod, reqCall, ok := jsRequireModule(obj, lang, src); ok {
+				if isTLS, _ := nodeTLSModuleKind(mod); isTLS {
+					return true, e.isRequireUnshadowedAt(reqCall, lang, src)
+				}
 			}
 		}
 	}
@@ -667,16 +807,11 @@ func scanJSAST(relPath string, root *gotreesitter.Node, lang *gotreesitter.Langu
 			if fnNode == nil || argsNode == nil {
 				return true
 			}
-			fnName := jsCalleeMethodName(fnNode, lang, src)
-			if isNodeMLDSACallee(fnName) {
-				if fnNode.Type(lang) == "identifier" {
-					if env.shadowed[fnName] || jsNodeShadowedByEnclosingFunc(n, fnName, lang, src) {
-						return true
-					}
-				}
+			origCallee, isUnshadowedCrypto := env.resolveCryptoCallee(n, fnNode, lang, src)
+			if isNodeMLDSACallee(origCallee) {
 				if alg := findJSMLDSAArg(argsNode, lang, src, &env, n); alg != "" {
 					lineNo := int(n.StartPoint().Row) + 1
-					nodePos := allowPositive && !jsNodeInDeadBranch(n, lang, src)
+					nodePos := allowPositive && isUnshadowedCrypto && !jsNodeInDeadBranch(n, lang, src)
 					emitMLDSAAssetAndFinding(relPath, lineNo, strings.ToUpper(alg), pol, exempts, isTest, nodePos, fp, assets)
 				}
 			}
@@ -762,10 +897,10 @@ func emitNodeTLSVersion(relPath string, lineNo int, node *gotreesitter.Node, key
 		})
 	case "TLSv1.3":
 		if isDefaultAssign {
-			if keyName != "DEFAULT_MIN_VERSION" || !allowPositive || jsNodeInDeadBranch(node, lang, src) {
+			if keyName != "DEFAULT_MIN_VERSION" || !allowPositive || jsNodeInDeadBranch(node, lang, src) || recvObj == nil || recvObj.Type(lang) != "identifier" {
 				return
 			}
-			if recvObj == nil || recvObj.Type(lang) != "identifier" || !env.isUnshadowedTLSModuleIdent(node, strings.TrimSpace(recvObj.Text(src)), lang, src) {
+			if b, ok := env.unshadowedTLSModuleBinding(node, strings.TrimSpace(recvObj.Text(src)), lang, src); !ok || !b.isTLSOnly {
 				return
 			}
 		} else {
@@ -918,7 +1053,7 @@ func jsNodeShadowedByEnclosingFunc(node *gotreesitter.Node, ident string, lang *
 					return true
 				}
 			}
-			if cur.Type(lang) == "function_expression" || cur.Type(lang) == "generator_function" {
+			if cur.Type(lang) == "function_expression" || cur.Type(lang) == "generator_function" || cur.Type(lang) == "class_expression" {
 				if nameNode := cur.ChildByFieldName("name", lang); nameNode != nil && strings.TrimSpace(nameNode.Text(src)) == ident {
 					return true
 				}
@@ -1000,21 +1135,62 @@ func jsCollectPatternIdents(pat *gotreesitter.Node, lang *gotreesitter.Language,
 	}
 }
 
+func jsChildIsDead(parent, child *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
+	if parent == nil || child == nil {
+		return false
+	}
+	switch parent.Type(lang) {
+	case "if_statement", "ternary_expression":
+		cond := parent.ChildByFieldName("condition", lang)
+		conseq := parent.ChildByFieldName("consequence", lang)
+		alt := parent.ChildByFieldName("alternative", lang)
+		if val, known := jsStaticBool(cond, lang, src); known {
+			if conseq != nil && conseq == child && !val {
+				return true
+			}
+			if alt != nil && alt == child && val {
+				return true
+			}
+		}
+	case "while_statement":
+		cond := parent.ChildByFieldName("condition", lang)
+		body := parent.ChildByFieldName("body", lang)
+		if val, known := jsStaticBool(cond, lang, src); known && !val && body == child {
+			return true
+		}
+	case "for_statement":
+		cond := parent.ChildByFieldName("condition", lang)
+		if cond != nil && cond.Type(lang) == "expression_statement" && cond.NamedChildCount() > 0 {
+			cond = cond.NamedChild(0)
+		}
+		body := parent.ChildByFieldName("body", lang)
+		inc := parent.ChildByFieldName("increment", lang)
+		if val, known := jsStaticBool(cond, lang, src); known && !val && (child == body || child == inc) {
+			return true
+		}
+	case "binary_expression":
+		if child != parent.ChildByFieldName("right", lang) {
+			return false
+		}
+		opNode := parent.ChildByFieldName("operator", lang)
+		if opNode == nil {
+			return false
+		}
+		op := strings.TrimSpace(opNode.Text(src))
+		lhs, ok := jsStaticBool(parent.ChildByFieldName("left", lang), lang, src)
+		if !ok {
+			return false
+		}
+		return (op == "&&" && !lhs) || (op == "||" && lhs)
+	}
+	return false
+}
+
 func jsNodeInDeadBranch(node *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
 	prev := node
 	for cur := node.Parent(); cur != nil; cur = cur.Parent() {
-		if cur.Type(lang) == "if_statement" {
-			cond := cur.ChildByFieldName("condition", lang)
-			conseq := cur.ChildByFieldName("consequence", lang)
-			alt := cur.ChildByFieldName("alternative", lang)
-			if val, known := jsStaticBool(cond, lang, src); known {
-				if conseq != nil && conseq == prev && !val {
-					return true
-				}
-				if alt != nil && alt == prev && val {
-					return true
-				}
-			}
+		if jsChildIsDead(cur, prev, lang, src) {
+			return true
 		}
 		prev = cur
 	}
@@ -1106,10 +1282,13 @@ func jsEvalIntExpr(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte
 	if env == nil {
 		return 0, false
 	}
-	return env.evalInt(n, lang, src, curNode, nil)
+	return env.evalInt(n, lang, src, curNode, nil, 0)
 }
 
-func (e *jsEnv) evalInt(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, curNode *gotreesitter.Node, state map[string]uint8) (int64, bool) {
+func (e *jsEnv) evalInt(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, curNode *gotreesitter.Node, state map[string]uint8, depth int) (int64, bool) {
+	if depth > 32 {
+		return 0, false
+	}
 	n = jsUnwrapExpr(n, lang)
 	if n == nil {
 		return 0, false
@@ -1124,7 +1303,7 @@ func (e *jsEnv) evalInt(n *gotreesitter.Node, lang *gotreesitter.Language, src [
 			return 0, false
 		}
 		op := strings.TrimSpace(opNode.Text(src))
-		v, ok := e.evalInt(arg, lang, src, curNode, state)
+		v, ok := e.evalInt(arg, lang, src, curNode, state, depth+1)
 		if !ok {
 			return 0, false
 		}
@@ -1152,8 +1331,8 @@ func (e *jsEnv) evalInt(n *gotreesitter.Node, lang *gotreesitter.Language, src [
 		default:
 			return 0, false
 		}
-		lhs, okL := e.evalInt(lhsNode, lang, src, curNode, state)
-		rhs, okR := e.evalInt(rhsNode, lang, src, curNode, state)
+		lhs, okL := e.evalInt(lhsNode, lang, src, curNode, state, depth+1)
+		rhs, okR := e.evalInt(rhsNode, lang, src, curNode, state, depth+1)
 		if !okL || !okR {
 			return 0, false
 		}
@@ -1163,7 +1342,7 @@ func (e *jsEnv) evalInt(n *gotreesitter.Node, lang *gotreesitter.Language, src [
 		return evalConstIntBinOp(op, lhs, rhs)
 	case "identifier", "shorthand_property_identifier":
 		name := strings.TrimSpace(n.Text(src))
-		if !e.isConstVisible(name, curNode, lang, src, state) {
+		if !e.isConstVisible(name, curNode, lang, src, state, depth) {
 			return 0, false
 		}
 		v, ok := e.intConsts[name]
@@ -1177,10 +1356,13 @@ func jsEvalStringExpr(n *gotreesitter.Node, lang *gotreesitter.Language, src []b
 	if env == nil {
 		return jsStaticString(jsUnwrapExpr(n, lang), lang, src)
 	}
-	return env.evalString(n, lang, src, curNode, nil)
+	return env.evalString(n, lang, src, curNode, nil, 0)
 }
 
-func (e *jsEnv) evalString(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, curNode *gotreesitter.Node, state map[string]uint8) (string, bool) {
+func (e *jsEnv) evalString(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, curNode *gotreesitter.Node, state map[string]uint8, depth int) (string, bool) {
+	if depth > 32 {
+		return "", false
+	}
 	n = jsUnwrapExpr(n, lang)
 	if n == nil {
 		return "", false
@@ -1193,15 +1375,15 @@ func (e *jsEnv) evalString(n *gotreesitter.Node, lang *gotreesitter.Language, sr
 		if opNode == nil || strings.TrimSpace(opNode.Text(src)) != "+" {
 			return "", false
 		}
-		lhs, okL := e.evalString(n.ChildByFieldName("left", lang), lang, src, curNode, state)
-		rhs, okR := e.evalString(n.ChildByFieldName("right", lang), lang, src, curNode, state)
-		if !okL || !okR || len(lhs)+len(rhs) > maxJSConstStrLen {
+		lhs, okL := e.evalString(n.ChildByFieldName("left", lang), lang, src, curNode, state, depth+1)
+		rhs, okR := e.evalString(n.ChildByFieldName("right", lang), lang, src, curNode, state, depth+1)
+		if !okL || !okR {
 			return "", false
 		}
-		return lhs + rhs, true
+		return concatBoundedAppStr(lhs, rhs)
 	case "identifier", "shorthand_property_identifier":
 		name := strings.TrimSpace(n.Text(src))
-		if !e.isConstVisible(name, curNode, lang, src, state) {
+		if !e.isConstVisible(name, curNode, lang, src, state, depth) {
 			return "", false
 		}
 		v, ok := e.strConsts[name]
@@ -1320,19 +1502,83 @@ func jsUnescapeSequence(esc string) (string, bool) {
 	}
 }
 
-func jsCalleeMethodName(fn *gotreesitter.Node, lang *gotreesitter.Language, src []byte) string {
+func (e *jsEnv) resolveCryptoCallee(callNode, fn *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (origName string, unshadowed bool) {
+	fn = jsUnwrapExpr(fn, lang)
 	if fn == nil {
-		return ""
+		return "", false
 	}
 	switch fn.Type(lang) {
 	case "identifier":
-		return strings.TrimSpace(fn.Text(src))
-	case "member_expression":
-		if prop := fn.ChildByFieldName("property", lang); prop != nil {
-			return strings.TrimSpace(prop.Text(src))
+		name := strings.TrimSpace(fn.Text(src))
+		if b, ok := e.findUnshadowedCryptoMethod(callNode, name, lang, src); ok {
+			return b.orig, true
 		}
+		return name, false
+	case "member_expression":
+		obj := jsUnwrapExpr(fn.ChildByFieldName("object", lang), lang)
+		prop := fn.ChildByFieldName("property", lang)
+		if prop == nil {
+			return "", false
+		}
+		propName := strings.TrimSpace(prop.Text(src))
+		return propName, e.isCryptoReceiverUnshadowed(callNode, obj, lang, src)
+	default:
+		return "", false
 	}
-	return ""
+}
+
+func (e *jsEnv) isCryptoReceiverUnshadowed(useNode, obj *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
+	obj = jsUnwrapExpr(obj, lang)
+	if obj == nil {
+		return false
+	}
+	switch obj.Type(lang) {
+	case "identifier":
+		name := strings.TrimSpace(obj.Text(src))
+		if e.isUnshadowedCryptoModuleIdent(useNode, name, lang, src) {
+			return true
+		}
+		if b, ok := e.findUnshadowedCryptoMethod(useNode, name, lang, src); ok {
+			return strings.EqualFold(b.orig, "subtle") || strings.EqualFold(b.orig, "webcrypto")
+		}
+		return false
+	case "member_expression":
+		subProp := obj.ChildByFieldName("property", lang)
+		subObj := jsUnwrapExpr(obj.ChildByFieldName("object", lang), lang)
+		if subProp == nil || subObj == nil {
+			return false
+		}
+		sp := strings.TrimSpace(subProp.Text(src))
+		switch sp {
+		case "subtle":
+			if subObj.Type(lang) == "identifier" {
+				on := strings.TrimSpace(subObj.Text(src))
+				if e.isUnshadowedCryptoModuleIdent(useNode, on, lang, src) {
+					return true
+				}
+				return !e.shadowed[on] && !jsNodeShadowedByEnclosingFunc(useNode, on, lang, src) && (on == "crypto" || on == "webcrypto")
+			}
+			return e.isCryptoReceiverUnshadowed(useNode, subObj, lang, src)
+		case "webcrypto", "crypto":
+			if subObj.Type(lang) == "identifier" {
+				on := strings.TrimSpace(subObj.Text(src))
+				if e.isUnshadowedCryptoModuleIdent(useNode, on, lang, src) {
+					return true
+				}
+				return !e.shadowed[on] && !jsNodeShadowedByEnclosingFunc(useNode, on, lang, src) && on == "globalThis"
+			}
+		}
+	case "call_expression":
+		if mod, reqCall, ok := jsRequireModule(obj, lang, src); ok && isNodeCryptoModule(mod) {
+			return e.isRequireUnshadowedAt(reqCall, lang, src)
+		}
+		_, ok := e.resolveCryptoCallee(useNode, obj.ChildByFieldName("function", lang), lang, src)
+		return ok
+	case "new_expression":
+		_, ok := e.resolveCryptoCallee(useNode, obj.ChildByFieldName("constructor", lang), lang, src)
+		return ok
+	}
+	return false
 }
 
 func isNodeMLDSACallee(name string) bool {
@@ -1378,26 +1624,54 @@ func hasNodeTLSContextAST(ext string, data []byte) bool {
 	return env.hasUnshadowedTLSContext
 }
 
-func isNodeTLSModule(mod string) bool {
+func nodeTLSModuleKind(mod string) (isTLS, isTLSOnly bool) {
 	switch mod {
-	case "https", "node:https", "tls", "node:tls":
+	case "tls", "node:tls":
+		return true, true
+	case "https", "node:https":
+		return true, false
+	default:
+		return false, false
+	}
+}
+
+func isNodeCryptoModule(mod string) bool {
+	switch mod {
+	case "crypto", "node:crypto", "jose":
 		return true
 	default:
 		return false
 	}
 }
 
-func jsRequireModule(call *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (string, bool) {
+func isNodeTLSVersionString(v string) bool {
+	switch v {
+	case "TLSv1.3", "TLSv1.2", "TLSv1.1", "TLSv1", "SSLv3", "SSLv2":
+		return true
+	default:
+		return false
+	}
+}
+
+func isNodeCryptoAPISymbol(name string) bool {
+	return isNodeMLDSACallee(name) || strings.EqualFold(name, "SignJWT") || strings.EqualFold(name, "subtle") || strings.EqualFold(name, "webcrypto")
+}
+
+func jsRequireModule(call *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (string, *gotreesitter.Node, bool) {
 	call = jsUnwrapExpr(call, lang)
 	if call == nil || call.Type(lang) != "call_expression" {
-		return "", false
+		return "", nil, false
 	}
 	fn := call.ChildByFieldName("function", lang)
 	args := call.ChildByFieldName("arguments", lang)
 	if fn == nil || args == nil || fn.Type(lang) != "identifier" || strings.TrimSpace(fn.Text(src)) != "require" || args.NamedChildCount() < 1 {
-		return "", false
+		return "", nil, false
 	}
-	return jsStaticString(args.NamedChild(0), lang, src)
+	mod, ok := jsStaticString(args.NamedChild(0), lang, src)
+	if !ok {
+		return "", nil, false
+	}
+	return mod, call, true
 }
 
 func isNodeTLSMethod(name string) bool {
