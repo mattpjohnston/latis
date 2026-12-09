@@ -166,3 +166,66 @@ func TestPolicyComplianceAndEvaluators(t *testing.T) {
 		t.Fatalf("unrecognized host key algorithm must not be compliant, got %+v", d)
 	}
 }
+
+func TestQuantumLeap2027PolicyProfile(t *testing.T) {
+	ql, err := policy.Default("quantum-leap-2027")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ql.Profile != policy.ProfileQuantumLeap2027 {
+		t.Fatalf("profile = %q, want %q", ql.Profile, policy.ProfileQuantumLeap2027)
+	}
+	if !ql.ElevateAuthFindings {
+		t.Fatal("quantum-leap-2027 must elevate auth findings")
+	}
+	if ql.AuthFindingSeverity(model.SeverityWarning) != model.SeverityError {
+		t.Fatalf("expected warning to elevate to error under quantum-leap-2027")
+	}
+	if ql.AuthFindingSeverity(model.SeverityNote) != model.SeverityWarning {
+		t.Fatalf("expected note to elevate to warning under quantum-leap-2027")
+	}
+
+	hybrid, _ := policy.Default("nsa-hybrid-2026")
+	if hybrid.AuthFindingSeverity(model.SeverityWarning) != model.SeverityWarning {
+		t.Fatalf("hybrid must keep warning severity unchanged")
+	}
+
+	if d := ql.EvaluateRSA(4096); d.Reason == "" || ql.IsCompliantPosture(d.Posture) {
+		t.Fatalf("quantum-leap-2027 must reject classical RSA-4096 stopgap, got %+v", d)
+	}
+	if d := ql.EvaluateECDSACurve("P-384"); d.Reason == "" || ql.IsCompliantPosture(d.Posture) {
+		t.Fatalf("quantum-leap-2027 must reject classical P-384 stopgap, got %+v", d)
+	}
+	if d := ql.EvaluatePQCSig("ML-DSA-44", 2); d.Reason == "" || ql.IsCompliantPosture(d.Posture) {
+		t.Fatalf("quantum-leap-2027 must reject ML-DSA-44 (< level 3), got %+v", d)
+	}
+	if d := ql.EvaluatePQCSig("ML-DSA-65", 3); d.Reason != "" || d.Posture != model.PosturePQCReady {
+		t.Fatalf("quantum-leap-2027 should accept ML-DSA-65, got %+v", d)
+	}
+	if d := ql.EvaluatePQCKEM("ML-KEM-768", 3); d.Reason != "" || d.Posture != model.PosturePQCReady {
+		t.Fatalf("quantum-leap-2027 should accept ML-KEM-768, got %+v", d)
+	}
+
+	if d := ql.EvaluateSigningAlg("SLH-DSA-SHA2-192f"); d.Reason != "" || d.Posture != model.PosturePQCReady {
+		t.Fatalf("quantum-leap-2027 should accept SLH-DSA-SHA2-192f, got %+v", d)
+	}
+	if d := ql.EvaluateSigningAlg("SLH-DSA-SHA2-128f"); d.Reason == "" || ql.IsCompliantPosture(d.Posture) {
+		t.Fatalf("quantum-leap-2027 should reject SLH-DSA-SHA2-128f, got %+v", d)
+	}
+	if d := ql.EvaluateSigningAlg("ES384"); d.Reason == "" || ql.IsCompliantPosture(d.Posture) {
+		t.Fatalf("quantum-leap-2027 should reject ES384, got %+v", d)
+	}
+	if d := hybrid.EvaluateSigningAlg("ES384"); d.Reason != "" || !hybrid.IsCompliantPosture(d.Posture) {
+		t.Fatalf("hybrid should allow ES384 stopgap, got %+v", d)
+	}
+
+	if risk, warn := ql.EvaluateTLSFlightBytes(2500); risk != "low" || warn {
+		t.Fatalf("2500B flight should be low risk, got (%q, %v)", risk, warn)
+	}
+	if risk, warn := ql.EvaluateTLSFlightBytes(5500); risk != "moderate" || !warn {
+		t.Fatalf("5500B flight should be moderate risk, got (%q, %v)", risk, warn)
+	}
+	if risk, warn := ql.EvaluateTLSFlightBytes(12000); risk != "high" || !warn {
+		t.Fatalf("12000B flight should be high risk, got (%q, %v)", risk, warn)
+	}
+}

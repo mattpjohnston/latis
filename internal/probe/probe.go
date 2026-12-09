@@ -2,7 +2,6 @@ package probe
 
 import (
 	"context"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -22,8 +21,10 @@ type TargetKind string
 
 // Supported TargetKind values.
 const (
-	TargetTLS TargetKind = "tls"
-	TargetSSH TargetKind = "ssh"
+	TargetTLS  TargetKind = "tls"
+	TargetSSH  TargetKind = "ssh"
+	TargetJWKS TargetKind = "jwks"
+	TargetOIDC TargetKind = "oidc"
 )
 
 // Target represents a validated live network endpoint to probe.
@@ -45,19 +46,21 @@ type Options struct {
 	Concurrency        int
 }
 
-// Report bundles raw TLS/SSH wire probes with a canonical ScanResult for CBOM, SARIF, and rollup.
+// Report bundles raw TLS/SSH/JWKS wire probes with a canonical ScanResult for CBOM, SARIF, and rollup.
 type Report struct {
 	Scan          *model.ScanResult       `json:"scan"`
 	Discovered    []DiscoveredTarget      `json:"discovered,omitempty"`
 	TLSProbes     []verify.TLSProbeResult `json:"tls_probes"`
 	SSHProbes     []SSHProbeResult        `json:"ssh_probes"`
+	JWKSProbes    []JWKSProbeResult       `json:"jwks_probes,omitempty"`
 	TargetsProbed int                     `json:"targets_probed"`
 	Reachable     int                     `json:"reachable"`
 	Unreachable   int                     `json:"unreachable"`
 }
 
 // ParseTarget validates and normalizes a live endpoint specification at the boundary.
-// Supported forms: "tls://host[:port]", "ssh://host[:port]", or "host[:port]" (defaults to tls).
+// Supported forms: "tls://host[:port]", "ssh://host[:port]", "jwks://host[:port][/path]",
+// "oidc://host[:port][/path]", or "host[:port]" (defaults to tls).
 func ParseTarget(raw string) (Target, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -78,8 +81,12 @@ func ParseTarget(raw string) (Target, error) {
 		case TargetSSH:
 			kind = TargetSSH
 			defaultPort = "22"
+		case TargetJWKS:
+			return parseJWKSOrOIDCTarget(TargetJWKS, raw, addr)
+		case TargetOIDC:
+			return parseJWKSOrOIDCTarget(TargetOIDC, raw, addr)
 		default:
-			return Target{}, fmt.Errorf("unsupported probe scheme %q (valid: tls, ssh)", scheme)
+			return Target{}, fmt.Errorf("unsupported probe scheme %q (valid: tls, ssh, jwks, oidc)", scheme)
 		}
 	}
 
@@ -157,9 +164,10 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 
 	start := time.Now()
 	type probeOutcome struct {
-		target Target
-		tlsRes *verify.TLSProbeResult
-		sshRes *SSHProbeResult
+		target  Target
+		tlsRes  *verify.TLSProbeResult
+		sshRes  *SSHProbeResult
+		jwksRes *JWKSProbeResult
 	}
 	outcomes := make([]probeOutcome, len(targets))
 
@@ -183,6 +191,9 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 				case TargetSSH:
 					r := SSH(ctx, t.Addr, opts.Timeout)
 					outcomes[idx] = probeOutcome{target: t, sshRes: &r}
+				case TargetJWKS, TargetOIDC:
+					r := JWKS(ctx, t, opts.InsecureSkipVerify, opts.Timeout, pol)
+					outcomes[idx] = probeOutcome{target: t, jwksRes: &r}
 				}
 			}
 		}()
@@ -200,6 +211,7 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 		Scan:          scan,
 		TLSProbes:     []verify.TLSProbeResult{},
 		SSHProbes:     []SSHProbeResult{},
+		JWKSProbes:    []JWKSProbeResult{},
 		TargetsProbed: len(targets),
 	}
 
@@ -221,6 +233,15 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 				rep.Reachable++
 			}
 			evaluateSSHProbe(*o.sshRes, pol, scan)
+		}
+		if o.jwksRes != nil {
+			rep.JWKSProbes = append(rep.JWKSProbes, *o.jwksRes)
+			if o.jwksRes.Error != "" {
+				rep.Unreachable++
+			} else {
+				rep.Reachable++
+			}
+			evaluateJWKSProbe(*o.jwksRes, pol, scan)
 		}
 	}
 
@@ -256,7 +277,7 @@ func evaluateTLSProbe(r verify.TLSProbeResult, pol policy.Policy, scan *model.Sc
 		if r.TLS12DowngradeAllowed {
 			sev := model.SeverityWarning
 			posture := model.PostureStopgap
-			if pol.Profile == policy.ProfileCNSA20 {
+			if pol.Profile == policy.ProfileCNSA20 || pol.ElevateAuthFindings {
 				sev = model.SeverityError
 				posture = model.PostureQuantumVulnerable
 			}
@@ -306,7 +327,7 @@ func evaluateTLSProbe(r verify.TLSProbeResult, pol policy.Policy, scan *model.Sc
 			Posture:          model.PosturePQCReady,
 			NISTQuantumLevel: 3,
 		})
-		if pol.Profile == policy.ProfileCNSA20 && r.ClassicalFallback {
+		if !pol.AllowClassicalStopgap && r.ClassicalFallback {
 			scan.ActiveFindings = append(scan.ActiveFindings, model.Finding{
 				Fingerprint: policy.Fingerprint(policy.RuleTLSKEX, fileRef, "live-classical-fallback"),
 				RuleID:      policy.RuleTLSKEX,
@@ -339,6 +360,36 @@ func evaluateTLSProbe(r verify.TLSProbeResult, pol policy.Policy, scan *model.Sc
 		})
 	}
 
+	if r.MTCActive {
+		mtcPosture := model.PostureStopgap
+		mtcLevel := 0
+		if r.PQAuthAlgo != "" {
+			mtcPosture = model.PosturePQCReady
+			mtcLevel = 3
+		}
+		scan.Assets = append(scan.Assets, model.Asset{
+			BomRef:           fmt.Sprintf("proto:%s:mtc", fileRef),
+			Name:             "Merkle Tree Certificate (MTC)",
+			AssetType:        "protocol",
+			File:             fileRef,
+			Posture:          mtcPosture,
+			NISTQuantumLevel: mtcLevel,
+			Protocol:         &model.ProtocolDetails{Type: "tls-mtc", Version: "draft-ietf-plants-merkle-tree-certs"},
+		})
+	}
+	if flightRisk, warn := pol.EvaluateTLSFlightBytes(r.ServerFlightBytes); warn {
+		scan.ActiveFindings = append(scan.ActiveFindings, model.Finding{
+			Fingerprint: policy.Fingerprint(policy.RuleCertWeak, fileRef, "live-tls-flight-mtu"),
+			RuleID:      policy.RuleCertWeak,
+			File:        fileRef,
+			Line:        1,
+			Message:     fmt.Sprintf("Live TLS server handshake flight on %s is %d bytes (~%d TCP MSS segments, %s MTU/middlebox risk; cert chain %d bytes)", r.Target, r.ServerFlightBytes, r.ServerFlightSegmentsEst, flightRisk, r.CertChainBytes),
+			Remediation: "Adopt Merkle Tree Certificates (draft-ietf-plants-merkle-tree-certs / TLS trust_anchors), enable RFC 8879 compress_certificate, or trim redundant intermediate certificates to keep PQ handshake flights within initial CWND.",
+			Severity:    model.SeverityWarning,
+			Posture:     model.PostureStopgap,
+		})
+	}
+
 	chainDER := r.PeerCertChainDER
 	if len(chainDER) == 0 && len(r.PeerCertDER) > 0 {
 		chainDER = [][]byte{r.PeerCertDER}
@@ -347,16 +398,18 @@ func evaluateTLSProbe(r verify.TLSProbeResult, pol policy.Policy, scan *model.Sc
 		if len(certDER) == 0 {
 			continue
 		}
-		pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
-		parsed := scanner.InspectPEMCertificates(pemBytes, pol)
-		if len(parsed) == 0 {
+		c, ok := scanner.InspectDERCertificate(certDER, pol)
+		if !ok {
 			continue
 		}
-		c := parsed[0]
 		scan.CertsInspected++
+		assetName := fmt.Sprintf("%s (%s)", c.Subject, c.KeyAlgo)
+		if c.IsMTC {
+			assetName += " [MTC]"
+		}
 		scan.Assets = append(scan.Assets, model.Asset{
 			BomRef:           fmt.Sprintf("cert:%s:%d", fileRef, chainIdx),
-			Name:             fmt.Sprintf("%s (%s)", c.Subject, c.KeyAlgo),
+			Name:             assetName,
 			AssetType:        "certificate",
 			OID:              c.KeyOID,
 			File:             fileRef,
@@ -460,35 +513,27 @@ func evaluateSSHProbe(r SSHProbeResult, pol policy.Policy, scan *model.ScanResul
 
 	if len(r.HostKeyAlgorithms) > 0 {
 		hkJoined := strings.Join(r.HostKeyAlgorithms, ",")
-		lower := strings.ToLower(hkJoined)
-		hasWeak := strings.Contains(lower, "ssh-rsa") || strings.Contains(lower, "rsa-sha2-256") || strings.Contains(lower, "nistp256")
-		hasEd25519Only := strings.Contains(lower, "ssh-ed25519") && !r.PQCHostKeyActive
+		d := pol.EvaluateSSHHostKey(hkJoined)
 
-		posture := model.PosturePQCReady
-		level := 3
-		if !r.PQCHostKeyActive {
-			posture = model.PostureQuantumVulnerable
-			level = 0
-		}
 		scan.Assets = append(scan.Assets, model.Asset{
 			BomRef:           fmt.Sprintf("alg:%s:hostkey", fileRef),
 			Name:             hkJoined,
 			AssetType:        "algorithm",
 			Primitive:        "signature",
 			File:             fileRef,
-			Posture:          posture,
-			NISTQuantumLevel: level,
+			Posture:          d.Posture,
+			NISTQuantumLevel: d.NISTLevel,
 		})
-		if hasWeak || (!pol.AllowBareEd25519HostKey && hasEd25519Only) {
+		if d.Reason != "" {
 			scan.ActiveFindings = append(scan.ActiveFindings, model.Finding{
 				Fingerprint: policy.Fingerprint(policy.RuleSSHAuth, fileRef, "live-ssh-hostkey:"+hkJoined),
 				RuleID:      policy.RuleSSHAuth,
 				File:        fileRef,
 				Line:        1,
-				Message:     fmt.Sprintf("Live SSH endpoint %s advertises quantum-vulnerable host key algorithms: %s", r.Target, hkJoined),
+				Message:     fmt.Sprintf("Live SSH endpoint %s advertises %s", r.Target, d.Reason),
 				Remediation: "Migrate to OpenSSH 10.6+ composite ML-DSA host keys or `ecdsa-sha2-nistp384` interim stopgaps.",
-				Severity:    model.SeverityWarning,
-				Posture:     model.PostureQuantumVulnerable,
+				Severity:    pol.AuthFindingSeverity(model.SeverityWarning),
+				Posture:     d.Posture,
 			})
 		}
 	}

@@ -205,6 +205,10 @@ func isValidProxyConfig(relPath string, data []byte) bool {
 	if !isProxyConfigPath(relPath) {
 		return true
 	}
+	if strings.EqualFold(filepath.Ext(relPath), ".conf") && isSPIREServerContent(data) {
+		tree, lang := parseHCLTree(stripUTF8BOM(data))
+		return tree != nil && !tree.RootNode().HasError() && !hclTreeHasDuplicateAttrs(tree.RootNode(), lang, stripUTF8BOM(data))
+	}
 	switch {
 	case isNginxConfigPath(relPath):
 		return isValidNginxConfig(data)
@@ -220,6 +224,9 @@ func isValidProxyConfig(relPath string, data []byte) bool {
 }
 
 func scanProxyTLSConfig(relPath string, data []byte, lines []string, fp *model.FilePosture, assets *[]model.Asset) {
+	if strings.EqualFold(filepath.Ext(relPath), ".conf") && isSPIREServerContent(data) {
+		return
+	}
 	isTest := isTestPath(relPath)
 	exempts := newFileExemptionCache(lines)
 
@@ -375,12 +382,12 @@ func isProxyConfigPath(relPath string) bool {
 		return false
 	}
 	base := strings.ToLower(filepath.Base(relPath))
-	if base == "cargo.toml" || base == "pyproject.toml" {
+	if base == "cargo.toml" || base == "pyproject.toml" || base == "gpg.conf" {
 		return false
 	}
 	ext := strings.ToLower(filepath.Ext(relPath))
 	switch ext {
-	case ".yaml", ".yml", ".json", ".tpl", ".tf", ".go", ".py", ".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx", ".java", ".kt", ".rs", ".pem", ".crt", ".cer":
+	case ".yaml", ".yml", ".json", ".tpl", ".tf", ".hcl", ".go", ".py", ".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx", ".java", ".kt", ".rs", ".pem", ".crt", ".cer":
 		return false
 	}
 	return ext == ".conf" || ext == ".cfg" || ext == ".haproxy" || ext == ".toml" ||

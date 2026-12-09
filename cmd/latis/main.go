@@ -96,7 +96,7 @@ Usage:
   latis scan [path] [flags]      Inventory repo into CycloneDX 1.7 CBOM and SARIF 2.1.0
   latis diff [path] [flags]      PR posture-delta downgrade gate (base..head)
   latis verify [flags]           Live native Go TLS 1.3 ML-KEM probe, loopback test, and rootless sshd -T
-  latis probe [targets...]       Probe live TLS and SSH endpoints (or --discover <path>) into CycloneDX 1.7 CBOM and SARIF 2.1.0
+  latis probe [targets...]       Probe live TLS, SSH, and JWKS/OIDC endpoints (or --discover <path>) into CycloneDX 1.7 CBOM and SARIF 2.1.0
   latis plan [path] [flags]      Build dependency-ordered stacked-PR and infra remediation plan
   latis migrate [path] [flags]   Execute bounded, adversarially verified wave remediation steps
   latis init [path] [flags]      Generate thin adapters (agentskills, codex, claude, agy, copilot, github-actions, gitlab, grok-build)
@@ -107,7 +107,7 @@ Usage:
 
 func runScan(ctx context.Context, args []string) (int, error) {
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
-	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | cnsa-2.0)")
+	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
 	cbomPath := fs.String("cbom", "", "write CycloneDX 1.7 CBOM JSON to path")
 	sarifPath := fs.String("sarif", "", "write SARIF 2.1.0 JSON to path")
 	flagTests := fs.Bool("include-tests", false, "include findings in test files")
@@ -156,7 +156,7 @@ func runScan(ctx context.Context, args []string) (int, error) {
 
 func runDiff(ctx context.Context, args []string) (int, error) {
 	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
-	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | cnsa-2.0)")
+	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
 	gitRange := fs.String("range", "main..HEAD", "git range (base..head or base...head)")
 	sarifPath := fs.String("sarif", "", "write SARIF 2.1.0 JSON to path")
 	prComment := fs.String("pr-comment", "", "write zero-GHAS Markdown PR comment to path")
@@ -264,12 +264,13 @@ func runVerify(ctx context.Context, args []string) (int, error) {
 
 func runProbe(ctx context.Context, args []string) (int, error) {
 	fs := flag.NewFlagSet("probe", flag.ContinueOnError)
-	targetCSV := fs.String("target", "", "comma-separated endpoints (tls://host:port, ssh://host:port, or host:port)")
+	targetCSV := fs.String("target", "", "comma-separated endpoints (tls://host:port, ssh://host:port, jwks://host/path, oidc://host, or host:port)")
+	jwksCSV := fs.String("jwks", "", "comma-separated JWKS or OIDC discovery URLs (https://..., jwks://..., oidc://...)")
 	targetsFile := fs.String("targets", "", "newline-delimited file of live probe targets")
 	discoverPath := fs.String("discover", "", "directory to scan for zero-config live TLS/SSH endpoints")
 	discoverOnly := fs.Bool("discover-only", false, "print discovered endpoints without dialing the network and exit 0")
 	estateName := fs.String("name", "live-estate", "estate label written to CBOM metadata")
-	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | cnsa-2.0)")
+	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
 	insecure := fs.Bool("insecure", false, "skip TLS certificate chain verification for internal/self-signed targets")
 	timeout := fs.Duration("timeout", 5*time.Second, "per-endpoint dial and handshake timeout")
 	concurrency := fs.Int("concurrency", 8, "maximum concurrent live probes")
@@ -362,6 +363,19 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 			appendTarget(t)
 		}
 	}
+	if *jwksCSV != "" {
+		for _, item := range strings.Split(*jwksCSV, ",") {
+			item = strings.TrimSpace(item)
+			if item == "" {
+				continue
+			}
+			t, parseErr := probe.ParseJWKSTarget(item)
+			if parseErr != nil {
+				return 2, parseErr
+			}
+			appendTarget(t)
+		}
+	}
 	for _, arg := range append(leadingTargets, fs.Args()...) {
 		t, parseErr := probe.ParseTarget(arg)
 		if parseErr != nil {
@@ -418,7 +432,7 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 
 func runPlan(ctx context.Context, args []string) (int, error) {
 	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
-	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | cnsa-2.0)")
+	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
 	baseBranch := fs.String("base", "main", "base git branch for Wave 1 pull requests")
 	inputPath := fs.String("input", "", "optional JSON input from `latis scan` or `latis probe`")
 	flagTests := fs.Bool("include-tests", false, "include findings in test files when scanning a repo")
@@ -488,7 +502,7 @@ func loadScanInput(path string) (*model.ScanResult, error) {
 
 func runMigrate(ctx context.Context, args []string) (int, error) {
 	fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
-	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | cnsa-2.0)")
+	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
 	baseBranch := fs.String("base", "main", "base git branch for Wave 1 stacked branches")
 	planPath := fs.String("plan", "", "optional JSON plan from `latis plan`")
 	wave := fs.Int("wave", 0, "restrict execution to one wave (1, 2, or 3)")

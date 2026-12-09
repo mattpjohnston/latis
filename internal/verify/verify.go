@@ -25,29 +25,43 @@ import (
 
 // CertSummary summarizes one X.509 certificate in a live TLS peer chain.
 type CertSummary struct {
-	Position int    `json:"position"` // 0 = leaf, 1+ = intermediate/root
-	Subject  string `json:"subject"`
-	Issuer   string `json:"issuer"`
-	KeyAlgo  string `json:"key_algo,omitempty"`
-	SigAlgo  string `json:"sig_algo,omitempty"`
+	Position int      `json:"position"` // 0 = leaf, 1+ = intermediate/root
+	Subject  string   `json:"subject"`
+	Issuer   string   `json:"issuer"`
+	KeyAlgo  string   `json:"key_algo,omitempty"`
+	SigAlgo  string   `json:"sig_algo,omitempty"`
+	IsMLDSA  bool     `json:"is_mldsa,omitempty"`
+	IsSLHDSA bool     `json:"is_slhdsa,omitempty"`
+	IsMTC    bool     `json:"is_mtc,omitempty"`
+	MTCOIDs  []string `json:"mtc_oids,omitempty"`
 }
 
 // TLSProbeResult captures ground-truth wire-level TLS handshake negotiation.
 type TLSProbeResult struct {
-	Target                string        `json:"target"`
-	TLSVersion            string        `json:"tls_version"`
-	CipherSuite           string        `json:"cipher_suite"`
-	NegotiatedGroup       string        `json:"negotiated_group"`
-	NegotiatedGroupID     uint16        `json:"negotiated_group_id"`
-	PQCKEXActive          bool          `json:"pqc_kex_active"`
-	ClassicalFallback     bool          `json:"classical_fallback_allowed"`
-	TLS12DowngradeAllowed bool          `json:"tls12_downgrade_allowed"`
-	PeerCertAlgo          string        `json:"peer_cert_algo,omitempty"`
-	PeerCertSubject       string        `json:"peer_cert_subject,omitempty"`
-	PeerCertChain         []CertSummary `json:"peer_cert_chain,omitempty"`
-	PeerCertDER           []byte        `json:"-"`
-	PeerCertChainDER      [][]byte      `json:"-"`
-	Error                 string        `json:"error,omitempty"`
+	Target                  string        `json:"target"`
+	TLSVersion              string        `json:"tls_version"`
+	CipherSuite             string        `json:"cipher_suite"`
+	NegotiatedGroup         string        `json:"negotiated_group"`
+	NegotiatedGroupID       uint16        `json:"negotiated_group_id"`
+	PQCKEXActive            bool          `json:"pqc_kex_active"`
+	PQAuthAlgo              string        `json:"pq_auth_algo,omitempty"`
+	MTCActive               bool          `json:"mtc_active,omitempty"`
+	ClassicalFallback       bool          `json:"classical_fallback_allowed"`
+	TLS12DowngradeAllowed   bool          `json:"tls12_downgrade_allowed"`
+	ClientFlightBytes       int           `json:"client_flight_bytes,omitempty"`
+	ServerFlightBytes       int           `json:"server_flight_bytes,omitempty"`
+	TotalHandshakeBytes     int           `json:"total_handshake_bytes,omitempty"`
+	CertChainBytes          int           `json:"cert_chain_bytes,omitempty"`
+	ServerFlightRecords     int           `json:"server_flight_records,omitempty"`
+	ServerFlightSegmentsEst int           `json:"server_flight_segments_est,omitempty"`
+	FlightMTURisk           string        `json:"flight_mtu_risk,omitempty"`
+	ServerExtensions        []string      `json:"server_extensions,omitempty"`
+	PeerCertAlgo            string        `json:"peer_cert_algo,omitempty"`
+	PeerCertSubject         string        `json:"peer_cert_subject,omitempty"`
+	PeerCertChain           []CertSummary `json:"peer_cert_chain,omitempty"`
+	PeerCertDER             []byte        `json:"-"`
+	PeerCertChainDER        [][]byte      `json:"-"`
+	Error                   string        `json:"error,omitempty"`
 }
 
 // SSHConfigResult captures offline rootless sshd -T effective config verification.
@@ -78,49 +92,70 @@ func ProbeTLS(ctx context.Context, target string, insecureSkipVerify bool, timeo
 	}
 	host, _, _ := net.SplitHostPort(target)
 
-	pqcDialer := &tls.Dialer{
-		NetDialer: &net.Dialer{Timeout: timeout},
-		Config: &tls.Config{
-			ServerName:         host,
-			InsecureSkipVerify: insecureSkipVerify, //nolint:gosec // probe mode for internal or self-signed staging endpoints
-			MinVersion:         tls.VersionTLS12,   // latis-exempt: probe must connect to legacy TLS 1.2 endpoints to diagnose them
-			CurvePreferences: []tls.CurveID{
-				tls.X25519MLKEM768,
-				tls.SecP384r1MLKEM1024,
-				tls.X25519,
-				tls.CurveP256,
-			},
+	pqcCfg := &tls.Config{
+		ServerName:         host,
+		InsecureSkipVerify: insecureSkipVerify, //nolint:gosec // probe mode for internal or self-signed staging endpoints
+		MinVersion:         tls.VersionTLS12,   // latis-exempt: probe must connect to legacy TLS 1.2 endpoints to diagnose them
+		CurvePreferences: []tls.CurveID{
+			tls.X25519MLKEM768,
+			tls.SecP384r1MLKEM1024,
+			tls.X25519,
+			tls.CurveP256,
 		},
 	}
 
-	rawConn, err := pqcDialer.DialContext(ctx, "tcp", target)
+	dialCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		dialCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	tcpConn, err := (&net.Dialer{Timeout: timeout}).DialContext(dialCtx, "tcp", target)
 	if err != nil {
 		return TLSProbeResult{Target: target, Error: err.Error()}
 	}
-	conn, ok := rawConn.(*tls.Conn)
-	if !ok {
-		_ = rawConn.Close()
-		return TLSProbeResult{Target: target, Error: "unexpected non-TLS connection"}
+	fc := newFlightCountingConn(tcpConn)
+	conn := tls.Client(fc, pqcCfg)
+	if hsErr := conn.HandshakeContext(dialCtx); hsErr != nil {
+		_ = conn.Close()
+		return TLSProbeResult{Target: target, Error: hsErr.Error()}
 	}
+	flight := fc.StopAndSnapshot()
 	st := conn.ConnectionState()
 	_ = conn.Close()
 
+	pol, _ := policy.Default("")
+	flightRisk, _ := pol.EvaluateTLSFlightBytes(flight.ServerFlightBytes)
+
 	res := TLSProbeResult{
-		Target:            target,
-		TLSVersion:        tls.VersionName(st.Version),
-		CipherSuite:       tls.CipherSuiteName(st.CipherSuite),
-		NegotiatedGroup:   st.CurveID.String(),
-		NegotiatedGroupID: uint16(st.CurveID),
-		PQCKEXActive:      isPQCCurveID(st.CurveID),
+		Target:                  target,
+		TLSVersion:              tls.VersionName(st.Version),
+		CipherSuite:             tls.CipherSuiteName(st.CipherSuite),
+		NegotiatedGroup:         st.CurveID.String(),
+		NegotiatedGroupID:       uint16(st.CurveID),
+		PQCKEXActive:            isPQCCurveID(st.CurveID),
+		ClientFlightBytes:       flight.ClientFlightBytes,
+		ServerFlightBytes:       flight.ServerFlightBytes,
+		TotalHandshakeBytes:     flight.TotalHandshakeBytes,
+		ServerFlightRecords:     flight.ServerFlightRecords,
+		ServerFlightSegmentsEst: estimateTCPMSSSegments(flight.ServerFlightBytes),
+		FlightMTURisk:           flightRisk,
+	}
+	for _, extID := range flight.ServerExtensionIDs {
+		res.ServerExtensions = append(res.ServerExtensions, FormatTLSExtensionID(extID))
+		if extID == TLSExtTrustAnchors {
+			res.MTCActive = true
+		}
 	}
 
 	if len(st.PeerCertificates) > 0 {
-		pol, _ := policy.Default("")
 		res.PeerCertChain = make([]CertSummary, 0, len(st.PeerCertificates))
 		res.PeerCertChainDER = make([][]byte, 0, len(st.PeerCertificates))
 		for idx, cert := range st.PeerCertificates {
 			derCopy := append([]byte(nil), cert.Raw...)
 			res.PeerCertChainDER = append(res.PeerCertChainDER, derCopy)
+			res.CertChainBytes += len(derCopy)
 
 			summary := CertSummary{
 				Position: idx,
@@ -128,11 +163,20 @@ func ProbeTLS(ctx context.Context, target string, insecureSkipVerify bool, timeo
 				Issuer:   cert.Issuer.String(),
 				SigAlgo:  cert.SignatureAlgorithm.String(),
 			}
-			pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: derCopy})
-			if parsed := scanner.InspectPEMCertificates(pemBytes, pol); len(parsed) > 0 {
-				summary.KeyAlgo = parsed[0].KeyAlgo
-				if parsed[0].SigAlgo != "" {
-					summary.SigAlgo = parsed[0].SigAlgo
+			if parsed, ok := scanner.InspectDERCertificate(derCopy, pol); ok {
+				summary.KeyAlgo = parsed.KeyAlgo
+				if parsed.SigAlgo != "" {
+					summary.SigAlgo = parsed.SigAlgo
+				}
+				summary.IsMLDSA = parsed.IsMLDSA
+				summary.IsSLHDSA = parsed.IsSLHDSA
+				summary.IsMTC = parsed.IsMTC
+				summary.MTCOIDs = parsed.MTCOIDs
+				if parsed.IsMTC {
+					res.MTCActive = true
+				}
+				if idx == 0 && (parsed.IsMLDSA || parsed.IsSLHDSA) {
+					res.PQAuthAlgo = parsed.KeyAlgo
 				}
 			}
 			res.PeerCertChain = append(res.PeerCertChain, summary)

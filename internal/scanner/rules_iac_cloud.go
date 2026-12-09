@@ -85,6 +85,8 @@ const (
 	cloudAsymEC
 	cloudAsymPQCSig
 	cloudAsymSymmetric
+	cloudAsymDigest
+	cloudAsymLegacy
 )
 
 // cloudAsymSpec normalizes provider-specific asymmetric algorithm identifiers into
@@ -108,6 +110,13 @@ func (s cloudAsymSpec) evaluate(pol policy.Policy) policy.Decision {
 		return pol.EvaluatePQCSig(s.Algo, s.NISTLevel)
 	case cloudAsymSymmetric:
 		return policy.Decision{Posture: model.PostureQuantumSafe}
+	case cloudAsymDigest:
+		return pol.EvaluateDigestAlg(s.Algo)
+	case cloudAsymLegacy:
+		return policy.Decision{
+			Posture: model.PostureQuantumVulnerable,
+			Reason:  fmt.Sprintf("classical/legacy signing algorithm %q is quantum-vulnerable", s.Algo),
+		}
 	default:
 		return policy.Decision{}
 	}
@@ -122,6 +131,7 @@ type cloudAsymCheck struct {
 	FingerprintID string
 	WeakPrefix    string
 	Remediation   string
+	Severity      model.Severity // optional; defaults to SeverityError
 	AllowPositive bool
 	IsTest        bool
 }
@@ -151,6 +161,10 @@ func emitCloudAsymSpec(relPath string, chk cloudAsymCheck, pol policy.Policy, ex
 		})
 	}
 	if d.Reason != "" {
+		sev := chk.Severity
+		if sev == "" {
+			sev = model.SeverityError
+		}
 		exempt, exemptNote := exempts.lookup(chk.Line)
 		fp.Findings = append(fp.Findings, model.Finding{
 			Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, relPath, chk.FingerprintID),
@@ -159,7 +173,7 @@ func emitCloudAsymSpec(relPath string, chk cloudAsymCheck, pol policy.Policy, ex
 			Line:        chk.Line,
 			Message:     fmt.Sprintf("%s: %s", chk.WeakPrefix, d.Reason),
 			Remediation: chk.Remediation,
-			Severity:    model.SeverityError,
+			Severity:    sev,
 			Posture:     d.Posture,
 			Exempted:    exempt,
 			ExemptNote:  exemptNote,
@@ -485,6 +499,11 @@ func scanTerraformCloudResource(
 		scanTFGCPKMSCryptoKey(relPath, resName, blkBody, lang, src, exempts, pol, fp, assets, isTest, allowPositive)
 	case "google_privateca_certificate_authority":
 		scanTFGCPPrivateCA(relPath, resName, blkBody, lang, src, exempts, pol, fp, assets, isTest, allowPositive)
+	case "vault_pki_secret_backend_role",
+		"vault_pki_secret_backend_root_cert",
+		"vault_pki_secret_backend_intermediate_cert_request",
+		"vault_pki_secret_backend_cert":
+		scanTFVaultPKI(relPath, resType, resName, startLine, blkBody, lang, src, exempts, pol, fp, assets, isTest, allowPositive)
 	}
 }
 
