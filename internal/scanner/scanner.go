@@ -30,8 +30,20 @@ func HasExemptionMarker(line string) bool {
 	return reExemptMarker.MatchString(line)
 }
 
+// ScanOptions configures optional audit-state coverage ledger reuse and persistence.
+type ScanOptions struct {
+	UseAuditState  bool
+	SaveAuditState bool
+}
+
 // ScanRepo reads a repository through a symlink-confined os.Root and evaluates PQC posture.
 func ScanRepo(ctx context.Context, repoRoot string, pol policy.Policy) (*model.ScanResult, error) {
+	return ScanRepoWithOptions(ctx, repoRoot, pol, ScanOptions{})
+}
+
+// ScanRepoWithOptions reads a repository through a symlink-confined os.Root and evaluates PQC posture,
+// optionally reusing and/or updating the .latis/audit-state.json coverage ledger.
+func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy, opts ScanOptions) (*model.ScanResult, error) {
 	start := time.Now()
 	absRoot, err := filepath.Abs(repoRoot)
 	if err != nil {
@@ -39,6 +51,11 @@ func ScanRepo(ctx context.Context, repoRoot string, pol policy.Policy) (*model.S
 	}
 
 	ledger, err := policy.LoadFeedback(absRoot)
+	if err != nil {
+		return nil, err
+	}
+
+	auditLedger, err := policy.LoadAuditState(absRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -89,18 +106,65 @@ func ScanRepo(ctx context.Context, repoRoot string, pol policy.Policy) (*model.S
 		return nil, walkErr
 	}
 
-	res := evaluateFilesWithTree(absRoot, files, pol, ledger, time.Now().UTC(), NewRootSSHTree(absRoot))
+	now := time.Now().UTC()
+	res, fileRecords := evaluateFilesWithAuditState(absRoot, files, pol, ledger, auditLedger, opts, now, NewRootSSHTree(absRoot))
 	res.CommitSHA = gitHeadSHA(ctx, absRoot)
+
+	if opts.SaveAuditState {
+		for rel := range auditLedger.Files {
+			if _, ok := files[rel]; !ok {
+				delete(auditLedger.Files, rel)
+			}
+		}
+		for _, rec := range fileRecords {
+			if recErr := auditLedger.RecordFile(rec); recErr != nil {
+				return nil, recErr
+			}
+		}
+		staticFindings := make([]model.Finding, 0, len(res.ActiveFindings))
+		for _, f := range res.ActiveFindings {
+			if existing, ok := auditLedger.LookupFinding(f.Fingerprint); ok &&
+				(existing.EvidenceSource != model.EvidenceStatic || existing.Status != model.AuditNeedsValidation) {
+				continue
+			}
+			f.AuditStatus = ""
+			f.EvidenceSource = ""
+			staticFindings = append(staticFindings, f)
+		}
+		auditLedger.RecordFindings(staticFindings, string(pol.Profile), res.CommitSHA, now)
+		if saveErr := auditLedger.Save(absRoot); saveErr != nil {
+			return nil, saveErr
+		}
+	}
+
 	res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 	return res, nil
 }
 
 // EvaluateFiles is the pure core engine over an in-memory file map with no filesystem or git I/O.
 func EvaluateFiles(repoLabel string, files map[string][]byte, pol policy.Policy, ledger *policy.FeedbackLedger, now time.Time) *model.ScanResult {
-	return evaluateFilesWithTree(repoLabel, files, pol, ledger, now, NewMapSSHTree(files))
+	res, _ := evaluateFilesWithAuditState(repoLabel, files, pol, ledger, nil, ScanOptions{}, now, NewMapSSHTree(files))
+	return res
 }
 
-func evaluateFilesWithTree(repoLabel string, files map[string][]byte, pol policy.Policy, ledger *policy.FeedbackLedger, now time.Time, sshTree SSHFileTree) *model.ScanResult {
+type scannedFileMeta struct {
+	rel                 string
+	sha256              string
+	rawFindingCount     int
+	assetCount          int
+	hasCrossFileSignals bool
+}
+
+func evaluateFilesWithAuditState(
+	repoLabel string,
+	files map[string][]byte,
+	pol policy.Policy,
+	ledger *policy.FeedbackLedger,
+	auditLedger *policy.AuditStateLedger,
+	opts ScanOptions,
+	now time.Time,
+	sshTree SSHFileTree,
+) (*model.ScanResult, []policy.AuditedFileRecord) {
 	paths := make([]string, 0, len(files))
 	for p := range files {
 		paths = append(paths, p)
@@ -109,18 +173,45 @@ func evaluateFilesWithTree(repoLabel string, files map[string][]byte, pol policy
 
 	var (
 		certsInspected int
+		auditSkipped   int
 		postures       = make([]model.FilePosture, 0, len(paths))
 		assets         = []model.Asset{}
 		allFindings    = []model.Finding{}
+		scannedMeta    []scannedFileMeta
 	)
+	if opts.SaveAuditState {
+		scannedMeta = make([]scannedFileMeta, 0, len(paths))
+	}
+	policyName := string(pol.Profile)
 
 	for _, rel := range paths {
+		data := files[rel]
+		var sha string
+		if opts.UseAuditState || opts.SaveAuditState {
+			sha = policy.ContentSHA256(data)
+		}
+		sshPath := isSSHConfigPath(rel)
+		if opts.UseAuditState && !sshPath && auditLedger.CanSkipCleanFile(rel, sha, policyName) {
+			auditSkipped++
+			continue
+		}
+
 		var fileAssets []model.Asset
-		fp, cCount := ScanFileBytesWithTree(rel, files[rel], pol, &fileAssets, sshTree)
+		fp, cCount := ScanFileBytesWithTree(rel, data, pol, &fileAssets, sshTree)
 		certsInspected += cCount
 		postures = append(postures, fp)
 		assets = append(assets, fileAssets...)
 		allFindings = append(allFindings, fp.Findings...)
+
+		if opts.SaveAuditState {
+			scannedMeta = append(scannedMeta, scannedFileMeta{
+				rel:                 rel,
+				sha256:              sha,
+				rawFindingCount:     len(fp.Findings),
+				assetCount:          len(fileAssets),
+				hasCrossFileSignals: fp.Needs != 0 || fp.Pins != 0 || fp.SSH.HasInclude || sshPath,
+			})
+		}
 	}
 
 	allFindings = append(allFindings, CheckCrossFileCompat(postures)...)
@@ -133,6 +224,7 @@ func evaluateFilesWithTree(repoLabel string, files map[string][]byte, pol policy
 	}
 	seenFinding := make(map[findingKey]bool, len(allFindings))
 	active := []model.Finding{}
+	activeByFile := map[string]int{}
 	var (
 		exemptedCount  int
 		testSuppressed int
@@ -159,6 +251,8 @@ func evaluateFilesWithTree(repoLabel string, files map[string][]byte, pol policy
 				continue
 			}
 		}
+		auditLedger.ApplyFindingState(&f)
+		activeByFile[f.File]++
 		active = append(active, f)
 	}
 
@@ -175,17 +269,37 @@ func evaluateFilesWithTree(repoLabel string, files map[string][]byte, pol policy
 		return assets[i].BomRef < assets[j].BomRef
 	})
 
+	var fileRecords []policy.AuditedFileRecord
+	if opts.SaveAuditState {
+		auditedAt := now.UTC().Format(time.RFC3339)
+		fileRecords = make([]policy.AuditedFileRecord, 0, len(scannedMeta))
+		for _, m := range scannedMeta {
+			activeCount := activeByFile[m.rel]
+			fileRecords = append(fileRecords, policy.AuditedFileRecord{
+				File:                m.rel,
+				ContentSHA256:       m.sha256,
+				Policy:              policyName,
+				Clean:               m.rawFindingCount == 0 && activeCount == 0,
+				FindingCount:        activeCount,
+				AssetCount:          m.assetCount,
+				HasCrossFileSignals: m.hasCrossFileSignals,
+				AuditedAt:           auditedAt,
+			})
+		}
+	}
+
 	return &model.ScanResult{
 		Repo:           repoLabel,
-		Policy:         string(pol.Profile),
-		FilesScanned:   len(paths),
+		Policy:         policyName,
+		FilesScanned:   len(paths) - auditSkipped,
 		CertsInspected: certsInspected,
 		ActiveFindings: active,
 		ExemptedCount:  exemptedCount,
 		TestSuppressed: testSuppressed,
 		FeedbackMuted:  feedbackMuted,
+		AuditSkipped:   auditSkipped,
 		Assets:         assets,
-	}
+	}, fileRecords
 }
 
 // ScanFileBytes evaluates a single file's contents in memory (shared by EvaluateFiles and diffgate).

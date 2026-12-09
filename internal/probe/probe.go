@@ -245,6 +245,10 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 		}
 	}
 
+	for i := range scan.ActiveFindings {
+		(*policy.AuditStateLedger)(nil).ApplyFindingState(&scan.ActiveFindings[i])
+	}
+
 	scan.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 	return rep, nil
 }
