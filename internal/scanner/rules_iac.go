@@ -32,7 +32,7 @@ func scanIaCAndK8s(relPath string, data []byte, origLines []string, pol policy.P
 		if strings.EqualFold(filepath.Base(relPath), "gpg.conf") {
 			scanGPGConf(relPath, origLines, pol, fp, assets, isTest)
 		} else {
-			scanSPIREServerHCL(relPath, stripped, origLines, pol, fp, assets, isTest, 0)
+			scanSPIREServerHCL(relPath, stripped, origLines, pol, fp, assets, isTest, 0, true)
 		}
 	case ".json":
 		content := string(stripped)
@@ -169,7 +169,7 @@ func walkYAMLDupKeys(node *yaml.Node, active map[*yaml.Node]bool, depth int) boo
 		for i := 0; i+1 < len(node.Content); i += 2 {
 			k := resolveYAMLAlias(node.Content[i])
 			if k != nil && k.Kind == yaml.ScalarNode {
-				key := strings.TrimSpace(k.Value)
+				key := strings.ToLower(strings.TrimSpace(k.Value))
 				if seen[key] {
 					return true
 				}

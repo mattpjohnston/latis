@@ -94,6 +94,7 @@ func Default(name string) (Policy, error) {
 		base.AllowSntrupFallback = false
 		base.AllowBareEd25519HostKey = false
 		base.WarnNilGoCurvePrefs = true
+		base.ElevateAuthFindings = true
 		return base, nil
 	default:
 		return Policy{}, fmt.Errorf("unknown policy profile %q (valid: %s, %s, %s)", name, ProfileNSAHybrid2026, ProfileQuantumLeap2027, ProfileCNSA20)
@@ -236,14 +237,49 @@ func LookupPQCSigLevel(raw string) (canonical string, nistLevel int, ok bool) {
 		return "ML-DSA-65", 3, true
 	case "ML-DSA-87", "MLDSA87":
 		return "ML-DSA-87", 5, true
-	case "SLH-DSA-128", "SLH-DSA-SHA2-128S", "SLH-DSA-SHA2-128F", "SLH-DSA-SHAKE-128S", "SLH-DSA-SHAKE-128F":
-		return strings.TrimSpace(raw), 1, true
-	case "SLH-DSA-192", "SLH-DSA-SHA2-192S", "SLH-DSA-SHA2-192F", "SLH-DSA-SHAKE-192S", "SLH-DSA-SHAKE-192F":
-		return strings.TrimSpace(raw), 3, true
-	case "SLH-DSA-256", "SLH-DSA-SHA2-256S", "SLH-DSA-SHA2-256F", "SLH-DSA-SHAKE-256S", "SLH-DSA-SHAKE-256F":
-		return strings.TrimSpace(raw), 5, true
+	case "SLH-DSA-SHA2-128S", "SLHDSASHA2128S":
+		return "SLH-DSA-SHA2-128s", 1, true
+	case "SLH-DSA-SHA2-128F", "SLHDSASHA2128F":
+		return "SLH-DSA-SHA2-128f", 1, true
+	case "SLH-DSA-SHAKE-128S", "SLHDSASHAKE128S":
+		return "SLH-DSA-SHAKE-128s", 1, true
+	case "SLH-DSA-SHAKE-128F", "SLHDSASHAKE128F":
+		return "SLH-DSA-SHAKE-128f", 1, true
+	case "SLH-DSA-SHA2-192S", "SLHDSASHA2192S":
+		return "SLH-DSA-SHA2-192s", 3, true
+	case "SLH-DSA-SHA2-192F", "SLHDSASHA2192F":
+		return "SLH-DSA-SHA2-192f", 3, true
+	case "SLH-DSA-SHAKE-192S", "SLHDSASHAKE192S":
+		return "SLH-DSA-SHAKE-192s", 3, true
+	case "SLH-DSA-SHAKE-192F", "SLHDSASHAKE192F":
+		return "SLH-DSA-SHAKE-192f", 3, true
+	case "SLH-DSA-SHA2-256S", "SLHDSASHA2256S":
+		return "SLH-DSA-SHA2-256s", 5, true
+	case "SLH-DSA-SHA2-256F", "SLHDSASHA2256F":
+		return "SLH-DSA-SHA2-256f", 5, true
+	case "SLH-DSA-SHAKE-256S", "SLHDSASHAKE256S":
+		return "SLH-DSA-SHAKE-256s", 5, true
+	case "SLH-DSA-SHAKE-256F", "SLHDSASHAKE256F":
+		return "SLH-DSA-SHAKE-256f", 5, true
 	default:
 		return "", 0, false
+	}
+}
+
+// EvaluateDigestAlg classifies a cryptographic digest algorithm used for signing.
+func (p Policy) EvaluateDigestAlg(alg string) Decision {
+	switch strings.ToUpper(strings.TrimSpace(alg)) {
+	case "MD5", "SHA1", "SHA-1":
+		return Decision{
+			Posture: model.PostureQuantumVulnerable,
+			Reason:  fmt.Sprintf("legacy collision-vulnerable digest algorithm %q", strings.TrimSpace(alg)),
+		}
+	case "SHA256", "SHA-256":
+		return Decision{Posture: model.PostureStopgap}
+	case "SHA384", "SHA-384", "SHA512", "SHA-512", "SHA3-384", "SHA3-512":
+		return Decision{Posture: model.PostureQuantumSafe}
+	default:
+		return Decision{}
 	}
 }
 

@@ -484,13 +484,22 @@ var cloudAsymRemediationKinds = []cloudAsymKindSpec{
 		bomRefMarker: ":istio-ca-",
 	},
 	{
-		name: "container/code signing",
+		name: "container/code signing digest",
 		matchesFinding: func(lower string) bool {
 			return strings.Contains(lower, "signing") &&
+				(strings.Contains(lower, "digest") || strings.Contains(lower, "hashalgorithm"))
+		},
+		bomRefMarker: ":signing-digest-",
+	},
+	{
+		name: "container/code signing key",
+		matchesFinding: func(lower string) bool {
+			return strings.Contains(lower, "signing") &&
+				!strings.Contains(lower, "digest") && !strings.Contains(lower, "hashalgorithm") &&
 				(strings.Contains(lower, "cosign") || strings.Contains(lower, "sigstore") ||
 					strings.Contains(lower, "kyverno") || strings.Contains(lower, "gpg"))
 		},
-		bomRefMarker: ":signing-",
+		bomRefMarker: ":signing-key-",
 	},
 }
 

@@ -303,7 +303,11 @@ func computeDeps(id string, wave1Present, sshKexPresent, liveTLSPresent, liveSSH
 
 func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string) []string {
 	if scope == ScopeLiveInfra {
-		return []string{fmt.Sprintf("latis probe %s --fail-on-error", strings.Join(files, " "))}
+		quoted := make([]string, 0, len(files))
+		for _, f := range files {
+			quoted = append(quoted, shellQuoteIfNeeded(f))
+		}
+		return []string{fmt.Sprintf("latis probe %s --fail-on-error", strings.Join(quoted, " "))}
 	}
 	diffCmd := fmt.Sprintf("latis diff . --range %s..HEAD --fail-on-compat", baseBranch)
 	switch id {

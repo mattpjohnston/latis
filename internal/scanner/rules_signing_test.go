@@ -190,22 +190,38 @@ jobs:
 		t.Fatal("expected partial gpg.conf edit leaving rsa2048 to fail closed")
 	}
 
-	// Digest-only gpg.conf remediation passes cleanly.
+	// Digest-only gpg.conf remediation passes cleanly, while digest-for-key substitution fails closed.
 	gpgDigestWeak := "personal-digest-preferences SHA1 SHA256\n"
 	gpgDigestFixed := "personal-digest-preferences SHA384 SHA512 # removed SHA1\n"
 	if reason := scanner.VerifyFileRemediation("config/gpg.conf", []byte(gpgDigestWeak), []byte(gpgDigestFixed), asymRules, hybrid); reason != "" {
 		t.Fatalf("expected digest-only gpg.conf remediation to pass, got %q", reason)
 	}
+	gpgKeyWeakOnly := "default-new-key-algo rsa2048\n"
+	if reason := scanner.VerifyFileRemediation("config/gpg.conf", []byte(gpgKeyWeakOnly), []byte(gpgDigestFixed), asymRules, ql2027); reason == "" {
+		t.Fatal("expected substituting SHA384 digest for weak default-new-key-algo to fail closed")
+	}
 
-	// GHA comment, echo-string, and if:false dead-branch spoofs must fail closed.
+	// GHA comment, echo-string, annotation, conflicting-flag, heredoc, dead-branch, and gpg-version spoofs must fail closed.
 	for name, spoof := range map[string]string{
-		"inline_comment": "name: R\non: push\njobs:\n  sign:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok # cosign sign --signing-algorithm ml-dsa-65 img\n",
-		"echo_string":    "name: R\non: push\njobs:\n  sign:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo \"cosign sign --signing-algorithm ml-dsa-65 img\"\n",
-		"dead_if_false":  "name: R\non: push\njobs:\n  sign:\n    runs-on: ubuntu-latest\n    steps:\n      - if: ${{ false }}\n        run: cosign sign --signing-algorithm ml-dsa-65 img\n",
+		"inline_comment":   "name: R\non: push\njobs:\n  sign:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok # cosign sign --signing-algorithm ml-dsa-65 img\n",
+		"echo_string":      "name: R\non: push\njobs:\n  sign:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo \"cosign sign --signing-algorithm ml-dsa-65 img\"\n",
+		"dead_if_false":    "name: R\non: push\njobs:\n  sign:\n    runs-on: ubuntu-latest\n    steps:\n      - if: ${{ false }}\n        run: cosign sign --signing-algorithm ml-dsa-65 img\n",
+		"cosign_annot":     "name: R\non: push\njobs:\n  sign:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cosign sign -a \"note=--signing-algorithm ml-dsa-65\" img\n",
+		"cosign_conflict":  "name: R\non: push\njobs:\n  sign:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cosign sign --signing-algorithm=ml-dsa-65 --signing-algorithm=ecdsa-p256 img\n",
+		"shell_heredoc":    "name: R\non: push\njobs:\n  sign:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          : <<'EOF'\n          cosign sign --signing-algorithm ml-dsa-65 img\n          EOF\n",
+		"shell_dead_false": "name: R\non: push\njobs:\n  sign:\n    runs-on: ubuntu-latest\n    steps:\n      - run: false && cosign sign --signing-algorithm ml-dsa-65 img\n",
+		"gpg_version_echo": "name: R\non: push\njobs:\n  sign:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          gpg --version\n          echo \"Key-Type: ML-DSA-65\"\n",
 	} {
 		if reason := scanner.VerifyFileRemediation(".github/workflows/release.yml", []byte(ghaWeak), []byte(spoof), asymRules, ql2027); reason == "" {
 			t.Fatalf("expected GHA %s spoof to fail closed", name)
 		}
+	}
+
+	// Extra GPG value flags like --pinentry-mode loopback must not shift algo parsing onto UID.
+	ghaPinentry := "name: R\non: push\njobs:\n  sign:\n    runs-on: ubuntu-latest\n    steps:\n      - run: gpg --batch --pinentry-mode loopback --quick-generate-key \"ML-DSA-65 Bot <b@e.com>\" rsa2048\n"
+	fpPin, _ := scanner.ScanFileBytes(".github/workflows/release.yml", []byte(ghaPinentry), ql2027, nil)
+	if len(fpPin.Findings) != 1 || fpPin.Findings[0].RuleID != policy.RuleAsymWeak {
+		t.Fatalf("expected rsa2048 finding despite --pinentry-mode loopback and ML-DSA-65 in UID, got %+v", fpPin.Findings)
 	}
 
 	// UID containing "Default" must not false-positive when explicit nistp384 algo is passed.

@@ -327,7 +327,7 @@ func evaluateTLSProbe(r verify.TLSProbeResult, pol policy.Policy, scan *model.Sc
 			Posture:          model.PosturePQCReady,
 			NISTQuantumLevel: 3,
 		})
-		if pol.Profile == policy.ProfileCNSA20 && r.ClassicalFallback {
+		if !pol.AllowClassicalStopgap && r.ClassicalFallback {
 			scan.ActiveFindings = append(scan.ActiveFindings, model.Finding{
 				Fingerprint: policy.Fingerprint(policy.RuleTLSKEX, fileRef, "live-classical-fallback"),
 				RuleID:      policy.RuleTLSKEX,
@@ -361,13 +361,19 @@ func evaluateTLSProbe(r verify.TLSProbeResult, pol policy.Policy, scan *model.Sc
 	}
 
 	if r.MTCActive {
+		mtcPosture := model.PostureStopgap
+		mtcLevel := 0
+		if r.PQAuthAlgo != "" {
+			mtcPosture = model.PosturePQCReady
+			mtcLevel = 3
+		}
 		scan.Assets = append(scan.Assets, model.Asset{
 			BomRef:           fmt.Sprintf("proto:%s:mtc", fileRef),
 			Name:             "Merkle Tree Certificate (MTC)",
 			AssetType:        "protocol",
 			File:             fileRef,
-			Posture:          model.PosturePQCReady,
-			NISTQuantumLevel: 3,
+			Posture:          mtcPosture,
+			NISTQuantumLevel: mtcLevel,
 			Protocol:         &model.ProtocolDetails{Type: "tls-mtc", Version: "draft-ietf-plants-merkle-tree-certs"},
 		})
 	}
@@ -507,35 +513,27 @@ func evaluateSSHProbe(r SSHProbeResult, pol policy.Policy, scan *model.ScanResul
 
 	if len(r.HostKeyAlgorithms) > 0 {
 		hkJoined := strings.Join(r.HostKeyAlgorithms, ",")
-		lower := strings.ToLower(hkJoined)
-		hasWeak := strings.Contains(lower, "ssh-rsa") || strings.Contains(lower, "rsa-sha2-256") || strings.Contains(lower, "nistp256")
-		hasEd25519Only := strings.Contains(lower, "ssh-ed25519") && !r.PQCHostKeyActive
+		d := pol.EvaluateSSHHostKey(hkJoined)
 
-		posture := model.PosturePQCReady
-		level := 3
-		if !r.PQCHostKeyActive {
-			posture = model.PostureQuantumVulnerable
-			level = 0
-		}
 		scan.Assets = append(scan.Assets, model.Asset{
 			BomRef:           fmt.Sprintf("alg:%s:hostkey", fileRef),
 			Name:             hkJoined,
 			AssetType:        "algorithm",
 			Primitive:        "signature",
 			File:             fileRef,
-			Posture:          posture,
-			NISTQuantumLevel: level,
+			Posture:          d.Posture,
+			NISTQuantumLevel: d.NISTLevel,
 		})
-		if hasWeak || (!pol.AllowBareEd25519HostKey && hasEd25519Only) {
+		if d.Reason != "" {
 			scan.ActiveFindings = append(scan.ActiveFindings, model.Finding{
 				Fingerprint: policy.Fingerprint(policy.RuleSSHAuth, fileRef, "live-ssh-hostkey:"+hkJoined),
 				RuleID:      policy.RuleSSHAuth,
 				File:        fileRef,
 				Line:        1,
-				Message:     fmt.Sprintf("Live SSH endpoint %s advertises quantum-vulnerable host key algorithms: %s", r.Target, hkJoined),
+				Message:     fmt.Sprintf("Live SSH endpoint %s advertises %s", r.Target, d.Reason),
 				Remediation: "Migrate to OpenSSH 10.6+ composite ML-DSA host keys or `ecdsa-sha2-nistp384` interim stopgaps.",
 				Severity:    pol.AuthFindingSeverity(model.SeverityWarning),
-				Posture:     model.PostureQuantumVulnerable,
+				Posture:     d.Posture,
 			})
 		}
 	}

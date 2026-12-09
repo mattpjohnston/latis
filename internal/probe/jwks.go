@@ -24,11 +24,21 @@ import (
 )
 
 const (
-	maxJWKSBodyBytes = 1 << 20 // 1 MiB cap for JWKS / OIDC discovery documents
-	maxJWKSRedirects = 5
+	maxJWKSBodyBytes     = 1 << 20 // 1 MiB cap for JWKS / OIDC discovery documents
+	maxJWKSRedirects     = 5
+	maxDiscoverYAMLNodes = 10000
 )
 
-var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+var blockedSSRFPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),      // "this network" (routes to loopback on Linux)
+	netip.MustParsePrefix("100.64.0.0/10"),  // CGNAT / Alibaba IMDS 100.100.100.200
+	netip.MustParsePrefix("192.0.0.0/24"),   // IETF protocol assignments
+	netip.MustParsePrefix("198.18.0.0/15"),  // benchmarking
+	netip.MustParsePrefix("240.0.0.0/4"),    // reserved / broadcast
+	netip.MustParsePrefix("64:ff9b::/96"),   // NAT64 well-known prefix
+	netip.MustParsePrefix("64:ff9b:1::/48"), // NAT64 local-use prefix
+	netip.MustParsePrefix("2002::/16"),      // 6to4
+}
 
 // JWKSKeySummary captures one public signing key discovered from a live JWKS endpoint.
 type JWKSKeySummary struct {
@@ -151,17 +161,21 @@ func isDisallowedSSRFIP(ip net.IP, allowLoopback bool) bool {
 	if ip == nil {
 		return true
 	}
-	if ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
 		return true
 	}
-	if ip.IsLoopback() {
+	addr = addr.Unmap()
+	if addr.IsLoopback() {
 		return !allowLoopback
 	}
-	if ip.IsPrivate() {
+	if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
 		return true
 	}
-	if addr, ok := netip.AddrFromSlice(ip); ok && cgnatPrefix.Contains(addr.Unmap()) {
-		return true
+	for _, pfx := range blockedSSRFPrefixes {
+		if pfx.Contains(addr) {
+			return true
+		}
 	}
 	return false
 }
@@ -195,7 +209,12 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 		res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 		return res
 	}
-	allowLoopback := isExplicitLoopbackHost(parsedEndpoint.Hostname())
+	initialPort := parsedEndpoint.Port()
+	if initialPort == "" {
+		initialPort = "443"
+	}
+	initialHost := parsedEndpoint.Hostname()
+	allowLoopback := isExplicitLoopbackHost(initialHost)
 	baseDialer := &net.Dialer{Timeout: timeout}
 
 	tr := &http.Transport{
@@ -212,8 +231,10 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 			if isBlockedIMDSHostname(host) {
 				return nil, fmt.Errorf("refusing connection to blocked metadata host %q", host)
 			}
+			// Lock loopback access strictly to the initial explicit target's port so redirects or jwks_uri cannot pivot.
+			loopbackOK := allowLoopback && port == initialPort
 			if ip := net.ParseIP(host); ip != nil {
-				if isDisallowedSSRFIP(ip, allowLoopback) {
+				if isDisallowedSSRFIP(ip, loopbackOK) {
 					return nil, fmt.Errorf("refusing connection to disallowed IP %s", ip.String())
 				}
 				return baseDialer.DialContext(dialCtx, network, net.JoinHostPort(ip.String(), port))
@@ -223,14 +244,22 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 				return nil, lookupErr
 			}
 			for _, ipAddr := range ips {
-				if isDisallowedSSRFIP(ipAddr.IP, allowLoopback) {
+				if isDisallowedSSRFIP(ipAddr.IP, loopbackOK) {
 					return nil, fmt.Errorf("refusing connection to host %q resolving to disallowed IP %s", host, ipAddr.IP.String())
 				}
 			}
 			if len(ips) == 0 {
 				return nil, fmt.Errorf("no IP addresses resolved for %q", host)
 			}
-			return baseDialer.DialContext(dialCtx, network, net.JoinHostPort(ips[0].IP.String(), port))
+			var lastErr error
+			for _, ipAddr := range ips {
+				c, dialErr := baseDialer.DialContext(dialCtx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+				if dialErr == nil {
+					return c, nil
+				}
+				lastErr = dialErr
+			}
+			return nil, lastErr
 		},
 	}
 	defer tr.CloseIdleConnections()
@@ -406,12 +435,12 @@ func evaluateJWKEntry(k jwkEntry, pol policy.Policy) JWKSKeySummary {
 			s.RSABits = bits
 			s.Canonical = fmt.Sprintf("RSA-%d", bits)
 			d = pol.EvaluateRSA(bits)
-		} else if s.Alg != "" {
-			s.Canonical = s.Alg
-			d = pol.EvaluateSigningAlg(s.Alg)
 		} else {
 			s.Canonical = "RSA-unknown"
-			d = pol.EvaluateRSA(2048)
+			d = policy.Decision{
+				Posture: model.PostureQuantumVulnerable,
+				Reason:  "RSA JWK is missing a valid modulus `n`",
+			}
 		}
 	case "EC":
 		curve := normalizeJWKCurve(s.Curve)
@@ -571,8 +600,9 @@ func extractJWKSTargets(relPath string, data []byte) []DiscoveredTarget {
 		return nil
 	}
 	var out []DiscoveredTarget
+	visited := 0
 	for _, doc := range docs {
-		walkYAMLForJWKSTargets(relPath, doc, false, make(map[*yaml.Node]bool), 0, &out)
+		walkYAMLForJWKSTargets(relPath, doc, false, make(map[*yaml.Node]bool), &visited, 0, &out)
 	}
 	return out
 }
@@ -596,23 +626,24 @@ func decodeYAMLDocumentsForDiscover(data []byte) ([]*yaml.Node, error) {
 	return docs, nil
 }
 
-func walkYAMLForJWKSTargets(relPath string, node *yaml.Node, inJWTRules bool, active map[*yaml.Node]bool, depth int, out *[]DiscoveredTarget) {
-	if node == nil || depth > maxDiscoverYAMLDepth {
+func walkYAMLForJWKSTargets(relPath string, node *yaml.Node, inJWTRules bool, active map[*yaml.Node]bool, visited *int, depth int, out *[]DiscoveredTarget) {
+	if node == nil || depth > maxDiscoverYAMLDepth || *visited >= maxDiscoverYAMLNodes {
 		return
 	}
+	*visited++
 	if node.Kind == yaml.AliasNode && node.Alias != nil {
 		if active[node.Alias] {
 			return
 		}
 		active[node.Alias] = true
 		defer delete(active, node.Alias)
-		walkYAMLForJWKSTargets(relPath, node.Alias, inJWTRules, active, depth+1, out)
+		walkYAMLForJWKSTargets(relPath, node.Alias, inJWTRules, active, visited, depth+1, out)
 		return
 	}
 	switch node.Kind {
 	case yaml.DocumentNode, yaml.SequenceNode:
 		for _, ch := range node.Content {
-			walkYAMLForJWKSTargets(relPath, ch, inJWTRules, active, depth+1, out)
+			walkYAMLForJWKSTargets(relPath, ch, inJWTRules, active, visited, depth+1, out)
 		}
 	case yaml.MappingNode:
 		for i := 0; i+1 < len(node.Content); i += 2 {
@@ -620,7 +651,8 @@ func walkYAMLForJWKSTargets(relPath string, node *yaml.Node, inJWTRules bool, ac
 			if kNode != nil && kNode.Kind == yaml.AliasNode && kNode.Alias != nil {
 				kNode = kNode.Alias
 			}
-			vNode := node.Content[i+1]
+			rawValNode := node.Content[i+1]
+			vNode := rawValNode
 			if vNode != nil && vNode.Kind == yaml.AliasNode && vNode.Alias != nil {
 				vNode = vNode.Alias
 			}
@@ -644,7 +676,8 @@ func walkYAMLForJWKSTargets(relPath string, node *yaml.Node, inJWTRules bool, ac
 					}
 				}
 			} else {
-				walkYAMLForJWKSTargets(relPath, vNode, nextInJWTRules, active, depth+1, out)
+				// Pass rawValNode (preserving yaml.AliasNode) so the cycle guard in `active` fires cleanly.
+				walkYAMLForJWKSTargets(relPath, rawValNode, nextInJWTRules, active, visited, depth+1, out)
 			}
 		}
 	case yaml.ScalarNode, yaml.AliasNode:

@@ -121,7 +121,7 @@ func TestBuildLiveJWKSPlanBucket(t *testing.T) {
 		ActiveFindings: []model.Finding{
 			{
 				RuleID:   policy.RuleAsymWeak,
-				File:     "jwks://auth.acme.example:443/.well-known/jwks.json",
+				File:     "jwks://auth.acme.example:443/.well-known/jwks.json?a=1&b=2",
 				Line:     1,
 				Severity: model.SeverityError,
 				Message:  "Live JWKS endpoint publishes RSA-2048 key",
@@ -143,7 +143,7 @@ func TestBuildLiveJWKSPlanBucket(t *testing.T) {
 	if step.ID != "w3-live-jwks" || step.Scope != plan.ScopeLiveInfra || step.Branch != "" {
 		t.Fatalf("unexpected live JWKS step: %+v", step)
 	}
-	if len(step.VerifyCmds) == 0 || !strings.HasPrefix(step.VerifyCmds[0], "latis probe ") {
-		t.Fatalf("expected latis probe verify command, got %v", step.VerifyCmds)
+	if len(step.VerifyCmds) == 0 || !strings.Contains(step.VerifyCmds[0], "'jwks://auth.acme.example:443/.well-known/jwks.json?a=1&b=2'") {
+		t.Fatalf("expected shell-quoted JWKS URL in verify cmd, got %v", step.VerifyCmds)
 	}
 }

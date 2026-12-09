@@ -85,6 +85,8 @@ const (
 	cloudAsymEC
 	cloudAsymPQCSig
 	cloudAsymSymmetric
+	cloudAsymDigest
+	cloudAsymLegacy
 )
 
 // cloudAsymSpec normalizes provider-specific asymmetric algorithm identifiers into
@@ -108,6 +110,13 @@ func (s cloudAsymSpec) evaluate(pol policy.Policy) policy.Decision {
 		return pol.EvaluatePQCSig(s.Algo, s.NISTLevel)
 	case cloudAsymSymmetric:
 		return policy.Decision{Posture: model.PostureQuantumSafe}
+	case cloudAsymDigest:
+		return pol.EvaluateDigestAlg(s.Algo)
+	case cloudAsymLegacy:
+		return policy.Decision{
+			Posture: model.PostureQuantumVulnerable,
+			Reason:  fmt.Sprintf("classical/legacy signing algorithm %q is quantum-vulnerable", s.Algo),
+		}
 	default:
 		return policy.Decision{}
 	}

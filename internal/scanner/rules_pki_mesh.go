@@ -118,7 +118,7 @@ func scanCertManagerDoc(relPath string, root *yaml.Node, kindLower string, pol p
 }
 
 func inspectCertManagerIssuerKey(relPath, resName, kindLower string, spec *yaml.Node, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, assets *[]model.Asset, isTest, allowPositive bool) {
-	containers := []*yaml.Node{spec}
+	var containers []*yaml.Node
 	for _, subKey := range []string{"privateKey", "acme", "ca", "vault", "selfSigned", "venafi"} {
 		if sub := yamlMappingValue(spec, subKey); sub != nil && sub.Kind == yaml.MappingNode {
 			containers = append(containers, sub)
@@ -269,11 +269,13 @@ func scanTFVaultPKI(
 	hasBits := false
 	if attrs := hclBodyAttrs(blkBody, lang, src, "key_bits"); len(attrs) > 0 {
 		v, ok := hclEvalStaticNumber(attrs[0].expr, lang, src)
-		if !ok || v <= 0 || math.Trunc(v) != v {
+		if !ok || v < 0 || math.Trunc(v) != v {
 			return
 		}
-		keyBits = int(v)
-		hasBits = true
+		if v > 0 {
+			keyBits = int(v)
+			hasBits = true
+		}
 	}
 
 	spec, rawSpec, ok := parseVaultPKIKeySpec(keyType, keyBits, hasBits)
@@ -545,17 +547,19 @@ func inspectIstioOperatorPilotEnv(relPath, resName string, spec *yaml.Node, pol 
 	if sigNode := yamlMappingValue(env, "ECC_SIGNATURE_ALGORITHM"); sigNode != nil {
 		if val, ok := yamlPlainStringScalar(sigNode); ok && val != "" {
 			var asymSpec cloudAsymSpec
-			switch strings.ToUpper(strings.TrimSpace(val)) {
-			case "ECDSA", "P256", "P-256":
-				asymSpec = cloudAsymSpec{Kind: cloudAsymEC, Algo: "P-256", Curve: "P-256", Primitive: "signature"}
-			case "ECDSA_P384", "P384", "P-384":
-				asymSpec = cloudAsymSpec{Kind: cloudAsymEC, Algo: "P-384", Curve: "P-384", Primitive: "signature"}
-			case "ML-DSA-65", "ML_DSA_65":
-				asymSpec = cloudAsymSpec{Kind: cloudAsymPQCSig, Algo: "ML-DSA-65", NISTLevel: 3, Primitive: "signature"}
-			case "ML-DSA-87", "ML_DSA_87":
-				asymSpec = cloudAsymSpec{Kind: cloudAsymPQCSig, Algo: "ML-DSA-87", NISTLevel: 5, Primitive: "signature"}
-			default:
-				return
+			if pqcSpec, pqcOK := parsePQCSigCloudSpec(val); pqcOK {
+				asymSpec = pqcSpec
+			} else {
+				switch strings.ToUpper(strings.TrimSpace(val)) {
+				case "ECDSA", "P256", "P-256":
+					asymSpec = cloudAsymSpec{Kind: cloudAsymEC, Algo: "P-256", Curve: "P-256", Primitive: "signature"}
+				case "ECDSA_P384", "P384", "P-384":
+					asymSpec = cloudAsymSpec{Kind: cloudAsymEC, Algo: "P-384", Curve: "P-384", Primitive: "signature"}
+				case "ECDSA_P521", "P521", "P-521":
+					asymSpec = cloudAsymSpec{Kind: cloudAsymEC, Algo: "P-521", Curve: "P-521", Primitive: "signature"}
+				default:
+					return
+				}
 			}
 			emitCloudAsymSpec(relPath, cloudAsymCheck{
 				Provider:      "Istio CA",
@@ -597,19 +601,28 @@ func scanMeshConfigMapDoc(relPath string, root *yaml.Node, origLines []string, p
 	// SPIRE Server ConfigMap (`data["server.conf"]` embedded HCL)
 	if spireNode := yamlMappingValue(dataNode, "server.conf"); spireNode != nil {
 		if spireHCL, ok := yamlPlainStringScalar(spireNode); ok && spireHCL != "" {
-			scanSPIREServerHCL(relPath, []byte(spireHCL), origLines, pol, fp, assets, isTest, spireNode.Line)
+			scanSPIREServerHCL(relPath, []byte(spireHCL), origLines, pol, fp, assets, isTest, spireNode.Line, allowPositive)
 		}
 	}
 }
 
 // isSPIREServerContent reports whether data is a SPIRE Server HCL configuration
 // (either cleanly parsed with a top-level `server { trust_domain = ... }` block, or
-// a syntactically broken HCL file with uncommented `server {` and `trust_domain =` lines).
+// a syntactically broken HCL file with uncommented `server {` and `trust_domain =` tokens).
 // Comments or Nginx directives mentioning "trust_domain" do not match.
 func isSPIREServerContent(data []byte) bool {
-	s := string(stripUTF8BOM(data))
+	stripped := stripUTF8BOM(data)
+	s := string(stripped)
 	if !strings.Contains(s, "trust_domain") {
 		return false
+	}
+	if tree, lang := parseHCLTree(stripped); tree != nil {
+		for _, blk := range hclTopLevelBlocks(tree.RootNode(), lang) {
+			blkType, _, blkBody := hclBlockHeader(blk, lang, stripped)
+			if blkType == "server" && len(hclBodyAttrs(blkBody, lang, stripped, "trust_domain")) > 0 {
+				return true
+			}
+		}
 	}
 	hasServerBlock := false
 	hasTrustDomainAssign := false
@@ -624,10 +637,13 @@ func isSPIREServerContent(data []byte) bool {
 				hasServerBlock = true
 			}
 		}
-		if strings.HasPrefix(trimmed, "trust_domain") {
-			rest := strings.TrimSpace(trimmed[len("trust_domain"):])
-			if strings.HasPrefix(rest, "=") && !strings.HasSuffix(trimmed, ";") {
-				hasTrustDomainAssign = true
+		if idx := strings.Index(trimmed, "trust_domain"); idx != -1 {
+			before := trimmed[:idx]
+			if !strings.Contains(before, "#") && !strings.Contains(before, "//") {
+				after := strings.TrimSpace(trimmed[idx+len("trust_domain"):])
+				if strings.HasPrefix(after, "=") && !strings.HasSuffix(trimmed, ";") {
+					hasTrustDomainAssign = true
+				}
 			}
 		}
 	}
@@ -636,7 +652,7 @@ func isSPIREServerContent(data []byte) bool {
 
 // scanSPIREServerHCL parses standalone SPIRE server.conf / server.hcl files (or embedded ConfigMap snippets).
 // It requires a `server { trust_domain = ... }` block to prevent false positives on unrelated HCL/conf files.
-func scanSPIREServerHCL(relPath string, data []byte, origLines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool, baseLineOffset int) {
+func scanSPIREServerHCL(relPath string, data []byte, origLines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool, baseLineOffset int, outerAllowPositive bool) {
 	if !isSPIREServerContent(data) {
 		return
 	}
@@ -645,7 +661,7 @@ func scanSPIREServerHCL(relPath string, data []byte, origLines []string, pol pol
 		return
 	}
 	root := tree.RootNode()
-	allowPositive := !root.HasError() && !hclTreeHasDuplicateAttrs(root, lang, data)
+	allowPositive := outerAllowPositive && !root.HasError() && !hclTreeHasDuplicateAttrs(root, lang, data)
 	exempts := newFileExemptionCache(origLines)
 
 	for _, blk := range hclTopLevelBlocks(root, lang) {
@@ -676,7 +692,7 @@ func scanSPIREServerHCL(relPath string, data []byte, origLines []string, pol pol
 			}
 		}
 		if baseLineOffset > 0 {
-			lineNo = baseLineOffset
+			lineNo = baseLineOffset + lineNo
 		}
 
 		spec, rawSpec, ok := parseSPIRECAKeyType(caKeyType)

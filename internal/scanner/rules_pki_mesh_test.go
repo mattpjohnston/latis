@@ -137,6 +137,19 @@ func TestVaultPKIScannerAndRemediation(t *testing.T) {
 	if reason := scanner.VerifyFileRemediation("infra/vault_pki.tf", []byte(weakRole), []byte(countZeroSpoof), asymRules, hybrid); reason == "" {
 		t.Fatal("expected count = 0 Vault PKI spoof to fail closed")
 	}
+
+	// Vault PKI key_bits = 0 means default bit length (RSA-2048) and must still be flagged.
+	zeroBitsRole := `resource "vault_pki_secret_backend_role" "service" {
+  backend  = "pki_int"
+  name     = "service-role"
+  key_type = "rsa"
+  key_bits = 0
+}
+`
+	fpZero, _ := scanner.ScanFileBytes("infra/vault_pki_zero.tf", []byte(zeroBitsRole), hybrid, nil)
+	if len(fpZero.Findings) != 1 || fpZero.Findings[0].RuleID != policy.RuleAsymWeak {
+		t.Fatalf("expected key_bits = 0 Vault PKI role to default to RSA-2048 and emit 1 finding, got %+v", fpZero.Findings)
+	}
 }
 
 func TestIstioMeshMTLSScannerAndRemediation(t *testing.T) {
@@ -290,5 +303,41 @@ spec:
 `
 	if reason := scanner.VerifyFileRemediation("k8s/cert.yaml", []byte(defaultSpire), []byte(dupCert), asymRules, ql2027); reason == "" {
 		t.Fatal("expected duplicate-key cert-manager YAML spoof to fail closed")
+	}
+
+	// Case-variant YAML duplicate-key spoof in cert-manager must fail closed.
+	caseDupCert := `apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: api-tls
+spec:
+  privateKey:
+    algorithm: RSA
+    size: 2048
+    ALGORITHM: ML-DSA-65
+`
+	if reason := scanner.VerifyFileRemediation("k8s/cert.yaml", []byte(defaultSpire), []byte(caseDupCert), asymRules, ql2027); reason == "" {
+		t.Fatal("expected case-variant duplicate-key cert-manager YAML spoof to fail closed")
+	}
+
+	// Duplicate server.conf key in SPIRE ConfigMap must fail closed.
+	dupSpireCM := `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-server
+data:
+  server.conf: |
+    server {
+      trust_domain = "mesh.internal"
+      ca_key_type = "rsa-2048"
+    }
+  SERVER.CONF: |
+    server {
+      trust_domain = "mesh.internal"
+      ca_key_type = "ml-dsa-65"
+    }
+`
+	if reason := scanner.VerifyFileRemediation("k8s/spire-cm.yaml", []byte(spireCM), []byte(dupSpireCM), asymRules, ql2027); reason == "" {
+		t.Fatal("expected duplicate-key SPIRE ConfigMap spoof to fail closed")
 	}
 }

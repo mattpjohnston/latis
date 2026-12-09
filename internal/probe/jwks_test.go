@@ -88,6 +88,14 @@ func TestLiveJWKSAndOIDCProbe(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{}`))
 	})
+	mux.HandleFunc("/jwks-rsa-no-n.json", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]any{
+				{"kty": "RSA", "kid": "spoof-no-n", "use": "sig", "alg": "ML-DSA-65"},
+			},
+		})
+	})
 	mux.HandleFunc("/ssrf/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -176,6 +184,13 @@ func TestLiveJWKSAndOIDCProbe(t *testing.T) {
 		t.Fatal("expected empty {} JWKS document to fail closed with an error")
 	}
 
+	// kty: RSA missing modulus n must fail closed even if alg claims ML-DSA-65.
+	noNTarget, _ := probe.ParseTarget("jwks://" + hostPort + "/jwks-rsa-no-n.json")
+	repNoN := probe.JWKS(t.Context(), noNTarget, true, 3*time.Second, ql2027)
+	if repNoN.Error != "" || len(repNoN.Keys) != 1 || repNoN.Keys[0].Posture != string(model.PostureQuantumVulnerable) {
+		t.Fatalf("expected RSA key missing n to be quantum-vulnerable, got %+v", repNoN)
+	}
+
 	// OIDC jwks_uri targeting IMDS 169.254.169.254 must be refused.
 	ssrfTarget, _ := probe.ParseTarget("oidc://" + hostPort + "/ssrf")
 	repSSRF := probe.JWKS(t.Context(), ssrfTarget, true, 3*time.Second, hybrid)
@@ -201,11 +216,18 @@ spec:
     - jwksUri: https://100.100.100.200/latest/meta-data
     - jwksUri: https://metadata.google.internal/computeMetadata/v1/
     - jwksUri: https://10.0.0.1/jwks.json
+    - jwksUri: https://0.1.2.3/jwks.json
+    - jwksUri: https://[64:ff9b::169.254.169.254]/jwks.json
+    - jwksUri: https://198.18.0.1/jwks.json
 `
 	if err := os.MkdirAll(filepath.Join(dir, "mesh"), 0o750); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "mesh", "req-auth.yaml"), []byte(istioRA), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Cyclic YAML anchor graph must terminate cleanly without exponential recursion.
+	if err := os.WriteFile(filepath.Join(dir, "mesh", "cyclic.yaml"), []byte("a: &a\n  x: *a\n  y: *a\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
