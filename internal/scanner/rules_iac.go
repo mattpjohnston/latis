@@ -28,6 +28,8 @@ func scanIaCAndK8s(relPath string, data []byte, origLines []string, pol policy.P
 	switch ext {
 	case ".tf":
 		scanTerraformAWS(relPath, stripped, origLines, pol, fp, assets, isTest)
+	case ".hcl", ".conf":
+		scanSPIREServerHCL(relPath, stripped, origLines, pol, fp, assets, isTest, 0)
 	case ".json":
 		content := string(stripped)
 		if isCloudFormationJSONContent(content) {
@@ -41,6 +43,7 @@ func scanIaCAndK8s(relPath string, data []byte, origLines []string, pol policy.P
 		if parseErr == nil && ext != ".tpl" {
 			scanCloudFormationYAMLDocs(relPath, docs, origLines, pol, fp, assets, isTest)
 			scanK8sAndHelmYAMLDocs(relPath, docs, origLines, fp, assets, isTest)
+			scanPKIAndMeshYAMLDocs(relPath, docs, origLines, pol, fp, assets, isTest)
 			scanEnvoyYAMLDocs(relPath, docs, origLines, fp, assets, isTest)
 			scanTraefikYAMLDocs(relPath, docs, origLines, fp, assets, isTest)
 		} else {
@@ -84,7 +87,7 @@ func isValidStructuredIaC(relPath string, data []byte) bool {
 	ext := strings.ToLower(filepath.Ext(relPath))
 	stripped := stripUTF8BOM(data)
 	switch ext {
-	case ".tf":
+	case ".tf", ".hcl":
 		tree, lang := parseHCLTree(stripped)
 		return tree != nil && !tree.RootNode().HasError() && !hclTreeHasDuplicateAttrs(tree.RootNode(), lang, stripped)
 	case ".json":

@@ -485,6 +485,11 @@ func scanTerraformCloudResource(
 		scanTFGCPKMSCryptoKey(relPath, resName, blkBody, lang, src, exempts, pol, fp, assets, isTest, allowPositive)
 	case "google_privateca_certificate_authority":
 		scanTFGCPPrivateCA(relPath, resName, blkBody, lang, src, exempts, pol, fp, assets, isTest, allowPositive)
+	case "vault_pki_secret_backend_role",
+		"vault_pki_secret_backend_root_cert",
+		"vault_pki_secret_backend_intermediate_cert_request",
+		"vault_pki_secret_backend_cert":
+		scanTFVaultPKI(relPath, resType, resName, startLine, blkBody, lang, src, exempts, pol, fp, assets, isTest, allowPositive)
 	}
 }
 

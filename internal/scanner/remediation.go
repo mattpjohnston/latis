@@ -455,6 +455,34 @@ var cloudAsymRemediationKinds = []cloudAsymKindSpec{
 		},
 		bomRefMarker: ":gcp-privateca-",
 	},
+	{
+		name: "cert-manager",
+		matchesFinding: func(lower string) bool {
+			return strings.Contains(lower, "cert-manager")
+		},
+		bomRefMarker: ":cert-manager-",
+	},
+	{
+		name: "Vault PKI",
+		matchesFinding: func(lower string) bool {
+			return strings.Contains(lower, "vault pki")
+		},
+		bomRefMarker: ":vault-pki-",
+	},
+	{
+		name: "SPIRE Server CA",
+		matchesFinding: func(lower string) bool {
+			return strings.Contains(lower, "spire server")
+		},
+		bomRefMarker: ":spire-ca-",
+	},
+	{
+		name: "Istio CA",
+		matchesFinding: func(lower string) bool {
+			return strings.Contains(lower, "istio ca")
+		},
+		bomRefMarker: ":istio-ca-",
+	},
 }
 
 func verifyAsymRemediation(rel string, basePosture model.FilePosture, headAssets []model.Asset, pol policy.Policy) string {
