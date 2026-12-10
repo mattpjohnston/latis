@@ -281,5 +281,19 @@ func TestAuditStateSecurityConfinementAndMetadataPreservation(t *testing.T) {
 		if sum.CleanFiles != 2 || sum.SkippableFiles != 1 {
 			t.Fatalf("expected CleanFiles=2 SkippableFiles=1 for matching policy, got %+v", sum)
 		}
+
+		// Nil ledger UpsertFinding returns error rather than panicking, and empty fingerprints are skipped in RecordFindings.
+		var nilLedger *policy.AuditStateLedger
+		if err := nilLedger.UpsertFinding(policy.AuditFindingRecord{
+			Fingerprint:    "latis-fp",
+			Status:         model.AuditConfirmed,
+			EvidenceSource: model.EvidenceHuman,
+		}); err == nil {
+			t.Fatal("expected nil ledger UpsertFinding to return error")
+		}
+		ledger.RecordFindings([]model.Finding{{Fingerprint: "   ", File: "a.go"}}, "quantum-leap-2027", "", time.Now().UTC())
+		if len(ledger.Findings) != 0 {
+			t.Fatalf("expected blank fingerprint to be skipped by RecordFindings, got %+v", ledger.Findings)
+		}
 	})
 }

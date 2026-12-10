@@ -224,8 +224,9 @@ func (r *BYOKRunner) runOpenAI(ctx context.Context, root *os.Root, modelName, pr
 		if len(resp.Choices) == 0 {
 			return AgentResponse{}, errors.New("openai API returned no choices")
 		}
-		if resp.Choices[0].FinishReason == "length" {
-			return AgentResponse{}, errors.New("openai API response truncated (finish_reason=length)")
+		switch resp.Choices[0].FinishReason {
+		case "length", "content_filter":
+			return AgentResponse{}, fmt.Errorf("openai API response incomplete (finish_reason=%s)", resp.Choices[0].FinishReason)
 		}
 		msg := resp.Choices[0].Message
 		messages = append(messages, msg)
@@ -310,8 +311,9 @@ func (r *BYOKRunner) runAnthropic(ctx context.Context, root *os.Root, modelName,
 		if resp.Error != nil && resp.Error.Message != "" {
 			return AgentResponse{}, fmt.Errorf("anthropic API error: %s", resp.Error.Message)
 		}
-		if resp.StopReason == "max_tokens" {
-			return AgentResponse{}, errors.New("anthropic API response truncated (stop_reason=max_tokens)")
+		switch resp.StopReason {
+		case "max_tokens", "refusal", "model_context_window_exceeded":
+			return AgentResponse{}, fmt.Errorf("anthropic API response incomplete (stop_reason=%s)", resp.StopReason)
 		}
 
 		messages = append(messages, anthropicMessage{

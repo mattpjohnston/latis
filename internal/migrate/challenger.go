@@ -142,9 +142,17 @@ func ParseChallengerVerdict(rawOutput string) ChallengerResult {
 		return finalizeChallengerPayload(payload, rawTrunc)
 	}
 
-	// Parse CommonMark-style backtick fences and collect candidate verdict objects from
-	// BOTH closed ```json fences AND bare top-level JSON strictly outside all code fences.
-	blocks, outsideFences := splitMarkdownFences(rawOutput)
+	// Parse CommonMark-style fenced code blocks (backticks and tildes, 0-3 space indent)
+	// and collect candidate verdict objects from BOTH closed ```json/~~~json fences AND
+	// bare top-level JSON strictly outside all code fences and inline code spans.
+	blocks, outsideFences, unclosed := splitMarkdownFences(rawOutput)
+	if unclosed {
+		return ChallengerResult{
+			Verdict:   VerdictInconclusive,
+			RawOutput: rawTrunc,
+			Error:     "challenger output contained an unclosed code fence",
+		}
+	}
 	var collected []ChallengerResult
 	for _, blk := range blocks {
 		if blk.lang == "json" {
@@ -154,22 +162,35 @@ func ParseChallengerVerdict(rawOutput string) ChallengerResult {
 		}
 	}
 
-	// Scan bare top-level JSON objects outside all fenced blocks, advancing past each
-	// decoded JSON object so nested objects are never re-scanned as separate verdicts.
-	for i := 0; i < len(outsideFences); i++ {
-		if outsideFences[i] != '{' {
-			continue
-		}
-		tail := outsideFences[i:]
-		rawObj, consumed, ok := decodeLeadingJSONObject(tail)
-		if !ok {
-			continue
-		}
-		if consumed > 0 {
-			i += consumed - 1
-		}
-		if payload, ok := decodeExactChallengerPayload(string(rawObj)); ok {
-			collected = append(collected, finalizeChallengerPayload(payload, rawTrunc))
+	// Scan bare top-level JSON objects outside all fenced blocks and inline backtick code spans,
+	// advancing past each decoded JSON object and bounding malformed decode attempts.
+	const maxBareJSONDecodeErrors = 64
+	cleanedOutside := stripInlineCodeSpans(outsideFences)
+	if lastClose := strings.LastIndexByte(cleanedOutside, '}'); lastClose >= 0 {
+		decodeErrors := 0
+		for i := 0; i < lastClose; i++ {
+			if cleanedOutside[i] != '{' {
+				continue
+			}
+			tail := cleanedOutside[i : lastClose+1]
+			rawObj, consumed, ok := decodeLeadingJSONObject(tail)
+			if !ok {
+				decodeErrors++
+				if decodeErrors >= maxBareJSONDecodeErrors {
+					return ChallengerResult{
+						Verdict:   VerdictInconclusive,
+						RawOutput: rawTrunc,
+						Error:     "challenger output contained too many malformed JSON fragments",
+					}
+				}
+				continue
+			}
+			if consumed > 0 {
+				i += consumed - 1
+			}
+			if payload, ok := decodeExactChallengerPayload(string(rawObj)); ok {
+				collected = append(collected, finalizeChallengerPayload(payload, rawTrunc))
+			}
 		}
 	}
 
@@ -257,54 +278,68 @@ func decodeLeadingJSONObject(candidate string) (json.RawMessage, int, bool) {
 	return raw, int(dec.InputOffset()), true
 }
 
-func countLeadingBackticks(s string) int {
-	n := 0
-	for n < len(s) && s[n] == '`' {
-		n++
+func parseFencePrefix(line string) (byte, int, string, bool) {
+	spaces := 0
+	for spaces < len(line) && line[spaces] == ' ' {
+		spaces++
 	}
-	return n
+	if spaces > 3 || spaces >= len(line) {
+		return 0, 0, "", false
+	}
+	marker := line[spaces]
+	if marker != '`' && marker != '~' {
+		return 0, 0, "", false
+	}
+	runLen := 0
+	for spaces+runLen < len(line) && line[spaces+runLen] == marker {
+		runLen++
+	}
+	if runLen < 3 {
+		return 0, 0, "", false
+	}
+	return marker, runLen, line[spaces+runLen:], true
 }
 
-// splitMarkdownFences parses CommonMark-style backtick code fences (>= 3 backticks,
-// closed only by a line containing >= openLen backticks and no info string).
-// It returns closed fenced blocks and the remaining text strictly outside all fences.
-func splitMarkdownFences(raw string) ([]fencedBlock, string) {
+// splitMarkdownFences parses CommonMark §4.5 fenced code blocks (backtick or tilde,
+// >= 3 markers, 0-3 leading spaces, closed only by the same marker with >= openLen
+// markers and trailing spaces/tabs only). It returns closed blocks, text strictly
+// outside all fences, and whether a fence remained unclosed at EOF.
+func splitMarkdownFences(raw string) ([]fencedBlock, string, bool) {
 	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
 	var blocks []fencedBlock
 	var outsideLines []string
 	inFence := false
+	var openChar byte
 	openLen := 0
 	curLang := ""
 	var curLines []string
 
 	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		ticks := countLeadingBackticks(trimmed)
+		marker, runLen, rest, ok := parseFencePrefix(line)
 		if !inFence {
-			if ticks >= 3 {
-				rest := trimmed[ticks:]
-				if !strings.ContainsRune(rest, '`') {
-					inFence = true
-					openLen = ticks
-					fields := strings.Fields(rest)
-					if len(fields) > 0 {
-						curLang = strings.ToLower(fields[0])
-					} else {
-						curLang = ""
-					}
-					curLines = curLines[:0]
-					continue
+			if ok && (marker == '~' || !strings.ContainsRune(rest, '`')) {
+				inFence = true
+				openChar = marker
+				openLen = runLen
+				fields := strings.Fields(rest)
+				if len(fields) > 0 {
+					curLang = strings.ToLower(fields[0])
+				} else {
+					curLang = ""
 				}
+				curLines = curLines[:0]
+				continue
 			}
 			outsideLines = append(outsideLines, line)
 			continue
 		}
-		if ticks >= openLen && strings.TrimSpace(trimmed[ticks:]) == "" {
+		if ok && marker == openChar && runLen >= openLen && strings.Trim(rest, " \t") == "" {
 			blocks = append(blocks, fencedBlock{
 				lang:    curLang,
 				content: strings.Join(curLines, "\n"),
 			})
 			inFence = false
+			openChar = 0
 			openLen = 0
 			curLang = ""
 			curLines = curLines[:0]
@@ -312,7 +347,52 @@ func splitMarkdownFences(raw string) ([]fencedBlock, string) {
 		}
 		curLines = append(curLines, line)
 	}
-	return blocks, strings.Join(outsideLines, "\n")
+	return blocks, strings.Join(outsideLines, "\n"), inFence
+}
+
+// stripInlineCodeSpans removes CommonMark §6.1 backtick inline code spans so
+// quoted JSON payloads in prose cannot be extracted by bare JSON scanning.
+func stripInlineCodeSpans(s string) string {
+	if !strings.ContainsRune(s, '`') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] != '`' {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		openLen := 0
+		for i+openLen < len(s) && s[i+openLen] == '`' {
+			openLen++
+		}
+		closeIdx := -1
+		for j := i + openLen; j < len(s); {
+			if s[j] != '`' {
+				j++
+				continue
+			}
+			runLen := 0
+			for j+runLen < len(s) && s[j+runLen] == '`' {
+				runLen++
+			}
+			if runLen == openLen {
+				closeIdx = j + runLen
+				break
+			}
+			j += runLen
+		}
+		if closeIdx >= 0 {
+			b.WriteByte(' ')
+			i = closeIdx
+			continue
+		}
+		b.WriteString(s[i : i+openLen])
+		i += openLen
+	}
+	return b.String()
 }
 
 func finalizeChallengerPayload(payload challengerPayload, rawTrunc string) ChallengerResult {

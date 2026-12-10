@@ -117,6 +117,14 @@ func LoadAuditState(repoRoot string) (*AuditStateLedger, error) {
 	}
 	defer func() { _ = f.Close() }()
 
+	openedInfo, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat opened audit state ledger: %w", err)
+	}
+	if !openedInfo.Mode().IsRegular() {
+		return nil, errors.New(".latis/audit-state.json must be a regular file (symlinks and special files are not allowed)")
+	}
+
 	data, err := io.ReadAll(io.LimitReader(f, maxAuditStateBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read audit state ledger: %w", err)
@@ -295,6 +303,9 @@ func (l *AuditStateLedger) RecordFile(rec AuditedFileRecord) error {
 // UpsertFinding validates and records a finding verification state by fingerprint.
 // Existing RuleID, File, and CommitSHA metadata are preserved when omitted on update.
 func (l *AuditStateLedger) UpsertFinding(rec AuditFindingRecord) error {
+	if l == nil {
+		return errors.New("cannot upsert finding on nil audit state ledger")
+	}
 	rec.Fingerprint = model.Fingerprint(strings.TrimSpace(string(rec.Fingerprint)))
 	if err := validateAuditFindingRecord(rec); err != nil {
 		return err
@@ -374,6 +385,11 @@ func (l *AuditStateLedger) RecordFindings(findings []model.Finding, policyName, 
 	}
 
 	for _, f := range findings {
+		fp := model.Fingerprint(strings.TrimSpace(string(f.Fingerprint)))
+		if fp == "" {
+			continue
+		}
+		f.Fingerprint = fp
 		status := f.AuditStatus
 		source := f.EvidenceSource
 		if status == "" || source == "" {

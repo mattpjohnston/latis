@@ -719,9 +719,11 @@ func runAudit(args []string) (int, error) {
 		fs := flag.NewFlagSet("audit status", flag.ContinueOnError)
 		repoFlag := fs.String("repo", "", "repository root (default \".\")")
 		jsonOut := fs.Bool("json", true, "print JSON summary to stdout")
+		hasLeadingPos := false
 		leadingPos := ""
 		parseArgs := args[1:]
 		if len(parseArgs) > 0 && !strings.HasPrefix(parseArgs[0], "-") {
+			hasLeadingPos = true
 			leadingPos = parseArgs[0]
 			parseArgs = parseArgs[1:]
 		}
@@ -729,7 +731,7 @@ func runAudit(args []string) (int, error) {
 			return 2, err
 		}
 		var posArgs []string
-		if leadingPos != "" {
+		if hasLeadingPos {
 			posArgs = append(posArgs, leadingPos)
 		}
 		posArgs = append(posArgs, fs.Args()...)
