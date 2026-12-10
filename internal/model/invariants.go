@@ -92,6 +92,9 @@ func (f Finding) ValidateInvariants() error {
 	if f.Feedback != "" && !f.Feedback.IsValid() {
 		return fmt.Errorf("finding invariant violated (%s): invalid feedback %q", f.RuleID, f.Feedback)
 	}
+	if (f.AuditStatus == "") != (f.EvidenceSource == "") {
+		return fmt.Errorf("finding invariant violated (%s): audit_status (%q) and evidence_source (%q) must be set together", f.RuleID, f.AuditStatus, f.EvidenceSource)
+	}
 	if f.AuditStatus != "" && !f.AuditStatus.IsValid() {
 		return fmt.Errorf("finding invariant violated (%s): invalid audit_status %q", f.RuleID, f.AuditStatus)
 	}

@@ -176,7 +176,7 @@ run_arm() {
 
   local attempts=0
   if [[ -f "$report_json" ]]; then
-    attempts="$(grep -o '"attempt":[[:space:]]*[0-9]\+' "$report_json" | wc -l | tr -d ' ')"
+    attempts="$( (grep -Eo '"attempt":[[:space:]]*[0-9]+' "$report_json" || true) | wc -l | tr -d '[:space:]' )"
   fi
 
   cat <<EOF
@@ -190,13 +190,25 @@ run_arm() {
 EOF
 }
 
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\t'/\\t}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\n'/\\n}"
+  printf '%s' "$s"
+}
+
 CONTROL_JSON="$(run_arm "control" "$CONTROL_PROMPT")"
 TREATMENT_JSON="$(run_arm "treatment" "$ROOT/skills/pqc-remediate/SKILL.md")"
+AGENT_JSON="$(json_escape "$AGENT")"
+MODEL_JSON="$(json_escape "$MODEL")"
 
 cat <<EOF
 {
-  "agent": "${AGENT}",
-  "model": "${MODEL}",
+  "agent": "${AGENT_JSON}",
+  "model": "${MODEL_JSON}",
   "skill": "skills/pqc-remediate/SKILL.md",
   "control": ${CONTROL_JSON},
   "treatment": ${TREATMENT_JSON}

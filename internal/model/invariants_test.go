@@ -207,6 +207,14 @@ func TestFindingValidateInvariants(t *testing.T) {
 			mutate: func(f *model.Finding) { f.AuditStatus = model.AuditStatus("pending") },
 		},
 		{
+			name:   "half_populated_audit_status_without_evidence",
+			mutate: func(f *model.Finding) { f.AuditStatus = model.AuditConfirmed; f.EvidenceSource = "" },
+		},
+		{
+			name:   "half_populated_evidence_without_audit_status",
+			mutate: func(f *model.Finding) { f.AuditStatus = ""; f.EvidenceSource = model.EvidenceWire },
+		},
+		{
 			name:   "invalid evidence_source",
 			mutate: func(f *model.Finding) { f.EvidenceSource = model.EvidenceSource("guess") },
 		},

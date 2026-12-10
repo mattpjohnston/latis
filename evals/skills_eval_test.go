@@ -153,6 +153,30 @@ type extractedCmd struct {
 	line   string
 }
 
+func stripTrailingShellClause(line string) string {
+	inQuote := byte(0)
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if inQuote != 0 {
+			if c == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			inQuote = c
+		case '|', ';':
+			return strings.TrimSpace(line[:i])
+		case '#':
+			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' {
+				return strings.TrimSpace(line[:i])
+			}
+		}
+	}
+	return strings.TrimSpace(line)
+}
+
 func extractLatisCommands(markdown string) []extractedCmd {
 	norm := strings.ReplaceAll(markdown, "\r\n", "\n")
 	lines := strings.Split(norm, "\n")
@@ -160,10 +184,23 @@ func extractLatisCommands(markdown string) []extractedCmd {
 	var out []extractedCmd
 	inBashFence := false
 	inAnyFence := false
+	var pendingBash strings.Builder
+
+	flushBash := func() {
+		if pendingBash.Len() == 0 {
+			return
+		}
+		cmd := stripTrailingShellClause(pendingBash.String())
+		pendingBash.Reset()
+		if strings.HasPrefix(cmd, "latis ") {
+			out = append(out, extractedCmd{source: "fenced-bash", line: cmd})
+		}
+	}
 
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "```") {
+			flushBash()
 			if !inAnyFence {
 				inAnyFence = true
 				lang := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(trimmed, "```")))
@@ -176,22 +213,30 @@ func extractLatisCommands(markdown string) []extractedCmd {
 		}
 		if inBashFence {
 			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				flushBash()
 				continue
 			}
-			if strings.HasPrefix(trimmed, "latis ") {
-				out = append(out, extractedCmd{source: "fenced-bash", line: trimmed})
+			continued := strings.HasSuffix(trimmed, "\\")
+			part := strings.TrimSpace(strings.TrimSuffix(trimmed, "\\"))
+			if pendingBash.Len() > 0 {
+				pendingBash.WriteByte(' ')
+			}
+			pendingBash.WriteString(part)
+			if !continued {
+				flushBash()
 			}
 			continue
 		}
 		if !inAnyFence {
 			for _, m := range reInlineCode.FindAllStringSubmatch(line, -1) {
-				code := strings.TrimSpace(m[1])
+				code := stripTrailingShellClause(m[1])
 				if strings.HasPrefix(code, "latis ") {
 					out = append(out, extractedCmd{source: "inline-code", line: code})
 				}
 			}
 		}
 	}
+	flushBash()
 	return out
 }
 

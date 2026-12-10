@@ -16,7 +16,7 @@ SURVIVED=0
 ERRORS=0
 RESULTS=()
 
-start_ns="$(date +%s%N 2>/dev/null || date +%s)"
+SECONDS=0
 
 mutate_first() {
   local file="$1"
@@ -87,7 +87,9 @@ run_mutant() {
 
   # Verify the mutant still compiles so kills come from test assertions, not compile errors.
   local compile_log="$TMP_DIR/compile-${id}.log"
-  if ! go test -c -o /dev/null "$pkg" >"$compile_log" 2>&1; then
+  local test_bin="$TMP_DIR/compile-${id}.test"
+  if ! go test -c -o "$test_bin" "$pkg" >"$compile_log" 2>&1; then
+    rm -f "$test_bin"
     mv "$backup" "$file"
     ERRORS=$((ERRORS + 1))
     local first_err
@@ -95,9 +97,10 @@ run_mutant() {
     RESULTS+=("$(printf "%-10s %-36s %-32s %s" "[ERROR]" "$id" "$file" "compile failed: ${first_err}")")
     return 0
   fi
+  rm -f "$test_bin"
 
   local test_log="$TMP_DIR/test-${id}.log"
-  if go test -count=1 "$pkg" "${extra_args[@]}" >"$test_log" 2>&1; then
+  if go test -count=1 "$pkg" ${extra_args[@]+"${extra_args[@]}"} >"$test_log" 2>&1; then
     SURVIVED=$((SURVIVED + 1))
     RESULTS+=("$(printf "%-10s %-36s %-32s %s" "[SURVIVED]" "$id" "$file" "tests passed on mutant")")
   else
@@ -191,14 +194,7 @@ run_mutant \
   "if false && len(regressions) > 0 {" \
   "./internal/diffgate"
 
-end_ns="$(date +%s%N 2>/dev/null || date +%s)"
-elapsed_str=""
-if [[ "$start_ns" =~ ^[0-9]+$ && "$end_ns" =~ ^[0-9]+$ && ${#start_ns} -gt 12 ]]; then
-  elapsed_ms=$(( (end_ns - start_ns) / 1000000 ))
-  elapsed_str="$(awk "BEGIN { printf \"%.2fs\", $elapsed_ms / 1000.0 }")"
-else
-  elapsed_str="$((end_ns - start_ns))s"
-fi
+elapsed_str="${SECONDS}s"
 
 echo ""
 printf "%-10s %-36s %-32s %s\n" "STATUS" "MUTANT" "FILE" "DETAIL"

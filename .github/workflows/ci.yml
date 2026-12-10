@@ -39,9 +39,10 @@ jobs:
       - name: Build reproducible static binary, run loopback self-test, and self-scan
         run: |
           GRAMMAR_TAGS="grammar_subset,grammar_subset_python,grammar_subset_java,grammar_subset_kotlin,grammar_subset_rust,grammar_subset_javascript,grammar_subset_typescript,grammar_subset_tsx,grammar_subset_hcl"
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -tags="$GRAMMAR_TAGS" -o ./latis-1 ./cmd/latis
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -tags="$GRAMMAR_TAGS" -o ./latis-2 ./cmd/latis
+          CACHE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$CACHE_DIR" ./latis-1 ./latis-2' EXIT
+          GOCACHE="$CACHE_DIR/c1" CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -tags="$GRAMMAR_TAGS" -o ./latis-1 ./cmd/latis
+          GOCACHE="$CACHE_DIR/c2" CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -tags="$GRAMMAR_TAGS" -o ./latis-2 ./cmd/latis
           test "$(sha256sum ./latis-1 | awk '{print $1}')" = "$(sha256sum ./latis-2 | awk '{print $1}')"
           ./latis-1 verify --loopback
           ./latis-1 scan . --json=false --fail-on-error
-          rm -f ./latis-1 ./latis-2

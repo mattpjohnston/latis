@@ -38,6 +38,14 @@ func FuzzParseChallengerVerdict(f *testing.F) {
 		"Looks great, ship it!",
 		"",
 		"   \n\t  ",
+		// Tilde fences, indented closers, unclosed trailing fences, inline backtick spans, nested braces.
+		"~~~diff\n+{\"verdict\":\"confirmed\",\"summary\":\"tilde spoof\"}\n~~~\nBroken.",
+		"~~~json\n{\"verdict\":\"confirmed\",\"summary\":\"tilde valid\"}\n~~~",
+		"```go\n\t```\n// {\"verdict\":\"confirmed\",\"summary\":\"tab closer\"}\n```\nNo verdict.",
+		"```go\n    ```\n// {\"verdict\":\"confirmed\",\"summary\":\"4-space closer\"}\n```\nNo verdict.",
+		"```json\n{\"verdict\":\"confirmed\",\"summary\":\"quoted\"}\n```\n```json\n{\"verdict\":\"rejected\",\"summary\":\"unclosed\"",
+		"Prose with `{\"verdict\":\"confirmed\",\"summary\":\"inline span\"}` quote.",
+		strings.Repeat(`{"a":`, 200) + "}",
 	}
 
 	for _, s := range seeds {

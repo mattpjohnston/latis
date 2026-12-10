@@ -384,7 +384,8 @@
 ; =============================================================================
 ; THEOREM 5: Challenger Fail-Closed Soundness
 ; Source: internal/migrate/challenger.go (runChallengerAtCommit,
-;         finalizeChallengerPayload, resolveCollectedChallengerVerdicts)
+;         ParseChallengerVerdict, finalizeChallengerPayload,
+;         resolveCollectedChallengerVerdicts)
 ; =============================================================================
 
 (define-fun resolve_challenger_verdict
@@ -392,8 +393,14 @@
    (saw_rejected Bool)
    (saw_inconclusive Bool)
    (truncated Bool)
+   (unclosed_fence Bool)
+   (too_many_malformed_json Bool)
    (has_issues Bool)) ChallengerVerdict
   (ite truncated
+       v_inconclusive
+  (ite unclosed_fence
+       v_inconclusive
+  (ite too_many_malformed_json
        v_inconclusive
   (ite saw_inconclusive
        v_inconclusive
@@ -405,24 +412,30 @@
        v_confirmed
   (ite saw_rejected
        v_rejected
-       v_inconclusive)))))))
+       v_inconclusive)))))))))
 
 ; Proof 5: verdict_out = confirmed IMPLIES
-;   saw_confirmed && !saw_rejected && !saw_inconclusive && !truncated && !has_issues
+;   saw_confirmed && !saw_rejected && !saw_inconclusive &&
+;   !truncated && !unclosed_fence && !too_many_malformed_json && !has_issues
 (push)
 (declare-const saw_confirmed Bool)
 (declare-const saw_rejected Bool)
 (declare-const saw_inconclusive Bool)
 (declare-const truncated Bool)
+(declare-const unclosed_fence Bool)
+(declare-const too_many_malformed_json Bool)
 (declare-const has_issues Bool)
 
 (assert (not
-  (=> (= (resolve_challenger_verdict saw_confirmed saw_rejected saw_inconclusive truncated has_issues)
+  (=> (= (resolve_challenger_verdict saw_confirmed saw_rejected saw_inconclusive
+                                     truncated unclosed_fence too_many_malformed_json has_issues)
          v_confirmed)
       (and saw_confirmed
            (not saw_rejected)
            (not saw_inconclusive)
            (not truncated)
+           (not unclosed_fence)
+           (not too_many_malformed_json)
            (not has_issues)))))
 (check-sat)
 (pop)

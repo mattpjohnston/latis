@@ -42,6 +42,13 @@ var (
 		"golang.org/x/text":                       true,
 	}
 
+	verifiedPermissiveGoModIndirectDeps = map[string]bool{
+		"github.com/jstemmer/go-junit-report": true,
+		"golang.org/x/mod":                    true,
+		"golang.org/x/sync":                   true,
+		"golang.org/x/tools":                  true,
+	}
+
 	forbiddenModulePrefixes = []string{
 		"github.com/hashicorp/hcl",
 	}
@@ -266,32 +273,43 @@ func TestPackageDependencyDAG(t *testing.T) {
 		t.Fatal("expected to inspect at least one Go package")
 	}
 
-	// Verify the observed internal dependency graph is strictly acyclic.
-	const (
-		unvisited = 0
-		visiting  = 1
-		visited   = 2
-	)
-	color := make(map[string]int, len(edges))
-	var visit func(node string, stack []string)
-	visit = func(node string, stack []string) {
-		color[node] = visiting
-		deps := sortedKeys(edges[node])
-		for _, dep := range deps {
-			switch color[dep] {
-			case visiting:
-				t.Errorf("package dependency cycle detected: %s -> %s", strings.Join(append(stack, node), " -> "), dep)
-			case unvisited:
-				visit(dep, append(stack, node))
+	// Verify both the declared packageDAGRules and observed internal dependency graph are strictly acyclic.
+	checkAcyclic := func(label string, graph map[string]map[string]bool, nodes []string) {
+		const (
+			unvisited = 0
+			visiting  = 1
+			visited   = 2
+		)
+		color := make(map[string]int, len(nodes))
+		var visit func(node string, stack []string)
+		visit = func(node string, stack []string) {
+			color[node] = visiting
+			for _, dep := range sortedKeys(graph[node]) {
+				switch color[dep] {
+				case visiting:
+					t.Errorf("%s dependency cycle detected: %s -> %s", label, strings.Join(append(stack, node), " -> "), dep)
+				case unvisited:
+					visit(dep, append(stack, node))
+				}
+			}
+			color[node] = visited
+		}
+		for _, pkg := range nodes {
+			if color[pkg] == unvisited {
+				visit(pkg, nil)
 			}
 		}
-		color[node] = visited
 	}
-	for _, pkg := range sortedKeys(seenPackages) {
-		if color[pkg] == unvisited {
-			visit(pkg, nil)
-		}
+
+	declaredGraph := make(map[string]map[string]bool, len(packageDAGRules))
+	declaredNodes := make([]string, 0, len(packageDAGRules))
+	for pkg, rule := range packageDAGRules {
+		declaredGraph[pkg] = rule.allowedInternal
+		declaredNodes = append(declaredNodes, pkg)
 	}
+	sort.Strings(declaredNodes)
+	checkAcyclic("declared packageDAGRules", declaredGraph, declaredNodes)
+	checkAcyclic("observed package", edges, sortedKeys(seenPackages))
 }
 
 func TestNoCGOAndDependencyLicenseAllowlist(t *testing.T) {
@@ -376,6 +394,9 @@ func TestNoCGOAndDependencyLicenseAllowlist(t *testing.T) {
 		}
 	}
 	for dep := range allDeps {
+		if !verifiedPermissiveGoModDirectDeps[dep] && !verifiedPermissiveGoModIndirectDeps[dep] {
+			t.Errorf("go.mod: unexpected indirect dependency %q (not in verified permissive allowlist)", dep)
+		}
 		for _, bad := range forbiddenModulePrefixes {
 			if dep == bad || strings.HasPrefix(dep, bad+"/") {
 				t.Errorf("go.mod: forbidden MPL/GPL module %q", dep)
@@ -563,18 +584,30 @@ func TestRuleCatalogCompleteness(t *testing.T) {
 				} else {
 					isRuleID = lastTypeWasRuleID
 				}
-				if !isRuleID {
-					continue
-				}
 				for i, name := range vs.Names {
 					if !strings.HasPrefix(name.Name, "Rule") {
 						continue
 					}
 					if i >= len(vs.Values) {
-						t.Errorf("%s: Rule constant %s has no string literal value", relPath, name.Name)
+						if isRuleID {
+							t.Errorf("%s: Rule constant %s has no string literal value", relPath, name.Name)
+						}
 						continue
 					}
-					lit, ok := vs.Values[i].(*ast.BasicLit)
+					valExpr := vs.Values[i]
+					convertedRuleID := false
+					if call, ok := valExpr.(*ast.CallExpr); ok && len(call.Args) == 1 {
+						if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+							if x, ok := sel.X.(*ast.Ident); ok && x.Name == "model" && sel.Sel.Name == "RuleID" {
+								convertedRuleID = true
+								valExpr = call.Args[0]
+							}
+						}
+					}
+					if !isRuleID && !convertedRuleID {
+						continue
+					}
+					lit, ok := valExpr.(*ast.BasicLit)
 					if !ok || lit.Kind != token.STRING {
 						t.Errorf("%s: Rule constant %s value is not a string literal", relPath, name.Name)
 						continue
@@ -864,25 +897,33 @@ func TestNoDeadInternalExportedFunctions(t *testing.T) {
 			continue
 		}
 
-		ast.Inspect(pf.file, func(n ast.Node) bool {
-			id, ok := n.(*ast.Ident)
-			if !ok || declIdentSet[id] || nonBareRefIdents[id] {
+		for _, decl := range pf.file.Decls {
+			selfKey := ""
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && samePkg {
+				selfKey = pf.pkgDir + "." + fn.Name.Name
+			}
+			ast.Inspect(decl, func(n ast.Node) bool {
+				id, ok := n.(*ast.Ident)
+				if !ok || declIdentSet[id] || nonBareRefIdents[id] {
+					return true
+				}
+				if samePkg {
+					key := pf.pkgDir + "." + id.Name
+					if key != selfKey {
+						if _, tracked := refCount[key]; tracked {
+							refCount[key]++
+						}
+					}
+				}
+				for depDir := range dotInternalDirs {
+					key := depDir + "." + id.Name
+					if _, tracked := refCount[key]; tracked {
+						refCount[key]++
+					}
+				}
 				return true
-			}
-			if samePkg {
-				key := pf.pkgDir + "." + id.Name
-				if _, tracked := refCount[key]; tracked {
-					refCount[key]++
-				}
-			}
-			for depDir := range dotInternalDirs {
-				key := depDir + "." + id.Name
-				if _, tracked := refCount[key]; tracked {
-					refCount[key]++
-				}
-			}
-			return true
-		})
+			})
+		}
 	}
 
 	sort.Slice(decls, func(i, j int) bool {

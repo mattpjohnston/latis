@@ -18,6 +18,10 @@ func isCompliant(d policy.Decision) bool {
 	return d.Reason == ""
 }
 
+func checkDecisionConsistent(pol policy.Policy, d policy.Decision) bool {
+	return isCompliant(d) == pol.IsCompliantPosture(d.Posture)
+}
+
 func mustPolicy(t *testing.T, profile policy.ProfileName) policy.Policy {
 	t.Helper()
 	pol, err := policy.Default(string(profile))
@@ -47,31 +51,43 @@ func TestPropertyPolicyStrictnessMonotonicity(t *testing.T) {
 		curve := curves[int(curveIdx)%len(curves)]
 		posture := postures[int(postureIdx)%len(postures)]
 
-		rsaCNSA := isCompliant(cnsa.EvaluateRSA(bits))
-		rsaQL27 := isCompliant(ql27.EvaluateRSA(bits))
-		rsaNSA26 := isCompliant(nsa26.EvaluateRSA(bits))
-		if !implies(rsaCNSA, rsaQL27) || !implies(rsaQL27, rsaNSA26) {
+		dRSACNSA := cnsa.EvaluateRSA(bits)
+		dRSAQL27 := ql27.EvaluateRSA(bits)
+		dRSANSA26 := nsa26.EvaluateRSA(bits)
+		if !checkDecisionConsistent(cnsa, dRSACNSA) || !checkDecisionConsistent(ql27, dRSAQL27) || !checkDecisionConsistent(nsa26, dRSANSA26) {
+			return false
+		}
+		if !implies(isCompliant(dRSACNSA), isCompliant(dRSAQL27)) || !implies(isCompliant(dRSAQL27), isCompliant(dRSANSA26)) {
 			return false
 		}
 
-		sigCNSA := isCompliant(cnsa.EvaluatePQCSig("ML-DSA", sigLevel))
-		sigQL27 := isCompliant(ql27.EvaluatePQCSig("ML-DSA", sigLevel))
-		sigNSA26 := isCompliant(nsa26.EvaluatePQCSig("ML-DSA", sigLevel))
-		if !implies(sigCNSA, sigQL27) || !implies(sigQL27, sigNSA26) {
+		dSigCNSA := cnsa.EvaluatePQCSig("ML-DSA", sigLevel)
+		dSigQL27 := ql27.EvaluatePQCSig("ML-DSA", sigLevel)
+		dSigNSA26 := nsa26.EvaluatePQCSig("ML-DSA", sigLevel)
+		if !checkDecisionConsistent(cnsa, dSigCNSA) || !checkDecisionConsistent(ql27, dSigQL27) || !checkDecisionConsistent(nsa26, dSigNSA26) {
+			return false
+		}
+		if !implies(isCompliant(dSigCNSA), isCompliant(dSigQL27)) || !implies(isCompliant(dSigQL27), isCompliant(dSigNSA26)) {
 			return false
 		}
 
-		kemCNSA := isCompliant(cnsa.EvaluatePQCKEM("ML-KEM", kemLevel))
-		kemQL27 := isCompliant(ql27.EvaluatePQCKEM("ML-KEM", kemLevel))
-		kemNSA26 := isCompliant(nsa26.EvaluatePQCKEM("ML-KEM", kemLevel))
-		if !implies(kemCNSA, kemQL27) || !implies(kemQL27, kemNSA26) {
+		dKEMCNSA := cnsa.EvaluatePQCKEM("ML-KEM", kemLevel)
+		dKEMQL27 := ql27.EvaluatePQCKEM("ML-KEM", kemLevel)
+		dKEMNSA26 := nsa26.EvaluatePQCKEM("ML-KEM", kemLevel)
+		if !checkDecisionConsistent(cnsa, dKEMCNSA) || !checkDecisionConsistent(ql27, dKEMQL27) || !checkDecisionConsistent(nsa26, dKEMNSA26) {
+			return false
+		}
+		if !implies(isCompliant(dKEMCNSA), isCompliant(dKEMQL27)) || !implies(isCompliant(dKEMQL27), isCompliant(dKEMNSA26)) {
 			return false
 		}
 
-		ecCNSA := isCompliant(cnsa.EvaluateECDSACurve(curve))
-		ecQL27 := isCompliant(ql27.EvaluateECDSACurve(curve))
-		ecNSA26 := isCompliant(nsa26.EvaluateECDSACurve(curve))
-		if !implies(ecCNSA, ecQL27) || !implies(ecQL27, ecNSA26) {
+		dECCNSA := cnsa.EvaluateECDSACurve(curve)
+		dECQL27 := ql27.EvaluateECDSACurve(curve)
+		dECNSA26 := nsa26.EvaluateECDSACurve(curve)
+		if !checkDecisionConsistent(cnsa, dECCNSA) || !checkDecisionConsistent(ql27, dECQL27) || !checkDecisionConsistent(nsa26, dECNSA26) {
+			return false
+		}
+		if !implies(isCompliant(dECCNSA), isCompliant(dECQL27)) || !implies(isCompliant(dECQL27), isCompliant(dECNSA26)) {
 			return false
 		}
 
