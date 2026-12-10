@@ -924,3 +924,69 @@ func TestCLIQuantumLeap2027PolicyEscalation(t *testing.T) {
 		t.Fatalf("expected elevated LATIS-SSH-002 error under quantum-leap-2027, got:\n%s", resQL.stdout)
 	}
 }
+
+func TestCLIAuditStateAndChallengerWorkflow(t *testing.T) {
+	repo := t.TempDir()
+	mustGit := initTestGitRepo(t, repo)
+
+	writeTestFile(t, repo, "pkg/clean.go", "package pkg\n\nfunc Hello() string { return \"ok\" }\n")
+	writeTestFile(t, repo, "etc/ssh/sshd_config", "KexAlgorithms curve25519-sha256\nHostKeyAlgorithms ecdsa-sha2-nistp384\nPubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "initial")
+
+	// 1. First scan saves audit state.
+	res1 := runLatis(t, repo, "scan", ".", "--save-audit-state")
+	assertExitCode(t, res1, 0)
+	var scan1 struct {
+		FilesScanned int `json:"files_scanned"`
+		AuditSkipped int `json:"audit_skipped"`
+		Findings     []struct {
+			Fingerprint    string `json:"fingerprint"`
+			AuditStatus    string `json:"audit_status"`
+			EvidenceSource string `json:"evidence_source"`
+		} `json:"findings"`
+	}
+	if err := json.Unmarshal([]byte(res1.stdout), &scan1); err != nil {
+		t.Fatalf("parse scan1 JSON: %v\n%s", err, res1.stdout)
+	}
+	if len(scan1.Findings) != 1 || scan1.Findings[0].AuditStatus != "needs_validation" || scan1.Findings[0].EvidenceSource != "static" {
+		t.Fatalf("expected 1 static needs_validation finding, got %+v", scan1.Findings)
+	}
+
+	// 2. Follow-up scan with --use-audit-state skips clean pkg/clean.go.
+	res2 := runLatis(t, repo, "scan", ".", "--use-audit-state")
+	assertExitCode(t, res2, 0)
+	var scan2 struct {
+		FilesScanned int `json:"files_scanned"`
+		AuditSkipped int `json:"audit_skipped"`
+	}
+	if err := json.Unmarshal([]byte(res2.stdout), &scan2); err != nil {
+		t.Fatalf("parse scan2 JSON: %v\n%s", err, res2.stdout)
+	}
+	if scan2.AuditSkipped != 1 {
+		t.Fatalf("expected 1 skipped clean file, got %+v", scan2)
+	}
+
+	// 3. `latis audit set` updates finding provenance and `latis audit status` summarizes it.
+	fp := scan1.Findings[0].Fingerprint
+	assertExitCode(t, runLatis(t, repo, "audit", "set", "--repo", ".", "--fingerprint", fp, "--status", "confirmed", "--evidence", "runtime", "--reason", "verified via sshd -T"), 0)
+
+	statusRes := runLatis(t, repo, "audit", "status", "--repo", ".")
+	assertExitCode(t, statusRes, 0)
+	if !strings.Contains(statusRes.stdout, `"confirmed": 1`) || !strings.Contains(statusRes.stdout, `"skippable_files": 1`) {
+		t.Fatalf("unexpected audit status JSON:\n%s", statusRes.stdout)
+	}
+
+	// 4. `latis migrate --agent-cmd ... --challenger-cmd ...` invokes challenger after deterministic checks pass.
+	// Note: remove untracked .latis/audit-state.json first so migrate starts from a clean repo.
+	if err := os.RemoveAll(filepath.Join(repo, ".latis")); err != nil {
+		t.Fatal(err)
+	}
+	fixCmd := `printf 'KexAlgorithms mlkem768x25519-sha256\nHostKeyAlgorithms ecdsa-sha2-nistp384\nPubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n' > etc/ssh/sshd_config`
+	chalCmd := `printf '{"verdict":"confirmed","summary":"verified ML-KEM KEX on sshd_config","issues":[]}\n'`
+	migRes := runLatis(t, repo, "migrate", ".", "--base", "main", "--agent-cmd", fixCmd, "--challenger-cmd", chalCmd)
+	assertExitCode(t, migRes, 0)
+	if !strings.Contains(migRes.stdout, `"verdict": "confirmed"`) || !strings.Contains(migRes.stdout, `"challenger": "agent-cmd"`) {
+		t.Fatalf("expected confirmed challenger verdict in migrate JSON, got:\n%s", migRes.stdout)
+	}
+}
