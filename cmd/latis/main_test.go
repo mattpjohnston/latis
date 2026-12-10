@@ -971,11 +971,22 @@ func TestCLIAuditStateAndChallengerWorkflow(t *testing.T) {
 	fp := scan1.Findings[0].Fingerprint
 	assertExitCode(t, runLatis(t, repo, "audit", "set", "--repo", ".", "--fingerprint", fp, "--status", "confirmed", "--evidence", "runtime", "--reason", "verified via sshd -T"), 0)
 
-	statusRes := runLatis(t, repo, "audit", "status", "--repo", ".")
+	statusRes := runLatis(t, repo, "audit", "status", ".")
 	assertExitCode(t, statusRes, 0)
 	if !strings.Contains(statusRes.stdout, `"confirmed": 1`) || !strings.Contains(statusRes.stdout, `"skippable_files": 1`) {
 		t.Fatalf("unexpected audit status JSON:\n%s", statusRes.stdout)
 	}
+
+	// Positional path from outside directory must read the specified repo, not CWD.
+	outsideDir := t.TempDir()
+	posStatusRes := runLatis(t, outsideDir, "audit", "status", repo, "--json=false")
+	assertExitCode(t, posStatusRes, 0)
+	if !strings.Contains(posStatusRes.stdout, "1 confirmed") {
+		t.Fatalf("expected positional repo path to be respected in audit status, got:\n%s", posStatusRes.stdout)
+	}
+
+	// --challenger-model without --challenger or --challenger-cmd fails at boundary (exit 2).
+	assertExitCode(t, runLatis(t, repo, "migrate", ".", "--dry-run", "--challenger-model", "gemini-4-neon-high"), 2)
 
 	// 4. `latis migrate --agent-cmd ... --challenger-cmd ...` invokes challenger after deterministic checks pass.
 	// Note: remove untracked .latis/audit-state.json first so migrate starts from a clean repo.
@@ -986,7 +997,7 @@ func TestCLIAuditStateAndChallengerWorkflow(t *testing.T) {
 	chalCmd := `printf '{"verdict":"confirmed","summary":"verified ML-KEM KEX on sshd_config","issues":[]}\n'`
 	migRes := runLatis(t, repo, "migrate", ".", "--base", "main", "--agent-cmd", fixCmd, "--challenger-cmd", chalCmd)
 	assertExitCode(t, migRes, 0)
-	if !strings.Contains(migRes.stdout, `"verdict": "confirmed"`) || !strings.Contains(migRes.stdout, `"challenger": "agent-cmd"`) {
+	if !strings.Contains(migRes.stdout, `"verdict": "confirmed"`) || !strings.Contains(migRes.stdout, `"challenger": "challenger-cmd"`) {
 		t.Fatalf("expected confirmed challenger verdict in migrate JSON, got:\n%s", migRes.stdout)
 	}
 }

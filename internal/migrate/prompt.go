@@ -143,7 +143,7 @@ func BuildStepBrief(in BriefInput) string {
 	b.WriteString("- Edit only the target files listed above (and directly paired lockfiles for runtime-floor steps); out-of-scope edits, test-file modifications, and file deletions are rejected.\n")
 	b.WriteString("- Target files must remain present, regular, non-empty files with positive post-quantum or compliant stopgap posture; deleting, blanking, renaming, or symlinking targets is rejected.\n")
 	b.WriteString("- All target findings listed in Section 1 must be resolved in a fresh deterministic `latis scan`.\n")
-	b.WriteString("- Masking exemptions (`pqc-exempt:`, `latis-exempt:`, or edits to `.latis/feedback.json`) are deterministically rejected.\n")
+	b.WriteString("- Masking exemptions (`pqc-exempt:`, `latis-exempt:`, or edits to `.latis/feedback.json` or `.latis/audit-state.json`) are deterministically rejected.\n")
 	if len(in.Step.VerifyCmds) > 0 {
 		b.WriteString("- Required verification commands:\n")
 		for _, cmd := range in.Step.VerifyCmds {

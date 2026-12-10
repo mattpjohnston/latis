@@ -80,7 +80,7 @@ func ResolveChallengerRunner(opts Options) (AgentRunner, error) {
 		return opts.ChallengerRunner, nil
 	}
 	if strings.TrimSpace(opts.ChallengerCmd) != "" {
-		return NewCommandRunner(opts.ChallengerCmd), nil
+		return NewNamedCommandRunner("challenger-cmd", opts.ChallengerCmd), nil
 	}
 
 	lookPath := opts.LookPath
@@ -101,11 +101,26 @@ func ResolveChallengerRunner(opts Options) (AgentRunner, error) {
 		}
 		return NewReadOnlyCLIRunner(challenger, bin), nil
 	case "byok":
-		return ResolveBYOKRunner(opts.ChallengerModel, getenv, nil)
+		r, err := ResolveBYOKRunner(opts.ChallengerModel, getenv, nil)
+		if err != nil {
+			return nil, err
+		}
+		r.cfg.ReadOnly = true
+		return r, nil
 	case "openai":
-		return NewOpenAIBYOKRunnerFromEnv(opts.ChallengerModel, getenv, nil)
+		r, err := NewOpenAIBYOKRunnerFromEnv(opts.ChallengerModel, getenv, nil)
+		if err != nil {
+			return nil, err
+		}
+		r.cfg.ReadOnly = true
+		return r, nil
 	case "anthropic":
-		return NewAnthropicBYOKRunnerFromEnv(opts.ChallengerModel, getenv, nil)
+		r, err := NewAnthropicBYOKRunnerFromEnv(opts.ChallengerModel, getenv, nil)
+		if err != nil {
+			return nil, err
+		}
+		r.cfg.ReadOnly = true
+		return r, nil
 	default:
 		valid := append(slices.Clone(CanonicalCLIAdapters), "byok", "openai", "anthropic")
 		return nil, fmt.Errorf("unknown --challenger %q (valid: %s)", opts.Challenger, strings.Join(valid, ", "))
@@ -197,7 +212,7 @@ func buildCLIInvocation(adapter, promptPath, modelName string, readOnly bool) ([
 		return args, true
 	case "opencode":
 		if readOnly {
-			args = append(args, "run", "--archived")
+			args = append(args, "run", "--agent", "plan", "--archived")
 		} else {
 			args = append(args, "run", "--auto", "--archived")
 		}
@@ -212,7 +227,7 @@ func buildCLIInvocation(adapter, promptPath, modelName string, readOnly bool) ([
 		return args, false
 	case "agy":
 		if readOnly {
-			args = append(args, "--sandbox", "--dangerously-skip-permissions", "--disable-slash-commands")
+			args = append(args, "--mode", "plan", "--sandbox")
 		} else {
 			args = append(args, "--mode", "accept-edits", "--disable-slash-commands")
 		}
@@ -227,6 +242,9 @@ func buildCLIInvocation(adapter, promptPath, modelName string, readOnly bool) ([
 		return args, false
 	case "pi":
 		args = append(args, "-p", "--no-session")
+		if readOnly {
+			args = append(args, "--tools", "read,grep,find,ls")
+		}
 		if modelName != "" {
 			args = append(args, "--model", modelName)
 		}
@@ -245,18 +263,30 @@ func buildCLIInvocation(adapter, promptPath, modelName string, readOnly bool) ([
 	}
 }
 
-// CommandRunner executes a user-supplied --agent-cmd template safely via environment expansion.
+// CommandRunner executes a user-supplied --agent-cmd or --challenger-cmd template safely via environment expansion.
 type CommandRunner struct {
+	name     string
 	template string
 }
 
 // NewCommandRunner wraps a custom --agent-cmd command template.
 func NewCommandRunner(template string) *CommandRunner {
-	return &CommandRunner{template: template}
+	return NewNamedCommandRunner("agent-cmd", template)
+}
+
+// NewNamedCommandRunner wraps a custom command template under a specific runner label.
+func NewNamedCommandRunner(name, template string) *CommandRunner {
+	if strings.TrimSpace(name) == "" {
+		name = "agent-cmd"
+	}
+	return &CommandRunner{name: name, template: template}
 }
 
 // Name identifies the custom command runner.
 func (r *CommandRunner) Name() string {
+	if r.name != "" {
+		return r.name
+	}
 	return "agent-cmd"
 }
 
@@ -291,7 +321,7 @@ func (r *CommandRunner) Run(ctx context.Context, req AgentRequest) (AgentRespons
 	out, runErr := runAgentCommand(cmd)
 	resp := AgentResponse{Output: truncateText(string(out), 8192)}
 	if runErr != nil {
-		return resp, fmt.Errorf("agent-cmd failed: %w", runErr)
+		return resp, fmt.Errorf("%s failed: %w", r.Name(), runErr)
 	}
 	return resp, nil
 }

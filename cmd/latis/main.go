@@ -424,11 +424,15 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 	}
 
 	if strings.TrimSpace(*saveAuditStateRepo) != "" {
+		info, statErr := os.Stat(*saveAuditStateRepo)
+		if statErr != nil || !info.IsDir() {
+			return 2, fmt.Errorf("--save-audit-state path %q must be an existing directory", *saveAuditStateRepo)
+		}
 		auditLedger, loadErr := policy.LoadAuditState(*saveAuditStateRepo)
 		if loadErr != nil {
 			return 1, loadErr
 		}
-		auditLedger.RecordFindings(rep.Scan.ActiveFindings, string(pol.Profile), "", time.Now().UTC())
+		auditLedger.RecordFindings(rep.Scan.ActiveFindings, "", "", time.Now().UTC())
 		if saveErr := auditLedger.Save(*saveAuditStateRepo); saveErr != nil {
 			return 1, saveErr
 		}
@@ -560,6 +564,9 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 	}
 	if *agentTimeout <= 0 {
 		return 2, fmt.Errorf("invalid --agent-timeout %s (must be > 0)", *agentTimeout)
+	}
+	if strings.TrimSpace(*challengerModel) != "" && strings.TrimSpace(*challenger) == "" && strings.TrimSpace(*challengerCmd) == "" {
+		return 2, fmt.Errorf("--challenger-model requires --challenger or --challenger-cmd")
 	}
 
 	pol, err := policy.Default(*polName)
@@ -701,16 +708,26 @@ func runAudit(args []string) (int, error) {
 	switch args[0] {
 	case "status":
 		fs := flag.NewFlagSet("audit status", flag.ContinueOnError)
-		repo := fs.String("repo", ".", "repository root")
+		repoFlag := fs.String("repo", "", "repository root (default \".\")")
 		jsonOut := fs.Bool("json", true, "print JSON summary to stdout")
-		if err := fs.Parse(args[1:]); err != nil {
+		posRepo, err := parseRepoFlags(fs, args[1:])
+		if err != nil {
 			return 2, err
 		}
-		ledger, err := policy.LoadAuditState(*repo)
+		if fs.NArg() > 1 {
+			return 2, fmt.Errorf("unexpected extra arguments to audit status: %v", fs.Args()[1:])
+		}
+		repo := strings.TrimSpace(*repoFlag)
+		if repo == "" {
+			repo = posRepo
+		} else if fs.NArg() > 0 {
+			return 2, fmt.Errorf("specify repository path either positionally or via --repo, not both")
+		}
+		ledger, err := policy.LoadAuditState(repo)
 		if err != nil {
 			return 1, err
 		}
-		sum := ledger.Summarize(*repo)
+		sum := ledger.Summarize(repo)
 		if *jsonOut {
 			writeJSON(sum)
 		} else {
@@ -731,7 +748,11 @@ func runAudit(args []string) (int, error) {
 		if err := fs.Parse(args[1:]); err != nil {
 			return 2, err
 		}
-		if *fp == "" || *status == "" {
+		if fs.NArg() > 0 {
+			return 2, fmt.Errorf("unexpected positional arguments to audit set: %v", fs.Args())
+		}
+		trimmedFP := strings.TrimSpace(*fp)
+		if trimmedFP == "" || strings.TrimSpace(*status) == "" {
 			return 2, fmt.Errorf("--fingerprint and --status are required")
 		}
 		ledger, err := policy.LoadAuditState(*repo)
@@ -739,19 +760,19 @@ func runAudit(args []string) (int, error) {
 			return 1, err
 		}
 		if err := ledger.UpsertFinding(policy.AuditFindingRecord{
-			Fingerprint:    model.Fingerprint(*fp),
-			RuleID:         model.RuleID(*rule),
-			File:           *file,
-			Status:         model.AuditStatus(*status),
-			EvidenceSource: model.EvidenceSource(*evidence),
-			Reason:         *reason,
+			Fingerprint:    model.Fingerprint(trimmedFP),
+			RuleID:         model.RuleID(strings.TrimSpace(*rule)),
+			File:           strings.TrimSpace(*file),
+			Status:         model.AuditStatus(strings.TrimSpace(*status)),
+			EvidenceSource: model.EvidenceSource(strings.TrimSpace(*evidence)),
+			Reason:         strings.TrimSpace(*reason),
 		}); err != nil {
 			return 2, err
 		}
 		if err := ledger.Save(*repo); err != nil {
 			return 1, err
 		}
-		fmt.Printf("saved audit state for %s (%s/%s) in %s\n", *fp, *status, *evidence, policy.AuditStatePath(*repo))
+		fmt.Printf("saved audit state for %s (%s/%s) in %s\n", trimmedFP, strings.TrimSpace(*status), strings.TrimSpace(*evidence), policy.AuditStatePath(*repo))
 		return 0, nil
 
 	default:

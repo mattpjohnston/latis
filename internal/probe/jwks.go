@@ -527,14 +527,16 @@ func evaluateJWKSProbe(r JWKSProbeResult, pol policy.Policy, scan *model.ScanRes
 	fileRef := r.Target
 	if r.Error != "" {
 		scan.ActiveFindings = append(scan.ActiveFindings, model.Finding{
-			Fingerprint: policy.Fingerprint(policy.RuleAsymWeak, fileRef, "jwks-probe-error"),
-			RuleID:      policy.RuleAsymWeak,
-			File:        fileRef,
-			Line:        1,
-			Message:     fmt.Sprintf("Live JWKS/OIDC probe failed for %s: %s", r.Target, r.Error),
-			Remediation: "Verify JWKS/OIDC endpoint reachability, HTTPS certificate trust, and valid JSON response.",
-			Severity:    model.SeverityError,
-			Posture:     model.PostureQuantumVulnerable,
+			Fingerprint:    policy.Fingerprint(policy.RuleAsymWeak, fileRef, "jwks-probe-error"),
+			RuleID:         policy.RuleAsymWeak,
+			File:           fileRef,
+			Line:           1,
+			Message:        fmt.Sprintf("Live JWKS/OIDC probe failed for %s: %s", r.Target, r.Error),
+			Remediation:    "Verify JWKS/OIDC endpoint reachability, HTTPS certificate trust, and valid JSON response.",
+			Severity:       model.SeverityError,
+			Posture:        model.PostureQuantumVulnerable,
+			AuditStatus:    model.AuditNeedsValidation,
+			EvidenceSource: model.EvidenceWire,
 		})
 		return
 	}

@@ -93,14 +93,24 @@ func LoadAuditState(repoRoot string) (*AuditStateLedger, error) {
 		ledger.Findings = map[model.Fingerprint]AuditFindingRecord{}
 	}
 	for rel, rec := range ledger.Files {
+		norm := normalizeLedgerRelPath(rel)
+		if rel != norm {
+			return nil, fmt.Errorf("audit state file key %q must be canonical relative path %q", rel, norm)
+		}
 		if err := validateAuditedFileRecord(rel, rec); err != nil {
 			return nil, fmt.Errorf("audit state file entry %q: %w", rel, err)
 		}
 	}
 	for fp, rec := range ledger.Findings {
+		trimmedFP := model.Fingerprint(strings.TrimSpace(string(fp)))
+		if trimmedFP == "" || trimmedFP != fp {
+			return nil, fmt.Errorf("audit state finding key %q is empty or untrimmed", fp)
+		}
 		if rec.Fingerprint == "" {
 			rec.Fingerprint = fp
 			ledger.Findings[fp] = rec
+		} else if rec.Fingerprint != fp {
+			return nil, fmt.Errorf("audit state finding key %q mismatches entry fingerprint %q", fp, rec.Fingerprint)
 		}
 		if err := validateAuditFindingRecord(rec); err != nil {
 			return nil, fmt.Errorf("audit state finding entry %q: %w", fp, err)
@@ -115,7 +125,8 @@ func (l *AuditStateLedger) Save(repoRoot string) error {
 		return errors.New("cannot save nil audit state ledger")
 	}
 	p := AuditStatePath(repoRoot)
-	if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return fmt.Errorf("create .latis dir: %w", err)
 	}
 	l.Version = "1"
@@ -130,16 +141,38 @@ func (l *AuditStateLedger) Save(repoRoot string) error {
 		return err
 	}
 	b = append(b, '\n')
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(dir, ".audit-state-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, p)
+	tmpPath := tmpFile.Name()
+	success := false
+	defer func() {
+		if !success {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmpFile.Write(b); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, p); err != nil {
+		return err
+	}
+	success = true
+	return nil
 }
 
 // CanSkipCleanFile reports whether relFile can be safely skipped during a follow-up scan.
-// Only files proven clean under the exact same policy and content SHA-256, with zero CBOM
-// assets and zero cross-file runtime/SSH signals, are eligible so CBOM and compat checks
+// Only files proven clean under the exact same policy and content SHA-256, with zero findings,
+// zero CBOM assets, and zero cross-file runtime/SSH signals, are eligible so CBOM and compat checks
 // remain 100% lossless.
 func (l *AuditStateLedger) CanSkipCleanFile(relFile, contentSHA256, policyName string) bool {
 	if l == nil || len(l.Files) == 0 {
@@ -151,17 +184,19 @@ func (l *AuditStateLedger) CanSkipCleanFile(relFile, contentSHA256, policyName s
 		return false
 	}
 	return rec.Clean &&
+		rec.FindingCount == 0 &&
 		!rec.HasCrossFileSignals &&
 		rec.AssetCount == 0 &&
 		rec.Policy == policyName &&
 		rec.ContentSHA256 != "" &&
-		rec.ContentSHA256 == contentSHA256
+		strings.EqualFold(rec.ContentSHA256, contentSHA256)
 }
 
 // RecordFile validates and upserts one audited file coverage record.
 func (l *AuditStateLedger) RecordFile(rec AuditedFileRecord) error {
 	norm := normalizeLedgerRelPath(rec.File)
 	rec.File = norm
+	rec.ContentSHA256 = strings.ToLower(strings.TrimSpace(rec.ContentSHA256))
 	if err := validateAuditedFileRecord(norm, rec); err != nil {
 		return err
 	}
@@ -177,6 +212,7 @@ func (l *AuditStateLedger) RecordFile(rec AuditedFileRecord) error {
 
 // UpsertFinding validates and records a finding verification state by fingerprint.
 func (l *AuditStateLedger) UpsertFinding(rec AuditFindingRecord) error {
+	rec.Fingerprint = model.Fingerprint(strings.TrimSpace(string(rec.Fingerprint)))
 	if err := validateAuditFindingRecord(rec); err != nil {
 		return err
 	}
@@ -200,8 +236,8 @@ func (l *AuditStateLedger) LookupFinding(fp model.Fingerprint) (AuditFindingReco
 }
 
 // ApplyFindingState annotates a finding with its audit-state status and evidence source.
-// Explicit ledger records take precedence; otherwise live wire findings default to
-// confirmed/wire and static repo findings default to needs_validation/static.
+// Explicit ledger records take precedence; otherwise pre-populated statuses are preserved,
+// live wire findings default to confirmed/wire, and static repo findings default to needs_validation/static.
 func (l *AuditStateLedger) ApplyFindingState(f *model.Finding) {
 	if f == nil {
 		return
@@ -209,6 +245,9 @@ func (l *AuditStateLedger) ApplyFindingState(f *model.Finding) {
 	if rec, ok := l.LookupFinding(f.Fingerprint); ok {
 		f.AuditStatus = rec.Status
 		f.EvidenceSource = rec.EvidenceSource
+		return
+	}
+	if f.AuditStatus != "" && f.EvidenceSource != "" {
 		return
 	}
 	if isLiveWireFileRef(f.File) {
@@ -221,8 +260,8 @@ func (l *AuditStateLedger) ApplyFindingState(f *model.Finding) {
 }
 
 // RecordFindings updates the ledger from a scan or probe result while preserving higher-trust
-// states (e.g. never downgrading a wire/runtime/human confirmed or rejected entry back to
-// static needs_validation on a later static scan).
+// states (e.g. never downgrading an explicit confirmed/rejected or human/challenger/wire entry
+// back to static needs_validation on a later static scan).
 func (l *AuditStateLedger) RecordFindings(findings []model.Finding, policyName, commitSHA string, now time.Time) {
 	if l == nil {
 		return
@@ -252,11 +291,23 @@ func (l *AuditStateLedger) RecordFindings(findings []model.Finding, policyName, 
 			}
 		}
 
+		reason := ""
 		if existing, ok := l.Findings[f.Fingerprint]; ok {
-			// Preserve explicit confirmed/rejected or non-static provenance against a plain static rescan.
-			if source == model.EvidenceStatic && existing.EvidenceSource != model.EvidenceStatic {
+			// Never downgrade explicit confirmed/rejected or non-static provenance on a static rescan.
+			if source == model.EvidenceStatic &&
+				(existing.EvidenceSource != model.EvidenceStatic || existing.Status != model.AuditNeedsValidation) {
 				continue
 			}
+			// Never overwrite an explicit human or challenger rejection during automated wire recording.
+			if existing.Status == model.AuditRejected &&
+				(existing.EvidenceSource == model.EvidenceHuman || existing.EvidenceSource == model.EvidenceChallenger) {
+				continue
+			}
+			// Never downgrade a previously confirmed finding with an unreachable probe error.
+			if status == model.AuditNeedsValidation && existing.Status == model.AuditConfirmed {
+				continue
+			}
+			reason = existing.Reason
 		}
 
 		l.Findings[f.Fingerprint] = AuditFindingRecord{
@@ -265,6 +316,7 @@ func (l *AuditStateLedger) RecordFindings(findings []model.Finding, policyName, 
 			File:           f.File,
 			Status:         status,
 			EvidenceSource: source,
+			Reason:         reason,
 			CommitSHA:      commitSHA,
 			UpdatedAt:      ts,
 		}
@@ -328,13 +380,30 @@ func isLiveWireFileRef(fileRef string) bool {
 }
 
 func normalizeLedgerRelPath(p string) string {
-	return strings.TrimPrefix(filepath.ToSlash(filepath.Clean(strings.TrimSpace(p))), "./")
+	replaced := strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
+	if replaced == "" {
+		return ""
+	}
+	cleaned := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(replaced)), "./")
+	return cleaned
 }
 
 func validateAuditedFileRecord(key string, rec AuditedFileRecord) error {
 	norm := normalizeLedgerRelPath(key)
-	if norm == "" || norm == "." || strings.HasPrefix(norm, "/") || norm == ".." || strings.HasPrefix(norm, "../") {
+	if norm == "" || norm == "." || strings.HasPrefix(norm, "/") || norm == ".." || strings.HasPrefix(norm, "../") || strings.Contains(norm, "/../") {
 		return fmt.Errorf("invalid relative file path %q", key)
+	}
+	if rec.File != "" && normalizeLedgerRelPath(rec.File) != norm {
+		return fmt.Errorf("record file %q does not match key %q", rec.File, key)
+	}
+	if rec.FindingCount < 0 {
+		return fmt.Errorf("finding_count must be >= 0, got %d", rec.FindingCount)
+	}
+	if rec.AssetCount < 0 {
+		return fmt.Errorf("asset_count must be >= 0, got %d", rec.AssetCount)
+	}
+	if rec.Clean && rec.FindingCount > 0 {
+		return fmt.Errorf("inconsistent record: clean=true with finding_count=%d", rec.FindingCount)
 	}
 	if rec.ContentSHA256 == "" || len(rec.ContentSHA256) != 64 {
 		return fmt.Errorf("content_sha256 must be a 64-char hex digest, got %q", rec.ContentSHA256)

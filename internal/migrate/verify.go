@@ -387,7 +387,7 @@ func extractBinaryDiffPath(line string) (string, bool) {
 func checkMaskingExemptionsAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA string, changed []string) CheckResult {
 	violations := []string{}
 	for _, rel := range changed {
-		switch strings.TrimPrefix(filepath.ToSlash(rel), "./") {
+		switch strings.ToLower(strings.TrimPrefix(filepath.ToSlash(rel), "./")) {
 		case ".latis/feedback.json":
 			violations = append(violations, "modified .latis/feedback.json waiver ledger")
 		case ".latis/audit-state.json":

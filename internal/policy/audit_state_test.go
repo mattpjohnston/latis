@@ -43,50 +43,67 @@ func TestAuditStateLedgerRoundTripAndValidation(t *testing.T) {
 	}); badErr == nil {
 		t.Fatal("expected path traversal file record to be rejected")
 	}
+	if badErr := ledger.RecordFile(policy.AuditedFileRecord{
+		File:          `..\escape.go`,
+		ContentSHA256: policy.ContentSHA256([]byte("x")),
+		Policy:        "nsa-hybrid-2026",
+		Clean:         true,
+	}); badErr == nil {
+		t.Fatal("expected backslash traversal file record to be rejected")
+	}
+	if badErr := ledger.RecordFile(policy.AuditedFileRecord{
+		File:          "pkg/inconsistent.go",
+		ContentSHA256: policy.ContentSHA256([]byte("x")),
+		Policy:        "nsa-hybrid-2026",
+		Clean:         true,
+		FindingCount:  2,
+	}); badErr == nil {
+		t.Fatal("expected inconsistent clean=true with finding_count>0 to be rejected")
+	}
 
 	cleanHash := policy.ContentSHA256([]byte("package clean\n"))
 	assetHash := policy.ContentSHA256([]byte("tls13 config\n"))
-	if err := ledger.RecordFile(policy.AuditedFileRecord{
+	if recErr := ledger.RecordFile(policy.AuditedFileRecord{
 		File:          "pkg/clean.go",
 		ContentSHA256: cleanHash,
 		Policy:        "nsa-hybrid-2026",
 		Clean:         true,
 		AssetCount:    0,
-	}); err != nil {
-		t.Fatal(err)
+	}); recErr != nil {
+		t.Fatal(recErr)
 	}
-	if err := ledger.RecordFile(policy.AuditedFileRecord{
+	if recErr := ledger.RecordFile(policy.AuditedFileRecord{
 		File:          "pkg/with_asset.go",
 		ContentSHA256: assetHash,
 		Policy:        "nsa-hybrid-2026",
 		Clean:         true,
 		AssetCount:    1,
-	}); err != nil {
-		t.Fatal(err)
+	}); recErr != nil {
+		t.Fatal(recErr)
 	}
-	if err := ledger.UpsertFinding(policy.AuditFindingRecord{
+	if upErr := ledger.UpsertFinding(policy.AuditFindingRecord{
 		Fingerprint:    "latis-wire-1",
 		RuleID:         policy.RuleTLSKEX,
 		File:           "tls://edge.example.com:443",
 		Status:         model.AuditConfirmed,
 		EvidenceSource: model.EvidenceWire,
 		Reason:         "live handshake negotiated X25519",
-	}); err != nil {
-		t.Fatal(err)
+	}); upErr != nil {
+		t.Fatal(upErr)
 	}
-	if err := ledger.UpsertFinding(policy.AuditFindingRecord{
+	if upErr := ledger.UpsertFinding(policy.AuditFindingRecord{
 		Fingerprint:    "latis-rej-1",
 		RuleID:         policy.RuleAsymWeak,
 		File:           "app/util.py",
 		Status:         model.AuditRejected,
 		EvidenceSource: model.EvidenceChallenger,
 		Reason:         "dead helper unreachable from runtime",
-	}); err != nil {
-		t.Fatal(err)
+	}); upErr != nil {
+		t.Fatal(upErr)
 	}
 
-	if err := ledger.Save(dir); err != nil {
-		t.Fatalf("Save: %v", err)
+	if saveErr := ledger.Save(dir); saveErr != nil {
+		t.Fatalf("Save: %v", saveErr)
 	}
 
 	reloaded, err := policy.LoadAuditState(dir)
