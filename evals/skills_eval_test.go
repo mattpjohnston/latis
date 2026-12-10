@@ -155,21 +155,47 @@ type extractedCmd struct {
 
 func stripTrailingShellClause(line string) string {
 	inQuote := byte(0)
+	inAnglePlaceholder := false
 	for i := 0; i < len(line); i++ {
 		c := line[i]
 		if inQuote != 0 {
+			if c == '\\' && inQuote == '"' && i+1 < len(line) {
+				i++
+				continue
+			}
 			if c == inQuote {
 				inQuote = 0
+			}
+			continue
+		}
+		if inAnglePlaceholder {
+			if c == '>' || c == ' ' || c == '\t' {
+				inAnglePlaceholder = false
 			}
 			continue
 		}
 		switch c {
 		case '"', '\'':
 			inQuote = c
-		case '|', ';':
+		case '<':
+			// Angle-bracket doc placeholder like <targets...> or <path> has no space after '<'.
+			if i+1 < len(line) && line[i+1] != ' ' && line[i+1] != '\t' && strings.IndexByte(line[i+1:], '>') > 0 {
+				inAnglePlaceholder = true
+				continue
+			}
 			return strings.TrimSpace(line[:i])
+		case '|', ';', '>':
+			return strings.TrimSpace(line[:i])
+		case '&':
+			if i+1 < len(line) && line[i+1] == '&' {
+				return strings.TrimSpace(line[:i])
+			}
 		case '#':
 			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' {
+				return strings.TrimSpace(line[:i])
+			}
+		default:
+			if c >= '0' && c <= '9' && i+1 < len(line) && line[i+1] == '>' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
 				return strings.TrimSpace(line[:i])
 			}
 		}

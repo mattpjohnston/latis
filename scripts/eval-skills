@@ -191,13 +191,15 @@ EOF
 }
 
 json_escape() {
-  local s="$1"
-  s="${s//\\/\\\\}"
-  s="${s//\"/\\\"}"
-  s="${s//$'\t'/\\t}"
-  s="${s//$'\r'/\\r}"
-  s="${s//$'\n'/\\n}"
-  printf '%s' "$s"
+  S="$1" awk 'BEGIN {
+    s = ENVIRON["S"]
+    gsub(/\\/, "\\\\", s)
+    gsub(/"/, "\\\"", s)
+    gsub(/\t/, "\\t", s)
+    gsub(/\r/, "\\r", s)
+    gsub(/\n/, "\\n", s)
+    printf "%s", s
+  }'
 }
 
 CONTROL_JSON="$(run_arm "control" "$CONTROL_PROMPT")"

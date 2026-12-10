@@ -574,15 +574,18 @@ func TestRuleCatalogCompleteness(t *testing.T) {
 					continue
 				}
 				isRuleID := false
-				if vs.Type != nil {
+				switch {
+				case vs.Type != nil:
 					if sel, ok := vs.Type.(*ast.SelectorExpr); ok {
 						if x, ok := sel.X.(*ast.Ident); ok && x.Name == "model" && sel.Sel.Name == "RuleID" {
 							isRuleID = true
 						}
 					}
 					lastTypeWasRuleID = isRuleID
-				} else {
+				case len(vs.Values) == 0:
 					isRuleID = lastTypeWasRuleID
+				default:
+					lastTypeWasRuleID = false
 				}
 				for i, name := range vs.Names {
 					if !strings.HasPrefix(name.Name, "Rule") {

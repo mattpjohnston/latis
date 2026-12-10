@@ -25,6 +25,9 @@ linters:
     depguard:
       rules:
         no-nonpermissive-deps:
+          # Note: depguard deny rules match prefixes, so exact aggregate rejection of
+          # github.com/odvcencio/gotreesitter/grammars (without blocking verified
+          # permissive sub-grammars) is enforced by internal/governance/arch_test.go.
           files:
             - $all
           deny:
