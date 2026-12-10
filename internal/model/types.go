@@ -25,6 +25,28 @@ const (
 	FeedbackUnimportant FeedbackStatus = "technically_correct_but_unimportant"
 )
 
+// AuditStatus records the coverage-ledger verification state of a finding.
+type AuditStatus string
+
+// AuditStatus values.
+const (
+	AuditConfirmed       AuditStatus = "confirmed"
+	AuditNeedsValidation AuditStatus = "needs_validation"
+	AuditRejected        AuditStatus = "rejected"
+)
+
+// EvidenceSource identifies how a finding's verification state was established.
+type EvidenceSource string
+
+// EvidenceSource values.
+const (
+	EvidenceStatic     EvidenceSource = "static"
+	EvidenceWire       EvidenceSource = "wire"
+	EvidenceRuntime    EvidenceSource = "runtime"
+	EvidenceChallenger EvidenceSource = "challenger"
+	EvidenceHuman      EvidenceSource = "human"
+)
+
 // Posture describes the quantum-readiness classification of a cryptographic asset.
 type Posture string
 
@@ -48,18 +70,20 @@ const (
 
 // Finding represents a single deterministic PQC issue or PR regression.
 type Finding struct {
-	Fingerprint Fingerprint    `json:"fingerprint"`
-	RuleID      RuleID         `json:"rule_id"`
-	File        string         `json:"file"`
-	Line        int            `json:"line"`
-	Message     string         `json:"message"`
-	Remediation string         `json:"remediation,omitempty"`
-	Severity    Severity       `json:"severity"`
-	Posture     Posture        `json:"posture"`
-	Exempted    bool           `json:"exempted"`
-	ExemptNote  string         `json:"exempt_note,omitempty"`
-	IsTest      bool           `json:"is_test"`
-	Feedback    FeedbackStatus `json:"feedback,omitempty"`
+	Fingerprint    Fingerprint    `json:"fingerprint"`
+	RuleID         RuleID         `json:"rule_id"`
+	File           string         `json:"file"`
+	Line           int            `json:"line"`
+	Message        string         `json:"message"`
+	Remediation    string         `json:"remediation,omitempty"`
+	Severity       Severity       `json:"severity"`
+	Posture        Posture        `json:"posture"`
+	Exempted       bool           `json:"exempted"`
+	ExemptNote     string         `json:"exempt_note,omitempty"`
+	IsTest         bool           `json:"is_test"`
+	Feedback       FeedbackStatus `json:"feedback,omitempty"`
+	AuditStatus    AuditStatus    `json:"audit_status,omitempty"`
+	EvidenceSource EvidenceSource `json:"evidence_source,omitempty"`
 }
 
 // CertDetails holds X.509-specific asset fields when AssetType is "certificate".
@@ -181,6 +205,7 @@ type ScanResult struct {
 	ExemptedCount  int       `json:"exempted_count"`
 	TestSuppressed int       `json:"test_suppressed"`
 	FeedbackMuted  int       `json:"feedback_muted"`
+	AuditSkipped   int       `json:"audit_skipped,omitempty"`
 	Assets         []Asset   `json:"assets"`
 }
 

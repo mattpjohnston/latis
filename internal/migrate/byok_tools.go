@@ -21,7 +21,14 @@ func fileModeForWrite(root *os.Root, rel string) fs.FileMode {
 	return 0o644
 }
 
-func executeRepoTool(root *os.Root, name string, rawArgs json.RawMessage) string {
+func isReadOnlyTool(name string) bool {
+	return name == "read_file" || name == "list_files"
+}
+
+func executeRepoTool(root *os.Root, name string, rawArgs json.RawMessage, readOnly bool) string {
+	if readOnly && !isReadOnlyTool(name) {
+		return "error: write tools are disabled in read-only challenger mode"
+	}
 	switch name {
 	case "read_file":
 		var args struct {
@@ -122,8 +129,14 @@ func executeRepoTool(root *os.Root, name string, rawArgs json.RawMessage) string
 			if walkErr != nil {
 				return walkErr
 			}
+			if d.Name() == ".git" {
+				if d.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
 			if d.IsDir() {
-				if d.Name() == ".git" || d.Name() == "node_modules" || d.Name() == "vendor" {
+				if d.Name() == "node_modules" || d.Name() == "vendor" {
 					return fs.SkipDir
 				}
 				return nil
@@ -222,10 +235,13 @@ func toolSpecs() []struct {
 	}
 }
 
-func openAIToolDefinitions() []any {
+func openAIToolDefinitions(readOnly bool) []any {
 	specs := toolSpecs()
 	out := make([]any, 0, len(specs))
 	for _, s := range specs {
+		if readOnly && !isReadOnlyTool(s.Name) {
+			continue
+		}
 		out = append(out, map[string]any{
 			"type": "function",
 			"function": map[string]any{
@@ -238,10 +254,13 @@ func openAIToolDefinitions() []any {
 	return out
 }
 
-func anthropicToolDefinitions() []any {
+func anthropicToolDefinitions(readOnly bool) []any {
 	specs := toolSpecs()
 	out := make([]any, 0, len(specs))
 	for _, s := range specs {
+		if readOnly && !isReadOnlyTool(s.Name) {
+			continue
+		}
 		out = append(out, map[string]any{
 			"name":         s.Name,
 			"description":  s.Description,

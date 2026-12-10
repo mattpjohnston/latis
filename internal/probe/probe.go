@@ -245,6 +245,10 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 		}
 	}
 
+	for i := range scan.ActiveFindings {
+		(*policy.AuditStateLedger)(nil).ApplyFindingState(&scan.ActiveFindings[i])
+	}
+
 	scan.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 	return rep, nil
 }
@@ -253,14 +257,16 @@ func evaluateTLSProbe(r verify.TLSProbeResult, pol policy.Policy, scan *model.Sc
 	fileRef := "tls://" + r.Target
 	if r.Error != "" {
 		scan.ActiveFindings = append(scan.ActiveFindings, model.Finding{
-			Fingerprint: policy.Fingerprint(policy.RuleTLSVersion, fileRef, "probe-error"),
-			RuleID:      policy.RuleTLSVersion,
-			File:        fileRef,
-			Line:        1,
-			Message:     fmt.Sprintf("Live TLS probe failed for %s: %s", r.Target, r.Error),
-			Remediation: "Verify endpoint reachability, TLS listener health, and certificate trust (or pass --insecure for internal self-signed staging targets).",
-			Severity:    model.SeverityError,
-			Posture:     model.PostureQuantumVulnerable,
+			Fingerprint:    policy.Fingerprint(policy.RuleTLSVersion, fileRef, "probe-error"),
+			RuleID:         policy.RuleTLSVersion,
+			File:           fileRef,
+			Line:           1,
+			Message:        fmt.Sprintf("Live TLS probe failed for %s: %s", r.Target, r.Error),
+			Remediation:    "Verify endpoint reachability, TLS listener health, and certificate trust (or pass --insecure for internal self-signed staging targets).",
+			Severity:       model.SeverityError,
+			Posture:        model.PostureQuantumVulnerable,
+			AuditStatus:    model.AuditNeedsValidation,
+			EvidenceSource: model.EvidenceWire,
 		})
 		return
 	}
@@ -447,14 +453,16 @@ func evaluateSSHProbe(r SSHProbeResult, pol policy.Policy, scan *model.ScanResul
 	fileRef := "ssh://" + r.Target
 	if r.Error != "" {
 		scan.ActiveFindings = append(scan.ActiveFindings, model.Finding{
-			Fingerprint: policy.Fingerprint(policy.RuleSSHKEX, fileRef, "probe-error"),
-			RuleID:      policy.RuleSSHKEX,
-			File:        fileRef,
-			Line:        1,
-			Message:     fmt.Sprintf("Live SSH probe failed for %s: %s", r.Target, r.Error),
-			Remediation: "Verify SSH port reachability and banner/KEXINIT response.",
-			Severity:    model.SeverityError,
-			Posture:     model.PostureQuantumVulnerable,
+			Fingerprint:    policy.Fingerprint(policy.RuleSSHKEX, fileRef, "probe-error"),
+			RuleID:         policy.RuleSSHKEX,
+			File:           fileRef,
+			Line:           1,
+			Message:        fmt.Sprintf("Live SSH probe failed for %s: %s", r.Target, r.Error),
+			Remediation:    "Verify SSH port reachability and banner/KEXINIT response.",
+			Severity:       model.SeverityError,
+			Posture:        model.PostureQuantumVulnerable,
+			AuditStatus:    model.AuditNeedsValidation,
+			EvidenceSource: model.EvidenceWire,
 		})
 		return
 	}

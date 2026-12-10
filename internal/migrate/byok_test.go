@@ -579,4 +579,48 @@ func TestBYOKTruncationErrors(t *testing.T) {
 			t.Fatalf("expected stop_reason=max_tokens error, got %v", runErr)
 		}
 	})
+
+	t.Run("openai_content_filter_and_anthropic_refusal_and_context_window_error", func(t *testing.T) {
+		openaiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{
+					"finish_reason": "content_filter",
+					"message":       map[string]any{"role": "assistant", "content": `{"verdict":"confirmed"}`},
+				}},
+			})
+		}))
+		defer openaiSrv.Close()
+		rOpenAI, err := migrate.NewBYOKRunner(migrate.BYOKConfig{
+			Provider: "openai", BaseURL: openaiSrv.URL, APIKey: "k", HTTPClient: openaiSrv.Client(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rOpenAI.Run(t.Context(), migrate.AgentRequest{RepoRoot: t.TempDir(), Prompt: "check"}); err == nil || !strings.Contains(err.Error(), "content_filter") {
+			t.Fatalf("expected content_filter error, got %v", err)
+		}
+
+		for _, reason := range []string{"refusal", "model_context_window_exceeded"} {
+			anthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"stop_reason": reason,
+					"content":     []any{map[string]any{"type": "text", "text": `{"verdict":"confirmed"}`}},
+				})
+			}))
+			rAnth, err := migrate.NewBYOKRunner(migrate.BYOKConfig{
+				Provider: "anthropic", BaseURL: anthSrv.URL, APIKey: "k", HTTPClient: anthSrv.Client(),
+			})
+			if err != nil {
+				anthSrv.Close()
+				t.Fatal(err)
+			}
+			_, runErr := rAnth.Run(t.Context(), migrate.AgentRequest{RepoRoot: t.TempDir(), Prompt: "check"})
+			anthSrv.Close()
+			if runErr == nil || !strings.Contains(runErr.Error(), reason) {
+				t.Fatalf("expected %s error, got %v", reason, runErr)
+			}
+		}
+	})
 }

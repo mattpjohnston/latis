@@ -70,10 +70,71 @@ func ResolveRunner(opts Options) (AgentRunner, error) {
 	}
 }
 
+// ResolveChallengerRunner selects an optional fresh-context adversarial challenger runner.
+// Returns (nil, nil) when no challenger is configured.
+func ResolveChallengerRunner(opts Options) (AgentRunner, error) {
+	if opts.ChallengerRunner == nil && strings.TrimSpace(opts.Challenger) == "" && strings.TrimSpace(opts.ChallengerCmd) == "" {
+		return nil, nil
+	}
+	if opts.ChallengerRunner != nil {
+		return opts.ChallengerRunner, nil
+	}
+	if strings.TrimSpace(opts.Challenger) != "" && strings.TrimSpace(opts.ChallengerCmd) != "" {
+		return nil, fmt.Errorf("--challenger and --challenger-cmd are mutually exclusive")
+	}
+	if strings.TrimSpace(opts.ChallengerCmd) != "" {
+		return NewNamedCommandRunner("challenger-cmd", opts.ChallengerCmd), nil
+	}
+
+	lookPath := opts.LookPath
+	if lookPath == nil {
+		lookPath = exec.LookPath
+	}
+	getenv := opts.Getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+
+	challenger := strings.ToLower(strings.TrimSpace(opts.Challenger))
+	switch challenger {
+	case "claude", "codex", "opencode", "agy", "pi":
+		bin, err := lookPath(challenger)
+		if err != nil {
+			return nil, fmt.Errorf("challenger CLI %q not found on PATH: %w", challenger, err)
+		}
+		return NewReadOnlyCLIRunner(challenger, bin), nil
+	case "byok":
+		r, err := ResolveBYOKRunner(opts.ChallengerModel, getenv, nil)
+		if err != nil {
+			return nil, err
+		}
+		r.cfg.ReadOnly = true
+		return r, nil
+	case "openai":
+		r, err := NewOpenAIBYOKRunnerFromEnv(opts.ChallengerModel, getenv, nil)
+		if err != nil {
+			return nil, err
+		}
+		r.cfg.ReadOnly = true
+		return r, nil
+	case "anthropic":
+		r, err := NewAnthropicBYOKRunnerFromEnv(opts.ChallengerModel, getenv, nil)
+		if err != nil {
+			return nil, err
+		}
+		r.cfg.ReadOnly = true
+		return r, nil
+	default:
+		valid := append(slices.Clone(CanonicalCLIAdapters), "byok", "openai", "anthropic")
+		return nil, fmt.Errorf("unknown --challenger %q (valid: %s)", opts.Challenger, strings.Join(valid, ", "))
+	}
+}
+
 // CLIRunner invokes an installed local coding-agent CLI directly with explicit argument slices.
 type CLIRunner struct {
-	adapter string
-	binPath string
+	adapter  string
+	binPath  string
+	readOnly bool
 }
 
 // NewCLIRunner returns a native CLI adapter for one of CanonicalCLIAdapters.
@@ -84,12 +145,24 @@ func NewCLIRunner(adapter, binPath string) *CLIRunner {
 	}
 }
 
+// NewReadOnlyCLIRunner returns a read-only native CLI adapter for adversarial challenger reviews.
+func NewReadOnlyCLIRunner(adapter, binPath string) *CLIRunner {
+	return &CLIRunner{
+		adapter:  adapter,
+		binPath:  binPath,
+		readOnly: true,
+	}
+}
+
 // Name returns the CLI adapter name.
 func (r *CLIRunner) Name() string {
 	return r.adapter
 }
 
-const attachedBriefInstruction = "Follow the remediation brief in the attached file."
+const (
+	attachedBriefInstruction = "Follow the remediation brief in the attached file."
+	readOnlyBriefInstruction = "Follow the read-only review brief in the attached file. Do not edit any files."
+)
 
 // Run writes the step brief to a temporary file, sets structured environment variables,
 // and executes the local agent CLI non-interactively in req.RepoRoot.
@@ -100,7 +173,7 @@ func (r *CLIRunner) Run(ctx context.Context, req AgentRequest) (AgentResponse, e
 	}
 	defer cleanup()
 
-	args, useStdin := buildCLIInvocation(r.adapter, promptPath, req.Model)
+	args, useStdin := buildCLIInvocation(r.adapter, promptPath, req.Model, r.readOnly)
 	cmd := exec.CommandContext(ctx, r.binPath, args...)
 	cmd.Dir = req.RepoRoot
 	cmd.Env = append(os.Environ(), stepEnv(req, promptPath, false)...)
@@ -108,50 +181,88 @@ func (r *CLIRunner) Run(ctx context.Context, req AgentRequest) (AgentResponse, e
 		cmd.Stdin = strings.NewReader(req.Prompt)
 	}
 
-	out, runErr := runAgentCommand(cmd)
-	resp := AgentResponse{Output: truncateText(string(out), 8192)}
+	stdout, stderr, stdoutTrunc, runErr := runAgentCommand(cmd)
+	combined := combineStreams(stdout, stderr)
+	resp := AgentResponse{
+		Output:          truncateText(combined, 8192),
+		Stdout:          string(stdout),
+		StdoutSeparated: true,
+		Truncated:       stdoutTrunc,
+		Model:           req.Model,
+	}
 	if runErr != nil {
 		return resp, fmt.Errorf("%s CLI failed: %w", r.adapter, runErr)
 	}
 	return resp, nil
 }
 
-func buildCLIInvocation(adapter, promptPath, modelName string) ([]string, bool) {
+func buildCLIInvocation(adapter, promptPath, modelName string, readOnly bool) ([]string, bool) {
 	var args []string
 	switch adapter {
 	case "claude":
-		args = append(args, "-p", "--permission-mode", "acceptEdits", "--no-session-persistence")
+		permMode := "acceptEdits"
+		if readOnly {
+			permMode = "plan"
+		}
+		args = append(args, "-p", "--permission-mode", permMode, "--no-session-persistence")
 		if modelName != "" {
 			args = append(args, "--model", modelName)
 		}
 		return args, true
 	case "codex":
-		args = append(args, "exec", "--sandbox", "workspace-write", "--ephemeral", "--skip-git-repo-check")
+		sandboxMode := "workspace-write"
+		if readOnly {
+			sandboxMode = "read-only"
+		}
+		args = append(args, "exec", "--sandbox", sandboxMode, "--ephemeral", "--skip-git-repo-check")
 		if modelName != "" {
 			args = append(args, "--model", modelName)
 		}
 		args = append(args, "-")
 		return args, true
 	case "opencode":
-		args = append(args, "run", "--auto", "--archived")
+		if readOnly {
+			args = append(args, "run", "--agent", "plan", "--archived")
+		} else {
+			args = append(args, "run", "--auto", "--archived")
+		}
 		if modelName != "" {
 			args = append(args, "--model", modelName)
 		}
-		args = append(args, "--file", promptPath, attachedBriefInstruction)
+		instruction := attachedBriefInstruction
+		if readOnly {
+			instruction = readOnlyBriefInstruction
+		}
+		args = append(args, "--file", promptPath, instruction)
 		return args, false
 	case "agy":
-		args = append(args, "--mode", "accept-edits", "--disable-slash-commands")
+		if readOnly {
+			args = append(args, "--mode", "plan", "--sandbox", "--disable-slash-commands")
+		} else {
+			args = append(args, "--mode", "accept-edits", "--disable-slash-commands")
+		}
 		if modelName != "" {
 			args = append(args, "--model", modelName)
 		}
-		args = append(args, "-p", fmt.Sprintf("Read and follow the remediation brief at %s.", promptPath))
+		if readOnly {
+			args = append(args, "-p", fmt.Sprintf("Read and follow the review brief at %s. Do not edit any files.", promptPath))
+		} else {
+			args = append(args, "-p", fmt.Sprintf("Read and follow the remediation brief at %s.", promptPath))
+		}
 		return args, false
 	case "pi":
 		args = append(args, "-p", "--no-session")
+		if readOnly {
+			args = append(args, "--tools", "read,grep,find,ls")
+		}
 		if modelName != "" {
 			args = append(args, "--model", modelName)
 		}
-		args = append(args, "--", "@"+promptPath, attachedBriefInstruction)
+		instruction := attachedBriefInstruction
+		if readOnly {
+			instruction = readOnlyBriefInstruction
+		}
+		args = append(args, "--", "@"+promptPath, instruction)
 		return args, false
 	default:
 		if modelName != "" {
@@ -162,18 +273,30 @@ func buildCLIInvocation(adapter, promptPath, modelName string) ([]string, bool) 
 	}
 }
 
-// CommandRunner executes a user-supplied --agent-cmd template safely via environment expansion.
+// CommandRunner executes a user-supplied --agent-cmd or --challenger-cmd template safely via environment expansion.
 type CommandRunner struct {
+	name     string
 	template string
 }
 
 // NewCommandRunner wraps a custom --agent-cmd command template.
 func NewCommandRunner(template string) *CommandRunner {
-	return &CommandRunner{template: template}
+	return NewNamedCommandRunner("agent-cmd", template)
+}
+
+// NewNamedCommandRunner wraps a custom command template under a specific runner label.
+func NewNamedCommandRunner(name, template string) *CommandRunner {
+	if strings.TrimSpace(name) == "" {
+		name = "agent-cmd"
+	}
+	return &CommandRunner{name: name, template: template}
 }
 
 // Name identifies the custom command runner.
 func (r *CommandRunner) Name() string {
+	if r.name != "" {
+		return r.name
+	}
 	return "agent-cmd"
 }
 
@@ -205,18 +328,62 @@ func (r *CommandRunner) Run(ctx context.Context, req AgentRequest) (AgentRespons
 		cmd.Stdin = bytes.NewBufferString(req.Prompt)
 	}
 
-	out, runErr := runAgentCommand(cmd)
-	resp := AgentResponse{Output: truncateText(string(out), 8192)}
+	stdout, stderr, stdoutTrunc, runErr := runAgentCommand(cmd)
+	combined := combineStreams(stdout, stderr)
+	resp := AgentResponse{
+		Output:          truncateText(combined, 8192),
+		Stdout:          string(stdout),
+		StdoutSeparated: true,
+		Truncated:       stdoutTrunc,
+		Model:           req.Model,
+	}
 	if runErr != nil {
-		return resp, fmt.Errorf("agent-cmd failed: %w", runErr)
+		return resp, fmt.Errorf("%s failed: %w", r.Name(), runErr)
 	}
 	return resp, nil
 }
 
+const maxAgentStreamBytes = 2 * 1024 * 1024
+
+type limitedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	origLen := len(p)
+	remaining := b.limit - b.buf.Len()
+	if remaining <= 0 {
+		if origLen > 0 {
+			b.truncated = true
+		}
+		return origLen, nil
+	}
+	if len(p) > remaining {
+		b.truncated = true
+		p = p[:remaining]
+	}
+	_, _ = b.buf.Write(p)
+	return origLen, nil
+}
+
+func combineStreams(stdout, stderr []byte) string {
+	switch {
+	case len(stdout) == 0:
+		return string(stderr)
+	case len(stderr) == 0:
+		return string(stdout)
+	default:
+		return strings.TrimRight(string(stdout), "\n") + "\n" + string(stderr)
+	}
+}
+
 // runAgentCommand executes an agent command in its own process group and terminates
 // the entire process group before returning so lingering child helpers cannot race
-// with deterministic verification.
-func runAgentCommand(cmd *exec.Cmd) ([]byte, error) {
+// with deterministic verification. Stdout and stderr are captured separately with
+// bounded memory caps.
+func runAgentCommand(cmd *exec.Cmd) ([]byte, []byte, bool, error) {
 	setAgentProcessGroup(cmd)
 	cmd.Cancel = func() error {
 		killAgentProcessGroup(cmd)
@@ -224,16 +391,17 @@ func runAgentCommand(cmd *exec.Cmd) ([]byte, error) {
 	}
 	cmd.WaitDelay = 2 * time.Second
 
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
+	stdoutBuf := &limitedBuffer{limit: maxAgentStreamBytes}
+	stderrBuf := &limitedBuffer{limit: maxAgentStreamBytes}
+	cmd.Stdout = stdoutBuf
+	cmd.Stderr = stderrBuf
 
 	if err := cmd.Start(); err != nil {
-		return nil, err
+		return nil, nil, false, err
 	}
 	err := cmd.Wait()
 	killAgentProcessGroup(cmd)
-	return out.Bytes(), err
+	return stdoutBuf.buf.Bytes(), stderrBuf.buf.Bytes(), stdoutBuf.truncated, err
 }
 
 func stepEnv(req AgentRequest, promptPath string, includePromptEnv bool) []string {

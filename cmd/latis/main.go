@@ -62,6 +62,8 @@ func run(args []string) int {
 		exitCode, err = runInit(args[1:])
 	case "feedback":
 		exitCode, err = runFeedback(args[1:])
+	case "audit":
+		exitCode, err = runAudit(args[1:])
 	case "rollup":
 		exitCode, err = runRollup(args[1:])
 	case "version", "-v", "--version":
@@ -102,6 +104,7 @@ Usage:
   latis init [path] [flags]      Generate thin adapters (agentskills, codex, claude, agy, copilot, github-actions, gitlab, grok-build)
   latis rollup [files...]        Aggregate multi-repo CycloneDX CBOMs into estate summary, NDJSON, and DuckDB SQL
   latis feedback set [flags]     Record 3-state human triage or waiver in .latis/feedback.json
+  latis audit status|set [flags] Inspect or update .latis/audit-state.json coverage and verification states
   latis version                  Print version`)
 }
 
@@ -111,6 +114,8 @@ func runScan(ctx context.Context, args []string) (int, error) {
 	cbomPath := fs.String("cbom", "", "write CycloneDX 1.7 CBOM JSON to path")
 	sarifPath := fs.String("sarif", "", "write SARIF 2.1.0 JSON to path")
 	flagTests := fs.Bool("include-tests", false, "include findings in test files")
+	useAuditState := fs.Bool("use-audit-state", false, "skip unchanged clean non-asset files recorded in .latis/audit-state.json")
+	saveAuditState := fs.Bool("save-audit-state", false, "persist coverage and finding states to .latis/audit-state.json")
 	failOnError := fs.Bool("fail-on-error", false, "exit 1 if any error-severity finding is active")
 	jsonOut := fs.Bool("json", true, "print JSON summary to stdout")
 
@@ -125,7 +130,10 @@ func runScan(ctx context.Context, args []string) (int, error) {
 	}
 	pol.FlagTestFiles = *flagTests
 
-	res, err := scanner.ScanRepo(ctx, repo, pol)
+	res, err := scanner.ScanRepoWithOptions(ctx, repo, pol, scanner.ScanOptions{
+		UseAuditState:  *useAuditState,
+		SaveAuditState: *saveAuditState,
+	})
 	if err != nil {
 		return 1, err
 	}
@@ -137,8 +145,12 @@ func runScan(ctx context.Context, args []string) (int, error) {
 	if *jsonOut {
 		writeJSON(res)
 	} else {
-		fmt.Printf("latis scan (%s): %d files, %d certs, %d active findings, %d CBOM assets (%.1f ms)\n",
-			res.Policy, res.FilesScanned, res.CertsInspected, len(res.ActiveFindings), len(res.Assets), res.ElapsedMS)
+		skipNote := ""
+		if res.AuditSkipped > 0 {
+			skipNote = fmt.Sprintf(" (%d audit-skipped)", res.AuditSkipped)
+		}
+		fmt.Printf("latis scan (%s): %d files%s, %d certs, %d active findings, %d CBOM assets (%.1f ms)\n",
+			res.Policy, res.FilesScanned, skipNote, res.CertsInspected, len(res.ActiveFindings), len(res.Assets), res.ElapsedMS)
 		for _, f := range res.ActiveFindings {
 			fmt.Printf("  [%s] %s:%d (%s) %s\n", strings.ToUpper(string(f.Severity)), f.File, f.Line, f.RuleID, f.Message)
 		}
@@ -276,6 +288,7 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 	concurrency := fs.Int("concurrency", 8, "maximum concurrent live probes")
 	cbomPath := fs.String("cbom", "", "write CycloneDX 1.7 CBOM JSON to path")
 	sarifPath := fs.String("sarif", "", "write SARIF 2.1.0 JSON to path")
+	saveAuditStateRepo := fs.String("save-audit-state", "", "optional repository root to persist wire-confirmed probe findings in .latis/audit-state.json")
 	failOnError := fs.Bool("fail-on-error", false, "exit 1 if any error-severity finding is active")
 	jsonOut := fs.Bool("json", true, "print JSON report to stdout")
 
@@ -287,6 +300,16 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 	}
 	if err := fs.Parse(args[i:]); err != nil {
 		return 2, err
+	}
+
+	if strings.TrimSpace(*saveAuditStateRepo) != "" {
+		if *discoverOnly {
+			return 2, fmt.Errorf("--save-audit-state cannot be combined with --discover-only")
+		}
+		info, statErr := os.Stat(*saveAuditStateRepo)
+		if statErr != nil || !info.IsDir() {
+			return 2, fmt.Errorf("--save-audit-state path %q must be an existing directory", *saveAuditStateRepo)
+		}
 	}
 
 	pol, err := policy.Default(*polName)
@@ -410,6 +433,17 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 		return 1, err
 	}
 
+	if strings.TrimSpace(*saveAuditStateRepo) != "" {
+		auditLedger, loadErr := policy.LoadAuditState(*saveAuditStateRepo)
+		if loadErr != nil {
+			return 1, loadErr
+		}
+		auditLedger.RecordFindings(rep.Scan.ActiveFindings, "", "", time.Now().UTC())
+		if saveErr := auditLedger.Save(*saveAuditStateRepo); saveErr != nil {
+			return 1, saveErr
+		}
+	}
+
 	if *jsonOut {
 		writeJSON(rep)
 	} else {
@@ -516,6 +550,9 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 	agent := fs.String("agent", "auto", "agent runner (auto | claude | codex | opencode | agy | pi | byok | openai | anthropic)")
 	agentCmd := fs.String("agent-cmd", "", "custom agent command template (placeholders: {prompt_file}, {prompt}, {repo}, {step}, {wave}, {branch}, {base}, {model})")
 	modelName := fs.String("model", "", "optional model override for the agent runner or BYOK API")
+	challenger := fs.String("challenger", "", "optional fresh-context adversarial challenger agent (claude | codex | opencode | agy | pi | byok | openai | anthropic)")
+	challengerCmd := fs.String("challenger-cmd", "", "optional custom adversarial challenger command template (placeholders: {prompt_file}, {prompt}, {repo}, {step}, {wave}, {branch}, {base}, {model})")
+	challengerModel := fs.String("challenger-model", "", "optional model override for the adversarial challenger agent")
 	promptFile := fs.String("prompt-file", "", "optional Markdown prompt override layered after .latis/prompts/remediate.md")
 	reportPath := fs.String("report", "", "write full structured JSON migration report to path")
 	jsonOut := fs.Bool("json", true, "print structured JSON report to stdout (false prints Markdown)")
@@ -533,6 +570,12 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 	}
 	if *agentTimeout <= 0 {
 		return 2, fmt.Errorf("invalid --agent-timeout %s (must be > 0)", *agentTimeout)
+	}
+	if strings.TrimSpace(*challenger) != "" && strings.TrimSpace(*challengerCmd) != "" {
+		return 2, fmt.Errorf("--challenger and --challenger-cmd are mutually exclusive")
+	}
+	if strings.TrimSpace(*challengerModel) != "" && strings.TrimSpace(*challenger) == "" && strings.TrimSpace(*challengerCmd) == "" {
+		return 2, fmt.Errorf("--challenger-model requires --challenger or --challenger-cmd")
 	}
 
 	pol, err := policy.Default(*polName)
@@ -553,23 +596,26 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 	}
 
 	rep, err := migrate.Run(ctx, migrate.Options{
-		RepoRoot:     repo,
-		Policy:       pol,
-		BaseBranch:   *baseBranch,
-		PlanPath:     *planPath,
-		Wave:         *wave,
-		StepID:       *stepID,
-		Targets:      targets,
-		DryRun:       *dryRun,
-		MaxRetries:   *maxRetries,
-		AgentTimeout: *agentTimeout,
-		OpenPRs:      *openPRs,
-		InstallGate:  *installGate,
-		Agent:        *agent,
-		AgentCmd:     *agentCmd,
-		Model:        *modelName,
-		PromptFile:   *promptFile,
-		Progress:     progress,
+		RepoRoot:        repo,
+		Policy:          pol,
+		BaseBranch:      *baseBranch,
+		PlanPath:        *planPath,
+		Wave:            *wave,
+		StepID:          *stepID,
+		Targets:         targets,
+		DryRun:          *dryRun,
+		MaxRetries:      *maxRetries,
+		AgentTimeout:    *agentTimeout,
+		OpenPRs:         *openPRs,
+		InstallGate:     *installGate,
+		Agent:           *agent,
+		AgentCmd:        *agentCmd,
+		Model:           *modelName,
+		Challenger:      *challenger,
+		ChallengerCmd:   *challengerCmd,
+		ChallengerModel: *challengerModel,
+		PromptFile:      *promptFile,
+		Progress:        progress,
 	})
 	if err != nil {
 		return 1, err
@@ -662,6 +708,110 @@ func runFeedback(args []string) (int, error) {
 	}
 	fmt.Printf("saved feedback for %s (%s) in %s\n", *fp, *status, policy.LedgerPath(*repo))
 	return 0, nil
+}
+
+func runAudit(args []string) (int, error) {
+	if len(args) == 0 {
+		return 2, fmt.Errorf("usage: latis audit <status|set> [flags]")
+	}
+	switch args[0] {
+	case "status":
+		fs := flag.NewFlagSet("audit status", flag.ContinueOnError)
+		repoFlag := fs.String("repo", "", "repository root (default \".\")")
+		jsonOut := fs.Bool("json", true, "print JSON summary to stdout")
+		hasLeadingPos := false
+		leadingPos := ""
+		parseArgs := args[1:]
+		if len(parseArgs) > 0 && !strings.HasPrefix(parseArgs[0], "-") {
+			hasLeadingPos = true
+			leadingPos = parseArgs[0]
+			parseArgs = parseArgs[1:]
+		}
+		if err := fs.Parse(parseArgs); err != nil {
+			return 2, err
+		}
+		var posArgs []string
+		if hasLeadingPos {
+			posArgs = append(posArgs, leadingPos)
+		}
+		posArgs = append(posArgs, fs.Args()...)
+		if len(posArgs) > 1 {
+			return 2, fmt.Errorf("unexpected extra arguments to audit status: %v", posArgs[1:])
+		}
+		repo := strings.TrimSpace(*repoFlag)
+		if repo != "" && len(posArgs) > 0 {
+			return 2, fmt.Errorf("specify repository path either positionally or via --repo, not both")
+		}
+		if repo == "" {
+			if len(posArgs) == 1 {
+				repo = posArgs[0]
+			} else {
+				repo = "."
+			}
+		}
+		info, statErr := os.Stat(repo)
+		if statErr != nil || !info.IsDir() {
+			return 2, fmt.Errorf("audit status path %q must be an existing directory", repo)
+		}
+		ledger, err := policy.LoadAuditState(repo)
+		if err != nil {
+			return 1, err
+		}
+		sum := ledger.Summarize(repo)
+		if *jsonOut {
+			writeJSON(sum)
+		} else {
+			fmt.Printf("latis audit (%s): %d files (%d clean, %d skippable), %d findings (%d confirmed, %d needs_validation, %d rejected)\n",
+				sum.Policy, sum.TotalFiles, sum.CleanFiles, sum.SkippableFiles, sum.TotalFindings, sum.Confirmed, sum.NeedsValidation, sum.Rejected)
+		}
+		return 0, nil
+
+	case "set":
+		fs := flag.NewFlagSet("audit set", flag.ContinueOnError)
+		repo := fs.String("repo", ".", "repository root")
+		fp := fs.String("fingerprint", "", "finding fingerprint (required)")
+		status := fs.String("status", "", "confirmed | needs_validation | rejected")
+		evidence := fs.String("evidence", string(model.EvidenceHuman), "static | wire | runtime | challenger | human")
+		rule := fs.String("rule", "", "rule ID")
+		file := fs.String("file", "", "relative file path or live target ref")
+		reason := fs.String("reason", "", "verification or rejection rationale")
+		if err := fs.Parse(args[1:]); err != nil {
+			return 2, err
+		}
+		if fs.NArg() > 0 {
+			return 2, fmt.Errorf("unexpected positional arguments to audit set: %v", fs.Args())
+		}
+		trimmedFP := strings.TrimSpace(*fp)
+		if trimmedFP == "" || strings.TrimSpace(*status) == "" {
+			return 2, fmt.Errorf("--fingerprint and --status are required")
+		}
+		info, statErr := os.Stat(*repo)
+		if statErr != nil || !info.IsDir() {
+			return 2, fmt.Errorf("--repo path %q must be an existing directory", *repo)
+		}
+		ledger, err := policy.LoadAuditState(*repo)
+		if err != nil {
+			return 1, err
+		}
+		if err := ledger.UpsertFinding(policy.AuditFindingRecord{
+			Fingerprint:    model.Fingerprint(trimmedFP),
+			RuleID:         model.RuleID(strings.TrimSpace(*rule)),
+			File:           strings.TrimSpace(*file),
+			Status:         model.AuditStatus(strings.TrimSpace(*status)),
+			EvidenceSource: model.EvidenceSource(strings.TrimSpace(*evidence)),
+			Reason:         strings.TrimSpace(*reason),
+		}); err != nil {
+			return 2, err
+		}
+		if err := ledger.Save(*repo); err != nil {
+			return 1, err
+		}
+		fmt.Printf("saved audit state for %s (%s/%s) in %s\n", trimmedFP, strings.TrimSpace(*status), strings.TrimSpace(*evidence), policy.AuditStatePath(*repo))
+		return 0, nil
+
+	default:
+		return 2, fmt.Errorf("unknown audit subcommand %q (valid: status, set)", args[0])
+	}
 }
 
 func runRollup(args []string) (int, error) {
