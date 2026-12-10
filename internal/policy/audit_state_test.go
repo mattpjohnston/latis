@@ -282,8 +282,16 @@ func TestAuditStateSecurityConfinementAndMetadataPreservation(t *testing.T) {
 			t.Fatalf("expected CleanFiles=2 SkippableFiles=1 for matching policy, got %+v", sum)
 		}
 
-		// Nil ledger UpsertFinding returns error rather than panicking, and empty fingerprints are skipped in RecordFindings.
+		// Nil ledger RecordFile and UpsertFinding return errors rather than panicking, and empty fingerprints are skipped in RecordFindings.
 		var nilLedger *policy.AuditStateLedger
+		if err := nilLedger.RecordFile(policy.AuditedFileRecord{
+			File:          "pkg/a.go",
+			ContentSHA256: sha,
+			Policy:        "quantum-leap-2027",
+			Clean:         true,
+		}); err == nil {
+			t.Fatal("expected nil ledger RecordFile to return error")
+		}
 		if err := nilLedger.UpsertFinding(policy.AuditFindingRecord{
 			Fingerprint:    "latis-fp",
 			Status:         model.AuditConfirmed,

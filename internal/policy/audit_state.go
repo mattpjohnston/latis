@@ -284,6 +284,9 @@ func (l *AuditStateLedger) CanSkipCleanFile(relFile, contentSHA256, policyName s
 
 // RecordFile validates and upserts one audited file coverage record.
 func (l *AuditStateLedger) RecordFile(rec AuditedFileRecord) error {
+	if l == nil {
+		return errors.New("cannot record file on nil audit state ledger")
+	}
 	norm := normalizeLedgerRelPath(rec.File)
 	rec.File = norm
 	rec.ContentSHA256 = strings.ToLower(strings.TrimSpace(rec.ContentSHA256))
