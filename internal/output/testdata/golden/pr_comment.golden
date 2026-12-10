@@ -1,0 +1,12 @@
+<!-- latis-pqc-gate -->
+### Latis PQC gate: FAIL (1 regressions, `nsa-hybrid-2026`)
+
+| Rule | Location | Finding | Remediation |
+| :--- | :--- | :--- | :--- |
+| `LATIS-GATE-001` | `deploy/nginx.conf:9` | PQC TLS key exchange (X25519MLKEM768 \| SecP384r1MLKEM1024) removed in deploy/nginx.conf | Preserve `X25519MLKEM768` \| `SecP384r1MLKEM1024` as the preferred group. |
+
+#### Cross-file runtime compatibility warnings
+
+- **`LATIS-COMPAT-001` (`deploy/nginx.conf`)**: Cross-file runtime mismatch: PQC proxy config (deploy/nginx.conf) requires OpenSSL >= 3.5, but container manifest (deploy/Dockerfile) pins OpenSSL < 3.5. Upgrade deploy/Dockerfile to OpenSSL >= 3.5.
+
+_To record a dated false-positive or stopgap waiver, run `latis feedback set <fingerprint> --status false_positive --reason "..."`._

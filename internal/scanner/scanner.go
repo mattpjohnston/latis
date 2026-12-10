@@ -265,6 +265,16 @@ func evaluateFilesWithAuditState(
 		}
 		return active[i].RuleID < active[j].RuleID
 	})
+	seenAsset := make(map[string]bool, len(assets))
+	dedupAssets := make([]model.Asset, 0, len(assets))
+	for _, a := range assets {
+		if seenAsset[a.BomRef] {
+			continue
+		}
+		seenAsset[a.BomRef] = true
+		dedupAssets = append(dedupAssets, a)
+	}
+	assets = dedupAssets
 	sort.Slice(assets, func(i, j int) bool {
 		return assets[i].BomRef < assets[j].BomRef
 	})

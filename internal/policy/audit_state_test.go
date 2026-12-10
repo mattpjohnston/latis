@@ -179,6 +179,26 @@ func TestAuditStateSecurityConfinementAndMetadataPreservation(t *testing.T) {
 		}
 	})
 
+	t.Run("in_repo_symlink_dot_latis_dir_rejected_on_load_and_save", func(t *testing.T) {
+		repo := t.TempDir()
+		inRepoTarget := filepath.Join(repo, "real_latis")
+		if err := os.MkdirAll(inRepoTarget, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(inRepoTarget, "audit-state.json"), []byte(`{"version":"1","files":{},"findings":{}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("real_latis", filepath.Join(repo, ".latis")); err != nil {
+			t.Skipf("symlink unsupported: %v", err)
+		}
+		if _, err := policy.LoadAuditState(repo); err == nil {
+			t.Fatal("expected LoadAuditState to reject in-repo symlinked .latis directory")
+		}
+		if err := policy.NewAuditStateLedger().Save(repo); err == nil {
+			t.Fatal("expected Save to reject in-repo symlinked .latis directory")
+		}
+	})
+
 	t.Run("symlink_audit_state_file_rejected_on_load_and_save", func(t *testing.T) {
 		repo := t.TempDir()
 		outside := filepath.Join(t.TempDir(), "outside.json")
