@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+SPEC="${REPO_ROOT}/formal/policy_invariants.smt2"
+
+if ! command -v z3 >/dev/null 2>&1; then
+  echo "error: z3 not found in PATH; install Z3 to run formal invariant verification" >&2
+  exit 1
+fi
+
+if [[ ! -f "${SPEC}" ]]; then
+  echo "error: formal specification not found at ${SPEC}" >&2
+  exit 1
+fi
+
+expected_checks="$(grep -E '^[[:space:]]*\(check-sat\)[[:space:]]*$' "${SPEC}" | wc -l | tr -d '[:space:]')"
+if [[ "${expected_checks}" -eq 0 ]]; then
+  echo "error: no (check-sat) obligations found in ${SPEC}" >&2
+  exit 1
+fi
+
+set +e
+output="$(z3 "${SPEC}" 2>&1)"
+z3_status=$?
+set -e
+
+if [[ "${z3_status}" -ne 0 ]]; then
+  echo "error: z3 exited with status ${z3_status}:" >&2
+  echo "${output}" >&2
+  exit 1
+fi
+
+line_num=0
+while IFS= read -r line; do
+  [[ -z "${line}" ]] && continue
+  line_num=$((line_num + 1))
+  if [[ "${line}" != "unsat" ]]; then
+    echo "error: proof obligation #${line_num} failed: expected 'unsat', got '${line}'" >&2
+    exit 1
+  fi
+done <<< "${output}"
+
+if [[ "${line_num}" -ne "${expected_checks}" ]]; then
+  echo "error: expected ${expected_checks} proof results, got ${line_num}" >&2
+  exit 1
+fi
+
+echo "verify-formal: PASS (${line_num}/${expected_checks} Z3 proof obligations unsat)"

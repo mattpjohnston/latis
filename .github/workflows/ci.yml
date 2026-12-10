@@ -14,21 +14,35 @@ jobs:
           go-version: '1.26'
           cache: true
           cache-dependency-path: go.sum
+      - name: Install Z3 SMT solver for formal invariant proofs
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq z3
       - name: Verify Go modules
-        run: go mod verify
+        run: |
+          go mod verify
+          go mod tidy -diff
       - name: Check formatting
         run: test -z "$(gofmt -l .)"
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
           version: v2.15.0
-      - name: Run go vet and race tests
+      - name: Run go vet and full race test suite
         run: |
           go vet ./...
           go test -race -count=1 -v ./...
-      - name: Build binary and run native PQC loopback self-test
+      - name: Run Z3 formal invariant proofs
+        run: ./scripts/verify-formal
+      - name: Run targeted security-invariant mutation tests
+        run: ./scripts/mutate
+      - name: Run bounded fuzz smoke sweep
+        run: FUZZTIME=2s ./scripts/fuzz
+      - name: Build reproducible static binary, run loopback self-test, and self-scan
         run: |
-          CGO_ENABLED=0 go build -tags=grammar_subset,grammar_subset_python,grammar_subset_java,grammar_subset_kotlin,grammar_subset_rust,grammar_subset_javascript,grammar_subset_typescript,grammar_subset_tsx,grammar_subset_hcl -o ./latis ./cmd/latis
-          ./latis verify --loopback
-      - name: Self-scan Latis repository
-        run: ./latis scan . --json=false --fail-on-error
+          GRAMMAR_TAGS="grammar_subset,grammar_subset_python,grammar_subset_java,grammar_subset_kotlin,grammar_subset_rust,grammar_subset_javascript,grammar_subset_typescript,grammar_subset_tsx,grammar_subset_hcl"
+          CACHE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$CACHE_DIR" ./latis-1 ./latis-2' EXIT
+          GOCACHE="$CACHE_DIR/c1" CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -tags="$GRAMMAR_TAGS" -o ./latis-1 ./cmd/latis
+          GOCACHE="$CACHE_DIR/c2" CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -tags="$GRAMMAR_TAGS" -o ./latis-2 ./cmd/latis
+          test "$(sha256sum ./latis-1 | awk '{print $1}')" = "$(sha256sum ./latis-2 | awk '{print $1}')"
+          ./latis-1 verify --loopback
+          ./latis-1 scan . --json=false --fail-on-error

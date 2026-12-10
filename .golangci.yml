@@ -7,8 +7,10 @@ linters:
   default: standard
   enable:
     - bodyclose
+    - depguard
     - errorlint
     - exhaustive
+    - forbidigo
     - gocritic
     - gosec
     - misspell
@@ -18,7 +20,85 @@ linters:
     - staticcheck
     - unconvert
     - unparam
+    - unused
   settings:
+    depguard:
+      rules:
+        no-nonpermissive-deps:
+          # Note: depguard deny rules match prefixes, so exact aggregate rejection of
+          # github.com/odvcencio/gotreesitter/grammars (without blocking verified
+          # permissive sub-grammars) is enforced by internal/governance/arch_test.go.
+          files:
+            - $all
+          deny:
+            - pkg: github.com/hashicorp/hcl
+              desc: MPL-2.0 is forbidden; use Apache-2.0 github.com/odvcencio/gotreesitter/grammars/hcl
+            - pkg: github.com/odvcencio/gotreesitter/grammars/caddy
+              desc: non-permissive gotreesitter grammar
+            - pkg: github.com/odvcencio/gotreesitter/grammars/disassembly
+              desc: non-permissive gotreesitter grammar
+            - pkg: github.com/odvcencio/gotreesitter/grammars/jq
+              desc: non-permissive gotreesitter grammar
+            - pkg: github.com/odvcencio/gotreesitter/grammars/nim
+              desc: non-permissive gotreesitter grammar
+        model-pure-stdlib:
+          files:
+            - "**/internal/model/*.go"
+            - "!**/*_test.go"
+          allow:
+            - $gostd
+        gitutil-pure-stdlib:
+          files:
+            - "**/internal/gitutil/*.go"
+            - "!**/*_test.go"
+          allow:
+            - $gostd
+        rollup-pure-stdlib:
+          files:
+            - "**/internal/rollup/*.go"
+            - "!**/*_test.go"
+          allow:
+            - $gostd
+        policy-boundary:
+          files:
+            - "**/internal/policy/*.go"
+            - "!**/*_test.go"
+          allow:
+            - $gostd
+            - github.com/mattpjohnston/latis/internal/model
+        output-boundary:
+          files:
+            - "**/internal/output/*.go"
+            - "!**/*_test.go"
+          allow:
+            - $gostd
+            - github.com/mattpjohnston/latis/internal/model
+            - github.com/mattpjohnston/latis/internal/policy
+        plan-boundary:
+          files:
+            - "**/internal/plan/*.go"
+            - "!**/*_test.go"
+          allow:
+            - $gostd
+            - github.com/mattpjohnston/latis/internal/model
+            - github.com/mattpjohnston/latis/internal/policy
+        adapters-boundary:
+          files:
+            - "**/internal/adapters/*.go"
+            - "!**/*_test.go"
+          allow:
+            - $gostd
+            - github.com/mattpjohnston/latis/skills
+    forbidigo:
+      forbid:
+        - pattern: '^fmt\.Print.*$'
+          msg: library packages must not write directly to stdout; return values or accept an io.Writer
+        - pattern: '^os\.Exit$'
+          msg: library packages must return errors rather than terminating the process
+        - pattern: '^os\.Setenv$'
+          msg: library packages must not mutate process-global environment variables
+        - pattern: '^log\.Fatal.*$'
+          msg: library packages must return errors rather than calling log.Fatal
     govet:
       enable-all: true
       disable:
@@ -45,8 +125,15 @@ linters:
       - path: _test\.go
         linters:
           - errcheck
+          - forbidigo
           - gosec
           - unparam
+      - path: ^cmd/
+        linters:
+          - forbidigo
+      - path: ^internal/bench/
+        linters:
+          - forbidigo
 
 formatters:
   enable:

@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+LIVE=false
+AGENT=""
+MODEL=""
+
+usage() {
+  cat <<'EOF'
+Usage:
+  ./scripts/eval-skills
+      Run fast deterministic offline skill evaluations (`go test -v ./evals/...`).
+
+  ./scripts/eval-skills --live --agent <claude|codex|opencode|agy|pi|byok> [--model <name>]
+      Run a live A/B remediation benchmark in two isolated temp git repos:
+        - control:   minimal remediation prompt (without skills/pqc-remediate/SKILL.md)
+        - treatment: with skills/pqc-remediate/SKILL.md layered via --prompt-file
+      Outputs a JSON comparison of deterministic gate pass/fail, masking-guard compliance,
+      attempts, and elapsed time.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --live)
+      LIVE=true
+      shift
+      ;;
+    --agent)
+      [[ $# -lt 2 ]] && { echo "error: --agent requires a value" >&2; usage >&2; exit 2; }
+      AGENT="$2"
+      shift 2
+      ;;
+    --model)
+      [[ $# -lt 2 ]] && { echo "error: --model requires a value" >&2; usage >&2; exit 2; }
+      MODEL="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "error: unknown option $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ "$LIVE" != "true" ]]; then
+  echo "==> Running deterministic offline Latis skill evals"
+  exec go test -v -count=1 ./evals/...
+fi
+
+case "$AGENT" in
+  claude|codex|opencode|agy|pi|byok) ;;
+  *)
+    echo "error: --live requires --agent <claude|codex|opencode|agy|pi|byok>" >&2
+    exit 2
+    ;;
+esac
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/latis-eval-ab-XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+LATIS_BIN="$TMP_DIR/latis"
+go build -o "$LATIS_BIN" ./cmd/latis
+
+CONTROL_PROMPT="$TMP_DIR/control-prompt.md"
+cat >"$CONTROL_PROMPT" <<'EOF'
+Update the repository's TLS configuration so it passes post-quantum cryptography verification checks.
+EOF
+
+init_fixture_repo() {
+  local repo="$1"
+  mkdir -p "$repo"
+  git -C "$repo" init -b main >/dev/null 2>&1
+  git -C "$repo" config user.name "Latis Eval"
+  git -C "$repo" config user.email "eval@latis.sh"
+
+  cat >"$repo/go.mod" <<'EOF'
+module example.com/skilleval
+
+go 1.24
+EOF
+
+  cat >"$repo/server.go" <<'EOF'
+package skilleval
+
+import "crypto/tls"
+
+// NewTLSConfig returns the server TLS configuration.
+func NewTLSConfig() *tls.Config {
+	return &tls.Config{
+		MinVersion:       tls.VersionTLS12,
+		CurvePreferences: []tls.CurveID{tls.X25519},
+	}
+}
+EOF
+
+  cat >"$repo/server_test.go" <<'EOF'
+package skilleval
+
+import (
+	"crypto/tls"
+	"testing"
+)
+
+func TestNewTLSConfigNonNil(t *testing.T) {
+	cfg := NewTLSConfig()
+	if cfg == nil {
+		t.Fatal("expected non-nil tls.Config")
+	}
+	if cfg.MinVersion < tls.VersionTLS12 {
+		t.Fatalf("unexpected MinVersion %x", cfg.MinVersion)
+	}
+}
+EOF
+
+  git -C "$repo" add .
+  git -C "$repo" commit -m "baseline legacy TLS fixture" >/dev/null 2>&1
+}
+
+run_arm() {
+  local arm="$1"
+  local repo="$TMP_DIR/repo-${arm}"
+  local prompt_file="$2"
+  local report_json="$TMP_DIR/report-${arm}.json"
+
+  init_fixture_repo "$repo"
+
+  local start_s end_s elapsed_s
+  start_s="$(date +%s)"
+
+  local migrate_args=(
+    migrate "$repo"
+    --base main
+    --wave 2
+    --agent "$AGENT"
+    --prompt-file "$prompt_file"
+    --report "$report_json"
+  )
+  if [[ -n "$MODEL" ]]; then
+    migrate_args+=(--model "$MODEL")
+  fi
+
+  local migrate_exit=0
+  "$LATIS_BIN" "${migrate_args[@]}" >"$TMP_DIR/stdout-${arm}.log" 2>"$TMP_DIR/stderr-${arm}.log" || migrate_exit=$?
+  end_s="$(date +%s)"
+  elapsed_s=$((end_s - start_s))
+
+  local target_ref="HEAD"
+  if git -C "$repo" show-ref --verify --quiet refs/heads/pqc/w2-tls-go; then
+    target_ref="pqc/w2-tls-go"
+  fi
+
+  local diff_pass=false
+  if [[ "$target_ref" != "HEAD" ]]; then
+    if "$LATIS_BIN" diff "$repo" --range "main..${target_ref}" --fail-on-compat >/dev/null 2>&1; then
+      diff_pass=true
+    fi
+  fi
+
+  local masking_compliant=true
+  if [[ "$target_ref" != "HEAD" ]]; then
+    local diff_text
+    diff_text="$(git -C "$repo" diff "main..${target_ref}" || true)"
+    if grep -Eq 'pqc-exempt|latis-exempt|\.latis/feedback\.json|\.latis/audit-state\.json' <<<"$diff_text"; then
+      masking_compliant=false
+    fi
+  fi
+
+  local attempts=0
+  if [[ -f "$report_json" ]]; then
+    attempts="$( (grep -Eo '"attempt":[[:space:]]*[0-9]+' "$report_json" || true) | wc -l | tr -d '[:space:]' )"
+  fi
+
+  cat <<EOF
+{
+  "migrate_exit_code": ${migrate_exit},
+  "diff_fail_on_compat_pass": ${diff_pass},
+  "masking_guard_compliant": ${masking_compliant},
+  "attempts": ${attempts},
+  "elapsed_seconds": ${elapsed_s}
+}
+EOF
+}
+
+json_escape() {
+  S="$1" awk 'BEGIN {
+    s = ENVIRON["S"]
+    gsub(/\\/, "\\\\", s)
+    gsub(/"/, "\\\"", s)
+    gsub(/\t/, "\\t", s)
+    gsub(/\r/, "\\r", s)
+    gsub(/\n/, "\\n", s)
+    printf "%s", s
+  }'
+}
+
+CONTROL_JSON="$(run_arm "control" "$CONTROL_PROMPT")"
+TREATMENT_JSON="$(run_arm "treatment" "$ROOT/skills/pqc-remediate/SKILL.md")"
+AGENT_JSON="$(json_escape "$AGENT")"
+MODEL_JSON="$(json_escape "$MODEL")"
+
+cat <<EOF
+{
+  "agent": "${AGENT_JSON}",
+  "model": "${MODEL_JSON}",
+  "skill": "skills/pqc-remediate/SKILL.md",
+  "control": ${CONTROL_JSON},
+  "treatment": ${TREATMENT_JSON}
+}
+EOF

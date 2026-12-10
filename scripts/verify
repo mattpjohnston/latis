@@ -4,6 +4,27 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+FAST_MODE=0
+for arg in "$@"; do
+  case "$arg" in
+    --fast)
+      FAST_MODE=1
+      ;;
+    -h|--help)
+      echo "Usage: ./scripts/verify [--fast]"
+      echo "  --fast  Fast inner feedback loop (gofmt, go vet, golangci-lint, architecture & core tests, Z3 formal proofs)"
+      echo "  (default) Full deterministic gate (all checks, -race tests, Z3 formal proofs, mutation tests, reproducible static build, loopback self-test, self-scan)"
+      exit 0
+      ;;
+    *)
+      echo "error: unknown flag: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
+GRAMMAR_TAGS="grammar_subset,grammar_subset_python,grammar_subset_java,grammar_subset_kotlin,grammar_subset_rust,grammar_subset_javascript,grammar_subset_typescript,grammar_subset_tsx,grammar_subset_hcl"
+
 echo "==> Checking Go formatting (gofmt)"
 UNFMT="$(gofmt -l .)"
 if [[ -n "$UNFMT" ]]; then
@@ -12,10 +33,14 @@ if [[ -n "$UNFMT" ]]; then
   exit 1
 fi
 
+echo "==> Verifying Go modules"
+go mod verify
+go mod tidy -diff
+
 echo "==> Running go vet"
 go vet ./...
 
-echo "==> Running golangci-lint"
+echo "==> Running golangci-lint (includes depguard, unused, forbidigo, gosec, exhaustive)"
 if command -v golangci-lint >/dev/null 2>&1; then
   golangci-lint run ./...
 else
@@ -23,13 +48,61 @@ else
   exit 1
 fi
 
-echo "==> Running tests with race detector"
+if [[ "$FAST_MODE" -eq 1 ]]; then
+  echo "==> Running fast inner-loop tests (architecture, invariants, policy, output, plan, diffgate)"
+  go test -count=1 ./internal/governance ./internal/model ./internal/policy ./internal/output ./internal/plan ./internal/diffgate
+  if command -v z3 >/dev/null 2>&1; then
+    ./scripts/verify-formal
+  fi
+  echo "==> PASS: fast verification checks green"
+  exit 0
+fi
+
+echo "==> Running full test suite with race detector (unit, integration, architecture, golden, contract, property, fuzz-seed, differential, model, simulation, skill-evals)"
 go test -race -count=1 ./...
 
-echo "==> Building binary and running native loopback PQC self-test"
-TMP_BIN="$(mktemp "${TMPDIR:-/tmp}/latis-verify-XXXXXX")"
-trap 'rm -f "$TMP_BIN"' EXIT
-go build -o "$TMP_BIN" ./cmd/latis
-"$TMP_BIN" verify --loopback >/dev/null
+echo "==> Running Z3 formal invariant proofs"
+if command -v z3 >/dev/null 2>&1; then
+  ./scripts/verify-formal
+elif [[ "${LATIS_REQUIRE_Z3:-0}" == "1" ]]; then
+  echo "error: z3 not found in PATH and LATIS_REQUIRE_Z3=1" >&2
+  exit 1
+else
+  echo "warning: z3 not found in PATH; skipping formal proofs (set LATIS_REQUIRE_Z3=1 in CI)" >&2
+fi
+
+if [[ "${LATIS_SKIP_MUTATE:-0}" != "1" ]]; then
+  echo "==> Running targeted security-invariant mutation tests"
+  ./scripts/mutate
+fi
+
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+echo "==> Building reproducible static binary (CGO_ENABLED=0, grammar_subset) and verifying determinism"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/latis-verify-XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT
+BIN1="$TMP_DIR/latis-1"
+BIN2="$TMP_DIR/latis-2"
+GOCACHE="$TMP_DIR/gocache-1" CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -tags="$GRAMMAR_TAGS" -o "$BIN1" ./cmd/latis
+GOCACHE="$TMP_DIR/gocache-2" CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -tags="$GRAMMAR_TAGS" -o "$BIN2" ./cmd/latis
+HASH1="$(sha256_file "$BIN1")"
+HASH2="$(sha256_file "$BIN2")"
+if [[ "$HASH1" != "$HASH2" ]]; then
+  echo "error: non-reproducible static binary build ($HASH1 != $HASH2)" >&2
+  exit 1
+fi
+echo "Reproducible static binary SHA-256: $HASH1"
+
+echo "==> Running native loopback PQC self-test"
+"$BIN1" verify --loopback >/dev/null
+
+echo "==> Self-scanning Latis repository"
+"$BIN1" scan . --json=false --fail-on-error
 
 echo "==> PASS: all Latis verification checks green"

@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+FUZZTIME="${FUZZTIME:-3s}"
+
+echo "==> Running bounded fuzz sweep (FUZZTIME=$FUZZTIME)"
+go test ./internal/policy -run='^$' -fuzz='^FuzzLoadAuditState$' -fuzztime="$FUZZTIME"
+go test ./internal/scanner -run='^$' -fuzz='^FuzzScanFileBytes$' -fuzztime="$FUZZTIME"
+go test ./internal/migrate -run='^$' -fuzz='^FuzzParseChallengerVerdict$' -fuzztime="$FUZZTIME"
+echo "==> PASS: all fuzz targets clean"

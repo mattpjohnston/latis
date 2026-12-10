@@ -87,6 +87,17 @@ func TestDiffGateAllFourScenarios(t *testing.T) {
 	if len(r4.CompatIssues) == 0 || r4.CompatIssues[0].RuleID != policy.RuleCompatMismatch {
 		t.Fatalf("expected cross-file LATIS-COMPAT-001 warning on pr-4, got %+v", r4.CompatIssues)
 	}
+
+	// TLS 1.3-only hybrid curve removal (keeps TLSv1.3 without reintroducing TLSv1.2) must still emit RuleGateTLSDowngrade.
+	mustGit("checkout", "main")
+	mustGit("checkout", "-b", "pr-tls13-drop-hybrid-kex")
+	write("nginx/pqc.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519:prime256v1;\n}\n")
+	mustGit("commit", "-am", "drop hybrid KEX while keeping TLSv1.3")
+
+	r5, err := diffgate.EvaluateRange(ctx, dir, "main..pr-tls13-drop-hybrid-kex", pol)
+	if err != nil || r5.GateStatus != model.GateFail || len(r5.Regressions) != 1 || r5.Regressions[0].RuleID != policy.RuleGateTLSDowngrade {
+		t.Fatalf("pr-tls13-drop-hybrid-kex unexpected: err=%v res=%+v", err, r5)
+	}
 }
 
 func TestDiffGateSSHDropInOnlyRegressionFails(t *testing.T) {

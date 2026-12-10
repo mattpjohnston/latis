@@ -1,0 +1,307 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "latis",
+          "version": "1.0.0-golden",
+          "informationUri": "https://github.com/mattpjohnston/latis",
+          "rules": [
+            {
+              "id": "LATIS-TLS-001",
+              "name": "ClassicalTLSVersion",
+              "shortDescription": {
+                "text": "TLS protocol version below 1.3 prevents post-quantum hybrid key exchange"
+              },
+              "fullDescription": {
+                "text": "Post-quantum hybrid key exchange (RFC 10024 X25519MLKEM768) requires TLS 1.3. Permitting TLS 1.2 or older exposes connections to classical-only harvest-now-decrypt-later downgrade."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "LATIS-TLS-002",
+              "name": "ClassicalOnlyTLSKeyExchange",
+              "shortDescription": {
+                "text": "TLS key exchange restricts curves/groups to classical-only algorithms"
+              },
+              "fullDescription": {
+                "text": "Explicit curve or group lists lacking ML-KEM hybrid groups (such as X25519MLKEM768 or SecP384r1MLKEM1024) suppress modern runtime PQC defaults."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "LATIS-SSH-001",
+              "name": "ClassicalOnlySSHKex",
+              "shortDescription": {
+                "text": "OpenSSH KexAlgorithms uses classical-only or out-of-policy key exchange"
+              },
+              "fullDescription": {
+                "text": "OpenSSH daemon/client KexAlgorithms should prefer RFC 10042 mlkem768x25519-sha256."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "LATIS-SSH-002",
+              "name": "ClassicalSSHAuth",
+              "shortDescription": {
+                "text": "OpenSSH host or user key authentication permits quantum-vulnerable algorithms"
+              },
+              "fullDescription": {
+                "text": "HostKeyAlgorithms and PubkeyAcceptedAlgorithms should migrate toward composite ML-DSA (OpenSSH 10.6+) or explicit P-384 / RSA-3072 stopgaps."
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "LATIS-ASYM-001",
+              "name": "WeakAsymmetricAlgorithm",
+              "shortDescription": {
+                "text": "Quantum-vulnerable asymmetric key size or signature algorithm"
+              },
+              "fullDescription": {
+                "text": "NSA PP-26-4956 flags RSA \u003c 3072 bits, non-P-384/P-521 curves (such as P-256/ES256), and classical EdDSA where ML-DSA or P-384/RSA-3072 stopgaps apply."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "LATIS-CERT-001",
+              "name": "QuantumVulnerableCertificate",
+              "shortDescription": {
+                "text": "X.509 certificate uses a quantum-vulnerable key or signature algorithm"
+              },
+              "fullDescription": {
+                "text": "Certificates signed with or containing RSA \u003c 3072 bits or classical P-256/Ed25519 keys should move to ML-DSA (private PKI/mTLS) or P-384/RSA-3072 interim stopgaps."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "LATIS-DEP-001",
+              "name": "RuntimeBelowPQCFloor",
+              "shortDescription": {
+                "text": "Runtime, container image, or cryptographic dependency predates PQC support"
+              },
+              "fullDescription": {
+                "text": "Tracks verified PQC floors: OpenSSL \u003e= 3.5, Go \u003e= 1.24, Node \u003e= 24.7 + jose \u003e= 6.1.0, rustls \u003e= 0.23.27 (aws-lc-rs, not ring), JDK \u003e= 24 / BouncyCastle \u003e= 1.79."
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "LATIS-IAC-001",
+              "name": "CloudIaCClassicalTLSDefault",
+              "shortDescription": {
+                "text": "Infrastructure-as-Code listener uses or silently defaults to classical TLS policy"
+              },
+              "fullDescription": {
+                "text": "AWS ALB/NLB TLS listeners without an explicit ssl_policy silently default to ELBSecurityPolicy-2016-08 instead of ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "LATIS-COMPAT-001",
+              "name": "CrossFilePQCRuntimeMismatch",
+              "shortDescription": {
+                "text": "PQC configuration enabled without matching runtime version floor in repo"
+              },
+              "fullDescription": {
+                "text": "Enabling X25519MLKEM768 or ML-DSA configs while Dockerfiles pin OpenSSL \u003c 3.5 or go.mod pins Go \u003c 1.24 causes compilation or startup crashes."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "LATIS-GATE-001",
+              "name": "PQCTLSDowngradeRegression",
+              "shortDescription": {
+                "text": "Pull request removes or downgrades post-quantum TLS key exchange"
+              },
+              "fullDescription": {
+                "text": "Comparing base vs head posture shows TLS 1.3 hybrid ML-KEM protection was removed or downgraded to TLS 1.2 / classical curves."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "LATIS-GATE-002",
+              "name": "PQCSSHDowngradeRegression",
+              "shortDescription": {
+                "text": "Pull request removes or downgrades post-quantum SSH key exchange"
+              },
+              "fullDescription": {
+                "text": "Comparing base vs head posture shows OpenSSH ML-KEM hybrid key exchange was removed or downgraded to classical-only KEX."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "LATIS-GATE-003",
+              "name": "NewClassicalCryptoIntroduced",
+              "shortDescription": {
+                "text": "Pull request introduces new quantum-vulnerable cryptography"
+              },
+              "fullDescription": {
+                "text": "A new file or change adds quantum-vulnerable asymmetric cryptography without an approved stopgap or waiver."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "LATIS-DEP-001",
+          "level": "warning",
+          "message": {
+            "text": "Go directive 1.22 is below the Go 1.24 PQC TLS floor Remediation: Upgrade go.mod to go 1.24 or newer."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "go.mod"
+                },
+                "region": {
+                  "startLine": 3
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "latisFingerprint/v1": "latis-1111111111111111"
+          }
+        },
+        {
+          "ruleId": "LATIS-COMPAT-001",
+          "level": "error",
+          "message": {
+            "text": "Cross-file build mismatch: Go PQC TLS config (cmd/server/tls.go) references Go 1.24+ symbols, but go.mod pins Go \u003c 1.24 Remediation: Upgrade go.mod and Go builder images to Go \u003e= 1.24."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "cmd/server/tls.go"
+                },
+                "region": {
+                  "startLine": 1
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "latisFingerprint/v1": "latis-2222222222222222"
+          }
+        },
+        {
+          "ruleId": "LATIS-TLS-001",
+          "level": "error",
+          "message": {
+            "text": "TLS MinVersion allows TLS 1.2 Remediation: Set MinVersion: tls.VersionTLS13."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "cmd/server/tls.go"
+                },
+                "region": {
+                  "startLine": 24
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "latisFingerprint/v1": "latis-3333333333333333"
+          }
+        },
+        {
+          "ruleId": "LATIS-SSH-001",
+          "level": "error",
+          "message": {
+            "text": "OpenSSH KexAlgorithms uses classical-only key exchange Remediation: Prefer mlkem768x25519-sha256 in KexAlgorithms."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "infra/ssh/sshd_config"
+                },
+                "region": {
+                  "startLine": 12
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "latisFingerprint/v1": "latis-4444444444444444"
+          }
+        },
+        {
+          "ruleId": "LATIS-CERT-001",
+          "level": "error",
+          "message": {
+            "text": "X.509 certificate uses RSA-2048 (\u003c 3072-bit stopgap minimum)"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "certs/legacy.pem"
+                },
+                "region": {
+                  "startLine": 1
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "latisFingerprint/v1": "latis-5555555555555555"
+          }
+        },
+        {
+          "ruleId": "LATIS-ASYM-001",
+          "level": "error",
+          "message": {
+            "text": "classical JWT signing algorithm 'RS256' is quantum-vulnerable Remediation: Migrate to ML-DSA-65 or an approved P-384/RSA-3072 stopgap."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "pkg/auth/jwt.go"
+                },
+                "region": {
+                  "startLine": 18
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "latisFingerprint/v1": "latis-6666666666666666"
+          }
+        }
+      ]
+    }
+  ]
+}

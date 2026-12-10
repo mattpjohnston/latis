@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/latis-mutate-XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+WORK="$TMP_DIR/repo"
+mkdir -p "$WORK"
+tar --exclude='.git' -C "$ROOT" -cf - . | tar -C "$WORK" -xf -
+cd "$WORK"
+
+TOTAL=0
+KILLED=0
+SURVIVED=0
+ERRORS=0
+RESULTS=()
+
+SECONDS=0
+
+mutate_first() {
+  local file="$1"
+  local old="$2"
+  local new="$3"
+  local out="$file.mutated"
+
+  if ! OLD="$old" NEW="$new" awk '
+    BEGIN {
+      old = ENVIRON["OLD"]
+      new = ENVIRON["NEW"]
+      replaced = 0
+    }
+    {
+      if (!replaced) {
+        idx = index($0, old)
+        if (idx > 0) {
+          $0 = substr($0, 1, idx - 1) new substr($0, idx + length(old))
+          replaced = 1
+        }
+      }
+      print
+    }
+    END {
+      if (!replaced) {
+        exit 42
+      }
+    }
+  ' "$file" >"$out"; then
+    rm -f "$out"
+    return 1
+  fi
+
+  if cmp -s "$file" "$out"; then
+    rm -f "$out"
+    return 1
+  fi
+
+  mv "$out" "$file"
+}
+
+run_mutant() {
+  local id="$1"
+  local file="$2"
+  local old="$3"
+  local new="$4"
+  local pkg="$5"
+  shift 5
+  local extra_args=("$@")
+
+  TOTAL=$((TOTAL + 1))
+
+  if [[ ! -f "$file" ]]; then
+    ERRORS=$((ERRORS + 1))
+    RESULTS+=("$(printf "%-10s %-36s %-32s %s" "[ERROR]" "$id" "$file" "file not found")")
+    return 0
+  fi
+
+  local backup="$file.orig"
+  cp "$file" "$backup"
+
+  if ! mutate_first "$file" "$old" "$new"; then
+    mv "$backup" "$file"
+    ERRORS=$((ERRORS + 1))
+    RESULTS+=("$(printf "%-10s %-36s %-32s %s" "[ERROR]" "$id" "$file" "pattern not found")")
+    return 0
+  fi
+
+  # Verify the mutant still compiles so kills come from test assertions, not compile errors.
+  local compile_log="$TMP_DIR/compile-${id}.log"
+  local test_bin="$TMP_DIR/compile-${id}.test"
+  if ! go test -c -o "$test_bin" "$pkg" >"$compile_log" 2>&1; then
+    rm -f "$test_bin"
+    mv "$backup" "$file"
+    ERRORS=$((ERRORS + 1))
+    local first_err
+    first_err="$(head -n 2 "$compile_log" | tr '\n' ' ')"
+    RESULTS+=("$(printf "%-10s %-36s %-32s %s" "[ERROR]" "$id" "$file" "compile failed: ${first_err}")")
+    return 0
+  fi
+  rm -f "$test_bin"
+
+  local test_log="$TMP_DIR/test-${id}.log"
+  if go test -count=1 "$pkg" ${extra_args[@]+"${extra_args[@]}"} >"$test_log" 2>&1; then
+    SURVIVED=$((SURVIVED + 1))
+    RESULTS+=("$(printf "%-10s %-36s %-32s %s" "[SURVIVED]" "$id" "$file" "tests passed on mutant")")
+  else
+    KILLED=$((KILLED + 1))
+    local fail_test
+    fail_test="$(grep -m1 '^--- FAIL:' "$test_log" | awk '{print $3}' || true)"
+    [[ -z "$fail_test" ]] && fail_test="test failure"
+    RESULTS+=("$(printf "%-10s %-36s %-32s %s" "[KILLED]" "$id" "$file" "caught by ${fail_test}")")
+  fi
+
+  mv "$backup" "$file"
+}
+
+echo "==> Running targeted security-invariant mutation testing in isolated temp workspace"
+
+run_mutant \
+  "policy-rsa-min-bits-boundary" \
+  "internal/policy/policy.go" \
+  "if bits < p.MinRSABits {" \
+  "if bits <= p.MinRSABits {" \
+  "./internal/policy"
+
+run_mutant \
+  "policy-rsa-stopgap-invert" \
+  "internal/policy/policy.go" \
+  "if !p.AllowClassicalStopgap {" \
+  "if p.AllowClassicalStopgap {" \
+  "./internal/policy"
+
+run_mutant \
+  "policy-audit-state-symlink-dir-guard" \
+  "internal/policy/audit_state.go" \
+  "if !dirInfo.IsDir() {" \
+  "if false && !dirInfo.IsDir() {" \
+  "./internal/policy"
+
+run_mutant \
+  "policy-audit-state-asset-skip-guard" \
+  "internal/policy/audit_state.go" \
+  "rec.AssetCount == 0 &&" \
+  "true &&" \
+  "./internal/policy"
+
+run_mutant \
+  "policy-audit-state-trust-monotonic" \
+  "internal/policy/audit_state.go" \
+  "if source == model.EvidenceStatic &&" \
+  "if false && source == model.EvidenceStatic &&" \
+  "./internal/policy"
+
+run_mutant \
+  "scanner-crossfile-openssl-guard" \
+  "internal/scanner/crossfile.go" \
+  "if len(oldOpenSSL) > 0 {" \
+  "if false && len(oldOpenSSL) > 0 {" \
+  "./internal/scanner"
+
+run_mutant \
+  "scanner-crossfile-go-guard" \
+  "internal/scanner/crossfile.go" \
+  "if len(oldGoRuntime) > 0 {" \
+  "if false && len(oldGoRuntime) > 0 {" \
+  "./internal/scanner"
+
+run_mutant \
+  "migrate-challenger-conflict-guard" \
+  "internal/migrate/challenger.go" \
+  "if sawConfirmed && sawRejected {" \
+  "if false && sawConfirmed && sawRejected {" \
+  "./internal/migrate" \
+  "-run" "TestParseChallengerVerdict|TestChallenger"
+
+run_mutant \
+  "diffgate-tls-pqc-kex-removal-guard" \
+  "internal/diffgate/diffgate.go" \
+  "if baseP.TLS.HasHybridKEX && !headP.TLS.HasHybridKEX {" \
+  "if false && baseP.TLS.HasHybridKEX && !headP.TLS.HasHybridKEX {" \
+  "./internal/diffgate"
+
+run_mutant \
+  "diffgate-ssh-pqc-downgrade-guard" \
+  "internal/diffgate/diffgate.go" \
+  "if baseP.SSH.HasMLKEMKEX && !headP.SSH.HasMLKEMKEX {" \
+  "if false && baseP.SSH.HasMLKEMKEX && !headP.SSH.HasMLKEMKEX {" \
+  "./internal/diffgate"
+
+run_mutant \
+  "diffgate-fail-verdict-guard" \
+  "internal/diffgate/diffgate.go" \
+  "if len(regressions) > 0 {" \
+  "if false && len(regressions) > 0 {" \
+  "./internal/diffgate"
+
+elapsed_str="${SECONDS}s"
+
+echo ""
+printf "%-10s %-36s %-32s %s\n" "STATUS" "MUTANT" "FILE" "DETAIL"
+printf "%-10s %-36s %-32s %s\n" "------" "------" "----" "------"
+for line in "${RESULTS[@]}"; do
+  echo "$line"
+done
+
+pct=0
+if [[ "$TOTAL" -gt 0 ]]; then
+  pct=$(( (KILLED * 100) / TOTAL ))
+fi
+echo ""
+echo "Mutation score: ${KILLED}/${TOTAL} (${pct}%) | survived=${SURVIVED} errors=${ERRORS} | elapsed=${elapsed_str}"
+
+if [[ "$SURVIVED" -gt 0 || "$ERRORS" -gt 0 || "$KILLED" -ne "$TOTAL" ]]; then
+  echo "FAIL: mutation testing did not kill 100% of mutants" >&2
+  exit 1
+fi

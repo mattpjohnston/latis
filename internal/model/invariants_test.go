@@ -1,0 +1,498 @@
+package model_test
+
+import (
+	"testing"
+
+	"github.com/mattpjohnston/latis/internal/model"
+)
+
+func TestEnumIsValid(t *testing.T) {
+	t.Parallel()
+
+	t.Run("GateStatus", func(t *testing.T) {
+		t.Parallel()
+		for _, v := range []model.GateStatus{model.GatePass, model.GateFail} {
+			if !v.IsValid() {
+				t.Errorf("GateStatus(%q).IsValid() = false, want true", v)
+			}
+		}
+		for _, v := range []model.GateStatus{"", "pass", "fail", "UNKNOWN"} {
+			if v.IsValid() {
+				t.Errorf("GateStatus(%q).IsValid() = true, want false", v)
+			}
+		}
+	})
+
+	t.Run("FeedbackStatus", func(t *testing.T) {
+		t.Parallel()
+		for _, v := range []model.FeedbackStatus{
+			model.FeedbackUseful,
+			model.FeedbackFalsePos,
+			model.FeedbackUnimportant,
+		} {
+			if !v.IsValid() {
+				t.Errorf("FeedbackStatus(%q).IsValid() = false, want true", v)
+			}
+		}
+		for _, v := range []model.FeedbackStatus{"", "USEFUL", "ignored", "false-positive"} {
+			if v.IsValid() {
+				t.Errorf("FeedbackStatus(%q).IsValid() = true, want false", v)
+			}
+		}
+	})
+
+	t.Run("AuditStatus", func(t *testing.T) {
+		t.Parallel()
+		for _, v := range []model.AuditStatus{
+			model.AuditConfirmed,
+			model.AuditNeedsValidation,
+			model.AuditRejected,
+		} {
+			if !v.IsValid() {
+				t.Errorf("AuditStatus(%q).IsValid() = false, want true", v)
+			}
+		}
+		for _, v := range []model.AuditStatus{"", "CONFIRMED", "pending", "waived"} {
+			if v.IsValid() {
+				t.Errorf("AuditStatus(%q).IsValid() = true, want false", v)
+			}
+		}
+	})
+
+	t.Run("EvidenceSource", func(t *testing.T) {
+		t.Parallel()
+		for _, v := range []model.EvidenceSource{
+			model.EvidenceStatic,
+			model.EvidenceWire,
+			model.EvidenceRuntime,
+			model.EvidenceChallenger,
+			model.EvidenceHuman,
+		} {
+			if !v.IsValid() {
+				t.Errorf("EvidenceSource(%q).IsValid() = false, want true", v)
+			}
+		}
+		for _, v := range []model.EvidenceSource{"", "WIRE", "manual", "agent"} {
+			if v.IsValid() {
+				t.Errorf("EvidenceSource(%q).IsValid() = true, want false", v)
+			}
+		}
+	})
+
+	t.Run("Posture", func(t *testing.T) {
+		t.Parallel()
+		for _, v := range []model.Posture{
+			model.PosturePQCReady,
+			model.PostureStopgap,
+			model.PostureQuantumSafe,
+			model.PostureQuantumVulnerable,
+		} {
+			if !v.IsValid() {
+				t.Errorf("Posture(%q).IsValid() = false, want true", v)
+			}
+		}
+		for _, v := range []model.Posture{"", "safe", "PQC-READY", "vulnerable"} {
+			if v.IsValid() {
+				t.Errorf("Posture(%q).IsValid() = true, want false", v)
+			}
+		}
+	})
+
+	t.Run("Severity", func(t *testing.T) {
+		t.Parallel()
+		for _, v := range []model.Severity{
+			model.SeverityError,
+			model.SeverityWarning,
+			model.SeverityNote,
+		} {
+			if !v.IsValid() {
+				t.Errorf("Severity(%q).IsValid() = false, want true", v)
+			}
+		}
+		for _, v := range []model.Severity{"", "ERROR", "info", "critical"} {
+			if v.IsValid() {
+				t.Errorf("Severity(%q).IsValid() = true, want false", v)
+			}
+		}
+	})
+}
+
+func validFinding() model.Finding {
+	return model.Finding{
+		Fingerprint:    "latis-0123456789abcdef",
+		RuleID:         "LATIS-TLS-001",
+		File:           "nginx.conf",
+		Line:           12,
+		Message:        "TLS 1.2 permitted",
+		Severity:       model.SeverityError,
+		Posture:        model.PostureQuantumVulnerable,
+		Feedback:       model.FeedbackUseful,
+		AuditStatus:    model.AuditConfirmed,
+		EvidenceSource: model.EvidenceWire,
+	}
+}
+
+func validAsset(bomRef string) model.Asset {
+	return model.Asset{
+		BomRef:           bomRef,
+		Name:             "X25519MLKEM768",
+		AssetType:        "algorithm",
+		File:             "nginx.conf",
+		Line:             14,
+		Posture:          model.PosturePQCReady,
+		NISTQuantumLevel: 3,
+	}
+}
+
+func TestFindingValidateInvariants(t *testing.T) {
+	t.Parallel()
+
+	t.Run("valid with optional fields populated", func(t *testing.T) {
+		t.Parallel()
+		if err := validFinding().ValidateInvariants(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("valid with optional fields empty and line zero", func(t *testing.T) {
+		t.Parallel()
+		f := validFinding()
+		f.Line = 0
+		f.Feedback = ""
+		f.AuditStatus = ""
+		f.EvidenceSource = ""
+		if err := f.ValidateInvariants(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	cases := []struct {
+		name   string
+		mutate func(*model.Finding)
+	}{
+		{
+			name:   "empty rule_id",
+			mutate: func(f *model.Finding) { f.RuleID = "   " },
+		},
+		{
+			name:   "empty fingerprint",
+			mutate: func(f *model.Finding) { f.Fingerprint = "" },
+		},
+		{
+			name:   "empty file",
+			mutate: func(f *model.Finding) { f.File = "\t" },
+		},
+		{
+			name:   "negative line",
+			mutate: func(f *model.Finding) { f.Line = -1 },
+		},
+		{
+			name:   "empty message",
+			mutate: func(f *model.Finding) { f.Message = "  " },
+		},
+		{
+			name:   "invalid severity",
+			mutate: func(f *model.Finding) { f.Severity = model.Severity("critical") },
+		},
+		{
+			name:   "invalid posture",
+			mutate: func(f *model.Finding) { f.Posture = model.Posture("legacy") },
+		},
+		{
+			name:   "invalid feedback",
+			mutate: func(f *model.Finding) { f.Feedback = model.FeedbackStatus("muted") },
+		},
+		{
+			name:   "invalid audit_status",
+			mutate: func(f *model.Finding) { f.AuditStatus = model.AuditStatus("pending") },
+		},
+		{
+			name:   "half_populated_audit_status_without_evidence",
+			mutate: func(f *model.Finding) { f.AuditStatus = model.AuditConfirmed; f.EvidenceSource = "" },
+		},
+		{
+			name:   "half_populated_evidence_without_audit_status",
+			mutate: func(f *model.Finding) { f.AuditStatus = ""; f.EvidenceSource = model.EvidenceWire },
+		},
+		{
+			name:   "invalid evidence_source",
+			mutate: func(f *model.Finding) { f.EvidenceSource = model.EvidenceSource("guess") },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := validFinding()
+			tc.mutate(&f)
+			if err := f.ValidateInvariants(); err == nil {
+				t.Fatalf("expected ValidateInvariants error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestAssetValidateInvariants(t *testing.T) {
+	t.Parallel()
+
+	t.Run("valid boundary values", func(t *testing.T) {
+		t.Parallel()
+		for _, lvl := range []int{0, 1, 2, 3, 5} {
+			a := validAsset("crypto/alg/1")
+			a.Line = 0
+			a.NISTQuantumLevel = lvl
+			if err := a.ValidateInvariants(); err != nil {
+				t.Fatalf("NIST level %d: unexpected error: %v", lvl, err)
+			}
+		}
+	})
+
+	cases := []struct {
+		name   string
+		mutate func(*model.Asset)
+	}{
+		{
+			name:   "empty bom_ref",
+			mutate: func(a *model.Asset) { a.BomRef = " " },
+		},
+		{
+			name:   "empty name",
+			mutate: func(a *model.Asset) { a.Name = "" },
+		},
+		{
+			name:   "empty asset_type",
+			mutate: func(a *model.Asset) { a.AssetType = "\n" },
+		},
+		{
+			name:   "empty file",
+			mutate: func(a *model.Asset) { a.File = "" },
+		},
+		{
+			name:   "negative line",
+			mutate: func(a *model.Asset) { a.Line = -2 },
+		},
+		{
+			name:   "invalid posture",
+			mutate: func(a *model.Asset) { a.Posture = model.Posture("unknown") },
+		},
+		{
+			name:   "negative NIST quantum level",
+			mutate: func(a *model.Asset) { a.NISTQuantumLevel = -1 },
+		},
+		{
+			name:   "NIST quantum level above 5",
+			mutate: func(a *model.Asset) { a.NISTQuantumLevel = 6 },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			a := validAsset("crypto/alg/1")
+			tc.mutate(&a)
+			if err := a.ValidateInvariants(); err == nil {
+				t.Fatalf("expected ValidateInvariants error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestScanResultValidateInvariants(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil scan result fails", func(t *testing.T) {
+		t.Parallel()
+		var r *model.ScanResult
+		if err := r.ValidateInvariants(); err == nil {
+			t.Fatal("expected error for nil ScanResult, got nil")
+		}
+	})
+
+	t.Run("valid scan result passes", func(t *testing.T) {
+		t.Parallel()
+		r := &model.ScanResult{
+			Repo:           ".",
+			Policy:         "nsa-hybrid-2026",
+			FilesScanned:   10,
+			CertsInspected: 2,
+			ActiveFindings: []model.Finding{validFinding()},
+			ExemptedCount:  1,
+			TestSuppressed: 3,
+			FeedbackMuted:  1,
+			AuditSkipped:   4,
+			Assets: []model.Asset{
+				validAsset("crypto/alg/1"),
+				validAsset("crypto/alg/2"),
+			},
+		}
+		if err := r.ValidateInvariants(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	cases := []struct {
+		name   string
+		mutate func(*model.ScanResult)
+	}{
+		{
+			name:   "negative FilesScanned",
+			mutate: func(r *model.ScanResult) { r.FilesScanned = -1 },
+		},
+		{
+			name:   "negative CertsInspected",
+			mutate: func(r *model.ScanResult) { r.CertsInspected = -1 },
+		},
+		{
+			name:   "negative ExemptedCount",
+			mutate: func(r *model.ScanResult) { r.ExemptedCount = -1 },
+		},
+		{
+			name:   "negative TestSuppressed",
+			mutate: func(r *model.ScanResult) { r.TestSuppressed = -1 },
+		},
+		{
+			name:   "negative FeedbackMuted",
+			mutate: func(r *model.ScanResult) { r.FeedbackMuted = -1 },
+		},
+		{
+			name:   "negative AuditSkipped",
+			mutate: func(r *model.ScanResult) { r.AuditSkipped = -1 },
+		},
+		{
+			name: "exempted finding in ActiveFindings",
+			mutate: func(r *model.ScanResult) {
+				f := validFinding()
+				f.Exempted = true
+				r.ActiveFindings = []model.Finding{f}
+			},
+		},
+		{
+			name: "invalid finding in ActiveFindings",
+			mutate: func(r *model.ScanResult) {
+				f := validFinding()
+				f.Severity = model.Severity("bogus")
+				r.ActiveFindings = []model.Finding{f}
+			},
+		},
+		{
+			name: "invalid asset in Assets",
+			mutate: func(r *model.ScanResult) {
+				a := validAsset("crypto/alg/1")
+				a.NISTQuantumLevel = 9
+				r.Assets = []model.Asset{a}
+			},
+		},
+		{
+			name: "duplicate BomRef in Assets",
+			mutate: func(r *model.ScanResult) {
+				r.Assets = []model.Asset{
+					validAsset("crypto/alg/dup"),
+					validAsset("crypto/alg/dup"),
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := &model.ScanResult{
+				FilesScanned: 1,
+				Assets:       []model.Asset{validAsset("crypto/alg/1")},
+			}
+			tc.mutate(r)
+			if err := r.ValidateInvariants(); err == nil {
+				t.Fatalf("expected ValidateInvariants error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestDiffResultValidateInvariants(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil diff result fails", func(t *testing.T) {
+		t.Parallel()
+		var d *model.DiffResult
+		if err := d.ValidateInvariants(); err == nil {
+			t.Fatal("expected error for nil DiffResult, got nil")
+		}
+	})
+
+	t.Run("valid GatePass with zero regressions", func(t *testing.T) {
+		t.Parallel()
+		d := &model.DiffResult{
+			GateStatus:   model.GatePass,
+			Regressions:  nil,
+			CompatIssues: []model.Finding{validFinding()},
+		}
+		if err := d.ValidateInvariants(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("valid GateFail with regressions", func(t *testing.T) {
+		t.Parallel()
+		d := &model.DiffResult{
+			GateStatus:  model.GateFail,
+			Regressions: []model.Finding{validFinding()},
+		}
+		if err := d.ValidateInvariants(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	cases := []struct {
+		name string
+		diff model.DiffResult
+	}{
+		{
+			name: "invalid GateStatus",
+			diff: model.DiffResult{
+				GateStatus: model.GateStatus("UNKNOWN"),
+			},
+		},
+		{
+			name: "GatePass with regressions",
+			diff: model.DiffResult{
+				GateStatus:  model.GatePass,
+				Regressions: []model.Finding{validFinding()},
+			},
+		},
+		{
+			name: "GateFail with zero regressions",
+			diff: model.DiffResult{
+				GateStatus:  model.GateFail,
+				Regressions: nil,
+			},
+		},
+		{
+			name: "invalid finding in Regressions",
+			diff: model.DiffResult{
+				GateStatus: model.GateFail,
+				Regressions: []model.Finding{
+					{RuleID: "LATIS-GATE-001"},
+				},
+			},
+		},
+		{
+			name: "invalid finding in CompatIssues",
+			diff: model.DiffResult{
+				GateStatus: model.GatePass,
+				CompatIssues: []model.Finding{
+					{RuleID: "LATIS-COMPAT-001"},
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := tc.diff
+			if err := d.ValidateInvariants(); err == nil {
+				t.Fatalf("expected ValidateInvariants error for %s, got nil", tc.name)
+			}
+		})
+	}
+}

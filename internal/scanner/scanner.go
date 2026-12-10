@@ -265,6 +265,19 @@ func evaluateFilesWithAuditState(
 		}
 		return active[i].RuleID < active[j].RuleID
 	})
+	assetIdxByRef := make(map[string]int, len(assets))
+	dedupAssets := make([]model.Asset, 0, len(assets))
+	for _, a := range assets {
+		if idx, exists := assetIdxByRef[a.BomRef]; exists {
+			if assetPostureSeverityRank(a.Posture) > assetPostureSeverityRank(dedupAssets[idx].Posture) {
+				dedupAssets[idx] = a
+			}
+			continue
+		}
+		assetIdxByRef[a.BomRef] = len(dedupAssets)
+		dedupAssets = append(dedupAssets, a)
+	}
+	assets = dedupAssets
 	sort.Slice(assets, func(i, j int) bool {
 		return assets[i].BomRef < assets[j].BomRef
 	})
@@ -424,6 +437,21 @@ func (c *fileExemptionCache) lookup(lineNo int) (bool, string) {
 	ex, note := hasInlineExemption(c.lines[lineNo-1])
 	c.cache[lineNo] = lineExemption{exempt: ex, note: note}
 	return ex, note
+}
+
+func assetPostureSeverityRank(p model.Posture) int {
+	switch p {
+	case model.PostureQuantumVulnerable:
+		return 3
+	case model.PostureStopgap:
+		return 2
+	case model.PostureQuantumSafe:
+		return 1
+	case model.PosturePQCReady:
+		return 0
+	default:
+		return 0
+	}
 }
 
 func gitHeadSHA(ctx context.Context, repoRoot string) string {
