@@ -1,0 +1,184 @@
+package model
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// IsValid reports whether s is a defined GateStatus enum value.
+func (s GateStatus) IsValid() bool {
+	switch s {
+	case GatePass, GateFail:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValid reports whether s is a defined FeedbackStatus enum value.
+func (s FeedbackStatus) IsValid() bool {
+	switch s {
+	case FeedbackUseful, FeedbackFalsePos, FeedbackUnimportant:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValid reports whether s is a defined AuditStatus enum value.
+func (s AuditStatus) IsValid() bool {
+	switch s {
+	case AuditConfirmed, AuditNeedsValidation, AuditRejected:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValid reports whether s is a defined EvidenceSource enum value.
+func (s EvidenceSource) IsValid() bool {
+	switch s {
+	case EvidenceStatic, EvidenceWire, EvidenceRuntime, EvidenceChallenger, EvidenceHuman:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValid reports whether p is a defined Posture enum value.
+func (p Posture) IsValid() bool {
+	switch p {
+	case PosturePQCReady, PostureStopgap, PostureQuantumSafe, PostureQuantumVulnerable:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValid reports whether s is a defined Severity enum value.
+func (s Severity) IsValid() bool {
+	switch s {
+	case SeverityError, SeverityWarning, SeverityNote:
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidateInvariants checks runtime domain invariants on a Finding.
+func (f Finding) ValidateInvariants() error {
+	if strings.TrimSpace(string(f.RuleID)) == "" {
+		return errors.New("finding invariant violated: empty rule_id")
+	}
+	if strings.TrimSpace(string(f.Fingerprint)) == "" {
+		return fmt.Errorf("finding invariant violated (%s): empty fingerprint", f.RuleID)
+	}
+	if strings.TrimSpace(f.File) == "" {
+		return fmt.Errorf("finding invariant violated (%s): empty file", f.RuleID)
+	}
+	if f.Line < 0 {
+		return fmt.Errorf("finding invariant violated (%s at %s): negative line %d", f.RuleID, f.File, f.Line)
+	}
+	if strings.TrimSpace(f.Message) == "" {
+		return fmt.Errorf("finding invariant violated (%s at %s): empty message", f.RuleID, f.File)
+	}
+	if !f.Severity.IsValid() {
+		return fmt.Errorf("finding invariant violated (%s): invalid severity %q", f.RuleID, f.Severity)
+	}
+	if !f.Posture.IsValid() {
+		return fmt.Errorf("finding invariant violated (%s): invalid posture %q", f.RuleID, f.Posture)
+	}
+	if f.Feedback != "" && !f.Feedback.IsValid() {
+		return fmt.Errorf("finding invariant violated (%s): invalid feedback %q", f.RuleID, f.Feedback)
+	}
+	if f.AuditStatus != "" && !f.AuditStatus.IsValid() {
+		return fmt.Errorf("finding invariant violated (%s): invalid audit_status %q", f.RuleID, f.AuditStatus)
+	}
+	if f.EvidenceSource != "" && !f.EvidenceSource.IsValid() {
+		return fmt.Errorf("finding invariant violated (%s): invalid evidence_source %q", f.RuleID, f.EvidenceSource)
+	}
+	return nil
+}
+
+// ValidateInvariants checks runtime domain invariants on an Asset.
+func (a Asset) ValidateInvariants() error {
+	if strings.TrimSpace(a.BomRef) == "" {
+		return errors.New("asset invariant violated: empty bom_ref")
+	}
+	if strings.TrimSpace(a.Name) == "" {
+		return fmt.Errorf("asset invariant violated (%s): empty name", a.BomRef)
+	}
+	if strings.TrimSpace(a.AssetType) == "" {
+		return fmt.Errorf("asset invariant violated (%s): empty asset_type", a.BomRef)
+	}
+	if strings.TrimSpace(a.File) == "" {
+		return fmt.Errorf("asset invariant violated (%s): empty file", a.BomRef)
+	}
+	if a.Line < 0 {
+		return fmt.Errorf("asset invariant violated (%s): negative line %d", a.BomRef, a.Line)
+	}
+	if !a.Posture.IsValid() {
+		return fmt.Errorf("asset invariant violated (%s): invalid posture %q", a.BomRef, a.Posture)
+	}
+	if a.NISTQuantumLevel < 0 || a.NISTQuantumLevel > 5 {
+		return fmt.Errorf("asset invariant violated (%s): out-of-range NIST quantum level %d", a.BomRef, a.NISTQuantumLevel)
+	}
+	return nil
+}
+
+// ValidateInvariants checks runtime domain invariants on a ScanResult.
+func (r *ScanResult) ValidateInvariants() error {
+	if r == nil {
+		return errors.New("scan result invariant violated: nil ScanResult")
+	}
+	if r.FilesScanned < 0 || r.CertsInspected < 0 || r.ExemptedCount < 0 || r.TestSuppressed < 0 || r.FeedbackMuted < 0 || r.AuditSkipped < 0 {
+		return errors.New("scan result invariant violated: negative counter")
+	}
+	for i, f := range r.ActiveFindings {
+		if f.Exempted {
+			return fmt.Errorf("scan result invariant violated: active finding %d (%s) is marked exempted", i, f.Fingerprint)
+		}
+		if err := f.ValidateInvariants(); err != nil {
+			return fmt.Errorf("active finding %d: %w", i, err)
+		}
+	}
+	seenRefs := make(map[string]struct{}, len(r.Assets))
+	for i, a := range r.Assets {
+		if err := a.ValidateInvariants(); err != nil {
+			return fmt.Errorf("asset %d: %w", i, err)
+		}
+		if _, dup := seenRefs[a.BomRef]; dup {
+			return fmt.Errorf("scan result invariant violated: duplicate asset bom_ref %q", a.BomRef)
+		}
+		seenRefs[a.BomRef] = struct{}{}
+	}
+	return nil
+}
+
+// ValidateInvariants checks runtime domain invariants on a DiffResult.
+func (d *DiffResult) ValidateInvariants() error {
+	if d == nil {
+		return errors.New("diff result invariant violated: nil DiffResult")
+	}
+	if !d.GateStatus.IsValid() {
+		return fmt.Errorf("diff result invariant violated: invalid gate_status %q", d.GateStatus)
+	}
+	if d.GateStatus == GatePass && len(d.Regressions) > 0 {
+		return fmt.Errorf("diff result invariant violated: GatePass with %d regressions", len(d.Regressions))
+	}
+	if d.GateStatus == GateFail && len(d.Regressions) == 0 {
+		return errors.New("diff result invariant violated: GateFail with zero regressions")
+	}
+	for i, f := range d.Regressions {
+		if err := f.ValidateInvariants(); err != nil {
+			return fmt.Errorf("regression %d: %w", i, err)
+		}
+	}
+	for i, f := range d.CompatIssues {
+		if err := f.ValidateInvariants(); err != nil {
+			return fmt.Errorf("compat issue %d: %w", i, err)
+		}
+	}
+	return nil
+}
