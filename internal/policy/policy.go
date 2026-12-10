@@ -33,6 +33,8 @@ type Policy struct {
 	MinGoMinor              int // Go 1.<MinGoMinor>
 	MinOpenSSLMinor         int // OpenSSL 3.<MinOpenSSLMinor>
 	MinAlpineMinor          int // Alpine 3.<MinAlpineMinor>
+	MinOpenSSHMajor         int // OpenSSH <MinOpenSSHMajor>.<MinOpenSSHMinor> for 10.6+ features
+	MinOpenSSHMinor         int
 	MinNodeMajor            int
 	MinNodeMLDSAMinor       int // Node 24.<MinNodeMLDSAMinor>
 	MinJoseMajor            int
@@ -56,6 +58,8 @@ func Default(name string) (Policy, error) {
 		MinGoMinor:              24,
 		MinOpenSSLMinor:         5,
 		MinAlpineMinor:          22,
+		MinOpenSSHMajor:         10,
+		MinOpenSSHMinor:         6,
 		MinNodeMajor:            24,
 		MinNodeMLDSAMinor:       7,
 		MinJoseMajor:            6,
@@ -105,7 +109,8 @@ func Default(name string) (Policy, error) {
 type Decision struct {
 	Posture   model.Posture
 	NISTLevel int
-	Reason    string // non-empty when the asset violates policy
+	Severity  model.Severity // optional severity override when non-empty
+	Reason    string         // non-empty when the asset violates policy
 }
 
 // EvaluateRSA classifies an RSA key length under this policy.
@@ -380,8 +385,62 @@ func (p Policy) EvaluateAWSKMSSpec(spec string) Decision {
 	}
 }
 
+func isObsoleteSSHMLDSA(tok string) bool {
+	t := strings.ToLower(strings.TrimSpace(tok))
+	return strings.Contains(t, "mldsa") &&
+		strings.HasSuffix(t, "@openssh.com") &&
+		!strings.HasSuffix(t, "-cert-v01@openssh.com")
+}
+
+// IsValidSSHMLDSA reports whether tok names a valid OpenSSH 10.6+ ML-DSA signature
+// algorithm, excluding obsolete OpenSSH 10.4 experimental @openssh.com names.
+func IsValidSSHMLDSA(tok string) bool {
+	t := strings.ToLower(strings.TrimSpace(tok))
+	return strings.Contains(t, "mldsa") && !isObsoleteSSHMLDSA(t)
+}
+
+// HasValidSSHMLDSA reports whether algList contains at least one valid OpenSSH 10.6+
+// ML-DSA algorithm token and no obsolete experimental @openssh.com ML-DSA names.
+func HasValidSSHMLDSA(algList string) bool {
+	body := strings.TrimLeft(strings.TrimSpace(algList), "+^-")
+	found := false
+	for _, raw := range strings.Split(body, ",") {
+		tok := strings.ToLower(strings.TrimSpace(raw))
+		if tok == "" {
+			continue
+		}
+		if isObsoleteSSHMLDSA(tok) {
+			return false
+		}
+		if IsValidSSHMLDSA(tok) {
+			found = true
+		}
+	}
+	return found
+}
+
+// EvaluateSSHWarnWeakCrypto classifies an OpenSSH WarnWeakCrypto directive value.
+// OpenSSH enables WarnWeakCrypto by default (10.1+ client, 10.6+ server); only an
+// explicit "no" violates policy.
+func (p Policy) EvaluateSSHWarnWeakCrypto(val string) Decision {
+	if strings.EqualFold(strings.TrimSpace(val), "no") {
+		sev := model.SeverityWarning
+		if !p.AllowClassicalStopgap {
+			sev = model.SeverityError
+		}
+		return Decision{
+			Posture:  model.PostureQuantumVulnerable,
+			Severity: sev,
+			Reason:   "WarnWeakCrypto no suppresses OpenSSH warnings and logs for non-post-quantum key agreement",
+		}
+	}
+	return Decision{}
+}
+
 type sshAlgListSummary struct {
 	modifier          string
+	hasObsoleteMLDSA  bool
+	obsoleteMLDSA     []string
 	hasWeak           bool
 	hasMLDSA          bool
 	mldsaLevel        int
@@ -394,17 +453,21 @@ type sshAlgListSummary struct {
 func scanSSHAlgList(algList string) sshAlgListSummary {
 	var s sshAlgListSummary
 	trimmed := strings.TrimSpace(algList)
+	body := algList
 	if strings.HasPrefix(trimmed, "+") || strings.HasPrefix(trimmed, "^") || strings.HasPrefix(trimmed, "-") {
 		s.modifier = trimmed[:1]
-		return s
+		body = trimmed[1:]
 	}
-	for _, raw := range strings.Split(algList, ",") {
+	for _, raw := range strings.Split(body, ",") {
 		tok := strings.ToLower(strings.TrimSpace(raw))
 		if tok == "" {
 			continue
 		}
 		switch {
-		case strings.Contains(tok, "mldsa"):
+		case isObsoleteSSHMLDSA(tok):
+			s.hasObsoleteMLDSA = true
+			s.obsoleteMLDSA = append(s.obsoleteMLDSA, strings.TrimSpace(raw))
+		case IsValidSSHMLDSA(tok):
 			s.hasMLDSA = true
 			if lvl := sshMLDSALevel(tok); lvl > s.mldsaLevel {
 				s.mldsaLevel = lvl
@@ -427,6 +490,13 @@ func scanSSHAlgList(algList string) sshAlgListSummary {
 // EvaluateSSHHostKey classifies an OpenSSH HostKeyAlgorithms directive value under this policy.
 func (p Policy) EvaluateSSHHostKey(algList string) Decision {
 	s := scanSSHAlgList(algList)
+	if s.hasObsoleteMLDSA {
+		return Decision{
+			Posture:  model.PostureQuantumVulnerable,
+			Severity: model.SeverityError,
+			Reason:   fmt.Sprintf("obsolete experimental OpenSSH 10.4 @openssh.com ML-DSA algorithm(s) removed in OpenSSH 10.6 (%s); regenerate keys and migrate to suffix-less ssh-mldsa44-ed25519", strings.Join(s.obsoleteMLDSA, ", ")),
+		}
+	}
 	if s.modifier != "" {
 		return Decision{
 			Posture: model.PostureQuantumVulnerable,
@@ -469,6 +539,13 @@ func (p Policy) EvaluateSSHHostKey(algList string) Decision {
 // EvaluateSSHPubkey classifies an OpenSSH PubkeyAcceptedAlgorithms directive value under this policy.
 func (p Policy) EvaluateSSHPubkey(algList string) Decision {
 	s := scanSSHAlgList(algList)
+	if s.hasObsoleteMLDSA {
+		return Decision{
+			Posture:  model.PostureQuantumVulnerable,
+			Severity: model.SeverityError,
+			Reason:   fmt.Sprintf("obsolete experimental OpenSSH 10.4 @openssh.com ML-DSA algorithm(s) removed in OpenSSH 10.6 (%s); regenerate keys and migrate to suffix-less ssh-mldsa44-ed25519", strings.Join(s.obsoleteMLDSA, ", ")),
+		}
+	}
 	if s.modifier != "" {
 		return Decision{
 			Posture: model.PostureQuantumVulnerable,

@@ -125,6 +125,7 @@ const (
 	NeedOpenSSL35   RuntimeNeed = 1 << iota // Proxy config requires OpenSSL >= 3.5 hybrid groups
 	NeedGo124                               // Go source references Go 1.24+ PQC TLS symbols
 	NeedMLDSADecode                         // Certificate requires OpenSSL >= 3.5 to decode ML-DSA
+	NeedOpenSSH106                          // OpenSSH config uses OpenSSH >= 10.6 directives or algorithms
 )
 
 // Has reports whether n contains flag.
@@ -138,6 +139,7 @@ const (
 	PinOpenSSLPre35   RuntimePin = 1 << iota // Dockerfile or base image ships OpenSSL < 3.5
 	PinGoModPre124                           // go.mod targets Go < 1.24
 	PinDockerGoPre124                        // Dockerfile targets golang < 1.24
+	PinOpenSSHPre106                         // Dockerfile pins OpenSSH < 10.6
 )
 
 // Has reports whether p contains flag.
@@ -153,14 +155,15 @@ type TLSState struct {
 
 // SSHState summarizes parsed OpenSSH key-exchange and authentication posture for a single file.
 type SSHState struct {
-	HasMLKEMKEX         bool
-	HasClassicalOnlyKEX bool
-	HasCompliantHostKey bool
-	HasCompliantPubkey  bool
-	HasWeakAuth         bool
-	PubkeyOmitted       bool
-	HasInclude          bool
-	HasControlChar      bool
+	HasMLKEMKEX               bool
+	HasClassicalOnlyKEX       bool
+	HasCompliantHostKey       bool
+	HasCompliantPubkey        bool
+	HasWeakAuth               bool
+	HasWarnWeakCryptoDisabled bool
+	PubkeyOmitted             bool
+	HasInclude                bool
+	HasControlChar            bool
 }
 
 // IaCState summarizes CloudFormation/IaC condition state for remediation verification.

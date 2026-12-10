@@ -229,3 +229,58 @@ func TestQuantumLeap2027PolicyProfile(t *testing.T) {
 		t.Fatalf("12000B flight should be high risk, got (%q, %v)", risk, warn)
 	}
 }
+
+func TestOpenSSH106PolicyEvaluators(t *testing.T) {
+	hybrid, err := policy.Default("nsa-hybrid-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ql, err := policy.Default("quantum-leap-2027")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cnsa, err := policy.Default("cnsa-2.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if policy.IsValidSSHMLDSA("ssh-mldsa44-ed25519@openssh.com") {
+		t.Fatal("obsolete 10.4 @openssh.com ML-DSA name must not be valid")
+	}
+	if !policy.IsValidSSHMLDSA("ssh-mldsa44-ed25519") {
+		t.Fatal("suffix-less 10.6 ssh-mldsa44-ed25519 must be valid")
+	}
+	if !policy.IsValidSSHMLDSA("ssh-mldsa44-ed25519-cert-v01@openssh.com") {
+		t.Fatal("OpenSSH certificate type -cert-v01@openssh.com must remain valid")
+	}
+	if policy.HasValidSSHMLDSA("ssh-mldsa44-ed25519,ssh-mldsa44-ed25519@openssh.com") {
+		t.Fatal("mixed list with obsolete @openssh.com ML-DSA must fail closed")
+	}
+
+	for _, pol := range []policy.Policy{hybrid, ql, cnsa} {
+		for _, alg := range []string{
+			"ssh-mldsa44-ed25519@openssh.com",
+			"+ssh-mldsa44-ed25519@openssh.com",
+			"ssh-mldsa44-ed25519,ssh-mldsa44-ed25519@openssh.com",
+		} {
+			if d := pol.EvaluateSSHHostKey(alg); d.Reason == "" || d.Severity != model.SeverityError || d.Posture != model.PostureQuantumVulnerable {
+				t.Fatalf("%s EvaluateSSHHostKey(%q) = %+v, want error quantum-vulnerable", pol.Profile, alg, d)
+			}
+			if d := pol.EvaluateSSHPubkey(alg); d.Reason == "" || d.Severity != model.SeverityError || d.Posture != model.PostureQuantumVulnerable {
+				t.Fatalf("%s EvaluateSSHPubkey(%q) = %+v, want error quantum-vulnerable", pol.Profile, alg, d)
+			}
+		}
+
+		if d := pol.EvaluateSSHWarnWeakCrypto("yes"); d.Reason != "" {
+			t.Fatalf("%s WarnWeakCrypto yes should not violate policy, got %+v", pol.Profile, d)
+		}
+		dNo := pol.EvaluateSSHWarnWeakCrypto("no")
+		wantSev := model.SeverityWarning
+		if !pol.AllowClassicalStopgap {
+			wantSev = model.SeverityError
+		}
+		if dNo.Reason == "" || dNo.Posture != model.PostureQuantumVulnerable || dNo.Severity != wantSev {
+			t.Fatalf("%s EvaluateSSHWarnWeakCrypto(no) = %+v, want severity %s quantum-vulnerable", pol.Profile, dNo, wantSev)
+		}
+	}
+}

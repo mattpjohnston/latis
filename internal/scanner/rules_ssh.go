@@ -115,6 +115,22 @@ func parseSSHDirective(line string) (keyword, value string, ok bool) {
 	return keyword, value, true
 }
 
+func isSSHServerConfigPath(relPath string) bool {
+	lower := strings.ToLower(filepath.ToSlash(relPath))
+	base := path.Base(lower)
+	return strings.HasPrefix(base, "sshd_config") ||
+		strings.HasPrefix(lower, "sshd_config.d/") ||
+		strings.Contains(lower, "/sshd_config.d/")
+}
+
+func sshAuthFindingSeverity(pol policy.Policy, d policy.Decision) model.Severity {
+	sev := pol.AuthFindingSeverity(model.SeverityWarning)
+	if d.Severity == model.SeverityError {
+		return model.SeverityError
+	}
+	return sev
+}
+
 type sshEvalState struct {
 	hasAnySSHDirective       bool
 	hasGlobalPubkeyDirective bool
@@ -122,6 +138,8 @@ type sshEvalState struct {
 	seenGlobalKex            bool
 	seenGlobalHostKey        bool
 	seenGlobalPubkey         bool
+	seenGlobalCASig          bool
+	seenGlobalWarnWeakCrypto bool
 }
 
 func scanSSHConfig(relPath string, lines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset) {
@@ -148,6 +166,7 @@ func evalSSHDirectives(
 ) {
 	isTest := isTestPath(relPath)
 	inMatchBlock := parentInMatch
+	inScopedHostBlock := false
 
 	for idx, line := range lines {
 		lineNo := idx + 1
@@ -173,6 +192,10 @@ func evalSSHDirectives(
 		}
 		if kw == "match" {
 			inMatchBlock = true
+			continue
+		}
+		if kw == "host" {
+			inScopedHostBlock = strings.TrimSpace(val) != "*"
 			continue
 		}
 		exempt, exemptNote := hasInlineExemption(line)
@@ -264,14 +287,18 @@ func evalSSHDirectives(
 
 		case "hostkeyalgorithms":
 			state.hasAnySSHDirective = true
-			isFirstGlobal := !inMatchBlock && !state.seenGlobalHostKey
+			isScoped := inMatchBlock || inScopedHostBlock
+			isFirstGlobal := !isScoped && !state.seenGlobalHostKey
 			if isFirstGlobal {
 				state.seenGlobalHostKey = true
 			}
 			// OpenSSH first-value-wins: ignore duplicate global directives after the first one
 			// in the main file, while still inspecting included files to fail closed on weak drop-ins.
-			if !inMatchBlock && !isFirstGlobal && !isIncluded {
+			if !isScoped && !isFirstGlobal && !isIncluded {
 				continue
+			}
+			if policy.HasValidSSHMLDSA(val) {
+				fp.Needs |= model.NeedOpenSSH106
 			}
 			d := pol.EvaluateSSHHostKey(val)
 			if assets != nil {
@@ -294,7 +321,7 @@ func evalSSHDirectives(
 					Line:        lineNo,
 					Message:     fmt.Sprintf("OpenSSH HostKeyAlgorithms permits %s", d.Reason),
 					Remediation: "Migrate to OpenSSH 10.6+ composite `ssh-mldsa44-ed25519` / `ssh-mldsa87-p384`, or use `ecdsa-sha2-nistp384` / verified 3072-bit RSA stopgap where peers lag.",
-					Severity:    pol.AuthFindingSeverity(model.SeverityWarning),
+					Severity:    sshAuthFindingSeverity(pol, d),
 					Posture:     d.Posture,
 					Exempted:    exempt,
 					ExemptNote:  exemptNote,
@@ -306,13 +333,17 @@ func evalSSHDirectives(
 
 		case "pubkeyacceptedalgorithms", "pubkeyacceptedkeytypes":
 			state.hasAnySSHDirective = true
-			isFirstGlobal := !inMatchBlock && !state.seenGlobalPubkey
+			isScoped := inMatchBlock || inScopedHostBlock
+			isFirstGlobal := !isScoped && !state.seenGlobalPubkey
 			if isFirstGlobal {
 				state.seenGlobalPubkey = true
 				state.hasGlobalPubkeyDirective = true
 			}
-			if !inMatchBlock && !isFirstGlobal && !isIncluded {
+			if !isScoped && !isFirstGlobal && !isIncluded {
 				continue
+			}
+			if policy.HasValidSSHMLDSA(val) {
+				fp.Needs |= model.NeedOpenSSH106
 			}
 			d := pol.EvaluateSSHPubkey(val)
 			if assets != nil {
@@ -335,7 +366,7 @@ func evalSSHDirectives(
 					Line:        lineNo,
 					Message:     fmt.Sprintf("OpenSSH PubkeyAcceptedAlgorithms permits %s", d.Reason),
 					Remediation: "Pin `PubkeyAcceptedAlgorithms` to composite ML-DSA (OpenSSH 10.6+) or `ecdsa-sha2-nistp384` interim stopgap.",
-					Severity:    pol.AuthFindingSeverity(model.SeverityWarning),
+					Severity:    sshAuthFindingSeverity(pol, d),
 					Posture:     d.Posture,
 					Exempted:    exempt,
 					ExemptNote:  exemptNote,
@@ -343,6 +374,79 @@ func evalSSHDirectives(
 				})
 			} else if isFirstGlobal && allowPositive && pol.IsCompliantPosture(d.Posture) {
 				fp.SSH.HasCompliantPubkey = true
+			}
+
+		case "casignaturealgorithms":
+			state.hasAnySSHDirective = true
+			isScoped := inMatchBlock || inScopedHostBlock
+			isFirstGlobal := !isScoped && !state.seenGlobalCASig
+			if isFirstGlobal {
+				state.seenGlobalCASig = true
+			}
+			if !isScoped && !isFirstGlobal && !isIncluded {
+				continue
+			}
+			if policy.HasValidSSHMLDSA(val) {
+				fp.Needs |= model.NeedOpenSSH106
+			}
+			d := pol.EvaluateSSHHostKey(val)
+			if assets != nil {
+				*assets = append(*assets, model.Asset{
+					BomRef:    fmt.Sprintf("alg:%s:%d:ssh-casig", relPath, lineNo),
+					Name:      val,
+					AssetType: "algorithm",
+					Primitive: "signature",
+					File:      relPath,
+					Line:      lineNo,
+					Posture:   d.Posture,
+				})
+			}
+			if d.Reason != "" {
+				fp.SSH.HasWeakAuth = true
+				fp.Findings = append(fp.Findings, model.Finding{
+					Fingerprint: policy.Fingerprint(policy.RuleSSHAuth, relPath, "ssh-casig:"+val),
+					RuleID:      policy.RuleSSHAuth,
+					File:        relPath,
+					Line:        lineNo,
+					Message:     fmt.Sprintf("OpenSSH CASignatureAlgorithms permits %s", d.Reason),
+					Remediation: "Pin `CASignatureAlgorithms` to OpenSSH 10.6p2+ `ssh-mldsa44-ed25519` or an approved `ecdsa-sha2-nistp384` interim stopgap.",
+					Severity:    sshAuthFindingSeverity(pol, d),
+					Posture:     d.Posture,
+					Exempted:    exempt,
+					ExemptNote:  exemptNote,
+					IsTest:      isTest,
+				})
+			}
+
+		case "warnweakcrypto":
+			state.hasAnySSHDirective = true
+			if isSSHServerConfigPath(relPath) {
+				fp.Needs |= model.NeedOpenSSH106
+			}
+			isGlobal := !inMatchBlock && !inScopedHostBlock
+			isFirstGlobal := isGlobal && !state.seenGlobalWarnWeakCrypto
+			if isFirstGlobal {
+				state.seenGlobalWarnWeakCrypto = true
+			}
+			if isGlobal && !isFirstGlobal && !isIncluded {
+				continue
+			}
+			d := pol.EvaluateSSHWarnWeakCrypto(val)
+			if d.Reason != "" {
+				fp.SSH.HasWarnWeakCryptoDisabled = true
+				fp.Findings = append(fp.Findings, model.Finding{
+					Fingerprint: policy.Fingerprint(policy.RuleSSHKEX, relPath, "ssh-warn-weak-crypto:"+strings.ToLower(strings.TrimSpace(val))),
+					RuleID:      policy.RuleSSHKEX,
+					File:        relPath,
+					Line:        lineNo,
+					Message:     fmt.Sprintf("OpenSSH %s", d.Reason),
+					Remediation: "Remove `WarnWeakCrypto no` or set `WarnWeakCrypto yes` so OpenSSH logs non-post-quantum key agreement fallbacks.",
+					Severity:    d.Severity,
+					Posture:     d.Posture,
+					Exempted:    exempt,
+					ExemptNote:  exemptNote,
+					IsTest:      isTest,
+				})
 			}
 		}
 	}

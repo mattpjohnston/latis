@@ -533,6 +533,10 @@ func evaluateSSHProbe(r SSHProbeResult, pol policy.Policy, scan *model.ScanResul
 			NISTQuantumLevel: d.NISTLevel,
 		})
 		if d.Reason != "" {
+			sev := pol.AuthFindingSeverity(model.SeverityWarning)
+			if d.Severity == model.SeverityError {
+				sev = model.SeverityError
+			}
 			scan.ActiveFindings = append(scan.ActiveFindings, model.Finding{
 				Fingerprint: policy.Fingerprint(policy.RuleSSHAuth, fileRef, "live-ssh-hostkey:"+hkJoined),
 				RuleID:      policy.RuleSSHAuth,
@@ -540,7 +544,7 @@ func evaluateSSHProbe(r SSHProbeResult, pol policy.Policy, scan *model.ScanResul
 				Line:        1,
 				Message:     fmt.Sprintf("Live SSH endpoint %s advertises %s", r.Target, d.Reason),
 				Remediation: "Migrate to OpenSSH 10.6+ composite ML-DSA host keys or `ecdsa-sha2-nistp384` interim stopgaps.",
-				Severity:    pol.AuthFindingSeverity(model.SeverityWarning),
+				Severity:    sev,
 				Posture:     d.Posture,
 			})
 		}

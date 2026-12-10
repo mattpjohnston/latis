@@ -65,7 +65,7 @@ func TestSSHIncludeCompliantVerifies(t *testing.T) {
 			mainBody: "Include sshd_config.d/00-entry.conf\n",
 			tree: map[string][]byte{
 				"ssh/sshd_config.d/00-entry.conf":       []byte("KexAlgorithms mlkem768x25519-sha256\nInclude sshd_config.d/nested/10-auth.conf\n"),
-				"ssh/sshd_config.d/nested/10-auth.conf": []byte("PubkeyAcceptedAlgorithms ssh-mldsa87-p384@openssh.com\n"),
+				"ssh/sshd_config.d/nested/10-auth.conf": []byte("PubkeyAcceptedAlgorithms ssh-mldsa87-p384\n"),
 			},
 		},
 		{
@@ -76,7 +76,7 @@ func TestSSHIncludeCompliantVerifies(t *testing.T) {
 			mainPath: "ssh/sshd_config",
 			mainBody: "KexAlgorithms mlkem768x25519-sha256\nInclude sshd_config.d/*.conf\n",
 			tree: map[string][]byte{
-				"ssh/sshd_config.d/01-first.conf":  []byte("PubkeyAcceptedAlgorithms ssh-mldsa87-p384@openssh.com\n"),
+				"ssh/sshd_config.d/01-first.conf":  []byte("PubkeyAcceptedAlgorithms ssh-mldsa87-p384\n"),
 				"ssh/sshd_config.d/02-second.conf": []byte("PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n"),
 			},
 		},
@@ -529,7 +529,7 @@ func TestSSHCRSeparatorControlCharAndInclude(t *testing.T) {
 	base := []byte("KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ssh-rsa\n")
 	for _, pol := range []policy.Policy{hybrid, cnsa} {
 		t.Run("cr_separated_ssh_rsa_first_wins_"+string(pol.Profile), func(t *testing.T) {
-			head := []byte("KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms\rssh-rsa\nPubkeyAcceptedAlgorithms ssh-mldsa87-p384@openssh.com\n")
+			head := []byte("KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms\rssh-rsa\nPubkeyAcceptedAlgorithms ssh-mldsa87-p384\n")
 			if msg := VerifyFileRemediation("ssh/sshd_config", base, head, []model.RuleID{policy.RuleSSHAuth}, pol); msg == "" {
 				t.Fatalf("expected CR-separated ssh-rsa to be rejected under %s", pol.Profile)
 			}
@@ -551,14 +551,14 @@ func TestSSHCRSeparatorControlCharAndInclude(t *testing.T) {
 	})
 
 	t.Run("embedded_cr_with_compliant_value_rejected", func(t *testing.T) {
-		head := []byte("KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms\rsshsig,ssh-mldsa87-p384@openssh.com\n")
+		head := []byte("KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms\rsshsig,ssh-mldsa87-p384\n")
 		if msg := VerifyFileRemediation("ssh/sshd_config", base, head, []model.RuleID{policy.RuleSSHAuth}, hybrid); msg == "" {
 			t.Fatal("expected embedded CR control character to be rejected")
 		}
 	})
 
 	t.Run("ssh_include_host_file_rejected", func(t *testing.T) {
-		head := []byte("Include /etc/crypto-policies/back-ends/opensshserver.config\nKexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ssh-mldsa87-p384@openssh.com\n")
+		head := []byte("Include /etc/crypto-policies/back-ends/opensshserver.config\nKexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ssh-mldsa87-p384\n")
 		if msg := VerifyFileRemediation("ssh/sshd_config", base, head, []model.RuleID{policy.RuleSSHAuth}, hybrid); msg == "" {
 			t.Fatal("expected SSH Include of host file to be rejected")
 		}

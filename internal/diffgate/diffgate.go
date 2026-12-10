@@ -110,7 +110,7 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 			if f.Exempted || (f.IsTest && !pol.FlagTestFiles) || f.Severity == model.SeverityNote {
 				continue
 			}
-			if alreadyGatedTLSOrSSH && (f.RuleID == policy.RuleTLSVersion || f.RuleID == policy.RuleTLSKEX || f.RuleID == policy.RuleSSHKEX) {
+			if alreadyGatedTLSOrSSH && (f.RuleID == policy.RuleTLSVersion || f.RuleID == policy.RuleTLSKEX || (f.RuleID == policy.RuleSSHKEX && !strings.Contains(f.Message, "WarnWeakCrypto"))) {
 				continue
 			}
 			if baseFPs[f.Fingerprint] {

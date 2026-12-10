@@ -164,6 +164,14 @@ func verifySSHDConfigCheckAtTree(ctx context.Context, repoRoot, rel string, step
 		needKEX = true
 	}
 
+	if effFP.SSH.HasWarnWeakCryptoDisabled {
+		return CheckResult{
+			Name:    "latis-verify-sshd",
+			Command: "latis verify --sshd-config " + rel,
+			Passed:  false,
+			Error:   fmt.Sprintf("%s (or an included file) disables OpenSSH WarnWeakCrypto", rel),
+		}
+	}
 	if needKEX && effFP.SSH.HasClassicalOnlyKEX {
 		return CheckResult{
 			Name:    "latis-verify-sshd",
@@ -204,7 +212,7 @@ func verifySSHDConfigCheckAtTree(ctx context.Context, repoRoot, rel string, step
 
 	sshRes := verify.SSHConfig(ctx, tmpPath)
 	if sshRes.Error != "" {
-		// Older OpenSSH (< 10.6) rejects composite ML-DSA key types such as ssh-mldsa87-p384@openssh.com
+		// Older OpenSSH (< 10.6) rejects composite ML-DSA key types such as ssh-mldsa44-ed25519 / ssh-mldsa87-p384
 		// with "Bad key types". And hosts without openssh-server lack the sshd binary altogether.
 		// For SSH auth steps, fall back to our resolved static OpenSSH parser (which enforces '=',
 		// first-value-wins, '+'/'^'/'-' modifiers, Match scoping, tree-confined Includes, and no
@@ -298,7 +306,7 @@ func isSSHDUnavailableError(errMsg string) bool {
 func hasMLDSASSHAsset(assets []model.Asset) bool {
 	for _, a := range assets {
 		if (strings.HasSuffix(a.BomRef, ":ssh-hostkey") || strings.HasSuffix(a.BomRef, ":ssh-pubkey")) &&
-			strings.Contains(strings.ToLower(a.Name), "mldsa") {
+			policy.HasValidSSHMLDSA(a.Name) {
 			return true
 		}
 	}

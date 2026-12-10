@@ -172,3 +172,81 @@ func signSelfCert(t *testing.T, pub, priv any) []byte {
 	}
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 }
+
+func TestOpenSSH106CrossFileCompatAndDirectives(t *testing.T) {
+	pol, err := policy.Default("nsa-hybrid-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("dockerfile_openssh_pre106_vs_sshd_106_triggers_compat", func(t *testing.T) {
+		files := map[string][]byte{
+			"Dockerfile": []byte("FROM alpine:3.22\nRUN apk add --no-cache openssh=9.9_p2-r0\n"),
+			"sshd_config": []byte(
+				"KexAlgorithms mlkem768x25519-sha256\n" +
+					"HostKeyAlgorithms ssh-mldsa44-ed25519\n" +
+					"PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519\n" +
+					"WarnWeakCrypto yes\n",
+			),
+		}
+		res := scanner.EvaluateFiles("test-xfile", files, pol, nil, time.Now().UTC())
+		if len(res.ActiveFindings) != 1 || res.ActiveFindings[0].RuleID != policy.RuleCompatMismatch {
+			t.Fatalf("expected 1 LATIS-COMPAT-001 finding, got %+v", res.ActiveFindings)
+		}
+	})
+
+	t.Run("dockerfile_openssh_106_clears_compat", func(t *testing.T) {
+		files := map[string][]byte{
+			"Dockerfile": []byte("FROM alpine:3.22\nRUN apk add --no-cache openssh=10.6_p2-r0\n"),
+			"sshd_config": []byte(
+				"KexAlgorithms mlkem768x25519-sha256\n" +
+					"HostKeyAlgorithms ssh-mldsa44-ed25519\n" +
+					"PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519\n" +
+					"WarnWeakCrypto yes\n",
+			),
+		}
+		res := scanner.EvaluateFiles("test-xfile-ok", files, pol, nil, time.Now().UTC())
+		if len(res.ActiveFindings) != 0 {
+			t.Fatalf("expected 0 findings when OpenSSH >= 10.6 pinned, got %+v", res.ActiveFindings)
+		}
+	})
+
+	t.Run("client_ssh_config_warnweakcrypto_yes_does_not_require_106", func(t *testing.T) {
+		files := map[string][]byte{
+			"Dockerfile": []byte("FROM alpine:3.22\nRUN apk add --no-cache openssh-client=10.2_p1-r0\n"),
+			"ssh_config": []byte("Host *\n    WarnWeakCrypto yes\n"),
+		}
+		res := scanner.EvaluateFiles("test-client-warnweak", files, pol, nil, time.Now().UTC())
+		if len(res.ActiveFindings) != 0 {
+			t.Fatalf("client-side WarnWeakCrypto yes (OpenSSH 10.1+) must not trigger 10.6 compat error, got %+v", res.ActiveFindings)
+		}
+	})
+
+	t.Run("included_sshd_dropin_propagates_need_openssh106", func(t *testing.T) {
+		files := map[string][]byte{
+			"Dockerfile":                []byte("FROM debian:bookworm\nRUN apt-get install -y openssh-server=1:10.2p1-1\n"),
+			"sshd_config":               []byte("KexAlgorithms mlkem768x25519-sha256\nInclude sshd_config.d/*.conf\n"),
+			"sshd_config.d/10-pqc.conf": []byte("HostKeyAlgorithms ecdsa-sha2-nistp384\nPubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\nWarnWeakCrypto yes\n"),
+		}
+		res := scanner.EvaluateFiles("test-include-xfile", files, pol, nil, time.Now().UTC())
+		sawCompat := false
+		for _, f := range res.ActiveFindings {
+			if f.RuleID == policy.RuleCompatMismatch {
+				sawCompat = true
+			}
+		}
+		if !sawCompat {
+			t.Fatalf("expected LATIS-COMPAT-001 from included sshd_config.d drop-in using WarnWeakCrypto, got %+v", res.ActiveFindings)
+		}
+	})
+
+	t.Run("scoped_host_block_warnweakcrypto_no_is_detected", func(t *testing.T) {
+		files := map[string][]byte{
+			"ssh_config": []byte("Host bastion\n    WarnWeakCrypto yes\nHost *\n    WarnWeakCrypto no\n"),
+		}
+		res := scanner.EvaluateFiles("test-scoped-host", files, pol, nil, time.Now().UTC())
+		if len(res.ActiveFindings) != 1 || res.ActiveFindings[0].Line != 4 {
+			t.Fatalf("expected WarnWeakCrypto no finding at ssh_config:4 after Host bastion, got %+v", res.ActiveFindings)
+		}
+	})
+}

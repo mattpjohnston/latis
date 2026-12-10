@@ -178,6 +178,36 @@
 (check-sat)
 (pop)
 
+; Proof 1d: OpenSSH 10.6 fail-closed soundness and strictness monotonicity:
+;   - Obsolete experimental @openssh.com ML-DSA names are never compliant under any profile.
+;   - WarnWeakCrypto no is never compliant under any profile.
+;   - Valid SSH ML-DSA compliance obeys cnsa-2.0 => quantum-leap-2027 => nsa-hybrid-2026.
+(define-fun eval_ssh_mldsa ((p Profile) (is_obsolete Bool) (lvl Int)) Posture
+  (ite is_obsolete
+       posture_quantum_vulnerable
+       (eval_pqc_sig p lvl)))
+
+(define-fun eval_ssh_warn_weak_crypto ((warn_disabled Bool)) Posture
+  (ite warn_disabled
+       posture_quantum_vulnerable
+       posture_pqc_ready))
+
+(push)
+(declare-const p Profile)
+(declare-const lvl Int)
+(declare-const is_obs Bool)
+
+(assert (not
+  (and
+    (not (is_compliant_posture p (eval_ssh_mldsa p true lvl)))
+    (not (is_compliant_posture p (eval_ssh_warn_weak_crypto true)))
+    (=> (is_compliant_posture cnsa_2_0 (eval_ssh_mldsa cnsa_2_0 is_obs lvl))
+        (is_compliant_posture quantum_leap_2027 (eval_ssh_mldsa quantum_leap_2027 is_obs lvl)))
+    (=> (is_compliant_posture quantum_leap_2027 (eval_ssh_mldsa quantum_leap_2027 is_obs lvl))
+        (is_compliant_posture nsa_hybrid_2026 (eval_ssh_mldsa nsa_hybrid_2026 is_obs lvl))))))
+(check-sat)
+(pop)
+
 ; =============================================================================
 ; THEOREM 2: Cross-File Runtime Compatibility Soundness
 ; Source: internal/scanner/crossfile.go (CheckCrossFileCompat)
@@ -187,43 +217,52 @@
   ((need_openssl35 Bool)
    (need_go124 Bool)
    (need_mldsa_decode Bool)
+   (need_openssh106 Bool)
    (pin_openssl_pre35 Bool)
    (pin_gomod_pre124 Bool)
-   (pin_docker_go_pre124 Bool)) Bool
+   (pin_docker_go_pre124 Bool)
+   (pin_openssh_pre106 Bool)) Bool
   (let ((old_openssl pin_openssl_pre35)
-        (old_go_runtime (or pin_gomod_pre124 pin_docker_go_pre124)))
+        (old_go_runtime (or pin_gomod_pre124 pin_docker_go_pre124))
+        (old_openssh pin_openssh_pre106))
     (or
       (and old_openssl need_openssl35)
       (and old_openssl need_mldsa_decode)
-      (and old_go_runtime need_go124))))
+      (and old_go_runtime need_go124)
+      (and old_openssh need_openssh106))))
 
 (define-fun has_runtime_conflict
   ((need_openssl35 Bool)
    (need_go124 Bool)
    (need_mldsa_decode Bool)
+   (need_openssh106 Bool)
    (pin_openssl_pre35 Bool)
    (pin_gomod_pre124 Bool)
-   (pin_docker_go_pre124 Bool)) Bool
+   (pin_docker_go_pre124 Bool)
+   (pin_openssh_pre106 Bool)) Bool
   (or
     (and need_openssl35 pin_openssl_pre35)
     (and need_mldsa_decode pin_openssl_pre35)
     (and need_go124 pin_gomod_pre124)
-    (and need_go124 pin_docker_go_pre124)))
+    (and need_go124 pin_docker_go_pre124)
+    (and need_openssh106 pin_openssh_pre106)))
 
 ; Proof 2a: Any runtime need conflicting with a pinned legacy runtime MUST block.
 (push)
 (declare-const need_openssl35 Bool)
 (declare-const need_go124 Bool)
 (declare-const need_mldsa_decode Bool)
+(declare-const need_openssh106 Bool)
 (declare-const pin_openssl_pre35 Bool)
 (declare-const pin_gomod_pre124 Bool)
 (declare-const pin_docker_go_pre124 Bool)
+(declare-const pin_openssh_pre106 Bool)
 
 (assert (not
-  (=> (has_runtime_conflict need_openssl35 need_go124 need_mldsa_decode
-                            pin_openssl_pre35 pin_gomod_pre124 pin_docker_go_pre124)
-      (compat_blocked need_openssl35 need_go124 need_mldsa_decode
-                      pin_openssl_pre35 pin_gomod_pre124 pin_docker_go_pre124))))
+  (=> (has_runtime_conflict need_openssl35 need_go124 need_mldsa_decode need_openssh106
+                            pin_openssl_pre35 pin_gomod_pre124 pin_docker_go_pre124 pin_openssh_pre106)
+      (compat_blocked need_openssl35 need_go124 need_mldsa_decode need_openssh106
+                      pin_openssl_pre35 pin_gomod_pre124 pin_docker_go_pre124 pin_openssh_pre106))))
 (check-sat)
 (pop)
 
@@ -232,14 +271,16 @@
 (declare-const need_openssl35 Bool)
 (declare-const need_go124 Bool)
 (declare-const need_mldsa_decode Bool)
+(declare-const need_openssh106 Bool)
 (declare-const pin_openssl_pre35 Bool)
 (declare-const pin_gomod_pre124 Bool)
 (declare-const pin_docker_go_pre124 Bool)
+(declare-const pin_openssh_pre106 Bool)
 
 (assert (not
-  (=> (and (not pin_openssl_pre35) (not pin_gomod_pre124) (not pin_docker_go_pre124))
-      (not (compat_blocked need_openssl35 need_go124 need_mldsa_decode
-                           pin_openssl_pre35 pin_gomod_pre124 pin_docker_go_pre124)))))
+  (=> (and (not pin_openssl_pre35) (not pin_gomod_pre124) (not pin_docker_go_pre124) (not pin_openssh_pre106))
+      (not (compat_blocked need_openssl35 need_go124 need_mldsa_decode need_openssh106
+                           pin_openssl_pre35 pin_gomod_pre124 pin_docker_go_pre124 pin_openssh_pre106)))))
 (check-sat)
 (pop)
 
