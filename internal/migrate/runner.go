@@ -79,6 +79,9 @@ func ResolveChallengerRunner(opts Options) (AgentRunner, error) {
 	if opts.ChallengerRunner != nil {
 		return opts.ChallengerRunner, nil
 	}
+	if strings.TrimSpace(opts.Challenger) != "" && strings.TrimSpace(opts.ChallengerCmd) != "" {
+		return nil, fmt.Errorf("--challenger and --challenger-cmd are mutually exclusive")
+	}
 	if strings.TrimSpace(opts.ChallengerCmd) != "" {
 		return NewNamedCommandRunner("challenger-cmd", opts.ChallengerCmd), nil
 	}
@@ -178,8 +181,15 @@ func (r *CLIRunner) Run(ctx context.Context, req AgentRequest) (AgentResponse, e
 		cmd.Stdin = strings.NewReader(req.Prompt)
 	}
 
-	out, runErr := runAgentCommand(cmd)
-	resp := AgentResponse{Output: truncateText(string(out), 8192)}
+	stdout, stderr, stdoutTrunc, runErr := runAgentCommand(cmd)
+	combined := combineStreams(stdout, stderr)
+	resp := AgentResponse{
+		Output:          truncateText(combined, 8192),
+		Stdout:          string(stdout),
+		StdoutSeparated: true,
+		Truncated:       stdoutTrunc,
+		Model:           req.Model,
+	}
 	if runErr != nil {
 		return resp, fmt.Errorf("%s CLI failed: %w", r.adapter, runErr)
 	}
@@ -227,7 +237,7 @@ func buildCLIInvocation(adapter, promptPath, modelName string, readOnly bool) ([
 		return args, false
 	case "agy":
 		if readOnly {
-			args = append(args, "--mode", "plan", "--sandbox")
+			args = append(args, "--mode", "plan", "--sandbox", "--disable-slash-commands")
 		} else {
 			args = append(args, "--mode", "accept-edits", "--disable-slash-commands")
 		}
@@ -318,18 +328,62 @@ func (r *CommandRunner) Run(ctx context.Context, req AgentRequest) (AgentRespons
 		cmd.Stdin = bytes.NewBufferString(req.Prompt)
 	}
 
-	out, runErr := runAgentCommand(cmd)
-	resp := AgentResponse{Output: truncateText(string(out), 8192)}
+	stdout, stderr, stdoutTrunc, runErr := runAgentCommand(cmd)
+	combined := combineStreams(stdout, stderr)
+	resp := AgentResponse{
+		Output:          truncateText(combined, 8192),
+		Stdout:          string(stdout),
+		StdoutSeparated: true,
+		Truncated:       stdoutTrunc,
+		Model:           req.Model,
+	}
 	if runErr != nil {
 		return resp, fmt.Errorf("%s failed: %w", r.Name(), runErr)
 	}
 	return resp, nil
 }
 
+const maxAgentStreamBytes = 2 * 1024 * 1024
+
+type limitedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	origLen := len(p)
+	remaining := b.limit - b.buf.Len()
+	if remaining <= 0 {
+		if origLen > 0 {
+			b.truncated = true
+		}
+		return origLen, nil
+	}
+	if len(p) > remaining {
+		b.truncated = true
+		p = p[:remaining]
+	}
+	_, _ = b.buf.Write(p)
+	return origLen, nil
+}
+
+func combineStreams(stdout, stderr []byte) string {
+	switch {
+	case len(stdout) == 0:
+		return string(stderr)
+	case len(stderr) == 0:
+		return string(stdout)
+	default:
+		return strings.TrimRight(string(stdout), "\n") + "\n" + string(stderr)
+	}
+}
+
 // runAgentCommand executes an agent command in its own process group and terminates
 // the entire process group before returning so lingering child helpers cannot race
-// with deterministic verification.
-func runAgentCommand(cmd *exec.Cmd) ([]byte, error) {
+// with deterministic verification. Stdout and stderr are captured separately with
+// bounded memory caps.
+func runAgentCommand(cmd *exec.Cmd) ([]byte, []byte, bool, error) {
 	setAgentProcessGroup(cmd)
 	cmd.Cancel = func() error {
 		killAgentProcessGroup(cmd)
@@ -337,16 +391,17 @@ func runAgentCommand(cmd *exec.Cmd) ([]byte, error) {
 	}
 	cmd.WaitDelay = 2 * time.Second
 
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
+	stdoutBuf := &limitedBuffer{limit: maxAgentStreamBytes}
+	stderrBuf := &limitedBuffer{limit: maxAgentStreamBytes}
+	cmd.Stdout = stdoutBuf
+	cmd.Stderr = stderrBuf
 
 	if err := cmd.Start(); err != nil {
-		return nil, err
+		return nil, nil, false, err
 	}
 	err := cmd.Wait()
 	killAgentProcessGroup(cmd)
-	return out.Bytes(), err
+	return stdoutBuf.buf.Bytes(), stderrBuf.buf.Bytes(), stdoutBuf.truncated, err
 }
 
 func stepEnv(req AgentRequest, promptPath string, includePromptEnv bool) []string {

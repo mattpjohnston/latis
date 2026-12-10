@@ -142,36 +142,39 @@ func ParseChallengerVerdict(rawOutput string) ChallengerResult {
 		return finalizeChallengerPayload(payload, rawTrunc)
 	}
 
-	// Collect verdicts from ```json fenced blocks first.
-	var jsonBlockResults []ChallengerResult
-	blocks := extractFencedBlocks(rawOutput)
+	// Parse CommonMark-style backtick fences and collect candidate verdict objects from
+	// BOTH closed ```json fences AND bare top-level JSON strictly outside all code fences.
+	blocks, outsideFences := splitMarkdownFences(rawOutput)
+	var collected []ChallengerResult
 	for _, blk := range blocks {
 		if blk.lang == "json" {
 			if payload, ok := decodeExactChallengerPayload(blk.content); ok {
-				jsonBlockResults = append(jsonBlockResults, finalizeChallengerPayload(payload, rawTrunc))
+				collected = append(collected, finalizeChallengerPayload(payload, rawTrunc))
 			}
 		}
 	}
-	if len(jsonBlockResults) > 0 {
-		return resolveCollectedChallengerVerdicts(jsonBlockResults, rawTrunc)
+
+	// Scan bare top-level JSON objects outside all fenced blocks, advancing past each
+	// decoded JSON object so nested objects are never re-scanned as separate verdicts.
+	for i := 0; i < len(outsideFences); i++ {
+		if outsideFences[i] != '{' {
+			continue
+		}
+		tail := outsideFences[i:]
+		rawObj, consumed, ok := decodeLeadingJSONObject(tail)
+		if !ok {
+			continue
+		}
+		if consumed > 0 {
+			i += consumed - 1
+		}
+		if payload, ok := decodeExactChallengerPayload(string(rawObj)); ok {
+			collected = append(collected, finalizeChallengerPayload(payload, rawTrunc))
+		}
 	}
 
-	// Fallback: scan bare JSON objects outside non-json code fences.
-	var bareResults []ChallengerResult
-	for i := 0; i < len(rawOutput); i++ {
-		if rawOutput[i] != '{' {
-			continue
-		}
-		tail := rawOutput[i:]
-		if !strings.Contains(tail, `"verdict"`) {
-			continue
-		}
-		if payload, ok := decodeLeadingChallengerPayload(tail); ok {
-			bareResults = append(bareResults, finalizeChallengerPayload(payload, rawTrunc))
-		}
-	}
-	if len(bareResults) > 0 {
-		return resolveCollectedChallengerVerdicts(bareResults, rawTrunc)
+	if len(collected) > 0 {
+		return resolveCollectedChallengerVerdicts(collected, rawTrunc)
 	}
 
 	return ChallengerResult{
@@ -191,6 +194,11 @@ func resolveCollectedChallengerVerdicts(results []ChallengerResult, rawTrunc str
 		case VerdictRejected:
 			sawRejected = true
 		case VerdictInconclusive:
+			if r.Error == "" {
+				r.Error = "challenger output contained an inconclusive or contradictory verdict"
+			}
+			r.RawOutput = rawTrunc
+			return r
 		}
 	}
 	if sawConfirmed && sawRejected {
@@ -236,45 +244,75 @@ func decodeExactChallengerPayload(candidate string) (challengerPayload, bool) {
 	return payload, true
 }
 
-func decodeLeadingChallengerPayload(candidate string) (challengerPayload, bool) {
+func decodeLeadingJSONObject(candidate string) (json.RawMessage, int, bool) {
 	dec := json.NewDecoder(strings.NewReader(candidate))
-	var payload challengerPayload
-	if err := dec.Decode(&payload); err != nil || payload.Verdict == nil {
-		return challengerPayload{}, false
+	var raw json.RawMessage
+	if err := dec.Decode(&raw); err != nil {
+		return nil, 0, false
 	}
-	return payload, true
+	trimmed := strings.TrimSpace(string(raw))
+	if !strings.HasPrefix(trimmed, "{") || !strings.HasSuffix(trimmed, "}") {
+		return nil, 0, false
+	}
+	return raw, int(dec.InputOffset()), true
 }
 
-func extractFencedBlocks(raw string) []fencedBlock {
+func countLeadingBackticks(s string) int {
+	n := 0
+	for n < len(s) && s[n] == '`' {
+		n++
+	}
+	return n
+}
+
+// splitMarkdownFences parses CommonMark-style backtick code fences (>= 3 backticks,
+// closed only by a line containing >= openLen backticks and no info string).
+// It returns closed fenced blocks and the remaining text strictly outside all fences.
+func splitMarkdownFences(raw string) ([]fencedBlock, string) {
 	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
 	var blocks []fencedBlock
+	var outsideLines []string
 	inFence := false
+	openLen := 0
 	curLang := ""
 	var curLines []string
 
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
+		ticks := countLeadingBackticks(trimmed)
 		if !inFence {
-			if after, ok := strings.CutPrefix(trimmed, "```"); ok {
-				inFence = true
-				curLang = strings.ToLower(strings.TrimSpace(after))
-				curLines = curLines[:0]
+			if ticks >= 3 {
+				rest := trimmed[ticks:]
+				if !strings.ContainsRune(rest, '`') {
+					inFence = true
+					openLen = ticks
+					fields := strings.Fields(rest)
+					if len(fields) > 0 {
+						curLang = strings.ToLower(fields[0])
+					} else {
+						curLang = ""
+					}
+					curLines = curLines[:0]
+					continue
+				}
 			}
+			outsideLines = append(outsideLines, line)
 			continue
 		}
-		if strings.HasPrefix(trimmed, "```") {
+		if ticks >= openLen && strings.TrimSpace(trimmed[ticks:]) == "" {
 			blocks = append(blocks, fencedBlock{
 				lang:    curLang,
 				content: strings.Join(curLines, "\n"),
 			})
 			inFence = false
+			openLen = 0
 			curLang = ""
 			curLines = curLines[:0]
 			continue
 		}
 		curLines = append(curLines, line)
 	}
-	return blocks
+	return blocks, strings.Join(outsideLines, "\n")
 }
 
 func finalizeChallengerPayload(payload challengerPayload, rawTrunc string) ChallengerResult {
@@ -395,9 +433,24 @@ func runChallengerAtCommit(
 		return failInconclusive(runErr.Error(), resp.Output)
 	}
 
-	res := ParseChallengerVerdict(resp.Output)
+	resolvedModel := opts.ChallengerModel
+	if resolvedModel == "" && resp.Model != "" {
+		resolvedModel = resp.Model
+	}
+	if resp.Truncated {
+		res, chk := failInconclusive("challenger output was truncated before verdict parsing", resp.Output)
+		res.Model = resolvedModel
+		return res, chk
+	}
+
+	parseInput := resp.Stdout
+	if !resp.StdoutSeparated && parseInput == "" {
+		parseInput = resp.Output
+	}
+
+	res := ParseChallengerVerdict(parseInput)
 	res.Runner = runnerName
-	res.Model = opts.ChallengerModel
+	res.Model = resolvedModel
 
 	switch res.Verdict {
 	case VerdictConfirmed:

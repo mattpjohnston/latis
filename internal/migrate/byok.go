@@ -231,7 +231,12 @@ func (r *BYOKRunner) runOpenAI(ctx context.Context, root *os.Root, modelName, pr
 		messages = append(messages, msg)
 
 		if len(msg.ToolCalls) == 0 {
-			return AgentResponse{Output: truncateText(msg.Content, 8192)}, nil
+			return AgentResponse{
+				Output:          truncateText(msg.Content, 8192),
+				Stdout:          msg.Content,
+				StdoutSeparated: true,
+				Model:           modelName,
+			}, nil
 		}
 
 		for _, tc := range msg.ToolCalls {
@@ -333,7 +338,13 @@ func (r *BYOKRunner) runAnthropic(ctx context.Context, root *os.Root, modelName,
 		}
 
 		if len(toolResults) == 0 {
-			return AgentResponse{Output: truncateText(strings.Join(texts, "\n"), 8192)}, nil
+			joined := strings.Join(texts, "\n")
+			return AgentResponse{
+				Output:          truncateText(joined, 8192),
+				Stdout:          joined,
+				StdoutSeparated: true,
+				Model:           modelName,
+			}, nil
 		}
 		messages = append(messages, anthropicMessage{
 			Role:    "user",

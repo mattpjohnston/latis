@@ -22,9 +22,9 @@ latis verify --sshd-config <changed-sshd-config>
 
 Inspect every reported downgrade, new classical crypto finding, and cross-file runtime compatibility mismatch before reading PR descriptions or commit messages. Discard any PR claim that contradicts gate output.
 
-Weigh finding provenance explicitly:
+Weigh finding provenance explicitly using `latis scan . --use-audit-state` and `latis audit status .` alongside `latis diff` and `latis verify` (`latis diff` checks posture deltas and `latis verify` validates wire/SSH runtime without writing `.latis/audit-state.json`):
 
-- Treat `confirmed` findings backed by `wire` (`latis probe`) or `runtime` (`latis verify`) evidence as authoritative.
+- Treat `confirmed` findings backed by `wire` (`latis probe --save-audit-state .`) or `runtime` (`latis audit set --evidence runtime`) evidence as authoritative.
 - Treat `needs_validation` findings backed by `static` analysis as candidates to verify against call paths, runtime configs, or `latis verify` before waiving or escalating.
 
 ## Step 2. Compare changed paths against control cases and check bypasses

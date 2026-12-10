@@ -987,6 +987,16 @@ func TestCLIAuditStateAndChallengerWorkflow(t *testing.T) {
 
 	// --challenger-model without --challenger or --challenger-cmd fails at boundary (exit 2).
 	assertExitCode(t, runLatis(t, repo, "migrate", ".", "--dry-run", "--challenger-model", "gemini-4-neon-high"), 2)
+	// --challenger and --challenger-cmd together are mutually exclusive (exit 2).
+	assertExitCode(t, runLatis(t, repo, "migrate", ".", "--dry-run", "--challenger", "agy", "--challenger-cmd", "cat"), 2)
+	// audit status rejects positional + --repo conflict, extra positional args, and missing directories (exit 2).
+	assertExitCode(t, runLatis(t, outsideDir, "audit", "status", repo, "--repo", outsideDir), 2)
+	assertExitCode(t, runLatis(t, outsideDir, "audit", "status", repo, outsideDir), 2)
+	assertExitCode(t, runLatis(t, outsideDir, "audit", "status", filepath.Join(outsideDir, "does-not-exist")), 2)
+	assertExitCode(t, runLatis(t, outsideDir, "audit", "set", "--repo", filepath.Join(outsideDir, "does-not-exist"), "--fingerprint", fp, "--status", "confirmed"), 2)
+	// probe --save-audit-state rejects --discover-only conflict and missing directories before dialing (exit 2).
+	assertExitCode(t, runLatis(t, outsideDir, "probe", "--discover", repo, "--discover-only", "--save-audit-state", repo), 2)
+	assertExitCode(t, runLatis(t, outsideDir, "probe", "tls://127.0.0.1:1", "--save-audit-state", filepath.Join(outsideDir, "does-not-exist")), 2)
 
 	// 4. `latis migrate --agent-cmd ... --challenger-cmd ...` invokes challenger after deterministic checks pass.
 	// Note: remove untracked .latis/audit-state.json first so migrate starts from a clean repo.

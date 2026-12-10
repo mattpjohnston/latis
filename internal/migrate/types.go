@@ -72,7 +72,11 @@ type AgentRequest struct {
 
 // AgentResponse captures the output text returned by an AgentRunner attempt.
 type AgentResponse struct {
-	Output string
+	Output          string
+	Stdout          string
+	StdoutSeparated bool
+	Truncated       bool
+	Model           string
 }
 
 // AgentRunner executes one bounded remediation attempt inside a repository checkout.

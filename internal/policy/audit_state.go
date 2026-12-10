@@ -1,17 +1,25 @@
 package policy
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/mattpjohnston/latis/internal/model"
+)
+
+const (
+	auditStateVersion  = "1"
+	maxAuditStateBytes = 16 * 1024 * 1024
 )
 
 // AuditedFileRecord tracks one repository file's coverage state at a specific content hash and policy.
@@ -68,23 +76,64 @@ func NewAuditStateLedger() *AuditStateLedger {
 	}
 }
 
-// LoadAuditState reads and validates .latis/audit-state.json at the boundary.
-// Missing files return an empty initialized ledger.
+// LoadAuditState reads and validates .latis/audit-state.json confined within repoRoot.
+// Missing files return an empty initialized ledger. Symlinks and oversized files are rejected.
 func LoadAuditState(repoRoot string) (*AuditStateLedger, error) {
-	p := AuditStatePath(repoRoot)
-	data, err := os.ReadFile(p)
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return nil, fmt.Errorf("open repo root for audit state: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	dirInfo, err := root.Lstat(".latis")
 	if errors.Is(err, os.ErrNotExist) {
 		return NewAuditStateLedger(), nil
 	}
 	if err != nil {
+		return nil, fmt.Errorf("stat .latis dir: %w", err)
+	}
+	if !dirInfo.IsDir() {
+		return nil, errors.New(".latis must be a regular directory (symlinks are not allowed)")
+	}
+
+	const relPath = ".latis/audit-state.json"
+	fileInfo, err := root.Lstat(relPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return NewAuditStateLedger(), nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("stat audit state ledger: %w", err)
+	}
+	if !fileInfo.Mode().IsRegular() {
+		return nil, errors.New(".latis/audit-state.json must be a regular file (symlinks and special files are not allowed)")
+	}
+
+	f, err := root.Open(relPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return NewAuditStateLedger(), nil
+		}
+		return nil, fmt.Errorf("open audit state ledger: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxAuditStateBytes+1))
+	if err != nil {
 		return nil, fmt.Errorf("read audit state ledger: %w", err)
 	}
+	if len(data) > maxAuditStateBytes {
+		return nil, fmt.Errorf("audit state ledger exceeds maximum allowed size (%d bytes)", maxAuditStateBytes)
+	}
+
+	p := AuditStatePath(repoRoot)
 	var ledger AuditStateLedger
 	if err := json.Unmarshal(data, &ledger); err != nil {
 		return nil, fmt.Errorf("parse audit state ledger %s: %w", p, err)
 	}
 	if ledger.Version == "" {
-		ledger.Version = "1"
+		ledger.Version = auditStateVersion
+	} else if ledger.Version != auditStateVersion {
+		return nil, fmt.Errorf("unsupported audit state ledger version %q (supported: %q)", ledger.Version, auditStateVersion)
 	}
 	if ledger.Files == nil {
 		ledger.Files = map[string]AuditedFileRecord{}
@@ -119,17 +168,41 @@ func LoadAuditState(repoRoot string) (*AuditStateLedger, error) {
 	return &ledger, nil
 }
 
-// Save writes the coverage ledger atomically to .latis/audit-state.json.
+// Save writes the coverage ledger atomically to .latis/audit-state.json confined within repoRoot.
 func (l *AuditStateLedger) Save(repoRoot string) error {
 	if l == nil {
 		return errors.New("cannot save nil audit state ledger")
 	}
-	p := AuditStatePath(repoRoot)
-	dir := filepath.Dir(p)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return fmt.Errorf("create .latis dir: %w", err)
+	if l.Version == "" {
+		l.Version = auditStateVersion
+	} else if l.Version != auditStateVersion {
+		return fmt.Errorf("unsupported audit state ledger version %q (supported: %q)", l.Version, auditStateVersion)
 	}
-	l.Version = "1"
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return fmt.Errorf("open repo root for audit state save: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	if dirInfo, statErr := root.Lstat(".latis"); errors.Is(statErr, os.ErrNotExist) {
+		if mkErr := root.Mkdir(".latis", 0o750); mkErr != nil {
+			return fmt.Errorf("create .latis dir: %w", mkErr)
+		}
+	} else if statErr != nil {
+		return fmt.Errorf("stat .latis dir: %w", statErr)
+	} else if !dirInfo.IsDir() {
+		return errors.New(".latis must be a regular directory (symlinks are not allowed)")
+	}
+
+	const relPath = ".latis/audit-state.json"
+	if fileInfo, statErr := root.Lstat(relPath); statErr == nil {
+		if !fileInfo.Mode().IsRegular() {
+			return errors.New(".latis/audit-state.json must be a regular file (symlinks are not allowed)")
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("stat audit state ledger: %w", statErr)
+	}
+
 	if l.Files == nil {
 		l.Files = map[string]AuditedFileRecord{}
 	}
@@ -141,30 +214,39 @@ func (l *AuditStateLedger) Save(repoRoot string) error {
 		return err
 	}
 	b = append(b, '\n')
-	tmpFile, err := os.CreateTemp(dir, ".audit-state-*.tmp")
+
+	var randBytes [8]byte
+	if _, randErr := rand.Read(randBytes[:]); randErr != nil {
+		return fmt.Errorf("generate temp filename: %w", randErr)
+	}
+	tmpRel := ".latis/.audit-state-" + hex.EncodeToString(randBytes[:]) + ".tmp"
+	tmpFile, err := root.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
-	tmpPath := tmpFile.Name()
 	success := false
 	defer func() {
 		if !success {
-			_ = os.Remove(tmpPath)
+			_ = root.Remove(tmpRel)
 		}
 	}()
-	if _, err := tmpFile.Write(b); err != nil {
+	if _, writeErr := tmpFile.Write(b); writeErr != nil {
 		_ = tmpFile.Close()
-		return err
+		return writeErr
 	}
-	if err := tmpFile.Chmod(0o600); err != nil {
+	if chmodErr := tmpFile.Chmod(0o600); chmodErr != nil {
 		_ = tmpFile.Close()
-		return err
+		return chmodErr
 	}
-	if err := tmpFile.Close(); err != nil {
-		return err
+	if syncErr := tmpFile.Sync(); syncErr != nil {
+		_ = tmpFile.Close()
+		return syncErr
 	}
-	if err := os.Rename(tmpPath, p); err != nil {
-		return err
+	if closeErr := tmpFile.Close(); closeErr != nil {
+		return closeErr
+	}
+	if renameErr := root.Rename(tmpRel, relPath); renameErr != nil {
+		return renameErr
 	}
 	success = true
 	return nil
@@ -211,6 +293,7 @@ func (l *AuditStateLedger) RecordFile(rec AuditedFileRecord) error {
 }
 
 // UpsertFinding validates and records a finding verification state by fingerprint.
+// Existing RuleID, File, and CommitSHA metadata are preserved when omitted on update.
 func (l *AuditStateLedger) UpsertFinding(rec AuditFindingRecord) error {
 	rec.Fingerprint = model.Fingerprint(strings.TrimSpace(string(rec.Fingerprint)))
 	if err := validateAuditFindingRecord(rec); err != nil {
@@ -222,7 +305,19 @@ func (l *AuditStateLedger) UpsertFinding(rec AuditFindingRecord) error {
 	if l.Findings == nil {
 		l.Findings = map[model.Fingerprint]AuditFindingRecord{}
 	}
+	if existing, ok := l.Findings[rec.Fingerprint]; ok {
+		if rec.RuleID == "" {
+			rec.RuleID = existing.RuleID
+		}
+		if rec.File == "" {
+			rec.File = existing.File
+		}
+		if rec.CommitSHA == "" {
+			rec.CommitSHA = existing.CommitSHA
+		}
+	}
 	l.Findings[rec.Fingerprint] = rec
+	l.UpdatedAt = rec.UpdatedAt
 	return nil
 }
 
@@ -353,7 +448,7 @@ func (l *AuditStateLedger) Summarize(repoRoot string) AuditStateSummary {
 	for _, rec := range l.Files {
 		if rec.Clean {
 			s.CleanFiles++
-			if !rec.HasCrossFileSignals && rec.AssetCount == 0 {
+			if !rec.HasCrossFileSignals && rec.AssetCount == 0 && (l.Policy == "" || rec.Policy == l.Policy) {
 				s.SkippableFiles++
 			}
 		}
@@ -384,16 +479,27 @@ func normalizeLedgerRelPath(p string) string {
 	if replaced == "" {
 		return ""
 	}
-	cleaned := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(replaced)), "./")
+	cleaned := strings.TrimPrefix(path.Clean(replaced), "./")
 	return cleaned
 }
 
+func hasWindowsDrivePrefix(s string) bool {
+	if len(s) < 2 || s[1] != ':' {
+		return false
+	}
+	c := s[0]
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
 func validateAuditedFileRecord(key string, rec AuditedFileRecord) error {
+	if strings.ContainsRune(key, '\x00') || strings.ContainsRune(rec.File, '\x00') {
+		return fmt.Errorf("invalid file path containing NUL byte %q", key)
+	}
 	norm := normalizeLedgerRelPath(key)
-	if norm == "" || norm == "." || strings.HasPrefix(norm, "/") || norm == ".." || strings.HasPrefix(norm, "../") || strings.Contains(norm, "/../") {
+	if norm == "" || norm == "." || strings.HasPrefix(norm, "/") || norm == ".." || strings.HasPrefix(norm, "../") || strings.Contains(norm, "/../") || hasWindowsDrivePrefix(norm) || filepath.VolumeName(key) != "" {
 		return fmt.Errorf("invalid relative file path %q", key)
 	}
-	if rec.File != "" && normalizeLedgerRelPath(rec.File) != norm {
+	if rec.File != "" && (hasWindowsDrivePrefix(normalizeLedgerRelPath(rec.File)) || filepath.VolumeName(rec.File) != "" || normalizeLedgerRelPath(rec.File) != norm) {
 		return fmt.Errorf("record file %q does not match key %q", rec.File, key)
 	}
 	if rec.FindingCount < 0 {

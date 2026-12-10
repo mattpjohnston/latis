@@ -302,6 +302,16 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 		return 2, err
 	}
 
+	if strings.TrimSpace(*saveAuditStateRepo) != "" {
+		if *discoverOnly {
+			return 2, fmt.Errorf("--save-audit-state cannot be combined with --discover-only")
+		}
+		info, statErr := os.Stat(*saveAuditStateRepo)
+		if statErr != nil || !info.IsDir() {
+			return 2, fmt.Errorf("--save-audit-state path %q must be an existing directory", *saveAuditStateRepo)
+		}
+	}
+
 	pol, err := policy.Default(*polName)
 	if err != nil {
 		return 2, err
@@ -424,10 +434,6 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 	}
 
 	if strings.TrimSpace(*saveAuditStateRepo) != "" {
-		info, statErr := os.Stat(*saveAuditStateRepo)
-		if statErr != nil || !info.IsDir() {
-			return 2, fmt.Errorf("--save-audit-state path %q must be an existing directory", *saveAuditStateRepo)
-		}
 		auditLedger, loadErr := policy.LoadAuditState(*saveAuditStateRepo)
 		if loadErr != nil {
 			return 1, loadErr
@@ -545,7 +551,7 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 	agentCmd := fs.String("agent-cmd", "", "custom agent command template (placeholders: {prompt_file}, {prompt}, {repo}, {step}, {wave}, {branch}, {base}, {model})")
 	modelName := fs.String("model", "", "optional model override for the agent runner or BYOK API")
 	challenger := fs.String("challenger", "", "optional fresh-context adversarial challenger agent (claude | codex | opencode | agy | pi | byok | openai | anthropic)")
-	challengerCmd := fs.String("challenger-cmd", "", "optional custom adversarial challenger command template")
+	challengerCmd := fs.String("challenger-cmd", "", "optional custom adversarial challenger command template (placeholders: {prompt_file}, {prompt}, {repo}, {step}, {wave}, {branch}, {base}, {model})")
 	challengerModel := fs.String("challenger-model", "", "optional model override for the adversarial challenger agent")
 	promptFile := fs.String("prompt-file", "", "optional Markdown prompt override layered after .latis/prompts/remediate.md")
 	reportPath := fs.String("report", "", "write full structured JSON migration report to path")
@@ -564,6 +570,9 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 	}
 	if *agentTimeout <= 0 {
 		return 2, fmt.Errorf("invalid --agent-timeout %s (must be > 0)", *agentTimeout)
+	}
+	if strings.TrimSpace(*challenger) != "" && strings.TrimSpace(*challengerCmd) != "" {
+		return 2, fmt.Errorf("--challenger and --challenger-cmd are mutually exclusive")
 	}
 	if strings.TrimSpace(*challengerModel) != "" && strings.TrimSpace(*challenger) == "" && strings.TrimSpace(*challengerCmd) == "" {
 		return 2, fmt.Errorf("--challenger-model requires --challenger or --challenger-cmd")
@@ -710,18 +719,37 @@ func runAudit(args []string) (int, error) {
 		fs := flag.NewFlagSet("audit status", flag.ContinueOnError)
 		repoFlag := fs.String("repo", "", "repository root (default \".\")")
 		jsonOut := fs.Bool("json", true, "print JSON summary to stdout")
-		posRepo, err := parseRepoFlags(fs, args[1:])
-		if err != nil {
+		leadingPos := ""
+		parseArgs := args[1:]
+		if len(parseArgs) > 0 && !strings.HasPrefix(parseArgs[0], "-") {
+			leadingPos = parseArgs[0]
+			parseArgs = parseArgs[1:]
+		}
+		if err := fs.Parse(parseArgs); err != nil {
 			return 2, err
 		}
-		if fs.NArg() > 1 {
-			return 2, fmt.Errorf("unexpected extra arguments to audit status: %v", fs.Args()[1:])
+		var posArgs []string
+		if leadingPos != "" {
+			posArgs = append(posArgs, leadingPos)
+		}
+		posArgs = append(posArgs, fs.Args()...)
+		if len(posArgs) > 1 {
+			return 2, fmt.Errorf("unexpected extra arguments to audit status: %v", posArgs[1:])
 		}
 		repo := strings.TrimSpace(*repoFlag)
-		if repo == "" {
-			repo = posRepo
-		} else if fs.NArg() > 0 {
+		if repo != "" && len(posArgs) > 0 {
 			return 2, fmt.Errorf("specify repository path either positionally or via --repo, not both")
+		}
+		if repo == "" {
+			if len(posArgs) == 1 {
+				repo = posArgs[0]
+			} else {
+				repo = "."
+			}
+		}
+		info, statErr := os.Stat(repo)
+		if statErr != nil || !info.IsDir() {
+			return 2, fmt.Errorf("audit status path %q must be an existing directory", repo)
 		}
 		ledger, err := policy.LoadAuditState(repo)
 		if err != nil {
@@ -754,6 +782,10 @@ func runAudit(args []string) (int, error) {
 		trimmedFP := strings.TrimSpace(*fp)
 		if trimmedFP == "" || strings.TrimSpace(*status) == "" {
 			return 2, fmt.Errorf("--fingerprint and --status are required")
+		}
+		info, statErr := os.Stat(*repo)
+		if statErr != nil || !info.IsDir() {
+			return 2, fmt.Errorf("--repo path %q must be an existing directory", *repo)
 		}
 		ledger, err := policy.LoadAuditState(*repo)
 		if err != nil {

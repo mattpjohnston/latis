@@ -1,6 +1,8 @@
 package policy_test
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -156,4 +158,128 @@ func TestAuditStateLedgerRoundTripAndValidation(t *testing.T) {
 	if sum.TotalFiles != 2 || sum.CleanFiles != 2 || sum.SkippableFiles != 1 || sum.Confirmed != 2 || sum.NeedsValidation != 1 || sum.Rejected != 1 {
 		t.Fatalf("unexpected audit state summary: %+v", sum)
 	}
+}
+
+func TestAuditStateSecurityConfinementAndMetadataPreservation(t *testing.T) {
+	t.Run("symlink_dot_latis_dir_rejected_on_load_and_save", func(t *testing.T) {
+		repo := t.TempDir()
+		outside := t.TempDir()
+		if err := os.Symlink(outside, filepath.Join(repo, ".latis")); err != nil {
+			t.Skipf("symlink unsupported: %v", err)
+		}
+		if _, err := policy.LoadAuditState(repo); err == nil {
+			t.Fatal("expected LoadAuditState to reject symlinked .latis directory")
+		}
+		ledger := policy.NewAuditStateLedger()
+		if err := ledger.Save(repo); err == nil {
+			t.Fatal("expected Save to reject symlinked .latis directory")
+		}
+		if _, err := os.Stat(filepath.Join(outside, "audit-state.json")); !os.IsNotExist(err) {
+			t.Fatal("Save escaped repoRoot through .latis symlink")
+		}
+	})
+
+	t.Run("symlink_audit_state_file_rejected_on_load_and_save", func(t *testing.T) {
+		repo := t.TempDir()
+		outside := filepath.Join(t.TempDir(), "outside.json")
+		if err := os.WriteFile(outside, []byte(`{"version":"1","files":{},"findings":{}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(repo, ".latis"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(repo, ".latis", "audit-state.json")); err != nil {
+			t.Skipf("symlink unsupported: %v", err)
+		}
+		if _, err := policy.LoadAuditState(repo); err == nil {
+			t.Fatal("expected LoadAuditState to reject symlinked audit-state.json")
+		}
+		if err := policy.NewAuditStateLedger().Save(repo); err == nil {
+			t.Fatal("expected Save to reject symlinked audit-state.json")
+		}
+	})
+
+	t.Run("upsert_preserves_existing_metadata_and_updates_timestamp", func(t *testing.T) {
+		ledger := policy.NewAuditStateLedger()
+		if err := ledger.UpsertFinding(policy.AuditFindingRecord{
+			Fingerprint:    "latis-fp-1",
+			RuleID:         policy.RuleTLSKEX,
+			File:           "nginx/edge.conf",
+			Status:         model.AuditNeedsValidation,
+			EvidenceSource: model.EvidenceStatic,
+			CommitSHA:      "deadbeef",
+			UpdatedAt:      "2026-01-01T00:00:00Z",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := ledger.UpsertFinding(policy.AuditFindingRecord{
+			Fingerprint:    "latis-fp-1",
+			Status:         model.AuditConfirmed,
+			EvidenceSource: model.EvidenceRuntime,
+			Reason:         "confirmed on wire",
+			UpdatedAt:      "2026-02-02T00:00:00Z",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got, ok := ledger.LookupFinding("latis-fp-1")
+		if !ok {
+			t.Fatal("missing upserted finding")
+		}
+		if got.RuleID != policy.RuleTLSKEX || got.File != "nginx/edge.conf" || got.CommitSHA != "deadbeef" {
+			t.Fatalf("UpsertFinding wiped existing metadata: %+v", got)
+		}
+		if ledger.UpdatedAt != "2026-02-02T00:00:00Z" {
+			t.Fatalf("ledger.UpdatedAt = %q, want 2026-02-02T00:00:00Z", ledger.UpdatedAt)
+		}
+	})
+
+	t.Run("rejects_windows_drive_nul_byte_unknown_version_and_counts_policy_skips", func(t *testing.T) {
+		ledger := policy.NewAuditStateLedger()
+		sha := policy.ContentSHA256([]byte("ok"))
+		for _, bad := range []string{"C:/foo.go", "C:foo.go", "pkg/\x00evil.go"} {
+			if err := ledger.RecordFile(policy.AuditedFileRecord{
+				File:          bad,
+				ContentSHA256: sha,
+				Policy:        "nsa-hybrid-2026",
+				Clean:         true,
+			}); err == nil {
+				t.Fatalf("expected invalid path %q to be rejected", bad)
+			}
+		}
+
+		// Unknown ledger version rejected on load.
+		repo := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(repo, ".latis"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, ".latis", "audit-state.json"), []byte(`{"version":"99","files":{},"findings":{}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := policy.LoadAuditState(repo); err == nil {
+			t.Fatal("expected unsupported version 99 to be rejected")
+		}
+
+		// Summarize only counts SkippableFiles matching ledger.Policy when ledger.Policy is set.
+		ledger.Policy = "quantum-leap-2027"
+		if err := ledger.RecordFile(policy.AuditedFileRecord{
+			File:          "pkg/old_policy.go",
+			ContentSHA256: sha,
+			Policy:        "nsa-hybrid-2026",
+			Clean:         true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := ledger.RecordFile(policy.AuditedFileRecord{
+			File:          "pkg/new_policy.go",
+			ContentSHA256: sha,
+			Policy:        "quantum-leap-2027",
+			Clean:         true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		sum := ledger.Summarize(repo)
+		if sum.CleanFiles != 2 || sum.SkippableFiles != 1 {
+			t.Fatalf("expected CleanFiles=2 SkippableFiles=1 for matching policy, got %+v", sum)
+		}
+	})
 }

@@ -180,7 +180,9 @@ func BuildStepBrief(in BriefInput) string {
 				fmt.Fprintf(&b, "  - Finding `%s` at `%s`: %s\n", f.RuleID, loc, f.Message)
 			}
 			if chk.Output != "" {
-				fmt.Fprintf(&b, "  - Output:\n```\n%s\n```\n", truncateText(chk.Output, 2048))
+				trimmedOut := truncateText(chk.Output, 2048)
+				fence := safeMarkdownFence(trimmedOut)
+				fmt.Fprintf(&b, "  - Output:\n%s\n%s\n%s\n", fence, trimmedOut, fence)
 			}
 		}
 	}

@@ -24,7 +24,7 @@ When live endpoints or SSH configs are in scope, run wire and effective-config c
 ```bash
 latis verify --loopback
 latis verify --sshd-config <path>
-latis probe <targets...> --cbom live-cbom.json --sarif live.sarif
+latis probe <targets...> --save-audit-state . --cbom live-cbom.json --sarif live.sarif
 ```
 
 Read the active findings, cross-file runtime compatibility constraints, CBOM assets, audit-state summary, and wave plan before inspecting code.
@@ -33,7 +33,7 @@ Read the active findings, cross-file runtime compatibility constraints, CBOM ass
 
 Use PQC-ready assets already inventoried in the repository or live probes as passing control cases alongside failing targets. Track verification status explicitly in `.latis/audit-state.json` using three states:
 
-- `confirmed`: proved by live wire output (`wire`, set automatically by `latis probe`), runtime checks (`runtime`), challenger verification (`challenger`), or human review (`human`).
+- `confirmed`: proved by live wire output (`wire`, set automatically by `latis probe --save-audit-state .` for reachable targets; unreachable probe errors record `needs_validation`), runtime checks (`runtime`), challenger verification (`challenger`), or human review (`human`).
 - `needs_validation`: default state for static repository findings (`static`) that still need runtime, wire, or code-path confirmation.
 - `rejected`: static finding disproved by evidence (for example, unreachable dead code). `rejected` surfaces transparently in scan output and never silently mutes a finding.
 
