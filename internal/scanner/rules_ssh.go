@@ -144,7 +144,7 @@ type sshEvalState struct {
 
 func scanSSHConfig(relPath string, lines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset) {
 	state := &sshEvalState{}
-	evalSSHDirectives(relPath, lines, false, false, pol, state, fp, assets, func(_ int, inMatchBlock bool) {
+	evalSSHDirectives(relPath, lines, false, false, isSSHServerConfigPath(relPath), pol, state, fp, assets, func(_ int, inMatchBlock bool) {
 		fp.SSH.HasInclude = true
 		if !inMatchBlock {
 			state.seenGlobalInclude = true
@@ -158,6 +158,7 @@ func evalSSHDirectives(
 	lines []string,
 	parentInMatch bool,
 	isIncluded bool,
+	isServerConfig bool,
 	pol policy.Policy,
 	state *sshEvalState,
 	fp *model.FilePosture,
@@ -377,7 +378,6 @@ func evalSSHDirectives(
 			}
 
 		case "casignaturealgorithms":
-			state.hasAnySSHDirective = true
 			isScoped := inMatchBlock || inScopedHostBlock
 			isFirstGlobal := !isScoped && !state.seenGlobalCASig
 			if isFirstGlobal {
@@ -389,28 +389,28 @@ func evalSSHDirectives(
 			if policy.HasValidSSHMLDSA(val) {
 				fp.Needs |= model.NeedOpenSSH106
 			}
-			d := pol.EvaluateSSHHostKey(val)
-			if assets != nil {
-				*assets = append(*assets, model.Asset{
-					BomRef:    fmt.Sprintf("alg:%s:%d:ssh-casig", relPath, lineNo),
-					Name:      val,
-					AssetType: "algorithm",
-					Primitive: "signature",
-					File:      relPath,
-					Line:      lineNo,
-					Posture:   d.Posture,
-				})
-			}
-			if d.Reason != "" {
+			if d := policy.EvaluateObsoleteSSHMLDSA(val); d.Reason != "" {
+				state.hasAnySSHDirective = true
 				fp.SSH.HasWeakAuth = true
+				if assets != nil {
+					*assets = append(*assets, model.Asset{
+						BomRef:    fmt.Sprintf("alg:%s:%d:ssh-casig", relPath, lineNo),
+						Name:      val,
+						AssetType: "algorithm",
+						Primitive: "signature",
+						File:      relPath,
+						Line:      lineNo,
+						Posture:   d.Posture,
+					})
+				}
 				fp.Findings = append(fp.Findings, model.Finding{
 					Fingerprint: policy.Fingerprint(policy.RuleSSHAuth, relPath, "ssh-casig:"+val),
 					RuleID:      policy.RuleSSHAuth,
 					File:        relPath,
 					Line:        lineNo,
 					Message:     fmt.Sprintf("OpenSSH CASignatureAlgorithms permits %s", d.Reason),
-					Remediation: "Pin `CASignatureAlgorithms` to OpenSSH 10.6p2+ `ssh-mldsa44-ed25519` or an approved `ecdsa-sha2-nistp384` interim stopgap.",
-					Severity:    sshAuthFindingSeverity(pol, d),
+					Remediation: "Remove obsolete `@openssh.com` ML-DSA names from `CASignatureAlgorithms` and use OpenSSH 10.6 `ssh-mldsa44-ed25519`.",
+					Severity:    d.Severity,
 					Posture:     d.Posture,
 					Exempted:    exempt,
 					ExemptNote:  exemptNote,
@@ -420,7 +420,7 @@ func evalSSHDirectives(
 
 		case "warnweakcrypto":
 			state.hasAnySSHDirective = true
-			if isSSHServerConfigPath(relPath) {
+			if isServerConfig {
 				fp.Needs |= model.NeedOpenSSH106
 			}
 			isGlobal := !inMatchBlock && !inScopedHostBlock
@@ -446,6 +446,7 @@ func evalSSHDirectives(
 					Exempted:    exempt,
 					ExemptNote:  exemptNote,
 					IsTest:      isTest,
+					Subkind:     model.SubkindSSHWarnWeakCrypto,
 				})
 			}
 		}

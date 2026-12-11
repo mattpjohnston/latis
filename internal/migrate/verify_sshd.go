@@ -212,8 +212,8 @@ func verifySSHDConfigCheckAtTree(ctx context.Context, repoRoot, rel string, step
 
 	sshRes := verify.SSHConfig(ctx, tmpPath)
 	if sshRes.Error != "" {
-		// Older OpenSSH (< 10.6) rejects composite ML-DSA key types such as ssh-mldsa44-ed25519 / ssh-mldsa87-p384
-		// with "Bad key types". And hosts without openssh-server lack the sshd binary altogether.
+		// Older OpenSSH (< 10.6) rejects composite ML-DSA key types (OpenSSH 10.6 accepts
+		// ssh-mldsa44-ed25519 and ssh-mldsa44-ed25519-cert only) with "Bad key types". And hosts without openssh-server lack the sshd binary altogether.
 		// For SSH auth steps, fall back to our resolved static OpenSSH parser (which enforces '=',
 		// first-value-wins, '+'/'^'/'-' modifiers, Match scoping, tree-confined Includes, and no
 		// control characters) only in those two cases.

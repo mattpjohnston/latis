@@ -178,33 +178,47 @@
 (check-sat)
 (pop)
 
-; Proof 1d: OpenSSH 10.6 fail-closed soundness and strictness monotonicity:
-;   - Obsolete experimental @openssh.com ML-DSA names are never compliant under any profile.
-;   - WarnWeakCrypto no is never compliant under any profile.
-;   - Valid SSH ML-DSA compliance obeys cnsa-2.0 => quantum-leap-2027 => nsa-hybrid-2026.
-(define-fun eval_ssh_mldsa ((p Profile) (is_obsolete Bool) (lvl Int)) Posture
-  (ite is_obsolete
-       posture_quantum_vulnerable
-       (eval_pqc_sig p lvl)))
+; Proof 1d: OpenSSH 10.6 allowlist & WarnWeakCrypto fail-closed soundness and monotonicity:
+;   - Obsolete @openssh.com ML-DSA names (both plain and -cert-v01@openssh.com) and
+;     unrecognized names outside the allowlist are never compliant under any profile.
+;   - WarnWeakCrypto disabled state (no, false, no-pq-kex) is never compliant under any profile.
+;   - Allowlisted SSH ML-DSA compliance obeys cnsa-2.0 => quantum-leap-2027 => nsa-hybrid-2026.
+(declare-datatype SSHMLDSAClass (
+  (mldsa_allowlisted)
+  (mldsa_obsolete_openssh_com)
+  (mldsa_unknown)
+))
 
-(define-fun eval_ssh_warn_weak_crypto ((warn_disabled Bool)) Posture
-  (ite warn_disabled
+(declare-datatype SSHWarnWeakCryptoState (
+  (wwc_enabled)
+  (wwc_disabled)
+  (wwc_unknown)
+))
+
+(define-fun eval_ssh_mldsa ((p Profile) (cls SSHMLDSAClass) (lvl Int)) Posture
+  (ite (= cls mldsa_allowlisted)
+       (eval_pqc_sig p lvl)
+       posture_quantum_vulnerable))
+
+(define-fun eval_ssh_warn_weak_crypto ((st SSHWarnWeakCryptoState)) Posture
+  (ite (= st wwc_disabled)
        posture_quantum_vulnerable
        posture_pqc_ready))
 
 (push)
 (declare-const p Profile)
 (declare-const lvl Int)
-(declare-const is_obs Bool)
+(declare-const cls SSHMLDSAClass)
 
 (assert (not
   (and
-    (not (is_compliant_posture p (eval_ssh_mldsa p true lvl)))
-    (not (is_compliant_posture p (eval_ssh_warn_weak_crypto true)))
-    (=> (is_compliant_posture cnsa_2_0 (eval_ssh_mldsa cnsa_2_0 is_obs lvl))
-        (is_compliant_posture quantum_leap_2027 (eval_ssh_mldsa quantum_leap_2027 is_obs lvl)))
-    (=> (is_compliant_posture quantum_leap_2027 (eval_ssh_mldsa quantum_leap_2027 is_obs lvl))
-        (is_compliant_posture nsa_hybrid_2026 (eval_ssh_mldsa nsa_hybrid_2026 is_obs lvl))))))
+    (not (is_compliant_posture p (eval_ssh_mldsa p mldsa_obsolete_openssh_com lvl)))
+    (not (is_compliant_posture p (eval_ssh_mldsa p mldsa_unknown lvl)))
+    (not (is_compliant_posture p (eval_ssh_warn_weak_crypto wwc_disabled)))
+    (=> (is_compliant_posture cnsa_2_0 (eval_ssh_mldsa cnsa_2_0 cls lvl))
+        (is_compliant_posture quantum_leap_2027 (eval_ssh_mldsa quantum_leap_2027 cls lvl)))
+    (=> (is_compliant_posture quantum_leap_2027 (eval_ssh_mldsa quantum_leap_2027 cls lvl))
+        (is_compliant_posture nsa_hybrid_2026 (eval_ssh_mldsa nsa_hybrid_2026 cls lvl))))))
 (check-sat)
 (pop)
 

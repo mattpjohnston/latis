@@ -122,8 +122,11 @@ func VerifyFileRemediationWithTree(
 		if headPosture.SSH.HasWarnWeakCryptoDisabled {
 			return fmt.Sprintf("%s still disables OpenSSH WarnWeakCrypto after remediation", rel)
 		}
-		hadKEXFinding := basePosture.SSH.HasClassicalOnlyKEX || !basePosture.SSH.HasWarnWeakCryptoDisabled
-		if hadKEXFinding && (!headPosture.SSH.HasMLKEMKEX || headPosture.SSH.HasClassicalOnlyKEX) {
+		if headPosture.SSH.HasClassicalOnlyKEX {
+			return fmt.Sprintf("%s still restricts OpenSSH KexAlgorithms to classical-only algorithms", rel)
+		}
+		requireMLKEM := basePosture.SSH.HasClassicalOnlyKEX || !basePosture.SSH.HasWarnWeakCryptoDisabled || basePosture.SSH.HasMLKEMKEX
+		if requireMLKEM && !headPosture.SSH.HasMLKEMKEX {
 			return fmt.Sprintf("%s lacks positive ML-KEM OpenSSH KexAlgorithms posture after remediation", rel)
 		}
 	}

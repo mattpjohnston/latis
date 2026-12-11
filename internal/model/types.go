@@ -68,6 +68,16 @@ const (
 	SeverityNote    Severity = "note"
 )
 
+// FindingSubkind classifies rule sub-behaviors without coupling downstream gates to
+// human-readable finding messages or changing serialized output schemas.
+type FindingSubkind string
+
+// FindingSubkind values.
+const (
+	SubkindNone              FindingSubkind = ""
+	SubkindSSHWarnWeakCrypto FindingSubkind = "ssh-warn-weak-crypto"
+)
+
 // Finding represents a single deterministic PQC issue or PR regression.
 type Finding struct {
 	Fingerprint    Fingerprint    `json:"fingerprint"`
@@ -84,6 +94,7 @@ type Finding struct {
 	Feedback       FeedbackStatus `json:"feedback,omitempty"`
 	AuditStatus    AuditStatus    `json:"audit_status,omitempty"`
 	EvidenceSource EvidenceSource `json:"evidence_source,omitempty"`
+	Subkind        FindingSubkind `json:"-"`
 }
 
 // CertDetails holds X.509-specific asset fields when AssetType is "certificate".

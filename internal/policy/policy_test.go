@@ -247,19 +247,58 @@ func TestOpenSSH106PolicyEvaluators(t *testing.T) {
 	if policy.IsValidSSHMLDSA("ssh-mldsa44-ed25519@openssh.com") {
 		t.Fatal("obsolete 10.4 @openssh.com ML-DSA name must not be valid")
 	}
+	if policy.IsValidSSHMLDSA("ssh-mldsa44-ed25519-cert-v01@openssh.com") {
+		t.Fatal("obsolete 10.4 -cert-v01@openssh.com ML-DSA certificate name must not be valid")
+	}
+	if policy.IsValidSSHMLDSA("ssh-mldsa44-bogus") {
+		t.Fatal("unrecognized mldsa substring outside the allowlist must not be valid")
+	}
 	if !policy.IsValidSSHMLDSA("ssh-mldsa44-ed25519") {
 		t.Fatal("suffix-less 10.6 ssh-mldsa44-ed25519 must be valid")
 	}
-	if !policy.IsValidSSHMLDSA("ssh-mldsa44-ed25519-cert-v01@openssh.com") {
-		t.Fatal("OpenSSH certificate type -cert-v01@openssh.com must remain valid")
+	if !policy.IsValidSSHMLDSA("ssh-mldsa44-ed25519-cert") {
+		t.Fatal("suffix-less 10.6 ssh-mldsa44-ed25519-cert must be valid")
 	}
 	if policy.HasValidSSHMLDSA("ssh-mldsa44-ed25519,ssh-mldsa44-ed25519@openssh.com") {
 		t.Fatal("mixed list with obsolete @openssh.com ML-DSA must fail closed")
+	}
+	if policy.HasValidSSHMLDSA("-ssh-mldsa44-ed25519") {
+		t.Fatal("leading '-' removal list must not count as enabling ML-DSA")
+	}
+	if d := hybrid.EvaluateSSHHostKey("-ssh-mldsa44-ed25519@openssh.com"); d.Severity == model.SeverityError {
+		t.Fatalf("removal list -ssh-mldsa44-ed25519@openssh.com must not return obsolete error, got %+v", d)
+	}
+	if d := policy.EvaluateObsoleteSSHMLDSA("ssh-ed25519,ecdsa-sha2-nistp256"); d.Reason != "" {
+		t.Fatalf("classical list must not trigger EvaluateObsoleteSSHMLDSA, got %+v", d)
+	}
+	if d := policy.EvaluateObsoleteSSHMLDSA("ssh-mldsa44-ed25519-cert-v01@openssh.com"); d.Reason == "" || d.Severity != model.SeverityError {
+		t.Fatalf("obsolete cert name must trigger EvaluateObsoleteSSHMLDSA error, got %+v", d)
+	}
+
+	if policy.ParseSSHWarnWeakCrypto("yes") != policy.SSHWarnWeakCryptoEnabled ||
+		policy.ParseSSHWarnWeakCrypto("TRUE") != policy.SSHWarnWeakCryptoEnabled {
+		t.Fatal("yes/true must parse as SSHWarnWeakCryptoEnabled")
+	}
+	for _, off := range []string{"no", "false", "no-pq-kex", "NO-PQ-KEX", "False"} {
+		if policy.ParseSSHWarnWeakCrypto(off) != policy.SSHWarnWeakCryptoDisabled {
+			t.Fatalf("%q must parse as SSHWarnWeakCryptoDisabled", off)
+		}
+	}
+	if policy.ParseSSHWarnWeakCrypto("bogus") != policy.SSHWarnWeakCryptoUnknown {
+		t.Fatal("unrecognized WarnWeakCrypto value must parse as SSHWarnWeakCryptoUnknown")
+	}
+
+	if policy.IsSuppressedByKEXDowngradeGate(policy.RuleSSHKEX, model.SubkindSSHWarnWeakCrypto) {
+		t.Fatal("WarnWeakCrypto subkind must not be suppressed by KEX downgrade gate")
+	}
+	if !policy.IsSuppressedByKEXDowngradeGate(policy.RuleSSHKEX, model.SubkindNone) {
+		t.Fatal("plain LATIS-SSH-001 finding must remain suppressed when KEX downgrade gate already fired")
 	}
 
 	for _, pol := range []policy.Policy{hybrid, ql, cnsa} {
 		for _, alg := range []string{
 			"ssh-mldsa44-ed25519@openssh.com",
+			"ssh-mldsa44-ed25519-cert-v01@openssh.com",
 			"+ssh-mldsa44-ed25519@openssh.com",
 			"ssh-mldsa44-ed25519,ssh-mldsa44-ed25519@openssh.com",
 		} {
@@ -271,16 +310,20 @@ func TestOpenSSH106PolicyEvaluators(t *testing.T) {
 			}
 		}
 
-		if d := pol.EvaluateSSHWarnWeakCrypto("yes"); d.Reason != "" {
-			t.Fatalf("%s WarnWeakCrypto yes should not violate policy, got %+v", pol.Profile, d)
+		for _, on := range []string{"yes", "true"} {
+			if d := pol.EvaluateSSHWarnWeakCrypto(on); d.Reason != "" {
+				t.Fatalf("%s WarnWeakCrypto %s should not violate policy, got %+v", pol.Profile, on, d)
+			}
 		}
-		dNo := pol.EvaluateSSHWarnWeakCrypto("no")
 		wantSev := model.SeverityWarning
 		if !pol.AllowClassicalStopgap {
 			wantSev = model.SeverityError
 		}
-		if dNo.Reason == "" || dNo.Posture != model.PostureQuantumVulnerable || dNo.Severity != wantSev {
-			t.Fatalf("%s EvaluateSSHWarnWeakCrypto(no) = %+v, want severity %s quantum-vulnerable", pol.Profile, dNo, wantSev)
+		for _, off := range []string{"no", "false", "no-pq-kex"} {
+			dOff := pol.EvaluateSSHWarnWeakCrypto(off)
+			if dOff.Reason == "" || dOff.Posture != model.PostureQuantumVulnerable || dOff.Severity != wantSev {
+				t.Fatalf("%s EvaluateSSHWarnWeakCrypto(%s) = %+v, want severity %s quantum-vulnerable", pol.Profile, off, dOff, wantSev)
+			}
 		}
 	}
 }

@@ -449,9 +449,10 @@ func (r *ResolvedSSHFile) Materialize(dir string) (string, error) {
 func ScanResolvedSSHConfig(root *ResolvedSSHFile, pol policy.Policy, assets *[]model.Asset) model.FilePosture {
 	fp := model.FilePosture{File: root.RelPath}
 	state := &sshEvalState{}
+	isServer := isSSHServerConfigPath(root.RelPath)
 	var walk func(node *ResolvedSSHFile, depth int, parentInMatch bool)
 	walk = func(node *ResolvedSSHFile, depth int, parentInMatch bool) {
-		evalSSHDirectives(node.RelPath, node.Lines, parentInMatch, depth > 0, pol, state, &fp, assets, func(lineIdx int, inMatchBlock bool) {
+		evalSSHDirectives(node.RelPath, node.Lines, parentInMatch, depth > 0, isServer, pol, state, &fp, assets, func(lineIdx int, inMatchBlock bool) {
 			for _, child := range node.Includes[lineIdx] {
 				walk(child, depth+1, inMatchBlock)
 			}

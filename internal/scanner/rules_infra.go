@@ -100,10 +100,6 @@ func scanRuntimeManifest(relPath string, lines []string, pol policy.Policy, fp *
 					})
 				}
 			}
-			minSSHMaj, minSSHMin := pol.MinOpenSSHMajor, pol.MinOpenSSHMinor
-			if minSSHMaj <= 0 {
-				minSSHMaj, minSSHMin = 10, 6
-			}
 			for _, m := range reDockerOpenSSH.FindAllStringSubmatch(line, -1) {
 				sMaj, sMin := m[1], m[2]
 				if sMaj == "" {
@@ -111,7 +107,7 @@ func scanRuntimeManifest(relPath string, lines []string, pol policy.Policy, fp *
 				}
 				maj, _ := strconv.Atoi(sMaj)
 				minVer, _ := strconv.Atoi(sMin)
-				if maj < minSSHMaj || (maj == minSSHMaj && minVer < minSSHMin) {
+				if maj < pol.MinOpenSSHMajor || (maj == pol.MinOpenSSHMajor && minVer < pol.MinOpenSSHMinor) {
 					fp.Pins |= model.PinOpenSSHPre106
 				}
 			}
