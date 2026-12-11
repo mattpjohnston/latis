@@ -498,3 +498,37 @@ func TestProbeOpenSSH104ObsoleteMLDSAFailsClosed(t *testing.T) {
 		}
 	}
 }
+
+func TestProbeOpenSSH104ObsoleteMLDSACertFailsClosed(t *testing.T) {
+	ctx := t.Context()
+	ln := startLoopbackSSH(t, ctx, "SSH-2.0-OpenSSH_10.4p1", []string{"mlkem768x25519-sha256"}, []string{"ssh-mldsa44-ed25519-cert-v01@openssh.com"})
+
+	pol, err := policy.Default(string(policy.ProfileNSAHybrid2026))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := probe.Run(ctx, []probe.Target{{Kind: probe.TargetSSH, Addr: ln.Addr().String()}}, probe.Options{
+		Name:    "openssh-104-obsolete-cert",
+		Timeout: 3 * time.Second,
+	}, pol)
+	if err != nil {
+		t.Fatalf("probe.Run: %v", err)
+	}
+
+	if len(rep.SSHProbes) != 1 || rep.SSHProbes[0].PQCHostKeyActive {
+		t.Fatalf("expected PQCHostKeyActive=false for obsolete -cert-v01@openssh.com host key, got %+v", rep.SSHProbes)
+	}
+	if len(rep.Scan.ActiveFindings) != 1 {
+		t.Fatalf("expected 1 finding for obsolete -cert-v01@openssh.com host key, got %+v", rep.Scan.ActiveFindings)
+	}
+	f := rep.Scan.ActiveFindings[0]
+	if f.RuleID != policy.RuleSSHAuth || f.Severity != model.SeverityError || f.Posture != model.PostureQuantumVulnerable {
+		t.Fatalf("unexpected finding for obsolete -cert-v01@openssh.com host key: %+v", f)
+	}
+	for _, a := range rep.Scan.Assets {
+		if strings.Contains(a.Name, "@openssh.com") && a.Posture == model.PosturePQCReady {
+			t.Fatalf("obsolete -cert-v01@openssh.com host key asset must not be pqc-ready: %+v", a)
+		}
+	}
+}

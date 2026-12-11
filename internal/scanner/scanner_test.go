@@ -250,3 +250,35 @@ func TestOpenSSH106CrossFileCompatAndDirectives(t *testing.T) {
 		}
 	})
 }
+
+func TestVerifyFileRemediationWarnWeakCryptoAliasesAndKEXDowngrade(t *testing.T) {
+	hybrid, err := policy.Default("nsa-hybrid-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cnsa, err := policy.Default("cnsa-2.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	base := []byte("KexAlgorithms mlkem768x25519-sha256\nWarnWeakCrypto no\n")
+	rules := []model.RuleID{policy.RuleSSHKEX}
+
+	for _, alias := range []string{"no-pq-kex", "false", "NO-PQ-KEX", "FALSE"} {
+		t.Run("rejects_warnweakcrypto_alias_"+alias, func(t *testing.T) {
+			head := []byte("KexAlgorithms mlkem768x25519-sha256\nWarnWeakCrypto " + alias + "\n")
+			if msg := scanner.VerifyFileRemediation("sshd_config", base, head, rules, hybrid); msg == "" {
+				t.Fatalf("expected VerifyFileRemediation to reject WarnWeakCrypto %s", alias)
+			}
+		})
+	}
+
+	for _, pol := range []policy.Policy{hybrid, cnsa} {
+		t.Run("rejects_classical_kex_downgrade_"+string(pol.Profile), func(t *testing.T) {
+			head := []byte("KexAlgorithms curve25519-sha256\n")
+			if msg := scanner.VerifyFileRemediation("sshd_config", base, head, rules, pol); msg == "" {
+				t.Fatalf("expected VerifyFileRemediation under %s to reject classical KEX downgrade from WarnWeakCrypto base", pol.Profile)
+			}
+		})
+	}
+}

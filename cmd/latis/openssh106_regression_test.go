@@ -478,3 +478,356 @@ func TestCLIOpenSSH106ValidScanControls(t *testing.T) {
 		t.Fatalf("expected 4 LATIS-SSH-002 NIST level 2 findings under cnsa-2.0, got:\n%s", resCNSA.stdout)
 	}
 }
+
+func startLoopbackMockSSH(t *testing.T, banner, kex, hostKeys string) string {
+	t.Helper()
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock ssh: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+				_, _ = c.Write([]byte(banner + "\r\n"))
+				_, _ = bufio.NewReader(c).ReadString('\n')
+
+				var payload bytes.Buffer
+				payload.WriteByte(20) // SSH_MSG_KEXINIT
+				payload.Write(make([]byte, 16))
+				writeNL := func(s string) {
+					var l [4]byte
+					binary.BigEndian.PutUint32(l[:], uint32(len(s)))
+					payload.Write(l[:])
+					payload.WriteString(s)
+				}
+				writeNL(kex)
+				writeNL(hostKeys)
+				for range 8 {
+					writeNL("none")
+				}
+				payload.WriteByte(0)
+				payload.Write(make([]byte, 4))
+
+				padLen := 8 - ((1 + payload.Len()) % 8)
+				if padLen < 4 {
+					padLen += 8
+				}
+				pktLen := uint32(1 + payload.Len() + padLen)
+				var hdr [5]byte
+				binary.BigEndian.PutUint32(hdr[:4], pktLen)
+				hdr[4] = byte(padLen)
+				_, _ = c.Write(hdr[:])
+				_, _ = c.Write(payload.Bytes())
+				_, _ = c.Write(make([]byte, padLen))
+			}(conn)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+func TestCLIOpenSSH106ObsoleteCertSuffixFailsClosed(t *testing.T) {
+	t.Run("scan_rejects_obsolete_cert_v01_and_accepts_106_cert", func(t *testing.T) {
+		repo := t.TempDir()
+		writeTestFile(t, repo, "sshd_config", strings.Join([]string{
+			"KexAlgorithms mlkem768x25519-sha256",
+			"HostKeyAlgorithms ssh-mldsa44-ed25519-cert-v01@openssh.com",
+			"PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519-cert-v01@openssh.com",
+			"",
+		}, "\n"))
+
+		res := runLatis(t, repo, "scan", ".", "--policy", "nsa-hybrid-2026", "--fail-on-error")
+		assertExitCode(t, res, 1)
+
+		var out struct {
+			Findings []struct {
+				RuleID   string `json:"rule_id"`
+				Line     int    `json:"line"`
+				Severity string `json:"severity"`
+				Posture  string `json:"posture"`
+			} `json:"findings"`
+			Assets []struct {
+				Name    string `json:"name"`
+				Posture string `json:"posture"`
+			} `json:"assets"`
+		}
+		if err := json.Unmarshal([]byte(res.stdout), &out); err != nil {
+			t.Fatalf("parse scan JSON: %v\n%s", err, res.stdout)
+		}
+		if len(out.Findings) != 2 {
+			t.Fatalf("expected 2 LATIS-SSH-002 error findings on obsolete -cert-v01@openssh.com, got:\n%s", res.stdout)
+		}
+		for _, f := range out.Findings {
+			if f.RuleID != "LATIS-SSH-002" || f.Severity != "error" || f.Posture != "quantum-vulnerable" {
+				t.Fatalf("unexpected finding for obsolete cert name: %+v", f)
+			}
+		}
+		for _, a := range out.Assets {
+			if strings.Contains(a.Name, "@openssh.com") && a.Posture == "pqc-ready" {
+				t.Fatalf("obsolete cert asset must not be pqc-ready: %+v", a)
+			}
+		}
+
+		validRepo := t.TempDir()
+		writeTestFile(t, validRepo, "sshd_config", strings.Join([]string{
+			"KexAlgorithms mlkem768x25519-sha256",
+			"HostKeyAlgorithms ssh-mldsa44-ed25519-cert",
+			"PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519-cert",
+			"",
+		}, "\n"))
+		validRes := runLatis(t, validRepo, "scan", ".", "--policy", "nsa-hybrid-2026", "--fail-on-error")
+		assertExitCode(t, validRes, 0)
+		if !strings.Contains(validRes.stdout, `"findings": []`) {
+			t.Fatalf("expected 0 findings for valid OpenSSH 10.6 ssh-mldsa44-ed25519-cert, got:\n%s", validRes.stdout)
+		}
+	})
+
+	t.Run("diff_fails_on_obsolete_cert_v01", func(t *testing.T) {
+		repo := t.TempDir()
+		mustGit := initTestGitRepo(t, repo)
+		writeTestFile(t, repo, "sshd_config", strings.Join([]string{
+			"KexAlgorithms mlkem768x25519-sha256",
+			"HostKeyAlgorithms ssh-mldsa44-ed25519",
+			"PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519",
+			"",
+		}, "\n"))
+		mustGit("add", "sshd_config")
+		mustGit("commit", "-m", "base valid 10.6")
+
+		writeTestFile(t, repo, "sshd_config", strings.Join([]string{
+			"KexAlgorithms mlkem768x25519-sha256",
+			"HostKeyAlgorithms ssh-mldsa44-ed25519-cert-v01@openssh.com",
+			"PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519-cert-v01@openssh.com",
+			"",
+		}, "\n"))
+		mustGit("add", "sshd_config")
+		mustGit("commit", "-m", "switch to obsolete cert-v01@openssh.com")
+
+		res := runLatis(t, repo, "diff", ".", "--range", "HEAD~1..HEAD", "--fail-on-compat")
+		assertExitCode(t, res, 1)
+		if !strings.Contains(res.stdout, `"gate_status": "FAIL"`) || !strings.Contains(res.stdout, "ssh-mldsa44-ed25519-cert-v01@openssh.com") {
+			t.Fatalf("expected FAIL naming ssh-mldsa44-ed25519-cert-v01@openssh.com, got:\n%s", res.stdout)
+		}
+	})
+
+	t.Run("probe_fails_closed_on_obsolete_cert_v01", func(t *testing.T) {
+		addr := startLoopbackMockSSH(t, "SSH-2.0-OpenSSH_10.4p1", "mlkem768x25519-sha256", "ssh-mldsa44-ed25519-cert-v01@openssh.com")
+		res := runLatis(t, t.TempDir(), "probe", "ssh://"+addr, "--policy", "nsa-hybrid-2026", "--fail-on-error")
+		assertExitCode(t, res, 1)
+		if !strings.Contains(res.stdout, `"pqc_host_key_active": false`) || !strings.Contains(res.stdout, `"rule_id": "LATIS-SSH-002"`) {
+			t.Fatalf("expected probe failure with pqc_host_key_active=false on obsolete cert-v01, got:\n%s", res.stdout)
+		}
+	})
+
+	t.Run("migrate_rejects_obsolete_cert_v01_target", func(t *testing.T) {
+		repo := t.TempDir()
+		mustGit := initTestGitRepo(t, repo)
+		writeTestFile(t, repo, "sshd_config", strings.Join([]string{
+			"KexAlgorithms mlkem768x25519-sha256",
+			"HostKeyAlgorithms ssh-rsa",
+			"PubkeyAcceptedAlgorithms ssh-rsa",
+			"",
+		}, "\n"))
+		mustGit("add", "sshd_config")
+		mustGit("commit", "-m", "base weak sshd_config")
+
+		targetDir := t.TempDir()
+		targetCfg := filepath.Join(targetDir, "sshd_config.certv01")
+		writeTestFile(t, targetDir, "sshd_config.certv01", strings.Join([]string{
+			"KexAlgorithms mlkem768x25519-sha256",
+			"HostKeyAlgorithms ssh-mldsa44-ed25519-cert-v01@openssh.com",
+			"PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519-cert-v01@openssh.com",
+			"",
+		}, "\n"))
+
+		res := runLatis(t, repo, "migrate", ".", "--base", "main", "--step", "w3-ssh-auth", "--max-retries", "0", "--agent-cmd", "cp '"+targetCfg+"' sshd_config")
+		if res.exitCode == 0 {
+			t.Fatalf("expected migrate with obsolete cert-v01 target to exit non-zero, got:\n%s", res.stdout)
+		}
+		if strings.Contains(res.stdout, `"status": "verified"`) || strings.Contains(res.stdout, `"verified": true`) {
+			t.Fatalf("migrate with obsolete cert-v01 target must not end verified:\n%s", res.stdout)
+		}
+	})
+}
+
+func TestCLIOpenSSH106WarnWeakCryptoAliases(t *testing.T) {
+	for _, val := range []string{"no-pq-kex", "false", "NO-PQ-KEX", "FALSE"} {
+		t.Run("scan_"+val, func(t *testing.T) {
+			repo := t.TempDir()
+			writeTestFile(t, repo, "sshd_config", strings.Join([]string{
+				"KexAlgorithms mlkem768x25519-sha256",
+				"HostKeyAlgorithms ssh-mldsa44-ed25519",
+				"PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519",
+				"WarnWeakCrypto " + val,
+				"",
+			}, "\n"))
+			writeTestFile(t, repo, "ssh_config", "Host *\n    WarnWeakCrypto "+val+"\n")
+
+			res := runLatis(t, repo, "scan", ".", "--policy", "nsa-hybrid-2026")
+			assertExitCode(t, res, 0)
+
+			var out struct {
+				Findings []struct {
+					RuleID string `json:"rule_id"`
+					File   string `json:"file"`
+					Line   int    `json:"line"`
+				} `json:"findings"`
+			}
+			if err := json.Unmarshal([]byte(res.stdout), &out); err != nil {
+				t.Fatalf("parse scan JSON: %v\n%s", err, res.stdout)
+			}
+			sawSSHD, sawSSH := false, false
+			for _, f := range out.Findings {
+				if f.RuleID == "LATIS-SSH-001" && f.File == "sshd_config" && f.Line == 4 {
+					sawSSHD = true
+				}
+				if f.RuleID == "LATIS-SSH-001" && f.File == "ssh_config" && f.Line == 2 {
+					sawSSH = true
+				}
+			}
+			if !sawSSHD || !sawSSH {
+				t.Fatalf("expected LATIS-SSH-001 findings for WarnWeakCrypto %s in both files, got:\n%s", val, res.stdout)
+			}
+		})
+
+		t.Run("diff_"+val, func(t *testing.T) {
+			repo := t.TempDir()
+			mustGit := initTestGitRepo(t, repo)
+			base := strings.Join([]string{
+				"KexAlgorithms mlkem768x25519-sha256",
+				"HostKeyAlgorithms ssh-mldsa44-ed25519",
+				"PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519",
+				"",
+			}, "\n")
+			writeTestFile(t, repo, "sshd_config", base)
+			mustGit("add", "sshd_config")
+			mustGit("commit", "-m", "base")
+
+			writeTestFile(t, repo, "sshd_config", base+"WarnWeakCrypto "+val+"\n")
+			mustGit("add", "sshd_config")
+			mustGit("commit", "-m", "disable warnweakcrypto via "+val)
+
+			res := runLatis(t, repo, "diff", ".", "--range", "HEAD~1..HEAD", "--fail-on-compat")
+			assertExitCode(t, res, 1)
+			if !strings.Contains(res.stdout, `"gate_status": "FAIL"`) || !strings.Contains(res.stdout, `"rule_id": "LATIS-GATE-003"`) {
+				t.Fatalf("expected diff FAIL with LATIS-GATE-003 for WarnWeakCrypto %s, got:\n%s", val, res.stdout)
+			}
+		})
+	}
+}
+
+func TestCLIOpenSSH106MinusRemovalListAndIncludeContextAndCASig(t *testing.T) {
+	t.Run("minus_removal_list_adds_no_106_compat_and_no_obsolete_error", func(t *testing.T) {
+		repo := t.TempDir()
+		writeTestFile(t, repo, "Dockerfile", "FROM debian:trixie\nRUN apt-get install -y openssh-server=1:9.9p1-1\n")
+		writeTestFile(t, repo, "sshd_config", strings.Join([]string{
+			"KexAlgorithms mlkem768x25519-sha256",
+			"HostKeyAlgorithms -ssh-mldsa44-ed25519",
+			"PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384",
+			"",
+		}, "\n"))
+
+		res := runLatis(t, repo, "scan", ".", "--policy", "nsa-hybrid-2026", "--fail-on-error")
+		assertExitCode(t, res, 0)
+		if strings.Contains(res.stdout, "LATIS-COMPAT-001") {
+			t.Fatalf("removal list -ssh-mldsa44-ed25519 must not emit LATIS-COMPAT-001:\n%s", res.stdout)
+		}
+
+		repoObs := t.TempDir()
+		writeTestFile(t, repoObs, "sshd_config", strings.Join([]string{
+			"KexAlgorithms mlkem768x25519-sha256",
+			"HostKeyAlgorithms -ssh-mldsa44-ed25519@openssh.com",
+			"PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384",
+			"",
+		}, "\n"))
+		resObs := runLatis(t, repoObs, "scan", ".", "--policy", "nsa-hybrid-2026", "--fail-on-error")
+		assertExitCode(t, resObs, 0)
+		if strings.Contains(resObs.stdout, "obsolete experimental") {
+			t.Fatalf("removal list -ssh-mldsa44-ed25519@openssh.com must not claim it permits obsolete name:\n%s", resObs.stdout)
+		}
+	})
+
+	t.Run("nonstandard_include_dir_inherits_server_context_for_warnweakcrypto_compat", func(t *testing.T) {
+		repo := t.TempDir()
+		writeTestFile(t, repo, "Dockerfile", "FROM debian:trixie\nRUN apt-get install -y openssh-server=1:10.2p1-2\n")
+		writeTestFile(t, repo, "etc/ssh/sshd_config", strings.Join([]string{
+			"KexAlgorithms mlkem768x25519-sha256",
+			"Include extra/*.conf",
+			"",
+		}, "\n"))
+		writeTestFile(t, repo, "etc/ssh/extra/10-warn.conf", "WarnWeakCrypto yes\n")
+
+		res := runLatis(t, repo, "scan", ".", "--policy", "nsa-hybrid-2026", "--fail-on-error")
+		assertExitCode(t, res, 1)
+		if !strings.Contains(res.stdout, `"rule_id": "LATIS-COMPAT-001"`) {
+			t.Fatalf("expected LATIS-COMPAT-001 for server Include extra/*.conf with WarnWeakCrypto yes, got:\n%s", res.stdout)
+		}
+	})
+
+	t.Run("casignaturealgorithms_flags_only_obsolete_mldsa_not_classical_lists", func(t *testing.T) {
+		repo := t.TempDir()
+		writeTestFile(t, repo, "sshd_config", strings.Join([]string{
+			"KexAlgorithms mlkem768x25519-sha256",
+			"HostKeyAlgorithms ecdsa-sha2-nistp384",
+			"PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384",
+			"CASignatureAlgorithms ssh-ed25519,ecdsa-sha2-nistp256",
+			"",
+		}, "\n"))
+		res := runLatis(t, repo, "scan", ".", "--policy", "nsa-hybrid-2026", "--fail-on-error")
+		assertExitCode(t, res, 0)
+		if !strings.Contains(res.stdout, `"findings": []`) {
+			t.Fatalf("classical CASignatureAlgorithms must not emit new findings, got:\n%s", res.stdout)
+		}
+
+		repoObs := t.TempDir()
+		writeTestFile(t, repoObs, "sshd_config", strings.Join([]string{
+			"KexAlgorithms mlkem768x25519-sha256",
+			"HostKeyAlgorithms ecdsa-sha2-nistp384",
+			"PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384",
+			"CASignatureAlgorithms ssh-mldsa44-ed25519@openssh.com",
+			"",
+		}, "\n"))
+		resObs := runLatis(t, repoObs, "scan", ".", "--policy", "nsa-hybrid-2026", "--fail-on-error")
+		assertExitCode(t, resObs, 1)
+		if strings.Contains(resObs.stdout, "10.6p2+") || strings.Contains(resObs.stdout, "host key algorithms") {
+			t.Fatalf("CASignatureAlgorithms finding must not say 10.6p2+ or host key algorithms:\n%s", resObs.stdout)
+		}
+	})
+
+	t.Run("diff_reports_both_kex_downgrade_and_warnweakcrypto_no", func(t *testing.T) {
+		repo := t.TempDir()
+		mustGit := initTestGitRepo(t, repo)
+		writeTestFile(t, repo, "sshd_config", strings.Join([]string{
+			"KexAlgorithms mlkem768x25519-sha256",
+			"HostKeyAlgorithms ssh-mldsa44-ed25519",
+			"PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519",
+			"",
+		}, "\n"))
+		mustGit("add", "sshd_config")
+		mustGit("commit", "-m", "base")
+
+		writeTestFile(t, repo, "sshd_config", strings.Join([]string{
+			"KexAlgorithms curve25519-sha256",
+			"HostKeyAlgorithms ssh-mldsa44-ed25519",
+			"PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519",
+			"WarnWeakCrypto no-pq-kex",
+			"",
+		}, "\n"))
+		mustGit("add", "sshd_config")
+		mustGit("commit", "-m", "downgrade kex and disable warnweakcrypto")
+
+		res := runLatis(t, repo, "diff", ".", "--range", "HEAD~1..HEAD", "--fail-on-compat")
+		assertExitCode(t, res, 1)
+		if !strings.Contains(res.stdout, `"rule_id": "LATIS-GATE-002"`) || !strings.Contains(res.stdout, `"rule_id": "LATIS-GATE-003"`) {
+			t.Fatalf("expected both LATIS-GATE-002 and LATIS-GATE-003, got:\n%s", res.stdout)
+		}
+	})
+}
