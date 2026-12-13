@@ -22,20 +22,22 @@ mutate_first() {
   local file="$1"
   local old="$2"
   local new="$3"
+  local replace_all="${4:-0}"
   local out="$file.mutated"
 
-  if ! OLD="$old" NEW="$new" awk '
+  if ! OLD="$old" NEW="$new" REPLACE_ALL="$replace_all" awk '
     BEGIN {
       old = ENVIRON["OLD"]
       new = ENVIRON["NEW"]
+      replace_all = ENVIRON["REPLACE_ALL"] + 0
       replaced = 0
     }
     {
-      if (!replaced) {
+      if (replace_all || !replaced) {
         idx = index($0, old)
         if (idx > 0) {
           $0 = substr($0, 1, idx - 1) new substr($0, idx + length(old))
-          replaced = 1
+          replaced++
         }
       }
       print
@@ -78,7 +80,7 @@ run_mutant() {
   local backup="$file.orig"
   cp "$file" "$backup"
 
-  if ! mutate_first "$file" "$old" "$new"; then
+  if ! mutate_first "$file" "$old" "$new" "${MUTATE_ALL:-0}"; then
     mv "$backup" "$file"
     ERRORS=$((ERRORS + 1))
     RESULTS+=("$(printf "%-10s %-36s %-32s %s" "[ERROR]" "$id" "$file" "pattern not found")")
@@ -193,6 +195,23 @@ run_mutant \
   "if len(regressions) > 0 {" \
   "if false && len(regressions) > 0 {" \
   "./internal/diffgate"
+
+# Mutate both pre-repo and per-step MaxSteps guards so defense-in-depth cannot mask the mutant.
+MUTATE_ALL=1 run_mutant \
+  "fleet-max-steps-budget-guard" \
+  "internal/fleet/fleet.go" \
+  "if opts.Budget.MaxSteps > 0 && ckpt.Usage.StepsExecuted >= opts.Budget.MaxSteps {" \
+  "if false && opts.Budget.MaxSteps > 0 && ckpt.Usage.StepsExecuted >= opts.Budget.MaxSteps {" \
+  "./internal/fleet" \
+  "-run" "TestFleetWaveBudgetDeferralAndResumableCheckpoints"
+
+run_mutant \
+  "fleet-checkpoint-symlink-guard" \
+  "internal/fleet/checkpoint.go" \
+  "if !fileInfo.Mode().IsRegular() {" \
+  "if false && !fileInfo.Mode().IsRegular() {" \
+  "./internal/fleet" \
+  "-run" "TestFleetCheckpointSymlinkConfinementAndInvariants"
 
 elapsed_str="${SECONDS}s"
 

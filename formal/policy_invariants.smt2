@@ -58,6 +58,15 @@
   (v_inconclusive)
 ))
 
+; Fleet repository lifecycle status from internal/fleet/types.go
+(declare-datatype FleetRepoStatus (
+  (repo_pending)
+  (repo_completed)
+  (repo_budget_deferred)
+  (repo_plateau)
+  (repo_failed)
+))
+
 ; =============================================================================
 ; THEOREM 1: Policy Profile Strictness Total Order & Threshold Monotonicity
 ; Source: internal/policy/policy.go (Default, EvaluateRSA, EvaluateECDSACurve,
@@ -437,5 +446,195 @@
            (not unclosed_fence)
            (not too_many_malformed_json)
            (not has_issues)))))
+(check-sat)
+(pop)
+
+; =============================================================================
+; THEOREM 6: Fleet Budget Enforcement, Resumable Checkpoint Soundness, and
+;            PR Tracking Idempotency
+; Source: internal/fleet/fleet.go (executeBudgetedRepoMigration),
+;         internal/fleet/checkpoint.go (CanSkipRepo, UpsertPR),
+;         internal/fleet/invariants.go (ValidateInvariants)
+; =============================================================================
+
+(define-fun fleet_within_budget
+  ((max_steps Int) (used_steps Int) (max_open_prs Int) (opened_prs Int)) Bool
+  (and (>= max_steps 0)
+       (>= used_steps 0)
+       (>= max_open_prs 0)
+       (>= opened_prs 0)
+       (=> (> max_steps 0) (<= used_steps max_steps))
+       (=> (> max_open_prs 0) (<= opened_prs max_open_prs))))
+
+(define-fun fleet_can_execute_step
+  ((max_steps Int)
+   (used_steps Int)
+   (max_open_prs Int)
+   (opened_prs Int)
+   (open_prs_mode Bool)
+   (already_opened Bool)) Bool
+  (and
+    (not (and (> max_steps 0) (>= used_steps max_steps)))
+    (not (and open_prs_mode
+              (> max_open_prs 0)
+              (not already_opened)
+              (>= opened_prs max_open_prs)))))
+
+(define-fun fleet_next_used_steps
+  ((max_steps Int)
+   (used_steps Int)
+   (max_open_prs Int)
+   (opened_prs Int)
+   (open_prs_mode Bool)
+   (already_opened Bool)) Int
+  (ite (fleet_can_execute_step max_steps used_steps max_open_prs opened_prs open_prs_mode already_opened)
+       (+ used_steps 1)
+       used_steps))
+
+(define-fun fleet_next_opened_prs
+  ((max_steps Int)
+   (used_steps Int)
+   (max_open_prs Int)
+   (opened_prs Int)
+   (open_prs_mode Bool)
+   (already_opened Bool)
+   (step_opens_pr Bool)) Int
+  (ite (and (fleet_can_execute_step max_steps used_steps max_open_prs opened_prs open_prs_mode already_opened)
+            open_prs_mode
+            step_opens_pr
+            (not already_opened))
+       (+ opened_prs 1)
+       opened_prs))
+
+; Proof 6a: Fleet budget enforcement invariant preservation.
+; For all valid preconditions, executing or deferring a step NEVER violates
+; max_steps or max_open_prs.
+(push)
+(declare-const max_steps Int)
+(declare-const used_steps Int)
+(declare-const max_open_prs Int)
+(declare-const opened_prs Int)
+(declare-const already_opened Bool)
+(declare-const open_prs_mode Bool)
+(declare-const step_opens_pr Bool)
+
+(define-fun within_precondition () Bool
+  (fleet_within_budget max_steps used_steps max_open_prs opened_prs))
+
+(define-fun next_used_steps () Int
+  (fleet_next_used_steps max_steps used_steps max_open_prs opened_prs open_prs_mode already_opened))
+
+(define-fun next_opened_prs () Int
+  (fleet_next_opened_prs max_steps used_steps max_open_prs opened_prs open_prs_mode already_opened step_opens_pr))
+
+(assert (not
+  (=> within_precondition
+      (and (>= next_used_steps 0)
+           (>= next_opened_prs 0)
+           (=> (> max_steps 0) (<= next_used_steps max_steps))
+           (=> (> max_open_prs 0) (<= next_opened_prs max_open_prs))))))
+(check-sat)
+(pop)
+
+(define-fun can_skip_repo
+  ((prev_status FleetRepoStatus)
+   (head_sha_match Bool)
+   (head_sha_nonempty Bool)
+   (policy_match Bool)
+   (cbom_exists Bool)
+   (migrate_mode Bool)
+   (plan_steps Int)
+   (has_migrate_record Bool)
+   (prev_dry_run Bool)) Bool
+  (and (= prev_status repo_completed)
+       policy_match
+       head_sha_nonempty
+       head_sha_match
+       cbom_exists
+       (not (and migrate_mode (> plan_steps 0) (not has_migrate_record)))
+       (not (and migrate_mode has_migrate_record prev_dry_run))))
+
+; Proof 6b: Resumable checkpoint skip soundness.
+; Under valid checkpoint invariants (plan_steps >= 0), can_skip_repo IMPLIES
+; prev_status = repo_completed, matching non-empty HEAD SHA, matching policy,
+; existing CBOM artifact, and (not migrate_mode || plan_steps = 0 ||
+; (has_migrate_record && not prev_dry_run)). Any budget_deferred, failed,
+; plateau, or pending repository is NEVER skipped.
+(push)
+(declare-const prev_status FleetRepoStatus)
+(declare-const head_sha_match Bool)
+(declare-const head_sha_nonempty Bool)
+(declare-const policy_match Bool)
+(declare-const cbom_exists Bool)
+(declare-const migrate_mode Bool)
+(declare-const plan_steps Int)
+(declare-const has_migrate_record Bool)
+(declare-const prev_dry_run Bool)
+
+(assert (>= plan_steps 0))
+
+(assert (not
+  (and
+    (=> (can_skip_repo prev_status head_sha_match head_sha_nonempty policy_match
+                       cbom_exists migrate_mode plan_steps has_migrate_record prev_dry_run)
+        (and (= prev_status repo_completed)
+             head_sha_nonempty
+             head_sha_match
+             policy_match
+             cbom_exists
+             (or (not migrate_mode)
+                 (= plan_steps 0)
+                 (and has_migrate_record (not prev_dry_run)))
+             (not (and migrate_mode has_migrate_record prev_dry_run))))
+    (=> (or (= prev_status repo_budget_deferred)
+            (= prev_status repo_failed)
+            (= prev_status repo_plateau)
+            (= prev_status repo_pending))
+        (not (can_skip_repo prev_status head_sha_match head_sha_nonempty policy_match
+                            cbom_exists migrate_mode plan_steps has_migrate_record prev_dry_run))))))
+(check-sat)
+(pop)
+
+(define-fun upsert_pr_newly_opened
+  ((prev_existed Bool)
+   (prev_is_opened Bool)
+   (new_is_opened Bool)) Bool
+  (and new_is_opened
+       (not (and prev_existed prev_is_opened))))
+
+(define-fun upsert_next_opened_count
+  ((opened_count Int)
+   (prev_existed Bool)
+   (prev_is_opened Bool)
+   (new_is_opened Bool)) Int
+  (ite (upsert_pr_newly_opened prev_existed prev_is_opened new_is_opened)
+       (+ opened_count 1)
+       opened_count))
+
+; Proof 6c: Centralized PR tracking idempotency.
+; If prev_existed && prev_is_opened, newly_opened is ALWAYS false (zero
+; double-counting on resume) and next_opened_count stays unchanged; in all
+; cases next_opened_count increases by at most 1.
+(push)
+(declare-const opened_count Int)
+(declare-const prev_existed Bool)
+(declare-const prev_is_opened Bool)
+(declare-const new_is_opened Bool)
+
+(assert (>= opened_count 0))
+
+(define-fun newly_opened () Bool
+  (upsert_pr_newly_opened prev_existed prev_is_opened new_is_opened))
+
+(define-fun next_opened_count () Int
+  (upsert_next_opened_count opened_count prev_existed prev_is_opened new_is_opened))
+
+(assert (not
+  (and
+    (=> (and prev_existed prev_is_opened)
+        (and (not newly_opened)
+             (= next_opened_count opened_count)))
+    (>= next_opened_count opened_count)
+    (<= next_opened_count (+ opened_count 1)))))
 (check-sat)
 (pop)
