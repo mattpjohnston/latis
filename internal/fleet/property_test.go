@@ -179,14 +179,22 @@ func TestPropertyUpsertPRIdempotency(t *testing.T) {
 			}
 
 			wasOpened := openedModel[key]
-			wantNewly := status == fleet.PRStatusOpened && !wasOpened
+			// Non-downgrade invariant: an already-opened PR is never silently downgraded to local_branch.
+			effectiveStatus := status
+			if wasOpened && status == fleet.PRStatusLocalBranch {
+				effectiveStatus = fleet.PRStatusOpened
+			}
+			wantNewly := effectiveStatus == fleet.PRStatusOpened && !wasOpened
 			if newlyOpened != wantNewly {
 				return false
 			}
-			if status == fleet.PRStatusOpened {
+			if effectiveStatus == fleet.PRStatusOpened {
 				openedModel[key] = true
 			} else {
 				delete(openedModel, key)
+			}
+			if ckpt.PRs[key].Status != effectiveStatus {
+				return false
 			}
 
 			if ckpt.CountOpenedPRs() != len(openedModel) {

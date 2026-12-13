@@ -37,7 +37,7 @@ func NewCheckpoint(fleetName, policyName, stateDir string, budget Budget, now ti
 }
 
 // LoadCheckpoint reads and validates <stateDir>/checkpoint.json strictly confined within stateDir.
-// Missing stateDir or missing checkpoint.json returns (nil, os.ErrNotExist).
+// Missing stateDir or missing checkpoint.json returns an error wrapping os.ErrNotExist.
 func LoadCheckpoint(stateDir string) (*Checkpoint, error) {
 	if strings.TrimSpace(stateDir) == "" {
 		stateDir = DefaultStateDir
@@ -46,54 +46,14 @@ func LoadCheckpoint(stateDir string) (*Checkpoint, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve state dir: %w", err)
 	}
-	dirInfo, err := os.Lstat(absDir)
+	ckptDisplayPath := filepath.Join(absDir, checkpointRelPath)
+
+	data, err := readConfinedArtifact(absDir, checkpointRelPath, maxCheckpointBytes)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, os.ErrNotExist
+		return nil, fmt.Errorf("fleet checkpoint %s: %w", ckptDisplayPath, os.ErrNotExist)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("stat fleet state dir: %w", err)
-	}
-	if !dirInfo.IsDir() {
-		return nil, errors.New("fleet state dir must be a regular directory (symlinks are not allowed)")
-	}
-
-	root, err := os.OpenRoot(absDir)
-	if err != nil {
-		return nil, fmt.Errorf("open fleet state root: %w", err)
-	}
-	defer func() { _ = root.Close() }()
-
-	fileInfo, err := root.Lstat(checkpointRelPath)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, os.ErrNotExist
-	}
-	if err != nil {
-		return nil, fmt.Errorf("stat fleet checkpoint: %w", err)
-	}
-	if !fileInfo.Mode().IsRegular() {
-		return nil, errors.New("checkpoint.json must be a regular file (symlinks and special files are not allowed)")
-	}
-
-	f, err := root.Open(checkpointRelPath)
-	if err != nil {
-		return nil, fmt.Errorf("open fleet checkpoint: %w", err)
-	}
-	defer func() { _ = f.Close() }()
-
-	openedInfo, err := f.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("stat opened fleet checkpoint: %w", err)
-	}
-	if !openedInfo.Mode().IsRegular() {
-		return nil, errors.New("checkpoint.json must be a regular file (symlinks and special files are not allowed)")
-	}
-
-	data, err := io.ReadAll(io.LimitReader(f, maxCheckpointBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read fleet checkpoint: %w", err)
-	}
-	if len(data) > maxCheckpointBytes {
-		return nil, fmt.Errorf("fleet checkpoint exceeds maximum allowed size (%d bytes)", maxCheckpointBytes)
+		return nil, fmt.Errorf("read fleet checkpoint %s: %w", ckptDisplayPath, err)
 	}
 
 	var ckpt Checkpoint
@@ -154,39 +114,255 @@ func (c *Checkpoint) Save(stateDir string) error {
 	return writeConfinedArtifact(stateDir, checkpointRelPath, b)
 }
 
-func openConfinedStateRoot(stateDir string) (*os.Root, error) {
-	if strings.TrimSpace(stateDir) == "" {
-		stateDir = DefaultStateDir
+func rejectSymlinkComponentsUnderBase(base, target string) error {
+	rel, relErr := filepath.Rel(base, target)
+	underBase := relErr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	if !underBase {
+		return nil
 	}
-	absDir, err := filepath.Abs(stateDir)
+	cur := base
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		info, statErr := os.Lstat(cur)
+		if errors.Is(statErr, os.ErrNotExist) {
+			break
+		}
+		if statErr != nil {
+			return fmt.Errorf("stat fleet state ancestor %s: %w", cur, statErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("fleet state dir ancestor %s must be a regular directory (symlinks are not allowed)", cur)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("fleet state dir ancestor %s must be a regular directory", cur)
+		}
+	}
+	return nil
+}
+
+func openConfinedRootNoFollow(stateDir string, create bool) (*os.Root, error) {
+	if strings.ContainsRune(stateDir, '\x00') {
+		return nil, errors.New("fleet state dir must not contain NUL byte")
+	}
+	raw := strings.TrimSpace(stateDir)
+	if raw == "" {
+		raw = DefaultStateDir
+	}
+	absDir, err := filepath.Abs(raw)
 	if err != nil {
 		return nil, fmt.Errorf("resolve fleet state dir: %w", err)
 	}
-	if info, statErr := os.Lstat(absDir); errors.Is(statErr, os.ErrNotExist) {
-		if mkErr := os.MkdirAll(absDir, 0o750); mkErr != nil {
-			return nil, fmt.Errorf("create fleet state dir %s: %w", absDir, mkErr)
+
+	// Refuse symlinked components beneath cwd or os.TempDir (avoids false positives on OS prefixes like /var -> /private/var).
+	if cwd, cwdErr := os.Getwd(); cwdErr == nil {
+		if symErr := rejectSymlinkComponentsUnderBase(cwd, absDir); symErr != nil {
+			return nil, symErr
+		}
+	}
+	if tmpBase := filepath.Clean(os.TempDir()); tmpBase != "" {
+		if symErr := rejectSymlinkComponentsUnderBase(tmpBase, absDir); symErr != nil {
+			return nil, symErr
+		}
+	}
+	if !filepath.IsAbs(raw) {
+		cleanRaw := filepath.Clean(raw)
+		parts := strings.Split(filepath.ToSlash(cleanRaw), "/")
+		cur := ""
+		for _, seg := range parts {
+			if seg == "" || seg == "." {
+				continue
+			}
+			if cur == "" {
+				cur = seg
+			} else {
+				cur = filepath.Join(cur, seg)
+			}
+			if seg == ".." {
+				continue
+			}
+			info, statErr := os.Lstat(cur)
+			if errors.Is(statErr, os.ErrNotExist) {
+				break
+			}
+			if statErr != nil {
+				return nil, fmt.Errorf("stat fleet state dir component %s: %w", cur, statErr)
+			}
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				return nil, fmt.Errorf("fleet state dir component %s must be a regular directory (symlinks are not allowed)", cur)
+			}
+		}
+	}
+
+	dirInfo, statErr := os.Lstat(absDir)
+	if errors.Is(statErr, os.ErrNotExist) {
+		if !create {
+			return nil, fmt.Errorf("fleet state dir %s: %w", absDir, os.ErrNotExist)
+		}
+		// Walk upward to the deepest existing ancestor without following symlinks, then create
+		// missing segments strictly inside os.OpenRoot(ancestor).
+		var missing []string
+		anc := absDir
+		var ancInfo os.FileInfo
+		for {
+			parent := filepath.Dir(anc)
+			if parent == anc {
+				return nil, fmt.Errorf("resolve existing ancestor for fleet state dir %s: %w", absDir, os.ErrNotExist)
+			}
+			missing = append(missing, filepath.Base(anc))
+			anc = parent
+			info, lstatErr := os.Lstat(anc)
+			if errors.Is(lstatErr, os.ErrNotExist) {
+				continue
+			}
+			if lstatErr != nil {
+				return nil, fmt.Errorf("stat fleet state dir ancestor %s: %w", anc, lstatErr)
+			}
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				return nil, fmt.Errorf("fleet state dir ancestor %s must be a regular directory (symlinks are not allowed)", anc)
+			}
+			ancInfo = info
+			break
+		}
+
+		ancRoot, openErr := os.OpenRoot(anc)
+		if openErr != nil {
+			return nil, fmt.Errorf("open fleet state ancestor root %s: %w", anc, openErr)
+		}
+		ancRootStat, rootStatErr := ancRoot.Stat(".")
+		if rootStatErr != nil || !os.SameFile(ancInfo, ancRootStat) {
+			_ = ancRoot.Close()
+			return nil, fmt.Errorf("fleet state dir ancestor %s changed during open (symlinks are not allowed)", anc)
+		}
+		cur := ""
+		for i := len(missing) - 1; i >= 0; i-- {
+			if cur == "" {
+				cur = missing[i]
+			} else {
+				cur = cur + "/" + missing[i]
+			}
+			if mkErr := ancRoot.Mkdir(cur, 0o750); mkErr != nil {
+				if !errors.Is(mkErr, os.ErrExist) {
+					_ = ancRoot.Close()
+					return nil, fmt.Errorf("create fleet state dir %s: %w", absDir, mkErr)
+				}
+				subInfo, subErr := ancRoot.Lstat(cur)
+				if subErr != nil || !subInfo.IsDir() {
+					_ = ancRoot.Close()
+					return nil, fmt.Errorf("fleet state dir component %s must be a regular directory (symlinks are not allowed)", cur)
+				}
+			}
+		}
+		_ = ancRoot.Close()
+
+		dirInfo, statErr = os.Lstat(absDir)
+		if statErr != nil {
+			return nil, fmt.Errorf("stat created fleet state dir %s: %w", absDir, statErr)
 		}
 	} else if statErr != nil {
 		return nil, fmt.Errorf("stat fleet state dir: %w", statErr)
-	} else if !info.IsDir() {
+	}
+
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
 		return nil, errors.New("fleet state dir must be a regular directory (symlinks are not allowed)")
 	}
 	root, err := os.OpenRoot(absDir)
 	if err != nil {
 		return nil, fmt.Errorf("open fleet state root: %w", err)
 	}
+	rootStat, err := root.Stat(".")
+	if err != nil || !os.SameFile(dirInfo, rootStat) {
+		_ = root.Close()
+		return nil, errors.New("fleet state dir changed during open (symlinks are not allowed)")
+	}
 	return root, nil
+}
+
+func validateIntermediateDirsNoFollow(root *os.Root, cleanRel string) error {
+	dir := path.Dir(cleanRel)
+	if dir == "." || dir == "" {
+		return nil
+	}
+	parts := strings.Split(dir, "/")
+	cur := ""
+	for _, part := range parts {
+		if cur == "" {
+			cur = part
+		} else {
+			cur = cur + "/" + part
+		}
+		info, err := root.Lstat(cur)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("state subdir %s must be a regular directory (symlinks are not allowed)", cur)
+		}
+	}
+	return nil
+}
+
+// readConfinedArtifact reads relPath strictly within stateDir using os.OpenRoot,
+// rejecting symlinked roots, symlinked intermediate directories, symlinked/special target files,
+// TOCTOU swaps (verified via os.SameFile), and payloads exceeding maxBytes.
+func readConfinedArtifact(stateDir, relPath string, maxBytes int64) ([]byte, error) {
+	cleanRel, err := validateArtifactRelPath(relPath)
+	if err != nil {
+		return nil, err
+	}
+	root, err := openConfinedRootNoFollow(stateDir, false)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+
+	if dirErr := validateIntermediateDirsNoFollow(root, cleanRel); dirErr != nil {
+		return nil, dirErr
+	}
+
+	lstatInfo, err := root.Lstat(cleanRel)
+	if err != nil {
+		return nil, err
+	}
+	if !lstatInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("state artifact %s must be a regular file (symlinks and special files are not allowed)", cleanRel)
+	}
+
+	f, err := root.Open(cleanRel)
+	if err != nil {
+		return nil, fmt.Errorf("open state artifact %s: %w", cleanRel, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	openedInfo, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat opened state artifact %s: %w", cleanRel, err)
+	}
+	if !openedInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, openedInfo) {
+		return nil, fmt.Errorf("state artifact %s must be a regular file (symlinks and special files are not allowed)", cleanRel)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read state artifact %s: %w", cleanRel, err)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("state artifact %s exceeds maximum allowed size (%d bytes)", cleanRel, maxBytes)
+	}
+	return data, nil
 }
 
 // writeConfinedArtifact writes relPath atomically inside stateDir using os.OpenRoot,
 // rejecting symlinks on any directory component or destination path.
 func writeConfinedArtifact(stateDir, relPath string, data []byte) error {
-	cleanRel := strings.TrimPrefix(path.Clean(strings.ReplaceAll(strings.TrimSpace(relPath), "\\", "/")), "./")
-	if cleanRel == "" || cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, "/") || strings.HasPrefix(cleanRel, "../") {
-		return fmt.Errorf("invalid state artifact path %q", relPath)
+	cleanRel, err := validateArtifactRelPath(relPath)
+	if err != nil {
+		return err
 	}
 
-	root, err := openConfinedStateRoot(stateDir)
+	root, err := openConfinedRootNoFollow(stateDir, true)
 	if err != nil {
 		return err
 	}
@@ -209,7 +385,7 @@ func writeConfinedArtifact(stateDir, relPath string, data []byte) error {
 				}
 			} else if statErr != nil {
 				return fmt.Errorf("stat state subdir %s: %w", cur, statErr)
-			} else if !info.IsDir() {
+			} else if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 				return fmt.Errorf("state subdir %s must be a regular directory (symlinks are not allowed)", cur)
 			}
 		}
@@ -298,25 +474,25 @@ func (c *Checkpoint) CanSkipRepo(repoID, headSHA, policyName, stateDir string, m
 }
 
 func confinedArtifactExists(stateDir, relPath string) bool {
-	cleanRel := strings.TrimPrefix(path.Clean(strings.ReplaceAll(strings.TrimSpace(relPath), "\\", "/")), "./")
-	if cleanRel == "" || cleanRel == "." || strings.HasPrefix(cleanRel, "/") || strings.HasPrefix(cleanRel, "..") {
-		return false
-	}
-	absDir, err := filepath.Abs(stateDir)
+	cleanRel, err := validateArtifactRelPath(relPath)
 	if err != nil {
 		return false
 	}
-	root, err := os.OpenRoot(absDir)
+	root, err := openConfinedRootNoFollow(stateDir, false)
 	if err != nil {
 		return false
 	}
 	defer func() { _ = root.Close() }()
+	if dirErr := validateIntermediateDirsNoFollow(root, cleanRel); dirErr != nil {
+		return false
+	}
 	info, err := root.Lstat(cleanRel)
 	return err == nil && info.Mode().IsRegular()
 }
 
 // UpsertPR records or updates a centrally tracked PR/branch keyed by (repo_id, step_id).
 // Returns true if this upsert newly incremented the opened-PR count.
+// An already-opened PR is never silently downgraded back to PRStatusLocalBranch.
 func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 	if c == nil {
 		return false, errors.New("cannot upsert PR on nil fleet checkpoint")
@@ -328,19 +504,47 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 	if pr.StepID == "" {
 		return false, errors.New("tracked PR step_id is required")
 	}
+	if pr.Branch != "" {
+		if err := validateBranchName(pr.Branch); err != nil {
+			return false, err
+		}
+	}
 	if !pr.Status.IsValid() {
 		return false, fmt.Errorf("invalid PR status %q", pr.Status)
-	}
-	if pr.Status == PRStatusOpened && strings.TrimSpace(pr.PRURL) == "" {
-		return false, errors.New("tracked PR with status=opened requires non-empty pr_url")
 	}
 	pr.Key = PRKey(pr.RepoID, pr.StepID)
 	if c.PRs == nil {
 		c.PRs = map[string]TrackedPR{}
 	}
 	prev, existed := c.PRs[pr.Key]
-	if existed && pr.PRURL == "" && prev.PRURL != "" {
-		pr.PRURL = prev.PRURL
+	if existed {
+		if pr.RepoPath == "" {
+			pr.RepoPath = prev.RepoPath
+		}
+		if pr.Wave == 0 && prev.Wave > 0 {
+			pr.Wave = prev.Wave
+		}
+		if pr.Branch == "" {
+			pr.Branch = prev.Branch
+		}
+		if pr.BaseBranch == "" {
+			pr.BaseBranch = prev.BaseBranch
+		}
+		if pr.CommitSHA == "" {
+			pr.CommitSHA = prev.CommitSHA
+		}
+		if pr.VerifiedTreeSHA == "" {
+			pr.VerifiedTreeSHA = prev.VerifiedTreeSHA
+		}
+		if pr.PRURL == "" && prev.PRURL != "" {
+			pr.PRURL = prev.PRURL
+		}
+		if prev.Status == PRStatusOpened && pr.Status == PRStatusLocalBranch {
+			pr.Status = PRStatusOpened
+		}
+	}
+	if pr.Status == PRStatusOpened && strings.TrimSpace(pr.PRURL) == "" {
+		return false, errors.New("tracked PR with status=opened requires non-empty pr_url")
 	}
 	wasOpened := existed && prev.Status == PRStatusOpened
 	c.PRs[pr.Key] = pr
@@ -403,7 +607,20 @@ func (c *Checkpoint) SortedPRs(statusFilter string) []TrackedPR {
 
 // BuildReport projects a Checkpoint into a deterministic CLI/JSON Report.
 func (c *Checkpoint) BuildReport(resumed, migrateEnabled, dryRun bool, elapsedMS float64) *Report {
-	repos := c.SortedRepos()
+	return c.buildReportForRepos(resumed, migrateEnabled, dryRun, elapsedMS, nil)
+}
+
+func (c *Checkpoint) buildReportForRepos(resumed, migrateEnabled, dryRun bool, elapsedMS float64, activeIDs map[string]bool) *Report {
+	allRepos := c.SortedRepos()
+	repos := allRepos
+	if len(activeIDs) > 0 {
+		repos = make([]RepoCheckpoint, 0, len(activeIDs))
+		for _, r := range allRepos {
+			if activeIDs[r.RepoID] {
+				repos = append(repos, r)
+			}
+		}
+	}
 	prs := c.SortedPRs("")
 	var sum Summary
 	sum.TotalRepos = len(repos)

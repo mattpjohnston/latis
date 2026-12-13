@@ -16,10 +16,18 @@ import (
 const maxManifestBytes = 8 * 1024 * 1024
 
 // LoadManifest reads and validates a JSON fleet manifest from path.
+// It checks regular-file mode before opening (avoiding FIFO hangs) and verifies os.SameFile.
 func LoadManifest(manifestPath string) (*Manifest, error) {
 	absPath, err := filepath.Abs(manifestPath)
 	if err != nil {
 		return nil, fmt.Errorf("resolve manifest path: %w", err)
+	}
+	preInfo, err := os.Stat(absPath)
+	if err != nil {
+		return nil, fmt.Errorf("stat fleet manifest %s: %w", manifestPath, err)
+	}
+	if !preInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("fleet manifest %s must be a regular file", manifestPath)
 	}
 	f, err := os.Open(absPath)
 	if err != nil {
@@ -31,7 +39,7 @@ func LoadManifest(manifestPath string) (*Manifest, error) {
 	if err != nil {
 		return nil, fmt.Errorf("stat fleet manifest %s: %w", manifestPath, err)
 	}
-	if !info.Mode().IsRegular() {
+	if !info.Mode().IsRegular() || !os.SameFile(preInfo, info) {
 		return nil, fmt.Errorf("fleet manifest %s must be a regular file", manifestPath)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxManifestBytes+1))
@@ -267,7 +275,11 @@ func sanitizeRepoID(raw string) string {
 			b.WriteByte('-')
 		}
 	}
-	res := strings.Trim(b.String(), ".-")
+	res := b.String()
+	for strings.Contains(res, "..") {
+		res = strings.ReplaceAll(res, "..", "-")
+	}
+	res = strings.Trim(res, ".-")
 	if res == "" {
 		return "repo"
 	}

@@ -50,6 +50,15 @@ func FuzzLoadCheckpoint(f *testing.F) {
 		[]byte(`{"version":"1","repos":{"svc-a":{"repo_id":"svc-a","status":"completed","scan":{"active_findings":1,"error_findings":3}}}}`),
 		// 18. PR invalid wave and empty step_id.
 		[]byte(`{"version":"1","prs":{"svc-a/":{"repo_id":"svc-a","step_id":"","wave":5,"status":"local_branch"}}}`),
+		// 19. Traversal, NUL, backslash, and Windows drive artifact paths.
+		[]byte(`{"version":"1","repos":{"svc-a":{"repo_id":"svc-a","status":"completed","scan":{"cbom_path":"../escape.json"}}}}`),
+		[]byte(`{"version":"1","repos":{"svc-a":{"repo_id":"svc-a","status":"completed","scan":{"cbom_path":"C:cboms/a.json"}}}}`),
+		[]byte(`{"version":"1","repos":{"svc-a":{"repo_id":"svc-a","status":"completed","scan":{"cbom_path":"cboms\\a.json"}}}}`),
+		[]byte(`{"version":"1","repos":{"svc-a":{"repo_id":"svc-a","status":"completed","scan":{"cbom_path":"cboms/a\u0000.json"}}}}`),
+		// 20. Invalid branch name and invalid wave_counts / probe counts.
+		[]byte(`{"version":"1","prs":{"svc-a/w2":{"key":"svc-a/w2","repo_id":"svc-a","step_id":"w2","wave":2,"branch":"-bad","status":"local_branch"}}}`),
+		[]byte(`{"version":"1","repos":{"svc-a":{"repo_id":"svc-a","status":"completed","wave_counts":{"4":1}}}}`),
+		[]byte(`{"version":"1","repos":{"svc-a":{"repo_id":"svc-a","status":"completed","probe":{"targets_probed":1,"reachable":1,"unreachable":1}}}}`),
 	}
 
 	for _, s := range seeds {

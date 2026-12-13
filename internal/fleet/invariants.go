@@ -3,6 +3,8 @@ package fleet
 import (
 	"errors"
 	"fmt"
+	"path"
+	"path/filepath"
 	"strings"
 )
 
@@ -26,7 +28,57 @@ func ValidateRepoID(id string) error {
 	return nil
 }
 
-// ValidateInvariants enforces domain and budget invariants on a fleet Checkpoint.
+func hasWindowsDrivePrefix(s string) bool {
+	if len(s) < 2 || s[1] != ':' {
+		return false
+	}
+	c := s[0]
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// validateArtifactRelPath validates that a state-dir-relative artifact path is canonical,
+// free of NUL bytes, Windows drive letters, backslashes, or traversal segments.
+func validateArtifactRelPath(raw string) (string, error) {
+	if strings.ContainsRune(raw, '\x00') {
+		return "", fmt.Errorf("artifact path %q contains NUL byte", raw)
+	}
+	if strings.TrimSpace(raw) != raw || raw == "" {
+		return "", fmt.Errorf("artifact path %q must be non-empty and trimmed", raw)
+	}
+	if strings.ContainsRune(raw, '\\') {
+		return "", fmt.Errorf("artifact path %q must use forward slashes", raw)
+	}
+	if hasWindowsDrivePrefix(raw) || filepath.VolumeName(raw) != "" {
+		return "", fmt.Errorf("artifact path %q must not contain volume or drive prefix", raw)
+	}
+	clean := path.Clean(raw)
+	if clean != raw || clean == "." || clean == ".." || strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "../") || strings.Contains(clean, "/../") {
+		return "", fmt.Errorf("artifact path %q must be a canonical relative path", raw)
+	}
+	return clean, nil
+}
+
+// validateBranchName checks that a tracked git branch name is safe for refs/heads/<branch>.
+func validateBranchName(branch string) error {
+	if strings.TrimSpace(branch) != branch || branch == "" {
+		return fmt.Errorf("branch name %q must be non-empty and trimmed", branch)
+	}
+	if strings.HasPrefix(branch, "-") || strings.HasPrefix(branch, "/") || strings.HasSuffix(branch, "/") {
+		return fmt.Errorf("branch name %q has invalid prefix or suffix", branch)
+	}
+	if strings.Contains(branch, "..") || strings.Contains(branch, "//") || strings.Contains(branch, "@{") || strings.HasSuffix(branch, ".lock") {
+		return fmt.Errorf("branch name %q contains disallowed git ref sequence", branch)
+	}
+	for i := 0; i < len(branch); i++ {
+		c := branch[i]
+		if c <= 0x20 || c == 0x7f || c == '~' || c == '^' || c == ':' || c == '?' || c == '*' || c == '[' || c == '\\' {
+			return fmt.Errorf("branch name %q contains disallowed character %q", branch, c)
+		}
+	}
+	return nil
+}
+
+// ValidateInvariants enforces domain, confinement-path, and budget invariants on a fleet Checkpoint.
 func (c *Checkpoint) ValidateInvariants() error {
 	if c == nil {
 		return errors.New("fleet checkpoint invariant violated: nil Checkpoint")
@@ -63,6 +115,11 @@ func (c *Checkpoint) ValidateInvariants() error {
 		if rc.PlanSteps < 0 {
 			return fmt.Errorf("fleet checkpoint repo %q: negative plan_steps %d", id, rc.PlanSteps)
 		}
+		for wave, count := range rc.WaveCounts {
+			if wave < 1 || wave > 3 || count < 0 {
+				return fmt.Errorf("fleet checkpoint repo %q: invalid wave_counts[%d]=%d", id, wave, count)
+			}
+		}
 		if rc.Scan != nil {
 			if rc.Scan.FilesScanned < 0 || rc.Scan.ActiveFindings < 0 || rc.Scan.ErrorFindings < 0 || rc.Scan.AuditSkipped < 0 || rc.Scan.AssetsCount < 0 {
 				return fmt.Errorf("fleet checkpoint repo %q: negative scan summary counter", id)
@@ -70,15 +127,53 @@ func (c *Checkpoint) ValidateInvariants() error {
 			if rc.Scan.ErrorFindings > rc.Scan.ActiveFindings {
 				return fmt.Errorf("fleet checkpoint repo %q: error_findings (%d) exceeds active_findings (%d)", id, rc.Scan.ErrorFindings, rc.Scan.ActiveFindings)
 			}
+			if rc.Scan.CBOMPath != "" {
+				if _, err := validateArtifactRelPath(rc.Scan.CBOMPath); err != nil {
+					return fmt.Errorf("fleet checkpoint repo %q scan.cbom_path: %w", id, err)
+				}
+			}
+			if rc.Scan.SARIFPath != "" {
+				if _, err := validateArtifactRelPath(rc.Scan.SARIFPath); err != nil {
+					return fmt.Errorf("fleet checkpoint repo %q scan.sarif_path: %w", id, err)
+				}
+			}
 		}
 		if rc.Probe != nil {
 			if rc.Probe.EndpointsDiscovered < 0 || rc.Probe.TargetsProbed < 0 || rc.Probe.Reachable < 0 || rc.Probe.Unreachable < 0 {
 				return fmt.Errorf("fleet checkpoint repo %q: negative probe summary counter", id)
 			}
+			if rc.Probe.Reachable+rc.Probe.Unreachable > rc.Probe.TargetsProbed {
+				return fmt.Errorf("fleet checkpoint repo %q: reachable+unreachable (%d) exceeds targets_probed (%d)", id, rc.Probe.Reachable+rc.Probe.Unreachable, rc.Probe.TargetsProbed)
+			}
+			if rc.Probe.CBOMPath != "" {
+				if _, err := validateArtifactRelPath(rc.Probe.CBOMPath); err != nil {
+					return fmt.Errorf("fleet checkpoint repo %q probe.cbom_path: %w", id, err)
+				}
+			}
 		}
 		if rc.Migrate != nil {
 			if rc.Migrate.StepsTotal < 0 || rc.Migrate.StepsVerified < 0 || rc.Migrate.StepsDryRun < 0 || rc.Migrate.StepsPlateau < 0 || rc.Migrate.StepsFailed < 0 || rc.Migrate.StepsSkipped < 0 {
 				return fmt.Errorf("fleet checkpoint repo %q: negative migrate summary counter", id)
+			}
+			if rc.Migrate.ReportPath != "" {
+				if _, err := validateArtifactRelPath(rc.Migrate.ReportPath); err != nil {
+					return fmt.Errorf("fleet checkpoint repo %q migrate.report_path: %w", id, err)
+				}
+			}
+		}
+	}
+
+	if c.Rollup != nil {
+		for _, p := range []string{c.Rollup.NDJSONPath, c.Rollup.SQLPath, c.Rollup.SummaryPath} {
+			if p != "" {
+				if _, err := validateArtifactRelPath(p); err != nil {
+					return fmt.Errorf("fleet checkpoint rollup path: %w", err)
+				}
+			}
+		}
+		for _, cb := range c.Rollup.CBOMFiles {
+			if _, err := validateArtifactRelPath(cb); err != nil {
+				return fmt.Errorf("fleet checkpoint rollup cbom_files entry: %w", err)
 			}
 		}
 	}
@@ -102,6 +197,11 @@ func (c *Checkpoint) ValidateInvariants() error {
 		}
 		if pr.Wave < 0 || pr.Wave > 3 {
 			return fmt.Errorf("fleet checkpoint PR %q: invalid wave %d", key, pr.Wave)
+		}
+		if pr.Branch != "" {
+			if err := validateBranchName(pr.Branch); err != nil {
+				return fmt.Errorf("fleet checkpoint PR %q: %w", key, err)
+			}
 		}
 		if !pr.Status.IsValid() {
 			return fmt.Errorf("fleet checkpoint PR %q: invalid status %q", key, pr.Status)

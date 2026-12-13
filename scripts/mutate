@@ -60,13 +60,14 @@ mutate_first() {
   mv "$out" "$file"
 }
 
-run_mutant() {
-  local id="$1"
-  local file="$2"
-  local old="$3"
-  local new="$4"
-  local pkg="$5"
-  shift 5
+run_mutant_mode() {
+  local replace_all="$1"
+  local id="$2"
+  local file="$3"
+  local old="$4"
+  local new="$5"
+  local pkg="$6"
+  shift 6
   local extra_args=("$@")
 
   TOTAL=$((TOTAL + 1))
@@ -80,7 +81,7 @@ run_mutant() {
   local backup="$file.orig"
   cp "$file" "$backup"
 
-  if ! mutate_first "$file" "$old" "$new" "${MUTATE_ALL:-0}"; then
+  if ! mutate_first "$file" "$old" "$new" "$replace_all"; then
     mv "$backup" "$file"
     ERRORS=$((ERRORS + 1))
     RESULTS+=("$(printf "%-10s %-36s %-32s %s" "[ERROR]" "$id" "$file" "pattern not found")")
@@ -114,6 +115,14 @@ run_mutant() {
   fi
 
   mv "$backup" "$file"
+}
+
+run_mutant() {
+  run_mutant_mode 0 "$@"
+}
+
+run_mutant_all() {
+  run_mutant_mode 1 "$@"
 }
 
 echo "==> Running targeted security-invariant mutation testing in isolated temp workspace"
@@ -197,7 +206,7 @@ run_mutant \
   "./internal/diffgate"
 
 # Mutate both pre-repo and per-step MaxSteps guards so defense-in-depth cannot mask the mutant.
-MUTATE_ALL=1 run_mutant \
+run_mutant_all \
   "fleet-max-steps-budget-guard" \
   "internal/fleet/fleet.go" \
   "if opts.Budget.MaxSteps > 0 && ckpt.Usage.StepsExecuted >= opts.Budget.MaxSteps {" \
@@ -206,12 +215,20 @@ MUTATE_ALL=1 run_mutant \
   "-run" "TestFleetWaveBudgetDeferralAndResumableCheckpoints"
 
 run_mutant \
-  "fleet-checkpoint-symlink-guard" \
+  "fleet-checkpoint-symlink-write-guard" \
   "internal/fleet/checkpoint.go" \
-  "if !fileInfo.Mode().IsRegular() {" \
-  "if false && !fileInfo.Mode().IsRegular() {" \
+  "if !info.Mode().IsRegular() {" \
+  "if false && !info.Mode().IsRegular() {" \
   "./internal/fleet" \
   "-run" "TestFleetCheckpointSymlinkConfinementAndInvariants"
+
+run_mutant_all \
+  "fleet-checkpoint-symlink-dir-guard" \
+  "internal/fleet/checkpoint.go" \
+  "info.Mode()&os.ModeSymlink != 0 || !info.IsDir()" \
+  "false && (info.Mode()&os.ModeSymlink != 0 || !info.IsDir())" \
+  "./internal/fleet" \
+  "-run" "TestFleetCheckpointSymlinkConfinementAndInvariants|TestFleetReviewHardeningRegressions/symlinked_parent_dir"
 
 elapsed_str="${SECONDS}s"
 

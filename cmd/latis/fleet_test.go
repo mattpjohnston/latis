@@ -213,6 +213,14 @@ func TestCLIFleet(t *testing.T) {
 	})
 
 	t.Run("boundary_errors_exit_2", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "fleet", "run"), 2)
+		assertExitCode(t, runLatis(t, workDir, "fleet", "run", "--policy", "bogus-policy", "--repos", workDir), 2)
+		assertExitCode(t, runLatis(t, workDir, "fleet", "run", "--probe-timeout", "0s", "--repos", workDir), 2)
+		assertExitCode(t, runLatis(t, workDir, "fleet", "run", "--probe-concurrency", "0", "--repos", workDir), 2)
+		assertExitCode(t, runLatis(t, workDir, "fleet", "run", "--probe-live", "--discover=false", "--repos", workDir), 2)
+		assertExitCode(t, runLatis(t, workDir, "fleet", "run", "--probe-insecure", "--repos", workDir), 2)
+		assertExitCode(t, runLatis(t, workDir, "fleet", "run", "--open-prs", "--repos", workDir), 2)
+		assertExitCode(t, runLatis(t, workDir, "fleet", "run", "--install-gate", "--repos", workDir), 2)
 		assertExitCode(t, runLatis(t, workDir, "fleet", "run", "--max-wave", "4"), 2)
 		assertExitCode(t, runLatis(t, workDir, "fleet", "run", "--max-wave", "-1"), 2)
 		assertExitCode(t, runLatis(t, workDir, "fleet", "run", "--max-steps", "-1"), 2)

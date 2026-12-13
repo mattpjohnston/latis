@@ -451,88 +451,145 @@
 
 ; =============================================================================
 ; THEOREM 6: Fleet Budget Enforcement, Resumable Checkpoint Soundness, and
-;            PR Tracking Idempotency
-; Source: internal/fleet/fleet.go (executeBudgetedRepoMigration),
+;            PR Tracking Idempotency & Non-Downgrade
+; Source: internal/fleet/fleet.go (executeBudgetedRepoMigration, effectiveMaxWave),
 ;         internal/fleet/checkpoint.go (CanSkipRepo, UpsertPR),
 ;         internal/fleet/invariants.go (ValidateInvariants)
 ; =============================================================================
 
+(declare-datatypes ((FleetPRStatus 0)) (
+  ((pr_local_branch) (pr_opened) (pr_merged) (pr_closed))))
+
+(define-fun fleet_effective_max_wave
+  ((fleet_max_wave Int) (repo_wave Int)) Int
+  (ite (and (> fleet_max_wave 0) (> repo_wave 0))
+       (ite (<= fleet_max_wave repo_wave) fleet_max_wave repo_wave)
+  (ite (> fleet_max_wave 0)
+       fleet_max_wave
+  (ite (> repo_wave 0)
+       repo_wave
+       3))))
+
+; Note: cum_opened_prs is intentionally NOT constrained to <= max_open_prs in the
+; precondition so lowered-budget --resume runs (where prior runs already opened more
+; PRs than the new max_open_prs) are faithfully modeled.
 (define-fun fleet_within_budget
-  ((max_steps Int) (used_steps Int) (max_open_prs Int) (opened_prs Int)) Bool
-  (and (>= max_steps 0)
+  ((max_repos Int) (used_repos Int)
+   (max_steps Int) (used_steps Int)
+   (max_open_prs Int) (cum_opened_prs Int) (run_opened_prs Int)
+   (fleet_max_wave Int) (repo_wave Int) (step_wave Int)) Bool
+  (and (>= max_repos 0)
+       (>= used_repos 0)
+       (>= max_steps 0)
        (>= used_steps 0)
        (>= max_open_prs 0)
-       (>= opened_prs 0)
+       (>= cum_opened_prs 0)
+       (>= run_opened_prs 0)
+       (>= fleet_max_wave 0) (<= fleet_max_wave 3)
+       (>= repo_wave 0) (<= repo_wave 3)
+       (>= step_wave 1) (<= step_wave 3)
+       (=> (> max_repos 0) (<= used_repos max_repos))
        (=> (> max_steps 0) (<= used_steps max_steps))
-       (=> (> max_open_prs 0) (<= opened_prs max_open_prs))))
+       (=> (> max_open_prs 0) (<= run_opened_prs max_open_prs))))
 
-(define-fun fleet_can_execute_step
-  ((max_steps Int)
-   (used_steps Int)
-   (max_open_prs Int)
-   (opened_prs Int)
-   (open_prs_mode Bool)
-   (already_opened Bool)) Bool
+; Models both budgeted install-gate (is_plan_step = false, opens at most +1 PR)
+; and budgeted plan steps (is_plan_step = true, increments used_steps by 1 and opens at most +1 PR).
+(define-fun fleet_can_execute_action
+  ((max_repos Int) (used_repos Int) (repo_already_touched Bool)
+   (max_steps Int) (used_steps Int)
+   (max_open_prs Int) (cum_opened_prs Int) (run_opened_prs Int)
+   (fleet_max_wave Int) (repo_wave Int) (step_wave Int)
+   (is_plan_step Bool) (open_prs_mode Bool) (already_opened Bool)) Bool
   (and
-    (not (and (> max_steps 0) (>= used_steps max_steps)))
+    (=> is_plan_step (<= step_wave (fleet_effective_max_wave fleet_max_wave repo_wave)))
+    (not (and (> max_repos 0) (not repo_already_touched) (>= used_repos max_repos)))
+    (not (and is_plan_step (> max_steps 0) (>= used_steps max_steps)))
     (not (and open_prs_mode
               (> max_open_prs 0)
               (not already_opened)
-              (>= opened_prs max_open_prs)))))
+              (or (>= cum_opened_prs max_open_prs)
+                  (>= run_opened_prs max_open_prs))))))
+
+(define-fun fleet_next_used_repos
+  ((can_exec Bool) (used_repos Int) (repo_already_touched Bool)) Int
+  (ite (and can_exec (not repo_already_touched))
+       (+ used_repos 1)
+       used_repos))
 
 (define-fun fleet_next_used_steps
-  ((max_steps Int)
-   (used_steps Int)
-   (max_open_prs Int)
-   (opened_prs Int)
-   (open_prs_mode Bool)
-   (already_opened Bool)) Int
-  (ite (fleet_can_execute_step max_steps used_steps max_open_prs opened_prs open_prs_mode already_opened)
+  ((can_exec Bool) (used_steps Int) (is_plan_step Bool)) Int
+  (ite (and can_exec is_plan_step)
        (+ used_steps 1)
        used_steps))
 
-(define-fun fleet_next_opened_prs
-  ((max_steps Int)
-   (used_steps Int)
-   (max_open_prs Int)
-   (opened_prs Int)
-   (open_prs_mode Bool)
-   (already_opened Bool)
-   (step_opens_pr Bool)) Int
-  (ite (and (fleet_can_execute_step max_steps used_steps max_open_prs opened_prs open_prs_mode already_opened)
-            open_prs_mode
-            step_opens_pr
-            (not already_opened))
-       (+ opened_prs 1)
-       opened_prs))
+(define-fun fleet_opens_new_pr
+  ((can_exec Bool) (open_prs_mode Bool) (action_opens_pr Bool) (already_opened Bool)) Bool
+  (and can_exec open_prs_mode action_opens_pr (not already_opened)))
 
-; Proof 6a: Fleet budget enforcement invariant preservation.
-; For all valid preconditions, executing or deferring a step NEVER violates
-; max_steps or max_open_prs.
+; Proof 6a: Fleet budget & wave-ceiling enforcement invariant preservation.
+; For all valid preconditions (including lowered-budget --resume where cum_opened_prs > max_open_prs),
+; executing or deferring a budgeted gate or step action NEVER violates max_repos, max_steps,
+; per-run max_open_prs, cumulative max_open_prs growth, or effective_max_wave.
 (push)
+(declare-const max_repos Int)
+(declare-const used_repos Int)
+(declare-const repo_already_touched Bool)
 (declare-const max_steps Int)
 (declare-const used_steps Int)
 (declare-const max_open_prs Int)
-(declare-const opened_prs Int)
-(declare-const already_opened Bool)
+(declare-const cum_opened_prs Int)
+(declare-const run_opened_prs Int)
+(declare-const fleet_max_wave Int)
+(declare-const repo_wave Int)
+(declare-const step_wave Int)
+(declare-const is_plan_step Bool)
 (declare-const open_prs_mode Bool)
-(declare-const step_opens_pr Bool)
+(declare-const already_opened Bool)
+(declare-const action_opens_pr Bool)
 
 (define-fun within_precondition () Bool
-  (fleet_within_budget max_steps used_steps max_open_prs opened_prs))
+  (fleet_within_budget max_repos used_repos max_steps used_steps
+                       max_open_prs cum_opened_prs run_opened_prs
+                       fleet_max_wave repo_wave step_wave))
+
+(define-fun can_exec () Bool
+  (fleet_can_execute_action max_repos used_repos repo_already_touched
+                            max_steps used_steps
+                            max_open_prs cum_opened_prs run_opened_prs
+                            fleet_max_wave repo_wave step_wave
+                            is_plan_step open_prs_mode already_opened))
+
+(define-fun next_used_repos () Int
+  (fleet_next_used_repos can_exec used_repos repo_already_touched))
 
 (define-fun next_used_steps () Int
-  (fleet_next_used_steps max_steps used_steps max_open_prs opened_prs open_prs_mode already_opened))
+  (fleet_next_used_steps can_exec used_steps is_plan_step))
 
-(define-fun next_opened_prs () Int
-  (fleet_next_opened_prs max_steps used_steps max_open_prs opened_prs open_prs_mode already_opened step_opens_pr))
+(define-fun opens_new () Bool
+  (fleet_opens_new_pr can_exec open_prs_mode action_opens_pr already_opened))
+
+(define-fun next_cum_opened () Int
+  (ite opens_new (+ cum_opened_prs 1) cum_opened_prs))
+
+(define-fun next_run_opened () Int
+  (ite opens_new (+ run_opened_prs 1) run_opened_prs))
 
 (assert (not
   (=> within_precondition
-      (and (>= next_used_steps 0)
-           (>= next_opened_prs 0)
+      (and (>= next_used_repos 0)
+           (>= next_used_steps 0)
+           (>= next_cum_opened cum_opened_prs)
+           (>= next_run_opened run_opened_prs)
+           (=> (> max_repos 0) (<= next_used_repos max_repos))
            (=> (> max_steps 0) (<= next_used_steps max_steps))
-           (=> (> max_open_prs 0) (<= next_opened_prs max_open_prs))))))
+           (=> (> max_open_prs 0) (<= next_run_opened max_open_prs))
+           (=> (> max_open_prs 0)
+               (or (<= next_cum_opened max_open_prs)
+                   (= next_cum_opened cum_opened_prs)))
+           (=> (and can_exec is_plan_step)
+               (and (<= step_wave (fleet_effective_max_wave fleet_max_wave repo_wave))
+                    (=> (> fleet_max_wave 0) (<= step_wave fleet_max_wave))
+                    (=> (> repo_wave 0) (<= step_wave repo_wave))))))))
 (check-sat)
 (pop)
 
@@ -595,45 +652,75 @@
 (check-sat)
 (pop)
 
+(define-fun upsert_effective_status
+  ((prev_existed Bool)
+   (prev_status FleetPRStatus)
+   (req_status FleetPRStatus)) FleetPRStatus
+  (ite (and prev_existed (= prev_status pr_opened) (= req_status pr_local_branch))
+       pr_opened
+       req_status))
+
 (define-fun upsert_pr_newly_opened
   ((prev_existed Bool)
-   (prev_is_opened Bool)
-   (new_is_opened Bool)) Bool
-  (and new_is_opened
-       (not (and prev_existed prev_is_opened))))
+   (prev_status FleetPRStatus)
+   (req_status FleetPRStatus)) Bool
+  (and (= (upsert_effective_status prev_existed prev_status req_status) pr_opened)
+       (not (and prev_existed (= prev_status pr_opened)))))
 
 (define-fun upsert_next_opened_count
   ((opened_count Int)
    (prev_existed Bool)
-   (prev_is_opened Bool)
-   (new_is_opened Bool)) Int
-  (ite (upsert_pr_newly_opened prev_existed prev_is_opened new_is_opened)
+   (prev_status FleetPRStatus)
+   (req_status FleetPRStatus)) Int
+  (ite (upsert_pr_newly_opened prev_existed prev_status req_status)
        (+ opened_count 1)
        opened_count))
 
-; Proof 6c: Centralized PR tracking idempotency.
-; If prev_existed && prev_is_opened, newly_opened is ALWAYS false (zero
-; double-counting on resume) and next_opened_count stays unchanged; in all
-; cases next_opened_count increases by at most 1.
+; Proof 6c: Centralized PR tracking idempotency & non-downgrade across repeated upserts.
+; 1. If prev_existed && prev_status = pr_opened, newly_opened is ALWAYS false and count stays unchanged.
+; 2. An already-opened PR is NEVER downgraded to pr_local_branch (so a subsequent --open-prs
+;    upsert can NEVER double-count it across two steps).
+; 3. In all cases next_opened_count increases by at most 1.
 (push)
 (declare-const opened_count Int)
 (declare-const prev_existed Bool)
-(declare-const prev_is_opened Bool)
-(declare-const new_is_opened Bool)
+(declare-const prev_status FleetPRStatus)
+(declare-const req_status FleetPRStatus)
 
 (assert (>= opened_count 0))
 
+(define-fun eff_status () FleetPRStatus
+  (upsert_effective_status prev_existed prev_status req_status))
+
 (define-fun newly_opened () Bool
-  (upsert_pr_newly_opened prev_existed prev_is_opened new_is_opened))
+  (upsert_pr_newly_opened prev_existed prev_status req_status))
 
 (define-fun next_opened_count () Int
-  (upsert_next_opened_count opened_count prev_existed prev_is_opened new_is_opened))
+  (upsert_next_opened_count opened_count prev_existed prev_status req_status))
+
+; Two-step sequence: opened -> local_branch -> opened.
+(define-fun step1_status () FleetPRStatus
+  (upsert_effective_status true pr_opened pr_local_branch))
+(define-fun step1_newly () Bool
+  (upsert_pr_newly_opened true pr_opened pr_local_branch))
+(define-fun step1_count () Int
+  (upsert_next_opened_count opened_count true pr_opened pr_local_branch))
+(define-fun step2_newly () Bool
+  (upsert_pr_newly_opened true step1_status pr_opened))
+(define-fun step2_count () Int
+  (upsert_next_opened_count step1_count true step1_status pr_opened))
 
 (assert (not
   (and
-    (=> (and prev_existed prev_is_opened)
+    (=> (and prev_existed (= prev_status pr_opened))
         (and (not newly_opened)
              (= next_opened_count opened_count)))
+    (=> (and prev_existed (= prev_status pr_opened) (= req_status pr_local_branch))
+        (= eff_status pr_opened))
+    (= step1_status pr_opened)
+    (not step1_newly)
+    (not step2_newly)
+    (= step2_count opened_count)
     (>= next_opened_count opened_count)
     (<= next_opened_count (+ opened_count 1)))))
 (check-sat)

@@ -164,6 +164,7 @@ type RepoCheckpoint struct {
 	Priority         int             `json:"priority,omitempty"`
 	Tags             []string        `json:"tags,omitempty"`
 	HeadSHA          string          `json:"head_sha,omitempty"`
+	StalledHeadSHA   string          `json:"stalled_head_sha,omitempty"`
 	Status           RepoStatus      `json:"status"`
 	ResumedFromCache bool            `json:"resumed_from_cache,omitempty"`
 	Scan             *ScanSummary    `json:"scan,omitempty"`
@@ -202,17 +203,19 @@ type RollupArtifacts struct {
 
 // Checkpoint is the atomic, resumable fleet state persisted at <state-dir>/checkpoint.json.
 type Checkpoint struct {
-	Version   string                    `json:"version"`
-	FleetName string                    `json:"fleet_name,omitempty"`
-	Policy    string                    `json:"policy,omitempty"`
-	StateDir  string                    `json:"state_dir,omitempty"`
-	CreatedAt string                    `json:"created_at,omitempty"`
-	UpdatedAt string                    `json:"updated_at,omitempty"`
-	Budget    Budget                    `json:"budget"`
-	Usage     BudgetUsage               `json:"usage"`
-	Repos     map[string]RepoCheckpoint `json:"repos"`
-	PRs       map[string]TrackedPR      `json:"prs"`
-	Rollup    *RollupArtifacts          `json:"rollup,omitempty"`
+	Version        string                    `json:"version"`
+	FleetName      string                    `json:"fleet_name,omitempty"`
+	Policy         string                    `json:"policy,omitempty"`
+	StateDir       string                    `json:"state_dir,omitempty"`
+	MigrateEnabled bool                      `json:"migrate_enabled,omitempty"`
+	DryRun         bool                      `json:"dry_run,omitempty"`
+	CreatedAt      string                    `json:"created_at,omitempty"`
+	UpdatedAt      string                    `json:"updated_at,omitempty"`
+	Budget         Budget                    `json:"budget"`
+	Usage          BudgetUsage               `json:"usage"`
+	Repos          map[string]RepoCheckpoint `json:"repos"`
+	PRs            map[string]TrackedPR      `json:"prs"`
+	Rollup         *RollupArtifacts          `json:"rollup,omitempty"`
 }
 
 // Options configures a `latis fleet run` orchestration pass.

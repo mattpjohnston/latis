@@ -7,13 +7,13 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/mattpjohnston/latis/internal/gitutil"
 	"github.com/mattpjohnston/latis/internal/migrate"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/output"
@@ -22,6 +22,11 @@ import (
 	"github.com/mattpjohnston/latis/internal/probe"
 	"github.com/mattpjohnston/latis/internal/rollup"
 	"github.com/mattpjohnston/latis/internal/scanner"
+)
+
+const (
+	installGateStepID = "install-gate"
+	installGateBranch = "pqc/install-gate"
 )
 
 // Run orchestrates multi-repository scanning, endpoint discovery/probing, CycloneDX/DuckDB
@@ -38,6 +43,21 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	}
 	if opts.MaxRetries < 0 {
 		return nil, fmt.Errorf("invalid --max-retries %d (must be >= 0)", opts.MaxRetries)
+	}
+	if opts.ProbeTimeout < 0 {
+		return nil, fmt.Errorf("invalid --probe-timeout %s (must be >= 0)", opts.ProbeTimeout)
+	}
+	if opts.ProbeConcurrency < 0 {
+		return nil, fmt.Errorf("invalid --probe-concurrency %d (must be >= 0)", opts.ProbeConcurrency)
+	}
+	if opts.ProbeLive && !opts.DiscoverEndpoints {
+		return nil, errors.New("--probe-live requires --discover=true")
+	}
+	if opts.ProbeInsecure && !opts.ProbeLive {
+		return nil, errors.New("--probe-insecure requires --probe-live")
+	}
+	if (opts.OpenPRs || opts.InstallGate) && !opts.Migrate {
+		return nil, errors.New("--open-prs and --install-gate require --migrate")
 	}
 	if opts.SaveAuditState && opts.Migrate && !opts.DryRun {
 		return nil, errors.New("--save-audit-state cannot be combined with non-dry-run --migrate (writing .latis/audit-state.json dirties target git checkouts before remediation)")
@@ -62,7 +82,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve state dir: %w", err)
 	}
-	if root, rootErr := openConfinedStateRoot(absStateDir); rootErr != nil {
+	if root, rootErr := openConfinedRootNoFollow(absStateDir, true); rootErr != nil {
 		return nil, rootErr
 	} else {
 		_ = root.Close()
@@ -94,6 +114,26 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	if ckpt == nil {
 		ckpt = NewCheckpoint(fleetName, defaultPolicyName, absStateDir, opts.Budget, nowFn())
 	}
+	ckpt.MigrateEnabled = opts.Migrate
+	ckpt.DryRun = opts.DryRun
+
+	activeIDs := make(map[string]bool, len(targets))
+	for _, tgt := range targets {
+		activeIDs[tgt.ID] = true
+	}
+	priorRepos := make(map[string]RepoCheckpoint, len(ckpt.Repos))
+	for id, rc := range ckpt.Repos {
+		priorRepos[id] = rc
+	}
+	// When no tag subset filter is active, prune repositories removed from the fleet definition
+	// so stale CBOMs and historical failures never pollute estate rollups or HasFailures().
+	if resumed && len(opts.Tags) == 0 {
+		for id := range ckpt.Repos {
+			if !activeIDs[id] {
+				delete(ckpt.Repos, id)
+			}
+		}
+	}
 
 	// Validate runner & challenger configuration up front before mutating any repositories.
 	if opts.Migrate && !opts.DryRun {
@@ -119,14 +159,16 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 
 	// Stage 1: Factual tier (scan + CBOM/SARIF + probe --discover / optional live probe + plan).
 	type repoWork struct {
-		target       RepoTarget
-		pol          policy.Policy
-		headSHA      string
-		scanRes      *model.ScanResult
-		remPlan      *plan.Plan
-		skipped      bool
-		hasError     bool
-		priorStalled bool
+		target              RepoTarget
+		pol                 policy.Policy
+		headSHA             string
+		scanRes             *model.ScanResult
+		remPlan             *plan.Plan
+		repoSteps           []plan.Step
+		skipped             bool
+		hasError            bool
+		priorStalled        bool
+		priorMatchedContext bool
 	}
 	works := make([]repoWork, 0, len(targets))
 
@@ -141,7 +183,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		pol.FlagTestFiles = opts.IncludeTests
 		headSHA := gitHeadSHA(ctx, tgt.Path)
 
-		if resumed && ckpt.CanSkipRepo(tgt.ID, headSHA, tgt.Policy, absStateDir, opts.Migrate && !opts.DryRun) {
+		if resumed && ckpt.CanSkipRepo(tgt.ID, headSHA, tgt.Policy, absStateDir, opts.Migrate) {
 			prev := ckpt.Repos[tgt.ID]
 			prev.ResumedFromCache = true
 			prev.Priority = tgt.Priority
@@ -157,14 +199,11 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			continue
 		}
 
-		priorStalled := false
-		if resumed {
-			if prev, ok := ckpt.Repos[tgt.ID]; ok &&
-				headSHA != "" && prev.HeadSHA == headSHA &&
-				(prev.Status == RepoPlateau || prev.Status == RepoFailed) {
-				priorStalled = true
-			}
-		}
+		priorRC, hadPrior := priorRepos[tgt.ID]
+		priorSameHead := resumed && hadPrior && headSHA != "" && priorRC.HeadSHA == headSHA
+		priorMatchedContext := priorSameHead && priorRC.Policy == tgt.Policy && priorRC.BaseBranch == tgt.BaseBranch
+		priorStalled := priorSameHead &&
+			(priorRC.StalledHeadSHA == headSHA || priorRC.Status == RepoPlateau || priorRC.Status == RepoFailed)
 
 		logFleetProgress(opts.Progress, "latis fleet: [%s] scanning %s (policy=%s)", tgt.ID, tgt.Path, tgt.Policy)
 		rc := RepoCheckpoint{
@@ -185,6 +224,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		})
 		if scanErr != nil {
 			rc.Status = RepoFailed
+			rc.StalledHeadSHA = headSHA
 			rc.Error = fmt.Sprintf("scan failed: %v", scanErr)
 			rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 			ckpt.Repos[tgt.ID] = rc
@@ -205,6 +245,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		cbomBytes, cbomErr := output.RenderCBOM(scanRes, version)
 		if cbomErr != nil {
 			rc.Status = RepoFailed
+			rc.StalledHeadSHA = headSHA
 			rc.Error = fmt.Sprintf("render CBOM: %v", cbomErr)
 			rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 			ckpt.Repos[tgt.ID] = rc
@@ -251,6 +292,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			discovered, discErr := probe.Discover(tgt.Path)
 			if discErr != nil {
 				rc.Status = RepoFailed
+				rc.StalledHeadSHA = headSHA
 				rc.Error = fmt.Sprintf("endpoint discovery failed: %v", discErr)
 				rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 				ckpt.Repos[tgt.ID] = rc
@@ -278,6 +320,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 				}, pol)
 				if pErr != nil {
 					rc.Status = RepoFailed
+					rc.StalledHeadSHA = headSHA
 					rc.Error = fmt.Sprintf("live probe failed: %v", pErr)
 					rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 					ckpt.Repos[tgt.ID] = rc
@@ -310,21 +353,40 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		}
 
 		remPlan := plan.Build(scanRes, tgt.BaseBranch)
+		repoSteps := executableRepoSteps(remPlan.Steps, tgt.Targets)
 		waveCounts := map[int]int{}
-		repoStepCount := 0
-		for _, s := range remPlan.Steps {
-			if s.Scope == plan.ScopeLiveInfra || s.Branch == "" {
-				continue
-			}
-			repoStepCount++
+		for _, s := range repoSteps {
 			waveCounts[s.Wave]++
 		}
-		rc.PlanSteps = repoStepCount
+		rc.PlanSteps = len(repoSteps)
 		if len(waveCounts) > 0 {
 			rc.WaveCounts = waveCounts
 		}
-		if !opts.Migrate || repoStepCount == 0 {
+		switch {
+		case !opts.Migrate || len(repoSteps) == 0:
 			rc.Status = RepoCompleted
+			rc.StalledHeadSHA = ""
+			rc.Error = ""
+		case priorStalled:
+			// Preserve prior stalled status/error/migrate until Stage 3 actually retries this repo,
+			// preventing false-green exits or starvation oscillation across resumed passes.
+			rc.StalledHeadSHA = headSHA
+			if priorRC.Status == RepoPlateau || priorRC.Status == RepoFailed {
+				rc.Status = priorRC.Status
+			} else {
+				rc.Status = RepoPlateau
+			}
+			rc.Error = priorRC.Error
+			rc.Migrate = priorRC.Migrate
+		case priorMatchedContext:
+			if priorRC.Status == RepoBudgetDeferred || priorRC.Status == RepoPending {
+				rc.Status = priorRC.Status
+			} else {
+				rc.Status = RepoPending
+			}
+			rc.Migrate = priorRC.Migrate
+		default:
+			rc.Status = RepoPending
 		}
 		rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 		ckpt.Repos[tgt.ID] = rc
@@ -334,17 +396,19 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		}
 
 		works = append(works, repoWork{
-			target:       tgt,
-			pol:          pol,
-			headSHA:      headSHA,
-			scanRes:      scanRes,
-			remPlan:      remPlan,
-			priorStalled: priorStalled,
+			target:              tgt,
+			pol:                 pol,
+			headSHA:             headSHA,
+			scanRes:             scanRes,
+			remPlan:             remPlan,
+			repoSteps:           repoSteps,
+			priorStalled:        priorStalled,
+			priorMatchedContext: priorMatchedContext,
 		})
 	}
 
 	// Stage 2: Multi-repo estate CycloneDX CBOM rollup + DuckDB SQL generation.
-	if err := buildAndWriteEstateRollup(absStateDir, ckpt); err != nil {
+	if err := buildAndWriteEstateRollup(absStateDir, ckpt, activeIDs); err != nil {
 		return nil, err
 	}
 	ckpt.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
@@ -376,9 +440,11 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 				return nil, ctx.Err()
 			}
 			rc := ckpt.Repos[w.target.ID]
-			repoSteps := executableRepoSteps(w.remPlan.Steps, w.target.Targets)
+			repoSteps := w.repoSteps
 			if len(repoSteps) == 0 {
 				rc.Status = RepoCompleted
+				rc.StalledHeadSHA = ""
+				rc.Error = ""
 				rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 				ckpt.Repos[w.target.ID] = rc
 				ckpt.UpdatedAt = rc.UpdatedAt
@@ -390,10 +456,12 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 
 			// Enforce fleet-wide MaxRepos budget before starting migration on this repo.
 			if opts.Budget.MaxRepos > 0 && ckpt.Usage.ReposMigrated >= opts.Budget.MaxRepos {
-				rc.Status = RepoBudgetDeferred
+				if !w.priorStalled {
+					rc.Status = RepoBudgetDeferred
+					ckpt.Usage.ReposDeferred++
+				}
 				rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 				ckpt.Repos[w.target.ID] = rc
-				ckpt.Usage.ReposDeferred++
 				ckpt.UpdatedAt = rc.UpdatedAt
 				logFleetProgress(opts.Progress, "latis fleet: [%s] deferred (max_repos=%d reached)", w.target.ID, opts.Budget.MaxRepos)
 				if saveErr := ckpt.Save(absStateDir); saveErr != nil {
@@ -402,12 +470,14 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 				continue
 			}
 
-			// Enforce fleet-wide MaxSteps or MaxOpenPRs before starting a repo.
+			// Enforce fleet-wide MaxSteps before starting a repo.
 			if opts.Budget.MaxSteps > 0 && ckpt.Usage.StepsExecuted >= opts.Budget.MaxSteps {
-				rc.Status = RepoBudgetDeferred
+				if !w.priorStalled {
+					rc.Status = RepoBudgetDeferred
+					ckpt.Usage.ReposDeferred++
+				}
 				rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 				ckpt.Repos[w.target.ID] = rc
-				ckpt.Usage.ReposDeferred++
 				ckpt.UpdatedAt = rc.UpdatedAt
 				logFleetProgress(opts.Progress, "latis fleet: [%s] deferred (max_steps=%d reached)", w.target.ID, opts.Budget.MaxSteps)
 				if saveErr := ckpt.Save(absStateDir); saveErr != nil {
@@ -417,18 +487,41 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			}
 
 			effMaxWave := effectiveMaxWave(opts.Budget.MaxWave, w.target.Wave)
-			migSum, finalStatus, migErr := executeBudgetedRepoMigration(ctx, opts, absStateDir, ckpt, w.target, w.pol, repoSteps, effMaxWave, nowFn)
+			migSum, finalStatus, touchedRepo, detailMsg, migErr := executeBudgetedRepoMigration(
+				ctx, opts, absStateDir, ckpt, w.target, w.pol, repoSteps, effMaxWave, resumed && w.priorMatchedContext, nowFn,
+			)
+			if w.priorStalled && !touchedRepo && migErr == nil && finalStatus == RepoBudgetDeferred {
+				// Budget ran out before this stalled repo could be retried (e.g. MaxOpenPRs);
+				// keep its persisted RepoPlateau/RepoFailed status and StalledHeadSHA intact.
+				rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
+				ckpt.Repos[w.target.ID] = rc
+				ckpt.UpdatedAt = rc.UpdatedAt
+				if saveErr := ckpt.Save(absStateDir); saveErr != nil {
+					return nil, saveErr
+				}
+				continue
+			}
 			if migSum != nil {
 				rc.Migrate = migSum
 			}
 			if migErr != nil {
 				rc.Status = RepoFailed
 				rc.Error = migErr.Error()
+				rc.StalledHeadSHA = w.headSHA
 			} else {
 				rc.Status = finalStatus
-			}
-			if rc.Status == RepoBudgetDeferred {
-				ckpt.Usage.ReposDeferred++
+				switch finalStatus {
+				case RepoFailed, RepoPlateau:
+					rc.StalledHeadSHA = w.headSHA
+					rc.Error = detailMsg
+				case RepoBudgetDeferred:
+					rc.StalledHeadSHA = ""
+					rc.Error = ""
+					ckpt.Usage.ReposDeferred++
+				default:
+					rc.StalledHeadSHA = ""
+					rc.Error = ""
+				}
 			}
 			rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 			ckpt.Repos[w.target.ID] = rc
@@ -443,6 +536,9 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	}
 
 	elapsedMS := float64(time.Since(start).Microseconds()) / 1000.0
+	if len(opts.Tags) > 0 {
+		return ckpt.buildReportForRepos(resumed, opts.Migrate, opts.DryRun, elapsedMS, activeIDs), nil
+	}
 	return ckpt.BuildReport(resumed, opts.Migrate, opts.DryRun, elapsedMS), nil
 }
 
@@ -452,8 +548,8 @@ func Status(stateDir string) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
-	migrateEnabled := ckpt.Usage.ReposMigrated > 0 || ckpt.Usage.StepsExecuted > 0 || len(ckpt.PRs) > 0
-	return ckpt.BuildReport(true, migrateEnabled, false, 0), nil
+	migrateEnabled := ckpt.MigrateEnabled || ckpt.Usage.ReposMigrated > 0 || ckpt.Usage.StepsExecuted > 0 || ckpt.Usage.ReposDeferred > 0 || len(ckpt.PRs) > 0
+	return ckpt.BuildReport(true, migrateEnabled, ckpt.DryRun, 0), nil
 }
 
 // ListPRs loads the centralized PR tracker from stateDir, optionally filtered by status.
@@ -512,18 +608,35 @@ func executableRepoSteps(steps []plan.Step, targetFilters []string) []plan.Step 
 	return out
 }
 
-func stepMatchesTargetFilters(files, filters []string) bool {
-	for _, f := range files {
-		norm := filepath.ToSlash(f)
-		for _, raw := range filters {
-			pat := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(raw)), "./")
-			if pat == "" {
+func normalizeTargetFilters(raw []string) []string {
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		for _, tok := range strings.Split(item, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
 				continue
 			}
-			if norm == pat || strings.HasPrefix(norm, strings.TrimSuffix(pat, "/")+"/") {
+			tok = strings.TrimPrefix(filepath.ToSlash(tok), "./")
+			out = append(out, tok)
+		}
+	}
+	return out
+}
+
+func stepMatchesTargetFilters(files, filters []string) bool {
+	cleanFilters := normalizeTargetFilters(filters)
+	for _, f := range files {
+		norm := strings.TrimPrefix(filepath.ToSlash(f), "./")
+		base := path.Base(norm)
+		for _, pat := range cleanFilters {
+			trimmed := strings.TrimSuffix(pat, "/")
+			if norm == trimmed || strings.HasPrefix(norm, trimmed+"/") {
 				return true
 			}
 			if matched, err := path.Match(pat, norm); err == nil && matched {
+				return true
+			}
+			if matched, err := path.Match(pat, base); err == nil && matched {
 				return true
 			}
 		}
@@ -544,6 +657,50 @@ func effectiveMaxWave(fleetMaxWave, repoWave int) int {
 	}
 }
 
+func finalizeMigrateSummary(
+	runnerName, chalName string,
+	dryRun bool,
+	stepReports []migrate.StepReport,
+	absStateDir, repoID string,
+) (*MigrateSummary, error) {
+	if len(stepReports) == 0 && runnerName == "" && chalName == "" {
+		return nil, nil
+	}
+	sum := &MigrateSummary{
+		Runner:     runnerName,
+		Challenger: chalName,
+		DryRun:     dryRun,
+		StepsTotal: len(stepReports),
+	}
+	for _, sr := range stepReports {
+		switch sr.Status {
+		case migrate.StatusVerified:
+			sum.StepsVerified++
+		case migrate.StatusDryRun:
+			sum.StepsDryRun++
+		case migrate.StatusPlateau:
+			sum.StepsPlateau++
+		case migrate.StatusFailed:
+			sum.StepsFailed++
+		case migrate.StatusSkipped:
+			sum.StepsSkipped++
+		}
+	}
+	if len(stepReports) > 0 {
+		reportRel := path.Join("reports", repoID+"-migrate.json")
+		reportPayload, mErr := json.MarshalIndent(stepReports, "", "  ")
+		if mErr != nil {
+			return sum, fmt.Errorf("marshal migrate step reports: %w", mErr)
+		}
+		reportPayload = append(reportPayload, '\n')
+		if wErr := writeConfinedArtifact(absStateDir, reportRel, reportPayload); wErr != nil {
+			return sum, wErr
+		}
+		sum.ReportPath = reportRel
+	}
+	return sum, nil
+}
+
 func executeBudgetedRepoMigration(
 	ctx context.Context,
 	opts Options,
@@ -553,25 +710,60 @@ func executeBudgetedRepoMigration(
 	pol policy.Policy,
 	repoSteps []plan.Step,
 	effMaxWave int,
+	canTrustPriorPRs bool,
 	nowFn func() time.Time,
-) (*MigrateSummary, RepoStatus, error) {
+) (*MigrateSummary, RepoStatus, bool, string, error) {
 	var (
-		stepReports   []migrate.StepReport
-		runnerName    string
-		chalName      string
-		deferredAny   bool
-		sawPlateau    bool
-		sawFailed     bool
-		executedInRun int
-		failedStepIDs = map[string]bool{}
-		verifiedIDs   = map[string]bool{}
+		stepReports       []migrate.StepReport
+		runnerName        string
+		chalName          string
+		deferredAny       bool
+		sawPlateau        bool
+		sawFailed         bool
+		touchedRepo       bool
+		gateHandled       bool
+		stepFailureReason string
+		failedStepIDs     = map[string]bool{}
+		verifiedIDs       = map[string]bool{}
 	)
 
-	// Pre-populate already-verified steps from checkpoint when their branch still exists in git.
-	for _, step := range repoSteps {
-		key := PRKey(tgt.ID, step.ID)
-		if prevPR, ok := ckpt.PRs[key]; ok && !opts.DryRun && gitRefExists(ctx, tgt.Path, prevPR.Branch) {
-			verifiedIDs[step.ID] = true
+	// Pre-populate already-verified steps ONLY on --resume when the repo HEAD, policy,
+	// and base branch match the prior checkpoint, the tracked PR branch matches step.Branch
+	// and is not closed, --open-prs is not upgrading a local-only branch, and refs/heads/<branch>
+	// resolves to the exact previously verified commit and tree SHAs.
+	if canTrustPriorPRs && !opts.DryRun {
+		for _, step := range repoSteps {
+			key := PRKey(tgt.ID, step.ID)
+			prevPR, ok := ckpt.PRs[key]
+			if !ok {
+				continue
+			}
+			if prevPR.Branch != step.Branch || prevPR.Status == PRStatusClosed {
+				continue
+			}
+			if opts.OpenPRs && prevPR.Status == PRStatusLocalBranch {
+				continue
+			}
+			if prevPR.CommitSHA == "" {
+				continue
+			}
+			if gitBranchMatchesCommit(ctx, tgt.Path, step.Branch, prevPR.CommitSHA, prevPR.VerifiedTreeSHA) {
+				verifiedIDs[step.ID] = true
+			}
+		}
+	}
+
+	gateKey := PRKey(tgt.ID, installGateStepID)
+	if !opts.InstallGate || opts.DryRun {
+		gateHandled = true
+	} else if canTrustPriorPRs {
+		if prevGate, ok := ckpt.PRs[gateKey]; ok &&
+			prevGate.Branch == installGateBranch &&
+			prevGate.Status != PRStatusClosed &&
+			(!opts.OpenPRs || prevGate.Status != PRStatusLocalBranch) &&
+			prevGate.CommitSHA != "" &&
+			gitBranchMatchesCommit(ctx, tgt.Path, installGateBranch, prevGate.CommitSHA, "") {
+			gateHandled = true
 		}
 	}
 
@@ -595,11 +787,81 @@ func executeBudgetedRepoMigration(
 			continue
 		}
 
-		// Check step budget strictly before invoking migrate.Run.
+		// Check step budget strictly before running gate installation or step migration.
 		if opts.Budget.MaxSteps > 0 && ckpt.Usage.StepsExecuted >= opts.Budget.MaxSteps {
 			deferredAny = true
 			break
 		}
+
+		// Install the Latis PR downgrade gate as its own 1-PR budgeted action so --install-gate
+		// + --open-prs never opens 2 PRs in a single call and is tracked centrally in ckpt.PRs.
+		if !gateHandled {
+			if opts.OpenPRs && opts.Budget.MaxOpenPRs > 0 {
+				prevGate, existed := ckpt.PRs[gateKey]
+				alreadyOpened := existed && prevGate.Status == PRStatusOpened
+				if !alreadyOpened && (ckpt.CountOpenedPRs() >= opts.Budget.MaxOpenPRs || ckpt.Usage.PRsOpened >= opts.Budget.MaxOpenPRs) {
+					deferredAny = true
+					break
+				}
+			}
+			logFleetProgress(opts.Progress, "latis fleet: [%s] installing PQC downgrade gate (%s)", tgt.ID, installGateBranch)
+			gateRep, gateErr := migrate.Run(ctx, migrate.Options{
+				RepoRoot:        tgt.Path,
+				Policy:          pol,
+				BaseBranch:      tgt.BaseBranch,
+				OpenPRs:         opts.OpenPRs,
+				InstallGate:     true,
+				InstallGateOnly: true,
+				Progress:        opts.Progress,
+				LookPath:        opts.LookPath,
+				Getenv:          opts.Getenv,
+			})
+			if gateErr != nil {
+				partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
+				return partialSum, RepoFailed, touchedRepo, "", fmt.Errorf("install gate failed: %w", gateErr)
+			}
+			if !touchedRepo {
+				ckpt.Usage.ReposMigrated++
+				touchedRepo = true
+			}
+			gateHandled = true
+
+			gateBranch := gateRep.InstallGateBranch
+			if gateBranch == "" {
+				gateBranch = installGateBranch
+			}
+			gateStatus := PRStatusLocalBranch
+			if strings.TrimSpace(gateRep.InstallGatePRURL) != "" {
+				gateStatus = PRStatusOpened
+			} else if prevGate, existed := ckpt.PRs[gateKey]; existed && prevGate.Status == PRStatusOpened {
+				gateStatus = PRStatusOpened
+			}
+			newlyOpened, upErr := ckpt.UpsertPR(TrackedPR{
+				RepoID:     tgt.ID,
+				RepoPath:   tgt.Path,
+				StepID:     installGateStepID,
+				Wave:       0,
+				Branch:     gateBranch,
+				BaseBranch: tgt.BaseBranch,
+				CommitSHA:  gateRep.InstallGateCommitSHA,
+				PRURL:      gateRep.InstallGatePRURL,
+				Status:     gateStatus,
+				UpdatedAt:  nowFn().UTC().Format(time.RFC3339),
+			})
+			if upErr != nil {
+				partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
+				return partialSum, RepoFailed, touchedRepo, "", upErr
+			}
+			if newlyOpened {
+				ckpt.Usage.PRsOpened++
+			}
+			ckpt.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
+			if saveErr := ckpt.Save(absStateDir); saveErr != nil {
+				partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
+				return partialSum, RepoFailed, touchedRepo, "", saveErr
+			}
+		}
+
 		// Check cumulative and per-run open PR budgets strictly when --open-prs is active.
 		if opts.OpenPRs && !opts.DryRun && opts.Budget.MaxOpenPRs > 0 {
 			key := PRKey(tgt.ID, step.ID)
@@ -622,7 +884,7 @@ func executeBudgetedRepoMigration(
 			MaxRetries:       opts.MaxRetries,
 			AgentTimeout:     opts.AgentTimeout,
 			OpenPRs:          opts.OpenPRs,
-			InstallGate:      opts.InstallGate && executedInRun == 0,
+			InstallGate:      false,
 			Agent:            opts.Agent,
 			AgentCmd:         opts.AgentCmd,
 			Model:            opts.Model,
@@ -637,13 +899,14 @@ func executeBudgetedRepoMigration(
 			Getenv:           opts.Getenv,
 		})
 		if migErr != nil {
-			return nil, RepoFailed, fmt.Errorf("migrate step %s failed: %w", step.ID, migErr)
+			partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
+			return partialSum, RepoFailed, touchedRepo, "", fmt.Errorf("migrate step %s failed: %w", step.ID, migErr)
 		}
 
-		if executedInRun == 0 {
+		if !touchedRepo {
 			ckpt.Usage.ReposMigrated++
+			touchedRepo = true
 		}
-		executedInRun++
 		ckpt.Usage.StepsExecuted++
 
 		if migRep.Runner != "" {
@@ -658,8 +921,11 @@ func executeBudgetedRepoMigration(
 			switch sr.Status {
 			case migrate.StatusVerified:
 				verifiedIDs[sr.ID] = true
+				key := PRKey(tgt.ID, sr.ID)
 				prStatus := PRStatusLocalBranch
 				if strings.TrimSpace(sr.PRURL) != "" {
+					prStatus = PRStatusOpened
+				} else if prev, existed := ckpt.PRs[key]; existed && prev.Status == PRStatusOpened {
 					prStatus = PRStatusOpened
 				}
 				newlyOpened, upErr := ckpt.UpsertPR(TrackedPR{
@@ -676,7 +942,8 @@ func executeBudgetedRepoMigration(
 					UpdatedAt:       nowFn().UTC().Format(time.RFC3339),
 				})
 				if upErr != nil {
-					return nil, RepoFailed, upErr
+					partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
+					return partialSum, RepoFailed, touchedRepo, "", upErr
 				}
 				if newlyOpened {
 					ckpt.Usage.PRsOpened++
@@ -687,91 +954,103 @@ func executeBudgetedRepoMigration(
 			case migrate.StatusFailed:
 				sawFailed = true
 				failedStepIDs[sr.ID] = true
-			case migrate.StatusDryRun, migrate.StatusSkipped:
+			case migrate.StatusSkipped:
+				// Non-live-infra skipped steps (e.g. missing stacked prerequisite branch)
+				// must fail the repository rather than silently caching RepoCompleted.
+				if sr.Scope != plan.ScopeLiveInfra {
+					sawFailed = true
+					failedStepIDs[sr.ID] = true
+					if stepFailureReason == "" {
+						reason := strings.TrimSpace(sr.SkipReason)
+						if reason == "" {
+							reason = "step skipped without verification"
+						}
+						stepFailureReason = fmt.Sprintf("step %s skipped: %s", sr.ID, reason)
+					}
+				}
+			case migrate.StatusDryRun:
 			}
 		}
 
 		// Save checkpoint after every step so mid-repo crashes resume without losing progress.
 		ckpt.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 		if saveErr := ckpt.Save(absStateDir); saveErr != nil {
-			return nil, RepoFailed, saveErr
+			partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
+			return partialSum, RepoFailed, touchedRepo, "", saveErr
 		}
 	}
 
-	sum := &MigrateSummary{
-		Runner:     runnerName,
-		Challenger: chalName,
-		DryRun:     opts.DryRun,
-		StepsTotal: len(stepReports),
-	}
-	for _, sr := range stepReports {
-		switch sr.Status {
-		case migrate.StatusVerified:
-			sum.StepsVerified++
-		case migrate.StatusDryRun:
-			sum.StepsDryRun++
-		case migrate.StatusPlateau:
-			sum.StepsPlateau++
-		case migrate.StatusFailed:
-			sum.StepsFailed++
-		case migrate.StatusSkipped:
-			sum.StepsSkipped++
-		}
-	}
-
-	if len(stepReports) > 0 {
-		reportRel := path.Join("reports", tgt.ID+"-migrate.json")
-		reportPayload, mErr := json.MarshalIndent(stepReports, "", "  ")
-		if mErr != nil {
-			return sum, RepoFailed, fmt.Errorf("marshal migrate step reports: %w", mErr)
-		}
-		reportPayload = append(reportPayload, '\n')
-		if wErr := writeConfinedArtifact(absStateDir, reportRel, reportPayload); wErr != nil {
-			return sum, RepoFailed, wErr
-		}
-		sum.ReportPath = reportRel
+	sum, sumErr := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
+	if sumErr != nil {
+		return sum, RepoFailed, touchedRepo, "", sumErr
 	}
 
 	switch {
 	case sawFailed:
-		return sum, RepoFailed, nil
+		return sum, RepoFailed, touchedRepo, stepFailureReason, nil
 	case sawPlateau:
-		return sum, RepoPlateau, nil
+		return sum, RepoPlateau, touchedRepo, stepFailureReason, nil
 	case deferredAny:
-		return sum, RepoBudgetDeferred, nil
+		return sum, RepoBudgetDeferred, touchedRepo, "", nil
 	default:
-		return sum, RepoCompleted, nil
+		return sum, RepoCompleted, touchedRepo, "", nil
 	}
 }
 
-func buildAndWriteEstateRollup(absStateDir string, ckpt *Checkpoint) error {
-	cbomPaths := make([]string, 0, len(ckpt.Repos))
+func buildAndWriteEstateRollup(absStateDir string, ckpt *Checkpoint, activeIDs map[string]bool) error {
+	docs := make([]rollup.Document, 0, len(ckpt.Repos))
 	cbomRels := make([]string, 0, len(ckpt.Repos))
 	seenRel := map[string]bool{}
 
+	appendConfinedCBOM := func(rawRel string) error {
+		if rawRel == "" {
+			return nil
+		}
+		cleanRel, err := validateArtifactRelPath(rawRel)
+		if err != nil {
+			return fmt.Errorf("invalid fleet CBOM path %q: %w", rawRel, err)
+		}
+		if seenRel[cleanRel] {
+			return nil
+		}
+		data, readErr := readConfinedArtifact(absStateDir, cleanRel, maxCheckpointBytes)
+		if errors.Is(readErr, os.ErrNotExist) {
+			return nil
+		}
+		if readErr != nil {
+			return fmt.Errorf("read confined fleet CBOM %s: %w", cleanRel, readErr)
+		}
+		seenRel[cleanRel] = true
+		cbomRels = append(cbomRels, cleanRel)
+		docs = append(docs, rollup.Document{
+			Name: path.Base(cleanRel),
+			Data: data,
+		})
+		return nil
+	}
+
 	for _, rc := range ckpt.SortedRepos() {
-		if rc.Scan != nil && rc.Scan.CBOMPath != "" && confinedArtifactExists(absStateDir, rc.Scan.CBOMPath) {
-			if !seenRel[rc.Scan.CBOMPath] {
-				seenRel[rc.Scan.CBOMPath] = true
-				cbomRels = append(cbomRels, rc.Scan.CBOMPath)
-				cbomPaths = append(cbomPaths, filepath.Join(absStateDir, filepath.FromSlash(rc.Scan.CBOMPath)))
+		if len(activeIDs) > 0 && !activeIDs[rc.RepoID] {
+			continue
+		}
+		if rc.Scan != nil {
+			if err := appendConfinedCBOM(rc.Scan.CBOMPath); err != nil {
+				return err
 			}
 		}
-		if rc.Probe != nil && rc.Probe.CBOMPath != "" && confinedArtifactExists(absStateDir, rc.Probe.CBOMPath) {
-			if !seenRel[rc.Probe.CBOMPath] {
-				seenRel[rc.Probe.CBOMPath] = true
-				cbomRels = append(cbomRels, rc.Probe.CBOMPath)
-				cbomPaths = append(cbomPaths, filepath.Join(absStateDir, filepath.FromSlash(rc.Probe.CBOMPath)))
+		if rc.Probe != nil {
+			if err := appendConfinedCBOM(rc.Probe.CBOMPath); err != nil {
+				return err
 			}
 		}
 	}
 
-	if len(cbomPaths) == 0 {
+	if len(docs) == 0 {
 		ckpt.Rollup = nil
 		return nil
 	}
 
-	agg, err := rollup.AggregateFiles(cbomPaths)
+	agg, err := rollup.AggregateDocuments(docs)
 	if err != nil {
 		return fmt.Errorf("aggregate fleet CBOM rollup: %w", err)
 	}
@@ -811,22 +1090,32 @@ func buildAndWriteEstateRollup(absStateDir string, ckpt *Checkpoint) error {
 }
 
 func gitHeadSHA(ctx context.Context, repoRoot string) string {
-	cmd := exec.CommandContext(ctx, "git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-C", repoRoot, "rev-parse", "HEAD")
-	cmd.Env = append(os.Environ(), "GIT_NO_REPLACE_OBJECTS=1")
-	out, err := cmd.Output()
+	out, err := gitutil.Command(ctx, repoRoot, "rev-parse", "HEAD").Output()
 	if err != nil {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
 }
 
-func gitRefExists(ctx context.Context, repoRoot, ref string) bool {
-	if strings.TrimSpace(ref) == "" {
+func gitBranchMatchesCommit(ctx context.Context, repoRoot, branch, wantCommitSHA, wantTreeSHA string) bool {
+	if err := validateBranchName(branch); err != nil || strings.TrimSpace(wantCommitSHA) == "" {
 		return false
 	}
-	cmd := exec.CommandContext(ctx, "git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-C", repoRoot, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
-	cmd.Env = append(os.Environ(), "GIT_NO_REPLACE_OBJECTS=1")
-	return cmd.Run() == nil
+	fullRef := "refs/heads/" + branch
+	commitOut, err := gitutil.Command(ctx, repoRoot, "rev-parse", "--verify", "--quiet", fullRef+"^{commit}").Output()
+	if err != nil {
+		return false
+	}
+	if strings.TrimSpace(string(commitOut)) != strings.TrimSpace(wantCommitSHA) {
+		return false
+	}
+	if strings.TrimSpace(wantTreeSHA) != "" {
+		treeOut, treeErr := gitutil.Command(ctx, repoRoot, "rev-parse", "--verify", "--quiet", fullRef+"^{tree}").Output()
+		if treeErr != nil || strings.TrimSpace(string(treeOut)) != strings.TrimSpace(wantTreeSHA) {
+			return false
+		}
+	}
+	return true
 }
 
 func logFleetProgress(w io.Writer, format string, args ...any) {

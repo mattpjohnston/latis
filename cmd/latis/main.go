@@ -892,7 +892,7 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		fleetName := fs.String("name", "", "optional fleet name label (defaults to manifest name or \"latis-fleet\")")
 		stateDir := fs.String("state-dir", fleet.DefaultStateDir, "directory for resumable checkpoint, CBOMs, SARIFs, and DuckDB estate SQL")
 		resume := fs.Bool("resume", false, "resume from existing checkpoint in --state-dir, skipping unchanged completed repos")
-		polName := fs.String("policy", "", "policy profile override (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
+		polName := fs.String("policy", "", "default policy profile (overrides manifest default; per-repo manifest policy takes precedence)")
 		baseBranch := fs.String("base", "", "default base git branch (defaults to manifest base_branch or \"main\")")
 		includeTests := fs.Bool("include-tests", false, "include findings in test files")
 		useAuditState := fs.Bool("use-audit-state", false, "skip unchanged clean non-asset files recorded in each repo's .latis/audit-state.json")
@@ -941,6 +941,26 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		if *agentTimeout <= 0 {
 			return 2, fmt.Errorf("invalid --agent-timeout %s (must be > 0)", *agentTimeout)
 		}
+		if *probeTimeout <= 0 {
+			return 2, fmt.Errorf("invalid --probe-timeout %s (must be > 0)", *probeTimeout)
+		}
+		if *probeConcurrency <= 0 {
+			return 2, fmt.Errorf("invalid --probe-concurrency %d (must be > 0)", *probeConcurrency)
+		}
+		if *probeLive && !*discoverEndpoints {
+			return 2, fmt.Errorf("--probe-live requires --discover=true")
+		}
+		if *probeInsecure && !*probeLive {
+			return 2, fmt.Errorf("--probe-insecure requires --probe-live")
+		}
+		if (*openPRs || *installGate) && !*doMigrate {
+			return 2, fmt.Errorf("--open-prs and --install-gate require --migrate")
+		}
+		if strings.TrimSpace(*polName) != "" {
+			if _, err := policy.Default(*polName); err != nil {
+				return 2, err
+			}
+		}
 		if strings.TrimSpace(*challenger) != "" && strings.TrimSpace(*challengerCmd) != "" {
 			return 2, fmt.Errorf("--challenger and --challenger-cmd are mutually exclusive")
 		}
@@ -956,6 +976,9 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 			if tok = strings.TrimSpace(tok); tok != "" {
 				repoPaths = append(repoPaths, tok)
 			}
+		}
+		if strings.TrimSpace(*manifestPath) == "" && strings.TrimSpace(*reposDir) == "" && len(repoPaths) == 0 {
+			return 2, fmt.Errorf("fleet run requires at least one of --manifest, --repos-dir, or --repos")
 		}
 		var tags []string
 		for _, tok := range strings.Split(*tagsCSV, ",") {

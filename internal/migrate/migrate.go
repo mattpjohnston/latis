@@ -52,6 +52,41 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		opts.BaseBranch = "main"
 	}
 
+	if opts.InstallGateOnly {
+		report := &Report{
+			Repo:       opts.RepoRoot,
+			Policy:     string(opts.Policy.Profile),
+			BaseBranch: opts.BaseBranch,
+			DryRun:     opts.DryRun,
+			MaxRetries: opts.MaxRetries,
+			Runner:     "none",
+			Steps:      []StepReport{},
+		}
+		if opts.DryRun {
+			report.Runner = "dry-run"
+			report.ElapsedMS = elapsedMS(start)
+			return report, nil
+		}
+		if cleanErr := gitVerifyRepoClean(ctx, opts.RepoRoot); cleanErr != nil {
+			return nil, cleanErr
+		}
+		if !gitRefExists(ctx, opts.RepoRoot, opts.BaseBranch) {
+			return nil, fmt.Errorf("base branch %q does not exist in %s (pass --base <branch>)", opts.BaseBranch, opts.RepoRoot)
+		}
+		primaryHead := gitCapturePrimaryHead(ctx, opts.RepoRoot)
+		defer func() {
+			_ = gitRestorePrimaryHead(context.Background(), opts.RepoRoot, primaryHead)
+		}()
+		if gateErr := runInstallGate(ctx, opts, report); gateErr != nil {
+			return nil, gateErr
+		}
+		if report.InstallGatePRURL != "" {
+			report.Summary.PRsOpened++
+		}
+		report.ElapsedMS = elapsedMS(start)
+		return report, nil
+	}
+
 	prompts, err := LoadPromptLayers(opts.RepoRoot, opts.PromptFile)
 	if err != nil {
 		return nil, err
@@ -149,8 +184,8 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	}
 
 	if opts.InstallGate {
-		if err := runInstallGate(ctx, opts, report); err != nil {
-			return nil, err
+		if gateErr := runInstallGate(ctx, opts, report); gateErr != nil {
+			return nil, gateErr
 		}
 	}
 
@@ -627,6 +662,9 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 
 	report.InstallGateBranch = gateBranch
 	report.InstallGateFiles = written
+	if gateSHA, revErr := gitRevParse(ctx, wtDir, "HEAD"); revErr == nil {
+		report.InstallGateCommitSHA = gateSHA
+	}
 
 	if committed && opts.OpenPRs {
 		gateBaseSHA, baseErr := gitRevParse(ctx, wtDir, opts.BaseBranch)
