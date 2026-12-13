@@ -121,6 +121,19 @@ var packageDAGRules = map[string]packageLayerRule{
 			"skills",
 		),
 	},
+	"internal/fleet": {
+		allowedInternal: strSet(
+			"internal/gitutil",
+			"internal/migrate",
+			"internal/model",
+			"internal/output",
+			"internal/plan",
+			"internal/policy",
+			"internal/probe",
+			"internal/rollup",
+			"internal/scanner",
+		),
+	},
 	"internal/bench": {
 		allowedInternal: strSet(),
 	},
@@ -128,6 +141,7 @@ var packageDAGRules = map[string]packageLayerRule{
 		allowedInternal: strSet(
 			"internal/adapters",
 			"internal/diffgate",
+			"internal/fleet",
 			"internal/gitutil",
 			"internal/migrate",
 			"internal/model",
