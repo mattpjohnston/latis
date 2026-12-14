@@ -16,6 +16,7 @@ var (
 	reDockerGo      = regexp.MustCompile(`(?i)\bgolang:(\d+)\.(\d+)`)
 	reDockerAlpine  = regexp.MustCompile(`(?i)\balpine:(\d+)\.(\d+)`)
 	reDockerOpenSSL = regexp.MustCompile(`(?i)\bopenssl=(\d+)\.(\d+)`)
+	reDockerOpenSSH = regexp.MustCompile(`(?i)\bopenssh(?:-[a-z0-9-]+)?(?:[=:](?:\d+:)?(\d+)\.(\d+)|-(?:\d+:)?(\d+)\.(\d+)p)`)
 	reDockerNode    = regexp.MustCompile(`(?i)\bnode:(\d+)`)
 	rePkgNodeEngine = regexp.MustCompile(`"node"\s*:\s*"[^0-9]*(\d+)(?:\.(\d+))?`)
 	rePkgJose       = regexp.MustCompile(`"jose"\s*:\s*"[^0-9]*(\d+)\.(\d+)`)
@@ -97,6 +98,17 @@ func scanRuntimeManifest(relPath string, lines []string, pol policy.Policy, fp *
 						Severity:    model.SeverityWarning, Posture: model.PostureQuantumVulnerable,
 						Exempted: exempt, ExemptNote: exemptNote, IsTest: isTest,
 					})
+				}
+			}
+			for _, m := range reDockerOpenSSH.FindAllStringSubmatch(line, -1) {
+				sMaj, sMin := m[1], m[2]
+				if sMaj == "" {
+					sMaj, sMin = m[3], m[4]
+				}
+				maj, _ := strconv.Atoi(sMaj)
+				minVer, _ := strconv.Atoi(sMin)
+				if maj < pol.MinOpenSSHMajor || (maj == pol.MinOpenSSHMajor && minVer < pol.MinOpenSSHMinor) {
+					fp.Pins |= model.PinOpenSSHPre106
 				}
 			}
 			if m := reDockerNode.FindStringSubmatch(line); m != nil {

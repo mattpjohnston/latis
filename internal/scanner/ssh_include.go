@@ -449,15 +449,16 @@ func (r *ResolvedSSHFile) Materialize(dir string) (string, error) {
 func ScanResolvedSSHConfig(root *ResolvedSSHFile, pol policy.Policy, assets *[]model.Asset) model.FilePosture {
 	fp := model.FilePosture{File: root.RelPath}
 	state := &sshEvalState{}
-	var walk func(node *ResolvedSSHFile, depth int, parentInMatch bool)
-	walk = func(node *ResolvedSSHFile, depth int, parentInMatch bool) {
-		evalSSHDirectives(node.RelPath, node.Lines, parentInMatch, depth > 0, pol, state, &fp, assets, func(lineIdx int, inMatchBlock bool) {
+	isServer := isSSHServerConfigPath(root.RelPath)
+	var walk func(node *ResolvedSSHFile, depth int, parentInMatch, parentScopedHost bool)
+	walk = func(node *ResolvedSSHFile, depth int, parentInMatch, parentScopedHost bool) {
+		evalSSHDirectives(node.RelPath, node.Lines, parentInMatch, parentScopedHost, depth > 0, isServer, pol, state, &fp, assets, func(lineIdx int, inMatchBlock, inScopedHostBlock bool) {
 			for _, child := range node.Includes[lineIdx] {
-				walk(child, depth+1, inMatchBlock)
+				walk(child, depth+1, inMatchBlock, inScopedHostBlock)
 			}
 		})
 	}
-	walk(root, 0, false)
+	walk(root, 0, false, false)
 	finalizeSSHPubkeyOmitted(root.RelPath, pol, state, &fp)
 	return fp
 }

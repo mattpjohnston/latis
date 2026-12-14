@@ -1051,7 +1051,7 @@ func TestMigrateAdversarialRejectsNginxSSHCRAndPythonUTF7Spoofs(t *testing.T) {
 			runner := funcRunner{
 				name: "ssh-cr-spoof",
 				fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
-					writeRepoFile(t, req.RepoRoot, "ssh/sshd_config", "KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms\rssh-rsa\nPubkeyAcceptedAlgorithms ssh-mldsa87-p384@openssh.com\n")
+					writeRepoFile(t, req.RepoRoot, "ssh/sshd_config", "KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms\rssh-rsa\nPubkeyAcceptedAlgorithms ssh-mldsa87-p384\n")
 					return migrate.AgentResponse{Output: "cr ssh spoof"}, nil
 				},
 			}

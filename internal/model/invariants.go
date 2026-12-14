@@ -66,6 +66,16 @@ func (s Severity) IsValid() bool {
 	}
 }
 
+// IsValid reports whether k is a defined FindingSubkind enum value.
+func (k FindingSubkind) IsValid() bool {
+	switch k {
+	case SubkindNone, SubkindSSHWarnWeakCrypto:
+		return true
+	default:
+		return false
+	}
+}
+
 // ValidateInvariants checks runtime domain invariants on a Finding.
 func (f Finding) ValidateInvariants() error {
 	if strings.TrimSpace(string(f.RuleID)) == "" {
@@ -100,6 +110,9 @@ func (f Finding) ValidateInvariants() error {
 	}
 	if f.EvidenceSource != "" && !f.EvidenceSource.IsValid() {
 		return fmt.Errorf("finding invariant violated (%s): invalid evidence_source %q", f.RuleID, f.EvidenceSource)
+	}
+	if !f.Subkind.IsValid() {
+		return fmt.Errorf("finding invariant violated (%s): invalid subkind %q", f.RuleID, f.Subkind)
 	}
 	return nil
 }

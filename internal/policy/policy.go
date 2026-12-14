@@ -33,6 +33,8 @@ type Policy struct {
 	MinGoMinor              int // Go 1.<MinGoMinor>
 	MinOpenSSLMinor         int // OpenSSL 3.<MinOpenSSLMinor>
 	MinAlpineMinor          int // Alpine 3.<MinAlpineMinor>
+	MinOpenSSHMajor         int // OpenSSH <MinOpenSSHMajor>.<MinOpenSSHMinor> for 10.6+ features
+	MinOpenSSHMinor         int
 	MinNodeMajor            int
 	MinNodeMLDSAMinor       int // Node 24.<MinNodeMLDSAMinor>
 	MinJoseMajor            int
@@ -56,6 +58,8 @@ func Default(name string) (Policy, error) {
 		MinGoMinor:              24,
 		MinOpenSSLMinor:         5,
 		MinAlpineMinor:          22,
+		MinOpenSSHMajor:         10,
+		MinOpenSSHMinor:         6,
 		MinNodeMajor:            24,
 		MinNodeMLDSAMinor:       7,
 		MinJoseMajor:            6,
@@ -105,7 +109,8 @@ func Default(name string) (Policy, error) {
 type Decision struct {
 	Posture   model.Posture
 	NISTLevel int
-	Reason    string // non-empty when the asset violates policy
+	Severity  model.Severity // optional severity override when non-empty
+	Reason    string         // non-empty when the asset violates policy
 }
 
 // EvaluateRSA classifies an RSA key length under this policy.
@@ -380,8 +385,126 @@ func (p Policy) EvaluateAWSKMSSpec(spec string) Decision {
 	}
 }
 
+// SSHWarnWeakCryptoState is the parsed state of an OpenSSH WarnWeakCrypto directive.
+type SSHWarnWeakCryptoState uint8
+
+// Parsed OpenSSH WarnWeakCrypto states matching upstream multistate_warnweakcrypto.
+const (
+	SSHWarnWeakCryptoUnknown SSHWarnWeakCryptoState = iota
+	SSHWarnWeakCryptoEnabled
+	SSHWarnWeakCryptoDisabled
+)
+
+// ParseSSHWarnWeakCrypto parses an OpenSSH WarnWeakCrypto value into a typed state.
+// Upstream OpenSSH multistate_warnweakcrypto maps yes/true to enabled and
+// no/false/no-pq-kex to disabled, case-insensitively.
+func ParseSSHWarnWeakCrypto(val string) SSHWarnWeakCryptoState {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "yes", "true":
+		return SSHWarnWeakCryptoEnabled
+	case "no", "false", "no-pq-kex":
+		return SSHWarnWeakCryptoDisabled
+	default:
+		return SSHWarnWeakCryptoUnknown
+	}
+}
+
+// sshMLDSAAlgLevel maps recognized suffix-less OpenSSH composite ML-DSA signature
+// algorithm names to their NIST security category.
+// OpenSSH 10.6 released ssh-mldsa44-ed25519 and ssh-mldsa44-ed25519-cert (level 2).
+// ssh-mldsa87-p384 (level 5) landed on upstream OpenSSH master after 10.6p2.
+func sshMLDSAAlgLevel(tok string) (int, bool) {
+	switch strings.ToLower(strings.TrimSpace(tok)) {
+	case "ssh-mldsa44-ed25519", "ssh-mldsa44-ed25519-cert":
+		return 2, true
+	case "ssh-mldsa87-p384":
+		return 5, true
+	default:
+		return 0, false
+	}
+}
+
+func isObsoleteSSHMLDSA(tok string) bool {
+	t := strings.ToLower(strings.TrimSpace(tok))
+	return strings.Contains(t, "mldsa") && strings.HasSuffix(t, "@openssh.com")
+}
+
+// IsValidSSHMLDSA reports whether tok is in the allowlist of suffix-less OpenSSH ML-DSA
+// signature algorithm names (ssh-mldsa44-ed25519, ssh-mldsa44-ed25519-cert, and upstream
+// ssh-mldsa87-p384). Any mldsa*@openssh.com token, including -cert-v01@openssh.com, returns false.
+func IsValidSSHMLDSA(tok string) bool {
+	_, ok := sshMLDSAAlgLevel(tok)
+	return ok
+}
+
+// HasValidSSHMLDSA reports whether algList enables at least one allowlisted suffix-less
+// OpenSSH ML-DSA algorithm and contains no obsolete @openssh.com or unrecognized ML-DSA names.
+// A leading '-' removal list removes algorithms and returns false.
+func HasValidSSHMLDSA(algList string) bool {
+	trimmed := strings.TrimSpace(algList)
+	if strings.HasPrefix(trimmed, "-") {
+		return false
+	}
+	body := trimmed
+	if strings.HasPrefix(trimmed, "+") || strings.HasPrefix(trimmed, "^") {
+		body = trimmed[1:]
+	}
+	found := false
+	for _, raw := range strings.Split(body, ",") {
+		tok := strings.ToLower(strings.TrimSpace(raw))
+		if tok == "" {
+			continue
+		}
+		if isObsoleteSSHMLDSA(tok) {
+			return false
+		}
+		if IsValidSSHMLDSA(tok) {
+			found = true
+			continue
+		}
+		if strings.Contains(tok, "mldsa") {
+			return false
+		}
+	}
+	return found
+}
+
+// EvaluateSSHWarnWeakCrypto classifies an OpenSSH WarnWeakCrypto directive value.
+// OpenSSH enables WarnWeakCrypto by default (10.1+ client, 10.6+ server); values that
+// parse to SSHWarnWeakCryptoDisabled (no, false, no-pq-kex) violate policy.
+func (p Policy) EvaluateSSHWarnWeakCrypto(val string) Decision {
+	switch ParseSSHWarnWeakCrypto(val) {
+	case SSHWarnWeakCryptoDisabled:
+		sev := model.SeverityWarning
+		if !p.AllowClassicalStopgap {
+			sev = model.SeverityError
+		}
+		return Decision{
+			Posture:  model.PostureQuantumVulnerable,
+			Severity: sev,
+			Reason:   fmt.Sprintf("WarnWeakCrypto %s suppresses OpenSSH warnings and logs for non-post-quantum key agreement", strings.TrimSpace(val)),
+		}
+	case SSHWarnWeakCryptoEnabled, SSHWarnWeakCryptoUnknown:
+		return Decision{}
+	}
+	return Decision{}
+}
+
+// IsSuppressedByKEXDowngradeGate reports whether a finding is already superseded by a
+// LATIS-GATE-001 or LATIS-GATE-002 key-exchange downgrade regression on the same file.
+func IsSuppressedByKEXDowngradeGate(ruleID model.RuleID, subkind model.FindingSubkind) bool {
+	if subkind == model.SubkindSSHWarnWeakCrypto {
+		return false
+	}
+	return ruleID == RuleTLSVersion || ruleID == RuleTLSKEX || ruleID == RuleSSHKEX
+}
+
 type sshAlgListSummary struct {
 	modifier          string
+	hasObsoleteMLDSA  bool
+	obsoleteMLDSA     []string
+	hasUnknownMLDSA   bool
+	unknownMLDSA      []string
 	hasWeak           bool
 	hasMLDSA          bool
 	mldsaLevel        int
@@ -394,21 +517,40 @@ type sshAlgListSummary struct {
 func scanSSHAlgList(algList string) sshAlgListSummary {
 	var s sshAlgListSummary
 	trimmed := strings.TrimSpace(algList)
-	if strings.HasPrefix(trimmed, "+") || strings.HasPrefix(trimmed, "^") || strings.HasPrefix(trimmed, "-") {
-		s.modifier = trimmed[:1]
+	if strings.HasPrefix(trimmed, "-") {
+		s.modifier = "-"
 		return s
 	}
-	for _, raw := range strings.Split(algList, ",") {
+	body := algList
+	if strings.HasPrefix(trimmed, "+") || strings.HasPrefix(trimmed, "^") {
+		s.modifier = trimmed[:1]
+		body = trimmed[1:]
+	}
+	for _, raw := range strings.Split(body, ",") {
 		tok := strings.ToLower(strings.TrimSpace(raw))
 		if tok == "" {
 			continue
 		}
-		switch {
-		case strings.Contains(tok, "mldsa"):
+		if isObsoleteSSHMLDSA(tok) {
+			s.hasObsoleteMLDSA = true
+			s.obsoleteMLDSA = append(s.obsoleteMLDSA, strings.TrimSpace(raw))
+			continue
+		}
+		if lvl, ok := sshMLDSAAlgLevel(tok); ok {
 			s.hasMLDSA = true
-			if lvl := sshMLDSALevel(tok); lvl > s.mldsaLevel {
+			// Track the weakest permitted allowlisted ML-DSA level so mixed lists
+			// like ssh-mldsa87-p384,ssh-mldsa44-ed25519 cannot bypass level 3/5 policies.
+			if s.mldsaLevel == 0 || lvl < s.mldsaLevel {
 				s.mldsaLevel = lvl
 			}
+			continue
+		}
+		if strings.Contains(tok, "mldsa") {
+			s.hasUnknownMLDSA = true
+			s.unknownMLDSA = append(s.unknownMLDSA, strings.TrimSpace(raw))
+			continue
+		}
+		switch {
 		case strings.Contains(tok, "ssh-rsa") || strings.Contains(tok, "rsa-sha2-256") || strings.Contains(tok, "nistp256") || strings.Contains(tok, "ssh-dss"):
 			s.hasWeak = true
 		case strings.Contains(tok, "nistp384") || strings.Contains(tok, "nistp521"):
@@ -424,9 +566,46 @@ func scanSSHAlgList(algList string) sshAlgListSummary {
 	return s
 }
 
+func obsoleteSSHMLDSADecision(s sshAlgListSummary) (Decision, bool) {
+	if !s.hasObsoleteMLDSA {
+		return Decision{}, false
+	}
+	return Decision{
+		Posture:  model.PostureQuantumVulnerable,
+		Severity: model.SeverityError,
+		Reason:   fmt.Sprintf("obsolete experimental OpenSSH 10.4 @openssh.com ML-DSA algorithm(s) removed in OpenSSH 10.6 (%s); regenerate keys and migrate to suffix-less ssh-mldsa44-ed25519 / ssh-mldsa44-ed25519-cert", strings.Join(s.obsoleteMLDSA, ", ")),
+	}, true
+}
+
+func unknownSSHMLDSADecision(s sshAlgListSummary) (Decision, bool) {
+	if !s.hasUnknownMLDSA {
+		return Decision{}, false
+	}
+	return Decision{
+		Posture:  model.PostureQuantumVulnerable,
+		Severity: model.SeverityError,
+		Reason:   fmt.Sprintf("unrecognized or non-allowlisted OpenSSH ML-DSA algorithm(s) (%s); use allowlisted OpenSSH 10.6 ssh-mldsa44-ed25519 / ssh-mldsa44-ed25519-cert or ssh-mldsa87-p384", strings.Join(s.unknownMLDSA, ", ")),
+	}, true
+}
+
+// EvaluateObsoleteSSHMLDSA checks an OpenSSH algorithm list solely for obsolete
+// experimental @openssh.com ML-DSA names removed in OpenSSH 10.6.
+func EvaluateObsoleteSSHMLDSA(algList string) Decision {
+	if d, ok := obsoleteSSHMLDSADecision(scanSSHAlgList(algList)); ok {
+		return d
+	}
+	return Decision{}
+}
+
 // EvaluateSSHHostKey classifies an OpenSSH HostKeyAlgorithms directive value under this policy.
 func (p Policy) EvaluateSSHHostKey(algList string) Decision {
 	s := scanSSHAlgList(algList)
+	if d, ok := obsoleteSSHMLDSADecision(s); ok {
+		return d
+	}
+	if d, ok := unknownSSHMLDSADecision(s); ok {
+		return d
+	}
 	if s.modifier != "" {
 		return Decision{
 			Posture: model.PostureQuantumVulnerable,
@@ -439,10 +618,16 @@ func (p Policy) EvaluateSSHHostKey(algList string) Decision {
 			Reason:  fmt.Sprintf("quantum-vulnerable host key algorithms: %s", algList),
 		}
 	}
-	if !p.AllowClassicalStopgap && (s.hasNISTP384Plus || s.hasRSASHA2512 || s.hasEd25519) {
+	if !p.AllowClassicalStopgap && (s.hasNISTP384Plus || s.hasRSASHA2512 || s.hasEd25519 || s.hasOtherClassical) {
 		return Decision{
 			Posture: model.PostureQuantumVulnerable,
 			Reason:  fmt.Sprintf("classical host key algorithms disallowed under %s: %s", p.Profile, algList),
+		}
+	}
+	if s.hasOtherClassical {
+		return Decision{
+			Posture: model.PostureQuantumVulnerable,
+			Reason:  fmt.Sprintf("unrecognized or classical host key algorithms: %s", algList),
 		}
 	}
 	if s.hasMLDSA {
@@ -463,12 +648,21 @@ func (p Policy) EvaluateSSHHostKey(algList string) Decision {
 		}
 		return Decision{Posture: model.PostureStopgap}
 	}
-	return Decision{Posture: model.PostureQuantumVulnerable}
+	return Decision{
+		Posture: model.PostureQuantumVulnerable,
+		Reason:  fmt.Sprintf("unrecognized or empty host key algorithms: %s", algList),
+	}
 }
 
 // EvaluateSSHPubkey classifies an OpenSSH PubkeyAcceptedAlgorithms directive value under this policy.
 func (p Policy) EvaluateSSHPubkey(algList string) Decision {
 	s := scanSSHAlgList(algList)
+	if d, ok := obsoleteSSHMLDSADecision(s); ok {
+		return d
+	}
+	if d, ok := unknownSSHMLDSADecision(s); ok {
+		return d
+	}
 	if s.modifier != "" {
 		return Decision{
 			Posture: model.PostureQuantumVulnerable,
@@ -487,6 +681,12 @@ func (p Policy) EvaluateSSHPubkey(algList string) Decision {
 			Reason:  fmt.Sprintf("classical user key algorithms disallowed under %s: %s", p.Profile, algList),
 		}
 	}
+	if s.hasOtherClassical {
+		return Decision{
+			Posture: model.PostureQuantumVulnerable,
+			Reason:  fmt.Sprintf("unrecognized or classical user key algorithms: %s", algList),
+		}
+	}
 	if s.hasMLDSA {
 		return p.EvaluatePQCSig("SSH-ML-DSA", s.mldsaLevel)
 	}
@@ -496,19 +696,6 @@ func (p Policy) EvaluateSSHPubkey(algList string) Decision {
 	return Decision{
 		Posture: model.PostureQuantumVulnerable,
 		Reason:  fmt.Sprintf("classical user key algorithms: %s", algList),
-	}
-}
-
-func sshMLDSALevel(tok string) int {
-	switch {
-	case strings.Contains(tok, "mldsa87"):
-		return 5
-	case strings.Contains(tok, "mldsa65"):
-		return 3
-	case strings.Contains(tok, "mldsa44"):
-		return 2
-	default:
-		return 3
 	}
 }
 

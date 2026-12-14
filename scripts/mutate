@@ -177,6 +177,13 @@ run_mutant \
   "./internal/scanner"
 
 run_mutant \
+  "scanner-crossfile-openssh-guard" \
+  "internal/scanner/crossfile.go" \
+  "if len(oldOpenSSH) > 0 {" \
+  "if false && len(oldOpenSSH) > 0 {" \
+  "./internal/scanner"
+
+run_mutant \
   "migrate-challenger-conflict-guard" \
   "internal/migrate/challenger.go" \
   "if sawConfirmed && sawRejected {" \

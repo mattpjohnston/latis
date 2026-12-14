@@ -119,8 +119,24 @@ func VerifyFileRemediationWithTree(
 		if headPosture.SSH.HasInclude {
 			return fmt.Sprintf("%s uses an SSH Include directive whose deploy-host effective config cannot be proven statically", rel)
 		}
-		if !headPosture.SSH.HasMLKEMKEX || headPosture.SSH.HasClassicalOnlyKEX {
+		if headPosture.SSH.HasWarnWeakCryptoDisabled {
+			return fmt.Sprintf("%s still disables OpenSSH WarnWeakCrypto after remediation", rel)
+		}
+		if headPosture.SSH.HasClassicalOnlyKEX {
+			return fmt.Sprintf("%s still restricts OpenSSH KexAlgorithms to classical-only algorithms", rel)
+		}
+		if basePosture.SSH.HasCompliantHostKey && !headPosture.SSH.HasCompliantHostKey {
+			return fmt.Sprintf("%s dropped compliant OpenSSH HostKeyAlgorithms posture during remediation", rel)
+		}
+		if basePosture.SSH.HasCompliantPubkey && !headPosture.SSH.HasCompliantPubkey {
+			return fmt.Sprintf("%s dropped compliant OpenSSH PubkeyAcceptedAlgorithms posture during remediation", rel)
+		}
+		requireMLKEM := basePosture.SSH.HasClassicalOnlyKEX || !basePosture.SSH.HasWarnWeakCryptoDisabled || basePosture.SSH.HasMLKEMKEX || basePosture.SSH.HasInclude
+		if requireMLKEM && !headPosture.SSH.HasMLKEMKEX {
 			return fmt.Sprintf("%s lacks positive ML-KEM OpenSSH KexAlgorithms posture after remediation", rel)
+		}
+		if !requireMLKEM && len(baseAssets) > 0 && len(headAssets) == 0 {
+			return fmt.Sprintf("%s stripped previously inventoried SSH cryptographic directives during remediation", rel)
 		}
 	}
 
@@ -220,6 +236,9 @@ func verifySSHAuthRemediation(rel string, basePosture, headPosture model.FilePos
 	}
 	if headPosture.SSH.HasInclude {
 		return fmt.Sprintf("%s uses an SSH Include directive whose deploy-host effective config cannot be proven statically", rel)
+	}
+	if headPosture.SSH.HasWarnWeakCryptoDisabled {
+		return fmt.Sprintf("%s disables OpenSSH WarnWeakCrypto after remediation", rel)
 	}
 	if headPosture.SSH.HasWeakAuth {
 		return fmt.Sprintf("%s still permits non-compliant SSH authentication algorithms under %s", rel, pol.Profile)

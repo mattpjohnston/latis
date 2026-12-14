@@ -10,6 +10,8 @@ import (
 	"net"
 	"strings"
 	"time"
+
+	"github.com/mattpjohnston/latis/internal/policy"
 )
 
 // SSHProbeResult captures RFC 4253 SSH_MSG_KEXINIT wire negotiation offers.
@@ -73,7 +75,7 @@ func SSH(ctx context.Context, target string, timeout time.Duration) SSHProbeResu
 		}
 	}
 	for _, hk := range hostKeyAlgos {
-		if strings.Contains(strings.ToLower(hk), "mldsa") {
+		if policy.IsValidSSHMLDSA(hk) {
 			res.PQCHostKeyActive = true
 			break
 		}

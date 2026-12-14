@@ -347,11 +347,13 @@ func ScanFileBytesWithTree(relPath string, data []byte, pol policy.Policy, asset
 				var resolvedAssets []model.Asset
 				effFP := ScanResolvedSSHConfig(resolved, pol, &resolvedAssets)
 				sshFP.SSH = effFP.SSH
+				sshFP.Needs |= effFP.Needs
 				sshFP.Findings = effFP.Findings
 				sshAssets = resolvedAssets
 			}
 		}
 		fp.SSH = sshFP.SSH
+		fp.Needs |= sshFP.Needs
 		fp.Findings = append(fp.Findings, sshFP.Findings...)
 		if assets != nil {
 			*assets = append(*assets, sshAssets...)
