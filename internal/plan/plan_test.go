@@ -1,6 +1,8 @@
 package plan_test
 
 import (
+	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -145,5 +147,245 @@ func TestBuildLiveJWKSPlanBucket(t *testing.T) {
 	}
 	if len(step.VerifyCmds) == 0 || !strings.Contains(step.VerifyCmds[0], "'jwks://auth.acme.example:443/.well-known/jwks.json?a=1&b=2'") {
 		t.Fatalf("expected shell-quoted JWKS URL in verify cmd, got %v", step.VerifyCmds)
+	}
+}
+
+func TestBuildHardeningAllFourBucketsAndStacking(t *testing.T) {
+	scan := &model.ScanResult{
+		Repo:   "acme-hardened",
+		Policy: string(policy.ProfileNSAHybrid2026),
+		Pack:   model.PackHardening,
+		ActiveFindings: []model.Finding{
+			{RuleID: policy.RuleHardeningAPISchema, File: "api/openapi.yaml", Line: 20, Severity: model.SeverityError, Message: "missing additionalProperties: false"},
+			{RuleID: policy.RuleHardeningWAF, File: "nginx/site.conf", Line: 4, Severity: model.SeverityError, Message: "missing limit_req"},
+			{RuleID: policy.RuleHardeningAccess, File: "nginx/site.conf", Line: 9, Severity: model.SeverityError, Message: "unauthenticated /admin location"},
+			{RuleID: policy.RuleHardeningAccess, File: "infra/sg.tf", Line: 12, Severity: model.SeverityError, Message: "0.0.0.0/0 port 22"},
+			{RuleID: policy.RuleHardeningExposureDrift, File: "infra/alb.tf", Line: 1, Severity: model.SeverityError, Message: "internal ALB reachable publicly"},
+		},
+	}
+
+	p := plan.Build(scan, "main")
+	if p.Pack != model.PackHardening {
+		t.Fatalf("expected Plan.Pack=%q, got %q", model.PackHardening, p.Pack)
+	}
+	if p.TotalFindings != 5 || p.TotalSteps != 4 {
+		t.Fatalf("expected 4 steps and 5 findings, got steps=%d findings=%d", p.TotalSteps, p.TotalFindings)
+	}
+
+	wantOrder := []string{"w1-harden-access", "w2-harden-edge", "w2-harden-api-schema", "w3-live-exposure-drift"}
+	gotOrder := make([]string, 0, len(p.Steps))
+	byID := map[string]plan.Step{}
+	prevWave := 0
+	for _, s := range p.Steps {
+		if s.Wave < prevWave {
+			t.Fatalf("steps out of wave order: %d after %d", s.Wave, prevWave)
+		}
+		prevWave = s.Wave
+		gotOrder = append(gotOrder, s.ID)
+		byID[s.ID] = s
+	}
+	if !slices.Equal(gotOrder, wantOrder) {
+		t.Fatalf("unexpected step order: got %v, want %v", gotOrder, wantOrder)
+	}
+
+	w1 := byID["w1-harden-access"]
+	if w1.Wave != 1 || w1.Scope != plan.ScopeRepoHardening || w1.Branch != "harden/w1-access-controls" || w1.BaseBranch != "main" || len(w1.DependsOn) != 0 {
+		t.Fatalf("unexpected w1-harden-access step: %+v", w1)
+	}
+	wantW1Verify := []string{
+		"latis diff . --range main..HEAD --pack hardening",
+		"latis scan . --pack hardening --fail-on-error",
+	}
+	if !slices.Equal(w1.VerifyCmds, wantW1Verify) {
+		t.Fatalf("unexpected w1 verify cmds: got %v, want %v", w1.VerifyCmds, wantW1Verify)
+	}
+
+	w2Edge := byID["w2-harden-edge"]
+	if w2Edge.Wave != 2 || w2Edge.Scope != plan.ScopeRepoHardening || w2Edge.Branch != "harden/w2-edge-waf-ratelimit" ||
+		w2Edge.BaseBranch != "harden/w1-access-controls" || !slices.Equal(w2Edge.DependsOn, []string{"w1-harden-access"}) {
+		t.Fatalf("expected w2-harden-edge stacked on w1-harden-access, got %+v", w2Edge)
+	}
+	wantW2Verify := []string{
+		"latis diff . --range harden/w1-access-controls..HEAD --pack hardening",
+		"latis scan . --pack hardening --fail-on-error",
+	}
+	if !slices.Equal(w2Edge.VerifyCmds, wantW2Verify) {
+		t.Fatalf("unexpected w2-harden-edge verify cmds: got %v, want %v", w2Edge.VerifyCmds, wantW2Verify)
+	}
+
+	w2API := byID["w2-harden-api-schema"]
+	if w2API.Wave != 2 || w2API.Scope != plan.ScopeRepoHardening || w2API.Branch != "harden/w2-api-schema" ||
+		w2API.BaseBranch != "harden/w1-access-controls" || !slices.Equal(w2API.DependsOn, []string{"w1-harden-access"}) {
+		t.Fatalf("expected w2-harden-api-schema stacked on w1-harden-access, got %+v", w2API)
+	}
+	if !slices.Equal(w2API.VerifyCmds, wantW2Verify) {
+		t.Fatalf("unexpected w2-harden-api-schema verify cmds: got %v, want %v", w2API.VerifyCmds, wantW2Verify)
+	}
+
+	w3Drift := byID["w3-live-exposure-drift"]
+	if w3Drift.Wave != 3 || w3Drift.Scope != plan.ScopeLiveInfra || w3Drift.Branch != "" || w3Drift.BaseBranch != "" || len(w3Drift.DependsOn) != 0 {
+		t.Fatalf("unexpected w3-live-exposure-drift step: %+v", w3Drift)
+	}
+	wantDriftDiscover := []string{"latis probe --discover . --pack hardening --fail-on-error"}
+	if !slices.Equal(w3Drift.VerifyCmds, wantDriftDiscover) {
+		t.Fatalf("expected --discover verify cmd for source-file exposure drift, got %v", w3Drift.VerifyCmds)
+	}
+
+	md := plan.RenderMarkdown(p)
+	wantHeader := "- Policy: `nsa-hybrid-2026`\n- Pack: `hardening`\n- Base branch: `main`"
+	if !strings.Contains(md, wantHeader) {
+		t.Fatalf("markdown missing Pack header right after Policy:\n%s", md)
+	}
+}
+
+func TestBuildHardeningWave2WithoutWave1AndLiveDriftURIs(t *testing.T) {
+	scan := &model.ScanResult{
+		Repo:   "edge-live-drift",
+		Policy: string(policy.ProfileNSAHybrid2026),
+		Pack:   model.PackHardening,
+		ActiveFindings: []model.Finding{
+			{RuleID: policy.RuleHardeningWAF, File: "nginx/site.conf", Line: 3, Severity: model.SeverityError, Message: "missing limit_req"},
+			{RuleID: policy.RuleHardeningExposureDrift, File: "tls://internal-db.example.com:443", Line: 1, Severity: model.SeverityError, Message: "declared private endpoint reachable"},
+			{RuleID: policy.RuleHardeningExposureDrift, File: "ssh://bastion.example.com:22?env=prod&role=ops", Line: 1, Severity: model.SeverityError, Message: "declared private SSH reachable"},
+		},
+	}
+
+	p := plan.Build(scan, "develop")
+	if p.TotalSteps != 2 {
+		t.Fatalf("expected 2 steps, got %+v", p)
+	}
+
+	w2Edge := p.Steps[0]
+	if w2Edge.ID != "w2-harden-edge" || w2Edge.BaseBranch != "develop" || len(w2Edge.DependsOn) != 0 {
+		t.Fatalf("expected w2-harden-edge directly on develop when w1-harden-access absent, got %+v", w2Edge)
+	}
+	wantEdgeVerify := []string{
+		"latis diff . --range develop..HEAD --pack hardening",
+		"latis scan . --pack hardening --fail-on-error",
+	}
+	if !slices.Equal(w2Edge.VerifyCmds, wantEdgeVerify) {
+		t.Fatalf("unexpected verify cmds: got %v, want %v", w2Edge.VerifyCmds, wantEdgeVerify)
+	}
+
+	w3Drift := p.Steps[1]
+	if w3Drift.ID != "w3-live-exposure-drift" || w3Drift.Scope != plan.ScopeLiveInfra {
+		t.Fatalf("unexpected drift step: %+v", w3Drift)
+	}
+	wantLiveVerify := []string{
+		"latis probe 'ssh://bastion.example.com:22?env=prod&role=ops' tls://internal-db.example.com:443 --pack hardening --fail-on-error",
+	}
+	if !slices.Equal(w3Drift.VerifyCmds, wantLiveVerify) {
+		t.Fatalf("expected direct probe verify cmd for URI exposure drift, got %v, want %v", w3Drift.VerifyCmds, wantLiveVerify)
+	}
+
+	// Mixed live URI + source IaC file must fall back to --discover.
+	mixedScan := &model.ScanResult{
+		Repo:   "mixed-drift",
+		Policy: string(policy.ProfileNSAHybrid2026),
+		Pack:   model.PackHardening,
+		ActiveFindings: []model.Finding{
+			{RuleID: policy.RuleHardeningExposureDrift, File: "tls://internal.example.com:443", Line: 1, Severity: model.SeverityError, Message: "reachable"},
+			{RuleID: policy.RuleHardeningExposureDrift, File: "infra/alb.tf", Line: 10, Severity: model.SeverityError, Message: "declared internal"},
+		},
+	}
+	pMixed := plan.Build(mixedScan, "main")
+	if len(pMixed.Steps) != 1 || !slices.Equal(pMixed.Steps[0].VerifyCmds, []string{"latis probe --discover . --pack hardening --fail-on-error"}) {
+		t.Fatalf("expected --discover fallback for mixed drift targets, got %+v", pMixed.Steps)
+	}
+}
+
+func TestBuildPackAllCombinedPQCAndHardening(t *testing.T) {
+	scan := &model.ScanResult{
+		Repo:   "acme-combined",
+		Policy: string(policy.ProfileNSAHybrid2026),
+		Pack:   model.PackAll,
+		ActiveFindings: []model.Finding{
+			{RuleID: policy.RuleDepFloor, File: "go.mod", Line: 3, Severity: model.SeverityWarning, Message: "go 1.22"},
+			{RuleID: policy.RuleTLSVersion, File: "cmd/server.go", Line: 15, Severity: model.SeverityError, Message: "TLS 1.2"},
+			{RuleID: policy.RuleAsymWeak, File: "pkg/auth.go", Line: 22, Severity: model.SeverityError, Message: "RS256"},
+			{RuleID: policy.RuleHardeningAccess, File: "mesh/peer-auth.yaml", Line: 6, Severity: model.SeverityError, Message: "PERMISSIVE mTLS"},
+			{RuleID: policy.RuleHardeningWAF, File: "nginx/site.conf", Line: 5, Severity: model.SeverityError, Message: "missing limit_req"},
+			{RuleID: policy.RuleHardeningAPISchema, File: "api/openapi.yaml", Line: 18, Severity: model.SeverityError, Message: "missing security"},
+			{RuleID: policy.RuleHardeningExposureDrift, File: "infra/alb.tf", Line: 3, Severity: model.SeverityError, Message: "exposure drift"},
+		},
+	}
+
+	p := plan.Build(scan, "main")
+	if p.Pack != model.PackAll || p.TotalSteps != 7 || p.TotalFindings != 7 {
+		t.Fatalf("unexpected combined plan summary: pack=%q steps=%d findings=%d", p.Pack, p.TotalSteps, p.TotalFindings)
+	}
+
+	prevWave := 0
+	byID := map[string]plan.Step{}
+	for _, s := range p.Steps {
+		if s.Wave < prevWave {
+			t.Fatalf("combined PackAll plan out of wave order: %s (wave %d) after wave %d", s.ID, s.Wave, prevWave)
+		}
+		prevWave = s.Wave
+		byID[s.ID] = s
+	}
+
+	// Hardening repo steps under PackAll must pass --pack all.
+	wantW1Harden := []string{
+		"latis diff . --range main..HEAD --pack all",
+		"latis scan . --pack all --fail-on-error",
+	}
+	if !slices.Equal(byID["w1-harden-access"].VerifyCmds, wantW1Harden) {
+		t.Fatalf("unexpected w1-harden-access verify cmds under PackAll: %v", byID["w1-harden-access"].VerifyCmds)
+	}
+	wantW2Harden := []string{
+		"latis diff . --range harden/w1-access-controls..HEAD --pack all",
+		"latis scan . --pack all --fail-on-error",
+	}
+	if !slices.Equal(byID["w2-harden-edge"].VerifyCmds, wantW2Harden) {
+		t.Fatalf("unexpected w2-harden-edge verify cmds under PackAll: %v", byID["w2-harden-edge"].VerifyCmds)
+	}
+	if !slices.Equal(byID["w2-harden-api-schema"].VerifyCmds, wantW2Harden) {
+		t.Fatalf("unexpected w2-harden-api-schema verify cmds under PackAll: %v", byID["w2-harden-api-schema"].VerifyCmds)
+	}
+
+	// PQC stacking stays independent on w1-runtime-floors.
+	if byID["w2-tls-go"].BaseBranch != "pqc/w1-runtime-floors" || !slices.Equal(byID["w2-tls-go"].DependsOn, []string{"w1-runtime-floors"}) {
+		t.Fatalf("unexpected PQC stacking under PackAll: %+v", byID["w2-tls-go"])
+	}
+
+	md := plan.RenderMarkdown(p)
+	if !strings.Contains(md, "- Policy: `nsa-hybrid-2026`\n- Pack: `all`\n- Base branch: `main`") {
+		t.Fatalf("PackAll markdown missing Pack line:\n%s", md)
+	}
+}
+
+func TestBuildPQCBackwardCompatibilityMarkdownAndJSON(t *testing.T) {
+	for _, pack := range []model.PackID{"", model.PackPQC} {
+		scan := &model.ScanResult{
+			Repo:   "acme-pqc",
+			Policy: string(policy.ProfileNSAHybrid2026),
+			Pack:   pack,
+			ActiveFindings: []model.Finding{
+				{RuleID: policy.RuleTLSKEX, File: "nginx/site.conf", Line: 4, Severity: model.SeverityError, Message: "prime256v1"},
+			},
+		}
+		p := plan.Build(scan, "main")
+		md := plan.RenderMarkdown(p)
+		if strings.Contains(md, "- Pack:") {
+			t.Fatalf("pack=%q: PQC markdown must omit '- Pack:' line for golden compatibility:\n%s", pack, md)
+		}
+		if len(p.Steps) != 1 || !slices.Equal(p.Steps[0].VerifyCmds, []string{
+			"latis diff . --range main..HEAD --fail-on-compat",
+			"latis scan . --fail-on-error",
+		}) {
+			t.Fatalf("pack=%q: unexpected PQC verify cmds: %+v", pack, p.Steps)
+		}
+
+		raw, err := json.Marshal(p)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		if pack == "" && strings.Contains(string(raw), `"pack"`) {
+			t.Fatalf("empty pack should omit JSON pack field, got %s", string(raw))
+		}
+		if pack == model.PackPQC && !strings.Contains(string(raw), `"pack":"pqc"`) {
+			t.Fatalf("explicit PackPQC should serialize pack field, got %s", string(raw))
+		}
 	}
 }

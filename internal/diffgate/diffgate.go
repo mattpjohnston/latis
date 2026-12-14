@@ -40,63 +40,95 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 		return nil, err
 	}
 
+	pack := pol.EffectivePack()
+	runPQC := pack.Includes(model.PackPQC)
+	runHardening := pack.Includes(model.PackHardening)
+
 	regressions := []model.Finding{}
 	now := time.Now().UTC()
 	baseTree := gitutil.NewSSHTree(ctx, absRoot, baseRef)
 	headTree := gitutil.NewSSHTree(ctx, absRoot, headRef)
 
-	evalTargets := append(slices.Clone(changed), discoverAffectedSSHParents(changed, baseTree, headTree)...)
+	evalTargets := slices.Clone(changed)
+	if runPQC {
+		evalTargets = append(evalTargets, discoverAffectedSSHParents(changed, baseTree, headTree)...)
+	}
+
+	removedPillars := map[string]hardeningRemovedPillars{}
 
 	for _, rel := range evalTargets {
-		rel = filepath.ToSlash(rel)
+		rel = strings.TrimPrefix(filepath.ToSlash(rel), "./")
 		baseBytes, baseExists := gitutil.ShowFile(ctx, absRoot, baseRef, rel)
 		headBytes, headExists := gitutil.ShowFile(ctx, absRoot, headRef, rel)
-		if !headExists {
+		if !headExists && (!runHardening || !baseExists) {
 			continue
 		}
 
 		var baseAssets, headAssets []model.Asset
-		var baseP model.FilePosture
+		var baseP, headP model.FilePosture
 		if baseExists {
 			baseP, _ = scanner.ScanFileBytesWithTree(rel, baseBytes, pol, &baseAssets, baseTree)
 		}
-		headP, _ := scanner.ScanFileBytesWithTree(rel, headBytes, pol, &headAssets, headTree)
-
-		if baseP.TLS.HasHybridKEX && !headP.TLS.HasHybridKEX {
-			regressions = append(regressions, model.Finding{
-				Fingerprint: policy.Fingerprint(policy.RuleGateTLSDowngrade, rel, "tls-pqc-removed"),
-				RuleID:      policy.RuleGateTLSDowngrade,
-				File:        rel,
-				Line:        firstFindingLine(headP.Findings, 1),
-				Message:     fmt.Sprintf("PQC TLS key exchange (ML-KEM hybrid) removed in %s", rel),
-				Remediation: "Preserve `X25519MLKEM768` (and/or `SecP384r1MLKEM1024`) as the preferred group; if legacy compatibility is required, append classical fallback rather than deleting hybrid groups.",
-				Severity:    model.SeverityError,
-				Posture:     model.PostureQuantumVulnerable,
-			})
-		} else if baseP.TLS.HasTLS13 && !baseP.TLS.HasLegacyTLS && headP.TLS.HasLegacyTLS {
-			regressions = append(regressions, model.Finding{
-				Fingerprint: policy.Fingerprint(policy.RuleGateTLSDowngrade, rel, "tls-version-downgrade"),
-				RuleID:      policy.RuleGateTLSDowngrade,
-				File:        rel,
-				Line:        firstFindingLine(headP.Findings, 1),
-				Message:     fmt.Sprintf("TLS protocol downgraded to allow classical TLS < 1.3 in %s", rel),
-				Remediation: "Keep TLS 1.3 minimum on upgraded endpoints.",
-				Severity:    model.SeverityError,
-				Posture:     model.PostureQuantumVulnerable,
-			})
+		if headExists {
+			headP, _ = scanner.ScanFileBytesWithTree(rel, headBytes, pol, &headAssets, headTree)
 		}
 
-		if baseP.SSH.HasMLKEMKEX && !headP.SSH.HasMLKEMKEX {
-			regressions = append(regressions, model.Finding{
-				Fingerprint: policy.Fingerprint(policy.RuleGateSSHDowngrade, rel, "ssh-pqc-removed"),
-				RuleID:      policy.RuleGateSSHDowngrade,
-				File:        rel,
-				Line:        firstFindingLine(headP.Findings, 1),
-				Message:     fmt.Sprintf("OpenSSH PQC KexAlgorithms removed/downgraded to classical-only in %s", rel),
-				Remediation: "Keep `mlkem768x25519-sha256` first in `KexAlgorithms` (append classical compatibility only if strictly required and waived).",
-				Severity:    model.SeverityError,
-				Posture:     model.PostureQuantumVulnerable,
-			})
+		if !headExists {
+			if runHardening && baseExists {
+				removed, pillarRegs := evaluateHardeningPostureRemoval(rel, baseP, headP)
+				if removed != (hardeningRemovedPillars{}) {
+					removedPillars[rel] = removed
+				}
+				regressions = append(regressions, pillarRegs...)
+			}
+			continue
+		}
+
+		if runPQC {
+			if baseP.TLS.HasHybridKEX && !headP.TLS.HasHybridKEX {
+				regressions = append(regressions, model.Finding{
+					Fingerprint: policy.Fingerprint(policy.RuleGateTLSDowngrade, rel, "tls-pqc-removed"),
+					RuleID:      policy.RuleGateTLSDowngrade,
+					File:        rel,
+					Line:        firstFindingLine(headP.Findings, 1),
+					Message:     fmt.Sprintf("PQC TLS key exchange (ML-KEM hybrid) removed in %s", rel),
+					Remediation: "Preserve `X25519MLKEM768` (and/or `SecP384r1MLKEM1024`) as the preferred group; if legacy compatibility is required, append classical fallback rather than deleting hybrid groups.",
+					Severity:    model.SeverityError,
+					Posture:     model.PostureQuantumVulnerable,
+				})
+			} else if baseP.TLS.HasTLS13 && !baseP.TLS.HasLegacyTLS && headP.TLS.HasLegacyTLS {
+				regressions = append(regressions, model.Finding{
+					Fingerprint: policy.Fingerprint(policy.RuleGateTLSDowngrade, rel, "tls-version-downgrade"),
+					RuleID:      policy.RuleGateTLSDowngrade,
+					File:        rel,
+					Line:        firstFindingLine(headP.Findings, 1),
+					Message:     fmt.Sprintf("TLS protocol downgraded to allow classical TLS < 1.3 in %s", rel),
+					Remediation: "Keep TLS 1.3 minimum on upgraded endpoints.",
+					Severity:    model.SeverityError,
+					Posture:     model.PostureQuantumVulnerable,
+				})
+			}
+
+			if baseP.SSH.HasMLKEMKEX && !headP.SSH.HasMLKEMKEX {
+				regressions = append(regressions, model.Finding{
+					Fingerprint: policy.Fingerprint(policy.RuleGateSSHDowngrade, rel, "ssh-pqc-removed"),
+					RuleID:      policy.RuleGateSSHDowngrade,
+					File:        rel,
+					Line:        firstFindingLine(headP.Findings, 1),
+					Message:     fmt.Sprintf("OpenSSH PQC KexAlgorithms removed/downgraded to classical-only in %s", rel),
+					Remediation: "Keep `mlkem768x25519-sha256` first in `KexAlgorithms` (append classical compatibility only if strictly required and waived).",
+					Severity:    model.SeverityError,
+					Posture:     model.PostureQuantumVulnerable,
+				})
+			}
+		}
+
+		if runHardening && baseExists {
+			removed, pillarRegs := evaluateHardeningPostureRemoval(rel, baseP, headP)
+			if removed != (hardeningRemovedPillars{}) {
+				removedPillars[rel] = removed
+			}
+			regressions = append(regressions, pillarRegs...)
 		}
 
 		baseFPs := map[model.Fingerprint]bool{}
@@ -105,18 +137,35 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 				baseFPs[f.Fingerprint] = true
 			}
 		}
-		alreadyGatedTLSOrSSH := (baseP.TLS.HasHybridKEX && !headP.TLS.HasHybridKEX) || (baseP.SSH.HasMLKEMKEX && !headP.SSH.HasMLKEMKEX)
+		alreadyGatedTLSOrSSH := runPQC && ((baseP.TLS.HasHybridKEX && !headP.TLS.HasHybridKEX) || (baseP.SSH.HasMLKEMKEX && !headP.SSH.HasMLKEMKEX))
+		tfPath := isTerraformHardeningPath(rel)
+
 		for _, f := range headP.Findings {
 			if f.Exempted || (f.IsTest && !pol.FlagTestFiles) || f.Severity == model.SeverityNote {
+				continue
+			}
+			if isHardeningRule(f.RuleID) {
+				// Terraform hardening findings are evaluated across affected directories
+				// via scanner.EvaluateFiles so cross-file WAFv2 associations stay accurate.
+				if !runHardening || tfPath {
+					continue
+				}
+				if isSuppressedByHardeningPostureRemoval(removedPillars[rel], f.RuleID) {
+					continue
+				}
+				if baseFPs[f.Fingerprint] || isWaivedInLedger(ledger, f.Fingerprint, now) {
+					continue
+				}
+				regressions = append(regressions, newHardeningFindingRegression(f))
+				continue
+			}
+			if !runPQC {
 				continue
 			}
 			if alreadyGatedTLSOrSSH && policy.IsSuppressedByKEXDowngradeGate(f.RuleID, f.Subkind) {
 				continue
 			}
-			if baseFPs[f.Fingerprint] {
-				continue
-			}
-			if fb, ok := ledger.Lookup(f.Fingerprint, now); ok && (fb.Status == model.FeedbackFalsePos || fb.Status == model.FeedbackUnimportant) {
+			if baseFPs[f.Fingerprint] || isWaivedInLedger(ledger, f.Fingerprint, now) {
 				continue
 			}
 			regressions = append(regressions, model.Finding{
@@ -132,7 +181,18 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 		}
 	}
 
-	compatIssues := evaluateCrossFileDelta(ctx, absRoot, baseRef, headRef, changed, pol, baseTree, headTree)
+	if runHardening {
+		regressions = append(regressions, evaluateTerraformHardeningDelta(absRoot, changed, pol, ledger, now, baseTree, headTree, removedPillars)...)
+	}
+
+	regressions = dedupeRegressions(regressions)
+
+	compatIssues := []model.Finding{}
+	if runPQC {
+		pqcPol := pol
+		pqcPol.Pack = model.PackPQC
+		compatIssues = evaluateCrossFileDelta(ctx, absRoot, baseRef, headRef, changed, pqcPol, baseTree, headTree)
+	}
 
 	status := model.GatePass
 	if len(regressions) > 0 {
@@ -142,6 +202,7 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 	return &model.DiffResult{
 		Repo:         absRoot,
 		Policy:       string(pol.Profile),
+		Pack:         pack,
 		Range:        gitRange,
 		ElapsedMS:    float64(time.Since(start).Microseconds()) / 1000.0,
 		GateStatus:   status,
@@ -149,6 +210,233 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 		CompatIssues: compatIssues,
 		ChangedFiles: changed,
 	}, nil
+}
+
+type hardeningRemovedPillars struct {
+	waf       bool
+	access    bool
+	apiSchema bool
+}
+
+func isHardeningRule(rule model.RuleID) bool {
+	switch rule {
+	case policy.RuleHardeningWAF,
+		policy.RuleHardeningAccess,
+		policy.RuleHardeningAPISchema,
+		policy.RuleHardeningExposureDrift:
+		return true
+	default:
+		return false
+	}
+}
+
+func isTerraformHardeningPath(rel string) bool {
+	ext := strings.ToLower(path.Ext(filepath.ToSlash(rel)))
+	return ext == ".tf" || ext == ".hcl"
+}
+
+func isSuppressedByHardeningPostureRemoval(removed hardeningRemovedPillars, rule model.RuleID) bool {
+	switch rule {
+	case policy.RuleHardeningWAF:
+		return removed.waf
+	case policy.RuleHardeningAccess:
+		return removed.access
+	case policy.RuleHardeningAPISchema:
+		return removed.apiSchema
+	default:
+		return false
+	}
+}
+
+func isWaivedInLedger(ledger *policy.FeedbackLedger, fp model.Fingerprint, now time.Time) bool {
+	if ledger == nil {
+		return false
+	}
+	fb, ok := ledger.Lookup(fp, now)
+	return ok && (fb.Status == model.FeedbackFalsePos || fb.Status == model.FeedbackUnimportant)
+}
+
+func evaluateHardeningPostureRemoval(rel string, baseP, headP model.FilePosture) (hardeningRemovedPillars, []model.Finding) {
+	var removed hardeningRemovedPillars
+	var regs []model.Finding
+
+	if baseP.Hardening.HasWAFOrRateLimit && !headP.Hardening.HasWAFOrRateLimit {
+		removed.waf = true
+		regs = append(regs, model.Finding{
+			Fingerprint: policy.Fingerprint(policy.RuleGateHardeningRegression, rel, "hardening-waf-removed"),
+			RuleID:      policy.RuleGateHardeningRegression,
+			File:        rel,
+			Line:        firstRuleFindingLine(headP.Findings, policy.RuleHardeningWAF, 1),
+			Message:     fmt.Sprintf("WAF or rate-limiting hardening control removed in %s", rel),
+			Remediation: "Preserve WAF attachment or explicit request rate-limiting controls on internet-facing listeners and gateways.",
+			Severity:    model.SeverityError,
+			Posture:     model.PostureQuantumVulnerable,
+		})
+	}
+
+	if baseP.Hardening.HasStrictAuthOrMTLS && !headP.Hardening.HasStrictAuthOrMTLS {
+		removed.access = true
+		regs = append(regs, model.Finding{
+			Fingerprint: policy.Fingerprint(policy.RuleGateHardeningRegression, rel, "hardening-access-removed"),
+			RuleID:      policy.RuleGateHardeningRegression,
+			File:        rel,
+			Line:        firstRuleFindingLine(headP.Findings, policy.RuleHardeningAccess, 1),
+			Message:     fmt.Sprintf("Strict access control, mTLS, or restricted ingress hardening removed in %s", rel),
+			Remediation: "Preserve strict mTLS/identity authentication, least-privilege IAM policies, and restricted ingress CIDRs.",
+			Severity:    model.SeverityError,
+			Posture:     model.PostureQuantumVulnerable,
+		})
+	}
+
+	if baseP.Hardening.HasStrictAPISchema && !headP.Hardening.HasStrictAPISchema {
+		removed.apiSchema = true
+		regs = append(regs, model.Finding{
+			Fingerprint: policy.Fingerprint(policy.RuleGateHardeningRegression, rel, "hardening-api-schema-removed"),
+			RuleID:      policy.RuleGateHardeningRegression,
+			File:        rel,
+			Line:        firstRuleFindingLine(headP.Findings, policy.RuleHardeningAPISchema, 1),
+			Message:     fmt.Sprintf("Strict API schema, authentication, or HTTPS transport hardening removed in %s", rel),
+			Remediation: "Preserve explicit API security schemes, strict request body schemas (with additionalProperties: false), and HTTPS server URLs.",
+			Severity:    model.SeverityError,
+			Posture:     model.PostureQuantumVulnerable,
+		})
+	}
+
+	return removed, regs
+}
+
+func newHardeningFindingRegression(f model.Finding) model.Finding {
+	posture := f.Posture
+	if !posture.IsValid() {
+		posture = model.PostureQuantumVulnerable
+	}
+	return model.Finding{
+		Fingerprint: policy.Fingerprint(policy.RuleGateHardeningRegression, f.File, string(f.Fingerprint)),
+		RuleID:      policy.RuleGateHardeningRegression,
+		File:        f.File,
+		Line:        f.Line,
+		Message:     fmt.Sprintf("New hardening violation introduced (%s): %s", f.RuleID, f.Message),
+		Remediation: f.Remediation,
+		Severity:    model.SeverityError,
+		Posture:     posture,
+	}
+}
+
+// evaluateTerraformHardeningDelta evaluates affected Terraform directories across base vs head
+// using scanner.EvaluateFiles so cross-file aws_wafv2_web_acl_association and throttling checks
+// detect sibling-file deletions without false-flagging protected ALBs/API Gateways.
+func evaluateTerraformHardeningDelta(
+	repoRoot string,
+	changed []string,
+	pol policy.Policy,
+	ledger *policy.FeedbackLedger,
+	now time.Time,
+	baseTree, headTree *gitutil.SSHTree,
+	removedPillars map[string]hardeningRemovedPillars,
+) []model.Finding {
+	dirSet := map[string]bool{}
+	for _, c := range changed {
+		norm := strings.TrimPrefix(filepath.ToSlash(c), "./")
+		if isTerraformHardeningPath(norm) {
+			dirSet[path.Dir(norm)] = true
+		}
+	}
+	if len(dirSet) == 0 {
+		return nil
+	}
+
+	basePaths, err := baseTree.ListPaths()
+	if err != nil {
+		return nil
+	}
+	headPaths, err := headTree.ListPaths()
+	if err != nil {
+		return nil
+	}
+
+	dirs := make([]string, 0, len(dirSet))
+	for d := range dirSet {
+		dirs = append(dirs, d)
+	}
+	sort.Strings(dirs)
+
+	tfPol := pol
+	tfPol.Pack = model.PackHardening
+
+	var regs []model.Finding
+	for _, dir := range dirs {
+		baseFiles := collectTerraformDirFiles(dir, basePaths, baseTree)
+		headFiles := collectTerraformDirFiles(dir, headPaths, headTree)
+
+		baseRes := scanner.EvaluateFiles(repoRoot, baseFiles, tfPol, ledger, now)
+		headRes := scanner.EvaluateFiles(repoRoot, headFiles, tfPol, ledger, now)
+
+		baseFPs := make(map[model.Fingerprint]bool, len(baseRes.ActiveFindings))
+		for _, f := range baseRes.ActiveFindings {
+			baseFPs[f.Fingerprint] = true
+		}
+
+		for _, f := range headRes.ActiveFindings {
+			if f.Severity == model.SeverityNote || !isHardeningRule(f.RuleID) {
+				continue
+			}
+			if baseFPs[f.Fingerprint] {
+				continue
+			}
+			if isSuppressedByHardeningPostureRemoval(removedPillars[f.File], f.RuleID) {
+				continue
+			}
+			regs = append(regs, newHardeningFindingRegression(f))
+		}
+	}
+	return regs
+}
+
+func collectTerraformDirFiles(dir string, paths []string, tree *gitutil.SSHTree) map[string][]byte {
+	out := map[string][]byte{}
+	for _, p := range paths {
+		if !isTerraformHardeningPath(p) || path.Dir(p) != dir {
+			continue
+		}
+		data, isSymlink, _, err := tree.ReadEntry(p)
+		if err != nil || isSymlink {
+			continue
+		}
+		out[p] = data
+	}
+	return out
+}
+
+type regressionKey struct {
+	ruleID model.RuleID
+	file   string
+	fp     model.Fingerprint
+}
+
+func dedupeRegressions(in []model.Finding) []model.Finding {
+	if len(in) <= 1 {
+		return in
+	}
+	seen := make(map[regressionKey]bool, len(in))
+	out := make([]model.Finding, 0, len(in))
+	for _, f := range in {
+		k := regressionKey{ruleID: f.RuleID, file: f.File, fp: f.Fingerprint}
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, f)
+	}
+	return out
+}
+
+func firstRuleFindingLine(findings []model.Finding, rule model.RuleID, fallback int) int {
+	for _, f := range findings {
+		if f.RuleID == rule && f.Line > 0 {
+			return f.Line
+		}
+	}
+	return fallback
 }
 
 func isSSHParentConfigName(rel string) bool {
