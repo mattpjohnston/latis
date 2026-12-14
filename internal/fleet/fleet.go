@@ -24,10 +24,14 @@ import (
 	"github.com/mattpjohnston/latis/internal/scanner"
 )
 
-const (
-	installGateStepID = "install-gate"
-	installGateBranch = "pqc/install-gate"
-)
+const installGateStepID = "install-gate"
+
+func installGateBranchForPack(pack model.PackID) string {
+	if pack == model.PackHardening {
+		return "harden/install-gate"
+	}
+	return "pqc/install-gate"
+}
 
 // Run orchestrates multi-repository scanning, endpoint discovery/probing, CycloneDX/DuckDB
 // estate rollup, optional wave-budgeted remediation, resumable checkpointing, and centralized PR tracking.
@@ -55,6 +59,9 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	}
 	if opts.ProbeInsecure && !opts.ProbeLive {
 		return nil, errors.New("--probe-insecure requires --probe-live")
+	}
+	if opts.ProbeVantage != "" && !opts.ProbeVantage.IsValid() {
+		return nil, fmt.Errorf("invalid --probe-vantage %q (valid: external, internal)", opts.ProbeVantage)
 	}
 	if (opts.OpenPRs || opts.InstallGate) && !opts.Migrate {
 		return nil, errors.New("--open-prs and --install-gate require --migrate")
@@ -277,7 +284,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		}
 
 		sarifRel := path.Join("sarif", tgt.ID+".sarif")
-		sarifBytes, sarifErr := output.RenderSARIF(scanRes.ActiveFindings, version)
+		sarifBytes, sarifErr := output.RenderSARIFForPack(scanRes.ActiveFindings, version, pol.EffectivePack())
 		if sarifErr != nil {
 			return nil, fmt.Errorf("render repo %s SARIF: %w", tgt.ID, sarifErr)
 		}
@@ -302,7 +309,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		}
 
 		if opts.DiscoverEndpoints {
-			discovered, discErr := probe.Discover(tgt.Path)
+			discovered, discErr := (probe.DiscoverOptions{Pack: pol.EffectivePack()}).Discover(tgt.Path)
 			if discErr != nil {
 				rc.Status = RepoFailed
 				rc.StalledHeadSHA = headSHA
@@ -332,6 +339,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 					Timeout:            opts.ProbeTimeout,
 					Concurrency:        opts.ProbeConcurrency,
 					Discovered:         discovered,
+					Vantage:            opts.ProbeVantage,
 				}, pol)
 				if pErr != nil {
 					rc.Status = RepoFailed
@@ -370,7 +378,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 					ps.CBOMPath = liveCBOMRel
 
 					liveSARIFRel := path.Join("sarif", "live", tgt.ID+".sarif")
-					liveSARIFBytes, sErr := output.RenderSARIF(pRep.Scan.ActiveFindings, version)
+					liveSARIFBytes, sErr := output.RenderSARIFForPack(pRep.Scan.ActiveFindings, version, pol.EffectivePack())
 					if sErr != nil {
 						return nil, fmt.Errorf("render repo %s live SARIF: %w", tgt.ID, sErr)
 					}
@@ -519,7 +527,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 
 			effMaxWave := effectiveMaxWave(opts.Budget.MaxWave, w.target.Wave)
 			migSum, finalStatus, ranStep, detailMsg, migErr := executeBudgetedRepoMigration(
-				ctx, opts, absStateDir, ckpt, w.target, w.pol, repoSteps, effMaxWave, resumed && w.priorMatchedContext, nowFn,
+				ctx, opts, absStateDir, ckpt, w.target, w.pol, w.headSHA, repoSteps, effMaxWave, resumed, nowFn,
 			)
 			if w.priorStalled && !ranStep && migErr == nil && finalStatus == RepoBudgetDeferred {
 				// Budget ran out before any migration step on this stalled repo could be retried
@@ -627,44 +635,71 @@ func effectivePack(p model.PackID) model.PackID {
 	return p
 }
 
-// canSkipRepoForRun layers run-mode checks (base branch, pack, --open-prs upgrade, and --install-gate)
-// over Checkpoint.CanSkipRepo without altering CanSkipRepo's exported contract.
+func trackedPRMatchesContext(pr TrackedPR, wantPolicy string, wantPack model.PackID, wantHeadSHA string) bool {
+	return pr.Pack != "" &&
+		effectivePack(pr.Pack) == effectivePack(wantPack) &&
+		pr.Policy == wantPolicy &&
+		wantHeadSHA != "" &&
+		pr.BaseCommitSHA == wantHeadSHA
+}
+
+// canSkipRepoForRun layers run-mode checks (live probe freshness, endpoint discovery,
+// base branch, pack, --open-prs upgrade, and --install-gate) over Checkpoint.CanSkipRepo
+// without altering CanSkipRepo's exported contract.
 func canSkipRepoForRun(ctx context.Context, ckpt *Checkpoint, tgt RepoTarget, headSHA, absStateDir string, opts Options) bool {
+	// Live network reachability and exposure drift cannot be proven from any cached past run.
+	if opts.ProbeLive {
+		return false
+	}
 	if !ckpt.CanSkipRepo(tgt.ID, headSHA, tgt.Policy, absStateDir, opts.Migrate) {
 		return false
 	}
 	prev := ckpt.Repos[tgt.ID]
+	if opts.DiscoverEndpoints && prev.Probe == nil {
+		return false
+	}
 	if prev.BaseBranch != tgt.BaseBranch {
 		return false
 	}
-	if effectivePack(prev.Pack) != effectivePack(tgt.Pack) {
+	wantPack := effectivePack(tgt.Pack)
+	if effectivePack(prev.Pack) != wantPack {
 		return false
 	}
 	if opts.Migrate && !opts.DryRun && prev.PlanSteps > 0 {
-		if opts.OpenPRs {
-			nonGatePRs := 0
-			for _, pr := range ckpt.PRs {
-				if pr.RepoID != tgt.ID || pr.StepID == installGateStepID {
-					continue
-				}
-				nonGatePRs++
-				if pr.Status == PRStatusLocalBranch || pr.Status == PRStatusClosed {
-					return false
-				}
+		matchingNonGatePRs := 0
+		for _, pr := range ckpt.PRs {
+			if pr.RepoID != tgt.ID || pr.StepID == installGateStepID {
+				continue
 			}
-			if nonGatePRs == 0 {
+			if !trackedPRMatchesContext(pr, tgt.Policy, wantPack, headSHA) {
+				continue
+			}
+			if pr.Status == PRStatusClosed || (opts.OpenPRs && pr.Status == PRStatusLocalBranch) {
 				return false
 			}
+			if pr.CommitSHA == "" || !gitBranchMatchesCommit(ctx, tgt.Path, pr.Branch, pr.CommitSHA, pr.VerifiedTreeSHA) {
+				return false
+			}
+			matchingNonGatePRs++
+		}
+		if matchingNonGatePRs == 0 {
+			return false
+		}
+		if prev.Migrate != nil && prev.Migrate.StepsVerified > 0 && matchingNonGatePRs < prev.Migrate.StepsVerified {
+			return false
 		}
 		if opts.InstallGate {
 			gateKey := PRKey(tgt.ID, installGateStepID)
+			wantGateBranch := installGateBranchForPack(wantPack)
 			prevGate, ok := ckpt.PRs[gateKey]
 			if !ok ||
-				prevGate.Branch != installGateBranch ||
+				prevGate.Branch != wantGateBranch ||
+				prevGate.BaseBranch != tgt.BaseBranch ||
+				!trackedPRMatchesContext(prevGate, tgt.Policy, wantPack, headSHA) ||
 				prevGate.Status == PRStatusClosed ||
 				(opts.OpenPRs && prevGate.Status == PRStatusLocalBranch) ||
 				prevGate.CommitSHA == "" ||
-				!gitBranchMatchesCommit(ctx, tgt.Path, installGateBranch, prevGate.CommitSHA, "") {
+				!gitBranchMatchesCommit(ctx, tgt.Path, wantGateBranch, prevGate.CommitSHA, "") {
 				return false
 			}
 		}
@@ -792,9 +827,10 @@ func executeBudgetedRepoMigration(
 	ckpt *Checkpoint,
 	tgt RepoTarget,
 	pol policy.Policy,
+	headSHA string,
 	repoSteps []plan.Step,
 	effMaxWave int,
-	canTrustPriorPRs bool,
+	resumed bool,
 	nowFn func() time.Time,
 ) (*MigrateSummary, RepoStatus, bool, string, error) {
 	var (
@@ -812,18 +848,23 @@ func executeBudgetedRepoMigration(
 		verifiedIDs       = map[string]bool{}
 	)
 
-	// Pre-populate already-verified steps ONLY on --resume when the repo HEAD, policy,
-	// and base branch match the prior checkpoint, the tracked PR branch matches step.Branch
-	// and is not closed, --open-prs is not upgrading a local-only branch, and refs/heads/<branch>
-	// resolves to the exact previously verified commit and tree SHAs.
-	if canTrustPriorPRs && !opts.DryRun {
+	wantPack := pol.EffectivePack()
+	wantGateBranch := installGateBranchForPack(wantPack)
+
+	// Pre-populate already-verified steps ONLY on --resume by validating each TrackedPR
+	// receipt independently (policy, pack, base HEAD SHA, branch, base branch, non-closed
+	// status, --open-prs upgrade requirement, and live git ref/tree match).
+	if resumed && !opts.DryRun {
 		for _, step := range repoSteps {
 			key := PRKey(tgt.ID, step.ID)
 			prevPR, ok := ckpt.PRs[key]
 			if !ok {
 				continue
 			}
-			if prevPR.Branch != step.Branch || prevPR.Status == PRStatusClosed {
+			if !trackedPRMatchesContext(prevPR, tgt.Policy, wantPack, headSHA) {
+				continue
+			}
+			if prevPR.Branch != step.Branch || prevPR.BaseBranch != step.BaseBranch || prevPR.Status == PRStatusClosed {
 				continue
 			}
 			if opts.OpenPRs && prevPR.Status == PRStatusLocalBranch {
@@ -841,13 +882,15 @@ func executeBudgetedRepoMigration(
 	gateKey := PRKey(tgt.ID, installGateStepID)
 	if !opts.InstallGate || opts.DryRun {
 		gateHandled = true
-	} else if canTrustPriorPRs {
+	} else if resumed {
 		if prevGate, ok := ckpt.PRs[gateKey]; ok &&
-			prevGate.Branch == installGateBranch &&
+			prevGate.Branch == wantGateBranch &&
+			prevGate.BaseBranch == tgt.BaseBranch &&
+			trackedPRMatchesContext(prevGate, tgt.Policy, wantPack, headSHA) &&
 			prevGate.Status != PRStatusClosed &&
 			(!opts.OpenPRs || prevGate.Status != PRStatusLocalBranch) &&
 			prevGate.CommitSHA != "" &&
-			gitBranchMatchesCommit(ctx, tgt.Path, installGateBranch, prevGate.CommitSHA, "") {
+			gitBranchMatchesCommit(ctx, tgt.Path, wantGateBranch, prevGate.CommitSHA, "") {
 			gateHandled = true
 		}
 	}
@@ -864,12 +907,12 @@ func executeBudgetedRepoMigration(
 	if !gateHandled && hasInWaveStep {
 		if opts.OpenPRs && opts.Budget.MaxOpenPRs > 0 {
 			prevGate, existed := ckpt.PRs[gateKey]
-			alreadyOpened := existed && prevGate.Status == PRStatusOpened
+			alreadyOpened := existed && prevGate.Status == PRStatusOpened && prevGate.Branch == wantGateBranch
 			if !alreadyOpened && (ckpt.CountOpenedPRs() >= opts.Budget.MaxOpenPRs || ckpt.Usage.PRsOpened >= opts.Budget.MaxOpenPRs) {
 				return nil, RepoBudgetDeferred, false, "", nil
 			}
 		}
-		logFleetProgress(opts.Progress, "latis fleet: [%s] installing PQC downgrade gate (%s)", tgt.ID, installGateBranch)
+		logFleetProgress(opts.Progress, "latis fleet: [%s] installing downgrade gate (%s, pack=%s)", tgt.ID, wantGateBranch, wantPack)
 		gateRep, gateErr := migrate.Run(ctx, migrate.Options{
 			RepoRoot:        tgt.Path,
 			Policy:          pol,
@@ -892,7 +935,7 @@ func executeBudgetedRepoMigration(
 
 		gateBranch := gateRep.InstallGateBranch
 		if gateBranch == "" {
-			gateBranch = installGateBranch
+			gateBranch = wantGateBranch
 		}
 		gateStatus := PRStatusLocalBranch
 		if strings.TrimSpace(gateRep.InstallGatePRURL) != "" {
@@ -901,16 +944,19 @@ func executeBudgetedRepoMigration(
 			gateStatus = PRStatusOpened
 		}
 		newlyOpened, upErr := ckpt.UpsertPR(TrackedPR{
-			RepoID:     tgt.ID,
-			RepoPath:   tgt.Path,
-			StepID:     installGateStepID,
-			Wave:       0,
-			Branch:     gateBranch,
-			BaseBranch: tgt.BaseBranch,
-			CommitSHA:  gateRep.InstallGateCommitSHA,
-			PRURL:      gateRep.InstallGatePRURL,
-			Status:     gateStatus,
-			UpdatedAt:  nowFn().UTC().Format(time.RFC3339),
+			RepoID:        tgt.ID,
+			RepoPath:      tgt.Path,
+			Policy:        tgt.Policy,
+			Pack:          wantPack,
+			BaseCommitSHA: headSHA,
+			StepID:        installGateStepID,
+			Wave:          0,
+			Branch:        gateBranch,
+			BaseBranch:    tgt.BaseBranch,
+			CommitSHA:     gateRep.InstallGateCommitSHA,
+			PRURL:         gateRep.InstallGatePRURL,
+			Status:        gateStatus,
+			UpdatedAt:     nowFn().UTC().Format(time.RFC3339),
 		})
 		if upErr != nil {
 			partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
@@ -1022,6 +1068,9 @@ func executeBudgetedRepoMigration(
 				newlyOpened, upErr := ckpt.UpsertPR(TrackedPR{
 					RepoID:          tgt.ID,
 					RepoPath:        tgt.Path,
+					Policy:          tgt.Policy,
+					Pack:            wantPack,
+					BaseCommitSHA:   headSHA,
 					StepID:          sr.ID,
 					Wave:            sr.Wave,
 					Branch:          sr.Branch,

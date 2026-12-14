@@ -179,7 +179,7 @@ func VerifyFileRemediationWithTree(
 		}
 	}
 
-	if msg := verifyHardeningRemediation(rel, headBytes, basePosture, headPosture, ruleSet, scanPol); msg != "" {
+	if msg := verifyHardeningRemediation(rel, baseBytes, headBytes, basePosture, headPosture, ruleSet, scanPol); msg != "" {
 		return msg
 	}
 

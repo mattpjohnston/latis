@@ -640,8 +640,27 @@ func executeStep(
 	return sRep
 }
 
+func installGateBranchForPack(pack model.PackID) string {
+	if pack == model.PackHardening {
+		return "harden/install-gate"
+	}
+	return "pqc/install-gate"
+}
+
+func installGateCommitTitle(pack model.PackID) string {
+	switch pack {
+	case model.PackHardening:
+		return "ci: install Latis hardening downgrade gate"
+	case model.PackAll:
+		return "ci: install Latis PQC & hardening downgrade gate"
+	default:
+		return "ci: install Latis PQC downgrade gate"
+	}
+}
+
 func runInstallGate(ctx context.Context, opts Options, report *Report) error {
-	const gateBranch = "pqc/install-gate"
+	pack := opts.Policy.EffectivePack()
+	gateBranch := installGateBranchForPack(pack)
 	var priorSHA string
 	if gitRefExists(ctx, opts.RepoRoot, gateBranch) {
 		priorSHA, _ = gitRevParse(ctx, opts.RepoRoot, gateBranch)
@@ -661,14 +680,15 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 		return fmt.Errorf("create worktree for %s: %w", gateBranch, addErr)
 	}
 
-	written, err := adapters.Init(wtDir, "github-actions")
+	written, err := adapters.InitForPack(wtDir, "github-actions", string(pack))
 	if err != nil {
 		gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
 		gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, gateBranch, priorSHA)
 		return fmt.Errorf("install gate via latis init: %w", err)
 	}
 
-	committed, err := gitCommitWorkingTree(ctx, wtDir, "ci: install Latis PQC downgrade gate")
+	commitTitle := installGateCommitTitle(pack)
+	committed, err := gitCommitWorkingTree(ctx, wtDir, commitTitle)
 	if err != nil {
 		gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
 		gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, gateBranch, priorSHA)
@@ -696,7 +716,7 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 			gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, gateBranch, priorSHA)
 			return fmt.Errorf("installed gate failed diff check: %s", diffChk.Error)
 		}
-		prURL, prErr := openGatePullRequest(ctx, opts.RepoRoot, opts.BaseBranch, gateBranch, gateCommitSHA, written)
+		prURL, prErr := openGatePullRequest(ctx, opts.RepoRoot, opts.BaseBranch, gateBranch, gateCommitSHA, commitTitle, written)
 		if prErr != nil {
 			return prErr
 		}

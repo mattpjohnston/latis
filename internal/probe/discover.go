@@ -3,6 +3,7 @@ package probe
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net"
@@ -63,6 +64,18 @@ type DiscoveredTarget struct {
 	SourceKind       string              `json:"source_kind"` // nginx | haproxy | envoy | traefik | k8s-ingress | terraform | cloudformation | ssh | jwks
 	Line             int                 `json:"line,omitempty"`
 	DeclaredExposure model.ExposureClass `json:"declared_exposure,omitempty"`
+	ExposureLayer    string              `json:"exposure_layer,omitempty"` // transport | http-acl (defaults to transport)
+}
+
+// DiscoverOptions configures pack-aware repository endpoint discovery.
+type DiscoverOptions struct {
+	// Pack selects pack-aware discovery rules. When Pack includes PackHardening,
+	// explicit non-redirecting cleartext HTTP Nginx listeners are included so live
+	// probing can confirm cleartext exposure on the wire.
+	Pack model.PackID
+	// IncludeCleartextHTTP explicitly enables discovery of non-redirecting cleartext
+	// HTTP listeners regardless of Pack.
+	IncludeCleartextHTTP bool
 }
 
 type discoverExtractorFunc func(relPath string, data []byte) []DiscoveredTarget
@@ -89,6 +102,17 @@ var discoverRegistry = []discoverExtractor{
 // extractors across proxy, Kubernetes, Terraform, CloudFormation, and SSH configs,
 // and returns normalized, validated, deterministically deduplicated targets sorted by (Kind, Addr).
 func Discover(rootDir string) ([]DiscoveredTarget, error) {
+	return (DiscoverOptions{}).Discover(rootDir)
+}
+
+// Discover walks rootDir using opts through a symlink-confined os.Root and returns
+// normalized, validated, deterministically deduplicated targets sorted by (Kind, Addr).
+func (opts DiscoverOptions) Discover(rootDir string) ([]DiscoveredTarget, error) {
+	if opts.Pack != "" && !opts.Pack.IsValid() {
+		return nil, fmt.Errorf("invalid discovery pack %q (valid: pqc, hardening, all)", opts.Pack)
+	}
+	includeCleartext := opts.IncludeCleartextHTTP || opts.Pack.Includes(model.PackHardening)
+
 	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
 		return nil, err
@@ -152,7 +176,12 @@ func Discover(rootDir string) ([]DiscoveredTarget, error) {
 				})
 				continue
 			}
-			extracted := ext.extract(relSlash, stripped)
+			var extracted []DiscoveredTarget
+			if ext.kind == "nginx" && includeCleartext {
+				extracted = extractNginxTargetsWithOptions(relSlash, stripped, true)
+			} else {
+				extracted = ext.extract(relSlash, stripped)
+			}
 			for i := range extracted {
 				if !extracted[i].DeclaredExposure.IsValid() {
 					extracted[i].DeclaredExposure = classifyTargetHostExposure(extracted[i].Target)
@@ -188,29 +217,35 @@ func deduplicateDiscoveredTargets(in []DiscoveredTarget) []DiscoveredTarget {
 	if len(in) == 0 {
 		return []DiscoveredTarget{}
 	}
-	for i := range in {
-		in[i].DeclaredExposure = normalizeExposureClass(in[i].DeclaredExposure)
-	}
-	sort.Slice(in, func(i, j int) bool {
-		if in[i].Target.Kind != in[j].Target.Kind {
-			return in[i].Target.Kind < in[j].Target.Kind
-		}
-		if in[i].Target.Addr != in[j].Target.Addr {
-			return in[i].Target.Addr < in[j].Target.Addr
-		}
-		return shouldPreferDiscovered(in[i], in[j])
-	})
-
-	out := make([]DiscoveredTarget, 0, len(in))
-	seen := make(map[string]bool, len(in))
+	byKey := make(map[string]DiscoveredTarget, len(in))
 	for _, item := range in {
-		key := item.Target.String()
-		if seen[key] {
+		item.DeclaredExposure = normalizeExposureClass(item.DeclaredExposure)
+		item.ExposureLayer = effectiveExposureLayer(item.ExposureLayer)
+		key := item.Target.CanonicalKey()
+		if key == "" {
 			continue
 		}
-		seen[key] = true
+		if prev, exists := byKey[key]; exists {
+			if !shouldPreferDiscovered(item, prev) {
+				continue
+			}
+		}
+		byKey[key] = item
+	}
+
+	out := make([]DiscoveredTarget, 0, len(byKey))
+	for _, item := range byKey {
 		out = append(out, item)
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Target.Kind != out[j].Target.Kind {
+			return out[i].Target.Kind < out[j].Target.Kind
+		}
+		if out[i].Target.Addr != out[j].Target.Addr {
+			return out[i].Target.Addr < out[j].Target.Addr
+		}
+		return out[i].Target.CanonicalKey() < out[j].Target.CanonicalKey()
+	})
 	return out
 }
 
@@ -412,6 +447,10 @@ func stripAddressPrefix(raw string) (string, bool) {
 // --- 1. Nginx extractor (nginx-go-crossplane) ---
 
 func extractNginxTargets(relPath string, data []byte) []DiscoveredTarget {
+	return extractNginxTargetsWithOptions(relPath, data, false)
+}
+
+func extractNginxTargetsWithOptions(relPath string, data []byte, includeCleartext bool) []DiscoveredTarget {
 	opts := &crossplane.ParseOptions{
 		SingleFile:                true,
 		StopParsingOnError:        false,
@@ -432,25 +471,25 @@ func extractNginxTargets(relPath string, data []byte) []DiscoveredTarget {
 	}
 	var out []DiscoveredTarget
 	for _, cfg := range payload.Config {
-		walkNginxBlocks(cfg.Parsed, relPath, &out)
+		walkNginxBlocks(cfg.Parsed, relPath, includeCleartext, &out)
 	}
 	return out
 }
 
-func walkNginxBlocks(list crossplane.Directives, relPath string, out *[]DiscoveredTarget) {
+func walkNginxBlocks(list crossplane.Directives, relPath string, includeCleartext bool, out *[]DiscoveredTarget) {
 	for _, d := range list {
 		if d == nil || d.IsComment() || !d.IsBlock() {
 			continue
 		}
 		if strings.EqualFold(d.Directive, "server") {
-			extractNginxServerBlock(d.Block, relPath, out)
+			extractNginxServerBlock(d.Block, relPath, includeCleartext, out)
 			continue
 		}
-		walkNginxBlocks(d.Block, relPath, out)
+		walkNginxBlocks(d.Block, relPath, includeCleartext, out)
 	}
 }
 
-func extractNginxServerBlock(block crossplane.Directives, relPath string, out *[]DiscoveredTarget) {
+func extractNginxServerBlock(block crossplane.Directives, relPath string, includeCleartext bool, out *[]DiscoveredTarget) {
 	type namedHost struct {
 		host string
 		line int
@@ -458,8 +497,10 @@ func extractNginxServerBlock(block crossplane.Directives, relPath string, out *[
 	var (
 		serverNames          []namedHost
 		sslPorts             []string
+		plainPorts           []string
 		nonHTTPPorts         []string
 		seenSSLPort          = map[string]bool{}
+		seenPlainPort        = map[string]bool{}
 		seenPort             = map[string]bool{}
 		portHasPublicListen  = map[string]bool{}
 		portHasPrivateListen = map[string]bool{}
@@ -492,6 +533,10 @@ func extractNginxServerBlock(block crossplane.Directives, relPath string, out *[
 					seenSSLPort[port] = true
 					sslPorts = append(sslPorts, port)
 				}
+				if !isSSL && !seenPlainPort[port] {
+					seenPlainPort[port] = true
+					plainPorts = append(plainPorts, port)
+				}
 				if port != "80" && !seenPort[port] {
 					seenPort[port] = true
 					nonHTTPPorts = append(nonHTTPPorts, port)
@@ -510,37 +555,141 @@ func extractNginxServerBlock(block crossplane.Directives, relPath string, out *[
 		}
 	}
 
-	var tlsPorts []string
+	var probePorts []string
+	addedPort := map[string]bool{}
+	appendPorts := func(ports []string) {
+		for _, p := range ports {
+			if !addedPort[p] {
+				addedPort[p] = true
+				probePorts = append(probePorts, p)
+			}
+		}
+	}
+
 	switch {
 	case len(sslPorts) > 0:
-		tlsPorts = sslPorts
+		appendPorts(sslPorts)
 	case hasSSLConfig && len(nonHTTPPorts) > 0:
-		tlsPorts = nonHTTPPorts
+		appendPorts(nonHTTPPorts)
 	case hasSSLConfig:
-		tlsPorts = []string{"443"}
-	default:
+		appendPorts([]string{"443"})
+	}
+	if includeCleartext && len(plainPorts) > 0 && !nginxServerRedirectsToHTTPS(block) {
+		appendPorts(plainPorts)
+	}
+	if len(probePorts) == 0 {
 		return
 	}
 
 	serverACLPrivate := nginxBlockRestrictsToPrivate(block) || nginxAllLocationsRestrictToPrivate(block)
 
 	for _, sn := range serverNames {
-		for _, port := range tlsPorts {
+		for _, port := range probePorts {
 			if dt, ok := buildDiscoveredTarget(TargetTLS, sn.host, port, relPath, "nginx", sn.line); ok {
 				switch {
-				case serverACLPrivate:
-					dt.DeclaredExposure = model.ExposurePrivate
 				case portHasPrivateListen[port] && !portHasPublicListen[port]:
 					dt.DeclaredExposure = model.ExposurePrivate
+					dt.ExposureLayer = ExposureLayerTransport
+				case serverACLPrivate:
+					dt.DeclaredExposure = model.ExposurePrivate
+					if portHasPublicListen[port] || (!portHasPrivateListen[port] && classifyHostExposure(sn.host) != model.ExposurePrivate) {
+						dt.ExposureLayer = ExposureLayerHTTPACL
+					} else {
+						dt.ExposureLayer = ExposureLayerTransport
+					}
 				case portHasPublicListen[port]:
 					dt.DeclaredExposure = model.ExposurePublic
+					dt.ExposureLayer = ExposureLayerTransport
 				default:
 					dt.DeclaredExposure = classifyHostExposure(sn.host)
+					dt.ExposureLayer = ExposureLayerTransport
 				}
 				*out = append(*out, dt)
 			}
 		}
 	}
+}
+
+func nginxServerRedirectsToHTTPS(block crossplane.Directives) bool {
+	hasRootRedirect := false
+	hasNonRedirectLocation := false
+	for _, d := range block {
+		if d == nil || d.IsComment() {
+			continue
+		}
+		if !d.IsBlock() {
+			if nginxDirectiveRedirectsToHTTPS(d) {
+				return true
+			}
+			continue
+		}
+		switch strings.ToLower(d.Directive) {
+		case "if":
+			cond := strings.ToLower(strings.Join(d.Args, " "))
+			if strings.Contains(cond, "$scheme") || strings.Contains(cond, "$https") || strings.Contains(cond, "$http_x_forwarded_proto") {
+				if nginxBlockHasHTTPSRedirect(d.Block) {
+					return true
+				}
+			}
+		case "location":
+			if nginxBlockHasHTTPSRedirect(d.Block) {
+				for _, arg := range d.Args {
+					if strings.TrimSpace(arg) == "/" {
+						hasRootRedirect = true
+						break
+					}
+				}
+			} else if !nginxLocationIsACMEChallenge(d.Args) {
+				hasNonRedirectLocation = true
+			}
+		}
+	}
+	return hasRootRedirect && !hasNonRedirectLocation
+}
+
+func nginxBlockHasHTTPSRedirect(block crossplane.Directives) bool {
+	for _, d := range block {
+		if d == nil || d.IsComment() || d.IsBlock() {
+			continue
+		}
+		if nginxDirectiveRedirectsToHTTPS(d) {
+			return true
+		}
+	}
+	return false
+}
+
+func nginxDirectiveRedirectsToHTTPS(d *crossplane.Directive) bool {
+	if d == nil || len(d.Args) < 2 {
+		return false
+	}
+	switch strings.ToLower(d.Directive) {
+	case "return":
+		switch strings.TrimSpace(d.Args[0]) {
+		case "301", "302", "307", "308":
+			return strings.HasPrefix(strings.ToLower(strings.TrimSpace(d.Args[1])), "https://")
+		}
+	case "rewrite":
+		target := strings.ToLower(strings.TrimSpace(d.Args[1]))
+		if !strings.HasPrefix(target, "https://") {
+			return false
+		}
+		if len(d.Args) == 2 {
+			return true
+		}
+		flag := strings.ToLower(strings.TrimSpace(d.Args[2]))
+		return flag == "permanent" || flag == "redirect"
+	}
+	return false
+}
+
+func nginxLocationIsACMEChallenge(args []string) bool {
+	for _, arg := range args {
+		if strings.Contains(strings.ToLower(strings.TrimSpace(arg)), "/.well-known/acme-challenge") {
+			return true
+		}
+	}
+	return false
 }
 
 func nginxBlockRestrictsToPrivate(block crossplane.Directives) bool {
@@ -1539,79 +1688,88 @@ func extractK8sIngressNode(root *yaml.Node, relPath string, out *[]DiscoveredTar
 }
 
 func classifyK8sIngressExposure(root, spec *yaml.Node) model.ExposureClass {
+	meta := yamlMapVal(root, "metadata")
+	annotations := yamlMapVal(meta, "annotations")
+
+	explicitPrivate := false
+	explicitPublic := false
+	classAnnotationPrivate := false
+
+	if annotations != nil && annotations.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(annotations.Content); i += 2 {
+			kNode := resolveDiscoverAlias(annotations.Content[i])
+			vNode := resolveDiscoverAlias(annotations.Content[i+1])
+			if kNode == nil || kNode.Kind != yaml.ScalarNode {
+				continue
+			}
+			val, ok := yamlScalarString(vNode)
+			if !ok {
+				continue
+			}
+			keyLower := strings.ToLower(strings.TrimSpace(kNode.Value))
+			valLower := strings.ToLower(strings.TrimSpace(val))
+
+			switch keyLower {
+			case "alb.ingress.kubernetes.io/scheme", "service.beta.kubernetes.io/aws-load-balancer-scheme":
+				switch valLower {
+				case "internal":
+					explicitPrivate = true
+				case "internet-facing":
+					explicitPublic = true
+				}
+			case "service.beta.kubernetes.io/aws-load-balancer-internal", "service.beta.kubernetes.io/azure-load-balancer-internal":
+				switch valLower {
+				case "true":
+					explicitPrivate = true
+				case "false":
+					explicitPublic = true
+				}
+			case "networking.gke.io/load-balancer-type", "cloud.google.com/load-balancer-type":
+				switch valLower {
+				case "internal":
+					explicitPrivate = true
+				case "external":
+					explicitPublic = true
+				}
+			case "kubernetes.io/ingress.class":
+				if hasPrivateIdentifierToken(valLower) {
+					classAnnotationPrivate = true
+				}
+			case "nginx.ingress.kubernetes.io/whitelist-source-range":
+				parts := strings.Split(val, ",")
+				hasCIDR := false
+				allPrivate := true
+				for _, p := range parts {
+					p = strings.TrimSpace(p)
+					if p == "" {
+						continue
+					}
+					hasCIDR = true
+					if !isPrivateIPOrCIDR(p) {
+						allPrivate = false
+						break
+					}
+				}
+				if hasCIDR && allPrivate {
+					explicitPrivate = true
+				}
+			}
+		}
+	}
+
+	// Explicit controller exposure annotations take precedence over ingressClassName / ingress.class heuristics.
+	if explicitPrivate {
+		return model.ExposurePrivate
+	}
+	if explicitPublic {
+		return model.ExposurePublic
+	}
+
 	if className, ok := yamlPlainString(yamlMapVal(spec, "ingressClassName")); ok && hasPrivateIdentifierToken(className) {
 		return model.ExposurePrivate
 	}
-
-	meta := yamlMapVal(root, "metadata")
-	annotations := yamlMapVal(meta, "annotations")
-	if annotations == nil || annotations.Kind != yaml.MappingNode {
-		return ""
-	}
-
-	explicitPublic := false
-	for i := 0; i+1 < len(annotations.Content); i += 2 {
-		kNode := resolveDiscoverAlias(annotations.Content[i])
-		vNode := resolveDiscoverAlias(annotations.Content[i+1])
-		if kNode == nil || kNode.Kind != yaml.ScalarNode {
-			continue
-		}
-		val, ok := yamlScalarString(vNode)
-		if !ok {
-			continue
-		}
-		keyLower := strings.ToLower(strings.TrimSpace(kNode.Value))
-		valLower := strings.ToLower(strings.TrimSpace(val))
-
-		switch keyLower {
-		case "alb.ingress.kubernetes.io/scheme", "service.beta.kubernetes.io/aws-load-balancer-scheme":
-			switch valLower {
-			case "internal":
-				return model.ExposurePrivate
-			case "internet-facing":
-				explicitPublic = true
-			}
-		case "service.beta.kubernetes.io/aws-load-balancer-internal", "service.beta.kubernetes.io/azure-load-balancer-internal":
-			switch valLower {
-			case "true":
-				return model.ExposurePrivate
-			case "false":
-				explicitPublic = true
-			}
-		case "networking.gke.io/load-balancer-type", "cloud.google.com/load-balancer-type":
-			switch valLower {
-			case "internal":
-				return model.ExposurePrivate
-			case "external":
-				explicitPublic = true
-			}
-		case "kubernetes.io/ingress.class":
-			if hasPrivateIdentifierToken(valLower) {
-				return model.ExposurePrivate
-			}
-		case "nginx.ingress.kubernetes.io/whitelist-source-range":
-			parts := strings.Split(val, ",")
-			hasCIDR := false
-			allPrivate := true
-			for _, p := range parts {
-				p = strings.TrimSpace(p)
-				if p == "" {
-					continue
-				}
-				hasCIDR = true
-				if !isPrivateIPOrCIDR(p) {
-					allPrivate = false
-					break
-				}
-			}
-			if hasCIDR && allPrivate {
-				return model.ExposurePrivate
-			}
-		}
-	}
-
-	if explicitPublic {
-		return model.ExposurePublic
+	if classAnnotationPrivate {
+		return model.ExposurePrivate
 	}
 	return ""
 }

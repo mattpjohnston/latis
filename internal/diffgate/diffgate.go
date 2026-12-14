@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -16,6 +17,8 @@ import (
 	"github.com/mattpjohnston/latis/internal/policy"
 	"github.com/mattpjohnston/latis/internal/scanner"
 )
+
+var reHardeningExemptMarker = regexp.MustCompile(`(?i)(?:pqc|latis)-exempt\s*:`)
 
 // EvaluateRange runs deterministic posture-delta PR downgrade gating across base..head.
 func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Policy) (*model.DiffResult, error) {
@@ -30,19 +33,30 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 		return nil, err
 	}
 
-	ledger, err := policy.LoadFeedback(absRoot)
-	if err != nil {
-		return nil, err
-	}
-
-	changed, err := gitChangedFiles(ctx, absRoot, baseRef, headRef)
-	if err != nil {
-		return nil, err
-	}
-
 	pack := pol.EffectivePack()
 	runPQC := pack.Includes(model.PackPQC)
 	runHardening := pack.Includes(model.PackHardening)
+
+	var pqcLedger *policy.FeedbackLedger
+	if runPQC {
+		pqcLedger, err = policy.LoadFeedback(absRoot)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	changed, renamedTo, err := gitChangedFilesWithRenames(ctx, absRoot, baseRef, headRef)
+	if err != nil {
+		return nil, err
+	}
+
+	var hardeningLedger *policy.FeedbackLedger
+	if runHardening {
+		hardeningLedger, err = loadBaseRefFeedbackLedger(ctx, absRoot, baseRef)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	regressions := []model.Finding{}
 	now := time.Now().UTC()
@@ -73,11 +87,24 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 			headP, _ = scanner.ScanFileBytesWithTree(rel, headBytes, pol, &headAssets, headTree)
 		}
 
+		tfPath := isTerraformHardeningPath(rel)
+
 		if !headExists {
-			if runHardening && baseExists {
-				removed, pillarRegs := evaluateHardeningPostureRemoval(rel, baseP, headP)
+			if runHardening && baseExists && !tfPath {
+				compareHeadP := headP
+				newPath, isRenamed := renamedTo[rel]
+				if isRenamed {
+					if renamedBytes, ok := gitutil.ShowFile(ctx, absRoot, headRef, newPath); ok {
+						var renamedAssets []model.Asset
+						compareHeadP, _ = scanner.ScanFileBytesWithTree(newPath, renamedBytes, pol, &renamedAssets, headTree)
+					}
+				}
+				removed, pillarRegs := evaluateHardeningPostureRemoval(rel, baseP, compareHeadP)
 				if removed != (hardeningRemovedPillars{}) {
-					removedPillars[rel] = removed
+					removedPillars[rel] = mergeRemovedPillars(removedPillars[rel], removed)
+					if isRenamed {
+						removedPillars[newPath] = mergeRemovedPillars(removedPillars[newPath], removed)
+					}
 				}
 				regressions = append(regressions, pillarRegs...)
 			}
@@ -123,37 +150,50 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 			}
 		}
 
-		if runHardening && baseExists {
+		if runHardening && baseExists && !tfPath {
 			removed, pillarRegs := evaluateHardeningPostureRemoval(rel, baseP, headP)
 			if removed != (hardeningRemovedPillars{}) {
-				removedPillars[rel] = removed
+				removedPillars[rel] = mergeRemovedPillars(removedPillars[rel], removed)
 			}
 			regressions = append(regressions, pillarRegs...)
 		}
 
 		baseFPs := map[model.Fingerprint]bool{}
+		baseExemptedFPs := map[model.Fingerprint]bool{}
 		for _, f := range baseP.Findings {
-			if !f.Exempted && (!f.IsTest || pol.FlagTestFiles) {
-				baseFPs[f.Fingerprint] = true
+			if f.IsTest && !pol.FlagTestFiles {
+				continue
 			}
+			if f.Exempted {
+				if isHardeningRule(f.RuleID) {
+					baseExemptedFPs[f.Fingerprint] = true
+				}
+				continue
+			}
+			baseFPs[f.Fingerprint] = true
 		}
 		alreadyGatedTLSOrSSH := runPQC && ((baseP.TLS.HasHybridKEX && !headP.TLS.HasHybridKEX) || (baseP.SSH.HasMLKEMKEX && !headP.SSH.HasMLKEMKEX))
-		tfPath := isTerraformHardeningPath(rel)
 
 		for _, f := range headP.Findings {
-			if f.Exempted || (f.IsTest && !pol.FlagTestFiles) || f.Severity == model.SeverityNote {
+			if (f.IsTest && !pol.FlagTestFiles) || f.Severity == model.SeverityNote {
+				continue
+			}
+			if f.Exempted {
+				if runHardening && !tfPath && isHardeningRule(f.RuleID) && !baseExemptedFPs[f.Fingerprint] {
+					regressions = append(regressions, newHardeningExemptionRegression(f))
+				}
 				continue
 			}
 			if isHardeningRule(f.RuleID) {
 				// Terraform hardening findings are evaluated across affected directories
-				// via scanner.EvaluateFiles so cross-file WAFv2 associations stay accurate.
+				// via evaluateTerraformHardeningDelta so cross-file WAFv2 associations stay accurate.
 				if !runHardening || tfPath {
 					continue
 				}
 				if isSuppressedByHardeningPostureRemoval(removedPillars[rel], f.RuleID) {
 					continue
 				}
-				if baseFPs[f.Fingerprint] || isWaivedInLedger(ledger, f.Fingerprint, now) {
+				if baseFPs[f.Fingerprint] || isWaivedInLedger(hardeningLedger, f.Fingerprint, now) {
 					continue
 				}
 				regressions = append(regressions, newHardeningFindingRegression(f))
@@ -165,7 +205,7 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 			if alreadyGatedTLSOrSSH && policy.IsSuppressedByKEXDowngradeGate(f.RuleID, f.Subkind) {
 				continue
 			}
-			if baseFPs[f.Fingerprint] || isWaivedInLedger(ledger, f.Fingerprint, now) {
+			if baseFPs[f.Fingerprint] || isWaivedInLedger(pqcLedger, f.Fingerprint, now) {
 				continue
 			}
 			regressions = append(regressions, model.Finding{
@@ -182,7 +222,11 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 	}
 
 	if runHardening {
-		regressions = append(regressions, evaluateTerraformHardeningDelta(absRoot, changed, pol, ledger, now, baseTree, headTree, removedPillars)...)
+		tfRegs, tfErr := evaluateTerraformHardeningDelta(absRoot, changed, pol, hardeningLedger, now, baseTree, headTree)
+		if tfErr != nil {
+			return nil, tfErr
+		}
+		regressions = append(regressions, tfRegs...)
 	}
 
 	regressions = dedupeRegressions(regressions)
@@ -216,6 +260,26 @@ type hardeningRemovedPillars struct {
 	waf       bool
 	access    bool
 	apiSchema bool
+}
+
+func mergeRemovedPillars(a, b hardeningRemovedPillars) hardeningRemovedPillars {
+	return hardeningRemovedPillars{
+		waf:       a.waf || b.waf,
+		access:    a.access || b.access,
+		apiSchema: a.apiSchema || b.apiSchema,
+	}
+}
+
+func loadBaseRefFeedbackLedger(ctx context.Context, repoRoot, baseRef string) (*policy.FeedbackLedger, error) {
+	data, ok := gitutil.ShowFile(ctx, repoRoot, baseRef, ".latis/feedback.json")
+	if !ok {
+		return &policy.FeedbackLedger{Version: "1", Entries: []policy.FeedbackEntry{}}, nil
+	}
+	ledger, err := policy.ParseFeedback(data)
+	if err != nil {
+		return nil, fmt.Errorf("base-ref feedback ledger (%s:.latis/feedback.json): %w", baseRef, err)
+	}
+	return ledger, nil
 }
 
 func isHardeningRule(rule model.RuleID) bool {
@@ -322,36 +386,174 @@ func newHardeningFindingRegression(f model.Finding) model.Finding {
 	}
 }
 
-// evaluateTerraformHardeningDelta evaluates affected Terraform directories across base vs head
-// using scanner.EvaluateFiles so cross-file aws_wafv2_web_acl_association and throttling checks
-// detect sibling-file deletions without false-flagging protected ALBs/API Gateways.
+func newHardeningExemptionRegression(f model.Finding) model.Finding {
+	posture := f.Posture
+	if !posture.IsValid() {
+		posture = model.PostureQuantumVulnerable
+	}
+	return model.Finding{
+		Fingerprint: policy.Fingerprint(policy.RuleGateHardeningRegression, f.File, "hardening-new-exemption:"+string(f.Fingerprint)),
+		RuleID:      policy.RuleGateHardeningRegression,
+		File:        f.File,
+		Line:        f.Line,
+		Message:     fmt.Sprintf("New inline hardening exemption added without base approval (%s): %s", f.RuleID, f.Message),
+		Remediation: "Remove the inline `# latis-exempt:` / `# pqc-exempt:` comment and remediate the hardening control, or commit a time-bounded waiver in `.latis/feedback.json` on the base branch.",
+		Severity:    model.SeverityError,
+		Posture:     posture,
+	}
+}
+
+func newHardeningPostureRemovalFinding(file, key string, line int, msg, remediation string) model.Finding {
+	return model.Finding{
+		Fingerprint: policy.Fingerprint(policy.RuleGateHardeningRegression, file, key),
+		RuleID:      policy.RuleGateHardeningRegression,
+		File:        file,
+		Line:        line,
+		Message:     msg,
+		Remediation: remediation,
+		Severity:    model.SeverityError,
+		Posture:     model.PostureQuantumVulnerable,
+	}
+}
+
+type tfModulePosture struct {
+	waf            bool
+	access         bool
+	apiSchema      bool
+	wafFiles       []string
+	accessFiles    []string
+	apiSchemaFiles []string
+}
+
+func evaluateTerraformModulePosture(files map[string][]byte, tfPol policy.Policy, resNoLedger *model.ScanResult) tfModulePosture {
+	var mod tfModulePosture
+	if len(files) == 0 {
+		return mod
+	}
+	paths := make([]string, 0, len(files))
+	for p := range files {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+
+	activeNoLedger := map[model.Fingerprint]bool{}
+	if resNoLedger != nil {
+		for _, f := range resNoLedger.ActiveFindings {
+			activeNoLedger[f.Fingerprint] = true
+		}
+	}
+
+	for _, p := range paths {
+		var assets []model.Asset
+		fp, _ := scanner.ScanFileBytes(p, files[p], tfPol, &assets)
+		hasWAF := fp.Hardening.HasWAFOrRateLimit
+		if !hasWAF {
+			// If a standalone ScanFileBytes WAF finding disappeared under cross-file EvaluateFiles
+			// (with nil ledger, non-exempted, non-test), a sibling file in this module protected it
+			// (e.g. aws_api_gateway_method_settings or aws_api_gateway_usage_plan throttling).
+			for _, f := range fp.Findings {
+				if f.RuleID == policy.RuleHardeningWAF && !f.Exempted && (!f.IsTest || tfPol.FlagTestFiles) && !activeNoLedger[f.Fingerprint] {
+					hasWAF = true
+					break
+				}
+			}
+		}
+		if hasWAF {
+			mod.waf = true
+			mod.wafFiles = append(mod.wafFiles, p)
+		}
+		if fp.Hardening.HasStrictAuthOrMTLS {
+			mod.access = true
+			mod.accessFiles = append(mod.accessFiles, p)
+		}
+		if fp.Hardening.HasStrictAPISchema {
+			mod.apiSchema = true
+			mod.apiSchemaFiles = append(mod.apiSchemaFiles, p)
+		}
+	}
+	return mod
+}
+
+func collectTerraformExemptedHardeningFindings(repoRoot string, files map[string][]byte, tfPol policy.Policy, resNoLedger *model.ScanResult, now time.Time) []model.Finding {
+	if len(files) == 0 || resNoLedger == nil || resNoLedger.ExemptedCount == 0 {
+		return nil
+	}
+	unexemptedFiles := make(map[string][]byte, len(files))
+	for p, data := range files {
+		if reHardeningExemptMarker.Match(data) {
+			unexemptedFiles[p] = reHardeningExemptMarker.ReplaceAll(data, []byte("latis-exempt-checked:"))
+		} else {
+			unexemptedFiles[p] = data
+		}
+	}
+	unexemptedRes := scanner.EvaluateFiles(repoRoot, unexemptedFiles, tfPol, nil, now)
+	type locKey struct {
+		fp   model.Fingerprint
+		file string
+		line int
+	}
+	activeNoLedger := make(map[locKey]bool, len(resNoLedger.ActiveFindings))
+	for _, f := range resNoLedger.ActiveFindings {
+		activeNoLedger[locKey{fp: f.Fingerprint, file: f.File, line: f.Line}] = true
+	}
+	var exempted []model.Finding
+	for _, f := range unexemptedRes.ActiveFindings {
+		if f.Severity == model.SeverityNote || !isHardeningRule(f.RuleID) {
+			continue
+		}
+		if !activeNoLedger[locKey{fp: f.Fingerprint, file: f.File, line: f.Line}] {
+			exempted = append(exempted, f)
+		}
+	}
+	return exempted
+}
+
+func pickTerraformPillarFile(dir string, pillarFiles []string, changedSet map[string]bool) string {
+	for _, p := range pillarFiles {
+		if changedSet[p] {
+			return p
+		}
+	}
+	if len(pillarFiles) > 0 {
+		return pillarFiles[0]
+	}
+	if dir == "" {
+		return "."
+	}
+	return dir
+}
+
+// evaluateTerraformHardeningDelta evaluates affected Terraform directories in a single unified
+// per-module scope across base vs head so cross-file WAFv2/throttling associations, intra-module
+// refactors, cross-module renames, inline exemptions, and module-level posture removals are exact.
 func evaluateTerraformHardeningDelta(
 	repoRoot string,
 	changed []string,
 	pol policy.Policy,
-	ledger *policy.FeedbackLedger,
+	hardeningLedger *policy.FeedbackLedger,
 	now time.Time,
 	baseTree, headTree *gitutil.SSHTree,
-	removedPillars map[string]hardeningRemovedPillars,
-) []model.Finding {
+) ([]model.Finding, error) {
+	changedSet := make(map[string]bool, len(changed))
 	dirSet := map[string]bool{}
 	for _, c := range changed {
 		norm := strings.TrimPrefix(filepath.ToSlash(c), "./")
+		changedSet[norm] = true
 		if isTerraformHardeningPath(norm) {
 			dirSet[path.Dir(norm)] = true
 		}
 	}
 	if len(dirSet) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	basePaths, err := baseTree.ListPaths()
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("list base git tree for terraform hardening delta: %w", err)
 	}
 	headPaths, err := headTree.ListPaths()
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("list head git tree for terraform hardening delta: %w", err)
 	}
 
 	dirs := make([]string, 0, len(dirSet))
@@ -365,46 +567,104 @@ func evaluateTerraformHardeningDelta(
 
 	var regs []model.Finding
 	for _, dir := range dirs {
-		baseFiles := collectTerraformDirFiles(dir, basePaths, baseTree)
-		headFiles := collectTerraformDirFiles(dir, headPaths, headTree)
+		baseFiles, bErr := collectTerraformDirFiles(dir, basePaths, baseTree)
+		if bErr != nil {
+			return nil, bErr
+		}
+		headFiles, hErr := collectTerraformDirFiles(dir, headPaths, headTree)
+		if hErr != nil {
+			return nil, hErr
+		}
 
-		baseRes := scanner.EvaluateFiles(repoRoot, baseFiles, tfPol, ledger, now)
-		headRes := scanner.EvaluateFiles(repoRoot, headFiles, tfPol, ledger, now)
+		baseRes := scanner.EvaluateFiles(repoRoot, baseFiles, tfPol, nil, now)
+		headRes := scanner.EvaluateFiles(repoRoot, headFiles, tfPol, nil, now)
 
 		baseFPs := make(map[model.Fingerprint]bool, len(baseRes.ActiveFindings))
 		for _, f := range baseRes.ActiveFindings {
 			baseFPs[f.Fingerprint] = true
 		}
 
+		var hasNewWAF, hasNewAccess, hasNewAPI bool
 		for _, f := range headRes.ActiveFindings {
 			if f.Severity == model.SeverityNote || !isHardeningRule(f.RuleID) {
 				continue
 			}
-			if baseFPs[f.Fingerprint] {
+			if baseFPs[f.Fingerprint] || isWaivedInLedger(hardeningLedger, f.Fingerprint, now) {
 				continue
 			}
-			if isSuppressedByHardeningPostureRemoval(removedPillars[f.File], f.RuleID) {
-				continue
+			switch f.RuleID {
+			case policy.RuleHardeningWAF:
+				hasNewWAF = true
+			case policy.RuleHardeningAccess:
+				hasNewAccess = true
+			case policy.RuleHardeningAPISchema:
+				hasNewAPI = true
 			}
 			regs = append(regs, newHardeningFindingRegression(f))
 		}
+
+		baseExempted := collectTerraformExemptedHardeningFindings(repoRoot, baseFiles, tfPol, baseRes, now)
+		baseExemptedFPs := make(map[model.Fingerprint]bool, len(baseExempted))
+		for _, f := range baseExempted {
+			baseExemptedFPs[f.Fingerprint] = true
+		}
+		headExempted := collectTerraformExemptedHardeningFindings(repoRoot, headFiles, tfPol, headRes, now)
+		for _, f := range headExempted {
+			if f.Severity == model.SeverityNote || !isHardeningRule(f.RuleID) {
+				continue
+			}
+			if !baseExemptedFPs[f.Fingerprint] {
+				regs = append(regs, newHardeningExemptionRegression(f))
+			}
+		}
+
+		baseMod := evaluateTerraformModulePosture(baseFiles, tfPol, baseRes)
+		headMod := evaluateTerraformModulePosture(headFiles, tfPol, headRes)
+
+		if baseMod.waf && !headMod.waf && !hasNewWAF {
+			target := pickTerraformPillarFile(dir, baseMod.wafFiles, changedSet)
+			regs = append(regs, newHardeningPostureRemovalFinding(
+				target, "hardening-waf-removed", 1,
+				fmt.Sprintf("WAF or rate-limiting hardening control removed in %s", target),
+				"Preserve WAF attachment or explicit request rate-limiting controls on internet-facing listeners and gateways.",
+			))
+		}
+		if baseMod.access && !headMod.access && !hasNewAccess {
+			target := pickTerraformPillarFile(dir, baseMod.accessFiles, changedSet)
+			regs = append(regs, newHardeningPostureRemovalFinding(
+				target, "hardening-access-removed", 1,
+				fmt.Sprintf("Strict access control, mTLS, or restricted ingress hardening removed in %s", target),
+				"Preserve strict mTLS/identity authentication, least-privilege IAM policies, and restricted ingress CIDRs.",
+			))
+		}
+		if baseMod.apiSchema && !headMod.apiSchema && !hasNewAPI {
+			target := pickTerraformPillarFile(dir, baseMod.apiSchemaFiles, changedSet)
+			regs = append(regs, newHardeningPostureRemovalFinding(
+				target, "hardening-api-schema-removed", 1,
+				fmt.Sprintf("Strict API schema, authentication, or HTTPS transport hardening removed in %s", target),
+				"Preserve explicit API security schemes, strict request body schemas (with additionalProperties: false), and HTTPS server URLs.",
+			))
+		}
 	}
-	return regs
+	return regs, nil
 }
 
-func collectTerraformDirFiles(dir string, paths []string, tree *gitutil.SSHTree) map[string][]byte {
+func collectTerraformDirFiles(dir string, paths []string, tree *gitutil.SSHTree) (map[string][]byte, error) {
 	out := map[string][]byte{}
 	for _, p := range paths {
 		if !isTerraformHardeningPath(p) || path.Dir(p) != dir {
 			continue
 		}
 		data, isSymlink, _, err := tree.ReadEntry(p)
-		if err != nil || isSymlink {
+		if err != nil {
+			return nil, fmt.Errorf("read terraform file %s from git tree: %w", p, err)
+		}
+		if isSymlink {
 			continue
 		}
 		out[p] = data
 	}
-	return out
+	return out, nil
 }
 
 type regressionKey struct {
@@ -576,20 +836,55 @@ func splitRange(r string) (string, string, error) {
 	return "", "", fmt.Errorf("invalid git range %q (expected base..head or base...head)", r)
 }
 
-func gitChangedFiles(ctx context.Context, repoRoot, baseRef, headRef string) ([]string, error) {
-	cmd := gitutil.Command(ctx, repoRoot, "diff", "--name-only", "-z", baseRef+".."+headRef)
+func gitChangedFilesWithRenames(ctx context.Context, repoRoot, baseRef, headRef string) ([]string, map[string]string, error) {
+	cmd := gitutil.Command(ctx, repoRoot, "diff", "--name-status", "-z", "-M", baseRef+".."+headRef)
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("git diff --name-only -z %s..%s: %w", baseRef, headRef, err)
+		return nil, nil, fmt.Errorf("git diff --name-status -z -M %s..%s: %w", baseRef, headRef, err)
 	}
+	if len(out) == 0 {
+		return []string{}, map[string]string{}, nil
+	}
+	parts := bytes.Split(out, []byte{0})
+	seen := map[string]bool{}
 	files := []string{}
-	for _, raw := range bytes.Split(out, []byte{0}) {
-		if len(raw) == 0 {
+	renamedTo := map[string]string{}
+	addPath := func(raw []byte) string {
+		p := strings.TrimPrefix(filepath.ToSlash(string(raw)), "./")
+		if p == "" {
+			return ""
+		}
+		if !seen[p] {
+			seen[p] = true
+			files = append(files, p)
+		}
+		return p
+	}
+	for i := 0; i < len(parts); {
+		status := string(parts[i])
+		i++
+		if status == "" {
 			continue
 		}
-		files = append(files, string(raw))
+		if strings.HasPrefix(status, "R") || strings.HasPrefix(status, "C") {
+			if i+1 >= len(parts) {
+				break
+			}
+			oldPath := addPath(parts[i])
+			newPath := addPath(parts[i+1])
+			if strings.HasPrefix(status, "R") && oldPath != "" && newPath != "" {
+				renamedTo[oldPath] = newPath
+			}
+			i += 2
+			continue
+		}
+		if i >= len(parts) {
+			break
+		}
+		addPath(parts[i])
+		i++
 	}
-	return files, nil
+	return files, renamedTo, nil
 }
 
 func firstFindingLine(findings []model.Finding, fallback int) int {

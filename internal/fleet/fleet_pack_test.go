@@ -20,10 +20,36 @@ import (
 
 type sarifReportFixture struct {
 	Runs []struct {
+		Tool struct {
+			Driver struct {
+				Rules []struct {
+					ID string `json:"id"`
+				} `json:"rules"`
+			} `json:"driver"`
+		} `json:"tool"`
 		Results []struct {
 			RuleID string `json:"ruleId"`
 		} `json:"results"`
 	} `json:"runs"`
+}
+
+func readSARIFDeclaredRules(t *testing.T, path string) map[string]bool {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read SARIF %s: %v", path, err)
+	}
+	var doc sarifReportFixture
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("parse SARIF %s: %v", path, err)
+	}
+	rules := make(map[string]bool)
+	for _, run := range doc.Runs {
+		for _, r := range run.Tool.Driver.Rules {
+			rules[r.ID] = true
+		}
+	}
+	return rules
 }
 
 func readSARIFRuleCounts(t *testing.T, path string) map[string]int {
@@ -756,6 +782,23 @@ func TestCheckpointValidateInvariantsPackAndProbeDrift(t *testing.T) {
 				c.Repos["svc-a"] = rc
 			},
 		},
+		{
+			name: "invalid_tracked_pr_pack",
+			mutate: func(c *fleet.Checkpoint) {
+				c.PRs[fleet.PRKey("svc-a", "w1-harden-access")] = fleet.TrackedPR{
+					Key:        fleet.PRKey("svc-a", "w1-harden-access"),
+					RepoID:     "svc-a",
+					RepoPath:   "/tmp/svc-a",
+					Pack:       model.PackID("invalid-pack"),
+					StepID:     "w1-harden-access",
+					Wave:       1,
+					Branch:     "harden/w1-access-controls",
+					BaseBranch: "main",
+					Status:     fleet.PRStatusLocalBranch,
+					UpdatedAt:  "2026-12-14T00:00:00Z",
+				}
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -780,4 +823,261 @@ func TestCheckpointValidateInvariantsPackAndProbeDrift(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFleetResumeLiveFreshnessAndPackBoundPRReceipts(t *testing.T) {
+	t.Run("static_completed_run_resumed_with_discover_and_probe_live_never_skips_and_detects_drift", func(t *testing.T) {
+		host, port, cleanup := startDiscoverableTLSServer(t)
+		defer cleanup()
+
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state-live-freshness")
+		repo := initGitRepo(t, filepath.Join(root, "priv-live"), map[string]string{
+			"nginx/private.conf": "http {\n  server {\n    listen 127.0.0.1:" + port + " ssl;\n    server_name " + host + ";\n    location / {\n      return 200 \"ok\";\n    }\n  }\n}\n",
+		})
+		clk := fixedClock(5)
+
+		// Pass 1: Static-only completed hardening run (no endpoint discovery or live probe).
+		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths: []string{repo},
+			StateDir:  stateDir,
+			Pack:      model.PackHardening,
+			Now:       clk,
+		})
+		if err != nil {
+			t.Fatalf("Pass 1 static hardening: %v", err)
+		}
+		rc1 := findRepoCheckpoint(t, rep1.Repos, "priv-live")
+		if rc1.Status != fleet.RepoCompleted || rc1.Probe != nil {
+			t.Fatalf("Pass 1 expected completed static run with nil Probe, got %+v", rc1)
+		}
+		// Clean static hardening SARIF must still declare the hardening rule catalog without PQC rules.
+		declared := readSARIFDeclaredRules(t, filepath.Join(stateDir, rc1.Scan.SARIFPath))
+		for _, want := range []model.RuleID{
+			policy.RuleHardeningWAF,
+			policy.RuleHardeningAccess,
+			policy.RuleHardeningAPISchema,
+			policy.RuleHardeningExposureDrift,
+			policy.RuleGateHardeningRegression,
+		} {
+			if !declared[string(want)] {
+				t.Fatalf("clean hardening SARIF missing declared rule %s: %v", want, declared)
+			}
+		}
+		if declared[string(policy.RuleTLSVersion)] {
+			t.Fatalf("clean hardening SARIF unexpectedly declared PQC rule %s", policy.RuleTLSVersion)
+		}
+
+		// Pass 2: Resume with DiscoverEndpoints=true (still offline) MUST NOT skip when prev.Probe == nil.
+		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:         []string{repo},
+			StateDir:          stateDir,
+			Resume:            true,
+			Pack:              model.PackHardening,
+			DiscoverEndpoints: true,
+			Now:               clk,
+		})
+		if err != nil {
+			t.Fatalf("Pass 2 resume --discover: %v", err)
+		}
+		rc2 := findRepoCheckpoint(t, rep2.Repos, "priv-live")
+		if rc2.ResumedFromCache {
+			t.Fatalf("Pass 2 must NOT skip repo when --discover is enabled over nil prior Probe: %+v", rc2)
+		}
+		if rc2.Probe == nil || rc2.Probe.EndpointsDiscovered < 1 || rc2.Probe.TargetsProbed != 0 {
+			t.Fatalf("Pass 2 expected discovered endpoints without live probe, got %+v", rc2.Probe)
+		}
+
+		// Pass 3: Resume with ProbeLive=true MUST NOT skip — freshly probes live server and catches LATIS-HARD-004.
+		rep3, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:         []string{repo},
+			StateDir:          stateDir,
+			Resume:            true,
+			Pack:              model.PackHardening,
+			DiscoverEndpoints: true,
+			ProbeLive:         true,
+			ProbeInsecure:     true,
+			ProbeTimeout:      3 * time.Second,
+			ProbeConcurrency:  1,
+			Now:               clk,
+		})
+		if err != nil {
+			t.Fatalf("Pass 3 resume --probe-live: %v", err)
+		}
+		rc3 := findRepoCheckpoint(t, rep3.Repos, "priv-live")
+		if rc3.ResumedFromCache {
+			t.Fatalf("Pass 3 must NOT skip repo when --probe-live is enabled: %+v", rc3)
+		}
+		if rc3.Probe == nil || rc3.Probe.Reachable < 1 || rc3.Probe.DriftFindings < 1 {
+			t.Fatalf("Pass 3 expected live probe drift detection, got %+v", rc3.Probe)
+		}
+
+		// Pass 4: Resuming AGAIN with ProbeLive=true STILL MUST NOT skip (live network state can drift at any time).
+		rep4, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:         []string{repo},
+			StateDir:          stateDir,
+			Resume:            true,
+			Pack:              model.PackHardening,
+			DiscoverEndpoints: true,
+			ProbeLive:         true,
+			ProbeInsecure:     true,
+			ProbeTimeout:      3 * time.Second,
+			ProbeConcurrency:  1,
+			Now:               clk,
+		})
+		if err != nil {
+			t.Fatalf("Pass 4 second resume --probe-live: %v", err)
+		}
+		rc4 := findRepoCheckpoint(t, rep4.Repos, "priv-live")
+		if rc4.ResumedFromCache {
+			t.Fatalf("Pass 4 must ALWAYS re-probe when --probe-live is enabled: %+v", rc4)
+		}
+	})
+
+	t.Run("hardening_verified_pr_receipt_not_trusted_under_pack_all_after_scan_only_pass", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state-pack-receipts")
+		const vulnSG = `resource "aws_security_group" "db" {
+  name = "db-sg"
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+`
+		const fixedSG = `resource "aws_security_group" "db" {
+  name = "db-sg"
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["10.0.0.0/8"]
+  }
+}
+`
+		repo := initGitRepo(t, filepath.Join(root, "receipt-svc"), map[string]string{
+			"infra/sg.tf": vulnSG,
+		})
+		headSHA := mustGit(t, repo, "rev-parse", "HEAD")
+
+		var stepCalls []string
+		runner := funcRunner{
+			name: "sg-fixer",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				stepCalls = append(stepCalls, req.Step.ID)
+				writeRepoFile(t, req.RepoRoot, "infra/sg.tf", fixedSG)
+				return migrate.AgentResponse{Output: "restricted sg cidr"}, nil
+			},
+		}
+		clk := fixedClock(5)
+
+		// Pass 1: Verify w1-harden-access + install-gate under PackHardening.
+		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{repo},
+			StateDir:    stateDir,
+			Pack:        model.PackHardening,
+			Migrate:     true,
+			InstallGate: true,
+			MaxRetries:  1,
+			Runner:      runner,
+			Now:         clk,
+		})
+		if err != nil || rep1.HasFailures() {
+			t.Fatalf("Pass 1 (hardening migrate + install-gate) failed: err=%v rep=%+v", err, rep1)
+		}
+		if len(stepCalls) != 1 || stepCalls[0] != "w1-harden-access" {
+			t.Fatalf("Pass 1 expected 1 call for w1-harden-access, got %v", stepCalls)
+		}
+
+		ckpt1, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatalf("LoadCheckpoint Pass 1: %v", err)
+		}
+		stepPR := ckpt1.PRs[fleet.PRKey("receipt-svc", "w1-harden-access")]
+		if stepPR.Pack != model.PackHardening || stepPR.Policy != string(policy.ProfileNSAHybrid2026) || stepPR.BaseCommitSHA != headSHA {
+			t.Fatalf("Pass 1 step PR missing bound metadata: %+v (want pack=hardening head=%s)", stepPR, headSHA)
+		}
+		gatePR := ckpt1.PRs[fleet.PRKey("receipt-svc", "install-gate")]
+		if gatePR.Branch != "harden/install-gate" || gatePR.Pack != model.PackHardening || gatePR.BaseCommitSHA != headSHA {
+			t.Fatalf("Pass 1 gate PR unexpected metadata: %+v", gatePR)
+		}
+		hardWF := mustGit(t, repo, "show", "harden/install-gate:.github/workflows/latis-pqc-gate.yml")
+		if !strings.Contains(hardWF, "--pack hardening") {
+			t.Fatalf("expected --pack hardening in harden/install-gate workflow:\n%s", hardWF)
+		}
+
+		// Pass 2: Scan-only resume under PackAll on the exact same HEAD (overwrites RepoCheckpoint.Pack to PackAll!).
+		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths: []string{repo},
+			StateDir:  stateDir,
+			Resume:    true,
+			Pack:      model.PackAll,
+			Migrate:   false,
+			Now:       clk,
+		})
+		if err != nil || rep2.HasFailures() {
+			t.Fatalf("Pass 2 (scan-only PackAll) failed: err=%v rep=%+v", err, rep2)
+		}
+		if findRepoCheckpoint(t, rep2.Repos, "receipt-svc").Pack != model.PackAll {
+			t.Fatalf("Pass 2 expected repo checkpoint Pack=all, got %+v", rep2.Repos)
+		}
+
+		// Pass 3: Resume migrate + install-gate under PackAll on the same HEAD.
+		// Because prior TrackedPR receipts were verified ONLY under PackHardening,
+		// NEITHER w1-harden-access NOR install-gate may be trusted under PackAll!
+		rep3, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{repo},
+			StateDir:    stateDir,
+			Resume:      true,
+			Pack:        model.PackAll,
+			Migrate:     true,
+			InstallGate: true,
+			MaxRetries:  1,
+			Runner:      runner,
+			Now:         clk,
+		})
+		if err != nil || rep3.HasFailures() {
+			t.Fatalf("Pass 3 (resume migrate PackAll) failed: err=%v rep=%+v", err, rep3)
+		}
+		if len(stepCalls) != 2 {
+			t.Fatalf("Pass 3 MUST NOT trust PackHardening PR receipt under PackAll; expected 2 total runner calls, got %d (%v)", len(stepCalls), stepCalls)
+		}
+		ckpt3, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatalf("LoadCheckpoint Pass 3: %v", err)
+		}
+		stepPR3 := ckpt3.PRs[fleet.PRKey("receipt-svc", "w1-harden-access")]
+		if stepPR3.Pack != model.PackAll || stepPR3.BaseCommitSHA != headSHA {
+			t.Fatalf("Pass 3 step PR should be updated to PackAll: %+v", stepPR3)
+		}
+		gatePR3 := ckpt3.PRs[fleet.PRKey("receipt-svc", "install-gate")]
+		if gatePR3.Branch != "pqc/install-gate" || gatePR3.Pack != model.PackAll || gatePR3.BaseCommitSHA != headSHA {
+			t.Fatalf("Pass 3 gate PR should be reinstalled for PackAll on pqc/install-gate: %+v", gatePR3)
+		}
+		allWF := mustGit(t, repo, "show", "pqc/install-gate:.github/workflows/latis-pqc-gate.yml")
+		if !strings.Contains(allWF, "--pack all --fail-on-compat") {
+			t.Fatalf("expected --pack all --fail-on-compat in pqc/install-gate workflow:\n%s", allWF)
+		}
+
+		// Pass 4: Resume migrate + install-gate under PackAll again on the same HEAD -> now cleanly skips from cache.
+		rep4, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{repo},
+			StateDir:    stateDir,
+			Resume:      true,
+			Pack:        model.PackAll,
+			Migrate:     true,
+			InstallGate: true,
+			MaxRetries:  1,
+			Runner:      runner,
+			Now:         clk,
+		})
+		if err != nil || rep4.HasFailures() {
+			t.Fatalf("Pass 4 (cached PackAll) failed: err=%v rep=%+v", err, rep4)
+		}
+		if !findRepoCheckpoint(t, rep4.Repos, "receipt-svc").ResumedFromCache || len(stepCalls) != 2 {
+			t.Fatalf("Pass 4 expected cache hit with 0 new runner calls, got calls=%d repos=%+v", len(stepCalls), rep4.Repos)
+		}
+	})
 }

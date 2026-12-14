@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -27,62 +28,69 @@ var (
 	reCFNSubVar     = regexp.MustCompile(`\$\{([A-Za-z0-9_]+)(?:\.[A-Za-z0-9_]+)?\}`)
 )
 
-// hardeningWAFIndex stores repo-wide (or single-file) WAFv2 and API Gateway throttling
-// associations so external ALBs and API Gateway stages protected in sibling IaC files
-// are not falsely flagged under LATIS-HARD-001.
+type tfModuleTargetKey struct {
+	moduleDir string
+	resType   string
+	resName   string
+}
+
+// hardeningWAFIndex stores module-scoped Terraform WAFv2 and API Gateway throttling
+// associations so external ALBs and API Gateway stages protected in sibling .tf files
+// within the same Terraform module directory are not falsely flagged under LATIS-HARD-001.
 type hardeningWAFIndex struct {
-	tfWAFTargets      map[string]bool // normalized "aws_lb.<name>" / "aws_api_gateway_stage.<name>"
-	tfThrottleTargets map[string]bool // normalized "aws_api_gateway_stage.<name>" with method_settings/usage_plan throttling
-	cfnWAFTargets     map[string]bool // lowercased CFN logical IDs referenced by AWS::WAFv2::WebACLAssociation
-	crossFiles        map[string]bool // files participating in cross-file WAF/throttling associations
+	tfWAFTargets      map[tfModuleTargetKey]bool // (moduleDir, resType, resName)
+	tfThrottleTargets map[tfModuleTargetKey]bool // (moduleDir, resType, resName) with method_settings/usage_plan throttling
+	tfCrossFiles      map[string]bool            // .tf files participating in module-local WAF/throttling associations
 }
 
 func newHardeningWAFIndex() *hardeningWAFIndex {
 	return &hardeningWAFIndex{
-		tfWAFTargets:      make(map[string]bool),
-		tfThrottleTargets: make(map[string]bool),
-		cfnWAFTargets:     make(map[string]bool),
-		crossFiles:        make(map[string]bool),
+		tfWAFTargets:      make(map[tfModuleTargetKey]bool),
+		tfThrottleTargets: make(map[tfModuleTargetKey]bool),
+		tfCrossFiles:      make(map[string]bool),
 	}
+}
+
+func tfModuleDir(relPath string) string {
+	return path.Dir(filepath.ToSlash(relPath))
 }
 
 func (idx *hardeningWAFIndex) fileHasCrossSignal(relPath string) bool {
 	if idx == nil {
 		return false
 	}
-	return idx.crossFiles[filepath.ToSlash(relPath)]
+	return idx.tfCrossFiles[filepath.ToSlash(relPath)]
 }
 
-func (idx *hardeningWAFIndex) isTFWAFProtected(resType, resName string) bool {
+func (idx *hardeningWAFIndex) isTFWAFProtected(relPath, resType, resName string) bool {
 	if idx == nil {
 		return false
 	}
-	key := strings.ToLower(resType + "." + resName)
-	if idx.tfWAFTargets[key] {
+	modDir := tfModuleDir(relPath)
+	rt := strings.ToLower(resType)
+	rn := strings.ToLower(resName)
+	if idx.tfWAFTargets[tfModuleTargetKey{moduleDir: modDir, resType: rt, resName: rn}] {
 		return true
 	}
-	// aws_lb and aws_alb are aliases in Terraform's AWS provider.
-	switch strings.ToLower(resType) {
+	// aws_lb and aws_alb are aliases in Terraform's AWS provider (within the same module only).
+	switch rt {
 	case "aws_lb":
-		return idx.tfWAFTargets[strings.ToLower("aws_alb."+resName)]
+		return idx.tfWAFTargets[tfModuleTargetKey{moduleDir: modDir, resType: "aws_alb", resName: rn}]
 	case "aws_alb":
-		return idx.tfWAFTargets[strings.ToLower("aws_lb."+resName)]
+		return idx.tfWAFTargets[tfModuleTargetKey{moduleDir: modDir, resType: "aws_lb", resName: rn}]
 	}
 	return false
 }
 
-func (idx *hardeningWAFIndex) isTFThrottleProtected(resType, resName string) bool {
+func (idx *hardeningWAFIndex) isTFThrottleProtected(relPath, resType, resName string) bool {
 	if idx == nil {
 		return false
 	}
-	return idx.tfThrottleTargets[strings.ToLower(resType+"."+resName)]
-}
-
-func (idx *hardeningWAFIndex) isCFNWAFProtected(logicalID string) bool {
-	if idx == nil {
-		return false
-	}
-	return idx.cfnWAFTargets[strings.ToLower(strings.TrimSpace(logicalID))]
+	return idx.tfThrottleTargets[tfModuleTargetKey{
+		moduleDir: tfModuleDir(relPath),
+		resType:   strings.ToLower(resType),
+		resName:   strings.ToLower(resName),
+	}]
 }
 
 func collectRepoWAFAssociations(files map[string][]byte) *hardeningWAFIndex {
@@ -94,66 +102,50 @@ func collectRepoWAFAssociations(files map[string][]byte) *hardeningWAFIndex {
 }
 
 func collectFileWAFAssociations(relPath string, data []byte, idx *hardeningWAFIndex) {
-	ext := strings.ToLower(filepath.Ext(relPath))
-	stripped := stripUTF8BOM(data)
-
-	switch ext {
-	case ".tf":
-		tree, lang := parseHCLTree(stripped)
-		if tree == nil {
-			return
-		}
-		collectTFWAFAssociationsFromRoot(relPath, tree.RootNode(), lang, stripped, idx)
-	case ".yaml", ".yml":
-		docs, err := parseYAMLDocuments(stripped)
-		if err != nil {
-			return
-		}
-		collectCFNWAFAssociationsFromDocs(relPath, docs, idx)
-	case ".json":
-		if !isCFNHardeningJSON(string(stripped)) || !json.Valid(stripped) {
-			return
-		}
-		docs, err := parseYAMLDocuments(stripped)
-		if err != nil {
-			return
-		}
-		collectCFNWAFAssociationsFromDocs(relPath, docs, idx)
+	if strings.ToLower(filepath.Ext(relPath)) != ".tf" {
+		return
 	}
+	stripped := stripUTF8BOM(data)
+	tree, lang := parseHCLTree(stripped)
+	if tree == nil {
+		return
+	}
+	collectTFWAFAssociationsFromRoot(relPath, tree.RootNode(), lang, stripped, idx)
 }
 
 func collectTFWAFAssociationsFromRoot(relPath string, root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, idx *hardeningWAFIndex) {
 	if root == nil || idx == nil {
 		return
 	}
+	relSlash := filepath.ToSlash(relPath)
+	modDir := tfModuleDir(relSlash)
 	allowPositive := !root.HasError() && !hclTreeHasDuplicateAttrs(root, lang, src)
-	if !allowPositive {
-		return
-	}
 	for _, blk := range hclTopLevelBlocks(root, lang) {
 		blkType, labels, blkBody := hclBlockHeader(blk, lang, src)
 		if blkType != "resource" || len(labels) < 2 || blkBody == nil {
 			continue
 		}
-		if hclBodyCountIsZero(blkBody, lang, src) {
+		switch labels[0] {
+		case "aws_lb", "aws_alb", "aws_api_gateway_stage", "aws_apigatewayv2_stage",
+			"aws_wafv2_web_acl_association", "aws_api_gateway_method_settings", "aws_api_gateway_usage_plan":
+			idx.tfCrossFiles[relSlash] = true
+		default:
+			continue
+		}
+		if !allowPositive || !hclBodyIsUnconditionallyCreated(blkBody, lang, src) {
 			continue
 		}
 		switch labels[0] {
-		case "aws_lb", "aws_alb", "aws_api_gateway_stage", "aws_apigatewayv2_stage":
-			idx.crossFiles[relPath] = true
 		case "aws_wafv2_web_acl_association":
-			idx.crossFiles[relPath] = true
-			if !hclBodyHasNonEmptyAttr(blkBody, lang, src, "web_acl_arn") {
+			if !hclBodyHasUnconditionalNonEmptyAttr(blkBody, lang, src, "web_acl_arn") {
 				continue
 			}
 			for _, a := range hclBodyAttrs(blkBody, lang, src, "resource_arn") {
-				rawText := a.expr.Text(src)
-				for _, m := range reTFResourceRef.FindAllStringSubmatch(rawText, -1) {
-					idx.tfWAFTargets[strings.ToLower(m[1]+"."+m[2])] = true
+				if tType, tName, ok := extractUnconditionalTFResourceTarget(a.expr, lang, src); ok {
+					idx.tfWAFTargets[tfModuleTargetKey{moduleDir: modDir, resType: tType, resName: tName}] = true
 				}
 			}
 		case "aws_api_gateway_method_settings":
-			idx.crossFiles[relPath] = true
 			hasThrottle := false
 			for _, sub := range hclSubBlocks(blkBody, lang, src, "settings") {
 				_, _, subBody := hclBlockHeader(sub, lang, src)
@@ -167,12 +159,11 @@ func collectTFWAFAssociationsFromRoot(relPath string, root *gotreesitter.Node, l
 				continue
 			}
 			for _, a := range hclBodyAttrs(blkBody, lang, src, "stage_name") {
-				for _, m := range reTFResourceRef.FindAllStringSubmatch(a.expr.Text(src), -1) {
-					idx.tfThrottleTargets[strings.ToLower(m[1]+"."+m[2])] = true
+				if tType, tName, ok := extractUnconditionalTFResourceTarget(a.expr, lang, src); ok {
+					idx.tfThrottleTargets[tfModuleTargetKey{moduleDir: modDir, resType: tType, resName: tName}] = true
 				}
 			}
 		case "aws_api_gateway_usage_plan":
-			idx.crossFiles[relPath] = true
 			hasThrottle := false
 			for _, sub := range hclSubBlocks(blkBody, lang, src, "throttle_settings") {
 				_, _, subBody := hclBlockHeader(sub, lang, src)
@@ -188,8 +179,8 @@ func collectTFWAFAssociationsFromRoot(relPath string, root *gotreesitter.Node, l
 			for _, sub := range hclSubBlocks(blkBody, lang, src, "api_stages") {
 				_, _, subBody := hclBlockHeader(sub, lang, src)
 				for _, a := range hclBodyAttrs(subBody, lang, src, "stage") {
-					for _, m := range reTFResourceRef.FindAllStringSubmatch(a.expr.Text(src), -1) {
-						idx.tfThrottleTargets[strings.ToLower(m[1]+"."+m[2])] = true
+					if tType, tName, ok := extractUnconditionalTFResourceTarget(a.expr, lang, src); ok {
+						idx.tfThrottleTargets[tfModuleTargetKey{moduleDir: modDir, resType: tType, resName: tName}] = true
 					}
 				}
 			}
@@ -197,54 +188,220 @@ func collectTFWAFAssociationsFromRoot(relPath string, root *gotreesitter.Node, l
 	}
 }
 
-func collectCFNWAFAssociationsFromDocs(relPath string, docs []*yaml.Node, idx *hardeningWAFIndex) {
-	if idx == nil {
-		return
+func hclExprHasConditional(expr *gotreesitter.Node, lang *gotreesitter.Language) bool {
+	if expr == nil {
+		return false
 	}
-	for _, doc := range docs {
-		root := unwrapYAMLDocument(doc)
-		if root == nil || root.Kind != yaml.MappingNode || yamlNodeHasDuplicateKeys(root) {
-			continue
+	found := false
+	walkTS(expr, func(n *gotreesitter.Node) bool {
+		if found {
+			return false
 		}
-		resNode := yamlMappingValue(root, "Resources")
-		if resNode == nil || resNode.Kind != yaml.MappingNode {
-			continue
+		if n.Type(lang) == "conditional" {
+			found = true
+			return false
 		}
-		for i := 0; i+1 < len(resNode.Content); i += 2 {
-			resBody := resolveYAMLAlias(resNode.Content[i+1])
-			if resBody == nil || resBody.Kind != yaml.MappingNode {
-				continue
-			}
-			typeVal, ok := yamlPlainStringScalar(yamlMappingValue(resBody, "Type"))
-			if !ok {
-				continue
-			}
-			switch {
-			case strings.EqualFold(typeVal, "AWS::ElasticLoadBalancingV2::LoadBalancer"),
-				strings.EqualFold(typeVal, "AWS::ApiGateway::Stage"),
-				strings.EqualFold(typeVal, "AWS::ApiGatewayV2::Stage"):
-				idx.crossFiles[relPath] = true
-			case strings.EqualFold(typeVal, "AWS::WAFv2::WebACLAssociation"):
-				idx.crossFiles[relPath] = true
-				condState := evalCFNYAMLResourceCondition(root, resBody)
-				if !cfnCondAllowsPositive(condState) {
-					continue
-				}
-				props := resolveYAMLAlias(yamlMappingValue(resBody, "Properties"))
-				if props == nil || props.Kind != yaml.MappingNode {
-					continue
-				}
-				webACL := yamlMappingValue(props, "WebACLArn")
-				resArn := yamlMappingValue(props, "ResourceArn")
-				if !yamlHasNonEmptyValue(webACL) || !yamlHasNonEmptyValue(resArn) {
-					continue
-				}
-				for _, target := range extractCFNReferencedLogicalIDs(resArn, 0) {
-					idx.cfnWAFTargets[strings.ToLower(target)] = true
-				}
-			}
+		return true
+	})
+	return found
+}
+
+func hclBodyIsUnconditionallyCreated(body *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
+	if body == nil {
+		return false
+	}
+	for _, attr := range hclBodyAttrs(body, lang, src, "count") {
+		if hclExprHasConditional(attr.expr, lang) {
+			return false
+		}
+		v, ok := hclEvalStaticNumber(attr.expr, lang, src)
+		if !ok || v < 1 {
+			return false
 		}
 	}
+	for _, attr := range hclBodyAttrs(body, lang, src, "for_each") {
+		if hclExprHasConditional(attr.expr, lang) {
+			return false
+		}
+		if !hclExprIsStaticNonEmptyCollection(attr.expr, lang, src) {
+			return false
+		}
+	}
+	return true
+}
+
+func hclExprIsStaticNonEmptyCollection(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
+	n := hclUnwrapExpr(expr, lang)
+	if n == nil || n.HasError() {
+		return false
+	}
+	if n.Type(lang) == "function_call" {
+		var fnName string
+		var argsNode *gotreesitter.Node
+		for i := 0; i < n.NamedChildCount(); i++ {
+			ch := n.NamedChild(i)
+			switch ch.Type(lang) {
+			case "identifier":
+				if fnName == "" {
+					fnName = strings.TrimSpace(ch.Text(src))
+				}
+			case "function_arguments":
+				argsNode = ch
+			}
+		}
+		if (strings.EqualFold(fnName, "toset") || strings.EqualFold(fnName, "tolist") || strings.EqualFold(fnName, "tomap")) &&
+			argsNode != nil && argsNode.NamedChildCount() == 1 {
+			return hclExprIsStaticNonEmptyCollection(argsNode.NamedChild(0), lang, src)
+		}
+		return false
+	}
+	if n.Type(lang) == "collection_value" && n.NamedChildCount() == 1 {
+		n = n.NamedChild(0)
+	}
+	switch n.Type(lang) {
+	case "tuple":
+		count := 0
+		for i := 0; i < n.NamedChildCount(); i++ {
+			ch := n.NamedChild(i)
+			t := ch.Type(lang)
+			if t == "tuple_start" || t == "tuple_end" {
+				continue
+			}
+			count++
+		}
+		return count > 0
+	case "object":
+		for i := 0; i < n.NamedChildCount(); i++ {
+			if n.NamedChild(i).Type(lang) == "object_elem" {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func hclBodyHasUnconditionalNonEmptyAttr(body *gotreesitter.Node, lang *gotreesitter.Language, src []byte, name string) bool {
+	for _, a := range hclBodyAttrs(body, lang, src, name) {
+		if !hclExprHasConditional(a.expr, lang) && hclExprHasNonEmptyValue(a.expr, lang, src) {
+			return true
+		}
+	}
+	return false
+}
+
+func hclBodyHasUnconditionalSingleOrStaticAttr(body *gotreesitter.Node, lang *gotreesitter.Language, src []byte, name string) bool {
+	for _, a := range hclBodyAttrs(body, lang, src, name) {
+		if hclExprHasConditional(a.expr, lang) || !hclExprHasNonEmptyValue(a.expr, lang, src) {
+			continue
+		}
+		matches := reTFResourceRef.FindAllStringSubmatch(a.expr.Text(src), -1)
+		if len(matches) == 0 {
+			return true
+		}
+		if _, _, ok := extractUnconditionalTFResourceTarget(a.expr, lang, src); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func extractUnconditionalTFResourceTarget(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (string, string, bool) {
+	if expr == nil || expr.HasError() || hclExprHasConditional(expr, lang) {
+		return "", "", false
+	}
+	rawText := expr.Text(src)
+	matches := reTFResourceRef.FindAllStringSubmatch(rawText, -1)
+	if len(matches) == 0 {
+		return "", "", false
+	}
+	var resType, resName string
+	for _, m := range matches {
+		t := strings.ToLower(m[1])
+		n := strings.ToLower(m[2])
+		if resType == "" {
+			resType, resName = t, n
+		} else if t != resType || n != resName {
+			// Multiple distinct resources referenced (e.g. coalesce/ternary/list) cannot prove unconditional protection.
+			return "", "", false
+		}
+	}
+	return resType, resName, resType != "" && resName != ""
+}
+
+// collectCFNDocWAFTargets collects unconditional AWS::WAFv2::WebACLAssociation targets
+// strictly within a single CloudFormation YAML/JSON document. Associations that declare
+// a Condition key or conditional Fn::If target are never credited.
+func collectCFNDocWAFTargets(root *yaml.Node) map[string]bool {
+	if root == nil || root.Kind != yaml.MappingNode || yamlNodeHasDuplicateKeys(root) {
+		return nil
+	}
+	resNode := yamlMappingValue(root, "Resources")
+	if resNode == nil || resNode.Kind != yaml.MappingNode {
+		return nil
+	}
+	targets := make(map[string]bool)
+	for i := 0; i+1 < len(resNode.Content); i += 2 {
+		resBody := resolveYAMLAlias(resNode.Content[i+1])
+		if resBody == nil || resBody.Kind != yaml.MappingNode {
+			continue
+		}
+		typeVal, ok := yamlPlainStringScalar(yamlMappingValue(resBody, "Type"))
+		if !ok || !strings.EqualFold(typeVal, "AWS::WAFv2::WebACLAssociation") {
+			continue
+		}
+		// Never credit an association resource gated behind any CloudFormation Condition.
+		if yamlMappingValue(resBody, "Condition") != nil {
+			continue
+		}
+		props := resolveYAMLAlias(yamlMappingValue(resBody, "Properties"))
+		if props == nil || props.Kind != yaml.MappingNode {
+			continue
+		}
+		webACL := yamlMappingValue(props, "WebACLArn")
+		resArn := yamlMappingValue(props, "ResourceArn")
+		if !yamlHasNonEmptyValue(webACL) || !yamlHasNonEmptyValue(resArn) {
+			continue
+		}
+		if cfnYAMLNodeHasIfIntrinsic(webACL, 0) || cfnYAMLNodeHasIfIntrinsic(resArn, 0) {
+			continue
+		}
+		for _, target := range extractCFNReferencedLogicalIDs(resArn, 0) {
+			targets[strings.ToLower(target)] = true
+		}
+	}
+	return targets
+}
+
+func cfnYAMLNodeHasIfIntrinsic(node *yaml.Node, depth int) bool {
+	node = resolveYAMLAlias(node)
+	if node == nil || depth > maxHardeningYAMLDepth {
+		return false
+	}
+	if node.Tag == "!If" {
+		return true
+	}
+	switch node.Kind {
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			k := resolveYAMLAlias(node.Content[i])
+			if k != nil && k.Kind == yaml.ScalarNode && k.Value == "Fn::If" {
+				return true
+			}
+			if cfnYAMLNodeHasIfIntrinsic(node.Content[i+1], depth+1) {
+				return true
+			}
+		}
+	case yaml.SequenceNode:
+		for _, ch := range node.Content {
+			if cfnYAMLNodeHasIfIntrinsic(ch, depth+1) {
+				return true
+			}
+		}
+	case yaml.ScalarNode, yaml.DocumentNode, yaml.AliasNode:
+	}
+	return false
 }
 
 func extractCFNReferencedLogicalIDs(node *yaml.Node, depth int) []string {
@@ -377,12 +534,7 @@ func scanHardeningFile(relPath string, data []byte, lines []string, fp *model.Fi
 		if err != nil {
 			return
 		}
-		localIdx := wafIdx
-		if localIdx == nil {
-			localIdx = newHardeningWAFIndex()
-			collectCFNWAFAssociationsFromDocs(relPath, docs, localIdx)
-		}
-		scanCFNYAMLEdgeHardening(relPath, docs, exempts, fp, isTest, localIdx)
+		scanCFNYAMLEdgeHardening(relPath, docs, exempts, fp, isTest)
 		scanCFNYAMLAccessHardening(relPath, docs, exempts, fp, isTest)
 		scanCFNYAMLAPIHardening(relPath, docs, exempts, fp, isTest)
 		scanEnvoyEdgeHardening(relPath, docs, exempts, fp, isTest)
@@ -409,12 +561,7 @@ func scanHardeningFile(relPath string, data []byte, lines []string, fp *model.Fi
 			return
 		}
 		if isCFN {
-			localIdx := wafIdx
-			if localIdx == nil {
-				localIdx = newHardeningWAFIndex()
-				collectCFNWAFAssociationsFromDocs(relPath, docs, localIdx)
-			}
-			scanCFNYAMLEdgeHardening(relPath, docs, exempts, fp, isTest, localIdx)
+			scanCFNYAMLEdgeHardening(relPath, docs, exempts, fp, isTest)
 			scanCFNYAMLAccessHardening(relPath, docs, exempts, fp, isTest)
 			scanCFNYAMLAPIHardening(relPath, docs, exempts, fp, isTest)
 		}
@@ -540,23 +687,86 @@ func isLoopbackBindAddr(raw string) bool {
 	return false
 }
 
-func nginxDirectivesHaveRateLimit(list crossplane.Directives, recurseLocations bool) bool {
+type nginxRateLimitState struct {
+	hasLimitReq     bool
+	limitReqDryRun  bool
+	hasLimitConn    bool
+	limitConnDryRun bool
+	modSecurityOn   bool
+}
+
+func (s nginxRateLimitState) applyScope(list crossplane.Directives) nginxRateLimitState {
+	out := s
 	for _, d := range list {
-		if d == nil || d.IsComment() {
+		if d == nil || d.IsComment() || d.IsBlock() || len(d.Args) == 0 {
 			continue
 		}
-		name := strings.ToLower(d.Directive)
-		switch name {
-		case "limit_req", "limit_conn":
-			if len(d.Args) > 0 {
-				return true
+		arg0 := strings.ToLower(strings.TrimSpace(d.Args[0]))
+		switch strings.ToLower(d.Directive) {
+		case "limit_req":
+			if arg0 != "" {
+				out.hasLimitReq = true
+			}
+		case "limit_req_dry_run":
+			switch arg0 {
+			case "on":
+				out.limitReqDryRun = true
+			case "off":
+				out.limitReqDryRun = false
+			}
+		case "limit_conn":
+			if arg0 != "" {
+				out.hasLimitConn = true
+			}
+		case "limit_conn_dry_run":
+			switch arg0 {
+			case "on":
+				out.limitConnDryRun = true
+			case "off":
+				out.limitConnDryRun = false
 			}
 		case "modsecurity":
-			if len(d.Args) > 0 && strings.EqualFold(d.Args[0], "on") {
-				return true
+			switch arg0 {
+			case "on":
+				out.modSecurityOn = true
+			case "off":
+				out.modSecurityOn = false
 			}
-		case "location", "if", "limit_except":
-			if recurseLocations && d.IsBlock() && nginxDirectivesHaveRateLimit(d.Block, true) {
+		}
+	}
+	return out
+}
+
+func (s nginxRateLimitState) isActive() bool {
+	return (s.hasLimitReq && !s.limitReqDryRun) ||
+		(s.hasLimitConn && !s.limitConnDryRun) ||
+		s.modSecurityOn
+}
+
+func nginxLocationIsBlockedOrInternal(list crossplane.Directives) bool {
+	sawPublicAllow := false
+	for _, d := range list {
+		if d == nil || d.IsComment() || d.IsBlock() {
+			continue
+		}
+		switch strings.ToLower(d.Directive) {
+		case "internal":
+			return true
+		case "return":
+			if len(d.Args) > 0 {
+				switch strings.TrimSpace(d.Args[0]) {
+				case "403", "404", "444":
+					return true
+				}
+			}
+		case "allow":
+			if len(d.Args) > 0 && isPublicCIDR(d.Args[0]) {
+				sawPublicAllow = true
+			} else if len(d.Args) > 0 && strings.EqualFold(strings.TrimSpace(d.Args[0]), "all") {
+				sawPublicAllow = true
+			}
+		case "deny":
+			if len(d.Args) > 0 && strings.EqualFold(strings.TrimSpace(d.Args[0]), "all") && !sawPublicAllow {
 				return true
 			}
 		}
@@ -564,10 +774,45 @@ func nginxDirectivesHaveRateLimit(list crossplane.Directives, recurseLocations b
 	return false
 }
 
+func nginxServerHasEffectiveRateLimit(serverBlock crossplane.Directives, serverState nginxRateLimitState) bool {
+	hasAnyLoc := false
+	protectedReachable := 0
+	unprotectedReachable := 0
+
+	var inspectLocs func(list crossplane.Directives, parentState nginxRateLimitState)
+	inspectLocs = func(list crossplane.Directives, parentState nginxRateLimitState) {
+		for _, d := range list {
+			if d == nil || d.IsComment() || !d.IsBlock() {
+				continue
+			}
+			if strings.ToLower(d.Directive) != "location" {
+				continue
+			}
+			hasAnyLoc = true
+			if nginxLocationIsBlockedOrInternal(d.Block) {
+				continue
+			}
+			locState := parentState.applyScope(d.Block)
+			if locState.isActive() {
+				protectedReachable++
+			} else {
+				unprotectedReachable++
+			}
+			inspectLocs(d.Block, locState)
+		}
+	}
+	inspectLocs(serverBlock, serverState)
+
+	if !hasAnyLoc {
+		return serverState.isActive()
+	}
+	return unprotectedReachable == 0 && (serverState.isActive() || protectedReachable > 0)
+}
+
 func scanNginxEdgeHardening(relPath string, rootDirs crossplane.Directives, parseOK bool, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) {
 	serverIdx := 0
-	var inspectServers func(list crossplane.Directives, inheritedRateLimit bool)
-	inspectServers = func(list crossplane.Directives, inheritedRateLimit bool) {
+	var inspectServers func(list crossplane.Directives, inheritedState nginxRateLimitState, inHTTP bool)
+	inspectServers = func(list crossplane.Directives, inheritedState nginxRateLimitState, inHTTP bool) {
 		for _, d := range list {
 			if d == nil || d.IsComment() || !d.IsBlock() {
 				continue
@@ -575,19 +820,29 @@ func scanNginxEdgeHardening(relPath string, rootDirs crossplane.Directives, pars
 			name := strings.ToLower(d.Directive)
 			switch name {
 			case "http":
-				httpRateLimit := inheritedRateLimit || nginxDirectivesHaveRateLimit(d.Block, false)
-				inspectServers(d.Block, httpRateLimit)
+				httpState := inheritedState.applyScope(d.Block)
+				inspectServers(d.Block, httpState, true)
 			case "server":
 				serverIdx++
+				var hasAnyListen bool
 				var publicListenLine int
 				var publicListenArg string
 				var serverName string
+				var hasServerName bool
+				var hasLocation bool
 				for _, child := range d.Block {
-					if child == nil || child.IsComment() || child.IsBlock() {
+					if child == nil || child.IsComment() {
+						continue
+					}
+					if child.IsBlock() {
+						if strings.EqualFold(child.Directive, "location") {
+							hasLocation = true
+						}
 						continue
 					}
 					switch strings.ToLower(child.Directive) {
 					case "listen":
+						hasAnyListen = true
 						if len(child.Args) > 0 && !isLoopbackBindAddr(child.Args[0]) {
 							if publicListenLine == 0 {
 								publicListenLine = child.Line
@@ -595,16 +850,26 @@ func scanNginxEdgeHardening(relPath string, rootDirs crossplane.Directives, pars
 							}
 						}
 					case "server_name":
-						if len(child.Args) > 0 && serverName == "" {
-							serverName = child.Args[0]
+						if len(child.Args) > 0 {
+							hasServerName = true
+							if serverName == "" {
+								serverName = child.Args[0]
+							}
 						}
 					}
+				}
+				// In Nginx, a server {} inside http {} (or any server {} with server_name or location blocks)
+				// without an explicit listen directive implicitly listens publicly on port 80 (0.0.0.0:80).
+				if !hasAnyListen && (inHTTP || hasServerName || hasLocation) {
+					publicListenLine = maxLine(d.Line, 1)
+					publicListenArg = "implicit :80"
 				}
 				if publicListenLine == 0 {
 					continue
 				}
 
-				if inheritedRateLimit || nginxDirectivesHaveRateLimit(d.Block, true) {
+				serverState := inheritedState.applyScope(d.Block)
+				if nginxServerHasEffectiveRateLimit(d.Block, serverState) {
 					if parseOK {
 						fp.Hardening.HasWAFOrRateLimit = true
 					}
@@ -623,8 +888,8 @@ func scanNginxEdgeHardening(relPath string, rootDirs crossplane.Directives, pars
 					RuleID:      policy.RuleHardeningWAF,
 					File:        relPath,
 					Line:        lineNo,
-					Message:     fmt.Sprintf("Public Nginx %s lacks rate-limiting or WAF enforcement (`limit_req` / `limit_conn`)", label),
-					Remediation: "Define a `limit_req_zone` in `http {}` and enforce `limit_req zone=<name> burst=<n> nodelay;` (or `limit_conn`) on public `server`/`location` blocks.",
+					Message:     fmt.Sprintf("Public Nginx %s lacks effective rate-limiting or WAF enforcement (`limit_req` / `limit_conn` / `modsecurity on`)", label),
+					Remediation: "Define a `limit_req_zone` in `http {}` and enforce active `limit_req zone=<name> burst=<n> nodelay;` (without `limit_req_dry_run on;`) across all reachable public `server`/`location` blocks.",
 					Severity:    model.SeverityError,
 					Posture:     model.PostureQuantumVulnerable,
 					Exempted:    exempt,
@@ -634,7 +899,7 @@ func scanNginxEdgeHardening(relPath string, rootDirs crossplane.Directives, pars
 			}
 		}
 	}
-	inspectServers(rootDirs, false)
+	inspectServers(rootDirs, nginxRateLimitState{}, false)
 }
 
 // --- HAProxy Pillar 1: WAF & Rate-Limiting ---
@@ -900,6 +1165,11 @@ func isEnvoyHCMNode(m *yaml.Node) bool {
 	return yamlMappingValue(m, "http_filters") != nil || yamlMappingValue(m, "httpFilters") != nil
 }
 
+type envoyActiveProtectionFilter struct {
+	name      string
+	isLocalRL bool
+}
+
 func inspectEnvoyHCM(relPath string, idx int, hcmNode *yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
 	cfg := hcmNode
 	if tc := yamlMappingValue(hcmNode, "typed_config"); tc != nil && tc.Kind == yaml.MappingNode {
@@ -915,19 +1185,20 @@ func inspectEnvoyHCM(relPath string, idx int, hcmNode *yaml.Node, exempts *fileE
 		httpFilters = yamlMappingValue(cfg, "httpFilters")
 	}
 
-	hasProtection := false
+	var activeFilters []envoyActiveProtectionFilter
 	if httpFilters != nil && httpFilters.Kind == yaml.SequenceNode {
 		for _, elem := range httpFilters.Content {
 			f := resolveYAMLAlias(elem)
 			if f == nil || f.Kind != yaml.MappingNode {
 				continue
 			}
-			if isEnvoyRateLimitOrWAFFilter(f) {
-				hasProtection = true
-				break
+			if af, ok := classifyActiveEnvoyRateLimitOrWAFFilter(f); ok {
+				activeFilters = append(activeFilters, af)
 			}
 		}
 	}
+
+	hasProtection := len(activeFilters) > 0 && !envoyRoutesDisableProtection(cfg, activeFilters)
 
 	if hasProtection {
 		if allowPositive {
@@ -951,8 +1222,8 @@ func inspectEnvoyHCM(relPath string, idx int, hcmNode *yaml.Node, exempts *fileE
 		RuleID:      policy.RuleHardeningWAF,
 		File:        relPath,
 		Line:        lineNo,
-		Message:     fmt.Sprintf("Envoy HttpConnectionManager #%d lacks rate-limiting or WAF HTTP filter (`local_ratelimit`, `ratelimit`, or `wasm`)", idx),
-		Remediation: "Add `envoy.filters.http.local_ratelimit`, `envoy.filters.http.ratelimit`, or a WAF `envoy.filters.http.wasm` filter to `http_filters` before `envoy.filters.http.router`.",
+		Message:     fmt.Sprintf("Envoy HttpConnectionManager #%d lacks active rate-limiting or WAF HTTP filter (`local_ratelimit`, `ratelimit`, or `wasm`)", idx),
+		Remediation: "Add an actively enforced `envoy.filters.http.local_ratelimit` (with `token_bucket.max_tokens > 0` and non-zero `filter_enabled`/`filter_enforced`), `envoy.filters.http.ratelimit`, or WAF `envoy.filters.http.wasm` filter to `http_filters` without route-level `disabled: true` overrides.",
 		Severity:    model.SeverityError,
 		Posture:     model.PostureQuantumVulnerable,
 		Exempted:    exempt,
@@ -961,22 +1232,221 @@ func inspectEnvoyHCM(relPath string, idx int, hcmNode *yaml.Node, exempts *fileE
 	})
 }
 
-func isEnvoyRateLimitOrWAFFilter(f *yaml.Node) bool {
-	checkToken := func(s string) bool {
-		l := strings.ToLower(strings.TrimSpace(s))
-		return strings.Contains(l, "local_ratelimit") ||
-			strings.Contains(l, ".ratelimit") ||
-			strings.Contains(l, "rate_limit") ||
-			strings.Contains(l, "envoy.filters.http.wasm") ||
-			strings.Contains(l, "extensions.filters.http.wasm")
+func classifyActiveEnvoyRateLimitOrWAFFilter(f *yaml.Node) (envoyActiveProtectionFilter, bool) {
+	if disabledNode := yamlMappingValue(f, "disabled"); disabledNode != nil {
+		if b, ok := extractEnvoyBoolValue(disabledNode); ok && b {
+			return envoyActiveProtectionFilter{}, false
+		}
 	}
-	if name, ok := yamlPlainStringScalar(yamlMappingValue(f, "name")); ok && checkToken(name) {
-		return true
-	}
+	name, _ := yamlPlainStringScalar(yamlMappingValue(f, "name"))
+	nameLower := strings.ToLower(strings.TrimSpace(name))
+
+	var tc *yaml.Node
+	var typeLower string
 	for _, k := range []string{"typed_config", "typedConfig"} {
-		if tc := yamlMappingValue(f, k); tc != nil && tc.Kind == yaml.MappingNode {
-			if t, ok := yamlPlainStringScalar(yamlMappingValue(tc, "@type")); ok && checkToken(t) {
+		if node := yamlMappingValue(f, k); node != nil && node.Kind == yaml.MappingNode {
+			tc = node
+			if t, ok := yamlPlainStringScalar(yamlMappingValue(node, "@type")); ok {
+				typeLower = strings.ToLower(strings.TrimSpace(t))
+			}
+			break
+		}
+	}
+
+	isLocalRL := strings.Contains(nameLower, "local_ratelimit") ||
+		strings.Contains(nameLower, "localratelimit") ||
+		strings.Contains(typeLower, "local_ratelimit") ||
+		strings.Contains(typeLower, "localratelimit")
+	if isLocalRL {
+		if !envoyLocalRateLimitConfigActive(tc) {
+			return envoyActiveProtectionFilter{}, false
+		}
+		if nameLower == "" {
+			nameLower = "envoy.filters.http.local_ratelimit"
+		}
+		return envoyActiveProtectionFilter{name: nameLower, isLocalRL: true}, true
+	}
+
+	isOther := strings.Contains(nameLower, ".ratelimit") ||
+		strings.Contains(nameLower, "rate_limit") ||
+		strings.Contains(nameLower, "envoy.filters.http.wasm") ||
+		strings.Contains(nameLower, "extensions.filters.http.wasm") ||
+		strings.Contains(typeLower, ".ratelimit") ||
+		strings.Contains(typeLower, "rate_limit") ||
+		strings.Contains(typeLower, "envoy.filters.http.wasm") ||
+		strings.Contains(typeLower, "extensions.filters.http.wasm")
+	if isOther {
+		return envoyActiveProtectionFilter{name: nameLower, isLocalRL: false}, true
+	}
+	return envoyActiveProtectionFilter{}, false
+}
+
+func envoyLocalRateLimitConfigActive(tc *yaml.Node) bool {
+	if tc == nil || tc.Kind != yaml.MappingNode {
+		return false
+	}
+	tb := yamlMappingValue(tc, "token_bucket")
+	if tb == nil {
+		tb = yamlMappingValue(tc, "tokenBucket")
+	}
+	if tb == nil || tb.Kind != yaml.MappingNode {
+		return false
+	}
+	maxTokNode := yamlMappingValue(tb, "max_tokens")
+	if maxTokNode == nil {
+		maxTokNode = yamlMappingValue(tb, "maxTokens")
+	}
+	maxTok, okMax := yamlPlainIntScalar(maxTokNode)
+	if !okMax || maxTok <= 0 {
+		return false
+	}
+	for _, key := range []string{"filter_enabled", "filterEnabled", "filter_enforced", "filterEnforced"} {
+		if fe := yamlMappingValue(tc, key); fe != nil {
+			if envoyFractionalPercentIsZero(fe) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func envoyFractionalPercentIsZero(node *yaml.Node) bool {
+	node = resolveYAMLAlias(node)
+	if node == nil || node.Kind != yaml.MappingNode {
+		return false
+	}
+	target := node
+	if dv := yamlMappingValue(node, "default_value"); dv != nil && dv.Kind == yaml.MappingNode {
+		target = dv
+	} else if dv := yamlMappingValue(node, "defaultValue"); dv != nil && dv.Kind == yaml.MappingNode {
+		target = dv
+	}
+	numNode := yamlMappingValue(target, "numerator")
+	if numNode == nil {
+		// In protobuf FractionalPercent, an explicit default_value object omitting numerator defaults to 0.
+		return target != node
+	}
+	num, ok := yamlPlainIntScalar(numNode)
+	return !ok || num <= 0
+}
+
+func envoyRoutesDisableProtection(cfg *yaml.Node, activeFilters []envoyActiveProtectionFilter) bool {
+	rc := yamlMappingValue(cfg, "route_config")
+	if rc == nil {
+		rc = yamlMappingValue(cfg, "routeConfig")
+	}
+	if rc == nil || rc.Kind != yaml.MappingNode {
+		return false
+	}
+	vhosts := yamlMappingValue(rc, "virtual_hosts")
+	if vhosts == nil {
+		vhosts = yamlMappingValue(rc, "virtualHosts")
+	}
+	if vhosts == nil || vhosts.Kind != yaml.SequenceNode {
+		return false
+	}
+
+	for _, vhElem := range vhosts.Content {
+		vh := resolveYAMLAlias(vhElem)
+		if vh == nil || vh.Kind != yaml.MappingNode {
+			continue
+		}
+		vhPFC := envoyTypedPerFilterConfig(vh)
+		routes := yamlMappingValue(vh, "routes")
+		if routes == nil || routes.Kind != yaml.SequenceNode || len(routes.Content) == 0 {
+			if envoyAllActiveFiltersDisabled(activeFilters, vhPFC, nil) {
 				return true
+			}
+			continue
+		}
+		for _, rElem := range routes.Content {
+			r := resolveYAMLAlias(rElem)
+			if r == nil || r.Kind != yaml.MappingNode {
+				continue
+			}
+			rPFC := envoyTypedPerFilterConfig(r)
+			if envoyAllActiveFiltersDisabled(activeFilters, vhPFC, rPFC) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func envoyTypedPerFilterConfig(node *yaml.Node) *yaml.Node {
+	if node == nil || node.Kind != yaml.MappingNode {
+		return nil
+	}
+	if pfc := yamlMappingValue(node, "typed_per_filter_config"); pfc != nil && pfc.Kind == yaml.MappingNode {
+		return pfc
+	}
+	if pfc := yamlMappingValue(node, "typedPerFilterConfig"); pfc != nil && pfc.Kind == yaml.MappingNode {
+		return pfc
+	}
+	return nil
+}
+
+func envoyAllActiveFiltersDisabled(activeFilters []envoyActiveProtectionFilter, vhPFC, routePFC *yaml.Node) bool {
+	for _, af := range activeFilters {
+		disabled := false
+		if entry := lookupEnvoyPerFilterEntry(vhPFC, af); entry != nil {
+			disabled = envoyPerFilterEntryDisables(entry, af.isLocalRL)
+		}
+		if entry := lookupEnvoyPerFilterEntry(routePFC, af); entry != nil {
+			disabled = envoyPerFilterEntryDisables(entry, af.isLocalRL)
+		}
+		if !disabled {
+			return false
+		}
+	}
+	return true
+}
+
+func lookupEnvoyPerFilterEntry(pfc *yaml.Node, af envoyActiveProtectionFilter) *yaml.Node {
+	if pfc == nil || pfc.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(pfc.Content); i += 2 {
+		k := resolveYAMLAlias(pfc.Content[i])
+		if k == nil || k.Kind != yaml.ScalarNode {
+			continue
+		}
+		kl := strings.ToLower(strings.TrimSpace(k.Value))
+		if kl == af.name || (af.isLocalRL && (strings.Contains(kl, "local_ratelimit") || strings.Contains(kl, "localratelimit"))) {
+			return resolveYAMLAlias(pfc.Content[i+1])
+		}
+	}
+	return nil
+}
+
+func envoyPerFilterEntryDisables(entry *yaml.Node, isLocalRL bool) bool {
+	if entry == nil || entry.Kind != yaml.MappingNode {
+		return false
+	}
+	if dNode := yamlMappingValue(entry, "disabled"); dNode != nil {
+		if b, ok := extractEnvoyBoolValue(dNode); ok && b {
+			return true
+		}
+	}
+	if isLocalRL {
+		for _, key := range []string{"filter_enabled", "filterEnabled", "filter_enforced", "filterEnforced"} {
+			if fe := yamlMappingValue(entry, key); fe != nil && envoyFractionalPercentIsZero(fe) {
+				return true
+			}
+		}
+		tb := yamlMappingValue(entry, "token_bucket")
+		if tb == nil {
+			tb = yamlMappingValue(entry, "tokenBucket")
+		}
+		if tb != nil && tb.Kind == yaml.MappingNode {
+			maxTokNode := yamlMappingValue(tb, "max_tokens")
+			if maxTokNode == nil {
+				maxTokNode = yamlMappingValue(tb, "maxTokens")
+			}
+			if maxTokNode != nil {
+				if v, ok := yamlPlainIntScalar(maxTokNode); !ok || v <= 0 {
+					return true
+				}
 			}
 		}
 	}
@@ -997,7 +1467,7 @@ type traefikHardeningData struct {
 	RateLimitMiddleware map[string]bool // middleware name -> has rateLimit/WAF
 }
 
-func scanTraefikYAMLEdgeHardening(relPath string, docs []*yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) {
+func extractTraefikYAMLData(docs []*yaml.Node) (traefikHardeningData, bool) {
 	data := traefikHardeningData{
 		DefinedMiddlewares:  make(map[string]bool),
 		RateLimitMiddleware: make(map[string]bool),
@@ -1108,7 +1578,11 @@ func scanTraefikYAMLEdgeHardening(relPath string, docs []*yaml.Node, exempts *fi
 			}
 		}
 	}
+	return data, allowPositive
+}
 
+func scanTraefikYAMLEdgeHardening(relPath string, docs []*yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) {
+	data, allowPositive := extractTraefikYAMLData(docs)
 	evalTraefikHardeningData(relPath, data, allowPositive, exempts, fp, isTest)
 }
 
@@ -1317,6 +1791,30 @@ func scanTraefikTOMLEdgeHardening(relPath string, data []byte, exempts *fileExem
 	evalTraefikHardeningData(relPath, parsed, parseOK, exempts, fp, isTest)
 }
 
+func traefikRouterIsProtected(r traefikHardeningRouter, data traefikHardeningData) bool {
+	for _, mwRef := range r.Middlewares {
+		mwBase := strings.ToLower(strings.TrimSpace(mwRef))
+		if at := strings.IndexByte(mwBase, '@'); at >= 0 {
+			mwBase = mwBase[:at]
+		}
+		if mwBase == "" {
+			continue
+		}
+		if data.DefinedMiddlewares[mwBase] {
+			if data.RateLimitMiddleware[mwBase] {
+				return true
+			}
+			continue
+		}
+		if strings.Contains(mwBase, "ratelimit") || strings.Contains(mwBase, "rate-limit") ||
+			strings.Contains(mwBase, "rate_limit") || strings.Contains(mwBase, "throttle") ||
+			strings.Contains(mwBase, "waf") {
+			return true
+		}
+	}
+	return false
+}
+
 func evalTraefikHardeningData(relPath string, data traefikHardeningData, allowPositive bool, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) {
 	if len(data.Routers) == 0 {
 		if allowPositive && len(data.RateLimitMiddleware) > 0 {
@@ -1325,31 +1823,7 @@ func evalTraefikHardeningData(relPath string, data traefikHardeningData, allowPo
 		return
 	}
 	for _, r := range data.Routers {
-		protected := false
-		for _, mwRef := range r.Middlewares {
-			mwBase := strings.ToLower(strings.TrimSpace(mwRef))
-			if at := strings.IndexByte(mwBase, '@'); at >= 0 {
-				mwBase = mwBase[:at]
-			}
-			if mwBase == "" {
-				continue
-			}
-			if data.DefinedMiddlewares[mwBase] {
-				if data.RateLimitMiddleware[mwBase] {
-					protected = true
-					break
-				}
-				continue
-			}
-			if strings.Contains(mwBase, "ratelimit") || strings.Contains(mwBase, "rate-limit") ||
-				strings.Contains(mwBase, "rate_limit") || strings.Contains(mwBase, "throttle") ||
-				strings.Contains(mwBase, "waf") {
-				protected = true
-				break
-			}
-		}
-
-		if protected {
+		if traefikRouterIsProtected(r, data) {
 			if allowPositive {
 				fp.Hardening.HasWAFOrRateLimit = true
 			}
@@ -1377,7 +1851,164 @@ func evalTraefikHardeningData(relPath string, data traefikHardeningData, allowPo
 
 // --- Kubernetes Ingress Pillar 1: WAF & Rate-Limiting ---
 
+type k8sTraefikMiddlewareSpec struct {
+	namespace    string
+	name         string
+	hasRateLimit bool
+	hasAuth      bool
+}
+
+func collectK8sTraefikMiddlewares(docs []*yaml.Node) []k8sTraefikMiddlewareSpec {
+	var out []k8sTraefikMiddlewareSpec
+	for _, doc := range docs {
+		root := unwrapYAMLDocument(doc)
+		if root == nil || root.Kind != yaml.MappingNode {
+			continue
+		}
+		apiVal, _ := yamlPlainStringScalar(yamlMappingValue(root, "apiVersion"))
+		kindVal, _ := yamlPlainStringScalar(yamlMappingValue(root, "kind"))
+		if !strings.Contains(strings.ToLower(apiVal), "traefik") || !strings.EqualFold(kindVal, "Middleware") {
+			continue
+		}
+		name := strings.ToLower(strings.TrimSpace(k8sMetadataName(root, "")))
+		if name == "" {
+			continue
+		}
+		meta := yamlMappingValue(root, "metadata")
+		ns, _ := yamlPlainStringScalar(yamlMappingValue(meta, "namespace"))
+		ns = strings.ToLower(strings.TrimSpace(ns))
+		spec := yamlMappingValue(root, "spec")
+		hasRL := spec != nil && spec.Kind == yaml.MappingNode && yamlMappingValue(spec, "rateLimit") != nil
+		hasAuth := spec != nil && spec.Kind == yaml.MappingNode &&
+			(yamlMappingValue(spec, "forwardAuth") != nil || yamlMappingValue(spec, "basicAuth") != nil || yamlMappingValue(spec, "digestAuth") != nil)
+		out = append(out, k8sTraefikMiddlewareSpec{
+			namespace:    ns,
+			name:         name,
+			hasRateLimit: hasRL,
+			hasAuth:      hasAuth,
+		})
+	}
+	return out
+}
+
+func resolveK8sTraefikMiddlewareAnnotation(annVal, ingressNS string, mws []k8sTraefikMiddlewareSpec, want func(k8sTraefikMiddlewareSpec) bool) bool {
+	if len(mws) == 0 || strings.TrimSpace(annVal) == "" {
+		return false
+	}
+	ingNS := strings.ToLower(strings.TrimSpace(ingressNS))
+	if ingNS == "" {
+		ingNS = "default"
+	}
+	for _, rawRef := range strings.Split(annVal, ",") {
+		ref := strings.ToLower(strings.TrimSpace(rawRef))
+		if at := strings.IndexByte(ref, '@'); at >= 0 {
+			ref = ref[:at]
+		}
+		if ref == "" {
+			continue
+		}
+		for _, mw := range mws {
+			if !want(mw) {
+				continue
+			}
+			mwNS := mw.namespace
+			if mwNS == "" {
+				mwNS = ingNS
+			}
+			if ref == mw.name || ref == mwNS+"-"+mw.name || (mw.namespace == "" && ref == "default-"+mw.name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func k8sIngressClass(root, anns *yaml.Node) string {
+	spec := yamlMappingValue(root, "spec")
+	if cls, ok := yamlPlainStringScalar(yamlMappingValue(spec, "ingressClassName")); ok && strings.TrimSpace(cls) != "" {
+		return strings.ToLower(strings.TrimSpace(cls))
+	}
+	if cls, ok := yamlPlainStringScalar(yamlMappingValue(anns, "kubernetes.io/ingress.class")); ok && strings.TrimSpace(cls) != "" {
+		return strings.ToLower(strings.TrimSpace(cls))
+	}
+	return ""
+}
+
+func k8sIngressUsesALBController(root, anns *yaml.Node) bool {
+	if cls := k8sIngressClass(root, anns); cls != "" {
+		return cls == "alb" || cls == "aws-alb"
+	}
+	// When ingressClassName is omitted, reject conflicting non-ALB controller annotations.
+	if anns != nil && anns.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(anns.Content); i += 2 {
+			k := resolveYAMLAlias(anns.Content[i])
+			if k == nil || k.Kind != yaml.ScalarNode {
+				continue
+			}
+			kl := strings.ToLower(strings.TrimSpace(k.Value))
+			if strings.HasPrefix(kl, "nginx.ingress.kubernetes.io/") ||
+				strings.HasPrefix(kl, "traefik.ingress.kubernetes.io/") ||
+				strings.HasPrefix(kl, "haproxy.org/") ||
+				strings.HasPrefix(kl, "konghq.com/") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func k8sIngressIsInternalALB(root, anns *yaml.Node) bool {
+	scheme, hasScheme := yamlPlainStringScalar(yamlMappingValue(anns, "alb.ingress.kubernetes.io/scheme"))
+	if !hasScheme || !strings.EqualFold(strings.TrimSpace(scheme), "internal") {
+		return false
+	}
+	return k8sIngressUsesALBController(root, anns)
+}
+
+func k8sIngressHasWAFProtection(root, anns *yaml.Node, ingNS string, traefikMWs []k8sTraefikMiddlewareSpec) bool {
+	if anns == nil || anns.Kind != yaml.MappingNode {
+		return false
+	}
+	isALB := k8sIngressUsesALBController(root, anns)
+	for i := 0; i+1 < len(anns.Content); i += 2 {
+		k := resolveYAMLAlias(anns.Content[i])
+		v := resolveYAMLAlias(anns.Content[i+1])
+		if k == nil || k.Kind != yaml.ScalarNode {
+			continue
+		}
+		val, hasVal := yamlPlainStringScalar(v)
+		if !hasVal || strings.TrimSpace(val) == "" {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(k.Value)) {
+		case "nginx.ingress.kubernetes.io/limit-rps",
+			"nginx.ingress.kubernetes.io/limit-rpm",
+			"nginx.ingress.kubernetes.io/limit-connections",
+			"haproxy.org/rate-limit-requests":
+			return true
+		case "alb.ingress.kubernetes.io/wafv2-acl-arn",
+			"alb.ingress.kubernetes.io/waf-acl-id":
+			if isALB {
+				return true
+			}
+		case "traefik.ingress.kubernetes.io/router.middlewares":
+			if resolveK8sTraefikMiddlewareAnnotation(val, ingNS, traefikMWs, func(mw k8sTraefikMiddlewareSpec) bool {
+				return mw.hasRateLimit
+			}) {
+				return true
+			}
+		case "nginx.ingress.kubernetes.io/enable-modsecurity":
+			if strings.EqualFold(val, "true") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func scanK8sIngressEdgeHardening(relPath string, docs []*yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) {
+	traefikMWs := collectK8sTraefikMiddlewares(docs)
+
 	for _, doc := range docs {
 		root := unwrapYAMLDocument(doc)
 		if root == nil || root.Kind != yaml.MappingNode {
@@ -1392,42 +2023,14 @@ func scanK8sIngressEdgeHardening(relPath string, docs []*yaml.Node, exempts *fil
 		meta := yamlMappingValue(root, "metadata")
 		anns := yamlMappingValue(meta, "annotations")
 		name := k8sMetadataName(root, "ingress")
+		ingNS, _ := yamlPlainStringScalar(yamlMappingValue(meta, "namespace"))
 
-		// Skip explicitly internal ALB ingresses.
-		if scheme, hasScheme := yamlPlainStringScalar(yamlMappingValue(anns, "alb.ingress.kubernetes.io/scheme")); hasScheme && strings.EqualFold(scheme, "internal") {
+		// Skip explicitly internal ALB ingresses only when the Ingress actually uses the ALB controller.
+		if k8sIngressIsInternalALB(root, anns) {
 			continue
 		}
 
-		hasProtection := false
-		if anns != nil && anns.Kind == yaml.MappingNode {
-			for i := 0; i+1 < len(anns.Content); i += 2 {
-				k := resolveYAMLAlias(anns.Content[i])
-				v := resolveYAMLAlias(anns.Content[i+1])
-				if k == nil || k.Kind != yaml.ScalarNode {
-					continue
-				}
-				val, hasVal := yamlPlainStringScalar(v)
-				if !hasVal || strings.TrimSpace(val) == "" {
-					continue
-				}
-				switch strings.ToLower(strings.TrimSpace(k.Value)) {
-				case "nginx.ingress.kubernetes.io/limit-rps",
-					"nginx.ingress.kubernetes.io/limit-rpm",
-					"nginx.ingress.kubernetes.io/limit-connections",
-					"alb.ingress.kubernetes.io/wafv2-acl-arn",
-					"alb.ingress.kubernetes.io/waf-acl-id",
-					"traefik.ingress.kubernetes.io/router.middlewares",
-					"haproxy.org/rate-limit-requests":
-					hasProtection = true
-				case "nginx.ingress.kubernetes.io/enable-modsecurity":
-					if strings.EqualFold(val, "true") {
-						hasProtection = true
-					}
-				}
-			}
-		}
-
-		if hasProtection {
+		if k8sIngressHasWAFProtection(root, anns, ingNS, traefikMWs) {
 			if allowPositive {
 				fp.Hardening.HasWAFOrRateLimit = true
 			}
@@ -1447,7 +2050,7 @@ func scanK8sIngressEdgeHardening(relPath string, docs []*yaml.Node, exempts *fil
 			File:        relPath,
 			Line:        lineNo,
 			Message:     fmt.Sprintf("Kubernetes Ingress %q lacks rate-limiting or WAF annotations", name),
-			Remediation: "Add ingress rate-limiting or WAF annotations (e.g. `nginx.ingress.kubernetes.io/limit-rps`, `alb.ingress.kubernetes.io/wafv2-acl-arn`, `traefik.ingress.kubernetes.io/router.middlewares`, or `haproxy.org/rate-limit-requests`).",
+			Remediation: "Add ingress rate-limiting or WAF annotations (e.g. `nginx.ingress.kubernetes.io/limit-rps`, `alb.ingress.kubernetes.io/wafv2-acl-arn`, a resolved Traefik `rateLimit` `Middleware` CRD via `traefik.ingress.kubernetes.io/router.middlewares`, or `haproxy.org/rate-limit-requests`).",
 			Severity:    model.SeverityError,
 			Posture:     model.PostureQuantumVulnerable,
 			Exempted:    exempt,
@@ -1472,8 +2075,9 @@ func scanTerraformEdgeHardening(relPath string, root *gotreesitter.Node, lang *g
 		switch resType {
 		case "aws_wafv2_web_acl_association":
 			if blockAllowPositive &&
-				hclBodyHasNonEmptyAttr(blkBody, lang, src, "resource_arn") &&
-				hclBodyHasNonEmptyAttr(blkBody, lang, src, "web_acl_arn") {
+				hclBodyIsUnconditionallyCreated(blkBody, lang, src) &&
+				hclBodyHasUnconditionalSingleOrStaticAttr(blkBody, lang, src, "resource_arn") &&
+				hclBodyHasUnconditionalNonEmptyAttr(blkBody, lang, src, "web_acl_arn") {
 				fp.Hardening.HasWAFOrRateLimit = true
 			}
 
@@ -1486,7 +2090,7 @@ func scanTerraformEdgeHardening(relPath string, root *gotreesitter.Node, lang *g
 			if isInternal, ok := hclBodyFirstStaticBool(blkBody, lang, src, "internal"); ok && isInternal {
 				continue
 			}
-			if wafIdx.isTFWAFProtected(resType, resName) {
+			if wafIdx.isTFWAFProtected(relPath, resType, resName) {
 				if blockAllowPositive {
 					fp.Hardening.HasWAFOrRateLimit = true
 				}
@@ -1534,7 +2138,7 @@ func scanTerraformEdgeHardening(relPath string, root *gotreesitter.Node, lang *g
 		case "aws_api_gateway_stage", "aws_apigatewayv2_stage":
 			hasInlineThrottle := tfStageHasInlineThrottle(blkBody, lang, src)
 			hasInlineWAF := hclBodyHasNonEmptyAttr(blkBody, lang, src, "web_acl_arn") || hclBodyHasNonEmptyAttr(blkBody, lang, src, "web_acl_id")
-			if hasInlineThrottle || hasInlineWAF || wafIdx.isTFWAFProtected(resType, resName) || wafIdx.isTFThrottleProtected(resType, resName) {
+			if hasInlineThrottle || hasInlineWAF || wafIdx.isTFWAFProtected(relPath, resType, resName) || wafIdx.isTFThrottleProtected(relPath, resType, resName) {
 				if blockAllowPositive {
 					fp.Hardening.HasWAFOrRateLimit = true
 				}
@@ -1680,7 +2284,7 @@ func scanTFCloudflareZoneWAF(relPath, resName string, startLine int, blkBody *go
 
 // --- CloudFormation Pillar 1: WAF & Rate-Limiting (YAML & JSON) ---
 
-func scanCFNYAMLEdgeHardening(relPath string, docs []*yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool, wafIdx *hardeningWAFIndex) {
+func scanCFNYAMLEdgeHardening(relPath string, docs []*yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) {
 	for _, doc := range docs {
 		root := unwrapYAMLDocument(doc)
 		if root == nil || root.Kind != yaml.MappingNode {
@@ -1691,6 +2295,7 @@ func scanCFNYAMLEdgeHardening(relPath string, docs []*yaml.Node, exempts *fileEx
 		if resNode == nil || resNode.Kind != yaml.MappingNode {
 			continue
 		}
+		docWAFTargets := collectCFNDocWAFTargets(root)
 		for i := 0; i+1 < len(resNode.Content); i += 2 {
 			resKeyNode := resolveYAMLAlias(resNode.Content[i])
 			resName := ""
@@ -1713,10 +2318,13 @@ func scanCFNYAMLEdgeHardening(relPath string, docs []*yaml.Node, exempts *fileEx
 
 			switch {
 			case strings.EqualFold(typeVal, "AWS::WAFv2::WebACLAssociation"):
-				if allowPositive && props != nil &&
-					yamlHasNonEmptyValue(yamlMappingValue(props, "ResourceArn")) &&
-					yamlHasNonEmptyValue(yamlMappingValue(props, "WebACLArn")) {
-					fp.Hardening.HasWAFOrRateLimit = true
+				if yamlMappingValue(resBody, "Condition") == nil && allowPositive && props != nil {
+					resArn := yamlMappingValue(props, "ResourceArn")
+					webACL := yamlMappingValue(props, "WebACLArn")
+					if yamlHasNonEmptyValue(resArn) && yamlHasNonEmptyValue(webACL) &&
+						!cfnYAMLNodeHasIfIntrinsic(resArn, 0) && !cfnYAMLNodeHasIfIntrinsic(webACL, 0) {
+						fp.Hardening.HasWAFOrRateLimit = true
+					}
 				}
 
 			case strings.EqualFold(typeVal, "AWS::ElasticLoadBalancingV2::LoadBalancer"):
@@ -1728,7 +2336,7 @@ func scanCFNYAMLEdgeHardening(relPath string, docs []*yaml.Node, exempts *fileEx
 						continue
 					}
 				}
-				if wafIdx.isCFNWAFProtected(resName) {
+				if docWAFTargets[strings.ToLower(resName)] {
 					if allowPositive {
 						fp.Hardening.HasWAFOrRateLimit = true
 					}
@@ -1784,7 +2392,7 @@ func scanCFNYAMLEdgeHardening(relPath string, docs []*yaml.Node, exempts *fileEx
 
 			case strings.EqualFold(typeVal, "AWS::ApiGateway::Stage"), strings.EqualFold(typeVal, "AWS::ApiGatewayV2::Stage"):
 				hasThrottle := cfnStageHasThrottle(props)
-				if hasThrottle || wafIdx.isCFNWAFProtected(resName) {
+				if hasThrottle || docWAFTargets[strings.ToLower(resName)] {
 					if allowPositive {
 						fp.Hardening.HasWAFOrRateLimit = true
 					}
@@ -1942,111 +2550,6 @@ func hclBodyHasPositiveNumberAttr(body *gotreesitter.Node, lang *gotreesitter.La
 		}
 	}
 	return false
-}
-
-func hclExprStaticStrings(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte) ([]string, bool) {
-	if s, ok := hclExprStaticString(expr, lang, src); ok {
-		return []string{s}, true
-	}
-	n := hclUnwrapExpr(expr, lang)
-	if n == nil || n.HasError() {
-		return nil, false
-	}
-	if n.Type(lang) == "collection_value" && n.NamedChildCount() == 1 {
-		n = n.NamedChild(0)
-	}
-	if n.Type(lang) != "tuple" {
-		return nil, false
-	}
-	var out []string
-	for i := 0; i < n.NamedChildCount(); i++ {
-		ch := n.NamedChild(i)
-		if s, ok := hclExprStaticString(ch, lang, src); ok {
-			out = append(out, s)
-		}
-	}
-	return out, len(out) > 0
-}
-
-func hclExprToAny(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte, depth int) (any, bool) {
-	if depth > maxHardeningYAMLDepth {
-		return nil, false
-	}
-	n := hclUnwrapExpr(expr, lang)
-	if n == nil || n.HasError() {
-		return nil, false
-	}
-	if s, ok := hclExprStaticString(n, lang, src); ok {
-		return s, true
-	}
-	if b, ok := hclExprStaticBool(n, lang, src); ok {
-		return b, true
-	}
-	if hclExprIsNull(n, lang, src) {
-		return nil, true
-	}
-	if num, ok := hclEvalStaticNumber(n, lang, src); ok {
-		return num, true
-	}
-	if n.Type(lang) == "collection_value" && n.NamedChildCount() == 1 {
-		n = n.NamedChild(0)
-	}
-	switch n.Type(lang) {
-	case "tuple":
-		arr := make([]any, 0, n.NamedChildCount())
-		for i := 0; i < n.NamedChildCount(); i++ {
-			v, ok := hclExprToAny(n.NamedChild(i), lang, src, depth+1)
-			if !ok {
-				continue
-			}
-			arr = append(arr, v)
-		}
-		return arr, true
-	case "object":
-		obj := make(map[string]any, n.NamedChildCount())
-		for i := 0; i < n.NamedChildCount(); i++ {
-			elem := n.NamedChild(i)
-			if elem.Type(lang) != "object_elem" || elem.NamedChildCount() < 2 {
-				continue
-			}
-			keyNode := hclUnwrapExpr(elem.NamedChild(0), lang)
-			var key string
-			if s, ok := hclExprStaticString(keyNode, lang, src); ok {
-				key = s
-			} else if keyNode != nil {
-				key = strings.TrimSpace(keyNode.Text(src))
-				key = strings.Trim(key, `"`)
-			}
-			if key == "" {
-				continue
-			}
-			val, ok := hclExprToAny(elem.NamedChild(1), lang, src, depth+1)
-			if !ok {
-				val = strings.TrimSpace(elem.NamedChild(1).Text(src))
-			}
-			obj[key] = val
-		}
-		return obj, true
-	case "function_call":
-		// Handle jsonencode(<expr>).
-		var fnName string
-		var argsNode *gotreesitter.Node
-		for i := 0; i < n.NamedChildCount(); i++ {
-			ch := n.NamedChild(i)
-			switch ch.Type(lang) {
-			case "identifier":
-				if fnName == "" {
-					fnName = strings.TrimSpace(ch.Text(src))
-				}
-			case "function_arguments":
-				argsNode = ch
-			}
-		}
-		if strings.EqualFold(fnName, "jsonencode") && argsNode != nil && argsNode.NamedChildCount() >= 1 {
-			return hclExprToAny(argsNode.NamedChild(0), lang, src, depth+1)
-		}
-	}
-	return nil, false
 }
 
 func yamlPlainBoolScalar(node *yaml.Node) (bool, bool) {

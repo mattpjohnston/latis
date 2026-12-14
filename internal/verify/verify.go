@@ -1,6 +1,7 @@
 package verify
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -10,7 +11,9 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"os"
@@ -39,6 +42,8 @@ type CertSummary struct {
 // TLSProbeResult captures ground-truth wire-level TLS handshake negotiation.
 type TLSProbeResult struct {
 	Target                  string        `json:"target"`
+	TCPConnected            bool          `json:"tcp_connected,omitempty"`
+	CleartextObserved       bool          `json:"cleartext_observed,omitempty"`
 	TLSVersion              string        `json:"tls_version"`
 	CipherSuite             string        `json:"cipher_suite"`
 	NegotiatedGroup         string        `json:"negotiated_group"`
@@ -119,7 +124,14 @@ func ProbeTLS(ctx context.Context, target string, insecureSkipVerify bool, timeo
 	conn := tls.Client(fc, pqcCfg)
 	if hsErr := conn.HandshakeContext(dialCtx); hsErr != nil {
 		_ = conn.Close()
-		return TLSProbeResult{Target: target, Error: hsErr.Error()}
+		flight := fc.StopAndSnapshot()
+		cleartext := detectCleartextAfterTLSFailure(ctx, dialCtx, target, host, timeout, hsErr, flight.ServerFlightBytes)
+		return TLSProbeResult{
+			Target:            target,
+			TCPConnected:      true,
+			CleartextObserved: cleartext,
+			Error:             hsErr.Error(),
+		}
 	}
 	flight := fc.StopAndSnapshot()
 	st := conn.ConnectionState()
@@ -130,6 +142,7 @@ func ProbeTLS(ctx context.Context, target string, insecureSkipVerify bool, timeo
 
 	res := TLSProbeResult{
 		Target:                  target,
+		TCPConnected:            true,
 		TLSVersion:              tls.VersionName(st.Version),
 		CipherSuite:             tls.CipherSuiteName(st.CipherSuite),
 		NegotiatedGroup:         st.CurveID.String(),
@@ -312,6 +325,96 @@ func SSHConfig(ctx context.Context, cfgFile string) SSHConfigResult {
 
 func isPQCCurveID(id tls.CurveID) bool {
 	return id == tls.X25519MLKEM768 || id == tls.SecP256r1MLKEM768 || id == tls.SecP384r1MLKEM1024 || id == tls.CurveID(514)
+}
+
+func detectCleartextAfterTLSFailure(ctx, dialCtx context.Context, target, host string, timeout time.Duration, hsErr error, serverBytes int) bool {
+	var recErr tls.RecordHeaderError
+	if errors.As(hsErr, &recErr) {
+		if hasCleartextHTTPPrefix(recErr.RecordHeader[:]) {
+			return true
+		}
+		return probeCleartextHTTP(dialCtx, target, host, timeout)
+	}
+
+	// If the peer already sent bytes and crypto/tls did not report a RecordHeaderError,
+	// it spoke valid TLS record framing (e.g. TLS alert or certificate verification failure).
+	if serverBytes > 0 {
+		return false
+	}
+
+	// Some plaintext HTTP servers (including Go net/http) block waiting for '\n' on a
+	// binary TLS ClientHello that happens to contain no 0x0a byte, causing HandshakeContext
+	// to time out or receive EOF without a RecordHeaderError. Positively verify with a
+	// short bounded HTTP HEAD request; only an explicit "HTTP/" response counts as cleartext.
+	if ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(hsErr, context.DeadlineExceeded) || errors.Is(hsErr, io.EOF) || errors.Is(hsErr, io.ErrUnexpectedEOF) || isNetTimeoutError(hsErr) {
+		return probeCleartextHTTP(ctx, target, host, timeout)
+	}
+	return false
+}
+
+func probeCleartextHTTP(ctx context.Context, target, host string, timeout time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	probeTimeout := shortCleartextProbeTimeout(timeout)
+	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+
+	conn, err := (&net.Dialer{Timeout: probeTimeout}).DialContext(probeCtx, "tcp", target)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = conn.Close() }()
+
+	deadline := time.Now().Add(probeTimeout)
+	if ctxDeadline, ok := probeCtx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	_ = conn.SetDeadline(deadline)
+
+	req := fmt.Sprintf("HEAD / HTTP/1.0\r\nHost: %s\r\n\r\n", formatHTTPHostHeader(host))
+	if _, writeErr := io.WriteString(conn, req); writeErr != nil {
+		return false
+	}
+
+	var buf [64]byte
+	n, err := io.ReadAtLeast(conn, buf[:], len("HTTP/"))
+	if err != nil || n < len("HTTP/") {
+		return false
+	}
+	return hasCleartextHTTPPrefix(buf[:n])
+}
+
+func hasCleartextHTTPPrefix(b []byte) bool {
+	return bytes.HasPrefix(b, []byte("HTTP/"))
+}
+
+func shortCleartextProbeTimeout(timeout time.Duration) time.Duration {
+	const maxProbe = 500 * time.Millisecond
+	if timeout <= 0 || timeout > maxProbe {
+		return maxProbe
+	}
+	return timeout
+}
+
+func formatHTTPHostHeader(host string) string {
+	h := strings.TrimSpace(host)
+	h = strings.NewReplacer("\r", "", "\n", "").Replace(h)
+	if h == "" {
+		return "localhost"
+	}
+	if strings.Contains(h, ":") && !strings.HasPrefix(h, "[") {
+		return "[" + h + "]"
+	}
+	return h
+}
+
+func isNetTimeoutError(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func serveLoopback(ctx context.Context, ln net.Listener, maxConns int) {

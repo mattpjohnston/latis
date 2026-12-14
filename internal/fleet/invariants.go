@@ -209,6 +209,9 @@ func (c *Checkpoint) ValidateInvariants() error {
 		if pr.Wave < 0 || pr.Wave > 3 {
 			return fmt.Errorf("fleet checkpoint PR %q: invalid wave %d", key, pr.Wave)
 		}
+		if pr.Pack != "" && !pr.Pack.IsValid() {
+			return fmt.Errorf("fleet checkpoint PR %q: invalid pack %q", key, pr.Pack)
+		}
 		if pr.Branch != "" {
 			if err := validateBranchName(pr.Branch); err != nil {
 				return fmt.Errorf("fleet checkpoint PR %q: %w", key, err)

@@ -71,8 +71,18 @@ var targetSkillPrefix = map[string]string{
 	"copilot":     ".github/skills",
 }
 
-// Init generates thin, zero-duplication adapter files for the chosen target.
+// Init generates thin, zero-duplication adapter files for the chosen target using the default PQC pack.
 func Init(repoRoot string, target string) ([]string, error) {
+	return InitForPack(repoRoot, target, "pqc")
+}
+
+// InitForPack generates thin, zero-duplication adapter files for target tailored to pack ("pqc", "hardening", or "all").
+func InitForPack(repoRoot string, target string, pack string) ([]string, error) {
+	diffFlags, err := diffFlagsForPack(pack)
+	if err != nil {
+		return nil, err
+	}
+
 	t := strings.ToLower(strings.TrimSpace(target))
 	if t == "" {
 		t = "all"
@@ -104,6 +114,7 @@ func Init(repoRoot string, target string) ([]string, error) {
 	replacer := strings.NewReplacer(
 		"__LATIS_REPO__", DefaultReleaseRepo,
 		"__LATIS_VERSION__", DefaultReleaseVersion,
+		"__LATIS_DIFF_FLAGS__", diffFlags,
 	)
 
 	for _, cur := range targets {
@@ -140,4 +151,17 @@ func Init(repoRoot string, target string) ([]string, error) {
 	}
 
 	return written, nil
+}
+
+func diffFlagsForPack(pack string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(pack)) {
+	case "", "pqc":
+		return "--fail-on-compat", nil
+	case "hardening":
+		return "--pack hardening", nil
+	case "all":
+		return "--pack all --fail-on-compat", nil
+	default:
+		return "", fmt.Errorf("unknown adapter pack %q (valid: pqc, hardening, all)", pack)
+	}
 }

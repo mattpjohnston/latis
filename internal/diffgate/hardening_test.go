@@ -1,9 +1,11 @@
 package diffgate_test
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -527,33 +529,130 @@ resource "aws_wafv2_web_acl_association" "edge" {
 	})
 }
 
-func TestDiffGateHardeningFeedbackWaiverSuppressesNewFinding(t *testing.T) {
-	r := newGitTestRepo(t)
-	r.write("README.md", "# test\n")
-	r.commitAll("base")
+func TestDiffGateHardeningTerraformUnifiedModuleScopeAndRenames(t *testing.T) {
+	t.Run("intra_module_waf_refactor_from_lb_to_waf_tf_passes", func(t *testing.T) {
+		r := newGitTestRepo(t)
+		r.write("infra/lb.tf", `resource "aws_lb" "public" {
+  name               = "public-alb"
+  load_balancer_type = "application"
+  internal           = false
+}
 
-	r.branch("pr-new-nginx")
-	r.write("nginx/site.conf", `http {
-  server {
-    listen 443 ssl;
-    location / {
-      proxy_pass http://backend;
-    }
+resource "aws_wafv2_web_acl_association" "public" {
+  resource_arn = aws_lb.public.arn
+  web_acl_arn  = aws_wafv2_web_acl.main.arn
+}
+`)
+		r.commitAll("base inline alb + waf")
+
+		// Move aws_wafv2_web_acl_association from infra/lb.tf into infra/waf.tf in the SAME directory.
+		r.branch("pr-refactor-waf-same-dir")
+		r.write("infra/lb.tf", `resource "aws_lb" "public" {
+  name               = "public-alb"
+  load_balancer_type = "application"
+  internal           = false
+}
+`)
+		r.write("infra/waf.tf", `resource "aws_wafv2_web_acl_association" "public" {
+  resource_arn = aws_lb.public.arn
+  web_acl_arn  = aws_wafv2_web_acl.main.arn
+}
+`)
+		r.commitAll("split waf association into sibling waf.tf")
+
+		for _, pack := range []model.PackID{model.PackHardening, model.PackAll} {
+			res := evalAndValidate(t, r.dir, "main..pr-refactor-waf-same-dir", policyWithPack(t, pack))
+			if res.GateStatus != model.GatePass || len(res.Regressions) != 0 {
+				t.Fatalf("pack=%s: intra-module WAF refactor must PASS with 0 regressions, got %+v", pack, res)
+			}
+		}
+	})
+
+	t.Run("cross_module_rename_of_waf_tf_exposes_old_dir_alb_and_fails", func(t *testing.T) {
+		r := newGitTestRepo(t)
+		r.write("modA/alb.tf", `resource "aws_lb" "public" {
+  name               = "public-alb"
+  load_balancer_type = "application"
+  internal           = false
+}
+`)
+		r.write("modA/waf.tf", `resource "aws_wafv2_web_acl_association" "public" {
+  resource_arn = aws_lb.public.arn
+  web_acl_arn  = aws_wafv2_web_acl.main.arn
+}
+`)
+		r.write("modB/placeholder.tf", "# modB\n")
+		r.commitAll("base modA with alb + waf")
+
+		// Pure rename modA/waf.tf -> modB/waf.tf without editing modA/alb.tf.
+		r.branch("pr-move-waf-cross-module")
+		r.git("mv", "modA/waf.tf", "modB/waf.tf")
+		r.commitAll("move waf.tf from modA to modB")
+
+		for _, pack := range []model.PackID{model.PackHardening, model.PackAll} {
+			res := evalAndValidate(t, r.dir, "main..pr-move-waf-cross-module", policyWithPack(t, pack))
+			if res.GateStatus != model.GateFail {
+				t.Fatalf("pack=%s: expected FAIL when modA/waf.tf renamed to modB/waf.tf, got %+v", pack, res)
+			}
+			hasOldDirALBReg := false
+			for _, reg := range res.Regressions {
+				if reg.File == "modA/alb.tf" && reg.RuleID == policy.RuleGateHardeningRegression {
+					hasOldDirALBReg = true
+				}
+			}
+			if !hasOldDirALBReg {
+				t.Fatalf("pack=%s: expected LATIS-GATE-004 on modA/alb.tf after cross-module rename, got %+v", pack, res.Regressions)
+			}
+		}
+	})
+
+	t.Run("deleting_all_positive_controls_in_terraform_module_fails", func(t *testing.T) {
+		r := newGitTestRepo(t)
+		r.write("infra/sg.tf", `resource "aws_security_group" "admin" {
+  name = "admin"
+  ingress {
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["10.0.0.0/8"]
   }
 }
 `)
-	r.commitAll("add unhardened nginx")
+		r.write("infra/waf.tf", `resource "aws_wafv2_web_acl_association" "edge" {
+  resource_arn = var.alb_arn
+  web_acl_arn  = aws_wafv2_web_acl.main.arn
+}
+`)
+		r.commitAll("base hardened terraform module")
 
-	polHard := policyWithPack(t, model.PackHardening)
+		r.branch("pr-delete-all-tf-controls")
+		r.git("rm", "infra/sg.tf", "infra/waf.tf")
+		r.commitAll("delete hardened sg and waf files")
 
-	// Without waiver: fails with LATIS-GATE-004.
-	resFail := evalAndValidate(t, r.dir, "main..pr-new-nginx", polHard)
-	if resFail.GateStatus != model.GateFail || len(resFail.Regressions) != 1 {
-		t.Fatalf("expected FAIL before waiver, got %+v", resFail)
-	}
+		res := evalAndValidate(t, r.dir, "main..pr-delete-all-tf-controls", policyWithPack(t, model.PackHardening))
+		if res.GateStatus != model.GateFail || countRegRule(res.Regressions, policy.RuleGateHardeningRegression) != 2 {
+			t.Fatalf("expected 2 LATIS-GATE-004 module posture removals (WAF + access), got %+v", res)
+		}
+	})
 
-	// Waive the underlying LATIS-HARD-001 finding in .latis/feedback.json.
-	const nginxCfg = `http {
+	t.Run("cancelled_context_fails_closed_with_error", func(t *testing.T) {
+		r := newGitTestRepo(t)
+		r.write("infra/sg.tf", "# base\n")
+		r.commitAll("base")
+		r.branch("pr-edit")
+		r.write("infra/sg.tf", "# changed\n")
+		r.commitAll("edit")
+
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := diffgate.EvaluateRange(canceledCtx, r.dir, "main..pr-edit", policyWithPack(t, model.PackHardening)); err == nil {
+			t.Fatal("expected EvaluateRange to fail closed on cancelled context")
+		}
+	})
+}
+
+func TestDiffGateHardeningFeedbackWaiverAndInlineExemptionTrust(t *testing.T) {
+	const unhardenedNginx = `http {
   server {
     listen 443 ssl;
     location / {
@@ -562,31 +661,212 @@ func TestDiffGateHardeningFeedbackWaiverSuppressesNewFinding(t *testing.T) {
   }
 }
 `
+	const inlineExemptedNginx = `http {
+  server { # latis-exempt: self-approved bypass
+    listen 443 ssl;
+    location / {
+      proxy_pass http://backend;
+    }
+  }
+}
+`
+	const unhardenedSG = `resource "aws_security_group" "db" {
+  name = "db-sg"
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+`
+	const inlineExemptedSG = `resource "aws_security_group" "db" {
+  name = "db-sg"
+  ingress { # latis-exempt: self-approved sg bypass
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+`
+	polHard := policyWithPack(t, model.PackHardening)
+
 	var assets []model.Asset
-	posture, _ := scanner.ScanFileBytes("nginx/site.conf", []byte(nginxCfg), polHard, &assets)
+	posture, _ := scanner.ScanFileBytes("nginx/site.conf", []byte(unhardenedNginx), polHard, &assets)
 	if len(posture.Findings) != 1 {
 		t.Fatalf("expected 1 hardening finding on nginx/site.conf, got %+v", posture.Findings)
 	}
-	ledger, err := policy.LoadFeedback(r.dir)
-	if err != nil {
-		t.Fatalf("LoadFeedback: %v", err)
-	}
-	if err := ledger.Upsert(policy.FeedbackEntry{
-		Fingerprint: posture.Findings[0].Fingerprint,
-		RuleID:      posture.Findings[0].RuleID,
-		File:        posture.Findings[0].File,
-		Status:      model.FeedbackFalsePos,
-		Reason:      "Fronted by external Cloudflare WAF",
-		UpdatedAt:   time.Now().UTC().Format(time.RFC3339),
-	}); err != nil {
-		t.Fatalf("Upsert feedback: %v", err)
-	}
-	if err := ledger.Save(r.dir); err != nil {
-		t.Fatalf("Save feedback: %v", err)
-	}
+	targetFinding := posture.Findings[0]
 
-	resWaived := evalAndValidate(t, r.dir, "main..pr-new-nginx", polHard)
-	if resWaived.GateStatus != model.GatePass || len(resWaived.Regressions) != 0 {
-		t.Fatalf("expected waived new hardening finding to PASS, got %+v", resWaived)
-	}
+	t.Run("pr_added_or_working_tree_waiver_is_rejected_while_base_committed_waiver_passes", func(t *testing.T) {
+		r := newGitTestRepo(t)
+		r.write("README.md", "# test\n")
+		r.commitAll("base without waiver")
+
+		// Branch 1: PR introduces unhardened nginx AND tries to self-waive in .latis/feedback.json in the same PR.
+		r.branch("pr-self-waive")
+		r.write("nginx/site.conf", unhardenedNginx)
+		ledger := &policy.FeedbackLedger{Version: "1"}
+		if err := ledger.Upsert(policy.FeedbackEntry{
+			Fingerprint: targetFinding.Fingerprint,
+			RuleID:      targetFinding.RuleID,
+			File:        targetFinding.File,
+			Status:      model.FeedbackFalsePos,
+			Reason:      "Self-waived inside PR",
+			UpdatedAt:   time.Now().UTC().Format(time.RFC3339),
+		}); err != nil {
+			t.Fatalf("Upsert feedback: %v", err)
+		}
+		if err := ledger.Save(r.dir); err != nil {
+			t.Fatalf("Save feedback: %v", err)
+		}
+		r.commitAll("add unhardened nginx with PR self-waiver")
+
+		// PR-only .latis/feedback.json waiver MUST be rejected (hardening trusts only baseRef ledger).
+		resPRWaiver := evalAndValidate(t, r.dir, "main..pr-self-waive", polHard)
+		if resPRWaiver.GateStatus != model.GateFail || countRegRule(resPRWaiver.Regressions, policy.RuleGateHardeningRegression) != 1 {
+			t.Fatalf("expected PR-only feedback waiver to be REJECTED with 1 LATIS-GATE-004, got %+v", resPRWaiver)
+		}
+
+		// Working-tree uncommitted waiver on main checkout must ALSO be rejected.
+		r.git("checkout", "main")
+		if err := ledger.Save(r.dir); err != nil {
+			t.Fatalf("Save working-tree feedback: %v", err)
+		}
+		resWorkingTree := evalAndValidate(t, r.dir, "main..pr-self-waive", polHard)
+		if resWorkingTree.GateStatus != model.GateFail || countRegRule(resWorkingTree.Regressions, policy.RuleGateHardeningRegression) != 1 {
+			t.Fatalf("expected uncommitted working-tree waiver to be REJECTED, got %+v", resWorkingTree)
+		}
+
+		// Commit the waiver on main (baseRef) and open a branch introducing the waived nginx config -> PASS.
+		r.commitAll("commit trusted base waiver")
+		r.branch("pr-waived-from-base")
+		r.write("nginx/site.conf", unhardenedNginx)
+		r.commitAll("add nginx waived on base")
+
+		resBaseWaived := evalAndValidate(t, r.dir, "main..pr-waived-from-base", polHard)
+		if resBaseWaived.GateStatus != model.GatePass || len(resBaseWaived.Regressions) != 0 {
+			t.Fatalf("expected base-ref committed waiver to PASS, got %+v", resBaseWaived)
+		}
+	})
+
+	t.Run("malformed_base_ref_feedback_ledger_fails_closed", func(t *testing.T) {
+		r := newGitTestRepo(t)
+		r.write(".latis/feedback.json", "{invalid-json")
+		r.commitAll("base with malformed feedback ledger")
+
+		r.branch("pr-change")
+		r.write("README.md", "updated\n")
+		r.commitAll("unrelated edit")
+
+		if _, err := diffgate.EvaluateRange(t.Context(), r.dir, "main..pr-change", polHard); err == nil {
+			t.Fatal("expected malformed base-ref .latis/feedback.json to return error")
+		}
+	})
+
+	t.Run("new_inline_hardening_exemptions_rejected_in_nginx_and_terraform_while_base_exemptions_preserved", func(t *testing.T) {
+		// Sanity-check that the scanner truly marks both fixtures as Exempted=true so
+		// this test proves diffgate catches real inline-exemption bypass attempts.
+		var checkAssets []model.Asset
+		nginxExemptP, _ := scanner.ScanFileBytes("nginx/site.conf", []byte(inlineExemptedNginx), polHard, &checkAssets)
+		if len(nginxExemptP.Findings) != 1 || !nginxExemptP.Findings[0].Exempted {
+			t.Fatalf("expected inlineExemptedNginx to produce 1 Exempted finding, got %+v", nginxExemptP.Findings)
+		}
+		sgExemptP, _ := scanner.ScanFileBytes("infra/db_sg.tf", []byte(inlineExemptedSG), polHard, &checkAssets)
+		if len(sgExemptP.Findings) != 1 || !sgExemptP.Findings[0].Exempted {
+			t.Fatalf("expected inlineExemptedSG to produce 1 Exempted finding, got %+v", sgExemptP.Findings)
+		}
+
+		r := newGitTestRepo(t)
+		r.write("nginx/preapproved.conf", `http {
+  server { # latis-exempt: pre-approved on base
+    listen 443 ssl;
+    location / {
+      proxy_pass http://backend;
+    }
+  }
+}
+`)
+		r.write("infra/preapproved_sg.tf", `resource "aws_security_group" "legacy" {
+  name = "legacy-sg"
+  ingress { # latis-exempt: pre-approved legacy db
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+`)
+		r.commitAll("base with pre-approved inline exemptions")
+
+		// Branch 1: Add brand-new unhardened nginx masked with inline # latis-exempt: -> FAIL.
+		r.branch("pr-new-nginx-inline-exempt")
+		r.write("nginx/site.conf", inlineExemptedNginx)
+		r.commitAll("add nginx with inline exemption")
+
+		resNginx := evalAndValidate(t, r.dir, "main..pr-new-nginx-inline-exempt", polHard)
+		if resNginx.GateStatus != model.GateFail || countRegRule(resNginx.Regressions, policy.RuleGateHardeningRegression) != 1 {
+			t.Fatalf("expected new inline nginx hardening exemption to FAIL with 1 LATIS-GATE-004, got %+v", resNginx)
+		}
+		if !strings.Contains(resNginx.Regressions[0].Message, "New inline hardening exemption") {
+			t.Fatalf("expected new inline hardening exemption message, got %q", resNginx.Regressions[0].Message)
+		}
+
+		// Branch 2: Add brand-new wildcard SG in Terraform masked with inline # latis-exempt: -> FAIL.
+		r.branch("pr-new-tf-inline-exempt")
+		r.write("infra/db_sg.tf", inlineExemptedSG)
+		r.commitAll("add terraform sg with inline exemption")
+
+		resTF := evalAndValidate(t, r.dir, "main..pr-new-tf-inline-exempt", polHard)
+		if resTF.GateStatus != model.GateFail || countRegRule(resTF.Regressions, policy.RuleGateHardeningRegression) != 1 {
+			t.Fatalf("expected new inline Terraform hardening exemption to FAIL with 1 LATIS-GATE-004, got %+v", resTF)
+		}
+		if !strings.Contains(resTF.Regressions[0].Message, "New inline hardening exemption") {
+			t.Fatalf("expected new inline hardening exemption message on TF, got %q", resTF.Regressions[0].Message)
+		}
+
+		// Branch 3: Unrelated edits to files whose inline exemptions were ALREADY on baseRef -> PASS.
+		r.branch("pr-unrelated-edit-keep-base-exemptions")
+		r.write("nginx/preapproved.conf", `http {
+  # harmless comment
+  server { # latis-exempt: pre-approved on base
+    listen 443 ssl;
+    location / {
+      proxy_pass http://backend;
+    }
+  }
+}
+`)
+		r.write("infra/preapproved_sg.tf", `# harmless comment
+resource "aws_security_group" "legacy" {
+  name = "legacy-sg"
+  ingress { # latis-exempt: pre-approved legacy db
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+`)
+		r.commitAll("unrelated edit preserving base inline exemptions")
+
+		resPreapproved := evalAndValidate(t, r.dir, "main..pr-unrelated-edit-keep-base-exemptions", polHard)
+		if resPreapproved.GateStatus != model.GatePass || len(resPreapproved.Regressions) != 0 {
+			t.Fatalf("expected pre-approved base inline exemptions to PASS on unrelated edit, got %+v", resPreapproved)
+		}
+
+		// Branch 4: Existing unexempted SG finding on baseRef masked in PR with inline # latis-exempt: -> FAIL.
+		r.git("checkout", "main")
+		r.write("infra/unexempted_sg.tf", unhardenedSG)
+		r.commitAll("base with unexempted sg")
+		r.branch("pr-mask-existing-sg")
+		r.write("infra/unexempted_sg.tf", inlineExemptedSG)
+		r.commitAll("mask existing sg with inline exemption")
+
+		resMask := evalAndValidate(t, r.dir, "main..pr-mask-existing-sg", polHard)
+		if resMask.GateStatus != model.GateFail || countRegRule(resMask.Regressions, policy.RuleGateHardeningRegression) != 1 {
+			t.Fatalf("expected masking existing SG with new inline exemption to FAIL, got %+v", resMask)
+		}
+	})
 }

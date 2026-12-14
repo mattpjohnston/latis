@@ -507,6 +507,9 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 	if pr.Wave < 0 || pr.Wave > 3 {
 		return false, fmt.Errorf("invalid PR wave %d (valid: 0..3)", pr.Wave)
 	}
+	if pr.Pack != "" && !pr.Pack.IsValid() {
+		return false, fmt.Errorf("invalid PR pack %q", pr.Pack)
+	}
 	if pr.Branch != "" {
 		if err := validateBranchName(pr.Branch); err != nil {
 			return false, err
@@ -523,6 +526,15 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 	if existed {
 		if pr.RepoPath == "" {
 			pr.RepoPath = prev.RepoPath
+		}
+		if pr.Policy == "" {
+			pr.Policy = prev.Policy
+		}
+		if pr.Pack == "" {
+			pr.Pack = prev.Pack
+		}
+		if pr.BaseCommitSHA == "" {
+			pr.BaseCommitSHA = prev.BaseCommitSHA
 		}
 		if pr.Wave == 0 && prev.Wave > 0 {
 			pr.Wave = prev.Wave

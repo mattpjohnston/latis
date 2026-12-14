@@ -580,3 +580,71 @@ func TestSARIF210HardeningPackRulesIncluded(t *testing.T) {
 		}
 	}
 }
+
+func TestSARIF210RenderForPackEmptyFindings(t *testing.T) {
+	parseRules := func(t *testing.T, raw []byte) map[string]bool {
+		t.Helper()
+		var doc contractSARIFDoc
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("unmarshal SARIF: %v", err)
+		}
+		if len(doc.Runs) != 1 {
+			t.Fatalf("runs len = %d, want 1", len(doc.Runs))
+		}
+		out := make(map[string]bool, len(doc.Runs[0].Tool.Driver.Rules))
+		for _, r := range doc.Runs[0].Tool.Driver.Rules {
+			if out[r.ID] {
+				t.Errorf("duplicate rule id %q", r.ID)
+			}
+			out[r.ID] = true
+		}
+		return out
+	}
+
+	t.Run("hardening_pack_declares_only_hardening_rules_on_clean_scan", func(t *testing.T) {
+		raw, err := output.RenderSARIFForPack(nil, "test", model.PackHardening)
+		if err != nil {
+			t.Fatalf("RenderSARIFForPack(hardening): %v", err)
+		}
+		rules := parseRules(t, raw)
+		for _, want := range []model.RuleID{
+			policy.RuleHardeningWAF,
+			policy.RuleHardeningAccess,
+			policy.RuleHardeningAPISchema,
+			policy.RuleHardeningExposureDrift,
+			policy.RuleGateHardeningRegression,
+		} {
+			if !rules[string(want)] {
+				t.Errorf("expected hardening rule %q in clean PackHardening SARIF", want)
+			}
+		}
+		if rules[string(policy.RuleTLSVersion)] || rules[string(policy.RuleTLSKEX)] || rules[string(policy.RuleGateTLSDowngrade)] {
+			t.Errorf("unexpected PQC rules in clean PackHardening SARIF: %v", rules)
+		}
+	})
+
+	t.Run("all_pack_declares_both_pqc_and_hardening_rules_on_clean_scan", func(t *testing.T) {
+		raw, err := output.RenderSARIFForPack(nil, "test", model.PackAll)
+		if err != nil {
+			t.Fatalf("RenderSARIFForPack(all): %v", err)
+		}
+		rules := parseRules(t, raw)
+		if !rules[string(policy.RuleTLSVersion)] || !rules[string(policy.RuleHardeningWAF)] || !rules[string(policy.RuleGateHardeningRegression)] {
+			t.Errorf("expected both PQC and hardening rules in PackAll SARIF, got %v", rules)
+		}
+	})
+
+	t.Run("empty_pack_defaults_to_pqc_only", func(t *testing.T) {
+		raw, err := output.RenderSARIFForPack(nil, "test", "")
+		if err != nil {
+			t.Fatalf("RenderSARIFForPack(empty): %v", err)
+		}
+		rules := parseRules(t, raw)
+		if !rules[string(policy.RuleTLSVersion)] {
+			t.Errorf("expected PQC rule %q for empty pack default", policy.RuleTLSVersion)
+		}
+		if rules[string(policy.RuleHardeningWAF)] || rules[string(policy.RuleGateHardeningRegression)] {
+			t.Errorf("unexpected hardening rules for empty pack default: %v", rules)
+		}
+	})
+}

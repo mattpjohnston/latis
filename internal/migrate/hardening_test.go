@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mattpjohnston/latis/internal/diffgate"
 	"github.com/mattpjohnston/latis/internal/migrate"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
@@ -434,6 +435,81 @@ func TestMigratePackAllAndPlanPackPropagation(t *testing.T) {
 		md := migrate.RenderMarkdown(rep)
 		if strings.Contains(md, "- Pack:") {
 			t.Fatalf("default PQC RenderMarkdown must remain unchanged and omit Pack line:\n%s", md)
+		}
+	})
+}
+
+func TestMigrateInstallGatePackAware(t *testing.T) {
+	t.Run("hardening_pack_writes_pack_hardening_workflow_and_enforces_hardening_regressions", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"infra/sg.tf":     fixedHardeningSG,
+			"nginx/site.conf": fixedHardeningNginx,
+		})
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:        repo,
+			Policy:          hardeningPolicy(t, model.PackHardening),
+			BaseBranch:      "main",
+			InstallGate:     true,
+			InstallGateOnly: true,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run(--install-gate --pack hardening): %v", err)
+		}
+		if rep.InstallGateBranch != "harden/install-gate" {
+			t.Fatalf("InstallGateBranch = %q, want %q", rep.InstallGateBranch, "harden/install-gate")
+		}
+		if rep.InstallGateCommitSHA == "" || len(rep.InstallGateFiles) == 0 {
+			t.Fatalf("expected non-empty gate commit and files, got %+v", rep)
+		}
+
+		wf := mustGit(t, repo, "show", "harden/install-gate:.github/workflows/latis-pqc-gate.yml")
+		if strings.Contains(wf, "__LATIS_") {
+			t.Fatalf("unexpanded placeholder in generated workflow:\n%s", wf)
+		}
+		if !strings.Contains(wf, "--pack hardening") {
+			t.Fatalf("expected --pack hardening in generated workflow:\n%s", wf)
+		}
+		if strings.Contains(wf, "--fail-on-compat") {
+			t.Fatalf("unexpected --fail-on-compat in hardening-only workflow:\n%s", wf)
+		}
+
+		// Verify the diffgate invocation encoded in the workflow actually catches a hardening regression.
+		mustGit(t, repo, "checkout", "-b", "pr-regress-sg", "main")
+		writeRepoFile(t, repo, "infra/sg.tf", vulnHardeningSG)
+		mustGit(t, repo, "add", "-A")
+		mustGit(t, repo, "commit", "-m", "regress sg to 0.0.0.0/0")
+
+		diffRes, diffErr := diffgate.EvaluateRange(t.Context(), repo, "main..pr-regress-sg", hardeningPolicy(t, model.PackHardening))
+		if diffErr != nil {
+			t.Fatalf("diffgate.EvaluateRange(--pack hardening): %v", diffErr)
+		}
+		if diffRes.GateStatus != model.GateFail || len(diffRes.Regressions) != 1 || diffRes.Regressions[0].RuleID != policy.RuleGateHardeningRegression {
+			t.Fatalf("expected hardening diffgate to fail with 1 LATIS-GATE-004, got %+v", diffRes)
+		}
+	})
+
+	t.Run("all_pack_writes_pack_all_with_fail_on_compat", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"infra/sg.tf": fixedHardeningSG,
+		})
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:        repo,
+			Policy:          hardeningPolicy(t, model.PackAll),
+			BaseBranch:      "main",
+			InstallGate:     true,
+			InstallGateOnly: true,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run(--install-gate --pack all): %v", err)
+		}
+		if rep.InstallGateBranch != "pqc/install-gate" {
+			t.Fatalf("InstallGateBranch = %q, want %q", rep.InstallGateBranch, "pqc/install-gate")
+		}
+		wf := mustGit(t, repo, "show", "pqc/install-gate:.github/workflows/latis-pqc-gate.yml")
+		if !strings.Contains(wf, "--pack all --fail-on-compat") {
+			t.Fatalf("expected --pack all --fail-on-compat in PackAll workflow:\n%s", wf)
 		}
 	})
 }

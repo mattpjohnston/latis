@@ -92,6 +92,26 @@ func TestFeedbackBoundaryParsingAndExpiry(t *testing.T) {
 	if _, ok := reloaded.Lookup("latis-ok", after); ok {
 		t.Fatal("expected expired feedback entry to be ignored")
 	}
+
+	parsed, err := policy.ParseFeedback([]byte(`{"entries":[{"fingerprint":"latis-raw","rule_id":"LATIS-HARD-001","file":"nginx/site.conf","status":"false_positive","expires_at":"2027-01-01"}]}`))
+	if err != nil {
+		t.Fatalf("ParseFeedback valid JSON failed: %v", err)
+	}
+	if parsed.Version != "1" {
+		t.Fatalf("ParseFeedback default version = %q, want %q", parsed.Version, "1")
+	}
+	if _, ok := parsed.Lookup("latis-raw", before); !ok {
+		t.Fatal("expected parsed entry to match before expiry")
+	}
+	if _, ok := parsed.Lookup("latis-raw", after); ok {
+		t.Fatal("expected parsed entry to expire after expires_at")
+	}
+	if _, err := policy.ParseFeedback([]byte(`{not-json`)); err == nil {
+		t.Fatal("expected ParseFeedback to reject malformed JSON")
+	}
+	if _, err := policy.ParseFeedback([]byte(`{"entries":[{"fingerprint":"latis-bad","status":"bogus"}]}`)); err == nil {
+		t.Fatal("expected ParseFeedback to reject invalid status")
+	}
 }
 
 func TestPolicyComplianceAndEvaluators(t *testing.T) {

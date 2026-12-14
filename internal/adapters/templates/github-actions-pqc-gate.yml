@@ -41,7 +41,7 @@ jobs:
             --range "origin/${{ github.base_ref }}..HEAD" \
             --sarif latis-pr.sarif \
             --pr-comment latis-pr-comment.md \
-            --fail-on-compat
+            __LATIS_DIFF_FLAGS__
 
       - name: Upload SARIF (public repos or GHAS-licensed private repos)
         if: always() && hashFiles('latis-pr.sarif') != ''

@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/mattpjohnston/latis/internal/model"
@@ -12,13 +13,49 @@ import (
 	"github.com/mattpjohnston/latis/internal/verify"
 )
 
+// Vantage identifies the network vantage point from which live probes are executed.
+type Vantage string
+
+// Supported Vantage values.
+const (
+	VantageExternal Vantage = "external"
+	VantageInternal Vantage = "internal"
+)
+
+// IsValid reports whether v is a defined Vantage enum value.
+func (v Vantage) IsValid() bool {
+	switch v {
+	case VantageExternal, VantageInternal:
+		return true
+	default:
+		return false
+	}
+}
+
+// Effective returns v, defaulting an unset vantage ("") to VantageExternal.
+func (v Vantage) Effective() Vantage {
+	if v == "" {
+		return VantageExternal
+	}
+	return v
+}
+
+// ExposureLayer values identifying the enforcement layer of a DiscoveredTarget's DeclaredExposure.
+const (
+	ExposureLayerTransport = "transport"
+	ExposureLayerHTTPACL   = "http-acl"
+)
+
 // Result summarizes a single live probe outcome for transport-agnostic evaluation such as exposure diffing.
 type Result struct {
-	Target    Target                 `json:"target"`
-	Reachable bool                   `json:"reachable"`
-	TLS       *verify.TLSProbeResult `json:"tls,omitempty"`
-	SSH       *SSHProbeResult        `json:"ssh,omitempty"`
-	JWKS      *JWKSProbeResult       `json:"jwks,omitempty"`
+	Target            Target                 `json:"target"`
+	Reachable         bool                   `json:"reachable"`
+	TCPConnected      bool                   `json:"tcp_connected,omitempty"`
+	CleartextObserved bool                   `json:"cleartext_observed,omitempty"`
+	Vantage           Vantage                `json:"vantage,omitempty"`
+	TLS               *verify.TLSProbeResult `json:"tls,omitempty"`
+	SSH               *SSHProbeResult        `json:"ssh,omitempty"`
+	JWKS              *JWKSProbeResult       `json:"jwks,omitempty"`
 }
 
 var privateExposurePrefixes = []netip.Prefix{
@@ -56,7 +93,7 @@ func DiffExposure(discovered []DiscoveredTarget, results []Result, pol policy.Po
 
 	discoveredByKey := make(map[string]DiscoveredTarget, len(discovered))
 	for _, dt := range discovered {
-		key := canonicalTargetKey(dt.Target)
+		key := dt.Target.CanonicalKey()
 		if key == "" {
 			continue
 		}
@@ -86,10 +123,7 @@ func DiffExposure(discovered []DiscoveredTarget, results []Result, pol policy.Po
 	}
 
 	for _, res := range results {
-		if !res.Reachable {
-			continue
-		}
-		targetKey := canonicalTargetKey(res.Target)
+		targetKey := res.Target.CanonicalKey()
 		if targetKey == "" {
 			continue
 		}
@@ -108,24 +142,18 @@ func DiffExposure(discovered []DiscoveredTarget, results []Result, pol policy.Po
 			}
 		}
 
-		// Case 1: Shadow public exposure — declared private/internal in IaC or proxy config yet reachable live.
-		if hasDiscovered && dt.DeclaredExposure == model.ExposurePrivate {
-			appendFinding(model.Finding{
-				Fingerprint:    policy.Fingerprint(policy.RuleHardeningExposureDrift, targetKey, "shadow-public-exposure"),
-				RuleID:         policy.RuleHardeningExposureDrift,
-				File:           fileRef,
-				Line:           line,
-				Message:        fmt.Sprintf("Endpoint %s declared private/internal in %s is reachable over the live network", targetKey, sourceLabel),
-				Remediation:    fmt.Sprintf("Restrict ingress rules, load balancer scheme, or bind address for %s so live reachability matches the private/internal declaration in %s.", targetKey, sourceLabel),
-				Severity:       model.SeverityError,
-				Posture:        model.PostureQuantumVulnerable,
-				AuditStatus:    model.AuditConfirmed,
-				EvidenceSource: model.EvidenceWire,
-			})
+		resKind := res.Target.Kind
+		if resKind == "" {
+			resKind = TargetTLS
 		}
 
-		// Case 2a: Cleartext exposure on a reachable TLS target without a negotiated TLS handshake.
-		if res.Target.Kind == TargetTLS && res.TLS != nil && strings.TrimSpace(res.TLS.TLSVersion) == "" {
+		// Case 2a: Cleartext exposure on a TLS target — evaluate BEFORE skipping !res.Reachable
+		// because a live cleartext HTTP listener fails the TLS handshake while positively answering
+		// plaintext HTTP on the wire.
+		tcpConnected := res.TCPConnected || (res.TLS != nil && res.TLS.TCPConnected)
+		cleartextObserved := res.CleartextObserved || (res.TLS != nil && res.TLS.CleartextObserved)
+		if resKind == TargetTLS &&
+			((tcpConnected && cleartextObserved) || (res.Reachable && res.TLS != nil && strings.TrimSpace(res.TLS.TLSVersion) == "")) {
 			msg := fmt.Sprintf("Endpoint %s is reachable over the live network without an encrypted TLS handshake (cleartext exposure)", targetKey)
 			if hasDiscovered && strings.TrimSpace(dt.SourceFile) != "" {
 				msg = fmt.Sprintf("Endpoint %s declared in %s is reachable over the live network without an encrypted TLS handshake (cleartext exposure)", targetKey, sourceLabel)
@@ -137,6 +165,33 @@ func DiffExposure(discovered []DiscoveredTarget, results []Result, pol policy.Po
 				Line:           line,
 				Message:        msg,
 				Remediation:    "Enforce HTTPS/TLS 1.3 termination on this endpoint and disable or redirect unencrypted cleartext listeners.",
+				Severity:       model.SeverityError,
+				Posture:        model.PostureQuantumVulnerable,
+				AuditStatus:    model.AuditConfirmed,
+				EvidenceSource: model.EvidenceWire,
+			})
+		}
+
+		if !res.Reachable {
+			continue
+		}
+
+		// Case 1: Shadow public exposure — declared private/internal at the transport layer
+		// in IaC or proxy config yet reachable live from an external vantage.
+		// HTTP-ACL-only declarations (e.g. Nginx public `listen 443 ssl` with `allow/deny`)
+		// intentionally accept TCP/TLS handshakes before enforcing HTTP 403 ACLs, so a TLS
+		// handshake alone does not confirm shadow public exposure.
+		if hasDiscovered &&
+			dt.DeclaredExposure == model.ExposurePrivate &&
+			effectiveExposureLayer(dt.ExposureLayer) == ExposureLayerTransport &&
+			res.Vantage.Effective() == VantageExternal {
+			appendFinding(model.Finding{
+				Fingerprint:    policy.Fingerprint(policy.RuleHardeningExposureDrift, targetKey, "shadow-public-exposure"),
+				RuleID:         policy.RuleHardeningExposureDrift,
+				File:           fileRef,
+				Line:           line,
+				Message:        fmt.Sprintf("Endpoint %s declared private/internal in %s is reachable over the live network", targetKey, sourceLabel),
+				Remediation:    fmt.Sprintf("Restrict ingress rules, load balancer scheme, or bind address for %s so live reachability matches the private/internal declaration in %s.", targetKey, sourceLabel),
 				Severity:       model.SeverityError,
 				Posture:        model.PostureQuantumVulnerable,
 				AuditStatus:    model.AuditConfirmed,
@@ -202,7 +257,11 @@ func hasCleartextHTTPPrefix(raw string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(raw)), "http://")
 }
 
-func canonicalTargetKey(t Target) string {
+// CanonicalKey returns the normalized canonical identity for t across discovery,
+// exposure drift matching, and CLI deduplication. For JWKS/OIDC targets, the
+// transport scheme (http vs https, defaulting to https) is preserved so plaintext
+// and encrypted endpoints sharing a host and port never collide.
+func (t Target) CanonicalKey() string {
 	kind := TargetKind(strings.ToLower(strings.TrimSpace(string(t.Kind))))
 	addr := strings.TrimSpace(t.Addr)
 	if addr == "" {
@@ -214,13 +273,16 @@ func canonicalTargetKey(t Target) string {
 
 	switch kind {
 	case TargetJWKS, TargetOIDC:
+		transportScheme := "https"
 		defaultPort := "443"
 		lower := strings.ToLower(addr)
 		switch {
 		case strings.HasPrefix(lower, "http://"):
+			transportScheme = "http"
 			addr = addr[len("http://"):]
 			defaultPort = "80"
 		case strings.HasPrefix(lower, "https://"):
+			transportScheme = "https"
 			addr = addr[len("https://"):]
 		}
 		hostPort := addr
@@ -233,7 +295,7 @@ func canonicalTargetKey(t Target) string {
 		if normHostPort == "" {
 			return ""
 		}
-		return string(kind) + "://" + normHostPort + suffix
+		return string(kind) + "://" + transportScheme + "/" + normHostPort + suffix
 	case TargetSSH:
 		if slash := strings.IndexByte(addr, '/'); slash != -1 {
 			addr = addr[:slash]
@@ -284,8 +346,29 @@ func normalizeCanonicalHostPort(hostPort, defaultPort string) string {
 	port = strings.TrimSpace(port)
 	if port == "" {
 		port = defaultPort
+	} else if pNum, pErr := strconv.Atoi(port); pErr == nil && pNum >= 1 && pNum <= 65535 {
+		port = strconv.Itoa(pNum)
 	}
 	return net.JoinHostPort(host, port)
+}
+
+func effectiveExposureLayer(layer string) string {
+	s := strings.ToLower(strings.TrimSpace(layer))
+	if s == "" {
+		return ExposureLayerTransport
+	}
+	return s
+}
+
+func exposureLayerStrictnessRank(layer string) int {
+	switch effectiveExposureLayer(layer) {
+	case ExposureLayerTransport:
+		return 2
+	case ExposureLayerHTTPACL:
+		return 1
+	default:
+		return 0
+	}
 }
 
 func exposureStrictnessRank(e model.ExposureClass) int {
@@ -312,6 +395,12 @@ func shouldPreferDiscovered(cand, cur DiscoveredTarget) bool {
 	rc, re := exposureStrictnessRank(cand.DeclaredExposure), exposureStrictnessRank(cur.DeclaredExposure)
 	if rc != re {
 		return rc > re
+	}
+	if cand.DeclaredExposure == model.ExposurePrivate {
+		lc, le := exposureLayerStrictnessRank(cand.ExposureLayer), exposureLayerStrictnessRank(cur.ExposureLayer)
+		if lc != le {
+			return lc > le
+		}
 	}
 	if cand.SourceFile != cur.SourceFile {
 		return cand.SourceFile < cur.SourceFile

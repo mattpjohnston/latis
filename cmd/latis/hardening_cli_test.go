@@ -43,14 +43,32 @@ func readCLISARIFRuleCounts(t *testing.T, path string) map[string]int {
 // passes probe.Discover host normalization (which filters bare 127.0.0.1 and localhost).
 func startDiscoverableCLITLSServer(t *testing.T) (host, port string, cleanup func()) {
 	t.Helper()
+	return startDiscoverableCLIServer(t, true)
+}
+
+func startDiscoverableCLIHTTPServer(t *testing.T) (host, port string, cleanup func()) {
+	t.Helper()
+	return startDiscoverableCLIServer(t, false)
+}
+
+func startDiscoverableCLIServer(t *testing.T, useTLS bool) (host, port string, cleanup func()) {
+	t.Helper()
 	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
+	startServer := func(srv *httptest.Server) {
+		if useTLS {
+			srv.StartTLS()
+		} else {
+			srv.Start()
+		}
+	}
 
 	if ips, err := net.DefaultResolver.LookupIP(t.Context(), "ip4", "localhost4"); err == nil {
 		for _, ip := range ips {
 			if ip.Equal(net.IPv4(127, 0, 0, 1)) {
-				srv := httptest.NewTLSServer(handler)
+				srv := httptest.NewUnstartedServer(handler)
+				startServer(srv)
 				_, p, splitErr := net.SplitHostPort(srv.Listener.Addr().String())
 				if splitErr == nil {
 					return "localhost4", p, srv.Close
@@ -77,7 +95,7 @@ func startDiscoverableCLITLSServer(t *testing.T) (host, port string, cleanup fun
 			}
 			srv := httptest.NewUnstartedServer(handler)
 			srv.Listener = ln
-			srv.StartTLS()
+			startServer(srv)
 			_, p, splitErr := net.SplitHostPort(srv.Listener.Addr().String())
 			if splitErr == nil {
 				return ip.String(), p, srv.Close
@@ -96,7 +114,7 @@ func startDiscoverableCLITLSServer(t *testing.T) (host, port string, cleanup fun
 				}
 				srv := httptest.NewUnstartedServer(handler)
 				srv.Listener = ln
-				srv.StartTLS()
+				startServer(srv)
 				_, p, splitErr := net.SplitHostPort(srv.Listener.Addr().String())
 				if splitErr == nil {
 					return strings.ToLower(hn), p, srv.Close
@@ -106,7 +124,7 @@ func startDiscoverableCLITLSServer(t *testing.T) (host, port string, cleanup fun
 		}
 	}
 
-	t.Fatal("could not find a discoverable local host/IP to bind httptest TLS server")
+	t.Fatal("could not find a discoverable local host/IP to bind httptest server")
 	return "", "", func() {}
 }
 
@@ -573,5 +591,96 @@ func TestCLIHardeningFleet(t *testing.T) {
 	t.Run("invalid_pack_exit_2", func(t *testing.T) {
 		stateDir := filepath.Join(workDir, "fleet-state-bad")
 		assertExitCode(t, runLatis(t, workDir, "fleet", "run", "--repos", repo, "--pack", "bogus", "--state-dir", stateDir), 2)
+		assertExitCode(t, runLatis(t, workDir, "fleet", "run", "--repos", repo, "--probe-vantage", "mars", "--state-dir", stateDir), 2)
+	})
+}
+
+func TestCLIHardeningVantageCleartextSARIFAndInit(t *testing.T) {
+	workDir := t.TempDir()
+
+	// 1. Clean --pack hardening --sarif emits the hardening rule catalog without PQC rules.
+	t.Run("clean_hardening_sarif_declares_hardening_catalog", func(t *testing.T) {
+		cleanRepo := filepath.Join(workDir, "clean-hardening-repo")
+		writeTestFile(t, cleanRepo, "README.md", "# clean\n")
+		sarifPath := filepath.Join(workDir, "clean-hardening.sarif")
+		res := runLatis(t, workDir, "scan", cleanRepo, "--pack", "hardening", "--sarif", sarifPath, "--fail-on-error")
+		assertExitCode(t, res, 0)
+
+		raw, err := os.ReadFile(sarifPath)
+		if err != nil {
+			t.Fatalf("read sarif: %v", err)
+		}
+		var doc struct {
+			Runs []struct {
+				Tool struct {
+					Driver struct {
+						Rules []struct {
+							ID string `json:"id"`
+						} `json:"rules"`
+					} `json:"driver"`
+				} `json:"tool"`
+			} `json:"runs"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("unmarshal sarif: %v", err)
+		}
+		ruleSet := map[string]bool{}
+		for _, run := range doc.Runs {
+			for _, r := range run.Tool.Driver.Rules {
+				ruleSet[r.ID] = true
+			}
+		}
+		if !ruleSet["LATIS-HARD-001"] || !ruleSet["LATIS-HARD-004"] || !ruleSet["LATIS-GATE-004"] {
+			t.Fatalf("expected hardening rules in clean hardening SARIF catalog, got %v", ruleSet)
+		}
+		if ruleSet["LATIS-TLS-001"] {
+			t.Fatalf("did not expect PQC rule LATIS-TLS-001 in clean hardening-only SARIF catalog: %v", ruleSet)
+		}
+	})
+
+	// 2. Live cleartext HTTP server discovered by --discover --pack hardening and detected even under --vantage internal.
+	t.Run("probe_vantage_and_live_cleartext_http_detection", func(t *testing.T) {
+		host, port, cleanup := startDiscoverableCLIHTTPServer(t)
+		defer cleanup()
+
+		discDir := filepath.Join(workDir, "cleartext-disc")
+		writeTestFile(t, discDir, "nginx/http.conf", strings.Join([]string{
+			"http {",
+			"  server {",
+			"    listen 127.0.0.1:" + port + ";",
+			"    server_name " + host + ";",
+			"    location / {",
+			"      return 200 \"ok\";",
+			"    }",
+			"  }",
+			"}",
+			"",
+		}, "\n"))
+
+		res := runLatis(t, workDir, "probe", "--discover", discDir, "--pack", "hardening", "--vantage", "internal", "--fail-on-error")
+		assertExitCode(t, res, 1)
+		if !strings.Contains(res.stdout, `"rule_id": "LATIS-HARD-004"`) || !strings.Contains(res.stdout, "cleartext") {
+			t.Fatalf("expected live cleartext LATIS-HARD-004 finding under --vantage internal, got:\n%s", res.stdout)
+		}
+		assertExitCode(t, runLatis(t, workDir, "probe", "--discover", discDir, "--pack", "hardening", "--vantage", "bogus"), 2)
+	})
+
+	// 3. latis init --target github-actions --pack hardening emits --pack hardening in the PR gate workflow.
+	t.Run("init_pack_hardening_emits_pack_flag_in_workflow", func(t *testing.T) {
+		initDir := filepath.Join(workDir, "init-hardening")
+		if err := os.MkdirAll(initDir, 0o750); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		res := runLatis(t, workDir, "init", initDir, "--target", "github-actions", "--pack", "hardening")
+		assertExitCode(t, res, 0)
+		wfBytes, err := os.ReadFile(filepath.Join(initDir, ".github", "workflows", "latis-pqc-gate.yml"))
+		if err != nil {
+			t.Fatalf("read generated workflow: %v", err)
+		}
+		wf := string(wfBytes)
+		if !strings.Contains(wf, "--pack hardening") || strings.Contains(wf, "__LATIS_") {
+			t.Fatalf("expected --pack hardening without raw placeholders in workflow:\n%s", wf)
+		}
+		assertExitCode(t, runLatis(t, workDir, "init", initDir, "--target", "github-actions", "--pack", "bogus"), 2)
 	})
 }

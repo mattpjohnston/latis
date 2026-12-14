@@ -92,14 +92,17 @@ func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep S
 	return runGHPRCreate(ctx, repoRoot, step.BaseBranch, step.Branch, title, body.String(), step.ID)
 }
 
-func openGatePullRequest(ctx context.Context, repoRoot, baseBranch, gateBranch, gateCommitSHA string, files []string) (string, error) {
+func openGatePullRequest(ctx context.Context, repoRoot, baseBranch, gateBranch, gateCommitSHA, title string, files []string) (string, error) {
 	if gitHasRemote(ctx, repoRoot, "origin") {
 		if pushErr := gitPushCommitRef(ctx, repoRoot, "origin", gateCommitSHA, gateBranch); pushErr != nil {
 			return "", fmt.Errorf("push gate branch %s before gh pr create: %w", gateBranch, pushErr)
 		}
 	}
-	body := fmt.Sprintf("Installs the Latis post-quantum PR downgrade gate via `latis init`.\n\nFiles:\n- %s\n", strings.Join(files, "\n- "))
-	return runGHPRCreate(ctx, repoRoot, baseBranch, gateBranch, "ci: install Latis PQC downgrade gate", body, gateBranch)
+	if strings.TrimSpace(title) == "" {
+		title = "ci: install Latis PQC downgrade gate"
+	}
+	body := fmt.Sprintf("Installs the Latis PR downgrade gate via `latis init`.\n\nFiles:\n- %s\n", strings.Join(files, "\n- "))
+	return runGHPRCreate(ctx, repoRoot, baseBranch, gateBranch, title, body, gateBranch)
 }
 
 func runGHPRCreate(ctx context.Context, repoRoot, base, head, title, body, label string) (string, error) {

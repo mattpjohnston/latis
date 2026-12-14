@@ -810,6 +810,15 @@
 ;         internal/diffgate/diffgate.go (hardening posture regression gate),
 ;         internal/probe/exposure.go (exposureStrictnessRank, shouldPreferDiscovered,
 ;                                     DiffExposure)
+;
+; Modeling boundary:
+;   Z3 proves pack isolation/union completeness, hardening PR gate monotonicity,
+;   and exposure-rank merge lattice properties over abstract posture and
+;   reachability inputs. Fidelity of the concrete extraction layer that derives
+;   those inputs (Terraform per-module WAF scoping and rename handling, per-object
+;   remediation identity, base-ref waiver/exemption trust boundaries, and live
+;   TCP-vs-TLS cleartext detection) is verified by Go boundary tests and targeted
+;   mutation testing (scripts/mutate).
 ; =============================================================================
 
 ; Pluggable rule packs from internal/model/types.go

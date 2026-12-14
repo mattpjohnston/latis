@@ -12,6 +12,7 @@ import (
 
 	"github.com/mattpjohnston/latis/internal/migrate"
 	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/probe"
 	"github.com/mattpjohnston/latis/internal/rollup"
 )
 
@@ -184,18 +185,21 @@ type RepoCheckpoint struct {
 
 // TrackedPR records one verified remediation branch or pull request tracked centrally across the fleet.
 type TrackedPR struct {
-	Key             string   `json:"key"`
-	RepoID          string   `json:"repo_id"`
-	RepoPath        string   `json:"repo_path"`
-	StepID          string   `json:"step_id"`
-	Wave            int      `json:"wave"`
-	Branch          string   `json:"branch"`
-	BaseBranch      string   `json:"base_branch"`
-	CommitSHA       string   `json:"commit_sha,omitempty"`
-	VerifiedTreeSHA string   `json:"verified_tree_sha,omitempty"`
-	PRURL           string   `json:"pr_url,omitempty"`
-	Status          PRStatus `json:"status"`
-	UpdatedAt       string   `json:"updated_at"`
+	Key             string       `json:"key"`
+	RepoID          string       `json:"repo_id"`
+	RepoPath        string       `json:"repo_path"`
+	Policy          string       `json:"policy,omitempty"`
+	Pack            model.PackID `json:"pack,omitempty"`
+	BaseCommitSHA   string       `json:"base_commit_sha,omitempty"`
+	StepID          string       `json:"step_id"`
+	Wave            int          `json:"wave"`
+	Branch          string       `json:"branch"`
+	BaseBranch      string       `json:"base_branch"`
+	CommitSHA       string       `json:"commit_sha,omitempty"`
+	VerifiedTreeSHA string       `json:"verified_tree_sha,omitempty"`
+	PRURL           string       `json:"pr_url,omitempty"`
+	Status          PRStatus     `json:"status"`
+	UpdatedAt       string       `json:"updated_at"`
 }
 
 // RollupArtifacts holds the multi-repo CycloneDX estate rollup and DuckDB SQL paths.
@@ -243,6 +247,7 @@ type Options struct {
 	DiscoverEndpoints bool
 	ProbeLive         bool
 	ProbeInsecure     bool
+	ProbeVantage      probe.Vantage
 	ProbeTimeout      time.Duration
 	ProbeConcurrency  int
 	Migrate           bool

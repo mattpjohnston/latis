@@ -256,10 +256,34 @@ run_mutant \
 run_mutant \
   "probe-exposure-drift-private-guard" \
   "internal/probe/exposure.go" \
-  "if hasDiscovered && dt.DeclaredExposure == model.ExposurePrivate {" \
-  "if false && hasDiscovered && dt.DeclaredExposure == model.ExposurePrivate {" \
+  "dt.DeclaredExposure == model.ExposurePrivate &&" \
+  "false && dt.DeclaredExposure == model.ExposurePrivate &&" \
   "./internal/probe" \
   "-run" "TestDiffExposurePure|TestLiveLoopbackExposureDriftPacks"
+
+run_mutant \
+  "scanner-waf-module-scoping-guard" \
+  "internal/scanner/rules_hardening_edge.go" \
+  "return path.Dir(filepath.ToSlash(relPath))" \
+  "return path.Clean(\".\")" \
+  "./internal/scanner" \
+  "-run" "TestHardeningIssue1_WAFScopingAndConditionals"
+
+run_mutant \
+  "scanner-remediation-object-identity-guard" \
+  "internal/scanner/remediation_hardening.go" \
+  "if len(baseBytes) > 0 && hasTargetedHardeningRuleSet(ruleSet) {" \
+  "if false && len(baseBytes) > 0 && hasTargetedHardeningRuleSet(ruleSet) {" \
+  "./internal/scanner" \
+  "-run" "TestHardeningIssue2_PerObjectIdentityRemediation"
+
+run_mutant \
+  "probe-tls-cleartext-guard" \
+  "internal/probe/exposure.go" \
+  "((tcpConnected && cleartextObserved) ||" \
+  "((false && tcpConnected && cleartextObserved) ||" \
+  "./internal/probe" \
+  "-run" "TestLiveLoopbackCleartextDetection"
 
 elapsed_str="${SECONDS}s"
 

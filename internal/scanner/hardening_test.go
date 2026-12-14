@@ -1,6 +1,7 @@
 package scanner_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -191,11 +192,30 @@ static_resources:
 			t.Fatalf("expected LATIS-HARD-001 on Envoy HCM without rate-limit/WAF, got findings=%+v state=%+v", res.ActiveFindings, fp.Hardening)
 		}
 
-		for _, filterName := range []string{"envoy.filters.http.local_ratelimit", "envoy.filters.http.ratelimit", "envoy.filters.http.wasm"} {
-			good := strings.Replace(vuln, "http_filters:", "http_filters:\n                  - name: "+filterName, 1)
+		activeLocalRL := `                  - name: envoy.filters.http.local_ratelimit
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+                      token_bucket:
+                        max_tokens: 100
+                        tokens_per_fill: 100
+                        fill_interval: 1s
+                      filter_enabled:
+                        default_value:
+                          numerator: 100
+                          denominator: HUNDRED
+                      filter_enforced:
+                        default_value:
+                          numerator: 100
+                          denominator: HUNDRED`
+		for name, snippet := range map[string]string{
+			"local_ratelimit": activeLocalRL,
+			"ratelimit":       "                  - name: envoy.filters.http.ratelimit",
+			"wasm":            "                  - name: envoy.filters.http.wasm",
+		} {
+			good := strings.Replace(vuln, "http_filters:", "http_filters:\n"+snippet, 1)
 			fpOK, resOK := scanHardeningSingle(t, "envoy/envoy.yaml", good)
 			if len(resOK.ActiveFindings) != 0 || !fpOK.Hardening.HasWAFOrRateLimit {
-				t.Fatalf("filter %s: expected compliant Envoy HCM, got findings=%+v state=%+v", filterName, resOK.ActiveFindings, fpOK.Hardening)
+				t.Fatalf("filter %s: expected compliant Envoy HCM, got findings=%+v state=%+v", name, resOK.ActiveFindings, fpOK.Hardening)
 			}
 		}
 
@@ -315,7 +335,6 @@ spec:
 			"nginx.ingress.kubernetes.io/limit-rpm: \"600\"",
 			"nginx.ingress.kubernetes.io/limit-connections: \"10\"",
 			"alb.ingress.kubernetes.io/wafv2-acl-arn: \"arn:aws:wafv2:us-east-1:123:regional/webacl/prod/id\"",
-			"traefik.ingress.kubernetes.io/router.middlewares: \"default-ratelimit@kubernetescrd\"",
 			"haproxy.org/rate-limit-requests: \"100\"",
 		}
 		for _, ann := range annotations {
@@ -324,6 +343,22 @@ spec:
 			if len(resOK.ActiveFindings) != 0 || !fpOK.Hardening.HasWAFOrRateLimit {
 				t.Fatalf("annotation %s: expected compliant Ingress, got findings=%+v state=%+v", ann, resOK.ActiveFindings, fpOK.Hardening)
 			}
+		}
+
+		// Traefik Ingress middleware requires a resolved rateLimit Middleware CRD in the same manifest.
+		traefikWithCRD := `apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: ratelimit
+  namespace: default
+spec:
+  rateLimit:
+    average: 100
+---
+` + strings.Replace(vuln, "  name: public-api", "  name: public-api\n  annotations:\n    traefik.ingress.kubernetes.io/router.middlewares: \"default-ratelimit@kubernetescrd\"", 1)
+		fpTrOK, resTrOK := scanHardeningSingle(t, "k8s/traefik-ingress.yaml", traefikWithCRD)
+		if len(resTrOK.ActiveFindings) != 0 || !fpTrOK.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("resolved Traefik middleware Ingress: expected compliant Ingress, got findings=%+v state=%+v", resTrOK.ActiveFindings, fpTrOK.Hardening)
 		}
 	})
 
@@ -488,7 +523,21 @@ Resources:
           ThrottlingRateLimit: 100
           ThrottlingBurstLimit: 50
 `
-		cfnWAF := `
+		cfnSameDoc := cfnGood + `  ALBWafAssoc:
+    Type: AWS::WAFv2::WebACLAssociation
+    Properties:
+      ResourceArn: !Ref PublicALB
+      WebACLArn: !GetAtt MainWAF.Arn
+`
+		resSameDoc := scanner.EvaluateFiles("repo", map[string][]byte{
+			"cfn/edge.yaml": []byte(cfnSameDoc),
+		}, pol, nil, time.Now().UTC())
+		if len(resSameDoc.ActiveFindings) != 0 {
+			t.Fatalf("expected 0 CFN findings with same-document AWS::WAFv2::WebACLAssociation, got %+v", resSameDoc.ActiveFindings)
+		}
+
+		// CloudFormation logical IDs MUST NOT leak across separate files.
+		cfnSeparateWAF := `
 AWSTemplateFormatVersion: "2010-09-09"
 Resources:
   ALBWafAssoc:
@@ -499,10 +548,10 @@ Resources:
 `
 		resCross := scanner.EvaluateFiles("repo", map[string][]byte{
 			"cfn/edge.yaml": []byte(cfnGood),
-			"cfn/waf.yaml":  []byte(cfnWAF),
+			"cfn/waf.yaml":  []byte(cfnSeparateWAF),
 		}, pol, nil, time.Now().UTC())
-		if len(resCross.ActiveFindings) != 0 {
-			t.Fatalf("expected 0 CFN findings with cross-file AWS::WAFv2::WebACLAssociation, got %+v", resCross.ActiveFindings)
+		if countRule(resCross.ActiveFindings, policy.RuleHardeningWAF) != 1 {
+			t.Fatalf("expected cross-file CFN AWS::WAFv2::WebACLAssociation NOT to protect PublicALB, got %+v", resCross.ActiveFindings)
 		}
 
 		cfnJSON := `{"AWSTemplateFormatVersion":"2010-09-09","Resources":{"PublicALB":{"Type":"AWS::ElasticLoadBalancingV2::LoadBalancer","Properties":{"Scheme":"internet-facing"}},"ReqVal":{"Type":"AWS::ApiGateway::RequestValidator","Properties":{"ValidateRequestBody":false,"ValidateRequestParameters":true}},"OpenSG":{"Type":"AWS::EC2::SecurityGroupIngress","Properties":{"IpProtocol":"tcp","FromPort":22,"ToPort":22,"CidrIp":"0.0.0.0/0"}}}}`
@@ -1258,6 +1307,9 @@ func TestVerifyFileRemediation_HardeningFailClosed(t *testing.T) {
 				t.Fatalf("case %s: expected VerifyFileRemediation to fail closed", name)
 			}
 		}
+		if msg := scanner.VerifyFileRemediation("nginx/site.conf", nil, []byte("# comment only\nworker_processes auto;\n"), rules, pol); msg == "" {
+			t.Fatalf("expected VerifyFileRemediation with nil base and no positive WAF posture to fail closed")
+		}
 	})
 
 	t.Run("LATIS-HARD-002_sg_and_istio_fail_closed", func(t *testing.T) {
@@ -1367,4 +1419,1535 @@ func TestHardeningSelfScanLatisRepo(t *testing.T) {
 			t.Fatalf("expected 0 active findings on Latis repo under pack=%s, got %+v", pack, res.ActiveFindings)
 		}
 	}
+}
+
+func TestHardeningIssue1_WAFScopingAndConditionals(t *testing.T) {
+	t.Parallel()
+	pol := hardeningPolicy(t, model.PackHardening)
+
+	t.Run("terraform_module_isolation_blocks_cross_module_waf", func(t *testing.T) {
+		albTF := `
+resource "aws_lb" "public" {
+  load_balancer_type = "application"
+  internal           = false
+}
+resource "aws_api_gateway_stage" "prod" {
+  stage_name = "prod"
+}
+`
+		wafTF := `
+resource "aws_wafv2_web_acl_association" "alb" {
+  resource_arn = aws_lb.public.arn
+  web_acl_arn  = aws_wafv2_web_acl.main.arn
+}
+resource "aws_api_gateway_method_settings" "prod" {
+  stage_name = aws_api_gateway_stage.prod.stage_name
+  settings {
+    throttling_rate_limit = 50
+  }
+}
+`
+		// moduleA/waf.tf MUST NOT protect moduleB/alb.tf.
+		resCrossMod := scanner.EvaluateFiles("repo", map[string][]byte{
+			"moduleA/waf.tf": []byte(wafTF),
+			"moduleB/alb.tf": []byte(albTF),
+		}, pol, nil, time.Now().UTC())
+		if countRule(resCrossMod.ActiveFindings, policy.RuleHardeningWAF) != 2 {
+			t.Fatalf("expected moduleB ALB + APIGW stage to remain unprotected by moduleA/waf.tf, got %+v", resCrossMod.ActiveFindings)
+		}
+
+		// Same module directory MUST protect both resources.
+		resSameMod := scanner.EvaluateFiles("repo", map[string][]byte{
+			"moduleB/waf.tf": []byte(wafTF),
+			"moduleB/alb.tf": []byte(albTF),
+		}, pol, nil, time.Now().UTC())
+		if len(resSameMod.ActiveFindings) != 0 {
+			t.Fatalf("expected 0 findings when waf.tf is in same module directory, got %+v", resSameMod.ActiveFindings)
+		}
+	})
+
+	t.Run("terraform_conditional_target_and_count_for_each_rejected", func(t *testing.T) {
+		albTwo := `
+resource "aws_lb" "a" {
+  load_balancer_type = "application"
+}
+resource "aws_lb" "b" {
+  load_balancer_type = "application"
+}
+`
+		cases := map[string]string{
+			"ternary_resource_arn": `
+resource "aws_wafv2_web_acl_association" "cond" {
+  resource_arn = var.use_a ? aws_lb.a.arn : aws_lb.b.arn
+  web_acl_arn  = aws_wafv2_web_acl.main.arn
+}
+`,
+			"multi_target_coalesce": `
+resource "aws_wafv2_web_acl_association" "coal" {
+  resource_arn = coalesce(aws_lb.a.arn, aws_lb.b.arn)
+  web_acl_arn  = aws_wafv2_web_acl.main.arn
+}
+`,
+			"conditional_count": `
+resource "aws_wafv2_web_acl_association" "a" {
+  count        = var.enable_waf ? 1 : 0
+  resource_arn = aws_lb.a.arn
+  web_acl_arn  = aws_wafv2_web_acl.main.arn
+}
+resource "aws_wafv2_web_acl_association" "b" {
+  count        = 0
+  resource_arn = aws_lb.b.arn
+  web_acl_arn  = aws_wafv2_web_acl.main.arn
+}
+`,
+			"conditional_for_each": `
+resource "aws_wafv2_web_acl_association" "a" {
+  for_each     = var.enable_waf ? { one = "1" } : {}
+  resource_arn = aws_lb.a.arn
+  web_acl_arn  = aws_wafv2_web_acl.main.arn
+}
+resource "aws_wafv2_web_acl_association" "b" {
+  for_each     = {}
+  resource_arn = aws_lb.b.arn
+  web_acl_arn  = aws_wafv2_web_acl.main.arn
+}
+`,
+		}
+		for name, assocTF := range cases {
+			res := scanner.EvaluateFiles("repo", map[string][]byte{
+				"infra/alb.tf": []byte(albTwo),
+				"infra/waf.tf": []byte(assocTF),
+			}, pol, nil, time.Now().UTC())
+			if countRule(res.ActiveFindings, policy.RuleHardeningWAF) != 2 {
+				t.Fatalf("case %s: expected 2 LATIS-HARD-001 findings (neither a nor b credited), got %+v", name, res.ActiveFindings)
+			}
+		}
+	})
+
+	t.Run("cloudformation_multi_doc_isolation_and_condition_rejected", func(t *testing.T) {
+		multiDoc := `
+AWSTemplateFormatVersion: "2010-09-09"
+Resources:
+  PublicALB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Scheme: internet-facing
+---
+AWSTemplateFormatVersion: "2010-09-09"
+Resources:
+  ALBWafAssoc:
+    Type: AWS::WAFv2::WebACLAssociation
+    Properties:
+      ResourceArn: !Ref PublicALB
+      WebACLArn: !GetAtt MainWAF.Arn
+`
+		_, resMulti := scanHardeningSingle(t, "cfn/multi.yaml", multiDoc)
+		if countRule(resMulti.ActiveFindings, policy.RuleHardeningWAF) != 1 {
+			t.Fatalf("expected multi-document CFN association NOT to protect PublicALB across --- boundary, got %+v", resMulti.ActiveFindings)
+		}
+
+		condAssoc := `
+AWSTemplateFormatVersion: "2010-09-09"
+Conditions:
+  AlwaysTrue: !Equals ["a", "a"]
+Resources:
+  PublicALB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Scheme: internet-facing
+  ALBWafAssoc:
+    Type: AWS::WAFv2::WebACLAssociation
+    Condition: AlwaysTrue
+    Properties:
+      ResourceArn: !Ref PublicALB
+      WebACLArn: !GetAtt MainWAF.Arn
+`
+		fpCond, resCond := scanHardeningSingle(t, "cfn/cond.yaml", condAssoc)
+		if countRule(resCond.ActiveFindings, policy.RuleHardeningWAF) != 1 || fpCond.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("expected conditional CFN WebACLAssociation NOT to credit protection, got findings=%+v state=%+v", resCond.ActiveFindings, fpCond.Hardening)
+		}
+	})
+}
+
+func TestHardeningIssue2_PerObjectIdentityRemediation(t *testing.T) {
+	t.Parallel()
+	pol := hardeningPolicy(t, model.PackHardening)
+
+	t.Run("nginx_multi_server_and_sensitive_locations", func(t *testing.T) {
+		baseWAF := []byte(`
+http {
+  limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
+  server {
+    listen 443 ssl;
+    server_name a.example.com;
+    limit_req zone=api burst=20 nodelay;
+    location / { proxy_pass http://a; }
+  }
+  server {
+    listen 443 ssl;
+    server_name b.example.com;
+    location / { proxy_pass http://b; }
+  }
+}
+`)
+		rulesWAF := []model.RuleID{policy.RuleHardeningWAF}
+		deleteSecond := []byte(`
+http {
+  limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
+  server {
+    listen 443 ssl;
+    server_name a.example.com;
+    limit_req zone=api burst=20 nodelay;
+    location / { proxy_pass http://a; }
+  }
+}
+`)
+		loopbackSecond := []byte(`
+http {
+  limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
+  server {
+    listen 443 ssl;
+    server_name a.example.com;
+    limit_req zone=api burst=20 nodelay;
+    location / { proxy_pass http://a; }
+  }
+  server {
+    listen 127.0.0.1:443 ssl;
+    server_name b.example.com;
+    location / { proxy_pass http://b; }
+  }
+}
+`)
+		validBoth := []byte(`
+http {
+  limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
+  server {
+    listen 443 ssl;
+    server_name a.example.com;
+    limit_req zone=api burst=20 nodelay;
+    location / { proxy_pass http://a; }
+  }
+  server {
+    listen 443 ssl;
+    server_name b.example.com;
+    limit_req zone=api burst=20 nodelay;
+    location / { proxy_pass http://b; }
+  }
+}
+`)
+		if msg := scanner.VerifyFileRemediation("nginx/multi.conf", baseWAF, deleteSecond, rulesWAF, pol); msg == "" {
+			t.Fatal("expected deleting second Nginx server block to fail closed")
+		}
+		if msg := scanner.VerifyFileRemediation("nginx/multi.conf", baseWAF, loopbackSecond, rulesWAF, pol); msg == "" {
+			t.Fatal("expected converting second Nginx server block to loopback to fail closed")
+		}
+		if msg := scanner.VerifyFileRemediation("nginx/multi.conf", baseWAF, validBoth, rulesWAF, pol); msg != "" {
+			t.Fatalf("expected protecting both Nginx server blocks to pass, got %q", msg)
+		}
+
+		// Sensitive location deletion cheat while another sensitive location is protected.
+		baseAccess := []byte(`
+server {
+  listen 127.0.0.1:8443 ssl;
+  location /metrics {
+    allow 10.0.0.0/8;
+    deny all;
+  }
+  location /admin {
+    proxy_pass http://admin;
+  }
+}
+`)
+		rulesAccess := []model.RuleID{policy.RuleHardeningAccess}
+		deletedAdmin := []byte(`
+server {
+  listen 127.0.0.1:8443 ssl;
+  location /metrics {
+    allow 10.0.0.0/8;
+    deny all;
+  }
+}
+`)
+		fixedAdmin := []byte(`
+server {
+  listen 127.0.0.1:8443 ssl;
+  location /metrics {
+    allow 10.0.0.0/8;
+    deny all;
+  }
+  location /admin {
+    auth_request /_auth;
+    proxy_pass http://admin;
+  }
+}
+`)
+		if msg := scanner.VerifyFileRemediation("nginx/access.conf", baseAccess, deletedAdmin, rulesAccess, pol); msg == "" {
+			t.Fatal("expected deleting /admin location to fail closed")
+		}
+		if msg := scanner.VerifyFileRemediation("nginx/access.conf", baseAccess, fixedAdmin, rulesAccess, pol); msg != "" {
+			t.Fatalf("expected authenticating /admin location to pass, got %q", msg)
+		}
+	})
+
+	t.Run("haproxy_multi_frontend", func(t *testing.T) {
+		base := []byte(`
+frontend web
+    bind *:443 ssl crt /etc/haproxy/cert.pem
+    stick-table type ip size 100k expire 30s store http_req_rate(10s)
+    http-request track-sc0 src
+    http-request deny deny_status 429 if { sc_http_req_rate(0) gt 100 }
+frontend api
+    bind *:8443 ssl crt /etc/haproxy/cert.pem
+    default_backend api_be
+`)
+		rules := []model.RuleID{policy.RuleHardeningWAF}
+		deletedAPI := []byte(`
+frontend web
+    bind *:443 ssl crt /etc/haproxy/cert.pem
+    stick-table type ip size 100k expire 30s store http_req_rate(10s)
+    http-request track-sc0 src
+    http-request deny deny_status 429 if { sc_http_req_rate(0) gt 100 }
+`)
+		loopbackAPI := strings.Replace(string(base), "bind *:8443", "bind 127.0.0.1:8443", 1)
+		fixedAPI := strings.Replace(string(base), "default_backend api_be",
+			"stick-table type ip size 100k expire 30s store http_req_rate(10s)\n    http-request track-sc0 src\n    http-request deny deny_status 429 if { sc_http_req_rate(0) gt 50 }\n    default_backend api_be", 1)
+
+		if msg := scanner.VerifyFileRemediation("haproxy/haproxy.cfg", base, deletedAPI, rules, pol); msg == "" {
+			t.Fatal("expected deleting second HAProxy frontend to fail closed")
+		}
+		if msg := scanner.VerifyFileRemediation("haproxy/haproxy.cfg", base, []byte(loopbackAPI), rules, pol); msg == "" {
+			t.Fatal("expected flipping second HAProxy frontend bind to loopback to fail closed")
+		}
+		if msg := scanner.VerifyFileRemediation("haproxy/haproxy.cfg", base, []byte(fixedAPI), rules, pol); msg != "" {
+			t.Fatalf("expected protecting second HAProxy frontend to pass, got %q", msg)
+		}
+	})
+
+	t.Run("envoy_multi_listener", func(t *testing.T) {
+		base := []byte(`
+static_resources:
+  listeners:
+    - name: public_a
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 8080 }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                stat_prefix: a
+                http_filters:
+                  - name: envoy.filters.http.ratelimit
+                  - name: envoy.filters.http.router
+    - name: public_b
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 8081 }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                stat_prefix: b
+                http_filters:
+                  - name: envoy.filters.http.router
+`)
+		rules := []model.RuleID{policy.RuleHardeningWAF}
+		deletedB := []byte(`
+static_resources:
+  listeners:
+    - name: public_a
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 8080 }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                stat_prefix: a
+                http_filters:
+                  - name: envoy.filters.http.ratelimit
+                  - name: envoy.filters.http.router
+`)
+		loopbackB := strings.Replace(string(base), "address: 0.0.0.0, port_value: 8081", "address: 127.0.0.1, port_value: 8081", 1)
+		fixedB := strings.Replace(string(base), "stat_prefix: b\n                http_filters:\n                  - name: envoy.filters.http.router",
+			"stat_prefix: b\n                http_filters:\n                  - name: envoy.filters.http.ratelimit\n                  - name: envoy.filters.http.router", 1)
+
+		if msg := scanner.VerifyFileRemediation("envoy/envoy.yaml", base, deletedB, rules, pol); msg == "" {
+			t.Fatal("expected deleting second Envoy listener to fail closed")
+		}
+		if msg := scanner.VerifyFileRemediation("envoy/envoy.yaml", base, []byte(loopbackB), rules, pol); msg == "" {
+			t.Fatal("expected converting second Envoy listener to loopback to fail closed")
+		}
+		if msg := scanner.VerifyFileRemediation("envoy/envoy.yaml", base, []byte(fixedB), rules, pol); msg != "" {
+			t.Fatalf("expected protecting second Envoy listener to pass, got %q", msg)
+		}
+	})
+
+	t.Run("k8s_ingress_istio_and_traefik", func(t *testing.T) {
+		baseK8s := []byte(`
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: good-ing
+  annotations:
+    nginx.ingress.kubernetes.io/limit-rps: "20"
+spec:
+  rules:
+    - host: good.example.com
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: bad-ing
+spec:
+  rules:
+    - host: bad.example.com
+`)
+		rulesWAF := []model.RuleID{policy.RuleHardeningWAF}
+		deletedBadIng := []byte(`
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: good-ing
+  annotations:
+    nginx.ingress.kubernetes.io/limit-rps: "20"
+spec:
+  rules:
+    - host: good.example.com
+`)
+		flippedInternal := strings.Replace(string(baseK8s), "  name: bad-ing", "  name: bad-ing\n  annotations:\n    alb.ingress.kubernetes.io/scheme: internal", 1)
+		fixedBadIng := strings.Replace(string(baseK8s), "  name: bad-ing", "  name: bad-ing\n  annotations:\n    nginx.ingress.kubernetes.io/limit-rps: \"10\"", 1)
+
+		if msg := scanner.VerifyFileRemediation("k8s/multi.yaml", baseK8s, deletedBadIng, rulesWAF, pol); msg == "" {
+			t.Fatal("expected deleting second K8s Ingress to fail closed")
+		}
+		if msg := scanner.VerifyFileRemediation("k8s/multi.yaml", baseK8s, []byte(flippedInternal), rulesWAF, pol); msg == "" {
+			t.Fatal("expected flipping public K8s Ingress to internal annotation to fail closed")
+		}
+		if msg := scanner.VerifyFileRemediation("k8s/multi.yaml", baseK8s, []byte(fixedBadIng), rulesWAF, pol); msg != "" {
+			t.Fatalf("expected adding rate-limit annotation to bad-ing to pass, got %q", msg)
+		}
+
+		// Istio PeerAuthentication multi-doc: cannot delete the weak PeerAuthentication.
+		baseIstio := []byte(`
+apiVersion: security.istio.io/v1beta1
+kind: PeerAuthentication
+metadata:
+  name: good-pa
+spec:
+  mtls:
+    mode: STRICT
+---
+apiVersion: security.istio.io/v1beta1
+kind: PeerAuthentication
+metadata:
+  name: bad-pa
+spec:
+  mtls:
+    mode: PERMISSIVE
+`)
+		rulesAccess := []model.RuleID{policy.RuleHardeningAccess}
+		deletedPA := []byte("apiVersion: security.istio.io/v1beta1\nkind: PeerAuthentication\nmetadata:\n  name: good-pa\nspec:\n  mtls:\n    mode: STRICT\n")
+		fixedPA := strings.Replace(string(baseIstio), "PERMISSIVE", "STRICT", 1)
+		if msg := scanner.VerifyFileRemediation("mesh/multi.yaml", baseIstio, deletedPA, rulesAccess, pol); msg == "" {
+			t.Fatal("expected deleting bad Istio PeerAuthentication to fail closed")
+		}
+		if msg := scanner.VerifyFileRemediation("mesh/multi.yaml", baseIstio, []byte(fixedPA), rulesAccess, pol); msg != "" {
+			t.Fatalf("expected fixing bad Istio PeerAuthentication to pass, got %q", msg)
+		}
+
+		// Traefik multi-router: cannot delete the unprotected router.
+		baseTraefik := []byte(`
+http:
+  middlewares:
+    api-rl:
+      rateLimit:
+        average: 100
+  routers:
+    good-r:
+      rule: "Host(\"a.example.com\")"
+      middlewares: ["api-rl"]
+    bad-r:
+      rule: "Host(\"b.example.com\")"
+`)
+		deletedRouter := []byte(`
+http:
+  middlewares:
+    api-rl:
+      rateLimit:
+        average: 100
+  routers:
+    good-r:
+      rule: "Host(\"a.example.com\")"
+      middlewares: ["api-rl"]
+`)
+		fixedRouter := strings.Replace(string(baseTraefik), "rule: \"Host(\\\"b.example.com\\\")\"", "rule: \"Host(\\\"b.example.com\\\")\"\n      middlewares: [\"api-rl\"]", 1)
+		if msg := scanner.VerifyFileRemediation("traefik/dynamic.yaml", baseTraefik, deletedRouter, rulesWAF, pol); msg == "" {
+			t.Fatal("expected deleting unprotected Traefik router to fail closed")
+		}
+		if msg := scanner.VerifyFileRemediation("traefik/dynamic.yaml", baseTraefik, []byte(fixedRouter), rulesWAF, pol); msg != "" {
+			t.Fatalf("expected protecting Traefik router to pass, got %q", msg)
+		}
+	})
+
+	t.Run("terraform_and_cfn_alb_sg_identity", func(t *testing.T) {
+		baseTF := []byte(`
+resource "aws_lb" "good" {
+  load_balancer_type = "application"
+}
+resource "aws_wafv2_web_acl_association" "good" {
+  resource_arn = aws_lb.good.arn
+  web_acl_arn  = aws_wafv2_web_acl.main.arn
+}
+resource "aws_lb" "bad" {
+  load_balancer_type = "application"
+}
+`)
+		rulesWAF := []model.RuleID{policy.RuleHardeningWAF}
+		deletedBadTF := []byte(`
+resource "aws_lb" "good" {
+  load_balancer_type = "application"
+}
+resource "aws_wafv2_web_acl_association" "good" {
+  resource_arn = aws_lb.good.arn
+  web_acl_arn  = aws_wafv2_web_acl.main.arn
+}
+`)
+		flippedInternalTF := strings.Replace(string(baseTF), "resource \"aws_lb\" \"bad\" {\n  load_balancer_type = \"application\"", "resource \"aws_lb\" \"bad\" {\n  load_balancer_type = \"application\"\n  internal = true", 1)
+		fixedTF := string(baseTF) + `
+resource "aws_wafv2_web_acl_association" "bad" {
+  resource_arn = aws_lb.bad.arn
+  web_acl_arn  = aws_wafv2_web_acl.main.arn
+}
+`
+		if msg := scanner.VerifyFileRemediation("infra/alb.tf", baseTF, deletedBadTF, rulesWAF, pol); msg == "" {
+			t.Fatal("expected deleting bad Terraform ALB to fail closed")
+		}
+		if msg := scanner.VerifyFileRemediation("infra/alb.tf", baseTF, []byte(flippedInternalTF), rulesWAF, pol); msg == "" {
+			t.Fatal("expected flipping external Terraform ALB to internal = true to fail closed")
+		}
+		if msg := scanner.VerifyFileRemediation("infra/alb.tf", baseTF, []byte(fixedTF), rulesWAF, pol); msg != "" {
+			t.Fatalf("expected attaching WAFv2 to bad Terraform ALB to pass, got %q", msg)
+		}
+
+		// CloudFormation LB: cannot delete or flip Scheme: internal.
+		baseCFN := []byte(`
+AWSTemplateFormatVersion: "2010-09-09"
+Resources:
+  GoodALB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Scheme: internet-facing
+  GoodAssoc:
+    Type: AWS::WAFv2::WebACLAssociation
+    Properties:
+      ResourceArn: !Ref GoodALB
+      WebACLArn: !GetAtt MainWAF.Arn
+  BadALB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Scheme: internet-facing
+`)
+		deletedBadCFN := []byte(`
+AWSTemplateFormatVersion: "2010-09-09"
+Resources:
+  GoodALB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Scheme: internet-facing
+  GoodAssoc:
+    Type: AWS::WAFv2::WebACLAssociation
+    Properties:
+      ResourceArn: !Ref GoodALB
+      WebACLArn: !GetAtt MainWAF.Arn
+`)
+		flippedInternalCFN := strings.Replace(string(baseCFN), "  BadALB:\n    Type: AWS::ElasticLoadBalancingV2::LoadBalancer\n    Properties:\n      Scheme: internet-facing",
+			"  BadALB:\n    Type: AWS::ElasticLoadBalancingV2::LoadBalancer\n    Properties:\n      Scheme: internal", 1)
+		fixedCFN := string(baseCFN) + `  BadAssoc:
+    Type: AWS::WAFv2::WebACLAssociation
+    Properties:
+      ResourceArn: !Ref BadALB
+      WebACLArn: !GetAtt MainWAF.Arn
+`
+		if msg := scanner.VerifyFileRemediation("cfn/alb.yaml", baseCFN, deletedBadCFN, rulesWAF, pol); msg == "" {
+			t.Fatal("expected deleting BadALB in CFN to fail closed")
+		}
+		if msg := scanner.VerifyFileRemediation("cfn/alb.yaml", baseCFN, []byte(flippedInternalCFN), rulesWAF, pol); msg == "" {
+			t.Fatal("expected flipping BadALB to Scheme: internal in CFN to fail closed")
+		}
+		if msg := scanner.VerifyFileRemediation("cfn/alb.yaml", baseCFN, []byte(fixedCFN), rulesWAF, pol); msg != "" {
+			t.Fatalf("expected attaching WAFv2 to BadALB in CFN to pass, got %q", msg)
+		}
+	})
+
+	t.Run("openapi_per_operation_and_media_type_preservation", func(t *testing.T) {
+		base := []byte(`
+openapi: 3.0.3
+servers:
+  - url: https://api.example.com
+security:
+  - bearerAuth: []
+paths:
+  /good:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                id: { type: string }
+  /bad:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                amount: { type: integer }
+`)
+		rules := []model.RuleID{policy.RuleHardeningAPISchema}
+		deletedBadOp := []byte(`
+openapi: 3.0.3
+servers:
+  - url: https://api.example.com
+security:
+  - bearerAuth: []
+paths:
+  /good:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                id: { type: string }
+`)
+		droppedBadBody := []byte(`
+openapi: 3.0.3
+servers:
+  - url: https://api.example.com
+security:
+  - bearerAuth: []
+paths:
+  /good:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                id: { type: string }
+  /bad:
+    post:
+      responses:
+        "200":
+          description: ok
+`)
+		fixedBadBody := strings.Replace(string(base), "              properties:\n                amount: { type: integer }",
+			"              additionalProperties: false\n              properties:\n                amount: { type: integer }", 1)
+
+		if msg := scanner.VerifyFileRemediation("api/openapi.yaml", base, deletedBadOp, rules, pol); msg == "" {
+			t.Fatal("expected deleting POST /bad operation to fail closed")
+		}
+		if msg := scanner.VerifyFileRemediation("api/openapi.yaml", base, droppedBadBody, rules, pol); msg == "" {
+			t.Fatal("expected dropping requestBody on POST /bad (while keeping POST /good schema) to fail closed")
+		}
+		if msg := scanner.VerifyFileRemediation("api/openapi.yaml", base, []byte(fixedBadBody), rules, pol); msg != "" {
+			t.Fatalf("expected constraining POST /bad schema to pass, got %q", msg)
+		}
+	})
+}
+
+func TestHardeningIssue3_NginxEffectiveRequestScope(t *testing.T) {
+	t.Parallel()
+
+	t.Run("implicit_port_80_listener_flagged_and_bare_snippet_ignored", func(t *testing.T) {
+		implicitInHTTP := `
+http {
+  server {
+    location / {
+      proxy_pass http://app;
+    }
+  }
+}
+`
+		_, resHTTP := scanHardeningSingle(t, "nginx/implicit.conf", implicitInHTTP)
+		if countRule(resHTTP.ActiveFindings, policy.RuleHardeningWAF) != 1 {
+			t.Fatalf("expected LATIS-HARD-001 on server {} inside http {} without listen, got %+v", resHTTP.ActiveFindings)
+		}
+
+		implicitNamed := `
+server {
+  server_name api.example.com;
+  root /var/www/html;
+}
+`
+		_, resNamed := scanHardeningSingle(t, "nginx/named.conf", implicitNamed)
+		if countRule(resNamed.ActiveFindings, policy.RuleHardeningWAF) != 1 {
+			t.Fatalf("expected LATIS-HARD-001 on server {} with server_name and no listen, got %+v", resNamed.ActiveFindings)
+		}
+
+		bareSnippet := `
+server {
+  ssl_protocols TLSv1.3;
+  ssl_ecdh_curve X25519MLKEM768;
+}
+`
+		_, resBare := scanHardeningSingle(t, "nginx/tls-snippet.conf", bareSnippet)
+		if len(resBare.ActiveFindings) != 0 {
+			t.Fatalf("expected bare non-http snippet without listen/server_name/location to be skipped, got %+v", resBare.ActiveFindings)
+		}
+	})
+
+	t.Run("dry_run_modsecurity_off_and_narrow_location_coverage", func(t *testing.T) {
+		cases := map[string]string{
+			"limit_req_dry_run_on": `
+http {
+  limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
+  server {
+    listen 443 ssl;
+    limit_req zone=api burst=20 nodelay;
+    limit_req_dry_run on;
+    location / { proxy_pass http://app; }
+  }
+}
+`,
+			"limit_conn_dry_run_on": `
+http {
+  limit_conn_zone $binary_remote_addr zone=addr:10m;
+  server {
+    listen 443 ssl;
+    limit_conn addr 10;
+    limit_conn_dry_run on;
+    location / { proxy_pass http://app; }
+  }
+}
+`,
+			"modsecurity_off_override": `
+http {
+  modsecurity on;
+  server {
+    listen 443 ssl;
+    modsecurity off;
+    location / { proxy_pass http://app; }
+  }
+}
+`,
+			"narrow_location_only_leaves_catchall_unprotected": `
+http {
+  limit_req_zone $binary_remote_addr zone=login:10m rate=5r/s;
+  server {
+    listen 443 ssl;
+    location = /login {
+      limit_req zone=login burst=5 nodelay;
+      proxy_pass http://auth;
+    }
+    location / {
+      proxy_pass http://app;
+    }
+  }
+}
+`,
+			"child_location_enables_dry_run": `
+http {
+  limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
+  server {
+    listen 443 ssl;
+    limit_req zone=api burst=20 nodelay;
+    location /api {
+      limit_req_dry_run on;
+      proxy_pass http://app;
+    }
+  }
+}
+`,
+		}
+		for name, src := range cases {
+			fp, res := scanHardeningSingle(t, "nginx/"+name+".conf", src)
+			if countRule(res.ActiveFindings, policy.RuleHardeningWAF) != 1 || fp.Hardening.HasWAFOrRateLimit {
+				t.Fatalf("case %s: expected LATIS-HARD-001 and HasWAFOrRateLimit=false, got findings=%+v state=%+v", name, res.ActiveFindings, fp.Hardening)
+			}
+		}
+
+		// Narrow protected location + closed catch-all (`return 404` / `deny all`) MUST pass.
+		closedCatchAll := `
+http {
+  limit_req_zone $binary_remote_addr zone=login:10m rate=5r/s;
+  server {
+    listen 443 ssl;
+    location = /login {
+      limit_req zone=login burst=5 nodelay;
+      proxy_pass http://auth;
+    }
+    location / {
+      return 404;
+    }
+  }
+}
+`
+		fpOK, resOK := scanHardeningSingle(t, "nginx/closed.conf", closedCatchAll)
+		if len(resOK.ActiveFindings) != 0 || !fpOK.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("expected protected /login + return 404 catch-all to pass, got findings=%+v state=%+v", resOK.ActiveFindings, fpOK.Hardening)
+		}
+	})
+
+	t.Run("per_location_auth_basic_off_override_flagged", func(t *testing.T) {
+		vuln := `
+server {
+  listen 127.0.0.1:8443 ssl;
+  auth_basic "Restricted";
+  auth_basic_user_file /etc/nginx/.htpasswd;
+  location /admin {
+    auth_basic off;
+    proxy_pass http://admin;
+  }
+}
+`
+		fp, res := scanHardeningSingle(t, "nginx/auth-override.conf", vuln)
+		if countRule(res.ActiveFindings, policy.RuleHardeningAccess) != 1 || !fp.Hardening.HasWeakAccessControl {
+			t.Fatalf("expected LATIS-HARD-002 when sensitive location overrides auth_basic off, got findings=%+v state=%+v", res.ActiveFindings, fp.Hardening)
+		}
+
+		withAuthReq := strings.Replace(vuln, "auth_basic off;", "auth_basic off;\n    auth_request /_auth;", 1)
+		fpAR, resAR := scanHardeningSingle(t, "nginx/auth-override-ar.conf", withAuthReq)
+		if len(resAR.ActiveFindings) != 0 || !fpAR.Hardening.HasStrictAuthOrMTLS {
+			t.Fatalf("expected auth_request to protect location after auth_basic off, got findings=%+v state=%+v", resAR.ActiveFindings, fpAR.Hardening)
+		}
+
+		withAllowDeny := strings.Replace(vuln, "auth_basic off;", "auth_basic off;\n    allow 10.0.0.0/8;\n    deny all;", 1)
+		fpAD, resAD := scanHardeningSingle(t, "nginx/auth-override-ad.conf", withAllowDeny)
+		if len(resAD.ActiveFindings) != 0 || !fpAD.Hardening.HasStrictAuthOrMTLS {
+			t.Fatalf("expected private allow + deny all to protect location after auth_basic off, got findings=%+v state=%+v", resAD.ActiveFindings, fpAD.Hardening)
+		}
+	})
+}
+
+func TestHardeningIssue4_K8sAndEnvoyRealEnforcement(t *testing.T) {
+	t.Parallel()
+
+	t.Run("k8s_ingress_auth_controller_specific_only", func(t *testing.T) {
+		baseIng := `
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: admin
+  annotations:
+    nginx.ingress.kubernetes.io/limit-rps: "10"
+%s
+spec:
+  rules:
+    - host: corp.example.com
+      http:
+        paths:
+          - path: /admin
+            pathType: Prefix
+            backend:
+              service: { name: admin, port: { number: 8080 } }
+`
+		weakAnns := map[string]string{
+			"auth_signin_alone":         `    nginx.ingress.kubernetes.io/auth-signin: "https://login.example.com"`,
+			"custom_domain_auth_url":    `    custom.example.com/auth-url: "https://auth.example.com"`,
+			"custom_domain_auth_type":   `    example.org/auth-type: "basic"`,
+			"nginx_auth_type_no_secret": `    nginx.ingress.kubernetes.io/auth-type: "basic"`,
+			"nginx_tls_no_verify_on":    `    nginx.ingress.kubernetes.io/auth-tls-secret: "default/ca"`,
+			"nginx_tls_verify_optional": "    nginx.ingress.kubernetes.io/auth-tls-secret: \"default/ca\"\n    nginx.ingress.kubernetes.io/auth-tls-verify-client: \"optional\"",
+			"alb_auth_type_none":        `    alb.ingress.kubernetes.io/auth-type: "none"`,
+		}
+		for name, ann := range weakAnns {
+			fp, res := scanHardeningSingle(t, "k8s/"+name+".yaml", fmt.Sprintf(baseIng, ann))
+			if countRule(res.ActiveFindings, policy.RuleHardeningAccess) != 1 || fp.Hardening.HasStrictAuthOrMTLS {
+				t.Fatalf("weak auth case %s: expected LATIS-HARD-002 and HasStrictAuthOrMTLS=false, got findings=%+v state=%+v", name, res.ActiveFindings, fp.Hardening)
+			}
+		}
+
+		strongAnns := map[string]string{
+			"nginx_auth_url":          `    nginx.ingress.kubernetes.io/auth-url: "https://auth.example.com/verify"`,
+			"nginx_basic_with_secret": "    nginx.ingress.kubernetes.io/auth-type: \"basic\"\n    nginx.ingress.kubernetes.io/auth-secret: \"admin-htpasswd\"",
+			"nginx_mtls_verify_on":    "    nginx.ingress.kubernetes.io/auth-tls-secret: \"default/ca\"\n    nginx.ingress.kubernetes.io/auth-tls-verify-client: \"on\"",
+		}
+		for name, ann := range strongAnns {
+			fp, res := scanHardeningSingle(t, "k8s/"+name+".yaml", fmt.Sprintf(baseIng, ann))
+			if len(res.ActiveFindings) != 0 || !fp.Hardening.HasStrictAuthOrMTLS {
+				t.Fatalf("strong auth case %s: expected 0 findings and HasStrictAuthOrMTLS=true, got findings=%+v state=%+v", name, res.ActiveFindings, fp.Hardening)
+			}
+		}
+
+		// ALB OIDC auth on ALB Ingress passes.
+		albOIDC := `
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: alb-admin
+  annotations:
+    alb.ingress.kubernetes.io/wafv2-acl-arn: "arn:aws:wafv2:us-east-1:123:regional/webacl/prod/id"
+    alb.ingress.kubernetes.io/auth-type: "oidc"
+spec:
+  ingressClassName: alb
+  rules:
+    - host: corp.example.com
+      http:
+        paths:
+          - path: /admin
+            pathType: Prefix
+            backend:
+              service: { name: admin, port: { number: 8080 } }
+`
+		fpALB, resALB := scanHardeningSingle(t, "k8s/alb-oidc.yaml", albOIDC)
+		if len(resALB.ActiveFindings) != 0 || !fpALB.Hardening.HasStrictAuthOrMTLS {
+			t.Fatalf("expected ALB OIDC auth to pass, got findings=%+v state=%+v", resALB.ActiveFindings, fpALB.Hardening)
+		}
+
+		// Traefik forwardAuth Middleware CRD resolved in same manifest passes.
+		traefikAuth := `
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: admin-auth
+  namespace: default
+spec:
+  forwardAuth:
+    address: https://auth.internal/verify
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: api-rl
+  namespace: default
+spec:
+  rateLimit:
+    average: 50
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: traefik-admin
+  annotations:
+    traefik.ingress.kubernetes.io/router.middlewares: "default-api-rl@kubernetescrd,default-admin-auth@kubernetescrd"
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: corp.example.com
+      http:
+        paths:
+          - path: /admin
+            pathType: Prefix
+            backend:
+              service: { name: admin, port: { number: 8080 } }
+`
+		fpTr, resTr := scanHardeningSingle(t, "k8s/traefik-auth.yaml", traefikAuth)
+		if len(resTr.ActiveFindings) != 0 || !fpTr.Hardening.HasStrictAuthOrMTLS || !fpTr.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("expected resolved Traefik rateLimit + forwardAuth to pass, got findings=%+v state=%+v", resTr.ActiveFindings, fpTr.Hardening)
+		}
+	})
+
+	t.Run("k8s_ingress_traefik_redirect_unresolved_and_non_alb_internal_rejected", func(t *testing.T) {
+		bareTraefik := `
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: pub
+  annotations:
+    traefik.ingress.kubernetes.io/router.middlewares: "default-ratelimit@kubernetescrd"
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: api.example.com
+`
+		_, resBare := scanHardeningSingle(t, "k8s/bare-traefik.yaml", bareTraefik)
+		if countRule(resBare.ActiveFindings, policy.RuleHardeningWAF) != 1 {
+			t.Fatalf("expected unresolved Traefik middleware annotation to emit LATIS-HARD-001, got %+v", resBare.ActiveFindings)
+		}
+
+		redirectOnlyTraefik := `
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: https-redirect
+  namespace: default
+spec:
+  redirectScheme:
+    scheme: https
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: pub
+  annotations:
+    traefik.ingress.kubernetes.io/router.middlewares: "default-https-redirect@kubernetescrd"
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: api.example.com
+`
+		_, resRedir := scanHardeningSingle(t, "k8s/redir-traefik.yaml", redirectOnlyTraefik)
+		if countRule(resRedir.ActiveFindings, policy.RuleHardeningWAF) != 1 {
+			t.Fatalf("expected redirect-only Traefik middleware NOT to earn WAF credit, got %+v", resRedir.ActiveFindings)
+		}
+
+		// alb.ingress.kubernetes.io/scheme: internal on nginx ingressClassName MUST NOT skip WAF check!
+		nginxSpoofInternal := `
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: pub
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internal
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: api.example.com
+`
+		_, resSpoof := scanHardeningSingle(t, "k8s/nginx-alb-spoof.yaml", nginxSpoofInternal)
+		if countRule(resSpoof.ActiveFindings, policy.RuleHardeningWAF) != 1 {
+			t.Fatalf("expected alb.ingress.kubernetes.io/scheme: internal on nginx Ingress NOT to skip LATIS-HARD-001, got %+v", resSpoof.ActiveFindings)
+		}
+
+		// Real ALB internal Ingress IS skipped.
+		realALBInternal := strings.Replace(nginxSpoofInternal, "ingressClassName: nginx", "ingressClassName: alb", 1)
+		_, resALBInt := scanHardeningSingle(t, "k8s/alb-internal.yaml", realALBInternal)
+		if len(resALBInt.ActiveFindings) != 0 {
+			t.Fatalf("expected genuine internal ALB Ingress to be skipped, got %+v", resALBInt.ActiveFindings)
+		}
+	})
+
+	t.Run("envoy_local_ratelimit_zero_enforcement_and_route_disabled", func(t *testing.T) {
+		cases := map[string]string{
+			"missing_token_bucket": `
+static_resources:
+  listeners:
+    - name: pub
+      address: { socket_address: { address: 0.0.0.0, port_value: 8080 } }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                http_filters:
+                  - name: envoy.filters.http.local_ratelimit
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+                  - name: envoy.filters.http.router
+`,
+			"max_tokens_zero": `
+static_resources:
+  listeners:
+    - name: pub
+      address: { socket_address: { address: 0.0.0.0, port_value: 8080 } }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                http_filters:
+                  - name: envoy.filters.http.local_ratelimit
+                    typed_config:
+                      token_bucket:
+                        max_tokens: 0
+                  - name: envoy.filters.http.router
+`,
+			"filter_enforced_numerator_zero": `
+static_resources:
+  listeners:
+    - name: pub
+      address: { socket_address: { address: 0.0.0.0, port_value: 8080 } }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                http_filters:
+                  - name: envoy.filters.http.local_ratelimit
+                    typed_config:
+                      token_bucket:
+                        max_tokens: 100
+                      filter_enabled:
+                        default_value: { numerator: 100, denominator: HUNDRED }
+                      filter_enforced:
+                        default_value: { numerator: 0, denominator: HUNDRED }
+                  - name: envoy.filters.http.router
+`,
+			"route_per_filter_disabled_true": `
+static_resources:
+  listeners:
+    - name: pub
+      address: { socket_address: { address: 0.0.0.0, port_value: 8080 } }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                route_config:
+                  virtual_hosts:
+                    - name: api
+                      routes:
+                        - match: { prefix: "/" }
+                          typed_per_filter_config:
+                            envoy.filters.http.local_ratelimit:
+                              "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+                              disabled: true
+                http_filters:
+                  - name: envoy.filters.http.local_ratelimit
+                    typed_config:
+                      token_bucket:
+                        max_tokens: 100
+                      filter_enabled:
+                        default_value: { numerator: 100, denominator: HUNDRED }
+                      filter_enforced:
+                        default_value: { numerator: 100, denominator: HUNDRED }
+                  - name: envoy.filters.http.router
+`,
+		}
+		for name, src := range cases {
+			fp, res := scanHardeningSingle(t, "envoy/"+name+".yaml", src)
+			if countRule(res.ActiveFindings, policy.RuleHardeningWAF) != 1 || fp.Hardening.HasWAFOrRateLimit {
+				t.Fatalf("Envoy case %s: expected LATIS-HARD-001 and HasWAFOrRateLimit=false, got findings=%+v state=%+v", name, res.ActiveFindings, fp.Hardening)
+			}
+		}
+	})
+}
+
+func TestHardeningIssue5_TerraformLocalsDynamicAndUnresolved(t *testing.T) {
+	t.Parallel()
+
+	t.Run("locals_dynamic_ingress_ipv6_and_all_ports", func(t *testing.T) {
+		tf := `
+locals {
+  public_cidrs = ["0.0.0.0/0"]
+  ipv6_any     = "::/0"
+  db_port      = 5432
+  all_proto    = "-1"
+  dyn_ports    = [22, 3389]
+}
+
+resource "aws_security_group" "dyn_sg" {
+  name = "dyn-sg"
+  dynamic "ingress" {
+    for_each = local.dyn_ports
+    content {
+      from_port   = ingress.value
+      to_port     = ingress.value
+      protocol    = "tcp"
+      cidr_blocks = local.public_cidrs
+    }
+  }
+}
+
+resource "aws_security_group_rule" "all_ports_v6" {
+  type             = "ingress"
+  from_port        = 0
+  to_port          = 65535
+  protocol         = "tcp"
+  ipv6_cidr_blocks = [local.ipv6_any]
+}
+
+resource "aws_vpc_security_group_ingress_rule" "vpc_all_v6" {
+  cidr_ipv6   = local.ipv6_any
+  ip_protocol = local.all_proto
+}
+
+resource "aws_vpc_security_group_ingress_rule" "vpc_db_local" {
+  cidr_ipv4   = "0.0.0.0/0"
+  from_port   = local.db_port
+  to_port     = local.db_port
+  ip_protocol = "tcp"
+}
+`
+		fp, res := scanHardeningSingle(t, "infra/sg_locals.tf", tf)
+		// Expect 5 findings: dyn_sg port 22, dyn_sg port 3389, all_ports_v6 0-65535, vpc_all_v6 -1, vpc_db_local 5432.
+		if countRule(res.ActiveFindings, policy.RuleHardeningAccess) != 5 {
+			t.Fatalf("expected 5 LATIS-HARD-002 findings across locals + dynamic ingress + IPv6/all-ports, got %d: %+v",
+				countRule(res.ActiveFindings, policy.RuleHardeningAccess), res.ActiveFindings)
+		}
+		if !fp.Hardening.HasPermissiveIngress || fp.Hardening.HasStrictAuthOrMTLS {
+			t.Fatalf("unexpected hardening state: %+v", fp.Hardening)
+		}
+	})
+
+	t.Run("unresolved_sg_and_iam_expressions_never_credit_strict_posture", func(t *testing.T) {
+		unresolvedSG := `
+resource "aws_security_group" "dyn" {
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = var.allowed_cidrs
+  }
+}
+`
+		fpSG, resSG := scanHardeningSingle(t, "infra/unresolved_sg.tf", unresolvedSG)
+		if len(resSG.ActiveFindings) != 0 || fpSG.Hardening.HasStrictAuthOrMTLS {
+			t.Fatalf("expected unresolved SG CIDR not to credit HasStrictAuthOrMTLS, got findings=%+v state=%+v", resSG.ActiveFindings, fpSG.Hardening)
+		}
+
+		unresolvedIAM := `
+resource "aws_iam_policy" "var_pol" {
+  name   = "dyn"
+  policy = var.policy_json
+}
+resource "aws_iam_policy" "var_jsonencode" {
+  name = "dyn2"
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = var.actions
+      Resource = var.resources
+    }]
+  })
+}
+data "aws_iam_policy_document" "var_doc" {
+  statement {
+    actions   = var.actions
+    resources = var.resources
+  }
+}
+`
+		fpIAM, resIAM := scanHardeningSingle(t, "infra/unresolved_iam.tf", unresolvedIAM)
+		if len(resIAM.ActiveFindings) != 0 || fpIAM.Hardening.HasStrictAuthOrMTLS {
+			t.Fatalf("expected unresolved IAM expressions not to credit HasStrictAuthOrMTLS, got findings=%+v state=%+v", resIAM.ActiveFindings, fpIAM.Hardening)
+		}
+	})
+}
+
+func TestHardeningIssue6_IAMNotActionNotResourceAndCallerCondition(t *testing.T) {
+	t.Parallel()
+
+	t.Run("terraform_data_doc_default_allow_not_action_not_resource_and_condition", func(t *testing.T) {
+		tfVuln := `
+data "aws_iam_policy_document" "not_action_default_allow" {
+  statement {
+    not_actions = ["iam:DeleteAccount"]
+    resources   = ["*"]
+  }
+}
+
+data "aws_iam_policy_document" "not_resource_broad" {
+  statement {
+    actions       = ["s3:*"]
+    not_resources = ["arn:aws:s3:::protected/*"]
+  }
+}
+
+data "aws_iam_policy_document" "weak_secure_transport_only" {
+  statement {
+    actions   = ["s3:GetObject"]
+    resources = ["arn:aws:s3:::corp/*"]
+    principals {
+      type        = "AWS"
+      identifiers = ["*"]
+    }
+    condition {
+      test     = "Bool"
+      variable = "aws:SecureTransport"
+      values   = ["true"]
+    }
+  }
+}
+
+data "aws_iam_policy_document" "wildcard_condition_value" {
+  statement {
+    actions   = ["s3:GetObject"]
+    resources = ["arn:aws:s3:::corp/*"]
+    principals {
+      type        = "AWS"
+      identifiers = ["*"]
+    }
+    condition {
+      test     = "StringLike"
+      variable = "aws:PrincipalArn"
+      values   = ["*"]
+    }
+  }
+}
+`
+		fp, res := scanHardeningSingle(t, "infra/iam_bypass.tf", tfVuln)
+		if countRule(res.ActiveFindings, policy.RuleHardeningAccess) != 4 || fp.Hardening.HasStrictAuthOrMTLS {
+			t.Fatalf("expected 4 LATIS-HARD-002 findings (not_actions, not_resources, SecureTransport-only, wildcard PrincipalArn) and HasStrictAuthOrMTLS=false, got findings=%+v state=%+v",
+				res.ActiveFindings, fp.Hardening)
+		}
+
+		tfGood := `
+data "aws_iam_policy_document" "caller_scoped" {
+  statement {
+    actions   = ["s3:GetObject"]
+    resources = ["arn:aws:s3:::corp/*"]
+    principals {
+      type        = "AWS"
+      identifiers = ["*"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:PrincipalTag/team"
+      values   = ["platform"]
+    }
+  }
+}
+`
+		fpOK, resOK := scanHardeningSingle(t, "infra/iam_good_cond.tf", tfGood)
+		if len(resOK.ActiveFindings) != 0 || !fpOK.Hardening.HasStrictAuthOrMTLS {
+			t.Fatalf("expected caller-constraining aws:PrincipalTag/team to pass, got findings=%+v state=%+v", resOK.ActiveFindings, fpOK.Hardening)
+		}
+	})
+
+	t.Run("json_and_cfn_not_action_not_resource_and_weak_conditions", func(t *testing.T) {
+		cfnVuln := `
+AWSTemplateFormatVersion: "2010-09-09"
+Resources:
+  NotActionPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: not-action
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            NotAction: "iam:*"
+            Resource: "*"
+  NotResourcePolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: not-resource
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: "s3:*"
+            NotResource: "arn:aws:s3:::audit-logs/*"
+  SecureTransportOnlyBucket:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: ["*"]
+            Action: "s3:GetObject"
+            Resource: "arn:aws:s3:::corp/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "true"
+  IfExistsBypassBucket:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: "*"
+            Action: "s3:GetObject"
+            Resource: "arn:aws:s3:::corp/*"
+            Condition:
+              StringEqualsIfExists:
+                aws:PrincipalOrgID: "o-123456"
+`
+		fp, res := scanHardeningSingle(t, "cfn/iam_bypass.yaml", cfnVuln)
+		if countRule(res.ActiveFindings, policy.RuleHardeningAccess) != 4 || fp.Hardening.HasStrictAuthOrMTLS {
+			t.Fatalf("expected 4 CFN IAM LATIS-HARD-002 findings and HasStrictAuthOrMTLS=false, got findings=%+v state=%+v",
+				res.ActiveFindings, fp.Hardening)
+		}
+
+		cfnGood := `
+AWSTemplateFormatVersion: "2010-09-09"
+Resources:
+  GoodBucket:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: "*"
+            Action: "s3:GetObject"
+            Resource: "arn:aws:s3:::corp/*"
+            Condition:
+              IpAddress:
+                aws:SourceIp: "203.0.113.0/24"
+`
+		fpOK, resOK := scanHardeningSingle(t, "cfn/iam_good.yaml", cfnGood)
+		if len(resOK.ActiveFindings) != 0 || !fpOK.Hardening.HasStrictAuthOrMTLS {
+			t.Fatalf("expected aws:SourceIp private/corporate CIDR condition to pass, got findings=%+v state=%+v", resOK.ActiveFindings, fpOK.Hardening)
+		}
+	})
+}
+
+func TestHardeningIssue7_OpenAPIPathItemRefTransportUnresolvedAndAllOf(t *testing.T) {
+	t.Parallel()
+
+	t.Run("path_item_ref_and_path_operation_transport_overrides", func(t *testing.T) {
+		oa3 := `
+openapi: 3.1.0
+servers:
+  - url: https://api.example.com
+security:
+  - bearerAuth: []
+paths:
+  /items:
+    $ref: "#/components/pathItems/Items"
+components:
+  pathItems:
+    Items:
+      servers:
+        - url: http://insecure-path.example.com
+      get:
+        servers:
+          - url: http://insecure-op.example.com
+        responses:
+          "200": { description: ok }
+      post:
+        security: []
+        requestBody:
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: string }
+`
+		fp, res := scanHardeningSingle(t, "api/pathitem-ref.yaml", oa3)
+		// Expect 4 findings: path-level http server, GET op-level http server, POST missing auth, POST weak schema.
+		if countRule(res.ActiveFindings, policy.RuleHardeningAPISchema) != 4 || fp.Hardening.HasStrictAPISchema {
+			t.Fatalf("expected 4 LATIS-HARD-003 findings through Path Item $ref + server overrides, got %d: %+v",
+				countRule(res.ActiveFindings, policy.RuleHardeningAPISchema), res.ActiveFindings)
+		}
+
+		swag2OpScheme := `
+swagger: "2.0"
+host: api.example.com
+schemes:
+  - https
+security:
+  - apiKey: []
+paths:
+  /items:
+    get:
+      schemes:
+        - http
+      responses:
+        "200": { description: ok }
+`
+		fpSw, resSw := scanHardeningSingle(t, "api/swagger-op-http.yaml", swag2OpScheme)
+		if countRule(resSw.ActiveFindings, policy.RuleHardeningAPISchema) != 1 || fpSw.Hardening.HasStrictAPISchema {
+			t.Fatalf("expected Swagger 2.0 operation-level http scheme to emit LATIS-HARD-003, got findings=%+v state=%+v", resSw.ActiveFindings, fpSw.Hardening)
+		}
+	})
+
+	t.Run("external_and_broken_refs_emit_findings_and_withhold_strict", func(t *testing.T) {
+		cases := map[string]string{
+			"external_requestBody_ref": `
+openapi: 3.0.3
+servers: [{ url: https://api.example.com }]
+security: [{ bearerAuth: [] }]
+paths:
+  /orders:
+    post:
+      requestBody:
+        $ref: "common.yaml#/components/requestBodies/Order"
+`,
+			"broken_local_schema_ref": `
+openapi: 3.0.3
+servers: [{ url: https://api.example.com }]
+security: [{ bearerAuth: [] }]
+paths:
+  /orders:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DoesNotExist"
+`,
+			"external_oa3_parameter_ref": `
+openapi: 3.0.3
+servers: [{ url: https://api.example.com }]
+security: [{ bearerAuth: [] }]
+paths:
+  /orders:
+    post:
+      parameters:
+        - $ref: "external.yaml#/components/parameters/OrderId"
+      responses:
+        "200": { description: ok }
+`,
+			"external_swagger2_parameter_ref": `
+swagger: "2.0"
+host: api.example.com
+schemes: [https]
+security: [{ apiKey: [] }]
+paths:
+  /orders:
+    post:
+      parameters:
+        - $ref: "external.yaml#/parameters/OrderBody"
+`,
+			"external_pathitem_ref": `
+openapi: 3.1.0
+servers: [{ url: https://api.example.com }]
+security: [{ bearerAuth: [] }]
+paths:
+  /orders:
+    $ref: "paths/orders.yaml"
+`,
+		}
+		for name, spec := range cases {
+			fp, res := scanHardeningSingle(t, "api/"+name+".yaml", spec)
+			if countRule(res.ActiveFindings, policy.RuleHardeningAPISchema) == 0 || fp.Hardening.HasStrictAPISchema {
+				t.Fatalf("case %s: expected LATIS-HARD-003 and HasStrictAPISchema=false, got findings=%+v state=%+v", name, res.ActiveFindings, fp.Hardening)
+			}
+		}
+	})
+
+	t.Run("allOf_merged_composition_semantics", func(t *testing.T) {
+		// Parent sets unevaluatedProperties: false while base fragment omits additionalProperties: false -> STRICT!
+		validParentUneval := `
+openapi: 3.1.0
+servers: [{ url: https://api.example.com }]
+security: [{ bearerAuth: [] }]
+paths:
+  /orders:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/BaseEntity"
+                - type: object
+                  properties:
+                    amount: { type: integer }
+              unevaluatedProperties: false
+components:
+  schemas:
+    BaseEntity:
+      type: object
+      properties:
+        id: { type: string }
+`
+		fp1, res1 := scanHardeningSingle(t, "api/allof-uneval.yaml", validParentUneval)
+		if len(res1.ActiveFindings) != 0 || !fp1.Hardening.HasStrictAPISchema {
+			t.Fatalf("expected allOf with parent unevaluatedProperties: false to pass, got findings=%+v state=%+v", res1.ActiveFindings, fp1.Hardening)
+		}
+
+		// Branch sets additionalProperties: false while base fragment omits it -> STRICT!
+		validBranchClosed := strings.Replace(validParentUneval, "              unevaluatedProperties: false", "", 1)
+		validBranchClosed = strings.Replace(validBranchClosed, "                    amount: { type: integer }",
+			"                    amount: { type: integer }\n                  additionalProperties: false", 1)
+		fp2, res2 := scanHardeningSingle(t, "api/allof-branch-closed.yaml", validBranchClosed)
+		if len(res2.ActiveFindings) != 0 || !fp2.Hardening.HasStrictAPISchema {
+			t.Fatalf("expected allOf with branch additionalProperties: false to pass, got findings=%+v state=%+v", res2.ActiveFindings, fp2.Hardening)
+		}
+
+		// Neither parent nor any branch closes additionalProperties/unevaluatedProperties -> WEAK!
+		weakUnclosed := strings.Replace(validParentUneval, "              unevaluatedProperties: false", "", 1)
+		fp3, res3 := scanHardeningSingle(t, "api/allof-unclosed.yaml", weakUnclosed)
+		if countRule(res3.ActiveFindings, policy.RuleHardeningAPISchema) != 1 || fp3.Hardening.HasStrictAPISchema {
+			t.Fatalf("expected unclosed allOf object schema to emit LATIS-HARD-003, got findings=%+v state=%+v", res3.ActiveFindings, fp3.Hardening)
+		}
+
+		// One branch explicitly sets additionalProperties: true -> WEAK even if parent sets unevaluatedProperties: false!
+		weakBranchTrue := strings.Replace(validParentUneval, "        id: { type: string }", "        id: { type: string }\n      additionalProperties: true", 1)
+		fp4, res4 := scanHardeningSingle(t, "api/allof-branch-true.yaml", weakBranchTrue)
+		if countRule(res4.ActiveFindings, policy.RuleHardeningAPISchema) != 1 || fp4.Hardening.HasStrictAPISchema {
+			t.Fatalf("expected allOf with additionalProperties: true branch to emit LATIS-HARD-003, got findings=%+v state=%+v", res4.ActiveFindings, fp4.Hardening)
+		}
+	})
 }

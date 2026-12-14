@@ -1,6 +1,7 @@
 package verify_test
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -8,8 +9,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
+	"io"
 	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -338,4 +343,202 @@ func TestProbeTLSLargeFlightMTURisk(t *testing.T) {
 	if res.ServerFlightSegmentsEst < 3 {
 		t.Fatalf("expected >= 3 TCP MSS segments, got %d", res.ServerFlightSegmentsEst)
 	}
+}
+
+func TestProbeTLSCleartextDetection(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("plain_http_server_sets_cleartext_observed", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		res := verify.ProbeTLS(ctx, srv.Listener.Addr().String(), false, 2*time.Second)
+		if res.Error == "" {
+			t.Fatalf("expected TLS handshake error against plain HTTP server, got %+v", res)
+		}
+		if !res.TCPConnected {
+			t.Fatalf("expected TCPConnected=true for plain HTTP server, got %+v", res)
+		}
+		if !res.CleartextObserved {
+			t.Fatalf("expected CleartextObserved=true for plain HTTP server, got %+v", res)
+		}
+	})
+
+	t.Run("non_http_record_header_verified_via_head_probe", func(t *testing.T) {
+		ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ln.Close() }()
+		go func() {
+			for {
+				c, acceptErr := ln.Accept()
+				if acceptErr != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer func() { _ = conn.Close() }()
+					var buf [64]byte
+					n, readErr := conn.Read(buf[:])
+					if readErr != nil || n == 0 {
+						return
+					}
+					if bytes.HasPrefix(buf[:n], []byte("HEAD / HTTP/1.0")) {
+						_, _ = io.WriteString(conn, "HTTP/1.0 200 OK\r\n\r\n")
+					} else {
+						// Non-TLS, non-"HTTP/" 5+ byte error banner triggers RecordHeaderError
+						// and exercises the fresh TCP HTTP HEAD verification path.
+						_, _ = io.WriteString(conn, "ERROR bad request\r\n")
+					}
+				}(c)
+			}
+		}()
+
+		res := verify.ProbeTLS(ctx, ln.Addr().String(), false, 2*time.Second)
+		if res.Error == "" || !res.TCPConnected || !res.CleartextObserved {
+			t.Fatalf("expected TCPConnected=true, CleartextObserved=true, Error!=empty, got %+v", res)
+		}
+	})
+
+	t.Run("untrusted_self_signed_tls_cert_is_not_cleartext", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		res := verify.ProbeTLS(ctx, srv.Listener.Addr().String(), false, 2*time.Second)
+		if res.Error == "" {
+			t.Fatalf("expected cert verification error when insecureSkipVerify=false, got %+v", res)
+		}
+		if !res.TCPConnected {
+			t.Fatalf("expected TCPConnected=true for TLS cert verification failure, got %+v", res)
+		}
+		if res.CleartextObserved {
+			t.Fatalf("expected CleartextObserved=false for TLS cert verification failure, got %+v", res)
+		}
+	})
+
+	t.Run("tls_alert_is_not_cleartext", func(t *testing.T) {
+		ln := startLoopbackTLSServer(t, &tls.Config{
+			MinVersion: tls.VersionTLS13,
+			GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+				return nil, errors.New("intentional handshake rejection")
+			},
+		})
+
+		res := verify.ProbeTLS(ctx, ln.Addr().String(), true, 2*time.Second)
+		if res.Error == "" {
+			t.Fatalf("expected TLS alert error, got %+v", res)
+		}
+		if !res.TCPConnected {
+			t.Fatalf("expected TCPConnected=true for TLS alert, got %+v", res)
+		}
+		if res.CleartextObserved {
+			t.Fatalf("expected CleartextObserved=false for TLS alert, got %+v", res)
+		}
+	})
+
+	t.Run("non_http_plaintext_banner_is_not_cleartext", func(t *testing.T) {
+		ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ln.Close() }()
+		go func() {
+			for {
+				c, acceptErr := ln.Accept()
+				if acceptErr != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer func() { _ = conn.Close() }()
+					_, _ = io.WriteString(conn, "SSH-2.0-OpenSSH_9.9\r\n")
+				}(c)
+			}
+		}()
+
+		res := verify.ProbeTLS(ctx, ln.Addr().String(), false, 2*time.Second)
+		if res.Error == "" || !res.TCPConnected || res.CleartextObserved {
+			t.Fatalf("expected TCPConnected=true, CleartextObserved=false for SSH banner, got %+v", res)
+		}
+	})
+
+	t.Run("immediate_eof_is_not_cleartext", func(t *testing.T) {
+		ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ln.Close() }()
+		go func() {
+			for {
+				c, acceptErr := ln.Accept()
+				if acceptErr != nil {
+					return
+				}
+				_ = c.Close()
+			}
+		}()
+
+		res := verify.ProbeTLS(ctx, ln.Addr().String(), false, 2*time.Second)
+		if res.Error == "" || !res.TCPConnected || res.CleartextObserved {
+			t.Fatalf("expected TCPConnected=true, CleartextObserved=false for EOF server, got %+v", res)
+		}
+	})
+
+	t.Run("handshake_timeout_is_not_cleartext", func(t *testing.T) {
+		ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		defer func() {
+			close(done)
+			_ = ln.Close()
+		}()
+		go func() {
+			for {
+				c, acceptErr := ln.Accept()
+				if acceptErr != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer func() { _ = conn.Close() }()
+					<-done
+				}(c)
+			}
+		}()
+
+		res := verify.ProbeTLS(ctx, ln.Addr().String(), false, 150*time.Millisecond)
+		if res.Error == "" || !res.TCPConnected || res.CleartextObserved {
+			t.Fatalf("expected TCPConnected=true, CleartextObserved=false for timeout server, got %+v", res)
+		}
+	})
+
+	t.Run("successful_tls_sets_tcp_connected", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		res := verify.ProbeTLS(ctx, srv.Listener.Addr().String(), true, 2*time.Second)
+		if res.Error != "" || !res.TCPConnected || res.CleartextObserved {
+			t.Fatalf("expected TCPConnected=true, CleartextObserved=false, Error==empty, got %+v", res)
+		}
+	})
+
+	t.Run("closed_port_sets_tcp_connected_false", func(t *testing.T) {
+		ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := ln.Addr().String()
+		_ = ln.Close()
+
+		res := verify.ProbeTLS(ctx, addr, false, 1*time.Second)
+		if res.Error == "" || res.TCPConnected || res.CleartextObserved {
+			t.Fatalf("expected TCPConnected=false, CleartextObserved=false for closed port, got %+v", res)
+		}
+	})
 }

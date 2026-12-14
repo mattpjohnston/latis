@@ -210,7 +210,7 @@ func runDiff(ctx context.Context, args []string) (int, error) {
 	if *sarifPath != "" {
 		combined := append([]model.Finding{}, res.Regressions...)
 		combined = append(combined, res.CompatIssues...)
-		if err := writeSARIFArtifact(combined, *sarifPath); err != nil {
+		if err := writeSARIFArtifact(combined, *sarifPath, res.Pack); err != nil {
 			return 1, err
 		}
 	}
@@ -302,6 +302,7 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 	estateName := fs.String("name", "live-estate", "estate label written to CBOM metadata")
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
 	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | all)")
+	vantageName := fs.String("vantage", string(probe.VantageExternal), "probe network vantage (external | internal)")
 	insecure := fs.Bool("insecure", false, "skip TLS certificate chain verification for internal/self-signed targets")
 	timeout := fs.Duration("timeout", 5*time.Second, "per-endpoint dial and handshake timeout")
 	concurrency := fs.Int("concurrency", 8, "maximum concurrent live probes")
@@ -340,6 +341,10 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 		return 2, err
 	}
 	pol.Pack = pack
+	vantage := probe.Vantage(strings.ToLower(strings.TrimSpace(*vantageName)))
+	if !vantage.IsValid() {
+		return 2, fmt.Errorf("invalid --vantage %q (valid: external, internal)", *vantageName)
+	}
 
 	var discovered []probe.DiscoveredTarget
 	discRoot := *discoverPath
@@ -348,7 +353,7 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 	}
 	if discRoot != "" {
 		var discErr error
-		discovered, discErr = probe.Discover(discRoot)
+		discovered, discErr = (probe.DiscoverOptions{Pack: pack}).Discover(discRoot)
 		if discErr != nil {
 			return 1, discErr
 		}
@@ -380,7 +385,10 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 	var targets []probe.Target
 	seenTarget := map[string]bool{}
 	appendTarget := func(t probe.Target) {
-		key := t.String()
+		key := t.CanonicalKey()
+		if key == "" {
+			key = t.String()
+		}
 		if seenTarget[key] {
 			return
 		}
@@ -446,6 +454,7 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 		Timeout:            *timeout,
 		Concurrency:        *concurrency,
 		Discovered:         discovered,
+		Vantage:            vantage,
 	}, pol)
 	if err != nil {
 		return 1, err
@@ -694,13 +703,18 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 func runInit(args []string) (int, error) {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	target := fs.String("target", "all", "adapter target ("+strings.Join(adapters.ValidTargets, " | ")+")")
+	packName := fs.String("pack", string(model.PackPQC), "rule pack for generated CI gates (pqc | hardening | all)")
 
 	repo, err := parseRepoFlags(fs, args)
 	if err != nil {
 		return 2, err
 	}
+	pack, err := policy.ParsePack(*packName)
+	if err != nil {
+		return 2, err
+	}
 
-	written, err := adapters.Init(repo, *target)
+	written, err := adapters.InitForPack(repo, *target, string(pack))
 	if err != nil {
 		return 1, err
 	}
@@ -942,6 +956,7 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		discoverEndpoints := fs.Bool("discover", true, "run zero-config endpoint discovery per repo")
 		probeLive := fs.Bool("probe-live", false, "dial discovered live TLS/SSH/JWKS endpoints per repo")
 		probeInsecure := fs.Bool("probe-insecure", false, "skip TLS cert verification when --probe-live is set")
+		probeVantageName := fs.String("probe-vantage", string(probe.VantageExternal), "live probe network vantage (external | internal)")
 		probeTimeout := fs.Duration("probe-timeout", 5*time.Second, "per-endpoint dial timeout when --probe-live is set")
 		probeConcurrency := fs.Int("probe-concurrency", 8, "concurrent live probes per repo when --probe-live is set")
 		doMigrate := fs.Bool("migrate", false, "execute wave-budgeted autonomous remediation across candidate repositories")
@@ -994,6 +1009,10 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		}
 		if *probeInsecure && !*probeLive {
 			return 2, fmt.Errorf("--probe-insecure requires --probe-live")
+		}
+		probeVantage := probe.Vantage(strings.ToLower(strings.TrimSpace(*probeVantageName)))
+		if !probeVantage.IsValid() {
+			return 2, fmt.Errorf("invalid --probe-vantage %q (valid: external, internal)", *probeVantageName)
 		}
 		if (*openPRs || *installGate) && !*doMigrate {
 			return 2, fmt.Errorf("--open-prs and --install-gate require --migrate")
@@ -1059,6 +1078,7 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 			DiscoverEndpoints: *discoverEndpoints,
 			ProbeLive:         *probeLive,
 			ProbeInsecure:     *probeInsecure,
+			ProbeVantage:      probeVantage,
 			ProbeTimeout:      *probeTimeout,
 			ProbeConcurrency:  *probeConcurrency,
 			Migrate:           *doMigrate,
@@ -1172,15 +1192,15 @@ func writeScanArtifacts(res *model.ScanResult, cbomPath, sarifPath string) error
 		}
 	}
 	if sarifPath != "" {
-		if err := writeSARIFArtifact(res.ActiveFindings, sarifPath); err != nil {
+		if err := writeSARIFArtifact(res.ActiveFindings, sarifPath, res.Pack); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func writeSARIFArtifact(findings []model.Finding, sarifPath string) error {
-	b, err := output.RenderSARIF(findings, version)
+func writeSARIFArtifact(findings []model.Finding, sarifPath string, pack model.PackID) error {
+	b, err := output.RenderSARIFForPack(findings, version, pack)
 	if err != nil {
 		return err
 	}

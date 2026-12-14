@@ -315,11 +315,13 @@ spec:
 	}
 
 	gotExp := make(map[string]model.ExposureClass, len(got))
+	gotLayer := make(map[string]string, len(got))
 	for _, dt := range got {
 		if !dt.DeclaredExposure.IsValid() {
 			t.Fatalf("discovered target %s has invalid DeclaredExposure %q", dt.Target.String(), dt.DeclaredExposure)
 		}
 		gotExp[dt.Target.String()] = dt.DeclaredExposure
+		gotLayer[dt.Target.String()] = dt.ExposureLayer
 	}
 
 	wantExp := map[string]model.ExposureClass{
@@ -383,6 +385,20 @@ spec:
 		}
 		if gotVal != want {
 			t.Errorf("target %s: DeclaredExposure = %q, want %q", target, gotVal, want)
+		}
+	}
+
+	wantLayer := map[string]string{
+		"tls://nginx-loopback.example.com:443":         probe.ExposureLayerTransport,
+		"tls://nginx-v6-loopback.example.com:8443":     probe.ExposureLayerTransport,
+		"tls://nginx-rfc1918.example.com:443":          probe.ExposureLayerTransport,
+		"tls://nginx-acl-private.example.com:443":      probe.ExposureLayerHTTPACL,
+		"tls://nginx-acl-public-allow.example.com:443": probe.ExposureLayerTransport,
+		"tls://nginx-public.example.com:443":           probe.ExposureLayerTransport,
+	}
+	for target, want := range wantLayer {
+		if gotLayer[target] != want {
+			t.Errorf("target %s: ExposureLayer = %q, want %q", target, gotLayer[target], want)
 		}
 	}
 }
@@ -773,4 +789,559 @@ func TestLiveLoopbackExposureDriftPacks(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestLiveLoopbackCleartextDetection(t *testing.T) {
+	ctx := t.Context()
+
+	hardPol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hardPol.Pack = model.PackHardening
+
+	t.Run("plain_http_server_emits_cleartext_LATIS_HARD_004", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		target := probe.Target{Kind: probe.TargetTLS, Addr: srv.Listener.Addr().String()}
+		rep, runErr := probe.Run(ctx, []probe.Target{target}, probe.Options{
+			Name:        "loopback-cleartext",
+			Timeout:     3 * time.Second,
+			Concurrency: 1,
+		}, hardPol)
+		if runErr != nil {
+			t.Fatalf("probe.Run: %v", runErr)
+		}
+		if invErr := rep.Scan.ValidateInvariants(); invErr != nil {
+			t.Fatalf("ScanResult violated invariants: %v", invErr)
+		}
+		if len(rep.TLSProbes) != 1 || !rep.TLSProbes[0].TCPConnected || !rep.TLSProbes[0].CleartextObserved {
+			t.Fatalf("expected TCPConnected=true and CleartextObserved=true on plain HTTP server, got %+v", rep.TLSProbes)
+		}
+		if len(rep.Scan.ActiveFindings) != 1 {
+			t.Fatalf("expected 1 cleartext LATIS-HARD-004 finding, got %d: %+v", len(rep.Scan.ActiveFindings), rep.Scan.ActiveFindings)
+		}
+		f := rep.Scan.ActiveFindings[0]
+		if f.RuleID != policy.RuleHardeningExposureDrift || f.Severity != model.SeverityError {
+			t.Fatalf("unexpected finding: %+v", f)
+		}
+		if f.AuditStatus != model.AuditConfirmed || f.EvidenceSource != model.EvidenceWire {
+			t.Fatalf("expected confirmed wire finding, got status=%q source=%q", f.AuditStatus, f.EvidenceSource)
+		}
+		wantFP := policy.Fingerprint(policy.RuleHardeningExposureDrift, target.CanonicalKey(), "cleartext-exposure")
+		if f.Fingerprint != wantFP {
+			t.Fatalf("Fingerprint = %s, want %s", f.Fingerprint, wantFP)
+		}
+	})
+
+	t.Run("plain_http_still_emits_cleartext_under_internal_vantage", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		target := probe.Target{Kind: probe.TargetTLS, Addr: srv.Listener.Addr().String()}
+		rep, runErr := probe.Run(ctx, []probe.Target{target}, probe.Options{
+			Name:        "loopback-cleartext-internal",
+			Timeout:     3 * time.Second,
+			Concurrency: 1,
+			Vantage:     probe.VantageInternal,
+		}, hardPol)
+		if runErr != nil {
+			t.Fatalf("probe.Run: %v", runErr)
+		}
+		if len(rep.Scan.ActiveFindings) != 1 {
+			t.Fatalf("expected cleartext finding even under internal vantage, got %+v", rep.Scan.ActiveFindings)
+		}
+		wantFP := policy.Fingerprint(policy.RuleHardeningExposureDrift, target.CanonicalKey(), "cleartext-exposure")
+		if rep.Scan.ActiveFindings[0].Fingerprint != wantFP {
+			t.Fatalf("expected cleartext-exposure fingerprint %s, got %+v", wantFP, rep.Scan.ActiveFindings[0])
+		}
+	})
+
+	t.Run("self_signed_tls_cert_verify_failure_does_not_emit_cleartext", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		target := probe.Target{Kind: probe.TargetTLS, Addr: srv.Listener.Addr().String()}
+		rep, runErr := probe.Run(ctx, []probe.Target{target}, probe.Options{
+			Name:               "loopback-self-signed",
+			InsecureSkipVerify: false,
+			Timeout:            3 * time.Second,
+			Concurrency:        1,
+		}, hardPol)
+		if runErr != nil {
+			t.Fatalf("probe.Run: %v", runErr)
+		}
+		if len(rep.TLSProbes) != 1 || !rep.TLSProbes[0].TCPConnected || rep.TLSProbes[0].CleartextObserved {
+			t.Fatalf("expected TCPConnected=true and CleartextObserved=false on cert verify failure, got %+v", rep.TLSProbes)
+		}
+		if len(rep.Scan.ActiveFindings) != 0 {
+			t.Fatalf("expected 0 cleartext findings for self-signed TLS cert error, got %+v", rep.Scan.ActiveFindings)
+		}
+	})
+}
+
+func TestVantageAndExposureLayerDrift(t *testing.T) {
+	ctx := t.Context()
+
+	hardPol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hardPol.Pack = model.PackHardening
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	target := probe.Target{Kind: probe.TargetTLS, Addr: srv.Listener.Addr().String()}
+
+	t.Run("internal_vantage_suppresses_shadow_public_exposure", func(t *testing.T) {
+		discovered := []probe.DiscoveredTarget{
+			{
+				Target:           target,
+				SourceFile:       "infra/alb.tf",
+				SourceKind:       "terraform",
+				Line:             12,
+				DeclaredExposure: model.ExposurePrivate,
+				ExposureLayer:    probe.ExposureLayerTransport,
+			},
+		}
+		rep, runErr := probe.Run(ctx, []probe.Target{target}, probe.Options{
+			Name:               "vantage-internal",
+			InsecureSkipVerify: true,
+			Timeout:            3 * time.Second,
+			Concurrency:        1,
+			Vantage:            probe.VantageInternal,
+			Discovered:         discovered,
+		}, hardPol)
+		if runErr != nil {
+			t.Fatalf("probe.Run: %v", runErr)
+		}
+		if len(rep.Scan.ActiveFindings) != 0 {
+			t.Fatalf("expected 0 shadow-public-exposure findings under internal vantage, got %+v", rep.Scan.ActiveFindings)
+		}
+	})
+
+	t.Run("external_vantage_emits_shadow_public_exposure_for_transport_private", func(t *testing.T) {
+		discovered := []probe.DiscoveredTarget{
+			{
+				Target:           target,
+				SourceFile:       "infra/alb.tf",
+				SourceKind:       "terraform",
+				Line:             12,
+				DeclaredExposure: model.ExposurePrivate,
+				ExposureLayer:    probe.ExposureLayerTransport,
+			},
+		}
+		rep, runErr := probe.Run(ctx, []probe.Target{target}, probe.Options{
+			Name:               "vantage-external",
+			InsecureSkipVerify: true,
+			Timeout:            3 * time.Second,
+			Concurrency:        1,
+			Vantage:            probe.VantageExternal,
+			Discovered:         discovered,
+		}, hardPol)
+		if runErr != nil {
+			t.Fatalf("probe.Run: %v", runErr)
+		}
+		if len(rep.Scan.ActiveFindings) != 1 || rep.Scan.ActiveFindings[0].RuleID != policy.RuleHardeningExposureDrift {
+			t.Fatalf("expected 1 shadow-public-exposure finding under external vantage, got %+v", rep.Scan.ActiveFindings)
+		}
+	})
+
+	t.Run("invalid_vantage_fails_closed", func(t *testing.T) {
+		if _, runErr := probe.Run(ctx, []probe.Target{target}, probe.Options{
+			Vantage: probe.Vantage("bogus"),
+		}, hardPol); runErr == nil {
+			t.Fatal("expected probe.Run to reject invalid vantage")
+		}
+		if probe.Vantage("bogus").IsValid() {
+			t.Fatal("expected invalid Vantage.IsValid() == false")
+		}
+		if !probe.VantageExternal.IsValid() || !probe.VantageInternal.IsValid() {
+			t.Fatal("expected external and internal vantages to be valid")
+		}
+		if probe.Vantage("").Effective() != probe.VantageExternal {
+			t.Fatalf("expected empty vantage to default to external, got %q", probe.Vantage("").Effective())
+		}
+	})
+
+	t.Run("http_acl_layer_does_not_emit_confirmed_shadow_public_from_tls_handshake", func(t *testing.T) {
+		discovered := []probe.DiscoveredTarget{
+			{
+				Target:           target,
+				SourceFile:       "nginx/admin.conf",
+				SourceKind:       "nginx",
+				Line:             5,
+				DeclaredExposure: model.ExposurePrivate,
+				ExposureLayer:    probe.ExposureLayerHTTPACL,
+			},
+		}
+		rep, runErr := probe.Run(ctx, []probe.Target{target}, probe.Options{
+			Name:               "http-acl-no-fp",
+			InsecureSkipVerify: true,
+			Timeout:            3 * time.Second,
+			Concurrency:        1,
+			Vantage:            probe.VantageExternal,
+			Discovered:         discovered,
+		}, hardPol)
+		if runErr != nil {
+			t.Fatalf("probe.Run: %v", runErr)
+		}
+		if len(rep.Scan.ActiveFindings) != 0 {
+			t.Fatalf("expected 0 confirmed shadow-public-exposure findings for HTTP-ACL-only Nginx socket, got %+v", rep.Scan.ActiveFindings)
+		}
+	})
+
+	t.Run("nginx_private_bind_with_acl_is_transport_layer_and_dedup_prefers_transport", func(t *testing.T) {
+		root := t.TempDir()
+		writeDiscoverFixture(t, root, "a-nginx.conf", `
+server {
+  listen 443 ssl;
+  server_name dual.example.com;
+  allow 10.0.0.0/8;
+  deny all;
+}
+server {
+  listen 127.0.0.1:443 ssl;
+  server_name priv-bind-acl.example.com;
+  allow 10.0.0.0/8;
+  deny all;
+}
+`)
+		writeDiscoverFixture(t, root, "z-ingress.yaml", `
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: dual-internal
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internal
+spec:
+  rules:
+    - host: dual.example.com
+`)
+		got, discErr := probe.Discover(root)
+		if discErr != nil {
+			t.Fatalf("Discover: %v", discErr)
+		}
+		byTarget := make(map[string]probe.DiscoveredTarget, len(got))
+		for _, dt := range got {
+			byTarget[dt.Target.String()] = dt
+		}
+		dual, ok := byTarget["tls://dual.example.com:443"]
+		if !ok {
+			t.Fatalf("missing dual.example.com in %+v", got)
+		}
+		if dual.DeclaredExposure != model.ExposurePrivate || dual.ExposureLayer != probe.ExposureLayerTransport || dual.SourceFile != "z-ingress.yaml" {
+			t.Fatalf("expected transport-layer private from z-ingress.yaml to win over http-acl, got %+v", dual)
+		}
+		privBind, ok := byTarget["tls://priv-bind-acl.example.com:443"]
+		if !ok {
+			t.Fatalf("missing priv-bind-acl.example.com in %+v", got)
+		}
+		if privBind.DeclaredExposure != model.ExposurePrivate || privBind.ExposureLayer != probe.ExposureLayerTransport {
+			t.Fatalf("expected private bind + ACL to have ExposureLayer=transport, got %+v", privBind)
+		}
+	})
+}
+
+func TestDiscoverNginxCleartextHTTPListeners(t *testing.T) {
+	root := t.TempDir()
+	writeDiscoverFixture(t, root, "nginx/http.conf", `
+http {
+  server {
+    listen 80;
+    server_name plain80.example.com;
+  }
+  server {
+    listen 8080;
+    server_name plain8080.example.com;
+    location / {
+      proxy_pass http://app:3000;
+    }
+  }
+  server {
+    listen 10.0.0.5:8080;
+    server_name priv-http.example.com;
+  }
+  server {
+    listen 80;
+    server_name redir301.example.com;
+    return 301 https://$host$request_uri;
+  }
+  server {
+    listen 80;
+    server_name redir308.example.com;
+    return 308 https://redir308.example.com$request_uri;
+  }
+  server {
+    listen 80;
+    server_name acme-redir.example.com;
+    location /.well-known/acme-challenge/ {
+      root /var/www/certbot;
+    }
+    location / {
+      return 301 https://$host$request_uri;
+    }
+  }
+  server {
+    listen 80;
+    server_name partial-redir.example.com;
+    location / {
+      return 301 https://$host$request_uri;
+    }
+    location /api {
+      proxy_pass http://app:3000;
+    }
+  }
+  server {
+    listen 80;
+    listen 443 ssl;
+    server_name dual-plain.example.com;
+    location / {
+      proxy_pass http://app:3000;
+    }
+  }
+  server {
+    listen 80;
+    listen 443 ssl;
+    server_name dual-redir.example.com;
+    if ($scheme != "https") {
+      return 301 https://$host$request_uri;
+    }
+  }
+}
+`)
+
+	// Default Discover (PQC pack) keeps ignoring HTTP-only Nginx ports.
+	pqcTargets, err := probe.Discover(root)
+	if err != nil {
+		t.Fatalf("Discover (default): %v", err)
+	}
+	gotPQC := make(map[string]bool, len(pqcTargets))
+	for _, dt := range pqcTargets {
+		gotPQC[dt.Target.String()] = true
+	}
+	if len(gotPQC) != 2 || !gotPQC["tls://dual-plain.example.com:443"] || !gotPQC["tls://dual-redir.example.com:443"] {
+		t.Fatalf("default Discover should only include SSL ports, got %v", gotPQC)
+	}
+
+	// Hardening Discover includes explicit non-redirecting cleartext HTTP listeners.
+	hardTargets, err := (probe.DiscoverOptions{Pack: model.PackHardening}).Discover(root)
+	if err != nil {
+		t.Fatalf("DiscoverOptions(hardening).Discover: %v", err)
+	}
+	gotHard := make(map[string]probe.DiscoveredTarget, len(hardTargets))
+	for _, dt := range hardTargets {
+		gotHard[dt.Target.String()] = dt
+	}
+
+	wantPresent := map[string]model.ExposureClass{
+		"tls://plain80.example.com:80":       model.ExposurePublic,
+		"tls://plain8080.example.com:8080":   model.ExposurePublic,
+		"tls://priv-http.example.com:8080":   model.ExposurePrivate,
+		"tls://partial-redir.example.com:80": model.ExposurePublic,
+		"tls://dual-plain.example.com:443":   model.ExposurePublic,
+		"tls://dual-plain.example.com:80":    model.ExposurePublic,
+		"tls://dual-redir.example.com:443":   model.ExposurePublic,
+	}
+	if len(gotHard) != len(wantPresent) {
+		t.Fatalf("hardening discovery target count = %d, want %d; got=%v", len(gotHard), len(wantPresent), gotHard)
+	}
+	for target, wantExp := range wantPresent {
+		dt, ok := gotHard[target]
+		if !ok {
+			t.Errorf("expected hardening discovery to include %s", target)
+			continue
+		}
+		if dt.DeclaredExposure != wantExp {
+			t.Errorf("target %s: DeclaredExposure = %q, want %q", target, dt.DeclaredExposure, wantExp)
+		}
+	}
+	for _, mustExclude := range []string{
+		"tls://redir301.example.com:80",
+		"tls://redir308.example.com:80",
+		"tls://acme-redir.example.com:80",
+		"tls://dual-redir.example.com:80",
+	} {
+		if _, exists := gotHard[mustExclude]; exists {
+			t.Errorf("redirecting HTTP listener %s should not be discovered as cleartext", mustExclude)
+		}
+	}
+
+	if _, badErr := (probe.DiscoverOptions{Pack: model.PackID("invalid")}).Discover(root); badErr == nil {
+		t.Fatal("expected DiscoverOptions.Discover to reject invalid pack")
+	}
+}
+
+func TestDiscoverK8sIngressAnnotationPrecedence(t *testing.T) {
+	root := t.TempDir()
+	writeDiscoverFixture(t, root, "k8s/precedence.yaml", `
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: alb-public-wins-over-class
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+spec:
+  ingressClassName: alb-internal
+  rules:
+    - host: alb-pub-override.example.com
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: alb-public-wins-over-legacy-class-annotation
+  annotations:
+    kubernetes.io/ingress.class: alb-internal
+    alb.ingress.kubernetes.io/scheme: internet-facing
+spec:
+  rules:
+    - host: alb-legacy-override.example.com
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: aws-lb-false-wins-over-class
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-internal: "false"
+spec:
+  ingressClassName: internal-nginx
+  rules:
+    - host: aws-false-override.example.com
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: gke-external-wins-over-class
+  annotations:
+    networking.gke.io/load-balancer-type: External
+spec:
+  ingressClassName: gke-internal
+  rules:
+    - host: gke-ext-override.example.com
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: alb-internal-wins-over-public-class
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internal
+spec:
+  ingressClassName: alb-public
+  rules:
+    - host: alb-priv-override.example.com
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: class-fallback-still-private
+spec:
+  ingressClassName: nginx-internal
+  rules:
+    - host: class-fallback.example.com
+`)
+
+	got, err := probe.Discover(root)
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	gotExp := make(map[string]model.ExposureClass, len(got))
+	for _, dt := range got {
+		gotExp[dt.Target.String()] = dt.DeclaredExposure
+	}
+
+	want := map[string]model.ExposureClass{
+		"tls://alb-pub-override.example.com:443":    model.ExposurePublic,
+		"tls://alb-legacy-override.example.com:443": model.ExposurePublic,
+		"tls://aws-false-override.example.com:443":  model.ExposurePublic,
+		"tls://gke-ext-override.example.com:443":    model.ExposurePublic,
+		"tls://alb-priv-override.example.com:443":   model.ExposurePrivate,
+		"tls://class-fallback.example.com:443":      model.ExposurePrivate,
+	}
+	for target, wantExp := range want {
+		if gotExp[target] != wantExp {
+			t.Errorf("target %s: DeclaredExposure = %q, want %q", target, gotExp[target], wantExp)
+		}
+	}
+}
+
+func TestTargetCanonicalKeyAndNoJWKSCollision(t *testing.T) {
+	httpJWKS := probe.Target{Kind: probe.TargetJWKS, Addr: "http://auth.example.com:8443/.well-known/jwks.json"}
+	httpsJWKS := probe.Target{Kind: probe.TargetJWKS, Addr: "https://auth.example.com:8443/.well-known/jwks.json"}
+	bareJWKS := probe.Target{Kind: probe.TargetJWKS, Addr: "AUTH.Example.COM.:8443/.well-known/jwks.json"}
+
+	if httpJWKS.CanonicalKey() == httpsJWKS.CanonicalKey() {
+		t.Fatalf("HTTP and HTTPS JWKS targets on port 8443 collided: both produced %q", httpJWKS.CanonicalKey())
+	}
+	if httpJWKS.CanonicalKey() != "jwks://http/auth.example.com:8443/.well-known/jwks.json" {
+		t.Fatalf("unexpected HTTP JWKS canonical key: %q", httpJWKS.CanonicalKey())
+	}
+	if httpsJWKS.CanonicalKey() != "jwks://https/auth.example.com:8443/.well-known/jwks.json" {
+		t.Fatalf("unexpected HTTPS JWKS canonical key: %q", httpsJWKS.CanonicalKey())
+	}
+	if bareJWKS.CanonicalKey() != httpsJWKS.CanonicalKey() {
+		t.Fatalf("bare JWKS key %q should equal explicit HTTPS key %q", bareJWKS.CanonicalKey(), httpsJWKS.CanonicalKey())
+	}
+
+	httpOIDC := probe.Target{Kind: probe.TargetOIDC, Addr: "http://auth.example.com:8443/.well-known/openid-configuration"}
+	httpsOIDC := probe.Target{Kind: probe.TargetOIDC, Addr: "https://auth.example.com:8443/.well-known/openid-configuration"}
+	if httpOIDC.CanonicalKey() == httpsOIDC.CanonicalKey() {
+		t.Fatalf("HTTP and HTTPS OIDC targets on port 8443 collided: %q", httpOIDC.CanonicalKey())
+	}
+
+	tlsA := probe.Target{Kind: probe.TargetTLS, Addr: "API.Example.COM.:0443/ignored"}
+	tlsB := probe.Target{Kind: probe.TargetTLS, Addr: "api.example.com"}
+	if tlsA.CanonicalKey() != "tls://api.example.com:443" || tlsA.CanonicalKey() != tlsB.CanonicalKey() {
+		t.Fatalf("TLS canonical keys mismatch: %q vs %q", tlsA.CanonicalKey(), tlsB.CanonicalKey())
+	}
+
+	v6A := probe.Target{Kind: probe.TargetTLS, Addr: "[2001:0db8::1]:443"}
+	v6B := probe.Target{Kind: probe.TargetTLS, Addr: "2001:db8::1"}
+	if v6A.CanonicalKey() != "tls://[2001:db8::1]:443" || v6A.CanonicalKey() != v6B.CanonicalKey() {
+		t.Fatalf("IPv6 TLS canonical keys mismatch: %q vs %q", v6A.CanonicalKey(), v6B.CanonicalKey())
+	}
+
+	// Ensure DiffExposure does not collide private HTTPS JWKS with reachable HTTP JWKS on port 8443.
+	hardPol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hardPol.Pack = model.PackHardening
+
+	discovered := []probe.DiscoveredTarget{
+		{
+			Target:           httpsJWKS,
+			SourceFile:       "mesh/https-jwks.yaml",
+			SourceKind:       "jwks",
+			Line:             10,
+			DeclaredExposure: model.ExposurePrivate,
+		},
+	}
+	results := []probe.Result{
+		{
+			Target:    httpJWKS,
+			Reachable: true,
+			JWKS: &probe.JWKSProbeResult{
+				Target: httpJWKS.String(),
+				URL:    "http://auth.example.com:8443/.well-known/jwks.json",
+			},
+		},
+	}
+	findings := probe.DiffExposure(discovered, results, hardPol)
+	if len(findings) != 1 {
+		t.Fatalf("expected exactly 1 cleartext-jwks-exposure finding (no false shadow-public collision with HTTPS target), got %+v", findings)
+	}
+	wantFP := policy.Fingerprint(policy.RuleHardeningExposureDrift, httpJWKS.CanonicalKey(), "cleartext-jwks-exposure")
+	if findings[0].Fingerprint != wantFP {
+		t.Fatalf("Fingerprint = %s, want %s (finding=%+v)", findings[0].Fingerprint, wantFP, findings[0])
+	}
 }

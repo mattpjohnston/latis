@@ -45,6 +45,7 @@ type Options struct {
 	InsecureSkipVerify bool
 	Timeout            time.Duration
 	Concurrency        int
+	Vantage            Vantage
 	Discovered         []DiscoveredTarget
 }
 
@@ -151,6 +152,10 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 	if len(targets) == 0 {
 		return nil, errors.New("at least one probe target is required")
 	}
+	if opts.Vantage != "" && !opts.Vantage.IsValid() {
+		return nil, fmt.Errorf("invalid probe vantage %q (valid: external, internal)", opts.Vantage)
+	}
+	vantage := opts.Vantage.Effective()
 	if opts.Name == "" {
 		opts.Name = "live-estate"
 	}
@@ -236,9 +241,12 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 				rep.Unreachable++
 			}
 			results = append(results, Result{
-				Target:    o.target,
-				Reachable: reachable,
-				TLS:       o.tlsRes,
+				Target:            o.target,
+				Reachable:         reachable,
+				TCPConnected:      o.tlsRes.TCPConnected,
+				CleartextObserved: o.tlsRes.CleartextObserved,
+				Vantage:           vantage,
+				TLS:               o.tlsRes,
 			})
 			if runPQC {
 				evaluateTLSProbe(*o.tlsRes, pol, scan)
@@ -255,6 +263,7 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 			results = append(results, Result{
 				Target:    o.target,
 				Reachable: reachable,
+				Vantage:   vantage,
 				SSH:       o.sshRes,
 			})
 			if runPQC {
@@ -272,6 +281,7 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 			results = append(results, Result{
 				Target:    o.target,
 				Reachable: reachable,
+				Vantage:   vantage,
 				JWKS:      o.jwksRes,
 			})
 			if runPQC {
