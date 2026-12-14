@@ -50,14 +50,23 @@ func VerifyFileRemediationWithTree(
 		return fmt.Sprintf("%s was blanked or emptied", rel)
 	}
 
+	scanPol := pol
+	if hasHardeningTargetRule(targetRules) && !scanPol.EffectivePack().Includes(model.PackHardening) {
+		if scanPol.EffectivePack().Includes(model.PackPQC) {
+			scanPol.Pack = model.PackAll
+		} else {
+			scanPol.Pack = model.PackHardening
+		}
+	}
+
 	var baseAssets []model.Asset
 	var basePosture model.FilePosture
 	if len(baseBytes) > 0 {
-		basePosture, _ = ScanFileBytes(rel, baseBytes, pol, &baseAssets)
+		basePosture, _ = ScanFileBytes(rel, baseBytes, scanPol, &baseAssets)
 	}
 
 	var headAssets []model.Asset
-	headPosture, headCerts := ScanFileBytes(rel, headBytes, pol, &headAssets)
+	headPosture, headCerts := ScanFileBytes(rel, headBytes, scanPol, &headAssets)
 
 	if isSSHConfigPath(rel) && headPosture.SSH.HasInclude && sshTree != nil {
 		resolved, resErr := ResolveSSHConfig(rel, headBytes, sshTree)
@@ -96,7 +105,7 @@ func VerifyFileRemediationWithTree(
 			return fmt.Sprintf("%s failed PEP 263 Python decoding and cannot be positively verified: %v", rel, decErr)
 		}
 	}
-	if !isValidStructuredIaC(rel, headBytes) || !isValidProxyConfig(rel, headBytes) || !isValidAppAST(ext, headBytes) {
+	if !isValidStructuredIaC(rel, headBytes) || !isValidProxyConfig(rel, headBytes) || !isValidHardeningConfig(rel, headBytes) || !isValidAppAST(ext, headBytes) {
 		return fmt.Sprintf("%s has syntax errors and cannot be positively verified", rel)
 	}
 
@@ -168,6 +177,10 @@ func VerifyFileRemediationWithTree(
 		if msg := verifyManifestStructure(rel, headBytes); msg != "" {
 			return msg
 		}
+	}
+
+	if msg := verifyHardeningRemediation(rel, headBytes, basePosture, headPosture, ruleSet, scanPol); msg != "" {
+		return msg
 	}
 
 	if len(ruleSet) == 0 && len(baseAssets) > 0 && len(headAssets) == 0 {
