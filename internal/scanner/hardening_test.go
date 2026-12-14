@@ -337,7 +337,7 @@ spec:
 			{"nginx", "nginx.ingress.kubernetes.io/limit-rps: \"20\""},
 			{"nginx", "nginx.ingress.kubernetes.io/limit-rpm: \"600\""},
 			{"nginx", "nginx.ingress.kubernetes.io/limit-connections: \"10\""},
-			{"alb", "alb.ingress.kubernetes.io/wafv2-acl-arn: \"arn:aws:wafv2:us-east-1:123:regional/webacl/prod/id\""},
+			{"alb", "alb.ingress.kubernetes.io/wafv2-acl-arn: \"arn:aws:wafv2:us-east-1:123456789012:regional/webacl/prod/a1b2c3d4\""},
 			{"haproxy", "haproxy.org/rate-limit-requests: \"100\""},
 		}
 		for _, tc := range cases {
@@ -2309,7 +2309,7 @@ kind: Ingress
 metadata:
   name: alb-admin
   annotations:
-    alb.ingress.kubernetes.io/wafv2-acl-arn: "arn:aws:wafv2:us-east-1:123:regional/webacl/prod/id"
+    alb.ingress.kubernetes.io/wafv2-acl-arn: "arn:aws:wafv2:us-east-1:123456789012:regional/webacl/prod/a1b2c3d4"
     alb.ingress.kubernetes.io/auth-type: "oidc"
 spec:
   ingressClassName: alb
@@ -3825,6 +3825,604 @@ spec:
 			if msg := scanner.VerifyFileRemediation("traefik/ingressroute.yaml", baseIR, []byte(bad), rulesWAF, pol); msg == "" {
 				t.Fatalf("traefik IngressRoute case %s: expected VerifyFileRemediation to fail closed", name)
 			}
+		}
+	})
+}
+
+func TestHardeningFixRound3_LunaBlockingIssues(t *testing.T) {
+	t.Parallel()
+	pol := hardeningPolicy(t, model.PackHardening)
+
+	t.Run("issue2_nullable_terraform_vars_and_unresolved_refs", func(t *testing.T) {
+		// Exact Luna repro: nullable variable with default = null MUST emit LATIS-HARD-001.
+		lunaRepro := `
+variable "optional_acl" {
+  type    = string
+  default = null
+}
+
+resource "aws_cloudfront_distribution" "cdn" {
+  enabled    = true
+  web_acl_id = var.optional_acl
+}
+`
+		fpRepro, resRepro := scanHardeningSingle(t, "infra/luna_var_null.tf", lunaRepro)
+		if countRule(resRepro.ActiveFindings, policy.RuleHardeningWAF) != 1 || fpRepro.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("expected nullable var.optional_acl to emit LATIS-HARD-001 and HasWAFOrRateLimit=false, got findings=%+v state=%+v",
+				resRepro.ActiveFindings, fpRepro.Hardening)
+		}
+
+		// All unproven/nullable variable forms, module outputs, bare identifiers, and local indirections MUST fail closed.
+		failClosedTF := `
+variable "optional_acl" {
+  type    = string
+  default = null
+}
+
+variable "empty_acl" {
+  type     = string
+  nullable = false
+  default  = ""
+}
+
+variable "nullable_by_default" {
+  type    = string
+  default = "arn:aws:wafv2:us-east-1:123456789012:global/webacl/edge/a1b2c3d4"
+}
+
+variable "no_default_acl" {
+  type     = string
+  nullable = false
+}
+
+locals {
+  via_optional = var.optional_acl
+  via_nullable = var.nullable_by_default
+}
+
+resource "aws_cloudfront_distribution" "cdn_empty_var" {
+  enabled    = true
+  web_acl_id = var.empty_acl
+}
+
+resource "aws_cloudfront_distribution" "cdn_nullable_default" {
+  enabled    = true
+  web_acl_id = var.nullable_by_default
+}
+
+resource "aws_cloudfront_distribution" "cdn_no_default" {
+  enabled    = true
+  web_acl_id = var.no_default_acl
+}
+
+resource "aws_cloudfront_distribution" "cdn_undeclared" {
+  enabled    = true
+  web_acl_id = var.undeclared_acl
+}
+
+resource "aws_cloudfront_distribution" "cdn_local_var" {
+  enabled    = true
+  web_acl_id = local.via_optional
+}
+
+resource "aws_cloudfront_distribution" "cdn_module" {
+  enabled    = true
+  web_acl_id = module.waf.acl_arn
+}
+
+resource "aws_cloudfront_distribution" "cdn_null_str" {
+  enabled    = true
+  web_acl_id = "null"
+}
+
+resource "aws_api_gateway_stage" "stage_var" {
+  stage_name  = "prod"
+  web_acl_arn = var.optional_acl
+}
+
+resource "aws_apigatewayv2_stage" "stage_v2_local" {
+  name        = "v2"
+  web_acl_arn = local.via_nullable
+}
+
+resource "azurerm_application_gateway" "gw_var" {
+  name               = "appgw"
+  firewall_policy_id = var.optional_acl
+}
+
+resource "google_compute_backend_service" "gcp_var" {
+  name            = "web"
+  security_policy = var.optional_acl
+}
+
+resource "aws_lb" "pub" {
+  load_balancer_type = "application"
+}
+
+resource "aws_wafv2_web_acl_association" "pub_assoc" {
+  resource_arn = aws_lb.pub.arn
+  web_acl_arn  = var.optional_acl
+}
+`
+		fpFail, resFail := scanHardeningSingle(t, "infra/nullable_vars_all.tf", failClosedTF)
+		// Expect 12 LATIS-HARD-001 findings: 7 CloudFront + 2 APIGW stages + 1 Azure AppGW + 1 GCP backend + 1 ALB (unprotected by nullable assoc).
+		if countRule(resFail.ActiveFindings, policy.RuleHardeningWAF) != 12 || fpFail.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("expected 12 LATIS-HARD-001 findings and HasWAFOrRateLimit=false, got %d findings=%+v state=%+v",
+				countRule(resFail.ActiveFindings, policy.RuleHardeningWAF), resFail.ActiveFindings, fpFail.Hardening)
+		}
+
+		// Remediation verification MUST fail closed if attempting to fix CloudFront with a nullable var.
+		baseCF := []byte("resource \"aws_cloudfront_distribution\" \"cdn\" {\n  enabled = true\n}\n")
+		rulesWAF := []model.RuleID{policy.RuleHardeningWAF}
+		if msg := scanner.VerifyFileRemediation("infra/cdn.tf", baseCF, []byte(lunaRepro), rulesWAF, pol); msg == "" {
+			t.Fatal("expected remediating CloudFront with nullable var.optional_acl to fail closed")
+		}
+
+		// Proven non-nullable variable with non-empty default + unconditional resource/data refs MUST pass.
+		provenTF := `
+variable "required_acl" {
+  type     = string
+  nullable = false
+  default  = "arn:aws:wafv2:us-east-1:123456789012:global/webacl/edge/a1b2c3d4"
+}
+
+variable "required_regional_acl" {
+  type     = string
+  nullable = false
+  default  = "arn:aws:wafv2:us-east-1:123456789012:regional/webacl/api/b2c3d4e5"
+}
+
+locals {
+  proven_acl = var.required_acl
+}
+
+resource "aws_cloudfront_distribution" "cdn_var" {
+  enabled    = true
+  web_acl_id = var.required_acl
+}
+
+resource "aws_cloudfront_distribution" "cdn_local" {
+  enabled    = true
+  web_acl_id = local.proven_acl
+}
+
+resource "aws_cloudfront_distribution" "cdn_data" {
+  enabled    = true
+  web_acl_id = data.aws_wafv2_web_acl.existing.arn
+}
+
+resource "aws_api_gateway_stage" "stage_var" {
+  stage_name  = "prod"
+  web_acl_arn = var.required_regional_acl
+}
+
+resource "aws_lb" "pub" {
+  load_balancer_type = "application"
+}
+
+resource "aws_wafv2_web_acl_association" "pub" {
+  resource_arn = aws_lb.pub.arn
+  web_acl_arn  = data.aws_wafv2_web_acl.regional.arn
+}
+`
+		fpOK, resOK := scanHardeningSingle(t, "infra/proven_vars_and_data.tf", provenTF)
+		if len(resOK.ActiveFindings) != 0 || !fpOK.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("expected proven nullable=false var + data source refs to pass, got findings=%+v state=%+v",
+				resOK.ActiveFindings, fpOK.Hardening)
+		}
+		goodVarFix := []byte(`
+variable "required_acl" {
+  type     = string
+  nullable = false
+  default  = "arn:aws:wafv2:us-east-1:123456789012:global/webacl/edge/a1b2c3d4"
+}
+
+resource "aws_cloudfront_distribution" "cdn" {
+  enabled    = true
+  web_acl_id = var.required_acl
+}
+`)
+		if msg := scanner.VerifyFileRemediation("infra/cdn.tf", baseCF, goodVarFix, rulesWAF, pol); msg != "" {
+			t.Fatalf("expected remediating CloudFront with nullable=false non-empty default var to pass, got %q", msg)
+		}
+	})
+
+	t.Run("issue3_traefik_namespace_and_provider_safe_resolution", func(t *testing.T) {
+		// 1. K8s Ingress: cross-namespace bare name collision MUST FAIL CLOSED (both WAF and Auth).
+		k8sCrossNS := `
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: api-rl
+  namespace: other-ns
+spec:
+  rateLimit:
+    average: 50
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: admin-auth
+  namespace: other-ns
+spec:
+  forwardAuth:
+    address: https://auth.internal/verify
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: app-ing
+  namespace: app-ns
+  annotations:
+    traefik.ingress.kubernetes.io/router.middlewares: "api-rl@kubernetescrd,admin-auth@kubernetescrd"
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: app.example.com
+      http:
+        paths:
+          - path: /admin
+            pathType: Prefix
+            backend:
+              service: { name: admin, port: { number: 8080 } }
+`
+		fpCross, resCross := scanHardeningSingle(t, "k8s/traefik-cross-ns.yaml", k8sCrossNS)
+		if countRule(resCross.ActiveFindings, policy.RuleHardeningWAF) != 1 ||
+			countRule(resCross.ActiveFindings, policy.RuleHardeningAccess) != 1 ||
+			fpCross.Hardening.HasWAFOrRateLimit || fpCross.Hardening.HasStrictAuthOrMTLS {
+			t.Fatalf("expected K8s Ingress cross-namespace bare Middleware refs to fail closed for BOTH WAF and Access, got findings=%+v state=%+v",
+				resCross.ActiveFindings, fpCross.Hardening)
+		}
+
+		// Middleware omitting metadata.namespace defaults to "default" and MUST NOT match bare name from "app-ns".
+		mwDefaultOmitted := strings.ReplaceAll(k8sCrossNS, "  namespace: other-ns\n", "")
+		fpDef, resDef := scanHardeningSingle(t, "k8s/traefik-default-mw-to-appns.yaml", mwDefaultOmitted)
+		if countRule(resDef.ActiveFindings, policy.RuleHardeningWAF) != 1 ||
+			countRule(resDef.ActiveFindings, policy.RuleHardeningAccess) != 1 ||
+			fpDef.Hardening.HasWAFOrRateLimit || fpDef.Hardening.HasStrictAuthOrMTLS {
+			t.Fatalf("expected Middleware in default ns NOT to match bare ref from app-ns Ingress, got findings=%+v state=%+v",
+				resDef.ActiveFindings, fpDef.Hardening)
+		}
+
+		// Explicit <ns>-<name>@kubernetescrd targeting other-ns DOES resolve cleanly.
+		explicitCrossNS := strings.Replace(k8sCrossNS,
+			`"api-rl@kubernetescrd,admin-auth@kubernetescrd"`,
+			`"other-ns-api-rl@kubernetescrd,other-ns-admin-auth@kubernetescrd"`, 1)
+		fpExp, resExp := scanHardeningSingle(t, "k8s/traefik-explicit-ns.yaml", explicitCrossNS)
+		if len(resExp.ActiveFindings) != 0 || !fpExp.Hardening.HasWAFOrRateLimit || !fpExp.Hardening.HasStrictAuthOrMTLS {
+			t.Fatalf("expected explicit other-ns-<name>@kubernetescrd refs to pass, got findings=%+v state=%+v",
+				resExp.ActiveFindings, fpExp.Hardening)
+		}
+
+		// 2. K8s Ingress: mismatched @provider (@file, @docker, @consul) MUST FAIL CLOSED.
+		for _, badProv := range []string{"@file", "@docker", "@consul", "@"} {
+			badProvYAML := strings.ReplaceAll(explicitCrossNS, "@kubernetescrd", badProv)
+			fpP, resP := scanHardeningSingle(t, "k8s/traefik-bad-provider.yaml", badProvYAML)
+			if countRule(resP.ActiveFindings, policy.RuleHardeningWAF) != 1 ||
+				countRule(resP.ActiveFindings, policy.RuleHardeningAccess) != 1 ||
+				fpP.Hardening.HasWAFOrRateLimit || fpP.Hardening.HasStrictAuthOrMTLS {
+				t.Fatalf("provider %q: expected K8s Ingress to reject non-kubernetescrd provider, got findings=%+v state=%+v",
+					badProv, resP.ActiveFindings, fpP.Hardening)
+			}
+		}
+
+		// 3. K8s IngressRoute CRD: cross-namespace collision and mismatched provider MUST FAIL CLOSED.
+		irCrossNS := `
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: api-ratelimit
+  namespace: other-ns
+spec:
+  rateLimit:
+    average: 50
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: app-route
+  namespace: app-ns
+spec:
+  routes:
+    - match: Host("app.example.com")
+      kind: Rule
+      middlewares:
+        - name: api-ratelimit
+`
+		fpIRCross, resIRCross := scanHardeningSingle(t, "traefik/ir-cross-ns.yaml", irCrossNS)
+		if countRule(resIRCross.ActiveFindings, policy.RuleHardeningWAF) != 1 || fpIRCross.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("expected IngressRoute omitting middleware namespace NOT to credit Middleware in other-ns, got findings=%+v state=%+v",
+				resIRCross.ActiveFindings, fpIRCross.Hardening)
+		}
+
+		// IngressRoute with explicit matching namespace PASSES.
+		irExplicitNS := strings.Replace(irCrossNS, "        - name: api-ratelimit", "        - name: api-ratelimit\n          namespace: other-ns", 1)
+		fpIROK, resIROK := scanHardeningSingle(t, "traefik/ir-explicit-ns.yaml", irExplicitNS)
+		if len(resIROK.ActiveFindings) != 0 || !fpIROK.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("expected IngressRoute with matching explicit namespace to pass, got findings=%+v state=%+v",
+				resIROK.ActiveFindings, fpIROK.Hardening)
+		}
+
+		// IngressRoute with @file provider suffix MUST FAIL CLOSED even in the same namespace.
+		irWrongProv := strings.Replace(irExplicitNS, "name: api-ratelimit", "name: api-ratelimit@file", 1)
+		fpIRProv, resIRProv := scanHardeningSingle(t, "traefik/ir-bad-provider.yaml", irWrongProv)
+		if countRule(resIRProv.ActiveFindings, policy.RuleHardeningWAF) != 1 || fpIRProv.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("expected IngressRoute with @file provider suffix to fail closed, got findings=%+v state=%+v",
+				resIRProv.ActiveFindings, fpIRProv.Hardening)
+		}
+
+		// 4. Non-K8s Traefik dynamic YAML and TOML: reject @kubernetescrd / @docker; accept @file.
+		dynYAMLBase := `
+http:
+  middlewares:
+    api-rl:
+      rateLimit:
+        average: 100
+  routers:
+    api:
+      rule: "Host(\"api.example.com\")"
+      service: backend
+      middlewares:
+        - %s
+`
+		for _, badRef := range []string{"api-rl@kubernetescrd", "api-rl@docker", "ratelimit@docker", "api-rl@consul"} {
+			fpDY, resDY := scanHardeningSingle(t, "traefik/dynamic.yaml", fmt.Sprintf(dynYAMLBase, badRef))
+			if countRule(resDY.ActiveFindings, policy.RuleHardeningWAF) != 1 || fpDY.Hardening.HasWAFOrRateLimit {
+				t.Fatalf("dynamic YAML ref %q: expected non-@file provider to fail closed, got findings=%+v state=%+v",
+					badRef, resDY.ActiveFindings, fpDY.Hardening)
+			}
+		}
+		fpDYOK, resDYOK := scanHardeningSingle(t, "traefik/dynamic.yaml", fmt.Sprintf(dynYAMLBase, "api-rl@file"))
+		if len(resDYOK.ActiveFindings) != 0 || !fpDYOK.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("expected dynamic YAML api-rl@file to pass, got findings=%+v state=%+v",
+				resDYOK.ActiveFindings, fpDYOK.Hardening)
+		}
+
+		dynTOMLBad := `
+[http.middlewares.web-rl.rateLimit]
+  average = 100
+
+[http.routers.web]
+  rule = "Host('example.com')"
+  service = "web-svc"
+  middlewares = ["web-rl@kubernetescrd"]
+`
+		fpDTBad, resDTBad := scanHardeningSingle(t, "traefik/traefik.toml", dynTOMLBad)
+		if countRule(resDTBad.ActiveFindings, policy.RuleHardeningWAF) != 1 || fpDTBad.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("expected dynamic TOML @kubernetescrd ref to fail closed, got findings=%+v state=%+v",
+				resDTBad.ActiveFindings, fpDTBad.Hardening)
+		}
+		dynTOMLFile := strings.Replace(dynTOMLBad, "@kubernetescrd", "@file", 1)
+		fpDTOK, resDTOK := scanHardeningSingle(t, "traefik/traefik.toml", dynTOMLFile)
+		if len(resDTOK.ActiveFindings) != 0 || !fpDTOK.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("expected dynamic TOML @file ref to pass, got findings=%+v state=%+v",
+				resDTOK.ActiveFindings, fpDTOK.Hardening)
+		}
+	})
+
+	t.Run("issue4_authoritative_ingressclass_and_no_substring_match", func(t *testing.T) {
+		// Substring trap: `not-alb` MUST fail closed for WAF, Auth, and internal ALB scheme!
+		notALB := `
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: spoof-alb
+  annotations:
+    alb.ingress.kubernetes.io/wafv2-acl-arn: "arn:aws:wafv2:us-east-1:123456789012:regional/webacl/prod/a1b2c3d4"
+    alb.ingress.kubernetes.io/auth-type: "oidc"
+spec:
+  ingressClassName: not-alb
+  rules:
+    - host: corp.example.com
+      http:
+        paths:
+          - path: /admin
+            pathType: Prefix
+            backend:
+              service: { name: admin, port: { number: 8080 } }
+`
+		fpNotALB, resNotALB := scanHardeningSingle(t, "k8s/not-alb.yaml", notALB)
+		if countRule(resNotALB.ActiveFindings, policy.RuleHardeningWAF) != 1 ||
+			countRule(resNotALB.ActiveFindings, policy.RuleHardeningAccess) != 1 ||
+			fpNotALB.Hardening.HasWAFOrRateLimit || fpNotALB.Hardening.HasStrictAuthOrMTLS {
+			t.Fatalf("expected ingressClassName: not-alb to fail closed for BOTH WAF and Access, got findings=%+v state=%+v",
+				resNotALB.ActiveFindings, fpNotALB.Hardening)
+		}
+
+		// Substring trap on internal scheme: `not-alb` + `scheme: internal` MUST NOT skip WAF!
+		notALBInternal := `
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: spoof-alb-internal
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internal
+spec:
+  ingressClassName: not-alb
+  rules:
+    - host: api.example.com
+`
+		_, resNotALBInt := scanHardeningSingle(t, "k8s/not-alb-internal.yaml", notALBInternal)
+		if countRule(resNotALBInt.ActiveFindings, policy.RuleHardeningWAF) != 1 {
+			t.Fatalf("expected ingressClassName: not-alb with scheme: internal NOT to skip WAF, got %+v", resNotALBInt.ActiveFindings)
+		}
+
+		// Other substring non-aliases MUST fail closed.
+		for _, badClass := range []string{"custom-nginx-fork", "alb-fake", "not-traefik", "haproxy-custom"} {
+			src := fmt.Sprintf(`
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: sub-test
+  annotations:
+    nginx.ingress.kubernetes.io/limit-rps: "20"
+    alb.ingress.kubernetes.io/wafv2-acl-arn: "arn:aws:wafv2:us-east-1:123456789012:regional/webacl/prod/a1b2c3d4"
+    haproxy.org/rate-limit-requests: "100"
+spec:
+  ingressClassName: %s
+  rules:
+    - host: api.example.com
+`, badClass)
+			fpBad, resBad := scanHardeningSingle(t, "k8s/bad-class.yaml", src)
+			if countRule(resBad.ActiveFindings, policy.RuleHardeningWAF) != 1 || fpBad.Hardening.HasWAFOrRateLimit {
+				t.Fatalf("class %q: expected non-alias substring class to fail closed, got findings=%+v state=%+v",
+					badClass, resBad.ActiveFindings, fpBad.Hardening)
+			}
+		}
+
+		// Authoritative kind: IngressClass (`corp-edge` -> `ingress.k8s.aws/alb`) IS accepted as "alb"!
+		authIngressClassALB := `
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: corp-edge
+spec:
+  controller: ingress.k8s.aws/alb
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: corp-alb
+  annotations:
+    alb.ingress.kubernetes.io/wafv2-acl-arn: "arn:aws:wafv2:us-east-1:123456789012:regional/webacl/prod/a1b2c3d4"
+    alb.ingress.kubernetes.io/auth-type: "oidc"
+spec:
+  ingressClassName: corp-edge
+  rules:
+    - host: corp.example.com
+      http:
+        paths:
+          - path: /admin
+            pathType: Prefix
+            backend:
+              service: { name: admin, port: { number: 8080 } }
+`
+		fpAuthALB, resAuthALB := scanHardeningSingle(t, "k8s/ingressclass-alb.yaml", authIngressClassALB)
+		if len(resAuthALB.ActiveFindings) != 0 || !fpAuthALB.Hardening.HasWAFOrRateLimit || !fpAuthALB.Hardening.HasStrictAuthOrMTLS {
+			t.Fatalf("expected authoritative IngressClass corp-edge (ingress.k8s.aws/alb) to pass WAF and Auth, got findings=%+v state=%+v",
+				resAuthALB.ActiveFindings, fpAuthALB.Hardening)
+		}
+
+		// Authoritative IngressClass with unrecognized controller overrides alias name ("nginx") and FAILS CLOSED!
+		overrideNginx := `
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: nginx
+spec:
+  controller: example.com/custom-controller
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: overridden
+  annotations:
+    nginx.ingress.kubernetes.io/limit-rps: "20"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: api.example.com
+`
+		fpOvr, resOvr := scanHardeningSingle(t, "k8s/override-nginx.yaml", overrideNginx)
+		if countRule(resOvr.ActiveFindings, policy.RuleHardeningWAF) != 1 || fpOvr.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("expected authoritative IngressClass with unknown controller to override alias and fail closed, got findings=%+v state=%+v",
+				resOvr.ActiveFindings, fpOvr.Hardening)
+		}
+	})
+
+	t.Run("issue6_k8s_waf_and_ratelimit_annotation_format_validation", func(t *testing.T) {
+		badCases := []struct {
+			name  string
+			class string
+			ann   string
+		}{
+			{"alb_malformed_wafv2_arn", "alb", `alb.ingress.kubernetes.io/wafv2-acl-arn: "not-an-arn"`},
+			{"alb_short_account_wafv2_arn", "alb", `alb.ingress.kubernetes.io/wafv2-acl-arn: "arn:aws:wafv2:us-east-1:123:regional/webacl/prod/id"`},
+			{"alb_classic_id_with_spaces", "alb", `alb.ingress.kubernetes.io/waf-acl-id: "not valid prose"`},
+			{"alb_classic_id_too_short", "alb", `alb.ingress.kubernetes.io/waf-acl-id: "short"`},
+			{"nginx_limit_rps_zero", "nginx", `nginx.ingress.kubernetes.io/limit-rps: "0"`},
+			{"nginx_limit_rps_negative", "nginx", `nginx.ingress.kubernetes.io/limit-rps: "-1"`},
+			{"nginx_limit_rps_alpha", "nginx", `nginx.ingress.kubernetes.io/limit-rps: "abc"`},
+			{"nginx_limit_rpm_zero", "nginx", `nginx.ingress.kubernetes.io/limit-rpm: "0"`},
+			{"nginx_limit_conn_negative", "nginx", `nginx.ingress.kubernetes.io/limit-connections: "-5"`},
+			{"nginx_modsecurity_false", "nginx", `nginx.ingress.kubernetes.io/enable-modsecurity: "false"`},
+			{"nginx_modsecurity_zero", "nginx", `nginx.ingress.kubernetes.io/enable-modsecurity: "0"`},
+			{"haproxy_rate_limit_zero", "haproxy", `haproxy.org/rate-limit-requests: "0"`},
+			{"haproxy_rate_limit_alpha", "haproxy", `haproxy.org/rate-limit-requests: "unlimited"`},
+		}
+		for _, tc := range badCases {
+			src := fmt.Sprintf(`
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: bad-ann
+  annotations:
+    %s
+spec:
+  ingressClassName: %s
+  rules:
+    - host: api.example.com
+`, tc.ann, tc.class)
+			fp, res := scanHardeningSingle(t, "k8s/"+tc.name+".yaml", src)
+			if countRule(res.ActiveFindings, policy.RuleHardeningWAF) != 1 || fp.Hardening.HasWAFOrRateLimit {
+				t.Fatalf("case %s: expected malformed/non-positive annotation to fail closed, got findings=%+v state=%+v",
+					tc.name, res.ActiveFindings, fp.Hardening)
+			}
+		}
+
+		// Valid classic WAF ACL ID, ModSecurity true, and GovCloud WAFv2 ARN PASS.
+		goodCases := []struct {
+			name  string
+			class string
+			ann   string
+		}{
+			{"alb_wafv2_govcloud", "alb", `alb.ingress.kubernetes.io/wafv2-acl-arn: "arn:aws-us-gov:wafv2:us-gov-west-1:123456789012:regional/webacl/gov-prod/a1b2c3d4-5678"`},
+			{"alb_classic_uuid", "alb", `alb.ingress.kubernetes.io/waf-acl-id: "a1b2c3d4-5678-90ab-cdef-1234567890ab"`},
+			{"nginx_modsecurity_true", "nginx", `nginx.ingress.kubernetes.io/enable-modsecurity: "true"`},
+		}
+		for _, tc := range goodCases {
+			src := fmt.Sprintf(`
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: good-ann
+  annotations:
+    %s
+spec:
+  ingressClassName: %s
+  rules:
+    - host: api.example.com
+`, tc.ann, tc.class)
+			fp, res := scanHardeningSingle(t, "k8s/"+tc.name+".yaml", src)
+			if len(res.ActiveFindings) != 0 || !fp.Hardening.HasWAFOrRateLimit {
+				t.Fatalf("case %s: expected valid annotation to pass, got findings=%+v state=%+v",
+					tc.name, res.ActiveFindings, fp.Hardening)
+			}
+		}
+
+		// Terraform inline web_acl_arn literal validation: malformed ARN fails closed; valid WAFv2 ARN passes.
+		tfBadARN := `
+resource "aws_api_gateway_stage" "prod" {
+  stage_name  = "prod"
+  web_acl_arn = "not-an-arn"
+}
+`
+		fpTFBad, resTFBad := scanHardeningSingle(t, "infra/bad_arn.tf", tfBadARN)
+		if countRule(resTFBad.ActiveFindings, policy.RuleHardeningWAF) != 1 || fpTFBad.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("expected malformed literal web_acl_arn to emit LATIS-HARD-001, got findings=%+v state=%+v",
+				resTFBad.ActiveFindings, fpTFBad.Hardening)
+		}
+
+		tfGoodARN := `
+resource "aws_api_gateway_stage" "prod" {
+  stage_name  = "prod"
+  web_acl_arn = "arn:aws:wafv2:us-east-1:123456789012:regional/webacl/prod/a1b2c3d4-5678-90ab-cdef-1234567890ab"
+}
+`
+		fpTFGood, resTFGood := scanHardeningSingle(t, "infra/good_arn.tf", tfGoodARN)
+		if len(resTFGood.ActiveFindings) != 0 || !fpTFGood.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("expected valid literal WAFv2 web_acl_arn to pass, got findings=%+v state=%+v",
+				resTFGood.ActiveFindings, fpTFGood.Hardening)
 		}
 	})
 }

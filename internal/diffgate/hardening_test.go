@@ -619,7 +619,7 @@ resource "aws_wafv2_web_acl_association" "public" {
 }
 `)
 		r.write("infra/waf.tf", `resource "aws_wafv2_web_acl_association" "edge" {
-  resource_arn = var.alb_arn
+  resource_arn = aws_lb.public.arn
   web_acl_arn  = aws_wafv2_web_acl.main.arn
 }
 `)

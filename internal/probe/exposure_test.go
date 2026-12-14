@@ -1367,6 +1367,20 @@ http {
   }
   server {
     listen 80;
+    server_name inv-xfp-http.example.com;
+    if ($http_x_forwarded_proto = http) {
+      return 301 https://$host$request_uri;
+    }
+  }
+  server {
+    listen 80;
+    server_name inv-xfp-ne-https.example.com;
+    if ($http_x_forwarded_proto != "https") {
+      return 301 https://$host$request_uri;
+    }
+  }
+  server {
+    listen 80;
     server_name inv-xfp-https.example.com;
     if ($http_x_forwarded_proto = https) {
       return 301 https://$host$request_uri;
@@ -1467,15 +1481,43 @@ http {
   }
   server {
     listen 80;
-    server_name ok-xfp-http.example.com;
-    if ($http_x_forwarded_proto = http) {
+    server_name ok-scheme-regex-case.example.com;
+    if ($scheme ~ ^http$) {
       return 301 https://$host$request_uri;
     }
   }
   server {
     listen 80;
-    server_name ok-xfp-ne-https.example.com;
-    if ($http_x_forwarded_proto != "https") {
+    server_name ok-scheme-not-regex-https.example.com;
+    if ($scheme !~ ^https$) {
+      return 301 https://$host$request_uri;
+    }
+  }
+  server {
+    listen 80;
+    server_name ok-scheme-not-regex-icase-https.example.com;
+    if ($scheme !~* ^https$) {
+      return 301 https://$host$request_uri;
+    }
+  }
+  server {
+    listen 80;
+    server_name ok-https-regex-empty.example.com;
+    if ($https ~ ^$) {
+      return 301 https://$host$request_uri;
+    }
+  }
+  server {
+    listen 80;
+    server_name ok-https-not-regex-on.example.com;
+    if ($https !~ ^on$) {
+      return 301 https://$host$request_uri;
+    }
+  }
+  server {
+    listen 80;
+    server_name ok-https-not-regex-icase-on.example.com;
+    if ($https !~* ^on$) {
       return 301 https://$host$request_uri;
     }
   }
@@ -1494,6 +1536,8 @@ http {
 	mustDiscover := []string{
 		"tls://inv-scheme-https.example.com:80",
 		"tls://inv-scheme-ne-http.example.com:80",
+		"tls://inv-xfp-http.example.com:80",
+		"tls://inv-xfp-ne-https.example.com:80",
 		"tls://inv-xfp-https.example.com:80",
 		"tls://inv-https-on.example.com:80",
 		"tls://inv-https-ne-empty.example.com:80",
@@ -1502,7 +1546,7 @@ http {
 	}
 	for _, target := range mustDiscover {
 		if _, ok := gotHard[target]; !ok {
-			t.Errorf("expected inverted/complex if-redirect listener %s to be discovered as cleartext HTTP under PackHardening", target)
+			t.Errorf("expected inverted/complex/header-spoofable if-redirect listener %s to be discovered as cleartext HTTP under PackHardening", target)
 		}
 	}
 
@@ -1511,13 +1555,17 @@ http {
 		"tls://ok-scheme-dquote.example.com:80",
 		"tls://ok-scheme-squote.example.com:80",
 		"tls://ok-scheme-regex.example.com:80",
+		"tls://ok-scheme-regex-case.example.com:80",
 		"tls://ok-scheme-ne-https.example.com:80",
+		"tls://ok-scheme-not-regex-https.example.com:80",
+		"tls://ok-scheme-not-regex-icase-https.example.com:80",
 		"tls://ok-https-empty-dq.example.com:80",
 		"tls://ok-https-empty-sq.example.com:80",
 		"tls://ok-https-ne-on.example.com:80",
 		"tls://ok-https-ne-on-dq.example.com:80",
-		"tls://ok-xfp-http.example.com:80",
-		"tls://ok-xfp-ne-https.example.com:80",
+		"tls://ok-https-regex-empty.example.com:80",
+		"tls://ok-https-not-regex-on.example.com:80",
+		"tls://ok-https-not-regex-icase-on.example.com:80",
 	}
 	for _, target := range mustExclude {
 		if _, exists := gotHard[target]; exists {
@@ -1657,12 +1705,97 @@ func TestDiscoverK8sIngressWhitelistSourceRangeLayer(t *testing.T) {
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: whitelist-only
+  name: whitelist-only-omitted-class
   annotations:
     nginx.ingress.kubernetes.io/whitelist-source-range: "10.0.0.0/8"
 spec:
   rules:
     - host: k8s-whitelist-only.example.com
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: nginx-class-with-whitelist
+  annotations:
+    nginx.ingress.kubernetes.io/whitelist-source-range: "10.0.0.0/8"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: k8s-nginx-whitelist.example.com
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ingress-nginx-class-with-whitelist
+  annotations:
+    nginx.ingress.kubernetes.io/whitelist-source-range: "10.0.0.0/8"
+spec:
+  ingressClassName: ingress-nginx
+  rules:
+    - host: k8s-ingress-nginx-whitelist.example.com
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: legacy-nginx-annotation-with-whitelist
+  annotations:
+    kubernetes.io/ingress.class: nginx
+    nginx.ingress.kubernetes.io/whitelist-source-range: "10.0.0.0/8"
+spec:
+  rules:
+    - host: k8s-legacy-nginx-whitelist.example.com
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: crd-nginx-class-with-whitelist
+  annotations:
+    nginx.ingress.kubernetes.io/whitelist-source-range: "10.0.0.0/8"
+spec:
+  ingressClassName: corp-edge
+  rules:
+    - host: k8s-crd-nginx-whitelist.example.com
+---
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: corp-edge
+spec:
+  controller: k8s.io/ingress-nginx
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: not-nginx-substring-class
+  annotations:
+    nginx.ingress.kubernetes.io/whitelist-source-range: "10.0.0.0/8"
+spec:
+  ingressClassName: not-nginx
+  rules:
+    - host: k8s-not-nginx-whitelist.example.com
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: alb-class-with-whitelist
+  annotations:
+    nginx.ingress.kubernetes.io/whitelist-source-range: "10.0.0.0/8"
+spec:
+  ingressClassName: alb
+  rules:
+    - host: k8s-alb-class-whitelist.example.com
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: conflict-class-with-whitelist
+  annotations:
+    kubernetes.io/ingress.class: nginx
+    nginx.ingress.kubernetes.io/whitelist-source-range: "10.0.0.0/8"
+spec:
+  ingressClassName: alb
+  rules:
+    - host: k8s-conflict-class-whitelist.example.com
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -1729,6 +1862,38 @@ metadata:
 spec:
   rules:
     - host: k8s-pub-whitelist.example.com
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: alb-public-even-with-nginx-class
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    nginx.ingress.kubernetes.io/whitelist-source-range: "10.0.0.0/8"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: k8s-pub-nginx-class-whitelist.example.com
+`)
+	// A same-file IngressClass named "nginx" with a non-NGINX controller overrides the alias and fails closed.
+	writeDiscoverFixture(t, root, "k8s/whitelist-override.yaml", `
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: nginx
+spec:
+  controller: ingress.k8s.aws/alb
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: overridden-nginx-alias
+  annotations:
+    nginx.ingress.kubernetes.io/whitelist-source-range: "10.0.0.0/8"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: k8s-override-alb-whitelist.example.com
 `)
 
 	discovered, err := probe.Discover(root)
@@ -1744,13 +1909,22 @@ spec:
 		exp   model.ExposureClass
 		layer string
 	}{
-		"tls://k8s-whitelist-only.example.com:443":  {exp: model.ExposurePrivate, layer: probe.ExposureLayerHTTPACL},
-		"tls://k8s-alb-whitelist.example.com:443":   {exp: model.ExposurePrivate, layer: probe.ExposureLayerTransport},
-		"tls://k8s-aws-whitelist.example.com:443":   {exp: model.ExposurePrivate, layer: probe.ExposureLayerTransport},
-		"tls://k8s-azure-whitelist.example.com:443": {exp: model.ExposurePrivate, layer: probe.ExposureLayerTransport},
-		"tls://k8s-gke-whitelist.example.com:443":   {exp: model.ExposurePrivate, layer: probe.ExposureLayerTransport},
-		"tls://k8s-class-whitelist.example.com:443": {exp: model.ExposurePrivate, layer: probe.ExposureLayerTransport},
-		"tls://k8s-pub-whitelist.example.com:443":   {exp: model.ExposurePrivate, layer: probe.ExposureLayerHTTPACL},
+		"tls://k8s-whitelist-only.example.com:443":            {exp: model.ExposurePublic, layer: probe.ExposureLayerTransport},
+		"tls://k8s-nginx-whitelist.example.com:443":           {exp: model.ExposurePrivate, layer: probe.ExposureLayerHTTPACL},
+		"tls://k8s-ingress-nginx-whitelist.example.com:443":   {exp: model.ExposurePrivate, layer: probe.ExposureLayerHTTPACL},
+		"tls://k8s-legacy-nginx-whitelist.example.com:443":    {exp: model.ExposurePrivate, layer: probe.ExposureLayerHTTPACL},
+		"tls://k8s-crd-nginx-whitelist.example.com:443":       {exp: model.ExposurePrivate, layer: probe.ExposureLayerHTTPACL},
+		"tls://k8s-not-nginx-whitelist.example.com:443":       {exp: model.ExposurePublic, layer: probe.ExposureLayerTransport},
+		"tls://k8s-alb-class-whitelist.example.com:443":       {exp: model.ExposurePublic, layer: probe.ExposureLayerTransport},
+		"tls://k8s-conflict-class-whitelist.example.com:443":  {exp: model.ExposurePublic, layer: probe.ExposureLayerTransport},
+		"tls://k8s-alb-whitelist.example.com:443":             {exp: model.ExposurePrivate, layer: probe.ExposureLayerTransport},
+		"tls://k8s-aws-whitelist.example.com:443":             {exp: model.ExposurePrivate, layer: probe.ExposureLayerTransport},
+		"tls://k8s-azure-whitelist.example.com:443":           {exp: model.ExposurePrivate, layer: probe.ExposureLayerTransport},
+		"tls://k8s-gke-whitelist.example.com:443":             {exp: model.ExposurePrivate, layer: probe.ExposureLayerTransport},
+		"tls://k8s-class-whitelist.example.com:443":           {exp: model.ExposurePrivate, layer: probe.ExposureLayerTransport},
+		"tls://k8s-pub-whitelist.example.com:443":             {exp: model.ExposurePublic, layer: probe.ExposureLayerTransport},
+		"tls://k8s-pub-nginx-class-whitelist.example.com:443": {exp: model.ExposurePublic, layer: probe.ExposureLayerTransport},
+		"tls://k8s-override-alb-whitelist.example.com:443":    {exp: model.ExposurePublic, layer: probe.ExposureLayerTransport},
 	}
 	for target, w := range want {
 		dt, ok := byTarget[target]
@@ -1768,14 +1942,20 @@ spec:
 	}
 	hardPol.Pack = model.PackHardening
 
-	// External TCP/TLS reachability against whitelist-only Ingress (http-acl) must NOT emit
+	// External TCP/TLS reachability against verified NGINX whitelist-only Ingress (http-acl) must NOT emit
 	// a false-positive confirmed shadow-public error, whereas alb-internal + whitelist (transport) MUST.
 	results := []probe.Result{
 		{
-			Target:    byTarget["tls://k8s-whitelist-only.example.com:443"].Target,
+			Target:    byTarget["tls://k8s-nginx-whitelist.example.com:443"].Target,
 			Reachable: true,
 			Vantage:   probe.VantageExternal,
-			TLS:       &verify.TLSProbeResult{Target: "k8s-whitelist-only.example.com:443", TLSVersion: "TLS 1.3"},
+			TLS:       &verify.TLSProbeResult{Target: "k8s-nginx-whitelist.example.com:443", TLSVersion: "TLS 1.3"},
+		},
+		{
+			Target:    byTarget["tls://k8s-crd-nginx-whitelist.example.com:443"].Target,
+			Reachable: true,
+			Vantage:   probe.VantageExternal,
+			TLS:       &verify.TLSProbeResult{Target: "k8s-crd-nginx-whitelist.example.com:443", TLSVersion: "TLS 1.3"},
 		},
 		{
 			Target:    byTarget["tls://k8s-alb-whitelist.example.com:443"].Target,

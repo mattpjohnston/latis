@@ -2541,12 +2541,12 @@ func isActiveAuthAnnotationVal(val string) bool {
 	return v != "" && !strings.EqualFold(v, "none") && !strings.EqualFold(v, "off")
 }
 
-func k8sIngressHasStrictAuth(root, anns *yaml.Node, ingNS string, traefikMWs []k8sTraefikMiddlewareSpec) bool {
+func k8sIngressHasStrictAuth(root, anns *yaml.Node, ingNS string, traefikMWs []k8sTraefikMiddlewareSpec, ingressClasses map[string]string) bool {
 	annMap := k8sIngressAnnotationMap(anns)
 	if len(annMap) == 0 {
 		return false
 	}
-	ctrl := k8sIngressController(yamlMappingValue(root, "metadata"), yamlMappingValue(root, "spec"))
+	ctrl := k8sIngressController(yamlMappingValue(root, "metadata"), yamlMappingValue(root, "spec"), ingressClasses)
 	switch ctrl {
 	case "nginx":
 		// 1. NGINX Ingress external auth-url (auth-signin alone does NOT enforce authentication).
@@ -2584,6 +2584,7 @@ func k8sIngressHasStrictAuth(root, anns *yaml.Node, ingNS string, traefikMWs []k
 
 func scanK8sIngressAccessHardening(relPath string, docs []*yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) {
 	traefikMWs := collectK8sTraefikMiddlewares(docs)
+	ingressClasses := collectK8sIngressClasses(docs)
 
 	for _, doc := range docs {
 		root := unwrapYAMLDocument(doc)
@@ -2601,7 +2602,7 @@ func scanK8sIngressAccessHardening(relPath string, docs []*yaml.Node, exempts *f
 		name := k8sMetadataName(root, "ingress")
 		ingNS, _ := yamlPlainStringScalar(yamlMappingValue(meta, "namespace"))
 
-		hasAuthAnn := k8sIngressHasStrictAuth(root, anns, ingNS, traefikMWs)
+		hasAuthAnn := k8sIngressHasStrictAuth(root, anns, ingNS, traefikMWs, ingressClasses)
 
 		if hasAuthAnn && allowPositive {
 			fp.Hardening.HasStrictAuthOrMTLS = true

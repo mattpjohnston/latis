@@ -670,6 +670,10 @@ func nginxServerRedirectsToHTTPS(block crossplane.Directives) bool {
 	return hasRootRedirect && !hasNonRedirectLocation
 }
 
+// nginxIfMatchesPlaintextHTTP returns true only when an Nginx `if (...)`
+// condition matches cleartext HTTP using connection-level variables ($scheme or
+// $https). Client-controlled headers such as $http_x_forwarded_proto are
+// intentionally excluded because a client can spoof them over plaintext HTTP.
 func nginxIfMatchesPlaintextHTTP(args []string) bool {
 	tokens := normalizeNginxIfTokens(args)
 	if len(tokens) != 3 {
@@ -680,7 +684,7 @@ func nginxIfMatchesPlaintextHTTP(args []string) bool {
 	rhs := unquoteNginxToken(tokens[2])
 
 	switch lhs {
-	case "$scheme", "$http_x_forwarded_proto":
+	case "$scheme":
 		switch op {
 		case "=":
 			return rhs == "http"
@@ -1700,16 +1704,22 @@ func isIdentChar(b byte) bool {
 
 // --- 5. Kubernetes Ingress extractor (yaml/v3) ---
 
+const k8sIngressNginxController = "k8s.io/ingress-nginx"
+
 func extractK8sIngressTargets(relPath string, data []byte) []DiscoveredTarget {
 	docs := parseDiscoverYAMLDocs(data)
+	ingressClasses := make(map[string]string)
+	for _, doc := range docs {
+		collectK8sIngressClasses(unwrapDiscoverYAML(doc), ingressClasses, 0, map[*yaml.Node]bool{})
+	}
 	var out []DiscoveredTarget
 	for _, doc := range docs {
-		extractK8sIngressNode(unwrapDiscoverYAML(doc), relPath, &out, 0, map[*yaml.Node]bool{})
+		extractK8sIngressNode(unwrapDiscoverYAML(doc), relPath, ingressClasses, &out, 0, map[*yaml.Node]bool{})
 	}
 	return out
 }
 
-func extractK8sIngressNode(root *yaml.Node, relPath string, out *[]DiscoveredTarget, depth int, active map[*yaml.Node]bool) {
+func collectK8sIngressClasses(root *yaml.Node, classes map[string]string, depth int, active map[*yaml.Node]bool) {
 	if depth > maxDiscoverYAMLDepth {
 		return
 	}
@@ -1724,10 +1734,53 @@ func extractK8sIngressNode(root *yaml.Node, relPath string, out *[]DiscoveredTar
 	if !ok {
 		return
 	}
-	if strings.EqualFold(kind, "List") {
+	if strings.EqualFold(kind, "List") || strings.EqualFold(kind, "IngressClassList") {
 		if items := yamlMapVal(root, "items"); items != nil && items.Kind == yaml.SequenceNode {
 			for _, item := range items.Content {
-				extractK8sIngressNode(item, relPath, out, depth+1, active)
+				collectK8sIngressClasses(item, classes, depth+1, active)
+			}
+		}
+		return
+	}
+	if !strings.EqualFold(kind, "IngressClass") {
+		return
+	}
+	meta := yamlMapVal(root, "metadata")
+	name, ok := yamlPlainString(yamlMapVal(meta, "name"))
+	if !ok || name == "" {
+		return
+	}
+	spec := yamlMapVal(root, "spec")
+	controller, _ := yamlPlainString(yamlMapVal(spec, "controller"))
+	nameLower := strings.ToLower(name)
+	ctrlLower := strings.ToLower(controller)
+	if existing, exists := classes[nameLower]; exists && existing != ctrlLower {
+		// Fail closed on conflicting same-file IngressClass definitions.
+		classes[nameLower] = ""
+		return
+	}
+	classes[nameLower] = ctrlLower
+}
+
+func extractK8sIngressNode(root *yaml.Node, relPath string, ingressClasses map[string]string, out *[]DiscoveredTarget, depth int, active map[*yaml.Node]bool) {
+	if depth > maxDiscoverYAMLDepth {
+		return
+	}
+	root = resolveDiscoverAlias(root)
+	if root == nil || root.Kind != yaml.MappingNode || active[root] {
+		return
+	}
+	active[root] = true
+	defer delete(active, root)
+
+	kind, ok := yamlPlainString(yamlMapVal(root, "kind"))
+	if !ok {
+		return
+	}
+	if strings.EqualFold(kind, "List") || strings.EqualFold(kind, "IngressList") {
+		if items := yamlMapVal(root, "items"); items != nil && items.Kind == yaml.SequenceNode {
+			for _, item := range items.Content {
+				extractK8sIngressNode(item, relPath, ingressClasses, out, depth+1, active)
 			}
 		}
 		return
@@ -1740,7 +1793,7 @@ func extractK8sIngressNode(root *yaml.Node, relPath string, out *[]DiscoveredTar
 		return
 	}
 
-	ingressExp, ingressLayer := classifyK8sIngressExposure(root, spec)
+	ingressExp, ingressLayer := classifyK8sIngressExposure(root, spec, ingressClasses)
 	resolveExp := func(host string) (model.ExposureClass, string) {
 		if ingressExp != "" {
 			return ingressExp, ingressLayer
@@ -1781,7 +1834,7 @@ func extractK8sIngressNode(root *yaml.Node, relPath string, out *[]DiscoveredTar
 	}
 }
 
-func classifyK8sIngressExposure(root, spec *yaml.Node) (model.ExposureClass, string) {
+func classifyK8sIngressExposure(root, spec *yaml.Node, ingressClasses map[string]string) (model.ExposureClass, string) {
 	meta := yamlMapVal(root, "metadata")
 	annotations := yamlMapVal(meta, "annotations")
 
@@ -1789,6 +1842,7 @@ func classifyK8sIngressExposure(root, spec *yaml.Node) (model.ExposureClass, str
 	transportPublic := false
 	httpACLPrivate := false
 	classAnnotationPrivate := false
+	classAnnotationName := ""
 
 	if annotations != nil && annotations.Kind == yaml.MappingNode {
 		for i := 0; i+1 < len(annotations.Content); i += 2 {
@@ -1827,6 +1881,7 @@ func classifyK8sIngressExposure(root, spec *yaml.Node) (model.ExposureClass, str
 					transportPublic = true
 				}
 			case "kubernetes.io/ingress.class":
+				classAnnotationName = valLower
 				if hasPrivateIdentifierToken(valLower) {
 					classAnnotationPrivate = true
 				}
@@ -1852,27 +1907,48 @@ func classifyK8sIngressExposure(root, spec *yaml.Node) (model.ExposureClass, str
 		}
 	}
 
-	// Explicit transport-layer LB annotations take precedence over ingressClassName / ingress.class heuristics.
+	// Explicit transport-layer LB annotations take precedence over ingressClassName / ingress.class heuristics
+	// and prevent non-NGINX public cloud controllers (e.g. internet-facing ALB) from being masked by ignored NGINX ACLs.
 	if transportPrivate {
 		return model.ExposurePrivate, ExposureLayerTransport
 	}
 	if transportPublic {
-		if httpACLPrivate {
-			return model.ExposurePrivate, ExposureLayerHTTPACL
-		}
 		return model.ExposurePublic, ExposureLayerTransport
 	}
 
-	if className, ok := yamlPlainString(yamlMapVal(spec, "ingressClassName")); ok && hasPrivateIdentifierToken(className) {
+	specClassName, _ := yamlPlainString(yamlMapVal(spec, "ingressClassName"))
+	if hasPrivateIdentifierToken(specClassName) {
 		return model.ExposurePrivate, ExposureLayerTransport
 	}
 	if classAnnotationPrivate {
 		return model.ExposurePrivate, ExposureLayerTransport
 	}
-	if httpACLPrivate {
+	if httpACLPrivate && isVerifiedK8sNGINXIngress(specClassName, classAnnotationName, ingressClasses) {
 		return model.ExposurePrivate, ExposureLayerHTTPACL
 	}
 	return "", ExposureLayerTransport
+}
+
+func isVerifiedK8sNGINXIngress(specClassName, classAnnotationName string, ingressClasses map[string]string) bool {
+	specClass := strings.ToLower(strings.TrimSpace(specClassName))
+	annotClass := strings.ToLower(strings.TrimSpace(classAnnotationName))
+	if specClass == "" && annotClass == "" {
+		return false
+	}
+	if specClass != "" && !isVerifiedK8sNGINXClass(specClass, ingressClasses) {
+		return false
+	}
+	if annotClass != "" && !isVerifiedK8sNGINXClass(annotClass, ingressClasses) {
+		return false
+	}
+	return true
+}
+
+func isVerifiedK8sNGINXClass(className string, ingressClasses map[string]string) bool {
+	if controller, defined := ingressClasses[className]; defined {
+		return controller == k8sIngressNginxController
+	}
+	return className == "nginx" || className == "ingress-nginx"
 }
 
 // --- 6. Terraform extractor (gotreesitter/grammars/hcl) ---

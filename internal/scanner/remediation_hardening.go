@@ -428,7 +428,11 @@ func verifyTraefikRouterIdentity(rel string, baseData, headData traefikHardening
 	for _, bIR := range baseData.IngressRoutes {
 		hasUnprotected := false
 		for _, rt := range bIR.Routes {
-			if !traefikRouterIsProtected(traefikHardeningRouter{Middlewares: rt.Middlewares}, baseData) {
+			if !traefikRouterIsProtected(traefikHardeningRouter{
+				Namespace:      bIR.Namespace,
+				IsCRDRoute:     true,
+				CRDMiddlewares: rt.CRDMiddlewares,
+			}, baseData) {
 				hasUnprotected = true
 				break
 			}
@@ -740,6 +744,7 @@ func k8sIngressHasSensitivePath(root *yaml.Node) bool {
 
 func extractK8sIngresses(docs []*yaml.Node) map[k8sObjKey]k8sIngressInfo {
 	traefikMWs := collectK8sTraefikMiddlewares(docs)
+	ingressClasses := collectK8sIngressClasses(docs)
 	out := make(map[k8sObjKey]k8sIngressInfo)
 	for _, doc := range docs {
 		root := unwrapYAMLDocument(doc)
@@ -754,11 +759,11 @@ func extractK8sIngresses(docs []*yaml.Node) map[k8sObjKey]k8sIngressInfo {
 		anns := yamlMappingValue(meta, "annotations")
 		name := strings.ToLower(strings.TrimSpace(k8sMetadataName(root, "ingress")))
 		ns, _ := yamlPlainStringScalar(yamlMappingValue(meta, "namespace"))
-		ns = strings.ToLower(strings.TrimSpace(ns))
+		ns = normalizeK8sNamespace(ns)
 
-		isPublic := !k8sIngressIsInternalALB(root, anns)
-		hasWAF := k8sIngressHasWAFProtection(root, anns, ns, traefikMWs)
-		hasAuth := k8sIngressHasStrictAuth(root, anns, ns, traefikMWs)
+		isPublic := !k8sIngressIsInternalALB(root, anns, ingressClasses)
+		hasWAF := k8sIngressHasWAFProtection(root, anns, ns, traefikMWs, ingressClasses)
+		hasAuth := k8sIngressHasStrictAuth(root, anns, ns, traefikMWs, ingressClasses)
 		hasSensitive := k8sIngressHasSensitivePath(root)
 
 		out[k8sObjKey{kind: "ingress", namespace: ns, name: name}] = k8sIngressInfo{
@@ -893,6 +898,7 @@ func extractTFHardeningBlocks(rel string, src []byte) map[string]tfHardeningBloc
 	allowPositive := !root.HasError() && !hclTreeHasDuplicateAttrs(root, lang, src)
 	scope := hclEvalScope{locals: collectTFFileLocals(root, lang, src)}
 	localExprs := collectTFLocalExprs(root, lang, src)
+	fileVars := collectTFFileVariables(root, lang, src)
 	wafIdx := newHardeningWAFIndex()
 	collectTFWAFAssociationsFromRoot(rel, root, lang, src, wafIdx)
 	emptyExempts := newFileExemptionCache(nil)
@@ -933,18 +939,18 @@ func extractTFHardeningBlocks(rel string, src []byte) map[string]tfHardeningBloc
 				tmpFP.Hardening.HasWAFOrRateLimit = true
 			}
 		case blkType == "resource" && resType == "aws_cloudfront_distribution":
-			if hclBodyHasUnconditionalNonEmptyAttrWithLocals(blkBody, lang, src, "web_acl_id", localExprs) && blockAllowPositive {
+			if hclBodyHasUnconditionalNonEmptyScalarAttr(blkBody, lang, src, "web_acl_id", localExprs, fileVars) && blockAllowPositive {
 				tmpFP.Hardening.HasWAFOrRateLimit = true
 			}
 		case blkType == "resource" && (resType == "aws_api_gateway_stage" || resType == "aws_apigatewayv2_stage"):
 			hasInlineThrottle := tfStageHasInlineThrottle(blkBody, lang, src)
-			hasInlineWAF := hclBodyHasUnconditionalNonEmptyAttrWithLocals(blkBody, lang, src, "web_acl_arn", localExprs) ||
-				hclBodyHasUnconditionalNonEmptyAttrWithLocals(blkBody, lang, src, "web_acl_id", localExprs)
+			hasInlineWAF := hclBodyHasUnconditionalWebACLARNAttr(blkBody, lang, src, localExprs, fileVars) ||
+				hclBodyHasUnconditionalNonEmptyScalarAttr(blkBody, lang, src, "web_acl_id", localExprs, fileVars)
 			if (hasInlineThrottle || hasInlineWAF || wafIdx.isTFWAFProtected(rel, resType, resName) || wafIdx.isTFThrottleProtected(rel, resType, resName)) && blockAllowPositive {
 				tmpFP.Hardening.HasWAFOrRateLimit = true
 			}
 		case blkType == "resource" && resType == "azurerm_application_gateway":
-			hasFWPolicy := hclBodyHasUnconditionalNonEmptyAttrWithLocals(blkBody, lang, src, "firewall_policy_id", localExprs)
+			hasFWPolicy := hclBodyHasUnconditionalNonEmptyScalarAttr(blkBody, lang, src, "firewall_policy_id", localExprs, fileVars)
 			hasEnabledWAF := false
 			for _, sub := range hclSubBlocks(blkBody, lang, src, "waf_configuration") {
 				_, _, subBody := hclBlockHeader(sub, lang, src)
@@ -964,7 +970,7 @@ func extractTFHardeningBlocks(rel string, src []byte) map[string]tfHardeningBloc
 			if scheme, ok := hclBodyFirstStaticString(blkBody, lang, src, "load_balancing_scheme"); ok && strings.HasPrefix(strings.ToUpper(scheme), "INTERNAL") {
 				info.isInternalGCPBackend = true
 			}
-			if !info.isInternalGCPBackend && (hclBodyHasUnconditionalNonEmptyAttrWithLocals(blkBody, lang, src, "security_policy", localExprs) || hclBodyHasUnconditionalNonEmptyAttrWithLocals(blkBody, lang, src, "edge_security_policy", localExprs)) && blockAllowPositive {
+			if !info.isInternalGCPBackend && (hclBodyHasUnconditionalNonEmptyScalarAttr(blkBody, lang, src, "security_policy", localExprs, fileVars) || hclBodyHasUnconditionalNonEmptyScalarAttr(blkBody, lang, src, "edge_security_policy", localExprs, fileVars)) && blockAllowPositive {
 				tmpFP.Hardening.HasWAFOrRateLimit = true
 			}
 		case blkType == "resource" && resType == "cloudflare_zone_settings_override":
