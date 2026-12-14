@@ -178,6 +178,7 @@ type ReportSummary struct {
 type Report struct {
 	Repo                 string        `json:"repo"`
 	Policy               string        `json:"policy"`
+	Pack                 model.PackID  `json:"pack,omitempty"`
 	BaseBranch           string        `json:"base_branch"`
 	Runner               string        `json:"runner"`
 	Challenger           string        `json:"challenger,omitempty"`
@@ -218,6 +219,9 @@ func RenderMarkdown(r *Report) string {
 	fmt.Fprintf(&b, "# Latis PQC Migration Report (%s)\n\n", mode)
 	fmt.Fprintf(&b, "- Repository: `%s`\n", r.Repo)
 	fmt.Fprintf(&b, "- Policy: `%s`\n", r.Policy)
+	if r.Pack == model.PackHardening || r.Pack == model.PackAll {
+		fmt.Fprintf(&b, "- Pack: `%s`\n", r.Pack)
+	}
 	fmt.Fprintf(&b, "- Base branch: `%s`\n", r.BaseBranch)
 	fmt.Fprintf(&b, "- Runner: `%s`\n", r.Runner)
 	if r.Challenger != "" {

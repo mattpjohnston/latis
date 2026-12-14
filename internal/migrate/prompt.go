@@ -18,11 +18,12 @@ const repoPromptRelPath = ".latis/prompts/remediate.md"
 
 // PromptLayers holds the resolved prose skill and optional user prompt overrides.
 type PromptLayers struct {
-	EmbeddedSkill string
-	RepoOverride  string
-	RepoPath      string
-	FileOverride  string
-	FilePath      string
+	EmbeddedSkill  string
+	HardeningSkill string
+	RepoOverride   string
+	RepoPath       string
+	FileOverride   string
+	FilePath       string
 }
 
 // LoadPromptLayers reads the embedded pqc-remediate skill, auto-layers .latis/prompts/remediate.md
@@ -35,7 +36,33 @@ func LoadPromptLayers(repoRoot, promptFile string) (PromptLayers, error) {
 	layers := PromptLayers{
 		EmbeddedSkill: strings.TrimSpace(string(skillBytes)),
 	}
+	return loadPromptOverrides(repoRoot, promptFile, layers)
+}
 
+func loadPromptLayersForPack(repoRoot, promptFile string, pack model.PackID) (PromptLayers, error) {
+	if pack == "" || pack == model.PackPQC {
+		return LoadPromptLayers(repoRoot, promptFile)
+	}
+
+	var layers PromptLayers
+	if pack.Includes(model.PackPQC) {
+		skillBytes, err := skills.FS.ReadFile("pqc-remediate/SKILL.md")
+		if err != nil {
+			return PromptLayers{}, fmt.Errorf("read embedded pqc-remediate skill: %w", err)
+		}
+		layers.EmbeddedSkill = strings.TrimSpace(string(skillBytes))
+	}
+	if pack.Includes(model.PackHardening) {
+		skillBytes, err := skills.FS.ReadFile("hardening-remediate/SKILL.md")
+		if err != nil {
+			return PromptLayers{}, fmt.Errorf("read embedded hardening-remediate skill: %w", err)
+		}
+		layers.HardeningSkill = strings.TrimSpace(string(skillBytes))
+	}
+	return loadPromptOverrides(repoRoot, promptFile, layers)
+}
+
+func loadPromptOverrides(repoRoot, promptFile string, layers PromptLayers) (PromptLayers, error) {
 	repoOverridePath := filepath.Join(repoRoot, filepath.FromSlash(repoPromptRelPath))
 	if data, readErr := os.ReadFile(repoOverridePath); readErr == nil {
 		layers.RepoOverride = strings.TrimSpace(string(data))
@@ -61,6 +88,7 @@ type BriefInput struct {
 	Step        plan.Step
 	Scan        *model.ScanResult
 	PolicyName  string
+	Pack        model.PackID
 	Attempt     int
 	MaxAttempts int
 	PriorTrace  *AttemptTrace
@@ -91,6 +119,9 @@ func BuildStepBrief(in BriefInput) string {
 	}
 	if in.PolicyName != "" {
 		fmt.Fprintf(&b, "- Policy: `%s`\n", in.PolicyName)
+	}
+	if in.Pack == model.PackHardening || in.Pack == model.PackAll {
+		fmt.Fprintf(&b, "- Pack: `%s`\n", in.Pack)
 	}
 	if in.MaxAttempts > 0 {
 		fmt.Fprintf(&b, "- Attempt: %d of %d\n", in.Attempt, in.MaxAttempts)
@@ -138,10 +169,24 @@ func BuildStepBrief(in BriefInput) string {
 	writeSection("Control-case diff and adversarial verification expectations")
 	if in.Step.BaseBranch != "" {
 		fmt.Fprintf(&b, "- Stay on branch `%s`; do not switch branches, detach HEAD, or mutate `%s`.\n", in.Step.Branch, in.Step.BaseBranch)
-		fmt.Fprintf(&b, "- `latis diff . --range %s..HEAD --fail-on-compat` must return `PASS` with 0 regressions and 0 cross-file runtime compatibility issues.\n", in.Step.BaseBranch)
+		switch in.Pack {
+		case model.PackHardening:
+			fmt.Fprintf(&b, "- `latis diff . --range %s..HEAD --pack hardening` must return `PASS` with 0 regressions.\n", in.Step.BaseBranch)
+		case model.PackAll:
+			fmt.Fprintf(&b, "- `latis diff . --range %s..HEAD --pack all --fail-on-compat` must return `PASS` with 0 regressions and 0 cross-file runtime compatibility issues.\n", in.Step.BaseBranch)
+		default:
+			fmt.Fprintf(&b, "- `latis diff . --range %s..HEAD --fail-on-compat` must return `PASS` with 0 regressions and 0 cross-file runtime compatibility issues.\n", in.Step.BaseBranch)
+		}
 	}
 	b.WriteString("- Edit only the target files listed above (and directly paired lockfiles for runtime-floor steps); out-of-scope edits, test-file modifications, and file deletions are rejected.\n")
-	b.WriteString("- Target files must remain present, regular, non-empty files with positive post-quantum or compliant stopgap posture; deleting, blanking, renaming, or symlinking targets is rejected.\n")
+	switch in.Pack {
+	case model.PackHardening:
+		b.WriteString("- Target files must remain present, regular, non-empty files with positive hardening posture; deleting, blanking, renaming, or symlinking targets is rejected.\n")
+	case model.PackAll:
+		b.WriteString("- Target files must remain present, regular, non-empty files with positive post-quantum and hardening posture; deleting, blanking, renaming, or symlinking targets is rejected.\n")
+	default:
+		b.WriteString("- Target files must remain present, regular, non-empty files with positive post-quantum or compliant stopgap posture; deleting, blanking, renaming, or symlinking targets is rejected.\n")
+	}
 	b.WriteString("- All target findings listed in Section 1 must be resolved in a fresh deterministic `latis scan`.\n")
 	b.WriteString("- Masking exemptions (`pqc-exempt:`, `latis-exempt:`, or edits to `.latis/feedback.json` or `.latis/audit-state.json`) are deterministically rejected.\n")
 	if len(in.Step.VerifyCmds) > 0 {
@@ -190,6 +235,12 @@ func BuildStepBrief(in BriefInput) string {
 	if in.Prompts.EmbeddedSkill != "" {
 		writeSection("Embedded remediation skill (`skills/pqc-remediate/SKILL.md`)")
 		b.WriteString(in.Prompts.EmbeddedSkill)
+		b.WriteString("\n")
+	}
+
+	if in.Prompts.HardeningSkill != "" {
+		writeSection("Embedded hardening remediation skill (`skills/hardening-remediate/SKILL.md`)")
+		b.WriteString(in.Prompts.HardeningSkill)
 		b.WriteString("\n")
 	}
 

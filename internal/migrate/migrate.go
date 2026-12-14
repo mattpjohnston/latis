@@ -41,11 +41,16 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	}
 	opts.RepoRoot = absRepo
 
+	if opts.Policy.Pack != "" && !opts.Policy.Pack.IsValid() {
+		return nil, fmt.Errorf("invalid policy pack %q", opts.Policy.Pack)
+	}
 	if opts.Policy.Profile == "" {
+		pack := opts.Policy.Pack
 		pol, polErr := policy.Default("")
 		if polErr != nil {
 			return nil, polErr
 		}
+		pol.Pack = pack
 		opts.Policy = pol
 	}
 	if strings.TrimSpace(opts.BaseBranch) == "" {
@@ -56,6 +61,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		report := &Report{
 			Repo:       opts.RepoRoot,
 			Policy:     string(opts.Policy.Profile),
+			Pack:       opts.Policy.EffectivePack(),
 			BaseBranch: opts.BaseBranch,
 			DryRun:     opts.DryRun,
 			MaxRetries: opts.MaxRetries,
@@ -87,17 +93,20 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		return report, nil
 	}
 
-	prompts, err := LoadPromptLayers(opts.RepoRoot, opts.PromptFile)
-	if err != nil {
-		return nil, err
-	}
-
 	remPlan, scanRes, err := loadOrBuildPlan(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
 	if remPlan.BaseBranch != "" {
 		opts.BaseBranch = remPlan.BaseBranch
+	}
+	if opts.Policy.Pack == "" && remPlan.Pack != "" {
+		opts.Policy.Pack = remPlan.Pack
+	}
+
+	prompts, err := loadPromptLayersForPack(opts.RepoRoot, opts.PromptFile, opts.Policy.EffectivePack())
+	if err != nil {
+		return nil, err
 	}
 
 	steps, err := filterPlanSteps(remPlan.Steps, opts.Wave, opts.StepID, opts.Targets)
@@ -113,6 +122,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	report := &Report{
 		Repo:       opts.RepoRoot,
 		Policy:     string(opts.Policy.Profile),
+		Pack:       opts.Policy.EffectivePack(),
 		BaseBranch: opts.BaseBranch,
 		DryRun:     opts.DryRun,
 		MaxRetries: opts.MaxRetries,
@@ -130,6 +140,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 				Step:        step,
 				Scan:        scanRes,
 				PolicyName:  string(opts.Policy.Profile),
+				Pack:        opts.Policy.EffectivePack(),
 				Attempt:     1,
 				MaxAttempts: maxAttempts,
 				Prompts:     prompts,
@@ -481,6 +492,7 @@ func executeStep(
 			Step:        step,
 			Scan:        stepScan,
 			PolicyName:  string(opts.Policy.Profile),
+			Pack:        opts.Policy.EffectivePack(),
 			Attempt:     attempt,
 			MaxAttempts: maxAttempts,
 			PriorTrace:  priorTrace,
@@ -567,6 +579,9 @@ func executeStep(
 
 		if trace.Passed {
 			commitMsg := fmt.Sprintf("pqc(%s): %s", step.ID, step.Title)
+			if step.Scope == plan.ScopeRepoHardening {
+				commitMsg = fmt.Sprintf("harden(%s): %s", step.ID, step.Title)
+			}
 			sha, squashErr := gitSquashOntoBasePlumbing(ctx, opts.RepoRoot, wtDir, step.Branch, baseSHA, attemptCommitSHA, attemptTreeSHA, commitMsg)
 			if squashErr != nil {
 				return failStepAttempt(trace, "git-squash", squashErr.Error(), true, false, nil)

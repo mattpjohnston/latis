@@ -15,8 +15,8 @@ func TestInitAllTargetsAndTemplateSubstitution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Init(all) failed: %v", err)
 	}
-	if len(written) != 19 {
-		t.Fatalf("expected 19 deduplicated adapter files, got %d: %v", len(written), written)
+	if len(written) != 22 {
+		t.Fatalf("expected 22 deduplicated adapter files, got %d: %v", len(written), written)
 	}
 
 	seen := map[string]bool{}
@@ -33,6 +33,10 @@ func TestInitAllTargetsAndTemplateSubstitution(t *testing.T) {
 		if strings.Contains(body, "__LATIS_REPO__") || strings.Contains(body, "__LATIS_VERSION__") {
 			t.Fatalf("unexpanded placeholder found in %s", rel)
 		}
+	}
+
+	if !seen[".agents/skills/hardening-remediate/SKILL.md"] {
+		t.Fatalf("expected .agents/skills/hardening-remediate/SKILL.md in generated files, got %v", written)
 	}
 
 	if _, err := adapters.Init(dir, "nonexistent"); err == nil {

@@ -544,7 +544,16 @@ func checkTargetFindingsResolvedAtCommit(ctx context.Context, repoRoot string, s
 
 func checkDiffGateAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA string, pol policy.Policy) CheckResult {
 	gitRange := baseSHA + ".." + headCommitSHA
-	cmdLabel := fmt.Sprintf("latis diff . --range %s --fail-on-compat", gitRange)
+	pack := pol.EffectivePack()
+	var cmdLabel string
+	switch pack {
+	case model.PackHardening:
+		cmdLabel = fmt.Sprintf("latis diff . --range %s --pack %s", gitRange, pack)
+	case model.PackAll:
+		cmdLabel = fmt.Sprintf("latis diff . --range %s --pack %s --fail-on-compat", gitRange, pack)
+	default:
+		cmdLabel = fmt.Sprintf("latis diff . --range %s --fail-on-compat", gitRange)
+	}
 	res, err := diffgate.EvaluateRange(ctx, repoRoot, gitRange, pol)
 	if err != nil {
 		return CheckResult{
