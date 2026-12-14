@@ -2049,5 +2049,223 @@ func TestFleetReviewHardeningRegressions(t *testing.T) {
 		if err := badBranchCkpt.ValidateInvariants(); err == nil {
 			t.Fatal("expected leading-dash branch name to fail ValidateInvariants")
 		}
+		if _, err := badBranchCkpt.UpsertPR(fleet.TrackedPR{
+			RepoID: "svc",
+			StepID: "s2",
+			Wave:   4,
+			Status: fleet.PRStatusLocalBranch,
+		}); err == nil {
+			t.Fatal("UpsertPR must reject out-of-range wave")
+		}
+	})
+
+	t.Run("resume_adding_install_gate_open_prs_or_base_change_does_not_skip", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		ghCounter, _ := installFakeGH(t)
+
+		repo := initGitRepo(t, filepath.Join(root, "upgrade-svc"), map[string]string{
+			"nginx/site.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		// Create a sibling base branch pointing at the exact same HEAD commit.
+		mustGit(t, repo, "branch", "release", "main")
+
+		var calls int
+		runner := funcRunner{
+			name: "upgrade-fixer",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				calls++
+				writeRepoFile(t, req.RepoRoot, "nginx/site.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+				return migrate.AgentResponse{Output: "fixed"}, nil
+			},
+		}
+
+		// Pass 1: --migrate without --install-gate or --open-prs -> completes with local_branch.
+		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			BaseBranch: "main",
+			Migrate:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(1),
+		})
+		if err != nil || rep1.HasFailures() || rep1.Summary.Completed != 1 || calls != 1 {
+			t.Fatalf("Pass 1 failed: err=%v summary=%+v calls=%d", err, rep1.Summary, calls)
+		}
+
+		// Pass 2: --resume --migrate --install-gate MUST NOT skip; installs pqc/install-gate without re-running step fixer.
+		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{repo},
+			StateDir:    stateDir,
+			BaseBranch:  "main",
+			Resume:      true,
+			Migrate:     true,
+			InstallGate: true,
+			MaxRetries:  1,
+			Runner:      runner,
+			Now:         fixedClock(2),
+		})
+		if err != nil || rep2.HasFailures() || rep2.Summary.Completed != 1 {
+			t.Fatalf("Pass 2 (--install-gate on resume) failed: err=%v summary=%+v", err, rep2.Summary)
+		}
+		if findRepoCheckpoint(t, rep2.Repos, "upgrade-svc").ResumedFromCache {
+			t.Fatal("Pass 2 must not skip repo when --install-gate was added")
+		}
+		if calls != 1 {
+			t.Fatalf("Pass 2 should skip already-verified step while installing gate; calls=%d want 1", calls)
+		}
+		ckpt2, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, hasGate := ckpt2.PRs[fleet.PRKey("upgrade-svc", "install-gate")]; !hasGate {
+			t.Fatalf("Pass 2 expected install-gate tracked in checkpoint, got %+v", ckpt2.PRs)
+		}
+
+		// Pass 3: --resume --migrate --install-gate --open-prs MUST NOT skip; opens both gate and step PRs.
+		rep3, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{repo},
+			StateDir:    stateDir,
+			BaseBranch:  "main",
+			Resume:      true,
+			Migrate:     true,
+			InstallGate: true,
+			OpenPRs:     true,
+			MaxRetries:  1,
+			Runner:      runner,
+			Now:         fixedClock(3),
+		})
+		if err != nil || rep3.HasFailures() || rep3.Summary.OpenedPRs != 2 {
+			t.Fatalf("Pass 3 (--open-prs on resume) expected 2 opened PRs: err=%v summary=%+v", err, rep3.Summary)
+		}
+		if raw, rErr := os.ReadFile(ghCounter); rErr != nil || strings.TrimSpace(string(raw)) != "2" {
+			t.Fatalf("Pass 3 expected 2 gh pr create calls, got raw=%q err=%v", strings.TrimSpace(string(raw)), rErr)
+		}
+
+		// Pass 4: --resume with same flags skips cleanly from cache (0 new gh calls, 0 new runner calls).
+		callsBeforePass4 := calls
+		rep4, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{repo},
+			StateDir:    stateDir,
+			BaseBranch:  "main",
+			Resume:      true,
+			Migrate:     true,
+			InstallGate: true,
+			OpenPRs:     true,
+			MaxRetries:  1,
+			Runner:      runner,
+			Now:         fixedClock(4),
+		})
+		if err != nil || !findRepoCheckpoint(t, rep4.Repos, "upgrade-svc").ResumedFromCache || calls != callsBeforePass4 {
+			t.Fatalf("Pass 4 expected cache hit after gate+PRs opened: err=%v calls=%d/%d repos=%+v", err, calls, callsBeforePass4, rep4.Repos)
+		}
+
+		// Pass 5: Changing --base to "release" (same HEAD SHA) MUST NOT skip from cache.
+		rep5, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			BaseBranch: "release",
+			Resume:     true,
+			Migrate:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(5),
+		})
+		if err != nil || rep5.HasFailures() {
+			t.Fatalf("Pass 5 (--base change) failed: err=%v summary=%+v", err, rep5.Summary)
+		}
+		if findRepoCheckpoint(t, rep5.Repos, "upgrade-svc").ResumedFromCache || calls <= callsBeforePass4 {
+			t.Fatalf("Pass 5 expected --base change to invalidate cache and re-run fixer: calls=%d/%d repos=%+v", calls, callsBeforePass4, rep5.Repos)
+		}
+	})
+
+	t.Run("prior_stalled_preserves_plateau_when_install_gate_exhausts_max_open_prs", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		_, _ = installFakeGH(t)
+
+		repo := initGitRepo(t, filepath.Join(root, "stalled-gate-svc"), map[string]string{
+			"nginx/site.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		stubborn := funcRunner{
+			name: "stubborn-fixer",
+			fn: func(_ context.Context, _ migrate.AgentRequest) (migrate.AgentResponse, error) {
+				return migrate.AgentResponse{Output: "plateau"}, nil
+			},
+		}
+
+		// Pass 1: Repo plateaus without --install-gate.
+		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Migrate:    true,
+			MaxRetries: 0,
+			Runner:     stubborn,
+			Now:        fixedClock(1),
+		})
+		if err != nil || !rep1.HasFailures() || findRepoCheckpoint(t, rep1.Repos, "stalled-gate-svc").Status != fleet.RepoPlateau {
+			t.Fatalf("Pass 1 expected RepoPlateau: err=%v repos=%+v", err, rep1.Repos)
+		}
+
+		// Pass 2: Resume with --install-gate --open-prs --max-open-prs 1.
+		// Gate opens PR #1, then the stalled step is immediately deferred by MaxOpenPRs (0 steps retried).
+		// Repo MUST retain RepoPlateau + StalledHeadSHA and HasFailures()==true (no false green!).
+		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{repo},
+			StateDir:    stateDir,
+			Resume:      true,
+			Migrate:     true,
+			InstallGate: true,
+			OpenPRs:     true,
+			Budget:      fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries:  0,
+			Runner:      stubborn,
+			Now:         fixedClock(2),
+		})
+		if err != nil {
+			t.Fatalf("Pass 2: %v", err)
+		}
+		if !rep2.HasFailures() {
+			t.Fatalf("Pass 2 must NOT return false-green when gate PR exhausted budget before stalled step ran: %+v", rep2.Summary)
+		}
+		rc2 := findRepoCheckpoint(t, rep2.Repos, "stalled-gate-svc")
+		if rc2.Status != fleet.RepoPlateau || rc2.StalledHeadSHA == "" {
+			t.Fatalf("Pass 2 expected RepoPlateau and StalledHeadSHA preserved, got %+v", rc2)
+		}
+	})
+
+	t.Run("blank_and_comma_only_targets_behave_as_unfiltered", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		repo := initGitRepo(t, filepath.Join(root, "blank-targets-svc"), map[string]string{
+			"nginx/site.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		manifestPath := filepath.Join(root, "fleet.json")
+		raw, err := json.Marshal(fleet.Manifest{
+			Version:    fleet.ManifestVersion,
+			Name:       "blank-targets-fleet",
+			BaseBranch: "main",
+			Repos: []fleet.RepoTarget{
+				{ID: "blank-targets-svc", Path: repo, Targets: []string{"", " , "}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if writeErr := os.WriteFile(manifestPath, raw, 0o600); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+		rep, err := fleet.Run(t.Context(), fleet.Options{
+			ManifestPath: manifestPath,
+			StateDir:     stateDir,
+			Now:          fixedClock(1),
+		})
+		if err != nil {
+			t.Fatalf("fleet.Run: %v", err)
+		}
+		if rc := findRepoCheckpoint(t, rep.Repos, "blank-targets-svc"); rc.PlanSteps != 1 {
+			t.Fatalf("expected blank/comma-only Targets to match migrate unfiltered (PlanSteps=1), got %+v", rc)
+		}
 	})
 }

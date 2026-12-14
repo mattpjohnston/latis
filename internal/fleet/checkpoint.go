@@ -255,12 +255,12 @@ func openConfinedRootNoFollow(stateDir string, create bool) (*os.Root, error) {
 				}
 			}
 		}
+		createdRoot, subOpenErr := ancRoot.OpenRoot(cur)
 		_ = ancRoot.Close()
-
-		dirInfo, statErr = os.Lstat(absDir)
-		if statErr != nil {
-			return nil, fmt.Errorf("stat created fleet state dir %s: %w", absDir, statErr)
+		if subOpenErr != nil {
+			return nil, fmt.Errorf("open created fleet state root %s: %w", absDir, subOpenErr)
 		}
+		return createdRoot, nil
 	} else if statErr != nil {
 		return nil, fmt.Errorf("stat fleet state dir: %w", statErr)
 	}
@@ -503,6 +503,9 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 	pr.StepID = strings.TrimSpace(pr.StepID)
 	if pr.StepID == "" {
 		return false, errors.New("tracked PR step_id is required")
+	}
+	if pr.Wave < 0 || pr.Wave > 3 {
+		return false, fmt.Errorf("invalid PR wave %d (valid: 0..3)", pr.Wave)
 	}
 	if pr.Branch != "" {
 		if err := validateBranchName(pr.Branch); err != nil {

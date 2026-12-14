@@ -121,7 +121,7 @@ func AggregateDocuments(docs []Document) (*Summary, error) {
 		return nil, fmt.Errorf("at least one CBOM document is required")
 	}
 	sortedDocs := append([]Document{}, docs...)
-	sort.Slice(sortedDocs, func(i, j int) bool {
+	sort.SliceStable(sortedDocs, func(i, j int) bool {
 		return sortedDocs[i].Name < sortedDocs[j].Name
 	})
 
