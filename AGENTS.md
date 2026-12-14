@@ -1,6 +1,6 @@
 # Latis repository guide
 
-Latis is a deterministic post-quantum cryptography scanner, pull request downgrade gate, live wire verifier, autonomous migration runner, and portable skill pack.
+Latis is a deterministic post-quantum cryptography scanner, pull request downgrade gate, live wire verifier, autonomous migration runner, multi-repo fleet orchestrator (`latis fleet`), and portable skill pack.
 
 This repository pushes invariants into deterministic tooling first, reserving prose rules only for judgment calls no tool can decide.
 
@@ -14,10 +14,10 @@ Run `./scripts/install-hooks` once per clone to wire `.githooks/pre-commit` (`./
    - Integration & E2E: `cmd/latis/main_test.go`, `internal/bench/` (`./scripts/bench`).
    - Golden snapshots & open-format contracts: `internal/output/{golden,contract}_test.go` (CycloneDX 1.7 CBOM, SARIF 2.1.0, PR Markdown, plan Markdown).
    - Property-based (`testing/quick`), model-based state machine, and differential tests: `internal/policy/{property,model}_test.go`, `internal/scanner/differential_test.go`.
-   - Native fuzzing: `./scripts/fuzz` (`FuzzLoadAuditState`, `FuzzScanFileBytes`, `FuzzParseChallengerVerdict`).
+   - Native fuzzing: `./scripts/fuzz` (`FuzzLoadAuditState`, `FuzzScanFileBytes`, `FuzzParseChallengerVerdict`, `FuzzLoadCheckpoint`, `FuzzLoadManifest`).
    - Mutation testing: `./scripts/mutate` (kills 100% of security-invariant mutants).
-4. **Formal methods**: `formal/policy_invariants.smt2` proves policy monotonicity, cross-file compatibility soundness, audit-state trust-lattice monotonicity, clean-file skip losslessness, and challenger fail-closed soundness via Z3 (`./scripts/verify-formal`).
-5. **Runtime invariants & deterministic simulation**: `model.*.ValidateInvariants()`, `latis verify --loopback`, and seeded simulation tests in `internal/migrate/sim_test.go`.
+4. **Formal methods**: `formal/policy_invariants.smt2` proves policy monotonicity, cross-file compatibility soundness, audit-state trust-lattice monotonicity, clean-file skip losslessness, challenger fail-closed soundness, and fleet budget enforcement, resumable checkpoint soundness, and PR tracking idempotency (Theorem 6) via Z3 (`./scripts/verify-formal`).
+5. **Runtime invariants & deterministic simulation**: `model.*.ValidateInvariants()`, `fleet.Checkpoint.ValidateInvariants()`, `latis verify --loopback`, and seeded simulation tests in `internal/migrate/sim_test.go`.
 6. **Feedback loop**: `./scripts/verify --fast` for sub-10s inner iteration; `./scripts/verify` for the full hermetic gate including reproducible `CGO_ENABLED=0` static build SHA-256 verification and `latis scan . --fail-on-error`.
 7. **Agent judgment & skill evals**: `skills/` contains portable agent guidance only for judgment calls tools cannot decide, verified by `evals/skills_eval_test.go` and `./scripts/eval-skills` (supports `--live --agent <cli>` A/B evaluation).
 
@@ -25,5 +25,5 @@ Run `./scripts/install-hooks` once per clone to wire `.githooks/pre-commit` (`./
 
 - Keep policy thresholds and rule semantics in `internal/policy`, detection in `internal/scanner`, and keep `skills/*.md` concise and free of copied rule lists.
 - Never add a third-party Go dependency unless pure-Go, permissively licensed (MIT, Apache-2.0, BSD), and strictly required for real parsing or protocol work; update the allowlists in `internal/governance/arch_test.go` and `.golangci.yml` only with explicit rationale.
-- When changing policy thresholds, trust-lattice transitions, or challenger resolution logic, update both the Go implementation and `formal/policy_invariants.smt2` in the same change.
+- When changing policy thresholds, trust-lattice transitions, challenger resolution, or fleet budget/checkpoint/PR invariants, update both the Go implementation and `formal/policy_invariants.smt2` in the same change.
 - Run `./scripts/verify` before opening or updating a pull request.

@@ -87,6 +87,12 @@ type rawCBOM struct {
 	} `json:"components"`
 }
 
+// Document holds raw CycloneDX CBOM JSON bytes and a source label for in-memory rollup aggregation.
+type Document struct {
+	Name string
+	Data []byte
+}
+
 // AggregateFiles reads one or more CycloneDX CBOM JSON files and produces an estate rollup.
 func AggregateFiles(paths []string) (*Summary, error) {
 	if len(paths) == 0 {
@@ -95,6 +101,30 @@ func AggregateFiles(paths []string) (*Summary, error) {
 	sortedPaths := append([]string{}, paths...)
 	sort.Strings(sortedPaths)
 
+	docs := make([]Document, 0, len(sortedPaths))
+	for _, p := range sortedPaths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return nil, fmt.Errorf("read CBOM %s: %w", p, err)
+		}
+		docs = append(docs, Document{
+			Name: filepath.Base(p),
+			Data: data,
+		})
+	}
+	return AggregateDocuments(docs)
+}
+
+// AggregateDocuments parses pre-read CycloneDX CBOM JSON documents and produces an estate rollup.
+func AggregateDocuments(docs []Document) (*Summary, error) {
+	if len(docs) == 0 {
+		return nil, fmt.Errorf("at least one CBOM document is required")
+	}
+	sortedDocs := append([]Document{}, docs...)
+	sort.SliceStable(sortedDocs, func(i, j int) bool {
+		return sortedDocs[i].Name < sortedDocs[j].Name
+	})
+
 	summary := &Summary{
 		Repos:         []RepoSummary{},
 		TopVulnerable: []VulnerableAlgoCount{},
@@ -102,22 +132,18 @@ func AggregateFiles(paths []string) (*Summary, error) {
 	}
 	vulnCounts := map[string]int{}
 
-	for _, p := range sortedPaths {
-		data, err := os.ReadFile(p)
-		if err != nil {
-			return nil, fmt.Errorf("read CBOM %s: %w", p, err)
-		}
+	for _, item := range sortedDocs {
 		var doc rawCBOM
-		if err := json.Unmarshal(data, &doc); err != nil {
-			return nil, fmt.Errorf("parse CBOM %s: %w", p, err)
+		if err := json.Unmarshal(item.Data, &doc); err != nil {
+			return nil, fmt.Errorf("parse CBOM %s: %w", item.Name, err)
 		}
 		if doc.BOMFormat != "CycloneDX" {
-			return nil, fmt.Errorf("%s is not a CycloneDX document (bomFormat=%q)", p, doc.BOMFormat)
+			return nil, fmt.Errorf("%s is not a CycloneDX document (bomFormat=%q)", item.Name, doc.BOMFormat)
 		}
 
 		repoName := doc.Metadata.Component.Name
 		if repoName == "" {
-			repoName = filepath.Base(p)
+			repoName = item.Name
 		}
 		rs := RepoSummary{
 			Repo:      repoName,
@@ -131,7 +157,7 @@ func AggregateFiles(paths []string) (*Summary, error) {
 			row := EstateAsset{
 				Repo:       repoName,
 				CommitSHA:  doc.Metadata.Component.Version,
-				SourceCBOM: filepath.Base(p),
+				SourceCBOM: item.Name,
 				BomRef:     c.BOMRef,
 				Name:       c.Name,
 				AssetType:  c.CryptoProperties.AssetType,

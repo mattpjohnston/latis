@@ -89,6 +89,21 @@ linters:
           allow:
             - $gostd
             - github.com/mattpjohnston/latis/skills
+        fleet-boundary:
+          files:
+            - "**/internal/fleet/*.go"
+            - "!**/*_test.go"
+          allow:
+            - $gostd
+            - github.com/mattpjohnston/latis/internal/gitutil
+            - github.com/mattpjohnston/latis/internal/migrate
+            - github.com/mattpjohnston/latis/internal/model
+            - github.com/mattpjohnston/latis/internal/output
+            - github.com/mattpjohnston/latis/internal/plan
+            - github.com/mattpjohnston/latis/internal/policy
+            - github.com/mattpjohnston/latis/internal/probe
+            - github.com/mattpjohnston/latis/internal/rollup
+            - github.com/mattpjohnston/latis/internal/scanner
     forbidigo:
       forbid:
         - pattern: '^fmt\.Print.*$'

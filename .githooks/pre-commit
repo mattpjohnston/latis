@@ -2,4 +2,14 @@
 set -euo pipefail
 
 ROOT="$(git rev-parse --show-toplevel)"
+# Scrub git hook environment variables (GIT_DIR, GIT_INDEX_FILE, GIT_WORK_TREE, etc.)
+# so Go tests that create temporary fixture git repositories cannot inherit the outer repo.
+local_vars="$(git rev-parse --local-env-vars)"
+while IFS= read -r var || [[ -n "$var" ]]; do
+  var="${var%$'\r'}"
+  if [[ -n "$var" ]]; then
+    unset "$var"
+  fi
+done <<< "$local_vars"
+
 exec "$ROOT/scripts/verify" --fast

@@ -1,0 +1,420 @@
+// Package fleet orchestrates multi-repository scanning, endpoint discovery/probing,
+// DuckDB estate CBOM rollup, budgeted wave remediation, resumable checkpoints, and
+// centralized pull request tracking.
+package fleet
+
+import (
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/mattpjohnston/latis/internal/migrate"
+	"github.com/mattpjohnston/latis/internal/rollup"
+)
+
+// DefaultStateDir is the default directory for resumable fleet checkpoints and artifacts.
+const DefaultStateDir = ".latis-fleet"
+
+// CheckpointVersion is the canonical schema version for checkpoint.json.
+const CheckpointVersion = "1"
+
+// ManifestVersion is the canonical schema version for fleet manifest JSON files.
+const ManifestVersion = "1"
+
+// RepoStatus captures the lifecycle state of one repository in a fleet run.
+type RepoStatus string
+
+// Supported RepoStatus values.
+const (
+	RepoPending        RepoStatus = "pending"
+	RepoCompleted      RepoStatus = "completed"
+	RepoBudgetDeferred RepoStatus = "budget_deferred"
+	RepoPlateau        RepoStatus = "plateau"
+	RepoFailed         RepoStatus = "failed"
+)
+
+// IsValid reports whether s is a defined RepoStatus value.
+func (s RepoStatus) IsValid() bool {
+	switch s {
+	case RepoPending, RepoCompleted, RepoBudgetDeferred, RepoPlateau, RepoFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+// PRStatus captures the lifecycle state of a centralized tracked remediation PR or branch.
+type PRStatus string
+
+// Supported PRStatus values.
+const (
+	PRStatusLocalBranch PRStatus = "local_branch"
+	PRStatusOpened      PRStatus = "opened"
+	PRStatusMerged      PRStatus = "merged"
+	PRStatusClosed      PRStatus = "closed"
+)
+
+// IsValid reports whether s is a defined PRStatus value.
+func (s PRStatus) IsValid() bool {
+	switch s {
+	case PRStatusLocalBranch, PRStatusOpened, PRStatusMerged, PRStatusClosed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Manifest declares a multi-repository fleet for deterministic orchestration.
+type Manifest struct {
+	Version    string       `json:"version"`
+	Name       string       `json:"name,omitempty"`
+	Policy     string       `json:"policy,omitempty"`
+	BaseBranch string       `json:"base_branch,omitempty"`
+	Repos      []RepoTarget `json:"repos"`
+}
+
+// RepoTarget defines one repository managed inside a fleet manifest.
+type RepoTarget struct {
+	ID         string   `json:"id"`
+	Path       string   `json:"path"`
+	BaseBranch string   `json:"base_branch,omitempty"`
+	Policy     string   `json:"policy,omitempty"`
+	Priority   int      `json:"priority,omitempty"`
+	Tags       []string `json:"tags,omitempty"`
+	Wave       int      `json:"wave,omitempty"`
+	Targets    []string `json:"targets,omitempty"`
+}
+
+// Budget bounds fleet-scale migration blast radius across repositories, waves, steps, and open PRs.
+// Zero means unbounded for that dimension (except MaxWave where 0 means all waves 1..3).
+type Budget struct {
+	MaxWave    int `json:"max_wave,omitempty"`
+	MaxRepos   int `json:"max_repos,omitempty"`
+	MaxSteps   int `json:"max_steps,omitempty"`
+	MaxOpenPRs int `json:"max_open_prs,omitempty"`
+}
+
+// Validate checks Budget bounds at the system boundary.
+func (b Budget) Validate() error {
+	if b.MaxWave < 0 || b.MaxWave > 3 {
+		return fmt.Errorf("invalid --max-wave %d (valid: 0..3)", b.MaxWave)
+	}
+	if b.MaxRepos < 0 {
+		return fmt.Errorf("invalid --max-repos %d (must be >= 0)", b.MaxRepos)
+	}
+	if b.MaxSteps < 0 {
+		return fmt.Errorf("invalid --max-steps %d (must be >= 0)", b.MaxSteps)
+	}
+	if b.MaxOpenPRs < 0 {
+		return fmt.Errorf("invalid --max-open-prs %d (must be >= 0)", b.MaxOpenPRs)
+	}
+	return nil
+}
+
+// BudgetUsage records actual budget consumption during a fleet run.
+type BudgetUsage struct {
+	ReposMigrated int `json:"repos_migrated"`
+	StepsExecuted int `json:"steps_executed"`
+	PRsOpened     int `json:"prs_opened"`
+	ReposDeferred int `json:"repos_deferred"`
+}
+
+// ScanSummary records deterministic static scan metrics and artifact paths for one repository.
+type ScanSummary struct {
+	FilesScanned   int    `json:"files_scanned"`
+	ActiveFindings int    `json:"active_findings"`
+	ErrorFindings  int    `json:"error_findings"`
+	AuditSkipped   int    `json:"audit_skipped,omitempty"`
+	AssetsCount    int    `json:"assets_count"`
+	CBOMPath       string `json:"cbom_path,omitempty"`
+	SARIFPath      string `json:"sarif_path,omitempty"`
+}
+
+// ProbeSummary records endpoint discovery and optional live probe results for one repository.
+type ProbeSummary struct {
+	EndpointsDiscovered int    `json:"endpoints_discovered"`
+	TargetsProbed       int    `json:"targets_probed,omitempty"`
+	Reachable           int    `json:"reachable,omitempty"`
+	Unreachable         int    `json:"unreachable,omitempty"`
+	CBOMPath            string `json:"cbom_path,omitempty"`
+}
+
+// MigrateSummary records bounded remediation metrics for one repository.
+type MigrateSummary struct {
+	Runner        string `json:"runner,omitempty"`
+	Challenger    string `json:"challenger,omitempty"`
+	DryRun        bool   `json:"dry_run,omitempty"`
+	StepsTotal    int    `json:"steps_total"`
+	StepsVerified int    `json:"steps_verified"`
+	StepsDryRun   int    `json:"steps_dry_run,omitempty"`
+	StepsPlateau  int    `json:"steps_plateau,omitempty"`
+	StepsFailed   int    `json:"steps_failed,omitempty"`
+	StepsSkipped  int    `json:"steps_skipped,omitempty"`
+	ReportPath    string `json:"report_path,omitempty"`
+}
+
+// RepoCheckpoint persists the resumable per-repository orchestration state.
+type RepoCheckpoint struct {
+	RepoID           string          `json:"repo_id"`
+	RepoPath         string          `json:"repo_path"`
+	BaseBranch       string          `json:"base_branch"`
+	Policy           string          `json:"policy"`
+	Priority         int             `json:"priority,omitempty"`
+	Tags             []string        `json:"tags,omitempty"`
+	HeadSHA          string          `json:"head_sha,omitempty"`
+	StalledHeadSHA   string          `json:"stalled_head_sha,omitempty"`
+	Status           RepoStatus      `json:"status"`
+	ResumedFromCache bool            `json:"resumed_from_cache,omitempty"`
+	Scan             *ScanSummary    `json:"scan,omitempty"`
+	Probe            *ProbeSummary   `json:"probe,omitempty"`
+	PlanSteps        int             `json:"plan_steps"`
+	WaveCounts       map[int]int     `json:"wave_counts,omitempty"`
+	Migrate          *MigrateSummary `json:"migrate,omitempty"`
+	Error            string          `json:"error,omitempty"`
+	UpdatedAt        string          `json:"updated_at"`
+}
+
+// TrackedPR records one verified remediation branch or pull request tracked centrally across the fleet.
+type TrackedPR struct {
+	Key             string   `json:"key"`
+	RepoID          string   `json:"repo_id"`
+	RepoPath        string   `json:"repo_path"`
+	StepID          string   `json:"step_id"`
+	Wave            int      `json:"wave"`
+	Branch          string   `json:"branch"`
+	BaseBranch      string   `json:"base_branch"`
+	CommitSHA       string   `json:"commit_sha,omitempty"`
+	VerifiedTreeSHA string   `json:"verified_tree_sha,omitempty"`
+	PRURL           string   `json:"pr_url,omitempty"`
+	Status          PRStatus `json:"status"`
+	UpdatedAt       string   `json:"updated_at"`
+}
+
+// RollupArtifacts holds the multi-repo CycloneDX estate rollup and DuckDB SQL paths.
+type RollupArtifacts struct {
+	Summary     *rollup.Summary `json:"summary,omitempty"`
+	NDJSONPath  string          `json:"ndjson_path,omitempty"`
+	SQLPath     string          `json:"sql_path,omitempty"`
+	SummaryPath string          `json:"summary_path,omitempty"`
+	CBOMFiles   []string        `json:"cbom_files,omitempty"`
+}
+
+// Checkpoint is the atomic, resumable fleet state persisted at <state-dir>/checkpoint.json.
+type Checkpoint struct {
+	Version        string                    `json:"version"`
+	FleetName      string                    `json:"fleet_name,omitempty"`
+	Policy         string                    `json:"policy,omitempty"`
+	StateDir       string                    `json:"state_dir,omitempty"`
+	MigrateEnabled bool                      `json:"migrate_enabled,omitempty"`
+	DryRun         bool                      `json:"dry_run,omitempty"`
+	CreatedAt      string                    `json:"created_at,omitempty"`
+	UpdatedAt      string                    `json:"updated_at,omitempty"`
+	Budget         Budget                    `json:"budget"`
+	Usage          BudgetUsage               `json:"usage"`
+	Repos          map[string]RepoCheckpoint `json:"repos"`
+	PRs            map[string]TrackedPR      `json:"prs"`
+	Rollup         *RollupArtifacts          `json:"rollup,omitempty"`
+}
+
+// Options configures a `latis fleet run` orchestration pass.
+type Options struct {
+	ManifestPath      string
+	ReposDir          string
+	RepoPaths         []string
+	Tags              []string
+	FleetName         string
+	StateDir          string
+	Resume            bool
+	PolicyName        string
+	BaseBranch        string
+	IncludeTests      bool
+	UseAuditState     bool
+	SaveAuditState    bool
+	DiscoverEndpoints bool
+	ProbeLive         bool
+	ProbeInsecure     bool
+	ProbeTimeout      time.Duration
+	ProbeConcurrency  int
+	Migrate           bool
+	DryRun            bool
+	Budget            Budget
+	MaxRetries        int
+	AgentTimeout      time.Duration
+	OpenPRs           bool
+	InstallGate       bool
+	Agent             string
+	AgentCmd          string
+	Model             string
+	Challenger        string
+	ChallengerCmd     string
+	ChallengerModel   string
+	PromptFile        string
+	FailFast          bool
+	Version           string
+	Progress          io.Writer
+
+	// Optional dependency hooks for hermetic testing. Nil uses standard OS defaults.
+	Runner           migrate.AgentRunner
+	ChallengerRunner migrate.AgentRunner
+	LookPath         func(file string) (string, error)
+	Getenv           func(key string) string
+	Now              func() time.Time
+}
+
+// Summary aggregates portfolio counts across all fleet repositories and tracked PRs.
+type Summary struct {
+	TotalRepos          int     `json:"total_repos"`
+	Completed           int     `json:"completed"`
+	Resumed             int     `json:"resumed"`
+	BudgetDeferred      int     `json:"budget_deferred"`
+	Plateau             int     `json:"plateau"`
+	Failed              int     `json:"failed"`
+	Pending             int     `json:"pending"`
+	TotalFindings       int     `json:"total_findings"`
+	ErrorFindings       int     `json:"error_findings"`
+	EndpointsDiscovered int     `json:"endpoints_discovered"`
+	TotalTrackedPRs     int     `json:"total_tracked_prs"`
+	OpenedPRs           int     `json:"opened_prs"`
+	LocalBranches       int     `json:"local_branches"`
+	MergedPRs           int     `json:"merged_prs"`
+	ClosedPRs           int     `json:"closed_prs"`
+	EstateReadinessPct  float64 `json:"estate_readiness_pct"`
+}
+
+// Report is the structured JSON output of `latis fleet run` and `latis fleet status`.
+type Report struct {
+	FleetName      string           `json:"fleet_name"`
+	StateDir       string           `json:"state_dir"`
+	Policy         string           `json:"policy"`
+	Resumed        bool             `json:"resumed"`
+	MigrateEnabled bool             `json:"migrate_enabled"`
+	DryRun         bool             `json:"dry_run,omitempty"`
+	Budget         Budget           `json:"budget"`
+	Usage          BudgetUsage      `json:"usage"`
+	Summary        Summary          `json:"summary"`
+	Repos          []RepoCheckpoint `json:"repos"`
+	PRs            []TrackedPR      `json:"prs"`
+	Rollup         *RollupArtifacts `json:"rollup,omitempty"`
+	ElapsedMS      float64          `json:"elapsed_ms,omitempty"`
+}
+
+// HasFailures reports whether any repository failed or hit a plateau stop.
+// Budget-deferred repositories are expected resumable outcomes, not failures.
+func (r *Report) HasFailures() bool {
+	if r == nil {
+		return false
+	}
+	return r.Summary.Failed > 0 || r.Summary.Plateau > 0
+}
+
+// RenderMarkdown formats a fleet orchestration Report for human-readable CLI output.
+func RenderMarkdown(r *Report) string {
+	var b strings.Builder
+	mode := "inventory"
+	if r.MigrateEnabled {
+		if r.DryRun {
+			mode = "migrate dry-run"
+		} else {
+			mode = "migrate"
+		}
+	}
+	fmt.Fprintf(&b, "# Latis Fleet Report (%s)\n\n", mode)
+	fmt.Fprintf(&b, "- Fleet: `%s`\n", r.FleetName)
+	fmt.Fprintf(&b, "- Policy: `%s`\n", r.Policy)
+	fmt.Fprintf(&b, "- State directory: `%s`\n", r.StateDir)
+	fmt.Fprintf(&b, "- Repositories: %d total (%d completed, %d resumed, %d budget-deferred, %d plateau, %d failed)\n",
+		r.Summary.TotalRepos, r.Summary.Completed, r.Summary.Resumed, r.Summary.BudgetDeferred, r.Summary.Plateau, r.Summary.Failed)
+	fmt.Fprintf(&b, "- Findings: %d active (%d error), %d discovered endpoints\n",
+		r.Summary.TotalFindings, r.Summary.ErrorFindings, r.Summary.EndpointsDiscovered)
+	if r.Rollup != nil && r.Rollup.Summary != nil {
+		fmt.Fprintf(&b, "- Estate readiness: %.1f%% (%d assets across %d CBOMs)\n",
+			r.Rollup.Summary.ReadinessPct, r.Rollup.Summary.TotalAssets, r.Rollup.Summary.TotalRepos)
+		if r.Rollup.SQLPath != "" {
+			fmt.Fprintf(&b, "- DuckDB estate SQL: `%s` (NDJSON: `%s`)\n", r.Rollup.SQLPath, r.Rollup.NDJSONPath)
+		}
+	}
+	if r.MigrateEnabled || r.Summary.TotalTrackedPRs > 0 {
+		fmt.Fprintf(&b, "- Budget usage: repos=%d steps=%d opened_prs=%d deferred=%d\n",
+			r.Usage.ReposMigrated, r.Usage.StepsExecuted, r.Usage.PRsOpened, r.Usage.ReposDeferred)
+		fmt.Fprintf(&b, "- Tracked PRs: %d total (%d opened, %d local branches, %d merged, %d closed)\n",
+			r.Summary.TotalTrackedPRs, r.Summary.OpenedPRs, r.Summary.LocalBranches, r.Summary.MergedPRs, r.Summary.ClosedPRs)
+	}
+	b.WriteString("\n")
+
+	if len(r.Repos) == 0 {
+		b.WriteString("No repositories matched the fleet manifest or filters.\n")
+		return b.String()
+	}
+
+	b.WriteString("| Repo | Status | Findings (Err) | Endpoints | Plan Steps | Migrate | Details |\n")
+	b.WriteString("| --- | --- | --- | --- | --- | --- | --- |\n")
+	for _, repo := range r.Repos {
+		findingsCol := "0 (0)"
+		if repo.Scan != nil {
+			findingsCol = fmt.Sprintf("%d (%d)", repo.Scan.ActiveFindings, repo.Scan.ErrorFindings)
+		}
+		endpoints := 0
+		if repo.Probe != nil {
+			endpoints = repo.Probe.EndpointsDiscovered
+		}
+		migCol := "-"
+		if repo.Migrate != nil {
+			migCol = fmt.Sprintf("%d/%d ok", repo.Migrate.StepsVerified, repo.Migrate.StepsTotal)
+			if repo.Migrate.DryRun {
+				migCol = fmt.Sprintf("%d dry-run", repo.Migrate.StepsDryRun)
+			}
+		}
+		detail := repo.Error
+		if detail == "" && repo.ResumedFromCache {
+			detail = "resumed from checkpoint"
+		}
+		if detail == "" && repo.Status == RepoBudgetDeferred {
+			detail = "deferred by wave/step/PR budget"
+		}
+		fmt.Fprintf(&b, "| `%s` | `%s` | %s | %d | %d | %s | %s |\n",
+			repo.RepoID, repo.Status, findingsCol, endpoints, repo.PlanSteps, migCol, detail)
+	}
+
+	if len(r.PRs) > 0 {
+		b.WriteString("\n## Centralized PR Tracker\n\n")
+		b.WriteString(RenderPRsMarkdown(r.PRs))
+	}
+
+	return b.String()
+}
+
+// RenderPRsMarkdown renders the centralized fleet PR table.
+func RenderPRsMarkdown(prs []TrackedPR) string {
+	if len(prs) == 0 {
+		return "No tracked branches or pull requests.\n"
+	}
+	sorted := append([]TrackedPR{}, prs...)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].RepoID != sorted[j].RepoID {
+			return sorted[i].RepoID < sorted[j].RepoID
+		}
+		if sorted[i].Wave != sorted[j].Wave {
+			return sorted[i].Wave < sorted[j].Wave
+		}
+		return sorted[i].StepID < sorted[j].StepID
+	})
+
+	var b strings.Builder
+	b.WriteString("| Repo | Wave | Step | Branch -> Base | Status | PR / Commit |\n")
+	b.WriteString("| --- | --- | --- | --- | --- | --- |\n")
+	for _, pr := range sorted {
+		ref := pr.PRURL
+		if ref == "" && pr.CommitSHA != "" {
+			sha := pr.CommitSHA
+			if len(sha) > 8 {
+				sha = sha[:8]
+			}
+			ref = "`" + sha + "`"
+		}
+		fmt.Fprintf(&b, "| `%s` | %d | `%s` | `%s` -> `%s` | `%s` | %s |\n",
+			pr.RepoID, pr.Wave, pr.StepID, pr.Branch, pr.BaseBranch, pr.Status, ref)
+	}
+	return b.String()
+}

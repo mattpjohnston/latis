@@ -14,6 +14,7 @@ import (
 
 	"github.com/mattpjohnston/latis/internal/adapters"
 	"github.com/mattpjohnston/latis/internal/diffgate"
+	"github.com/mattpjohnston/latis/internal/fleet"
 	"github.com/mattpjohnston/latis/internal/migrate"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/output"
@@ -58,6 +59,10 @@ func run(args []string) int {
 		migrateCtx, migrateCancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer migrateCancel()
 		exitCode, err = runMigrate(migrateCtx, args[1:])
+	case "fleet":
+		fleetCtx, fleetCancel := context.WithTimeout(context.Background(), 2*time.Hour)
+		defer fleetCancel()
+		exitCode, err = runFleet(fleetCtx, args[1:])
 	case "init":
 		exitCode, err = runInit(args[1:])
 	case "feedback":
@@ -101,6 +106,7 @@ Usage:
   latis probe [targets...]       Probe live TLS, SSH, and JWKS/OIDC endpoints (or --discover <path>) into CycloneDX 1.7 CBOM and SARIF 2.1.0
   latis plan [path] [flags]      Build dependency-ordered stacked-PR and infra remediation plan
   latis migrate [path] [flags]   Execute bounded, adversarially verified wave remediation steps
+  latis fleet <run|status|prs>   Orchestrate scan, probe, DuckDB rollup, and budgeted migrate across multiple repos
   latis init [path] [flags]      Generate thin adapters (agentskills, codex, claude, agy, copilot, github-actions, gitlab, grok-build)
   latis rollup [files...]        Aggregate multi-repo CycloneDX CBOMs into estate summary, NDJSON, and DuckDB SQL
   latis feedback set [flags]     Record 3-state human triage or waiver in .latis/feedback.json
@@ -863,6 +869,245 @@ func runRollup(args []string) (int, error) {
 
 	writeJSON(sum)
 	return 0, nil
+}
+
+func runFleet(ctx context.Context, args []string) (int, error) {
+	if len(args) == 0 {
+		return 2, fmt.Errorf("usage: latis fleet <run|status|prs> [flags]")
+	}
+	switch args[0] {
+	case "-h", "--help", "help":
+		fmt.Fprintln(os.Stderr, `Usage:
+  latis fleet run [flags]      Orchestrate scan, probe --discover, DuckDB rollup, and optional budgeted migrate across multiple repos
+  latis fleet status [flags]   Inspect resumable checkpoint summary, repo states, and estate readiness
+  latis fleet prs [flags]      List centrally tracked remediation branches and pull requests across the fleet`)
+		return 0, nil
+
+	case "run":
+		fs := flag.NewFlagSet("fleet run", flag.ContinueOnError)
+		manifestPath := fs.String("manifest", "", "path to fleet manifest JSON file")
+		reposDir := fs.String("repos-dir", "", "directory containing child git repositories to auto-discover")
+		reposCSV := fs.String("repos", "", "comma-separated local repository paths")
+		tagsCSV := fs.String("tags", "", "optional comma-separated manifest repo tags filter")
+		fleetName := fs.String("name", "", "optional fleet name label (defaults to manifest name or \"latis-fleet\")")
+		stateDir := fs.String("state-dir", fleet.DefaultStateDir, "directory for resumable checkpoint, CBOMs, SARIFs, and DuckDB estate SQL")
+		resume := fs.Bool("resume", false, "resume from existing checkpoint in --state-dir, skipping unchanged completed repos")
+		polName := fs.String("policy", "", "default policy profile (overrides manifest default; per-repo manifest policy takes precedence)")
+		baseBranch := fs.String("base", "", "default base git branch (defaults to manifest base_branch or \"main\")")
+		includeTests := fs.Bool("include-tests", false, "include findings in test files")
+		useAuditState := fs.Bool("use-audit-state", false, "skip unchanged clean non-asset files recorded in each repo's .latis/audit-state.json")
+		saveAuditState := fs.Bool("save-audit-state", false, "persist coverage ledger in each repo's .latis/audit-state.json (inventory/dry-run only)")
+		discoverEndpoints := fs.Bool("discover", true, "run zero-config endpoint discovery per repo")
+		probeLive := fs.Bool("probe-live", false, "dial discovered live TLS/SSH/JWKS endpoints per repo")
+		probeInsecure := fs.Bool("probe-insecure", false, "skip TLS cert verification when --probe-live is set")
+		probeTimeout := fs.Duration("probe-timeout", 5*time.Second, "per-endpoint dial timeout when --probe-live is set")
+		probeConcurrency := fs.Int("probe-concurrency", 8, "concurrent live probes per repo when --probe-live is set")
+		doMigrate := fs.Bool("migrate", false, "execute wave-budgeted autonomous remediation across candidate repositories")
+		dryRun := fs.Bool("dry-run", false, "emit remediation plans and briefs without editing files or creating branches")
+		maxWave := fs.Int("max-wave", 0, "global wave ceiling (0 = all waves 1..3; 1..3 caps remediation wave)")
+		maxRepos := fs.Int("max-repos", 0, "maximum repositories to migrate in this run (0 = unlimited)")
+		maxSteps := fs.Int("max-steps", 0, "maximum total migration steps to execute across the fleet in this run (0 = unlimited)")
+		maxOpenPRs := fs.Int("max-open-prs", 0, "maximum open PRs across the fleet when --open-prs is set (0 = unlimited)")
+		maxRetries := fs.Int("max-retries", migrate.DefaultMaxRetries, "maximum retries per migration step before plateau stop")
+		agentTimeout := fs.Duration("agent-timeout", migrate.DefaultAgentTimeout, "per-attempt timeout for each agent invocation")
+		openPRs := fs.Bool("open-prs", false, "open pull requests with gh pr create on verified migration steps")
+		installGate := fs.Bool("install-gate", false, "install the Latis PR downgrade gate on pqc/install-gate per migrated repo")
+		agent := fs.String("agent", "auto", "agent runner (auto | claude | codex | opencode | agy | pi | byok | openai | anthropic)")
+		agentCmd := fs.String("agent-cmd", "", "custom agent command template (placeholders: {prompt_file}, {prompt}, {repo}, {step}, {wave}, {branch}, {base}, {model})")
+		modelName := fs.String("model", "", "optional model override for the agent runner or BYOK API")
+		challenger := fs.String("challenger", "", "optional fresh-context adversarial challenger agent (claude | codex | opencode | agy | pi | byok | openai | anthropic)")
+		challengerCmd := fs.String("challenger-cmd", "", "optional custom adversarial challenger command template (placeholders: {prompt_file}, {prompt}, {repo}, {step}, {wave}, {branch}, {base}, {model})")
+		challengerModel := fs.String("challenger-model", "", "optional model override for the adversarial challenger agent")
+		promptFile := fs.String("prompt-file", "", "optional Markdown prompt override layered on each migrated repo")
+		failFast := fs.Bool("fail-fast", false, "stop processing remaining repos after the first failed or plateaued repo")
+		reportPath := fs.String("report", "", "write full structured JSON fleet report to path")
+		jsonOut := fs.Bool("json", true, "print structured JSON fleet report to stdout (false prints Markdown)")
+
+		if err := fs.Parse(args[1:]); err != nil {
+			return 2, err
+		}
+		if fs.NArg() > 0 {
+			return 2, fmt.Errorf("unexpected positional arguments to fleet run: %v", fs.Args())
+		}
+		if *maxWave < 0 || *maxWave > 3 {
+			return 2, fmt.Errorf("invalid --max-wave %d (valid: 0..3)", *maxWave)
+		}
+		if *maxRepos < 0 || *maxSteps < 0 || *maxOpenPRs < 0 {
+			return 2, fmt.Errorf("--max-repos, --max-steps, and --max-open-prs must be >= 0")
+		}
+		if *maxRetries < 0 {
+			return 2, fmt.Errorf("invalid --max-retries %d (must be >= 0)", *maxRetries)
+		}
+		if *agentTimeout <= 0 {
+			return 2, fmt.Errorf("invalid --agent-timeout %s (must be > 0)", *agentTimeout)
+		}
+		if *probeTimeout <= 0 {
+			return 2, fmt.Errorf("invalid --probe-timeout %s (must be > 0)", *probeTimeout)
+		}
+		if *probeConcurrency <= 0 {
+			return 2, fmt.Errorf("invalid --probe-concurrency %d (must be > 0)", *probeConcurrency)
+		}
+		if *probeLive && !*discoverEndpoints {
+			return 2, fmt.Errorf("--probe-live requires --discover=true")
+		}
+		if *probeInsecure && !*probeLive {
+			return 2, fmt.Errorf("--probe-insecure requires --probe-live")
+		}
+		if (*openPRs || *installGate) && !*doMigrate {
+			return 2, fmt.Errorf("--open-prs and --install-gate require --migrate")
+		}
+		if strings.TrimSpace(*polName) != "" {
+			if _, err := policy.Default(*polName); err != nil {
+				return 2, err
+			}
+		}
+		if strings.TrimSpace(*challenger) != "" && strings.TrimSpace(*challengerCmd) != "" {
+			return 2, fmt.Errorf("--challenger and --challenger-cmd are mutually exclusive")
+		}
+		if strings.TrimSpace(*challengerModel) != "" && strings.TrimSpace(*challenger) == "" && strings.TrimSpace(*challengerCmd) == "" {
+			return 2, fmt.Errorf("--challenger-model requires --challenger or --challenger-cmd")
+		}
+		if *saveAuditState && *doMigrate && !*dryRun {
+			return 2, fmt.Errorf("--save-audit-state cannot be combined with non-dry-run --migrate")
+		}
+
+		var repoPaths []string
+		for _, tok := range strings.Split(*reposCSV, ",") {
+			if tok = strings.TrimSpace(tok); tok != "" {
+				repoPaths = append(repoPaths, tok)
+			}
+		}
+		if strings.TrimSpace(*manifestPath) == "" && strings.TrimSpace(*reposDir) == "" && len(repoPaths) == 0 {
+			return 2, fmt.Errorf("fleet run requires at least one of --manifest, --repos-dir, or --repos")
+		}
+		var tags []string
+		for _, tok := range strings.Split(*tagsCSV, ",") {
+			if tok = strings.TrimSpace(tok); tok != "" {
+				tags = append(tags, tok)
+			}
+		}
+
+		var progress io.Writer
+		if !*dryRun {
+			progress = os.Stderr
+		}
+
+		rep, err := fleet.Run(ctx, fleet.Options{
+			ManifestPath:      *manifestPath,
+			ReposDir:          *reposDir,
+			RepoPaths:         repoPaths,
+			Tags:              tags,
+			FleetName:         *fleetName,
+			StateDir:          *stateDir,
+			Resume:            *resume,
+			PolicyName:        *polName,
+			BaseBranch:        *baseBranch,
+			IncludeTests:      *includeTests,
+			UseAuditState:     *useAuditState,
+			SaveAuditState:    *saveAuditState,
+			DiscoverEndpoints: *discoverEndpoints,
+			ProbeLive:         *probeLive,
+			ProbeInsecure:     *probeInsecure,
+			ProbeTimeout:      *probeTimeout,
+			ProbeConcurrency:  *probeConcurrency,
+			Migrate:           *doMigrate,
+			DryRun:            *dryRun,
+			Budget: fleet.Budget{
+				MaxWave:    *maxWave,
+				MaxRepos:   *maxRepos,
+				MaxSteps:   *maxSteps,
+				MaxOpenPRs: *maxOpenPRs,
+			},
+			MaxRetries:      *maxRetries,
+			AgentTimeout:    *agentTimeout,
+			OpenPRs:         *openPRs,
+			InstallGate:     *installGate,
+			Agent:           *agent,
+			AgentCmd:        *agentCmd,
+			Model:           *modelName,
+			Challenger:      *challenger,
+			ChallengerCmd:   *challengerCmd,
+			ChallengerModel: *challengerModel,
+			PromptFile:      *promptFile,
+			FailFast:        *failFast,
+			Version:         version,
+			Progress:        progress,
+		})
+		if err != nil {
+			return 1, err
+		}
+
+		if *reportPath != "" {
+			b, marshalErr := json.MarshalIndent(rep, "", "  ")
+			if marshalErr != nil {
+				return 1, fmt.Errorf("marshal fleet report: %w", marshalErr)
+			}
+			b = append(b, '\n')
+			if writeErr := os.WriteFile(*reportPath, b, 0o600); writeErr != nil {
+				return 1, writeErr
+			}
+		}
+
+		if *jsonOut {
+			writeJSON(rep)
+		} else {
+			fmt.Print(fleet.RenderMarkdown(rep))
+		}
+		if rep.HasFailures() {
+			return 1, nil
+		}
+		return 0, nil
+
+	case "status":
+		fs := flag.NewFlagSet("fleet status", flag.ContinueOnError)
+		stateDir := fs.String("state-dir", fleet.DefaultStateDir, "fleet state directory containing checkpoint.json")
+		jsonOut := fs.Bool("json", true, "print structured JSON status to stdout (false prints Markdown)")
+		if err := fs.Parse(args[1:]); err != nil {
+			return 2, err
+		}
+		if fs.NArg() > 0 {
+			return 2, fmt.Errorf("unexpected positional arguments to fleet status: %v", fs.Args())
+		}
+		rep, err := fleet.Status(*stateDir)
+		if err != nil {
+			return 1, err
+		}
+		if *jsonOut {
+			writeJSON(rep)
+		} else {
+			fmt.Print(fleet.RenderMarkdown(rep))
+		}
+		return 0, nil
+
+	case "prs":
+		fs := flag.NewFlagSet("fleet prs", flag.ContinueOnError)
+		stateDir := fs.String("state-dir", fleet.DefaultStateDir, "fleet state directory containing checkpoint.json")
+		statusFilter := fs.String("status", "all", "filter PRs by status (all | local_branch | opened | merged | closed)")
+		jsonOut := fs.Bool("json", true, "print JSON PR list to stdout (false prints Markdown table)")
+		if err := fs.Parse(args[1:]); err != nil {
+			return 2, err
+		}
+		if fs.NArg() > 0 {
+			return 2, fmt.Errorf("unexpected positional arguments to fleet prs: %v", fs.Args())
+		}
+		filter := strings.ToLower(strings.TrimSpace(*statusFilter))
+		if filter != "" && filter != "all" && !fleet.PRStatus(filter).IsValid() {
+			return 2, fmt.Errorf("invalid --status %q (valid: all, local_branch, opened, merged, closed)", *statusFilter)
+		}
+		prs, err := fleet.ListPRs(*stateDir, filter)
+		if err != nil {
+			return 1, err
+		}
+		if *jsonOut {
+			writeJSON(prs)
+		} else {
+			fmt.Print(fleet.RenderPRsMarkdown(prs))
+		}
+		return 0, nil
+
+	default:
+		return 2, fmt.Errorf("unknown fleet subcommand %q (valid: run, status, prs)", args[0])
+	}
 }
 
 func writeScanArtifacts(res *model.ScanResult, cbomPath, sarifPath string) error {
