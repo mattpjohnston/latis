@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -386,18 +387,75 @@ func verifyTraefikTOMLHardeningIdentity(rel string, baseBytes, headBytes []byte,
 	return verifyTraefikRouterIdentity(rel, baseData, headData)
 }
 
+func traefikIngressRouteKey(rt traefikIngressRouteEntry) string {
+	return rt.Match + "\x00" + strings.Join(rt.Services, "\x1f")
+}
+
 func verifyTraefikRouterIdentity(rel string, baseData, headData traefikHardeningData) string {
-	headRouters := make(map[string]bool, len(headData.Routers))
+	headDynamic := make(map[string]traefikHardeningRouter, len(headData.Routers))
 	for _, r := range headData.Routers {
-		headRouters[strings.ToLower(strings.TrimSpace(r.Name))] = true
+		if r.IsCRDRoute {
+			continue
+		}
+		headDynamic[strings.ToLower(strings.TrimSpace(r.Name))] = r
 	}
 	for _, r := range baseData.Routers {
-		if traefikRouterIsProtected(r, baseData) {
+		if r.IsCRDRoute || traefikRouterIsProtected(r, baseData) {
 			continue
 		}
 		key := strings.ToLower(strings.TrimSpace(r.Name))
-		if !headRouters[key] {
+		h, ok := headDynamic[key]
+		if !ok {
 			return fmt.Sprintf("%s dropped Traefik router %q instead of adding rateLimit middleware during remediation", rel, r.Name)
+		}
+		if normalizeTraefikRule(h.Rule) != normalizeTraefikRule(r.Rule) {
+			return fmt.Sprintf("%s modified Traefik router %q rule (%q -> %q) during remediation", rel, r.Name, r.Rule, h.Rule)
+		}
+		if normalizeTraefikService(h.Service) != normalizeTraefikService(r.Service) {
+			return fmt.Sprintf("%s modified Traefik router %q service (%q -> %q) during remediation", rel, r.Name, r.Service, h.Service)
+		}
+		bEP := normalizeTraefikEntryPoints(r.EntryPoints)
+		hEP := normalizeTraefikEntryPoints(h.EntryPoints)
+		if !slices.Equal(bEP, hEP) {
+			return fmt.Sprintf("%s modified Traefik router %q entryPoints (%v -> %v) during remediation", rel, r.Name, bEP, hEP)
+		}
+	}
+
+	headIRs := make(map[k8sObjKey]traefikIngressRouteSig, len(headData.IngressRoutes))
+	for _, ir := range headData.IngressRoutes {
+		headIRs[k8sObjKey{kind: "ingressroute", namespace: ir.Namespace, name: ir.Name}] = ir
+	}
+	for _, bIR := range baseData.IngressRoutes {
+		hasUnprotected := false
+		for _, rt := range bIR.Routes {
+			if !traefikRouterIsProtected(traefikHardeningRouter{Middlewares: rt.Middlewares}, baseData) {
+				hasUnprotected = true
+				break
+			}
+		}
+		if !hasUnprotected {
+			continue
+		}
+		irKey := k8sObjKey{kind: "ingressroute", namespace: bIR.Namespace, name: bIR.Name}
+		hIR, ok := headIRs[irKey]
+		if !ok {
+			return fmt.Sprintf("%s dropped Traefik IngressRoute %q during remediation", rel, bIR.Name)
+		}
+		if !slices.Equal(bIR.EntryPoints, hIR.EntryPoints) {
+			return fmt.Sprintf("%s modified Traefik IngressRoute %q entryPoints (%v -> %v) during remediation", rel, bIR.Name, bIR.EntryPoints, hIR.EntryPoints)
+		}
+		baseCounts := make(map[string]int, len(bIR.Routes))
+		for _, rt := range bIR.Routes {
+			baseCounts[traefikIngressRouteKey(rt)]++
+		}
+		headCounts := make(map[string]int, len(hIR.Routes))
+		for _, rt := range hIR.Routes {
+			headCounts[traefikIngressRouteKey(rt)]++
+		}
+		for _, rk := range sortedCountMapKeys(baseCounts) {
+			if headCounts[rk] < baseCounts[rk] {
+				return fmt.Sprintf("%s modified or dropped route match/services on Traefik IngressRoute %q during remediation", rel, bIR.Name)
+			}
 		}
 	}
 	return ""
@@ -834,6 +892,7 @@ func extractTFHardeningBlocks(rel string, src []byte) map[string]tfHardeningBloc
 	root := tree.RootNode()
 	allowPositive := !root.HasError() && !hclTreeHasDuplicateAttrs(root, lang, src)
 	scope := hclEvalScope{locals: collectTFFileLocals(root, lang, src)}
+	localExprs := collectTFLocalExprs(root, lang, src)
 	wafIdx := newHardeningWAFIndex()
 	collectTFWAFAssociationsFromRoot(rel, root, lang, src, wafIdx)
 	emptyExempts := newFileExemptionCache(nil)
@@ -874,22 +933,26 @@ func extractTFHardeningBlocks(rel string, src []byte) map[string]tfHardeningBloc
 				tmpFP.Hardening.HasWAFOrRateLimit = true
 			}
 		case blkType == "resource" && resType == "aws_cloudfront_distribution":
-			if hclBodyHasNonEmptyAttr(blkBody, lang, src, "web_acl_id") && blockAllowPositive {
+			if hclBodyHasUnconditionalNonEmptyAttrWithLocals(blkBody, lang, src, "web_acl_id", localExprs) && blockAllowPositive {
 				tmpFP.Hardening.HasWAFOrRateLimit = true
 			}
 		case blkType == "resource" && (resType == "aws_api_gateway_stage" || resType == "aws_apigatewayv2_stage"):
 			hasInlineThrottle := tfStageHasInlineThrottle(blkBody, lang, src)
-			hasInlineWAF := hclBodyHasNonEmptyAttr(blkBody, lang, src, "web_acl_arn") || hclBodyHasNonEmptyAttr(blkBody, lang, src, "web_acl_id")
+			hasInlineWAF := hclBodyHasUnconditionalNonEmptyAttrWithLocals(blkBody, lang, src, "web_acl_arn", localExprs) ||
+				hclBodyHasUnconditionalNonEmptyAttrWithLocals(blkBody, lang, src, "web_acl_id", localExprs)
 			if (hasInlineThrottle || hasInlineWAF || wafIdx.isTFWAFProtected(rel, resType, resName) || wafIdx.isTFThrottleProtected(rel, resType, resName)) && blockAllowPositive {
 				tmpFP.Hardening.HasWAFOrRateLimit = true
 			}
 		case blkType == "resource" && resType == "azurerm_application_gateway":
-			hasFWPolicy := hclBodyHasNonEmptyAttr(blkBody, lang, src, "firewall_policy_id")
+			hasFWPolicy := hclBodyHasUnconditionalNonEmptyAttrWithLocals(blkBody, lang, src, "firewall_policy_id", localExprs)
 			hasEnabledWAF := false
 			for _, sub := range hclSubBlocks(blkBody, lang, src, "waf_configuration") {
 				_, _, subBody := hclBlockHeader(sub, lang, src)
-				if enabled, ok := hclBodyFirstStaticBool(subBody, lang, src, "enabled"); ok && !enabled {
-					continue
+				if enabledAttrs := hclBodyAttrs(subBody, lang, src, "enabled"); len(enabledAttrs) > 0 {
+					enabled, ok := hclBodyFirstStaticBool(subBody, lang, src, "enabled")
+					if !ok || !enabled {
+						continue
+					}
 				}
 				hasEnabledWAF = true
 				break
@@ -901,7 +964,7 @@ func extractTFHardeningBlocks(rel string, src []byte) map[string]tfHardeningBloc
 			if scheme, ok := hclBodyFirstStaticString(blkBody, lang, src, "load_balancing_scheme"); ok && strings.HasPrefix(strings.ToUpper(scheme), "INTERNAL") {
 				info.isInternalGCPBackend = true
 			}
-			if !info.isInternalGCPBackend && (hclBodyHasNonEmptyAttr(blkBody, lang, src, "security_policy") || hclBodyHasNonEmptyAttr(blkBody, lang, src, "edge_security_policy")) && blockAllowPositive {
+			if !info.isInternalGCPBackend && (hclBodyHasUnconditionalNonEmptyAttrWithLocals(blkBody, lang, src, "security_policy", localExprs) || hclBodyHasUnconditionalNonEmptyAttrWithLocals(blkBody, lang, src, "edge_security_policy", localExprs)) && blockAllowPositive {
 				tmpFP.Hardening.HasWAFOrRateLimit = true
 			}
 		case blkType == "resource" && resType == "cloudflare_zone_settings_override":
@@ -1297,7 +1360,7 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 
 	for _, k := range opKeys {
 		bOp := baseInv.ops[k]
-		if !bOp.hasAnyFinding {
+		if !bOp.hasAnyFinding && !baseInv.hasRootTransportFinding {
 			continue
 		}
 		opLabel := fmt.Sprintf("%s %s", strings.ToUpper(k.method), k.path)

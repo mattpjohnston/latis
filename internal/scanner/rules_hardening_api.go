@@ -490,6 +490,9 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, visitedRefs map[string]bool,
 		return findWeakOpenAPISchema(root, schema.Alias, visitedRefs, activeNodes, depth+1)
 	}
 	if schema.Kind != yaml.MappingNode {
+		if b, ok := yamlPlainBoolScalar(schema); ok && b {
+			return "boolean schema `true` accepts arbitrary values", schema.Line, true
+		}
 		return "", 0, false
 	}
 
@@ -542,10 +545,9 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, visitedRefs map[string]bool,
 		}
 	}
 
-	typeVal, hasType := yamlPlainStringScalar(yamlMappingValueExact(schema, "type"))
-	typeLower := strings.ToLower(strings.TrimSpace(typeVal))
+	isObjectType, isArrayType, hasType := classifyOpenAPISchemaType(yamlMappingValueExact(schema, "type"))
 	propsNode := yamlMappingValueExact(schema, "properties")
-	isObject := typeLower == "object" || (!hasType && propsNode != nil)
+	isObject := isObjectType || (!hasType && propsNode != nil)
 
 	if isObject {
 		if reason, line, weak := checkOpenAPIObjectClosed(schema); weak {
@@ -559,14 +561,13 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, visitedRefs map[string]bool,
 				}
 			}
 		}
-		return "", 0, false
+		if !isArrayType {
+			return "", 0, false
+		}
 	}
 
-	if typeLower == "array" {
-		if items := yamlMappingValueExact(schema, "items"); items != nil {
-			return findWeakOpenAPISchema(root, items, visitedRefs, activeNodes, depth+1)
-		}
-		return "", 0, false
+	if isArrayType {
+		return checkOpenAPIArraySchema(root, schema, visitedRefs, activeNodes, depth)
 	}
 
 	if !hasType && !hasCombinator && yamlMappingValueExact(schema, "enum") == nil && yamlMappingValueExact(schema, "const") == nil {
@@ -577,6 +578,68 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, visitedRefs map[string]bool,
 	}
 
 	return "", 0, false
+}
+
+func classifyOpenAPISchemaType(typeNode *yaml.Node) (isObject, isArray, hasType bool) {
+	typeNode = resolveYAMLAlias(typeNode)
+	if typeNode == nil {
+		return false, false, false
+	}
+	if typeVal, ok := yamlPlainStringScalar(typeNode); ok && strings.TrimSpace(typeVal) != "" {
+		tl := strings.ToLower(strings.TrimSpace(typeVal))
+		return tl == "object", tl == "array", true
+	}
+	if typeNode.Kind == yaml.SequenceNode {
+		if seq, ok := yamlPlainStringSlice(typeNode); ok && len(seq) > 0 {
+			for _, t := range seq {
+				switch strings.ToLower(strings.TrimSpace(t)) {
+				case "object":
+					isObject = true
+				case "array":
+					isArray = true
+				}
+			}
+			return isObject, isArray, true
+		}
+	}
+	return false, false, false
+}
+
+func checkOpenAPIArraySchema(root, schema *yaml.Node, visitedRefs map[string]bool, activeNodes map[*yaml.Node]bool, depth int) (string, int, bool) {
+	items := resolveYAMLAlias(yamlMappingValueExact(schema, "items"))
+	prefixItems := resolveYAMLAlias(yamlMappingValueExact(schema, "prefixItems"))
+
+	if prefixItems != nil {
+		if prefixItems.Kind != yaml.SequenceNode || len(prefixItems.Content) == 0 {
+			return "array schema has invalid or empty `prefixItems`", maxLine(prefixItems.Line, schema.Line), true
+		}
+		for _, elem := range prefixItems.Content {
+			if reason, line, weak := findWeakOpenAPISchema(root, elem, visitedRefs, activeNodes, depth+1); weak {
+				return reason, line, true
+			}
+		}
+		if items == nil {
+			return "array schema with `prefixItems` omits `items: false` and permits unconstrained additional elements", schema.Line, true
+		}
+		if b, ok := yamlPlainBoolScalar(items); !ok || b {
+			return "array schema with `prefixItems` must set `items: false` to forbid unconstrained additional elements", maxLine(items.Line, schema.Line), true
+		}
+		return "", 0, false
+	}
+
+	if items == nil || isYAMLNullScalar(items) {
+		return "array schema omits `items` and accepts arbitrary elements", schema.Line, true
+	}
+	if b, ok := yamlPlainBoolScalar(items); ok {
+		if b {
+			return "array schema sets `items: true` and accepts arbitrary elements", maxLine(items.Line, schema.Line), true
+		}
+		return "", 0, false
+	}
+	if items.Kind != yaml.MappingNode {
+		return "array schema `items` must be a strict schema object or `false`", maxLine(items.Line, schema.Line), true
+	}
+	return findWeakOpenAPISchema(root, items, visitedRefs, activeNodes, depth+1)
 }
 
 func openAPISchemaHasExplicitClosedProps(schema *yaml.Node) bool {
@@ -612,6 +675,10 @@ func checkOpenAPIObjectClosed(schema *yaml.Node) (string, int, bool) {
 
 type openAPIAllOfSummary struct {
 	isObjectLike   bool
+	isArrayLike    bool
+	hasArrayItems  bool
+	hasPrefixItems bool
+	hasItemsFalse  bool
 	hasScalarType  bool
 	hasClosedProps bool
 }
@@ -621,7 +688,13 @@ func evalOpenAPIAllOfSchema(root, schema *yaml.Node, visitedRefs map[string]bool
 	if reason, line, weak := collectOpenAPIAllOfPart(root, schema, &summary, visitedRefs, activeNodes, depth); weak {
 		return reason, line, true
 	}
-	if (summary.isObjectLike || !summary.hasScalarType) && !summary.hasClosedProps {
+	if summary.hasPrefixItems && !summary.hasItemsFalse {
+		return "composed `allOf` array schema with `prefixItems` must set `items: false`", schema.Line, true
+	}
+	if summary.isArrayLike && !summary.hasArrayItems {
+		return "composed `allOf` array schema omits `items` and accepts arbitrary elements", schema.Line, true
+	}
+	if (summary.isObjectLike || (!summary.hasScalarType && !summary.isArrayLike)) && !summary.hasClosedProps {
 		return "composed `allOf` object schema omits `additionalProperties: false` or `unevaluatedProperties: false`", schema.Line, true
 	}
 	return "", 0, false
@@ -640,6 +713,9 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, summary *openAPIAllOfSummary
 		return collectOpenAPIAllOfPart(root, part.Alias, summary, visitedRefs, activeNodes, depth+1)
 	}
 	if part.Kind != yaml.MappingNode {
+		if b, ok := yamlPlainBoolScalar(part); ok && b {
+			return "boolean schema `true` inside `allOf` accepts arbitrary values", part.Line, true
+		}
 		return "", 0, false
 	}
 
@@ -687,15 +763,15 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, summary *openAPIAllOfSummary
 		summary.hasClosedProps = true
 	}
 
-	typeVal, hasType := yamlPlainStringScalar(yamlMappingValueExact(part, "type"))
-	typeLower := strings.ToLower(strings.TrimSpace(typeVal))
+	isObjectType, isArrayType, hasType := classifyOpenAPISchemaType(yamlMappingValueExact(part, "type"))
 	propsNode := yamlMappingValueExact(part, "properties")
-	switch {
-	case typeLower == "object" || propsNode != nil:
+	if isObjectType || propsNode != nil {
 		summary.isObjectLike = true
-	case hasType && typeLower != "":
-		summary.hasScalarType = true
-	case yamlMappingValueExact(part, "enum") != nil || yamlMappingValueExact(part, "const") != nil:
+	}
+	if isArrayType {
+		summary.isArrayLike = true
+	}
+	if (hasType && !isObjectType && !isArrayType) || yamlMappingValueExact(part, "enum") != nil || yamlMappingValueExact(part, "const") != nil {
 		summary.hasScalarType = true
 	}
 
@@ -708,11 +784,36 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, summary *openAPIAllOfSummary
 		}
 	}
 
-	if typeLower == "array" {
-		if items := yamlMappingValueExact(part, "items"); items != nil {
+	if prefixItems := resolveYAMLAlias(yamlMappingValueExact(part, "prefixItems")); prefixItems != nil {
+		summary.isArrayLike = true
+		summary.hasPrefixItems = true
+		if prefixItems.Kind != yaml.SequenceNode || len(prefixItems.Content) == 0 {
+			return "allOf array branch has invalid or empty `prefixItems`", maxLine(prefixItems.Line, part.Line), true
+		}
+		for _, elem := range prefixItems.Content {
+			if reason, line, weak := findWeakOpenAPISchema(root, elem, visitedRefs, activeNodes, depth+1); weak {
+				return reason, line, true
+			}
+		}
+	}
+	if items := resolveYAMLAlias(yamlMappingValueExact(part, "items")); items != nil {
+		summary.isArrayLike = true
+		if isYAMLNullScalar(items) {
+			return "allOf array branch has null `items`", maxLine(items.Line, part.Line), true
+		}
+		if b, ok := yamlPlainBoolScalar(items); ok {
+			if b {
+				return "allOf array branch sets `items: true` and accepts arbitrary elements", maxLine(items.Line, part.Line), true
+			}
+			summary.hasItemsFalse = true
+			summary.hasArrayItems = true
+		} else if items.Kind != yaml.MappingNode {
+			return "allOf array branch `items` must be a strict schema object or `false`", maxLine(items.Line, part.Line), true
+		} else {
 			if reason, line, weak := findWeakOpenAPISchema(root, items, visitedRefs, activeNodes, depth+1); weak {
 				return reason, line, true
 			}
+			summary.hasArrayItems = true
 		}
 	}
 
@@ -830,10 +931,11 @@ type openAPIOpInventory struct {
 }
 
 type openAPISpecInventory struct {
-	isOpenAPI       bool
-	isOpenAPI3      bool
-	unresolvedPaths map[string]bool
-	ops             map[openAPIOpKey]*openAPIOpInventory
+	isOpenAPI               bool
+	isOpenAPI3              bool
+	hasRootTransportFinding bool
+	unresolvedPaths         map[string]bool
+	ops                     map[openAPIOpKey]*openAPIOpInventory
 }
 
 func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
@@ -877,6 +979,17 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 		hostVal, _ := yamlPlainStringScalar(yamlMappingValueExact(root, "host"))
 		hostIsLocal := hostVal != "" && isLocalhostHost(hostVal)
 
+		docHasRootTransportFinding := false
+		if isOA3 {
+			if openAPI3ServersHasCleartextHTTP(yamlMappingValueExact(root, "servers")) {
+				docHasRootTransportFinding = true
+				inv.hasRootTransportFinding = true
+			}
+		} else if !hostIsLocal && swagger2SchemesHasCleartextHTTP(yamlMappingValueExact(root, "schemes")) {
+			docHasRootTransportFinding = true
+			inv.hasRootTransportFinding = true
+		}
+
 		paths := yamlMappingValueExact(root, "paths")
 		if paths == nil || paths.Kind != yaml.MappingNode {
 			continue
@@ -904,7 +1017,7 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 					continue
 				}
 				entry := ensureOp(openAPIOpKey{path: pathName, method: method})
-				if pathHasHTTPServer {
+				if docHasRootTransportFinding || pathHasHTTPServer {
 					entry.hasAnyFinding = true
 				}
 				if isOA3 {

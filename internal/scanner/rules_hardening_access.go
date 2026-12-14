@@ -1,8 +1,11 @@
 package scanner
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,13 +23,287 @@ var (
 	hardeningSensitivePaths = []string{"/admin", "/internal", "/metrics", "/debug"}
 )
 
-func isPublicCIDR(raw string) bool {
+func isPublicCIDRKeyword(raw string) bool {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "0.0.0.0/0", "::/0", "*", "any", "internet":
 		return true
 	default:
 		return false
 	}
+}
+
+func isPublicCIDR(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if isPublicCIDRKeyword(s) {
+		return true
+	}
+	p, err := netip.ParsePrefix(s)
+	if err != nil {
+		return false
+	}
+	if p.Bits() <= 1 {
+		return true
+	}
+	if p.Addr().Is4In6() && p.Bits() <= 97 {
+		return true
+	}
+	return false
+}
+
+func isOverlyBroadCIDR(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if isPublicCIDR(s) {
+		return true
+	}
+	p, err := netip.ParsePrefix(s)
+	if err != nil {
+		return false
+	}
+	p = p.Masked()
+	addr := p.Addr()
+	if addr.Is4() {
+		return p.Bits() < 8
+	}
+	if addr.Is4In6() {
+		return p.Bits() < 104
+	}
+	return !addr.IsPrivate() && p.Bits() < 16
+}
+
+type cidrV4Interval struct {
+	start uint32
+	end   uint32
+}
+
+type cidrU128 struct {
+	hi uint64
+	lo uint64
+}
+
+type cidrV6Interval struct {
+	start cidrU128
+	end   cidrU128
+}
+
+func cmpCidrU128(a, b cidrU128) int {
+	if a.hi < b.hi {
+		return -1
+	}
+	if a.hi > b.hi {
+		return 1
+	}
+	if a.lo < b.lo {
+		return -1
+	}
+	if a.lo > b.lo {
+		return 1
+	}
+	return 0
+}
+
+func addOneCidrU128(a cidrU128) cidrU128 {
+	if a.lo == math.MaxUint64 {
+		return cidrU128{hi: a.hi + 1, lo: 0}
+	}
+	return cidrU128{hi: a.hi, lo: a.lo + 1}
+}
+
+func cidrListCoversInternet(cidrs []string) bool {
+	var v4 []cidrV4Interval
+	var v6 []cidrV6Interval
+
+	for _, raw := range cidrs {
+		s := strings.TrimSpace(raw)
+		if isPublicCIDRKeyword(s) {
+			return true
+		}
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			continue
+		}
+		p = p.Masked()
+		addr := p.Addr()
+		bits := p.Bits()
+		if addr.Is4() {
+			if bits == 0 {
+				return true
+			}
+			b := addr.As4()
+			start := binary.BigEndian.Uint32(b[:])
+			hostBits := uint(32 - bits)
+			mask := (uint32(1) << hostBits) - 1
+			v4 = append(v4, cidrV4Interval{start: start, end: start | mask})
+			continue
+		}
+		if addr.Is6() {
+			if bits == 0 {
+				return true
+			}
+			b := addr.As16()
+			hi := binary.BigEndian.Uint64(b[0:8])
+			lo := binary.BigEndian.Uint64(b[8:16])
+			hostBits := uint(128 - bits)
+			endHi, endLo := hi, lo
+			switch {
+			case hostBits == 0:
+			case hostBits < 64:
+				endLo |= (uint64(1) << hostBits) - 1
+			case hostBits == 64:
+				endLo = math.MaxUint64
+			default:
+				endHi |= (uint64(1) << (hostBits - 64)) - 1
+				endLo = math.MaxUint64
+			}
+			v6 = append(v6, cidrV6Interval{
+				start: cidrU128{hi: hi, lo: lo},
+				end:   cidrU128{hi: endHi, lo: endLo},
+			})
+		}
+	}
+
+	if len(v4) > 0 {
+		sort.Slice(v4, func(i, j int) bool {
+			if v4[i].start != v4[j].start {
+				return v4[i].start < v4[j].start
+			}
+			return v4[i].end < v4[j].end
+		})
+		if v4[0].start == 0 {
+			curEnd := v4[0].end
+			for _, iv := range v4[1:] {
+				if curEnd == math.MaxUint32 {
+					return true
+				}
+				if iv.start > curEnd+1 {
+					break
+				}
+				if iv.end > curEnd {
+					curEnd = iv.end
+				}
+			}
+			if curEnd == math.MaxUint32 {
+				return true
+			}
+		}
+	}
+
+	if len(v6) > 0 {
+		sort.Slice(v6, func(i, j int) bool {
+			if c := cmpCidrU128(v6[i].start, v6[j].start); c != 0 {
+				return c < 0
+			}
+			return cmpCidrU128(v6[i].end, v6[j].end) < 0
+		})
+		zero := cidrU128{}
+		max128 := cidrU128{hi: math.MaxUint64, lo: math.MaxUint64}
+		if v6[0].start == zero {
+			curEnd := v6[0].end
+			for _, iv := range v6[1:] {
+				if curEnd == max128 {
+					return true
+				}
+				if cmpCidrU128(iv.start, addOneCidrU128(curEnd)) > 0 {
+					break
+				}
+				if cmpCidrU128(iv.end, curEnd) > 0 {
+					curEnd = iv.end
+				}
+			}
+			if curEnd == max128 {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+type sgPortCIDRAggregator struct {
+	cidrsByPort   map[int][]string
+	flaggedByPort map[int]bool
+}
+
+func newSGPortCIDRAggregator() *sgPortCIDRAggregator {
+	return &sgPortCIDRAggregator{
+		cidrsByPort:   make(map[int][]string),
+		flaggedByPort: make(map[int]bool),
+	}
+}
+
+func (a *sgPortCIDRAggregator) record(ports []int, cidrs []string, flagged bool) {
+	if a == nil || len(ports) == 0 {
+		return
+	}
+	for _, sp := range ports {
+		if flagged {
+			a.flaggedByPort[sp] = true
+			continue
+		}
+		if len(cidrs) > 0 {
+			a.cidrsByPort[sp] = append(a.cidrsByPort[sp], cidrs...)
+		}
+	}
+}
+
+func (a *sgPortCIDRAggregator) firstUnflaggedInternetCoveredPort() (int, []string, bool) {
+	if a == nil {
+		return 0, nil, false
+	}
+	for _, sp := range hardeningSensitivePorts {
+		if a.flaggedByPort[sp] {
+			continue
+		}
+		if cs := a.cidrsByPort[sp]; len(cs) > 0 && cidrListCoversInternet(cs) {
+			return sp, cs, true
+		}
+	}
+	return 0, nil, false
+}
+
+func sensitivePortsExposedByRange(fromPort, toPort int, hasRange bool, proto string) []int {
+	pLower := strings.ToLower(strings.TrimSpace(proto))
+	if pLower == "-1" || pLower == "all" || pLower == "*" {
+		return hardeningSensitivePorts
+	}
+	if !hasRange {
+		return nil
+	}
+	if fromPort > toPort {
+		fromPort, toPort = toPort, fromPort
+	}
+	if (fromPort <= 0 && toPort >= 65535) || (fromPort == 1 && toPort >= 65535) {
+		return hardeningSensitivePorts
+	}
+	var out []int
+	for _, sp := range hardeningSensitivePorts {
+		if fromPort <= sp && sp <= toPort {
+			out = append(out, sp)
+		}
+	}
+	return out
+}
+
+func sensitivePortsExposedBySpec(spec string) []int {
+	s := strings.TrimSpace(spec)
+	if s == "" {
+		return nil
+	}
+	if s == "*" || strings.EqualFold(s, "all") {
+		return hardeningSensitivePorts
+	}
+	if dash := strings.IndexByte(s, '-'); dash >= 0 {
+		lo, errLo := strconv.Atoi(strings.TrimSpace(s[:dash]))
+		hi, errHi := strconv.Atoi(strings.TrimSpace(s[dash+1:]))
+		if errLo == nil && errHi == nil {
+			return sensitivePortsExposedByRange(lo, hi, true, "tcp")
+		}
+		return nil
+	}
+	p, err := strconv.Atoi(s)
+	if err != nil {
+		return nil
+	}
+	return sensitivePortsExposedByRange(p, p, true, "tcp")
 }
 
 func portRangeExposesSensitive(fromPort, toPort int, hasRange bool, proto string) (string, bool) {
@@ -784,13 +1061,14 @@ func scanTerraformAccessHardening(relPath string, root *gotreesitter.Node, lang 
 }
 
 func scanTFAWSSecurityGroup(relPath, resName string, startLine int, blkBody *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
+	agg := newSGPortCIDRAggregator()
 	for idx, ing := range hclSubBlocks(blkBody, lang, src, "ingress") {
 		_, _, ingBody := hclBlockHeader(ing, lang, src)
 		if ingBody == nil {
 			continue
 		}
 		ingLine := int(ing.StartPoint().Row) + 1
-		evalTFAWSIngressBody(relPath, fmt.Sprintf("aws_security_group.%s[%d]", resName, idx), ingLine, startLine, ingBody, lang, src, scope, exempts, fp, isTest, allowPositive)
+		evalTFAWSIngressBody(relPath, fmt.Sprintf("aws_security_group.%s[%d]", resName, idx), ingLine, startLine, ingBody, lang, src, scope, agg, exempts, fp, isTest, allowPositive)
 	}
 	for dynIdx, dyn := range hclSubBlocks(blkBody, lang, src, "dynamic") {
 		_, dynLabels, dynBody := hclBlockHeader(dyn, lang, src)
@@ -822,7 +1100,7 @@ func scanTFAWSSecurityGroup(relPath, resName string, startLine int, blkBody *got
 							continue
 						}
 						cLine := int(contentBlk.StartPoint().Row) + 1
-						evalTFAWSIngressBody(relPath, fmt.Sprintf("aws_security_group.%s.dynamic[%d][%s]", resName, dynIdx, item.key), cLine, startLine, contentBody, lang, src, iterScope, exempts, fp, isTest, allowPositive)
+						evalTFAWSIngressBody(relPath, fmt.Sprintf("aws_security_group.%s.dynamic[%d][%s]", resName, dynIdx, item.key), cLine, startLine, contentBody, lang, src, iterScope, agg, exempts, fp, isTest, allowPositive)
 					}
 				}
 				continue
@@ -836,8 +1114,27 @@ func scanTFAWSSecurityGroup(relPath, resName string, startLine int, blkBody *got
 				continue
 			}
 			cLine := int(contentBlk.StartPoint().Row) + 1
-			evalTFAWSIngressBody(relPath, fmt.Sprintf("aws_security_group.%s.dynamic[%d]", resName, dynIdx), cLine, startLine, contentBody, lang, src, scope, exempts, fp, isTest, false)
+			evalTFAWSIngressBody(relPath, fmt.Sprintf("aws_security_group.%s.dynamic[%d]", resName, dynIdx), cLine, startLine, contentBody, lang, src, scope, agg, exempts, fp, isTest, false)
 		}
+	}
+	if sp, cs, ok := agg.firstUnflaggedInternetCoveredPort(); ok {
+		portDesc := fmt.Sprintf("port %d", sp)
+		fp.Hardening.HasPermissiveIngress = true
+		fp.Hardening.HasWeakAccessControl = true
+		exempt, exemptNote := lookupExemptionLines(exempts, startLine, startLine)
+		fp.Findings = append(fp.Findings, model.Finding{
+			Fingerprint: policy.Fingerprint(policy.RuleHardeningAccess, relPath, fmt.Sprintf("tf-sg-ingress:aws_security_group.%s:split:%s", resName, portDesc)),
+			RuleID:      policy.RuleHardeningAccess,
+			File:        relPath,
+			Line:        startLine,
+			Message:     fmt.Sprintf("Permissive security group ingress on aws_security_group.%s covers full internet via combined CIDRs (%s) to %s", resName, strings.Join(cs, ", "), portDesc),
+			Remediation: "Restrict ingress CIDRs to RFC1918/explicit corporate ranges, a bastion/VPN security group, or AWS SSM Session Manager / zero-trust identity proxy.",
+			Severity:    model.SeverityError,
+			Posture:     model.PostureQuantumVulnerable,
+			Exempted:    exempt,
+			ExemptNote:  exemptNote,
+			IsTest:      isTest,
+		})
 	}
 }
 
@@ -846,14 +1143,14 @@ func scanTFAWSSecurityGroupRule(relPath, resName string, startLine int, blkBody 
 	if !present || !resolved || !strings.EqualFold(ruleType, "ingress") {
 		return
 	}
-	evalTFAWSIngressBody(relPath, "aws_security_group_rule."+resName, startLine, startLine, blkBody, lang, src, scope, exempts, fp, isTest, allowPositive)
+	evalTFAWSIngressBody(relPath, "aws_security_group_rule."+resName, startLine, startLine, blkBody, lang, src, scope, nil, exempts, fp, isTest, allowPositive)
 }
 
 func scanTFAWSVPCSGIngressRule(relPath, resName string, startLine int, blkBody *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
-	evalTFAWSIngressBody(relPath, "aws_vpc_security_group_ingress_rule."+resName, startLine, startLine, blkBody, lang, src, scope, exempts, fp, isTest, allowPositive)
+	evalTFAWSIngressBody(relPath, "aws_vpc_security_group_ingress_rule."+resName, startLine, startLine, blkBody, lang, src, scope, nil, exempts, fp, isTest, allowPositive)
 }
 
-func evalTFAWSIngressBody(relPath, label string, lineNo, parentLine int, body *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
+func evalTFAWSIngressBody(relPath, label string, lineNo, parentLine int, body *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, agg *sgPortCIDRAggregator, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
 	var cidrs []string
 	hasUnresolved := false
 	for _, attrName := range []string{"cidr_blocks", "ipv6_cidr_blocks", "cidr_ipv4", "cidr_ipv6"} {
@@ -865,9 +1162,9 @@ func evalTFAWSIngressBody(relPath, label string, lineNo, parentLine int, body *g
 			}
 		}
 	}
-	hasSourceSG := hclBodyHasNonEmptyAttr(body, lang, src, "security_groups") ||
-		hclBodyHasNonEmptyAttr(body, lang, src, "source_security_group_id") ||
-		hclBodyHasNonEmptyAttr(body, lang, src, "referenced_security_group_id")
+	hasSourceSG := hclBodyHasUnconditionalNonEmptyAttr(body, lang, src, "security_groups") ||
+		hclBodyHasUnconditionalNonEmptyAttr(body, lang, src, "source_security_group_id") ||
+		hclBodyHasUnconditionalNonEmptyAttr(body, lang, src, "referenced_security_group_id")
 	hasSelf, selfOK := hclBodyFirstStaticBool(body, lang, src, "self")
 	if selfOK && hasSelf {
 		hasSourceSG = true
@@ -896,19 +1193,33 @@ func evalTFAWSIngressBody(relPath, label string, lineNo, parentLine int, body *g
 		hasUnresolved = true
 	}
 	hasRange := hasFrom && hasTo
+	exposedPorts := sensitivePortsExposedByRange(fromPort, toPort, hasRange, proto)
 
 	var publicMatched []string
 	hasRestrictedCIDR := false
+	hasOverlyBroadCIDR := false
 	for _, c := range cidrs {
 		if isPublicCIDR(c) {
 			publicMatched = append(publicMatched, c)
 		} else if strings.TrimSpace(c) != "" {
-			hasRestrictedCIDR = true
+			if isOverlyBroadCIDR(c) {
+				hasOverlyBroadCIDR = true
+			} else {
+				hasRestrictedCIDR = true
+			}
+		}
+	}
+	if len(publicMatched) == 0 && cidrListCoversInternet(cidrs) {
+		for _, c := range cidrs {
+			if t := strings.TrimSpace(c); t != "" {
+				publicMatched = append(publicMatched, t)
+			}
 		}
 	}
 
 	if len(publicMatched) > 0 {
 		if portDesc, exposed := portRangeExposesSensitive(fromPort, toPort, hasRange, proto); exposed {
+			agg.record(exposedPorts, cidrs, true)
 			fp.Hardening.HasPermissiveIngress = true
 			fp.Hardening.HasWeakAccessControl = true
 			exempt, exemptNote := lookupExemptionLines(exempts, lineNo, parentLine)
@@ -930,12 +1241,15 @@ func evalTFAWSIngressBody(relPath, label string, lineNo, parentLine int, body *g
 		return
 	}
 
-	if (hasRestrictedCIDR || hasSourceSG) && !hasUnresolved && allowPositive {
+	agg.record(exposedPorts, cidrs, false)
+
+	if ((hasRestrictedCIDR || hasSourceSG) && !hasOverlyBroadCIDR) && !hasUnresolved && allowPositive {
 		fp.Hardening.HasStrictAuthOrMTLS = true
 	}
 }
 
 func scanTFAzureNSG(relPath, resName string, startLine int, blkBody *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
+	agg := newSGPortCIDRAggregator()
 	for idx, sub := range hclSubBlocks(blkBody, lang, src, "security_rule") {
 		_, _, subBody := hclBlockHeader(sub, lang, src)
 		if subBody == nil {
@@ -946,15 +1260,34 @@ func scanTFAzureNSG(relPath, resName string, startLine int, blkBody *gotreesitte
 		if rName, ok := hclBodyFirstStaticString(subBody, lang, src, "name"); ok && rName != "" {
 			ruleLabel = fmt.Sprintf("azurerm_network_security_group.%s.%s", resName, rName)
 		}
-		evalTFAzureNSGRuleBody(relPath, ruleLabel, ruleLine, startLine, subBody, lang, src, scope, exempts, fp, isTest, allowPositive)
+		evalTFAzureNSGRuleBody(relPath, ruleLabel, ruleLine, startLine, subBody, lang, src, scope, agg, exempts, fp, isTest, allowPositive)
+	}
+	if sp, cs, ok := agg.firstUnflaggedInternetCoveredPort(); ok {
+		portDesc := fmt.Sprintf("port %d", sp)
+		fp.Hardening.HasPermissiveIngress = true
+		fp.Hardening.HasWeakAccessControl = true
+		exempt, exemptNote := lookupExemptionLines(exempts, startLine, startLine)
+		fp.Findings = append(fp.Findings, model.Finding{
+			Fingerprint: policy.Fingerprint(policy.RuleHardeningAccess, relPath, fmt.Sprintf("tf-az-nsg:azurerm_network_security_group.%s:split:%s", resName, portDesc)),
+			RuleID:      policy.RuleHardeningAccess,
+			File:        relPath,
+			Line:        startLine,
+			Message:     fmt.Sprintf("Permissive Azure NSG azurerm_network_security_group.%s covers full internet via combined prefixes (%s) to %s", resName, strings.Join(cs, ", "), portDesc),
+			Remediation: "Restrict `source_address_prefix` / `source_address_prefixes` to private VNet/RFC1918 CIDRs or explicit trusted IP ranges.",
+			Severity:    model.SeverityError,
+			Posture:     model.PostureQuantumVulnerable,
+			Exempted:    exempt,
+			ExemptNote:  exemptNote,
+			IsTest:      isTest,
+		})
 	}
 }
 
 func scanTFAzureNSGRule(relPath, resName string, startLine int, blkBody *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
-	evalTFAzureNSGRuleBody(relPath, "azurerm_network_security_rule."+resName, startLine, startLine, blkBody, lang, src, scope, exempts, fp, isTest, allowPositive)
+	evalTFAzureNSGRuleBody(relPath, "azurerm_network_security_rule."+resName, startLine, startLine, blkBody, lang, src, scope, nil, exempts, fp, isTest, allowPositive)
 }
 
-func evalTFAzureNSGRuleBody(relPath, label string, lineNo, parentLine int, body *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
+func evalTFAzureNSGRuleBody(relPath, label string, lineNo, parentLine int, body *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, agg *sgPortCIDRAggregator, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
 	dir, _, _ := hclBodyFirstStaticStringInScope(body, lang, src, "direction", scope)
 	access, _, _ := hclBodyFirstStaticStringInScope(body, lang, src, "access", scope)
 	if !strings.EqualFold(dir, "Inbound") || !strings.EqualFold(access, "Allow") {
@@ -975,11 +1308,23 @@ func evalTFAzureNSGRuleBody(relPath, label string, lineNo, parentLine int, body 
 
 	var publicMatched []string
 	hasRestricted := false
+	hasOverlyBroad := false
 	for _, s := range sources {
 		if isPublicCIDR(s) {
 			publicMatched = append(publicMatched, s)
 		} else if strings.TrimSpace(s) != "" {
-			hasRestricted = true
+			if isOverlyBroadCIDR(s) {
+				hasOverlyBroad = true
+			} else {
+				hasRestricted = true
+			}
+		}
+	}
+	if len(publicMatched) == 0 && cidrListCoversInternet(sources) {
+		for _, s := range sources {
+			if t := strings.TrimSpace(s); t != "" {
+				publicMatched = append(publicMatched, t)
+			}
 		}
 	}
 
@@ -994,9 +1339,15 @@ func evalTFAzureNSGRuleBody(relPath, label string, lineNo, parentLine int, body 
 		}
 	}
 
+	var exposedPorts []int
+	for _, ps := range portSpecs {
+		exposedPorts = append(exposedPorts, sensitivePortsExposedBySpec(ps)...)
+	}
+
 	if len(publicMatched) > 0 {
 		for _, ps := range portSpecs {
 			if portDesc, exposed := portSpecExposesSensitive(ps); exposed {
+				agg.record(exposedPorts, sources, true)
 				fp.Hardening.HasPermissiveIngress = true
 				fp.Hardening.HasWeakAccessControl = true
 				exempt, exemptNote := lookupExemptionLines(exempts, lineNo, parentLine)
@@ -1019,7 +1370,9 @@ func evalTFAzureNSGRuleBody(relPath, label string, lineNo, parentLine int, body 
 		return
 	}
 
-	if hasRestricted && !hasUnresolved && allowPositive {
+	agg.record(exposedPorts, sources, false)
+
+	if hasRestricted && !hasOverlyBroad && !hasUnresolved && allowPositive {
 		fp.Hardening.HasStrictAuthOrMTLS = true
 	}
 }
@@ -1047,14 +1400,26 @@ func scanTFGCPFirewall(relPath, resName string, startLine int, blkBody *gotreesi
 	}
 	var publicMatched []string
 	hasRestricted := false
+	hasOverlyBroad := false
 	for _, s := range sources {
 		if isPublicCIDR(s) {
 			publicMatched = append(publicMatched, s)
 		} else if strings.TrimSpace(s) != "" {
-			hasRestricted = true
+			if isOverlyBroadCIDR(s) {
+				hasOverlyBroad = true
+			} else {
+				hasRestricted = true
+			}
 		}
 	}
-	if hclBodyHasNonEmptyAttr(blkBody, lang, src, "source_tags") || hclBodyHasNonEmptyAttr(blkBody, lang, src, "source_service_accounts") {
+	if len(publicMatched) == 0 && cidrListCoversInternet(sources) {
+		for _, s := range sources {
+			if t := strings.TrimSpace(s); t != "" {
+				publicMatched = append(publicMatched, t)
+			}
+		}
+	}
+	if hclBodyHasUnconditionalNonEmptyAttr(blkBody, lang, src, "source_tags") || hclBodyHasUnconditionalNonEmptyAttr(blkBody, lang, src, "source_service_accounts") {
 		hasRestricted = true
 	}
 
@@ -1105,7 +1470,7 @@ func scanTFGCPFirewall(relPath, resName string, startLine int, blkBody *gotreesi
 		return
 	}
 
-	if hasRestricted && !hasUnresolved && allowPositive {
+	if hasRestricted && !hasOverlyBroad && !hasUnresolved && allowPositive {
 		fp.Hardening.HasStrictAuthOrMTLS = true
 	}
 }
@@ -1477,7 +1842,7 @@ func iamConditionConstrainsCaller(op, key string, values []string) bool {
 		return false
 	}
 	switch opLower {
-	case "stringequals", "stringequalsignorecase", "stringlike", "arnequals", "arnlike", "ipaddress":
+	case "stringequals", "stringequalsignorecase", "stringlike", "stringlikeignorecase", "arnequals", "arnlike", "ipaddress":
 	default:
 		return false
 	}
@@ -1489,12 +1854,22 @@ func iamConditionConstrainsCaller(op, key string, values []string) bool {
 	if len(values) == 0 {
 		return false
 	}
+	// Glob/wildcard operators (and ArnEquals, which AWS evaluates identically to ArnLike)
+	// must never credit wildcard-bearing values as strict caller constraints.
+	isGlobOp := strings.HasSuffix(opLower, "like") || strings.HasSuffix(opLower, "likeignorecase") || opLower == "arnequals"
+	isSourceIPKey := keyLower == "aws:sourceip" || keyLower == "aws:vpcsourceip"
+	if isSourceIPKey && cidrListCoversInternet(values) {
+		return false
+	}
 	for _, rawVal := range values {
 		v := strings.TrimSpace(rawVal)
 		if v == "" || v == "*" || strings.Trim(v, "*?") == "" {
 			return false
 		}
-		if (keyLower == "aws:sourceip" || keyLower == "aws:vpcsourceip") && isPublicCIDR(v) {
+		if isGlobOp && strings.ContainsAny(v, "*?") {
+			return false
+		}
+		if isSourceIPKey && (isPublicCIDR(v) || isOverlyBroadCIDR(v)) {
 			return false
 		}
 	}
@@ -1585,15 +1960,35 @@ func scanCFNYAMLAccessHardening(relPath string, docs []*yaml.Node, exempts *file
 			switch {
 			case strings.EqualFold(typeVal, "AWS::EC2::SecurityGroup"):
 				if ing := yamlMappingValue(props, "SecurityGroupIngress"); ing != nil && ing.Kind == yaml.SequenceNode {
+					agg := newSGPortCIDRAggregator()
 					for idx, elem := range ing.Content {
 						rule := resolveYAMLAlias(elem)
 						if rule != nil && rule.Kind == yaml.MappingNode {
-							evalCFNSGIngressRule(relPath, fmt.Sprintf("%s[%d]", resName, idx), maxLine(rule.Line, parentLine), parentLine, rule, exempts, fp, isTest, allowPositive)
+							evalCFNSGIngressRule(relPath, fmt.Sprintf("%s[%d]", resName, idx), maxLine(rule.Line, parentLine), parentLine, rule, agg, exempts, fp, isTest, allowPositive)
 						}
+					}
+					if sp, cs, ok := agg.firstUnflaggedInternetCoveredPort(); ok {
+						portDesc := fmt.Sprintf("port %d", sp)
+						fp.Hardening.HasPermissiveIngress = true
+						fp.Hardening.HasWeakAccessControl = true
+						exempt, exemptNote := lookupExemptionLines(exempts, parentLine, resKeyNode.Line)
+						fp.Findings = append(fp.Findings, model.Finding{
+							Fingerprint: policy.Fingerprint(policy.RuleHardeningAccess, relPath, fmt.Sprintf("cfn-sg-ingress:%s:split:%s", resName, portDesc)),
+							RuleID:      policy.RuleHardeningAccess,
+							File:        relPath,
+							Line:        parentLine,
+							Message:     fmt.Sprintf("Permissive CloudFormation security group %q covers full internet via combined CIDRs (%s) to %s", resName, strings.Join(cs, ", "), portDesc),
+							Remediation: "Restrict `CidrIp` / `CidrIpv6` to private/trusted CIDRs or reference a `SourceSecurityGroupId`.",
+							Severity:    model.SeverityError,
+							Posture:     model.PostureQuantumVulnerable,
+							Exempted:    exempt,
+							ExemptNote:  exemptNote,
+							IsTest:      isTest,
+						})
 					}
 				}
 			case strings.EqualFold(typeVal, "AWS::EC2::SecurityGroupIngress"):
-				evalCFNSGIngressRule(relPath, resName, parentLine, parentLine, props, exempts, fp, isTest, allowPositive)
+				evalCFNSGIngressRule(relPath, resName, parentLine, parentLine, props, nil, exempts, fp, isTest, allowPositive)
 			case strings.EqualFold(typeVal, "AWS::IAM::Policy"),
 				strings.EqualFold(typeVal, "AWS::IAM::ManagedPolicy"),
 				strings.EqualFold(typeVal, "AWS::S3::BucketPolicy"),
@@ -1621,7 +2016,7 @@ func scanCFNYAMLAccessHardening(relPath string, docs []*yaml.Node, exempts *file
 	}
 }
 
-func evalCFNSGIngressRule(relPath, label string, lineNo, parentLine int, rule *yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
+func evalCFNSGIngressRule(relPath, label string, lineNo, parentLine int, rule *yaml.Node, agg *sgPortCIDRAggregator, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
 	var cidrs []string
 	if v, ok := yamlPlainStringScalar(yamlMappingValue(rule, "CidrIp")); ok && v != "" {
 		cidrs = append(cidrs, v)
@@ -1635,19 +2030,33 @@ func evalCFNSGIngressRule(relPath, label string, lineNo, parentLine int, rule *y
 	proto, _ := yamlPlainStringScalar(yamlMappingValue(rule, "IpProtocol"))
 	fromPort, hasFrom := yamlPlainIntScalar(yamlMappingValue(rule, "FromPort"))
 	toPort, hasTo := yamlPlainIntScalar(yamlMappingValue(rule, "ToPort"))
+	exposedPorts := sensitivePortsExposedByRange(fromPort, toPort, hasFrom && hasTo, proto)
 
 	var publicMatched []string
 	hasRestricted := false
+	hasOverlyBroad := false
 	for _, c := range cidrs {
 		if isPublicCIDR(c) {
 			publicMatched = append(publicMatched, c)
-		} else {
-			hasRestricted = true
+		} else if strings.TrimSpace(c) != "" {
+			if isOverlyBroadCIDR(c) {
+				hasOverlyBroad = true
+			} else {
+				hasRestricted = true
+			}
+		}
+	}
+	if len(publicMatched) == 0 && cidrListCoversInternet(cidrs) {
+		for _, c := range cidrs {
+			if t := strings.TrimSpace(c); t != "" {
+				publicMatched = append(publicMatched, t)
+			}
 		}
 	}
 
 	if len(publicMatched) > 0 {
 		if portDesc, exposed := portRangeExposesSensitive(fromPort, toPort, hasFrom && hasTo, proto); exposed {
+			agg.record(exposedPorts, cidrs, true)
 			fp.Hardening.HasPermissiveIngress = true
 			fp.Hardening.HasWeakAccessControl = true
 			exempt, exemptNote := lookupExemptionLines(exempts, lineNo, parentLine)
@@ -1669,7 +2078,9 @@ func evalCFNSGIngressRule(relPath, label string, lineNo, parentLine int, rule *y
 		return
 	}
 
-	if (hasRestricted || hasSourceSG) && allowPositive {
+	agg.record(exposedPorts, cidrs, false)
+
+	if ((hasRestricted || hasSourceSG) && !hasOverlyBroad) && allowPositive {
 		fp.Hardening.HasStrictAuthOrMTLS = true
 	}
 }
@@ -1860,6 +2271,7 @@ func (s nginxAuthState) applyScope(list crossplane.Directives) nginxAuthState {
 	if hasAccessRule {
 		// In Nginx, allow/deny directives in a child block replace inherited allow/deny rules.
 		sawPublicAllow := false
+		var allowedCIDRs []string
 		restricted := false
 		for _, d := range list {
 			if d == nil || d.IsComment() || d.IsBlock() || len(d.Args) == 0 {
@@ -1868,11 +2280,13 @@ func (s nginxAuthState) applyScope(list crossplane.Directives) nginxAuthState {
 			arg0 := strings.ToLower(strings.TrimSpace(d.Args[0]))
 			switch strings.ToLower(d.Directive) {
 			case "allow":
-				if arg0 == "all" || isPublicCIDR(arg0) {
+				if arg0 == "all" || isPublicCIDR(arg0) || isOverlyBroadCIDR(arg0) {
 					sawPublicAllow = true
+				} else if arg0 != "" {
+					allowedCIDRs = append(allowedCIDRs, arg0)
 				}
 			case "deny":
-				if arg0 == "all" && !sawPublicAllow {
+				if arg0 == "all" && !sawPublicAllow && !cidrListCoversInternet(allowedCIDRs) {
 					restricted = true
 				}
 			}
@@ -2132,33 +2546,37 @@ func k8sIngressHasStrictAuth(root, anns *yaml.Node, ingNS string, traefikMWs []k
 	if len(annMap) == 0 {
 		return false
 	}
-	// 1. NGINX Ingress external auth-url (auth-signin alone does NOT enforce authentication).
-	if isActiveAuthAnnotationVal(annMap["nginx.ingress.kubernetes.io/auth-url"]) {
-		return true
-	}
-	// 2. NGINX Ingress basic/digest auth requires BOTH auth-type AND auth-secret.
-	if isActiveAuthAnnotationVal(annMap["nginx.ingress.kubernetes.io/auth-type"]) &&
-		isActiveAuthAnnotationVal(annMap["nginx.ingress.kubernetes.io/auth-secret"]) {
-		return true
-	}
-	// 3. NGINX Ingress client-certificate mTLS requires auth-tls-secret AND auth-tls-verify-client: "on".
-	if isActiveAuthAnnotationVal(annMap["nginx.ingress.kubernetes.io/auth-tls-secret"]) &&
-		strings.EqualFold(annMap["nginx.ingress.kubernetes.io/auth-tls-verify-client"], "on") {
-		return true
-	}
-	// 4. AWS ALB Ingress auth-type (cognito / oidc) when using the ALB controller.
-	if k8sIngressUsesALBController(root, anns) {
+	ctrl := k8sIngressController(yamlMappingValue(root, "metadata"), yamlMappingValue(root, "spec"))
+	switch ctrl {
+	case "nginx":
+		// 1. NGINX Ingress external auth-url (auth-signin alone does NOT enforce authentication).
+		if isActiveAuthAnnotationVal(annMap["nginx.ingress.kubernetes.io/auth-url"]) {
+			return true
+		}
+		// 2. NGINX Ingress basic/digest auth requires BOTH auth-type AND auth-secret.
+		if isActiveAuthAnnotationVal(annMap["nginx.ingress.kubernetes.io/auth-type"]) &&
+			isActiveAuthAnnotationVal(annMap["nginx.ingress.kubernetes.io/auth-secret"]) {
+			return true
+		}
+		// 3. NGINX Ingress client-certificate mTLS requires auth-tls-secret AND auth-tls-verify-client: "on".
+		if isActiveAuthAnnotationVal(annMap["nginx.ingress.kubernetes.io/auth-tls-secret"]) &&
+			strings.EqualFold(annMap["nginx.ingress.kubernetes.io/auth-tls-verify-client"], "on") {
+			return true
+		}
+	case "alb":
+		// 4. AWS ALB Ingress auth-type (cognito / oidc) when using the ALB controller.
 		albAuth := strings.ToLower(annMap["alb.ingress.kubernetes.io/auth-type"])
 		if albAuth == "cognito" || albAuth == "oidc" {
 			return true
 		}
-	}
-	// 5. Traefik Ingress middleware explicitly resolved to a forwardAuth/basicAuth/digestAuth Middleware CRD.
-	if mwAnn := annMap["traefik.ingress.kubernetes.io/router.middlewares"]; mwAnn != "" {
-		if resolveK8sTraefikMiddlewareAnnotation(mwAnn, ingNS, traefikMWs, func(mw k8sTraefikMiddlewareSpec) bool {
-			return mw.hasAuth
-		}) {
-			return true
+	case "traefik":
+		// 5. Traefik Ingress middleware explicitly resolved to a forwardAuth/basicAuth/digestAuth Middleware CRD.
+		if mwAnn := annMap["traefik.ingress.kubernetes.io/router.middlewares"]; mwAnn != "" {
+			if resolveK8sTraefikMiddlewareAnnotation(mwAnn, ingNS, traefikMWs, func(mw k8sTraefikMiddlewareSpec) bool {
+				return mw.hasAuth
+			}) {
+				return true
+			}
 		}
 	}
 	return false

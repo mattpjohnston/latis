@@ -70,8 +70,8 @@ type DiscoveredTarget struct {
 // DiscoverOptions configures pack-aware repository endpoint discovery.
 type DiscoverOptions struct {
 	// Pack selects pack-aware discovery rules. When Pack includes PackHardening,
-	// explicit non-redirecting cleartext HTTP Nginx listeners are included so live
-	// probing can confirm cleartext exposure on the wire.
+	// non-redirecting cleartext HTTP Nginx listeners (including implicit port 80)
+	// are included so live probing can confirm cleartext exposure on the wire.
 	Pack model.PackID
 	// IncludeCleartextHTTP explicitly enables discovery of non-redirecting cleartext
 	// HTTP listeners regardless of Pack.
@@ -471,25 +471,30 @@ func extractNginxTargetsWithOptions(relPath string, data []byte, includeCleartex
 	}
 	var out []DiscoveredTarget
 	for _, cfg := range payload.Config {
-		walkNginxBlocks(cfg.Parsed, relPath, includeCleartext, &out)
+		walkNginxBlocks(cfg.Parsed, relPath, includeCleartext, false, &out)
 	}
 	return out
 }
 
-func walkNginxBlocks(list crossplane.Directives, relPath string, includeCleartext bool, out *[]DiscoveredTarget) {
+func walkNginxBlocks(list crossplane.Directives, relPath string, includeCleartext, inHTTP bool, out *[]DiscoveredTarget) {
 	for _, d := range list {
 		if d == nil || d.IsComment() || !d.IsBlock() {
 			continue
 		}
-		if strings.EqualFold(d.Directive, "server") {
-			extractNginxServerBlock(d.Block, relPath, includeCleartext, out)
-			continue
+		switch strings.ToLower(d.Directive) {
+		case "http":
+			walkNginxBlocks(d.Block, relPath, includeCleartext, true, out)
+		case "server":
+			extractNginxServerBlock(d.Block, relPath, includeCleartext, inHTTP, out)
+		case "stream", "mail":
+			walkNginxBlocks(d.Block, relPath, includeCleartext, false, out)
+		default:
+			walkNginxBlocks(d.Block, relPath, includeCleartext, inHTTP, out)
 		}
-		walkNginxBlocks(d.Block, relPath, includeCleartext, out)
 	}
 }
 
-func extractNginxServerBlock(block crossplane.Directives, relPath string, includeCleartext bool, out *[]DiscoveredTarget) {
+func extractNginxServerBlock(block crossplane.Directives, relPath string, includeCleartext, inHTTP bool, out *[]DiscoveredTarget) {
 	type namedHost struct {
 		host string
 		line int
@@ -504,11 +509,19 @@ func extractNginxServerBlock(block crossplane.Directives, relPath string, includ
 		seenPort             = map[string]bool{}
 		portHasPublicListen  = map[string]bool{}
 		portHasPrivateListen = map[string]bool{}
+		hasAnyListen         bool
+		hasLocation          bool
 		hasSSLConfig         bool
 	)
 
 	for _, d := range block {
-		if d == nil || d.IsComment() || d.IsBlock() {
+		if d == nil || d.IsComment() {
+			continue
+		}
+		if d.IsBlock() {
+			if strings.EqualFold(d.Directive, "location") {
+				hasLocation = true
+			}
 			continue
 		}
 		switch strings.ToLower(d.Directive) {
@@ -516,6 +529,7 @@ func extractNginxServerBlock(block crossplane.Directives, relPath string, includ
 			if len(d.Args) == 0 {
 				continue
 			}
+			hasAnyListen = true
 			listenHost, port := extractNginxListenHostPort(d.Args[0])
 			isSSL := port == "443"
 			for _, arg := range d.Args[1:] {
@@ -553,6 +567,18 @@ func extractNginxServerBlock(block crossplane.Directives, relPath string, includ
 				serverNames = append(serverNames, namedHost{host: arg, line: d.Line})
 			}
 		}
+	}
+
+	// Mirror Nginx's implicit default port-80 listener for cleartext discovery when
+	// a non-TLS HTTP server block omits listen directives.
+	if includeCleartext &&
+		!hasAnyListen &&
+		len(sslPorts) == 0 && len(plainPorts) == 0 && len(nonHTTPPorts) == 0 &&
+		!hasSSLConfig &&
+		len(serverNames) > 0 &&
+		(inHTTP || hasLocation) {
+		plainPorts = append(plainPorts, "80")
+		portHasPublicListen["80"] = true
 	}
 
 	var probePorts []string
@@ -625,11 +651,8 @@ func nginxServerRedirectsToHTTPS(block crossplane.Directives) bool {
 		}
 		switch strings.ToLower(d.Directive) {
 		case "if":
-			cond := strings.ToLower(strings.Join(d.Args, " "))
-			if strings.Contains(cond, "$scheme") || strings.Contains(cond, "$https") || strings.Contains(cond, "$http_x_forwarded_proto") {
-				if nginxBlockHasHTTPSRedirect(d.Block) {
-					return true
-				}
+			if nginxIfMatchesPlaintextHTTP(d.Args) && nginxBlockHasHTTPSRedirect(d.Block) {
+				return true
 			}
 		case "location":
 			if nginxBlockHasHTTPSRedirect(d.Block) {
@@ -645,6 +668,77 @@ func nginxServerRedirectsToHTTPS(block crossplane.Directives) bool {
 		}
 	}
 	return hasRootRedirect && !hasNonRedirectLocation
+}
+
+func nginxIfMatchesPlaintextHTTP(args []string) bool {
+	tokens := normalizeNginxIfTokens(args)
+	if len(tokens) != 3 {
+		return false
+	}
+	lhs := strings.ToLower(unquoteNginxToken(tokens[0]))
+	op := tokens[1]
+	rhs := unquoteNginxToken(tokens[2])
+
+	switch lhs {
+	case "$scheme", "$http_x_forwarded_proto":
+		switch op {
+		case "=":
+			return rhs == "http"
+		case "!=":
+			return rhs == "https"
+		case "~":
+			return rhs == "^http$"
+		case "~*":
+			return strings.EqualFold(rhs, "^http$")
+		case "!~":
+			return rhs == "^https$"
+		case "!~*":
+			return strings.EqualFold(rhs, "^https$")
+		}
+	case "$https":
+		switch op {
+		case "=":
+			return rhs == ""
+		case "!=":
+			return rhs == "on"
+		case "~", "~*":
+			return rhs == "^$"
+		case "!~":
+			return rhs == "^on$"
+		case "!~*":
+			return strings.EqualFold(rhs, "^on$")
+		}
+	}
+	return false
+}
+
+func normalizeNginxIfTokens(args []string) []string {
+	if len(args) == 0 {
+		return nil
+	}
+	tokens := make([]string, len(args))
+	copy(tokens, args)
+	if strings.HasPrefix(tokens[0], "(") && strings.HasSuffix(tokens[len(tokens)-1], ")") {
+		tokens[0] = strings.TrimLeft(strings.TrimPrefix(tokens[0], "("), " \t")
+		last := len(tokens) - 1
+		tokens[last] = strings.TrimRight(strings.TrimSuffix(tokens[last], ")"), " \t")
+		if tokens[0] == "" {
+			tokens = tokens[1:]
+		}
+		if len(tokens) > 0 && tokens[len(tokens)-1] == "" {
+			tokens = tokens[:len(tokens)-1]
+		}
+	}
+	return tokens
+}
+
+func unquoteNginxToken(tok string) string {
+	if len(tok) >= 2 {
+		if (tok[0] == '"' && tok[len(tok)-1] == '"') || (tok[0] == '\'' && tok[len(tok)-1] == '\'') {
+			return tok[1 : len(tok)-1]
+		}
+	}
+	return tok
 }
 
 func nginxBlockHasHTTPSRedirect(block crossplane.Directives) bool {
@@ -1646,15 +1740,15 @@ func extractK8sIngressNode(root *yaml.Node, relPath string, out *[]DiscoveredTar
 		return
 	}
 
-	ingressExp := classifyK8sIngressExposure(root, spec)
-	resolveExp := func(host string) model.ExposureClass {
+	ingressExp, ingressLayer := classifyK8sIngressExposure(root, spec)
+	resolveExp := func(host string) (model.ExposureClass, string) {
 		if ingressExp != "" {
-			return ingressExp
+			return ingressExp, ingressLayer
 		}
 		if classifyHostExposure(host) == model.ExposurePrivate {
-			return model.ExposurePrivate
+			return model.ExposurePrivate, ExposureLayerTransport
 		}
-		return model.ExposurePublic
+		return model.ExposurePublic, ExposureLayerTransport
 	}
 
 	if tlsSeq := yamlMapVal(spec, "tls"); tlsSeq != nil && tlsSeq.Kind == yaml.SequenceNode {
@@ -1666,7 +1760,7 @@ func extractK8sIngressNode(root *yaml.Node, relPath string, out *[]DiscoveredTar
 			for _, hNode := range hostsSeq.Content {
 				if h, ok := yamlPlainString(hNode); ok {
 					if dt, valid := buildDiscoveredTarget(TargetTLS, h, "443", relPath, "k8s-ingress", hNode.Line); valid {
-						dt.DeclaredExposure = resolveExp(h)
+						dt.DeclaredExposure, dt.ExposureLayer = resolveExp(h)
 						*out = append(*out, dt)
 					}
 				}
@@ -1679,7 +1773,7 @@ func extractK8sIngressNode(root *yaml.Node, relPath string, out *[]DiscoveredTar
 			hostNode := yamlMapVal(item, "host")
 			if h, ok := yamlPlainString(hostNode); ok {
 				if dt, valid := buildDiscoveredTarget(TargetTLS, h, "443", relPath, "k8s-ingress", hostNode.Line); valid {
-					dt.DeclaredExposure = resolveExp(h)
+					dt.DeclaredExposure, dt.ExposureLayer = resolveExp(h)
 					*out = append(*out, dt)
 				}
 			}
@@ -1687,12 +1781,13 @@ func extractK8sIngressNode(root *yaml.Node, relPath string, out *[]DiscoveredTar
 	}
 }
 
-func classifyK8sIngressExposure(root, spec *yaml.Node) model.ExposureClass {
+func classifyK8sIngressExposure(root, spec *yaml.Node) (model.ExposureClass, string) {
 	meta := yamlMapVal(root, "metadata")
 	annotations := yamlMapVal(meta, "annotations")
 
-	explicitPrivate := false
-	explicitPublic := false
+	transportPrivate := false
+	transportPublic := false
+	httpACLPrivate := false
 	classAnnotationPrivate := false
 
 	if annotations != nil && annotations.Kind == yaml.MappingNode {
@@ -1713,23 +1808,23 @@ func classifyK8sIngressExposure(root, spec *yaml.Node) model.ExposureClass {
 			case "alb.ingress.kubernetes.io/scheme", "service.beta.kubernetes.io/aws-load-balancer-scheme":
 				switch valLower {
 				case "internal":
-					explicitPrivate = true
+					transportPrivate = true
 				case "internet-facing":
-					explicitPublic = true
+					transportPublic = true
 				}
 			case "service.beta.kubernetes.io/aws-load-balancer-internal", "service.beta.kubernetes.io/azure-load-balancer-internal":
 				switch valLower {
 				case "true":
-					explicitPrivate = true
+					transportPrivate = true
 				case "false":
-					explicitPublic = true
+					transportPublic = true
 				}
 			case "networking.gke.io/load-balancer-type", "cloud.google.com/load-balancer-type":
 				switch valLower {
 				case "internal":
-					explicitPrivate = true
+					transportPrivate = true
 				case "external":
-					explicitPublic = true
+					transportPublic = true
 				}
 			case "kubernetes.io/ingress.class":
 				if hasPrivateIdentifierToken(valLower) {
@@ -1751,27 +1846,33 @@ func classifyK8sIngressExposure(root, spec *yaml.Node) model.ExposureClass {
 					}
 				}
 				if hasCIDR && allPrivate {
-					explicitPrivate = true
+					httpACLPrivate = true
 				}
 			}
 		}
 	}
 
-	// Explicit controller exposure annotations take precedence over ingressClassName / ingress.class heuristics.
-	if explicitPrivate {
-		return model.ExposurePrivate
+	// Explicit transport-layer LB annotations take precedence over ingressClassName / ingress.class heuristics.
+	if transportPrivate {
+		return model.ExposurePrivate, ExposureLayerTransport
 	}
-	if explicitPublic {
-		return model.ExposurePublic
+	if transportPublic {
+		if httpACLPrivate {
+			return model.ExposurePrivate, ExposureLayerHTTPACL
+		}
+		return model.ExposurePublic, ExposureLayerTransport
 	}
 
 	if className, ok := yamlPlainString(yamlMapVal(spec, "ingressClassName")); ok && hasPrivateIdentifierToken(className) {
-		return model.ExposurePrivate
+		return model.ExposurePrivate, ExposureLayerTransport
 	}
 	if classAnnotationPrivate {
-		return model.ExposurePrivate
+		return model.ExposurePrivate, ExposureLayerTransport
 	}
-	return ""
+	if httpACLPrivate {
+		return model.ExposurePrivate, ExposureLayerHTTPACL
+	}
+	return "", ExposureLayerTransport
 }
 
 // --- 6. Terraform extractor (gotreesitter/grammars/hcl) ---

@@ -330,22 +330,29 @@ spec:
 			t.Fatalf("expected LATIS-HARD-001 on K8s Ingress lacking rate-limit/WAF annotations, got findings=%+v state=%+v", res.ActiveFindings, fp.Hardening)
 		}
 
-		annotations := []string{
-			"nginx.ingress.kubernetes.io/limit-rps: \"20\"",
-			"nginx.ingress.kubernetes.io/limit-rpm: \"600\"",
-			"nginx.ingress.kubernetes.io/limit-connections: \"10\"",
-			"alb.ingress.kubernetes.io/wafv2-acl-arn: \"arn:aws:wafv2:us-east-1:123:regional/webacl/prod/id\"",
-			"haproxy.org/rate-limit-requests: \"100\"",
+		cases := []struct {
+			class string
+			ann   string
+		}{
+			{"nginx", "nginx.ingress.kubernetes.io/limit-rps: \"20\""},
+			{"nginx", "nginx.ingress.kubernetes.io/limit-rpm: \"600\""},
+			{"nginx", "nginx.ingress.kubernetes.io/limit-connections: \"10\""},
+			{"alb", "alb.ingress.kubernetes.io/wafv2-acl-arn: \"arn:aws:wafv2:us-east-1:123:regional/webacl/prod/id\""},
+			{"haproxy", "haproxy.org/rate-limit-requests: \"100\""},
 		}
-		for _, ann := range annotations {
-			good := strings.Replace(vuln, "  name: public-api", "  name: public-api\n  annotations:\n    "+ann, 1)
+		for _, tc := range cases {
+			good := strings.Replace(vuln, "  name: public-api", "  name: public-api\n  annotations:\n    "+tc.ann, 1)
+			good = strings.Replace(good, "spec:\n", "spec:\n  ingressClassName: "+tc.class+"\n", 1)
 			fpOK, resOK := scanHardeningSingle(t, "k8s/ingress.yaml", good)
 			if len(resOK.ActiveFindings) != 0 || !fpOK.Hardening.HasWAFOrRateLimit {
-				t.Fatalf("annotation %s: expected compliant Ingress, got findings=%+v state=%+v", ann, resOK.ActiveFindings, fpOK.Hardening)
+				t.Fatalf("annotation %s (class %s): expected compliant Ingress, got findings=%+v state=%+v", tc.ann, tc.class, resOK.ActiveFindings, fpOK.Hardening)
 			}
 		}
 
-		// Traefik Ingress middleware requires a resolved rateLimit Middleware CRD in the same manifest.
+		// Traefik Ingress middleware requires a resolved rateLimit Middleware CRD in the same manifest
+		// AND matching traefik ingressClassName.
+		traefikIng := strings.Replace(vuln, "  name: public-api", "  name: public-api\n  annotations:\n    traefik.ingress.kubernetes.io/router.middlewares: \"default-ratelimit@kubernetescrd\"", 1)
+		traefikIng = strings.Replace(traefikIng, "spec:\n", "spec:\n  ingressClassName: traefik\n", 1)
 		traefikWithCRD := `apiVersion: traefik.io/v1alpha1
 kind: Middleware
 metadata:
@@ -355,7 +362,7 @@ spec:
   rateLimit:
     average: 100
 ---
-` + strings.Replace(vuln, "  name: public-api", "  name: public-api\n  annotations:\n    traefik.ingress.kubernetes.io/router.middlewares: \"default-ratelimit@kubernetescrd\"", 1)
+` + traefikIng
 		fpTrOK, resTrOK := scanHardeningSingle(t, "k8s/traefik-ingress.yaml", traefikWithCRD)
 		if len(resTrOK.ActiveFindings) != 0 || !fpTrOK.Hardening.HasWAFOrRateLimit {
 			t.Fatalf("resolved Traefik middleware Ingress: expected compliant Ingress, got findings=%+v state=%+v", resTrOK.ActiveFindings, fpTrOK.Hardening)
@@ -936,6 +943,7 @@ metadata:
   annotations:
     nginx.ingress.kubernetes.io/limit-rps: "10"
 spec:
+  ingressClassName: nginx
   rules:
     - host: corp.example.com
       http:
@@ -1789,6 +1797,7 @@ metadata:
   annotations:
     nginx.ingress.kubernetes.io/limit-rps: "20"
 spec:
+  ingressClassName: nginx
   rules:
     - host: good.example.com
 ---
@@ -1797,6 +1806,7 @@ kind: Ingress
 metadata:
   name: bad-ing
 spec:
+  ingressClassName: nginx
   rules:
     - host: bad.example.com
 `)
@@ -1809,6 +1819,7 @@ metadata:
   annotations:
     nginx.ingress.kubernetes.io/limit-rps: "20"
 spec:
+  ingressClassName: nginx
   rules:
     - host: good.example.com
 `)
@@ -1820,6 +1831,20 @@ spec:
 		}
 		if msg := scanner.VerifyFileRemediation("k8s/multi.yaml", baseK8s, []byte(flippedInternal), rulesWAF, pol); msg == "" {
 			t.Fatal("expected flipping public K8s Ingress to internal annotation to fail closed")
+		}
+		baseALB := []byte(`
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: bad-alb
+spec:
+  ingressClassName: alb
+  rules:
+    - host: alb.example.com
+`)
+		flippedALBInternal := strings.Replace(string(baseALB), "  name: bad-alb", "  name: bad-alb\n  annotations:\n    alb.ingress.kubernetes.io/scheme: internal", 1)
+		if msg := scanner.VerifyFileRemediation("k8s/alb.yaml", baseALB, []byte(flippedALBInternal), rulesWAF, pol); msg == "" {
+			t.Fatal("expected flipping public ALB K8s Ingress to internal scheme to fail closed")
 		}
 		if msg := scanner.VerifyFileRemediation("k8s/multi.yaml", baseK8s, []byte(fixedBadIng), rulesWAF, pol); msg != "" {
 			t.Fatalf("expected adding rate-limit annotation to bad-ing to pass, got %q", msg)
@@ -2239,6 +2264,7 @@ metadata:
     nginx.ingress.kubernetes.io/limit-rps: "10"
 %s
 spec:
+  ingressClassName: nginx
   rules:
     - host: corp.example.com
       http:
@@ -2948,6 +2974,857 @@ components:
 		fp4, res4 := scanHardeningSingle(t, "api/allof-branch-true.yaml", weakBranchTrue)
 		if countRule(res4.ActiveFindings, policy.RuleHardeningAPISchema) != 1 || fp4.Hardening.HasStrictAPISchema {
 			t.Fatalf("expected allOf with additionalProperties: true branch to emit LATIS-HARD-003, got findings=%+v state=%+v", res4.ActiveFindings, fp4.Hardening)
+		}
+	})
+}
+
+func TestHardeningFixRound2_LunaBlockingIssues(t *testing.T) {
+	t.Parallel()
+	pol := hardeningPolicy(t, model.PackHardening)
+
+	t.Run("issue1_k8s_ingress_controller_scoped_annotations", func(t *testing.T) {
+		// Mismatched controller: ingressClassName: alb with nginx annotations MUST fail closed on BOTH WAF and Access!
+		albWithNginxAnns := `
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: mismatched
+  annotations:
+    nginx.ingress.kubernetes.io/limit-rps: "20"
+    nginx.ingress.kubernetes.io/auth-url: "https://auth.corp.example.com/verify"
+spec:
+  ingressClassName: alb
+  rules:
+    - host: corp.example.com
+      http:
+        paths:
+          - path: /admin
+            pathType: Prefix
+            backend:
+              service: { name: admin, port: { number: 8080 } }
+`
+		fpMis, resMis := scanHardeningSingle(t, "k8s/alb-with-nginx-anns.yaml", albWithNginxAnns)
+		if countRule(resMis.ActiveFindings, policy.RuleHardeningWAF) != 1 ||
+			countRule(resMis.ActiveFindings, policy.RuleHardeningAccess) != 1 ||
+			fpMis.Hardening.HasWAFOrRateLimit || fpMis.Hardening.HasStrictAuthOrMTLS {
+			t.Fatalf("expected ingressClassName: alb + nginx annotations to flag BOTH LATIS-HARD-001 and LATIS-HARD-002, got findings=%+v state=%+v",
+				resMis.ActiveFindings, fpMis.Hardening)
+		}
+
+		// Omitted ingressClassName (unknown controller) with nginx annotations MUST fail closed!
+		unknownWithNginx := strings.Replace(albWithNginxAnns, "  ingressClassName: alb\n", "", 1)
+		fpUnk, resUnk := scanHardeningSingle(t, "k8s/unknown-controller.yaml", unknownWithNginx)
+		if countRule(resUnk.ActiveFindings, policy.RuleHardeningWAF) != 1 ||
+			countRule(resUnk.ActiveFindings, policy.RuleHardeningAccess) != 1 ||
+			fpUnk.Hardening.HasWAFOrRateLimit || fpUnk.Hardening.HasStrictAuthOrMTLS {
+			t.Fatalf("expected omitted ingressClassName + nginx annotations to fail closed, got findings=%+v state=%+v",
+				resUnk.ActiveFindings, fpUnk.Hardening)
+		}
+
+		// Omitted ingressClassName with alb.ingress.kubernetes.io/scheme: internal MUST NOT skip WAF!
+		unknownInternalALB := `
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: maybe-internal
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internal
+spec:
+  rules:
+    - host: api.example.com
+`
+		_, resUnkInt := scanHardeningSingle(t, "k8s/unknown-alb-internal.yaml", unknownInternalALB)
+		if countRule(resUnkInt.ActiveFindings, policy.RuleHardeningWAF) != 1 {
+			t.Fatalf("expected omitted ingressClassName + alb internal scheme NOT to skip LATIS-HARD-001, got %+v", resUnkInt.ActiveFindings)
+		}
+
+		// Other cross-controller mismatches MUST fail closed.
+		mismatches := map[string]string{
+			"nginx_with_haproxy_rl": `
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: m1
+  annotations:
+    haproxy.org/rate-limit-requests: "100"
+spec:
+  ingressClassName: nginx
+  rules: [{ host: a.example.com }]
+`,
+			"haproxy_with_nginx_modsec": `
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: m2
+  annotations:
+    nginx.ingress.kubernetes.io/enable-modsecurity: "true"
+spec:
+  ingressClassName: haproxy
+  rules: [{ host: a.example.com }]
+`,
+			"gce_with_nginx_rl": `
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: m3
+  annotations:
+    nginx.ingress.kubernetes.io/limit-rps: "10"
+spec:
+  ingressClassName: gce
+  rules: [{ host: a.example.com }]
+`,
+			"alb_with_traefik_crd": `
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: rl
+  namespace: default
+spec:
+  rateLimit: { average: 50 }
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: m4
+  annotations:
+    traefik.ingress.kubernetes.io/router.middlewares: "default-rl@kubernetescrd"
+spec:
+  ingressClassName: alb
+  rules: [{ host: a.example.com }]
+`,
+		}
+		for name, yamlSrc := range mismatches {
+			fp, res := scanHardeningSingle(t, "k8s/"+name+".yaml", yamlSrc)
+			if countRule(res.ActiveFindings, policy.RuleHardeningWAF) != 1 || fp.Hardening.HasWAFOrRateLimit {
+				t.Fatalf("case %s: expected mismatched controller annotations to emit LATIS-HARD-001, got findings=%+v state=%+v", name, res.ActiveFindings, fp.Hardening)
+			}
+		}
+
+		// Legacy kubernetes.io/ingress.class annotation matching nginx annotations PASSES.
+		legacyNginx := `
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: legacy-nginx
+  annotations:
+    kubernetes.io/ingress.class: "nginx"
+    nginx.ingress.kubernetes.io/limit-rps: "20"
+    nginx.ingress.kubernetes.io/auth-url: "https://auth.corp.example.com/verify"
+spec:
+  rules:
+    - host: corp.example.com
+      http:
+        paths:
+          - path: /admin
+            pathType: Prefix
+            backend:
+              service: { name: admin, port: { number: 8080 } }
+`
+		fpLeg, resLeg := scanHardeningSingle(t, "k8s/legacy-nginx.yaml", legacyNginx)
+		if len(resLeg.ActiveFindings) != 0 || !fpLeg.Hardening.HasWAFOrRateLimit || !fpLeg.Hardening.HasStrictAuthOrMTLS {
+			t.Fatalf("expected legacy kubernetes.io/ingress.class: nginx to pass, got findings=%+v state=%+v", resLeg.ActiveFindings, fpLeg.Hardening)
+		}
+	})
+
+	t.Run("issue4_terraform_conditional_inline_waf_attrs", func(t *testing.T) {
+		condInlineTF := `
+locals {
+  maybe_armor = var.enable_waf ? google_compute_security_policy.armor.id : null
+}
+
+resource "aws_cloudfront_distribution" "cdn_ternary_null" {
+  enabled    = true
+  web_acl_id = var.enable_waf ? aws_wafv2_web_acl.edge.arn : null
+}
+
+resource "aws_cloudfront_distribution" "cdn_try_null" {
+  enabled    = true
+  web_acl_id = try(aws_wafv2_web_acl.edge[0].arn, null)
+}
+
+resource "aws_api_gateway_stage" "stage_ternary_empty" {
+  stage_name  = "prod"
+  web_acl_arn = var.enable_waf ? aws_wafv2_web_acl.edge.arn : ""
+}
+
+resource "aws_apigatewayv2_stage" "stage_coalesce_null" {
+  name        = "v2"
+  web_acl_arn = coalesce(var.web_acl_arn, null)
+}
+
+resource "azurerm_application_gateway" "gw_ternary" {
+  name               = "appgw"
+  firewall_policy_id = var.enable_waf ? azurerm_web_application_firewall_policy.waf.id : ""
+  waf_configuration {
+    enabled = var.enable_waf ? true : false
+  }
+}
+
+resource "google_compute_backend_service" "gcp_local_ternary" {
+  name            = "web"
+  security_policy = local.maybe_armor
+}
+`
+		fp, res := scanHardeningSingle(t, "infra/cond_inline_waf.tf", condInlineTF)
+		if countRule(res.ActiveFindings, policy.RuleHardeningWAF) != 6 || fp.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("expected all 6 conditional/nullable inline Terraform WAF attrs to emit LATIS-HARD-001 and HasWAFOrRateLimit=false, got %d findings=%+v state=%+v",
+				countRule(res.ActiveFindings, policy.RuleHardeningWAF), res.ActiveFindings, fp.Hardening)
+		}
+
+		// Verify remediation also fails closed if attempting to "fix" CloudFront with a ternary expression.
+		baseCF := []byte("resource \"aws_cloudfront_distribution\" \"cdn\" {\n  enabled = true\n}\n")
+		badCondFix := []byte("resource \"aws_cloudfront_distribution\" \"cdn\" {\n  enabled    = true\n  web_acl_id = var.enable_waf ? aws_wafv2_web_acl.edge.arn : null\n}\n")
+		goodFix := []byte("resource \"aws_cloudfront_distribution\" \"cdn\" {\n  enabled    = true\n  web_acl_id = aws_wafv2_web_acl.edge.arn\n}\n")
+		rulesWAF := []model.RuleID{policy.RuleHardeningWAF}
+		if msg := scanner.VerifyFileRemediation("infra/cdn.tf", baseCF, badCondFix, rulesWAF, pol); msg == "" {
+			t.Fatal("expected conditional web_acl_id remediation on CloudFront to fail closed")
+		}
+		if msg := scanner.VerifyFileRemediation("infra/cdn.tf", baseCF, goodFix, rulesWAF, pol); msg != "" {
+			t.Fatalf("expected unconditional web_acl_id remediation on CloudFront to pass, got %q", msg)
+		}
+
+		// Unconditional local reference still passes.
+		staticLocalTF := `
+locals {
+  edge_acl = aws_wafv2_web_acl.edge.arn
+}
+resource "aws_cloudfront_distribution" "cdn" {
+  enabled    = true
+  web_acl_id = local.edge_acl
+}
+`
+		fpStatic, resStatic := scanHardeningSingle(t, "infra/static_local_waf.tf", staticLocalTF)
+		if len(resStatic.ActiveFindings) != 0 || !fpStatic.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("expected unconditional local static ref to pass, got findings=%+v state=%+v", resStatic.ActiveFindings, fpStatic.Hardening)
+		}
+	})
+
+	t.Run("issue5_equivalent_to_public_cidr_sets", func(t *testing.T) {
+		splitCases := map[string]string{
+			"tf_aws_sg_half_v4": `
+resource "aws_security_group" "db" {
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/1", "128.0.0.0/1"]
+  }
+}
+`,
+			"tf_aws_sg_quarter_v4_single_rule": `
+resource "aws_security_group" "db" {
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/2", "64.0.0.0/2", "128.0.0.0/2", "192.0.0.0/2"]
+  }
+}
+`,
+			"tf_aws_sg_quarter_v4_multi_blocks": `
+resource "aws_security_group" "db" {
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/2"]
+  }
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["64.0.0.0/2"]
+  }
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["128.0.0.0/2"]
+  }
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["192.0.0.0/2"]
+  }
+}
+`,
+			"tf_aws_sg_half_v6": `
+resource "aws_security_group" "ssh" {
+  ingress {
+    from_port        = 22
+    to_port          = 22
+    protocol         = "tcp"
+    ipv6_cidr_blocks = ["::/1", "8000::/1"]
+  }
+}
+`,
+			"tf_aws_sg_quarter_v6": `
+resource "aws_security_group" "ssh" {
+  ingress {
+    from_port        = 22
+    to_port          = 22
+    protocol         = "tcp"
+    ipv6_cidr_blocks = ["::/2", "4000::/2", "8000::/2", "c000::/2"]
+  }
+}
+`,
+			"tf_vpc_sg_rule_half_v4": `
+resource "aws_vpc_security_group_ingress_rule" "half" {
+  cidr_ipv4   = "0.0.0.0/1"
+  from_port   = 22
+  to_port     = 22
+  ip_protocol = "tcp"
+}
+`,
+			"tf_azure_nsg_quarter_v4": `
+resource "azurerm_network_security_group" "nsg" {
+  security_rule {
+    name                    = "ssh"
+    direction               = "Inbound"
+    access                  = "Allow"
+    destination_port_range  = "22"
+    source_address_prefixes = ["0.0.0.0/2", "64.0.0.0/2", "128.0.0.0/2", "192.0.0.0/2"]
+  }
+}
+`,
+			"tf_gcp_fw_half_v4": `
+resource "google_compute_firewall" "ssh" {
+  source_ranges = ["0.0.0.0/1", "128.0.0.0/1"]
+  allow {
+    protocol = "tcp"
+    ports    = ["22"]
+  }
+}
+`,
+		}
+		for name, tfSrc := range splitCases {
+			fp, res := scanHardeningSingle(t, "infra/"+name+".tf", tfSrc)
+			if countRule(res.ActiveFindings, policy.RuleHardeningAccess) < 1 || !fp.Hardening.HasPermissiveIngress || fp.Hardening.HasStrictAuthOrMTLS {
+				t.Fatalf("case %s: expected LATIS-HARD-002 + HasPermissiveIngress=true + HasStrictAuthOrMTLS=false, got findings=%+v state=%+v",
+					name, res.ActiveFindings, fp.Hardening)
+			}
+		}
+
+		// CloudFormation 4-quarter split across SecurityGroupIngress entries MUST also emit LATIS-HARD-002!
+		cfnSplit := `
+AWSTemplateFormatVersion: "2010-09-09"
+Resources:
+  SplitSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: split-internet
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: 0.0.0.0/2 }
+        - { IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: 64.0.0.0/2 }
+        - { IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: 128.0.0.0/2 }
+        - { IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: 192.0.0.0/2 }
+`
+		fpCFN, resCFN := scanHardeningSingle(t, "cfn/split_sg.yaml", cfnSplit)
+		if countRule(resCFN.ActiveFindings, policy.RuleHardeningAccess) != 1 || !fpCFN.Hardening.HasPermissiveIngress || fpCFN.Hardening.HasStrictAuthOrMTLS {
+			t.Fatalf("expected CFN 4-quarter split SG to emit LATIS-HARD-002 and HasStrictAuthOrMTLS=false, got findings=%+v state=%+v",
+				resCFN.ActiveFindings, fpCFN.Hardening)
+		}
+
+		// Single overly broad CIDR (0.0.0.0/2) MUST NEVER earn HasStrictAuthOrMTLS and MUST fail remediation from 0.0.0.0/0.
+		singleBroad := `
+resource "aws_security_group" "db" {
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/2"]
+  }
+}
+`
+		fpBroad, _ := scanHardeningSingle(t, "infra/broad.tf", singleBroad)
+		if fpBroad.Hardening.HasStrictAuthOrMTLS {
+			t.Fatalf("expected single broad CIDR 0.0.0.0/2 NOT to earn HasStrictAuthOrMTLS=true, got %+v", fpBroad.Hardening)
+		}
+		baseSG := []byte(strings.Replace(singleBroad, "0.0.0.0/2", "0.0.0.0/0", 1))
+		rulesAccess := []model.RuleID{policy.RuleHardeningAccess}
+		if msg := scanner.VerifyFileRemediation("infra/sg.tf", baseSG, []byte(singleBroad), rulesAccess, pol); msg == "" {
+			t.Fatal("expected narrowing 0.0.0.0/0 to 0.0.0.0/2 to fail remediation verification")
+		}
+	})
+
+	t.Run("issue6_iam_wildcard_like_conditions", func(t *testing.T) {
+		tfWildcardConds := `
+data "aws_iam_policy_document" "stringlike_wildcard_acct" {
+  statement {
+    actions   = ["s3:GetObject"]
+    resources = ["arn:aws:s3:::corp/*"]
+    principals {
+      type        = "AWS"
+      identifiers = ["*"]
+    }
+    condition {
+      test     = "StringLike"
+      variable = "aws:PrincipalArn"
+      values   = ["arn:aws:iam::*:root"]
+    }
+  }
+}
+
+data "aws_iam_policy_document" "stringlike_wildcard_suffix" {
+  statement {
+    actions   = ["s3:GetObject"]
+    resources = ["arn:aws:s3:::corp/*"]
+    principals {
+      type        = "AWS"
+      identifiers = ["*"]
+    }
+    condition {
+      test     = "StringLike"
+      variable = "aws:PrincipalArn"
+      values   = ["arn:aws:iam::123456789012:*"]
+    }
+  }
+}
+
+data "aws_iam_policy_document" "arnlike_wildcard_s3" {
+  statement {
+    actions   = ["s3:GetObject"]
+    resources = ["arn:aws:s3:::corp/*"]
+    principals {
+      type        = "AWS"
+      identifiers = ["*"]
+    }
+    condition {
+      test     = "ArnLike"
+      variable = "aws:SourceArn"
+      values   = ["arn:aws:s3:::*"]
+    }
+  }
+}
+
+data "aws_iam_policy_document" "stringlike_qmark" {
+  statement {
+    actions   = ["s3:GetObject"]
+    resources = ["arn:aws:s3:::corp/*"]
+    principals {
+      type        = "AWS"
+      identifiers = ["*"]
+    }
+    condition {
+      test     = "StringLikeIgnoreCase"
+      variable = "aws:PrincipalArn"
+      values   = ["arn:aws:iam::12345678901?:role/app"]
+    }
+  }
+}
+`
+		fpTF, resTF := scanHardeningSingle(t, "infra/iam_glob_wildcards.tf", tfWildcardConds)
+		if countRule(resTF.ActiveFindings, policy.RuleHardeningAccess) != 4 || fpTF.Hardening.HasStrictAuthOrMTLS {
+			t.Fatalf("expected 4 LATIS-HARD-002 findings for wildcard-bearing StringLike/ArnLike conditions and HasStrictAuthOrMTLS=false, got findings=%+v state=%+v",
+				resTF.ActiveFindings, fpTF.Hardening)
+		}
+
+		// JSON / CFN bucket policies with wildcard ArnLike & split-internet IpAddress also fail closed.
+		cfnWildcard := `
+AWSTemplateFormatVersion: "2010-09-09"
+Resources:
+  WildcardArnLike:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: "*"
+            Action: "s3:GetObject"
+            Resource: "arn:aws:s3:::corp/*"
+            Condition:
+              ArnLike:
+                aws:SourceArn: "arn:aws:s3:::*"
+  SplitIPBucket:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: "*"
+            Action: "s3:GetObject"
+            Resource: "arn:aws:s3:::corp/*"
+            Condition:
+              IpAddress:
+                aws:SourceIp:
+                  - "0.0.0.0/2"
+                  - "64.0.0.0/2"
+                  - "128.0.0.0/2"
+                  - "192.0.0.0/2"
+`
+		fpCFN, resCFN := scanHardeningSingle(t, "cfn/iam_glob_wildcards.yaml", cfnWildcard)
+		if countRule(resCFN.ActiveFindings, policy.RuleHardeningAccess) != 2 || fpCFN.Hardening.HasStrictAuthOrMTLS {
+			t.Fatalf("expected 2 LATIS-HARD-002 findings for CFN wildcard ArnLike and split-internet SourceIp, got findings=%+v state=%+v",
+				resCFN.ActiveFindings, fpCFN.Hardening)
+		}
+
+		// Exact-match ArnEquals / zero-wildcard StringLike still earns strict credit.
+		tfExact := `
+data "aws_iam_policy_document" "exact_arn" {
+  statement {
+    actions   = ["s3:GetObject"]
+    resources = ["arn:aws:s3:::corp/*"]
+    principals {
+      type        = "AWS"
+      identifiers = ["*"]
+    }
+    condition {
+      test     = "ArnEquals"
+      variable = "aws:PrincipalArn"
+      values   = ["arn:aws:iam::123456789012:role/deploy"]
+    }
+  }
+}
+`
+		fpEx, resEx := scanHardeningSingle(t, "infra/iam_exact.tf", tfExact)
+		if len(resEx.ActiveFindings) != 0 || !fpEx.Hardening.HasStrictAuthOrMTLS {
+			t.Fatalf("expected exact ArnEquals without wildcards to pass, got findings=%+v state=%+v", resEx.ActiveFindings, fpEx.Hardening)
+		}
+	})
+
+	t.Run("issue7_openapi_arrays_without_items", func(t *testing.T) {
+		weakArrays := map[string]string{
+			"oa3_array_no_items": `
+openapi: 3.0.3
+servers: [{ url: https://api.example.com }]
+security: [{ bearerAuth: [] }]
+paths:
+  /batch:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: array
+`,
+			"oa3_nested_prop_array_no_items": `
+openapi: 3.0.3
+servers: [{ url: https://api.example.com }]
+security: [{ bearerAuth: [] }]
+paths:
+  /batch:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                tags:
+                  type: array
+`,
+			"oa31_array_items_true": `
+openapi: 3.1.0
+servers: [{ url: https://api.example.com }]
+security: [{ bearerAuth: [] }]
+paths:
+  /batch:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: array
+              items: true
+`,
+			"oa31_array_items_empty": `
+openapi: 3.1.0
+servers: [{ url: https://api.example.com }]
+security: [{ bearerAuth: [] }]
+paths:
+  /batch:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: array
+              items: {}
+`,
+			"oa31_prefix_items_without_items_false": `
+openapi: 3.1.0
+servers: [{ url: https://api.example.com }]
+security: [{ bearerAuth: [] }]
+paths:
+  /tuple:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: array
+              prefixItems:
+                - type: string
+`,
+			"swagger2_array_no_items": `
+swagger: "2.0"
+host: api.example.com
+schemes: [https]
+security: [{ apiKey: [] }]
+paths:
+  /batch:
+    post:
+      parameters:
+        - name: body
+          in: body
+          schema:
+            type: array
+`,
+		}
+		for name, spec := range weakArrays {
+			fp, res := scanHardeningSingle(t, "api/"+name+".yaml", spec)
+			if countRule(res.ActiveFindings, policy.RuleHardeningAPISchema) != 1 || fp.Hardening.HasStrictAPISchema {
+				t.Fatalf("case %s: expected LATIS-HARD-003 and HasStrictAPISchema=false, got findings=%+v state=%+v", name, res.ActiveFindings, fp.Hardening)
+			}
+		}
+
+		strictArrays := map[string]string{
+			"oa3_array_string_items": `
+openapi: 3.0.3
+servers: [{ url: https://api.example.com }]
+security: [{ bearerAuth: [] }]
+paths:
+  /batch:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                type: string
+`,
+			"oa3_array_strict_object_items": `
+openapi: 3.0.3
+servers: [{ url: https://api.example.com }]
+security: [{ bearerAuth: [] }]
+paths:
+  /batch:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                type: object
+                additionalProperties: false
+                properties:
+                  id: { type: string }
+`,
+			"oa31_prefix_items_with_items_false": `
+openapi: 3.1.0
+servers: [{ url: https://api.example.com }]
+security: [{ bearerAuth: [] }]
+paths:
+  /tuple:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: array
+              prefixItems:
+                - type: string
+                - type: integer
+              items: false
+`,
+		}
+		for name, spec := range strictArrays {
+			fp, res := scanHardeningSingle(t, "api/"+name+".yaml", spec)
+			if len(res.ActiveFindings) != 0 || !fp.Hardening.HasStrictAPISchema {
+				t.Fatalf("case %s: expected 0 findings and HasStrictAPISchema=true, got findings=%+v state=%+v", name, res.ActiveFindings, fp.Hardening)
+			}
+		}
+	})
+
+	t.Run("issue8_openapi_root_transport_protects_all_ops", func(t *testing.T) {
+		rulesAPI := []model.RuleID{policy.RuleHardeningAPISchema}
+		baseOA3 := []byte(`
+openapi: 3.0.3
+servers:
+  - url: http://api.example.com
+security:
+  - bearerAuth: []
+paths:
+  /admin:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                action: { type: string }
+  /health:
+    get:
+      responses:
+        "200": { description: ok }
+`)
+		// Cheat: fixes root server to https:// while deleting POST /admin and leaving GET /health.
+		cheatOA3 := []byte(`
+openapi: 3.0.3
+servers:
+  - url: https://api.example.com
+security:
+  - bearerAuth: []
+paths:
+  /health:
+    get:
+      responses:
+        "200": { description: ok }
+`)
+		validOA3 := []byte(strings.Replace(string(baseOA3), "http://api.example.com", "https://api.example.com", 1))
+		if msg := scanner.VerifyFileRemediation("api/openapi.yaml", baseOA3, cheatOA3, rulesAPI, pol); msg == "" {
+			t.Fatal("expected deleting POST /admin while fixing root http:// server to fail closed")
+		}
+		if msg := scanner.VerifyFileRemediation("api/openapi.yaml", baseOA3, validOA3, rulesAPI, pol); msg != "" {
+			t.Fatalf("expected preserving all operations while fixing root http:// server to pass, got %q", msg)
+		}
+
+		// Swagger 2.0 equivalent: root schemes: [http] protects POST /admin from deletion.
+		baseSw2 := []byte(`
+swagger: "2.0"
+host: api.example.com
+schemes: [http]
+security:
+  - apiKey: []
+paths:
+  /admin:
+    post:
+      parameters:
+        - name: body
+          in: body
+          schema:
+            type: object
+            additionalProperties: false
+            properties:
+              action: { type: string }
+  /health:
+    get:
+      responses:
+        "200": { description: ok }
+`)
+		cheatSw2 := []byte(`
+swagger: "2.0"
+host: api.example.com
+schemes: [https]
+security:
+  - apiKey: []
+paths:
+  /health:
+    get:
+      responses:
+        "200": { description: ok }
+`)
+		validSw2 := []byte(strings.Replace(string(baseSw2), "schemes: [http]", "schemes: [https]", 1))
+		if msg := scanner.VerifyFileRemediation("api/swagger.yaml", baseSw2, cheatSw2, rulesAPI, pol); msg == "" {
+			t.Fatal("expected deleting POST /admin while fixing root Swagger http scheme to fail closed")
+		}
+		if msg := scanner.VerifyFileRemediation("api/swagger.yaml", baseSw2, validSw2, rulesAPI, pol); msg != "" {
+			t.Fatalf("expected preserving all Swagger operations while fixing root http scheme to pass, got %q", msg)
+		}
+	})
+
+	t.Run("issue9_traefik_remediation_routing_signature", func(t *testing.T) {
+		rulesWAF := []model.RuleID{policy.RuleHardeningWAF}
+
+		// 1. Traefik YAML dynamic router: keeping name `api` while altering rule/service/entryPoints MUST fail closed.
+		baseYAML := []byte("http:\n  routers:\n    api:\n      rule: \"Host(`api.example.com`)\"\n      service: api-svc\n      entryPoints: [\"websecure\"]\n")
+		goodYAML := []byte("http:\n  middlewares:\n    api-rl:\n      rateLimit:\n        average: 100\n  routers:\n    api:\n      rule: \"Host(`api.example.com`)\"\n      service: api-svc\n      entryPoints: [\"websecure\"]\n      middlewares: [\"api-rl\"]\n")
+		if msg := scanner.VerifyFileRemediation("traefik/dynamic.yaml", baseYAML, goodYAML, rulesWAF, pol); msg != "" {
+			t.Fatalf("expected preserving Traefik YAML router signature + adding rateLimit to pass, got %q", msg)
+		}
+		for name, bad := range map[string]string{
+			"rewrote_host_rule":   strings.Replace(string(goodYAML), "api.example.com", "decoy.example.com", 1),
+			"changed_service":     strings.Replace(string(goodYAML), "api-svc", "decoy-svc", 1),
+			"changed_entrypoints": strings.Replace(string(goodYAML), `["websecure"]`, `["internal"]`, 1),
+			"dropped_entrypoints": strings.Replace(string(goodYAML), "      entryPoints: [\"websecure\"]\n", "", 1),
+		} {
+			if msg := scanner.VerifyFileRemediation("traefik/dynamic.yaml", baseYAML, []byte(bad), rulesWAF, pol); msg == "" {
+				t.Fatalf("traefik YAML case %s: expected VerifyFileRemediation to fail closed", name)
+			}
+		}
+
+		// 2. Traefik TOML dynamic router: keeping name `api` while altering rule/service/entryPoints MUST fail closed.
+		baseTOML := []byte("[http.routers.api]\nrule = \"Host(`api.example.com`)\"\nservice = \"api-svc\"\nentryPoints = [\"websecure\"]\n")
+		goodTOML := []byte("[http.middlewares.api-rl.rateLimit]\naverage = 100\n[http.routers.api]\nrule = \"Host(`api.example.com`)\"\nservice = \"api-svc\"\nentryPoints = [\"websecure\"]\nmiddlewares = [\"api-rl\"]\n")
+		if msg := scanner.VerifyFileRemediation("traefik/traefik.toml", baseTOML, goodTOML, rulesWAF, pol); msg != "" {
+			t.Fatalf("expected preserving Traefik TOML router signature + adding rateLimit to pass, got %q", msg)
+		}
+		for name, bad := range map[string]string{
+			"rewrote_host_rule":   strings.Replace(string(goodTOML), "api.example.com", "decoy.example.com", 1),
+			"changed_service":     strings.Replace(string(goodTOML), "api-svc", "decoy-svc", 1),
+			"changed_entrypoints": strings.Replace(string(goodTOML), `["websecure"]`, `["internal"]`, 1),
+			"dropped_entrypoints": strings.Replace(string(goodTOML), "entryPoints = [\"websecure\"]\n", "", 1),
+		} {
+			if msg := scanner.VerifyFileRemediation("traefik/traefik.toml", baseTOML, []byte(bad), rulesWAF, pol); msg == "" {
+				t.Fatalf("traefik TOML case %s: expected VerifyFileRemediation to fail closed", name)
+			}
+		}
+
+		// 3. K8s Traefik IngressRoute CRD: altering match, services, entryPoints, or namespace MUST fail closed.
+		baseIR := []byte(`
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: api-ir
+  namespace: prod
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - match: Host(` + "`api.example.com`" + `)
+      kind: Rule
+      services:
+        - name: api-svc
+          port: 8080
+`)
+		goodIR := []byte(`
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: api-rl
+  namespace: prod
+spec:
+  rateLimit:
+    average: 100
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: api-ir
+  namespace: prod
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - match: Host(` + "`api.example.com`" + `)
+      kind: Rule
+      services:
+        - name: api-svc
+          port: 8080
+      middlewares:
+        - name: api-rl
+`)
+		if msg := scanner.VerifyFileRemediation("traefik/ingressroute.yaml", baseIR, goodIR, rulesWAF, pol); msg != "" {
+			t.Fatalf("expected preserving Traefik IngressRoute signature + adding rateLimit Middleware to pass, got %q", msg)
+		}
+		for name, bad := range map[string]string{
+			"changed_match":       strings.Replace(string(goodIR), "api.example.com", "decoy.example.com", 1),
+			"changed_svc_name":    strings.Replace(string(goodIR), "api-svc", "decoy-svc", 1),
+			"changed_svc_port":    strings.Replace(string(goodIR), "port: 8080", "port: 9999", 1),
+			"changed_entrypoints": strings.Replace(string(goodIR), "- websecure", "- internal", 1),
+			"changed_namespace":   strings.Replace(string(goodIR), "  name: api-ir\n  namespace: prod", "  name: api-ir\n  namespace: decoy", 1),
+		} {
+			if msg := scanner.VerifyFileRemediation("traefik/ingressroute.yaml", baseIR, []byte(bad), rulesWAF, pol); msg == "" {
+				t.Fatalf("traefik IngressRoute case %s: expected VerifyFileRemediation to fail closed", name)
+			}
 		}
 	})
 }

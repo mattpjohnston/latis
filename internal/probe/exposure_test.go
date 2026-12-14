@@ -1345,3 +1345,452 @@ func TestTargetCanonicalKeyAndNoJWKSCollision(t *testing.T) {
 		t.Fatalf("Fingerprint = %s, want %s (finding=%+v)", findings[0].Fingerprint, wantFP, findings[0])
 	}
 }
+
+func TestDiscoverNginxIfRedirectConditions(t *testing.T) {
+	root := t.TempDir()
+	writeDiscoverFixture(t, root, "nginx/if-redirects.conf", `
+http {
+  # Inverted / unsafe / complex conditions MUST NOT be credited as HTTP->HTTPS redirects.
+  server {
+    listen 80;
+    server_name inv-scheme-https.example.com;
+    if ($scheme = https) {
+      return 301 https://$host$request_uri;
+    }
+  }
+  server {
+    listen 80;
+    server_name inv-scheme-ne-http.example.com;
+    if ($scheme != http) {
+      return 301 https://$host$request_uri;
+    }
+  }
+  server {
+    listen 80;
+    server_name inv-xfp-https.example.com;
+    if ($http_x_forwarded_proto = https) {
+      return 301 https://$host$request_uri;
+    }
+  }
+  server {
+    listen 80;
+    server_name inv-https-on.example.com;
+    if ($https = on) {
+      return 301 https://$host$request_uri;
+    }
+  }
+  server {
+    listen 80;
+    server_name inv-https-ne-empty.example.com;
+    if ($https != "") {
+      return 301 https://$host$request_uri;
+    }
+  }
+  server {
+    listen 80;
+    server_name inv-unanchored-regex.example.com;
+    if ($scheme ~* http) {
+      return 301 https://$host$request_uri;
+    }
+  }
+  server {
+    listen 80;
+    server_name inv-complex-cond.example.com;
+    if ($scheme = http && $host = inv-complex-cond.example.com) {
+      return 301 https://$host$request_uri;
+    }
+  }
+
+  # Unambiguous plaintext HTTP conditions MUST be credited as redirecting.
+  server {
+    listen 80;
+    server_name ok-scheme-http.example.com;
+    if ($scheme = http) {
+      return 301 https://$host$request_uri;
+    }
+  }
+  server {
+    listen 80;
+    server_name ok-scheme-dquote.example.com;
+    if ($scheme = "http") {
+      return 301 https://$host$request_uri;
+    }
+  }
+  server {
+    listen 80;
+    server_name ok-scheme-squote.example.com;
+    if ($scheme = 'http') {
+      return 301 https://$host$request_uri;
+    }
+  }
+  server {
+    listen 80;
+    server_name ok-scheme-regex.example.com;
+    if ($scheme ~* ^http$) {
+      return 301 https://$host$request_uri;
+    }
+  }
+  server {
+    listen 80;
+    server_name ok-scheme-ne-https.example.com;
+    if ($scheme != https) {
+      return 301 https://$host$request_uri;
+    }
+  }
+  server {
+    listen 80;
+    server_name ok-https-empty-dq.example.com;
+    if ($https = "") {
+      return 301 https://$host$request_uri;
+    }
+  }
+  server {
+    listen 80;
+    server_name ok-https-empty-sq.example.com;
+    if ($https = '') {
+      return 301 https://$host$request_uri;
+    }
+  }
+  server {
+    listen 80;
+    server_name ok-https-ne-on.example.com;
+    if ($https != on) {
+      return 301 https://$host$request_uri;
+    }
+  }
+  server {
+    listen 80;
+    server_name ok-https-ne-on-dq.example.com;
+    if ($https != "on") {
+      return 301 https://$host$request_uri;
+    }
+  }
+  server {
+    listen 80;
+    server_name ok-xfp-http.example.com;
+    if ($http_x_forwarded_proto = http) {
+      return 301 https://$host$request_uri;
+    }
+  }
+  server {
+    listen 80;
+    server_name ok-xfp-ne-https.example.com;
+    if ($http_x_forwarded_proto != "https") {
+      return 301 https://$host$request_uri;
+    }
+  }
+}
+`)
+
+	hardTargets, err := (probe.DiscoverOptions{Pack: model.PackHardening}).Discover(root)
+	if err != nil {
+		t.Fatalf("Discover(hardening): %v", err)
+	}
+	gotHard := make(map[string]probe.DiscoveredTarget, len(hardTargets))
+	for _, dt := range hardTargets {
+		gotHard[dt.Target.String()] = dt
+	}
+
+	mustDiscover := []string{
+		"tls://inv-scheme-https.example.com:80",
+		"tls://inv-scheme-ne-http.example.com:80",
+		"tls://inv-xfp-https.example.com:80",
+		"tls://inv-https-on.example.com:80",
+		"tls://inv-https-ne-empty.example.com:80",
+		"tls://inv-unanchored-regex.example.com:80",
+		"tls://inv-complex-cond.example.com:80",
+	}
+	for _, target := range mustDiscover {
+		if _, ok := gotHard[target]; !ok {
+			t.Errorf("expected inverted/complex if-redirect listener %s to be discovered as cleartext HTTP under PackHardening", target)
+		}
+	}
+
+	mustExclude := []string{
+		"tls://ok-scheme-http.example.com:80",
+		"tls://ok-scheme-dquote.example.com:80",
+		"tls://ok-scheme-squote.example.com:80",
+		"tls://ok-scheme-regex.example.com:80",
+		"tls://ok-scheme-ne-https.example.com:80",
+		"tls://ok-https-empty-dq.example.com:80",
+		"tls://ok-https-empty-sq.example.com:80",
+		"tls://ok-https-ne-on.example.com:80",
+		"tls://ok-https-ne-on-dq.example.com:80",
+		"tls://ok-xfp-http.example.com:80",
+		"tls://ok-xfp-ne-https.example.com:80",
+	}
+	for _, target := range mustExclude {
+		if _, exists := gotHard[target]; exists {
+			t.Errorf("valid HTTP->HTTPS if-redirect listener %s should NOT be discovered as cleartext", target)
+		}
+	}
+	if len(gotHard) != len(mustDiscover) {
+		t.Fatalf("unexpected total discovered count = %d, want %d; got=%v", len(gotHard), len(mustDiscover), gotHard)
+	}
+}
+
+func TestDiscoverNginxImplicitPort80Listeners(t *testing.T) {
+	root := t.TempDir()
+	writeDiscoverFixture(t, root, "nginx/implicit.conf", `
+http {
+  server {
+    server_name implicit-http.example.com;
+    location / {
+      proxy_pass http://app;
+    }
+  }
+  server {
+    server_name implicit-http-noloc.example.com;
+    root /var/www/html;
+  }
+  server {
+    server_name implicit-redir.example.com;
+    return 301 https://$host$request_uri;
+  }
+  server {
+    server_name implicit-ssl.example.com;
+    ssl_certificate /etc/ssl/cert.pem;
+    location / {
+      proxy_pass http://app;
+    }
+  }
+  server {
+    listen unix:/var/run/app.sock;
+    server_name unix-only.example.com;
+    location / {
+      return 200;
+    }
+  }
+}
+
+mail {
+  server {
+    server_name mail-only.example.com;
+    protocol imap;
+  }
+}
+`)
+	writeDiscoverFixture(t, root, "nginx/conf.d/standalone.conf", `
+server {
+  server_name standalone-loc.example.com;
+  location / {
+    proxy_pass http://app;
+  }
+}
+`)
+
+	// PackPQC (default Discover) must remain unchanged: ONLY implicit-ssl on :443.
+	pqcTargets, err := (probe.DiscoverOptions{Pack: model.PackPQC}).Discover(root)
+	if err != nil {
+		t.Fatalf("Discover(pqc): %v", err)
+	}
+	gotPQC := make(map[string]probe.DiscoveredTarget, len(pqcTargets))
+	for _, dt := range pqcTargets {
+		gotPQC[dt.Target.String()] = dt
+	}
+	if len(gotPQC) != 1 {
+		t.Fatalf("PackPQC should only discover implicit SSL server on :443, got %v", gotPQC)
+	}
+	if _, ok := gotPQC["tls://implicit-ssl.example.com:443"]; !ok {
+		t.Fatalf("PackPQC missing tls://implicit-ssl.example.com:443, got %v", gotPQC)
+	}
+
+	// PackHardening, PackAll, and explicit IncludeCleartextHTTP discover implicit :80 listeners
+	// while excluding redirects, SSL-only servers (which stay :443 only), unix sockets, and mail blocks.
+	for _, tc := range []struct {
+		name string
+		opts probe.DiscoverOptions
+	}{
+		{name: "pack_hardening", opts: probe.DiscoverOptions{Pack: model.PackHardening}},
+		{name: "pack_all", opts: probe.DiscoverOptions{Pack: model.PackAll}},
+		{name: "include_cleartext_flag", opts: probe.DiscoverOptions{IncludeCleartextHTTP: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			targets, discErr := tc.opts.Discover(root)
+			if discErr != nil {
+				t.Fatalf("Discover(%s): %v", tc.name, discErr)
+			}
+			got := make(map[string]probe.DiscoveredTarget, len(targets))
+			for _, dt := range targets {
+				got[dt.Target.String()] = dt
+			}
+
+			wantPresent := []string{
+				"tls://implicit-http.example.com:80",
+				"tls://implicit-http-noloc.example.com:80",
+				"tls://standalone-loc.example.com:80",
+				"tls://implicit-ssl.example.com:443",
+			}
+			if len(got) != len(wantPresent) {
+				t.Fatalf("target count = %d, want %d; got=%v", len(got), len(wantPresent), got)
+			}
+			for _, target := range wantPresent {
+				dt, ok := got[target]
+				if !ok {
+					t.Errorf("expected %s to be discovered", target)
+					continue
+				}
+				if dt.DeclaredExposure != model.ExposurePublic {
+					t.Errorf("target %s: DeclaredExposure = %q, want %q", target, dt.DeclaredExposure, model.ExposurePublic)
+				}
+				if dt.ExposureLayer != probe.ExposureLayerTransport {
+					t.Errorf("target %s: ExposureLayer = %q, want %q", target, dt.ExposureLayer, probe.ExposureLayerTransport)
+				}
+			}
+			for _, mustExclude := range []string{
+				"tls://implicit-redir.example.com:80",
+				"tls://implicit-ssl.example.com:80",
+				"tls://unix-only.example.com:80",
+				"tls://mail-only.example.com:80",
+			} {
+				if _, exists := got[mustExclude]; exists {
+					t.Errorf("unexpected target %s discovered under %s", mustExclude, tc.name)
+				}
+			}
+		})
+	}
+}
+
+func TestDiscoverK8sIngressWhitelistSourceRangeLayer(t *testing.T) {
+	root := t.TempDir()
+	writeDiscoverFixture(t, root, "k8s/whitelist.yaml", `
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: whitelist-only
+  annotations:
+    nginx.ingress.kubernetes.io/whitelist-source-range: "10.0.0.0/8"
+spec:
+  rules:
+    - host: k8s-whitelist-only.example.com
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: alb-internal-with-whitelist
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internal
+    nginx.ingress.kubernetes.io/whitelist-source-range: "10.0.0.0/8"
+spec:
+  rules:
+    - host: k8s-alb-whitelist.example.com
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: aws-internal-with-whitelist
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-internal: "true"
+    nginx.ingress.kubernetes.io/whitelist-source-range: "10.0.0.0/8"
+spec:
+  rules:
+    - host: k8s-aws-whitelist.example.com
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: azure-internal-with-whitelist
+  annotations:
+    service.beta.kubernetes.io/azure-load-balancer-internal: "true"
+    nginx.ingress.kubernetes.io/whitelist-source-range: "10.0.0.0/8"
+spec:
+  rules:
+    - host: k8s-azure-whitelist.example.com
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: gke-internal-with-whitelist
+  annotations:
+    networking.gke.io/load-balancer-type: Internal
+    nginx.ingress.kubernetes.io/whitelist-source-range: "10.0.0.0/8"
+spec:
+  rules:
+    - host: k8s-gke-whitelist.example.com
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: class-internal-with-whitelist
+  annotations:
+    nginx.ingress.kubernetes.io/whitelist-source-range: "10.0.0.0/8"
+spec:
+  ingressClassName: nginx-internal
+  rules:
+    - host: k8s-class-whitelist.example.com
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: alb-public-with-whitelist
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    nginx.ingress.kubernetes.io/whitelist-source-range: "10.0.0.0/8"
+spec:
+  rules:
+    - host: k8s-pub-whitelist.example.com
+`)
+
+	discovered, err := probe.Discover(root)
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	byTarget := make(map[string]probe.DiscoveredTarget, len(discovered))
+	for _, dt := range discovered {
+		byTarget[dt.Target.String()] = dt
+	}
+
+	want := map[string]struct {
+		exp   model.ExposureClass
+		layer string
+	}{
+		"tls://k8s-whitelist-only.example.com:443":  {exp: model.ExposurePrivate, layer: probe.ExposureLayerHTTPACL},
+		"tls://k8s-alb-whitelist.example.com:443":   {exp: model.ExposurePrivate, layer: probe.ExposureLayerTransport},
+		"tls://k8s-aws-whitelist.example.com:443":   {exp: model.ExposurePrivate, layer: probe.ExposureLayerTransport},
+		"tls://k8s-azure-whitelist.example.com:443": {exp: model.ExposurePrivate, layer: probe.ExposureLayerTransport},
+		"tls://k8s-gke-whitelist.example.com:443":   {exp: model.ExposurePrivate, layer: probe.ExposureLayerTransport},
+		"tls://k8s-class-whitelist.example.com:443": {exp: model.ExposurePrivate, layer: probe.ExposureLayerTransport},
+		"tls://k8s-pub-whitelist.example.com:443":   {exp: model.ExposurePrivate, layer: probe.ExposureLayerHTTPACL},
+	}
+	for target, w := range want {
+		dt, ok := byTarget[target]
+		if !ok {
+			t.Fatalf("missing discovered target %s in %+v", target, byTarget)
+		}
+		if dt.DeclaredExposure != w.exp || dt.ExposureLayer != w.layer {
+			t.Errorf("target %s: got (%q, %q), want (%q, %q)", target, dt.DeclaredExposure, dt.ExposureLayer, w.exp, w.layer)
+		}
+	}
+
+	hardPol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hardPol.Pack = model.PackHardening
+
+	// External TCP/TLS reachability against whitelist-only Ingress (http-acl) must NOT emit
+	// a false-positive confirmed shadow-public error, whereas alb-internal + whitelist (transport) MUST.
+	results := []probe.Result{
+		{
+			Target:    byTarget["tls://k8s-whitelist-only.example.com:443"].Target,
+			Reachable: true,
+			Vantage:   probe.VantageExternal,
+			TLS:       &verify.TLSProbeResult{Target: "k8s-whitelist-only.example.com:443", TLSVersion: "TLS 1.3"},
+		},
+		{
+			Target:    byTarget["tls://k8s-alb-whitelist.example.com:443"].Target,
+			Reachable: true,
+			Vantage:   probe.VantageExternal,
+			TLS:       &verify.TLSProbeResult{Target: "k8s-alb-whitelist.example.com:443", TLSVersion: "TLS 1.3"},
+		},
+	}
+
+	findings := probe.DiffExposure(discovered, results, hardPol)
+	if len(findings) != 1 {
+		t.Fatalf("expected exactly 1 shadow-public finding (for transport-layer internal ALB only), got %d: %+v", len(findings), findings)
+	}
+	wantFP := policy.Fingerprint(policy.RuleHardeningExposureDrift, "tls://k8s-alb-whitelist.example.com:443", "shadow-public-exposure")
+	if findings[0].Fingerprint != wantFP {
+		t.Fatalf("unexpected finding fingerprint %s, want %s (%+v)", findings[0].Fingerprint, wantFP, findings[0])
+	}
+}
