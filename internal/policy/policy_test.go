@@ -374,3 +374,112 @@ func TestOpenSSH106PolicyEvaluators(t *testing.T) {
 		}
 	}
 }
+
+func TestParsePackAndScopeKeys(t *testing.T) {
+	validCases := []struct {
+		raw  string
+		want model.PackID
+	}{
+		{"", model.PackPQC},
+		{"   ", model.PackPQC},
+		{"pqc", model.PackPQC},
+		{"PQC", model.PackPQC},
+		{"hardening", model.PackHardening},
+		{" Hardening ", model.PackHardening},
+		{"all", model.PackAll},
+		{"ALL", model.PackAll},
+	}
+	for _, tc := range validCases {
+		got, err := policy.ParsePack(tc.raw)
+		if err != nil {
+			t.Fatalf("ParsePack(%q) unexpected error: %v", tc.raw, err)
+		}
+		if got != tc.want {
+			t.Fatalf("ParsePack(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	for _, bad := range []string{"invalid", "pqc+hardening", "none", "sec"} {
+		if got, err := policy.ParsePack(bad); err == nil {
+			t.Fatalf("ParsePack(%q) = %q, want error", bad, got)
+		}
+	}
+
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pol.Pack != model.PackPQC {
+		t.Fatalf("Default().Pack = %q, want %q", pol.Pack, model.PackPQC)
+	}
+	if pol.EffectivePack() != model.PackPQC {
+		t.Fatalf("EffectivePack() = %q, want %q", pol.EffectivePack(), model.PackPQC)
+	}
+	if got := pol.AuditScopeKey(); got != string(policy.ProfileNSAHybrid2026) {
+		t.Fatalf("default PQC AuditScopeKey() = %q, want %q", got, policy.ProfileNSAHybrid2026)
+	}
+
+	pol.Pack = ""
+	if pol.EffectivePack() != model.PackPQC {
+		t.Fatalf("unset Pack EffectivePack() = %q, want %q", pol.EffectivePack(), model.PackPQC)
+	}
+	if got := pol.AuditScopeKey(); got != string(policy.ProfileNSAHybrid2026) {
+		t.Fatalf("unset Pack AuditScopeKey() = %q, want %q", got, policy.ProfileNSAHybrid2026)
+	}
+
+	pol.Pack = model.PackHardening
+	if pol.EffectivePack() != model.PackHardening {
+		t.Fatalf("hardening EffectivePack() = %q, want %q", pol.EffectivePack(), model.PackHardening)
+	}
+	if got := pol.AuditScopeKey(); got != "nsa-hybrid-2026+hardening" {
+		t.Fatalf("hardening AuditScopeKey() = %q, want %q", got, "nsa-hybrid-2026+hardening")
+	}
+
+	pol.Profile = policy.ProfileCNSA20
+	pol.Pack = model.PackAll
+	if got := pol.AuditScopeKey(); got != "cnsa-2.0+all" {
+		t.Fatalf("all AuditScopeKey() = %q, want %q", got, "cnsa-2.0+all")
+	}
+}
+
+func TestRuleCatalogPackAssignments(t *testing.T) {
+	catalog := policy.Rules()
+	pqcCount := 0
+	hardeningRules := map[model.RuleID]model.RuleMeta{}
+	for _, r := range catalog {
+		if !r.Pack.IsValid() {
+			t.Errorf("rule %s has invalid Pack %q", r.ID, r.Pack)
+		}
+		switch r.Pack {
+		case model.PackPQC:
+			pqcCount++
+		case model.PackHardening:
+			hardeningRules[r.ID] = r
+		default:
+			t.Errorf("rule %s has unexpected Pack %q", r.ID, r.Pack)
+		}
+	}
+	if pqcCount != 12 {
+		t.Fatalf("expected 12 PQC rules, got %d", pqcCount)
+	}
+	wantHardening := []model.RuleID{
+		policy.RuleHardeningWAF,
+		policy.RuleHardeningAccess,
+		policy.RuleHardeningAPISchema,
+		policy.RuleHardeningExposureDrift,
+		policy.RuleGateHardeningRegression,
+	}
+	if len(hardeningRules) != len(wantHardening) {
+		t.Fatalf("expected %d hardening rules, got %d", len(wantHardening), len(hardeningRules))
+	}
+	for _, id := range wantHardening {
+		meta, ok := hardeningRules[id]
+		if !ok {
+			t.Errorf("missing hardening rule %s from policy.Rules()", id)
+			continue
+		}
+		if meta.DefaultSeverity != model.SeverityError {
+			t.Errorf("hardening rule %s DefaultSeverity = %q, want %q", id, meta.DefaultSeverity, model.SeverityError)
+		}
+	}
+}

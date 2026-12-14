@@ -26,6 +26,7 @@ const (
 // Policy owns every cryptographic threshold and rule decision so scanners stay data-driven.
 type Policy struct {
 	Profile                 ProfileName
+	Pack                    model.PackID
 	FlagTestFiles           bool
 	MinRSABits              int
 	MinPQCSigLevel          int
@@ -54,6 +55,7 @@ type Policy struct {
 // Default returns the canonical Policy for a named profile.
 func Default(name string) (Policy, error) {
 	base := Policy{
+		Pack:                    model.PackPQC,
 		MinRSABits:              3072,
 		MinGoMinor:              24,
 		MinOpenSSLMinor:         5,
@@ -103,6 +105,39 @@ func Default(name string) (Policy, error) {
 	default:
 		return Policy{}, fmt.Errorf("unknown policy profile %q (valid: %s, %s, %s)", name, ProfileNSAHybrid2026, ProfileQuantumLeap2027, ProfileCNSA20)
 	}
+}
+
+// ParsePack parses a CLI or config pack identifier into a canonical model.PackID.
+// An empty string defaults to model.PackPQC.
+func ParsePack(raw string) (model.PackID, error) {
+	switch model.PackID(strings.ToLower(strings.TrimSpace(raw))) {
+	case "", model.PackPQC:
+		return model.PackPQC, nil
+	case model.PackHardening:
+		return model.PackHardening, nil
+	case model.PackAll:
+		return model.PackAll, nil
+	default:
+		return "", fmt.Errorf("unknown rule pack %q (valid: %s, %s, %s)", raw, model.PackPQC, model.PackHardening, model.PackAll)
+	}
+}
+
+// EffectivePack returns p.Pack, defaulting to model.PackPQC when unset.
+func (p Policy) EffectivePack() model.PackID {
+	if p.Pack == "" {
+		return model.PackPQC
+	}
+	return p.Pack
+}
+
+// AuditScopeKey returns the audit-state scope key for this policy and pack.
+// Default PQC scans use the bare profile name for backwards compatibility,
+// while non-default packs qualify the key so clean-file skips never collide.
+func (p Policy) AuditScopeKey() string {
+	if pack := p.EffectivePack(); pack != model.PackPQC {
+		return string(p.Profile) + "+" + string(pack)
+	}
+	return string(p.Profile)
 }
 
 // Decision captures a pure cryptographic policy evaluation result.

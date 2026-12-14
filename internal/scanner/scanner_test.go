@@ -389,3 +389,91 @@ func TestVerifyFileRemediationWarnWeakCryptoAliasesAndKEXDowngrade(t *testing.T)
 		}
 	})
 }
+
+func TestPackHardeningIsolationAndAuditScope(t *testing.T) {
+	dir := t.TempDir()
+
+	writeFile(t, dir, "pkg/clean.go", "package clean\n\nfunc Identity(x int) int { return x }\n")
+	writeFile(t, dir, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n")
+	writeFile(t, dir, "nginx/pqc.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+	writeFile(t, dir, "deploy/Dockerfile", "FROM alpine:3.19\nRUN apk add openssl=3.0.13-r0\n")
+	writeFile(t, dir, "etc/ssh/sshd_config", "KexAlgorithms curve25519-sha256\nHostKeyAlgorithms ssh-rsa\n")
+	writeFile(t, dir, "infra/alb.tf", "resource \"aws_lb_listener\" \"https\" {\n  protocol = \"HTTPS\"\n  port = 443\n}\n")
+	writeFile(t, dir, "certs/legacy.pem", string(makeSelfSignedRSA(t, 2048)))
+
+	pqcPol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pqcRes, err := scanner.ScanRepoWithOptions(t.Context(), dir, pqcPol, scanner.ScanOptions{
+		SaveAuditState: true,
+	})
+	if err != nil {
+		t.Fatalf("PQC scan: %v", err)
+	}
+	if invErr := pqcRes.ValidateInvariants(); invErr != nil {
+		t.Fatalf("PQC scan invariants: %v", invErr)
+	}
+	if pqcRes.Pack != model.PackPQC {
+		t.Fatalf("PQC scan Pack = %q, want %q", pqcRes.Pack, model.PackPQC)
+	}
+	if len(pqcRes.ActiveFindings) == 0 || pqcRes.CertsInspected != 1 || len(pqcRes.Assets) == 0 {
+		t.Fatalf("expected PQC findings, certs, and assets on vulnerable repo; got findings=%d certs=%d assets=%d",
+			len(pqcRes.ActiveFindings), pqcRes.CertsInspected, len(pqcRes.Assets))
+	}
+
+	hardPol := pqcPol
+	hardPol.Pack = model.PackHardening
+	hardRes, err := scanner.ScanRepoWithOptions(t.Context(), dir, hardPol, scanner.ScanOptions{
+		UseAuditState: true,
+	})
+	if err != nil {
+		t.Fatalf("hardening scan: %v", err)
+	}
+	if invErr := hardRes.ValidateInvariants(); invErr != nil {
+		t.Fatalf("hardening scan invariants: %v", invErr)
+	}
+	if hardRes.Pack != model.PackHardening {
+		t.Fatalf("hardening scan Pack = %q, want %q", hardRes.Pack, model.PackHardening)
+	}
+	if len(hardRes.ActiveFindings) != 0 {
+		t.Fatalf("expected zero PQC findings under PackHardening, got %+v", hardRes.ActiveFindings)
+	}
+	if hardRes.CertsInspected != 0 || len(hardRes.Assets) != 0 {
+		t.Fatalf("expected zero PQC certs/assets under PackHardening, got certs=%d assets=%d",
+			hardRes.CertsInspected, len(hardRes.Assets))
+	}
+	if hardRes.AuditSkipped != 0 {
+		t.Fatalf("expected PQC audit-state entries not to cause skips under PackHardening, got AuditSkipped=%d", hardRes.AuditSkipped)
+	}
+
+	// Verify PQC follow-up scan still hits its own clean-file cache.
+	pqcCached, err := scanner.ScanRepoWithOptions(t.Context(), dir, pqcPol, scanner.ScanOptions{
+		UseAuditState: true,
+	})
+	if err != nil {
+		t.Fatalf("cached PQC scan: %v", err)
+	}
+	if pqcCached.AuditSkipped != 1 {
+		t.Fatalf("expected 1 skipped clean file (pkg/clean.go) on cached PQC scan, got %d", pqcCached.AuditSkipped)
+	}
+
+	// Verify PackAll runs PQC scanners and does not collide with PQC-only audit-state cache.
+	allPol := pqcPol
+	allPol.Pack = model.PackAll
+	allRes, err := scanner.ScanRepoWithOptions(t.Context(), dir, allPol, scanner.ScanOptions{
+		UseAuditState: true,
+	})
+	if err != nil {
+		t.Fatalf("all-pack scan: %v", err)
+	}
+	if allRes.Pack != model.PackAll {
+		t.Fatalf("all-pack scan Pack = %q, want %q", allRes.Pack, model.PackAll)
+	}
+	if allRes.AuditSkipped != 0 {
+		t.Fatalf("expected PQC audit-state entries not to cause skips under PackAll, got AuditSkipped=%d", allRes.AuditSkipped)
+	}
+	if len(allRes.ActiveFindings) != len(pqcRes.ActiveFindings) {
+		t.Fatalf("expected PackAll to emit all PQC findings (%d), got %d", len(pqcRes.ActiveFindings), len(allRes.ActiveFindings))
+	}
+}

@@ -117,6 +117,7 @@ Usage:
 func runScan(ctx context.Context, args []string) (int, error) {
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
+	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | all)")
 	cbomPath := fs.String("cbom", "", "write CycloneDX 1.7 CBOM JSON to path")
 	sarifPath := fs.String("sarif", "", "write SARIF 2.1.0 JSON to path")
 	flagTests := fs.Bool("include-tests", false, "include findings in test files")
@@ -134,6 +135,11 @@ func runScan(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
+	pack, err := policy.ParsePack(*packName)
+	if err != nil {
+		return 2, err
+	}
+	pol.Pack = pack
 	pol.FlagTestFiles = *flagTests
 
 	res, err := scanner.ScanRepoWithOptions(ctx, repo, pol, scanner.ScanOptions{

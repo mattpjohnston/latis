@@ -131,7 +131,7 @@ func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy
 			f.EvidenceSource = ""
 			staticFindings = append(staticFindings, f)
 		}
-		auditLedger.RecordFindings(staticFindings, string(pol.Profile), res.CommitSHA, now)
+		auditLedger.RecordFindings(staticFindings, pol.AuditScopeKey(), res.CommitSHA, now)
 		if saveErr := auditLedger.Save(absRoot); saveErr != nil {
 			return nil, saveErr
 		}
@@ -183,6 +183,9 @@ func evaluateFilesWithAuditState(
 		scannedMeta = make([]scannedFileMeta, 0, len(paths))
 	}
 	policyName := string(pol.Profile)
+	auditScope := pol.AuditScopeKey()
+	pack := pol.EffectivePack()
+	runPQC := pack.Includes(model.PackPQC)
 
 	for _, rel := range paths {
 		data := files[rel]
@@ -191,7 +194,7 @@ func evaluateFilesWithAuditState(
 			sha = policy.ContentSHA256(data)
 		}
 		sshPath := isSSHConfigPath(rel)
-		if opts.UseAuditState && !sshPath && auditLedger.CanSkipCleanFile(rel, sha, policyName) {
+		if opts.UseAuditState && !sshPath && auditLedger.CanSkipCleanFile(rel, sha, auditScope) {
 			auditSkipped++
 			continue
 		}
@@ -214,7 +217,9 @@ func evaluateFilesWithAuditState(
 		}
 	}
 
-	allFindings = append(allFindings, CheckCrossFileCompat(postures)...)
+	if runPQC {
+		allFindings = append(allFindings, CheckCrossFileCompat(postures)...)
+	}
 
 	type findingKey struct {
 		rule model.RuleID
@@ -291,7 +296,7 @@ func evaluateFilesWithAuditState(
 			fileRecords = append(fileRecords, policy.AuditedFileRecord{
 				File:                m.rel,
 				ContentSHA256:       m.sha256,
-				Policy:              policyName,
+				Policy:              auditScope,
 				Clean:               m.rawFindingCount == 0 && activeCount == 0,
 				FindingCount:        activeCount,
 				AssetCount:          m.assetCount,
@@ -304,6 +309,7 @@ func evaluateFilesWithAuditState(
 	return &model.ScanResult{
 		Repo:           repoLabel,
 		Policy:         policyName,
+		Pack:           pack,
 		FilesScanned:   len(paths) - auditSkipped,
 		CertsInspected: certsInspected,
 		ActiveFindings: active,
@@ -328,43 +334,47 @@ func ScanFileBytesWithTree(relPath string, data []byte, pol policy.Policy, asset
 	ext := strings.ToLower(filepath.Ext(relPath))
 
 	if ext == ".pem" || ext == ".crt" || ext == ".cer" {
-		c := scanCertFile(relPath, data, pol, &fp, assets)
-		return fp, c
+		if pol.EffectivePack().Includes(model.PackPQC) {
+			return fp, scanCertFile(relPath, data, pol, &fp, assets)
+		}
+		return fp, 0
 	}
 
-	content := string(data)
-	lines := strings.Split(content, "\n")
+	if pol.EffectivePack().Includes(model.PackPQC) {
+		content := string(data)
+		lines := strings.Split(content, "\n")
 
-	if isProxyConfigPath(relPath) {
-		scanProxyTLSConfig(relPath, data, lines, &fp, assets)
-	}
-	if isSSHConfigPath(relPath) {
-		var sshAssets []model.Asset
-		sshFP := model.FilePosture{File: relPath}
-		scanSSHConfig(relPath, lines, pol, &sshFP, &sshAssets)
-		if sshFP.SSH.HasInclude && sshTree != nil {
-			if resolved, resErr := ResolveSSHConfig(relPath, data, sshTree); resErr == nil {
-				var resolvedAssets []model.Asset
-				effFP := ScanResolvedSSHConfig(resolved, pol, &resolvedAssets)
-				sshFP.SSH = effFP.SSH
-				sshFP.Needs |= effFP.Needs
-				sshFP.Findings = effFP.Findings
-				sshAssets = resolvedAssets
+		if isProxyConfigPath(relPath) {
+			scanProxyTLSConfig(relPath, data, lines, &fp, assets)
+		}
+		if isSSHConfigPath(relPath) {
+			var sshAssets []model.Asset
+			sshFP := model.FilePosture{File: relPath}
+			scanSSHConfig(relPath, lines, pol, &sshFP, &sshAssets)
+			if sshFP.SSH.HasInclude && sshTree != nil {
+				if resolved, resErr := ResolveSSHConfig(relPath, data, sshTree); resErr == nil {
+					var resolvedAssets []model.Asset
+					effFP := ScanResolvedSSHConfig(resolved, pol, &resolvedAssets)
+					sshFP.SSH = effFP.SSH
+					sshFP.Needs |= effFP.Needs
+					sshFP.Findings = effFP.Findings
+					sshAssets = resolvedAssets
+				}
+			}
+			fp.SSH = sshFP.SSH
+			fp.Needs |= sshFP.Needs
+			fp.Findings = append(fp.Findings, sshFP.Findings...)
+			if assets != nil {
+				*assets = append(*assets, sshAssets...)
 			}
 		}
-		fp.SSH = sshFP.SSH
-		fp.Needs |= sshFP.Needs
-		fp.Findings = append(fp.Findings, sshFP.Findings...)
-		if assets != nil {
-			*assets = append(*assets, sshAssets...)
+		if ext == ".go" {
+			scanGoFile(relPath, content, lines, pol, &fp, assets)
 		}
+		scanAppSource(relPath, data, lines, pol, &fp, assets)
+		scanRuntimeManifest(relPath, lines, pol, &fp)
+		scanIaCAndK8s(relPath, data, lines, pol, &fp, assets)
 	}
-	if ext == ".go" {
-		scanGoFile(relPath, content, lines, pol, &fp, assets)
-	}
-	scanAppSource(relPath, data, lines, pol, &fp, assets)
-	scanRuntimeManifest(relPath, lines, pol, &fp)
-	scanIaCAndK8s(relPath, data, lines, pol, &fp, assets)
 
 	return fp, 0
 }

@@ -73,8 +73,24 @@ type sarifRegion struct {
 // RenderSARIF emits valid SARIF 2.1.0 JSON for either full-repo scans or PR downgrade gates.
 func RenderSARIF(findings []model.Finding, toolVersion string) ([]byte, error) {
 	catalog := policy.Rules()
+	packByRule := make(map[model.RuleID]model.PackID, len(catalog))
+	for _, r := range catalog {
+		packByRule[r.ID] = r.Pack
+	}
+	includedPacks := map[model.PackID]bool{
+		model.PackPQC: true,
+	}
+	for _, f := range findings {
+		if p := packByRule[f.RuleID]; p != "" {
+			includedPacks[p] = true
+		}
+	}
+
 	rules := make([]sarifRule, 0, len(catalog))
 	for _, r := range catalog {
+		if r.Pack != "" && !includedPacks[r.Pack] {
+			continue
+		}
 		rules = append(rules, sarifRule{
 			ID:               string(r.ID),
 			Name:             r.Name,
