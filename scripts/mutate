@@ -237,6 +237,30 @@ run_mutant_all \
   "./internal/fleet" \
   "-run" "TestFleetCheckpointSymlinkConfinementAndInvariants|TestFleetReviewHardeningRegressions/symlinked_parent_dir"
 
+run_mutant \
+  "diffgate-hardening-waf-removal-guard" \
+  "internal/diffgate/diffgate.go" \
+  "if baseP.Hardening.HasWAFOrRateLimit && !headP.Hardening.HasWAFOrRateLimit {" \
+  "if false && baseP.Hardening.HasWAFOrRateLimit && !headP.Hardening.HasWAFOrRateLimit {" \
+  "./cmd/latis" \
+  "-run" "TestCLIHardeningDiff"
+
+run_mutant \
+  "scanner-hardening-remediation-waf-guard" \
+  "internal/scanner/remediation_hardening.go" \
+  "if !headPosture.Hardening.HasWAFOrRateLimit {" \
+  "if false && !headPosture.Hardening.HasWAFOrRateLimit {" \
+  "./internal/scanner" \
+  "-run" "TestVerifyFileRemediation_HardeningFailClosed"
+
+run_mutant \
+  "probe-exposure-drift-private-guard" \
+  "internal/probe/exposure.go" \
+  "if hasDiscovered && dt.DeclaredExposure == model.ExposurePrivate {" \
+  "if false && hasDiscovered && dt.DeclaredExposure == model.ExposurePrivate {" \
+  "./internal/probe" \
+  "-run" "TestDiffExposurePure|TestLiveLoopbackExposureDriftPacks"
+
 elapsed_str="${SECONDS}s"
 
 echo ""

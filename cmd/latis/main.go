@@ -97,10 +97,10 @@ func run(args []string) int {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, `latis: deterministic post-quantum cryptography scanner, PR downgrade gate, wire verifier, planner, and migration runner
+	fmt.Fprintln(os.Stderr, `latis: deterministic post-quantum cryptography and security hardening scanner, PR downgrade gate, wire verifier, planner, and migration runner
 
 Usage:
-  latis scan [path] [flags]      Inventory repo into CycloneDX 1.7 CBOM and SARIF 2.1.0
+  latis scan [path] [flags]      Inventory repo into CycloneDX 1.7 CBOM and SARIF 2.1.0 (--pack pqc|hardening|all)
   latis diff [path] [flags]      PR posture-delta downgrade gate (base..head)
   latis verify [flags]           Live native Go TLS 1.3 ML-KEM probe, loopback test, and rootless sshd -T
   latis probe [targets...]       Probe live TLS, SSH, and JWKS/OIDC endpoints (or --discover <path>) into CycloneDX 1.7 CBOM and SARIF 2.1.0
@@ -181,6 +181,7 @@ func runScan(ctx context.Context, args []string) (int, error) {
 func runDiff(ctx context.Context, args []string) (int, error) {
 	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
+	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | all)")
 	gitRange := fs.String("range", "main..HEAD", "git range (base..head or base...head)")
 	sarifPath := fs.String("sarif", "", "write SARIF 2.1.0 JSON to path")
 	prComment := fs.String("pr-comment", "", "write zero-GHAS Markdown PR comment to path")
@@ -195,6 +196,11 @@ func runDiff(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
+	pack, err := policy.ParsePack(*packName)
+	if err != nil {
+		return 2, err
+	}
+	pol.Pack = pack
 
 	res, err := diffgate.EvaluateRange(ctx, repo, *gitRange, pol)
 	if err != nil {
@@ -295,6 +301,7 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 	discoverOnly := fs.Bool("discover-only", false, "print discovered endpoints without dialing the network and exit 0")
 	estateName := fs.String("name", "live-estate", "estate label written to CBOM metadata")
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
+	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | all)")
 	insecure := fs.Bool("insecure", false, "skip TLS certificate chain verification for internal/self-signed targets")
 	timeout := fs.Duration("timeout", 5*time.Second, "per-endpoint dial and handshake timeout")
 	concurrency := fs.Int("concurrency", 8, "maximum concurrent live probes")
@@ -328,6 +335,11 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
+	pack, err := policy.ParsePack(*packName)
+	if err != nil {
+		return 2, err
+	}
+	pol.Pack = pack
 
 	var discovered []probe.DiscoveredTarget
 	discRoot := *discoverPath
@@ -433,6 +445,7 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 		InsecureSkipVerify: *insecure,
 		Timeout:            *timeout,
 		Concurrency:        *concurrency,
+		Discovered:         discovered,
 	}, pol)
 	if err != nil {
 		return 1, err
@@ -479,6 +492,7 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 func runPlan(ctx context.Context, args []string) (int, error) {
 	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
+	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | all)")
 	baseBranch := fs.String("base", "main", "base git branch for Wave 1 pull requests")
 	inputPath := fs.String("input", "", "optional JSON input from `latis scan` or `latis probe`")
 	flagTests := fs.Bool("include-tests", false, "include findings in test files when scanning a repo")
@@ -486,6 +500,10 @@ func runPlan(ctx context.Context, args []string) (int, error) {
 	jsonOut := fs.Bool("json", true, "print JSON remediation plan to stdout (false prints Markdown)")
 
 	repo, err := parseRepoFlags(fs, args)
+	if err != nil {
+		return 2, err
+	}
+	pack, err := policy.ParsePack(*packName)
 	if err != nil {
 		return 2, err
 	}
@@ -498,10 +516,11 @@ func runPlan(ctx context.Context, args []string) (int, error) {
 		}
 		scanRes = loaded
 	} else {
-		pol, err := policy.Default(*polName)
-		if err != nil {
-			return 2, err
+		pol, polErr := policy.Default(*polName)
+		if polErr != nil {
+			return 2, polErr
 		}
+		pol.Pack = pack
 		pol.FlagTestFiles = *flagTests
 		scanned, scanErr := scanner.ScanRepo(ctx, repo, pol)
 		if scanErr != nil {
@@ -549,6 +568,7 @@ func loadScanInput(path string) (*model.ScanResult, error) {
 func runMigrate(ctx context.Context, args []string) (int, error) {
 	fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
+	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | all)")
 	baseBranch := fs.String("base", "main", "base git branch for Wave 1 stacked branches")
 	planPath := fs.String("plan", "", "optional JSON plan from `latis plan`")
 	wave := fs.Int("wave", 0, "restrict execution to one wave (1, 2, or 3)")
@@ -593,6 +613,21 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 	pol, err := policy.Default(*polName)
 	if err != nil {
 		return 2, err
+	}
+	pack, err := policy.ParsePack(*packName)
+	if err != nil {
+		return 2, err
+	}
+	packExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "pack" {
+			packExplicit = true
+		}
+	})
+	if *planPath != "" && !packExplicit {
+		pol.Pack = ""
+	} else {
+		pol.Pack = pack
 	}
 
 	var targets []string
@@ -899,6 +934,7 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		stateDir := fs.String("state-dir", fleet.DefaultStateDir, "directory for resumable checkpoint, CBOMs, SARIFs, and DuckDB estate SQL")
 		resume := fs.Bool("resume", false, "resume from existing checkpoint in --state-dir, skipping unchanged completed repos")
 		polName := fs.String("policy", "", "default policy profile (overrides manifest default; per-repo manifest policy takes precedence)")
+		packName := fs.String("pack", "", "default rule pack (pqc | hardening | all; overrides manifest default; per-repo manifest pack takes precedence)")
 		baseBranch := fs.String("base", "", "default base git branch (defaults to manifest base_branch or \"main\")")
 		includeTests := fs.Bool("include-tests", false, "include findings in test files")
 		useAuditState := fs.Bool("use-audit-state", false, "skip unchanged clean non-asset files recorded in each repo's .latis/audit-state.json")
@@ -967,6 +1003,14 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 				return 2, err
 			}
 		}
+		var pack model.PackID
+		if strings.TrimSpace(*packName) != "" {
+			var packErr error
+			pack, packErr = policy.ParsePack(*packName)
+			if packErr != nil {
+				return 2, packErr
+			}
+		}
 		if strings.TrimSpace(*challenger) != "" && strings.TrimSpace(*challengerCmd) != "" {
 			return 2, fmt.Errorf("--challenger and --challenger-cmd are mutually exclusive")
 		}
@@ -1007,6 +1051,7 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 			StateDir:          *stateDir,
 			Resume:            *resume,
 			PolicyName:        *polName,
+			Pack:              pack,
 			BaseBranch:        *baseBranch,
 			IncludeTests:      *includeTests,
 			UseAuditState:     *useAuditState,
