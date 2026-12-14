@@ -265,6 +265,12 @@ func TestOpenSSH106PolicyEvaluators(t *testing.T) {
 	if policy.HasValidSSHMLDSA("-ssh-mldsa44-ed25519") {
 		t.Fatal("leading '-' removal list must not count as enabling ML-DSA")
 	}
+	if policy.HasValidSSHMLDSA("++ssh-mldsa44-ed25519") {
+		t.Fatal("repeated '++' prefix must not count as valid ML-DSA")
+	}
+	if policy.HasValidSSHMLDSA("ssh-mldsa44-ed25519,ssh-mldsa44-bogus") {
+		t.Fatal("mixed list with unrecognized ML-DSA must return false")
+	}
 	if d := hybrid.EvaluateSSHHostKey("-ssh-mldsa44-ed25519@openssh.com"); d.Severity == model.SeverityError {
 		t.Fatalf("removal list -ssh-mldsa44-ed25519@openssh.com must not return obsolete error, got %+v", d)
 	}
@@ -324,6 +330,47 @@ func TestOpenSSH106PolicyEvaluators(t *testing.T) {
 			if dOff.Reason == "" || dOff.Posture != model.PostureQuantumVulnerable || dOff.Severity != wantSev {
 				t.Fatalf("%s EvaluateSSHWarnWeakCrypto(%s) = %+v, want severity %s quantum-vulnerable", pol.Profile, off, dOff, wantSev)
 			}
+		}
+
+		// Unrecognized / non-allowlisted ML-DSA names must fail closed with error severity and non-empty Reason
+		// both solo and mixed with an allowlisted ML-DSA algorithm.
+		for _, badAlg := range []string{
+			"ssh-mldsa44-bogus",
+			"ssh-mldsa65-p256",
+			"ssh-mldsa87-p384-cert",
+			"ssh-mldsa44-ed25519@example.com",
+			"ssh-mldsa87-p384,ssh-mldsa44-bogus",
+		} {
+			if d := pol.EvaluateSSHHostKey(badAlg); d.Reason == "" || d.Severity != model.SeverityError || d.Posture != model.PostureQuantumVulnerable {
+				t.Fatalf("%s EvaluateSSHHostKey(%q) = %+v, want error quantum-vulnerable with non-empty reason", pol.Profile, badAlg, d)
+			}
+			if d := pol.EvaluateSSHPubkey(badAlg); d.Reason == "" || d.Severity != model.SeverityError || d.Posture != model.PostureQuantumVulnerable {
+				t.Fatalf("%s EvaluateSSHPubkey(%q) = %+v, want error quantum-vulnerable with non-empty reason", pol.Profile, badAlg, d)
+			}
+		}
+
+		// Non-allowlisted classical/other tokens must also fail closed with non-empty Reason (solo or mixed).
+		for _, otherAlg := range []string{"ssh-ed448", "ssh-mldsa87-p384,ssh-ed448", ""} {
+			if d := pol.EvaluateSSHHostKey(otherAlg); d.Reason == "" || d.Posture != model.PostureQuantumVulnerable {
+				t.Fatalf("%s EvaluateSSHHostKey(%q) = %+v, want quantum-vulnerable with non-empty reason", pol.Profile, otherAlg, d)
+			}
+			if d := pol.EvaluateSSHPubkey(otherAlg); d.Reason == "" || d.Posture != model.PostureQuantumVulnerable {
+				t.Fatalf("%s EvaluateSSHPubkey(%q) = %+v, want quantum-vulnerable with non-empty reason", pol.Profile, otherAlg, d)
+			}
+		}
+	}
+
+	// Mixed allowlisted ML-DSA levels must evaluate at the MINIMUM (weakest) permitted level.
+	const mixedLevels = "ssh-mldsa87-p384,ssh-mldsa44-ed25519"
+	if d := hybrid.EvaluateSSHHostKey(mixedLevels); d.Reason != "" || d.Posture != model.PosturePQCReady || d.NISTLevel != 2 {
+		t.Fatalf("hybrid EvaluateSSHHostKey(%q) = %+v, want PQCReady level 2", mixedLevels, d)
+	}
+	for _, strict := range []policy.Policy{ql, cnsa} {
+		if d := strict.EvaluateSSHHostKey(mixedLevels); d.Reason == "" || d.NISTLevel != 2 || strict.IsCompliantPosture(d.Posture) {
+			t.Fatalf("%s EvaluateSSHHostKey(%q) = %+v, want non-compliant level 2 (< required %d)", strict.Profile, mixedLevels, d, strict.MinPQCSigLevel)
+		}
+		if d := strict.EvaluateSSHPubkey(mixedLevels); d.Reason == "" || d.NISTLevel != 2 || strict.IsCompliantPosture(d.Posture) {
+			t.Fatalf("%s EvaluateSSHPubkey(%q) = %+v, want non-compliant level 2 (< required %d)", strict.Profile, mixedLevels, d, strict.MinPQCSigLevel)
 		}
 	}
 }

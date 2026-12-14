@@ -187,47 +187,69 @@
 (check-sat)
 (pop)
 
-; Proof 1d: OpenSSH 10.6 allowlist & WarnWeakCrypto fail-closed soundness and monotonicity:
-;   - Obsolete @openssh.com ML-DSA names (both plain and -cert-v01@openssh.com) and
-;     unrecognized names outside the allowlist are never compliant under any profile.
-;   - WarnWeakCrypto disabled state (no, false, no-pq-kex) is never compliant under any profile.
-;   - Allowlisted SSH ML-DSA compliance obeys cnsa-2.0 => quantum-leap-2027 => nsa-hybrid-2026.
-(declare-datatype SSHMLDSAClass (
-  (mldsa_allowlisted)
-  (mldsa_obsolete_openssh_com)
-  (mldsa_unknown)
-))
-
+; Proof 1d: OpenSSH 10.6 multi-token ML-DSA allowlist (min-level + unknown/other taint)
+;           & WarnWeakCrypto fail-closed soundness and monotonicity:
+;   - Obsolete @openssh.com ML-DSA names, unrecognized ML-DSA names, or unallowlisted
+;     other tokens make the list non-compliant under every profile (even when mixed with
+;     an allowlisted ML-DSA algorithm).
+;   - Mixed allowlisted ML-DSA lists take the MINIMUM (weakest) NIST level across tokens,
+;     so mixing ssh-mldsa87-p384 (5) with ssh-mldsa44-ed25519 (2) never bypasses level 3/5.
+;   - WarnWeakCrypto disabled state (no, false, no-pq-kex) always emits a non-compliant
+;     finding; enabled/unknown emits no violation.
+;   - Allowlisted SSH ML-DSA list compliance obeys cnsa-2.0 => quantum-leap-2027 => nsa-hybrid-2026.
 (declare-datatype SSHWarnWeakCryptoState (
   (wwc_enabled)
   (wwc_disabled)
   (wwc_unknown)
 ))
 
-(define-fun eval_ssh_mldsa ((p Profile) (cls SSHMLDSAClass) (lvl Int)) Posture
-  (ite (= cls mldsa_allowlisted)
-       (eval_pqc_sig p lvl)
-       posture_quantum_vulnerable))
-
-(define-fun eval_ssh_warn_weak_crypto ((st SSHWarnWeakCryptoState)) Posture
-  (ite (= st wwc_disabled)
+(define-fun eval_ssh_mldsa_list
+  ((p Profile)
+   (has_obsolete Bool)
+   (has_unknown_mldsa Bool)
+   (has_other_classical Bool)
+   (has_allowlisted Bool)
+   (lvl1 Int)
+   (lvl2 Int)) Posture
+  (ite (or has_obsolete has_unknown_mldsa has_other_classical (not has_allowlisted))
        posture_quantum_vulnerable
-       posture_pqc_ready))
+       (eval_pqc_sig p (ite (<= lvl1 lvl2) lvl1 lvl2))))
+
+(define-fun ssh_warn_weak_crypto_violates ((st SSHWarnWeakCryptoState)) Bool
+  (= st wwc_disabled))
 
 (push)
 (declare-const p Profile)
-(declare-const lvl Int)
-(declare-const cls SSHMLDSAClass)
+(declare-const has_obsolete Bool)
+(declare-const has_unknown_mldsa Bool)
+(declare-const has_other_classical Bool)
+(declare-const has_allowlisted Bool)
+(declare-const lvl1 Int)
+(declare-const lvl2 Int)
 
 (assert (not
   (and
-    (not (is_compliant_posture p (eval_ssh_mldsa p mldsa_obsolete_openssh_com lvl)))
-    (not (is_compliant_posture p (eval_ssh_mldsa p mldsa_unknown lvl)))
-    (not (is_compliant_posture p (eval_ssh_warn_weak_crypto wwc_disabled)))
-    (=> (is_compliant_posture cnsa_2_0 (eval_ssh_mldsa cnsa_2_0 cls lvl))
-        (is_compliant_posture quantum_leap_2027 (eval_ssh_mldsa quantum_leap_2027 cls lvl)))
-    (=> (is_compliant_posture quantum_leap_2027 (eval_ssh_mldsa quantum_leap_2027 cls lvl))
-        (is_compliant_posture nsa_hybrid_2026 (eval_ssh_mldsa nsa_hybrid_2026 cls lvl))))))
+    ; Obsolete, unrecognized ML-DSA, or other unallowlisted token always fails closed.
+    (=> (or has_obsolete has_unknown_mldsa has_other_classical)
+        (not (is_compliant_posture p
+          (eval_ssh_mldsa_list p has_obsolete has_unknown_mldsa has_other_classical has_allowlisted lvl1 lvl2))))
+    ; Mixing a weaker ML-DSA token below profile min level cannot be masked by a stronger token.
+    (=> (and has_allowlisted (or (< lvl1 (min_pqc_sig_level p)) (< lvl2 (min_pqc_sig_level p))))
+        (not (is_compliant_posture p
+          (eval_ssh_mldsa_list p has_obsolete has_unknown_mldsa has_other_classical has_allowlisted lvl1 lvl2))))
+    ; WarnWeakCrypto disabled always violates; enabled/unknown do not.
+    (ssh_warn_weak_crypto_violates wwc_disabled)
+    (not (ssh_warn_weak_crypto_violates wwc_enabled))
+    (not (ssh_warn_weak_crypto_violates wwc_unknown))
+    ; Profile monotonicity across all SSH ML-DSA list configurations.
+    (=> (is_compliant_posture cnsa_2_0
+          (eval_ssh_mldsa_list cnsa_2_0 has_obsolete has_unknown_mldsa has_other_classical has_allowlisted lvl1 lvl2))
+        (is_compliant_posture quantum_leap_2027
+          (eval_ssh_mldsa_list quantum_leap_2027 has_obsolete has_unknown_mldsa has_other_classical has_allowlisted lvl1 lvl2)))
+    (=> (is_compliant_posture quantum_leap_2027
+          (eval_ssh_mldsa_list quantum_leap_2027 has_obsolete has_unknown_mldsa has_other_classical has_allowlisted lvl1 lvl2))
+        (is_compliant_posture nsa_hybrid_2026
+          (eval_ssh_mldsa_list nsa_hybrid_2026 has_obsolete has_unknown_mldsa has_other_classical has_allowlisted lvl1 lvl2))))))
 (check-sat)
 (pop)
 

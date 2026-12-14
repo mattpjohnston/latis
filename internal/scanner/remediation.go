@@ -125,9 +125,18 @@ func VerifyFileRemediationWithTree(
 		if headPosture.SSH.HasClassicalOnlyKEX {
 			return fmt.Sprintf("%s still restricts OpenSSH KexAlgorithms to classical-only algorithms", rel)
 		}
-		requireMLKEM := basePosture.SSH.HasClassicalOnlyKEX || !basePosture.SSH.HasWarnWeakCryptoDisabled || basePosture.SSH.HasMLKEMKEX
+		if basePosture.SSH.HasCompliantHostKey && !headPosture.SSH.HasCompliantHostKey {
+			return fmt.Sprintf("%s dropped compliant OpenSSH HostKeyAlgorithms posture during remediation", rel)
+		}
+		if basePosture.SSH.HasCompliantPubkey && !headPosture.SSH.HasCompliantPubkey {
+			return fmt.Sprintf("%s dropped compliant OpenSSH PubkeyAcceptedAlgorithms posture during remediation", rel)
+		}
+		requireMLKEM := basePosture.SSH.HasClassicalOnlyKEX || !basePosture.SSH.HasWarnWeakCryptoDisabled || basePosture.SSH.HasMLKEMKEX || basePosture.SSH.HasInclude
 		if requireMLKEM && !headPosture.SSH.HasMLKEMKEX {
 			return fmt.Sprintf("%s lacks positive ML-KEM OpenSSH KexAlgorithms posture after remediation", rel)
+		}
+		if !requireMLKEM && len(baseAssets) > 0 && len(headAssets) == 0 {
+			return fmt.Sprintf("%s stripped previously inventoried SSH cryptographic directives during remediation", rel)
 		}
 	}
 

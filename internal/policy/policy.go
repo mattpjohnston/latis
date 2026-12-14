@@ -438,14 +438,17 @@ func IsValidSSHMLDSA(tok string) bool {
 }
 
 // HasValidSSHMLDSA reports whether algList enables at least one allowlisted suffix-less
-// OpenSSH ML-DSA algorithm and contains no obsolete @openssh.com ML-DSA names.
+// OpenSSH ML-DSA algorithm and contains no obsolete @openssh.com or unrecognized ML-DSA names.
 // A leading '-' removal list removes algorithms and returns false.
 func HasValidSSHMLDSA(algList string) bool {
 	trimmed := strings.TrimSpace(algList)
 	if strings.HasPrefix(trimmed, "-") {
 		return false
 	}
-	body := strings.TrimLeft(trimmed, "+^")
+	body := trimmed
+	if strings.HasPrefix(trimmed, "+") || strings.HasPrefix(trimmed, "^") {
+		body = trimmed[1:]
+	}
 	found := false
 	for _, raw := range strings.Split(body, ",") {
 		tok := strings.ToLower(strings.TrimSpace(raw))
@@ -457,6 +460,10 @@ func HasValidSSHMLDSA(algList string) bool {
 		}
 		if IsValidSSHMLDSA(tok) {
 			found = true
+			continue
+		}
+		if strings.Contains(tok, "mldsa") {
+			return false
 		}
 	}
 	return found
@@ -496,6 +503,8 @@ type sshAlgListSummary struct {
 	modifier          string
 	hasObsoleteMLDSA  bool
 	obsoleteMLDSA     []string
+	hasUnknownMLDSA   bool
+	unknownMLDSA      []string
 	hasWeak           bool
 	hasMLDSA          bool
 	mldsaLevel        int
@@ -529,9 +538,16 @@ func scanSSHAlgList(algList string) sshAlgListSummary {
 		}
 		if lvl, ok := sshMLDSAAlgLevel(tok); ok {
 			s.hasMLDSA = true
-			if lvl > s.mldsaLevel {
+			// Track the weakest permitted allowlisted ML-DSA level so mixed lists
+			// like ssh-mldsa87-p384,ssh-mldsa44-ed25519 cannot bypass level 3/5 policies.
+			if s.mldsaLevel == 0 || lvl < s.mldsaLevel {
 				s.mldsaLevel = lvl
 			}
+			continue
+		}
+		if strings.Contains(tok, "mldsa") {
+			s.hasUnknownMLDSA = true
+			s.unknownMLDSA = append(s.unknownMLDSA, strings.TrimSpace(raw))
 			continue
 		}
 		switch {
@@ -561,6 +577,17 @@ func obsoleteSSHMLDSADecision(s sshAlgListSummary) (Decision, bool) {
 	}, true
 }
 
+func unknownSSHMLDSADecision(s sshAlgListSummary) (Decision, bool) {
+	if !s.hasUnknownMLDSA {
+		return Decision{}, false
+	}
+	return Decision{
+		Posture:  model.PostureQuantumVulnerable,
+		Severity: model.SeverityError,
+		Reason:   fmt.Sprintf("unrecognized or non-allowlisted OpenSSH ML-DSA algorithm(s) (%s); use allowlisted OpenSSH 10.6 ssh-mldsa44-ed25519 / ssh-mldsa44-ed25519-cert or ssh-mldsa87-p384", strings.Join(s.unknownMLDSA, ", ")),
+	}, true
+}
+
 // EvaluateObsoleteSSHMLDSA checks an OpenSSH algorithm list solely for obsolete
 // experimental @openssh.com ML-DSA names removed in OpenSSH 10.6.
 func EvaluateObsoleteSSHMLDSA(algList string) Decision {
@@ -576,6 +603,9 @@ func (p Policy) EvaluateSSHHostKey(algList string) Decision {
 	if d, ok := obsoleteSSHMLDSADecision(s); ok {
 		return d
 	}
+	if d, ok := unknownSSHMLDSADecision(s); ok {
+		return d
+	}
 	if s.modifier != "" {
 		return Decision{
 			Posture: model.PostureQuantumVulnerable,
@@ -588,10 +618,16 @@ func (p Policy) EvaluateSSHHostKey(algList string) Decision {
 			Reason:  fmt.Sprintf("quantum-vulnerable host key algorithms: %s", algList),
 		}
 	}
-	if !p.AllowClassicalStopgap && (s.hasNISTP384Plus || s.hasRSASHA2512 || s.hasEd25519) {
+	if !p.AllowClassicalStopgap && (s.hasNISTP384Plus || s.hasRSASHA2512 || s.hasEd25519 || s.hasOtherClassical) {
 		return Decision{
 			Posture: model.PostureQuantumVulnerable,
 			Reason:  fmt.Sprintf("classical host key algorithms disallowed under %s: %s", p.Profile, algList),
+		}
+	}
+	if s.hasOtherClassical {
+		return Decision{
+			Posture: model.PostureQuantumVulnerable,
+			Reason:  fmt.Sprintf("unrecognized or classical host key algorithms: %s", algList),
 		}
 	}
 	if s.hasMLDSA {
@@ -612,13 +648,19 @@ func (p Policy) EvaluateSSHHostKey(algList string) Decision {
 		}
 		return Decision{Posture: model.PostureStopgap}
 	}
-	return Decision{Posture: model.PostureQuantumVulnerable}
+	return Decision{
+		Posture: model.PostureQuantumVulnerable,
+		Reason:  fmt.Sprintf("unrecognized or empty host key algorithms: %s", algList),
+	}
 }
 
 // EvaluateSSHPubkey classifies an OpenSSH PubkeyAcceptedAlgorithms directive value under this policy.
 func (p Policy) EvaluateSSHPubkey(algList string) Decision {
 	s := scanSSHAlgList(algList)
 	if d, ok := obsoleteSSHMLDSADecision(s); ok {
+		return d
+	}
+	if d, ok := unknownSSHMLDSADecision(s); ok {
 		return d
 	}
 	if s.modifier != "" {
@@ -637,6 +679,12 @@ func (p Policy) EvaluateSSHPubkey(algList string) Decision {
 		return Decision{
 			Posture: model.PostureQuantumVulnerable,
 			Reason:  fmt.Sprintf("classical user key algorithms disallowed under %s: %s", p.Profile, algList),
+		}
+	}
+	if s.hasOtherClassical {
+		return Decision{
+			Posture: model.PostureQuantumVulnerable,
+			Reason:  fmt.Sprintf("unrecognized or classical user key algorithms: %s", algList),
 		}
 	}
 	if s.hasMLDSA {

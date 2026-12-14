@@ -249,6 +249,85 @@ func TestOpenSSH106CrossFileCompatAndDirectives(t *testing.T) {
 			t.Fatalf("expected WarnWeakCrypto no finding at ssh_config:4 after Host bastion, got %+v", res.ActiveFindings)
 		}
 	})
+
+	t.Run("scoped_host_kexalgorithms_and_negated_wildcard_and_include", func(t *testing.T) {
+		// 1. Scoped Host bastion KexAlgorithms must not shadow Host * classical KEX.
+		res1 := scanner.EvaluateFiles("test-kex-scoped-first", map[string][]byte{
+			"ssh_config": []byte("Host bastion\n    KexAlgorithms mlkem768x25519-sha256\nHost *\n    KexAlgorithms curve25519-sha256\n"),
+		}, pol, nil, time.Now().UTC())
+		if len(res1.ActiveFindings) != 1 || res1.ActiveFindings[0].RuleID != policy.RuleSSHKEX || res1.ActiveFindings[0].Line != 4 {
+			t.Fatalf("expected classical KEX finding at line 4 after Host bastion, got %+v", res1.ActiveFindings)
+		}
+
+		// 2. Scoped Host legacy classical KEX after Host * PQC KEX must be flagged.
+		res2 := scanner.EvaluateFiles("test-kex-scoped-after", map[string][]byte{
+			"ssh_config": []byte("Host *\n    KexAlgorithms mlkem768x25519-sha256\nHost legacy\n    KexAlgorithms curve25519-sha256\n"),
+		}, pol, nil, time.Now().UTC())
+		if len(res2.ActiveFindings) != 1 || res2.ActiveFindings[0].RuleID != policy.RuleSSHKEX || res2.ActiveFindings[0].Line != 4 {
+			t.Fatalf("expected classical KEX finding at Host legacy line 4, got %+v", res2.ActiveFindings)
+		}
+
+		// 3. Negated wildcard `Host * !legacy.example.com` is scoped, not global.
+		res3 := scanner.EvaluateFiles("test-host-negated", map[string][]byte{
+			"ssh_config": []byte(
+				"Host * !legacy.example.com\n" +
+					"    HostKeyAlgorithms ssh-mldsa44-ed25519\n" +
+					"    WarnWeakCrypto yes\n" +
+					"Host *\n" +
+					"    HostKeyAlgorithms ssh-rsa\n" +
+					"    WarnWeakCrypto no\n",
+			),
+		}, pol, nil, time.Now().UTC())
+		if len(res3.ActiveFindings) != 2 {
+			t.Fatalf("expected 2 findings in Host * after negated `Host * !legacy.example.com`, got %+v", res3.ActiveFindings)
+		}
+
+		// 4. Conditional Include under `Host bastion` stays scoped even if included file uses `Host *`.
+		res4 := scanner.EvaluateFiles("test-conditional-include", map[string][]byte{
+			"ssh_config": []byte(
+				"Host bastion\n" +
+					"    Include ssh_config.d/bastion.conf\n" +
+					"Host *\n" +
+					"    HostKeyAlgorithms ssh-rsa\n" +
+					"    WarnWeakCrypto no\n",
+			),
+			"ssh_config.d/bastion.conf": []byte(
+				"Host *\n" +
+					"    HostKeyAlgorithms ssh-mldsa44-ed25519\n" +
+					"    WarnWeakCrypto yes\n",
+			),
+		}, pol, nil, time.Now().UTC())
+		if len(res4.ActiveFindings) != 2 {
+			t.Fatalf("expected 2 findings in Host * after conditional Include under Host bastion, got %+v", res4.ActiveFindings)
+		}
+	})
+
+	t.Run("dockerfile_openssh_krb5_rpm_epoch_and_colon_tag_pins", func(t *testing.T) {
+		sshd106 := []byte(
+			"KexAlgorithms mlkem768x25519-sha256\n" +
+				"HostKeyAlgorithms ssh-mldsa44-ed25519\n" +
+				"PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519\n" +
+				"WarnWeakCrypto yes\n",
+		)
+		for _, tc := range []struct {
+			name       string
+			dockerfile string
+		}{
+			{"alpine_krb5_subpkg", "FROM alpine:3.22\nRUN apk add --no-cache openssh-server-krb5=9.9_p2-r0\n"},
+			{"rpm_epoch_pin", "FROM fedora:41\nRUN dnf install -y openssh-server-0:9.9p1-5.fc41\n"},
+			{"colon_tag_pin", "FROM ghcr.io/example/openssh-server:9.9\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				res := scanner.EvaluateFiles("test-"+tc.name, map[string][]byte{
+					"Dockerfile":  []byte(tc.dockerfile),
+					"sshd_config": sshd106,
+				}, pol, nil, time.Now().UTC())
+				if len(res.ActiveFindings) != 1 || res.ActiveFindings[0].RuleID != policy.RuleCompatMismatch {
+					t.Fatalf("%s expected 1 LATIS-COMPAT-001 finding, got %+v", tc.name, res.ActiveFindings)
+				}
+			})
+		}
+	})
 }
 
 func TestVerifyFileRemediationWarnWeakCryptoAliasesAndKEXDowngrade(t *testing.T) {
@@ -281,4 +360,32 @@ func TestVerifyFileRemediationWarnWeakCryptoAliasesAndKEXDowngrade(t *testing.T)
 			}
 		})
 	}
+
+	t.Run("rejects_stripping_compliant_auth_when_remediating_warnweakcrypto_without_kex", func(t *testing.T) {
+		authBase := []byte(
+			"HostKeyAlgorithms ssh-mldsa44-ed25519\n" +
+				"PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519\n" +
+				"WarnWeakCrypto no\n",
+		)
+		strippedHead := []byte("Port 22\n")
+		if msg := scanner.VerifyFileRemediation("sshd_config", authBase, strippedHead, rules, hybrid); msg == "" {
+			t.Fatal("expected VerifyFileRemediation to reject stripping compliant SSH auth directives down to Port 22")
+		}
+		validHead := []byte(
+			"HostKeyAlgorithms ssh-mldsa44-ed25519\n" +
+				"PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519\n" +
+				"WarnWeakCrypto yes\n",
+		)
+		if msg := scanner.VerifyFileRemediation("sshd_config", authBase, validHead, rules, hybrid); msg != "" {
+			t.Fatalf("expected valid WarnWeakCrypto fix preserving auth posture to pass, got %q", msg)
+		}
+	})
+
+	t.Run("requires_mlkem_when_base_had_include_and_warnweakcrypto_no", func(t *testing.T) {
+		incBase := []byte("Include sshd_config.d/*.conf\nWarnWeakCrypto no\n")
+		noKexHead := []byte("Port 22\nWarnWeakCrypto yes\n")
+		if msg := scanner.VerifyFileRemediation("sshd_config", incBase, noKexHead, rules, hybrid); msg == "" {
+			t.Fatal("expected VerifyFileRemediation to require explicit ML-KEM KEX when base had Include + WarnWeakCrypto no")
+		}
+	})
 }

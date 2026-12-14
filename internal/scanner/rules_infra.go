@@ -16,7 +16,7 @@ var (
 	reDockerGo      = regexp.MustCompile(`(?i)\bgolang:(\d+)\.(\d+)`)
 	reDockerAlpine  = regexp.MustCompile(`(?i)\balpine:(\d+)\.(\d+)`)
 	reDockerOpenSSL = regexp.MustCompile(`(?i)\bopenssl=(\d+)\.(\d+)`)
-	reDockerOpenSSH = regexp.MustCompile(`(?i)\bopenssh(?:-[a-z-]+)?(?:=(?:\d+:)?(\d+)\.(\d+)|-(\d+)\.(\d+)p)`)
+	reDockerOpenSSH = regexp.MustCompile(`(?i)\bopenssh(?:-[a-z0-9-]+)?(?:[=:](?:\d+:)?(\d+)\.(\d+)|-(?:\d+:)?(\d+)\.(\d+)p)`)
 	reDockerNode    = regexp.MustCompile(`(?i)\bnode:(\d+)`)
 	rePkgNodeEngine = regexp.MustCompile(`"node"\s*:\s*"[^0-9]*(\d+)(?:\.(\d+))?`)
 	rePkgJose       = regexp.MustCompile(`"jose"\s*:\s*"[^0-9]*(\d+)\.(\d+)`)
