@@ -99,6 +99,7 @@ type Options struct {
 	AgentTimeout    time.Duration
 	OpenPRs         bool
 	InstallGate     bool
+	InstallGateOnly bool
 	Agent           string
 	AgentCmd        string
 	Model           string
@@ -175,19 +176,20 @@ type ReportSummary struct {
 
 // Report is the structured JSON output of latis migrate.
 type Report struct {
-	Repo              string        `json:"repo"`
-	Policy            string        `json:"policy"`
-	BaseBranch        string        `json:"base_branch"`
-	Runner            string        `json:"runner"`
-	Challenger        string        `json:"challenger,omitempty"`
-	DryRun            bool          `json:"dry_run"`
-	MaxRetries        int           `json:"max_retries"`
-	InstallGateBranch string        `json:"install_gate_branch,omitempty"`
-	InstallGateFiles  []string      `json:"install_gate_files,omitempty"`
-	InstallGatePRURL  string        `json:"install_gate_pr_url,omitempty"`
-	Steps             []StepReport  `json:"steps"`
-	Summary           ReportSummary `json:"summary"`
-	ElapsedMS         float64       `json:"elapsed_ms"`
+	Repo                 string        `json:"repo"`
+	Policy               string        `json:"policy"`
+	BaseBranch           string        `json:"base_branch"`
+	Runner               string        `json:"runner"`
+	Challenger           string        `json:"challenger,omitempty"`
+	DryRun               bool          `json:"dry_run"`
+	MaxRetries           int           `json:"max_retries"`
+	InstallGateBranch    string        `json:"install_gate_branch,omitempty"`
+	InstallGateCommitSHA string        `json:"install_gate_commit_sha,omitempty"`
+	InstallGateFiles     []string      `json:"install_gate_files,omitempty"`
+	InstallGatePRURL     string        `json:"install_gate_pr_url,omitempty"`
+	Steps                []StepReport  `json:"steps"`
+	Summary              ReportSummary `json:"summary"`
+	ElapsedMS            float64       `json:"elapsed_ms"`
 }
 
 // HasFailures reports whether any step failed, hit a plateau stop, or skipped a repository step.

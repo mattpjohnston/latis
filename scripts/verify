@@ -49,8 +49,8 @@ else
 fi
 
 if [[ "$FAST_MODE" -eq 1 ]]; then
-  echo "==> Running fast inner-loop tests (architecture, invariants, policy, output, plan, diffgate)"
-  go test -count=1 ./internal/governance ./internal/model ./internal/policy ./internal/output ./internal/plan ./internal/diffgate
+  echo "==> Running fast inner-loop tests (architecture, invariants, policy, output, plan, diffgate, fleet -short)"
+  go test -short -count=1 ./internal/governance ./internal/model ./internal/policy ./internal/output ./internal/plan ./internal/diffgate ./internal/fleet
   if command -v z3 >/dev/null 2>&1; then
     ./scripts/verify-formal
   fi
