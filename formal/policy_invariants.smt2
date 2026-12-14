@@ -802,3 +802,163 @@
     (<= next_opened_count (+ opened_count 1)))))
 (check-sat)
 (pop)
+
+; =============================================================================
+; THEOREM 7: Pluggable Rule Pack Isolation, Hardening PR Gate Monotonicity,
+;            and Live Exposure Drift Soundness
+; Source: internal/model/types.go (PackID, PackID.Includes, ExposureClass),
+;         internal/diffgate/diffgate.go (hardening posture regression gate),
+;         internal/probe/exposure.go (exposureStrictnessRank, shouldPreferDiscovered,
+;                                     DiffExposure)
+; =============================================================================
+
+; Pluggable rule packs from internal/model/types.go
+(declare-datatype PackID (
+  (pack_pqc)
+  (pack_hardening)
+  (pack_all)
+))
+
+; Declared endpoint exposure classification from internal/model/types.go
+(declare-datatype ExposureClass (
+  (exp_unknown)
+  (exp_public)
+  (exp_private)
+))
+
+(define-fun pack_includes ((p PackID) (target PackID)) Bool
+  (or (= p pack_all)
+      (= p target)))
+
+(define-fun exposure_rank ((e ExposureClass)) Int
+  (ite (= e exp_private) 3
+  (ite (= e exp_public) 2
+       1)))
+
+(define-fun merge_exposure ((a ExposureClass) (b ExposureClass)) ExposureClass
+  (ite (>= (exposure_rank a) (exposure_rank b)) a b))
+
+(define-fun hardening_gate_fails
+  ((p PackID)
+   (base_waf Bool) (head_waf Bool)
+   (base_access Bool) (head_access Bool)
+   (base_api Bool) (head_api Bool)
+   (new_unwaived_hardening Bool)) Bool
+  (and (pack_includes p pack_hardening)
+       (or (and base_waf (not head_waf))
+           (and base_access (not head_access))
+           (and base_api (not head_api))
+           new_unwaived_hardening)))
+
+(define-fun exposure_drift_emitted
+  ((p PackID) (declared ExposureClass) (reachable Bool)) Bool
+  (and (pack_includes p pack_hardening)
+       (= declared exp_private)
+       reachable))
+
+; Proof 7a: Pack Isolation & Union Completeness.
+; 1. pack_pqc includes pack_pqc and excludes pack_hardening.
+; 2. pack_hardening includes pack_hardening and excludes pack_pqc.
+; 3. pack_all includes both pack_pqc and pack_hardening.
+; 4. Modeling enabled findings (pqc_active, hard_active) gated by pack_includes,
+;    the finding set under pack_all equals the exact boolean union of pack_pqc
+;    and pack_hardening for all (pqc_active, hard_active).
+(push)
+(declare-const pqc_active Bool)
+(declare-const hard_active Bool)
+
+(define-fun pqc_enabled ((p PackID)) Bool
+  (and (pack_includes p pack_pqc) pqc_active))
+
+(define-fun hard_enabled ((p PackID)) Bool
+  (and (pack_includes p pack_hardening) hard_active))
+
+(assert (not
+  (and
+    (pack_includes pack_pqc pack_pqc)
+    (not (pack_includes pack_pqc pack_hardening))
+    (pack_includes pack_hardening pack_hardening)
+    (not (pack_includes pack_hardening pack_pqc))
+    (pack_includes pack_all pack_pqc)
+    (pack_includes pack_all pack_hardening)
+    (= (pqc_enabled pack_pqc) pqc_active)
+    (not (hard_enabled pack_pqc))
+    (= (hard_enabled pack_hardening) hard_active)
+    (not (pqc_enabled pack_hardening))
+    (= (pqc_enabled pack_all)
+       (or (pqc_enabled pack_pqc) (pqc_enabled pack_hardening)))
+    (= (hard_enabled pack_all)
+       (or (hard_enabled pack_pqc) (hard_enabled pack_hardening)))
+    (= (or (pqc_enabled pack_all) (hard_enabled pack_all))
+       (or (or (pqc_enabled pack_pqc) (hard_enabled pack_pqc))
+           (or (pqc_enabled pack_hardening) (hard_enabled pack_hardening)))))))
+(check-sat)
+(pop)
+
+; Proof 7b: Hardening PR Downgrade Gate Monotonicity & Pack Scoping.
+; 1. Whenever pack_includes(p, pack_hardening), removing WAF/rate-limiting,
+;    removing strict access/mTLS, removing strict API schema, or introducing
+;    any unwaived hardening finding ALWAYS implies hardening_gate_fails = true.
+; 2. Whenever not pack_includes(p, pack_hardening), hardening_gate_fails is
+;    ALWAYS false.
+(push)
+(declare-const p PackID)
+(declare-const base_waf Bool)
+(declare-const head_waf Bool)
+(declare-const base_access Bool)
+(declare-const head_access Bool)
+(declare-const base_api Bool)
+(declare-const head_api Bool)
+(declare-const new_unwaived_hardening Bool)
+
+(define-fun gate_fails () Bool
+  (hardening_gate_fails p base_waf head_waf base_access head_access
+                        base_api head_api new_unwaived_hardening))
+
+(assert (not
+  (and
+    (=> (and (pack_includes p pack_hardening) base_waf (not head_waf))
+        gate_fails)
+    (=> (and (pack_includes p pack_hardening) base_access (not head_access))
+        gate_fails)
+    (=> (and (pack_includes p pack_hardening) base_api (not head_api))
+        gate_fails)
+    (=> (and (pack_includes p pack_hardening) new_unwaived_hardening)
+        gate_fails)
+    (=> (not (pack_includes p pack_hardening))
+        (not gate_fails)))))
+(check-sat)
+(pop)
+
+; Proof 7c: Live Exposure Drift Soundness & Dedup Precedence Lattice.
+; 1. Whenever pack_includes(p, pack_hardening) && declared = exp_private && reachable,
+;    exposure_drift_emitted is ALWAYS true.
+; 2. Whenever not reachable || not pack_includes(p, pack_hardening),
+;    exposure_drift_emitted is ALWAYS false.
+; 3. merge_exposure is associative, commutative, idempotent, and exp_private is
+;    an absorbing top element (merge_exposure(exp_private, x) = exp_private and
+;    merge_exposure(x, exp_private) = exp_private for all x).
+(push)
+(declare-const p PackID)
+(declare-const declared ExposureClass)
+(declare-const reachable Bool)
+(declare-const a ExposureClass)
+(declare-const b ExposureClass)
+(declare-const c ExposureClass)
+(declare-const x ExposureClass)
+
+(assert (not
+  (and
+    (=> (and (pack_includes p pack_hardening) (= declared exp_private) reachable)
+        (exposure_drift_emitted p declared reachable))
+    (=> (or (not reachable) (not (pack_includes p pack_hardening)))
+        (not (exposure_drift_emitted p declared reachable)))
+    (= (merge_exposure (merge_exposure a b) c)
+       (merge_exposure a (merge_exposure b c)))
+    (= (merge_exposure a b)
+       (merge_exposure b a))
+    (= (merge_exposure a a) a)
+    (= (merge_exposure exp_private x) exp_private)
+    (= (merge_exposure x exp_private) exp_private))))
+(check-sat)
+(pop)

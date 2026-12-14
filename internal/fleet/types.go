@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mattpjohnston/latis/internal/migrate"
+	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/rollup"
 )
 
@@ -71,20 +72,22 @@ type Manifest struct {
 	Version    string       `json:"version"`
 	Name       string       `json:"name,omitempty"`
 	Policy     string       `json:"policy,omitempty"`
+	Pack       model.PackID `json:"pack,omitempty"`
 	BaseBranch string       `json:"base_branch,omitempty"`
 	Repos      []RepoTarget `json:"repos"`
 }
 
 // RepoTarget defines one repository managed inside a fleet manifest.
 type RepoTarget struct {
-	ID         string   `json:"id"`
-	Path       string   `json:"path"`
-	BaseBranch string   `json:"base_branch,omitempty"`
-	Policy     string   `json:"policy,omitempty"`
-	Priority   int      `json:"priority,omitempty"`
-	Tags       []string `json:"tags,omitempty"`
-	Wave       int      `json:"wave,omitempty"`
-	Targets    []string `json:"targets,omitempty"`
+	ID         string       `json:"id"`
+	Path       string       `json:"path"`
+	BaseBranch string       `json:"base_branch,omitempty"`
+	Policy     string       `json:"policy,omitempty"`
+	Pack       model.PackID `json:"pack,omitempty"`
+	Priority   int          `json:"priority,omitempty"`
+	Tags       []string     `json:"tags,omitempty"`
+	Wave       int          `json:"wave,omitempty"`
+	Targets    []string     `json:"targets,omitempty"`
 }
 
 // Budget bounds fleet-scale migration blast radius across repositories, waves, steps, and open PRs.
@@ -138,7 +141,9 @@ type ProbeSummary struct {
 	TargetsProbed       int    `json:"targets_probed,omitempty"`
 	Reachable           int    `json:"reachable,omitempty"`
 	Unreachable         int    `json:"unreachable,omitempty"`
+	DriftFindings       int    `json:"drift_findings,omitempty"`
 	CBOMPath            string `json:"cbom_path,omitempty"`
+	SARIFPath           string `json:"sarif_path,omitempty"`
 }
 
 // MigrateSummary records bounded remediation metrics for one repository.
@@ -161,6 +166,7 @@ type RepoCheckpoint struct {
 	RepoPath         string          `json:"repo_path"`
 	BaseBranch       string          `json:"base_branch"`
 	Policy           string          `json:"policy"`
+	Pack             model.PackID    `json:"pack,omitempty"`
 	Priority         int             `json:"priority,omitempty"`
 	Tags             []string        `json:"tags,omitempty"`
 	HeadSHA          string          `json:"head_sha,omitempty"`
@@ -206,6 +212,7 @@ type Checkpoint struct {
 	Version        string                    `json:"version"`
 	FleetName      string                    `json:"fleet_name,omitempty"`
 	Policy         string                    `json:"policy,omitempty"`
+	Pack           model.PackID              `json:"pack,omitempty"`
 	StateDir       string                    `json:"state_dir,omitempty"`
 	MigrateEnabled bool                      `json:"migrate_enabled,omitempty"`
 	DryRun         bool                      `json:"dry_run,omitempty"`
@@ -228,6 +235,7 @@ type Options struct {
 	StateDir          string
 	Resume            bool
 	PolicyName        string
+	Pack              model.PackID
 	BaseBranch        string
 	IncludeTests      bool
 	UseAuditState     bool
@@ -288,6 +296,7 @@ type Report struct {
 	FleetName      string           `json:"fleet_name"`
 	StateDir       string           `json:"state_dir"`
 	Policy         string           `json:"policy"`
+	Pack           model.PackID     `json:"pack,omitempty"`
 	Resumed        bool             `json:"resumed"`
 	MigrateEnabled bool             `json:"migrate_enabled"`
 	DryRun         bool             `json:"dry_run,omitempty"`
@@ -323,6 +332,9 @@ func RenderMarkdown(r *Report) string {
 	fmt.Fprintf(&b, "# Latis Fleet Report (%s)\n\n", mode)
 	fmt.Fprintf(&b, "- Fleet: `%s`\n", r.FleetName)
 	fmt.Fprintf(&b, "- Policy: `%s`\n", r.Policy)
+	if r.Pack != "" && r.Pack != model.PackPQC {
+		fmt.Fprintf(&b, "- Pack: `%s`\n", r.Pack)
+	}
 	fmt.Fprintf(&b, "- State directory: `%s`\n", r.StateDir)
 	fmt.Fprintf(&b, "- Repositories: %d total (%d completed, %d resumed, %d budget-deferred, %d plateau, %d failed)\n",
 		r.Summary.TotalRepos, r.Summary.Completed, r.Summary.Resumed, r.Summary.BudgetDeferred, r.Summary.Plateau, r.Summary.Failed)

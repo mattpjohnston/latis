@@ -674,6 +674,7 @@ func (c *Checkpoint) buildReportForRepos(resumed, migrateEnabled, dryRun bool, e
 		FleetName:      c.FleetName,
 		StateDir:       c.StateDir,
 		Policy:         c.Policy,
+		Pack:           c.Pack,
 		Resumed:        resumed,
 		MigrateEnabled: migrateEnabled,
 		DryRun:         dryRun,

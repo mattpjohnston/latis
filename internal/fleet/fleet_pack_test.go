@@ -1,0 +1,783 @@
+package fleet_test
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mattpjohnston/latis/internal/fleet"
+	"github.com/mattpjohnston/latis/internal/migrate"
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/policy"
+)
+
+type sarifReportFixture struct {
+	Runs []struct {
+		Results []struct {
+			RuleID string `json:"ruleId"`
+		} `json:"results"`
+	} `json:"runs"`
+}
+
+func readSARIFRuleCounts(t *testing.T, path string) map[string]int {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read SARIF %s: %v", path, err)
+	}
+	var doc sarifReportFixture
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("parse SARIF %s: %v", path, err)
+	}
+	counts := make(map[string]int)
+	for _, run := range doc.Runs {
+		for _, res := range run.Results {
+			counts[res.RuleID]++
+		}
+	}
+	return counts
+}
+
+// startDiscoverableTLSServer starts an httptest TLS server whose host/port passes
+// probe.Discover's host normalization (which filters bare 127.0.0.1 and localhost).
+// It prefers a pure-loopback host alias resolving to 127.0.0.1 (e.g. localhost4),
+// and falls back to binding a local unicast interface IP or resolvable hostname.
+func startDiscoverableTLSServer(t *testing.T) (host, port string, cleanup func()) {
+	t.Helper()
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	// 1. Prefer pure loopback via localhost4 (present in /etc/hosts on Fedora/RHEL).
+	if ips, err := net.DefaultResolver.LookupIP(t.Context(), "ip4", "localhost4"); err == nil {
+		for _, ip := range ips {
+			if ip.Equal(net.IPv4(127, 0, 0, 1)) {
+				srv := httptest.NewTLSServer(handler)
+				_, p, splitErr := net.SplitHostPort(srv.Listener.Addr().String())
+				if splitErr == nil {
+					return "localhost4", p, srv.Close
+				}
+				srv.Close()
+			}
+		}
+	}
+
+	// 2. Fallback: bind an unstarted httptest TLS server on a non-loopback local unicast IPv4/IPv6.
+	if addrs, err := net.InterfaceAddrs(); err == nil {
+		lc := &net.ListenConfig{}
+		for _, addr := range addrs {
+			ipNet, ok := addr.(*net.IPNet)
+			if !ok || ipNet.IP == nil {
+				continue
+			}
+			ip := ipNet.IP
+			if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+				continue
+			}
+			ln, listenErr := lc.Listen(t.Context(), "tcp", net.JoinHostPort(ip.String(), "0"))
+			if listenErr != nil {
+				continue
+			}
+			srv := httptest.NewUnstartedServer(handler)
+			srv.Listener = ln
+			srv.StartTLS()
+			_, p, splitErr := net.SplitHostPort(srv.Listener.Addr().String())
+			if splitErr == nil {
+				return ip.String(), p, srv.Close
+			}
+			srv.Close()
+		}
+	}
+
+	// 3. Fallback: try os.Hostname() if it resolves to a local bindable IP.
+	if hn, err := os.Hostname(); err == nil && hn != "" && !strings.EqualFold(hn, "localhost") && !strings.HasSuffix(strings.ToLower(hn), ".localhost") {
+		if ips, lErr := net.DefaultResolver.LookupIP(t.Context(), "ip", hn); lErr == nil {
+			lc := &net.ListenConfig{}
+			for _, ip := range ips {
+				ln, listenErr := lc.Listen(t.Context(), "tcp", net.JoinHostPort(ip.String(), "0"))
+				if listenErr != nil {
+					continue
+				}
+				srv := httptest.NewUnstartedServer(handler)
+				srv.Listener = ln
+				srv.StartTLS()
+				_, p, splitErr := net.SplitHostPort(srv.Listener.Addr().String())
+				if splitErr == nil {
+					return strings.ToLower(hn), p, srv.Close
+				}
+				srv.Close()
+			}
+		}
+	}
+
+	t.Fatal("could not find a discoverable local host/IP to bind httptest TLS server")
+	return "", "", func() {}
+}
+
+func TestManifestAndCLIPackValidation(t *testing.T) {
+	root := t.TempDir()
+	repoA := initGitRepo(t, filepath.Join(root, "repos", "repo-a"), map[string]string{
+		"README.md": "a\n",
+	})
+	repoB := initGitRepo(t, filepath.Join(root, "repos", "repo-b"), map[string]string{
+		"README.md": "b\n",
+	})
+
+	t.Run("valid_manifest_pack_default_and_per_repo_override", func(t *testing.T) {
+		manifestPath := filepath.Join(root, "valid-pack-manifest.json")
+		manifestJSON := `{
+  "version": "1",
+  "name": "pack-fleet",
+  "pack": " HARDENING ",
+  "repos": [
+    {
+      "id": "repo-a",
+      "path": "./repos/repo-a"
+    },
+    {
+      "id": "repo-b",
+      "path": "./repos/repo-b",
+      "pack": " ALL "
+    }
+  ]
+}`
+		if err := os.WriteFile(manifestPath, []byte(manifestJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		m, err := fleet.LoadManifest(manifestPath)
+		if err != nil {
+			t.Fatalf("LoadManifest: %v", err)
+		}
+		if m.Pack != model.PackHardening {
+			t.Fatalf("manifest Pack = %q, want %q", m.Pack, model.PackHardening)
+		}
+		if m.Repos[0].Pack != "" {
+			t.Fatalf("repo-a raw manifest Pack = %q, want empty", m.Repos[0].Pack)
+		}
+		if m.Repos[1].Pack != model.PackAll {
+			t.Fatalf("repo-b raw manifest Pack = %q, want %q", m.Repos[1].Pack, model.PackAll)
+		}
+
+		// Without CLI Pack override: repo-a inherits manifest default (hardening); repo-b keeps per-repo override (all).
+		_, _, targets, err := fleet.ResolveTargets(fleet.Options{ManifestPath: manifestPath})
+		if err != nil {
+			t.Fatalf("ResolveTargets(manifest default): %v", err)
+		}
+		if len(targets) != 2 {
+			t.Fatalf("expected 2 targets, got %d", len(targets))
+		}
+		if targets[0].Pack != model.PackHardening {
+			t.Fatalf("repo-a resolved Pack = %q, want %q", targets[0].Pack, model.PackHardening)
+		}
+		if targets[1].Pack != model.PackAll {
+			t.Fatalf("repo-b resolved Pack = %q, want %q", targets[1].Pack, model.PackAll)
+		}
+
+		// With CLI Pack override: repo-a gets CLI default (pqc); repo-b preserves explicit per-repo manifest override (all).
+		_, _, overridden, err := fleet.ResolveTargets(fleet.Options{
+			ManifestPath: manifestPath,
+			Pack:         model.PackID(" PQC "),
+		})
+		if err != nil {
+			t.Fatalf("ResolveTargets(cli override): %v", err)
+		}
+		if overridden[0].Pack != model.PackPQC {
+			t.Fatalf("repo-a resolved Pack with CLI override = %q, want %q", overridden[0].Pack, model.PackPQC)
+		}
+		if overridden[1].Pack != model.PackAll {
+			t.Fatalf("repo-b per-repo Pack override lost: got %q, want %q", overridden[1].Pack, model.PackAll)
+		}
+	})
+
+	t.Run("default_pack_is_pqc_when_unset", func(t *testing.T) {
+		_, _, targets, err := fleet.ResolveTargets(fleet.Options{
+			RepoPaths: []string{repoA, repoB},
+		})
+		if err != nil {
+			t.Fatalf("ResolveTargets: %v", err)
+		}
+		for _, tgt := range targets {
+			if tgt.Pack != model.PackPQC {
+				t.Fatalf("target %s Pack = %q, want default %q", tgt.ID, tgt.Pack, model.PackPQC)
+			}
+		}
+	})
+
+	t.Run("invalid_manifest_level_pack_fails_closed", func(t *testing.T) {
+		p := filepath.Join(root, "bad-manifest-pack.json")
+		body := `{"version":"1","pack":"invalid-pack","repos":[{"id":"repo-a","path":"./repos/repo-a"}]}`
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fleet.LoadManifest(p); err == nil {
+			t.Fatal("expected LoadManifest to reject invalid manifest pack")
+		}
+		if _, _, _, err := fleet.ResolveTargets(fleet.Options{ManifestPath: p}); err == nil {
+			t.Fatal("expected ResolveTargets to reject invalid manifest pack")
+		}
+	})
+
+	t.Run("invalid_repo_level_pack_fails_closed", func(t *testing.T) {
+		p := filepath.Join(root, "bad-repo-pack.json")
+		body := `{"version":"1","repos":[{"id":"repo-a","path":"./repos/repo-a","pack":"bogus"}]}`
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fleet.LoadManifest(p); err == nil {
+			t.Fatal("expected LoadManifest to reject invalid repo pack")
+		}
+	})
+
+	t.Run("invalid_cli_pack_fails_closed", func(t *testing.T) {
+		if _, _, _, err := fleet.ResolveTargets(fleet.Options{
+			RepoPaths: []string{repoA},
+			Pack:      model.PackID("not-a-pack"),
+		}); err == nil {
+			t.Fatal("expected ResolveTargets to reject invalid CLI pack")
+		}
+		if _, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths: []string{repoA},
+			StateDir:  filepath.Join(root, "state-bad-pack"),
+			Pack:      model.PackID("not-a-pack"),
+		}); err == nil {
+			t.Fatal("expected fleet.Run to reject invalid CLI pack")
+		}
+	})
+}
+
+func TestFleetInventoryHardeningAndAllPacks(t *testing.T) {
+	root := t.TempDir()
+	mixedRepo := initGitRepo(t, filepath.Join(root, "edge-gw"), map[string]string{
+		"nginx/site.conf": `http {
+  server {
+    listen 443 ssl;
+    server_name api.example.com;
+    ssl_protocols TLSv1.2;
+    ssl_ecdh_curve prime256v1;
+    location / {
+      proxy_pass http://backend;
+    }
+  }
+}
+`,
+		"infra/sg.tf": `resource "aws_security_group" "db" {
+  name = "db-sg"
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+`,
+	})
+
+	// 1. Default PQC pack: only PQC rules, no `- Pack:` line in Markdown.
+	pqcState := filepath.Join(root, "state-pqc")
+	pqcRep, err := fleet.Run(t.Context(), fleet.Options{
+		RepoPaths: []string{mixedRepo},
+		FleetName: "pack-inventory",
+		StateDir:  pqcState,
+		Pack:      model.PackPQC,
+		Now:       fixedClock(5),
+	})
+	if err != nil {
+		t.Fatalf("fleet.Run(pqc): %v", err)
+	}
+	if pqcRep.Pack != model.PackPQC {
+		t.Fatalf("pqc report Pack = %q, want %q", pqcRep.Pack, model.PackPQC)
+	}
+	pqcRC := findRepoCheckpoint(t, pqcRep.Repos, "edge-gw")
+	if pqcRC.Pack != model.PackPQC {
+		t.Fatalf("pqc rc.Pack = %q, want %q", pqcRC.Pack, model.PackPQC)
+	}
+	pqcRules := readSARIFRuleCounts(t, filepath.Join(pqcState, pqcRC.Scan.SARIFPath))
+	if pqcRules[string(policy.RuleTLSVersion)] == 0 || pqcRules[string(policy.RuleTLSKEX)] == 0 {
+		t.Fatalf("expected PQC TLS rules under PackPQC, got %v", pqcRules)
+	}
+	if pqcRules[string(policy.RuleHardeningWAF)] != 0 || pqcRules[string(policy.RuleHardeningAccess)] != 0 {
+		t.Fatalf("unexpected hardening rules under PackPQC: %v", pqcRules)
+	}
+	pqcMD := fleet.RenderMarkdown(pqcRep)
+	if strings.Contains(pqcMD, "- Pack:") {
+		t.Fatalf("expected default PQC markdown to omit '- Pack:', got:\n%s", pqcMD)
+	}
+
+	// 2. Hardening pack: only LATIS-HARD-* rules, PlanSteps >= 1, Markdown includes `- Pack: \`hardening\``.
+	hardState := filepath.Join(root, "state-hardening")
+	hardRep, err := fleet.Run(t.Context(), fleet.Options{
+		RepoPaths: []string{mixedRepo},
+		FleetName: "pack-inventory",
+		StateDir:  hardState,
+		Pack:      model.PackHardening,
+		Now:       fixedClock(5),
+	})
+	if err != nil {
+		t.Fatalf("fleet.Run(hardening): %v", err)
+	}
+	if hardRep.Pack != model.PackHardening {
+		t.Fatalf("hardening report Pack = %q, want %q", hardRep.Pack, model.PackHardening)
+	}
+	hardRC := findRepoCheckpoint(t, hardRep.Repos, "edge-gw")
+	if hardRC.Pack != model.PackHardening {
+		t.Fatalf("hardening rc.Pack = %q, want %q", hardRC.Pack, model.PackHardening)
+	}
+	if hardRC.Scan == nil || hardRC.Scan.ActiveFindings < 2 {
+		t.Fatalf("expected >=2 hardening findings, got %+v", hardRC.Scan)
+	}
+	if hardRC.PlanSteps < 1 {
+		t.Fatalf("expected PlanSteps >= 1 under PackHardening, got %d", hardRC.PlanSteps)
+	}
+	hardRules := readSARIFRuleCounts(t, filepath.Join(hardState, hardRC.Scan.SARIFPath))
+	if hardRules[string(policy.RuleHardeningWAF)] == 0 || hardRules[string(policy.RuleHardeningAccess)] == 0 {
+		t.Fatalf("expected LATIS-HARD-001 and LATIS-HARD-002 in SARIF under PackHardening, got %v", hardRules)
+	}
+	if hardRules[string(policy.RuleTLSVersion)] != 0 || hardRules[string(policy.RuleTLSKEX)] != 0 {
+		t.Fatalf("unexpected PQC rules in SARIF under PackHardening: %v", hardRules)
+	}
+	hardMD := fleet.RenderMarkdown(hardRep)
+	wantHardLine := "- Policy: `" + hardRep.Policy + "`\n- Pack: `hardening`\n"
+	if !strings.Contains(hardMD, wantHardLine) {
+		t.Fatalf("expected hardening markdown to contain %q, got:\n%s", wantHardLine, hardMD)
+	}
+
+	// 3. All pack: exact union of PQC + hardening findings, PlanSteps >= 1, Markdown includes `- Pack: \`all\``.
+	allState := filepath.Join(root, "state-all")
+	allRep, err := fleet.Run(t.Context(), fleet.Options{
+		RepoPaths: []string{mixedRepo},
+		FleetName: "pack-inventory",
+		StateDir:  allState,
+		Pack:      model.PackAll,
+		Now:       fixedClock(5),
+	})
+	if err != nil {
+		t.Fatalf("fleet.Run(all): %v", err)
+	}
+	if allRep.Pack != model.PackAll {
+		t.Fatalf("all report Pack = %q, want %q", allRep.Pack, model.PackAll)
+	}
+	allRC := findRepoCheckpoint(t, allRep.Repos, "edge-gw")
+	if allRC.Pack != model.PackAll {
+		t.Fatalf("all rc.Pack = %q, want %q", allRC.Pack, model.PackAll)
+	}
+	if allRC.PlanSteps < 1 {
+		t.Fatalf("expected PlanSteps >= 1 under PackAll, got %d", allRC.PlanSteps)
+	}
+	if allRC.Scan.ActiveFindings != pqcRC.Scan.ActiveFindings+hardRC.Scan.ActiveFindings {
+		t.Fatalf("PackAll active findings (%d) != PackPQC (%d) + PackHardening (%d)",
+			allRC.Scan.ActiveFindings, pqcRC.Scan.ActiveFindings, hardRC.Scan.ActiveFindings)
+	}
+	allRules := readSARIFRuleCounts(t, filepath.Join(allState, allRC.Scan.SARIFPath))
+	if allRules[string(policy.RuleTLSVersion)] == 0 || allRules[string(policy.RuleHardeningWAF)] == 0 || allRules[string(policy.RuleHardeningAccess)] == 0 {
+		t.Fatalf("expected both PQC and hardening rules in SARIF under PackAll, got %v", allRules)
+	}
+	allMD := fleet.RenderMarkdown(allRep)
+	wantAllLine := "- Policy: `" + allRep.Policy + "`\n- Pack: `all`\n"
+	if !strings.Contains(allMD, wantAllLine) {
+		t.Fatalf("expected all markdown to contain %q, got:\n%s", wantAllLine, allMD)
+	}
+}
+
+func TestResumeCacheInvalidationOnPackSwitch(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	repo := initGitRepo(t, filepath.Join(root, "svc-edge"), map[string]string{
+		"nginx/site.conf": `http {
+  server {
+    listen 443 ssl;
+    server_name api.example.com;
+    ssl_protocols TLSv1.2;
+    ssl_ecdh_curve prime256v1;
+    location / {
+      proxy_pass http://backend;
+    }
+  }
+}
+`,
+		"infra/sg.tf": `resource "aws_security_group" "admin" {
+  name = "admin-sg"
+  ingress {
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+`,
+	})
+	clk := fixedClock(10)
+
+	// Pass 1: Initial run under PackPQC.
+	rep1, err := fleet.Run(t.Context(), fleet.Options{
+		RepoPaths: []string{repo},
+		StateDir:  stateDir,
+		Pack:      model.PackPQC,
+		Now:       clk,
+	})
+	if err != nil {
+		t.Fatalf("Pass 1 (pqc): %v", err)
+	}
+	rc1 := findRepoCheckpoint(t, rep1.Repos, "svc-edge")
+	if rc1.ResumedFromCache || rc1.Pack != model.PackPQC || rep1.Pack != model.PackPQC {
+		t.Fatalf("Pass 1 unexpected state: rep.Pack=%q rc=%+v", rep1.Pack, rc1)
+	}
+
+	// Pass 2: Resume under same PackPQC -> MUST reuse checkpoint cache.
+	rep2, err := fleet.Run(t.Context(), fleet.Options{
+		RepoPaths: []string{repo},
+		StateDir:  stateDir,
+		Resume:    true,
+		Pack:      model.PackPQC,
+		Now:       clk,
+	})
+	if err != nil {
+		t.Fatalf("Pass 2 (resume pqc): %v", err)
+	}
+	rc2 := findRepoCheckpoint(t, rep2.Repos, "svc-edge")
+	if !rc2.ResumedFromCache || rep2.Summary.Resumed != 1 {
+		t.Fatalf("Pass 2 expected cache hit on same pack: summary=%+v rc=%+v", rep2.Summary, rc2)
+	}
+
+	// Pass 3: Resume under PackHardening -> MUST invalidate cache and rescan.
+	rep3, err := fleet.Run(t.Context(), fleet.Options{
+		RepoPaths: []string{repo},
+		StateDir:  stateDir,
+		Resume:    true,
+		Pack:      model.PackHardening,
+		Now:       clk,
+	})
+	if err != nil {
+		t.Fatalf("Pass 3 (resume hardening): %v", err)
+	}
+	rc3 := findRepoCheckpoint(t, rep3.Repos, "svc-edge")
+	if rc3.ResumedFromCache || rep3.Summary.Resumed != 0 {
+		t.Fatalf("Pass 3 must NOT skip repo when switching pack from pqc to hardening: summary=%+v rc=%+v", rep3.Summary, rc3)
+	}
+	if rep3.Pack != model.PackHardening || rc3.Pack != model.PackHardening {
+		t.Fatalf("Pass 3 expected PackHardening on report and repo checkpoint, got rep=%q rc=%q", rep3.Pack, rc3.Pack)
+	}
+	hardRules := readSARIFRuleCounts(t, filepath.Join(stateDir, rc3.Scan.SARIFPath))
+	if hardRules[string(policy.RuleHardeningWAF)] == 0 || hardRules[string(policy.RuleHardeningAccess)] == 0 {
+		t.Fatalf("Pass 3 SARIF not updated to hardening findings: %v", hardRules)
+	}
+	if hardRules[string(policy.RuleTLSVersion)] != 0 {
+		t.Fatalf("Pass 3 SARIF retained stale PQC findings: %v", hardRules)
+	}
+
+	// Pass 4: Resume again under PackHardening -> now cached again.
+	rep4, err := fleet.Run(t.Context(), fleet.Options{
+		RepoPaths: []string{repo},
+		StateDir:  stateDir,
+		Resume:    true,
+		Pack:      model.PackHardening,
+		Now:       clk,
+	})
+	if err != nil {
+		t.Fatalf("Pass 4 (resume hardening cached): %v", err)
+	}
+	rc4 := findRepoCheckpoint(t, rep4.Repos, "svc-edge")
+	if !rc4.ResumedFromCache || rep4.Summary.Resumed != 1 {
+		t.Fatalf("Pass 4 expected cache hit under unchanged PackHardening: summary=%+v rc=%+v", rep4.Summary, rc4)
+	}
+
+	// Pass 5: Resume under PackAll -> MUST invalidate cache again and emit union.
+	rep5, err := fleet.Run(t.Context(), fleet.Options{
+		RepoPaths: []string{repo},
+		StateDir:  stateDir,
+		Resume:    true,
+		Pack:      model.PackAll,
+		Now:       clk,
+	})
+	if err != nil {
+		t.Fatalf("Pass 5 (resume all): %v", err)
+	}
+	rc5 := findRepoCheckpoint(t, rep5.Repos, "svc-edge")
+	if rc5.ResumedFromCache || rep5.Summary.Resumed != 0 {
+		t.Fatalf("Pass 5 must NOT skip repo when switching pack from hardening to all: summary=%+v rc=%+v", rep5.Summary, rc5)
+	}
+	if rep5.Pack != model.PackAll || rc5.Pack != model.PackAll {
+		t.Fatalf("Pass 5 expected PackAll on report and repo checkpoint, got rep=%q rc=%q", rep5.Pack, rc5.Pack)
+	}
+	allRules := readSARIFRuleCounts(t, filepath.Join(stateDir, rc5.Scan.SARIFPath))
+	if allRules[string(policy.RuleTLSVersion)] == 0 || allRules[string(policy.RuleHardeningWAF)] == 0 {
+		t.Fatalf("Pass 5 SARIF missing combined PQC+hardening findings: %v", allRules)
+	}
+
+	// Persisted checkpoint reloaded via Status preserves PackAll.
+	statusRep, err := fleet.Status(stateDir)
+	if err != nil {
+		t.Fatalf("fleet.Status: %v", err)
+	}
+	if statusRep.Pack != model.PackAll {
+		t.Fatalf("Status report Pack = %q, want %q", statusRep.Pack, model.PackAll)
+	}
+}
+
+func TestResumeMigratePackSwitchDoesNotTrustPriorPackPRs(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	repo := initGitRepo(t, filepath.Join(root, "svc-migrate"), map[string]string{
+		"nginx/site.conf": `http {
+  server {
+    listen 443 ssl;
+    server_name api.example.com;
+    ssl_protocols TLSv1.2;
+    ssl_ecdh_curve prime256v1;
+    location / {
+      proxy_pass http://backend;
+    }
+  }
+}
+`,
+	})
+	clk := fixedClock(10)
+
+	// Pass 1: Run inventory under PackPQC, then seed a tracked PR for the same step ID
+	// under PackPQC to verify switching to PackHardening does not skip it as already verified.
+	rep1, err := fleet.Run(t.Context(), fleet.Options{
+		RepoPaths: []string{repo},
+		StateDir:  stateDir,
+		Pack:      model.PackPQC,
+		Now:       clk,
+	})
+	if err != nil {
+		t.Fatalf("Pass 1 (pqc): %v", err)
+	}
+	if rep1.Pack != model.PackPQC {
+		t.Fatalf("Pass 1 Pack = %q, want %q", rep1.Pack, model.PackPQC)
+	}
+
+	// Run Pass 2 with --resume --migrate --dry-run under PackHardening and verify
+	// dry-run executes hardening steps instead of skipping from PackPQC cache.
+	runnerCalls := 0
+	rep2, err := fleet.Run(t.Context(), fleet.Options{
+		RepoPaths: []string{repo},
+		StateDir:  stateDir,
+		Resume:    true,
+		Migrate:   true,
+		DryRun:    true,
+		Pack:      model.PackHardening,
+		Now:       clk,
+		Runner: funcRunner{
+			name: "noop-runner",
+			fn: func(_ context.Context, _ migrate.AgentRequest) (migrate.AgentResponse, error) {
+				runnerCalls++
+				return migrate.AgentResponse{}, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Pass 2 (resume migrate dry-run hardening): %v", err)
+	}
+	rc2 := findRepoCheckpoint(t, rep2.Repos, "svc-migrate")
+	if rc2.ResumedFromCache {
+		t.Fatalf("Pass 2 must not resume from PQC cache when switching to PackHardening: %+v", rc2)
+	}
+	if rc2.Pack != model.PackHardening {
+		t.Fatalf("Pass 2 rc.Pack = %q, want %q", rc2.Pack, model.PackHardening)
+	}
+	if rc2.Migrate == nil || rc2.Migrate.StepsDryRun < 1 {
+		t.Fatalf("Pass 2 expected >=1 hardening dry-run step, got %+v", rc2.Migrate)
+	}
+	if runnerCalls != 0 {
+		t.Fatalf("dry-run should not invoke agent runner, got %d calls", runnerCalls)
+	}
+}
+
+func TestFleetLiveLoopbackExposureDrift(t *testing.T) {
+	host, port, cleanup := startDiscoverableTLSServer(t)
+	defer cleanup()
+
+	root := t.TempDir()
+	// Declare listen on 127.0.0.1 (private exposure) while serving live TLS on host:port.
+	repo := initGitRepo(t, filepath.Join(root, "priv-edge"), map[string]string{
+		"nginx/private.conf": "http {\n  server {\n    listen 127.0.0.1:" + port + " ssl;\n    server_name " + host + ";\n    location / {\n      return 200 \"ok\";\n    }\n  }\n}\n",
+	})
+
+	t.Run("pack_hardening_detects_live_exposure_drift", func(t *testing.T) {
+		stateDir := filepath.Join(root, "state-hardening-drift")
+		rep, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:         []string{repo},
+			StateDir:          stateDir,
+			Pack:              model.PackHardening,
+			DiscoverEndpoints: true,
+			ProbeLive:         true,
+			ProbeInsecure:     true,
+			ProbeTimeout:      3 * time.Second,
+			ProbeConcurrency:  1,
+			Now:               fixedClock(5),
+		})
+		if err != nil {
+			t.Fatalf("fleet.Run(hardening live drift): %v", err)
+		}
+		if rep.Pack != model.PackHardening {
+			t.Fatalf("report Pack = %q, want %q", rep.Pack, model.PackHardening)
+		}
+		rc := findRepoCheckpoint(t, rep.Repos, "priv-edge")
+		if rc.Probe == nil {
+			t.Fatalf("expected non-nil Probe summary on %+v", rc)
+		}
+		if rc.Probe.EndpointsDiscovered < 1 || rc.Probe.TargetsProbed < 1 || rc.Probe.Reachable < 1 {
+			t.Fatalf("expected >=1 discovered/probed/reachable target, got %+v", rc.Probe)
+		}
+		if rc.Probe.DriftFindings < 1 {
+			t.Fatalf("expected rc.Probe.DriftFindings >= 1 for live private exposure drift, got %+v", rc.Probe)
+		}
+		if rc.Probe.SARIFPath == "" {
+			t.Fatalf("expected non-empty rc.Probe.SARIFPath for live probe output, got %+v", rc.Probe)
+		}
+		liveRules := readSARIFRuleCounts(t, filepath.Join(stateDir, rc.Probe.SARIFPath))
+		if liveRules[string(policy.RuleHardeningExposureDrift)] < 1 {
+			t.Fatalf("expected %s in live probe SARIF output, got %v", policy.RuleHardeningExposureDrift, liveRules)
+		}
+		if liveRules[string(policy.RuleTLSVersion)] != 0 || liveRules[string(policy.RuleTLSKEX)] != 0 || liveRules[string(policy.RuleCertWeak)] != 0 {
+			t.Fatalf("unexpected PQC rules in live probe SARIF under PackHardening: %v", liveRules)
+		}
+
+		// Reload persisted checkpoint to confirm DriftFindings and SARIFPath survive round-trip and invariant validation.
+		ckpt, loadErr := fleet.LoadCheckpoint(stateDir)
+		if loadErr != nil {
+			t.Fatalf("LoadCheckpoint: %v", loadErr)
+		}
+		if ckpt.Repos["priv-edge"].Probe.DriftFindings != rc.Probe.DriftFindings {
+			t.Fatalf("persisted DriftFindings = %d, want %d", ckpt.Repos["priv-edge"].Probe.DriftFindings, rc.Probe.DriftFindings)
+		}
+	})
+
+	t.Run("pack_pqc_suppresses_hardening_exposure_drift", func(t *testing.T) {
+		stateDir := filepath.Join(root, "state-pqc-no-drift")
+		rep, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:         []string{repo},
+			StateDir:          stateDir,
+			Pack:              model.PackPQC,
+			DiscoverEndpoints: true,
+			ProbeLive:         true,
+			ProbeInsecure:     true,
+			ProbeTimeout:      3 * time.Second,
+			ProbeConcurrency:  1,
+			Now:               fixedClock(5),
+		})
+		if err != nil {
+			t.Fatalf("fleet.Run(pqc live probe): %v", err)
+		}
+		rc := findRepoCheckpoint(t, rep.Repos, "priv-edge")
+		if rc.Probe == nil || rc.Probe.Reachable < 1 {
+			t.Fatalf("expected reachable probe summary under PackPQC, got %+v", rc.Probe)
+		}
+		if rc.Probe.DriftFindings != 0 {
+			t.Fatalf("expected 0 DriftFindings under PackPQC, got %+v", rc.Probe)
+		}
+		if rc.Probe.SARIFPath != "" {
+			liveRules := readSARIFRuleCounts(t, filepath.Join(stateDir, rc.Probe.SARIFPath))
+			if liveRules[string(policy.RuleHardeningExposureDrift)] != 0 {
+				t.Fatalf("unexpected %s in live probe SARIF under PackPQC: %v", policy.RuleHardeningExposureDrift, liveRules)
+			}
+		}
+	})
+}
+
+func TestCheckpointValidateInvariantsPackAndProbeDrift(t *testing.T) {
+	validBase := func() *fleet.Checkpoint {
+		ckpt := fleet.NewCheckpoint("inv-fleet", string(policy.ProfileNSAHybrid2026), "/tmp/state", fleet.Budget{}, time.Unix(0, 0).UTC())
+		ckpt.Pack = model.PackHardening
+		ckpt.Repos["svc-a"] = fleet.RepoCheckpoint{
+			RepoID:     "svc-a",
+			RepoPath:   "/tmp/svc-a",
+			BaseBranch: "main",
+			Policy:     string(policy.ProfileNSAHybrid2026),
+			Pack:       model.PackHardening,
+			Status:     fleet.RepoCompleted,
+			Probe: &fleet.ProbeSummary{
+				EndpointsDiscovered: 1,
+				TargetsProbed:       1,
+				Reachable:           1,
+				DriftFindings:       1,
+				CBOMPath:            "cboms/live/svc-a.cbom.json",
+				SARIFPath:           "sarif/live/svc-a.sarif",
+			},
+			UpdatedAt: "2026-12-14T00:00:00Z",
+		}
+		return ckpt
+	}
+
+	if err := validBase().ValidateInvariants(); err != nil {
+		t.Fatalf("expected valid checkpoint to pass ValidateInvariants: %v", err)
+	}
+
+	// Empty Pack values remain valid for backward compatibility with legacy v1 checkpoints.
+	legacy := validBase()
+	legacy.Pack = ""
+	rcLegacy := legacy.Repos["svc-a"]
+	rcLegacy.Pack = ""
+	legacy.Repos["svc-a"] = rcLegacy
+	if err := legacy.ValidateInvariants(); err != nil {
+		t.Fatalf("expected empty pack (legacy v1) to pass ValidateInvariants: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(c *fleet.Checkpoint)
+	}{
+		{
+			name: "invalid_checkpoint_pack",
+			mutate: func(c *fleet.Checkpoint) {
+				c.Pack = model.PackID("tampered-pack")
+			},
+		},
+		{
+			name: "invalid_repo_pack",
+			mutate: func(c *fleet.Checkpoint) {
+				rc := c.Repos["svc-a"]
+				rc.Pack = model.PackID("bogus")
+				c.Repos["svc-a"] = rc
+			},
+		},
+		{
+			name: "negative_probe_drift_findings",
+			mutate: func(c *fleet.Checkpoint) {
+				rc := c.Repos["svc-a"]
+				rc.Probe.DriftFindings = -1
+				c.Repos["svc-a"] = rc
+			},
+		},
+		{
+			name: "traversal_probe_sarif_path",
+			mutate: func(c *fleet.Checkpoint) {
+				rc := c.Repos["svc-a"]
+				rc.Probe.SARIFPath = "../escape.sarif"
+				c.Repos["svc-a"] = rc
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := validBase()
+			tc.mutate(c)
+			if err := c.ValidateInvariants(); err == nil {
+				t.Fatalf("expected ValidateInvariants to reject %s", tc.name)
+			}
+
+			// Also verify LoadCheckpoint fails closed on the tampered persisted JSON.
+			stateDir := t.TempDir()
+			raw, err := json.Marshal(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(stateDir, "checkpoint.json"), raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fleet.LoadCheckpoint(stateDir); err == nil {
+				t.Fatalf("expected LoadCheckpoint to reject tampered JSON for %s", tc.name)
+			}
+		})
+	}
+}

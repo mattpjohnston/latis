@@ -68,8 +68,13 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	if strings.TrimSpace(opts.ChallengerModel) != "" && strings.TrimSpace(opts.Challenger) == "" && strings.TrimSpace(opts.ChallengerCmd) == "" {
 		return nil, errors.New("--challenger-model requires --challenger or --challenger-cmd")
 	}
+	if opts.Pack != "" {
+		if _, packErr := policy.ParsePack(string(opts.Pack)); packErr != nil {
+			return nil, packErr
+		}
+	}
 
-	fleetName, defaultPolicyName, targets, err := ResolveTargets(opts)
+	fleetName, defaultPolicyName, defaultPack, targets, err := resolveTargetsWithPack(opts)
 	if err != nil {
 		return nil, err
 	}
@@ -114,6 +119,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	if ckpt == nil {
 		ckpt = NewCheckpoint(fleetName, defaultPolicyName, absStateDir, opts.Budget, nowFn())
 	}
+	ckpt.Pack = effectivePack(defaultPack)
 	ckpt.MigrateEnabled = opts.Migrate
 	ckpt.DryRun = opts.DryRun
 
@@ -181,12 +187,14 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		if polErr != nil {
 			return nil, fmt.Errorf("repo %s policy: %w", tgt.ID, polErr)
 		}
+		pol.Pack = effectivePack(tgt.Pack)
 		pol.FlagTestFiles = opts.IncludeTests
 		headSHA := gitHeadSHA(ctx, tgt.Path)
 
 		if resumed && canSkipRepoForRun(ctx, ckpt, tgt, headSHA, absStateDir, opts) {
 			prev := ckpt.Repos[tgt.ID]
 			prev.ResumedFromCache = true
+			prev.Pack = pol.Pack
 			prev.Priority = tgt.Priority
 			prev.Tags = tgt.Tags
 			ckpt.Repos[tgt.ID] = prev
@@ -202,16 +210,18 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 
 		priorRC, hadPrior := priorRepos[tgt.ID]
 		priorSameHead := resumed && hadPrior && headSHA != "" && priorRC.HeadSHA == headSHA
-		priorMatchedContext := priorSameHead && priorRC.Policy == tgt.Policy && priorRC.BaseBranch == tgt.BaseBranch
-		priorStalled := priorSameHead &&
+		priorSamePack := effectivePack(priorRC.Pack) == effectivePack(tgt.Pack)
+		priorMatchedContext := priorSameHead && priorRC.Policy == tgt.Policy && priorRC.BaseBranch == tgt.BaseBranch && priorSamePack
+		priorStalled := priorSameHead && priorSamePack &&
 			(priorRC.StalledHeadSHA == headSHA || priorRC.Status == RepoPlateau || priorRC.Status == RepoFailed)
 
-		logFleetProgress(opts.Progress, "latis fleet: [%s] scanning %s (policy=%s)", tgt.ID, tgt.Path, tgt.Policy)
+		logFleetProgress(opts.Progress, "latis fleet: [%s] scanning %s (policy=%s pack=%s)", tgt.ID, tgt.Path, tgt.Policy, pol.Pack)
 		rc := RepoCheckpoint{
 			RepoID:     tgt.ID,
 			RepoPath:   tgt.Path,
 			BaseBranch: tgt.BaseBranch,
 			Policy:     tgt.Policy,
+			Pack:       pol.Pack,
 			Priority:   tgt.Priority,
 			Tags:       tgt.Tags,
 			HeadSHA:    headSHA,
@@ -321,6 +331,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 					InsecureSkipVerify: opts.ProbeInsecure,
 					Timeout:            opts.ProbeTimeout,
 					Concurrency:        opts.ProbeConcurrency,
+					Discovered:         discovered,
 				}, pol)
 				if pErr != nil {
 					rc.Status = RepoFailed
@@ -343,6 +354,11 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 				ps.Reachable = pRep.Reachable
 				ps.Unreachable = pRep.Unreachable
 				if pRep.Scan != nil {
+					for _, f := range pRep.Scan.ActiveFindings {
+						if f.RuleID == policy.RuleHardeningExposureDrift {
+							ps.DriftFindings++
+						}
+					}
 					liveCBOMRel := path.Join("cboms", "live", tgt.ID+".cbom.json")
 					liveBytes, lErr := output.RenderCBOM(pRep.Scan, version)
 					if lErr != nil {
@@ -352,6 +368,16 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 						return nil, fmt.Errorf("write repo %s live CBOM: %w", tgt.ID, err)
 					}
 					ps.CBOMPath = liveCBOMRel
+
+					liveSARIFRel := path.Join("sarif", "live", tgt.ID+".sarif")
+					liveSARIFBytes, sErr := output.RenderSARIF(pRep.Scan.ActiveFindings, version)
+					if sErr != nil {
+						return nil, fmt.Errorf("render repo %s live SARIF: %w", tgt.ID, sErr)
+					}
+					if err := writeConfinedArtifact(absStateDir, liveSARIFRel, liveSARIFBytes); err != nil {
+						return nil, fmt.Errorf("write repo %s live SARIF: %w", tgt.ID, err)
+					}
+					ps.SARIFPath = liveSARIFRel
 				}
 			}
 			rc.Probe = ps
@@ -594,7 +620,14 @@ func compareRepoPriority(a, b RepoCheckpoint) bool {
 	return a.RepoID < b.RepoID
 }
 
-// canSkipRepoForRun layers run-mode checks (base branch, --open-prs upgrade, and --install-gate)
+func effectivePack(p model.PackID) model.PackID {
+	if p == "" {
+		return model.PackPQC
+	}
+	return p
+}
+
+// canSkipRepoForRun layers run-mode checks (base branch, pack, --open-prs upgrade, and --install-gate)
 // over Checkpoint.CanSkipRepo without altering CanSkipRepo's exported contract.
 func canSkipRepoForRun(ctx context.Context, ckpt *Checkpoint, tgt RepoTarget, headSHA, absStateDir string, opts Options) bool {
 	if !ckpt.CanSkipRepo(tgt.ID, headSHA, tgt.Policy, absStateDir, opts.Migrate) {
@@ -602,6 +635,9 @@ func canSkipRepoForRun(ctx context.Context, ckpt *Checkpoint, tgt RepoTarget, he
 	}
 	prev := ckpt.Repos[tgt.ID]
 	if prev.BaseBranch != tgt.BaseBranch {
+		return false
+	}
+	if effectivePack(prev.Pack) != effectivePack(tgt.Pack) {
 		return false
 	}
 	if opts.Migrate && !opts.DryRun && prev.PlanSteps > 0 {
