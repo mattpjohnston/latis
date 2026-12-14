@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -44,6 +45,7 @@ type Options struct {
 	InsecureSkipVerify bool
 	Timeout            time.Duration
 	Concurrency        int
+	Discovered         []DiscoveredTarget
 }
 
 // Report bundles raw TLS/SSH/JWKS wire probes with a canonical ScanResult for CBOM, SARIF, and rollup.
@@ -200,9 +202,14 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 	}
 	wg.Wait()
 
+	pack := pol.EffectivePack()
+	runPQC := pack.Includes(model.PackPQC)
+	runHardening := pack.Includes(model.PackHardening)
+
 	scan := &model.ScanResult{
 		Repo:           opts.Name,
 		Policy:         string(pol.Profile),
+		Pack:           pack,
 		FilesScanned:   len(targets),
 		ActiveFindings: []model.Finding{},
 		Assets:         []model.Asset{},
@@ -214,43 +221,112 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 		JWKSProbes:    []JWKSProbeResult{},
 		TargetsProbed: len(targets),
 	}
+	if len(opts.Discovered) > 0 {
+		rep.Discovered = append([]DiscoveredTarget(nil), opts.Discovered...)
+	}
 
+	results := make([]Result, 0, len(outcomes))
 	for _, o := range outcomes {
 		if o.tlsRes != nil {
 			rep.TLSProbes = append(rep.TLSProbes, *o.tlsRes)
-			if o.tlsRes.Error != "" {
-				rep.Unreachable++
-			} else {
+			reachable := o.tlsRes.Error == ""
+			if reachable {
 				rep.Reachable++
+			} else {
+				rep.Unreachable++
 			}
-			evaluateTLSProbe(*o.tlsRes, pol, scan)
+			results = append(results, Result{
+				Target:    o.target,
+				Reachable: reachable,
+				TLS:       o.tlsRes,
+			})
+			if runPQC {
+				evaluateTLSProbe(*o.tlsRes, pol, scan)
+			}
 		}
 		if o.sshRes != nil {
 			rep.SSHProbes = append(rep.SSHProbes, *o.sshRes)
-			if o.sshRes.Error != "" {
-				rep.Unreachable++
-			} else {
+			reachable := o.sshRes.Error == ""
+			if reachable {
 				rep.Reachable++
+			} else {
+				rep.Unreachable++
 			}
-			evaluateSSHProbe(*o.sshRes, pol, scan)
+			results = append(results, Result{
+				Target:    o.target,
+				Reachable: reachable,
+				SSH:       o.sshRes,
+			})
+			if runPQC {
+				evaluateSSHProbe(*o.sshRes, pol, scan)
+			}
 		}
 		if o.jwksRes != nil {
 			rep.JWKSProbes = append(rep.JWKSProbes, *o.jwksRes)
-			if o.jwksRes.Error != "" {
-				rep.Unreachable++
-			} else {
+			reachable := o.jwksRes.Error == ""
+			if reachable {
 				rep.Reachable++
+			} else {
+				rep.Unreachable++
 			}
-			evaluateJWKSProbe(*o.jwksRes, pol, scan)
+			results = append(results, Result{
+				Target:    o.target,
+				Reachable: reachable,
+				JWKS:      o.jwksRes,
+			})
+			if runPQC {
+				evaluateJWKSProbe(*o.jwksRes, pol, scan)
+			}
 		}
+	}
+
+	if runHardening {
+		drift := DiffExposure(opts.Discovered, results, pol)
+		scan.ActiveFindings = append(scan.ActiveFindings, drift...)
 	}
 
 	for i := range scan.ActiveFindings {
 		(*policy.AuditStateLedger)(nil).ApplyFindingState(&scan.ActiveFindings[i])
 	}
+	scan.ActiveFindings = deduplicateAndSortProbeFindings(scan.ActiveFindings)
 
 	scan.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 	return rep, nil
+}
+
+func deduplicateAndSortProbeFindings(in []model.Finding) []model.Finding {
+	if len(in) == 0 {
+		return []model.Finding{}
+	}
+	type findingKey struct {
+		rule model.RuleID
+		file string
+		line int
+		fp   model.Fingerprint
+	}
+	seen := make(map[findingKey]bool, len(in))
+	out := make([]model.Finding, 0, len(in))
+	for _, f := range in {
+		fk := findingKey{rule: f.RuleID, file: f.File, line: f.Line, fp: f.Fingerprint}
+		if seen[fk] {
+			continue
+		}
+		seen[fk] = true
+		out = append(out, f)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].File != out[j].File {
+			return out[i].File < out[j].File
+		}
+		if out[i].Line != out[j].Line {
+			return out[i].Line < out[j].Line
+		}
+		if out[i].Fingerprint != out[j].Fingerprint {
+			return out[i].Fingerprint < out[j].Fingerprint
+		}
+		return out[i].RuleID < out[j].RuleID
+	})
+	return out
 }
 
 func evaluateTLSProbe(r verify.TLSProbeResult, pol policy.Policy, scan *model.ScanResult) {

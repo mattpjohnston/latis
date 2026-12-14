@@ -17,6 +17,8 @@ import (
 	"github.com/odvcencio/gotreesitter"
 	tshcl "github.com/odvcencio/gotreesitter/grammars/hcl"
 	"go.yaml.in/yaml/v3"
+
+	"github.com/mattpjohnston/latis/internal/model"
 )
 
 const (
@@ -56,10 +58,11 @@ var (
 
 // DiscoveredTarget records a live network endpoint discovered from repository configuration or IaC.
 type DiscoveredTarget struct {
-	Target     Target `json:"target"`
-	SourceFile string `json:"source_file"`
-	SourceKind string `json:"source_kind"` // nginx | haproxy | envoy | traefik | k8s-ingress | terraform | cloudformation | ssh
-	Line       int    `json:"line,omitempty"`
+	Target           Target              `json:"target"`
+	SourceFile       string              `json:"source_file"`
+	SourceKind       string              `json:"source_kind"` // nginx | haproxy | envoy | traefik | k8s-ingress | terraform | cloudformation | ssh | jwks
+	Line             int                 `json:"line,omitempty"`
+	DeclaredExposure model.ExposureClass `json:"declared_exposure,omitempty"`
 }
 
 type discoverExtractorFunc func(relPath string, data []byte) []DiscoveredTarget
@@ -98,6 +101,7 @@ func Discover(rootDir string) ([]DiscoveredTarget, error) {
 	defer func() { _ = root.Close() }()
 
 	var raw []DiscoveredTarget
+	tfFilesByDir := make(map[string][]tfDiscoverFile)
 	walkErr := filepath.WalkDir(absRoot, func(p string, d fs.DirEntry, inErr error) error {
 		if inErr != nil {
 			return inErr
@@ -140,12 +144,41 @@ func Discover(rootDir string) ([]DiscoveredTarget, error) {
 		}
 		stripped := bytes.TrimPrefix(data, utf8BOMBytes)
 		for _, ext := range matched {
-			raw = append(raw, ext.extract(relSlash, stripped)...)
+			if ext.kind == "terraform" {
+				dir := path.Dir(relSlash)
+				tfFilesByDir[dir] = append(tfFilesByDir[dir], tfDiscoverFile{
+					relPath: relSlash,
+					data:    stripped,
+				})
+				continue
+			}
+			extracted := ext.extract(relSlash, stripped)
+			for i := range extracted {
+				if !extracted[i].DeclaredExposure.IsValid() {
+					extracted[i].DeclaredExposure = classifyTargetHostExposure(extracted[i].Target)
+				}
+			}
+			raw = append(raw, extracted...)
 		}
 		return nil
 	})
 	if walkErr != nil {
 		return nil, walkErr
+	}
+
+	if len(tfFilesByDir) > 0 {
+		dirs := make([]string, 0, len(tfFilesByDir))
+		for dir := range tfFilesByDir {
+			dirs = append(dirs, dir)
+		}
+		sort.Strings(dirs)
+		for _, dir := range dirs {
+			files := tfFilesByDir[dir]
+			sort.Slice(files, func(i, j int) bool {
+				return files[i].relPath < files[j].relPath
+			})
+			raw = append(raw, extractTerraformModuleTargets(files)...)
+		}
 	}
 
 	return deduplicateDiscoveredTargets(raw), nil
@@ -155,6 +188,9 @@ func deduplicateDiscoveredTargets(in []DiscoveredTarget) []DiscoveredTarget {
 	if len(in) == 0 {
 		return []DiscoveredTarget{}
 	}
+	for i := range in {
+		in[i].DeclaredExposure = normalizeExposureClass(in[i].DeclaredExposure)
+	}
 	sort.Slice(in, func(i, j int) bool {
 		if in[i].Target.Kind != in[j].Target.Kind {
 			return in[i].Target.Kind < in[j].Target.Kind
@@ -162,13 +198,7 @@ func deduplicateDiscoveredTargets(in []DiscoveredTarget) []DiscoveredTarget {
 		if in[i].Target.Addr != in[j].Target.Addr {
 			return in[i].Target.Addr < in[j].Target.Addr
 		}
-		if in[i].SourceFile != in[j].SourceFile {
-			return in[i].SourceFile < in[j].SourceFile
-		}
-		if in[i].Line != in[j].Line {
-			return in[i].Line < in[j].Line
-		}
-		return in[i].SourceKind < in[j].SourceKind
+		return shouldPreferDiscovered(in[i], in[j])
 	})
 
 	out := make([]DiscoveredTarget, 0, len(in))
@@ -426,12 +456,14 @@ func extractNginxServerBlock(block crossplane.Directives, relPath string, out *[
 		line int
 	}
 	var (
-		serverNames  []namedHost
-		sslPorts     []string
-		nonHTTPPorts []string
-		seenSSLPort  = map[string]bool{}
-		seenPort     = map[string]bool{}
-		hasSSLConfig bool
+		serverNames          []namedHost
+		sslPorts             []string
+		nonHTTPPorts         []string
+		seenSSLPort          = map[string]bool{}
+		seenPort             = map[string]bool{}
+		portHasPublicListen  = map[string]bool{}
+		portHasPrivateListen = map[string]bool{}
+		hasSSLConfig         bool
 	)
 
 	for _, d := range block {
@@ -443,7 +475,7 @@ func extractNginxServerBlock(block crossplane.Directives, relPath string, out *[
 			if len(d.Args) == 0 {
 				continue
 			}
-			port := extractNginxListenPort(d.Args[0])
+			listenHost, port := extractNginxListenHostPort(d.Args[0])
 			isSSL := port == "443"
 			for _, arg := range d.Args[1:] {
 				if strings.EqualFold(arg, "ssl") || strings.EqualFold(arg, "quic") {
@@ -451,6 +483,11 @@ func extractNginxServerBlock(block crossplane.Directives, relPath string, out *[
 				}
 			}
 			if port != "" {
+				if classifyBindAddressExposure(listenHost) == model.ExposurePrivate {
+					portHasPrivateListen[port] = true
+				} else {
+					portHasPublicListen[port] = true
+				}
 				if isSSL && !seenSSLPort[port] {
 					seenSSLPort[port] = true
 					sslPorts = append(sslPorts, port)
@@ -485,33 +522,87 @@ func extractNginxServerBlock(block crossplane.Directives, relPath string, out *[
 		return
 	}
 
+	serverACLPrivate := nginxBlockRestrictsToPrivate(block) || nginxAllLocationsRestrictToPrivate(block)
+
 	for _, sn := range serverNames {
 		for _, port := range tlsPorts {
 			if dt, ok := buildDiscoveredTarget(TargetTLS, sn.host, port, relPath, "nginx", sn.line); ok {
+				switch {
+				case serverACLPrivate:
+					dt.DeclaredExposure = model.ExposurePrivate
+				case portHasPrivateListen[port] && !portHasPublicListen[port]:
+					dt.DeclaredExposure = model.ExposurePrivate
+				case portHasPublicListen[port]:
+					dt.DeclaredExposure = model.ExposurePublic
+				default:
+					dt.DeclaredExposure = classifyHostExposure(sn.host)
+				}
 				*out = append(*out, dt)
 			}
 		}
 	}
 }
 
-func extractNginxListenPort(raw string) string {
+func nginxBlockRestrictsToPrivate(block crossplane.Directives) bool {
+	hasDenyAll := false
+	hasPublicAllow := false
+	for _, d := range block {
+		if d == nil || d.IsComment() || d.IsBlock() || len(d.Args) == 0 {
+			continue
+		}
+		switch strings.ToLower(d.Directive) {
+		case "deny":
+			if strings.EqualFold(strings.TrimSpace(d.Args[0]), "all") {
+				hasDenyAll = true
+			}
+		case "allow":
+			if !isPrivateIPOrCIDR(d.Args[0]) {
+				hasPublicAllow = true
+			}
+		}
+	}
+	return hasDenyAll && !hasPublicAllow
+}
+
+func nginxAllLocationsRestrictToPrivate(block crossplane.Directives) bool {
+	locationCount := 0
+	hasRootLocation := false
+	for _, d := range block {
+		if d == nil || d.IsComment() || !d.IsBlock() || !strings.EqualFold(d.Directive, "location") {
+			continue
+		}
+		locationCount++
+		if !nginxBlockRestrictsToPrivate(d.Block) {
+			return false
+		}
+		for _, arg := range d.Args {
+			if strings.TrimSpace(arg) == "/" {
+				hasRootLocation = true
+				break
+			}
+		}
+	}
+	return locationCount > 0 && hasRootLocation
+}
+
+func extractNginxListenHostPort(raw string) (host, port string) {
 	s := strings.TrimSpace(raw)
 	if s == "" || strings.HasPrefix(strings.ToLower(s), "unix:") {
-		return ""
+		return "", ""
 	}
 	if _, err := strconv.Atoi(s); err == nil {
-		return s
+		return "", s
 	}
-	if _, port, err := net.SplitHostPort(s); err == nil {
-		return port
+	if h, p, err := net.SplitHostPort(s); err == nil {
+		return h, p
 	}
 	if idx := strings.LastIndexByte(s, ':'); idx != -1 {
 		cand := s[idx+1:]
 		if _, err := strconv.Atoi(cand); err == nil {
-			return cand
+			return strings.Trim(s[:idx], "[]"), cand
 		}
 	}
-	return ""
+	return "", ""
 }
 
 // --- 2. HAProxy extractor ---
@@ -541,6 +632,7 @@ func extractHAProxyTargets(relPath string, data []byte) []DiscoveredTarget {
 					port = port[:dash]
 				}
 				if dt, valid := buildDiscoveredTarget(TargetTLS, host, port, relPath, "haproxy", lineNo); valid {
+					dt.DeclaredExposure = classifyBindAddressExposure(host)
 					out = append(out, dt)
 				}
 			}
@@ -557,6 +649,7 @@ func extractHAProxyTargets(relPath string, data []byte) []DiscoveredTarget {
 			}
 			host, port, _ := splitHostPortExplicit(cleaned)
 			if dt, valid := buildDiscoveredTarget(TargetTLS, host, port, relPath, "haproxy", lineNo); valid {
+				dt.DeclaredExposure = classifyHostExposure(host)
 				out = append(out, dt)
 			}
 		}
@@ -675,6 +768,17 @@ func yamlPlainString(node *yaml.Node) (string, bool) {
 		return "", false
 	}
 	if node.Tag != "" && node.Tag != "!!str" {
+		return "", false
+	}
+	return strings.TrimSpace(node.Value), true
+}
+
+func yamlScalarString(node *yaml.Node) (string, bool) {
+	node = resolveDiscoverAlias(node)
+	if node == nil || node.Kind != yaml.ScalarNode {
+		return "", false
+	}
+	if node.Tag != "" && node.Tag != "!!str" && node.Tag != "!!bool" {
 		return "", false
 	}
 	return strings.TrimSpace(node.Value), true
@@ -892,6 +996,7 @@ func collectEnvoySocketAddresses(node *yaml.Node, relPath string, out *[]Discove
 					line = addrNode.Line
 				}
 				if dt, valid := buildDiscoveredTarget(TargetTLS, addr, port, relPath, "envoy", line); valid {
+					dt.DeclaredExposure = classifyBindAddressExposure(addr)
 					*out = append(*out, dt)
 				}
 			}
@@ -911,14 +1016,106 @@ func extractTraefikTargets(relPath string, data []byte) []DiscoveredTarget {
 		return extractTraefikTOMLTargets(relPath, data)
 	}
 	docs := parseDiscoverYAMLDocs(data)
+	staticEntrypoints := collectTraefikYAMLEntrypoints(docs)
 	var out []DiscoveredTarget
 	for _, doc := range docs {
-		walkTraefikYAML(unwrapDiscoverYAML(doc), relPath, &out, 0, map[*yaml.Node]bool{})
+		walkTraefikYAML(unwrapDiscoverYAML(doc), relPath, staticEntrypoints, &out, 0, map[*yaml.Node]bool{})
 	}
 	return out
 }
 
-func walkTraefikYAML(node *yaml.Node, relPath string, out *[]DiscoveredTarget, depth int, active map[*yaml.Node]bool) {
+func collectTraefikYAMLEntrypoints(docs []*yaml.Node) map[string]model.ExposureClass {
+	eps := map[string]model.ExposureClass{}
+	for _, doc := range docs {
+		root := unwrapDiscoverYAML(doc)
+		if root == nil || root.Kind != yaml.MappingNode {
+			continue
+		}
+		epMap := yamlMapVal(root, "entryPoints")
+		if epMap == nil || epMap.Kind != yaml.MappingNode {
+			continue
+		}
+		for i := 0; i+1 < len(epMap.Content); i += 2 {
+			k := resolveDiscoverAlias(epMap.Content[i])
+			v := resolveDiscoverAlias(epMap.Content[i+1])
+			if k == nil || k.Kind != yaml.ScalarNode || v == nil || v.Kind != yaml.MappingNode {
+				continue
+			}
+			epName := strings.ToLower(strings.TrimSpace(k.Value))
+			if epName == "" {
+				continue
+			}
+			if addr, ok := yamlPlainString(yamlMapVal(v, "address")); ok {
+				eps[epName] = classifyTraefikAddressExposure(addr)
+			}
+		}
+	}
+	return eps
+}
+
+func classifyTraefikAddressExposure(addr string) model.ExposureClass {
+	s := strings.TrimSpace(addr)
+	if s == "" || strings.HasPrefix(s, ":") {
+		return model.ExposurePublic
+	}
+	host, _, _ := splitHostPortExplicit(s)
+	return classifyBindAddressExposure(host)
+}
+
+func extractTraefikYAMLEntrypointNames(routerNode *yaml.Node) []string {
+	epNode := yamlMapVal(routerNode, "entryPoints")
+	if epNode == nil {
+		return nil
+	}
+	var names []string
+	switch epNode.Kind {
+	case yaml.SequenceNode:
+		for _, item := range epNode.Content {
+			if s, ok := yamlPlainString(item); ok && s != "" {
+				names = append(names, s)
+			}
+		}
+	case yaml.ScalarNode:
+		if s, ok := yamlPlainString(epNode); ok && s != "" {
+			for _, part := range strings.Split(s, ",") {
+				if p := strings.TrimSpace(part); p != "" {
+					names = append(names, p)
+				}
+			}
+		}
+	default:
+	}
+	return names
+}
+
+func classifyTraefikRouterExposure(epNames []string, staticEntrypoints map[string]model.ExposureClass, host string) model.ExposureClass {
+	if len(epNames) > 0 {
+		allPrivate := true
+		for _, ep := range epNames {
+			epLower := strings.ToLower(strings.TrimSpace(ep))
+			if staticExp, ok := staticEntrypoints[epLower]; ok {
+				if staticExp != model.ExposurePrivate {
+					allPrivate = false
+					break
+				}
+				continue
+			}
+			if !isPrivateTraefikEntrypointName(epLower) {
+				allPrivate = false
+				break
+			}
+		}
+		if allPrivate {
+			return model.ExposurePrivate
+		}
+	}
+	if classifyHostExposure(host) == model.ExposurePrivate {
+		return model.ExposurePrivate
+	}
+	return model.ExposurePublic
+}
+
+func walkTraefikYAML(node *yaml.Node, relPath string, staticEntrypoints map[string]model.ExposureClass, out *[]DiscoveredTarget, depth int, active map[*yaml.Node]bool) {
 	if depth > maxDiscoverYAMLDepth {
 		return
 	}
@@ -932,9 +1129,10 @@ func walkTraefikYAML(node *yaml.Node, relPath string, out *[]DiscoveredTarget, d
 	switch node.Kind {
 	case yaml.SequenceNode:
 		for _, item := range node.Content {
-			walkTraefikYAML(item, relPath, out, depth+1, active)
+			walkTraefikYAML(item, relPath, staticEntrypoints, out, depth+1, active)
 		}
 	case yaml.MappingNode:
+		routerEPs := extractTraefikYAMLEntrypointNames(node)
 		for i := 0; i+1 < len(node.Content); i += 2 {
 			k := resolveDiscoverAlias(node.Content[i])
 			v := resolveDiscoverAlias(node.Content[i+1])
@@ -944,6 +1142,7 @@ func walkTraefikYAML(node *yaml.Node, relPath string, out *[]DiscoveredTarget, d
 					if ruleVal, ok := yamlPlainString(v); ok {
 						for _, host := range extractTraefikHostsFromRule(ruleVal) {
 							if dt, valid := buildDiscoveredTarget(TargetTLS, host, "443", relPath, "traefik", v.Line); valid {
+								dt.DeclaredExposure = classifyTraefikRouterExposure(routerEPs, staticEntrypoints, host)
 								*out = append(*out, dt)
 							}
 						}
@@ -951,7 +1150,7 @@ func walkTraefikYAML(node *yaml.Node, relPath string, out *[]DiscoveredTarget, d
 					}
 				}
 			}
-			walkTraefikYAML(v, relPath, out, depth+1, active)
+			walkTraefikYAML(v, relPath, staticEntrypoints, out, depth+1, active)
 		}
 	default:
 	}
@@ -959,6 +1158,30 @@ func walkTraefikYAML(node *yaml.Node, relPath string, out *[]DiscoveredTarget, d
 
 func extractTraefikTOMLTargets(relPath string, data []byte) []DiscoveredTarget {
 	kvs := parseTOMLStringAssignments(string(data))
+	staticEntrypoints := map[string]model.ExposureClass{}
+	routerEntrypoints := map[string][]string{}
+
+	for _, kv := range kvs {
+		secLower := strings.ToLower(kv.section)
+		key := strings.ToLower(kv.key)
+		if idx := strings.LastIndexByte(key, '.'); idx != -1 {
+			key = key[idx+1:]
+		}
+		if key == "address" && strings.HasPrefix(secLower, "entrypoints.") {
+			epName := strings.TrimPrefix(secLower, "entrypoints.")
+			if epName != "" && !strings.Contains(epName, ".") {
+				staticEntrypoints[epName] = classifyTraefikAddressExposure(kv.val)
+			}
+		}
+		if key == "entrypoints" {
+			if len(kv.listVal) > 0 {
+				routerEntrypoints[secLower] = append(routerEntrypoints[secLower], kv.listVal...)
+			} else if kv.val != "" {
+				routerEntrypoints[secLower] = append(routerEntrypoints[secLower], kv.val)
+			}
+		}
+	}
+
 	var out []DiscoveredTarget
 	for _, kv := range kvs {
 		key := strings.ToLower(kv.key)
@@ -968,8 +1191,11 @@ func extractTraefikTOMLTargets(relPath string, data []byte) []DiscoveredTarget {
 		if key != "rule" && key != "match" {
 			continue
 		}
+		secLower := strings.ToLower(kv.section)
+		epNames := routerEntrypoints[secLower]
 		for _, host := range extractTraefikHostsFromRule(kv.val) {
 			if dt, valid := buildDiscoveredTarget(TargetTLS, host, "443", relPath, "traefik", kv.line); valid {
+				dt.DeclaredExposure = classifyTraefikRouterExposure(epNames, staticEntrypoints, host)
 				out = append(out, dt)
 			}
 		}
@@ -978,15 +1204,18 @@ func extractTraefikTOMLTargets(relPath string, data []byte) []DiscoveredTarget {
 }
 
 type tomlStringKV struct {
-	key  string
-	val  string
-	line int
+	section string
+	key     string
+	val     string
+	listVal []string
+	line    int
 }
 
-// parseTOMLStringAssignments parses TOML key = string assignments while respecting
-// single/double/multiline strings and ignoring comments and table headers.
+// parseTOMLStringAssignments parses TOML key = string / string-array assignments while respecting
+// single/double/multiline strings, tracking table headers, and ignoring comments.
 func parseTOMLStringAssignments(src string) []tomlStringKV {
 	var out []tomlStringKV
+	curSection := ""
 	line := 1
 	i := 0
 	n := len(src)
@@ -1020,8 +1249,26 @@ func parseTOMLStringAssignments(src string) []tomlStringKV {
 			i++
 			continue
 		}
-		if src[i] == '#' || src[i] == '[' {
+		if src[i] == '#' {
 			skipToEOL()
+			continue
+		}
+		if src[i] == '[' {
+			lineStart := i
+			for i < n && src[i] != '\n' {
+				i++
+			}
+			hdr := strings.TrimSpace(stripHashCommentOutsideQuotes(src[lineStart:i]))
+			hdr = strings.Trim(hdr, "[] ")
+			parts := strings.Split(hdr, ".")
+			for idx, p := range parts {
+				parts[idx] = strings.Trim(strings.TrimSpace(p), "\"'")
+			}
+			curSection = strings.Join(parts, ".")
+			if i < n && src[i] == '\n' {
+				i++
+				line++
+			}
 			continue
 		}
 
@@ -1043,6 +1290,57 @@ func parseTOMLStringAssignments(src string) []tomlStringKV {
 		}
 
 		switch {
+		case src[i] == '[':
+			i++ // consume '['
+			var items []string
+			for i < n && src[i] != ']' {
+				switch src[i] {
+				case '\n':
+					line++
+					i++
+				case '#':
+					for i < n && src[i] != '\n' {
+						i++
+					}
+				case '"':
+					i++
+					var sb strings.Builder
+					for i < n && src[i] != '\n' {
+						if src[i] == '\\' && i+1 < n {
+							sb.WriteByte(src[i+1])
+							i += 2
+							continue
+						}
+						if src[i] == '"' {
+							i++
+							items = append(items, sb.String())
+							break
+						}
+						sb.WriteByte(src[i])
+						i++
+					}
+				case '\'':
+					i++
+					valStart := i
+					for i < n && src[i] != '\n' {
+						if src[i] == '\'' {
+							items = append(items, src[valStart:i])
+							i++
+							break
+						}
+						i++
+					}
+				default:
+					i++
+				}
+			}
+			if i < n && src[i] == ']' {
+				i++
+			}
+			if len(items) > 0 {
+				out = append(out, tomlStringKV{section: curSection, key: key, listVal: items, line: startLine})
+			}
+			skipToEOL()
 		case i+2 < n && src[i:i+3] == `"""`:
 			i += 3
 			valStart := i
@@ -1055,7 +1353,7 @@ func parseTOMLStringAssignments(src string) []tomlStringKV {
 					continue
 				}
 				if i+2 < n && src[i:i+3] == `"""` {
-					out = append(out, tomlStringKV{key: key, val: src[valStart:i], line: startLine})
+					out = append(out, tomlStringKV{section: curSection, key: key, val: src[valStart:i], line: startLine})
 					i += 3
 					break
 				}
@@ -1070,7 +1368,7 @@ func parseTOMLStringAssignments(src string) []tomlStringKV {
 			valStart := i
 			for i < n {
 				if i+2 < n && src[i:i+3] == `'''` {
-					out = append(out, tomlStringKV{key: key, val: src[valStart:i], line: startLine})
+					out = append(out, tomlStringKV{section: curSection, key: key, val: src[valStart:i], line: startLine})
 					i += 3
 					break
 				}
@@ -1091,7 +1389,7 @@ func parseTOMLStringAssignments(src string) []tomlStringKV {
 				}
 				if src[i] == '"' {
 					i++
-					out = append(out, tomlStringKV{key: key, val: sb.String(), line: startLine})
+					out = append(out, tomlStringKV{section: curSection, key: key, val: sb.String(), line: startLine})
 					break
 				}
 				sb.WriteByte(src[i])
@@ -1103,7 +1401,7 @@ func parseTOMLStringAssignments(src string) []tomlStringKV {
 			valStart := i
 			for i < n && src[i] != '\n' {
 				if src[i] == '\'' {
-					out = append(out, tomlStringKV{key: key, val: src[valStart:i], line: startLine})
+					out = append(out, tomlStringKV{section: curSection, key: key, val: src[valStart:i], line: startLine})
 					i++
 					break
 				}
@@ -1199,6 +1497,17 @@ func extractK8sIngressNode(root *yaml.Node, relPath string, out *[]DiscoveredTar
 		return
 	}
 
+	ingressExp := classifyK8sIngressExposure(root, spec)
+	resolveExp := func(host string) model.ExposureClass {
+		if ingressExp != "" {
+			return ingressExp
+		}
+		if classifyHostExposure(host) == model.ExposurePrivate {
+			return model.ExposurePrivate
+		}
+		return model.ExposurePublic
+	}
+
 	if tlsSeq := yamlMapVal(spec, "tls"); tlsSeq != nil && tlsSeq.Kind == yaml.SequenceNode {
 		for _, item := range tlsSeq.Content {
 			hostsSeq := yamlMapVal(item, "hosts")
@@ -1208,6 +1517,7 @@ func extractK8sIngressNode(root *yaml.Node, relPath string, out *[]DiscoveredTar
 			for _, hNode := range hostsSeq.Content {
 				if h, ok := yamlPlainString(hNode); ok {
 					if dt, valid := buildDiscoveredTarget(TargetTLS, h, "443", relPath, "k8s-ingress", hNode.Line); valid {
+						dt.DeclaredExposure = resolveExp(h)
 						*out = append(*out, dt)
 					}
 				}
@@ -1220,6 +1530,7 @@ func extractK8sIngressNode(root *yaml.Node, relPath string, out *[]DiscoveredTar
 			hostNode := yamlMapVal(item, "host")
 			if h, ok := yamlPlainString(hostNode); ok {
 				if dt, valid := buildDiscoveredTarget(TargetTLS, h, "443", relPath, "k8s-ingress", hostNode.Line); valid {
+					dt.DeclaredExposure = resolveExp(h)
 					*out = append(*out, dt)
 				}
 			}
@@ -1227,42 +1538,215 @@ func extractK8sIngressNode(root *yaml.Node, relPath string, out *[]DiscoveredTar
 	}
 }
 
+func classifyK8sIngressExposure(root, spec *yaml.Node) model.ExposureClass {
+	if className, ok := yamlPlainString(yamlMapVal(spec, "ingressClassName")); ok && hasPrivateIdentifierToken(className) {
+		return model.ExposurePrivate
+	}
+
+	meta := yamlMapVal(root, "metadata")
+	annotations := yamlMapVal(meta, "annotations")
+	if annotations == nil || annotations.Kind != yaml.MappingNode {
+		return ""
+	}
+
+	explicitPublic := false
+	for i := 0; i+1 < len(annotations.Content); i += 2 {
+		kNode := resolveDiscoverAlias(annotations.Content[i])
+		vNode := resolveDiscoverAlias(annotations.Content[i+1])
+		if kNode == nil || kNode.Kind != yaml.ScalarNode {
+			continue
+		}
+		val, ok := yamlScalarString(vNode)
+		if !ok {
+			continue
+		}
+		keyLower := strings.ToLower(strings.TrimSpace(kNode.Value))
+		valLower := strings.ToLower(strings.TrimSpace(val))
+
+		switch keyLower {
+		case "alb.ingress.kubernetes.io/scheme", "service.beta.kubernetes.io/aws-load-balancer-scheme":
+			switch valLower {
+			case "internal":
+				return model.ExposurePrivate
+			case "internet-facing":
+				explicitPublic = true
+			}
+		case "service.beta.kubernetes.io/aws-load-balancer-internal", "service.beta.kubernetes.io/azure-load-balancer-internal":
+			switch valLower {
+			case "true":
+				return model.ExposurePrivate
+			case "false":
+				explicitPublic = true
+			}
+		case "networking.gke.io/load-balancer-type", "cloud.google.com/load-balancer-type":
+			switch valLower {
+			case "internal":
+				return model.ExposurePrivate
+			case "external":
+				explicitPublic = true
+			}
+		case "kubernetes.io/ingress.class":
+			if hasPrivateIdentifierToken(valLower) {
+				return model.ExposurePrivate
+			}
+		case "nginx.ingress.kubernetes.io/whitelist-source-range":
+			parts := strings.Split(val, ",")
+			hasCIDR := false
+			allPrivate := true
+			for _, p := range parts {
+				p = strings.TrimSpace(p)
+				if p == "" {
+					continue
+				}
+				hasCIDR = true
+				if !isPrivateIPOrCIDR(p) {
+					allPrivate = false
+					break
+				}
+			}
+			if hasCIDR && allPrivate {
+				return model.ExposurePrivate
+			}
+		}
+	}
+
+	if explicitPublic {
+		return model.ExposurePublic
+	}
+	return ""
+}
+
 // --- 6. Terraform extractor (gotreesitter/grammars/hcl) ---
+
+type tfDiscoverFile struct {
+	relPath string
+	data    []byte
+}
 
 type hclStringLiteral struct {
 	val  string
 	line int
 }
 
+type parsedTFResource struct {
+	relPath string
+	data    []byte
+	resType string
+	resName string
+	body    *gotreesitter.Node
+}
+
 func extractTerraformTargets(relPath string, data []byte) []DiscoveredTarget {
+	return extractTerraformModuleTargets([]tfDiscoverFile{{relPath: relPath, data: data}})
+}
+
+func extractTerraformModuleTargets(files []tfDiscoverFile) []DiscoveredTarget {
 	lang := tshcl.Language()
 	parser := gotreesitter.NewParser(lang)
-	tree, err := parser.Parse(data)
-	if err != nil || tree == nil || tree.RootNode() == nil {
-		return nil
+
+	var resources []parsedTFResource
+	resourceExposure := make(map[string]model.ExposureClass)
+	listenerLBRefs := make(map[string][]string)
+
+	for _, f := range files {
+		tree, err := parser.Parse(f.data)
+		if err != nil || tree == nil || tree.RootNode() == nil {
+			continue
+		}
+		for _, blk := range discoverHCLTopBlocks(tree.RootNode(), lang) {
+			blkType, labels, body := discoverHCLBlockHeader(blk, lang, f.data)
+			if blkType != "resource" || len(labels) < 2 || body == nil {
+				continue
+			}
+			res := parsedTFResource{
+				relPath: f.relPath,
+				data:    f.data,
+				resType: labels[0],
+				resName: labels[1],
+				body:    body,
+			}
+			resources = append(resources, res)
+			resKey := res.resType + "." + res.resName
+
+			switch res.resType {
+			case "aws_lb", "aws_alb", "aws_elb":
+				if isInternal, found := discoverHCLInternalAttr(body, lang, f.data); found && isInternal {
+					resourceExposure[resKey] = model.ExposurePrivate
+				} else {
+					resourceExposure[resKey] = model.ExposurePublic
+				}
+			case "aws_route53_zone":
+				if len(discoverHCLChildBlocks(body, lang, f.data, "vpc")) > 0 {
+					resourceExposure[resKey] = model.ExposurePrivate
+				} else {
+					resourceExposure[resKey] = model.ExposurePublic
+				}
+			case "google_dns_managed_zone":
+				exp := model.ExposurePublic
+				for _, vis := range discoverHCLAttrStrings(body, lang, f.data, "visibility") {
+					if strings.EqualFold(strings.TrimSpace(vis.val), "private") {
+						exp = model.ExposurePrivate
+						break
+					}
+				}
+				resourceExposure[resKey] = exp
+			case "aws_lb_listener", "aws_alb_listener":
+				listenerLBRefs[resKey] = discoverHCLAttrResourceRefs(body, lang, f.data, "load_balancer_arn")
+			}
+		}
+	}
+
+	// Propagate load balancer exposure to listener resources.
+	for listenerKey, refs := range listenerLBRefs {
+		if exp := resolveReferencedExposure(refs, resourceExposure); exp != "" {
+			resourceExposure[listenerKey] = exp
+		}
 	}
 
 	var out []DiscoveredTarget
-	for _, blk := range discoverHCLTopBlocks(tree.RootNode(), lang) {
-		blkType, labels, body := discoverHCLBlockHeader(blk, lang, data)
-		if blkType != "resource" || len(labels) < 2 || body == nil {
-			continue
-		}
-		resType := labels[0]
+	for _, res := range resources {
+		body := res.body
+		data := res.data
 		var found []hclStringLiteral
+		var explicitExp model.ExposureClass
 
-		switch resType {
+		switch res.resType {
 		case "aws_route53_record", "google_dns_record_set":
 			if isNonHostHCLDNSRecord(body, lang, data) {
 				continue
 			}
 			found = append(found, discoverHCLAttrStrings(body, lang, data, "name")...)
+			explicitExp = resolveTerraformRecordExposure(body, lang, data, resourceExposure)
+		case "aws_lb", "aws_alb", "aws_elb":
+			found = append(found, discoverHCLAttrStrings(body, lang, data, "dns_name")...)
+			found = append(found, discoverHCLAttrStrings(body, lang, data, "domain_name")...)
+			found = append(found, discoverHCLAttrStrings(body, lang, data, "host_name")...)
+			explicitExp = resourceExposure[res.resType+"."+res.resName]
+		case "aws_lb_listener_rule", "aws_alb_listener_rule":
+			for _, condBody := range discoverHCLChildBlocks(body, lang, data, "condition") {
+				for _, hhBody := range discoverHCLChildBlocks(condBody, lang, data, "host_header") {
+					found = append(found, discoverHCLAttrStrings(hhBody, lang, data, "values")...)
+				}
+			}
+			if isInternal, hasBool := discoverHCLInternalAttr(body, lang, data); hasBool {
+				if isInternal {
+					explicitExp = model.ExposurePrivate
+				} else {
+					explicitExp = model.ExposurePublic
+				}
+			} else {
+				refs := discoverHCLAttrResourceRefs(body, lang, data, "listener_arn")
+				explicitExp = resolveReferencedExposure(refs, resourceExposure)
+			}
 		case "aws_cloudfront_distribution":
 			found = append(found, discoverHCLAttrStrings(body, lang, data, "aliases")...)
+			explicitExp = model.ExposurePublic
 		case "aws_api_gateway_domain_name", "aws_apigatewayv2_domain_name":
 			found = append(found, discoverHCLAttrStrings(body, lang, data, "domain_name")...)
+			explicitExp = resolveTerraformAPIGWExposure(body, lang, data)
 		case "azurerm_cdn_frontdoor_custom_domain":
 			found = append(found, discoverHCLAttrStrings(body, lang, data, "host_name")...)
+			explicitExp = model.ExposurePublic
 		case "azurerm_application_gateway":
 			found = append(found, discoverHCLAttrStrings(body, lang, data, "host_name")...)
 			found = append(found, discoverHCLAttrStrings(body, lang, data, "host_names")...)
@@ -1270,19 +1754,309 @@ func extractTerraformTargets(relPath string, data []byte) []DiscoveredTarget {
 				found = append(found, discoverHCLAttrStrings(listenerBody, lang, data, "host_name")...)
 				found = append(found, discoverHCLAttrStrings(listenerBody, lang, data, "host_names")...)
 			}
+			explicitExp = resolveTerraformAzureAppGWExposure(body, lang, data)
 		case "google_compute_managed_ssl_certificate":
 			for _, managedBody := range discoverHCLChildBlocks(body, lang, data, "managed") {
 				found = append(found, discoverHCLAttrStrings(managedBody, lang, data, "domains")...)
 			}
+			if isInternal, hasBool := discoverHCLInternalAttr(body, lang, data); hasBool {
+				if isInternal {
+					explicitExp = model.ExposurePrivate
+				} else {
+					explicitExp = model.ExposurePublic
+				}
+			}
 		}
 
 		for _, item := range found {
-			if dt, valid := buildDiscoveredTarget(TargetTLS, item.val, "443", relPath, "terraform", item.line); valid {
+			if dt, valid := buildDiscoveredTarget(TargetTLS, item.val, "443", res.relPath, "terraform", item.line); valid {
+				if explicitExp != "" {
+					dt.DeclaredExposure = explicitExp
+				} else {
+					dt.DeclaredExposure = classifyHostExposure(item.val)
+				}
 				out = append(out, dt)
 			}
 		}
 	}
 	return out
+}
+
+func resolveTerraformRecordExposure(body *gotreesitter.Node, lang *gotreesitter.Language, src []byte, resourceExposure map[string]model.ExposureClass) model.ExposureClass {
+	if isInternal, found := discoverHCLInternalAttr(body, lang, src); found {
+		if isInternal {
+			return model.ExposurePrivate
+		}
+		return model.ExposurePublic
+	}
+	var refs []string
+	refs = append(refs, discoverHCLAttrResourceRefs(body, lang, src, "records")...)
+	refs = append(refs, discoverHCLAttrResourceRefs(body, lang, src, "rrdatas")...)
+	refs = append(refs, discoverHCLAttrResourceRefs(body, lang, src, "zone_id")...)
+	refs = append(refs, discoverHCLAttrResourceRefs(body, lang, src, "managed_zone")...)
+	for _, aliasBody := range discoverHCLChildBlocks(body, lang, src, "alias") {
+		refs = append(refs, discoverHCLAttrResourceRefs(aliasBody, lang, src, "name")...)
+	}
+	return resolveReferencedExposure(refs, resourceExposure)
+}
+
+func resolveTerraformAPIGWExposure(body *gotreesitter.Node, lang *gotreesitter.Language, src []byte) model.ExposureClass {
+	if isInternal, found := discoverHCLInternalAttr(body, lang, src); found {
+		if isInternal {
+			return model.ExposurePrivate
+		}
+		return model.ExposurePublic
+	}
+	epBlocks := discoverHCLChildBlocks(body, lang, src, "endpoint_configuration")
+	if len(epBlocks) > 0 {
+		hasType := false
+		allPrivate := true
+		for _, epBody := range epBlocks {
+			for _, t := range discoverHCLAttrStrings(epBody, lang, src, "types") {
+				hasType = true
+				if !strings.EqualFold(strings.TrimSpace(t.val), "PRIVATE") {
+					allPrivate = false
+				}
+			}
+		}
+		if hasType && allPrivate {
+			return model.ExposurePrivate
+		}
+	}
+	return model.ExposurePublic
+}
+
+func resolveTerraformAzureAppGWExposure(body *gotreesitter.Node, lang *gotreesitter.Language, src []byte) model.ExposureClass {
+	if isInternal, found := discoverHCLInternalAttr(body, lang, src); found {
+		if isInternal {
+			return model.ExposurePrivate
+		}
+		return model.ExposurePublic
+	}
+	feBlocks := discoverHCLChildBlocks(body, lang, src, "frontend_ip_configuration")
+	if len(feBlocks) > 0 {
+		hasPrivate := false
+		hasPublic := false
+		for _, feBody := range feBlocks {
+			if hasHCLAttr(feBody, lang, src, "public_ip_address_id") {
+				hasPublic = true
+			}
+			if hasHCLAttr(feBody, lang, src, "private_ip_address") || hasHCLAttr(feBody, lang, src, "private_ip_address_allocation") {
+				hasPrivate = true
+			}
+		}
+		if hasPrivate && !hasPublic {
+			return model.ExposurePrivate
+		}
+	}
+	return model.ExposurePublic
+}
+
+func resolveReferencedExposure(refs []string, resourceExposure map[string]model.ExposureClass) model.ExposureClass {
+	var best model.ExposureClass
+	for _, ref := range refs {
+		exp, ok := resourceExposure[ref]
+		if !ok || exp == "" {
+			continue
+		}
+		if best == "" || exposureStrictnessRank(exp) > exposureStrictnessRank(best) {
+			best = exp
+		}
+	}
+	return best
+}
+
+func hasHCLAttr(body *gotreesitter.Node, lang *gotreesitter.Language, src []byte, wantAttr string) bool {
+	if body == nil {
+		return false
+	}
+	for i := 0; i < body.ChildCount(); i++ {
+		ch := body.Child(i)
+		if ch.Type(lang) != "attribute" {
+			continue
+		}
+		for j := 0; j < ch.ChildCount(); j++ {
+			part := ch.Child(j)
+			if part.Type(lang) == "identifier" {
+				if strings.TrimSpace(part.Text(src)) == wantAttr {
+					return true
+				}
+				break
+			}
+		}
+	}
+	return false
+}
+
+func discoverHCLInternalAttr(body *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (bool, bool) {
+	if body == nil {
+		return false, false
+	}
+	for i := 0; i < body.ChildCount(); i++ {
+		ch := body.Child(i)
+		if ch.Type(lang) != "attribute" {
+			continue
+		}
+		var attrName string
+		var exprNode *gotreesitter.Node
+		for j := 0; j < ch.ChildCount(); j++ {
+			part := ch.Child(j)
+			switch part.Type(lang) {
+			case "identifier":
+				if attrName == "" {
+					attrName = strings.TrimSpace(part.Text(src))
+				}
+			case "expression":
+				exprNode = part
+			}
+		}
+		if attrName != "internal" || exprNode == nil {
+			continue
+		}
+		if v, ok := extractHCLExprBool(exprNode, lang, src); ok {
+			return v, true
+		}
+	}
+	return false, false
+}
+
+func extractHCLExprBool(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (bool, bool) {
+	for n != nil && n.Type(lang) == "expression" && n.NamedChildCount() == 1 {
+		n = n.NamedChild(0)
+	}
+	if n == nil || n.HasError() {
+		return false, false
+	}
+	switch n.Type(lang) {
+	case "literal_value", "bool_lit":
+		switch strings.ToLower(strings.TrimSpace(n.Text(src))) {
+		case "true":
+			return true, true
+		case "false":
+			return false, true
+		}
+		if n.NamedChildCount() == 1 && n.NamedChild(0).Type(lang) == "string_lit" {
+			if s, ok := discoverHCLStringLit(n.NamedChild(0), lang, src); ok {
+				switch strings.ToLower(strings.TrimSpace(s)) {
+				case "true":
+					return true, true
+				case "false":
+					return false, true
+				}
+			}
+		}
+	case "string_lit":
+		if s, ok := discoverHCLStringLit(n, lang, src); ok {
+			switch strings.ToLower(strings.TrimSpace(s)) {
+			case "true":
+				return true, true
+			case "false":
+				return false, true
+			}
+		}
+	case "template_expr":
+		if n.NamedChildCount() == 1 && n.NamedChild(0).Type(lang) == "quoted_template" {
+			if s, ok := discoverHCLStringLit(n.NamedChild(0), lang, src); ok {
+				switch strings.ToLower(strings.TrimSpace(s)) {
+				case "true":
+					return true, true
+				case "false":
+					return false, true
+				}
+			}
+		}
+	}
+	return false, false
+}
+
+func discoverHCLAttrResourceRefs(body *gotreesitter.Node, lang *gotreesitter.Language, src []byte, wantAttr string) []string {
+	if body == nil {
+		return nil
+	}
+	var refs []string
+	for i := 0; i < body.ChildCount(); i++ {
+		ch := body.Child(i)
+		if ch.Type(lang) != "attribute" {
+			continue
+		}
+		var attrName string
+		var exprNode *gotreesitter.Node
+		for j := 0; j < ch.ChildCount(); j++ {
+			part := ch.Child(j)
+			switch part.Type(lang) {
+			case "identifier":
+				if attrName == "" {
+					attrName = strings.TrimSpace(part.Text(src))
+				}
+			case "expression":
+				exprNode = part
+			}
+		}
+		if attrName == wantAttr && exprNode != nil {
+			collectHCLExprResourceRefs(exprNode, lang, src, &refs)
+		}
+	}
+	return refs
+}
+
+func collectHCLExprResourceRefs(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, out *[]string) {
+	if n == nil || n.HasError() {
+		return
+	}
+	t := n.Type(lang)
+	switch t {
+	case "comment", "template_literal", "heredoc_template":
+		return
+	case "expression":
+		if ref, ok := parseHCLResourceRefPrefix(n.Text(src)); ok {
+			*out = append(*out, ref)
+			return
+		}
+	}
+	for i := 0; i < n.ChildCount(); i++ {
+		collectHCLExprResourceRefs(n.Child(i), lang, src, out)
+	}
+}
+
+func parseHCLResourceRefPrefix(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, "\"'` \t\r\n(){}#,") {
+		return "", false
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) < 2 {
+		return "", false
+	}
+	resType := parts[0]
+	resName := parts[1]
+	if bracket := strings.IndexByte(resName, '['); bracket != -1 {
+		resName = resName[:bracket]
+	}
+	if !isHCLIdentifier(resType) || !isHCLIdentifier(resName) {
+		return "", false
+	}
+	return resType + "." + resName, true
+}
+
+func isHCLIdentifier(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		if i == 0 {
+			if !isLetter {
+				return false
+			}
+			continue
+		}
+		isDigit := c >= '0' && c <= '9'
+		if !isLetter && !isDigit && c != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 func isNonHostHCLDNSRecord(body *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
@@ -1465,9 +2239,20 @@ func extractCloudFormationTargets(relPath string, data []byte) []DiscoveredTarge
 		if resNode == nil || resNode.Kind != yaml.MappingNode {
 			continue
 		}
+
+		type cfnResourceEntry struct {
+			logicalID string
+			resType   string
+			props     *yaml.Node
+		}
+		var entries []cfnResourceEntry
+		resourceExposure := make(map[string]model.ExposureClass)
+		listenerLBRefs := make(map[string][]string)
+
 		for i := 0; i+1 < len(resNode.Content); i += 2 {
+			idNode := resolveDiscoverAlias(resNode.Content[i])
 			resBody := resolveDiscoverAlias(resNode.Content[i+1])
-			if resBody == nil || resBody.Kind != yaml.MappingNode {
+			if idNode == nil || idNode.Kind != yaml.ScalarNode || resBody == nil || resBody.Kind != yaml.MappingNode {
 				continue
 			}
 			resType, ok := yamlPlainString(yamlMapVal(resBody, "Type"))
@@ -1478,8 +2263,91 @@ func extractCloudFormationTargets(relPath string, data []byte) []DiscoveredTarge
 			if props == nil || props.Kind != yaml.MappingNode {
 				continue
 			}
+			logicalID := strings.TrimSpace(idNode.Value)
+			resTypeLower := strings.ToLower(resType)
+			entries = append(entries, cfnResourceEntry{
+				logicalID: logicalID,
+				resType:   resTypeLower,
+				props:     props,
+			})
 
-			switch strings.ToLower(resType) {
+			switch resTypeLower {
+			case "aws::elasticloadbalancingv2::loadbalancer", "aws::elasticloadbalancing::loadbalancer":
+				exp := model.ExposurePublic
+				if scheme, hasScheme := yamlPlainString(yamlMapVal(props, "Scheme")); hasScheme {
+					if strings.EqualFold(scheme, "internal") {
+						exp = model.ExposurePrivate
+					}
+				}
+				resourceExposure[logicalID] = exp
+			case "aws::route53::hostedzone":
+				vpcs := yamlMapVal(props, "VPCs")
+				if vpcs != nil && vpcs.Kind == yaml.SequenceNode && len(vpcs.Content) > 0 {
+					resourceExposure[logicalID] = model.ExposurePrivate
+				} else {
+					resourceExposure[logicalID] = model.ExposurePublic
+				}
+			case "aws::elasticloadbalancingv2::listener":
+				listenerLBRefs[logicalID] = cfnReferencedLogicalIDs(yamlMapVal(props, "LoadBalancerArn"), 0, map[*yaml.Node]bool{})
+			}
+		}
+
+		for listenerID, refs := range listenerLBRefs {
+			if exp := resolveReferencedExposure(refs, resourceExposure); exp != "" {
+				resourceExposure[listenerID] = exp
+			}
+		}
+
+		for _, entry := range entries {
+			props := entry.props
+			switch entry.resType {
+			case "aws::elasticloadbalancingv2::loadbalancer", "aws::elasticloadbalancing::loadbalancer":
+				exp := resourceExposure[entry.logicalID]
+				for _, key := range []string{"DNSName", "DomainName"} {
+					domNode := yamlMapVal(props, key)
+					if host, ok := yamlPlainString(domNode); ok {
+						if dt, valid := buildDiscoveredTarget(TargetTLS, host, "443", relPath, "cloudformation", domNode.Line); valid {
+							dt.DeclaredExposure = exp
+							out = append(out, dt)
+						}
+					}
+				}
+			case "aws::elasticloadbalancingv2::listenerrule":
+				exp := resolveCFNSchemeOrRefExposure(props, []string{"ListenerArn"}, resourceExposure)
+				conds := yamlMapVal(props, "Conditions")
+				if conds != nil && conds.Kind == yaml.SequenceNode {
+					for _, cond := range conds.Content {
+						cMap := resolveDiscoverAlias(cond)
+						if cMap == nil || cMap.Kind != yaml.MappingNode {
+							continue
+						}
+						field, _ := yamlPlainString(yamlMapVal(cMap, "Field"))
+						if !strings.EqualFold(field, "host-header") {
+							continue
+						}
+						var valNodes []*yaml.Node
+						if vals := yamlMapVal(cMap, "Values"); vals != nil && vals.Kind == yaml.SequenceNode {
+							valNodes = append(valNodes, vals.Content...)
+						}
+						if hhCfg := yamlMapVal(cMap, "HostHeaderConfig"); hhCfg != nil && hhCfg.Kind == yaml.MappingNode {
+							if vals := yamlMapVal(hhCfg, "Values"); vals != nil && vals.Kind == yaml.SequenceNode {
+								valNodes = append(valNodes, vals.Content...)
+							}
+						}
+						for _, vNode := range valNodes {
+							if host, ok := yamlPlainString(vNode); ok {
+								if dt, valid := buildDiscoveredTarget(TargetTLS, host, "443", relPath, "cloudformation", vNode.Line); valid {
+									if exp != "" {
+										dt.DeclaredExposure = exp
+									} else {
+										dt.DeclaredExposure = classifyHostExposure(host)
+									}
+									out = append(out, dt)
+								}
+							}
+						}
+					}
+				}
 			case "aws::route53::recordset":
 				if recType, hasType := yamlPlainString(yamlMapVal(props, "Type")); hasType {
 					if nonHostDNSRecordTypes[strings.ToUpper(recType)] {
@@ -1489,6 +2357,11 @@ func extractCloudFormationTargets(relPath string, data []byte) []DiscoveredTarge
 				nameNode := yamlMapVal(props, "Name")
 				if host, ok := yamlPlainString(nameNode); ok {
 					if dt, valid := buildDiscoveredTarget(TargetTLS, host, "443", relPath, "cloudformation", nameNode.Line); valid {
+						if exp := resolveCFNSchemeOrRefExposure(props, []string{"AliasTarget", "ResourceRecords", "HostedZoneId"}, resourceExposure); exp != "" {
+							dt.DeclaredExposure = exp
+						} else {
+							dt.DeclaredExposure = classifyHostExposure(host)
+						}
 						out = append(out, dt)
 					}
 				}
@@ -1499,6 +2372,7 @@ func extractCloudFormationTargets(relPath string, data []byte) []DiscoveredTarge
 					for _, aNode := range aliases.Content {
 						if host, ok := yamlPlainString(aNode); ok {
 							if dt, valid := buildDiscoveredTarget(TargetTLS, host, "443", relPath, "cloudformation", aNode.Line); valid {
+								dt.DeclaredExposure = model.ExposurePublic
 								out = append(out, dt)
 							}
 						}
@@ -1508,6 +2382,7 @@ func extractCloudFormationTargets(relPath string, data []byte) []DiscoveredTarge
 				domNode := yamlMapVal(props, "DomainName")
 				if host, ok := yamlPlainString(domNode); ok {
 					if dt, valid := buildDiscoveredTarget(TargetTLS, host, "443", relPath, "cloudformation", domNode.Line); valid {
+						dt.DeclaredExposure = resolveCFNAPIGWExposure(props)
 						out = append(out, dt)
 					}
 				}
@@ -1515,6 +2390,168 @@ func extractCloudFormationTargets(relPath string, data []byte) []DiscoveredTarge
 		}
 	}
 	return out
+}
+
+func resolveCFNSchemeOrRefExposure(props *yaml.Node, refKeys []string, resourceExposure map[string]model.ExposureClass) model.ExposureClass {
+	if scheme, hasScheme := yamlPlainString(yamlMapVal(props, "Scheme")); hasScheme {
+		switch strings.ToLower(scheme) {
+		case "internal":
+			return model.ExposurePrivate
+		case "internet-facing":
+			return model.ExposurePublic
+		}
+	}
+	var refs []string
+	for _, key := range refKeys {
+		if sub := yamlMapVal(props, key); sub != nil {
+			refs = append(refs, cfnReferencedLogicalIDs(sub, 0, map[*yaml.Node]bool{})...)
+		}
+	}
+	return resolveReferencedExposure(refs, resourceExposure)
+}
+
+func resolveCFNAPIGWExposure(props *yaml.Node) model.ExposureClass {
+	epCfg := yamlMapVal(props, "EndpointConfiguration")
+	typesNode := yamlMapVal(epCfg, "Types")
+	if typesNode != nil && typesNode.Kind == yaml.SequenceNode && len(typesNode.Content) > 0 {
+		allPrivate := true
+		hasType := false
+		for _, item := range typesNode.Content {
+			if t, ok := yamlPlainString(item); ok && t != "" {
+				hasType = true
+				if !strings.EqualFold(t, "PRIVATE") {
+					allPrivate = false
+				}
+			}
+		}
+		if hasType && allPrivate {
+			return model.ExposurePrivate
+		}
+	}
+	return model.ExposurePublic
+}
+
+func cfnReferencedLogicalIDs(node *yaml.Node, depth int, active map[*yaml.Node]bool) []string {
+	if node == nil || depth > maxDiscoverYAMLDepth {
+		return nil
+	}
+	node = resolveDiscoverAlias(node)
+	if node == nil || active[node] {
+		return nil
+	}
+	active[node] = true
+	defer delete(active, node)
+
+	var refs []string
+	tagLower := strings.ToLower(strings.TrimSpace(node.Tag))
+	switch tagLower {
+	case "!ref":
+		if node.Kind == yaml.ScalarNode {
+			if id := strings.TrimSpace(node.Value); id != "" {
+				refs = append(refs, id)
+			}
+		}
+	case "!getatt":
+		switch node.Kind {
+		case yaml.ScalarNode:
+			if id, _, ok := strings.Cut(strings.TrimSpace(node.Value), "."); ok && id != "" {
+				refs = append(refs, strings.TrimSpace(id))
+			}
+		case yaml.SequenceNode:
+			if len(node.Content) > 0 {
+				if id, ok := yamlPlainString(node.Content[0]); ok && id != "" {
+					refs = append(refs, id)
+				}
+			}
+		default:
+		}
+	case "!sub":
+		if node.Kind == yaml.ScalarNode {
+			refs = append(refs, extractCFNSubRefs(node.Value)...)
+		} else if node.Kind == yaml.SequenceNode && len(node.Content) > 0 {
+			if tmpl, ok := yamlPlainString(node.Content[0]); ok {
+				refs = append(refs, extractCFNSubRefs(tmpl)...)
+			}
+		}
+	}
+
+	switch node.Kind {
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			k := resolveDiscoverAlias(node.Content[i])
+			v := resolveDiscoverAlias(node.Content[i+1])
+			if k != nil && k.Kind == yaml.ScalarNode {
+				switch strings.TrimSpace(k.Value) {
+				case "Ref":
+					if id, ok := yamlPlainString(v); ok && id != "" {
+						refs = append(refs, id)
+						continue
+					}
+				case "Fn::GetAtt":
+					if v != nil {
+						switch v.Kind {
+						case yaml.ScalarNode:
+							if id, _, ok := strings.Cut(strings.TrimSpace(v.Value), "."); ok && id != "" {
+								refs = append(refs, strings.TrimSpace(id))
+								continue
+							}
+						case yaml.SequenceNode:
+							if len(v.Content) > 0 {
+								if id, ok := yamlPlainString(v.Content[0]); ok && id != "" {
+									refs = append(refs, id)
+									continue
+								}
+							}
+						default:
+						}
+					}
+				case "Fn::Sub":
+					if v != nil {
+						if v.Kind == yaml.ScalarNode {
+							refs = append(refs, extractCFNSubRefs(v.Value)...)
+						} else if v.Kind == yaml.SequenceNode && len(v.Content) > 0 {
+							if tmpl, ok := yamlPlainString(v.Content[0]); ok {
+								refs = append(refs, extractCFNSubRefs(tmpl)...)
+							}
+						}
+					}
+				}
+			}
+			refs = append(refs, cfnReferencedLogicalIDs(v, depth+1, active)...)
+		}
+	case yaml.SequenceNode:
+		for _, item := range node.Content {
+			refs = append(refs, cfnReferencedLogicalIDs(item, depth+1, active)...)
+		}
+	default:
+	}
+	return refs
+}
+
+func extractCFNSubRefs(tmpl string) []string {
+	var refs []string
+	for i := 0; i < len(tmpl); {
+		idx := strings.Index(tmpl[i:], "${")
+		if idx == -1 {
+			break
+		}
+		start := i + idx + 2
+		end := strings.IndexByte(tmpl[start:], '}')
+		if end == -1 {
+			break
+		}
+		expr := strings.TrimSpace(tmpl[start : start+end])
+		if expr != "" && !strings.HasPrefix(expr, "!") {
+			if id, _, hasDot := strings.Cut(expr, "."); hasDot {
+				expr = id
+			}
+			if expr != "" && !strings.HasPrefix(expr, "AWS::") {
+				refs = append(refs, expr)
+			}
+		}
+		i = start + end + 1
+	}
+	return refs
 }
 
 // --- 8. SSH config extractor (client HostName + server ListenAddress) ---
@@ -1544,6 +2581,7 @@ func extractSSHTargets(relPath string, data []byte) []DiscoveredTarget {
 				port = "22"
 			}
 			if dt, valid := buildDiscoveredTarget(TargetSSH, curHostName, port, relPath, "ssh", curHostNameLine); valid {
+				dt.DeclaredExposure = classifyHostExposure(curHostName)
 				out = append(out, dt)
 			}
 		}
@@ -1597,12 +2635,14 @@ func extractSSHTargets(relPath string, data []byte) []DiscoveredTarget {
 		host, port, hasPort := splitHostPortExplicit(entry.raw)
 		if hasPort {
 			if dt, valid := buildDiscoveredTarget(TargetSSH, host, port, relPath, "ssh", entry.line); valid {
+				dt.DeclaredExposure = classifyHostExposure(host)
 				out = append(out, dt)
 			}
 			continue
 		}
 		for _, p := range serverPorts {
 			if dt, valid := buildDiscoveredTarget(TargetSSH, host, p, relPath, "ssh", entry.line); valid {
+				dt.DeclaredExposure = classifyHostExposure(host)
 				out = append(out, dt)
 			}
 		}
