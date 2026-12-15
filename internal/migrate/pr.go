@@ -14,8 +14,9 @@ import (
 // whose exact verified commit and tree live on step.Branch above a verified or origin-matched base.
 // verifiedBaseSHA is non-empty only when step.BaseBranch was verified in this run.
 // When existing has a non-empty PRURL, the remote branch is updated safely via --force-with-lease
-// against ExpectedRemoteSHA (when origin matches it) and existing.PRURL is returned without
-// calling gh pr create a second time.
+// against ExpectedRemoteSHA (when origin matches it). gh pr create is still attempted so a new PR
+// is opened if the previous PR was merged or closed; existing.PRURL is reused only when gh reports
+// that an open PR for the branch already exists.
 func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep StepReport, verifiedBaseSHA string, existing ExistingPR) (string, error) {
 	if rep.Status != StatusVerified || !rep.Verified || rep.CommitSHA == "" || rep.VerifiedTreeSHA == "" {
 		return "", fmt.Errorf("refusing to open PR for unverified step %s (status=%s)", step.ID, rep.Status)
@@ -74,10 +75,6 @@ func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep S
 		}
 	}
 
-	if existingURL := strings.TrimSpace(existing.PRURL); existingURL != "" {
-		return existingURL, nil
-	}
-
 	var body strings.Builder
 	fmt.Fprintf(&body, "## Summary\n\n")
 	fmt.Fprintf(&body, "Autonomous Latis post-quantum remediation for wave %d step `%s`.\n\n", step.Wave, step.ID)
@@ -96,7 +93,14 @@ func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep S
 	}
 
 	title := fmt.Sprintf("pqc(wave-%d): %s", step.Wave, step.Title)
-	return runGHPRCreate(ctx, repoRoot, step.BaseBranch, step.Branch, title, body.String(), step.ID)
+	url, err := runGHPRCreate(ctx, repoRoot, step.BaseBranch, step.Branch, title, body.String(), step.ID)
+	if err != nil {
+		if existingURL := strings.TrimSpace(existing.PRURL); existingURL != "" && isGHPRAlreadyExistsError(err) {
+			return existingURL, nil
+		}
+		return "", err
+	}
+	return url, nil
 }
 
 func pushBranchForPR(ctx context.Context, repoRoot, commitSHA, branch string, existing ExistingPR) error {
@@ -118,11 +122,23 @@ func openGatePullRequest(ctx context.Context, repoRoot, baseBranch, gateBranch, 
 			return "", fmt.Errorf("push gate branch %s before gh pr create: %w", gateBranch, pushErr)
 		}
 	}
-	if existingURL := strings.TrimSpace(existing.PRURL); existingURL != "" {
-		return existingURL, nil
-	}
 	body := fmt.Sprintf("Installs the Latis post-quantum PR downgrade gate via `latis init`.\n\nFiles:\n- %s\n", strings.Join(files, "\n- "))
-	return runGHPRCreate(ctx, repoRoot, baseBranch, gateBranch, "ci: install Latis PQC downgrade gate", body, gateBranch)
+	url, err := runGHPRCreate(ctx, repoRoot, baseBranch, gateBranch, "ci: install Latis PQC downgrade gate", body, gateBranch)
+	if err != nil {
+		if existingURL := strings.TrimSpace(existing.PRURL); existingURL != "" && isGHPRAlreadyExistsError(err) {
+			return existingURL, nil
+		}
+		return "", err
+	}
+	return url, nil
+}
+
+func isGHPRAlreadyExistsError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "pull request") && strings.Contains(msg, "already exists")
 }
 
 func runGHPRCreate(ctx context.Context, repoRoot, base, head, title, body, label string) (string, error) {

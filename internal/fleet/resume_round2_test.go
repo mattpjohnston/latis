@@ -306,7 +306,7 @@ func TestFleetResumeOpenPRUpgradeAndResetWithOrigin(t *testing.T) {
 		}
 		origCommit := mustGit(t, bareOrigin, "rev-parse", "refs/heads/pqc/w2-tls-proxy")
 
-		// Strip resume_key and plan_step_branches from checkpoint.json to match 05676e4's persisted schema.
+		// Strip resume_key, plan_step_branches, and verified_inputs from checkpoint.json to match 05676e4's schema.
 		ckptPath := filepath.Join(stateDir, "checkpoint.json")
 		rawCkpt, err := os.ReadFile(ckptPath)
 		if err != nil {
@@ -320,6 +320,9 @@ func TestFleetResumeOpenPRUpgradeAndResetWithOrigin(t *testing.T) {
 		svcEntry := reposMap["svc"].(map[string]any)
 		delete(svcEntry, "resume_key")
 		delete(svcEntry, "plan_step_branches")
+		prsMap := doc["prs"].(map[string]any)
+		prEntry := prsMap["svc/w2-tls-proxy"].(map[string]any)
+		delete(prEntry, "verified_inputs")
 		stripped, err := json.MarshalIndent(doc, "", "  ")
 		if err != nil {
 			t.Fatal(err)
@@ -328,7 +331,9 @@ func TestFleetResumeOpenPRUpgradeAndResetWithOrigin(t *testing.T) {
 			t.Fatal(writeErr)
 		}
 
-		// Pass 2: upgrade resume rescans (cached=false) and keeps verified open PR without failing.
+		// Pass 2: upgrade resume cannot trust a legacy PR without verified_inputs (W2 fail-closed),
+		// so it re-verifies the step once under the new binary's rules, updates origin via
+		// --force-with-lease, and reuses the existing open PR without creating a duplicate.
 		opts.Resume = true
 		opts.Now = fixedClock(2)
 		rep2, err := fleet.Run(t.Context(), opts)
@@ -341,7 +346,7 @@ func TestFleetResumeOpenPRUpgradeAndResetWithOrigin(t *testing.T) {
 				rep2.HasFailures(), rc2.Status, rc2.ResumedFromCache, rc2.Error)
 		}
 
-		// Pass 3: steady-state resume hits cache cleanly.
+		// Pass 3: steady-state resume hits cache cleanly with zero extra agent or gh calls.
 		opts.Now = fixedClock(3)
 		rep3, err := fleet.Run(t.Context(), opts)
 		if err != nil {
@@ -352,14 +357,16 @@ func TestFleetResumeOpenPRUpgradeAndResetWithOrigin(t *testing.T) {
 			t.Fatalf("pass 3 expected completed+cached, got status=%s cached=%v", rc3.Status, rc3.ResumedFromCache)
 		}
 
-		if got := mustGit(t, bareOrigin, "rev-parse", "refs/heads/pqc/w2-tls-proxy"); got != origCommit {
-			t.Fatalf("origin branch moved unexpectedly: got %s want %s", got, origCommit)
+		newLocal := mustGit(t, repo, "rev-parse", "refs/heads/pqc/w2-tls-proxy")
+		newOrigin := mustGit(t, bareOrigin, "rev-parse", "refs/heads/pqc/w2-tls-proxy")
+		if newLocal == "" || newLocal != newOrigin {
+			t.Fatalf("expected synchronized local and origin commits after upgrade lease update: local=%s origin=%s (orig=%s)", newLocal, newOrigin, origCommit)
 		}
-		if got := mustGit(t, repo, "rev-parse", "refs/heads/pqc/w2-tls-proxy"); got != origCommit {
-			t.Fatalf("local branch moved unexpectedly: got %s want %s", got, origCommit)
+		if len(rep3.PRs) != 1 || rep3.PRs[0].CommitSHA != newLocal || rep3.PRs[0].Status != fleet.PRStatusOpened {
+			t.Fatalf("expected tracked open PR updated to %s, got %+v", newLocal, rep3.PRs)
 		}
-		if calls != 1 {
-			t.Fatalf("expected 1 agent call across upgrade passes, got %d", calls)
+		if calls != 2 {
+			t.Fatalf("expected 2 agent calls (pass 1 + pass 2 fail-closed upgrade re-verify), got %d", calls)
 		}
 		openedRaw, _ := os.ReadFile(openedFile)
 		if got := len(strings.Fields(string(openedRaw))); got != 1 {

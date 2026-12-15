@@ -85,9 +85,10 @@ type AgentRunner interface {
 	Run(ctx context.Context, req AgentRequest) (AgentResponse, error)
 }
 
-// ExistingPR identifies an already-open pull request whose branch can be updated in place
-// (using compare-and-swap --force-with-lease when origin still matches ExpectedRemoteSHA)
-// instead of calling gh pr create a second time.
+// ExistingPR identifies a previously tracked open pull request whose branch can be updated in place
+// using compare-and-swap --force-with-lease when origin still matches ExpectedRemoteSHA.
+// gh pr create is still attempted so merged or closed PRs open a new PR; PRURL is reused only
+// when gh reports that an open PR for the branch already exists.
 type ExistingPR struct {
 	PRURL             string
 	ExpectedRemoteSHA string

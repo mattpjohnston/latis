@@ -1050,3 +1050,87 @@
         (= after_run2_opened existing_opened_prs)))))
 (check-sat)
 (pop)
+
+; Proof 6e: Per-PR verified migration-input trust soundness (W2, W3, W6) and
+; remote open-PR creation/reuse soundness (W1).
+; 1. A tracked PR is NEVER trusted unless it belongs to the same repo_path, carries
+;    explicit verified_inputs matching the current migration inputs (eliminating upgrade/
+;    waiver/include-tests bypasses in W2 and post-plateau stale PR acceptance in W3),
+;    descends from the step's current base branch (W6), and passes branch verification.
+; 2. After a tracked PR is merged or closed on the remote (remote_pr_open = false) or when
+;    repo_path differs (W1), open_pr_outcome NEVER reuses the stale URL and ALWAYS creates
+;    a new PR when gh pr create succeeds.
+(define-fun can_trust_tracked_pr
+  ((resumed Bool)
+   (open_prs_mode Bool)
+   (pr_existed Bool)
+   (pr_status FleetPRStatus)
+   (pr_has_url Bool)
+   (repo_path_match Bool)
+   (pr_has_verified_inputs Bool)
+   (pr_inputs_match Bool)
+   (base_is_ancestor Bool)
+   (branch_verified Bool)) Bool
+  (and pr_existed
+       (or resumed (and open_prs_mode (= pr_status pr_opened) pr_has_url))
+       repo_path_match
+       pr_has_verified_inputs
+       pr_inputs_match
+       base_is_ancestor
+       branch_verified))
+
+; Models openPullRequest / openGatePullRequest after push succeeds:
+; returns 0 = fail-closed error, 1 = created new PR, 2 = reused existing open PR URL.
+(define-fun open_pr_outcome
+  ((existing_same_repo Bool)
+   (existing_has_url Bool)
+   (remote_pr_open Bool)
+   (gh_other_error Bool)) Int
+  (ite gh_other_error
+       0
+       (ite (not remote_pr_open)
+            1
+            (ite (and existing_same_repo existing_has_url) 2 0))))
+
+(push)
+(declare-const resumed Bool)
+(declare-const open_prs_mode Bool)
+(declare-const pr_existed Bool)
+(declare-const pr_status FleetPRStatus)
+(declare-const pr_has_url Bool)
+(declare-const repo_path_match Bool)
+(declare-const pr_has_verified_inputs Bool)
+(declare-const pr_inputs_match Bool)
+(declare-const base_is_ancestor Bool)
+(declare-const branch_verified Bool)
+(declare-const existing_same_repo Bool)
+(declare-const existing_has_url Bool)
+(declare-const remote_pr_open Bool)
+(declare-const gh_other_error Bool)
+
+(define-fun trust_ok () Bool
+  (can_trust_tracked_pr resumed open_prs_mode pr_existed pr_status pr_has_url
+                        repo_path_match pr_has_verified_inputs pr_inputs_match
+                        base_is_ancestor branch_verified))
+
+(define-fun pr_res () Int
+  (open_pr_outcome existing_same_repo existing_has_url remote_pr_open gh_other_error))
+
+(assert (not
+  (and
+    ; W2/W3: legacy PR without verified_inputs or with mismatched migration inputs is never trusted.
+    (=> (or (not pr_has_verified_inputs) (not pr_inputs_match)) (not trust_ok))
+    ; W6: a PR commit that does not descend from the step's base branch is never trusted.
+    (=> (not base_is_ancestor) (not trust_ok))
+    ; W1/F5: repo_path mismatch or unverified branch is never trusted.
+    (=> (or (not repo_path_match) (not branch_verified)) (not trust_ok))
+    ; W1: merged or closed remote PR (remote_pr_open = false) never reuses old URL and opens a new PR.
+    (=> (and (not remote_pr_open) (not gh_other_error)) (= pr_res 1))
+    (=> (not remote_pr_open) (not (= pr_res 2)))
+    ; W1 Input C: mismatched repo_path never reuses another repo's PR URL.
+    (=> (not existing_same_repo) (not (= pr_res 2)))
+    ; Fail-closed on untracked already-exists or any other gh error.
+    (=> gh_other_error (= pr_res 0))
+    (=> (and remote_pr_open (or (not existing_same_repo) (not existing_has_url))) (= pr_res 0)))))
+(check-sat)
+(pop)

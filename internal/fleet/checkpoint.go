@@ -437,10 +437,28 @@ func writeConfinedArtifact(stateDir, relPath string, data []byte) error {
 	return nil
 }
 
-// MatchesMigrationInputs reports whether two RepoResumeKey values describe the exact same
-// committed git base/HEAD state, policy/tool identity, and static plan/remediation inputs.
-// Untracked working-tree files do not invalidate committed migration branches built in isolated worktrees.
-func (k RepoResumeKey) MatchesMigrationInputs(other RepoResumeKey) bool {
+// MigrationInputs extracts the committed migration-input key from a RepoResumeKey.
+func (k RepoResumeKey) MigrationInputs() MigrationInputKey {
+	return MigrationInputKey{
+		RepoPath:       k.RepoPath,
+		BaseBranch:     k.BaseBranch,
+		BaseBranchSHA:  k.BaseBranchSHA,
+		Policy:         k.Policy,
+		PolicyDigest:   k.PolicyDigest,
+		HeadSHA:        k.HeadSHA,
+		TreeSHA:        k.TreeSHA,
+		ToolVersion:    k.ToolVersion,
+		IncludeTests:   k.IncludeTests,
+		UseAuditState:  k.UseAuditState,
+		Targets:        canonicalTargetFilters(k.Targets),
+		FeedbackHash:   k.FeedbackHash,
+		AuditStateHash: k.AuditStateHash,
+	}
+}
+
+// Matches reports whether two MigrationInputKey values describe the exact same committed
+// git base/HEAD state, policy/tool identity, and static plan/remediation inputs.
+func (k MigrationInputKey) Matches(other MigrationInputKey) bool {
 	if k.RepoPath == "" || k.RepoPath != other.RepoPath {
 		return false
 	}
@@ -474,6 +492,13 @@ func (k RepoResumeKey) MatchesMigrationInputs(other RepoResumeKey) bool {
 	return slices.Equal(canonicalTargetFilters(k.Targets), canonicalTargetFilters(other.Targets))
 }
 
+// MatchesMigrationInputs reports whether two RepoResumeKey values describe the exact same
+// committed git base/HEAD state, policy/tool identity, and static plan/remediation inputs.
+// Untracked working-tree files do not invalidate committed migration branches built in isolated worktrees.
+func (k RepoResumeKey) MatchesMigrationInputs(other RepoResumeKey) bool {
+	return k.MigrationInputs().Matches(other.MigrationInputs())
+}
+
 // Matches reports whether two RepoResumeKey values describe identical inputs across
 // working-tree content, scanning, endpoint discovery/probing, planning, and migration.
 func (k RepoResumeKey) Matches(other RepoResumeKey) bool {
@@ -483,7 +508,7 @@ func (k RepoResumeKey) Matches(other RepoResumeKey) bool {
 	if k.ContentDigest == "" || k.ContentDigest != other.ContentDigest {
 		return false
 	}
-	if k.ProbeLive && k.ProbeTimeoutMS != other.ProbeTimeoutMS {
+	if k.ProbeLive && k.ProbeTimeoutNS != other.ProbeTimeoutNS {
 		return false
 	}
 	return k.SaveAuditState == other.SaveAuditState &&
@@ -594,7 +619,8 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 		c.PRs = map[string]TrackedPR{}
 	}
 	prev, existed := c.PRs[pr.Key]
-	if existed {
+	sameRepoPath := prev.RepoPath == "" || pr.RepoPath == "" || prev.RepoPath == pr.RepoPath
+	if existed && sameRepoPath {
 		if pr.RepoPath == "" {
 			pr.RepoPath = prev.RepoPath
 		}
@@ -613,6 +639,10 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 		if pr.VerifiedTreeSHA == "" {
 			pr.VerifiedTreeSHA = prev.VerifiedTreeSHA
 		}
+		if pr.VerifiedInputs == nil && prev.VerifiedInputs != nil && (pr.CommitSHA == "" || pr.CommitSHA == prev.CommitSHA) {
+			cp := *prev.VerifiedInputs
+			pr.VerifiedInputs = &cp
+		}
 		if pr.PRURL == "" && prev.PRURL != "" {
 			pr.PRURL = prev.PRURL
 		}
@@ -623,7 +653,7 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 	if pr.Status == PRStatusOpened && strings.TrimSpace(pr.PRURL) == "" {
 		return false, errors.New("tracked PR with status=opened requires non-empty pr_url")
 	}
-	wasOpened := existed && prev.Status == PRStatusOpened
+	wasOpened := existed && sameRepoPath && prev.Status == PRStatusOpened
 	c.PRs[pr.Key] = pr
 	return pr.Status == PRStatusOpened && !wasOpened, nil
 }

@@ -32,7 +32,7 @@ import (
 const (
 	installGateStepID       = "install-gate"
 	installGateBranch       = "pqc/install-gate"
-	maxRepoContentFileBytes = 2 * 1024 * 1024
+	maxRepoContentFileBytes = 64 * 1024 * 1024
 )
 
 var (
@@ -198,18 +198,16 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 
 	// Stage 1: Factual tier (scan + CBOM/SARIF + probe --discover / optional live probe + plan).
 	type repoWork struct {
-		target                RepoTarget
-		pol                   policy.Policy
-		headSHA               string
-		scanRes               *model.ScanResult
-		remPlan               *plan.Plan
-		repoSteps             []plan.Step
-		skipped               bool
-		hasError              bool
-		priorStalled          bool
-		priorMatchedContext   bool
-		priorMatchedMigration bool
-		priorUpgradeCandidate bool
+		target       RepoTarget
+		pol          policy.Policy
+		headSHA      string
+		migKey       MigrationInputKey
+		scanRes      *model.ScanResult
+		remPlan      *plan.Plan
+		repoSteps    []plan.Step
+		skipped      bool
+		hasError     bool
+		priorStalled bool
 	}
 	works := make([]repoWork, 0, len(targets))
 	stage1Failed := false
@@ -246,8 +244,6 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		priorRC, hadPrior := priorRepos[tgt.ID]
 		priorMatchedMigration := hadPrior && priorRC.ResumeKey != nil && priorRC.ResumeKey.MatchesMigrationInputs(curKey)
 		priorMatchedContext := resumed && priorMatchedMigration
-		priorUpgradeCandidate := resumed && hadPrior && headSHA != "" &&
-			priorRC.HeadSHA == headSHA && priorRC.Policy == tgt.Policy && priorRC.BaseBranch == tgt.BaseBranch
 		priorStalled := resumed && priorMatchedMigration &&
 			(priorRC.StalledHeadSHA == headSHA || priorRC.Status == RepoPlateau || priorRC.Status == RepoFailed)
 
@@ -461,16 +457,14 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		}
 
 		works = append(works, repoWork{
-			target:                tgt,
-			pol:                   pol,
-			headSHA:               headSHA,
-			scanRes:               scanRes,
-			remPlan:               remPlan,
-			repoSteps:             repoSteps,
-			priorStalled:          priorStalled,
-			priorMatchedContext:   priorMatchedContext,
-			priorMatchedMigration: priorMatchedMigration,
-			priorUpgradeCandidate: priorUpgradeCandidate,
+			target:       tgt,
+			pol:          pol,
+			headSHA:      headSHA,
+			migKey:       curKey.MigrationInputs(),
+			scanRes:      scanRes,
+			remPlan:      remPlan,
+			repoSteps:    repoSteps,
+			priorStalled: priorStalled,
 		})
 	}
 
@@ -556,9 +550,8 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			effMaxWave := effectiveMaxWave(opts.Budget.MaxWave, w.target.Wave)
 			migSum, finalStatus, ranStep, detailMsg, migErr := executeBudgetedRepoMigration(
 				ctx, opts, absStateDir, ckpt, w.target, w.pol, repoSteps, effMaxWave,
-				resumed && w.priorMatchedContext,
-				!resumed && w.priorMatchedMigration,
-				w.priorUpgradeCandidate,
+				w.migKey,
+				resumed,
 				nowFn,
 			)
 			if w.priorStalled && !ranStep && migErr == nil && finalStatus == RepoBudgetDeferred {
@@ -683,9 +676,13 @@ func canSkipRepoForRun(ctx context.Context, ckpt *Checkpoint, tgt RepoTarget, cu
 		if len(prev.PlanStepBranches) != prev.PlanSteps {
 			return false
 		}
+		curMigKey := curKey.MigrationInputs()
 		for stepID, wantBranch := range prev.PlanStepBranches {
 			pr, ok := ckpt.PRs[PRKey(tgt.ID, stepID)]
 			if !ok || !trackedBranchVerified(ctx, tgt.Path, pr, wantBranch, opts.OpenPRs, true) {
+				return false
+			}
+			if !trackedPRMatchesInputs(ctx, tgt.Path, pr, pr.BaseBranch, curMigKey) {
 				return false
 			}
 		}
@@ -695,12 +692,18 @@ func canSkipRepoForRun(ctx context.Context, ckpt *Checkpoint, tgt RepoTarget, cu
 			if !ok || !trackedBranchVerified(ctx, tgt.Path, prevGate, installGateBranch, opts.OpenPRs, false) {
 				return false
 			}
+			if !trackedPRMatchesInputs(ctx, tgt.Path, prevGate, tgt.BaseBranch, curMigKey) {
+				return false
+			}
 		}
 	}
 	return true
 }
 
 func trackedBranchVerified(ctx context.Context, repoRoot string, pr TrackedPR, wantBranch string, requireOpened, requireTreeSHA bool) bool {
+	if pr.RepoPath != "" && pr.RepoPath != repoRoot {
+		return false
+	}
 	if pr.Branch == "" || (wantBranch != "" && pr.Branch != wantBranch) {
 		return false
 	}
@@ -716,7 +719,33 @@ func trackedBranchVerified(ctx context.Context, repoRoot string, pr TrackedPR, w
 	if requireTreeSHA && strings.TrimSpace(pr.VerifiedTreeSHA) == "" {
 		return false
 	}
-	return gitBranchMatchesCommit(ctx, repoRoot, pr.Branch, pr.CommitSHA, pr.VerifiedTreeSHA)
+	if !gitBranchMatchesCommit(ctx, repoRoot, pr.Branch, pr.CommitSHA, pr.VerifiedTreeSHA) {
+		return false
+	}
+	if requireOpened && gitHasRemote(ctx, repoRoot, "origin") {
+		remoteSHA, exists := gitLSRemoteBranch(ctx, repoRoot, "origin", pr.Branch)
+		if !exists || remoteSHA != pr.CommitSHA {
+			return false
+		}
+	}
+	return true
+}
+
+func trackedPRMatchesInputs(ctx context.Context, repoRoot string, pr TrackedPR, baseBranch string, want MigrationInputKey) bool {
+	if pr.RepoPath != "" && pr.RepoPath != repoRoot {
+		return false
+	}
+	if pr.VerifiedInputs == nil || !pr.VerifiedInputs.Matches(want) {
+		return false
+	}
+	if strings.TrimSpace(baseBranch) == "" {
+		baseBranch = pr.BaseBranch
+	}
+	baseSHA := gitRevParse(ctx, repoRoot, baseBranch+"^{commit}")
+	if baseSHA == "" || !gitIsAncestor(ctx, repoRoot, baseSHA, pr.CommitSHA) {
+		return false
+	}
+	return true
 }
 
 func executableRepoSteps(steps []plan.Step, targetFilters []string) []plan.Step {
@@ -841,9 +870,8 @@ func executeBudgetedRepoMigration(
 	pol policy.Policy,
 	repoSteps []plan.Step,
 	effMaxWave int,
-	canTrustPriorPRs bool,
-	reuseVerifiedOpenedPRs bool,
-	keepUpgradedOpenPRs bool,
+	curMigKey MigrationInputKey,
+	resumed bool,
 	nowFn func() time.Time,
 ) (*MigrateSummary, RepoStatus, bool, string, error) {
 	var (
@@ -861,13 +889,12 @@ func executeBudgetedRepoMigration(
 		verifiedIDs       = map[string]bool{}
 	)
 
-	// Pre-populate already-verified steps on --resume when the repo's migration inputs match
-	// the prior checkpoint and refs/heads/<branch> still matches the verified commit and tree SHAs.
-	// On non-resume --open-prs reruns or tool upgrades against the same repo HEAD/policy/base,
-	// keep an already-opened PR whose local branch still matches its verified commit/tree above
-	// the current base branch rather than duplicating gh pr create or force-pushing unnecessarily.
-	allowOpenPRKeep := opts.OpenPRs && (reuseVerifiedOpenedPRs || keepUpgradedOpenPRs)
-	if !opts.DryRun && (canTrustPriorPRs || allowOpenPRKeep) {
+	// Pre-populate already-verified steps only when the tracked PR itself records the exact
+	// matching migration inputs for this repo, descends from the step's current base branch,
+	// and matches both the local branch (commit + verified tree) and origin (under --open-prs).
+	// On non-resume --open-prs reruns, reuse only already-opened PRs that satisfy all of those
+	// checks so cumulative --max-open-prs bounds hold without duplicating PRs.
+	if !opts.DryRun && (resumed || opts.OpenPRs) {
 		plannedIDs := make(map[string]bool, len(repoSteps))
 		for _, s := range repoSteps {
 			plannedIDs[s.ID] = true
@@ -888,14 +915,11 @@ func executeBudgetedRepoMigration(
 			if !ok {
 				continue
 			}
-			if !canTrustPriorPRs {
-				if prevPR.Status != PRStatusOpened || strings.TrimSpace(prevPR.PRURL) == "" {
-					continue
-				}
-				baseSHA := gitRevParse(ctx, tgt.Path, step.BaseBranch+"^{commit}")
-				if baseSHA == "" || !gitIsAncestor(ctx, tgt.Path, baseSHA, prevPR.CommitSHA) {
-					continue
-				}
+			if !resumed && (prevPR.Status != PRStatusOpened || strings.TrimSpace(prevPR.PRURL) == "") {
+				continue
+			}
+			if !trackedPRMatchesInputs(ctx, tgt.Path, prevPR, step.BaseBranch, curMigKey) {
+				continue
 			}
 			if trackedBranchVerified(ctx, tgt.Path, prevPR, step.Branch, opts.OpenPRs, true) {
 				verifiedIDs[step.ID] = true
@@ -906,14 +930,12 @@ func executeBudgetedRepoMigration(
 	gateKey := PRKey(tgt.ID, installGateStepID)
 	if !opts.InstallGate || opts.DryRun {
 		gateHandled = true
-	} else if canTrustPriorPRs || allowOpenPRKeep {
+	} else if resumed || opts.OpenPRs {
 		if prevGate, ok := ckpt.PRs[gateKey]; ok {
-			gateEligible := canTrustPriorPRs
-			if !gateEligible && prevGate.Status == PRStatusOpened && strings.TrimSpace(prevGate.PRURL) != "" {
-				baseSHA := gitRevParse(ctx, tgt.Path, tgt.BaseBranch+"^{commit}")
-				gateEligible = baseSHA != "" && gitIsAncestor(ctx, tgt.Path, baseSHA, prevGate.CommitSHA)
-			}
-			if gateEligible && trackedBranchVerified(ctx, tgt.Path, prevGate, installGateBranch, opts.OpenPRs, false) {
+			gateEligible := resumed || (prevGate.Status == PRStatusOpened && strings.TrimSpace(prevGate.PRURL) != "")
+			if gateEligible &&
+				trackedPRMatchesInputs(ctx, tgt.Path, prevGate, tgt.BaseBranch, curMigKey) &&
+				trackedBranchVerified(ctx, tgt.Path, prevGate, installGateBranch, opts.OpenPRs, false) {
 				gateHandled = true
 			}
 		}
@@ -931,7 +953,7 @@ func executeBudgetedRepoMigration(
 	if !gateHandled && hasInWaveStep {
 		if opts.OpenPRs && opts.Budget.MaxOpenPRs > 0 {
 			prevGate, existed := ckpt.PRs[gateKey]
-			alreadyOpened := existed && prevGate.Status == PRStatusOpened
+			alreadyOpened := existed && prevGate.Status == PRStatusOpened && prevGate.RepoPath == tgt.Path
 			if !alreadyOpened && (ckpt.CountOpenedPRs() >= opts.Budget.MaxOpenPRs || ckpt.Usage.PRsOpened >= opts.Budget.MaxOpenPRs) {
 				return nil, RepoBudgetDeferred, false, "", nil
 			}
@@ -939,6 +961,7 @@ func executeBudgetedRepoMigration(
 		var existingGatePRs map[string]migrate.ExistingPR
 		if opts.OpenPRs {
 			if prevGate, existed := ckpt.PRs[gateKey]; existed &&
+				prevGate.RepoPath == tgt.Path &&
 				prevGate.Status == PRStatusOpened &&
 				strings.TrimSpace(prevGate.PRURL) != "" &&
 				prevGate.Branch == installGateBranch {
@@ -979,10 +1002,11 @@ func executeBudgetedRepoMigration(
 		gateStatus := PRStatusLocalBranch
 		if strings.TrimSpace(gateRep.InstallGatePRURL) != "" {
 			gateStatus = PRStatusOpened
-		} else if prevGate, existed := ckpt.PRs[gateKey]; existed && prevGate.Status == PRStatusOpened {
+		} else if prevGate, existed := ckpt.PRs[gateKey]; existed && prevGate.Status == PRStatusOpened && prevGate.RepoPath == tgt.Path {
 			gateStatus = PRStatusOpened
 		}
 		gateTreeSHA := gitRevParse(ctx, tgt.Path, "refs/heads/"+gateBranch+"^{tree}")
+		gateInputs := curMigKey
 		newlyOpened, upErr := ckpt.UpsertPR(TrackedPR{
 			RepoID:          tgt.ID,
 			RepoPath:        tgt.Path,
@@ -992,6 +1016,7 @@ func executeBudgetedRepoMigration(
 			BaseBranch:      tgt.BaseBranch,
 			CommitSHA:       gateRep.InstallGateCommitSHA,
 			VerifiedTreeSHA: gateTreeSHA,
+			VerifiedInputs:  &gateInputs,
 			PRURL:           gateRep.InstallGatePRURL,
 			Status:          gateStatus,
 			UpdatedAt:       nowFn().UTC().Format(time.RFC3339),
@@ -1040,7 +1065,7 @@ func executeBudgetedRepoMigration(
 		if opts.OpenPRs && !opts.DryRun && opts.Budget.MaxOpenPRs > 0 {
 			key := PRKey(tgt.ID, step.ID)
 			prev, existed := ckpt.PRs[key]
-			alreadyOpened := existed && prev.Status == PRStatusOpened
+			alreadyOpened := existed && prev.Status == PRStatusOpened && prev.RepoPath == tgt.Path
 			if !alreadyOpened && (ckpt.CountOpenedPRs() >= opts.Budget.MaxOpenPRs || ckpt.Usage.PRsOpened >= opts.Budget.MaxOpenPRs) {
 				deferredAny = true
 				break
@@ -1051,6 +1076,7 @@ func executeBudgetedRepoMigration(
 		if opts.OpenPRs && !opts.DryRun {
 			key := PRKey(tgt.ID, step.ID)
 			if prevPR, existed := ckpt.PRs[key]; existed &&
+				prevPR.RepoPath == tgt.Path &&
 				prevPR.Status == PRStatusOpened &&
 				strings.TrimSpace(prevPR.PRURL) != "" &&
 				prevPR.Branch == step.Branch {
@@ -1117,9 +1143,10 @@ func executeBudgetedRepoMigration(
 				prStatus := PRStatusLocalBranch
 				if strings.TrimSpace(sr.PRURL) != "" {
 					prStatus = PRStatusOpened
-				} else if prev, existed := ckpt.PRs[key]; existed && prev.Status == PRStatusOpened {
+				} else if prev, existed := ckpt.PRs[key]; existed && prev.Status == PRStatusOpened && prev.RepoPath == tgt.Path {
 					prStatus = PRStatusOpened
 				}
+				stepInputs := curMigKey
 				newlyOpened, upErr := ckpt.UpsertPR(TrackedPR{
 					RepoID:          tgt.ID,
 					RepoPath:        tgt.Path,
@@ -1129,6 +1156,7 @@ func executeBudgetedRepoMigration(
 					BaseBranch:      sr.BaseBranch,
 					CommitSHA:       sr.CommitSHA,
 					VerifiedTreeSHA: sr.VerifiedTreeSHA,
+					VerifiedInputs:  &stepInputs,
 					PRURL:           sr.PRURL,
 					Status:          prStatus,
 					UpdatedAt:       nowFn().UTC().Format(time.RFC3339),
@@ -1291,12 +1319,9 @@ type repoWorktreeState struct {
 }
 
 func buildRepoResumeKey(tgt RepoTarget, pol policy.Policy, wt repoWorktreeState, toolID string, opts Options) RepoResumeKey {
-	var probeTimeoutMS int64
+	var probeTimeoutNS int64
 	if opts.ProbeLive {
-		probeTimeoutMS = opts.ProbeTimeout.Milliseconds()
-		if opts.ProbeTimeout > 0 && probeTimeoutMS == 0 {
-			probeTimeoutMS = opts.ProbeTimeout.Nanoseconds()
-		}
+		probeTimeoutNS = opts.ProbeTimeout.Nanoseconds()
 	}
 	return RepoResumeKey{
 		RepoPath:          tgt.Path,
@@ -1314,7 +1339,7 @@ func buildRepoResumeKey(tgt RepoTarget, pol policy.Policy, wt repoWorktreeState,
 		DiscoverEndpoints: opts.DiscoverEndpoints,
 		ProbeLive:         opts.ProbeLive,
 		ProbeInsecure:     opts.ProbeInsecure,
-		ProbeTimeoutMS:    probeTimeoutMS,
+		ProbeTimeoutNS:    probeTimeoutNS,
 		Targets:           canonicalTargetFilters(tgt.Targets),
 		FeedbackHash:      wt.FeedbackHash,
 		AuditStateHash:    wt.AuditStateHash,
@@ -1432,6 +1457,28 @@ func gitIsAncestor(ctx context.Context, repoRoot, ancestor, descendant string) b
 	return gitutil.Command(ctx, repoRoot, "merge-base", "--is-ancestor", ancestor, descendant).Run() == nil
 }
 
+func gitHasRemote(ctx context.Context, repoRoot, remote string) bool {
+	return gitutil.Command(ctx, repoRoot, "remote", "get-url", remote).Run() == nil
+}
+
+func gitLSRemoteBranch(ctx context.Context, repoRoot, remote, branch string) (string, bool) {
+	if err := validateBranchName(branch); err != nil {
+		return "", false
+	}
+	ref := "refs/heads/" + branch
+	out, err := gitutil.Command(ctx, repoRoot, "ls-remote", "--heads", remote, ref).Output()
+	if err != nil {
+		return "", false
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[1] == ref {
+			return fields[0], true
+		}
+	}
+	return "", false
+}
+
 func inspectRepoWorktree(ctx context.Context, repoRoot, baseBranch string, now time.Time) repoWorktreeState {
 	headSHA := gitRevParse(ctx, repoRoot, "HEAD^{commit}")
 	treeSHA := gitRevParse(ctx, repoRoot, "HEAD^{tree}")
@@ -1498,37 +1545,81 @@ func computeRepoContentDigest(repoRoot string) (string, bool) {
 		return entries[i].rel < entries[j].rel
 	})
 
+	absRootReal, realErr := filepath.EvalSymlinks(absRoot)
+	if realErr != nil {
+		absRootReal = absRoot
+	}
+	realRoot, realRootErr := os.OpenRoot(absRootReal)
+	if realRootErr != nil {
+		return "", false
+	}
+	defer func() { _ = realRoot.Close() }()
+
 	h := sha256.New()
 	for _, e := range entries {
 		_, _ = io.WriteString(h, e.rel)
 		_, _ = io.WriteString(h, "\x00")
 		if e.isSymlink {
-			target, linkErr := os.Readlink(filepath.Join(absRoot, filepath.FromSlash(e.rel)))
+			linkFull := filepath.Join(absRoot, filepath.FromSlash(e.rel))
+			target, linkErr := os.Readlink(linkFull)
 			if linkErr != nil {
 				return "", false
 			}
 			_, _ = io.WriteString(h, "L\x00")
 			_, _ = io.WriteString(h, target)
 			_, _ = io.WriteString(h, "\x00")
+			resolved, evalErr := filepath.EvalSymlinks(linkFull)
+			if errors.Is(evalErr, os.ErrNotExist) {
+				_, _ = io.WriteString(h, "LB\x00")
+				continue
+			}
+			if evalErr != nil {
+				return "", false
+			}
+			relTarget, relErr := filepath.Rel(absRootReal, resolved)
+			if relErr != nil || relTarget == ".." || strings.HasPrefix(relTarget, ".."+string(filepath.Separator)) {
+				return "", false
+			}
+			relTargetSlash := filepath.ToSlash(relTarget)
+			if relTargetSlash == "." {
+				return "", false
+			}
+			targetInfo, statErr := realRoot.Lstat(relTargetSlash)
+			if statErr != nil || !targetInfo.Mode().IsRegular() {
+				return "", false
+			}
+			if !hashConfinedRegularStream(h, realRoot, relTargetSlash, targetInfo.Size(), "LT") {
+				return "", false
+			}
 			continue
 		}
 		info, statErr := root.Lstat(e.rel)
 		if statErr != nil || !info.Mode().IsRegular() {
 			return "", false
 		}
-		if info.Size() > maxRepoContentFileBytes {
-			_, _ = fmt.Fprintf(h, "B\x00%d\x00", info.Size())
-			continue
-		}
-		data, readErr := root.ReadFile(e.rel)
-		if readErr != nil {
+		if !hashConfinedRegularStream(h, root, e.rel, info.Size(), "F") {
 			return "", false
 		}
-		_, _ = fmt.Fprintf(h, "F\x00%d\x00", len(data))
-		_, _ = h.Write(data)
-		_, _ = io.WriteString(h, "\x00")
 	}
 	return hex.EncodeToString(h.Sum(nil)), true
+}
+
+func hashConfinedRegularStream(h io.Writer, root *os.Root, rel string, expectedSize int64, tag string) bool {
+	if expectedSize < 0 || expectedSize > maxRepoContentFileBytes {
+		return false
+	}
+	f, err := root.Open(rel)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	_, _ = fmt.Fprintf(h, "%s\x00%d\x00", tag, expectedSize)
+	n, copyErr := io.Copy(h, io.LimitReader(f, maxRepoContentFileBytes+1))
+	if copyErr != nil || n != expectedSize {
+		return false
+	}
+	_, _ = io.WriteString(h, "\x00")
+	return true
 }
 
 func hashConfinedFeedback(repoRoot string, now time.Time) (string, bool) {

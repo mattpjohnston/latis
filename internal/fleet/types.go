@@ -155,6 +155,24 @@ type MigrateSummary struct {
 	ReportPath    string `json:"report_path,omitempty"`
 }
 
+// MigrationInputKey captures the exact committed git, policy, tool, option, target, and
+// waiver/audit inputs that determine whether a verified remediation step or gate PR remains valid.
+type MigrationInputKey struct {
+	RepoPath       string   `json:"repo_path,omitempty"`
+	BaseBranch     string   `json:"base_branch,omitempty"`
+	BaseBranchSHA  string   `json:"base_branch_sha,omitempty"`
+	Policy         string   `json:"policy,omitempty"`
+	PolicyDigest   string   `json:"policy_digest,omitempty"`
+	HeadSHA        string   `json:"head_sha,omitempty"`
+	TreeSHA        string   `json:"tree_sha,omitempty"`
+	ToolVersion    string   `json:"tool_version,omitempty"`
+	IncludeTests   bool     `json:"include_tests,omitempty"`
+	UseAuditState  bool     `json:"use_audit_state,omitempty"`
+	Targets        []string `json:"targets,omitempty"`
+	FeedbackHash   string   `json:"feedback_hash,omitempty"`
+	AuditStateHash string   `json:"audit_state_hash,omitempty"`
+}
+
 // RepoResumeKey captures every deterministic input that can change a repository's
 // scan, endpoint discovery/probe, remediation plan, or migration outcome.
 type RepoResumeKey struct {
@@ -173,7 +191,7 @@ type RepoResumeKey struct {
 	DiscoverEndpoints bool     `json:"discover_endpoints,omitempty"`
 	ProbeLive         bool     `json:"probe_live,omitempty"`
 	ProbeInsecure     bool     `json:"probe_insecure,omitempty"`
-	ProbeTimeoutMS    int64    `json:"probe_timeout_ms,omitempty"`
+	ProbeTimeoutNS    int64    `json:"probe_timeout_ns,omitempty"`
 	Targets           []string `json:"targets,omitempty"`
 	FeedbackHash      string   `json:"feedback_hash,omitempty"`
 	AuditStateHash    string   `json:"audit_state_hash,omitempty"`
@@ -204,18 +222,19 @@ type RepoCheckpoint struct {
 
 // TrackedPR records one verified remediation branch or pull request tracked centrally across the fleet.
 type TrackedPR struct {
-	Key             string   `json:"key"`
-	RepoID          string   `json:"repo_id"`
-	RepoPath        string   `json:"repo_path"`
-	StepID          string   `json:"step_id"`
-	Wave            int      `json:"wave"`
-	Branch          string   `json:"branch"`
-	BaseBranch      string   `json:"base_branch"`
-	CommitSHA       string   `json:"commit_sha,omitempty"`
-	VerifiedTreeSHA string   `json:"verified_tree_sha,omitempty"`
-	PRURL           string   `json:"pr_url,omitempty"`
-	Status          PRStatus `json:"status"`
-	UpdatedAt       string   `json:"updated_at"`
+	Key             string             `json:"key"`
+	RepoID          string             `json:"repo_id"`
+	RepoPath        string             `json:"repo_path"`
+	StepID          string             `json:"step_id"`
+	Wave            int                `json:"wave"`
+	Branch          string             `json:"branch"`
+	BaseBranch      string             `json:"base_branch"`
+	CommitSHA       string             `json:"commit_sha,omitempty"`
+	VerifiedTreeSHA string             `json:"verified_tree_sha,omitempty"`
+	VerifiedInputs  *MigrationInputKey `json:"verified_inputs,omitempty"`
+	PRURL           string             `json:"pr_url,omitempty"`
+	Status          PRStatus           `json:"status"`
+	UpdatedAt       string             `json:"updated_at"`
 }
 
 // RollupArtifacts holds the multi-repo CycloneDX estate rollup and DuckDB SQL paths.
