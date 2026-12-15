@@ -210,6 +210,58 @@ func TestCLIFleet(t *testing.T) {
 		if len(prsList) != 2 {
 			t.Fatalf("expected 2 local_branch PRs after resume, got %+v", prsList)
 		}
+
+		// Plain non-resume inventory run against the same state-dir preserves tracked PRs (F4).
+		invRes := runLatis(t, workDir, "fleet", "run",
+			"--repos", repoNginx+","+repoSSH,
+			"--state-dir", stateDir,
+		)
+		assertExitCode(t, invRes, 0)
+		prsAfterInv := runLatis(t, workDir, "fleet", "prs", "--state-dir", stateDir, "--status", "local_branch")
+		assertExitCode(t, prsAfterInv, 0)
+		var prsAfterList []struct {
+			RepoID string `json:"repo_id"`
+			Status string `json:"status"`
+		}
+		if err := json.Unmarshal([]byte(prsAfterInv.stdout), &prsAfterList); err != nil {
+			t.Fatalf("parse fleet prs JSON after inventory: %v\n%s", err, prsAfterInv.stdout)
+		}
+		if len(prsAfterList) != 2 {
+			t.Fatalf("expected non-resume inventory run to preserve 2 tracked PRs, got %+v", prsAfterList)
+		}
+	})
+
+	t.Run("resume_rescans_dirty_worktree_cli_e2e", func(t *testing.T) {
+		repoDirty := filepath.Join(workDir, "cli-dirty")
+		mustDirty := initTestGitRepo(t, repoDirty)
+		writeTestFile(t, repoDirty, "main.go", "package main\n\nfunc main() {}\n")
+		mustDirty("add", ".")
+		mustDirty("commit", "-m", "initial")
+
+		stateDir := filepath.Join(workDir, "dirty-state")
+		res1 := runLatis(t, workDir, "fleet", "run", "--repos", repoDirty, "--state-dir", stateDir, "--discover=false")
+		assertExitCode(t, res1, 0)
+
+		writeTestFile(t, repoDirty, "sshd_config", "KexAlgorithms curve25519-sha256,diffie-hellman-group14-sha1\nCiphers aes128-cbc\n")
+		res2 := runLatis(t, workDir, "fleet", "run", "--repos", repoDirty, "--state-dir", stateDir, "--discover=false", "--resume")
+		assertExitCode(t, res2, 0)
+
+		var rep struct {
+			Repos []struct {
+				ResumedFromCache bool `json:"resumed_from_cache"`
+				Scan             *struct {
+					ActiveFindings int `json:"active_findings"`
+					ErrorFindings  int `json:"error_findings"`
+				} `json:"scan"`
+			} `json:"repos"`
+		}
+		if err := json.Unmarshal([]byte(res2.stdout), &rep); err != nil {
+			t.Fatalf("parse resumed JSON: %v\n%s", err, res2.stdout)
+		}
+		if len(rep.Repos) != 1 || rep.Repos[0].ResumedFromCache || rep.Repos[0].Scan == nil ||
+			rep.Repos[0].Scan.ActiveFindings != 2 || rep.Repos[0].Scan.ErrorFindings != 1 {
+			t.Fatalf("expected dirty worktree CLI --resume to rescan and find 2 active (1 error), got %s", res2.stdout)
+		}
 	})
 
 	t.Run("boundary_errors_exit_2", func(t *testing.T) {

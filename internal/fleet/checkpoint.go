@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -436,11 +437,69 @@ func writeConfinedArtifact(stateDir, relPath string, data []byte) error {
 	return nil
 }
 
+// MatchesMigrationInputs reports whether two RepoResumeKey values describe the exact same
+// clean git repository state, policy/tool identity, and static scan/plan/remediation inputs.
+func (k RepoResumeKey) MatchesMigrationInputs(other RepoResumeKey) bool {
+	if !k.WorktreeClean || !other.WorktreeClean {
+		return false
+	}
+	if k.RepoPath == "" || k.RepoPath != other.RepoPath {
+		return false
+	}
+	if k.BaseBranch == "" || k.BaseBranch != other.BaseBranch {
+		return false
+	}
+	if k.Policy == "" || k.Policy != other.Policy {
+		return false
+	}
+	if k.PolicyDigest == "" || k.PolicyDigest != other.PolicyDigest {
+		return false
+	}
+	if k.HeadSHA == "" || k.HeadSHA != other.HeadSHA {
+		return false
+	}
+	if k.TreeSHA == "" || k.TreeSHA != other.TreeSHA {
+		return false
+	}
+	if k.ToolVersion == "" || k.ToolVersion != other.ToolVersion {
+		return false
+	}
+	if k.IncludeTests != other.IncludeTests || k.UseAuditState != other.UseAuditState {
+		return false
+	}
+	if k.FeedbackHash != other.FeedbackHash || k.AuditStateHash != other.AuditStateHash {
+		return false
+	}
+	return slices.Equal(canonicalTargetFilters(k.Targets), canonicalTargetFilters(other.Targets))
+}
+
+// Matches reports whether two RepoResumeKey values describe identical inputs across
+// scanning, endpoint discovery/probing, planning, and migration.
+func (k RepoResumeKey) Matches(other RepoResumeKey) bool {
+	if !k.MatchesMigrationInputs(other) {
+		return false
+	}
+	return k.SaveAuditState == other.SaveAuditState &&
+		k.DiscoverEndpoints == other.DiscoverEndpoints &&
+		k.ProbeLive == other.ProbeLive &&
+		k.ProbeInsecure == other.ProbeInsecure
+}
+
+func canonicalTargetFilters(raw []string) []string {
+	norm := normalizeTargetFilters(raw)
+	if len(norm) == 0 {
+		return nil
+	}
+	slices.Sort(norm)
+	return slices.Compact(norm)
+}
+
 // CanSkipRepo reports whether repoID can be safely skipped during a --resume run.
 // A repository is only skippable when it previously reached RepoCompleted under the exact
-// same git HEAD SHA and policy profile, its CBOM artifact still exists inside stateDir,
-// and (when migrateEnabled is true) it already completed migration or had zero repo steps.
-func (c *Checkpoint) CanSkipRepo(repoID, headSHA, policyName, stateDir string, migrateEnabled bool) bool {
+// same clean git tree, policy, options, targets, and tool identity, its confined artifacts
+// still exist inside stateDir, and (when migrateEnabled is true) it already completed
+// non-dry-run migration or had zero repo steps.
+func (c *Checkpoint) CanSkipRepo(repoID, stateDir string, key RepoResumeKey, migrateEnabled bool) bool {
 	if c == nil || len(c.Repos) == 0 {
 		return false
 	}
@@ -451,17 +510,25 @@ func (c *Checkpoint) CanSkipRepo(repoID, headSHA, policyName, stateDir string, m
 	if prev.Status != RepoCompleted {
 		return false
 	}
-	if prev.Policy != policyName {
+	if prev.ResumeKey == nil || !prev.ResumeKey.Matches(key) {
 		return false
 	}
-	// Require matching non-empty git HEAD SHA so uncommitted or moved checkouts always rescan.
-	if headSHA == "" || prev.HeadSHA == "" || prev.HeadSHA != headSHA {
+	if prev.Policy != key.Policy || prev.BaseBranch != key.BaseBranch {
+		return false
+	}
+	if key.HeadSHA == "" || prev.HeadSHA == "" || prev.HeadSHA != key.HeadSHA {
 		return false
 	}
 	if prev.Scan == nil || prev.Scan.CBOMPath == "" {
 		return false
 	}
 	if !confinedArtifactExists(stateDir, prev.Scan.CBOMPath) {
+		return false
+	}
+	if key.DiscoverEndpoints && prev.Probe == nil {
+		return false
+	}
+	if prev.Probe != nil && prev.Probe.CBOMPath != "" && !confinedArtifactExists(stateDir, prev.Probe.CBOMPath) {
 		return false
 	}
 	if migrateEnabled && prev.PlanSteps > 0 && prev.Migrate == nil {

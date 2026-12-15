@@ -155,25 +155,49 @@ type MigrateSummary struct {
 	ReportPath    string `json:"report_path,omitempty"`
 }
 
+// RepoResumeKey captures every deterministic input that can change a repository's
+// scan, endpoint discovery/probe, remediation plan, or migration outcome.
+type RepoResumeKey struct {
+	RepoPath          string   `json:"repo_path,omitempty"`
+	BaseBranch        string   `json:"base_branch,omitempty"`
+	Policy            string   `json:"policy,omitempty"`
+	PolicyDigest      string   `json:"policy_digest,omitempty"`
+	HeadSHA           string   `json:"head_sha,omitempty"`
+	TreeSHA           string   `json:"tree_sha,omitempty"`
+	WorktreeClean     bool     `json:"worktree_clean"`
+	ToolVersion       string   `json:"tool_version,omitempty"`
+	IncludeTests      bool     `json:"include_tests,omitempty"`
+	UseAuditState     bool     `json:"use_audit_state,omitempty"`
+	SaveAuditState    bool     `json:"save_audit_state,omitempty"`
+	DiscoverEndpoints bool     `json:"discover_endpoints,omitempty"`
+	ProbeLive         bool     `json:"probe_live,omitempty"`
+	ProbeInsecure     bool     `json:"probe_insecure,omitempty"`
+	Targets           []string `json:"targets,omitempty"`
+	FeedbackHash      string   `json:"feedback_hash,omitempty"`
+	AuditStateHash    string   `json:"audit_state_hash,omitempty"`
+}
+
 // RepoCheckpoint persists the resumable per-repository orchestration state.
 type RepoCheckpoint struct {
-	RepoID           string          `json:"repo_id"`
-	RepoPath         string          `json:"repo_path"`
-	BaseBranch       string          `json:"base_branch"`
-	Policy           string          `json:"policy"`
-	Priority         int             `json:"priority,omitempty"`
-	Tags             []string        `json:"tags,omitempty"`
-	HeadSHA          string          `json:"head_sha,omitempty"`
-	StalledHeadSHA   string          `json:"stalled_head_sha,omitempty"`
-	Status           RepoStatus      `json:"status"`
-	ResumedFromCache bool            `json:"resumed_from_cache,omitempty"`
-	Scan             *ScanSummary    `json:"scan,omitempty"`
-	Probe            *ProbeSummary   `json:"probe,omitempty"`
-	PlanSteps        int             `json:"plan_steps"`
-	WaveCounts       map[int]int     `json:"wave_counts,omitempty"`
-	Migrate          *MigrateSummary `json:"migrate,omitempty"`
-	Error            string          `json:"error,omitempty"`
-	UpdatedAt        string          `json:"updated_at"`
+	RepoID           string            `json:"repo_id"`
+	RepoPath         string            `json:"repo_path"`
+	BaseBranch       string            `json:"base_branch"`
+	Policy           string            `json:"policy"`
+	Priority         int               `json:"priority,omitempty"`
+	Tags             []string          `json:"tags,omitempty"`
+	HeadSHA          string            `json:"head_sha,omitempty"`
+	StalledHeadSHA   string            `json:"stalled_head_sha,omitempty"`
+	ResumeKey        *RepoResumeKey    `json:"resume_key,omitempty"`
+	Status           RepoStatus        `json:"status"`
+	ResumedFromCache bool              `json:"resumed_from_cache,omitempty"`
+	Scan             *ScanSummary      `json:"scan,omitempty"`
+	Probe            *ProbeSummary     `json:"probe,omitempty"`
+	PlanSteps        int               `json:"plan_steps"`
+	PlanStepBranches map[string]string `json:"plan_step_branches,omitempty"`
+	WaveCounts       map[int]int       `json:"wave_counts,omitempty"`
+	Migrate          *MigrateSummary   `json:"migrate,omitempty"`
+	Error            string            `json:"error,omitempty"`
+	UpdatedAt        string            `json:"updated_at"`
 }
 
 // TrackedPR records one verified remediation branch or pull request tracked centrally across the fleet.

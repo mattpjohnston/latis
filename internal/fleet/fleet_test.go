@@ -731,13 +731,22 @@ func TestFleetWaveBudgetDeferralAndResumableCheckpoints(t *testing.T) {
 		if newHeadB == oldHeadB {
 			t.Fatal("expected repo-b HEAD to advance")
 		}
-		if ckpt3.CanSkipRepo("repo-b", newHeadB, string(policy.ProfileNSAHybrid2026), stateDir, true) {
+		if ckpt3.Repos["repo-b"].ResumeKey == nil {
+			t.Fatal("expected Pass 3 repo-b ResumeKey to be persisted")
+		}
+		baseKeyB := *ckpt3.Repos["repo-b"].ResumeKey
+		movedKeyB := baseKeyB
+		movedKeyB.HeadSHA = newHeadB
+		movedKeyB.TreeSHA = mustGit(t, repoB, "rev-parse", "HEAD^{tree}")
+		if ckpt3.CanSkipRepo("repo-b", stateDir, movedKeyB, true) {
 			t.Fatal("CanSkipRepo must return false when git HEAD changed")
 		}
-		if !ckpt3.CanSkipRepo("repo-b", oldHeadB, string(policy.ProfileNSAHybrid2026), stateDir, true) {
+		if !ckpt3.CanSkipRepo("repo-b", stateDir, baseKeyB, true) {
 			t.Fatal("CanSkipRepo should return true for matching unchanged HEAD")
 		}
-		if ckpt3.CanSkipRepo("repo-b", oldHeadB, string(policy.ProfileQuantumLeap2027), stateDir, true) {
+		polChangedKeyB := baseKeyB
+		polChangedKeyB.Policy = string(policy.ProfileQuantumLeap2027)
+		if ckpt3.CanSkipRepo("repo-b", stateDir, polChangedKeyB, true) {
 			t.Fatal("CanSkipRepo must return false when policy changed")
 		}
 
@@ -2004,8 +2013,12 @@ func TestFleetReviewHardeningRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LoadCheckpoint: %v", err)
 		}
-		headSHA := mustGit(t, repo, "rev-parse", "HEAD")
-		if ckpt.CanSkipRepo("sec-svc", headSHA, string(policy.ProfileNSAHybrid2026), stateDir, false) {
+		if ckpt.Repos["sec-svc"].ResumeKey == nil {
+			t.Fatal("expected sec-svc ResumeKey to be persisted")
+		}
+		secKey := *ckpt.Repos["sec-svc"].ResumeKey
+		secKey.HeadSHA = mustGit(t, repo, "rev-parse", "HEAD")
+		if ckpt.CanSkipRepo("sec-svc", stateDir, secKey, false) {
 			t.Fatal("CanSkipRepo must return false when cboms/ is an in-root symlink")
 		}
 		if _, err := fleet.Run(t.Context(), fleet.Options{

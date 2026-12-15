@@ -237,6 +237,30 @@ run_mutant_all \
   "./internal/fleet" \
   "-run" "TestFleetCheckpointSymlinkConfinementAndInvariants|TestFleetReviewHardeningRegressions/symlinked_parent_dir"
 
+run_mutant \
+  "fleet-resume-worktree-clean-guard" \
+  "internal/fleet/checkpoint.go" \
+  "if !k.WorktreeClean || !other.WorktreeClean {" \
+  "if false && (!k.WorktreeClean || !other.WorktreeClean) {" \
+  "./internal/fleet" \
+  "-run" "TestFleetResumeRescansDirtyWorktree"
+
+run_mutant \
+  "fleet-non-resume-pr-preserve-guard" \
+  "internal/fleet/fleet.go" \
+  "for key, pr := range loaded.PRs {" \
+  "for key, pr := range map[string]TrackedPR{} {" \
+  "./internal/fleet" \
+  "-run" "TestFleetNonResumePreservesPRTrackerAndOpenPRBudget"
+
+run_mutant \
+  "fleet-completed-branch-verify-guard" \
+  "internal/fleet/fleet.go" \
+  "if !ok || !trackedBranchVerified(ctx, tgt.Path, pr, wantBranch, opts.OpenPRs, true) {" \
+  "if !ok || (false && !trackedBranchVerified(ctx, tgt.Path, pr, wantBranch, opts.OpenPRs, true)) {" \
+  "./internal/fleet" \
+  "-run" "TestFleetResumeReverifiesResetRemediationBranch"
+
 elapsed_str="${SECONDS}s"
 
 echo ""

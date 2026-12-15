@@ -670,62 +670,196 @@
 (check-sat)
 (pop)
 
+; Uninterpreted deterministic repository evaluation function over every input that can
+; change scan findings, endpoint discovery/probing, or planned remediation steps.
+; Integer IDs represent non-empty canonical strings/digests (0 = empty/missing).
+(declare-fun fleet_eval_repo
+  (Int Int Bool Int Int Int Int Int Bool Bool Bool Bool Bool Bool Int Int Int) Int)
+
+(define-fun resume_key_matches
+  ((head_prev Int) (head_cur Int)
+   (tree_prev Int) (tree_cur Int)
+   (clean_prev Bool) (clean_cur Bool)
+   (policy_prev Int) (policy_cur Int)
+   (policy_digest_prev Int) (policy_digest_cur Int)
+   (base_prev Int) (base_cur Int)
+   (path_prev Int) (path_cur Int)
+   (tool_prev Int) (tool_cur Int)
+   (inc_tests_prev Bool) (inc_tests_cur Bool)
+   (use_audit_prev Bool) (use_audit_cur Bool)
+   (save_audit_prev Bool) (save_audit_cur Bool)
+   (discover_prev Bool) (discover_cur Bool)
+   (probe_live_prev Bool) (probe_live_cur Bool)
+   (probe_insec_prev Bool) (probe_insec_cur Bool)
+   (targets_prev Int) (targets_cur Int)
+   (fb_hash_prev Int) (fb_hash_cur Int)
+   (audit_hash_prev Int) (audit_hash_cur Int)) Bool
+  (and clean_prev
+       clean_cur
+       (not (= path_prev 0)) (= path_prev path_cur)
+       (not (= base_prev 0)) (= base_prev base_cur)
+       (not (= policy_prev 0)) (= policy_prev policy_cur)
+       (not (= policy_digest_prev 0)) (= policy_digest_prev policy_digest_cur)
+       (not (= head_prev 0)) (= head_prev head_cur)
+       (not (= tree_prev 0)) (= tree_prev tree_cur)
+       (not (= tool_prev 0)) (= tool_prev tool_cur)
+       (= inc_tests_prev inc_tests_cur)
+       (= use_audit_prev use_audit_cur)
+       (= save_audit_prev save_audit_cur)
+       (= discover_prev discover_cur)
+       (= probe_live_prev probe_live_cur)
+       (= probe_insec_prev probe_insec_cur)
+       (= targets_prev targets_cur)
+       (= fb_hash_prev fb_hash_cur)
+       (= audit_hash_prev audit_hash_cur)))
+
 (define-fun can_skip_repo
   ((prev_status FleetRepoStatus)
-   (head_sha_match Bool)
-   (head_sha_nonempty Bool)
-   (policy_match Bool)
+   (prev_has_resume_key Bool)
+   (key_match Bool)
    (cbom_exists Bool)
+   (discover_cur Bool)
+   (prev_has_probe Bool)
+   (live_cbom_ok Bool)
    (migrate_mode Bool)
+   (cur_dry_run Bool)
    (plan_steps Int)
    (has_migrate_record Bool)
-   (prev_dry_run Bool)) Bool
+   (prev_dry_run Bool)
+   (all_step_branches_verified Bool)
+   (install_gate_mode Bool)
+   (gate_branch_verified Bool)) Bool
   (and (= prev_status repo_completed)
-       policy_match
-       head_sha_nonempty
-       head_sha_match
+       prev_has_resume_key
+       key_match
        cbom_exists
+       (=> discover_cur prev_has_probe)
+       live_cbom_ok
        (not (and migrate_mode (> plan_steps 0) (not has_migrate_record)))
-       (not (and migrate_mode has_migrate_record prev_dry_run))))
+       (not (and migrate_mode has_migrate_record prev_dry_run))
+       (=> (and migrate_mode (not cur_dry_run) (> plan_steps 0))
+           (and all_step_branches_verified
+                (=> install_gate_mode gate_branch_verified)))))
 
-; Proof 6b: Resumable checkpoint skip soundness.
-; Under valid checkpoint invariants (plan_steps >= 0), can_skip_repo IMPLIES
-; prev_status = repo_completed, matching non-empty HEAD SHA, matching policy,
-; existing CBOM artifact, and (not migrate_mode || plan_steps = 0 ||
-; (has_migrate_record && not prev_dry_run)). Any budget_deferred, failed,
-; plateau, or pending repository is NEVER skipped.
+; Proof 6b: Resumable checkpoint skip soundness (cached == fresh congruence + F1/F2/F3/F5).
+; Whenever can_skip_repo holds, the cached repo evaluation equals a fresh evaluation
+; over the current inputs by congruence of fleet_eval_repo, all non-completed statuses
+; are rejected, dirty worktrees (prev or cur, F1) are rejected, changed scan/probe/plan
+; options or targets (F2) are rejected, missing resume_key or changed tool_version/policy
+; (F3) are rejected, and unverified/reset remediation or gate branches (F5) are rejected.
 (push)
 (declare-const prev_status FleetRepoStatus)
-(declare-const head_sha_match Bool)
-(declare-const head_sha_nonempty Bool)
-(declare-const policy_match Bool)
+(declare-const prev_has_resume_key Bool)
+(declare-const head_prev Int)
+(declare-const head_cur Int)
+(declare-const tree_prev Int)
+(declare-const tree_cur Int)
+(declare-const clean_prev Bool)
+(declare-const clean_cur Bool)
+(declare-const policy_prev Int)
+(declare-const policy_cur Int)
+(declare-const policy_digest_prev Int)
+(declare-const policy_digest_cur Int)
+(declare-const base_prev Int)
+(declare-const base_cur Int)
+(declare-const path_prev Int)
+(declare-const path_cur Int)
+(declare-const tool_prev Int)
+(declare-const tool_cur Int)
+(declare-const inc_tests_prev Bool)
+(declare-const inc_tests_cur Bool)
+(declare-const use_audit_prev Bool)
+(declare-const use_audit_cur Bool)
+(declare-const save_audit_prev Bool)
+(declare-const save_audit_cur Bool)
+(declare-const discover_prev Bool)
+(declare-const discover_cur Bool)
+(declare-const probe_live_prev Bool)
+(declare-const probe_live_cur Bool)
+(declare-const probe_insec_prev Bool)
+(declare-const probe_insec_cur Bool)
+(declare-const targets_prev Int)
+(declare-const targets_cur Int)
+(declare-const fb_hash_prev Int)
+(declare-const fb_hash_cur Int)
+(declare-const audit_hash_prev Int)
+(declare-const audit_hash_cur Int)
 (declare-const cbom_exists Bool)
+(declare-const prev_has_probe Bool)
+(declare-const live_cbom_ok Bool)
 (declare-const migrate_mode Bool)
+(declare-const cur_dry_run Bool)
 (declare-const plan_steps Int)
 (declare-const has_migrate_record Bool)
 (declare-const prev_dry_run Bool)
+(declare-const all_step_branches_verified Bool)
+(declare-const install_gate_mode Bool)
+(declare-const gate_branch_verified Bool)
 
 (assert (>= plan_steps 0))
 
+(define-fun key_match () Bool
+  (resume_key_matches
+    head_prev head_cur tree_prev tree_cur clean_prev clean_cur
+    policy_prev policy_cur policy_digest_prev policy_digest_cur
+    base_prev base_cur path_prev path_cur tool_prev tool_cur
+    inc_tests_prev inc_tests_cur use_audit_prev use_audit_cur
+    save_audit_prev save_audit_cur discover_prev discover_cur
+    probe_live_prev probe_live_cur probe_insec_prev probe_insec_cur
+    targets_prev targets_cur fb_hash_prev fb_hash_cur
+    audit_hash_prev audit_hash_cur))
+
+(define-fun skip_ok () Bool
+  (can_skip_repo prev_status prev_has_resume_key key_match cbom_exists
+                 discover_cur prev_has_probe live_cbom_ok
+                 migrate_mode cur_dry_run plan_steps has_migrate_record prev_dry_run
+                 all_step_branches_verified install_gate_mode gate_branch_verified))
+
+(define-fun cached_eval () Int
+  (fleet_eval_repo head_prev tree_prev clean_prev policy_prev policy_digest_prev
+                   base_prev path_prev tool_prev inc_tests_prev use_audit_prev
+                   save_audit_prev discover_prev probe_live_prev probe_insec_prev
+                   targets_prev fb_hash_prev audit_hash_prev))
+
+(define-fun fresh_eval () Int
+  (fleet_eval_repo head_cur tree_cur clean_cur policy_cur policy_digest_cur
+                   base_cur path_cur tool_cur inc_tests_cur use_audit_cur
+                   save_audit_cur discover_cur probe_live_cur probe_insec_cur
+                   targets_cur fb_hash_cur audit_hash_cur))
+
 (assert (not
   (and
-    (=> (can_skip_repo prev_status head_sha_match head_sha_nonempty policy_match
-                       cbom_exists migrate_mode plan_steps has_migrate_record prev_dry_run)
-        (and (= prev_status repo_completed)
-             head_sha_nonempty
-             head_sha_match
-             policy_match
-             cbom_exists
-             (or (not migrate_mode)
-                 (= plan_steps 0)
-                 (and has_migrate_record (not prev_dry_run)))
-             (not (and migrate_mode has_migrate_record prev_dry_run))))
+    ; Cached-equals-fresh semantic equivalence (congruence over all deterministic inputs).
+    (=> skip_ok (= cached_eval fresh_eval))
+    ; F1: dirty working tree on either pass or non-git checkout never skips.
+    (=> (or (not clean_prev) (not clean_cur) (= head_cur 0) (= tree_cur 0)
+            (not (= head_prev head_cur)) (not (= tree_prev tree_cur)))
+        (not skip_ok))
+    ; F2: any scan, discovery, probe, or manifest target change never skips.
+    (=> (or (not (= targets_prev targets_cur))
+            (not (= inc_tests_prev inc_tests_cur))
+            (not (= discover_prev discover_cur))
+            (not (= probe_live_prev probe_live_cur))
+            (not (= probe_insec_prev probe_insec_cur))
+            (not (= use_audit_prev use_audit_cur))
+            (not (= save_audit_prev save_audit_cur)))
+        (not skip_ok))
+    ; F3: legacy checkpoint without resume_key or changed tool/policy identity never skips.
+    (=> (or (not prev_has_resume_key)
+            (= tool_prev 0) (= tool_cur 0) (not (= tool_prev tool_cur))
+            (not (= policy_digest_prev policy_digest_cur)))
+        (not skip_ok))
+    ; F5: completed repo with unverified/reset remediation or gate branch never skips.
+    (=> (and migrate_mode (not cur_dry_run) (> plan_steps 0)
+             (or (not all_step_branches_verified)
+                 (and install_gate_mode (not gate_branch_verified))))
+        (not skip_ok))
+    ; Non-completed statuses never skip.
     (=> (or (= prev_status repo_budget_deferred)
             (= prev_status repo_failed)
             (= prev_status repo_plateau)
             (= prev_status repo_pending))
-        (not (can_skip_repo prev_status head_sha_match head_sha_nonempty policy_match
-                            cbom_exists migrate_mode plan_steps has_migrate_record prev_dry_run))))))
+        (not skip_ok)))))
 (check-sat)
 (pop)
 
@@ -800,5 +934,71 @@
     (= step2_count opened_count)
     (>= next_opened_count opened_count)
     (<= next_opened_count (+ opened_count 1)))))
+(check-sat)
+(pop)
+
+; Proof 6d: Cross-run PR tracker preservation and cumulative max_open_prs enforcement (F4).
+; Regardless of whether --resume is true or false, loading an existing checkpoint in
+; state_dir preserves all prior tracked opened PRs (never resetting the tracker on a
+; default non-resume inventory or migrate run), so subsequent runs NEVER exceed
+; max_open_prs across runs.
+(define-fun fleet_loaded_opened_prs
+  ((has_existing_ckpt Bool) (existing_opened_prs Int) (resume_flag Bool)) Int
+  (ite has_existing_ckpt existing_opened_prs 0))
+
+(push)
+(declare-const has_existing_ckpt Bool)
+(declare-const existing_opened_prs Int)
+(declare-const resume_flag Bool)
+(declare-const migrate_mode Bool)
+(declare-const max_repos Int)
+(declare-const max_steps Int)
+(declare-const max_open_prs Int)
+(declare-const fleet_max_wave Int)
+(declare-const repo_wave Int)
+(declare-const step_wave Int)
+(declare-const is_plan_step Bool)
+(declare-const open_prs_mode Bool)
+(declare-const already_opened Bool)
+(declare-const action_opens_pr Bool)
+
+(assert (>= existing_opened_prs 0))
+(assert (>= max_repos 0))
+(assert (>= max_steps 0))
+(assert (>= max_open_prs 0))
+(assert (and (>= fleet_max_wave 0) (<= fleet_max_wave 3)))
+(assert (and (>= repo_wave 0) (<= repo_wave 3)))
+(assert (and (>= step_wave 1) (<= step_wave 3)))
+
+(define-fun loaded_opened () Int
+  (fleet_loaded_opened_prs has_existing_ckpt existing_opened_prs resume_flag))
+
+(define-fun run2_can_exec () Bool
+  (and migrate_mode
+       (fleet_can_execute_action max_repos 0 false
+                                 max_steps 0
+                                 max_open_prs loaded_opened 0
+                                 fleet_max_wave repo_wave step_wave
+                                 is_plan_step open_prs_mode already_opened)))
+
+(define-fun run2_opens_new () Bool
+  (fleet_opens_new_pr run2_can_exec open_prs_mode action_opens_pr already_opened))
+
+(define-fun after_run2_opened () Int
+  (ite run2_opens_new (+ loaded_opened 1) loaded_opened))
+
+(assert (not
+  (and
+    ; Existing tracked PRs are never lost by a non-resume inventory or migrate run.
+    (=> has_existing_ckpt (= loaded_opened existing_opened_prs))
+    (=> has_existing_ckpt (>= after_run2_opened existing_opened_prs))
+    ; Plain inventory run (migrate_mode = false, resume_flag = false) keeps exact PR count.
+    (=> (and has_existing_ckpt (not resume_flag) (not migrate_mode))
+        (= after_run2_opened existing_opened_prs))
+    ; Across runs (even with resume_flag = false), max_open_prs is never exceeded.
+    (=> (and has_existing_ckpt (> max_open_prs 0) (<= existing_opened_prs max_open_prs))
+        (<= after_run2_opened max_open_prs))
+    (=> (and has_existing_ckpt (> max_open_prs 0) (> existing_opened_prs max_open_prs))
+        (= after_run2_opened existing_opened_prs)))))
 (check-sat)
 (pop)
