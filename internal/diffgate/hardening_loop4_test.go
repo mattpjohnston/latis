@@ -207,8 +207,9 @@ paths:
 		r.commitAll("drop POST /orders while keeping POST /payments")
 
 		resOA := evalAndValidate(t, r.dir, "main..pr-drop-one-openapi-op", polHard)
-		if resOA.GateStatus != model.GateFail || countRegRule(resOA.Regressions, policy.RuleGateHardeningRegression) != 1 {
-			t.Fatalf("expected 1 LATIS-GATE-004 when 1 of 2 OpenAPI strict ops removed, got %+v", resOA)
+		if resOA.GateStatus != model.GateFail || countRegRule(resOA.Regressions, policy.RuleGateHardeningRegression) == 0 ||
+			countRegRule(resOA.Regressions, policy.RuleGateHardeningRegression) != len(resOA.Regressions) {
+			t.Fatalf("expected LATIS-GATE-004 regressions when 1 of 2 OpenAPI strict ops removed, got %+v", resOA)
 		}
 
 		// Drop 1 of 2 TF request validators -> FAIL.

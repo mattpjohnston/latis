@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -189,7 +190,19 @@ func (c *Checkpoint) ValidateInvariants() error {
 		}
 	}
 
-	for key, pr := range c.PRs {
+	type repoBranch struct {
+		repoID string
+		branch string
+	}
+	seenBranches := make(map[repoBranch]string, len(c.PRs))
+	prKeys := make([]string, 0, len(c.PRs))
+	for key := range c.PRs {
+		prKeys = append(prKeys, key)
+	}
+	sort.Strings(prKeys)
+
+	for _, key := range prKeys {
+		pr := c.PRs[key]
 		if strings.TrimSpace(key) == "" || strings.TrimSpace(key) != key {
 			return fmt.Errorf("fleet checkpoint PR key %q is empty or untrimmed", key)
 		}
@@ -216,6 +229,11 @@ func (c *Checkpoint) ValidateInvariants() error {
 			if err := validateBranchName(pr.Branch); err != nil {
 				return fmt.Errorf("fleet checkpoint PR %q: %w", key, err)
 			}
+			rb := repoBranch{repoID: pr.RepoID, branch: pr.Branch}
+			if otherKey, dup := seenBranches[rb]; dup {
+				return fmt.Errorf("fleet checkpoint PR %q shares branch %q on repo %q with PR %q", key, pr.Branch, pr.RepoID, otherKey)
+			}
+			seenBranches[rb] = key
 		}
 		if !pr.Status.IsValid() {
 			return fmt.Errorf("fleet checkpoint PR %q: invalid status %q", key, pr.Status)

@@ -1,3 +1,6 @@
+# Include this job from your repository's .gitlab-ci.yml:
+#   include:
+#     - local: '.gitlab/latis-hardening-gate.yml'
 latis-hardening-gate:
   image: alpine:3.22
   stage: test

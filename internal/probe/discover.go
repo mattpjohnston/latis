@@ -26,6 +26,7 @@ import (
 const (
 	maxDiscoverFileBytes = 2 * 1024 * 1024
 	maxDiscoverYAMLDepth = 64
+	maxDiscoveredTargets = 1024
 	virtualNginxConfName = "nginx.conf"
 )
 
@@ -248,6 +249,9 @@ func deduplicateDiscoveredTargets(in []DiscoveredTarget) []DiscoveredTarget {
 		}
 		return out[i].Target.CanonicalKey() < out[j].Target.CanonicalKey()
 	})
+	if len(out) > maxDiscoveredTargets {
+		out = out[:maxDiscoveredTargets]
+	}
 	return out
 }
 
@@ -349,11 +353,25 @@ func buildDiscoveredTarget(kind TargetKind, rawHost, rawPort, relPath, sourceKin
 	}, true
 }
 
-var deniedMetadataIPs = []netip.Addr{
-	netip.MustParseAddr("169.254.169.254"), // AWS/GCP/Azure/DO/Oracle IPv4 IMDS
-	netip.MustParseAddr("fd00:ec2::254"),   // AWS EC2 IPv6 IMDS
-	netip.MustParseAddr("100.100.100.200"), // Alibaba Cloud IMDS
-}
+var (
+	deniedMetadataIPs = []netip.Addr{
+		netip.MustParseAddr("169.254.169.254"), // AWS/GCP/Azure/DO/Oracle IPv4 IMDS
+		netip.MustParseAddr("fd00:ec2::253"),   // AWS EC2 IPv6 DNS / VPC metadata service
+		netip.MustParseAddr("fd00:ec2::254"),   // AWS EC2 IPv6 IMDS
+		netip.MustParseAddr("100.100.100.200"), // Alibaba Cloud IMDS
+	}
+
+	deniedDiscoveredIPv4Prefixes = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),   // "this network" (routes to loopback on Linux)
+		netip.MustParsePrefix("240.0.0.0/4"), // reserved / broadcast
+	}
+
+	nat64WellKnownPrefix  = netip.MustParsePrefix("64:ff9b::/96")
+	nat64LocalUsePrefix   = netip.MustParsePrefix("64:ff9b:1::/48")
+	siitIPv4TranslatedPfx = netip.MustParsePrefix("::ffff:0:0:0/96")
+	ipv4CompatibleIPv6Pfx = netip.MustParsePrefix("::/96")
+	sixToFourPrefix       = netip.MustParsePrefix("2002::/16")
+)
 
 func isDeniedMetadataIP(addr netip.Addr) bool {
 	if !addr.IsValid() {
@@ -368,12 +386,82 @@ func isDeniedMetadataIP(addr netip.Addr) bool {
 	return false
 }
 
-func isDeniedMetadataHost(host string) bool {
-	if isBlockedIMDSHostname(host) {
+func isDeniedDiscoveredIP(addr netip.Addr) bool {
+	if !addr.IsValid() {
 		return true
 	}
-	return strings.HasSuffix(host, ".metadata.google.internal") ||
-		strings.HasSuffix(host, ".metadata.goog")
+	unmapped := addr.WithZone("").Unmap()
+	if unmapped.IsLoopback() || unmapped.IsUnspecified() || unmapped.IsLinkLocalUnicast() || unmapped.IsLinkLocalMulticast() || unmapped.IsMulticast() {
+		return true
+	}
+	if isDeniedMetadataIP(unmapped) {
+		return true
+	}
+	if unmapped.Is4() {
+		for _, pfx := range deniedDiscoveredIPv4Prefixes {
+			if pfx.Contains(unmapped) {
+				return true
+			}
+		}
+		return false
+	}
+	// Inspect embedded IPv4 addresses in IPv6 translation/tunneling prefixes (NAT64, SIIT,
+	// IPv4-compatible, and 6to4) so link-local, loopback, 0.0.0.0/8, and cloud metadata IPs
+	// cannot bypass the IPv4 denylist.
+	b := unmapped.As16()
+	switch {
+	case nat64WellKnownPrefix.Contains(unmapped),
+		nat64LocalUsePrefix.Contains(unmapped),
+		siitIPv4TranslatedPfx.Contains(unmapped),
+		ipv4CompatibleIPv6Pfx.Contains(unmapped):
+		embedded := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+		return isDeniedDiscoveredIP(embedded)
+	case sixToFourPrefix.Contains(unmapped):
+		embedded := netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})
+		return isDeniedDiscoveredIP(embedded)
+	}
+	return false
+}
+
+func isDeniedMetadataHost(host string) bool {
+	return isBlockedIMDSHostname(host)
+}
+
+func isNonCanonicalNumericIPv4(s string) bool {
+	parts := strings.Split(s, ".")
+	if len(parts) == 0 || len(parts) > 4 {
+		return false
+	}
+	for _, p := range parts {
+		if !isCIntegerLabel(p) {
+			return false
+		}
+	}
+	return true
+}
+
+func isCIntegerLabel(p string) bool {
+	if p == "" {
+		return false
+	}
+	if strings.HasPrefix(p, "0x") {
+		if len(p) == 2 {
+			return false
+		}
+		for i := 2; i < len(p); i++ {
+			c := p[i]
+			if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < '0' || p[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeDiscoveredHost(raw string) (string, bool) {
@@ -404,16 +492,14 @@ func normalizeDiscoveredHost(raw string) (string, bool) {
 		return "", false
 	}
 	if ip := net.ParseIP(s); ip != nil {
-		if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+		addr, ok := netip.AddrFromSlice(ip)
+		if !ok || isDeniedDiscoveredIP(addr) {
 			return "", false
 		}
-		if addr, ok := netip.AddrFromSlice(ip); ok {
-			unmapped := addr.Unmap()
-			if unmapped.IsLoopback() || unmapped.IsUnspecified() || unmapped.IsLinkLocalUnicast() || unmapped.IsLinkLocalMulticast() || unmapped.IsMulticast() || isDeniedMetadataIP(unmapped) {
-				return "", false
-			}
-		}
-		return ip.String(), true
+		return addr.Unmap().String(), true
+	}
+	if isNonCanonicalNumericIPv4(s) {
+		return "", false
 	}
 	if !isValidDNSName(s) {
 		return "", false

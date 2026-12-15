@@ -455,7 +455,7 @@ resource "aws_iam_policy" "jsonencode_interp_admin" {
 			t.Fatalf("expected interpolated policies never to grant strict auth credit, got %+v", fp.Hardening)
 		}
 
-		// Clean-looking interpolated heredoc and jsonencode must emit 0 findings AND never grant strict credit.
+		// Opaque var-interpolated heredoc and jsonencode (unproven resource ARN) must emit 0 findings AND never grant strict credit.
 		tfCleanInterp := `
 resource "aws_iam_policy" "scoped_heredoc" {
   name = "scoped"
@@ -466,7 +466,7 @@ resource "aws_iam_policy" "scoped_heredoc" {
         {
           "Effect": "Allow",
           "Action": "s3:GetObject",
-          "Resource": "${aws_s3_bucket.data.arn}/*"
+          "Resource": "${var.unverified_resource}"
         }
       ]
     }
@@ -481,7 +481,7 @@ resource "aws_iam_policy" "scoped_jsonencode" {
       {
         Effect   = "Allow"
         Action   = "s3:GetObject"
-        Resource = "${aws_s3_bucket.data.arn}/*"
+        Resource = "${var.unverified_resource}"
       }
     ]
   })
@@ -625,8 +625,11 @@ static_resources:
         - filters:
             - name: envoy.filters.network.http_connection_manager
               typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
                 http_filters:
                   - name: envoy.filters.http.jwt_authn
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
                   - name: envoy.filters.http.router
 `
 		fpE, resE := scanHardeningSingle(t, "envoy/multi.yaml", envoy)
@@ -679,7 +682,7 @@ resource "aws_iam_policy" "readonly" {
 			t.Fatalf("expected 0 findings, got %+v", resTF.ActiveFindings)
 		}
 		for _, want := range []string{
-			"tf-sg-restricted:aws_security_group.db[0]",
+			"tf-sg-restricted:aws_security_group.db",
 			"gcp-fw-restricted:redis",
 			"azure-nsg-restricted:azurerm_network_security_group.nsg.ssh",
 			"tf-iam-strict:aws_iam_policy.readonly",
@@ -892,7 +895,7 @@ Resources:
         Statement:
           - Effect: Allow
             Action: "s3:GetObject"
-            Resource: !Sub "arn:aws:s3:::${BucketName}/*"
+            Resource: !Sub "${OpaqueBucketArn}"
 `
 		fp, res := scanHardeningSingle(t, "cfn/intrinsics.yaml", cfnIntrinsics)
 		if len(res.ActiveFindings) != 0 {

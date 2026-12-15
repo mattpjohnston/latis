@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.yaml.in/yaml/v3"
@@ -30,14 +31,16 @@ const (
 )
 
 var blockedSSRFPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),      // "this network" (routes to loopback on Linux)
-	netip.MustParsePrefix("100.64.0.0/10"),  // CGNAT / Alibaba IMDS 100.100.100.200
-	netip.MustParsePrefix("192.0.0.0/24"),   // IETF protocol assignments
-	netip.MustParsePrefix("198.18.0.0/15"),  // benchmarking
-	netip.MustParsePrefix("240.0.0.0/4"),    // reserved / broadcast
-	netip.MustParsePrefix("64:ff9b::/96"),   // NAT64 well-known prefix
-	netip.MustParsePrefix("64:ff9b:1::/48"), // NAT64 local-use prefix
-	netip.MustParsePrefix("2002::/16"),      // 6to4
+	netip.MustParsePrefix("0.0.0.0/8"),       // "this network" (routes to loopback on Linux)
+	netip.MustParsePrefix("100.64.0.0/10"),   // CGNAT / Alibaba IMDS 100.100.100.200
+	netip.MustParsePrefix("192.0.0.0/24"),    // IETF protocol assignments
+	netip.MustParsePrefix("198.18.0.0/15"),   // benchmarking
+	netip.MustParsePrefix("240.0.0.0/4"),     // reserved / broadcast
+	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 well-known prefix
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 local-use prefix
+	netip.MustParsePrefix("::ffff:0:0:0/96"), // SIIT IPv4-translated addresses (RFC 2765)
+	netip.MustParsePrefix("::/96"),           // deprecated IPv4-compatible IPv6
+	netip.MustParsePrefix("2002::/16"),       // 6to4
 }
 
 // JWKSKeySummary captures one public signing key discovered from a live JWKS endpoint.
@@ -58,6 +61,9 @@ type JWKSKeySummary struct {
 type JWKSProbeResult struct {
 	Target               string           `json:"target"`
 	URL                  string           `json:"url"`
+	TCPConnected         bool             `json:"tcp_connected,omitempty"`
+	DialedRemoteAddr     string           `json:"dialed_remote_addr,omitempty"`
+	ProbeIncomplete      bool             `json:"probe_incomplete,omitempty"`
 	Issuer               string           `json:"issuer,omitempty"`
 	JWKSURI              string           `json:"jwks_uri,omitempty"`
 	SupportedSigningAlgs []string         `json:"supported_signing_algs,omitempty"`
@@ -150,8 +156,22 @@ func parseJWKSOrOIDCTarget(kind TargetKind, raw, rest string) (Target, error) {
 func isBlockedIMDSHostname(host string) bool {
 	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	switch h {
-	case "metadata.google.internal", "metadata.goog", "instance-data",
-		"metadata.azure.internal", "metadata.azure.com", "169.254.169.254":
+	case "metadata", "metadata.google.internal", "metadata.goog",
+		"instance-data", "instance-data.ec2.internal", "metadata.ec2.internal",
+		"metadata.azure.internal", "metadata.azure.com", "metadata.nic.internal",
+		"169.254.169.254":
+		return true
+	}
+	if strings.HasSuffix(h, ".metadata.google.internal") ||
+		strings.HasSuffix(h, ".metadata.goog") ||
+		strings.HasSuffix(h, ".metadata.azure.com") ||
+		strings.HasSuffix(h, ".metadata.azure.internal") ||
+		strings.HasSuffix(h, ".instance-data.ec2.internal") ||
+		strings.HasSuffix(h, ".metadata.ec2.internal") {
+		return true
+	}
+	if (strings.HasPrefix(h, "instance-data.") || strings.HasPrefix(h, "metadata.")) &&
+		(strings.HasSuffix(h, ".ec2.internal") || strings.HasSuffix(h, ".compute.internal")) {
 		return true
 	}
 	return false
@@ -192,10 +212,10 @@ func isExplicitLoopbackHost(host string) bool {
 }
 
 // JWKS fetches and evaluates a live JWKS or OIDC discovery endpoint over HTTPS.
-func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Duration, pol policy.Policy) JWKSProbeResult {
+func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Duration, pol policy.Policy) (res JWKSProbeResult) {
 	start := time.Now()
 	endpointURL := "https://" + target.Addr
-	res := JWKSProbeResult{
+	res = JWKSProbeResult{
 		Target: target.String(),
 		URL:    endpointURL,
 	}
@@ -217,6 +237,27 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 	allowLoopback := isExplicitLoopbackHost(initialHost)
 	baseDialer := &net.Dialer{Timeout: timeout}
 
+	var (
+		dialMu           sync.Mutex
+		tcpConnected     bool
+		dialedRemoteAddr string
+	)
+	recordDialedConn := func(c net.Conn) {
+		if c == nil {
+			return
+		}
+		remote := ""
+		if ra := c.RemoteAddr(); ra != nil {
+			remote = ra.String()
+		}
+		dialMu.Lock()
+		tcpConnected = true
+		if dialedRemoteAddr == "" && remote != "" {
+			dialedRemoteAddr = remote
+		}
+		dialMu.Unlock()
+	}
+
 	tr := &http.Transport{
 		DisableKeepAlives: true,
 		TLSClientConfig: &tls.Config{
@@ -237,7 +278,11 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 				if isDisallowedSSRFIP(ip, loopbackOK) {
 					return nil, fmt.Errorf("refusing connection to disallowed IP %s", ip.String())
 				}
-				return baseDialer.DialContext(dialCtx, network, net.JoinHostPort(ip.String(), port))
+				c, dialErr := baseDialer.DialContext(dialCtx, network, net.JoinHostPort(ip.String(), port))
+				if dialErr == nil {
+					recordDialedConn(c)
+				}
+				return c, dialErr
 			}
 			ips, lookupErr := net.DefaultResolver.LookupIPAddr(dialCtx, host)
 			if lookupErr != nil {
@@ -255,6 +300,7 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 			for _, ipAddr := range ips {
 				c, dialErr := baseDialer.DialContext(dialCtx, network, net.JoinHostPort(ipAddr.IP.String(), port))
 				if dialErr == nil {
+					recordDialedConn(c)
 					return c, nil
 				}
 				lastErr = dialErr
@@ -262,7 +308,14 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 			return nil, lastErr
 		},
 	}
-	defer tr.CloseIdleConnections()
+	defer func() {
+		tr.CloseIdleConnections()
+		dialMu.Lock()
+		res.TCPConnected = tcpConnected
+		res.DialedRemoteAddr = dialedRemoteAddr
+		dialMu.Unlock()
+		res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
+	}()
 
 	client := &http.Client{
 		Timeout:   timeout,
@@ -283,8 +336,10 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 
 	body, err := fetchJWKSBytes(ctx, client, endpointURL)
 	if err != nil {
+		if isParentContextError(ctx, err) {
+			res.ProbeIncomplete = true
+		}
 		res.Error = err.Error()
-		res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 		return res
 	}
 
@@ -293,7 +348,6 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 		var disc oidcDiscoveryDoc
 		if unmarshalErr := json.Unmarshal(body, &disc); unmarshalErr != nil {
 			res.Error = fmt.Sprintf("parse OIDC discovery JSON: %v", unmarshalErr)
-			res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 			return res
 		}
 		res.Issuer = strings.TrimSpace(disc.Issuer)
@@ -301,19 +355,19 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 		res.SupportedSigningAlgs = disc.IDTokenSigningAlgValuesSupported
 		if res.JWKSURI == "" {
 			res.Error = "OIDC discovery document missing jwks_uri"
-			res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 			return res
 		}
 		jwksURL, parseErr := validateJWKSFollowURL(res.JWKSURI)
 		if parseErr != nil {
 			res.Error = parseErr.Error()
-			res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 			return res
 		}
 		jwksBody, err = fetchJWKSBytes(ctx, client, jwksURL)
 		if err != nil {
+			if isParentContextError(ctx, err) {
+				res.ProbeIncomplete = true
+			}
 			res.Error = fmt.Sprintf("fetch jwks_uri %s: %v", jwksURL, err)
-			res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 			return res
 		}
 	}
@@ -321,7 +375,6 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 	var doc jwksDocument
 	if err := json.Unmarshal(jwksBody, &doc); err != nil {
 		res.Error = fmt.Sprintf("parse JWKS JSON: %v", err)
-		res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 		return res
 	}
 
@@ -335,18 +388,18 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 			jwksURL, parseErr := validateJWKSFollowURL(res.JWKSURI)
 			if parseErr != nil {
 				res.Error = parseErr.Error()
-				res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 				return res
 			}
 			fetched, fetchErr := fetchJWKSBytes(ctx, client, jwksURL)
 			if fetchErr != nil {
+				if isParentContextError(ctx, fetchErr) {
+					res.ProbeIncomplete = true
+				}
 				res.Error = fmt.Sprintf("fetch jwks_uri %s: %v", jwksURL, fetchErr)
-				res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 				return res
 			}
 			if unmarshalErr := json.Unmarshal(fetched, &doc); unmarshalErr != nil {
 				res.Error = fmt.Sprintf("parse JWKS JSON from %s: %v", jwksURL, unmarshalErr)
-				res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 				return res
 			}
 		}
@@ -354,7 +407,6 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 
 	if len(doc.Keys) == 0 && len(res.SupportedSigningAlgs) == 0 {
 		res.Error = "JWKS document contains no keys"
-		res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 		return res
 	}
 
@@ -374,7 +426,6 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 		}
 	}
 
-	res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 	return res
 }
 

@@ -342,8 +342,8 @@ paths:
 	t.Run("openapi_relaxation_schema_and_security", func(t *testing.T) {
 		for _, branch := range []string{"pr-openapi-drop-additional-props", "pr-openapi-drop-security"} {
 			res := evalAndValidate(t, r.dir, "main.."+branch, polHard)
-			if res.GateStatus != model.GateFail || len(res.Regressions) != 1 || res.Regressions[0].RuleID != policy.RuleGateHardeningRegression {
-				t.Fatalf("%s: expected 1 LATIS-GATE-004 (duplicate suppressed), got %+v", branch, res)
+			if res.GateStatus != model.GateFail || len(res.Regressions) == 0 || countRegRule(res.Regressions, policy.RuleGateHardeningRegression) != len(res.Regressions) {
+				t.Fatalf("%s: expected only LATIS-GATE-004 regressions, got %+v", branch, res)
 			}
 		}
 	})

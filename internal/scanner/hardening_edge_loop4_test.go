@@ -81,12 +81,12 @@ func TestHardeningEdgeLoop4(t *testing.T) {
 				resEnvoy.ActiveFindings, fpEnvoy.Hardening)
 		}
 
-		// Valid JSON containing raw UTF-8 C1 control char (U+0080) accepted by encoding/json.Valid
-		// but rejected by go.yaml.in/yaml/v3 MUST fail closed (never silently return 0 findings).
-		c1 := "\u0080"
+		// Valid JSON exceeding the JSON-to-YAML AST depth limit (>128 nested objects)
+		// MUST fail closed (never silently return 0 findings).
+		deepNest := strings.Repeat(`{"a":`, 140) + `1` + strings.Repeat(`}`, 140)
 		cfnUnparseableYAML := fmt.Sprintf(`{
   "AWSTemplateFormatVersion": "2010-09-09",
-  "Description": "valid json %s",
+  "Metadata": %s,
   "Resources": {
     "CDN": {
       "Type": "AWS::CloudFront::Distribution",
@@ -98,29 +98,29 @@ func TestHardeningEdgeLoop4(t *testing.T) {
       }
     }
   }
-}`, c1)
-		fpFailCFN, resFailCFN := scanHardeningSingle(t, "cfn/c1.json", cfnUnparseableYAML)
+}`, deepNest)
+		fpFailCFN, resFailCFN := scanHardeningSingle(t, "cfn/deep.json", cfnUnparseableYAML)
 		if countRule(resFailCFN.ActiveFindings, policy.RuleHardeningWAF) != 1 ||
 			!fpFailCFN.Hardening.HasMissingWAFOrRateLimit ||
 			fpFailCFN.Hardening.HasWAFOrRateLimit {
-			t.Fatalf("expected valid CFN JSON rejected by YAML AST to fail closed with HARD-001 and no credit, got findings=%+v state=%+v",
+			t.Fatalf("expected valid deeply nested CFN JSON rejected by AST limit to fail closed with HARD-001 and no credit, got findings=%+v state=%+v",
 				resFailCFN.ActiveFindings, fpFailCFN.Hardening)
 		}
-		if !strings.Contains(resFailCFN.ActiveFindings[0].Message, "valid JSON configuration could not be statically verified by YAML AST parser") {
+		if !strings.Contains(resFailCFN.ActiveFindings[0].Message, "valid JSON configuration could not be statically verified") {
 			t.Fatalf("unexpected fail-closed message: %q", resFailCFN.ActiveFindings[0].Message)
 		}
 
 		openAPIUnparseableYAML := fmt.Sprintf(`{
   "openapi": "3.0.3",
-  "info": {"title": "Payments %s", "version": "1.0.0"},
+  "info": {"title": "Payments", "version": "1.0.0", "x-deep": %s},
   "servers": [{"url": "http://api.example.com"}],
   "paths": {"/pay": {"post": {"security": [], "responses": {"200": {"description": "ok"}}}}}
-}`, c1)
-		fpFailAPI, resFailAPI := scanHardeningSingle(t, "api/c1.json", openAPIUnparseableYAML)
+}`, deepNest)
+		fpFailAPI, resFailAPI := scanHardeningSingle(t, "api/deep.json", openAPIUnparseableYAML)
 		if countRule(resFailAPI.ActiveFindings, policy.RuleHardeningAPISchema) != 1 ||
 			!fpFailAPI.Hardening.HasWeakAPISchema ||
 			fpFailAPI.Hardening.HasStrictAPISchema {
-			t.Fatalf("expected valid OpenAPI JSON rejected by YAML AST to fail closed with HARD-003 and no credit, got findings=%+v state=%+v",
+			t.Fatalf("expected valid deeply nested OpenAPI JSON rejected by AST limit to fail closed with HARD-003 and no credit, got findings=%+v state=%+v",
 				resFailAPI.ActiveFindings, fpFailAPI.Hardening)
 		}
 
@@ -663,6 +663,9 @@ resource "aws_wafv2_web_acl" "with_rule" {
   rule {
     name     = "rate-limit"
     priority = 1
+    action {
+      block {}
+    }
   }
 }
 
@@ -691,7 +694,7 @@ resource "aws_cloudfront_distribution" "cdn" {
 		fpEnf, resEnf := scanHardeningSingle(t, "infra/enforcing.tf", enforcingTF)
 		if len(resEnf.ActiveFindings) != 0 ||
 			!slices.Contains(fpEnf.Hardening.WAFControls, "tf-waf:aws_lb.public") ||
-			!slices.Contains(fpEnf.Hardening.WAFControls, "tf-waf-assoc:public") ||
+			!slices.Contains(fpEnf.Hardening.WAFControls, "tf-waf-assoc:public:aws_lb.public.arn") ||
 			!slices.Contains(fpEnf.Hardening.WAFControls, "tf-cf-waf:cdn") {
 			t.Fatalf("expected enforcing in-module WAFv2 ACLs to pass with granular controls, got findings=%+v state=%+v",
 				resEnf.ActiveFindings, fpEnf.Hardening)

@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/mattpjohnston/latis/internal/policy"
@@ -45,6 +46,7 @@ type TLSProbeResult struct {
 	TCPConnected            bool          `json:"tcp_connected,omitempty"`
 	DialedRemoteAddr        string        `json:"dialed_remote_addr,omitempty"`
 	CleartextObserved       bool          `json:"cleartext_observed,omitempty"`
+	ProbeIncomplete         bool          `json:"probe_incomplete,omitempty"`
 	TLSVersion              string        `json:"tls_version"`
 	CipherSuite             string        `json:"cipher_suite"`
 	NegotiatedGroup         string        `json:"negotiated_group"`
@@ -140,7 +142,11 @@ func ProbeTLSWithOptions(ctx context.Context, target string, opts ProbeTLSOption
 	// rather than context.DeadlineExceeded while still honoring parent context cancellation/deadlines.
 	tcpConn, err := (&net.Dialer{Timeout: opts.Timeout}).DialContext(ctx, "tcp", target)
 	if err != nil {
-		return TLSProbeResult{Target: target, Error: err.Error()}
+		return TLSProbeResult{
+			Target:          target,
+			ProbeIncomplete: isParentContextError(ctx, err),
+			Error:           err.Error(),
+		}
 	}
 	remoteAddr := ""
 	if ra := tcpConn.RemoteAddr(); ra != nil {
@@ -151,19 +157,25 @@ func ProbeTLSWithOptions(ctx context.Context, target string, opts ProbeTLSOption
 	if hsErr := conn.HandshakeContext(dialCtx); hsErr != nil {
 		_ = conn.Close()
 		flight := fc.StopAndSnapshot()
+		probeIncomplete := isParentContextError(ctx, hsErr)
 		cleartext := false
 		if opts.CheckCleartextFallback {
 			cleartextDialAddr := target
 			if remoteAddr != "" {
 				cleartextDialAddr = remoteAddr
 			}
-			cleartext = detectCleartextAfterTLSFailure(ctx, dialCtx, cleartextDialAddr, host, opts.Timeout, hsErr, flight.ServerFlightBytes)
+			var cleartextInterrupted bool
+			cleartext, cleartextInterrupted = detectCleartextAfterTLSFailure(ctx, cleartextDialAddr, host, opts.Timeout, hsErr, flight.ServerFlightBytes)
+			if cleartextInterrupted && !cleartext {
+				probeIncomplete = true
+			}
 		}
 		return TLSProbeResult{
 			Target:            target,
 			TCPConnected:      true,
 			DialedRemoteAddr:  remoteAddr,
 			CleartextObserved: cleartext,
+			ProbeIncomplete:   probeIncomplete,
 			Error:             hsErr.Error(),
 		}
 	}
@@ -362,65 +374,89 @@ func isPQCCurveID(id tls.CurveID) bool {
 	return id == tls.X25519MLKEM768 || id == tls.SecP256r1MLKEM768 || id == tls.SecP384r1MLKEM1024 || id == tls.CurveID(514)
 }
 
-func detectCleartextAfterTLSFailure(ctx, dialCtx context.Context, target, host string, timeout time.Duration, hsErr error, serverBytes int) bool {
+func isParentContextError(ctx context.Context, err error) bool {
+	if ctx == nil || ctx.Err() == nil || err == nil {
+		return false
+	}
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+}
+
+func detectCleartextAfterTLSFailure(ctx context.Context, target, host string, timeout time.Duration, hsErr error, serverBytes int) (cleartext bool, ctxInterrupted bool) {
 	var recErr tls.RecordHeaderError
 	if errors.As(hsErr, &recErr) {
 		if hasCleartextHTTPPrefix(recErr.RecordHeader[:]) {
-			return true
+			return true, false
 		}
-		return probeCleartextHTTP(dialCtx, target, host, timeout)
+		return probeCleartextHTTP(ctx, target, host, timeout)
 	}
 
 	// If the peer already sent bytes and crypto/tls did not report a RecordHeaderError,
 	// it spoke valid TLS record framing (e.g. TLS alert or certificate verification failure).
 	if serverBytes > 0 {
-		return false
+		return false, false
 	}
 
 	// Some plaintext HTTP servers (including Go net/http) block waiting for '\n' on a
 	// binary TLS ClientHello that happens to contain no 0x0a byte, causing HandshakeContext
 	// to time out or receive EOF without a RecordHeaderError. Positively verify with a
 	// short bounded HTTP HEAD request; only an explicit "HTTP/" response counts as cleartext.
-	if ctx.Err() != nil {
-		return false
-	}
-	if errors.Is(hsErr, context.DeadlineExceeded) || errors.Is(hsErr, io.EOF) || errors.Is(hsErr, io.ErrUnexpectedEOF) || isNetTimeoutError(hsErr) {
+	if errors.Is(hsErr, context.DeadlineExceeded) || errors.Is(hsErr, context.Canceled) || errors.Is(hsErr, io.EOF) || errors.Is(hsErr, io.ErrUnexpectedEOF) || isNetTimeoutError(hsErr) {
+		if ctx.Err() != nil {
+			return false, true
+		}
 		return probeCleartextHTTP(ctx, target, host, timeout)
 	}
-	return false
+	return false, false
 }
 
-func probeCleartextHTTP(ctx context.Context, target, host string, timeout time.Duration) bool {
+func probeCleartextHTTP(ctx context.Context, target, host string, timeout time.Duration) (cleartext bool, ctxInterrupted bool) {
 	if ctx.Err() != nil {
-		return false
+		return false, true
 	}
 	probeTimeout := shortCleartextProbeTimeout(timeout)
-	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
-	defer cancel()
 
-	conn, err := (&net.Dialer{Timeout: probeTimeout}).DialContext(probeCtx, "tcp", target)
+	// Pass the parent ctx directly to net.Dialer (with Timeout: probeTimeout) so per-target
+	// dial timeouts surface as net i/o timeouts while parent ctx cancellation/deadlines
+	// surface directly as context errors.
+	conn, err := (&net.Dialer{Timeout: probeTimeout}).DialContext(ctx, "tcp", target)
 	if err != nil {
-		return false
+		return false, isParentContextError(ctx, err)
 	}
 	defer func() { _ = conn.Close() }()
 
+	var closedByParentCtx atomic.Bool
+	stopCancel := context.AfterFunc(ctx, func() {
+		closedByParentCtx.Store(true)
+		_ = conn.Close()
+	})
+	defer stopCancel()
+
 	deadline := time.Now().Add(probeTimeout)
-	if ctxDeadline, ok := probeCtx.Deadline(); ok && ctxDeadline.Before(deadline) {
+	deadlineFromParentCtx := false
+	if ctxDeadline, ok := ctx.Deadline(); ok && !ctxDeadline.After(deadline) {
 		deadline = ctxDeadline
+		deadlineFromParentCtx = true
 	}
 	_ = conn.SetDeadline(deadline)
 
 	req := fmt.Sprintf("HEAD / HTTP/1.0\r\nHost: %s\r\n\r\n", formatHTTPHostHeader(host))
 	if _, writeErr := io.WriteString(conn, req); writeErr != nil {
-		return false
+		interrupted := closedByParentCtx.Load() || isParentContextError(ctx, writeErr) ||
+			(isNetTimeoutError(writeErr) && (deadlineFromParentCtx || ctx.Err() != nil))
+		return false, interrupted
 	}
 
 	var buf [64]byte
 	n, err := io.ReadAtLeast(conn, buf[:], len("HTTP/"))
-	if err != nil || n < len("HTTP/") {
-		return false
+	if err != nil {
+		interrupted := closedByParentCtx.Load() || isParentContextError(ctx, err) ||
+			(isNetTimeoutError(err) && (deadlineFromParentCtx || ctx.Err() != nil))
+		return false, interrupted
 	}
-	return hasCleartextHTTPPrefix(buf[:n])
+	if n < len("HTTP/") {
+		return false, false
+	}
+	return hasCleartextHTTPPrefix(buf[:n]), false
 }
 
 func hasCleartextHTTPPrefix(b []byte) bool {

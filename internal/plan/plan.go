@@ -367,16 +367,23 @@ func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string, 
 		return []string{fmt.Sprintf("latis probe %s --fail-on-error", strings.Join(quoted, " "))}
 	}
 	if scope == ScopeRepoHardening {
-		packFlag := model.PackHardening
 		if pack == model.PackAll {
-			packFlag = model.PackAll
+			return []string{
+				fmt.Sprintf("latis diff . --range %s..HEAD --pack all --fail-on-compat", baseBranch),
+				"latis scan . --pack all --fail-on-error",
+			}
 		}
 		return []string{
-			fmt.Sprintf("latis diff . --range %s..HEAD --pack %s", baseBranch, packFlag),
-			fmt.Sprintf("latis scan . --pack %s --fail-on-error", packFlag),
+			fmt.Sprintf("latis diff . --range %s..HEAD --pack hardening", baseBranch),
+			"latis scan . --pack hardening --fail-on-error",
 		}
 	}
 	diffCmd := fmt.Sprintf("latis diff . --range %s..HEAD --fail-on-compat", baseBranch)
+	scanCmd := "latis scan . --fail-on-error"
+	if pack == model.PackAll {
+		diffCmd = fmt.Sprintf("latis diff . --range %s..HEAD --pack all --fail-on-compat", baseBranch)
+		scanCmd = "latis scan . --pack all --fail-on-error"
+	}
 	switch id {
 	case "w1-runtime-floors":
 		cmds := []string{diffCmd}
@@ -417,10 +424,10 @@ func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string, 
 				cmds = append(cmds, fmt.Sprintf("latis verify --sshd-config %s", shellQuoteIfNeeded(f)))
 			}
 		}
-		cmds = append(cmds, diffCmd, "latis scan . --fail-on-error")
+		cmds = append(cmds, diffCmd, scanCmd)
 		return cmds
 	default:
-		return []string{diffCmd, "latis scan . --fail-on-error"}
+		return []string{diffCmd, scanCmd}
 	}
 }
 

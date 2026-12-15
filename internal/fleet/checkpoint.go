@@ -523,11 +523,11 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 		c.PRs = map[string]TrackedPR{}
 	}
 	prev, existed := c.PRs[pr.Key]
-	sameContext := false
+	sameBranch := false
 	if existed {
-		sameBranch := pr.Branch == "" || prev.Branch == "" || pr.Branch == prev.Branch
-		samePack := pr.Pack == "" || effectivePack(prev.Pack) == effectivePack(pr.Pack)
-		sameContext = sameBranch && samePack
+		headMatches := pr.Branch == "" || prev.Branch == "" || pr.Branch == prev.Branch
+		baseMatches := pr.BaseBranch == "" || prev.BaseBranch == "" || pr.BaseBranch == prev.BaseBranch
+		sameBranch = headMatches && baseMatches
 
 		if pr.RepoPath == "" {
 			pr.RepoPath = prev.RepoPath
@@ -550,7 +550,7 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 		if pr.BaseBranch == "" {
 			pr.BaseBranch = prev.BaseBranch
 		}
-		if sameContext {
+		if sameBranch {
 			if pr.CommitSHA == "" {
 				pr.CommitSHA = prev.CommitSHA
 			}
@@ -565,10 +565,17 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 			}
 		}
 	}
+	if pr.Branch != "" {
+		for otherKey, other := range c.PRs {
+			if otherKey != pr.Key && other.RepoID == pr.RepoID && other.Branch == pr.Branch {
+				return false, fmt.Errorf("tracked PR %q cannot reuse branch %q already tracked by %q", pr.Key, pr.Branch, otherKey)
+			}
+		}
+	}
 	if pr.Status == PRStatusOpened && strings.TrimSpace(pr.PRURL) == "" {
 		return false, errors.New("tracked PR with status=opened requires non-empty pr_url")
 	}
-	wasOpened := existed && sameContext && prev.Status == PRStatusOpened
+	wasOpened := existed && sameBranch && prev.Status == PRStatusOpened
 	c.PRs[pr.Key] = pr
 	return pr.Status == PRStatusOpened && !wasOpened, nil
 }

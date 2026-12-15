@@ -250,7 +250,11 @@ func runVerify(ctx context.Context, args []string) (int, error) {
 			if t == "" {
 				continue
 			}
-			r := verify.ProbeTLS(ctx, t, *insecure, 5*time.Second)
+			r := verify.ProbeTLSWithOptions(ctx, t, verify.ProbeTLSOptions{
+				InsecureSkipVerify:     *insecure,
+				Timeout:                5 * time.Second,
+				CheckCleartextFallback: false,
+			})
 			rep.TLSProbes = append(rep.TLSProbes, r)
 			if r.Error != "" || !r.PQCKEXActive {
 				failed = true
@@ -320,6 +324,12 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 	}
 	if err := fs.Parse(args[i:]); err != nil {
 		return 2, err
+	}
+	if *timeout <= 0 {
+		return 2, fmt.Errorf("invalid --timeout %s (must be > 0)", *timeout)
+	}
+	if *concurrency <= 0 {
+		return 2, fmt.Errorf("invalid --concurrency %d (must be > 0)", *concurrency)
 	}
 
 	if strings.TrimSpace(*saveAuditStateRepo) != "" {
@@ -577,6 +587,9 @@ func loadScanInput(path string) (*model.ScanResult, error) {
 		Scan *model.ScanResult `json:"scan"`
 	}
 	if err := json.Unmarshal(data, &wrapped); err == nil && wrapped.Scan != nil {
+		if wrapped.Scan.Pack != "" && !wrapped.Scan.Pack.IsValid() {
+			return nil, fmt.Errorf("plan input %s has invalid pack %q", path, wrapped.Scan.Pack)
+		}
 		return wrapped.Scan, nil
 	}
 	var direct model.ScanResult
@@ -585,6 +598,9 @@ func loadScanInput(path string) (*model.ScanResult, error) {
 	}
 	if direct.Repo == "" && direct.Policy == "" && len(direct.ActiveFindings) == 0 && len(direct.Assets) == 0 {
 		return nil, fmt.Errorf("plan input %s does not contain a Latis scan or probe report", path)
+	}
+	if direct.Pack != "" && !direct.Pack.IsValid() {
+		return nil, fmt.Errorf("plan input %s has invalid pack %q", path, direct.Pack)
 	}
 	return &direct, nil
 }
@@ -602,7 +618,7 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 	maxRetries := fs.Int("max-retries", migrate.DefaultMaxRetries, "maximum retries per step before plateau stop")
 	agentTimeout := fs.Duration("agent-timeout", migrate.DefaultAgentTimeout, "per-attempt timeout for each agent invocation")
 	openPRs := fs.Bool("open-prs", false, "open pull requests with `gh pr create --base <step.BaseBranch>` only on verified steps")
-	installGate := fs.Bool("install-gate", false, "install the Latis PR downgrade gate via latis init on pack-aware branch (pqc/install-gate or harden/install-gate)")
+	installGate := fs.Bool("install-gate", false, "install the Latis PR downgrade gate via latis init on pack-aware branch (pqc/install-gate, harden/install-gate, or security/install-gate)")
 	agent := fs.String("agent", "auto", "agent runner (auto | claude | codex | opencode | agy | pi | byok | openai | anthropic)")
 	agentCmd := fs.String("agent-cmd", "", "custom agent command template (placeholders: {prompt_file}, {prompt}, {repo}, {step}, {wave}, {branch}, {base}, {model})")
 	modelName := fs.String("model", "", "optional model override for the agent runner or BYOK API")
@@ -719,6 +735,7 @@ func runInit(args []string) (int, error) {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	target := fs.String("target", "all", "adapter target ("+strings.Join(adapters.ValidTargets, " | ")+")")
 	packName := fs.String("pack", string(model.PackPQC), "rule pack for generated CI gates (pqc | hardening | all)")
+	releaseVersion := fs.String("release-version", "", "optional Latis release version pinned in generated CI workflows (e.g. 0.3.0-rc.1)")
 
 	repo, err := parseRepoFlags(fs, args)
 	if err != nil {
@@ -728,8 +745,14 @@ func runInit(args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
+	if _, verErr := adapters.NormalizeReleaseVersion(*releaseVersion); verErr != nil {
+		return 2, verErr
+	}
 
-	written, err := adapters.InitForPack(repo, *target, string(pack))
+	written, err := adapters.InitWithOptions(repo, *target, adapters.InitOptions{
+		Pack:           string(pack),
+		ReleaseVersion: *releaseVersion,
+	})
 	if err != nil {
 		return 1, err
 	}
@@ -983,7 +1006,7 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		maxRetries := fs.Int("max-retries", migrate.DefaultMaxRetries, "maximum retries per migration step before plateau stop")
 		agentTimeout := fs.Duration("agent-timeout", migrate.DefaultAgentTimeout, "per-attempt timeout for each agent invocation")
 		openPRs := fs.Bool("open-prs", false, "open pull requests with gh pr create on verified migration steps")
-		installGate := fs.Bool("install-gate", false, "install the Latis PR downgrade gate on pack-aware branch (pqc/install-gate or harden/install-gate) per migrated repo")
+		installGate := fs.Bool("install-gate", false, "install the Latis PR downgrade gate on pack-aware branch (pqc/install-gate, harden/install-gate, or security/install-gate) per migrated repo")
 		agent := fs.String("agent", "auto", "agent runner (auto | claude | codex | opencode | agy | pi | byok | openai | anthropic)")
 		agentCmd := fs.String("agent-cmd", "", "custom agent command template (placeholders: {prompt_file}, {prompt}, {repo}, {step}, {wave}, {branch}, {base}, {model})")
 		modelName := fs.String("model", "", "optional model override for the agent runner or BYOK API")

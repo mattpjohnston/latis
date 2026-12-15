@@ -108,12 +108,12 @@ func BuildStepBrief(in BriefInput) string {
 	}
 
 	b.WriteString("# Latis Factual-Tier Remediation Brief\n\n")
-	fmt.Fprintf(&b, "- Step ID: `%s`\n", sanitizePromptText(in.Step.ID))
+	fmt.Fprintf(&b, "- Step ID: `%s`\n", sanitizePromptCodeSpan(in.Step.ID))
 	fmt.Fprintf(&b, "- Wave: %d\n", in.Step.Wave)
-	fmt.Fprintf(&b, "- Scope: `%s`\n", in.Step.Scope)
+	fmt.Fprintf(&b, "- Scope: `%s`\n", sanitizePromptCodeSpan(string(in.Step.Scope)))
 	fmt.Fprintf(&b, "- Title: %s\n", sanitizePromptText(in.Step.Title))
 	if in.Step.Branch != "" {
-		fmt.Fprintf(&b, "- Branch: `%s` (base: `%s`)\n", sanitizePromptText(in.Step.Branch), sanitizePromptText(in.Step.BaseBranch))
+		fmt.Fprintf(&b, "- Branch: `%s` (base: `%s`)\n", sanitizePromptCodeSpan(in.Step.Branch), sanitizePromptCodeSpan(in.Step.BaseBranch))
 	}
 	if len(in.Step.DependsOn) > 0 {
 		deps := make([]string, len(in.Step.DependsOn))
@@ -123,7 +123,7 @@ func BuildStepBrief(in BriefInput) string {
 		fmt.Fprintf(&b, "- Depends on: %s\n", strings.Join(deps, ", "))
 	}
 	if in.PolicyName != "" {
-		fmt.Fprintf(&b, "- Policy: `%s`\n", sanitizePromptText(in.PolicyName))
+		fmt.Fprintf(&b, "- Policy: `%s`\n", sanitizePromptCodeSpan(in.PolicyName))
 	}
 	if in.Pack == model.PackHardening || in.Pack == model.PackAll {
 		fmt.Fprintf(&b, "- Pack: `%s`\n", in.Pack)
@@ -137,13 +137,13 @@ func BuildStepBrief(in BriefInput) string {
 		b.WriteString("No pre-populated findings attached to this custom step; resolve all active Latis findings on the target files.\n")
 	} else {
 		for _, f := range in.Step.Findings {
-			safeFile := sanitizePromptText(f.File)
+			safeFile := sanitizePromptCodeSpan(f.File)
 			loc := safeFile
 			if f.Line > 0 {
 				loc = fmt.Sprintf("%s:%d", safeFile, f.Line)
 			}
 			fmt.Fprintf(&b, "- `%s` [%s / %s / %s] `%s`: %s\n",
-				loc, f.RuleID, f.Severity, f.Posture, f.Fingerprint, sanitizePromptText(f.Message))
+				loc, sanitizePromptText(string(f.RuleID)), sanitizePromptText(string(f.Severity)), sanitizePromptText(string(f.Posture)), sanitizePromptCodeSpan(string(f.Fingerprint)), sanitizePromptText(f.Message))
 			if f.Remediation != "" {
 				fmt.Fprintf(&b, "  - Required direction: %s\n", sanitizePromptText(f.Remediation))
 			}
@@ -169,19 +169,21 @@ func BuildStepBrief(in BriefInput) string {
 
 	writeSection("Target files")
 	for _, f := range in.Step.Files {
-		fmt.Fprintf(&b, "- `%s`\n", sanitizePromptText(f))
+		fmt.Fprintf(&b, "- `%s`\n", sanitizePromptCodeSpan(f))
 	}
 
 	writeSection("Control-case diff and adversarial verification expectations")
 	if in.Step.BaseBranch != "" {
-		fmt.Fprintf(&b, "- Stay on branch `%s`; do not switch branches, detach HEAD, or mutate `%s`.\n", in.Step.Branch, in.Step.BaseBranch)
+		safeBranch := sanitizePromptCodeSpan(in.Step.Branch)
+		safeBase := sanitizePromptCodeSpan(in.Step.BaseBranch)
+		fmt.Fprintf(&b, "- Stay on branch `%s`; do not switch branches, detach HEAD, or mutate `%s`.\n", safeBranch, safeBase)
 		switch in.Pack {
 		case model.PackHardening:
-			fmt.Fprintf(&b, "- `latis diff . --range %s..HEAD --pack hardening` must return `PASS` with 0 regressions.\n", in.Step.BaseBranch)
+			fmt.Fprintf(&b, "- `latis diff . --range %s..HEAD --pack hardening` must return `PASS` with 0 regressions.\n", safeBase)
 		case model.PackAll:
-			fmt.Fprintf(&b, "- `latis diff . --range %s..HEAD --pack all --fail-on-compat` must return `PASS` with 0 regressions and 0 cross-file runtime compatibility issues.\n", in.Step.BaseBranch)
+			fmt.Fprintf(&b, "- `latis diff . --range %s..HEAD --pack all --fail-on-compat` must return `PASS` with 0 regressions and 0 cross-file runtime compatibility issues.\n", safeBase)
 		default:
-			fmt.Fprintf(&b, "- `latis diff . --range %s..HEAD --fail-on-compat` must return `PASS` with 0 regressions and 0 cross-file runtime compatibility issues.\n", in.Step.BaseBranch)
+			fmt.Fprintf(&b, "- `latis diff . --range %s..HEAD --fail-on-compat` must return `PASS` with 0 regressions and 0 cross-file runtime compatibility issues.\n", safeBase)
 		}
 	}
 	b.WriteString("- Edit only the target files listed above (and directly paired lockfiles for runtime-floor steps); out-of-scope edits, test-file modifications, and file deletions are rejected.\n")
@@ -198,7 +200,7 @@ func BuildStepBrief(in BriefInput) string {
 	if len(in.Step.VerifyCmds) > 0 {
 		b.WriteString("- Required verification commands:\n")
 		for _, cmd := range in.Step.VerifyCmds {
-			fmt.Fprintf(&b, "  - `%s`\n", cmd)
+			fmt.Fprintf(&b, "  - `%s`\n", sanitizePromptCodeSpan(cmd))
 		}
 	}
 
@@ -206,7 +208,7 @@ func BuildStepBrief(in BriefInput) string {
 		writeSection("Prior attempt deterministic failure trace (resolve these constraints)")
 		fmt.Fprintf(&b, "- Previous attempt: %d\n", in.PriorTrace.Attempt)
 		if in.PriorTrace.FailureFingerprint != "" {
-			fmt.Fprintf(&b, "- Failure fingerprint: `%s` (repeating the identical failure triggers immediate plateau stop)\n", in.PriorTrace.FailureFingerprint)
+			fmt.Fprintf(&b, "- Failure fingerprint: `%s` (repeating the identical failure triggers immediate plateau stop)\n", sanitizePromptCodeSpan(in.PriorTrace.FailureFingerprint))
 		}
 		if in.PriorTrace.AgentError != "" {
 			fmt.Fprintf(&b, "- Runner error: %s\n", sanitizePromptText(in.PriorTrace.AgentError))
@@ -215,24 +217,24 @@ func BuildStepBrief(in BriefInput) string {
 			if chk.Passed {
 				continue
 			}
-			fmt.Fprintf(&b, "- Failed check `%s`", sanitizePromptText(chk.Name))
+			fmt.Fprintf(&b, "- Failed check `%s`", sanitizePromptCodeSpan(chk.Name))
 			if chk.Command != "" {
-				fmt.Fprintf(&b, " (`%s`)", sanitizePromptText(chk.Command))
+				fmt.Fprintf(&b, " (`%s`)", sanitizePromptCodeSpan(chk.Command))
 			}
 			b.WriteString(":\n")
 			if chk.Error != "" {
 				fmt.Fprintf(&b, "  - Error: %s\n", sanitizePromptText(chk.Error))
 			}
 			for _, f := range chk.Findings {
-				safeFile := sanitizePromptText(f.File)
+				safeFile := sanitizePromptCodeSpan(f.File)
 				loc := safeFile
 				if f.Line > 0 {
 					loc = fmt.Sprintf("%s:%d", safeFile, f.Line)
 				}
-				fmt.Fprintf(&b, "  - Finding `%s` at `%s`: %s\n", f.RuleID, loc, sanitizePromptText(f.Message))
+				fmt.Fprintf(&b, "  - Finding `%s` at `%s`: %s\n", sanitizePromptCodeSpan(string(f.RuleID)), loc, sanitizePromptText(f.Message))
 			}
 			if chk.Output != "" {
-				trimmedOut := truncateText(chk.Output, 2048)
+				trimmedOut := sanitizePromptMultiline(truncateText(chk.Output, 2048))
 				fence := safeMarkdownFence(trimmedOut)
 				fmt.Fprintf(&b, "  - Output:\n%s\n%s\n%s\n", fence, trimmedOut, fence)
 			}
@@ -252,13 +254,13 @@ func BuildStepBrief(in BriefInput) string {
 	}
 
 	if in.Prompts.RepoOverride != "" {
-		writeSection(fmt.Sprintf("Repository prompt override (`%s`)", in.Prompts.RepoPath))
+		writeSection(fmt.Sprintf("Repository prompt override (`%s`)", sanitizePromptCodeSpan(in.Prompts.RepoPath)))
 		b.WriteString(in.Prompts.RepoOverride)
 		b.WriteString("\n")
 	}
 
 	if in.Prompts.FileOverride != "" {
-		writeSection(fmt.Sprintf("Explicit prompt override (`%s`)", in.Prompts.FilePath))
+		writeSection(fmt.Sprintf("Explicit prompt override (`%s`)", sanitizePromptCodeSpan(in.Prompts.FilePath)))
 		b.WriteString(in.Prompts.FileOverride)
 		b.WriteString("\n")
 	}
@@ -276,12 +278,12 @@ func extractRuntimeConstraints(scan *model.ScanResult) []string {
 		if f.RuleID != policy.RuleDepFloor && f.RuleID != policy.RuleCompatMismatch {
 			continue
 		}
-		safeFile := sanitizePromptText(f.File)
+		safeFile := sanitizePromptCodeSpan(f.File)
 		loc := safeFile
 		if f.Line > 0 {
 			loc = fmt.Sprintf("%s:%d", safeFile, f.Line)
 		}
-		entry := fmt.Sprintf("`%s` (`%s`): %s", loc, f.RuleID, sanitizePromptText(f.Message))
+		entry := fmt.Sprintf("`%s` (`%s`): %s", loc, sanitizePromptCodeSpan(string(f.RuleID)), sanitizePromptText(f.Message))
 		if !seen[entry] {
 			seen[entry] = true
 			out = append(out, entry)
@@ -307,7 +309,7 @@ func extractControlCases(scan *model.ScanResult, stepFiles []string) []string {
 		if stepSet[a.File] || strings.HasPrefix(a.File, "tls://") || strings.HasPrefix(a.File, "ssh://") {
 			continue
 		}
-		byFile[sanitizePromptText(a.File)] = append(byFile[sanitizePromptText(a.File)], sanitizePromptText(a.Name))
+		byFile[sanitizePromptCodeSpan(a.File)] = append(byFile[sanitizePromptCodeSpan(a.File)], sanitizePromptText(a.Name))
 	}
 	files := make([]string, 0, len(byFile))
 	for f := range byFile {
@@ -324,8 +326,9 @@ func extractControlCases(scan *model.ScanResult, stepFiles []string) []string {
 }
 
 // sanitizePromptText neutralizes untrusted config/finding text interpolated into single-line
-// agent brief bullets by collapsing newlines/tabs into single spaces and stripping ASCII/Unicode
-// control characters (including ESC and NUL) so scanned files cannot inject prompt directives.
+// agent brief bullets by collapsing newlines/tabs into single spaces, stripping ASCII/Unicode
+// control and format characters (including ESC, NUL, bidi overrides, and Unicode tag chars),
+// and neutralizing triple-backtick/tilde code fences so scanned files cannot inject directives.
 func sanitizePromptText(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
@@ -337,14 +340,50 @@ func sanitizePromptText(s string) string {
 				b.WriteByte(' ')
 				prevSpace = true
 			}
-		case r < 0x20 || r == 0x7f || unicode.IsControl(r):
+		case r < 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.Is(unicode.Cf, r):
 			continue
 		default:
 			b.WriteRune(r)
 			prevSpace = false
 		}
 	}
-	return strings.TrimSpace(b.String())
+	out := strings.TrimSpace(b.String())
+	for strings.Contains(out, "```") {
+		out = strings.ReplaceAll(out, "```", "` ` `")
+	}
+	for strings.Contains(out, "~~~") {
+		out = strings.ReplaceAll(out, "~~~", "~ ~ ~")
+	}
+	return out
+}
+
+// sanitizePromptCodeSpan sanitizes untrusted text interpolated inside inline Markdown backtick
+// spans (`...`), additionally replacing single backticks so values cannot break out of the span.
+func sanitizePromptCodeSpan(s string) string {
+	return strings.ReplaceAll(sanitizePromptText(s), "`", "'")
+}
+
+// sanitizePromptMultiline strips control and Unicode format (Cf) characters (such as bidi
+// overrides and ANSI escapes) from multiline untrusted blocks while preserving line structure.
+func sanitizePromptMultiline(s string) string {
+	normalized := strings.ReplaceAll(s, "\r\n", "\n")
+	var b strings.Builder
+	b.Grow(len(normalized))
+	for _, r := range normalized {
+		switch {
+		case r == '\r':
+			b.WriteByte(' ')
+		case r == '\u2028' || r == '\u2029':
+			b.WriteByte('\n')
+		case r == '\n' || r == '\t':
+			b.WriteRune(r)
+		case r < 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.Is(unicode.Cf, r):
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 func uniqueStrings(items []string) []string {

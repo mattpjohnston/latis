@@ -204,10 +204,12 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 						CheckCleartextFallback: runHardening,
 					})
 					out := probeOutcome{target: t, tlsRes: &r}
-					if r.Error != "" {
+					if r.ProbeIncomplete {
+						out.probeIncomplete = true
 						if ctxErr := ctx.Err(); ctxErr != nil {
-							out.probeIncomplete = true
 							out.probeError = ctxErr.Error()
+						} else {
+							out.probeError = r.Error
 						}
 					}
 					outcomes[idx] = out
@@ -215,7 +217,7 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 					r := SSH(ctx, t.Addr, opts.Timeout)
 					out := probeOutcome{target: t, sshRes: &r}
 					if r.Error != "" {
-						if ctxErr := ctx.Err(); ctxErr != nil {
+						if ctxErr := ctx.Err(); ctxErr != nil && sshErrorMatchesParentCtx(r.Error, ctxErr) {
 							out.probeIncomplete = true
 							out.probeError = ctxErr.Error()
 						}
@@ -224,10 +226,12 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 				case TargetJWKS, TargetOIDC:
 					r := JWKS(ctx, t, opts.InsecureSkipVerify, opts.Timeout, pol)
 					out := probeOutcome{target: t, jwksRes: &r}
-					if r.Error != "" {
+					if r.ProbeIncomplete {
+						out.probeIncomplete = true
 						if ctxErr := ctx.Err(); ctxErr != nil {
-							out.probeIncomplete = true
 							out.probeError = ctxErr.Error()
+						} else {
+							out.probeError = r.Error
 						}
 					}
 					outcomes[idx] = out
@@ -291,7 +295,7 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 			})
 			if runPQC {
 				dt, hasDiscovered := discoveredByKey[o.target.CanonicalKey()]
-				suppressCleartextPQCError := runHardening && o.tlsRes.Error != "" &&
+				suppressCleartextPQCError := runHardening && !o.probeIncomplete && o.tlsRes.Error != "" &&
 					(o.tlsRes.CleartextObserved || (hasDiscovered && dt.DeclaredCleartext))
 				if !suppressCleartextPQCError {
 					evaluateTLSProbe(*o.tlsRes, pol, scan)
@@ -336,13 +340,14 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 				probeErr = o.jwksRes.Error
 			}
 			results = append(results, Result{
-				Target:          o.target,
-				Reachable:       reachable,
-				TCPConnected:    reachable || jwksErrorImpliesTCPConnected(*o.jwksRes),
-				ProbeIncomplete: o.probeIncomplete,
-				ProbeError:      probeErr,
-				Vantage:         vantage,
-				JWKS:            o.jwksRes,
+				Target:           o.target,
+				Reachable:        reachable,
+				TCPConnected:     o.jwksRes.TCPConnected || reachable,
+				DialedRemoteAddr: o.jwksRes.DialedRemoteAddr,
+				ProbeIncomplete:  o.probeIncomplete,
+				ProbeError:       probeErr,
+				Vantage:          vantage,
+				JWKS:             o.jwksRes,
 			})
 			if runPQC {
 				evaluateJWKSProbe(*o.jwksRes, pol, scan)
@@ -382,11 +387,11 @@ func incompleteProbeOutcome(t Target, ctxErr error) probeOutcome {
 	}
 	switch t.Kind {
 	case TargetTLS:
-		out.tlsRes = &verify.TLSProbeResult{Target: t.Addr, Error: errMsg}
+		out.tlsRes = &verify.TLSProbeResult{Target: t.Addr, ProbeIncomplete: true, Error: errMsg}
 	case TargetSSH:
 		out.sshRes = &SSHProbeResult{Target: t.Addr, Error: errMsg}
 	case TargetJWKS, TargetOIDC:
-		out.jwksRes = &JWKSProbeResult{Target: t.String(), URL: "https://" + t.Addr, Error: errMsg}
+		out.jwksRes = &JWKSProbeResult{Target: t.String(), URL: "https://" + t.Addr, ProbeIncomplete: true, Error: errMsg}
 	}
 	return out
 }
@@ -405,17 +410,27 @@ func sshErrorImpliesTCPConnected(r SSHProbeResult) bool {
 		strings.HasPrefix(e, "parse ")
 }
 
-func jwksErrorImpliesTCPConnected(r JWKSProbeResult) bool {
-	e := strings.TrimSpace(r.Error)
-	return strings.Contains(e, "x509:") ||
-		strings.Contains(e, "remote error: tls:") ||
-		strings.Contains(e, "tls: ") ||
-		strings.HasPrefix(e, "HTTP ") ||
-		strings.HasPrefix(e, "parse JWKS JSON") ||
-		strings.HasPrefix(e, "parse OIDC discovery JSON") ||
-		strings.HasPrefix(e, "OIDC discovery document") ||
-		strings.HasPrefix(e, "JWKS document contains no keys") ||
-		strings.HasPrefix(e, "response from ")
+func isParentContextError(ctx context.Context, err error) bool {
+	if ctx == nil || ctx.Err() == nil || err == nil {
+		return false
+	}
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+}
+
+func sshErrorMatchesParentCtx(errStr string, ctxErr error) bool {
+	if ctxErr == nil {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(errStr))
+	if errors.Is(ctxErr, context.DeadlineExceeded) {
+		return strings.Contains(lower, "context deadline exceeded") ||
+			strings.Contains(lower, "i/o timeout")
+	}
+	if errors.Is(ctxErr, context.Canceled) {
+		return strings.Contains(lower, "context canceled") ||
+			strings.Contains(lower, "operation was canceled")
+	}
+	return false
 }
 
 func deduplicateAndSortProbeFindings(in []model.Finding) []model.Finding {

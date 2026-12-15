@@ -3,6 +3,7 @@ package adapters_test
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -202,14 +203,111 @@ func TestInitHardeningPreservesExistingPQCGate(t *testing.T) {
 	}
 }
 
-func TestDefaultReleaseVersionSupportsPackFlags(t *testing.T) {
-	if adapters.DefaultReleaseVersion == "0.1.0-rc.1" || adapters.DefaultReleaseVersion == "0.2.0-rc.1" {
-		t.Fatalf("DefaultReleaseVersion=%q predates --pack support", adapters.DefaultReleaseVersion)
+type parsedSemver struct {
+	major, minor, patch int
+	prerelease          string
+}
+
+func parseSemverForTest(t *testing.T, raw string) parsedSemver {
+	t.Helper()
+	v := strings.TrimPrefix(strings.TrimSpace(raw), "v")
+	core, pre, _ := strings.Cut(v, "-")
+	parts := strings.Split(core, ".")
+	if len(parts) != 3 {
+		t.Fatalf("invalid semver %q: want major.minor.patch[-prerelease]", raw)
 	}
-	if !strings.HasPrefix(adapters.DefaultReleaseVersion, "0.3.") {
-		t.Fatalf("DefaultReleaseVersion=%q must target >= 0.3.x release supporting --pack", adapters.DefaultReleaseVersion)
+	maj, err1 := strconv.Atoi(parts[0])
+	minV, err2 := strconv.Atoi(parts[1])
+	pat, err3 := strconv.Atoi(parts[2])
+	if err1 != nil || err2 != nil || err3 != nil || maj < 0 || minV < 0 || pat < 0 {
+		t.Fatalf("invalid semver numeric components in %q", raw)
+	}
+	return parsedSemver{major: maj, minor: minV, patch: pat, prerelease: pre}
+}
+
+func compareSemverForTest(a, b parsedSemver) int {
+	for _, pair := range [][2]int{{a.major, b.major}, {a.minor, b.minor}, {a.patch, b.patch}} {
+		if pair[0] != pair[1] {
+			if pair[0] < pair[1] {
+				return -1
+			}
+			return 1
+		}
+	}
+	if a.prerelease == b.prerelease {
+		return 0
+	}
+	if a.prerelease == "" {
+		return 1
+	}
+	if b.prerelease == "" {
+		return -1
+	}
+	aParts := strings.Split(a.prerelease, ".")
+	bParts := strings.Split(b.prerelease, ".")
+	for i := 0; i < len(aParts) && i < len(bParts); i++ {
+		if aParts[i] == bParts[i] {
+			continue
+		}
+		ai, aErr := strconv.Atoi(aParts[i])
+		bi, bErr := strconv.Atoi(bParts[i])
+		switch {
+		case aErr == nil && bErr == nil:
+			if ai < bi {
+				return -1
+			}
+			return 1
+		case aErr == nil:
+			return -1
+		case bErr == nil:
+			return 1
+		case aParts[i] < bParts[i]:
+			return -1
+		default:
+			return 1
+		}
+	}
+	if len(aParts) < len(bParts) {
+		return -1
+	}
+	return 1
+}
+
+func TestDefaultReleaseVersionSupportsPackFlags(t *testing.T) {
+	// DefaultReleaseVersion stays pinned to the latest published PQC GitHub release so default
+	// --pack pqc and copilot-setup-steps.yml never fail on an unpublished tag.
+	if adapters.DefaultReleaseVersion != "0.2.0-rc.1" {
+		t.Fatalf("DefaultReleaseVersion=%q, want published release %q", adapters.DefaultReleaseVersion, "0.2.0-rc.1")
 	}
 
+	// DefaultPackReleaseVersion must satisfy semver >= 0.3.0-rc.1 for --pack hardening and --pack all gates.
+	gotPackVer := parseSemverForTest(t, adapters.DefaultPackReleaseVersion)
+	minPackVer := parseSemverForTest(t, "0.3.0-rc.1")
+	if compareSemverForTest(gotPackVer, minPackVer) < 0 {
+		t.Fatalf("DefaultPackReleaseVersion=%q must be >= 0.3.0-rc.1", adapters.DefaultPackReleaseVersion)
+	}
+
+	// Default Init (pqc) pins DefaultReleaseVersion on both PQC workflow and copilot-setup-steps.yml.
+	pqcDir := t.TempDir()
+	if _, err := adapters.Init(pqcDir, "all"); err != nil {
+		t.Fatalf("Init(all): %v", err)
+	}
+	for _, rel := range []string{
+		".github/workflows/latis-pqc-gate.yml",
+		".gitlab/latis-pqc-gate.yml",
+		".github/workflows/copilot-setup-steps.yml",
+	} {
+		raw, err := os.ReadFile(filepath.Join(pqcDir, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		if !strings.Contains(string(raw), "LATIS_VERSION: "+adapters.DefaultReleaseVersion) {
+			t.Fatalf("%s missing published DefaultReleaseVersion %s:\n%s", rel, adapters.DefaultReleaseVersion, string(raw))
+		}
+	}
+
+	// Pack workflows (--pack hardening and --pack all) pin DefaultPackReleaseVersion while
+	// copilot-setup-steps.yml keeps DefaultReleaseVersion unless explicitly overridden.
 	for _, tc := range []struct {
 		pack string
 		rel  string
@@ -218,8 +316,8 @@ func TestDefaultReleaseVersionSupportsPackFlags(t *testing.T) {
 		{pack: "all", rel: ".github/workflows/latis-pqc-gate.yml"},
 	} {
 		dir := t.TempDir()
-		if _, err := adapters.InitForPack(dir, "github-actions", tc.pack); err != nil {
-			t.Fatalf("InitForPack(%s): %v", tc.pack, err)
+		if _, err := adapters.InitForPack(dir, "all", tc.pack); err != nil {
+			t.Fatalf("InitForPack(all, %s): %v", tc.pack, err)
 		}
 		raw, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(tc.rel)))
 		if err != nil {
@@ -229,11 +327,86 @@ func TestDefaultReleaseVersionSupportsPackFlags(t *testing.T) {
 		if !strings.Contains(body, "--pack "+tc.pack) {
 			t.Fatalf("%s missing --pack %s", tc.rel, tc.pack)
 		}
-		if !strings.Contains(body, "LATIS_VERSION: "+adapters.DefaultReleaseVersion) {
-			t.Fatalf("%s missing pinned LATIS_VERSION %s:\n%s", tc.rel, adapters.DefaultReleaseVersion, body)
+		if !strings.Contains(body, "LATIS_VERSION: "+adapters.DefaultPackReleaseVersion) {
+			t.Fatalf("%s missing DefaultPackReleaseVersion %s:\n%s", tc.rel, adapters.DefaultPackReleaseVersion, body)
 		}
-		if strings.Contains(body, "0.1.0-rc.1") || strings.Contains(body, "0.2.0-rc.1") {
-			t.Fatalf("%s pins a release predating --pack:\n%s", tc.rel, body)
+		copilotRaw, err := os.ReadFile(filepath.Join(dir, ".github", "workflows", "copilot-setup-steps.yml"))
+		if err != nil {
+			t.Fatalf("read copilot-setup-steps.yml: %v", err)
 		}
+		if !strings.Contains(string(copilotRaw), "LATIS_VERSION: "+adapters.DefaultReleaseVersion) {
+			t.Fatalf("copilot-setup-steps.yml should stay pinned to DefaultReleaseVersion %s:\n%s", adapters.DefaultReleaseVersion, string(copilotRaw))
+		}
+	}
+
+	// Explicit ReleaseVersion override applies cleanly (stripping optional leading "v") and rejects invalid chars.
+	overrideDir := t.TempDir()
+	if _, err := adapters.InitWithOptions(overrideDir, "github-actions", adapters.InitOptions{
+		Pack:           "hardening",
+		ReleaseVersion: "v0.4.0",
+	}); err != nil {
+		t.Fatalf("InitWithOptions(override): %v", err)
+	}
+	overrideWF, err := os.ReadFile(filepath.Join(overrideDir, ".github", "workflows", "latis-hardening-gate.yml"))
+	if err != nil {
+		t.Fatalf("read overridden workflow: %v", err)
+	}
+	if !strings.Contains(string(overrideWF), "LATIS_VERSION: 0.4.0") {
+		t.Fatalf("expected overridden LATIS_VERSION: 0.4.0:\n%s", string(overrideWF))
+	}
+	for _, badVer := range []string{"v", "0.3.0; rm -rf /", "0.3.0\nfoo"} {
+		if _, err := adapters.InitWithOptions(t.TempDir(), "github-actions", adapters.InitOptions{
+			Pack:           "pqc",
+			ReleaseVersion: badVer,
+		}); err == nil {
+			t.Fatalf("expected InitWithOptions to reject invalid ReleaseVersion %q", badVer)
+		}
+	}
+}
+
+func TestInitWorkflowSARIFCategoriesAndSafeBaseRefEnv(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := adapters.InitForPack(dir, "github-actions", "pqc"); err != nil {
+		t.Fatalf("InitForPack(pqc): %v", err)
+	}
+	if _, err := adapters.InitForPack(dir, "github-actions", "hardening"); err != nil {
+		t.Fatalf("InitForPack(hardening): %v", err)
+	}
+	if _, err := adapters.InitForPack(dir, "gitlab", "hardening"); err != nil {
+		t.Fatalf("InitForPack(gitlab hardening): %v", err)
+	}
+
+	pqcWFBytes, err := os.ReadFile(filepath.Join(dir, ".github", "workflows", "latis-pqc-gate.yml"))
+	if err != nil {
+		t.Fatalf("read pqc workflow: %v", err)
+	}
+	hardWFBytes, err := os.ReadFile(filepath.Join(dir, ".github", "workflows", "latis-hardening-gate.yml"))
+	if err != nil {
+		t.Fatalf("read hardening workflow: %v", err)
+	}
+	pqcWF := string(pqcWFBytes)
+	hardWF := string(hardWFBytes)
+
+	if !strings.Contains(pqcWF, "category: latis-pqc") {
+		t.Fatalf("pqc workflow missing distinct SARIF category latis-pqc:\n%s", pqcWF)
+	}
+	if !strings.Contains(hardWF, "category: latis-hardening") {
+		t.Fatalf("hardening workflow missing distinct SARIF category latis-hardening:\n%s", hardWF)
+	}
+	for name, wf := range map[string]string{"pqc": pqcWF, "hardening": hardWF} {
+		if strings.Contains(wf, "origin/${{ github.base_ref }}") {
+			t.Fatalf("%s workflow must not inline-interpolate github.base_ref into shell:\n%s", name, wf)
+		}
+		if !strings.Contains(wf, "BASE_REF: ${{ github.base_ref }}") || !strings.Contains(wf, `origin/${BASE_REF}..HEAD`) {
+			t.Fatalf("%s workflow missing env-bound BASE_REF:\n%s", name, wf)
+		}
+	}
+
+	glHardBytes, err := os.ReadFile(filepath.Join(dir, ".gitlab", "latis-hardening-gate.yml"))
+	if err != nil {
+		t.Fatalf("read gitlab hardening workflow: %v", err)
+	}
+	if !strings.Contains(string(glHardBytes), "local: '.gitlab/latis-hardening-gate.yml'") {
+		t.Fatalf("gitlab hardening template missing .gitlab-ci.yml include hint:\n%s", string(glHardBytes))
 	}
 }

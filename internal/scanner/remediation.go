@@ -59,14 +59,35 @@ func VerifyFileRemediationWithTree(
 		}
 	}
 
+	var baseWAFIdx, headWAFIdx *hardeningWAFIndex
+	if strings.EqualFold(filepath.Ext(rel), ".tf") && sshTree != nil && scanPol.EffectivePack().Includes(model.PackHardening) {
+		siblingFiles := collectTFModuleSiblingsFromTree(rel, sshTree)
+		if len(siblingFiles) > 0 {
+			if len(baseBytes) > 0 {
+				baseFiles := make(map[string][]byte, len(siblingFiles)+1)
+				for k, v := range siblingFiles {
+					baseFiles[k] = v
+				}
+				baseFiles[rel] = baseBytes
+				baseWAFIdx = collectRepoWAFAssociations(baseFiles)
+			}
+			headFiles := make(map[string][]byte, len(siblingFiles)+1)
+			for k, v := range siblingFiles {
+				headFiles[k] = v
+			}
+			headFiles[rel] = headBytes
+			headWAFIdx = collectRepoWAFAssociations(headFiles)
+		}
+	}
+
 	var baseAssets []model.Asset
 	var basePosture model.FilePosture
 	if len(baseBytes) > 0 {
-		basePosture, _ = ScanFileBytes(rel, baseBytes, scanPol, &baseAssets)
+		basePosture, _ = scanFileBytesWithContext(rel, baseBytes, scanPol, &baseAssets, nil, baseWAFIdx)
 	}
 
 	var headAssets []model.Asset
-	headPosture, headCerts := ScanFileBytes(rel, headBytes, scanPol, &headAssets)
+	headPosture, headCerts := scanFileBytesWithContext(rel, headBytes, scanPol, &headAssets, nil, headWAFIdx)
 
 	if isSSHConfigPath(rel) && headPosture.SSH.HasInclude && sshTree != nil {
 		resolved, resErr := ResolveSSHConfig(rel, headBytes, sshTree)
@@ -179,7 +200,7 @@ func VerifyFileRemediationWithTree(
 		}
 	}
 
-	if msg := verifyHardeningRemediation(rel, baseBytes, headBytes, basePosture, headPosture, ruleSet, scanPol); msg != "" {
+	if msg := verifyHardeningRemediation(rel, baseBytes, headBytes, basePosture, headPosture, ruleSet, scanPol, headWAFIdx); msg != "" {
 		return msg
 	}
 
@@ -194,6 +215,30 @@ func VerifyFileRemediationWithTree(
 	}
 
 	return ""
+}
+
+func collectTFModuleSiblingsFromTree(rel string, tree SSHFileTree) map[string][]byte {
+	if tree == nil {
+		return nil
+	}
+	paths, err := tree.ListPaths()
+	if err != nil {
+		return nil
+	}
+	wantDir := tfModuleDir(rel)
+	siblings := map[string][]byte{}
+	for _, p := range paths {
+		pSlash := strings.TrimPrefix(filepath.ToSlash(p), "./")
+		if pSlash == rel || !strings.EqualFold(filepath.Ext(pSlash), ".tf") || tfModuleDir(pSlash) != wantDir {
+			continue
+		}
+		data, isSym, _, readErr := tree.ReadEntry(pSlash)
+		if readErr != nil || isSym {
+			continue
+		}
+		siblings[pSlash] = data
+	}
+	return siblings
 }
 
 func verifyTLSKEXRemediation(

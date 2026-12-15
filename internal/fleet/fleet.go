@@ -44,10 +44,14 @@ func installGatePRKey(repoID string, pack model.PackID) string {
 }
 
 func installGateBranchForPack(pack model.PackID) string {
-	if pack == model.PackHardening {
+	switch effectivePack(pack) {
+	case model.PackHardening:
 		return "harden/install-gate"
+	case model.PackAll:
+		return "security/install-gate"
+	default:
+		return "pqc/install-gate"
 	}
-	return "pqc/install-gate"
 }
 
 // Run orchestrates multi-repository scanning, endpoint discovery/probing, CycloneDX/DuckDB
@@ -922,10 +926,12 @@ func executeBudgetedRepoMigration(
 		}
 	}
 	if !gateHandled && hasInWaveStep {
+		prevGate, gateExisted := ckpt.PRs[gateKey]
+		gateAlreadyOpened := gateExisted && prevGate.Status == PRStatusOpened &&
+			prevGate.Branch == wantGateBranch &&
+			(prevGate.BaseBranch == "" || prevGate.BaseBranch == tgt.BaseBranch)
 		if opts.OpenPRs && opts.Budget.MaxOpenPRs > 0 {
-			prevGate, existed := ckpt.PRs[gateKey]
-			alreadyOpened := existed && prevGate.Status == PRStatusOpened && prevGate.Branch == wantGateBranch && effectivePack(prevGate.Pack) == wantPack
-			if !alreadyOpened && (ckpt.CountOpenedPRs() >= opts.Budget.MaxOpenPRs || ckpt.Usage.PRsOpened >= opts.Budget.MaxOpenPRs) {
+			if !gateAlreadyOpened && (ckpt.CountOpenedPRs() >= opts.Budget.MaxOpenPRs || ckpt.Usage.PRsOpened >= opts.Budget.MaxOpenPRs) {
 				return nil, RepoBudgetDeferred, false, "", nil
 			}
 		}
@@ -934,7 +940,7 @@ func executeBudgetedRepoMigration(
 			RepoRoot:        tgt.Path,
 			Policy:          pol,
 			BaseBranch:      tgt.BaseBranch,
-			OpenPRs:         opts.OpenPRs,
+			OpenPRs:         opts.OpenPRs && !gateAlreadyOpened,
 			InstallGate:     true,
 			InstallGateOnly: true,
 			Progress:        opts.Progress,
@@ -957,7 +963,7 @@ func executeBudgetedRepoMigration(
 		gateStatus := PRStatusLocalBranch
 		if strings.TrimSpace(gateRep.InstallGatePRURL) != "" {
 			gateStatus = PRStatusOpened
-		} else if prevGate, existed := ckpt.PRs[gateKey]; existed && prevGate.Status == PRStatusOpened && prevGate.Branch == gateBranch && effectivePack(prevGate.Pack) == wantPack {
+		} else if gateExisted && prevGate.Status == PRStatusOpened && prevGate.Branch == gateBranch && (prevGate.BaseBranch == "" || prevGate.BaseBranch == tgt.BaseBranch) {
 			gateStatus = PRStatusOpened
 		}
 		newlyOpened, upErr := ckpt.UpsertPR(TrackedPR{
@@ -1015,12 +1021,15 @@ func executeBudgetedRepoMigration(
 			break
 		}
 
+		stepKey := PRKey(tgt.ID, step.ID)
+		prevStepPR, stepExisted := ckpt.PRs[stepKey]
+		stepAlreadyOpened := stepExisted && prevStepPR.Status == PRStatusOpened &&
+			prevStepPR.Branch == step.Branch &&
+			(prevStepPR.BaseBranch == "" || prevStepPR.BaseBranch == step.BaseBranch)
+
 		// Check cumulative and per-run open PR budgets strictly when --open-prs is active.
 		if opts.OpenPRs && !opts.DryRun && opts.Budget.MaxOpenPRs > 0 {
-			key := PRKey(tgt.ID, step.ID)
-			prev, existed := ckpt.PRs[key]
-			alreadyOpened := existed && prev.Status == PRStatusOpened && prev.Branch == step.Branch && effectivePack(prev.Pack) == wantPack
-			if !alreadyOpened && (ckpt.CountOpenedPRs() >= opts.Budget.MaxOpenPRs || ckpt.Usage.PRsOpened >= opts.Budget.MaxOpenPRs) {
+			if !stepAlreadyOpened && (ckpt.CountOpenedPRs() >= opts.Budget.MaxOpenPRs || ckpt.Usage.PRsOpened >= opts.Budget.MaxOpenPRs) {
 				deferredAny = true
 				break
 			}
@@ -1036,7 +1045,7 @@ func executeBudgetedRepoMigration(
 			DryRun:           opts.DryRun,
 			MaxRetries:       opts.MaxRetries,
 			AgentTimeout:     opts.AgentTimeout,
-			OpenPRs:          opts.OpenPRs,
+			OpenPRs:          opts.OpenPRs && !stepAlreadyOpened,
 			InstallGate:      false,
 			Agent:            opts.Agent,
 			AgentCmd:         opts.AgentCmd,
@@ -1079,7 +1088,7 @@ func executeBudgetedRepoMigration(
 				prStatus := PRStatusLocalBranch
 				if strings.TrimSpace(sr.PRURL) != "" {
 					prStatus = PRStatusOpened
-				} else if prev, existed := ckpt.PRs[key]; existed && prev.Status == PRStatusOpened && prev.Branch == sr.Branch && effectivePack(prev.Pack) == wantPack {
+				} else if prev, existed := ckpt.PRs[key]; existed && prev.Status == PRStatusOpened && prev.Branch == sr.Branch && (prev.BaseBranch == "" || prev.BaseBranch == sr.BaseBranch) {
 					prStatus = PRStatusOpened
 				}
 				newlyOpened, upErr := ckpt.UpsertPR(TrackedPR{

@@ -67,9 +67,11 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			if strings.TrimSpace(planMeta.BaseBranch) != "" {
 				opts.BaseBranch = planMeta.BaseBranch
 			}
-			if (opts.Policy.Pack == "" || opts.Policy.Pack == model.PackPQC) && planMeta.Pack != "" {
-				opts.Policy.Pack = planMeta.Pack
+			resolvedPack, packErr := reconcilePolicyPackWithPlan(opts.Policy.Pack, planMeta)
+			if packErr != nil {
+				return nil, packErr
 			}
+			opts.Policy.Pack = resolvedPack
 		}
 		report := &Report{
 			Repo:       opts.RepoRoot,
@@ -113,8 +115,19 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	if remPlan.BaseBranch != "" {
 		opts.BaseBranch = remPlan.BaseBranch
 	}
-	if opts.Policy.Pack == "" && remPlan.Pack != "" {
-		opts.Policy.Pack = remPlan.Pack
+	if opts.PlanPath != "" {
+		resolvedPack, packErr := reconcilePolicyPackWithPlan(opts.Policy.Pack, remPlan)
+		if packErr != nil {
+			return nil, packErr
+		}
+		if resolvedPack != opts.Policy.Pack {
+			opts.Policy.Pack = resolvedPack
+			if remPlan.Pack == "" && resolvedPack != "" && resolvedPack != model.PackPQC {
+				if refreshed, sErr := scanner.ScanRepo(ctx, opts.RepoRoot, opts.Policy); sErr == nil {
+					scanRes = refreshed
+				}
+			}
+		}
 	}
 
 	prompts, err := loadPromptLayersForPack(opts.RepoRoot, opts.PromptFile, opts.Policy.EffectivePack())
@@ -659,10 +672,14 @@ func executeStep(
 }
 
 func installGateBranchForPack(pack model.PackID) string {
-	if pack == model.PackHardening {
+	switch pack {
+	case model.PackHardening:
 		return "harden/install-gate"
+	case model.PackAll:
+		return "security/install-gate"
+	default:
+		return "pqc/install-gate"
 	}
-	return "pqc/install-gate"
 }
 
 func installGateCommitTitle(pack model.PackID) string {
@@ -734,7 +751,11 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 		} else {
 			gateDiffPol.Pack = model.PackPQC
 		}
-		diffChk := checkDiffGateAtCommit(ctx, wtDir, gateBaseSHA, gateCommitSHA, gateDiffPol)
+		var gatePreCompat map[model.Fingerprint]bool
+		if pack == model.PackHardening {
+			gatePreCompat = baseCompatFingerprints(ctx, wtDir, gateBaseSHA, gateDiffPol)
+		}
+		diffChk := checkDiffGateAtCommit(ctx, wtDir, gateBaseSHA, gateCommitSHA, gateDiffPol, gatePreCompat)
 		if !diffChk.Passed {
 			gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
 			gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, gateBranch, priorSHA)
@@ -766,6 +787,48 @@ func loadPlanMetadata(planPath string) (*plan.Plan, error) {
 		return nil, fmt.Errorf("plan file %s has invalid pack %q", planPath, loaded.Pack)
 	}
 	return &loaded, nil
+}
+
+func inferPlanPack(p *plan.Plan) model.PackID {
+	if p == nil {
+		return ""
+	}
+	if p.Pack != "" {
+		return p.Pack
+	}
+	var needPQC, needHardening bool
+	for _, s := range p.Steps {
+		sPQC, sHard := stepRequiredPacks(s)
+		needPQC = needPQC || sPQC
+		needHardening = needHardening || sHard
+	}
+	switch {
+	case needPQC && needHardening:
+		return model.PackAll
+	case needHardening:
+		return model.PackHardening
+	case needPQC:
+		return model.PackPQC
+	default:
+		return ""
+	}
+}
+
+func reconcilePolicyPackWithPlan(policyPack model.PackID, p *plan.Plan) (model.PackID, error) {
+	if p == nil {
+		return policyPack, nil
+	}
+	planPack := inferPlanPack(p)
+	if policyPack == "" {
+		return planPack, nil
+	}
+	if p.Pack != "" && !policyPack.Includes(p.Pack) {
+		return "", fmt.Errorf("policy pack %q conflicts with plan pack %q (omit --pack or pass --pack %s)", policyPack, p.Pack, p.Pack)
+	}
+	if p.Pack == "" && planPack != "" && !policyPack.Includes(planPack) {
+		return "", fmt.Errorf("policy pack %q conflicts with plan steps requiring pack %q (omit --pack or pass --pack %s)", policyPack, planPack, planPack)
+	}
+	return policyPack, nil
 }
 
 func logProgress(w io.Writer, format string, args ...any) {

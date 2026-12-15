@@ -102,24 +102,30 @@ func TestLoop4_B8_DeadlineExpiryFailsClosedForPrivateTargets(t *testing.T) {
 			hard004 = append(hard004, f)
 		}
 	}
-	if len(hard004) != 1 {
-		t.Fatalf("expected 1 LATIS-HARD-004 finding for truncated private endpoint, got %d: %+v", len(hard004), rep.Scan.ActiveFindings)
+	if len(hard004) != 2 {
+		t.Fatalf("expected 2 LATIS-HARD-004 findings (interrupted silent target + queued private target), got %d: %+v", len(hard004), rep.Scan.ActiveFindings)
 	}
-	f := hard004[0]
-	if f.Severity != model.SeverityError {
-		t.Fatalf("Severity = %s, want %s", f.Severity, model.SeverityError)
+	var privFinding *model.Finding
+	for i := range hard004 {
+		f := hard004[i]
+		if f.Severity != model.SeverityError {
+			t.Fatalf("Severity = %s, want %s", f.Severity, model.SeverityError)
+		}
+		if f.AuditStatus != model.AuditNeedsValidation {
+			t.Fatalf("AuditStatus = %s, want %s", f.AuditStatus, model.AuditNeedsValidation)
+		}
+		if f.EvidenceSource != model.EvidenceWire {
+			t.Fatalf("EvidenceSource = %s, want %s", f.EvidenceSource, model.EvidenceWire)
+		}
+		if !strings.Contains(strings.ToLower(f.Message), "deadline") && !strings.Contains(strings.ToLower(f.Message), "cancel") {
+			t.Fatalf("expected finding message to explain deadline/cancellation, got %q", f.Message)
+		}
+		if f.File == "infra/internal-alb.tf" && f.Line == 42 {
+			privFinding = &hard004[i]
+		}
 	}
-	if f.AuditStatus != model.AuditNeedsValidation {
-		t.Fatalf("AuditStatus = %s, want %s", f.AuditStatus, model.AuditNeedsValidation)
-	}
-	if f.EvidenceSource != model.EvidenceWire {
-		t.Fatalf("EvidenceSource = %s, want %s", f.EvidenceSource, model.EvidenceWire)
-	}
-	if f.File != "infra/internal-alb.tf" || f.Line != 42 {
-		t.Fatalf("File:Line = %s:%d, want infra/internal-alb.tf:42", f.File, f.Line)
-	}
-	if !strings.Contains(strings.ToLower(f.Message), "deadline") && !strings.Contains(strings.ToLower(f.Message), "cancel") {
-		t.Fatalf("expected finding message to explain deadline/cancellation, got %q", f.Message)
+	if privFinding == nil {
+		t.Fatalf("expected LATIS-HARD-004 finding for infra/internal-alb.tf:42, got %+v", hard004)
 	}
 
 	// Also verify context cancellation (not just deadline exceeded) fails closed.

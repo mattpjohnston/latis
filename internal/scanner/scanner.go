@@ -25,6 +25,18 @@ var (
 	reExemptMarker = regexp.MustCompile(`(?i)(?:pqc|latis)-exempt\s*:`)
 )
 
+// IsIgnoredPath reports whether rel lies under any directory skipped by ScanRepo
+// (.git, node_modules, vendor, .venv, dist, build, target, .latis).
+func IsIgnoredPath(rel string) bool {
+	cleaned := strings.TrimPrefix(filepath.ToSlash(rel), "./")
+	for _, seg := range strings.Split(cleaned, "/") {
+		if skipDirs[seg] {
+			return true
+		}
+	}
+	return false
+}
+
 // HasExemptionMarker reports whether line contains any inline Latis/PQC exemption marker,
 // including bare markers without a note.
 func HasExemptionMarker(line string) bool {
@@ -350,6 +362,17 @@ func ScanFileBytes(relPath string, data []byte, pol policy.Policy, assets *[]mod
 // resolves OpenSSH Include directives strictly within that verified tree.
 func ScanFileBytesWithTree(relPath string, data []byte, pol policy.Policy, assets *[]model.Asset, sshTree SSHFileTree) (model.FilePosture, int) {
 	return scanFileBytesWithContext(relPath, data, pol, assets, sshTree, nil)
+}
+
+// ScanFileBytesInModule evaluates relPath using moduleFiles to build the module-scoped
+// Terraform WAF/throttling association index when hardening rules are active.
+func ScanFileBytesInModule(relPath string, moduleFiles map[string][]byte, pol policy.Policy, assets *[]model.Asset) (model.FilePosture, int) {
+	var wafIdx *hardeningWAFIndex
+	if pol.EffectivePack().Includes(model.PackHardening) && len(moduleFiles) > 0 {
+		wafIdx = collectRepoWAFAssociations(moduleFiles)
+	}
+	data := moduleFiles[filepath.ToSlash(relPath)]
+	return scanFileBytesWithContext(relPath, data, pol, assets, nil, wafIdx)
 }
 
 func scanFileBytesWithContext(relPath string, data []byte, pol policy.Policy, assets *[]model.Asset, sshTree SSHFileTree, wafIdx *hardeningWAFIndex) (model.FilePosture, int) {

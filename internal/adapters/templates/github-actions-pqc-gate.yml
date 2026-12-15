@@ -36,9 +36,11 @@ jobs:
       - name: Run deterministic PQC posture-delta gate
         id: latis
         continue-on-error: true
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
           latis diff . \
-            --range "origin/${{ github.base_ref }}..HEAD" \
+            --range "origin/${BASE_REF}..HEAD" \
             --sarif latis-pr.sarif \
             --pr-comment latis-pr-comment.md \
             __LATIS_DIFF_FLAGS__
@@ -49,6 +51,7 @@ jobs:
         uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: latis-pr.sarif
+          category: latis-pqc
 
       - name: Post zero-GHAS PR comment (works on all private repos)
         if: always() && github.event.pull_request.head.repo.full_name == github.repository && hashFiles('latis-pr-comment.md') != ''

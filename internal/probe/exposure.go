@@ -168,10 +168,13 @@ func DiffExposure(discovered []DiscoveredTarget, results []Result, pol policy.Po
 		// Case 2a: Cleartext exposure on a TLS target — evaluate BEFORE skipping !transportReachable
 		// because a live cleartext HTTP listener fails the TLS handshake while positively answering
 		// plaintext HTTP on the wire.
-		tcpConnected := res.TCPConnected || (res.TLS != nil && res.TLS.TCPConnected)
+		tcpConnected := res.TCPConnected ||
+			(res.TLS != nil && res.TLS.TCPConnected) ||
+			(res.JWKS != nil && res.JWKS.TCPConnected)
 		cleartextObserved := res.CleartextObserved || (res.TLS != nil && res.TLS.CleartextObserved)
-		if resKind == TargetTLS &&
-			((tcpConnected && cleartextObserved) || (res.Reachable && res.TLS != nil && strings.TrimSpace(res.TLS.TLSVersion) == "")) {
+		cleartextTLSDetected := resKind == TargetTLS &&
+			((tcpConnected && cleartextObserved) || (res.Reachable && res.TLS != nil && strings.TrimSpace(res.TLS.TLSVersion) == ""))
+		if cleartextTLSDetected {
 			msg := fmt.Sprintf("Endpoint %s is reachable over the live network without an encrypted TLS handshake (cleartext exposure)", targetKey)
 			if hasDiscovered && strings.TrimSpace(dt.SourceFile) != "" {
 				msg = fmt.Sprintf("Endpoint %s declared in %s is reachable over the live network without an encrypted TLS handshake (cleartext exposure)", targetKey, sourceLabel)
@@ -195,28 +198,44 @@ func DiffExposure(discovered []DiscoveredTarget, results []Result, pol policy.Po
 			effectiveExposureLayer(dt.ExposureLayer) == ExposureLayerTransport &&
 			res.Vantage.Effective() == VantageExternal
 
+		emitIncompleteFinding := func() {
+			errDetail := probeResultError(res)
+			var msg, rem string
+			switch {
+			case hasDiscovered && strings.TrimSpace(dt.SourceFile) != "" && dt.DeclaredExposure == model.ExposurePrivate:
+				msg = fmt.Sprintf("Exposure verification for private/internal endpoint %s declared in %s did not complete before the probe deadline or cancellation", targetKey, sourceLabel)
+				rem = fmt.Sprintf("Re-run live exposure verification for %s with a longer probe deadline/timeout or higher concurrency to confirm reachability against the private/internal declaration in %s.", targetKey, sourceLabel)
+			case hasDiscovered && strings.TrimSpace(dt.SourceFile) != "":
+				msg = fmt.Sprintf("Exposure verification for endpoint %s declared in %s did not complete before the probe deadline or cancellation", targetKey, sourceLabel)
+				rem = fmt.Sprintf("Re-run live exposure verification for %s with a longer probe deadline/timeout or higher concurrency to confirm live posture against the declaration in %s.", targetKey, sourceLabel)
+			default:
+				msg = fmt.Sprintf("Exposure verification for endpoint %s did not complete before the probe deadline or cancellation", targetKey)
+				rem = fmt.Sprintf("Re-run live exposure verification for %s with a longer probe deadline/timeout or higher concurrency to complete live exposure verification.", targetKey)
+			}
+			if errDetail != "" {
+				msg = fmt.Sprintf("%s (%s)", msg, errDetail)
+			}
+			appendFinding(model.Finding{
+				Fingerprint:    policy.Fingerprint(policy.RuleHardeningExposureDrift, targetKey, "exposure-probe-incomplete"),
+				RuleID:         policy.RuleHardeningExposureDrift,
+				File:           fileRef,
+				Line:           line,
+				Message:        msg,
+				Remediation:    rem,
+				Severity:       model.SeverityError,
+				Posture:        model.PostureQuantumVulnerable,
+				AuditStatus:    model.AuditNeedsValidation,
+				EvidenceSource: model.EvidenceWire,
+			})
+		}
+
+		incomplete := isIncompleteProbeResult(res)
 		transportReachable := res.Reachable || tcpConnected
 		if !transportReachable {
-			// Fail closed when context deadline or cancellation prevents completing exposure
-			// verification for a declared-private transport-layer endpoint.
-			if isExternalTransportPrivate && isIncompleteProbeResult(res) {
-				errDetail := probeResultError(res)
-				msg := fmt.Sprintf("Exposure verification for private/internal endpoint %s declared in %s did not complete before the probe deadline or cancellation", targetKey, sourceLabel)
-				if errDetail != "" {
-					msg = fmt.Sprintf("%s (%s)", msg, errDetail)
-				}
-				appendFinding(model.Finding{
-					Fingerprint:    policy.Fingerprint(policy.RuleHardeningExposureDrift, targetKey, "exposure-probe-incomplete"),
-					RuleID:         policy.RuleHardeningExposureDrift,
-					File:           fileRef,
-					Line:           line,
-					Message:        msg,
-					Remediation:    fmt.Sprintf("Re-run live exposure verification for %s with a longer probe deadline/timeout or higher concurrency to confirm reachability against the private/internal declaration in %s.", targetKey, sourceLabel),
-					Severity:       model.SeverityError,
-					Posture:        model.PostureQuantumVulnerable,
-					AuditStatus:    model.AuditNeedsValidation,
-					EvidenceSource: model.EvidenceWire,
-				})
+			// Fail closed whenever parent context deadline or cancellation prevents completing
+			// live exposure verification, regardless of declared exposure, vantage, or layer.
+			if incomplete {
+				emitIncompleteFinding()
 			}
 			continue
 		}
@@ -257,8 +276,10 @@ func DiffExposure(discovered []DiscoveredTarget, results []Result, pol policy.Po
 		}
 
 		// Case 2b: Cleartext HTTP exposure on a transport-reachable JWKS/OIDC endpoint.
+		cleartextJWKSDetected := false
 		if res.Target.Kind == TargetJWKS || res.Target.Kind == TargetOIDC {
 			if clearURL := cleartextJWKSURL(res); clearURL != "" {
+				cleartextJWKSDetected = true
 				msg := fmt.Sprintf("JWKS/OIDC endpoint %s is reachable over cleartext HTTP (%s)", targetKey, clearURL)
 				if hasDiscovered && strings.TrimSpace(dt.SourceFile) != "" {
 					msg = fmt.Sprintf("JWKS/OIDC endpoint %s declared in %s is reachable over cleartext HTTP (%s)", targetKey, sourceLabel, clearURL)
@@ -276,6 +297,12 @@ func DiffExposure(discovered []DiscoveredTarget, results []Result, pol policy.Po
 					EvidenceSource: model.EvidenceWire,
 				})
 			}
+		}
+
+		// Fail closed if TCP connected but parent context deadline or cancellation interrupted
+		// TLS/cleartext verification before cleartext exposure could be ruled out.
+		if incomplete && !cleartextTLSDetected && !cleartextJWKSDetected {
+			emitIncompleteFinding()
 		}
 	}
 
@@ -331,12 +358,9 @@ func probeResultError(res Result) string {
 }
 
 func isIncompleteProbeResult(res Result) bool {
-	if res.ProbeIncomplete {
-		return true
-	}
-	errLower := strings.ToLower(probeResultError(res))
-	return strings.Contains(errLower, "context deadline exceeded") ||
-		strings.Contains(errLower, "context canceled")
+	return res.ProbeIncomplete ||
+		(res.TLS != nil && res.TLS.ProbeIncomplete) ||
+		(res.JWKS != nil && res.JWKS.ProbeIncomplete)
 }
 
 func isNonPublicPrivateSpaceAddr(addr netip.Addr) bool {
@@ -389,6 +413,9 @@ func nonPublicPrivateSpaceRemoteIP(res Result) (string, bool) {
 	dialed := strings.TrimSpace(res.DialedRemoteAddr)
 	if dialed == "" && res.TLS != nil {
 		dialed = strings.TrimSpace(res.TLS.DialedRemoteAddr)
+	}
+	if dialed == "" && res.JWKS != nil {
+		dialed = strings.TrimSpace(res.JWKS.DialedRemoteAddr)
 	}
 	if dialed != "" {
 		if addr, ok := parseAddrFromHostOrHostPort(dialed); ok {

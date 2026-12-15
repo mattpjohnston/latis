@@ -84,8 +84,8 @@ http {
   limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
   server {
     listen 443 ssl;
+    limit_req zone=api burst=20 nodelay;
     location /api {
-      limit_req zone=api burst=20 nodelay;
       proxy_pass http://backend;
     }
   }
@@ -952,8 +952,11 @@ static_resources:
         - filters:
             - name: envoy.filters.network.http_connection_manager
               typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
                 http_filters:
                   - name: envoy.filters.http.jwt_authn
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
                   - name: envoy.filters.http.router
 `
 		fpJWT, resJWT := scanHardeningSingle(t, "envoy/jwt.yaml", envoyJWT)

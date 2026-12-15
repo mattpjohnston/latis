@@ -89,9 +89,13 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 		headBytes, headExists := gitutil.ShowFile(ctx, absRoot, headRef, rel)
 
 		// If rel was renamed away and no longer exists in head, evaluate the rename
-		// uniformly when processing newPath = renamedTo[rel] to avoid double reporting.
+		// uniformly when processing newPath = renamedTo[rel] to avoid double reporting —
+		// unless newPath already existed in base (e.g. `git mv -f` overwrite), in which
+		// case newPath compares against its own base content and rel must be evaluated as deleted.
 		if !headExists && renamedTo[rel] != "" {
-			continue
+			if _, destExistedInBase := gitutil.ShowFile(ctx, absRoot, baseRef, renamedTo[rel]); !destExistedInBase {
+				continue
+			}
 		}
 
 		oldPath := ""
@@ -108,25 +112,48 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 			continue
 		}
 
+		basePath := rel
+		if isRenamedDest {
+			basePath = oldPath
+		}
+		baseIgnored := scanner.IsIgnoredPath(basePath)
+		headIgnored := scanner.IsIgnoredPath(rel)
+		baseTestSuppressed := !pol.FlagTestFiles && isTestPath(basePath)
+		headTestSuppressed := !pol.FlagTestFiles && isTestPath(rel)
+
 		var baseAssets, headAssets []model.Asset
 		var baseP, basePForFPs, headP model.FilePosture
-		if baseExists {
+		if baseExists && !baseIgnored {
 			if isRenamedDest {
 				// Scan at oldPath for true base posture and at rel so finding fingerprints match 1:1.
 				baseP, _ = scanner.ScanFileBytesWithTree(oldPath, baseBytes, pol, &baseAssets, baseTree)
-				var mappedAssets []model.Asset
-				basePForFPs, _ = scanner.ScanFileBytesWithTree(rel, baseBytes, pol, &mappedAssets, baseTree)
+				if !headIgnored {
+					var mappedAssets []model.Asset
+					basePForFPs, _ = scanner.ScanFileBytesWithTree(rel, baseBytes, pol, &mappedAssets, baseTree)
+				}
 			} else {
 				baseP, _ = scanner.ScanFileBytesWithTree(rel, baseBytes, pol, &baseAssets, baseTree)
 				basePForFPs = baseP
 			}
+			if baseTestSuppressed {
+				baseP.Hardening = model.HardeningState{}
+			}
 		}
-		if headExists {
-			headP, _ = scanner.ScanFileBytesWithTree(rel, headBytes, pol, &headAssets, headTree)
+		if headExists && !headIgnored {
+			if headTestSuppressed && !baseTestSuppressed {
+				// Moving a non-test file into a suppressed test path removes it from active
+				// production coverage under !pol.FlagTestFiles; treat head posture as empty.
+				headP = model.FilePosture{}
+			} else {
+				headP, _ = scanner.ScanFileBytesWithTree(rel, headBytes, pol, &headAssets, headTree)
+				if headTestSuppressed {
+					headP.Hardening = model.HardeningState{}
+				}
+			}
 		}
 
 		tfPath := isTerraformHardeningPath(rel)
-		baseWasTF := isRenamedDest && isTerraformHardeningPath(oldPath)
+		baseWasTF := isTerraformHardeningPath(basePath)
 
 		if !headExists {
 			if runHardening && baseExists && !tfPath {
@@ -178,12 +205,27 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 			}
 		}
 
-		if runHardening && baseExists && !tfPath && !baseWasTF {
-			removed, pillarRegs := evaluateHardeningPostureRemoval(rel, baseP, headP)
-			if removed != (hardeningRemovedPillars{}) {
-				removedPillars[rel] = mergeRemovedPillars(removedPillars[rel], removed)
+		if runHardening && baseExists && !baseWasTF {
+			if tfPath {
+				// Non-Terraform hardened file renamed to .tf: evaluate removal of all base
+				// non-TF controls against an empty head posture (the new .tf file is evaluated
+				// independently in evaluateTerraformHardeningDelta).
+				removed, pillarRegs := evaluateHardeningPostureRemoval(oldPath, baseP, model.FilePosture{})
+				if removed != (hardeningRemovedPillars{}) {
+					removedPillars[oldPath] = mergeRemovedPillars(removedPillars[oldPath], removed)
+				}
+				regressions = append(regressions, pillarRegs...)
+			} else {
+				targetPath := rel
+				if isRenamedDest && (headIgnored || (headTestSuppressed && !baseTestSuppressed)) {
+					targetPath = oldPath
+				}
+				removed, pillarRegs := evaluateHardeningPostureRemoval(targetPath, baseP, headP)
+				if removed != (hardeningRemovedPillars{}) {
+					removedPillars[rel] = mergeRemovedPillars(removedPillars[rel], removed)
+				}
+				regressions = append(regressions, pillarRegs...)
 			}
-			regressions = append(regressions, pillarRegs...)
 		}
 
 		baseFPs := map[model.Fingerprint]bool{}
@@ -355,7 +397,22 @@ func isHardeningRule(rule model.RuleID) bool {
 
 func isTerraformHardeningPath(rel string) bool {
 	ext := strings.ToLower(path.Ext(filepath.ToSlash(rel)))
-	return ext == ".tf" || ext == ".hcl"
+	return ext == ".tf"
+}
+
+// isTestPath mirrors scanner.isTestPath so diffgate applies the exact same test-path
+// suppression boundary as ScanRepo when !pol.FlagTestFiles.
+func isTestPath(rel string) bool {
+	lower := strings.ToLower(strings.TrimPrefix(filepath.ToSlash(rel), "./"))
+	return strings.HasPrefix(lower, "test/") ||
+		strings.HasPrefix(lower, "tests/") ||
+		strings.Contains(lower, "/test/") ||
+		strings.Contains(lower, "/tests/") ||
+		strings.Contains(lower, "/testdata/") ||
+		strings.HasPrefix(path.Base(lower), "test_") ||
+		strings.HasSuffix(lower, "_test.go") ||
+		strings.HasSuffix(lower, ".test.ts") ||
+		strings.HasSuffix(lower, ".spec.ts")
 }
 
 func isSuppressedByHardeningPostureRemoval(removed hardeningRemovedPillars, rule model.RuleID) bool {
@@ -567,8 +624,11 @@ func evaluateTerraformModulePosture(files map[string][]byte, tfPol policy.Policy
 	}
 
 	for _, p := range paths {
+		if scanner.IsIgnoredPath(p) || (!tfPol.FlagTestFiles && isTestPath(p)) {
+			continue
+		}
 		var assets []model.Asset
-		fp, _ := scanner.ScanFileBytes(p, files[p], tfPol, &assets)
+		fp, _ := scanner.ScanFileBytesInModule(p, files, tfPol, &assets)
 		hasWAF := fp.Hardening.HasWAFOrRateLimit
 		for _, k := range fp.Hardening.WAFControls {
 			if _, exists := mod.wafControls[k]; !exists {
@@ -691,7 +751,7 @@ func evaluateTerraformHardeningDelta(
 	for _, c := range changed {
 		norm := strings.TrimPrefix(filepath.ToSlash(c), "./")
 		changedSet[norm] = true
-		if isTerraformHardeningPath(norm) {
+		if isTerraformHardeningPath(norm) && !scanner.IsIgnoredPath(norm) {
 			dirSet[path.Dir(norm)] = true
 		}
 	}
@@ -730,24 +790,34 @@ func evaluateTerraformHardeningDelta(
 
 		// Remap intra-directory renamed base files to their new path so pure `git mv` within
 		// a module aligns fingerprints and cross-file keys 1:1 with head.
+		// Never remap across the test/non-test boundary when !tfPol.FlagTestFiles.
+		remapIntraDir := func(oldP string) (string, bool) {
+			newP, ok := renamedTo[oldP]
+			if !ok || !isTerraformHardeningPath(newP) || path.Dir(newP) != dir || scanner.IsIgnoredPath(newP) {
+				return "", false
+			}
+			if _, existsInBase := baseFiles[newP]; existsInBase {
+				return "", false
+			}
+			if !tfPol.FlagTestFiles && isTestPath(oldP) != isTestPath(newP) {
+				return "", false
+			}
+			return newP, true
+		}
 		baseFilesForDelta := baseFiles
 		hasIntraDirRename := false
 		for oldP := range baseFiles {
-			if newP, ok := renamedTo[oldP]; ok && isTerraformHardeningPath(newP) && path.Dir(newP) == dir {
-				if _, existsInBase := baseFiles[newP]; !existsInBase {
-					hasIntraDirRename = true
-					break
-				}
+			if _, ok := remapIntraDir(oldP); ok {
+				hasIntraDirRename = true
+				break
 			}
 		}
 		if hasIntraDirRename {
 			baseFilesForDelta = make(map[string][]byte, len(baseFiles))
 			for p, data := range baseFiles {
-				if newP, ok := renamedTo[p]; ok && isTerraformHardeningPath(newP) && path.Dir(newP) == dir {
-					if _, existsInBase := baseFiles[newP]; !existsInBase {
-						baseFilesForDelta[newP] = data
-						continue
-					}
+				if newP, ok := remapIntraDir(p); ok {
+					baseFilesForDelta[newP] = data
+					continue
 				}
 				baseFilesForDelta[p] = data
 			}
@@ -924,7 +994,7 @@ func evaluateTerraformHardeningDelta(
 func collectTerraformDirFiles(dir string, paths []string, tree *gitutil.SSHTree) (map[string][]byte, error) {
 	out := map[string][]byte{}
 	for _, p := range paths {
-		if !isTerraformHardeningPath(p) || path.Dir(p) != dir {
+		if !isTerraformHardeningPath(p) || path.Dir(p) != dir || scanner.IsIgnoredPath(p) {
 			continue
 		}
 		data, isSymlink, _, err := tree.ReadEntry(p)
@@ -952,6 +1022,10 @@ func dedupeRegressions(in []model.Finding) []model.Finding {
 	seen := make(map[regressionKey]bool, len(in))
 	out := make([]model.Finding, 0, len(in))
 	for _, f := range in {
+		if f.RuleID != policy.RuleGateHardeningRegression {
+			out = append(out, f)
+			continue
+		}
 		k := regressionKey{ruleID: f.RuleID, file: f.File, fp: f.Fingerprint}
 		if seen[k] {
 			continue

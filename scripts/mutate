@@ -312,8 +312,8 @@ run_mutant \
 run_mutant \
   "fleet-upsert-pr-pack-branch-guard" \
   "internal/fleet/checkpoint.go" \
-  "sameContext = sameBranch && samePack" \
-  "sameContext = true || (sameBranch && samePack)" \
+  "sameBranch = headMatches && baseMatches" \
+  "sameBranch = true || (headMatches && baseMatches)" \
   "./internal/fleet" \
   "-run" "TestFleetGatePRPackIsolationAndBudgetAccounting"
 

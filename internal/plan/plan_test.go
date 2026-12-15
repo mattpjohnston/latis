@@ -325,16 +325,16 @@ func TestBuildPackAllCombinedPQCAndHardening(t *testing.T) {
 		byID[s.ID] = s
 	}
 
-	// Hardening repo steps under PackAll must pass --pack all.
+	// Hardening repo steps under PackAll must pass --pack all --fail-on-compat.
 	wantW1Harden := []string{
-		"latis diff . --range main..HEAD --pack all",
+		"latis diff . --range main..HEAD --pack all --fail-on-compat",
 		"latis scan . --pack all --fail-on-error",
 	}
 	if !slices.Equal(byID["w1-harden-access"].VerifyCmds, wantW1Harden) {
 		t.Fatalf("unexpected w1-harden-access verify cmds under PackAll: %v", byID["w1-harden-access"].VerifyCmds)
 	}
 	wantW2Harden := []string{
-		"latis diff . --range harden/w1-access-controls..HEAD --pack all",
+		"latis diff . --range harden/w1-access-controls..HEAD --pack all --fail-on-compat",
 		"latis scan . --pack all --fail-on-error",
 	}
 	if !slices.Equal(byID["w2-harden-edge"].VerifyCmds, wantW2Harden) {

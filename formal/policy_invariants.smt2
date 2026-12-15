@@ -552,11 +552,12 @@
 
 ; =============================================================================
 ; THEOREM 6: Fleet Budget Enforcement, Resumable Checkpoint Soundness,
-;            Pack-Bound PR Receipts, Pack-Scoped Gate Keys, and
-;            Branch/Pack-Aware PR Upsert Non-Inheritance
+;            Pack-Bound PR Receipts, 3-Way Gate Branch/Key Bijection, and
+;            Branch-Keyed PR Upsert Non-Downgrade & MaxOpenPRs Soundness
 ; Source: internal/fleet/fleet.go (executeBudgetedRepoMigration, effectiveMaxWave,
 ;                                  trackedPRMatchesContext, canSkipRepoForRun,
-;                                  installGateStepIDForPack, installGatePRKey),
+;                                  installGateStepIDForPack, installGatePRKey,
+;                                  installGateBranchForPack),
 ;         internal/fleet/checkpoint.go (CanSkipRepo, UpsertPR),
 ;         internal/fleet/invariants.go (ValidateInvariants)
 ; =============================================================================
@@ -570,11 +571,23 @@
   (gate_key_all)
 ))
 
+(declare-datatype FleetGateBranch (
+  (gate_branch_pqc)
+  (gate_branch_hardening)
+  (gate_branch_all)
+))
+
 (define-fun install_gate_step_key ((p PackID)) FleetGateKey
   (let ((ep (effective_pack p)))
     (ite (= ep pack_hardening) gate_key_hardening
     (ite (= ep pack_all)       gate_key_all
                                gate_key_pqc))))
+
+(define-fun install_gate_branch ((p PackID)) FleetGateBranch
+  (let ((ep (effective_pack p)))
+    (ite (= ep pack_hardening) gate_branch_hardening
+    (ite (= ep pack_all)       gate_branch_all
+                               gate_branch_pqc))))
 
 (define-fun fleet_effective_max_wave
   ((fleet_max_wave Int) (repo_wave Int)) Int
@@ -768,71 +781,90 @@
 (check-sat)
 (pop)
 
+; Unified branch-keyed UpsertPR model from internal/fleet/checkpoint.go.
+; PR existence on GitHub is identified by (repo, head branch, base branch), NEVER by --pack.
+(define-fun upsert_same_branch
+  ((prev_head_nonempty Bool) (req_head_nonempty Bool) (heads_equal Bool)
+   (prev_base_nonempty Bool) (req_base_nonempty Bool) (bases_equal Bool)) Bool
+  (and (or (not req_head_nonempty) (not prev_head_nonempty) heads_equal)
+       (or (not req_base_nonempty) (not prev_base_nonempty) bases_equal)))
+
 (define-fun upsert_effective_status
-  ((prev_existed Bool)
-   (prev_status FleetPRStatus)
-   (req_status FleetPRStatus)) FleetPRStatus
-  (ite (and prev_existed (= prev_status pr_opened) (= req_status pr_local_branch))
+  ((prev_existed Bool) (same_branch Bool)
+   (prev_status FleetPRStatus) (req_status FleetPRStatus)) FleetPRStatus
+  (ite (and prev_existed same_branch (= prev_status pr_opened) (= req_status pr_local_branch))
        pr_opened
        req_status))
 
+(define-fun upsert_inherits_prev_url
+  ((prev_existed Bool) (same_branch Bool)
+   (prev_has_url Bool) (req_has_url Bool)) Bool
+  (and prev_existed same_branch (not req_has_url) prev_has_url))
+
 (define-fun upsert_pr_newly_opened
-  ((prev_existed Bool)
-   (prev_status FleetPRStatus)
-   (req_status FleetPRStatus)) Bool
-  (and (= (upsert_effective_status prev_existed prev_status req_status) pr_opened)
-       (not (and prev_existed (= prev_status pr_opened)))))
+  ((prev_existed Bool) (same_branch Bool)
+   (prev_status FleetPRStatus) (req_status FleetPRStatus)) Bool
+  (and (= (upsert_effective_status prev_existed same_branch prev_status req_status) pr_opened)
+       (not (and prev_existed same_branch (= prev_status pr_opened)))))
 
 (define-fun upsert_next_opened_count
   ((opened_count Int)
-   (prev_existed Bool)
-   (prev_status FleetPRStatus)
-   (req_status FleetPRStatus)) Int
-  (ite (upsert_pr_newly_opened prev_existed prev_status req_status)
+   (prev_existed Bool) (same_branch Bool)
+   (prev_status FleetPRStatus) (req_status FleetPRStatus)) Int
+  (ite (upsert_pr_newly_opened prev_existed same_branch prev_status req_status)
        (+ opened_count 1)
        opened_count))
 
-; Proof 6c: Centralized PR tracking idempotency & non-downgrade across repeated upserts.
-; 1. If prev_existed && prev_status = pr_opened, newly_opened is ALWAYS false and count stays unchanged.
-; 2. An already-opened PR is NEVER downgraded to pr_local_branch (so a subsequent --open-prs
-;    upsert can NEVER double-count it across two steps).
+; Proof 6c: Centralized PR tracking idempotency & non-downgrade across repeated same-branch upserts
+; (unified with Proof 6e's branch-keyed UpsertPR semantics).
+; 1. On the same branch, if prev_existed && prev_status = pr_opened, newly_opened is ALWAYS false
+;    and count stays unchanged (even across pack switches).
+; 2. An already-opened same-branch PR is NEVER downgraded to pr_local_branch (so a subsequent
+;    --open-prs upsert can NEVER double-count it or leak MaxOpenPRs budget).
 ; 3. In all cases next_opened_count increases by at most 1.
 (push)
 (declare-const opened_count Int)
 (declare-const prev_existed Bool)
+(declare-const same_branch Bool)
 (declare-const prev_status FleetPRStatus)
 (declare-const req_status FleetPRStatus)
+(declare-const prev_has_url Bool)
+(declare-const req_has_url Bool)
 
 (assert (>= opened_count 0))
 
 (define-fun eff_status () FleetPRStatus
-  (upsert_effective_status prev_existed prev_status req_status))
+  (upsert_effective_status prev_existed same_branch prev_status req_status))
+
+(define-fun inh_url () Bool
+  (upsert_inherits_prev_url prev_existed same_branch prev_has_url req_has_url))
 
 (define-fun newly_opened () Bool
-  (upsert_pr_newly_opened prev_existed prev_status req_status))
+  (upsert_pr_newly_opened prev_existed same_branch prev_status req_status))
 
 (define-fun next_opened_count () Int
-  (upsert_next_opened_count opened_count prev_existed prev_status req_status))
+  (upsert_next_opened_count opened_count prev_existed same_branch prev_status req_status))
 
-; Two-step sequence: opened -> local_branch -> opened.
+; Two-step same-branch sequence: opened -> local_branch -> opened.
 (define-fun step1_status () FleetPRStatus
-  (upsert_effective_status true pr_opened pr_local_branch))
+  (upsert_effective_status true true pr_opened pr_local_branch))
 (define-fun step1_newly () Bool
-  (upsert_pr_newly_opened true pr_opened pr_local_branch))
+  (upsert_pr_newly_opened true true pr_opened pr_local_branch))
 (define-fun step1_count () Int
-  (upsert_next_opened_count opened_count true pr_opened pr_local_branch))
+  (upsert_next_opened_count opened_count true true pr_opened pr_local_branch))
 (define-fun step2_newly () Bool
-  (upsert_pr_newly_opened true step1_status pr_opened))
+  (upsert_pr_newly_opened true true step1_status pr_opened))
 (define-fun step2_count () Int
-  (upsert_next_opened_count step1_count true step1_status pr_opened))
+  (upsert_next_opened_count step1_count true true step1_status pr_opened))
 
 (assert (not
   (and
-    (=> (and prev_existed (= prev_status pr_opened))
+    (=> (and prev_existed same_branch (= prev_status pr_opened))
         (and (not newly_opened)
              (= next_opened_count opened_count)))
-    (=> (and prev_existed (= prev_status pr_opened) (= req_status pr_local_branch))
-        (= eff_status pr_opened))
+    (=> (and prev_existed same_branch (= prev_status pr_opened) (= req_status pr_local_branch))
+        (and (= eff_status pr_opened)
+             (=> prev_has_url (or req_has_url inh_url))))
     (= step1_status pr_opened)
     (not step1_newly)
     (not step2_newly)
@@ -928,13 +960,23 @@
     ; Mismatched effective pack receipt never matches.
     (=> (not (= (effective_pack pr_pack) (effective_pack want_pack)))
         (not (tracked_pr_matches_context pr_pack want_pack policy_match head_nonempty base_sha_match)))
-    ; Gate PR keys are bijective on effective packs and preserve legacy pack_unset == pack_pqc.
+    ; 3-way (effective_pack <-> install_gate_branch <-> install_gate_step_key) bijectivity:
+    ; distinct effective packs produce distinct branches AND distinct PR keys (zero shared-branch
+    ; collision across pqc, hardening, and all), while pack_unset maps identically to pack_pqc.
     (= (= (install_gate_step_key p1) (install_gate_step_key p2))
        (= (effective_pack p1) (effective_pack p2)))
+    (= (= (install_gate_branch p1) (install_gate_branch p2))
+       (= (effective_pack p1) (effective_pack p2)))
+    (= (= (install_gate_branch p1) (install_gate_branch p2))
+       (= (install_gate_step_key p1) (install_gate_step_key p2)))
     (= (install_gate_step_key pack_unset) (install_gate_step_key pack_pqc))
+    (= (install_gate_branch pack_unset) (install_gate_branch pack_pqc))
     (not (= (install_gate_step_key pack_hardening) (install_gate_step_key pack_all)))
     (not (= (install_gate_step_key pack_hardening) (install_gate_step_key pack_pqc)))
     (not (= (install_gate_step_key pack_all) (install_gate_step_key pack_pqc)))
+    (not (= (install_gate_branch pack_hardening) (install_gate_branch pack_all)))
+    (not (= (install_gate_branch pack_hardening) (install_gate_branch pack_pqc)))
+    (not (= (install_gate_branch pack_all) (install_gate_branch pack_pqc)))
     ; Live probing or pack switching always invalidates checkpoint skip.
     (=> probe_live (not skip_res))
     (=> (not (= (effective_pack prev_repo_pack) (effective_pack want_pack)))
@@ -946,90 +988,143 @@
 (check-sat)
 (pop)
 
-; Models branch- and pack-aware UpsertPR context matching from internal/fleet/checkpoint.go
-(define-fun upsert_same_context
-  ((prev_branch_nonempty Bool) (req_branch_nonempty Bool) (branches_equal Bool)
-   (prev_pack PackID) (req_pack PackID)) Bool
-  (and (or (not req_branch_nonempty) (not prev_branch_nonempty) branches_equal)
-       (or (= req_pack pack_unset) (= (effective_pack prev_pack) (effective_pack req_pack)))))
-
-(define-fun upsert_effective_status_ctx
-  ((prev_existed Bool) (same_ctx Bool)
-   (prev_status FleetPRStatus) (req_status FleetPRStatus)) FleetPRStatus
-  (ite (and prev_existed same_ctx (= prev_status pr_opened) (= req_status pr_local_branch))
-       pr_opened
-       req_status))
-
-(define-fun upsert_inherits_prev_url_ctx
-  ((prev_existed Bool) (same_ctx Bool)
-   (prev_has_url Bool) (req_has_url Bool)) Bool
-  (and prev_existed same_ctx (not req_has_url) prev_has_url))
-
-(define-fun upsert_newly_opened_ctx
-  ((prev_existed Bool) (same_ctx Bool)
-   (prev_status FleetPRStatus) (req_status FleetPRStatus)) Bool
-  (and (= (upsert_effective_status_ctx prev_existed same_ctx prev_status req_status) pr_opened)
-       (not (and prev_existed same_ctx (= prev_status pr_opened)))))
-
-; Proof 6e: Branch/pack-aware UpsertPR non-inheritance & MaxOpenPRs accounting soundness (B11).
-; 1. Changing branch OR changing effective pack at the same key NEVER inherits stale PRURL or
-;    stale pr_opened status onto a pr_local_branch upsert.
-; 2. Opening a PR after a branch or pack change ALWAYS reports newly_opened = true (preventing
-;    MaxOpenPRs budget undercounting).
-; 3. Under matching branch & pack, idempotency & non-downgrade across opened -> local_branch -> opened
-;    are strictly preserved.
-; 4. Two-pass fleet exploit prevention: Pass 1 (pack_hardening) opens 1 PR at gate_key_hardening;
-;    Pass 2 (pack_all) targets distinct gate_key_all (so already_opened = false), hence with
-;    max_open_prs = 1 and cum_opened_prs = 1, fleet_can_execute_action returns false (deferred).
+; Proof 6e: Branch-keyed UpsertPR non-inheritance on branch mismatch, cross-pack same-branch
+; preservation, and PR-map-derived MaxOpenPRs accounting soundness (#23, #24, #26).
+; 1. Changing head branch OR base branch at the same key NEVER inherits stale PRURL or stale
+;    pr_opened status onto a pr_local_branch upsert, and opening a PR returns newly_opened = true.
+; 2. Re-upserting the SAME (head, base) branch across ANY pack switch preserves pr_opened and
+;    PRURL (never downgrades to pr_local_branch or drops CountOpenedPRs), while verification trust
+;    (tracked_pr_matches_context) remains strictly pack-bound.
+; 3. Modeled PR-map gate transition (all distinct pack pairs p1 != p2): Pass 1 opens gate PR at
+;    (install_gate_step_key p1, install_gate_branch p1); Pass 2 derives already_opened directly
+;    from the PR map for (install_gate_step_key p2, install_gate_branch p2) => false => defers
+;    under max_open_prs = 1.
+; 4. Modeled 3-pass cross-repo exploit prevention (#24): Pass 1 opens repo_a (cum=1); Pass 2
+;    re-verifies repo_a locally on the same branch under a different pack => status stays pr_opened
+;    and cum stays 1; Pass 3 derives already_opened for distinct repo_b from the PR map => false
+;    => MUST defer under max_open_prs = 1!
 (push)
 (declare-const prev_existed Bool)
-(declare-const prev_branch_nonempty Bool)
-(declare-const req_branch_nonempty Bool)
-(declare-const branches_equal Bool)
-(declare-const prev_pack PackID)
-(declare-const req_pack PackID)
+(declare-const prev_head_nonempty Bool)
+(declare-const req_head_nonempty Bool)
+(declare-const heads_equal Bool)
+(declare-const prev_base_nonempty Bool)
+(declare-const req_base_nonempty Bool)
+(declare-const bases_equal Bool)
 (declare-const prev_status FleetPRStatus)
 (declare-const req_status FleetPRStatus)
 (declare-const prev_has_url Bool)
 (declare-const req_has_url Bool)
+(declare-const p1 PackID)
+(declare-const p2 PackID)
+(declare-const repo_a Int)
+(declare-const repo_b Int)
 
-(define-fun same_ctx () Bool
-  (upsert_same_context prev_branch_nonempty req_branch_nonempty branches_equal prev_pack req_pack))
+(define-fun same_br () Bool
+  (upsert_same_branch prev_head_nonempty req_head_nonempty heads_equal
+                      prev_base_nonempty req_base_nonempty bases_equal))
 
 (define-fun eff_st () FleetPRStatus
-  (upsert_effective_status_ctx prev_existed same_ctx prev_status req_status))
+  (upsert_effective_status prev_existed same_br prev_status req_status))
 
 (define-fun inh_url () Bool
-  (upsert_inherits_prev_url_ctx prev_existed same_ctx prev_has_url req_has_url))
+  (upsert_inherits_prev_url prev_existed same_br prev_has_url req_has_url))
 
 (define-fun newly () Bool
-  (upsert_newly_opened_ctx prev_existed same_ctx prev_status req_status))
+  (upsert_pr_newly_opened prev_existed same_br prev_status req_status))
+
+; Modeled gate PR map transition: empty -> Pass 1 opens gate for p1 -> Pass 2 queries gate for p2.
+(define-fun k1 () FleetGateKey (install_gate_step_key p1))
+(define-fun b1 () FleetGateBranch (install_gate_branch p1))
+(define-fun k2 () FleetGateKey (install_gate_step_key p2))
+(define-fun b2 () FleetGateBranch (install_gate_branch p2))
+
+(define-fun gate_exists_0 () (Array FleetGateKey Bool)
+  ((as const (Array FleetGateKey Bool)) false))
+(define-fun gate_status_0 () (Array FleetGateKey FleetPRStatus)
+  ((as const (Array FleetGateKey FleetPRStatus)) pr_local_branch))
+(define-fun gate_branch_0 () (Array FleetGateKey FleetGateBranch)
+  ((as const (Array FleetGateKey FleetGateBranch)) gate_branch_pqc))
+
+(define-fun gate_newly_p1 () Bool
+  (upsert_pr_newly_opened (select gate_exists_0 k1) false (select gate_status_0 k1) pr_opened))
+(define-fun gate_cum_1 () Int
+  (upsert_next_opened_count 0 (select gate_exists_0 k1) false (select gate_status_0 k1) pr_opened))
+(define-fun gate_exists_1 () (Array FleetGateKey Bool)
+  (store gate_exists_0 k1 true))
+(define-fun gate_status_1 () (Array FleetGateKey FleetPRStatus)
+  (store gate_status_0 k1 (upsert_effective_status (select gate_exists_0 k1) false (select gate_status_0 k1) pr_opened)))
+(define-fun gate_branch_1 () (Array FleetGateKey FleetGateBranch)
+  (store gate_branch_0 k1 b1))
+
+(define-fun gate_already_opened_p2 () Bool
+  (and (select gate_exists_1 k2)
+       (= (select gate_status_1 k2) pr_opened)
+       (= (select gate_branch_1 k2) b2)))
+
+; Modeled 3-pass cross-repo step PR map transition (#24):
+; Pass 1 opens repo_a; Pass 2 upserts repo_a locally on the same branch (new pack);
+; Pass 3 attempts distinct repo_b under max_open_prs = 1.
+(define-fun step_exists_0 () (Array Int Bool)
+  ((as const (Array Int Bool)) false))
+(define-fun step_status_0 () (Array Int FleetPRStatus)
+  ((as const (Array Int FleetPRStatus)) pr_local_branch))
+
+(define-fun step_st_a1 () FleetPRStatus
+  (upsert_effective_status (select step_exists_0 repo_a) false (select step_status_0 repo_a) pr_opened))
+(define-fun step_exists_1 () (Array Int Bool)
+  (store step_exists_0 repo_a true))
+(define-fun step_status_1 () (Array Int FleetPRStatus)
+  (store step_status_0 repo_a step_st_a1))
+
+(define-fun step_st_a2 () FleetPRStatus
+  (upsert_effective_status (select step_exists_1 repo_a) true (select step_status_1 repo_a) pr_local_branch))
+(define-fun step_status_2 () (Array Int FleetPRStatus)
+  (store step_status_1 repo_a step_st_a2))
+(define-fun step_cum_2 () Int
+  (ite (= (select step_status_2 repo_a) pr_opened) 1 0))
+(define-fun step_already_opened_b () Bool
+  (and (select step_exists_1 repo_b)
+       (= (select step_status_2 repo_b) pr_opened)))
 
 (assert (not
   (and
-    ; Branch mismatch forbids inheriting status or URL and forces newly_opened on pr_opened.
-    (=> (and prev_existed prev_branch_nonempty req_branch_nonempty (not branches_equal))
-        (and (not same_ctx)
+    ; Head branch mismatch forbids inheriting status or URL and forces newly_opened on pr_opened.
+    (=> (and prev_existed prev_head_nonempty req_head_nonempty (not heads_equal))
+        (and (not same_br)
              (not inh_url)
              (= eff_st req_status)
              (= newly (= req_status pr_opened))))
-    ; Pack mismatch forbids inheriting status or URL and forces newly_opened on pr_opened.
-    (=> (and prev_existed (not (= req_pack pack_unset))
-             (not (= (effective_pack prev_pack) (effective_pack req_pack))))
-        (and (not same_ctx)
+    ; Base branch mismatch forbids inheriting status or URL and forces newly_opened on pr_opened.
+    (=> (and prev_existed prev_base_nonempty req_base_nonempty (not bases_equal))
+        (and (not same_br)
              (not inh_url)
              (= eff_st req_status)
              (= newly (= req_status pr_opened))))
-    ; Same context preserves non-downgrade and idempotency.
-    (=> (and prev_existed same_ctx (= prev_status pr_opened) (= req_status pr_local_branch))
+    ; Same (head, base) branch preserves pr_opened and PRURL across pack switches.
+    (=> (and prev_existed same_br (= prev_status pr_opened) (= req_status pr_local_branch))
         (and (= eff_st pr_opened)
+             (=> prev_has_url (or req_has_url inh_url))
              (not newly)))
-    (=> (and prev_existed same_ctx (= prev_status pr_opened) (= req_status pr_opened))
+    (=> (and prev_existed same_br (= prev_status pr_opened) (= req_status pr_opened))
         (not newly))
-    ; Two-pass gate exploit scenario: Pass 1 opens hardening gate (cum_opened=1, max_open_prs=1),
-    ; Pass 2 switches to pack_all (distinct gate key => already_opened=false) => must defer!
-    (not (= (install_gate_step_key pack_hardening) (install_gate_step_key pack_all)))
-    (not (fleet_can_execute_action 0 0 false 0 0 1 1 0 0 0 1 false true false)))))
+    ; Modeled gate PR-map transition across ALL distinct pack pairs (p1 != p2):
+    ; Pass 1 opens gate for p1 (cum=1); Pass 2 queries distinct gate key/branch for p2 =>
+    ; map-derived already_opened = false => MUST defer under max_open_prs = 1!
+    (=> (not (= (effective_pack p1) (effective_pack p2)))
+        (and gate_newly_p1
+             (= gate_cum_1 1)
+             (not (= k1 k2))
+             (not (= b1 b2))
+             (not gate_already_opened_p2)
+             (not (fleet_can_execute_action 0 0 false 0 0 1 gate_cum_1 0 0 0 1 false true gate_already_opened_p2))))
+    ; Modeled 3-pass cross-repo #24 exploit prevention:
+    (=> (not (= repo_a repo_b))
+        (and (= step_st_a1 pr_opened)
+             (= step_st_a2 pr_opened)
+             (= step_cum_2 1)
+             (not step_already_opened_b)
+             (not (fleet_can_execute_action 0 0 false 0 0 1 step_cum_2 0 0 0 1 true true step_already_opened_b)))))))
 (check-sat)
 (pop)
 
@@ -1302,9 +1397,8 @@
              (exposure_cleartext_jwks p kind transport_reachable has_http_url)
              (and transport_reachable ext_priv (not remote_is_nonpublic_priv_ip)))
          drift_confirmed
-    (ite (and ext_priv
-              (or (and (not transport_reachable) probe_incomplete)
-                  (and transport_reachable remote_is_nonpublic_priv_ip)))
+    (ite (or probe_incomplete
+             (and ext_priv transport_reachable remote_is_nonpublic_priv_ip))
          drift_needs_validation
          drift_none)))))
 
@@ -1354,15 +1448,23 @@
              (not (exposure_cleartext_tls p kind tcp_connected cleartext_observed tls_reachable tls_version_empty))
              (not (exposure_cleartext_jwks p kind true has_http_url)))
         (= outcome drift_needs_validation))
-    ; 3. Fail-closed incomplete probe (B8): deadline/cancellation on declared-private transport endpoint
-    ;    from external vantage NEVER returns drift_none; yields drift_needs_validation (unless cleartext fired).
-    (=> (and (pack_includes p pack_hardening) has_discovered (= declared exp_private)
-             (= (effective_layer layer) layer_transport)
-             (= (effective_vantage vantage) vantage_external)
-             (not tls_reachable) (not tcp_connected) probe_incomplete)
+    ; 3. Strengthened fail-closed incomplete probe (#19): any context deadline/cancellation
+    ;    (probe_incomplete = true) under hardening NEVER silently returns drift_none, regardless
+    ;    of declared exposure, layer, vantage, or partial TCP connect; emits drift_needs_validation
+    ;    whenever no stronger drift_confirmed already fired.
+    (=> (and (pack_includes p pack_hardening) probe_incomplete)
+        (not (= outcome drift_none)))
+    (=> (and (pack_includes p pack_hardening) probe_incomplete
+             (not (exposure_cleartext_tls p kind tcp_connected cleartext_observed tls_reachable tls_version_empty))
+             (not (exposure_cleartext_jwks p kind (or tls_reachable tcp_connected) has_http_url))
+             (not (and (or tls_reachable tcp_connected)
+                       (exposure_is_ext_transport_private has_discovered declared layer vantage)
+                       (not remote_is_nonpublic_priv_ip))))
         (= outcome drift_needs_validation))
-    ; 4. HTTP-ACL declarations and internal vantage NEVER trigger shadow-public drift without cleartext.
+    ; 4. Completed HTTP-ACL declarations and internal vantage probes NEVER trigger shadow-public
+    ;    drift without cleartext exposure.
     (=> (and (or (= layer layer_http_acl) (= vantage vantage_internal))
+             (not probe_incomplete)
              (not (exposure_cleartext_tls p kind tcp_connected cleartext_observed tls_reachable tls_version_empty))
              (not (exposure_cleartext_jwks p kind (or tls_reachable tcp_connected) has_http_url)))
         (= outcome drift_none))
