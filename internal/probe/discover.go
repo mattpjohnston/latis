@@ -370,6 +370,7 @@ var (
 	nat64LocalUsePrefix   = netip.MustParsePrefix("64:ff9b:1::/48")
 	siitIPv4TranslatedPfx = netip.MustParsePrefix("::ffff:0:0:0/96")
 	ipv4CompatibleIPv6Pfx = netip.MustParsePrefix("::/96")
+	teredoPrefix          = netip.MustParsePrefix("2001::/32")
 	sixToFourPrefix       = netip.MustParsePrefix("2002::/16")
 )
 
@@ -405,13 +406,17 @@ func isDeniedDiscoveredIP(addr netip.Addr) bool {
 		}
 		return false
 	}
+	// Unconditionally deny RFC 8215 local-use NAT64 (/48 allows embedded IPv4 at arbitrary
+	// prefix lengths) and RFC 4380 Teredo tunneling (2001::/32) to match jwks.go SSRF rules.
+	if nat64LocalUsePrefix.Contains(unmapped) || teredoPrefix.Contains(unmapped) {
+		return true
+	}
 	// Inspect embedded IPv4 addresses in IPv6 translation/tunneling prefixes (NAT64, SIIT,
 	// IPv4-compatible, and 6to4) so link-local, loopback, 0.0.0.0/8, and cloud metadata IPs
 	// cannot bypass the IPv4 denylist.
 	b := unmapped.As16()
 	switch {
 	case nat64WellKnownPrefix.Contains(unmapped),
-		nat64LocalUsePrefix.Contains(unmapped),
 		siitIPv4TranslatedPfx.Contains(unmapped),
 		ipv4CompatibleIPv6Pfx.Contains(unmapped):
 		embedded := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})

@@ -41,7 +41,7 @@ func verifyHardeningRemediation(
 	basePosture, headPosture model.FilePosture,
 	ruleSet map[model.RuleID]bool,
 	pol policy.Policy,
-	headWAFIdx *hardeningWAFIndex,
+	baseWAFIdx, headWAFIdx *hardeningWAFIndex,
 ) string {
 	if ruleSet[policy.RuleHardeningWAF] {
 		if headPosture.Hardening.HasMissingWAFOrRateLimit || hasActiveRuleFinding(headPosture.Findings, policy.RuleHardeningWAF) {
@@ -71,7 +71,7 @@ func verifyHardeningRemediation(
 	}
 
 	if len(baseBytes) > 0 && hasTargetedHardeningRuleSet(ruleSet) {
-		if msg := verifyHardeningObjectIdentity(rel, baseBytes, headBytes, basePosture, ruleSet, headWAFIdx); msg != "" {
+		if msg := verifyHardeningObjectIdentity(rel, baseBytes, headBytes, basePosture, ruleSet, baseWAFIdx, headWAFIdx); msg != "" {
 			return msg
 		}
 	}
@@ -143,7 +143,7 @@ func verifyHardeningObjectIdentity(
 	headBytes []byte,
 	basePosture model.FilePosture,
 	ruleSet map[model.RuleID]bool,
-	headWAFIdx *hardeningWAFIndex,
+	baseWAFIdx, headWAFIdx *hardeningWAFIndex,
 ) string {
 	ext := strings.ToLower(path.Ext(rel))
 	baseStripped := stripUTF8BOM(baseBytes)
@@ -151,7 +151,7 @@ func verifyHardeningObjectIdentity(
 
 	switch {
 	case ext == ".tf":
-		return verifyTerraformHardeningIdentity(rel, baseStripped, headStripped, basePosture, ruleSet, headWAFIdx)
+		return verifyTerraformHardeningIdentity(rel, baseStripped, headStripped, basePosture, ruleSet, baseWAFIdx, headWAFIdx)
 	case ext == ".yaml" || ext == ".yml":
 		return verifyYAMLHardeningIdentity(rel, baseStripped, headStripped, ruleSet)
 	case ext == ".json":
@@ -335,36 +335,89 @@ func extractNginxPublicServers(rootDirs crossplane.Directives) []nginxPublicServ
 	return out
 }
 
+func nginxListHasStrictSSLServer(list crossplane.Directives, inheritedSSLOn bool) bool {
+	for _, d := range list {
+		if d == nil || d.IsComment() || !d.IsBlock() {
+			continue
+		}
+		switch strings.ToLower(d.Directive) {
+		case "server":
+			if nginxServerHasStrictSSL(d.Block, inheritedSSLOn) {
+				return true
+			}
+		case "http":
+			if nginxListHasStrictSSLServer(d.Block, inheritedSSLOn) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func extractNginxSensitiveLocations(rootDirs crossplane.Directives) (locCounts map[string]int, weakVerifyCount, strictVerifyCount int) {
 	locCounts = make(map[string]int)
-	var walk func(list crossplane.Directives)
-	walk = func(list crossplane.Directives) {
+	directStrictVerify := 0
+	effectiveStrictServers := 0
+	var walk func(list crossplane.Directives, inherited nginxAuthState, inServer, isServerBody, srvHasSSL bool)
+	walk = func(list crossplane.Directives, inherited nginxAuthState, inServer, isServerBody, srvHasSSL bool) {
+		scopeState := inherited.applyScope(list)
 		for _, d := range list {
-			if d == nil || d.IsComment() {
+			if d == nil || d.IsComment() || d.IsBlock() {
 				continue
 			}
-			name := strings.ToLower(d.Directive)
-			if !d.IsBlock() {
-				if name == "ssl_verify_client" && len(d.Args) > 0 {
-					switch strings.ToLower(strings.TrimSpace(d.Args[0])) {
-					case "on":
-						strictVerifyCount++
-					case "off", "optional_no_ca":
-						weakVerifyCount++
+			if strings.EqualFold(d.Directive, "ssl_verify_client") && len(d.Args) > 0 {
+				switch strings.ToLower(strings.TrimSpace(d.Args[0])) {
+				case "on":
+					// Only credit `ssl_verify_client on` when the enclosing server (or fragment)
+					// enforces SSL strictly; plaintext `listen 80; ssl_verify_client on;` is a no-op.
+					switch {
+					case inServer:
+						if srvHasSSL {
+							directStrictVerify++
+						}
+					case nginxBlockHasServer(list):
+						if nginxListHasStrictSSLServer(list, scopeState.sslOn) {
+							directStrictVerify++
+						}
+					default:
+						if scopeState.sslOn {
+							directStrictVerify++
+						}
 					}
+				case "off", "optional_no_ca":
+					weakVerifyCount++
 				}
+			}
+		}
+		if isServerBody && scopeState.effectiveSSLVerifyClient(srvHasSSL) {
+			effectiveStrictServers++
+		}
+		for _, d := range list {
+			if d == nil || d.IsComment() || !d.IsBlock() {
 				continue
 			}
-			if name == "location" {
+			switch strings.ToLower(d.Directive) {
+			case "http":
+				walk(d.Block, scopeState, false, false, false)
+			case "server":
+				hasSSL := nginxServerHasStrictSSL(d.Block, scopeState.sslOn)
+				walk(d.Block, scopeState, true, true, hasSSL)
+			case "location":
 				locPath := extractNginxLocationPath(d.Args)
 				if isSensitiveEndpointPath(locPath) {
 					locCounts[strings.ToLower(strings.TrimSpace(locPath))]++
 				}
+				walk(d.Block, scopeState, inServer, false, srvHasSSL)
+			default:
+				walk(d.Block, scopeState, inServer, false, srvHasSSL)
 			}
-			walk(d.Block)
 		}
 	}
-	walk(rootDirs)
+	walk(rootDirs, nginxAuthState{}, false, false, false)
+	strictVerifyCount = directStrictVerify
+	if effectiveStrictServers > strictVerifyCount {
+		strictVerifyCount = effectiveStrictServers
+	}
 	return locCounts, weakVerifyCount, strictVerifyCount
 }
 
@@ -585,15 +638,14 @@ func verifyYAMLHardeningIdentity(rel string, baseBytes, headBytes []byte, ruleSe
 	baseDocs, errBase := parseHardeningStructuredDocs(rel, baseStripped)
 	headDocs, errHead := parseHardeningStructuredDocs(rel, headStripped)
 	if errHead != nil {
-		if json.Valid(headStripped) {
+		if _, ok := extractValidJSONPayload(headStripped); ok {
 			return fmt.Sprintf("%s valid JSON configuration could not be statically verified by YAML AST parser after remediation", rel)
 		}
 		return ""
 	}
 	if errBase != nil {
-		if json.Valid(baseStripped) {
-			return fmt.Sprintf("%s base JSON configuration could not be statically verified by YAML AST parser during remediation", rel)
-		}
+		// Base exceeded static AST depth limits (e.g. >128 nested JSON) while head parses cleanly
+		// and already satisfied all positive posture checks above; allow depth-flattening remediation.
 		return ""
 	}
 
@@ -724,6 +776,7 @@ func extractEnvoyAccessInventory(docs []*yaml.Node) envoyAccessInventory {
 		if root == nil || root.Kind != yaml.MappingNode {
 			continue
 		}
+		allowPositive := !yamlNodeHasDuplicateKeys(root)
 		active := make(map[*yaml.Node]bool)
 		var walk func(node *yaml.Node, depth int, listenerName string)
 		walk = func(node *yaml.Node, depth int, listenerName string) {
@@ -751,18 +804,14 @@ func extractEnvoyAccessInventory(docs []*yaml.Node) envoyAccessInventory {
 						curListener = strings.ToLower(strings.TrimSpace(lname))
 					}
 				}
-				if envoyAuthFilterKind(node) != "" {
-					inv.totalAuthFilters++
-					if curListener != "" {
-						inv.protectedNamedListeners[curListener] = true
-					}
-				}
 				if reqNode := findEnvoyRequireClientCert(node); reqNode != nil {
 					if reqVal, ok := extractEnvoyBoolValue(reqNode); ok {
 						if reqVal {
-							inv.totalStrictMTLS++
-							if curListener != "" {
-								inv.protectedNamedListeners[curListener] = true
+							if allowPositive {
+								inv.totalStrictMTLS++
+								if curListener != "" {
+									inv.protectedNamedListeners[curListener] = true
+								}
 							}
 						} else {
 							inv.totalWeakMTLS++
@@ -772,6 +821,45 @@ func extractEnvoyAccessInventory(docs []*yaml.Node) envoyAccessInventory {
 							}
 						}
 					}
+				}
+				// Restrict auth filter inventory strictly to effective `http_filters` inside an Envoy HCM.
+				if isEnvoyHCMNode(node) {
+					if allowPositive {
+						cfg := node
+						if tc := yamlMappingValue(node, "typed_config"); tc != nil && tc.Kind == yaml.MappingNode {
+							cfg = tc
+						} else if tc := yamlMappingValue(node, "typedConfig"); tc != nil && tc.Kind == yaml.MappingNode {
+							cfg = tc
+						} else if c := yamlMappingValue(node, "config"); c != nil && c.Kind == yaml.MappingNode {
+							cfg = c
+						}
+						httpFilters := yamlMappingValue(cfg, "http_filters")
+						if httpFilters == nil {
+							httpFilters = yamlMappingValue(cfg, "httpFilters")
+						}
+						if httpFilters != nil && httpFilters.Kind == yaml.SequenceNode {
+							for _, elem := range httpFilters.Content {
+								f := resolveYAMLAlias(elem)
+								if f == nil || f.Kind != yaml.MappingNode {
+									continue
+								}
+								authKind := envoyAuthFilterKind(f)
+								if authKind == "" {
+									continue
+								}
+								filterName, _ := yamlPlainStringScalar(yamlMappingValue(f, "name"))
+								filterName = strings.ToLower(strings.TrimSpace(filterName))
+								if !envoyHCMAuthFilterEffective(cfg, filterName, authKind) {
+									continue
+								}
+								inv.totalAuthFilters++
+								if curListener != "" {
+									inv.protectedNamedListeners[curListener] = true
+								}
+							}
+						}
+					}
+					return
 				}
 				for i := 0; i+1 < len(node.Content); i += 2 {
 					walk(node.Content[i+1], depth+1, curListener)
@@ -838,8 +926,11 @@ type k8sIngressInfo struct {
 }
 
 type istioPeerAuthInfo struct {
-	hasWeakMode   bool
-	hasStrictMode bool
+	hasWeakMode    bool
+	hasStrictMode  bool
+	selectorSuffix string
+	mtlsMode       string
+	portLevelMtls  map[string]string
 }
 
 func k8sIngressHasSensitivePath(root *yaml.Node) bool {
@@ -912,31 +1003,56 @@ func extractIstioPeerAuths(docs []*yaml.Node) map[k8sObjKey]istioPeerAuthInfo {
 		if !strings.Contains(strings.ToLower(apiVal), "istio.io/") || !strings.EqualFold(kindVal, "PeerAuthentication") {
 			continue
 		}
+		allowPositive := !yamlNodeHasDuplicateKeys(root)
 		meta := yamlMappingValue(root, "metadata")
 		name := strings.ToLower(strings.TrimSpace(k8sMetadataName(root, "peerauthentication")))
 		ns, _ := yamlPlainStringScalar(yamlMappingValue(meta, "namespace"))
 		ns = normalizeK8sNamespace(ns)
 
-		info := istioPeerAuthInfo{}
+		info := istioPeerAuthInfo{
+			portLevelMtls: make(map[string]string),
+		}
 		if spec := yamlMappingValue(root, "spec"); spec != nil && spec.Kind == yaml.MappingNode {
-			checkMode := func(m string) {
-				switch strings.ToUpper(strings.TrimSpace(m)) {
+			info.selectorSuffix = istioSelectorSuffix(spec)
+			checkMode := func(m string) string {
+				upper := strings.ToUpper(strings.TrimSpace(m))
+				switch upper {
 				case "STRICT":
-					info.hasStrictMode = true
+					if allowPositive {
+						info.hasStrictMode = true
+					}
 				case "PERMISSIVE", "DISABLE":
 					info.hasWeakMode = true
 				}
+				return upper
 			}
 			if mtls := yamlMappingValue(spec, "mtls"); mtls != nil && mtls.Kind == yaml.MappingNode {
 				if mode, ok := yamlPlainStringScalar(yamlMappingValue(mtls, "mode")); ok {
-					checkMode(mode)
+					upper := checkMode(mode)
+					if upper == "STRICT" && !allowPositive {
+						info.mtlsMode = ""
+					} else {
+						info.mtlsMode = upper
+					}
 				}
 			}
 			if portMap := yamlMappingValue(spec, "portLevelMtls"); portMap != nil && portMap.Kind == yaml.MappingNode {
 				for i := 0; i+1 < len(portMap.Content); i += 2 {
+					pk := resolveYAMLAlias(portMap.Content[i])
 					pv := resolveYAMLAlias(portMap.Content[i+1])
+					portLabel := ""
+					if pk != nil {
+						portLabel = strings.TrimSpace(pk.Value)
+					}
 					if mode, ok := yamlPlainStringScalar(yamlMappingValue(pv, "mode")); ok {
-						checkMode(mode)
+						upper := checkMode(mode)
+						if portLabel != "" {
+							if upper == "STRICT" && !allowPositive {
+								info.portLevelMtls[portLabel] = ""
+							} else {
+								info.portLevelMtls[portLabel] = upper
+							}
+						}
 					}
 				}
 			}
@@ -975,16 +1091,54 @@ func verifyK8sAndIstioHardeningIdentity(rel string, baseDocs, headDocs []*yaml.N
 	if ruleSet[policy.RuleHardeningAccess] {
 		basePA := extractIstioPeerAuths(baseDocs)
 		headPA := extractIstioPeerAuths(headDocs)
-		for k, bInfo := range basePA {
-			if !bInfo.hasWeakMode {
+		paKeys := make([]k8sObjKey, 0, len(basePA))
+		for k := range basePA {
+			paKeys = append(paKeys, k)
+		}
+		sort.Slice(paKeys, func(i, j int) bool {
+			if paKeys[i].namespace != paKeys[j].namespace {
+				return paKeys[i].namespace < paKeys[j].namespace
+			}
+			return paKeys[i].name < paKeys[j].name
+		})
+		for _, k := range paKeys {
+			bInfo := basePA[k]
+			if !bInfo.hasWeakMode && !bInfo.hasStrictMode {
 				continue
 			}
 			hInfo, exists := headPA[k]
 			if !exists {
 				return fmt.Sprintf("%s dropped Istio PeerAuthentication %q during remediation", rel, k.name)
 			}
-			if !hInfo.hasStrictMode || hInfo.hasWeakMode {
+			if hInfo.selectorSuffix != "" && hInfo.selectorSuffix != bInfo.selectorSuffix {
+				return fmt.Sprintf("%s narrowed Istio PeerAuthentication %q scope with `spec.selector` during remediation", rel, k.name)
+			}
+			if hInfo.hasWeakMode || !hInfo.hasStrictMode {
 				return fmt.Sprintf("%s failed to enforce STRICT mTLS on Istio PeerAuthentication %q during remediation", rel, k.name)
+			}
+			if bInfo.mtlsMode == "PERMISSIVE" || bInfo.mtlsMode == "DISABLE" || bInfo.mtlsMode == "STRICT" {
+				if hInfo.mtlsMode != "STRICT" {
+					return fmt.Sprintf("%s removed or weakened `spec.mtls.mode` on Istio PeerAuthentication %q instead of setting `STRICT` during remediation", rel, k.name)
+				}
+			}
+			ports := make([]string, 0, len(bInfo.portLevelMtls))
+			for p := range bInfo.portLevelMtls {
+				ports = append(ports, p)
+			}
+			sort.Strings(ports)
+			for _, p := range ports {
+				bPortMode := bInfo.portLevelMtls[p]
+				if bPortMode != "PERMISSIVE" && bPortMode != "DISABLE" && bPortMode != "STRICT" {
+					continue
+				}
+				hPortMode, portPresent := hInfo.portLevelMtls[p]
+				if portPresent {
+					if hPortMode != "STRICT" {
+						return fmt.Sprintf("%s failed to enforce STRICT mTLS on port %s of Istio PeerAuthentication %q during remediation", rel, p, k.name)
+					}
+				} else if hInfo.mtlsMode != "STRICT" {
+					return fmt.Sprintf("%s removed port %s from `portLevelMtls` on Istio PeerAuthentication %q without enforcing `spec.mtls.mode: STRICT` during remediation", rel, p, k.name)
+				}
 			}
 		}
 	}
@@ -992,6 +1146,15 @@ func verifyK8sAndIstioHardeningIdentity(rel string, baseDocs, headDocs []*yaml.N
 }
 
 // --- Terraform Per-Object Identity Preservation ---
+
+type tfIAMSubPolicyInfo struct {
+	key                     string
+	startLine               int
+	endLine                 int
+	hasContent              bool
+	hasPositiveAccess       bool
+	referencedIAMPolicyDocs map[string]bool
+}
 
 type tfHardeningBlockInfo struct {
 	addr                    string
@@ -1011,13 +1174,14 @@ type tfHardeningBlockInfo struct {
 	hasPositiveAPI          bool
 	referencedSGNames       map[string]bool
 	referencedIAMPolicyDocs map[string]bool
+	rolePolicies            map[string]tfIAMSubPolicyInfo
 }
 
 func hclExtractTFResourceRef(
 	expr *gotreesitter.Node,
 	lang *gotreesitter.Language,
 	src []byte,
-	localExprs map[string]*gotreesitter.Node,
+	localExprs map[string]tfLocalExprEntry,
 	wantKind, wantType, wantAttr string,
 	depth int,
 ) (string, bool) {
@@ -1043,18 +1207,19 @@ func hclExtractTFResourceRef(
 		if localExprs == nil {
 			return "", false
 		}
-		targetExpr, exists := localExprs[parts[1]]
-		if !exists {
+		entry, exists := localExprs[parts[1]]
+		if !exists || entry.node == nil {
 			return "", false
 		}
+		targetExpr, targetLang, targetSrc := entry.node, entry.lang, entry.src
 		if len(parts) > 2 {
-			nested, found := hclLookupObjectAttrExpr(targetExpr, lang, src, parts[2:])
+			nested, found := hclLookupObjectAttrExpr(targetExpr, targetLang, targetSrc, parts[2:])
 			if !found {
 				return "", false
 			}
 			targetExpr = nested
 		}
-		return hclExtractTFResourceRef(targetExpr, lang, src, localExprs, wantKind, wantType, wantAttr, depth+1)
+		return hclExtractTFResourceRef(targetExpr, targetLang, targetSrc, localExprs, wantKind, wantType, wantAttr, depth+1)
 	}
 	switch wantKind {
 	case "resource":
@@ -1074,7 +1239,7 @@ func collectHCLAttrTFRefs(
 	attrName string,
 	lang *gotreesitter.Language,
 	src []byte,
-	localExprs map[string]*gotreesitter.Node,
+	localExprs map[string]tfLocalExprEntry,
 	wantKind, wantType, wantAttr string,
 	dst map[string]bool,
 ) map[string]bool {
@@ -1089,6 +1254,24 @@ func collectHCLAttrTFRefs(
 	return dst
 }
 
+func tfIAMPolicyDocumentHasContent(blkBody *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
+	if len(hclSubBlocks(blkBody, lang, src, "statement")) > 0 {
+		return true
+	}
+	for _, dyn := range hclSubBlocks(blkBody, lang, src, "dynamic") {
+		_, dLabels, _ := hclBlockHeader(dyn, lang, src)
+		if len(dLabels) > 0 && dLabels[0] == "statement" {
+			return true
+		}
+	}
+	for _, attrName := range []string{"source_policy_documents", "override_policy_documents", "source_json", "override_json"} {
+		if hclBodyHasNonEmptyAttr(blkBody, lang, src, attrName) {
+			return true
+		}
+	}
+	return false
+}
+
 func extractTFHardeningBlocks(rel string, src []byte, externalWAFIdx *hardeningWAFIndex) map[string]tfHardeningBlockInfo {
 	tree, lang := parseHCLTree(src)
 	if tree == nil {
@@ -1097,13 +1280,14 @@ func extractTFHardeningBlocks(rel string, src []byte, externalWAFIdx *hardeningW
 	root := tree.RootNode()
 	allowPositive := !root.HasError() && !hclTreeHasDuplicateAttrs(root, lang, src)
 	scope := hclEvalScope{locals: collectTFFileLocals(root, lang, src)}
-	localExprs := collectTFLocalExprs(root, lang, src)
-	fileVars := collectTFFileVariables(root, lang, src)
+	docBodies := collectTFIAMPolicyDocBodies(root, lang, src)
 	wafIdx := externalWAFIdx
 	if wafIdx == nil {
 		wafIdx = newHardeningWAFIndex()
 		collectTFWAFAssociationsFromRoot(rel, root, lang, src, wafIdx)
 	}
+	localExprs := wafIdx.moduleLocalExprs(rel, root, lang, src)
+	fileVars := wafIdx.moduleVars(rel, root, lang, src)
 	emptyExempts := newFileExemptionCache(nil)
 
 	out := make(map[string]tfHardeningBlockInfo)
@@ -1152,7 +1336,7 @@ func extractTFHardeningBlocks(rel string, src []byte, externalWAFIdx *hardeningW
 				tmpFP.Hardening.HasWAFOrRateLimit = true
 			}
 		case blkType == "resource" && resType == "azurerm_application_gateway":
-			hasFWPolicy := hclBodyHasUnconditionalNonEmptyScalarAttr(blkBody, lang, src, "firewall_policy_id", localExprs, fileVars)
+			hasFWPolicy := hclBodyHasUnconditionalAzureFirewallPolicyIDAttr(blkBody, lang, src, rel, localExprs, fileVars, wafIdx)
 			hasEnabledWAF := tfAzureAppGWHasEnforcingWAFConfig(blkBody, lang, src)
 			if (hasFWPolicy || hasEnabledWAF) && blockAllowPositive {
 				tmpFP.Hardening.HasWAFOrRateLimit = true
@@ -1201,24 +1385,84 @@ func extractTFHardeningBlocks(rel string, src []byte, externalWAFIdx *hardeningW
 			info.hasIngressRule = !disabled && !strings.EqualFold(dir, "EGRESS") && len(hclSubBlocks(blkBody, lang, src, "allow")) > 0
 			scanTFGCPFirewall(rel, resName, startLine, blkBody, lang, src, scope, emptyExempts, &tmpFP, false, blockAllowPositive)
 		case blkType == "data" && resType == "aws_iam_policy_document":
-			info.hasIAMPolicyContent = len(hclSubBlocks(blkBody, lang, src, "statement")) > 0
-			scanTFIAMPolicyDocumentData(rel, resName, startLine, blkBody, lang, src, scope, emptyExempts, &tmpFP, false, blockAllowPositive)
+			info.hasIAMPolicyContent = tfIAMPolicyDocumentHasContent(blkBody, lang, src)
+			scanTFIAMPolicyDocumentDataWithDocs(rel, resName, startLine, blkBody, lang, src, scope, docBodies, nil, emptyExempts, &tmpFP, false, blockAllowPositive)
 		case blkType == "resource" && (resType == "aws_iam_policy" || resType == "aws_iam_role_policy" || resType == "aws_iam_user_policy" || resType == "aws_iam_group_policy" || resType == "aws_s3_bucket_policy" || resType == "aws_sqs_queue_policy" || resType == "aws_sns_topic_policy" || resType == "aws_kms_key"):
 			info.hasIAMPolicyContent = hclBodyHasNonEmptyAttr(blkBody, lang, src, "policy")
 			info.referencedIAMPolicyDocs = collectHCLAttrTFRefs(blkBody, "policy", lang, src, localExprs, "data", "aws_iam_policy_document", "json", info.referencedIAMPolicyDocs)
 			scanTFIAMPolicyAttr(rel, resType+"."+resName, "tf-iam-strict:"+resType+"."+resName, startLine, blkBody, "policy", lang, src, scope, emptyExempts, &tmpFP, false, blockAllowPositive)
 		case blkType == "resource" && resType == "aws_iam_role":
-			info.hasIAMPolicyContent = hclBodyHasNonEmptyAttr(blkBody, lang, src, "assume_role_policy") || len(hclSubBlocks(blkBody, lang, src, "inline_policy")) > 0
+			info.rolePolicies = make(map[string]tfIAMSubPolicyInfo)
+			assumeAttrs := hclBodyAttrs(blkBody, lang, src, "assume_role_policy")
+			inlineBlks := hclSubBlocks(blkBody, lang, src, "inline_policy")
+			info.hasIAMPolicyContent = hclBodyHasNonEmptyAttr(blkBody, lang, src, "assume_role_policy") || len(inlineBlks) > 0
 			info.referencedIAMPolicyDocs = collectHCLAttrTFRefs(blkBody, "assume_role_policy", lang, src, localExprs, "data", "aws_iam_policy_document", "json", info.referencedIAMPolicyDocs)
-			scanTFIAMPolicyAttr(rel, resType+"."+resName, "tf-iam-strict:"+resType+"."+resName+".assume_role_policy", startLine, blkBody, "assume_role_policy", lang, src, scope, emptyExempts, &tmpFP, false, blockAllowPositive)
-			for subIdx, sub := range hclSubBlocks(blkBody, lang, src, "inline_policy") {
+
+			if len(assumeAttrs) > 0 {
+				var assumeFP model.FilePosture
+				scanTFIAMPolicyAttr(rel, resType+"."+resName, "tf-iam-strict:"+resType+"."+resName+".assume_role_policy", startLine, blkBody, "assume_role_policy", lang, src, scope, emptyExempts, &assumeFP, false, blockAllowPositive)
+				if assumeFP.Hardening.HasStrictAuthOrMTLS {
+					tmpFP.Hardening.HasStrictAuthOrMTLS = true
+				}
+				minLine, maxLineNo := assumeAttrs[0].lineNo, int(assumeAttrs[0].expr.EndPoint().Row)+1
+				for _, a := range assumeAttrs[1:] {
+					if a.lineNo < minLine {
+						minLine = a.lineNo
+					}
+					if el := int(a.expr.EndPoint().Row) + 1; el > maxLineNo {
+						maxLineNo = el
+					}
+				}
+				assumeKey := resType + "." + resName + ".assume_role_policy"
+				info.rolePolicies[assumeKey] = tfIAMSubPolicyInfo{
+					key:                     assumeKey,
+					startLine:               minLine,
+					endLine:                 maxLineNo,
+					hasContent:              hclBodyHasNonEmptyAttr(blkBody, lang, src, "assume_role_policy"),
+					hasPositiveAccess:       assumeFP.Hardening.HasStrictAuthOrMTLS && !assumeFP.Hardening.HasWeakAccessControl && len(assumeFP.Findings) == 0,
+					referencedIAMPolicyDocs: collectHCLAttrTFRefs(blkBody, "assume_role_policy", lang, src, localExprs, "data", "aws_iam_policy_document", "json", nil),
+				}
+			}
+
+			for subIdx, sub := range inlineBlks {
 				_, _, subBody := hclBlockHeader(sub, lang, src)
-				info.referencedIAMPolicyDocs = collectHCLAttrTFRefs(subBody, "policy", lang, src, localExprs, "data", "aws_iam_policy_document", "json", info.referencedIAMPolicyDocs)
+				subRefs := collectHCLAttrTFRefs(subBody, "policy", lang, src, localExprs, "data", "aws_iam_policy_document", "json", nil)
+				for docName := range subRefs {
+					if info.referencedIAMPolicyDocs == nil {
+						info.referencedIAMPolicyDocs = make(map[string]bool)
+					}
+					info.referencedIAMPolicyDocs[docName] = true
+				}
 				inlineKey := fmt.Sprintf("inline_policy[%d]", subIdx)
 				if inName, ok := hclBodyFirstStaticString(subBody, lang, src, "name"); ok && inName != "" {
 					inlineKey = "inline_policy." + inName
 				}
-				scanTFIAMPolicyAttr(rel, resType+"."+resName+"."+inlineKey, "tf-iam-strict:"+resType+"."+resName+"."+inlineKey, int(sub.StartPoint().Row)+1, subBody, "policy", lang, src, scope, emptyExempts, &tmpFP, false, blockAllowPositive)
+				var inFP model.FilePosture
+				scanTFIAMPolicyAttr(rel, resType+"."+resName+"."+inlineKey, "tf-iam-strict:"+resType+"."+resName+"."+inlineKey, int(sub.StartPoint().Row)+1, subBody, "policy", lang, src, scope, emptyExempts, &inFP, false, blockAllowPositive)
+				if inFP.Hardening.HasStrictAuthOrMTLS {
+					tmpFP.Hardening.HasStrictAuthOrMTLS = true
+				}
+				fullSubKey := resType + "." + resName + "." + inlineKey
+				subInfo := tfIAMSubPolicyInfo{
+					key:                     fullSubKey,
+					startLine:               int(sub.StartPoint().Row) + 1,
+					endLine:                 int(sub.EndPoint().Row) + 1,
+					hasContent:              hclBodyHasNonEmptyAttr(subBody, lang, src, "policy"),
+					hasPositiveAccess:       inFP.Hardening.HasStrictAuthOrMTLS && !inFP.Hardening.HasWeakAccessControl && len(inFP.Findings) == 0,
+					referencedIAMPolicyDocs: subRefs,
+				}
+				if existing, dup := info.rolePolicies[fullSubKey]; dup {
+					// Duplicate inline_policy name on the same role fails closed.
+					if existing.startLine < subInfo.startLine {
+						subInfo.startLine = existing.startLine
+					}
+					if existing.endLine > subInfo.endLine {
+						subInfo.endLine = existing.endLine
+					}
+					subInfo.hasPositiveAccess = false
+					subInfo.referencedIAMPolicyDocs = nil
+				}
+				info.rolePolicies[fullSubKey] = subInfo
 			}
 		case blkType == "resource" && resType == "aws_api_gateway_request_validator":
 			valBody, hasBody := hclBodyFirstStaticBool(blkBody, lang, src, "validate_request_body")
@@ -1249,8 +1493,8 @@ func tfHasPositiveStandaloneIngressForSG(headBlocks map[string]tfHardeningBlockI
 	return false
 }
 
-func tfReferencesStrictIAMPolicyDoc(headBlocks map[string]tfHardeningBlockInfo, blk tfHardeningBlockInfo) bool {
-	for docName := range blk.referencedIAMPolicyDocs {
+func tfReferencesStrictIAMPolicyDocNames(headBlocks map[string]tfHardeningBlockInfo, docNames map[string]bool) bool {
+	for docName := range docNames {
 		refBlk, ok := headBlocks["data.aws_iam_policy_document."+docName]
 		if ok && refBlk.unconditional && !refBlk.countIsZero && refBlk.hasPositiveAccess {
 			return true
@@ -1259,8 +1503,21 @@ func tfReferencesStrictIAMPolicyDoc(headBlocks map[string]tfHardeningBlockInfo, 
 	return false
 }
 
-func verifyTerraformHardeningIdentity(rel string, baseBytes, headBytes []byte, basePosture model.FilePosture, ruleSet map[model.RuleID]bool, headWAFIdx *hardeningWAFIndex) string {
-	baseBlocks := extractTFHardeningBlocks(rel, baseBytes, nil)
+func tfReferencesStrictIAMPolicyDoc(headBlocks map[string]tfHardeningBlockInfo, blk tfHardeningBlockInfo) bool {
+	return tfReferencesStrictIAMPolicyDocNames(headBlocks, blk.referencedIAMPolicyDocs)
+}
+
+func hasBaseAccessFindingInRange(findings []model.Finding, startLine, endLine int) bool {
+	for _, f := range findings {
+		if f.RuleID == policy.RuleHardeningAccess && !f.Exempted && f.Line >= startLine && f.Line <= endLine {
+			return true
+		}
+	}
+	return false
+}
+
+func verifyTerraformHardeningIdentity(rel string, baseBytes, headBytes []byte, basePosture model.FilePosture, ruleSet map[model.RuleID]bool, baseWAFIdx, headWAFIdx *hardeningWAFIndex) string {
+	baseBlocks := extractTFHardeningBlocks(rel, baseBytes, baseWAFIdx)
 	headBlocks := extractTFHardeningBlocks(rel, headBytes, headWAFIdx)
 	if len(baseBlocks) == 0 {
 		return ""
@@ -1329,6 +1586,30 @@ func verifyTerraformHardeningIdentity(rel string, baseBytes, headBytes []byte, b
 			case "google_compute_firewall":
 				if bBlk.hasIngressRule && !hBlk.hasIngressRule {
 					return fmt.Sprintf("%s disabled or emptied Terraform %s instead of restricting source_ranges during remediation", rel, addr)
+				}
+			}
+			if bBlk.resType == "aws_iam_role" && len(bBlk.rolePolicies) > 0 {
+				subKeys := make([]string, 0, len(bBlk.rolePolicies))
+				for sk := range bBlk.rolePolicies {
+					subKeys = append(subKeys, sk)
+				}
+				sort.Strings(subKeys)
+				for _, sk := range subKeys {
+					bSub := bBlk.rolePolicies[sk]
+					subAffected := hasBaseAccessFindingInRange(basePosture.Findings, bSub.startLine, bSub.endLine)
+					if !subAffected && !bSub.hasPositiveAccess {
+						continue
+					}
+					hSub, subExists := hBlk.rolePolicies[sk]
+					if !subExists {
+						return fmt.Sprintf("%s deleted IAM policy %s during remediation", rel, sk)
+					}
+					if bSub.hasContent && !hSub.hasContent {
+						return fmt.Sprintf("%s stripped IAM policy statements from %s instead of applying least privilege during remediation", rel, sk)
+					}
+					if !hSub.hasPositiveAccess && !tfReferencesStrictIAMPolicyDocNames(headBlocks, hSub.referencedIAMPolicyDocs) {
+						return fmt.Sprintf("%s failed to establish positive least-privilege IAM posture on %s during remediation", rel, sk)
+					}
 				}
 			}
 			if bBlk.hasIAMPolicyContent && !hBlk.hasIAMPolicyContent {
@@ -1571,13 +1852,18 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 
 	for _, k := range opKeys {
 		bOp := baseInv.ops[k]
-		if !bOp.hasAnyFinding && !baseInv.hasRootTransportFinding {
+		baseHasStrictBody := (baseInv.isOpenAPI3 && len(bOp.mediaTypesWithSchema) > 0 && !bOp.hasBodyFinding) ||
+			(!baseInv.isOpenAPI3 && bOp.swaggerBodySchemas > 0 && !bOp.hasBodyFinding)
+		if !bOp.hasAnyFinding && !baseInv.hasRootTransportFinding && !baseHasStrictBody && len(bOp.weakParamKeys) == 0 {
 			continue
 		}
 		opLabel := fmt.Sprintf("%s %s", strings.ToUpper(k.method), k.path)
 		hOp, exists := headInv.ops[k]
 		if !exists {
-			return fmt.Sprintf("%s dropped API operation %s during remediation", rel, opLabel)
+			if bOp.hasAnyFinding || baseInv.hasRootTransportFinding || len(bOp.weakParamKeys) > 0 {
+				return fmt.Sprintf("%s dropped API operation %s during remediation", rel, opLabel)
+			}
+			return fmt.Sprintf("%s dropped API operation %s with strict request body schema during remediation", rel, opLabel)
 		}
 		if bOp.hasBodyFinding {
 			if baseInv.isOpenAPI3 {
@@ -1586,11 +1872,36 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 						return fmt.Sprintf("%s dropped request body schema (%s) on %s instead of constraining it during remediation", rel, mt, opLabel)
 					}
 				}
+				for _, mt := range sortedMapKeys(bOp.mediaTypesWithSchema) {
+					if !bOp.weakMediaTypes[mt] && !hOp.mediaTypesWithSchema[mt] {
+						return fmt.Sprintf("%s dropped strict request body schema (%s) on %s during remediation", rel, mt, opLabel)
+					}
+				}
 				if bOp.hasUnresolvedBody && len(hOp.mediaTypesWithSchema) == 0 {
 					return fmt.Sprintf("%s dropped request body schema on %s instead of resolving and constraining it during remediation", rel, opLabel)
 				}
 			} else if hOp.swaggerBodySchemas == 0 {
 				return fmt.Sprintf("%s dropped body parameter schema on %s instead of constraining it during remediation", rel, opLabel)
+			}
+		} else if baseHasStrictBody {
+			if baseInv.isOpenAPI3 {
+				for _, mt := range sortedMapKeys(bOp.mediaTypesWithSchema) {
+					if !hOp.mediaTypesWithSchema[mt] {
+						return fmt.Sprintf("%s dropped strict request body schema (%s) on %s during remediation", rel, mt, opLabel)
+					}
+				}
+			} else if hOp.swaggerBodySchemas == 0 {
+				return fmt.Sprintf("%s dropped strict body parameter schema on %s during remediation", rel, opLabel)
+			}
+		}
+		if len(bOp.weakParamKeys) > 0 {
+			for _, pk := range sortedMapKeys(bOp.weakParamKeys) {
+				if !hOp.strictParamKeys[pk] {
+					return fmt.Sprintf("%s dropped or failed to constrain parameter %q on %s during remediation", rel, pk, opLabel)
+				}
+			}
+			if len(hOp.weakParamKeys) > 0 {
+				return fmt.Sprintf("%s still has unconstrained parameter(s) on %s after remediation", rel, opLabel)
 			}
 		}
 	}

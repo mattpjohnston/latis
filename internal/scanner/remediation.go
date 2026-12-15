@@ -45,7 +45,22 @@ func VerifyFileRemediationWithTree(
 	pol policy.Policy,
 	sshTree SSHFileTree,
 ) string {
-	rel := filepath.ToSlash(relPath)
+	return VerifyFileRemediationWithTrees(relPath, baseBytes, headBytes, targetRules, pol, nil, sshTree)
+}
+
+// VerifyFileRemediationWithTrees checks that headBytes preserves valid structure and satisfies
+// policy-compliant positive posture for every rule targeted on relPath, using baseTree for
+// pre-remediation module context and headTree for post-remediation module and SSH Include context.
+func VerifyFileRemediationWithTrees(
+	relPath string,
+	baseBytes []byte,
+	headBytes []byte,
+	targetRules []model.RuleID,
+	pol policy.Policy,
+	baseTree SSHFileTree,
+	headTree SSHFileTree,
+) string {
+	rel := strings.TrimPrefix(filepath.ToSlash(relPath), "./")
 	if len(bytes.TrimSpace(headBytes)) == 0 {
 		return fmt.Sprintf("%s was blanked or emptied", rel)
 	}
@@ -60,23 +75,28 @@ func VerifyFileRemediationWithTree(
 	}
 
 	var baseWAFIdx, headWAFIdx *hardeningWAFIndex
-	if strings.EqualFold(filepath.Ext(rel), ".tf") && sshTree != nil && scanPol.EffectivePack().Includes(model.PackHardening) {
-		siblingFiles := collectTFModuleSiblingsFromTree(rel, sshTree)
-		if len(siblingFiles) > 0 {
-			if len(baseBytes) > 0 {
-				baseFiles := make(map[string][]byte, len(siblingFiles)+1)
-				for k, v := range siblingFiles {
+	if strings.EqualFold(filepath.Ext(rel), ".tf") && scanPol.EffectivePack().Includes(model.PackHardening) {
+		if len(baseBytes) > 0 && baseTree != nil {
+			baseSiblings := collectTFModuleSiblingsFromTree(rel, baseTree)
+			if len(baseSiblings) > 0 {
+				baseFiles := make(map[string][]byte, len(baseSiblings)+1)
+				for k, v := range baseSiblings {
 					baseFiles[k] = v
 				}
 				baseFiles[rel] = baseBytes
 				baseWAFIdx = collectRepoWAFAssociations(baseFiles)
 			}
-			headFiles := make(map[string][]byte, len(siblingFiles)+1)
-			for k, v := range siblingFiles {
-				headFiles[k] = v
+		}
+		if headTree != nil {
+			headSiblings := collectTFModuleSiblingsFromTree(rel, headTree)
+			if len(headSiblings) > 0 {
+				headFiles := make(map[string][]byte, len(headSiblings)+1)
+				for k, v := range headSiblings {
+					headFiles[k] = v
+				}
+				headFiles[rel] = headBytes
+				headWAFIdx = collectRepoWAFAssociations(headFiles)
 			}
-			headFiles[rel] = headBytes
-			headWAFIdx = collectRepoWAFAssociations(headFiles)
 		}
 	}
 
@@ -89,8 +109,8 @@ func VerifyFileRemediationWithTree(
 	var headAssets []model.Asset
 	headPosture, headCerts := scanFileBytesWithContext(rel, headBytes, scanPol, &headAssets, nil, headWAFIdx)
 
-	if isSSHConfigPath(rel) && headPosture.SSH.HasInclude && sshTree != nil {
-		resolved, resErr := ResolveSSHConfig(rel, headBytes, sshTree)
+	if isSSHConfigPath(rel) && headPosture.SSH.HasInclude && headTree != nil {
+		resolved, resErr := ResolveSSHConfig(rel, headBytes, headTree)
 		if resErr != nil {
 			return fmt.Sprintf("%s failed SSH Include resolution: %v", rel, resErr)
 		}
@@ -200,7 +220,7 @@ func VerifyFileRemediationWithTree(
 		}
 	}
 
-	if msg := verifyHardeningRemediation(rel, baseBytes, headBytes, basePosture, headPosture, ruleSet, scanPol, headWAFIdx); msg != "" {
+	if msg := verifyHardeningRemediation(rel, baseBytes, headBytes, basePosture, headPosture, ruleSet, scanPol, baseWAFIdx, headWAFIdx); msg != "" {
 		return msg
 	}
 

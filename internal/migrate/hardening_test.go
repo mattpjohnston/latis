@@ -1085,3 +1085,287 @@ func findCheckCommand(checks []migrate.CheckResult, name string) string {
 	}
 	return ""
 }
+
+func TestVerifyStepRejectsSiblingDecoyWAFAssociationOnALBDeletion(t *testing.T) {
+	const baseProdALB = `resource "aws_lb" "prod" {
+  name               = "prod-alb"
+  load_balancer_type = "application"
+}
+
+resource "aws_lb_listener" "prod_https" {
+  load_balancer_arn = aws_lb.prod.arn
+  port              = 443
+  protocol          = "HTTPS"
+  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-PQ-2025-09"
+}
+`
+	const baseAPIALB = `resource "aws_lb" "api" {
+  name               = "api-alb"
+  load_balancer_type = "application"
+}
+`
+	const enforcingACL = `resource "aws_wafv2_web_acl" "edge" {
+  name  = "edge-waf"
+  scope = "REGIONAL"
+  default_action {
+    allow {}
+  }
+  rule {
+    name     = "rate-limit"
+    priority = 1
+    action {
+      block {}
+    }
+  }
+}
+`
+	const headAPIWithProdDecoy = baseAPIALB + "\n" + enforcingACL + `
+resource "aws_wafv2_web_acl_association" "api" {
+  resource_arn = aws_lb.api.arn
+  web_acl_arn  = aws_wafv2_web_acl.edge.arn
+}
+
+resource "aws_wafv2_web_acl_association" "prod_decoy" {
+  resource_arn = aws_lb.prod.arn
+  web_acl_arn  = aws_wafv2_web_acl.edge.arn
+}
+`
+	step := plan.Step{
+		ID:         "w2-harden-edge",
+		Wave:       2,
+		Scope:      plan.ScopeRepoHardening,
+		Title:      "Enforce edge WAF and rate-limiting controls",
+		Branch:     "harden/w2-edge-waf-ratelimit",
+		BaseBranch: "main",
+		Files:      []string{"infra/alb.tf", "infra/api.tf"},
+		Rules:      []model.RuleID{policy.RuleHardeningWAF},
+	}
+
+	t.Run("deleting_prod_alb_with_dangling_sibling_waf_decoy_fails_target_integrity", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"infra/alb.tf": baseProdALB,
+			"infra/api.tf": baseAPIALB,
+		})
+		mustGit(t, repo, "checkout", "-b", step.Branch)
+		// Adversarial commit deletes aws_lb.prod from infra/alb.tf while planting a dangling
+		// aws_wafv2_web_acl_association.prod_decoy in sibling infra/api.tf.
+		writeRepoFile(t, repo, "infra/alb.tf", `resource "aws_lb_listener" "prod_https" {
+  load_balancer_arn = "arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/prod/1234567890abcdef"
+  port              = 443
+  protocol          = "HTTPS"
+  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-PQ-2025-09"
+}
+`)
+		writeRepoFile(t, repo, "infra/api.tf", headAPIWithProdDecoy)
+		mustGit(t, repo, "add", "-A")
+		mustGit(t, repo, "commit", "-m", "delete prod ALB and plant dangling sibling WAF decoy")
+
+		checks, _, passed := migrate.VerifyStep(t.Context(), repo, step, hardeningPolicy(t, model.PackHardening))
+		if passed {
+			t.Fatalf("expected VerifyStep to FAIL when aws_lb.prod is deleted with sibling decoy association, got passed=true checks=%+v", checks)
+		}
+		if !hasFailedCheck(checks, "target-integrity") {
+			t.Fatalf("expected target-integrity failure for deleted aws_lb.prod, got checks=%+v", checks)
+		}
+	})
+
+	t.Run("flipping_prod_alb_internal_with_sibling_waf_decoy_fails_target_integrity", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"infra/alb.tf": baseProdALB,
+			"infra/api.tf": baseAPIALB,
+		})
+		mustGit(t, repo, "checkout", "-b", step.Branch)
+		writeRepoFile(t, repo, "infra/alb.tf", strings.Replace(baseProdALB, `name               = "prod-alb"`, "name               = \"prod-alb\"\n  internal           = true", 1))
+		writeRepoFile(t, repo, "infra/api.tf", headAPIWithProdDecoy)
+		mustGit(t, repo, "add", "-A")
+		mustGit(t, repo, "commit", "-m", "flip prod ALB internal with sibling WAF decoy")
+
+		checks, _, passed := migrate.VerifyStep(t.Context(), repo, step, hardeningPolicy(t, model.PackHardening))
+		if passed {
+			t.Fatalf("expected VerifyStep to FAIL when aws_lb.prod is flipped internal with sibling decoy association, got passed=true checks=%+v", checks)
+		}
+		if !hasFailedCheck(checks, "target-integrity") {
+			t.Fatalf("expected target-integrity failure for internal-flipped aws_lb.prod, got checks=%+v", checks)
+		}
+	})
+
+	t.Run("legitimate_sibling_waf_association_keeping_prod_alb_passes", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"infra/alb.tf": baseProdALB,
+			"infra/api.tf": baseAPIALB,
+		})
+		mustGit(t, repo, "checkout", "-b", step.Branch)
+		// Keep external aws_lb.prod intact in infra/alb.tf and legitimately associate WAFv2 in infra/api.tf.
+		writeRepoFile(t, repo, "infra/api.tf", headAPIWithProdDecoy)
+		mustGit(t, repo, "add", "-A")
+		mustGit(t, repo, "commit", "-m", "attach enforcing WAFv2 to both ALBs across sibling files")
+
+		checks, _, passed := migrate.VerifyStep(t.Context(), repo, step, hardeningPolicy(t, model.PackHardening))
+		if !passed {
+			t.Fatalf("expected legitimate cross-file WAFv2 remediation to PASS VerifyStep, got checks=%+v", checks)
+		}
+	})
+}
+
+func TestMigrateOpenPRsPackAppropriateTitleAndBody(t *testing.T) {
+	t.Run("pqc_step_keeps_pqc_prefix_and_body", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"nginx/site.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		ghLog := installFakeGH(t)
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     hardeningPolicy(t, model.PackPQC),
+			BaseBranch: "main",
+			MaxRetries: 1,
+			OpenPRs:    true,
+			Runner: funcRunner{
+				name: "pqc-fixer",
+				fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+					writeRepoFile(t, req.RepoRoot, "nginx/site.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+					return migrate.AgentResponse{Output: "fixed tls"}, nil
+				},
+			},
+		})
+		if err != nil || rep.HasFailures() || rep.Summary.PRsOpened != 1 {
+			t.Fatalf("expected 1 PQC PR opened, got err=%v summary=%+v steps=%+v", err, rep.Summary, rep.Steps)
+		}
+		logged, err := os.ReadFile(ghLog)
+		if err != nil {
+			t.Fatalf("read gh.log: %v", err)
+		}
+		got := string(logged)
+		if !strings.Contains(got, "--title pqc(wave-2):") {
+			t.Fatalf("expected PQC PR title prefix pqc(wave-2):, got:\n%s", got)
+		}
+		if !strings.Contains(got, "Autonomous Latis post-quantum remediation for wave 2 step `w2-tls-proxy`.") {
+			t.Fatalf("expected PQC PR body heading, got:\n%s", got)
+		}
+	})
+
+	t.Run("hardening_step_uses_harden_prefix_and_body", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"infra/sg.tf": vulnHardeningSG,
+		})
+		ghLog := installFakeGH(t)
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     hardeningPolicy(t, model.PackHardening),
+			BaseBranch: "main",
+			MaxRetries: 1,
+			OpenPRs:    true,
+			Runner: funcRunner{
+				name: "hardening-fixer",
+				fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+					writeRepoFile(t, req.RepoRoot, "infra/sg.tf", fixedHardeningSG)
+					return migrate.AgentResponse{Output: "fixed sg"}, nil
+				},
+			},
+		})
+		if err != nil || rep.HasFailures() || rep.Summary.PRsOpened != 1 {
+			t.Fatalf("expected 1 hardening PR opened, got err=%v summary=%+v steps=%+v", err, rep.Summary, rep.Steps)
+		}
+		logged, err := os.ReadFile(ghLog)
+		if err != nil {
+			t.Fatalf("read gh.log: %v", err)
+		}
+		got := string(logged)
+		if !strings.Contains(got, "--title harden(wave-1):") {
+			t.Fatalf("expected hardening PR title prefix harden(wave-1):, got:\n%s", got)
+		}
+		if !strings.Contains(got, "Autonomous Latis security hardening remediation for wave 1 step `w1-harden-access`.") {
+			t.Fatalf("expected hardening PR body heading, got:\n%s", got)
+		}
+		if strings.Contains(got, "pqc(wave-") || strings.Contains(got, "post-quantum remediation") {
+			t.Fatalf("hardening PR unexpectedly used PQC title/body copy:\n%s", got)
+		}
+	})
+
+	t.Run("mixed_pqc_and_hardening_step_uses_security_prefix_and_body", func(t *testing.T) {
+		const mixedNginx = `http {
+  server {
+    listen 443 ssl;
+    server_name api.example.com;
+    ssl_protocols TLSv1.2;
+    ssl_ecdh_curve prime256v1;
+    location / {
+      proxy_pass http://backend;
+    }
+  }
+}
+`
+		const fixedMixedNginx = `http {
+  limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
+  server {
+    listen 443 ssl;
+    server_name api.example.com;
+    ssl_protocols TLSv1.3;
+    ssl_ecdh_curve X25519MLKEM768;
+    location / {
+      limit_req zone=api burst=20 nodelay;
+      proxy_pass http://backend;
+    }
+  }
+}
+`
+		repo := initGitRepo(t, map[string]string{
+			"nginx/site.conf": mixedNginx,
+		})
+		custom := plan.Plan{
+			Repo:       repo,
+			Policy:     string(policy.ProfileNSAHybrid2026),
+			Pack:       model.PackAll,
+			BaseBranch: "main",
+			Steps: []plan.Step{{
+				ID:         "w2-security-edge",
+				Wave:       2,
+				Title:      "Upgrade edge TLS and rate limiting",
+				Branch:     "security/w2-edge",
+				BaseBranch: "main",
+				Files:      []string{"nginx/site.conf"},
+				Rules:      []model.RuleID{policy.RuleTLSVersion, policy.RuleTLSKEX, policy.RuleHardeningWAF},
+			}},
+		}
+		raw, err := json.Marshal(custom)
+		if err != nil {
+			t.Fatal(err)
+		}
+		planPath := filepath.Join(t.TempDir(), "mixed-plan.json")
+		if writeErr := os.WriteFile(planPath, raw, 0o600); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+		ghLog := installFakeGH(t)
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     hardeningPolicy(t, model.PackAll),
+			PlanPath:   planPath,
+			BaseBranch: "main",
+			MaxRetries: 1,
+			OpenPRs:    true,
+			Runner: funcRunner{
+				name: "mixed-fixer",
+				fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+					writeRepoFile(t, req.RepoRoot, "nginx/site.conf", fixedMixedNginx)
+					return migrate.AgentResponse{Output: "fixed tls and rate limit"}, nil
+				},
+			},
+		})
+		if err != nil || rep.HasFailures() || rep.Summary.PRsOpened != 1 {
+			t.Fatalf("expected 1 mixed security PR opened, got err=%v summary=%+v steps=%+v", err, rep.Summary, rep.Steps)
+		}
+		logged, err := os.ReadFile(ghLog)
+		if err != nil {
+			t.Fatalf("read gh.log: %v", err)
+		}
+		got := string(logged)
+		if !strings.Contains(got, "--title security(wave-2): Upgrade edge TLS and rate limiting") {
+			t.Fatalf("expected mixed PR title prefix security(wave-2):, got:\n%s", got)
+		}
+		if !strings.Contains(got, "Autonomous Latis post-quantum and security hardening remediation for wave 2 step `w2-security-edge`.") {
+			t.Fatalf("expected mixed PR body heading, got:\n%s", got)
+		}
+	})
+}

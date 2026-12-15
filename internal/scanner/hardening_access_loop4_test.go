@@ -630,6 +630,12 @@ static_resources:
                   - name: envoy.filters.http.jwt_authn
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
+                      providers:
+                        idp:
+                          issuer: https://issuer.example.com
+                      rules:
+                        - match: { prefix: "/" }
+                          requires: { provider_name: idp }
                   - name: envoy.filters.http.router
 `
 		fpE, resE := scanHardeningSingle(t, "envoy/multi.yaml", envoy)

@@ -50,12 +50,21 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 		return nil, err
 	}
 
+	baseTree := gitutil.NewSSHTree(ctx, absRoot, baseRef)
+	headTree := gitutil.NewSSHTree(ctx, absRoot, headRef)
+	if _, listErr := baseTree.ListPaths(); listErr != nil {
+		return nil, fmt.Errorf("list base git tree %s: %w", baseRef, listErr)
+	}
+	if _, listErr := headTree.ListPaths(); listErr != nil {
+		return nil, fmt.Errorf("list head git tree %s: %w", headRef, listErr)
+	}
+
 	resultChanged := changed
 	if !runHardening && len(renamedTo) > 0 {
 		resultChanged = make([]string, 0, len(changed))
 		for _, p := range changed {
 			if renamedTo[p] != "" {
-				if _, existsInHead := gitutil.ShowFile(ctx, absRoot, headRef, p); !existsInHead {
+				if _, existsInHead, isLink := readTreeFileOrSymlink(headTree, p); !existsInHead && !isLink {
 					continue
 				}
 			}
@@ -65,7 +74,7 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 
 	var hardeningLedger *policy.FeedbackLedger
 	if runHardening {
-		hardeningLedger, err = loadBaseRefFeedbackLedger(ctx, absRoot, baseRef)
+		hardeningLedger, err = loadBaseRefFeedbackLedger(baseTree, baseRef)
 		if err != nil {
 			return nil, err
 		}
@@ -73,8 +82,6 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 
 	regressions := []model.Finding{}
 	now := time.Now().UTC()
-	baseTree := gitutil.NewSSHTree(ctx, absRoot, baseRef)
-	headTree := gitutil.NewSSHTree(ctx, absRoot, headRef)
 
 	evalTargets := slices.Clone(changed)
 	if runPQC {
@@ -85,30 +92,33 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 
 	for _, rel := range evalTargets {
 		rel = strings.TrimPrefix(filepath.ToSlash(rel), "./")
-		baseBytes, baseExists := gitutil.ShowFile(ctx, absRoot, baseRef, rel)
-		headBytes, headExists := gitutil.ShowFile(ctx, absRoot, headRef, rel)
+		baseBytes, baseExists := readRegularTreeFile(baseTree, rel)
+		headBytes, headExists, headIsSymlink := readTreeFileOrSymlink(headTree, rel)
 
 		// If rel was renamed away and no longer exists in head, evaluate the rename
 		// uniformly when processing newPath = renamedTo[rel] to avoid double reporting —
 		// unless newPath already existed in base (e.g. `git mv -f` overwrite), in which
 		// case newPath compares against its own base content and rel must be evaluated as deleted.
-		if !headExists && renamedTo[rel] != "" {
-			if _, destExistedInBase := gitutil.ShowFile(ctx, absRoot, baseRef, renamedTo[rel]); !destExistedInBase {
+		if !headExists && !headIsSymlink && renamedTo[rel] != "" {
+			if _, destExistedInBase := readRegularTreeFile(baseTree, renamedTo[rel]); !destExistedInBase {
 				continue
 			}
 		}
 
 		oldPath := ""
 		isRenamedDest := false
-		if headExists && !baseExists {
+		if (headExists || headIsSymlink) && !baseExists {
 			if srcPath, isRenamed := renamedFrom[rel]; isRenamed {
 				oldPath = srcPath
 				isRenamedDest = true
-				baseBytes, baseExists = gitutil.ShowFile(ctx, absRoot, baseRef, oldPath)
+				baseBytes, baseExists = readRegularTreeFile(baseTree, oldPath)
 			}
 		}
 
-		if !headExists && (!runHardening || !baseExists) {
+		if !headExists && !headIsSymlink && (!runHardening || !baseExists) {
+			continue
+		}
+		if !headExists && !baseExists {
 			continue
 		}
 
@@ -127,7 +137,7 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 			if isRenamedDest {
 				// Scan at oldPath for true base posture and at rel so finding fingerprints match 1:1.
 				baseP, _ = scanner.ScanFileBytesWithTree(oldPath, baseBytes, pol, &baseAssets, baseTree)
-				if !headIgnored {
+				if headExists && !headIgnored {
 					var mappedAssets []model.Asset
 					basePForFPs, _ = scanner.ScanFileBytesWithTree(rel, baseBytes, pol, &mappedAssets, baseTree)
 				}
@@ -155,7 +165,7 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 		tfPath := isTerraformHardeningPath(rel)
 		baseWasTF := isTerraformHardeningPath(basePath)
 
-		if !headExists {
+		if !headExists && !headIsSymlink {
 			if runHardening && baseExists && !tfPath {
 				removed, pillarRegs := evaluateHardeningPostureRemoval(rel, baseP, headP)
 				if removed != (hardeningRemovedPillars{}) {
@@ -217,7 +227,7 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 				regressions = append(regressions, pillarRegs...)
 			} else {
 				targetPath := rel
-				if isRenamedDest && (headIgnored || (headTestSuppressed && !baseTestSuppressed)) {
+				if isRenamedDest && (headIgnored || headIsSymlink || (headTestSuppressed && !baseTestSuppressed)) {
 					targetPath = oldPath
 				}
 				removed, pillarRegs := evaluateHardeningPostureRemoval(targetPath, baseP, headP)
@@ -336,7 +346,7 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 	if runPQC {
 		pqcPol := pol
 		pqcPol.Pack = model.PackPQC
-		compatIssues = evaluateCrossFileDelta(ctx, absRoot, baseRef, headRef, resultChanged, pqcPol, baseTree, headTree)
+		compatIssues = evaluateCrossFileDelta(resultChanged, pqcPol, baseTree, headTree)
 	}
 
 	status := model.GatePass
@@ -371,8 +381,27 @@ func mergeRemovedPillars(a, b hardeningRemovedPillars) hardeningRemovedPillars {
 	}
 }
 
-func loadBaseRefFeedbackLedger(ctx context.Context, repoRoot, baseRef string) (*policy.FeedbackLedger, error) {
-	data, ok := gitutil.ShowFile(ctx, repoRoot, baseRef, ".latis/feedback.json")
+func readTreeFileOrSymlink(tree *gitutil.SSHTree, rel string) ([]byte, bool, bool) {
+	if tree == nil {
+		return nil, false, false
+	}
+	data, isSymlink, _, err := tree.ReadEntry(rel)
+	if err != nil {
+		return nil, false, false
+	}
+	if isSymlink {
+		return nil, false, true
+	}
+	return data, true, false
+}
+
+func readRegularTreeFile(tree *gitutil.SSHTree, rel string) ([]byte, bool) {
+	data, ok, _ := readTreeFileOrSymlink(tree, rel)
+	return data, ok
+}
+
+func loadBaseRefFeedbackLedger(baseTree *gitutil.SSHTree, baseRef string) (*policy.FeedbackLedger, error) {
+	data, ok := readRegularTreeFile(baseTree, ".latis/feedback.json")
 	if !ok {
 		return &policy.FeedbackLedger{Version: "1", Entries: []policy.FeedbackEntry{}}, nil
 	}
@@ -623,12 +652,13 @@ func evaluateTerraformModulePosture(files map[string][]byte, tfPol policy.Policy
 		}
 	}
 
+	postures := scanner.ScanModuleFiles(files, tfPol)
+
 	for _, p := range paths {
 		if scanner.IsIgnoredPath(p) || (!tfPol.FlagTestFiles && isTestPath(p)) {
 			continue
 		}
-		var assets []model.Asset
-		fp, _ := scanner.ScanFileBytesInModule(p, files, tfPol, &assets)
+		fp := postures[p]
 		hasWAF := fp.Hardening.HasWAFOrRateLimit
 		for _, k := range fp.Hardening.WAFControls {
 			if _, exists := mod.wafControls[k]; !exists {
@@ -838,8 +868,20 @@ func evaluateTerraformHardeningDelta(
 		}
 
 		// For cross-directory pure renames into dir (oldPath in another module -> newPath in dir),
-		// align pre-existing standalone findings that were ALREADY active/exempted in oldPath's base module.
-		for newP := range headFiles {
+		// align ONLY exact pre-existing findings that were ALREADY active/exempted on oldPath in
+		// its base module so newly exposed resources (e.g. an ALB previously protected by a sibling
+		// WAF association in oldPath's module) cannot be smuggled into baseFPs.
+		type tfFindingIdentity struct {
+			ruleID  model.RuleID
+			line    int
+			message string
+		}
+		headPathsSorted := make([]string, 0, len(headFiles))
+		for p := range headFiles {
+			headPathsSorted = append(headPathsSorted, p)
+		}
+		sort.Strings(headPathsSorted)
+		for _, newP := range headPathsSorted {
 			if _, existsInBase := baseFilesForDelta[newP]; existsInBase {
 				continue
 			}
@@ -851,39 +893,40 @@ func evaluateTerraformHardeningDelta(
 			if oldErr != nil || len(oldDirFiles) == 0 {
 				continue
 			}
-			oldData, okOld := oldDirFiles[oldP]
-			if !okOld {
+			if _, okOld := oldDirFiles[oldP]; !okOld {
 				continue
 			}
 			oldDirRes := scanner.EvaluateFiles(repoRoot, oldDirFiles, tfPol, nil, now)
-			activeOldRules := map[model.RuleID]bool{}
+			activeOld := map[tfFindingIdentity]bool{}
 			for _, f := range oldDirRes.ActiveFindings {
 				if f.File == oldP {
-					activeOldRules[f.RuleID] = true
+					activeOld[tfFindingIdentity{ruleID: f.RuleID, line: f.Line, message: f.Message}] = true
 				}
 			}
-			exemptOldRules := map[model.RuleID]bool{}
+			exemptOld := map[tfFindingIdentity]bool{}
 			for _, f := range collectTerraformExemptedHardeningFindings(repoRoot, oldDirFiles, tfPol, oldDirRes, now) {
 				if f.File == oldP {
-					exemptOldRules[f.RuleID] = true
+					exemptOld[tfFindingIdentity{ruleID: f.RuleID, line: f.Line, message: f.Message}] = true
 				}
 			}
-			if len(activeOldRules) == 0 && len(exemptOldRules) == 0 {
+			if len(activeOld) == 0 && len(exemptOld) == 0 {
 				continue
 			}
+			remappedOldDir := remapTerraformModuleFiles(oldDirFiles, oldP, newP)
 			var mappedAssets []model.Asset
-			mappedFP, _ := scanner.ScanFileBytes(newP, oldData, tfPol, &mappedAssets)
+			mappedFP, _ := scanner.ScanFileBytesInModule(newP, remappedOldDir, tfPol, &mappedAssets)
 			for _, f := range mappedFP.Findings {
 				if f.IsTest && !tfPol.FlagTestFiles {
 					continue
 				}
+				id := tfFindingIdentity{ruleID: f.RuleID, line: f.Line, message: f.Message}
 				if f.Exempted {
-					if exemptOldRules[f.RuleID] {
+					if exemptOld[id] {
 						baseExemptedFPs[f.Fingerprint] = true
 					}
 					continue
 				}
-				if activeOldRules[f.RuleID] {
+				if activeOld[id] {
 					baseFPs[f.Fingerprint] = true
 				}
 			}
@@ -989,6 +1032,32 @@ func evaluateTerraformHardeningDelta(
 		}
 	}
 	return regs, nil
+}
+
+func remapTerraformModuleFiles(oldDirFiles map[string][]byte, oldP, newP string) map[string][]byte {
+	targetDir := path.Dir(newP)
+	out := make(map[string][]byte, len(oldDirFiles))
+	out[newP] = oldDirFiles[oldP]
+	sibPaths := make([]string, 0, len(oldDirFiles))
+	for p := range oldDirFiles {
+		if p != oldP {
+			sibPaths = append(sibPaths, p)
+		}
+	}
+	sort.Strings(sibPaths)
+	synthIdx := 0
+	for _, sibP := range sibPaths {
+		cand := path.Join(targetDir, path.Base(sibP))
+		for {
+			if _, exists := out[cand]; !exists {
+				break
+			}
+			cand = path.Join(targetDir, fmt.Sprintf("__latis_base_sib_%d.tf", synthIdx))
+			synthIdx++
+		}
+		out[cand] = oldDirFiles[sibP]
+	}
+	return out
 }
 
 func collectTerraformDirFiles(dir string, paths []string, tree *gitutil.SSHTree) (map[string][]byte, error) {
@@ -1121,7 +1190,7 @@ func discoverAffectedSSHParents(changed []string, baseTree, headTree *gitutil.SS
 	return out
 }
 
-func evaluateCrossFileDelta(ctx context.Context, repoRoot, baseRef, headRef string, changed []string, pol policy.Policy, baseTree, headTree *gitutil.SSHTree) []model.Finding {
+func evaluateCrossFileDelta(changed []string, pol policy.Policy, baseTree, headTree *gitutil.SSHTree) []model.Finding {
 	headTreeFiles, err := headTree.ListPaths()
 	if err != nil {
 		return []model.Finding{}
@@ -1136,14 +1205,14 @@ func evaluateCrossFileDelta(ctx context.Context, repoRoot, baseRef, headRef stri
 		changedSet[filepath.ToSlash(c)] = true
 	}
 
-	scanTree := func(ref string, files []string, tree *gitutil.SSHTree) []model.FilePosture {
+	scanTree := func(files []string, tree *gitutil.SSHTree) []model.FilePosture {
 		var postures []model.FilePosture
 		var dummyAssets []model.Asset
 		for _, f := range files {
-			if !scanner.ShouldScanPath(f) {
+			if scanner.IsIgnoredPath(f) || !scanner.ShouldScanPath(f) {
 				continue
 			}
-			b, ok := gitutil.ShowFile(ctx, repoRoot, ref, f)
+			b, ok := readRegularTreeFile(tree, f)
 			if !ok {
 				continue
 			}
@@ -1153,8 +1222,8 @@ func evaluateCrossFileDelta(ctx context.Context, repoRoot, baseRef, headRef stri
 		return postures
 	}
 
-	basePostures := scanTree(baseRef, baseTreeFiles, baseTree)
-	headPostures := scanTree(headRef, headTreeFiles, headTree)
+	basePostures := scanTree(baseTreeFiles, baseTree)
+	headPostures := scanTree(headTreeFiles, headTree)
 
 	baseIssues := map[model.Fingerprint]bool{}
 	for _, i := range scanner.CheckCrossFileCompat(basePostures) {

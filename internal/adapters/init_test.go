@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"go.yaml.in/yaml/v3"
+
 	"github.com/mattpjohnston/latis/internal/adapters"
 )
 
@@ -301,8 +303,8 @@ func TestDefaultReleaseVersionSupportsPackFlags(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", rel, err)
 		}
-		if !strings.Contains(string(raw), "LATIS_VERSION: "+adapters.DefaultReleaseVersion) {
-			t.Fatalf("%s missing published DefaultReleaseVersion %s:\n%s", rel, adapters.DefaultReleaseVersion, string(raw))
+		if !strings.Contains(string(raw), `LATIS_VERSION: "`+adapters.DefaultReleaseVersion+`"`) {
+			t.Fatalf("%s missing quoted published DefaultReleaseVersion %s:\n%s", rel, adapters.DefaultReleaseVersion, string(raw))
 		}
 	}
 
@@ -327,15 +329,15 @@ func TestDefaultReleaseVersionSupportsPackFlags(t *testing.T) {
 		if !strings.Contains(body, "--pack "+tc.pack) {
 			t.Fatalf("%s missing --pack %s", tc.rel, tc.pack)
 		}
-		if !strings.Contains(body, "LATIS_VERSION: "+adapters.DefaultPackReleaseVersion) {
-			t.Fatalf("%s missing DefaultPackReleaseVersion %s:\n%s", tc.rel, adapters.DefaultPackReleaseVersion, body)
+		if !strings.Contains(body, `LATIS_VERSION: "`+adapters.DefaultPackReleaseVersion+`"`) {
+			t.Fatalf("%s missing quoted DefaultPackReleaseVersion %s:\n%s", tc.rel, adapters.DefaultPackReleaseVersion, body)
 		}
 		copilotRaw, err := os.ReadFile(filepath.Join(dir, ".github", "workflows", "copilot-setup-steps.yml"))
 		if err != nil {
 			t.Fatalf("read copilot-setup-steps.yml: %v", err)
 		}
-		if !strings.Contains(string(copilotRaw), "LATIS_VERSION: "+adapters.DefaultReleaseVersion) {
-			t.Fatalf("copilot-setup-steps.yml should stay pinned to DefaultReleaseVersion %s:\n%s", adapters.DefaultReleaseVersion, string(copilotRaw))
+		if !strings.Contains(string(copilotRaw), `LATIS_VERSION: "`+adapters.DefaultReleaseVersion+`"`) {
+			t.Fatalf("copilot-setup-steps.yml should stay pinned to quoted DefaultReleaseVersion %s:\n%s", adapters.DefaultReleaseVersion, string(copilotRaw))
 		}
 	}
 
@@ -351,10 +353,10 @@ func TestDefaultReleaseVersionSupportsPackFlags(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read overridden workflow: %v", err)
 	}
-	if !strings.Contains(string(overrideWF), "LATIS_VERSION: 0.4.0") {
-		t.Fatalf("expected overridden LATIS_VERSION: 0.4.0:\n%s", string(overrideWF))
+	if !strings.Contains(string(overrideWF), `LATIS_VERSION: "0.4.0"`) {
+		t.Fatalf("expected overridden quoted LATIS_VERSION: \"0.4.0\":\n%s", string(overrideWF))
 	}
-	for _, badVer := range []string{"v", "0.3.0; rm -rf /", "0.3.0\nfoo"} {
+	for _, badVer := range []string{"v", "   ", "-1.0.0", ".1.0.0", "_1.0.0", "v-1.0.0", "v.1.0.0", "..", "0.3.0; rm -rf /", "0.3.0\nfoo"} {
 		if _, err := adapters.InitWithOptions(t.TempDir(), "github-actions", adapters.InitOptions{
 			Pack:           "pqc",
 			ReleaseVersion: badVer,
@@ -408,5 +410,107 @@ func TestInitWorkflowSARIFCategoriesAndSafeBaseRefEnv(t *testing.T) {
 	}
 	if !strings.Contains(string(glHardBytes), "local: '.gitlab/latis-hardening-gate.yml'") {
 		t.Fatalf("gitlab hardening template missing .gitlab-ci.yml include hint:\n%s", string(glHardBytes))
+	}
+}
+
+func TestInitQuotesLatisVersionAndValidatesLeadingChar(t *testing.T) {
+	// Confirm YAML-coercion-prone versions (float-like "1.20", bool-like "true") stay string scalars
+	// across all 5 generated CI/setup workflow templates.
+	for _, ver := range []string{"1.20", "true", "0.3.0-rc.1"} {
+		t.Run("quoted_yaml_version_"+ver, func(t *testing.T) {
+			dir := t.TempDir()
+			if _, err := adapters.InitWithOptions(dir, "all", adapters.InitOptions{
+				Pack:           "pqc",
+				ReleaseVersion: ver,
+			}); err != nil {
+				t.Fatalf("InitWithOptions(all, pqc, %q): %v", ver, err)
+			}
+			if _, err := adapters.InitWithOptions(dir, "github-actions", adapters.InitOptions{
+				Pack:           "hardening",
+				ReleaseVersion: ver,
+			}); err != nil {
+				t.Fatalf("InitWithOptions(github-actions, hardening, %q): %v", ver, err)
+			}
+			if _, err := adapters.InitWithOptions(dir, "gitlab", adapters.InitOptions{
+				Pack:           "hardening",
+				ReleaseVersion: ver,
+			}); err != nil {
+				t.Fatalf("InitWithOptions(gitlab, hardening, %q): %v", ver, err)
+			}
+
+			wantLine := `LATIS_VERSION: "` + ver + `"`
+			allFive := []struct {
+				rel     string
+				varPath []string
+			}{
+				{rel: ".github/workflows/latis-pqc-gate.yml", varPath: []string{"env", "LATIS_VERSION"}},
+				{rel: ".github/workflows/latis-hardening-gate.yml", varPath: []string{"env", "LATIS_VERSION"}},
+				{rel: ".github/workflows/copilot-setup-steps.yml", varPath: []string{"env", "LATIS_VERSION"}},
+				{rel: ".gitlab/latis-pqc-gate.yml", varPath: []string{"latis-pqc-gate", "variables", "LATIS_VERSION"}},
+				{rel: ".gitlab/latis-hardening-gate.yml", varPath: []string{"latis-hardening-gate", "variables", "LATIS_VERSION"}},
+			}
+			for _, wf := range allFive {
+				raw, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(wf.rel)))
+				if err != nil {
+					t.Fatalf("read %s: %v", wf.rel, err)
+				}
+				if !strings.Contains(string(raw), wantLine) {
+					t.Fatalf("%s missing quoted %s:\n%s", wf.rel, wantLine, string(raw))
+				}
+				var parsed map[string]any
+				if err := yaml.Unmarshal(raw, &parsed); err != nil {
+					t.Fatalf("yaml.Unmarshal(%s): %v", wf.rel, err)
+				}
+				var cur any = parsed
+				for _, key := range wf.varPath {
+					m, ok := cur.(map[string]any)
+					if !ok {
+						t.Fatalf("%s: expected mapping at %q, got %T", wf.rel, key, cur)
+					}
+					cur = m[key]
+				}
+				gotStr, ok := cur.(string)
+				if !ok || gotStr != ver {
+					t.Fatalf("%s: YAML parsed LATIS_VERSION as %T(%v), want string(%q)", wf.rel, cur, cur, ver)
+				}
+			}
+		})
+	}
+
+	// NormalizeReleaseVersion must reject leading punctuation / YAML-special characters and accept alphanumeric starts.
+	for _, bad := range []string{
+		"-1.0.0",
+		".1.0.0",
+		"_1.0.0",
+		"v-1.0.0",
+		"v.1.0.0",
+		"v_1.0.0",
+		"..",
+		"-",
+		"!",
+		"@latest",
+		"*anchor",
+		"&alias",
+		"v",
+		"   ",
+	} {
+		if got, err := adapters.NormalizeReleaseVersion(bad); err == nil {
+			t.Fatalf("NormalizeReleaseVersion(%q) = %q, want error", bad, got)
+		}
+	}
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{raw: "", want: ""},
+		{raw: "0.3.0-rc.1", want: "0.3.0-rc.1"},
+		{raw: "v0.3.0-rc.1", want: "0.3.0-rc.1"},
+		{raw: " 1.20 ", want: "1.20"},
+		{raw: "A1_2.3-beta.1", want: "A1_2.3-beta.1"},
+	} {
+		got, err := adapters.NormalizeReleaseVersion(tc.raw)
+		if err != nil || got != tc.want {
+			t.Fatalf("NormalizeReleaseVersion(%q) = (%q, %v), want (%q, nil)", tc.raw, got, err, tc.want)
+		}
 	}
 }

@@ -1770,3 +1770,614 @@ func TestFleetMarkdownShowsPerRepoPackOverrides(t *testing.T) {
 		t.Fatalf("non-overriding repo-a should not emit pack override noise:\n%s", md)
 	}
 }
+
+func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
+	const vulnSG = `resource "aws_security_group" "db" {
+  name = "db-sg"
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+`
+	const fixedSGv1 = `resource "aws_security_group" "db" {
+  name = "db-sg"
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["10.0.0.0/8"]
+  }
+}
+`
+	const fixedSGv2 = `resource "aws_security_group" "db" {
+  name = "db-sg"
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["10.20.0.0/16"]
+  }
+}
+`
+	// Compliant PQC TLS 1.3 + X25519MLKEM768 so --pack all keeps the exact 2-step
+	// Wave 1 (w1-harden-access) -> Wave 2 (w2-harden-edge) stacked PR chain.
+	const vulnEdgeNginx = `http {
+  server {
+    listen 443 ssl;
+    server_name api.example.com;
+    ssl_protocols TLSv1.3;
+    ssl_ecdh_curve X25519MLKEM768;
+    location / {
+      proxy_pass http://backend;
+    }
+  }
+}
+`
+	const fixedEdgeNginx = `http {
+  limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
+  server {
+    listen 443 ssl;
+    server_name api.example.com;
+    ssl_protocols TLSv1.3;
+    ssl_ecdh_curve X25519MLKEM768;
+    location / {
+      limit_req zone=api burst=20 nodelay;
+      proxy_pass http://backend;
+    }
+  }
+}
+`
+
+	initBackedRepo := func(t *testing.T, root, name string, files map[string]string) (repo, bareOrigin string) {
+		t.Helper()
+		bareOrigin = filepath.Join(root, name+"-origin.git")
+		if err := os.MkdirAll(bareOrigin, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		mustGit(t, bareOrigin, "init", "--bare")
+		repo = initGitRepo(t, filepath.Join(root, name), files)
+		mustGit(t, repo, "remote", "add", "origin", bareOrigin)
+		mustGit(t, repo, "push", "-u", "origin", "main")
+		return repo, bareOrigin
+	}
+
+	t.Run("identical_tree_fast_restores_origin_sha_and_unblocks_stacked_wave2", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state-stacked-identical")
+		ghCounter, ghLog := installFakeGH(t)
+		repo, bareOrigin := initBackedRepo(t, root, "svc-stacked", map[string]string{
+			"infra/sg.tf":     vulnSG,
+			"nginx/site.conf": vulnEdgeNginx,
+		})
+
+		runnerCalls := 0
+		runner := funcRunner{
+			name: "stacked-fixer",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				runnerCalls++
+				switch req.Step.ID {
+				case "w1-harden-access":
+					writeRepoFile(t, req.RepoRoot, "infra/sg.tf", fixedSGv1)
+					return migrate.AgentResponse{Output: "fixed sg"}, nil
+				case "w2-harden-edge":
+					writeRepoFile(t, req.RepoRoot, "nginx/site.conf", fixedEdgeNginx)
+					return migrate.AgentResponse{Output: "fixed nginx rate limit"}, nil
+				default:
+					t.Fatalf("unexpected step %s", req.Step.ID)
+					return migrate.AgentResponse{}, nil
+				}
+			},
+		}
+		clk := fixedClock(5)
+
+		// Pass 1 (timestamp T0): --pack hardening --migrate --open-prs --max-open-prs 1.
+		// Opens /pull/1 on harden/w1-access-controls, pushes it to bare origin, defers Wave 2.
+		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:00Z")
+		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:00Z")
+		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Pack:       model.PackHardening,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        clk,
+		})
+		if err != nil || rep1.HasFailures() {
+			t.Fatalf("Pass 1 failed: err=%v rep=%+v", err, rep1)
+		}
+		if rc1 := findRepoCheckpoint(t, rep1.Repos, "svc-stacked"); rc1.Status != fleet.RepoBudgetDeferred {
+			t.Fatalf("Pass 1 expected RepoBudgetDeferred after opening Wave 1 PR, got %+v", rc1)
+		}
+		ckpt1, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w1Key := fleet.PRKey("svc-stacked", "w1-harden-access")
+		w1PR1 := ckpt1.PRs[w1Key]
+		w1SHA1 := mustGit(t, bareOrigin, "rev-parse", "refs/heads/harden/w1-access-controls")
+		if w1PR1.Status != fleet.PRStatusOpened || w1PR1.PRURL != "https://github.com/example/fleet/pull/1" || w1PR1.CommitSHA != w1SHA1 {
+			t.Fatalf("Pass 1 Wave 1 PR mismatch: pr=%+v originSHA=%s", w1PR1, w1SHA1)
+		}
+
+		// Pass 2 (timestamp T0 + 5s): --resume --pack all --migrate --open-prs --max-open-prs 2.
+		// Re-verifies Wave 1 with byte-identical tree; must fast-restore local harden/w1-access-controls
+		// back to w1SHA1 (matching origin with zero force-push) so stacked Wave 2 opens /pull/2!
+		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:05Z")
+		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:05Z")
+		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Resume:     true,
+			Pack:       model.PackAll,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 2},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        clk,
+		})
+		if err != nil || rep2.HasFailures() {
+			t.Fatalf("Pass 2 (cross-pack stacked resume) failed: err=%v rep=%+v", err, rep2)
+		}
+		if rc2 := findRepoCheckpoint(t, rep2.Repos, "svc-stacked"); rc2.Status != fleet.RepoCompleted {
+			t.Fatalf("Pass 2 expected RepoCompleted, got %+v", rc2)
+		}
+		ckpt2, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if invErr := ckpt2.ValidateInvariants(); invErr != nil {
+			t.Fatalf("Pass 2 ValidateInvariants: %v", invErr)
+		}
+		w1PR2 := ckpt2.PRs[w1Key]
+		w2Key := fleet.PRKey("svc-stacked", "w2-harden-edge")
+		w2PR2 := ckpt2.PRs[w2Key]
+
+		localW1SHA := mustGit(t, repo, "rev-parse", "refs/heads/harden/w1-access-controls")
+		originW1SHA := mustGit(t, bareOrigin, "rev-parse", "refs/heads/harden/w1-access-controls")
+		if localW1SHA != w1SHA1 || originW1SHA != w1SHA1 || w1PR2.CommitSHA != w1SHA1 {
+			t.Fatalf("Pass 2 should fast-restore original Wave 1 SHA %s without force-push; local=%s origin=%s ckpt=%s", w1SHA1, localW1SHA, originW1SHA, w1PR2.CommitSHA)
+		}
+		if w1PR2.Status != fleet.PRStatusOpened || w1PR2.PRURL != "https://github.com/example/fleet/pull/1" || w1PR2.Pack != model.PackAll {
+			t.Fatalf("Pass 2 unexpected Wave 1 PR metadata: %+v", w1PR2)
+		}
+		if w2PR2.Status != fleet.PRStatusOpened || w2PR2.PRURL != "https://github.com/example/fleet/pull/2" || w2PR2.Pack != model.PackAll {
+			t.Fatalf("Pass 2 expected stacked Wave 2 PR opened as /pull/2, got %+v", w2PR2)
+		}
+		originW2SHA := mustGit(t, bareOrigin, "rev-parse", "refs/heads/harden/w2-edge-waf-ratelimit")
+		originW2Parent := mustGit(t, bareOrigin, "rev-parse", "refs/heads/harden/w2-edge-waf-ratelimit^")
+		if originW2SHA != w2PR2.CommitSHA || originW2Parent != w1SHA1 {
+			t.Fatalf("origin Wave 2 ancestry mismatch: w2=%s parent=%s want w2=%s parent=%s", originW2SHA, originW2Parent, w2PR2.CommitSHA, w1SHA1)
+		}
+		if raw, _ := os.ReadFile(ghCounter); strings.TrimSpace(string(raw)) != "2" {
+			t.Fatalf("expected exactly 2 gh pr create calls total, got %q", strings.TrimSpace(string(raw)))
+		}
+		logRaw, err := os.ReadFile(ghLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(logRaw), "--base harden/w1-access-controls --head harden/w2-edge-waf-ratelimit") {
+			t.Fatalf("expected stacked Wave 2 gh pr create in gh.log:\n%s", string(logRaw))
+		}
+
+		// Pass 3: Identical resume must hit cache with 0 new runner or gh calls.
+		callsBeforePass3 := runnerCalls
+		rep3, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Resume:     true,
+			Pack:       model.PackAll,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 2},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        clk,
+		})
+		if err != nil || rep3.HasFailures() {
+			t.Fatalf("Pass 3 failed: err=%v rep=%+v", err, rep3)
+		}
+		if rc3 := findRepoCheckpoint(t, rep3.Repos, "svc-stacked"); !rc3.ResumedFromCache || runnerCalls != callsBeforePass3 {
+			t.Fatalf("Pass 3 expected cache hit with 0 new runner calls, got rc=%+v callsBefore=%d callsAfter=%d", rc3, callsBeforePass3, runnerCalls)
+		}
+		if raw, _ := os.ReadFile(ghCounter); strings.TrimSpace(string(raw)) != "2" {
+			t.Fatalf("Pass 3 unexpectedly invoked gh again: count=%q", strings.TrimSpace(string(raw)))
+		}
+	})
+
+	t.Run("changed_tree_pushes_with_force_with_lease_and_unblocks_stacked_wave2", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state-stacked-changed")
+		ghCounter, _ := installFakeGH(t)
+		repo, bareOrigin := initBackedRepo(t, root, "svc-changed", map[string]string{
+			"infra/sg.tf":     vulnSG,
+			"nginx/site.conf": vulnEdgeNginx,
+		})
+
+		sgContent := fixedSGv1
+		runner := funcRunner{
+			name: "stacked-updater",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				switch req.Step.ID {
+				case "w1-harden-access":
+					writeRepoFile(t, req.RepoRoot, "infra/sg.tf", sgContent)
+					return migrate.AgentResponse{Output: "fixed sg"}, nil
+				case "w2-harden-edge":
+					writeRepoFile(t, req.RepoRoot, "nginx/site.conf", fixedEdgeNginx)
+					return migrate.AgentResponse{Output: "fixed nginx"}, nil
+				default:
+					t.Fatalf("unexpected step %s", req.Step.ID)
+					return migrate.AgentResponse{}, nil
+				}
+			},
+		}
+		clk := fixedClock(5)
+
+		// Pass 1: Opens /pull/1 on harden/w1-access-controls with fixedSGv1.
+		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:00Z")
+		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:00Z")
+		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Pack:       model.PackHardening,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        clk,
+		})
+		if err != nil || rep1.HasFailures() {
+			t.Fatalf("Pass 1 failed: err=%v rep=%+v", err, rep1)
+		}
+		w1SHA1 := mustGit(t, bareOrigin, "rev-parse", "refs/heads/harden/w1-access-controls")
+
+		// Pass 2: Wave 1 produces a DIFFERENT verified tree (fixedSGv2). Must push cleanly
+		// via --force-with-lease to origin, update checkpoint CommitSHA, and open Wave 2 /pull/2!
+		sgContent = fixedSGv2
+		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:05Z")
+		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:05Z")
+		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Resume:     true,
+			Pack:       model.PackAll,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 2},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        clk,
+		})
+		if err != nil || rep2.HasFailures() {
+			t.Fatalf("Pass 2 (tree-changed lease push) failed: err=%v rep=%+v", err, rep2)
+		}
+		ckpt2, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w1PR2 := ckpt2.PRs[fleet.PRKey("svc-changed", "w1-harden-access")]
+		w2PR2 := ckpt2.PRs[fleet.PRKey("svc-changed", "w2-harden-edge")]
+		originW1SHA := mustGit(t, bareOrigin, "rev-parse", "refs/heads/harden/w1-access-controls")
+		if originW1SHA == w1SHA1 || originW1SHA != w1PR2.CommitSHA {
+			t.Fatalf("expected origin Wave 1 updated via lease push to new SHA: old=%s origin=%s ckpt=%s", w1SHA1, originW1SHA, w1PR2.CommitSHA)
+		}
+		if originSG := mustGit(t, bareOrigin, "show", "refs/heads/harden/w1-access-controls:infra/sg.tf"); !strings.Contains(originSG, "10.20.0.0/16") {
+			t.Fatalf("expected updated SG CIDR on origin Wave 1 branch, got:\n%s", originSG)
+		}
+		if w1PR2.PRURL != "https://github.com/example/fleet/pull/1" || w2PR2.PRURL != "https://github.com/example/fleet/pull/2" {
+			t.Fatalf("unexpected PR URLs after lease push: w1=%+v w2=%+v", w1PR2, w2PR2)
+		}
+		originW2Parent := mustGit(t, bareOrigin, "rev-parse", "refs/heads/harden/w2-edge-waf-ratelimit^")
+		if originW2Parent != originW1SHA {
+			t.Fatalf("Wave 2 parent on origin = %s, want updated Wave 1 SHA %s", originW2Parent, originW1SHA)
+		}
+		if raw, _ := os.ReadFile(ghCounter); strings.TrimSpace(string(raw)) != "2" {
+			t.Fatalf("expected 2 total gh pr create calls, got %q", strings.TrimSpace(string(raw)))
+		}
+	})
+
+	t.Run("external_origin_push_fails_closed_on_lease_mismatch", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state-lease-conflict")
+		ghCounter, _ := installFakeGH(t)
+		repo, bareOrigin := initBackedRepo(t, root, "svc-conflict", map[string]string{
+			"infra/sg.tf":     vulnSG,
+			"nginx/site.conf": vulnEdgeNginx,
+		})
+
+		sgContent := fixedSGv1
+		runner := funcRunner{
+			name: "conflict-fixer",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				if req.Step.ID == "w1-harden-access" {
+					writeRepoFile(t, req.RepoRoot, "infra/sg.tf", sgContent)
+					return migrate.AgentResponse{Output: "fixed sg"}, nil
+				}
+				writeRepoFile(t, req.RepoRoot, "nginx/site.conf", fixedEdgeNginx)
+				return migrate.AgentResponse{Output: "fixed nginx"}, nil
+			},
+		}
+		clk := fixedClock(5)
+
+		// Pass 1: Opens /pull/1 at w1SHA1.
+		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:00Z")
+		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:00Z")
+		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Pack:       model.PackHardening,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        clk,
+		})
+		if err != nil || rep1.HasFailures() {
+			t.Fatalf("Pass 1 failed: err=%v rep=%+v", err, rep1)
+		}
+		w1SHA1 := mustGit(t, bareOrigin, "rev-parse", "refs/heads/harden/w1-access-controls")
+
+		// Simulate a human reviewer pushing a commit directly onto origin/harden/w1-access-controls.
+		reviewerClone := filepath.Join(root, "reviewer-clone")
+		mustGit(t, root, "clone", "-q", bareOrigin, reviewerClone)
+		mustGit(t, reviewerClone, "config", "user.name", "Reviewer")
+		mustGit(t, reviewerClone, "config", "user.email", "reviewer@latis.invalid")
+		mustGit(t, reviewerClone, "config", "commit.gpgsign", "false")
+		mustGit(t, reviewerClone, "checkout", "-q", "harden/w1-access-controls")
+		writeRepoFile(t, reviewerClone, "REVIEW_NOTE.txt", "human review commit\n")
+		mustGit(t, reviewerClone, "add", "REVIEW_NOTE.txt")
+		mustGit(t, reviewerClone, "commit", "-q", "-m", "human review edit")
+		mustGit(t, reviewerClone, "push", "-q", "origin", "harden/w1-access-controls")
+		humanSHA := mustGit(t, bareOrigin, "rev-parse", "refs/heads/harden/w1-access-controls")
+
+		// Pass 2: Re-verifying Wave 1 under PackAll must fail closed on --force-with-lease,
+		// preserving the human commit on origin and never recording a desynced local CommitSHA!
+		sgContent = fixedSGv2
+		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:05Z")
+		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:05Z")
+		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Resume:     true,
+			Pack:       model.PackAll,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 2},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        clk,
+		})
+		if err != nil {
+			t.Fatalf("Pass 2 unexpected top-level error: %v", err)
+		}
+		rc2 := findRepoCheckpoint(t, rep2.Repos, "svc-conflict")
+		if rc2.Status != fleet.RepoFailed || !strings.Contains(rc2.Error, "lease") {
+			t.Fatalf("Pass 2 expected RepoFailed with lease error, got status=%s error=%q", rc2.Status, rc2.Error)
+		}
+		if gotOrigin := mustGit(t, bareOrigin, "rev-parse", "refs/heads/harden/w1-access-controls"); gotOrigin != humanSHA {
+			t.Fatalf("Pass 2 clobbered external reviewer commit on origin: got %s, want %s", gotOrigin, humanSHA)
+		}
+		ckpt2, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w1PR2 := ckpt2.PRs[fleet.PRKey("svc-conflict", "w1-harden-access")]
+		if w1PR2.CommitSHA != w1SHA1 {
+			t.Fatalf("Pass 2 must NOT record unpushed local CommitSHA under PRStatusOpened: got %s, want %s", w1PR2.CommitSHA, w1SHA1)
+		}
+		if raw, _ := os.ReadFile(ghCounter); strings.TrimSpace(string(raw)) != "1" {
+			t.Fatalf("Pass 2 must NOT open Wave 2 PR after Wave 1 lease push failed; gh count=%q", strings.TrimSpace(string(raw)))
+		}
+	})
+
+	t.Run("already_opened_gate_branch_syncs_with_origin_on_legacy_resume", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state-gate-origin-sync")
+		ghCounter, _ := installFakeGH(t)
+		repo, bareOrigin := initBackedRepo(t, root, "svc-gate-sync", map[string]string{
+			"nginx/site.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+
+		runner := funcRunner{
+			name: "pqc-fixer",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "nginx/site.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+				return migrate.AgentResponse{Output: "fixed tls"}, nil
+			},
+		}
+		clk := fixedClock(5)
+
+		// Pass 1 (T0): Open gate PR on pqc/install-gate and push to bare origin.
+		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:00Z")
+		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:00Z")
+		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{repo},
+			StateDir:    stateDir,
+			Pack:        model.PackPQC,
+			Migrate:     true,
+			InstallGate: true,
+			OpenPRs:     true,
+			Budget:      fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries:  1,
+			Runner:      runner,
+			Now:         clk,
+		})
+		if err != nil || rep1.HasFailures() {
+			t.Fatalf("Pass 1 failed: err=%v rep=%+v", err, rep1)
+		}
+		gateSHA1 := mustGit(t, bareOrigin, "rev-parse", "refs/heads/pqc/install-gate")
+
+		// Simulate legacy v1 gate receipt (empty Pack) so Pass 2 re-runs InstallGateOnly with OpenPRs=false.
+		ckpt1, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gateKey := fleet.PRKey("svc-gate-sync", "install-gate")
+		g := ckpt1.PRs[gateKey]
+		g.Pack = ""
+		ckpt1.PRs[gateKey] = g
+		if saveErr := ckpt1.Save(stateDir); saveErr != nil {
+			t.Fatal(saveErr)
+		}
+
+		// Pass 2 (T0 + 5s): Must fast-restore local pqc/install-gate to gateSHA1 matching origin!
+		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:05Z")
+		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:05Z")
+		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{repo},
+			StateDir:    stateDir,
+			Resume:      true,
+			Pack:        model.PackPQC,
+			Migrate:     true,
+			InstallGate: true,
+			OpenPRs:     true,
+			Budget:      fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries:  1,
+			Runner:      runner,
+			Now:         clk,
+		})
+		if err != nil || rep2.HasFailures() {
+			t.Fatalf("Pass 2 failed: err=%v rep=%+v", err, rep2)
+		}
+		ckpt2, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		g2 := ckpt2.PRs[gateKey]
+		localGateSHA := mustGit(t, repo, "rev-parse", "refs/heads/pqc/install-gate")
+		originGateSHA := mustGit(t, bareOrigin, "rev-parse", "refs/heads/pqc/install-gate")
+		if localGateSHA != gateSHA1 || originGateSHA != gateSHA1 || g2.CommitSHA != gateSHA1 {
+			t.Fatalf("expected gate fast-restore to %s; local=%s origin=%s ckpt=%s", gateSHA1, localGateSHA, originGateSHA, g2.CommitSHA)
+		}
+		if g2.Pack != model.PackPQC || g2.Status != fleet.PRStatusOpened || g2.PRURL != "https://github.com/example/fleet/pull/1" {
+			t.Fatalf("unexpected gate PR after sync: %+v", g2)
+		}
+		if raw, _ := os.ReadFile(ghCounter); strings.TrimSpace(string(raw)) != "1" {
+			t.Fatalf("expected 1 gh call total, got %q", strings.TrimSpace(string(raw)))
+		}
+	})
+}
+
+func TestFleetRepoCheckpointRecordsFailureAndPlateauReasons(t *testing.T) {
+	const vulnSG = `resource "aws_security_group" "db" {
+  name = "db-sg"
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+`
+	const fixedSG = `resource "aws_security_group" "db" {
+  name = "db-sg"
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["10.0.0.0/8"]
+  }
+}
+`
+
+	t.Run("plateau_populates_repo_checkpoint_error", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state-plateau-err")
+		repo := initGitRepo(t, filepath.Join(root, "svc-plateau"), map[string]string{
+			"infra/sg.tf": vulnSG,
+		})
+
+		rep, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Pack:       model.PackHardening,
+			Migrate:    true,
+			MaxRetries: 1,
+			Runner: funcRunner{
+				name: "noop-plateau",
+				fn: func(_ context.Context, _ migrate.AgentRequest) (migrate.AgentResponse, error) {
+					return migrate.AgentResponse{Output: "made no changes"}, nil
+				},
+			},
+			Now: fixedClock(5),
+		})
+		if err != nil {
+			t.Fatalf("fleet.Run(plateau): %v", err)
+		}
+		rc := findRepoCheckpoint(t, rep.Repos, "svc-plateau")
+		if rc.Status != fleet.RepoPlateau {
+			t.Fatalf("expected RepoPlateau, got %+v", rc)
+		}
+		if !strings.Contains(rc.Error, "w1-harden-access") || !strings.Contains(rc.Error, "plateaued") {
+			t.Fatalf("expected non-empty plateau reason in RepoCheckpoint.Error, got %q", rc.Error)
+		}
+
+		ckpt, loadErr := fleet.LoadCheckpoint(stateDir)
+		if loadErr != nil {
+			t.Fatalf("LoadCheckpoint: %v", loadErr)
+		}
+		if ckpt.Repos["svc-plateau"].Error != rc.Error {
+			t.Fatalf("persisted checkpoint Error = %q, want %q", ckpt.Repos["svc-plateau"].Error, rc.Error)
+		}
+	})
+
+	t.Run("failed_step_populates_repo_checkpoint_error", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state-failed-err")
+		repo := initGitRepo(t, filepath.Join(root, "svc-failed"), map[string]string{
+			"infra/sg.tf": vulnSG,
+		})
+
+		// Install a fake gh CLI that always fails so w1-harden-access verifies then fails gh-pr-create
+		// (producing migrate.StatusFailed with a concrete FailureSummary).
+		binDir := t.TempDir()
+		ghPath := filepath.Join(binDir, "gh")
+		if writeErr := os.WriteFile(ghPath, []byte("#!/bin/sh\necho 'simulated gh auth failure' >&2\nexit 1\n"), 0o700); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+		t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+		rep, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Pack:       model.PackHardening,
+			Migrate:    true,
+			OpenPRs:    true,
+			MaxRetries: 0,
+			Runner: funcRunner{
+				name: "sg-fixer",
+				fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+					writeRepoFile(t, req.RepoRoot, "infra/sg.tf", fixedSG)
+					return migrate.AgentResponse{Output: "fixed sg"}, nil
+				},
+			},
+			Now: fixedClock(5),
+		})
+		if err != nil {
+			t.Fatalf("fleet.Run(failed step): %v", err)
+		}
+		rc := findRepoCheckpoint(t, rep.Repos, "svc-failed")
+		if rc.Status != fleet.RepoFailed {
+			t.Fatalf("expected RepoFailed, got %+v", rc)
+		}
+		if !strings.Contains(rc.Error, "w1-harden-access") || !strings.Contains(rc.Error, "failed") || !strings.Contains(rc.Error, "simulated gh auth failure") {
+			t.Fatalf("expected concrete failure reason in RepoCheckpoint.Error, got %q", rc.Error)
+		}
+
+		ckpt, loadErr := fleet.LoadCheckpoint(stateDir)
+		if loadErr != nil {
+			t.Fatalf("LoadCheckpoint: %v", loadErr)
+		}
+		if ckpt.Repos["svc-failed"].Error != rc.Error {
+			t.Fatalf("persisted checkpoint Error = %q, want %q", ckpt.Repos["svc-failed"].Error, rc.Error)
+		}
+	})
+}

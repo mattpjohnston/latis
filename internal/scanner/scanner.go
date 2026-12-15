@@ -375,6 +375,30 @@ func ScanFileBytesInModule(relPath string, moduleFiles map[string][]byte, pol po
 	return scanFileBytesWithContext(relPath, data, pol, assets, nil, wafIdx)
 }
 
+// ScanModuleFiles evaluates every file in moduleFiles while building the module-scoped
+// Terraform WAF/throttling association index once (O(N) per directory instead of O(N^2)).
+func ScanModuleFiles(moduleFiles map[string][]byte, pol policy.Policy) map[string]model.FilePosture {
+	out := make(map[string]model.FilePosture, len(moduleFiles))
+	if len(moduleFiles) == 0 {
+		return out
+	}
+	var wafIdx *hardeningWAFIndex
+	if pol.EffectivePack().Includes(model.PackHardening) {
+		wafIdx = collectRepoWAFAssociations(moduleFiles)
+	}
+	paths := make([]string, 0, len(moduleFiles))
+	for p := range moduleFiles {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		var assets []model.Asset
+		fp, _ := scanFileBytesWithContext(p, moduleFiles[p], pol, &assets, nil, wafIdx)
+		out[p] = fp
+	}
+	return out
+}
+
 func scanFileBytesWithContext(relPath string, data []byte, pol policy.Policy, assets *[]model.Asset, sshTree SSHFileTree, wafIdx *hardeningWAFIndex) (model.FilePosture, int) {
 	relPath = filepath.ToSlash(relPath)
 	fp := model.FilePosture{File: relPath}

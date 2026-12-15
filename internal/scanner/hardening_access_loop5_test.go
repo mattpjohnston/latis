@@ -1258,6 +1258,9 @@ static_resources:
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
                       failure_mode_allow: false
+                      grpc_service:
+                        envoy_grpc:
+                          cluster_name: ext_authz_cluster
                   - name: envoy.filters.http.router
     - name: api_route_override_jwt_allow_missing
       address: { socket_address: { address: 127.0.0.1, port_value: 8085 } }
@@ -1303,6 +1306,9 @@ static_resources:
                   - name: envoy.filters.http.jwt_authn
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
+                      providers:
+                        auth0:
+                          issuer: https://auth0.example.com
                       rules:
                         - match: { prefix: "/" }
                           requires: { provider_name: auth0 }
@@ -1319,6 +1325,9 @@ static_resources:
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
                       failure_mode_allow: false
+                      grpc_service:
+                        envoy_grpc:
+                          cluster_name: ext_authz_cluster
                   - name: envoy.filters.http.router
         - transport_socket:
             name: envoy.transport_sockets.tls

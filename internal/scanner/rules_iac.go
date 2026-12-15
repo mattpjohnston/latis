@@ -99,7 +99,7 @@ func isValidStructuredIaC(relPath string, data []byte) bool {
 		var v any
 		return json.Unmarshal(stripped, &v) == nil
 	case ".yaml", ".yml":
-		_, err := parseYAMLDocuments(stripped)
+		_, err := parseHardeningStructuredDocs(relPath, stripped)
 		return err == nil
 	default:
 		return true

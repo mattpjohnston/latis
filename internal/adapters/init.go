@@ -94,7 +94,7 @@ func InitForPack(repoRoot string, target string, pack string) ([]string, error) 
 }
 
 // NormalizeReleaseVersion trims whitespace and an optional leading "v" prefix, validating that a
-// non-empty release version contains only safe release-tag characters ([0-9A-Za-z._-]).
+// non-empty release version starts with [0-9A-Za-z] and contains only safe release-tag characters ([0-9A-Za-z._-]).
 func NormalizeReleaseVersion(raw string) (string, error) {
 	if raw == "" {
 		return "", nil
@@ -103,6 +103,11 @@ func NormalizeReleaseVersion(raw string) (string, error) {
 	v = strings.TrimPrefix(v, "v")
 	if v == "" {
 		return "", fmt.Errorf("invalid release version %q (must be non-empty)", raw)
+	}
+	first := v[0]
+	isFirstAlnum := (first >= '0' && first <= '9') || (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')
+	if !isFirstAlnum {
+		return "", fmt.Errorf("invalid release version %q (must start with [0-9A-Za-z])", raw)
 	}
 	for i := 0; i < len(v); i++ {
 		c := v[i]

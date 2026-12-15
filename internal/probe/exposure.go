@@ -170,6 +170,7 @@ func DiffExposure(discovered []DiscoveredTarget, results []Result, pol policy.Po
 		// plaintext HTTP on the wire.
 		tcpConnected := res.TCPConnected ||
 			(res.TLS != nil && res.TLS.TCPConnected) ||
+			(res.SSH != nil && res.SSH.TCPConnected) ||
 			(res.JWKS != nil && res.JWKS.TCPConnected)
 		cleartextObserved := res.CleartextObserved || (res.TLS != nil && res.TLS.CleartextObserved)
 		cleartextTLSDetected := resKind == TargetTLS &&
@@ -360,6 +361,7 @@ func probeResultError(res Result) string {
 func isIncompleteProbeResult(res Result) bool {
 	return res.ProbeIncomplete ||
 		(res.TLS != nil && res.TLS.ProbeIncomplete) ||
+		(res.SSH != nil && res.SSH.ProbeIncomplete) ||
 		(res.JWKS != nil && res.JWKS.ProbeIncomplete)
 }
 
@@ -413,6 +415,9 @@ func nonPublicPrivateSpaceRemoteIP(res Result) (string, bool) {
 	dialed := strings.TrimSpace(res.DialedRemoteAddr)
 	if dialed == "" && res.TLS != nil {
 		dialed = strings.TrimSpace(res.TLS.DialedRemoteAddr)
+	}
+	if dialed == "" && res.SSH != nil {
+		dialed = strings.TrimSpace(res.SSH.DialedRemoteAddr)
 	}
 	if dialed == "" && res.JWKS != nil {
 		dialed = strings.TrimSpace(res.JWKS.DialedRemoteAddr)

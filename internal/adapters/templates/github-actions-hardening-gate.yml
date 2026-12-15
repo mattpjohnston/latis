@@ -10,7 +10,7 @@ permissions:
 
 env:
   LATIS_REPO: __LATIS_REPO__
-  LATIS_VERSION: __LATIS_VERSION__
+  LATIS_VERSION: "__LATIS_VERSION__"
 
 jobs:
   latis-hardening-gate:

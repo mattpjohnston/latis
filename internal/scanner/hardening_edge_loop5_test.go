@@ -83,10 +83,11 @@ func TestHardeningEdgeLoop5(t *testing.T) {
 			}
 		}
 
-		// Remediation MUST also fail closed if valid >128-nested JSON appears in base or head (.json or .yaml).
+		// Remediation MUST allow legitimate depth-flattening when base exceeded AST depth 128 and head
+		// is valid enforcing JSON (Nit 8), while still failing closed if head exceeds AST depth 128.
 		deepBase := []byte(`{"AWSTemplateFormatVersion":"2010-09-09","x":` + strings.Repeat("[", 140) + strings.Repeat("]", 140) + `}`)
-		if msg := scanner.VerifyFileRemediation("cfn/deep.yaml", deepBase, cheatCFNJSON, []model.RuleID{policy.RuleHardeningWAF}, pol); msg == "" {
-			t.Fatal("expected fail-closed remediation when base JSON-in-YAML exceeds AST depth")
+		if msg := scanner.VerifyFileRemediation("cfn/deep.yaml", deepBase, cheatCFNJSON, []model.RuleID{policy.RuleHardeningWAF}, pol); msg != "" {
+			t.Fatalf("expected legitimate depth-flattening remediation from >128-nested base to pass, got %q", msg)
 		}
 		if msg := scanner.VerifyFileRemediation("cfn/deep.yaml", baseCFNJSON, deepBase, []model.RuleID{policy.RuleHardeningWAF}, pol); msg == "" {
 			t.Fatal("expected fail-closed remediation when head JSON-in-YAML exceeds AST depth")

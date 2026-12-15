@@ -114,6 +114,9 @@ func ProbeTLS(ctx context.Context, target string, insecureSkipVerify bool, timeo
 // ProbeTLSWithOptions performs a native Go TLS 1.3 handshake against host:port using opts.
 // Cleartext HTTP fallback verification runs only when opts.CheckCleartextFallback is true.
 func ProbeTLSWithOptions(ctx context.Context, target string, opts ProbeTLSOptions) TLSProbeResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if !strings.Contains(target, ":") {
 		target += ":443"
 	}
@@ -140,11 +143,13 @@ func ProbeTLSWithOptions(ctx context.Context, target string, opts ProbeTLSOption
 
 	// Pass the parent ctx to net.Dialer so per-target SYN timeouts surface as net i/o timeouts
 	// rather than context.DeadlineExceeded while still honoring parent context cancellation/deadlines.
+	dialDeadlineFromParent := deadlineFromParentCtx(ctx, opts.Timeout)
 	tcpConn, err := (&net.Dialer{Timeout: opts.Timeout}).DialContext(ctx, "tcp", target)
 	if err != nil {
+		interrupted, _ := parentCtxInterrupted(ctx, err, dialDeadlineFromParent)
 		return TLSProbeResult{
 			Target:          target,
-			ProbeIncomplete: isParentContextError(ctx, err),
+			ProbeIncomplete: interrupted,
 			Error:           err.Error(),
 		}
 	}
@@ -154,10 +159,11 @@ func ProbeTLSWithOptions(ctx context.Context, target string, opts ProbeTLSOption
 	}
 	fc := newFlightCountingConn(tcpConn)
 	conn := tls.Client(fc, pqcCfg)
+	hsDeadlineFromParent := deadlineFromParentCtx(ctx, opts.Timeout)
 	if hsErr := conn.HandshakeContext(dialCtx); hsErr != nil {
 		_ = conn.Close()
 		flight := fc.StopAndSnapshot()
-		probeIncomplete := isParentContextError(ctx, hsErr)
+		probeIncomplete, _ := parentCtxInterrupted(ctx, hsErr, hsDeadlineFromParent)
 		cleartext := false
 		if opts.CheckCleartextFallback {
 			cleartextDialAddr := target
@@ -249,6 +255,7 @@ func ProbeTLSWithOptions(ctx context.Context, target string, opts ProbeTLSOption
 		}
 	}
 
+	classicDeadlineFromParent := deadlineFromParentCtx(ctx, opts.Timeout)
 	classicDialer := &tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: opts.Timeout},
 		Config: &tls.Config{
@@ -261,8 +268,13 @@ func ProbeTLSWithOptions(ctx context.Context, target string, opts ProbeTLSOption
 	if c2, err2 := classicDialer.DialContext(ctx, "tcp", target); err2 == nil {
 		res.ClassicalFallback = true
 		_ = c2.Close()
+	} else if interrupted, errMsg := parentCtxInterrupted(ctx, err2, classicDeadlineFromParent); interrupted {
+		res.ProbeIncomplete = true
+		res.Error = errMsg
+		return res
 	}
 
+	tls12DeadlineFromParent := deadlineFromParentCtx(ctx, opts.Timeout)
 	tls12Dialer := &tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: opts.Timeout},
 		Config: &tls.Config{
@@ -277,6 +289,10 @@ func ProbeTLSWithOptions(ctx context.Context, target string, opts ProbeTLSOption
 			res.TLS12DowngradeAllowed = true
 		}
 		_ = c3.Close()
+	} else if interrupted, errMsg := parentCtxInterrupted(ctx, err3, tls12DeadlineFromParent); interrupted {
+		res.ProbeIncomplete = true
+		res.Error = errMsg
+		return res
 	}
 
 	return res
@@ -381,6 +397,36 @@ func isParentContextError(ctx context.Context, err error) bool {
 	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
 }
 
+func deadlineFromParentCtx(ctx context.Context, timeout time.Duration) bool {
+	if ctx == nil {
+		return false
+	}
+	ctxDeadline, ok := ctx.Deadline()
+	if !ok {
+		return false
+	}
+	return timeout <= 0 || !ctxDeadline.After(time.Now().Add(timeout))
+}
+
+func parentCtxInterrupted(ctx context.Context, err error, fromParentDeadline bool) (bool, string) {
+	if err == nil {
+		return false, ""
+	}
+	if isParentContextError(ctx, err) {
+		return true, ctx.Err().Error()
+	}
+	if fromParentDeadline && (isNetTimeoutError(err) || errors.Is(err, context.DeadlineExceeded)) {
+		if ctx != nil && ctx.Err() != nil {
+			return true, ctx.Err().Error()
+		}
+		return true, context.DeadlineExceeded.Error()
+	}
+	if ctx != nil && ctx.Err() != nil && isNetTimeoutError(err) {
+		return true, ctx.Err().Error()
+	}
+	return false, ""
+}
+
 func detectCleartextAfterTLSFailure(ctx context.Context, target, host string, timeout time.Duration, hsErr error, serverBytes int) (cleartext bool, ctxInterrupted bool) {
 	var recErr tls.RecordHeaderError
 	if errors.As(hsErr, &recErr) {
@@ -418,9 +464,11 @@ func probeCleartextHTTP(ctx context.Context, target, host string, timeout time.D
 	// Pass the parent ctx directly to net.Dialer (with Timeout: probeTimeout) so per-target
 	// dial timeouts surface as net i/o timeouts while parent ctx cancellation/deadlines
 	// surface directly as context errors.
+	dialDeadlineFromParent := deadlineFromParentCtx(ctx, probeTimeout)
 	conn, err := (&net.Dialer{Timeout: probeTimeout}).DialContext(ctx, "tcp", target)
 	if err != nil {
-		return false, isParentContextError(ctx, err)
+		interrupted, _ := parentCtxInterrupted(ctx, err, dialDeadlineFromParent)
+		return false, interrupted
 	}
 	defer func() { _ = conn.Close() }()
 

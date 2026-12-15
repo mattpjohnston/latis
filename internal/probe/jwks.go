@@ -40,6 +40,7 @@ var blockedSSRFPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 local-use prefix
 	netip.MustParsePrefix("::ffff:0:0:0/96"), // SIIT IPv4-translated addresses (RFC 2765)
 	netip.MustParsePrefix("::/96"),           // deprecated IPv4-compatible IPv6
+	netip.MustParsePrefix("2001::/32"),       // Teredo tunneling (RFC 4380)
 	netip.MustParsePrefix("2002::/16"),       // 6to4
 }
 
@@ -201,7 +202,7 @@ func isDisallowedSSRFIP(ip net.IP, allowLoopback bool) bool {
 }
 
 func isExplicitLoopbackHost(host string) bool {
-	h := strings.ToLower(strings.TrimSpace(host))
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	if h == "localhost" {
 		return true
 	}
@@ -209,6 +210,22 @@ func isExplicitLoopbackHost(host string) bool {
 		return ip.IsLoopback()
 	}
 	return false
+}
+
+func sameLoopbackHost(initialHost, candidateHost string) bool {
+	initNorm := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(initialHost), "."))
+	candNorm := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(candidateHost), "."))
+	if initNorm == "" || candNorm == "" {
+		return false
+	}
+	if initIP, err1 := netip.ParseAddr(initNorm); err1 == nil {
+		candIP, err2 := netip.ParseAddr(candNorm)
+		if err2 != nil {
+			return false
+		}
+		return initIP.WithZone("").Unmap() == candIP.WithZone("").Unmap()
+	}
+	return initNorm == candNorm
 }
 
 // JWKS fetches and evaluates a live JWKS or OIDC discovery endpoint over HTTPS.
@@ -272,8 +289,8 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 			if isBlockedIMDSHostname(host) {
 				return nil, fmt.Errorf("refusing connection to blocked metadata host %q", host)
 			}
-			// Lock loopback access strictly to the initial explicit target's port so redirects or jwks_uri cannot pivot.
-			loopbackOK := allowLoopback && port == initialPort
+			// Lock loopback access strictly to the initial explicit target's host and port so redirects or jwks_uri cannot pivot.
+			loopbackOK := allowLoopback && port == initialPort && sameLoopbackHost(initialHost, host)
 			if ip := net.ParseIP(host); ip != nil {
 				if isDisallowedSSRFIP(ip, loopbackOK) {
 					return nil, fmt.Errorf("refusing connection to disallowed IP %s", ip.String())

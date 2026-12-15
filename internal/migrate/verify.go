@@ -443,7 +443,7 @@ func checkTargetIntegrityAtTree(ctx context.Context, repoRoot string, step plan.
 		}
 	}
 
-	var sshTree *gitutil.SSHTree
+	var baseTree, headTree *gitutil.SSHTree
 	violations := []string{}
 	for _, rawFile := range step.Files {
 		rel := filepath.ToSlash(rawFile)
@@ -487,10 +487,13 @@ func checkTargetIntegrityAtTree(ctx context.Context, repoRoot string, step plan.
 			targetRules = step.Rules
 		}
 
-		if sshTree == nil {
-			sshTree = gitutil.NewSSHTree(ctx, repoRoot, headTreeSHA)
+		if baseTree == nil {
+			baseTree = gitutil.NewSSHTree(ctx, repoRoot, baseSHA)
 		}
-		if msg := scanner.VerifyFileRemediationWithTree(rel, baseBytes, headBytes, targetRules, pol, sshTree); msg != "" {
+		if headTree == nil {
+			headTree = gitutil.NewSSHTree(ctx, repoRoot, headTreeSHA)
+		}
+		if msg := scanner.VerifyFileRemediationWithTrees(rel, baseBytes, headBytes, targetRules, pol, baseTree, headTree); msg != "" {
 			violations = append(violations, msg)
 		}
 	}

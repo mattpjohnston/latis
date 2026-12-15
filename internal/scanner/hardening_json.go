@@ -221,14 +221,186 @@ func parseJSONAsYAMLDocuments(data []byte) ([]*yaml.Node, error) {
 	return []*yaml.Node{doc}, nil
 }
 
+// normalizeYAML12DoubleQuotedSlash converts RFC/YAML 1.2 `\/` escapes inside double-quoted
+// YAML strings to `/` while preserving exact line numbers and ignoring single-quoted strings,
+// comments, and escaped backslashes (`\\/`). go.yaml.in/yaml/v3 rejects `\/` even though YAML 1.2 §5.7 permits it.
+func normalizeYAML12DoubleQuotedSlash(src []byte) ([]byte, bool) {
+	var out bytes.Buffer
+	out.Grow(len(src))
+	inDouble := false
+	inSingle := false
+	inComment := false
+	changed := false
+	for i := 0; i < len(src); {
+		ch := src[i]
+		if inComment {
+			out.WriteByte(ch)
+			if ch == '\n' {
+				inComment = false
+			}
+			i++
+			continue
+		}
+		if inSingle {
+			out.WriteByte(ch)
+			if ch == '\'' {
+				if i+1 < len(src) && src[i+1] == '\'' {
+					out.WriteByte(src[i+1])
+					i += 2
+					continue
+				}
+				inSingle = false
+			}
+			i++
+			continue
+		}
+		if inDouble {
+			if ch == '"' {
+				out.WriteByte(ch)
+				inDouble = false
+				i++
+				continue
+			}
+			if ch == '\\' && i+1 < len(src) {
+				next := src[i+1]
+				if next == '/' {
+					out.WriteByte('/')
+					changed = true
+					i += 2
+					continue
+				}
+				out.WriteByte(ch)
+				out.WriteByte(next)
+				i += 2
+				continue
+			}
+			out.WriteByte(ch)
+			i++
+			continue
+		}
+		switch ch {
+		case '#':
+			if i == 0 || src[i-1] == ' ' || src[i-1] == '\t' || src[i-1] == '\n' || src[i-1] == '\r' {
+				inComment = true
+			}
+			out.WriteByte(ch)
+		case '\'':
+			inSingle = true
+			out.WriteByte(ch)
+		case '"':
+			inDouble = true
+			out.WriteByte(ch)
+		default:
+			out.WriteByte(ch)
+		}
+		i++
+	}
+	return out.Bytes(), changed
+}
+
+// stripLeadingYAMLCommentsAndDocMarker strips leading blank lines, `#` comment lines, and an
+// optional single `---` document start line (plus trailing `...` line) so comment/marker-wrapped
+// JSON embedded in `.yaml`/`.yml` files can be decoded via encoding/json while preserving line offsets.
+func stripLeadingYAMLCommentsAndDocMarker(src []byte) ([]byte, int) {
+	rest := src
+	skippedLines := 0
+	sawDocStart := false
+	for len(rest) > 0 {
+		nl := bytes.IndexByte(rest, '\n')
+		var line []byte
+		if nl < 0 {
+			line = rest
+		} else {
+			line = rest[:nl]
+		}
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 || trimmed[0] == '#' {
+			if nl < 0 {
+				return nil, skippedLines
+			}
+			rest = rest[nl+1:]
+			skippedLines++
+			continue
+		}
+		if !sawDocStart && bytes.Equal(trimmed, []byte("---")) {
+			sawDocStart = true
+			if nl < 0 {
+				return nil, skippedLines
+			}
+			rest = rest[nl+1:]
+			skippedLines++
+			continue
+		}
+		if !sawDocStart && bytes.HasPrefix(trimmed, []byte("--- ")) {
+			// Inline `--- {"openapi": ...}` on same line: keep payload after `--- `.
+			idx := bytes.Index(line, []byte("---"))
+			return rest[idx+3:], skippedLines
+		}
+		break
+	}
+	// Strip optional trailing YAML document end marker `...` and comments.
+	trimmedEnd := bytes.TrimRight(rest, " \t\r\n")
+	for {
+		lastNL := bytes.LastIndexByte(trimmedEnd, '\n')
+		var tail []byte
+		if lastNL < 0 {
+			tail = trimmedEnd
+		} else {
+			tail = trimmedEnd[lastNL+1:]
+		}
+		tt := bytes.TrimSpace(tail)
+		if bytes.Equal(tt, []byte("...")) || (len(tt) > 0 && tt[0] == '#') {
+			if lastNL < 0 {
+				break
+			}
+			trimmedEnd = bytes.TrimRight(trimmedEnd[:lastNL], " \t\r\n")
+			continue
+		}
+		break
+	}
+	return trimmedEnd, skippedLines
+}
+
+func offsetYAMLNodeLines(node *yaml.Node, delta int) {
+	if node == nil || delta == 0 {
+		return
+	}
+	if node.Line > 0 {
+		node.Line += delta
+	}
+	for _, ch := range node.Content {
+		offsetYAMLNodeLines(ch, delta)
+	}
+}
+
 // parseHardeningStructuredDocs parses YAML or JSON files into yaml.Node documents.
 // Whenever the BOM-stripped content is valid RFC 8259 JSON (regardless of file extension,
-// including JSON stored in .yaml/.yml files), it decodes via encoding/json directly so
-// yaml.v3 quirks can never disable scanning or remediation verification.
+// including JSON stored in .yaml/.yml files or wrapped with leading YAML comments / `---`),
+// it decodes via encoding/json directly. For YAML 1.2 documents using `\/` double-quoted escapes
+// rejected by go.yaml.in/yaml/v3, it normalizes `\/` inside double-quoted strings and retries.
 func parseHardeningStructuredDocs(_ string, data []byte) ([]*yaml.Node, error) {
 	stripped := stripUTF8BOM(data)
 	if json.Valid(stripped) {
 		return parseJSONAsYAMLDocuments(stripped)
 	}
-	return parseYAMLDocuments(stripped)
+	docs, err := parseYAMLDocuments(stripped)
+	if err == nil {
+		return docs, nil
+	}
+	if unwrapped, lineOffset := stripLeadingYAMLCommentsAndDocMarker(stripped); len(unwrapped) > 0 && json.Valid(unwrapped) {
+		jDocs, jErr := parseJSONAsYAMLDocuments(unwrapped)
+		if jErr == nil {
+			for _, d := range jDocs {
+				offsetYAMLNodeLines(d, lineOffset)
+			}
+			return jDocs, nil
+		}
+		return nil, jErr
+	}
+	if normalized, changed := normalizeYAML12DoubleQuotedSlash(stripped); changed {
+		if nDocs, nErr := parseYAMLDocuments(normalized); nErr == nil {
+			return nDocs, nil
+		}
+	}
+	return nil, err
 }

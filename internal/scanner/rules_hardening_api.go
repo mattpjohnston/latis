@@ -145,35 +145,72 @@ func isOpenAPIStateChangingMethod(lowerKey string) bool {
 }
 
 func scanOpenAPIStructuralAmbiguities(relPath string, root *yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) bool {
-	visited := make(map[*yaml.Node]bool)
+	active := make(map[*yaml.Node]bool)
+	fullyWalked := make(map[*yaml.Node]bool)
+	minTruncDepth := make(map[*yaml.Node]int)
 	emitted := make(map[string]bool)
 	foundAny := false
 
-	var walk func(node *yaml.Node, scopePath string, depth int)
-	walk = func(node *yaml.Node, scopePath string, depth int) {
-		if node == nil || depth > maxOpenAPIStructWalkDeep {
-			return
+	var walk func(node *yaml.Node, scopePath string, depth int) bool
+	walk = func(node *yaml.Node, scopePath string, depth int) bool {
+		if node == nil {
+			return false
 		}
-		if node.Kind == yaml.AliasNode && node.Alias != nil {
-			if visited[node.Alias] {
-				return
+		if depth > maxOpenAPIStructWalkDeep {
+			foundAny = true
+			fp.Hardening.HasWeakAPISchema = true
+			const fpKey = "openapi-max-depth"
+			if !emitted[fpKey] {
+				emitted[fpKey] = true
+				lineNo := maxLine(node.Line, 1)
+				exempt, exemptNote := lookupExemptionLines(exempts, lineNo, root.Line)
+				fp.Findings = append(fp.Findings, model.Finding{
+					Fingerprint: policy.Fingerprint(policy.RuleHardeningAPISchema, relPath, fpKey),
+					RuleID:      policy.RuleHardeningAPISchema,
+					File:        relPath,
+					Line:        lineNo,
+					Message:     fmt.Sprintf("OpenAPI document nesting exceeds maximum static verification depth (%d) at %s", maxOpenAPIStructWalkDeep, scopePath),
+					Remediation: "Flatten deeply nested OpenAPI YAML/JSON structures so all keys, merge keys, and schemas can be statically verified.",
+					Severity:    model.SeverityError,
+					Posture:     model.PostureQuantumVulnerable,
+					Exempted:    exempt,
+					ExemptNote:  exemptNote,
+					IsTest:      isTest,
+				})
 			}
-			walk(node.Alias, scopePath, depth+1)
-			return
+			return true
 		}
-		if visited[node] {
-			return
+		if node.Kind == yaml.AliasNode {
+			if node.Alias == nil {
+				return false
+			}
+			return walk(node.Alias, scopePath, depth+1)
 		}
-		visited[node] = true
+		if fullyWalked[node] {
+			return false
+		}
+		if prevDepth, seen := minTruncDepth[node]; seen && depth >= prevDepth {
+			return true
+		}
+		if active[node] {
+			return false
+		}
+		active[node] = true
+		defer delete(active, node)
 
+		truncated := false
 		switch node.Kind {
 		case yaml.DocumentNode:
 			for _, ch := range node.Content {
-				walk(ch, scopePath, depth+1)
+				if walk(ch, scopePath, depth+1) {
+					truncated = true
+				}
 			}
 		case yaml.SequenceNode:
 			for idx, ch := range node.Content {
-				walk(ch, fmt.Sprintf("%s[%d]", scopePath, idx), depth+1)
+				if walk(ch, fmt.Sprintf("%s[%d]", scopePath, idx), depth+1) {
+					truncated = true
+				}
 			}
 		case yaml.MappingNode:
 			seenKeys := make(map[string]bool, len(node.Content)/2)
@@ -237,11 +274,25 @@ func scanOpenAPIStructuralAmbiguities(relPath string, root *yaml.Node, exempts *
 							childScope = scopePath + "." + keyName
 						}
 					}
+				} else if k != nil {
+					if walk(node.Content[i], scopePath, depth+1) {
+						truncated = true
+					}
 				}
-				walk(v, childScope, depth+1)
+				if walk(v, childScope, depth+1) {
+					truncated = true
+				}
 			}
 		case yaml.ScalarNode, yaml.AliasNode:
 		}
+
+		if !truncated {
+			fullyWalked[node] = true
+			delete(minTruncDepth, node)
+		} else if prevDepth, seen := minTruncDepth[node]; !seen || depth < prevDepth {
+			minTruncDepth[node] = depth
+		}
+		return truncated
 	}
 
 	walk(root, "root", 0)
@@ -249,22 +300,27 @@ func scanOpenAPIStructuralAmbiguities(relPath string, root *yaml.Node, exempts *
 }
 
 func openAPIDocHasStructuralAmbiguity(root *yaml.Node) bool {
-	visited := make(map[*yaml.Node]bool)
+	active := make(map[*yaml.Node]bool)
+	verifiedClean := make(map[*yaml.Node]bool)
 	var walk func(node *yaml.Node, depth int) bool
 	walk = func(node *yaml.Node, depth int) bool {
-		if node == nil || depth > maxOpenAPIStructWalkDeep {
+		if node == nil {
 			return false
 		}
-		if node.Kind == yaml.AliasNode && node.Alias != nil {
-			if visited[node.Alias] {
+		if depth > maxOpenAPIStructWalkDeep {
+			return true
+		}
+		if node.Kind == yaml.AliasNode {
+			if node.Alias == nil {
 				return false
 			}
 			return walk(node.Alias, depth+1)
 		}
-		if visited[node] {
+		if verifiedClean[node] || active[node] {
 			return false
 		}
-		visited[node] = true
+		active[node] = true
+		defer delete(active, node)
 
 		switch node.Kind {
 		case yaml.DocumentNode, yaml.SequenceNode:
@@ -285,6 +341,10 @@ func openAPIDocHasStructuralAmbiguity(root *yaml.Node) bool {
 						return true
 					}
 					seenKeys[k.Value] = true
+				} else if k != nil {
+					if walk(node.Content[i], depth+1) {
+						return true
+					}
 				}
 				if walk(node.Content[i+1], depth+1) {
 					return true
@@ -292,6 +352,7 @@ func openAPIDocHasStructuralAmbiguity(root *yaml.Node) bool {
 			}
 		case yaml.ScalarNode, yaml.AliasNode:
 		}
+		verifiedClean[node] = true
 		return false
 	}
 	return walk(root, 0)
@@ -890,33 +951,101 @@ func hasStrictOpenAPISecurity(secNode *yaml.Node) bool {
 	return true
 }
 
+func yamlNodeLine(n *yaml.Node, fallback int) int {
+	if n != nil && n.Line > fallback {
+		return n.Line
+	}
+	return fallback
+}
+
 func inspectOpenAPI3ParamList(relPath string, root *yaml.Node, scopeLabel string, parentLine int, params *yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) bool {
 	if params == nil || params.Kind != yaml.SequenceNode {
-		return true
+		emitWeakAPISchemaFinding(relPath, scopeLabel, "params-invalid", yamlNodeLine(params, parentLine), parentLine,
+			fmt.Sprintf("OpenAPI %s `parameters` must be a list of parameter objects", scopeLabel),
+			exempts, fp, isTest)
+		return false
 	}
 	allStrict := true
 	for idx, elem := range params.Content {
 		param, unresolvedRef, isUnresolved := resolveOpenAPINodeRefStrict(root, elem, make(map[string]bool), 0)
 		if isUnresolved {
 			allStrict = false
-			lineNo := parentLine
-			if elem != nil && elem.Line > 0 {
-				lineNo = maxLine(elem.Line, parentLine)
-			}
-			emitWeakAPISchemaFinding(relPath, scopeLabel, fmt.Sprintf("param-ref[%d]", idx), lineNo, parentLine,
+			emitWeakAPISchemaFinding(relPath, scopeLabel, fmt.Sprintf("param-ref[%d]", idx), yamlNodeLine(elem, parentLine), parentLine,
 				fmt.Sprintf("OpenAPI %s parameter uses unresolved or external `$ref` %q and cannot be proven strict", scopeLabel, unresolvedRef),
 				exempts, fp, isTest)
 			continue
 		}
 		if param == nil || param.Kind != yaml.MappingNode {
+			allStrict = false
+			emitWeakAPISchemaFinding(relPath, scopeLabel, fmt.Sprintf("param-invalid[%d]", idx), yamlNodeLine(elem, parentLine), parentLine,
+				fmt.Sprintf("OpenAPI %s parameter is malformed and cannot be proven strict", scopeLabel),
+				exempts, fp, isTest)
 			continue
 		}
-		for _, schemaNode := range yamlMappingValuesExact(param, "schema") {
+		schemas := yamlMappingValuesExact(param, "schema")
+		contents := yamlMappingValuesExact(param, "content")
+		if len(schemas) == 0 && len(contents) == 0 {
+			allStrict = false
+			emitWeakAPISchemaFinding(relPath, scopeLabel, fmt.Sprintf("param-missing-schema[%d]", idx), maxLine(param.Line, parentLine), parentLine,
+				fmt.Sprintf("OpenAPI %s parameter omits both `schema` and `content` and is unconstrained", scopeLabel),
+				exempts, fp, isTest)
+			continue
+		}
+		for _, schemaNode := range schemas {
 			if reason, weakLine, isWeak := findWeakOpenAPISchemaRoot(root, schemaNode); isWeak {
 				allStrict = false
-				lineNo := maxLine(weakLine, maxLine(schemaNode.Line, parentLine))
+				lineNo := maxLine(weakLine, yamlNodeLine(schemaNode, parentLine))
 				emitWeakAPISchemaFinding(relPath, scopeLabel, fmt.Sprintf("param-schema[%d]", idx), lineNo, parentLine,
 					fmt.Sprintf("OpenAPI %s parameter schema is unconstrained: %s", scopeLabel, reason),
+					exempts, fp, isTest)
+			}
+		}
+		for _, content := range contents {
+			if content == nil || content.Kind != yaml.MappingNode || len(content.Content) == 0 {
+				allStrict = false
+				emitWeakAPISchemaFinding(relPath, scopeLabel, fmt.Sprintf("param-content[%d]", idx), yamlNodeLine(content, maxLine(param.Line, parentLine)), parentLine,
+					fmt.Sprintf("OpenAPI %s parameter defines empty or invalid `content` without a schema", scopeLabel),
+					exempts, fp, isTest)
+				continue
+			}
+			validEntries := 0
+			for i := 0; i+1 < len(content.Content); i += 2 {
+				mtKey := resolveYAMLAlias(content.Content[i])
+				mtVal := resolveYAMLAlias(content.Content[i+1])
+				if mtKey == nil || mtKey.Kind != yaml.ScalarNode || isYAMLMergeKeyNode(mtKey) {
+					continue
+				}
+				mediaType := strings.TrimSpace(mtKey.Value)
+				validEntries++
+				if mtVal == nil || mtVal.Kind != yaml.MappingNode {
+					allStrict = false
+					emitWeakAPISchemaFinding(relPath, scopeLabel, fmt.Sprintf("param-content[%d]:%s", idx, mediaType), maxLine(mtKey.Line, parentLine), parentLine,
+						fmt.Sprintf("OpenAPI %s parameter content (%s) defines no JSON schema", scopeLabel, mediaType),
+						exempts, fp, isTest)
+					continue
+				}
+				mtSchemas := yamlMappingValuesExact(mtVal, "schema")
+				if len(mtSchemas) == 0 {
+					allStrict = false
+					emitWeakAPISchemaFinding(relPath, scopeLabel, fmt.Sprintf("param-content[%d]:%s", idx, mediaType), maxLine(mtVal.Line, parentLine), parentLine,
+						fmt.Sprintf("OpenAPI %s parameter content (%s) defines no JSON schema", scopeLabel, mediaType),
+						exempts, fp, isTest)
+					continue
+				}
+				for _, schemaNode := range mtSchemas {
+					if reason, weakLine, isWeak := findWeakOpenAPISchemaRoot(root, schemaNode); isWeak {
+						allStrict = false
+						lineNo := maxLine(weakLine, yamlNodeLine(schemaNode, parentLine))
+						emitWeakAPISchemaFinding(relPath, scopeLabel, fmt.Sprintf("param-content[%d]:%s", idx, mediaType), lineNo, parentLine,
+							fmt.Sprintf("OpenAPI %s parameter content schema (%s) is unconstrained: %s", scopeLabel, mediaType, reason),
+							exempts, fp, isTest)
+					}
+				}
+			}
+			if validEntries == 0 {
+				allStrict = false
+				emitWeakAPISchemaFinding(relPath, scopeLabel, fmt.Sprintf("param-content[%d]", idx), maxLine(content.Line, parentLine), parentLine,
+					fmt.Sprintf("OpenAPI %s parameter defines empty or invalid `content` without a schema", scopeLabel),
 					exempts, fp, isTest)
 			}
 		}
@@ -1080,34 +1209,70 @@ func emitWeakAPISchemaFinding(relPath, opLabel, mediaKey string, lineNo, opLine 
 }
 
 func findWeakOpenAPISchemaRoot(root, schema *yaml.Node) (string, int, bool) {
-	return findWeakOpenAPISchema(root, schema, make(map[string]bool), make(map[string]bool), make(map[*yaml.Node]bool), 0)
+	return findWeakOpenAPISchema(root, schema, make(map[string]bool), make(map[string]bool), make(map[*yaml.Node]bool), make(map[*yaml.Node]bool), 0)
 }
 
-func findWeakOpenAPISchema(root, schema *yaml.Node, visitedRefs, directRefChain map[string]bool, activeNodes map[*yaml.Node]bool, depth int) (string, int, bool) {
+func openAPISchemaHasSiblingSchemaKeywords(schema *yaml.Node) bool {
+	for _, key := range []string{
+		"properties",
+		"patternProperties",
+		"additionalProperties",
+		"unevaluatedProperties",
+		"items",
+		"prefixItems",
+		"allOf",
+		"oneOf",
+		"anyOf",
+		"type",
+	} {
+		if len(yamlMappingValuesExact(schema, key)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func findWeakOpenAPISchema(root, schema *yaml.Node, visitedRefs, directRefChain map[string]bool, activeNodes, directAliasChain map[*yaml.Node]bool, depth int) (string, int, bool) {
 	if schema == nil {
-		return "", 0, false
+		return "missing or null schema is unconstrained", 0, true
 	}
 	if depth > maxOpenAPISchemaDepth {
 		return "OpenAPI schema nesting or $ref chain exceeds maximum static verification depth", schema.Line, true
 	}
-	if schema.Kind == yaml.AliasNode && schema.Alias != nil {
+	if schema.Kind == yaml.AliasNode {
+		if schema.Alias == nil {
+			return "invalid YAML alias in schema", schema.Line, true
+		}
+		if directAliasChain[schema.Alias] {
+			return "schema contains a cyclic YAML alias that cannot be statically verified", schema.Line, true
+		}
 		if activeNodes[schema.Alias] {
 			return "", 0, false
 		}
 		activeNodes[schema.Alias] = true
+		directAliasChain[schema.Alias] = true
+		defer delete(directAliasChain, schema.Alias)
 		defer delete(activeNodes, schema.Alias)
-		return findWeakOpenAPISchema(root, schema.Alias, visitedRefs, directRefChain, activeNodes, depth+1)
+		return findWeakOpenAPISchema(root, schema.Alias, visitedRefs, directRefChain, activeNodes, directAliasChain, depth+1)
 	}
 	if schema.Kind != yaml.MappingNode {
-		if b, ok := yamlPlainBoolScalar(schema); ok && b {
+		if b, ok := yamlPlainBoolScalar(schema); ok {
+			if !b {
+				return "", 0, false
+			}
 			return "boolean schema `true` accepts arbitrary values", schema.Line, true
 		}
-		return "", 0, false
+		return "non-object schema value is invalid or unconstrained", schema.Line, true
 	}
 
 	// Resolve local JSON Pointer $ref safely with cycle protection; reject external/unresolvable
 	// and unguarded self-referential `$ref` cycles (e.g. Loop -> Loop).
+	// In OpenAPI 3.1 / JSON Schema Draft 2020-12, sibling schema keywords alongside `$ref` are
+	// evaluated in conjunction with the `$ref` target, so route `$ref` + siblings through composed evaluation.
 	if refNodes := yamlMappingValuesExact(schema, "$ref"); len(refNodes) > 0 {
+		if openAPISchemaHasSiblingSchemaKeywords(schema) {
+			return evalOpenAPIAllOfSchema(root, schema, visitedRefs, directRefChain, activeNodes, directAliasChain, depth)
+		}
 		for _, refNode := range refNodes {
 			refStr, ok := yamlPlainStringScalar(refNode)
 			if !ok || strings.TrimSpace(refStr) == "" {
@@ -1128,7 +1293,7 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, visitedRefs, directRefChain 
 			}
 			visitedRefs[refStr] = true
 			directRefChain[refStr] = true
-			reason, _, weak := findWeakOpenAPISchema(root, target, visitedRefs, directRefChain, activeNodes, depth+1)
+			reason, _, weak := findWeakOpenAPISchema(root, target, visitedRefs, directRefChain, activeNodes, directAliasChain, depth+1)
 			delete(directRefChain, refStr)
 			delete(visitedRefs, refStr)
 			if weak {
@@ -1148,14 +1313,10 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, visitedRefs, directRefChain 
 	if allOfNodes := yamlMappingValuesExact(schema, "allOf"); len(allOfNodes) > 0 {
 		for _, allOfSeq := range allOfNodes {
 			if allOfSeq == nil || allOfSeq.Kind != yaml.SequenceNode || len(allOfSeq.Content) == 0 {
-				lineNo := schema.Line
-				if allOfSeq != nil {
-					lineNo = maxLine(allOfSeq.Line, schema.Line)
-				}
-				return "empty or invalid `allOf` combinator is unconstrained", lineNo, true
+				return "empty or invalid `allOf` combinator is unconstrained", yamlNodeLine(allOfSeq, schema.Line), true
 			}
 		}
-		return evalOpenAPIAllOfSchema(root, schema, visitedRefs, directRefChain, activeNodes, depth)
+		return evalOpenAPIAllOfSchema(root, schema, visitedRefs, directRefChain, activeNodes, directAliasChain, depth)
 	}
 
 	// Union combinators: oneOf / anyOf (flag empty or non-sequence combinators; each alternative must be strict).
@@ -1163,15 +1324,11 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, visitedRefs, directRefChain 
 	for _, comb := range []string{"oneOf", "anyOf"} {
 		for _, seq := range yamlMappingValuesExact(schema, comb) {
 			if seq == nil || seq.Kind != yaml.SequenceNode || len(seq.Content) == 0 {
-				lineNo := schema.Line
-				if seq != nil {
-					lineNo = maxLine(seq.Line, schema.Line)
-				}
-				return fmt.Sprintf("empty or invalid `%s` combinator is unconstrained", comb), lineNo, true
+				return fmt.Sprintf("empty or invalid `%s` combinator is unconstrained", comb), yamlNodeLine(seq, schema.Line), true
 			}
 			hasCombinator = true
 			for _, elem := range seq.Content {
-				if reason, line, weak := findWeakOpenAPISchema(root, elem, visitedRefs, directRefChain, activeNodes, depth+1); weak {
+				if reason, line, weak := findWeakOpenAPISchema(root, elem, visitedRefs, directRefChain, activeNodes, directAliasChain, depth+1); weak {
 					return reason, line, true
 				}
 			}
@@ -1180,26 +1337,42 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, visitedRefs, directRefChain 
 
 	var isObjectType, isArrayType, hasType bool
 	for _, typeNode := range yamlMappingValuesExact(schema, "type") {
-		o, a, h := classifyOpenAPISchemaType(typeNode)
+		o, a, h, invalid := classifyOpenAPISchemaType(typeNode)
+		if invalid {
+			return "schema specifies an invalid or unknown `type` value", yamlNodeLine(typeNode, schema.Line), true
+		}
 		isObjectType = isObjectType || o
 		isArrayType = isArrayType || a
 		hasType = hasType || h
 	}
 	propsNodes := yamlMappingValuesExact(schema, "properties")
-	isObject := isObjectType || (!hasType && len(propsNodes) > 0)
+	patPropsNodes := yamlMappingValuesExact(schema, "patternProperties")
+	isObject := isObjectType || (!hasType && (len(propsNodes) > 0 || len(patPropsNodes) > 0))
 
 	if isObject {
 		if reason, line, weak := checkOpenAPIObjectClosed(schema); weak {
 			return reason, line, true
 		}
 		// Recursively verify nested object or empty schemas in `properties`.
-		// Descending through a verified closed object guards recursive `$ref`s (e.g. TreeNode.child).
+		// Descending through a verified closed object guards recursive `$ref`s and YAML aliases (e.g. TreeNode.child).
 		for _, propsNode := range propsNodes {
-			if propsNode != nil && propsNode.Kind == yaml.MappingNode {
-				for i := 0; i+1 < len(propsNode.Content); i += 2 {
-					if reason, line, weak := findWeakOpenAPISchema(root, propsNode.Content[i+1], visitedRefs, make(map[string]bool), activeNodes, depth+1); weak {
-						return reason, line, true
-					}
+			if propsNode == nil || propsNode.Kind != yaml.MappingNode {
+				return "object schema `properties` must be a mapping of property schemas", yamlNodeLine(propsNode, schema.Line), true
+			}
+			for i := 0; i+1 < len(propsNode.Content); i += 2 {
+				if reason, line, weak := findWeakOpenAPISchema(root, propsNode.Content[i+1], visitedRefs, make(map[string]bool), activeNodes, make(map[*yaml.Node]bool), depth+1); weak {
+					return reason, line, true
+				}
+			}
+		}
+		// Recursively verify every pattern value schema in `patternProperties` (even when `additionalProperties: false` is set).
+		for _, patPropsNode := range patPropsNodes {
+			if patPropsNode == nil || patPropsNode.Kind != yaml.MappingNode {
+				return "object schema `patternProperties` must be a mapping of pattern schemas", yamlNodeLine(patPropsNode, schema.Line), true
+			}
+			for i := 0; i+1 < len(patPropsNode.Content); i += 2 {
+				if reason, line, weak := findWeakOpenAPISchema(root, patPropsNode.Content[i+1], visitedRefs, make(map[string]bool), activeNodes, make(map[*yaml.Node]bool), depth+1); weak {
+					return reason, line, true
 				}
 			}
 		}
@@ -1222,29 +1395,45 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, visitedRefs, directRefChain 
 	return "", 0, false
 }
 
-func classifyOpenAPISchemaType(typeNode *yaml.Node) (isObject, isArray, hasType bool) {
+func classifyOpenAPISchemaType(typeNode *yaml.Node) (isObject, isArray, hasType, invalid bool) {
 	typeNode = resolveYAMLAlias(typeNode)
 	if typeNode == nil {
-		return false, false, false
+		return false, false, false, true
 	}
-	if typeVal, ok := yamlPlainStringScalar(typeNode); ok && strings.TrimSpace(typeVal) != "" {
-		tl := strings.ToLower(strings.TrimSpace(typeVal))
-		return tl == "object", tl == "array", true
-	}
-	if typeNode.Kind == yaml.SequenceNode {
-		if seq, ok := yamlPlainStringSlice(typeNode); ok && len(seq) > 0 {
-			for _, t := range seq {
-				switch strings.ToLower(strings.TrimSpace(t)) {
-				case "object":
-					isObject = true
-				case "array":
-					isArray = true
-				}
-			}
-			return isObject, isArray, true
+	if typeNode.Kind == yaml.ScalarNode && (typeNode.Tag == "" || typeNode.Tag == "!!str") {
+		switch typeNode.Value {
+		case "object":
+			return true, false, true, false
+		case "array":
+			return false, true, true, false
+		case "string", "number", "integer", "boolean", "null":
+			return false, false, true, false
+		default:
+			return false, false, false, true
 		}
 	}
-	return false, false, false
+	if typeNode.Kind == yaml.SequenceNode {
+		if len(typeNode.Content) == 0 {
+			return false, false, false, true
+		}
+		for _, elem := range typeNode.Content {
+			el := resolveYAMLAlias(elem)
+			if el == nil || el.Kind != yaml.ScalarNode || (el.Tag != "" && el.Tag != "!!str") {
+				return false, false, false, true
+			}
+			switch el.Value {
+			case "object":
+				isObject = true
+			case "array":
+				isArray = true
+			case "string", "number", "integer", "boolean", "null":
+			default:
+				return false, false, false, true
+			}
+		}
+		return isObject, isArray, true, false
+	}
+	return false, false, false, true
 }
 
 func checkOpenAPIArraySchema(root, schema *yaml.Node, visitedRefs map[string]bool, activeNodes map[*yaml.Node]bool, depth int) (string, int, bool) {
@@ -1254,14 +1443,10 @@ func checkOpenAPIArraySchema(root, schema *yaml.Node, visitedRefs map[string]boo
 	if len(prefixItemsNodes) > 0 {
 		for _, prefixItems := range prefixItemsNodes {
 			if prefixItems == nil || prefixItems.Kind != yaml.SequenceNode || len(prefixItems.Content) == 0 {
-				lineNo := schema.Line
-				if prefixItems != nil {
-					lineNo = maxLine(prefixItems.Line, schema.Line)
-				}
-				return "array schema has invalid or empty `prefixItems`", lineNo, true
+				return "array schema has invalid or empty `prefixItems`", yamlNodeLine(prefixItems, schema.Line), true
 			}
 			for _, elem := range prefixItems.Content {
-				if reason, line, weak := findWeakOpenAPISchema(root, elem, visitedRefs, make(map[string]bool), activeNodes, depth+1); weak {
+				if reason, line, weak := findWeakOpenAPISchema(root, elem, visitedRefs, make(map[string]bool), activeNodes, make(map[*yaml.Node]bool), depth+1); weak {
 					return reason, line, true
 				}
 			}
@@ -1271,11 +1456,7 @@ func checkOpenAPIArraySchema(root, schema *yaml.Node, visitedRefs map[string]boo
 		}
 		for _, items := range itemsNodes {
 			if b, ok := yamlPlainBoolScalar(items); !ok || b {
-				lineNo := schema.Line
-				if items != nil {
-					lineNo = maxLine(items.Line, schema.Line)
-				}
-				return "array schema with `prefixItems` must set `items: false` to forbid unconstrained additional elements", lineNo, true
+				return "array schema with `prefixItems` must set `items: false` to forbid unconstrained additional elements", yamlNodeLine(items, schema.Line), true
 			}
 		}
 		return "", 0, false
@@ -1297,7 +1478,7 @@ func checkOpenAPIArraySchema(root, schema *yaml.Node, visitedRefs map[string]boo
 		if items.Kind != yaml.MappingNode {
 			return "array schema `items` must be a strict schema object or `false`", maxLine(items.Line, schema.Line), true
 		}
-		if reason, line, weak := findWeakOpenAPISchema(root, items, visitedRefs, make(map[string]bool), activeNodes, depth+1); weak {
+		if reason, line, weak := findWeakOpenAPISchema(root, items, visitedRefs, make(map[string]bool), activeNodes, make(map[*yaml.Node]bool), depth+1); weak {
 			return reason, line, true
 		}
 	}
@@ -1355,9 +1536,9 @@ type openAPIAllOfSummary struct {
 	hasClosedProps bool
 }
 
-func evalOpenAPIAllOfSchema(root, schema *yaml.Node, visitedRefs, directRefChain map[string]bool, activeNodes map[*yaml.Node]bool, depth int) (string, int, bool) {
+func evalOpenAPIAllOfSchema(root, schema *yaml.Node, visitedRefs, directRefChain map[string]bool, activeNodes, directAliasChain map[*yaml.Node]bool, depth int) (string, int, bool) {
 	var summary openAPIAllOfSummary
-	if reason, line, weak := collectOpenAPIAllOfPart(root, schema, &summary, visitedRefs, directRefChain, activeNodes, depth); weak {
+	if reason, line, weak := collectOpenAPIAllOfPart(root, schema, &summary, visitedRefs, directRefChain, activeNodes, directAliasChain, depth); weak {
 		return reason, line, true
 	}
 	if summary.hasPrefixItems && !summary.hasItemsFalse {
@@ -1372,26 +1553,37 @@ func evalOpenAPIAllOfSchema(root, schema *yaml.Node, visitedRefs, directRefChain
 	return "", 0, false
 }
 
-func collectOpenAPIAllOfPart(root, part *yaml.Node, summary *openAPIAllOfSummary, visitedRefs, directRefChain map[string]bool, activeNodes map[*yaml.Node]bool, depth int) (string, int, bool) {
+func collectOpenAPIAllOfPart(root, part *yaml.Node, summary *openAPIAllOfSummary, visitedRefs, directRefChain map[string]bool, activeNodes, directAliasChain map[*yaml.Node]bool, depth int) (string, int, bool) {
 	if part == nil {
-		return "", 0, false
+		return "missing or null schema inside `allOf` is unconstrained", 0, true
 	}
 	if depth > maxOpenAPISchemaDepth {
 		return "OpenAPI schema nesting or $ref chain exceeds maximum static verification depth", part.Line, true
 	}
-	if part.Kind == yaml.AliasNode && part.Alias != nil {
+	if part.Kind == yaml.AliasNode {
+		if part.Alias == nil {
+			return "invalid YAML alias inside `allOf`", part.Line, true
+		}
+		if directAliasChain[part.Alias] {
+			return "allOf branch contains a cyclic YAML alias that cannot be statically verified", part.Line, true
+		}
 		if activeNodes[part.Alias] {
 			return "", 0, false
 		}
 		activeNodes[part.Alias] = true
+		directAliasChain[part.Alias] = true
+		defer delete(directAliasChain, part.Alias)
 		defer delete(activeNodes, part.Alias)
-		return collectOpenAPIAllOfPart(root, part.Alias, summary, visitedRefs, directRefChain, activeNodes, depth+1)
+		return collectOpenAPIAllOfPart(root, part.Alias, summary, visitedRefs, directRefChain, activeNodes, directAliasChain, depth+1)
 	}
 	if part.Kind != yaml.MappingNode {
-		if b, ok := yamlPlainBoolScalar(part); ok && b {
+		if b, ok := yamlPlainBoolScalar(part); ok {
+			if !b {
+				return "", 0, false
+			}
 			return "boolean schema `true` inside `allOf` accepts arbitrary values", part.Line, true
 		}
-		return "", 0, false
+		return "non-object schema value inside `allOf` is invalid or unconstrained", part.Line, true
 	}
 
 	if refNodes := yamlMappingValuesExact(part, "$ref"); len(refNodes) > 0 {
@@ -1415,14 +1607,15 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, summary *openAPIAllOfSummary
 			}
 			visitedRefs[refStr] = true
 			directRefChain[refStr] = true
-			reason, _, weak := collectOpenAPIAllOfPart(root, target, summary, visitedRefs, directRefChain, activeNodes, depth+1)
+			reason, _, weak := collectOpenAPIAllOfPart(root, target, summary, visitedRefs, directRefChain, activeNodes, directAliasChain, depth+1)
 			delete(directRefChain, refStr)
 			delete(visitedRefs, refStr)
 			if weak {
 				return fmt.Sprintf("%s (via %s)", reason, refStr), maxLine(refNode.Line, part.Line), true
 			}
 		}
-		return "", 0, false
+		// Do not return early: OpenAPI 3.1 / JSON Schema Draft 2020-12 evaluates sibling schema
+		// keywords alongside `$ref`, so continue inspecting all sibling keywords on `part`.
 	}
 
 	if len(part.Content) == 0 {
@@ -1447,13 +1640,17 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, summary *openAPIAllOfSummary
 
 	var isObjectType, isArrayType, hasType bool
 	for _, typeNode := range yamlMappingValuesExact(part, "type") {
-		o, a, h := classifyOpenAPISchemaType(typeNode)
+		o, a, h, invalid := classifyOpenAPISchemaType(typeNode)
+		if invalid {
+			return "allOf branch specifies an invalid or unknown `type` value", yamlNodeLine(typeNode, part.Line), true
+		}
 		isObjectType = isObjectType || o
 		isArrayType = isArrayType || a
 		hasType = hasType || h
 	}
 	propsNodes := yamlMappingValuesExact(part, "properties")
-	if isObjectType || len(propsNodes) > 0 {
+	patPropsNodes := yamlMappingValuesExact(part, "patternProperties")
+	if isObjectType || len(propsNodes) > 0 || len(patPropsNodes) > 0 {
 		summary.isObjectLike = true
 	}
 	if isArrayType {
@@ -1465,11 +1662,23 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, summary *openAPIAllOfSummary
 
 	// Recursively verify nested properties using full strict schema evaluation.
 	for _, propsNode := range propsNodes {
-		if propsNode != nil && propsNode.Kind == yaml.MappingNode {
-			for i := 0; i+1 < len(propsNode.Content); i += 2 {
-				if reason, line, weak := findWeakOpenAPISchema(root, propsNode.Content[i+1], visitedRefs, make(map[string]bool), activeNodes, depth+1); weak {
-					return reason, line, true
-				}
+		if propsNode == nil || propsNode.Kind != yaml.MappingNode {
+			return "allOf branch `properties` must be a mapping of property schemas", yamlNodeLine(propsNode, part.Line), true
+		}
+		for i := 0; i+1 < len(propsNode.Content); i += 2 {
+			if reason, line, weak := findWeakOpenAPISchema(root, propsNode.Content[i+1], visitedRefs, make(map[string]bool), activeNodes, make(map[*yaml.Node]bool), depth+1); weak {
+				return reason, line, true
+			}
+		}
+	}
+	// Recursively verify every pattern value schema in `patternProperties` even when closed.
+	for _, patPropsNode := range patPropsNodes {
+		if patPropsNode == nil || patPropsNode.Kind != yaml.MappingNode {
+			return "allOf branch `patternProperties` must be a mapping of pattern schemas", yamlNodeLine(patPropsNode, part.Line), true
+		}
+		for i := 0; i+1 < len(patPropsNode.Content); i += 2 {
+			if reason, line, weak := findWeakOpenAPISchema(root, patPropsNode.Content[i+1], visitedRefs, make(map[string]bool), activeNodes, make(map[*yaml.Node]bool), depth+1); weak {
+				return reason, line, true
 			}
 		}
 	}
@@ -1478,14 +1687,10 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, summary *openAPIAllOfSummary
 		summary.isArrayLike = true
 		summary.hasPrefixItems = true
 		if prefixItems == nil || prefixItems.Kind != yaml.SequenceNode || len(prefixItems.Content) == 0 {
-			lineNo := part.Line
-			if prefixItems != nil {
-				lineNo = maxLine(prefixItems.Line, part.Line)
-			}
-			return "allOf array branch has invalid or empty `prefixItems`", lineNo, true
+			return "allOf array branch has invalid or empty `prefixItems`", yamlNodeLine(prefixItems, part.Line), true
 		}
 		for _, elem := range prefixItems.Content {
-			if reason, line, weak := findWeakOpenAPISchema(root, elem, visitedRefs, make(map[string]bool), activeNodes, depth+1); weak {
+			if reason, line, weak := findWeakOpenAPISchema(root, elem, visitedRefs, make(map[string]bool), activeNodes, make(map[*yaml.Node]bool), depth+1); weak {
 				return reason, line, true
 			}
 		}
@@ -1504,7 +1709,7 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, summary *openAPIAllOfSummary
 		} else if items.Kind != yaml.MappingNode {
 			return "allOf array branch `items` must be a strict schema object or `false`", maxLine(items.Line, part.Line), true
 		} else {
-			if reason, line, weak := findWeakOpenAPISchema(root, items, visitedRefs, make(map[string]bool), activeNodes, depth+1); weak {
+			if reason, line, weak := findWeakOpenAPISchema(root, items, visitedRefs, make(map[string]bool), activeNodes, make(map[*yaml.Node]bool), depth+1); weak {
 				return reason, line, true
 			}
 			summary.hasArrayItems = true
@@ -1514,14 +1719,10 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, summary *openAPIAllOfSummary
 	// Flatten nested allOf branches into the same composed object summary.
 	for _, nestedAllOf := range yamlMappingValuesExact(part, "allOf") {
 		if nestedAllOf == nil || nestedAllOf.Kind != yaml.SequenceNode || len(nestedAllOf.Content) == 0 {
-			lineNo := part.Line
-			if nestedAllOf != nil {
-				lineNo = maxLine(nestedAllOf.Line, part.Line)
-			}
-			return "empty or invalid `allOf` combinator is unconstrained", lineNo, true
+			return "empty or invalid `allOf` combinator is unconstrained", yamlNodeLine(nestedAllOf, part.Line), true
 		}
 		for _, elem := range nestedAllOf.Content {
-			if reason, line, weak := collectOpenAPIAllOfPart(root, elem, summary, visitedRefs, directRefChain, activeNodes, depth+1); weak {
+			if reason, line, weak := collectOpenAPIAllOfPart(root, elem, summary, visitedRefs, directRefChain, activeNodes, directAliasChain, depth+1); weak {
 				return reason, line, true
 			}
 		}
@@ -1531,14 +1732,10 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, summary *openAPIAllOfSummary
 	for _, comb := range []string{"oneOf", "anyOf"} {
 		for _, seq := range yamlMappingValuesExact(part, comb) {
 			if seq == nil || seq.Kind != yaml.SequenceNode || len(seq.Content) == 0 {
-				lineNo := part.Line
-				if seq != nil {
-					lineNo = maxLine(seq.Line, part.Line)
-				}
-				return fmt.Sprintf("empty or invalid `%s` combinator is unconstrained", comb), lineNo, true
+				return fmt.Sprintf("empty or invalid `%s` combinator is unconstrained", comb), yamlNodeLine(seq, part.Line), true
 			}
 			for _, elem := range seq.Content {
-				if reason, line, weak := findWeakOpenAPISchema(root, elem, visitedRefs, directRefChain, activeNodes, depth+1); weak {
+				if reason, line, weak := findWeakOpenAPISchema(root, elem, visitedRefs, directRefChain, activeNodes, directAliasChain, depth+1); weak {
 					return reason, line, true
 				}
 			}
@@ -1705,6 +1902,8 @@ type openAPIOpInventory struct {
 	weakMediaTypes       map[string]bool
 	mediaTypesWithSchema map[string]bool
 	swaggerBodySchemas   int
+	strictParamKeys      map[string]bool
+	weakParamKeys        map[string]bool
 }
 
 type openAPISpecInventory struct {
@@ -1730,25 +1929,95 @@ func rawJSONLooksLikeOpenAPI(stripped []byte) bool {
 	return strings.Contains(content, `"openapi"`) || strings.Contains(content, `"swagger"`)
 }
 
-func openAPI3ParamListHasFinding(root, params *yaml.Node) bool {
-	if params == nil || params.Kind != yaml.SequenceNode {
-		return false
+func openAPI3ParamIdentityKey(param *yaml.Node) (string, bool) {
+	if param == nil || param.Kind != yaml.MappingNode {
+		return "", false
 	}
-	for _, elem := range params.Content {
-		param, _, isUnresolved := resolveOpenAPINodeRefStrict(root, elem, make(map[string]bool), 0)
-		if isUnresolved {
+	var inVal, nameVal string
+	for _, n := range yamlMappingValuesExact(param, "in") {
+		if s, ok := yamlPlainStringScalar(n); ok && s != "" {
+			inVal = strings.ToLower(s)
+			break
+		}
+	}
+	for _, n := range yamlMappingValuesExact(param, "name") {
+		if s, ok := yamlPlainStringScalar(n); ok && s != "" {
+			nameVal = s
+			break
+		}
+	}
+	if inVal == "" || nameVal == "" {
+		return "", false
+	}
+	return inVal + ":" + nameVal, true
+}
+
+func openAPI3ParamHasFinding(root, param *yaml.Node) bool {
+	schemas := yamlMappingValuesExact(param, "schema")
+	contents := yamlMappingValuesExact(param, "content")
+	if len(schemas) == 0 && len(contents) == 0 {
+		return true
+	}
+	for _, schemaNode := range schemas {
+		if _, _, isWeak := findWeakOpenAPISchemaRoot(root, schemaNode); isWeak {
 			return true
 		}
-		if param == nil || param.Kind != yaml.MappingNode {
-			continue
+	}
+	for _, content := range contents {
+		if content == nil || content.Kind != yaml.MappingNode || len(content.Content) == 0 {
+			return true
 		}
-		for _, schemaNode := range yamlMappingValuesExact(param, "schema") {
-			if _, _, isWeak := findWeakOpenAPISchemaRoot(root, schemaNode); isWeak {
+		validEntries := 0
+		for i := 0; i+1 < len(content.Content); i += 2 {
+			mtKey := resolveYAMLAlias(content.Content[i])
+			mtVal := resolveYAMLAlias(content.Content[i+1])
+			if mtKey == nil || mtKey.Kind != yaml.ScalarNode || isYAMLMergeKeyNode(mtKey) {
+				continue
+			}
+			validEntries++
+			if mtVal == nil || mtVal.Kind != yaml.MappingNode {
 				return true
 			}
+			mtSchemas := yamlMappingValuesExact(mtVal, "schema")
+			if len(mtSchemas) == 0 {
+				return true
+			}
+			for _, schemaNode := range mtSchemas {
+				if _, _, isWeak := findWeakOpenAPISchemaRoot(root, schemaNode); isWeak {
+					return true
+				}
+			}
+		}
+		if validEntries == 0 {
+			return true
 		}
 	}
 	return false
+}
+
+func inspectOpenAPI3ParamListForInventory(root, params *yaml.Node, strictKeys, weakKeys map[string]bool) bool {
+	if params == nil || params.Kind != yaml.SequenceNode {
+		return true
+	}
+	hasAnyFinding := false
+	for _, elem := range params.Content {
+		param, _, isUnresolved := resolveOpenAPINodeRefStrict(root, elem, make(map[string]bool), 0)
+		if isUnresolved || param == nil || param.Kind != yaml.MappingNode {
+			hasAnyFinding = true
+			continue
+		}
+		pk, hasKey := openAPI3ParamIdentityKey(param)
+		if openAPI3ParamHasFinding(root, param) {
+			hasAnyFinding = true
+			if hasKey {
+				weakKeys[pk] = true
+				delete(strictKeys, pk)
+			}
+		} else if hasKey && !weakKeys[pk] {
+			strictKeys[pk] = true
+		}
+	}
+	return hasAnyFinding
 }
 
 func inspectOpenAPI3OpRequestBodiesForInventory(root, op *yaml.Node, entry *openAPIOpInventory) {
@@ -1864,10 +2133,17 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 		ops:             make(map[openAPIOpKey]*openAPIOpInventory),
 	}
 	stripped := stripUTF8BOM(data)
-	isJSON := json.Valid(stripped)
 	docs, err := parseHardeningStructuredDocs("", stripped)
 	if err != nil {
-		if isJSON && rawJSONLooksLikeOpenAPI(stripped) {
+		jsonPayload := stripped
+		isJSON := json.Valid(jsonPayload)
+		if !isJSON {
+			if unwrapped, _ := stripLeadingYAMLCommentsAndDocMarker(stripped); len(unwrapped) > 0 && json.Valid(unwrapped) {
+				jsonPayload = unwrapped
+				isJSON = true
+			}
+		}
+		if isJSON && rawJSONLooksLikeOpenAPI(jsonPayload) {
 			// Fail closed: do not treat valid OpenAPI JSON that exceeded decode limits (e.g. nesting > 128) as empty/clean.
 			inv.isOpenAPI = true
 			inv.hasRootTransportFinding = true
@@ -1883,6 +2159,8 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 		cur := &openAPIOpInventory{
 			weakMediaTypes:       make(map[string]bool),
 			mediaTypesWithSchema: make(map[string]bool),
+			strictParamKeys:      make(map[string]bool),
+			weakParamKeys:        make(map[string]bool),
 		}
 		inv.ops[k] = cur
 		return cur
@@ -1973,6 +2251,8 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 
 				pathHasHTTPServer := false
 				pathHasParamFinding := false
+				pathStrictParams := make(map[string]bool)
+				pathWeakParams := make(map[string]bool)
 				if isOA3 {
 					for _, pathItem := range pathItems {
 						for _, pServers := range yamlMappingValuesExact(pathItem, "servers") {
@@ -1981,7 +2261,7 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 							}
 						}
 						for _, pParams := range yamlMappingValuesExact(pathItem, "parameters") {
-							if openAPI3ParamListHasFinding(root, pParams) {
+							if inspectOpenAPI3ParamListForInventory(root, pParams, pathStrictParams, pathWeakParams) {
 								pathHasParamFinding = true
 							}
 						}
@@ -2013,6 +2293,17 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 						if docHasRootTransportFinding || pathHasHTTPServer || pathHasParamFinding {
 							entry.hasAnyFinding = true
 						}
+						if isOA3 {
+							for pk := range pathWeakParams {
+								entry.weakParamKeys[pk] = true
+								delete(entry.strictParamKeys, pk)
+							}
+							for pk := range pathStrictParams {
+								if !entry.weakParamKeys[pk] {
+									entry.strictParamKeys[pk] = true
+								}
+							}
+						}
 						if op == nil || op.Kind != yaml.MappingNode {
 							continue
 						}
@@ -2024,7 +2315,7 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 								}
 							}
 							for _, opParams := range yamlMappingValuesExact(op, "parameters") {
-								if openAPI3ParamListHasFinding(root, opParams) {
+								if inspectOpenAPI3ParamListForInventory(root, opParams, entry.strictParamKeys, entry.weakParamKeys) {
 									entry.hasAnyFinding = true
 								}
 							}

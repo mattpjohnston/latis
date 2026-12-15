@@ -158,6 +158,20 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 	if opts.Vantage != "" && !opts.Vantage.IsValid() {
 		return nil, fmt.Errorf("invalid probe vantage %q (valid: external, internal)", opts.Vantage)
 	}
+	normTargets := make([]Target, len(targets))
+	for i, t := range targets {
+		kind := TargetKind(strings.ToLower(strings.TrimSpace(string(t.Kind))))
+		if kind == "" {
+			kind = TargetTLS
+		}
+		switch kind {
+		case TargetTLS, TargetSSH, TargetJWKS, TargetOIDC:
+			t.Kind = kind
+			normTargets[i] = t
+		default:
+			return nil, fmt.Errorf("unsupported probe target kind %q for %q (valid: tls, ssh, jwks, oidc)", t.Kind, t.Addr)
+		}
+	}
 	vantage := opts.Vantage.Effective()
 	if opts.Name == "" {
 		opts.Name = "live-estate"
@@ -168,8 +182,8 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 	if opts.Concurrency <= 0 {
 		opts.Concurrency = 8
 	}
-	if opts.Concurrency > len(targets) {
-		opts.Concurrency = len(targets)
+	if opts.Concurrency > len(normTargets) {
+		opts.Concurrency = len(normTargets)
 	}
 
 	pack := pol.EffectivePack()
@@ -177,10 +191,10 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 	runHardening := pack.Includes(model.PackHardening)
 
 	start := time.Now()
-	outcomes := make([]probeOutcome, len(targets))
+	outcomes := make([]probeOutcome, len(normTargets))
 
-	jobs := make(chan int, len(targets))
-	for i := range targets {
+	jobs := make(chan int, len(normTargets))
+	for i := range normTargets {
 		jobs <- i
 	}
 	close(jobs)
@@ -191,7 +205,7 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 		go func() {
 			defer wg.Done()
 			for idx := range jobs {
-				t := targets[idx]
+				t := normTargets[idx]
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					outcomes[idx] = incompleteProbeOutcome(t, ctxErr)
 					continue
@@ -216,10 +230,12 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 				case TargetSSH:
 					r := SSH(ctx, t.Addr, opts.Timeout)
 					out := probeOutcome{target: t, sshRes: &r}
-					if r.Error != "" {
-						if ctxErr := ctx.Err(); ctxErr != nil && sshErrorMatchesParentCtx(r.Error, ctxErr) {
-							out.probeIncomplete = true
+					if r.ProbeIncomplete {
+						out.probeIncomplete = true
+						if ctxErr := ctx.Err(); ctxErr != nil {
 							out.probeError = ctxErr.Error()
+						} else {
+							out.probeError = r.Error
 						}
 					}
 					outcomes[idx] = out
@@ -243,7 +259,7 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 	if runCtxErr := ctx.Err(); runCtxErr != nil {
 		for idx, o := range outcomes {
 			if o.tlsRes == nil && o.sshRes == nil && o.jwksRes == nil {
-				outcomes[idx] = incompleteProbeOutcome(targets[idx], runCtxErr)
+				outcomes[idx] = incompleteProbeOutcome(normTargets[idx], runCtxErr)
 			}
 		}
 	}
@@ -296,7 +312,7 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 			if runPQC {
 				dt, hasDiscovered := discoveredByKey[o.target.CanonicalKey()]
 				suppressCleartextPQCError := runHardening && !o.probeIncomplete && o.tlsRes.Error != "" &&
-					(o.tlsRes.CleartextObserved || (hasDiscovered && dt.DeclaredCleartext))
+					(o.tlsRes.CleartextObserved || (hasDiscovered && dt.DeclaredCleartext && !o.tlsRes.TCPConnected))
 				if !suppressCleartextPQCError {
 					evaluateTLSProbe(*o.tlsRes, pol, scan)
 				}
@@ -315,13 +331,14 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 				probeErr = o.sshRes.Error
 			}
 			results = append(results, Result{
-				Target:          o.target,
-				Reachable:       reachable,
-				TCPConnected:    reachable || sshErrorImpliesTCPConnected(*o.sshRes),
-				ProbeIncomplete: o.probeIncomplete,
-				ProbeError:      probeErr,
-				Vantage:         vantage,
-				SSH:             o.sshRes,
+				Target:           o.target,
+				Reachable:        reachable,
+				TCPConnected:     o.sshRes.TCPConnected || reachable,
+				DialedRemoteAddr: o.sshRes.DialedRemoteAddr,
+				ProbeIncomplete:  o.probeIncomplete || o.sshRes.ProbeIncomplete,
+				ProbeError:       probeErr,
+				Vantage:          vantage,
+				SSH:              o.sshRes,
 			})
 			if runPQC {
 				evaluateSSHProbe(*o.sshRes, pol, scan)
@@ -389,25 +406,11 @@ func incompleteProbeOutcome(t Target, ctxErr error) probeOutcome {
 	case TargetTLS:
 		out.tlsRes = &verify.TLSProbeResult{Target: t.Addr, ProbeIncomplete: true, Error: errMsg}
 	case TargetSSH:
-		out.sshRes = &SSHProbeResult{Target: t.Addr, Error: errMsg}
+		out.sshRes = &SSHProbeResult{Target: t.Addr, ProbeIncomplete: true, Error: errMsg}
 	case TargetJWKS, TargetOIDC:
 		out.jwksRes = &JWKSProbeResult{Target: t.String(), URL: "https://" + t.Addr, ProbeIncomplete: true, Error: errMsg}
 	}
 	return out
-}
-
-func sshErrorImpliesTCPConnected(r SSHProbeResult) bool {
-	if r.Banner != "" {
-		return true
-	}
-	e := strings.TrimSpace(r.Error)
-	return strings.HasPrefix(e, "read SSH ") ||
-		strings.HasPrefix(e, "write client banner:") ||
-		strings.HasPrefix(e, "SSH ") ||
-		strings.HasPrefix(e, "invalid SSH ") ||
-		strings.HasPrefix(e, "truncated SSH ") ||
-		strings.HasPrefix(e, "expected SSH_MSG_KEXINIT") ||
-		strings.HasPrefix(e, "parse ")
 }
 
 func isParentContextError(ctx context.Context, err error) bool {
@@ -415,22 +418,6 @@ func isParentContextError(ctx context.Context, err error) bool {
 		return false
 	}
 	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
-}
-
-func sshErrorMatchesParentCtx(errStr string, ctxErr error) bool {
-	if ctxErr == nil {
-		return false
-	}
-	lower := strings.ToLower(strings.TrimSpace(errStr))
-	if errors.Is(ctxErr, context.DeadlineExceeded) {
-		return strings.Contains(lower, "context deadline exceeded") ||
-			strings.Contains(lower, "i/o timeout")
-	}
-	if errors.Is(ctxErr, context.Canceled) {
-		return strings.Contains(lower, "context canceled") ||
-			strings.Contains(lower, "operation was canceled")
-	}
-	return false
 }
 
 func deduplicateAndSortProbeFindings(in []model.Finding) []model.Finding {

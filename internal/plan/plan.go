@@ -366,22 +366,23 @@ func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string, 
 		}
 		return []string{fmt.Sprintf("latis probe %s --fail-on-error", strings.Join(quoted, " "))}
 	}
+	rangeArg := shellQuoteIfNeeded(baseBranch + "..HEAD")
 	if scope == ScopeRepoHardening {
 		if pack == model.PackAll {
 			return []string{
-				fmt.Sprintf("latis diff . --range %s..HEAD --pack all --fail-on-compat", baseBranch),
+				fmt.Sprintf("latis diff . --range %s --pack all --fail-on-compat", rangeArg),
 				"latis scan . --pack all --fail-on-error",
 			}
 		}
 		return []string{
-			fmt.Sprintf("latis diff . --range %s..HEAD --pack hardening", baseBranch),
+			fmt.Sprintf("latis diff . --range %s --pack hardening", rangeArg),
 			"latis scan . --pack hardening --fail-on-error",
 		}
 	}
-	diffCmd := fmt.Sprintf("latis diff . --range %s..HEAD --fail-on-compat", baseBranch)
+	diffCmd := fmt.Sprintf("latis diff . --range %s --fail-on-compat", rangeArg)
 	scanCmd := "latis scan . --fail-on-error"
 	if pack == model.PackAll {
-		diffCmd = fmt.Sprintf("latis diff . --range %s..HEAD --pack all --fail-on-compat", baseBranch)
+		diffCmd = fmt.Sprintf("latis diff . --range %s --pack all --fail-on-compat", rangeArg)
 		scanCmd = "latis scan . --pack all --fail-on-error"
 	}
 	switch id {
