@@ -999,11 +999,11 @@ func TestFleetResumeLiveFreshnessAndPackBoundPRReceipts(t *testing.T) {
 		if stepPR.Pack != model.PackHardening || stepPR.Policy != string(policy.ProfileNSAHybrid2026) || stepPR.BaseCommitSHA != headSHA {
 			t.Fatalf("Pass 1 step PR missing bound metadata: %+v (want pack=hardening head=%s)", stepPR, headSHA)
 		}
-		gatePR := ckpt1.PRs[fleet.PRKey("receipt-svc", "install-gate")]
+		gatePR := ckpt1.PRs[fleet.PRKey("receipt-svc", "install-gate:hardening")]
 		if gatePR.Branch != "harden/install-gate" || gatePR.Pack != model.PackHardening || gatePR.BaseCommitSHA != headSHA {
 			t.Fatalf("Pass 1 gate PR unexpected metadata: %+v", gatePR)
 		}
-		hardWF := mustGit(t, repo, "show", "harden/install-gate:.github/workflows/latis-pqc-gate.yml")
+		hardWF := mustGit(t, repo, "show", "harden/install-gate:.github/workflows/latis-hardening-gate.yml")
 		if !strings.Contains(hardWF, "--pack hardening") {
 			t.Fatalf("expected --pack hardening in harden/install-gate workflow:\n%s", hardWF)
 		}
@@ -1052,9 +1052,12 @@ func TestFleetResumeLiveFreshnessAndPackBoundPRReceipts(t *testing.T) {
 		if stepPR3.Pack != model.PackAll || stepPR3.BaseCommitSHA != headSHA {
 			t.Fatalf("Pass 3 step PR should be updated to PackAll: %+v", stepPR3)
 		}
-		gatePR3 := ckpt3.PRs[fleet.PRKey("receipt-svc", "install-gate")]
+		gatePR3 := ckpt3.PRs[fleet.PRKey("receipt-svc", "install-gate:all")]
 		if gatePR3.Branch != "pqc/install-gate" || gatePR3.Pack != model.PackAll || gatePR3.BaseCommitSHA != headSHA {
 			t.Fatalf("Pass 3 gate PR should be reinstalled for PackAll on pqc/install-gate: %+v", gatePR3)
+		}
+		if priorHardGate, stillTracked := ckpt3.PRs[fleet.PRKey("receipt-svc", "install-gate:hardening")]; !stillTracked || priorHardGate.Branch != "harden/install-gate" {
+			t.Fatalf("Pass 3 should preserve distinct hardening gate record alongside PackAll gate: %+v", ckpt3.PRs)
 		}
 		allWF := mustGit(t, repo, "show", "pqc/install-gate:.github/workflows/latis-pqc-gate.yml")
 		if !strings.Contains(allWF, "--pack all --fail-on-compat") {
@@ -1080,4 +1083,342 @@ func TestFleetResumeLiveFreshnessAndPackBoundPRReceipts(t *testing.T) {
 			t.Fatalf("Pass 4 expected cache hit with 0 new runner calls, got calls=%d repos=%+v", len(stepCalls), rep4.Repos)
 		}
 	})
+
+	t.Run("legacy_unset_pack_pr_receipt_not_trusted_under_pqc_resume", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state-legacy-pr-pack")
+		repo := initGitRepo(t, filepath.Join(root, "legacy-svc"), map[string]string{
+			"nginx/site.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		clk := fixedClock(5)
+
+		calls := 0
+		runner := funcRunner{
+			name: "pqc-fixer",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				calls++
+				writeRepoFile(t, req.RepoRoot, "nginx/site.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+				return migrate.AgentResponse{Output: "upgraded nginx TLS"}, nil
+			},
+		}
+
+		// Pass 1: Verify PQC step normally.
+		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Pack:       model.PackPQC,
+			Migrate:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        clk,
+		})
+		if err != nil || rep1.HasFailures() || calls != 1 {
+			t.Fatalf("Pass 1 failed: err=%v calls=%d rep=%+v", err, calls, rep1)
+		}
+
+		// Rewrite persisted TrackedPR to simulate a legacy v1 receipt with empty Pack ("").
+		ckpt, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatalf("LoadCheckpoint: %v", err)
+		}
+		key := fleet.PRKey("legacy-svc", "w2-tls-proxy")
+		pr := ckpt.PRs[key]
+		pr.Pack = ""
+		ckpt.PRs[key] = pr
+		if saveErr := ckpt.Save(stateDir); saveErr != nil {
+			t.Fatalf("Save legacy checkpoint: %v", saveErr)
+		}
+
+		// Pass 2: Resume under PackPQC MUST NOT trust the unpack-bound legacy PR receipt.
+		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Resume:     true,
+			Pack:       model.PackPQC,
+			Migrate:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        clk,
+		})
+		if err != nil || rep2.HasFailures() {
+			t.Fatalf("Pass 2 failed: err=%v rep=%+v", err, rep2)
+		}
+		if findRepoCheckpoint(t, rep2.Repos, "legacy-svc").ResumedFromCache || calls != 2 {
+			t.Fatalf("Pass 2 must NOT trust legacy PR receipt with empty Pack; expected 2 calls, got calls=%d repos=%+v", calls, rep2.Repos)
+		}
+		ckpt2, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatalf("LoadCheckpoint Pass 2: %v", err)
+		}
+		if ckpt2.PRs[key].Pack != model.PackPQC {
+			t.Fatalf("expected Pass 2 to stamp PackPQC on refreshed PR receipt, got %+v", ckpt2.PRs[key])
+		}
+	})
+}
+
+func TestFleetGatePRPackIsolationAndBudgetAccounting(t *testing.T) {
+	t.Run("two_pass_hardening_to_all_gate_pr_does_not_collide_or_bypass_max_open_prs", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state-gate-b11")
+		_, ghLog := installFakeGH(t)
+
+		const vulnSG = `resource "aws_security_group" "db" {
+  name = "db-sg"
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+`
+		const fixedSG = `resource "aws_security_group" "db" {
+  name = "db-sg"
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["10.0.0.0/8"]
+  }
+}
+`
+		repo := initGitRepo(t, filepath.Join(root, "edge-gate"), map[string]string{
+			"infra/sg.tf": vulnSG,
+		})
+		runner := funcRunner{
+			name: "sg-fixer",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "infra/sg.tf", fixedSG)
+				return migrate.AgentResponse{Output: "restricted sg"}, nil
+			},
+		}
+		clk := fixedClock(5)
+
+		// Pass 1: --pack hardening --migrate --install-gate --open-prs with MaxOpenPRs=1.
+		// Opens /pull/1 for harden/install-gate under pack-scoped key edge-gate/install-gate:hardening.
+		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{repo},
+			StateDir:    stateDir,
+			Pack:        model.PackHardening,
+			Migrate:     true,
+			InstallGate: true,
+			OpenPRs:     true,
+			Budget:      fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries:  1,
+			Runner:      runner,
+			Now:         clk,
+		})
+		if err != nil || rep1.HasFailures() {
+			t.Fatalf("Pass 1 (hardening gate open-prs) failed: err=%v rep=%+v", err, rep1)
+		}
+		ckpt1, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatalf("LoadCheckpoint Pass 1: %v", err)
+		}
+		hardKey := fleet.PRKey("edge-gate", "install-gate:hardening")
+		hardGate, ok := ckpt1.PRs[hardKey]
+		if !ok || hardGate.Status != fleet.PRStatusOpened || hardGate.Branch != "harden/install-gate" || hardGate.PRURL != "https://github.com/example/fleet/pull/1" {
+			t.Fatalf("Pass 1 expected opened hardening gate PR at %q (/pull/1), got %+v", hardKey, ckpt1.PRs)
+		}
+		if ckpt1.CountOpenedPRs() != 1 || rep1.Usage.PRsOpened != 1 {
+			t.Fatalf("Pass 1 expected 1 opened PR, got count=%d usage=%d", ckpt1.CountOpenedPRs(), rep1.Usage.PRsOpened)
+		}
+
+		// Pass 2: --resume --pack all --migrate --install-gate (NO --open-prs).
+		// Must create pqc/install-gate at distinct key edge-gate/install-gate:all with status=local_branch
+		// and empty PRURL (MUST NOT falsely inherit /pull/1 or opened status from hardening gate!).
+		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{repo},
+			StateDir:    stateDir,
+			Resume:      true,
+			Pack:        model.PackAll,
+			Migrate:     true,
+			InstallGate: true,
+			OpenPRs:     false,
+			MaxRetries:  1,
+			Runner:      runner,
+			Now:         clk,
+		})
+		if err != nil || rep2.HasFailures() {
+			t.Fatalf("Pass 2 (resume pack=all install-gate local) failed: err=%v rep=%+v", err, rep2)
+		}
+		ckpt2, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatalf("LoadCheckpoint Pass 2: %v", err)
+		}
+		allKey := fleet.PRKey("edge-gate", "install-gate:all")
+		allGate, ok := ckpt2.PRs[allKey]
+		if !ok {
+			t.Fatalf("Pass 2 expected distinct PackAll gate PR key %q, got %+v", allKey, ckpt2.PRs)
+		}
+		if allGate.Branch != "pqc/install-gate" || allGate.Pack != model.PackAll {
+			t.Fatalf("Pass 2 unexpected PackAll gate branch/pack: %+v", allGate)
+		}
+		if allGate.Status != fleet.PRStatusLocalBranch || allGate.PRURL != "" {
+			t.Fatalf("Pass 2 MUST NOT inherit opened status or /pull/1 from hardening gate, got %+v", allGate)
+		}
+		if ckpt2.PRs[hardKey].PRURL != "https://github.com/example/fleet/pull/1" || ckpt2.CountOpenedPRs() != 1 {
+			t.Fatalf("Pass 2 clobbered hardening gate PR or opened count: count=%d prs=%+v", ckpt2.CountOpenedPRs(), ckpt2.PRs)
+		}
+
+		// Pass 3: --resume --pack all --migrate --install-gate --open-prs --max-open-prs 1.
+		// Because /pull/1 is already open (CountOpenedPRs == 1 == MaxOpenPRs), PackAll gate MUST defer!
+		rep3, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{repo},
+			StateDir:    stateDir,
+			Resume:      true,
+			Pack:        model.PackAll,
+			Migrate:     true,
+			InstallGate: true,
+			OpenPRs:     true,
+			Budget:      fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries:  1,
+			Runner:      runner,
+			Now:         clk,
+		})
+		if err != nil || rep3.HasFailures() {
+			t.Fatalf("Pass 3 (budget-capped open-prs) failed: err=%v rep=%+v", err, rep3)
+		}
+		if rc3 := findRepoCheckpoint(t, rep3.Repos, "edge-gate"); rc3.Status != fleet.RepoBudgetDeferred {
+			t.Fatalf("Pass 3 expected RepoBudgetDeferred under MaxOpenPRs=1 (already 1 open), got %+v", rc3)
+		}
+		if rep3.Usage.PRsOpened != 0 {
+			t.Fatalf("Pass 3 must not open additional PR when MaxOpenPRs=1 is full, got usage=%+v", rep3.Usage)
+		}
+
+		// Pass 4: --resume --pack all --migrate --install-gate --open-prs --max-open-prs 2.
+		// Now has budget for 1 more PR: opens /pull/2 for pqc/install-gate and accurately increments Usage.PRsOpened & CountOpenedPRs!
+		rep4, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{repo},
+			StateDir:    stateDir,
+			Resume:      true,
+			Pack:        model.PackAll,
+			Migrate:     true,
+			InstallGate: true,
+			OpenPRs:     true,
+			Budget:      fleet.Budget{MaxOpenPRs: 2},
+			MaxRetries:  1,
+			Runner:      runner,
+			Now:         clk,
+		})
+		if err != nil || rep4.HasFailures() {
+			t.Fatalf("Pass 4 (MaxOpenPRs=2 open-prs) failed: err=%v rep=%+v", err, rep4)
+		}
+		ckpt4, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatalf("LoadCheckpoint Pass 4: %v", err)
+		}
+		allGate4 := ckpt4.PRs[allKey]
+		if allGate4.Status != fleet.PRStatusOpened || allGate4.PRURL != "https://github.com/example/fleet/pull/2" {
+			t.Fatalf("Pass 4 expected PackAll gate PR opened as /pull/2, got %+v", allGate4)
+		}
+		if rep4.Usage.PRsOpened != 1 || ckpt4.CountOpenedPRs() != 2 {
+			t.Fatalf("Pass 4 expected Usage.PRsOpened=1 and CountOpenedPRs=2, got usage=%d count=%d", rep4.Usage.PRsOpened, ckpt4.CountOpenedPRs())
+		}
+		logRaw, err := os.ReadFile(ghLog)
+		if err != nil {
+			t.Fatalf("read gh.log: %v", err)
+		}
+		if !strings.Contains(string(logRaw), "--head harden/install-gate") || !strings.Contains(string(logRaw), "--head pqc/install-gate") {
+			t.Fatalf("expected both harden/install-gate and pqc/install-gate PRs in gh.log:\n%s", string(logRaw))
+		}
+	})
+
+	t.Run("upsert_pr_does_not_inherit_stale_url_or_status_across_branch_or_pack_change", func(t *testing.T) {
+		ckpt := fleet.NewCheckpoint("upsert-b11", string(policy.ProfileNSAHybrid2026), "/tmp/state", fleet.Budget{}, time.Unix(0, 0).UTC())
+		newly1, err := ckpt.UpsertPR(fleet.TrackedPR{
+			RepoID:     "svc-a",
+			StepID:     "install-gate",
+			Pack:       model.PackHardening,
+			Branch:     "harden/install-gate",
+			BaseBranch: "main",
+			PRURL:      "https://github.com/example/fleet/pull/1",
+			Status:     fleet.PRStatusOpened,
+		})
+		if err != nil || !newly1 {
+			t.Fatalf("initial UpsertPR failed: newly=%v err=%v", newly1, err)
+		}
+
+		// Different branch at same key with local_branch MUST NOT inherit opened status or /pull/1.
+		newly2, err := ckpt.UpsertPR(fleet.TrackedPR{
+			RepoID:     "svc-a",
+			StepID:     "install-gate",
+			Pack:       model.PackHardening,
+			Branch:     "pqc/install-gate",
+			BaseBranch: "main",
+			Status:     fleet.PRStatusLocalBranch,
+		})
+		if err != nil || newly2 {
+			t.Fatalf("branch-changed local UpsertPR failed: newly=%v err=%v", newly2, err)
+		}
+		got := ckpt.PRs[fleet.PRKey("svc-a", "install-gate")]
+		if got.Status != fleet.PRStatusLocalBranch || got.PRURL != "" {
+			t.Fatalf("UpsertPR leaked stale status/URL across branch change: %+v", got)
+		}
+
+		// Re-seed opened under hardening, then change pack to all with a new PR URL -> newlyOpened MUST be true!
+		if _, seedErr := ckpt.UpsertPR(fleet.TrackedPR{
+			RepoID:     "svc-a",
+			StepID:     "w1-harden-access",
+			Pack:       model.PackHardening,
+			Branch:     "harden/w1-access-controls",
+			BaseBranch: "main",
+			PRURL:      "https://github.com/example/fleet/pull/10",
+			Status:     fleet.PRStatusOpened,
+		}); seedErr != nil {
+			t.Fatalf("seed step PR: %v", seedErr)
+		}
+		newly3, err := ckpt.UpsertPR(fleet.TrackedPR{
+			RepoID:     "svc-a",
+			StepID:     "w1-harden-access",
+			Pack:       model.PackAll,
+			Branch:     "harden/w1-access-controls",
+			BaseBranch: "main",
+			PRURL:      "https://github.com/example/fleet/pull/11",
+			Status:     fleet.PRStatusOpened,
+		})
+		if err != nil || !newly3 {
+			t.Fatalf("pack-changed opened UpsertPR must return newlyOpened=true: newly=%v err=%v", newly3, err)
+		}
+		// Local branch under a different pack MUST NOT inherit opened status or /pull/11.
+		newly4, err := ckpt.UpsertPR(fleet.TrackedPR{
+			RepoID:     "svc-a",
+			StepID:     "w1-harden-access",
+			Pack:       model.PackHardening,
+			Branch:     "harden/w1-access-controls",
+			BaseBranch: "main",
+			Status:     fleet.PRStatusLocalBranch,
+		})
+		if err != nil || newly4 {
+			t.Fatalf("pack-changed local UpsertPR failed: newly=%v err=%v", newly4, err)
+		}
+		gotStep := ckpt.PRs[fleet.PRKey("svc-a", "w1-harden-access")]
+		if gotStep.Status != fleet.PRStatusLocalBranch || gotStep.PRURL != "" {
+			t.Fatalf("UpsertPR leaked stale status/URL across pack change: %+v", gotStep)
+		}
+	})
+}
+
+func TestFleetMarkdownShowsPerRepoPackOverrides(t *testing.T) {
+	rep := &fleet.Report{
+		FleetName: "mixed-fleet",
+		StateDir:  "/tmp/state",
+		Policy:    string(policy.ProfileNSAHybrid2026),
+		Pack:      model.PackPQC,
+		Summary:   fleet.Summary{TotalRepos: 2, Completed: 2},
+		Repos: []fleet.RepoCheckpoint{
+			{RepoID: "repo-a", Status: fleet.RepoCompleted, Pack: model.PackPQC},
+			{RepoID: "repo-b", Status: fleet.RepoCompleted, Pack: model.PackHardening, ResumedFromCache: true},
+		},
+	}
+	md := fleet.RenderMarkdown(rep)
+	if !strings.Contains(md, "- Pack overrides: `repo-b=hardening`\n") {
+		t.Fatalf("expected fleet markdown header to list per-repo pack override:\n%s", md)
+	}
+	if !strings.Contains(md, "| `repo-b` | `completed` | 0 (0) | 0 | 0 | - | pack=hardening; resumed from checkpoint |") {
+		t.Fatalf("expected repo-b row details to show pack=hardening override:\n%s", md)
+	}
+	if strings.Contains(md, "pack=pqc") {
+		t.Fatalf("non-overriding repo-a should not emit pack override noise:\n%s", md)
+	}
 }

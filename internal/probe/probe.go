@@ -152,6 +152,9 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 	if len(targets) == 0 {
 		return nil, errors.New("at least one probe target is required")
 	}
+	if pol.Pack != "" && !pol.Pack.IsValid() {
+		return nil, fmt.Errorf("invalid probe pack %q (valid: pqc, hardening, all)", pol.Pack)
+	}
 	if opts.Vantage != "" && !opts.Vantage.IsValid() {
 		return nil, fmt.Errorf("invalid probe vantage %q (valid: external, internal)", opts.Vantage)
 	}
@@ -169,13 +172,11 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 		opts.Concurrency = len(targets)
 	}
 
+	pack := pol.EffectivePack()
+	runPQC := pack.Includes(model.PackPQC)
+	runHardening := pack.Includes(model.PackHardening)
+
 	start := time.Now()
-	type probeOutcome struct {
-		target  Target
-		tlsRes  *verify.TLSProbeResult
-		sshRes  *SSHProbeResult
-		jwksRes *JWKSProbeResult
-	}
 	outcomes := make([]probeOutcome, len(targets))
 
 	jobs := make(chan int, len(targets))
@@ -191,25 +192,57 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 			defer wg.Done()
 			for idx := range jobs {
 				t := targets[idx]
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					outcomes[idx] = incompleteProbeOutcome(t, ctxErr)
+					continue
+				}
 				switch t.Kind {
 				case TargetTLS:
-					r := verify.ProbeTLS(ctx, t.Addr, opts.InsecureSkipVerify, opts.Timeout)
-					outcomes[idx] = probeOutcome{target: t, tlsRes: &r}
+					r := verify.ProbeTLSWithOptions(ctx, t.Addr, verify.ProbeTLSOptions{
+						InsecureSkipVerify:     opts.InsecureSkipVerify,
+						Timeout:                opts.Timeout,
+						CheckCleartextFallback: runHardening,
+					})
+					out := probeOutcome{target: t, tlsRes: &r}
+					if r.Error != "" {
+						if ctxErr := ctx.Err(); ctxErr != nil {
+							out.probeIncomplete = true
+							out.probeError = ctxErr.Error()
+						}
+					}
+					outcomes[idx] = out
 				case TargetSSH:
 					r := SSH(ctx, t.Addr, opts.Timeout)
-					outcomes[idx] = probeOutcome{target: t, sshRes: &r}
+					out := probeOutcome{target: t, sshRes: &r}
+					if r.Error != "" {
+						if ctxErr := ctx.Err(); ctxErr != nil {
+							out.probeIncomplete = true
+							out.probeError = ctxErr.Error()
+						}
+					}
+					outcomes[idx] = out
 				case TargetJWKS, TargetOIDC:
 					r := JWKS(ctx, t, opts.InsecureSkipVerify, opts.Timeout, pol)
-					outcomes[idx] = probeOutcome{target: t, jwksRes: &r}
+					out := probeOutcome{target: t, jwksRes: &r}
+					if r.Error != "" {
+						if ctxErr := ctx.Err(); ctxErr != nil {
+							out.probeIncomplete = true
+							out.probeError = ctxErr.Error()
+						}
+					}
+					outcomes[idx] = out
 				}
 			}
 		}()
 	}
 	wg.Wait()
-
-	pack := pol.EffectivePack()
-	runPQC := pack.Includes(model.PackPQC)
-	runHardening := pack.Includes(model.PackHardening)
+	if runCtxErr := ctx.Err(); runCtxErr != nil {
+		for idx, o := range outcomes {
+			if o.tlsRes == nil && o.sshRes == nil && o.jwksRes == nil {
+				outcomes[idx] = incompleteProbeOutcome(targets[idx], runCtxErr)
+			}
+		}
+	}
 
 	scan := &model.ScanResult{
 		Repo:           opts.Name,
@@ -230,6 +263,7 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 		rep.Discovered = append([]DiscoveredTarget(nil), opts.Discovered...)
 	}
 
+	discoveredByKey := indexDiscoveredByKey(opts.Discovered)
 	results := make([]Result, 0, len(outcomes))
 	for _, o := range outcomes {
 		if o.tlsRes != nil {
@@ -240,16 +274,28 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 			} else {
 				rep.Unreachable++
 			}
+			probeErr := o.probeError
+			if probeErr == "" {
+				probeErr = o.tlsRes.Error
+			}
 			results = append(results, Result{
 				Target:            o.target,
 				Reachable:         reachable,
-				TCPConnected:      o.tlsRes.TCPConnected,
+				TCPConnected:      o.tlsRes.TCPConnected || reachable,
+				DialedRemoteAddr:  o.tlsRes.DialedRemoteAddr,
 				CleartextObserved: o.tlsRes.CleartextObserved,
+				ProbeIncomplete:   o.probeIncomplete,
+				ProbeError:        probeErr,
 				Vantage:           vantage,
 				TLS:               o.tlsRes,
 			})
 			if runPQC {
-				evaluateTLSProbe(*o.tlsRes, pol, scan)
+				dt, hasDiscovered := discoveredByKey[o.target.CanonicalKey()]
+				suppressCleartextPQCError := runHardening && o.tlsRes.Error != "" &&
+					(o.tlsRes.CleartextObserved || (hasDiscovered && dt.DeclaredCleartext))
+				if !suppressCleartextPQCError {
+					evaluateTLSProbe(*o.tlsRes, pol, scan)
+				}
 			}
 		}
 		if o.sshRes != nil {
@@ -260,11 +306,18 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 			} else {
 				rep.Unreachable++
 			}
+			probeErr := o.probeError
+			if probeErr == "" {
+				probeErr = o.sshRes.Error
+			}
 			results = append(results, Result{
-				Target:    o.target,
-				Reachable: reachable,
-				Vantage:   vantage,
-				SSH:       o.sshRes,
+				Target:          o.target,
+				Reachable:       reachable,
+				TCPConnected:    reachable || sshErrorImpliesTCPConnected(*o.sshRes),
+				ProbeIncomplete: o.probeIncomplete,
+				ProbeError:      probeErr,
+				Vantage:         vantage,
+				SSH:             o.sshRes,
 			})
 			if runPQC {
 				evaluateSSHProbe(*o.sshRes, pol, scan)
@@ -278,11 +331,18 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 			} else {
 				rep.Unreachable++
 			}
+			probeErr := o.probeError
+			if probeErr == "" {
+				probeErr = o.jwksRes.Error
+			}
 			results = append(results, Result{
-				Target:    o.target,
-				Reachable: reachable,
-				Vantage:   vantage,
-				JWKS:      o.jwksRes,
+				Target:          o.target,
+				Reachable:       reachable,
+				TCPConnected:    reachable || jwksErrorImpliesTCPConnected(*o.jwksRes),
+				ProbeIncomplete: o.probeIncomplete,
+				ProbeError:      probeErr,
+				Vantage:         vantage,
+				JWKS:            o.jwksRes,
 			})
 			if runPQC {
 				evaluateJWKSProbe(*o.jwksRes, pol, scan)
@@ -302,6 +362,60 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 
 	scan.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 	return rep, nil
+}
+
+type probeOutcome struct {
+	target          Target
+	tlsRes          *verify.TLSProbeResult
+	sshRes          *SSHProbeResult
+	jwksRes         *JWKSProbeResult
+	probeIncomplete bool
+	probeError      string
+}
+
+func incompleteProbeOutcome(t Target, ctxErr error) probeOutcome {
+	errMsg := ctxErr.Error()
+	out := probeOutcome{
+		target:          t,
+		probeIncomplete: true,
+		probeError:      errMsg,
+	}
+	switch t.Kind {
+	case TargetTLS:
+		out.tlsRes = &verify.TLSProbeResult{Target: t.Addr, Error: errMsg}
+	case TargetSSH:
+		out.sshRes = &SSHProbeResult{Target: t.Addr, Error: errMsg}
+	case TargetJWKS, TargetOIDC:
+		out.jwksRes = &JWKSProbeResult{Target: t.String(), URL: "https://" + t.Addr, Error: errMsg}
+	}
+	return out
+}
+
+func sshErrorImpliesTCPConnected(r SSHProbeResult) bool {
+	if r.Banner != "" {
+		return true
+	}
+	e := strings.TrimSpace(r.Error)
+	return strings.HasPrefix(e, "read SSH ") ||
+		strings.HasPrefix(e, "write client banner:") ||
+		strings.HasPrefix(e, "SSH ") ||
+		strings.HasPrefix(e, "invalid SSH ") ||
+		strings.HasPrefix(e, "truncated SSH ") ||
+		strings.HasPrefix(e, "expected SSH_MSG_KEXINIT") ||
+		strings.HasPrefix(e, "parse ")
+}
+
+func jwksErrorImpliesTCPConnected(r JWKSProbeResult) bool {
+	e := strings.TrimSpace(r.Error)
+	return strings.Contains(e, "x509:") ||
+		strings.Contains(e, "remote error: tls:") ||
+		strings.Contains(e, "tls: ") ||
+		strings.HasPrefix(e, "HTTP ") ||
+		strings.HasPrefix(e, "parse JWKS JSON") ||
+		strings.HasPrefix(e, "parse OIDC discovery JSON") ||
+		strings.HasPrefix(e, "OIDC discovery document") ||
+		strings.HasPrefix(e, "JWKS document contains no keys") ||
+		strings.HasPrefix(e, "response from ")
 }
 
 func deduplicateAndSortProbeFindings(in []model.Finding) []model.Finding {

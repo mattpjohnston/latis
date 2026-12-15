@@ -523,7 +523,12 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 		c.PRs = map[string]TrackedPR{}
 	}
 	prev, existed := c.PRs[pr.Key]
+	sameContext := false
 	if existed {
+		sameBranch := pr.Branch == "" || prev.Branch == "" || pr.Branch == prev.Branch
+		samePack := pr.Pack == "" || effectivePack(prev.Pack) == effectivePack(pr.Pack)
+		sameContext = sameBranch && samePack
+
 		if pr.RepoPath == "" {
 			pr.RepoPath = prev.RepoPath
 		}
@@ -545,23 +550,25 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 		if pr.BaseBranch == "" {
 			pr.BaseBranch = prev.BaseBranch
 		}
-		if pr.CommitSHA == "" {
-			pr.CommitSHA = prev.CommitSHA
-		}
-		if pr.VerifiedTreeSHA == "" {
-			pr.VerifiedTreeSHA = prev.VerifiedTreeSHA
-		}
-		if pr.PRURL == "" && prev.PRURL != "" {
-			pr.PRURL = prev.PRURL
-		}
-		if prev.Status == PRStatusOpened && pr.Status == PRStatusLocalBranch {
-			pr.Status = PRStatusOpened
+		if sameContext {
+			if pr.CommitSHA == "" {
+				pr.CommitSHA = prev.CommitSHA
+			}
+			if pr.VerifiedTreeSHA == "" {
+				pr.VerifiedTreeSHA = prev.VerifiedTreeSHA
+			}
+			if pr.PRURL == "" && prev.PRURL != "" {
+				pr.PRURL = prev.PRURL
+			}
+			if prev.Status == PRStatusOpened && pr.Status == PRStatusLocalBranch {
+				pr.Status = PRStatusOpened
+			}
 		}
 	}
 	if pr.Status == PRStatusOpened && strings.TrimSpace(pr.PRURL) == "" {
 		return false, errors.New("tracked PR with status=opened requires non-empty pr_url")
 	}
-	wasOpened := existed && prev.Status == PRStatusOpened
+	wasOpened := existed && sameContext && prev.Status == PRStatusOpened
 	c.PRs[pr.Key] = pr
 	return pr.Status == PRStatusOpened && !wasOpened, nil
 }

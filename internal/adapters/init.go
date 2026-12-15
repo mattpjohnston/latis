@@ -14,7 +14,7 @@ import (
 // Default release coordinates interpolated into generated CI workflows.
 const (
 	DefaultReleaseRepo    = "mattpjohnston/latis"
-	DefaultReleaseVersion = "0.1.0-rc.1"
+	DefaultReleaseVersion = "0.3.0-rc.1"
 )
 
 //go:embed templates/*
@@ -77,8 +77,9 @@ func Init(repoRoot string, target string) ([]string, error) {
 }
 
 // InitForPack generates thin, zero-duplication adapter files for target tailored to pack ("pqc", "hardening", or "all").
+// Hardening-only CI gates are written to dedicated workflow files so an existing PQC downgrade gate is never overwritten.
 func InitForPack(repoRoot string, target string, pack string) ([]string, error) {
-	diffFlags, err := diffFlagsForPack(pack)
+	normPack, diffFlags, err := diffFlagsForPack(pack)
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +120,7 @@ func InitForPack(repoRoot string, target string, pack string) ([]string, error) 
 
 	for _, cur := range targets {
 		prefix, hasSkills := targetSkillPrefix[cur]
-		files, hasFiles := targetFiles[cur]
+		files, hasFiles := targetFilesForPack(cur, normPack)
 		if !hasSkills && !hasFiles {
 			return written, fmt.Errorf("unknown adapter target %q (valid: %s)", cur, strings.Join(ValidTargets, ", "))
 		}
@@ -153,15 +154,32 @@ func InitForPack(repoRoot string, target string, pack string) ([]string, error) 
 	return written, nil
 }
 
-func diffFlagsForPack(pack string) (string, error) {
+func targetFilesForPack(target, normPack string) ([]fileMapping, bool) {
+	if normPack == "hardening" {
+		switch target {
+		case "github-actions":
+			return []fileMapping{
+				{tmpl: "templates/github-actions-hardening-gate.yml", dest: ".github/workflows/latis-hardening-gate.yml"},
+			}, true
+		case "gitlab":
+			return []fileMapping{
+				{tmpl: "templates/gitlab-hardening-gate.yml", dest: ".gitlab/latis-hardening-gate.yml"},
+			}, true
+		}
+	}
+	files, ok := targetFiles[target]
+	return files, ok
+}
+
+func diffFlagsForPack(pack string) (string, string, error) {
 	switch strings.ToLower(strings.TrimSpace(pack)) {
 	case "", "pqc":
-		return "--fail-on-compat", nil
+		return "pqc", "--fail-on-compat", nil
 	case "hardening":
-		return "--pack hardening", nil
+		return "hardening", "--pack hardening", nil
 	case "all":
-		return "--pack all --fail-on-compat", nil
+		return "all", "--pack all --fail-on-compat", nil
 	default:
-		return "", fmt.Errorf("unknown adapter pack %q (valid: pqc, hardening, all)", pack)
+		return "", "", fmt.Errorf("unknown adapter pack %q (valid: pqc, hardening, all)", pack)
 	}
 }

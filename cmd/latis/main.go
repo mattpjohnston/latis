@@ -516,12 +516,27 @@ func runPlan(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
+	packExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "pack" {
+			packExplicit = true
+		}
+	})
 
 	var scanRes *model.ScanResult
 	if *inputPath != "" {
 		loaded, loadErr := loadScanInput(*inputPath)
 		if loadErr != nil {
 			return 1, loadErr
+		}
+		if packExplicit {
+			inputPack := loaded.Pack
+			if inputPack == "" {
+				inputPack = model.PackPQC
+			}
+			if inputPack != pack {
+				return 2, fmt.Errorf("--pack %q conflicts with --input %s (recorded pack %q); omit --pack or re-run `latis scan --pack %s`", pack, *inputPath, inputPack, pack)
+			}
 		}
 		scanRes = loaded
 	} else {
@@ -587,7 +602,7 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 	maxRetries := fs.Int("max-retries", migrate.DefaultMaxRetries, "maximum retries per step before plateau stop")
 	agentTimeout := fs.Duration("agent-timeout", migrate.DefaultAgentTimeout, "per-attempt timeout for each agent invocation")
 	openPRs := fs.Bool("open-prs", false, "open pull requests with `gh pr create --base <step.BaseBranch>` only on verified steps")
-	installGate := fs.Bool("install-gate", false, "install the Latis PR downgrade gate via `latis init` on branch pqc/install-gate")
+	installGate := fs.Bool("install-gate", false, "install the Latis PR downgrade gate via latis init on pack-aware branch (pqc/install-gate or harden/install-gate)")
 	agent := fs.String("agent", "auto", "agent runner (auto | claude | codex | opencode | agy | pi | byok | openai | anthropic)")
 	agentCmd := fs.String("agent-cmd", "", "custom agent command template (placeholders: {prompt_file}, {prompt}, {repo}, {step}, {wave}, {branch}, {base}, {model})")
 	modelName := fs.String("model", "", "optional model override for the agent runner or BYOK API")
@@ -968,7 +983,7 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		maxRetries := fs.Int("max-retries", migrate.DefaultMaxRetries, "maximum retries per migration step before plateau stop")
 		agentTimeout := fs.Duration("agent-timeout", migrate.DefaultAgentTimeout, "per-attempt timeout for each agent invocation")
 		openPRs := fs.Bool("open-prs", false, "open pull requests with gh pr create on verified migration steps")
-		installGate := fs.Bool("install-gate", false, "install the Latis PR downgrade gate on pqc/install-gate per migrated repo")
+		installGate := fs.Bool("install-gate", false, "install the Latis PR downgrade gate on pack-aware branch (pqc/install-gate or harden/install-gate) per migrated repo")
 		agent := fs.String("agent", "auto", "agent runner (auto | claude | codex | opencode | agy | pi | byok | openai | anthropic)")
 		agentCmd := fs.String("agent-cmd", "", "custom agent command template (placeholders: {prompt_file}, {prompt}, {repo}, {step}, {wave}, {branch}, {base}, {model})")
 		modelName := fs.String("model", "", "optional model override for the agent runner or BYOK API")

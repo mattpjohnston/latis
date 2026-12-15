@@ -26,6 +26,23 @@ import (
 
 const installGateStepID = "install-gate"
 
+func installGateStepIDForPack(pack model.PackID) string {
+	switch effectivePack(pack) {
+	case model.PackHardening, model.PackAll:
+		return installGateStepID + ":" + string(effectivePack(pack))
+	default:
+		return installGateStepID
+	}
+}
+
+func isInstallGateStepID(stepID string) bool {
+	return stepID == installGateStepID || strings.HasPrefix(stepID, installGateStepID+":")
+}
+
+func installGatePRKey(repoID string, pack model.PackID) string {
+	return PRKey(repoID, installGateStepIDForPack(pack))
+}
+
 func installGateBranchForPack(pack model.PackID) string {
 	if pack == model.PackHardening {
 		return "harden/install-gate"
@@ -668,7 +685,7 @@ func canSkipRepoForRun(ctx context.Context, ckpt *Checkpoint, tgt RepoTarget, he
 	if opts.Migrate && !opts.DryRun && prev.PlanSteps > 0 {
 		matchingNonGatePRs := 0
 		for _, pr := range ckpt.PRs {
-			if pr.RepoID != tgt.ID || pr.StepID == installGateStepID {
+			if pr.RepoID != tgt.ID || isInstallGateStepID(pr.StepID) {
 				continue
 			}
 			if !trackedPRMatchesContext(pr, tgt.Policy, wantPack, headSHA) {
@@ -689,7 +706,7 @@ func canSkipRepoForRun(ctx context.Context, ckpt *Checkpoint, tgt RepoTarget, he
 			return false
 		}
 		if opts.InstallGate {
-			gateKey := PRKey(tgt.ID, installGateStepID)
+			gateKey := installGatePRKey(tgt.ID, wantPack)
 			wantGateBranch := installGateBranchForPack(wantPack)
 			prevGate, ok := ckpt.PRs[gateKey]
 			if !ok ||
@@ -879,7 +896,7 @@ func executeBudgetedRepoMigration(
 		}
 	}
 
-	gateKey := PRKey(tgt.ID, installGateStepID)
+	gateKey := installGatePRKey(tgt.ID, wantPack)
 	if !opts.InstallGate || opts.DryRun {
 		gateHandled = true
 	} else if resumed {
@@ -907,7 +924,7 @@ func executeBudgetedRepoMigration(
 	if !gateHandled && hasInWaveStep {
 		if opts.OpenPRs && opts.Budget.MaxOpenPRs > 0 {
 			prevGate, existed := ckpt.PRs[gateKey]
-			alreadyOpened := existed && prevGate.Status == PRStatusOpened && prevGate.Branch == wantGateBranch
+			alreadyOpened := existed && prevGate.Status == PRStatusOpened && prevGate.Branch == wantGateBranch && effectivePack(prevGate.Pack) == wantPack
 			if !alreadyOpened && (ckpt.CountOpenedPRs() >= opts.Budget.MaxOpenPRs || ckpt.Usage.PRsOpened >= opts.Budget.MaxOpenPRs) {
 				return nil, RepoBudgetDeferred, false, "", nil
 			}
@@ -940,7 +957,7 @@ func executeBudgetedRepoMigration(
 		gateStatus := PRStatusLocalBranch
 		if strings.TrimSpace(gateRep.InstallGatePRURL) != "" {
 			gateStatus = PRStatusOpened
-		} else if prevGate, existed := ckpt.PRs[gateKey]; existed && prevGate.Status == PRStatusOpened {
+		} else if prevGate, existed := ckpt.PRs[gateKey]; existed && prevGate.Status == PRStatusOpened && prevGate.Branch == gateBranch && effectivePack(prevGate.Pack) == wantPack {
 			gateStatus = PRStatusOpened
 		}
 		newlyOpened, upErr := ckpt.UpsertPR(TrackedPR{
@@ -949,7 +966,7 @@ func executeBudgetedRepoMigration(
 			Policy:        tgt.Policy,
 			Pack:          wantPack,
 			BaseCommitSHA: headSHA,
-			StepID:        installGateStepID,
+			StepID:        installGateStepIDForPack(wantPack),
 			Wave:          0,
 			Branch:        gateBranch,
 			BaseBranch:    tgt.BaseBranch,
@@ -1002,7 +1019,7 @@ func executeBudgetedRepoMigration(
 		if opts.OpenPRs && !opts.DryRun && opts.Budget.MaxOpenPRs > 0 {
 			key := PRKey(tgt.ID, step.ID)
 			prev, existed := ckpt.PRs[key]
-			alreadyOpened := existed && prev.Status == PRStatusOpened
+			alreadyOpened := existed && prev.Status == PRStatusOpened && prev.Branch == step.Branch && effectivePack(prev.Pack) == wantPack
 			if !alreadyOpened && (ckpt.CountOpenedPRs() >= opts.Budget.MaxOpenPRs || ckpt.Usage.PRsOpened >= opts.Budget.MaxOpenPRs) {
 				deferredAny = true
 				break
@@ -1062,7 +1079,7 @@ func executeBudgetedRepoMigration(
 				prStatus := PRStatusLocalBranch
 				if strings.TrimSpace(sr.PRURL) != "" {
 					prStatus = PRStatusOpened
-				} else if prev, existed := ckpt.PRs[key]; existed && prev.Status == PRStatusOpened {
+				} else if prev, existed := ckpt.PRs[key]; existed && prev.Status == PRStatusOpened && prev.Branch == sr.Branch && effectivePack(prev.Pack) == wantPack {
 					prStatus = PRStatusOpened
 				}
 				newlyOpened, upErr := ckpt.UpsertPR(TrackedPR{

@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"net/netip"
 	"os"
 	"path"
 	"path/filepath"
@@ -59,12 +60,13 @@ var (
 
 // DiscoveredTarget records a live network endpoint discovered from repository configuration or IaC.
 type DiscoveredTarget struct {
-	Target           Target              `json:"target"`
-	SourceFile       string              `json:"source_file"`
-	SourceKind       string              `json:"source_kind"` // nginx | haproxy | envoy | traefik | k8s-ingress | terraform | cloudformation | ssh | jwks
-	Line             int                 `json:"line,omitempty"`
-	DeclaredExposure model.ExposureClass `json:"declared_exposure,omitempty"`
-	ExposureLayer    string              `json:"exposure_layer,omitempty"` // transport | http-acl (defaults to transport)
+	Target            Target              `json:"target"`
+	SourceFile        string              `json:"source_file"`
+	SourceKind        string              `json:"source_kind"` // nginx | haproxy | envoy | traefik | k8s-ingress | terraform | cloudformation | ssh | jwks
+	Line              int                 `json:"line,omitempty"`
+	DeclaredExposure  model.ExposureClass `json:"declared_exposure,omitempty"`
+	ExposureLayer     string              `json:"exposure_layer,omitempty"` // transport | http-acl (defaults to transport)
+	DeclaredCleartext bool                `json:"declared_cleartext,omitempty"`
 }
 
 // DiscoverOptions configures pack-aware repository endpoint discovery.
@@ -347,6 +349,33 @@ func buildDiscoveredTarget(kind TargetKind, rawHost, rawPort, relPath, sourceKin
 	}, true
 }
 
+var deniedMetadataIPs = []netip.Addr{
+	netip.MustParseAddr("169.254.169.254"), // AWS/GCP/Azure/DO/Oracle IPv4 IMDS
+	netip.MustParseAddr("fd00:ec2::254"),   // AWS EC2 IPv6 IMDS
+	netip.MustParseAddr("100.100.100.200"), // Alibaba Cloud IMDS
+}
+
+func isDeniedMetadataIP(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	unmapped := addr.Unmap()
+	for _, blocked := range deniedMetadataIPs {
+		if unmapped == blocked {
+			return true
+		}
+	}
+	return false
+}
+
+func isDeniedMetadataHost(host string) bool {
+	if isBlockedIMDSHostname(host) {
+		return true
+	}
+	return strings.HasSuffix(host, ".metadata.google.internal") ||
+		strings.HasSuffix(host, ".metadata.goog")
+}
+
 func normalizeDiscoveredHost(raw string) (string, bool) {
 	s := strings.TrimSpace(raw)
 	s = strings.Trim(s, "\"'`")
@@ -371,9 +400,18 @@ func normalizeDiscoveredHost(raw string) (string, bool) {
 	if s == "_" || s == "localhost" || s == "localhost.localdomain" || s == "ip6-localhost" || s == "ip6-loopback" || strings.HasSuffix(s, ".localhost") {
 		return "", false
 	}
+	if isDeniedMetadataHost(s) {
+		return "", false
+	}
 	if ip := net.ParseIP(s); ip != nil {
 		if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
 			return "", false
+		}
+		if addr, ok := netip.AddrFromSlice(ip); ok {
+			unmapped := addr.Unmap()
+			if unmapped.IsLoopback() || unmapped.IsUnspecified() || unmapped.IsLinkLocalUnicast() || unmapped.IsLinkLocalMulticast() || unmapped.IsMulticast() || isDeniedMetadataIP(unmapped) {
+				return "", false
+			}
 		}
 		return ip.String(), true
 	}
@@ -600,7 +638,13 @@ func extractNginxServerBlock(block crossplane.Directives, relPath string, includ
 	case hasSSLConfig:
 		appendPorts([]string{"443"})
 	}
+	plainPortSet := map[string]bool{}
 	if includeCleartext && len(plainPorts) > 0 && !nginxServerRedirectsToHTTPS(block) {
+		for _, p := range plainPorts {
+			if !addedPort[p] {
+				plainPortSet[p] = true
+			}
+		}
 		appendPorts(plainPorts)
 	}
 	if len(probePorts) == 0 {
@@ -612,6 +656,7 @@ func extractNginxServerBlock(block crossplane.Directives, relPath string, includ
 	for _, sn := range serverNames {
 		for _, port := range probePorts {
 			if dt, ok := buildDiscoveredTarget(TargetTLS, sn.host, port, relPath, "nginx", sn.line); ok {
+				dt.DeclaredCleartext = plainPortSet[port]
 				switch {
 				case portHasPrivateListen[port] && !portHasPublicListen[port]:
 					dt.DeclaredExposure = model.ExposurePrivate
@@ -1704,7 +1749,10 @@ func isIdentChar(b byte) bool {
 
 // --- 5. Kubernetes Ingress extractor (yaml/v3) ---
 
-const k8sIngressNginxController = "k8s.io/ingress-nginx"
+const (
+	k8sIngressNginxController = "k8s.io/ingress-nginx"
+	k8sIngressALBController   = "ingress.k8s.aws/alb"
+)
 
 func extractK8sIngressTargets(relPath string, data []byte) []DiscoveredTarget {
 	docs := parseDiscoverYAMLDocs(data)
@@ -1837,9 +1885,11 @@ func extractK8sIngressNode(root *yaml.Node, relPath string, ingressClasses map[s
 func classifyK8sIngressExposure(root, spec *yaml.Node, ingressClasses map[string]string) (model.ExposureClass, string) {
 	meta := yamlMapVal(root, "metadata")
 	annotations := yamlMapVal(meta, "annotations")
+	specClassName, _ := yamlPlainString(yamlMapVal(spec, "ingressClassName"))
 
 	transportPrivate := false
 	transportPublic := false
+	albSchemeInternal := false
 	httpACLPrivate := false
 	classAnnotationPrivate := false
 	classAnnotationName := ""
@@ -1859,7 +1909,14 @@ func classifyK8sIngressExposure(root, spec *yaml.Node, ingressClasses map[string
 			valLower := strings.ToLower(strings.TrimSpace(val))
 
 			switch keyLower {
-			case "alb.ingress.kubernetes.io/scheme", "service.beta.kubernetes.io/aws-load-balancer-scheme":
+			case "alb.ingress.kubernetes.io/scheme":
+				switch valLower {
+				case "internal":
+					albSchemeInternal = true
+				case "internet-facing":
+					transportPublic = true
+				}
+			case "service.beta.kubernetes.io/aws-load-balancer-scheme":
 				switch valLower {
 				case "internal":
 					transportPrivate = true
@@ -1907,6 +1964,14 @@ func classifyK8sIngressExposure(root, spec *yaml.Node, ingressClasses map[string
 		}
 	}
 
+	// Ignore alb.ingress.kubernetes.io/scheme: internal when an explicit non-ALB ingress
+	// controller class is declared (e.g. nginx, haproxy, traefik, gce, or a same-file
+	// IngressClass targeting a non-ALB controller) so dead ALB annotations cannot mask
+	// public exposure.
+	if albSchemeInternal && !hasExplicitNonALBIngressClass(specClassName, classAnnotationName, ingressClasses) {
+		transportPrivate = true
+	}
+
 	// Explicit transport-layer LB annotations take precedence over ingressClassName / ingress.class heuristics
 	// and prevent non-NGINX public cloud controllers (e.g. internet-facing ALB) from being masked by ignored NGINX ACLs.
 	if transportPrivate {
@@ -1916,7 +1981,6 @@ func classifyK8sIngressExposure(root, spec *yaml.Node, ingressClasses map[string
 		return model.ExposurePublic, ExposureLayerTransport
 	}
 
-	specClassName, _ := yamlPlainString(yamlMapVal(spec, "ingressClassName"))
 	if hasPrivateIdentifierToken(specClassName) {
 		return model.ExposurePrivate, ExposureLayerTransport
 	}
@@ -1927,6 +1991,37 @@ func classifyK8sIngressExposure(root, spec *yaml.Node, ingressClasses map[string
 		return model.ExposurePrivate, ExposureLayerHTTPACL
 	}
 	return "", ExposureLayerTransport
+}
+
+func hasExplicitNonALBIngressClass(specClassName, classAnnotationName string, ingressClasses map[string]string) bool {
+	if specClass := strings.ToLower(strings.TrimSpace(specClassName)); specClass != "" {
+		if isExplicitNonALBIngressClass(specClass, ingressClasses) {
+			return true
+		}
+	}
+	if annotClass := strings.ToLower(strings.TrimSpace(classAnnotationName)); annotClass != "" {
+		if isExplicitNonALBIngressClass(annotClass, ingressClasses) {
+			return true
+		}
+	}
+	return false
+}
+
+func isExplicitNonALBIngressClass(className string, ingressClasses map[string]string) bool {
+	if controller, defined := ingressClasses[className]; defined {
+		return controller != k8sIngressALBController
+	}
+	tokens := strings.FieldsFunc(className, func(r rune) bool {
+		return r == '-' || r == '_' || r == '.' || r == '/'
+	})
+	for _, tok := range tokens {
+		switch tok {
+		case "nginx", "haproxy", "traefik", "gce", "gke", "kong", "istio", "envoy",
+			"contour", "ambassador", "emissary", "gloo", "cilium", "caddy", "apisix", "bigip":
+			return true
+		}
+	}
+	return false
 }
 
 func isVerifiedK8sNGINXIngress(specClassName, classAnnotationName string, ingressClasses map[string]string) bool {

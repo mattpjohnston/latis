@@ -334,11 +334,21 @@ func RenderMarkdown(r *Report) string {
 			mode = "migrate"
 		}
 	}
+	fleetPack := effectivePack(r.Pack)
+	packOverrides := []string{}
+	for _, repo := range r.Repos {
+		if repo.Pack != "" && effectivePack(repo.Pack) != fleetPack {
+			packOverrides = append(packOverrides, fmt.Sprintf("`%s=%s`", repo.RepoID, effectivePack(repo.Pack)))
+		}
+	}
 	fmt.Fprintf(&b, "# Latis Fleet Report (%s)\n\n", mode)
 	fmt.Fprintf(&b, "- Fleet: `%s`\n", r.FleetName)
 	fmt.Fprintf(&b, "- Policy: `%s`\n", r.Policy)
 	if r.Pack != "" && r.Pack != model.PackPQC {
 		fmt.Fprintf(&b, "- Pack: `%s`\n", r.Pack)
+	}
+	if len(packOverrides) > 0 {
+		fmt.Fprintf(&b, "- Pack overrides: %s\n", strings.Join(packOverrides, ", "))
 	}
 	fmt.Fprintf(&b, "- State directory: `%s`\n", r.StateDir)
 	fmt.Fprintf(&b, "- Repositories: %d total (%d completed, %d resumed, %d budget-deferred, %d plateau, %d failed)\n",
@@ -389,6 +399,14 @@ func RenderMarkdown(r *Report) string {
 		}
 		if detail == "" && repo.Status == RepoBudgetDeferred {
 			detail = "deferred by wave/step/PR budget"
+		}
+		if repo.Pack != "" && effectivePack(repo.Pack) != fleetPack {
+			overrideNote := fmt.Sprintf("pack=%s", effectivePack(repo.Pack))
+			if detail == "" {
+				detail = overrideNote
+			} else {
+				detail = overrideNote + "; " + detail
+			}
 		}
 		fmt.Fprintf(&b, "| `%s` | `%s` | %s | %d | %d | %s | %s |\n",
 			repo.RepoID, repo.Status, findingsCol, endpoints, repo.PlanSteps, migCol, detail)

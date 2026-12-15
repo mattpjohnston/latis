@@ -43,6 +43,7 @@ type CertSummary struct {
 type TLSProbeResult struct {
 	Target                  string        `json:"target"`
 	TCPConnected            bool          `json:"tcp_connected,omitempty"`
+	DialedRemoteAddr        string        `json:"dialed_remote_addr,omitempty"`
 	CleartextObserved       bool          `json:"cleartext_observed,omitempty"`
 	TLSVersion              string        `json:"tls_version"`
 	CipherSuite             string        `json:"cipher_suite"`
@@ -88,10 +89,29 @@ type Report struct {
 	LoopbackClassic *TLSProbeResult   `json:"loopback_classical_downgrade,omitempty"`
 }
 
+// ProbeTLSOptions configures native Go TLS wire probing behavior.
+type ProbeTLSOptions struct {
+	InsecureSkipVerify bool
+	Timeout            time.Duration
+	// CheckCleartextFallback enables bounded HTTP cleartext detection after a TLS
+	// handshake failure. Defaults to false so PQC-only probes preserve wire behavior.
+	CheckCleartextFallback bool
+}
+
 // ProbeTLS performs a native Go TLS 1.3 handshake against host:port using hybrid ML-KEM,
 // captures the full peer certificate chain, and runs classical-only and TLS 1.2 downgrade
 // probes to determine ground-truth fallback posture on the wire.
 func ProbeTLS(ctx context.Context, target string, insecureSkipVerify bool, timeout time.Duration) TLSProbeResult {
+	return ProbeTLSWithOptions(ctx, target, ProbeTLSOptions{
+		InsecureSkipVerify:     insecureSkipVerify,
+		Timeout:                timeout,
+		CheckCleartextFallback: true,
+	})
+}
+
+// ProbeTLSWithOptions performs a native Go TLS 1.3 handshake against host:port using opts.
+// Cleartext HTTP fallback verification runs only when opts.CheckCleartextFallback is true.
+func ProbeTLSWithOptions(ctx context.Context, target string, opts ProbeTLSOptions) TLSProbeResult {
 	if !strings.Contains(target, ":") {
 		target += ":443"
 	}
@@ -99,8 +119,8 @@ func ProbeTLS(ctx context.Context, target string, insecureSkipVerify bool, timeo
 
 	pqcCfg := &tls.Config{
 		ServerName:         host,
-		InsecureSkipVerify: insecureSkipVerify, //nolint:gosec // probe mode for internal or self-signed staging endpoints
-		MinVersion:         tls.VersionTLS12,   // latis-exempt: probe must connect to legacy TLS 1.2 endpoints to diagnose them
+		InsecureSkipVerify: opts.InsecureSkipVerify, //nolint:gosec // probe mode for internal or self-signed staging endpoints
+		MinVersion:         tls.VersionTLS12,        // latis-exempt: probe must connect to legacy TLS 1.2 endpoints to diagnose them
 		CurvePreferences: []tls.CurveID{
 			tls.X25519MLKEM768,
 			tls.SecP384r1MLKEM1024,
@@ -111,24 +131,38 @@ func ProbeTLS(ctx context.Context, target string, insecureSkipVerify bool, timeo
 
 	dialCtx := ctx
 	var cancel context.CancelFunc
-	if timeout > 0 {
-		dialCtx, cancel = context.WithTimeout(ctx, timeout)
+	if opts.Timeout > 0 {
+		dialCtx, cancel = context.WithTimeout(ctx, opts.Timeout)
 		defer cancel()
 	}
 
-	tcpConn, err := (&net.Dialer{Timeout: timeout}).DialContext(dialCtx, "tcp", target)
+	// Pass the parent ctx to net.Dialer so per-target SYN timeouts surface as net i/o timeouts
+	// rather than context.DeadlineExceeded while still honoring parent context cancellation/deadlines.
+	tcpConn, err := (&net.Dialer{Timeout: opts.Timeout}).DialContext(ctx, "tcp", target)
 	if err != nil {
 		return TLSProbeResult{Target: target, Error: err.Error()}
+	}
+	remoteAddr := ""
+	if ra := tcpConn.RemoteAddr(); ra != nil {
+		remoteAddr = ra.String()
 	}
 	fc := newFlightCountingConn(tcpConn)
 	conn := tls.Client(fc, pqcCfg)
 	if hsErr := conn.HandshakeContext(dialCtx); hsErr != nil {
 		_ = conn.Close()
 		flight := fc.StopAndSnapshot()
-		cleartext := detectCleartextAfterTLSFailure(ctx, dialCtx, target, host, timeout, hsErr, flight.ServerFlightBytes)
+		cleartext := false
+		if opts.CheckCleartextFallback {
+			cleartextDialAddr := target
+			if remoteAddr != "" {
+				cleartextDialAddr = remoteAddr
+			}
+			cleartext = detectCleartextAfterTLSFailure(ctx, dialCtx, cleartextDialAddr, host, opts.Timeout, hsErr, flight.ServerFlightBytes)
+		}
 		return TLSProbeResult{
 			Target:            target,
 			TCPConnected:      true,
+			DialedRemoteAddr:  remoteAddr,
 			CleartextObserved: cleartext,
 			Error:             hsErr.Error(),
 		}
@@ -143,6 +177,7 @@ func ProbeTLS(ctx context.Context, target string, insecureSkipVerify bool, timeo
 	res := TLSProbeResult{
 		Target:                  target,
 		TCPConnected:            true,
+		DialedRemoteAddr:        remoteAddr,
 		TLSVersion:              tls.VersionName(st.Version),
 		CipherSuite:             tls.CipherSuiteName(st.CipherSuite),
 		NegotiatedGroup:         st.CurveID.String(),
@@ -203,10 +238,10 @@ func ProbeTLS(ctx context.Context, target string, insecureSkipVerify bool, timeo
 	}
 
 	classicDialer := &tls.Dialer{
-		NetDialer: &net.Dialer{Timeout: timeout},
+		NetDialer: &net.Dialer{Timeout: opts.Timeout},
 		Config: &tls.Config{
 			ServerName:         host,
-			InsecureSkipVerify: insecureSkipVerify,                       //nolint:gosec // probe mode for internal or self-signed staging endpoints
+			InsecureSkipVerify: opts.InsecureSkipVerify,                  //nolint:gosec // probe mode for internal or self-signed staging endpoints
 			MinVersion:         tls.VersionTLS12,                         // latis-exempt: probe must connect to legacy TLS 1.2 endpoints to diagnose them
 			CurvePreferences:   []tls.CurveID{tls.X25519, tls.CurveP256}, // latis-exempt: intentional classical-only fallback probe
 		},
@@ -217,12 +252,12 @@ func ProbeTLS(ctx context.Context, target string, insecureSkipVerify bool, timeo
 	}
 
 	tls12Dialer := &tls.Dialer{
-		NetDialer: &net.Dialer{Timeout: timeout},
+		NetDialer: &net.Dialer{Timeout: opts.Timeout},
 		Config: &tls.Config{
 			ServerName:         host,
-			InsecureSkipVerify: insecureSkipVerify, //nolint:gosec // probe mode for internal or self-signed staging endpoints
-			MinVersion:         tls.VersionTLS12,   // latis-exempt: intentional TLS 1.2 downgrade probe
-			MaxVersion:         tls.VersionTLS12,   // latis-exempt: intentional TLS 1.2 downgrade probe
+			InsecureSkipVerify: opts.InsecureSkipVerify, //nolint:gosec // probe mode for internal or self-signed staging endpoints
+			MinVersion:         tls.VersionTLS12,        // latis-exempt: intentional TLS 1.2 downgrade probe
+			MaxVersion:         tls.VersionTLS12,        // latis-exempt: intentional TLS 1.2 downgrade probe
 		},
 	}
 	if c3, err3 := tls12Dialer.DialContext(ctx, "tcp", target); err3 == nil {

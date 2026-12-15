@@ -51,11 +51,24 @@ type Result struct {
 	Target            Target                 `json:"target"`
 	Reachable         bool                   `json:"reachable"`
 	TCPConnected      bool                   `json:"tcp_connected,omitempty"`
+	DialedRemoteAddr  string                 `json:"dialed_remote_addr,omitempty"`
 	CleartextObserved bool                   `json:"cleartext_observed,omitempty"`
+	ProbeIncomplete   bool                   `json:"probe_incomplete,omitempty"`
+	ProbeError        string                 `json:"probe_error,omitempty"`
 	Vantage           Vantage                `json:"vantage,omitempty"`
 	TLS               *verify.TLSProbeResult `json:"tls,omitempty"`
 	SSH               *SSHProbeResult        `json:"ssh,omitempty"`
 	JWKS              *JWKSProbeResult       `json:"jwks,omitempty"`
+}
+
+var nonPublicPrivateSpacePrefixes = []netip.Prefix{
+	netip.MustParsePrefix("10.0.0.0/8"),     // RFC 1918
+	netip.MustParsePrefix("172.16.0.0/12"),  // RFC 1918
+	netip.MustParsePrefix("192.168.0.0/16"), // RFC 1918
+	netip.MustParsePrefix("100.64.0.0/10"),  // RFC 6598 CGNAT / private mesh
+	netip.MustParsePrefix("169.254.0.0/16"), // IPv4 link-local
+	netip.MustParsePrefix("fc00::/7"),       // RFC 4193 ULA
+	netip.MustParsePrefix("fe80::/10"),      // IPv6 link-local
 }
 
 var privateExposurePrefixes = []netip.Prefix{
@@ -83,14 +96,7 @@ var privateHostnameSuffixes = []string{
 	".cluster.local",
 }
 
-// DiffExposure compares discovered IaC/proxy exposure declarations against live wire probe results
-// and emits LATIS-HARD-004 findings when live reachability drifts from declared posture or exposes
-// unencrypted cleartext endpoints.
-func DiffExposure(discovered []DiscoveredTarget, results []Result, pol policy.Policy) []model.Finding {
-	if !pol.EffectivePack().Includes(model.PackHardening) {
-		return nil
-	}
-
+func indexDiscoveredByKey(discovered []DiscoveredTarget) map[string]DiscoveredTarget {
 	discoveredByKey := make(map[string]DiscoveredTarget, len(discovered))
 	for _, dt := range discovered {
 		key := dt.Target.CanonicalKey()
@@ -104,6 +110,18 @@ func DiffExposure(discovered []DiscoveredTarget, results []Result, pol policy.Po
 		}
 		discoveredByKey[key] = dt
 	}
+	return discoveredByKey
+}
+
+// DiffExposure compares discovered IaC/proxy exposure declarations against live wire probe results
+// and emits LATIS-HARD-004 findings when live reachability drifts from declared posture or exposes
+// unencrypted cleartext endpoints.
+func DiffExposure(discovered []DiscoveredTarget, results []Result, pol policy.Policy) []model.Finding {
+	if !pol.EffectivePack().Includes(model.PackHardening) {
+		return nil
+	}
+
+	discoveredByKey := indexDiscoveredByKey(discovered)
 
 	type driftKey struct {
 		file string
@@ -147,7 +165,7 @@ func DiffExposure(discovered []DiscoveredTarget, results []Result, pol policy.Po
 			resKind = TargetTLS
 		}
 
-		// Case 2a: Cleartext exposure on a TLS target — evaluate BEFORE skipping !res.Reachable
+		// Case 2a: Cleartext exposure on a TLS target — evaluate BEFORE skipping !transportReachable
 		// because a live cleartext HTTP listener fails the TLS handshake while positively answering
 		// plaintext HTTP on the wire.
 		tcpConnected := res.TCPConnected || (res.TLS != nil && res.TLS.TCPConnected)
@@ -172,34 +190,73 @@ func DiffExposure(discovered []DiscoveredTarget, results []Result, pol policy.Po
 			})
 		}
 
-		if !res.Reachable {
+		isExternalTransportPrivate := hasDiscovered &&
+			dt.DeclaredExposure == model.ExposurePrivate &&
+			effectiveExposureLayer(dt.ExposureLayer) == ExposureLayerTransport &&
+			res.Vantage.Effective() == VantageExternal
+
+		transportReachable := res.Reachable || tcpConnected
+		if !transportReachable {
+			// Fail closed when context deadline or cancellation prevents completing exposure
+			// verification for a declared-private transport-layer endpoint.
+			if isExternalTransportPrivate && isIncompleteProbeResult(res) {
+				errDetail := probeResultError(res)
+				msg := fmt.Sprintf("Exposure verification for private/internal endpoint %s declared in %s did not complete before the probe deadline or cancellation", targetKey, sourceLabel)
+				if errDetail != "" {
+					msg = fmt.Sprintf("%s (%s)", msg, errDetail)
+				}
+				appendFinding(model.Finding{
+					Fingerprint:    policy.Fingerprint(policy.RuleHardeningExposureDrift, targetKey, "exposure-probe-incomplete"),
+					RuleID:         policy.RuleHardeningExposureDrift,
+					File:           fileRef,
+					Line:           line,
+					Message:        msg,
+					Remediation:    fmt.Sprintf("Re-run live exposure verification for %s with a longer probe deadline/timeout or higher concurrency to confirm reachability against the private/internal declaration in %s.", targetKey, sourceLabel),
+					Severity:       model.SeverityError,
+					Posture:        model.PostureQuantumVulnerable,
+					AuditStatus:    model.AuditNeedsValidation,
+					EvidenceSource: model.EvidenceWire,
+				})
+			}
 			continue
 		}
 
 		// Case 1: Shadow public exposure — declared private/internal at the transport layer
-		// in IaC or proxy config yet reachable live from an external vantage.
+		// in IaC or proxy config yet reachable live (at least at the transport layer, even when
+		// TLS verification fails on a self-signed/private-CA cert) from an external vantage.
 		// HTTP-ACL-only declarations (e.g. Nginx public `listen 443 ssl` with `allow/deny`)
 		// intentionally accept TCP/TLS handshakes before enforcing HTTP 403 ACLs, so a TLS
 		// handshake alone does not confirm shadow public exposure.
-		if hasDiscovered &&
-			dt.DeclaredExposure == model.ExposurePrivate &&
-			effectiveExposureLayer(dt.ExposureLayer) == ExposureLayerTransport &&
-			res.Vantage.Effective() == VantageExternal {
+		if isExternalTransportPrivate {
+			auditStatus := model.AuditConfirmed
+			msg := fmt.Sprintf("Endpoint %s declared private/internal in %s is reachable over the live network", targetKey, sourceLabel)
+			if !res.Reachable {
+				errDetail := probeResultError(res)
+				if errDetail != "" {
+					msg = fmt.Sprintf("Endpoint %s declared private/internal in %s accepted a live transport connection (%s)", targetKey, sourceLabel, errDetail)
+				} else {
+					msg = fmt.Sprintf("Endpoint %s declared private/internal in %s accepted a live transport connection", targetKey, sourceLabel)
+				}
+			}
+			if privIP, isNonPublic := nonPublicPrivateSpaceRemoteIP(res); isNonPublic {
+				auditStatus = model.AuditNeedsValidation
+				msg = fmt.Sprintf("%s; dialed address %s is in non-public private IP space (RFC1918/ULA/CGNAT/link-local) — verify from a true external vantage or re-run with --vantage internal", msg, privIP)
+			}
 			appendFinding(model.Finding{
 				Fingerprint:    policy.Fingerprint(policy.RuleHardeningExposureDrift, targetKey, "shadow-public-exposure"),
 				RuleID:         policy.RuleHardeningExposureDrift,
 				File:           fileRef,
 				Line:           line,
-				Message:        fmt.Sprintf("Endpoint %s declared private/internal in %s is reachable over the live network", targetKey, sourceLabel),
+				Message:        msg,
 				Remediation:    fmt.Sprintf("Restrict ingress rules, load balancer scheme, or bind address for %s so live reachability matches the private/internal declaration in %s.", targetKey, sourceLabel),
 				Severity:       model.SeverityError,
 				Posture:        model.PostureQuantumVulnerable,
-				AuditStatus:    model.AuditConfirmed,
+				AuditStatus:    auditStatus,
 				EvidenceSource: model.EvidenceWire,
 			})
 		}
 
-		// Case 2b: Cleartext HTTP exposure on a reachable JWKS/OIDC endpoint.
+		// Case 2b: Cleartext HTTP exposure on a transport-reachable JWKS/OIDC endpoint.
 		if res.Target.Kind == TargetJWKS || res.Target.Kind == TargetOIDC {
 			if clearURL := cleartextJWKSURL(res); clearURL != "" {
 				msg := fmt.Sprintf("JWKS/OIDC endpoint %s is reachable over cleartext HTTP (%s)", targetKey, clearURL)
@@ -255,6 +312,96 @@ func cleartextJWKSURL(res Result) string {
 
 func hasCleartextHTTPPrefix(raw string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(raw)), "http://")
+}
+
+func probeResultError(res Result) string {
+	if s := strings.TrimSpace(res.ProbeError); s != "" {
+		return s
+	}
+	if res.TLS != nil && strings.TrimSpace(res.TLS.Error) != "" {
+		return strings.TrimSpace(res.TLS.Error)
+	}
+	if res.SSH != nil && strings.TrimSpace(res.SSH.Error) != "" {
+		return strings.TrimSpace(res.SSH.Error)
+	}
+	if res.JWKS != nil && strings.TrimSpace(res.JWKS.Error) != "" {
+		return strings.TrimSpace(res.JWKS.Error)
+	}
+	return ""
+}
+
+func isIncompleteProbeResult(res Result) bool {
+	if res.ProbeIncomplete {
+		return true
+	}
+	errLower := strings.ToLower(probeResultError(res))
+	return strings.Contains(errLower, "context deadline exceeded") ||
+		strings.Contains(errLower, "context canceled")
+}
+
+func isNonPublicPrivateSpaceAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.WithZone("").Unmap()
+	for _, pfx := range nonPublicPrivateSpacePrefixes {
+		if pfx.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseAddrFromHostOrHostPort(raw string) (netip.Addr, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return netip.Addr{}, false
+	}
+	host, _, err := net.SplitHostPort(s)
+	if err != nil {
+		host = strings.Trim(s, "[]")
+	}
+	addr, parseErr := netip.ParseAddr(strings.TrimSpace(host))
+	if parseErr != nil {
+		return netip.Addr{}, false
+	}
+	return addr.WithZone("").Unmap(), true
+}
+
+func parseAddrFromTarget(t Target) (netip.Addr, bool) {
+	addr := strings.TrimSpace(t.Addr)
+	if addr == "" {
+		return netip.Addr{}, false
+	}
+	lower := strings.ToLower(addr)
+	if strings.HasPrefix(lower, "https://") {
+		addr = addr[len("https://"):]
+	} else if strings.HasPrefix(lower, "http://") {
+		addr = addr[len("http://"):]
+	}
+	if idx := strings.IndexAny(addr, "/?"); idx != -1 {
+		addr = addr[:idx]
+	}
+	return parseAddrFromHostOrHostPort(addr)
+}
+
+func nonPublicPrivateSpaceRemoteIP(res Result) (string, bool) {
+	dialed := strings.TrimSpace(res.DialedRemoteAddr)
+	if dialed == "" && res.TLS != nil {
+		dialed = strings.TrimSpace(res.TLS.DialedRemoteAddr)
+	}
+	if dialed != "" {
+		if addr, ok := parseAddrFromHostOrHostPort(dialed); ok {
+			if isNonPublicPrivateSpaceAddr(addr) {
+				return addr.String(), true
+			}
+			return "", false
+		}
+	}
+	if addr, ok := parseAddrFromTarget(res.Target); ok && isNonPublicPrivateSpaceAddr(addr) {
+		return addr.String(), true
+	}
+	return "", false
 }
 
 // CanonicalKey returns the normalized canonical identity for t across discovery,
@@ -401,6 +548,9 @@ func shouldPreferDiscovered(cand, cur DiscoveredTarget) bool {
 		if lc != le {
 			return lc > le
 		}
+	}
+	if cand.DeclaredCleartext != cur.DeclaredCleartext {
+		return !cand.DeclaredCleartext
 	}
 	if cand.SourceFile != cur.SourceFile {
 		return cand.SourceFile < cur.SourceFile

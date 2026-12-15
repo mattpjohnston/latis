@@ -2,6 +2,7 @@ package migrate
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -58,6 +59,18 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	}
 
 	if opts.InstallGateOnly {
+		if opts.PlanPath != "" {
+			planMeta, planErr := loadPlanMetadata(opts.PlanPath)
+			if planErr != nil {
+				return nil, planErr
+			}
+			if strings.TrimSpace(planMeta.BaseBranch) != "" {
+				opts.BaseBranch = planMeta.BaseBranch
+			}
+			if (opts.Policy.Pack == "" || opts.Policy.Pack == model.PackPQC) && planMeta.Pack != "" {
+				opts.Policy.Pack = planMeta.Pack
+			}
+		}
 		report := &Report{
 			Repo:       opts.RepoRoot,
 			Policy:     string(opts.Policy.Profile),
@@ -112,6 +125,11 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	steps, err := filterPlanSteps(remPlan.Steps, opts.Wave, opts.StepID, opts.Targets)
 	if err != nil {
 		return nil, err
+	}
+	for _, step := range steps {
+		if packErr := validateStepPackCompatibility(step, opts.Policy); packErr != nil {
+			return nil, packErr
+		}
 	}
 
 	challengerRunner, err := ResolveChallengerRunner(opts)
@@ -710,7 +728,13 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 		if revErr != nil {
 			return fmt.Errorf("resolve installed gate commit SHA: %w", revErr)
 		}
-		diffChk := checkDiffGateAtCommit(ctx, wtDir, gateBaseSHA, gateCommitSHA, opts.Policy)
+		gateDiffPol := opts.Policy
+		if gateDiffPol.EffectivePack().Includes(model.PackHardening) {
+			gateDiffPol.Pack = model.PackAll
+		} else {
+			gateDiffPol.Pack = model.PackPQC
+		}
+		diffChk := checkDiffGateAtCommit(ctx, wtDir, gateBaseSHA, gateCommitSHA, gateDiffPol)
 		if !diffChk.Passed {
 			gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
 			gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, gateBranch, priorSHA)
@@ -724,6 +748,24 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 	}
 
 	return nil
+}
+
+func loadPlanMetadata(planPath string) (*plan.Plan, error) {
+	raw, err := os.ReadFile(planPath)
+	if err != nil {
+		return nil, fmt.Errorf("read --plan %s: %w", planPath, err)
+	}
+	var loaded plan.Plan
+	if err := json.Unmarshal(raw, &loaded); err != nil {
+		return nil, fmt.Errorf("parse --plan %s: %w", planPath, err)
+	}
+	if loaded.Steps == nil {
+		return nil, fmt.Errorf("plan file %s is missing a steps array", planPath)
+	}
+	if loaded.Pack != "" && !loaded.Pack.IsValid() {
+		return nil, fmt.Errorf("plan file %s has invalid pack %q", planPath, loaded.Pack)
+	}
+	return &loaded, nil
 }
 
 func logProgress(w io.Writer, format string, args ...any) {

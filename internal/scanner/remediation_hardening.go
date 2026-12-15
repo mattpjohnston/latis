@@ -26,10 +26,6 @@ func hasHardeningTargetRule(targetRules []model.RuleID) bool {
 }
 
 func isValidHardeningConfig(relPath string, data []byte) bool {
-	ext := strings.ToLower(path.Ext(relPath))
-	if ext == ".json" {
-		return isValidJSONBytes(data)
-	}
 	if isTraefikHardeningTOML(relPath, data) {
 		_, ok := parseTraefikHardeningTOML(data)
 		return ok
@@ -82,14 +78,41 @@ func verifyHardeningRemediation(
 		if basePosture.Hardening.HasWAFOrRateLimit && !headPosture.Hardening.HasWAFOrRateLimit {
 			return fmt.Sprintf("%s stripped previously verified WAF or rate-limiting posture", rel)
 		}
+		if missing := firstMissingControlKey(basePosture.Hardening.WAFControls, headPosture.Hardening.WAFControls); missing != "" {
+			return fmt.Sprintf("%s stripped previously verified WAF or rate-limiting control %q", rel, missing)
+		}
 		if basePosture.Hardening.HasStrictAuthOrMTLS && !headPosture.Hardening.HasStrictAuthOrMTLS {
 			return fmt.Sprintf("%s stripped previously verified strict access control or mTLS posture", rel)
+		}
+		if missing := firstMissingControlKey(basePosture.Hardening.AuthControls, headPosture.Hardening.AuthControls); missing != "" {
+			return fmt.Sprintf("%s stripped previously verified strict access control or mTLS control %q", rel, missing)
 		}
 		if basePosture.Hardening.HasStrictAPISchema && !headPosture.Hardening.HasStrictAPISchema {
 			return fmt.Sprintf("%s stripped previously verified strict API schema posture", rel)
 		}
+		if missing := firstMissingControlKey(basePosture.Hardening.APISchemaControls, headPosture.Hardening.APISchemaControls); missing != "" {
+			return fmt.Sprintf("%s stripped previously verified strict API schema control %q", rel, missing)
+		}
 	}
 
+	return ""
+}
+
+func firstMissingControlKey(baseKeys, headKeys []string) string {
+	if len(baseKeys) == 0 {
+		return ""
+	}
+	headSet := make(map[string]bool, len(headKeys))
+	for _, k := range headKeys {
+		headSet[k] = true
+	}
+	sortedBase := append([]string(nil), baseKeys...)
+	sort.Strings(sortedBase)
+	for _, k := range sortedBase {
+		if !headSet[k] {
+			return k
+		}
+	}
 	return ""
 }
 
@@ -123,7 +146,13 @@ func verifyHardeningObjectIdentity(
 	case ext == ".yaml" || ext == ".yml":
 		return verifyYAMLHardeningIdentity(rel, baseStripped, headStripped, ruleSet)
 	case ext == ".json":
-		if !json.Valid(baseStripped) || !json.Valid(headStripped) {
+		if !json.Valid(headStripped) {
+			return ""
+		}
+		if !json.Valid(baseStripped) {
+			if _, errHead := parseHardeningStructuredDocs(rel, headStripped); errHead != nil {
+				return fmt.Sprintf("%s valid JSON configuration could not be statically verified by YAML AST parser after remediation", rel)
+			}
 			return ""
 		}
 		return verifyYAMLHardeningIdentity(rel, baseStripped, headStripped, ruleSet)
@@ -341,7 +370,7 @@ func extractHAProxyPublicFrontends(data []byte) map[string]int {
 	blocks, _ := parseHAProxyBlocks(data)
 	out := make(map[string]int)
 	for _, blk := range blocks {
-		if blk.Kind != "frontend" {
+		if blk.Kind != "frontend" && blk.Kind != "listen" {
 			continue
 		}
 		hasPublicBind := false
@@ -352,7 +381,7 @@ func extractHAProxyPublicFrontends(data []byte) map[string]int {
 			}
 		}
 		if hasPublicBind {
-			out[strings.ToLower(strings.TrimSpace(blk.Name))]++
+			out[blk.Kind+":"+strings.ToLower(strings.TrimSpace(blk.Name))]++
 		}
 	}
 	return out
@@ -364,13 +393,14 @@ func verifyHAProxyHardeningIdentity(rel string, baseBytes, headBytes []byte, rul
 	}
 	baseFE := extractHAProxyPublicFrontends(baseBytes)
 	headFE := extractHAProxyPublicFrontends(headBytes)
-	for _, name := range sortedCountMapKeys(baseFE) {
-		if headFE[name] < baseFE[name] {
+	for _, key := range sortedCountMapKeys(baseFE) {
+		if headFE[key] < baseFE[key] {
+			kind, name, _ := strings.Cut(key, ":")
 			label := name
 			if label == "" {
 				label = "<unnamed>"
 			}
-			return fmt.Sprintf("%s dropped public HAProxy frontend %q or converted its bind to loopback during remediation", rel, label)
+			return fmt.Sprintf("%s dropped public HAProxy %s %q or converted its bind to loopback during remediation", rel, kind, label)
 		}
 	}
 	return ""
@@ -468,9 +498,15 @@ func verifyTraefikRouterIdentity(rel string, baseData, headData traefikHardening
 // --- YAML / JSON Per-Object Identity Preservation (Envoy, K8s, Istio, Traefik, CFN, OpenAPI) ---
 
 func verifyYAMLHardeningIdentity(rel string, baseBytes, headBytes []byte, ruleSet map[model.RuleID]bool) string {
-	baseDocs, errBase := parseYAMLDocuments(baseBytes)
-	headDocs, errHead := parseYAMLDocuments(headBytes)
-	if errBase != nil || errHead != nil {
+	baseDocs, errBase := parseHardeningStructuredDocs(rel, baseBytes)
+	headDocs, errHead := parseHardeningStructuredDocs(rel, headBytes)
+	if errHead != nil {
+		if strings.EqualFold(path.Ext(rel), ".json") && json.Valid(headBytes) {
+			return fmt.Sprintf("%s valid JSON configuration could not be statically verified by YAML AST parser after remediation", rel)
+		}
+		return ""
+	}
+	if errBase != nil {
 		return ""
 	}
 
@@ -628,7 +664,7 @@ func extractEnvoyAccessInventory(docs []*yaml.Node) envoyAccessInventory {
 						curListener = strings.ToLower(strings.TrimSpace(lname))
 					}
 				}
-				if isEnvoyAuthFilter(node) {
+				if envoyAuthFilterKind(node) != "" {
 					inv.totalAuthFilters++
 					if curListener != "" {
 						inv.protectedNamedListeners[curListener] = true
@@ -763,7 +799,7 @@ func extractK8sIngresses(docs []*yaml.Node) map[k8sObjKey]k8sIngressInfo {
 
 		isPublic := !k8sIngressIsInternalALB(root, anns, ingressClasses)
 		hasWAF := k8sIngressHasWAFProtection(root, anns, ns, traefikMWs, ingressClasses)
-		hasAuth := k8sIngressHasStrictAuth(root, anns, ns, traefikMWs, ingressClasses)
+		hasAuth := len(k8sIngressStrictAuthControls(root, anns, ns, name, traefikMWs, ingressClasses)) > 0
 		hasSensitive := k8sIngressHasSensitivePath(root)
 
 		out[k8sObjKey{kind: "ingress", namespace: ns, name: name}] = k8sIngressInfo{
@@ -939,13 +975,13 @@ func extractTFHardeningBlocks(rel string, src []byte) map[string]tfHardeningBloc
 				tmpFP.Hardening.HasWAFOrRateLimit = true
 			}
 		case blkType == "resource" && resType == "aws_cloudfront_distribution":
-			if hclBodyHasUnconditionalNonEmptyScalarAttr(blkBody, lang, src, "web_acl_id", localExprs, fileVars) && blockAllowPositive {
+			if hclBodyHasUnconditionalWebACLIDAttr(blkBody, lang, src, rel, localExprs, fileVars, wafIdx) && blockAllowPositive {
 				tmpFP.Hardening.HasWAFOrRateLimit = true
 			}
 		case blkType == "resource" && (resType == "aws_api_gateway_stage" || resType == "aws_apigatewayv2_stage"):
 			hasInlineThrottle := tfStageHasInlineThrottle(blkBody, lang, src)
-			hasInlineWAF := hclBodyHasUnconditionalWebACLARNAttr(blkBody, lang, src, localExprs, fileVars) ||
-				hclBodyHasUnconditionalNonEmptyScalarAttr(blkBody, lang, src, "web_acl_id", localExprs, fileVars)
+			hasInlineWAF := hclBodyHasUnconditionalWebACLARNAttr(blkBody, lang, src, rel, localExprs, fileVars, wafIdx) ||
+				hclBodyHasUnconditionalWebACLIDAttr(blkBody, lang, src, rel, localExprs, fileVars, wafIdx)
 			if (hasInlineThrottle || hasInlineWAF || wafIdx.isTFWAFProtected(rel, resType, resName) || wafIdx.isTFThrottleProtected(rel, resType, resName)) && blockAllowPositive {
 				tmpFP.Hardening.HasWAFOrRateLimit = true
 			}

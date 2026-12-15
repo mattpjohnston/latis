@@ -207,12 +207,38 @@ static_resources:
                         default_value:
                           numerator: 100
                           denominator: HUNDRED`
+		activeGlobalRL := `                  - name: envoy.filters.http.ratelimit
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimit
+                      domain: edge_api
+                      failure_mode_deny: true`
+		activeWasm := `                  - name: envoy.filters.http.wasm
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.wasm.v3.Wasm
+                      config:
+                        name: coraza_waf`
+		routeConfigWithRL := `                route_config:
+                  name: public_route
+                  virtual_hosts:
+                    - name: api
+                      domains: ["*"]
+                      routes:
+                        - match: { prefix: "/" }
+                          route:
+                            cluster: backend
+                            rate_limits:
+                              - actions:
+                                  - remote_address: {}
+                http_filters:`
 		for name, snippet := range map[string]string{
 			"local_ratelimit": activeLocalRL,
-			"ratelimit":       "                  - name: envoy.filters.http.ratelimit",
-			"wasm":            "                  - name: envoy.filters.http.wasm",
+			"ratelimit":       activeGlobalRL,
+			"wasm":            activeWasm,
 		} {
 			good := strings.Replace(vuln, "http_filters:", "http_filters:\n"+snippet, 1)
+			if name == "ratelimit" {
+				good = strings.Replace(good, "                http_filters:", routeConfigWithRL, 1)
+			}
 			fpOK, resOK := scanHardeningSingle(t, "envoy/envoy.yaml", good)
 			if len(resOK.ActiveFindings) != 0 || !fpOK.Hardening.HasWAFOrRateLimit {
 				t.Fatalf("filter %s: expected compliant Envoy HCM, got findings=%+v state=%+v", name, resOK.ActiveFindings, fpOK.Hardening)
@@ -1732,6 +1758,21 @@ frontend web
 	})
 
 	t.Run("envoy_multi_listener", func(t *testing.T) {
+		activeLocalRL := `                  - name: envoy.filters.http.local_ratelimit
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+                      token_bucket:
+                        max_tokens: 100
+                        tokens_per_fill: 100
+                        fill_interval: 1s
+                      filter_enabled:
+                        default_value:
+                          numerator: 100
+                          denominator: HUNDRED
+                      filter_enforced:
+                        default_value:
+                          numerator: 100
+                          denominator: HUNDRED`
 		base := []byte(`
 static_resources:
   listeners:
@@ -1744,7 +1785,7 @@ static_resources:
               typed_config:
                 stat_prefix: a
                 http_filters:
-                  - name: envoy.filters.http.ratelimit
+` + activeLocalRL + `
                   - name: envoy.filters.http.router
     - name: public_b
       address:
@@ -1770,12 +1811,12 @@ static_resources:
               typed_config:
                 stat_prefix: a
                 http_filters:
-                  - name: envoy.filters.http.ratelimit
+` + activeLocalRL + `
                   - name: envoy.filters.http.router
 `)
 		loopbackB := strings.Replace(string(base), "address: 0.0.0.0, port_value: 8081", "address: 127.0.0.1, port_value: 8081", 1)
 		fixedB := strings.Replace(string(base), "stat_prefix: b\n                http_filters:\n                  - name: envoy.filters.http.router",
-			"stat_prefix: b\n                http_filters:\n                  - name: envoy.filters.http.ratelimit\n                  - name: envoy.filters.http.router", 1)
+			"stat_prefix: b\n                http_filters:\n"+activeLocalRL+"\n                  - name: envoy.filters.http.router", 1)
 
 		if msg := scanner.VerifyFileRemediation("envoy/envoy.yaml", base, deletedB, rules, pol); msg == "" {
 			t.Fatal("expected deleting second Envoy listener to fail closed")
@@ -2703,6 +2744,11 @@ data "aws_iam_policy_document" "caller_scoped" {
     }
     condition {
       test     = "StringEquals"
+      variable = "aws:PrincipalOrgID"
+      values   = ["o-1234567890"]
+    }
+    condition {
+      test     = "StringEquals"
       variable = "aws:PrincipalTag/team"
       values   = ["platform"]
     }
@@ -2711,7 +2757,7 @@ data "aws_iam_policy_document" "caller_scoped" {
 `
 		fpOK, resOK := scanHardeningSingle(t, "infra/iam_good_cond.tf", tfGood)
 		if len(resOK.ActiveFindings) != 0 || !fpOK.Hardening.HasStrictAuthOrMTLS {
-			t.Fatalf("expected caller-constraining aws:PrincipalTag/team to pass, got findings=%+v state=%+v", resOK.ActiveFindings, fpOK.Hardening)
+			t.Fatalf("expected caller-constraining aws:PrincipalOrgID + aws:PrincipalTag/team to pass, got findings=%+v state=%+v", resOK.ActiveFindings, fpOK.Hardening)
 		}
 	})
 
@@ -4380,7 +4426,7 @@ spec:
 		}{
 			{"alb_wafv2_govcloud", "alb", `alb.ingress.kubernetes.io/wafv2-acl-arn: "arn:aws-us-gov:wafv2:us-gov-west-1:123456789012:regional/webacl/gov-prod/a1b2c3d4-5678-90ab-cdef-1234567890ab"`},
 			{"alb_classic_uuid", "alb", `alb.ingress.kubernetes.io/waf-acl-id: "a1b2c3d4-5678-90ab-cdef-1234567890ab"`},
-			{"nginx_modsecurity_true", "nginx", `nginx.ingress.kubernetes.io/enable-modsecurity: "true"`},
+			{"nginx_modsecurity_enforced", "nginx", "nginx.ingress.kubernetes.io/enable-modsecurity: \"true\"\n    nginx.ingress.kubernetes.io/enable-owasp-core-rules: \"true\"\n    nginx.ingress.kubernetes.io/modsecurity-snippet: \"SecRuleEngine On\""},
 		}
 		for _, tc := range goodCases {
 			src := fmt.Sprintf(`

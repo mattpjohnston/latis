@@ -270,7 +270,7 @@ func TestCLIHardeningDiff(t *testing.T) {
 		if len(out.Regressions) != 1 || out.Regressions[0].RuleID != "LATIS-GATE-004" {
 			t.Fatalf("expected 1 LATIS-GATE-004 regression, got %+v", out.Regressions)
 		}
-		if !strings.Contains(out.Regressions[0].Message, "WAF or rate-limiting hardening control removed") {
+		if !strings.Contains(out.Regressions[0].Message, "WAF or rate-limiting hardening control") || !strings.Contains(out.Regressions[0].Message, "removed") {
 			t.Fatalf("expected WAF/rate-limiting removal regression message, got %q", out.Regressions[0].Message)
 		}
 	})
@@ -673,9 +673,12 @@ func TestCLIHardeningVantageCleartextSARIFAndInit(t *testing.T) {
 		}
 		res := runLatis(t, workDir, "init", initDir, "--target", "github-actions", "--pack", "hardening")
 		assertExitCode(t, res, 0)
-		wfBytes, err := os.ReadFile(filepath.Join(initDir, ".github", "workflows", "latis-pqc-gate.yml"))
+		wfBytes, err := os.ReadFile(filepath.Join(initDir, ".github", "workflows", "latis-hardening-gate.yml"))
 		if err != nil {
 			t.Fatalf("read generated workflow: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(initDir, ".github", "workflows", "latis-pqc-gate.yml")); !os.IsNotExist(err) {
+			t.Fatalf("expected --pack hardening not to create/overwrite latis-pqc-gate.yml, stat err=%v", err)
 		}
 		wf := string(wfBytes)
 		if !strings.Contains(wf, "--pack hardening") || strings.Contains(wf, "__LATIS_") {

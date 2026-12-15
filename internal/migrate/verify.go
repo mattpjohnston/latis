@@ -18,9 +18,85 @@ import (
 	"github.com/mattpjohnston/latis/internal/scanner"
 )
 
+var canonicalRulePacks = func() map[model.RuleID]model.PackID {
+	rules := policy.Rules()
+	m := make(map[model.RuleID]model.PackID, len(rules))
+	for _, r := range rules {
+		m[r.ID] = r.Pack
+	}
+	return m
+}()
+
+func stepRequiredPacks(step plan.Step) (needPQC, needHardening bool) {
+	switch step.Scope {
+	case plan.ScopeRepoHardening:
+		needHardening = true
+	case plan.ScopeRepoRuntime, plan.ScopeRepoKEX, plan.ScopeCloudIaC, plan.ScopeRepoAuth:
+		needPQC = true
+	case plan.ScopeLiveInfra:
+		// Live infra steps infer required packs from step.Rules and step.Findings below.
+	}
+	for _, r := range step.Rules {
+		switch canonicalRulePacks[r] {
+		case model.PackHardening:
+			needHardening = true
+		case model.PackPQC:
+			needPQC = true
+		case model.PackAll:
+			needPQC = true
+			needHardening = true
+		}
+	}
+	for _, f := range step.Findings {
+		switch canonicalRulePacks[f.RuleID] {
+		case model.PackHardening:
+			needHardening = true
+		case model.PackPQC:
+			needPQC = true
+		case model.PackAll:
+			needPQC = true
+			needHardening = true
+		}
+	}
+	return needPQC, needHardening
+}
+
+func validateStepPackCompatibility(step plan.Step, pol policy.Policy) error {
+	runPack := pol.EffectivePack()
+	needPQC, needHardening := stepRequiredPacks(step)
+	if needHardening && !runPack.Includes(model.PackHardening) {
+		return fmt.Errorf("step %q requires rule pack %q, which is excluded by run pack %q (pass --pack hardening or --pack all)", step.ID, model.PackHardening, runPack)
+	}
+	if needPQC && !runPack.Includes(model.PackPQC) {
+		return fmt.Errorf("step %q requires rule pack %q, which is excluded by run pack %q (pass --pack pqc or --pack all)", step.ID, model.PackPQC, runPack)
+	}
+	return nil
+}
+
+// verificationPolicyForStep returns a policy whose Pack is the union of pol.EffectivePack(),
+// model.PackPQC (always preserving PQC downgrade protection), and every pack implied by
+// step.Rules, step.Findings, or step.Scope.
+func verificationPolicyForStep(pol policy.Policy, step plan.Step) policy.Policy {
+	verifyPol := pol
+	_, stepNeedsHardening := stepRequiredPacks(step)
+	if pol.EffectivePack().Includes(model.PackHardening) || stepNeedsHardening {
+		verifyPol.Pack = model.PackAll
+	} else {
+		verifyPol.Pack = model.PackPQC
+	}
+	return verifyPol
+}
+
 // VerifyStep runs deterministic adversarial verification over step.BaseBranch..HEAD
 // inside repoRoot without ever invoking a shell on repository-controlled paths.
 func VerifyStep(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy) ([]CheckResult, []string, bool) {
+	if packErr := validateStepPackCompatibility(step, pol); packErr != nil {
+		return []CheckResult{{
+			Name:   "step-pack",
+			Passed: false,
+			Error:  packErr.Error(),
+		}}, nil, false
+	}
 	baseSHA, err := gitRevParse(ctx, repoRoot, step.BaseBranch)
 	if err != nil {
 		return []CheckResult{{
@@ -51,6 +127,15 @@ func VerifyStep(ctx context.Context, repoRoot string, step plan.Step, pol policy
 // verifyStepAtCommit binds every deterministic verification check to exact immutable
 // baseSHA, headCommitSHA, and headTreeSHA objects captured before any check runs.
 func verifyStepAtCommit(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy, baseSHA, headCommitSHA, headTreeSHA string) ([]CheckResult, []string, bool) {
+	if packErr := validateStepPackCompatibility(step, pol); packErr != nil {
+		return []CheckResult{{
+			Name:   "step-pack",
+			Passed: false,
+			Error:  packErr.Error(),
+		}}, nil, false
+	}
+
+	verifyPol := verificationPolicyForStep(pol, step)
 	checks := []CheckResult{}
 	allPassed := true
 
@@ -83,10 +168,10 @@ func verifyStepAtCommit(ctx context.Context, repoRoot string, step plan.Step, po
 
 	coreChecks := []CheckResult{
 		checkStepScope(step, changes),
-		checkTargetIntegrityAtTree(ctx, repoRoot, step, pol, baseSHA, headTreeSHA),
+		checkTargetIntegrityAtTree(ctx, repoRoot, step, verifyPol, baseSHA, headTreeSHA),
 		checkMaskingExemptionsAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, changed),
-		checkTargetFindingsResolvedAtCommit(ctx, repoRoot, step, pol, headCommitSHA),
-		checkDiffGateAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, pol),
+		checkTargetFindingsResolvedAtCommit(ctx, repoRoot, step, verifyPol, headCommitSHA),
+		checkDiffGateAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, verifyPol),
 	}
 	for _, chk := range coreChecks {
 		checks = append(checks, chk)
@@ -95,7 +180,7 @@ func verifyStepAtCommit(ctx context.Context, repoRoot string, step plan.Step, po
 		}
 	}
 
-	cmdChecks, cmdPassed := runStepVerifyCommands(ctx, repoRoot, step, pol, headTreeSHA)
+	cmdChecks, cmdPassed := runStepVerifyCommands(ctx, repoRoot, step, verifyPol, headTreeSHA)
 	checks = append(checks, cmdChecks...)
 	if !cmdPassed {
 		allPassed = false
@@ -524,7 +609,9 @@ func checkTargetFindingsResolvedAtCommit(ctx context.Context, repoRoot string, s
 				remaining = append(remaining, f)
 			}
 		} else if targetFiles[rel] && f.Severity == model.SeverityError {
-			remaining = append(remaining, f)
+			if len(step.Rules) == 0 || slices.Contains(step.Rules, f.RuleID) || f.RuleID == policy.RuleCompatMismatch {
+				remaining = append(remaining, f)
+			}
 		}
 	}
 

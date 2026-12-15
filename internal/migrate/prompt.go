@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
@@ -107,18 +108,22 @@ func BuildStepBrief(in BriefInput) string {
 	}
 
 	b.WriteString("# Latis Factual-Tier Remediation Brief\n\n")
-	fmt.Fprintf(&b, "- Step ID: `%s`\n", in.Step.ID)
+	fmt.Fprintf(&b, "- Step ID: `%s`\n", sanitizePromptText(in.Step.ID))
 	fmt.Fprintf(&b, "- Wave: %d\n", in.Step.Wave)
 	fmt.Fprintf(&b, "- Scope: `%s`\n", in.Step.Scope)
-	fmt.Fprintf(&b, "- Title: %s\n", in.Step.Title)
+	fmt.Fprintf(&b, "- Title: %s\n", sanitizePromptText(in.Step.Title))
 	if in.Step.Branch != "" {
-		fmt.Fprintf(&b, "- Branch: `%s` (base: `%s`)\n", in.Step.Branch, in.Step.BaseBranch)
+		fmt.Fprintf(&b, "- Branch: `%s` (base: `%s`)\n", sanitizePromptText(in.Step.Branch), sanitizePromptText(in.Step.BaseBranch))
 	}
 	if len(in.Step.DependsOn) > 0 {
-		fmt.Fprintf(&b, "- Depends on: %s\n", strings.Join(in.Step.DependsOn, ", "))
+		deps := make([]string, len(in.Step.DependsOn))
+		for i, dep := range in.Step.DependsOn {
+			deps[i] = sanitizePromptText(dep)
+		}
+		fmt.Fprintf(&b, "- Depends on: %s\n", strings.Join(deps, ", "))
 	}
 	if in.PolicyName != "" {
-		fmt.Fprintf(&b, "- Policy: `%s`\n", in.PolicyName)
+		fmt.Fprintf(&b, "- Policy: `%s`\n", sanitizePromptText(in.PolicyName))
 	}
 	if in.Pack == model.PackHardening || in.Pack == model.PackAll {
 		fmt.Fprintf(&b, "- Pack: `%s`\n", in.Pack)
@@ -132,14 +137,15 @@ func BuildStepBrief(in BriefInput) string {
 		b.WriteString("No pre-populated findings attached to this custom step; resolve all active Latis findings on the target files.\n")
 	} else {
 		for _, f := range in.Step.Findings {
-			loc := f.File
+			safeFile := sanitizePromptText(f.File)
+			loc := safeFile
 			if f.Line > 0 {
-				loc = fmt.Sprintf("%s:%d", f.File, f.Line)
+				loc = fmt.Sprintf("%s:%d", safeFile, f.Line)
 			}
 			fmt.Fprintf(&b, "- `%s` [%s / %s / %s] `%s`: %s\n",
-				loc, f.RuleID, f.Severity, f.Posture, f.Fingerprint, f.Message)
+				loc, f.RuleID, f.Severity, f.Posture, f.Fingerprint, sanitizePromptText(f.Message))
 			if f.Remediation != "" {
-				fmt.Fprintf(&b, "  - Required direction: %s\n", f.Remediation)
+				fmt.Fprintf(&b, "  - Required direction: %s\n", sanitizePromptText(f.Remediation))
 			}
 		}
 	}
@@ -163,7 +169,7 @@ func BuildStepBrief(in BriefInput) string {
 
 	writeSection("Target files")
 	for _, f := range in.Step.Files {
-		fmt.Fprintf(&b, "- `%s`\n", f)
+		fmt.Fprintf(&b, "- `%s`\n", sanitizePromptText(f))
 	}
 
 	writeSection("Control-case diff and adversarial verification expectations")
@@ -203,26 +209,27 @@ func BuildStepBrief(in BriefInput) string {
 			fmt.Fprintf(&b, "- Failure fingerprint: `%s` (repeating the identical failure triggers immediate plateau stop)\n", in.PriorTrace.FailureFingerprint)
 		}
 		if in.PriorTrace.AgentError != "" {
-			fmt.Fprintf(&b, "- Runner error: %s\n", in.PriorTrace.AgentError)
+			fmt.Fprintf(&b, "- Runner error: %s\n", sanitizePromptText(in.PriorTrace.AgentError))
 		}
 		for _, chk := range in.PriorTrace.Checks {
 			if chk.Passed {
 				continue
 			}
-			fmt.Fprintf(&b, "- Failed check `%s`", chk.Name)
+			fmt.Fprintf(&b, "- Failed check `%s`", sanitizePromptText(chk.Name))
 			if chk.Command != "" {
-				fmt.Fprintf(&b, " (`%s`)", chk.Command)
+				fmt.Fprintf(&b, " (`%s`)", sanitizePromptText(chk.Command))
 			}
 			b.WriteString(":\n")
 			if chk.Error != "" {
-				fmt.Fprintf(&b, "  - Error: %s\n", chk.Error)
+				fmt.Fprintf(&b, "  - Error: %s\n", sanitizePromptText(chk.Error))
 			}
 			for _, f := range chk.Findings {
-				loc := f.File
+				safeFile := sanitizePromptText(f.File)
+				loc := safeFile
 				if f.Line > 0 {
-					loc = fmt.Sprintf("%s:%d", f.File, f.Line)
+					loc = fmt.Sprintf("%s:%d", safeFile, f.Line)
 				}
-				fmt.Fprintf(&b, "  - Finding `%s` at `%s`: %s\n", f.RuleID, loc, f.Message)
+				fmt.Fprintf(&b, "  - Finding `%s` at `%s`: %s\n", f.RuleID, loc, sanitizePromptText(f.Message))
 			}
 			if chk.Output != "" {
 				trimmedOut := truncateText(chk.Output, 2048)
@@ -269,11 +276,12 @@ func extractRuntimeConstraints(scan *model.ScanResult) []string {
 		if f.RuleID != policy.RuleDepFloor && f.RuleID != policy.RuleCompatMismatch {
 			continue
 		}
-		loc := f.File
+		safeFile := sanitizePromptText(f.File)
+		loc := safeFile
 		if f.Line > 0 {
-			loc = fmt.Sprintf("%s:%d", f.File, f.Line)
+			loc = fmt.Sprintf("%s:%d", safeFile, f.Line)
 		}
-		entry := fmt.Sprintf("`%s` (`%s`): %s", loc, f.RuleID, f.Message)
+		entry := fmt.Sprintf("`%s` (`%s`): %s", loc, f.RuleID, sanitizePromptText(f.Message))
 		if !seen[entry] {
 			seen[entry] = true
 			out = append(out, entry)
@@ -299,7 +307,7 @@ func extractControlCases(scan *model.ScanResult, stepFiles []string) []string {
 		if stepSet[a.File] || strings.HasPrefix(a.File, "tls://") || strings.HasPrefix(a.File, "ssh://") {
 			continue
 		}
-		byFile[a.File] = append(byFile[a.File], a.Name)
+		byFile[sanitizePromptText(a.File)] = append(byFile[sanitizePromptText(a.File)], sanitizePromptText(a.Name))
 	}
 	files := make([]string, 0, len(byFile))
 	for f := range byFile {
@@ -313,6 +321,30 @@ func extractControlCases(scan *model.ScanResult, stepFiles []string) []string {
 		out = append(out, fmt.Sprintf("`%s` (%s)", f, strings.Join(names, ", ")))
 	}
 	return out
+}
+
+// sanitizePromptText neutralizes untrusted config/finding text interpolated into single-line
+// agent brief bullets by collapsing newlines/tabs into single spaces and stripping ASCII/Unicode
+// control characters (including ESC and NUL) so scanned files cannot inject prompt directives.
+func sanitizePromptText(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	prevSpace := false
+	for _, r := range s {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t' || r == '\u2028' || r == '\u2029':
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+		case r < 0x20 || r == 0x7f || unicode.IsControl(r):
+			continue
+		default:
+			b.WriteRune(r)
+			prevSpace = false
+		}
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func uniqueStrings(items []string) []string {

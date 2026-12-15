@@ -182,7 +182,16 @@ func Build(res *model.ScanResult, baseBranch string) *Plan {
 // RenderMarkdown formats a Plan as an actionable stacked-PR and infra rollout checklist.
 func RenderMarkdown(p *Plan) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# Latis PQC Remediation Plan\n\n")
+	title := "PQC Remediation Plan"
+	switch p.Pack {
+	case model.PackPQC:
+		title = "PQC Remediation Plan"
+	case model.PackHardening:
+		title = "Security Hardening Remediation Plan"
+	case model.PackAll:
+		title = "PQC & Hardening Remediation Plan"
+	}
+	fmt.Fprintf(&b, "# Latis %s\n\n", title)
 	fmt.Fprintf(&b, "- Target: `%s`\n", p.Repo)
 	fmt.Fprintf(&b, "- Policy: `%s`\n", p.Policy)
 	if p.Pack == model.PackHardening || p.Pack == model.PackAll {

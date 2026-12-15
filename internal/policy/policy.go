@@ -122,9 +122,9 @@ func ParsePack(raw string) (model.PackID, error) {
 	}
 }
 
-// EffectivePack returns p.Pack, defaulting to model.PackPQC when unset.
+// EffectivePack returns p.Pack when valid, defaulting to model.PackPQC when unset or invalid.
 func (p Policy) EffectivePack() model.PackID {
-	if p.Pack == "" {
+	if p.Pack == "" || !p.Pack.IsValid() {
 		return model.PackPQC
 	}
 	return p.Pack

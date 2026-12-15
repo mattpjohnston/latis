@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"context"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -30,6 +31,15 @@ func HasExemptionMarker(line string) bool {
 	return reExemptMarker.MatchString(line)
 }
 
+// NeutralizeExemptionMarkers rewrites inline Latis/PQC exemption markers in data so callers can
+// re-evaluate underlying findings without altering line numbers.
+func NeutralizeExemptionMarkers(data []byte) ([]byte, bool) {
+	if !reExemptMarker.Match(data) {
+		return data, false
+	}
+	return reExemptMarker.ReplaceAll(data, []byte("latis-exempt-checked:")), true
+}
+
 // ScanOptions configures optional audit-state coverage ledger reuse and persistence.
 type ScanOptions struct {
 	UseAuditState  bool
@@ -44,6 +54,9 @@ func ScanRepo(ctx context.Context, repoRoot string, pol policy.Policy) (*model.S
 // ScanRepoWithOptions reads a repository through a symlink-confined os.Root and evaluates PQC posture,
 // optionally reusing and/or updating the .latis/audit-state.json coverage ledger.
 func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy, opts ScanOptions) (*model.ScanResult, error) {
+	if pol.Pack != "" && !pol.Pack.IsValid() {
+		return nil, fmt.Errorf("unknown rule pack %q (valid: %s, %s, %s)", pol.Pack, model.PackPQC, model.PackHardening, model.PackAll)
+	}
 	start := time.Now()
 	absRoot, err := filepath.Abs(repoRoot)
 	if err != nil {

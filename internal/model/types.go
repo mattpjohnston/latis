@@ -233,6 +233,39 @@ type HardeningState struct {
 	HasPermissiveIngress     bool
 	HasStrictAPISchema       bool
 	HasWeakAPISchema         bool
+	WAFControls              []string
+	AuthControls             []string
+	APISchemaControls        []string
+}
+
+// AddWAFControl records a positive WAF or rate-limiting control key and sets HasWAFOrRateLimit.
+func (h *HardeningState) AddWAFControl(key string) {
+	h.HasWAFOrRateLimit = true
+	h.WAFControls = appendUniqueControlKey(h.WAFControls, key)
+}
+
+// AddAuthControl records a positive access-control, mTLS, or restricted-ingress key and sets HasStrictAuthOrMTLS.
+func (h *HardeningState) AddAuthControl(key string) {
+	h.HasStrictAuthOrMTLS = true
+	h.AuthControls = appendUniqueControlKey(h.AuthControls, key)
+}
+
+// AddAPISchemaControl records a positive strict API schema/transport key and sets HasStrictAPISchema.
+func (h *HardeningState) AddAPISchemaControl(key string) {
+	h.HasStrictAPISchema = true
+	h.APISchemaControls = appendUniqueControlKey(h.APISchemaControls, key)
+}
+
+func appendUniqueControlKey(keys []string, key string) []string {
+	if key == "" {
+		return keys
+	}
+	for _, existing := range keys {
+		if existing == key {
+			return keys
+		}
+	}
+	return append(keys, key)
 }
 
 // FilePosture captures parsed cryptographic and hardening posture for one file to support
