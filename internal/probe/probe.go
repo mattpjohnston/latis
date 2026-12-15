@@ -149,6 +149,9 @@ func LoadTargetsFile(path string) ([]Target, error) {
 // Run executes concurrent live TLS and SSH probes and projects them into canonical
 // Latis ScanResult assets and findings for CycloneDX 1.7 CBOM, SARIF, and rollup output.
 func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy) (*Report, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if len(targets) == 0 {
 		return nil, errors.New("at least one probe target is required")
 	}
@@ -166,11 +169,16 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 		}
 		switch kind {
 		case TargetTLS, TargetSSH, TargetJWKS, TargetOIDC:
-			t.Kind = kind
-			normTargets[i] = t
 		default:
 			return nil, fmt.Errorf("unsupported probe target kind %q for %q (valid: tls, ssh, jwks, oidc)", t.Kind, t.Addr)
 		}
+		addr := strings.TrimSpace(t.Addr)
+		if addr == "" {
+			return nil, fmt.Errorf("empty probe target address for %s target at index %d", kind, i)
+		}
+		t.Kind = kind
+		t.Addr = addr
+		normTargets[i] = t
 	}
 	vantage := opts.Vantage.Effective()
 	if opts.Name == "" {
@@ -304,7 +312,7 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 				TCPConnected:      o.tlsRes.TCPConnected || reachable,
 				DialedRemoteAddr:  o.tlsRes.DialedRemoteAddr,
 				CleartextObserved: o.tlsRes.CleartextObserved,
-				ProbeIncomplete:   o.probeIncomplete,
+				ProbeIncomplete:   o.probeIncomplete || o.tlsRes.ProbeIncomplete,
 				ProbeError:        probeErr,
 				Vantage:           vantage,
 				TLS:               o.tlsRes,
@@ -361,7 +369,7 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 				Reachable:        reachable,
 				TCPConnected:     o.jwksRes.TCPConnected || reachable,
 				DialedRemoteAddr: o.jwksRes.DialedRemoteAddr,
-				ProbeIncomplete:  o.probeIncomplete,
+				ProbeIncomplete:  o.probeIncomplete || o.jwksRes.ProbeIncomplete,
 				ProbeError:       probeErr,
 				Vantage:          vantage,
 				JWKS:             o.jwksRes,
@@ -418,6 +426,17 @@ func isParentContextError(ctx context.Context, err error) bool {
 		return false
 	}
 	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+}
+
+func deadlineFromParentCtx(ctx context.Context, timeout time.Duration) bool {
+	if ctx == nil {
+		return false
+	}
+	ctxDeadline, ok := ctx.Deadline()
+	if !ok {
+		return false
+	}
+	return timeout <= 0 || !ctxDeadline.After(time.Now().Add(timeout))
 }
 
 func deduplicateAndSortProbeFindings(in []model.Finding) []model.Finding {

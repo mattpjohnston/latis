@@ -221,9 +221,160 @@ func parseJSONAsYAMLDocuments(data []byte) ([]*yaml.Node, error) {
 	return []*yaml.Node{doc}, nil
 }
 
+func isYAMLWhitespaceOrEOF(src []byte, idx int) bool {
+	if idx >= len(src) {
+		return true
+	}
+	switch src[idx] {
+	case ' ', '\t', '\n', '\r':
+		return true
+	default:
+		return false
+	}
+}
+
+func isYAMLFlowDelim(ch byte) bool {
+	switch ch {
+	case ',', '[', ']', '{', '}':
+		return true
+	default:
+		return false
+	}
+}
+
+// parseYAMLBlockScalarHeader checks whether src[i] (`|` or `>`) starts a valid YAML 1.2 block
+// scalar header (optional chomping `-`/`+`, optional indent digit `1`-`9`, optional spaces/tabs,
+// optional `# comment` after whitespace, then newline/EOF).
+func parseYAMLBlockScalarHeader(src []byte, i int) (explicitIndent, lineEnd int, ok bool) {
+	if i >= len(src) || (src[i] != '|' && src[i] != '>') {
+		return 0, 0, false
+	}
+	j := i + 1
+	hasChomp := false
+	for step := 0; step < 2 && j < len(src); step++ {
+		if (src[j] == '-' || src[j] == '+') && !hasChomp {
+			hasChomp = true
+			j++
+			continue
+		}
+		if src[j] >= '1' && src[j] <= '9' && explicitIndent == 0 {
+			explicitIndent = int(src[j] - '0')
+			j++
+			continue
+		}
+		break
+	}
+	sawSpace := false
+	for j < len(src) && (src[j] == ' ' || src[j] == '\t') {
+		sawSpace = true
+		j++
+	}
+	if j < len(src) && src[j] == '#' {
+		if !sawSpace {
+			return 0, 0, false
+		}
+		for j < len(src) && src[j] != '\n' {
+			j++
+		}
+	}
+	if j < len(src) && src[j] == '\r' {
+		j++
+	}
+	if j < len(src) && src[j] == '\n' {
+		return explicitIndent, j + 1, true
+	}
+	if j == len(src) {
+		return explicitIndent, j, true
+	}
+	return 0, 0, false
+}
+
+func yamlPrefixHasMappingColon(prefix []byte) bool {
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(prefix); i++ {
+		ch := prefix[i]
+		if inSingle {
+			if ch == '\'' {
+				if i+1 < len(prefix) && prefix[i+1] == '\'' {
+					i++
+					continue
+				}
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			if ch == '\\' && i+1 < len(prefix) {
+				i++
+				continue
+			}
+			if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		switch ch {
+		case '\'':
+			if i == 0 || prefix[i-1] == ' ' || prefix[i-1] == '\t' {
+				inSingle = true
+			}
+		case '"':
+			if i == 0 || prefix[i-1] == ' ' || prefix[i-1] == '\t' {
+				inDouble = true
+			}
+		case ':':
+			if i+1 >= len(prefix) || prefix[i+1] == ' ' || prefix[i+1] == '\t' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func yamlBlockHeaderParentIndent(prefix []byte, lastEmptyKeyIndent int) int {
+	col := 0
+	for col < len(prefix) && prefix[col] == ' ' {
+		col++
+	}
+	if col == 0 && bytes.HasPrefix(prefix, []byte("---")) && (len(prefix) == 3 || prefix[3] == ' ' || prefix[3] == '\t') {
+		return -1
+	}
+	lastIndicatorCol := -1
+	for col < len(prefix) && (prefix[col] == '-' || prefix[col] == '?') && (col+1 >= len(prefix) || prefix[col+1] == ' ' || prefix[col+1] == '\t') {
+		lastIndicatorCol = col
+		col++
+		for col < len(prefix) && (prefix[col] == ' ' || prefix[col] == '\t') {
+			col++
+		}
+	}
+	if yamlPrefixHasMappingColon(prefix[col:]) {
+		return col
+	}
+	if lastIndicatorCol >= 0 {
+		return lastIndicatorCol
+	}
+	if lastEmptyKeyIndent >= 0 {
+		return lastEmptyKeyIndent
+	}
+	return -1
+}
+
+func isYAMLDocMarkerAtCol0(content []byte) bool {
+	if len(content) < 3 {
+		return false
+	}
+	if !bytes.HasPrefix(content, []byte("---")) && !bytes.HasPrefix(content, []byte("...")) {
+		return false
+	}
+	return len(content) == 3 || content[3] == ' ' || content[3] == '\t'
+}
+
 // normalizeYAML12DoubleQuotedSlash converts RFC/YAML 1.2 `\/` escapes inside double-quoted
 // YAML strings to `/` while preserving exact line numbers and ignoring single-quoted strings,
-// comments, and escaped backslashes (`\\/`). go.yaml.in/yaml/v3 rejects `\/` even though YAML 1.2 §5.7 permits it.
+// plain scalars (including mid-word apostrophes like `title: User's API`), YAML block scalars
+// (`|`/`>`), comments, and escaped backslashes (`\\/`). go.yaml.in/yaml/v3 rejects `\/` even
+// though YAML 1.2 §5.7 permits it.
 func normalizeYAML12DoubleQuotedSlash(src []byte) ([]byte, bool) {
 	var out bytes.Buffer
 	out.Grow(len(src))
@@ -231,14 +382,40 @@ func normalizeYAML12DoubleQuotedSlash(src []byte) ([]byte, bool) {
 	inSingle := false
 	inComment := false
 	changed := false
+	flowDepth := 0
+	canStartQuote := true
+	prevWasFlowOrQuote := false
+	lineStart := 0
+	lineEmptyVal := false
+	lineKeyOrSeqIndent := -1
+	lastEmptyKeyIndent := -1
+
+	resetLine := func(nextLineStart int) {
+		if lineEmptyVal && lineKeyOrSeqIndent >= 0 {
+			lastEmptyKeyIndent = lineKeyOrSeqIndent
+		} else {
+			lineContent := bytes.TrimRight(src[lineStart:nextLineStart], "\r\n")
+			trimmed := bytes.TrimLeft(lineContent, " \t")
+			if len(trimmed) > 0 && trimmed[0] != '#' {
+				lastEmptyKeyIndent = -1
+			}
+		}
+		lineStart = nextLineStart
+		canStartQuote = true
+		prevWasFlowOrQuote = false
+		lineEmptyVal = false
+		lineKeyOrSeqIndent = -1
+	}
+
 	for i := 0; i < len(src); {
 		ch := src[i]
 		if inComment {
 			out.WriteByte(ch)
+			i++
 			if ch == '\n' {
 				inComment = false
+				resetLine(i)
 			}
-			i++
 			continue
 		}
 		if inSingle {
@@ -250,14 +427,21 @@ func normalizeYAML12DoubleQuotedSlash(src []byte) ([]byte, bool) {
 					continue
 				}
 				inSingle = false
+				canStartQuote = false
+				prevWasFlowOrQuote = true
 			}
 			i++
+			if ch == '\n' {
+				lineStart = i
+			}
 			continue
 		}
 		if inDouble {
 			if ch == '"' {
 				out.WriteByte(ch)
 				inDouble = false
+				canStartQuote = false
+				prevWasFlowOrQuote = true
 				i++
 				continue
 			}
@@ -272,39 +456,274 @@ func normalizeYAML12DoubleQuotedSlash(src []byte) ([]byte, bool) {
 				out.WriteByte(ch)
 				out.WriteByte(next)
 				i += 2
+				if next == '\n' {
+					lineStart = i
+				}
 				continue
 			}
 			out.WriteByte(ch)
 			i++
+			if ch == '\n' {
+				lineStart = i
+			}
 			continue
 		}
+
+		// Handle YAML document-start marker `---` at column 0 followed by whitespace.
+		if flowDepth == 0 && i == lineStart && bytes.HasPrefix(src[i:], []byte("---")) && isYAMLWhitespaceOrEOF(src, i+3) {
+			out.WriteString("---")
+			i += 3
+			canStartQuote = true
+			prevWasFlowOrQuote = false
+			continue
+		}
+
+		// Handle YAML block scalar headers (`|` / `>`) outside flow context at scalar-value positions.
+		if flowDepth == 0 && canStartQuote && (ch == '|' || ch == '>') {
+			if explicitIndent, lineEnd, ok := parseYAMLBlockScalarHeader(src, i); ok {
+				parentIndent := yamlBlockHeaderParentIndent(src[lineStart:i], lastEmptyKeyIndent)
+				var minIndent int
+				if explicitIndent > 0 {
+					if parentIndent < 0 {
+						minIndent = explicitIndent
+					} else {
+						minIndent = parentIndent + explicitIndent
+					}
+				} else {
+					minIndent = parentIndent + 1
+				}
+				out.Write(src[i:lineEnd])
+				i = lineEnd
+				// Copy all indented or blank lines of the block scalar verbatim without toggling quote state.
+				for i < len(src) {
+					nextNL := bytes.IndexByte(src[i:], '\n')
+					end := len(src)
+					if nextNL >= 0 {
+						end = i + nextNL + 1
+					}
+					content := bytes.TrimRight(src[i:end], "\r\n")
+					if isYAMLDocMarkerAtCol0(content) {
+						break
+					}
+					indent := 0
+					for indent < len(content) && content[indent] == ' ' {
+						indent++
+					}
+					if indent == len(content) || indent >= minIndent {
+						out.Write(src[i:end])
+						i = end
+						continue
+					}
+					break
+				}
+				lineStart = i
+				canStartQuote = true
+				prevWasFlowOrQuote = false
+				lineEmptyVal = false
+				lineKeyOrSeqIndent = -1
+				lastEmptyKeyIndent = -1
+				continue
+			}
+		}
+
 		switch ch {
+		case '\n':
+			out.WriteByte(ch)
+			i++
+			resetLine(i)
+			continue
+		case '\r', ' ', '\t':
+			out.WriteByte(ch)
+			i++
+			continue
 		case '#':
 			if i == 0 || src[i-1] == ' ' || src[i-1] == '\t' || src[i-1] == '\n' || src[i-1] == '\r' {
 				inComment = true
+			} else {
+				canStartQuote = false
+				prevWasFlowOrQuote = false
+				lineEmptyVal = false
 			}
 			out.WriteByte(ch)
+			i++
+			continue
+		case '&', '!':
+			if canStartQuote {
+				// YAML anchor (&name) or tag (!tag) property precedes the scalar/collection token.
+				out.WriteByte(ch)
+				i++
+				for i < len(src) && !isYAMLWhitespaceOrEOF(src, i) && (flowDepth == 0 || !isYAMLFlowDelim(src[i])) {
+					out.WriteByte(src[i])
+					i++
+				}
+				prevWasFlowOrQuote = false
+				continue
+			}
+			canStartQuote = false
+			prevWasFlowOrQuote = false
+			lineEmptyVal = false
+			out.WriteByte(ch)
+			i++
+			continue
+		case '[':
+			if canStartQuote || flowDepth > 0 {
+				flowDepth++
+				canStartQuote = true
+				prevWasFlowOrQuote = false
+				lineEmptyVal = false
+			} else {
+				prevWasFlowOrQuote = false
+				lineEmptyVal = false
+			}
+			out.WriteByte(ch)
+			i++
+			continue
+		case '{':
+			if canStartQuote || flowDepth > 0 {
+				flowDepth++
+				canStartQuote = true
+				prevWasFlowOrQuote = false
+				lineEmptyVal = false
+			} else {
+				prevWasFlowOrQuote = false
+				lineEmptyVal = false
+			}
+			out.WriteByte(ch)
+			i++
+			continue
+		case ']', '}':
+			if flowDepth > 0 {
+				flowDepth--
+				canStartQuote = false
+				prevWasFlowOrQuote = true
+				lineEmptyVal = false
+			}
+			out.WriteByte(ch)
+			i++
+			continue
+		case ',':
+			if flowDepth > 0 {
+				canStartQuote = true
+				prevWasFlowOrQuote = false
+				lineEmptyVal = false
+			}
+			out.WriteByte(ch)
+			i++
+			continue
+		case ':':
+			if isYAMLWhitespaceOrEOF(src, i+1) || (flowDepth > 0 && (prevWasFlowOrQuote || isYAMLFlowDelim(src[i+1]))) {
+				canStartQuote = true
+				prevWasFlowOrQuote = false
+				if flowDepth == 0 {
+					lineKeyOrSeqIndent = yamlBlockHeaderParentIndent(src[lineStart:i+1], lastEmptyKeyIndent)
+					lineEmptyVal = true
+				}
+			} else {
+				canStartQuote = false
+				prevWasFlowOrQuote = false
+				lineEmptyVal = false
+			}
+			out.WriteByte(ch)
+			i++
+			continue
+		case '-', '?':
+			if canStartQuote && isYAMLWhitespaceOrEOF(src, i+1) {
+				prevWasFlowOrQuote = false
+				if flowDepth == 0 {
+					lineKeyOrSeqIndent = i - lineStart
+					lineEmptyVal = true
+				}
+			} else {
+				canStartQuote = false
+				prevWasFlowOrQuote = false
+				lineEmptyVal = false
+			}
+			out.WriteByte(ch)
+			i++
+			continue
 		case '\'':
-			inSingle = true
+			if canStartQuote {
+				inSingle = true
+				lineEmptyVal = false
+			} else {
+				prevWasFlowOrQuote = false
+				lineEmptyVal = false
+			}
 			out.WriteByte(ch)
+			i++
+			continue
 		case '"':
-			inDouble = true
+			if canStartQuote {
+				inDouble = true
+				lineEmptyVal = false
+			} else {
+				prevWasFlowOrQuote = false
+				lineEmptyVal = false
+			}
 			out.WriteByte(ch)
+			i++
+			continue
 		default:
+			canStartQuote = false
+			prevWasFlowOrQuote = false
+			lineEmptyVal = false
 			out.WriteByte(ch)
+			i++
+			continue
 		}
-		i++
 	}
 	return out.Bytes(), changed
 }
 
-// stripLeadingYAMLCommentsAndDocMarker strips leading blank lines, `#` comment lines, and an
-// optional single `---` document start line (plus trailing `...` line) so comment/marker-wrapped
-// JSON embedded in `.yaml`/`.yml` files can be decoded via encoding/json while preserving line offsets.
+func hasYAMLDirectivePrefix(line []byte) bool {
+	return bytes.HasPrefix(line, []byte("%YAML ")) ||
+		bytes.HasPrefix(line, []byte("%YAML\t")) ||
+		bytes.HasPrefix(line, []byte("%TAG ")) ||
+		bytes.HasPrefix(line, []byte("%TAG\t"))
+}
+
+// stripTrailingYAMLCommentOutsideJSONString strips a trailing YAML `# ...` comment from a
+// single line only when the `#` occurs outside JSON double-quoted strings and is preceded by
+// start-of-line or whitespace (` ` or `\t`).
+func stripTrailingYAMLCommentOutsideJSONString(line []byte) ([]byte, bool) {
+	inStr := false
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if inStr {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inStr = true
+			continue
+		}
+		if ch == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
+			return bytes.TrimRight(line[:i], " \t\r"), true
+		}
+	}
+	return line, false
+}
+
+// stripLeadingYAMLCommentsAndDocMarker strips leading blank lines, `#` comment lines, `%YAML`/`%TAG`
+// directives before `---`, and an optional single `---` document start marker (plus trailing `...`
+// and `#` comments outside JSON strings) so directive/comment/marker-wrapped JSON embedded in
+// `.yaml`/`.yml` files can be decoded via encoding/json while preserving line offsets.
 func stripLeadingYAMLCommentsAndDocMarker(src []byte) ([]byte, int) {
 	rest := src
 	skippedLines := 0
 	sawDocStart := false
+	sawDirective := false
 	for len(rest) > 0 {
 		nl := bytes.IndexByte(rest, '\n')
 		var line []byte
@@ -322,8 +741,8 @@ func stripLeadingYAMLCommentsAndDocMarker(src []byte) ([]byte, int) {
 			skippedLines++
 			continue
 		}
-		if !sawDocStart && bytes.Equal(trimmed, []byte("---")) {
-			sawDocStart = true
+		if !sawDocStart && hasYAMLDirectivePrefix(line) {
+			sawDirective = true
 			if nl < 0 {
 				return nil, skippedLines
 			}
@@ -331,16 +750,32 @@ func stripLeadingYAMLCommentsAndDocMarker(src []byte) ([]byte, int) {
 			skippedLines++
 			continue
 		}
-		if !sawDocStart && bytes.HasPrefix(trimmed, []byte("--- ")) {
-			// Inline `--- {"openapi": ...}` on same line: keep payload after `--- `.
-			idx := bytes.Index(line, []byte("---"))
-			return rest[idx+3:], skippedLines
+		if !sawDocStart && bytes.HasPrefix(line, []byte("---")) && (len(line) == 3 || line[3] == ' ' || line[3] == '\t' || line[3] == '\r') {
+			sawDocStart = true
+			after := bytes.TrimSpace(line[3:])
+			if len(after) == 0 || after[0] == '#' {
+				if nl < 0 {
+					return nil, skippedLines
+				}
+				rest = rest[nl+1:]
+				skippedLines++
+				continue
+			}
+			// Inline `--- {"openapi": ...}` or `---\t{"openapi": ...}` on same line:
+			// keep payload after `---` and fall through to trailing `...` / `#` stripping.
+			rest = rest[3:]
+			break
 		}
 		break
 	}
-	// Strip optional trailing YAML document end marker `...` and comments.
+	if sawDirective && !sawDocStart {
+		return nil, skippedLines
+	}
+
+	// Strip optional trailing YAML document end marker `...` and `#` comments outside JSON strings.
 	trimmedEnd := bytes.TrimRight(rest, " \t\r\n")
-	for {
+	sawDocEnd := false
+	for len(trimmedEnd) > 0 {
 		lastNL := bytes.LastIndexByte(trimmedEnd, '\n')
 		var tail []byte
 		if lastNL < 0 {
@@ -348,13 +783,29 @@ func stripLeadingYAMLCommentsAndDocMarker(src []byte) ([]byte, int) {
 		} else {
 			tail = trimmedEnd[lastNL+1:]
 		}
-		tt := bytes.TrimSpace(tail)
-		if bytes.Equal(tt, []byte("...")) || (len(tt) > 0 && tt[0] == '#') {
+		cleanTail, strippedComment := stripTrailingYAMLCommentOutsideJSONString(tail)
+		tt := bytes.TrimSpace(cleanTail)
+		if len(tt) == 0 {
 			if lastNL < 0 {
-				break
+				return nil, skippedLines
 			}
 			trimmedEnd = bytes.TrimRight(trimmedEnd[:lastNL], " \t\r\n")
 			continue
+		}
+		if !sawDocEnd && bytes.HasPrefix(tail, []byte("...")) && bytes.Equal(tt, []byte("...")) {
+			sawDocEnd = true
+			if lastNL < 0 {
+				return nil, skippedLines
+			}
+			trimmedEnd = bytes.TrimRight(trimmedEnd[:lastNL], " \t\r\n")
+			continue
+		}
+		if strippedComment {
+			if lastNL < 0 {
+				trimmedEnd = cleanTail
+			} else {
+				trimmedEnd = append(append([]byte(nil), trimmedEnd[:lastNL+1]...), cleanTail...)
+			}
 		}
 		break
 	}

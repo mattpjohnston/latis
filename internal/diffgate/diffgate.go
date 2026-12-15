@@ -241,31 +241,60 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 		baseFPs := map[model.Fingerprint]bool{}
 		baseExemptedFPs := map[model.Fingerprint]bool{}
 		if isRenamedDest {
-			activeRulesOnBase := map[model.RuleID]bool{}
-			exemptRulesOnBase := map[model.RuleID]bool{}
+			// Match only exact pre-existing findings from oldPath so newly exposed
+			// findings (e.g., an sshd_config directive previously overridden by a
+			// drop-in in oldPath's directory) sharing the same RuleID cannot be
+			// smuggled into baseFPs or baseExemptedFPs.
+			type renamedFindingIdentity struct {
+				file    string
+				ruleID  model.RuleID
+				line    int
+				subkind model.FindingSubkind
+				message string
+			}
+			activeOnBase := map[renamedFindingIdentity]bool{}
+			exemptOnBase := map[renamedFindingIdentity]bool{}
 			for _, f := range baseP.Findings {
 				if f.IsTest && !pol.FlagTestFiles {
 					continue
 				}
+				fFile := strings.TrimPrefix(filepath.ToSlash(f.File), "./")
+				if fFile == oldPath {
+					fFile = rel
+				}
+				id := renamedFindingIdentity{
+					file:    fFile,
+					ruleID:  f.RuleID,
+					line:    f.Line,
+					subkind: f.Subkind,
+					message: f.Message,
+				}
 				if f.Exempted {
 					if isHardeningRule(f.RuleID) {
-						exemptRulesOnBase[f.RuleID] = true
+						exemptOnBase[id] = true
 					}
 					continue
 				}
-				activeRulesOnBase[f.RuleID] = true
+				activeOnBase[id] = true
 			}
 			for _, f := range basePForFPs.Findings {
 				if f.IsTest && !pol.FlagTestFiles {
 					continue
 				}
+				id := renamedFindingIdentity{
+					file:    strings.TrimPrefix(filepath.ToSlash(f.File), "./"),
+					ruleID:  f.RuleID,
+					line:    f.Line,
+					subkind: f.Subkind,
+					message: f.Message,
+				}
 				if f.Exempted {
-					if isHardeningRule(f.RuleID) && exemptRulesOnBase[f.RuleID] {
+					if isHardeningRule(f.RuleID) && exemptOnBase[id] {
 						baseExemptedFPs[f.Fingerprint] = true
 					}
 					continue
 				}
-				if activeRulesOnBase[f.RuleID] {
+				if activeOnBase[id] {
 					baseFPs[f.Fingerprint] = true
 				}
 			}

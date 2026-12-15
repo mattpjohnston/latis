@@ -140,6 +140,14 @@ func ProbeTLSWithOptions(ctx context.Context, target string, opts ProbeTLSOption
 		dialCtx, cancel = context.WithTimeout(ctx, opts.Timeout)
 		defer cancel()
 	}
+	// Compare ctx.Deadline() against dialCtx's actual deadline captured before dialing
+	// so TCP dial latency cannot skew hsDeadlineFromParent into false-positive ProbeIncomplete.
+	hsDeadlineFromParent := false
+	if ctxDeadline, ok := ctx.Deadline(); ok {
+		if dialDeadline, hasDialDeadline := dialCtx.Deadline(); hasDialDeadline && !ctxDeadline.After(dialDeadline) {
+			hsDeadlineFromParent = true
+		}
+	}
 
 	// Pass the parent ctx to net.Dialer so per-target SYN timeouts surface as net i/o timeouts
 	// rather than context.DeadlineExceeded while still honoring parent context cancellation/deadlines.
@@ -159,7 +167,6 @@ func ProbeTLSWithOptions(ctx context.Context, target string, opts ProbeTLSOption
 	}
 	fc := newFlightCountingConn(tcpConn)
 	conn := tls.Client(fc, pqcCfg)
-	hsDeadlineFromParent := deadlineFromParentCtx(ctx, opts.Timeout)
 	if hsErr := conn.HandshakeContext(dialCtx); hsErr != nil {
 		_ = conn.Close()
 		flight := fc.StopAndSnapshot()

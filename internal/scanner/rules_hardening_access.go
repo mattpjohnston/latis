@@ -573,7 +573,7 @@ func hclEvalLocalExpr(expr *gotreesitter.Node, lang *gotreesitter.Language, src 
 	if s, ok := hclExprStaticString(n, lang, src); ok {
 		return hclLocalVal{hasStr: true, str: s, fullyResolved: true}, true
 	}
-	if rendered, interpolated, hadDirective, ok := hclRenderTemplateWithPlaceholders(n, lang, src, true); ok && interpolated {
+	if rendered, interpolated, hadDirective, ok := hclRenderTemplateWithPlaceholdersInScope(n, lang, src, scope, true); ok && interpolated {
 		var doc any
 		if err := json.Unmarshal([]byte(rendered), &doc); err == nil {
 			if _, isMap := doc.(map[string]any); isMap {
@@ -880,6 +880,31 @@ func hclBodyFirstStaticStringInScope(body *gotreesitter.Node, lang *gotreesitter
 	return "", true, false
 }
 
+func hclBodyDynamicIteratorName(dynBody *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope) (val string, present bool, resolved bool) {
+	attrs := hclBodyAttrs(dynBody, lang, src, "iterator")
+	if len(attrs) == 0 {
+		return "", false, false
+	}
+	for _, a := range attrs {
+		n := hclUnwrapExpr(a.expr, lang)
+		if n != nil && !n.HasError() && n.Type(lang) == "variable_expr" {
+			for i := 0; i < n.NamedChildCount(); i++ {
+				if n.NamedChild(i).Type(lang) == "identifier" {
+					if ident := strings.TrimSpace(n.NamedChild(i).Text(src)); ident != "" {
+						return ident, true, true
+					}
+				}
+			}
+		}
+		if s, ok := hclExprResolveStringInScope(a.expr, lang, src, scope); ok {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				return trimmed, true, true
+			}
+		}
+	}
+	return "", true, false
+}
+
 func hclBodyFirstStaticIntInScope(body *gotreesitter.Node, lang *gotreesitter.Language, src []byte, name string, scope hclEvalScope) (val int, present bool, resolved bool) {
 	attrs := hclBodyAttrs(body, lang, src, name)
 	if len(attrs) == 0 {
@@ -1072,14 +1097,22 @@ func isScopedInterpolatedARN(raw string) bool {
 
 func isWildcardAllResourcesARN(raw string) bool {
 	s := strings.TrimSpace(raw)
-	if s == "*" {
+	if strings.Contains(s, "*") && strings.Trim(s, "*?:") == "" {
 		return true
 	}
 	if !strings.HasPrefix(strings.ToLower(s), "arn:") {
 		return false
 	}
 	parts := strings.SplitN(s, ":", 6)
-	if len(parts) != 6 {
+	if len(parts) < 6 {
+		if strings.HasSuffix(s, "*") {
+			return true
+		}
+		for _, p := range parts[1:] {
+			if strings.ContainsAny(strings.TrimSpace(p), "*?") {
+				return true
+			}
+		}
 		return false
 	}
 	part := strings.TrimSpace(parts[1])
@@ -1119,7 +1152,7 @@ func hclExprResolveIAMResourcesInScope(expr *gotreesitter.Node, lang *gotreesitt
 	if hclExprIsKnownScopedTFResourceARN(expr, lang, src) {
 		return []string{hclScopedARNPlaceholder}, true
 	}
-	if rendered, interpolated, hadDirective, ok := hclRenderTemplateWithPlaceholders(expr, lang, src, false); ok && interpolated {
+	if rendered, interpolated, hadDirective, ok := hclRenderTemplateWithPlaceholdersInScope(expr, lang, src, scope, false); ok && interpolated {
 		return []string{rendered}, !hadDirective && isScopedTFOrARNResource(rendered)
 	}
 	if parts, ok := hclExtractAttrPath(expr, lang, src); ok {
@@ -1204,7 +1237,7 @@ func hclExprResolveIAMResourcesInScope(expr *gotreesitter.Node, lang *gotreesitt
 			out = append(out, hclScopedARNPlaceholder)
 			continue
 		}
-		if rendered, interpolated, hadDirective, ok := hclRenderTemplateWithPlaceholders(ch, lang, src, false); ok && interpolated {
+		if rendered, interpolated, hadDirective, ok := hclRenderTemplateWithPlaceholdersInScope(ch, lang, src, scope, false); ok && interpolated {
 			out = append(out, rendered)
 			if hadDirective || !isScopedTFOrARNResource(rendered) {
 				allValid = false
@@ -1293,12 +1326,94 @@ func updateJSONStringState(s string, inStr, escaped bool) (bool, bool) {
 	return inStr, escaped
 }
 
-// hclRenderTemplateWithPlaceholders converts a quoted HCL string or heredoc containing ${...}
-// interpolations or %{if}/%{for} template directives into a concrete string by substituting an
-// opaque placeholder for each dynamic span. When forJSON is true, dynamic spans outside JSON
-// string literals are wrapped in double quotes so the rendered document remains valid JSON for
-// downstream IAM statement inspection.
-func hclRenderTemplateWithPlaceholders(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte, forJSON bool) (rendered string, interpolated, hadDirective, ok bool) {
+// lastNonSpaceByte returns the last non-ASCII-whitespace byte in s, or 0 if none.
+func lastNonSpaceByte(s string) byte {
+	for i := len(s) - 1; i >= 0; i-- {
+		switch s[i] {
+		case ' ', '\t', '\r', '\n':
+		default:
+			return s[i]
+		}
+	}
+	return 0
+}
+
+// normalizeJSONDirectiveArtifacts cleans minor comma artifacts (leading `[,`/`{,`, duplicate `,,`,
+// trailing `,]`/`,}`) introduced outside JSON strings when stripping HCL template directives
+// (`%{if}`, `%{else}`, `%{endif}`, `%{for}`, `%{endfor}`) from a JSON heredoc.
+func normalizeJSONDirectiveArtifacts(s string) string {
+	out := make([]byte, 0, len(s))
+	inStr := false
+	escaped := false
+	var lastSig byte
+	lastSigIdx := -1
+
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			out = append(out, c)
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				inStr = false
+				lastSig = '"'
+				lastSigIdx = len(out) - 1
+			}
+			continue
+		}
+		switch c {
+		case ' ', '\t', '\r', '\n':
+			out = append(out, c)
+		case '"':
+			inStr = true
+			out = append(out, c)
+			lastSig = '"'
+			lastSigIdx = len(out) - 1
+		case ',':
+			if lastSig == 0 || lastSig == '[' || lastSig == '{' || lastSig == ',' || lastSig == ':' {
+				continue
+			}
+			out = append(out, c)
+			lastSig = ','
+			lastSigIdx = len(out) - 1
+		case ']', '}':
+			if lastSig == ',' && lastSigIdx >= 0 {
+				out[lastSigIdx] = ' '
+			}
+			out = append(out, c)
+			lastSig = c
+			lastSigIdx = len(out) - 1
+		default:
+			out = append(out, c)
+			lastSig = c
+			lastSigIdx = len(out) - 1
+		}
+	}
+	return string(out)
+}
+
+func hclTemplateIfStaticCond(ifIntro *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (bool, bool) {
+	if ifIntro == nil {
+		return false, false
+	}
+	for i := 0; i < ifIntro.NamedChildCount(); i++ {
+		ch := ifIntro.NamedChild(i)
+		if ch.Type(lang) == "expression" {
+			return hclExprStaticBool(ch, lang, src)
+		}
+	}
+	return false, false
+}
+
+// hclRenderTemplateWithPlaceholdersInScope converts a quoted HCL string or heredoc containing ${...}
+// interpolations or %{if}/%{for} template directives into a concrete string by resolving static
+// in-scope references or substituting an opaque placeholder for each dynamic span. When forJSON is
+// true, dynamic spans outside JSON string literals are rendered safely so surrounding unconditional
+// JSON statements still parse for downstream IAM statement inspection.
+func hclRenderTemplateWithPlaceholdersInScope(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, forJSON bool) (rendered string, interpolated, hadDirective, ok bool) {
 	n := hclUnwrapExpr(expr, lang)
 	if n == nil || n.HasError() {
 		return "", false, false, false
@@ -1331,70 +1446,239 @@ func hclRenderTemplateWithPlaceholders(expr *gotreesitter.Node, lang *gotreesitt
 		return "", false, false, false
 	}
 
-	isIndentedHeredoc := false
-	var out strings.Builder
-	inJSONString := false
-	jsonEscaped := false
+	renderPass := func(omitDynamicDirectives bool) (string, bool, bool, bool) {
+		isIndentedHeredoc := false
+		var out strings.Builder
+		inJSONString := false
+		jsonEscaped := false
+		passInterp := false
+		passDirective := false
 
-	for i := 0; i < tmpl.ChildCount(); i++ {
-		ch := tmpl.Child(i)
-		switch ch.Type(lang) {
-		case "quoted_template_start", "quoted_template_end", "heredoc_identifier":
-		case "heredoc_start":
-			if strings.Contains(ch.Text(src), "-") {
-				isIndentedHeredoc = true
+		var renderChildren func(node *gotreesitter.Node, depth int) bool
+		var renderChild func(ch *gotreesitter.Node, depth int) bool
+
+		renderChildren = func(node *gotreesitter.Node, depth int) bool {
+			if node == nil || depth > 16 {
+				return false
 			}
-		case "template_literal":
-			var chunk string
-			if isHeredoc {
-				chunk = hclUnescapeHeredocChunk(ch.Text(src))
-			} else {
-				var unescOK bool
-				chunk, unescOK = hclUnescapeQuoted(ch.Text(src))
-				if !unescOK {
-					return "", false, false, false
+			for i := 0; i < node.ChildCount(); i++ {
+				if !renderChild(node.Child(i), depth) {
+					return false
 				}
 			}
-			out.WriteString(chunk)
-			if forJSON {
-				inJSONString, jsonEscaped = updateJSONStringState(chunk, inJSONString, jsonEscaped)
+			return true
+		}
+
+		renderChild = func(ch *gotreesitter.Node, depth int) bool {
+			if ch == nil || depth > 16 {
+				return false
 			}
-		case "template_interpolation":
-			interpolated = true
-			placeholder := hclInterpPlaceholder
-			if innerExpr := hclTemplateInterpExpr(ch, lang); innerExpr != nil && hclExprIsKnownScopedTFResourceARN(innerExpr, lang, src) {
-				placeholder = hclScopedARNPlaceholder
-			}
-			if forJSON && !inJSONString {
-				out.WriteByte('"')
-				out.WriteString(placeholder)
-				out.WriteByte('"')
-			} else {
-				out.WriteString(placeholder)
-			}
-		case "template_directive":
-			if forJSON && inJSONString && jsonEscaped {
-				return "", false, false, false
-			}
-			interpolated = true
-			hadDirective = true
-			if forJSON && !inJSONString {
-				out.WriteByte('"')
-				out.WriteString(hclInterpPlaceholder)
-				out.WriteByte('"')
-			} else {
-				out.WriteString(hclInterpPlaceholder)
-			}
-		default:
-			if ch.IsError() || ch.HasError() {
-				return "", false, false, false
+			switch ch.Type(lang) {
+			case "quoted_template_start", "quoted_template_end", "heredoc_identifier",
+				"template_if_intro", "template_else_intro", "template_if_end",
+				"template_for_start", "template_for_end":
+				return true
+			case "heredoc_start":
+				if strings.Contains(ch.Text(src), "-") {
+					isIndentedHeredoc = true
+				}
+				return true
+			case "template_literal":
+				var chunk string
+				if isHeredoc {
+					chunk = hclUnescapeHeredocChunk(ch.Text(src))
+				} else {
+					var unescOK bool
+					chunk, unescOK = hclUnescapeQuoted(ch.Text(src))
+					if !unescOK {
+						return false
+					}
+				}
+				out.WriteString(chunk)
+				if forJSON {
+					inJSONString, jsonEscaped = updateJSONStringState(chunk, inJSONString, jsonEscaped)
+				}
+				return true
+			case "template_interpolation":
+				passInterp = true
+				innerExpr := hclTemplateInterpExpr(ch, lang)
+				if innerExpr != nil {
+					if s, resolved := hclExprResolveStringInScope(innerExpr, lang, src, scope); resolved && !isTFInterpString(s) {
+						if forJSON {
+							if enc, err := json.Marshal(s); err == nil && len(enc) >= 2 {
+								if inJSONString {
+									out.Write(enc[1 : len(enc)-1])
+								} else {
+									out.Write(enc)
+								}
+								return true
+							}
+						} else {
+							out.WriteString(s)
+							return true
+						}
+					}
+				}
+				placeholder := hclInterpPlaceholder
+				if innerExpr != nil && hclExprIsKnownScopedTFResourceARN(innerExpr, lang, src) {
+					placeholder = hclScopedARNPlaceholder
+				}
+				if forJSON && !inJSONString {
+					out.WriteByte('"')
+					out.WriteString(placeholder)
+					out.WriteByte('"')
+				} else {
+					out.WriteString(placeholder)
+				}
+				return true
+			case "template_directive":
+				if forJSON && inJSONString && jsonEscaped {
+					return false
+				}
+				passInterp = true
+				passDirective = true
+				if !forJSON || inJSONString {
+					out.WriteString(hclInterpPlaceholder)
+					return true
+				}
+				// Outside JSON string literals: never emit a raw quoted placeholder token between
+				// JSON siblings; handle value position (after ':') vs structural siblings cleanly.
+				inValuePos := lastNonSpaceByte(out.String()) == ':'
+				if ch.NamedChildCount() == 1 {
+					inner := ch.NamedChild(0)
+					switch inner.Type(lang) {
+					case "template_if":
+						var ifIntro *gotreesitter.Node
+						var thenNodes, elseNodes []*gotreesitter.Node
+						inElse := false
+						for j := 0; j < inner.ChildCount(); j++ {
+							part := inner.Child(j)
+							switch part.Type(lang) {
+							case "template_if_intro":
+								ifIntro = part
+							case "template_else_intro":
+								inElse = true
+							case "template_if_end":
+							default:
+								if inElse {
+									elseNodes = append(elseNodes, part)
+								} else {
+									thenNodes = append(thenNodes, part)
+								}
+							}
+						}
+						renderSlice := func(nodes []*gotreesitter.Node) (int, bool) {
+							beforeLen := out.Len()
+							for _, sub := range nodes {
+								if !renderChild(sub, depth+1) {
+									return 0, false
+								}
+							}
+							return out.Len() - beforeLen, true
+						}
+						if condVal, isStatic := hclTemplateIfStaticCond(ifIntro, lang, src); isStatic {
+							var branch []*gotreesitter.Node
+							if condVal {
+								branch = thenNodes
+							} else {
+								branch = elseNodes
+							}
+							written, okB := renderSlice(branch)
+							if !okB {
+								return false
+							}
+							if written == 0 {
+								if inValuePos {
+									out.WriteByte('"')
+									out.WriteString(hclInterpPlaceholder)
+									out.WriteByte('"')
+								} else {
+									out.WriteByte(' ')
+								}
+							}
+							return true
+						}
+						if inValuePos {
+							out.WriteByte('"')
+							out.WriteString(hclInterpPlaceholder)
+							out.WriteByte('"')
+							return true
+						}
+						if omitDynamicDirectives {
+							out.WriteByte(' ')
+							return true
+						}
+						thenWritten, okT := renderSlice(thenNodes)
+						if !okT {
+							return false
+						}
+						if len(elseNodes) > 0 {
+							if thenWritten > 0 && !inJSONString {
+								out.WriteByte(',')
+							}
+							if _, okE := renderSlice(elseNodes); !okE {
+								return false
+							}
+						}
+						if thenWritten == 0 && len(elseNodes) == 0 {
+							out.WriteByte(' ')
+						}
+						return true
+					case "template_for":
+						if inValuePos {
+							out.WriteByte('"')
+							out.WriteString(hclInterpPlaceholder)
+							out.WriteByte('"')
+							return true
+						}
+						if omitDynamicDirectives {
+							out.WriteByte(' ')
+							return true
+						}
+						beforeLen := out.Len()
+						if !renderChildren(inner, depth+1) {
+							return false
+						}
+						if out.Len() == beforeLen {
+							out.WriteByte(' ')
+						}
+						return true
+					}
+				}
+				if inValuePos {
+					out.WriteByte('"')
+					out.WriteString(hclInterpPlaceholder)
+					out.WriteByte('"')
+				} else {
+					out.WriteByte(' ')
+				}
+				return true
+			default:
+				return !ch.IsError() && !ch.HasError()
 			}
 		}
+
+		if !renderChildren(tmpl, 0) {
+			return "", false, false, false
+		}
+		res := out.String()
+		if isHeredoc && isIndentedHeredoc {
+			res = hclStripHeredocIndent(res)
+		}
+		if forJSON && passDirective {
+			res = normalizeJSONDirectiveArtifacts(res)
+		}
+		return res, passInterp, passDirective, true
 	}
 
-	rendered = out.String()
-	if isHeredoc && isIndentedHeredoc {
-		rendered = hclStripHeredocIndent(rendered)
+	rendered, interpolated, hadDirective, ok = renderPass(false)
+	if !ok {
+		return "", false, false, false
+	}
+	if forJSON && hadDirective && !json.Valid([]byte(rendered)) {
+		if fallback, fbInterp, fbDir, fbOK := renderPass(true); fbOK && json.Valid([]byte(fallback)) {
+			return fallback, fbInterp, fbDir, true
+		}
 	}
 	return rendered, interpolated, hadDirective, true
 }
@@ -1536,7 +1820,7 @@ func hclExprToAnyInScopeWithDup(expr *gotreesitter.Node, lang *gotreesitter.Lang
 	if s, ok := hclExprStaticString(n, lang, src); ok {
 		return s, true, true
 	}
-	if s, interpolated, hadDirective, ok := hclRenderTemplateWithPlaceholders(n, lang, src, false); ok {
+	if s, interpolated, hadDirective, ok := hclRenderTemplateWithPlaceholdersInScope(n, lang, src, scope, false); ok {
 		if hadDirective && meta != nil {
 			meta.hadDirective = true
 		}
@@ -1776,15 +2060,133 @@ func scanTerraformAccessHardening(relPath string, root *gotreesitter.Node, lang 
 			"aws_s3_bucket_policy", "aws_sqs_queue_policy", "aws_sns_topic_policy", "aws_kms_key":
 			scanTFIAMPolicyAttr(relPath, resType+"."+resName, "tf-iam-strict:"+resType+"."+resName, startLine, blkBody, "policy", lang, src, scope, exempts, fp, isTest, blockAllowPositive)
 		case "aws_iam_role":
-			scanTFIAMPolicyAttr(relPath, resType+"."+resName, "tf-iam-strict:"+resType+"."+resName+".assume_role_policy", startLine, blkBody, "assume_role_policy", lang, src, scope, exempts, fp, isTest, blockAllowPositive)
-			for subIdx, sub := range hclSubBlocks(blkBody, lang, src, "inline_policy") {
-				_, _, subBody := hclBlockHeader(sub, lang, src)
-				inlineKey := fmt.Sprintf("inline_policy[%d]", subIdx)
-				if inName, ok := hclBodyFirstStaticString(subBody, lang, src, "name"); ok && inName != "" {
-					inlineKey = "inline_policy." + inName
-				}
-				scanTFIAMPolicyAttr(relPath, resType+"."+resName+"."+inlineKey, "tf-iam-strict:"+resType+"."+resName+"."+inlineKey, int(sub.StartPoint().Row)+1, subBody, "policy", lang, src, scope, exempts, fp, isTest, blockAllowPositive)
+			scanTFAWSIAMRole(relPath, resType, resName, startLine, blkBody, lang, src, scope, exempts, fp, isTest, blockAllowPositive)
+		}
+	}
+}
+
+func hclExprIsIAMPolicyDocJSONRef(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
+	parts, ok := hclExtractAttrPath(expr, lang, src)
+	return ok && len(parts) == 4 && parts[0] == "data" && parts[1] == "aws_iam_policy_document" && parts[3] == "json"
+}
+
+func scanTFAWSIAMRole(relPath, resType, resName string, startLine int, blkBody *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, exempts *fileExemptionCache, fp *model.FilePosture, isTest, blockAllowPositive bool) {
+	var dynFP model.FilePosture
+	dynUnresolved := false
+
+	for dynIdx, dyn := range hclSubBlocks(blkBody, lang, src, "dynamic") {
+		_, dynLabels, dynBody := hclBlockHeader(dyn, lang, src)
+		if dynBody == nil || len(dynLabels) == 0 || dynLabels[0] != "inline_policy" {
+			continue
+		}
+		contents := hclSubBlocks(dynBody, lang, src, "content")
+		if len(contents) == 0 {
+			dynUnresolved = true
+			continue
+		}
+		iterName := "inline_policy"
+		iterUnresolved := false
+		if customIter, present, resolved := hclBodyDynamicIteratorName(dynBody, lang, src, scope); present {
+			if resolved && customIter != "" {
+				iterName = customIter
+			} else {
+				iterUnresolved = true
+				dynUnresolved = true
 			}
+		}
+		forEachAttrs := hclBodyAttrs(dynBody, lang, src, "for_each")
+		if !iterUnresolved && len(forEachAttrs) > 0 {
+			if items, ok := hclExprResolveForEach(forEachAttrs[0].expr, lang, src, scope); ok {
+				for _, item := range items {
+					parentScope := scope
+					iterScope := hclEvalScope{
+						parent:     &parentScope,
+						locals:     scope.locals,
+						iterName:   iterName,
+						hasIterVal: true,
+						iterKey:    item.key,
+						iterVal:    item.val,
+					}
+					for _, contentBlk := range contents {
+						_, _, contentBody := hclBlockHeader(contentBlk, lang, src)
+						if contentBody == nil {
+							dynUnresolved = true
+							continue
+						}
+						inlineKey := fmt.Sprintf("inline_policy.dynamic[%d][%s]", dynIdx, item.key)
+						if inName, present, resolved := hclBodyFirstStaticStringInScope(contentBody, lang, src, "name", iterScope); present && resolved && inName != "" {
+							inlineKey = fmt.Sprintf("inline_policy.dynamic[%d].%s", dynIdx, inName)
+						}
+						cLine := int(contentBlk.StartPoint().Row) + 1
+						policyAttrs := hclBodyAttrs(contentBody, lang, src, "policy")
+						if len(policyAttrs) == 0 {
+							dynUnresolved = true
+							continue
+						}
+						var itemFP model.FilePosture
+						scanTFIAMPolicyAttr(relPath, resType+"."+resName+"."+inlineKey, "tf-iam-strict:"+resType+"."+resName+"."+inlineKey, cLine, contentBody, "policy", lang, src, iterScope, exempts, &itemFP, isTest, blockAllowPositive)
+						if len(itemFP.Findings) > 0 {
+							dynFP.Findings = append(dynFP.Findings, itemFP.Findings...)
+						}
+						if itemFP.Hardening.HasWeakAccessControl {
+							dynFP.Hardening.HasWeakAccessControl = true
+						}
+						for _, ctrl := range itemFP.Hardening.AuthControls {
+							dynFP.Hardening.AddAuthControl(ctrl)
+						}
+						if !itemFP.Hardening.HasStrictAuthOrMTLS && len(itemFP.Findings) == 0 && !itemFP.Hardening.HasWeakAccessControl {
+							allDocRefs := true
+							for _, pa := range policyAttrs {
+								if !hclExprIsIAMPolicyDocJSONRef(pa.expr, lang, src) {
+									allDocRefs = false
+									break
+								}
+							}
+							if !allDocRefs {
+								dynUnresolved = true
+							}
+						}
+					}
+				}
+				continue
+			}
+		}
+		// Unresolved or omitted for_each: still inspect content.policy for static wildcards,
+		// and fail closed by withholding tf-iam-strict across the aws_iam_role.
+		dynUnresolved = true
+		for _, contentBlk := range contents {
+			_, _, contentBody := hclBlockHeader(contentBlk, lang, src)
+			if contentBody == nil {
+				continue
+			}
+			inlineKey := fmt.Sprintf("inline_policy.dynamic[%d]", dynIdx)
+			if inName, present, resolved := hclBodyFirstStaticStringInScope(contentBody, lang, src, "name", scope); present && resolved && inName != "" {
+				inlineKey = fmt.Sprintf("inline_policy.dynamic[%d].%s", dynIdx, inName)
+			}
+			cLine := int(contentBlk.StartPoint().Row) + 1
+			scanTFIAMPolicyAttr(relPath, resType+"."+resName+"."+inlineKey, "tf-iam-strict:"+resType+"."+resName+"."+inlineKey, cLine, contentBody, "policy", lang, src, scope, exempts, &dynFP, isTest, false)
+		}
+	}
+
+	roleAllowPositive := blockAllowPositive && !dynUnresolved
+	scanTFIAMPolicyAttr(relPath, resType+"."+resName, "tf-iam-strict:"+resType+"."+resName+".assume_role_policy", startLine, blkBody, "assume_role_policy", lang, src, scope, exempts, fp, isTest, roleAllowPositive)
+	for subIdx, sub := range hclSubBlocks(blkBody, lang, src, "inline_policy") {
+		_, _, subBody := hclBlockHeader(sub, lang, src)
+		inlineKey := fmt.Sprintf("inline_policy[%d]", subIdx)
+		if inName, ok := hclBodyFirstStaticString(subBody, lang, src, "name"); ok && inName != "" {
+			inlineKey = "inline_policy." + inName
+		}
+		scanTFIAMPolicyAttr(relPath, resType+"."+resName+"."+inlineKey, "tf-iam-strict:"+resType+"."+resName+"."+inlineKey, int(sub.StartPoint().Row)+1, subBody, "policy", lang, src, scope, exempts, fp, isTest, roleAllowPositive)
+	}
+	if len(dynFP.Findings) > 0 {
+		fp.Findings = append(fp.Findings, dynFP.Findings...)
+	}
+	if dynFP.Hardening.HasWeakAccessControl {
+		fp.Hardening.HasWeakAccessControl = true
+	}
+	if roleAllowPositive {
+		for _, ctrl := range dynFP.Hardening.AuthControls {
+			fp.Hardening.AddAuthControl(ctrl)
 		}
 	}
 }
@@ -1823,11 +2225,16 @@ func scanTFAWSSecurityGroup(relPath, resName string, startLine int, blkBody *got
 			continue
 		}
 		iterName := "ingress"
-		if customIter, present, resolved := hclBodyFirstStaticStringInScope(dynBody, lang, src, "iterator", scope); present && resolved && customIter != "" {
-			iterName = customIter
+		iterUnresolved := false
+		if customIter, present, resolved := hclBodyDynamicIteratorName(dynBody, lang, src, scope); present {
+			if resolved && customIter != "" {
+				iterName = customIter
+			} else {
+				iterUnresolved = true
+			}
 		}
 		forEachAttrs := hclBodyAttrs(dynBody, lang, src, "for_each")
-		if len(forEachAttrs) > 0 {
+		if !iterUnresolved && len(forEachAttrs) > 0 {
 			if items, ok := hclExprResolveForEach(forEachAttrs[0].expr, lang, src, scope); ok {
 				for _, item := range items {
 					parentScope := scope
@@ -2292,11 +2699,16 @@ func scanTFIAMPolicyDocumentDataWithDocs(relPath, resName string, startLine int,
 			continue
 		}
 		iterName := "statement"
-		if customIter, present, resolved := hclBodyFirstStaticStringInScope(dynBody, lang, src, "iterator", scope); present && resolved && customIter != "" {
-			iterName = customIter
+		iterUnresolved := false
+		if customIter, present, resolved := hclBodyDynamicIteratorName(dynBody, lang, src, scope); present {
+			if resolved && customIter != "" {
+				iterName = customIter
+			} else {
+				iterUnresolved = true
+			}
 		}
 		forEachAttrs := hclBodyAttrs(dynBody, lang, src, "for_each")
-		if len(forEachAttrs) > 0 {
+		if !iterUnresolved && len(forEachAttrs) > 0 {
 			if items, ok := hclExprResolveForEach(forEachAttrs[0].expr, lang, src, scope); ok {
 				for itemIdx, item := range items {
 					hasAnyPolicyContent = true
@@ -2545,7 +2957,7 @@ func evalTFIAMDocPolicyRefElem(relPath, resName, attrName string, elemIdx int, e
 	if rawJSON, ok := hclExprResolveStringInScope(expr, lang, src, scope); ok {
 		return evalTFIAMInlineDocJSON(relPath, subLabel, lineNo, startLine, rawJSON, true, exempts, fp, isTest)
 	}
-	if renderedJSON, _, hadDirective, ok := hclRenderTemplateWithPlaceholders(expr, lang, src, true); ok {
+	if renderedJSON, _, hadDirective, ok := hclRenderTemplateWithPlaceholdersInScope(expr, lang, src, scope, true); ok {
 		return evalTFIAMInlineDocJSON(relPath, subLabel, lineNo, startLine, renderedJSON, !hadDirective, exempts, fp, isTest)
 	}
 	var meta hclAnyMeta
@@ -2727,13 +3139,18 @@ func evalTFIAMStatementBody(relPath, resName, stmtLabel string, stmtNum, stLine,
 			continue
 		}
 		iterName := dynType
-		if customIter, present, resolved := hclBodyFirstStaticStringInScope(dynBody, lang, src, "iterator", scope); present && resolved && customIter != "" {
-			iterName = customIter
+		iterUnresolved := false
+		if customIter, present, resolved := hclBodyDynamicIteratorName(dynBody, lang, src, scope); present {
+			if resolved && customIter != "" {
+				iterName = customIter
+			} else {
+				iterUnresolved = true
+			}
 		}
 		forEachAttrs := hclBodyAttrs(dynBody, lang, src, "for_each")
 		resolvedForEach := false
 		var items []hclIterItem
-		if len(forEachAttrs) > 0 {
+		if !iterUnresolved && len(forEachAttrs) > 0 {
 			items, resolvedForEach = hclExprResolveForEach(forEachAttrs[0].expr, lang, src, scope)
 		}
 		if !resolvedForEach {
@@ -2807,7 +3224,7 @@ func evalTFIAMStatementBody(relPath, resName, stmtLabel string, stmtNum, stLine,
 	}
 	for _, r := range resources {
 		rt := strings.TrimSpace(r)
-		if isWildcardAllResourcesARN(rt) {
+		if !iamResourceElemIsAnalyzable(rt) {
 			hasUnresolved = true
 		}
 		if sliceContainsStar(actions) && (isTFInterpString(rt) || isWildcardAllResourcesARN(rt) || strings.HasSuffix(rt, "*")) {
@@ -2918,7 +3335,7 @@ func scanTFIAMPolicyAttr(relPath, label, controlKey string, startLine int, blkBo
 			}
 			continue
 		}
-		if renderedJSON, _, hadDirective, ok := hclRenderTemplateWithPlaceholders(a.expr, lang, src, true); ok {
+		if renderedJSON, _, hadDirective, ok := hclRenderTemplateWithPlaceholdersInScope(a.expr, lang, src, scope, true); ok {
 			var doc any
 			if err := json.Unmarshal([]byte(renderedJSON), &doc); err == nil {
 				evalIAMPolicyDocWithDupKeys(relPath, label, controlKey, a.lineNo, startLine, doc, exempts, fp, isTest, allowPositive && !hadDirective, jsonBytesHasDuplicateCIKeys([]byte(renderedJSON)))
@@ -2986,7 +3403,7 @@ func iamResourceElemIsAnalyzable(raw any) bool {
 			return isScopedTFOrARNResource(v)
 		}
 		trimmed := strings.TrimSpace(v)
-		if trimmed == "" || isWildcardAllResourcesARN(trimmed) {
+		if trimmed == "" || !strings.HasPrefix(strings.ToLower(trimmed), "arn:") || isWildcardAllResourcesARN(trimmed) {
 			return false
 		}
 		return true
@@ -3508,7 +3925,7 @@ func iamHasCallerConstrainingCondition(st map[string]any) (constrained bool, tai
 func sliceContainsStar(items []string) bool {
 	for _, s := range items {
 		t := strings.TrimSpace(s)
-		if t == "*" || t == "*:*" {
+		if strings.Contains(t, "*") && strings.Trim(t, "*?:") == "" {
 			return true
 		}
 	}
@@ -4429,10 +4846,10 @@ func scanNginxAccessHardening(relPath string, rootDirs crossplane.Directives, pa
 				if scopeState.effectiveSSLVerifyClient(scopeState.sslOn) {
 					fp.Hardening.AddAuthControl("nginx-verify-client:" + controlScope)
 				}
-				if scopeState.effectiveAuthRequest() {
+				if scopeState.effectiveAuthRequest() && !nginxBlockHasChildLocDisabling(list, scopeState, "auth_request") {
 					fp.Hardening.AddAuthControl("nginx-auth-request:" + controlScope)
 				}
-				if scopeState.effectiveAuthBasic() {
+				if scopeState.effectiveAuthBasic() && !nginxBlockHasChildLocDisabling(list, scopeState, "auth_basic") {
 					fp.Hardening.AddAuthControl("nginx-auth-basic:" + controlScope)
 				}
 			}
@@ -4688,6 +5105,95 @@ func walkEnvoyAccessNode(relPath string, node *yaml.Node, depth int, active, vis
 	}
 }
 
+func isEnvoyAuthTerminalRouterFilter(f *yaml.Node) bool {
+	if f == nil || f.Kind != yaml.MappingNode {
+		return false
+	}
+	if dNode := yamlMappingValue(f, "disabled"); dNode != nil {
+		if b, ok := extractEnvoyBoolValue(dNode); ok && b {
+			return false
+		}
+	}
+	if name, ok := yamlPlainStringScalar(yamlMappingValue(f, "name")); ok {
+		nl := strings.ToLower(strings.TrimSpace(name))
+		if nl == "envoy.filters.http.router" || nl == "envoy.router" {
+			return true
+		}
+	}
+	for _, k := range []string{"typed_config", "typedConfig"} {
+		if tc := resolveYAMLAlias(yamlMappingValue(f, k)); tc != nil && tc.Kind == yaml.MappingNode {
+			if t, ok := yamlPlainStringScalar(yamlMappingValue(tc, "@type")); ok {
+				tl := strings.ToLower(strings.TrimSpace(t))
+				if strings.Contains(tl, "filters.http.router.") || strings.Contains(tl, "filter.http.router.") {
+					return true
+				}
+			}
+			if tu, _, isTS := unwrapEnvoyAuthTypedStruct(tc); isTS {
+				if strings.Contains(tu, "filters.http.router.") || strings.Contains(tu, "filter.http.router.") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func unwrapEnvoyAuthTypedStruct(node *yaml.Node) (typeURL string, inner *yaml.Node, ok bool) {
+	node = resolveYAMLAlias(node)
+	if node == nil || node.Kind != yaml.MappingNode {
+		return "", nil, false
+	}
+	t, hasType := yamlPlainStringScalar(yamlMappingValue(node, "@type"))
+	if !hasType {
+		return "", nil, false
+	}
+	tl := strings.ToLower(strings.TrimSpace(t))
+	if !strings.HasSuffix(tl, ".typedstruct") &&
+		!strings.Contains(tl, "xds.type.v3.typedstruct") &&
+		!strings.Contains(tl, "udpa.type.v1.typedstruct") {
+		return "", nil, false
+	}
+	tu, _ := yamlPlainStringScalar(yamlMappingValue(node, "type_url"))
+	if tu == "" {
+		tu, _ = yamlPlainStringScalar(yamlMappingValue(node, "typeUrl"))
+	}
+	val := resolveYAMLAlias(yamlMappingValue(node, "value"))
+	return strings.ToLower(strings.TrimSpace(tu)), val, true
+}
+
+func envoyAuthIsFilterConfigWrapper(entry *yaml.Node) bool {
+	if entry == nil || entry.Kind != yaml.MappingNode {
+		return false
+	}
+	if t, ok := yamlPlainStringScalar(yamlMappingValue(entry, "@type")); ok {
+		tl := strings.ToLower(strings.TrimSpace(t))
+		if strings.HasSuffix(tl, ".filterconfig") ||
+			strings.Contains(tl, "route.v3.filterconfig") ||
+			strings.Contains(tl, "route.v2.filterconfig") {
+			return true
+		}
+	}
+	return false
+}
+
+func envoyAuthFilterTypedConfig(m *yaml.Node) (*yaml.Node, string) {
+	if m == nil || m.Kind != yaml.MappingNode {
+		return nil, ""
+	}
+	for _, k := range []string{"typed_config", "typedConfig"} {
+		if node := resolveYAMLAlias(yamlMappingValue(m, k)); node != nil && node.Kind == yaml.MappingNode {
+			if tu, inner, isTS := unwrapEnvoyAuthTypedStruct(node); isTS {
+				return inner, tu
+			}
+			if t, ok := yamlPlainStringScalar(yamlMappingValue(node, "@type")); ok {
+				return node, strings.ToLower(strings.TrimSpace(t))
+			}
+			return node, ""
+		}
+	}
+	return nil, ""
+}
+
 func inspectEnvoyHCMAccess(hcmNode *yaml.Node, authIdx *int, listenerKey string, fp *model.FilePosture, allowPositive bool) {
 	if !allowPositive || hcmNode == nil {
 		return
@@ -4713,13 +5219,16 @@ func inspectEnvoyHCMAccess(hcmNode *yaml.Node, authIdx *int, listenerKey string,
 		if f == nil || f.Kind != yaml.MappingNode {
 			continue
 		}
+		if isEnvoyAuthTerminalRouterFilter(f) {
+			break
+		}
 		authKind := envoyAuthFilterKind(f)
 		if authKind == "" {
 			continue
 		}
 		filterName, _ := yamlPlainStringScalar(yamlMappingValue(f, "name"))
 		filterName = strings.ToLower(strings.TrimSpace(filterName))
-		if !envoyHCMAuthFilterEffective(cfg, filterName, authKind) {
+		if !envoyHCMAuthFilterEffectiveForNode(cfg, f, filterName, authKind) {
 			continue
 		}
 		*authIdx++
@@ -4731,41 +5240,169 @@ func inspectEnvoyHCMAccess(hcmNode *yaml.Node, authIdx *int, listenerKey string,
 	}
 }
 
+type envoyAuthOverrideEffect int
+
+const (
+	envoyAuthOverrideNeutral envoyAuthOverrideEffect = iota
+	envoyAuthOverrideWeakens
+	envoyAuthOverrideEnforces
+)
+
+type envoyAuthRouteState struct {
+	weakened   bool
+	hasReqName bool
+}
+
 func envoyHCMAuthFilterEffective(cfg *yaml.Node, filterName, authKind string) bool {
 	if cfg == nil || cfg.Kind != yaml.MappingNode {
 		return true
 	}
-	rc := yamlMappingValue(cfg, "route_config")
-	if rc == nil {
-		rc = yamlMappingValue(cfg, "routeConfig")
+	httpFilters := yamlMappingValue(cfg, "http_filters")
+	if httpFilters == nil {
+		httpFilters = yamlMappingValue(cfg, "httpFilters")
 	}
-	if rc == nil || rc.Kind != yaml.MappingNode {
+	if httpFilters != nil && httpFilters.Kind == yaml.SequenceNode {
+		for _, elem := range httpFilters.Content {
+			f := resolveYAMLAlias(elem)
+			if f == nil || f.Kind != yaml.MappingNode {
+				continue
+			}
+			if isEnvoyAuthTerminalRouterFilter(f) {
+				break
+			}
+			if envoyAuthFilterKind(f) != authKind {
+				continue
+			}
+			fName, _ := yamlPlainStringScalar(yamlMappingValue(f, "name"))
+			fName = strings.ToLower(strings.TrimSpace(fName))
+			if filterName != "" && fName != filterName {
+				continue
+			}
+			if envoyHCMAuthFilterEffectiveForNode(cfg, f, filterName, authKind) {
+				return true
+			}
+		}
+		return false
+	}
+	return envoyHCMAuthFilterEffectiveForNode(cfg, nil, filterName, authKind)
+}
+
+func envoyClusterWeightIsZero(cl *yaml.Node) bool {
+	if cl == nil || cl.Kind != yaml.MappingNode {
+		return false
+	}
+	wNode := resolveYAMLAlias(yamlMappingValue(cl, "weight"))
+	if wNode == nil {
+		return false
+	}
+	if w, ok := yamlPlainIntScalar(wNode); ok {
+		return w == 0
+	}
+	if wNode.Kind == yaml.MappingNode {
+		if w, ok := yamlPlainIntScalar(yamlMappingValue(wNode, "value")); ok {
+			return w == 0
+		}
+	}
+	return false
+}
+
+func envoyHCMAuthFilterEffectiveForNode(cfg, filterNode *yaml.Node, filterName, authKind string) bool {
+	if cfg == nil || cfg.Kind != yaml.MappingNode {
 		return true
 	}
-	rcWeakens := false
-	if entry := lookupEnvoyAuthPerFilterEntry(envoyTypedPerFilterConfig(rc), filterName, authKind); entry != nil {
-		rcWeakens = envoyPerFilterAuthEntryWeakens(entry, authKind)
+
+	needsPerRouteReq := false
+	var enforcingReqMap map[string]bool
+	if authKind == "jwt" {
+		tc, _ := envoyAuthFilterTypedConfig(filterNode)
+		info := analyzeEnvoyJWTConfig(tc)
+		if !info.valid {
+			return false
+		}
+		enforcingReqMap = info.enforcingReqMap
+		if !info.hasCatchAllRule {
+			if len(enforcingReqMap) == 0 {
+				return false
+			}
+			needsPerRouteReq = true
+		}
 	}
-	vhosts := yamlMappingValue(rc, "virtual_hosts")
+
+	applyPFC := func(parent envoyAuthRouteState, pfc *yaml.Node) (envoyAuthRouteState, bool) {
+		if pfc == nil {
+			return parent, true
+		}
+		if yamlNodeHasDuplicateKeys(pfc) {
+			return envoyAuthRouteState{weakened: true}, false
+		}
+		entries := lookupEnvoyAuthPerFilterEntries(pfc, filterName, authKind)
+		if len(entries) == 0 {
+			return parent, true
+		}
+		if len(entries) > 1 {
+			return envoyAuthRouteState{weakened: true}, false
+		}
+		eff := evalEnvoyAuthPerFilterEntry(entries[0], authKind, enforcingReqMap, 0)
+		switch eff {
+		case envoyAuthOverrideWeakens:
+			return envoyAuthRouteState{weakened: true, hasReqName: false}, true
+		case envoyAuthOverrideEnforces:
+			return envoyAuthRouteState{weakened: false, hasReqName: authKind == "jwt"}, true
+		default:
+			// Never let an empty/neutral per-route config clear a parent disable, and clear
+			// any inherited requirement_name since child per-filter config replaces parent.
+			return envoyAuthRouteState{weakened: parent.weakened, hasReqName: false}, true
+		}
+	}
+
+	stateEnforces := func(st envoyAuthRouteState) bool {
+		if st.weakened {
+			return false
+		}
+		if needsPerRouteReq && !st.hasReqName {
+			return false
+		}
+		return true
+	}
+
+	rc := resolveYAMLAlias(yamlMappingValue(cfg, "route_config"))
+	if rc == nil {
+		rc = resolveYAMLAlias(yamlMappingValue(cfg, "routeConfig"))
+	}
+	if rc == nil || rc.Kind != yaml.MappingNode {
+		return !needsPerRouteReq
+	}
+	rcState, ok := applyPFC(envoyAuthRouteState{}, envoyTypedPerFilterConfig(rc))
+	if !ok {
+		return false
+	}
+
+	vhosts := resolveYAMLAlias(yamlMappingValue(rc, "virtual_hosts"))
 	if vhosts == nil {
-		vhosts = yamlMappingValue(rc, "virtualHosts")
+		vhosts = resolveYAMLAlias(yamlMappingValue(rc, "virtualHosts"))
 	}
 	if vhosts == nil || vhosts.Kind != yaml.SequenceNode || len(vhosts.Content) == 0 {
-		return !rcWeakens
+		if needsPerRouteReq {
+			return false
+		}
+		return stateEnforces(rcState)
 	}
+
 	for _, vhElem := range vhosts.Content {
 		vh := resolveYAMLAlias(vhElem)
 		if vh == nil || vh.Kind != yaml.MappingNode {
+			if needsPerRouteReq {
+				return false
+			}
 			continue
 		}
-		vhPFC := envoyTypedPerFilterConfig(vh)
-		vhWeakens := rcWeakens
-		if entry := lookupEnvoyAuthPerFilterEntry(vhPFC, filterName, authKind); entry != nil {
-			vhWeakens = envoyPerFilterAuthEntryWeakens(entry, authKind)
+		vhState, ok := applyPFC(rcState, envoyTypedPerFilterConfig(vh))
+		if !ok {
+			return false
 		}
-		routes := yamlMappingValue(vh, "routes")
+		routes := resolveYAMLAlias(yamlMappingValue(vh, "routes"))
 		if routes == nil || routes.Kind != yaml.SequenceNode || len(routes.Content) == 0 {
-			if vhWeakens {
+			if !stateEnforces(vhState) {
 				return false
 			}
 			continue
@@ -4773,14 +5410,49 @@ func envoyHCMAuthFilterEffective(cfg *yaml.Node, filterName, authKind string) bo
 		for _, rElem := range routes.Content {
 			r := resolveYAMLAlias(rElem)
 			if r == nil || r.Kind != yaml.MappingNode {
+				if needsPerRouteReq {
+					return false
+				}
 				continue
 			}
-			rPFC := envoyTypedPerFilterConfig(r)
-			weakened := vhWeakens
-			if entry := lookupEnvoyAuthPerFilterEntry(rPFC, filterName, authKind); entry != nil {
-				weakened = envoyPerFilterAuthEntryWeakens(entry, authKind)
+			rState, ok := applyPFC(vhState, envoyTypedPerFilterConfig(r))
+			if !ok {
+				return false
 			}
-			if weakened {
+
+			// Inspect route.weighted_clusters.clusters[].typed_per_filter_config when present.
+			checkedWeightedClusters := false
+			if routeAction := resolveYAMLAlias(yamlMappingValue(r, "route")); routeAction != nil && routeAction.Kind == yaml.MappingNode {
+				wc := resolveYAMLAlias(yamlMappingValue(routeAction, "weighted_clusters"))
+				if wc == nil {
+					wc = resolveYAMLAlias(yamlMappingValue(routeAction, "weightedClusters"))
+				}
+				if wc != nil && wc.Kind == yaml.MappingNode {
+					clusters := resolveYAMLAlias(yamlMappingValue(wc, "clusters"))
+					if clusters != nil && clusters.Kind == yaml.SequenceNode && len(clusters.Content) > 0 {
+						activeClusterCount := 0
+						for _, clElem := range clusters.Content {
+							cl := resolveYAMLAlias(clElem)
+							if cl == nil || cl.Kind != yaml.MappingNode {
+								return false
+							}
+							if envoyClusterWeightIsZero(cl) {
+								continue
+							}
+							activeClusterCount++
+							clState, ok := applyPFC(rState, envoyTypedPerFilterConfig(cl))
+							if !ok || !stateEnforces(clState) {
+								return false
+							}
+						}
+						if activeClusterCount > 0 {
+							checkedWeightedClusters = true
+						}
+					}
+				}
+			}
+
+			if !checkedWeightedClusters && !stateEnforces(rState) {
 				return false
 			}
 		}
@@ -4788,10 +5460,46 @@ func envoyHCMAuthFilterEffective(cfg *yaml.Node, filterName, authKind string) bo
 	return true
 }
 
-func lookupEnvoyAuthPerFilterEntry(pfc *yaml.Node, filterName, authKind string) *yaml.Node {
+func envoyAuthPerFilterValueMatchesKind(v *yaml.Node, authKind string, depth int) bool {
+	if depth > maxHardeningYAMLDepth {
+		return false
+	}
+	v = resolveYAMLAlias(v)
+	if v == nil || v.Kind != yaml.MappingNode {
+		return false
+	}
+	checkType := func(s string) bool {
+		sl := strings.ToLower(strings.TrimSpace(s))
+		if authKind == "jwt" && strings.Contains(sl, "jwt_authn") {
+			return true
+		}
+		if authKind == "ext-authz" && strings.Contains(sl, "ext_authz") {
+			return true
+		}
+		return false
+	}
+	if t, ok := yamlPlainStringScalar(yamlMappingValue(v, "@type")); ok && checkType(t) {
+		return true
+	}
+	if tu, inner, isTS := unwrapEnvoyAuthTypedStruct(v); isTS {
+		if checkType(tu) {
+			return true
+		}
+		if inner != nil && envoyAuthPerFilterValueMatchesKind(inner, authKind, depth+1) {
+			return true
+		}
+	}
+	if cfgNode := yamlMappingValue(v, "config"); cfgNode != nil {
+		return envoyAuthPerFilterValueMatchesKind(cfgNode, authKind, depth+1)
+	}
+	return false
+}
+
+func lookupEnvoyAuthPerFilterEntries(pfc *yaml.Node, filterName, authKind string) []*yaml.Node {
 	if pfc == nil || pfc.Kind != yaml.MappingNode {
 		return nil
 	}
+	var out []*yaml.Node
 	for i := 0; i+1 < len(pfc.Content); i += 2 {
 		k := resolveYAMLAlias(pfc.Content[i])
 		v := resolveYAMLAlias(pfc.Content[i+1])
@@ -4799,63 +5507,82 @@ func lookupEnvoyAuthPerFilterEntry(pfc *yaml.Node, filterName, authKind string) 
 			continue
 		}
 		kl := strings.ToLower(strings.TrimSpace(k.Value))
-		if filterName != "" && kl == filterName {
-			return v
-		}
-		if authKind == "jwt" && strings.Contains(kl, "jwt_authn") {
-			return v
-		}
-		if authKind == "ext-authz" && strings.Contains(kl, "ext_authz") {
-			return v
-		}
-		if v != nil && v.Kind == yaml.MappingNode {
-			if t, ok := yamlPlainStringScalar(yamlMappingValue(v, "@type")); ok {
-				tl := strings.ToLower(strings.TrimSpace(t))
-				if authKind == "jwt" && strings.Contains(tl, "jwt_authn") {
-					return v
-				}
-				if authKind == "ext-authz" && strings.Contains(tl, "ext_authz") {
-					return v
-				}
-			}
+		matched := (filterName != "" && kl == filterName) ||
+			(authKind == "jwt" && strings.Contains(kl, "jwt_authn")) ||
+			(authKind == "ext-authz" && strings.Contains(kl, "ext_authz")) ||
+			envoyAuthPerFilterValueMatchesKind(v, authKind, 0)
+		if matched {
+			out = append(out, v)
 		}
 	}
-	return nil
+	return out
 }
 
-func envoyPerFilterAuthEntryWeakens(entry *yaml.Node, authKind string) bool {
-	return envoyPerFilterAuthEntryWeakensDepth(entry, authKind, 0)
-}
-
-func envoyPerFilterAuthEntryWeakensDepth(entry *yaml.Node, authKind string, depth int) bool {
+func evalEnvoyAuthPerFilterEntry(entry *yaml.Node, authKind string, enforcingReqMap map[string]bool, depth int) envoyAuthOverrideEffect {
+	if depth > maxHardeningYAMLDepth {
+		return envoyAuthOverrideWeakens
+	}
 	entry = resolveYAMLAlias(entry)
 	if entry == nil || entry.Kind != yaml.MappingNode {
-		return false
+		return envoyAuthOverrideWeakens
 	}
-	if depth > maxHardeningYAMLDepth {
-		return true
+	if yamlNodeHasDuplicateKeys(entry) {
+		return envoyAuthOverrideWeakens
+	}
+	if _, inner, isTS := unwrapEnvoyAuthTypedStruct(entry); isTS {
+		if inner == nil || inner.Kind != yaml.MappingNode || len(inner.Content) == 0 {
+			return envoyAuthOverrideWeakens
+		}
+		return evalEnvoyAuthPerFilterEntry(inner, authKind, enforcingReqMap, depth+1)
 	}
 	if dNode := yamlMappingValue(entry, "disabled"); dNode != nil {
-		if b, ok := extractEnvoyBoolValue(dNode); ok && b {
-			return true
+		if b, ok := extractEnvoyBoolValue(dNode); !ok || b {
+			return envoyAuthOverrideWeakens
 		}
+	}
+	if envoyAuthIsFilterConfigWrapper(entry) {
+		inner := resolveYAMLAlias(yamlMappingValue(entry, "config"))
+		if inner == nil || inner.Kind != yaml.MappingNode || len(inner.Content) == 0 {
+			return envoyAuthOverrideWeakens
+		}
+		return evalEnvoyAuthPerFilterEntry(inner, authKind, enforcingReqMap, depth+1)
 	}
 	if cfgNode := yamlMappingValue(entry, "config"); cfgNode != nil {
-		if envoyPerFilterAuthEntryWeakensDepth(cfgNode, authKind, depth+1) {
-			return true
-		}
+		return evalEnvoyAuthPerFilterEntry(cfgNode, authKind, enforcingReqMap, depth+1)
 	}
+
 	switch authKind {
 	case "jwt":
 		if envoyNodeHasJWTAllowMissing(entry, make(map[*yaml.Node]bool), 0) {
-			return true
+			return envoyAuthOverrideWeakens
 		}
+		for _, rnKey := range []string{"requirement_name", "requirementName"} {
+			if rnNode := yamlMappingValue(entry, rnKey); rnNode != nil {
+				if rn, ok := yamlPlainStringScalar(rnNode); ok && enforcingReqMap[strings.TrimSpace(rn)] {
+					return envoyAuthOverrideEnforces
+				}
+				return envoyAuthOverrideWeakens
+			}
+		}
+		// Empty PerRouteConfig: {} or disabled: false without requirement_name never enforces or clears a parent disable.
+		return envoyAuthOverrideWeakens
 	case "ext-authz":
 		if envoyNodeHasFailureModeAllow(entry, make(map[*yaml.Node]bool), 0) {
-			return true
+			return envoyAuthOverrideWeakens
 		}
+		for _, csKey := range []string{"check_settings", "checkSettings"} {
+			if cs := resolveYAMLAlias(yamlMappingValue(entry, csKey)); cs != nil && cs.Kind == yaml.MappingNode {
+				return envoyAuthOverrideEnforces
+			}
+		}
+		if envoyExtAuthzConfigIsEnforcing(entry) {
+			return envoyAuthOverrideEnforces
+		}
+		// Empty ExtAuthzPerRoute: {} or disabled: false without check_settings never clears a parent disable.
+		return envoyAuthOverrideWeakens
+	default:
+		return envoyAuthOverrideNeutral
 	}
-	return false
 }
 
 func envoyNodeHasJWTAllowMissing(node *yaml.Node, active map[*yaml.Node]bool, depth int) bool {
@@ -4975,20 +5702,10 @@ func envoyAuthFilterKind(m *yaml.Node) string {
 			return ""
 		}
 	}
-	var tc *yaml.Node
-	var typeLower string
-	for _, k := range []string{"typed_config", "typedConfig"} {
-		if node := yamlMappingValue(m, k); node != nil && node.Kind == yaml.MappingNode {
-			tc = node
-			if t, ok := yamlPlainStringScalar(yamlMappingValue(node, "@type")); ok {
-				typeLower = strings.ToLower(strings.TrimSpace(t))
-			}
-			break
-		}
-	}
+	tc, typeLower := envoyAuthFilterTypedConfig(m)
 	// Require an explicit typed_config.@type matching Envoy's jwt_authn or ext_authz HTTP filter
 	// (never match arbitrary names such as clusters or virtual hosts, and never per-route configs).
-	if tc == nil || typeLower == "" {
+	if tc == nil || tc.Kind != yaml.MappingNode || typeLower == "" {
 		return ""
 	}
 	if strings.Contains(typeLower, "perroute") || strings.Contains(typeLower, "per_route") {
@@ -5091,26 +5808,118 @@ func envoyJWTRequirementIsEnforcing(req *yaml.Node, providers map[string]bool, a
 	return false
 }
 
-func envoyJWTRuleMatchIsCatchAll(rule *yaml.Node) bool {
-	m := resolveYAMLAlias(yamlMappingValue(rule, "match"))
-	if m == nil || m.Kind != yaml.MappingNode || len(m.Content) != 2 {
+func envoyHasOuterBalancedParens(s string) bool {
+	if len(s) < 2 || s[0] != '(' || s[len(s)-1] != ')' {
 		return false
 	}
-	for _, k := range []string{"prefix", "path_separated_prefix", "pathSeparatedPrefix"} {
-		if p, ok := yamlPlainStringScalar(yamlMappingValue(m, k)); ok && p == "/" {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' {
+			i++
+			continue
+		}
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 && i != len(s)-1 {
+				return false
+			}
+			if depth < 0 {
+				return false
+			}
+		}
+	}
+	return depth == 0
+}
+
+func envoySafeRegexIsCatchAll(pattern string) bool {
+	p := strings.TrimSuffix(strings.TrimPrefix(pattern, "^"), "$")
+	for envoyHasOuterBalancedParens(p) {
+		if strings.HasPrefix(p, "(?:") {
+			p = p[3 : len(p)-1]
+		} else {
+			p = p[1 : len(p)-1]
+		}
+	}
+	switch p {
+	case ".*", ".*?", ".+", ".+?", "/.*", "/.*?", "/.+", "/.+?", `[\s\S]*`, `[\s\S]+`:
+		return true
+	default:
+		return false
+	}
+}
+
+func envoyJWTRuleMatchIsCatchAll(rule *yaml.Node) bool {
+	m := resolveYAMLAlias(yamlMappingValue(rule, "match"))
+	if m == nil || m.Kind != yaml.MappingNode || len(m.Content) < 2 || yamlNodeHasDuplicateKeys(m) {
+		return false
+	}
+	hasCatchAllPath := false
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		kNode := resolveYAMLAlias(m.Content[i])
+		vNode := resolveYAMLAlias(m.Content[i+1])
+		if kNode == nil || kNode.Kind != yaml.ScalarNode {
+			return false
+		}
+		switch strings.ToLower(strings.TrimSpace(kNode.Value)) {
+		case "prefix", "path_separated_prefix", "pathseparatedprefix":
+			p, ok := yamlPlainStringScalar(vNode)
+			if !ok || (p != "/" && p != "") {
+				return false
+			}
+			hasCatchAllPath = true
+		case "safe_regex", "saferegex":
+			if vNode == nil || vNode.Kind != yaml.MappingNode {
+				return false
+			}
+			rx, ok := yamlPlainStringScalar(yamlMappingValue(vNode, "regex"))
+			if !ok || !envoySafeRegexIsCatchAll(rx) {
+				return false
+			}
+			hasCatchAllPath = true
+		case "case_sensitive", "casesensitive":
+			// case_sensitive does not restrict catch-all matchers ("/", "", ".*").
+		case "headers", "query_parameters", "queryparameters", "dynamic_metadata", "dynamicmetadata":
+			if vNode != nil && (vNode.Kind != yaml.ScalarNode || vNode.Tag != "!!null") {
+				if vNode.Kind != yaml.SequenceNode || len(vNode.Content) > 0 {
+					return false
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return hasCatchAllPath
+}
+
+func envoyJWTRuleMatchTargetsSensitivePath(rule *yaml.Node) bool {
+	m := resolveYAMLAlias(yamlMappingValue(rule, "match"))
+	if m == nil || m.Kind != yaml.MappingNode {
+		return false
+	}
+	for _, k := range []string{"prefix", "path", "path_separated_prefix", "pathSeparatedPrefix"} {
+		if p, ok := yamlPlainStringScalar(yamlMappingValue(m, k)); ok && isSensitiveEndpointPath(p) {
 			return true
 		}
 	}
 	return false
 }
 
-func envoyJWTConfigIsEnforcing(tc *yaml.Node) bool {
-	if tc == nil || tc.Kind != yaml.MappingNode {
-		return false
+type envoyJWTConfigInfo struct {
+	valid           bool
+	hasCatchAllRule bool
+	enforcingReqMap map[string]bool
+}
+
+func analyzeEnvoyJWTConfig(tc *yaml.Node) envoyJWTConfigInfo {
+	if tc == nil || tc.Kind != yaml.MappingNode || yamlNodeHasDuplicateKeys(tc) {
+		return envoyJWTConfigInfo{}
 	}
 	providersNode := resolveYAMLAlias(yamlMappingValue(tc, "providers"))
 	if providersNode == nil || providersNode.Kind != yaml.MappingNode || len(providersNode.Content) < 2 || yamlNodeHasDuplicateKeys(providersNode) {
-		return false
+		return envoyJWTConfigInfo{}
 	}
 	providers := make(map[string]bool, len(providersNode.Content)/2)
 	for i := 0; i+1 < len(providersNode.Content); i += 2 {
@@ -5124,7 +5933,7 @@ func envoyJWTConfigIsEnforcing(tc *yaml.Node) bool {
 		}
 	}
 	if len(providers) == 0 {
-		return false
+		return envoyJWTConfigInfo{}
 	}
 
 	enforcingReqMap := make(map[string]bool)
@@ -5146,9 +5955,10 @@ func envoyJWTConfigIsEnforcing(tc *yaml.Node) bool {
 		}
 	}
 
+	hasCatchAllRule := false
 	rulesNode := resolveYAMLAlias(yamlMappingValue(tc, "rules"))
 	if rulesNode != nil && rulesNode.Kind == yaml.SequenceNode && len(rulesNode.Content) > 0 {
-		hasEnforcingRule := false
+		sensitiveBypassed := false
 		for _, elem := range rulesNode.Content {
 			rule := resolveYAMLAlias(elem)
 			if rule == nil || rule.Kind != yaml.MappingNode {
@@ -5159,22 +5969,35 @@ func envoyJWTConfigIsEnforcing(tc *yaml.Node) bool {
 				ruleEnforces = envoyJWTRequirementIsEnforcing(req, providers, make(map[*yaml.Node]bool), 0)
 			} else {
 				for _, rnKey := range []string{"requirement_name", "requirementName"} {
-					if rn, ok := yamlPlainStringScalar(yamlMappingValue(rule, rnKey)); ok && enforcingReqMap[rn] {
+					if rn, ok := yamlPlainStringScalar(yamlMappingValue(rule, rnKey)); ok && enforcingReqMap[strings.TrimSpace(rn)] {
 						ruleEnforces = true
 						break
 					}
 				}
 			}
-			if ruleEnforces {
-				hasEnforcingRule = true
-			} else if envoyJWTRuleMatchIsCatchAll(rule) {
-				return false
+			if envoyJWTRuleMatchIsCatchAll(rule) {
+				if ruleEnforces && !sensitiveBypassed {
+					hasCatchAllRule = true
+				}
+				// A catch-all rule shadows all subsequent rules regardless of whether it enforces.
+				break
+			}
+			if !ruleEnforces && envoyJWTRuleMatchTargetsSensitivePath(rule) {
+				sensitiveBypassed = true
 			}
 		}
-		return hasEnforcingRule
 	}
 
-	return len(enforcingReqMap) > 0
+	return envoyJWTConfigInfo{
+		valid:           true,
+		hasCatchAllRule: hasCatchAllRule,
+		enforcingReqMap: enforcingReqMap,
+	}
+}
+
+func envoyJWTConfigIsEnforcing(tc *yaml.Node) bool {
+	info := analyzeEnvoyJWTConfig(tc)
+	return info.valid && (info.hasCatchAllRule || len(info.enforcingReqMap) > 0)
 }
 
 func envoyExtAuthzConfigIsEnforcing(tc *yaml.Node) bool {

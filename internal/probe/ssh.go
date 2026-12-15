@@ -50,10 +50,7 @@ func SSH(ctx context.Context, target string, timeout time.Duration) SSHProbeResu
 		}
 	}
 
-	dialDeadlineFromParentCtx := false
-	if ctxDeadline, ok := ctx.Deadline(); ok && !ctxDeadline.After(time.Now().Add(timeout)) {
-		dialDeadlineFromParentCtx = true
-	}
+	dialDeadlineFromParentCtx := deadlineFromParentCtx(ctx, timeout)
 
 	dialer := &net.Dialer{Timeout: timeout}
 	conn, err := dialer.DialContext(ctx, "tcp", target)
@@ -145,16 +142,33 @@ func isNetTimeoutError(err error) bool {
 	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
+const (
+	maxSSHBannerLines     = 32
+	maxSSHBannerLineBytes = 512
+)
+
 func readSSHBanner(r *bufio.Reader) (string, error) {
-	for range 32 {
-		line, err := r.ReadString('\n')
-		if err != nil {
-			return "", fmt.Errorf("read SSH banner: %w", err)
+	var buf [maxSSHBannerLineBytes]byte
+	for range maxSSHBannerLines {
+		// Read byte-by-byte from the shared bufio.Reader with a hard per-line bound
+		// so a stream without '\n' cannot allocate unbounded memory while preserving
+		// any coalesced SSH_MSG_KEXINIT bytes buffered after the banner's '\n'.
+		n := 0
+		for {
+			b, err := r.ReadByte()
+			if err != nil {
+				return "", fmt.Errorf("read SSH banner: %w", err)
+			}
+			buf[n] = b
+			n++
+			if b == '\n' {
+				break
+			}
+			if n >= maxSSHBannerLineBytes {
+				return "", errors.New("SSH banner line exceeded 512 bytes")
+			}
 		}
-		if len(line) > 512 {
-			return "", errors.New("SSH banner line exceeded 512 bytes")
-		}
-		trimmed := strings.TrimRight(line, "\r\n")
+		trimmed := strings.TrimRight(string(buf[:n]), "\r\n")
 		if strings.HasPrefix(trimmed, "SSH-") {
 			return trimmed, nil
 		}

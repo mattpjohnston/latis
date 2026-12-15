@@ -1108,6 +1108,8 @@ static_resources:
                   - name: coraza_waf
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.wasm.v3.Wasm
+                      config:
+                        name: coraza_waf
                   - name: envoy.filters.http.router
 `
 		fpWasm, resWasm := scanHardeningSingle(t, "envoy/good_wasm.yaml", goodWasm)

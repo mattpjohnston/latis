@@ -196,6 +196,7 @@ type TrackedPR struct {
 	Branch          string       `json:"branch"`
 	BaseBranch      string       `json:"base_branch"`
 	CommitSHA       string       `json:"commit_sha,omitempty"`
+	OriginCommitSHA string       `json:"origin_commit_sha,omitempty"`
 	VerifiedTreeSHA string       `json:"verified_tree_sha,omitempty"`
 	PRURL           string       `json:"pr_url,omitempty"`
 	Status          PRStatus     `json:"status"`

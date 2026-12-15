@@ -121,11 +121,11 @@ func baseCompatFingerprints(ctx context.Context, repoRoot, baseSHA string, pol p
 	var postures []model.FilePosture
 	var dummyAssets []model.Asset
 	for _, f := range baseFiles {
-		if !scanner.ShouldScanPath(f) {
+		if scanner.IsIgnoredPath(f) || !scanner.ShouldScanPath(f) {
 			continue
 		}
-		b, ok := gitutil.ShowFile(ctx, repoRoot, baseSHA, f)
-		if !ok {
+		b, isSymlink, _, readErr := baseTree.ReadEntry(f)
+		if readErr != nil || isSymlink {
 			continue
 		}
 		p, _ := scanner.ScanFileBytesWithTree(f, b, pol, &dummyAssets, baseTree)

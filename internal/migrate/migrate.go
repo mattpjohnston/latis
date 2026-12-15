@@ -736,31 +736,41 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 		report.InstallGateCommitSHA = gateSHA
 	}
 
-	if committed && opts.OpenPRs {
-		gateBaseSHA, baseErr := gitRevParse(ctx, wtDir, opts.BaseBranch)
-		if baseErr != nil {
-			return fmt.Errorf("resolve gate base branch %s: %w", opts.BaseBranch, baseErr)
-		}
-		gateCommitSHA, revErr := gitRevParse(ctx, wtDir, "HEAD")
-		if revErr != nil {
-			return fmt.Errorf("resolve installed gate commit SHA: %w", revErr)
-		}
-		gateDiffPol := opts.Policy
-		if gateDiffPol.EffectivePack().Includes(model.PackHardening) {
-			gateDiffPol.Pack = model.PackAll
-		} else {
-			gateDiffPol.Pack = model.PackPQC
-		}
-		var gatePreCompat map[model.Fingerprint]bool
-		if pack == model.PackHardening {
-			gatePreCompat = baseCompatFingerprints(ctx, wtDir, gateBaseSHA, gateDiffPol)
-		}
-		diffChk := checkDiffGateAtCommit(ctx, wtDir, gateBaseSHA, gateCommitSHA, gateDiffPol, gatePreCompat)
-		if !diffChk.Passed {
-			gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
-			gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, gateBranch, priorSHA)
-			return fmt.Errorf("installed gate failed diff check: %s", diffChk.Error)
-		}
+	if !committed {
+		gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
+		gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, gateBranch, priorSHA)
+		return nil
+	}
+
+	gateBaseSHA, baseErr := gitRevParse(ctx, wtDir, opts.BaseBranch)
+	if baseErr != nil {
+		gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
+		gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, gateBranch, priorSHA)
+		return fmt.Errorf("resolve gate base branch %s: %w", opts.BaseBranch, baseErr)
+	}
+	gateCommitSHA, revErr := gitRevParse(ctx, wtDir, "HEAD")
+	if revErr != nil {
+		gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
+		gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, gateBranch, priorSHA)
+		return fmt.Errorf("resolve installed gate commit SHA: %w", revErr)
+	}
+	gateDiffPol := opts.Policy
+	if gateDiffPol.EffectivePack().Includes(model.PackHardening) {
+		gateDiffPol.Pack = model.PackAll
+	} else {
+		gateDiffPol.Pack = model.PackPQC
+	}
+	var gatePreCompat map[model.Fingerprint]bool
+	if pack == model.PackHardening {
+		gatePreCompat = baseCompatFingerprints(ctx, wtDir, gateBaseSHA, gateDiffPol)
+	}
+	diffChk := checkDiffGateAtCommit(ctx, wtDir, gateBaseSHA, gateCommitSHA, gateDiffPol, gatePreCompat)
+	if !diffChk.Passed {
+		gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
+		gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, gateBranch, priorSHA)
+		return fmt.Errorf("installed gate failed diff check: %s", diffChk.Error)
+	}
+	if opts.OpenPRs {
 		prURL, prErr := openGatePullRequest(ctx, opts.RepoRoot, opts.BaseBranch, gateBranch, gateCommitSHA, commitTitle, written)
 		if prErr != nil {
 			return prErr

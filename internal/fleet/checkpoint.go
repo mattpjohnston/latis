@@ -554,6 +554,13 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 			if pr.CommitSHA == "" {
 				pr.CommitSHA = prev.CommitSHA
 			}
+			if pr.OriginCommitSHA == "" {
+				if prev.OriginCommitSHA != "" {
+					pr.OriginCommitSHA = prev.OriginCommitSHA
+				} else if prev.Status == PRStatusOpened && prev.CommitSHA != "" {
+					pr.OriginCommitSHA = prev.CommitSHA
+				}
+			}
 			if pr.VerifiedTreeSHA == "" {
 				pr.VerifiedTreeSHA = prev.VerifiedTreeSHA
 			}

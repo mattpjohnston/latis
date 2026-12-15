@@ -264,7 +264,7 @@ run_mutant \
 run_mutant \
   "scanner-waf-module-scoping-guard" \
   "internal/scanner/rules_hardening_edge.go" \
-  "return path.Dir(filepath.ToSlash(relPath))" \
+  "return path.Clean(path.Dir(filepath.ToSlash(relPath)))" \
   "return path.Clean(\".\")" \
   "./internal/scanner" \
   "-run" "TestHardeningIssue1_WAFScopingAndConditionals"

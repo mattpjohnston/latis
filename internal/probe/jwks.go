@@ -230,6 +230,9 @@ func sameLoopbackHost(initialHost, candidateHost string) bool {
 
 // JWKS fetches and evaluates a live JWKS or OIDC discovery endpoint over HTTPS.
 func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Duration, pol policy.Policy) (res JWKSProbeResult) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	start := time.Now()
 	endpointURL := "https://" + target.Addr
 	res = JWKSProbeResult{
@@ -243,6 +246,12 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 	parsedEndpoint, err := url.Parse(endpointURL)
 	if err != nil || parsedEndpoint.Hostname() == "" {
 		res.Error = fmt.Sprintf("invalid JWKS endpoint URL %q", endpointURL)
+		res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
+		return res
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		res.ProbeIncomplete = true
+		res.Error = ctxErr.Error()
 		res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 		return res
 	}
@@ -321,6 +330,9 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 					return c, nil
 				}
 				lastErr = dialErr
+				if dialCtx.Err() != nil {
+					break
+				}
 			}
 			return nil, lastErr
 		},
@@ -331,6 +343,9 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 		res.TCPConnected = tcpConnected
 		res.DialedRemoteAddr = dialedRemoteAddr
 		dialMu.Unlock()
+		if res.Error != "" && ctx.Err() != nil {
+			res.ProbeIncomplete = true
+		}
 		res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 	}()
 
@@ -351,9 +366,10 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 		},
 	}
 
+	reqDeadlineFromParent := deadlineFromParentCtx(ctx, timeout)
 	body, err := fetchJWKSBytes(ctx, client, endpointURL)
 	if err != nil {
-		if isParentContextError(ctx, err) {
+		if isJWKSFetchInterrupted(ctx, err, reqDeadlineFromParent) {
 			res.ProbeIncomplete = true
 		}
 		res.Error = err.Error()
@@ -379,9 +395,10 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 			res.Error = parseErr.Error()
 			return res
 		}
+		reqDeadlineFromParent = deadlineFromParentCtx(ctx, timeout)
 		jwksBody, err = fetchJWKSBytes(ctx, client, jwksURL)
 		if err != nil {
-			if isParentContextError(ctx, err) {
+			if isJWKSFetchInterrupted(ctx, err, reqDeadlineFromParent) {
 				res.ProbeIncomplete = true
 			}
 			res.Error = fmt.Sprintf("fetch jwks_uri %s: %v", jwksURL, err)
@@ -407,9 +424,10 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 				res.Error = parseErr.Error()
 				return res
 			}
+			reqDeadlineFromParent = deadlineFromParentCtx(ctx, timeout)
 			fetched, fetchErr := fetchJWKSBytes(ctx, client, jwksURL)
 			if fetchErr != nil {
-				if isParentContextError(ctx, fetchErr) {
+				if isJWKSFetchInterrupted(ctx, fetchErr, reqDeadlineFromParent) {
 					res.ProbeIncomplete = true
 				}
 				res.Error = fmt.Sprintf("fetch jwks_uri %s: %v", jwksURL, fetchErr)
@@ -457,6 +475,16 @@ func validateJWKSFollowURL(raw string) (string, error) {
 	return u.String(), nil
 }
 
+func isJWKSFetchInterrupted(ctx context.Context, err error, reqDeadlineFromParent bool) bool {
+	if err == nil {
+		return false
+	}
+	if isParentContextError(ctx, err) {
+		return true
+	}
+	return (isNetTimeoutError(err) || errors.Is(err, context.DeadlineExceeded)) && (reqDeadlineFromParent || ctx.Err() != nil)
+}
+
 func fetchJWKSBytes(ctx context.Context, client *http.Client, rawURL string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -475,6 +503,9 @@ func fetchJWKSBytes(ctx context.Context, client *http.Client, rawURL string) ([]
 	data, err := io.ReadAll(limited)
 	if err != nil {
 		return nil, err
+	}
+	if len(data) == 0 && ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	if len(data) > maxJWKSBodyBytes {
 		return nil, fmt.Errorf("response from %s exceeds %d byte limit", rawURL, maxJWKSBodyBytes)

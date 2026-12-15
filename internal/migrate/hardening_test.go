@@ -1369,3 +1369,126 @@ func TestMigrateOpenPRsPackAppropriateTitleAndBody(t *testing.T) {
 		}
 	})
 }
+
+func TestInstallGateDiffGateEnforcedWhenOpenPRsFalse(t *testing.T) {
+	// Seed .github/workflows/latis-pqc-gate.yml with strict Istio mTLS posture so overwriting it
+	// via --install-gate without --open-prs triggers a LATIS-GATE-004 regression.
+	repo := initGitRepo(t, map[string]string{
+		".github/workflows/latis-pqc-gate.yml": `apiVersion: security.istio.io/v1beta1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: prod
+spec:
+  mtls:
+    mode: STRICT
+`,
+	})
+
+	_, err := migrate.Run(t.Context(), migrate.Options{
+		RepoRoot:        repo,
+		Policy:          hardeningPolicy(t, model.PackAll),
+		BaseBranch:      "main",
+		OpenPRs:         false,
+		InstallGate:     true,
+		InstallGateOnly: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "installed gate failed diff check") {
+		t.Fatalf("expected runInstallGate with OpenPRs=false to enforce checkDiffGateAtCommit, got err=%v", err)
+	}
+	if branches := mustGit(t, repo, "branch", "--list", "security/install-gate"); branches != "" {
+		t.Fatalf("expected failed install-gate branch to be cleaned up, got %q", branches)
+	}
+}
+
+func TestBaseCompatFingerprintsSkipsIgnoredPathsAndSymlinks(t *testing.T) {
+	const pqcVulnHardeningNginx = `http {
+  server {
+    listen 443 ssl;
+    server_name api.example.com;
+    ssl_protocols TLSv1.3;
+    ssl_ecdh_curve X25519MLKEM768;
+    location / {
+      proxy_pass http://backend;
+    }
+  }
+}
+`
+	const pqcFixedHardeningNginx = `http {
+  limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
+  server {
+    listen 443 ssl;
+    server_name api.example.com;
+    ssl_protocols TLSv1.3;
+    ssl_ecdh_curve X25519MLKEM768;
+    location / {
+      limit_req zone=api burst=20 nodelay;
+      proxy_pass http://backend;
+    }
+  }
+}
+`
+	const goodDockerfile = "FROM alpine:3.21\nRUN apk add openssl=3.5.0-r0\n"
+	const legacyDockerfile = "FROM alpine:3.19\nRUN apk add openssl=3.0.13-r0\n"
+
+	step := plan.Step{
+		ID:         "w2-harden-edge",
+		Wave:       2,
+		Scope:      plan.ScopeRepoHardening,
+		Title:      "Enforce edge WAF and rate-limiting controls",
+		Branch:     "harden/w2-edge-waf-ratelimit",
+		BaseBranch: "main",
+		Files:      []string{"nginx/site.conf", "deploy/Dockerfile"},
+		Rules:      []model.RuleID{policy.RuleHardeningWAF},
+	}
+
+	t.Run("ignored_path_vendor_dockerfile_cannot_mask_compat_regression", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"vendor/Dockerfile": legacyDockerfile,
+			"deploy/Dockerfile": goodDockerfile,
+			"nginx/site.conf":   pqcVulnHardeningNginx,
+		})
+		mustGit(t, repo, "checkout", "-b", step.Branch)
+		writeRepoFile(t, repo, "nginx/site.conf", pqcFixedHardeningNginx)
+		writeRepoFile(t, repo, "deploy/Dockerfile", legacyDockerfile)
+		mustGit(t, repo, "add", "-A")
+		mustGit(t, repo, "commit", "-m", "add rate limit while downgrading deploy/Dockerfile OpenSSL")
+
+		checks, _, passed := migrate.VerifyStep(t.Context(), repo, step, hardeningPolicy(t, model.PackHardening))
+		if passed {
+			t.Fatalf("expected VerifyStep to FAIL on newly introduced LATIS-COMPAT-001 (vendor/Dockerfile must be ignored), got checks=%+v", checks)
+		}
+		if !hasFailedCheck(checks, "latis-diff") {
+			t.Fatalf("expected latis-diff check failure, got checks=%+v", checks)
+		}
+	})
+
+	t.Run("git_symlink_120000_dockerfile_cannot_mask_compat_regression", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"deploy/Dockerfile": goodDockerfile,
+			"nginx/site.conf":   pqcVulnHardeningNginx,
+		})
+		// Commit a mode 120000 git symlink at other/Dockerfile whose blob holds legacyDockerfile bytes.
+		tmpBlob := filepath.Join(t.TempDir(), "legacy-dockerfile")
+		if err := os.WriteFile(tmpBlob, []byte(legacyDockerfile), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		blobSHA := mustGit(t, repo, "hash-object", "-w", tmpBlob)
+		mustGit(t, repo, "update-index", "--add", "--cacheinfo", "120000,"+blobSHA+",other/Dockerfile")
+		mustGit(t, repo, "commit", "-m", "add 120000 symlink other/Dockerfile on base")
+
+		mustGit(t, repo, "checkout", "-b", step.Branch)
+		writeRepoFile(t, repo, "nginx/site.conf", pqcFixedHardeningNginx)
+		writeRepoFile(t, repo, "deploy/Dockerfile", legacyDockerfile)
+		mustGit(t, repo, "add", "nginx/site.conf", "deploy/Dockerfile")
+		mustGit(t, repo, "commit", "-m", "add rate limit while downgrading deploy/Dockerfile OpenSSL")
+
+		checks, _, passed := migrate.VerifyStep(t.Context(), repo, step, hardeningPolicy(t, model.PackHardening))
+		if passed {
+			t.Fatalf("expected VerifyStep to FAIL on newly introduced LATIS-COMPAT-001 (120000 symlink must be ignored), got checks=%+v", checks)
+		}
+		if !hasFailedCheck(checks, "latis-diff") {
+			t.Fatalf("expected latis-diff check failure, got checks=%+v", checks)
+		}
+	})
+}
