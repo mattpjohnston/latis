@@ -795,25 +795,25 @@ paths:
 				t.Fatalf("expected inv.isOpenAPI=true, got %+v", inv)
 			}
 			legacyOp := inv.ops[openAPIOpKey{isOpenAPI3: false, path: "/legacy", method: "post"}]
-			if legacyOp == nil {
-				t.Fatal("expected /legacy post op in inventory")
+			if legacyOp == nil || legacyOp.opCount != 1 {
+				t.Fatalf("expected Swagger 2.0 /legacy post op (opCount=1) in inventory, got %+v", legacyOp)
 			}
-			if legacyOp.isOpenAPI3 {
-				t.Fatalf("expected Swagger 2.0 op /legacy to have isOpenAPI3=false, got true")
+			if inv.ops[openAPIOpKey{isOpenAPI3: true, path: "/legacy", method: "post"}] != nil {
+				t.Fatalf("expected no OpenAPI 3.0 entry for Swagger 2.0 /legacy")
 			}
 			if legacyOp.swaggerBodySchemas != 1 {
 				t.Fatalf("expected /legacy swaggerBodySchemas=1, got %d", legacyOp.swaggerBodySchemas)
 			}
 
 			v3Op := inv.ops[openAPIOpKey{isOpenAPI3: true, path: "/v3/orders", method: "post"}]
-			if v3Op == nil {
-				t.Fatal("expected /v3/orders post op in inventory")
+			if v3Op == nil || v3Op.opCount != 1 {
+				t.Fatalf("expected OpenAPI 3.0 /v3/orders post op (opCount=1) in inventory, got %+v", v3Op)
 			}
-			if !v3Op.isOpenAPI3 {
-				t.Fatalf("expected OpenAPI 3.0 op /v3/orders to have isOpenAPI3=true, got false")
+			if inv.ops[openAPIOpKey{isOpenAPI3: false, path: "/v3/orders", method: "post"}] != nil {
+				t.Fatalf("expected no Swagger 2.0 entry for OpenAPI 3.0 /v3/orders")
 			}
-			if !v3Op.mediaTypesWithSchema["application/json"] {
-				t.Fatalf("expected /v3/orders mediaTypesWithSchema[application/json]=true, got %+v", v3Op.mediaTypesWithSchema)
+			if !v3Op.mediaTypesWithSchema["application/json"] || v3Op.mediaTypeSchemaCounts["application/json"] != 1 {
+				t.Fatalf("expected /v3/orders mediaTypesWithSchema[application/json]=true and count=1, got %+v / %+v", v3Op.mediaTypesWithSchema, v3Op.mediaTypeSchemaCounts)
 			}
 		})
 
@@ -823,12 +823,18 @@ paths:
 				t.Fatalf("expected inv.isOpenAPI=true, got %+v", inv)
 			}
 			legacyOp := inv.ops[openAPIOpKey{isOpenAPI3: false, path: "/legacy", method: "post"}]
-			if legacyOp == nil || legacyOp.isOpenAPI3 {
-				t.Fatalf("expected Swagger 2.0 op /legacy to have isOpenAPI3=false, got %+v", legacyOp)
+			if legacyOp == nil || legacyOp.opCount != 1 {
+				t.Fatalf("expected Swagger 2.0 op /legacy (opCount=1), got %+v", legacyOp)
+			}
+			if inv.ops[openAPIOpKey{isOpenAPI3: true, path: "/legacy", method: "post"}] != nil {
+				t.Fatalf("expected no OpenAPI 3.0 entry for Swagger 2.0 /legacy")
 			}
 			v3Op := inv.ops[openAPIOpKey{isOpenAPI3: true, path: "/v3/orders", method: "post"}]
-			if v3Op == nil || !v3Op.isOpenAPI3 {
-				t.Fatalf("expected OpenAPI 3.0 op /v3/orders to have isOpenAPI3=true, got %+v", v3Op)
+			if v3Op == nil || v3Op.opCount != 1 {
+				t.Fatalf("expected OpenAPI 3.0 op /v3/orders (opCount=1), got %+v", v3Op)
+			}
+			if inv.ops[openAPIOpKey{isOpenAPI3: false, path: "/v3/orders", method: "post"}] != nil {
+				t.Fatalf("expected no Swagger 2.0 entry for OpenAPI 3.0 /v3/orders")
 			}
 		})
 
@@ -837,8 +843,8 @@ paths:
 			if !swInv.isOpenAPI {
 				t.Fatalf("expected pure Swagger 2.0 inv.isOpenAPI=true, got %+v", swInv)
 			}
-			if op := swInv.ops[openAPIOpKey{isOpenAPI3: false, path: "/legacy", method: "post"}]; op == nil || op.isOpenAPI3 {
-				t.Fatalf("expected pure Swagger 2.0 op isOpenAPI3=false, got %+v", op)
+			if op := swInv.ops[openAPIOpKey{isOpenAPI3: false, path: "/legacy", method: "post"}]; op == nil || op.opCount != 1 {
+				t.Fatalf("expected pure Swagger 2.0 op (opCount=1), got %+v", op)
 			}
 			if op := swInv.ops[openAPIOpKey{isOpenAPI3: true, path: "/legacy", method: "post"}]; op != nil {
 				t.Fatalf("expected no OpenAPI 3.0 op entry in pure Swagger 2.0 doc, got %+v", op)
@@ -848,8 +854,8 @@ paths:
 			if !v3Inv.isOpenAPI {
 				t.Fatalf("expected pure OpenAPI 3.0 inv.isOpenAPI=true, got %+v", v3Inv)
 			}
-			if op := v3Inv.ops[openAPIOpKey{isOpenAPI3: true, path: "/v3/orders", method: "post"}]; op == nil || !op.isOpenAPI3 {
-				t.Fatalf("expected pure OpenAPI 3.0 op isOpenAPI3=true, got %+v", op)
+			if op := v3Inv.ops[openAPIOpKey{isOpenAPI3: true, path: "/v3/orders", method: "post"}]; op == nil || op.opCount != 1 {
+				t.Fatalf("expected pure OpenAPI 3.0 op (opCount=1), got %+v", op)
 			}
 			if op := v3Inv.ops[openAPIOpKey{isOpenAPI3: false, path: "/v3/orders", method: "post"}]; op != nil {
 				t.Fatalf("expected no Swagger 2.0 op entry in pure OpenAPI 3.0 doc, got %+v", op)
@@ -903,15 +909,15 @@ paths:
 				if swOp == nil {
 					t.Fatalf("%s: expected Swagger 2.0 /shared post op", name)
 				}
-				if swOp.isOpenAPI3 || swOp.swaggerBodySchemas != 1 || len(swOp.mediaTypesWithSchema) != 0 {
-					t.Fatalf("%s: expected isolated Swagger 2.0 op (isOpenAPI3=false, swaggerBodySchemas=1), got %+v", name, swOp)
+				if swOp.opCount != 1 || swOp.swaggerBodySchemas != 1 || len(swOp.mediaTypesWithSchema) != 0 {
+					t.Fatalf("%s: expected isolated Swagger 2.0 op (opCount=1, swaggerBodySchemas=1), got %+v", name, swOp)
 				}
 				oas3Op := inv.ops[openAPIOpKey{isOpenAPI3: true, path: "/shared", method: "post"}]
 				if oas3Op == nil {
 					t.Fatalf("%s: expected OpenAPI 3.0 /shared post op", name)
 				}
-				if !oas3Op.isOpenAPI3 || oas3Op.swaggerBodySchemas != 0 || !oas3Op.mediaTypesWithSchema["application/json"] {
-					t.Fatalf("%s: expected isolated OpenAPI 3.0 op (isOpenAPI3=true, application/json schema), got %+v", name, oas3Op)
+				if oas3Op.opCount != 1 || oas3Op.swaggerBodySchemas != 0 || !oas3Op.mediaTypesWithSchema["application/json"] || oas3Op.mediaTypeSchemaCounts["application/json"] != 1 {
+					t.Fatalf("%s: expected isolated OpenAPI 3.0 op (opCount=1, application/json schema count=1), got %+v", name, oas3Op)
 				}
 			}
 		})

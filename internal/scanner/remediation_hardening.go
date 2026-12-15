@@ -879,6 +879,26 @@ type envoyEdgeInventory struct {
 	budgetExceeded  bool
 }
 
+func newEnvoyEdgeInventory() envoyEdgeInventory {
+	return envoyEdgeInventory{
+		namedListeners: make(map[string]int),
+		statPrefixes:   make(map[string]int),
+	}
+}
+
+func mergeEnvoyEdgeInventory(dst *envoyEdgeInventory, src envoyEdgeInventory) {
+	dst.totalPublicHCMs += src.totalPublicHCMs
+	for k, v := range src.namedListeners {
+		dst.namedListeners[k] += v
+	}
+	for k, v := range src.statPrefixes {
+		dst.statPrefixes[k] += v
+	}
+	if src.budgetExceeded {
+		dst.budgetExceeded = true
+	}
+}
+
 const (
 	envoyLinearMemoVisiting uint8 = 1
 	envoyLinearMemoFalse    uint8 = 2
@@ -907,13 +927,18 @@ func collectEnvoyListenerMappingsLinear(root *yaml.Node) []*yaml.Node {
 			listeners = append(listeners, n)
 		}
 	}
-	visited := make(map[*yaml.Node]bool)
+	minDepth := make(map[*yaml.Node]int)
+	visits := 0
 	var collectFromContainer func(n *yaml.Node, depth int)
 	collectFromContainer = func(n *yaml.Node, depth int) {
-		if n == nil || depth > maxHardeningYAMLDepth || visited[n] || len(visited) >= maxScannerYAMLNodeVisits {
+		if n == nil || depth > maxHardeningYAMLDepth || visits >= maxScannerYAMLNodeVisits {
 			return
 		}
-		visited[n] = true
+		if prevDepth, ok := minDepth[n]; ok && prevDepth <= depth {
+			return
+		}
+		visits++
+		minDepth[n] = depth
 		if n.Kind == yaml.AliasNode && n.Alias != nil {
 			collectFromContainer(n.Alias, depth+1)
 			return
@@ -967,6 +992,57 @@ func collectEnvoyListenerMappingsLinear(root *yaml.Node) []*yaml.Node {
 		collectFromContainer(root, 0)
 	}
 	return listeners
+}
+
+// collectEnvoyUniqueFilterChainsLinear returns distinct physical filter-chain
+// mapping nodes for a listener in bounded unique-node time, so alias-bombed
+// filter_chains sequences collapse duplicated references to 1 while distinct
+// filter chains preserve their exact multiplicity.
+func collectEnvoyUniqueFilterChainsLinear(ln *yaml.Node, visits *int) []*yaml.Node {
+	if ln == nil || ln.Kind != yaml.MappingNode {
+		return nil
+	}
+	var chains []*yaml.Node
+	seenChain := make(map[*yaml.Node]bool)
+	minDepth := make(map[*yaml.Node]int)
+	var walkSeq func(n *yaml.Node, depth int)
+	walkSeq = func(n *yaml.Node, depth int) {
+		if n == nil || depth > maxHardeningYAMLDepth || *visits >= maxScannerYAMLNodeVisits {
+			return
+		}
+		if prevDepth, ok := minDepth[n]; ok && prevDepth <= depth {
+			return
+		}
+		*visits++
+		minDepth[n] = depth
+		if n.Kind == yaml.AliasNode && n.Alias != nil {
+			walkSeq(n.Alias, depth+1)
+			return
+		}
+		switch n.Kind {
+		case yaml.SequenceNode:
+			for _, ch := range n.Content {
+				walkSeq(ch, depth+1)
+			}
+		case yaml.MappingNode:
+			if !seenChain[n] {
+				seenChain[n] = true
+				chains = append(chains, n)
+			}
+		default:
+		}
+	}
+	for i := 0; i+1 < len(ln.Content); i += 2 {
+		k := resolveYAMLAlias(ln.Content[i])
+		if k == nil || k.Kind != yaml.ScalarNode {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(k.Value)) {
+		case "filter_chains", "filterchains", "default_filter_chain", "defaultfilterchain":
+			walkSeq(ln.Content[i+1], 0)
+		}
+	}
+	return chains
 }
 
 func envoyNodeHasHCMLinear(node *yaml.Node, depth int, memo map[*yaml.Node]uint8, nodesVisited *int) bool {
@@ -1028,19 +1104,23 @@ func envoyNodeHasHCMLinear(node *yaml.Node, depth int, memo map[*yaml.Node]uint8
 	return found
 }
 
-func collectEnvoyHCMStatPrefixesLinear(node *yaml.Node, depth int, visited, seenHCM map[*yaml.Node]bool, inv *envoyEdgeInventory) {
-	if node == nil || depth > maxHardeningYAMLDepth || visited[node] || len(visited) >= maxScannerYAMLNodeVisits {
+func collectEnvoyHCMStatPrefixesLinear(node *yaml.Node, depth int, minDepth map[*yaml.Node]int, visits *int, seenHCM map[*yaml.Node]bool, inv *envoyEdgeInventory) {
+	if node == nil || depth > maxHardeningYAMLDepth || *visits >= maxScannerYAMLNodeVisits {
 		return
 	}
-	visited[node] = true
+	if prevDepth, ok := minDepth[node]; ok && prevDepth <= depth {
+		return
+	}
+	*visits++
+	minDepth[node] = depth
 	if node.Kind == yaml.AliasNode && node.Alias != nil {
-		collectEnvoyHCMStatPrefixesLinear(node.Alias, depth+1, visited, seenHCM, inv)
+		collectEnvoyHCMStatPrefixesLinear(node.Alias, depth+1, minDepth, visits, seenHCM, inv)
 		return
 	}
 	switch node.Kind {
 	case yaml.DocumentNode, yaml.SequenceNode:
 		for _, ch := range node.Content {
-			collectEnvoyHCMStatPrefixesLinear(ch, depth+1, visited, seenHCM, inv)
+			collectEnvoyHCMStatPrefixesLinear(ch, depth+1, minDepth, visits, seenHCM, inv)
 		}
 	case yaml.MappingNode:
 		if cfg := envoyEdgeHCMConfigNode(node); cfg != nil && !seenHCM[cfg] {
@@ -1057,7 +1137,7 @@ func collectEnvoyHCMStatPrefixesLinear(node *yaml.Node, depth int, visited, seen
 			if k != nil && k.Kind == yaml.ScalarNode && strings.EqualFold(strings.TrimSpace(k.Value), "admin") {
 				continue
 			}
-			collectEnvoyHCMStatPrefixesLinear(node.Content[i+1], depth+1, visited, seenHCM, inv)
+			collectEnvoyHCMStatPrefixesLinear(node.Content[i+1], depth+1, minDepth, visits, seenHCM, inv)
 		}
 	default:
 	}
@@ -1067,8 +1147,8 @@ func collectEnvoyEdgeInventoryLinear(root *yaml.Node, inv *envoyEdgeInventory) {
 	listeners := collectEnvoyListenerMappingsLinear(root)
 	hcmMemo := make(map[*yaml.Node]uint8)
 	memoNodes := 0
-	statVisited := make(map[*yaml.Node]bool)
-	seenHCM := make(map[*yaml.Node]bool)
+	chainVisits := 0
+	statVisits := 0
 	lbVisits := 0
 	lbExceeded := false
 	foundPublicHCM := false
@@ -1090,18 +1170,43 @@ func collectEnvoyEdgeInventoryLinear(root *yaml.Node, inv *envoyEdgeInventory) {
 			lname = strings.ToLower(strings.TrimSpace(rawName))
 			nonLoopbackNames = append(nonLoopbackNames, lname)
 		}
-		if envoyNodeHasHCMLinear(ln, 0, hcmMemo, &memoNodes) {
-			foundPublicHCM = true
-			inv.totalPublicHCMs++
-			if lname != "" {
-				inv.namedListeners[lname]++
+		chains := collectEnvoyUniqueFilterChainsLinear(ln, &chainVisits)
+		listenerFoundHCM := false
+		for _, fc := range chains {
+			before := inv.totalPublicHCMs
+			collectEnvoyHCMStatPrefixesLinear(fc, 0, make(map[*yaml.Node]int), &statVisits, make(map[*yaml.Node]bool), inv)
+			added := inv.totalPublicHCMs - before
+			if added == 0 && envoyNodeHasHCMLinear(fc, 0, hcmMemo, &memoNodes) {
+				inv.totalPublicHCMs++
+				added = 1
+			}
+			if added > 0 {
+				listenerFoundHCM = true
+				foundPublicHCM = true
+				if lname != "" {
+					inv.namedListeners[lname] += added
+				}
 			}
 		}
-		collectEnvoyHCMStatPrefixesLinear(ln, 0, statVisited, seenHCM, inv)
+		if !listenerFoundHCM && len(chains) == 0 {
+			before := inv.totalPublicHCMs
+			collectEnvoyHCMStatPrefixesLinear(ln, 0, make(map[*yaml.Node]int), &statVisits, make(map[*yaml.Node]bool), inv)
+			added := inv.totalPublicHCMs - before
+			if added == 0 && envoyNodeHasHCMLinear(ln, 0, hcmMemo, &memoNodes) {
+				inv.totalPublicHCMs++
+				added = 1
+			}
+			if added > 0 {
+				foundPublicHCM = true
+				if lname != "" {
+					inv.namedListeners[lname] += added
+				}
+			}
+		}
 	}
 	if !foundPublicHCM {
 		if len(listeners) == 0 {
-			collectEnvoyHCMStatPrefixesLinear(root, 0, statVisited, seenHCM, inv)
+			collectEnvoyHCMStatPrefixesLinear(root, 0, make(map[*yaml.Node]int), &statVisits, make(map[*yaml.Node]bool), inv)
 		} else {
 			for _, lname := range nonLoopbackNames {
 				inv.namedListeners[lname]++
@@ -1197,22 +1302,208 @@ func envoyNodeHasAccessControlLinear(node *yaml.Node, depth int, memo map[*yaml.
 	return found
 }
 
+type envoyChainAccessSummary struct {
+	strictMTLS  int
+	weakMTLS    int
+	authFilters int
+	hasWeakAuth bool
+	truncated   bool
+}
+
+func envoyNodeHasAcceptUntrustedLinear(node *yaml.Node, depth int, minDepth map[*yaml.Node]int, visits *int, truncated *bool) bool {
+	if node == nil {
+		return false
+	}
+	if depth > maxHardeningYAMLDepth || *visits >= maxScannerYAMLNodeVisits {
+		*truncated = true
+		return false
+	}
+	if prevDepth, ok := minDepth[node]; ok && prevDepth <= depth {
+		return false
+	}
+	*visits++
+	minDepth[node] = depth
+	if node.Kind == yaml.AliasNode && node.Alias != nil {
+		return envoyNodeHasAcceptUntrustedLinear(node.Alias, depth+1, minDepth, visits, truncated)
+	}
+	switch node.Kind {
+	case yaml.DocumentNode, yaml.SequenceNode:
+		for _, ch := range node.Content {
+			if envoyNodeHasAcceptUntrustedLinear(ch, depth+1, minDepth, visits, truncated) {
+				return true
+			}
+		}
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			k := resolveYAMLAlias(node.Content[i])
+			v := resolveYAMLAlias(node.Content[i+1])
+			if k != nil && k.Kind == yaml.ScalarNode {
+				switch strings.ToLower(strings.TrimSpace(k.Value)) {
+				case "trust_chain_verification", "trustchainverification":
+					if iv, ok := yamlPlainIntScalar(v); ok && iv == 1 {
+						return true
+					}
+					if sv, ok := yamlPlainStringScalar(v); ok {
+						trimmed := strings.TrimSpace(sv)
+						if strings.EqualFold(trimmed, "accept_untrusted") || trimmed == "1" {
+							return true
+						}
+					}
+				}
+			}
+			if envoyNodeHasAcceptUntrustedLinear(node.Content[i+1], depth+1, minDepth, visits, truncated) {
+				return true
+			}
+		}
+	default:
+	}
+	return false
+}
+
+func collectEnvoyAccessNodeLinear(node *yaml.Node, depth int, minDepth map[*yaml.Node]int, visits *int, seenTLS, seenHCM map[*yaml.Node]bool, sum *envoyChainAccessSummary) {
+	if node == nil {
+		return
+	}
+	if depth > maxHardeningYAMLDepth || *visits >= maxScannerYAMLNodeVisits {
+		sum.truncated = true
+		return
+	}
+	if prevDepth, ok := minDepth[node]; ok && prevDepth <= depth {
+		return
+	}
+	*visits++
+	minDepth[node] = depth
+	if node.Kind == yaml.AliasNode && node.Alias != nil {
+		collectEnvoyAccessNodeLinear(node.Alias, depth+1, minDepth, visits, seenTLS, seenHCM, sum)
+		return
+	}
+	switch node.Kind {
+	case yaml.DocumentNode, yaml.SequenceNode:
+		for _, ch := range node.Content {
+			collectEnvoyAccessNodeLinear(ch, depth+1, minDepth, visits, seenTLS, seenHCM, sum)
+		}
+	case yaml.MappingNode:
+		if reqNode := findEnvoyRequireClientCert(node); reqNode != nil && !seenTLS[node] {
+			seenTLS[node] = true
+			if reqVal, ok := extractEnvoyBoolValue(reqNode); ok {
+				untrustedTrunc := false
+				acceptsUntrusted := envoyNodeHasAcceptUntrustedLinear(node, 0, make(map[*yaml.Node]int), visits, &untrustedTrunc)
+				if reqVal && !acceptsUntrusted && !untrustedTrunc {
+					sum.strictMTLS++
+				} else {
+					sum.weakMTLS++
+				}
+			}
+		}
+		if isEnvoyHCMNode(node) {
+			if cfg := envoyHCMConfigNode(node); cfg != nil && !seenHCM[cfg] {
+				seenHCM[cfg] = true
+				httpFilters := yamlMappingValue(cfg, "http_filters")
+				if httpFilters == nil {
+					httpFilters = yamlMappingValue(cfg, "httpFilters")
+				}
+				if httpFilters != nil && httpFilters.Kind == yaml.SequenceNode {
+					hcmCredited := false
+					for _, elem := range httpFilters.Content {
+						*visits++
+						if *visits > maxScannerYAMLNodeVisits {
+							sum.truncated = true
+							break
+						}
+						f := resolveYAMLAlias(elem)
+						if f == nil || f.Kind != yaml.MappingNode {
+							continue
+						}
+						if isEnvoyAuthTerminalRouterFilter(f) {
+							break
+						}
+						filterVisits := 0
+						filterBudget := false
+						authKind := envoyAuthFilterKindWithBudget(f, &filterVisits, &filterBudget)
+						if filterBudget {
+							sum.hasWeakAuth = true
+							if !hcmCredited {
+								sum.authFilters++
+								hcmCredited = true
+							}
+							continue
+						}
+						if authKind == "" {
+							continue
+						}
+						filterName, _ := yamlPlainStringScalar(yamlMappingValue(f, "name"))
+						filterName = strings.ToLower(strings.TrimSpace(filterName))
+						effective := envoyHCMAuthFilterEffectiveForNodeWithBudget(cfg, f, filterName, authKind, &filterVisits, &filterBudget)
+						if effective || filterBudget {
+							if !hcmCredited {
+								sum.authFilters++
+								hcmCredited = true
+							}
+							if filterBudget {
+								sum.hasWeakAuth = true
+							}
+						} else {
+							sum.hasWeakAuth = true
+						}
+					}
+				}
+			}
+		}
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			collectEnvoyAccessNodeLinear(node.Content[i+1], depth+1, minDepth, visits, seenTLS, seenHCM, sum)
+		}
+	default:
+	}
+}
+
 func collectEnvoyAccessInventoryLinear(root *yaml.Node, inv *envoyAccessInventory) {
 	listeners := collectEnvoyListenerMappingsLinear(root)
 	accessMemo := make(map[*yaml.Node]uint8)
 	memoNodes := 0
+	chainVisits := 0
+	accessVisits := 0
 	lbVisits := 0
 	lbExceeded := false
 	foundAnyAccess := false
 	var nonLoopbackNames []string
 
+	recordSummary := func(lname string, sum envoyChainAccessSummary) bool {
+		if sum.strictMTLS > 0 {
+			inv.totalStrictMTLS += sum.strictMTLS
+			inv.rawStrictMTLS += sum.strictMTLS
+			if lname != "" {
+				inv.strictNamedListeners[lname] = true
+			}
+		}
+		if sum.weakMTLS > 0 {
+			inv.totalWeakMTLS += sum.weakMTLS
+			if lname != "" {
+				inv.weakNamedListeners[lname] = true
+				inv.allNamedListenersWithWeak[lname] = true
+			}
+		}
+		if sum.authFilters > 0 {
+			inv.totalAuthFilters += sum.authFilters
+			inv.rawAuthFilters += sum.authFilters
+			if lname != "" {
+				if sum.hasWeakAuth {
+					inv.weakNamedListeners[lname] = true
+					inv.allNamedListenersWithWeak[lname] = true
+				} else {
+					inv.strictNamedListeners[lname] = true
+				}
+			}
+		} else if sum.hasWeakAuth && lname != "" {
+			inv.weakNamedListeners[lname] = true
+			inv.allNamedListenersWithWeak[lname] = true
+		}
+		return sum.strictMTLS > 0 || sum.weakMTLS > 0 || sum.authFilters > 0 || sum.hasWeakAuth
+	}
+
 	for _, ln := range listeners {
 		lname := ""
 		if rawName, ok := yamlPlainStringScalar(yamlMappingValue(ln, "name")); ok && strings.TrimSpace(rawName) != "" {
 			lname = strings.ToLower(strings.TrimSpace(rawName))
-		}
-		if lname == "" {
-			continue
 		}
 		loopback := false
 		if !lbExceeded {
@@ -1221,33 +1512,64 @@ func collectEnvoyAccessInventoryLinear(root *yaml.Node, inv *envoyAccessInventor
 				loopback = false
 			}
 		}
-		if !loopback {
+		if !loopback && lname != "" {
 			nonLoopbackNames = append(nonLoopbackNames, lname)
 		}
-		if envoyNodeHasAccessControlLinear(ln, 0, accessMemo, &memoNodes) {
-			foundAnyAccess = true
-			inv.weakNamedListeners[lname] = true
-			inv.allNamedListenersWithWeak[lname] = true
+		chains := collectEnvoyUniqueFilterChainsLinear(ln, &chainVisits)
+		listenerFoundAccess := false
+		for _, fc := range chains {
+			var sum envoyChainAccessSummary
+			collectEnvoyAccessNodeLinear(fc, 0, make(map[*yaml.Node]int), &accessVisits, make(map[*yaml.Node]bool), make(map[*yaml.Node]bool), &sum)
+			if recordSummary(lname, sum) {
+				listenerFoundAccess = true
+				foundAnyAccess = true
+			} else if sum.truncated && envoyNodeHasAccessControlLinear(fc, 0, accessMemo, &memoNodes) {
+				inv.totalWeakMTLS++
+				listenerFoundAccess = true
+				foundAnyAccess = true
+				if lname != "" {
+					inv.weakNamedListeners[lname] = true
+					inv.allNamedListenersWithWeak[lname] = true
+				}
+			}
+		}
+		if !listenerFoundAccess && len(chains) == 0 {
+			var sum envoyChainAccessSummary
+			collectEnvoyAccessNodeLinear(ln, 0, make(map[*yaml.Node]int), &accessVisits, make(map[*yaml.Node]bool), make(map[*yaml.Node]bool), &sum)
+			if recordSummary(lname, sum) {
+				foundAnyAccess = true
+			} else if envoyNodeHasAccessControlLinear(ln, 0, accessMemo, &memoNodes) {
+				inv.totalWeakMTLS++
+				foundAnyAccess = true
+				if lname != "" {
+					inv.weakNamedListeners[lname] = true
+					inv.allNamedListenersWithWeak[lname] = true
+				}
+			}
 		}
 	}
 	if !foundAnyAccess {
-		for _, lname := range nonLoopbackNames {
-			inv.weakNamedListeners[lname] = true
-			inv.allNamedListenersWithWeak[lname] = true
+		if len(listeners) == 0 {
+			var sum envoyChainAccessSummary
+			collectEnvoyAccessNodeLinear(root, 0, make(map[*yaml.Node]int), &accessVisits, make(map[*yaml.Node]bool), make(map[*yaml.Node]bool), &sum)
+			recordSummary("", sum)
+		} else {
+			for _, lname := range nonLoopbackNames {
+				inv.weakNamedListeners[lname] = true
+				inv.allNamedListenersWithWeak[lname] = true
+			}
 		}
 	}
 }
 
 func extractEnvoyEdgeInventory(docs []*yaml.Node) envoyEdgeInventory {
-	inv := envoyEdgeInventory{
-		namedListeners: make(map[string]int),
-		statPrefixes:   make(map[string]int),
-	}
+	inv := newEnvoyEdgeInventory()
 	for _, doc := range docs {
 		root := unwrapYAMLDocument(doc)
 		if root == nil || root.Kind != yaml.MappingNode || !yamlDocHasEnvoyEdgeAST(root) {
 			continue
 		}
+		docInv := newEnvoyEdgeInventory()
 		visits := 0
 		docBudgetExceeded := false
 		active := make(map[*yaml.Node]bool)
@@ -1299,14 +1621,14 @@ func extractEnvoyEdgeInventory(docs []*yaml.Node) envoyEdgeInventory {
 					activeHCM[cfg] = true
 					defer delete(activeHCM, cfg)
 					if !loopback {
-						inv.totalPublicHCMs++
+						docInv.totalPublicHCMs++
 						if curListener != "" {
-							inv.namedListeners[curListener]++
+							docInv.namedListeners[curListener]++
 						}
 						if sp, ok := yamlPlainStringScalar(yamlMappingValue(cfg, "stat_prefix")); ok && strings.TrimSpace(sp) != "" {
-							inv.statPrefixes[strings.ToLower(strings.TrimSpace(sp))]++
+							docInv.statPrefixes[strings.ToLower(strings.TrimSpace(sp))]++
 						} else if sp, ok := yamlPlainStringScalar(yamlMappingValue(cfg, "statPrefix")); ok && strings.TrimSpace(sp) != "" {
-							inv.statPrefixes[strings.ToLower(strings.TrimSpace(sp))]++
+							docInv.statPrefixes[strings.ToLower(strings.TrimSpace(sp))]++
 						}
 					}
 				}
@@ -1325,9 +1647,12 @@ func extractEnvoyEdgeInventory(docs []*yaml.Node) envoyEdgeInventory {
 		}
 		walk(root, 0, false, "")
 		if docBudgetExceeded {
-			inv.budgetExceeded = true
-			collectEnvoyEdgeInventoryLinear(root, &inv)
+			// Discard any bomb-inflated partial counts and re-collect unique per-chain counts linearly.
+			docInv = newEnvoyEdgeInventory()
+			docInv.budgetExceeded = true
+			collectEnvoyEdgeInventoryLinear(root, &docInv)
 		}
+		mergeEnvoyEdgeInventory(&inv, docInv)
 	}
 	return inv
 }
@@ -1336,11 +1661,45 @@ type envoyAccessInventory struct {
 	totalWeakMTLS             int
 	totalStrictMTLS           int
 	totalAuthFilters          int
+	rawStrictMTLS             int
+	rawAuthFilters            int
 	weakNamedListeners        map[string]bool
 	strictNamedListeners      map[string]bool
 	protectedNamedListeners   map[string]bool
 	allNamedListenersWithWeak map[string]bool
 	budgetExceeded            bool
+}
+
+func newEnvoyAccessInventory() envoyAccessInventory {
+	return envoyAccessInventory{
+		weakNamedListeners:        make(map[string]bool),
+		strictNamedListeners:      make(map[string]bool),
+		protectedNamedListeners:   make(map[string]bool),
+		allNamedListenersWithWeak: make(map[string]bool),
+	}
+}
+
+func mergeEnvoyAccessInventory(dst *envoyAccessInventory, src envoyAccessInventory) {
+	dst.totalWeakMTLS += src.totalWeakMTLS
+	dst.totalStrictMTLS += src.totalStrictMTLS
+	dst.totalAuthFilters += src.totalAuthFilters
+	dst.rawStrictMTLS += src.rawStrictMTLS
+	dst.rawAuthFilters += src.rawAuthFilters
+	for k := range src.weakNamedListeners {
+		dst.weakNamedListeners[k] = true
+	}
+	for k := range src.strictNamedListeners {
+		dst.strictNamedListeners[k] = true
+	}
+	for k := range src.protectedNamedListeners {
+		dst.protectedNamedListeners[k] = true
+	}
+	for k := range src.allNamedListenersWithWeak {
+		dst.allNamedListenersWithWeak[k] = true
+	}
+	if src.budgetExceeded {
+		dst.budgetExceeded = true
+	}
 }
 
 func envoyInventoryNodeHasAcceptUntrusted(node *yaml.Node, active map[*yaml.Node]bool, depth int, visits *int, budgetExceeded *bool) bool {
@@ -1405,18 +1764,14 @@ func envoyInventoryNodeHasAcceptUntrusted(node *yaml.Node, active map[*yaml.Node
 }
 
 func extractEnvoyAccessInventory(docs []*yaml.Node) envoyAccessInventory {
-	inv := envoyAccessInventory{
-		weakNamedListeners:        make(map[string]bool),
-		strictNamedListeners:      make(map[string]bool),
-		protectedNamedListeners:   make(map[string]bool),
-		allNamedListenersWithWeak: make(map[string]bool),
-	}
+	inv := newEnvoyAccessInventory()
 	for _, doc := range docs {
 		root := unwrapYAMLDocument(doc)
 		if root == nil || root.Kind != yaml.MappingNode || !yamlDocHasEnvoyAccessAST(root) {
 			continue
 		}
 		allowPositive := !yamlNodeHasDuplicateKeys(root)
+		docInv := newEnvoyAccessInventory()
 		visits := 0
 		docBudgetExceeded := false
 		active := make(map[*yaml.Node]bool)
@@ -1464,26 +1819,27 @@ func extractEnvoyAccessInventory(docs []*yaml.Node) envoyAccessInventory {
 						acceptsUntrusted := envoyInventoryNodeHasAcceptUntrusted(node, make(map[*yaml.Node]bool), 0, &visits, &docBudgetExceeded)
 						if docBudgetExceeded {
 							if curListener != "" {
-								inv.weakNamedListeners[curListener] = true
-								inv.allNamedListenersWithWeak[curListener] = true
+								docInv.weakNamedListeners[curListener] = true
+								docInv.allNamedListenersWithWeak[curListener] = true
 							}
 							return
 						}
 						if reqVal && !acceptsUntrusted {
+							docInv.rawStrictMTLS++
 							if curListener != "" {
-								inv.strictNamedListeners[curListener] = true
+								docInv.strictNamedListeners[curListener] = true
 							}
 							if allowPositive {
-								inv.totalStrictMTLS++
+								docInv.totalStrictMTLS++
 								if curListener != "" {
-									inv.protectedNamedListeners[curListener] = true
+									docInv.protectedNamedListeners[curListener] = true
 								}
 							}
 						} else {
-							inv.totalWeakMTLS++
+							docInv.totalWeakMTLS++
 							if curListener != "" {
-								inv.weakNamedListeners[curListener] = true
-								inv.allNamedListenersWithWeak[curListener] = true
+								docInv.weakNamedListeners[curListener] = true
+								docInv.allNamedListenersWithWeak[curListener] = true
 							}
 						}
 					}
@@ -1500,13 +1856,14 @@ func extractEnvoyAccessInventory(docs []*yaml.Node) envoyAccessInventory {
 						}
 						if httpFilters != nil && httpFilters.Kind == yaml.SequenceNode {
 							hcmCredited := false
+							hcmRawCredited := false
 							for _, elem := range httpFilters.Content {
 								visits++
 								if visits > maxScannerYAMLNodeVisits {
 									docBudgetExceeded = true
 									if curListener != "" {
-										inv.weakNamedListeners[curListener] = true
-										inv.allNamedListenersWithWeak[curListener] = true
+										docInv.weakNamedListeners[curListener] = true
+										docInv.allNamedListenersWithWeak[curListener] = true
 									}
 									return
 								}
@@ -1520,47 +1877,49 @@ func extractEnvoyAccessInventory(docs []*yaml.Node) envoyAccessInventory {
 								authKind := envoyAuthFilterKindWithBudget(f, &visits, &docBudgetExceeded)
 								if docBudgetExceeded {
 									if curListener != "" {
-										inv.weakNamedListeners[curListener] = true
-										inv.allNamedListenersWithWeak[curListener] = true
+										docInv.weakNamedListeners[curListener] = true
+										docInv.allNamedListenersWithWeak[curListener] = true
 									}
 									return
 								}
 								if authKind == "" {
 									continue
 								}
-								if !allowPositive {
-									if curListener != "" {
-										inv.weakNamedListeners[curListener] = true
-										inv.allNamedListenersWithWeak[curListener] = true
-									}
-									continue
-								}
 								filterName, _ := yamlPlainStringScalar(yamlMappingValue(f, "name"))
 								filterName = strings.ToLower(strings.TrimSpace(filterName))
-								if !envoyHCMAuthFilterEffectiveForNodeWithBudget(cfg, f, filterName, authKind, &visits, &docBudgetExceeded) {
-									if docBudgetExceeded {
-										if curListener != "" {
-											inv.weakNamedListeners[curListener] = true
-											inv.allNamedListenersWithWeak[curListener] = true
-										}
-										return
-									}
-									continue
-								}
+								effective := envoyHCMAuthFilterEffectiveForNodeWithBudget(cfg, f, filterName, authKind, &visits, &docBudgetExceeded)
 								if docBudgetExceeded {
 									if curListener != "" {
-										inv.weakNamedListeners[curListener] = true
-										inv.allNamedListenersWithWeak[curListener] = true
+										docInv.weakNamedListeners[curListener] = true
+										docInv.allNamedListenersWithWeak[curListener] = true
 									}
 									return
 								}
+								if !allowPositive {
+									if curListener != "" {
+										docInv.weakNamedListeners[curListener] = true
+										docInv.allNamedListenersWithWeak[curListener] = true
+									}
+									if effective && !hcmRawCredited {
+										docInv.rawAuthFilters++
+										hcmRawCredited = true
+									}
+									continue
+								}
+								if !effective {
+									continue
+								}
+								if !hcmRawCredited {
+									docInv.rawAuthFilters++
+									hcmRawCredited = true
+								}
 								if !hcmCredited {
-									inv.totalAuthFilters++
+									docInv.totalAuthFilters++
 									hcmCredited = true
 								}
 								if curListener != "" {
-									inv.strictNamedListeners[curListener] = true
-									inv.protectedNamedListeners[curListener] = true
+									docInv.strictNamedListeners[curListener] = true
+									docInv.protectedNamedListeners[curListener] = true
 								}
 							}
 						}
@@ -1577,9 +1936,12 @@ func extractEnvoyAccessInventory(docs []*yaml.Node) envoyAccessInventory {
 		}
 		walk(root, 0, "")
 		if docBudgetExceeded {
-			inv.budgetExceeded = true
-			collectEnvoyAccessInventoryLinear(root, &inv)
+			// Discard any bomb-inflated partial counts and re-collect unique per-chain counts linearly.
+			docInv = newEnvoyAccessInventory()
+			docInv.budgetExceeded = true
+			collectEnvoyAccessInventoryLinear(root, &docInv)
 		}
+		mergeEnvoyAccessInventory(&inv, docInv)
 	}
 	return inv
 }
@@ -1592,16 +1954,17 @@ func verifyEnvoyHardeningIdentity(rel string, baseDocs, headDocs []*yaml.Node, r
 		}
 		baseInv := extractEnvoyEdgeInventory(baseDocs)
 		if baseInv.budgetExceeded {
-			if headInv.totalPublicHCMs == 0 {
-				return fmt.Sprintf("%s dropped public Envoy HttpConnectionManager(s) or converted listener(s) to loopback during remediation", rel)
+			minHCMs := max(1, baseInv.totalPublicHCMs)
+			if headInv.totalPublicHCMs < minHCMs {
+				return fmt.Sprintf("%s dropped public Envoy HttpConnectionManager(s) or converted listener(s) to loopback during remediation (%d base vs %d head)", rel, minHCMs, headInv.totalPublicHCMs)
 			}
 			for _, lname := range sortedCountMapKeys(baseInv.namedListeners) {
-				if headInv.namedListeners[lname] == 0 {
+				if headInv.namedListeners[lname] < baseInv.namedListeners[lname] {
 					return fmt.Sprintf("%s dropped public Envoy listener %q or converted it to loopback during remediation", rel, lname)
 				}
 			}
 			for _, sp := range sortedCountMapKeys(baseInv.statPrefixes) {
-				if headInv.statPrefixes[sp] == 0 {
+				if headInv.statPrefixes[sp] < baseInv.statPrefixes[sp] {
 					return fmt.Sprintf("%s dropped public Envoy HttpConnectionManager `stat_prefix: %s` during remediation", rel, sp)
 				}
 			}
@@ -1627,10 +1990,8 @@ func verifyEnvoyHardeningIdentity(rel string, baseDocs, headDocs []*yaml.Node, r
 			return fmt.Sprintf("%s exceeded YAML node traversal budget during Envoy access remediation verification", rel)
 		}
 		baseInv := extractEnvoyAccessInventory(baseDocs)
+		baseTotalChains := max(baseInv.totalStrictMTLS, baseInv.rawStrictMTLS) + max(baseInv.totalAuthFilters, baseInv.rawAuthFilters) + baseInv.totalWeakMTLS
 		if baseInv.budgetExceeded {
-			if headInv.totalStrictMTLS+headInv.totalAuthFilters == 0 {
-				return fmt.Sprintf("%s dropped Envoy mTLS/auth configuration during remediation", rel)
-			}
 			for _, lname := range sortedMapKeys(baseInv.weakNamedListeners) {
 				if !headInv.protectedNamedListeners[lname] {
 					return fmt.Sprintf("%s dropped Envoy listener %q or removed its mTLS/auth configuration instead of enforcing it during remediation", rel, lname)
@@ -1640,6 +2001,10 @@ func verifyEnvoyHardeningIdentity(rel string, baseDocs, headDocs []*yaml.Node, r
 				if !headInv.protectedNamedListeners[lname] {
 					return fmt.Sprintf("%s dropped Envoy listener %q or removed its mTLS/auth configuration instead of enforcing it during remediation", rel, lname)
 				}
+			}
+			minChains := max(1, baseTotalChains)
+			if headInv.totalStrictMTLS+headInv.totalAuthFilters < minChains {
+				return fmt.Sprintf("%s dropped Envoy mTLS/auth configuration during remediation (%d base vs %d head)", rel, minChains, headInv.totalStrictMTLS+headInv.totalAuthFilters)
 			}
 		} else {
 			for _, lname := range sortedMapKeys(baseInv.weakNamedListeners) {
@@ -1652,7 +2017,7 @@ func verifyEnvoyHardeningIdentity(rel string, baseDocs, headDocs []*yaml.Node, r
 					return fmt.Sprintf("%s dropped Envoy listener %q or removed its mTLS/auth configuration instead of enforcing it during remediation", rel, lname)
 				}
 			}
-			if baseInv.totalWeakMTLS > 0 && headInv.totalStrictMTLS+headInv.totalAuthFilters < baseInv.totalStrictMTLS+baseInv.totalAuthFilters+baseInv.totalWeakMTLS {
+			if baseTotalChains > 0 && headInv.totalStrictMTLS+headInv.totalAuthFilters < baseTotalChains {
 				return fmt.Sprintf("%s dropped Envoy DownstreamTlsContext mTLS configuration instead of setting `require_client_certificate: true` during remediation", rel)
 			}
 		}
@@ -2832,6 +3197,7 @@ type cfnIAMSubPolicyInfo struct {
 	isConditionalNoValue bool
 	isConditionalBranch  bool
 	hasUnresolvedDoc     bool
+	hasOpaqueDoc         bool
 }
 
 type cfnResInfo struct {
@@ -2984,7 +3350,7 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 						ifBudgetExceeded = true
 					}
 					var subFP model.FilePosture
-					_, assumeUnres := evalCFNYAMLIAMPolicyNodeWithEval(rel, resName+".AssumeRolePolicyDocument", parentLine, root, assume, emptyExempts, &subFP, false, resAllowPositive, &ifVisits, condEval)
+					_, assumeUnres, assumeOpaque := evalCFNYAMLIAMPolicyNodeDetailed(rel, resName+".AssumeRolePolicyDocument", parentLine, root, assume, emptyExempts, &subFP, false, resAllowPositive, &ifVisits, condEval)
 					if ifVisits > maxScannerYAMLNodeVisits {
 						ifBudgetExceeded = true
 					}
@@ -2992,10 +3358,11 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 						key:                  "AssumeRolePolicyDocument",
 						hasContent:           yamlHasNonEmptyValue(assume) && !cfnYAMLAccessIsNoValue(assume),
 						hadAccessFinding:     len(subFP.Findings) > 0 || subFP.Hardening.HasWeakAccessControl,
-						hasPositiveAccess:    resAllowPositive && !assumeUnres && !assumeInv && !assumeNoVal && subFP.Hardening.HasStrictAuthOrMTLS && !subFP.Hardening.HasWeakAccessControl && len(subFP.Findings) == 0,
+						hasPositiveAccess:    resAllowPositive && !assumeUnres && !assumeOpaque && !assumeInv && !assumeNoVal && subFP.Hardening.HasStrictAuthOrMTLS && !subFP.Hardening.HasWeakAccessControl && len(subFP.Findings) == 0,
 						isConditionalNoValue: assumeNoVal,
 						isConditionalBranch:  assumeNoVal || (!assumeResolved && len(assumeBranches) > 1),
 						hasUnresolvedDoc:     assumeUnres || assumeInv || assumeNoVal,
+						hasOpaqueDoc:         assumeOpaque || assumeInv || assumeNoVal,
 					}
 				}
 				if pols := yamlMappingValue(props, "Policies"); pols != nil {
@@ -3096,7 +3463,7 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 								pdoc := yamlMappingValue(pm, "PolicyDocument")
 								var subFP model.FilePosture
 								entryAllowPos := resAllowPositive
-								_, pdocUnres := evalCFNYAMLIAMPolicyNodeWithEval(rel, entryLabel, maxLine(pm.Line, parentLine), root, pdoc, emptyExempts, &subFP, false, entryAllowPos, &ifVisits, condEval)
+								_, pdocUnres, pdocOpaque := evalCFNYAMLIAMPolicyNodeDetailed(rel, entryLabel, maxLine(pm.Line, parentLine), root, pdoc, emptyExempts, &subFP, false, entryAllowPos, &ifVisits, condEval)
 								if ifVisits > maxScannerYAMLNodeVisits {
 									ifBudgetExceeded = true
 									slotUnresolvedCount++
@@ -3106,9 +3473,10 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 									key:                  subKey,
 									hasContent:           yamlHasNonEmptyValue(pdoc) && !cfnYAMLAccessIsNoValue(pdoc),
 									hadAccessFinding:     len(subFP.Findings) > 0 || subFP.Hardening.HasWeakAccessControl,
-									hasPositiveAccess:    entryAllowPos && !pdocUnres && subFP.Hardening.HasStrictAuthOrMTLS && !subFP.Hardening.HasWeakAccessControl && len(subFP.Findings) == 0,
+									hasPositiveAccess:    entryAllowPos && !pdocUnres && !pdocOpaque && subFP.Hardening.HasStrictAuthOrMTLS && !subFP.Hardening.HasWeakAccessControl && len(subFP.Findings) == 0,
 									isConditionalNoValue: polListsHasNoValue || entryHasNoValue,
 									hasUnresolvedDoc:     pdocUnres,
+									hasOpaqueDoc:         pdocOpaque,
 								}
 								if existing, dup := slotSubPolicies[subKey]; dup {
 									// Mutually exclusive !If branches sharing a key combine conservatively:
@@ -3119,6 +3487,7 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 									subInfo.isConditionalNoValue = existing.isConditionalNoValue || subInfo.isConditionalNoValue
 									subInfo.isConditionalBranch = existing.isConditionalBranch || subInfo.isConditionalBranch
 									subInfo.hasUnresolvedDoc = existing.hasUnresolvedDoc || subInfo.hasUnresolvedDoc
+									subInfo.hasOpaqueDoc = existing.hasOpaqueDoc || subInfo.hasOpaqueDoc
 								}
 								slotSubPolicies[subKey] = subInfo
 							}
@@ -3147,6 +3516,7 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 									subInfo.isConditionalNoValue = existing.isConditionalNoValue || subInfo.isConditionalNoValue
 									subInfo.isConditionalBranch = existing.isConditionalBranch || subInfo.isConditionalBranch
 									subInfo.hasUnresolvedDoc = existing.hasUnresolvedDoc || subInfo.hasUnresolvedDoc
+									subInfo.hasOpaqueDoc = existing.hasOpaqueDoc || subInfo.hasOpaqueDoc
 								}
 								listSubPolicies[subKey] = subInfo
 							}
@@ -3174,6 +3544,7 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 								subInfo.isConditionalNoValue = existing.isConditionalNoValue || subInfo.isConditionalNoValue
 								subInfo.isConditionalBranch = existing.isConditionalBranch || subInfo.isConditionalBranch
 								subInfo.hasUnresolvedDoc = existing.hasUnresolvedDoc || subInfo.hasUnresolvedDoc
+								subInfo.hasOpaqueDoc = existing.hasOpaqueDoc || subInfo.hasOpaqueDoc
 							}
 							polsSubPolicies[subKey] = subInfo
 						}
@@ -3365,6 +3736,9 @@ func verifyCFNHardeningIdentity(rel string, baseDocs, headDocs []*yaml.Node, rul
 					if hSub.hasUnresolvedDoc && (!existedInBase || !bSub.hasUnresolvedDoc) {
 						return fmt.Sprintf("%s introduced unresolved CloudFormation IAM PolicyDocument on %s.%s during remediation", rel, bInfo.logicalID, sk)
 					}
+					if hSub.hasOpaqueDoc && (!existedInBase || !bSub.hasOpaqueDoc) {
+						return fmt.Sprintf("%s introduced opaque CloudFormation IAM PolicyDocument on %s.%s during remediation", rel, bInfo.logicalID, sk)
+					}
 				}
 			}
 			if !hInfo.hasPositiveAccess {
@@ -3390,16 +3764,40 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 		return fmt.Sprintf("%s removed OpenAPI/Swagger specification structure during remediation", rel)
 	}
 
-	for _, p := range sortedMapKeys(baseInv.unresolvedPaths) {
-		foundPathOp := false
-		for k := range headInv.ops {
-			if k.path == p {
-				foundPathOp = true
-				break
-			}
+	if len(baseInv.unresolvedPaths) > 0 {
+		upKeys := make([]openAPIUnresolvedPathKey, 0, len(baseInv.unresolvedPaths))
+		for k := range baseInv.unresolvedPaths {
+			upKeys = append(upKeys, k)
 		}
-		if !foundPathOp {
-			return fmt.Sprintf("%s dropped OpenAPI path %q instead of resolving its `$ref` during remediation", rel, p)
+		sort.Slice(upKeys, func(i, j int) bool {
+			if upKeys[i].isOpenAPI3 != upKeys[j].isOpenAPI3 {
+				return !upKeys[i].isOpenAPI3
+			}
+			return upKeys[i].path < upKeys[j].path
+		})
+		for _, upKey := range upKeys {
+			baseUnresCount := baseInv.unresolvedPaths[upKey]
+			if baseUnresCount <= 0 {
+				continue
+			}
+			if headInv.unresolvedPaths[upKey] > 0 {
+				return fmt.Sprintf("%s still has unresolved `$ref` on OpenAPI path %q after remediation", rel, upKey.path)
+			}
+			baseOpsAtPath := 0
+			for k, bOp := range baseInv.ops {
+				if k.isOpenAPI3 == upKey.isOpenAPI3 && k.path == upKey.path {
+					baseOpsAtPath += max(1, bOp.opCount)
+				}
+			}
+			headOpsAtPath := 0
+			for k, hOp := range headInv.ops {
+				if k.isOpenAPI3 == upKey.isOpenAPI3 && k.path == upKey.path {
+					headOpsAtPath += max(1, hOp.opCount)
+				}
+			}
+			if headOpsAtPath < baseOpsAtPath+baseUnresCount {
+				return fmt.Sprintf("%s dropped OpenAPI path %q instead of resolving its `$ref` during remediation", rel, upKey.path)
+			}
 		}
 	}
 
@@ -3417,22 +3815,90 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 		return opKeys[i].method < opKeys[j].method
 	})
 
+	mediaTypeCount := func(op *openAPIOpInventory, mt string) int {
+		if c := op.mediaTypeSchemaCounts[mt]; c > 0 {
+			return c
+		}
+		if op.mediaTypesWithSchema[mt] {
+			return 1
+		}
+		return 0
+	}
+	strictParamCount := func(op *openAPIOpInventory, pk string) int {
+		if c := op.strictParamCounts[pk]; c > 0 {
+			return c
+		}
+		if op.strictParamKeys[pk] {
+			return 1
+		}
+		return 0
+	}
+	weakParamCount := func(op *openAPIOpInventory, pk string) int {
+		if c := op.weakParamCounts[pk]; c > 0 {
+			return c
+		}
+		if op.weakParamKeys[pk] {
+			return 1
+		}
+		return 0
+	}
+	hasWeakParams := func(op *openAPIOpInventory) bool {
+		if len(op.weakParamKeys) > 0 {
+			return true
+		}
+		for _, c := range op.weakParamCounts {
+			if c > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	hasStrictParams := func(op *openAPIOpInventory) bool {
+		if len(op.strictParamKeys) > 0 {
+			return true
+		}
+		for _, c := range op.strictParamCounts {
+			if c > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	sortedUnionKeys := func(boolMap map[string]bool, countMap map[string]int) []string {
+		seen := make(map[string]bool, len(boolMap)+len(countMap))
+		for k := range boolMap {
+			seen[k] = true
+		}
+		for k, c := range countMap {
+			if c > 0 {
+				seen[k] = true
+			}
+		}
+		return sortedMapKeys(seen)
+	}
+
 	for _, k := range opKeys {
 		bOp := baseInv.ops[k]
-		opIsOA3 := k.isOpenAPI3 || bOp.isOpenAPI3
+		opIsOA3 := k.isOpenAPI3
 		baseHasStrictBody := (opIsOA3 && len(bOp.mediaTypesWithSchema) > 0 && !bOp.hasBodyFinding) ||
 			(!opIsOA3 && bOp.swaggerBodySchemas > 0 && !bOp.hasBodyFinding)
+		baseUnresolvedBodies := bOp.unresolvedBodyCount
+		if baseUnresolvedBodies == 0 && bOp.hasUnresolvedBody {
+			baseUnresolvedBodies = 1
+		}
 		baseUnresolvedParams := bOp.unresolvedParamCount
 		if baseUnresolvedParams == 0 && bOp.hasUnresolvedParam {
 			baseUnresolvedParams = 1
 		}
-		if !bOp.hasAnyFinding && !baseInv.hasRootTransportFinding && !baseHasStrictBody && len(bOp.weakParamKeys) == 0 && len(bOp.strictParamKeys) == 0 && baseUnresolvedParams == 0 {
+		baseHasWeakParams := hasWeakParams(bOp)
+		baseHasStrictParams := hasStrictParams(bOp)
+		if !bOp.hasAnyFinding && !baseInv.hasRootTransportFinding && !baseHasStrictBody && !baseHasWeakParams && !baseHasStrictParams && baseUnresolvedParams == 0 && baseUnresolvedBodies == 0 {
 			continue
 		}
 		opLabel := fmt.Sprintf("%s %s", strings.ToUpper(k.method), k.path)
 		hOp, exists := headInv.ops[k]
 		if !exists {
-			if bOp.hasAnyFinding || baseInv.hasRootTransportFinding || len(bOp.weakParamKeys) > 0 || baseUnresolvedParams > 0 {
+			if bOp.hasAnyFinding || baseInv.hasRootTransportFinding || baseHasWeakParams || baseUnresolvedParams > 0 || baseUnresolvedBodies > 0 {
 				return fmt.Sprintf("%s dropped API operation %s during remediation", rel, opLabel)
 			}
 			if baseHasStrictBody {
@@ -3440,32 +3906,65 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 			}
 			return fmt.Sprintf("%s dropped API operation %s with strict parameter schema during remediation", rel, opLabel)
 		}
+		baseOpCount := max(1, bOp.opCount)
+		headOpCount := max(1, hOp.opCount)
+		if headOpCount < baseOpCount {
+			return fmt.Sprintf("%s dropped API operation %s during remediation (%d base vs %d head)", rel, opLabel, baseOpCount, headOpCount)
+		}
+		headUnresolvedBodies := hOp.unresolvedBodyCount
+		if headUnresolvedBodies == 0 && hOp.hasUnresolvedBody {
+			headUnresolvedBodies = 1
+		}
 		headUnresolvedParams := hOp.unresolvedParamCount
 		if headUnresolvedParams == 0 && hOp.hasUnresolvedParam {
 			headUnresolvedParams = 1
 		}
-		if bOp.hasBodyFinding {
+		if bOp.hasBodyFinding || baseUnresolvedBodies > 0 {
 			if opIsOA3 {
 				for _, mt := range sortedMapKeys(bOp.weakMediaTypes) {
-					if !hOp.mediaTypesWithSchema[mt] {
+					reqCount := max(1, bOp.mediaTypeSchemaCounts[mt])
+					if !hOp.mediaTypesWithSchema[mt] || hOp.weakMediaTypes[mt] || mediaTypeCount(hOp, mt) < reqCount {
 						return fmt.Sprintf("%s dropped request body schema (%s) on %s instead of constraining it during remediation", rel, mt, opLabel)
 					}
 				}
-				for _, mt := range sortedMapKeys(bOp.mediaTypesWithSchema) {
-					if !bOp.weakMediaTypes[mt] && !hOp.mediaTypesWithSchema[mt] {
+				for _, mt := range sortedUnionKeys(bOp.mediaTypesWithSchema, bOp.mediaTypeSchemaCounts) {
+					reqCount := mediaTypeCount(bOp, mt)
+					if !hOp.mediaTypesWithSchema[mt] || mediaTypeCount(hOp, mt) < reqCount {
+						if bOp.weakMediaTypes[mt] {
+							return fmt.Sprintf("%s dropped request body schema (%s) on %s instead of constraining it during remediation", rel, mt, opLabel)
+						}
 						return fmt.Sprintf("%s dropped strict request body schema (%s) on %s during remediation", rel, mt, opLabel)
 					}
 				}
-				if bOp.hasUnresolvedBody && len(hOp.mediaTypesWithSchema) == 0 {
-					return fmt.Sprintf("%s dropped request body schema on %s instead of resolving and constraining it during remediation", rel, opLabel)
+				if baseUnresolvedBodies > 0 {
+					if headUnresolvedBodies > 0 {
+						return fmt.Sprintf("%s still has unresolved request body on %s after remediation", rel, opLabel)
+					}
+					newStrictMediaSchemas := 0
+					for _, mt := range sortedUnionKeys(hOp.mediaTypesWithSchema, hOp.mediaTypeSchemaCounts) {
+						if hOp.weakMediaTypes[mt] {
+							continue
+						}
+						hCount := mediaTypeCount(hOp, mt)
+						bReq := mediaTypeCount(bOp, mt)
+						if bOp.weakMediaTypes[mt] && bReq == 0 {
+							bReq = 1
+						}
+						if hCount > bReq {
+							newStrictMediaSchemas += hCount - bReq
+						}
+					}
+					if newStrictMediaSchemas < baseUnresolvedBodies {
+						return fmt.Sprintf("%s dropped request body schema on %s instead of resolving and constraining it during remediation", rel, opLabel)
+					}
 				}
 			} else if hOp.swaggerBodySchemas == 0 || hOp.swaggerBodySchemas < bOp.swaggerBodySchemas {
 				return fmt.Sprintf("%s dropped body parameter schema on %s instead of constraining it during remediation", rel, opLabel)
 			}
 		} else if baseHasStrictBody {
 			if opIsOA3 {
-				for _, mt := range sortedMapKeys(bOp.mediaTypesWithSchema) {
-					if !hOp.mediaTypesWithSchema[mt] {
+				for _, mt := range sortedUnionKeys(bOp.mediaTypesWithSchema, bOp.mediaTypeSchemaCounts) {
+					if !hOp.mediaTypesWithSchema[mt] || mediaTypeCount(hOp, mt) < mediaTypeCount(bOp, mt) {
 						return fmt.Sprintf("%s dropped strict request body schema (%s) on %s during remediation", rel, mt, opLabel)
 					}
 				}
@@ -3473,29 +3972,36 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 				return fmt.Sprintf("%s dropped strict body parameter schema on %s during remediation", rel, opLabel)
 			}
 		}
-		for _, pk := range sortedMapKeys(bOp.strictParamKeys) {
-			if !hOp.strictParamKeys[pk] {
+		for _, pk := range sortedUnionKeys(bOp.strictParamKeys, bOp.strictParamCounts) {
+			reqCount := strictParamCount(bOp, pk) + weakParamCount(bOp, pk)
+			if !hOp.strictParamKeys[pk] || strictParamCount(hOp, pk) < reqCount {
+				if weakParamCount(bOp, pk) > 0 {
+					return fmt.Sprintf("%s dropped or failed to constrain parameter %q on %s during remediation", rel, pk, opLabel)
+				}
 				return fmt.Sprintf("%s dropped strict parameter %q on %s during remediation", rel, pk, opLabel)
 			}
 		}
-		if len(bOp.weakParamKeys) > 0 {
-			for _, pk := range sortedMapKeys(bOp.weakParamKeys) {
-				if !hOp.strictParamKeys[pk] {
+		if baseHasWeakParams {
+			for _, pk := range sortedUnionKeys(bOp.weakParamKeys, bOp.weakParamCounts) {
+				reqCount := strictParamCount(bOp, pk) + weakParamCount(bOp, pk)
+				if !hOp.strictParamKeys[pk] || strictParamCount(hOp, pk) < reqCount {
 					return fmt.Sprintf("%s dropped or failed to constrain parameter %q on %s during remediation", rel, pk, opLabel)
 				}
 			}
-			if len(hOp.weakParamKeys) > 0 || headUnresolvedParams > 0 {
+			if hasWeakParams(hOp) || headUnresolvedParams > 0 {
 				return fmt.Sprintf("%s still has unconstrained parameter(s) on %s after remediation", rel, opLabel)
 			}
 		}
 		if baseUnresolvedParams > 0 {
-			if headUnresolvedParams > 0 || len(hOp.weakParamKeys) > 0 {
+			if headUnresolvedParams > 0 || hasWeakParams(hOp) {
 				return fmt.Sprintf("%s still has unresolved or unconstrained parameter(s) on %s after remediation", rel, opLabel)
 			}
 			newStrictParams := 0
-			for pk := range hOp.strictParamKeys {
-				if !bOp.strictParamKeys[pk] && !bOp.weakParamKeys[pk] {
-					newStrictParams++
+			for _, pk := range sortedUnionKeys(hOp.strictParamKeys, hOp.strictParamCounts) {
+				hCount := strictParamCount(hOp, pk)
+				bCount := strictParamCount(bOp, pk) + weakParamCount(bOp, pk)
+				if hCount > bCount {
+					newStrictParams += hCount - bCount
 				}
 			}
 			newSwaggerBodies := 0

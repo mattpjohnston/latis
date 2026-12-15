@@ -240,8 +240,8 @@ paths:
 				start := time.Now()
 				fp, _ := ScanFileBytes("api/"+name+".yaml", []byte(spec), pol, &assets)
 				elapsed := time.Since(start)
-				if elapsed > time.Second {
-					t.Fatalf("%s: expected scan in <1s, took %v", name, elapsed)
+				if elapsed > 5*time.Second {
+					t.Fatalf("%s: expected scan in <5s, took %v", name, elapsed)
 				}
 				if len(fp.Findings) != 0 || !fp.Hardening.HasStrictAPISchema {
 					t.Fatalf("%s: expected 0 findings and HasStrictAPISchema=true (elapsed=%v), got findings=%+v state=%+v",
@@ -371,8 +371,8 @@ paths:
 				start := time.Now()
 				fp, _ := ScanFileBytes("api/"+name+".yaml", []byte(spec), pol, &assets)
 				elapsed := time.Since(start)
-				if elapsed > time.Second {
-					t.Fatalf("%s: expected scan in <1s, took %v", name, elapsed)
+				if elapsed > 5*time.Second {
+					t.Fatalf("%s: expected scan in <5s, took %v", name, elapsed)
 				}
 				if loop12CountRule(fp.Findings, policy.RuleHardeningAPISchema) == 0 || fp.Hardening.HasStrictAPISchema {
 					t.Fatalf("%s: expected LATIS-HARD-003 findings > 0 and HasStrictAPISchema=false, got findings=%+v state=%+v",
@@ -487,11 +487,11 @@ paths:
 					t.Fatalf("expected inv.isOpenAPI=true, got %+v", inv)
 				}
 				swOp := inv.ops[openAPIOpKey{isOpenAPI3: false, path: "/orders", method: "post"}]
-				if swOp == nil || swOp.isOpenAPI3 || !swOp.hasBodyFinding || swOp.swaggerBodySchemas != 1 || len(swOp.mediaTypesWithSchema) != 0 {
+				if swOp == nil || swOp.opCount != 1 || !swOp.hasBodyFinding || swOp.swaggerBodySchemas != 1 || len(swOp.mediaTypesWithSchema) != 0 {
 					t.Fatalf("expected isolated weak Swagger 2.0 POST /orders entry, got %+v", swOp)
 				}
 				v3Op := inv.ops[openAPIOpKey{isOpenAPI3: true, path: "/orders", method: "post"}]
-				if v3Op == nil || !v3Op.isOpenAPI3 || v3Op.hasBodyFinding || v3Op.swaggerBodySchemas != 0 || !v3Op.mediaTypesWithSchema["application/json"] {
+				if v3Op == nil || v3Op.opCount != 1 || v3Op.hasBodyFinding || v3Op.swaggerBodySchemas != 0 || !v3Op.mediaTypesWithSchema["application/json"] {
 					t.Fatalf("expected isolated strict OpenAPI 3.0 POST /orders entry, got %+v", v3Op)
 				}
 

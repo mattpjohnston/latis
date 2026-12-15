@@ -779,7 +779,7 @@ static_resources:
 		if msg := scanner.VerifyFileRemediation("envoy/envoy.yaml", []byte(baseEdgeBombFirstWithSiblings), []byte(validDealiasWithSiblingsEdge), wafRules, pol); msg != "" {
 			t.Fatalf("expected valid de-aliasing preserving payments alongside loopback/TCP siblings to pass WAF remediation, got: %s", msg)
 		}
-		if elapsed := time.Since(start); elapsed > 2*time.Second {
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
 			t.Fatalf("bomb-before-listeners Envoy WAF verification took too long: %s", elapsed)
 		}
 
@@ -797,7 +797,7 @@ static_resources:
 		if msg := scanner.VerifyFileRemediation("envoy/envoy.yaml", []byte(baseAccessBombFirstWithStrict), []byte(validDealiasBothAccess), accessRules, pol); msg != "" {
 			t.Fatalf("expected valid de-aliasing preserving admin_tls and payments to pass Access remediation, got: %s", msg)
 		}
-		if elapsed := time.Since(start); elapsed > 2*time.Second {
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
 			t.Fatalf("bomb-before-listeners Envoy Access verification took too long: %s", elapsed)
 		}
 

@@ -2,7 +2,6 @@ package scanner
 
 import (
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 
@@ -1100,8 +1099,8 @@ func scanTFAzureKeyVaultKey(relPath, resName string, startLine int, blkBody *got
 	sizeAttrs := hclBodyAttrs(blkBody, lang, src, "key_size")
 	var keySizes []hclStaticInt
 	for _, a := range sizeAttrs {
-		if v, ok := hclEvalStaticNumber(a.expr, lang, src); ok && v > 0 && math.Trunc(v) == v {
-			keySizes = append(keySizes, hclStaticInt{val: int(v), lineNo: a.lineNo})
+		if v, ok := hclEvalStaticInt(a.expr, lang, src); ok && v > 0 {
+			keySizes = append(keySizes, hclStaticInt{val: v, lineNo: a.lineNo})
 		} else if s, ok := hclExprStaticString(a.expr, lang, src); ok {
 			if n, err := strconv.Atoi(strings.TrimSpace(s)); err == nil && n > 0 {
 				keySizes = append(keySizes, hclStaticInt{val: n, lineNo: a.lineNo})

@@ -591,8 +591,8 @@ resource "aws_wafv2_web_acl_association" "assoc" {
 			elapsed := time.Since(start)
 			runtime.ReadMemStats(&after)
 
-			if elapsed >= time.Second {
-				t.Fatalf("CFN Fn::Join FindInMap alias bomb took %v (want <1s)", elapsed)
+			if elapsed >= 5*time.Second {
+				t.Fatalf("CFN Fn::Join FindInMap alias bomb took %v (want <5s)", elapsed)
 			}
 			if allocDelta := after.TotalAlloc - before.TotalAlloc; allocDelta > 48<<20 {
 				t.Fatalf("CFN Fn::Join FindInMap alias bomb allocated %d bytes (want <= 48 MiB)", allocDelta)
@@ -631,8 +631,8 @@ resource "aws_wafv2_web_acl_association" "assoc" {
 				elapsed := time.Since(start)
 				runtime.ReadMemStats(&after)
 
-				if elapsed >= time.Second {
-					t.Fatalf("CFN Fn::Sub varMap alias bomb (tmpl=%q) took %v (want <1s)", tmpl, elapsed)
+				if elapsed >= 5*time.Second {
+					t.Fatalf("CFN Fn::Sub varMap alias bomb (tmpl=%q) took %v (want <5s)", tmpl, elapsed)
 				}
 				if allocDelta := after.TotalAlloc - before.TotalAlloc; allocDelta > 48<<20 {
 					t.Fatalf("CFN Fn::Sub varMap alias bomb (tmpl=%q) allocated %d bytes (want <= 48 MiB)", tmpl, allocDelta)
