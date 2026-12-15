@@ -166,6 +166,16 @@ func gitPushCommitRef(ctx context.Context, repoRoot, remote, commitSHA, branch s
 	return err
 }
 
+// gitPushCommitRefWithLease updates refs/heads/<branch> on remote only if it still points at expectedRemoteSHA.
+func gitPushCommitRefWithLease(ctx context.Context, repoRoot, remote, commitSHA, branch, expectedRemoteSHA string) error {
+	if commitSHA == "" || branch == "" || expectedRemoteSHA == "" {
+		return errors.New("commit SHA, branch name, and expected remote SHA are required for lease push")
+	}
+	lease := fmt.Sprintf("--force-with-lease=refs/heads/%s:%s", branch, expectedRemoteSHA)
+	_, err := runGit(ctx, repoRoot, "push", lease, "-u", remote, commitSHA+":refs/heads/"+branch)
+	return err
+}
+
 func gitDeleteBranchRef(ctx context.Context, repoRoot, branch string) {
 	if branch == "" {
 		return

@@ -674,12 +674,41 @@
 ; change scan findings, endpoint discovery/probing, or planned remediation steps.
 ; Integer IDs represent non-empty canonical strings/digests (0 = empty/missing).
 (declare-fun fleet_eval_repo
-  (Int Int Bool Int Int Int Int Int Bool Bool Bool Bool Bool Bool Int Int Int) Int)
+  (Int Int Int Int Int Int Int Int Int Bool Bool Bool Bool Bool Bool Int Int Int Int) Int)
+
+(define-fun migration_inputs_match
+  ((head_prev Int) (head_cur Int)
+   (tree_prev Int) (tree_cur Int)
+   (base_sha_prev Int) (base_sha_cur Int)
+   (policy_prev Int) (policy_cur Int)
+   (policy_digest_prev Int) (policy_digest_cur Int)
+   (base_prev Int) (base_cur Int)
+   (path_prev Int) (path_cur Int)
+   (tool_prev Int) (tool_cur Int)
+   (inc_tests_prev Bool) (inc_tests_cur Bool)
+   (use_audit_prev Bool) (use_audit_cur Bool)
+   (targets_prev Int) (targets_cur Int)
+   (fb_hash_prev Int) (fb_hash_cur Int)
+   (audit_hash_prev Int) (audit_hash_cur Int)) Bool
+  (and (not (= path_prev 0)) (= path_prev path_cur)
+       (not (= base_prev 0)) (= base_prev base_cur)
+       (= base_sha_prev base_sha_cur)
+       (not (= policy_prev 0)) (= policy_prev policy_cur)
+       (not (= policy_digest_prev 0)) (= policy_digest_prev policy_digest_cur)
+       (not (= head_prev 0)) (= head_prev head_cur)
+       (not (= tree_prev 0)) (= tree_prev tree_cur)
+       (not (= tool_prev 0)) (= tool_prev tool_cur)
+       (= inc_tests_prev inc_tests_cur)
+       (= use_audit_prev use_audit_cur)
+       (= targets_prev targets_cur)
+       (= fb_hash_prev fb_hash_cur)
+       (= audit_hash_prev audit_hash_cur)))
 
 (define-fun resume_key_matches
   ((head_prev Int) (head_cur Int)
    (tree_prev Int) (tree_cur Int)
-   (clean_prev Bool) (clean_cur Bool)
+   (base_sha_prev Int) (base_sha_cur Int)
+   (content_prev Int) (content_cur Int)
    (policy_prev Int) (policy_cur Int)
    (policy_digest_prev Int) (policy_digest_cur Int)
    (base_prev Int) (base_cur Int)
@@ -691,27 +720,23 @@
    (discover_prev Bool) (discover_cur Bool)
    (probe_live_prev Bool) (probe_live_cur Bool)
    (probe_insec_prev Bool) (probe_insec_cur Bool)
+   (probe_timeout_prev Int) (probe_timeout_cur Int)
    (targets_prev Int) (targets_cur Int)
    (fb_hash_prev Int) (fb_hash_cur Int)
    (audit_hash_prev Int) (audit_hash_cur Int)) Bool
-  (and clean_prev
-       clean_cur
-       (not (= path_prev 0)) (= path_prev path_cur)
-       (not (= base_prev 0)) (= base_prev base_cur)
-       (not (= policy_prev 0)) (= policy_prev policy_cur)
-       (not (= policy_digest_prev 0)) (= policy_digest_prev policy_digest_cur)
-       (not (= head_prev 0)) (= head_prev head_cur)
-       (not (= tree_prev 0)) (= tree_prev tree_cur)
-       (not (= tool_prev 0)) (= tool_prev tool_cur)
-       (= inc_tests_prev inc_tests_cur)
-       (= use_audit_prev use_audit_cur)
+  (and (migration_inputs_match
+         head_prev head_cur tree_prev tree_cur base_sha_prev base_sha_cur
+         policy_prev policy_cur policy_digest_prev policy_digest_cur
+         base_prev base_cur path_prev path_cur tool_prev tool_cur
+         inc_tests_prev inc_tests_cur use_audit_prev use_audit_cur
+         targets_prev targets_cur fb_hash_prev fb_hash_cur
+         audit_hash_prev audit_hash_cur)
+       (not (= content_prev 0)) (= content_prev content_cur)
        (= save_audit_prev save_audit_cur)
        (= discover_prev discover_cur)
        (= probe_live_prev probe_live_cur)
        (= probe_insec_prev probe_insec_cur)
-       (= targets_prev targets_cur)
-       (= fb_hash_prev fb_hash_cur)
-       (= audit_hash_prev audit_hash_cur)))
+       (=> probe_live_prev (= probe_timeout_prev probe_timeout_cur))))
 
 (define-fun can_skip_repo
   ((prev_status FleetRepoStatus)
@@ -741,12 +766,14 @@
            (and all_step_branches_verified
                 (=> install_gate_mode gate_branch_verified)))))
 
-; Proof 6b: Resumable checkpoint skip soundness (cached == fresh congruence + F1/F2/F3/F5).
-; Whenever can_skip_repo holds, the cached repo evaluation equals a fresh evaluation
-; over the current inputs by congruence of fleet_eval_repo, all non-completed statuses
-; are rejected, dirty worktrees (prev or cur, F1) are rejected, changed scan/probe/plan
-; options or targets (F2) are rejected, missing resume_key or changed tool_version/policy
-; (F3) are rejected, and unverified/reset remediation or gate branches (F5) are rejected.
+; Proof 6b: Resumable checkpoint skip soundness (cached == fresh congruence + F1/F2/F3/F5/V3/V5/V6).
+; Whenever can_skip_repo holds:
+; 1. The cached repo evaluation equals a fresh evaluation by congruence of fleet_eval_repo.
+; 2. prev_status = repo_completed, prev_has_resume_key, cbom_exists, (discover_cur => prev_has_probe),
+;    live_cbom_ok, and (not migrate_mode || plan_steps = 0 || (has_migrate_record && not prev_dry_run)).
+; 3. Any content digest mismatch (F1/V3), changed scan/discovery/probe/target/base_sha input (F2/V5),
+;    missing resume_key or changed tool_version/policy_digest (F3/V4), unverified remediation or gate
+;    branch (F5), or non-completed status is NEVER skipped.
 (push)
 (declare-const prev_status FleetRepoStatus)
 (declare-const prev_has_resume_key Bool)
@@ -754,8 +781,10 @@
 (declare-const head_cur Int)
 (declare-const tree_prev Int)
 (declare-const tree_cur Int)
-(declare-const clean_prev Bool)
-(declare-const clean_cur Bool)
+(declare-const base_sha_prev Int)
+(declare-const base_sha_cur Int)
+(declare-const content_prev Int)
+(declare-const content_cur Int)
 (declare-const policy_prev Int)
 (declare-const policy_cur Int)
 (declare-const policy_digest_prev Int)
@@ -778,6 +807,8 @@
 (declare-const probe_live_cur Bool)
 (declare-const probe_insec_prev Bool)
 (declare-const probe_insec_cur Bool)
+(declare-const probe_timeout_prev Int)
+(declare-const probe_timeout_cur Int)
 (declare-const targets_prev Int)
 (declare-const targets_cur Int)
 (declare-const fb_hash_prev Int)
@@ -800,12 +831,13 @@
 
 (define-fun key_match () Bool
   (resume_key_matches
-    head_prev head_cur tree_prev tree_cur clean_prev clean_cur
-    policy_prev policy_cur policy_digest_prev policy_digest_cur
+    head_prev head_cur tree_prev tree_cur base_sha_prev base_sha_cur
+    content_prev content_cur policy_prev policy_cur policy_digest_prev policy_digest_cur
     base_prev base_cur path_prev path_cur tool_prev tool_cur
     inc_tests_prev inc_tests_cur use_audit_prev use_audit_cur
     save_audit_prev save_audit_cur discover_prev discover_cur
     probe_live_prev probe_live_cur probe_insec_prev probe_insec_cur
+    probe_timeout_prev probe_timeout_cur
     targets_prev targets_cur fb_hash_prev fb_hash_cur
     audit_hash_prev audit_hash_cur))
 
@@ -816,35 +848,51 @@
                  all_step_branches_verified install_gate_mode gate_branch_verified))
 
 (define-fun cached_eval () Int
-  (fleet_eval_repo head_prev tree_prev clean_prev policy_prev policy_digest_prev
+  (fleet_eval_repo head_prev tree_prev base_sha_prev content_prev policy_prev policy_digest_prev
                    base_prev path_prev tool_prev inc_tests_prev use_audit_prev
                    save_audit_prev discover_prev probe_live_prev probe_insec_prev
+                   (ite probe_live_prev probe_timeout_prev 0)
                    targets_prev fb_hash_prev audit_hash_prev))
 
 (define-fun fresh_eval () Int
-  (fleet_eval_repo head_cur tree_cur clean_cur policy_cur policy_digest_cur
+  (fleet_eval_repo head_cur tree_cur base_sha_cur content_cur policy_cur policy_digest_cur
                    base_cur path_cur tool_cur inc_tests_cur use_audit_cur
                    save_audit_cur discover_cur probe_live_cur probe_insec_cur
+                   (ite probe_live_cur probe_timeout_cur 0)
                    targets_cur fb_hash_cur audit_hash_cur))
 
 (assert (not
   (and
     ; Cached-equals-fresh semantic equivalence (congruence over all deterministic inputs).
     (=> skip_ok (= cached_eval fresh_eval))
-    ; F1: dirty working tree on either pass or non-git checkout never skips.
-    (=> (or (not clean_prev) (not clean_cur) (= head_cur 0) (= tree_cur 0)
-            (not (= head_prev head_cur)) (not (= tree_prev tree_cur)))
+    ; Artifact, probe, and non-dry-run migration record soundness conclusions (V6).
+    (=> skip_ok
+        (and (= prev_status repo_completed)
+             prev_has_resume_key
+             cbom_exists
+             (=> discover_cur prev_has_probe)
+             live_cbom_ok
+             (or (not migrate_mode)
+                 (= plan_steps 0)
+                 (and has_migrate_record (not prev_dry_run)))
+             (not (and migrate_mode has_migrate_record prev_dry_run))))
+    ; F1/V3: any working-tree content change, missing digest, non-git checkout, or moved HEAD/base never skips.
+    (=> (or (= content_prev 0) (= content_cur 0) (not (= content_prev content_cur))
+            (= head_cur 0) (= tree_cur 0)
+            (not (= head_prev head_cur)) (not (= tree_prev tree_cur))
+            (not (= base_sha_prev base_sha_cur)))
         (not skip_ok))
-    ; F2: any scan, discovery, probe, or manifest target change never skips.
+    ; F2/V5: any scan, discovery, probe, or manifest target change never skips.
     (=> (or (not (= targets_prev targets_cur))
             (not (= inc_tests_prev inc_tests_cur))
             (not (= discover_prev discover_cur))
             (not (= probe_live_prev probe_live_cur))
             (not (= probe_insec_prev probe_insec_cur))
+            (and probe_live_cur (not (= probe_timeout_prev probe_timeout_cur)))
             (not (= use_audit_prev use_audit_cur))
             (not (= save_audit_prev save_audit_cur)))
         (not skip_ok))
-    ; F3: legacy checkpoint without resume_key or changed tool/policy identity never skips.
+    ; F3/V4: legacy checkpoint without resume_key or changed tool/policy identity never skips.
     (=> (or (not prev_has_resume_key)
             (= tool_prev 0) (= tool_cur 0) (not (= tool_prev tool_cur))
             (not (= policy_digest_prev policy_digest_cur)))

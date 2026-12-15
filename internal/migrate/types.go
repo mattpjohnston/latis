@@ -85,6 +85,14 @@ type AgentRunner interface {
 	Run(ctx context.Context, req AgentRequest) (AgentResponse, error)
 }
 
+// ExistingPR identifies an already-open pull request whose branch can be updated in place
+// (using compare-and-swap --force-with-lease when origin still matches ExpectedRemoteSHA)
+// instead of calling gh pr create a second time.
+type ExistingPR struct {
+	PRURL             string
+	ExpectedRemoteSHA string
+}
+
 // Options configures a latis migrate run.
 type Options struct {
 	RepoRoot        string
@@ -98,6 +106,7 @@ type Options struct {
 	MaxRetries      int
 	AgentTimeout    time.Duration
 	OpenPRs         bool
+	ExistingOpenPRs map[string]ExistingPR
 	InstallGate     bool
 	InstallGateOnly bool
 	Agent           string

@@ -302,7 +302,11 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			if verifiedBranches[step.BaseBranch] {
 				verifiedBaseSHA = verifiedCommits[step.BaseBranch]
 			}
-			prURL, prErr := openPullRequest(ctx, opts.RepoRoot, step, executed, verifiedBaseSHA)
+			var existingPR ExistingPR
+			if opts.ExistingOpenPRs != nil {
+				existingPR = opts.ExistingOpenPRs[step.ID]
+			}
+			prURL, prErr := openPullRequest(ctx, opts.RepoRoot, step, executed, verifiedBaseSHA, existingPR)
 			if prErr != nil {
 				executed.Status = StatusFailed
 				executed.Verified = false
@@ -681,7 +685,11 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 			gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, gateBranch, priorSHA)
 			return fmt.Errorf("installed gate failed diff check: %s", diffChk.Error)
 		}
-		prURL, prErr := openGatePullRequest(ctx, opts.RepoRoot, opts.BaseBranch, gateBranch, gateCommitSHA, written)
+		var existingGatePR ExistingPR
+		if opts.ExistingOpenPRs != nil {
+			existingGatePR = opts.ExistingOpenPRs["install-gate"]
+		}
+		prURL, prErr := openGatePullRequest(ctx, opts.RepoRoot, opts.BaseBranch, gateBranch, gateCommitSHA, written, existingGatePR)
 		if prErr != nil {
 			return prErr
 		}

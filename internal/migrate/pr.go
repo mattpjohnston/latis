@@ -13,7 +13,10 @@ import (
 // openPullRequest enforces that pull requests are only opened for deterministically verified steps
 // whose exact verified commit and tree live on step.Branch above a verified or origin-matched base.
 // verifiedBaseSHA is non-empty only when step.BaseBranch was verified in this run.
-func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep StepReport, verifiedBaseSHA string) (string, error) {
+// When existing has a non-empty PRURL, the remote branch is updated safely via --force-with-lease
+// against ExpectedRemoteSHA (when origin matches it) and existing.PRURL is returned without
+// calling gh pr create a second time.
+func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep StepReport, verifiedBaseSHA string, existing ExistingPR) (string, error) {
 	if rep.Status != StatusVerified || !rep.Verified || rep.CommitSHA == "" || rep.VerifiedTreeSHA == "" {
 		return "", fmt.Errorf("refusing to open PR for unverified step %s (status=%s)", step.ID, rep.Status)
 	}
@@ -66,9 +69,13 @@ func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep S
 				return "", fmt.Errorf("refusing to push %s: base branch %s (%s) was neither verified in this run nor present on origin at the same commit", step.Branch, step.BaseBranch, gitutil.ShortSHA(baseSHA))
 			}
 		}
-		if pushErr := gitPushCommitRef(ctx, repoRoot, "origin", rep.CommitSHA, step.Branch); pushErr != nil {
+		if pushErr := pushBranchForPR(ctx, repoRoot, rep.CommitSHA, step.Branch, existing); pushErr != nil {
 			return "", fmt.Errorf("push step branch %s before gh pr create: %w", step.Branch, pushErr)
 		}
+	}
+
+	if existingURL := strings.TrimSpace(existing.PRURL); existingURL != "" {
+		return existingURL, nil
 	}
 
 	var body strings.Builder
@@ -92,11 +99,27 @@ func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep S
 	return runGHPRCreate(ctx, repoRoot, step.BaseBranch, step.Branch, title, body.String(), step.ID)
 }
 
-func openGatePullRequest(ctx context.Context, repoRoot, baseBranch, gateBranch, gateCommitSHA string, files []string) (string, error) {
+func pushBranchForPR(ctx context.Context, repoRoot, commitSHA, branch string, existing ExistingPR) error {
+	if strings.TrimSpace(existing.PRURL) != "" {
+		originSHA, exists := gitLSRemoteBranch(ctx, repoRoot, "origin", branch)
+		if exists && originSHA == commitSHA {
+			return nil
+		}
+		if exists && strings.TrimSpace(existing.ExpectedRemoteSHA) != "" && originSHA == strings.TrimSpace(existing.ExpectedRemoteSHA) {
+			return gitPushCommitRefWithLease(ctx, repoRoot, "origin", commitSHA, branch, strings.TrimSpace(existing.ExpectedRemoteSHA))
+		}
+	}
+	return gitPushCommitRef(ctx, repoRoot, "origin", commitSHA, branch)
+}
+
+func openGatePullRequest(ctx context.Context, repoRoot, baseBranch, gateBranch, gateCommitSHA string, files []string, existing ExistingPR) (string, error) {
 	if gitHasRemote(ctx, repoRoot, "origin") {
-		if pushErr := gitPushCommitRef(ctx, repoRoot, "origin", gateCommitSHA, gateBranch); pushErr != nil {
+		if pushErr := pushBranchForPR(ctx, repoRoot, gateCommitSHA, gateBranch, existing); pushErr != nil {
 			return "", fmt.Errorf("push gate branch %s before gh pr create: %w", gateBranch, pushErr)
 		}
+	}
+	if existingURL := strings.TrimSpace(existing.PRURL); existingURL != "" {
+		return existingURL, nil
 	}
 	body := fmt.Sprintf("Installs the Latis post-quantum PR downgrade gate via `latis init`.\n\nFiles:\n- %s\n", strings.Join(files, "\n- "))
 	return runGHPRCreate(ctx, repoRoot, baseBranch, gateBranch, "ci: install Latis PQC downgrade gate", body, gateBranch)

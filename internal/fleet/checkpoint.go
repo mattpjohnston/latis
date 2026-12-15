@@ -438,15 +438,16 @@ func writeConfinedArtifact(stateDir, relPath string, data []byte) error {
 }
 
 // MatchesMigrationInputs reports whether two RepoResumeKey values describe the exact same
-// clean git repository state, policy/tool identity, and static scan/plan/remediation inputs.
+// committed git base/HEAD state, policy/tool identity, and static plan/remediation inputs.
+// Untracked working-tree files do not invalidate committed migration branches built in isolated worktrees.
 func (k RepoResumeKey) MatchesMigrationInputs(other RepoResumeKey) bool {
-	if !k.WorktreeClean || !other.WorktreeClean {
-		return false
-	}
 	if k.RepoPath == "" || k.RepoPath != other.RepoPath {
 		return false
 	}
 	if k.BaseBranch == "" || k.BaseBranch != other.BaseBranch {
+		return false
+	}
+	if k.BaseBranchSHA != other.BaseBranchSHA {
 		return false
 	}
 	if k.Policy == "" || k.Policy != other.Policy {
@@ -474,9 +475,15 @@ func (k RepoResumeKey) MatchesMigrationInputs(other RepoResumeKey) bool {
 }
 
 // Matches reports whether two RepoResumeKey values describe identical inputs across
-// scanning, endpoint discovery/probing, planning, and migration.
+// working-tree content, scanning, endpoint discovery/probing, planning, and migration.
 func (k RepoResumeKey) Matches(other RepoResumeKey) bool {
 	if !k.MatchesMigrationInputs(other) {
+		return false
+	}
+	if k.ContentDigest == "" || k.ContentDigest != other.ContentDigest {
+		return false
+	}
+	if k.ProbeLive && k.ProbeTimeoutMS != other.ProbeTimeoutMS {
 		return false
 	}
 	return k.SaveAuditState == other.SaveAuditState &&

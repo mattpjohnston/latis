@@ -240,8 +240,8 @@ run_mutant_all \
 run_mutant \
   "fleet-resume-worktree-clean-guard" \
   "internal/fleet/checkpoint.go" \
-  "if !k.WorktreeClean || !other.WorktreeClean {" \
-  "if false && (!k.WorktreeClean || !other.WorktreeClean) {" \
+  "if k.ContentDigest == \"\" || k.ContentDigest != other.ContentDigest {" \
+  "if false && (k.ContentDigest == \"\" || k.ContentDigest != other.ContentDigest) {" \
   "./internal/fleet" \
   "-run" "TestFleetResumeRescansDirtyWorktree"
 

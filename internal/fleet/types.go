@@ -160,11 +160,12 @@ type MigrateSummary struct {
 type RepoResumeKey struct {
 	RepoPath          string   `json:"repo_path,omitempty"`
 	BaseBranch        string   `json:"base_branch,omitempty"`
+	BaseBranchSHA     string   `json:"base_branch_sha,omitempty"`
 	Policy            string   `json:"policy,omitempty"`
 	PolicyDigest      string   `json:"policy_digest,omitempty"`
 	HeadSHA           string   `json:"head_sha,omitempty"`
 	TreeSHA           string   `json:"tree_sha,omitempty"`
-	WorktreeClean     bool     `json:"worktree_clean"`
+	ContentDigest     string   `json:"content_digest,omitempty"`
 	ToolVersion       string   `json:"tool_version,omitempty"`
 	IncludeTests      bool     `json:"include_tests,omitempty"`
 	UseAuditState     bool     `json:"use_audit_state,omitempty"`
@@ -172,6 +173,7 @@ type RepoResumeKey struct {
 	DiscoverEndpoints bool     `json:"discover_endpoints,omitempty"`
 	ProbeLive         bool     `json:"probe_live,omitempty"`
 	ProbeInsecure     bool     `json:"probe_insecure,omitempty"`
+	ProbeTimeoutMS    int64    `json:"probe_timeout_ms,omitempty"`
 	Targets           []string `json:"targets,omitempty"`
 	FeedbackHash      string   `json:"feedback_hash,omitempty"`
 	AuditStateHash    string   `json:"audit_state_hash,omitempty"`
