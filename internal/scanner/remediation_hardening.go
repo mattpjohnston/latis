@@ -879,6 +879,365 @@ type envoyEdgeInventory struct {
 	budgetExceeded  bool
 }
 
+const (
+	envoyLinearMemoVisiting uint8 = 1
+	envoyLinearMemoFalse    uint8 = 2
+	envoyLinearMemoTrue     uint8 = 3
+)
+
+func envoyListenerHasFilterChains(n *yaml.Node) bool {
+	return n != nil && n.Kind == yaml.MappingNode &&
+		(yamlMappingValue(n, "filter_chains") != nil || yamlMappingValue(n, "filterChains") != nil)
+}
+
+// collectEnvoyListenerMappingsLinear finds Envoy listener mappings in O(|V|)
+// unique-node time, prioritizing static_resources.listeners, listeners, and
+// resources so alias bombs in sibling keys (e.g. x_bomb or clusters) cannot
+// exhaust traversal budget before real listeners are discovered.
+func collectEnvoyListenerMappingsLinear(root *yaml.Node) []*yaml.Node {
+	if root == nil || root.Kind != yaml.MappingNode {
+		return nil
+	}
+	var listeners []*yaml.Node
+	seenListener := make(map[*yaml.Node]bool)
+	addListener := func(n *yaml.Node) {
+		n = resolveYAMLAlias(n)
+		if envoyListenerHasFilterChains(n) && !seenListener[n] {
+			seenListener[n] = true
+			listeners = append(listeners, n)
+		}
+	}
+	visited := make(map[*yaml.Node]bool)
+	var collectFromContainer func(n *yaml.Node, depth int)
+	collectFromContainer = func(n *yaml.Node, depth int) {
+		if n == nil || depth > maxHardeningYAMLDepth || visited[n] || len(visited) >= maxScannerYAMLNodeVisits {
+			return
+		}
+		visited[n] = true
+		if n.Kind == yaml.AliasNode && n.Alias != nil {
+			collectFromContainer(n.Alias, depth+1)
+			return
+		}
+		switch n.Kind {
+		case yaml.DocumentNode, yaml.SequenceNode:
+			for _, ch := range n.Content {
+				collectFromContainer(ch, depth+1)
+			}
+		case yaml.MappingNode:
+			if envoyListenerHasFilterChains(n) {
+				addListener(n)
+				return
+			}
+			for i := 0; i+1 < len(n.Content); i += 2 {
+				k := resolveYAMLAlias(n.Content[i])
+				if k != nil && k.Kind == yaml.ScalarNode && strings.EqualFold(strings.TrimSpace(k.Value), "admin") {
+					continue
+				}
+				collectFromContainer(n.Content[i+1], depth+1)
+			}
+		default:
+		}
+	}
+
+	if envoyListenerHasFilterChains(root) {
+		addListener(root)
+	}
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		k := resolveYAMLAlias(root.Content[i])
+		if k == nil || k.Kind != yaml.ScalarNode {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(k.Value)) {
+		case "static_resources", "staticresources":
+			sr := resolveYAMLAlias(root.Content[i+1])
+			if sr == nil || sr.Kind != yaml.MappingNode {
+				continue
+			}
+			for j := 0; j+1 < len(sr.Content); j += 2 {
+				sk := resolveYAMLAlias(sr.Content[j])
+				if sk != nil && sk.Kind == yaml.ScalarNode && strings.EqualFold(strings.TrimSpace(sk.Value), "listeners") {
+					collectFromContainer(sr.Content[j+1], 0)
+				}
+			}
+		case "listeners", "resources":
+			collectFromContainer(root.Content[i+1], 0)
+		}
+	}
+	if len(listeners) == 0 {
+		collectFromContainer(root, 0)
+	}
+	return listeners
+}
+
+func envoyNodeHasHCMLinear(node *yaml.Node, depth int, memo map[*yaml.Node]uint8, nodesVisited *int) bool {
+	if node == nil {
+		return false
+	}
+	if state, ok := memo[node]; ok {
+		return state == envoyLinearMemoTrue
+	}
+	if depth > maxHardeningYAMLDepth {
+		return true
+	}
+	*nodesVisited++
+	if *nodesVisited > maxScannerYAMLNodeVisits {
+		return true
+	}
+	if node.Kind == yaml.AliasNode && node.Alias != nil {
+		memo[node] = envoyLinearMemoVisiting
+		found := envoyNodeHasHCMLinear(node.Alias, depth+1, memo, nodesVisited)
+		if found {
+			memo[node] = envoyLinearMemoTrue
+		} else {
+			memo[node] = envoyLinearMemoFalse
+		}
+		return found
+	}
+	if envoyEdgeHCMConfigNode(node) != nil {
+		memo[node] = envoyLinearMemoTrue
+		return true
+	}
+	memo[node] = envoyLinearMemoVisiting
+	found := false
+	switch node.Kind {
+	case yaml.DocumentNode, yaml.SequenceNode:
+		for _, ch := range node.Content {
+			if envoyNodeHasHCMLinear(ch, depth+1, memo, nodesVisited) {
+				found = true
+				break
+			}
+		}
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			k := resolveYAMLAlias(node.Content[i])
+			if k != nil && k.Kind == yaml.ScalarNode && strings.EqualFold(strings.TrimSpace(k.Value), "admin") {
+				continue
+			}
+			if envoyNodeHasHCMLinear(node.Content[i+1], depth+1, memo, nodesVisited) {
+				found = true
+				break
+			}
+		}
+	default:
+	}
+	if found {
+		memo[node] = envoyLinearMemoTrue
+	} else {
+		memo[node] = envoyLinearMemoFalse
+	}
+	return found
+}
+
+func collectEnvoyHCMStatPrefixesLinear(node *yaml.Node, depth int, visited, seenHCM map[*yaml.Node]bool, inv *envoyEdgeInventory) {
+	if node == nil || depth > maxHardeningYAMLDepth || visited[node] || len(visited) >= maxScannerYAMLNodeVisits {
+		return
+	}
+	visited[node] = true
+	if node.Kind == yaml.AliasNode && node.Alias != nil {
+		collectEnvoyHCMStatPrefixesLinear(node.Alias, depth+1, visited, seenHCM, inv)
+		return
+	}
+	switch node.Kind {
+	case yaml.DocumentNode, yaml.SequenceNode:
+		for _, ch := range node.Content {
+			collectEnvoyHCMStatPrefixesLinear(ch, depth+1, visited, seenHCM, inv)
+		}
+	case yaml.MappingNode:
+		if cfg := envoyEdgeHCMConfigNode(node); cfg != nil && !seenHCM[cfg] {
+			seenHCM[cfg] = true
+			inv.totalPublicHCMs++
+			if sp, ok := yamlPlainStringScalar(yamlMappingValue(cfg, "stat_prefix")); ok && strings.TrimSpace(sp) != "" {
+				inv.statPrefixes[strings.ToLower(strings.TrimSpace(sp))]++
+			} else if sp, ok := yamlPlainStringScalar(yamlMappingValue(cfg, "statPrefix")); ok && strings.TrimSpace(sp) != "" {
+				inv.statPrefixes[strings.ToLower(strings.TrimSpace(sp))]++
+			}
+		}
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			k := resolveYAMLAlias(node.Content[i])
+			if k != nil && k.Kind == yaml.ScalarNode && strings.EqualFold(strings.TrimSpace(k.Value), "admin") {
+				continue
+			}
+			collectEnvoyHCMStatPrefixesLinear(node.Content[i+1], depth+1, visited, seenHCM, inv)
+		}
+	default:
+	}
+}
+
+func collectEnvoyEdgeInventoryLinear(root *yaml.Node, inv *envoyEdgeInventory) {
+	listeners := collectEnvoyListenerMappingsLinear(root)
+	hcmMemo := make(map[*yaml.Node]uint8)
+	memoNodes := 0
+	statVisited := make(map[*yaml.Node]bool)
+	seenHCM := make(map[*yaml.Node]bool)
+	lbVisits := 0
+	lbExceeded := false
+	foundPublicHCM := false
+	var nonLoopbackNames []string
+
+	for _, ln := range listeners {
+		loopback := false
+		if !lbExceeded {
+			loopback = isEnvoyListenerLoopbackBudget(ln, &lbVisits, &lbExceeded)
+			if lbExceeded {
+				loopback = false
+			}
+		}
+		if loopback {
+			continue
+		}
+		lname := ""
+		if rawName, ok := yamlPlainStringScalar(yamlMappingValue(ln, "name")); ok && strings.TrimSpace(rawName) != "" {
+			lname = strings.ToLower(strings.TrimSpace(rawName))
+			nonLoopbackNames = append(nonLoopbackNames, lname)
+		}
+		if envoyNodeHasHCMLinear(ln, 0, hcmMemo, &memoNodes) {
+			foundPublicHCM = true
+			inv.totalPublicHCMs++
+			if lname != "" {
+				inv.namedListeners[lname]++
+			}
+		}
+		collectEnvoyHCMStatPrefixesLinear(ln, 0, statVisited, seenHCM, inv)
+	}
+	if !foundPublicHCM {
+		if len(listeners) == 0 {
+			collectEnvoyHCMStatPrefixesLinear(root, 0, statVisited, seenHCM, inv)
+		} else {
+			for _, lname := range nonLoopbackNames {
+				inv.namedListeners[lname]++
+			}
+		}
+	}
+}
+
+func envoyNodeHasAccessControlLinear(node *yaml.Node, depth int, memo map[*yaml.Node]uint8, nodesVisited *int) bool {
+	if node == nil {
+		return false
+	}
+	if state, ok := memo[node]; ok {
+		return state == envoyLinearMemoTrue
+	}
+	if depth > maxHardeningYAMLDepth {
+		return true
+	}
+	*nodesVisited++
+	if *nodesVisited > maxScannerYAMLNodeVisits {
+		return true
+	}
+	if node.Kind == yaml.AliasNode && node.Alias != nil {
+		memo[node] = envoyLinearMemoVisiting
+		found := envoyNodeHasAccessControlLinear(node.Alias, depth+1, memo, nodesVisited)
+		if found {
+			memo[node] = envoyLinearMemoTrue
+		} else {
+			memo[node] = envoyLinearMemoFalse
+		}
+		return found
+	}
+	if node.Kind == yaml.MappingNode {
+		if findEnvoyRequireClientCert(node) != nil {
+			memo[node] = envoyLinearMemoTrue
+			return true
+		}
+		if isEnvoyHCMNode(node) {
+			if cfg := envoyHCMConfigNode(node); cfg != nil {
+				httpFilters := yamlMappingValue(cfg, "http_filters")
+				if httpFilters == nil {
+					httpFilters = yamlMappingValue(cfg, "httpFilters")
+				}
+				if httpFilters != nil && httpFilters.Kind == yaml.SequenceNode {
+					for _, elem := range httpFilters.Content {
+						*nodesVisited++
+						if *nodesVisited > maxScannerYAMLNodeVisits {
+							memo[node] = envoyLinearMemoTrue
+							return true
+						}
+						f := resolveYAMLAlias(elem)
+						if f == nil || f.Kind != yaml.MappingNode {
+							continue
+						}
+						if isEnvoyAuthTerminalRouterFilter(f) {
+							break
+						}
+						filterVisits := 0
+						filterBudget := false
+						if envoyAuthFilterKindWithBudget(f, &filterVisits, &filterBudget) != "" || filterBudget {
+							memo[node] = envoyLinearMemoTrue
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	memo[node] = envoyLinearMemoVisiting
+	found := false
+	switch node.Kind {
+	case yaml.DocumentNode, yaml.SequenceNode:
+		for _, ch := range node.Content {
+			if envoyNodeHasAccessControlLinear(ch, depth+1, memo, nodesVisited) {
+				found = true
+				break
+			}
+		}
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			if envoyNodeHasAccessControlLinear(node.Content[i+1], depth+1, memo, nodesVisited) {
+				found = true
+				break
+			}
+		}
+	default:
+	}
+	if found {
+		memo[node] = envoyLinearMemoTrue
+	} else {
+		memo[node] = envoyLinearMemoFalse
+	}
+	return found
+}
+
+func collectEnvoyAccessInventoryLinear(root *yaml.Node, inv *envoyAccessInventory) {
+	listeners := collectEnvoyListenerMappingsLinear(root)
+	accessMemo := make(map[*yaml.Node]uint8)
+	memoNodes := 0
+	lbVisits := 0
+	lbExceeded := false
+	foundAnyAccess := false
+	var nonLoopbackNames []string
+
+	for _, ln := range listeners {
+		lname := ""
+		if rawName, ok := yamlPlainStringScalar(yamlMappingValue(ln, "name")); ok && strings.TrimSpace(rawName) != "" {
+			lname = strings.ToLower(strings.TrimSpace(rawName))
+		}
+		if lname == "" {
+			continue
+		}
+		loopback := false
+		if !lbExceeded {
+			loopback = isEnvoyListenerLoopbackBudget(ln, &lbVisits, &lbExceeded)
+			if lbExceeded {
+				loopback = false
+			}
+		}
+		if !loopback {
+			nonLoopbackNames = append(nonLoopbackNames, lname)
+		}
+		if envoyNodeHasAccessControlLinear(ln, 0, accessMemo, &memoNodes) {
+			foundAnyAccess = true
+			inv.weakNamedListeners[lname] = true
+			inv.allNamedListenersWithWeak[lname] = true
+		}
+	}
+	if !foundAnyAccess {
+		for _, lname := range nonLoopbackNames {
+			inv.weakNamedListeners[lname] = true
+			inv.allNamedListenersWithWeak[lname] = true
+		}
+	}
+}
+
 func extractEnvoyEdgeInventory(docs []*yaml.Node) envoyEdgeInventory {
 	inv := envoyEdgeInventory{
 		namedListeners: make(map[string]int),
@@ -890,16 +1249,17 @@ func extractEnvoyEdgeInventory(docs []*yaml.Node) envoyEdgeInventory {
 			continue
 		}
 		visits := 0
+		docBudgetExceeded := false
 		active := make(map[*yaml.Node]bool)
 		activeHCM := make(map[*yaml.Node]bool)
 		var walk func(node *yaml.Node, depth int, inLoopback bool, listenerName string)
 		walk = func(node *yaml.Node, depth int, inLoopback bool, listenerName string) {
-			if node == nil || depth > maxHardeningYAMLDepth || inv.budgetExceeded {
+			if node == nil || depth > maxHardeningYAMLDepth || docBudgetExceeded {
 				return
 			}
 			visits++
 			if visits > maxScannerYAMLNodeVisits {
-				inv.budgetExceeded = true
+				docBudgetExceeded = true
 				return
 			}
 			if active[node] {
@@ -917,7 +1277,7 @@ func extractEnvoyEdgeInventory(docs []*yaml.Node) envoyEdgeInventory {
 				defer delete(active, node)
 				for _, ch := range node.Content {
 					walk(ch, depth+1, inLoopback, listenerName)
-					if inv.budgetExceeded {
+					if docBudgetExceeded {
 						return
 					}
 				}
@@ -927,8 +1287,8 @@ func extractEnvoyEdgeInventory(docs []*yaml.Node) envoyEdgeInventory {
 				loopback := inLoopback
 				curListener := listenerName
 				if yamlMappingValue(node, "filter_chains") != nil || yamlMappingValue(node, "filterChains") != nil {
-					loopback = isEnvoyListenerLoopbackBudget(node, &visits, &inv.budgetExceeded)
-					if inv.budgetExceeded {
+					loopback = isEnvoyListenerLoopbackBudget(node, &visits, &docBudgetExceeded)
+					if docBudgetExceeded {
 						return
 					}
 					if lname, ok := yamlPlainStringScalar(yamlMappingValue(node, "name")); ok && strings.TrimSpace(lname) != "" {
@@ -956,7 +1316,7 @@ func extractEnvoyEdgeInventory(docs []*yaml.Node) envoyEdgeInventory {
 						continue
 					}
 					walk(node.Content[i+1], depth+1, loopback, curListener)
-					if inv.budgetExceeded {
+					if docBudgetExceeded {
 						return
 					}
 				}
@@ -964,8 +1324,9 @@ func extractEnvoyEdgeInventory(docs []*yaml.Node) envoyEdgeInventory {
 			}
 		}
 		walk(root, 0, false, "")
-		if inv.budgetExceeded {
-			return inv
+		if docBudgetExceeded {
+			inv.budgetExceeded = true
+			collectEnvoyEdgeInventoryLinear(root, &inv)
 		}
 	}
 	return inv
@@ -1057,16 +1418,17 @@ func extractEnvoyAccessInventory(docs []*yaml.Node) envoyAccessInventory {
 		}
 		allowPositive := !yamlNodeHasDuplicateKeys(root)
 		visits := 0
+		docBudgetExceeded := false
 		active := make(map[*yaml.Node]bool)
 		activeHCM := make(map[*yaml.Node]bool)
 		var walk func(node *yaml.Node, depth int, listenerName string)
 		walk = func(node *yaml.Node, depth int, listenerName string) {
-			if node == nil || depth > maxHardeningYAMLDepth || inv.budgetExceeded {
+			if node == nil || depth > maxHardeningYAMLDepth || docBudgetExceeded {
 				return
 			}
 			visits++
 			if visits > maxScannerYAMLNodeVisits {
-				inv.budgetExceeded = true
+				docBudgetExceeded = true
 				return
 			}
 			if active[node] {
@@ -1084,7 +1446,7 @@ func extractEnvoyAccessInventory(docs []*yaml.Node) envoyAccessInventory {
 				defer delete(active, node)
 				for _, ch := range node.Content {
 					walk(ch, depth+1, listenerName)
-					if inv.budgetExceeded {
+					if docBudgetExceeded {
 						return
 					}
 				}
@@ -1099,8 +1461,8 @@ func extractEnvoyAccessInventory(docs []*yaml.Node) envoyAccessInventory {
 				}
 				if reqNode := findEnvoyRequireClientCert(node); reqNode != nil {
 					if reqVal, ok := extractEnvoyBoolValue(reqNode); ok {
-						acceptsUntrusted := envoyInventoryNodeHasAcceptUntrusted(node, make(map[*yaml.Node]bool), 0, &visits, &inv.budgetExceeded)
-						if inv.budgetExceeded {
+						acceptsUntrusted := envoyInventoryNodeHasAcceptUntrusted(node, make(map[*yaml.Node]bool), 0, &visits, &docBudgetExceeded)
+						if docBudgetExceeded {
 							if curListener != "" {
 								inv.weakNamedListeners[curListener] = true
 								inv.allNamedListenersWithWeak[curListener] = true
@@ -1132,52 +1494,73 @@ func extractEnvoyAccessInventory(docs []*yaml.Node) envoyAccessInventory {
 					if cfg := envoyHCMConfigNode(node); cfg != nil && !activeHCM[cfg] {
 						activeHCM[cfg] = true
 						defer delete(activeHCM, cfg)
-						if allowPositive {
-							httpFilters := yamlMappingValue(cfg, "http_filters")
-							if httpFilters == nil {
-								httpFilters = yamlMappingValue(cfg, "httpFilters")
-							}
-							if httpFilters != nil && httpFilters.Kind == yaml.SequenceNode {
-								hcmCredited := false
-								for _, elem := range httpFilters.Content {
-									visits++
-									if visits > maxScannerYAMLNodeVisits {
-										inv.budgetExceeded = true
-										return
-									}
-									f := resolveYAMLAlias(elem)
-									if f == nil || f.Kind != yaml.MappingNode {
-										continue
-									}
-									if isEnvoyAuthTerminalRouterFilter(f) {
-										break
-									}
-									authKind := envoyAuthFilterKindWithBudget(f, &visits, &inv.budgetExceeded)
-									if inv.budgetExceeded {
-										return
-									}
-									if authKind == "" {
-										continue
-									}
-									filterName, _ := yamlPlainStringScalar(yamlMappingValue(f, "name"))
-									filterName = strings.ToLower(strings.TrimSpace(filterName))
-									if !envoyHCMAuthFilterEffectiveForNodeWithBudget(cfg, f, filterName, authKind, &visits, &inv.budgetExceeded) {
-										if inv.budgetExceeded {
-											return
-										}
-										continue
-									}
-									if inv.budgetExceeded {
-										return
-									}
-									if !hcmCredited {
-										inv.totalAuthFilters++
-										hcmCredited = true
-									}
+						httpFilters := yamlMappingValue(cfg, "http_filters")
+						if httpFilters == nil {
+							httpFilters = yamlMappingValue(cfg, "httpFilters")
+						}
+						if httpFilters != nil && httpFilters.Kind == yaml.SequenceNode {
+							hcmCredited := false
+							for _, elem := range httpFilters.Content {
+								visits++
+								if visits > maxScannerYAMLNodeVisits {
+									docBudgetExceeded = true
 									if curListener != "" {
-										inv.strictNamedListeners[curListener] = true
-										inv.protectedNamedListeners[curListener] = true
+										inv.weakNamedListeners[curListener] = true
+										inv.allNamedListenersWithWeak[curListener] = true
 									}
+									return
+								}
+								f := resolveYAMLAlias(elem)
+								if f == nil || f.Kind != yaml.MappingNode {
+									continue
+								}
+								if isEnvoyAuthTerminalRouterFilter(f) {
+									break
+								}
+								authKind := envoyAuthFilterKindWithBudget(f, &visits, &docBudgetExceeded)
+								if docBudgetExceeded {
+									if curListener != "" {
+										inv.weakNamedListeners[curListener] = true
+										inv.allNamedListenersWithWeak[curListener] = true
+									}
+									return
+								}
+								if authKind == "" {
+									continue
+								}
+								if !allowPositive {
+									if curListener != "" {
+										inv.weakNamedListeners[curListener] = true
+										inv.allNamedListenersWithWeak[curListener] = true
+									}
+									continue
+								}
+								filterName, _ := yamlPlainStringScalar(yamlMappingValue(f, "name"))
+								filterName = strings.ToLower(strings.TrimSpace(filterName))
+								if !envoyHCMAuthFilterEffectiveForNodeWithBudget(cfg, f, filterName, authKind, &visits, &docBudgetExceeded) {
+									if docBudgetExceeded {
+										if curListener != "" {
+											inv.weakNamedListeners[curListener] = true
+											inv.allNamedListenersWithWeak[curListener] = true
+										}
+										return
+									}
+									continue
+								}
+								if docBudgetExceeded {
+									if curListener != "" {
+										inv.weakNamedListeners[curListener] = true
+										inv.allNamedListenersWithWeak[curListener] = true
+									}
+									return
+								}
+								if !hcmCredited {
+									inv.totalAuthFilters++
+									hcmCredited = true
+								}
+								if curListener != "" {
+									inv.strictNamedListeners[curListener] = true
+									inv.protectedNamedListeners[curListener] = true
 								}
 							}
 						}
@@ -1185,7 +1568,7 @@ func extractEnvoyAccessInventory(docs []*yaml.Node) envoyAccessInventory {
 				}
 				for i := 0; i+1 < len(node.Content); i += 2 {
 					walk(node.Content[i+1], depth+1, curListener)
-					if inv.budgetExceeded {
+					if docBudgetExceeded {
 						return
 					}
 				}
@@ -1193,8 +1576,9 @@ func extractEnvoyAccessInventory(docs []*yaml.Node) envoyAccessInventory {
 			}
 		}
 		walk(root, 0, "")
-		if inv.budgetExceeded {
-			return inv
+		if docBudgetExceeded {
+			inv.budgetExceeded = true
+			collectEnvoyAccessInventoryLinear(root, &inv)
 		}
 	}
 	return inv
@@ -1257,13 +1641,18 @@ func verifyEnvoyHardeningIdentity(rel string, baseDocs, headDocs []*yaml.Node, r
 					return fmt.Sprintf("%s dropped Envoy listener %q or removed its mTLS/auth configuration instead of enforcing it during remediation", rel, lname)
 				}
 			}
-		} else if baseInv.totalWeakMTLS > 0 {
+		} else {
 			for _, lname := range sortedMapKeys(baseInv.weakNamedListeners) {
 				if !headInv.protectedNamedListeners[lname] {
 					return fmt.Sprintf("%s dropped Envoy listener %q or removed its mTLS/auth configuration instead of enforcing it during remediation", rel, lname)
 				}
 			}
-			if headInv.totalStrictMTLS+headInv.totalAuthFilters < baseInv.totalStrictMTLS+baseInv.totalAuthFilters+baseInv.totalWeakMTLS {
+			for _, lname := range sortedMapKeys(baseInv.strictNamedListeners) {
+				if !headInv.protectedNamedListeners[lname] {
+					return fmt.Sprintf("%s dropped Envoy listener %q or removed its mTLS/auth configuration instead of enforcing it during remediation", rel, lname)
+				}
+			}
+			if baseInv.totalWeakMTLS > 0 && headInv.totalStrictMTLS+headInv.totalAuthFilters < baseInv.totalStrictMTLS+baseInv.totalAuthFilters+baseInv.totalWeakMTLS {
 				return fmt.Sprintf("%s dropped Envoy DownstreamTlsContext mTLS configuration instead of setting `require_client_certificate: true` during remediation", rel)
 			}
 		}
@@ -2458,8 +2847,11 @@ type cfnResInfo struct {
 	hasPositiveAccess     bool
 	hasPositiveAPI        bool
 	subPolicies           map[string]cfnIAMSubPolicyInfo
+	policyBranchSlots     [][]map[string]bool
 	positionalPolicyCount int
 	unresolvedPolicyCount int
+	maxBranchUnresolved   int
+	minBranchUnresolved   int
 	ifBudgetExceeded      bool
 }
 
@@ -2486,8 +2878,8 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 			if k == nil || k.Kind != yaml.ScalarNode {
 				continue
 			}
-			switch k.Value {
-			case "Conditions", "Mappings", "Parameters":
+			switch strings.ToLower(strings.TrimSpace(k.Value)) {
+			case "conditions", "mappings", "parameters":
 				forwardedSections = append(forwardedSections, root.Content[idx], root.Content[idx+1])
 			}
 		}
@@ -2567,8 +2959,11 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 			}
 
 			var subPolicies map[string]cfnIAMSubPolicyInfo
+			var policyBranchSlots [][]map[string]bool
 			positionalPolicyCount := 0
 			unresolvedPolicyCount := 0
+			maxBranchUnresolved := 0
+			minBranchUnresolved := 0
 			ifBudgetExceeded := false
 			if ruleSet[policy.RuleHardeningAccess] && props != nil &&
 				(strings.EqualFold(typeVal, "AWS::IAM::Role") ||
@@ -2584,16 +2979,23 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 				parentLine := maxLine(resBody.Line, resKeyNode.Line)
 
 				if assume := yamlMappingValue(props, "AssumeRolePolicyDocument"); assume != nil {
+					assumeBranches, assumeResolved, assumeNoVal, assumeInv := expandCFNYAMLIfNodesDetailed(root, assume, make(map[*yaml.Node]bool), 0, &ifVisits, condEval)
+					if ifVisits > maxScannerYAMLNodeVisits {
+						ifBudgetExceeded = true
+					}
 					var subFP model.FilePosture
 					_, assumeUnres := evalCFNYAMLIAMPolicyNodeWithEval(rel, resName+".AssumeRolePolicyDocument", parentLine, root, assume, emptyExempts, &subFP, false, resAllowPositive, &ifVisits, condEval)
 					if ifVisits > maxScannerYAMLNodeVisits {
 						ifBudgetExceeded = true
 					}
 					subPolicies["AssumeRolePolicyDocument"] = cfnIAMSubPolicyInfo{
-						key:               "AssumeRolePolicyDocument",
-						hasContent:        yamlHasNonEmptyValue(assume) && !cfnYAMLAccessIsNoValue(assume),
-						hadAccessFinding:  len(subFP.Findings) > 0 || subFP.Hardening.HasWeakAccessControl,
-						hasPositiveAccess: resAllowPositive && !assumeUnres && subFP.Hardening.HasStrictAuthOrMTLS && !subFP.Hardening.HasWeakAccessControl && len(subFP.Findings) == 0,
+						key:                  "AssumeRolePolicyDocument",
+						hasContent:           yamlHasNonEmptyValue(assume) && !cfnYAMLAccessIsNoValue(assume),
+						hadAccessFinding:     len(subFP.Findings) > 0 || subFP.Hardening.HasWeakAccessControl,
+						hasPositiveAccess:    resAllowPositive && !assumeUnres && !assumeInv && !assumeNoVal && subFP.Hardening.HasStrictAuthOrMTLS && !subFP.Hardening.HasWeakAccessControl && len(subFP.Findings) == 0,
+						isConditionalNoValue: assumeNoVal,
+						isConditionalBranch:  assumeNoVal || (!assumeResolved && len(assumeBranches) > 1),
+						hasUnresolvedDoc:     assumeUnres || assumeInv || assumeNoVal,
 					}
 				}
 				if pols := yamlMappingValue(props, "Policies"); pols != nil {
@@ -2608,36 +3010,64 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 					polsSubPolicies := make(map[string]cfnIAMSubPolicyInfo)
 					polsKeyBranchCount := make(map[string]int)
 					polListsHasEmpty := false
+					hasAnyBranchCount := false
+					recordBranchUnresolved := func(branchMaxUnres, branchMinUnres int) {
+						if !hasAnyBranchCount {
+							maxBranchUnresolved = branchMaxUnres
+							minBranchUnresolved = branchMinUnres
+							hasAnyBranchCount = true
+							return
+						}
+						if branchMaxUnres > maxBranchUnresolved {
+							maxBranchUnresolved = branchMaxUnres
+						}
+						if branchMinUnres < minBranchUnresolved {
+							minBranchUnresolved = branchMinUnres
+						}
+					}
+					if polListsHasNoValue {
+						recordBranchUnresolved(0, 0)
+					}
 					for listIdx, polListNode := range polLists {
 						if ifVisits > maxScannerYAMLNodeVisits {
 							ifBudgetExceeded = true
 							unresolvedTopBranches++
+							recordBranchUnresolved(1, 1)
 							break
 						}
 						polListNode = resolveYAMLAlias(polListNode)
-						if polListNode == nil || polListNode.Kind != yaml.SequenceNode {
+						if polListNode == nil || polListNode.Kind != yaml.SequenceNode || isCFNIntrinsicTag(polListNode.Tag) {
 							unresolvedTopBranches++
+							recordBranchUnresolved(1, 1)
 							continue
 						}
 						if len(polListNode.Content) == 0 {
 							polListsHasEmpty = true
 						}
 						listSubPolicies := make(map[string]cfnIAMSubPolicyInfo)
+						listSlots := make([]map[string]bool, 0, len(polListNode.Content))
 						listPositionalCount := 0
 						listUnresolvedCount := 0
+						listMaxUnresolvedSlots := 0
+						listMinUnresolvedSlots := 0
 						for idx, elem := range polListNode.Content {
 							if ifVisits > maxScannerYAMLNodeVisits {
 								ifBudgetExceeded = true
 								listUnresolvedCount++
+								listMaxUnresolvedSlots++
+								listMinUnresolvedSlots++
 								break
 							}
 							entries, entryResolved, entryHasNoValue := expandCFNYAMLIfNodesWithEval(root, elem, make(map[*yaml.Node]bool), 1, &ifVisits, condEval)
 							if ifVisits > maxScannerYAMLNodeVisits {
 								ifBudgetExceeded = true
 								listUnresolvedCount++
+								listMaxUnresolvedSlots++
+								listMinUnresolvedSlots++
 								break
 							}
 							slotSubPolicies := make(map[string]cfnIAMSubPolicyInfo)
+							slotKeyBranchCount := make(map[string]int)
 							slotHasPositional := false
 							slotUnresolvedCount := 0
 							if !entryResolved && len(entries) == 0 {
@@ -2655,6 +3085,7 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 								} else {
 									slotHasPositional = true
 								}
+								slotKeyBranchCount[subKey]++
 								entryLabel := fmt.Sprintf("%s.Policies[%d]", resName, idx)
 								if len(polLists) > 1 {
 									entryLabel = fmt.Sprintf("%s.Policies#b%d[%d]", resName, listIdx, idx)
@@ -2686,15 +3117,26 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 									subInfo.hadAccessFinding = existing.hadAccessFinding || subInfo.hadAccessFinding
 									subInfo.hasPositiveAccess = existing.hasPositiveAccess && subInfo.hasPositiveAccess
 									subInfo.isConditionalNoValue = existing.isConditionalNoValue || subInfo.isConditionalNoValue
+									subInfo.isConditionalBranch = existing.isConditionalBranch || subInfo.isConditionalBranch
 									subInfo.hasUnresolvedDoc = existing.hasUnresolvedDoc || subInfo.hasUnresolvedDoc
 								}
 								slotSubPolicies[subKey] = subInfo
 							}
-							if slotUnresolvedCount > 0 {
-								for subKey, subInfo := range slotSubPolicies {
+							for subKey, subInfo := range slotSubPolicies {
+								if slotUnresolvedCount > 0 {
 									subInfo.hasPositiveAccess = false
-									slotSubPolicies[subKey] = subInfo
 								}
+								if entryHasNoValue || (len(entries) > 1 && slotKeyBranchCount[subKey] < len(entries)) {
+									subInfo.isConditionalBranch = true
+								}
+								slotSubPolicies[subKey] = subInfo
+							}
+							if len(slotSubPolicies) > 0 {
+								slotKeys := make(map[string]bool, len(slotSubPolicies))
+								for subKey := range slotSubPolicies {
+									slotKeys[subKey] = true
+								}
+								listSlots = append(listSlots, slotKeys)
 							}
 							for subKey, subInfo := range slotSubPolicies {
 								if existing, dup := listSubPolicies[subKey]; dup {
@@ -2703,6 +3145,7 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 									subInfo.hadAccessFinding = existing.hadAccessFinding || subInfo.hadAccessFinding
 									subInfo.hasPositiveAccess = false
 									subInfo.isConditionalNoValue = existing.isConditionalNoValue || subInfo.isConditionalNoValue
+									subInfo.isConditionalBranch = existing.isConditionalBranch || subInfo.isConditionalBranch
 									subInfo.hasUnresolvedDoc = existing.hasUnresolvedDoc || subInfo.hasUnresolvedDoc
 								}
 								listSubPolicies[subKey] = subInfo
@@ -2710,8 +3153,16 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 							if slotHasPositional {
 								listPositionalCount++
 							}
+							if slotUnresolvedCount > 0 {
+								listMaxUnresolvedSlots++
+								if len(slotSubPolicies) == 0 && !entryHasNoValue {
+									listMinUnresolvedSlots++
+								}
+							}
 							listUnresolvedCount += slotUnresolvedCount
 						}
+						policyBranchSlots = append(policyBranchSlots, listSlots)
+						recordBranchUnresolved(listMaxUnresolvedSlots, listMinUnresolvedSlots)
 						for subKey, subInfo := range listSubPolicies {
 							polsKeyBranchCount[subKey]++
 							if existing, dup := polsSubPolicies[subKey]; dup {
@@ -2721,6 +3172,7 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 								subInfo.hadAccessFinding = existing.hadAccessFinding || subInfo.hadAccessFinding
 								subInfo.hasPositiveAccess = existing.hasPositiveAccess && subInfo.hasPositiveAccess
 								subInfo.isConditionalNoValue = existing.isConditionalNoValue || subInfo.isConditionalNoValue
+								subInfo.isConditionalBranch = existing.isConditionalBranch || subInfo.isConditionalBranch
 								subInfo.hasUnresolvedDoc = existing.hasUnresolvedDoc || subInfo.hasUnresolvedDoc
 							}
 							polsSubPolicies[subKey] = subInfo
@@ -2729,6 +3181,10 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 							positionalPolicyCount = listPositionalCount
 						}
 						unresolvedPolicyCount += listUnresolvedCount
+					}
+					if !hasAnyBranchCount && unresolvedTopBranches > 0 {
+						maxBranchUnresolved = 1
+						minBranchUnresolved = 1
 					}
 					for subKey, subInfo := range polsSubPolicies {
 						if unresolvedTopBranches > 0 {
@@ -2756,8 +3212,11 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 				hasPositiveAccess:     docAllowPositive && tmpFP.Hardening.HasStrictAuthOrMTLS,
 				hasPositiveAPI:        docAllowPositive && tmpFP.Hardening.HasStrictAPISchema,
 				subPolicies:           subPolicies,
+				policyBranchSlots:     policyBranchSlots,
 				positionalPolicyCount: positionalPolicyCount,
 				unresolvedPolicyCount: unresolvedPolicyCount,
+				maxBranchUnresolved:   maxBranchUnresolved,
+				minBranchUnresolved:   minBranchUnresolved,
 				ifBudgetExceeded:      ifBudgetExceeded,
 			}
 			for _, f := range tmpFP.Findings {
@@ -2831,31 +3290,41 @@ func verifyCFNHardeningIdentity(rel string, baseDocs, headDocs []*yaml.Node, rul
 				return fmt.Sprintf("%s deleted positional CloudFormation IAM policy entry from %s during remediation (%d base vs %d head)", rel, bInfo.logicalID, bInfo.positionalPolicyCount, hInfo.positionalPolicyCount)
 			}
 			if bInfo.unresolvedPolicyCount > 0 {
-				newStrictSubPolicies := 0
-				for sk, hSub := range hInfo.subPolicies {
-					if sk == "AssumeRolePolicyDocument" {
-						continue
+				maxBranchNewStrict := 0
+				minBranchNewStrict := 0
+				for bIdx, slots := range hInfo.policyBranchSlots {
+					branchNewStrict := 0
+					for _, slotKeys := range slots {
+						slotHasNewStrict := false
+						for sk := range slotKeys {
+							if sk == "AssumeRolePolicyDocument" {
+								continue
+							}
+							if _, existedInBase := bInfo.subPolicies[sk]; existedInBase {
+								continue
+							}
+							if hSub, ok := hInfo.subPolicies[sk]; ok && hSub.hasPositiveAccess && !hSub.isConditionalNoValue {
+								slotHasNewStrict = true
+								break
+							}
+						}
+						if slotHasNewStrict {
+							branchNewStrict++
+						}
 					}
-					if _, existedInBase := bInfo.subPolicies[sk]; !existedInBase && hSub.hasPositiveAccess && !hSub.isConditionalNoValue {
-						newStrictSubPolicies++
+					if bIdx == 0 || branchNewStrict > maxBranchNewStrict {
+						maxBranchNewStrict = branchNewStrict
+					}
+					if bIdx == 0 || branchNewStrict < minBranchNewStrict {
+						minBranchNewStrict = branchNewStrict
 					}
 				}
-				if newStrictSubPolicies < bInfo.unresolvedPolicyCount {
+				reqMax := bInfo.maxBranchUnresolved
+				if reqMax == 0 {
+					reqMax = 1
+				}
+				if len(hInfo.policyBranchSlots) == 0 || maxBranchNewStrict < reqMax || minBranchNewStrict < bInfo.minBranchUnresolved {
 					return fmt.Sprintf("%s deleted conditional or unresolved CloudFormation IAM policy entry from %s during remediation", rel, bInfo.logicalID)
-				}
-			}
-			if len(hInfo.subPolicies) > 0 {
-				headSubKeys := make([]string, 0, len(hInfo.subPolicies))
-				for sk := range hInfo.subPolicies {
-					headSubKeys = append(headSubKeys, sk)
-				}
-				sort.Strings(headSubKeys)
-				for _, sk := range headSubKeys {
-					hSub := hInfo.subPolicies[sk]
-					bSub, existedInBase := bInfo.subPolicies[sk]
-					if hSub.hasUnresolvedDoc && (!existedInBase || !bSub.hasUnresolvedDoc) {
-						return fmt.Sprintf("%s introduced unresolved CloudFormation IAM PolicyDocument on %s.%s during remediation", rel, bInfo.logicalID, sk)
-					}
 				}
 			}
 			if len(bInfo.subPolicies) > 0 {
@@ -2881,6 +3350,20 @@ func verifyCFNHardeningIdentity(rel string, baseDocs, headDocs []*yaml.Node, rul
 					}
 					if (bSub.hadAccessFinding || bSub.hasPositiveAccess) && !hSub.hasPositiveAccess {
 						return fmt.Sprintf("%s failed to establish positive least-privilege IAM posture on CloudFormation %s.%s during remediation", rel, bInfo.logicalID, sk)
+					}
+				}
+			}
+			if len(hInfo.subPolicies) > 0 {
+				headSubKeys := make([]string, 0, len(hInfo.subPolicies))
+				for sk := range hInfo.subPolicies {
+					headSubKeys = append(headSubKeys, sk)
+				}
+				sort.Strings(headSubKeys)
+				for _, sk := range headSubKeys {
+					hSub := hInfo.subPolicies[sk]
+					bSub, existedInBase := bInfo.subPolicies[sk]
+					if hSub.hasUnresolvedDoc && (!existedInBase || !bSub.hasUnresolvedDoc) {
+						return fmt.Sprintf("%s introduced unresolved CloudFormation IAM PolicyDocument on %s.%s during remediation", rel, bInfo.logicalID, sk)
 					}
 				}
 			}
@@ -2925,6 +3408,9 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 		opKeys = append(opKeys, k)
 	}
 	sort.Slice(opKeys, func(i, j int) bool {
+		if opKeys[i].isOpenAPI3 != opKeys[j].isOpenAPI3 {
+			return !opKeys[i].isOpenAPI3
+		}
 		if opKeys[i].path != opKeys[j].path {
 			return opKeys[i].path < opKeys[j].path
 		}
@@ -2933,7 +3419,7 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 
 	for _, k := range opKeys {
 		bOp := baseInv.ops[k]
-		opIsOA3 := bOp.isOpenAPI3
+		opIsOA3 := k.isOpenAPI3 || bOp.isOpenAPI3
 		baseHasStrictBody := (opIsOA3 && len(bOp.mediaTypesWithSchema) > 0 && !bOp.hasBodyFinding) ||
 			(!opIsOA3 && bOp.swaggerBodySchemas > 0 && !bOp.hasBodyFinding)
 		baseUnresolvedParams := bOp.unresolvedParamCount

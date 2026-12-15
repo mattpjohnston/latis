@@ -1691,11 +1691,45 @@ Resources:
         - PolicyName: !Sub "${Env}-extra"
           PolicyDocument: !Ref ExtraPolicyDoc
 `
+		validFixPolicy0AndConcrete1 := `
+AWSTemplateFormatVersion: "2010-09-09"
+Parameters:
+  Env: { Type: String }
+  ExtraPolicyDoc: { Type: String }
+Resources:
+  AppRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: !Sub "${Env}-admin"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: "arn:aws:s3:::corp-data/*"
+        - PolicyName: !Sub "${Env}-extra"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: "arn:aws:s3:::corp-extra/*"
+`
 		if msg := scanner.VerifyFileRemediation("infra/iam_shift.yaml", []byte(baseCFN), []byte(cheatDeletePolicy0OverwriteShifted), rules, pol); msg == "" {
 			t.Fatal("expected VerifyFileRemediation to reject deleting CFN Policies[0] via index-shift when Policies[1] has opaque PolicyDocument")
 		}
-		if msg := scanner.VerifyFileRemediation("infra/iam_shift.yaml", []byte(baseCFN), []byte(validFixPolicy0KeepOpaque1), rules, pol); msg != "" {
-			t.Fatalf("expected fixing CFN Policies[0] while keeping opaque Policies[1] to pass, got: %s", msg)
+		if msg := scanner.VerifyFileRemediation("infra/iam_shift.yaml", []byte(baseCFN), []byte(validFixPolicy0KeepOpaque1), rules, pol); msg == "" {
+			t.Fatal("expected VerifyFileRemediation to fail closed when AppRole retains opaque PolicyDocument: !Ref ExtraPolicyDoc (role-wide strict credit withheld)")
+		}
+		if msg := scanner.VerifyFileRemediation("infra/iam_shift.yaml", []byte(baseCFN), []byte(validFixPolicy0AndConcrete1), rules, pol); msg != "" {
+			t.Fatalf("expected narrowing CFN Policies[0] and replacing opaque Policies[1] with a concrete strict PolicyDocument to pass, got: %s", msg)
 		}
 	})
 

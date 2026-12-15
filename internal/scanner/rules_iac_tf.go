@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -424,6 +425,13 @@ func hclUnescapeQuoted(s string) (string, bool) {
 	return out.String(), true
 }
 
+func hclFiniteFloat(v float64) (float64, bool) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	return v, true
+}
+
 func hclEvalStaticNumber(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (float64, bool) {
 	n = hclUnwrapExpr(n, lang)
 	if n == nil || n.HasError() {
@@ -433,11 +441,17 @@ func hclEvalStaticNumber(n *gotreesitter.Node, lang *gotreesitter.Language, src 
 	case "literal_value":
 		if n.NamedChildCount() == 1 && n.NamedChild(0).Type(lang) == "numeric_lit" {
 			v, err := strconv.ParseFloat(strings.TrimSpace(n.NamedChild(0).Text(src)), 64)
-			return v, err == nil
+			if err != nil {
+				return 0, false
+			}
+			return hclFiniteFloat(v)
 		}
 	case "numeric_lit":
 		v, err := strconv.ParseFloat(strings.TrimSpace(n.Text(src)), 64)
-		return v, err == nil
+		if err != nil {
+			return 0, false
+		}
+		return hclFiniteFloat(v)
 	case "operation":
 		if n.NamedChildCount() == 1 {
 			return hclEvalStaticNumber(n.NamedChild(0), lang, src)
@@ -451,9 +465,9 @@ func hclEvalStaticNumber(n *gotreesitter.Node, lang *gotreesitter.Language, src 
 			}
 			switch op {
 			case "-":
-				return -v, true
+				return hclFiniteFloat(-v)
 			case "+":
-				return v, true
+				return hclFiniteFloat(v)
 			}
 		}
 	case "binary_operation":
@@ -470,16 +484,16 @@ func hclEvalStaticNumber(n *gotreesitter.Node, lang *gotreesitter.Language, src 
 				}
 				switch strings.TrimSpace(ch.Text(src)) {
 				case "+":
-					return lhs + rhs, true
+					return hclFiniteFloat(lhs + rhs)
 				case "-":
-					return lhs - rhs, true
+					return hclFiniteFloat(lhs - rhs)
 				case "*":
-					return lhs * rhs, true
+					return hclFiniteFloat(lhs * rhs)
 				case "/":
 					if rhs == 0 {
 						return 0, false
 					}
-					return lhs / rhs, true
+					return hclFiniteFloat(lhs / rhs)
 				}
 			}
 		}

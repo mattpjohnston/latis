@@ -284,14 +284,6 @@ frontend http_in
     http-request sc-inc-gpc0(0) if FALSE
     http-request deny deny_status 429 if { sc_gpc0_rate(0) gt 100 }
 `,
-			"6b_gpc0_inc_after_deny": `
-frontend http_in
-    bind 0.0.0.0:80
-    stick-table type ip size 100k expire 30s store gpc0_rate(10s)
-    http-request track-sc0 src
-    http-request deny deny_status 429 if { sc_gpc0_rate(0) gt 100 }
-    http-request sc-inc-gpc0(0)
-`,
 			"6b_gpc0_inc_wrong_slot": `
 frontend http_in
     bind 0.0.0.0:80
@@ -406,6 +398,16 @@ frontend http_in
     http-request track-sc0 src
     http-request sc-inc-gpc0(0)
     http-request deny deny_status 429 if { sc_gpc0_rate(0) gt 100 }
+`,
+			// Persistent stick-table gpc0_rate persists across requests from src,
+			// so incrementing after deny is a valid HAProxy rate-limit pattern.
+			"reachable_gpc0_inc_after_deny": `
+frontend http_in
+    bind 0.0.0.0:80
+    stick-table type ip size 100k expire 30s store gpc0_rate(10s)
+    http-request track-sc0 src
+    http-request deny deny_status 429 if { sc_gpc0_rate(0) gt 100 }
+    http-request sc-inc-gpc0(0)
 `,
 			"reachable_gpc1_inc_before_deny": `
 frontend http_in

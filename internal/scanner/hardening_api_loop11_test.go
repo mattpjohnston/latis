@@ -791,10 +791,10 @@ paths:
 
 		t.Run("swagger2_then_oas3", func(t *testing.T) {
 			inv := extractOpenAPISpecInventory([]byte(swaggerDoc + "---\n" + oas3Doc))
-			if !inv.isOpenAPI || !inv.isOpenAPI3 {
-				t.Fatalf("expected inv.isOpenAPI=true and inv.isOpenAPI3=true, got %+v", inv)
+			if !inv.isOpenAPI {
+				t.Fatalf("expected inv.isOpenAPI=true, got %+v", inv)
 			}
-			legacyOp := inv.ops[openAPIOpKey{path: "/legacy", method: "post"}]
+			legacyOp := inv.ops[openAPIOpKey{isOpenAPI3: false, path: "/legacy", method: "post"}]
 			if legacyOp == nil {
 				t.Fatal("expected /legacy post op in inventory")
 			}
@@ -805,7 +805,7 @@ paths:
 				t.Fatalf("expected /legacy swaggerBodySchemas=1, got %d", legacyOp.swaggerBodySchemas)
 			}
 
-			v3Op := inv.ops[openAPIOpKey{path: "/v3/orders", method: "post"}]
+			v3Op := inv.ops[openAPIOpKey{isOpenAPI3: true, path: "/v3/orders", method: "post"}]
 			if v3Op == nil {
 				t.Fatal("expected /v3/orders post op in inventory")
 			}
@@ -819,14 +819,14 @@ paths:
 
 		t.Run("oas3_then_swagger2", func(t *testing.T) {
 			inv := extractOpenAPISpecInventory([]byte(oas3Doc + "---\n" + swaggerDoc))
-			if !inv.isOpenAPI || !inv.isOpenAPI3 {
-				t.Fatalf("expected inv.isOpenAPI=true and inv.isOpenAPI3=true, got %+v", inv)
+			if !inv.isOpenAPI {
+				t.Fatalf("expected inv.isOpenAPI=true, got %+v", inv)
 			}
-			legacyOp := inv.ops[openAPIOpKey{path: "/legacy", method: "post"}]
+			legacyOp := inv.ops[openAPIOpKey{isOpenAPI3: false, path: "/legacy", method: "post"}]
 			if legacyOp == nil || legacyOp.isOpenAPI3 {
 				t.Fatalf("expected Swagger 2.0 op /legacy to have isOpenAPI3=false, got %+v", legacyOp)
 			}
-			v3Op := inv.ops[openAPIOpKey{path: "/v3/orders", method: "post"}]
+			v3Op := inv.ops[openAPIOpKey{isOpenAPI3: true, path: "/v3/orders", method: "post"}]
 			if v3Op == nil || !v3Op.isOpenAPI3 {
 				t.Fatalf("expected OpenAPI 3.0 op /v3/orders to have isOpenAPI3=true, got %+v", v3Op)
 			}
@@ -834,19 +834,25 @@ paths:
 
 		t.Run("single_doc_swagger2_vs_oas3", func(t *testing.T) {
 			swInv := extractOpenAPISpecInventory([]byte(swaggerDoc))
-			if !swInv.isOpenAPI || swInv.isOpenAPI3 {
-				t.Fatalf("expected pure Swagger 2.0 inv.isOpenAPI=true, isOpenAPI3=false, got %+v", swInv)
+			if !swInv.isOpenAPI {
+				t.Fatalf("expected pure Swagger 2.0 inv.isOpenAPI=true, got %+v", swInv)
 			}
-			if op := swInv.ops[openAPIOpKey{path: "/legacy", method: "post"}]; op == nil || op.isOpenAPI3 {
+			if op := swInv.ops[openAPIOpKey{isOpenAPI3: false, path: "/legacy", method: "post"}]; op == nil || op.isOpenAPI3 {
 				t.Fatalf("expected pure Swagger 2.0 op isOpenAPI3=false, got %+v", op)
+			}
+			if op := swInv.ops[openAPIOpKey{isOpenAPI3: true, path: "/legacy", method: "post"}]; op != nil {
+				t.Fatalf("expected no OpenAPI 3.0 op entry in pure Swagger 2.0 doc, got %+v", op)
 			}
 
 			v3Inv := extractOpenAPISpecInventory([]byte(oas3Doc))
-			if !v3Inv.isOpenAPI || !v3Inv.isOpenAPI3 {
-				t.Fatalf("expected pure OpenAPI 3.0 inv.isOpenAPI=true, isOpenAPI3=true, got %+v", v3Inv)
+			if !v3Inv.isOpenAPI {
+				t.Fatalf("expected pure OpenAPI 3.0 inv.isOpenAPI=true, got %+v", v3Inv)
 			}
-			if op := v3Inv.ops[openAPIOpKey{path: "/v3/orders", method: "post"}]; op == nil || !op.isOpenAPI3 {
+			if op := v3Inv.ops[openAPIOpKey{isOpenAPI3: true, path: "/v3/orders", method: "post"}]; op == nil || !op.isOpenAPI3 {
 				t.Fatalf("expected pure OpenAPI 3.0 op isOpenAPI3=true, got %+v", op)
+			}
+			if op := v3Inv.ops[openAPIOpKey{isOpenAPI3: false, path: "/v3/orders", method: "post"}]; op != nil {
+				t.Fatalf("expected no Swagger 2.0 op entry in pure OpenAPI 3.0 doc, got %+v", op)
 			}
 		})
 
@@ -893,12 +899,19 @@ paths:
 				"oas3_first":    oas3Shared + "---\n" + swShared,
 			} {
 				inv := extractOpenAPISpecInventory([]byte(payload))
-				op := inv.ops[openAPIOpKey{path: "/shared", method: "post"}]
-				if op == nil {
-					t.Fatalf("%s: expected /shared post op", name)
+				swOp := inv.ops[openAPIOpKey{isOpenAPI3: false, path: "/shared", method: "post"}]
+				if swOp == nil {
+					t.Fatalf("%s: expected Swagger 2.0 /shared post op", name)
 				}
-				if !op.isOpenAPI3 || op.swaggerBodySchemas != 1 || !op.mediaTypesWithSchema["application/json"] {
-					t.Fatalf("%s: expected colliding op to retain isOpenAPI3=true, swaggerBodySchemas=1, and application/json schema, got %+v", name, op)
+				if swOp.isOpenAPI3 || swOp.swaggerBodySchemas != 1 || len(swOp.mediaTypesWithSchema) != 0 {
+					t.Fatalf("%s: expected isolated Swagger 2.0 op (isOpenAPI3=false, swaggerBodySchemas=1), got %+v", name, swOp)
+				}
+				oas3Op := inv.ops[openAPIOpKey{isOpenAPI3: true, path: "/shared", method: "post"}]
+				if oas3Op == nil {
+					t.Fatalf("%s: expected OpenAPI 3.0 /shared post op", name)
+				}
+				if !oas3Op.isOpenAPI3 || oas3Op.swaggerBodySchemas != 0 || !oas3Op.mediaTypesWithSchema["application/json"] {
+					t.Fatalf("%s: expected isolated OpenAPI 3.0 op (isOpenAPI3=true, application/json schema), got %+v", name, oas3Op)
 				}
 			}
 		})
