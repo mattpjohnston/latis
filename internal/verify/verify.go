@@ -120,6 +120,11 @@ func ProbeTLSWithOptions(ctx context.Context, target string, opts ProbeTLSOption
 	}
 	var host string
 	target, host = normalizeTLSTarget(target)
+	if target == "" {
+		return TLSProbeResult{
+			Error: "empty TLS probe target",
+		}
+	}
 
 	pqcCfg := &tls.Config{
 		ServerName:         host,
@@ -467,8 +472,14 @@ func detectCleartextAfterTLSFailure(ctx context.Context, target, host string, ti
 
 func normalizeTLSTarget(raw string) (string, string) {
 	target := strings.TrimSpace(raw)
+	if target == "" {
+		return "", ""
+	}
 	if host, port, err := net.SplitHostPort(target); err == nil {
 		if port == "" {
+			if host == "" {
+				return "", ""
+			}
 			return net.JoinHostPort(host, "443"), host
 		}
 		return target, host

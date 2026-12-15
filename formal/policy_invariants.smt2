@@ -796,10 +796,20 @@
        pr_opened
        req_status))
 
+; Models internal/fleet/checkpoint.go:UpsertPR remote metadata inheritance:
+; a pr_local_branch upsert inherits prev.PRURL only when prev.Status == pr_opened
+; on the same (head, base) branch; non-local-branch status updates inherit prev.PRURL
+; on the same branch when req omits PRURL.
 (define-fun upsert_inherits_prev_url
   ((prev_existed Bool) (same_branch Bool)
+   (prev_status FleetPRStatus) (req_status FleetPRStatus)
    (prev_has_url Bool) (req_has_url Bool)) Bool
-  (and prev_existed same_branch (not req_has_url) prev_has_url))
+  (and prev_existed
+       same_branch
+       (or (not (= req_status pr_local_branch))
+           (= prev_status pr_opened))
+       (not req_has_url)
+       prev_has_url))
 
 (define-fun upsert_pr_newly_opened
   ((prev_existed Bool) (same_branch Bool)
@@ -821,7 +831,9 @@
 ;    and count stays unchanged (even across pack switches).
 ; 2. An already-opened same-branch PR is NEVER downgraded to pr_local_branch (so a subsequent
 ;    --open-prs upsert can NEVER double-count it or leak MaxOpenPRs budget).
-; 3. In all cases next_opened_count increases by at most 1.
+; 3. A pr_local_branch upsert NEVER inherits a stale remote PRURL when prev_status != pr_opened
+;    (e.g. pr_closed or pr_merged), while preserving PRURL whenever prev_status = pr_opened.
+; 4. In all cases next_opened_count increases by at most 1.
 (push)
 (declare-const opened_count Int)
 (declare-const prev_existed Bool)
@@ -837,7 +849,7 @@
   (upsert_effective_status prev_existed same_branch prev_status req_status))
 
 (define-fun inh_url () Bool
-  (upsert_inherits_prev_url prev_existed same_branch prev_has_url req_has_url))
+  (upsert_inherits_prev_url prev_existed same_branch prev_status req_status prev_has_url req_has_url))
 
 (define-fun newly_opened () Bool
   (upsert_pr_newly_opened prev_existed same_branch prev_status req_status))
@@ -865,6 +877,8 @@
     (=> (and prev_existed same_branch (= prev_status pr_opened) (= req_status pr_local_branch))
         (and (= eff_status pr_opened)
              (=> prev_has_url (or req_has_url inh_url))))
+    (=> (and (= req_status pr_local_branch) (not (= prev_status pr_opened)))
+        (not inh_url))
     (= step1_status pr_opened)
     (not step1_newly)
     (not step2_newly)
@@ -892,7 +906,8 @@
    (base_branch_match Bool)
    (prev_repo_pack PackID)
    (want_pack PackID)
-   (migrate_live_with_steps Bool)
+   (migrate_live Bool)
+   (plan_steps Int)
    (matching_non_gate_prs Int)
    (steps_verified Int)
    (install_gate Bool)
@@ -906,8 +921,8 @@
        (not discover_missing_probe)
        base_branch_match
        (= (effective_pack prev_repo_pack) (effective_pack want_pack))
-       (=> migrate_live_with_steps
-           (and (> matching_non_gate_prs 0)
+       (=> (and migrate_live (> plan_steps 0))
+           (and (>= matching_non_gate_prs plan_steps)
                 (=> (> steps_verified 0) (>= matching_non_gate_prs steps_verified))
                 (=> install_gate
                     (and gate_pr_exists
@@ -923,7 +938,9 @@
 ;    distinct keys, preventing cross-pack gate PR collisions) while pack_unset maps identically
 ;    to pack_pqc (preserving legacy v1 checkpoints).
 ; 4. canSkipRepoForRun NEVER skips when probe_live is set, when effective repo pack differs,
-;    or when migrate+install_gate lacks a pack/branch/context-matching gate PR receipt.
+;    when live migrate with plan_steps > 0 has fewer verified non-gate PRs than plan_steps
+;    (or than steps_verified when positive), or when migrate+install_gate lacks a
+;    pack/branch/context-matching gate PR receipt.
 (push)
 (declare-const p1 PackID)
 (declare-const p2 PackID)
@@ -937,7 +954,8 @@
 (declare-const base_can_skip Bool)
 (declare-const discover_missing_probe Bool)
 (declare-const base_branch_match Bool)
-(declare-const migrate_live_with_steps Bool)
+(declare-const migrate_live Bool)
+(declare-const plan_steps Int)
 (declare-const matching_non_gate_prs Int)
 (declare-const steps_verified Int)
 (declare-const install_gate Bool)
@@ -949,7 +967,7 @@
 
 (define-fun skip_res () Bool
   (can_skip_repo_for_run probe_live base_can_skip discover_missing_probe base_branch_match
-                         prev_repo_pack want_pack migrate_live_with_steps
+                         prev_repo_pack want_pack migrate_live plan_steps
                          matching_non_gate_prs steps_verified install_gate
                          gate_pr_exists gate_key_match gate_branch_match gate_ctx_match gate_status_ok))
 
@@ -981,8 +999,17 @@
     (=> probe_live (not skip_res))
     (=> (not (= (effective_pack prev_repo_pack) (effective_pack want_pack)))
         (not skip_res))
+    ; In live migrate with plan_steps > 0, fewer verified non-gate PRs than plan_steps
+    ; (or than steps_verified when positive) blocks skip, even if matching_non_gate_prs > 0.
+    (=> (and migrate_live (> plan_steps 0) (< matching_non_gate_prs plan_steps))
+        (not skip_res))
+    (=> (and migrate_live (> plan_steps 0) (> steps_verified 0) (< matching_non_gate_prs steps_verified))
+        (not skip_res))
+    (=> (and skip_res migrate_live (> plan_steps 0))
+        (and (> matching_non_gate_prs 0)
+             (>= matching_non_gate_prs plan_steps)))
     ; In live migrate + install_gate, missing or mismatched gate receipt blocks skip.
-    (=> (and migrate_live_with_steps install_gate
+    (=> (and migrate_live (> plan_steps 0) install_gate
              (or (not gate_pr_exists) (not gate_key_match) (not gate_branch_match) (not gate_ctx_match) (not gate_status_ok)))
         (not skip_res)))))
 (check-sat)
@@ -1028,7 +1055,7 @@
   (upsert_effective_status prev_existed same_br prev_status req_status))
 
 (define-fun inh_url () Bool
-  (upsert_inherits_prev_url prev_existed same_br prev_has_url req_has_url))
+  (upsert_inherits_prev_url prev_existed same_br prev_status req_status prev_has_url req_has_url))
 
 (define-fun newly () Bool
   (upsert_pr_newly_opened prev_existed same_br prev_status req_status))
@@ -1101,11 +1128,14 @@
              (not inh_url)
              (= eff_st req_status)
              (= newly (= req_status pr_opened))))
-    ; Same (head, base) branch preserves pr_opened and PRURL across pack switches.
+    ; Same (head, base) branch preserves pr_opened and PRURL across pack switches,
+    ; while a pr_local_branch upsert never inherits stale PRURL from a non-opened prior record.
     (=> (and prev_existed same_br (= prev_status pr_opened) (= req_status pr_local_branch))
         (and (= eff_st pr_opened)
              (=> prev_has_url (or req_has_url inh_url))
              (not newly)))
+    (=> (and (= req_status pr_local_branch) (not (= prev_status pr_opened)))
+        (not inh_url))
     (=> (and prev_existed same_br (= prev_status pr_opened) (= req_status pr_opened))
         (not newly))
     ; Modeled gate PR-map transition across ALL distinct pack pairs (p1 != p2):

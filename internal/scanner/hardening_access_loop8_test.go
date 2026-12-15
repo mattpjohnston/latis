@@ -732,11 +732,11 @@ static_resources:
 			t.Fatalf("expected NO envoy-jwt credit for any of the 5 JWT bypasses, got %+v", fpBad.Hardening)
 		}
 
-		// Valid path_separated_prefix: "/" catch-all (Nit 9) with safe preceding /healthz rule still earns credit.
-		envoyValid := `
+		// Invalid path_separated_prefix: "/" must NOT earn catch-all credit (Envoy RouteMatch forbids trailing /).
+		envoyInvalidPathSep := `
 static_resources:
   listeners:
-    - name: valid_path_sep_root
+    - name: invalid_path_sep_root
       address: { socket_address: { address: 0.0.0.0, port_value: 8080 } }
       filter_chains:
         - filters:
@@ -754,10 +754,37 @@ static_resources:
                           requires: { provider_name: idp }
                   - name: envoy.filters.http.router
 `
-		fpOK, resOK := scanHardeningSingle(t, "envoy/jwt_path_sep_ok.yaml", envoyValid)
+		fpPathSep, _ := scanHardeningSingle(t, "envoy/jwt_path_sep_invalid.yaml", envoyInvalidPathSep)
+		if fpPathSep.Hardening.HasStrictAuthOrMTLS || len(fpPathSep.Hardening.AuthControls) != 0 {
+			t.Fatalf("expected NO envoy-jwt credit for invalid path_separated_prefix: \"/\", got %+v", fpPathSep.Hardening)
+		}
+
+		// Valid prefix: "/" catch-all with safe preceding /healthz rule still earns credit.
+		envoyValid := `
+static_resources:
+  listeners:
+    - name: valid_prefix_root
+      address: { socket_address: { address: 0.0.0.0, port_value: 8080 } }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                http_filters:
+                  - name: envoy.filters.http.jwt_authn
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
+                      providers: { idp: { issuer: "https://idp.example.com/" } }
+                      rules:
+                        - match: { prefix: "/healthz" }
+                        - match: { prefix: "/" }
+                          requires: { provider_name: idp }
+                  - name: envoy.filters.http.router
+`
+		fpOK, resOK := scanHardeningSingle(t, "envoy/jwt_prefix_ok.yaml", envoyValid)
 		if countRule(resOK.ActiveFindings, policy.RuleHardeningAccess) != 0 ||
-			!slices.Contains(fpOK.Hardening.AuthControls, "envoy-jwt:valid_path_sep_root") {
-			t.Fatalf("expected envoy-jwt:valid_path_sep_root credit, got findings=%+v controls=%v",
+			!slices.Contains(fpOK.Hardening.AuthControls, "envoy-jwt:valid_prefix_root") {
+			t.Fatalf("expected envoy-jwt:valid_prefix_root credit, got findings=%+v controls=%v",
 				resOK.ActiveFindings, fpOK.Hardening.AuthControls)
 		}
 	})

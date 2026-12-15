@@ -26,6 +26,7 @@ import (
 const (
 	maxDiscoverFileBytes    = 2 * 1024 * 1024
 	maxDiscoverYAMLDepth    = 64
+	maxDiscoverNginxDepth   = 64
 	maxDiscoverCFNRefVisits = 4096
 	maxDiscoveredTargets    = 1024
 	virtualNginxConfName    = "nginx.conf"
@@ -796,7 +797,7 @@ func nginxServerRedirectsToHTTPS(block crossplane.Directives) bool {
 				if nginxLocationIsCatchAllRoot(d.Args) {
 					hasRootRedirect = true
 				}
-			} else if !nginxLocationIsACMEChallenge(d.Args) {
+			} else if !nginxLocationIsACMEChallenge(d.Args) || !nginxNestedLocationsAllowRedirectSuppression(d.Block, 1) {
 				hasNonRedirectLocation = true
 			}
 		}
@@ -879,16 +880,71 @@ func unquoteNginxToken(tok string) string {
 	return tok
 }
 
+// nginxBlockHasHTTPSRedirect reports whether block directly redirects plaintext
+// HTTP traffic to HTTPS AND has no nested location block that serves unredirected
+// cleartext traffic (Nginx does not inherit a parent location's `return`/`rewrite`
+// into nested locations).
 func nginxBlockHasHTTPSRedirect(block crossplane.Directives) bool {
+	return nginxBlockHasHTTPSRedirectDepth(block, 0)
+}
+
+func nginxBlockHasHTTPSRedirectDepth(block crossplane.Directives, depth int) bool {
+	if depth > maxDiscoverNginxDepth {
+		return false
+	}
+	hasDirectRedirect := false
 	for _, d := range block {
-		if d == nil || d.IsComment() || d.IsBlock() {
+		if d == nil || d.IsComment() {
 			continue
 		}
-		if nginxDirectiveRedirectsToHTTPS(d) {
-			return true
+		if !d.IsBlock() {
+			if nginxDirectiveRedirectsToHTTPS(d) {
+				hasDirectRedirect = true
+			}
+			continue
+		}
+		if strings.EqualFold(d.Directive, "location") {
+			if !nginxLocationBlockAllowsRedirectSuppression(d, depth+1) {
+				return false
+			}
+			continue
+		}
+		if !nginxNestedLocationsAllowRedirectSuppression(d.Block, depth+1) {
+			return false
 		}
 	}
-	return false
+	return hasDirectRedirect
+}
+
+func nginxLocationBlockAllowsRedirectSuppression(loc *crossplane.Directive, depth int) bool {
+	if loc == nil || depth > maxDiscoverNginxDepth {
+		return false
+	}
+	if nginxBlockHasHTTPSRedirectDepth(loc.Block, depth) {
+		return true
+	}
+	return nginxLocationIsACMEChallenge(loc.Args) && nginxNestedLocationsAllowRedirectSuppression(loc.Block, depth)
+}
+
+func nginxNestedLocationsAllowRedirectSuppression(block crossplane.Directives, depth int) bool {
+	if depth > maxDiscoverNginxDepth {
+		return false
+	}
+	for _, d := range block {
+		if d == nil || d.IsComment() || !d.IsBlock() {
+			continue
+		}
+		if strings.EqualFold(d.Directive, "location") {
+			if !nginxLocationBlockAllowsRedirectSuppression(d, depth+1) {
+				return false
+			}
+			continue
+		}
+		if !nginxNestedLocationsAllowRedirectSuppression(d.Block, depth+1) {
+			return false
+		}
+	}
+	return true
 }
 
 func nginxDirectiveRedirectsToHTTPS(d *crossplane.Directive) bool {

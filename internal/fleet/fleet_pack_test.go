@@ -3549,3 +3549,215 @@ func TestFleetRepoCheckpointRecordsFailureAndPlateauReasons(t *testing.T) {
 		}
 	})
 }
+
+func TestLoop9_Nit4_BranchDeleteRefusesCheckedOutHEAD(t *testing.T) {
+	const vulnSG = `resource "aws_security_group" "db" {
+  name = "db-sg"
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+`
+	const fixedSG = `resource "aws_security_group" "db" {
+  name = "db-sg"
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["10.0.0.0/8"]
+  }
+}
+`
+
+	initBacked := func(t *testing.T, root, name string) (repo, bareOrigin string) {
+		t.Helper()
+		bareOrigin = filepath.Join(root, name+"-origin.git")
+		if err := os.MkdirAll(bareOrigin, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		mustGit(t, bareOrigin, "init", "--bare")
+		repo = initGitRepo(t, filepath.Join(root, name), map[string]string{
+			"infra/sg.tf": vulnSG,
+		})
+		mustGit(t, repo, "remote", "add", "origin", bareOrigin)
+		mustGit(t, repo, "push", "-u", "origin", "main")
+		return repo, bareOrigin
+	}
+
+	runner := funcRunner{
+		name: "nit4-sg-fixer",
+		fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+			writeRepoFile(t, req.RepoRoot, "infra/sg.tf", fixedSG)
+			return migrate.AgentResponse{Output: "fixed sg"}, nil
+		},
+	}
+
+	t.Run("refuses_to_delete_currently_checked_out_head_branch", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state-checked-out")
+		installFakeGH(t)
+		repo, bareOrigin := initBacked(t, root, "svc-head-guard")
+		clk := fixedClock(5)
+
+		// Pass 1: Opens /pull/1 on harden/w1-access-controls.
+		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:00Z")
+		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:00Z")
+		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Pack:       model.PackHardening,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        clk,
+		})
+		if err != nil || rep1.HasFailures() {
+			t.Fatalf("Pass 1 failed: err=%v rep=%+v", err, rep1)
+		}
+
+		// Delete local branch + prune + delete remote branch so Pass 2 has priorStepLocalSHA == ""
+		// and triggers syncAlreadyOpenedBranchWithOrigin's CAS-delete rollback path.
+		mustGit(t, repo, "branch", "-D", "harden/w1-access-controls")
+		mustGit(t, repo, "update-ref", "-d", "refs/remotes/origin/harden/w1-access-controls")
+		mustGit(t, repo, "reflog", "expire", "--expire=now", "--all")
+		mustGit(t, repo, "gc", "--prune=now")
+		mustGit(t, bareOrigin, "update-ref", "-d", "refs/heads/harden/w1-access-controls")
+
+		// Wrap git so that right as syncAlreadyOpenedBranchWithOrigin runs ls-remote (after
+		// migrate.Run has created harden/w1-access-controls and before rollback runs), a
+		// concurrent user checks out harden/w1-access-controls in the primary worktree.
+		realGit, lookErr := exec.LookPath("git")
+		if lookErr != nil {
+			t.Fatalf("LookPath(git): %v", lookErr)
+		}
+		wrapDir := t.TempDir()
+		markerFile := filepath.Join(root, "checked-out.marker")
+		wrapScript := `#!/bin/sh
+if [ ! -f "$LATIS_TEST_MARKER" ]; then
+  saw_ls_remote=0
+  saw_target_ref=0
+  for arg in "$@"; do
+    case "$arg" in
+      ls-remote) saw_ls_remote=1 ;;
+      refs/heads/harden/w1-access-controls) saw_target_ref=1 ;;
+    esac
+  done
+  if [ "$saw_ls_remote" -eq 1 ] && [ "$saw_target_ref" -eq 1 ]; then
+    : > "$LATIS_TEST_MARKER"
+    "$LATIS_TEST_REAL_GIT" -C "$LATIS_TEST_REPO" checkout -q harden/w1-access-controls
+  fi
+fi
+exec "$LATIS_TEST_REAL_GIT" "$@"
+`
+		if writeErr := os.WriteFile(filepath.Join(wrapDir, "git"), []byte(wrapScript), 0o700); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+		t.Setenv("LATIS_TEST_REAL_GIT", realGit)
+		t.Setenv("LATIS_TEST_REPO", repo)
+		t.Setenv("LATIS_TEST_MARKER", markerFile)
+		t.Setenv("PATH", wrapDir+":"+os.Getenv("PATH"))
+
+		// Pass 2: Sync fails closed, rollback attempts CAS-delete, and the defensive HEAD guard
+		// MUST refuse to delete the currently checked-out branch rather than corrupting HEAD.
+		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:05Z")
+		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:05Z")
+		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Resume:     true,
+			Pack:       model.PackAll,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 2},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        clk,
+		})
+		if err != nil {
+			t.Fatalf("Pass 2 unexpected top-level error: %v", err)
+		}
+		rc2 := findRepoCheckpoint(t, rep2.Repos, "svc-head-guard")
+		if rc2.Status != fleet.RepoFailed || !strings.Contains(rc2.Error, "resurrect") {
+			t.Fatalf("Pass 2 expected RepoFailed refusing remote resurrection, got status=%s error=%q", rc2.Status, rc2.Error)
+		}
+		if _, statErr := os.Stat(markerFile); statErr != nil {
+			t.Fatalf("expected concurrent checkout hook to fire during ls-remote: %v", statErr)
+		}
+		if curBranch := mustGit(t, repo, "symbolic-ref", "--short", "HEAD"); curBranch != "harden/w1-access-controls" {
+			t.Fatalf("expected HEAD to remain attached to harden/w1-access-controls, got %q", curBranch)
+		}
+		branchSHA := mustGit(t, repo, "rev-parse", "--verify", "refs/heads/harden/w1-access-controls")
+		headSHA := mustGit(t, repo, "rev-parse", "--verify", "HEAD")
+		if branchSHA == "" || branchSHA != headSHA {
+			t.Fatalf("expected checked-out branch ref and HEAD to remain intact and equal: branch=%q head=%q", branchSHA, headSHA)
+		}
+	})
+
+	t.Run("deletes_unchecked_out_branch_cleanly", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state-unchecked-out")
+		installFakeGH(t)
+		repo, bareOrigin := initBacked(t, root, "svc-unchecked-out")
+		clk := fixedClock(5)
+
+		// Pass 1: Opens /pull/1 on harden/w1-access-controls.
+		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:00Z")
+		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:00Z")
+		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Pack:       model.PackHardening,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        clk,
+		})
+		if err != nil || rep1.HasFailures() {
+			t.Fatalf("Pass 1 failed: err=%v rep=%+v", err, rep1)
+		}
+
+		// Delete local branch + prune + delete remote branch while HEAD stays on main.
+		mustGit(t, repo, "branch", "-D", "harden/w1-access-controls")
+		mustGit(t, repo, "update-ref", "-d", "refs/remotes/origin/harden/w1-access-controls")
+		mustGit(t, repo, "reflog", "expire", "--expire=now", "--all")
+		mustGit(t, repo, "gc", "--prune=now")
+		mustGit(t, bareOrigin, "update-ref", "-d", "refs/heads/harden/w1-access-controls")
+
+		// Pass 2: HEAD is on main (not harden/w1-access-controls), so rollback CAS-deletes cleanly.
+		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:05Z")
+		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:05Z")
+		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Resume:     true,
+			Pack:       model.PackAll,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 2},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        clk,
+		})
+		if err != nil {
+			t.Fatalf("Pass 2 unexpected top-level error: %v", err)
+		}
+		rc2 := findRepoCheckpoint(t, rep2.Repos, "svc-unchecked-out")
+		if rc2.Status != fleet.RepoFailed || !strings.Contains(rc2.Error, "resurrect") {
+			t.Fatalf("Pass 2 expected RepoFailed refusing remote resurrection, got status=%s error=%q", rc2.Status, rc2.Error)
+		}
+		if curBranch := mustGit(t, repo, "symbolic-ref", "--short", "HEAD"); curBranch != "main" {
+			t.Fatalf("expected HEAD to remain on main, got %q", curBranch)
+		}
+		refCheck := exec.CommandContext(t.Context(), "git", "-C", repo, "rev-parse", "--verify", "--quiet", "refs/heads/harden/w1-access-controls")
+		if refCheck.Run() == nil {
+			t.Fatal("expected unchecked-out local branch refs/heads/harden/w1-access-controls to be CAS-deleted on sync failure")
+		}
+	})
+}

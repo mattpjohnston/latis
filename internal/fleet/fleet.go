@@ -1626,9 +1626,31 @@ func gitCompareAndSwapBranchRef(ctx context.Context, repoRoot, branch, wantSHA, 
 	return nil
 }
 
+// gitCurrentBranch returns the checked-out local branch name and true, or ("", false) on detached HEAD.
+func gitCurrentBranch(ctx context.Context, repoRoot string) (string, bool) {
+	out, err := gitutil.Command(ctx, repoRoot, "symbolic-ref", "-q", "HEAD").Output()
+	if err != nil {
+		return "", false
+	}
+	ref := strings.TrimSpace(string(out))
+	const headsPrefix = "refs/heads/"
+	if !strings.HasPrefix(ref, headsPrefix) {
+		return "", false
+	}
+	branch := strings.TrimPrefix(ref, headsPrefix)
+	if branch == "" {
+		return "", false
+	}
+	return branch, true
+}
+
 func gitCompareAndDeleteBranchRef(ctx context.Context, repoRoot, branch, oldSHA string) error {
 	if err := validateBranchName(branch); err != nil {
 		return err
+	}
+	// Never delete a branch that primary checkout HEAD currently points at.
+	if curBranch, isSym := gitCurrentBranch(ctx, repoRoot); isSym && curBranch == branch {
+		return fmt.Errorf("refuse to delete currently checked-out branch %s", branch)
 	}
 	out, err := gitutil.Command(ctx, repoRoot, "update-ref", "-d", "refs/heads/"+branch, oldSHA).CombinedOutput()
 	if err != nil {

@@ -16,6 +16,10 @@ import (
 
 var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
 
+// maxScannerYAMLNodeVisits bounds recursive YAML alias-DAG traversal in scanners
+// and remediation extractors so exponential alias bombs fail closed in O(1) time.
+const maxScannerYAMLNodeVisits = 20000
+
 func stripUTF8BOM(b []byte) []byte {
 	return bytes.TrimPrefix(b, utf8BOM)
 }
@@ -140,48 +144,88 @@ func yamlMappingValue(mapping *yaml.Node, wantKey string) *yaml.Node {
 	return last
 }
 
-// yamlNodeHasDuplicateKeys reports whether any YAML mapping within node contains duplicate keys.
+// yamlNodeHasDuplicateKeys reports whether any YAML mapping within node contains duplicate keys,
+// failing closed (returning true) if the per-call node-visit budget is exceeded.
 func yamlNodeHasDuplicateKeys(node *yaml.Node) bool {
-	return walkYAMLDupKeys(node, make(map[*yaml.Node]bool), 0)
+	visits := 0
+	hasDup, _ := walkYAMLDupKeys(node, make(map[*yaml.Node]bool), make(map[*yaml.Node]bool), &visits, 0)
+	return hasDup
 }
 
-func walkYAMLDupKeys(node *yaml.Node, active map[*yaml.Node]bool, depth int) bool {
-	if node == nil || depth > 64 {
-		return false
+func walkYAMLDupKeys(node *yaml.Node, active, verifiedClean map[*yaml.Node]bool, visits *int, depth int) (hasDup, truncated bool) {
+	if node == nil {
+		return false, false
+	}
+	if depth > 64 {
+		return false, true
+	}
+	*visits++
+	if *visits > maxScannerYAMLNodeVisits {
+		return true, false
+	}
+	if verifiedClean[node] {
+		return false, false
 	}
 	if node.Kind == yaml.AliasNode && node.Alias != nil {
-		if active[node.Alias] {
-			return false
+		if active[node] || active[node.Alias] {
+			return false, true
 		}
-		active[node.Alias] = true
-		defer delete(active, node.Alias)
-		return walkYAMLDupKeys(node.Alias, active, depth+1)
+		if verifiedClean[node.Alias] {
+			return false, false
+		}
+		active[node] = true
+		defer delete(active, node)
+		return walkYAMLDupKeys(node.Alias, active, verifiedClean, visits, depth+1)
 	}
 	switch node.Kind {
 	case yaml.DocumentNode, yaml.SequenceNode:
+		if active[node] {
+			return false, true
+		}
+		active[node] = true
+		defer delete(active, node)
 		for _, ch := range node.Content {
-			if walkYAMLDupKeys(ch, active, depth+1) {
-				return true
+			dup, trunc := walkYAMLDupKeys(ch, active, verifiedClean, visits, depth+1)
+			if dup {
+				return true, false
+			}
+			if trunc {
+				truncated = true
 			}
 		}
+		if !truncated {
+			verifiedClean[node] = true
+		}
 	case yaml.MappingNode:
+		if active[node] {
+			return false, true
+		}
+		active[node] = true
+		defer delete(active, node)
 		seen := make(map[string]bool, len(node.Content)/2)
 		for i := 0; i+1 < len(node.Content); i += 2 {
 			k := resolveYAMLAlias(node.Content[i])
 			if k != nil && k.Kind == yaml.ScalarNode {
 				key := strings.ToLower(strings.TrimSpace(k.Value))
 				if seen[key] {
-					return true
+					return true, false
 				}
 				seen[key] = true
 			}
-			if walkYAMLDupKeys(node.Content[i+1], active, depth+1) {
-				return true
+			dup, trunc := walkYAMLDupKeys(node.Content[i+1], active, verifiedClean, visits, depth+1)
+			if dup {
+				return true, false
 			}
+			if trunc {
+				truncated = true
+			}
+		}
+		if !truncated {
+			verifiedClean[node] = true
 		}
 	case yaml.ScalarNode, yaml.AliasNode:
 	}
-	return false
+	return false, truncated
 }
 
 // yamlPlainStringScalar extracts a string scalar only when it is a genuine string value

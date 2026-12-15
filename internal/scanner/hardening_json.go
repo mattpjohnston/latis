@@ -292,6 +292,9 @@ func parseYAMLBlockScalarHeader(src []byte, i int) (explicitIndent, lineEnd int,
 func yamlPrefixHasMappingColon(prefix []byte) bool {
 	inSingle := false
 	inDouble := false
+	flowDepth := 0
+	atTokenStart := true
+	prevWasFlowOrQuote := false
 	for i := 0; i < len(prefix); i++ {
 		ch := prefix[i]
 		if inSingle {
@@ -301,6 +304,8 @@ func yamlPrefixHasMappingColon(prefix []byte) bool {
 					continue
 				}
 				inSingle = false
+				atTokenStart = false
+				prevWasFlowOrQuote = true
 			}
 			continue
 		}
@@ -311,22 +316,84 @@ func yamlPrefixHasMappingColon(prefix []byte) bool {
 			}
 			if ch == '"' {
 				inDouble = false
+				atTokenStart = false
+				prevWasFlowOrQuote = true
 			}
 			continue
 		}
 		switch ch {
+		case ' ', '\t':
+			continue
+		case '&', '!':
+			if atTokenStart {
+				for i+1 < len(prefix) && !isYAMLWhitespaceOrEOF(prefix, i+1) && (flowDepth == 0 || !isYAMLFlowDelim(prefix[i+1])) {
+					i++
+				}
+				prevWasFlowOrQuote = false
+				continue
+			}
+			atTokenStart = false
+			prevWasFlowOrQuote = false
+		case '[', '{':
+			if atTokenStart || flowDepth > 0 {
+				flowDepth++
+				atTokenStart = true
+				prevWasFlowOrQuote = false
+			} else {
+				atTokenStart = false
+				prevWasFlowOrQuote = false
+			}
+		case ']', '}':
+			if flowDepth > 0 {
+				flowDepth--
+				atTokenStart = false
+				prevWasFlowOrQuote = true
+			} else {
+				atTokenStart = false
+				prevWasFlowOrQuote = false
+			}
+		case ',':
+			if flowDepth > 0 {
+				atTokenStart = true
+				prevWasFlowOrQuote = false
+			} else {
+				atTokenStart = false
+				prevWasFlowOrQuote = false
+			}
 		case '\'':
-			if i == 0 || prefix[i-1] == ' ' || prefix[i-1] == '\t' {
+			if atTokenStart {
 				inSingle = true
+				atTokenStart = false
+				prevWasFlowOrQuote = false
+			} else {
+				prevWasFlowOrQuote = false
 			}
 		case '"':
-			if i == 0 || prefix[i-1] == ' ' || prefix[i-1] == '\t' {
+			if atTokenStart {
 				inDouble = true
+				atTokenStart = false
+				prevWasFlowOrQuote = false
+			} else {
+				prevWasFlowOrQuote = false
 			}
 		case ':':
-			if i+1 >= len(prefix) || prefix[i+1] == ' ' || prefix[i+1] == '\t' {
-				return true
+			switch {
+			case flowDepth == 0:
+				if i+1 >= len(prefix) || prefix[i+1] == ' ' || prefix[i+1] == '\t' {
+					return true
+				}
+				atTokenStart = false
+				prevWasFlowOrQuote = false
+			case i+1 >= len(prefix) || prefix[i+1] == ' ' || prefix[i+1] == '\t' || prevWasFlowOrQuote || isYAMLFlowDelim(prefix[i+1]):
+				atTokenStart = true
+				prevWasFlowOrQuote = false
+			default:
+				atTokenStart = false
+				prevWasFlowOrQuote = false
 			}
+		default:
+			atTokenStart = false
+			prevWasFlowOrQuote = false
 		}
 	}
 	return false
@@ -765,6 +832,117 @@ func hasYAMLDirectivePrefix(line []byte) bool {
 		bytes.HasPrefix(line, []byte("%TAG\t"))
 }
 
+// parseYAMLVersionDirective validates a column-0 YAML 1.2 §6.8.1 `%YAML <major>.<minor>`
+// directive line (with optional trailing whitespace and `#` comment) and returns the major/minor
+// version strings plus the byte index of the minor version within line.
+func parseYAMLVersionDirective(line []byte) (major, minor string, minorIdx int, ok bool) {
+	line = bytes.TrimRight(line, "\r")
+	if !bytes.HasPrefix(line, []byte("%YAML")) || len(line) <= 5 {
+		return "", "", -1, false
+	}
+	if line[5] != ' ' && line[5] != '\t' {
+		return "", "", -1, false
+	}
+	i := 5
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	majStart := i
+	for i < len(line) && line[i] >= '0' && line[i] <= '9' {
+		i++
+	}
+	if i == majStart || i >= len(line) || line[i] != '.' {
+		return "", "", -1, false
+	}
+	major = string(line[majStart:i])
+	i++ // consume '.'
+	minStart := i
+	for i < len(line) && line[i] >= '0' && line[i] <= '9' {
+		i++
+	}
+	if i == minStart {
+		return "", "", -1, false
+	}
+	minor = string(line[minStart:i])
+	if i < len(line) {
+		if line[i] != ' ' && line[i] != '\t' {
+			return "", "", -1, false
+		}
+		for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+			i++
+		}
+		if i < len(line) && line[i] != '#' {
+			return "", "", -1, false
+		}
+	}
+	return major, minor, minStart, true
+}
+
+func isYAMLDocEndLine(line []byte) bool {
+	line = bytes.TrimRight(line, "\r")
+	if !bytes.HasPrefix(line, []byte("...")) {
+		return false
+	}
+	if len(line) == 3 {
+		return true
+	}
+	if line[3] != ' ' && line[3] != '\t' {
+		return false
+	}
+	rest := bytes.TrimLeft(line[3:], " \t")
+	return len(rest) == 0 || rest[0] == '#'
+}
+
+// normalizeYAML12VersionDirective rewrites valid `%YAML 1.2` directives in document directive
+// header positions (before `---`, at stream start or after `...`) to `%YAML 1.1` in-place on a
+// copy so go.yaml.in/yaml/v3 accepts valid YAML 1.2 files with identical byte offsets and line
+// numbers, while continuing to reject missing `---`, duplicate `%YAML`, `%YAML 2.0`, and malformed
+// trailing tokens.
+func normalizeYAML12VersionDirective(src []byte) ([]byte, bool) {
+	var out []byte
+	inDirectiveZone := true
+	changed := false
+
+	for offset := 0; offset < len(src); {
+		nl := bytes.IndexByte(src[offset:], '\n')
+		var lineEnd, nextOffset int
+		if nl < 0 {
+			lineEnd = len(src)
+			nextOffset = len(src)
+		} else {
+			lineEnd = offset + nl
+			nextOffset = lineEnd + 1
+		}
+		line := src[offset:lineEnd]
+		trimmed := bytes.TrimSpace(line)
+
+		if inDirectiveZone {
+			switch {
+			case len(trimmed) == 0 || trimmed[0] == '#':
+			case bytes.HasPrefix(line, []byte("%YAML")):
+				if major, minor, minorIdx, ok := parseYAMLVersionDirective(line); ok && major == "1" && minor == "2" {
+					if out == nil {
+						out = append([]byte(nil), src...)
+					}
+					out[offset+minorIdx] = '1'
+					changed = true
+				}
+			case bytes.HasPrefix(line, []byte("%TAG ")) || bytes.HasPrefix(line, []byte("%TAG\t")):
+			default:
+				inDirectiveZone = false
+			}
+		} else if isYAMLDocEndLine(line) {
+			inDirectiveZone = true
+		}
+
+		offset = nextOffset
+	}
+	if !changed {
+		return src, false
+	}
+	return out, true
+}
+
 // stripTrailingYAMLCommentOutsideJSONString strips a trailing YAML `# ...` comment from a
 // single line only when the `#` occurs outside JSON double-quoted strings and is preceded by
 // start-of-line or whitespace (` ` or `\t`).
@@ -807,6 +985,7 @@ func stripLeadingYAMLCommentsAndDocMarker(src []byte) ([]byte, int) {
 	skippedLines := 0
 	sawDocStart := false
 	sawDirective := false
+	sawYAMLDirective := false
 	for len(rest) > 0 {
 		nl := bytes.IndexByte(rest, '\n')
 		var line []byte
@@ -825,6 +1004,13 @@ func stripLeadingYAMLCommentsAndDocMarker(src []byte) ([]byte, int) {
 			continue
 		}
 		if !sawDocStart && hasYAMLDirectivePrefix(line) {
+			if bytes.HasPrefix(line, []byte("%YAML")) {
+				major, minor, _, ok := parseYAMLVersionDirective(line)
+				if !ok || sawYAMLDirective || major != "1" || (minor != "1" && minor != "2") {
+					return nil, skippedLines
+				}
+				sawYAMLDirective = true
+			}
 			sawDirective = true
 			if nl < 0 {
 				return nil, skippedLines
@@ -931,8 +1117,18 @@ func parseHardeningStructuredDocs(_ string, data []byte) ([]*yaml.Node, error) {
 		}
 		return nil, jErr
 	}
-	if normalized, changed := normalizeYAML12DoubleQuotedSlash(stripped); changed {
-		if nDocs, nErr := parseYAMLDocuments(normalized); nErr == nil {
+	candidate := stripped
+	changed := false
+	if normDir, dirChanged := normalizeYAML12VersionDirective(candidate); dirChanged {
+		candidate = normDir
+		changed = true
+	}
+	if normSlash, slashChanged := normalizeYAML12DoubleQuotedSlash(candidate); slashChanged {
+		candidate = normSlash
+		changed = true
+	}
+	if changed {
+		if nDocs, nErr := parseYAMLDocuments(candidate); nErr == nil {
 			return nDocs, nil
 		}
 	}

@@ -1152,6 +1152,12 @@ func inspectOpenAPI3ParamList(relPath string, root *yaml.Node, isOpenAPI31 bool,
 				exempts, fp, isTest)
 			continue
 		}
+		if _, hasKey := openAPI3ParamIdentityKey(param); !hasKey {
+			allStrict = false
+			emitWeakAPISchemaFinding(relPath, scopeLabel, fmt.Sprintf("param-unnamed[%d]", idx), maxLine(param.Line, parentLine), parentLine,
+				fmt.Sprintf("OpenAPI %s parameter omits `name` or `in` and cannot be proven strict", scopeLabel),
+				exempts, fp, isTest)
+		}
 		schemas := yamlMappingValuesExact(param, "schema")
 		contents := yamlMappingValuesExact(param, "content")
 		if len(schemas) == 0 && len(contents) == 0 {
@@ -1345,18 +1351,23 @@ func inspectSwagger2BodyParams(relPath string, root *yaml.Node, opLabel string, 
 						break
 					}
 				}
+				_, hasKey := openAPI3ParamIdentityKey(param)
 				if !isBody {
-					if checkUnresolvedRefs {
-						if _, hasKey := openAPI3ParamIdentityKey(param); !hasKey {
-							allStrict = false
-							emitWeakAPISchemaFinding(relPath, opLabel, fmt.Sprintf("param-unnamed[%d]", idx), maxLine(param.Line, opLine), opLine,
-								fmt.Sprintf("Swagger 2.0 operation %s parameter omits `name` or `in` and cannot be proven strict", opLabel),
-								exempts, fp, isTest)
-						}
+					if checkUnresolvedRefs && !hasKey {
+						allStrict = false
+						emitWeakAPISchemaFinding(relPath, opLabel, fmt.Sprintf("param-unnamed[%d]", idx), maxLine(param.Line, opLine), opLine,
+							fmt.Sprintf("Swagger 2.0 operation %s parameter omits `name` or `in` and cannot be proven strict", opLabel),
+							exempts, fp, isTest)
 					}
 					continue
 				}
 				hasBodyParam = true
+				if !hasKey {
+					allStrict = false
+					emitWeakAPISchemaFinding(relPath, opLabel, fmt.Sprintf("param-unnamed[%d]", idx), maxLine(param.Line, opLine), opLine,
+						fmt.Sprintf("Swagger 2.0 operation %s body parameter omits `name` and cannot be proven strict", opLabel),
+						exempts, fp, isTest)
+				}
 				schemas := yamlMappingValuesExact(param, "schema")
 				if len(schemas) == 0 {
 					allStrict = false
@@ -2479,6 +2490,7 @@ func inspectOpenAPI3ParamListForInventory(root, params *yaml.Node, isOpenAPI31 b
 		}
 		pk, hasKey := openAPI3ParamIdentityKey(param)
 		if !hasKey {
+			hasAnyFinding = true
 			unresolvedCount++
 		}
 		if openAPI3ParamHasFinding(root, param, isOpenAPI31) {
@@ -2603,17 +2615,18 @@ func inspectSwagger2OpBodyParamsForInventory(root *yaml.Node, holders []*yaml.No
 					continue
 				}
 				if !hasKey {
+					entry.hasAnyFinding = true
+					entry.hasBodyFinding = true
 					entry.unresolvedParamCount++
 					entry.hasUnresolvedParam = true
+				} else {
+					entry.swaggerBodySchemas++
 				}
 				schemas := yamlMappingValuesExact(p, "schema")
 				if len(schemas) == 0 {
 					entry.hasAnyFinding = true
 					entry.hasBodyFinding = true
 					continue
-				}
-				if hasKey {
-					entry.swaggerBodySchemas++
 				}
 				for _, schemaNode := range schemas {
 					if _, _, isWeak := findWeakOpenAPISchemaRoot(root, schemaNode, false); isWeak {

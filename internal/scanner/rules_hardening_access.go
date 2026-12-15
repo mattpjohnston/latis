@@ -1061,14 +1061,6 @@ func hclExprResolveForEachDetailed(expr *gotreesitter.Node, lang *gotreesitter.L
 	return nil, false, false
 }
 
-func hclExprResolveForEach(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope) ([]hclIterItem, bool) {
-	items, fullyResolved, ok := hclExprResolveForEachDetailed(expr, lang, src, scope)
-	if !ok || !fullyResolved {
-		return nil, false
-	}
-	return items, true
-}
-
 const (
 	hclInterpPlaceholder    = "__latis_tf_interp__"
 	hclScopedARNPlaceholder = "__latis_tf_scoped_arn__"
@@ -1192,6 +1184,9 @@ func isScopedInterpolatedARN(raw string) bool {
 	if res[0] == '*' || res[0] == '?' || res[0] == '/' || res[0] == ':' {
 		return false
 	}
+	if isWildcardCloudWatchLogGroupRes(svc, res) {
+		return false
+	}
 	// Reject bare-placeholder resource components without a concrete static prefix
 	// (e.g. `arn:aws:ec2:${var.region}:${var.account}:${var.res}`), while preserving
 	// the standard S3 bucket-object pattern `arn:aws:s3:::${var.bucket}/*` and CFN `!Sub "arn:aws:s3:::${BucketName}/*"`.
@@ -1214,6 +1209,18 @@ func isScopedInterpolatedARN(raw string) bool {
 		return svc == "s3" && region == "" && account == "" && len(rest) >= 2 && rest[0] == '/'
 	}
 	return true
+}
+
+func isWildcardCloudWatchLogGroupRes(svc, res string) bool {
+	if !strings.EqualFold(svc, "logs") {
+		return false
+	}
+	segs := strings.Split(res, ":")
+	if len(segs) < 2 || !strings.EqualFold(strings.TrimSpace(segs[0]), "log-group") {
+		return false
+	}
+	groupName := strings.TrimSpace(segs[1])
+	return groupName == "" || strings.Trim(groupName, "/") == "" || strings.ContainsAny(groupName, "*?")
 }
 
 func isWildcardAllResourcesARN(raw string) bool {
@@ -1246,6 +1253,9 @@ func isWildcardAllResourcesARN(raw string) bool {
 		return true
 	}
 	if res == "" || res[0] == '*' || res[0] == '?' || strings.Trim(res, "*/:?") == "" {
+		return true
+	}
+	if isWildcardCloudWatchLogGroupRes(svc, res) {
 		return true
 	}
 	// Treat trailing `:*` (or colon-separated trailing wildcard segments) as wildcard-all only when
@@ -1536,6 +1546,33 @@ func normalizeJSONDirectiveArtifacts(s string) string {
 	return string(out)
 }
 
+func hclTemplateIfStaticBool(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte, depth int) (bool, bool) {
+	if expr == nil || depth > 16 || expr.HasError() {
+		return false, false
+	}
+	n := expr
+	for n != nil {
+		t := n.Type(lang)
+		if (t == "expression" || t == "operation") && n.NamedChildCount() == 1 {
+			n = n.NamedChild(0)
+			continue
+		}
+		break
+	}
+	if n == nil || n.HasError() {
+		return false, false
+	}
+	if b, ok := hclExprStaticBool(n, lang, src); ok {
+		return b, true
+	}
+	if n.Type(lang) == "unary_operation" && n.ChildCount() == 2 && strings.TrimSpace(n.Child(0).Text(src)) == "!" {
+		if b, ok := hclTemplateIfStaticBool(n.Child(1), lang, src, depth+1); ok {
+			return !b, true
+		}
+	}
+	return false, false
+}
+
 func hclTemplateIfStaticCond(ifIntro *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (bool, bool) {
 	if ifIntro == nil {
 		return false, false
@@ -1543,10 +1580,245 @@ func hclTemplateIfStaticCond(ifIntro *gotreesitter.Node, lang *gotreesitter.Lang
 	for i := 0; i < ifIntro.NamedChildCount(); i++ {
 		ch := ifIntro.NamedChild(i)
 		if ch.Type(lang) == "expression" {
-			return hclExprStaticBool(ch, lang, src)
+			return hclTemplateIfStaticBool(ch, lang, src, 0)
 		}
 	}
 	return false, false
+}
+
+type hclNodeSpan struct {
+	start uint32
+	end   uint32
+}
+
+type hclDynTemplateIf struct {
+	span    hclNodeSpan
+	slotKey string
+	negated bool
+}
+
+func hclNodeContainsFunctionCall(node *gotreesitter.Node, lang *gotreesitter.Language, depth int) bool {
+	if node == nil || depth > 32 || node.HasError() {
+		return true
+	}
+	if node.Type(lang) == "function_call" {
+		return true
+	}
+	for i := 0; i < node.ChildCount(); i++ {
+		if hclNodeContainsFunctionCall(node.Child(i), lang, depth+1) {
+			return true
+		}
+	}
+	return false
+}
+
+func hclAppendCanonicalLeafTokens(node *gotreesitter.Node, lang *gotreesitter.Language, src []byte, out *[]string, depth int) {
+	if node == nil || depth > 32 || node.Type(lang) == "comment" {
+		return
+	}
+	if node.ChildCount() == 0 {
+		if node.Type(lang) == "template_literal" {
+			*out = append(*out, node.Text(src))
+			return
+		}
+		if tok := strings.TrimSpace(node.Text(src)); tok != "" {
+			*out = append(*out, tok)
+		}
+		return
+	}
+	for i := 0; i < node.ChildCount(); i++ {
+		hclAppendCanonicalLeafTokens(node.Child(i), lang, src, out, depth+1)
+	}
+}
+
+func hclNodesStaticBool(nodes []*gotreesitter.Node, lang *gotreesitter.Language, src []byte) (bool, bool) {
+	if len(nodes) == 1 {
+		return hclTemplateIfStaticBool(nodes[0], lang, src, 0)
+	}
+	return false, false
+}
+
+func hclTemplateIfCondSlotKey(ifIntro *gotreesitter.Node, lang *gotreesitter.Language, src []byte, forScope uint32) (slotKey string, negated, pure bool) {
+	if ifIntro == nil {
+		return "", false, false
+	}
+	var condExpr *gotreesitter.Node
+	for i := 0; i < ifIntro.NamedChildCount(); i++ {
+		ch := ifIntro.NamedChild(i)
+		if ch.Type(lang) == "expression" {
+			condExpr = ch
+			break
+		}
+	}
+	if condExpr == nil || condExpr.HasError() || hclNodeContainsFunctionCall(condExpr, lang, 0) {
+		return "", false, false
+	}
+
+	nodes := []*gotreesitter.Node{condExpr}
+	for step := 0; step < 16; step++ {
+		for len(nodes) == 1 {
+			t := nodes[0].Type(lang)
+			if (t == "expression" || t == "operation") && nodes[0].NamedChildCount() == 1 {
+				nodes = []*gotreesitter.Node{nodes[0].NamedChild(0)}
+				continue
+			}
+			break
+		}
+		if len(nodes) != 1 {
+			break
+		}
+		cur := nodes[0]
+		switch cur.Type(lang) {
+		case "unary_operation":
+			if cur.ChildCount() >= 2 && strings.TrimSpace(cur.Child(0).Text(src)) == "!" {
+				negated = !negated
+				next := make([]*gotreesitter.Node, 0, cur.ChildCount()-1)
+				for i := 1; i < cur.ChildCount(); i++ {
+					next = append(next, cur.Child(i))
+				}
+				nodes = next
+				continue
+			}
+		case "binary_operation":
+			opIdx := -1
+			opStr := ""
+			for i := 0; i < cur.ChildCount(); i++ {
+				ch := cur.Child(i)
+				if ch.IsNamed() {
+					continue
+				}
+				txt := strings.TrimSpace(ch.Text(src))
+				if txt == "==" || txt == "!=" {
+					opIdx = i
+					opStr = txt
+					break
+				}
+			}
+			if opIdx > 0 && opIdx+1 < cur.ChildCount() {
+				lhs := make([]*gotreesitter.Node, 0, opIdx)
+				for i := 0; i < opIdx; i++ {
+					lhs = append(lhs, cur.Child(i))
+				}
+				rhs := make([]*gotreesitter.Node, 0, cur.ChildCount()-opIdx-1)
+				for i := opIdx + 1; i < cur.ChildCount(); i++ {
+					rhs = append(rhs, cur.Child(i))
+				}
+				if b, ok := hclNodesStaticBool(rhs, lang, src); ok {
+					if (opStr == "==" && !b) || (opStr == "!=" && b) {
+						negated = !negated
+					}
+					nodes = lhs
+					continue
+				}
+				if b, ok := hclNodesStaticBool(lhs, lang, src); ok {
+					if (opStr == "==" && !b) || (opStr == "!=" && b) {
+						negated = !negated
+					}
+					nodes = rhs
+					continue
+				}
+				if opStr == "!=" {
+					negated = !negated
+					var toks []string
+					for _, ln := range lhs {
+						hclAppendCanonicalLeafTokens(ln, lang, src, &toks, 0)
+					}
+					toks = append(toks, "==")
+					for _, rn := range rhs {
+						hclAppendCanonicalLeafTokens(rn, lang, src, &toks, 0)
+					}
+					if len(toks) > 0 {
+						return fmt.Sprintf("%d:%s", forScope, strings.Join(toks, "\x00")), negated, true
+					}
+					return "", false, false
+				}
+			}
+		}
+		break
+	}
+
+	var toks []string
+	for _, n := range nodes {
+		hclAppendCanonicalLeafTokens(n, lang, src, &toks, 0)
+	}
+	if len(toks) == 0 {
+		return "", false, false
+	}
+	return fmt.Sprintf("%d:%s", forScope, strings.Join(toks, "\x00")), negated, true
+}
+
+func hclCollectDynamicTemplateIfs(tmpl *gotreesitter.Node, lang *gotreesitter.Language, src []byte) []hclDynTemplateIf {
+	const maxCollectedDynIfs = 256
+	var out []hclDynTemplateIf
+	var walk func(node *gotreesitter.Node, depth int, forScope uint32)
+	walk = func(node *gotreesitter.Node, depth int, forScope uint32) {
+		if node == nil || depth > 16 || len(out) >= maxCollectedDynIfs {
+			return
+		}
+		if node.Type(lang) == "template_directive" && node.NamedChildCount() == 1 {
+			inner := node.NamedChild(0)
+			switch inner.Type(lang) {
+			case "template_if":
+				var ifIntro *gotreesitter.Node
+				var thenNodes, elseNodes []*gotreesitter.Node
+				inElse := false
+				for j := 0; j < inner.ChildCount(); j++ {
+					part := inner.Child(j)
+					switch part.Type(lang) {
+					case "template_if_intro":
+						ifIntro = part
+					case "template_else_intro":
+						inElse = true
+					case "template_if_end":
+					default:
+						if inElse {
+							elseNodes = append(elseNodes, part)
+						} else {
+							thenNodes = append(thenNodes, part)
+						}
+					}
+				}
+				if condVal, isStatic := hclTemplateIfStaticCond(ifIntro, lang, src); isStatic {
+					branch := elseNodes
+					if condVal {
+						branch = thenNodes
+					}
+					for _, sub := range branch {
+						walk(sub, depth+1, forScope)
+					}
+					return
+				}
+				slotKey, negated, pure := hclTemplateIfCondSlotKey(ifIntro, lang, src, forScope)
+				if !pure {
+					slotKey = fmt.Sprintf("#%d", inner.StartByte())
+					negated = false
+				}
+				out = append(out, hclDynTemplateIf{
+					span:    hclNodeSpan{start: inner.StartByte(), end: inner.EndByte()},
+					slotKey: slotKey,
+					negated: negated,
+				})
+				for _, sub := range thenNodes {
+					walk(sub, depth+1, forScope)
+				}
+				for _, sub := range elseNodes {
+					walk(sub, depth+1, forScope)
+				}
+				return
+			case "template_for":
+				nextScope := inner.StartByte() + 1
+				for j := 0; j < inner.ChildCount(); j++ {
+					walk(inner.Child(j), depth+1, nextScope)
+				}
+				return
+			}
+		}
+		for i := 0; i < node.ChildCount(); i++ {
+			walk(node.Child(i), depth, forScope)
+		}
+	}
+	walk(tmpl, 0, 0)
+	return out
 }
 
 type hclTemplateDirectiveMode uint8
@@ -1591,7 +1863,7 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 		return nil, false, false, false
 	}
 
-	renderPass := func(dirMode hclTemplateDirectiveMode) (string, bool, bool, bool) {
+	renderPass := func(dirMode hclTemplateDirectiveMode, ifChoices map[hclNodeSpan]bool) (string, bool, bool, bool) {
 		isIndentedHeredoc := false
 		var out strings.Builder
 		inJSONString := false
@@ -1743,8 +2015,18 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 							out.WriteString(hclInterpPlaceholder)
 							return true
 						}
+						effectiveMode := dirMode
+						if ifChoices != nil {
+							if takeThen, hasChoice := ifChoices[hclNodeSpan{start: inner.StartByte(), end: inner.EndByte()}]; hasChoice {
+								if takeThen {
+									effectiveMode = hclTemplateDirThenOnly
+								} else {
+									effectiveMode = hclTemplateDirElseOnly
+								}
+							}
+						}
 						if inJSONString {
-							switch dirMode {
+							switch effectiveMode {
 							case hclTemplateDirThenOnly, hclTemplateDirIncludeBoth:
 								if _, okT := renderSlice(thenNodes); !okT {
 									return false
@@ -1760,7 +2042,7 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 						}
 						if inValuePos {
 							beforeLen := out.Len()
-							switch dirMode {
+							switch effectiveMode {
 							case hclTemplateDirThenOnly, hclTemplateDirIncludeBoth:
 								if _, okT := renderSlice(thenNodes); !okT {
 									return false
@@ -1786,7 +2068,7 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 							}
 							return true
 						}
-						switch dirMode {
+						switch effectiveMode {
 						case hclTemplateDirOmitAll:
 							out.WriteByte(' ')
 							return true
@@ -1882,19 +2164,19 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 	}
 
 	if !forJSON {
-		res, interp, dir, passOK := renderPass(hclTemplateDirIncludeBoth)
+		res, interp, dir, passOK := renderPass(hclTemplateDirIncludeBoth, nil)
 		if !passOK {
 			return nil, false, false, false
 		}
 		return []string{res}, interp, dir, true
 	}
 
-	firstRes, firstInterp, firstDir, firstOK := renderPass(hclTemplateDirThenOnly)
+	firstRes, firstInterp, firstDir, firstOK := renderPass(hclTemplateDirThenOnly, nil)
 	if firstOK && !firstDir {
 		return []string{firstRes}, firstInterp, false, true
 	}
 
-	seen := make(map[string]bool, 4)
+	seen := make(map[string]bool, 16)
 	var validOut []string
 	var fallbackOut string
 	hasFallback := false
@@ -1915,14 +2197,65 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 			validOut = append(validOut, res)
 		}
 	}
-	addCandidate(firstRes, firstInterp, firstDir, firstOK)
-	for _, mode := range []hclTemplateDirectiveMode{
-		hclTemplateDirElseOnly,
-		hclTemplateDirIncludeBoth,
-		hclTemplateDirOmitAll,
-	} {
-		r, interp, dir, passOK := renderPass(mode)
-		addCandidate(r, interp, dir, passOK)
+
+	dynIfs := hclCollectDynamicTemplateIfs(tmpl, lang, src)
+	slotIdx := make(map[string]int, len(dynIfs))
+	slotCount := 0
+	for _, d := range dynIfs {
+		if _, exists := slotIdx[d.slotKey]; !exists {
+			slotIdx[d.slotKey] = slotCount
+			slotCount++
+		}
+	}
+
+	const maxExactTemplateIfSlots = 4
+	switch {
+	case slotCount == 0:
+		addCandidate(firstRes, firstInterp, firstDir, firstOK)
+		for _, mode := range []hclTemplateDirectiveMode{
+			hclTemplateDirElseOnly,
+			hclTemplateDirIncludeBoth,
+			hclTemplateDirOmitAll,
+		} {
+			r, interp, dir, passOK := renderPass(mode, nil)
+			addCandidate(r, interp, dir, passOK)
+		}
+	case slotCount <= maxExactTemplateIfSlots:
+		totalMasks := 1 << slotCount
+		for mask := 0; mask < totalMasks; mask++ {
+			choices := make(map[hclNodeSpan]bool, len(dynIfs))
+			for _, d := range dynIfs {
+				slotVal := (mask & (1 << slotIdx[d.slotKey])) != 0
+				choices[d.span] = slotVal != d.negated
+			}
+			r, interp, dir, passOK := renderPass(hclTemplateDirThenOnly, choices)
+			addCandidate(r, interp, dir, passOK)
+		}
+		rOmit, interpOmit, dirOmit, passOKOmit := renderPass(hclTemplateDirOmitAll, nil)
+		addCandidate(rOmit, interpOmit, dirOmit, passOKOmit)
+		if len(validOut) == 0 {
+			addCandidate(firstRes, firstInterp, firstDir, firstOK)
+			rBoth, interpBoth, dirBoth, passOKBoth := renderPass(hclTemplateDirIncludeBoth, nil)
+			addCandidate(rBoth, interpBoth, dirBoth, passOKBoth)
+		}
+	default:
+		for _, baseVal := range []bool{true, false} {
+			choices := make(map[hclNodeSpan]bool, len(dynIfs))
+			for _, d := range dynIfs {
+				choices[d.span] = baseVal != d.negated
+			}
+			r, interp, dir, passOK := renderPass(hclTemplateDirThenOnly, choices)
+			addCandidate(r, interp, dir, passOK)
+		}
+		addCandidate(firstRes, firstInterp, firstDir, firstOK)
+		for _, mode := range []hclTemplateDirectiveMode{
+			hclTemplateDirElseOnly,
+			hclTemplateDirIncludeBoth,
+			hclTemplateDirOmitAll,
+		} {
+			r, interp, dir, passOK := renderPass(mode, nil)
+			addCandidate(r, interp, dir, passOK)
+		}
 	}
 	if len(validOut) > 0 {
 		return validOut, anyInterp, anyDir, true
@@ -4449,7 +4782,7 @@ func scanCFNYAMLAccessHardening(relPath string, docs []*yaml.Node, exempts *file
 							continue
 						}
 						for idx, elem := range polListNode.Content {
-							entries, entryResolved := expandCFNYAMLIfNodes(root, elem, make(map[*yaml.Node]bool), 0)
+							entries, entryResolved := expandCFNYAMLIfNodes(root, elem, make(map[*yaml.Node]bool), 1)
 							if !entryResolved {
 								inlineUnresolved = true
 							}
@@ -4799,8 +5132,19 @@ func cfnYAMLAccessExtractIf(node *yaml.Node) (condName string, trueBranch, false
 }
 
 func expandCFNYAMLIfNodes(root, node *yaml.Node, active map[*yaml.Node]bool, depth int) (nodes []*yaml.Node, resolved bool) {
+	visits := 0
+	return expandCFNYAMLIfNodesBounded(root, node, active, depth, &visits)
+}
+
+func expandCFNYAMLIfNodesBounded(root, node *yaml.Node, active map[*yaml.Node]bool, depth int, visits *int) (nodes []*yaml.Node, resolved bool) {
 	if node == nil {
 		return nil, true
+	}
+	if visits != nil {
+		*visits++
+		if *visits > maxScannerYAMLNodeVisits {
+			return nil, false
+		}
 	}
 	if depth > maxHardeningYAMLDepth {
 		return nil, false
@@ -4811,7 +5155,7 @@ func expandCFNYAMLIfNodes(root, node *yaml.Node, active map[*yaml.Node]bool, dep
 		}
 		active[node.Alias] = true
 		defer delete(active, node.Alias)
-		return expandCFNYAMLIfNodes(root, node.Alias, active, depth+1)
+		return expandCFNYAMLIfNodesBounded(root, node.Alias, active, depth+1, visits)
 	}
 	if cfnYAMLAccessIsNoValue(node) {
 		return nil, true
@@ -4819,12 +5163,12 @@ func expandCFNYAMLIfNodes(root, node *yaml.Node, active map[*yaml.Node]bool, dep
 	if condName, trueBr, falseBr, isIf := cfnYAMLAccessExtractIf(node); isIf {
 		switch evalCFNYAMLAccessConditionName(root, condName) {
 		case cfnCondTrue:
-			return expandCFNYAMLIfNodes(root, trueBr, active, depth+1)
+			return expandCFNYAMLIfNodesBounded(root, trueBr, active, depth+1, visits)
 		case cfnCondFalse:
-			return expandCFNYAMLIfNodes(root, falseBr, active, depth+1)
+			return expandCFNYAMLIfNodesBounded(root, falseBr, active, depth+1, visits)
 		default:
-			tNodes, _ := expandCFNYAMLIfNodes(root, trueBr, active, depth+1)
-			fNodes, _ := expandCFNYAMLIfNodes(root, falseBr, active, depth+1)
+			tNodes, _ := expandCFNYAMLIfNodesBounded(root, trueBr, active, depth+1, visits)
+			fNodes, _ := expandCFNYAMLIfNodesBounded(root, falseBr, active, depth+1, visits)
 			out := make([]*yaml.Node, 0, len(tNodes)+len(fNodes))
 			out = append(out, tNodes...)
 			out = append(out, fNodes...)
@@ -4854,10 +5198,6 @@ func cfnYAMLPolicyNodeHasIfStatement(stmtNode *yaml.Node) bool {
 		}
 	}
 	return false
-}
-
-func evalCFNYAMLIAMPolicyNode(relPath, label string, parentLine int, polNode *yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
-	evalCFNYAMLIAMPolicyNodeWithRoot(relPath, label, parentLine, nil, polNode, exempts, fp, isTest, allowPositive)
 }
 
 func evalCFNYAMLIAMPolicyNodeWithRoot(relPath, label string, parentLine int, root, polNode *yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) (hadFinding, hasUnresolved bool) {
@@ -4924,8 +5264,14 @@ func evalCFNYAMLIAMPolicyNodeWithRoot(relPath, label string, parentLine int, roo
 		}
 
 		hasIntrinsic := false
+		yamlBudgetExceeded := false
+		yamlVisits := 0
 		dupKeys := yamlNodeHasDuplicateKeys(pn)
-		doc := yamlNodeToAny(pn, make(map[*yaml.Node]bool), 0, &hasIntrinsic)
+		doc := yamlNodeToAnyWithBudget(pn, make(map[*yaml.Node]bool), 0, &hasIntrinsic, &yamlVisits, &yamlBudgetExceeded)
+		if yamlBudgetExceeded {
+			hasUnresolved = true
+			continue
+		}
 		docMap, okMap := doc.(map[string]any)
 		if !okMap {
 			hasUnresolved = true
@@ -4946,12 +5292,16 @@ func evalCFNYAMLIAMPolicyNodeWithRoot(relPath, label string, parentLine int, roo
 		}
 		stmtBranchResolved := true
 		if stmtNode != nil && cfnYAMLPolicyNodeHasIfStatement(stmtNode) {
-			stmtNodes, topStmtRes := expandCFNYAMLIfNodes(root, stmtNode, make(map[*yaml.Node]bool), 0)
+			stmtNodes, topStmtRes := expandCFNYAMLIfNodes(root, stmtNode, make(map[*yaml.Node]bool), 1)
 			if !topStmtRes {
 				stmtBranchResolved = false
 			}
 			var expandedStmts []any
 			for _, sb := range stmtNodes {
+				if yamlBudgetExceeded {
+					stmtBranchResolved = false
+					break
+				}
 				sb = resolveYAMLAlias(sb)
 				if sb == nil {
 					stmtBranchResolved = false
@@ -4959,20 +5309,28 @@ func evalCFNYAMLIAMPolicyNodeWithRoot(relPath, label string, parentLine int, roo
 				}
 				if sb.Kind == yaml.SequenceNode {
 					for _, elem := range sb.Content {
-						elNodes, elRes := expandCFNYAMLIfNodes(root, elem, make(map[*yaml.Node]bool), 0)
+						if yamlBudgetExceeded {
+							stmtBranchResolved = false
+							break
+						}
+						elNodes, elRes := expandCFNYAMLIfNodes(root, elem, make(map[*yaml.Node]bool), 2)
 						if !elRes {
 							stmtBranchResolved = false
 						}
 						for _, en := range elNodes {
-							expandedStmts = append(expandedStmts, yamlNodeToAny(en, make(map[*yaml.Node]bool), 0, &hasIntrinsic))
+							expandedStmts = append(expandedStmts, yamlNodeToAnyWithBudget(en, make(map[*yaml.Node]bool), 0, &hasIntrinsic, &yamlVisits, &yamlBudgetExceeded))
+							if yamlBudgetExceeded {
+								stmtBranchResolved = false
+								break
+							}
 						}
 					}
 				} else {
-					expandedStmts = append(expandedStmts, yamlNodeToAny(sb, make(map[*yaml.Node]bool), 0, &hasIntrinsic))
+					expandedStmts = append(expandedStmts, yamlNodeToAnyWithBudget(sb, make(map[*yaml.Node]bool), 0, &hasIntrinsic, &yamlVisits, &yamlBudgetExceeded))
 				}
 			}
 			docMap[stmtKey] = expandedStmts
-			if !stmtBranchResolved {
+			if !stmtBranchResolved || yamlBudgetExceeded {
 				hasUnresolved = true
 				branchAllowPos = false
 			}
@@ -4997,8 +5355,14 @@ func evalCFNYAMLIAMPolicyNodeWithRoot(relPath, label string, parentLine int, roo
 	return hadFinding, hasUnresolved
 }
 
-func yamlNodeToAny(node *yaml.Node, active map[*yaml.Node]bool, depth int, hasIntrinsic *bool) any {
+func yamlNodeToAnyWithBudget(node *yaml.Node, active map[*yaml.Node]bool, depth int, hasIntrinsic *bool, visits *int, budgetExceeded *bool) any {
 	if node == nil || depth > maxHardeningYAMLDepth {
+		return nil
+	}
+	if !envoyAccessConsumeVisit(visits, budgetExceeded) {
+		if hasIntrinsic != nil {
+			*hasIntrinsic = true
+		}
 		return nil
 	}
 	if node.Kind == yaml.AliasNode && node.Alias != nil {
@@ -5007,7 +5371,7 @@ func yamlNodeToAny(node *yaml.Node, active map[*yaml.Node]bool, depth int, hasIn
 		}
 		active[node.Alias] = true
 		defer delete(active, node.Alias)
-		return yamlNodeToAny(node.Alias, active, depth+1, hasIntrinsic)
+		return yamlNodeToAnyWithBudget(node.Alias, active, depth+1, hasIntrinsic, visits, budgetExceeded)
 	}
 	if isCFNIntrinsicTag(node.Tag) || isCFNIntrinsicMapNode(node) {
 		if hasIntrinsic != nil {
@@ -5018,23 +5382,29 @@ func yamlNodeToAny(node *yaml.Node, active map[*yaml.Node]bool, depth int, hasIn
 	switch node.Kind {
 	case yaml.DocumentNode:
 		if len(node.Content) > 0 {
-			return yamlNodeToAny(node.Content[0], active, depth+1, hasIntrinsic)
+			return yamlNodeToAnyWithBudget(node.Content[0], active, depth+1, hasIntrinsic, visits, budgetExceeded)
 		}
 		return nil
 	case yaml.MappingNode:
 		out := make(map[string]any, len(node.Content)/2)
 		for i := 0; i+1 < len(node.Content); i += 2 {
+			if budgetExceeded != nil && *budgetExceeded {
+				return nil
+			}
 			k := resolveYAMLAlias(node.Content[i])
 			if k == nil || k.Kind != yaml.ScalarNode {
 				continue
 			}
-			out[k.Value] = yamlNodeToAny(node.Content[i+1], active, depth+1, hasIntrinsic)
+			out[k.Value] = yamlNodeToAnyWithBudget(node.Content[i+1], active, depth+1, hasIntrinsic, visits, budgetExceeded)
 		}
 		return out
 	case yaml.SequenceNode:
 		out := make([]any, 0, len(node.Content))
 		for _, ch := range node.Content {
-			out = append(out, yamlNodeToAny(ch, active, depth+1, hasIntrinsic))
+			if budgetExceeded != nil && *budgetExceeded {
+				return nil
+			}
+			out = append(out, yamlNodeToAnyWithBudget(ch, active, depth+1, hasIntrinsic, visits, budgetExceeded))
 		}
 		return out
 	case yaml.ScalarNode:
@@ -5612,18 +5982,164 @@ func extractNginxLocationPath(args []string) string {
 
 // --- Envoy Pillar 4: DownstreamTlsContext mTLS & jwt_authn / ext_authz ---
 
+func envoyAccessConsumeVisit(visits *int, budgetExceeded *bool) bool {
+	if budgetExceeded != nil && *budgetExceeded {
+		return false
+	}
+	if visits != nil {
+		*visits++
+		if *visits > maxScannerYAMLNodeVisits {
+			if budgetExceeded != nil {
+				*budgetExceeded = true
+			}
+			return false
+		}
+	}
+	return true
+}
+
+func yamlDocHasEnvoyAccessAST(root *yaml.Node) bool {
+	if root == nil {
+		return false
+	}
+	if root.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(root.Content); i += 2 {
+			k := resolveYAMLAlias(root.Content[i])
+			if k != nil && k.Kind == yaml.ScalarNode {
+				switch strings.ToLower(strings.TrimSpace(k.Value)) {
+				case "static_resources", "staticresources",
+					"dynamic_resources", "dynamicresources",
+					"admin", "listeners",
+					"filter_chains", "filterchains",
+					"http_filters", "httpfilters",
+					"downstream_tls_context", "downstreamtlscontext",
+					"common_tls_context", "commontlscontext",
+					"require_client_certificate", "requireclientcertificate":
+					return true
+				}
+			}
+		}
+	}
+	visited := make(map[*yaml.Node]bool)
+	var walk func(n *yaml.Node, depth int) bool
+	walk = func(n *yaml.Node, depth int) bool {
+		n = resolveYAMLAlias(n)
+		if n == nil || depth > maxHardeningYAMLDepth || visited[n] || len(visited) >= maxScannerYAMLNodeVisits {
+			return false
+		}
+		visited[n] = true
+		switch n.Kind {
+		case yaml.DocumentNode, yaml.SequenceNode:
+			for _, ch := range n.Content {
+				if walk(ch, depth+1) {
+					return true
+				}
+			}
+		case yaml.MappingNode:
+			if isEnvoyHCMNode(n) || findEnvoyRequireClientCert(n) != nil {
+				return true
+			}
+			for i := 0; i+1 < len(n.Content); i += 2 {
+				k := resolveYAMLAlias(n.Content[i])
+				v := resolveYAMLAlias(n.Content[i+1])
+				if k != nil && k.Kind == yaml.ScalarNode {
+					switch strings.ToLower(strings.TrimSpace(k.Value)) {
+					case "static_resources", "staticresources",
+						"dynamic_resources", "dynamicresources",
+						"filter_chains", "filterchains",
+						"http_filters", "httpfilters",
+						"downstream_tls_context", "downstreamtlscontext",
+						"common_tls_context", "commontlscontext",
+						"require_client_certificate", "requireclientcertificate":
+						return true
+					case "@type":
+						if tv, ok := yamlPlainStringScalar(v); ok {
+							tl := strings.ToLower(tv)
+							if strings.Contains(tl, "envoy.extensions.") ||
+								strings.Contains(tl, "envoy.config.") ||
+								strings.Contains(tl, "httpconnectionmanager") ||
+								strings.Contains(tl, "downstreamtlscontext") {
+								return true
+							}
+						}
+					}
+				}
+				if walk(v, depth+1) {
+					return true
+				}
+			}
+		default:
+		}
+		return false
+	}
+	return walk(root, 0)
+}
+
 func scanEnvoyAccessHardening(relPath string, docs []*yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) {
+	type docResult struct {
+		findings []model.Finding
+		controls []string
+		hasWeak  bool
+	}
+	var results []docResult
+	anyBudgetExceeded := false
 	seenListeners := make(map[string]int)
-	for _, doc := range docs {
+
+	for docIdx, doc := range docs {
 		root := unwrapYAMLDocument(doc)
 		if root == nil || root.Kind != yaml.MappingNode {
+			continue
+		}
+		if !yamlDocHasEnvoyAccessAST(root) {
 			continue
 		}
 		allowPositive := !yamlNodeHasDuplicateKeys(root)
 		active := make(map[*yaml.Node]bool)
 		ctxIdx := 0
 		authIdx := 0
-		walkEnvoyAccessNode(relPath, root, 0, active, nil, &ctxIdx, &authIdx, "", seenListeners, exempts, fp, isTest, allowPositive)
+		visits := 0
+		budgetExceeded := false
+		var docFP model.FilePosture
+		walkEnvoyAccessNode(relPath, root, 0, active, nil, &ctxIdx, &authIdx, "", seenListeners, exempts, &docFP, isTest, allowPositive, &visits, &budgetExceeded)
+		if budgetExceeded {
+			anyBudgetExceeded = true
+			lineNo := maxLine(root.Line, 1)
+			exempt, exemptNote := lookupExemptionLines(exempts, lineNo, root.Line)
+			results = append(results, docResult{
+				hasWeak: true,
+				findings: []model.Finding{{
+					Fingerprint: policy.Fingerprint(policy.RuleHardeningAccess, relPath, fmt.Sprintf("envoy-access:yaml-budget-exceeded:%d", docIdx)),
+					RuleID:      policy.RuleHardeningAccess,
+					File:        relPath,
+					Line:        lineNo,
+					Message:     fmt.Sprintf("Envoy configuration YAML document #%d exceeded the maximum node visit budget (%d) during access-control analysis (possible alias expansion bomb); failing closed", docIdx+1, maxScannerYAMLNodeVisits),
+					Remediation: "Remove deeply nested or exponentially expanding YAML anchors/aliases so Envoy access-control configuration can be verified deterministically.",
+					Severity:    model.SeverityError,
+					Posture:     model.PostureQuantumVulnerable,
+					Exempted:    exempt,
+					ExemptNote:  exemptNote,
+					IsTest:      isTest,
+				}},
+			})
+			continue
+		}
+		results = append(results, docResult{
+			findings: docFP.Findings,
+			controls: docFP.Hardening.AuthControls,
+			hasWeak:  docFP.Hardening.HasWeakAccessControl,
+		})
+	}
+
+	for _, r := range results {
+		fp.Findings = append(fp.Findings, r.findings...)
+		if r.hasWeak {
+			fp.Hardening.HasWeakAccessControl = true
+		}
+		if !anyBudgetExceeded {
+			for _, ctrl := range r.controls {
+				fp.Hardening.AddAuthControl(ctrl)
+			}
+		}
 	}
 }
 
@@ -5785,8 +6301,8 @@ func findEnvoyAcceptUntrustedNode(tlsCtx *yaml.Node) *yaml.Node {
 	return nil
 }
 
-func walkEnvoyAccessNode(relPath string, node *yaml.Node, depth int, active map[*yaml.Node]bool, skipHCM *yaml.Node, ctxIdx, authIdx *int, listenerKey string, seenListeners map[string]int, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
-	if node == nil || depth > maxHardeningYAMLDepth {
+func walkEnvoyAccessNode(relPath string, node *yaml.Node, depth int, active map[*yaml.Node]bool, skipHCM *yaml.Node, ctxIdx, authIdx *int, listenerKey string, seenListeners map[string]int, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool, visits *int, budgetExceeded *bool) {
+	if node == nil || !envoyAccessConsumeVisit(visits, budgetExceeded) || depth > maxHardeningYAMLDepth {
 		return
 	}
 	if node.Kind == yaml.AliasNode && node.Alias != nil {
@@ -5795,14 +6311,17 @@ func walkEnvoyAccessNode(relPath string, node *yaml.Node, depth int, active map[
 		}
 		active[node.Alias] = true
 		defer delete(active, node.Alias)
-		walkEnvoyAccessNode(relPath, node.Alias, depth+1, active, skipHCM, ctxIdx, authIdx, listenerKey, seenListeners, exempts, fp, isTest, allowPositive)
+		walkEnvoyAccessNode(relPath, node.Alias, depth+1, active, skipHCM, ctxIdx, authIdx, listenerKey, seenListeners, exempts, fp, isTest, allowPositive, visits, budgetExceeded)
 		return
 	}
 
 	switch node.Kind {
 	case yaml.DocumentNode, yaml.SequenceNode:
 		for _, ch := range node.Content {
-			walkEnvoyAccessNode(relPath, ch, depth+1, active, nil, ctxIdx, authIdx, listenerKey, seenListeners, exempts, fp, isTest, allowPositive)
+			if budgetExceeded != nil && *budgetExceeded {
+				return
+			}
+			walkEnvoyAccessNode(relPath, ch, depth+1, active, nil, ctxIdx, authIdx, listenerKey, seenListeners, exempts, fp, isTest, allowPositive, visits, budgetExceeded)
 		}
 	case yaml.MappingNode:
 		// Detect Envoy jwt_authn or ext_authz strictly inside HttpConnectionManager http_filters,
@@ -5811,7 +6330,10 @@ func walkEnvoyAccessNode(relPath string, node *yaml.Node, depth int, active map[
 		var skipChildHCM *yaml.Node
 		if isEnvoyHCMNode(node) {
 			if cfg := envoyHCMConfigNode(node); cfg != nil && node != skipHCM {
-				inspectEnvoyHCMAccess(node, authIdx, listenerKey, fp, allowPositive)
+				inspectEnvoyHCMAccess(node, authIdx, listenerKey, fp, allowPositive, visits, budgetExceeded)
+				if budgetExceeded != nil && *budgetExceeded {
+					return
+				}
 				if cfg != node {
 					skipChildHCM = cfg
 				}
@@ -5869,27 +6391,54 @@ func walkEnvoyAccessNode(relPath string, node *yaml.Node, depth int, active map[
 		}
 
 		for i := 0; i+1 < len(node.Content); i += 2 {
+			if budgetExceeded != nil && *budgetExceeded {
+				return
+			}
 			k := resolveYAMLAlias(node.Content[i])
-			v := resolveYAMLAlias(node.Content[i+1])
+			rawV := node.Content[i+1]
+			v := resolveYAMLAlias(rawV)
 			if k != nil && k.Kind == yaml.ScalarNode && v != nil && v.Kind == yaml.SequenceNode {
-				switch strings.ToLower(strings.TrimSpace(k.Value)) {
-				case "listeners":
-					for idx, elem := range v.Content {
-						lKey := nextEnvoyAccessListenerKey(resolveYAMLAlias(elem), idx, seenListeners)
-						walkEnvoyAccessNode(relPath, elem, depth+1, active, nil, ctxIdx, authIdx, lKey, seenListeners, exempts, fp, isTest, allowPositive)
-					}
-					continue
-				case "filter_chains", "filterchains":
-					for idx, elem := range v.Content {
-						chainKey := listenerKey
-						if idx > 0 {
-							if chainKey != "" {
-								chainKey = fmt.Sprintf("%s#fc%d", chainKey, idx)
-							} else {
-								chainKey = fmt.Sprintf("fc%d", idx)
-							}
+				kl := strings.ToLower(strings.TrimSpace(k.Value))
+				if kl == "listeners" || kl == "filter_chains" || kl == "filterchains" {
+					if rawV.Kind == yaml.AliasNode && rawV.Alias != nil {
+						if active[rawV.Alias] {
+							continue
 						}
-						walkEnvoyAccessNode(relPath, elem, depth+1, active, nil, ctxIdx, authIdx, chainKey, seenListeners, exempts, fp, isTest, allowPositive)
+						active[rawV.Alias] = true
+					}
+					switch kl {
+					case "listeners":
+						for idx, elem := range v.Content {
+							if budgetExceeded != nil && *budgetExceeded {
+								if rawV.Kind == yaml.AliasNode && rawV.Alias != nil {
+									delete(active, rawV.Alias)
+								}
+								return
+							}
+							lKey := nextEnvoyAccessListenerKey(resolveYAMLAlias(elem), idx, seenListeners)
+							walkEnvoyAccessNode(relPath, elem, depth+1, active, nil, ctxIdx, authIdx, lKey, seenListeners, exempts, fp, isTest, allowPositive, visits, budgetExceeded)
+						}
+					case "filter_chains", "filterchains":
+						for idx, elem := range v.Content {
+							if budgetExceeded != nil && *budgetExceeded {
+								if rawV.Kind == yaml.AliasNode && rawV.Alias != nil {
+									delete(active, rawV.Alias)
+								}
+								return
+							}
+							chainKey := listenerKey
+							if idx > 0 {
+								if chainKey != "" {
+									chainKey = fmt.Sprintf("%s#fc%d", chainKey, idx)
+								} else {
+									chainKey = fmt.Sprintf("fc%d", idx)
+								}
+							}
+							walkEnvoyAccessNode(relPath, elem, depth+1, active, nil, ctxIdx, authIdx, chainKey, seenListeners, exempts, fp, isTest, allowPositive, visits, budgetExceeded)
+						}
+					}
+					if rawV.Kind == yaml.AliasNode && rawV.Alias != nil {
+						delete(active, rawV.Alias)
 					}
 					continue
 				}
@@ -5901,7 +6450,7 @@ func walkEnvoyAccessNode(relPath string, node *yaml.Node, depth int, active map[
 					nextSkip = skipChildHCM
 				}
 			}
-			walkEnvoyAccessNode(relPath, node.Content[i+1], depth+1, active, nextSkip, ctxIdx, authIdx, listenerKey, seenListeners, exempts, fp, isTest, allowPositive)
+			walkEnvoyAccessNode(relPath, rawV, depth+1, active, nextSkip, ctxIdx, authIdx, listenerKey, seenListeners, exempts, fp, isTest, allowPositive, visits, budgetExceeded)
 		}
 	case yaml.ScalarNode, yaml.AliasNode:
 	}
@@ -5996,8 +6545,8 @@ func envoyAuthFilterTypedConfig(m *yaml.Node) (*yaml.Node, string) {
 	return nil, ""
 }
 
-func inspectEnvoyHCMAccess(hcmNode *yaml.Node, authIdx *int, listenerKey string, fp *model.FilePosture, allowPositive bool) {
-	if !allowPositive || hcmNode == nil {
+func inspectEnvoyHCMAccess(hcmNode *yaml.Node, authIdx *int, listenerKey string, fp *model.FilePosture, allowPositive bool, visits *int, budgetExceeded *bool) {
+	if !allowPositive || hcmNode == nil || (budgetExceeded != nil && *budgetExceeded) {
 		return
 	}
 	cfg := hcmNode
@@ -6017,6 +6566,9 @@ func inspectEnvoyHCMAccess(hcmNode *yaml.Node, authIdx *int, listenerKey string,
 		return
 	}
 	for _, elem := range httpFilters.Content {
+		if !envoyAccessConsumeVisit(visits, budgetExceeded) {
+			return
+		}
 		f := resolveYAMLAlias(elem)
 		if f == nil || f.Kind != yaml.MappingNode {
 			continue
@@ -6024,13 +6576,19 @@ func inspectEnvoyHCMAccess(hcmNode *yaml.Node, authIdx *int, listenerKey string,
 		if isEnvoyAuthTerminalRouterFilter(f) {
 			break
 		}
-		authKind := envoyAuthFilterKind(f)
+		authKind := envoyAuthFilterKindWithBudget(f, visits, budgetExceeded)
+		if budgetExceeded != nil && *budgetExceeded {
+			return
+		}
 		if authKind == "" {
 			continue
 		}
 		filterName, _ := yamlPlainStringScalar(yamlMappingValue(f, "name"))
 		filterName = strings.ToLower(strings.TrimSpace(filterName))
-		if !envoyHCMAuthFilterEffectiveForNode(cfg, f, filterName, authKind) {
+		if !envoyHCMAuthFilterEffectiveForNodeWithBudget(cfg, f, filterName, authKind, visits, budgetExceeded) {
+			if budgetExceeded != nil && *budgetExceeded {
+				return
+			}
 			continue
 		}
 		*authIdx++
@@ -6075,6 +6633,16 @@ func envoyClusterWeightIsZero(cl *yaml.Node) bool {
 }
 
 func envoyHCMAuthFilterEffectiveForNode(cfg, filterNode *yaml.Node, filterName, authKind string) bool {
+	visits := 0
+	budgetExceeded := false
+	ok := envoyHCMAuthFilterEffectiveForNodeWithBudget(cfg, filterNode, filterName, authKind, &visits, &budgetExceeded)
+	return ok && !budgetExceeded
+}
+
+func envoyHCMAuthFilterEffectiveForNodeWithBudget(cfg, filterNode *yaml.Node, filterName, authKind string, visits *int, budgetExceeded *bool) bool {
+	if !envoyAccessConsumeVisit(visits, budgetExceeded) {
+		return false
+	}
 	if cfg == nil || cfg.Kind != yaml.MappingNode {
 		return true
 	}
@@ -6083,8 +6651,8 @@ func envoyHCMAuthFilterEffectiveForNode(cfg, filterNode *yaml.Node, filterName, 
 	var enforcingReqMap map[string]bool
 	if authKind == "jwt" {
 		tc, _ := envoyAuthFilterTypedConfig(filterNode)
-		info := analyzeEnvoyJWTConfig(tc)
-		if !info.valid {
+		info := analyzeEnvoyJWTConfig(tc, visits, budgetExceeded)
+		if (budgetExceeded != nil && *budgetExceeded) || !info.valid {
 			return false
 		}
 		enforcingReqMap = info.enforcingReqMap
@@ -6100,17 +6668,26 @@ func envoyHCMAuthFilterEffectiveForNode(cfg, filterNode *yaml.Node, filterName, 
 		if pfc == nil {
 			return parent, true
 		}
+		if !envoyAccessConsumeVisit(visits, budgetExceeded) {
+			return envoyAuthRouteState{weakened: true}, false
+		}
 		if yamlNodeHasDuplicateKeys(pfc) {
 			return envoyAuthRouteState{weakened: true}, false
 		}
-		entries := lookupEnvoyAuthPerFilterEntries(pfc, filterName, authKind)
+		entries := lookupEnvoyAuthPerFilterEntries(pfc, filterName, authKind, visits, budgetExceeded)
+		if budgetExceeded != nil && *budgetExceeded {
+			return envoyAuthRouteState{weakened: true}, false
+		}
 		if len(entries) == 0 {
 			return parent, true
 		}
 		if len(entries) > 1 {
 			return envoyAuthRouteState{weakened: true}, false
 		}
-		eff := evalEnvoyAuthPerFilterEntry(entries[0], authKind, enforcingReqMap, 0)
+		eff := evalEnvoyAuthPerFilterEntry(entries[0], authKind, enforcingReqMap, 0, visits, budgetExceeded)
+		if budgetExceeded != nil && *budgetExceeded {
+			return envoyAuthRouteState{weakened: true}, false
+		}
 		switch eff {
 		case envoyAuthOverrideWeakens:
 			return envoyAuthRouteState{weakened: true, hasReqName: false}, true
@@ -6161,6 +6738,9 @@ func envoyHCMAuthFilterEffectiveForNode(cfg, filterNode *yaml.Node, filterName, 
 	}
 
 	for _, vhElem := range vhosts.Content {
+		if !envoyAccessConsumeVisit(visits, budgetExceeded) {
+			return false
+		}
 		vh := resolveYAMLAlias(vhElem)
 		if vh == nil || vh.Kind != yaml.MappingNode {
 			if needsPerRouteReq {
@@ -6184,6 +6764,9 @@ func envoyHCMAuthFilterEffectiveForNode(cfg, filterNode *yaml.Node, filterName, 
 			continue
 		}
 		for _, rElem := range routes.Content {
+			if !envoyAccessConsumeVisit(visits, budgetExceeded) {
+				return false
+			}
 			r := resolveYAMLAlias(rElem)
 			if r == nil || r.Kind != yaml.MappingNode {
 				if needsPerRouteReq {
@@ -6212,6 +6795,9 @@ func envoyHCMAuthFilterEffectiveForNode(cfg, filterNode *yaml.Node, filterName, 
 					if clusters != nil && clusters.Kind == yaml.SequenceNode && len(clusters.Content) > 0 {
 						activeClusterCount := 0
 						for _, clElem := range clusters.Content {
+							if !envoyAccessConsumeVisit(visits, budgetExceeded) {
+								return false
+							}
 							cl := resolveYAMLAlias(clElem)
 							if cl == nil || cl.Kind != yaml.MappingNode {
 								return false
@@ -6244,8 +6830,8 @@ func envoyHCMAuthFilterEffectiveForNode(cfg, filterNode *yaml.Node, filterName, 
 	return true
 }
 
-func envoyAuthPerFilterValueMatchesKind(v *yaml.Node, authKind string, depth int) bool {
-	if depth > maxHardeningYAMLDepth {
+func envoyAuthPerFilterValueMatchesKind(v *yaml.Node, authKind string, depth int, visits *int, budgetExceeded *bool) bool {
+	if !envoyAccessConsumeVisit(visits, budgetExceeded) || depth > maxHardeningYAMLDepth {
 		return false
 	}
 	v = resolveYAMLAlias(v)
@@ -6269,22 +6855,25 @@ func envoyAuthPerFilterValueMatchesKind(v *yaml.Node, authKind string, depth int
 		if checkType(tu) {
 			return true
 		}
-		if inner != nil && envoyAuthPerFilterValueMatchesKind(inner, authKind, depth+1) {
+		if inner != nil && envoyAuthPerFilterValueMatchesKind(inner, authKind, depth+1, visits, budgetExceeded) {
 			return true
 		}
 	}
 	if cfgNode := yamlMappingValue(v, "config"); cfgNode != nil {
-		return envoyAuthPerFilterValueMatchesKind(cfgNode, authKind, depth+1)
+		return envoyAuthPerFilterValueMatchesKind(cfgNode, authKind, depth+1, visits, budgetExceeded)
 	}
 	return false
 }
 
-func lookupEnvoyAuthPerFilterEntries(pfc *yaml.Node, filterName, authKind string) []*yaml.Node {
+func lookupEnvoyAuthPerFilterEntries(pfc *yaml.Node, filterName, authKind string, visits *int, budgetExceeded *bool) []*yaml.Node {
 	if pfc == nil || pfc.Kind != yaml.MappingNode {
 		return nil
 	}
 	var out []*yaml.Node
 	for i := 0; i+1 < len(pfc.Content); i += 2 {
+		if !envoyAccessConsumeVisit(visits, budgetExceeded) {
+			return nil
+		}
 		k := resolveYAMLAlias(pfc.Content[i])
 		v := resolveYAMLAlias(pfc.Content[i+1])
 		if k == nil || k.Kind != yaml.ScalarNode {
@@ -6294,7 +6883,10 @@ func lookupEnvoyAuthPerFilterEntries(pfc *yaml.Node, filterName, authKind string
 		matched := (filterName != "" && kl == filterName) ||
 			(authKind == "jwt" && strings.Contains(kl, "jwt_authn")) ||
 			(authKind == "ext-authz" && strings.Contains(kl, "ext_authz")) ||
-			envoyAuthPerFilterValueMatchesKind(v, authKind, 0)
+			envoyAuthPerFilterValueMatchesKind(v, authKind, 0, visits, budgetExceeded)
+		if budgetExceeded != nil && *budgetExceeded {
+			return nil
+		}
 		if matched {
 			out = append(out, v)
 		}
@@ -6302,8 +6894,8 @@ func lookupEnvoyAuthPerFilterEntries(pfc *yaml.Node, filterName, authKind string
 	return out
 }
 
-func evalEnvoyAuthPerFilterEntry(entry *yaml.Node, authKind string, enforcingReqMap map[string]bool, depth int) envoyAuthOverrideEffect {
-	if depth > maxHardeningYAMLDepth {
+func evalEnvoyAuthPerFilterEntry(entry *yaml.Node, authKind string, enforcingReqMap map[string]bool, depth int, visits *int, budgetExceeded *bool) envoyAuthOverrideEffect {
+	if !envoyAccessConsumeVisit(visits, budgetExceeded) || depth > maxHardeningYAMLDepth {
 		return envoyAuthOverrideWeakens
 	}
 	entry = resolveYAMLAlias(entry)
@@ -6317,7 +6909,7 @@ func evalEnvoyAuthPerFilterEntry(entry *yaml.Node, authKind string, enforcingReq
 		if inner == nil || inner.Kind != yaml.MappingNode || len(inner.Content) == 0 {
 			return envoyAuthOverrideWeakens
 		}
-		return evalEnvoyAuthPerFilterEntry(inner, authKind, enforcingReqMap, depth+1)
+		return evalEnvoyAuthPerFilterEntry(inner, authKind, enforcingReqMap, depth+1, visits, budgetExceeded)
 	}
 	if dNode := yamlMappingValue(entry, "disabled"); dNode != nil {
 		if b, ok := extractEnvoyBoolValue(dNode); !ok || b {
@@ -6329,15 +6921,15 @@ func evalEnvoyAuthPerFilterEntry(entry *yaml.Node, authKind string, enforcingReq
 		if inner == nil || inner.Kind != yaml.MappingNode || len(inner.Content) == 0 {
 			return envoyAuthOverrideWeakens
 		}
-		return evalEnvoyAuthPerFilterEntry(inner, authKind, enforcingReqMap, depth+1)
+		return evalEnvoyAuthPerFilterEntry(inner, authKind, enforcingReqMap, depth+1, visits, budgetExceeded)
 	}
 	if cfgNode := yamlMappingValue(entry, "config"); cfgNode != nil {
-		return evalEnvoyAuthPerFilterEntry(cfgNode, authKind, enforcingReqMap, depth+1)
+		return evalEnvoyAuthPerFilterEntry(cfgNode, authKind, enforcingReqMap, depth+1, visits, budgetExceeded)
 	}
 
 	switch authKind {
 	case "jwt":
-		if envoyNodeHasJWTAllowMissing(entry, make(map[*yaml.Node]bool), 0) {
+		if envoyNodeHasJWTAllowMissing(entry, make(map[*yaml.Node]bool), 0, visits, budgetExceeded) {
 			return envoyAuthOverrideWeakens
 		}
 		for _, rnKey := range []string{"requirement_name", "requirementName"} {
@@ -6351,7 +6943,7 @@ func evalEnvoyAuthPerFilterEntry(entry *yaml.Node, authKind string, enforcingReq
 		// Empty PerRouteConfig: {} or disabled: false without requirement_name never enforces or clears a parent disable.
 		return envoyAuthOverrideWeakens
 	case "ext-authz":
-		if envoyNodeHasFailureModeAllow(entry, make(map[*yaml.Node]bool), 0) {
+		if envoyNodeHasFailureModeAllow(entry, make(map[*yaml.Node]bool), 0, visits, budgetExceeded) {
 			return envoyAuthOverrideWeakens
 		}
 		for _, csKey := range []string{"check_settings", "checkSettings"} {
@@ -6369,11 +6961,11 @@ func evalEnvoyAuthPerFilterEntry(entry *yaml.Node, authKind string, enforcingReq
 	}
 }
 
-func envoyNodeHasJWTAllowMissing(node *yaml.Node, active map[*yaml.Node]bool, depth int) bool {
+func envoyNodeHasJWTAllowMissing(node *yaml.Node, active map[*yaml.Node]bool, depth int, visits *int, budgetExceeded *bool) bool {
 	if node == nil {
 		return false
 	}
-	if depth > maxHardeningYAMLDepth {
+	if !envoyAccessConsumeVisit(visits, budgetExceeded) || depth > maxHardeningYAMLDepth {
 		return true
 	}
 	if node.Kind == yaml.AliasNode && node.Alias != nil {
@@ -6382,12 +6974,12 @@ func envoyNodeHasJWTAllowMissing(node *yaml.Node, active map[*yaml.Node]bool, de
 		}
 		active[node.Alias] = true
 		defer delete(active, node.Alias)
-		return envoyNodeHasJWTAllowMissing(node.Alias, active, depth+1)
+		return envoyNodeHasJWTAllowMissing(node.Alias, active, depth+1, visits, budgetExceeded)
 	}
 	switch node.Kind {
 	case yaml.DocumentNode, yaml.SequenceNode:
 		for _, ch := range node.Content {
-			if envoyNodeHasJWTAllowMissing(ch, active, depth+1) {
+			if envoyNodeHasJWTAllowMissing(ch, active, depth+1, visits, budgetExceeded) {
 				return true
 			}
 		}
@@ -6404,7 +6996,7 @@ func envoyNodeHasJWTAllowMissing(node *yaml.Node, active map[*yaml.Node]bool, de
 					return true
 				}
 			}
-			if envoyNodeHasJWTAllowMissing(v, active, depth+1) {
+			if envoyNodeHasJWTAllowMissing(node.Content[i+1], active, depth+1, visits, budgetExceeded) {
 				return true
 			}
 		}
@@ -6413,11 +7005,11 @@ func envoyNodeHasJWTAllowMissing(node *yaml.Node, active map[*yaml.Node]bool, de
 	return false
 }
 
-func envoyNodeHasFailureModeAllow(node *yaml.Node, active map[*yaml.Node]bool, depth int) bool {
+func envoyNodeHasFailureModeAllow(node *yaml.Node, active map[*yaml.Node]bool, depth int, visits *int, budgetExceeded *bool) bool {
 	if node == nil {
 		return false
 	}
-	if depth > maxHardeningYAMLDepth {
+	if !envoyAccessConsumeVisit(visits, budgetExceeded) || depth > maxHardeningYAMLDepth {
 		return true
 	}
 	if node.Kind == yaml.AliasNode && node.Alias != nil {
@@ -6426,12 +7018,12 @@ func envoyNodeHasFailureModeAllow(node *yaml.Node, active map[*yaml.Node]bool, d
 		}
 		active[node.Alias] = true
 		defer delete(active, node.Alias)
-		return envoyNodeHasFailureModeAllow(node.Alias, active, depth+1)
+		return envoyNodeHasFailureModeAllow(node.Alias, active, depth+1, visits, budgetExceeded)
 	}
 	switch node.Kind {
 	case yaml.DocumentNode, yaml.SequenceNode:
 		for _, ch := range node.Content {
-			if envoyNodeHasFailureModeAllow(ch, active, depth+1) {
+			if envoyNodeHasFailureModeAllow(ch, active, depth+1, visits, budgetExceeded) {
 				return true
 			}
 		}
@@ -6447,7 +7039,7 @@ func envoyNodeHasFailureModeAllow(node *yaml.Node, active map[*yaml.Node]bool, d
 					}
 				}
 			}
-			if envoyNodeHasFailureModeAllow(v, active, depth+1) {
+			if envoyNodeHasFailureModeAllow(node.Content[i+1], active, depth+1, visits, budgetExceeded) {
 				return true
 			}
 		}
@@ -6478,6 +7070,19 @@ func extractEnvoyBoolValue(node *yaml.Node) (bool, bool) {
 }
 
 func envoyAuthFilterKind(m *yaml.Node) string {
+	visits := 0
+	budgetExceeded := false
+	kind := envoyAuthFilterKindWithBudget(m, &visits, &budgetExceeded)
+	if budgetExceeded {
+		return ""
+	}
+	return kind
+}
+
+func envoyAuthFilterKindWithBudget(m *yaml.Node, visits *int, budgetExceeded *bool) string {
+	if !envoyAccessConsumeVisit(visits, budgetExceeded) {
+		return ""
+	}
 	if m == nil || m.Kind != yaml.MappingNode {
 		return ""
 	}
@@ -6503,16 +7108,16 @@ func envoyAuthFilterKind(m *yaml.Node) string {
 	switch {
 	case strings.Contains(typeLower, "envoy.extensions.filters.http.jwt_authn") ||
 		strings.Contains(typeLower, "envoy.config.filter.http.jwt_authn"):
-		if envoyNodeHasJWTAllowMissing(tc, make(map[*yaml.Node]bool), 0) {
+		if envoyNodeHasJWTAllowMissing(tc, make(map[*yaml.Node]bool), 0, visits, budgetExceeded) {
 			return ""
 		}
-		if !envoyJWTConfigIsEnforcing(tc) {
+		if !envoyJWTConfigIsEnforcing(tc, visits, budgetExceeded) {
 			return ""
 		}
 		return "jwt"
 	case strings.Contains(typeLower, "envoy.extensions.filters.http.ext_authz") ||
 		strings.Contains(typeLower, "envoy.config.filter.http.ext_authz"):
-		if envoyNodeHasFailureModeAllow(tc, make(map[*yaml.Node]bool), 0) {
+		if envoyNodeHasFailureModeAllow(tc, make(map[*yaml.Node]bool), 0, visits, budgetExceeded) {
 			return ""
 		}
 		if !envoyExtAuthzConfigIsEnforcing(tc) {
@@ -6524,8 +7129,8 @@ func envoyAuthFilterKind(m *yaml.Node) string {
 	}
 }
 
-func envoyJWTRequirementIsEnforcing(req *yaml.Node, providers map[string]bool, active map[*yaml.Node]bool, depth int) bool {
-	if req == nil || depth > maxHardeningYAMLDepth {
+func envoyJWTRequirementIsEnforcing(req *yaml.Node, providers map[string]bool, active map[*yaml.Node]bool, depth int, visits *int, budgetExceeded *bool) bool {
+	if req == nil || !envoyAccessConsumeVisit(visits, budgetExceeded) || depth > maxHardeningYAMLDepth {
 		return false
 	}
 	if req.Kind == yaml.AliasNode && req.Alias != nil {
@@ -6534,7 +7139,7 @@ func envoyJWTRequirementIsEnforcing(req *yaml.Node, providers map[string]bool, a
 		}
 		active[req.Alias] = true
 		defer delete(active, req.Alias)
-		return envoyJWTRequirementIsEnforcing(req.Alias, providers, active, depth+1)
+		return envoyJWTRequirementIsEnforcing(req.Alias, providers, active, depth+1, visits, budgetExceeded)
 	}
 	if req.Kind != yaml.MappingNode || len(req.Content) < 2 {
 		return false
@@ -6567,7 +7172,7 @@ func envoyJWTRequirementIsEnforcing(req *yaml.Node, providers map[string]bool, a
 				return false
 			}
 			for _, sub := range reqs.Content {
-				if !envoyJWTRequirementIsEnforcing(sub, providers, active, depth+1) {
+				if !envoyJWTRequirementIsEnforcing(sub, providers, active, depth+1, visits, budgetExceeded) {
 					return false
 				}
 			}
@@ -6582,11 +7187,14 @@ func envoyJWTRequirementIsEnforcing(req *yaml.Node, providers map[string]bool, a
 			}
 			hasOne := false
 			for _, sub := range reqs.Content {
-				if envoyJWTRequirementIsEnforcing(sub, providers, active, depth+1) {
+				if budgetExceeded != nil && *budgetExceeded {
+					return false
+				}
+				if envoyJWTRequirementIsEnforcing(sub, providers, active, depth+1, visits, budgetExceeded) {
 					hasOne = true
 				}
 			}
-			return hasOne
+			return hasOne && (budgetExceeded == nil || !*budgetExceeded)
 		}
 	}
 	return false
@@ -6651,12 +7259,6 @@ func envoyJWTRuleMatchIsCatchAll(rule *yaml.Node) bool {
 		case "prefix":
 			p, ok := yamlPlainStringScalar(vNode)
 			if !ok || (p != "/" && p != "") {
-				return false
-			}
-			hasCatchAllPath = true
-		case "path_separated_prefix", "pathseparatedprefix":
-			p, ok := yamlPlainStringScalar(vNode)
-			if !ok || p != "/" {
 				return false
 			}
 			hasCatchAllPath = true
@@ -6769,7 +7371,10 @@ type envoyJWTConfigInfo struct {
 	enforcingReqMap map[string]bool
 }
 
-func analyzeEnvoyJWTConfig(tc *yaml.Node) envoyJWTConfigInfo {
+func analyzeEnvoyJWTConfig(tc *yaml.Node, visits *int, budgetExceeded *bool) envoyJWTConfigInfo {
+	if !envoyAccessConsumeVisit(visits, budgetExceeded) {
+		return envoyJWTConfigInfo{}
+	}
 	if tc == nil || tc.Kind != yaml.MappingNode || yamlNodeHasDuplicateKeys(tc) {
 		return envoyJWTConfigInfo{}
 	}
@@ -6779,6 +7384,9 @@ func analyzeEnvoyJWTConfig(tc *yaml.Node) envoyJWTConfigInfo {
 	}
 	providers := make(map[string]bool, len(providersNode.Content)/2)
 	for i := 0; i+1 < len(providersNode.Content); i += 2 {
+		if !envoyAccessConsumeVisit(visits, budgetExceeded) {
+			return envoyJWTConfigInfo{}
+		}
 		kNode := resolveYAMLAlias(providersNode.Content[i])
 		vNode := resolveYAMLAlias(providersNode.Content[i+1])
 		if kNode == nil || kNode.Kind != yaml.ScalarNode || vNode == nil || vNode.Kind != yaml.MappingNode || len(vNode.Content) < 2 {
@@ -6799,14 +7407,20 @@ func analyzeEnvoyJWTConfig(tc *yaml.Node) envoyJWTConfigInfo {
 	}
 	if reqMapNode != nil && reqMapNode.Kind == yaml.MappingNode && !yamlNodeHasDuplicateKeys(reqMapNode) {
 		for i := 0; i+1 < len(reqMapNode.Content); i += 2 {
+			if !envoyAccessConsumeVisit(visits, budgetExceeded) {
+				return envoyJWTConfigInfo{}
+			}
 			kNode := resolveYAMLAlias(reqMapNode.Content[i])
 			vNode := resolveYAMLAlias(reqMapNode.Content[i+1])
 			if kNode == nil || kNode.Kind != yaml.ScalarNode {
 				continue
 			}
 			rName := strings.TrimSpace(kNode.Value)
-			if rName != "" && envoyJWTRequirementIsEnforcing(vNode, providers, make(map[*yaml.Node]bool), 0) {
+			if rName != "" && envoyJWTRequirementIsEnforcing(vNode, providers, make(map[*yaml.Node]bool), 0, visits, budgetExceeded) {
 				enforcingReqMap[rName] = true
+			}
+			if budgetExceeded != nil && *budgetExceeded {
+				return envoyJWTConfigInfo{}
 			}
 		}
 	}
@@ -6816,13 +7430,19 @@ func analyzeEnvoyJWTConfig(tc *yaml.Node) envoyJWTConfigInfo {
 	if rulesNode != nil && rulesNode.Kind == yaml.SequenceNode && len(rulesNode.Content) > 0 {
 		sensitiveBypassed := false
 		for _, elem := range rulesNode.Content {
+			if !envoyAccessConsumeVisit(visits, budgetExceeded) {
+				return envoyJWTConfigInfo{}
+			}
 			rule := resolveYAMLAlias(elem)
 			if rule == nil || rule.Kind != yaml.MappingNode {
 				continue
 			}
 			ruleEnforces := false
 			if req := yamlMappingValue(rule, "requires"); req != nil {
-				ruleEnforces = envoyJWTRequirementIsEnforcing(req, providers, make(map[*yaml.Node]bool), 0)
+				ruleEnforces = envoyJWTRequirementIsEnforcing(req, providers, make(map[*yaml.Node]bool), 0, visits, budgetExceeded)
+				if budgetExceeded != nil && *budgetExceeded {
+					return envoyJWTConfigInfo{}
+				}
 			} else {
 				for _, rnKey := range []string{"requirement_name", "requirementName"} {
 					if rn, ok := yamlPlainStringScalar(yamlMappingValue(rule, rnKey)); ok && enforcingReqMap[strings.TrimSpace(rn)] {
@@ -6851,8 +7471,11 @@ func analyzeEnvoyJWTConfig(tc *yaml.Node) envoyJWTConfigInfo {
 	}
 }
 
-func envoyJWTConfigIsEnforcing(tc *yaml.Node) bool {
-	info := analyzeEnvoyJWTConfig(tc)
+func envoyJWTConfigIsEnforcing(tc *yaml.Node, visits *int, budgetExceeded *bool) bool {
+	info := analyzeEnvoyJWTConfig(tc, visits, budgetExceeded)
+	if budgetExceeded != nil && *budgetExceeded {
+		return false
+	}
 	return info.valid && (info.hasCatchAllRule || len(info.enforcingReqMap) > 0)
 }
 

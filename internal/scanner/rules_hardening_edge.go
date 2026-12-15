@@ -3530,14 +3530,19 @@ func cfnResourcesMapHasAWSType(resMap *yaml.Node) bool {
 }
 
 func yamlNodeHasEnvoyHardeningAST(node *yaml.Node, depth int) bool {
+	return yamlNodeHasEnvoyHardeningASTVisited(node, make(map[*yaml.Node]bool), depth)
+}
+
+func yamlNodeHasEnvoyHardeningASTVisited(node *yaml.Node, visited map[*yaml.Node]bool, depth int) bool {
 	node = resolveYAMLAlias(node)
-	if node == nil || depth > maxHardeningYAMLDepth {
+	if node == nil || depth > maxHardeningYAMLDepth || visited[node] {
 		return false
 	}
+	visited[node] = true
 	switch node.Kind {
 	case yaml.DocumentNode, yaml.SequenceNode:
 		for _, ch := range node.Content {
-			if yamlNodeHasEnvoyHardeningAST(ch, depth+1) {
+			if yamlNodeHasEnvoyHardeningASTVisited(ch, visited, depth+1) {
 				return true
 			}
 		}
@@ -3567,13 +3572,30 @@ func yamlNodeHasEnvoyHardeningAST(node *yaml.Node, depth int) bool {
 					}
 				}
 			}
-			if yamlNodeHasEnvoyHardeningAST(v, depth+1) {
+			if yamlNodeHasEnvoyHardeningASTVisited(v, visited, depth+1) {
 				return true
 			}
 		}
 	case yaml.ScalarNode, yaml.AliasNode:
 	}
 	return false
+}
+
+func yamlDocHasEnvoyEdgeAST(root *yaml.Node) bool {
+	if root == nil || root.Kind != yaml.MappingNode {
+		return false
+	}
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		k := resolveYAMLAlias(root.Content[i])
+		if k == nil || k.Kind != yaml.ScalarNode {
+			continue
+		}
+		switch k.Value {
+		case "static_resources", "staticResources", "dynamic_resources", "dynamicResources":
+			return true
+		}
+	}
+	return yamlNodeHasEnvoyHardeningASTVisited(root, make(map[*yaml.Node]bool), 0)
 }
 
 // --- Nginx Pillar 1: WAF & Rate-Limiting ---
@@ -5059,7 +5081,7 @@ func parseHAProxyCondBranches(condTokens []string) [][]haproxyCondTerm {
 }
 
 // haproxyTermConstEval returns (constVal, isConst) for a single condition term.
-func haproxyTermConstEval(term haproxyCondTerm, sectionACLs, defaultsACLs map[string]haproxyNamedACL, zeroFetch func(haproxyRateFetch) bool) (bool, bool) {
+func haproxyTermConstEval(term haproxyCondTerm, sectionACLs, defaultsACLs map[string]haproxyNamedACL, canon haproxyFetchCanon, zeroFetch func(haproxyRateFetch) bool) (bool, bool) {
 	if term.isAnon {
 		if len(term.anonTokens) == 1 {
 			switch strings.ToLower(term.anonTokens[0]) {
@@ -5097,25 +5119,21 @@ func haproxyTermConstEval(term haproxyCondTerm, sectionACLs, defaultsACLs map[st
 		if acl.alwaysFalse && !acl.hasNonRate && len(acl.ratePreds) == 0 {
 			return term.negated, true
 		}
-		if !acl.hasNonRate && len(acl.ratePreds) > 0 {
+		if len(acl.ratePreds) > 0 {
 			byFetch := make(map[haproxyRateFetch][]haproxyRatePredicate)
-			allZero := zeroFetch != nil
 			anyZeroTrue := false
 			for _, p := range acl.ratePreds {
-				byFetch[p.fetch] = append(byFetch[p.fetch], p)
 				if zeroFetch != nil && zeroFetch(p.fetch) {
 					if haproxyIntervalsContain(haproxyIntervalsForPreds([]haproxyRatePredicate{p}), 0) {
 						anyZeroTrue = true
 					}
-				} else {
-					allZero = false
+					continue
 				}
+				cf := canon.canonicalize(p.fetch)
+				byFetch[cf] = append(byFetch[cf], p)
 			}
 			if anyZeroTrue {
 				return !term.negated, true
-			}
-			if allZero {
-				return term.negated, true
 			}
 			anyAlwaysTrue := false
 			allAlwaysFalse := true
@@ -5131,7 +5149,7 @@ func haproxyTermConstEval(term haproxyCondTerm, sectionACLs, defaultsACLs map[st
 			if anyAlwaysTrue {
 				return !term.negated, true
 			}
-			if allAlwaysFalse {
+			if !acl.hasNonRate && allAlwaysFalse {
 				return term.negated, true
 			}
 		}
@@ -5297,20 +5315,18 @@ func haproxyCondTermAtomKey(term haproxyCondTerm) string {
 // haproxyAnalyzeAndBranch checks whether a conjunction of condition terms is unsatisfiable
 // (constant false, direct positive/negated atom contradiction, or empty numeric rate bound
 // intersection on any canonical rate fetch) and returns the narrowed feasible rate intervals per
-// canonical fetch, plus whether every non-constant term in the branch is a pure rate constraint.
+// canonical fetch.
 func haproxyAnalyzeAndBranch(
 	br []haproxyCondTerm,
 	sectionACLs, defaultsACLs map[string]haproxyNamedACL,
 	canon haproxyFetchCanon,
 	zeroFetch func(haproxyRateFetch) bool,
-) (dead bool, bounds map[haproxyRateFetch][]haproxyRateInterval, pureRate bool) {
+) (dead bool, bounds map[haproxyRateFetch][]haproxyRateInterval) {
 	seenPos := make(map[string]bool, len(br))
 	seenNeg := make(map[string]bool, len(br))
 	bounds = make(map[haproxyRateFetch][]haproxyRateInterval)
-	pureRate = true
 
-	applyFetchConstraint := func(rawF haproxyRateFetch, allowed []haproxyRateInterval) bool {
-		f := canon.canonicalize(rawF)
+	applyCanonConstraint := func(f haproxyRateFetch, allowed []haproxyRateInterval) bool {
 		cur, exists := bounds[f]
 		if !exists {
 			cur = []haproxyRateInterval{{lo: 0, hi: math.MaxInt}}
@@ -5320,10 +5336,12 @@ func haproxyAnalyzeAndBranch(
 		return len(next) == 0
 	}
 
+	var posMultiRateACLs []map[haproxyRateFetch][]haproxyRateInterval
+
 	for _, term := range br {
-		if val, isConst := haproxyTermConstEval(term, sectionACLs, defaultsACLs, zeroFetch); isConst {
+		if val, isConst := haproxyTermConstEval(term, sectionACLs, defaultsACLs, canon, zeroFetch); isConst {
 			if !val {
-				return true, bounds, false
+				return true, bounds
 			}
 			continue
 		}
@@ -5331,12 +5349,12 @@ func haproxyAnalyzeAndBranch(
 		if key != "" {
 			if term.negated {
 				if seenPos[key] {
-					return true, bounds, false
+					return true, bounds
 				}
 				seenNeg[key] = true
 			} else {
 				if seenNeg[key] {
-					return true, bounds, false
+					return true, bounds
 				}
 				seenPos[key] = true
 			}
@@ -5348,49 +5366,184 @@ func haproxyAnalyzeAndBranch(
 				if term.negated {
 					allowed = haproxyComplementIntervals(allowed)
 				}
-				if applyFetchConstraint(preds[0].fetch, allowed) {
-					return true, bounds, false
+				if applyCanonConstraint(canon.canonicalize(preds[0].fetch), allowed) {
+					return true, bounds
 				}
-				continue
 			}
-			pureRate = false
 			continue
 		}
 
 		acl, ok := lookupHAProxyNamedACL(term.aclName, sectionACLs, defaultsACLs)
 		if !ok || len(acl.ratePreds) == 0 {
-			pureRate = false
 			continue
 		}
 		byFetch := make(map[haproxyRateFetch][]haproxyRatePredicate)
 		for _, p := range acl.ratePreds {
+			if zeroFetch != nil && zeroFetch(p.fetch) {
+				continue
+			}
 			cf := canon.canonicalize(p.fetch)
 			byFetch[cf] = append(byFetch[cf], p)
+		}
+		nonEmptyByFetch := make(map[haproxyRateFetch][]haproxyRateInterval, len(byFetch))
+		for cf, fPreds := range byFetch {
+			if ivs := haproxyIntervalsForPreds(fPreds); len(ivs) > 0 {
+				nonEmptyByFetch[cf] = ivs
+			}
 		}
 		switch {
 		case term.negated:
 			// Negated named ACL requires EVERY OR-line of the ACL to be false.
-			if acl.hasNonRate {
-				pureRate = false
-			}
-			for _, fPreds := range byFetch {
-				allowed := haproxyComplementIntervals(haproxyIntervalsForPreds(fPreds))
-				if applyFetchConstraint(fPreds[0].fetch, allowed) {
-					return true, bounds, false
+			for cf, ivs := range nonEmptyByFetch {
+				allowed := haproxyComplementIntervals(ivs)
+				if applyCanonConstraint(cf, allowed) {
+					return true, bounds
 				}
 			}
-		case !acl.hasNonRate && len(byFetch) == 1:
-			for _, fPreds := range byFetch {
-				allowed := haproxyIntervalsForPreds(fPreds)
-				if applyFetchConstraint(fPreds[0].fetch, allowed) {
-					return true, bounds, false
+		case !acl.hasNonRate && len(nonEmptyByFetch) == 1:
+			for cf, ivs := range nonEmptyByFetch {
+				if applyCanonConstraint(cf, ivs) {
+					return true, bounds
 				}
 			}
 		default:
-			pureRate = false
+			if !acl.hasNonRate && len(nonEmptyByFetch) > 1 {
+				posMultiRateACLs = append(posMultiRateACLs, nonEmptyByFetch)
+			}
 		}
 	}
-	return false, bounds, pureRate
+	// Verify every positive pure-rate multi-fetch named ACL still has at least one OR-clause
+	// compatible with the branch's narrowed bounds.
+	for _, m := range posMultiRateACLs {
+		anySatisfiable := false
+		for cf, ivs := range m {
+			cur, exists := bounds[cf]
+			if !exists {
+				cur = []haproxyRateInterval{{lo: 0, hi: math.MaxInt}}
+			}
+			if len(haproxyIntersectIntervals(cur, ivs)) > 0 {
+				anySatisfiable = true
+				break
+			}
+		}
+		if !anySatisfiable {
+			return true, bounds
+		}
+	}
+	return false, bounds
+}
+
+// haproxyBranchGuaranteedIntervals returns, for each canonical rate fetch `cf`, the intervals I
+// such that whenever `cf` is in I, the AND-branch `br` is guaranteed to evaluate true regardless
+// of other fetches and non-rate predicates.
+func haproxyBranchGuaranteedIntervals(
+	br []haproxyCondTerm,
+	sectionACLs, defaultsACLs map[string]haproxyNamedACL,
+	canon haproxyFetchCanon,
+	zeroFetch func(haproxyRateFetch) bool,
+) map[haproxyRateFetch][]haproxyRateInterval {
+	candidates := make(map[haproxyRateFetch]bool)
+	for _, term := range br {
+		if _, isConst := haproxyTermConstEval(term, sectionACLs, defaultsACLs, canon, zeroFetch); isConst {
+			continue
+		}
+		if term.isAnon {
+			if preds, ok := parseHAProxyRatePredicates(term.anonTokens); ok && len(preds) > 0 {
+				if zeroFetch == nil || !zeroFetch(preds[0].fetch) {
+					candidates[canon.canonicalize(preds[0].fetch)] = true
+				}
+			}
+			continue
+		}
+		if acl, ok := lookupHAProxyNamedACL(term.aclName, sectionACLs, defaultsACLs); ok {
+			for _, p := range acl.ratePreds {
+				if zeroFetch != nil && zeroFetch(p.fetch) {
+					continue
+				}
+				candidates[canon.canonicalize(p.fetch)] = true
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	out := make(map[haproxyRateFetch][]haproxyRateInterval)
+	for cf := range candidates {
+		allowed := []haproxyRateInterval{{lo: 0, hi: math.MaxInt}}
+		guaranteed := true
+		for _, term := range br {
+			if val, isConst := haproxyTermConstEval(term, sectionACLs, defaultsACLs, canon, zeroFetch); isConst {
+				if !val {
+					guaranteed = false
+					break
+				}
+				continue
+			}
+			if term.isAnon {
+				preds, ok := parseHAProxyRatePredicates(term.anonTokens)
+				if !ok || len(preds) == 0 || canon.canonicalize(preds[0].fetch) != cf {
+					guaranteed = false
+					break
+				}
+				ivs := haproxyIntervalsForPreds(preds)
+				if term.negated {
+					ivs = haproxyComplementIntervals(ivs)
+				}
+				allowed = haproxyIntersectIntervals(allowed, ivs)
+			} else {
+				acl, ok := lookupHAProxyNamedACL(term.aclName, sectionACLs, defaultsACLs)
+				if !ok || len(acl.ratePreds) == 0 {
+					guaranteed = false
+					break
+				}
+				byFetch := make(map[haproxyRateFetch][]haproxyRatePredicate)
+				for _, p := range acl.ratePreds {
+					if zeroFetch != nil && zeroFetch(p.fetch) {
+						continue
+					}
+					pcf := canon.canonicalize(p.fetch)
+					byFetch[pcf] = append(byFetch[pcf], p)
+				}
+				if !term.negated {
+					// Positive named ACL ORs all its lines: matching `cf`'s rate predicates
+					// guarantees the ACL is true regardless of `acl.hasNonRate` or other fetches.
+					fPreds, hasCF := byFetch[cf]
+					if !hasCF {
+						guaranteed = false
+						break
+					}
+					allowed = haproxyIntersectIntervals(allowed, haproxyIntervalsForPreds(fPreds))
+				} else {
+					// Negated named ACL ANDs the negation of every line: guaranteed from `cf` alone
+					// only when there are no non-rate lines and no other fetch has a satisfiable line.
+					if acl.hasNonRate {
+						guaranteed = false
+						break
+					}
+					nonEmpty := make(map[haproxyRateFetch][]haproxyRateInterval, len(byFetch))
+					for pcf, fPreds := range byFetch {
+						if ivs := haproxyIntervalsForPreds(fPreds); len(ivs) > 0 {
+							nonEmpty[pcf] = ivs
+						}
+					}
+					fIvs, hasCF := nonEmpty[cf]
+					if !hasCF || len(nonEmpty) != 1 {
+						guaranteed = false
+						break
+					}
+					allowed = haproxyIntersectIntervals(allowed, haproxyComplementIntervals(fIvs))
+				}
+			}
+			if len(allowed) == 0 {
+				guaranteed = false
+				break
+			}
+		}
+		if guaranteed && len(allowed) > 0 {
+			out[cf] = haproxyNormalizeIntervals(append(out[cf], allowed...))
+		}
+	}
+	return out
 }
 
 // haproxyBranchesAreTautology detects whether a disjunction of AND-branches is always true
@@ -5419,13 +5572,13 @@ func haproxyBranchesAreTautology(
 		if len(br) == 0 {
 			continue
 		}
-		dead, bounds, pureRate := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, zeroFetch)
+		dead, _ := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, zeroFetch)
 		if dead {
 			continue
 		}
 		var nonConst []haproxyCondTerm
 		for _, term := range br {
-			if val, isConst := haproxyTermConstEval(term, sectionACLs, defaultsACLs, zeroFetch); isConst {
+			if val, isConst := haproxyTermConstEval(term, sectionACLs, defaultsACLs, canon, zeroFetch); isConst {
 				if val {
 					continue
 				}
@@ -5435,10 +5588,8 @@ func haproxyBranchesAreTautology(
 		if len(nonConst) == 0 {
 			return true
 		}
-		if pureRate && len(bounds) == 1 {
-			for cf, ivs := range bounds {
-				unionByFetch[cf] = append(unionByFetch[cf], ivs...)
-			}
+		for cf, ivs := range haproxyBranchGuaranteedIntervals(br, sectionACLs, defaultsACLs, canon, zeroFetch) {
+			unionByFetch[cf] = append(unionByFetch[cf], ivs...)
 		}
 		if len(nonConst) == 1 {
 			k := haproxyCondTermAtomKey(nonConst[0])
@@ -5545,11 +5696,10 @@ func haproxyAllowRuleMatchedIntervals(
 	out := make(map[haproxyRateFetch][]haproxyRateInterval)
 	if polarity == "if" {
 		for _, br := range branches {
-			dead, bounds, pureRate := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, nil)
-			if dead || !pureRate || len(bounds) != 1 {
+			if dead, _ := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, nil); dead {
 				continue
 			}
-			for cf, ivs := range bounds {
+			for cf, ivs := range haproxyBranchGuaranteedIntervals(br, sectionACLs, defaultsACLs, canon, nil) {
 				out[cf] = haproxyNormalizeIntervals(append(out[cf], ivs...))
 			}
 		}
@@ -5560,7 +5710,7 @@ func haproxyAllowRuleMatchedIntervals(
 	// `complement(union_i I_i)`, every branch is guaranteed false and the rule fires.
 	var liveBounds []map[haproxyRateFetch][]haproxyRateInterval
 	for _, br := range branches {
-		dead, bounds, _ := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, nil)
+		dead, bounds := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, nil)
 		if dead {
 			continue
 		}
@@ -5602,7 +5752,7 @@ func haproxyConditionIsAlwaysFalse(
 	}
 	if polarity == "if" {
 		for _, br := range branches {
-			if dead, _, _ := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, zeroFetch); !dead {
+			if dead, _ := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, zeroFetch); !dead {
 				return false
 			}
 		}
@@ -5687,17 +5837,23 @@ func haproxyPredsEnforceRate(
 	effectiveInverted bool,
 	trackedSlots map[int]map[string]bool,
 	trackedTables map[string]map[string]bool,
+	canon haproxyFetchCanon,
 ) bool {
 	if len(preds) == 0 {
 		return false
 	}
+	byFetch := make(map[haproxyRateFetch][]haproxyRatePredicate)
 	for _, p := range preds {
 		if p.isAlwaysTrue() {
 			return false
 		}
+		cf := canon.canonicalize(p.fetch)
+		byFetch[cf] = append(byFetch[cf], p)
 	}
-	if haproxyIntervalsCoverAll(haproxyIntervalsForPreds(preds)) {
-		return false
+	for _, fPreds := range byFetch {
+		if haproxyIntervalsCoverAll(haproxyIntervalsForPreds(fPreds)) {
+			return false
+		}
 	}
 	if !effectiveInverted {
 		// Positive trigger: any OR-clause enforcing upper bound triggers denial at high rate.
@@ -5723,6 +5879,7 @@ func haproxyTermEnforcesRate(
 	trackedSlots map[int]map[string]bool,
 	trackedTables map[string]map[string]bool,
 	sectionACLs, defaultsACLs map[string]haproxyNamedACL,
+	canon haproxyFetchCanon,
 ) bool {
 	effectiveInverted := ruleInverted != term.negated
 	if term.isAnon {
@@ -5730,7 +5887,7 @@ func haproxyTermEnforcesRate(
 		if !ok {
 			return false
 		}
-		return haproxyPredsEnforceRate(preds, effectiveInverted, trackedSlots, trackedTables)
+		return haproxyPredsEnforceRate(preds, effectiveInverted, trackedSlots, trackedTables, canon)
 	}
 	acl, ok := lookupHAProxyNamedACL(term.aclName, sectionACLs, defaultsACLs)
 	if !ok || len(acl.ratePreds) == 0 || acl.alwaysTrue {
@@ -5739,7 +5896,7 @@ func haproxyTermEnforcesRate(
 	if effectiveInverted && acl.hasNonRate {
 		return false
 	}
-	return haproxyPredsEnforceRate(acl.ratePreds, effectiveInverted, trackedSlots, trackedTables)
+	return haproxyPredsEnforceRate(acl.ratePreds, effectiveInverted, trackedSlots, trackedTables, canon)
 }
 
 func haproxyRuleEnforcesRateLimit(
@@ -5772,22 +5929,71 @@ func haproxyRuleEnforcesRateLimit(
 		return false
 	}
 
-	unshadowedTail := func(cf haproxyRateFetch, ivs []haproxyRateInterval) bool {
+	subtractAllowed := func(cf haproxyRateFetch, ivs []haproxyRateInterval) []haproxyRateInterval {
 		if allowed, hasAllow := phaseAllowedRates[cf]; hasAllow && len(allowed) > 0 {
-			ivs = haproxyIntersectIntervals(ivs, haproxyComplementIntervals(allowed))
+			return haproxyIntersectIntervals(ivs, haproxyComplementIntervals(allowed))
 		}
-		return haproxyIntervalsUnboundedAbove(ivs)
+		return ivs
+	}
+
+	unshadowedTail := func(cf haproxyRateFetch, ivs []haproxyRateInterval) bool {
+		return haproxyIntervalsUnboundedAbove(subtractAllowed(cf, ivs))
 	}
 
 	if polarity == "if" {
 		for _, br := range branches {
-			dead, bounds, _ := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, nil)
+			dead, bounds := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, nil)
 			if dead {
+				continue
+			}
+			// Check branch-level reachability after subtracting earlier phase allow/accept intervals.
+			// If any required AND-bound becomes empty or loses its required unbounded upper tail,
+			// the entire AND-branch cannot enforce rate limiting at high rate.
+			branchShadowed := false
+			for cf, ivs := range bounds {
+				rem := subtractAllowed(cf, ivs)
+				if len(rem) == 0 || (haproxyIntervalsUnboundedAbove(ivs) && !haproxyIntervalsUnboundedAbove(rem)) {
+					branchShadowed = true
+					break
+				}
+			}
+			if branchShadowed {
+				continue
+			}
+			// Also ensure every positive pure-rate named ACL in the AND-branch still has at least
+			// one reachable OR-clause after subtracting earlier phase allow/accept intervals.
+			for _, term := range br {
+				if term.isAnon || term.negated {
+					continue
+				}
+				acl, ok := lookupHAProxyNamedACL(term.aclName, sectionACLs, defaultsACLs)
+				if !ok || acl.hasNonRate || acl.alwaysTrue || len(acl.ratePreds) == 0 {
+					continue
+				}
+				anyReachable := false
+				for _, p := range acl.ratePreds {
+					cf := canon.canonicalize(p.fetch)
+					cur, hasB := bounds[cf]
+					if !hasB {
+						cur = []haproxyRateInterval{{lo: 0, hi: math.MaxInt}}
+					}
+					pIvs := haproxyIntervalsForPreds([]haproxyRatePredicate{p})
+					if len(subtractAllowed(cf, haproxyIntersectIntervals(cur, pIvs))) > 0 {
+						anyReachable = true
+						break
+					}
+				}
+				if !anyReachable {
+					branchShadowed = true
+					break
+				}
+			}
+			if branchShadowed {
 				continue
 			}
 			branchEnforces := false
 			for _, term := range br {
-				if !haproxyTermEnforcesRate(term, false, trackedSlots, trackedTables, sectionACLs, defaultsACLs) {
+				if !haproxyTermEnforcesRate(term, false, trackedSlots, trackedTables, sectionACLs, defaultsACLs, canon) {
 					continue
 				}
 				// Verify that the term's canonical rate fetch remains unbounded above after
@@ -5805,23 +6011,49 @@ func haproxyRuleEnforcesRateLimit(
 						}
 					}
 				} else if acl, ok := lookupHAProxyNamedACL(term.aclName, sectionACLs, defaultsACLs); ok {
-					unboundedTracked := false
-					for _, p := range acl.ratePreds {
-						if !p.fetch.matchesTracked(trackedSlots, trackedTables) {
+					if !term.negated {
+						unboundedTracked := false
+						for _, p := range acl.ratePreds {
+							if !p.fetch.matchesTracked(trackedSlots, trackedTables) || !p.enforcesUpperBound(false) {
+								continue
+							}
+							cf := canon.canonicalize(p.fetch)
+							ivs, hasB := bounds[cf]
+							if !hasB {
+								ivs = []haproxyRateInterval{{lo: 0, hi: math.MaxInt}}
+							}
+							eff := haproxyIntersectIntervals(ivs, haproxyIntervalsForPreds([]haproxyRatePredicate{p}))
+							if unshadowedTail(cf, eff) {
+								unboundedTracked = true
+								break
+							}
+						}
+						if !unboundedTracked {
 							continue
 						}
-						cf := canon.canonicalize(p.fetch)
-						ivs, hasB := bounds[cf]
-						if !hasB {
-							ivs = []haproxyRateInterval{{lo: 0, hi: math.MaxInt}}
+					} else {
+						// Negated named ACL `!acl` requires EVERY fetch in `acl.ratePreds` to
+						// exceed its upper bound simultaneously; every canonical fetch must keep
+						// an unshadowed upper tail.
+						byFetch := make(map[haproxyRateFetch][]haproxyRatePredicate)
+						for _, p := range acl.ratePreds {
+							cf := canon.canonicalize(p.fetch)
+							byFetch[cf] = append(byFetch[cf], p)
 						}
-						if unshadowedTail(cf, ivs) {
-							unboundedTracked = true
-							break
+						allUnbounded := len(byFetch) > 0
+						for cf := range byFetch {
+							ivs, hasB := bounds[cf]
+							if !hasB {
+								ivs = []haproxyRateInterval{{lo: 0, hi: math.MaxInt}}
+							}
+							if !unshadowedTail(cf, ivs) {
+								allUnbounded = false
+								break
+							}
 						}
-					}
-					if !unboundedTracked {
-						continue
+						if !allUnbounded {
+							continue
+						}
 					}
 				}
 				branchEnforces = true
@@ -5837,12 +6069,12 @@ func haproxyRuleEnforcesRateLimit(
 	// Every non-dead OR-branch must become false at high rate on an unshadowed fetch.
 	enforcedBranches := 0
 	for _, br := range branches {
-		if dead, _, _ := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, nil); dead {
+		if dead, _ := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, nil); dead {
 			continue
 		}
 		branchEnforces := false
 		for _, term := range br {
-			if !haproxyTermEnforcesRate(term, true, trackedSlots, trackedTables, sectionACLs, defaultsACLs) {
+			if !haproxyTermEnforcesRate(term, true, trackedSlots, trackedTables, sectionACLs, defaultsACLs, canon) {
 				continue
 			}
 			// Check that earlier `allow`/`accept` in this phase does not shadow the high-rate
@@ -5859,23 +6091,41 @@ func haproxyRuleEnforcesRateLimit(
 					}
 				}
 			} else if acl, ok := lookupHAProxyNamedACL(term.aclName, sectionACLs, defaultsACLs); ok {
-				unshadowed := false
-				for _, p := range acl.ratePreds {
-					if !p.fetch.matchesTracked(trackedSlots, trackedTables) {
+				if term.negated {
+					// `unless !acl` fires when `acl` is true (OR of all lines).
+					unshadowed := false
+					for _, p := range acl.ratePreds {
+						if !p.fetch.matchesTracked(trackedSlots, trackedTables) || !p.enforcesUpperBound(false) {
+							continue
+						}
+						cf := canon.canonicalize(p.fetch)
+						deniedIvs := haproxyIntervalsForPreds([]haproxyRatePredicate{p})
+						if unshadowedTail(cf, deniedIvs) {
+							unshadowed = true
+							break
+						}
+					}
+					if !unshadowed {
 						continue
 					}
-					cf := canon.canonicalize(p.fetch)
-					deniedIvs := haproxyIntervalsForPreds([]haproxyRatePredicate{p})
-					if !term.negated {
-						deniedIvs = haproxyComplementIntervals(deniedIvs)
+				} else {
+					// `unless acl` fires when `acl` is false (AND of negated lines across all fetches).
+					byFetch := make(map[haproxyRateFetch][]haproxyRatePredicate)
+					for _, p := range acl.ratePreds {
+						cf := canon.canonicalize(p.fetch)
+						byFetch[cf] = append(byFetch[cf], p)
 					}
-					if unshadowedTail(cf, deniedIvs) {
-						unshadowed = true
-						break
+					allUnshadowed := len(byFetch) > 0
+					for cf, fPreds := range byFetch {
+						deniedIvs := haproxyComplementIntervals(haproxyIntervalsForPreds(fPreds))
+						if !unshadowedTail(cf, deniedIvs) {
+							allUnshadowed = false
+							break
+						}
 					}
-				}
-				if !unshadowed {
-					continue
+					if !allUnshadowed {
+						continue
+					}
 				}
 			}
 			branchEnforces = true
@@ -5890,8 +6140,32 @@ func haproxyRuleEnforcesRateLimit(
 
 // --- Envoy Pillar 1: WAF & Rate-Limiting ---
 
+func envoyEdgeConsumeVisit(visits *int, budgetExceeded *bool) bool {
+	if budgetExceeded != nil && *budgetExceeded {
+		return false
+	}
+	if visits != nil {
+		*visits++
+		if *visits > maxScannerYAMLNodeVisits {
+			if budgetExceeded != nil {
+				*budgetExceeded = true
+			}
+			return false
+		}
+	}
+	return true
+}
+
 func scanEnvoyEdgeHardening(relPath string, docs []*yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) {
-	for _, doc := range docs {
+	type docResult struct {
+		findings   []model.Finding
+		controls   []string
+		hasMissing bool
+	}
+	var results []docResult
+	anyBudgetExceeded := false
+
+	for docIdx, doc := range docs {
 		root := unwrapYAMLDocument(doc)
 		if root == nil || root.Kind != yaml.MappingNode {
 			continue
@@ -5900,7 +6174,51 @@ func scanEnvoyEdgeHardening(relPath string, docs []*yaml.Node, exempts *fileExem
 		active := make(map[*yaml.Node]bool)
 		activeHCM := make(map[*yaml.Node]bool)
 		hcmIdx := 0
-		walkEnvoyEdgeNode(relPath, root, 0, active, activeHCM, false, "", &hcmIdx, exempts, fp, isTest, allowPositive)
+		visits := 0
+		budgetExceeded := false
+		var docFP model.FilePosture
+		walkEnvoyEdgeNode(relPath, root, 0, active, activeHCM, false, "", &hcmIdx, &visits, &budgetExceeded, exempts, &docFP, isTest, allowPositive)
+		if budgetExceeded {
+			if hcmIdx > 0 || yamlDocHasEnvoyEdgeAST(root) {
+				anyBudgetExceeded = true
+				lineNo := maxLine(root.Line, 1)
+				exempt, exemptNote := lookupExemptionLines(exempts, lineNo, lineNo)
+				results = append(results, docResult{
+					hasMissing: true,
+					findings: []model.Finding{{
+						Fingerprint: policy.Fingerprint(policy.RuleHardeningWAF, relPath, fmt.Sprintf("envoy-yaml-budget-exceeded:%d", docIdx+1)),
+						RuleID:      policy.RuleHardeningWAF,
+						File:        relPath,
+						Line:        lineNo,
+						Message:     fmt.Sprintf("Envoy YAML document #%d exceeds maximum node traversal budget (%d visits); failing closed on WAF/rate-limiting verification", docIdx+1, maxScannerYAMLNodeVisits),
+						Remediation: "Remove deeply nested or exponentially expanding YAML anchors/aliases so every Envoy HttpConnectionManager can be statically verified for active rate-limiting or WAF protection.",
+						Severity:    model.SeverityError,
+						Posture:     model.PostureQuantumVulnerable,
+						Exempted:    exempt,
+						ExemptNote:  exemptNote,
+						IsTest:      isTest,
+					}},
+				})
+			}
+			continue
+		}
+		results = append(results, docResult{
+			findings:   docFP.Findings,
+			controls:   docFP.Hardening.WAFControls,
+			hasMissing: docFP.Hardening.HasMissingWAFOrRateLimit,
+		})
+	}
+
+	for _, r := range results {
+		fp.Findings = append(fp.Findings, r.findings...)
+		if r.hasMissing {
+			fp.Hardening.HasMissingWAFOrRateLimit = true
+		}
+		if !anyBudgetExceeded {
+			for _, ctrl := range r.controls {
+				fp.Hardening.AddWAFControl(ctrl)
+			}
+		}
 	}
 }
 
@@ -5922,12 +6240,21 @@ func isEnvoyAddressLoopback(addrNode *yaml.Node) bool {
 }
 
 func isEnvoyListenerLoopback(listenerNode *yaml.Node) bool {
+	visits := 0
+	exceeded := false
+	return isEnvoyListenerLoopbackBudget(listenerNode, &visits, &exceeded)
+}
+
+func isEnvoyListenerLoopbackBudget(listenerNode *yaml.Node, visits *int, budgetExceeded *bool) bool {
 	listenerNode = resolveYAMLAlias(listenerNode)
 	if listenerNode == nil || listenerNode.Kind != yaml.MappingNode {
 		return false
 	}
 	sawPrimaryAddr := false
 	for i := 0; i+1 < len(listenerNode.Content); i += 2 {
+		if !envoyEdgeConsumeVisit(visits, budgetExceeded) {
+			return false
+		}
 		k := resolveYAMLAlias(listenerNode.Content[i])
 		if k == nil || k.Kind != yaml.ScalarNode {
 			continue
@@ -5947,6 +6274,9 @@ func isEnvoyListenerLoopback(listenerNode *yaml.Node) bool {
 				return false
 			}
 			for _, elem := range addl.Content {
+				if !envoyEdgeConsumeVisit(visits, budgetExceeded) {
+					return false
+				}
 				entry := resolveYAMLAlias(elem)
 				if entry == nil || entry.Kind != yaml.MappingNode || yamlNodeHasDuplicateKeys(entry) {
 					return false
@@ -6006,8 +6336,8 @@ func isEnvoyEdgeRouterFilter(f *yaml.Node) bool {
 	return false
 }
 
-func walkEnvoyEdgeNode(relPath string, node *yaml.Node, depth int, active, activeHCM map[*yaml.Node]bool, inLoopback bool, listenerName string, hcmIdx *int, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
-	if node == nil || depth > maxHardeningYAMLDepth {
+func walkEnvoyEdgeNode(relPath string, node *yaml.Node, depth int, active, activeHCM map[*yaml.Node]bool, inLoopback bool, listenerName string, hcmIdx, visits *int, budgetExceeded *bool, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
+	if node == nil || depth > maxHardeningYAMLDepth || !envoyEdgeConsumeVisit(visits, budgetExceeded) {
 		return
 	}
 	if node.Kind == yaml.AliasNode && node.Alias != nil {
@@ -6016,21 +6346,27 @@ func walkEnvoyEdgeNode(relPath string, node *yaml.Node, depth int, active, activ
 		}
 		active[node.Alias] = true
 		defer delete(active, node.Alias)
-		walkEnvoyEdgeNode(relPath, node.Alias, depth+1, active, activeHCM, inLoopback, listenerName, hcmIdx, exempts, fp, isTest, allowPositive)
+		walkEnvoyEdgeNode(relPath, node.Alias, depth+1, active, activeHCM, inLoopback, listenerName, hcmIdx, visits, budgetExceeded, exempts, fp, isTest, allowPositive)
 		return
 	}
 
 	switch node.Kind {
 	case yaml.DocumentNode, yaml.SequenceNode:
 		for _, ch := range node.Content {
-			walkEnvoyEdgeNode(relPath, ch, depth+1, active, activeHCM, inLoopback, listenerName, hcmIdx, exempts, fp, isTest, allowPositive)
+			if budgetExceeded != nil && *budgetExceeded {
+				return
+			}
+			walkEnvoyEdgeNode(relPath, ch, depth+1, active, activeHCM, inLoopback, listenerName, hcmIdx, visits, budgetExceeded, exempts, fp, isTest, allowPositive)
 		}
 	case yaml.MappingNode:
 		// Detect Envoy listener address to avoid flagging loopback-only listeners.
 		loopback := inLoopback
 		curListener := listenerName
 		if yamlMappingValue(node, "filter_chains") != nil || yamlMappingValue(node, "filterChains") != nil {
-			loopback = isEnvoyListenerLoopback(node)
+			loopback = isEnvoyListenerLoopbackBudget(node, visits, budgetExceeded)
+			if budgetExceeded != nil && *budgetExceeded {
+				return
+			}
 			if lname, ok := yamlPlainStringScalar(yamlMappingValue(node, "name")); ok && strings.TrimSpace(lname) != "" {
 				curListener = strings.ToLower(strings.TrimSpace(lname))
 			}
@@ -6041,17 +6377,23 @@ func walkEnvoyEdgeNode(relPath string, node *yaml.Node, depth int, active, activ
 			defer delete(activeHCM, cfg)
 			if !loopback {
 				*hcmIdx++
-				inspectEnvoyHCM(relPath, *hcmIdx, curListener, node, exempts, fp, isTest, allowPositive)
+				inspectEnvoyHCM(relPath, *hcmIdx, curListener, node, visits, budgetExceeded, exempts, fp, isTest, allowPositive)
+				if budgetExceeded != nil && *budgetExceeded {
+					return
+				}
 			}
 		}
 
 		for i := 0; i+1 < len(node.Content); i += 2 {
+			if budgetExceeded != nil && *budgetExceeded {
+				return
+			}
 			k := resolveYAMLAlias(node.Content[i])
 			v := node.Content[i+1]
 			if k != nil && k.Kind == yaml.ScalarNode && strings.EqualFold(strings.TrimSpace(k.Value), "admin") {
 				continue
 			}
-			walkEnvoyEdgeNode(relPath, v, depth+1, active, activeHCM, loopback, curListener, hcmIdx, exempts, fp, isTest, allowPositive)
+			walkEnvoyEdgeNode(relPath, v, depth+1, active, activeHCM, loopback, curListener, hcmIdx, visits, budgetExceeded, exempts, fp, isTest, allowPositive)
 		}
 	case yaml.ScalarNode, yaml.AliasNode:
 	}
@@ -6089,7 +6431,7 @@ type envoyActiveProtectionFilter struct {
 	kind envoyFilterKind
 }
 
-func inspectEnvoyHCM(relPath string, idx int, listenerName string, hcmNode *yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
+func inspectEnvoyHCM(relPath string, idx int, listenerName string, hcmNode *yaml.Node, visits *int, budgetExceeded *bool, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
 	cfg := hcmNode
 	if tc := yamlMappingValue(hcmNode, "typed_config"); tc != nil && tc.Kind == yaml.MappingNode {
 		cfg = tc
@@ -6107,6 +6449,9 @@ func inspectEnvoyHCM(relPath string, idx int, listenerName string, hcmNode *yaml
 	var activeFilters []envoyActiveProtectionFilter
 	if httpFilters != nil && httpFilters.Kind == yaml.SequenceNode {
 		for _, elem := range httpFilters.Content {
+			if !envoyEdgeConsumeVisit(visits, budgetExceeded) {
+				return
+			}
 			f := resolveYAMLAlias(elem)
 			if f == nil || f.Kind != yaml.MappingNode {
 				continue
@@ -6120,7 +6465,10 @@ func inspectEnvoyHCM(relPath string, idx int, listenerName string, hcmNode *yaml
 		}
 	}
 
-	hasProtection := envoyHCMHasEffectiveProtection(cfg, activeFilters)
+	hasProtection := envoyHCMHasEffectiveProtection(cfg, activeFilters, visits, budgetExceeded)
+	if budgetExceeded != nil && *budgetExceeded {
+		return
+	}
 
 	if hasProtection {
 		if allowPositive {
@@ -6368,7 +6716,7 @@ func envoyFractionalPercentIsZero(node *yaml.Node) bool {
 	return !ok || num <= 0
 }
 
-func envoyNodeHasActiveRateLimits(node *yaml.Node) bool {
+func envoyNodeHasActiveRateLimits(node *yaml.Node, visits *int, budgetExceeded *bool) bool {
 	if node == nil || node.Kind != yaml.MappingNode {
 		return false
 	}
@@ -6380,6 +6728,9 @@ func envoyNodeHasActiveRateLimits(node *yaml.Node) bool {
 		return false
 	}
 	for _, elem := range rl.Content {
+		if !envoyEdgeConsumeVisit(visits, budgetExceeded) {
+			return false
+		}
 		m := resolveYAMLAlias(elem)
 		if m == nil || m.Kind != yaml.MappingNode || len(m.Content) == 0 {
 			continue
@@ -6392,15 +6743,21 @@ func envoyNodeHasActiveRateLimits(node *yaml.Node) bool {
 	return false
 }
 
-func envoyRouteHasGlobalRateLimits(vh, route *yaml.Node, ignoreVHRateLimits bool) bool {
-	vhHasRL := !ignoreVHRateLimits && envoyNodeHasActiveRateLimits(vh)
+func envoyRouteHasGlobalRateLimits(vh, route *yaml.Node, ignoreVHRateLimits bool, visits *int, budgetExceeded *bool) bool {
+	vhHasRL := !ignoreVHRateLimits && envoyNodeHasActiveRateLimits(vh, visits, budgetExceeded)
+	if budgetExceeded != nil && *budgetExceeded {
+		return false
+	}
 	if route == nil {
 		return vhHasRL
 	}
 	routeAction := yamlMappingValue(route, "route")
 	if routeAction != nil && routeAction.Kind == yaml.MappingNode {
-		if envoyNodeHasActiveRateLimits(routeAction) {
+		if envoyNodeHasActiveRateLimits(routeAction, visits, budgetExceeded) {
 			return true
+		}
+		if budgetExceeded != nil && *budgetExceeded {
+			return false
 		}
 		for _, k := range []string{"include_vh_rate_limits", "includeVhRateLimits"} {
 			if inc := yamlMappingValue(routeAction, k); inc != nil {
@@ -6413,12 +6770,12 @@ func envoyRouteHasGlobalRateLimits(vh, route *yaml.Node, ignoreVHRateLimits bool
 	return vhHasRL
 }
 
-func envoyPerFilterEntryIgnoresVHRateLimits(entry *yaml.Node) bool {
-	return envoyPerFilterEntryIgnoresVHRateLimitsDepth(entry, 0)
+func envoyPerFilterEntryIgnoresVHRateLimits(entry *yaml.Node, visits *int, budgetExceeded *bool) bool {
+	return envoyPerFilterEntryIgnoresVHRateLimitsDepth(entry, 0, visits, budgetExceeded)
 }
 
-func envoyPerFilterEntryIgnoresVHRateLimitsDepth(entry *yaml.Node, depth int) bool {
-	if depth > maxHardeningYAMLDepth {
+func envoyPerFilterEntryIgnoresVHRateLimitsDepth(entry *yaml.Node, depth int, visits *int, budgetExceeded *bool) bool {
+	if depth > maxHardeningYAMLDepth || !envoyEdgeConsumeVisit(visits, budgetExceeded) {
 		return true
 	}
 	entry = resolveYAMLAlias(entry)
@@ -6431,11 +6788,11 @@ func envoyPerFilterEntryIgnoresVHRateLimitsDepth(entry *yaml.Node, depth int) bo
 	}
 	if envoyIsTypedStructType(typeLower) {
 		val := resolveYAMLAlias(yamlMappingValue(entry, "value"))
-		return envoyPerFilterEntryIgnoresVHRateLimitsDepth(val, depth+1)
+		return envoyPerFilterEntryIgnoresVHRateLimitsDepth(val, depth+1, visits, budgetExceeded)
 	}
 	if envoyIsFilterConfigType(typeLower) {
 		inner := resolveYAMLAlias(yamlMappingValue(entry, "config"))
-		return envoyPerFilterEntryIgnoresVHRateLimitsDepth(inner, depth+1)
+		return envoyPerFilterEntryIgnoresVHRateLimitsDepth(inner, depth+1, visits, budgetExceeded)
 	}
 	for _, key := range []string{"vh_rate_limits", "vhRateLimits"} {
 		if vNode := yamlMappingValue(entry, key); vNode != nil {
@@ -6513,7 +6870,7 @@ func envoyTypedPerFilterConfigStrict(node *yaml.Node) (pfc *yaml.Node, invalid b
 	return pfc, false
 }
 
-func envoyHCMHasEffectiveProtection(cfg *yaml.Node, activeFilters []envoyActiveProtectionFilter) bool {
+func envoyHCMHasEffectiveProtection(cfg *yaml.Node, activeFilters []envoyActiveProtectionFilter, visits *int, budgetExceeded *bool) bool {
 	if len(activeFilters) == 0 {
 		return false
 	}
@@ -6545,10 +6902,13 @@ func envoyHCMHasEffectiveProtection(cfg *yaml.Node, activeFilters []envoyActiveP
 			if entries := lookupEnvoyPerFilterEntries(rcPFC, af); len(entries) > 0 {
 				disabled := false
 				for _, entry := range entries {
-					if envoyPerFilterEntryDisables(entry, af.kind) {
+					if envoyPerFilterEntryDisables(entry, af.kind, visits, budgetExceeded) {
 						disabled = true
 						break
 					}
+				}
+				if budgetExceeded != nil && *budgetExceeded {
+					return false
 				}
 				if disabled {
 					continue
@@ -6560,6 +6920,9 @@ func envoyHCMHasEffectiveProtection(cfg *yaml.Node, activeFilters []envoyActiveP
 	}
 
 	for _, vhElem := range vhosts.Content {
+		if !envoyEdgeConsumeVisit(visits, budgetExceeded) {
+			return false
+		}
 		vh := resolveYAMLAlias(vhElem)
 		if vh == nil || vh.Kind != yaml.MappingNode {
 			continue
@@ -6570,12 +6933,15 @@ func envoyHCMHasEffectiveProtection(cfg *yaml.Node, activeFilters []envoyActiveP
 		}
 		routes := yamlMappingValue(vh, "routes")
 		if routes == nil || routes.Kind != yaml.SequenceNode || len(routes.Content) == 0 {
-			if !envoyAnyFilterProtectsRoute(activeFilters, vh, nil, rcPFC, vhPFC, nil, nil) {
+			if !envoyAnyFilterProtectsRoute(activeFilters, vh, nil, rcPFC, vhPFC, nil, nil, visits, budgetExceeded) {
 				return false
 			}
 			continue
 		}
 		for _, rElem := range routes.Content {
+			if !envoyEdgeConsumeVisit(visits, budgetExceeded) {
+				return false
+			}
 			r := resolveYAMLAlias(rElem)
 			if r == nil || r.Kind != yaml.MappingNode {
 				continue
@@ -6594,6 +6960,9 @@ func envoyHCMHasEffectiveProtection(cfg *yaml.Node, activeFilters []envoyActiveP
 				if wc != nil && wc.Kind == yaml.MappingNode {
 					if clusters := resolveYAMLAlias(yamlMappingValue(wc, "clusters")); clusters != nil && clusters.Kind == yaml.SequenceNode {
 						for _, clElem := range clusters.Content {
+							if !envoyEdgeConsumeVisit(visits, budgetExceeded) {
+								return false
+							}
 							cl := resolveYAMLAlias(clElem)
 							if cl == nil || cl.Kind != yaml.MappingNode {
 								continue
@@ -6606,7 +6975,7 @@ func envoyHCMHasEffectiveProtection(cfg *yaml.Node, activeFilters []envoyActiveP
 							if clInvalid {
 								return false
 							}
-							if !envoyAnyFilterProtectsRoute(activeFilters, vh, r, rcPFC, vhPFC, rPFC, clPFC) {
+							if !envoyAnyFilterProtectsRoute(activeFilters, vh, r, rcPFC, vhPFC, rPFC, clPFC, visits, budgetExceeded) {
 								return false
 							}
 						}
@@ -6614,7 +6983,7 @@ func envoyHCMHasEffectiveProtection(cfg *yaml.Node, activeFilters []envoyActiveP
 				}
 			}
 			if !checkedCluster {
-				if !envoyAnyFilterProtectsRoute(activeFilters, vh, r, rcPFC, vhPFC, rPFC, nil) {
+				if !envoyAnyFilterProtectsRoute(activeFilters, vh, r, rcPFC, vhPFC, rPFC, nil, visits, budgetExceeded) {
 					return false
 				}
 			}
@@ -6623,7 +6992,10 @@ func envoyHCMHasEffectiveProtection(cfg *yaml.Node, activeFilters []envoyActiveP
 	return true
 }
 
-func envoyAnyFilterProtectsRoute(activeFilters []envoyActiveProtectionFilter, vh, route, rcPFC, vhPFC, routePFC, clusterPFC *yaml.Node) bool {
+func envoyAnyFilterProtectsRoute(activeFilters []envoyActiveProtectionFilter, vh, route, rcPFC, vhPFC, routePFC, clusterPFC *yaml.Node, visits *int, budgetExceeded *bool) bool {
+	if budgetExceeded != nil && *budgetExceeded {
+		return false
+	}
 	for _, pfc := range []*yaml.Node{rcPFC, vhPFC, routePFC, clusterPFC} {
 		if pfc != nil && yamlNodeHasDuplicateKeys(pfc) {
 			return false
@@ -6637,13 +7009,16 @@ func envoyAnyFilterProtectsRoute(activeFilters []envoyActiveProtectionFilter, vh
 				levelDisables := false
 				levelIgnoresVHRL := false
 				for _, entry := range entries {
-					if envoyPerFilterEntryDisables(entry, af.kind) {
+					if envoyPerFilterEntryDisables(entry, af.kind, visits, budgetExceeded) {
 						levelDisables = true
 						break
 					}
-					if af.kind == envoyFilterGlobalRateLimit && envoyPerFilterEntryIgnoresVHRateLimits(entry) {
+					if af.kind == envoyFilterGlobalRateLimit && envoyPerFilterEntryIgnoresVHRateLimits(entry, visits, budgetExceeded) {
 						levelIgnoresVHRL = true
 					}
+				}
+				if budgetExceeded != nil && *budgetExceeded {
+					return false
 				}
 				disabled = levelDisables
 				if af.kind == envoyFilterGlobalRateLimit {
@@ -6654,7 +7029,10 @@ func envoyAnyFilterProtectsRoute(activeFilters []envoyActiveProtectionFilter, vh
 		if disabled {
 			continue
 		}
-		if af.kind == envoyFilterGlobalRateLimit && !envoyRouteHasGlobalRateLimits(vh, route, ignoreVHRL) {
+		if af.kind == envoyFilterGlobalRateLimit && !envoyRouteHasGlobalRateLimits(vh, route, ignoreVHRL, visits, budgetExceeded) {
+			if budgetExceeded != nil && *budgetExceeded {
+				return false
+			}
 			continue
 		}
 		return true
@@ -6695,12 +7073,12 @@ func envoyIsFilterConfigType(typeLower string) bool {
 		strings.Contains(typeLower, "route.v2.filterconfig")
 }
 
-func envoyPerFilterEntryDisables(entry *yaml.Node, kind envoyFilterKind) bool {
-	return envoyPerFilterEntryDisablesDepth(entry, "", kind, 0)
+func envoyPerFilterEntryDisables(entry *yaml.Node, kind envoyFilterKind, visits *int, budgetExceeded *bool) bool {
+	return envoyPerFilterEntryDisablesDepth(entry, "", kind, 0, visits, budgetExceeded)
 }
 
-func envoyPerFilterEntryDisablesDepth(entry *yaml.Node, effectiveType string, kind envoyFilterKind, depth int) bool {
-	if depth > maxHardeningYAMLDepth {
+func envoyPerFilterEntryDisablesDepth(entry *yaml.Node, effectiveType string, kind envoyFilterKind, depth int, visits *int, budgetExceeded *bool) bool {
+	if depth > maxHardeningYAMLDepth || !envoyEdgeConsumeVisit(visits, budgetExceeded) {
 		return true
 	}
 	entry = resolveYAMLAlias(entry)
@@ -6720,7 +7098,7 @@ func envoyPerFilterEntryDisablesDepth(entry *yaml.Node, effectiveType string, ki
 		if val == nil || val.Kind != yaml.MappingNode || len(val.Content) == 0 {
 			return true
 		}
-		return envoyPerFilterEntryDisablesDepth(val, typeURL, kind, depth+1)
+		return envoyPerFilterEntryDisablesDepth(val, typeURL, kind, depth+1, visits, budgetExceeded)
 	}
 	if dNode := yamlMappingValue(entry, "disabled"); dNode != nil {
 		if b, ok := extractEnvoyBoolValue(dNode); ok && b {
@@ -6737,12 +7115,12 @@ func envoyPerFilterEntryDisablesDepth(entry *yaml.Node, effectiveType string, ki
 			innerType = strings.ToLower(strings.TrimSpace(t))
 		}
 		if envoyIsFilterConfigType(innerType) || envoyIsTypedStructType(innerType) {
-			return envoyPerFilterEntryDisablesDepth(inner, "", kind, depth+1)
+			return envoyPerFilterEntryDisablesDepth(inner, "", kind, depth+1, visits, budgetExceeded)
 		}
 		if kind == envoyFilterLocalRateLimit && !envoyLocalRateLimitConfigActive(inner) {
 			return true
 		}
-		return envoyPerFilterEntryDisablesDepth(inner, "", kind, depth+1)
+		return envoyPerFilterEntryDisablesDepth(inner, "", kind, depth+1, visits, budgetExceeded)
 	}
 	switch kind {
 	case envoyFilterLocalRateLimit:
