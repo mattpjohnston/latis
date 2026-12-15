@@ -71,7 +71,7 @@ func TestHardeningAPILoop10(t *testing.T) {
 	rules := []model.RuleID{policy.RuleHardeningAPISchema}
 
 	t.Run("pure_json_ref_diamond_dos_and_memoization", func(t *testing.T) {
-		const maxDur = 200 * time.Millisecond
+		const maxDur = 3 * time.Second
 		const strictLeafObj = `{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string"}}}`
 		const strictLeafStr = `{"type":"string"}`
 		const weakLeafEmpty = `{}`

@@ -145,11 +145,12 @@ func yamlMappingValue(mapping *yaml.Node, wantKey string) *yaml.Node {
 }
 
 // yamlNodeHasDuplicateKeys reports whether any YAML mapping within node contains duplicate keys,
-// failing closed (returning true) if alias/revisit traversal exceeds the per-call visit budget.
+// failing closed (returning true) if traversal exceeds depth 64, encounters a cycle, or exceeds
+// the per-call visit budget.
 func yamlNodeHasDuplicateKeys(node *yaml.Node) bool {
 	visits := 0
-	hasDup, _ := walkYAMLDupKeys(node, make(map[*yaml.Node]bool), make(map[*yaml.Node]bool), make(map[*yaml.Node]bool), &visits, 0)
-	return hasDup
+	hasDup, truncated := walkYAMLDupKeys(node, make(map[*yaml.Node]bool), make(map[*yaml.Node]bool), make(map[*yaml.Node]bool), &visits, 0)
+	return hasDup || truncated
 }
 
 func walkYAMLDupKeys(node *yaml.Node, active, verifiedClean, seenPhysical map[*yaml.Node]bool, visits *int, depth int) (hasDup, truncated bool) {

@@ -1468,8 +1468,68 @@ func (b *openAPISchemaWalkBudget) resolveLocalPointer(root *yaml.Node, ptr strin
 	return target
 }
 
+type openAPISchemaWalkState struct {
+	strictVisitedRefs map[string]bool
+	strictActiveNodes map[*yaml.Node]bool
+	condVisitedRefs   map[string]bool
+	condActiveNodes   map[*yaml.Node]bool
+	directRefEpoch    map[string]int
+	directAliasEpoch  map[*yaml.Node]int
+	directEpoch       int
+	nextDirectEpoch   int
+}
+
+func (s *openAPISchemaWalkState) enterFreshDirectEpoch() int {
+	saved := s.directEpoch
+	s.nextDirectEpoch++
+	s.directEpoch = s.nextDirectEpoch
+	return saved
+}
+
+func (s *openAPISchemaWalkState) restoreDirectEpoch(saved int) {
+	s.directEpoch = saved
+}
+
+func (s *openAPISchemaWalkState) isDirectAlias(n *yaml.Node) bool {
+	return s.directAliasEpoch[n] == s.directEpoch
+}
+
+func (s *openAPISchemaWalkState) enterDirectAlias(n *yaml.Node) int {
+	prev := s.directAliasEpoch[n]
+	s.directAliasEpoch[n] = s.directEpoch
+	return prev
+}
+
+func (s *openAPISchemaWalkState) restoreDirectAlias(n *yaml.Node, prev int) {
+	s.directAliasEpoch[n] = prev
+}
+
+func (s *openAPISchemaWalkState) isDirectRef(ref string) bool {
+	return s.directRefEpoch[ref] == s.directEpoch
+}
+
+func (s *openAPISchemaWalkState) enterDirectRef(ref string) int {
+	prev := s.directRefEpoch[ref]
+	s.directRefEpoch[ref] = s.directEpoch
+	return prev
+}
+
+func (s *openAPISchemaWalkState) restoreDirectRef(ref string, prev int) {
+	s.directRefEpoch[ref] = prev
+}
+
 func findWeakOpenAPISchemaWithBudget(root, schema *yaml.Node, isOpenAPI31 bool, budget *openAPISchemaWalkBudget) (string, int, bool) {
-	reason, line, weak, _, _ := findWeakOpenAPISchema(root, schema, isOpenAPI31, make(map[string]bool), make(map[string]bool), make(map[*yaml.Node]bool), make(map[*yaml.Node]bool), 0, budget)
+	state := &openAPISchemaWalkState{
+		strictVisitedRefs: make(map[string]bool),
+		strictActiveNodes: make(map[*yaml.Node]bool),
+		condVisitedRefs:   make(map[string]bool),
+		condActiveNodes:   make(map[*yaml.Node]bool),
+		directRefEpoch:    make(map[string]int),
+		directAliasEpoch:  make(map[*yaml.Node]int),
+		directEpoch:       1,
+		nextDirectEpoch:   1,
+	}
+	reason, line, weak, _, _ := findWeakOpenAPISchema(root, schema, isOpenAPI31, state, 0, budget)
 	return reason, line, weak
 }
 
@@ -1512,7 +1572,7 @@ func checkOpenAPIEnumNodes(enumNodes []*yaml.Node, parentLine int) (hasValidEnum
 	return true, "", 0, false
 }
 
-func checkOpenAPIDependentAndConditionalSchemas(root, schema *yaml.Node, isOpenAPI31 bool, visitedRefs, directRefChain map[string]bool, activeNodes, directAliasChain map[*yaml.Node]bool, depth int, budget *openAPISchemaWalkBudget) (string, int, bool, bool, int) {
+func checkOpenAPIDependentAndConditionalSchemas(root, schema *yaml.Node, isOpenAPI31 bool, state *openAPISchemaWalkState, depth int, budget *openAPISchemaWalkBudget) (string, int, bool, bool, int) {
 	cycleHit := false
 	maxRelDepth := 0
 	for _, depNode := range yamlMappingValuesExact(schema, "dependentSchemas") {
@@ -1520,7 +1580,7 @@ func checkOpenAPIDependentAndConditionalSchemas(root, schema *yaml.Node, isOpenA
 			return "schema `dependentSchemas` must be a mapping of dependent schemas", yamlNodeLine(depNode, schema.Line), true, false, 0
 		}
 		for i := 0; i+1 < len(depNode.Content); i += 2 {
-			reason, line, weak, childCycle, childDepth := checkOpenAPIConditionalSubschema(root, depNode.Content[i+1], isOpenAPI31, visitedRefs, directRefChain, activeNodes, directAliasChain, depth+1, budget)
+			reason, line, weak, childCycle, childDepth := checkOpenAPIConditionalSubschema(root, depNode.Content[i+1], isOpenAPI31, state, depth+1, budget)
 			if weak {
 				return reason, line, true, false, 0
 			}
@@ -1534,7 +1594,7 @@ func checkOpenAPIDependentAndConditionalSchemas(root, schema *yaml.Node, isOpenA
 	}
 	for _, kw := range []string{"if", "then", "else"} {
 		for _, sub := range yamlMappingValuesExact(schema, kw) {
-			reason, line, weak, childCycle, childDepth := checkOpenAPIConditionalSubschema(root, sub, isOpenAPI31, visitedRefs, directRefChain, activeNodes, directAliasChain, depth+1, budget)
+			reason, line, weak, childCycle, childDepth := checkOpenAPIConditionalSubschema(root, sub, isOpenAPI31, state, depth+1, budget)
 			if weak {
 				return reason, line, true, false, 0
 			}
@@ -1549,7 +1609,7 @@ func checkOpenAPIDependentAndConditionalSchemas(root, schema *yaml.Node, isOpenA
 	return "", 0, false, cycleHit, maxRelDepth
 }
 
-func checkOpenAPIConditionalSubschema(root, sub *yaml.Node, isOpenAPI31 bool, visitedRefs, directRefChain map[string]bool, activeNodes, directAliasChain map[*yaml.Node]bool, depth int, budget *openAPISchemaWalkBudget) (string, int, bool, bool, int) {
+func checkOpenAPIConditionalSubschema(root, sub *yaml.Node, isOpenAPI31 bool, state *openAPISchemaWalkState, depth int, budget *openAPISchemaWalkBudget) (string, int, bool, bool, int) {
 	if !budget.consume() {
 		return openAPISchemaBudgetExceededReason, yamlNodeLine(sub, 0), true, false, 0
 	}
@@ -1563,7 +1623,7 @@ func checkOpenAPIConditionalSubschema(root, sub *yaml.Node, isOpenAPI31 bool, vi
 		if sub.Alias == nil {
 			return "invalid YAML alias in conditional/dependent subschema", sub.Line, true, false, 0
 		}
-		reason, line, weak, childCycle, childDepth := checkOpenAPIConditionalSubschema(root, sub.Alias, isOpenAPI31, visitedRefs, directRefChain, activeNodes, directAliasChain, depth+1, budget)
+		reason, line, weak, childCycle, childDepth := checkOpenAPIConditionalSubschema(root, sub.Alias, isOpenAPI31, state, depth+1, budget)
 		if weak {
 			return reason, line, true, false, 0
 		}
@@ -1581,10 +1641,10 @@ func checkOpenAPIConditionalSubschema(root, sub *yaml.Node, isOpenAPI31 bool, vi
 		}
 		return "non-object conditional/dependent subschema is invalid or unconstrained", sub.Line, true, false, 0
 	}
-	if directAliasChain[sub] {
+	if state.isDirectAlias(sub) {
 		return "conditional/dependent subschema contains a cyclic YAML alias that cannot be statically verified", sub.Line, true, false, 0
 	}
-	if activeNodes[sub] {
+	if state.condActiveNodes[sub] {
 		return "", 0, false, true, 0
 	}
 	cacheKey := openAPISchemaCacheKey{node: sub, isOpenAPI31: isOpenAPI31}
@@ -1596,10 +1656,10 @@ func checkOpenAPIConditionalSubschema(root, sub *yaml.Node, isOpenAPI31 bool, vi
 			return "", 0, false, false, cachedDepth
 		}
 	}
-	activeNodes[sub] = true
-	directAliasChain[sub] = true
-	defer delete(directAliasChain, sub)
-	defer delete(activeNodes, sub)
+	state.condActiveNodes[sub] = true
+	prevAlias := state.enterDirectAlias(sub)
+	defer state.restoreDirectAlias(sub, prevAlias)
+	defer delete(state.condActiveNodes, sub)
 	if dynRefNodes := yamlMappingValuesExact(sub, "$dynamicRef"); len(dynRefNodes) > 0 {
 		return "schema uses `$dynamicRef` which cannot be statically verified", maxLine(dynRefNodes[0].Line, sub.Line), true, false, 0
 	}
@@ -1617,10 +1677,10 @@ func checkOpenAPIConditionalSubschema(root, sub *yaml.Node, isOpenAPI31 bool, vi
 			if !strings.HasPrefix(refStr, "#/") {
 				return fmt.Sprintf("conditional/dependent subschema uses external `$ref` %q which cannot be statically verified", refStr), maxLine(refNode.Line, sub.Line), true, false, 0
 			}
-			if directRefChain[refStr] {
+			if state.isDirectRef(refStr) {
 				return fmt.Sprintf("conditional/dependent subschema contains a cyclic `$ref` %q that cannot be statically verified", refStr), maxLine(refNode.Line, sub.Line), true, false, 0
 			}
-			if visitedRefs[refStr] {
+			if state.condVisitedRefs[refStr] {
 				cycleHit = true
 				continue
 			}
@@ -1628,11 +1688,11 @@ func checkOpenAPIConditionalSubschema(root, sub *yaml.Node, isOpenAPI31 bool, vi
 			if target == nil {
 				return fmt.Sprintf("conditional/dependent subschema uses unresolvable local `$ref` %q", refStr), maxLine(refNode.Line, sub.Line), true, false, 0
 			}
-			visitedRefs[refStr] = true
-			directRefChain[refStr] = true
-			reason, _, weak, childCycle, childDepth := checkOpenAPIConditionalSubschema(root, target, isOpenAPI31, visitedRefs, directRefChain, activeNodes, directAliasChain, depth+1, budget)
-			delete(directRefChain, refStr)
-			delete(visitedRefs, refStr)
+			state.condVisitedRefs[refStr] = true
+			prevRef := state.enterDirectRef(refStr)
+			reason, _, weak, childCycle, childDepth := checkOpenAPIConditionalSubschema(root, target, isOpenAPI31, state, depth+1, budget)
+			state.restoreDirectRef(refStr, prevRef)
+			delete(state.condVisitedRefs, refStr)
 			if weak {
 				return fmt.Sprintf("%s (via %s)", reason, refStr), maxLine(refNode.Line, sub.Line), true, false, 0
 			}
@@ -1667,7 +1727,9 @@ func checkOpenAPIConditionalSubschema(root, sub *yaml.Node, isOpenAPI31 bool, vi
 			return "conditional/dependent subschema `properties` must be a mapping of property schemas", yamlNodeLine(propsNode, sub.Line), true, false, 0
 		}
 		for i := 0; i+1 < len(propsNode.Content); i += 2 {
-			reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, propsNode.Content[i+1], isOpenAPI31, visitedRefs, make(map[string]bool), activeNodes, make(map[*yaml.Node]bool), depth+1, budget)
+			savedEpoch := state.enterFreshDirectEpoch()
+			reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, propsNode.Content[i+1], isOpenAPI31, state, depth+1, budget)
+			state.restoreDirectEpoch(savedEpoch)
 			if weak {
 				return reason, line, true, false, 0
 			}
@@ -1684,7 +1746,9 @@ func checkOpenAPIConditionalSubschema(root, sub *yaml.Node, isOpenAPI31 bool, vi
 			return "conditional/dependent subschema `patternProperties` must be a mapping of pattern schemas", yamlNodeLine(patPropsNode, sub.Line), true, false, 0
 		}
 		for i := 0; i+1 < len(patPropsNode.Content); i += 2 {
-			reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, patPropsNode.Content[i+1], isOpenAPI31, visitedRefs, make(map[string]bool), activeNodes, make(map[*yaml.Node]bool), depth+1, budget)
+			savedEpoch := state.enterFreshDirectEpoch()
+			reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, patPropsNode.Content[i+1], isOpenAPI31, state, depth+1, budget)
+			state.restoreDirectEpoch(savedEpoch)
 			if weak {
 				return reason, line, true, false, 0
 			}
@@ -1704,7 +1768,9 @@ func checkOpenAPIConditionalSubschema(root, sub *yaml.Node, isOpenAPI31 bool, vi
 			return "conditional/dependent subschema has invalid or empty `prefixItems`", yamlNodeLine(prefixItems, sub.Line), true, false, 0
 		}
 		for _, elem := range prefixItems.Content {
-			reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, elem, isOpenAPI31, visitedRefs, make(map[string]bool), activeNodes, make(map[*yaml.Node]bool), depth+1, budget)
+			savedEpoch := state.enterFreshDirectEpoch()
+			reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, elem, isOpenAPI31, state, depth+1, budget)
+			state.restoreDirectEpoch(savedEpoch)
 			if weak {
 				return reason, line, true, false, 0
 			}
@@ -1732,7 +1798,9 @@ func checkOpenAPIConditionalSubschema(root, sub *yaml.Node, isOpenAPI31 bool, vi
 		if items.Kind != yaml.MappingNode {
 			return "conditional/dependent subschema `items` must be a strict schema object or `false`", maxLine(items.Line, sub.Line), true, false, 0
 		}
-		reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, items, isOpenAPI31, visitedRefs, make(map[string]bool), activeNodes, make(map[*yaml.Node]bool), depth+1, budget)
+		savedEpoch := state.enterFreshDirectEpoch()
+		reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, items, isOpenAPI31, state, depth+1, budget)
+		state.restoreDirectEpoch(savedEpoch)
 		if weak {
 			return reason, line, true, false, 0
 		}
@@ -1749,7 +1817,7 @@ func checkOpenAPIConditionalSubschema(root, sub *yaml.Node, isOpenAPI31 bool, vi
 				return fmt.Sprintf("empty or invalid `%s` combinator in conditional/dependent subschema", comb), yamlNodeLine(seq, sub.Line), true, false, 0
 			}
 			for _, elem := range seq.Content {
-				reason, line, weak, childCycle, childDepth := checkOpenAPIConditionalSubschema(root, elem, isOpenAPI31, visitedRefs, directRefChain, activeNodes, directAliasChain, depth+1, budget)
+				reason, line, weak, childCycle, childDepth := checkOpenAPIConditionalSubschema(root, elem, isOpenAPI31, state, depth+1, budget)
 				if weak {
 					return reason, line, true, false, 0
 				}
@@ -1762,7 +1830,7 @@ func checkOpenAPIConditionalSubschema(root, sub *yaml.Node, isOpenAPI31 bool, vi
 			}
 		}
 	}
-	depReason, depLine, depWeak, depCycle, depDepth := checkOpenAPIDependentAndConditionalSchemas(root, sub, isOpenAPI31, visitedRefs, directRefChain, activeNodes, directAliasChain, depth, budget)
+	depReason, depLine, depWeak, depCycle, depDepth := checkOpenAPIDependentAndConditionalSchemas(root, sub, isOpenAPI31, state, depth, budget)
 	if depWeak {
 		return depReason, depLine, true, false, 0
 	}
@@ -1778,7 +1846,7 @@ func checkOpenAPIConditionalSubschema(root, sub *yaml.Node, isOpenAPI31 bool, vi
 	return "", 0, false, cycleHit, maxRelDepth
 }
 
-func findWeakOpenAPISchema(root, schema *yaml.Node, isOpenAPI31 bool, visitedRefs, directRefChain map[string]bool, activeNodes, directAliasChain map[*yaml.Node]bool, depth int, budget *openAPISchemaWalkBudget) (string, int, bool, bool, int) {
+func findWeakOpenAPISchema(root, schema *yaml.Node, isOpenAPI31 bool, state *openAPISchemaWalkState, depth int, budget *openAPISchemaWalkBudget) (string, int, bool, bool, int) {
 	if !budget.consume() {
 		return openAPISchemaBudgetExceededReason, yamlNodeLine(schema, 0), true, false, 0
 	}
@@ -1792,7 +1860,7 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, isOpenAPI31 bool, visitedRef
 		if schema.Alias == nil {
 			return "invalid YAML alias in schema", schema.Line, true, false, 0
 		}
-		reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, schema.Alias, isOpenAPI31, visitedRefs, directRefChain, activeNodes, directAliasChain, depth+1, budget)
+		reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, schema.Alias, isOpenAPI31, state, depth+1, budget)
 		if weak {
 			return reason, line, true, false, 0
 		}
@@ -1810,10 +1878,10 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, isOpenAPI31 bool, visitedRef
 		}
 		return "non-object schema value is invalid or unconstrained", schema.Line, true, false, 0
 	}
-	if directAliasChain[schema] {
+	if state.isDirectAlias(schema) {
 		return "schema contains a cyclic YAML alias that cannot be statically verified", schema.Line, true, false, 0
 	}
-	if activeNodes[schema] {
+	if state.strictActiveNodes[schema] {
 		return "", 0, false, true, 0
 	}
 	cacheKey := openAPISchemaCacheKey{node: schema, isOpenAPI31: isOpenAPI31}
@@ -1838,7 +1906,9 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, isOpenAPI31 bool, visitedRef
 	// validators, so evaluate only the `$ref` target and never credit sibling keywords.
 	if refNodes := yamlMappingValuesExact(schema, "$ref"); len(refNodes) > 0 {
 		if isOpenAPI31 && openAPISchemaHasSiblingSchemaKeywords(schema) {
-			reason, line, weak, cycleHit, relDepth := evalOpenAPIAllOfSchema(root, schema, isOpenAPI31, visitedRefs, directRefChain, activeNodes, directAliasChain, depth, budget)
+			state.strictActiveNodes[schema] = true
+			defer delete(state.strictActiveNodes, schema)
+			reason, line, weak, cycleHit, relDepth := evalOpenAPIAllOfSchema(root, schema, isOpenAPI31, state, depth, budget)
 			if weak {
 				return reason, line, true, false, 0
 			}
@@ -1847,10 +1917,10 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, isOpenAPI31 bool, visitedRef
 			}
 			return "", 0, false, cycleHit, relDepth
 		}
-		activeNodes[schema] = true
-		directAliasChain[schema] = true
-		defer delete(directAliasChain, schema)
-		defer delete(activeNodes, schema)
+		state.strictActiveNodes[schema] = true
+		prevAlias := state.enterDirectAlias(schema)
+		defer state.restoreDirectAlias(schema, prevAlias)
+		defer delete(state.strictActiveNodes, schema)
 		cycleHit := false
 		maxRelDepth := 0
 		for _, refNode := range refNodes {
@@ -1861,10 +1931,10 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, isOpenAPI31 bool, visitedRef
 			if !strings.HasPrefix(refStr, "#/") {
 				return fmt.Sprintf("schema uses external `$ref` %q which cannot be statically verified", refStr), maxLine(refNode.Line, schema.Line), true, false, 0
 			}
-			if directRefChain[refStr] {
+			if state.isDirectRef(refStr) {
 				return fmt.Sprintf("schema contains a cyclic `$ref` %q that cannot be statically verified", refStr), maxLine(refNode.Line, schema.Line), true, false, 0
 			}
-			if visitedRefs[refStr] {
+			if state.strictVisitedRefs[refStr] {
 				cycleHit = true
 				continue
 			}
@@ -1872,11 +1942,11 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, isOpenAPI31 bool, visitedRef
 			if target == nil {
 				return fmt.Sprintf("schema uses unresolvable local `$ref` %q", refStr), maxLine(refNode.Line, schema.Line), true, false, 0
 			}
-			visitedRefs[refStr] = true
-			directRefChain[refStr] = true
-			reason, _, weak, childCycle, childDepth := findWeakOpenAPISchema(root, target, isOpenAPI31, visitedRefs, directRefChain, activeNodes, directAliasChain, depth+1, budget)
-			delete(directRefChain, refStr)
-			delete(visitedRefs, refStr)
+			state.strictVisitedRefs[refStr] = true
+			prevRef := state.enterDirectRef(refStr)
+			reason, _, weak, childCycle, childDepth := findWeakOpenAPISchema(root, target, isOpenAPI31, state, depth+1, budget)
+			state.restoreDirectRef(refStr, prevRef)
+			delete(state.strictVisitedRefs, refStr)
 			if weak {
 				// Anchor the finding line on the $ref call-site when present for clear diagnostics.
 				return fmt.Sprintf("%s (via %s)", reason, refStr), maxLine(refNode.Line, schema.Line), true, false, 0
@@ -1906,7 +1976,9 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, isOpenAPI31 bool, visitedRef
 				return "empty or invalid `allOf` combinator is unconstrained", yamlNodeLine(allOfSeq, schema.Line), true, false, 0
 			}
 		}
-		reason, line, weak, cycleHit, relDepth := evalOpenAPIAllOfSchema(root, schema, isOpenAPI31, visitedRefs, directRefChain, activeNodes, directAliasChain, depth, budget)
+		state.strictActiveNodes[schema] = true
+		defer delete(state.strictActiveNodes, schema)
+		reason, line, weak, cycleHit, relDepth := evalOpenAPIAllOfSchema(root, schema, isOpenAPI31, state, depth, budget)
 		if weak {
 			return reason, line, true, false, 0
 		}
@@ -1916,10 +1988,10 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, isOpenAPI31 bool, visitedRef
 		return "", 0, false, cycleHit, relDepth
 	}
 
-	activeNodes[schema] = true
-	directAliasChain[schema] = true
-	defer delete(directAliasChain, schema)
-	defer delete(activeNodes, schema)
+	state.strictActiveNodes[schema] = true
+	prevAlias := state.enterDirectAlias(schema)
+	defer state.restoreDirectAlias(schema, prevAlias)
+	defer delete(state.strictActiveNodes, schema)
 
 	cycleHit := false
 	maxRelDepth := 0
@@ -1933,7 +2005,7 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, isOpenAPI31 bool, visitedRef
 			}
 			hasCombinator = true
 			for _, elem := range seq.Content {
-				reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, elem, isOpenAPI31, visitedRefs, directRefChain, activeNodes, directAliasChain, depth+1, budget)
+				reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, elem, isOpenAPI31, state, depth+1, budget)
 				if weak {
 					return reason, line, true, false, 0
 				}
@@ -1963,7 +2035,7 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, isOpenAPI31 bool, visitedRef
 	}
 	hasValidConst := isOpenAPI31 && len(yamlMappingValuesExact(schema, "const")) > 0
 
-	depReason, depLine, depWeak, depCycle, depDepth := checkOpenAPIDependentAndConditionalSchemas(root, schema, isOpenAPI31, visitedRefs, directRefChain, activeNodes, directAliasChain, depth, budget)
+	depReason, depLine, depWeak, depCycle, depDepth := checkOpenAPIDependentAndConditionalSchemas(root, schema, isOpenAPI31, state, depth, budget)
 	if depWeak {
 		return depReason, depLine, true, false, 0
 	}
@@ -1994,7 +2066,9 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, isOpenAPI31 bool, visitedRef
 				return "object schema `properties` must be a mapping of property schemas", yamlNodeLine(propsNode, schema.Line), true, false, 0
 			}
 			for i := 0; i+1 < len(propsNode.Content); i += 2 {
-				reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, propsNode.Content[i+1], isOpenAPI31, visitedRefs, make(map[string]bool), activeNodes, make(map[*yaml.Node]bool), depth+1, budget)
+				savedEpoch := state.enterFreshDirectEpoch()
+				reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, propsNode.Content[i+1], isOpenAPI31, state, depth+1, budget)
+				state.restoreDirectEpoch(savedEpoch)
 				if weak {
 					return reason, line, true, false, 0
 				}
@@ -2012,7 +2086,9 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, isOpenAPI31 bool, visitedRef
 				return "object schema `patternProperties` must be a mapping of pattern schemas", yamlNodeLine(patPropsNode, schema.Line), true, false, 0
 			}
 			for i := 0; i+1 < len(patPropsNode.Content); i += 2 {
-				reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, patPropsNode.Content[i+1], isOpenAPI31, visitedRefs, make(map[string]bool), activeNodes, make(map[*yaml.Node]bool), depth+1, budget)
+				savedEpoch := state.enterFreshDirectEpoch()
+				reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, patPropsNode.Content[i+1], isOpenAPI31, state, depth+1, budget)
+				state.restoreDirectEpoch(savedEpoch)
 				if weak {
 					return reason, line, true, false, 0
 				}
@@ -2039,7 +2115,7 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, isOpenAPI31 bool, visitedRef
 
 	// Always inspect `items` and `prefixItems` whenever present, even when `type` is omitted.
 	if isArrayType || len(itemsNodes) > 0 || len(prefixItemsNodes) > 0 {
-		arrReason, arrLine, arrWeak, arrCycle, arrDepth := checkOpenAPIArraySchema(root, schema, isOpenAPI31, visitedRefs, activeNodes, depth, budget)
+		arrReason, arrLine, arrWeak, arrCycle, arrDepth := checkOpenAPIArraySchema(root, schema, isOpenAPI31, state, depth, budget)
 		if arrWeak {
 			return arrReason, arrLine, true, false, 0
 		}
@@ -2110,7 +2186,7 @@ func classifyOpenAPISchemaType(typeNode *yaml.Node, isOpenAPI31 bool) (isObject,
 	return false, false, false, true
 }
 
-func checkOpenAPIArraySchema(root, schema *yaml.Node, isOpenAPI31 bool, visitedRefs map[string]bool, activeNodes map[*yaml.Node]bool, depth int, budget *openAPISchemaWalkBudget) (string, int, bool, bool, int) {
+func checkOpenAPIArraySchema(root, schema *yaml.Node, isOpenAPI31 bool, state *openAPISchemaWalkState, depth int, budget *openAPISchemaWalkBudget) (string, int, bool, bool, int) {
 	if !budget.consume() {
 		return openAPISchemaBudgetExceededReason, yamlNodeLine(schema, 0), true, false, 0
 	}
@@ -2128,7 +2204,9 @@ func checkOpenAPIArraySchema(root, schema *yaml.Node, isOpenAPI31 bool, visitedR
 				return "array schema has invalid or empty `prefixItems`", yamlNodeLine(prefixItems, schema.Line), true, false, 0
 			}
 			for _, elem := range prefixItems.Content {
-				reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, elem, isOpenAPI31, visitedRefs, make(map[string]bool), activeNodes, make(map[*yaml.Node]bool), depth+1, budget)
+				savedEpoch := state.enterFreshDirectEpoch()
+				reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, elem, isOpenAPI31, state, depth+1, budget)
+				state.restoreDirectEpoch(savedEpoch)
 				if weak {
 					return reason, line, true, false, 0
 				}
@@ -2170,7 +2248,9 @@ func checkOpenAPIArraySchema(root, schema *yaml.Node, isOpenAPI31 bool, visitedR
 		if items.Kind != yaml.MappingNode {
 			return "array schema `items` must be a strict schema object or `false`", maxLine(items.Line, schema.Line), true, false, 0
 		}
-		reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, items, isOpenAPI31, visitedRefs, make(map[string]bool), activeNodes, make(map[*yaml.Node]bool), depth+1, budget)
+		savedEpoch := state.enterFreshDirectEpoch()
+		reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, items, isOpenAPI31, state, depth+1, budget)
+		state.restoreDirectEpoch(savedEpoch)
 		if weak {
 			return reason, line, true, false, 0
 		}
@@ -2235,9 +2315,9 @@ func (s *openAPIAllOfSummary) merge(other openAPIAllOfSummary) {
 	s.hasClosedProps = s.hasClosedProps || other.hasClosedProps
 }
 
-func evalOpenAPIAllOfSchema(root, schema *yaml.Node, isOpenAPI31 bool, visitedRefs, directRefChain map[string]bool, activeNodes, directAliasChain map[*yaml.Node]bool, depth int, budget *openAPISchemaWalkBudget) (string, int, bool, bool, int) {
+func evalOpenAPIAllOfSchema(root, schema *yaml.Node, isOpenAPI31 bool, state *openAPISchemaWalkState, depth int, budget *openAPISchemaWalkBudget) (string, int, bool, bool, int) {
 	var summary openAPIAllOfSummary
-	reason, line, weak, cycleHit, relDepth := collectOpenAPIAllOfPart(root, schema, isOpenAPI31, &summary, visitedRefs, directRefChain, activeNodes, directAliasChain, depth, budget)
+	reason, line, weak, cycleHit, relDepth := collectOpenAPIAllOfPart(root, schema, isOpenAPI31, &summary, state, depth, budget)
 	if weak {
 		return reason, line, true, false, 0
 	}
@@ -2256,7 +2336,7 @@ func evalOpenAPIAllOfSchema(root, schema *yaml.Node, isOpenAPI31 bool, visitedRe
 	return "", 0, false, cycleHit, relDepth
 }
 
-func collectOpenAPIAllOfPart(root, part *yaml.Node, isOpenAPI31 bool, summary *openAPIAllOfSummary, visitedRefs, directRefChain map[string]bool, activeNodes, directAliasChain map[*yaml.Node]bool, depth int, budget *openAPISchemaWalkBudget) (string, int, bool, bool, int) {
+func collectOpenAPIAllOfPart(root, part *yaml.Node, isOpenAPI31 bool, summary *openAPIAllOfSummary, state *openAPISchemaWalkState, depth int, budget *openAPISchemaWalkBudget) (string, int, bool, bool, int) {
 	if !budget.consume() {
 		return openAPISchemaBudgetExceededReason, yamlNodeLine(part, 0), true, false, 0
 	}
@@ -2270,7 +2350,7 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, isOpenAPI31 bool, summary *o
 		if part.Alias == nil {
 			return "invalid YAML alias inside `allOf`", part.Line, true, false, 0
 		}
-		reason, line, weak, childCycle, childDepth := collectOpenAPIAllOfPart(root, part.Alias, isOpenAPI31, summary, visitedRefs, directRefChain, activeNodes, directAliasChain, depth+1, budget)
+		reason, line, weak, childCycle, childDepth := collectOpenAPIAllOfPart(root, part.Alias, isOpenAPI31, summary, state, depth+1, budget)
 		if weak {
 			return reason, line, true, false, 0
 		}
@@ -2290,11 +2370,8 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, isOpenAPI31 bool, summary *o
 		}
 		return "non-object schema value inside `allOf` is invalid or unconstrained", part.Line, true, false, 0
 	}
-	if directAliasChain[part] {
+	if state.isDirectAlias(part) {
 		return "allOf branch contains a cyclic YAML alias that cannot be statically verified", part.Line, true, false, 0
-	}
-	if activeNodes[part] {
-		return "", 0, false, true, 0
 	}
 	cacheKey := openAPISchemaCacheKey{node: part, isOpenAPI31: isOpenAPI31}
 	if budget != nil {
@@ -2306,10 +2383,11 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, isOpenAPI31 bool, summary *o
 			return "", 0, false, false, cached.maxRelDepth
 		}
 	}
-	activeNodes[part] = true
-	directAliasChain[part] = true
-	defer delete(directAliasChain, part)
-	defer delete(activeNodes, part)
+	// Only track direct alias cycles here; do NOT add `part` to `strictActiveNodes`, because
+	// `collectOpenAPIAllOfPart` skips standalone `type`/`additionalProperties: false` checks
+	// that `findWeakOpenAPISchema` must still enforce if `part` is referenced inside `properties`/`items`.
+	prevAlias := state.enterDirectAlias(part)
+	defer state.restoreDirectAlias(part, prevAlias)
 
 	if dynRefNodes := yamlMappingValuesExact(part, "$dynamicRef"); len(dynRefNodes) > 0 {
 		return "schema uses `$dynamicRef` which cannot be statically verified", maxLine(dynRefNodes[0].Line, part.Line), true, false, 0
@@ -2328,22 +2406,16 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, isOpenAPI31 bool, summary *o
 			if !strings.HasPrefix(refStr, "#/") {
 				return fmt.Sprintf("allOf branch uses external `$ref` %q which cannot be statically verified", refStr), maxLine(refNode.Line, part.Line), true, false, 0
 			}
-			if directRefChain[refStr] {
+			if state.isDirectRef(refStr) {
 				return fmt.Sprintf("allOf branch contains a cyclic `$ref` %q that cannot be statically verified", refStr), maxLine(refNode.Line, part.Line), true, false, 0
-			}
-			if visitedRefs[refStr] {
-				cycleHit = true
-				continue
 			}
 			target := budget.resolveLocalPointer(root, refStr)
 			if target == nil {
 				return fmt.Sprintf("allOf branch uses unresolvable local `$ref` %q", refStr), maxLine(refNode.Line, part.Line), true, false, 0
 			}
-			visitedRefs[refStr] = true
-			directRefChain[refStr] = true
-			reason, _, weak, childCycle, childDepth := collectOpenAPIAllOfPart(root, target, isOpenAPI31, &localSummary, visitedRefs, directRefChain, activeNodes, directAliasChain, depth+1, budget)
-			delete(directRefChain, refStr)
-			delete(visitedRefs, refStr)
+			prevRef := state.enterDirectRef(refStr)
+			reason, _, weak, childCycle, childDepth := collectOpenAPIAllOfPart(root, target, isOpenAPI31, &localSummary, state, depth+1, budget)
+			state.restoreDirectRef(refStr, prevRef)
 			if weak {
 				return fmt.Sprintf("%s (via %s)", reason, refStr), maxLine(refNode.Line, part.Line), true, false, 0
 			}
@@ -2405,7 +2477,7 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, isOpenAPI31 bool, summary *o
 	}
 	hasValidConst := isOpenAPI31 && len(yamlMappingValuesExact(part, "const")) > 0
 
-	depReason, depLine, depWeak, depCycle, depDepth := checkOpenAPIDependentAndConditionalSchemas(root, part, isOpenAPI31, visitedRefs, directRefChain, activeNodes, directAliasChain, depth, budget)
+	depReason, depLine, depWeak, depCycle, depDepth := checkOpenAPIDependentAndConditionalSchemas(root, part, isOpenAPI31, state, depth, budget)
 	if depWeak {
 		return depReason, depLine, true, false, 0
 	}
@@ -2438,7 +2510,9 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, isOpenAPI31 bool, summary *o
 			return "allOf branch `properties` must be a mapping of property schemas", yamlNodeLine(propsNode, part.Line), true, false, 0
 		}
 		for i := 0; i+1 < len(propsNode.Content); i += 2 {
-			reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, propsNode.Content[i+1], isOpenAPI31, visitedRefs, make(map[string]bool), activeNodes, make(map[*yaml.Node]bool), depth+1, budget)
+			savedEpoch := state.enterFreshDirectEpoch()
+			reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, propsNode.Content[i+1], isOpenAPI31, state, depth+1, budget)
+			state.restoreDirectEpoch(savedEpoch)
 			if weak {
 				return reason, line, true, false, 0
 			}
@@ -2456,7 +2530,9 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, isOpenAPI31 bool, summary *o
 			return "allOf branch `patternProperties` must be a mapping of pattern schemas", yamlNodeLine(patPropsNode, part.Line), true, false, 0
 		}
 		for i := 0; i+1 < len(patPropsNode.Content); i += 2 {
-			reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, patPropsNode.Content[i+1], isOpenAPI31, visitedRefs, make(map[string]bool), activeNodes, make(map[*yaml.Node]bool), depth+1, budget)
+			savedEpoch := state.enterFreshDirectEpoch()
+			reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, patPropsNode.Content[i+1], isOpenAPI31, state, depth+1, budget)
+			state.restoreDirectEpoch(savedEpoch)
 			if weak {
 				return reason, line, true, false, 0
 			}
@@ -2479,7 +2555,9 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, isOpenAPI31 bool, summary *o
 			return "allOf array branch has invalid or empty `prefixItems`", yamlNodeLine(prefixItems, part.Line), true, false, 0
 		}
 		for _, elem := range prefixItems.Content {
-			reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, elem, isOpenAPI31, visitedRefs, make(map[string]bool), activeNodes, make(map[*yaml.Node]bool), depth+1, budget)
+			savedEpoch := state.enterFreshDirectEpoch()
+			reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, elem, isOpenAPI31, state, depth+1, budget)
+			state.restoreDirectEpoch(savedEpoch)
 			if weak {
 				return reason, line, true, false, 0
 			}
@@ -2508,7 +2586,9 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, isOpenAPI31 bool, summary *o
 		} else if items.Kind != yaml.MappingNode {
 			return "allOf array branch `items` must be a strict schema object or `false`", maxLine(items.Line, part.Line), true, false, 0
 		} else {
-			reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, items, isOpenAPI31, visitedRefs, make(map[string]bool), activeNodes, make(map[*yaml.Node]bool), depth+1, budget)
+			savedEpoch := state.enterFreshDirectEpoch()
+			reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, items, isOpenAPI31, state, depth+1, budget)
+			state.restoreDirectEpoch(savedEpoch)
 			if weak {
 				return reason, line, true, false, 0
 			}
@@ -2528,7 +2608,7 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, isOpenAPI31 bool, summary *o
 			return "empty or invalid `allOf` combinator is unconstrained", yamlNodeLine(nestedAllOf, part.Line), true, false, 0
 		}
 		for _, elem := range nestedAllOf.Content {
-			reason, line, weak, childCycle, childDepth := collectOpenAPIAllOfPart(root, elem, isOpenAPI31, &localSummary, visitedRefs, directRefChain, activeNodes, directAliasChain, depth+1, budget)
+			reason, line, weak, childCycle, childDepth := collectOpenAPIAllOfPart(root, elem, isOpenAPI31, &localSummary, state, depth+1, budget)
 			if weak {
 				return reason, line, true, false, 0
 			}
@@ -2550,7 +2630,7 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, isOpenAPI31 bool, summary *o
 			localSummary.hasExplicitType = true
 			localSummary.hasStrictUnion = true
 			for _, elem := range seq.Content {
-				reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, elem, isOpenAPI31, visitedRefs, directRefChain, activeNodes, directAliasChain, depth+1, budget)
+				reason, line, weak, childCycle, childDepth := findWeakOpenAPISchema(root, elem, isOpenAPI31, state, depth+1, budget)
 				if weak {
 					return reason, line, true, false, 0
 				}
@@ -2728,6 +2808,7 @@ type openAPIOpKey struct {
 }
 
 type openAPIOpInventory struct {
+	isOpenAPI3           bool
 	hasAnyFinding        bool
 	hasBodyFinding       bool
 	hasUnresolvedBody    bool
@@ -3152,6 +3233,9 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 						}
 						opKey := openAPIOpKey{path: pathName, method: lowerMethod}
 						entry := ensureOp(opKey)
+						if isOA3 {
+							entry.isOpenAPI3 = true
+						}
 						if isNonCanonical {
 							docHasRootTransportFinding = true
 							inv.hasRootTransportFinding = true

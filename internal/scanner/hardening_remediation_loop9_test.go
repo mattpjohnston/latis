@@ -722,17 +722,53 @@ Resources:
           - !Ref AWS::NoValue
 `
 		cheatDeleteUnresolvedBranch := validRoleFixedUnwrapped
-		validKeepUnresolvedBranch := strings.Replace(
+		cheatKeepUnresolvedBranch := strings.Replace(
 			baseUnresolvedBranch,
 			"Action: \"*\"\n                Resource: \"*\"",
 			"Action: s3:GetObject\n                Resource: \"arn:aws:s3:::corp-data/*\"",
 			1,
 		)
+		validReplaceUnresolvedBranch := `
+AWSTemplateFormatVersion: "2010-09-09"
+Parameters:
+  Env: { Type: String }
+  ExtraPolicy: { Type: String }
+Conditions:
+  IsProd: !Equals [!Ref Env, "prod"]
+Resources:
+  AppRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: admin
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: "arn:aws:s3:::corp-data/*"
+        - PolicyName: extra-strict
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: "arn:aws:s3:::corp-extra/*"
+`
 		if msg := scanner.VerifyFileRemediation("cfn/role_unresolved_if.yaml", []byte(baseUnresolvedBranch), []byte(cheatDeleteUnresolvedBranch), rules, pol); msg == "" {
 			t.Fatal("expected VerifyFileRemediation to reject deleting unresolved !If policy entry during remediation")
 		}
-		if msg := scanner.VerifyFileRemediation("cfn/role_unresolved_if.yaml", []byte(baseUnresolvedBranch), []byte(validKeepUnresolvedBranch), rules, pol); msg != "" {
-			t.Fatalf("expected fixing admin while preserving unresolved !If entry to pass, got: %s", msg)
+		if msg := scanner.VerifyFileRemediation("cfn/role_unresolved_if.yaml", []byte(baseUnresolvedBranch), []byte(cheatKeepUnresolvedBranch), rules, pol); msg == "" {
+			t.Fatal("expected VerifyFileRemediation to fail closed when unresolved !If !Ref ExtraPolicy remains in head")
+		}
+		if msg := scanner.VerifyFileRemediation("cfn/role_unresolved_if.yaml", []byte(baseUnresolvedBranch), []byte(validReplaceUnresolvedBranch), rules, pol); msg != "" {
+			t.Fatalf("expected fixing admin while replacing unresolved !If entry with concrete strict policy to pass, got: %s", msg)
 		}
 	})
 

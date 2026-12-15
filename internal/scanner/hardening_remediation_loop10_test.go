@@ -384,17 +384,62 @@ Resources:
                 Action: s3:GetObject
                 Resource: "arn:aws:s3:::corp-data/*"
 `
-		validPreserveMixedElemRef := strings.Replace(
+		cheatPreserveMixedElemRef := strings.Replace(
 			baseMixedElemIf,
 			"Action: \"*\"\n                  Resource: \"*\"",
 			"Action: s3:GetObject\n                  Resource: \"arn:aws:s3:::corp-data/*\"",
 			1,
 		)
+		validReplaceMixedElemRef := `
+AWSTemplateFormatVersion: "2010-09-09"
+Parameters:
+  Env: { Type: String }
+  ExternalPolicy: { Type: String }
+Conditions:
+  IsProd: !Equals [!Ref Env, "prod"]
+Resources:
+  AppRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: base-policy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: "arn:aws:s3:::corp-base/*"
+        - !If
+          - IsProd
+          - PolicyName: ext-strict
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action: s3:GetObject
+                  Resource: "arn:aws:s3:::corp-ext/*"
+          - PolicyName: bad
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action: s3:GetObject
+                  Resource: "arn:aws:s3:::corp-data/*"
+`
 		if msg := scanner.VerifyFileRemediation("cfn/mixed_elem_if.yaml", []byte(baseMixedElemIf), []byte(cheatDeleteMixedElemRef), rules, pol); msg == "" {
 			t.Fatal("expected deleting !Ref ExternalPolicy from mixed element !If Policies to fail remediation")
 		}
-		if msg := scanner.VerifyFileRemediation("cfn/mixed_elem_if.yaml", []byte(baseMixedElemIf), []byte(validPreserveMixedElemRef), rules, pol); msg != "" {
-			t.Fatalf("expected preserving !Ref ExternalPolicy while fixing bad to pass, got: %s", msg)
+		if msg := scanner.VerifyFileRemediation("cfn/mixed_elem_if.yaml", []byte(baseMixedElemIf), []byte(cheatPreserveMixedElemRef), rules, pol); msg == "" {
+			t.Fatal("expected retaining unresolved !Ref ExternalPolicy in head mixed element !If Policies to fail closed")
+		}
+		if msg := scanner.VerifyFileRemediation("cfn/mixed_elem_if.yaml", []byte(baseMixedElemIf), []byte(validReplaceMixedElemRef), rules, pol); msg != "" {
+			t.Fatalf("expected replacing !Ref ExternalPolicy with concrete strict policy ext-strict while fixing bad to pass, got: %s", msg)
 		}
 
 		// Case 5: Strict conditional sibling weakening cheat.

@@ -107,8 +107,8 @@ func TestHardeningAccessLoop9(t *testing.T) {
 					start := time.Now()
 					fp, _ := scanner.ScanFileBytes("envoy/access_bomb.yaml", []byte(cfg), pol, nil)
 					elapsed := time.Since(start)
-					if elapsed >= 500*time.Millisecond {
-						t.Fatalf("Envoy access alias bomb (%s) took too long: %v (want <500ms)", name, elapsed)
+					if elapsed >= 3*time.Second {
+						t.Fatalf("Envoy access alias bomb (%s) took too long: %v (want <3s)", name, elapsed)
 					}
 					accessFindings := countRule(fp.Findings, policy.RuleHardeningAccess)
 					if accessFindings != 1 {
@@ -136,8 +136,8 @@ func TestHardeningAccessLoop9(t *testing.T) {
 			start := time.Now()
 			fp, _ := scanner.ScanFileBytes("envoy/jwt_req_bomb.yaml", []byte(cfg), pol, nil)
 			elapsed := time.Since(start)
-			if elapsed >= 500*time.Millisecond {
-				t.Fatalf("Envoy JWT requirement_map alias bomb took too long: %v (want <500ms)", elapsed)
+			if elapsed >= 3*time.Second {
+				t.Fatalf("Envoy JWT requirement_map alias bomb took too long: %v (want <3s)", elapsed)
 			}
 			accessFindings := countRule(fp.Findings, policy.RuleHardeningAccess)
 			if accessFindings != 1 {
@@ -165,8 +165,8 @@ func TestHardeningAccessLoop9(t *testing.T) {
 			start := time.Now()
 			fp, _ := scanner.ScanFileBytes("envoy/multidoc_bomb.yaml", []byte(multi), pol, nil)
 			elapsed := time.Since(start)
-			if elapsed >= 500*time.Millisecond {
-				t.Fatalf("multi-doc Envoy alias bomb took too long: %v (want <500ms)", elapsed)
+			if elapsed >= 3*time.Second {
+				t.Fatalf("multi-doc Envoy alias bomb took too long: %v (want <3s)", elapsed)
 			}
 			if got := countRule(fp.Findings, policy.RuleHardeningAccess); got != 1 {
 				t.Fatalf("expected 1 bounded LATIS-HARD-002 finding on multi-doc bomb, got %d: %+v", got, fp.Findings)

@@ -115,32 +115,110 @@ func cfnEvalOr(vals []cfnCondVal) cfnCondVal {
 // evalCFNYAMLResourceCondition evaluates a CloudFormation resource's optional Condition
 // against the template's top-level Conditions mapping.
 func evalCFNYAMLResourceCondition(root, resBody *yaml.Node) cfnCondVal {
-	condNode := yamlMappingValue(resBody, "Condition")
-	if condNode == nil {
-		return cfnCondTrue
+	if resBody != nil && resBody.Kind == yaml.MappingNode {
+		condMatches := 0
+		var condNode *yaml.Node
+		for i := 0; i+1 < len(resBody.Content); i += 2 {
+			k := resolveYAMLAlias(resBody.Content[i])
+			if k != nil && k.Kind == yaml.ScalarNode && strings.EqualFold(strings.TrimSpace(k.Value), "Condition") {
+				condMatches++
+				condNode = resolveYAMLAlias(resBody.Content[i+1])
+			}
+		}
+		if condMatches > 1 {
+			return cfnCondInvalid
+		}
+		if condNode == nil {
+			return cfnCondTrue
+		}
+		condName, ok := yamlPlainStringScalar(condNode)
+		if !ok || condName == "" {
+			return cfnCondInvalid
+		}
+		return newCFNYAMLEval(root, nil).evalNamed(condName)
 	}
-	condName, ok := yamlPlainStringScalar(condNode)
-	if !ok || condName == "" {
-		return cfnCondInvalid
+	return cfnCondTrue
+}
+
+func newCFNYAMLEval(root *yaml.Node, sharedVisits *int) *cfnYAMLEval {
+	eval := &cfnYAMLEval{
+		visiting:     map[string]bool{},
+		cache:        map[string]cfnCondVal{},
+		active:       map[*yaml.Node]bool{},
+		sharedVisits: sharedVisits,
 	}
-	condsMap := yamlMappingValue(root, "Conditions")
-	if condsMap == nil || condsMap.Kind != yaml.MappingNode {
-		return cfnCondInvalid
+	root = resolveYAMLAlias(root)
+	if root != nil && root.Kind == yaml.DocumentNode && len(root.Content) > 0 {
+		root = resolveYAMLAlias(root.Content[0])
 	}
-	eval := cfnYAMLEval{
-		condsMap: condsMap,
-		visiting: map[string]bool{},
-		cache:    map[string]cfnCondVal{},
+	if root == nil || root.Kind != yaml.MappingNode {
+		eval.invalid = true
+		return eval
 	}
-	return eval.evalNamed(condName)
+	var condsMap *yaml.Node
+	condsKeys := 0
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if !eval.consumeVisit() {
+			eval.invalid = true
+			return eval
+		}
+		k := resolveYAMLAlias(root.Content[i])
+		if k != nil && k.Kind == yaml.ScalarNode && strings.EqualFold(strings.TrimSpace(k.Value), "Conditions") {
+			condsKeys++
+			condsMap = resolveYAMLAlias(root.Content[i+1])
+		}
+	}
+	if condsKeys != 1 || condsMap == nil || condsMap.Kind != yaml.MappingNode {
+		eval.invalid = true
+		return eval
+	}
+	if yamlNodeHasDuplicateKeys(condsMap) {
+		eval.invalid = true
+		return eval
+	}
+	eval.condsMap = condsMap
+	eval.condsByName = make(map[string]*yaml.Node, len(condsMap.Content)/2)
+	for i := 0; i+1 < len(condsMap.Content); i += 2 {
+		if !eval.consumeVisit() {
+			eval.invalid = true
+			return eval
+		}
+		k := resolveYAMLAlias(condsMap.Content[i])
+		if k == nil || k.Kind != yaml.ScalarNode {
+			continue
+		}
+		if _, dup := eval.condsByName[k.Value]; dup {
+			eval.invalid = true
+			return eval
+		}
+		eval.condsByName[k.Value] = condsMap.Content[i+1]
+	}
+	return eval
 }
 
 type cfnYAMLEval struct {
-	condsMap *yaml.Node
-	visiting map[string]bool
-	cache    map[string]cfnCondVal
-	active   map[*yaml.Node]bool
-	visits   int
+	condsMap     *yaml.Node
+	condsByName  map[string]*yaml.Node
+	visiting     map[string]bool
+	cache        map[string]cfnCondVal
+	active       map[*yaml.Node]bool
+	visits       int
+	sharedVisits *int
+	invalid      bool
+}
+
+func (e *cfnYAMLEval) consumeVisit() bool {
+	e.visits++
+	if e.sharedVisits != nil {
+		*e.sharedVisits++
+	}
+	if e.visits > maxScannerYAMLNodeVisits {
+		return false
+	}
+	if e.sharedVisits != nil && *e.sharedVisits > maxScannerYAMLNodeVisits {
+		return false
+	}
+	return true
 }
 
 func (e *cfnYAMLEval) evalNamed(name string) cfnCondVal {
@@ -148,11 +226,10 @@ func (e *cfnYAMLEval) evalNamed(name string) cfnCondVal {
 }
 
 func (e *cfnYAMLEval) evalNamedDepth(name string, depth int) cfnCondVal {
-	if depth > maxHardeningYAMLDepth {
+	if e == nil || e.invalid || depth > maxHardeningYAMLDepth {
 		return cfnCondInvalid
 	}
-	e.visits++
-	if e.visits > maxScannerYAMLNodeVisits {
+	if !e.consumeVisit() {
 		return cfnCondInvalid
 	}
 	if v, ok := e.cache[name]; ok {
@@ -161,7 +238,17 @@ func (e *cfnYAMLEval) evalNamedDepth(name string, depth int) cfnCondVal {
 	if e.visiting[name] {
 		return cfnCondInvalid
 	}
-	expr := yamlMappingValueExact(e.condsMap, name)
+	var expr *yaml.Node
+	if e.condsByName != nil {
+		expr = e.condsByName[name]
+	} else {
+		var dup bool
+		expr, dup = yamlMappingValueExact(e.condsMap, name, e)
+		if dup {
+			e.invalid = true
+			return cfnCondInvalid
+		}
+	}
 	if expr == nil {
 		if e.cache == nil {
 			e.cache = make(map[string]cfnCondVal)
@@ -175,7 +262,7 @@ func (e *cfnYAMLEval) evalNamedDepth(name string, depth int) cfnCondVal {
 	e.visiting[name] = true
 	val := e.evalExprDepth(expr, depth+1)
 	delete(e.visiting, name)
-	if e.visits <= maxScannerYAMLNodeVisits && (depth == 0 || val != cfnCondInvalid) {
+	if e.visits <= maxScannerYAMLNodeVisits && (e.sharedVisits == nil || *e.sharedVisits <= maxScannerYAMLNodeVisits) && (depth == 0 || val != cfnCondInvalid) {
 		if e.cache == nil {
 			e.cache = make(map[string]cfnCondVal)
 		}
@@ -184,17 +271,26 @@ func (e *cfnYAMLEval) evalNamedDepth(name string, depth int) cfnCondVal {
 	return val
 }
 
-func yamlMappingValueExact(mapping *yaml.Node, wantKey string) *yaml.Node {
+func yamlMappingValueExact(mapping *yaml.Node, wantKey string, eval *cfnYAMLEval) (*yaml.Node, bool) {
 	if mapping == nil || mapping.Kind != yaml.MappingNode {
-		return nil
+		return nil, false
 	}
+	var match *yaml.Node
+	matches := 0
 	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		if eval != nil && !eval.consumeVisit() {
+			return nil, true
+		}
 		k := resolveYAMLAlias(mapping.Content[i])
 		if k != nil && k.Kind == yaml.ScalarNode && k.Value == wantKey {
-			return mapping.Content[i+1]
+			matches++
+			if matches > 1 {
+				return nil, true
+			}
+			match = mapping.Content[i+1]
 		}
 	}
-	return nil
+	return match, false
 }
 
 func (e *cfnYAMLEval) evalExpr(node *yaml.Node) cfnCondVal {
@@ -202,11 +298,10 @@ func (e *cfnYAMLEval) evalExpr(node *yaml.Node) cfnCondVal {
 }
 
 func (e *cfnYAMLEval) evalExprDepth(node *yaml.Node, depth int) cfnCondVal {
-	if node == nil || depth > maxHardeningYAMLDepth {
+	if e == nil || e.invalid || node == nil || depth > maxHardeningYAMLDepth {
 		return cfnCondInvalid
 	}
-	e.visits++
-	if e.visits > maxScannerYAMLNodeVisits {
+	if !e.consumeVisit() {
 		return cfnCondInvalid
 	}
 	if e.active == nil {
@@ -274,8 +369,7 @@ func (e *cfnYAMLEval) withResolvedSeq(raw *yaml.Node, depth int, fn func(*yaml.N
 	if raw == nil || depth > maxHardeningYAMLDepth {
 		return cfnCondInvalid
 	}
-	e.visits++
-	if e.visits > maxScannerYAMLNodeVisits {
+	if !e.consumeVisit() {
 		return cfnCondInvalid
 	}
 	if raw.Kind == yaml.AliasNode {

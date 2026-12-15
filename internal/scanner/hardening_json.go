@@ -878,6 +878,116 @@ func parseYAMLVersionDirective(line []byte) (major, minor string, minorIdx int, 
 	return major, minor, minStart, true
 }
 
+func isYAMLWordChar(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '-'
+}
+
+func isASCIIHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'A' && b <= 'F') || (b >= 'a' && b <= 'f')
+}
+
+func isYAMLURICharNoPct(b byte) bool {
+	if isYAMLWordChar(b) {
+		return true
+	}
+	switch b {
+	case '#', ';', '/', '?', ':', '@', '&', '=', '+', '$', ',', '_', '.', '!', '~', '*', '\'', '(', ')', '[', ']':
+		return true
+	}
+	return false
+}
+
+// parseYAMLTagDirective validates a column-0 YAML 1.2 §6.8.2 `%TAG <handle> <prefix>`
+// directive line (with optional trailing whitespace and `#` comment) and returns the tag handle.
+func parseYAMLTagDirective(line []byte) (handle string, ok bool) {
+	line = bytes.TrimRight(line, "\r")
+	if !bytes.HasPrefix(line, []byte("%TAG")) || len(line) <= 4 {
+		return "", false
+	}
+	if line[4] != ' ' && line[4] != '\t' {
+		return "", false
+	}
+	i := 4
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	if i >= len(line) || line[i] != '!' {
+		return "", false
+	}
+	handleStart := i
+	i++ // consume leading '!'
+	if i < len(line) && line[i] != ' ' && line[i] != '\t' {
+		if line[i] == '!' {
+			// Secondary tag handle `!!`.
+			i++
+		} else {
+			// Named tag handle `!<ns-word-char>+!`.
+			wordStart := i
+			for i < len(line) && isYAMLWordChar(line[i]) {
+				i++
+			}
+			if i == wordStart || i >= len(line) || line[i] != '!' {
+				return "", false
+			}
+			i++
+		}
+	}
+	handle = string(line[handleStart:i])
+
+	// Require whitespace separating handle and prefix.
+	if i >= len(line) || (line[i] != ' ' && line[i] != '\t') {
+		return "", false
+	}
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	if i >= len(line) || line[i] == '#' {
+		return "", false
+	}
+
+	// Parse YAML 1.2 ns-tag-prefix: either local (`!` ns-uri-char*) or global (ns-tag-char ns-uri-char*).
+	switch {
+	case line[i] == '!':
+		i++
+	case line[i] == '%':
+		if i+2 >= len(line) || !isASCIIHexDigit(line[i+1]) || !isASCIIHexDigit(line[i+2]) {
+			return "", false
+		}
+		i += 3
+	case isYAMLURICharNoPct(line[i]) && line[i] != ',' && line[i] != '[' && line[i] != ']':
+		i++
+	default:
+		return "", false
+	}
+	for i < len(line) && line[i] != ' ' && line[i] != '\t' {
+		if line[i] == '%' {
+			if i+2 >= len(line) || !isASCIIHexDigit(line[i+1]) || !isASCIIHexDigit(line[i+2]) {
+				return "", false
+			}
+			i += 3
+			continue
+		}
+		if !isYAMLURICharNoPct(line[i]) {
+			return "", false
+		}
+		i++
+	}
+
+	// Only optional whitespace and `#` comment may follow the prefix.
+	if i < len(line) {
+		if line[i] != ' ' && line[i] != '\t' {
+			return "", false
+		}
+		for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+			i++
+		}
+		if i < len(line) && line[i] != '#' {
+			return "", false
+		}
+	}
+	return handle, true
+}
+
 func isYAMLDocEndLine(line []byte) bool {
 	line = bytes.TrimRight(line, "\r")
 	if !bytes.HasPrefix(line, []byte("...")) {
@@ -929,6 +1039,9 @@ func normalizeYAML12VersionDirective(src []byte) ([]byte, bool) {
 					changed = true
 				}
 			case bytes.HasPrefix(line, []byte("%TAG ")) || bytes.HasPrefix(line, []byte("%TAG\t")):
+				if _, ok := parseYAMLTagDirective(line); !ok {
+					inDirectiveZone = false
+				}
 			default:
 				inDirectiveZone = false
 			}
@@ -987,6 +1100,7 @@ func stripLeadingYAMLCommentsAndDocMarker(src []byte) ([]byte, int) {
 	sawDocStart := false
 	sawDirective := false
 	sawYAMLDirective := false
+	var seenTagHandles map[string]bool
 	for len(rest) > 0 {
 		nl := bytes.IndexByte(rest, '\n')
 		var line []byte
@@ -1005,12 +1119,24 @@ func stripLeadingYAMLCommentsAndDocMarker(src []byte) ([]byte, int) {
 			continue
 		}
 		if !sawDocStart && hasYAMLDirectivePrefix(line) {
-			if bytes.HasPrefix(line, []byte("%YAML")) {
+			switch {
+			case bytes.HasPrefix(line, []byte("%YAML")):
 				major, minor, _, ok := parseYAMLVersionDirective(line)
 				if !ok || sawYAMLDirective || major != "1" || (minor != "1" && minor != "2") {
 					return nil, skippedLines
 				}
 				sawYAMLDirective = true
+			case bytes.HasPrefix(line, []byte("%TAG")):
+				handle, ok := parseYAMLTagDirective(line)
+				if !ok || seenTagHandles[handle] {
+					return nil, skippedLines
+				}
+				if seenTagHandles == nil {
+					seenTagHandles = make(map[string]bool)
+				}
+				seenTagHandles[handle] = true
+			default:
+				return nil, skippedLines
 			}
 			sawDirective = true
 			if nl < 0 {

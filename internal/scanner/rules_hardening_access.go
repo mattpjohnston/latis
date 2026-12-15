@@ -382,26 +382,27 @@ type hclJSONVariant struct {
 }
 
 type hclLocalVal struct {
-	hasStr          bool
-	str             string
-	hasNum          bool
-	num             float64
-	hasBool         bool
-	boolVal         bool
-	hasStrList      bool
-	strList         []string
-	isEmptyList     bool
-	isSet           bool
-	isUnresolved    bool
-	unresolvedElems int
-	listVals        []hclLocalVal
-	objVal          map[string]hclLocalVal
-	rawAny          any
-	hasRawAny       bool
-	rawAnyVariants  []hclJSONVariant
-	hasDupKeys      bool
-	hadDirective    bool
-	fullyResolved   bool
+	hasStr             bool
+	str                string
+	hasNum             bool
+	num                float64
+	hasBool            bool
+	boolVal            bool
+	hasStrList         bool
+	strList            []string
+	isEmptyList        bool
+	isSet              bool
+	isUnresolved       bool
+	unresolvedElems    int
+	listVals           []hclLocalVal
+	objVal             map[string]hclLocalVal
+	rawAny             any
+	hasRawAny          bool
+	rawAnyVariants     []hclJSONVariant
+	hasDupKeys         bool
+	hadDirective       bool
+	unverifiedBranches bool
+	fullyResolved      bool
 }
 
 type hclEvalScope struct {
@@ -562,6 +563,107 @@ func hclExtractAttrPath(expr *gotreesitter.Node, lang *gotreesitter.Language, sr
 	return parts, len(parts) >= 2
 }
 
+func countAnyResolutionStats(v any, depth int) (resolved, unresolved int) {
+	if depth > 16 {
+		return 0, 0
+	}
+	switch x := v.(type) {
+	case nil:
+		return 1, 0
+	case string:
+		if isTFInterpString(x) {
+			return 0, 1
+		}
+		return 1, 0
+	case bool, float64, int:
+		return 1, 0
+	case []any:
+		r, u := 1, 0
+		for _, elem := range x {
+			er, eu := countAnyResolutionStats(elem, depth+1)
+			r += er
+			u += eu
+		}
+		return r, u
+	case map[string]any:
+		r, u := 1, 0
+		for k, val := range x {
+			if isTFInterpString(k) {
+				u++
+			} else {
+				r++
+			}
+			vr, vu := countAnyResolutionStats(val, depth+1)
+			r += vr
+			u += vu
+		}
+		return r, u
+	default:
+		return 0, 1
+	}
+}
+
+func hclLocalValResolutionStats(v hclLocalVal, depth int) (resolved, unresolved int) {
+	if depth > 16 {
+		return 0, 0
+	}
+	if v.isUnresolved {
+		return 0, 1
+	}
+	resolved = 1
+	if len(v.listVals) == 0 {
+		unresolved = v.unresolvedElems
+	}
+	if v.hasStr {
+		if isTFInterpString(v.str) {
+			unresolved++
+		} else {
+			resolved++
+		}
+	}
+	if v.hasRawAny {
+		rr, ru := countAnyResolutionStats(v.rawAny, depth+1)
+		resolved += rr
+		unresolved += ru
+		for _, extra := range v.rawAnyVariants {
+			er, eu := countAnyResolutionStats(extra.doc, depth+1)
+			resolved += er
+			unresolved += eu
+		}
+	}
+	for _, elem := range v.listVals {
+		er, eu := hclLocalValResolutionStats(elem, depth+1)
+		resolved += er
+		unresolved += eu
+	}
+	for k, elem := range v.objVal {
+		if isTFInterpString(k) {
+			unresolved++
+		} else {
+			resolved++
+		}
+		er, eu := hclLocalValResolutionStats(elem, depth+1)
+		resolved += er
+		unresolved += eu
+	}
+	return resolved, unresolved
+}
+
+func hclLocalValImproved(prev, next hclLocalVal) bool {
+	if !prev.fullyResolved && next.fullyResolved {
+		return true
+	}
+	if prev.fullyResolved && !next.fullyResolved {
+		return false
+	}
+	if next.unresolvedElems < prev.unresolvedElems {
+		return true
+	}
+	prevRes, prevUnres := hclLocalValResolutionStats(prev, 0)
+	nextRes, nextUnres := hclLocalValResolutionStats(next, 0)
+	return nextRes > prevRes || nextUnres < prevUnres
+}
+
 func collectTFFileLocals(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte) map[string]hclLocalVal {
 	if root == nil {
 		return nil
@@ -610,12 +712,15 @@ func collectTFFileLocals(root *gotreesitter.Node, lang *gotreesitter.Language, s
 		scope := hclEvalScope{locals: locals}
 		changed := false
 		for _, attr := range rawAttrs {
-			if _, exists := locals[attr.name]; exists {
+			existing, exists := locals[attr.name]
+			if exists && existing.fullyResolved {
 				continue
 			}
 			if val, ok := hclEvalLocalExpr(attr.expr, lang, src, scope, 0); ok {
-				locals[attr.name] = val
-				changed = true
+				if !exists || hclLocalValImproved(existing, val) {
+					locals[attr.name] = val
+					changed = true
+				}
 			}
 		}
 		if !changed {
@@ -636,7 +741,7 @@ func hclEvalLocalExpr(expr *gotreesitter.Node, lang *gotreesitter.Language, src 
 	if s, ok := hclExprStaticString(n, lang, src); ok {
 		return hclLocalVal{hasStr: true, str: s, fullyResolved: true}, true
 	}
-	if variants, interpolated, hadDirective, ok := hclRenderTemplateJSONVariantsInScope(n, lang, src, scope); ok && interpolated {
+	if variants, interpolated, hadDirective, unverifiedBranches, ok := hclRenderTemplateJSONVariantsInScope(n, lang, src, scope); ok && interpolated {
 		var parsed []hclJSONVariant
 		for _, rendered := range variants {
 			var doc any
@@ -651,11 +756,12 @@ func hclEvalLocalExpr(expr *gotreesitter.Node, lang *gotreesitter.Language, src 
 		}
 		if len(parsed) > 0 {
 			lv := hclLocalVal{
-				rawAny:        parsed[0].doc,
-				hasRawAny:     true,
-				hasDupKeys:    parsed[0].hasDupKeys,
-				hadDirective:  hadDirective,
-				fullyResolved: false,
+				rawAny:             parsed[0].doc,
+				hasRawAny:          true,
+				hasDupKeys:         parsed[0].hasDupKeys,
+				hadDirective:       hadDirective,
+				unverifiedBranches: unverifiedBranches,
+				fullyResolved:      false,
 			}
 			if len(parsed) > 1 {
 				lv.rawAnyVariants = parsed[1:]
@@ -706,12 +812,13 @@ func hclEvalLocalExpr(expr *gotreesitter.Node, lang *gotreesitter.Language, src 
 				var meta hclAnyMeta
 				if anyVal, fullyResolved, ok := hclExprToAnyInScopeWithDup(argsNode.NamedChild(0), lang, src, scope, depth+1, &meta); ok {
 					return hclLocalVal{
-						rawAny:         anyVal,
-						hasRawAny:      true,
-						rawAnyVariants: meta.extraDocs,
-						hasDupKeys:     meta.hasDupKeys,
-						hadDirective:   meta.hadDirective,
-						fullyResolved:  fullyResolved,
+						rawAny:             anyVal,
+						hasRawAny:          true,
+						rawAnyVariants:     meta.extraDocs,
+						hasDupKeys:         meta.hasDupKeys,
+						hadDirective:       meta.hadDirective,
+						unverifiedBranches: meta.unverifiedBranches,
+						fullyResolved:      fullyResolved,
 					}, true
 				}
 			}
@@ -743,6 +850,7 @@ func hclEvalLocalExpr(expr *gotreesitter.Node, lang *gotreesitter.Language, src 
 				allResolved = false
 				allStr = false
 				unresolvedElems++
+				listVals = append(listVals, hclLocalVal{isUnresolved: true})
 				continue
 			}
 			if !ev.fullyResolved {
@@ -759,9 +867,6 @@ func hclEvalLocalExpr(expr *gotreesitter.Node, lang *gotreesitter.Language, src 
 		}
 		if elemCount == 0 {
 			return hclLocalVal{isEmptyList: true, fullyResolved: true}, true
-		}
-		if len(listVals) == 0 {
-			return hclLocalVal{}, false
 		}
 		return hclLocalVal{
 			hasStrList:      allStr && len(strList) > 0,
@@ -1035,11 +1140,21 @@ func hclExprResolveForEachDetailed(expr *gotreesitter.Node, lang *gotreesitter.L
 		return nil, fullyResolved, true
 	}
 	if len(val.listVals) > 0 {
-		items = make([]hclIterItem, 0, len(val.listVals)+val.unresolvedElems)
-		for i, lv := range val.listVals {
-			key := strconv.Itoa(i)
-			itemUnresolved := false
-			if val.isSet {
+		items = make([]hclIterItem, 0, len(val.listVals))
+		if val.isSet {
+			var unresolvedItems []hclIterItem
+			for _, lv := range val.listVals {
+				if lv.isUnresolved {
+					fullyResolved = false
+					unresolvedItems = append(unresolvedItems, hclIterItem{
+						key:        hclInterpPlaceholder,
+						val:        lv,
+						unresolved: true,
+					})
+					continue
+				}
+				var key string
+				itemUnresolved := false
 				switch {
 				case lv.hasStr:
 					key = lv.str
@@ -1056,16 +1171,22 @@ func hclExprResolveForEachDetailed(expr *gotreesitter.Node, lang *gotreesitter.L
 					itemUnresolved = true
 					fullyResolved = false
 				}
+				items = append(items, hclIterItem{key: key, val: lv, unresolved: itemUnresolved})
 			}
-			items = append(items, hclIterItem{key: key, val: lv, unresolved: itemUnresolved})
+			items = append(items, unresolvedItems...)
+			return items, fullyResolved, true
 		}
-		for j := 0; j < val.unresolvedElems; j++ {
-			fullyResolved = false
-			items = append(items, hclIterItem{
-				key:        hclInterpPlaceholder,
-				val:        hclLocalVal{isUnresolved: true},
-				unresolved: true,
-			})
+		for i, lv := range val.listVals {
+			if lv.isUnresolved {
+				fullyResolved = false
+				items = append(items, hclIterItem{
+					key:        strconv.Itoa(i),
+					val:        lv,
+					unresolved: true,
+				})
+				continue
+			}
+			items = append(items, hclIterItem{key: strconv.Itoa(i), val: lv, unresolved: false})
 		}
 		return items, fullyResolved, true
 	}
@@ -1519,6 +1640,18 @@ func updateJSONStringState(s string, inStr, escaped bool) (bool, bool) {
 		}
 	}
 	return inStr, escaped
+}
+
+// firstNonSpaceByte returns the first non-ASCII-whitespace byte in s, or 0 if none.
+func firstNonSpaceByte(s string) byte {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ', '\t', '\r', '\n':
+		default:
+			return s[i]
+		}
+	}
+	return 0
 }
 
 // lastNonSpaceByte returns the last non-ASCII-whitespace byte in s, or 0 if none.
@@ -2149,11 +2282,15 @@ func hclTemplateBranchIsSafeJSONStringValue(nodes []*gotreesitter.Node, lang *go
 	return json.Unmarshal([]byte(trimmed), &parsed) == nil
 }
 
-func hclCollectDynamicTemplateIfs(tmpl *gotreesitter.Node, lang *gotreesitter.Language, src []byte, isHeredoc bool) (out []hclDynTemplateIf, hasStructuralFor bool) {
+func hclCollectDynamicTemplateIfs(tmpl *gotreesitter.Node, lang *gotreesitter.Language, src []byte, isHeredoc bool) (out []hclDynTemplateIf, hasStructuralFor, truncated bool) {
 	const maxCollectedDynIfs = 256
 	var walk func(node *gotreesitter.Node, depth int, forScope uint32, state *hclTemplateJSONState)
 	walk = func(node *gotreesitter.Node, depth int, forScope uint32, state *hclTemplateJSONState) {
-		if node == nil || depth > 16 || len(out) >= maxCollectedDynIfs {
+		if node == nil {
+			return
+		}
+		if depth > 16 {
+			truncated = true
 			return
 		}
 		switch node.Type(lang) {
@@ -2216,12 +2353,8 @@ func hclCollectDynamicTemplateIfs(tmpl *gotreesitter.Node, lang *gotreesitter.La
 						if condVal {
 							branch = thenNodes
 						}
-						wasValuePos := !state.inString && state.lastNonSpace == ':'
 						for _, sub := range branch {
 							walk(sub, depth+1, forScope, state)
-						}
-						if wasValuePos && !state.inString && state.lastNonSpace == ':' {
-							state.lastNonSpace = '"'
 						}
 						return
 					}
@@ -2240,6 +2373,10 @@ func hclCollectDynamicTemplateIfs(tmpl *gotreesitter.Node, lang *gotreesitter.La
 							metadataOnly = hclTemplateBranchIsSafeJSONStringValue(thenNodes, lang, src, isHeredoc) &&
 								hclTemplateBranchIsSafeJSONStringValue(elseNodes, lang, src, isHeredoc)
 						}
+					}
+					if len(out) >= maxCollectedDynIfs {
+						truncated = true
+						return
 					}
 					out = append(out, hclDynTemplateIf{
 						span:         hclNodeSpan{start: inner.StartByte(), end: inner.EndByte()},
@@ -2297,7 +2434,7 @@ func hclCollectDynamicTemplateIfs(tmpl *gotreesitter.Node, lang *gotreesitter.La
 	}
 	var initState hclTemplateJSONState
 	walk(tmpl, 0, 0, &initState)
-	return out, hasStructuralFor
+	return out, hasStructuralFor, truncated
 }
 
 type hclTemplateDirectiveMode uint8
@@ -2309,10 +2446,10 @@ const (
 	hclTemplateDirOmitAll
 )
 
-func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, forJSON bool) (variants []string, interpolated, hadDirective, ok bool) {
+func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, forJSON bool) (variants []string, interpolated, hadDirective, unverifiedBranches, ok bool) {
 	n := hclUnwrapExpr(expr, lang)
 	if n == nil || n.HasError() {
-		return nil, false, false, false
+		return nil, false, false, false, false
 	}
 	var tmpl *gotreesitter.Node
 	isHeredoc := false
@@ -2339,7 +2476,7 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 		}
 	}
 	if tmpl == nil || tmpl.HasError() {
-		return nil, false, false, false
+		return nil, false, false, false, false
 	}
 
 	renderPass := func(dirMode hclTemplateDirectiveMode, ifChoices map[hclNodeSpan]bool) (string, bool, bool, bool) {
@@ -2349,6 +2486,15 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 		jsonEscaped := false
 		passInterp := false
 		passDirective := false
+		pendingEmptyValueIf := false
+		flushPendingEmptyValueIf := func() {
+			if forJSON && !inJSONString && pendingEmptyValueIf {
+				out.WriteByte('"')
+				out.WriteString(hclInterpPlaceholder)
+				out.WriteByte('"')
+				pendingEmptyValueIf = false
+			}
+		}
 
 		var renderChildren func(node *gotreesitter.Node, depth int) bool
 		var renderChild func(ch *gotreesitter.Node, depth int) bool
@@ -2390,6 +2536,17 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 						return false
 					}
 				}
+				if forJSON && !inJSONString && pendingEmptyValueIf {
+					switch firstNonSpaceByte(chunk) {
+					case 0:
+						// Pure whitespace; wait for the next non-whitespace token to decide.
+					case ',', '}', ']':
+						flushPendingEmptyValueIf()
+					default:
+						// A sibling JSON value follows; do not inject a placeholder.
+						pendingEmptyValueIf = false
+					}
+				}
 				out.WriteString(chunk)
 				if forJSON {
 					inJSONString, jsonEscaped = updateJSONStringState(chunk, inJSONString, jsonEscaped)
@@ -2397,6 +2554,9 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 				return true
 			case "template_interpolation":
 				passInterp = true
+				if forJSON && !inJSONString && pendingEmptyValueIf {
+					pendingEmptyValueIf = false
+				}
 				innerExpr := hclTemplateInterpExpr(ch, lang)
 				if innerExpr != nil {
 					if s, resolved := hclExprResolveStringInScope(innerExpr, lang, src, scope); resolved && !isTFInterpString(s) {
@@ -2481,9 +2641,7 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 							}
 							if forJSON && !inJSONString && strings.TrimSpace(out.String()[beforeLen:]) == "" {
 								if inValuePos {
-									out.WriteByte('"')
-									out.WriteString(hclInterpPlaceholder)
-									out.WriteByte('"')
+									pendingEmptyValueIf = true
 								} else {
 									out.WriteByte(' ')
 								}
@@ -2527,23 +2685,17 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 									return false
 								}
 								if strings.TrimSpace(out.String()[beforeLen:]) == "" {
-									out.WriteByte('"')
-									out.WriteString(hclInterpPlaceholder)
-									out.WriteByte('"')
+									pendingEmptyValueIf = true
 								}
 							case hclTemplateDirElseOnly:
 								if _, okE := renderSlice(elseNodes); !okE {
 									return false
 								}
 								if strings.TrimSpace(out.String()[beforeLen:]) == "" {
-									out.WriteByte('"')
-									out.WriteString(hclInterpPlaceholder)
-									out.WriteByte('"')
+									pendingEmptyValueIf = true
 								}
 							case hclTemplateDirOmitAll:
-								out.WriteByte('"')
-								out.WriteString(hclInterpPlaceholder)
-								out.WriteByte('"')
+								pendingEmptyValueIf = true
 							}
 							return true
 						}
@@ -2593,6 +2745,7 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 							return true
 						}
 						if inValuePos {
+							pendingEmptyValueIf = false
 							out.WriteByte('"')
 							out.WriteString(hclInterpPlaceholder)
 							out.WriteByte('"')
@@ -2617,6 +2770,7 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 					return true
 				}
 				if inValuePos {
+					pendingEmptyValueIf = false
 					out.WriteByte('"')
 					out.WriteString(hclInterpPlaceholder)
 					out.WriteByte('"')
@@ -2632,6 +2786,7 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 		if !renderChildren(tmpl, 0) {
 			return "", false, false, false
 		}
+		flushPendingEmptyValueIf()
 		res := out.String()
 		if isHeredoc && isIndentedHeredoc {
 			res = hclStripHeredocIndent(res)
@@ -2645,14 +2800,14 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 	if !forJSON {
 		res, interp, dir, passOK := renderPass(hclTemplateDirIncludeBoth, nil)
 		if !passOK {
-			return nil, false, false, false
+			return nil, false, false, false, false
 		}
-		return []string{res}, interp, dir, true
+		return []string{res}, interp, dir, false, true
 	}
 
 	firstRes, firstInterp, firstDir, firstOK := renderPass(hclTemplateDirThenOnly, nil)
 	if firstOK && !firstDir {
-		return []string{firstRes}, firstInterp, false, true
+		return []string{firstRes}, firstInterp, false, false, true
 	}
 
 	seen := make(map[string]bool, 16)
@@ -2677,7 +2832,7 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 		}
 	}
 
-	dynIfs, hasStructuralFor := hclCollectDynamicTemplateIfs(tmpl, lang, src, isHeredoc)
+	dynIfs, hasStructuralFor, truncated := hclCollectDynamicTemplateIfs(tmpl, lang, src, isHeredoc)
 	secSlotIdx := make(map[string]int, len(dynIfs))
 	secSlotCount := 0
 	for _, d := range dynIfs {
@@ -2700,9 +2855,10 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 	}
 
 	const (
-		maxExactTemplateIfSlots = 4
+		maxExactTemplateIfSlots = 6
 		maxFlipTemplateIfSlots  = 24
 	)
+	unverifiedBranches = truncated || secSlotCount > maxExactTemplateIfSlots
 	switch {
 	case len(dynIfs) == 0:
 		addCandidate(firstRes, firstInterp, firstDir, firstOK)
@@ -2796,19 +2952,22 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 		}
 	}
 	if len(validOut) > 0 {
-		return validOut, anyInterp, anyDir, true
+		return validOut, anyInterp, anyDir, unverifiedBranches, true
 	}
 	if hasFallback {
-		return []string{fallbackOut}, anyInterp, anyDir, true
+		return []string{fallbackOut}, anyInterp, anyDir, unverifiedBranches, true
 	}
-	return nil, false, false, false
+	if unverifiedBranches {
+		return nil, true, true, true, true
+	}
+	return nil, false, false, false, false
 }
 
 // hclRenderTemplateJSONVariantsInScope returns all distinct valid JSON renderings of an HCL string
 // or heredoc across conditional template directive branches (then-only, else-only, combined, and
 // omitted) so IAM policy evaluation catches both conditional wildcards and unconditional wildcards
 // masked by conditional Condition/Effect clauses.
-func hclRenderTemplateJSONVariantsInScope(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope) (variants []string, interpolated, hadDirective, ok bool) {
+func hclRenderTemplateJSONVariantsInScope(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope) (variants []string, interpolated, hadDirective, unverifiedBranches, ok bool) {
 	return hclRenderTemplatePassesInScope(expr, lang, src, scope, true)
 }
 
@@ -2816,7 +2975,7 @@ func hclRenderTemplateJSONVariantsInScope(expr *gotreesitter.Node, lang *gotrees
 // interpolations or %{if}/%{for} template directives into a concrete string by resolving static
 // in-scope references or substituting an opaque placeholder for each dynamic span.
 func hclRenderTemplateWithPlaceholdersInScope(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope) (rendered string, interpolated, hadDirective, ok bool) {
-	variants, interpolated, hadDirective, ok := hclRenderTemplatePassesInScope(expr, lang, src, scope, false)
+	variants, interpolated, hadDirective, _, ok := hclRenderTemplatePassesInScope(expr, lang, src, scope, false)
 	if !ok || len(variants) == 0 {
 		return "", false, false, false
 	}
@@ -2824,9 +2983,10 @@ func hclRenderTemplateWithPlaceholdersInScope(expr *gotreesitter.Node, lang *got
 }
 
 type hclAnyMeta struct {
-	hasDupKeys   bool
-	hadDirective bool
-	extraDocs    []hclJSONVariant
+	hasDupKeys         bool
+	hadDirective       bool
+	unverifiedBranches bool
+	extraDocs          []hclJSONVariant
 }
 
 func hclResolveTemplateStringInScope(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope) (rendered string, allResolved, isTemplate bool) {
@@ -2985,6 +3145,9 @@ func hclExprToAnyInScopeWithDup(expr *gotreesitter.Node, lang *gotreesitter.Lang
 				if lv.hadDirective {
 					meta.hadDirective = true
 				}
+				if lv.unverifiedBranches {
+					meta.unverifiedBranches = true
+				}
 				if len(lv.rawAnyVariants) > 0 {
 					meta.extraDocs = append(meta.extraDocs, lv.rawAnyVariants...)
 				}
@@ -3114,6 +3277,7 @@ func hclLocalValToAny(lv hclLocalVal) (any, bool, bool) {
 			v, r, ok := hclLocalValToAny(item)
 			if !ok {
 				allRes = false
+				arr = append(arr, hclInterpPlaceholder)
 				continue
 			}
 			if !r {
@@ -3129,6 +3293,7 @@ func hclLocalValToAny(lv hclLocalVal) (any, bool, bool) {
 			v, r, ok := hclLocalValToAny(item)
 			if !ok {
 				allRes = false
+				obj[k] = hclInterpPlaceholder
 				continue
 			}
 			if !r {
@@ -4116,7 +4281,7 @@ func evalTFIAMLocalPolicyDoc(relPath, label string, lineNo, startLine int, lv hc
 	case lv.hasRawAny:
 		seen := make(map[hardeningVariantFindingKey]int)
 		var baseFP model.FilePosture
-		hc, v, u := evalTFIAMRawAnyPolicyDoc(relPath, label, lineNo, startLine, lv.rawAny, lv.hasDupKeys, !lv.hadDirective, exempts, &baseFP, isTest)
+		hc, v, u := evalTFIAMRawAnyPolicyDoc(relPath, label, lineNo, startLine, lv.rawAny, lv.hasDupKeys, !lv.hadDirective && !lv.unverifiedBranches, exempts, &baseFP, isTest)
 		mergeVariantHardeningFindings(fp, &baseFP, seen)
 		for _, extra := range lv.rawAnyVariants {
 			var extraFP model.FilePosture
@@ -4125,6 +4290,12 @@ func evalTFIAMLocalPolicyDoc(relPath, label string, lineNo, startLine int, lv hc
 			hc = hc || ehc
 			v = v || ev
 			u = u || eu
+		}
+		if lv.unverifiedBranches && !v {
+			emitTFIAMTemplateBranchLimitFinding(relPath, label, lineNo, startLine, exempts, fp, isTest)
+			hc = true
+			v = true
+			u = true
 		}
 		return hc, v, u || !lv.fullyResolved
 	case lv.objVal != nil:
@@ -4205,18 +4376,24 @@ func evalTFIAMDocPolicyRefElem(relPath, resName, attrName string, elemIdx int, e
 	if rawJSON, ok := hclExprResolveStringInScope(expr, lang, src, scope); ok {
 		return evalTFIAMInlineDocJSON(relPath, subLabel, lineNo, startLine, rawJSON, true, exempts, fp, isTest)
 	}
-	if variants, _, hadDirective, ok := hclRenderTemplateJSONVariantsInScope(expr, lang, src, scope); ok {
+	if variants, _, hadDirective, unverifiedBranches, ok := hclRenderTemplateJSONVariantsInScope(expr, lang, src, scope); ok {
 		seen := make(map[hardeningVariantFindingKey]int)
 		anyContent := false
 		anyViol := false
-		anyUnres := hadDirective
+		anyUnres := hadDirective || unverifiedBranches
 		for _, renderedJSON := range variants {
 			var varFP model.FilePosture
-			hc, v, u := evalTFIAMInlineDocJSON(relPath, subLabel, lineNo, startLine, renderedJSON, !hadDirective, exempts, &varFP, isTest)
+			hc, v, u := evalTFIAMInlineDocJSON(relPath, subLabel, lineNo, startLine, renderedJSON, !hadDirective && !unverifiedBranches, exempts, &varFP, isTest)
 			mergeVariantHardeningFindings(fp, &varFP, seen)
 			anyContent = anyContent || hc
 			anyViol = anyViol || v
 			anyUnres = anyUnres || u
+		}
+		if unverifiedBranches && !anyViol {
+			emitTFIAMTemplateBranchLimitFinding(relPath, subLabel, lineNo, startLine, exempts, fp, isTest)
+			anyContent = true
+			anyViol = true
+			anyUnres = true
 		}
 		return anyContent, anyViol, anyUnres
 	}
@@ -4225,7 +4402,7 @@ func evalTFIAMDocPolicyRefElem(relPath, resName, attrName string, elemIdx int, e
 		if _, isMap := val.(map[string]any); isMap {
 			seen := make(map[hardeningVariantFindingKey]int)
 			var baseFP model.FilePosture
-			hc, v, u := evalTFIAMRawAnyPolicyDoc(relPath, subLabel, lineNo, startLine, val, meta.hasDupKeys, !meta.hadDirective, exempts, &baseFP, isTest)
+			hc, v, u := evalTFIAMRawAnyPolicyDoc(relPath, subLabel, lineNo, startLine, val, meta.hasDupKeys, !meta.hadDirective && !meta.unverifiedBranches, exempts, &baseFP, isTest)
 			mergeVariantHardeningFindings(fp, &baseFP, seen)
 			for _, extra := range meta.extraDocs {
 				var extraFP model.FilePosture
@@ -4234,6 +4411,12 @@ func evalTFIAMDocPolicyRefElem(relPath, resName, attrName string, elemIdx int, e
 				hc = hc || ehc
 				v = v || ev
 				u = u || eu
+			}
+			if meta.unverifiedBranches && !v {
+				emitTFIAMTemplateBranchLimitFinding(relPath, subLabel, lineNo, startLine, exempts, fp, isTest)
+				hc = true
+				v = true
+				u = true
 			}
 			return hc, v, u
 		}
@@ -4615,30 +4798,41 @@ func scanTFIAMPolicyAttr(relPath, label, controlKey string, startLine int, blkBo
 			}
 			continue
 		}
-		if variants, _, hadDirective, ok := hclRenderTemplateJSONVariantsInScope(a.expr, lang, src, scope); ok {
+		if variants, _, hadDirective, unverifiedBranches, ok := hclRenderTemplateJSONVariantsInScope(a.expr, lang, src, scope); ok {
 			seen := make(map[hardeningVariantFindingKey]int)
+			hadFinding := false
 			for _, renderedJSON := range variants {
 				var doc any
 				if err := json.Unmarshal([]byte(renderedJSON), &doc); err == nil {
 					var varFP model.FilePosture
-					evalIAMPolicyDocWithDupKeys(relPath, label, controlKey, a.lineNo, startLine, doc, exempts, &varFP, isTest, allowPositive && !hadDirective, jsonBytesHasDuplicateCIKeys([]byte(renderedJSON)))
+					evalIAMPolicyDocWithDupKeys(relPath, label, controlKey, a.lineNo, startLine, doc, exempts, &varFP, isTest, allowPositive && !hadDirective && !unverifiedBranches, jsonBytesHasDuplicateCIKeys([]byte(renderedJSON)))
+					if len(varFP.Findings) > 0 || varFP.Hardening.HasWeakAccessControl {
+						hadFinding = true
+					}
 					mergeVariantHardeningFindings(fp, &varFP, seen)
-					if allowPositive && !hadDirective {
+					if allowPositive && !hadDirective && !unverifiedBranches {
 						for _, ctrl := range varFP.Hardening.AuthControls {
 							fp.Hardening.AddAuthControl(ctrl)
 						}
 					}
 				}
 			}
+			if unverifiedBranches && !hadFinding {
+				emitTFIAMTemplateBranchLimitFinding(relPath, label, a.lineNo, startLine, exempts, fp, isTest)
+			}
 			continue
 		}
 		var meta hclAnyMeta
 		if val, _, ok := hclExprToAnyInScopeWithDup(a.expr, lang, src, scope, 0, &meta); ok {
 			seen := make(map[hardeningVariantFindingKey]int)
+			hadFinding := false
 			var baseFP model.FilePosture
-			evalIAMPolicyDocWithDupKeys(relPath, label, controlKey, a.lineNo, startLine, val, exempts, &baseFP, isTest, allowPositive && !meta.hadDirective, meta.hasDupKeys)
+			evalIAMPolicyDocWithDupKeys(relPath, label, controlKey, a.lineNo, startLine, val, exempts, &baseFP, isTest, allowPositive && !meta.hadDirective && !meta.unverifiedBranches, meta.hasDupKeys)
+			if len(baseFP.Findings) > 0 || baseFP.Hardening.HasWeakAccessControl {
+				hadFinding = true
+			}
 			mergeVariantHardeningFindings(fp, &baseFP, seen)
-			if allowPositive && !meta.hadDirective {
+			if allowPositive && !meta.hadDirective && !meta.unverifiedBranches {
 				for _, ctrl := range baseFP.Hardening.AuthControls {
 					fp.Hardening.AddAuthControl(ctrl)
 				}
@@ -4646,7 +4840,13 @@ func scanTFIAMPolicyAttr(relPath, label, controlKey string, startLine int, blkBo
 			for _, extra := range meta.extraDocs {
 				var extraFP model.FilePosture
 				evalIAMPolicyDocWithDupKeys(relPath, label, controlKey, a.lineNo, startLine, extra.doc, exempts, &extraFP, isTest, false, extra.hasDupKeys)
+				if len(extraFP.Findings) > 0 || extraFP.Hardening.HasWeakAccessControl {
+					hadFinding = true
+				}
 				mergeVariantHardeningFindings(fp, &extraFP, seen)
+			}
+			if meta.unverifiedBranches && !hadFinding {
+				emitTFIAMTemplateBranchLimitFinding(relPath, label, a.lineNo, startLine, exempts, fp, isTest)
 			}
 		}
 	}
@@ -4937,6 +5137,12 @@ func evalIAMPolicyDocWithDupKeys(relPath, label, controlKey string, lineNo, pare
 	if !hadViolation && !hadNotResource && !hasUnanalyzable && allowPositive {
 		fp.Hardening.AddAuthControl(controlKey)
 	}
+}
+
+func emitTFIAMTemplateBranchLimitFinding(relPath, label string, lineNo, parentLine int, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) {
+	emitIAMWildcardFinding(relPath, label, "template-if-limit", lineNo, parentLine,
+		fmt.Sprintf("IAM policy %q contains too many dynamic Terraform `%%{if}` template branches to exhaustively verify for wildcard grants; failing closed", label),
+		exempts, fp, isTest)
 }
 
 func emitIAMWildcardFinding(relPath, label, kind string, lineNo, parentLine int, msg string, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) {
@@ -5247,6 +5453,32 @@ func sliceHasBroadIAMAction(items []string) bool {
 
 // --- CloudFormation Pillar 4: Security Groups & Wildcard Cloud IAM (YAML & JSON) ---
 
+func evalCFNYAMLResourceConditionWithEval(resBody *yaml.Node, condEval *cfnYAMLEval) cfnCondVal {
+	if resBody != nil && resBody.Kind == yaml.MappingNode {
+		condMatches := 0
+		var condNode *yaml.Node
+		for i := 0; i+1 < len(resBody.Content); i += 2 {
+			k := resolveYAMLAlias(resBody.Content[i])
+			if k != nil && k.Kind == yaml.ScalarNode && strings.EqualFold(strings.TrimSpace(k.Value), "Condition") {
+				condMatches++
+				condNode = resolveYAMLAlias(resBody.Content[i+1])
+			}
+		}
+		if condMatches > 1 {
+			return cfnCondInvalid
+		}
+		if condNode == nil {
+			return cfnCondTrue
+		}
+		condName, ok := yamlPlainStringScalar(condNode)
+		if !ok || condName == "" {
+			return cfnCondInvalid
+		}
+		return condEval.evalNamed(condName)
+	}
+	return cfnCondTrue
+}
+
 func scanCFNYAMLAccessHardening(relPath string, docs []*yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) {
 	type docResult struct {
 		findings       []model.Finding
@@ -5270,6 +5502,7 @@ func scanCFNYAMLAccessHardening(relPath string, docs []*yaml.Node, exempts *file
 
 		var docFP model.FilePosture
 		ifVisits := 0
+		condEval := newCFNYAMLEval(root, &ifVisits)
 
 		for i := 0; i+1 < len(resNode.Content); i += 2 {
 			if ifVisits > maxScannerYAMLNodeVisits {
@@ -5293,7 +5526,10 @@ func scanCFNYAMLAccessHardening(relPath string, docs []*yaml.Node, exempts *file
 			if props == nil || props.Kind != yaml.MappingNode {
 				continue
 			}
-			condState := evalCFNYAMLResourceCondition(root, resBody)
+			condState := evalCFNYAMLResourceConditionWithEval(resBody, condEval)
+			if ifVisits > maxScannerYAMLNodeVisits {
+				break
+			}
 			allowPositive := docAllowPositive && cfnCondAllowsPositive(condState)
 			parentLine := maxLine(typeNode.Line, resBody.Line)
 
@@ -5343,38 +5579,46 @@ func scanCFNYAMLAccessHardening(relPath string, docs []*yaml.Node, exempts *file
 				strings.EqualFold(typeVal, "AWS::S3::BucketPolicy"),
 				strings.EqualFold(typeVal, "AWS::SQS::QueuePolicy"),
 				strings.EqualFold(typeVal, "AWS::SNS::TopicPolicy"):
-				evalCFNYAMLIAMPolicyNodeWithRootBudget(relPath, resName, parentLine, root, yamlMappingValue(props, "PolicyDocument"), exempts, &docFP, isTest, allowPositive, &ifVisits)
+				evalCFNYAMLIAMPolicyNodeWithEval(relPath, resName, parentLine, root, yamlMappingValue(props, "PolicyDocument"), exempts, &docFP, isTest, allowPositive, &ifVisits, condEval)
 			case strings.EqualFold(typeVal, "AWS::KMS::Key"):
-				evalCFNYAMLIAMPolicyNodeWithRootBudget(relPath, resName, parentLine, root, yamlMappingValue(props, "KeyPolicy"), exempts, &docFP, isTest, allowPositive, &ifVisits)
+				evalCFNYAMLIAMPolicyNodeWithEval(relPath, resName, parentLine, root, yamlMappingValue(props, "KeyPolicy"), exempts, &docFP, isTest, allowPositive, &ifVisits, condEval)
 			case strings.EqualFold(typeVal, "AWS::IAM::Role"),
 				strings.EqualFold(typeVal, "AWS::IAM::User"),
 				strings.EqualFold(typeVal, "AWS::IAM::Group"):
+				var roleFP model.FilePosture
 				inlineHadFinding := false
-				inlineUnresolved := false
+				roleHasUnresolvedPolicyList := false
+				inlineDocUnresolved := false
 				if pols := yamlMappingValue(props, "Policies"); pols != nil {
-					polLists, polListsResolved := expandCFNYAMLIfNodesBounded(root, pols, make(map[*yaml.Node]bool), 0, &ifVisits)
-					if !polListsResolved {
-						inlineUnresolved = true
+					polLists, polListsResolved, polListsNoVal, polListsInv := expandCFNYAMLIfNodesDetailed(root, pols, make(map[*yaml.Node]bool), 0, &ifVisits, condEval)
+					if ifVisits > maxScannerYAMLNodeVisits {
+						break
+					}
+					if polListsNoVal || polListsInv || (!polListsResolved && len(polLists) == 0) {
+						roleHasUnresolvedPolicyList = true
 					}
 					for listIdx, polListNode := range polLists {
 						if ifVisits > maxScannerYAMLNodeVisits {
 							break
 						}
 						polListNode = resolveYAMLAlias(polListNode)
-						if polListNode == nil || polListNode.Kind != yaml.SequenceNode {
-							inlineUnresolved = true
+						if polListNode == nil || polListNode.Kind != yaml.SequenceNode || isCFNIntrinsicTag(polListNode.Tag) {
+							roleHasUnresolvedPolicyList = true
 							continue
+						}
+						if len(polListNode.Content) == 0 && !polListsResolved {
+							roleHasUnresolvedPolicyList = true
 						}
 						for idx, elem := range polListNode.Content {
 							if ifVisits > maxScannerYAMLNodeVisits {
 								break
 							}
-							entries, entryResolved := expandCFNYAMLIfNodesBounded(root, elem, make(map[*yaml.Node]bool), 1, &ifVisits)
+							entries, entryResolved, entryNoVal, entryInv := expandCFNYAMLIfNodesDetailed(root, elem, make(map[*yaml.Node]bool), 1, &ifVisits, condEval)
 							if ifVisits > maxScannerYAMLNodeVisits {
 								break
 							}
-							if !entryResolved {
-								inlineUnresolved = true
+							if entryNoVal || entryInv || (!entryResolved && len(entries) == 0) {
+								roleHasUnresolvedPolicyList = true
 							}
 							for eIdx, entry := range entries {
 								if ifVisits > maxScannerYAMLNodeVisits {
@@ -5382,7 +5626,7 @@ func scanCFNYAMLAccessHardening(relPath string, docs []*yaml.Node, exempts *file
 								}
 								pm := resolveYAMLAlias(entry)
 								if pm == nil || pm.Kind != yaml.MappingNode || isCFNIntrinsicTag(pm.Tag) || isCFNIntrinsicMapNode(pm) {
-									inlineUnresolved = true
+									roleHasUnresolvedPolicyList = true
 									continue
 								}
 								entryLabel := fmt.Sprintf("%s.Policies[%d]", resName, idx)
@@ -5392,13 +5636,12 @@ func scanCFNYAMLAccessHardening(relPath string, docs []*yaml.Node, exempts *file
 								if len(entries) > 1 {
 									entryLabel = fmt.Sprintf("%s#b%d", entryLabel, eIdx)
 								}
-								entryAllowPos := allowPositive && polListsResolved && entryResolved
-								hadF, unres := evalCFNYAMLIAMPolicyNodeWithRootBudget(relPath, entryLabel, maxLine(pm.Line, parentLine), root, yamlMappingValue(pm, "PolicyDocument"), exempts, &docFP, isTest, entryAllowPos, &ifVisits)
+								hadF, unres := evalCFNYAMLIAMPolicyNodeWithEval(relPath, entryLabel, maxLine(pm.Line, parentLine), root, yamlMappingValue(pm, "PolicyDocument"), exempts, &roleFP, isTest, allowPositive, &ifVisits, condEval)
 								if hadF {
 									inlineHadFinding = true
 								}
 								if unres {
-									inlineUnresolved = true
+									inlineDocUnresolved = true
 								}
 								if ifVisits > maxScannerYAMLNodeVisits {
 									break
@@ -5410,9 +5653,27 @@ func scanCFNYAMLAccessHardening(relPath string, docs []*yaml.Node, exempts *file
 				if ifVisits > maxScannerYAMLNodeVisits {
 					break
 				}
-				assumeAllowPositive := allowPositive && !inlineUnresolved && !inlineHadFinding
+				assumeAllowPositive := allowPositive && !roleHasUnresolvedPolicyList && !inlineDocUnresolved && !inlineHadFinding
 				if assume := yamlMappingValue(props, "AssumeRolePolicyDocument"); assume != nil {
-					evalCFNYAMLIAMPolicyNodeWithRootBudget(relPath, resName+".AssumeRolePolicyDocument", parentLine, root, assume, exempts, &docFP, isTest, assumeAllowPositive, &ifVisits)
+					hadF, _ := evalCFNYAMLIAMPolicyNodeWithEval(relPath, resName+".AssumeRolePolicyDocument", parentLine, root, assume, exempts, &roleFP, isTest, assumeAllowPositive, &ifVisits, condEval)
+					if hadF {
+						inlineHadFinding = true
+					}
+				}
+				if ifVisits > maxScannerYAMLNodeVisits {
+					break
+				}
+				docFP.Findings = append(docFP.Findings, roleFP.Findings...)
+				if roleFP.Hardening.HasWeakAccessControl {
+					docFP.Hardening.HasWeakAccessControl = true
+				}
+				if roleFP.Hardening.HasPermissiveIngress {
+					docFP.Hardening.HasPermissiveIngress = true
+				}
+				if allowPositive && !roleHasUnresolvedPolicyList && !inlineHadFinding {
+					for _, ctrl := range roleFP.Hardening.AuthControls {
+						docFP.Hardening.AddAuthControl(ctrl)
+					}
 				}
 			}
 		}
@@ -5712,23 +5973,6 @@ func extractCFNIntrinsicMarker(node *yaml.Node) cfnIntrinsicMarker {
 	return cfnIntrinsicMarker{}
 }
 
-func evalCFNYAMLAccessConditionName(root *yaml.Node, condName string) cfnCondVal {
-	condName = strings.TrimSpace(condName)
-	if root == nil || condName == "" {
-		return cfnCondInvalid
-	}
-	condsMap := yamlMappingValue(root, "Conditions")
-	if condsMap == nil || condsMap.Kind != yaml.MappingNode {
-		return cfnCondInvalid
-	}
-	eval := cfnYAMLEval{
-		condsMap: condsMap,
-		visiting: map[string]bool{},
-		cache:    map[string]cfnCondVal{},
-	}
-	return eval.evalNamed(condName)
-}
-
 func cfnYAMLAccessIsNoValue(node *yaml.Node) bool {
 	node = resolveYAMLAlias(node)
 	if node == nil {
@@ -5774,58 +6018,71 @@ func cfnYAMLAccessExtractIf(node *yaml.Node) (condName string, trueBranch, false
 	return "", nil, nil, false
 }
 
-func expandCFNYAMLIfNodesBounded(root, node *yaml.Node, active map[*yaml.Node]bool, depth int, visits *int) (nodes []*yaml.Node, resolved bool) {
+func expandCFNYAMLIfNodesWithEval(root, node *yaml.Node, active map[*yaml.Node]bool, depth int, visits *int, condEval *cfnYAMLEval) (nodes []*yaml.Node, resolved, hasNoValue bool) {
+	nodes, resolved, hasNoValue, _ = expandCFNYAMLIfNodesDetailed(root, node, active, depth, visits, condEval)
+	return nodes, resolved, hasNoValue
+}
+
+func expandCFNYAMLIfNodesDetailed(root, node *yaml.Node, active map[*yaml.Node]bool, depth int, visits *int, condEval *cfnYAMLEval) (nodes []*yaml.Node, resolved, hasNoValue, hasInvalid bool) {
 	if node == nil {
-		return nil, true
+		return nil, true, false, false
 	}
 	if visits != nil {
 		*visits++
 		if *visits > maxScannerYAMLNodeVisits {
-			return nil, false
+			return nil, false, false, true
 		}
 	}
 	if depth > maxHardeningYAMLDepth {
-		return nil, false
+		return nil, false, false, true
 	}
 	if node.Kind == yaml.AliasNode && node.Alias != nil {
 		if active[node.Alias] {
-			return nil, false
+			return nil, false, false, true
 		}
 		active[node.Alias] = true
 		defer delete(active, node.Alias)
-		return expandCFNYAMLIfNodesBounded(root, node.Alias, active, depth+1, visits)
+		return expandCFNYAMLIfNodesDetailed(root, node.Alias, active, depth+1, visits, condEval)
 	}
 	if cfnYAMLAccessIsNoValue(node) {
-		return nil, true
+		return nil, true, true, false
 	}
 	if condName, trueBr, falseBr, isIf := cfnYAMLAccessExtractIf(node); isIf {
-		switch evalCFNYAMLAccessConditionName(root, condName) {
+		if condEval == nil {
+			condEval = newCFNYAMLEval(root, visits)
+		}
+		condVal := condEval.evalNamed(strings.TrimSpace(condName))
+		switch condVal {
 		case cfnCondTrue:
-			return expandCFNYAMLIfNodesBounded(root, trueBr, active, depth+1, visits)
+			return expandCFNYAMLIfNodesDetailed(root, trueBr, active, depth+1, visits, condEval)
 		case cfnCondFalse:
-			return expandCFNYAMLIfNodesBounded(root, falseBr, active, depth+1, visits)
+			return expandCFNYAMLIfNodesDetailed(root, falseBr, active, depth+1, visits, condEval)
 		default:
-			tNodes, _ := expandCFNYAMLIfNodesBounded(root, trueBr, active, depth+1, visits)
+			condInvalid := condVal == cfnCondInvalid
 			if visits != nil && *visits > maxScannerYAMLNodeVisits {
-				return nil, false
+				return nil, false, false, true
 			}
-			fNodes, _ := expandCFNYAMLIfNodesBounded(root, falseBr, active, depth+1, visits)
+			tNodes, _, tNoVal, tInv := expandCFNYAMLIfNodesDetailed(root, trueBr, active, depth+1, visits, condEval)
 			if visits != nil && *visits > maxScannerYAMLNodeVisits {
-				return nil, false
+				return nil, false, false, true
+			}
+			fNodes, _, fNoVal, fInv := expandCFNYAMLIfNodesDetailed(root, falseBr, active, depth+1, visits, condEval)
+			if visits != nil && *visits > maxScannerYAMLNodeVisits {
+				return nil, false, false, true
 			}
 			if len(tNodes)+len(fNodes) > maxScannerYAMLNodeVisits {
 				if visits != nil {
 					*visits = maxScannerYAMLNodeVisits + 1
 				}
-				return nil, false
+				return nil, false, false, true
 			}
 			out := make([]*yaml.Node, 0, len(tNodes)+len(fNodes))
 			out = append(out, tNodes...)
 			out = append(out, fNodes...)
-			return out, false
+			return out, false, tNoVal || fNoVal, condInvalid || tInv || fInv
 		}
 	}
-	return []*yaml.Node{node}, true
+	return []*yaml.Node{node}, true, false, false
 }
 
 func cfnYAMLPolicyNodeHasIfStatement(stmtNode *yaml.Node) bool {
@@ -5850,7 +6107,7 @@ func cfnYAMLPolicyNodeHasIfStatement(stmtNode *yaml.Node) bool {
 	return false
 }
 
-func evalCFNYAMLIAMPolicyNodeWithRootBudget(relPath, label string, parentLine int, root, polNode *yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool, visits *int) (hadFinding, hasUnresolved bool) {
+func evalCFNYAMLIAMPolicyNodeWithEval(relPath, label string, parentLine int, root, polNode *yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool, visits *int, condEval *cfnYAMLEval) (hadFinding, hasUnresolved bool) {
 	if polNode == nil {
 		return false, true
 	}
@@ -5861,17 +6118,24 @@ func evalCFNYAMLIAMPolicyNodeWithRootBudget(relPath, label string, parentLine in
 	if *visits > maxScannerYAMLNodeVisits {
 		return false, true
 	}
-	branches, branchesResolved := expandCFNYAMLIfNodesBounded(root, polNode, make(map[*yaml.Node]bool), 0, visits)
+	if condEval == nil {
+		condEval = newCFNYAMLEval(root, visits)
+	}
+	branches, branchesResolved, branchesHasNoValue, branchesInvalid := expandCFNYAMLIfNodesDetailed(root, polNode, make(map[*yaml.Node]bool), 0, visits, condEval)
 	if *visits > maxScannerYAMLNodeVisits {
 		return false, true
 	}
-	if !branchesResolved {
+	if branchesHasNoValue || branchesInvalid {
+		hasUnresolved = true
+	}
+	if !branchesResolved && len(branches) == 0 {
 		hasUnresolved = true
 	}
 	if len(branches) == 0 {
 		return false, true
 	}
 	seen := make(map[hardeningVariantFindingKey]int)
+	var candidateControls []string
 	for bIdx, branch := range branches {
 		if *visits > maxScannerYAMLNodeVisits {
 			return hadFinding, true
@@ -5886,7 +6150,6 @@ func evalCFNYAMLIAMPolicyNodeWithRootBudget(relPath, label string, parentLine in
 			branchLabel = fmt.Sprintf("%s#if%d", label, bIdx)
 		}
 		controlKey := "cfn-iam-strict:" + branchLabel
-		branchAllowPos := allowPositive && branchesResolved
 
 		if pn.Kind == yaml.ScalarNode {
 			*visits++
@@ -5917,10 +6180,8 @@ func evalCFNYAMLIAMPolicyNodeWithRootBudget(relPath, label string, parentLine in
 			if !subHadFinding && !subFP.Hardening.HasStrictAuthOrMTLS {
 				hasUnresolved = true
 			}
-			if branchAllowPos && !subHadFinding && subFP.Hardening.HasStrictAuthOrMTLS {
-				for _, ctrl := range subFP.Hardening.AuthControls {
-					fp.Hardening.AddAuthControl(ctrl)
-				}
+			if !subHadFinding && subFP.Hardening.HasStrictAuthOrMTLS {
+				candidateControls = append(candidateControls, subFP.Hardening.AuthControls...)
 			}
 			continue
 		}
@@ -5957,11 +6218,11 @@ func evalCFNYAMLIAMPolicyNodeWithRootBudget(relPath, label string, parentLine in
 		}
 		stmtBranchResolved := true
 		if stmtNode != nil && cfnYAMLPolicyNodeHasIfStatement(stmtNode) {
-			stmtNodes, topStmtRes := expandCFNYAMLIfNodesBounded(root, stmtNode, make(map[*yaml.Node]bool), 1, visits)
+			stmtNodes, topStmtRes, topStmtNoVal, topStmtInv := expandCFNYAMLIfNodesDetailed(root, stmtNode, make(map[*yaml.Node]bool), 1, visits, condEval)
 			if *visits > maxScannerYAMLNodeVisits {
 				return hadFinding, true
 			}
-			if !topStmtRes {
+			if !topStmtRes || topStmtNoVal || topStmtInv {
 				stmtBranchResolved = false
 			}
 			var expandedStmts []any
@@ -5979,11 +6240,11 @@ func evalCFNYAMLIAMPolicyNodeWithRootBudget(relPath, label string, parentLine in
 						if yamlBudgetExceeded || *visits > maxScannerYAMLNodeVisits {
 							return hadFinding, true
 						}
-						elNodes, elRes := expandCFNYAMLIfNodesBounded(root, elem, make(map[*yaml.Node]bool), 2, visits)
+						elNodes, elRes, elNoVal, elInv := expandCFNYAMLIfNodesDetailed(root, elem, make(map[*yaml.Node]bool), 2, visits, condEval)
 						if *visits > maxScannerYAMLNodeVisits {
 							return hadFinding, true
 						}
-						if !elRes {
+						if !elRes || elNoVal || elInv {
 							stmtBranchResolved = false
 						}
 						for _, en := range elNodes {
@@ -6003,7 +6264,6 @@ func evalCFNYAMLIAMPolicyNodeWithRootBudget(relPath, label string, parentLine in
 			docMap[stmtKey] = expandedStmts
 			if !stmtBranchResolved || yamlBudgetExceeded {
 				hasUnresolved = true
-				branchAllowPos = false
 			}
 		}
 
@@ -6017,10 +6277,13 @@ func evalCFNYAMLIAMPolicyNodeWithRootBudget(relPath, label string, parentLine in
 		if !subHadFinding && !subFP.Hardening.HasStrictAuthOrMTLS {
 			hasUnresolved = true
 		}
-		if branchAllowPos && !subHadFinding && subFP.Hardening.HasStrictAuthOrMTLS {
-			for _, ctrl := range subFP.Hardening.AuthControls {
-				fp.Hardening.AddAuthControl(ctrl)
-			}
+		if !subHadFinding && subFP.Hardening.HasStrictAuthOrMTLS && stmtBranchResolved {
+			candidateControls = append(candidateControls, subFP.Hardening.AuthControls...)
+		}
+	}
+	if allowPositive && !hadFinding && !hasUnresolved {
+		for _, ctrl := range candidateControls {
+			fp.Hardening.AddAuthControl(ctrl)
 		}
 	}
 	return hadFinding, hasUnresolved

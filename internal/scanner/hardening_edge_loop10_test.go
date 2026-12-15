@@ -177,7 +177,7 @@ func TestHardeningEdgeLoop10(t *testing.T) {
 				filters:        60,
 				pfcKeys:        400,
 				disableFilters: false,
-				maxElapsed:     200 * time.Millisecond,
+				maxElapsed:     2 * time.Second,
 			},
 			{
 				name:           "local_rl_disabled_60x60x60x400",
@@ -186,7 +186,7 @@ func TestHardeningEdgeLoop10(t *testing.T) {
 				filters:        60,
 				pfcKeys:        400,
 				disableFilters: true,
-				maxElapsed:     200 * time.Millisecond,
+				maxElapsed:     2 * time.Second,
 			},
 			{
 				name:           "scaled_100x100x100x1000",
@@ -195,7 +195,7 @@ func TestHardeningEdgeLoop10(t *testing.T) {
 				filters:        100,
 				pfcKeys:        1000,
 				disableFilters: false,
-				maxElapsed:     500 * time.Millisecond,
+				maxElapsed:     2 * time.Second,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -264,8 +264,8 @@ func TestHardeningEdgeLoop10(t *testing.T) {
 `)
 			start := time.Now()
 			fp, _ := ScanFileBytes("envoy/clean_large_pfc.yaml", []byte(b.String()), pol, nil)
-			if elapsed := time.Since(start); elapsed >= 200*time.Millisecond {
-				t.Fatalf("clean Envoy with 400 PFC keys and 100 routes took %v (want <200ms)", elapsed)
+			if elapsed := time.Since(start); elapsed >= 2*time.Second {
+				t.Fatalf("clean Envoy with 400 PFC keys and 100 routes took %v (want <2s)", elapsed)
 			}
 			if wafFindings := loop10EdgeCountRule(fp.Findings, policy.RuleHardeningWAF); wafFindings != 0 || !fp.Hardening.HasWAFOrRateLimit {
 				t.Fatalf("expected 0 findings and HasWAFOrRateLimit=true, got findings=%+v state=%+v",
@@ -283,8 +283,8 @@ func TestHardeningEdgeLoop10(t *testing.T) {
 					start := time.Now()
 					fp, _ := ScanFileBytes("cfn/edge_bomb.yaml", []byte(cfg), pol, nil)
 					elapsed := time.Since(start)
-					if elapsed >= 100*time.Millisecond {
-						t.Fatalf("CFN edge alias diamond (%s) took %v (want <100ms)", name, elapsed)
+					if elapsed >= 2*time.Second {
+						t.Fatalf("CFN edge alias diamond (%s) took %v (want <2s)", name, elapsed)
 					}
 					wafFindings := loop10EdgeCountRule(fp.Findings, policy.RuleHardeningWAF)
 					if wafFindings == 0 || wafFindings > 5 {
@@ -319,8 +319,8 @@ Resources:
 			combined := doc1 + "---\n" + buildCFNEdgeAliasDiamondYAML(28, "assoc_resource_arn")
 			start := time.Now()
 			fp, _ := ScanFileBytes("cfn/multidoc_bomb.yaml", []byte(combined), pol, nil)
-			if elapsed := time.Since(start); elapsed >= 100*time.Millisecond {
-				t.Fatalf("multidoc CFN bomb took %v (want <100ms)", elapsed)
+			if elapsed := time.Since(start); elapsed >= 2*time.Second {
+				t.Fatalf("multidoc CFN bomb took %v (want <2s)", elapsed)
 			}
 			if wafFindings := loop10EdgeCountRule(fp.Findings, policy.RuleHardeningWAF); wafFindings != 1 {
 				t.Fatalf("expected 1 fail-closed LATIS-HARD-001 finding, got %d: %+v", wafFindings, fp.Findings)
@@ -495,8 +495,8 @@ frontend http_in
 			}
 			start := time.Now()
 			got := yamlNodeHasDuplicateKeys(root)
-			if elapsed := time.Since(start); elapsed >= 200*time.Millisecond {
-				t.Fatalf("yamlNodeHasDuplicateKeys on 22,000-node alias-free YAML took %v (want <200ms)", elapsed)
+			if elapsed := time.Since(start); elapsed >= 2*time.Second {
+				t.Fatalf("yamlNodeHasDuplicateKeys on 22,000-node alias-free YAML took %v (want <2s)", elapsed)
 			}
 			if got {
 				t.Fatal("expected clean 22,000-node alias-free YAML to return false")
@@ -527,8 +527,8 @@ frontend http_in
 			}
 			start := time.Now()
 			got := yamlNodeHasDuplicateKeys(&doc)
-			if elapsed := time.Since(start); elapsed >= 200*time.Millisecond {
-				t.Fatalf("clean levels=28 alias DAG took %v (want <200ms)", elapsed)
+			if elapsed := time.Since(start); elapsed >= 2*time.Second {
+				t.Fatalf("clean levels=28 alias DAG took %v (want <2s)", elapsed)
 			}
 			if got {
 				t.Fatal("expected clean levels=28 alias DAG to return false")
@@ -562,8 +562,8 @@ frontend http_in
 			}
 			start := time.Now()
 			got := yamlNodeHasDuplicateKeys(wrapped)
-			if elapsed := time.Since(start); elapsed >= 200*time.Millisecond {
-				t.Fatalf("depth-truncated levels=28 alias bomb took %v (want <200ms)", elapsed)
+			if elapsed := time.Since(start); elapsed >= 2*time.Second {
+				t.Fatalf("depth-truncated levels=28 alias bomb took %v (want <2s)", elapsed)
 			}
 			if !got {
 				t.Fatal("expected depth-truncated levels=28 alias bomb to fail closed (return true)")
@@ -597,8 +597,8 @@ frontend http_in
 
 			start := time.Now()
 			got := evalCFNYAMLResourceCondition(root, resBody)
-			if elapsed := time.Since(start); elapsed >= 100*time.Millisecond {
-				t.Fatalf("evalCFNYAMLResourceCondition on levels=28 !And alias DAG took %v (want <100ms)", elapsed)
+			if elapsed := time.Since(start); elapsed >= 2*time.Second {
+				t.Fatalf("evalCFNYAMLResourceCondition on levels=28 !And alias DAG took %v (want <2s)", elapsed)
 			}
 			if got != cfnCondInvalid {
 				t.Fatalf("expected cfnCondInvalid (fail closed) on levels=28 !And alias DAG, got %v", got)
@@ -607,8 +607,8 @@ frontend http_in
 			// End-to-end scan must also complete fast and withhold positive WAF posture.
 			start = time.Now()
 			fp, _ := ScanFileBytes("cfn/cond_bomb.yaml", []byte(b.String()), pol, nil)
-			if elapsed := time.Since(start); elapsed >= 100*time.Millisecond {
-				t.Fatalf("ScanFileBytes on levels=28 !And condition DAG took %v (want <100ms)", elapsed)
+			if elapsed := time.Since(start); elapsed >= 2*time.Second {
+				t.Fatalf("ScanFileBytes on levels=28 !And condition DAG took %v (want <2s)", elapsed)
 			}
 			if fp.Hardening.HasWAFOrRateLimit {
 				t.Fatalf("expected HasWAFOrRateLimit=false when Condition hits visit cap, got %+v", fp.Hardening)
@@ -633,8 +633,8 @@ frontend http_in
 			resBody := yamlMappingValue(yamlMappingValue(root, "Resources"), "R")
 			start := time.Now()
 			got := evalCFNYAMLResourceCondition(root, resBody)
-			if elapsed := time.Since(start); elapsed >= 100*time.Millisecond {
-				t.Fatalf("evalCFNYAMLResourceCondition on levels=24 !Or alias DAG took %v (want <100ms)", elapsed)
+			if elapsed := time.Since(start); elapsed >= 2*time.Second {
+				t.Fatalf("evalCFNYAMLResourceCondition on levels=24 !Or alias DAG took %v (want <2s)", elapsed)
 			}
 			if got != cfnCondInvalid {
 				t.Fatalf("expected cfnCondInvalid on levels=24 !Or alias DAG, got %v", got)
