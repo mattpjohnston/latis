@@ -27,8 +27,8 @@ const maxHardeningYAMLDepth = 64
 var (
 	reTFResourceRef      = regexp.MustCompile(`\b(aws_lb|aws_alb|aws_api_gateway_stage|aws_apigatewayv2_stage)\.([A-Za-z_][A-Za-z0-9_-]*)\b`)
 	reCFNSubVar          = regexp.MustCompile(`\$\{([A-Za-z0-9_]+)(?:\.[A-Za-z0-9_]+)?\}`)
-	reAWSWAFv2ACLARN     = regexp.MustCompile(`^arn:aws(?:-[a-z0-9-]+)?:wafv2:[a-z0-9-]+:[0-9]{12}:(?:regional|global)/webacl/[^/\s]+/[a-zA-Z0-9-]+$`)
-	reAWSWAFClassicACLID = regexp.MustCompile(`^[a-zA-Z0-9-]+$`)
+	reAWSWAFv2ACLARN     = regexp.MustCompile(`^arn:aws(?:-[a-z0-9-]+)?:wafv2:[a-z0-9-]+:[0-9]{12}:(?:regional|global)/webacl/[^/\s]+/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	reAWSWAFClassicACLID = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 )
 
 func isValidAWSWAFv2ACLARN(raw string) bool {
@@ -36,8 +36,7 @@ func isValidAWSWAFv2ACLARN(raw string) bool {
 }
 
 func isValidAWSWAFClassicACLID(raw string) bool {
-	s := strings.TrimSpace(raw)
-	return len(s) >= 8 && reAWSWAFClassicACLID.MatchString(s)
+	return reAWSWAFClassicACLID.MatchString(strings.TrimSpace(raw))
 }
 
 func parseStrictlyPositiveInt(raw string) bool {

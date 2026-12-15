@@ -337,7 +337,7 @@ spec:
 			{"nginx", "nginx.ingress.kubernetes.io/limit-rps: \"20\""},
 			{"nginx", "nginx.ingress.kubernetes.io/limit-rpm: \"600\""},
 			{"nginx", "nginx.ingress.kubernetes.io/limit-connections: \"10\""},
-			{"alb", "alb.ingress.kubernetes.io/wafv2-acl-arn: \"arn:aws:wafv2:us-east-1:123456789012:regional/webacl/prod/a1b2c3d4\""},
+			{"alb", "alb.ingress.kubernetes.io/wafv2-acl-arn: \"arn:aws:wafv2:us-east-1:123456789012:regional/webacl/prod/a1b2c3d4-5678-90ab-cdef-1234567890ab\""},
 			{"haproxy", "haproxy.org/rate-limit-requests: \"100\""},
 		}
 		for _, tc := range cases {
@@ -2309,7 +2309,7 @@ kind: Ingress
 metadata:
   name: alb-admin
   annotations:
-    alb.ingress.kubernetes.io/wafv2-acl-arn: "arn:aws:wafv2:us-east-1:123456789012:regional/webacl/prod/a1b2c3d4"
+    alb.ingress.kubernetes.io/wafv2-acl-arn: "arn:aws:wafv2:us-east-1:123456789012:regional/webacl/prod/a1b2c3d4-5678-90ab-cdef-1234567890ab"
     alb.ingress.kubernetes.io/auth-type: "oidc"
 spec:
   ingressClassName: alb
@@ -3867,7 +3867,7 @@ variable "empty_acl" {
 
 variable "nullable_by_default" {
   type    = string
-  default = "arn:aws:wafv2:us-east-1:123456789012:global/webacl/edge/a1b2c3d4"
+  default = "arn:aws:wafv2:us-east-1:123456789012:global/webacl/edge/a1b2c3d4-5678-90ab-cdef-1234567890ab"
 }
 
 variable "no_default_acl" {
@@ -3963,13 +3963,13 @@ resource "aws_wafv2_web_acl_association" "pub_assoc" {
 variable "required_acl" {
   type     = string
   nullable = false
-  default  = "arn:aws:wafv2:us-east-1:123456789012:global/webacl/edge/a1b2c3d4"
+  default  = "arn:aws:wafv2:us-east-1:123456789012:global/webacl/edge/a1b2c3d4-5678-90ab-cdef-1234567890ab"
 }
 
 variable "required_regional_acl" {
   type     = string
   nullable = false
-  default  = "arn:aws:wafv2:us-east-1:123456789012:regional/webacl/api/b2c3d4e5"
+  default  = "arn:aws:wafv2:us-east-1:123456789012:regional/webacl/api/b2c3d4e5-6789-01ab-cdef-1234567890ab"
 }
 
 locals {
@@ -4014,7 +4014,7 @@ resource "aws_wafv2_web_acl_association" "pub" {
 variable "required_acl" {
   type     = string
   nullable = false
-  default  = "arn:aws:wafv2:us-east-1:123456789012:global/webacl/edge/a1b2c3d4"
+  default  = "arn:aws:wafv2:us-east-1:123456789012:global/webacl/edge/a1b2c3d4-5678-90ab-cdef-1234567890ab"
 }
 
 resource "aws_cloudfront_distribution" "cdn" {
@@ -4208,7 +4208,7 @@ kind: Ingress
 metadata:
   name: spoof-alb
   annotations:
-    alb.ingress.kubernetes.io/wafv2-acl-arn: "arn:aws:wafv2:us-east-1:123456789012:regional/webacl/prod/a1b2c3d4"
+    alb.ingress.kubernetes.io/wafv2-acl-arn: "arn:aws:wafv2:us-east-1:123456789012:regional/webacl/prod/a1b2c3d4-5678-90ab-cdef-1234567890ab"
     alb.ingress.kubernetes.io/auth-type: "oidc"
 spec:
   ingressClassName: not-alb
@@ -4256,7 +4256,7 @@ metadata:
   name: sub-test
   annotations:
     nginx.ingress.kubernetes.io/limit-rps: "20"
-    alb.ingress.kubernetes.io/wafv2-acl-arn: "arn:aws:wafv2:us-east-1:123456789012:regional/webacl/prod/a1b2c3d4"
+    alb.ingress.kubernetes.io/wafv2-acl-arn: "arn:aws:wafv2:us-east-1:123456789012:regional/webacl/prod/a1b2c3d4-5678-90ab-cdef-1234567890ab"
     haproxy.org/rate-limit-requests: "100"
 spec:
   ingressClassName: %s
@@ -4284,7 +4284,7 @@ kind: Ingress
 metadata:
   name: corp-alb
   annotations:
-    alb.ingress.kubernetes.io/wafv2-acl-arn: "arn:aws:wafv2:us-east-1:123456789012:regional/webacl/prod/a1b2c3d4"
+    alb.ingress.kubernetes.io/wafv2-acl-arn: "arn:aws:wafv2:us-east-1:123456789012:regional/webacl/prod/a1b2c3d4-5678-90ab-cdef-1234567890ab"
     alb.ingress.kubernetes.io/auth-type: "oidc"
 spec:
   ingressClassName: corp-edge
@@ -4337,9 +4337,11 @@ spec:
 			ann   string
 		}{
 			{"alb_malformed_wafv2_arn", "alb", `alb.ingress.kubernetes.io/wafv2-acl-arn: "not-an-arn"`},
-			{"alb_short_account_wafv2_arn", "alb", `alb.ingress.kubernetes.io/wafv2-acl-arn: "arn:aws:wafv2:us-east-1:123:regional/webacl/prod/id"`},
+			{"alb_short_account_wafv2_arn", "alb", `alb.ingress.kubernetes.io/wafv2-acl-arn: "arn:aws:wafv2:us-east-1:123:regional/webacl/prod/a1b2c3d4-5678-90ab-cdef-1234567890ab"`},
+			{"alb_placeholder_wafv2_id", "alb", `alb.ingress.kubernetes.io/wafv2-acl-arn: "arn:aws:wafv2:us-east-1:123456789012:regional/webacl/prod/id"`},
 			{"alb_classic_id_with_spaces", "alb", `alb.ingress.kubernetes.io/waf-acl-id: "not valid prose"`},
 			{"alb_classic_id_too_short", "alb", `alb.ingress.kubernetes.io/waf-acl-id: "short"`},
+			{"alb_classic_id_non_uuid_placeholder", "alb", `alb.ingress.kubernetes.io/waf-acl-id: "not-a-real-waf"`},
 			{"nginx_limit_rps_zero", "nginx", `nginx.ingress.kubernetes.io/limit-rps: "0"`},
 			{"nginx_limit_rps_negative", "nginx", `nginx.ingress.kubernetes.io/limit-rps: "-1"`},
 			{"nginx_limit_rps_alpha", "nginx", `nginx.ingress.kubernetes.io/limit-rps: "abc"`},
@@ -4376,7 +4378,7 @@ spec:
 			class string
 			ann   string
 		}{
-			{"alb_wafv2_govcloud", "alb", `alb.ingress.kubernetes.io/wafv2-acl-arn: "arn:aws-us-gov:wafv2:us-gov-west-1:123456789012:regional/webacl/gov-prod/a1b2c3d4-5678"`},
+			{"alb_wafv2_govcloud", "alb", `alb.ingress.kubernetes.io/wafv2-acl-arn: "arn:aws-us-gov:wafv2:us-gov-west-1:123456789012:regional/webacl/gov-prod/a1b2c3d4-5678-90ab-cdef-1234567890ab"`},
 			{"alb_classic_uuid", "alb", `alb.ingress.kubernetes.io/waf-acl-id: "a1b2c3d4-5678-90ab-cdef-1234567890ab"`},
 			{"nginx_modsecurity_true", "nginx", `nginx.ingress.kubernetes.io/enable-modsecurity: "true"`},
 		}
