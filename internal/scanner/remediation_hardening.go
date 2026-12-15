@@ -647,14 +647,28 @@ func verifyNginxHardeningIdentity(rel string, baseBytes, headBytes []byte, ruleS
 					}
 					return -1, false
 				}
-				for _, bs := range reqNamed {
+				orderStrictSSLFirst := func(list []nginxAccessServerIdentity) []nginxAccessServerIdentity {
+					ordered := make([]nginxAccessServerIdentity, 0, len(list))
+					for _, bs := range list {
+						if bs.hasStrictSSL {
+							ordered = append(ordered, bs)
+						}
+					}
+					for _, bs := range list {
+						if !bs.hasStrictSSL {
+							ordered = append(ordered, bs)
+						}
+					}
+					return ordered
+				}
+				for _, bs := range orderStrictSSLFirst(reqNamed) {
 					idx, matched := matchStrictHeadServer(bs, true)
 					if !matched {
 						return fmt.Sprintf("%s removed weak `ssl_verify_client` on Nginx server %q (ports %s) instead of enabling `ssl_verify_client on` during remediation", rel, bs.serverNamesKey, bs.portsKey)
 					}
 					used[idx] = true
 				}
-				for _, bs := range reqUnnamed {
+				for _, bs := range orderStrictSSLFirst(reqUnnamed) {
 					idx, matched := matchStrictHeadServer(bs, false)
 					if !matched {
 						return fmt.Sprintf("%s removed weak `ssl_verify_client` on unnamed Nginx server (ports %s) instead of enabling `ssl_verify_client on` during remediation", rel, bs.portsKey)
@@ -872,7 +886,7 @@ func extractEnvoyEdgeInventory(docs []*yaml.Node) envoyEdgeInventory {
 	}
 	for _, doc := range docs {
 		root := unwrapYAMLDocument(doc)
-		if root == nil || root.Kind != yaml.MappingNode {
+		if root == nil || root.Kind != yaml.MappingNode || !yamlDocHasEnvoyEdgeAST(root) {
 			continue
 		}
 		visits := 0
@@ -913,7 +927,10 @@ func extractEnvoyEdgeInventory(docs []*yaml.Node) envoyEdgeInventory {
 				loopback := inLoopback
 				curListener := listenerName
 				if yamlMappingValue(node, "filter_chains") != nil || yamlMappingValue(node, "filterChains") != nil {
-					loopback = isEnvoyListenerLoopback(node)
+					loopback = isEnvoyListenerLoopbackBudget(node, &visits, &inv.budgetExceeded)
+					if inv.budgetExceeded {
+						return
+					}
 					if lname, ok := yamlPlainStringScalar(yamlMappingValue(node, "name")); ok && strings.TrimSpace(lname) != "" {
 						curListener = strings.ToLower(strings.TrimSpace(lname))
 					}
@@ -1033,7 +1050,7 @@ func extractEnvoyAccessInventory(docs []*yaml.Node) envoyAccessInventory {
 	}
 	for _, doc := range docs {
 		root := unwrapYAMLDocument(doc)
-		if root == nil || root.Kind != yaml.MappingNode {
+		if root == nil || root.Kind != yaml.MappingNode || !yamlDocHasEnvoyAccessAST(root) {
 			continue
 		}
 		allowPositive := !yamlNodeHasDuplicateKeys(root)
@@ -1126,14 +1143,23 @@ func extractEnvoyAccessInventory(docs []*yaml.Node) envoyAccessInventory {
 									if isEnvoyAuthTerminalRouterFilter(f) {
 										break
 									}
-									authKind := envoyAuthFilterKind(f)
+									authKind := envoyAuthFilterKindWithBudget(f, &visits, &inv.budgetExceeded)
+									if inv.budgetExceeded {
+										return
+									}
 									if authKind == "" {
 										continue
 									}
 									filterName, _ := yamlPlainStringScalar(yamlMappingValue(f, "name"))
 									filterName = strings.ToLower(strings.TrimSpace(filterName))
-									if !envoyHCMAuthFilterEffectiveForNode(cfg, f, filterName, authKind) {
+									if !envoyHCMAuthFilterEffectiveForNodeWithBudget(cfg, f, filterName, authKind, &visits, &inv.budgetExceeded) {
+										if inv.budgetExceeded {
+											return
+										}
 										continue
+									}
+									if inv.budgetExceeded {
+										return
 									}
 									if !hcmCredited {
 										inv.totalAuthFilters++
@@ -1166,15 +1192,12 @@ func extractEnvoyAccessInventory(docs []*yaml.Node) envoyAccessInventory {
 
 func verifyEnvoyHardeningIdentity(rel string, baseDocs, headDocs []*yaml.Node, ruleSet map[model.RuleID]bool) string {
 	if ruleSet[policy.RuleHardeningWAF] {
-		baseInv := extractEnvoyEdgeInventory(baseDocs)
-		if baseInv.budgetExceeded {
-			return fmt.Sprintf("%s exceeded YAML node traversal budget during Envoy WAF remediation verification", rel)
-		}
 		headInv := extractEnvoyEdgeInventory(headDocs)
 		if headInv.budgetExceeded {
 			return fmt.Sprintf("%s exceeded YAML node traversal budget during Envoy WAF remediation verification", rel)
 		}
-		if baseInv.totalPublicHCMs > 0 {
+		baseInv := extractEnvoyEdgeInventory(baseDocs)
+		if !baseInv.budgetExceeded && baseInv.totalPublicHCMs > 0 {
 			if headInv.totalPublicHCMs < baseInv.totalPublicHCMs {
 				return fmt.Sprintf("%s dropped public Envoy HttpConnectionManager(s) or converted listener(s) to loopback during remediation (%d base vs %d head)", rel, baseInv.totalPublicHCMs, headInv.totalPublicHCMs)
 			}
@@ -1191,15 +1214,12 @@ func verifyEnvoyHardeningIdentity(rel string, baseDocs, headDocs []*yaml.Node, r
 		}
 	}
 	if ruleSet[policy.RuleHardeningAccess] {
-		baseInv := extractEnvoyAccessInventory(baseDocs)
-		if baseInv.budgetExceeded {
-			return fmt.Sprintf("%s exceeded YAML node traversal budget during Envoy access remediation verification", rel)
-		}
 		headInv := extractEnvoyAccessInventory(headDocs)
 		if headInv.budgetExceeded {
 			return fmt.Sprintf("%s exceeded YAML node traversal budget during Envoy access remediation verification", rel)
 		}
-		if baseInv.totalWeakMTLS > 0 {
+		baseInv := extractEnvoyAccessInventory(baseDocs)
+		if !baseInv.budgetExceeded && baseInv.totalWeakMTLS > 0 {
 			for _, lname := range sortedMapKeys(baseInv.weakNamedListeners) {
 				if !headInv.protectedNamedListeners[lname] {
 					return fmt.Sprintf("%s dropped Envoy listener %q or removed its mTLS/auth configuration instead of enforcing it during remediation", rel, lname)
@@ -1458,6 +1478,8 @@ type tfIAMSubPolicyInfo struct {
 	hasContent              bool
 	hasPositiveAccess       bool
 	referencedIAMPolicyDocs map[string]bool
+	isUnresolvedDynKey      bool
+	dynGroupKey             string
 }
 
 type tfHardeningBlockInfo struct {
@@ -1539,6 +1561,81 @@ func hclExtractTFResourceRef(
 		}
 	}
 	return "", false
+}
+
+func collectHCLExprTFRefs(
+	expr *gotreesitter.Node,
+	lang *gotreesitter.Language,
+	src []byte,
+	localExprs map[string]tfLocalExprEntry,
+	wantKind, wantType, wantAttr string,
+	depth int,
+	dst map[string]bool,
+) map[string]bool {
+	if expr == nil || expr.HasError() || depth > 8 {
+		return dst
+	}
+	if refName, ok := hclExtractTFResourceRef(expr, lang, src, localExprs, wantKind, wantType, wantAttr, depth); ok {
+		if dst == nil {
+			dst = make(map[string]bool)
+		}
+		dst[refName] = true
+		return dst
+	}
+	n := hclUnwrapExpr(expr, lang)
+	if n == nil || n.HasError() {
+		return dst
+	}
+	if n.Type(lang) == "function_call" {
+		var fnName string
+		var argsNode *gotreesitter.Node
+		for i := 0; i < n.NamedChildCount(); i++ {
+			ch := n.NamedChild(i)
+			switch ch.Type(lang) {
+			case "identifier":
+				if fnName == "" {
+					fnName = strings.TrimSpace(ch.Text(src))
+				}
+			case "function_arguments":
+				argsNode = ch
+			}
+		}
+		if (strings.EqualFold(fnName, "toset") || strings.EqualFold(fnName, "tolist")) && argsNode != nil && argsNode.NamedChildCount() == 1 {
+			return collectHCLExprTFRefs(argsNode.NamedChild(0), lang, src, localExprs, wantKind, wantType, wantAttr, depth+1, dst)
+		}
+		return dst
+	}
+	if n.Type(lang) == "collection_value" && n.NamedChildCount() == 1 {
+		n = n.NamedChild(0)
+	}
+	if n.Type(lang) == "tuple" {
+		for i := 0; i < n.NamedChildCount(); i++ {
+			ch := n.NamedChild(i)
+			t := ch.Type(lang)
+			if t == "tuple_start" || t == "tuple_end" {
+				continue
+			}
+			dst = collectHCLExprTFRefs(ch, lang, src, localExprs, wantKind, wantType, wantAttr, depth+1, dst)
+		}
+		return dst
+	}
+	if hclExprHasConditional(n, lang) {
+		return dst
+	}
+	if parts, ok := hclExtractAttrPath(n, lang, src); ok && len(parts) >= 2 && parts[0] == "local" && localExprs != nil {
+		if entry, exists := localExprs[parts[1]]; exists && entry.node != nil {
+			targetExpr, targetLang, targetSrc := entry.node, entry.lang, entry.src
+			if len(parts) > 2 {
+				nested, found := hclLookupObjectAttrExpr(targetExpr, targetLang, targetSrc, parts[2:])
+				if !found {
+					return dst
+				}
+				targetExpr = nested
+			}
+			return collectHCLExprTFRefs(targetExpr, targetLang, targetSrc, localExprs, wantKind, wantType, wantAttr, depth+1, dst)
+		}
+	}
+	return dst
 }
 
 func collectHCLAttrTFRefs(
@@ -1693,6 +1790,11 @@ func extractTFHardeningBlocks(rel string, src []byte, externalWAFIdx *hardeningW
 			scanTFGCPFirewall(rel, resName, startLine, blkBody, lang, src, scope, emptyExempts, &tmpFP, false, blockAllowPositive)
 		case blkType == "data" && resType == "aws_iam_policy_document":
 			info.hasIAMPolicyContent = tfIAMPolicyDocumentHasContent(blkBody, lang, src)
+			for _, attrName := range []string{"source_policy_documents", "override_policy_documents", "source_json", "override_json"} {
+				for _, a := range hclBodyAttrs(blkBody, lang, src, attrName) {
+					info.referencedIAMPolicyDocs = collectHCLExprTFRefs(a.expr, lang, src, localExprs, "data", "aws_iam_policy_document", "json", 0, info.referencedIAMPolicyDocs)
+				}
+			}
 			scanTFIAMPolicyDocumentDataWithDocs(rel, resName, startLine, blkBody, lang, src, scope, docBodies, nil, emptyExempts, &tmpFP, false, blockAllowPositive)
 		case blkType == "resource" && (resType == "aws_iam_policy" || resType == "aws_iam_role_policy" || resType == "aws_iam_user_policy" || resType == "aws_iam_group_policy" || resType == "aws_s3_bucket_policy" || resType == "aws_sqs_queue_policy" || resType == "aws_sns_topic_policy" || resType == "aws_kms_key"):
 			info.hasIAMPolicyContent = hclBodyHasNonEmptyAttr(blkBody, lang, src, "policy")
@@ -1774,7 +1876,12 @@ func extractTFHardeningBlocks(rel string, src []byte, externalWAFIdx *hardeningW
 						if len(items) > 0 {
 							itemAllowPositive := blockAllowPositive && forEachResolved
 							var resolvedItems []tfIAMSubPolicyInfo
+							unresIdx := 0
 							for _, item := range items {
+								itemHasUnresolvedKey := item.unresolved || isTFInterpString(item.key)
+								if itemHasUnresolvedKey {
+									dynUnresolved = true
+								}
 								parentScope := scope
 								iterScope := hclEvalScope{
 									parent:     &parentScope,
@@ -1798,8 +1905,13 @@ func extractTFHardeningBlocks(rel string, src []byte, externalWAFIdx *hardeningW
 										info.referencedIAMPolicyDocs[docName] = true
 									}
 									inlineKey := fmt.Sprintf("dynamic_inline_policy[%d][%s]", dynIdx, item.key)
-									if inName, present, resolved := hclBodyFirstStaticStringInScope(contentBody, lang, src, "name", iterScope); present && resolved && inName != "" {
+									isUnresolvedDynKey := false
+									if inName, present, resolved := hclBodyFirstStaticStringInScope(contentBody, lang, src, "name", iterScope); present && resolved && inName != "" && !isTFInterpString(inName) {
 										inlineKey = "inline_policy." + inName
+									} else if itemHasUnresolvedKey {
+										inlineKey = fmt.Sprintf("dynamic_inline_policy[%d][__unresolved__#%d]", dynIdx, unresIdx)
+										unresIdx++
+										isUnresolvedDynKey = true
 									}
 									policyAttrs := hclBodyAttrs(contentBody, lang, src, "policy")
 									var inFP model.FilePosture
@@ -1831,9 +1943,13 @@ func extractTFHardeningBlocks(rel string, src []byte, externalWAFIdx *hardeningW
 										hasContent:              hclBodyHasNonEmptyAttr(contentBody, lang, src, "policy"),
 										hasPositiveAccess:       itemAllowPositive && inFP.Hardening.HasStrictAuthOrMTLS && !inFP.Hardening.HasWeakAccessControl && len(inFP.Findings) == 0,
 										referencedIAMPolicyDocs: subRefs,
+										isUnresolvedDynKey:      isUnresolvedDynKey,
+										dynGroupKey:             dynKey,
 									}
 									addRoleSubPolicy(fullSubKey, subInfo)
-									resolvedItems = append(resolvedItems, subInfo)
+									if !isUnresolvedDynKey {
+										resolvedItems = append(resolvedItems, subInfo)
+									}
 								}
 							}
 							if len(resolvedItems) > 0 && forEachResolved {
@@ -1986,16 +2102,28 @@ func tfReferencesStrictIAMPolicyDoc(headBlocks map[string]tfHardeningBlockInfo, 
 }
 
 func tfSubPolicyNeedsReferencedDocPositive(docNames map[string]bool, baseBlocks map[string]tfHardeningBlockInfo, baseFindings []model.Finding) bool {
-	for docName := range docNames {
-		refBlk, ok := baseBlocks["data.aws_iam_policy_document."+docName]
-		if !ok {
-			continue
+	visited := make(map[string]bool, len(docNames))
+	var walk func(names map[string]bool) bool
+	walk = func(names map[string]bool) bool {
+		for docName := range names {
+			if visited[docName] {
+				continue
+			}
+			visited[docName] = true
+			refBlk, ok := baseBlocks["data.aws_iam_policy_document."+docName]
+			if !ok {
+				continue
+			}
+			if refBlk.hasPositiveAccess || hasBaseAccessFindingInRange(baseFindings, refBlk.startLine, refBlk.endLine) {
+				return true
+			}
+			if walk(refBlk.referencedIAMPolicyDocs) {
+				return true
+			}
 		}
-		if refBlk.hasPositiveAccess || hasBaseAccessFindingInRange(baseFindings, refBlk.startLine, refBlk.endLine) {
-			return true
-		}
+		return false
 	}
-	return false
+	return walk(docNames)
 }
 
 func hasBaseAccessFindingInRange(findings []model.Finding, startLine, endLine int) bool {
@@ -2093,10 +2221,15 @@ func verifyTerraformHardeningIdentity(rel string, baseBytes, headBytes []byte, b
 				sort.Strings(subKeys)
 				claimedHeadKeys := make(map[string]bool, len(hBlk.rolePolicies))
 				var unmatchedKeys []string
-				// Pass 1: preserve existence/content for every direct-key base sub-policy and claim its head key
+				var unresolvedDynKeys []string
+				// Pass 1: preserve existence/content for every static-keyed base sub-policy and claim its head key
 				// so a shifted dynamic "inline_policy" cannot double-count to satisfy a deleted unresolved block.
 				for _, sk := range subKeys {
 					bSub := bBlk.rolePolicies[sk]
+					if bSub.isUnresolvedDynKey {
+						unresolvedDynKeys = append(unresolvedDynKeys, sk)
+						continue
+					}
 					hSub, subExists := hBlk.rolePolicies[sk]
 					if !subExists {
 						unmatchedKeys = append(unmatchedKeys, sk)
@@ -2112,7 +2245,7 @@ func verifyTerraformHardeningIdentity(rel string, baseBytes, headBytes []byte, b
 						return fmt.Sprintf("%s failed to establish positive least-privilege IAM posture on %s during remediation", rel, sk)
 					}
 				}
-				// Pass 2: match unresolved base dynamic_inline_policy[i] entries only against UNCLAIMED head items.
+				// Pass 2a: match whole-block unresolved base dynamic_inline_policy[i] entries only against UNCLAIMED head items.
 				for _, sk := range unmatchedKeys {
 					bSub := bBlk.rolePolicies[sk]
 					subAffected := hasBaseAccessFindingInRange(basePosture.Findings, bSub.startLine, bSub.endLine)
@@ -2127,6 +2260,9 @@ func verifyTerraformHardeningIdentity(rel string, baseBytes, headBytes []byte, b
 						}
 					}
 					for _, item := range resolvedItems {
+						if cur, ok := hBlk.rolePolicies[item.key]; ok {
+							item = cur
+						}
 						claimedHeadKeys[item.key] = true
 						if bSub.hasContent && !item.hasContent {
 							return fmt.Sprintf("%s stripped IAM policy statements from %s instead of applying least privilege during remediation", rel, sk)
@@ -2135,6 +2271,56 @@ func verifyTerraformHardeningIdentity(rel string, baseBytes, headBytes []byte, b
 							return fmt.Sprintf("%s failed to establish positive least-privilege IAM posture on %s during remediation", rel, sk)
 						}
 					}
+				}
+				// Pass 2b: match per-item unresolved dynamic_inline_policy entries to either an exact unclaimed
+				// unresolved head entry (if cleanly preserved) or one unclaimed strict resolved head item.
+				for _, sk := range unresolvedDynKeys {
+					bSub := bBlk.rolePolicies[sk]
+					subAffected := hasBaseAccessFindingInRange(basePosture.Findings, bSub.startLine, bSub.endLine)
+					needsPositive := subAffected || bSub.hasPositiveAccess || tfSubPolicyNeedsReferencedDocPositive(bSub.referencedIAMPolicyDocs, baseBlocks, basePosture.Findings)
+					if hSub, ok := hBlk.rolePolicies[sk]; ok && hSub.isUnresolvedDynKey && !claimedHeadKeys[sk] {
+						claimedHeadKeys[sk] = true
+						if bSub.hasContent && !hSub.hasContent {
+							return fmt.Sprintf("%s stripped IAM policy statements from %s instead of applying least privilege during remediation", rel, sk)
+						}
+						if needsPositive && !hSub.hasPositiveAccess && !tfReferencesStrictIAMPolicyDocNames(headBlocks, hSub.referencedIAMPolicyDocs) {
+							return fmt.Sprintf("%s failed to establish positive least-privilege IAM posture on %s during remediation", rel, sk)
+						}
+						continue
+					}
+					resolvedItems := hBlk.resolvedDynInlineItems[bSub.dynGroupKey]
+					matchedKey := ""
+					sawUnclaimed := false
+					sawMissingContent := false
+					for _, item := range resolvedItems {
+						if claimedHeadKeys[item.key] {
+							continue
+						}
+						if cur, ok := hBlk.rolePolicies[item.key]; ok {
+							item = cur
+						}
+						sawUnclaimed = true
+						if bSub.hasContent && !item.hasContent {
+							sawMissingContent = true
+							continue
+						}
+						if needsPositive && !item.hasPositiveAccess && !tfReferencesStrictIAMPolicyDocNames(headBlocks, item.referencedIAMPolicyDocs) {
+							continue
+						}
+						matchedKey = item.key
+						break
+					}
+					if matchedKey != "" {
+						claimedHeadKeys[matchedKey] = true
+						continue
+					}
+					if !sawUnclaimed {
+						return fmt.Sprintf("%s deleted IAM policy %s during remediation", rel, sk)
+					}
+					if sawMissingContent {
+						return fmt.Sprintf("%s stripped IAM policy statements from %s instead of applying least privilege during remediation", rel, sk)
+					}
+					return fmt.Sprintf("%s failed to establish positive least-privilege IAM posture on %s during remediation", rel, sk)
 				}
 			}
 			if bBlk.hasIAMPolicyContent && !hBlk.hasIAMPolicyContent {
@@ -2187,6 +2373,7 @@ type cfnResInfo struct {
 	subPolicies           map[string]cfnIAMSubPolicyInfo
 	positionalPolicyCount int
 	unresolvedPolicyCount int
+	ifBudgetExceeded      bool
 }
 
 func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[model.RuleID]bool) map[cfnResKey]cfnResInfo {
@@ -2198,6 +2385,7 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 		if root == nil || root.Kind != yaml.MappingNode {
 			continue
 		}
+		ifVisits := 0
 		docAllowPositive := !yamlNodeHasDuplicateKeys(root)
 		resNode := yamlMappingValue(root, "Resources")
 		if resNode == nil || resNode.Kind != yaml.MappingNode {
@@ -2293,6 +2481,7 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 			var subPolicies map[string]cfnIAMSubPolicyInfo
 			positionalPolicyCount := 0
 			unresolvedPolicyCount := 0
+			ifBudgetExceeded := false
 			if ruleSet[policy.RuleHardeningAccess] && props != nil &&
 				(strings.EqualFold(typeVal, "AWS::IAM::Role") ||
 					strings.EqualFold(typeVal, "AWS::IAM::User") ||
@@ -2304,7 +2493,10 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 
 				if assume := yamlMappingValue(props, "AssumeRolePolicyDocument"); assume != nil {
 					var subFP model.FilePosture
-					evalCFNYAMLIAMPolicyNodeWithRoot(rel, resName+".AssumeRolePolicyDocument", parentLine, root, assume, emptyExempts, &subFP, false, resAllowPositive)
+					evalCFNYAMLIAMPolicyNodeWithRootBudget(rel, resName+".AssumeRolePolicyDocument", parentLine, root, assume, emptyExempts, &subFP, false, resAllowPositive, &ifVisits)
+					if ifVisits > maxScannerYAMLNodeVisits {
+						ifBudgetExceeded = true
+					}
 					subPolicies["AssumeRolePolicyDocument"] = cfnIAMSubPolicyInfo{
 						key:               "AssumeRolePolicyDocument",
 						hasContent:        yamlHasNonEmptyValue(assume) && !cfnYAMLAccessIsNoValue(assume),
@@ -2313,30 +2505,52 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 					}
 				}
 				if pols := yamlMappingValue(props, "Policies"); pols != nil {
-					polLists, polListsResolved := expandCFNYAMLIfNodes(root, pols, make(map[*yaml.Node]bool), 0)
-					hasConcretePolicy := false
-					hasUnresolvedTopPolicies := !polListsResolved && len(polLists) == 0
+					polLists, polListsResolved := expandCFNYAMLIfNodesBounded(root, pols, make(map[*yaml.Node]bool), 0, &ifVisits)
+					if ifVisits > maxScannerYAMLNodeVisits {
+						ifBudgetExceeded = true
+					}
+					unresolvedTopBranches := 0
+					if (!polListsResolved && len(polLists) == 0) || ifBudgetExceeded {
+						unresolvedTopBranches = 1
+					}
 					for listIdx, polListNode := range polLists {
+						if ifVisits > maxScannerYAMLNodeVisits {
+							ifBudgetExceeded = true
+							unresolvedTopBranches++
+							break
+						}
 						polListNode = resolveYAMLAlias(polListNode)
 						if polListNode == nil || polListNode.Kind != yaml.SequenceNode {
-							hasUnresolvedTopPolicies = true
+							unresolvedTopBranches++
 							continue
 						}
+						listSubPolicies := make(map[string]cfnIAMSubPolicyInfo)
 						listPositionalCount := 0
 						listUnresolvedCount := 0
 						for idx, elem := range polListNode.Content {
-							entries, entryResolved := expandCFNYAMLIfNodes(root, elem, make(map[*yaml.Node]bool), 0)
+							if ifVisits > maxScannerYAMLNodeVisits {
+								ifBudgetExceeded = true
+								listUnresolvedCount++
+								break
+							}
+							entries, entryResolved := expandCFNYAMLIfNodesBounded(root, elem, make(map[*yaml.Node]bool), 1, &ifVisits)
+							if ifVisits > maxScannerYAMLNodeVisits {
+								ifBudgetExceeded = true
+								listUnresolvedCount++
+								break
+							}
+							slotSubPolicies := make(map[string]cfnIAMSubPolicyInfo)
 							slotHasPositional := false
-							slotHasConcrete := false
-							slotHasUnresolved := !entryResolved && len(entries) == 0
+							slotUnresolvedCount := 0
+							if !entryResolved && len(entries) == 0 {
+								slotUnresolvedCount = 1
+							}
 							for eIdx, entry := range entries {
 								pm := resolveYAMLAlias(entry)
 								if pm == nil || pm.Kind != yaml.MappingNode || isCFNIntrinsicTag(pm.Tag) || isCFNIntrinsicMapNode(pm) {
-									slotHasUnresolved = true
+									slotUnresolvedCount++
 									continue
 								}
-								slotHasConcrete = true
-								hasConcretePolicy = true
 								subKey := fmt.Sprintf("Policies[%d]", idx)
 								if pn, okPN := yamlPlainStringScalar(yamlMappingValue(pm, "PolicyName")); okPN && strings.TrimSpace(pn) != "" {
 									subKey = "Policies." + strings.TrimSpace(pn)
@@ -2352,39 +2566,58 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 								}
 								pdoc := yamlMappingValue(pm, "PolicyDocument")
 								var subFP model.FilePosture
-								entryAllowPos := resAllowPositive && polListsResolved && entryResolved
-								evalCFNYAMLIAMPolicyNodeWithRoot(rel, entryLabel, maxLine(pm.Line, parentLine), root, pdoc, emptyExempts, &subFP, false, entryAllowPos)
+								entryAllowPos := resAllowPositive
+								evalCFNYAMLIAMPolicyNodeWithRootBudget(rel, entryLabel, maxLine(pm.Line, parentLine), root, pdoc, emptyExempts, &subFP, false, entryAllowPos, &ifVisits)
+								if ifVisits > maxScannerYAMLNodeVisits {
+									ifBudgetExceeded = true
+									slotUnresolvedCount++
+									break
+								}
 								subInfo := cfnIAMSubPolicyInfo{
 									key:               subKey,
 									hasContent:        yamlHasNonEmptyValue(pdoc) && !cfnYAMLAccessIsNoValue(pdoc),
 									hadAccessFinding:  len(subFP.Findings) > 0 || subFP.Hardening.HasWeakAccessControl,
 									hasPositiveAccess: entryAllowPos && subFP.Hardening.HasStrictAuthOrMTLS && !subFP.Hardening.HasWeakAccessControl && len(subFP.Findings) == 0,
 								}
-								if existing, dup := subPolicies[subKey]; dup {
-									// Duplicate PolicyName on the same IAM Role/User/Group fails closed.
+								if existing, dup := slotSubPolicies[subKey]; dup {
+									// Mutually exclusive !If branches sharing a key combine conservatively:
+									// positive posture requires every branch to be strictly least-privilege.
+									subInfo.hasContent = existing.hasContent || subInfo.hasContent
+									subInfo.hadAccessFinding = existing.hadAccessFinding || subInfo.hadAccessFinding
+									subInfo.hasPositiveAccess = existing.hasPositiveAccess && subInfo.hasPositiveAccess
+								}
+								slotSubPolicies[subKey] = subInfo
+							}
+							for subKey, subInfo := range slotSubPolicies {
+								if existing, dup := listSubPolicies[subKey]; dup {
+									// Duplicate PolicyName within the same concrete Policies list fails closed.
 									subInfo.hasContent = existing.hasContent || subInfo.hasContent
 									subInfo.hadAccessFinding = existing.hadAccessFinding || subInfo.hadAccessFinding
 									subInfo.hasPositiveAccess = false
 								}
-								subPolicies[subKey] = subInfo
+								listSubPolicies[subKey] = subInfo
 							}
 							if slotHasPositional {
 								listPositionalCount++
 							}
-							if !slotHasConcrete && slotHasUnresolved {
-								listUnresolvedCount++
+							listUnresolvedCount += slotUnresolvedCount
+						}
+						for subKey, subInfo := range listSubPolicies {
+							if existing, dup := subPolicies[subKey]; dup {
+								// Mutually exclusive top-level !If Policies lists sharing a key:
+								// positive posture requires every branch to be strictly least-privilege.
+								subInfo.hasContent = existing.hasContent || subInfo.hasContent
+								subInfo.hadAccessFinding = existing.hadAccessFinding || subInfo.hadAccessFinding
+								subInfo.hasPositiveAccess = existing.hasPositiveAccess && subInfo.hasPositiveAccess
 							}
+							subPolicies[subKey] = subInfo
 						}
 						if listPositionalCount > positionalPolicyCount {
 							positionalPolicyCount = listPositionalCount
 						}
-						if listUnresolvedCount > unresolvedPolicyCount {
-							unresolvedPolicyCount = listUnresolvedCount
-						}
+						unresolvedPolicyCount += listUnresolvedCount
 					}
-					if !hasConcretePolicy && hasUnresolvedTopPolicies && unresolvedPolicyCount == 0 {
-						unresolvedPolicyCount = 1
-					}
+					unresolvedPolicyCount += unresolvedTopBranches
 				}
 			}
 
@@ -2399,6 +2632,7 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 				subPolicies:           subPolicies,
 				positionalPolicyCount: positionalPolicyCount,
 				unresolvedPolicyCount: unresolvedPolicyCount,
+				ifBudgetExceeded:      ifBudgetExceeded,
 			}
 			for _, f := range tmpFP.Findings {
 				switch f.RuleID {
@@ -2461,6 +2695,9 @@ func verifyCFNHardeningIdentity(rel string, baseDocs, headDocs []*yaml.Node, rul
 			}
 		}
 		if bInfo.hadAccessFind {
+			if hInfo.ifBudgetExceeded {
+				return fmt.Sprintf("%s exceeded CloudFormation !If expansion budget on resource %s during remediation", rel, bInfo.logicalID)
+			}
 			if hInfo.positionalPolicyCount < bInfo.positionalPolicyCount {
 				return fmt.Sprintf("%s deleted positional CloudFormation IAM policy entry from %s during remediation (%d base vs %d head)", rel, bInfo.logicalID, bInfo.positionalPolicyCount, hInfo.positionalPolicyCount)
 			}

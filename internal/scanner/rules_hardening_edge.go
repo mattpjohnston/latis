@@ -1509,9 +1509,70 @@ func extractUnconditionalTFResourceTarget(
 	return parts[0], parts[1], parts[1] != ""
 }
 
-func cfnYAMLNodeHasNoValue(node *yaml.Node, depth int) bool {
+const (
+	maxCFNEdgeStringBytes    = 64 * 1024
+	maxCFNEdgeTemplatePieces = 4096
+)
+
+type cfnEdgeBudget struct {
+	visits   int
+	exceeded bool
+	dupCache map[*yaml.Node]bool
+}
+
+func (b *cfnEdgeBudget) consume() bool {
+	if b == nil {
+		return true
+	}
+	if b.exceeded {
+		return false
+	}
+	b.visits++
+	if b.visits > maxScannerYAMLNodeVisits {
+		b.exceeded = true
+		return false
+	}
+	return true
+}
+
+func (b *cfnEdgeBudget) isExceeded() bool {
+	return b != nil && b.exceeded
+}
+
+func (b *cfnEdgeBudget) fail() {
+	if b != nil {
+		b.exceeded = true
+	}
+}
+
+func (b *cfnEdgeBudget) hasDupKeys(node *yaml.Node) bool {
+	if node == nil {
+		return false
+	}
+	if b != nil && b.dupCache != nil {
+		if v, ok := b.dupCache[node]; ok {
+			return v
+		}
+	}
+	v := yamlNodeHasDuplicateKeys(node)
+	if b != nil {
+		if b.dupCache == nil {
+			b.dupCache = make(map[*yaml.Node]bool)
+		}
+		b.dupCache[node] = v
+	}
+	return v
+}
+
+func cfnYAMLNodeHasNoValue(node *yaml.Node, depth int, budget *cfnEdgeBudget) bool {
+	if node == nil {
+		return false
+	}
+	if depth > maxHardeningYAMLDepth || !budget.consume() {
+		return true
+	}
 	node = resolveYAMLAlias(node)
-	if node == nil || depth > maxHardeningYAMLDepth {
+	if node == nil {
 		return false
 	}
 	if node.Kind == yaml.ScalarNode && node.Tag == "!Ref" && strings.EqualFold(strings.TrimSpace(node.Value), "AWS::NoValue") {
@@ -1529,13 +1590,13 @@ func cfnYAMLNodeHasNoValue(node *yaml.Node, depth int) bool {
 			}
 		}
 		for i := 0; i+1 < len(node.Content); i += 2 {
-			if cfnYAMLNodeHasNoValue(node.Content[i+1], depth+1) {
+			if cfnYAMLNodeHasNoValue(node.Content[i+1], depth+1, budget) {
 				return true
 			}
 		}
 	case yaml.SequenceNode:
 		for _, ch := range node.Content {
-			if cfnYAMLNodeHasNoValue(ch, depth+1) {
+			if cfnYAMLNodeHasNoValue(ch, depth+1, budget) {
 				return true
 			}
 		}
@@ -1544,41 +1605,47 @@ func cfnYAMLNodeHasNoValue(node *yaml.Node, depth int) bool {
 	return false
 }
 
-func yamlMappingHasActiveCFNKey(m *yaml.Node, key string) bool {
-	if m == nil || m.Kind != yaml.MappingNode {
+func yamlMappingHasActiveCFNKey(m *yaml.Node, key string, budget *cfnEdgeBudget) bool {
+	if m == nil || m.Kind != yaml.MappingNode || budget.isExceeded() {
 		return false
 	}
 	v := resolveYAMLAlias(yamlMappingValue(m, key))
-	return v != nil && !isYAMLNullScalar(v) && !cfnYAMLNodeHasNoValue(v, 0)
+	return v != nil && !isYAMLNullScalar(v) && !cfnYAMLNodeHasNoValue(v, 0, budget)
 }
 
-func cfnWAFv2RuleIsEnforcing(ruleMap *yaml.Node) bool {
+func cfnWAFv2RuleIsEnforcing(ruleMap *yaml.Node, budget *cfnEdgeBudget) bool {
+	if !budget.consume() {
+		return false
+	}
 	ruleMap = resolveYAMLAlias(ruleMap)
 	if ruleMap == nil || ruleMap.Kind != yaml.MappingNode {
 		return false
 	}
 	if oa := resolveYAMLAlias(yamlMappingValue(ruleMap, "OverrideAction")); oa != nil && oa.Kind == yaml.MappingNode {
-		if yamlMappingHasActiveCFNKey(oa, "Count") {
+		if yamlMappingHasActiveCFNKey(oa, "Count", budget) || budget.isExceeded() {
 			return false
 		}
-		if yamlMappingHasActiveCFNKey(oa, "None") {
+		if yamlMappingHasActiveCFNKey(oa, "None", budget) && !budget.isExceeded() {
 			return true
 		}
 	}
 	if act := resolveYAMLAlias(yamlMappingValue(ruleMap, "Action")); act != nil && act.Kind == yaml.MappingNode {
-		if yamlMappingHasActiveCFNKey(act, "Count") || yamlMappingHasActiveCFNKey(act, "Allow") {
+		if yamlMappingHasActiveCFNKey(act, "Count", budget) || yamlMappingHasActiveCFNKey(act, "Allow", budget) || budget.isExceeded() {
 			return false
 		}
-		if yamlMappingHasActiveCFNKey(act, "Block") ||
-			yamlMappingHasActiveCFNKey(act, "Captcha") ||
-			yamlMappingHasActiveCFNKey(act, "Challenge") {
+		if (yamlMappingHasActiveCFNKey(act, "Block", budget) ||
+			yamlMappingHasActiveCFNKey(act, "Captcha", budget) ||
+			yamlMappingHasActiveCFNKey(act, "Challenge", budget)) && !budget.isExceeded() {
 			return true
 		}
 	}
 	return false
 }
 
-func cfnWAFv2WebACLHasEnforcement(resBody *yaml.Node) bool {
+func cfnWAFv2WebACLHasEnforcement(resBody *yaml.Node, budget *cfnEdgeBudget) bool {
+	if !budget.consume() {
+		return false
+	}
 	resBody = resolveYAMLAlias(resBody)
 	if resBody == nil || resBody.Kind != yaml.MappingNode {
 		return false
@@ -1591,31 +1658,39 @@ func cfnWAFv2WebACLHasEnforcement(resBody *yaml.Node) bool {
 		return false
 	}
 	if da := resolveYAMLAlias(yamlMappingValue(props, "DefaultAction")); da != nil && da.Kind == yaml.MappingNode {
-		if yamlMappingHasActiveCFNKey(da, "Block") {
+		if yamlMappingHasActiveCFNKey(da, "Block", budget) && !budget.isExceeded() {
 			return true
+		}
+		if budget.isExceeded() {
+			return false
 		}
 	}
 	if rules := resolveYAMLAlias(yamlMappingValue(props, "Rules")); rules != nil && rules.Kind == yaml.SequenceNode {
 		for _, elem := range rules.Content {
-			if cfnWAFv2RuleIsEnforcing(elem) {
+			if cfnWAFv2RuleIsEnforcing(elem, budget) && !budget.isExceeded() {
 				return true
+			}
+			if budget.isExceeded() {
+				return false
 			}
 		}
 	}
 	return false
 }
 
-func collectCFNDocWAFACLs(root *yaml.Node) map[string]bool {
-	if root == nil || root.Kind != yaml.MappingNode {
+func collectCFNDocWAFACLs(root *yaml.Node, docAllow bool, budget *cfnEdgeBudget) map[string]bool {
+	if root == nil || root.Kind != yaml.MappingNode || budget.isExceeded() {
 		return nil
 	}
 	resNode := yamlMappingValue(root, "Resources")
 	if resNode == nil || resNode.Kind != yaml.MappingNode {
 		return nil
 	}
-	docAllow := !yamlNodeHasDuplicateKeys(root)
 	acls := make(map[string]bool)
 	for i := 0; i+1 < len(resNode.Content); i += 2 {
+		if !budget.consume() {
+			return nil
+		}
 		rk := resolveYAMLAlias(resNode.Content[i])
 		rb := resolveYAMLAlias(resNode.Content[i+1])
 		if rk == nil || rb == nil || rb.Kind != yaml.MappingNode {
@@ -1629,7 +1704,10 @@ func collectCFNDocWAFACLs(root *yaml.Node) map[string]bool {
 		if key == "" {
 			continue
 		}
-		enforcing := docAllow && cfnWAFv2WebACLHasEnforcement(rb)
+		enforcing := docAllow && cfnWAFv2WebACLHasEnforcement(rb, budget)
+		if budget.isExceeded() {
+			return nil
+		}
 		if _, exists := acls[key]; exists {
 			acls[key] = false
 		} else {
@@ -1679,8 +1757,8 @@ func cfnScalarString(node *yaml.Node) (string, bool) {
 // expression (inside !Select, !Split, !Join, !Sub, sequences, mappings, and nested intrinsics)
 // for every referenced logical ID so non-enforcing decoy in-template AWS::WAFv2::WebACL
 // resources cannot be smuggled through wrapper intrinsics.
-func collectAllCFNDescendantLogicalIDs(node *yaml.Node, active map[*yaml.Node]bool, depth int) ([]string, bool) {
-	if depth > maxHardeningYAMLDepth {
+func collectAllCFNDescendantLogicalIDs(node *yaml.Node, active map[*yaml.Node]bool, depth int, budget *cfnEdgeBudget) ([]string, bool) {
+	if depth > maxHardeningYAMLDepth || !budget.consume() {
 		return nil, false
 	}
 	if node == nil {
@@ -1692,12 +1770,15 @@ func collectAllCFNDescendantLogicalIDs(node *yaml.Node, active map[*yaml.Node]bo
 		}
 		active[node.Alias] = true
 		defer delete(active, node.Alias)
-		return collectAllCFNDescendantLogicalIDs(node.Alias, active, depth+1)
+		return collectAllCFNDescendantLogicalIDs(node.Alias, active, depth+1, budget)
 	}
 
 	var out []string
-	extractSubTemplateIDs := func(tmpl string) {
+	extractSubTemplateIDs := func(tmpl string) bool {
 		for _, m := range reCFNSubVar.FindAllStringSubmatch(tmpl, -1) {
+			if !budget.consume() {
+				return false
+			}
 			rawExpr := strings.TrimSpace(m[1])
 			if rawExpr == "" || strings.HasPrefix(rawExpr, "AWS::") {
 				continue
@@ -1710,6 +1791,7 @@ func collectAllCFNDescendantLogicalIDs(node *yaml.Node, active map[*yaml.Node]bo
 				out = append(out, base)
 			}
 		}
+		return true
 	}
 
 	if op, arg, isIntr := cfnIntrinsicOp(node); isIntr && arg != nil {
@@ -1733,10 +1815,14 @@ func collectAllCFNDescendantLogicalIDs(node *yaml.Node, active map[*yaml.Node]bo
 			}
 		case "Fn::Sub":
 			if s, ok := cfnScalarString(arg); ok {
-				extractSubTemplateIDs(s)
+				if !extractSubTemplateIDs(s) {
+					return nil, false
+				}
 			} else if arg.Kind == yaml.SequenceNode && len(arg.Content) >= 1 {
 				if s, ok := yamlPlainStringScalar(arg.Content[0]); ok {
-					extractSubTemplateIDs(s)
+					if !extractSubTemplateIDs(s) {
+						return nil, false
+					}
 				}
 			}
 		}
@@ -1745,7 +1831,7 @@ func collectAllCFNDescendantLogicalIDs(node *yaml.Node, active map[*yaml.Node]bo
 	switch node.Kind {
 	case yaml.MappingNode:
 		for i := 0; i+1 < len(node.Content); i += 2 {
-			childIDs, ok := collectAllCFNDescendantLogicalIDs(node.Content[i+1], active, depth+1)
+			childIDs, ok := collectAllCFNDescendantLogicalIDs(node.Content[i+1], active, depth+1, budget)
 			if !ok {
 				return nil, false
 			}
@@ -1753,7 +1839,7 @@ func collectAllCFNDescendantLogicalIDs(node *yaml.Node, active map[*yaml.Node]bo
 		}
 	case yaml.SequenceNode, yaml.DocumentNode:
 		for _, ch := range node.Content {
-			childIDs, ok := collectAllCFNDescendantLogicalIDs(ch, active, depth+1)
+			childIDs, ok := collectAllCFNDescendantLogicalIDs(ch, active, depth+1, budget)
 			if !ok {
 				return nil, false
 			}
@@ -1791,7 +1877,7 @@ func cfnIsAllowedWAFResourceType(resType string) bool {
 	}
 }
 
-func collectCFNDocMappingsWithExtraResources(root *yaml.Node, extraResTypes map[string]string) *cfnDocMappings {
+func collectCFNDocMappingsWithExtraResources(root *yaml.Node, extraResTypes map[string]string, budget *cfnEdgeBudget) *cfnDocMappings {
 	out := &cfnDocMappings{
 		maps:          make(map[string]map[string]map[string]*yaml.Node),
 		mapDup:        make(map[string]bool),
@@ -1802,12 +1888,15 @@ func collectCFNDocMappingsWithExtraResources(root *yaml.Node, extraResTypes map[
 	for id, rt := range extraResTypes {
 		out.resourceTypes[strings.ToLower(strings.TrimSpace(id))] = strings.TrimSpace(rt)
 	}
-	if root == nil || root.Kind != yaml.MappingNode {
+	if root == nil || root.Kind != yaml.MappingNode || budget.isExceeded() {
 		return out
 	}
 	var mappingsNode, paramsNode, resNode *yaml.Node
 	mappingsCount, paramsCount, resCount := 0, 0, 0
 	for i := 0; i+1 < len(root.Content); i += 2 {
+		if !budget.consume() {
+			return out
+		}
 		k := resolveYAMLAlias(root.Content[i])
 		if k == nil || k.Kind != yaml.ScalarNode {
 			continue
@@ -1827,10 +1916,13 @@ func collectCFNDocMappingsWithExtraResources(root *yaml.Node, extraResTypes map[
 	if paramsCount > 1 {
 		out.paramsHaveDupKeys = true
 	} else if paramsNode != nil && paramsNode.Kind == yaml.MappingNode {
-		if yamlNodeHasDuplicateKeys(paramsNode) {
+		if budget.hasDupKeys(paramsNode) {
 			out.paramsHaveDupKeys = true
 		} else {
 			for i := 0; i+1 < len(paramsNode.Content); i += 2 {
+				if !budget.consume() {
+					return out
+				}
 				pk := resolveYAMLAlias(paramsNode.Content[i])
 				pv := resolveYAMLAlias(paramsNode.Content[i+1])
 				if pk == nil || pk.Kind != yaml.ScalarNode {
@@ -1843,6 +1935,9 @@ func collectCFNDocMappingsWithExtraResources(root *yaml.Node, extraResTypes map[
 				var pInfo cfnParamInfo
 				if pv != nil && pv.Kind == yaml.MappingNode {
 					for j := 0; j+1 < len(pv.Content); j += 2 {
+						if !budget.consume() {
+							return out
+						}
 						dk := resolveYAMLAlias(pv.Content[j])
 						if dk == nil || dk.Kind != yaml.ScalarNode || dk.Value != "Default" {
 							continue
@@ -1864,10 +1959,13 @@ func collectCFNDocMappingsWithExtraResources(root *yaml.Node, extraResTypes map[
 	if resCount > 1 {
 		out.resourcesHaveDupKeys = true
 	} else if resNode != nil && resNode.Kind == yaml.MappingNode {
-		if yamlNodeHasDuplicateKeys(resNode) {
+		if budget.hasDupKeys(resNode) {
 			out.resourcesHaveDupKeys = true
 		} else {
 			for i := 0; i+1 < len(resNode.Content); i += 2 {
+				if !budget.consume() {
+					return out
+				}
 				rk := resolveYAMLAlias(resNode.Content[i])
 				rv := resolveYAMLAlias(resNode.Content[i+1])
 				if rk == nil || rk.Kind != yaml.ScalarNode || rv == nil || rv.Kind != yaml.MappingNode {
@@ -1890,11 +1988,14 @@ func collectCFNDocMappingsWithExtraResources(root *yaml.Node, extraResTypes map[
 	if mappingsNode == nil || mappingsNode.Kind != yaml.MappingNode {
 		return out
 	}
-	if yamlNodeHasDuplicateKeys(mappingsNode) {
+	if budget.hasDupKeys(mappingsNode) {
 		out.hasDuplicateKeys = true
 		return out
 	}
 	for i := 0; i+1 < len(mappingsNode.Content); i += 2 {
+		if !budget.consume() {
+			return out
+		}
 		mk := resolveYAMLAlias(mappingsNode.Content[i])
 		mv := resolveYAMLAlias(mappingsNode.Content[i+1])
 		if mk == nil || mk.Kind != yaml.ScalarNode {
@@ -1904,19 +2005,22 @@ func collectCFNDocMappingsWithExtraResources(root *yaml.Node, extraResTypes map[
 		if mv == nil || mv.Kind != yaml.MappingNode {
 			continue
 		}
-		if yamlNodeHasDuplicateKeys(mv) {
+		if budget.hasDupKeys(mv) {
 			out.mapDup[mapName] = true
 			continue
 		}
 		topMap := make(map[string]map[string]*yaml.Node, len(mv.Content)/2)
 		for j := 0; j+1 < len(mv.Content); j += 2 {
+			if !budget.consume() {
+				return out
+			}
 			tk := resolveYAMLAlias(mv.Content[j])
 			tv := resolveYAMLAlias(mv.Content[j+1])
 			if tk == nil || tk.Kind != yaml.ScalarNode || tv == nil || tv.Kind != yaml.MappingNode {
 				continue
 			}
 			topKey := tk.Value
-			if yamlNodeHasDuplicateKeys(tv) {
+			if budget.hasDupKeys(tv) {
 				if out.topDup[mapName] == nil {
 					out.topDup[mapName] = make(map[string]bool)
 				}
@@ -1925,6 +2029,9 @@ func collectCFNDocMappingsWithExtraResources(root *yaml.Node, extraResTypes map[
 			}
 			secMap := make(map[string]*yaml.Node, len(tv.Content)/2)
 			for k := 0; k+1 < len(tv.Content); k += 2 {
+				if !budget.consume() {
+					return out
+				}
 				sk := resolveYAMLAlias(tv.Content[k])
 				if sk == nil || sk.Kind != yaml.ScalarNode {
 					continue
@@ -1938,15 +2045,21 @@ func collectCFNDocMappingsWithExtraResources(root *yaml.Node, extraResTypes map[
 	return out
 }
 
-func cfnFindInMapDefaultValueOpt(arg *yaml.Node) (defNode *yaml.Node, hasDefaultOpt bool, optInvalid bool) {
+func cfnFindInMapDefaultValueOpt(arg *yaml.Node, budget *cfnEdgeBudget) (defNode *yaml.Node, hasDefaultOpt bool, optInvalid bool) {
+	if !budget.consume() {
+		return nil, false, true
+	}
 	if arg == nil || arg.Kind != yaml.SequenceNode || len(arg.Content) < 4 {
 		return nil, false, false
 	}
 	opt := resolveYAMLAlias(arg.Content[3])
-	if opt == nil || opt.Kind != yaml.MappingNode || yamlNodeHasDuplicateKeys(opt) {
+	if opt == nil || opt.Kind != yaml.MappingNode || budget.hasDupKeys(opt) {
 		return nil, false, true
 	}
 	for i := 0; i+1 < len(opt.Content); i += 2 {
+		if !budget.consume() {
+			return nil, false, true
+		}
 		k := resolveYAMLAlias(opt.Content[i])
 		if k != nil && k.Kind == yaml.ScalarNode && strings.EqualFold(strings.TrimSpace(k.Value), "DefaultValue") {
 			hasDefaultOpt = true
@@ -1956,8 +2069,8 @@ func cfnFindInMapDefaultValueOpt(arg *yaml.Node) (defNode *yaml.Node, hasDefault
 	return defNode, hasDefaultOpt, false
 }
 
-func cfnFindInMapDefaultValueNode(arg *yaml.Node) *yaml.Node {
-	defNode, hasDef, invalid := cfnFindInMapDefaultValueOpt(arg)
+func cfnFindInMapDefaultValueNode(arg *yaml.Node, budget *cfnEdgeBudget) *yaml.Node {
+	defNode, hasDef, invalid := cfnFindInMapDefaultValueOpt(arg, budget)
 	if invalid || !hasDef {
 		return nil
 	}
@@ -1972,17 +2085,20 @@ func cfnIsValidWAFScalarValue(raw string) bool {
 // cfnResolveFindInMapNode resolves a static Fn::FindInMap lookup against root.Mappings.
 // Returns (node, true) when all 3 keys are statically resolved (node may be nil if missing/invalid),
 // or (nil, false) when one or more keys are dynamic.
-func cfnResolveFindInMapNode(arg *yaml.Node, docMappings *cfnDocMappings, depth int) (*yaml.Node, bool) {
+func cfnResolveFindInMapNode(arg *yaml.Node, docMappings *cfnDocMappings, depth int, budget *cfnEdgeBudget) (*yaml.Node, bool) {
+	if depth > maxHardeningYAMLDepth || !budget.consume() {
+		return nil, false
+	}
 	if arg == nil || arg.Kind != yaml.SequenceNode || len(arg.Content) < 3 {
 		return nil, true
 	}
 	if docMappings == nil || docMappings.hasDuplicateKeys {
 		return nil, true
 	}
-	mapName, okM := cfnEvalStaticString(arg.Content[0], docMappings, depth+1)
-	topKey, okT := cfnEvalStaticString(arg.Content[1], docMappings, depth+1)
-	secKey, okS := cfnEvalStaticString(arg.Content[2], docMappings, depth+1)
-	if !okM || !okT || !okS {
+	mapName, okM := cfnEvalStaticString(arg.Content[0], docMappings, depth+1, budget)
+	topKey, okT := cfnEvalStaticString(arg.Content[1], docMappings, depth+1, budget)
+	secKey, okS := cfnEvalStaticString(arg.Content[2], docMappings, depth+1, budget)
+	if !okM || !okT || !okS || budget.isExceeded() {
 		return nil, false
 	}
 	if docMappings.mapDup[mapName] || (docMappings.topDup[mapName] != nil && docMappings.topDup[mapName][topKey]) {
@@ -1995,36 +2111,45 @@ func cfnResolveFindInMapNode(arg *yaml.Node, docMappings *cfnDocMappings, depth 
 			}
 		}
 	}
-	if defNode := cfnFindInMapDefaultValueNode(arg); defNode != nil {
+	if defNode := cfnFindInMapDefaultValueNode(arg, budget); defNode != nil {
 		return defNode, true
+	}
+	if budget.isExceeded() {
+		return nil, false
 	}
 	return nil, true
 }
 
 // cfnFindInMapCandidates resolves all candidate mapping nodes (including DefaultValue when present
 // on dynamic-key lookups) that a Fn::FindInMap expression can return.
-func cfnFindInMapCandidates(arg *yaml.Node, docMappings *cfnDocMappings, depth int) ([]*yaml.Node, bool) {
+func cfnFindInMapCandidates(arg *yaml.Node, docMappings *cfnDocMappings, depth int, budget *cfnEdgeBudget) ([]*yaml.Node, bool) {
+	if depth > maxHardeningYAMLDepth || !budget.consume() {
+		return nil, false
+	}
 	if arg == nil || arg.Kind != yaml.SequenceNode || len(arg.Content) < 3 {
 		return nil, false
 	}
 	if docMappings == nil || docMappings.hasDuplicateKeys {
 		return nil, false
 	}
-	if !cfnWebACLArgNonEmpty(arg.Content[0], docMappings, depth+1) ||
-		!cfnWebACLArgNonEmpty(arg.Content[1], docMappings, depth+1) ||
-		!cfnWebACLArgNonEmpty(arg.Content[2], docMappings, depth+1) {
+	if !cfnWebACLArgNonEmpty(arg.Content[0], docMappings, depth+1, budget) ||
+		!cfnWebACLArgNonEmpty(arg.Content[1], docMappings, depth+1, budget) ||
+		!cfnWebACLArgNonEmpty(arg.Content[2], docMappings, depth+1, budget) {
 		return nil, false
 	}
-	defNode, hasDefaultOpt, optInvalid := cfnFindInMapDefaultValueOpt(arg)
-	if optInvalid {
+	defNode, hasDefaultOpt, optInvalid := cfnFindInMapDefaultValueOpt(arg, budget)
+	if optInvalid || budget.isExceeded() {
 		return nil, false
 	}
-	mapName, okM := cfnEvalStaticString(arg.Content[0], docMappings, depth+1)
-	topKey, okT := cfnEvalStaticString(arg.Content[1], docMappings, depth+1)
-	secKey, okS := cfnEvalStaticString(arg.Content[2], docMappings, depth+1)
+	mapName, okM := cfnEvalStaticString(arg.Content[0], docMappings, depth+1, budget)
+	topKey, okT := cfnEvalStaticString(arg.Content[1], docMappings, depth+1, budget)
+	secKey, okS := cfnEvalStaticString(arg.Content[2], docMappings, depth+1, budget)
+	if budget.isExceeded() {
+		return nil, false
+	}
 	if okM && okT && okS {
-		valNode, _ := cfnResolveFindInMapNode(arg, docMappings, depth+1)
-		if valNode == nil {
+		valNode, _ := cfnResolveFindInMapNode(arg, docMappings, depth+1, budget)
+		if valNode == nil || budget.isExceeded() {
 			return nil, false
 		}
 		return []*yaml.Node{valNode}, true
@@ -2044,6 +2169,9 @@ func cfnFindInMapCandidates(arg *yaml.Node, docMappings *cfnDocMappings, depth i
 		}
 		matchedFromMaps := 0
 		for mName, topMap := range docMappings.maps {
+			if !budget.consume() {
+				return nil, false
+			}
 			if docMappings.mapDup[mName] {
 				return nil, false
 			}
@@ -2060,6 +2188,9 @@ func cfnFindInMapCandidates(arg *yaml.Node, docMappings *cfnDocMappings, depth i
 				}
 			case !okT && okS:
 				for tk, secMap := range topMap {
+					if !budget.consume() {
+						return nil, false
+					}
 					if docMappings.topDup[mName] != nil && docMappings.topDup[mName][tk] {
 						return nil, false
 					}
@@ -2074,16 +2205,25 @@ func cfnFindInMapCandidates(arg *yaml.Node, docMappings *cfnDocMappings, depth i
 				}
 				if secMap, hasT := topMap[topKey]; hasT {
 					for _, valNode := range secMap {
+						if !budget.consume() {
+							return nil, false
+						}
 						candidates = append(candidates, valNode)
 						matchedFromMaps++
 					}
 				}
 			default:
 				for tk, secMap := range topMap {
+					if !budget.consume() {
+						return nil, false
+					}
 					if docMappings.topDup[mName] != nil && docMappings.topDup[mName][tk] {
 						return nil, false
 					}
 					for _, valNode := range secMap {
+						if !budget.consume() {
+							return nil, false
+						}
 						candidates = append(candidates, valNode)
 						matchedFromMaps++
 					}
@@ -2105,6 +2245,9 @@ func cfnFindInMapCandidates(arg *yaml.Node, docMappings *cfnDocMappings, depth i
 	}
 	if !okT && okS {
 		for tk, secMap := range topMap {
+			if !budget.consume() {
+				return nil, false
+			}
 			if docMappings.topDup[mapName] != nil && docMappings.topDup[mapName][tk] {
 				return nil, false
 			}
@@ -2128,32 +2271,44 @@ func cfnFindInMapCandidates(arg *yaml.Node, docMappings *cfnDocMappings, depth i
 			return candidates, hasDefaultOpt && len(candidates) > 0
 		}
 		for _, valNode := range secMap {
+			if !budget.consume() {
+				return nil, false
+			}
 			candidates = append(candidates, valNode)
 		}
 		return candidates, len(candidates) > 0
 	}
 	// Both topKey and secKey are dynamic: every entry in the named map is a candidate.
 	for tk, secMap := range topMap {
+		if !budget.consume() {
+			return nil, false
+		}
 		if docMappings.topDup[mapName] != nil && docMappings.topDup[mapName][tk] {
 			return nil, false
 		}
 		for _, valNode := range secMap {
+			if !budget.consume() {
+				return nil, false
+			}
 			candidates = append(candidates, valNode)
 		}
 	}
 	return candidates, len(candidates) > 0
 }
 
-func cfnDynamicFindInMapValidWAF(arg *yaml.Node, docMappings *cfnDocMappings, depth int, requireWAFValue bool) bool {
-	cands, ok := cfnFindInMapCandidates(arg, docMappings, depth)
-	if !ok || len(cands) == 0 {
+func cfnDynamicFindInMapValidWAF(arg *yaml.Node, docMappings *cfnDocMappings, depth int, requireWAFValue bool, budget *cfnEdgeBudget) bool {
+	cands, ok := cfnFindInMapCandidates(arg, docMappings, depth, budget)
+	if !ok || len(cands) == 0 || budget.isExceeded() {
 		return false
 	}
 	for _, n := range cands {
+		if !budget.consume() {
+			return false
+		}
 		if n == nil {
 			return false
 		}
-		s, okS := cfnEvalStaticString(n, docMappings, depth+1)
+		s, okS := cfnEvalStaticString(n, docMappings, depth+1, budget)
 		if !okS {
 			return false
 		}
@@ -2188,25 +2343,42 @@ func isCFNDelimiterFreePseudoParam(name, delim string) bool {
 	return false
 }
 
-func appendCFNTemplatePiece(dst []cfnTemplatePiece, p cfnTemplatePiece) []cfnTemplatePiece {
+func appendCFNTemplatePiece(dst []cfnTemplatePiece, p cfnTemplatePiece, budget *cfnEdgeBudget) ([]cfnTemplatePiece, bool) {
 	if p.isStatic && len(dst) > 0 && dst[len(dst)-1].isStatic {
+		if len(dst[len(dst)-1].text)+len(p.text) > maxCFNEdgeStringBytes {
+			budget.fail()
+			return nil, false
+		}
 		dst[len(dst)-1].text += p.text
-		return dst
+		return dst, true
 	}
-	return append(dst, p)
+	if len(dst) >= maxCFNEdgeTemplatePieces || len(p.text) > maxCFNEdgeStringBytes {
+		budget.fail()
+		return nil, false
+	}
+	return append(dst, p), true
 }
 
-func parseCFNSubTemplatePieces(tmpl string, varMap map[string]*yaml.Node, docMappings *cfnDocMappings, depth int) ([]cfnTemplatePiece, bool) {
-	if depth > maxHardeningYAMLDepth {
+func parseCFNSubTemplatePieces(tmpl string, varMap map[string]*yaml.Node, docMappings *cfnDocMappings, depth int, budget *cfnEdgeBudget) ([]cfnTemplatePiece, bool) {
+	if depth > maxHardeningYAMLDepth || !budget.consume() {
+		return nil, false
+	}
+	if len(tmpl) > maxCFNEdgeStringBytes {
+		budget.fail()
 		return nil, false
 	}
 	var out []cfnTemplatePiece
 	var lit strings.Builder
-	flushLit := func() {
+	flushLit := func() bool {
 		if lit.Len() > 0 {
-			out = appendCFNTemplatePiece(out, cfnTemplatePiece{isStatic: true, text: lit.String()})
+			var ok bool
+			out, ok = appendCFNTemplatePiece(out, cfnTemplatePiece{isStatic: true, text: lit.String()}, budget)
+			if !ok {
+				return false
+			}
 			lit.Reset()
 		}
+		return true
 	}
 	for i := 0; i < len(tmpl); {
 		if tmpl[i] == '$' && i+1 < len(tmpl) && tmpl[i+1] == '{' {
@@ -2223,19 +2395,30 @@ func parseCFNSubTemplatePieces(tmpl string, varMap map[string]*yaml.Node, docMap
 				}
 				varName := strings.TrimSpace(token)
 				if boundNode, hasBound := varMap[varName]; hasBound {
-					flushLit()
-					subPieces, ok := cfnExtractTemplatePieces(boundNode, docMappings, depth+1)
+					if !flushLit() {
+						return nil, false
+					}
+					subPieces, ok := cfnExtractTemplatePieces(boundNode, docMappings, depth+1, budget)
 					if !ok {
 						return nil, false
 					}
 					for _, sp := range subPieces {
-						out = appendCFNTemplatePiece(out, sp)
+						out, ok = appendCFNTemplatePiece(out, sp, budget)
+						if !ok {
+							return nil, false
+						}
 					}
 					i += 2 + end + 1
 					continue
 				}
-				flushLit()
-				out = appendCFNTemplatePiece(out, cfnTemplatePiece{isStatic: false, pseudoName: varName})
+				if !flushLit() {
+					return nil, false
+				}
+				var ok bool
+				out, ok = appendCFNTemplatePiece(out, cfnTemplatePiece{isStatic: false, pseudoName: varName}, budget)
+				if !ok {
+					return nil, false
+				}
 				i += 2 + end + 1
 				continue
 			}
@@ -2243,23 +2426,28 @@ func parseCFNSubTemplatePieces(tmpl string, varMap map[string]*yaml.Node, docMap
 		lit.WriteByte(tmpl[i])
 		i++
 	}
-	flushLit()
+	if !flushLit() {
+		return nil, false
+	}
 	if len(out) == 0 {
 		out = append(out, cfnTemplatePiece{isStatic: true, text: ""})
 	}
 	return out, true
 }
 
-func cfnExtractTemplatePieces(node *yaml.Node, docMappings *cfnDocMappings, depth int) ([]cfnTemplatePiece, bool) {
-	if depth > maxHardeningYAMLDepth {
+func cfnExtractTemplatePieces(node *yaml.Node, docMappings *cfnDocMappings, depth int, budget *cfnEdgeBudget) ([]cfnTemplatePiece, bool) {
+	if depth > maxHardeningYAMLDepth || !budget.consume() {
 		return nil, false
 	}
 	node = resolveYAMLAlias(node)
 	if node == nil || isYAMLNullScalar(node) {
 		return nil, false
 	}
-	if s, ok := cfnEvalStaticString(node, docMappings, depth+1); ok {
+	if s, ok := cfnEvalStaticString(node, docMappings, depth+1, budget); ok {
 		return []cfnTemplatePiece{{isStatic: true, text: s}}, true
+	}
+	if budget.isExceeded() {
+		return nil, false
 	}
 	op, arg, isIntr := cfnIntrinsicOp(node)
 	if !isIntr || arg == nil {
@@ -2268,42 +2456,59 @@ func cfnExtractTemplatePieces(node *yaml.Node, docMappings *cfnDocMappings, dept
 	switch op {
 	case "Fn::Sub":
 		if tmpl, okT := cfnScalarString(arg); okT {
-			return parseCFNSubTemplatePieces(tmpl, nil, docMappings, depth+1)
+			return parseCFNSubTemplatePieces(tmpl, nil, docMappings, depth+1, budget)
 		}
 		if arg.Kind == yaml.SequenceNode && len(arg.Content) == 2 {
 			tmpl, okT := yamlPlainStringScalar(arg.Content[0])
 			vm := resolveYAMLAlias(arg.Content[1])
-			if !okT || vm == nil || vm.Kind != yaml.MappingNode || yamlNodeHasDuplicateKeys(vm) {
+			if !okT || vm == nil || vm.Kind != yaml.MappingNode || budget.hasDupKeys(vm) {
 				return nil, false
 			}
 			varMap := make(map[string]*yaml.Node, len(vm.Content)/2)
 			for i := 0; i+1 < len(vm.Content); i += 2 {
+				if !budget.consume() {
+					return nil, false
+				}
 				k := resolveYAMLAlias(vm.Content[i])
 				if k != nil && k.Kind == yaml.ScalarNode {
 					varMap[strings.TrimSpace(k.Value)] = vm.Content[i+1]
 				}
 			}
-			return parseCFNSubTemplatePieces(tmpl, varMap, docMappings, depth+1)
+			return parseCFNSubTemplatePieces(tmpl, varMap, docMappings, depth+1, budget)
 		}
 		return nil, false
 	case "Fn::Join":
 		if arg.Kind != yaml.SequenceNode || len(arg.Content) != 2 {
 			return nil, false
 		}
-		jDelim, okD := cfnEvalStaticString(arg.Content[0], docMappings, depth+1)
+		jDelim, okD := cfnEvalStaticString(arg.Content[0], docMappings, depth+1, budget)
+		if budget.isExceeded() {
+			return nil, false
+		}
 		list := resolveYAMLAlias(arg.Content[1])
 		if okD && list != nil && list.Kind == yaml.SequenceNode {
 			var out []cfnTemplatePiece
 			for i, el := range list.Content {
-				if i > 0 && jDelim != "" {
-					out = appendCFNTemplatePiece(out, cfnTemplatePiece{isStatic: true, text: jDelim})
+				if !budget.consume() {
+					return nil, false
 				}
-				elPieces, okEl := cfnExtractTemplatePieces(el, docMappings, depth+1)
+				if i > 0 && jDelim != "" {
+					var ok bool
+					out, ok = appendCFNTemplatePiece(out, cfnTemplatePiece{isStatic: true, text: jDelim}, budget)
+					if !ok {
+						return nil, false
+					}
+				}
+				elPieces, okEl := cfnExtractTemplatePieces(el, docMappings, depth+1, budget)
 				if !okEl {
 					return nil, false
 				}
 				for _, ep := range elPieces {
-					out = appendCFNTemplatePiece(out, ep)
+					var ok bool
+					out, ok = appendCFNTemplatePiece(out, ep, budget)
+					if !ok {
+						return nil, false
+					}
 				}
 			}
 			if len(out) == 0 {
@@ -2317,22 +2522,25 @@ func cfnExtractTemplatePieces(node *yaml.Node, docMappings *cfnDocMappings, dept
 	}
 }
 
-func cfnSelectSplitIsValid(idx int, splitArg *yaml.Node, docMappings *cfnDocMappings, depth int) bool {
-	if depth > maxHardeningYAMLDepth || idx < 0 || splitArg == nil || splitArg.Kind != yaml.SequenceNode || len(splitArg.Content) != 2 {
+func cfnSelectSplitIsValid(idx int, splitArg *yaml.Node, docMappings *cfnDocMappings, depth int, budget *cfnEdgeBudget) bool {
+	if depth > maxHardeningYAMLDepth || !budget.consume() || idx < 0 || splitArg == nil || splitArg.Kind != yaml.SequenceNode || len(splitArg.Content) != 2 {
 		return false
 	}
-	delim, okD := cfnEvalStaticString(splitArg.Content[0], docMappings, depth+1)
+	delim, okD := cfnEvalStaticString(splitArg.Content[0], docMappings, depth+1, budget)
+	if budget.isExceeded() {
+		return false
+	}
 	if !okD {
-		return cfnWebACLArgNonEmpty(splitArg.Content[0], docMappings, depth+1) &&
-			cfnWebACLArgNonEmpty(splitArg.Content[1], docMappings, depth+1)
+		return cfnWebACLArgNonEmpty(splitArg.Content[0], docMappings, depth+1, budget) &&
+			cfnWebACLArgNonEmpty(splitArg.Content[1], docMappings, depth+1, budget)
 	}
 	if delim == "" {
 		return false
 	}
-	if !cfnWebACLArgNonEmpty(splitArg.Content[1], docMappings, depth+1) {
+	if !cfnWebACLArgNonEmpty(splitArg.Content[1], docMappings, depth+1, budget) {
 		return false
 	}
-	pieces, okP := cfnExtractTemplatePieces(splitArg.Content[1], docMappings, depth+1)
+	pieces, okP := cfnExtractTemplatePieces(splitArg.Content[1], docMappings, depth+1, budget)
 	if !okP || len(pieces) == 0 {
 		return false
 	}
@@ -2377,8 +2585,8 @@ func cfnSelectSplitIsValid(idx int, splitArg *yaml.Node, docMappings *cfnDocMapp
 
 // cfnEvalStaticString statically evaluates plain strings and pure-constant CloudFormation
 // !Join / !Select / !Split / !Sub / !FindInMap expressions. Returns (value, true) when fully static.
-func cfnEvalStaticString(node *yaml.Node, docMappings *cfnDocMappings, depth int) (string, bool) {
-	if depth > maxHardeningYAMLDepth {
+func cfnEvalStaticString(node *yaml.Node, docMappings *cfnDocMappings, depth int, budget *cfnEdgeBudget) (string, bool) {
+	if depth > maxHardeningYAMLDepth || !budget.consume() {
 		return "", false
 	}
 	node = resolveYAMLAlias(node)
@@ -2388,6 +2596,10 @@ func cfnEvalStaticString(node *yaml.Node, docMappings *cfnDocMappings, depth int
 	op, arg, isIntr := cfnIntrinsicOp(node)
 	if !isIntr {
 		if node.Kind == yaml.ScalarNode && (node.Tag == "" || node.Tag == "!!str") && !isYAMLNullScalar(node) {
+			if len(node.Value) > maxCFNEdgeStringBytes {
+				budget.fail()
+				return "", false
+			}
 			return node.Value, true
 		}
 		return "", false
@@ -2397,16 +2609,19 @@ func cfnEvalStaticString(node *yaml.Node, docMappings *cfnDocMappings, depth int
 	}
 	switch op {
 	case "Fn::FindInMap":
-		valNode, staticKeys := cfnResolveFindInMapNode(arg, docMappings, depth+1)
-		if !staticKeys {
+		valNode, staticKeys := cfnResolveFindInMapNode(arg, docMappings, depth+1, budget)
+		if !staticKeys || budget.isExceeded() {
 			return "", false
 		}
 		if valNode == nil {
 			// Missing mapping/key or duplicate keys: statically resolves to invalid empty string.
 			return "", true
 		}
-		if s, okS := cfnEvalStaticString(valNode, docMappings, depth+1); okS {
+		if s, okS := cfnEvalStaticString(valNode, docMappings, depth+1, budget); okS {
 			return s, true
+		}
+		if budget.isExceeded() {
+			return "", false
 		}
 		// Non-string mapping entry (e.g. null/list/bool) cannot be a valid scalar WebACL ARN/ID.
 		return "", true
@@ -2415,7 +2630,7 @@ func cfnEvalStaticString(node *yaml.Node, docMappings *cfnDocMappings, depth int
 		if arg.Kind != yaml.SequenceNode || len(arg.Content) != 2 {
 			return "", false
 		}
-		delim, okD := cfnEvalStaticString(arg.Content[0], docMappings, depth+1)
+		delim, okD := cfnEvalStaticString(arg.Content[0], docMappings, depth+1, budget)
 		if !okD {
 			return "", false
 		}
@@ -2423,31 +2638,45 @@ func cfnEvalStaticString(node *yaml.Node, docMappings *cfnDocMappings, depth int
 		if list == nil {
 			return "", false
 		}
+		joinPartsBounded := func(parts []string) (string, bool) {
+			total := 0
+			for i, p := range parts {
+				if i > 0 {
+					total += len(delim)
+				}
+				total += len(p)
+				if total > maxCFNEdgeStringBytes {
+					budget.fail()
+					return "", false
+				}
+			}
+			return strings.Join(parts, delim), true
+		}
 		if listOp, listArg, listIntr := cfnIntrinsicOp(list); listIntr {
 			if listOp == "Fn::Split" && listArg != nil && listArg.Kind == yaml.SequenceNode && len(listArg.Content) == 2 {
-				sDelim, okSD := cfnEvalStaticString(listArg.Content[0], docMappings, depth+1)
-				sSrc, okSS := cfnEvalStaticString(listArg.Content[1], docMappings, depth+1)
+				sDelim, okSD := cfnEvalStaticString(listArg.Content[0], docMappings, depth+1, budget)
+				sSrc, okSS := cfnEvalStaticString(listArg.Content[1], docMappings, depth+1, budget)
 				if okSD && okSS {
 					if sDelim == "" {
 						return "", true
 					}
-					return strings.Join(strings.Split(sSrc, sDelim), delim), true
+					return joinPartsBounded(strings.Split(sSrc, sDelim))
 				}
 			}
 			if listOp == "Fn::FindInMap" {
-				if valNode, staticKeys := cfnResolveFindInMapNode(listArg, docMappings, depth+1); staticKeys {
+				if valNode, staticKeys := cfnResolveFindInMapNode(listArg, docMappings, depth+1, budget); staticKeys && !budget.isExceeded() {
 					if valNode == nil || valNode.Kind != yaml.SequenceNode {
 						return "", true
 					}
 					parts := make([]string, 0, len(valNode.Content))
 					for _, el := range valNode.Content {
-						part, okP := cfnEvalStaticString(el, docMappings, depth+1)
+						part, okP := cfnEvalStaticString(el, docMappings, depth+1, budget)
 						if !okP {
 							return "", false
 						}
 						parts = append(parts, part)
 					}
-					return strings.Join(parts, delim), true
+					return joinPartsBounded(parts)
 				}
 			}
 			return "", false
@@ -2456,9 +2685,18 @@ func cfnEvalStaticString(node *yaml.Node, docMappings *cfnDocMappings, depth int
 			return "", false
 		}
 		parts := make([]string, 0, len(list.Content))
-		for _, el := range list.Content {
-			part, okP := cfnEvalStaticString(el, docMappings, depth+1)
+		totalLen := 0
+		for i, el := range list.Content {
+			part, okP := cfnEvalStaticString(el, docMappings, depth+1, budget)
 			if !okP {
+				return "", false
+			}
+			if i > 0 {
+				totalLen += len(delim)
+			}
+			totalLen += len(part)
+			if totalLen > maxCFNEdgeStringBytes {
+				budget.fail()
 				return "", false
 			}
 			parts = append(parts, part)
@@ -2479,8 +2717,8 @@ func cfnEvalStaticString(node *yaml.Node, docMappings *cfnDocMappings, depth int
 		}
 		if listOp, listArg, listIntr := cfnIntrinsicOp(list); listIntr {
 			if listOp == "Fn::Split" && listArg != nil && listArg.Kind == yaml.SequenceNode && len(listArg.Content) == 2 {
-				sDelim, okSD := cfnEvalStaticString(listArg.Content[0], docMappings, depth+1)
-				sSrc, okSS := cfnEvalStaticString(listArg.Content[1], docMappings, depth+1)
+				sDelim, okSD := cfnEvalStaticString(listArg.Content[0], docMappings, depth+1, budget)
+				sSrc, okSS := cfnEvalStaticString(listArg.Content[1], docMappings, depth+1, budget)
 				if okSD && okSS {
 					if sDelim == "" {
 						return "", true
@@ -2493,11 +2731,11 @@ func cfnEvalStaticString(node *yaml.Node, docMappings *cfnDocMappings, depth int
 				}
 			}
 			if listOp == "Fn::FindInMap" {
-				if valNode, staticKeys := cfnResolveFindInMapNode(listArg, docMappings, depth+1); staticKeys {
+				if valNode, staticKeys := cfnResolveFindInMapNode(listArg, docMappings, depth+1, budget); staticKeys && !budget.isExceeded() {
 					if valNode == nil || valNode.Kind != yaml.SequenceNode || idx >= len(valNode.Content) {
 						return "", true
 					}
-					return cfnEvalStaticString(valNode.Content[idx], docMappings, depth+1)
+					return cfnEvalStaticString(valNode.Content[idx], docMappings, depth+1, budget)
 				}
 			}
 			return "", false
@@ -2508,10 +2746,14 @@ func cfnEvalStaticString(node *yaml.Node, docMappings *cfnDocMappings, depth int
 		if idx >= len(list.Content) {
 			return "", true
 		}
-		return cfnEvalStaticString(list.Content[idx], docMappings, depth+1)
+		return cfnEvalStaticString(list.Content[idx], docMappings, depth+1, budget)
 
 	case "Fn::Sub":
 		if tmpl, okT := cfnScalarString(arg); okT {
+			if len(tmpl) > maxCFNEdgeStringBytes {
+				budget.fail()
+				return "", false
+			}
 			if !reCFNSubVar.MatchString(tmpl) {
 				return tmpl, true
 			}
@@ -2522,26 +2764,40 @@ func cfnEvalStaticString(node *yaml.Node, docMappings *cfnDocMappings, depth int
 			if !okT {
 				return "", false
 			}
+			if len(tmpl) > maxCFNEdgeStringBytes {
+				budget.fail()
+				return "", false
+			}
 			matches := reCFNSubVar.FindAllStringSubmatch(tmpl, -1)
 			if len(matches) == 0 {
 				return tmpl, true
 			}
 			vm := resolveYAMLAlias(arg.Content[1])
-			if vm == nil || vm.Kind != yaml.MappingNode || yamlNodeHasDuplicateKeys(vm) {
+			if vm == nil || vm.Kind != yaml.MappingNode || budget.hasDupKeys(vm) {
 				return "", false
 			}
 			staticVars := make(map[string]string, len(vm.Content)/2)
 			for i := 0; i+1 < len(vm.Content); i += 2 {
+				if !budget.consume() {
+					return "", false
+				}
 				k := resolveYAMLAlias(vm.Content[i])
 				if k == nil || k.Kind != yaml.ScalarNode {
 					continue
 				}
-				if sv, okV := cfnEvalStaticString(vm.Content[i+1], docMappings, depth+1); okV {
+				if sv, okV := cfnEvalStaticString(vm.Content[i+1], docMappings, depth+1, budget); okV {
 					staticVars[strings.TrimSpace(k.Value)] = sv
+				} else if budget.isExceeded() {
+					return "", false
 				}
 			}
 			allStatic := true
+			totalLen := len(tmpl)
 			rendered := reCFNSubVar.ReplaceAllStringFunc(tmpl, func(full string) string {
+				if !budget.consume() {
+					allStatic = false
+					return ""
+				}
 				m := reCFNSubVar.FindStringSubmatch(full)
 				if len(m) < 2 {
 					allStatic = false
@@ -2552,9 +2808,15 @@ func cfnEvalStaticString(node *yaml.Node, docMappings *cfnDocMappings, depth int
 					allStatic = false
 					return full
 				}
+				totalLen += len(sv) - len(full)
+				if totalLen > maxCFNEdgeStringBytes {
+					budget.fail()
+					allStatic = false
+					return ""
+				}
 				return sv
 			})
-			if allStatic {
+			if allStatic && !budget.isExceeded() {
 				return rendered, true
 			}
 		}
@@ -2616,19 +2878,25 @@ func cfnGetAttResourceIsValidWAF(resID string, docMappings *cfnDocMappings, requ
 	return true
 }
 
-func cfnSubTemplateValidWAF(tmpl string, varMap map[string]*yaml.Node, docMappings *cfnDocMappings, depth int, requireWAFValue bool) bool {
+func cfnSubTemplateValidWAF(tmpl string, varMap map[string]*yaml.Node, docMappings *cfnDocMappings, depth int, requireWAFValue bool, budget *cfnEdgeBudget) bool {
+	if depth > maxHardeningYAMLDepth || !budget.consume() {
+		return false
+	}
 	trimmedTmpl := strings.TrimSpace(tmpl)
 	if trimmedTmpl == "" {
 		return false
 	}
 	// Validate every entry in Fn::Sub's variable map (rejecting null, empty strings, and non-scalar/non-intrinsic nodes).
 	for kName, vNode := range varMap {
+		if !budget.consume() {
+			return false
+		}
 		v := resolveYAMLAlias(vNode)
 		if v == nil || isYAMLNullScalar(v) {
 			return false
 		}
 		isSoleVar := trimmedTmpl == "${"+kName+"}"
-		if sv, isStatic := cfnEvalStaticString(v, docMappings, depth+1); isStatic {
+		if sv, isStatic := cfnEvalStaticString(v, docMappings, depth+1, budget); isStatic {
 			if strings.TrimSpace(sv) == "" {
 				return false
 			}
@@ -2637,19 +2905,25 @@ func cfnSubTemplateValidWAF(tmpl string, varMap map[string]*yaml.Node, docMappin
 			}
 			continue
 		}
+		if budget.isExceeded() {
+			return false
+		}
 		if _, _, isIntr := cfnIntrinsicOp(v); !isIntr {
 			return false
 		}
 		if requireWAFValue && isSoleVar {
-			if !cfnWebACLIntrinsicValid(v, docMappings, depth+1, true) {
+			if !cfnWebACLIntrinsicValid(v, docMappings, depth+1, true, budget) {
 				return false
 			}
-		} else if !cfnWebACLArgNonEmpty(v, docMappings, depth+1) {
+		} else if !cfnWebACLArgNonEmpty(v, docMappings, depth+1, budget) {
 			return false
 		}
 	}
 	// Validate unshadowed ${Var} / ${Res.Attr} references in the template string.
 	for _, m := range reCFNSubVar.FindAllStringSubmatch(tmpl, -1) {
+		if !budget.consume() {
+			return false
+		}
 		rawExpr := strings.TrimSpace(m[1])
 		if rawExpr == "" || strings.HasPrefix(rawExpr, "!") {
 			continue
@@ -2674,7 +2948,10 @@ func cfnSubTemplateValidWAF(tmpl string, varMap map[string]*yaml.Node, docMappin
 	return true
 }
 
-func cfnJoinListCandidateValid(delim string, hasStaticDelim bool, list *yaml.Node, docMappings *cfnDocMappings, depth int, requireWAFValue bool) bool {
+func cfnJoinListCandidateValid(delim string, hasStaticDelim bool, list *yaml.Node, docMappings *cfnDocMappings, depth int, requireWAFValue bool, budget *cfnEdgeBudget) bool {
+	if depth > maxHardeningYAMLDepth || !budget.consume() {
+		return false
+	}
 	list = resolveYAMLAlias(list)
 	if list == nil || list.Kind != yaml.SequenceNode || len(list.Content) == 0 {
 		return false
@@ -2682,10 +2959,22 @@ func cfnJoinListCandidateValid(delim string, hasStaticDelim bool, list *yaml.Nod
 	if hasStaticDelim {
 		allStatic := true
 		parts := make([]string, 0, len(list.Content))
-		for _, el := range list.Content {
-			if s, ok := cfnEvalStaticString(el, docMappings, depth+1); ok {
+		totalLen := 0
+		for i, el := range list.Content {
+			if s, ok := cfnEvalStaticString(el, docMappings, depth+1, budget); ok {
+				if i > 0 {
+					totalLen += len(delim)
+				}
+				totalLen += len(s)
+				if totalLen > maxCFNEdgeStringBytes {
+					budget.fail()
+					return false
+				}
 				parts = append(parts, s)
 			} else {
+				if budget.isExceeded() {
+					return false
+				}
 				allStatic = false
 				break
 			}
@@ -2700,20 +2989,29 @@ func cfnJoinListCandidateValid(delim string, hasStaticDelim bool, list *yaml.Nod
 	}
 	if len(list.Content) == 1 && requireWAFValue {
 		el := list.Content[0]
-		if s, isStatic := cfnEvalStaticString(el, docMappings, depth+1); isStatic {
+		if s, isStatic := cfnEvalStaticString(el, docMappings, depth+1, budget); isStatic {
 			return cfnIsValidWAFScalarValue(s)
 		}
-		return cfnWebACLIntrinsicValid(el, docMappings, depth+1, true)
+		if budget.isExceeded() {
+			return false
+		}
+		return cfnWebACLIntrinsicValid(el, docMappings, depth+1, true, budget)
 	}
 	hasNonEmpty := false
 	for _, elem := range list.Content {
-		if s, isStatic := cfnEvalStaticString(elem, docMappings, depth+1); isStatic {
+		if !budget.consume() {
+			return false
+		}
+		if s, isStatic := cfnEvalStaticString(elem, docMappings, depth+1, budget); isStatic {
 			if strings.TrimSpace(s) != "" {
 				hasNonEmpty = true
 			}
 			continue
 		}
-		if !cfnWebACLArgNonEmpty(elem, docMappings, depth+1) {
+		if budget.isExceeded() {
+			return false
+		}
+		if !cfnWebACLArgNonEmpty(elem, docMappings, depth+1, budget) {
 			return false
 		}
 		hasNonEmpty = true
@@ -2721,22 +3019,25 @@ func cfnJoinListCandidateValid(delim string, hasStaticDelim bool, list *yaml.Nod
 	return hasNonEmpty
 }
 
-func cfnWebACLArgNonEmpty(node *yaml.Node, docMappings *cfnDocMappings, depth int) bool {
-	if depth > maxHardeningYAMLDepth {
+func cfnWebACLArgNonEmpty(node *yaml.Node, docMappings *cfnDocMappings, depth int, budget *cfnEdgeBudget) bool {
+	if depth > maxHardeningYAMLDepth || !budget.consume() {
 		return false
 	}
 	node = resolveYAMLAlias(node)
 	if node == nil || isYAMLNullScalar(node) {
 		return false
 	}
-	if s, isStatic := cfnEvalStaticString(node, docMappings, depth+1); isStatic {
+	if s, isStatic := cfnEvalStaticString(node, docMappings, depth+1, budget); isStatic {
 		return strings.TrimSpace(s) != ""
 	}
-	return cfnWebACLIntrinsicValid(node, docMappings, depth+1, false)
+	if budget.isExceeded() {
+		return false
+	}
+	return cfnWebACLIntrinsicValid(node, docMappings, depth+1, false, budget)
 }
 
-func cfnWebACLListIntrinsicValid(listOp string, listArg *yaml.Node, docMappings *cfnDocMappings, depth int) bool {
-	if depth > maxHardeningYAMLDepth || listArg == nil {
+func cfnWebACLListIntrinsicValid(listOp string, listArg *yaml.Node, docMappings *cfnDocMappings, depth int, budget *cfnEdgeBudget) bool {
+	if depth > maxHardeningYAMLDepth || !budget.consume() || listArg == nil {
 		return false
 	}
 	switch listOp {
@@ -2744,14 +3045,14 @@ func cfnWebACLListIntrinsicValid(listOp string, listArg *yaml.Node, docMappings 
 		if listArg.Kind != yaml.SequenceNode || len(listArg.Content) != 2 {
 			return false
 		}
-		if d, okD := cfnEvalStaticString(listArg.Content[0], docMappings, depth+1); okD {
+		if d, okD := cfnEvalStaticString(listArg.Content[0], docMappings, depth+1, budget); okD {
 			if d == "" {
 				return false
 			}
-		} else if !cfnWebACLArgNonEmpty(listArg.Content[0], docMappings, depth+1) {
+		} else if budget.isExceeded() || !cfnWebACLArgNonEmpty(listArg.Content[0], docMappings, depth+1, budget) {
 			return false
 		}
-		return cfnWebACLArgNonEmpty(listArg.Content[1], docMappings, depth+1)
+		return cfnWebACLArgNonEmpty(listArg.Content[1], docMappings, depth+1, budget)
 	case "Ref":
 		s, ok := cfnScalarString(listArg)
 		return ok && cfnRefNameIsValidWAF(s, docMappings, false)
@@ -2760,16 +3061,19 @@ func cfnWebACLListIntrinsicValid(listOp string, listArg *yaml.Node, docMappings 
 			return strings.TrimSpace(s) != ""
 		}
 		return listArg.Kind == yaml.SequenceNode && len(listArg.Content) >= 2 &&
-			cfnWebACLArgNonEmpty(listArg.Content[0], docMappings, depth+1) &&
-			cfnWebACLArgNonEmpty(listArg.Content[1], docMappings, depth+1)
+			cfnWebACLArgNonEmpty(listArg.Content[0], docMappings, depth+1, budget) &&
+			cfnWebACLArgNonEmpty(listArg.Content[1], docMappings, depth+1, budget)
 	case "Fn::ImportValue":
-		return cfnWebACLArgNonEmpty(listArg, docMappings, depth+1)
+		return cfnWebACLArgNonEmpty(listArg, docMappings, depth+1, budget)
 	case "Fn::FindInMap":
-		cands, ok := cfnFindInMapCandidates(listArg, docMappings, depth+1)
-		if !ok || len(cands) == 0 {
+		cands, ok := cfnFindInMapCandidates(listArg, docMappings, depth+1, budget)
+		if !ok || len(cands) == 0 || budget.isExceeded() {
 			return false
 		}
 		for _, c := range cands {
+			if !budget.consume() {
+				return false
+			}
 			c = resolveYAMLAlias(c)
 			if c == nil || c.Kind != yaml.SequenceNode || len(c.Content) == 0 {
 				return false
@@ -2781,8 +3085,8 @@ func cfnWebACLListIntrinsicValid(listOp string, listArg *yaml.Node, docMappings 
 	}
 }
 
-func cfnWebACLIntrinsicValid(node *yaml.Node, docMappings *cfnDocMappings, depth int, requireWAFValue bool) bool {
-	if depth > maxHardeningYAMLDepth {
+func cfnWebACLIntrinsicValid(node *yaml.Node, docMappings *cfnDocMappings, depth int, requireWAFValue bool, budget *cfnEdgeBudget) bool {
+	if depth > maxHardeningYAMLDepth || !budget.consume() {
 		return false
 	}
 	node = resolveYAMLAlias(node)
@@ -2807,49 +3111,55 @@ func cfnWebACLIntrinsicValid(node *yaml.Node, docMappings *cfnDocMappings, depth
 			return cfnGetAttResourceIsValidWAF(resID, docMappings, requireWAFValue)
 		}
 		if arg.Kind != yaml.SequenceNode || len(arg.Content) < 2 ||
-			!cfnWebACLArgNonEmpty(arg.Content[0], docMappings, depth+1) ||
-			!cfnWebACLArgNonEmpty(arg.Content[1], docMappings, depth+1) {
+			!cfnWebACLArgNonEmpty(arg.Content[0], docMappings, depth+1, budget) ||
+			!cfnWebACLArgNonEmpty(arg.Content[1], docMappings, depth+1, budget) {
 			return false
 		}
-		if resID, okID := cfnEvalStaticString(arg.Content[0], docMappings, depth+1); okID {
+		if resID, okID := cfnEvalStaticString(arg.Content[0], docMappings, depth+1, budget); okID {
 			if !cfnGetAttResourceIsValidWAF(resID, docMappings, requireWAFValue) {
 				return false
 			}
 		}
-		return true
+		return !budget.isExceeded()
 	case "Fn::ImportValue":
 		if s, okS := cfnScalarString(arg); okS {
 			return strings.TrimSpace(s) != ""
 		}
-		return cfnWebACLArgNonEmpty(arg, docMappings, depth+1)
+		return cfnWebACLArgNonEmpty(arg, docMappings, depth+1, budget)
 	case "Fn::Sub":
 		if s, okS := cfnScalarString(arg); okS {
-			return cfnSubTemplateValidWAF(s, nil, docMappings, depth+1, requireWAFValue)
+			return cfnSubTemplateValidWAF(s, nil, docMappings, depth+1, requireWAFValue, budget)
 		}
 		if arg.Kind == yaml.SequenceNode && len(arg.Content) == 2 {
 			tmpl, okT := yamlPlainStringScalar(arg.Content[0])
 			vm := resolveYAMLAlias(arg.Content[1])
-			if !okT || vm == nil || vm.Kind != yaml.MappingNode || yamlNodeHasDuplicateKeys(vm) {
+			if !okT || vm == nil || vm.Kind != yaml.MappingNode || budget.hasDupKeys(vm) {
 				return false
 			}
 			varMap := make(map[string]*yaml.Node, len(vm.Content)/2)
 			for i := 0; i+1 < len(vm.Content); i += 2 {
+				if !budget.consume() {
+					return false
+				}
 				k := resolveYAMLAlias(vm.Content[i])
 				if k == nil || k.Kind != yaml.ScalarNode || strings.TrimSpace(k.Value) == "" {
 					return false
 				}
 				varMap[strings.TrimSpace(k.Value)] = vm.Content[i+1]
 			}
-			return cfnSubTemplateValidWAF(tmpl, varMap, docMappings, depth+1, requireWAFValue)
+			return cfnSubTemplateValidWAF(tmpl, varMap, docMappings, depth+1, requireWAFValue, budget)
 		}
 		return false
 	case "Fn::Join":
 		if arg.Kind != yaml.SequenceNode || len(arg.Content) != 2 {
 			return false
 		}
-		delim, okD := cfnEvalStaticString(arg.Content[0], docMappings, depth+1)
+		delim, okD := cfnEvalStaticString(arg.Content[0], docMappings, depth+1, budget)
+		if budget.isExceeded() {
+			return false
+		}
 		if !okD {
-			if !cfnWebACLArgNonEmpty(arg.Content[0], docMappings, depth+1) {
+			if !cfnWebACLArgNonEmpty(arg.Content[0], docMappings, depth+1, budget) {
 				return false
 			}
 		}
@@ -2859,20 +3169,20 @@ func cfnWebACLIntrinsicValid(node *yaml.Node, docMappings *cfnDocMappings, depth
 		}
 		if listOp, listArg, listIntr := cfnIntrinsicOp(list); listIntr {
 			if listOp == "Fn::FindInMap" {
-				cands, okC := cfnFindInMapCandidates(listArg, docMappings, depth+1)
-				if !okC || len(cands) == 0 {
+				cands, okC := cfnFindInMapCandidates(listArg, docMappings, depth+1, budget)
+				if !okC || len(cands) == 0 || budget.isExceeded() {
 					return false
 				}
 				for _, cand := range cands {
-					if !cfnJoinListCandidateValid(delim, okD, cand, docMappings, depth+1, requireWAFValue) {
+					if !cfnJoinListCandidateValid(delim, okD, cand, docMappings, depth+1, requireWAFValue, budget) {
 						return false
 					}
 				}
 				return true
 			}
-			return cfnWebACLListIntrinsicValid(listOp, listArg, docMappings, depth+1)
+			return cfnWebACLListIntrinsicValid(listOp, listArg, docMappings, depth+1, budget)
 		}
-		return cfnJoinListCandidateValid(delim, okD, list, docMappings, depth+1, requireWAFValue)
+		return cfnJoinListCandidateValid(delim, okD, list, docMappings, depth+1, requireWAFValue, budget)
 	case "Fn::Select":
 		if arg.Kind != yaml.SequenceNode || len(arg.Content) != 2 {
 			return false
@@ -2886,24 +3196,30 @@ func cfnWebACLIntrinsicValid(node *yaml.Node, docMappings *cfnDocMappings, depth
 			return false
 		}
 		validateSelected := func(sel *yaml.Node) bool {
-			if s, isStatic := cfnEvalStaticString(sel, docMappings, depth+1); isStatic {
+			if s, isStatic := cfnEvalStaticString(sel, docMappings, depth+1, budget); isStatic {
 				if requireWAFValue {
 					return cfnIsValidWAFScalarValue(s)
 				}
 				return strings.TrimSpace(s) != ""
 			}
-			return cfnWebACLIntrinsicValid(sel, docMappings, depth+1, requireWAFValue)
+			if budget.isExceeded() {
+				return false
+			}
+			return cfnWebACLIntrinsicValid(sel, docMappings, depth+1, requireWAFValue, budget)
 		}
 		if listOp, listArg, listIntr := cfnIntrinsicOp(list); listIntr {
 			if listOp == "Fn::Split" {
-				return cfnSelectSplitIsValid(idx, listArg, docMappings, depth+1)
+				return cfnSelectSplitIsValid(idx, listArg, docMappings, depth+1, budget)
 			}
 			if listOp == "Fn::FindInMap" {
-				cands, okC := cfnFindInMapCandidates(listArg, docMappings, depth+1)
-				if !okC || len(cands) == 0 {
+				cands, okC := cfnFindInMapCandidates(listArg, docMappings, depth+1, budget)
+				if !okC || len(cands) == 0 || budget.isExceeded() {
 					return false
 				}
 				for _, cand := range cands {
+					if !budget.consume() {
+						return false
+					}
 					cand = resolveYAMLAlias(cand)
 					if cand == nil || cand.Kind != yaml.SequenceNode || idx >= len(cand.Content) {
 						return false
@@ -2914,14 +3230,14 @@ func cfnWebACLIntrinsicValid(node *yaml.Node, docMappings *cfnDocMappings, depth
 				}
 				return true
 			}
-			return cfnWebACLListIntrinsicValid(listOp, listArg, docMappings, depth+1)
+			return cfnWebACLListIntrinsicValid(listOp, listArg, docMappings, depth+1, budget)
 		}
 		if list.Kind != yaml.SequenceNode || idx >= len(list.Content) {
 			return false
 		}
 		return validateSelected(list.Content[idx])
 	case "Fn::FindInMap":
-		return cfnDynamicFindInMapValidWAF(arg, docMappings, depth+1, requireWAFValue)
+		return cfnDynamicFindInMapValidWAF(arg, docMappings, depth+1, requireWAFValue, budget)
 	case "Fn::Split":
 		// Fn::Split returns a list, not a scalar WebACL ARN/ID.
 		return false
@@ -2930,13 +3246,16 @@ func cfnWebACLIntrinsicValid(node *yaml.Node, docMappings *cfnDocMappings, depth
 	}
 }
 
-func cfnHasValidWebACLNodeInDoc(node *yaml.Node, docWAFACLs map[string]bool, docMappings *cfnDocMappings) bool {
-	node = resolveYAMLAlias(node)
-	if !yamlHasNonEmptyValue(node) || cfnYAMLNodeHasIfIntrinsic(node, 0) || cfnYAMLNodeHasNoValue(node, 0) {
+func cfnHasValidWebACLNodeInDoc(node *yaml.Node, docWAFACLs map[string]bool, docMappings *cfnDocMappings, budget *cfnEdgeBudget) bool {
+	if !budget.consume() {
 		return false
 	}
-	descIDs, okDepth := collectAllCFNDescendantLogicalIDs(node, make(map[*yaml.Node]bool), 0)
-	if !okDepth {
+	node = resolveYAMLAlias(node)
+	if !yamlHasNonEmptyValue(node) || cfnYAMLNodeHasIfIntrinsic(node, 0, budget) || cfnYAMLNodeHasNoValue(node, 0, budget) || budget.isExceeded() {
+		return false
+	}
+	descIDs, okDepth := collectAllCFNDescendantLogicalIDs(node, make(map[*yaml.Node]bool), 0, budget)
+	if !okDepth || budget.isExceeded() {
 		return false
 	}
 	if len(docWAFACLs) > 0 {
@@ -2946,49 +3265,81 @@ func cfnHasValidWebACLNodeInDoc(node *yaml.Node, docWAFACLs map[string]bool, doc
 			}
 		}
 	}
-	if staticVal, isStatic := cfnEvalStaticString(node, docMappings, 0); isStatic {
-		return cfnIsValidWAFScalarValue(staticVal)
+	if staticVal, isStatic := cfnEvalStaticString(node, docMappings, 0, budget); isStatic {
+		return !budget.isExceeded() && cfnIsValidWAFScalarValue(staticVal)
 	}
-	return cfnWebACLIntrinsicValid(node, docMappings, 0, true)
+	if budget.isExceeded() {
+		return false
+	}
+	return cfnWebACLIntrinsicValid(node, docMappings, 0, true, budget)
 }
 
-func canonicalCFNYAMLNodeTarget(node *yaml.Node, depth int) string {
-	node = resolveYAMLAlias(node)
-	if node == nil || depth > maxHardeningYAMLDepth {
+func canonicalCFNYAMLNodeTarget(node *yaml.Node, depth int, budget *cfnEdgeBudget) string {
+	if node == nil {
 		return ""
+	}
+	if depth > maxHardeningYAMLDepth || !budget.consume() {
+		budget.fail()
+		return ""
+	}
+	node = resolveYAMLAlias(node)
+	if node == nil {
+		return ""
+	}
+	bounded := func(s string) string {
+		if len(s) > maxCFNEdgeStringBytes {
+			budget.fail()
+			return ""
+		}
+		return s
 	}
 	switch node.Tag {
 	case "!Ref":
-		return "ref(" + strings.TrimSpace(node.Value) + ")"
+		return bounded("ref(" + strings.TrimSpace(node.Value) + ")")
 	case "!GetAtt":
 		if node.Kind == yaml.ScalarNode {
-			return "getatt(" + strings.TrimSpace(node.Value) + ")"
+			return bounded("getatt(" + strings.TrimSpace(node.Value) + ")")
 		}
 		if node.Kind == yaml.SequenceNode {
 			parts := make([]string, 0, len(node.Content))
 			for _, el := range node.Content {
+				if !budget.consume() {
+					return ""
+				}
 				if s, ok := yamlPlainStringScalar(el); ok {
 					parts = append(parts, strings.TrimSpace(s))
 				}
 			}
-			return "getatt(" + strings.Join(parts, ".") + ")"
+			return bounded("getatt(" + strings.Join(parts, ".") + ")")
 		}
 	case "!ImportValue":
-		return "import(" + canonicalCFNYAMLNodeTarget(&yaml.Node{Kind: node.Kind, Value: node.Value, Content: node.Content}, depth+1) + ")"
+		inner := canonicalCFNYAMLNodeTarget(&yaml.Node{Kind: node.Kind, Value: node.Value, Content: node.Content}, depth+1, budget)
+		if budget.isExceeded() {
+			return ""
+		}
+		return bounded("import(" + inner + ")")
 	case "!Sub":
 		if node.Kind == yaml.ScalarNode {
-			return "sub(" + strings.TrimSpace(node.Value) + ")"
+			return bounded("sub(" + strings.TrimSpace(node.Value) + ")")
 		}
 		if node.Kind == yaml.SequenceNode && len(node.Content) == 2 {
-			return "sub(" + canonicalCFNYAMLNodeTarget(node.Content[0], depth+1) + "," + canonicalCFNYAMLNodeTarget(node.Content[1], depth+1) + ")"
+			a := canonicalCFNYAMLNodeTarget(node.Content[0], depth+1, budget)
+			if budget.isExceeded() {
+				return ""
+			}
+			b := canonicalCFNYAMLNodeTarget(node.Content[1], depth+1, budget)
+			if budget.isExceeded() {
+				return ""
+			}
+			return bounded("sub(" + a + "," + b + ")")
 		}
 	}
 	switch node.Kind {
 	case yaml.ScalarNode:
 		if strings.HasPrefix(node.Tag, "!") && !strings.HasPrefix(node.Tag, "!!") {
-			return node.Tag + "(" + strings.TrimSpace(node.Value) + ")"
+			return bounded(node.Tag + "(" + strings.TrimSpace(node.Value) + ")")
 		}
-		return strings.TrimSpace(node.Value)
+		return bounded(strings.TrimSpace(node.Value))
 	case yaml.MappingNode:
 		if len(node.Content) == 2 {
 			k := resolveYAMLAlias(node.Content[0])
@@ -2997,57 +3348,93 @@ func canonicalCFNYAMLNodeTarget(node *yaml.Node, depth int) string {
 				switch k.Value {
 				case "Ref":
 					if s, ok := yamlPlainStringScalar(v); ok {
-						return "ref(" + strings.TrimSpace(s) + ")"
+						return bounded("ref(" + strings.TrimSpace(s) + ")")
 					}
 				case "Fn::GetAtt":
 					if s, ok := yamlPlainStringScalar(v); ok {
-						return "getatt(" + strings.TrimSpace(s) + ")"
+						return bounded("getatt(" + strings.TrimSpace(s) + ")")
 					}
 					if v.Kind == yaml.SequenceNode {
 						parts := make([]string, 0, len(v.Content))
 						for _, el := range v.Content {
+							if !budget.consume() {
+								return ""
+							}
 							if s, ok := yamlPlainStringScalar(el); ok {
 								parts = append(parts, strings.TrimSpace(s))
 							}
 						}
-						return "getatt(" + strings.Join(parts, ".") + ")"
+						return bounded("getatt(" + strings.Join(parts, ".") + ")")
 					}
 				case "Fn::ImportValue":
-					return "import(" + canonicalCFNYAMLNodeTarget(v, depth+1) + ")"
+					inner := canonicalCFNYAMLNodeTarget(v, depth+1, budget)
+					if budget.isExceeded() {
+						return ""
+					}
+					return bounded("import(" + inner + ")")
 				case "Fn::Sub":
 					if s, ok := yamlPlainStringScalar(v); ok {
-						return "sub(" + strings.TrimSpace(s) + ")"
+						return bounded("sub(" + strings.TrimSpace(s) + ")")
 					}
 					if v.Kind == yaml.SequenceNode && len(v.Content) == 2 {
-						return "sub(" + canonicalCFNYAMLNodeTarget(v.Content[0], depth+1) + "," + canonicalCFNYAMLNodeTarget(v.Content[1], depth+1) + ")"
+						a := canonicalCFNYAMLNodeTarget(v.Content[0], depth+1, budget)
+						if budget.isExceeded() {
+							return ""
+						}
+						b := canonicalCFNYAMLNodeTarget(v.Content[1], depth+1, budget)
+						if budget.isExceeded() {
+							return ""
+						}
+						return bounded("sub(" + a + "," + b + ")")
 					}
 				}
 			}
 		}
 		pairs := make([]string, 0, len(node.Content)/2)
+		totalLen := 2
 		for i := 0; i+1 < len(node.Content); i += 2 {
 			k := resolveYAMLAlias(node.Content[i])
 			kv := ""
 			if k != nil {
 				kv = strings.TrimSpace(k.Value)
 			}
-			pairs = append(pairs, kv+"="+canonicalCFNYAMLNodeTarget(node.Content[i+1], depth+1))
+			valStr := canonicalCFNYAMLNodeTarget(node.Content[i+1], depth+1, budget)
+			if budget.isExceeded() {
+				return ""
+			}
+			pair := kv + "=" + valStr
+			totalLen += len(pair) + 1
+			if totalLen > maxCFNEdgeStringBytes {
+				budget.fail()
+				return ""
+			}
+			pairs = append(pairs, pair)
 		}
 		sort.Strings(pairs)
 		return "{" + strings.Join(pairs, ",") + "}"
 	case yaml.SequenceNode:
 		elems := make([]string, 0, len(node.Content))
-		for _, ch := range node.Content {
-			elems = append(elems, canonicalCFNYAMLNodeTarget(ch, depth+1))
-		}
 		prefix := ""
 		if strings.HasPrefix(node.Tag, "!") && !strings.HasPrefix(node.Tag, "!!") {
 			prefix = node.Tag
 		}
+		totalLen := len(prefix) + 2
+		for _, ch := range node.Content {
+			elStr := canonicalCFNYAMLNodeTarget(ch, depth+1, budget)
+			if budget.isExceeded() {
+				return ""
+			}
+			totalLen += len(elStr) + 1
+			if totalLen > maxCFNEdgeStringBytes {
+				budget.fail()
+				return ""
+			}
+			elems = append(elems, elStr)
+		}
 		return prefix + "[" + strings.Join(elems, ",") + "]"
 	case yaml.DocumentNode:
 		if len(node.Content) > 0 {
-			return canonicalCFNYAMLNodeTarget(node.Content[0], depth+1)
+			return canonicalCFNYAMLNodeTarget(node.Content[0], depth+1, budget)
 		}
 	case yaml.AliasNode:
 	}
@@ -3058,8 +3445,8 @@ func canonicalCFNYAMLNodeTarget(node *yaml.Node, depth int) string {
 // strictly within a single CloudFormation YAML/JSON document. Associations that declare
 // a Condition key, conditional Fn::If target, AWS::NoValue, invalid literal WebACLArn,
 // or decoy in-template AWS::WAFv2::WebACL are never credited.
-func collectCFNDocWAFTargets(root *yaml.Node, docWAFACLs map[string]bool, docMappings *cfnDocMappings) map[string]bool {
-	if root == nil || root.Kind != yaml.MappingNode || yamlNodeHasDuplicateKeys(root) {
+func collectCFNDocWAFTargets(root *yaml.Node, docAllow bool, docWAFACLs map[string]bool, docMappings *cfnDocMappings, budget *cfnEdgeBudget) map[string]bool {
+	if root == nil || root.Kind != yaml.MappingNode || !docAllow || budget.isExceeded() {
 		return nil
 	}
 	resNode := yamlMappingValue(root, "Resources")
@@ -3068,6 +3455,9 @@ func collectCFNDocWAFTargets(root *yaml.Node, docWAFACLs map[string]bool, docMap
 	}
 	targets := make(map[string]bool)
 	for i := 0; i+1 < len(resNode.Content); i += 2 {
+		if !budget.consume() {
+			return nil
+		}
 		resBody := resolveYAMLAlias(resNode.Content[i+1])
 		if resBody == nil || resBody.Kind != yaml.MappingNode {
 			continue
@@ -3086,22 +3476,37 @@ func collectCFNDocWAFTargets(root *yaml.Node, docWAFACLs map[string]bool, docMap
 		}
 		webACL := yamlMappingValue(props, "WebACLArn")
 		resArn := yamlMappingValue(props, "ResourceArn")
-		if !cfnHasValidWebACLNodeInDoc(webACL, docWAFACLs, docMappings) || !yamlHasNonEmptyValue(resArn) || cfnYAMLNodeHasNoValue(resArn, 0) {
+		if !cfnHasValidWebACLNodeInDoc(webACL, docWAFACLs, docMappings, budget) || !yamlHasNonEmptyValue(resArn) || cfnYAMLNodeHasNoValue(resArn, 0, budget) {
+			if budget.isExceeded() {
+				return nil
+			}
 			continue
 		}
-		if cfnYAMLNodeHasIfIntrinsic(resArn, 0) {
+		if cfnYAMLNodeHasIfIntrinsic(resArn, 0, budget) {
+			if budget.isExceeded() {
+				return nil
+			}
 			continue
 		}
-		for _, target := range extractCFNReferencedLogicalIDs(resArn, 0) {
+		for _, target := range extractCFNReferencedLogicalIDs(resArn, 0, budget) {
 			targets[strings.ToLower(target)] = true
+		}
+		if budget.isExceeded() {
+			return nil
 		}
 	}
 	return targets
 }
 
-func cfnYAMLNodeHasIfIntrinsic(node *yaml.Node, depth int) bool {
+func cfnYAMLNodeHasIfIntrinsic(node *yaml.Node, depth int, budget *cfnEdgeBudget) bool {
+	if node == nil {
+		return false
+	}
+	if depth > maxHardeningYAMLDepth || !budget.consume() {
+		return true
+	}
 	node = resolveYAMLAlias(node)
-	if node == nil || depth > maxHardeningYAMLDepth {
+	if node == nil {
 		return false
 	}
 	if node.Tag == "!If" {
@@ -3114,13 +3519,13 @@ func cfnYAMLNodeHasIfIntrinsic(node *yaml.Node, depth int) bool {
 			if k != nil && k.Kind == yaml.ScalarNode && k.Value == "Fn::If" {
 				return true
 			}
-			if cfnYAMLNodeHasIfIntrinsic(node.Content[i+1], depth+1) {
+			if cfnYAMLNodeHasIfIntrinsic(node.Content[i+1], depth+1, budget) {
 				return true
 			}
 		}
 	case yaml.SequenceNode:
 		for _, ch := range node.Content {
-			if cfnYAMLNodeHasIfIntrinsic(ch, depth+1) {
+			if cfnYAMLNodeHasIfIntrinsic(ch, depth+1, budget) {
 				return true
 			}
 		}
@@ -3129,15 +3534,21 @@ func cfnYAMLNodeHasIfIntrinsic(node *yaml.Node, depth int) bool {
 	return false
 }
 
-func extractCFNSubWithMapLogicalIDs(tmpl string, varMapNode *yaml.Node, depth int) []string {
+func extractCFNSubWithMapLogicalIDs(tmpl string, varMapNode *yaml.Node, depth int, budget *cfnEdgeBudget) []string {
+	if depth > maxHardeningYAMLDepth || !budget.consume() {
+		return nil
+	}
 	var localVars map[string]*yaml.Node
 	if varMapNode != nil {
 		vm := resolveYAMLAlias(varMapNode)
-		if vm == nil || vm.Kind != yaml.MappingNode || yamlNodeHasDuplicateKeys(vm) {
+		if vm == nil || vm.Kind != yaml.MappingNode || budget.hasDupKeys(vm) {
 			return nil
 		}
 		localVars = make(map[string]*yaml.Node, len(vm.Content)/2)
 		for i := 0; i+1 < len(vm.Content); i += 2 {
+			if !budget.consume() {
+				return nil
+			}
 			k := resolveYAMLAlias(vm.Content[i])
 			if k == nil || k.Kind != yaml.ScalarNode {
 				continue
@@ -3148,6 +3559,9 @@ func extractCFNSubWithMapLogicalIDs(tmpl string, varMapNode *yaml.Node, depth in
 
 	var out []string
 	for _, m := range reCFNSubVar.FindAllStringSubmatch(tmpl, -1) {
+		if !budget.consume() {
+			return nil
+		}
 		rawExpr := strings.TrimSpace(m[1])
 		if rawExpr == "" || strings.HasPrefix(rawExpr, "AWS::") {
 			continue
@@ -3156,7 +3570,10 @@ func extractCFNSubWithMapLogicalIDs(tmpl string, varMapNode *yaml.Node, depth in
 			if boundNode, shadowed := localVars[rawExpr]; shadowed {
 				// Shadowed local variable: only credit logical IDs referenced by the bound value,
 				// NEVER the shadowed placeholder name itself, and ignore unreferenced map entries.
-				out = append(out, extractCFNReferencedLogicalIDs(boundNode, depth+1)...)
+				out = append(out, extractCFNReferencedLogicalIDs(boundNode, depth+1, budget)...)
+				if budget.isExceeded() {
+					return nil
+				}
 				continue
 			}
 		}
@@ -3171,8 +3588,8 @@ func extractCFNSubWithMapLogicalIDs(tmpl string, varMapNode *yaml.Node, depth in
 	return out
 }
 
-func extractCFNSelectLogicalIDs(seq []*yaml.Node, depth int) []string {
-	if len(seq) != 2 {
+func extractCFNSelectLogicalIDs(seq []*yaml.Node, depth int, budget *cfnEdgeBudget) []string {
+	if depth > maxHardeningYAMLDepth || !budget.consume() || len(seq) != 2 {
 		return nil
 	}
 	idx, okIdx := yamlPlainIntScalar(seq[0])
@@ -3183,11 +3600,11 @@ func extractCFNSelectLogicalIDs(seq []*yaml.Node, depth int) []string {
 	if listNode == nil || listNode.Kind != yaml.SequenceNode || idx >= len(listNode.Content) {
 		return nil
 	}
-	return extractCFNReferencedLogicalIDs(listNode.Content[idx], depth+1)
+	return extractCFNReferencedLogicalIDs(listNode.Content[idx], depth+1, budget)
 }
 
-func extractCFNJoinLogicalIDs(seq []*yaml.Node, depth int) []string {
-	if len(seq) != 2 {
+func extractCFNJoinLogicalIDs(seq []*yaml.Node, depth int, budget *cfnEdgeBudget) []string {
+	if depth > maxHardeningYAMLDepth || !budget.consume() || len(seq) != 2 {
 		return nil
 	}
 	listNode := resolveYAMLAlias(seq[1])
@@ -3196,14 +3613,20 @@ func extractCFNJoinLogicalIDs(seq []*yaml.Node, depth int) []string {
 	}
 	var out []string
 	for _, elem := range listNode.Content {
-		out = append(out, extractCFNReferencedLogicalIDs(elem, depth+1)...)
+		out = append(out, extractCFNReferencedLogicalIDs(elem, depth+1, budget)...)
+		if budget.isExceeded() {
+			return nil
+		}
 	}
 	return out
 }
 
-func extractCFNReferencedLogicalIDs(node *yaml.Node, depth int) []string {
+func extractCFNReferencedLogicalIDs(node *yaml.Node, depth int, budget *cfnEdgeBudget) []string {
+	if node == nil || depth > maxHardeningYAMLDepth || !budget.consume() {
+		return nil
+	}
 	node = resolveYAMLAlias(node)
-	if node == nil || depth > maxHardeningYAMLDepth {
+	if node == nil {
 		return nil
 	}
 	var out []string
@@ -3229,22 +3652,22 @@ func extractCFNReferencedLogicalIDs(node *yaml.Node, depth int) []string {
 		return out
 	case "!Sub":
 		if node.Kind == yaml.ScalarNode {
-			return extractCFNSubWithMapLogicalIDs(node.Value, nil, depth)
+			return extractCFNSubWithMapLogicalIDs(node.Value, nil, depth+1, budget)
 		}
 		if node.Kind == yaml.SequenceNode && len(node.Content) == 2 {
 			if s, ok := yamlPlainStringScalar(node.Content[0]); ok {
-				return extractCFNSubWithMapLogicalIDs(s, node.Content[1], depth)
+				return extractCFNSubWithMapLogicalIDs(s, node.Content[1], depth+1, budget)
 			}
 		}
 		return nil
 	case "!Select":
 		if node.Kind == yaml.SequenceNode {
-			return extractCFNSelectLogicalIDs(node.Content, depth)
+			return extractCFNSelectLogicalIDs(node.Content, depth+1, budget)
 		}
 		return nil
 	case "!Join":
 		if node.Kind == yaml.SequenceNode {
-			return extractCFNJoinLogicalIDs(node.Content, depth)
+			return extractCFNJoinLogicalIDs(node.Content, depth+1, budget)
 		}
 		return nil
 	}
@@ -3275,20 +3698,20 @@ func extractCFNReferencedLogicalIDs(node *yaml.Node, depth int) []string {
 		}
 	case "Fn::Sub":
 		if s, ok := yamlPlainStringScalar(v); ok {
-			return extractCFNSubWithMapLogicalIDs(s, nil, depth)
+			return extractCFNSubWithMapLogicalIDs(s, nil, depth+1, budget)
 		}
 		if v.Kind == yaml.SequenceNode && len(v.Content) == 2 {
 			if s, ok := yamlPlainStringScalar(v.Content[0]); ok {
-				return extractCFNSubWithMapLogicalIDs(s, v.Content[1], depth)
+				return extractCFNSubWithMapLogicalIDs(s, v.Content[1], depth+1, budget)
 			}
 		}
 	case "Fn::Select":
 		if v.Kind == yaml.SequenceNode {
-			return extractCFNSelectLogicalIDs(v.Content, depth)
+			return extractCFNSelectLogicalIDs(v.Content, depth+1, budget)
 		}
 	case "Fn::Join":
 		if v.Kind == yaml.SequenceNode {
-			return extractCFNJoinLogicalIDs(v.Content, depth)
+			return extractCFNJoinLogicalIDs(v.Content, depth+1, budget)
 		}
 	}
 	return out
@@ -4343,6 +4766,77 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 		gpcIncSlots := make(map[int]map[string]bool)
 		gpcIncTables := make(map[string]map[string]bool)
 
+		sectionHasGPCInc := make(map[string]bool)
+		for _, e := range blk.Entries {
+			if _, actionIdx, okPhase := haproxyPhaseOrder(e.Directive, e.Args); okPhase {
+				if gpcRate, _, okGPC := parseHAProxyGPCIncAction(strings.ToLower(e.Args[actionIdx])); okGPC {
+					sectionHasGPCInc[gpcRate] = true
+				}
+			}
+		}
+
+		// streamZeroFetch reports whether a rate fetch is guaranteed to evaluate to 0 at
+		// the current point in the phase stream (untracked slot, unstored rate type,
+		// untracked table, or unincremented gpc0/1 counter).
+		streamZeroFetch := func(raw haproxyRateFetch) bool {
+			if raw.usesSlot {
+				if !trackedSlotsSoFar[raw.slot][raw.rateType] {
+					return true
+				}
+				if raw.tableName != "" && !trackedTablesSoFar[canon.canonTable(raw.tableName)][raw.rateType] {
+					return true
+				}
+				if raw.rateType == "gpc0_rate" || raw.rateType == "gpc1_rate" {
+					if raw.tableName != "" {
+						return !gpcIncTables[canon.canonTable(raw.tableName)][raw.rateType]
+					}
+					return !gpcIncSlots[raw.slot][raw.rateType]
+				}
+				return false
+			}
+			canonTbl := canon.canonTable(raw.tableName)
+			if !trackedTablesSoFar[canonTbl][raw.rateType] {
+				return true
+			}
+			if raw.rateType == "gpc0_rate" || raw.rateType == "gpc1_rate" {
+				return !gpcIncTables[canonTbl][raw.rateType]
+			}
+			return false
+		}
+
+		// allowIntervalsZeroFetch reports whether a rate fetch is permanently 0 across all
+		// requests (including subsequent requests after later track-sc / sc-inc-gpc rules
+		// populate persistent stick-table counters) when computing rate intervals shadowed
+		// by an allow/accept rule.
+		allowIntervalsZeroFetch := func(raw haproxyRateFetch) bool {
+			if raw.usesSlot {
+				if !trackedSlotsSoFar[raw.slot][raw.rateType] {
+					return true
+				}
+				if raw.tableName != "" && !trackedTablesSoFar[canon.canonTable(raw.tableName)][raw.rateType] {
+					return true
+				}
+				if (raw.rateType == "gpc0_rate" || raw.rateType == "gpc1_rate") && !sectionHasGPCInc[raw.rateType] {
+					return true
+				}
+				return false
+			}
+			canonTbl := canon.canonTable(raw.tableName)
+			var stored map[string]bool
+			if canonTbl != "" {
+				stored = namedStickTables[canonTbl]
+			} else {
+				stored = localStoredRates
+			}
+			if !stored[raw.rateType] {
+				return true
+			}
+			if (raw.rateType == "gpc0_rate" || raw.rateType == "gpc1_rate") && !sectionHasGPCInc[raw.rateType] {
+				return true
+			}
+			return false
+		}
+
 		hasRateEnforcedRule := false
 		for phase := 1; phase <= 4 && !hasRateEnforcedRule; phase++ {
 			phaseStopped := false
@@ -4361,11 +4855,11 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 
 				isShortCircuit := (phase == 4 && action == "allow") || (phase >= 1 && phase <= 3 && action == "accept")
 				if isShortCircuit {
-					if haproxyActionIsUnconditionallyTrue(rest, sectionACLs, defaultsACLs, canon) {
+					if haproxyActionIsUnconditionallyTrue(rest, sectionACLs, defaultsACLs, canon, streamZeroFetch) {
 						phaseStopped = true
 						break
 					}
-					for cf, ivs := range haproxyAllowRuleMatchedIntervals(rest, sectionACLs, defaultsACLs, canon) {
+					for cf, ivs := range haproxyAllowRuleMatchedIntervals(rest, sectionACLs, defaultsACLs, canon, allowIntervalsZeroFetch) {
 						merged := haproxyNormalizeIntervals(append(phaseAllowedRates[cf], ivs...))
 						phaseAllowedRates[cf] = merged
 						if haproxyIntervalsCoverAll(merged) {
@@ -4387,16 +4881,16 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 						continue
 					}
 					zeroFetch := func(raw haproxyRateFetch) bool {
-						if raw.usesSlot {
-							return raw.slot == slot || !trackedSlotsSoFar[raw.slot][raw.rateType]
+						if raw.usesSlot && raw.slot == slot {
+							return true
 						}
-						return !trackedTablesSoFar[canon.canonTable(raw.tableName)][raw.rateType]
+						return streamZeroFetch(raw)
 					}
 					if hasCond && haproxyConditionIsAlwaysFalse(polarity, condTokens, sectionACLs, defaultsACLs, canon, zeroFetch) {
 						continue
 					}
 					tbl := canon.canonTable(rawTableName)
-					isUncond := !hasCond || haproxyActionIsUnconditionallyTrue(rest, sectionACLs, defaultsACLs, canon)
+					isUncond := !hasCond || haproxyActionIsUnconditionallyTrue(rest, sectionACLs, defaultsACLs, canon, zeroFetch)
 					if isUncond {
 						boundSlots[slot] = true
 						canon.recordSlot(slot, tbl, trackKey)
@@ -4435,22 +4929,7 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 					if !trackedSlotsSoFar[slot][gpcRate] {
 						continue
 					}
-					zeroFetch := func(raw haproxyRateFetch) bool {
-						if raw.usesSlot && !trackedSlotsSoFar[raw.slot][raw.rateType] {
-							return true
-						}
-						if raw.rateType == "gpc0_rate" || raw.rateType == "gpc1_rate" {
-							if raw.usesSlot {
-								return !gpcIncSlots[raw.slot][raw.rateType]
-							}
-							return !gpcIncTables[canon.canonTable(raw.tableName)][raw.rateType]
-						}
-						if !raw.usesSlot {
-							return !trackedTablesSoFar[canon.canonTable(raw.tableName)][raw.rateType]
-						}
-						return false
-					}
-					if !haproxyActionCondIsActive(rest, sectionACLs, defaultsACLs, canon, zeroFetch) {
+					if !haproxyActionCondIsActive(rest, sectionACLs, defaultsACLs, canon, streamZeroFetch) {
 						continue
 					}
 					if gpcIncSlots[slot] == nil {
@@ -4504,7 +4983,7 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 				if len(trackedSlots) == 0 {
 					continue
 				}
-				if haproxyRuleEnforcesRateLimit(rest, trackedSlots, trackedTables, sectionACLs, defaultsACLs, canon, phaseAllowedRates) {
+				if haproxyRuleEnforcesRateLimit(rest, trackedSlots, trackedTables, sectionACLs, defaultsACLs, canon, phaseAllowedRates, streamZeroFetch) {
 					hasRateEnforcedRule = true
 					break
 				}
@@ -5094,7 +5573,7 @@ func haproxyTermConstEval(term haproxyCondTerm, sectionACLs, defaultsACLs map[st
 		if preds, ok := parseHAProxyRatePredicates(term.anonTokens); ok && len(preds) > 0 {
 			ivs := haproxyIntervalsForPreds(preds)
 			if zeroFetch != nil && zeroFetch(preds[0].fetch) {
-				matchesZero := haproxyIntervalsContain(ivs, 0)
+				matchesZero := haproxyIntervalsContainZero(ivs)
 				return matchesZero != term.negated, true
 			}
 			if haproxyIntervalsCoverAll(ivs) {
@@ -5124,7 +5603,7 @@ func haproxyTermConstEval(term haproxyCondTerm, sectionACLs, defaultsACLs map[st
 			anyZeroTrue := false
 			for _, p := range acl.ratePreds {
 				if zeroFetch != nil && zeroFetch(p.fetch) {
-					if haproxyIntervalsContain(haproxyIntervalsForPreds([]haproxyRatePredicate{p}), 0) {
+					if haproxyIntervalsContainZero(haproxyIntervalsForPreds([]haproxyRatePredicate{p})) {
 						anyZeroTrue = true
 					}
 					continue
@@ -5286,9 +5765,9 @@ func haproxyIntervalsCoverAll(in []haproxyRateInterval) bool {
 	return len(norm) == 1 && norm[0].lo == 0 && norm[0].hi == math.MaxInt
 }
 
-func haproxyIntervalsContain(in []haproxyRateInterval, val int) bool {
+func haproxyIntervalsContainZero(in []haproxyRateInterval) bool {
 	for _, iv := range in {
-		if val >= iv.lo && val <= iv.hi {
+		if iv.lo <= 0 && iv.hi >= 0 {
 			return true
 		}
 	}
@@ -5675,6 +6154,7 @@ func haproxyAllowRuleMatchedIntervals(
 	rest []string,
 	sectionACLs, defaultsACLs map[string]haproxyNamedACL,
 	canon haproxyFetchCanon,
+	zeroFetch func(haproxyRateFetch) bool,
 ) map[haproxyRateFetch][]haproxyRateInterval {
 	condIdx := -1
 	polarity := ""
@@ -5696,10 +6176,10 @@ func haproxyAllowRuleMatchedIntervals(
 	out := make(map[haproxyRateFetch][]haproxyRateInterval)
 	if polarity == "if" {
 		for _, br := range branches {
-			if dead, _ := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, nil); dead {
+			if dead, _ := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, zeroFetch); dead {
 				continue
 			}
-			for cf, ivs := range haproxyBranchGuaranteedIntervals(br, sectionACLs, defaultsACLs, canon, nil) {
+			for cf, ivs := range haproxyBranchGuaranteedIntervals(br, sectionACLs, defaultsACLs, canon, zeroFetch) {
 				out[cf] = haproxyNormalizeIntervals(append(out[cf], ivs...))
 			}
 		}
@@ -5710,7 +6190,7 @@ func haproxyAllowRuleMatchedIntervals(
 	// `complement(union_i I_i)`, every branch is guaranteed false and the rule fires.
 	var liveBounds []map[haproxyRateFetch][]haproxyRateInterval
 	for _, br := range branches {
-		dead, bounds := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, nil)
+		dead, bounds := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, zeroFetch)
 		if dead {
 			continue
 		}
@@ -5766,6 +6246,7 @@ func haproxyActionIsUnconditionallyTrue(
 	rest []string,
 	sectionACLs, defaultsACLs map[string]haproxyNamedACL,
 	canon haproxyFetchCanon,
+	zeroFetch func(haproxyRateFetch) bool,
 ) bool {
 	condIdx := -1
 	polarity := ""
@@ -5786,11 +6267,11 @@ func haproxyActionIsUnconditionallyTrue(
 	condTokens := rest[condIdx:]
 	if polarity == "unless" {
 		// `unless <cond>` is unconditionally true iff `<cond>` is always false.
-		return haproxyConditionIsAlwaysFalse("if", condTokens, sectionACLs, defaultsACLs, canon, nil)
+		return haproxyConditionIsAlwaysFalse("if", condTokens, sectionACLs, defaultsACLs, canon, zeroFetch)
 	}
 	// `if <cond>` is unconditionally true iff `<cond>` is a tautology.
 	branches := parseHAProxyCondBranches(condTokens)
-	return haproxyBranchesAreTautology(branches, sectionACLs, defaultsACLs, canon, nil)
+	return haproxyBranchesAreTautology(branches, sectionACLs, defaultsACLs, canon, zeroFetch)
 }
 
 func haproxyActionCondIsActive(
@@ -5838,6 +6319,7 @@ func haproxyPredsEnforceRate(
 	trackedSlots map[int]map[string]bool,
 	trackedTables map[string]map[string]bool,
 	canon haproxyFetchCanon,
+	zeroFetch func(haproxyRateFetch) bool,
 ) bool {
 	if len(preds) == 0 {
 		return false
@@ -5846,6 +6328,12 @@ func haproxyPredsEnforceRate(
 	for _, p := range preds {
 		if p.isAlwaysTrue() {
 			return false
+		}
+		if zeroFetch != nil && zeroFetch(p.fetch) {
+			if haproxyIntervalsContainZero(haproxyIntervalsForPreds([]haproxyRatePredicate{p})) {
+				return false
+			}
+			continue
 		}
 		cf := canon.canonicalize(p.fetch)
 		byFetch[cf] = append(byFetch[cf], p)
@@ -5858,6 +6346,9 @@ func haproxyPredsEnforceRate(
 	if !effectiveInverted {
 		// Positive trigger: any OR-clause enforcing upper bound triggers denial at high rate.
 		for _, pred := range preds {
+			if zeroFetch != nil && zeroFetch(pred.fetch) {
+				continue
+			}
 			if pred.fetch.matchesTracked(trackedSlots, trackedTables) && pred.enforcesUpperBound(false) {
 				return true
 			}
@@ -5880,6 +6371,7 @@ func haproxyTermEnforcesRate(
 	trackedTables map[string]map[string]bool,
 	sectionACLs, defaultsACLs map[string]haproxyNamedACL,
 	canon haproxyFetchCanon,
+	zeroFetch func(haproxyRateFetch) bool,
 ) bool {
 	effectiveInverted := ruleInverted != term.negated
 	if term.isAnon {
@@ -5887,7 +6379,7 @@ func haproxyTermEnforcesRate(
 		if !ok {
 			return false
 		}
-		return haproxyPredsEnforceRate(preds, effectiveInverted, trackedSlots, trackedTables, canon)
+		return haproxyPredsEnforceRate(preds, effectiveInverted, trackedSlots, trackedTables, canon, zeroFetch)
 	}
 	acl, ok := lookupHAProxyNamedACL(term.aclName, sectionACLs, defaultsACLs)
 	if !ok || len(acl.ratePreds) == 0 || acl.alwaysTrue {
@@ -5896,7 +6388,7 @@ func haproxyTermEnforcesRate(
 	if effectiveInverted && acl.hasNonRate {
 		return false
 	}
-	return haproxyPredsEnforceRate(acl.ratePreds, effectiveInverted, trackedSlots, trackedTables, canon)
+	return haproxyPredsEnforceRate(acl.ratePreds, effectiveInverted, trackedSlots, trackedTables, canon, zeroFetch)
 }
 
 func haproxyRuleEnforcesRateLimit(
@@ -5906,6 +6398,7 @@ func haproxyRuleEnforcesRateLimit(
 	sectionACLs, defaultsACLs map[string]haproxyNamedACL,
 	canon haproxyFetchCanon,
 	phaseAllowedRates map[haproxyRateFetch][]haproxyRateInterval,
+	zeroFetch func(haproxyRateFetch) bool,
 ) bool {
 	condIdx := -1
 	polarity := ""
@@ -5921,7 +6414,7 @@ func haproxyRuleEnforcesRateLimit(
 		return false
 	}
 	condTokens := ruleRest[condIdx:]
-	if haproxyConditionIsAlwaysFalse(polarity, condTokens, sectionACLs, defaultsACLs, canon, nil) {
+	if haproxyConditionIsAlwaysFalse(polarity, condTokens, sectionACLs, defaultsACLs, canon, zeroFetch) {
 		return false
 	}
 	branches := parseHAProxyCondBranches(condTokens)
@@ -5942,7 +6435,7 @@ func haproxyRuleEnforcesRateLimit(
 
 	if polarity == "if" {
 		for _, br := range branches {
-			dead, bounds := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, nil)
+			dead, bounds := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, zeroFetch)
 			if dead {
 				continue
 			}
@@ -5972,6 +6465,13 @@ func haproxyRuleEnforcesRateLimit(
 				}
 				anyReachable := false
 				for _, p := range acl.ratePreds {
+					if zeroFetch != nil && zeroFetch(p.fetch) {
+						if haproxyIntervalsContainZero(haproxyIntervalsForPreds([]haproxyRatePredicate{p})) {
+							anyReachable = true
+							break
+						}
+						continue
+					}
 					cf := canon.canonicalize(p.fetch)
 					cur, hasB := bounds[cf]
 					if !hasB {
@@ -5993,7 +6493,7 @@ func haproxyRuleEnforcesRateLimit(
 			}
 			branchEnforces := false
 			for _, term := range br {
-				if !haproxyTermEnforcesRate(term, false, trackedSlots, trackedTables, sectionACLs, defaultsACLs, canon) {
+				if !haproxyTermEnforcesRate(term, false, trackedSlots, trackedTables, sectionACLs, defaultsACLs, canon, zeroFetch) {
 					continue
 				}
 				// Verify that the term's canonical rate fetch remains unbounded above after
@@ -6014,6 +6514,9 @@ func haproxyRuleEnforcesRateLimit(
 					if !term.negated {
 						unboundedTracked := false
 						for _, p := range acl.ratePreds {
+							if zeroFetch != nil && zeroFetch(p.fetch) {
+								continue
+							}
 							if !p.fetch.matchesTracked(trackedSlots, trackedTables) || !p.enforcesUpperBound(false) {
 								continue
 							}
@@ -6069,12 +6572,12 @@ func haproxyRuleEnforcesRateLimit(
 	// Every non-dead OR-branch must become false at high rate on an unshadowed fetch.
 	enforcedBranches := 0
 	for _, br := range branches {
-		if dead, _ := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, nil); dead {
+		if dead, _ := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, zeroFetch); dead {
 			continue
 		}
 		branchEnforces := false
 		for _, term := range br {
-			if !haproxyTermEnforcesRate(term, true, trackedSlots, trackedTables, sectionACLs, defaultsACLs, canon) {
+			if !haproxyTermEnforcesRate(term, true, trackedSlots, trackedTables, sectionACLs, defaultsACLs, canon, zeroFetch) {
 				continue
 			}
 			// Check that earlier `allow`/`accept` in this phase does not shadow the high-rate
@@ -6095,6 +6598,9 @@ func haproxyRuleEnforcesRateLimit(
 					// `unless !acl` fires when `acl` is true (OR of all lines).
 					unshadowed := false
 					for _, p := range acl.ratePreds {
+						if zeroFetch != nil && zeroFetch(p.fetch) {
+							continue
+						}
 						if !p.fetch.matchesTracked(trackedSlots, trackedTables) || !p.enforcesUpperBound(false) {
 							continue
 						}
@@ -6115,15 +6621,15 @@ func haproxyRuleEnforcesRateLimit(
 						cf := canon.canonicalize(p.fetch)
 						byFetch[cf] = append(byFetch[cf], p)
 					}
-					allUnshadowed := len(byFetch) > 0
+					allUnbounded := len(byFetch) > 0
 					for cf, fPreds := range byFetch {
 						deniedIvs := haproxyComplementIntervals(haproxyIntervalsForPreds(fPreds))
 						if !unshadowedTail(cf, deniedIvs) {
-							allUnshadowed = false
+							allUnbounded = false
 							break
 						}
 					}
-					if !allUnshadowed {
+					if !allUnbounded {
 						continue
 					}
 				}
@@ -6139,6 +6645,40 @@ func haproxyRuleEnforcesRateLimit(
 }
 
 // --- Envoy Pillar 1: WAF & Rate-Limiting ---
+
+type envoyPFCIndexedEntry struct {
+	idx int
+	val *yaml.Node
+}
+
+type envoyPFCIndex struct {
+	byKey   map[string][]envoyPFCIndexedEntry
+	localRL []envoyPFCIndexedEntry
+}
+
+type envoyEdgeDocCache struct {
+	dupKeys map[*yaml.Node]bool
+	pfcIdx  map[*yaml.Node]*envoyPFCIndex
+}
+
+func (c *envoyEdgeDocCache) hasDupKeys(node *yaml.Node) bool {
+	if node == nil {
+		return false
+	}
+	if c != nil && c.dupKeys != nil {
+		if v, ok := c.dupKeys[node]; ok {
+			return v
+		}
+	}
+	v := yamlNodeHasDuplicateKeys(node)
+	if c != nil {
+		if c.dupKeys == nil {
+			c.dupKeys = make(map[*yaml.Node]bool)
+		}
+		c.dupKeys[node] = v
+	}
+	return v
+}
 
 func envoyEdgeConsumeVisit(visits *int, budgetExceeded *bool) bool {
 	if budgetExceeded != nil && *budgetExceeded {
@@ -6173,11 +6713,15 @@ func scanEnvoyEdgeHardening(relPath string, docs []*yaml.Node, exempts *fileExem
 		allowPositive := !yamlNodeHasDuplicateKeys(root)
 		active := make(map[*yaml.Node]bool)
 		activeHCM := make(map[*yaml.Node]bool)
+		docCache := &envoyEdgeDocCache{
+			dupKeys: map[*yaml.Node]bool{root: !allowPositive},
+			pfcIdx:  make(map[*yaml.Node]*envoyPFCIndex),
+		}
 		hcmIdx := 0
 		visits := 0
 		budgetExceeded := false
 		var docFP model.FilePosture
-		walkEnvoyEdgeNode(relPath, root, 0, active, activeHCM, false, "", &hcmIdx, &visits, &budgetExceeded, exempts, &docFP, isTest, allowPositive)
+		walkEnvoyEdgeNode(relPath, root, 0, active, activeHCM, false, "", &hcmIdx, &visits, &budgetExceeded, docCache, exempts, &docFP, isTest, allowPositive)
 		if budgetExceeded {
 			if hcmIdx > 0 || yamlDocHasEnvoyEdgeAST(root) {
 				anyBudgetExceeded = true
@@ -6237,12 +6781,6 @@ func isEnvoyAddressLoopback(addrNode *yaml.Node) bool {
 	}
 	ip, ok := yamlPlainStringScalar(yamlMappingValue(sock, "address"))
 	return ok && isLoopbackBindAddr(ip)
-}
-
-func isEnvoyListenerLoopback(listenerNode *yaml.Node) bool {
-	visits := 0
-	exceeded := false
-	return isEnvoyListenerLoopbackBudget(listenerNode, &visits, &exceeded)
 }
 
 func isEnvoyListenerLoopbackBudget(listenerNode *yaml.Node, visits *int, budgetExceeded *bool) bool {
@@ -6336,7 +6874,7 @@ func isEnvoyEdgeRouterFilter(f *yaml.Node) bool {
 	return false
 }
 
-func walkEnvoyEdgeNode(relPath string, node *yaml.Node, depth int, active, activeHCM map[*yaml.Node]bool, inLoopback bool, listenerName string, hcmIdx, visits *int, budgetExceeded *bool, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
+func walkEnvoyEdgeNode(relPath string, node *yaml.Node, depth int, active, activeHCM map[*yaml.Node]bool, inLoopback bool, listenerName string, hcmIdx, visits *int, budgetExceeded *bool, docCache *envoyEdgeDocCache, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
 	if node == nil || depth > maxHardeningYAMLDepth || !envoyEdgeConsumeVisit(visits, budgetExceeded) {
 		return
 	}
@@ -6346,7 +6884,7 @@ func walkEnvoyEdgeNode(relPath string, node *yaml.Node, depth int, active, activ
 		}
 		active[node.Alias] = true
 		defer delete(active, node.Alias)
-		walkEnvoyEdgeNode(relPath, node.Alias, depth+1, active, activeHCM, inLoopback, listenerName, hcmIdx, visits, budgetExceeded, exempts, fp, isTest, allowPositive)
+		walkEnvoyEdgeNode(relPath, node.Alias, depth+1, active, activeHCM, inLoopback, listenerName, hcmIdx, visits, budgetExceeded, docCache, exempts, fp, isTest, allowPositive)
 		return
 	}
 
@@ -6356,7 +6894,7 @@ func walkEnvoyEdgeNode(relPath string, node *yaml.Node, depth int, active, activ
 			if budgetExceeded != nil && *budgetExceeded {
 				return
 			}
-			walkEnvoyEdgeNode(relPath, ch, depth+1, active, activeHCM, inLoopback, listenerName, hcmIdx, visits, budgetExceeded, exempts, fp, isTest, allowPositive)
+			walkEnvoyEdgeNode(relPath, ch, depth+1, active, activeHCM, inLoopback, listenerName, hcmIdx, visits, budgetExceeded, docCache, exempts, fp, isTest, allowPositive)
 		}
 	case yaml.MappingNode:
 		// Detect Envoy listener address to avoid flagging loopback-only listeners.
@@ -6377,7 +6915,7 @@ func walkEnvoyEdgeNode(relPath string, node *yaml.Node, depth int, active, activ
 			defer delete(activeHCM, cfg)
 			if !loopback {
 				*hcmIdx++
-				inspectEnvoyHCM(relPath, *hcmIdx, curListener, node, visits, budgetExceeded, exempts, fp, isTest, allowPositive)
+				inspectEnvoyHCM(relPath, *hcmIdx, curListener, node, visits, budgetExceeded, docCache, exempts, fp, isTest, allowPositive)
 				if budgetExceeded != nil && *budgetExceeded {
 					return
 				}
@@ -6393,7 +6931,7 @@ func walkEnvoyEdgeNode(relPath string, node *yaml.Node, depth int, active, activ
 			if k != nil && k.Kind == yaml.ScalarNode && strings.EqualFold(strings.TrimSpace(k.Value), "admin") {
 				continue
 			}
-			walkEnvoyEdgeNode(relPath, v, depth+1, active, activeHCM, loopback, curListener, hcmIdx, visits, budgetExceeded, exempts, fp, isTest, allowPositive)
+			walkEnvoyEdgeNode(relPath, v, depth+1, active, activeHCM, loopback, curListener, hcmIdx, visits, budgetExceeded, docCache, exempts, fp, isTest, allowPositive)
 		}
 	case yaml.ScalarNode, yaml.AliasNode:
 	}
@@ -6431,7 +6969,7 @@ type envoyActiveProtectionFilter struct {
 	kind envoyFilterKind
 }
 
-func inspectEnvoyHCM(relPath string, idx int, listenerName string, hcmNode *yaml.Node, visits *int, budgetExceeded *bool, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
+func inspectEnvoyHCM(relPath string, idx int, listenerName string, hcmNode *yaml.Node, visits *int, budgetExceeded *bool, docCache *envoyEdgeDocCache, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
 	cfg := hcmNode
 	if tc := yamlMappingValue(hcmNode, "typed_config"); tc != nil && tc.Kind == yaml.MappingNode {
 		cfg = tc
@@ -6459,13 +6997,13 @@ func inspectEnvoyHCM(relPath string, idx int, listenerName string, hcmNode *yaml
 			if isEnvoyEdgeRouterFilter(f) {
 				break
 			}
-			if af, ok := classifyActiveEnvoyRateLimitOrWAFFilter(f); ok {
+			if af, ok := classifyActiveEnvoyRateLimitOrWAFFilter(f, docCache); ok {
 				activeFilters = append(activeFilters, af)
 			}
 		}
 	}
 
-	hasProtection := envoyHCMHasEffectiveProtection(cfg, activeFilters, visits, budgetExceeded)
+	hasProtection := envoyHCMHasEffectiveProtection(cfg, activeFilters, visits, budgetExceeded, docCache)
 	if budgetExceeded != nil && *budgetExceeded {
 		return
 	}
@@ -6517,7 +7055,7 @@ func inspectEnvoyHCM(relPath string, idx int, listenerName string, hcmNode *yaml
 	})
 }
 
-func classifyActiveEnvoyRateLimitOrWAFFilter(f *yaml.Node) (envoyActiveProtectionFilter, bool) {
+func classifyActiveEnvoyRateLimitOrWAFFilter(f *yaml.Node, docCache *envoyEdgeDocCache) (envoyActiveProtectionFilter, bool) {
 	if disabledNode := yamlMappingValue(f, "disabled"); disabledNode != nil {
 		if b, ok := extractEnvoyBoolValue(disabledNode); ok && b {
 			return envoyActiveProtectionFilter{}, false
@@ -6556,7 +7094,7 @@ func classifyActiveEnvoyRateLimitOrWAFFilter(f *yaml.Node) (envoyActiveProtectio
 		strings.Contains(typeLower, "filter.http.rate_limit.") ||
 		strings.HasSuffix(typeLower, ".ratelimit")
 	if isGlobalRL {
-		if !envoyGlobalRateLimitConfigActive(tc) {
+		if !envoyGlobalRateLimitConfigActive(tc, docCache) {
 			return envoyActiveProtectionFilter{}, false
 		}
 		if nameLower == "" {
@@ -6569,7 +7107,7 @@ func classifyActiveEnvoyRateLimitOrWAFFilter(f *yaml.Node) (envoyActiveProtectio
 		strings.Contains(typeLower, "extensions.filters.http.wasm") ||
 		strings.HasSuffix(typeLower, ".wasm")
 	if isWasm {
-		if !envoyWasmConfigActive(tc) {
+		if !envoyWasmConfigActive(tc, docCache) {
 			return envoyActiveProtectionFilter{}, false
 		}
 		if nameLower == "" {
@@ -6581,8 +7119,8 @@ func classifyActiveEnvoyRateLimitOrWAFFilter(f *yaml.Node) (envoyActiveProtectio
 	return envoyActiveProtectionFilter{}, false
 }
 
-func envoyGlobalRateLimitConfigActive(tc *yaml.Node) bool {
-	if tc == nil || tc.Kind != yaml.MappingNode || yamlNodeHasDuplicateKeys(tc) {
+func envoyGlobalRateLimitConfigActive(tc *yaml.Node, docCache *envoyEdgeDocCache) bool {
+	if tc == nil || tc.Kind != yaml.MappingNode || docCache.hasDupKeys(tc) {
 		return false
 	}
 	dom, okDom := yamlPlainStringScalar(yamlMappingValue(tc, "domain"))
@@ -6631,22 +7169,22 @@ func envoyWasmNodeFailsOpen(node *yaml.Node) bool {
 	return false
 }
 
-func envoyWasmConfigActive(tc *yaml.Node) bool {
-	if tc == nil || tc.Kind != yaml.MappingNode || yamlNodeHasDuplicateKeys(tc) {
+func envoyWasmConfigActive(tc *yaml.Node, docCache *envoyEdgeDocCache) bool {
+	if tc == nil || tc.Kind != yaml.MappingNode || docCache.hasDupKeys(tc) {
 		return false
 	}
 	if envoyWasmNodeFailsOpen(tc) {
 		return false
 	}
 	cfg := resolveYAMLAlias(yamlMappingValue(tc, "config"))
-	if cfg == nil || cfg.Kind != yaml.MappingNode || len(cfg.Content) == 0 || yamlNodeHasDuplicateKeys(cfg) {
+	if cfg == nil || cfg.Kind != yaml.MappingNode || len(cfg.Content) == 0 || docCache.hasDupKeys(cfg) {
 		return false
 	}
 	if envoyWasmNodeFailsOpen(cfg) {
 		return false
 	}
 	for _, k := range []string{"vm_config", "vmConfig"} {
-		if vm := resolveYAMLAlias(yamlMappingValue(cfg, k)); vm != nil && vm.Kind == yaml.MappingNode && len(vm.Content) > 0 && !yamlNodeHasDuplicateKeys(vm) {
+		if vm := resolveYAMLAlias(yamlMappingValue(cfg, k)); vm != nil && vm.Kind == yaml.MappingNode && len(vm.Content) > 0 && !docCache.hasDupKeys(vm) {
 			return true
 		}
 	}
@@ -6770,16 +7308,16 @@ func envoyRouteHasGlobalRateLimits(vh, route *yaml.Node, ignoreVHRateLimits bool
 	return vhHasRL
 }
 
-func envoyPerFilterEntryIgnoresVHRateLimits(entry *yaml.Node, visits *int, budgetExceeded *bool) bool {
-	return envoyPerFilterEntryIgnoresVHRateLimitsDepth(entry, 0, visits, budgetExceeded)
+func envoyPerFilterEntryIgnoresVHRateLimits(entry *yaml.Node, visits *int, budgetExceeded *bool, docCache *envoyEdgeDocCache) bool {
+	return envoyPerFilterEntryIgnoresVHRateLimitsDepth(entry, 0, visits, budgetExceeded, docCache)
 }
 
-func envoyPerFilterEntryIgnoresVHRateLimitsDepth(entry *yaml.Node, depth int, visits *int, budgetExceeded *bool) bool {
+func envoyPerFilterEntryIgnoresVHRateLimitsDepth(entry *yaml.Node, depth int, visits *int, budgetExceeded *bool, docCache *envoyEdgeDocCache) bool {
 	if depth > maxHardeningYAMLDepth || !envoyEdgeConsumeVisit(visits, budgetExceeded) {
 		return true
 	}
 	entry = resolveYAMLAlias(entry)
-	if entry == nil || entry.Kind != yaml.MappingNode || len(entry.Content) == 0 || yamlNodeHasDuplicateKeys(entry) {
+	if entry == nil || entry.Kind != yaml.MappingNode || len(entry.Content) == 0 || docCache.hasDupKeys(entry) {
 		return false
 	}
 	typeLower := ""
@@ -6788,11 +7326,11 @@ func envoyPerFilterEntryIgnoresVHRateLimitsDepth(entry *yaml.Node, depth int, vi
 	}
 	if envoyIsTypedStructType(typeLower) {
 		val := resolveYAMLAlias(yamlMappingValue(entry, "value"))
-		return envoyPerFilterEntryIgnoresVHRateLimitsDepth(val, depth+1, visits, budgetExceeded)
+		return envoyPerFilterEntryIgnoresVHRateLimitsDepth(val, depth+1, visits, budgetExceeded, docCache)
 	}
 	if envoyIsFilterConfigType(typeLower) {
 		inner := resolveYAMLAlias(yamlMappingValue(entry, "config"))
-		return envoyPerFilterEntryIgnoresVHRateLimitsDepth(inner, depth+1, visits, budgetExceeded)
+		return envoyPerFilterEntryIgnoresVHRateLimitsDepth(inner, depth+1, visits, budgetExceeded, docCache)
 	}
 	for _, key := range []string{"vh_rate_limits", "vhRateLimits"} {
 		if vNode := yamlMappingValue(entry, key); vNode != nil {
@@ -6843,11 +7381,18 @@ func envoyWeightedClusterIsZeroWeight(cl *yaml.Node) bool {
 }
 
 func envoyTypedPerFilterConfigStrict(node *yaml.Node) (pfc *yaml.Node, invalid bool) {
+	return envoyTypedPerFilterConfigStrictBudget(node, nil, nil, nil)
+}
+
+func envoyTypedPerFilterConfigStrictBudget(node *yaml.Node, docCache *envoyEdgeDocCache, visits *int, budgetExceeded *bool) (pfc *yaml.Node, invalid bool) {
 	if node == nil || node.Kind != yaml.MappingNode {
 		return nil, false
 	}
 	count := 0
 	for i := 0; i+1 < len(node.Content); i += 2 {
+		if !envoyEdgeConsumeVisit(visits, budgetExceeded) {
+			return nil, true
+		}
 		k := resolveYAMLAlias(node.Content[i])
 		if k == nil || k.Kind != yaml.ScalarNode {
 			continue
@@ -6858,7 +7403,7 @@ func envoyTypedPerFilterConfigStrict(node *yaml.Node) (pfc *yaml.Node, invalid b
 			if val == nil || isYAMLNullScalar(val) {
 				continue
 			}
-			if val.Kind != yaml.MappingNode || yamlNodeHasDuplicateKeys(val) {
+			if val.Kind != yaml.MappingNode || docCache.hasDupKeys(val) {
 				return nil, true
 			}
 			pfc = val
@@ -6870,7 +7415,7 @@ func envoyTypedPerFilterConfigStrict(node *yaml.Node) (pfc *yaml.Node, invalid b
 	return pfc, false
 }
 
-func envoyHCMHasEffectiveProtection(cfg *yaml.Node, activeFilters []envoyActiveProtectionFilter, visits *int, budgetExceeded *bool) bool {
+func envoyHCMHasEffectiveProtection(cfg *yaml.Node, activeFilters []envoyActiveProtectionFilter, visits *int, budgetExceeded *bool, docCache *envoyEdgeDocCache) bool {
 	if len(activeFilters) == 0 {
 		return false
 	}
@@ -6882,8 +7427,8 @@ func envoyHCMHasEffectiveProtection(cfg *yaml.Node, activeFilters []envoyActiveP
 	var vhosts *yaml.Node
 	if rc != nil && rc.Kind == yaml.MappingNode {
 		var rcInvalid bool
-		rcPFC, rcInvalid = envoyTypedPerFilterConfigStrict(rc)
-		if rcInvalid {
+		rcPFC, rcInvalid = envoyTypedPerFilterConfigStrictBudget(rc, docCache, visits, budgetExceeded)
+		if rcInvalid || (budgetExceeded != nil && *budgetExceeded) {
 			return false
 		}
 		vhosts = yamlMappingValue(rc, "virtual_hosts")
@@ -6896,13 +7441,20 @@ func envoyHCMHasEffectiveProtection(cfg *yaml.Node, activeFilters []envoyActiveP
 		// route-level rate_limits; require an active local_ratelimit or wasm filter not disabled
 		// at route_config.typed_per_filter_config.
 		for _, af := range activeFilters {
+			if !envoyEdgeConsumeVisit(visits, budgetExceeded) {
+				return false
+			}
 			if af.kind == envoyFilterGlobalRateLimit {
 				continue
 			}
-			if entries := lookupEnvoyPerFilterEntries(rcPFC, af); len(entries) > 0 {
+			entries := lookupEnvoyPerFilterEntries(rcPFC, af, docCache, visits, budgetExceeded)
+			if budgetExceeded != nil && *budgetExceeded {
+				return false
+			}
+			if len(entries) > 0 {
 				disabled := false
 				for _, entry := range entries {
-					if envoyPerFilterEntryDisables(entry, af.kind, visits, budgetExceeded) {
+					if envoyPerFilterEntryDisables(entry, af.kind, visits, budgetExceeded, docCache) {
 						disabled = true
 						break
 					}
@@ -6927,13 +7479,13 @@ func envoyHCMHasEffectiveProtection(cfg *yaml.Node, activeFilters []envoyActiveP
 		if vh == nil || vh.Kind != yaml.MappingNode {
 			continue
 		}
-		vhPFC, vhInvalid := envoyTypedPerFilterConfigStrict(vh)
-		if vhInvalid {
+		vhPFC, vhInvalid := envoyTypedPerFilterConfigStrictBudget(vh, docCache, visits, budgetExceeded)
+		if vhInvalid || (budgetExceeded != nil && *budgetExceeded) {
 			return false
 		}
 		routes := yamlMappingValue(vh, "routes")
 		if routes == nil || routes.Kind != yaml.SequenceNode || len(routes.Content) == 0 {
-			if !envoyAnyFilterProtectsRoute(activeFilters, vh, nil, rcPFC, vhPFC, nil, nil, visits, budgetExceeded) {
+			if !envoyAnyFilterProtectsRoute(activeFilters, vh, nil, rcPFC, vhPFC, nil, nil, visits, budgetExceeded, docCache) {
 				return false
 			}
 			continue
@@ -6946,8 +7498,8 @@ func envoyHCMHasEffectiveProtection(cfg *yaml.Node, activeFilters []envoyActiveP
 			if r == nil || r.Kind != yaml.MappingNode {
 				continue
 			}
-			rPFC, rInvalid := envoyTypedPerFilterConfigStrict(r)
-			if rInvalid {
+			rPFC, rInvalid := envoyTypedPerFilterConfigStrictBudget(r, docCache, visits, budgetExceeded)
+			if rInvalid || (budgetExceeded != nil && *budgetExceeded) {
 				return false
 			}
 			// Inspect every non-zero-weight cluster in route.weighted_clusters.clusters[] for per-filter disables.
@@ -6971,11 +7523,11 @@ func envoyHCMHasEffectiveProtection(cfg *yaml.Node, activeFilters []envoyActiveP
 								continue
 							}
 							checkedCluster = true
-							clPFC, clInvalid := envoyTypedPerFilterConfigStrict(cl)
-							if clInvalid {
+							clPFC, clInvalid := envoyTypedPerFilterConfigStrictBudget(cl, docCache, visits, budgetExceeded)
+							if clInvalid || (budgetExceeded != nil && *budgetExceeded) {
 								return false
 							}
-							if !envoyAnyFilterProtectsRoute(activeFilters, vh, r, rcPFC, vhPFC, rPFC, clPFC, visits, budgetExceeded) {
+							if !envoyAnyFilterProtectsRoute(activeFilters, vh, r, rcPFC, vhPFC, rPFC, clPFC, visits, budgetExceeded, docCache) {
 								return false
 							}
 						}
@@ -6983,7 +7535,7 @@ func envoyHCMHasEffectiveProtection(cfg *yaml.Node, activeFilters []envoyActiveP
 				}
 			}
 			if !checkedCluster {
-				if !envoyAnyFilterProtectsRoute(activeFilters, vh, r, rcPFC, vhPFC, rPFC, nil, visits, budgetExceeded) {
+				if !envoyAnyFilterProtectsRoute(activeFilters, vh, r, rcPFC, vhPFC, rPFC, nil, visits, budgetExceeded, docCache) {
 					return false
 				}
 			}
@@ -6992,28 +7544,33 @@ func envoyHCMHasEffectiveProtection(cfg *yaml.Node, activeFilters []envoyActiveP
 	return true
 }
 
-func envoyAnyFilterProtectsRoute(activeFilters []envoyActiveProtectionFilter, vh, route, rcPFC, vhPFC, routePFC, clusterPFC *yaml.Node, visits *int, budgetExceeded *bool) bool {
+func envoyAnyFilterProtectsRoute(activeFilters []envoyActiveProtectionFilter, vh, route, rcPFC, vhPFC, routePFC, clusterPFC *yaml.Node, visits *int, budgetExceeded *bool, docCache *envoyEdgeDocCache) bool {
 	if budgetExceeded != nil && *budgetExceeded {
 		return false
 	}
-	for _, pfc := range []*yaml.Node{rcPFC, vhPFC, routePFC, clusterPFC} {
-		if pfc != nil && yamlNodeHasDuplicateKeys(pfc) {
+	for _, af := range activeFilters {
+		if !envoyEdgeConsumeVisit(visits, budgetExceeded) {
 			return false
 		}
-	}
-	for _, af := range activeFilters {
 		disabled := false
 		ignoreVHRL := false
 		for _, pfc := range []*yaml.Node{rcPFC, vhPFC, routePFC, clusterPFC} {
-			if entries := lookupEnvoyPerFilterEntries(pfc, af); len(entries) > 0 {
+			if pfc == nil {
+				continue
+			}
+			entries := lookupEnvoyPerFilterEntries(pfc, af, docCache, visits, budgetExceeded)
+			if budgetExceeded != nil && *budgetExceeded {
+				return false
+			}
+			if len(entries) > 0 {
 				levelDisables := false
 				levelIgnoresVHRL := false
 				for _, entry := range entries {
-					if envoyPerFilterEntryDisables(entry, af.kind, visits, budgetExceeded) {
+					if envoyPerFilterEntryDisables(entry, af.kind, visits, budgetExceeded, docCache) {
 						levelDisables = true
 						break
 					}
-					if af.kind == envoyFilterGlobalRateLimit && envoyPerFilterEntryIgnoresVHRateLimits(entry, visits, budgetExceeded) {
+					if af.kind == envoyFilterGlobalRateLimit && envoyPerFilterEntryIgnoresVHRateLimits(entry, visits, budgetExceeded, docCache) {
 						levelIgnoresVHRL = true
 					}
 				}
@@ -7040,23 +7597,104 @@ func envoyAnyFilterProtectsRoute(activeFilters []envoyActiveProtectionFilter, vh
 	return false
 }
 
-func lookupEnvoyPerFilterEntries(pfc *yaml.Node, af envoyActiveProtectionFilter) []*yaml.Node {
-	if pfc == nil || pfc.Kind != yaml.MappingNode {
-		return nil
+func buildEnvoyPFCIndex(pfc *yaml.Node, visits *int, budgetExceeded *bool) (*envoyPFCIndex, bool) {
+	idx := &envoyPFCIndex{
+		byKey: make(map[string][]envoyPFCIndexedEntry, len(pfc.Content)/2),
 	}
-	var out []*yaml.Node
 	for i := 0; i+1 < len(pfc.Content); i += 2 {
+		if !envoyEdgeConsumeVisit(visits, budgetExceeded) {
+			return nil, false
+		}
 		k := resolveYAMLAlias(pfc.Content[i])
 		if k == nil || k.Kind != yaml.ScalarNode {
 			continue
 		}
 		kl := strings.ToLower(strings.TrimSpace(k.Value))
-		if kl == af.name ||
-			(af.kind == envoyFilterLocalRateLimit && (strings.Contains(kl, "local_ratelimit") || strings.Contains(kl, "localratelimit"))) ||
-			(af.kind == envoyFilterGlobalRateLimit && kl == "envoy.filters.http.ratelimit") ||
-			(af.kind == envoyFilterWasmWAF && kl == "envoy.filters.http.wasm") {
-			out = append(out, resolveYAMLAlias(pfc.Content[i+1]))
+		entry := envoyPFCIndexedEntry{idx: i, val: resolveYAMLAlias(pfc.Content[i+1])}
+		idx.byKey[kl] = append(idx.byKey[kl], entry)
+		if strings.Contains(kl, "local_ratelimit") || strings.Contains(kl, "localratelimit") {
+			idx.localRL = append(idx.localRL, entry)
 		}
+	}
+	return idx, true
+}
+
+func lookupEnvoyPerFilterEntries(pfc *yaml.Node, af envoyActiveProtectionFilter, docCache *envoyEdgeDocCache, visits *int, budgetExceeded *bool) []*yaml.Node {
+	if pfc == nil || pfc.Kind != yaml.MappingNode || (budgetExceeded != nil && *budgetExceeded) {
+		return nil
+	}
+	var idx *envoyPFCIndex
+	if docCache != nil && docCache.pfcIdx != nil {
+		idx = docCache.pfcIdx[pfc]
+	}
+	if idx == nil {
+		var ok bool
+		idx, ok = buildEnvoyPFCIndex(pfc, visits, budgetExceeded)
+		if !ok {
+			return nil
+		}
+		if docCache != nil {
+			if docCache.pfcIdx == nil {
+				docCache.pfcIdx = make(map[*yaml.Node]*envoyPFCIndex)
+			}
+			docCache.pfcIdx[pfc] = idx
+		}
+	}
+
+	exact := idx.byKey[af.name]
+	var extra []envoyPFCIndexedEntry
+	switch af.kind {
+	case envoyFilterLocalRateLimit:
+		extra = idx.localRL
+	case envoyFilterGlobalRateLimit:
+		if af.name != "envoy.filters.http.ratelimit" {
+			extra = idx.byKey["envoy.filters.http.ratelimit"]
+		}
+	case envoyFilterWasmWAF:
+		if af.name != "envoy.filters.http.wasm" {
+			extra = idx.byKey["envoy.filters.http.wasm"]
+		}
+	case envoyFilterNone:
+	}
+	if len(exact) == 0 && len(extra) == 0 {
+		return nil
+	}
+	if len(extra) == 0 {
+		out := make([]*yaml.Node, len(exact))
+		for i, e := range exact {
+			out[i] = e.val
+		}
+		return out
+	}
+	if len(exact) == 0 {
+		out := make([]*yaml.Node, len(extra))
+		for i, e := range extra {
+			out[i] = e.val
+		}
+		return out
+	}
+	// Merge two index-sorted slices in original document order without duplicate entries.
+	out := make([]*yaml.Node, 0, len(exact)+len(extra))
+	ei, xi := 0, 0
+	for ei < len(exact) && xi < len(extra) {
+		switch {
+		case exact[ei].idx < extra[xi].idx:
+			out = append(out, exact[ei].val)
+			ei++
+		case extra[xi].idx < exact[ei].idx:
+			out = append(out, extra[xi].val)
+			xi++
+		default:
+			out = append(out, exact[ei].val)
+			ei++
+			xi++
+		}
+	}
+	for ; ei < len(exact); ei++ {
+		out = append(out, exact[ei].val)
+	}
+	for ; xi < len(extra); xi++ {
+		out = append(out, extra[xi].val)
 	}
 	return out
 }
@@ -7073,16 +7711,16 @@ func envoyIsFilterConfigType(typeLower string) bool {
 		strings.Contains(typeLower, "route.v2.filterconfig")
 }
 
-func envoyPerFilterEntryDisables(entry *yaml.Node, kind envoyFilterKind, visits *int, budgetExceeded *bool) bool {
-	return envoyPerFilterEntryDisablesDepth(entry, "", kind, 0, visits, budgetExceeded)
+func envoyPerFilterEntryDisables(entry *yaml.Node, kind envoyFilterKind, visits *int, budgetExceeded *bool, docCache *envoyEdgeDocCache) bool {
+	return envoyPerFilterEntryDisablesDepth(entry, "", kind, 0, visits, budgetExceeded, docCache)
 }
 
-func envoyPerFilterEntryDisablesDepth(entry *yaml.Node, effectiveType string, kind envoyFilterKind, depth int, visits *int, budgetExceeded *bool) bool {
+func envoyPerFilterEntryDisablesDepth(entry *yaml.Node, effectiveType string, kind envoyFilterKind, depth int, visits *int, budgetExceeded *bool, docCache *envoyEdgeDocCache) bool {
 	if depth > maxHardeningYAMLDepth || !envoyEdgeConsumeVisit(visits, budgetExceeded) {
 		return true
 	}
 	entry = resolveYAMLAlias(entry)
-	if entry == nil || entry.Kind != yaml.MappingNode || len(entry.Content) == 0 || yamlNodeHasDuplicateKeys(entry) {
+	if entry == nil || entry.Kind != yaml.MappingNode || len(entry.Content) == 0 || docCache.hasDupKeys(entry) {
 		return true
 	}
 	typeLower := strings.ToLower(strings.TrimSpace(effectiveType))
@@ -7098,7 +7736,7 @@ func envoyPerFilterEntryDisablesDepth(entry *yaml.Node, effectiveType string, ki
 		if val == nil || val.Kind != yaml.MappingNode || len(val.Content) == 0 {
 			return true
 		}
-		return envoyPerFilterEntryDisablesDepth(val, typeURL, kind, depth+1, visits, budgetExceeded)
+		return envoyPerFilterEntryDisablesDepth(val, typeURL, kind, depth+1, visits, budgetExceeded, docCache)
 	}
 	if dNode := yamlMappingValue(entry, "disabled"); dNode != nil {
 		if b, ok := extractEnvoyBoolValue(dNode); ok && b {
@@ -7115,12 +7753,12 @@ func envoyPerFilterEntryDisablesDepth(entry *yaml.Node, effectiveType string, ki
 			innerType = strings.ToLower(strings.TrimSpace(t))
 		}
 		if envoyIsFilterConfigType(innerType) || envoyIsTypedStructType(innerType) {
-			return envoyPerFilterEntryDisablesDepth(inner, "", kind, depth+1, visits, budgetExceeded)
+			return envoyPerFilterEntryDisablesDepth(inner, "", kind, depth+1, visits, budgetExceeded, docCache)
 		}
 		if kind == envoyFilterLocalRateLimit && !envoyLocalRateLimitConfigActive(inner) {
 			return true
 		}
-		return envoyPerFilterEntryDisablesDepth(inner, "", kind, depth+1, visits, budgetExceeded)
+		return envoyPerFilterEntryDisablesDepth(inner, "", kind, depth+1, visits, budgetExceeded, docCache)
 	}
 	switch kind {
 	case envoyFilterLocalRateLimit:
@@ -8630,21 +9268,68 @@ func scanCFNYAMLEdgeHardening(relPath string, docs []*yaml.Node, exempts *fileEx
 	scanCFNYAMLEdgeHardeningWithResourceTypes(relPath, docs, nil, exempts, fp, isTest)
 }
 
+func cfnResNodeHasEdgeTarget(resNode *yaml.Node) bool {
+	if resNode == nil || resNode.Kind != yaml.MappingNode {
+		return false
+	}
+	for i := 0; i+1 < len(resNode.Content); i += 2 {
+		rb := resolveYAMLAlias(resNode.Content[i+1])
+		if rb == nil || rb.Kind != yaml.MappingNode {
+			continue
+		}
+		tv, ok := yamlPlainStringScalar(yamlMappingValue(rb, "Type"))
+		if !ok {
+			continue
+		}
+		switch {
+		case strings.EqualFold(tv, "AWS::WAFv2::WebACLAssociation"),
+			strings.EqualFold(tv, "AWS::ElasticLoadBalancingV2::LoadBalancer"),
+			strings.EqualFold(tv, "AWS::CloudFront::Distribution"),
+			strings.EqualFold(tv, "AWS::ApiGateway::Stage"),
+			strings.EqualFold(tv, "AWS::ApiGatewayV2::Stage"):
+			return true
+		}
+	}
+	return false
+}
+
 func scanCFNYAMLEdgeHardeningWithResourceTypes(relPath string, docs []*yaml.Node, extraResTypes map[string]string, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) {
-	for _, doc := range docs {
+	type docResult struct {
+		findings   []model.Finding
+		controls   []string
+		hasMissing bool
+	}
+	var results []docResult
+	anyBudgetExceeded := false
+
+	for docIdx, doc := range docs {
 		root := unwrapYAMLDocument(doc)
 		if root == nil || root.Kind != yaml.MappingNode {
 			continue
 		}
-		docAllowPositive := !yamlNodeHasDuplicateKeys(root)
 		resNode := yamlMappingValue(root, "Resources")
-		if resNode == nil || resNode.Kind != yaml.MappingNode {
+		if resNode == nil || resNode.Kind != yaml.MappingNode || !cfnResNodeHasEdgeTarget(resNode) {
 			continue
 		}
-		docWAFACLs := collectCFNDocWAFACLs(root)
-		docMappings := collectCFNDocMappingsWithExtraResources(root, extraResTypes)
-		docWAFTargets := collectCFNDocWAFTargets(root, docWAFACLs, docMappings)
-		for i := 0; i+1 < len(resNode.Content); i += 2 {
+		docAllowPositive := !yamlNodeHasDuplicateKeys(root)
+		budget := &cfnEdgeBudget{
+			dupCache: map[*yaml.Node]bool{root: !docAllowPositive},
+		}
+		docWAFACLs := collectCFNDocWAFACLs(root, docAllowPositive, budget)
+		var docMappings *cfnDocMappings
+		var docWAFTargets map[string]bool
+		if !budget.isExceeded() {
+			docMappings = collectCFNDocMappingsWithExtraResources(root, extraResTypes, budget)
+		}
+		if !budget.isExceeded() {
+			docWAFTargets = collectCFNDocWAFTargets(root, docAllowPositive, docWAFACLs, docMappings, budget)
+		}
+
+		var docFP model.FilePosture
+		for i := 0; i+1 < len(resNode.Content) && !budget.isExceeded(); i += 2 {
+			if !budget.consume() {
+				break
+			}
 			resKeyNode := resolveYAMLAlias(resNode.Content[i])
 			resName := ""
 			if resKeyNode != nil {
@@ -8669,10 +9354,13 @@ func scanCFNYAMLEdgeHardeningWithResourceTypes(relPath string, docs []*yaml.Node
 				if yamlMappingValue(resBody, "Condition") == nil && allowPositive && props != nil {
 					resArn := yamlMappingValue(props, "ResourceArn")
 					webACL := yamlMappingValue(props, "WebACLArn")
-					if yamlHasNonEmptyValue(resArn) && !cfnYAMLNodeHasIfIntrinsic(resArn, 0) &&
-						!cfnYAMLNodeHasNoValue(resArn, 0) && cfnHasValidWebACLNodeInDoc(webACL, docWAFACLs, docMappings) {
-						target := canonicalCFNYAMLNodeTarget(resArn, 0)
-						fp.Hardening.AddWAFControl("cfn-waf-assoc:" + resName + ":" + target)
+					if yamlHasNonEmptyValue(resArn) && !cfnYAMLNodeHasIfIntrinsic(resArn, 0, budget) &&
+						!cfnYAMLNodeHasNoValue(resArn, 0, budget) && cfnHasValidWebACLNodeInDoc(webACL, docWAFACLs, docMappings, budget) &&
+						!budget.isExceeded() {
+						target := canonicalCFNYAMLNodeTarget(resArn, 0, budget)
+						if !budget.isExceeded() {
+							docFP.Hardening.AddWAFControl("cfn-waf-assoc:" + resName + ":" + target)
+						}
 					}
 				}
 
@@ -8687,14 +9375,14 @@ func scanCFNYAMLEdgeHardeningWithResourceTypes(relPath string, docs []*yaml.Node
 				}
 				if docWAFTargets[strings.ToLower(resName)] {
 					if allowPositive {
-						fp.Hardening.AddWAFControl("cfn-waf:" + resName)
+						docFP.Hardening.AddWAFControl("cfn-waf:" + resName)
 					}
 					continue
 				}
-				fp.Hardening.HasMissingWAFOrRateLimit = true
+				docFP.Hardening.HasMissingWAFOrRateLimit = true
 				exempt, exemptNote := lookupExemptionLines(exempts, lineNo, resKeyNode.Line)
 				safeRes := sanitizeFindingText(resName)
-				fp.Findings = append(fp.Findings, model.Finding{
+				docFP.Findings = append(docFP.Findings, model.Finding{
 					Fingerprint: policy.Fingerprint(policy.RuleHardeningWAF, relPath, "cfn-alb-waf:"+resName),
 					RuleID:      policy.RuleHardeningWAF,
 					File:        relPath,
@@ -8718,16 +9406,19 @@ func scanCFNYAMLEdgeHardeningWithResourceTypes(relPath string, docs []*yaml.Node
 						webACL = yamlMappingValue(props, "WebACLId")
 					}
 				}
-				if cfnHasValidWebACLNodeInDoc(webACL, docWAFACLs, docMappings) {
+				if cfnHasValidWebACLNodeInDoc(webACL, docWAFACLs, docMappings, budget) && !budget.isExceeded() {
 					if allowPositive {
-						fp.Hardening.AddWAFControl("cfn-waf:" + resName)
+						docFP.Hardening.AddWAFControl("cfn-waf:" + resName)
 					}
 					continue
 				}
-				fp.Hardening.HasMissingWAFOrRateLimit = true
+				if budget.isExceeded() {
+					break
+				}
+				docFP.Hardening.HasMissingWAFOrRateLimit = true
 				exempt, exemptNote := lookupExemptionLines(exempts, lineNo, resKeyNode.Line)
 				safeRes := sanitizeFindingText(resName)
-				fp.Findings = append(fp.Findings, model.Finding{
+				docFP.Findings = append(docFP.Findings, model.Finding{
 					Fingerprint: policy.Fingerprint(policy.RuleHardeningWAF, relPath, "cfn-cloudfront-waf:"+resName),
 					RuleID:      policy.RuleHardeningWAF,
 					File:        relPath,
@@ -8742,18 +9433,21 @@ func scanCFNYAMLEdgeHardeningWithResourceTypes(relPath string, docs []*yaml.Node
 				})
 
 			case strings.EqualFold(typeVal, "AWS::ApiGateway::Stage"), strings.EqualFold(typeVal, "AWS::ApiGatewayV2::Stage"):
-				hasThrottle := cfnStageHasThrottle(props)
+				hasThrottle := cfnStageHasThrottle(props, budget)
+				if budget.isExceeded() {
+					break
+				}
 				if hasThrottle || docWAFTargets[strings.ToLower(resName)] {
 					if allowPositive {
-						fp.Hardening.AddWAFControl("cfn-waf:" + resName)
+						docFP.Hardening.AddWAFControl("cfn-waf:" + resName)
 					}
 					continue
 				}
-				fp.Hardening.HasMissingWAFOrRateLimit = true
+				docFP.Hardening.HasMissingWAFOrRateLimit = true
 				exempt, exemptNote := lookupExemptionLines(exempts, lineNo, resKeyNode.Line)
 				safeType := sanitizeFindingText(typeVal)
 				safeRes := sanitizeFindingText(resName)
-				fp.Findings = append(fp.Findings, model.Finding{
+				docFP.Findings = append(docFP.Findings, model.Finding{
 					Fingerprint: policy.Fingerprint(policy.RuleHardeningWAF, relPath, "cfn-apigw-stage-waf:"+resName),
 					RuleID:      policy.RuleHardeningWAF,
 					File:        relPath,
@@ -8768,15 +9462,59 @@ func scanCFNYAMLEdgeHardeningWithResourceTypes(relPath string, docs []*yaml.Node
 				})
 			}
 		}
+
+		if budget.isExceeded() {
+			anyBudgetExceeded = true
+			lineNo := maxLine(root.Line, 1)
+			exempt, exemptNote := lookupExemptionLines(exempts, lineNo, lineNo)
+			results = append(results, docResult{
+				hasMissing: true,
+				findings: []model.Finding{{
+					Fingerprint: policy.Fingerprint(policy.RuleHardeningWAF, relPath, fmt.Sprintf("cfn-yaml-budget-exceeded:%d", docIdx+1)),
+					RuleID:      policy.RuleHardeningWAF,
+					File:        relPath,
+					Line:        lineNo,
+					Message:     fmt.Sprintf("CloudFormation YAML document #%d exceeds maximum node traversal budget (%d visits); failing closed on WAF/rate-limiting verification", docIdx+1, maxScannerYAMLNodeVisits),
+					Remediation: "Remove deeply nested or exponentially expanding YAML anchors/aliases so CloudFormation WAF and throttling resources can be statically verified.",
+					Severity:    model.SeverityError,
+					Posture:     model.PostureQuantumVulnerable,
+					Exempted:    exempt,
+					ExemptNote:  exemptNote,
+					IsTest:      isTest,
+				}},
+			})
+			continue
+		}
+
+		results = append(results, docResult{
+			findings:   docFP.Findings,
+			controls:   docFP.Hardening.WAFControls,
+			hasMissing: docFP.Hardening.HasMissingWAFOrRateLimit,
+		})
+	}
+
+	for _, r := range results {
+		fp.Findings = append(fp.Findings, r.findings...)
+		if r.hasMissing {
+			fp.Hardening.HasMissingWAFOrRateLimit = true
+		}
+		if !anyBudgetExceeded {
+			for _, ctrl := range r.controls {
+				fp.Hardening.AddWAFControl(ctrl)
+			}
+		}
 	}
 }
 
-func cfnStageHasThrottle(props *yaml.Node) bool {
-	if props == nil || props.Kind != yaml.MappingNode {
+func cfnStageHasThrottle(props *yaml.Node, budget *cfnEdgeBudget) bool {
+	if props == nil || props.Kind != yaml.MappingNode || !budget.consume() {
 		return false
 	}
 	if ms := yamlMappingValue(props, "MethodSettings"); ms != nil && ms.Kind == yaml.SequenceNode {
 		for _, elem := range ms.Content {
+			if !budget.consume() {
+				return false
+			}
 			m := resolveYAMLAlias(elem)
 			if m == nil || m.Kind != yaml.MappingNode {
 				continue

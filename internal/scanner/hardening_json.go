@@ -919,6 +919,7 @@ func normalizeYAML12VersionDirective(src []byte) ([]byte, bool) {
 		if inDirectiveZone {
 			switch {
 			case len(trimmed) == 0 || trimmed[0] == '#':
+			case isYAMLDocEndLine(line):
 			case bytes.HasPrefix(line, []byte("%YAML")):
 				if major, minor, minorIdx, ok := parseYAMLVersionDirective(line); ok && major == "1" && minor == "2" {
 					if out == nil {
@@ -1041,9 +1042,8 @@ func stripLeadingYAMLCommentsAndDocMarker(src []byte) ([]byte, int) {
 		return nil, skippedLines
 	}
 
-	// Strip optional trailing YAML document end marker `...` and `#` comments outside JSON strings.
+	// Strip optional trailing YAML document end marker(s) `...` and `#` comments outside JSON strings.
 	trimmedEnd := bytes.TrimRight(rest, " \t\r\n")
-	sawDocEnd := false
 	for len(trimmedEnd) > 0 {
 		lastNL := bytes.LastIndexByte(trimmedEnd, '\n')
 		var tail []byte
@@ -1052,17 +1052,16 @@ func stripLeadingYAMLCommentsAndDocMarker(src []byte) ([]byte, int) {
 		} else {
 			tail = trimmedEnd[lastNL+1:]
 		}
-		cleanTail, strippedComment := stripTrailingYAMLCommentOutsideJSONString(tail)
-		tt := bytes.TrimSpace(cleanTail)
-		if len(tt) == 0 {
+		if isYAMLDocEndLine(tail) {
 			if lastNL < 0 {
 				return nil, skippedLines
 			}
 			trimmedEnd = bytes.TrimRight(trimmedEnd[:lastNL], " \t\r\n")
 			continue
 		}
-		if !sawDocEnd && bytes.HasPrefix(tail, []byte("...")) && bytes.Equal(tt, []byte("...")) {
-			sawDocEnd = true
+		cleanTail, strippedComment := stripTrailingYAMLCommentOutsideJSONString(tail)
+		tt := bytes.TrimSpace(cleanTail)
+		if len(tt) == 0 {
 			if lastNL < 0 {
 				return nil, skippedLines
 			}

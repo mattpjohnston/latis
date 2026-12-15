@@ -313,8 +313,8 @@ static_resources:
 		if msg := scanner.VerifyFileRemediation("envoy/edge_bomb_head.yaml", []byte(cleanWeakEdge), []byte(headEdgeBomb), wafRules, pol); msg == "" {
 			t.Fatal("expected VerifyFileRemediation to reject Envoy WAF head YAML alias bomb fail-closed")
 		}
-		if msg := scanner.VerifyFileRemediation("envoy/edge_bomb_base.yaml", []byte(baseEdgeBomb), []byte(cleanStrictEdge), wafRules, pol); !strings.Contains(msg, "traversal budget") {
-			t.Fatalf("expected VerifyFileRemediation to reject Envoy WAF base YAML alias bomb with traversal budget error, got: %q", msg)
+		if msg := scanner.VerifyFileRemediation("envoy/edge_bomb_base.yaml", []byte(baseEdgeBomb), []byte(cleanStrictEdge), wafRules, pol); msg != "" {
+			t.Fatalf("expected VerifyFileRemediation to allow remediating Envoy WAF base YAML alias bomb to clean strict config, got: %q", msg)
 		}
 		if elapsed := time.Since(start); elapsed > 5*time.Second {
 			t.Fatalf("Envoy WAF alias bomb verification took too long: %s", elapsed)
@@ -355,8 +355,8 @@ static_resources:
 		if msg := scanner.VerifyFileRemediation("envoy/access_bomb_head.yaml", []byte(cleanWeakMTLS), []byte(headAccessBomb), accessRules, pol); msg == "" {
 			t.Fatal("expected VerifyFileRemediation to reject Envoy access head YAML alias bomb fail-closed")
 		}
-		if msg := scanner.VerifyFileRemediation("envoy/access_bomb_base.yaml", []byte(baseAccessBomb), []byte(cleanStrictMTLS), accessRules, pol); !strings.Contains(msg, "traversal budget") {
-			t.Fatalf("expected VerifyFileRemediation to reject Envoy access base YAML alias bomb with traversal budget error, got: %q", msg)
+		if msg := scanner.VerifyFileRemediation("envoy/access_bomb_base.yaml", []byte(baseAccessBomb), []byte(cleanStrictMTLS), accessRules, pol); msg != "" {
+			t.Fatalf("expected VerifyFileRemediation to allow remediating Envoy access base YAML alias bomb to clean strict config, got: %q", msg)
 		}
 		if elapsed := time.Since(start); elapsed > 5*time.Second {
 			t.Fatalf("Envoy access alias bomb verification took too long: %s", elapsed)
@@ -382,8 +382,11 @@ static_resources:
 			fmt.Fprintf(&nestedBomb, "                  b%d: &tc%d [*tc%d, *tc%d]\n", i, i, i-1, i-1)
 		}
 		start = time.Now()
-		if msg := scanner.VerifyFileRemediation("envoy/nested_tls_bomb_base.yaml", []byte(nestedBomb.String()), []byte(cleanStrictMTLS), accessRules, pol); !strings.Contains(msg, "traversal budget") {
-			t.Fatalf("expected VerifyFileRemediation to reject nested DownstreamTlsContext alias bomb with traversal budget error, got: %q", msg)
+		if msg := scanner.VerifyFileRemediation("envoy/nested_tls_bomb_head.yaml", []byte(cleanWeakMTLS), []byte(nestedBomb.String()), accessRules, pol); msg == "" {
+			t.Fatal("expected VerifyFileRemediation to reject nested DownstreamTlsContext head alias bomb fail-closed")
+		}
+		if msg := scanner.VerifyFileRemediation("envoy/nested_tls_bomb_base.yaml", []byte(nestedBomb.String()), []byte(cleanStrictMTLS), accessRules, pol); msg != "" {
+			t.Fatalf("expected VerifyFileRemediation to allow remediating nested DownstreamTlsContext base alias bomb to clean strict config, got: %q", msg)
 		}
 		if elapsed := time.Since(start); elapsed > 5*time.Second {
 			t.Fatalf("nested DownstreamTlsContext alias bomb verification took too long: %s", elapsed)

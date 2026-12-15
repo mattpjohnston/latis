@@ -476,10 +476,10 @@ func normalizeTLSTarget(raw string) (string, string) {
 		return "", ""
 	}
 	if host, port, err := net.SplitHostPort(target); err == nil {
+		if strings.TrimSpace(host) == "" {
+			return "", ""
+		}
 		if port == "" {
-			if host == "" {
-				return "", ""
-			}
 			return net.JoinHostPort(host, "443"), host
 		}
 		return target, host
@@ -487,6 +487,9 @@ func normalizeTLSTarget(raw string) (string, string) {
 	bare := target
 	if strings.HasPrefix(bare, "[") && strings.HasSuffix(bare, "]") {
 		bare = bare[1 : len(bare)-1]
+		if strings.TrimSpace(bare) == "" {
+			return "", ""
+		}
 	}
 	if addr, err := netip.ParseAddr(bare); err == nil {
 		normHost := addr.String()

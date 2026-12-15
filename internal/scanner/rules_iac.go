@@ -145,37 +145,48 @@ func yamlMappingValue(mapping *yaml.Node, wantKey string) *yaml.Node {
 }
 
 // yamlNodeHasDuplicateKeys reports whether any YAML mapping within node contains duplicate keys,
-// failing closed (returning true) if the per-call node-visit budget is exceeded.
+// failing closed (returning true) if alias/revisit traversal exceeds the per-call visit budget.
 func yamlNodeHasDuplicateKeys(node *yaml.Node) bool {
 	visits := 0
-	hasDup, _ := walkYAMLDupKeys(node, make(map[*yaml.Node]bool), make(map[*yaml.Node]bool), &visits, 0)
+	hasDup, _ := walkYAMLDupKeys(node, make(map[*yaml.Node]bool), make(map[*yaml.Node]bool), make(map[*yaml.Node]bool), &visits, 0)
 	return hasDup
 }
 
-func walkYAMLDupKeys(node *yaml.Node, active, verifiedClean map[*yaml.Node]bool, visits *int, depth int) (hasDup, truncated bool) {
+func walkYAMLDupKeys(node *yaml.Node, active, verifiedClean, seenPhysical map[*yaml.Node]bool, visits *int, depth int) (hasDup, truncated bool) {
 	if node == nil {
 		return false, false
 	}
 	if depth > 64 {
 		return false, true
 	}
-	*visits++
-	if *visits > maxScannerYAMLNodeVisits {
-		return true, false
-	}
-	if verifiedClean[node] {
-		return false, false
-	}
-	if node.Kind == yaml.AliasNode && node.Alias != nil {
-		if active[node] || active[node.Alias] {
-			return false, true
+	if node.Kind == yaml.AliasNode {
+		if node.Alias == nil {
+			return false, false
 		}
 		if verifiedClean[node.Alias] {
 			return false, false
 		}
+		*visits++
+		if *visits > maxScannerYAMLNodeVisits {
+			return true, false
+		}
+		if active[node] || active[node.Alias] {
+			return false, true
+		}
 		active[node] = true
 		defer delete(active, node)
-		return walkYAMLDupKeys(node.Alias, active, verifiedClean, visits, depth+1)
+		return walkYAMLDupKeys(node.Alias, active, verifiedClean, seenPhysical, visits, depth+1)
+	}
+	if verifiedClean[node] {
+		return false, false
+	}
+	if seenPhysical[node] {
+		*visits++
+		if *visits > maxScannerYAMLNodeVisits {
+			return true, false
+		}
+	} else if node.Kind == yaml.DocumentNode || node.Kind == yaml.SequenceNode || node.Kind == yaml.MappingNode {
+		seenPhysical[node] = true
 	}
 	switch node.Kind {
 	case yaml.DocumentNode, yaml.SequenceNode:
@@ -185,7 +196,7 @@ func walkYAMLDupKeys(node *yaml.Node, active, verifiedClean map[*yaml.Node]bool,
 		active[node] = true
 		defer delete(active, node)
 		for _, ch := range node.Content {
-			dup, trunc := walkYAMLDupKeys(ch, active, verifiedClean, visits, depth+1)
+			dup, trunc := walkYAMLDupKeys(ch, active, verifiedClean, seenPhysical, visits, depth+1)
 			if dup {
 				return true, false
 			}
@@ -212,7 +223,7 @@ func walkYAMLDupKeys(node *yaml.Node, active, verifiedClean map[*yaml.Node]bool,
 				}
 				seen[key] = true
 			}
-			dup, trunc := walkYAMLDupKeys(node.Content[i+1], active, verifiedClean, visits, depth+1)
+			dup, trunc := walkYAMLDupKeys(node.Content[i+1], active, verifiedClean, seenPhysical, visits, depth+1)
 			if dup {
 				return true, false
 			}
@@ -223,7 +234,9 @@ func walkYAMLDupKeys(node *yaml.Node, active, verifiedClean map[*yaml.Node]bool,
 		if !truncated {
 			verifiedClean[node] = true
 		}
-	case yaml.ScalarNode, yaml.AliasNode:
+	case yaml.ScalarNode:
+		verifiedClean[node] = true
+	case yaml.AliasNode:
 	}
 	return false, truncated
 }
