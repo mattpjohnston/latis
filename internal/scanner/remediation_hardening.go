@@ -203,8 +203,8 @@ func nginxLocationCanonicalKey(args []string) string {
 func collectNginxServerActiveLocs(serverBlock crossplane.Directives) (map[string]int, bool) {
 	activeLocs := make(map[string]int)
 	hasBlockedCatchAll := false
-	var walkLocs func(list crossplane.Directives, topLevel bool)
-	walkLocs = func(list crossplane.Directives, topLevel bool) {
+	var walkLocs func(list crossplane.Directives, inheritedDenyAll bool, topLevel bool)
+	walkLocs = func(list crossplane.Directives, inheritedDenyAll bool, topLevel bool) {
 		for _, ch := range list {
 			if ch == nil || ch.IsComment() || !ch.IsBlock() {
 				continue
@@ -212,7 +212,7 @@ func collectNginxServerActiveLocs(serverBlock crossplane.Directives) (map[string
 			if !strings.EqualFold(ch.Directive, "location") {
 				continue
 			}
-			blocked := nginxLocationIsBlockedOrInternal(ch.Block)
+			blocked, effectiveDenyAll := nginxLocationBlockStatus(ch.Block, inheritedDenyAll)
 			if topLevel && isNginxCatchAllLocation(ch.Args) && blocked {
 				hasBlockedCatchAll = true
 			}
@@ -220,11 +220,13 @@ func collectNginxServerActiveLocs(serverBlock crossplane.Directives) (map[string
 				if key := nginxLocationCanonicalKey(ch.Args); key != "" {
 					activeLocs[key]++
 				}
-				walkLocs(ch.Block, false)
 			}
+			// Always recurse into nested location blocks; Nginx does not inherit `return`/`internal`
+			// and only inherits `deny all` when the nested location defines no `allow`/`deny` rules.
+			walkLocs(ch.Block, effectiveDenyAll, false)
 		}
 	}
-	walkLocs(serverBlock, true)
+	walkLocs(serverBlock, false, true)
 	return activeLocs, hasBlockedCatchAll
 }
 
@@ -335,14 +337,60 @@ func extractNginxPublicServers(rootDirs crossplane.Directives) []nginxPublicServ
 	return out
 }
 
-func extractNginxSensitiveLocations(rootDirs crossplane.Directives) (locCounts map[string]int, weakVerifyCount, strictVerifyCount int) {
-	locCounts = make(map[string]int)
-	directStrictVerify := 0
-	effectiveStrictServers := 0
-	hasServerBlock := nginxBlockHasServer(rootDirs)
-	var walk func(list crossplane.Directives, inherited nginxAuthState, inServer, isServerBody, srvHasSSL bool)
-	walk = func(list crossplane.Directives, inherited nginxAuthState, inServer, isServerBody, srvHasSSL bool) {
+type nginxAccessServerIdentity struct {
+	serverNamesKey          string
+	portsKey                string
+	hasStrictSSL            bool
+	hasDirectWeakVerify     bool
+	inheritedHTTPWeakVerify bool
+	effectiveStrictVerify   bool
+}
+
+type nginxAccessInventory struct {
+	locCounts                   map[string]int
+	hasServerBlock              bool
+	hasHTTPWeakVerify           bool
+	hasHTTPWeakOrOptionalVerify bool
+	directWeakVerify            int
+	directStrictVerify          int
+	servers                     []nginxAccessServerIdentity
+}
+
+func extractNginxServerIdentityKeys(serverBlock crossplane.Directives) (serverNamesKey, portsKey string) {
+	nameSet := make(map[string]bool)
+	portSet := make(map[string]bool)
+	for _, ch := range serverBlock {
+		if ch == nil || ch.IsComment() || ch.IsBlock() {
+			continue
+		}
+		switch strings.ToLower(ch.Directive) {
+		case "listen":
+			if len(ch.Args) > 0 {
+				portSet[extractNginxListenPort(ch.Args[0])] = true
+			}
+		case "server_name":
+			for _, arg := range ch.Args {
+				if trimmed := strings.ToLower(strings.TrimSpace(arg)); trimmed != "" {
+					nameSet[trimmed] = true
+				}
+			}
+		}
+	}
+	if len(portSet) == 0 {
+		portSet["80"] = true
+	}
+	return strings.Join(sortedMapKeys(nameSet), ","), strings.Join(sortedMapKeys(portSet), ",")
+}
+
+func extractNginxAccessInventory(rootDirs crossplane.Directives) nginxAccessInventory {
+	inv := nginxAccessInventory{
+		locCounts:      make(map[string]int),
+		hasServerBlock: nginxBlockHasServer(rootDirs),
+	}
+	var walk func(list crossplane.Directives, inherited nginxAuthState, inServer bool, srvIdx int, inheritedHTTPWeak bool)
+	walk = func(list crossplane.Directives, inherited nginxAuthState, inServer bool, srvIdx int, inheritedHTTPWeak bool) {
 		scopeState := inherited.applyScope(list)
+		scopeHTTPWeak := inheritedHTTPWeak
 		for _, d := range list {
 			if d == nil || d.IsComment() || d.IsBlock() {
 				continue
@@ -350,17 +398,31 @@ func extractNginxSensitiveLocations(rootDirs crossplane.Directives) (locCounts m
 			if strings.EqualFold(d.Directive, "ssl_verify_client") && len(d.Args) > 0 {
 				switch strings.ToLower(strings.TrimSpace(d.Args[0])) {
 				case "on":
-					// In server-less fragments, only credit `ssl_verify_client on` when SSL is enabled.
-					if !hasServerBlock && scopeState.sslOn {
-						directStrictVerify++
+					if !inServer {
+						scopeHTTPWeak = false
+					}
+					if !inv.hasServerBlock && scopeState.sslOn {
+						inv.directStrictVerify++
 					}
 				case "off", "optional_no_ca":
-					weakVerifyCount++
+					if inServer {
+						if srvIdx >= 0 && srvIdx < len(inv.servers) {
+							inv.servers[srvIdx].hasDirectWeakVerify = true
+						}
+					} else {
+						scopeHTTPWeak = true
+						inv.hasHTTPWeakVerify = true
+						inv.hasHTTPWeakOrOptionalVerify = true
+						if !inv.hasServerBlock {
+							inv.directWeakVerify++
+						}
+					}
+				case "optional":
+					if !inServer {
+						inv.hasHTTPWeakOrOptionalVerify = true
+					}
 				}
 			}
-		}
-		if isServerBody && scopeState.effectiveSSLVerifyClient(srvHasSSL) {
-			effectiveStrictServers++
 		}
 		for _, d := range list {
 			if d == nil || d.IsComment() || !d.IsBlock() {
@@ -368,30 +430,33 @@ func extractNginxSensitiveLocations(rootDirs crossplane.Directives) (locCounts m
 			}
 			switch strings.ToLower(d.Directive) {
 			case "http":
-				walk(d.Block, scopeState, false, false, false)
+				walk(d.Block, scopeState, false, -1, scopeHTTPWeak)
 			case "server":
 				hasSSL := nginxServerHasStrictSSL(d.Block, scopeState.sslOn)
-				walk(d.Block, scopeState, true, true, hasSSL)
+				namesKey, portsKey := extractNginxServerIdentityKeys(d.Block)
+				srvState := scopeState.applyScope(d.Block)
+				idx := len(inv.servers)
+				inv.servers = append(inv.servers, nginxAccessServerIdentity{
+					serverNamesKey:          namesKey,
+					portsKey:                portsKey,
+					hasStrictSSL:            hasSSL,
+					inheritedHTTPWeakVerify: scopeHTTPWeak,
+					effectiveStrictVerify:   srvState.effectiveSSLVerifyClient(hasSSL),
+				})
+				walk(d.Block, scopeState, true, idx, scopeHTTPWeak)
 			case "location":
 				locPath := extractNginxLocationPath(d.Args)
 				if isSensitiveEndpointPath(locPath) {
-					locCounts[strings.ToLower(strings.TrimSpace(locPath))]++
+					inv.locCounts[strings.ToLower(strings.TrimSpace(locPath))]++
 				}
-				walk(d.Block, scopeState, inServer, false, srvHasSSL)
+				walk(d.Block, scopeState, inServer, srvIdx, scopeHTTPWeak)
 			default:
-				walk(d.Block, scopeState, inServer, false, srvHasSSL)
+				walk(d.Block, scopeState, inServer, srvIdx, scopeHTTPWeak)
 			}
 		}
 	}
-	walk(rootDirs, nginxAuthState{}, false, false, false)
-	if hasServerBlock {
-		// When server blocks exist, count per-server effective strict verification exclusively
-		// so adding `http { ssl_verify_client on; }` cannot double-count alongside an SSL server.
-		strictVerifyCount = effectiveStrictServers
-	} else {
-		strictVerifyCount = directStrictVerify
-	}
-	return locCounts, weakVerifyCount, strictVerifyCount
+	walk(rootDirs, nginxAuthState{}, false, -1, false)
+	return inv
 }
 
 func verifyNginxHardeningIdentity(rel string, baseBytes, headBytes []byte, ruleSet map[model.RuleID]bool) string {
@@ -457,15 +522,110 @@ func verifyNginxHardeningIdentity(rel string, baseBytes, headBytes []byte, ruleS
 	}
 
 	if ruleSet[policy.RuleHardeningAccess] {
-		baseLocs, baseWeakVerify, baseStrictVerify := extractNginxSensitiveLocations(baseDirs)
-		headLocs, _, headStrictVerify := extractNginxSensitiveLocations(headDirs)
-		for _, loc := range sortedCountMapKeys(baseLocs) {
-			if headLocs[loc] < baseLocs[loc] {
+		baseInv := extractNginxAccessInventory(baseDirs)
+		headInv := extractNginxAccessInventory(headDirs)
+		for _, loc := range sortedCountMapKeys(baseInv.locCounts) {
+			if headInv.locCounts[loc] < baseInv.locCounts[loc] {
 				return fmt.Sprintf("%s dropped sensitive Nginx location %q instead of adding authentication during remediation", rel, loc)
 			}
 		}
-		if baseWeakVerify > 0 && headStrictVerify < baseStrictVerify+baseWeakVerify {
-			return fmt.Sprintf("%s removed weak `ssl_verify_client` directive instead of enabling `ssl_verify_client on` during remediation", rel)
+		baseHasWeakVerify := baseInv.hasHTTPWeakVerify || baseInv.directWeakVerify > 0
+		for _, bs := range baseInv.servers {
+			if bs.hasDirectWeakVerify {
+				baseHasWeakVerify = true
+				break
+			}
+		}
+		if baseHasWeakVerify {
+			if !baseInv.hasServerBlock {
+				if headInv.hasHTTPWeakOrOptionalVerify || headInv.directWeakVerify > 0 {
+					return fmt.Sprintf("%s still has weak `ssl_verify_client` directive after remediation", rel)
+				}
+				headStrictCount := headInv.directStrictVerify
+				if headInv.hasServerBlock {
+					headStrictCount = 0
+					for _, hs := range headInv.servers {
+						if hs.effectiveStrictVerify {
+							headStrictCount++
+						}
+					}
+				}
+				if headStrictCount < baseInv.directStrictVerify+baseInv.directWeakVerify {
+					return fmt.Sprintf("%s removed weak `ssl_verify_client` directive instead of enabling `ssl_verify_client on` during remediation", rel)
+				}
+			} else {
+				if baseInv.hasHTTPWeakVerify && headInv.hasHTTPWeakOrOptionalVerify {
+					return fmt.Sprintf("%s still has weak or optional `http`-level `ssl_verify_client` directive after remediation", rel)
+				}
+				var reqNamed, reqUnnamed []nginxAccessServerIdentity
+				for _, bs := range baseInv.servers {
+					requiresStrict := bs.effectiveStrictVerify || bs.hasDirectWeakVerify || (bs.hasStrictSSL && bs.inheritedHTTPWeakVerify)
+					if !requiresStrict {
+						continue
+					}
+					if bs.serverNamesKey != "" {
+						reqNamed = append(reqNamed, bs)
+					} else {
+						reqUnnamed = append(reqUnnamed, bs)
+					}
+				}
+				used := make([]bool, len(headInv.servers))
+				matchStrictHeadServer := func(bs nginxAccessServerIdentity, matchName bool) (int, bool) {
+					// First prefer exact port match (required for already-SSL servers).
+					for i, hs := range headInv.servers {
+						if used[i] || !hs.effectiveStrictVerify || hs.portsKey != bs.portsKey {
+							continue
+						}
+						if matchName && hs.serverNamesKey != bs.serverNamesKey {
+							continue
+						}
+						return i, true
+					}
+					// If the base server had direct weak `ssl_verify_client` without strict SSL
+					// (e.g., `listen 80; ssl_verify_client off;`), allow remediation that upgrades
+					// its listener port to SSL (e.g., `listen 443 ssl; ssl_verify_client on;`).
+					if !bs.hasStrictSSL && bs.hasDirectWeakVerify {
+						for i, hs := range headInv.servers {
+							if used[i] || !hs.effectiveStrictVerify {
+								continue
+							}
+							if matchName && hs.serverNamesKey != bs.serverNamesKey {
+								continue
+							}
+							return i, true
+						}
+					}
+					return -1, false
+				}
+				for _, bs := range reqNamed {
+					idx, matched := matchStrictHeadServer(bs, true)
+					if !matched {
+						return fmt.Sprintf("%s removed weak `ssl_verify_client` on Nginx server %q (ports %s) instead of enabling `ssl_verify_client on` during remediation", rel, bs.serverNamesKey, bs.portsKey)
+					}
+					used[idx] = true
+				}
+				for _, bs := range reqUnnamed {
+					idx, matched := matchStrictHeadServer(bs, false)
+					if !matched {
+						return fmt.Sprintf("%s removed weak `ssl_verify_client` on unnamed Nginx server (ports %s) instead of enabling `ssl_verify_client on` during remediation", rel, bs.portsKey)
+					}
+					used[idx] = true
+				}
+				if len(reqNamed) == 0 && len(reqUnnamed) == 0 {
+					// Base only had `http`-level weak `ssl_verify_client` with no SSL servers:
+					// require head to establish at least one strict mTLS server (cannot simply delete `off`).
+					anyStrict := false
+					for _, hs := range headInv.servers {
+						if hs.effectiveStrictVerify {
+							anyStrict = true
+							break
+						}
+					}
+					if !anyStrict {
+						return fmt.Sprintf("%s removed weak `ssl_verify_client` directive instead of enabling `ssl_verify_client on` during remediation", rel)
+					}
+				}
+			}
 		}
 	}
 
@@ -665,7 +825,7 @@ func extractEnvoyEdgeInventory(docs []*yaml.Node) envoyEdgeInventory {
 			continue
 		}
 		active := make(map[*yaml.Node]bool)
-		visitedHCM := make(map[*yaml.Node]bool)
+		activeHCM := make(map[*yaml.Node]bool)
 		var walk func(node *yaml.Node, depth int, inLoopback bool, listenerName string)
 		walk = func(node *yaml.Node, depth int, inLoopback bool, listenerName string) {
 			if node == nil || depth > maxHardeningYAMLDepth {
@@ -694,8 +854,9 @@ func extractEnvoyEdgeInventory(docs []*yaml.Node) envoyEdgeInventory {
 						curListener = strings.ToLower(strings.TrimSpace(lname))
 					}
 				}
-				if cfg := envoyEdgeHCMConfigNode(node); cfg != nil && !visitedHCM[cfg] {
-					visitedHCM[cfg] = true
+				if cfg := envoyEdgeHCMConfigNode(node); cfg != nil && !activeHCM[cfg] {
+					activeHCM[cfg] = true
+					defer delete(activeHCM, cfg)
 					if !loopback {
 						inv.totalPublicHCMs++
 						if curListener != "" {
@@ -732,6 +893,52 @@ type envoyAccessInventory struct {
 	allNamedListenersWithWeak map[string]bool
 }
 
+func envoyInventoryNodeHasAcceptUntrusted(node *yaml.Node, active map[*yaml.Node]bool, depth int) bool {
+	if node == nil || depth > maxHardeningYAMLDepth {
+		return false
+	}
+	if node.Kind == yaml.AliasNode && node.Alias != nil {
+		if active[node.Alias] {
+			return false
+		}
+		active[node.Alias] = true
+		defer delete(active, node.Alias)
+		return envoyInventoryNodeHasAcceptUntrusted(node.Alias, active, depth+1)
+	}
+	switch node.Kind {
+	case yaml.DocumentNode, yaml.SequenceNode:
+		for _, ch := range node.Content {
+			if envoyInventoryNodeHasAcceptUntrusted(ch, active, depth+1) {
+				return true
+			}
+		}
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			k := resolveYAMLAlias(node.Content[i])
+			v := resolveYAMLAlias(node.Content[i+1])
+			if k != nil && k.Kind == yaml.ScalarNode {
+				switch strings.ToLower(strings.TrimSpace(k.Value)) {
+				case "trust_chain_verification", "trustchainverification":
+					if iv, ok := yamlPlainIntScalar(v); ok && iv == 1 {
+						return true
+					}
+					if sv, ok := yamlPlainStringScalar(v); ok {
+						trimmed := strings.TrimSpace(sv)
+						if strings.EqualFold(trimmed, "accept_untrusted") || trimmed == "1" {
+							return true
+						}
+					}
+				}
+			}
+			if envoyInventoryNodeHasAcceptUntrusted(v, active, depth+1) {
+				return true
+			}
+		}
+	case yaml.ScalarNode, yaml.AliasNode:
+	}
+	return false
+}
+
 func extractEnvoyAccessInventory(docs []*yaml.Node) envoyAccessInventory {
 	inv := envoyAccessInventory{
 		weakNamedListeners:        make(map[string]bool),
@@ -745,7 +952,7 @@ func extractEnvoyAccessInventory(docs []*yaml.Node) envoyAccessInventory {
 		}
 		allowPositive := !yamlNodeHasDuplicateKeys(root)
 		active := make(map[*yaml.Node]bool)
-		visitedHCM := make(map[*yaml.Node]bool)
+		activeHCM := make(map[*yaml.Node]bool)
 		var walk func(node *yaml.Node, depth int, listenerName string)
 		walk = func(node *yaml.Node, depth int, listenerName string) {
 			if node == nil || depth > maxHardeningYAMLDepth {
@@ -774,7 +981,8 @@ func extractEnvoyAccessInventory(docs []*yaml.Node) envoyAccessInventory {
 				}
 				if reqNode := findEnvoyRequireClientCert(node); reqNode != nil {
 					if reqVal, ok := extractEnvoyBoolValue(reqNode); ok {
-						if reqVal {
+						acceptsUntrusted := envoyInventoryNodeHasAcceptUntrusted(node, make(map[*yaml.Node]bool), 0)
+						if reqVal && !acceptsUntrusted {
 							if allowPositive {
 								inv.totalStrictMTLS++
 								if curListener != "" {
@@ -793,20 +1001,22 @@ func extractEnvoyAccessInventory(docs []*yaml.Node) envoyAccessInventory {
 				// Restrict auth filter inventory strictly to effective `http_filters` inside an Envoy HCM,
 				// mirroring walkEnvoyAccessNode without early-returning before traversing child nodes.
 				if isEnvoyHCMNode(node) {
-					if cfg := envoyHCMConfigNode(node); cfg != nil && !visitedHCM[cfg] {
-						visitedHCM[cfg] = true
+					if cfg := envoyHCMConfigNode(node); cfg != nil && !activeHCM[cfg] {
+						activeHCM[cfg] = true
+						defer delete(activeHCM, cfg)
 						if allowPositive {
 							httpFilters := yamlMappingValue(cfg, "http_filters")
 							if httpFilters == nil {
 								httpFilters = yamlMappingValue(cfg, "httpFilters")
 							}
 							if httpFilters != nil && httpFilters.Kind == yaml.SequenceNode {
+								hcmCredited := false
 								for _, elem := range httpFilters.Content {
 									f := resolveYAMLAlias(elem)
 									if f == nil || f.Kind != yaml.MappingNode {
 										continue
 									}
-									if isEnvoyEdgeRouterFilter(f) {
+									if isEnvoyAuthTerminalRouterFilter(f) {
 										break
 									}
 									authKind := envoyAuthFilterKind(f)
@@ -815,10 +1025,13 @@ func extractEnvoyAccessInventory(docs []*yaml.Node) envoyAccessInventory {
 									}
 									filterName, _ := yamlPlainStringScalar(yamlMappingValue(f, "name"))
 									filterName = strings.ToLower(strings.TrimSpace(filterName))
-									if !envoyHCMAuthFilterEffective(cfg, filterName, authKind) {
+									if !envoyHCMAuthFilterEffectiveForNode(cfg, f, filterName, authKind) {
 										continue
 									}
-									inv.totalAuthFilters++
+									if !hcmCredited {
+										inv.totalAuthFilters++
+										hcmCredited = true
+									}
 									if curListener != "" {
 										inv.protectedNamedListeners[curListener] = true
 									}
@@ -1123,25 +1336,27 @@ type tfIAMSubPolicyInfo struct {
 }
 
 type tfHardeningBlockInfo struct {
-	addr                    string
-	blkType                 string
-	resType                 string
-	resName                 string
-	startLine               int
-	endLine                 int
-	countIsZero             bool
-	unconditional           bool
-	isInternalLB            bool
-	isInternalGCPBackend    bool
-	hasIngressRule          bool
-	hasIAMPolicyContent     bool
-	hasPositiveWAF          bool
-	hasPositiveAccess       bool
-	hasPositiveAPI          bool
-	referencedSGNames       map[string]bool
-	referencedIAMPolicyDocs map[string]bool
-	rolePolicies            map[string]tfIAMSubPolicyInfo
-	resolvedDynInlineItems  map[string][]tfIAMSubPolicyInfo
+	addr                     string
+	blkType                  string
+	resType                  string
+	resName                  string
+	startLine                int
+	endLine                  int
+	countIsZero              bool
+	unconditional            bool
+	isInternalLB             bool
+	isInternalGCPBackend     bool
+	hasIngressRule           bool
+	hasIAMPolicyContent      bool
+	hasPositiveWAF           bool
+	hasPositiveAccess        bool
+	hasPositiveAPI           bool
+	referencedSGNames        map[string]bool
+	referencedIAMPolicyDocs  map[string]bool
+	rolePolicies             map[string]tfIAMSubPolicyInfo
+	resolvedDynInlineItems   map[string][]tfIAMSubPolicyInfo
+	unnamedInlinePolicyCount int
+	dynInlineCount           int
 }
 
 func hclExtractTFResourceRef(
@@ -1312,7 +1527,7 @@ func extractTFHardeningBlocks(rel string, src []byte, externalWAFIdx *hardeningW
 			if scheme, ok := hclBodyFirstStaticString(blkBody, lang, src, "load_balancing_scheme"); ok && strings.HasPrefix(strings.ToUpper(scheme), "INTERNAL") {
 				info.isInternalGCPBackend = true
 			}
-			if !info.isInternalGCPBackend && (hclBodyHasUnconditionalNonEmptyScalarAttr(blkBody, lang, src, "security_policy", localExprs, fileVars) || hclBodyHasUnconditionalNonEmptyScalarAttr(blkBody, lang, src, "edge_security_policy", localExprs, fileVars)) && blockAllowPositive {
+			if !info.isInternalGCPBackend && (hclBodyHasUnconditionalGCPCloudArmorPolicyAttr(blkBody, lang, src, "security_policy", localExprs, fileVars) || hclBodyHasUnconditionalGCPCloudArmorPolicyAttr(blkBody, lang, src, "edge_security_policy", localExprs, fileVars)) && blockAllowPositive {
 				tmpFP.Hardening.HasWAFOrRateLimit = true
 			}
 		case blkType == "resource" && resType == "cloudflare_zone_settings_override":
@@ -1369,6 +1584,7 @@ func extractTFHardeningBlocks(rel string, src []byte, externalWAFIdx *hardeningW
 					dynInlineBlks = append(dynInlineBlks, dyn)
 				}
 			}
+			info.dynInlineCount = len(dynInlineBlks)
 			info.hasIAMPolicyContent = hclBodyHasNonEmptyAttr(blkBody, lang, src, "assume_role_policy") || len(inlineBlks) > 0 || len(dynInlineBlks) > 0
 			info.referencedIAMPolicyDocs = collectHCLAttrTFRefs(blkBody, "assume_role_policy", lang, src, localExprs, "data", "aws_iam_policy_document", "json", info.referencedIAMPolicyDocs)
 
@@ -1560,6 +1776,8 @@ func extractTFHardeningBlocks(rel string, src []byte, externalWAFIdx *hardeningW
 				inlineKey := fmt.Sprintf("inline_policy[%d]", subIdx)
 				if inName, ok := hclBodyFirstStaticString(subBody, lang, src, "name"); ok && inName != "" {
 					inlineKey = "inline_policy." + inName
+				} else {
+					info.unnamedInlinePolicyCount++
 				}
 				var inFP model.FilePosture
 				scanTFIAMPolicyAttr(rel, resType+"."+resName+"."+inlineKey, "tf-iam-strict:"+resType+"."+resName+"."+inlineKey, int(sub.StartPoint().Row)+1, subBody, "policy", lang, src, scope, emptyExempts, &inFP, false, roleAllowPositive)
@@ -1593,17 +1811,33 @@ func extractTFHardeningBlocks(rel string, src []byte, externalWAFIdx *hardeningW
 	return out
 }
 
-func tfHasPositiveStandaloneIngressForSG(headBlocks map[string]tfHardeningBlockInfo, sgName string) bool {
-	for _, blk := range headBlocks {
-		if blk.blkType == "resource" &&
-			(blk.resType == "aws_security_group_rule" || blk.resType == "aws_vpc_security_group_ingress_rule") &&
-			blk.unconditional && !blk.countIsZero &&
-			blk.hasIngressRule && blk.hasPositiveAccess &&
-			blk.referencedSGNames[sgName] {
-			return true
+func tfIsStrictStandaloneIngressForSG(blk tfHardeningBlockInfo, sgName string) bool {
+	return blk.blkType == "resource" &&
+		(blk.resType == "aws_security_group_rule" || blk.resType == "aws_vpc_security_group_ingress_rule") &&
+		blk.unconditional && !blk.countIsZero &&
+		blk.hasIngressRule && blk.hasPositiveAccess &&
+		blk.referencedSGNames[sgName]
+}
+
+func tfHasNewPositiveStandaloneIngressForSG(baseBlocks, headBlocks map[string]tfHardeningBlockInfo, sgName string) bool {
+	baseCount := 0
+	for _, blk := range baseBlocks {
+		if tfIsStrictStandaloneIngressForSG(blk, sgName) {
+			baseCount++
 		}
 	}
-	return false
+	headCount := 0
+	hasNewlyAdded := false
+	for addr, blk := range headBlocks {
+		if !tfIsStrictStandaloneIngressForSG(blk, sgName) {
+			continue
+		}
+		headCount++
+		if _, existedInBase := baseBlocks[addr]; !existedInBase {
+			hasNewlyAdded = true
+		}
+	}
+	return hasNewlyAdded && headCount > baseCount
 }
 
 func tfReferencesStrictIAMPolicyDocNames(headBlocks map[string]tfHardeningBlockInfo, docNames map[string]bool) bool {
@@ -1685,7 +1919,7 @@ func verifyTerraformHardeningIdentity(rel string, baseBytes, headBytes []byte, b
 		if rules[policy.RuleHardeningAccess] {
 			switch bBlk.resType {
 			case "aws_security_group":
-				if bBlk.hasIngressRule && !hBlk.hasIngressRule && !tfHasPositiveStandaloneIngressForSG(headBlocks, bBlk.resName) {
+				if bBlk.hasIngressRule && !hBlk.hasIngressRule && !tfHasNewPositiveStandaloneIngressForSG(baseBlocks, headBlocks, bBlk.resName) {
 					return fmt.Sprintf("%s stripped ingress rules from Terraform %s instead of restricting CIDRs during remediation", rel, addr)
 				}
 			case "aws_security_group_rule":
@@ -1702,37 +1936,60 @@ func verifyTerraformHardeningIdentity(rel string, baseBytes, headBytes []byte, b
 				}
 			}
 			if bBlk.resType == "aws_iam_role" && len(bBlk.rolePolicies) > 0 {
+				if hBlk.unnamedInlinePolicyCount < bBlk.unnamedInlinePolicyCount {
+					return fmt.Sprintf("%s deleted unnamed inline_policy block(s) from Terraform %s during remediation (%d base vs %d head)", rel, addr, bBlk.unnamedInlinePolicyCount, hBlk.unnamedInlinePolicyCount)
+				}
+				if hBlk.dynInlineCount < bBlk.dynInlineCount {
+					return fmt.Sprintf("%s deleted dynamic inline_policy block(s) from Terraform %s during remediation (%d base vs %d head)", rel, addr, bBlk.dynInlineCount, hBlk.dynInlineCount)
+				}
 				subKeys := make([]string, 0, len(bBlk.rolePolicies))
 				for sk := range bBlk.rolePolicies {
 					subKeys = append(subKeys, sk)
 				}
 				sort.Strings(subKeys)
+				claimedHeadKeys := make(map[string]bool, len(hBlk.rolePolicies))
+				var unmatchedKeys []string
+				// Pass 1: preserve existence/content for every direct-key base sub-policy and claim its head key
+				// so a shifted dynamic "inline_policy" cannot double-count to satisfy a deleted unresolved block.
 				for _, sk := range subKeys {
 					bSub := bBlk.rolePolicies[sk]
-					subAffected := hasBaseAccessFindingInRange(basePosture.Findings, bSub.startLine, bSub.endLine)
-					if !subAffected && !bSub.hasPositiveAccess && !tfReferencesStrictIAMPolicyDocNames(baseBlocks, bSub.referencedIAMPolicyDocs) {
-						continue
-					}
 					hSub, subExists := hBlk.rolePolicies[sk]
 					if !subExists {
-						if resolvedItems, hasResolved := hBlk.resolvedDynInlineItems[sk]; hasResolved && len(resolvedItems) > 0 {
-							for _, item := range resolvedItems {
-								if bSub.hasContent && !item.hasContent {
-									return fmt.Sprintf("%s stripped IAM policy statements from %s instead of applying least privilege during remediation", rel, sk)
-								}
-								if !item.hasPositiveAccess && !tfReferencesStrictIAMPolicyDocNames(headBlocks, item.referencedIAMPolicyDocs) {
-									return fmt.Sprintf("%s failed to establish positive least-privilege IAM posture on %s during remediation", rel, sk)
-								}
-							}
-							continue
-						}
-						return fmt.Sprintf("%s deleted IAM policy %s during remediation", rel, sk)
+						unmatchedKeys = append(unmatchedKeys, sk)
+						continue
 					}
+					claimedHeadKeys[sk] = true
 					if bSub.hasContent && !hSub.hasContent {
 						return fmt.Sprintf("%s stripped IAM policy statements from %s instead of applying least privilege during remediation", rel, sk)
 					}
-					if !hSub.hasPositiveAccess && !tfReferencesStrictIAMPolicyDocNames(headBlocks, hSub.referencedIAMPolicyDocs) {
+					subAffected := hasBaseAccessFindingInRange(basePosture.Findings, bSub.startLine, bSub.endLine)
+					needsPositive := subAffected || bSub.hasPositiveAccess || len(bSub.referencedIAMPolicyDocs) > 0
+					if needsPositive && !hSub.hasPositiveAccess && !tfReferencesStrictIAMPolicyDocNames(headBlocks, hSub.referencedIAMPolicyDocs) {
 						return fmt.Sprintf("%s failed to establish positive least-privilege IAM posture on %s during remediation", rel, sk)
+					}
+				}
+				// Pass 2: match unresolved base dynamic_inline_policy[i] entries only against UNCLAIMED head items.
+				for _, sk := range unmatchedKeys {
+					bSub := bBlk.rolePolicies[sk]
+					subAffected := hasBaseAccessFindingInRange(basePosture.Findings, bSub.startLine, bSub.endLine)
+					needsPositive := subAffected || bSub.hasPositiveAccess || len(bSub.referencedIAMPolicyDocs) > 0
+					resolvedItems, hasResolved := hBlk.resolvedDynInlineItems[sk]
+					if !hasResolved || len(resolvedItems) == 0 {
+						return fmt.Sprintf("%s deleted IAM policy %s during remediation", rel, sk)
+					}
+					for _, item := range resolvedItems {
+						if claimedHeadKeys[item.key] {
+							return fmt.Sprintf("%s deleted IAM policy %s during remediation", rel, sk)
+						}
+					}
+					for _, item := range resolvedItems {
+						claimedHeadKeys[item.key] = true
+						if bSub.hasContent && !item.hasContent {
+							return fmt.Sprintf("%s stripped IAM policy statements from %s instead of applying least privilege during remediation", rel, sk)
+						}
+						if needsPositive && !item.hasPositiveAccess && !tfReferencesStrictIAMPolicyDocNames(headBlocks, item.referencedIAMPolicyDocs) {
+							return fmt.Sprintf("%s failed to establish positive least-privilege IAM posture on %s during remediation", rel, sk)
+						}
 					}
 				}
 			}
@@ -1741,7 +1998,7 @@ func verifyTerraformHardeningIdentity(rel string, baseBytes, headBytes []byte, b
 			}
 			if !hBlk.hasPositiveAccess {
 				switch {
-				case bBlk.resType == "aws_security_group" && tfHasPositiveStandaloneIngressForSG(headBlocks, bBlk.resName):
+				case bBlk.resType == "aws_security_group" && tfHasNewPositiveStandaloneIngressForSG(baseBlocks, headBlocks, bBlk.resName):
 					// Refactored inline ingress into a strictly restricted standalone SG rule in the same file.
 				case bBlk.hasIAMPolicyContent && tfReferencesStrictIAMPolicyDoc(headBlocks, hBlk):
 					// Refactored inline IAM JSON into a strictly scoped data.aws_iam_policy_document in the same file.
@@ -1772,18 +2029,19 @@ type cfnIAMSubPolicyInfo struct {
 }
 
 type cfnResInfo struct {
-	logicalID         string
-	resType           string
-	hasCondition      bool
-	isInternalLB      bool
-	hadWAFFinding     bool
-	hadAccessFind     bool
-	hadAPIFind        bool
-	hasAnyTargeted    bool
-	hasPositiveWAF    bool
-	hasPositiveAccess bool
-	hasPositiveAPI    bool
-	subPolicies       map[string]cfnIAMSubPolicyInfo
+	logicalID             string
+	resType               string
+	hasCondition          bool
+	isInternalLB          bool
+	hadWAFFinding         bool
+	hadAccessFind         bool
+	hadAPIFind            bool
+	hasAnyTargeted        bool
+	hasPositiveWAF        bool
+	hasPositiveAccess     bool
+	hasPositiveAPI        bool
+	subPolicies           map[string]cfnIAMSubPolicyInfo
+	positionalPolicyCount int
 }
 
 func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[model.RuleID]bool) map[cfnResKey]cfnResInfo {
@@ -1800,17 +2058,36 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 		if resNode == nil || resNode.Kind != yaml.MappingNode {
 			continue
 		}
-		condsNode := yamlMappingValue(root, "Conditions")
-		mappingsNode := yamlMappingValue(root, "Mappings")
+		// Collect all top-level Conditions, Mappings, and Parameters entries preserving duplicate keys.
+		var forwardedSections []*yaml.Node
+		for idx := 0; idx+1 < len(root.Content); idx += 2 {
+			k := resolveYAMLAlias(root.Content[idx])
+			if k == nil || k.Kind != yaml.ScalarNode {
+				continue
+			}
+			switch k.Value {
+			case "Conditions", "Mappings", "Parameters":
+				forwardedSections = append(forwardedSections, root.Content[idx], root.Content[idx+1])
+			}
+		}
 
-		// Collect WAF associations and WebACLs in this doc so single-resource evaluation preserves
-		// same-doc WAF protection and catches decoy in-template AWS::WAFv2::WebACL definitions.
+		// Collect WAF associations, WebACLs, and all in-template resource types so isolated
+		// evaluation preserves same-doc WAF protection, catches decoy WebACLs, and rejects
+		// non-WAF in-template resource references (e.g. !GetAtt LogsBucket.Arn).
 		var wafSupportIndices []int
+		docResourceTypes := make(map[string]string, len(resNode.Content)/2)
 		for i := 0; i+1 < len(resNode.Content); i += 2 {
+			rk := resolveYAMLAlias(resNode.Content[i])
 			rb := resolveYAMLAlias(resNode.Content[i+1])
-			if tv, ok := yamlPlainStringScalar(yamlMappingValue(rb, "Type")); ok &&
-				(strings.EqualFold(tv, "AWS::WAFv2::WebACLAssociation") || strings.EqualFold(tv, "AWS::WAFv2::WebACL")) {
-				wafSupportIndices = append(wafSupportIndices, i)
+			if tv, ok := yamlPlainStringScalar(yamlMappingValue(rb, "Type")); ok {
+				if rk != nil && rk.Kind == yaml.ScalarNode {
+					if id := strings.TrimSpace(rk.Value); id != "" {
+						docResourceTypes[strings.ToLower(id)] = strings.TrimSpace(tv)
+					}
+				}
+				if strings.EqualFold(tv, "AWS::WAFv2::WebACLAssociation") || strings.EqualFold(tv, "AWS::WAFv2::WebACL") {
+					wafSupportIndices = append(wafSupportIndices, i)
+				}
 			}
 		}
 
@@ -1837,7 +2114,7 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 				}
 			}
 
-			// Evaluate this individual resource in isolation (preserving doc Conditions, Mappings, same-doc WAF associations, and WebACLs).
+			// Evaluate this individual resource in isolation (preserving doc Conditions, Mappings, Parameters, same-doc WAF associations, WebACLs, and resource types).
 			synthResContent := make([]*yaml.Node, 0, 2+2*len(wafSupportIndices))
 			synthResContent = append(synthResContent, resNode.Content[i], resNode.Content[i+1])
 			for _, supIdx := range wafSupportIndices {
@@ -1847,23 +2124,19 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 				synthResContent = append(synthResContent, resNode.Content[supIdx], resNode.Content[supIdx+1])
 			}
 			synthResMap := &yaml.Node{Kind: yaml.MappingNode, Content: synthResContent}
-			synthRootContent := []*yaml.Node{
-				{Kind: yaml.ScalarNode, Value: "Resources"},
+			synthRootContent := make([]*yaml.Node, 0, 2+len(forwardedSections))
+			synthRootContent = append(synthRootContent,
+				&yaml.Node{Kind: yaml.ScalarNode, Value: "Resources"},
 				synthResMap,
-			}
-			if condsNode != nil {
-				synthRootContent = append(synthRootContent, &yaml.Node{Kind: yaml.ScalarNode, Value: "Conditions"}, condsNode)
-			}
-			if mappingsNode != nil {
-				synthRootContent = append(synthRootContent, &yaml.Node{Kind: yaml.ScalarNode, Value: "Mappings"}, mappingsNode)
-			}
+			)
+			synthRootContent = append(synthRootContent, forwardedSections...)
 			synthDoc := &yaml.Node{
 				Kind:    yaml.DocumentNode,
 				Content: []*yaml.Node{{Kind: yaml.MappingNode, Content: synthRootContent}},
 			}
 			var tmpFP model.FilePosture
 			if ruleSet[policy.RuleHardeningWAF] {
-				scanCFNYAMLEdgeHardening(rel, []*yaml.Node{synthDoc}, emptyExempts, &tmpFP, false)
+				scanCFNYAMLEdgeHardeningWithResourceTypes(rel, []*yaml.Node{synthDoc}, docResourceTypes, emptyExempts, &tmpFP, false)
 			}
 			if ruleSet[policy.RuleHardeningAccess] {
 				scanCFNYAMLAccessHardening(rel, []*yaml.Node{synthDoc}, emptyExempts, &tmpFP, false)
@@ -1873,6 +2146,7 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 			}
 
 			var subPolicies map[string]cfnIAMSubPolicyInfo
+			positionalPolicyCount := 0
 			if ruleSet[policy.RuleHardeningAccess] && props != nil &&
 				(strings.EqualFold(typeVal, "AWS::IAM::Role") ||
 					strings.EqualFold(typeVal, "AWS::IAM::User") ||
@@ -1901,6 +2175,8 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 						subKey := fmt.Sprintf("Policies[%d]", idx)
 						if pn, okPN := yamlPlainStringScalar(yamlMappingValue(pm, "PolicyName")); okPN && strings.TrimSpace(pn) != "" {
 							subKey = "Policies." + strings.TrimSpace(pn)
+						} else {
+							positionalPolicyCount++
 						}
 						pdoc := yamlMappingValue(pm, "PolicyDocument")
 						var subFP model.FilePosture
@@ -1923,14 +2199,15 @@ func extractCFNHardeningResources(rel string, docs []*yaml.Node, ruleSet map[mod
 			}
 
 			info := cfnResInfo{
-				logicalID:         resName,
-				resType:           typeVal,
-				hasCondition:      yamlMappingValue(resBody, "Condition") != nil,
-				isInternalLB:      isInternalLB,
-				hasPositiveWAF:    docAllowPositive && tmpFP.Hardening.HasWAFOrRateLimit,
-				hasPositiveAccess: docAllowPositive && tmpFP.Hardening.HasStrictAuthOrMTLS,
-				hasPositiveAPI:    docAllowPositive && tmpFP.Hardening.HasStrictAPISchema,
-				subPolicies:       subPolicies,
+				logicalID:             resName,
+				resType:               typeVal,
+				hasCondition:          yamlMappingValue(resBody, "Condition") != nil,
+				isInternalLB:          isInternalLB,
+				hasPositiveWAF:        docAllowPositive && tmpFP.Hardening.HasWAFOrRateLimit,
+				hasPositiveAccess:     docAllowPositive && tmpFP.Hardening.HasStrictAuthOrMTLS,
+				hasPositiveAPI:        docAllowPositive && tmpFP.Hardening.HasStrictAPISchema,
+				subPolicies:           subPolicies,
+				positionalPolicyCount: positionalPolicyCount,
 			}
 			for _, f := range tmpFP.Findings {
 				switch f.RuleID {
@@ -1993,6 +2270,9 @@ func verifyCFNHardeningIdentity(rel string, baseDocs, headDocs []*yaml.Node, rul
 			}
 		}
 		if bInfo.hadAccessFind {
+			if hInfo.positionalPolicyCount < bInfo.positionalPolicyCount {
+				return fmt.Sprintf("%s deleted positional CloudFormation IAM policy entry from %s during remediation (%d base vs %d head)", rel, bInfo.logicalID, bInfo.positionalPolicyCount, hInfo.positionalPolicyCount)
+			}
 			if len(bInfo.subPolicies) > 0 {
 				subKeys := make([]string, 0, len(bInfo.subPolicies))
 				for sk := range bInfo.subPolicies {
@@ -2001,9 +2281,6 @@ func verifyCFNHardeningIdentity(rel string, baseDocs, headDocs []*yaml.Node, rul
 				sort.Strings(subKeys)
 				for _, sk := range subKeys {
 					bSub := bInfo.subPolicies[sk]
-					if !bSub.hadAccessFinding && !bSub.hasPositiveAccess {
-						continue
-					}
 					hSub, subExists := hInfo.subPolicies[sk]
 					if !subExists {
 						return fmt.Sprintf("%s deleted CloudFormation IAM policy %s.%s during remediation", rel, bInfo.logicalID, sk)
@@ -2011,7 +2288,7 @@ func verifyCFNHardeningIdentity(rel string, baseDocs, headDocs []*yaml.Node, rul
 					if bSub.hasContent && !hSub.hasContent {
 						return fmt.Sprintf("%s stripped CloudFormation IAM policy document from %s.%s instead of applying least privilege during remediation", rel, bInfo.logicalID, sk)
 					}
-					if !hSub.hasPositiveAccess {
+					if (bSub.hadAccessFinding || bSub.hasPositiveAccess) && !hSub.hasPositiveAccess {
 						return fmt.Sprintf("%s failed to establish positive least-privilege IAM posture on CloudFormation %s.%s during remediation", rel, bInfo.logicalID, sk)
 					}
 				}
@@ -2067,19 +2344,27 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 		bOp := baseInv.ops[k]
 		baseHasStrictBody := (baseInv.isOpenAPI3 && len(bOp.mediaTypesWithSchema) > 0 && !bOp.hasBodyFinding) ||
 			(!baseInv.isOpenAPI3 && bOp.swaggerBodySchemas > 0 && !bOp.hasBodyFinding)
-		if !bOp.hasAnyFinding && !baseInv.hasRootTransportFinding && !baseHasStrictBody && len(bOp.weakParamKeys) == 0 && len(bOp.strictParamKeys) == 0 && !bOp.hasUnresolvedParam {
+		baseUnresolvedParams := bOp.unresolvedParamCount
+		if baseUnresolvedParams == 0 && bOp.hasUnresolvedParam {
+			baseUnresolvedParams = 1
+		}
+		if !bOp.hasAnyFinding && !baseInv.hasRootTransportFinding && !baseHasStrictBody && len(bOp.weakParamKeys) == 0 && len(bOp.strictParamKeys) == 0 && baseUnresolvedParams == 0 {
 			continue
 		}
 		opLabel := fmt.Sprintf("%s %s", strings.ToUpper(k.method), k.path)
 		hOp, exists := headInv.ops[k]
 		if !exists {
-			if bOp.hasAnyFinding || baseInv.hasRootTransportFinding || len(bOp.weakParamKeys) > 0 || bOp.hasUnresolvedParam {
+			if bOp.hasAnyFinding || baseInv.hasRootTransportFinding || len(bOp.weakParamKeys) > 0 || baseUnresolvedParams > 0 {
 				return fmt.Sprintf("%s dropped API operation %s during remediation", rel, opLabel)
 			}
 			if baseHasStrictBody {
 				return fmt.Sprintf("%s dropped API operation %s with strict request body schema during remediation", rel, opLabel)
 			}
 			return fmt.Sprintf("%s dropped API operation %s with strict parameter schema during remediation", rel, opLabel)
+		}
+		headUnresolvedParams := hOp.unresolvedParamCount
+		if headUnresolvedParams == 0 && hOp.hasUnresolvedParam {
+			headUnresolvedParams = 1
 		}
 		if bOp.hasBodyFinding {
 			if baseInv.isOpenAPI3 {
@@ -2096,7 +2381,7 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 				if bOp.hasUnresolvedBody && len(hOp.mediaTypesWithSchema) == 0 {
 					return fmt.Sprintf("%s dropped request body schema on %s instead of resolving and constraining it during remediation", rel, opLabel)
 				}
-			} else if hOp.swaggerBodySchemas == 0 {
+			} else if hOp.swaggerBodySchemas == 0 || hOp.swaggerBodySchemas < bOp.swaggerBodySchemas {
 				return fmt.Sprintf("%s dropped body parameter schema on %s instead of constraining it during remediation", rel, opLabel)
 			}
 		} else if baseHasStrictBody {
@@ -2106,7 +2391,7 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 						return fmt.Sprintf("%s dropped strict request body schema (%s) on %s during remediation", rel, mt, opLabel)
 					}
 				}
-			} else if hOp.swaggerBodySchemas == 0 {
+			} else if hOp.swaggerBodySchemas == 0 || hOp.swaggerBodySchemas < bOp.swaggerBodySchemas {
 				return fmt.Sprintf("%s dropped strict body parameter schema on %s during remediation", rel, opLabel)
 			}
 		}
@@ -2121,15 +2406,25 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 					return fmt.Sprintf("%s dropped or failed to constrain parameter %q on %s during remediation", rel, pk, opLabel)
 				}
 			}
-			if len(hOp.weakParamKeys) > 0 || hOp.hasUnresolvedParam {
+			if len(hOp.weakParamKeys) > 0 || headUnresolvedParams > 0 {
 				return fmt.Sprintf("%s still has unconstrained parameter(s) on %s after remediation", rel, opLabel)
 			}
 		}
-		if bOp.hasUnresolvedParam {
-			if hOp.hasUnresolvedParam || len(hOp.weakParamKeys) > 0 {
+		if baseUnresolvedParams > 0 {
+			if headUnresolvedParams > 0 || len(hOp.weakParamKeys) > 0 {
 				return fmt.Sprintf("%s still has unresolved or unconstrained parameter(s) on %s after remediation", rel, opLabel)
 			}
-			if len(hOp.strictParamKeys) == 0 {
+			newStrictParams := 0
+			for pk := range hOp.strictParamKeys {
+				if !bOp.strictParamKeys[pk] && !bOp.weakParamKeys[pk] {
+					newStrictParams++
+				}
+			}
+			newSwaggerBodies := 0
+			if !baseInv.isOpenAPI3 && !hOp.hasBodyFinding && hOp.swaggerBodySchemas > bOp.swaggerBodySchemas {
+				newSwaggerBodies = hOp.swaggerBodySchemas - bOp.swaggerBodySchemas
+			}
+			if newStrictParams+newSwaggerBodies < baseUnresolvedParams {
 				return fmt.Sprintf("%s dropped parameter(s) on %s instead of resolving and constraining them during remediation", rel, opLabel)
 			}
 		}

@@ -58,6 +58,13 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 	if _, listErr := headTree.ListPaths(); listErr != nil {
 		return nil, fmt.Errorf("list head git tree %s: %w", headRef, listErr)
 	}
+	var baseTreeForRenamedFPs scanner.SSHFileTree = baseTree
+	if len(renamedTo) > 0 {
+		baseTreeForRenamedFPs = &renamedBaseSSHTree{
+			base:      baseTree,
+			renamedTo: renamedTo,
+		}
+	}
 
 	resultChanged := changed
 	if !runHardening && len(renamedTo) > 0 {
@@ -139,7 +146,7 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 				baseP, _ = scanner.ScanFileBytesWithTree(oldPath, baseBytes, pol, &baseAssets, baseTree)
 				if headExists && !headIgnored {
 					var mappedAssets []model.Asset
-					basePForFPs, _ = scanner.ScanFileBytesWithTree(rel, baseBytes, pol, &mappedAssets, baseTree)
+					basePForFPs, _ = scanner.ScanFileBytesWithTree(rel, baseBytes, pol, &mappedAssets, baseTreeForRenamedFPs)
 				}
 			} else {
 				baseP, _ = scanner.ScanFileBytesWithTree(rel, baseBytes, pol, &baseAssets, baseTree)
@@ -261,6 +268,10 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 				fFile := strings.TrimPrefix(filepath.ToSlash(f.File), "./")
 				if fFile == oldPath {
 					fFile = rel
+				} else if newDropIn := renamedTo[fFile]; newDropIn != "" && newDropIn != rel {
+					if _, existsInBase, isLinkInBase := readTreeFileOrSymlink(baseTree, newDropIn); !existsInBase && !isLinkInBase {
+						fFile = newDropIn
+					}
 				}
 				id := renamedFindingIdentity{
 					file:    fFile,
@@ -427,6 +438,66 @@ func readTreeFileOrSymlink(tree *gitutil.SSHTree, rel string) ([]byte, bool, boo
 func readRegularTreeFile(tree *gitutil.SSHTree, rel string) ([]byte, bool) {
 	data, ok, _ := readTreeFileOrSymlink(tree, rel)
 	return data, ok
+}
+
+// renamedBaseSSHTree projects baseTree with non-overwriting renames mapped to their
+// head locations while preserving base contents, so ScanFileBytesWithTree produces
+// 1:1 head-path fingerprints for pre-existing findings in co-renamed SSH drop-ins.
+type renamedBaseSSHTree struct {
+	base      scanner.SSHFileTree
+	renamedTo map[string]string
+	loaded    bool
+	paths     []string
+	destToSrc map[string]string
+}
+
+func (r *renamedBaseSSHTree) load() error {
+	if r.loaded {
+		return nil
+	}
+	basePaths, err := r.base.ListPaths()
+	if err != nil {
+		return err
+	}
+	baseSet := make(map[string]bool, len(basePaths))
+	for _, p := range basePaths {
+		baseSet[p] = true
+	}
+	r.destToSrc = make(map[string]string, len(basePaths))
+	out := make([]string, 0, len(basePaths))
+	for _, p := range basePaths {
+		mapped := p
+		if dst := r.renamedTo[p]; dst != "" && !baseSet[dst] {
+			mapped = dst
+		}
+		if _, exists := r.destToSrc[mapped]; !exists {
+			r.destToSrc[mapped] = p
+			out = append(out, mapped)
+		}
+	}
+	sort.Strings(out)
+	r.paths = out
+	r.loaded = true
+	return nil
+}
+
+func (r *renamedBaseSSHTree) ListPaths() ([]string, error) {
+	if err := r.load(); err != nil {
+		return nil, err
+	}
+	return r.paths, nil
+}
+
+func (r *renamedBaseSSHTree) ReadEntry(rel string) ([]byte, bool, string, error) {
+	if err := r.load(); err != nil {
+		return nil, false, "", err
+	}
+	norm := strings.TrimPrefix(filepath.ToSlash(rel), "./")
+	src, ok := r.destToSrc[norm]
+	if !ok {
+		return nil, false, "", fmt.Errorf("file %s does not exist in remapped base tree", norm)
+	}
+	return r.base.ReadEntry(src)
 }
 
 func loadBaseRefFeedbackLedger(baseTree *gitutil.SSHTree, baseRef string) (*policy.FeedbackLedger, error) {

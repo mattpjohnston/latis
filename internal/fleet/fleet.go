@@ -737,7 +737,7 @@ func canSkipRepoForRun(ctx context.Context, ckpt *Checkpoint, tgt RepoTarget, he
 				return false
 			}
 		}
-		if matchingNonGatePRs == 0 {
+		if matchingNonGatePRs < prev.PlanSteps {
 			return false
 		}
 		if prev.Migrate != nil && prev.Migrate.StepsVerified > 0 && matchingNonGatePRs < prev.Migrate.StepsVerified {
@@ -780,7 +780,7 @@ func trackedGateSatisfied(
 		if gateBaseSHA == "" {
 			gateBaseSHA = headSHA
 		}
-		return prevGate.CommitSHA == headSHA || prevGate.CommitSHA == gateBaseSHA
+		return prevGate.CommitSHA == gateBaseSHA
 	}
 	if !gitBranchMatchesCommit(ctx, repoRoot, wantGateBranch, prevGate.CommitSHA, "") {
 		return false
@@ -1128,6 +1128,7 @@ func executeBudgetedRepoMigration(
 				return nil, RepoBudgetDeferred, false, "", nil
 			}
 		}
+		priorGateLocalSHA := gitBranchCommitSHA(ctx, tgt.Path, wantGateBranch)
 		logFleetProgress(opts.Progress, "latis fleet: [%s] installing downgrade gate (%s, pack=%s)", tgt.ID, wantGateBranch, wantPack)
 		gateRep, gateErr := migrate.Run(ctx, migrate.Options{
 			RepoRoot:        tgt.Path,
@@ -1158,7 +1159,7 @@ func executeBudgetedRepoMigration(
 		if gateBaseSHA == "" {
 			gateBaseSHA = headSHA
 		}
-		gateSatisfiedOnBase := gateCommitSHA != "" && (gateCommitSHA == headSHA || gateCommitSHA == gateBaseSHA)
+		gateSatisfiedOnBase := gateCommitSHA != "" && gateCommitSHA == gateBaseSHA
 		gatePreservedOpened := gateExisted && prevGate.Status == PRStatusOpened && prevGate.Branch == gateBranch && (prevGate.BaseBranch == "" || prevGate.BaseBranch == tgt.BaseBranch)
 		gateStatus := PRStatusLocalBranch
 		gateOriginCommitSHA := ""
@@ -1172,7 +1173,7 @@ func executeBudgetedRepoMigration(
 			gateOriginCommitSHA = gateCommitSHA
 		case gatePreservedOpened:
 			gateStatus = PRStatusOpened
-			syncedSHA, syncedOriginSHA, syncErr := syncAlreadyOpenedBranchWithOrigin(ctx, tgt.Path, gateBranch, prevGate, headSHA, gateCommitSHA, "", opts.OpenPRs)
+			syncedSHA, syncedOriginSHA, syncErr := syncAlreadyOpenedBranchWithOrigin(ctx, tgt.Path, gateBranch, prevGate, priorGateLocalSHA, headSHA, gateCommitSHA, "", opts.OpenPRs)
 			if syncErr != nil {
 				partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
 				return partialSum, RepoFailed, ranStep, "", fmt.Errorf("sync opened gate branch %s with origin: %w", gateBranch, syncErr)
@@ -1256,6 +1257,7 @@ func executeBudgetedRepoMigration(
 			}
 		}
 
+		priorStepLocalSHA := gitBranchCommitSHA(ctx, tgt.Path, step.Branch)
 		logFleetProgress(opts.Progress, "latis fleet: [%s] migrating step %s (wave %d)", tgt.ID, step.ID, step.Wave)
 		migRep, migErr := migrate.Run(ctx, migrate.Options{
 			RepoRoot:         tgt.Path,
@@ -1317,7 +1319,7 @@ func executeBudgetedRepoMigration(
 					originCommitSHA = sr.CommitSHA
 				} else if alreadyOpened {
 					prStatus = PRStatusOpened
-					syncedSHA, syncedOriginSHA, syncErr := syncAlreadyOpenedBranchWithOrigin(ctx, tgt.Path, sr.Branch, prev, headSHA, sr.CommitSHA, sr.VerifiedTreeSHA, opts.OpenPRs)
+					syncedSHA, syncedOriginSHA, syncErr := syncAlreadyOpenedBranchWithOrigin(ctx, tgt.Path, sr.Branch, prev, priorStepLocalSHA, headSHA, sr.CommitSHA, sr.VerifiedTreeSHA, opts.OpenPRs)
 					if syncErr != nil {
 						sr.Status = migrate.StatusFailed
 						sr.Verified = false
@@ -1624,6 +1626,17 @@ func gitCompareAndSwapBranchRef(ctx context.Context, repoRoot, branch, wantSHA, 
 	return nil
 }
 
+func gitCompareAndDeleteBranchRef(ctx context.Context, repoRoot, branch, oldSHA string) error {
+	if err := validateBranchName(branch); err != nil {
+		return err
+	}
+	out, err := gitutil.Command(ctx, repoRoot, "update-ref", "-d", "refs/heads/"+branch, oldSHA).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("delete local branch %s at %s: %w (%s)", branch, gitutil.ShortSHA(oldSHA), err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
 func gitPushForceWithLease(ctx context.Context, repoRoot, remote, branch, expectedOriginSHA, newCommitSHA string) error {
 	if err := validateBranchName(branch); err != nil {
 		return err
@@ -1681,12 +1694,14 @@ func canFastRestoreCommit(
 // The force-with-lease expectation is anchored strictly to prevPR.OriginCommitSHA (falling back
 // to prevPR.CommitSHA only for legacy checkpoints lacking OriginCommitSHA), failing closed on
 // missing recorded origin SHA, deleted remote branches, remote drift, or remote-tracking mismatch,
-// and CAS-restoring the local branch back to prevPR.CommitSHA on any sync error.
+// and CAS-restoring the local branch to priorLocalSHA (or CAS-deleting it when previously absent)
+// on any sync error.
 func syncAlreadyOpenedBranchWithOrigin(
 	ctx context.Context,
 	repoRoot string,
 	branch string,
 	prevPR TrackedPR,
+	priorLocalSHA string,
 	newBaseCommitSHA string,
 	newCommitSHA string,
 	newTreeSHA string,
@@ -1699,13 +1714,20 @@ func syncAlreadyOpenedBranchWithOrigin(
 	if newCommitSHA == "" {
 		return "", "", fmt.Errorf("cannot sync already-opened branch %s: empty commit SHA", branch)
 	}
+	priorLocalSHA = strings.TrimSpace(priorLocalSHA)
 	defer func() {
-		if err != nil {
-			prevCommitSHA := strings.TrimSpace(prevPR.CommitSHA)
-			if prevCommitSHA != "" && prevCommitSHA != newCommitSHA {
-				_ = gitCompareAndSwapBranchRef(ctx, repoRoot, branch, prevCommitSHA, newCommitSHA)
-			}
+		if err == nil {
+			return
 		}
+		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if priorLocalSHA != "" {
+			if priorLocalSHA != newCommitSHA {
+				_ = gitCompareAndSwapBranchRef(restoreCtx, repoRoot, branch, priorLocalSHA, newCommitSHA)
+			}
+			return
+		}
+		_ = gitCompareAndDeleteBranchRef(restoreCtx, repoRoot, branch, newCommitSHA)
 	}()
 	newTreeSHA = strings.TrimSpace(newTreeSHA)
 	if newTreeSHA == "" {

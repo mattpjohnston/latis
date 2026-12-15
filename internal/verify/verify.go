@@ -16,6 +16,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -117,10 +118,8 @@ func ProbeTLSWithOptions(ctx context.Context, target string, opts ProbeTLSOption
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if !strings.Contains(target, ":") {
-		target += ":443"
-	}
-	host, _, _ := net.SplitHostPort(target)
+	var host string
+	target, host = normalizeTLSTarget(target)
 
 	pqcCfg := &tls.Config{
 		ServerName:         host,
@@ -451,15 +450,41 @@ func detectCleartextAfterTLSFailure(ctx context.Context, target, host string, ti
 
 	// Some plaintext HTTP servers (including Go net/http) block waiting for '\n' on a
 	// binary TLS ClientHello that happens to contain no 0x0a byte, causing HandshakeContext
-	// to time out or receive EOF without a RecordHeaderError. Positively verify with a
-	// short bounded HTTP HEAD request; only an explicit "HTTP/" response counts as cleartext.
-	if errors.Is(hsErr, context.DeadlineExceeded) || errors.Is(hsErr, context.Canceled) || errors.Is(hsErr, io.EOF) || errors.Is(hsErr, io.ErrUnexpectedEOF) || isNetTimeoutError(hsErr) {
+	// to time out or receive EOF without a RecordHeaderError. Other plaintext HTTP servers
+	// reject the binary ClientHello after reading an initial chunk and close without draining
+	// unread socket bytes, producing a TCP RST (*net.OpError such as ECONNRESET/EPIPE/ECONNABORTED)
+	// with zero server flight bytes. Positively verify with a short bounded HTTP HEAD request;
+	// only an explicit "HTTP/" response counts as cleartext.
+	var opErr *net.OpError
+	if errors.Is(hsErr, context.DeadlineExceeded) || errors.Is(hsErr, context.Canceled) || errors.Is(hsErr, io.EOF) || errors.Is(hsErr, io.ErrUnexpectedEOF) || isNetTimeoutError(hsErr) || errors.As(hsErr, &opErr) {
 		if ctx.Err() != nil {
 			return false, true
 		}
 		return probeCleartextHTTP(ctx, target, host, timeout)
 	}
 	return false, false
+}
+
+func normalizeTLSTarget(raw string) (string, string) {
+	target := strings.TrimSpace(raw)
+	if host, port, err := net.SplitHostPort(target); err == nil {
+		if port == "" {
+			return net.JoinHostPort(host, "443"), host
+		}
+		return target, host
+	}
+	bare := target
+	if strings.HasPrefix(bare, "[") && strings.HasSuffix(bare, "]") {
+		bare = bare[1 : len(bare)-1]
+	}
+	if addr, err := netip.ParseAddr(bare); err == nil {
+		normHost := addr.String()
+		return net.JoinHostPort(normHost, "443"), normHost
+	}
+	if !strings.Contains(target, ":") {
+		return net.JoinHostPort(target, "443"), target
+	}
+	return target, ""
 }
 
 func probeCleartextHTTP(ctx context.Context, target, host string, timeout time.Duration) (cleartext bool, ctxInterrupted bool) {

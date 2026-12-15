@@ -551,10 +551,11 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 			pr.BaseBranch = prev.BaseBranch
 		}
 		if sameBranch {
+			inheritRemoteMetadata := pr.Status != PRStatusLocalBranch || prev.Status == PRStatusOpened
 			if pr.CommitSHA == "" {
 				pr.CommitSHA = prev.CommitSHA
 			}
-			if pr.OriginCommitSHA == "" {
+			if inheritRemoteMetadata && pr.OriginCommitSHA == "" {
 				if prev.OriginCommitSHA != "" {
 					pr.OriginCommitSHA = prev.OriginCommitSHA
 				} else if prev.Status == PRStatusOpened && prev.CommitSHA != "" {
@@ -564,7 +565,7 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 			if pr.VerifiedTreeSHA == "" {
 				pr.VerifiedTreeSHA = prev.VerifiedTreeSHA
 			}
-			if pr.PRURL == "" && prev.PRURL != "" {
+			if inheritRemoteMetadata && pr.PRURL == "" && prev.PRURL != "" {
 				pr.PRURL = prev.PRURL
 			}
 			if prev.Status == PRStatusOpened && pr.Status == PRStatusLocalBranch {

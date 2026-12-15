@@ -725,10 +725,82 @@ func extractServerURLTemplateVars(rawURL string) []string {
 	return vars
 }
 
-func expandOpenAPI3ServerURLs(srv *yaml.Node, rawURL string) []string {
+func serverURLTemplateCanProduceHTTP(rawURL string, singleVals map[string]string) bool {
+	resolved := rawURL
+	for vName, val := range singleVals {
+		resolved = strings.ReplaceAll(resolved, "{"+vName+"}", val)
+	}
+	lowerTrim := strings.ToLower(strings.TrimSpace(resolved))
+	firstBrace := strings.IndexByte(lowerTrim, '{')
+	if firstBrace < 0 {
+		return strings.HasPrefix(lowerTrim, "http://")
+	}
+	const httpPrefix = "http://"
+	litPrefix := lowerTrim[:firstBrace]
+	return strings.HasPrefix(litPrefix, httpPrefix) || (len(litPrefix) < len(httpPrefix) && httpPrefix[:len(litPrefix)] == litPrefix)
+}
+
+func serverURLTransportPrefix(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if sep := strings.Index(trimmed, "://"); sep >= 0 {
+		rest := trimmed[sep+3:]
+		if idx := strings.IndexAny(rest, "/?#"); idx >= 0 {
+			return trimmed[:sep+3+idx]
+		}
+	}
+	return trimmed
+}
+
+func prioritizeServerVarValues(vals []string, defVal string, isSchemeVar, includeHostRisk bool) []string {
+	var picked []string
+	seen := make(map[string]bool, 4)
+	add := func(v string) {
+		if !seen[v] && len(picked) < 4 {
+			seen[v] = true
+			picked = append(picked, v)
+		}
+	}
+	if isSchemeVar {
+		for _, v := range vals {
+			if strings.EqualFold(strings.TrimSpace(v), "http") {
+				add(v)
+				break
+			}
+		}
+		for _, v := range vals {
+			lv := strings.ToLower(strings.TrimSpace(v))
+			if lv != "https" && lv != "s" {
+				add(v)
+				if len(picked) >= 2 {
+					break
+				}
+			}
+		}
+	}
+	if includeHostRisk {
+		hostPicked := 0
+		for _, v := range vals {
+			tv := strings.TrimSpace(v)
+			if tv != "" && !isLocalhostHost(tv) {
+				add(v)
+				hostPicked++
+				if hostPicked >= 2 {
+					break
+				}
+			}
+		}
+	}
+	add(defVal)
+	if len(vals) > 0 {
+		add(vals[len(vals)-1])
+	}
+	return picked
+}
+
+func expandOpenAPI3ServerURLs(srv *yaml.Node, rawURL string) (urls []string, truncatedUnverified bool) {
 	varNames := extractServerURLTemplateVars(rawURL)
 	if len(varNames) == 0 {
-		return []string{rawURL}
+		return []string{rawURL}, false
 	}
 
 	varsNodes := yamlMappingValuesExact(srv, "variables")
@@ -815,30 +887,103 @@ func expandOpenAPI3ServerURLs(srv *yaml.Node, rawURL string) []string {
 		}
 	}
 
-	// 3. Also expand bounded Cartesian combinations for multi-variable URLs (e.g. {scheme}://{host}).
-	combos := []string{rawURL}
+	// Identify variables in the scheme/authority prefix so path-only variables do not
+	// crowd out multi-variable scheme/host expansion.
+	transportPrefix := serverURLTransportPrefix(rawURL)
+	transportVars := extractServerURLTemplateVars(transportPrefix)
+	singleVals := make(map[string]string, len(varNames))
 	for _, vName := range varNames {
-		vals := valLists[vName]
-		next := make([]string, 0, len(combos)*len(vals))
-		placeholder := "{" + vName + "}"
-		for _, base := range combos {
-			for _, v := range vals {
-				next = append(next, strings.ReplaceAll(base, placeholder, v))
+		if len(valLists[vName]) == 1 {
+			singleVals[vName] = valLists[vName][0]
+		}
+	}
+	canProduceHTTP := serverURLTemplateCanProduceHTTP(rawURL, singleVals)
+
+	var multiTransportVars []string
+	multiTransportSet := make(map[string]bool, len(transportVars))
+	for _, vName := range transportVars {
+		if len(valLists[vName]) > 1 {
+			multiTransportVars = append(multiTransportVars, vName)
+			multiTransportSet[vName] = true
+		}
+	}
+
+	// Build base template with all non-multi-transport vars substituted to their defaults.
+	baseTemplate := rawURL
+	for _, vName := range varNames {
+		if !multiTransportSet[vName] {
+			baseTemplate = strings.ReplaceAll(baseTemplate, "{"+vName+"}", defaults[vName])
+		}
+	}
+
+	// 3. Before bounded Cartesian expansion, probe worst-case combinations prioritizing
+	// non-`https` scheme candidates and non-localhost host candidates so large loopback/safe
+	// enum lists cannot crowd out cleartext combinations like `http://api.example.com`.
+	if len(multiTransportVars) >= 2 {
+		trimmed := strings.TrimSpace(rawURL)
+		sepIdx := strings.Index(trimmed, "://")
+		schemeVarSet := make(map[string]bool)
+		if sepIdx >= 0 {
+			for _, sv := range extractServerURLTemplateVars(trimmed[:sepIdx]) {
+				schemeVarSet[sv] = true
+			}
+		}
+		prioCombos := []string{baseTemplate}
+		for _, vName := range multiTransportVars {
+			isScheme := sepIdx < 0 || schemeVarSet[vName]
+			includeHost := sepIdx < 0 || !schemeVarSet[vName]
+			pVals := prioritizeServerVarValues(valLists[vName], defaults[vName], isScheme, includeHost)
+			next := make([]string, 0, min(len(prioCombos)*len(pVals), maxServerURLExpansions))
+			placeholder := "{" + vName + "}"
+			for _, base := range prioCombos {
+				for _, v := range pVals {
+					next = append(next, strings.ReplaceAll(base, placeholder, v))
+					if len(next) >= maxServerURLExpansions {
+						break
+					}
+				}
 				if len(next) >= maxServerURLExpansions {
 					break
 				}
 			}
-			if len(next) >= maxServerURLExpansions {
-				break
-			}
+			prioCombos = next
 		}
-		combos = next
-	}
-	for _, c := range combos {
-		addOut(c)
+		for _, c := range prioCombos {
+			addOut(c)
+		}
 	}
 
-	return out
+	// 4. Also expand bounded Cartesian combinations for multi-variable scheme/authority URLs.
+	// Track truncation whenever the full Cartesian product exceeds maxServerURLExpansions.
+	truncated := false
+	if len(multiTransportVars) >= 2 {
+		combos := []string{baseTemplate}
+		for _, vName := range multiTransportVars {
+			vals := valLists[vName]
+			if len(combos) > maxServerURLExpansions/len(vals) || len(combos)*len(vals) > maxServerURLExpansions {
+				truncated = true
+			}
+			next := make([]string, 0, min(len(combos)*len(vals), maxServerURLExpansions))
+			placeholder := "{" + vName + "}"
+			for _, base := range combos {
+				for _, v := range vals {
+					next = append(next, strings.ReplaceAll(base, placeholder, v))
+					if len(next) >= maxServerURLExpansions {
+						break
+					}
+				}
+				if len(next) >= maxServerURLExpansions {
+					break
+				}
+			}
+			combos = next
+		}
+		for _, c := range combos {
+			addOut(c)
+		}
+	}
+
+	return out, truncated && canProduceHTTP
 }
 
 func checkOpenAPI3Servers(relPath, scopeLabel string, servers *yaml.Node, fallbackLine int, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) (foundHTTPS, foundHTTP bool) {
@@ -855,7 +1000,7 @@ func checkOpenAPI3Servers(relPath, scopeLabel string, servers *yaml.Node, fallba
 			if !ok || rawURL == "" {
 				continue
 			}
-			expanded := expandOpenAPI3ServerURLs(srv, rawURL)
+			expanded, truncatedUnverified := expandOpenAPI3ServerURLs(srv, rawURL)
 			urlHasHTTPS := false
 			badCand := ""
 			for _, cand := range expanded {
@@ -869,22 +1014,32 @@ func checkOpenAPI3Servers(relPath, scopeLabel string, servers *yaml.Node, fallba
 					}
 				}
 			}
-			if badCand != "" {
+			if badCand != "" || truncatedUnverified {
 				foundHTTP = true
 				fp.Hardening.HasWeakAPISchema = true
 				lineNo := maxLine(urlNode.Line, maxLine(srv.Line, fallbackLine))
 				exempt, exemptNote := lookupExemptionLines(exempts, lineNo, srv.Line)
 				fpKey := fmt.Sprintf("openapi-http-server:%d:%s", idx, rawURL)
-				msg := fmt.Sprintf("OpenAPI server URL %q uses cleartext HTTP on a non-localhost endpoint", rawURL)
-				if badCand != rawURL {
-					msg = fmt.Sprintf("OpenAPI server URL %q (resolves to %q) uses cleartext HTTP on a non-localhost endpoint", rawURL, badCand)
-				}
-				if scopeLabel != "" {
+				var msg string
+				switch {
+				case badCand != "" && scopeLabel != "":
 					fpKey = fmt.Sprintf("openapi-http-server:%s:%d:%s", scopeLabel, idx, rawURL)
-					msg = fmt.Sprintf("OpenAPI server URL %q on %s uses cleartext HTTP on a non-localhost endpoint", rawURL, scopeLabel)
 					if badCand != rawURL {
 						msg = fmt.Sprintf("OpenAPI server URL %q (resolves to %q) on %s uses cleartext HTTP on a non-localhost endpoint", rawURL, badCand, scopeLabel)
+					} else {
+						msg = fmt.Sprintf("OpenAPI server URL %q on %s uses cleartext HTTP on a non-localhost endpoint", rawURL, scopeLabel)
 					}
+				case badCand != "":
+					if badCand != rawURL {
+						msg = fmt.Sprintf("OpenAPI server URL %q (resolves to %q) uses cleartext HTTP on a non-localhost endpoint", rawURL, badCand)
+					} else {
+						msg = fmt.Sprintf("OpenAPI server URL %q uses cleartext HTTP on a non-localhost endpoint", rawURL)
+					}
+				case scopeLabel != "":
+					fpKey = fmt.Sprintf("openapi-http-server:%s:%d:%s", scopeLabel, idx, rawURL)
+					msg = fmt.Sprintf("OpenAPI server URL %q on %s exceeds %d variable combinations and cannot be statically verified as HTTPS-only", rawURL, scopeLabel, maxServerURLExpansions)
+				default:
+					msg = fmt.Sprintf("OpenAPI server URL %q exceeds %d variable combinations and cannot be statically verified as HTTPS-only", rawURL, maxServerURLExpansions)
 				}
 				fp.Findings = append(fp.Findings, model.Finding{
 					Fingerprint: policy.Fingerprint(policy.RuleHardeningAPISchema, relPath, fpKey),
@@ -1151,6 +1306,12 @@ func inspectSwagger2BodyParams(relPath string, root *yaml.Node, opLabel string, 
 	for _, holder := range holders {
 		for _, params := range yamlMappingValuesExact(holder, "parameters") {
 			if params == nil || params.Kind != yaml.SequenceNode {
+				if checkUnresolvedRefs {
+					allStrict = false
+					emitWeakAPISchemaFinding(relPath, opLabel, "params-invalid", yamlNodeLine(params, opLine), opLine,
+						fmt.Sprintf("Swagger 2.0 operation %s `parameters` must be a list of parameter objects", opLabel),
+						exempts, fp, isTest)
+				}
 				continue
 			}
 			for idx, elem := range params.Content {
@@ -1169,6 +1330,12 @@ func inspectSwagger2BodyParams(relPath string, root *yaml.Node, opLabel string, 
 					continue
 				}
 				if param == nil || param.Kind != yaml.MappingNode {
+					if checkUnresolvedRefs {
+						allStrict = false
+						emitWeakAPISchemaFinding(relPath, opLabel, fmt.Sprintf("param-invalid[%d]", idx), yamlNodeLine(elem, opLine), opLine,
+							fmt.Sprintf("Swagger 2.0 operation %s parameter is malformed and cannot be proven strict", opLabel),
+							exempts, fp, isTest)
+					}
 					continue
 				}
 				isBody := false
@@ -1179,6 +1346,14 @@ func inspectSwagger2BodyParams(relPath string, root *yaml.Node, opLabel string, 
 					}
 				}
 				if !isBody {
+					if checkUnresolvedRefs {
+						if _, hasKey := openAPI3ParamIdentityKey(param); !hasKey {
+							allStrict = false
+							emitWeakAPISchemaFinding(relPath, opLabel, fmt.Sprintf("param-unnamed[%d]", idx), maxLine(param.Line, opLine), opLine,
+								fmt.Sprintf("Swagger 2.0 operation %s parameter omits `name` or `in` and cannot be proven strict", opLabel),
+								exempts, fp, isTest)
+						}
+					}
 					continue
 				}
 				hasBodyParam = true
@@ -1298,27 +1473,30 @@ func checkOpenAPIConditionalSubschema(root, sub *yaml.Node, isOpenAPI31 bool, vi
 		if sub.Alias == nil {
 			return "invalid YAML alias in conditional/dependent subschema", sub.Line, true
 		}
-		if directAliasChain[sub.Alias] {
-			return "conditional/dependent subschema contains a cyclic YAML alias that cannot be statically verified", sub.Line, true
-		}
-		if activeNodes[sub.Alias] {
-			return "", 0, false
-		}
-		activeNodes[sub.Alias] = true
-		directAliasChain[sub.Alias] = true
-		defer delete(directAliasChain, sub.Alias)
-		defer delete(activeNodes, sub.Alias)
 		return checkOpenAPIConditionalSubschema(root, sub.Alias, isOpenAPI31, visitedRefs, directRefChain, activeNodes, directAliasChain, depth+1)
 	}
 	if sub.Kind != yaml.MappingNode {
 		if b, ok := yamlPlainBoolScalar(sub); ok {
 			if !b {
+				if !isOpenAPI31 {
+					return "boolean schema `false` in conditional/dependent branch is unsupported before OpenAPI 3.1", sub.Line, true
+				}
 				return "", 0, false
 			}
 			return "boolean schema `true` in conditional/dependent branch accepts arbitrary values", sub.Line, true
 		}
 		return "non-object conditional/dependent subschema is invalid or unconstrained", sub.Line, true
 	}
+	if directAliasChain[sub] {
+		return "conditional/dependent subschema contains a cyclic YAML alias that cannot be statically verified", sub.Line, true
+	}
+	if activeNodes[sub] {
+		return "", 0, false
+	}
+	activeNodes[sub] = true
+	directAliasChain[sub] = true
+	defer delete(directAliasChain, sub)
+	defer delete(activeNodes, sub)
 	if dynRefNodes := yamlMappingValuesExact(sub, "$dynamicRef"); len(dynRefNodes) > 0 {
 		return "schema uses `$dynamicRef` which cannot be statically verified", maxLine(dynRefNodes[0].Line, sub.Line), true
 	}
@@ -1365,8 +1543,8 @@ func checkOpenAPIConditionalSubschema(root, sub *yaml.Node, isOpenAPI31 bool, vi
 		}
 	}
 	for _, typeNode := range yamlMappingValuesExact(sub, "type") {
-		if _, _, _, invalid := classifyOpenAPISchemaType(typeNode); invalid {
-			return "conditional/dependent subschema specifies an invalid or unknown `type` value", yamlNodeLine(typeNode, sub.Line), true
+		if _, _, _, invalid := classifyOpenAPISchemaType(typeNode, isOpenAPI31); invalid {
+			return "conditional/dependent subschema specifies an invalid or unsupported `type` value", yamlNodeLine(typeNode, sub.Line), true
 		}
 	}
 	if _, reason, line, invalid := checkOpenAPIEnumNodes(yamlMappingValuesExact(sub, "enum"), sub.Line); invalid {
@@ -1393,6 +1571,9 @@ func checkOpenAPIConditionalSubschema(root, sub *yaml.Node, isOpenAPI31 bool, vi
 		}
 	}
 	for _, prefixItems := range yamlMappingValuesExact(sub, "prefixItems") {
+		if !isOpenAPI31 {
+			return "conditional/dependent subschema uses `prefixItems` which is unsupported before OpenAPI 3.1", yamlNodeLine(prefixItems, sub.Line), true
+		}
 		if prefixItems == nil || prefixItems.Kind != yaml.SequenceNode || len(prefixItems.Content) == 0 {
 			return "conditional/dependent subschema has invalid or empty `prefixItems`", yamlNodeLine(prefixItems, sub.Line), true
 		}
@@ -1409,6 +1590,9 @@ func checkOpenAPIConditionalSubschema(root, sub *yaml.Node, isOpenAPI31 bool, vi
 		if b, ok := yamlPlainBoolScalar(items); ok {
 			if b {
 				return "conditional/dependent subschema sets `items: true` and accepts arbitrary elements", maxLine(items.Line, sub.Line), true
+			}
+			if !isOpenAPI31 {
+				return "conditional/dependent subschema uses boolean `items: false` which is unsupported before OpenAPI 3.1", maxLine(items.Line, sub.Line), true
 			}
 			continue
 		}
@@ -1448,26 +1632,25 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, isOpenAPI31 bool, visitedRef
 		if schema.Alias == nil {
 			return "invalid YAML alias in schema", schema.Line, true
 		}
-		if directAliasChain[schema.Alias] {
-			return "schema contains a cyclic YAML alias that cannot be statically verified", schema.Line, true
-		}
-		if activeNodes[schema.Alias] {
-			return "", 0, false
-		}
-		activeNodes[schema.Alias] = true
-		directAliasChain[schema.Alias] = true
-		defer delete(directAliasChain, schema.Alias)
-		defer delete(activeNodes, schema.Alias)
 		return findWeakOpenAPISchema(root, schema.Alias, isOpenAPI31, visitedRefs, directRefChain, activeNodes, directAliasChain, depth+1)
 	}
 	if schema.Kind != yaml.MappingNode {
 		if b, ok := yamlPlainBoolScalar(schema); ok {
 			if !b {
+				if !isOpenAPI31 {
+					return "boolean schema `false` is unsupported before OpenAPI 3.1", schema.Line, true
+				}
 				return "", 0, false
 			}
 			return "boolean schema `true` accepts arbitrary values", schema.Line, true
 		}
 		return "non-object schema value is invalid or unconstrained", schema.Line, true
+	}
+	if directAliasChain[schema] {
+		return "schema contains a cyclic YAML alias that cannot be statically verified", schema.Line, true
+	}
+	if activeNodes[schema] {
+		return "", 0, false
 	}
 
 	if dynRefNodes := yamlMappingValuesExact(schema, "$dynamicRef"); len(dynRefNodes) > 0 {
@@ -1478,10 +1661,16 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, isOpenAPI31 bool, visitedRef
 	// and unguarded self-referential `$ref` cycles (e.g. Loop -> Loop).
 	// In OpenAPI 3.1 / JSON Schema Draft 2020-12, sibling schema keywords alongside `$ref` are
 	// evaluated in conjunction with the `$ref` target, so route `$ref` + siblings through composed evaluation.
+	// In OpenAPI 3.0 (§4.7.23) and Swagger 2.0, sibling keywords alongside `$ref` are ignored by
+	// validators, so evaluate only the `$ref` target and never credit sibling keywords.
 	if refNodes := yamlMappingValuesExact(schema, "$ref"); len(refNodes) > 0 {
-		if openAPISchemaHasSiblingSchemaKeywords(schema) {
+		if isOpenAPI31 && openAPISchemaHasSiblingSchemaKeywords(schema) {
 			return evalOpenAPIAllOfSchema(root, schema, isOpenAPI31, visitedRefs, directRefChain, activeNodes, directAliasChain, depth)
 		}
+		activeNodes[schema] = true
+		directAliasChain[schema] = true
+		defer delete(directAliasChain, schema)
+		defer delete(activeNodes, schema)
 		for _, refNode := range refNodes {
 			refStr, ok := yamlPlainStringScalar(refNode)
 			if !ok || strings.TrimSpace(refStr) == "" {
@@ -1528,6 +1717,11 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, isOpenAPI31 bool, visitedRef
 		return evalOpenAPIAllOfSchema(root, schema, isOpenAPI31, visitedRefs, directRefChain, activeNodes, directAliasChain, depth)
 	}
 
+	activeNodes[schema] = true
+	directAliasChain[schema] = true
+	defer delete(directAliasChain, schema)
+	defer delete(activeNodes, schema)
+
 	// Union combinators: oneOf / anyOf (flag empty or non-sequence combinators; each alternative must be strict).
 	hasCombinator := false
 	for _, comb := range []string{"oneOf", "anyOf"} {
@@ -1546,9 +1740,9 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, isOpenAPI31 bool, visitedRef
 
 	var isObjectType, isArrayType, hasType bool
 	for _, typeNode := range yamlMappingValuesExact(schema, "type") {
-		o, a, h, invalid := classifyOpenAPISchemaType(typeNode)
+		o, a, h, invalid := classifyOpenAPISchemaType(typeNode, isOpenAPI31)
 		if invalid {
-			return "schema specifies an invalid or unknown `type` value", yamlNodeLine(typeNode, schema.Line), true
+			return "schema specifies an invalid or unsupported `type` value", yamlNodeLine(typeNode, schema.Line), true
 		}
 		isObjectType = isObjectType || o
 		isArrayType = isArrayType || a
@@ -1630,7 +1824,7 @@ func findWeakOpenAPISchema(root, schema *yaml.Node, isOpenAPI31 bool, visitedRef
 	return "", 0, false
 }
 
-func classifyOpenAPISchemaType(typeNode *yaml.Node) (isObject, isArray, hasType, invalid bool) {
+func classifyOpenAPISchemaType(typeNode *yaml.Node, isOpenAPI31 bool) (isObject, isArray, hasType, invalid bool) {
 	typeNode = resolveYAMLAlias(typeNode)
 	if typeNode == nil {
 		return false, false, false, true
@@ -1641,14 +1835,19 @@ func classifyOpenAPISchemaType(typeNode *yaml.Node) (isObject, isArray, hasType,
 			return true, false, true, false
 		case "array":
 			return false, true, true, false
-		case "string", "number", "integer", "boolean", "null":
+		case "string", "number", "integer", "boolean":
+			return false, false, true, false
+		case "null":
+			if !isOpenAPI31 {
+				return false, false, false, true
+			}
 			return false, false, true, false
 		default:
 			return false, false, false, true
 		}
 	}
 	if typeNode.Kind == yaml.SequenceNode {
-		if len(typeNode.Content) == 0 {
+		if !isOpenAPI31 || len(typeNode.Content) == 0 {
 			return false, false, false, true
 		}
 		for _, elem := range typeNode.Content {
@@ -1676,6 +1875,9 @@ func checkOpenAPIArraySchema(root, schema *yaml.Node, isOpenAPI31 bool, visitedR
 	prefixItemsNodes := yamlMappingValuesExact(schema, "prefixItems")
 
 	if len(prefixItemsNodes) > 0 {
+		if !isOpenAPI31 {
+			return "array schema uses `prefixItems` which is unsupported before OpenAPI 3.1; use `items` with a strict schema object", yamlNodeLine(prefixItemsNodes[0], schema.Line), true
+		}
 		for _, prefixItems := range prefixItemsNodes {
 			if prefixItems == nil || prefixItems.Kind != yaml.SequenceNode || len(prefixItems.Content) == 0 {
 				return "array schema has invalid or empty `prefixItems`", yamlNodeLine(prefixItems, schema.Line), true
@@ -1707,6 +1909,9 @@ func checkOpenAPIArraySchema(root, schema *yaml.Node, isOpenAPI31 bool, visitedR
 		if b, ok := yamlPlainBoolScalar(items); ok {
 			if b {
 				return "array schema sets `items: true` and accepts arbitrary elements", maxLine(items.Line, schema.Line), true
+			}
+			if !isOpenAPI31 {
+				return "array schema uses boolean `items: false` which is unsupported before OpenAPI 3.1; use a strict schema object", maxLine(items.Line, schema.Line), true
 			}
 			continue
 		}
@@ -1790,21 +1995,14 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, isOpenAPI31 bool, summary *o
 		if part.Alias == nil {
 			return "invalid YAML alias inside `allOf`", part.Line, true
 		}
-		if directAliasChain[part.Alias] {
-			return "allOf branch contains a cyclic YAML alias that cannot be statically verified", part.Line, true
-		}
-		if activeNodes[part.Alias] {
-			return "", 0, false
-		}
-		activeNodes[part.Alias] = true
-		directAliasChain[part.Alias] = true
-		defer delete(directAliasChain, part.Alias)
-		defer delete(activeNodes, part.Alias)
 		return collectOpenAPIAllOfPart(root, part.Alias, isOpenAPI31, summary, visitedRefs, directRefChain, activeNodes, directAliasChain, depth+1)
 	}
 	if part.Kind != yaml.MappingNode {
 		if b, ok := yamlPlainBoolScalar(part); ok {
 			if !b {
+				if !isOpenAPI31 {
+					return "boolean schema `false` inside `allOf` is unsupported before OpenAPI 3.1", part.Line, true
+				}
 				summary.hasExplicitType = true
 				summary.hasScalarType = true
 				return "", 0, false
@@ -1813,6 +2011,16 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, isOpenAPI31 bool, summary *o
 		}
 		return "non-object schema value inside `allOf` is invalid or unconstrained", part.Line, true
 	}
+	if directAliasChain[part] {
+		return "allOf branch contains a cyclic YAML alias that cannot be statically verified", part.Line, true
+	}
+	if activeNodes[part] {
+		return "", 0, false
+	}
+	activeNodes[part] = true
+	directAliasChain[part] = true
+	defer delete(directAliasChain, part)
+	defer delete(activeNodes, part)
 
 	if dynRefNodes := yamlMappingValuesExact(part, "$dynamicRef"); len(dynRefNodes) > 0 {
 		return "schema uses `$dynamicRef` which cannot be statically verified", maxLine(dynRefNodes[0].Line, part.Line), true
@@ -1846,8 +2054,13 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, isOpenAPI31 bool, summary *o
 				return fmt.Sprintf("%s (via %s)", reason, refStr), maxLine(refNode.Line, part.Line), true
 			}
 		}
-		// Do not return early: OpenAPI 3.1 / JSON Schema Draft 2020-12 evaluates sibling schema
-		// keywords alongside `$ref`, so continue inspecting all sibling keywords on `part`.
+		// In OpenAPI 3.0 (§4.7.23) and Swagger 2.0, sibling keywords alongside `$ref` are ignored
+		// by validators and must not be credited.
+		if !isOpenAPI31 {
+			return "", 0, false
+		}
+		// In OpenAPI 3.1 / JSON Schema Draft 2020-12, sibling schema keywords alongside `$ref`
+		// are evaluated in conjunction with the `$ref` target, so continue inspecting siblings.
 	}
 
 	if len(part.Content) == 0 {
@@ -1874,9 +2087,9 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, isOpenAPI31 bool, summary *o
 
 	var isObjectType, isArrayType, hasType bool
 	for _, typeNode := range yamlMappingValuesExact(part, "type") {
-		o, a, h, invalid := classifyOpenAPISchemaType(typeNode)
+		o, a, h, invalid := classifyOpenAPISchemaType(typeNode, isOpenAPI31)
 		if invalid {
-			return "allOf branch specifies an invalid or unknown `type` value", yamlNodeLine(typeNode, part.Line), true
+			return "allOf branch specifies an invalid or unsupported `type` value", yamlNodeLine(typeNode, part.Line), true
 		}
 		isObjectType = isObjectType || o
 		isArrayType = isArrayType || a
@@ -1932,6 +2145,9 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, isOpenAPI31 bool, summary *o
 	}
 
 	for _, prefixItems := range yamlMappingValuesExact(part, "prefixItems") {
+		if !isOpenAPI31 {
+			return "allOf array branch uses `prefixItems` which is unsupported before OpenAPI 3.1; use `items` with a strict schema object", yamlNodeLine(prefixItems, part.Line), true
+		}
 		summary.isArrayLike = true
 		summary.hasPrefixItems = true
 		if prefixItems == nil || prefixItems.Kind != yaml.SequenceNode || len(prefixItems.Content) == 0 {
@@ -1951,6 +2167,9 @@ func collectOpenAPIAllOfPart(root, part *yaml.Node, isOpenAPI31 bool, summary *o
 		if b, ok := yamlPlainBoolScalar(items); ok {
 			if b {
 				return "allOf array branch sets `items: true` and accepts arbitrary elements", maxLine(items.Line, part.Line), true
+			}
+			if !isOpenAPI31 {
+				return "allOf array branch uses boolean `items: false` which is unsupported before OpenAPI 3.1; use a strict schema object", maxLine(items.Line, part.Line), true
 			}
 			summary.hasItemsFalse = true
 			summary.hasArrayItems = true
@@ -2150,6 +2369,7 @@ type openAPIOpInventory struct {
 	hasBodyFinding       bool
 	hasUnresolvedBody    bool
 	hasUnresolvedParam   bool
+	unresolvedParamCount int
 	weakMediaTypes       map[string]bool
 	mediaTypesWithSchema map[string]bool
 	swaggerBodySchemas   int
@@ -2246,20 +2466,20 @@ func openAPI3ParamHasFinding(root, param *yaml.Node, isOpenAPI31 bool) bool {
 	return false
 }
 
-func inspectOpenAPI3ParamListForInventory(root, params *yaml.Node, isOpenAPI31 bool, strictKeys, weakKeys map[string]bool) (hasAnyFinding, hasUnresolvedParam bool) {
+func inspectOpenAPI3ParamListForInventory(root, params *yaml.Node, isOpenAPI31 bool, strictKeys, weakKeys map[string]bool) (hasAnyFinding bool, unresolvedCount int) {
 	if params == nil || params.Kind != yaml.SequenceNode {
-		return true, true
+		return true, 1
 	}
 	for _, elem := range params.Content {
 		param, _, isUnresolved := resolveOpenAPINodeRefStrict(root, elem, make(map[string]bool), 0)
 		if isUnresolved || param == nil || param.Kind != yaml.MappingNode {
 			hasAnyFinding = true
-			hasUnresolvedParam = true
+			unresolvedCount++
 			continue
 		}
 		pk, hasKey := openAPI3ParamIdentityKey(param)
 		if !hasKey {
-			hasUnresolvedParam = true
+			unresolvedCount++
 		}
 		if openAPI3ParamHasFinding(root, param, isOpenAPI31) {
 			hasAnyFinding = true
@@ -2271,7 +2491,7 @@ func inspectOpenAPI3ParamListForInventory(root, params *yaml.Node, isOpenAPI31 b
 			strictKeys[pk] = true
 		}
 	}
-	return hasAnyFinding, hasUnresolvedParam
+	return hasAnyFinding, unresolvedCount
 }
 
 func inspectOpenAPI3OpRequestBodiesForInventory(root, op *yaml.Node, isOpenAPI31 bool, entry *openAPIOpInventory) {
@@ -2341,15 +2561,24 @@ func inspectSwagger2OpBodyParamsForInventory(root *yaml.Node, holders []*yaml.No
 	for _, holder := range holders {
 		for _, params := range yamlMappingValuesExact(holder, "parameters") {
 			if params == nil || params.Kind != yaml.SequenceNode {
+				if checkUnresolvedRefs {
+					entry.hasAnyFinding = true
+					entry.hasBodyFinding = true
+					entry.hasUnresolvedBody = true
+					entry.unresolvedParamCount++
+					entry.hasUnresolvedParam = true
+				}
 				continue
 			}
 			for _, pe := range params.Content {
 				p, _, pUnresolved := resolveOpenAPINodeRefStrict(root, pe, make(map[string]bool), 0)
-				if pUnresolved {
+				if pUnresolved || p == nil || p.Kind != yaml.MappingNode {
 					if checkUnresolvedRefs {
 						entry.hasAnyFinding = true
 						entry.hasBodyFinding = true
 						entry.hasUnresolvedBody = true
+						entry.unresolvedParamCount++
+						entry.hasUnresolvedParam = true
 					}
 					continue
 				}
@@ -2360,8 +2589,22 @@ func inspectSwagger2OpBodyParamsForInventory(root *yaml.Node, holders []*yaml.No
 						break
 					}
 				}
+				pk, hasKey := openAPI3ParamIdentityKey(p)
 				if !isBody {
+					if !hasKey {
+						if checkUnresolvedRefs {
+							entry.hasAnyFinding = true
+							entry.unresolvedParamCount++
+							entry.hasUnresolvedParam = true
+						}
+					} else if !entry.weakParamKeys[pk] {
+						entry.strictParamKeys[pk] = true
+					}
 					continue
+				}
+				if !hasKey {
+					entry.unresolvedParamCount++
+					entry.hasUnresolvedParam = true
 				}
 				schemas := yamlMappingValuesExact(p, "schema")
 				if len(schemas) == 0 {
@@ -2369,7 +2612,9 @@ func inspectSwagger2OpBodyParamsForInventory(root *yaml.Node, holders []*yaml.No
 					entry.hasBodyFinding = true
 					continue
 				}
-				entry.swaggerBodySchemas++
+				if hasKey {
+					entry.swaggerBodySchemas++
+				}
 				for _, schemaNode := range schemas {
 					if _, _, isWeak := findWeakOpenAPISchemaRoot(root, schemaNode, false); isWeak {
 						entry.hasAnyFinding = true
@@ -2505,7 +2750,7 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 
 				pathHasHTTPServer := false
 				pathHasParamFinding := false
-				pathHasUnresolvedParam := false
+				pathUnresolvedParams := 0
 				pathStrictParams := make(map[string]bool)
 				pathWeakParams := make(map[string]bool)
 				if isOA3 {
@@ -2516,17 +2761,16 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 							}
 						}
 						for _, pParams := range yamlMappingValuesExact(pathItem, "parameters") {
-							paramFinding, unresolvedParam := inspectOpenAPI3ParamListForInventory(root, pParams, isOA31, pathStrictParams, pathWeakParams)
+							paramFinding, unresolvedCount := inspectOpenAPI3ParamListForInventory(root, pParams, isOA31, pathStrictParams, pathWeakParams)
 							if paramFinding {
 								pathHasParamFinding = true
 							}
-							if unresolvedParam {
-								pathHasUnresolvedParam = true
-							}
+							pathUnresolvedParams += unresolvedCount
 						}
 					}
 				}
 
+				pathParamsApplied := make(map[openAPIOpKey]bool)
 				for _, pathItem := range pathItems {
 					for j := 0; j+1 < len(pathItem.Content); j += 2 {
 						mk := resolveYAMLAlias(pathItem.Content[j])
@@ -2543,7 +2787,8 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 						if !isNonCanonical && (op == nil || op.Kind != yaml.MappingNode) {
 							continue
 						}
-						entry := ensureOp(openAPIOpKey{path: pathName, method: lowerMethod})
+						opKey := openAPIOpKey{path: pathName, method: lowerMethod}
+						entry := ensureOp(opKey)
 						if isNonCanonical {
 							docHasRootTransportFinding = true
 							inv.hasRootTransportFinding = true
@@ -2552,8 +2797,10 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 						if docHasRootTransportFinding || pathHasHTTPServer || pathHasParamFinding {
 							entry.hasAnyFinding = true
 						}
-						if isOA3 {
-							if pathHasUnresolvedParam {
+						if isOA3 && !pathParamsApplied[opKey] {
+							pathParamsApplied[opKey] = true
+							if pathUnresolvedParams > 0 {
+								entry.unresolvedParamCount += pathUnresolvedParams
 								entry.hasUnresolvedParam = true
 							}
 							for pk := range pathWeakParams {
@@ -2577,11 +2824,12 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 								}
 							}
 							for _, opParams := range yamlMappingValuesExact(op, "parameters") {
-								paramFinding, unresolvedParam := inspectOpenAPI3ParamListForInventory(root, opParams, isOA31, entry.strictParamKeys, entry.weakParamKeys)
+								paramFinding, unresolvedCount := inspectOpenAPI3ParamListForInventory(root, opParams, isOA31, entry.strictParamKeys, entry.weakParamKeys)
 								if paramFinding {
 									entry.hasAnyFinding = true
 								}
-								if unresolvedParam {
+								if unresolvedCount > 0 {
+									entry.unresolvedParamCount += unresolvedCount
 									entry.hasUnresolvedParam = true
 								}
 							}
@@ -2605,7 +2853,8 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 							inspectOpenAPI3OpRequestBodiesForInventory(root, op, isOA31, entry)
 						} else {
 							holders := []*yaml.Node{op}
-							if isStateChanging {
+							if isStateChanging && !pathParamsApplied[opKey] {
+								pathParamsApplied[opKey] = true
 								holders = append(holders, pathItems...)
 							}
 							inspectSwagger2OpBodyParamsForInventory(root, holders, isStateChanging, entry)
@@ -2629,7 +2878,11 @@ func openAPI3ServersHasCleartextHTTP(servers *yaml.Node) bool {
 		}
 		for _, urlNode := range yamlMappingValuesExact(srv, "url") {
 			if rawURL, ok := yamlPlainStringScalar(urlNode); ok && rawURL != "" {
-				for _, cand := range expandOpenAPI3ServerURLs(srv, rawURL) {
+				expanded, truncatedUnverified := expandOpenAPI3ServerURLs(srv, rawURL)
+				if truncatedUnverified {
+					return true
+				}
+				for _, cand := range expanded {
 					if strings.HasPrefix(strings.ToLower(strings.TrimSpace(cand)), "http://") && !isLocalhostURL(cand) {
 						return true
 					}

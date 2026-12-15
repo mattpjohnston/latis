@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/netip"
 	"os"
 	"path"
@@ -26,10 +27,12 @@ import (
 const maxHardeningYAMLDepth = 64
 
 var (
-	reCFNSubVar             = regexp.MustCompile(`\$\{([A-Za-z0-9_:-]+(?:\.[A-Za-z0-9_]+)?)\}`)
-	reAWSWAFv2ACLARN        = regexp.MustCompile(`^arn:aws(?:-[a-z0-9-]+)?:wafv2:[a-z0-9-]+:[0-9]{12}:(?:regional|global)/webacl/[^/\s]+/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	reAWSWAFClassicACLID    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	reAzureAppGWWAFPolicyID = regexp.MustCompile(`(?i)^/subscriptions/[^/\s]+/resourceGroups/[^/\s]+/providers/Microsoft\.Network/ApplicationGatewayWebApplicationFirewallPolicies/[^/\s]+$`)
+	reCFNSubVar               = regexp.MustCompile(`\$\{([A-Za-z0-9_:-]+(?:\.[A-Za-z0-9_]+)?)\}`)
+	reAWSWAFv2ACLARN          = regexp.MustCompile(`^arn:aws(?:-[a-z0-9-]+)?:wafv2:[a-z0-9-]+:[0-9]{12}:(?:regional|global)/webacl/[^/\s]+/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	reAWSWAFClassicACLID      = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	reAzureAppGWWAFPolicyID   = regexp.MustCompile(`(?i)^/subscriptions/[^/\s]+/resourceGroups/[^/\s]+/providers/Microsoft\.Network/ApplicationGatewayWebApplicationFirewallPolicies/[^/\s]+$`)
+	reGCPCloudArmorPolicyName = regexp.MustCompile(`^[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?$`)
+	reGCPCloudArmorPolicyPath = regexp.MustCompile(`(?i)^(?:https://(?:www\.)?googleapis\.com/compute/[^/\s]+/)?(?:projects/[^/\s]+/)?(?:global|regions/[^/\s]+)/securityPolicies/([a-z](?:[-a-z0-9]{0,61}[a-z0-9])?)$`)
 )
 
 // sanitizeFindingText strips ASCII/Unicode control characters (including CR/LF/tabs)
@@ -440,12 +443,14 @@ func tfAzureWAFPolicyHasEnforcement(blkBody *gotreesitter.Node, lang *gotreesitt
 		return false
 	}
 	enabledAttrs := hclBodyAttrs(psBody, lang, src, "enabled")
-	if len(enabledAttrs) != 1 {
+	if len(enabledAttrs) > 1 {
 		return false
 	}
-	enabled, okEnabled := hclExprStaticBool(enabledAttrs[0].expr, lang, src)
-	if !okEnabled || !enabled {
-		return false
+	if len(enabledAttrs) == 1 {
+		enabled, okEnabled := hclExprStaticBool(enabledAttrs[0].expr, lang, src)
+		if !okEnabled || !enabled {
+			return false
+		}
 	}
 	modeAttrs := hclBodyAttrs(psBody, lang, src, "mode")
 	if len(modeAttrs) != 1 {
@@ -869,21 +874,10 @@ func hclLookupObjectAttrExpr(expr *gotreesitter.Node, lang *gotreesitter.Languag
 	return cur, true
 }
 
-func nonEmptyAnyScalar(string) bool {
-	return true
-}
-
-func hclExprIsUnconditionalNonEmpty(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte, localExprs map[string]tfLocalExprEntry, fileVars map[string]string, depth int) bool {
-	return hclExprIsUnconditionalNonEmptyCheck(expr, lang, src, localExprs, fileVars, nil, depth)
-}
-
-func hclExprIsUnconditionalNonEmptyCheck(
+func hclExprIsUnconditionalNonEmpty(
 	expr *gotreesitter.Node,
 	lang *gotreesitter.Language,
 	src []byte,
-	localExprs map[string]tfLocalExprEntry,
-	fileVars map[string]string,
-	strCheck func(string) bool,
 	depth int,
 ) bool {
 	if expr == nil || expr.HasError() || depth > 8 {
@@ -904,26 +898,17 @@ func hclExprIsUnconditionalNonEmptyCheck(
 	}
 	if s, ok := hclExprStaticString(n, lang, src); ok {
 		trimmed := strings.TrimSpace(s)
-		if trimmed == "" || strings.EqualFold(trimmed, "null") {
-			return false
-		}
-		if strCheck != nil {
-			return strCheck(trimmed)
-		}
-		return true
+		return trimmed != "" && !strings.EqualFold(trimmed, "null")
 	}
 	switch n.Type(lang) {
 	case "for_expr":
 		return false
 	case "collection_value":
 		if n.NamedChildCount() == 1 {
-			return hclExprIsUnconditionalNonEmptyCheck(n.NamedChild(0), lang, src, localExprs, fileVars, strCheck, depth+1)
+			return hclExprIsUnconditionalNonEmpty(n.NamedChild(0), lang, src, depth+1)
 		}
 		return false
 	case "tuple":
-		if strCheck != nil {
-			return false
-		}
 		validElems := 0
 		for i := 0; i < n.NamedChildCount(); i++ {
 			ch := n.NamedChild(i)
@@ -931,15 +916,12 @@ func hclExprIsUnconditionalNonEmptyCheck(
 			if t == "tuple_start" || t == "tuple_end" {
 				continue
 			}
-			if hclExprIsUnconditionalNonEmptyCheck(ch, lang, src, localExprs, fileVars, nil, depth+1) {
+			if hclExprIsUnconditionalNonEmpty(ch, lang, src, depth+1) {
 				validElems++
 			}
 		}
 		return validElems > 0
 	case "object":
-		if strCheck != nil {
-			return false
-		}
 		return hclExprIsStaticNonEmptyCollection(n, lang, src)
 	case "function_call":
 		fnName, args, ok := hclFunctionCallNameAndArgs(n, lang, src)
@@ -948,16 +930,16 @@ func hclExprIsUnconditionalNonEmptyCheck(
 		}
 		switch fnName {
 		case "toset", "tolist", "tomap":
-			if strCheck != nil || len(args) != 1 {
+			if len(args) != 1 {
 				return false
 			}
-			return hclExprIsUnconditionalNonEmptyCheck(args[0], lang, src, localExprs, fileVars, nil, depth+1)
+			return hclExprIsUnconditionalNonEmpty(args[0], lang, src, depth+1)
 		case "try", "coalesce", "coalescelist":
 			if len(args) == 0 {
 				return false
 			}
 			for _, arg := range args {
-				if !hclExprIsUnconditionalNonEmptyCheck(arg, lang, src, localExprs, fileVars, strCheck, depth+1) {
+				if !hclExprIsUnconditionalNonEmpty(arg, lang, src, depth+1) {
 					return false
 				}
 			}
@@ -970,35 +952,8 @@ func hclExprIsUnconditionalNonEmptyCheck(
 
 	if parts, ok := hclExtractAttrPath(n, lang, src); ok {
 		switch parts[0] {
-		case "local":
-			if localExprs == nil || len(parts) < 2 {
-				return false
-			}
-			entry, exists := localExprs[parts[1]]
-			if !exists || entry.node == nil {
-				return false
-			}
-			targetExpr, targetLang, targetSrc := entry.node, entry.lang, entry.src
-			if len(parts) > 2 {
-				nested, found := hclLookupObjectAttrExpr(targetExpr, targetLang, targetSrc, parts[2:])
-				if !found {
-					return false
-				}
-				targetExpr = nested
-			}
-			return hclExprIsUnconditionalNonEmptyCheck(targetExpr, targetLang, targetSrc, localExprs, fileVars, strCheck, depth+1)
-		case "var":
-			if len(parts) != 2 || fileVars == nil {
-				return false
-			}
-			defVal, proven := fileVars[parts[1]]
-			if !proven {
-				return false
-			}
-			if strCheck != nil {
-				return strCheck(defVal)
-			}
-			return true
+		case "local", "var":
+			return false
 		case "data":
 			// Unconditional data source attribute reference: data.<type>.<name>.<attr>[...]
 			return len(parts) >= 4 && isTFProviderResourceType(parts[1])
@@ -1013,16 +968,7 @@ func hclExprIsUnconditionalNonEmptyCheck(
 
 func hclBodyHasUnconditionalNonEmptyAttr(body *gotreesitter.Node, lang *gotreesitter.Language, src []byte, name string) bool {
 	for _, a := range hclBodyAttrs(body, lang, src, name) {
-		if hclExprIsUnconditionalNonEmpty(a.expr, lang, src, nil, nil, 0) {
-			return true
-		}
-	}
-	return false
-}
-
-func hclBodyHasUnconditionalNonEmptyScalarAttr(body *gotreesitter.Node, lang *gotreesitter.Language, src []byte, name string, localExprs map[string]tfLocalExprEntry, fileVars map[string]string) bool {
-	for _, a := range hclBodyAttrs(body, lang, src, name) {
-		if hclExprIsUnconditionalNonEmptyCheck(a.expr, lang, src, localExprs, fileVars, nonEmptyAnyScalar, 0) {
+		if hclExprIsUnconditionalNonEmpty(a.expr, lang, src, 0) {
 			return true
 		}
 	}
@@ -1291,6 +1237,133 @@ func hclExprIsValidAzureFirewallPolicyIDAttr(
 func hclBodyHasUnconditionalAzureFirewallPolicyIDAttr(body *gotreesitter.Node, lang *gotreesitter.Language, src []byte, relPath string, localExprs map[string]tfLocalExprEntry, fileVars map[string]string, wafIdx *hardeningWAFIndex) bool {
 	for _, a := range hclBodyAttrs(body, lang, src, "firewall_policy_id") {
 		if hclExprIsValidAzureFirewallPolicyIDAttr(a.expr, lang, src, relPath, localExprs, fileVars, wafIdx, 0) {
+			return true
+		}
+	}
+	return false
+}
+
+func isBogusGCPCloudArmorPolicyName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "", "none", "disabled", "disable", "off", "false", "true", "null", "nil", "noop", "empty", "na", "todo", "tbd", "placeholder", "changeme":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidGCPCloudArmorPolicyLiteral(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || isBogusGCPCloudArmorPolicyName(trimmed) {
+		return false
+	}
+	if strings.ContainsAny(trimmed, "/: \t\r\n") {
+		m := reGCPCloudArmorPolicyPath.FindStringSubmatch(trimmed)
+		return len(m) == 2 && !isBogusGCPCloudArmorPolicyName(m[1])
+	}
+	return reGCPCloudArmorPolicyName.MatchString(trimmed)
+}
+
+func hclExprIsValidGCPCloudArmorPolicyAttr(
+	expr *gotreesitter.Node,
+	lang *gotreesitter.Language,
+	src []byte,
+	localExprs map[string]tfLocalExprEntry,
+	fileVars map[string]string,
+	depth int,
+) bool {
+	if expr == nil || expr.HasError() || depth > 8 {
+		return false
+	}
+	n := hclUnwrapExpr(expr, lang)
+	if n == nil || n.HasError() {
+		return false
+	}
+	if hclExprHasConditional(n, lang) || hclExprIsNull(n, lang, src) {
+		return false
+	}
+	if _, ok := hclExprStaticBool(n, lang, src); ok {
+		return false
+	}
+	if s, ok := hclExprStaticString(n, lang, src); ok {
+		return isValidGCPCloudArmorPolicyLiteral(s)
+	}
+	switch n.Type(lang) {
+	case "for_expr", "collection_value", "tuple", "object":
+		return false
+	case "function_call":
+		fnName, args, ok := hclFunctionCallNameAndArgs(n, lang, src)
+		if !ok || len(args) == 0 {
+			return false
+		}
+		switch fnName {
+		case "try", "coalesce":
+			for _, arg := range args {
+				if !hclExprIsValidGCPCloudArmorPolicyAttr(arg, lang, src, localExprs, fileVars, depth+1) {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	}
+	if parts, ok := hclExtractAttrPath(n, lang, src); ok {
+		switch parts[0] {
+		case "local":
+			if localExprs == nil || len(parts) < 2 {
+				return false
+			}
+			entry, exists := localExprs[parts[1]]
+			if !exists || entry.node == nil {
+				return false
+			}
+			targetExpr, targetLang, targetSrc := entry.node, entry.lang, entry.src
+			if len(parts) > 2 {
+				nested, found := hclLookupObjectAttrExpr(targetExpr, targetLang, targetSrc, parts[2:])
+				if !found {
+					return false
+				}
+				targetExpr = nested
+			}
+			return hclExprIsValidGCPCloudArmorPolicyAttr(targetExpr, targetLang, targetSrc, localExprs, fileVars, depth+1)
+		case "var":
+			if len(parts) != 2 || fileVars == nil {
+				return false
+			}
+			defVal, proven := fileVars[parts[1]]
+			if !proven {
+				return false
+			}
+			return isValidGCPCloudArmorPolicyLiteral(defVal)
+		case "data":
+			if len(parts) != 4 {
+				return false
+			}
+			switch parts[1] {
+			case "google_compute_security_policy", "google_compute_region_security_policy":
+				return parts[3] == "id" || parts[3] == "self_link" || parts[3] == "name"
+			default:
+				return false
+			}
+		default:
+			if len(parts) != 3 {
+				return false
+			}
+			switch parts[0] {
+			case "google_compute_security_policy", "google_compute_region_security_policy":
+				return parts[2] == "id" || parts[2] == "self_link" || parts[2] == "name"
+			default:
+				return false
+			}
+		}
+	}
+	return false
+}
+
+func hclBodyHasUnconditionalGCPCloudArmorPolicyAttr(body *gotreesitter.Node, lang *gotreesitter.Language, src []byte, attrName string, localExprs map[string]tfLocalExprEntry, fileVars map[string]string) bool {
+	for _, a := range hclBodyAttrs(body, lang, src, attrName) {
+		if hclExprIsValidGCPCloudArmorPolicyAttr(a.expr, lang, src, localExprs, fileVars, 0) {
 			return true
 		}
 	}
@@ -1691,29 +1764,123 @@ func collectAllCFNDescendantLogicalIDs(node *yaml.Node, active map[*yaml.Node]bo
 	return out, true
 }
 
-type cfnDocMappings struct {
-	hasDuplicateKeys bool
-	maps             map[string]map[string]map[string]*yaml.Node
-	mapDup           map[string]bool
-	topDup           map[string]map[string]bool
+type cfnParamInfo struct {
+	hasDefault      bool
+	defaultScalar   string
+	defaultIsScalar bool
+	defaultIsNull   bool
 }
 
-func collectCFNDocMappings(root *yaml.Node) *cfnDocMappings {
+type cfnDocMappings struct {
+	hasDuplicateKeys     bool
+	maps                 map[string]map[string]map[string]*yaml.Node
+	mapDup               map[string]bool
+	topDup               map[string]map[string]bool
+	params               map[string]cfnParamInfo
+	paramsHaveDupKeys    bool
+	resourceTypes        map[string]string
+	resourcesHaveDupKeys bool
+}
+
+func cfnIsAllowedWAFResourceType(resType string) bool {
+	switch strings.ToLower(strings.TrimSpace(resType)) {
+	case "aws::wafv2::webacl", "aws::waf::webacl", "aws::wafregional::webacl":
+		return true
+	default:
+		return false
+	}
+}
+
+func collectCFNDocMappingsWithExtraResources(root *yaml.Node, extraResTypes map[string]string) *cfnDocMappings {
 	out := &cfnDocMappings{
-		maps:   make(map[string]map[string]map[string]*yaml.Node),
-		mapDup: make(map[string]bool),
-		topDup: make(map[string]map[string]bool),
+		maps:          make(map[string]map[string]map[string]*yaml.Node),
+		mapDup:        make(map[string]bool),
+		topDup:        make(map[string]map[string]bool),
+		params:        make(map[string]cfnParamInfo),
+		resourceTypes: make(map[string]string),
+	}
+	for id, rt := range extraResTypes {
+		out.resourceTypes[strings.ToLower(strings.TrimSpace(id))] = strings.TrimSpace(rt)
 	}
 	if root == nil || root.Kind != yaml.MappingNode {
 		return out
 	}
-	var mappingsNode *yaml.Node
-	mappingsCount := 0
+	var mappingsNode, paramsNode, resNode *yaml.Node
+	mappingsCount, paramsCount, resCount := 0, 0, 0
 	for i := 0; i+1 < len(root.Content); i += 2 {
 		k := resolveYAMLAlias(root.Content[i])
-		if k != nil && k.Kind == yaml.ScalarNode && k.Value == "Mappings" {
+		if k == nil || k.Kind != yaml.ScalarNode {
+			continue
+		}
+		switch k.Value {
+		case "Mappings":
 			mappingsCount++
 			mappingsNode = resolveYAMLAlias(root.Content[i+1])
+		case "Parameters":
+			paramsCount++
+			paramsNode = resolveYAMLAlias(root.Content[i+1])
+		case "Resources":
+			resCount++
+			resNode = resolveYAMLAlias(root.Content[i+1])
+		}
+	}
+	if paramsCount > 1 {
+		out.paramsHaveDupKeys = true
+	} else if paramsNode != nil && paramsNode.Kind == yaml.MappingNode {
+		if yamlNodeHasDuplicateKeys(paramsNode) {
+			out.paramsHaveDupKeys = true
+		} else {
+			for i := 0; i+1 < len(paramsNode.Content); i += 2 {
+				pk := resolveYAMLAlias(paramsNode.Content[i])
+				pv := resolveYAMLAlias(paramsNode.Content[i+1])
+				if pk == nil || pk.Kind != yaml.ScalarNode {
+					continue
+				}
+				name := strings.ToLower(strings.TrimSpace(pk.Value))
+				if name == "" {
+					continue
+				}
+				var pInfo cfnParamInfo
+				if pv != nil && pv.Kind == yaml.MappingNode {
+					for j := 0; j+1 < len(pv.Content); j += 2 {
+						dk := resolveYAMLAlias(pv.Content[j])
+						if dk == nil || dk.Kind != yaml.ScalarNode || dk.Value != "Default" {
+							continue
+						}
+						dv := resolveYAMLAlias(pv.Content[j+1])
+						pInfo.hasDefault = true
+						if dv == nil || isYAMLNullScalar(dv) {
+							pInfo.defaultIsNull = true
+						} else if s, ok := yamlPlainStringScalar(dv); ok {
+							pInfo.defaultIsScalar = true
+							pInfo.defaultScalar = s
+						}
+					}
+				}
+				out.params[name] = pInfo
+			}
+		}
+	}
+	if resCount > 1 {
+		out.resourcesHaveDupKeys = true
+	} else if resNode != nil && resNode.Kind == yaml.MappingNode {
+		if yamlNodeHasDuplicateKeys(resNode) {
+			out.resourcesHaveDupKeys = true
+		} else {
+			for i := 0; i+1 < len(resNode.Content); i += 2 {
+				rk := resolveYAMLAlias(resNode.Content[i])
+				rv := resolveYAMLAlias(resNode.Content[i+1])
+				if rk == nil || rk.Kind != yaml.ScalarNode || rv == nil || rv.Kind != yaml.MappingNode {
+					continue
+				}
+				id := strings.ToLower(strings.TrimSpace(rk.Value))
+				if id == "" {
+					continue
+				}
+				if tv, ok := yamlPlainStringScalar(yamlMappingValue(rv, "Type")); ok {
+					out.resourceTypes[id] = strings.TrimSpace(tv)
+				}
+			}
 		}
 	}
 	if mappingsCount > 1 {
@@ -1771,15 +1938,30 @@ func collectCFNDocMappings(root *yaml.Node) *cfnDocMappings {
 	return out
 }
 
-func cfnFindInMapDefaultValueNode(arg *yaml.Node) *yaml.Node {
+func cfnFindInMapDefaultValueOpt(arg *yaml.Node) (defNode *yaml.Node, hasDefaultOpt bool, optInvalid bool) {
 	if arg == nil || arg.Kind != yaml.SequenceNode || len(arg.Content) < 4 {
-		return nil
+		return nil, false, false
 	}
 	opt := resolveYAMLAlias(arg.Content[3])
 	if opt == nil || opt.Kind != yaml.MappingNode || yamlNodeHasDuplicateKeys(opt) {
+		return nil, false, true
+	}
+	for i := 0; i+1 < len(opt.Content); i += 2 {
+		k := resolveYAMLAlias(opt.Content[i])
+		if k != nil && k.Kind == yaml.ScalarNode && strings.EqualFold(strings.TrimSpace(k.Value), "DefaultValue") {
+			hasDefaultOpt = true
+			defNode = resolveYAMLAlias(opt.Content[i+1])
+		}
+	}
+	return defNode, hasDefaultOpt, false
+}
+
+func cfnFindInMapDefaultValueNode(arg *yaml.Node) *yaml.Node {
+	defNode, hasDef, invalid := cfnFindInMapDefaultValueOpt(arg)
+	if invalid || !hasDef {
 		return nil
 	}
-	return resolveYAMLAlias(yamlMappingValue(opt, "DefaultValue"))
+	return defNode
 }
 
 func cfnIsValidWAFScalarValue(raw string) bool {
@@ -1819,95 +2001,171 @@ func cfnResolveFindInMapNode(arg *yaml.Node, docMappings *cfnDocMappings, depth 
 	return nil, true
 }
 
-func cfnDynamicFindInMapValidWAF(arg *yaml.Node, docMappings *cfnDocMappings, depth int) bool {
+// cfnFindInMapCandidates resolves all candidate mapping nodes (including DefaultValue when present
+// on dynamic-key lookups) that a Fn::FindInMap expression can return.
+func cfnFindInMapCandidates(arg *yaml.Node, docMappings *cfnDocMappings, depth int) ([]*yaml.Node, bool) {
 	if arg == nil || arg.Kind != yaml.SequenceNode || len(arg.Content) < 3 {
-		return false
+		return nil, false
 	}
 	if docMappings == nil || docMappings.hasDuplicateKeys {
-		return false
+		return nil, false
 	}
 	if !cfnWebACLArgNonEmpty(arg.Content[0], docMappings, depth+1) ||
 		!cfnWebACLArgNonEmpty(arg.Content[1], docMappings, depth+1) ||
 		!cfnWebACLArgNonEmpty(arg.Content[2], docMappings, depth+1) {
-		return false
+		return nil, false
 	}
-	defNode := cfnFindInMapDefaultValueNode(arg)
-	nodeValidWAF := func(n *yaml.Node) bool {
-		if n == nil {
-			return false
-		}
-		if s, ok := cfnEvalStaticString(n, docMappings, depth+1); ok {
-			return cfnIsValidWAFScalarValue(s)
-		}
-		return false
+	defNode, hasDefaultOpt, optInvalid := cfnFindInMapDefaultValueOpt(arg)
+	if optInvalid {
+		return nil, false
 	}
 	mapName, okM := cfnEvalStaticString(arg.Content[0], docMappings, depth+1)
 	topKey, okT := cfnEvalStaticString(arg.Content[1], docMappings, depth+1)
 	secKey, okS := cfnEvalStaticString(arg.Content[2], docMappings, depth+1)
 	if okM && okT && okS {
 		valNode, _ := cfnResolveFindInMapNode(arg, docMappings, depth+1)
-		return nodeValidWAF(valNode)
+		if valNode == nil {
+			return nil, false
+		}
+		return []*yaml.Node{valNode}, true
 	}
+
+	var candidates []*yaml.Node
+	if hasDefaultOpt {
+		if defNode == nil || isYAMLNullScalar(defNode) {
+			return nil, false
+		}
+		candidates = append(candidates, defNode)
+	}
+
 	if !okM {
 		if len(docMappings.maps) == 0 {
-			return nodeValidWAF(defNode)
+			return candidates, hasDefaultOpt && len(candidates) > 0
 		}
-		return true
+		matchedFromMaps := 0
+		for mName, topMap := range docMappings.maps {
+			if docMappings.mapDup[mName] {
+				return nil, false
+			}
+			switch {
+			case okT && okS:
+				if docMappings.topDup[mName] != nil && docMappings.topDup[mName][topKey] {
+					return nil, false
+				}
+				if secMap, hasT := topMap[topKey]; hasT {
+					if valNode, hasS := secMap[secKey]; hasS {
+						candidates = append(candidates, valNode)
+						matchedFromMaps++
+					}
+				}
+			case !okT && okS:
+				for tk, secMap := range topMap {
+					if docMappings.topDup[mName] != nil && docMappings.topDup[mName][tk] {
+						return nil, false
+					}
+					if valNode, hasS := secMap[secKey]; hasS {
+						candidates = append(candidates, valNode)
+						matchedFromMaps++
+					}
+				}
+			case okT && !okS:
+				if docMappings.topDup[mName] != nil && docMappings.topDup[mName][topKey] {
+					return nil, false
+				}
+				if secMap, hasT := topMap[topKey]; hasT {
+					for _, valNode := range secMap {
+						candidates = append(candidates, valNode)
+						matchedFromMaps++
+					}
+				}
+			default:
+				for tk, secMap := range topMap {
+					if docMappings.topDup[mName] != nil && docMappings.topDup[mName][tk] {
+						return nil, false
+					}
+					for _, valNode := range secMap {
+						candidates = append(candidates, valNode)
+						matchedFromMaps++
+					}
+				}
+			}
+		}
+		if matchedFromMaps == 0 && !hasDefaultOpt {
+			return nil, false
+		}
+		return candidates, len(candidates) > 0
 	}
+
 	if docMappings.mapDup[mapName] {
-		return false
+		return nil, false
 	}
 	topMap, exists := docMappings.maps[mapName]
 	if !exists || len(topMap) == 0 {
-		return nodeValidWAF(defNode)
+		return candidates, hasDefaultOpt && len(candidates) > 0
 	}
 	if !okT && okS {
 		for tk, secMap := range topMap {
 			if docMappings.topDup[mapName] != nil && docMappings.topDup[mapName][tk] {
-				return false
+				return nil, false
 			}
 			valNode, hasSec := secMap[secKey]
 			if !hasSec {
-				if !nodeValidWAF(defNode) {
-					return false
+				if !hasDefaultOpt {
+					return nil, false
 				}
 				continue
 			}
-			if !nodeValidWAF(valNode) {
-				return false
-			}
+			candidates = append(candidates, valNode)
 		}
-		return true
+		return candidates, len(candidates) > 0
 	}
 	if okT && !okS {
 		if docMappings.topDup[mapName] != nil && docMappings.topDup[mapName][topKey] {
-			return false
+			return nil, false
 		}
 		secMap, hasTop := topMap[topKey]
 		if !hasTop || len(secMap) == 0 {
-			return nodeValidWAF(defNode)
+			return candidates, hasDefaultOpt && len(candidates) > 0
 		}
 		for _, valNode := range secMap {
-			if !nodeValidWAF(valNode) {
-				return false
-			}
+			candidates = append(candidates, valNode)
 		}
-		return true
+		return candidates, len(candidates) > 0
 	}
-	// Both topKey and secKey are dynamic: every entry in the named map must be a valid WAF scalar.
-	seenAny := false
+	// Both topKey and secKey are dynamic: every entry in the named map is a candidate.
 	for tk, secMap := range topMap {
 		if docMappings.topDup[mapName] != nil && docMappings.topDup[mapName][tk] {
-			return false
+			return nil, false
 		}
 		for _, valNode := range secMap {
-			seenAny = true
-			if !nodeValidWAF(valNode) {
-				return false
-			}
+			candidates = append(candidates, valNode)
 		}
 	}
-	return seenAny
+	return candidates, len(candidates) > 0
+}
+
+func cfnDynamicFindInMapValidWAF(arg *yaml.Node, docMappings *cfnDocMappings, depth int, requireWAFValue bool) bool {
+	cands, ok := cfnFindInMapCandidates(arg, docMappings, depth)
+	if !ok || len(cands) == 0 {
+		return false
+	}
+	for _, n := range cands {
+		if n == nil {
+			return false
+		}
+		s, okS := cfnEvalStaticString(n, docMappings, depth+1)
+		if !okS {
+			return false
+		}
+		if requireWAFValue {
+			if !cfnIsValidWAFScalarValue(s) {
+				return false
+			}
+		} else if strings.TrimSpace(s) == "" {
+			return false
+		}
+	}
+	return true
 }
 
 type cfnTemplatePiece struct {
@@ -2304,6 +2562,165 @@ func cfnEvalStaticString(node *yaml.Node, docMappings *cfnDocMappings, depth int
 	return "", false
 }
 
+func cfnRefNameIsValidWAF(refName string, docMappings *cfnDocMappings, requireWAFValue bool) bool {
+	trimmed := strings.TrimSpace(refName)
+	if trimmed == "" {
+		return false
+	}
+	if requireWAFValue && strings.HasPrefix(trimmed, "AWS::") {
+		return false
+	}
+	if docMappings == nil {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	if requireWAFValue {
+		if docMappings.resourcesHaveDupKeys || docMappings.paramsHaveDupKeys {
+			return false
+		}
+		if resType, isRes := docMappings.resourceTypes[lower]; isRes {
+			return cfnIsAllowedWAFResourceType(resType)
+		}
+	}
+	if pInfo, isParam := docMappings.params[lower]; isParam {
+		if docMappings.paramsHaveDupKeys {
+			return false
+		}
+		if pInfo.hasDefault {
+			if pInfo.defaultIsNull || !pInfo.defaultIsScalar {
+				return false
+			}
+			if requireWAFValue {
+				return cfnIsValidWAFScalarValue(pInfo.defaultScalar)
+			}
+			return strings.TrimSpace(pInfo.defaultScalar) != ""
+		}
+	}
+	return true
+}
+
+func cfnGetAttResourceIsValidWAF(resID string, docMappings *cfnDocMappings, requireWAFValue bool) bool {
+	trimmed := strings.TrimSpace(resID)
+	if trimmed == "" {
+		return false
+	}
+	if !requireWAFValue || docMappings == nil {
+		return true
+	}
+	if docMappings.resourcesHaveDupKeys {
+		return false
+	}
+	if resType, isRes := docMappings.resourceTypes[strings.ToLower(trimmed)]; isRes {
+		return cfnIsAllowedWAFResourceType(resType)
+	}
+	return true
+}
+
+func cfnSubTemplateValidWAF(tmpl string, varMap map[string]*yaml.Node, docMappings *cfnDocMappings, depth int, requireWAFValue bool) bool {
+	trimmedTmpl := strings.TrimSpace(tmpl)
+	if trimmedTmpl == "" {
+		return false
+	}
+	// Validate every entry in Fn::Sub's variable map (rejecting null, empty strings, and non-scalar/non-intrinsic nodes).
+	for kName, vNode := range varMap {
+		v := resolveYAMLAlias(vNode)
+		if v == nil || isYAMLNullScalar(v) {
+			return false
+		}
+		isSoleVar := trimmedTmpl == "${"+kName+"}"
+		if sv, isStatic := cfnEvalStaticString(v, docMappings, depth+1); isStatic {
+			if strings.TrimSpace(sv) == "" {
+				return false
+			}
+			if requireWAFValue && isSoleVar && !cfnIsValidWAFScalarValue(sv) {
+				return false
+			}
+			continue
+		}
+		if _, _, isIntr := cfnIntrinsicOp(v); !isIntr {
+			return false
+		}
+		if requireWAFValue && isSoleVar {
+			if !cfnWebACLIntrinsicValid(v, docMappings, depth+1, true) {
+				return false
+			}
+		} else if !cfnWebACLArgNonEmpty(v, docMappings, depth+1) {
+			return false
+		}
+	}
+	// Validate unshadowed ${Var} / ${Res.Attr} references in the template string.
+	for _, m := range reCFNSubVar.FindAllStringSubmatch(tmpl, -1) {
+		rawExpr := strings.TrimSpace(m[1])
+		if rawExpr == "" || strings.HasPrefix(rawExpr, "!") {
+			continue
+		}
+		if varMap != nil {
+			if _, shadowed := varMap[rawExpr]; shadowed {
+				continue
+			}
+		}
+		isSoleVar := trimmedTmpl == "${"+rawExpr+"}"
+		if dot := strings.IndexByte(rawExpr, '.'); dot >= 0 {
+			resID := strings.TrimSpace(rawExpr[:dot])
+			if !cfnGetAttResourceIsValidWAF(resID, docMappings, requireWAFValue && isSoleVar) {
+				return false
+			}
+			continue
+		}
+		if !cfnRefNameIsValidWAF(rawExpr, docMappings, requireWAFValue && isSoleVar) {
+			return false
+		}
+	}
+	return true
+}
+
+func cfnJoinListCandidateValid(delim string, hasStaticDelim bool, list *yaml.Node, docMappings *cfnDocMappings, depth int, requireWAFValue bool) bool {
+	list = resolveYAMLAlias(list)
+	if list == nil || list.Kind != yaml.SequenceNode || len(list.Content) == 0 {
+		return false
+	}
+	if hasStaticDelim {
+		allStatic := true
+		parts := make([]string, 0, len(list.Content))
+		for _, el := range list.Content {
+			if s, ok := cfnEvalStaticString(el, docMappings, depth+1); ok {
+				parts = append(parts, s)
+			} else {
+				allStatic = false
+				break
+			}
+		}
+		if allStatic {
+			joined := strings.Join(parts, delim)
+			if requireWAFValue {
+				return cfnIsValidWAFScalarValue(joined)
+			}
+			return strings.TrimSpace(joined) != ""
+		}
+	}
+	if len(list.Content) == 1 && requireWAFValue {
+		el := list.Content[0]
+		if s, isStatic := cfnEvalStaticString(el, docMappings, depth+1); isStatic {
+			return cfnIsValidWAFScalarValue(s)
+		}
+		return cfnWebACLIntrinsicValid(el, docMappings, depth+1, true)
+	}
+	hasNonEmpty := false
+	for _, elem := range list.Content {
+		if s, isStatic := cfnEvalStaticString(elem, docMappings, depth+1); isStatic {
+			if strings.TrimSpace(s) != "" {
+				hasNonEmpty = true
+			}
+			continue
+		}
+		if !cfnWebACLArgNonEmpty(elem, docMappings, depth+1) {
+			return false
+		}
+		hasNonEmpty = true
+	}
+	return hasNonEmpty
+}
+
 func cfnWebACLArgNonEmpty(node *yaml.Node, docMappings *cfnDocMappings, depth int) bool {
 	if depth > maxHardeningYAMLDepth {
 		return false
@@ -2315,7 +2732,7 @@ func cfnWebACLArgNonEmpty(node *yaml.Node, docMappings *cfnDocMappings, depth in
 	if s, isStatic := cfnEvalStaticString(node, docMappings, depth+1); isStatic {
 		return strings.TrimSpace(s) != ""
 	}
-	return cfnWebACLIntrinsicValid(node, docMappings, depth+1)
+	return cfnWebACLIntrinsicValid(node, docMappings, depth+1, false)
 }
 
 func cfnWebACLListIntrinsicValid(listOp string, listArg *yaml.Node, docMappings *cfnDocMappings, depth int) bool {
@@ -2337,7 +2754,7 @@ func cfnWebACLListIntrinsicValid(listOp string, listArg *yaml.Node, docMappings 
 		return cfnWebACLArgNonEmpty(listArg.Content[1], docMappings, depth+1)
 	case "Ref":
 		s, ok := cfnScalarString(listArg)
-		return ok && strings.TrimSpace(s) != ""
+		return ok && cfnRefNameIsValidWAF(s, docMappings, false)
 	case "Fn::GetAtt":
 		if s, ok := cfnScalarString(listArg); ok {
 			return strings.TrimSpace(s) != ""
@@ -2348,24 +2765,23 @@ func cfnWebACLListIntrinsicValid(listOp string, listArg *yaml.Node, docMappings 
 	case "Fn::ImportValue":
 		return cfnWebACLArgNonEmpty(listArg, docMappings, depth+1)
 	case "Fn::FindInMap":
-		if listArg.Kind != yaml.SequenceNode || len(listArg.Content) < 3 {
+		cands, ok := cfnFindInMapCandidates(listArg, docMappings, depth+1)
+		if !ok || len(cands) == 0 {
 			return false
 		}
-		if valNode, staticKeys := cfnResolveFindInMapNode(listArg, docMappings, depth+1); staticKeys {
-			return valNode != nil && valNode.Kind == yaml.SequenceNode && len(valNode.Content) > 0
+		for _, c := range cands {
+			c = resolveYAMLAlias(c)
+			if c == nil || c.Kind != yaml.SequenceNode || len(c.Content) == 0 {
+				return false
+			}
 		}
-		if docMappings == nil || docMappings.hasDuplicateKeys || len(docMappings.maps) == 0 {
-			return false
-		}
-		return cfnWebACLArgNonEmpty(listArg.Content[0], docMappings, depth+1) &&
-			cfnWebACLArgNonEmpty(listArg.Content[1], docMappings, depth+1) &&
-			cfnWebACLArgNonEmpty(listArg.Content[2], docMappings, depth+1)
+		return true
 	default:
 		return false
 	}
 }
 
-func cfnWebACLIntrinsicValid(node *yaml.Node, docMappings *cfnDocMappings, depth int) bool {
+func cfnWebACLIntrinsicValid(node *yaml.Node, docMappings *cfnDocMappings, depth int, requireWAFValue bool) bool {
 	if depth > maxHardeningYAMLDepth {
 		return false
 	}
@@ -2377,14 +2793,30 @@ func cfnWebACLIntrinsicValid(node *yaml.Node, docMappings *cfnDocMappings, depth
 	switch op {
 	case "Ref":
 		s, okS := cfnScalarString(arg)
-		return okS && strings.TrimSpace(s) != ""
+		return okS && cfnRefNameIsValidWAF(s, docMappings, requireWAFValue)
 	case "Fn::GetAtt":
 		if s, okS := cfnScalarString(arg); okS {
-			return strings.TrimSpace(s) != ""
+			trimmed := strings.TrimSpace(s)
+			if trimmed == "" {
+				return false
+			}
+			resID := trimmed
+			if dot := strings.IndexByte(trimmed, '.'); dot >= 0 {
+				resID = trimmed[:dot]
+			}
+			return cfnGetAttResourceIsValidWAF(resID, docMappings, requireWAFValue)
 		}
-		return arg.Kind == yaml.SequenceNode && len(arg.Content) >= 2 &&
-			cfnWebACLArgNonEmpty(arg.Content[0], docMappings, depth+1) &&
-			cfnWebACLArgNonEmpty(arg.Content[1], docMappings, depth+1)
+		if arg.Kind != yaml.SequenceNode || len(arg.Content) < 2 ||
+			!cfnWebACLArgNonEmpty(arg.Content[0], docMappings, depth+1) ||
+			!cfnWebACLArgNonEmpty(arg.Content[1], docMappings, depth+1) {
+			return false
+		}
+		if resID, okID := cfnEvalStaticString(arg.Content[0], docMappings, depth+1); okID {
+			if !cfnGetAttResourceIsValidWAF(resID, docMappings, requireWAFValue) {
+				return false
+			}
+		}
+		return true
 	case "Fn::ImportValue":
 		if s, okS := cfnScalarString(arg); okS {
 			return strings.TrimSpace(s) != ""
@@ -2392,19 +2824,31 @@ func cfnWebACLIntrinsicValid(node *yaml.Node, docMappings *cfnDocMappings, depth
 		return cfnWebACLArgNonEmpty(arg, docMappings, depth+1)
 	case "Fn::Sub":
 		if s, okS := cfnScalarString(arg); okS {
-			return strings.TrimSpace(s) != ""
+			return cfnSubTemplateValidWAF(s, nil, docMappings, depth+1, requireWAFValue)
 		}
 		if arg.Kind == yaml.SequenceNode && len(arg.Content) == 2 {
 			tmpl, okT := yamlPlainStringScalar(arg.Content[0])
 			vm := resolveYAMLAlias(arg.Content[1])
-			return okT && strings.TrimSpace(tmpl) != "" && vm != nil && vm.Kind == yaml.MappingNode && !yamlNodeHasDuplicateKeys(vm)
+			if !okT || vm == nil || vm.Kind != yaml.MappingNode || yamlNodeHasDuplicateKeys(vm) {
+				return false
+			}
+			varMap := make(map[string]*yaml.Node, len(vm.Content)/2)
+			for i := 0; i+1 < len(vm.Content); i += 2 {
+				k := resolveYAMLAlias(vm.Content[i])
+				if k == nil || k.Kind != yaml.ScalarNode || strings.TrimSpace(k.Value) == "" {
+					return false
+				}
+				varMap[strings.TrimSpace(k.Value)] = vm.Content[i+1]
+			}
+			return cfnSubTemplateValidWAF(tmpl, varMap, docMappings, depth+1, requireWAFValue)
 		}
 		return false
 	case "Fn::Join":
 		if arg.Kind != yaml.SequenceNode || len(arg.Content) != 2 {
 			return false
 		}
-		if _, okD := cfnEvalStaticString(arg.Content[0], docMappings, depth+1); !okD {
+		delim, okD := cfnEvalStaticString(arg.Content[0], docMappings, depth+1)
+		if !okD {
 			if !cfnWebACLArgNonEmpty(arg.Content[0], docMappings, depth+1) {
 				return false
 			}
@@ -2414,25 +2858,21 @@ func cfnWebACLIntrinsicValid(node *yaml.Node, docMappings *cfnDocMappings, depth
 			return false
 		}
 		if listOp, listArg, listIntr := cfnIntrinsicOp(list); listIntr {
+			if listOp == "Fn::FindInMap" {
+				cands, okC := cfnFindInMapCandidates(listArg, docMappings, depth+1)
+				if !okC || len(cands) == 0 {
+					return false
+				}
+				for _, cand := range cands {
+					if !cfnJoinListCandidateValid(delim, okD, cand, docMappings, depth+1, requireWAFValue) {
+						return false
+					}
+				}
+				return true
+			}
 			return cfnWebACLListIntrinsicValid(listOp, listArg, docMappings, depth+1)
 		}
-		if list.Kind != yaml.SequenceNode || len(list.Content) == 0 {
-			return false
-		}
-		hasNonEmpty := false
-		for _, elem := range list.Content {
-			if s, isStatic := cfnEvalStaticString(elem, docMappings, depth+1); isStatic {
-				if strings.TrimSpace(s) != "" {
-					hasNonEmpty = true
-				}
-				continue
-			}
-			if !cfnWebACLArgNonEmpty(elem, docMappings, depth+1) {
-				return false
-			}
-			hasNonEmpty = true
-		}
-		return hasNonEmpty
+		return cfnJoinListCandidateValid(delim, okD, list, docMappings, depth+1, requireWAFValue)
 	case "Fn::Select":
 		if arg.Kind != yaml.SequenceNode || len(arg.Content) != 2 {
 			return false
@@ -2445,34 +2885,43 @@ func cfnWebACLIntrinsicValid(node *yaml.Node, docMappings *cfnDocMappings, depth
 		if list == nil {
 			return false
 		}
+		validateSelected := func(sel *yaml.Node) bool {
+			if s, isStatic := cfnEvalStaticString(sel, docMappings, depth+1); isStatic {
+				if requireWAFValue {
+					return cfnIsValidWAFScalarValue(s)
+				}
+				return strings.TrimSpace(s) != ""
+			}
+			return cfnWebACLIntrinsicValid(sel, docMappings, depth+1, requireWAFValue)
+		}
 		if listOp, listArg, listIntr := cfnIntrinsicOp(list); listIntr {
 			if listOp == "Fn::Split" {
 				return cfnSelectSplitIsValid(idx, listArg, docMappings, depth+1)
 			}
 			if listOp == "Fn::FindInMap" {
-				if valNode, staticKeys := cfnResolveFindInMapNode(listArg, docMappings, depth+1); staticKeys {
-					if valNode == nil || valNode.Kind != yaml.SequenceNode || idx >= len(valNode.Content) {
+				cands, okC := cfnFindInMapCandidates(listArg, docMappings, depth+1)
+				if !okC || len(cands) == 0 {
+					return false
+				}
+				for _, cand := range cands {
+					cand = resolveYAMLAlias(cand)
+					if cand == nil || cand.Kind != yaml.SequenceNode || idx >= len(cand.Content) {
 						return false
 					}
-					sel := valNode.Content[idx]
-					if s, isStatic := cfnEvalStaticString(sel, docMappings, depth+1); isStatic {
-						return cfnIsValidWAFScalarValue(s)
+					if !validateSelected(cand.Content[idx]) {
+						return false
 					}
-					return cfnWebACLIntrinsicValid(sel, docMappings, depth+1)
 				}
+				return true
 			}
 			return cfnWebACLListIntrinsicValid(listOp, listArg, docMappings, depth+1)
 		}
 		if list.Kind != yaml.SequenceNode || idx >= len(list.Content) {
 			return false
 		}
-		sel := list.Content[idx]
-		if s, isStatic := cfnEvalStaticString(sel, docMappings, depth+1); isStatic {
-			return cfnIsValidWAFScalarValue(s)
-		}
-		return cfnWebACLIntrinsicValid(sel, docMappings, depth+1)
+		return validateSelected(list.Content[idx])
 	case "Fn::FindInMap":
-		return cfnDynamicFindInMapValidWAF(arg, docMappings, depth+1)
+		return cfnDynamicFindInMapValidWAF(arg, docMappings, depth+1, requireWAFValue)
 	case "Fn::Split":
 		// Fn::Split returns a list, not a scalar WebACL ARN/ID.
 		return false
@@ -2500,7 +2949,7 @@ func cfnHasValidWebACLNodeInDoc(node *yaml.Node, docWAFACLs map[string]bool, doc
 	if staticVal, isStatic := cfnEvalStaticString(node, docMappings, 0); isStatic {
 		return cfnIsValidWAFScalarValue(staticVal)
 	}
-	return cfnWebACLIntrinsicValid(node, docMappings, 0)
+	return cfnWebACLIntrinsicValid(node, docMappings, 0, true)
 }
 
 func canonicalCFNYAMLNodeTarget(node *yaml.Node, depth int) string {
@@ -3202,31 +3651,30 @@ func isSingleLoopbackBindAddr(raw string) bool {
 	if strings.HasPrefix(s, "localhost") && (len(s) == len("localhost") || s[len("localhost")] == ':') {
 		return true
 	}
-	// Bracketed IPv6, e.g. [::1]:8080 or [::]:443.
+	// Bare IP (IPv4 or IPv6, e.g. 127.0.0.1, ::1 — rejects non-loopback IPv6 literals like ::1:2).
+	if addr, err := netip.ParseAddr(s); err == nil {
+		return addr.IsLoopback()
+	}
+	// Bracketed IPv6 with or without port, e.g. [::1]:8080, [::1], or [::]:443.
 	if strings.HasPrefix(s, "[") {
-		end := strings.IndexByte(s, ']')
-		if end > 1 {
-			host := s[1:end]
+		if host, _, err := net.SplitHostPort(s); err == nil {
 			if addr, err := netip.ParseAddr(host); err == nil {
+				return addr.IsLoopback()
+			}
+			return false
+		}
+		if strings.HasSuffix(s, "]") {
+			if addr, err := netip.ParseAddr(s[1 : len(s)-1]); err == nil {
 				return addr.IsLoopback()
 			}
 		}
 		return false
 	}
-	// Bare IPv6 loopback like ::1:8080 or ::1.
-	if strings.HasPrefix(s, "::1") && (len(s) == 3 || s[3] == ':') {
-		return true
-	}
-	// Host:port (e.g. 127.0.0.1:8080) or bare host (127.0.0.1).
-	host := s
-	if idx := strings.LastIndexByte(s, ':'); idx >= 0 {
-		host = s[:idx]
-	}
-	if host == "" || host == "*" || host == "0.0.0.0" {
-		return false
-	}
-	if addr, err := netip.ParseAddr(host); err == nil {
-		return addr.IsLoopback()
+	// IPv4 host:port (e.g. 127.0.0.1:8080).
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		if addr, err := netip.ParseAddr(host); err == nil {
+			return addr.IsLoopback()
+		}
 	}
 	return false
 }
@@ -3496,25 +3944,30 @@ func isNginxCatchAllLocation(args []string) bool {
 	}
 }
 
-func nginxLocationIsBlockedOrInternal(list crossplane.Directives) bool {
+func nginxLocationBlockStatus(list crossplane.Directives, inheritedDenyAll bool) (blockedOrInternal bool, effectiveDenyAll bool) {
+	hasOwnAccessRule := false
 	sawPublicAllow := false
+	sawDenyAll := false
 	var allowedCIDRs []string
+	ownDenyAll := false
+	ownBlockedByReturnOrInternal := false
 	for _, d := range list {
 		if d == nil || d.IsComment() || d.IsBlock() {
 			continue
 		}
 		switch strings.ToLower(d.Directive) {
 		case "internal":
-			return true
+			ownBlockedByReturnOrInternal = true
 		case "return":
 			if len(d.Args) > 0 {
 				switch strings.TrimSpace(d.Args[0]) {
 				case "403", "404", "444":
-					return true
+					ownBlockedByReturnOrInternal = true
 				}
 			}
 		case "allow":
-			if len(d.Args) > 0 {
+			hasOwnAccessRule = true
+			if len(d.Args) > 0 && !sawDenyAll {
 				arg0 := strings.TrimSpace(d.Args[0])
 				if isPublicCIDR(arg0) || strings.EqualFold(arg0, "all") {
 					sawPublicAllow = true
@@ -3523,12 +3976,22 @@ func nginxLocationIsBlockedOrInternal(list crossplane.Directives) bool {
 				}
 			}
 		case "deny":
-			if len(d.Args) > 0 && strings.EqualFold(strings.TrimSpace(d.Args[0]), "all") && !sawPublicAllow && !cidrListCoversInternet(allowedCIDRs) {
-				return true
+			hasOwnAccessRule = true
+			if len(d.Args) > 0 && strings.EqualFold(strings.TrimSpace(d.Args[0]), "all") {
+				if !sawPublicAllow && !cidrListCoversInternet(allowedCIDRs) {
+					ownDenyAll = true
+				}
+				sawDenyAll = true
 			}
 		}
 	}
-	return false
+	if hasOwnAccessRule {
+		effectiveDenyAll = ownDenyAll
+	} else {
+		effectiveDenyAll = inheritedDenyAll
+	}
+	blockedOrInternal = ownBlockedByReturnOrInternal || effectiveDenyAll
+	return blockedOrInternal, effectiveDenyAll
 }
 
 func nginxServerHasEffectiveRateLimit(serverBlock crossplane.Directives, serverState nginxRateLimitState, definedZones nginxDefinedLimitZones) bool {
@@ -3537,8 +4000,8 @@ func nginxServerHasEffectiveRateLimit(serverBlock crossplane.Directives, serverS
 	protectedReachable := 0
 	unprotectedReachable := 0
 
-	var inspectLocs func(list crossplane.Directives, parentState nginxRateLimitState, topLevel bool)
-	inspectLocs = func(list crossplane.Directives, parentState nginxRateLimitState, topLevel bool) {
+	var inspectLocs func(list crossplane.Directives, parentState nginxRateLimitState, inheritedDenyAll bool, topLevel bool)
+	inspectLocs = func(list crossplane.Directives, parentState nginxRateLimitState, inheritedDenyAll bool, topLevel bool) {
 		for _, d := range list {
 			if d == nil || d.IsComment() || !d.IsBlock() {
 				continue
@@ -3550,19 +4013,22 @@ func nginxServerHasEffectiveRateLimit(serverBlock crossplane.Directives, serverS
 			if topLevel && isNginxCatchAllLocation(d.Args) {
 				hasCatchAllLoc = true
 			}
-			if nginxLocationIsBlockedOrInternal(d.Block) {
-				continue
-			}
 			locState := parentState.applyScope(d.Block, definedZones)
-			if locState.isActive() {
-				protectedReachable++
-			} else {
-				unprotectedReachable++
+			blocked, effectiveDenyAll := nginxLocationBlockStatus(d.Block, inheritedDenyAll)
+			if !blocked {
+				if locState.isActive() {
+					protectedReachable++
+				} else {
+					unprotectedReachable++
+				}
 			}
-			inspectLocs(d.Block, locState, false)
+			// Always recurse into nested location blocks: Nginx does not inherit `return` or
+			// `internal` into nested locations, and only inherits `deny all` when the child
+			// defines no `allow`/`deny` directives of its own.
+			inspectLocs(d.Block, locState, effectiveDenyAll, false)
 		}
 	}
-	inspectLocs(serverBlock, serverState, true)
+	inspectLocs(serverBlock, serverState, false, true)
 
 	if !hasAnyLoc {
 		return serverState.isActive()
@@ -3799,21 +4265,25 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 
 		var publicBindLine int
 		var publicBindAddr string
+		for _, e := range blk.Entries {
+			if e.Directive == "bind" && len(e.Args) > 0 {
+				if pubAddr, hasPub := haproxyFirstPublicBindAddr(e.Args[0]); hasPub {
+					publicBindLine = e.Line
+					publicBindAddr = pubAddr
+					break
+				}
+			}
+		}
+		if publicBindLine == 0 {
+			continue
+		}
+
 		type haproxyTrackEvent struct {
-			phase     int
-			entryIdx  int
 			slot      int
-			tableName string
+			tableName string // canonical: "" for current section
 			rates     map[string]bool
 		}
-		type haproxyGPCIncEvent struct {
-			phase    int
-			entryIdx int
-			slot     int
-			rateType string
-		}
 		var trackEvents []haproxyTrackEvent
-		var gpcIncEvents []haproxyGPCIncEvent
 
 		haproxyPhaseOrder := func(directive string, args []string) (int, int, bool) {
 			switch directive {
@@ -3841,134 +4311,156 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 			}
 		}
 
-		// Pass 0 within section: find the earliest unconditionally-true short-circuit
-		// (`http-request allow` / `tcp-request <phase> accept`) per phase; any later rule
-		// in that same phase is unreachable and cannot track, increment, or deny traffic.
-		phaseShortCircuitIdx := make(map[int]int)
-		for entryIdx, e := range blk.Entries {
-			phase, actionIdx, okPhase := haproxyPhaseOrder(e.Directive, e.Args)
-			if !okPhase {
-				continue
-			}
-			if _, already := phaseShortCircuitIdx[phase]; already {
-				continue
-			}
-			action := strings.ToLower(e.Args[actionIdx])
-			isShortCircuit := (phase == 4 && action == "allow") || (phase >= 1 && phase <= 3 && action == "accept")
-			if isShortCircuit && haproxyActionIsUnconditionallyTrue(e.Args[actionIdx+1:], sectionACLs, defaultsACLs) {
-				phaseShortCircuitIdx[phase] = entryIdx
-			}
-		}
+		// Execute phases 1..4 in HAProxy's runtime phase order, tracking per-slot sticky
+		// counter bindings, per-phase short-circuits / rate-shadowing allow rules, gpc0/1
+		// increments, and active rate-enforcing deny/reject/tarpit rules.
+		boundSlots := make(map[int]bool)
+		canon := newHAProxyFetchCanon(blk.Name)
+		trackedSlotsSoFar := make(map[int]map[string]bool)
+		trackedTablesSoFar := make(map[string]map[string]bool)
+		gpcIncSlots := make(map[int]map[string]bool)
+		gpcIncTables := make(map[string]map[string]bool)
 
-		recordTrackSC := func(phase, entryIdx, slot int, rest []string) {
-			tableName, ok := parseHAProxyTrackSCTableIfActive(rest, sectionACLs, defaultsACLs)
-			if !ok {
-				return
-			}
-			var stored map[string]bool
-			if tableName != "" {
-				stored = namedStickTables[tableName]
-			} else {
-				stored = localStoredRates
-			}
-			if len(stored) == 0 {
-				return
-			}
-			trackEvents = append(trackEvents, haproxyTrackEvent{
-				phase:     phase,
-				entryIdx:  entryIdx,
-				slot:      slot,
-				tableName: tableName,
-				rates:     stored,
-			})
-		}
-
-		// Pass 1 within section: collect all reachable track-sc<N> and sc-inc-gpc0/1 events and public binds.
-		for entryIdx, e := range blk.Entries {
-			if e.Directive == "bind" {
-				if len(e.Args) > 0 && publicBindLine == 0 {
-					if pubAddr, hasPub := haproxyFirstPublicBindAddr(e.Args[0]); hasPub {
-						publicBindLine = e.Line
-						publicBindAddr = pubAddr
-					}
-				}
-				continue
-			}
-			phase, actionIdx, okPhase := haproxyPhaseOrder(e.Directive, e.Args)
-			if !okPhase {
-				continue
-			}
-			if stopIdx, stopped := phaseShortCircuitIdx[phase]; stopped && entryIdx >= stopIdx {
-				continue
-			}
-			lowerAction := strings.ToLower(e.Args[actionIdx])
-			if slot, ok := parseHAProxyTrackSCSlot(lowerAction); ok {
-				recordTrackSC(phase, entryIdx, slot, e.Args[actionIdx+1:])
-				continue
-			}
-			if gpcRate, slot, ok := parseHAProxyGPCIncAction(lowerAction); ok {
-				if haproxyActionCondIsActive(e.Args[actionIdx+1:], sectionACLs, defaultsACLs) {
-					gpcIncEvents = append(gpcIncEvents, haproxyGPCIncEvent{
-						phase:    phase,
-						entryIdx: entryIdx,
-						slot:     slot,
-						rateType: gpcRate,
-					})
-				}
-			}
-		}
-
-		if publicBindLine == 0 {
-			continue
-		}
-
-		// Pass 2 within section: verify an enforcing deny/tarpit/reject/silent-drop rule executes
-		// at a phase/order AFTER a matching active track-sc event (and after sc-inc-gpc0/1 for
-		// gpc0_rate/gpc1_rate), not shadowed by an earlier unconditional allow/accept in its phase.
 		hasRateEnforcedRule := false
-		if len(trackEvents) > 0 {
-			for entryIdx, e := range blk.Entries {
-				rulePhase, actionIdx, okPhase := haproxyPhaseOrder(e.Directive, e.Args)
-				if !okPhase {
+		for phase := 1; phase <= 4 && !hasRateEnforcedRule; phase++ {
+			phaseStopped := false
+			phaseAllowedRates := make(map[haproxyRateFetch][]haproxyRateInterval)
+
+			for _, e := range blk.Entries {
+				p, actionIdx, okPhase := haproxyPhaseOrder(e.Directive, e.Args)
+				if !okPhase || p != phase {
 					continue
 				}
-				if stopIdx, stopped := phaseShortCircuitIdx[rulePhase]; stopped && entryIdx >= stopIdx {
-					continue
+				if phaseStopped {
+					break
 				}
 				action := strings.ToLower(e.Args[actionIdx])
+				rest := e.Args[actionIdx+1:]
+
+				isShortCircuit := (phase == 4 && action == "allow") || (phase >= 1 && phase <= 3 && action == "accept")
+				if isShortCircuit {
+					if haproxyActionIsUnconditionallyTrue(rest, sectionACLs, defaultsACLs, canon) {
+						phaseStopped = true
+						break
+					}
+					for cf, ivs := range haproxyAllowRuleMatchedIntervals(rest, sectionACLs, defaultsACLs, canon) {
+						merged := haproxyNormalizeIntervals(append(phaseAllowedRates[cf], ivs...))
+						phaseAllowedRates[cf] = merged
+						if haproxyIntervalsCoverAll(merged) {
+							phaseStopped = true
+						}
+					}
+					continue
+				}
+
+				if slot, okSlot := parseHAProxyTrackSCSlot(action); okSlot {
+					// HAProxy binds slot N on the first track-scN that executes; any later
+					// track-scN for an unconditionally bound slot is a no-op even when the
+					// earlier table stores no rate counters.
+					if boundSlots[slot] {
+						continue
+					}
+					trackKey, rawTableName, hasCond, polarity, condTokens, okTrack := parseHAProxyTrackSCArgs(rest)
+					if !okTrack {
+						continue
+					}
+					zeroFetch := func(raw haproxyRateFetch) bool {
+						if raw.usesSlot {
+							return raw.slot == slot || !trackedSlotsSoFar[raw.slot][raw.rateType]
+						}
+						return !trackedTablesSoFar[canon.canonTable(raw.tableName)][raw.rateType]
+					}
+					if hasCond && haproxyConditionIsAlwaysFalse(polarity, condTokens, sectionACLs, defaultsACLs, canon, zeroFetch) {
+						continue
+					}
+					tbl := canon.canonTable(rawTableName)
+					isUncond := !hasCond || haproxyActionIsUnconditionallyTrue(rest, sectionACLs, defaultsACLs, canon)
+					if isUncond {
+						boundSlots[slot] = true
+						canon.recordSlot(slot, tbl, trackKey)
+					}
+					var stored map[string]bool
+					if tbl != "" {
+						stored = namedStickTables[tbl]
+					} else {
+						stored = localStoredRates
+					}
+					if len(stored) == 0 {
+						continue
+					}
+					if !isUncond {
+						canon.recordSlot(slot, tbl, trackKey)
+					}
+					trackEvents = append(trackEvents, haproxyTrackEvent{
+						slot:      slot,
+						tableName: tbl,
+						rates:     stored,
+					})
+					if trackedSlotsSoFar[slot] == nil {
+						trackedSlotsSoFar[slot] = make(map[string]bool)
+					}
+					if trackedTablesSoFar[tbl] == nil {
+						trackedTablesSoFar[tbl] = make(map[string]bool)
+					}
+					for r := range stored {
+						trackedSlotsSoFar[slot][r] = true
+						trackedTablesSoFar[tbl][r] = true
+					}
+					continue
+				}
+
+				if gpcRate, slot, okGPC := parseHAProxyGPCIncAction(action); okGPC {
+					if !trackedSlotsSoFar[slot][gpcRate] {
+						continue
+					}
+					zeroFetch := func(raw haproxyRateFetch) bool {
+						if raw.usesSlot && !trackedSlotsSoFar[raw.slot][raw.rateType] {
+							return true
+						}
+						if raw.rateType == "gpc0_rate" || raw.rateType == "gpc1_rate" {
+							if raw.usesSlot {
+								return !gpcIncSlots[raw.slot][raw.rateType]
+							}
+							return !gpcIncTables[canon.canonTable(raw.tableName)][raw.rateType]
+						}
+						if !raw.usesSlot {
+							return !trackedTablesSoFar[canon.canonTable(raw.tableName)][raw.rateType]
+						}
+						return false
+					}
+					if !haproxyActionCondIsActive(rest, sectionACLs, defaultsACLs, canon, zeroFetch) {
+						continue
+					}
+					if gpcIncSlots[slot] == nil {
+						gpcIncSlots[slot] = make(map[string]bool)
+					}
+					gpcIncSlots[slot][gpcRate] = true
+					for _, ev := range trackEvents {
+						if ev.slot == slot && ev.rates[gpcRate] {
+							if gpcIncTables[ev.tableName] == nil {
+								gpcIncTables[ev.tableName] = make(map[string]bool)
+							}
+							gpcIncTables[ev.tableName][gpcRate] = true
+						}
+					}
+					continue
+				}
+
 				isEnforceAction := false
-				if rulePhase == 4 {
+				if phase == 4 {
 					isEnforceAction = action == "deny" || action == "tarpit" || action == "silent-drop" || action == "reject"
 				} else {
 					isEnforceAction = action == "reject" || action == "silent-drop"
 				}
-				if !isEnforceAction {
+				if !isEnforceAction || len(trackEvents) == 0 {
 					continue
-				}
-
-				hasReachableGPCInc := func(ev haproxyTrackEvent, rateType string) bool {
-					for _, ge := range gpcIncEvents {
-						if ge.slot != ev.slot || ge.rateType != rateType {
-							continue
-						}
-						// Increment must occur after track-sc and before the deny/reject rule.
-						afterTrack := ev.phase < ge.phase || (ev.phase == ge.phase && ev.entryIdx < ge.entryIdx)
-						beforeRule := ge.phase < rulePhase || (ge.phase == rulePhase && ge.entryIdx < entryIdx)
-						if afterTrack && beforeRule {
-							return true
-						}
-					}
-					return false
 				}
 
 				trackedSlots := make(map[int]map[string]bool)
 				trackedTables := make(map[string]map[string]bool)
 				for _, ev := range trackEvents {
-					if ev.phase > rulePhase || (ev.phase == rulePhase && ev.entryIdx >= entryIdx) {
-						continue
-					}
 					for r := range ev.rates {
-						if (r == "gpc0_rate" || r == "gpc1_rate") && !hasReachableGPCInc(ev, r) {
+						if (r == "gpc0_rate" || r == "gpc1_rate") && !gpcIncSlots[ev.slot][r] {
 							continue
 						}
 						if trackedSlots[ev.slot] == nil {
@@ -3984,18 +4476,13 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 								trackedTables[blk.Name] = make(map[string]bool)
 							}
 							trackedTables[blk.Name][r] = true
-						} else if ev.tableName != "" && ev.tableName == blk.Name {
-							if trackedTables[""] == nil {
-								trackedTables[""] = make(map[string]bool)
-							}
-							trackedTables[""][r] = true
 						}
 					}
 				}
 				if len(trackedSlots) == 0 {
 					continue
 				}
-				if haproxyRuleEnforcesRateLimit(e.Args[actionIdx+1:], trackedSlots, trackedTables, sectionACLs, defaultsACLs) {
+				if haproxyRuleEnforcesRateLimit(rest, trackedSlots, trackedTables, sectionACLs, defaultsACLs, canon, phaseAllowedRates) {
 					hasRateEnforcedRule = true
 					break
 				}
@@ -4165,9 +4652,73 @@ func parseHAProxyTrackSCSlot(lowerAction string) (int, bool) {
 
 type haproxyRateFetch struct {
 	usesSlot  bool
+	isSrc     bool
 	slot      int
 	tableName string
 	rateType  string
+}
+
+type haproxyFetchCanon struct {
+	sectionName   string
+	slotTables    map[int]string
+	slotKeys      map[int]string
+	slotAmbiguous map[int]bool
+}
+
+func newHAProxyFetchCanon(sectionName string) haproxyFetchCanon {
+	return haproxyFetchCanon{
+		sectionName:   strings.TrimSpace(sectionName),
+		slotTables:    make(map[int]string),
+		slotKeys:      make(map[int]string),
+		slotAmbiguous: make(map[int]bool),
+	}
+}
+
+func (c haproxyFetchCanon) canonTable(raw string) string {
+	tbl := strings.TrimSpace(raw)
+	if tbl != "" && c.sectionName != "" && tbl == c.sectionName {
+		return ""
+	}
+	return tbl
+}
+
+func (c *haproxyFetchCanon) recordSlot(slot int, canonTbl, trackKey string) {
+	if c.slotAmbiguous[slot] {
+		return
+	}
+	if prevTbl, exists := c.slotTables[slot]; exists {
+		if prevTbl != canonTbl || c.slotKeys[slot] != trackKey {
+			c.slotAmbiguous[slot] = true
+			delete(c.slotTables, slot)
+			delete(c.slotKeys, slot)
+		}
+		return
+	}
+	c.slotTables[slot] = canonTbl
+	c.slotKeys[slot] = trackKey
+}
+
+func (c haproxyFetchCanon) canonicalize(f haproxyRateFetch) haproxyRateFetch {
+	out := f
+	out.tableName = c.canonTable(out.tableName)
+	if out.usesSlot {
+		if boundTbl, hasSlot := c.slotTables[out.slot]; hasSlot && !c.slotAmbiguous[out.slot] {
+			effTbl := out.tableName
+			if effTbl == "" {
+				effTbl = boundTbl
+			}
+			if c.slotKeys[out.slot] == "src" {
+				return haproxyRateFetch{
+					usesSlot:  false,
+					isSrc:     true,
+					tableName: effTbl,
+					rateType:  out.rateType,
+				}
+			}
+			out.tableName = effTbl
+		}
+	}
+	return out
 }
 
 func parseHAProxyRateFetch(rawToken string) (haproxyRateFetch, bool) {
@@ -4254,7 +4805,7 @@ func parseHAProxyRateFetch(rawToken string) (haproxyRateFetch, bool) {
 				if len(argList) >= 1 {
 					tbl = argList[0]
 				}
-				return haproxyRateFetch{usesSlot: false, tableName: tbl, rateType: rt}, true
+				return haproxyRateFetch{usesSlot: false, isSrc: prefix == "src_", tableName: tbl, rateType: rt}, true
 			}
 		}
 	}
@@ -4286,14 +4837,6 @@ type haproxyRatePredicate struct {
 
 func (p haproxyRatePredicate) isAlwaysTrue() bool {
 	return (p.op == "ge" && p.val <= 0) || (p.op == "gt" && p.val < 0)
-}
-
-func (p haproxyRatePredicate) isAlwaysFalse() bool {
-	return p.op == "empty" ||
-		(p.op == "lt" && p.val <= 0) ||
-		(p.op == "le" && p.val < 0) ||
-		(p.op == "eq" && p.val < 0) ||
-		(p.op == "range" && p.hiVal < 0)
 }
 
 func (p haproxyRatePredicate) enforcesUpperBound(inverted bool) bool {
@@ -4516,7 +5059,7 @@ func parseHAProxyCondBranches(condTokens []string) [][]haproxyCondTerm {
 }
 
 // haproxyTermConstEval returns (constVal, isConst) for a single condition term.
-func haproxyTermConstEval(term haproxyCondTerm, sectionACLs, defaultsACLs map[string]haproxyNamedACL) (bool, bool) {
+func haproxyTermConstEval(term haproxyCondTerm, sectionACLs, defaultsACLs map[string]haproxyNamedACL, zeroFetch func(haproxyRateFetch) bool) (bool, bool) {
 	if term.isAnon {
 		if len(term.anonTokens) == 1 {
 			switch strings.ToLower(term.anonTokens[0]) {
@@ -4526,21 +5069,16 @@ func haproxyTermConstEval(term haproxyCondTerm, sectionACLs, defaultsACLs map[st
 				return term.negated, true
 			}
 		}
-		if preds, ok := parseHAProxyRatePredicates(term.anonTokens); ok {
-			anyAlwaysTrue := false
-			allAlwaysFalse := true
-			for _, p := range preds {
-				if p.isAlwaysTrue() {
-					anyAlwaysTrue = true
-				}
-				if !p.isAlwaysFalse() {
-					allAlwaysFalse = false
-				}
+		if preds, ok := parseHAProxyRatePredicates(term.anonTokens); ok && len(preds) > 0 {
+			ivs := haproxyIntervalsForPreds(preds)
+			if zeroFetch != nil && zeroFetch(preds[0].fetch) {
+				matchesZero := haproxyIntervalsContain(ivs, 0)
+				return matchesZero != term.negated, true
 			}
-			if anyAlwaysTrue {
+			if haproxyIntervalsCoverAll(ivs) {
 				return !term.negated, true
 			}
-			if allAlwaysFalse {
+			if len(ivs) == 0 {
 				return term.negated, true
 			}
 		}
@@ -4560,13 +5098,33 @@ func haproxyTermConstEval(term haproxyCondTerm, sectionACLs, defaultsACLs map[st
 			return term.negated, true
 		}
 		if !acl.hasNonRate && len(acl.ratePreds) > 0 {
+			byFetch := make(map[haproxyRateFetch][]haproxyRatePredicate)
+			allZero := zeroFetch != nil
+			anyZeroTrue := false
+			for _, p := range acl.ratePreds {
+				byFetch[p.fetch] = append(byFetch[p.fetch], p)
+				if zeroFetch != nil && zeroFetch(p.fetch) {
+					if haproxyIntervalsContain(haproxyIntervalsForPreds([]haproxyRatePredicate{p}), 0) {
+						anyZeroTrue = true
+					}
+				} else {
+					allZero = false
+				}
+			}
+			if anyZeroTrue {
+				return !term.negated, true
+			}
+			if allZero {
+				return term.negated, true
+			}
 			anyAlwaysTrue := false
 			allAlwaysFalse := true
-			for _, p := range acl.ratePreds {
-				if p.isAlwaysTrue() {
+			for _, fPreds := range byFetch {
+				ivs := haproxyIntervalsForPreds(fPreds)
+				if haproxyIntervalsCoverAll(ivs) {
 					anyAlwaysTrue = true
 				}
-				if !p.isAlwaysFalse() {
+				if len(ivs) > 0 {
 					allAlwaysFalse = false
 				}
 			}
@@ -4705,6 +5263,24 @@ func haproxyIntervalsForPreds(preds []haproxyRatePredicate) []haproxyRateInterva
 	return haproxyNormalizeIntervals(out)
 }
 
+func haproxyIntervalsCoverAll(in []haproxyRateInterval) bool {
+	norm := haproxyNormalizeIntervals(in)
+	return len(norm) == 1 && norm[0].lo == 0 && norm[0].hi == math.MaxInt
+}
+
+func haproxyIntervalsContain(in []haproxyRateInterval, val int) bool {
+	for _, iv := range in {
+		if val >= iv.lo && val <= iv.hi {
+			return true
+		}
+	}
+	return false
+}
+
+func haproxyIntervalsUnboundedAbove(in []haproxyRateInterval) bool {
+	return len(in) > 0 && in[len(in)-1].hi == math.MaxInt
+}
+
 func haproxyCondTermAtomKey(term haproxyCondTerm) string {
 	if !term.isAnon {
 		return "acl:" + strings.TrimSpace(term.aclName)
@@ -4720,16 +5296,21 @@ func haproxyCondTermAtomKey(term haproxyCondTerm) string {
 
 // haproxyAnalyzeAndBranch checks whether a conjunction of condition terms is unsatisfiable
 // (constant false, direct positive/negated atom contradiction, or empty numeric rate bound
-// intersection on any rate fetch) and returns the narrowed feasible rate intervals per fetch.
+// intersection on any canonical rate fetch) and returns the narrowed feasible rate intervals per
+// canonical fetch, plus whether every non-constant term in the branch is a pure rate constraint.
 func haproxyAnalyzeAndBranch(
 	br []haproxyCondTerm,
 	sectionACLs, defaultsACLs map[string]haproxyNamedACL,
-) (dead bool, bounds map[haproxyRateFetch][]haproxyRateInterval) {
+	canon haproxyFetchCanon,
+	zeroFetch func(haproxyRateFetch) bool,
+) (dead bool, bounds map[haproxyRateFetch][]haproxyRateInterval, pureRate bool) {
 	seenPos := make(map[string]bool, len(br))
 	seenNeg := make(map[string]bool, len(br))
 	bounds = make(map[haproxyRateFetch][]haproxyRateInterval)
+	pureRate = true
 
-	applyFetchConstraint := func(f haproxyRateFetch, allowed []haproxyRateInterval) bool {
+	applyFetchConstraint := func(rawF haproxyRateFetch, allowed []haproxyRateInterval) bool {
+		f := canon.canonicalize(rawF)
 		cur, exists := bounds[f]
 		if !exists {
 			cur = []haproxyRateInterval{{lo: 0, hi: math.MaxInt}}
@@ -4740,19 +5321,22 @@ func haproxyAnalyzeAndBranch(
 	}
 
 	for _, term := range br {
-		if val, isConst := haproxyTermConstEval(term, sectionACLs, defaultsACLs); isConst && !val {
-			return true, bounds
+		if val, isConst := haproxyTermConstEval(term, sectionACLs, defaultsACLs, zeroFetch); isConst {
+			if !val {
+				return true, bounds, false
+			}
+			continue
 		}
 		key := haproxyCondTermAtomKey(term)
 		if key != "" {
 			if term.negated {
 				if seenPos[key] {
-					return true, bounds
+					return true, bounds, false
 				}
 				seenNeg[key] = true
 			} else {
 				if seenNeg[key] {
-					return true, bounds
+					return true, bounds, false
 				}
 				seenPos[key] = true
 			}
@@ -4765,70 +5349,274 @@ func haproxyAnalyzeAndBranch(
 					allowed = haproxyComplementIntervals(allowed)
 				}
 				if applyFetchConstraint(preds[0].fetch, allowed) {
-					return true, bounds
+					return true, bounds, false
 				}
+				continue
 			}
+			pureRate = false
 			continue
 		}
 
 		acl, ok := lookupHAProxyNamedACL(term.aclName, sectionACLs, defaultsACLs)
 		if !ok || len(acl.ratePreds) == 0 {
+			pureRate = false
 			continue
 		}
 		byFetch := make(map[haproxyRateFetch][]haproxyRatePredicate)
 		for _, p := range acl.ratePreds {
-			byFetch[p.fetch] = append(byFetch[p.fetch], p)
+			cf := canon.canonicalize(p.fetch)
+			byFetch[cf] = append(byFetch[cf], p)
 		}
-		if term.negated {
+		switch {
+		case term.negated:
 			// Negated named ACL requires EVERY OR-line of the ACL to be false.
-			for f, fPreds := range byFetch {
+			if acl.hasNonRate {
+				pureRate = false
+			}
+			for _, fPreds := range byFetch {
 				allowed := haproxyComplementIntervals(haproxyIntervalsForPreds(fPreds))
-				if applyFetchConstraint(f, allowed) {
-					return true, bounds
+				if applyFetchConstraint(fPreds[0].fetch, allowed) {
+					return true, bounds, false
 				}
 			}
-		} else if !acl.hasNonRate && len(byFetch) == 1 {
-			for f, fPreds := range byFetch {
+		case !acl.hasNonRate && len(byFetch) == 1:
+			for _, fPreds := range byFetch {
 				allowed := haproxyIntervalsForPreds(fPreds)
-				if applyFetchConstraint(f, allowed) {
-					return true, bounds
+				if applyFetchConstraint(fPreds[0].fetch, allowed) {
+					return true, bounds, false
 				}
 			}
+		default:
+			pureRate = false
 		}
 	}
-	return false, bounds
+	return false, bounds, pureRate
 }
 
-func haproxyConditionIsAlwaysFalse(polarity string, condTokens []string, sectionACLs, defaultsACLs map[string]haproxyNamedACL) bool {
-	branches := parseHAProxyCondBranches(condTokens)
+// haproxyBranchesAreTautology detects whether a disjunction of AND-branches is always true
+// via single always-true branch, propositional tautology (e.g. `A || !A`), or full `[0, +inf)`
+// interval union across pure-rate branches on the same canonical fetch (e.g. `le 100 || gt 100`).
+func haproxyBranchesAreTautology(
+	branches [][]haproxyCondTerm,
+	sectionACLs, defaultsACLs map[string]haproxyNamedACL,
+	canon haproxyFetchCanon,
+	zeroFetch func(haproxyRateFetch) bool,
+) bool {
 	if len(branches) == 0 {
-		return true
+		return false
 	}
-	if polarity == "if" {
-		for _, br := range branches {
-			if dead, _ := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs); !dead {
-				return false
+	type lit struct {
+		atomIdx int
+		negated bool
+	}
+	atomIdxMap := make(map[string]int)
+	var liveClauses [][]lit
+	singlePos := make(map[string]bool)
+	singleNeg := make(map[string]bool)
+	unionByFetch := make(map[haproxyRateFetch][]haproxyRateInterval)
+
+	for _, br := range branches {
+		if len(br) == 0 {
+			continue
+		}
+		dead, bounds, pureRate := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, zeroFetch)
+		if dead {
+			continue
+		}
+		var nonConst []haproxyCondTerm
+		for _, term := range br {
+			if val, isConst := haproxyTermConstEval(term, sectionACLs, defaultsACLs, zeroFetch); isConst {
+				if val {
+					continue
+				}
+			}
+			nonConst = append(nonConst, term)
+		}
+		if len(nonConst) == 0 {
+			return true
+		}
+		if pureRate && len(bounds) == 1 {
+			for cf, ivs := range bounds {
+				unionByFetch[cf] = append(unionByFetch[cf], ivs...)
 			}
 		}
-		return true
+		if len(nonConst) == 1 {
+			k := haproxyCondTermAtomKey(nonConst[0])
+			if k != "" {
+				if nonConst[0].negated {
+					if singlePos[k] {
+						return true
+					}
+					singleNeg[k] = true
+				} else {
+					if singleNeg[k] {
+						return true
+					}
+					singlePos[k] = true
+				}
+			}
+		}
+		clause := make([]lit, 0, len(nonConst))
+		validClause := true
+		for _, term := range nonConst {
+			k := haproxyCondTermAtomKey(term)
+			if k == "" {
+				validClause = false
+				break
+			}
+			idx, exists := atomIdxMap[k]
+			if !exists {
+				idx = len(atomIdxMap)
+				atomIdxMap[k] = idx
+			}
+			clause = append(clause, lit{atomIdx: idx, negated: term.negated})
+		}
+		if validClause {
+			liveClauses = append(liveClauses, clause)
+		}
 	}
-	// polarity == "unless": rule never runs if ANY OR-branch is unconditionally true.
-	for _, br := range branches {
-		allTrue := true
-		for _, term := range br {
-			if val, isConst := haproxyTermConstEval(term, sectionACLs, defaultsACLs); !isConst || !val {
-				allTrue = false
+
+	for _, ivs := range unionByFetch {
+		if haproxyIntervalsCoverAll(ivs) {
+			return true
+		}
+	}
+
+	// Propositional tautology check for small atom counts (sound: true under every valuation).
+	numAtoms := len(atomIdxMap)
+	if numAtoms > 0 && numAtoms <= 8 && len(liveClauses) > 1 {
+		limit := 1 << numAtoms
+		allSat := true
+		for mask := 0; mask < limit; mask++ {
+			anyClauseTrue := false
+			for _, cl := range liveClauses {
+				clauseTrue := true
+				for _, l := range cl {
+					bit := (mask>>l.atomIdx)&1 == 1
+					if l.negated {
+						bit = !bit
+					}
+					if !bit {
+						clauseTrue = false
+						break
+					}
+				}
+				if clauseTrue {
+					anyClauseTrue = true
+					break
+				}
+			}
+			if !anyClauseTrue {
+				allSat = false
 				break
 			}
 		}
-		if allTrue {
+		if allSat {
 			return true
 		}
 	}
 	return false
 }
 
-func haproxyActionIsUnconditionallyTrue(rest []string, sectionACLs, defaultsACLs map[string]haproxyNamedACL) bool {
+// haproxyAllowRuleMatchedIntervals returns the rate intervals per canonical fetch for which
+// an `allow`/`accept` rule is guaranteed to fire regardless of non-rate predicates.
+func haproxyAllowRuleMatchedIntervals(
+	rest []string,
+	sectionACLs, defaultsACLs map[string]haproxyNamedACL,
+	canon haproxyFetchCanon,
+) map[haproxyRateFetch][]haproxyRateInterval {
+	condIdx := -1
+	polarity := ""
+	for i, tok := range rest {
+		lower := strings.ToLower(strings.TrimSpace(tok))
+		if lower == "if" || lower == "unless" {
+			condIdx = i + 1
+			polarity = lower
+			break
+		}
+	}
+	if condIdx < 0 || condIdx >= len(rest) {
+		return nil
+	}
+	branches := parseHAProxyCondBranches(rest[condIdx:])
+	if len(branches) == 0 {
+		return nil
+	}
+	out := make(map[haproxyRateFetch][]haproxyRateInterval)
+	if polarity == "if" {
+		for _, br := range branches {
+			dead, bounds, pureRate := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, nil)
+			if dead || !pureRate || len(bounds) != 1 {
+				continue
+			}
+			for cf, ivs := range bounds {
+				out[cf] = haproxyNormalizeIntervals(append(out[cf], ivs...))
+			}
+		}
+		return out
+	}
+	// polarity == "unless": rule fires when EVERY non-dead branch is false. If every non-dead
+	// branch constrains canonical fetch `cf` to `I_i`, then whenever `cf` is in
+	// `complement(union_i I_i)`, every branch is guaranteed false and the rule fires.
+	var liveBounds []map[haproxyRateFetch][]haproxyRateInterval
+	for _, br := range branches {
+		dead, bounds, _ := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, nil)
+		if dead {
+			continue
+		}
+		liveBounds = append(liveBounds, bounds)
+	}
+	if len(liveBounds) == 0 {
+		return nil
+	}
+	for cf := range liveBounds[0] {
+		allConstrain := true
+		var unionIvs []haproxyRateInterval
+		for _, b := range liveBounds {
+			ivs, ok := b[cf]
+			if !ok {
+				allConstrain = false
+				break
+			}
+			unionIvs = append(unionIvs, ivs...)
+		}
+		if allConstrain {
+			if comp := haproxyComplementIntervals(unionIvs); len(comp) > 0 {
+				out[cf] = comp
+			}
+		}
+	}
+	return out
+}
+
+func haproxyConditionIsAlwaysFalse(
+	polarity string,
+	condTokens []string,
+	sectionACLs, defaultsACLs map[string]haproxyNamedACL,
+	canon haproxyFetchCanon,
+	zeroFetch func(haproxyRateFetch) bool,
+) bool {
+	branches := parseHAProxyCondBranches(condTokens)
+	if len(branches) == 0 {
+		return true
+	}
+	if polarity == "if" {
+		for _, br := range branches {
+			if dead, _, _ := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, zeroFetch); !dead {
+				return false
+			}
+		}
+		return true
+	}
+	// polarity == "unless": rule never runs if `<cond>` is a tautology.
+	return haproxyBranchesAreTautology(branches, sectionACLs, defaultsACLs, canon, zeroFetch)
+}
+
+func haproxyActionIsUnconditionallyTrue(
+	rest []string,
+	sectionACLs, defaultsACLs map[string]haproxyNamedACL,
+	canon haproxyFetchCanon,
+) bool {
 	condIdx := -1
 	polarity := ""
 	for i, tok := range rest {
@@ -4848,47 +5636,37 @@ func haproxyActionIsUnconditionallyTrue(rest []string, sectionACLs, defaultsACLs
 	condTokens := rest[condIdx:]
 	if polarity == "unless" {
 		// `unless <cond>` is unconditionally true iff `<cond>` is always false.
-		return haproxyConditionIsAlwaysFalse("if", condTokens, sectionACLs, defaultsACLs)
+		return haproxyConditionIsAlwaysFalse("if", condTokens, sectionACLs, defaultsACLs, canon, nil)
 	}
-	// `if <cond>` is unconditionally true iff ANY OR-branch has all terms constantly true.
+	// `if <cond>` is unconditionally true iff `<cond>` is a tautology.
 	branches := parseHAProxyCondBranches(condTokens)
-	for _, br := range branches {
-		if len(br) == 0 {
-			continue
-		}
-		allTrue := true
-		for _, term := range br {
-			if val, isConst := haproxyTermConstEval(term, sectionACLs, defaultsACLs); !isConst || !val {
-				allTrue = false
-				break
-			}
-		}
-		if allTrue {
-			return true
-		}
-	}
-	return false
+	return haproxyBranchesAreTautology(branches, sectionACLs, defaultsACLs, canon, nil)
 }
 
-func haproxyActionCondIsActive(rest []string, sectionACLs, defaultsACLs map[string]haproxyNamedACL) bool {
+func haproxyActionCondIsActive(
+	rest []string,
+	sectionACLs, defaultsACLs map[string]haproxyNamedACL,
+	canon haproxyFetchCanon,
+	zeroFetch func(haproxyRateFetch) bool,
+) bool {
 	for i, tok := range rest {
 		lower := strings.ToLower(strings.TrimSpace(tok))
 		if lower == "if" || lower == "unless" {
-			return !haproxyConditionIsAlwaysFalse(lower, rest[i+1:], sectionACLs, defaultsACLs)
+			return !haproxyConditionIsAlwaysFalse(lower, rest[i+1:], sectionACLs, defaultsACLs, canon, zeroFetch)
 		}
 	}
 	return true
 }
 
-func parseHAProxyTrackSCTableIfActive(rest []string, sectionACLs, defaultsACLs map[string]haproxyNamedACL) (string, bool) {
+func parseHAProxyTrackSCArgs(rest []string) (trackKey, tableName string, hasCond bool, polarity string, condTokens []string, ok bool) {
 	if len(rest) == 0 {
-		return "", false
+		return "", "", false, "", nil, false
 	}
 	firstLower := strings.ToLower(strings.TrimSpace(rest[0]))
 	if firstLower == "" || firstLower == "if" || firstLower == "unless" || firstLower == "table" {
-		return "", false
+		return "", "", false, "", nil, false
 	}
-	tableName := ""
+	trackKey = firstLower
 	for i := 1; i < len(rest); i++ {
 		lower := strings.ToLower(strings.TrimSpace(rest[i]))
 		switch lower {
@@ -4898,13 +5676,10 @@ func parseHAProxyTrackSCTableIfActive(rest []string, sectionACLs, defaultsACLs m
 				i++
 			}
 		case "if", "unless":
-			if haproxyConditionIsAlwaysFalse(lower, rest[i+1:], sectionACLs, defaultsACLs) {
-				return "", false
-			}
-			return tableName, true
+			return trackKey, tableName, true, lower, rest[i+1:], true
 		}
 	}
-	return tableName, true
+	return trackKey, tableName, false, "", nil, true
 }
 
 func haproxyPredsEnforceRate(
@@ -4920,6 +5695,9 @@ func haproxyPredsEnforceRate(
 		if p.isAlwaysTrue() {
 			return false
 		}
+	}
+	if haproxyIntervalsCoverAll(haproxyIntervalsForPreds(preds)) {
+		return false
 	}
 	if !effectiveInverted {
 		// Positive trigger: any OR-clause enforcing upper bound triggers denial at high rate.
@@ -4969,6 +5747,8 @@ func haproxyRuleEnforcesRateLimit(
 	trackedSlots map[int]map[string]bool,
 	trackedTables map[string]map[string]bool,
 	sectionACLs, defaultsACLs map[string]haproxyNamedACL,
+	canon haproxyFetchCanon,
+	phaseAllowedRates map[haproxyRateFetch][]haproxyRateInterval,
 ) bool {
 	condIdx := -1
 	polarity := ""
@@ -4984,7 +5764,7 @@ func haproxyRuleEnforcesRateLimit(
 		return false
 	}
 	condTokens := ruleRest[condIdx:]
-	if haproxyConditionIsAlwaysFalse(polarity, condTokens, sectionACLs, defaultsACLs) {
+	if haproxyConditionIsAlwaysFalse(polarity, condTokens, sectionACLs, defaultsACLs, canon, nil) {
 		return false
 	}
 	branches := parseHAProxyCondBranches(condTokens)
@@ -4992,9 +5772,16 @@ func haproxyRuleEnforcesRateLimit(
 		return false
 	}
 
+	unshadowedTail := func(cf haproxyRateFetch, ivs []haproxyRateInterval) bool {
+		if allowed, hasAllow := phaseAllowedRates[cf]; hasAllow && len(allowed) > 0 {
+			ivs = haproxyIntersectIntervals(ivs, haproxyComplementIntervals(allowed))
+		}
+		return haproxyIntervalsUnboundedAbove(ivs)
+	}
+
 	if polarity == "if" {
 		for _, br := range branches {
-			dead, bounds := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs)
+			dead, bounds, _ := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, nil)
 			if dead {
 				continue
 			}
@@ -5003,11 +5790,17 @@ func haproxyRuleEnforcesRateLimit(
 				if !haproxyTermEnforcesRate(term, false, trackedSlots, trackedTables, sectionACLs, defaultsACLs) {
 					continue
 				}
-				// Verify that the term's rate fetch remains unbounded above in the intersected
-				// branch bounds (rejecting bounded/empty intersections like `gt 100` AND `le 100`).
+				// Verify that the term's canonical rate fetch remains unbounded above after
+				// branch-local intersections AND after subtracting any earlier `allow`/`accept`
+				// rate ranges in the same phase.
 				if term.isAnon {
 					if preds, ok := parseHAProxyRatePredicates(term.anonTokens); ok && len(preds) > 0 {
-						if ivs, hasB := bounds[preds[0].fetch]; hasB && (len(ivs) == 0 || ivs[len(ivs)-1].hi != math.MaxInt) {
+						cf := canon.canonicalize(preds[0].fetch)
+						ivs, hasB := bounds[cf]
+						if !hasB {
+							ivs = []haproxyRateInterval{{lo: 0, hi: math.MaxInt}}
+						}
+						if !unshadowedTail(cf, ivs) {
 							continue
 						}
 					}
@@ -5017,12 +5810,12 @@ func haproxyRuleEnforcesRateLimit(
 						if !p.fetch.matchesTracked(trackedSlots, trackedTables) {
 							continue
 						}
-						if ivs, hasB := bounds[p.fetch]; hasB {
-							if len(ivs) > 0 && ivs[len(ivs)-1].hi == math.MaxInt {
-								unboundedTracked = true
-								break
-							}
-						} else {
+						cf := canon.canonicalize(p.fetch)
+						ivs, hasB := bounds[cf]
+						if !hasB {
+							ivs = []haproxyRateInterval{{lo: 0, hi: math.MaxInt}}
+						}
+						if unshadowedTail(cf, ivs) {
 							unboundedTracked = true
 							break
 						}
@@ -5041,17 +5834,51 @@ func haproxyRuleEnforcesRateLimit(
 	}
 
 	// polarity == "unless": rule executes when ALL OR-branches evaluate false.
-	// Every non-dead OR-branch must become false at high rate (i.e. contain a rate-enforcing term).
+	// Every non-dead OR-branch must become false at high rate on an unshadowed fetch.
 	enforcedBranches := 0
 	for _, br := range branches {
-		if dead, _ := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs); dead {
+		if dead, _, _ := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, nil); dead {
 			continue
 		}
 		branchEnforces := false
 		for _, term := range br {
-			if haproxyTermEnforcesRate(term, true, trackedSlots, trackedTables, sectionACLs, defaultsACLs) {
-				branchEnforces = true
+			if !haproxyTermEnforcesRate(term, true, trackedSlots, trackedTables, sectionACLs, defaultsACLs) {
+				continue
 			}
+			// Check that earlier `allow`/`accept` in this phase does not shadow the high-rate
+			// complement on which this `unless` branch becomes false.
+			if term.isAnon {
+				if preds, ok := parseHAProxyRatePredicates(term.anonTokens); ok && len(preds) > 0 {
+					cf := canon.canonicalize(preds[0].fetch)
+					deniedIvs := haproxyIntervalsForPreds(preds)
+					if !term.negated {
+						deniedIvs = haproxyComplementIntervals(deniedIvs)
+					}
+					if !unshadowedTail(cf, deniedIvs) {
+						continue
+					}
+				}
+			} else if acl, ok := lookupHAProxyNamedACL(term.aclName, sectionACLs, defaultsACLs); ok {
+				unshadowed := false
+				for _, p := range acl.ratePreds {
+					if !p.fetch.matchesTracked(trackedSlots, trackedTables) {
+						continue
+					}
+					cf := canon.canonicalize(p.fetch)
+					deniedIvs := haproxyIntervalsForPreds([]haproxyRatePredicate{p})
+					if !term.negated {
+						deniedIvs = haproxyComplementIntervals(deniedIvs)
+					}
+					if unshadowedTail(cf, deniedIvs) {
+						unshadowed = true
+						break
+					}
+				}
+				if !unshadowed {
+					continue
+				}
+			}
+			branchEnforces = true
 		}
 		if !branchEnforces {
 			return false
@@ -5071,9 +5898,9 @@ func scanEnvoyEdgeHardening(relPath string, docs []*yaml.Node, exempts *fileExem
 		}
 		allowPositive := !yamlNodeHasDuplicateKeys(root)
 		active := make(map[*yaml.Node]bool)
-		visitedHCM := make(map[*yaml.Node]bool)
+		activeHCM := make(map[*yaml.Node]bool)
 		hcmIdx := 0
-		walkEnvoyEdgeNode(relPath, root, 0, active, visitedHCM, false, "", &hcmIdx, exempts, fp, isTest, allowPositive)
+		walkEnvoyEdgeNode(relPath, root, 0, active, activeHCM, false, "", &hcmIdx, exempts, fp, isTest, allowPositive)
 	}
 }
 
@@ -5179,7 +6006,7 @@ func isEnvoyEdgeRouterFilter(f *yaml.Node) bool {
 	return false
 }
 
-func walkEnvoyEdgeNode(relPath string, node *yaml.Node, depth int, active, visitedHCM map[*yaml.Node]bool, inLoopback bool, listenerName string, hcmIdx *int, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
+func walkEnvoyEdgeNode(relPath string, node *yaml.Node, depth int, active, activeHCM map[*yaml.Node]bool, inLoopback bool, listenerName string, hcmIdx *int, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
 	if node == nil || depth > maxHardeningYAMLDepth {
 		return
 	}
@@ -5189,14 +6016,14 @@ func walkEnvoyEdgeNode(relPath string, node *yaml.Node, depth int, active, visit
 		}
 		active[node.Alias] = true
 		defer delete(active, node.Alias)
-		walkEnvoyEdgeNode(relPath, node.Alias, depth+1, active, visitedHCM, inLoopback, listenerName, hcmIdx, exempts, fp, isTest, allowPositive)
+		walkEnvoyEdgeNode(relPath, node.Alias, depth+1, active, activeHCM, inLoopback, listenerName, hcmIdx, exempts, fp, isTest, allowPositive)
 		return
 	}
 
 	switch node.Kind {
 	case yaml.DocumentNode, yaml.SequenceNode:
 		for _, ch := range node.Content {
-			walkEnvoyEdgeNode(relPath, ch, depth+1, active, visitedHCM, inLoopback, listenerName, hcmIdx, exempts, fp, isTest, allowPositive)
+			walkEnvoyEdgeNode(relPath, ch, depth+1, active, activeHCM, inLoopback, listenerName, hcmIdx, exempts, fp, isTest, allowPositive)
 		}
 	case yaml.MappingNode:
 		// Detect Envoy listener address to avoid flagging loopback-only listeners.
@@ -5209,8 +6036,9 @@ func walkEnvoyEdgeNode(relPath string, node *yaml.Node, depth int, active, visit
 			}
 		}
 
-		if cfg := envoyEdgeHCMConfigNode(node); cfg != nil && !visitedHCM[cfg] {
-			visitedHCM[cfg] = true
+		if cfg := envoyEdgeHCMConfigNode(node); cfg != nil && !activeHCM[cfg] {
+			activeHCM[cfg] = true
+			defer delete(activeHCM, cfg)
 			if !loopback {
 				*hcmIdx++
 				inspectEnvoyHCM(relPath, *hcmIdx, curListener, node, exempts, fp, isTest, allowPositive)
@@ -5223,7 +6051,7 @@ func walkEnvoyEdgeNode(relPath string, node *yaml.Node, depth int, active, visit
 			if k != nil && k.Kind == yaml.ScalarNode && strings.EqualFold(strings.TrimSpace(k.Value), "admin") {
 				continue
 			}
-			walkEnvoyEdgeNode(relPath, v, depth+1, active, visitedHCM, loopback, curListener, hcmIdx, exempts, fp, isTest, allowPositive)
+			walkEnvoyEdgeNode(relPath, v, depth+1, active, activeHCM, loopback, curListener, hcmIdx, exempts, fp, isTest, allowPositive)
 		}
 	case yaml.ScalarNode, yaml.AliasNode:
 	}
@@ -5441,8 +6269,14 @@ func envoyWasmNodeFailsOpen(node *yaml.Node) bool {
 	}
 	for _, k := range []string{"failure_policy", "failurePolicy"} {
 		if fpNode := yamlMappingValue(node, k); fpNode != nil {
-			if s, ok := yamlPlainStringScalar(fpNode); ok && strings.EqualFold(strings.TrimSpace(s), "fail_open") {
+			if v, ok := yamlPlainIntScalar(fpNode); ok && v == 2 {
 				return true
+			}
+			if s, ok := yamlPlainStringScalar(fpNode); ok {
+				trimmed := strings.TrimSpace(s)
+				if strings.EqualFold(trimmed, "fail_open") || trimmed == "2" {
+					return true
+				}
 			}
 		}
 	}
@@ -5463,11 +6297,8 @@ func envoyWasmConfigActive(tc *yaml.Node) bool {
 	if envoyWasmNodeFailsOpen(cfg) {
 		return false
 	}
-	if name, ok := yamlPlainStringScalar(yamlMappingValue(cfg, "name")); ok && strings.TrimSpace(name) != "" {
-		return true
-	}
 	for _, k := range []string{"vm_config", "vmConfig"} {
-		if vm := resolveYAMLAlias(yamlMappingValue(cfg, k)); vm != nil && vm.Kind == yaml.MappingNode && len(vm.Content) > 0 {
+		if vm := resolveYAMLAlias(yamlMappingValue(cfg, k)); vm != nil && vm.Kind == yaml.MappingNode && len(vm.Content) > 0 && !yamlNodeHasDuplicateKeys(vm) {
 			return true
 		}
 	}
@@ -5561,8 +6392,8 @@ func envoyNodeHasActiveRateLimits(node *yaml.Node) bool {
 	return false
 }
 
-func envoyRouteHasGlobalRateLimits(vh, route *yaml.Node) bool {
-	vhHasRL := envoyNodeHasActiveRateLimits(vh)
+func envoyRouteHasGlobalRateLimits(vh, route *yaml.Node, ignoreVHRateLimits bool) bool {
+	vhHasRL := !ignoreVHRateLimits && envoyNodeHasActiveRateLimits(vh)
 	if route == nil {
 		return vhHasRL
 	}
@@ -5580,6 +6411,57 @@ func envoyRouteHasGlobalRateLimits(vh, route *yaml.Node) bool {
 		}
 	}
 	return vhHasRL
+}
+
+func envoyPerFilterEntryIgnoresVHRateLimits(entry *yaml.Node) bool {
+	return envoyPerFilterEntryIgnoresVHRateLimitsDepth(entry, 0)
+}
+
+func envoyPerFilterEntryIgnoresVHRateLimitsDepth(entry *yaml.Node, depth int) bool {
+	if depth > maxHardeningYAMLDepth {
+		return true
+	}
+	entry = resolveYAMLAlias(entry)
+	if entry == nil || entry.Kind != yaml.MappingNode || len(entry.Content) == 0 || yamlNodeHasDuplicateKeys(entry) {
+		return false
+	}
+	typeLower := ""
+	if t, ok := yamlPlainStringScalar(yamlMappingValue(entry, "@type")); ok {
+		typeLower = strings.ToLower(strings.TrimSpace(t))
+	}
+	if envoyIsTypedStructType(typeLower) {
+		val := resolveYAMLAlias(yamlMappingValue(entry, "value"))
+		return envoyPerFilterEntryIgnoresVHRateLimitsDepth(val, depth+1)
+	}
+	if envoyIsFilterConfigType(typeLower) {
+		inner := resolveYAMLAlias(yamlMappingValue(entry, "config"))
+		return envoyPerFilterEntryIgnoresVHRateLimitsDepth(inner, depth+1)
+	}
+	for _, key := range []string{"vh_rate_limits", "vhRateLimits"} {
+		if vNode := yamlMappingValue(entry, key); vNode != nil {
+			if iv, ok := yamlPlainIntScalar(vNode); ok {
+				if iv == 2 {
+					return true
+				}
+				if iv != 0 && iv != 1 {
+					return true
+				}
+				continue
+			}
+			if sv, ok := yamlPlainStringScalar(vNode); ok {
+				trimmed := strings.ToLower(strings.TrimSpace(sv))
+				if trimmed == "ignore" || trimmed == "2" {
+					return true
+				}
+				if trimmed != "override" && trimmed != "include" && trimmed != "0" && trimmed != "1" {
+					return true
+				}
+				continue
+			}
+			return true
+		}
+	}
+	return false
 }
 
 func envoyWeightedClusterIsZeroWeight(cl *yaml.Node) bool {
@@ -5601,19 +6483,6 @@ func envoyWeightedClusterIsZeroWeight(cl *yaml.Node) bool {
 		}
 	}
 	return false
-}
-
-func envoyTypedPerFilterConfig(node *yaml.Node) *yaml.Node {
-	if node == nil || node.Kind != yaml.MappingNode {
-		return nil
-	}
-	if pfc := yamlMappingValue(node, "typed_per_filter_config"); pfc != nil && pfc.Kind == yaml.MappingNode {
-		return pfc
-	}
-	if pfc := yamlMappingValue(node, "typedPerFilterConfig"); pfc != nil && pfc.Kind == yaml.MappingNode {
-		return pfc
-	}
-	return nil
 }
 
 func envoyTypedPerFilterConfigStrict(node *yaml.Node) (pfc *yaml.Node, invalid bool) {
@@ -5762,22 +6631,30 @@ func envoyAnyFilterProtectsRoute(activeFilters []envoyActiveProtectionFilter, vh
 	}
 	for _, af := range activeFilters {
 		disabled := false
+		ignoreVHRL := false
 		for _, pfc := range []*yaml.Node{rcPFC, vhPFC, routePFC, clusterPFC} {
 			if entries := lookupEnvoyPerFilterEntries(pfc, af); len(entries) > 0 {
 				levelDisables := false
+				levelIgnoresVHRL := false
 				for _, entry := range entries {
 					if envoyPerFilterEntryDisables(entry, af.kind) {
 						levelDisables = true
 						break
 					}
+					if af.kind == envoyFilterGlobalRateLimit && envoyPerFilterEntryIgnoresVHRateLimits(entry) {
+						levelIgnoresVHRL = true
+					}
 				}
 				disabled = levelDisables
+				if af.kind == envoyFilterGlobalRateLimit {
+					ignoreVHRL = levelIgnoresVHRL
+				}
 			}
 		}
 		if disabled {
 			continue
 		}
-		if af.kind == envoyFilterGlobalRateLimit && !envoyRouteHasGlobalRateLimits(vh, route) {
+		if af.kind == envoyFilterGlobalRateLimit && !envoyRouteHasGlobalRateLimits(vh, route, ignoreVHRL) {
 			continue
 		}
 		return true
@@ -7256,8 +8133,8 @@ func scanTerraformEdgeHardening(relPath string, root *gotreesitter.Node, lang *g
 				strings.HasPrefix(strings.ToUpper(scheme), "INTERNAL") {
 				continue
 			}
-			if hclBodyHasUnconditionalNonEmptyScalarAttr(blkBody, lang, src, "security_policy", localExprs, fileVars) ||
-				hclBodyHasUnconditionalNonEmptyScalarAttr(blkBody, lang, src, "edge_security_policy", localExprs, fileVars) {
+			if hclBodyHasUnconditionalGCPCloudArmorPolicyAttr(blkBody, lang, src, "security_policy", localExprs, fileVars) ||
+				hclBodyHasUnconditionalGCPCloudArmorPolicyAttr(blkBody, lang, src, "edge_security_policy", localExprs, fileVars) {
 				if blockAllowPositive {
 					fp.Hardening.AddWAFControl("tf-waf:google_compute_backend_service." + resName)
 				}
@@ -7372,6 +8249,10 @@ func scanTFCloudflareZoneWAF(relPath, resName string, startLine int, blkBody *go
 // --- CloudFormation Pillar 1: WAF & Rate-Limiting (YAML & JSON) ---
 
 func scanCFNYAMLEdgeHardening(relPath string, docs []*yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) {
+	scanCFNYAMLEdgeHardeningWithResourceTypes(relPath, docs, nil, exempts, fp, isTest)
+}
+
+func scanCFNYAMLEdgeHardeningWithResourceTypes(relPath string, docs []*yaml.Node, extraResTypes map[string]string, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) {
 	for _, doc := range docs {
 		root := unwrapYAMLDocument(doc)
 		if root == nil || root.Kind != yaml.MappingNode {
@@ -7383,7 +8264,7 @@ func scanCFNYAMLEdgeHardening(relPath string, docs []*yaml.Node, exempts *fileEx
 			continue
 		}
 		docWAFACLs := collectCFNDocWAFACLs(root)
-		docMappings := collectCFNDocMappings(root)
+		docMappings := collectCFNDocMappingsWithExtraResources(root, extraResTypes)
 		docWAFTargets := collectCFNDocWAFTargets(root, docWAFACLs, docMappings)
 		for i := 0; i+1 < len(resNode.Content); i += 2 {
 			resKeyNode := resolveYAMLAlias(resNode.Content[i])

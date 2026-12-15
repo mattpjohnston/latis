@@ -216,7 +216,9 @@ static_resources:
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.wasm.v3.Wasm
                       config:
-                        name: coraza_waf`
+                        name: coraza_waf
+                        vm_config:
+                          runtime: envoy.wasm.runtime.v8`
 		routeConfigWithRL := `                route_config:
                   name: public_route
                   virtual_hosts:

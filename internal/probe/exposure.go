@@ -160,10 +160,7 @@ func DiffExposure(discovered []DiscoveredTarget, results []Result, pol policy.Po
 			}
 		}
 
-		resKind := res.Target.Kind
-		if resKind == "" {
-			resKind = TargetTLS
-		}
+		resKind := normalizeTargetKind(res.Target.Kind)
 
 		// Case 2a: Cleartext exposure on a TLS target — evaluate BEFORE skipping !transportReachable
 		// because a live cleartext HTTP listener fails the TLS handshake while positively answering
@@ -278,7 +275,7 @@ func DiffExposure(discovered []DiscoveredTarget, results []Result, pol policy.Po
 
 		// Case 2b: Cleartext HTTP exposure on a transport-reachable JWKS/OIDC endpoint.
 		cleartextJWKSDetected := false
-		if res.Target.Kind == TargetJWKS || res.Target.Kind == TargetOIDC {
+		if resKind == TargetJWKS || resKind == TargetOIDC {
 			if clearURL := cleartextJWKSURL(res); clearURL != "" {
 				cleartextJWKSDetected = true
 				msg := fmt.Sprintf("JWKS/OIDC endpoint %s is reachable over cleartext HTTP (%s)", targetKey, clearURL)
@@ -436,18 +433,23 @@ func nonPublicPrivateSpaceRemoteIP(res Result) (string, bool) {
 	return "", false
 }
 
+func normalizeTargetKind(k TargetKind) TargetKind {
+	norm := TargetKind(strings.ToLower(strings.TrimSpace(string(k))))
+	if norm == "" {
+		return TargetTLS
+	}
+	return norm
+}
+
 // CanonicalKey returns the normalized canonical identity for t across discovery,
 // exposure drift matching, and CLI deduplication. For JWKS/OIDC targets, the
 // transport scheme (http vs https, defaulting to https) is preserved so plaintext
 // and encrypted endpoints sharing a host and port never collide.
 func (t Target) CanonicalKey() string {
-	kind := TargetKind(strings.ToLower(strings.TrimSpace(string(t.Kind))))
+	kind := normalizeTargetKind(t.Kind)
 	addr := strings.TrimSpace(t.Addr)
 	if addr == "" {
 		return ""
-	}
-	if kind == "" {
-		kind = TargetTLS
 	}
 
 	switch kind {

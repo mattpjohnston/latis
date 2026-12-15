@@ -1732,6 +1732,59 @@ func TestFleetGatePRPackIsolationAndBudgetAccounting(t *testing.T) {
 		}); dupErr == nil {
 			t.Fatal("expected UpsertPR to reject duplicate (RepoID, Branch) across distinct PR keys")
 		}
+
+		// Local-branch upsert after PRStatusClosed or PRStatusMerged on the same branch MUST NOT
+		// inherit stale PRURL or OriginCommitSHA from the closed/merged PR.
+		for _, priorTerminal := range []fleet.PRStatus{fleet.PRStatusClosed, fleet.PRStatusMerged} {
+			stepID := "w2-local-after-" + string(priorTerminal)
+			branch := "pqc/" + stepID
+			prURL := "https://github.com/example/fleet/pull/99"
+			if _, err := ckpt.UpsertPR(fleet.TrackedPR{
+				RepoID:          "svc-a",
+				StepID:          stepID,
+				Pack:            model.PackPQC,
+				Branch:          branch,
+				BaseBranch:      "main",
+				CommitSHA:       "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				OriginCommitSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				PRURL:           prURL,
+				Status:          fleet.PRStatusOpened,
+			}); err != nil {
+				t.Fatalf("seed opened PR before %s: %v", priorTerminal, err)
+			}
+			if _, err := ckpt.UpsertPR(fleet.TrackedPR{
+				RepoID:     "svc-a",
+				StepID:     stepID,
+				Pack:       model.PackPQC,
+				Branch:     branch,
+				BaseBranch: "main",
+				Status:     priorTerminal,
+			}); err != nil {
+				t.Fatalf("transition PR to %s: %v", priorTerminal, err)
+			}
+			terminalPR := ckpt.PRs[fleet.PRKey("svc-a", stepID)]
+			if terminalPR.Status != priorTerminal || terminalPR.PRURL != prURL || terminalPR.OriginCommitSHA != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+				t.Fatalf("expected %s transition to retain historical PRURL/OriginCommitSHA, got %+v", priorTerminal, terminalPR)
+			}
+
+			newlyLocal, err := ckpt.UpsertPR(fleet.TrackedPR{
+				RepoID:     "svc-a",
+				StepID:     stepID,
+				Pack:       model.PackPQC,
+				Branch:     branch,
+				BaseBranch: "main",
+				CommitSHA:  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+				Status:     fleet.PRStatusLocalBranch,
+			})
+			if err != nil || newlyLocal {
+				t.Fatalf("fresh local_branch upsert after %s failed: newly=%v err=%v", priorTerminal, newlyLocal, err)
+			}
+			freshLocal := ckpt.PRs[fleet.PRKey("svc-a", stepID)]
+			if freshLocal.Status != fleet.PRStatusLocalBranch || freshLocal.PRURL != "" || freshLocal.OriginCommitSHA != "" || freshLocal.CommitSHA != "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" {
+				t.Fatalf("local_branch upsert after %s leaked stale remote metadata: %+v", priorTerminal, freshLocal)
+			}
+		}
+
 		dupKey := fleet.PRKey("svc-a", "install-gate:all")
 		ckpt.PRs[dupKey] = fleet.TrackedPR{
 			Key:        dupKey,
@@ -2332,6 +2385,7 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 		if err != nil || rep1.HasFailures() {
 			t.Fatalf("Pass 1 failed: err=%v rep=%+v", err, rep1)
 		}
+		w1SHA1 := mustGit(t, repo, "rev-parse", "refs/heads/harden/w1-access-controls")
 
 		// Reviewer pushes commit onto origin; remove local tracking ref and clear both
 		// OriginCommitSHA and CommitSHA in checkpoint to simulate missing lease anchor.
@@ -2385,6 +2439,9 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 		}
 		if gotOrigin := mustGit(t, bareOrigin, "rev-parse", "refs/heads/harden/w1-access-controls"); gotOrigin != humanSHA {
 			t.Fatalf("Pass 2 blindly overwrote origin without recorded lease SHA: got %s, want %s", gotOrigin, humanSHA)
+		}
+		if gotLocal := mustGit(t, repo, "rev-parse", "refs/heads/harden/w1-access-controls"); gotLocal != w1SHA1 {
+			t.Fatalf("Pass 2 must CAS-restore local branch to prior local SHA %s even when checkpoint CommitSHA is empty, got %s", w1SHA1, gotLocal)
 		}
 		if raw, _ := os.ReadFile(ghCounter); strings.TrimSpace(string(raw)) != "1" {
 			t.Fatalf("Pass 2 must not open additional PRs after blind push refusal; gh count=%q", strings.TrimSpace(string(raw)))
@@ -2950,6 +3007,429 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 		}
 		if raw, _ := os.ReadFile(ghCounter); strings.TrimSpace(string(raw)) != "1" {
 			t.Fatalf("expected 1 gh call total, got %q", strings.TrimSpace(string(raw)))
+		}
+	})
+
+	t.Run("detached_head_on_old_merged_gate_commit_does_not_skip_gate_when_base_branch_moves", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state-detached-gate")
+		ghCounter, _ := installFakeGH(t)
+		repo, bareOrigin := initBackedRepo(t, root, "svc-detached-gate", map[string]string{
+			"nginx/site.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+
+		runner := funcRunner{
+			name: "pqc-fixer",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				writeRepoFile(t, req.RepoRoot, "nginx/site.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+				return migrate.AgentResponse{Output: "fixed tls"}, nil
+			},
+		}
+		clk := fixedClock(5)
+
+		// Pass 1: Opens /pull/1 on pqc/install-gate with MaxOpenPRs=1 (defers w2-tls-proxy).
+		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:00Z")
+		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:00Z")
+		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{repo},
+			StateDir:    stateDir,
+			Pack:        model.PackPQC,
+			Migrate:     true,
+			InstallGate: true,
+			OpenPRs:     true,
+			Budget:      fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries:  1,
+			Runner:      runner,
+			Now:         clk,
+		})
+		if err != nil || rep1.HasFailures() {
+			t.Fatalf("Pass 1 failed: err=%v rep=%+v", err, rep1)
+		}
+
+		// Merge pqc/install-gate into main (M1), push main, and delete gate branch locally & on origin.
+		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:02Z")
+		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:02Z")
+		mustGit(t, repo, "merge", "--no-ff", "-m", "merge pqc gate PR", "pqc/install-gate")
+		mustGit(t, repo, "push", "origin", "main")
+		mustGit(t, bareOrigin, "update-ref", "-d", "refs/heads/pqc/install-gate")
+		mustGit(t, repo, "branch", "-D", "pqc/install-gate")
+		mergedM1 := mustGit(t, repo, "rev-parse", "main")
+
+		// Pass 2: Marks gate PR as merged at M1 and opens w2-tls-proxy as /pull/2.
+		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:05Z")
+		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:05Z")
+		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{repo},
+			StateDir:    stateDir,
+			Resume:      true,
+			Pack:        model.PackPQC,
+			Migrate:     true,
+			InstallGate: true,
+			OpenPRs:     true,
+			Budget:      fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries:  1,
+			Runner:      runner,
+			Now:         clk,
+		})
+		if err != nil || rep2.HasFailures() {
+			t.Fatalf("Pass 2 failed: err=%v rep=%+v", err, rep2)
+		}
+		ckpt2, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gateKey := fleet.PRKey("svc-detached-gate", "install-gate")
+		if g2 := ckpt2.PRs[gateKey]; g2.Status != fleet.PRStatusMerged || g2.CommitSHA != mergedM1 {
+			t.Fatalf("Pass 2 expected merged gate at M1 (%s), got %+v", mergedM1, g2)
+		}
+
+		// Advance main to M2 removing .github/workflows/latis-pqc-gate.yml, then detach HEAD back on M1.
+		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:08Z")
+		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:08Z")
+		mustGit(t, repo, "rm", ".github/workflows/latis-pqc-gate.yml")
+		mustGit(t, repo, "commit", "-m", "revert pqc gate workflow")
+		mustGit(t, repo, "push", "origin", "main")
+		revertedM2 := mustGit(t, repo, "rev-parse", "main")
+		if revertedM2 == mergedM1 {
+			t.Fatalf("expected M2 != M1, both %s", mergedM1)
+		}
+		mustGit(t, repo, "checkout", "--detach", mergedM1)
+		if gotHead := mustGit(t, repo, "rev-parse", "HEAD"); gotHead != mergedM1 {
+			t.Fatalf("expected detached HEAD at M1 (%s), got %s", mergedM1, gotHead)
+		}
+
+		// Pass 3: --resume --pack pqc --migrate --install-gate --open-prs MUST NOT skip --install-gate
+		// despite detached HEAD == M1; it must install the gate workflow onto M2 and open a new PR!
+		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:12Z")
+		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:12Z")
+		rep3, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{repo},
+			StateDir:    stateDir,
+			Resume:      true,
+			Pack:        model.PackPQC,
+			Migrate:     true,
+			InstallGate: true,
+			OpenPRs:     true,
+			Budget:      fleet.Budget{MaxOpenPRs: 2},
+			MaxRetries:  1,
+			Runner:      runner,
+			Now:         clk,
+		})
+		if err != nil || rep3.HasFailures() {
+			t.Fatalf("Pass 3 (detached HEAD on M1, main at M2) failed: err=%v rep=%+v", err, rep3)
+		}
+		rc3 := findRepoCheckpoint(t, rep3.Repos, "svc-detached-gate")
+		if rc3.ResumedFromCache || rc3.Status != fleet.RepoCompleted {
+			t.Fatalf("Pass 3 expected non-cached RepoCompleted, got %+v", rc3)
+		}
+		ckpt3, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if invErr := ckpt3.ValidateInvariants(); invErr != nil {
+			t.Fatalf("Pass 3 ValidateInvariants: %v", invErr)
+		}
+		gatePR3 := ckpt3.PRs[gateKey]
+		localGateSHA := mustGit(t, repo, "rev-parse", "refs/heads/pqc/install-gate")
+		originGateSHA := mustGit(t, bareOrigin, "rev-parse", "refs/heads/pqc/install-gate")
+		if gatePR3.Status != fleet.PRStatusOpened || gatePR3.CommitSHA != localGateSHA || originGateSHA != localGateSHA || gatePR3.OriginCommitSHA != localGateSHA {
+			t.Fatalf("Pass 3 expected newly opened gate PR synced to origin, got pr=%+v local=%s origin=%s", gatePR3, localGateSHA, originGateSHA)
+		}
+		if gatePR3.CommitSHA == mergedM1 || gatePR3.CommitSHA == revertedM2 {
+			t.Fatalf("Pass 3 gate commit must be a fresh commit on M2, got %s (M1=%s M2=%s)", gatePR3.CommitSHA, mergedM1, revertedM2)
+		}
+		if gateParent := mustGit(t, repo, "rev-parse", "refs/heads/pqc/install-gate^"); gateParent != revertedM2 {
+			t.Fatalf("Pass 3 gate branch parent = %s, want M2 (%s)", gateParent, revertedM2)
+		}
+		if wf := mustGit(t, repo, "show", "refs/heads/pqc/install-gate:.github/workflows/latis-pqc-gate.yml"); !strings.Contains(wf, "latis") {
+			t.Fatalf("Pass 3 gate branch missing workflow file: %q", wf)
+		}
+		if raw, _ := os.ReadFile(ghCounter); strings.TrimSpace(string(raw)) != "3" {
+			t.Fatalf("Pass 3 expected new gate PR opened (/pull/3, total 3 gh calls), got %q", strings.TrimSpace(string(raw)))
+		}
+	})
+
+	t.Run("absent_local_step_and_gate_branches_cas_deleted_on_sync_failure", func(t *testing.T) {
+		t.Run("step_branch", func(t *testing.T) {
+			root := t.TempDir()
+			stateDir := filepath.Join(root, "state-absent-step")
+			ghCounter, _ := installFakeGH(t)
+			repo, bareOrigin := initBackedRepo(t, root, "svc-absent-step", map[string]string{
+				"infra/sg.tf":     vulnSG,
+				"nginx/site.conf": vulnEdgeNginx,
+			})
+
+			runner := funcRunner{
+				name: "absent-step-fixer",
+				fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+					if req.Step.ID == "w1-harden-access" {
+						writeRepoFile(t, req.RepoRoot, "infra/sg.tf", fixedSGv1)
+						return migrate.AgentResponse{Output: "fixed sg"}, nil
+					}
+					writeRepoFile(t, req.RepoRoot, "nginx/site.conf", fixedEdgeNginx)
+					return migrate.AgentResponse{Output: "fixed nginx"}, nil
+				},
+			}
+			clk := fixedClock(5)
+
+			// Pass 1: Opens /pull/1 on harden/w1-access-controls.
+			t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:00Z")
+			t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:00Z")
+			rep1, err := fleet.Run(t.Context(), fleet.Options{
+				RepoPaths:  []string{repo},
+				StateDir:   stateDir,
+				Pack:       model.PackHardening,
+				Migrate:    true,
+				OpenPRs:    true,
+				Budget:     fleet.Budget{MaxOpenPRs: 1},
+				MaxRetries: 1,
+				Runner:     runner,
+				Now:        clk,
+			})
+			if err != nil || rep1.HasFailures() {
+				t.Fatalf("Pass 1 failed: err=%v rep=%+v", err, rep1)
+			}
+
+			// Delete local branch, remote-tracking ref, and prune old commit object locally (priorLocalSHA == ""),
+			// and delete the remote branch on origin so sync fails closed.
+			mustGit(t, repo, "branch", "-D", "harden/w1-access-controls")
+			mustGit(t, repo, "update-ref", "-d", "refs/remotes/origin/harden/w1-access-controls")
+			mustGit(t, repo, "reflog", "expire", "--expire=now", "--all")
+			mustGit(t, repo, "gc", "--prune=now")
+			mustGit(t, bareOrigin, "update-ref", "-d", "refs/heads/harden/w1-access-controls")
+
+			// Pass 2: sync fails closed and MUST CAS-delete the newly created local branch (not leave it stranded!).
+			t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:05Z")
+			t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:05Z")
+			rep2, err := fleet.Run(t.Context(), fleet.Options{
+				RepoPaths:  []string{repo},
+				StateDir:   stateDir,
+				Resume:     true,
+				Pack:       model.PackAll,
+				Migrate:    true,
+				OpenPRs:    true,
+				Budget:     fleet.Budget{MaxOpenPRs: 2},
+				MaxRetries: 1,
+				Runner:     runner,
+				Now:        clk,
+			})
+			if err != nil {
+				t.Fatalf("Pass 2 unexpected top-level error: %v", err)
+			}
+			rc2 := findRepoCheckpoint(t, rep2.Repos, "svc-absent-step")
+			if rc2.Status != fleet.RepoFailed || !strings.Contains(rc2.Error, "resurrect") {
+				t.Fatalf("Pass 2 expected RepoFailed refusing remote resurrection, got status=%s error=%q", rc2.Status, rc2.Error)
+			}
+			localRefCheck := exec.CommandContext(t.Context(), "git", "-C", repo, "rev-parse", "--verify", "--quiet", "refs/heads/harden/w1-access-controls")
+			if localRefCheck.Run() == nil {
+				t.Fatal("Pass 2 left unpushed local branch refs/heads/harden/w1-access-controls stranded after sync failure")
+			}
+			originRefCheck := exec.CommandContext(t.Context(), "git", "-C", bareOrigin, "rev-parse", "--verify", "--quiet", "refs/heads/harden/w1-access-controls")
+			if originRefCheck.Run() == nil {
+				t.Fatal("Pass 2 resurrected deleted remote branch refs/heads/harden/w1-access-controls on origin")
+			}
+			if raw, _ := os.ReadFile(ghCounter); strings.TrimSpace(string(raw)) != "1" {
+				t.Fatalf("Pass 2 must not open additional PRs; gh count=%q", strings.TrimSpace(string(raw)))
+			}
+		})
+
+		t.Run("gate_branch", func(t *testing.T) {
+			root := t.TempDir()
+			stateDir := filepath.Join(root, "state-absent-gate")
+			ghCounter, _ := installFakeGH(t)
+			repo, bareOrigin := initBackedRepo(t, root, "svc-absent-gate", map[string]string{
+				"nginx/site.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+			})
+
+			runner := funcRunner{
+				name: "absent-gate-fixer",
+				fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+					writeRepoFile(t, req.RepoRoot, "nginx/site.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+					return migrate.AgentResponse{Output: "fixed tls"}, nil
+				},
+			}
+			clk := fixedClock(5)
+
+			// Pass 1: Opens /pull/1 on pqc/install-gate.
+			t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:00Z")
+			t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:00Z")
+			rep1, err := fleet.Run(t.Context(), fleet.Options{
+				RepoPaths:   []string{repo},
+				StateDir:    stateDir,
+				Pack:        model.PackPQC,
+				Migrate:     true,
+				InstallGate: true,
+				OpenPRs:     true,
+				Budget:      fleet.Budget{MaxOpenPRs: 1},
+				MaxRetries:  1,
+				Runner:      runner,
+				Now:         clk,
+			})
+			if err != nil || rep1.HasFailures() {
+				t.Fatalf("Pass 1 failed: err=%v rep=%+v", err, rep1)
+			}
+
+			// External reviewer pushes a commit onto origin/pqc/install-gate (lease mismatch), while local
+			// pqc/install-gate branch and its commit object are deleted/pruned (priorGateLocalSHA == "").
+			reviewerClone := filepath.Join(root, "reviewer-gate-clone")
+			mustGit(t, root, "clone", "-q", bareOrigin, reviewerClone)
+			mustGit(t, reviewerClone, "config", "user.name", "Reviewer")
+			mustGit(t, reviewerClone, "config", "user.email", "reviewer@latis.invalid")
+			mustGit(t, reviewerClone, "config", "commit.gpgsign", "false")
+			mustGit(t, reviewerClone, "checkout", "-q", "pqc/install-gate")
+			writeRepoFile(t, reviewerClone, "GATE_REVIEW.txt", "human edit on gate PR\n")
+			mustGit(t, reviewerClone, "add", "GATE_REVIEW.txt")
+			mustGit(t, reviewerClone, "commit", "-q", "-m", "human gate review edit")
+			mustGit(t, reviewerClone, "push", "-q", "origin", "pqc/install-gate")
+			humanGateSHA := mustGit(t, bareOrigin, "rev-parse", "refs/heads/pqc/install-gate")
+
+			mustGit(t, repo, "branch", "-D", "pqc/install-gate")
+			mustGit(t, repo, "update-ref", "-d", "refs/remotes/origin/pqc/install-gate")
+			mustGit(t, repo, "reflog", "expire", "--expire=now", "--all")
+			mustGit(t, repo, "gc", "--prune=now")
+
+			// Pass 2: sync fails closed on lease mismatch and MUST CAS-delete local pqc/install-gate!
+			t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:05Z")
+			t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:05Z")
+			rep2, err := fleet.Run(t.Context(), fleet.Options{
+				RepoPaths:   []string{repo},
+				StateDir:    stateDir,
+				Resume:      true,
+				Pack:        model.PackPQC,
+				Migrate:     true,
+				InstallGate: true,
+				OpenPRs:     true,
+				Budget:      fleet.Budget{MaxOpenPRs: 2},
+				MaxRetries:  1,
+				Runner:      runner,
+				Now:         clk,
+			})
+			if err != nil {
+				t.Fatalf("Pass 2 unexpected top-level error: %v", err)
+			}
+			rc2 := findRepoCheckpoint(t, rep2.Repos, "svc-absent-gate")
+			if rc2.Status != fleet.RepoFailed || !strings.Contains(rc2.Error, "lease") {
+				t.Fatalf("Pass 2 expected RepoFailed on gate lease mismatch, got status=%s error=%q", rc2.Status, rc2.Error)
+			}
+			localGateCheck := exec.CommandContext(t.Context(), "git", "-C", repo, "rev-parse", "--verify", "--quiet", "refs/heads/pqc/install-gate")
+			if localGateCheck.Run() == nil {
+				t.Fatal("Pass 2 left unpushed local gate branch refs/heads/pqc/install-gate stranded after sync failure")
+			}
+			if gotOrigin := mustGit(t, bareOrigin, "rev-parse", "refs/heads/pqc/install-gate"); gotOrigin != humanGateSHA {
+				t.Fatalf("Pass 2 altered origin gate branch on lease mismatch: got %s, want %s", gotOrigin, humanGateSHA)
+			}
+			if raw, _ := os.ReadFile(ghCounter); strings.TrimSpace(string(raw)) != "1" {
+				t.Fatalf("Pass 2 must not open additional PRs; gh count=%q", strings.TrimSpace(string(raw)))
+			}
+		})
+	})
+
+	t.Run("can_skip_repo_requires_all_planned_steps_represented", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state-plan-steps")
+		repo := initGitRepo(t, filepath.Join(root, "svc-two-steps"), map[string]string{
+			"nginx/site.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+			"etc/ssh/sshd_config": strings.Join([]string{
+				"KexAlgorithms curve25519-sha256",
+				"HostKeyAlgorithms ecdsa-sha2-nistp384",
+				"PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384",
+				"",
+			}, "\n"),
+		})
+
+		var calledSteps []string
+		runner := funcRunner{
+			name: "two-step-fixer",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				calledSteps = append(calledSteps, req.Step.ID)
+				switch req.Step.ID {
+				case "w2-tls-proxy":
+					writeRepoFile(t, req.RepoRoot, "nginx/site.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+					return migrate.AgentResponse{Output: "fixed tls"}, nil
+				case "w2-ssh-kex":
+					writeRepoFile(t, req.RepoRoot, "etc/ssh/sshd_config", strings.Join([]string{
+						"KexAlgorithms mlkem768x25519-sha256",
+						"HostKeyAlgorithms ecdsa-sha2-nistp384",
+						"PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384",
+						"",
+					}, "\n"))
+					return migrate.AgentResponse{Output: "fixed ssh"}, nil
+				default:
+					t.Fatalf("unexpected step %s", req.Step.ID)
+					return migrate.AgentResponse{}, nil
+				}
+			},
+		}
+		clk := fixedClock(5)
+
+		// Pass 1 (MaxSteps=1): completes first unstacked step and defers second.
+		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Pack:       model.PackPQC,
+			Migrate:    true,
+			Budget:     fleet.Budget{MaxSteps: 1},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        clk,
+		})
+		if err != nil || rep1.HasFailures() {
+			t.Fatalf("Pass 1 failed: err=%v rep=%+v", err, rep1)
+		}
+		if rc1 := findRepoCheckpoint(t, rep1.Repos, "svc-two-steps"); rc1.PlanSteps != 2 || rc1.Status != fleet.RepoBudgetDeferred {
+			t.Fatalf("Pass 1 expected PlanSteps=2 and RepoBudgetDeferred, got %+v", rc1)
+		}
+
+		// Pass 2: completes second step (rc2.PlanSteps==2 while rc2.Migrate.StepsVerified==1 for this pass).
+		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Resume:     true,
+			Pack:       model.PackPQC,
+			Migrate:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        clk,
+		})
+		if err != nil || rep2.HasFailures() {
+			t.Fatalf("Pass 2 failed: err=%v rep=%+v", err, rep2)
+		}
+		rc2 := findRepoCheckpoint(t, rep2.Repos, "svc-two-steps")
+		if rc2.Status != fleet.RepoCompleted || rc2.PlanSteps != 2 || rc2.Migrate == nil || rc2.Migrate.StepsVerified != 1 {
+			t.Fatalf("Pass 2 expected RepoCompleted with PlanSteps=2 and StepsVerified=1, got %+v", rc2)
+		}
+
+		// Drop one of the two unstacked TrackedPRs from checkpoint: matchingNonGatePRs (1) == StepsVerified (1),
+		// but < PlanSteps (2), so Pass 3 MUST NOT cache-skip the repository!
+		ckpt2, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		delete(ckpt2.PRs, fleet.PRKey("svc-two-steps", "w2-ssh-kex"))
+		if saveErr := ckpt2.Save(stateDir); saveErr != nil {
+			t.Fatal(saveErr)
+		}
+
+		calledSteps = nil
+		rep3, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Resume:     true,
+			Pack:       model.PackPQC,
+			Migrate:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        clk,
+		})
+		if err != nil || rep3.HasFailures() {
+			t.Fatalf("Pass 3 failed: err=%v rep=%+v", err, rep3)
+		}
+		rc3 := findRepoCheckpoint(t, rep3.Repos, "svc-two-steps")
+		if rc3.ResumedFromCache || rc3.Status != fleet.RepoCompleted {
+			t.Fatalf("Pass 3 must NOT cache-skip when matchingNonGatePRs < PlanSteps, got %+v", rc3)
+		}
+		if len(calledSteps) != 1 || calledSteps[0] != "w2-ssh-kex" {
+			t.Fatalf("Pass 3 expected missing w2-ssh-kex step to re-run, got %v", calledSteps)
 		}
 	})
 }

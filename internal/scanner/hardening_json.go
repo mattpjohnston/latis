@@ -389,22 +389,86 @@ func normalizeYAML12DoubleQuotedSlash(src []byte) ([]byte, bool) {
 	lineEmptyVal := false
 	lineKeyOrSeqIndent := -1
 	lastEmptyKeyIndent := -1
+	lineStartedPlain := false
+	inPlainValue := false
+	plainValueOwnerIndent := -1
 
 	resetLine := func(nextLineStart int) {
-		if lineEmptyVal && lineKeyOrSeqIndent >= 0 {
-			lastEmptyKeyIndent = lineKeyOrSeqIndent
-		} else {
-			lineContent := bytes.TrimRight(src[lineStart:nextLineStart], "\r\n")
-			trimmed := bytes.TrimLeft(lineContent, " \t")
-			if len(trimmed) > 0 && trimmed[0] != '#' {
-				lastEmptyKeyIndent = -1
+		if flowDepth > 0 {
+			// Inside flow collections, newlines behave as flow whitespace: preserve
+			// canStartQuote/prevWasFlowOrQuote so multi-line plain scalars in flow do not
+			// treat leading quotes on continuation lines as string delimiters.
+			inPlainValue = false
+			plainValueOwnerIndent = -1
+			lineStart = nextLineStart
+			lineEmptyVal = false
+			lineKeyOrSeqIndent = -1
+			lastEmptyKeyIndent = -1
+			lineStartedPlain = false
+			return
+		}
+
+		prevLineContent := bytes.TrimRight(src[lineStart:nextLineStart], "\r\n")
+		prevTrimmed := bytes.TrimLeft(prevLineContent, " \t")
+		prevIndent := 0
+		for prevIndent < len(prevLineContent) && prevLineContent[prevIndent] == ' ' {
+			prevIndent++
+		}
+
+		if !inPlainValue && lineStartedPlain {
+			switch {
+			case lineKeyOrSeqIndent >= 0:
+				inPlainValue = true
+				plainValueOwnerIndent = lineKeyOrSeqIndent
+			case lastEmptyKeyIndent >= 0 && prevIndent > lastEmptyKeyIndent:
+				inPlainValue = true
+				plainValueOwnerIndent = lastEmptyKeyIndent
+			case lastEmptyKeyIndent < 0 && !hasYAMLDirectivePrefix(prevLineContent):
+				inPlainValue = true
+				plainValueOwnerIndent = -1
 			}
 		}
+
+		if lineEmptyVal && lineKeyOrSeqIndent >= 0 {
+			lastEmptyKeyIndent = lineKeyOrSeqIndent
+		} else if len(prevTrimmed) > 0 && prevTrimmed[0] != '#' {
+			lastEmptyKeyIndent = -1
+		}
+
 		lineStart = nextLineStart
 		canStartQuote = true
 		prevWasFlowOrQuote = false
 		lineEmptyVal = false
 		lineKeyOrSeqIndent = -1
+		lineStartedPlain = false
+
+		if inPlainValue && nextLineStart < len(src) {
+			nextEnd := len(src)
+			if nl := bytes.IndexByte(src[nextLineStart:], '\n'); nl >= 0 {
+				nextEnd = nextLineStart + nl
+			}
+			nextContent := bytes.TrimRight(src[nextLineStart:nextEnd], "\r")
+			nextTrimmed := bytes.TrimLeft(nextContent, " \t")
+			switch {
+			case isYAMLDocMarkerAtCol0(nextContent):
+				inPlainValue = false
+				plainValueOwnerIndent = -1
+			case len(nextTrimmed) == 0:
+				// Blank lines inside a multi-line plain scalar keep the plain scalar active.
+				canStartQuote = false
+			default:
+				nextIndent := 0
+				for nextIndent < len(nextContent) && nextContent[nextIndent] == ' ' {
+					nextIndent++
+				}
+				if nextIndent > plainValueOwnerIndent {
+					canStartQuote = false
+				} else {
+					inPlainValue = false
+					plainValueOwnerIndent = -1
+				}
+			}
+		}
 	}
 
 	for i := 0; i < len(src); {
@@ -469,12 +533,17 @@ func normalizeYAML12DoubleQuotedSlash(src []byte) ([]byte, bool) {
 			continue
 		}
 
-		// Handle YAML document-start marker `---` at column 0 followed by whitespace.
-		if flowDepth == 0 && i == lineStart && bytes.HasPrefix(src[i:], []byte("---")) && isYAMLWhitespaceOrEOF(src, i+3) {
-			out.WriteString("---")
+		// Handle YAML document-start (`---`) and document-end (`...`) markers at column 0 followed by whitespace.
+		if flowDepth == 0 && i == lineStart &&
+			(bytes.HasPrefix(src[i:], []byte("---")) || bytes.HasPrefix(src[i:], []byte("..."))) &&
+			isYAMLWhitespaceOrEOF(src, i+3) {
+			out.Write(src[i : i+3])
 			i += 3
 			canStartQuote = true
 			prevWasFlowOrQuote = false
+			inPlainValue = false
+			plainValueOwnerIndent = -1
+			lineStartedPlain = false
 			continue
 		}
 
@@ -522,6 +591,9 @@ func normalizeYAML12DoubleQuotedSlash(src []byte) ([]byte, bool) {
 				lineEmptyVal = false
 				lineKeyOrSeqIndent = -1
 				lastEmptyKeyIndent = -1
+				lineStartedPlain = false
+				inPlainValue = false
+				plainValueOwnerIndent = -1
 				continue
 			}
 		}
@@ -611,14 +683,18 @@ func normalizeYAML12DoubleQuotedSlash(src []byte) ([]byte, bool) {
 			i++
 			continue
 		case ':':
-			if isYAMLWhitespaceOrEOF(src, i+1) || (flowDepth > 0 && (prevWasFlowOrQuote || isYAMLFlowDelim(src[i+1]))) {
+			if !inPlainValue && (isYAMLWhitespaceOrEOF(src, i+1) || (flowDepth > 0 && (prevWasFlowOrQuote || isYAMLFlowDelim(src[i+1])))) {
 				canStartQuote = true
 				prevWasFlowOrQuote = false
 				if flowDepth == 0 {
 					lineKeyOrSeqIndent = yamlBlockHeaderParentIndent(src[lineStart:i+1], lastEmptyKeyIndent)
 					lineEmptyVal = true
+					lineStartedPlain = false
 				}
 			} else {
+				if flowDepth == 0 && canStartQuote {
+					lineStartedPlain = true
+				}
 				canStartQuote = false
 				prevWasFlowOrQuote = false
 				lineEmptyVal = false
@@ -632,8 +708,12 @@ func normalizeYAML12DoubleQuotedSlash(src []byte) ([]byte, bool) {
 				if flowDepth == 0 {
 					lineKeyOrSeqIndent = i - lineStart
 					lineEmptyVal = true
+					lineStartedPlain = false
 				}
 			} else {
+				if flowDepth == 0 && canStartQuote {
+					lineStartedPlain = true
+				}
 				canStartQuote = false
 				prevWasFlowOrQuote = false
 				lineEmptyVal = false
@@ -664,6 +744,9 @@ func normalizeYAML12DoubleQuotedSlash(src []byte) ([]byte, bool) {
 			i++
 			continue
 		default:
+			if flowDepth == 0 && canStartQuote {
+				lineStartedPlain = true
+			}
 			canStartQuote = false
 			prevWasFlowOrQuote = false
 			lineEmptyVal = false

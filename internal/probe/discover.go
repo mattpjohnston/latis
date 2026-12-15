@@ -24,10 +24,11 @@ import (
 )
 
 const (
-	maxDiscoverFileBytes = 2 * 1024 * 1024
-	maxDiscoverYAMLDepth = 64
-	maxDiscoveredTargets = 1024
-	virtualNginxConfName = "nginx.conf"
+	maxDiscoverFileBytes    = 2 * 1024 * 1024
+	maxDiscoverYAMLDepth    = 64
+	maxDiscoverCFNRefVisits = 4096
+	maxDiscoveredTargets    = 1024
+	virtualNginxConfName    = "nginx.conf"
 )
 
 var (
@@ -792,11 +793,8 @@ func nginxServerRedirectsToHTTPS(block crossplane.Directives) bool {
 			}
 		case "location":
 			if nginxBlockHasHTTPSRedirect(d.Block) {
-				for _, arg := range d.Args {
-					if strings.TrimSpace(arg) == "/" {
-						hasRootRedirect = true
-						break
-					}
+				if nginxLocationIsCatchAllRoot(d.Args) {
+					hasRootRedirect = true
 				}
 			} else if !nginxLocationIsACMEChallenge(d.Args) {
 				hasNonRedirectLocation = true
@@ -901,20 +899,55 @@ func nginxDirectiveRedirectsToHTTPS(d *crossplane.Directive) bool {
 	case "return":
 		switch strings.TrimSpace(d.Args[0]) {
 		case "301", "302", "307", "308":
-			return strings.HasPrefix(strings.ToLower(strings.TrimSpace(d.Args[1])), "https://")
+			return strings.HasPrefix(strings.ToLower(unquoteNginxToken(strings.TrimSpace(d.Args[1]))), "https://")
 		}
 	case "rewrite":
-		target := strings.ToLower(strings.TrimSpace(d.Args[1]))
+		if !nginxRewritePatternIsCatchAll(d.Args[0]) {
+			return false
+		}
+		target := strings.ToLower(unquoteNginxToken(strings.TrimSpace(d.Args[1])))
 		if !strings.HasPrefix(target, "https://") {
 			return false
 		}
 		if len(d.Args) == 2 {
 			return true
 		}
+		if len(d.Args) != 3 {
+			return false
+		}
 		flag := strings.ToLower(strings.TrimSpace(d.Args[2]))
 		return flag == "permanent" || flag == "redirect"
 	}
 	return false
+}
+
+// nginxLocationIsCatchAllRoot reports whether a location block's arguments match all
+// request URIs (`location /` or `location ^~ /`), excluding exact-match `location = /`
+// and scoped regex locations that leave other paths cleartext.
+func nginxLocationIsCatchAllRoot(args []string) bool {
+	switch len(args) {
+	case 1:
+		return unquoteNginxToken(strings.TrimSpace(args[0])) == "/"
+	case 2:
+		mod := strings.TrimSpace(args[0])
+		uri := unquoteNginxToken(strings.TrimSpace(args[1]))
+		return mod == "^~" && uri == "/"
+	default:
+		return false
+	}
+}
+
+// nginxRewritePatternIsCatchAll reports whether an Nginx rewrite regex matches every
+// normalized request URI so a path-scoped rewrite (such as `^/login$`) does not
+// suppress cleartext port-80 discovery for the rest of the server block.
+func nginxRewritePatternIsCatchAll(raw string) bool {
+	pat := unquoteNginxToken(strings.TrimSpace(raw))
+	switch pat {
+	case "^", "^/", "^/(.*)$", "^/(.*)", "^/.*$", "^/.*", "^(.*)$", "^(.*)", "^.*$", "^.*", "(.*)", ".*":
+		return true
+	default:
+		return false
+	}
 }
 
 func nginxLocationIsACMEChallenge(args []string) bool {
@@ -1183,15 +1216,19 @@ func yamlPortString(node *yaml.Node) string {
 func extractEnvoyTargets(relPath string, data []byte) []DiscoveredTarget {
 	docs := parseDiscoverYAMLDocs(data)
 	var out []DiscoveredTarget
+	visited := 0
 	for _, doc := range docs {
-		walkEnvoyNode(unwrapDiscoverYAML(doc), relPath, &out, 0, map[*yaml.Node]bool{})
+		walkEnvoyNode(unwrapDiscoverYAML(doc), relPath, &out, 0, map[*yaml.Node]bool{}, &visited)
 	}
 	return out
 }
 
-func walkEnvoyNode(node *yaml.Node, relPath string, out *[]DiscoveredTarget, depth int, active map[*yaml.Node]bool) {
-	if depth > maxDiscoverYAMLDepth {
+func walkEnvoyNode(node *yaml.Node, relPath string, out *[]DiscoveredTarget, depth int, active map[*yaml.Node]bool, visited *int) {
+	if depth > maxDiscoverYAMLDepth || (visited != nil && *visited >= maxDiscoverYAMLNodes) {
 		return
+	}
+	if visited != nil {
+		*visited++
 	}
 	node = resolveDiscoverAlias(node)
 	if node == nil || active[node] {
@@ -1203,29 +1240,41 @@ func walkEnvoyNode(node *yaml.Node, relPath string, out *[]DiscoveredTarget, dep
 	switch node.Kind {
 	case yaml.SequenceNode:
 		for _, item := range node.Content {
-			walkEnvoyNode(item, relPath, out, depth+1, active)
+			walkEnvoyNode(item, relPath, out, depth+1, active, visited)
+			if visited != nil && *visited >= maxDiscoverYAMLNodes {
+				break
+			}
 		}
 	case yaml.MappingNode:
 		// Envoy static_resources / listeners / clusters containers.
 		if listeners := yamlMapVal(node, "listeners"); listeners != nil && listeners.Kind == yaml.SequenceNode {
 			for _, l := range listeners.Content {
-				extractEnvoyListener(l, relPath, out, depth+1)
+				extractEnvoyListener(l, relPath, out, depth+1, visited)
+				if visited != nil && *visited >= maxDiscoverYAMLNodes {
+					break
+				}
 			}
 		}
 		if clusters := yamlMapVal(node, "clusters"); clusters != nil && clusters.Kind == yaml.SequenceNode {
 			for _, c := range clusters.Content {
-				extractEnvoyCluster(c, relPath, out, depth+1)
+				extractEnvoyCluster(c, relPath, out, depth+1, visited)
+				if visited != nil && *visited >= maxDiscoverYAMLNodes {
+					break
+				}
 			}
 		}
 		// Standalone listener or cluster document.
 		if yamlMapVal(node, "address") != nil && (yamlMapVal(node, "filter_chains") != nil || yamlMapVal(node, "transport_socket") != nil) {
-			extractEnvoyListener(node, relPath, out, depth+1)
+			extractEnvoyListener(node, relPath, out, depth+1, visited)
 		}
 		if yamlMapVal(node, "load_assignment") != nil || yamlMapVal(node, "hosts") != nil {
-			extractEnvoyCluster(node, relPath, out, depth+1)
+			extractEnvoyCluster(node, relPath, out, depth+1, visited)
 		}
 		// Recurse into static_resources or nested wrappers, avoiding double-walking already handled keys.
 		for i := 0; i+1 < len(node.Content); i += 2 {
+			if visited != nil && *visited >= maxDiscoverYAMLNodes {
+				break
+			}
 			k := resolveDiscoverAlias(node.Content[i])
 			if k == nil || k.Kind != yaml.ScalarNode {
 				continue
@@ -1234,53 +1283,56 @@ func walkEnvoyNode(node *yaml.Node, relPath string, out *[]DiscoveredTarget, dep
 			if keyLower == "listeners" || keyLower == "clusters" || keyLower == "filter_chains" || keyLower == "load_assignment" || keyLower == "hosts" {
 				continue
 			}
-			walkEnvoyNode(node.Content[i+1], relPath, out, depth+1, active)
+			walkEnvoyNode(node.Content[i+1], relPath, out, depth+1, active, visited)
 		}
 	default:
 	}
 }
 
-func extractEnvoyListener(listener *yaml.Node, relPath string, out *[]DiscoveredTarget, depth int) {
-	if depth > maxDiscoverYAMLDepth {
+func extractEnvoyListener(listener *yaml.Node, relPath string, out *[]DiscoveredTarget, depth int, visited *int) {
+	if depth > maxDiscoverYAMLDepth || (visited != nil && *visited >= maxDiscoverYAMLNodes) {
 		return
 	}
 	listener = resolveDiscoverAlias(listener)
 	if listener == nil || listener.Kind != yaml.MappingNode {
 		return
 	}
-	if !hasEnvoyTLS(listener, depth+1, map[*yaml.Node]bool{}) {
+	if !hasEnvoyTLS(listener, depth+1, map[*yaml.Node]bool{}, visited) {
 		return
 	}
 	if addr := yamlMapVal(listener, "address"); addr != nil {
-		collectEnvoySocketAddresses(addr, relPath, out, depth+1, map[*yaml.Node]bool{})
+		collectEnvoySocketAddresses(addr, relPath, out, depth+1, map[*yaml.Node]bool{}, visited)
 	}
 	if extra := yamlMapVal(listener, "additional_addresses"); extra != nil {
-		collectEnvoySocketAddresses(extra, relPath, out, depth+1, map[*yaml.Node]bool{})
+		collectEnvoySocketAddresses(extra, relPath, out, depth+1, map[*yaml.Node]bool{}, visited)
 	}
 }
 
-func extractEnvoyCluster(cluster *yaml.Node, relPath string, out *[]DiscoveredTarget, depth int) {
-	if depth > maxDiscoverYAMLDepth {
+func extractEnvoyCluster(cluster *yaml.Node, relPath string, out *[]DiscoveredTarget, depth int, visited *int) {
+	if depth > maxDiscoverYAMLDepth || (visited != nil && *visited >= maxDiscoverYAMLNodes) {
 		return
 	}
 	cluster = resolveDiscoverAlias(cluster)
 	if cluster == nil || cluster.Kind != yaml.MappingNode {
 		return
 	}
-	if !hasEnvoyTLS(cluster, depth+1, map[*yaml.Node]bool{}) {
+	if !hasEnvoyTLS(cluster, depth+1, map[*yaml.Node]bool{}, visited) {
 		return
 	}
 	if la := yamlMapVal(cluster, "load_assignment"); la != nil {
-		collectEnvoySocketAddresses(la, relPath, out, depth+1, map[*yaml.Node]bool{})
+		collectEnvoySocketAddresses(la, relPath, out, depth+1, map[*yaml.Node]bool{}, visited)
 	}
 	if hosts := yamlMapVal(cluster, "hosts"); hosts != nil {
-		collectEnvoySocketAddresses(hosts, relPath, out, depth+1, map[*yaml.Node]bool{})
+		collectEnvoySocketAddresses(hosts, relPath, out, depth+1, map[*yaml.Node]bool{}, visited)
 	}
 }
 
-func hasEnvoyTLS(node *yaml.Node, depth int, active map[*yaml.Node]bool) bool {
-	if depth > maxDiscoverYAMLDepth {
+func hasEnvoyTLS(node *yaml.Node, depth int, active map[*yaml.Node]bool, visited *int) bool {
+	if depth > maxDiscoverYAMLDepth || (visited != nil && *visited >= maxDiscoverYAMLNodes) {
 		return false
+	}
+	if visited != nil {
+		*visited++
 	}
 	node = resolveDiscoverAlias(node)
 	if node == nil || active[node] {
@@ -1292,12 +1344,18 @@ func hasEnvoyTLS(node *yaml.Node, depth int, active map[*yaml.Node]bool) bool {
 	switch node.Kind {
 	case yaml.SequenceNode:
 		for _, item := range node.Content {
-			if hasEnvoyTLS(item, depth+1, active) {
+			if hasEnvoyTLS(item, depth+1, active, visited) {
 				return true
+			}
+			if visited != nil && *visited >= maxDiscoverYAMLNodes {
+				break
 			}
 		}
 	case yaml.MappingNode:
 		for i := 0; i+1 < len(node.Content); i += 2 {
+			if visited != nil && *visited >= maxDiscoverYAMLNodes {
+				break
+			}
 			k := resolveDiscoverAlias(node.Content[i])
 			v := resolveDiscoverAlias(node.Content[i+1])
 			if k == nil || k.Kind != yaml.ScalarNode {
@@ -1308,11 +1366,11 @@ func hasEnvoyTLS(node *yaml.Node, depth int, active map[*yaml.Node]bool) bool {
 			case "common_tls_context":
 				return true
 			case "transport_socket":
-				if envoyTransportSocketIsTLS(v, depth+1, active) {
+				if envoyTransportSocketIsTLS(v, depth+1, active, visited) {
 					return true
 				}
 			default:
-				if hasEnvoyTLS(v, depth+1, active) {
+				if hasEnvoyTLS(v, depth+1, active, visited) {
 					return true
 				}
 			}
@@ -1322,9 +1380,12 @@ func hasEnvoyTLS(node *yaml.Node, depth int, active map[*yaml.Node]bool) bool {
 	return false
 }
 
-func envoyTransportSocketIsTLS(ts *yaml.Node, depth int, active map[*yaml.Node]bool) bool {
-	if depth > maxDiscoverYAMLDepth {
+func envoyTransportSocketIsTLS(ts *yaml.Node, depth int, active map[*yaml.Node]bool, visited *int) bool {
+	if depth > maxDiscoverYAMLDepth || (visited != nil && *visited >= maxDiscoverYAMLNodes) {
 		return false
+	}
+	if visited != nil {
+		*visited++
 	}
 	ts = resolveDiscoverAlias(ts)
 	if ts == nil || ts.Kind != yaml.MappingNode || active[ts] {
@@ -1346,16 +1407,19 @@ func envoyTransportSocketIsTLS(ts *yaml.Node, depth int, active map[*yaml.Node]b
 		if typ, ok := yamlPlainString(yamlMapVal(tc, "@type")); ok && strings.Contains(strings.ToLower(typ), "tlscontext") {
 			return true
 		}
-		if hasEnvoyTLS(tc, depth+1, active) {
+		if hasEnvoyTLS(tc, depth+1, active, visited) {
 			return true
 		}
 	}
 	return false
 }
 
-func collectEnvoySocketAddresses(node *yaml.Node, relPath string, out *[]DiscoveredTarget, depth int, active map[*yaml.Node]bool) {
-	if depth > maxDiscoverYAMLDepth {
+func collectEnvoySocketAddresses(node *yaml.Node, relPath string, out *[]DiscoveredTarget, depth int, active map[*yaml.Node]bool, visited *int) {
+	if depth > maxDiscoverYAMLDepth || (visited != nil && *visited >= maxDiscoverYAMLNodes) {
 		return
+	}
+	if visited != nil {
+		*visited++
 	}
 	node = resolveDiscoverAlias(node)
 	if node == nil || active[node] {
@@ -1367,7 +1431,10 @@ func collectEnvoySocketAddresses(node *yaml.Node, relPath string, out *[]Discove
 	switch node.Kind {
 	case yaml.SequenceNode:
 		for _, item := range node.Content {
-			collectEnvoySocketAddresses(item, relPath, out, depth+1, active)
+			collectEnvoySocketAddresses(item, relPath, out, depth+1, active, visited)
+			if visited != nil && *visited >= maxDiscoverYAMLNodes {
+				break
+			}
 		}
 	case yaml.MappingNode:
 		if sa := yamlMapVal(node, "socket_address"); sa != nil && sa.Kind == yaml.MappingNode {
@@ -1385,7 +1452,10 @@ func collectEnvoySocketAddresses(node *yaml.Node, relPath string, out *[]Discove
 			}
 		}
 		for i := 0; i+1 < len(node.Content); i += 2 {
-			collectEnvoySocketAddresses(node.Content[i+1], relPath, out, depth+1, active)
+			collectEnvoySocketAddresses(node.Content[i+1], relPath, out, depth+1, active, visited)
+			if visited != nil && *visited >= maxDiscoverYAMLNodes {
+				break
+			}
 		}
 	default:
 	}
@@ -1401,8 +1471,9 @@ func extractTraefikTargets(relPath string, data []byte) []DiscoveredTarget {
 	docs := parseDiscoverYAMLDocs(data)
 	staticEntrypoints := collectTraefikYAMLEntrypoints(docs)
 	var out []DiscoveredTarget
+	visited := 0
 	for _, doc := range docs {
-		walkTraefikYAML(unwrapDiscoverYAML(doc), relPath, staticEntrypoints, &out, 0, map[*yaml.Node]bool{})
+		walkTraefikYAML(unwrapDiscoverYAML(doc), relPath, staticEntrypoints, &out, 0, map[*yaml.Node]bool{}, &visited)
 	}
 	return out
 }
@@ -1498,9 +1569,12 @@ func classifyTraefikRouterExposure(epNames []string, staticEntrypoints map[strin
 	return model.ExposurePublic
 }
 
-func walkTraefikYAML(node *yaml.Node, relPath string, staticEntrypoints map[string]model.ExposureClass, out *[]DiscoveredTarget, depth int, active map[*yaml.Node]bool) {
-	if depth > maxDiscoverYAMLDepth {
+func walkTraefikYAML(node *yaml.Node, relPath string, staticEntrypoints map[string]model.ExposureClass, out *[]DiscoveredTarget, depth int, active map[*yaml.Node]bool, visited *int) {
+	if depth > maxDiscoverYAMLDepth || (visited != nil && *visited >= maxDiscoverYAMLNodes) {
 		return
+	}
+	if visited != nil {
+		*visited++
 	}
 	node = resolveDiscoverAlias(node)
 	if node == nil || active[node] {
@@ -1512,11 +1586,17 @@ func walkTraefikYAML(node *yaml.Node, relPath string, staticEntrypoints map[stri
 	switch node.Kind {
 	case yaml.SequenceNode:
 		for _, item := range node.Content {
-			walkTraefikYAML(item, relPath, staticEntrypoints, out, depth+1, active)
+			walkTraefikYAML(item, relPath, staticEntrypoints, out, depth+1, active, visited)
+			if visited != nil && *visited >= maxDiscoverYAMLNodes {
+				break
+			}
 		}
 	case yaml.MappingNode:
 		routerEPs := extractTraefikYAMLEntrypointNames(node)
 		for i := 0; i+1 < len(node.Content); i += 2 {
+			if visited != nil && *visited >= maxDiscoverYAMLNodes {
+				break
+			}
 			k := resolveDiscoverAlias(node.Content[i])
 			v := resolveDiscoverAlias(node.Content[i+1])
 			if k != nil && k.Kind == yaml.ScalarNode {
@@ -1533,7 +1613,7 @@ func walkTraefikYAML(node *yaml.Node, relPath string, staticEntrypoints map[stri
 					}
 				}
 			}
-			walkTraefikYAML(v, relPath, staticEntrypoints, out, depth+1, active)
+			walkTraefikYAML(v, relPath, staticEntrypoints, out, depth+1, active, visited)
 		}
 	default:
 	}
@@ -1848,19 +1928,24 @@ const (
 func extractK8sIngressTargets(relPath string, data []byte) []DiscoveredTarget {
 	docs := parseDiscoverYAMLDocs(data)
 	ingressClasses := make(map[string]string)
+	classVisited := 0
 	for _, doc := range docs {
-		collectK8sIngressClasses(unwrapDiscoverYAML(doc), ingressClasses, 0, map[*yaml.Node]bool{})
+		collectK8sIngressClasses(unwrapDiscoverYAML(doc), ingressClasses, 0, map[*yaml.Node]bool{}, &classVisited)
 	}
 	var out []DiscoveredTarget
+	ingressVisited := 0
 	for _, doc := range docs {
-		extractK8sIngressNode(unwrapDiscoverYAML(doc), relPath, ingressClasses, &out, 0, map[*yaml.Node]bool{})
+		extractK8sIngressNode(unwrapDiscoverYAML(doc), relPath, ingressClasses, &out, 0, map[*yaml.Node]bool{}, &ingressVisited)
 	}
 	return out
 }
 
-func collectK8sIngressClasses(root *yaml.Node, classes map[string]string, depth int, active map[*yaml.Node]bool) {
-	if depth > maxDiscoverYAMLDepth {
+func collectK8sIngressClasses(root *yaml.Node, classes map[string]string, depth int, active map[*yaml.Node]bool, visited *int) {
+	if depth > maxDiscoverYAMLDepth || (visited != nil && *visited >= maxDiscoverYAMLNodes) {
 		return
+	}
+	if visited != nil {
+		*visited++
 	}
 	root = resolveDiscoverAlias(root)
 	if root == nil || root.Kind != yaml.MappingNode || active[root] {
@@ -1876,7 +1961,10 @@ func collectK8sIngressClasses(root *yaml.Node, classes map[string]string, depth 
 	if strings.EqualFold(kind, "List") || strings.EqualFold(kind, "IngressClassList") {
 		if items := yamlMapVal(root, "items"); items != nil && items.Kind == yaml.SequenceNode {
 			for _, item := range items.Content {
-				collectK8sIngressClasses(item, classes, depth+1, active)
+				collectK8sIngressClasses(item, classes, depth+1, active, visited)
+				if visited != nil && *visited >= maxDiscoverYAMLNodes {
+					break
+				}
 			}
 		}
 		return
@@ -1901,9 +1989,12 @@ func collectK8sIngressClasses(root *yaml.Node, classes map[string]string, depth 
 	classes[nameLower] = ctrlLower
 }
 
-func extractK8sIngressNode(root *yaml.Node, relPath string, ingressClasses map[string]string, out *[]DiscoveredTarget, depth int, active map[*yaml.Node]bool) {
-	if depth > maxDiscoverYAMLDepth {
+func extractK8sIngressNode(root *yaml.Node, relPath string, ingressClasses map[string]string, out *[]DiscoveredTarget, depth int, active map[*yaml.Node]bool, visited *int) {
+	if depth > maxDiscoverYAMLDepth || (visited != nil && *visited >= maxDiscoverYAMLNodes) {
 		return
+	}
+	if visited != nil {
+		*visited++
 	}
 	root = resolveDiscoverAlias(root)
 	if root == nil || root.Kind != yaml.MappingNode || active[root] {
@@ -1919,7 +2010,10 @@ func extractK8sIngressNode(root *yaml.Node, relPath string, ingressClasses map[s
 	if strings.EqualFold(kind, "List") || strings.EqualFold(kind, "IngressList") {
 		if items := yamlMapVal(root, "items"); items != nil && items.Kind == yaml.SequenceNode {
 			for _, item := range items.Content {
-				extractK8sIngressNode(item, relPath, ingressClasses, out, depth+1, active)
+				extractK8sIngressNode(item, relPath, ingressClasses, out, depth+1, active, visited)
+				if visited != nil && *visited >= maxDiscoverYAMLNodes {
+					break
+				}
 			}
 		}
 		return
@@ -2809,7 +2903,8 @@ func extractCloudFormationTargets(relPath string, data []byte) []DiscoveredTarge
 					resourceExposure[logicalID] = model.ExposurePublic
 				}
 			case "aws::elasticloadbalancingv2::listener":
-				listenerLBRefs[logicalID] = cfnReferencedLogicalIDs(yamlMapVal(props, "LoadBalancerArn"), 0, map[*yaml.Node]bool{})
+				visited := 0
+				listenerLBRefs[logicalID] = cfnReferencedLogicalIDs(yamlMapVal(props, "LoadBalancerArn"), 0, map[*yaml.Node]bool{}, &visited)
 			}
 		}
 
@@ -2923,9 +3018,10 @@ func resolveCFNSchemeOrRefExposure(props *yaml.Node, refKeys []string, resourceE
 		}
 	}
 	var refs []string
+	visited := 0
 	for _, key := range refKeys {
 		if sub := yamlMapVal(props, key); sub != nil {
-			refs = append(refs, cfnReferencedLogicalIDs(sub, 0, map[*yaml.Node]bool{})...)
+			refs = append(refs, cfnReferencedLogicalIDs(sub, 0, map[*yaml.Node]bool{}, &visited)...)
 		}
 	}
 	return resolveReferencedExposure(refs, resourceExposure)
@@ -2952,9 +3048,12 @@ func resolveCFNAPIGWExposure(props *yaml.Node) model.ExposureClass {
 	return model.ExposurePublic
 }
 
-func cfnReferencedLogicalIDs(node *yaml.Node, depth int, active map[*yaml.Node]bool) []string {
-	if node == nil || depth > maxDiscoverYAMLDepth {
+func cfnReferencedLogicalIDs(node *yaml.Node, depth int, active map[*yaml.Node]bool, visited *int) []string {
+	if node == nil || depth > maxDiscoverYAMLDepth || (visited != nil && *visited >= maxDiscoverCFNRefVisits) {
 		return nil
+	}
+	if visited != nil {
+		*visited++
 	}
 	node = resolveDiscoverAlias(node)
 	if node == nil || active[node] {
@@ -3038,11 +3137,17 @@ func cfnReferencedLogicalIDs(node *yaml.Node, depth int, active map[*yaml.Node]b
 					}
 				}
 			}
-			refs = append(refs, cfnReferencedLogicalIDs(v, depth+1, active)...)
+			refs = append(refs, cfnReferencedLogicalIDs(v, depth+1, active, visited)...)
+			if visited != nil && *visited >= maxDiscoverCFNRefVisits {
+				break
+			}
 		}
 	case yaml.SequenceNode:
 		for _, item := range node.Content {
-			refs = append(refs, cfnReferencedLogicalIDs(item, depth+1, active)...)
+			refs = append(refs, cfnReferencedLogicalIDs(item, depth+1, active, visited)...)
+			if visited != nil && *visited >= maxDiscoverCFNRefVisits {
+				break
+			}
 		}
 	default:
 	}
