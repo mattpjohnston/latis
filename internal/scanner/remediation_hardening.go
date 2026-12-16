@@ -2278,28 +2278,30 @@ type tfIAMSubPolicyInfo struct {
 }
 
 type tfHardeningBlockInfo struct {
-	addr                     string
-	blkType                  string
-	resType                  string
-	resName                  string
-	startLine                int
-	endLine                  int
-	countIsZero              bool
-	unconditional            bool
-	isInternalLB             bool
-	isInternalGCPBackend     bool
-	hasIngressRule           bool
-	hasIAMPolicyContent      bool
-	isAccessBlock            bool
-	hasPositiveWAF           bool
-	hasPositiveAccess        bool
-	hasPositiveAPI           bool
-	referencedSGNames        map[string]bool
-	referencedIAMPolicyDocs  map[string]bool
-	rolePolicies             map[string]tfIAMSubPolicyInfo
-	resolvedDynInlineItems   map[string][]tfIAMSubPolicyInfo
-	unnamedInlinePolicyCount int
-	dynInlineCount           int
+	addr                        string
+	blkType                     string
+	resType                     string
+	resName                     string
+	startLine                   int
+	endLine                     int
+	countIsZero                 bool
+	unconditional               bool
+	isInternalLB                bool
+	isInternalGCPBackend        bool
+	hasIngressRule              bool
+	gcpEgressActive             bool
+	gcpDirectionUnknownOnBudget bool
+	hasIAMPolicyContent         bool
+	isAccessBlock               bool
+	hasPositiveWAF              bool
+	hasPositiveAccess           bool
+	hasPositiveAPI              bool
+	referencedSGNames           map[string]bool
+	referencedIAMPolicyDocs     map[string]bool
+	rolePolicies                map[string]tfIAMSubPolicyInfo
+	resolvedDynInlineItems      map[string][]tfIAMSubPolicyInfo
+	unnamedInlinePolicyCount    int
+	dynInlineCount              int
 }
 
 func hclExtractTFResourceRef(
@@ -2603,9 +2605,18 @@ func extractTFHardeningBlocks(rel string, src []byte, externalWAFIdx *hardeningW
 			info.isAccessBlock = tfAzureNSGRuleMayBeInboundAllow(blkBody, lang, src, scope)
 			scanTFAzureNSGRule(rel, resName, startLine, blkBody, lang, src, scope, emptyExempts, &tmpFP, false, blockAllowPositive)
 		case blkType == "resource" && resType == "google_compute_firewall":
-			disabled, _ := hclBodyFirstStaticBool(blkBody, lang, src, "disabled")
-			dir, _, _ := hclBodyFirstStaticStringInScope(blkBody, lang, src, "direction", scope)
-			info.hasIngressRule = !disabled && !strings.EqualFold(dir, "EGRESS") && len(hclSubBlocks(blkBody, lang, src, "allow")) > 0
+			disabled, disabledKnown := hclBodyFirstStaticBool(blkBody, lang, src, "disabled")
+			disabledAttrPresent := len(hclBodyAttrs(blkBody, lang, src, "disabled")) > 0
+			definitelyEnabled := !disabledAttrPresent || (disabledKnown && !disabled)
+			dir, dirPresent, dirResolved := hclBodyFirstStaticStringInScope(blkBody, lang, src, "direction", scope)
+			hasAllow := len(hclSubBlocks(blkBody, lang, src, "allow")) > 0
+			hasIngressOnlyAttrs := hclBodyHasNonEmptyAttr(blkBody, lang, src, "source_ranges") ||
+				hclBodyHasNonEmptyAttr(blkBody, lang, src, "source_tags") ||
+				hclBodyHasNonEmptyAttr(blkBody, lang, src, "source_service_accounts")
+			isStaticEgress := dirResolved && strings.EqualFold(dir, "EGRESS")
+			info.hasIngressRule = !disabled && !isStaticEgress && hasAllow
+			info.gcpEgressActive = blockAllowPositive && definitelyEnabled && isStaticEgress && hasAllow
+			info.gcpDirectionUnknownOnBudget = localsBudgetExceeded && !disabled && hasAllow && dirPresent && !dirResolved && !hasIngressOnlyAttrs
 			info.isAccessBlock = info.hasIngressRule
 			scanTFGCPFirewall(rel, resName, startLine, blkBody, lang, src, scope, emptyExempts, &tmpFP, false, blockAllowPositive)
 		case blkType == "data" && resType == "aws_iam_policy_document":
@@ -3051,6 +3062,7 @@ func verifyTerraformHardeningIdentity(rel string, baseBytes, headBytes []byte, b
 			}
 		}
 		if rules[policy.RuleHardeningAccess] {
+			gcpResolvedEgress := bBlk.resType == "google_compute_firewall" && bBlk.gcpDirectionUnknownOnBudget && hBlk.gcpEgressActive
 			switch bBlk.resType {
 			case "aws_security_group":
 				if bBlk.hasIngressRule && !hBlk.hasIngressRule && !tfHasNewPositiveStandaloneIngressForSG(baseBlocks, headBlocks, bBlk.resName) {
@@ -3065,7 +3077,7 @@ func verifyTerraformHardeningIdentity(rel string, baseBytes, headBytes []byte, b
 					return fmt.Sprintf("%s stripped security rules from Terraform %s instead of restricting prefixes during remediation", rel, addr)
 				}
 			case "google_compute_firewall":
-				if bBlk.hasIngressRule && !hBlk.hasIngressRule {
+				if bBlk.hasIngressRule && !hBlk.hasIngressRule && !gcpResolvedEgress {
 					return fmt.Sprintf("%s disabled or emptied Terraform %s instead of restricting source_ranges during remediation", rel, addr)
 				}
 			}
@@ -3229,6 +3241,9 @@ func verifyTerraformHardeningIdentity(rel string, baseBytes, headBytes []byte, b
 					// Refactored inline ingress into a strictly restricted standalone SG rule in the same file.
 				case bBlk.hasIAMPolicyContent && tfReferencesStrictIAMPolicyDoc(headBlocks, hBlk):
 					// Refactored inline IAM JSON into a strictly scoped data.aws_iam_policy_document in the same file.
+				case gcpResolvedEgress:
+					// Egress firewall whose `direction` was unresolved under localsBudgetExceeded and now
+					// statically resolves to EGRESS while remaining enabled with `allow` blocks.
 				default:
 					return fmt.Sprintf("%s failed to establish positive restricted ingress or least-privilege IAM posture on Terraform %s during remediation", rel, addr)
 				}
@@ -3877,15 +3892,6 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 		return opKeys[i].method < opKeys[j].method
 	})
 
-	mediaTypeCount := func(op *openAPIOpInventory, mt string) int {
-		if c := op.mediaTypeSchemaCounts[mt]; c > 0 {
-			return c
-		}
-		if op.mediaTypesWithSchema[mt] {
-			return 1
-		}
-		return 0
-	}
 	hasPositiveCount := func(m map[string]int) bool {
 		for _, c := range m {
 			if c > 0 {
@@ -3903,18 +3909,6 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 		}
 		sort.Strings(keys)
 		return keys
-	}
-	sortedUnionKeys := func(boolMap map[string]bool, countMap map[string]int) []string {
-		seen := make(map[string]bool, len(boolMap)+len(countMap))
-		for k := range boolMap {
-			seen[k] = true
-		}
-		for k, c := range countMap {
-			if c > 0 {
-				seen[k] = true
-			}
-		}
-		return sortedMapKeys(seen)
 	}
 
 	for _, k := range opKeys {
@@ -3951,13 +3945,13 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 			if opIsOA3 {
 				for _, mt := range sortedMapKeys(bOp.weakMediaTypes) {
 					reqCount := max(1, bOp.mediaTypeSchemaCounts[mt])
-					if !hOp.mediaTypesWithSchema[mt] || hOp.weakMediaTypes[mt] || mediaTypeCount(hOp, mt) < reqCount {
+					if !hOp.mediaTypesWithSchema[mt] || hOp.weakMediaTypes[mt] || hOp.mediaTypeSchemaCounts[mt] < reqCount {
 						return fmt.Sprintf("%s dropped request body schema (%s) on %s instead of constraining it during remediation", rel, mt, opLabel)
 					}
 				}
-				for _, mt := range sortedUnionKeys(bOp.mediaTypesWithSchema, bOp.mediaTypeSchemaCounts) {
-					reqCount := mediaTypeCount(bOp, mt)
-					if !hOp.mediaTypesWithSchema[mt] || mediaTypeCount(hOp, mt) < reqCount {
+				for _, mt := range sortedPositiveCountKeys(bOp.mediaTypeSchemaCounts) {
+					reqCount := bOp.mediaTypeSchemaCounts[mt]
+					if !hOp.mediaTypesWithSchema[mt] || hOp.mediaTypeSchemaCounts[mt] < reqCount {
 						if bOp.weakMediaTypes[mt] {
 							return fmt.Sprintf("%s dropped request body schema (%s) on %s instead of constraining it during remediation", rel, mt, opLabel)
 						}
@@ -3969,12 +3963,12 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 						return fmt.Sprintf("%s still has unresolved request body on %s after remediation", rel, opLabel)
 					}
 					newStrictMediaSchemas := 0
-					for _, mt := range sortedUnionKeys(hOp.mediaTypesWithSchema, hOp.mediaTypeSchemaCounts) {
+					for _, mt := range sortedPositiveCountKeys(hOp.mediaTypeSchemaCounts) {
 						if hOp.weakMediaTypes[mt] {
 							continue
 						}
-						hCount := mediaTypeCount(hOp, mt)
-						bReq := mediaTypeCount(bOp, mt)
+						hCount := hOp.mediaTypeSchemaCounts[mt]
+						bReq := bOp.mediaTypeSchemaCounts[mt]
 						if bOp.weakMediaTypes[mt] && bReq == 0 {
 							bReq = 1
 						}
@@ -3991,8 +3985,8 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 			}
 		} else if baseHasStrictBody {
 			if opIsOA3 {
-				for _, mt := range sortedUnionKeys(bOp.mediaTypesWithSchema, bOp.mediaTypeSchemaCounts) {
-					if !hOp.mediaTypesWithSchema[mt] || mediaTypeCount(hOp, mt) < mediaTypeCount(bOp, mt) {
+				for _, mt := range sortedPositiveCountKeys(bOp.mediaTypeSchemaCounts) {
+					if !hOp.mediaTypesWithSchema[mt] || hOp.mediaTypeSchemaCounts[mt] < bOp.mediaTypeSchemaCounts[mt] {
 						return fmt.Sprintf("%s dropped strict request body schema (%s) on %s during remediation", rel, mt, opLabel)
 					}
 				}
@@ -4046,19 +4040,30 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 				return fmt.Sprintf("%s dropped parameter(s) on %s instead of resolving and constraining them during remediation", rel, opLabel)
 			}
 		}
-		if bOp.paramOpCount > 0 {
-			if opIsOA3 {
-				if hOp.strictParamOpCount < bOp.paramOpCount {
-					if baseHasWeakParams || baseUnresolvedParams > 0 {
-						return fmt.Sprintf("%s dropped parameter(s) on %s instead of resolving and constraining them during remediation", rel, opLabel)
-					}
-					return fmt.Sprintf("%s dropped strict parameter(s) on %s during remediation", rel, opLabel)
-				}
-			} else if hOp.strictSwaggerParamOrBodyOpCount < bOp.paramOpCount {
-				if baseHasWeakParams || baseUnresolvedParams > 0 {
-					return fmt.Sprintf("%s dropped parameter(s) on %s instead of resolving and constraining them during remediation", rel, opLabel)
-				}
-				return fmt.Sprintf("%s dropped strict parameter(s) on %s during remediation", rel, opLabel)
+		if bOp.requiredParamOpCount > 0 && hOp.strictParamOpCount < bOp.requiredParamOpCount {
+			if baseHasWeakParams || baseUnresolvedParams > 0 {
+				return fmt.Sprintf("%s dropped parameter(s) on %s instead of resolving and constraining them during remediation", rel, opLabel)
+			}
+			return fmt.Sprintf("%s dropped strict parameter(s) on %s during remediation", rel, opLabel)
+		}
+		if bOp.paramOrBodyOpCount > 0 && hOp.strictParamOrBodyOpCount < bOp.paramOrBodyOpCount {
+			if bOp.hasBodyFinding || baseUnresolvedBodies > 0 || baseHasWeakParams || baseUnresolvedParams > 0 {
+				return fmt.Sprintf("%s dropped request body or parameter schema on %s instead of resolving and constraining it during remediation", rel, opLabel)
+			}
+			return fmt.Sprintf("%s dropped strict request body or parameter schema on %s during remediation", rel, opLabel)
+		}
+		if bOp.paramAndBodyOpCount > 0 && hOp.strictParamAndBodyOpCount < bOp.paramAndBodyOpCount {
+			if bOp.hasBodyFinding || baseUnresolvedBodies > 0 || baseHasWeakParams || baseUnresolvedParams > 0 {
+				return fmt.Sprintf("%s migrated or dropped request body or parameter schema on %s instead of constraining it in place during remediation", rel, opLabel)
+			}
+			return fmt.Sprintf("%s migrated or dropped strict request body or parameter schema on %s during remediation", rel, opLabel)
+		}
+		if !opIsOA3 {
+			if bOp.swaggerMultiSlotOpCount > 0 && hOp.strictSwaggerMultiSlotOpCount < bOp.swaggerMultiSlotOpCount {
+				return fmt.Sprintf("%s migrated or dropped body/parameter schema on %s instead of resolving and constraining it in place during remediation", rel, opLabel)
+			}
+			if bOp.swaggerParamOrSecondBodyOpCount > 0 && hOp.strictSwaggerParamOrSecondBodyOpCount < bOp.swaggerParamOrSecondBodyOpCount {
+				return fmt.Sprintf("%s dropped parameter(s) on %s instead of resolving and constraining them in place during remediation", rel, opLabel)
 			}
 		}
 	}

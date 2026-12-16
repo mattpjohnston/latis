@@ -729,9 +729,13 @@ func hclResolveScopeValSteps(cur hclLocalVal, parentNode *gotreesitter.Node, sta
 			var doc any
 			if err := json.Unmarshal([]byte(cur.str), &doc); err == nil {
 				if _, isMap := doc.(map[string]any); isMap {
+					if jsonBytesHasDuplicateCIKeys([]byte(cur.str)) {
+						inheritDupKeys = true
+					}
 					cur.rawAny = doc
 					cur.hasRawAny = true
 					cur.hasStr = false
+					cur.str = ""
 				}
 			}
 		} else if !cur.hasRawAny && cur.objVal != nil {
@@ -778,6 +782,9 @@ func hclResolveScopeValSteps(cur hclLocalVal, parentNode *gotreesitter.Node, sta
 			if !cur.hasRawAny && len(cur.rawAnyVariants) > 0 {
 				cur.rawAny = cur.rawAnyVariants[0].doc
 				cur.hasRawAny = true
+				cur.hasStr = false
+				cur.str = ""
+				cur.hasDupKeys = cur.hasDupKeys || cur.rawAnyVariants[0].hasDupKeys
 				cur.rawAnyVariants = cur.rawAnyVariants[1:]
 				cur.isUnresolved = false
 			}
@@ -2853,7 +2860,7 @@ func hclTemplateNodesSafeInJSONString(nodes []*gotreesitter.Node, lang *gotreesi
 						return false
 					}
 				} else if subTmpl, _ := hclExprTemplateNode(innerExpr, lang); subTmpl != nil {
-					if depth >= maxHCLSingleInterpDepth {
+					if depth+1 >= maxHCLSingleInterpDepth {
 						return false
 					}
 					subVars, _, subDir, subUnv, subOK := hclRenderTemplatePassesInScopeDepth(innerExpr, lang, src, scope, false, depth+1)
@@ -2936,6 +2943,9 @@ func hclTemplateBranchIsSafeJSONStringValue(nodes []*gotreesitter.Node, lang *go
 			}
 			innerExpr := hclTemplateInterpExpr(n, lang)
 			if innerExpr != nil {
+				if _, _, depthExceeded := hclTemplateSingleInterpExprBounded(innerExpr, lang, src); depthExceeded {
+					return false
+				}
 				if lv, found := hclResolveScopeVal(innerExpr, lang, src, scope); found {
 					if lv.hasDupKeys || lv.unverifiedBranches || lv.hasRawAny || len(lv.rawAnyVariants) > 0 {
 						return false
@@ -2944,6 +2954,18 @@ func hclTemplateBranchIsSafeJSONStringValue(nodes []*gotreesitter.Node, lang *go
 				if s, resolved := hclExprResolveStringInScope(innerExpr, lang, src, scope); resolved && !isTFInterpString(s) {
 					b.WriteString(s)
 					inStr, esc = updateJSONStringState(s, inStr, esc)
+					continue
+				}
+				if subTmpl, _ := hclExprTemplateNode(innerExpr, lang); subTmpl != nil {
+					subVars, _, subDir, subUnv, subOK := hclRenderTemplatePassesInScopeDepth(innerExpr, lang, src, scope, false, 1)
+					if !subOK || subDir || subUnv || len(subVars) == 0 {
+						return false
+					}
+					if inStr && !hclStringSafeInJSONString(subVars[0]) {
+						return false
+					}
+					b.WriteString(subVars[0])
+					inStr, esc = updateJSONStringState(subVars[0], inStr, esc)
 					continue
 				}
 			}
@@ -3038,9 +3060,36 @@ func hclCollectDynamicTemplateIfs(tmpl *gotreesitter.Node, lang *gotreesitter.La
 			state.advance(chunk)
 			return
 		case "template_interpolation":
+			if state.inString && state.escaped {
+				state.tainted = true
+				return
+			}
 			if innerExpr := hclTemplateInterpExpr(node, lang); innerExpr != nil {
+				if _, _, depthExceeded := hclTemplateSingleInterpExprBounded(innerExpr, lang, src); depthExceeded {
+					state.tainted = true
+					return
+				}
+				if lv, found := hclResolveScopeVal(innerExpr, lang, src, scope); found {
+					if lv.hasDupKeys || lv.unverifiedBranches || lv.hasRawAny || len(lv.rawAnyVariants) > 0 {
+						state.tainted = true
+						return
+					}
+				}
 				if s, resolved := hclExprResolveStringInScope(innerExpr, lang, src, scope); resolved && !isTFInterpString(s) {
 					state.advance(s)
+					return
+				}
+				if subTmpl, _ := hclExprTemplateNode(innerExpr, lang); subTmpl != nil {
+					subVars, _, subDir, subUnv, subOK := hclRenderTemplatePassesInScopeDepth(innerExpr, lang, src, scope, false, 1)
+					if !subOK || subDir || subUnv || len(subVars) == 0 {
+						state.tainted = true
+						return
+					}
+					if state.inString && !hclStringSafeInJSONString(subVars[0]) {
+						state.tainted = true
+						return
+					}
+					state.advance(subVars[0])
 					return
 				}
 			}
@@ -3185,8 +3234,16 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 }
 
 func hclRenderTemplatePassesInScopeDepth(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, forJSON bool, tmplDepth int) (variants []string, interpolated, hadDirective, unverifiedBranches, ok bool) {
-	if tmplDepth > maxHCLSingleInterpDepth {
+	if tmplDepth >= maxHCLSingleInterpDepth {
 		return nil, true, false, true, false
+	}
+	if tmplDepth == 0 {
+		if _, _, depthExceeded := hclTemplateSingleInterpExprBounded(expr, lang, src); depthExceeded {
+			if forJSON {
+				return nil, true, false, true, true
+			}
+			return []string{hclInterpPlaceholder}, true, false, true, true
+		}
 	}
 	tmpl, isHeredoc := hclExprTemplateNode(expr, lang)
 	if tmpl == nil || tmpl.HasError() {
@@ -3304,7 +3361,7 @@ func hclRenderTemplatePassesInScopeDepth(expr *gotreesitter.Node, lang *gotreesi
 						return true
 					}
 					if subTmpl, _ := hclExprTemplateNode(innerExpr, lang); subTmpl != nil {
-						if tmplDepth >= maxHCLSingleInterpDepth {
+						if tmplDepth+1 >= maxHCLSingleInterpDepth {
 							passUnverified = true
 						} else {
 							subVars, _, subDir, subUnv, subOK := hclRenderTemplatePassesInScopeDepth(innerExpr, lang, src, scope, false, tmplDepth+1)
@@ -5019,7 +5076,7 @@ func evalTFIAMDocPolicyAttr(relPath, resName, attrName string, isListAttr bool, 
 	}
 	if isListAttr {
 		if lv, ok := hclEvalLocalExpr(a.expr, lang, src, scope, 0); ok {
-			if lv.isEmptyList {
+			if lv.isEmptyList && !lv.hasRawAny && !lv.unverifiedBranches {
 				return false, false, !lv.fullyResolved
 			}
 			if len(lv.listVals) > 0 {
@@ -5030,6 +5087,26 @@ func evalTFIAMDocPolicyAttr(relPath, resName, attrName string, isListAttr bool, 
 					hasContent = hasContent || hc
 					hadViolation = hadViolation || v
 					hasUnresolved = hasUnresolved || u
+				}
+				if lv.hasRawAny {
+					if _, isMap := lv.rawAny.(map[string]any); isMap {
+						subLabel := fmt.Sprintf("data.aws_iam_policy_document.%s.%s", resName, attrName)
+						seen := make(map[hardeningVariantFindingKey]int)
+						var altFP model.FilePosture
+						hc, v, u := evalTFIAMRawAnyPolicyDoc(relPath, subLabel, a.lineNo, startLine, lv.rawAny, true, false, exempts, &altFP, isTest)
+						mergeVariantHardeningFindings(fp, &altFP, seen)
+						hasContent = hasContent || hc
+						hadViolation = hadViolation || v
+						hasUnresolved = hasUnresolved || u
+						for _, extra := range lv.rawAnyVariants {
+							var extraFP model.FilePosture
+							ehc, ev, eu := evalTFIAMRawAnyPolicyDoc(relPath, subLabel, a.lineNo, startLine, extra.doc, true, false, exempts, &extraFP, isTest)
+							mergeVariantHardeningFindings(fp, &extraFP, seen)
+							hasContent = hasContent || ehc
+							hadViolation = hadViolation || ev
+							hasUnresolved = hasUnresolved || eu
+						}
+					}
 				}
 				if lv.unverifiedBranches && !hadViolation {
 					emitTFIAMTemplateBranchLimitFinding(relPath, fmt.Sprintf("data.aws_iam_policy_document.%s.%s", resName, attrName), a.lineNo, startLine, exempts, fp, isTest)
@@ -5059,6 +5136,10 @@ func evalTFIAMDocPolicyAttr(relPath, resName, attrName string, isListAttr bool, 
 						hasUnresolved = true
 					}
 					return hasContent, hadViolation, hasUnresolved
+				}
+				if _, isMap := lv.rawAny.(map[string]any); isMap {
+					subLabel := fmt.Sprintf("data.aws_iam_policy_document.%s.%s", resName, attrName)
+					return evalTFIAMLocalPolicyDoc(relPath, subLabel, a.lineNo, startLine, lv, exempts, fp, isTest)
 				}
 			}
 			if lv.unverifiedBranches {
@@ -5132,13 +5213,6 @@ func mergeVariantHardeningFindings(dst *model.FilePosture, src *model.FilePostur
 
 func evalTFIAMLocalPolicyDoc(relPath, label string, lineNo, startLine int, lv hclLocalVal, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) (hasContent, hadViolation, hasUnresolved bool) {
 	switch {
-	case lv.hasStr:
-		hc, v, u := evalTFIAMInlineDocJSON(relPath, label, lineNo, startLine, lv.str, !lv.hadDirective && !lv.unverifiedBranches, exempts, fp, isTest)
-		if lv.unverifiedBranches && !v {
-			emitTFIAMTemplateBranchLimitFinding(relPath, label, lineNo, startLine, exempts, fp, isTest)
-			return true, true, true
-		}
-		return hc, v, u || !lv.fullyResolved
 	case lv.hasRawAny:
 		seen := make(map[hardeningVariantFindingKey]int)
 		var baseFP model.FilePosture
@@ -5159,6 +5233,24 @@ func evalTFIAMLocalPolicyDoc(relPath, label string, lineNo, startLine int, lv hc
 			u = true
 		}
 		return hc, v, u || !lv.fullyResolved
+	case lv.hasStr:
+		seen := make(map[hardeningVariantFindingKey]int)
+		var baseFP model.FilePosture
+		hc, v, u := evalTFIAMInlineDocJSON(relPath, label, lineNo, startLine, lv.str, !lv.hadDirective && !lv.unverifiedBranches && len(lv.rawAnyVariants) == 0, exempts, &baseFP, isTest)
+		mergeVariantHardeningFindings(fp, &baseFP, seen)
+		for _, extra := range lv.rawAnyVariants {
+			var extraFP model.FilePosture
+			ehc, ev, eu := evalTFIAMRawAnyPolicyDoc(relPath, label, lineNo, startLine, extra.doc, extra.hasDupKeys, false, exempts, &extraFP, isTest)
+			mergeVariantHardeningFindings(fp, &extraFP, seen)
+			hc = hc || ehc
+			v = v || ev
+			u = u || eu
+		}
+		if lv.unverifiedBranches && !v {
+			emitTFIAMTemplateBranchLimitFinding(relPath, label, lineNo, startLine, exempts, fp, isTest)
+			return true, true, true
+		}
+		return hc, v, u || !lv.fullyResolved
 	case lv.objVal != nil:
 		var meta hclAnyMeta
 		visits := 0
@@ -5171,7 +5263,18 @@ func evalTFIAMLocalPolicyDoc(relPath, label string, lineNo, startLine int, lv hc
 			}
 			return true, false, true
 		}
-		hc, v, u := evalTFIAMRawAnyPolicyDoc(relPath, label, lineNo, startLine, anyVal, lv.hasDupKeys || meta.hasDupKeys, !lv.hadDirective && !meta.hadDirective && !unverified, exempts, fp, isTest)
+		seen := make(map[hardeningVariantFindingKey]int)
+		var baseFP model.FilePosture
+		hc, v, u := evalTFIAMRawAnyPolicyDoc(relPath, label, lineNo, startLine, anyVal, lv.hasDupKeys || meta.hasDupKeys, !lv.hadDirective && !meta.hadDirective && !unverified, exempts, &baseFP, isTest)
+		mergeVariantHardeningFindings(fp, &baseFP, seen)
+		for _, extra := range meta.extraDocs {
+			var extraFP model.FilePosture
+			ehc, ev, eu := evalTFIAMRawAnyPolicyDoc(relPath, label, lineNo, startLine, extra.doc, extra.hasDupKeys, false, exempts, &extraFP, isTest)
+			mergeVariantHardeningFindings(fp, &extraFP, seen)
+			hc = hc || ehc
+			v = v || ev
+			u = u || eu
+		}
 		if unverified && !v {
 			emitTFIAMTemplateBranchLimitFinding(relPath, label, lineNo, startLine, exempts, fp, isTest)
 			return true, true, true
@@ -7133,47 +7236,94 @@ func cfnIAMResourceFieldIsOpaque(raw any) bool {
 	}
 }
 
-func cfnIAMPrincipalSubIsScoped(raw string) bool {
+func splitARNPartsOutsideInterp(s string) ([]string, bool) {
+	var parts []string
+	start := 0
+	inInterp := false
+	for i := 0; i < len(s); i++ {
+		if inInterp {
+			if s[i] == '}' {
+				inInterp = false
+			}
+			continue
+		}
+		if s[i] == '$' && i+1 < len(s) && s[i+1] == '{' {
+			inInterp = true
+			i++
+			continue
+		}
+		if s[i] == ':' {
+			parts = append(parts, s[start:i])
+			start = i + 1
+			if len(parts) == 5 {
+				parts = append(parts, s[start:])
+				return parts, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func cfnIAMPrincipalSubIsScopedARN(t, tl string) bool {
+	if !strings.HasPrefix(tl, "arn:") {
+		return false
+	}
+	parts, ok := splitARNPartsOutsideInterp(t)
+	if !ok || len(parts) != 6 {
+		return false
+	}
+	partLower := strings.ToLower(strings.TrimSpace(parts[1]))
+	switch partLower {
+	case "aws", "aws-cn", "aws-us-gov", "${aws::partition}":
+	default:
+		return false
+	}
+	svc := strings.ToLower(strings.TrimSpace(parts[2]))
+	if svc == "" || strings.Contains(svc, "${") {
+		return false
+	}
+	for i := 0; i < len(svc); i++ {
+		c := svc[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+			return false
+		}
+	}
+	return strings.TrimSpace(parts[5]) != ""
+}
+
+func cfnIAMPrincipalSubIsScopedService(tl string) bool {
+	for _, suffix := range []string{".amazonaws.com", ".amazonaws.com.cn", ".amazonaws-us-gov.com", ".${aws::urlsuffix}"} {
+		if strings.HasSuffix(tl, suffix) {
+			prefix := tl[:len(tl)-len(suffix)]
+			if prefix != "" && !strings.ContainsAny(prefix, " \t\r\n") && !strings.HasPrefix(prefix, ".") && !strings.HasSuffix(prefix, ".") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func cfnIAMPrincipalSubIsScoped(principalKey, raw string) bool {
 	t := strings.TrimSpace(raw)
 	if t == "" || strings.ContainsAny(t, "*?") {
 		return false
 	}
 	tl := strings.ToLower(t)
-	if strings.HasPrefix(tl, "arn:") {
-		parts := strings.SplitN(t, ":", 6)
-		if len(parts) != 6 {
-			return false
-		}
-		partLower := strings.ToLower(strings.TrimSpace(parts[1]))
-		switch partLower {
-		case "aws", "aws-cn", "aws-us-gov", "${aws::partition}":
-		default:
-			return false
-		}
-		svc := strings.ToLower(strings.TrimSpace(parts[2]))
-		if svc == "" || strings.Contains(svc, "${") {
-			return false
-		}
-		for i := 0; i < len(svc); i++ {
-			c := svc[i]
-			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
-				return false
-			}
-		}
-		return strings.TrimSpace(parts[5]) != ""
+	switch strings.ToLower(strings.TrimSpace(principalKey)) {
+	case "aws":
+		return cfnIAMPrincipalSubIsScopedARN(t, tl)
+	case "service":
+		return cfnIAMPrincipalSubIsScopedService(tl)
+	case "federated":
+		return cfnIAMPrincipalSubIsScopedARN(t, tl) || cfnIAMPrincipalSubIsScopedService(tl)
+	case "canonicaluser":
+		return false
+	default:
+		return false
 	}
-	for _, suffix := range []string{".amazonaws.com", ".amazonaws.com.cn", ".amazonaws-us-gov.com"} {
-		if strings.HasSuffix(tl, suffix) && len(tl) > len(suffix) {
-			return true
-		}
-	}
-	if idx := strings.Index(tl, ".${aws::urlsuffix}"); idx > 0 && idx+len(".${aws::urlsuffix}") == len(tl) {
-		return !strings.Contains(tl[:idx], "${")
-	}
-	return false
 }
 
-func cfnIAMPrincipalMapElemIsOpaque(raw any) bool {
+func cfnIAMPrincipalMapElemIsOpaque(principalKey string, raw any) bool {
 	switch v := raw.(type) {
 	case string:
 		return strings.TrimSpace(v) == "" || isTFInterpString(v)
@@ -7186,7 +7336,7 @@ func cfnIAMPrincipalMapElemIsOpaque(raw any) bool {
 			if t == "" {
 				t = strings.TrimSpace(v.rawSubPattern)
 			}
-			return !cfnIAMPrincipalSubIsScoped(t)
+			return !cfnIAMPrincipalSubIsScoped(principalKey, t)
 		default:
 			return true
 		}
@@ -7204,7 +7354,8 @@ func cfnIAMPrincipalFieldIsOpaque(raw any) bool {
 			return true
 		}
 		for k, pv := range v {
-			switch strings.ToLower(strings.TrimSpace(k)) {
+			kl := strings.ToLower(strings.TrimSpace(k))
+			switch kl {
 			case "aws", "service", "federated", "canonicaluser":
 			default:
 				return true
@@ -7215,12 +7366,12 @@ func cfnIAMPrincipalFieldIsOpaque(raw any) bool {
 					return true
 				}
 				for _, item := range elem {
-					if cfnIAMPrincipalMapElemIsOpaque(item) {
+					if cfnIAMPrincipalMapElemIsOpaque(kl, item) {
 						return true
 					}
 				}
 			default:
-				if cfnIAMPrincipalMapElemIsOpaque(pv) {
+				if cfnIAMPrincipalMapElemIsOpaque(kl, pv) {
 					return true
 				}
 			}
@@ -8211,6 +8362,7 @@ func yamlDocHasEnvoyAccessAST(root *yaml.Node) bool {
 					"dynamic_resources", "dynamicresources",
 					"admin", "listeners",
 					"filter_chains", "filterchains",
+					"default_filter_chain", "defaultfilterchain",
 					"http_filters", "httpfilters",
 					"downstream_tls_context", "downstreamtlscontext",
 					"common_tls_context", "commontlscontext",
@@ -8247,6 +8399,7 @@ func yamlDocHasEnvoyAccessAST(root *yaml.Node) bool {
 					case "static_resources", "staticresources",
 						"dynamic_resources", "dynamicresources",
 						"filter_chains", "filterchains",
+						"default_filter_chain", "defaultfilterchain",
 						"http_filters", "httpfilters",
 						"downstream_tls_context", "downstreamtlscontext",
 						"common_tls_context", "commontlscontext",
@@ -8383,7 +8536,7 @@ func envoyHCMConfigNode(hcmNode *yaml.Node) *yaml.Node {
 		return nil
 	}
 	// Never treat a listener, filter chain, or static_resources container as an HCM config.
-	for _, containerKey := range []string{"listeners", "filter_chains", "filterChains", "transport_socket", "transportSocket", "clusters"} {
+	for _, containerKey := range []string{"listeners", "filter_chains", "filterChains", "default_filter_chain", "defaultFilterChain", "transport_socket", "transportSocket", "clusters"} {
 		if yamlMappingValue(hcmNode, containerKey) != nil {
 			return nil
 		}
@@ -8597,9 +8750,9 @@ func walkEnvoyAccessNode(relPath string, node *yaml.Node, depth int, active map[
 			k := resolveYAMLAlias(node.Content[i])
 			rawV := node.Content[i+1]
 			v := resolveYAMLAlias(rawV)
-			if k != nil && k.Kind == yaml.ScalarNode && v != nil && v.Kind == yaml.SequenceNode {
+			if k != nil && k.Kind == yaml.ScalarNode && v != nil {
 				kl := strings.ToLower(strings.TrimSpace(k.Value))
-				if kl == "listeners" || kl == "filter_chains" || kl == "filterchains" {
+				if v.Kind == yaml.SequenceNode && (kl == "listeners" || kl == "filter_chains" || kl == "filterchains") {
 					if rawV.Kind == yaml.AliasNode && rawV.Alias != nil {
 						if active[rawV.Alias] {
 							continue
@@ -8640,6 +8793,14 @@ func walkEnvoyAccessNode(relPath string, node *yaml.Node, depth int, active map[
 					if rawV.Kind == yaml.AliasNode && rawV.Alias != nil {
 						delete(active, rawV.Alias)
 					}
+					continue
+				}
+				if v.Kind == yaml.MappingNode && (kl == "default_filter_chain" || kl == "defaultfilterchain") {
+					chainKey := "default"
+					if listenerKey != "" {
+						chainKey = listenerKey + "#default"
+					}
+					walkEnvoyAccessNode(relPath, rawV, depth+1, active, nil, ctxIdx, authIdx, chainKey, seenListeners, exempts, fp, isTest, allowPositive, visits, budgetExceeded)
 					continue
 				}
 			}
@@ -9103,6 +9264,41 @@ func lookupEnvoyAuthPerFilterEntries(pfc *yaml.Node, filterName, authKind string
 	return out
 }
 
+func envoyAuthPerFilterTypeMatchesKind(typeLower, authKind string) bool {
+	msgType := strings.TrimPrefix(typeLower, "type.googleapis.com/")
+	validSingleSegment := func(s string) bool {
+		return s != "" && !strings.ContainsAny(s, "./")
+	}
+	matchPrefixSuffix := func(prefixes, suffixes []string) bool {
+		for _, p := range prefixes {
+			rest, ok := strings.CutPrefix(msgType, p)
+			if !ok {
+				continue
+			}
+			for _, suf := range suffixes {
+				if ver, okS := strings.CutSuffix(rest, suf); okS && validSingleSegment(ver) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	switch authKind {
+	case "jwt":
+		return matchPrefixSuffix(
+			[]string{"envoy.extensions.filters.http.jwt_authn.", "envoy.config.filter.http.jwt_authn."},
+			[]string{".perrouteconfig"},
+		)
+	case "ext-authz":
+		return matchPrefixSuffix(
+			[]string{"envoy.extensions.filters.http.ext_authz.", "envoy.config.filter.http.ext_authz."},
+			[]string{".extauthzperroute", ".extauthz"},
+		)
+	default:
+		return false
+	}
+}
+
 func evalEnvoyAuthPerFilterEntry(entry *yaml.Node, effectiveType, authKind string, enforcingReqMap map[string]bool, depth int, visits *int, budgetExceeded *bool) envoyAuthOverrideEffect {
 	if !envoyAccessConsumeVisit(visits, budgetExceeded) || depth > maxHardeningYAMLDepth {
 		return envoyAuthOverrideWeakens
@@ -9162,6 +9358,9 @@ func evalEnvoyAuthPerFilterEntry(entry *yaml.Node, effectiveType, authKind strin
 
 	switch authKind {
 	case "jwt":
+		if !envoyAuthPerFilterTypeMatchesKind(typeLower, authKind) {
+			return envoyAuthOverrideWeakens
+		}
 		for _, rnKey := range []string{"requirement_name", "requirementName"} {
 			if rnNode := yamlMappingValue(entry, rnKey); rnNode != nil {
 				if rn, ok := yamlPlainStringScalar(rnNode); ok && enforcingReqMap[strings.TrimSpace(rn)] {
@@ -9173,15 +9372,21 @@ func evalEnvoyAuthPerFilterEntry(entry *yaml.Node, effectiveType, authKind strin
 		// Empty PerRouteConfig: {} or disabled: false without requirement_name never enforces or clears a parent disable.
 		return envoyAuthOverrideWeakens
 	case "ext-authz":
-		for _, csKey := range []string{"check_settings", "checkSettings"} {
-			if cs := resolveYAMLAlias(yamlMappingValue(entry, csKey)); cs != nil && cs.Kind == yaml.MappingNode {
-				return envoyAuthOverrideEnforces
+		if !envoyAuthPerFilterTypeMatchesKind(typeLower, authKind) {
+			return envoyAuthOverrideWeakens
+		}
+		if strings.HasSuffix(typeLower, ".extauthzperroute") {
+			for _, csKey := range []string{"check_settings", "checkSettings"} {
+				if cs := resolveYAMLAlias(yamlMappingValue(entry, csKey)); cs != nil && cs.Kind == yaml.MappingNode {
+					return envoyAuthOverrideEnforces
+				}
 			}
+			// Empty ExtAuthzPerRoute: {} or disabled: false without check_settings never clears a parent disable.
+			return envoyAuthOverrideWeakens
 		}
 		if envoyExtAuthzConfigIsEnforcing(entry) {
 			return envoyAuthOverrideEnforces
 		}
-		// Empty ExtAuthzPerRoute: {} or disabled: false without check_settings never clears a parent disable.
 		return envoyAuthOverrideWeakens
 	default:
 		return envoyAuthOverrideNeutral

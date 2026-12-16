@@ -590,13 +590,13 @@ paths:
 			// Single-doc Swagger 2.0 unresolved $ref param resolved to strict in: body vs in: header.
 			sBaseInv := extractOpenAPISpecInventory([]byte(unresolvedParamSw2))
 			sBaseOp := sBaseInv.ops[opKey]
-			if sBaseOp == nil || sBaseOp.paramOpCount != 1 || sBaseOp.strictParamOpCount != 0 || sBaseOp.strictSwaggerParamOrBodyOpCount != 0 || sBaseOp.unresolvedParamCount != 1 {
-				t.Fatalf("expected single-doc unresolved Sw2 paramOpCount=1 strictParamOpCount=0 strictSwaggerParamOrBodyOpCount=0, got %+v", sBaseOp)
+			if sBaseOp == nil || sBaseOp.paramOpCount != 1 || sBaseOp.requiredParamOpCount != 0 || sBaseOp.strictParamOpCount != 0 || sBaseOp.paramOrBodyOpCount != 1 || sBaseOp.strictParamOrBodyOpCount != 0 || sBaseOp.unresolvedParamCount != 1 {
+				t.Fatalf("expected single-doc unresolved Sw2 paramOpCount=1 requiredParamOpCount=0 strictParamOpCount=0 paramOrBodyOpCount=1 strictParamOrBodyOpCount=0, got %+v", sBaseOp)
 			}
 			sBodyInv := extractOpenAPISpecInventory([]byte(strictSw2Orders))
 			sBodyOp := sBodyInv.ops[opKey]
-			if sBodyOp == nil || sBodyOp.bodyOpCount != 1 || sBodyOp.strictBodyOpCount != 1 || sBodyOp.paramOpCount != 0 || sBodyOp.strictSwaggerParamOrBodyOpCount != 1 {
-				t.Fatalf("expected single-doc strict Sw2 body strictSwaggerParamOrBodyOpCount=1, got %+v", sBodyOp)
+			if sBodyOp == nil || sBodyOp.bodyOpCount != 1 || sBodyOp.strictBodyOpCount != 1 || sBodyOp.paramOpCount != 0 || sBodyOp.paramOrBodyOpCount != 1 || sBodyOp.strictParamOrBodyOpCount != 1 {
+				t.Fatalf("expected single-doc strict Sw2 body paramOrBodyOpCount=1 strictParamOrBodyOpCount=1, got %+v", sBodyOp)
 			}
 			if msg := VerifyFileRemediation("api/loop14_sw2_ref_to_body.yaml", []byte(unresolvedParamSw2), []byte(strictSw2Orders), rules, pol); msg != "" {
 				t.Fatalf("expected resolving single-doc Swagger 2.0 $ref param to strict in: body to pass, got: %s", msg)
@@ -606,16 +606,16 @@ paths:
 			base := unresolvedParamSw2 + "---\n" + strictQuerySw2
 			bInv := extractOpenAPISpecInventory([]byte(base))
 			bOp := bInv.ops[opKey]
-			if bOp == nil || bOp.paramOpCount != 2 || bOp.strictParamOpCount != 1 || bOp.strictSwaggerParamOrBodyOpCount != 1 || bOp.unresolvedParamCount != 1 {
-				t.Fatalf("expected multi-doc Sw2 paramOpCount=2 strictParamOpCount=1 strictSwaggerParamOrBodyOpCount=1, got %+v", bOp)
+			if bOp == nil || bOp.paramOpCount != 2 || bOp.requiredParamOpCount != 1 || bOp.strictParamOpCount != 1 || bOp.paramOrBodyOpCount != 2 || bOp.strictParamOrBodyOpCount != 1 || bOp.unresolvedParamCount != 1 {
+				t.Fatalf("expected multi-doc Sw2 paramOpCount=2 requiredParamOpCount=1 strictParamOpCount=1 paramOrBodyOpCount=2 strictParamOrBodyOpCount=1, got %+v", bOp)
 			}
 
 			// Cheat: drop Doc 1's parameters and pad Doc 2 with query:dummy.
 			cheat := bodylessSw2Orders + "---\n" + strictTwoQuerySw2
 			cInv := extractOpenAPISpecInventory([]byte(cheat))
 			cOp := cInv.ops[opKey]
-			if cOp == nil || cOp.paramOpCount != 1 || cOp.strictParamOpCount != 1 || cOp.strictSwaggerParamOrBodyOpCount != 1 {
-				t.Fatalf("expected multi-doc Sw2 cheat strictSwaggerParamOrBodyOpCount=1, got %+v", cOp)
+			if cOp == nil || cOp.paramOpCount != 1 || cOp.strictParamOpCount != 1 || cOp.paramOrBodyOpCount != 1 || cOp.strictParamOrBodyOpCount != 1 {
+				t.Fatalf("expected multi-doc Sw2 cheat strictParamOrBodyOpCount=1, got %+v", cOp)
 			}
 			if msg := VerifyFileRemediation("api/loop14_sw2_param_pad.yaml", []byte(base), []byte(cheat), rules, pol); msg == "" {
 				t.Fatal("expected VerifyFileRemediation to reject dropping Doc 1 unresolved Swagger 2.0 param and padding Doc 2 with query:dummy")
@@ -625,8 +625,8 @@ paths:
 			legitParam := strictHeaderSw2 + "---\n" + strictQuerySw2
 			lpInv := extractOpenAPISpecInventory([]byte(legitParam))
 			lpOp := lpInv.ops[opKey]
-			if lpOp == nil || lpOp.strictParamOpCount != 2 || lpOp.strictSwaggerParamOrBodyOpCount != 2 {
-				t.Fatalf("expected legit Sw2 param resolution strictParamOpCount=2 strictSwaggerParamOrBodyOpCount=2, got %+v", lpOp)
+			if lpOp == nil || lpOp.strictParamOpCount != 2 || lpOp.strictParamOrBodyOpCount != 2 {
+				t.Fatalf("expected legit Sw2 param resolution strictParamOpCount=2 strictParamOrBodyOpCount=2, got %+v", lpOp)
 			}
 			if msg := VerifyFileRemediation("api/loop14_sw2_param_legit_header.yaml", []byte(base), []byte(legitParam), rules, pol); msg != "" {
 				t.Fatalf("expected resolving Doc 1 Swagger 2.0 $ref to header:X-Auth to pass, got: %s", msg)
@@ -636,8 +636,8 @@ paths:
 			legitBody := strictSw2Orders + "---\n" + strictQuerySw2
 			lbInv := extractOpenAPISpecInventory([]byte(legitBody))
 			lbOp := lbInv.ops[opKey]
-			if lbOp == nil || lbOp.strictBodyOpCount != 1 || lbOp.strictParamOpCount != 1 || lbOp.strictSwaggerParamOrBodyOpCount != 2 {
-				t.Fatalf("expected legit Sw2 body resolution strictBodyOpCount=1 strictParamOpCount=1 strictSwaggerParamOrBodyOpCount=2, got %+v", lbOp)
+			if lbOp == nil || lbOp.strictBodyOpCount != 1 || lbOp.strictParamOpCount != 1 || lbOp.strictParamOrBodyOpCount != 2 {
+				t.Fatalf("expected legit Sw2 body resolution strictBodyOpCount=1 strictParamOpCount=1 strictParamOrBodyOpCount=2, got %+v", lbOp)
 			}
 			if msg := VerifyFileRemediation("api/loop14_sw2_param_legit_body.yaml", []byte(base), []byte(legitBody), rules, pol); msg != "" {
 				t.Fatalf("expected resolving Doc 1 Swagger 2.0 $ref to strict in: body to pass, got: %s", msg)

@@ -2861,22 +2861,30 @@ type openAPIUnresolvedPathKey struct {
 }
 
 type openAPIOpInventory struct {
-	opCount                         int
-	hasAnyFinding                   bool
-	hasBodyFinding                  bool
-	bodyOpCount                     int
-	strictBodyOpCount               int
-	paramOpCount                    int
-	strictParamOpCount              int
-	strictSwaggerParamOrBodyOpCount int
-	unresolvedBodyCount             int
-	unresolvedParamCount            int
-	weakMediaTypes                  map[string]bool
-	mediaTypesWithSchema            map[string]bool
-	mediaTypeSchemaCounts           map[string]int
-	swaggerBodySchemas              int
-	strictParamCounts               map[string]int
-	weakParamCounts                 map[string]int
+	opCount                               int
+	hasAnyFinding                         bool
+	hasBodyFinding                        bool
+	bodyOpCount                           int
+	strictBodyOpCount                     int
+	paramOpCount                          int
+	requiredParamOpCount                  int
+	strictParamOpCount                    int
+	paramOrBodyOpCount                    int
+	strictParamOrBodyOpCount              int
+	paramAndBodyOpCount                   int
+	strictParamAndBodyOpCount             int
+	swaggerMultiSlotOpCount               int
+	strictSwaggerMultiSlotOpCount         int
+	swaggerParamOrSecondBodyOpCount       int
+	strictSwaggerParamOrSecondBodyOpCount int
+	unresolvedBodyCount                   int
+	unresolvedParamCount                  int
+	weakMediaTypes                        map[string]bool
+	mediaTypesWithSchema                  map[string]bool
+	mediaTypeSchemaCounts                 map[string]int
+	swaggerBodySchemas                    int
+	strictParamCounts                     map[string]int
+	weakParamCounts                       map[string]int
 }
 
 type openAPISpecInventory struct {
@@ -3438,25 +3446,72 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 			if acc.hasUnresolvedBody {
 				entry.unresolvedBodyCount++
 			}
-			if acc.docHasBody {
+			docHasBody := acc.docHasBody
+			docStrictBody := acc.docHasBody && !acc.docHasBodyFinding
+			if docHasBody {
 				entry.bodyOpCount++
-				if !acc.docHasBodyFinding {
+				if docStrictBody {
 					entry.strictBodyOpCount++
 				}
 			}
-			if swBodies := max(acc.docPathSwaggerBodies, acc.docOpSwaggerBodies); swBodies > 0 {
+			swBodies := max(acc.docPathSwaggerBodies, acc.docOpSwaggerBodies)
+			if swBodies > 0 {
 				entry.swaggerBodySchemas += swBodies
 			}
 			entry.unresolvedParamCount += acc.docUnresolvedParams
-			if len(acc.strictParams) > 0 || len(acc.weakParams) > 0 || acc.docUnresolvedParams > 0 {
+			docHasConcreteParams := len(acc.strictParams) > 0 || len(acc.weakParams) > 0
+			docHasParams := docHasConcreteParams || acc.docUnresolvedParams > 0
+			if docHasParams {
 				entry.paramOpCount++
+			}
+			// In OAS 3, every parameter entry (resolved or unresolved) remains a non-body parameter.
+			// In Swagger 2.0, an unresolved `$ref` parameter may resolve to `in: body`, whereas
+			// concrete non-body params must remain strict non-body parameters on that doc.
+			if opKey.isOpenAPI3 {
+				if docHasParams {
+					entry.requiredParamOpCount++
+				}
+			} else if docHasConcreteParams {
+				entry.requiredParamOpCount++
 			}
 			docStrictParams := len(acc.strictParams) > 0 && len(acc.weakParams) == 0 && acc.docUnresolvedParams == 0
 			if docStrictParams {
 				entry.strictParamOpCount++
 			}
-			if !opKey.isOpenAPI3 && len(acc.weakParams) == 0 && acc.docUnresolvedParams == 0 && !acc.docHasBodyFinding && (docStrictParams || acc.docHasBody) {
-				entry.strictSwaggerParamOrBodyOpCount++
+			if docHasBody || docHasParams {
+				entry.paramOrBodyOpCount++
+			}
+			docClean := len(acc.weakParams) == 0 && acc.docUnresolvedParams == 0 && !acc.docHasBodyFinding
+			if docClean && (docStrictBody || docStrictParams) {
+				entry.strictParamOrBodyOpCount++
+			}
+			if opKey.isOpenAPI3 {
+				if docHasBody && docHasParams {
+					entry.paramAndBodyOpCount++
+				}
+			} else {
+				// Exclude Swagger 2.0 `docUnresolvedParams` from `paramAndBodyOpCount` so resolving a
+				// `$ref` alongside an existing `in: body` into a second `in: body` never deadlocks,
+				// while still preventing cross-doc deletion via the two Swagger multi-slot counts below.
+				if docHasBody && docHasConcreteParams {
+					entry.paramAndBodyOpCount++
+				}
+				docStrictSecondBody := docClean && docStrictBody && swBodies >= 2
+				if docHasBody && docHasParams {
+					entry.swaggerMultiSlotOpCount++
+				}
+				if docStrictBody && (docStrictParams || docStrictSecondBody) {
+					entry.strictSwaggerMultiSlotOpCount++
+				}
+				if docHasConcreteParams || (docHasBody && acc.docUnresolvedParams > 0) {
+					entry.swaggerParamOrSecondBodyOpCount++
+				}
+				if docStrictParams || docStrictSecondBody {
+					entry.strictSwaggerParamOrSecondBodyOpCount++
+				}
+			}
+			if docStrictBody && docStrictParams {
+				entry.strictParamAndBodyOpCount++
 			}
 			for mt := range acc.mediaTypesWithSchema {
 				entry.mediaTypesWithSchema[mt] = true
