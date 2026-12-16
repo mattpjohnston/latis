@@ -873,11 +873,12 @@ static_resources:
                                 check_settings: {}`),
 					wantCtrl: "envoy-ext-authz:api",
 				},
-				"ext_authz_v3_extauthz_with_grpc_service": {
-					yml: makeExtAuthzYAML(`                              "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
-                              grpc_service:
-                                envoy_grpc:
-                                  cluster_name: authz`),
+				"ext_authz_filterconfig_is_optional_false_perroute": {
+					yml: makeExtAuthzYAML(`                              "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+                              is_optional: false
+                              config:
+                                "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                                check_settings: {}`),
 					wantCtrl: "envoy-ext-authz:api",
 				},
 				"jwt_v3_perroute": {

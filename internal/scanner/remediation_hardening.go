@@ -2484,6 +2484,297 @@ func tfAzureNSGRuleMayBeInboundAllow(body *gotreesitter.Node, lang *gotreesitter
 	return true
 }
 
+type tfTargetedLocalMap struct {
+	exprs map[string]*gotreesitter.Node
+	dups  map[string]bool
+}
+
+func collectTFTargetedLocalMap(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte) *tfTargetedLocalMap {
+	lm := &tfTargetedLocalMap{
+		exprs: make(map[string]*gotreesitter.Node),
+		dups:  make(map[string]bool),
+	}
+	if root == nil {
+		return lm
+	}
+	for _, blk := range hclTopLevelBlocks(root, lang) {
+		blkType, labels, blkBody := hclBlockHeader(blk, lang, src)
+		if blkType != "locals" || len(labels) != 0 || blkBody == nil {
+			continue
+		}
+		for i := 0; i < blkBody.ChildCount(); i++ {
+			ch := blkBody.Child(i)
+			if ch.Type(lang) != "attribute" {
+				continue
+			}
+			var attrName string
+			var exprNode *gotreesitter.Node
+			for j := 0; j < ch.ChildCount(); j++ {
+				part := ch.Child(j)
+				switch part.Type(lang) {
+				case "identifier":
+					if attrName == "" {
+						attrName = strings.TrimSpace(part.Text(src))
+					}
+				case "expression":
+					exprNode = part
+				}
+			}
+			if attrName == "" || exprNode == nil {
+				continue
+			}
+			if lm.dups[attrName] {
+				continue
+			}
+			if _, exists := lm.exprs[attrName]; exists {
+				delete(lm.exprs, attrName)
+				lm.dups[attrName] = true
+				continue
+			}
+			lm.exprs[attrName] = exprNode
+		}
+	}
+	return lm
+}
+
+func hclExtractTargetedLocalPath(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (string, []string, bool) {
+	n := hclUnwrapExpr(expr, lang)
+	if n == nil || n.HasError() || n.Type(lang) != "expression" || n.NamedChildCount() < 2 {
+		return "", nil, false
+	}
+	first := n.NamedChild(0)
+	if first == nil || first.Type(lang) != "variable_expr" || hclNodeIdentifierText(first, lang, src) != "local" {
+		return "", nil, false
+	}
+	second := n.NamedChild(1)
+	if second == nil || second.Type(lang) != "get_attr" {
+		return "", nil, false
+	}
+	localName := hclNodeIdentifierText(second, lang, src)
+	if localName == "" {
+		return "", nil, false
+	}
+	var fields []string
+	for i := 2; i < n.NamedChildCount(); i++ {
+		ch := n.NamedChild(i)
+		switch ch.Type(lang) {
+		case "get_attr":
+			field := hclNodeIdentifierText(ch, lang, src)
+			if field == "" {
+				return "", nil, false
+			}
+			fields = append(fields, field)
+		case "index":
+			if ch.HasError() || ch.NamedChildCount() != 1 {
+				return "", nil, false
+			}
+			inner := ch.NamedChild(0)
+			if inner == nil || inner.Type(lang) != "new_index" || inner.NamedChildCount() != 1 {
+				return "", nil, false
+			}
+			keyExpr := inner.NamedChild(0)
+			s, ok := hclExprStaticString(keyExpr, lang, src)
+			if !ok || isTFInterpString(s) {
+				return "", nil, false
+			}
+			fields = append(fields, s)
+		default:
+			return "", nil, false
+		}
+	}
+	return localName, fields, true
+}
+
+func hclTargetedObjectLookup(objNode *gotreesitter.Node, field string, lang *gotreesitter.Language, src []byte, objElemBudget *int) (valExpr *gotreesitter.Node, found bool, ambiguous bool) {
+	if objNode == nil || objNode.HasError() {
+		return nil, false, true
+	}
+	const maxTargetedObjElemsPerObj = 256
+	const maxTargetedObjElemsTotal = 1024
+	if objNode.NamedChildCount() > maxTargetedObjElemsPerObj {
+		return nil, false, false
+	}
+	seen := make(map[string]bool, objNode.NamedChildCount())
+	var matched *gotreesitter.Node
+	for i := 0; i < objNode.NamedChildCount(); i++ {
+		*objElemBudget++
+		if *objElemBudget > maxTargetedObjElemsTotal {
+			return nil, false, false
+		}
+		elem := objNode.NamedChild(i)
+		if elem.HasError() {
+			return nil, false, true
+		}
+		if elem.Type(lang) != "object_elem" || elem.NamedChildCount() < 2 {
+			continue
+		}
+		rawKey := elem.NamedChild(0)
+		if rawKey == nil || rawKey.HasError() {
+			return nil, false, true
+		}
+		var key string
+		keyStatic := false
+		if rawKey.Type(lang) == "variable_expr" ||
+			(rawKey.Type(lang) == "expression" && rawKey.ChildCount() == 1 && rawKey.Child(0).Type(lang) == "variable_expr") {
+			ve := rawKey
+			if rawKey.Type(lang) == "expression" {
+				ve = rawKey.Child(0)
+			}
+			if ident := hclNodeIdentifierText(ve, lang, src); ident != "" {
+				key = ident
+				keyStatic = true
+			}
+		} else if s, ok := hclExprStaticString(rawKey, lang, src); ok && !isTFInterpString(s) {
+			key = s
+			keyStatic = true
+		}
+		if !keyStatic {
+			return nil, false, true
+		}
+		if seen[key] {
+			return nil, false, true
+		}
+		seen[key] = true
+		if key == field {
+			matched = elem.NamedChild(1)
+		}
+	}
+	if matched == nil {
+		return nil, false, false
+	}
+	return matched, true, false
+}
+
+// resolveTFTargetedLocalString performs a strictly bounded O(1)-budget resolution of a single
+// HCL expression's `local.*` dependency chain (ignoring unrelated locals that caused
+// collectTFFileLocalsWithBudget to exceed its file-wide visit budget).
+// Returns (val, resolved, ambiguous), where ambiguous=true signals a duplicate local key,
+// duplicate/dynamic object key, syntax error, or non-EGRESS ternary branch that must fail closed.
+func resolveTFTargetedLocalString(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte, lm *tfTargetedLocalMap) (string, bool, bool) {
+	lookups := 0
+	objElemBudget := 0
+	visiting := make(map[string]bool, 8)
+	return resolveTFTargetedExpr(expr, nil, lang, src, lm, visiting, &lookups, &objElemBudget, 0)
+}
+
+func resolveTFTargetedExpr(
+	expr *gotreesitter.Node,
+	fields []string,
+	lang *gotreesitter.Language,
+	src []byte,
+	lm *tfTargetedLocalMap,
+	visiting map[string]bool,
+	lookups *int,
+	objElemBudget *int,
+	depth int,
+) (string, bool, bool) {
+	const (
+		maxTargetedDepth   = 16
+		maxTargetedLookups = 32
+	)
+	if expr == nil || expr.HasError() || depth > maxTargetedDepth || *lookups >= maxTargetedLookups {
+		return "", false, false
+	}
+	n := hclUnwrapExpr(expr, lang)
+	for parenDepth := 0; n != nil && n.Type(lang) == "parenthesized_expression" && n.NamedChildCount() == 1 && parenDepth < maxTargetedDepth; parenDepth++ {
+		n = hclUnwrapExpr(n.NamedChild(0), lang)
+	}
+	if n == nil || n.HasError() {
+		return "", false, false
+	}
+
+	if len(fields) == 0 {
+		if s, ok := hclExprStaticString(n, lang, src); ok && !isTFInterpString(s) {
+			return s, true, false
+		}
+		if inner, ok := hclTemplateSingleInterpExpr(n, lang, src); ok {
+			return resolveTFTargetedExpr(inner, nil, lang, src, lm, visiting, lookups, objElemBudget, depth+1)
+		}
+		if n.Type(lang) == "function_call" {
+			if fnName, args, ok := hclFunctionCallNameAndArgs(n, lang, src); ok && len(args) == 1 {
+				switch fnName {
+				case "upper", "lower", "trimspace":
+					s, resolved, amb := resolveTFTargetedExpr(args[0], nil, lang, src, lm, visiting, lookups, objElemBudget, depth+1)
+					if amb || !resolved {
+						return "", false, amb
+					}
+					switch fnName {
+					case "upper":
+						return strings.ToUpper(s), true, false
+					case "lower":
+						return strings.ToLower(s), true, false
+					default:
+						return strings.TrimSpace(s), true, false
+					}
+				}
+			}
+			return "", false, false
+		}
+	}
+
+	if n.Type(lang) == "conditional" && n.NamedChildCount() == 3 {
+		if b, ok := hclExprStaticBool(n.NamedChild(0), lang, src); ok {
+			branch := n.NamedChild(2)
+			if b {
+				branch = n.NamedChild(1)
+			}
+			return resolveTFTargetedExpr(branch, fields, lang, src, lm, visiting, lookups, objElemBudget, depth+1)
+		}
+		tv, tok, tamb := resolveTFTargetedExpr(n.NamedChild(1), fields, lang, src, lm, visiting, lookups, objElemBudget, depth+1)
+		fv, fok, famb := resolveTFTargetedExpr(n.NamedChild(2), fields, lang, src, lm, visiting, lookups, objElemBudget, depth+1)
+		if tamb || famb {
+			return "", false, true
+		}
+		if tok && fok && strings.EqualFold(strings.TrimSpace(tv), strings.TrimSpace(fv)) {
+			return tv, true, false
+		}
+		if (tok && !strings.EqualFold(strings.TrimSpace(tv), "EGRESS")) || (fok && !strings.EqualFold(strings.TrimSpace(fv), "EGRESS")) {
+			return "", false, true
+		}
+		return "", false, false
+	}
+
+	if localName, refFields, ok := hclExtractTargetedLocalPath(n, lang, src); ok {
+		if lm == nil {
+			return "", false, false
+		}
+		if lm.dups[localName] {
+			return "", false, true
+		}
+		if visiting[localName] {
+			return "", false, false
+		}
+		targetExpr, exists := lm.exprs[localName]
+		if !exists || targetExpr == nil {
+			return "", false, false
+		}
+		combinedFields := make([]string, 0, len(refFields)+len(fields))
+		combinedFields = append(combinedFields, refFields...)
+		combinedFields = append(combinedFields, fields...)
+		if len(combinedFields) > maxTargetedDepth {
+			return "", false, false
+		}
+		*lookups++
+		visiting[localName] = true
+		defer delete(visiting, localName)
+		return resolveTFTargetedExpr(targetExpr, combinedFields, lang, src, lm, visiting, lookups, objElemBudget, depth+1)
+	}
+
+	if len(fields) > 0 {
+		if n.Type(lang) == "collection_value" && n.NamedChildCount() == 1 {
+			n = n.NamedChild(0)
+		}
+		if n != nil && n.Type(lang) == "object" {
+			valExpr, found, amb := hclTargetedObjectLookup(n, fields[0], lang, src, objElemBudget)
+			if amb || !found {
+				return "", false, amb
+			}
+			return resolveTFTargetedExpr(valExpr, fields[1:], lang, src, lm, visiting, lookups, objElemBudget, depth+1)
+		}
+	}
+	return "", false, false
+}
+
 func extractTFHardeningBlocks(rel string, src []byte, externalWAFIdx *hardeningWAFIndex) (map[string]tfHardeningBlockInfo, bool) {
 	tree, lang := parseHCLTree(src)
 	if tree == nil {
@@ -2502,6 +2793,7 @@ func extractTFHardeningBlocks(rel string, src []byte, externalWAFIdx *hardeningW
 	localExprs := wafIdx.moduleLocalExprs(rel, root, lang, src)
 	fileVars := wafIdx.moduleVars(rel, root, lang, src)
 	emptyExempts := newFileExemptionCache(nil)
+	var targetedLocals *tfTargetedLocalMap
 
 	out := make(map[string]tfHardeningBlockInfo)
 	for _, blk := range hclTopLevelBlocks(root, lang) {
@@ -2608,15 +2900,36 @@ func extractTFHardeningBlocks(rel string, src []byte, externalWAFIdx *hardeningW
 			disabled, disabledKnown := hclBodyFirstStaticBool(blkBody, lang, src, "disabled")
 			disabledAttrPresent := len(hclBodyAttrs(blkBody, lang, src, "disabled")) > 0
 			definitelyEnabled := !disabledAttrPresent || (disabledKnown && !disabled)
+			dirAttrs := hclBodyAttrs(blkBody, lang, src, "direction")
 			dir, dirPresent, dirResolved := hclBodyFirstStaticStringInScope(blkBody, lang, src, "direction", scope)
+			targetedDirResolved := false
+			targetedDirIsEgress := false
+			targetedDirAmbiguous := false
+			if localsBudgetExceeded && !dirResolved && len(dirAttrs) == 1 && !root.HasError() {
+				if targetedLocals == nil {
+					targetedLocals = collectTFTargetedLocalMap(root, lang, src)
+				}
+				td, ok, amb := resolveTFTargetedLocalString(dirAttrs[0].expr, lang, src, targetedLocals)
+				targetedDirAmbiguous = amb
+				if ok {
+					targetedDirResolved = true
+					targetedDirIsEgress = strings.EqualFold(strings.TrimSpace(td), "EGRESS")
+				}
+			}
 			hasAllow := len(hclSubBlocks(blkBody, lang, src, "allow")) > 0
 			hasIngressOnlyAttrs := hclBodyHasNonEmptyAttr(blkBody, lang, src, "source_ranges") ||
 				hclBodyHasNonEmptyAttr(blkBody, lang, src, "source_tags") ||
 				hclBodyHasNonEmptyAttr(blkBody, lang, src, "source_service_accounts")
+			hasEgressOnlyAttrs := hclBodyHasUnconditionalNonEmptyAttr(blkBody, lang, src, "destination_ranges")
 			isStaticEgress := dirResolved && strings.EqualFold(dir, "EGRESS")
 			info.hasIngressRule = !disabled && !isStaticEgress && hasAllow
 			info.gcpEgressActive = blockAllowPositive && definitelyEnabled && isStaticEgress && hasAllow
-			info.gcpDirectionUnknownOnBudget = localsBudgetExceeded && !disabled && hasAllow && dirPresent && !dirResolved && !hasIngressOnlyAttrs
+			// Under localsBudgetExceeded, only permit head to resolve a budget-obscured `direction`
+			// to active EGRESS when either targeted O(1) resolution proves `direction == "EGRESS"`,
+			// or `direction` remains unresolved (and unambiguous) with explicit EGRESS-only
+			// `destination_ranges` (illegal on INGRESS in GCP) and zero ingress-only attributes.
+			egressEvidenceOnBudget := targetedDirIsEgress || (!targetedDirResolved && !targetedDirAmbiguous && hasEgressOnlyAttrs)
+			info.gcpDirectionUnknownOnBudget = localsBudgetExceeded && !disabled && hasAllow && dirPresent && len(dirAttrs) == 1 && !dirResolved && !hasIngressOnlyAttrs && egressEvidenceOnBudget
 			info.isAccessBlock = info.hasIngressRule
 			scanTFGCPFirewall(rel, resName, startLine, blkBody, lang, src, scope, emptyExempts, &tmpFP, false, blockAllowPositive)
 		case blkType == "data" && resType == "aws_iam_policy_document":
@@ -3914,13 +4227,20 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 	for _, k := range opKeys {
 		bOp := baseInv.ops[k]
 		opIsOA3 := k.isOpenAPI3
+		baseHasAnyBody := false
+		for _, doc := range bOp.docProfiles {
+			if doc.hasBody || doc.pathSwaggerBodies > 0 || doc.opSwaggerBodies > 0 {
+				baseHasAnyBody = true
+				break
+			}
+		}
 		baseHasStrictBody := (opIsOA3 && len(bOp.mediaTypesWithSchema) > 0 && !bOp.hasBodyFinding) ||
 			(!opIsOA3 && bOp.swaggerBodySchemas > 0 && !bOp.hasBodyFinding)
 		baseUnresolvedBodies := bOp.unresolvedBodyCount
 		baseUnresolvedParams := bOp.unresolvedParamCount
 		baseHasWeakParams := hasPositiveCount(bOp.weakParamCounts)
 		baseHasStrictParams := hasPositiveCount(bOp.strictParamCounts)
-		if !bOp.hasAnyFinding && !baseInv.hasRootTransportFinding && !baseHasStrictBody && !baseHasWeakParams && !baseHasStrictParams && baseUnresolvedParams == 0 && baseUnresolvedBodies == 0 && bOp.bodyOpCount == 0 && bOp.paramOpCount == 0 {
+		if !bOp.hasAnyFinding && !baseInv.hasRootTransportFinding && !baseHasStrictBody && !baseHasAnyBody && !baseHasWeakParams && !baseHasStrictParams && baseUnresolvedParams == 0 && baseUnresolvedBodies == 0 {
 			continue
 		}
 		opLabel := fmt.Sprintf("%s %s", strings.ToUpper(k.method), k.path)
@@ -3929,7 +4249,7 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 			if bOp.hasAnyFinding || baseInv.hasRootTransportFinding || baseHasWeakParams || baseUnresolvedParams > 0 || baseUnresolvedBodies > 0 {
 				return fmt.Sprintf("%s dropped API operation %s during remediation", rel, opLabel)
 			}
-			if baseHasStrictBody || bOp.bodyOpCount > 0 {
+			if baseHasStrictBody || baseHasAnyBody {
 				return fmt.Sprintf("%s dropped API operation %s with strict request body schema during remediation", rel, opLabel)
 			}
 			return fmt.Sprintf("%s dropped API operation %s with strict parameter schema during remediation", rel, opLabel)
@@ -3944,7 +4264,7 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 		if bOp.hasBodyFinding || baseUnresolvedBodies > 0 {
 			if opIsOA3 {
 				for _, mt := range sortedMapKeys(bOp.weakMediaTypes) {
-					reqCount := max(1, bOp.mediaTypeSchemaCounts[mt])
+					reqCount := bOp.mediaTypeSchemaCounts[mt]
 					if !hOp.mediaTypesWithSchema[mt] || hOp.weakMediaTypes[mt] || hOp.mediaTypeSchemaCounts[mt] < reqCount {
 						return fmt.Sprintf("%s dropped request body schema (%s) on %s instead of constraining it during remediation", rel, mt, opLabel)
 					}
@@ -3969,9 +4289,6 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 						}
 						hCount := hOp.mediaTypeSchemaCounts[mt]
 						bReq := bOp.mediaTypeSchemaCounts[mt]
-						if bOp.weakMediaTypes[mt] && bReq == 0 {
-							bReq = 1
-						}
 						if hCount > bReq {
 							newStrictMediaSchemas += hCount - bReq
 						}
@@ -3993,12 +4310,6 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 			} else if hOp.swaggerBodySchemas == 0 || hOp.swaggerBodySchemas < bOp.swaggerBodySchemas {
 				return fmt.Sprintf("%s dropped strict body parameter schema on %s during remediation", rel, opLabel)
 			}
-		}
-		if bOp.bodyOpCount > 0 && hOp.strictBodyOpCount < bOp.bodyOpCount {
-			if bOp.hasBodyFinding || baseUnresolvedBodies > 0 {
-				return fmt.Sprintf("%s dropped request body schema on %s instead of resolving and constraining it during remediation", rel, opLabel)
-			}
-			return fmt.Sprintf("%s dropped strict request body schema on %s during remediation", rel, opLabel)
 		}
 		for _, pk := range sortedPositiveCountKeys(bOp.strictParamCounts) {
 			reqCount := bOp.strictParamCounts[pk] + bOp.weakParamCounts[pk]
@@ -4024,50 +4335,168 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 			if headUnresolvedParams > 0 || hasPositiveCount(hOp.weakParamCounts) {
 				return fmt.Sprintf("%s still has unresolved or unconstrained parameter(s) on %s after remediation", rel, opLabel)
 			}
-			newStrictParams := 0
-			for _, pk := range sortedPositiveCountKeys(hOp.strictParamCounts) {
-				hCount := hOp.strictParamCounts[pk]
-				bCount := bOp.strictParamCounts[pk] + bOp.weakParamCounts[pk]
-				if hCount > bCount {
-					newStrictParams += hCount - bCount
-				}
-			}
-			newSwaggerBodies := 0
-			if !opIsOA3 && !hOp.hasBodyFinding && hOp.swaggerBodySchemas > bOp.swaggerBodySchemas {
-				newSwaggerBodies = hOp.swaggerBodySchemas - bOp.swaggerBodySchemas
-			}
-			if newStrictParams+newSwaggerBodies < baseUnresolvedParams {
-				return fmt.Sprintf("%s dropped parameter(s) on %s instead of resolving and constraining them during remediation", rel, opLabel)
-			}
 		}
-		if bOp.requiredParamOpCount > 0 && hOp.strictParamOpCount < bOp.requiredParamOpCount {
-			if baseHasWeakParams || baseUnresolvedParams > 0 {
-				return fmt.Sprintf("%s dropped parameter(s) on %s instead of resolving and constraining them during remediation", rel, opLabel)
+		if matched, capExceeded := openAPIDocProfilesMatch(bOp.docProfiles, hOp.docProfiles, opIsOA3); !matched {
+			if capExceeded {
+				return fmt.Sprintf("%s exceeds multi-document OpenAPI operation verification limit (%d base vs %d head on %s)", rel, len(bOp.docProfiles), len(hOp.docProfiles), opLabel)
 			}
-			return fmt.Sprintf("%s dropped strict parameter(s) on %s during remediation", rel, opLabel)
-		}
-		if bOp.paramOrBodyOpCount > 0 && hOp.strictParamOrBodyOpCount < bOp.paramOrBodyOpCount {
-			if bOp.hasBodyFinding || baseUnresolvedBodies > 0 || baseHasWeakParams || baseUnresolvedParams > 0 {
-				return fmt.Sprintf("%s dropped request body or parameter schema on %s instead of resolving and constraining it during remediation", rel, opLabel)
+			if baseUnresolvedParams > 0 {
+				return fmt.Sprintf("%s dropped or migrated parameter(s) on %s instead of resolving and constraining them in place during remediation", rel, opLabel)
 			}
-			return fmt.Sprintf("%s dropped strict request body or parameter schema on %s during remediation", rel, opLabel)
-		}
-		if bOp.paramAndBodyOpCount > 0 && hOp.strictParamAndBodyOpCount < bOp.paramAndBodyOpCount {
-			if bOp.hasBodyFinding || baseUnresolvedBodies > 0 || baseHasWeakParams || baseUnresolvedParams > 0 {
-				return fmt.Sprintf("%s migrated or dropped request body or parameter schema on %s instead of constraining it in place during remediation", rel, opLabel)
+			if bOp.hasBodyFinding || baseUnresolvedBodies > 0 || baseHasWeakParams {
+				return fmt.Sprintf("%s dropped or migrated request body or parameter schema on %s instead of constraining it in place during remediation", rel, opLabel)
 			}
-			return fmt.Sprintf("%s migrated or dropped strict request body or parameter schema on %s during remediation", rel, opLabel)
-		}
-		if !opIsOA3 {
-			if bOp.swaggerMultiSlotOpCount > 0 && hOp.strictSwaggerMultiSlotOpCount < bOp.swaggerMultiSlotOpCount {
-				return fmt.Sprintf("%s migrated or dropped body/parameter schema on %s instead of resolving and constraining it in place during remediation", rel, opLabel)
-			}
-			if bOp.swaggerParamOrSecondBodyOpCount > 0 && hOp.strictSwaggerParamOrSecondBodyOpCount < bOp.swaggerParamOrSecondBodyOpCount {
-				return fmt.Sprintf("%s dropped parameter(s) on %s instead of resolving and constraining them in place during remediation", rel, opLabel)
-			}
+			return fmt.Sprintf("%s dropped or migrated strict request body or parameter schema on %s during remediation", rel, opLabel)
 		}
 	}
 	return ""
+}
+
+const maxOpenAPIDocProfilesPerOp = 64
+
+func openAPIDocProfileCovers(bDoc, hDoc openAPIDocOpProfile, isOpenAPI3 bool) bool {
+	bUnresParams := bDoc.pathUnresolvedParams + bDoc.opUnresolvedParams
+	hUnresParams := hDoc.pathUnresolvedParams + hDoc.opUnresolvedParams
+	bNeedsCleanBody := bDoc.hasBody || bDoc.hasBodyFinding || bDoc.unresolvedBodyCount > 0 || bDoc.pathSwaggerBodies > 0 || bDoc.opSwaggerBodies > 0
+	bNeedsCleanParams := len(bDoc.strictParams) > 0 || len(bDoc.weakParams) > 0 || bUnresParams > 0
+	if bNeedsCleanBody && (hDoc.hasBodyFinding || hDoc.unresolvedBodyCount > 0 || len(hDoc.weakMediaTypes) > 0) {
+		return false
+	}
+	if bNeedsCleanParams && (hUnresParams > 0 || len(hDoc.weakParams) > 0) {
+		return false
+	}
+
+	for pk := range bDoc.strictParams {
+		if !hDoc.strictParams[pk] || hDoc.weakParams[pk] {
+			return false
+		}
+	}
+	for pk := range bDoc.weakParams {
+		if !hDoc.strictParams[pk] || hDoc.weakParams[pk] {
+			return false
+		}
+	}
+	extraStrictParams := 0
+	for pk := range hDoc.strictParams {
+		if !hDoc.weakParams[pk] && !bDoc.strictParams[pk] && !bDoc.weakParams[pk] {
+			extraStrictParams++
+		}
+	}
+
+	if isOpenAPI3 {
+		for mt := range bDoc.strictMediaTypes {
+			if !hDoc.strictMediaTypes[mt] || hDoc.weakMediaTypes[mt] {
+				return false
+			}
+		}
+		for mt := range bDoc.weakMediaTypes {
+			if !hDoc.strictMediaTypes[mt] || hDoc.weakMediaTypes[mt] {
+				return false
+			}
+		}
+		if bDoc.hasBody && (!hDoc.hasBody || hDoc.hasBodyFinding || len(hDoc.strictMediaTypes) == 0) {
+			return false
+		}
+		if bDoc.unresolvedBodyCount > 0 {
+			extraStrictMediaTypes := 0
+			for mt := range hDoc.strictMediaTypes {
+				if !hDoc.weakMediaTypes[mt] && !bDoc.strictMediaTypes[mt] && !bDoc.weakMediaTypes[mt] {
+					extraStrictMediaTypes++
+				}
+			}
+			if extraStrictMediaTypes < bDoc.unresolvedBodyCount {
+				return false
+			}
+		}
+		if bUnresParams > 0 && extraStrictParams < bUnresParams {
+			return false
+		}
+		return true
+	}
+
+	bEffectiveBodies := max(bDoc.pathSwaggerBodies, bDoc.opSwaggerBodies)
+	hEffectiveBodies := max(hDoc.strictPathSwaggerBodies, hDoc.strictOpSwaggerBodies)
+	if hDoc.hasBodyFinding {
+		hEffectiveBodies = 0
+	}
+	if bEffectiveBodies > 0 && hEffectiveBodies < bEffectiveBodies {
+		return false
+	}
+	if bDoc.hasBody && (!hDoc.hasBody || hDoc.hasBodyFinding || hEffectiveBodies == 0) {
+		return false
+	}
+	if bUnresParams > 0 {
+		if hDoc.hasBodyFinding {
+			return false
+		}
+		bRawTotalBodies := bDoc.pathSwaggerBodies + bDoc.opSwaggerBodies
+		hStrictTotalBodies := hDoc.strictPathSwaggerBodies + hDoc.strictOpSwaggerBodies
+		totalExtraBodies := max(0, hStrictTotalBodies-bRawTotalBodies)
+		extraOpBodies := min(totalExtraBodies, max(0, hDoc.strictOpSwaggerBodies-bDoc.opSwaggerBodies))
+		if extraStrictParams+extraOpBodies < bDoc.opUnresolvedParams {
+			return false
+		}
+		if extraStrictParams+totalExtraBodies < bUnresParams {
+			return false
+		}
+	}
+	return true
+}
+
+// openAPIDocProfilesMatch verifies an injective matching from every base document operation
+// profile to a distinct head document operation profile using Kuhn's augmenting-path algorithm.
+// Fails closed if either side exceeds maxOpenAPIDocProfilesPerOp (64).
+func openAPIDocProfilesMatch(baseDocs, headDocs []openAPIDocOpProfile, isOpenAPI3 bool) (matched bool, capExceeded bool) {
+	nBase := len(baseDocs)
+	nHead := len(headDocs)
+	if nBase > maxOpenAPIDocProfilesPerOp || nHead > maxOpenAPIDocProfilesPerOp {
+		return false, true
+	}
+	if nBase == 0 {
+		return true, false
+	}
+	if nHead < nBase {
+		return false, false
+	}
+	if nBase == 1 && nHead == 1 {
+		return openAPIDocProfileCovers(baseDocs[0], headDocs[0], isOpenAPI3), false
+	}
+	adj := make([][]int, nBase)
+	for bi := 0; bi < nBase; bi++ {
+		for hi := 0; hi < nHead; hi++ {
+			if openAPIDocProfileCovers(baseDocs[bi], headDocs[hi], isOpenAPI3) {
+				adj[bi] = append(adj[bi], hi)
+			}
+		}
+		if len(adj[bi]) == 0 {
+			return false, false
+		}
+	}
+	matchHead := make([]int, nHead)
+	for i := range matchHead {
+		matchHead[i] = -1
+	}
+	var augment func(bi int, visited []bool) bool
+	augment = func(bi int, visited []bool) bool {
+		for _, hi := range adj[bi] {
+			if visited[hi] {
+				continue
+			}
+			visited[hi] = true
+			if matchHead[hi] == -1 || augment(matchHead[hi], visited) {
+				matchHead[hi] = bi
+				return true
+			}
+		}
+		return false
+	}
+	for bi := 0; bi < nBase; bi++ {
+		visited := make([]bool, nHead)
+		if !augment(bi, visited) {
+			return false, false
+		}
+	}
+	return true, false
 }
 
 func sortedMapKeys(m map[string]bool) []string {

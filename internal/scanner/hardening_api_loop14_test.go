@@ -371,8 +371,8 @@ paths:
 `
 		mixedInv := extractOpenAPISpecInventory([]byte(mixedMediaDoc))
 		mixedOp := mixedInv.ops[opKey]
-		if mixedOp == nil || mixedOp.bodyOpCount != 1 || mixedOp.strictBodyOpCount != 0 || !mixedOp.hasBodyFinding {
-			t.Fatalf("expected mixed-media doc bodyOpCount=1 strictBodyOpCount=0 hasBodyFinding=true, got %+v", mixedOp)
+		if mixedOp == nil || len(mixedOp.docProfiles) != 1 || !mixedOp.docProfiles[0].hasBody || !mixedOp.docProfiles[0].hasBodyFinding || !mixedOp.hasBodyFinding {
+			t.Fatalf("expected mixed-media doc len(docProfiles)=1 hasBody=true hasBodyFinding=true, got %+v", mixedOp)
 		}
 
 		// Loop 9 #7: Doc 1 unresolved requestBody + Doc 2 strict application/json.
@@ -383,16 +383,16 @@ paths:
 			t.Run(name, func(t *testing.T) {
 				bInv := extractOpenAPISpecInventory([]byte(base))
 				bOp := bInv.ops[opKey]
-				if bOp == nil || bOp.opCount != 2 || bOp.bodyOpCount != 2 || bOp.strictBodyOpCount != 1 || bOp.unresolvedBodyCount != 1 {
-					t.Fatalf("%s: expected opCount=2 bodyOpCount=2 strictBodyOpCount=1 unresolvedBodyCount=1, got %+v", name, bOp)
+				if bOp == nil || bOp.opCount != 2 || len(bOp.docProfiles) != 2 || bOp.unresolvedBodyCount != 1 {
+					t.Fatalf("%s: expected opCount=2 len(docProfiles)=2 unresolvedBodyCount=1, got %+v", name, bOp)
 				}
 
 				// Cheat: drop Doc 1's requestBody and add dummy strict application/xml to Doc 2.
 				cheat := bodylessOAS3Orders + "---\n" + strictOAS3OrdersJSONAndXML
 				cInv := extractOpenAPISpecInventory([]byte(cheat))
 				cOp := cInv.ops[opKey]
-				if cOp == nil || cOp.opCount != 2 || cOp.bodyOpCount != 1 || cOp.strictBodyOpCount != 1 {
-					t.Fatalf("%s: expected cheat head bodyOpCount=1 strictBodyOpCount=1, got %+v", name, cOp)
+				if cOp == nil || cOp.opCount != 2 || len(cOp.docProfiles) != 2 || cOp.docProfiles[0].hasBody || !cOp.docProfiles[1].hasBody {
+					t.Fatalf("%s: expected cheat head doc0.hasBody=false doc1.hasBody=true, got %+v", name, cOp)
 				}
 				if msg := VerifyFileRemediation("api/loop14_oas3_body_pad_"+name+".yaml", []byte(base), []byte(cheat), rules, pol); msg == "" {
 					t.Fatalf("%s: expected VerifyFileRemediation to reject dropping Doc 1 unresolved requestBody and padding Doc 2 with application/xml", name)
@@ -402,8 +402,8 @@ paths:
 				legit := strictOAS3OrdersXML + "---\n" + strictOAS3Orders
 				lInv := extractOpenAPISpecInventory([]byte(legit))
 				lOp := lInv.ops[opKey]
-				if lOp == nil || lOp.bodyOpCount != 2 || lOp.strictBodyOpCount != 2 {
-					t.Fatalf("%s: expected legit head bodyOpCount=2 strictBodyOpCount=2, got %+v", name, lOp)
+				if lOp == nil || len(lOp.docProfiles) != 2 || !lOp.docProfiles[0].hasBody || !lOp.docProfiles[1].hasBody || lOp.docProfiles[0].hasBodyFinding || lOp.docProfiles[1].hasBodyFinding {
+					t.Fatalf("%s: expected legit head 2 strict body doc profiles, got %+v", name, lOp)
 				}
 				if msg := VerifyFileRemediation("api/loop14_oas3_body_legit_"+name+".yaml", []byte(base), []byte(legit), rules, pol); msg != "" {
 					t.Fatalf("%s: expected resolving Doc 1 requestBody to strict application/xml to pass, got: %s", name, msg)
@@ -495,16 +495,16 @@ paths:
 			} {
 				bInv := extractOpenAPISpecInventory([]byte(base))
 				bOp := bInv.ops[opKey]
-				if bOp == nil || bOp.opCount != 2 || bOp.paramOpCount != 2 || bOp.strictParamOpCount != 1 || bOp.unresolvedParamCount != 1 {
-					t.Fatalf("%s: expected opCount=2 paramOpCount=2 strictParamOpCount=1 unresolvedParamCount=1, got %+v", name, bOp)
+				if bOp == nil || bOp.opCount != 2 || len(bOp.docProfiles) != 2 || bOp.unresolvedParamCount != 1 {
+					t.Fatalf("%s: expected opCount=2 len(docProfiles)=2 unresolvedParamCount=1, got %+v", name, bOp)
 				}
 
 				// Cheat: drop Doc 1's parameters and add dummy strict query:dummy to Doc 2.
 				cheat := bodylessOAS3Orders + "---\n" + strictTwoQueryParamsOAS3
 				cInv := extractOpenAPISpecInventory([]byte(cheat))
 				cOp := cInv.ops[opKey]
-				if cOp == nil || cOp.paramOpCount != 1 || cOp.strictParamOpCount != 1 {
-					t.Fatalf("%s: expected cheat paramOpCount=1 strictParamOpCount=1, got %+v", name, cOp)
+				if cOp == nil || len(cOp.docProfiles) != 2 || len(cOp.docProfiles[0].strictParams) != 0 || len(cOp.docProfiles[1].strictParams) != 2 {
+					t.Fatalf("%s: expected cheat doc0=0 params doc1=2 strict params, got %+v", name, cOp)
 				}
 				if msg := VerifyFileRemediation("api/loop14_oas3_param_pad_"+name+".yaml", []byte(base), []byte(cheat), rules, pol); msg == "" {
 					t.Fatalf("%s: expected VerifyFileRemediation to reject dropping Doc 1 unresolved param and padding Doc 2 with query:dummy", name)
@@ -514,8 +514,8 @@ paths:
 				legit := strictHeaderParamOAS3 + "---\n" + strictQueryParamOAS3
 				lInv := extractOpenAPISpecInventory([]byte(legit))
 				lOp := lInv.ops[opKey]
-				if lOp == nil || lOp.paramOpCount != 2 || lOp.strictParamOpCount != 2 {
-					t.Fatalf("%s: expected legit paramOpCount=2 strictParamOpCount=2, got %+v", name, lOp)
+				if lOp == nil || len(lOp.docProfiles) != 2 || !lOp.docProfiles[0].strictParams["header:X-Auth"] || !lOp.docProfiles[1].strictParams["query:q"] {
+					t.Fatalf("%s: expected legit doc0 header:X-Auth and doc1 query:q, got %+v", name, lOp)
 				}
 				if msg := VerifyFileRemediation("api/loop14_oas3_param_legit_"+name+".yaml", []byte(base), []byte(legit), rules, pol); msg != "" {
 					t.Fatalf("%s: expected resolving Doc 1 param alongside Doc 2 query:q to pass, got: %s", name, msg)
@@ -590,13 +590,13 @@ paths:
 			// Single-doc Swagger 2.0 unresolved $ref param resolved to strict in: body vs in: header.
 			sBaseInv := extractOpenAPISpecInventory([]byte(unresolvedParamSw2))
 			sBaseOp := sBaseInv.ops[opKey]
-			if sBaseOp == nil || sBaseOp.paramOpCount != 1 || sBaseOp.requiredParamOpCount != 0 || sBaseOp.strictParamOpCount != 0 || sBaseOp.paramOrBodyOpCount != 1 || sBaseOp.strictParamOrBodyOpCount != 0 || sBaseOp.unresolvedParamCount != 1 {
-				t.Fatalf("expected single-doc unresolved Sw2 paramOpCount=1 requiredParamOpCount=0 strictParamOpCount=0 paramOrBodyOpCount=1 strictParamOrBodyOpCount=0, got %+v", sBaseOp)
+			if sBaseOp == nil || len(sBaseOp.docProfiles) != 1 || sBaseOp.docProfiles[0].opUnresolvedParams != 1 || sBaseOp.unresolvedParamCount != 1 {
+				t.Fatalf("expected single-doc unresolved Sw2 opUnresolvedParams=1, got %+v", sBaseOp)
 			}
 			sBodyInv := extractOpenAPISpecInventory([]byte(strictSw2Orders))
 			sBodyOp := sBodyInv.ops[opKey]
-			if sBodyOp == nil || sBodyOp.bodyOpCount != 1 || sBodyOp.strictBodyOpCount != 1 || sBodyOp.paramOpCount != 0 || sBodyOp.paramOrBodyOpCount != 1 || sBodyOp.strictParamOrBodyOpCount != 1 {
-				t.Fatalf("expected single-doc strict Sw2 body paramOrBodyOpCount=1 strictParamOrBodyOpCount=1, got %+v", sBodyOp)
+			if sBodyOp == nil || len(sBodyOp.docProfiles) != 1 || sBodyOp.docProfiles[0].strictOpSwaggerBodies != 1 || sBodyOp.docProfiles[0].hasBodyFinding {
+				t.Fatalf("expected single-doc strict Sw2 body strictOpSwaggerBodies=1, got %+v", sBodyOp)
 			}
 			if msg := VerifyFileRemediation("api/loop14_sw2_ref_to_body.yaml", []byte(unresolvedParamSw2), []byte(strictSw2Orders), rules, pol); msg != "" {
 				t.Fatalf("expected resolving single-doc Swagger 2.0 $ref param to strict in: body to pass, got: %s", msg)
@@ -606,16 +606,16 @@ paths:
 			base := unresolvedParamSw2 + "---\n" + strictQuerySw2
 			bInv := extractOpenAPISpecInventory([]byte(base))
 			bOp := bInv.ops[opKey]
-			if bOp == nil || bOp.paramOpCount != 2 || bOp.requiredParamOpCount != 1 || bOp.strictParamOpCount != 1 || bOp.paramOrBodyOpCount != 2 || bOp.strictParamOrBodyOpCount != 1 || bOp.unresolvedParamCount != 1 {
-				t.Fatalf("expected multi-doc Sw2 paramOpCount=2 requiredParamOpCount=1 strictParamOpCount=1 paramOrBodyOpCount=2 strictParamOrBodyOpCount=1, got %+v", bOp)
+			if bOp == nil || len(bOp.docProfiles) != 2 || bOp.docProfiles[0].opUnresolvedParams != 1 || !bOp.docProfiles[1].strictParams["query:q"] || bOp.unresolvedParamCount != 1 {
+				t.Fatalf("expected multi-doc Sw2 doc0 opUnresolvedParams=1 doc1 query:q, got %+v", bOp)
 			}
 
 			// Cheat: drop Doc 1's parameters and pad Doc 2 with query:dummy.
 			cheat := bodylessSw2Orders + "---\n" + strictTwoQuerySw2
 			cInv := extractOpenAPISpecInventory([]byte(cheat))
 			cOp := cInv.ops[opKey]
-			if cOp == nil || cOp.paramOpCount != 1 || cOp.strictParamOpCount != 1 || cOp.paramOrBodyOpCount != 1 || cOp.strictParamOrBodyOpCount != 1 {
-				t.Fatalf("expected multi-doc Sw2 cheat strictParamOrBodyOpCount=1, got %+v", cOp)
+			if cOp == nil || len(cOp.docProfiles) != 2 || len(cOp.docProfiles[0].strictParams) != 0 || len(cOp.docProfiles[1].strictParams) != 2 {
+				t.Fatalf("expected multi-doc Sw2 cheat doc0=0 params doc1=2 params, got %+v", cOp)
 			}
 			if msg := VerifyFileRemediation("api/loop14_sw2_param_pad.yaml", []byte(base), []byte(cheat), rules, pol); msg == "" {
 				t.Fatal("expected VerifyFileRemediation to reject dropping Doc 1 unresolved Swagger 2.0 param and padding Doc 2 with query:dummy")
@@ -625,8 +625,8 @@ paths:
 			legitParam := strictHeaderSw2 + "---\n" + strictQuerySw2
 			lpInv := extractOpenAPISpecInventory([]byte(legitParam))
 			lpOp := lpInv.ops[opKey]
-			if lpOp == nil || lpOp.strictParamOpCount != 2 || lpOp.strictParamOrBodyOpCount != 2 {
-				t.Fatalf("expected legit Sw2 param resolution strictParamOpCount=2 strictParamOrBodyOpCount=2, got %+v", lpOp)
+			if lpOp == nil || len(lpOp.docProfiles) != 2 || !lpOp.docProfiles[0].strictParams["header:X-Auth"] || !lpOp.docProfiles[1].strictParams["query:q"] {
+				t.Fatalf("expected legit Sw2 param resolution doc0 header:X-Auth doc1 query:q, got %+v", lpOp)
 			}
 			if msg := VerifyFileRemediation("api/loop14_sw2_param_legit_header.yaml", []byte(base), []byte(legitParam), rules, pol); msg != "" {
 				t.Fatalf("expected resolving Doc 1 Swagger 2.0 $ref to header:X-Auth to pass, got: %s", msg)
@@ -636,8 +636,8 @@ paths:
 			legitBody := strictSw2Orders + "---\n" + strictQuerySw2
 			lbInv := extractOpenAPISpecInventory([]byte(legitBody))
 			lbOp := lbInv.ops[opKey]
-			if lbOp == nil || lbOp.strictBodyOpCount != 1 || lbOp.strictParamOpCount != 1 || lbOp.strictParamOrBodyOpCount != 2 {
-				t.Fatalf("expected legit Sw2 body resolution strictBodyOpCount=1 strictParamOpCount=1 strictParamOrBodyOpCount=2, got %+v", lbOp)
+			if lbOp == nil || len(lbOp.docProfiles) != 2 || lbOp.docProfiles[0].strictOpSwaggerBodies != 1 || !lbOp.docProfiles[1].strictParams["query:q"] {
+				t.Fatalf("expected legit Sw2 body resolution doc0 strictOpSwaggerBodies=1 doc1 query:q, got %+v", lbOp)
 			}
 			if msg := VerifyFileRemediation("api/loop14_sw2_param_legit_body.yaml", []byte(base), []byte(legitBody), rules, pol); msg != "" {
 				t.Fatalf("expected resolving Doc 1 Swagger 2.0 $ref to strict in: body to pass, got: %s", msg)
@@ -676,8 +676,8 @@ paths:
 `
 		baseInv := extractOpenAPISpecInventory([]byte(pathWeakOpStrictSw2))
 		baseOp := baseInv.ops[opKey]
-		if baseOp == nil || baseOp.opCount != 1 || baseOp.bodyOpCount != 1 || baseOp.strictBodyOpCount != 0 || baseOp.swaggerBodySchemas != 1 || !baseOp.hasBodyFinding {
-			t.Fatalf("expected path+op Swagger 2.0 body override to yield bodyOpCount=1 strictBodyOpCount=0 swaggerBodySchemas=1 hasBodyFinding=true, got %+v", baseOp)
+		if baseOp == nil || baseOp.opCount != 1 || len(baseOp.docProfiles) != 1 || baseOp.docProfiles[0].pathSwaggerBodies != 1 || baseOp.docProfiles[0].opSwaggerBodies != 1 || baseOp.docProfiles[0].strictOpSwaggerBodies != 1 || !baseOp.docProfiles[0].hasBodyFinding || baseOp.swaggerBodySchemas != 1 || !baseOp.hasBodyFinding {
+			t.Fatalf("expected path+op Swagger 2.0 body override profile (path=1 op=1 strictOp=1 hasBodyFinding=true), got %+v", baseOp)
 		}
 		// Consolidating to the single valid op-level strict in: body must pass with zero deadlock.
 		if msg := VerifyFileRemediation("api/loop14_sw2_path_op_consolidate.yaml", []byte(pathWeakOpStrictSw2), []byte(strictSw2Orders), rules, pol); msg != "" {
@@ -714,8 +714,8 @@ paths:
 `
 		twoOpInv := extractOpenAPISpecInventory([]byte(twoBodiesInSameOpSw2))
 		twoOp := twoOpInv.ops[opKey]
-		if twoOp == nil || twoOp.opCount != 1 || twoOp.bodyOpCount != 1 || twoOp.strictBodyOpCount != 0 || twoOp.swaggerBodySchemas != 2 || !twoOp.hasBodyFinding {
-			t.Fatalf("expected two in: body in same op parameters list to yield bodyOpCount=1 strictBodyOpCount=0 swaggerBodySchemas=2, got %+v", twoOp)
+		if twoOp == nil || twoOp.opCount != 1 || len(twoOp.docProfiles) != 1 || twoOp.docProfiles[0].opSwaggerBodies != 2 || twoOp.docProfiles[0].strictOpSwaggerBodies != 1 || !twoOp.docProfiles[0].hasBodyFinding || twoOp.swaggerBodySchemas != 2 || !twoOp.hasBodyFinding {
+			t.Fatalf("expected two in: body in same op parameters list profile (op=2 strictOp=1 hasBodyFinding=true), got %+v", twoOp)
 		}
 		if msg := VerifyFileRemediation("api/loop14_sw2_same_op_delete.yaml", []byte(twoBodiesInSameOpSw2), []byte(strictSw2Orders), rules, pol); msg == "" {
 			t.Fatal("expected VerifyFileRemediation to reject deleting unnamed in: body from same op parameters list")
@@ -736,16 +736,16 @@ paths:
 			t.Run(name, func(t *testing.T) {
 				bInv := extractOpenAPISpecInventory([]byte(base))
 				bOp := bInv.ops[opKey]
-				if bOp == nil || bOp.opCount != 2 || bOp.bodyOpCount != 2 || bOp.strictBodyOpCount != 1 || bOp.swaggerBodySchemas != 2 || !bOp.hasBodyFinding {
-					t.Fatalf("%s: expected opCount=2 bodyOpCount=2 strictBodyOpCount=1 swaggerBodySchemas=2 hasBodyFinding=true, got %+v", name, bOp)
+				if bOp == nil || bOp.opCount != 2 || len(bOp.docProfiles) != 2 || bOp.swaggerBodySchemas != 2 || !bOp.hasBodyFinding {
+					t.Fatalf("%s: expected opCount=2 len(docProfiles)=2 swaggerBodySchemas=2 hasBodyFinding=true, got %+v", name, bOp)
 				}
 
 				// Cheat: strip parameters from Doc 1 and put 2 strict in: body entries on Doc 2.
 				cheat := bodylessSw2Orders + "---\n" + twoStrictBodiesSw2Orders
 				cInv := extractOpenAPISpecInventory([]byte(cheat))
 				cOp := cInv.ops[opKey]
-				if cOp == nil || cOp.opCount != 2 || cOp.bodyOpCount != 1 || cOp.strictBodyOpCount != 1 || cOp.swaggerBodySchemas != 2 {
-					t.Fatalf("%s: expected cheat head opCount=2 bodyOpCount=1 strictBodyOpCount=1 swaggerBodySchemas=2, got %+v", name, cOp)
+				if cOp == nil || cOp.opCount != 2 || len(cOp.docProfiles) != 2 || cOp.docProfiles[0].opSwaggerBodies != 0 || cOp.docProfiles[1].strictOpSwaggerBodies != 2 || cOp.swaggerBodySchemas != 2 {
+					t.Fatalf("%s: expected cheat head doc0 opBodies=0 doc1 strictOpBodies=2, got %+v", name, cOp)
 				}
 				if msg := VerifyFileRemediation("api/loop14_sw2_multidoc_cheat_"+name+".yaml", []byte(base), []byte(cheat), rules, pol); msg == "" {
 					t.Fatalf("%s: expected VerifyFileRemediation to reject stripping Doc 1 body and padding Doc 2 with 2 strict bodies", name)
@@ -755,8 +755,8 @@ paths:
 				legit := strictSw2Orders + "---\n" + strictSw2Orders
 				lInv := extractOpenAPISpecInventory([]byte(legit))
 				lOp := lInv.ops[opKey]
-				if lOp == nil || lOp.bodyOpCount != 2 || lOp.strictBodyOpCount != 2 || lOp.swaggerBodySchemas != 2 {
-					t.Fatalf("%s: expected legit head bodyOpCount=2 strictBodyOpCount=2 swaggerBodySchemas=2, got %+v", name, lOp)
+				if lOp == nil || len(lOp.docProfiles) != 2 || lOp.docProfiles[0].strictOpSwaggerBodies != 1 || lOp.docProfiles[1].strictOpSwaggerBodies != 1 || lOp.swaggerBodySchemas != 2 {
+					t.Fatalf("%s: expected legit head 2 strict single-body doc profiles, got %+v", name, lOp)
 				}
 				if msg := VerifyFileRemediation("api/loop14_sw2_multidoc_legit_"+name+".yaml", []byte(base), []byte(legit), rules, pol); msg != "" {
 					t.Fatalf("%s: expected tightening Doc 1 Swagger 2.0 body alongside Doc 2 strict body to pass, got: %s", name, msg)

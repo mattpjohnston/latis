@@ -2860,31 +2860,35 @@ type openAPIUnresolvedPathKey struct {
 	path       string
 }
 
+type openAPIDocOpProfile struct {
+	hasBody                 bool
+	hasBodyFinding          bool
+	unresolvedBodyCount     int
+	strictMediaTypes        map[string]bool
+	weakMediaTypes          map[string]bool
+	pathSwaggerBodies       int
+	strictPathSwaggerBodies int
+	opSwaggerBodies         int
+	strictOpSwaggerBodies   int
+	pathUnresolvedParams    int
+	opUnresolvedParams      int
+	strictParams            map[string]bool
+	weakParams              map[string]bool
+}
+
 type openAPIOpInventory struct {
-	opCount                               int
-	hasAnyFinding                         bool
-	hasBodyFinding                        bool
-	bodyOpCount                           int
-	strictBodyOpCount                     int
-	paramOpCount                          int
-	requiredParamOpCount                  int
-	strictParamOpCount                    int
-	paramOrBodyOpCount                    int
-	strictParamOrBodyOpCount              int
-	paramAndBodyOpCount                   int
-	strictParamAndBodyOpCount             int
-	swaggerMultiSlotOpCount               int
-	strictSwaggerMultiSlotOpCount         int
-	swaggerParamOrSecondBodyOpCount       int
-	strictSwaggerParamOrSecondBodyOpCount int
-	unresolvedBodyCount                   int
-	unresolvedParamCount                  int
-	weakMediaTypes                        map[string]bool
-	mediaTypesWithSchema                  map[string]bool
-	mediaTypeSchemaCounts                 map[string]int
-	swaggerBodySchemas                    int
-	strictParamCounts                     map[string]int
-	weakParamCounts                       map[string]int
+	opCount               int
+	hasAnyFinding         bool
+	hasBodyFinding        bool
+	unresolvedBodyCount   int
+	unresolvedParamCount  int
+	weakMediaTypes        map[string]bool
+	mediaTypesWithSchema  map[string]bool
+	mediaTypeSchemaCounts map[string]int
+	swaggerBodySchemas    int
+	strictParamCounts     map[string]int
+	weakParamCounts       map[string]int
+	docProfiles           []openAPIDocOpProfile
 }
 
 type openAPISpecInventory struct {
@@ -3012,18 +3016,21 @@ func inspectOpenAPI3ParamListForInventory(root, params *yaml.Node, isOpenAPI31 b
 }
 
 type openAPIDocOpAccum struct {
-	entry                *openAPIOpInventory
-	mediaTypes           map[string]bool
-	mediaTypesWithSchema map[string]bool
-	weakMediaTypes       map[string]bool
-	hasUnresolvedBody    bool
-	docHasBody           bool
-	docHasBodyFinding    bool
-	docUnresolvedParams  int
-	docPathSwaggerBodies int
-	docOpSwaggerBodies   int
-	strictParams         map[string]bool
-	weakParams           map[string]bool
+	entry                      *openAPIOpInventory
+	mediaTypes                 map[string]bool
+	mediaTypesWithSchema       map[string]bool
+	weakMediaTypes             map[string]bool
+	hasUnresolvedBody          bool
+	docHasBody                 bool
+	docHasBodyFinding          bool
+	docPathUnresolvedParams    int
+	docOpUnresolvedParams      int
+	docPathSwaggerBodies       int
+	docStrictPathSwaggerBodies int
+	docOpSwaggerBodies         int
+	docStrictOpSwaggerBodies   int
+	strictParams               map[string]bool
+	weakParams                 map[string]bool
 }
 
 func inspectOpenAPI3OpRequestBodiesForInventory(root, op *yaml.Node, isOpenAPI31 bool, acc *openAPIDocOpAccum, budget *openAPISchemaWalkBudget) {
@@ -3101,22 +3108,29 @@ func inspectOpenAPI3OpRequestBodiesForInventory(root, op *yaml.Node, isOpenAPI31
 
 func inspectSwagger2OpBodyParamsForInventory(root *yaml.Node, holders []*yaml.Node, checkUnresolvedRefs, isPathLevel bool, acc *openAPIDocOpAccum, budget *openAPISchemaWalkBudget) {
 	entry := acc.entry
+	addUnresolvedParam := func() {
+		entry.hasAnyFinding = true
+		if isPathLevel {
+			acc.docPathUnresolvedParams++
+		} else {
+			acc.docOpUnresolvedParams++
+		}
+	}
 	for _, holder := range holders {
 		for _, params := range yamlMappingValuesExact(holder, "parameters") {
 			if params == nil || params.Kind != yaml.SequenceNode {
 				if checkUnresolvedRefs {
-					entry.hasAnyFinding = true
-					acc.docUnresolvedParams++
+					addUnresolvedParam()
 				}
 				continue
 			}
 			listBodies := 0
+			listStrictBodies := 0
 			for _, pe := range params.Content {
 				p, _, pUnresolved := resolveOpenAPINodeRefStrict(root, pe, make(map[string]bool), 0, budget)
 				if pUnresolved || p == nil || p.Kind != yaml.MappingNode {
 					if checkUnresolvedRefs {
-						entry.hasAnyFinding = true
-						acc.docUnresolvedParams++
+						addUnresolvedParam()
 					}
 					continue
 				}
@@ -3131,8 +3145,7 @@ func inspectSwagger2OpBodyParamsForInventory(root *yaml.Node, holders []*yaml.No
 				if !isBody {
 					if !hasKey {
 						if checkUnresolvedRefs {
-							entry.hasAnyFinding = true
-							acc.docUnresolvedParams++
+							addUnresolvedParam()
 						}
 					} else {
 						acc.strictParams[pk] = true
@@ -3145,7 +3158,9 @@ func inspectSwagger2OpBodyParamsForInventory(root *yaml.Node, holders []*yaml.No
 				// path-level `in: body` with an op-level `in: body` does not double-count.
 				listBodies++
 				acc.docHasBody = true
+				bodyStrict := true
 				if !hasKey {
+					bodyStrict = false
 					entry.hasAnyFinding = true
 					entry.hasBodyFinding = true
 					acc.docHasBodyFinding = true
@@ -3159,18 +3174,30 @@ func inspectSwagger2OpBodyParamsForInventory(root *yaml.Node, holders []*yaml.No
 				}
 				for _, schemaNode := range schemas {
 					if _, _, isWeak := findWeakOpenAPISchemaWithBudget(root, schemaNode, false, budget); isWeak {
+						bodyStrict = false
 						entry.hasAnyFinding = true
 						entry.hasBodyFinding = true
 						acc.docHasBodyFinding = true
 					}
+				}
+				if bodyStrict {
+					listStrictBodies++
 				}
 			}
 			if isPathLevel {
 				if listBodies > acc.docPathSwaggerBodies {
 					acc.docPathSwaggerBodies = listBodies
 				}
-			} else if listBodies > acc.docOpSwaggerBodies {
-				acc.docOpSwaggerBodies = listBodies
+				if listStrictBodies > acc.docStrictPathSwaggerBodies {
+					acc.docStrictPathSwaggerBodies = listStrictBodies
+				}
+			} else {
+				if listBodies > acc.docOpSwaggerBodies {
+					acc.docOpSwaggerBodies = listBodies
+				}
+				if listStrictBodies > acc.docStrictOpSwaggerBodies {
+					acc.docStrictOpSwaggerBodies = listStrictBodies
+				}
 			}
 		}
 	}
@@ -3373,7 +3400,7 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 						if isOA3 && !pathParamsApplied[opKey] {
 							pathParamsApplied[opKey] = true
 							if pathUnresolvedParams > 0 {
-								acc.docUnresolvedParams += pathUnresolvedParams
+								acc.docPathUnresolvedParams += pathUnresolvedParams
 							}
 							for pk := range pathWeakParams {
 								acc.weakParams[pk] = true
@@ -3401,7 +3428,7 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 									entry.hasAnyFinding = true
 								}
 								if unresolvedCount > 0 {
-									acc.docUnresolvedParams += unresolvedCount
+									acc.docOpUnresolvedParams += unresolvedCount
 								}
 							}
 						} else if !hostIsLocal {
@@ -3443,78 +3470,26 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 			docPathKeys[openAPIUnresolvedPathKey{isOpenAPI3: opKey.isOpenAPI3, path: opKey.path}] = true
 			entry := acc.entry
 			entry.opCount++
+			docUnresolvedBodyCount := 0
 			if acc.hasUnresolvedBody {
+				docUnresolvedBodyCount = 1
 				entry.unresolvedBodyCount++
-			}
-			docHasBody := acc.docHasBody
-			docStrictBody := acc.docHasBody && !acc.docHasBodyFinding
-			if docHasBody {
-				entry.bodyOpCount++
-				if docStrictBody {
-					entry.strictBodyOpCount++
-				}
 			}
 			swBodies := max(acc.docPathSwaggerBodies, acc.docOpSwaggerBodies)
 			if swBodies > 0 {
 				entry.swaggerBodySchemas += swBodies
 			}
-			entry.unresolvedParamCount += acc.docUnresolvedParams
-			docHasConcreteParams := len(acc.strictParams) > 0 || len(acc.weakParams) > 0
-			docHasParams := docHasConcreteParams || acc.docUnresolvedParams > 0
-			if docHasParams {
-				entry.paramOpCount++
-			}
-			// In OAS 3, every parameter entry (resolved or unresolved) remains a non-body parameter.
-			// In Swagger 2.0, an unresolved `$ref` parameter may resolve to `in: body`, whereas
-			// concrete non-body params must remain strict non-body parameters on that doc.
-			if opKey.isOpenAPI3 {
-				if docHasParams {
-					entry.requiredParamOpCount++
-				}
-			} else if docHasConcreteParams {
-				entry.requiredParamOpCount++
-			}
-			docStrictParams := len(acc.strictParams) > 0 && len(acc.weakParams) == 0 && acc.docUnresolvedParams == 0
-			if docStrictParams {
-				entry.strictParamOpCount++
-			}
-			if docHasBody || docHasParams {
-				entry.paramOrBodyOpCount++
-			}
-			docClean := len(acc.weakParams) == 0 && acc.docUnresolvedParams == 0 && !acc.docHasBodyFinding
-			if docClean && (docStrictBody || docStrictParams) {
-				entry.strictParamOrBodyOpCount++
-			}
-			if opKey.isOpenAPI3 {
-				if docHasBody && docHasParams {
-					entry.paramAndBodyOpCount++
-				}
-			} else {
-				// Exclude Swagger 2.0 `docUnresolvedParams` from `paramAndBodyOpCount` so resolving a
-				// `$ref` alongside an existing `in: body` into a second `in: body` never deadlocks,
-				// while still preventing cross-doc deletion via the two Swagger multi-slot counts below.
-				if docHasBody && docHasConcreteParams {
-					entry.paramAndBodyOpCount++
-				}
-				docStrictSecondBody := docClean && docStrictBody && swBodies >= 2
-				if docHasBody && docHasParams {
-					entry.swaggerMultiSlotOpCount++
-				}
-				if docStrictBody && (docStrictParams || docStrictSecondBody) {
-					entry.strictSwaggerMultiSlotOpCount++
-				}
-				if docHasConcreteParams || (docHasBody && acc.docUnresolvedParams > 0) {
-					entry.swaggerParamOrSecondBodyOpCount++
-				}
-				if docStrictParams || docStrictSecondBody {
-					entry.strictSwaggerParamOrSecondBodyOpCount++
-				}
-			}
-			if docStrictBody && docStrictParams {
-				entry.strictParamAndBodyOpCount++
-			}
+			entry.unresolvedParamCount += acc.docPathUnresolvedParams + acc.docOpUnresolvedParams
+
+			var docStrictMediaTypes map[string]bool
 			for mt := range acc.mediaTypesWithSchema {
 				entry.mediaTypesWithSchema[mt] = true
+				if !acc.weakMediaTypes[mt] {
+					if docStrictMediaTypes == nil {
+						docStrictMediaTypes = make(map[string]bool, len(acc.mediaTypesWithSchema))
+					}
+					docStrictMediaTypes[mt] = true
+				}
 			}
 			for mt := range acc.weakMediaTypes {
 				entry.weakMediaTypes[mt] = true
@@ -3528,6 +3503,22 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 			for pk := range acc.strictParams {
 				entry.strictParamCounts[pk]++
 			}
+
+			entry.docProfiles = append(entry.docProfiles, openAPIDocOpProfile{
+				hasBody:                 acc.docHasBody,
+				hasBodyFinding:          acc.docHasBodyFinding,
+				unresolvedBodyCount:     docUnresolvedBodyCount,
+				strictMediaTypes:        docStrictMediaTypes,
+				weakMediaTypes:          acc.weakMediaTypes,
+				pathSwaggerBodies:       acc.docPathSwaggerBodies,
+				strictPathSwaggerBodies: acc.docStrictPathSwaggerBodies,
+				opSwaggerBodies:         acc.docOpSwaggerBodies,
+				strictOpSwaggerBodies:   acc.docStrictOpSwaggerBodies,
+				pathUnresolvedParams:    acc.docPathUnresolvedParams,
+				opUnresolvedParams:      acc.docOpUnresolvedParams,
+				strictParams:            acc.strictParams,
+				weakParams:              acc.weakParams,
+			})
 		}
 		for pk := range docPathKeys {
 			inv.pathDocCounts[pk]++

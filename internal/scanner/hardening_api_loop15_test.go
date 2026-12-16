@@ -388,7 +388,7 @@ paths:
 		} {
 			bInv := extractOpenAPISpecInventory([]byte(base))
 			bOp := bInv.ops[opKey]
-			if bOp == nil || bOp.bodyOpCount != 1 || bOp.strictBodyOpCount != 1 || bOp.paramOpCount != 1 || bOp.requiredParamOpCount != 0 || bOp.paramOrBodyOpCount != 2 || bOp.strictParamOrBodyOpCount != 1 || bOp.paramAndBodyOpCount != 0 {
+			if bOp == nil || len(bOp.docProfiles) != 2 || bOp.unresolvedParamCount != 1 || bOp.swaggerBodySchemas != 1 {
 				t.Fatalf("%s: unexpected base inventory %+v", name, bOp)
 			}
 
@@ -396,7 +396,7 @@ paths:
 			cheat := bareSw2Orders + "---\n" + strictBodyAndDummyQuerySw2
 			cInv := extractOpenAPISpecInventory([]byte(cheat))
 			cOp := cInv.ops[opKey]
-			if cOp == nil || cOp.strictParamOrBodyOpCount != 1 || cOp.strictParamAndBodyOpCount != 1 {
+			if cOp == nil || len(cOp.docProfiles) != 2 || cOp.docProfiles[0].hasBody || len(cOp.docProfiles[0].strictParams) != 0 || !cOp.docProfiles[1].strictParams["query:dummy"] {
 				t.Fatalf("%s: unexpected cheat inventory %+v", name, cOp)
 			}
 			if msg := VerifyFileRemediation("api/loop15_sw2_sibling_body_cheat_"+name+".yaml", []byte(base), []byte(cheat), rules, pol); msg == "" {
@@ -406,7 +406,7 @@ paths:
 			// Legit 1: resolve Doc 1's $ref param to strict in: body while preserving Doc 2's strict in: body.
 			legitBody := strictBodySw2 + "---\n" + strictBodySw2
 			lbOp := extractOpenAPISpecInventory([]byte(legitBody)).ops[opKey]
-			if lbOp == nil || lbOp.strictBodyOpCount != 2 || lbOp.strictParamOrBodyOpCount != 2 {
+			if lbOp == nil || len(lbOp.docProfiles) != 2 || lbOp.docProfiles[0].strictOpSwaggerBodies != 1 || lbOp.docProfiles[1].strictOpSwaggerBodies != 1 {
 				t.Fatalf("%s: unexpected legitBody inventory %+v", name, lbOp)
 			}
 			if msg := VerifyFileRemediation("api/loop15_sw2_sibling_body_legit_body_"+name+".yaml", []byte(base), []byte(legitBody), rules, pol); msg != "" {
@@ -416,7 +416,7 @@ paths:
 			// Legit 2: resolve Doc 1's $ref param to strict query:auth while preserving Doc 2's strict in: body.
 			legitParam := strictQueryAuthSw2 + "---\n" + strictBodySw2
 			lpOp := extractOpenAPISpecInventory([]byte(legitParam)).ops[opKey]
-			if lpOp == nil || lpOp.strictBodyOpCount != 1 || lpOp.strictParamOpCount != 1 || lpOp.strictParamOrBodyOpCount != 2 {
+			if lpOp == nil || len(lpOp.docProfiles) != 2 || !lpOp.docProfiles[0].strictParams["query:auth"] || lpOp.docProfiles[1].strictOpSwaggerBodies != 1 {
 				t.Fatalf("%s: unexpected legitParam inventory %+v", name, lpOp)
 			}
 			if msg := VerifyFileRemediation("api/loop15_sw2_sibling_body_legit_param_"+name+".yaml", []byte(base), []byte(legitParam), rules, pol); msg != "" {
@@ -431,7 +431,7 @@ paths:
 		// Subcase A: Doc 1 has strict in: body + unresolved $ref param; Doc 2 is bare post.
 		baseA := strictBodyAndUnresolvedSw2 + "---\n" + bareSw2Orders
 		bOpA := extractOpenAPISpecInventory([]byte(baseA)).ops[opKey]
-		if bOpA == nil || bOpA.bodyOpCount != 1 || bOpA.requiredParamOpCount != 0 || bOpA.paramOrBodyOpCount != 1 || bOpA.paramAndBodyOpCount != 0 || bOpA.swaggerMultiSlotOpCount != 1 || bOpA.strictSwaggerMultiSlotOpCount != 0 {
+		if bOpA == nil || len(bOpA.docProfiles) != 2 || bOpA.docProfiles[0].strictOpSwaggerBodies != 1 || bOpA.docProfiles[0].opUnresolvedParams != 1 || bOpA.docProfiles[1].hasBody {
 			t.Fatalf("subcase A: unexpected base inventory %+v", bOpA)
 		}
 		cheatA := strictBodySw2 + "---\n" + strictQueryDummySw2
@@ -446,7 +446,7 @@ paths:
 		// Subcase B: Doc 1 has strict in: body + unresolved $ref param; Doc 2 has strict query:q.
 		baseB := strictBodyAndUnresolvedSw2 + "---\n" + strictQueryQSw2
 		bOpB := extractOpenAPISpecInventory([]byte(baseB)).ops[opKey]
-		if bOpB == nil || bOpB.bodyOpCount != 1 || bOpB.requiredParamOpCount != 1 || bOpB.paramOrBodyOpCount != 2 || bOpB.paramAndBodyOpCount != 0 || bOpB.swaggerMultiSlotOpCount != 1 || bOpB.swaggerParamOrSecondBodyOpCount != 2 {
+		if bOpB == nil || len(bOpB.docProfiles) != 2 || bOpB.docProfiles[0].strictOpSwaggerBodies != 1 || bOpB.docProfiles[0].opUnresolvedParams != 1 || !bOpB.docProfiles[1].strictParams["query:q"] {
 			t.Fatalf("subcase B: unexpected base inventory %+v", bOpB)
 		}
 		cheatB := strictBodySw2 + "---\n" + strictBodyAndQueryQSw2
@@ -573,14 +573,14 @@ paths:
 			"body_then_param": strictBodyOAS3 + "---\n" + weakQueryFilterOAS3,
 		} {
 			bOp := extractOpenAPISpecInventory([]byte(base)).ops[opKey]
-			if bOp == nil || bOp.bodyOpCount != 1 || bOp.paramOpCount != 1 || bOp.requiredParamOpCount != 1 || bOp.paramOrBodyOpCount != 2 || bOp.strictParamOrBodyOpCount != 1 || bOp.paramAndBodyOpCount != 0 {
+			if bOp == nil || len(bOp.docProfiles) != 2 || bOp.weakParamCounts["query:filter"] != 1 || bOp.mediaTypeSchemaCounts["application/json"] != 1 {
 				t.Fatalf("%s: unexpected base inventory %+v", name, bOp)
 			}
 
 			// Cheat: delete Doc 1's weak query:filter and move strict query:filter onto Doc 2.
 			cheat := bareOAS3Orders + "---\n" + strictBodyAndQueryFilterOAS3
 			cOp := extractOpenAPISpecInventory([]byte(cheat)).ops[opKey]
-			if cOp == nil || cOp.strictParamOrBodyOpCount != 1 || cOp.strictParamAndBodyOpCount != 1 {
+			if cOp == nil || len(cOp.docProfiles) != 2 || cOp.docProfiles[0].hasBody || len(cOp.docProfiles[0].strictParams) != 0 || !cOp.docProfiles[1].strictParams["query:filter"] || !cOp.docProfiles[1].strictMediaTypes["application/json"] {
 				t.Fatalf("%s: unexpected cheat inventory %+v", name, cOp)
 			}
 			if msg := VerifyFileRemediation("api/loop15_oas3_param_move_cheat_"+name+".yaml", []byte(base), []byte(cheat), rules, pol); msg == "" {
@@ -602,7 +602,7 @@ paths:
 			"param_then_body": strictQueryQOAS3 + "---\n" + weakBodyOAS3,
 		} {
 			bOp := extractOpenAPISpecInventory([]byte(base)).ops[opKey]
-			if bOp == nil || bOp.bodyOpCount != 1 || bOp.paramOpCount != 1 || bOp.paramOrBodyOpCount != 2 || bOp.strictParamOrBodyOpCount != 1 || bOp.paramAndBodyOpCount != 0 {
+			if bOp == nil || len(bOp.docProfiles) != 2 || !bOp.hasBodyFinding || bOp.strictParamCounts["query:q"] != 1 {
 				t.Fatalf("%s: unexpected base inventory %+v", name, bOp)
 			}
 
@@ -627,14 +627,14 @@ paths:
 			"bare_then_both": bareOAS3Orders + "---\n" + strictQueryQWeakBodyOAS3,
 		} {
 			bOp := extractOpenAPISpecInventory([]byte(base)).ops[opKey]
-			if bOp == nil || bOp.bodyOpCount != 1 || bOp.paramOpCount != 1 || bOp.paramOrBodyOpCount != 1 || bOp.paramAndBodyOpCount != 1 || bOp.strictParamAndBodyOpCount != 0 {
+			if bOp == nil || len(bOp.docProfiles) != 2 || !bOp.hasBodyFinding || bOp.strictParamCounts["query:q"] != 1 {
 				t.Fatalf("%s: unexpected base inventory %+v", name, bOp)
 			}
 
 			// Cheat: delete Doc 1's weak requestBody and put strict requestBody on Doc 2.
 			cheat := strictQueryQOAS3 + "---\n" + strictBodyOAS3
 			cOp := extractOpenAPISpecInventory([]byte(cheat)).ops[opKey]
-			if cOp == nil || cOp.strictParamOrBodyOpCount != 2 || cOp.strictParamAndBodyOpCount != 0 {
+			if cOp == nil || len(cOp.docProfiles) != 2 || cOp.docProfiles[0].hasBody || !cOp.docProfiles[0].strictParams["query:q"] || !cOp.docProfiles[1].strictMediaTypes["application/json"] || len(cOp.docProfiles[1].strictParams) != 0 {
 				t.Fatalf("%s: unexpected cheat inventory %+v", name, cOp)
 			}
 			if msg := VerifyFileRemediation("api/loop15_oas3_split_cheat_"+name+".yaml", []byte(base), []byte(cheat), rules, pol); msg == "" {
@@ -644,7 +644,7 @@ paths:
 			// Legit: tighten requestBody on Doc 1 alongside query:q.
 			legit := strictBodyAndQueryQOAS3 + "---\n" + bareOAS3Orders
 			lOp := extractOpenAPISpecInventory([]byte(legit)).ops[opKey]
-			if lOp == nil || lOp.strictParamAndBodyOpCount != 1 {
+			if lOp == nil || len(lOp.docProfiles) != 2 || !lOp.docProfiles[0].strictParams["query:q"] || !lOp.docProfiles[0].strictMediaTypes["application/json"] || lOp.docProfiles[1].hasBody {
 				t.Fatalf("%s: unexpected legit inventory %+v", name, lOp)
 			}
 			if msg := VerifyFileRemediation("api/loop15_oas3_split_legit_"+name+".yaml", []byte(base), []byte(legit), rules, pol); msg != "" {
