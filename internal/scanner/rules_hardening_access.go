@@ -734,6 +734,26 @@ func hclResolveScopeValSteps(cur hclLocalVal, parentNode *gotreesitter.Node, sta
 					cur.hasStr = false
 				}
 			}
+		} else if !cur.hasRawAny && cur.objVal != nil {
+			var meta hclAnyMeta
+			if anyVal, resolved, ok := hclLocalValToAnyWithMeta(cur, 0, scope.visits, &meta); ok {
+				if meta.hasDupKeys {
+					inheritDupKeys = true
+				}
+				if meta.hadDirective {
+					inheritHadDirective = true
+				}
+				if meta.unverifiedBranches {
+					inheritUnverified = true
+				}
+				if _, isMap := anyVal.(map[string]any); isMap {
+					cur.rawAny = anyVal
+					cur.hasRawAny = true
+					cur.fullyResolved = cur.fullyResolved && resolved
+				}
+			} else if meta.unverifiedBranches {
+				inheritUnverified = true
+			}
 		}
 		var extraVariants []hclJSONVariant
 		for _, cand := range altCandidates {
@@ -786,6 +806,18 @@ func hclResolveScopeValDepth(expr *gotreesitter.Node, lang *gotreesitter.Languag
 		return hclLocalVal{}, false
 	}
 	n := hclUnwrapExpr(expr, lang)
+	if n == nil || n.HasError() {
+		return hclLocalVal{}, false
+	}
+	if inner, ok := hclTemplateSingleInterpExpr(n, lang, src); ok {
+		n = hclUnwrapExpr(inner, lang)
+		if n == nil || n.HasError() {
+			return hclLocalVal{}, false
+		}
+	}
+	for n != nil && n.Type(lang) == "parenthesized_expression" && n.NamedChildCount() == 1 {
+		n = hclUnwrapExpr(n.NamedChild(0), lang)
+	}
 	if n == nil || n.HasError() || n.Type(lang) != "expression" || n.NamedChildCount() < 2 {
 		return hclLocalVal{}, false
 	}
@@ -1119,7 +1151,13 @@ func hclEvalLocalExpr(expr *gotreesitter.Node, lang *gotreesitter.Language, src 
 			for _, p := range parsed {
 				pr, pu := countAnyResolutionStats(p.doc, 0, statsVisits)
 				if *statsVisits > maxScannerYAMLNodeVisits {
-					return hclLocalVal{}, false
+					return hclLocalVal{
+						unverifiedBranches: true,
+						hadDirective:       true,
+						fullyResolved:      false,
+						resolvedNodes:      1,
+						unresolvedNodes:    1,
+					}, true
 				}
 				resNodes = saturatingAddHCLNodes(resNodes, pr)
 				unresNodes = saturatingAddHCLNodes(unresNodes, pu)
@@ -1157,6 +1195,17 @@ func hclEvalLocalExpr(expr *gotreesitter.Node, lang *gotreesitter.Language, src 
 	}
 	if lv, ok := hclResolveScopeVal(n, lang, src, scope); ok {
 		return lv, true
+	}
+	if subTmpl, _ := hclExprTemplateNode(n, lang); subTmpl != nil {
+		if rendered, _, hadDir, unv, ok := hclRenderTemplatePassesInScopeDepth(n, lang, src, scope, false, 0); ok && len(rendered) == 1 && !hadDir && !unv && !isTFInterpString(rendered[0]) && len(rendered[0]) <= 16384 {
+			return hclLocalVal{
+				hasStr:          true,
+				str:             rendered[0],
+				fullyResolved:   true,
+				resolvedNodes:   2,
+				unresolvedNodes: 0,
+			}, true
+		}
 	}
 	if n.Type(lang) == "function_call" {
 		var fnName string
@@ -1198,13 +1247,25 @@ func hclEvalLocalExpr(expr *gotreesitter.Node, lang *gotreesitter.Language, src 
 					}
 					resNodes, unresNodes := countAnyResolutionStats(anyVal, 0, statsVisits)
 					if *statsVisits > maxScannerYAMLNodeVisits {
-						return hclLocalVal{}, false
+						return hclLocalVal{
+							unverifiedBranches: true,
+							hadDirective:       true,
+							fullyResolved:      false,
+							resolvedNodes:      1,
+							unresolvedNodes:    1,
+						}, true
 					}
 					resNodes = saturatingAddHCLNodes(1, resNodes)
 					for _, extra := range meta.extraDocs {
 						er, eu := countAnyResolutionStats(extra.doc, 0, statsVisits)
 						if *statsVisits > maxScannerYAMLNodeVisits {
-							return hclLocalVal{}, false
+							return hclLocalVal{
+								unverifiedBranches: true,
+								hadDirective:       true,
+								fullyResolved:      false,
+								resolvedNodes:      1,
+								unresolvedNodes:    1,
+							}, true
 						}
 						resNodes = saturatingAddHCLNodes(resNodes, er)
 						unresNodes = saturatingAddHCLNodes(unresNodes, eu)
@@ -1407,7 +1468,14 @@ func hclExprResolveStringInScope(expr *gotreesitter.Node, lang *gotreesitter.Lan
 	if s, ok := hclExprStaticString(expr, lang, src); ok {
 		return s, true
 	}
-	if v, found := hclResolveScopeVal(expr, lang, src, scope); found {
+	target := expr
+	if inner, ok := hclTemplateSingleInterpExpr(expr, lang, src); ok {
+		if s, okS := hclExprStaticString(inner, lang, src); okS {
+			return s, true
+		}
+		target = inner
+	}
+	if v, found := hclResolveScopeVal(target, lang, src, scope); found {
 		if v.hasDupKeys || v.unverifiedBranches || len(v.rawAnyVariants) > 0 {
 			return "", false
 		}
@@ -2612,35 +2680,41 @@ func hclTemplateForBodyNodes(forNode *gotreesitter.Node, lang *gotreesitter.Lang
 	return body
 }
 
-func hclTemplateSingleInterpExpr(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (*gotreesitter.Node, bool) {
+const maxHCLSingleInterpDepth = 16
+
+func hclExprTemplateNode(expr *gotreesitter.Node, lang *gotreesitter.Language) (*gotreesitter.Node, bool) {
 	n := hclUnwrapExpr(expr, lang)
+	for n != nil && n.Type(lang) == "parenthesized_expression" && n.NamedChildCount() == 1 {
+		n = hclUnwrapExpr(n.NamedChild(0), lang)
+	}
 	if n == nil || n.HasError() {
 		return nil, false
 	}
-	var tmpl *gotreesitter.Node
-	isHeredoc := false
 	switch n.Type(lang) {
 	case "literal_value":
 		if n.NamedChildCount() == 1 && n.NamedChild(0).Type(lang) == "string_lit" {
-			tmpl = n.NamedChild(0)
+			return n.NamedChild(0), false
 		}
 	case "string_lit", "quoted_template":
-		tmpl = n
+		return n, false
 	case "heredoc_template":
-		tmpl = n
-		isHeredoc = true
+		return n, true
 	case "template_expr":
 		if n.NamedChildCount() == 1 {
 			ch := n.NamedChild(0)
 			switch ch.Type(lang) {
 			case "quoted_template", "string_lit":
-				tmpl = ch
+				return ch, false
 			case "heredoc_template":
-				tmpl = ch
-				isHeredoc = true
+				return ch, true
 			}
 		}
 	}
+	return nil, false
+}
+
+func hclTemplateSingleInterpStep(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (*gotreesitter.Node, bool) {
+	tmpl, isHeredoc := hclExprTemplateNode(expr, lang)
 	if tmpl == nil || tmpl.HasError() {
 		return nil, false
 	}
@@ -2680,6 +2754,31 @@ func hclTemplateSingleInterpExpr(expr *gotreesitter.Node, lang *gotreesitter.Lan
 		return nil, false
 	}
 	return interpExpr, true
+}
+
+func hclTemplateSingleInterpExprBounded(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (*gotreesitter.Node, bool, bool) {
+	cur := expr
+	peeled := false
+	for depth := 0; depth < maxHCLSingleInterpDepth; depth++ {
+		next, ok := hclTemplateSingleInterpStep(cur, lang, src)
+		if !ok {
+			break
+		}
+		cur = next
+		peeled = true
+	}
+	if !peeled {
+		return nil, false, false
+	}
+	if _, stillWrapped := hclTemplateSingleInterpStep(cur, lang, src); stillWrapped {
+		return nil, false, true
+	}
+	return cur, true, false
+}
+
+func hclTemplateSingleInterpExpr(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (*gotreesitter.Node, bool) {
+	inner, ok, _ := hclTemplateSingleInterpExprBounded(expr, lang, src)
+	return inner, ok
 }
 
 func hclExprIsJSONEncodeCall(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
@@ -2741,6 +2840,9 @@ func hclTemplateNodesSafeInJSONString(nodes []*gotreesitter.Node, lang *gotreesi
 		case "template_interpolation":
 			innerExpr := hclTemplateInterpExpr(n, lang)
 			if innerExpr != nil {
+				if _, _, depthExceeded := hclTemplateSingleInterpExprBounded(innerExpr, lang, src); depthExceeded {
+					return false
+				}
 				if lv, found := hclResolveScopeVal(innerExpr, lang, src, scope); found {
 					if lv.hasDupKeys || lv.unverifiedBranches || lv.hasRawAny || len(lv.rawAnyVariants) > 0 {
 						return false
@@ -2748,6 +2850,14 @@ func hclTemplateNodesSafeInJSONString(nodes []*gotreesitter.Node, lang *gotreesi
 				}
 				if s, resolved := hclExprResolveStringInScope(innerExpr, lang, src, scope); resolved && !isTFInterpString(s) {
 					if !hclStringSafeInJSONString(s) {
+						return false
+					}
+				} else if subTmpl, _ := hclExprTemplateNode(innerExpr, lang); subTmpl != nil {
+					if depth >= maxHCLSingleInterpDepth {
+						return false
+					}
+					subVars, _, subDir, subUnv, subOK := hclRenderTemplatePassesInScopeDepth(innerExpr, lang, src, scope, false, depth+1)
+					if !subOK || subDir || subUnv || len(subVars) == 0 || !hclStringSafeInJSONString(subVars[0]) {
 						return false
 					}
 				}
@@ -3071,34 +3181,14 @@ const (
 )
 
 func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, forJSON bool) (variants []string, interpolated, hadDirective, unverifiedBranches, ok bool) {
-	n := hclUnwrapExpr(expr, lang)
-	if n == nil || n.HasError() {
-		return nil, false, false, false, false
+	return hclRenderTemplatePassesInScopeDepth(expr, lang, src, scope, forJSON, 0)
+}
+
+func hclRenderTemplatePassesInScopeDepth(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, forJSON bool, tmplDepth int) (variants []string, interpolated, hadDirective, unverifiedBranches, ok bool) {
+	if tmplDepth > maxHCLSingleInterpDepth {
+		return nil, true, false, true, false
 	}
-	var tmpl *gotreesitter.Node
-	isHeredoc := false
-	switch n.Type(lang) {
-	case "literal_value":
-		if n.NamedChildCount() == 1 && n.NamedChild(0).Type(lang) == "string_lit" {
-			tmpl = n.NamedChild(0)
-		}
-	case "string_lit", "quoted_template":
-		tmpl = n
-	case "heredoc_template":
-		tmpl = n
-		isHeredoc = true
-	case "template_expr":
-		if n.NamedChildCount() == 1 {
-			ch := n.NamedChild(0)
-			switch ch.Type(lang) {
-			case "quoted_template", "string_lit":
-				tmpl = ch
-			case "heredoc_template":
-				tmpl = ch
-				isHeredoc = true
-			}
-		}
-	}
+	tmpl, isHeredoc := hclExprTemplateNode(expr, lang)
 	if tmpl == nil || tmpl.HasError() {
 		return nil, false, false, false, false
 	}
@@ -3184,6 +3274,9 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 				}
 				innerExpr := hclTemplateInterpExpr(ch, lang)
 				if innerExpr != nil {
+					if _, _, depthExceeded := hclTemplateSingleInterpExprBounded(innerExpr, lang, src); depthExceeded {
+						passUnverified = true
+					}
 					if lv, found := hclResolveScopeVal(innerExpr, lang, src, scope); found {
 						if lv.unverifiedBranches {
 							passUnverified = true
@@ -3209,6 +3302,29 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 							inJSONString, jsonEscaped = updateJSONStringState(s, inJSONString, jsonEscaped)
 						}
 						return true
+					}
+					if subTmpl, _ := hclExprTemplateNode(innerExpr, lang); subTmpl != nil {
+						if tmplDepth >= maxHCLSingleInterpDepth {
+							passUnverified = true
+						} else {
+							subVars, _, subDir, subUnv, subOK := hclRenderTemplatePassesInScopeDepth(innerExpr, lang, src, scope, false, tmplDepth+1)
+							if subDir {
+								passDirective = true
+								if forJSON {
+									passUnverified = true
+								}
+							}
+							if subUnv {
+								passUnverified = true
+							}
+							if subOK && len(subVars) > 0 {
+								out.WriteString(subVars[0])
+								if forJSON {
+									inJSONString, jsonEscaped = updateJSONStringState(subVars[0], inJSONString, jsonEscaped)
+								}
+								return true
+							}
+						}
 					}
 				}
 				if forJSON && inJSONString && jsonEscaped {
@@ -3904,6 +4020,9 @@ func hclExprToAnyInScopeWithDup(expr *gotreesitter.Node, lang *gotreesitter.Lang
 
 func hclLocalValToAnyWithMeta(lv hclLocalVal, depth int, visits *int, meta *hclAnyMeta) (any, bool, bool) {
 	if depth > maxHardeningYAMLDepth {
+		if meta != nil {
+			meta.unverifiedBranches = true
+		}
 		return nil, false, false
 	}
 	if visits == nil {
@@ -3912,6 +4031,9 @@ func hclLocalValToAnyWithMeta(lv hclLocalVal, depth int, visits *int, meta *hclA
 	}
 	*visits++
 	if *visits > maxScannerYAMLNodeVisits {
+		if meta != nil {
+			meta.unverifiedBranches = true
+		}
 		return nil, false, false
 	}
 	if meta != nil {
@@ -3947,9 +4069,18 @@ func hclLocalValToAnyWithMeta(lv hclLocalVal, depth int, visits *int, meta *hclA
 		allRes := lv.fullyResolved
 		for _, item := range lv.listVals {
 			if *visits > maxScannerYAMLNodeVisits {
+				if meta != nil {
+					meta.unverifiedBranches = true
+				}
 				return nil, false, false
 			}
 			v, r, ok := hclLocalValToAnyWithMeta(item, depth+1, visits, meta)
+			if *visits > maxScannerYAMLNodeVisits {
+				if meta != nil {
+					meta.unverifiedBranches = true
+				}
+				return nil, false, false
+			}
 			if !ok {
 				allRes = false
 				arr = append(arr, hclInterpPlaceholder)
@@ -3966,9 +4097,18 @@ func hclLocalValToAnyWithMeta(lv hclLocalVal, depth int, visits *int, meta *hclA
 		allRes := lv.fullyResolved
 		for k, item := range lv.objVal {
 			if *visits > maxScannerYAMLNodeVisits {
+				if meta != nil {
+					meta.unverifiedBranches = true
+				}
 				return nil, false, false
 			}
 			v, r, ok := hclLocalValToAnyWithMeta(item, depth+1, visits, meta)
+			if *visits > maxScannerYAMLNodeVisits {
+				if meta != nil {
+					meta.unverifiedBranches = true
+				}
+				return nil, false, false
+			}
 			if !ok {
 				allRes = false
 				obj[k] = hclInterpPlaceholder
@@ -6610,8 +6750,9 @@ func evalCFNSGIngressRule(relPath, label string, lineNo, parentLine int, rule *y
 }
 
 type cfnIntrinsicMarker struct {
-	kind     string
-	template string
+	kind          string
+	template      string
+	rawSubPattern string
 }
 
 func isCFNIntrinsicTag(tag string) bool {
@@ -6656,56 +6797,86 @@ func substituteCFNSubVars(tmpl string, vars map[string]string) string {
 	return out.String()
 }
 
-func extractCFNSubTemplate(node *yaml.Node) (string, bool) {
+func cfnSubVarIntrinsicIsRefOrGetAtt(node *yaml.Node) bool {
+	node = resolveYAMLAlias(node)
+	if node == nil || cfnYAMLAccessIsNoValue(node) {
+		return false
+	}
+	if isCFNIntrinsicTag(node.Tag) {
+		kind := strings.TrimPrefix(node.Tag, "!")
+		return kind == "Ref" || kind == "GetAtt"
+	}
+	if isCFNIntrinsicMapNode(node) {
+		k := resolveYAMLAlias(node.Content[0])
+		if k != nil && k.Kind == yaml.ScalarNode {
+			return k.Value == "Ref" || k.Value == "Fn::GetAtt"
+		}
+	}
+	return false
+}
+
+func extractCFNSubTemplateDetailed(node *yaml.Node) (template, rawPattern string, ok bool) {
 	node = resolveYAMLAlias(node)
 	if node == nil {
-		return "", false
+		return "", "", false
 	}
 	switch node.Kind {
 	case yaml.ScalarNode:
 		if node.Tag == "!!null" {
-			return "", false
+			return "", "", false
 		}
-		return node.Value, true
+		return node.Value, "", true
 	case yaml.SequenceNode:
 		if len(node.Content) == 1 {
 			first := resolveYAMLAlias(node.Content[0])
 			if first != nil && first.Kind == yaml.ScalarNode && first.Tag != "!!null" {
-				return first.Value, true
+				return first.Value, "", true
 			}
-			return "", false
+			return "", "", false
 		}
 		if len(node.Content) != 2 {
-			return "", false
+			return "", "", false
 		}
 		first := resolveYAMLAlias(node.Content[0])
 		varMapNode := resolveYAMLAlias(node.Content[1])
 		if first == nil || first.Kind != yaml.ScalarNode || first.Tag == "!!null" {
-			return "", false
+			return "", "", false
 		}
 		if varMapNode == nil || varMapNode.Kind != yaml.MappingNode || yamlNodeHasDuplicateKeys(varMapNode) {
-			return "", false
+			return "", "", false
 		}
 		vars := make(map[string]string, len(varMapNode.Content)/2)
 		hasUnresolvedVar := false
+		hasUnsafeUnresolvedVar := false
 		for i := 0; i+1 < len(varMapNode.Content); i += 2 {
 			kNode := resolveYAMLAlias(varMapNode.Content[i])
 			vNode := resolveYAMLAlias(varMapNode.Content[i+1])
 			if kNode == nil || kNode.Kind != yaml.ScalarNode || kNode.Tag == "!!null" {
 				hasUnresolvedVar = true
+				hasUnsafeUnresolvedVar = true
 				continue
 			}
 			varName := strings.TrimSpace(kNode.Value)
 			if varName == "" {
 				hasUnresolvedVar = true
+				hasUnsafeUnresolvedVar = true
 				continue
 			}
-			if vNode == nil || isCFNIntrinsicTag(vNode.Tag) || isCFNIntrinsicMapNode(vNode) {
+			if vNode == nil {
 				hasUnresolvedVar = true
+				hasUnsafeUnresolvedVar = true
+				continue
+			}
+			if isCFNIntrinsicTag(vNode.Tag) || isCFNIntrinsicMapNode(vNode) {
+				hasUnresolvedVar = true
+				if !cfnSubVarIntrinsicIsRefOrGetAtt(vNode) {
+					hasUnsafeUnresolvedVar = true
+				}
 				continue
 			}
 			if vNode.Kind != yaml.ScalarNode || (vNode.Tag != "" && vNode.Tag != "!!str") {
 				hasUnresolvedVar = true
+				hasUnsafeUnresolvedVar = true
 				continue
 			}
 			vars[varName] = vNode.Value
@@ -6713,16 +6884,21 @@ func extractCFNSubTemplate(node *yaml.Node) (string, bool) {
 		substituted := substituteCFNSubVars(first.Value, vars)
 		if hasUnresolvedVar {
 			// If static variable substitution already yields an explicit wildcard, preserve it
-			// so downstream IAM wildcard checks still fire; otherwise fail closed.
+			// so downstream IAM wildcard checks still fire; otherwise fail closed for positive
+			// strict credit while preserving the scoped pattern for non-opaque sibling checks
+			// when unresolved values are standard Ref/GetAtt intrinsics.
 			if strings.TrimSpace(substituted) == "*" || isWildcardAllResourcesARN(substituted) {
-				return substituted, true
+				return substituted, "", true
 			}
-			return "", false
+			if !hasUnsafeUnresolvedVar {
+				return "", substituted, false
+			}
+			return "", "", false
 		}
-		return substituted, true
+		return substituted, "", true
 	case yaml.DocumentNode, yaml.MappingNode, yaml.AliasNode:
 	}
-	return "", false
+	return "", "", false
 }
 
 func extractCFNIntrinsicMarker(node *yaml.Node) cfnIntrinsicMarker {
@@ -6732,8 +6908,12 @@ func extractCFNIntrinsicMarker(node *yaml.Node) cfnIntrinsicMarker {
 	if isCFNIntrinsicTag(node.Tag) {
 		kind := strings.TrimPrefix(node.Tag, "!")
 		if kind == "Sub" {
-			if tmpl, ok := extractCFNSubTemplate(node); ok {
+			tmpl, rawPat, ok := extractCFNSubTemplateDetailed(node)
+			if ok {
 				return cfnIntrinsicMarker{kind: "Sub", template: tmpl}
+			}
+			if rawPat != "" {
+				return cfnIntrinsicMarker{kind: "Sub", rawSubPattern: rawPat}
 			}
 		}
 		return cfnIntrinsicMarker{kind: kind}
@@ -6743,8 +6923,12 @@ func extractCFNIntrinsicMarker(node *yaml.Node) cfnIntrinsicMarker {
 		v := resolveYAMLAlias(node.Content[1])
 		kind := strings.TrimPrefix(k.Value, "Fn::")
 		if k.Value == "Fn::Sub" {
-			if tmpl, ok := extractCFNSubTemplate(v); ok {
+			tmpl, rawPat, ok := extractCFNSubTemplateDetailed(v)
+			if ok {
 				return cfnIntrinsicMarker{kind: "Sub", template: tmpl}
+			}
+			if rawPat != "" {
+				return cfnIntrinsicMarker{kind: "Sub", rawSubPattern: rawPat}
 			}
 		}
 		return cfnIntrinsicMarker{kind: kind}
@@ -6872,7 +7056,7 @@ func cfnYAMLPolicyNodeHasIfStatement(stmtNode *yaml.Node) bool {
 	if _, _, _, isIf := cfnYAMLAccessExtractIf(stmtNode); isIf || cfnYAMLAccessIsNoValue(stmtNode) {
 		return true
 	}
-	if stmtNode.Kind == yaml.SequenceNode {
+	if stmtNode.Kind == yaml.SequenceNode && !isCFNIntrinsicTag(stmtNode.Tag) {
 		for _, elem := range stmtNode.Content {
 			el := resolveYAMLAlias(elem)
 			if el == nil {
@@ -6916,7 +7100,17 @@ func cfnIAMResourceElemIsOpaque(raw any) bool {
 	case string:
 		return strings.TrimSpace(v) == "" || isTFInterpString(v)
 	case cfnIntrinsicMarker:
-		return v.kind != "Sub" || !isScopedInterpolatedARN(v.template)
+		switch v.kind {
+		case "GetAtt":
+			return false
+		case "Sub":
+			if isScopedInterpolatedARN(v.template) {
+				return false
+			}
+			return v.rawSubPattern == "" || !isScopedInterpolatedARN(v.rawSubPattern)
+		default:
+			return true
+		}
 	default:
 		return true
 	}
@@ -6939,6 +7133,46 @@ func cfnIAMResourceFieldIsOpaque(raw any) bool {
 	}
 }
 
+func cfnIAMPrincipalSubIsScoped(raw string) bool {
+	t := strings.TrimSpace(raw)
+	if t == "" || strings.ContainsAny(t, "*?") {
+		return false
+	}
+	tl := strings.ToLower(t)
+	if strings.HasPrefix(tl, "arn:") {
+		parts := strings.SplitN(t, ":", 6)
+		if len(parts) != 6 {
+			return false
+		}
+		partLower := strings.ToLower(strings.TrimSpace(parts[1]))
+		switch partLower {
+		case "aws", "aws-cn", "aws-us-gov", "${aws::partition}":
+		default:
+			return false
+		}
+		svc := strings.ToLower(strings.TrimSpace(parts[2]))
+		if svc == "" || strings.Contains(svc, "${") {
+			return false
+		}
+		for i := 0; i < len(svc); i++ {
+			c := svc[i]
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+				return false
+			}
+		}
+		return strings.TrimSpace(parts[5]) != ""
+	}
+	for _, suffix := range []string{".amazonaws.com", ".amazonaws.com.cn", ".amazonaws-us-gov.com"} {
+		if strings.HasSuffix(tl, suffix) && len(tl) > len(suffix) {
+			return true
+		}
+	}
+	if idx := strings.Index(tl, ".${aws::urlsuffix}"); idx > 0 && idx+len(".${aws::urlsuffix}") == len(tl) {
+		return !strings.Contains(tl[:idx], "${")
+	}
+	return false
+}
+
 func cfnIAMPrincipalMapElemIsOpaque(raw any) bool {
 	switch v := raw.(type) {
 	case string:
@@ -6949,7 +7183,10 @@ func cfnIAMPrincipalMapElemIsOpaque(raw any) bool {
 			return false
 		case "Sub":
 			t := strings.TrimSpace(v.template)
-			return t == "" || t == "*"
+			if t == "" {
+				t = strings.TrimSpace(v.rawSubPattern)
+			}
+			return !cfnIAMPrincipalSubIsScoped(t)
 		default:
 			return true
 		}
@@ -7158,11 +7395,12 @@ func evalCFNYAMLIAMPolicyNodeDetailed(relPath, label string, parentLine int, roo
 				hasOpaqueDoc = true
 				continue
 			}
-			if cfnIAMPolicyDocHasOpaqueStatement(docMap) {
+			rawDupKeys := jsonBytesHasDuplicateCIKeys([]byte(raw))
+			if rawDupKeys || cfnIAMPolicyDocHasOpaqueStatement(docMap) {
 				hasOpaqueDoc = true
 			}
 			var subFP model.FilePosture
-			evalIAMPolicyDocWithDupKeys(relPath, branchLabel, controlKey, maxLine(pn.Line, parentLine), parentLine, docMap, exempts, &subFP, isTest, true, jsonBytesHasDuplicateCIKeys([]byte(raw)))
+			evalIAMPolicyDocWithDupKeys(relPath, branchLabel, controlKey, maxLine(pn.Line, parentLine), parentLine, docMap, exempts, &subFP, isTest, true, rawDupKeys)
 			mergeVariantHardeningFindings(fp, &subFP, seen)
 			subHadFinding := len(subFP.Findings) > 0 || subFP.Hardening.HasWeakAccessControl
 			if subHadFinding {
@@ -7186,6 +7424,9 @@ func evalCFNYAMLIAMPolicyNodeDetailed(relPath, label string, parentLine int, roo
 		hasIntrinsic := false
 		yamlBudgetExceeded := false
 		dupKeys := yamlNodeHasDuplicateKeys(pn)
+		if dupKeys {
+			hasOpaqueDoc = true
+		}
 		doc := yamlNodeToAnyWithBudget(pn, make(map[*yaml.Node]bool), 0, &hasIntrinsic, visits, &yamlBudgetExceeded)
 		if yamlBudgetExceeded || *visits > maxScannerYAMLNodeVisits {
 			return hadFinding, true, true
@@ -7256,7 +7497,7 @@ func evalCFNYAMLIAMPolicyNodeDetailed(relPath, label string, parentLine int, roo
 							if !elRes || elNoVal || elInv {
 								stmtBranchResolved = false
 							}
-							if elNoVal || elInv || len(elNodes) == 0 {
+							if elInv || (!elNoVal && len(elNodes) == 0) {
 								stmtOpaque = true
 							}
 							for _, en := range elNodes {
@@ -7273,6 +7514,9 @@ func evalCFNYAMLIAMPolicyNodeDetailed(relPath, label string, parentLine int, roo
 						}
 					}
 				}
+			}
+			if len(expandedStmts) == 0 {
+				stmtOpaque = true
 			}
 			for _, se := range stmtEntries {
 				delete(docMap, se.key)
@@ -8428,56 +8672,39 @@ func isEnvoyAuthTerminalRouterFilter(f *yaml.Node) bool {
 		}
 	}
 	for _, k := range []string{"typed_config", "typedConfig"} {
-		if tc := resolveYAMLAlias(yamlMappingValue(f, k)); tc != nil && tc.Kind == yaml.MappingNode {
-			if t, ok := yamlPlainStringScalar(yamlMappingValue(tc, "@type")); ok {
-				tl := strings.ToLower(strings.TrimSpace(t))
-				if strings.Contains(tl, "filters.http.router.") || strings.Contains(tl, "filter.http.router.") {
-					return true
-				}
-			}
-			if tu, _, isTS := unwrapEnvoyAuthTypedStruct(tc); isTS {
-				if strings.Contains(tu, "filters.http.router.") || strings.Contains(tu, "filter.http.router.") {
-					return true
-				}
-			}
+		tc := resolveYAMLAlias(yamlMappingValue(f, k))
+		if tc == nil || tc.Kind != yaml.MappingNode {
+			continue
 		}
-	}
-	return false
-}
-
-func unwrapEnvoyAuthTypedStruct(node *yaml.Node) (typeURL string, inner *yaml.Node, ok bool) {
-	node = resolveYAMLAlias(node)
-	if node == nil || node.Kind != yaml.MappingNode {
-		return "", nil, false
-	}
-	t, hasType := yamlPlainStringScalar(yamlMappingValue(node, "@type"))
-	if !hasType {
-		return "", nil, false
-	}
-	tl := strings.ToLower(strings.TrimSpace(t))
-	if !strings.HasSuffix(tl, ".typedstruct") &&
-		!strings.Contains(tl, "xds.type.v3.typedstruct") &&
-		!strings.Contains(tl, "udpa.type.v1.typedstruct") {
-		return "", nil, false
-	}
-	tu, _ := yamlPlainStringScalar(yamlMappingValue(node, "type_url"))
-	if tu == "" {
-		tu, _ = yamlPlainStringScalar(yamlMappingValue(node, "typeUrl"))
-	}
-	val := resolveYAMLAlias(yamlMappingValue(node, "value"))
-	return strings.ToLower(strings.TrimSpace(tu)), val, true
-}
-
-func envoyAuthIsFilterConfigWrapper(entry *yaml.Node) bool {
-	if entry == nil || entry.Kind != yaml.MappingNode {
-		return false
-	}
-	if t, ok := yamlPlainStringScalar(yamlMappingValue(entry, "@type")); ok {
-		tl := strings.ToLower(strings.TrimSpace(t))
-		if strings.HasSuffix(tl, ".filterconfig") ||
-			strings.Contains(tl, "route.v3.filterconfig") ||
-			strings.Contains(tl, "route.v2.filterconfig") {
-			return true
+		cur := tc
+		typeLower := ""
+		for depth := 0; depth <= 8 && cur != nil && cur.Kind == yaml.MappingNode; depth++ {
+			if typeLower == "" {
+				if t, ok := yamlPlainStringScalar(yamlMappingValue(cur, "@type")); ok {
+					typeLower = strings.ToLower(strings.TrimSpace(t))
+				}
+			}
+			if typeLower == "" {
+				break
+			}
+			if isEnvoyEdgeRouterType(typeLower) {
+				return true
+			}
+			if !envoyIsTypedStructType(typeLower) {
+				break
+			}
+			typeURL, _ := yamlPlainStringScalar(yamlMappingValue(cur, "type_url"))
+			if strings.TrimSpace(typeURL) == "" {
+				typeURL, _ = yamlPlainStringScalar(yamlMappingValue(cur, "typeUrl"))
+			}
+			typeLower = strings.ToLower(strings.TrimSpace(typeURL))
+			if typeLower == "" {
+				break
+			}
+			if isEnvoyEdgeRouterType(typeLower) {
+				return true
+			}
+			cur = resolveYAMLAlias(yamlMappingValue(cur, "value"))
 		}
 	}
 	return false
@@ -8488,15 +8715,30 @@ func envoyAuthFilterTypedConfig(m *yaml.Node) (*yaml.Node, string) {
 		return nil, ""
 	}
 	for _, k := range []string{"typed_config", "typedConfig"} {
-		if node := resolveYAMLAlias(yamlMappingValue(m, k)); node != nil && node.Kind == yaml.MappingNode {
-			if tu, inner, isTS := unwrapEnvoyAuthTypedStruct(node); isTS {
-				return inner, tu
-			}
-			if t, ok := yamlPlainStringScalar(yamlMappingValue(node, "@type")); ok {
-				return node, strings.ToLower(strings.TrimSpace(t))
-			}
-			return node, ""
+		node := resolveYAMLAlias(yamlMappingValue(m, k))
+		if node == nil || node.Kind != yaml.MappingNode {
+			continue
 		}
+		cur := node
+		typeLower := ""
+		if t, ok := yamlPlainStringScalar(yamlMappingValue(cur, "@type")); ok {
+			typeLower = strings.ToLower(strings.TrimSpace(t))
+		}
+		for depth := 0; depth <= 8 && cur != nil && cur.Kind == yaml.MappingNode && envoyIsTypedStructType(typeLower); depth++ {
+			tu, _ := yamlPlainStringScalar(yamlMappingValue(cur, "type_url"))
+			if strings.TrimSpace(tu) == "" {
+				tu, _ = yamlPlainStringScalar(yamlMappingValue(cur, "typeUrl"))
+			}
+			typeLower = strings.ToLower(strings.TrimSpace(tu))
+			if typeLower == "" {
+				return nil, ""
+			}
+			cur = resolveYAMLAlias(yamlMappingValue(cur, "value"))
+		}
+		if envoyIsTypedStructType(typeLower) {
+			return nil, ""
+		}
+		return cur, typeLower
 	}
 	return nil, ""
 }
@@ -8633,7 +8875,7 @@ func envoyHCMAuthFilterEffectiveForNodeWithBudget(cfg, filterNode *yaml.Node, fi
 		if len(entries) > 1 {
 			return envoyAuthRouteState{weakened: true}, false
 		}
-		eff := evalEnvoyAuthPerFilterEntry(entries[0], authKind, enforcingReqMap, 0, visits, budgetExceeded)
+		eff := evalEnvoyAuthPerFilterEntry(entries[0], "", authKind, enforcingReqMap, 0, visits, budgetExceeded)
 		if budgetExceeded != nil && *budgetExceeded {
 			return envoyAuthRouteState{weakened: true}, false
 		}
@@ -8779,7 +9021,7 @@ func envoyHCMAuthFilterEffectiveForNodeWithBudget(cfg, filterNode *yaml.Node, fi
 	return true
 }
 
-func envoyAuthPerFilterValueMatchesKind(v *yaml.Node, authKind string, depth int, visits *int, budgetExceeded *bool) bool {
+func envoyAuthPerFilterValueMatchesKind(v *yaml.Node, effectiveType, authKind string, depth int, visits *int, budgetExceeded *bool) bool {
 	if !envoyAccessConsumeVisit(visits, budgetExceeded) || depth > maxHardeningYAMLDepth {
 		return false
 	}
@@ -8797,19 +9039,37 @@ func envoyAuthPerFilterValueMatchesKind(v *yaml.Node, authKind string, depth int
 		}
 		return false
 	}
-	if t, ok := yamlPlainStringScalar(yamlMappingValue(v, "@type")); ok && checkType(t) {
+	typeLower := strings.ToLower(strings.TrimSpace(effectiveType))
+	if typeLower == "" {
+		if t, ok := yamlPlainStringScalar(yamlMappingValue(v, "@type")); ok {
+			typeLower = strings.ToLower(strings.TrimSpace(t))
+		}
+	}
+	if checkType(typeLower) {
 		return true
 	}
-	if tu, inner, isTS := unwrapEnvoyAuthTypedStruct(v); isTS {
-		if checkType(tu) {
+	if envoyIsTypedStructType(typeLower) {
+		tu, _ := yamlPlainStringScalar(yamlMappingValue(v, "type_url"))
+		if strings.TrimSpace(tu) == "" {
+			tu, _ = yamlPlainStringScalar(yamlMappingValue(v, "typeUrl"))
+		}
+		tuLower := strings.ToLower(strings.TrimSpace(tu))
+		if checkType(tuLower) {
 			return true
 		}
-		if inner != nil && envoyAuthPerFilterValueMatchesKind(inner, authKind, depth+1, visits, budgetExceeded) {
-			return true
+		if tuLower != "" {
+			if inner := resolveYAMLAlias(yamlMappingValue(v, "value")); inner != nil {
+				if envoyAuthPerFilterValueMatchesKind(inner, tuLower, authKind, depth+1, visits, budgetExceeded) {
+					return true
+				}
+			}
 		}
+		return false
 	}
-	if cfgNode := yamlMappingValue(v, "config"); cfgNode != nil {
-		return envoyAuthPerFilterValueMatchesKind(cfgNode, authKind, depth+1, visits, budgetExceeded)
+	if envoyIsFilterConfigType(typeLower) {
+		if cfgNode := yamlMappingValue(v, "config"); cfgNode != nil {
+			return envoyAuthPerFilterValueMatchesKind(cfgNode, "", authKind, depth+1, visits, budgetExceeded)
+		}
 	}
 	return false
 }
@@ -8832,7 +9092,7 @@ func lookupEnvoyAuthPerFilterEntries(pfc *yaml.Node, filterName, authKind string
 		matched := (filterName != "" && kl == filterName) ||
 			(authKind == "jwt" && strings.Contains(kl, "jwt_authn")) ||
 			(authKind == "ext-authz" && strings.Contains(kl, "ext_authz")) ||
-			envoyAuthPerFilterValueMatchesKind(v, authKind, 0, visits, budgetExceeded)
+			envoyAuthPerFilterValueMatchesKind(v, "", authKind, 0, visits, budgetExceeded)
 		if budgetExceeded != nil && *budgetExceeded {
 			return nil
 		}
@@ -8843,44 +9103,65 @@ func lookupEnvoyAuthPerFilterEntries(pfc *yaml.Node, filterName, authKind string
 	return out
 }
 
-func evalEnvoyAuthPerFilterEntry(entry *yaml.Node, authKind string, enforcingReqMap map[string]bool, depth int, visits *int, budgetExceeded *bool) envoyAuthOverrideEffect {
+func evalEnvoyAuthPerFilterEntry(entry *yaml.Node, effectiveType, authKind string, enforcingReqMap map[string]bool, depth int, visits *int, budgetExceeded *bool) envoyAuthOverrideEffect {
 	if !envoyAccessConsumeVisit(visits, budgetExceeded) || depth > maxHardeningYAMLDepth {
 		return envoyAuthOverrideWeakens
 	}
 	entry = resolveYAMLAlias(entry)
-	if entry == nil || entry.Kind != yaml.MappingNode {
+	if entry == nil || entry.Kind != yaml.MappingNode || len(entry.Content) == 0 {
 		return envoyAuthOverrideWeakens
 	}
 	if yamlNodeHasDuplicateKeys(entry) {
 		return envoyAuthOverrideWeakens
 	}
-	if _, inner, isTS := unwrapEnvoyAuthTypedStruct(entry); isTS {
+	typeLower := strings.ToLower(strings.TrimSpace(effectiveType))
+	if typeLower == "" {
+		if t, ok := yamlPlainStringScalar(yamlMappingValue(entry, "@type")); ok && strings.TrimSpace(t) != "" {
+			typeLower = strings.ToLower(strings.TrimSpace(t))
+		}
+	}
+	if typeLower == "" {
+		return envoyAuthOverrideWeakens
+	}
+	if envoyIsTypedStructType(typeLower) {
+		typeURL, _ := yamlPlainStringScalar(yamlMappingValue(entry, "type_url"))
+		if strings.TrimSpace(typeURL) == "" {
+			typeURL, _ = yamlPlainStringScalar(yamlMappingValue(entry, "typeUrl"))
+		}
+		if strings.TrimSpace(typeURL) == "" {
+			return envoyAuthOverrideWeakens
+		}
+		inner := resolveYAMLAlias(yamlMappingValue(entry, "value"))
 		if inner == nil || inner.Kind != yaml.MappingNode || len(inner.Content) == 0 {
 			return envoyAuthOverrideWeakens
 		}
-		return evalEnvoyAuthPerFilterEntry(inner, authKind, enforcingReqMap, depth+1, visits, budgetExceeded)
+		return evalEnvoyAuthPerFilterEntry(inner, typeURL, authKind, enforcingReqMap, depth+1, visits, budgetExceeded)
 	}
 	if dNode := yamlMappingValue(entry, "disabled"); dNode != nil {
 		if b, ok := extractEnvoyBoolValue(dNode); !ok || b {
 			return envoyAuthOverrideWeakens
 		}
 	}
-	if envoyAuthIsFilterConfigWrapper(entry) {
-		inner := resolveYAMLAlias(yamlMappingValue(entry, "config"))
-		if inner == nil || inner.Kind != yaml.MappingNode || len(inner.Content) == 0 {
-			return envoyAuthOverrideWeakens
-		}
-		return evalEnvoyAuthPerFilterEntry(inner, authKind, enforcingReqMap, depth+1, visits, budgetExceeded)
-	}
-	if cfgNode := yamlMappingValue(entry, "config"); cfgNode != nil {
-		return evalEnvoyAuthPerFilterEntry(cfgNode, authKind, enforcingReqMap, depth+1, visits, budgetExceeded)
-	}
-
 	switch authKind {
 	case "jwt":
 		if envoyNodeHasJWTAllowMissing(entry, make(map[*yaml.Node]bool), 0, visits, budgetExceeded) {
 			return envoyAuthOverrideWeakens
 		}
+	case "ext-authz":
+		if envoyNodeHasFailureModeAllow(entry, make(map[*yaml.Node]bool), 0, visits, budgetExceeded) {
+			return envoyAuthOverrideWeakens
+		}
+	}
+	if envoyIsFilterConfigType(typeLower) {
+		inner := resolveYAMLAlias(yamlMappingValue(entry, "config"))
+		if inner == nil || inner.Kind != yaml.MappingNode || len(inner.Content) == 0 {
+			return envoyAuthOverrideWeakens
+		}
+		return evalEnvoyAuthPerFilterEntry(inner, "", authKind, enforcingReqMap, depth+1, visits, budgetExceeded)
+	}
+
+	switch authKind {
+	case "jwt":
 		for _, rnKey := range []string{"requirement_name", "requirementName"} {
 			if rnNode := yamlMappingValue(entry, rnKey); rnNode != nil {
 				if rn, ok := yamlPlainStringScalar(rnNode); ok && enforcingReqMap[strings.TrimSpace(rn)] {
@@ -8892,9 +9173,6 @@ func evalEnvoyAuthPerFilterEntry(entry *yaml.Node, authKind string, enforcingReq
 		// Empty PerRouteConfig: {} or disabled: false without requirement_name never enforces or clears a parent disable.
 		return envoyAuthOverrideWeakens
 	case "ext-authz":
-		if envoyNodeHasFailureModeAllow(entry, make(map[*yaml.Node]bool), 0, visits, budgetExceeded) {
-			return envoyAuthOverrideWeakens
-		}
 		for _, csKey := range []string{"check_settings", "checkSettings"} {
 			if cs := resolveYAMLAlias(yamlMappingValue(entry, csKey)); cs != nil && cs.Kind == yaml.MappingNode {
 				return envoyAuthOverrideEnforces

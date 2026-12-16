@@ -256,13 +256,13 @@ paths:
 		t.Run("unresolved_request_body_multiplicity", func(t *testing.T) {
 			oneUnresolved := extractOpenAPISpecInventory([]byte(unresolvedBodyOAS3Orders + "---\n" + strictOAS3Orders))
 			op1 := oneUnresolved.ops[openAPIOpKey{isOpenAPI3: true, path: "/orders", method: "post"}]
-			if op1 == nil || op1.opCount != 2 || !op1.hasUnresolvedBody || op1.unresolvedBodyCount != 1 || op1.mediaTypeSchemaCounts["application/json"] != 1 {
+			if op1 == nil || op1.opCount != 2 || op1.unresolvedBodyCount != 1 || op1.mediaTypeSchemaCounts["application/json"] != 1 {
 				t.Fatalf("expected opCount=2 unresolvedBodyCount=1 mediaTypeSchemaCounts[application/json]=1, got %+v", op1)
 			}
 
 			twoUnresolved := extractOpenAPISpecInventory([]byte(unresolvedBodyOAS3Orders + "---\n" + unresolvedBodyOAS3Orders))
 			op2 := twoUnresolved.ops[openAPIOpKey{isOpenAPI3: true, path: "/orders", method: "post"}]
-			if op2 == nil || op2.opCount != 2 || !op2.hasUnresolvedBody || op2.unresolvedBodyCount != 2 || len(op2.mediaTypeSchemaCounts) != 0 {
+			if op2 == nil || op2.opCount != 2 || op2.unresolvedBodyCount != 2 || len(op2.mediaTypeSchemaCounts) != 0 {
 				t.Fatalf("expected opCount=2 unresolvedBodyCount=2 mediaTypeSchemaCounts={}, got %+v", op2)
 			}
 
@@ -468,7 +468,7 @@ paths:
 			if op == nil || op.opCount != 1 {
 				t.Fatalf("expected opCount=1, got %+v", op)
 			}
-			if op.strictParamCounts["query:q"] != 1 || !op.strictParamKeys["query:q"] || op.weakParamCounts["query:q"] != 0 {
+			if op.strictParamCounts["query:q"] != 1 || op.weakParamCounts["query:q"] != 0 {
 				t.Fatalf("expected single-doc override strictParamCounts[query:q]=1, weak=0, got strict=%+v weak=%+v", op.strictParamCounts, op.weakParamCounts)
 			}
 
@@ -478,7 +478,7 @@ paths:
 			} {
 				wInv := extractOpenAPISpecInventory([]byte(spec))
 				wOp := wInv.ops[openAPIOpKey{isOpenAPI3: true, path: "/orders", method: "post"}]
-				if wOp == nil || wOp.opCount != 1 || wOp.weakParamCounts["query:q"] != 1 || wOp.strictParamCounts["query:q"] != 0 || !wOp.weakParamKeys["query:q"] || wOp.strictParamKeys["query:q"] {
+				if wOp == nil || wOp.opCount != 1 || wOp.weakParamCounts["query:q"] != 1 || wOp.strictParamCounts["query:q"] != 0 {
 					t.Fatalf("%s: expected weakParamCounts[query:q]=1 strictParamCounts[query:q]=0, got %+v", name, wOp)
 				}
 				// Remediating a path+op override down to a single strict param must not deadlock.
@@ -491,7 +491,7 @@ paths:
 		t.Run("two_colliding_docs_same_strict_param_count_2", func(t *testing.T) {
 			inv := extractOpenAPISpecInventory([]byte(strictParamDoc + "---\n" + strictParamDoc))
 			op := inv.ops[openAPIOpKey{isOpenAPI3: true, path: "/orders", method: "post"}]
-			if op == nil || op.opCount != 2 || op.strictParamCounts["query:q"] != 2 || !op.strictParamKeys["query:q"] || op.weakParamCounts["query:q"] != 0 {
+			if op == nil || op.opCount != 2 || op.strictParamCounts["query:q"] != 2 || op.weakParamCounts["query:q"] != 0 {
 				t.Fatalf("expected opCount=2 strictParamCounts[query:q]=2, got %+v", op)
 			}
 		})
@@ -506,8 +506,8 @@ paths:
 				if op == nil || op.opCount != 2 {
 					t.Fatalf("%s: expected opCount=2, got %+v", name, op)
 				}
-				if op.weakParamCounts["query:q"] != 1 || op.strictParamCounts["query:q"] != 1 || !op.weakParamKeys["query:q"] || op.strictParamKeys["query:q"] {
-					t.Fatalf("%s: expected weakParamCounts[query:q]=1 strictParamCounts[query:q]=1 weakParamKeys=true strictParamKeys=false, got %+v", name, op)
+				if op.weakParamCounts["query:q"] != 1 || op.strictParamCounts["query:q"] != 1 {
+					t.Fatalf("%s: expected weakParamCounts[query:q]=1 strictParamCounts[query:q]=1, got %+v", name, op)
 				}
 
 				rel := "api/colliding_param_" + name + ".yaml"

@@ -907,7 +907,10 @@ const (
 
 func envoyListenerHasFilterChains(n *yaml.Node) bool {
 	return n != nil && n.Kind == yaml.MappingNode &&
-		(yamlMappingValue(n, "filter_chains") != nil || yamlMappingValue(n, "filterChains") != nil)
+		(yamlMappingValue(n, "filter_chains") != nil ||
+			yamlMappingValue(n, "filterChains") != nil ||
+			yamlMappingValue(n, "default_filter_chain") != nil ||
+			yamlMappingValue(n, "defaultFilterChain") != nil)
 }
 
 // collectEnvoyListenerMappingsLinear finds Envoy listener mappings in O(|V|)
@@ -1442,8 +1445,6 @@ func collectEnvoyAccessNodeLinear(node *yaml.Node, depth int, minDepth map[*yaml
 							if filterBudget {
 								sum.hasWeakAuth = true
 							}
-						} else {
-							sum.hasWeakAuth = true
 						}
 					}
 				}
@@ -1608,7 +1609,7 @@ func extractEnvoyEdgeInventory(docs []*yaml.Node) envoyEdgeInventory {
 				defer delete(active, node)
 				loopback := inLoopback
 				curListener := listenerName
-				if yamlMappingValue(node, "filter_chains") != nil || yamlMappingValue(node, "filterChains") != nil {
+				if envoyListenerHasFilterChains(node) {
 					loopback = isEnvoyListenerLoopbackBudget(node, &visits, &docBudgetExceeded)
 					if docBudgetExceeded {
 						return
@@ -1809,7 +1810,7 @@ func extractEnvoyAccessInventory(docs []*yaml.Node) envoyAccessInventory {
 				active[node] = true
 				defer delete(active, node)
 				curListener := listenerName
-				if yamlMappingValue(node, "filter_chains") != nil || yamlMappingValue(node, "filterChains") != nil {
+				if envoyListenerHasFilterChains(node) {
 					if lname, ok := yamlPlainStringScalar(yamlMappingValue(node, "name")); ok && strings.TrimSpace(lname) != "" {
 						curListener = strings.ToLower(strings.TrimSpace(lname))
 					}
@@ -1895,18 +1896,18 @@ func extractEnvoyAccessInventory(docs []*yaml.Node) envoyAccessInventory {
 									}
 									return
 								}
+								if !effective {
+									continue
+								}
 								if !allowPositive {
 									if curListener != "" {
 										docInv.weakNamedListeners[curListener] = true
 										docInv.allNamedListenersWithWeak[curListener] = true
 									}
-									if effective && !hcmRawCredited {
+									if !hcmRawCredited {
 										docInv.rawAuthFilters++
 										hcmRawCredited = true
 									}
-									continue
-								}
-								if !effective {
 									continue
 								}
 								if !hcmRawCredited {
@@ -2289,6 +2290,7 @@ type tfHardeningBlockInfo struct {
 	isInternalGCPBackend     bool
 	hasIngressRule           bool
 	hasIAMPolicyContent      bool
+	isAccessBlock            bool
 	hasPositiveWAF           bool
 	hasPositiveAccess        bool
 	hasPositiveAPI           bool
@@ -2470,14 +2472,25 @@ func tfIAMPolicyDocumentHasContent(blkBody *gotreesitter.Node, lang *gotreesitte
 	return false
 }
 
-func extractTFHardeningBlocks(rel string, src []byte, externalWAFIdx *hardeningWAFIndex) map[string]tfHardeningBlockInfo {
+func tfAzureNSGRuleMayBeInboundAllow(body *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope) bool {
+	if dir, _, resolved := hclBodyFirstStaticStringInScope(body, lang, src, "direction", scope); resolved && !strings.EqualFold(dir, "Inbound") {
+		return false
+	}
+	if access, _, resolved := hclBodyFirstStaticStringInScope(body, lang, src, "access", scope); resolved && !strings.EqualFold(access, "Allow") {
+		return false
+	}
+	return true
+}
+
+func extractTFHardeningBlocks(rel string, src []byte, externalWAFIdx *hardeningWAFIndex) (map[string]tfHardeningBlockInfo, bool) {
 	tree, lang := parseHCLTree(src)
 	if tree == nil {
-		return nil
+		return nil, false
 	}
 	root := tree.RootNode()
-	allowPositive := !root.HasError() && !hclTreeHasDuplicateAttrs(root, lang, src)
-	scope := hclEvalScope{locals: collectTFFileLocals(root, lang, src)}
+	locals, localsBudgetExceeded := collectTFFileLocalsWithBudget(root, lang, src)
+	allowPositive := !root.HasError() && !hclTreeHasDuplicateAttrs(root, lang, src) && !localsBudgetExceeded
+	scope := hclEvalScope{locals: locals}
 	docBodies := collectTFIAMPolicyDocBodies(root, lang, src)
 	wafIdx := externalWAFIdx
 	if wafIdx == nil {
@@ -2560,30 +2573,44 @@ func extractTFHardeningBlocks(rel string, src []byte, externalWAFIdx *hardeningW
 					}
 				}
 			}
+			info.isAccessBlock = info.hasIngressRule
 			scanTFAWSSecurityGroup(rel, resName, startLine, blkBody, lang, src, scope, emptyExempts, &tmpFP, false, blockAllowPositive)
 		case blkType == "resource" && resType == "aws_security_group_rule":
-			if rt, _, ok := hclBodyFirstStaticStringInScope(blkBody, lang, src, "type", scope); ok && strings.EqualFold(rt, "ingress") {
+			rt, typePresent, typeResolved := hclBodyFirstStaticStringInScope(blkBody, lang, src, "type", scope)
+			if typeResolved && strings.EqualFold(rt, "ingress") {
 				info.hasIngressRule = true
 			}
+			info.isAccessBlock = info.hasIngressRule || (localsBudgetExceeded && (!typePresent || !typeResolved))
 			info.referencedSGNames = collectHCLAttrTFRefs(blkBody, "security_group_id", lang, src, localExprs, "resource", "aws_security_group", "id", info.referencedSGNames)
 			scanTFAWSSecurityGroupRule(rel, resName, startLine, blkBody, lang, src, scope, emptyExempts, &tmpFP, false, blockAllowPositive)
 		case blkType == "resource" && resType == "aws_vpc_security_group_ingress_rule":
 			info.hasIngressRule = true
+			info.isAccessBlock = true
 			info.referencedSGNames = collectHCLAttrTFRefs(blkBody, "security_group_id", lang, src, localExprs, "resource", "aws_security_group", "id", info.referencedSGNames)
 			scanTFAWSVPCSGIngressRule(rel, resName, startLine, blkBody, lang, src, scope, emptyExempts, &tmpFP, false, blockAllowPositive)
 		case blkType == "resource" && resType == "azurerm_network_security_group":
-			info.hasIngressRule = len(hclSubBlocks(blkBody, lang, src, "security_rule")) > 0
+			secRules := hclSubBlocks(blkBody, lang, src, "security_rule")
+			info.hasIngressRule = len(secRules) > 0
+			for _, sr := range secRules {
+				if _, _, srBody := hclBlockHeader(sr, lang, src); srBody != nil && tfAzureNSGRuleMayBeInboundAllow(srBody, lang, src, scope) {
+					info.isAccessBlock = true
+					break
+				}
+			}
 			scanTFAzureNSG(rel, resName, startLine, blkBody, lang, src, scope, emptyExempts, &tmpFP, false, blockAllowPositive)
 		case blkType == "resource" && resType == "azurerm_network_security_rule":
 			info.hasIngressRule = true
+			info.isAccessBlock = tfAzureNSGRuleMayBeInboundAllow(blkBody, lang, src, scope)
 			scanTFAzureNSGRule(rel, resName, startLine, blkBody, lang, src, scope, emptyExempts, &tmpFP, false, blockAllowPositive)
 		case blkType == "resource" && resType == "google_compute_firewall":
 			disabled, _ := hclBodyFirstStaticBool(blkBody, lang, src, "disabled")
 			dir, _, _ := hclBodyFirstStaticStringInScope(blkBody, lang, src, "direction", scope)
 			info.hasIngressRule = !disabled && !strings.EqualFold(dir, "EGRESS") && len(hclSubBlocks(blkBody, lang, src, "allow")) > 0
+			info.isAccessBlock = info.hasIngressRule
 			scanTFGCPFirewall(rel, resName, startLine, blkBody, lang, src, scope, emptyExempts, &tmpFP, false, blockAllowPositive)
 		case blkType == "data" && resType == "aws_iam_policy_document":
 			info.hasIAMPolicyContent = tfIAMPolicyDocumentHasContent(blkBody, lang, src)
+			info.isAccessBlock = info.hasIAMPolicyContent
 			for _, attrName := range []string{"source_policy_documents", "override_policy_documents", "source_json", "override_json"} {
 				for _, a := range hclBodyAttrs(blkBody, lang, src, attrName) {
 					info.referencedIAMPolicyDocs = collectHCLExprTFRefs(a.expr, lang, src, localExprs, "data", "aws_iam_policy_document", "json", 0, info.referencedIAMPolicyDocs)
@@ -2592,6 +2619,7 @@ func extractTFHardeningBlocks(rel string, src []byte, externalWAFIdx *hardeningW
 			scanTFIAMPolicyDocumentDataWithDocs(rel, resName, startLine, blkBody, lang, src, scope, docBodies, nil, emptyExempts, &tmpFP, false, blockAllowPositive)
 		case blkType == "resource" && (resType == "aws_iam_policy" || resType == "aws_iam_role_policy" || resType == "aws_iam_user_policy" || resType == "aws_iam_group_policy" || resType == "aws_s3_bucket_policy" || resType == "aws_sqs_queue_policy" || resType == "aws_sns_topic_policy" || resType == "aws_kms_key"):
 			info.hasIAMPolicyContent = hclBodyHasNonEmptyAttr(blkBody, lang, src, "policy")
+			info.isAccessBlock = info.hasIAMPolicyContent || resType != "aws_kms_key"
 			info.referencedIAMPolicyDocs = collectHCLAttrTFRefs(blkBody, "policy", lang, src, localExprs, "data", "aws_iam_policy_document", "json", info.referencedIAMPolicyDocs)
 			scanTFIAMPolicyAttr(rel, resType+"."+resName, "tf-iam-strict:"+resType+"."+resName, startLine, blkBody, "policy", lang, src, scope, emptyExempts, &tmpFP, false, blockAllowPositive)
 		case blkType == "resource" && resType == "aws_iam_role":
@@ -2607,6 +2635,7 @@ func extractTFHardeningBlocks(rel string, src []byte, externalWAFIdx *hardeningW
 			}
 			info.dynInlineCount = len(dynInlineBlks)
 			info.hasIAMPolicyContent = hclBodyHasNonEmptyAttr(blkBody, lang, src, "assume_role_policy") || len(inlineBlks) > 0 || len(dynInlineBlks) > 0
+			info.isAccessBlock = info.hasIAMPolicyContent
 			info.referencedIAMPolicyDocs = collectHCLAttrTFRefs(blkBody, "assume_role_policy", lang, src, localExprs, "data", "aws_iam_policy_document", "json", info.referencedIAMPolicyDocs)
 
 			// First evaluate dynamic "inline_policy" blocks so unresolved dynamic blocks withhold
@@ -2858,7 +2887,7 @@ func extractTFHardeningBlocks(rel string, src []byte, externalWAFIdx *hardeningW
 		info.hasPositiveAPI = tmpFP.Hardening.HasStrictAPISchema
 		out[addr] = info
 	}
-	return out
+	return out, localsBudgetExceeded
 }
 
 func tfIsStrictStandaloneIngressForSG(blk tfHardeningBlockInfo, sgName string) bool {
@@ -2938,9 +2967,27 @@ func hasBaseAccessFindingInRange(findings []model.Finding, startLine, endLine in
 	return false
 }
 
+func hasTFLocalsBudgetFinding(rel string, findings []model.Finding) bool {
+	relFP := policy.Fingerprint(policy.RuleHardeningAccess, rel, "tf-access:locals-budget-exceeded")
+	for _, f := range findings {
+		if f.RuleID != policy.RuleHardeningAccess {
+			continue
+		}
+		if f.Fingerprint == relFP ||
+			(f.File != "" && f.Fingerprint == policy.Fingerprint(policy.RuleHardeningAccess, f.File, "tf-access:locals-budget-exceeded")) ||
+			strings.Contains(strings.ToLower(f.Message), "locals evaluation exceeded") {
+			return true
+		}
+	}
+	return false
+}
+
 func verifyTerraformHardeningIdentity(rel string, baseBytes, headBytes []byte, basePosture model.FilePosture, ruleSet map[model.RuleID]bool, baseWAFIdx, headWAFIdx *hardeningWAFIndex) string {
-	baseBlocks := extractTFHardeningBlocks(rel, baseBytes, baseWAFIdx)
-	headBlocks := extractTFHardeningBlocks(rel, headBytes, headWAFIdx)
+	baseBlocks, baseLocalsBudgetExceeded := extractTFHardeningBlocks(rel, baseBytes, baseWAFIdx)
+	headBlocks, headLocalsBudgetExceeded := extractTFHardeningBlocks(rel, headBytes, headWAFIdx)
+	if headLocalsBudgetExceeded {
+		return fmt.Sprintf("%s exceeded Terraform locals evaluation budget during remediation verification", rel)
+	}
 	if len(baseBlocks) == 0 {
 		return ""
 	}
@@ -2958,6 +3005,18 @@ func verifyTerraformHardeningIdentity(rel string, baseBytes, headBytes []byte, b
 				}
 				affected[addr][f.RuleID] = true
 			}
+		}
+	}
+	baseHasLocalsBudget := baseLocalsBudgetExceeded || hasTFLocalsBudgetFinding(rel, basePosture.Findings)
+	if ruleSet[policy.RuleHardeningAccess] && baseHasLocalsBudget {
+		for addr, blk := range baseBlocks {
+			if !blk.isAccessBlock || blk.countIsZero {
+				continue
+			}
+			if affected[addr] == nil {
+				affected[addr] = make(map[model.RuleID]bool)
+			}
+			affected[addr][policy.RuleHardeningAccess] = true
 		}
 	}
 
@@ -3042,7 +3101,7 @@ func verifyTerraformHardeningIdentity(rel string, baseBytes, headBytes []byte, b
 					if bSub.hasContent && !hSub.hasContent {
 						return fmt.Sprintf("%s stripped IAM policy statements from %s instead of applying least privilege during remediation", rel, sk)
 					}
-					subAffected := hasBaseAccessFindingInRange(basePosture.Findings, bSub.startLine, bSub.endLine)
+					subAffected := (baseHasLocalsBudget && bSub.hasContent) || hasBaseAccessFindingInRange(basePosture.Findings, bSub.startLine, bSub.endLine)
 					needsPositive := subAffected || bSub.hasPositiveAccess || tfSubPolicyNeedsReferencedDocPositive(bSub.referencedIAMPolicyDocs, baseBlocks, basePosture.Findings)
 					if needsPositive && !hSub.hasPositiveAccess && !tfReferencesStrictIAMPolicyDocNames(headBlocks, hSub.referencedIAMPolicyDocs) {
 						return fmt.Sprintf("%s failed to establish positive least-privilege IAM posture on %s during remediation", rel, sk)
@@ -3053,7 +3112,7 @@ func verifyTerraformHardeningIdentity(rel string, baseBytes, headBytes []byte, b
 				// only against UNCLAIMED head items.
 				for _, sk := range unmatchedKeys {
 					bSub := bBlk.rolePolicies[sk]
-					subAffected := hasBaseAccessFindingInRange(basePosture.Findings, bSub.startLine, bSub.endLine)
+					subAffected := (baseHasLocalsBudget && bSub.hasContent) || hasBaseAccessFindingInRange(basePosture.Findings, bSub.startLine, bSub.endLine)
 					needsPositive := subAffected || bSub.hasPositiveAccess || tfSubPolicyNeedsReferencedDocPositive(bSub.referencedIAMPolicyDocs, baseBlocks, basePosture.Findings)
 					if bSub.hasUnresolvedDynName {
 						matched := false
@@ -3114,7 +3173,7 @@ func verifyTerraformHardeningIdentity(rel string, baseBytes, headBytes []byte, b
 				// unresolved head entry (if cleanly preserved) or one unclaimed strict resolved head item.
 				for _, sk := range unresolvedDynKeys {
 					bSub := bBlk.rolePolicies[sk]
-					subAffected := hasBaseAccessFindingInRange(basePosture.Findings, bSub.startLine, bSub.endLine)
+					subAffected := (baseHasLocalsBudget && bSub.hasContent) || hasBaseAccessFindingInRange(basePosture.Findings, bSub.startLine, bSub.endLine)
 					needsPositive := subAffected || bSub.hasPositiveAccess || tfSubPolicyNeedsReferencedDocPositive(bSub.referencedIAMPolicyDocs, baseBlocks, basePosture.Findings)
 					if hSub, ok := hBlk.rolePolicies[sk]; ok && hSub.isUnresolvedDynKey && !claimedHeadKeys[sk] {
 						claimedHeadKeys[sk] = true
@@ -3783,6 +3842,9 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 			if headInv.unresolvedPaths[upKey] > 0 {
 				return fmt.Sprintf("%s still has unresolved `$ref` on OpenAPI path %q after remediation", rel, upKey.path)
 			}
+			if headInv.pathDocCounts[upKey] < baseInv.pathDocCounts[upKey] {
+				return fmt.Sprintf("%s dropped OpenAPI path %q instead of resolving its `$ref` during remediation", rel, upKey.path)
+			}
 			baseOpsAtPath := 0
 			for k, bOp := range baseInv.ops {
 				if k.isOpenAPI3 == upKey.isOpenAPI3 && k.path == upKey.path {
@@ -3824,45 +3886,23 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 		}
 		return 0
 	}
-	strictParamCount := func(op *openAPIOpInventory, pk string) int {
-		if c := op.strictParamCounts[pk]; c > 0 {
-			return c
-		}
-		if op.strictParamKeys[pk] {
-			return 1
-		}
-		return 0
-	}
-	weakParamCount := func(op *openAPIOpInventory, pk string) int {
-		if c := op.weakParamCounts[pk]; c > 0 {
-			return c
-		}
-		if op.weakParamKeys[pk] {
-			return 1
-		}
-		return 0
-	}
-	hasWeakParams := func(op *openAPIOpInventory) bool {
-		if len(op.weakParamKeys) > 0 {
-			return true
-		}
-		for _, c := range op.weakParamCounts {
+	hasPositiveCount := func(m map[string]int) bool {
+		for _, c := range m {
 			if c > 0 {
 				return true
 			}
 		}
 		return false
 	}
-	hasStrictParams := func(op *openAPIOpInventory) bool {
-		if len(op.strictParamKeys) > 0 {
-			return true
-		}
-		for _, c := range op.strictParamCounts {
+	sortedPositiveCountKeys := func(m map[string]int) []string {
+		keys := make([]string, 0, len(m))
+		for k, c := range m {
 			if c > 0 {
-				return true
+				keys = append(keys, k)
 			}
 		}
-		return false
+		sort.Strings(keys)
+		return keys
 	}
 	sortedUnionKeys := func(boolMap map[string]bool, countMap map[string]int) []string {
 		seen := make(map[string]bool, len(boolMap)+len(countMap))
@@ -3883,16 +3923,10 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 		baseHasStrictBody := (opIsOA3 && len(bOp.mediaTypesWithSchema) > 0 && !bOp.hasBodyFinding) ||
 			(!opIsOA3 && bOp.swaggerBodySchemas > 0 && !bOp.hasBodyFinding)
 		baseUnresolvedBodies := bOp.unresolvedBodyCount
-		if baseUnresolvedBodies == 0 && bOp.hasUnresolvedBody {
-			baseUnresolvedBodies = 1
-		}
 		baseUnresolvedParams := bOp.unresolvedParamCount
-		if baseUnresolvedParams == 0 && bOp.hasUnresolvedParam {
-			baseUnresolvedParams = 1
-		}
-		baseHasWeakParams := hasWeakParams(bOp)
-		baseHasStrictParams := hasStrictParams(bOp)
-		if !bOp.hasAnyFinding && !baseInv.hasRootTransportFinding && !baseHasStrictBody && !baseHasWeakParams && !baseHasStrictParams && baseUnresolvedParams == 0 && baseUnresolvedBodies == 0 {
+		baseHasWeakParams := hasPositiveCount(bOp.weakParamCounts)
+		baseHasStrictParams := hasPositiveCount(bOp.strictParamCounts)
+		if !bOp.hasAnyFinding && !baseInv.hasRootTransportFinding && !baseHasStrictBody && !baseHasWeakParams && !baseHasStrictParams && baseUnresolvedParams == 0 && baseUnresolvedBodies == 0 && bOp.bodyOpCount == 0 && bOp.paramOpCount == 0 {
 			continue
 		}
 		opLabel := fmt.Sprintf("%s %s", strings.ToUpper(k.method), k.path)
@@ -3901,7 +3935,7 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 			if bOp.hasAnyFinding || baseInv.hasRootTransportFinding || baseHasWeakParams || baseUnresolvedParams > 0 || baseUnresolvedBodies > 0 {
 				return fmt.Sprintf("%s dropped API operation %s during remediation", rel, opLabel)
 			}
-			if baseHasStrictBody {
+			if baseHasStrictBody || bOp.bodyOpCount > 0 {
 				return fmt.Sprintf("%s dropped API operation %s with strict request body schema during remediation", rel, opLabel)
 			}
 			return fmt.Sprintf("%s dropped API operation %s with strict parameter schema during remediation", rel, opLabel)
@@ -3912,13 +3946,7 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 			return fmt.Sprintf("%s dropped API operation %s during remediation (%d base vs %d head)", rel, opLabel, baseOpCount, headOpCount)
 		}
 		headUnresolvedBodies := hOp.unresolvedBodyCount
-		if headUnresolvedBodies == 0 && hOp.hasUnresolvedBody {
-			headUnresolvedBodies = 1
-		}
 		headUnresolvedParams := hOp.unresolvedParamCount
-		if headUnresolvedParams == 0 && hOp.hasUnresolvedParam {
-			headUnresolvedParams = 1
-		}
 		if bOp.hasBodyFinding || baseUnresolvedBodies > 0 {
 			if opIsOA3 {
 				for _, mt := range sortedMapKeys(bOp.weakMediaTypes) {
@@ -3972,34 +4000,40 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 				return fmt.Sprintf("%s dropped strict body parameter schema on %s during remediation", rel, opLabel)
 			}
 		}
-		for _, pk := range sortedUnionKeys(bOp.strictParamKeys, bOp.strictParamCounts) {
-			reqCount := strictParamCount(bOp, pk) + weakParamCount(bOp, pk)
-			if !hOp.strictParamKeys[pk] || strictParamCount(hOp, pk) < reqCount {
-				if weakParamCount(bOp, pk) > 0 {
+		if bOp.bodyOpCount > 0 && hOp.strictBodyOpCount < bOp.bodyOpCount {
+			if bOp.hasBodyFinding || baseUnresolvedBodies > 0 {
+				return fmt.Sprintf("%s dropped request body schema on %s instead of resolving and constraining it during remediation", rel, opLabel)
+			}
+			return fmt.Sprintf("%s dropped strict request body schema on %s during remediation", rel, opLabel)
+		}
+		for _, pk := range sortedPositiveCountKeys(bOp.strictParamCounts) {
+			reqCount := bOp.strictParamCounts[pk] + bOp.weakParamCounts[pk]
+			if hOp.weakParamCounts[pk] > 0 || hOp.strictParamCounts[pk] < reqCount {
+				if bOp.weakParamCounts[pk] > 0 {
 					return fmt.Sprintf("%s dropped or failed to constrain parameter %q on %s during remediation", rel, pk, opLabel)
 				}
 				return fmt.Sprintf("%s dropped strict parameter %q on %s during remediation", rel, pk, opLabel)
 			}
 		}
 		if baseHasWeakParams {
-			for _, pk := range sortedUnionKeys(bOp.weakParamKeys, bOp.weakParamCounts) {
-				reqCount := strictParamCount(bOp, pk) + weakParamCount(bOp, pk)
-				if !hOp.strictParamKeys[pk] || strictParamCount(hOp, pk) < reqCount {
+			for _, pk := range sortedPositiveCountKeys(bOp.weakParamCounts) {
+				reqCount := bOp.strictParamCounts[pk] + bOp.weakParamCounts[pk]
+				if hOp.weakParamCounts[pk] > 0 || hOp.strictParamCounts[pk] < reqCount {
 					return fmt.Sprintf("%s dropped or failed to constrain parameter %q on %s during remediation", rel, pk, opLabel)
 				}
 			}
-			if hasWeakParams(hOp) || headUnresolvedParams > 0 {
+			if hasPositiveCount(hOp.weakParamCounts) || headUnresolvedParams > 0 {
 				return fmt.Sprintf("%s still has unconstrained parameter(s) on %s after remediation", rel, opLabel)
 			}
 		}
 		if baseUnresolvedParams > 0 {
-			if headUnresolvedParams > 0 || hasWeakParams(hOp) {
+			if headUnresolvedParams > 0 || hasPositiveCount(hOp.weakParamCounts) {
 				return fmt.Sprintf("%s still has unresolved or unconstrained parameter(s) on %s after remediation", rel, opLabel)
 			}
 			newStrictParams := 0
-			for _, pk := range sortedUnionKeys(hOp.strictParamKeys, hOp.strictParamCounts) {
-				hCount := strictParamCount(hOp, pk)
-				bCount := strictParamCount(bOp, pk) + weakParamCount(bOp, pk)
+			for _, pk := range sortedPositiveCountKeys(hOp.strictParamCounts) {
+				hCount := hOp.strictParamCounts[pk]
+				bCount := bOp.strictParamCounts[pk] + bOp.weakParamCounts[pk]
 				if hCount > bCount {
 					newStrictParams += hCount - bCount
 				}
@@ -4010,6 +4044,21 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 			}
 			if newStrictParams+newSwaggerBodies < baseUnresolvedParams {
 				return fmt.Sprintf("%s dropped parameter(s) on %s instead of resolving and constraining them during remediation", rel, opLabel)
+			}
+		}
+		if bOp.paramOpCount > 0 {
+			if opIsOA3 {
+				if hOp.strictParamOpCount < bOp.paramOpCount {
+					if baseHasWeakParams || baseUnresolvedParams > 0 {
+						return fmt.Sprintf("%s dropped parameter(s) on %s instead of resolving and constraining them during remediation", rel, opLabel)
+					}
+					return fmt.Sprintf("%s dropped strict parameter(s) on %s during remediation", rel, opLabel)
+				}
+			} else if hOp.strictSwaggerParamOrBodyOpCount < bOp.paramOpCount {
+				if baseHasWeakParams || baseUnresolvedParams > 0 {
+					return fmt.Sprintf("%s dropped parameter(s) on %s instead of resolving and constraining them during remediation", rel, opLabel)
+				}
+				return fmt.Sprintf("%s dropped strict parameter(s) on %s during remediation", rel, opLabel)
 			}
 		}
 	}

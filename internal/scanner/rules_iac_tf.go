@@ -537,6 +537,14 @@ func hclEvalStaticRat(n *gotreesitter.Node, lang *gotreesitter.Language, src []b
 						return nil, false
 					}
 					res = new(big.Rat).Quo(lhs, rhs)
+				case "%":
+					if rhs.Sign() == 0 {
+						return nil, false
+					}
+					qRat := new(big.Rat).Quo(lhs, rhs)
+					qInt := new(big.Int).Quo(qRat.Num(), qRat.Denom())
+					prod := new(big.Rat).Mul(new(big.Rat).SetInt(qInt), rhs)
+					res = new(big.Rat).Sub(lhs, prod)
 				default:
 					continue
 				}

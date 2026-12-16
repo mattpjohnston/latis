@@ -2706,8 +2706,8 @@ func cfnEvalStaticString(node *yaml.Node, docMappings *cfnDocMappings, depth int
 			return "", false
 		}
 		if valNode == nil {
-			// Missing mapping/key or duplicate keys: statically resolves to invalid empty string.
-			return "", true
+			// Missing mapping/key or duplicate keys: fails template evaluation.
+			return "", false
 		}
 		if s, okS := cfnEvalStaticString(valNode, docMappings, depth+1, budget); okS {
 			return s, true
@@ -2715,8 +2715,8 @@ func cfnEvalStaticString(node *yaml.Node, docMappings *cfnDocMappings, depth int
 		if budget.isExceeded() {
 			return "", false
 		}
-		// Non-string mapping entry (e.g. null/list/bool) cannot be a valid scalar WebACL ARN/ID.
-		return "", true
+		// Non-string mapping entry (e.g. null/list/bool) cannot be a valid scalar string.
+		return "", false
 
 	case "Fn::Join":
 		if arg.Kind != yaml.SequenceNode || len(arg.Content) != 2 {
@@ -2736,7 +2736,7 @@ func cfnEvalStaticString(node *yaml.Node, docMappings *cfnDocMappings, depth int
 				sSrc, okSS := cfnEvalStaticString(listArg.Content[1], docMappings, depth+1, budget)
 				if okSD && okSS {
 					if sDelim == "" {
-						return "", true
+						return "", false
 					}
 					parts := strings.SplitN(sSrc, sDelim, maxCFNEdgeTemplatePieces+1)
 					if len(parts) > maxCFNEdgeTemplatePieces {
@@ -2760,7 +2760,7 @@ func cfnEvalStaticString(node *yaml.Node, docMappings *cfnDocMappings, depth int
 			if listOp == "Fn::FindInMap" {
 				if valNode, staticKeys := cfnResolveFindInMapNode(listArg, docMappings, depth+1, budget); staticKeys && !budget.isExceeded() {
 					if valNode == nil || valNode.Kind != yaml.SequenceNode {
-						return "", true
+						return "", false
 					}
 					var parts []string
 					totalLen := 0
@@ -2824,7 +2824,7 @@ func cfnEvalStaticString(node *yaml.Node, docMappings *cfnDocMappings, depth int
 				sSrc, okSS := cfnEvalStaticString(listArg.Content[1], docMappings, depth+1, budget)
 				if okSD && okSS {
 					if sDelim == "" {
-						return "", true
+						return "", false
 					}
 					parts := strings.SplitN(sSrc, sDelim, maxCFNEdgeTemplatePieces+1)
 					if len(parts) > maxCFNEdgeTemplatePieces {
@@ -2832,7 +2832,7 @@ func cfnEvalStaticString(node *yaml.Node, docMappings *cfnDocMappings, depth int
 						return "", false
 					}
 					if idx >= len(parts) {
-						return "", true
+						return "", false
 					}
 					return parts[idx], true
 				}
@@ -2840,7 +2840,7 @@ func cfnEvalStaticString(node *yaml.Node, docMappings *cfnDocMappings, depth int
 			if listOp == "Fn::FindInMap" {
 				if valNode, staticKeys := cfnResolveFindInMapNode(listArg, docMappings, depth+1, budget); staticKeys && !budget.isExceeded() {
 					if valNode == nil || valNode.Kind != yaml.SequenceNode || idx >= len(valNode.Content) {
-						return "", true
+						return "", false
 					}
 					return cfnEvalStaticString(valNode.Content[idx], docMappings, depth+1, budget)
 				}
@@ -2851,7 +2851,7 @@ func cfnEvalStaticString(node *yaml.Node, docMappings *cfnDocMappings, depth int
 			return "", false
 		}
 		if idx >= len(list.Content) {
-			return "", true
+			return "", false
 		}
 		return cfnEvalStaticString(list.Content[idx], docMappings, depth+1, budget)
 
@@ -4093,6 +4093,7 @@ func yamlNodeHasEnvoyHardeningASTVisited(node *yaml.Node, visited map[*yaml.Node
 			if k != nil && k.Kind == yaml.ScalarNode {
 				switch k.Value {
 				case "filter_chains", "filterChains",
+					"default_filter_chain", "defaultFilterChain",
 					"http_filters", "httpFilters",
 					"downstream_tls_context", "downstreamTlsContext",
 					"common_tls_context", "commonTlsContext",
@@ -4958,9 +4959,12 @@ func collectHAProxySectionReachability(
 		}
 
 		frontendTerminated := false
+		var frontendTerminalRules [][]haproxyTok
 		for phase := 1; phase <= 4; phase++ {
 			phaseStopped := false
 			phaseAllowedRates := make(map[haproxyRateFetch][]haproxyRateInterval)
+			phaseAllowedOnlyRates := make(map[haproxyRateFetch][]haproxyRateInterval)
+			phaseTerminatedRates := make(map[haproxyRateFetch][]haproxyRateInterval)
 			var phaseShortCircuits [][]haproxyTok
 			for idx, e := range blk.Entries {
 				p, actionIdx, okPhase := haproxyPhaseOrder(e.Directive, e.Args)
@@ -4975,9 +4979,13 @@ func collectHAProxySectionReachability(
 
 				if isHAProxyPhaseShortCircuit(phase, action) {
 					phaseShortCircuits = append(phaseShortCircuits, rest)
+					isTerminal := phase == 4 && (action == "return" || action == "redirect")
+					if isTerminal {
+						frontendTerminalRules = append(frontendTerminalRules, rest)
+					}
 					if haproxyActionIsUnconditionallyTrue(rest, sectionACLs, defaultsACLs, preCanon, preZeroFetch) {
 						phaseStopped = true
-						if phase == 4 && (action == "return" || action == "redirect") {
+						if isTerminal {
 							frontendTerminated = true
 						}
 						break
@@ -4987,6 +4995,27 @@ func collectHAProxySectionReachability(
 						phaseAllowedRates[cf] = merged
 						if haproxyIntervalsCoverAll(merged) {
 							phaseStopped = true
+						}
+						if isTerminal {
+							effIvs := ivs
+							if prevAllowed := phaseAllowedOnlyRates[cf]; len(prevAllowed) > 0 {
+								effIvs = haproxyIntersectIntervals(ivs, haproxyComplementIntervals(prevAllowed))
+							}
+							if len(effIvs) > 0 {
+								tMerged := haproxyNormalizeIntervals(append(phaseTerminatedRates[cf], effIvs...))
+								phaseTerminatedRates[cf] = tMerged
+								if haproxyIntervalsCoverAll(tMerged) {
+									frontendTerminated = true
+								}
+							}
+						} else if phase == 4 && action == "allow" {
+							effIvs := ivs
+							if prevTerm := phaseTerminatedRates[cf]; len(prevTerm) > 0 {
+								effIvs = haproxyIntersectIntervals(ivs, haproxyComplementIntervals(prevTerm))
+							}
+							if len(effIvs) > 0 {
+								phaseAllowedOnlyRates[cf] = haproxyNormalizeIntervals(append(phaseAllowedOnlyRates[cf], effIvs...))
+							}
 						}
 					}
 					continue
@@ -5050,8 +5079,7 @@ func collectHAProxySectionReachability(
 					if !haproxyActionCondIsReachable(rest, sectionACLs, defaultsACLs, preCanon, phaseAllowedRates, preZeroFetch) {
 						continue
 					}
-					targetCF := preCanon.canonicalize(haproxyRateFetch{usesSlot: true, slot: slot, rateType: gpcRate})
-					if !haproxyGPCIncHasUnboundedTail(rest, targetCF, phaseShortCircuits, sectionACLs, defaultsACLs, preCanon, preZeroFetch) {
+					if !haproxyGPCIncHasUnboundedTail(rest, slot, gpcRate, phaseShortCircuits, sectionACLs, defaultsACLs, preCanon, preZeroFetch) {
 						continue
 					}
 					if markHAProxyNestedBool(everGPCIncSlots, slot, gpcRate) {
@@ -5138,7 +5166,6 @@ func collectHAProxySectionReachability(
 				beCanon := newHAProxyFetchCanon(beBlk.Name)
 				for s, tbl := range preCanon.slotTables {
 					if preCanon.slotAmbiguous[s] {
-						beCanon.slotAmbiguous[s] = true
 						continue
 					}
 					remapped := remapHAProxyTableName(tbl, blk.Name, beBlk.Name)
@@ -5146,6 +5173,18 @@ func collectHAProxySectionReachability(
 						remapped = unnamedFrontSentinel
 					}
 					beCanon.recordSlot(s, remapped, preCanon.slotKeys[s])
+				}
+				for s := range preCanon.slotAmbiguous {
+					beCanon.slotAmbiguous[s] = true
+				}
+				for s, tbls := range preCanon.slotCandidateTables {
+					for tbl := range tbls {
+						remapped := remapHAProxyTableName(tbl, blk.Name, beBlk.Name)
+						if tbl == "" && strings.TrimSpace(blk.Name) == "" {
+							remapped = unnamedFrontSentinel
+						}
+						markHAProxyNestedBool(beCanon.slotCandidateTables, s, remapped)
+					}
 				}
 				beTrackEvents := make([]haproxyTrackEvent, 0, len(trackEvents))
 				for _, ev := range trackEvents {
@@ -5301,9 +5340,23 @@ func collectHAProxySectionReachability(
 							if !haproxyActionCondIsReachable(rest, beACLs, beInfo.defaultsACLs, beCanon, phaseAllowedRates, beZeroFetch) {
 								continue
 							}
-							beTargetCF := beCanon.canonicalize(haproxyRateFetch{usesSlot: true, slot: slot, rateType: gpcRate})
-							if !haproxyGPCIncHasUnboundedTail(rest, beTargetCF, bePhaseShortCircuits, beACLs, beInfo.defaultsACLs, beCanon, beZeroFetch) {
+							if !haproxyGPCIncHasUnboundedTail(rest, slot, gpcRate, bePhaseShortCircuits, beACLs, beInfo.defaultsACLs, beCanon, beZeroFetch) {
 								continue
+							}
+							if len(frontendTerminalRules) > 0 {
+								feTargetTables := make(map[string]bool)
+								for beTbl := range beCanon.slotCandidateTables[slot] {
+									if feTbl, okFe := toFrontTable(beTbl); okFe {
+										feTargetTables[feTbl] = true
+									}
+								}
+								feSlot := -1
+								if trackedSlotsSoFar[slot][gpcRate] {
+									feSlot = slot
+								}
+								if !haproxyGPCIncHasUnboundedTailWithTargets(nil, feSlot, gpcRate, feTargetTables, frontendTerminalRules, sectionACLs, defaultsACLs, preCanon, preZeroFetch) {
+									continue
+								}
 							}
 							if trackedSlotsSoFar[slot][gpcRate] {
 								if markHAProxyNestedBool(everGPCIncSlots, slot, gpcRate) {
@@ -5626,8 +5679,7 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 					if !haproxyActionCondIsReachable(rest, sectionACLs, defaultsACLs, canon, phaseAllowedRates, allowIntervalsZeroFetch) {
 						continue
 					}
-					targetCF := canon.canonicalize(haproxyRateFetch{usesSlot: true, slot: slot, rateType: gpcRate})
-					if !haproxyGPCIncHasUnboundedTail(rest, targetCF, phaseShortCircuits, sectionACLs, defaultsACLs, canon, allowIntervalsZeroFetch) {
+					if !haproxyGPCIncHasUnboundedTail(rest, slot, gpcRate, phaseShortCircuits, sectionACLs, defaultsACLs, canon, allowIntervalsZeroFetch) {
 						continue
 					}
 					if gpcIncSlots[slot] == nil {
@@ -5913,18 +5965,20 @@ type haproxyRateFetch struct {
 }
 
 type haproxyFetchCanon struct {
-	sectionName   string
-	slotTables    map[int]string
-	slotKeys      map[int]string
-	slotAmbiguous map[int]bool
+	sectionName         string
+	slotTables          map[int]string
+	slotKeys            map[int]string
+	slotAmbiguous       map[int]bool
+	slotCandidateTables map[int]map[string]bool
 }
 
 func newHAProxyFetchCanon(sectionName string) haproxyFetchCanon {
 	return haproxyFetchCanon{
-		sectionName:   strings.TrimSpace(sectionName),
-		slotTables:    make(map[int]string),
-		slotKeys:      make(map[int]string),
-		slotAmbiguous: make(map[int]bool),
+		sectionName:         strings.TrimSpace(sectionName),
+		slotTables:          make(map[int]string),
+		slotKeys:            make(map[int]string),
+		slotAmbiguous:       make(map[int]bool),
+		slotCandidateTables: make(map[int]map[string]bool),
 	}
 }
 
@@ -5937,6 +5991,7 @@ func (c haproxyFetchCanon) canonTable(raw string) string {
 }
 
 func (c *haproxyFetchCanon) recordSlot(slot int, canonTbl, trackKey string) {
+	markHAProxyNestedBool(c.slotCandidateTables, slot, canonTbl)
 	if c.slotAmbiguous[slot] {
 		return
 	}
@@ -7153,6 +7208,231 @@ func haproxyActionCondIsReachable(
 	return !haproxyConditionIsShadowed(polarity, condTokens, sectionACLs, defaultsACLs, canon, phaseAllowedRates, zeroFetch)
 }
 
+// haproxyTermTailEval evaluates whether a condition term can hold (mayHold) and
+// whether it is guaranteed to hold (mustHold) once all live (non-zero) tracked
+// rate counters grow past every finite threshold in the condition.
+func haproxyTermTailEval(
+	term haproxyCondTerm,
+	sectionACLs, defaultsACLs map[string]haproxyNamedACL,
+	canon haproxyFetchCanon,
+	zeroFetch func(haproxyRateFetch) bool,
+) (mayHold, mustHold bool) {
+	if val, isConst := haproxyTermConstEval(term, sectionACLs, defaultsACLs, canon, zeroFetch); isConst {
+		return val, val
+	}
+	if term.isAnon {
+		preds, ok := parseHAProxyRatePredicates(term.anonTokens)
+		if !ok || len(preds) == 0 {
+			return true, false
+		}
+		ivs := haproxyIntervalsForPreds(preds)
+		if term.negated {
+			ivs = haproxyComplementIntervals(ivs)
+		}
+		unbounded := haproxyIntervalsUnboundedAbove(ivs)
+		return unbounded, unbounded
+	}
+	acl, ok := lookupHAProxyNamedACL(term.aclName, sectionACLs, defaultsACLs)
+	if !ok {
+		return true, false
+	}
+	byFetch := make(map[haproxyRateFetch][]haproxyRatePredicate)
+	for _, p := range acl.ratePreds {
+		if zeroFetch != nil && zeroFetch(p.fetch) {
+			continue
+		}
+		cf := canon.canonicalize(p.fetch)
+		byFetch[cf] = append(byFetch[cf], p)
+	}
+	anyUnbounded := false
+	for _, fPreds := range byFetch {
+		if haproxyIntervalsUnboundedAbove(haproxyIntervalsForPreds(fPreds)) {
+			anyUnbounded = true
+			break
+		}
+	}
+	if !term.negated {
+		if anyUnbounded {
+			return true, true
+		}
+		if acl.hasNonRate {
+			return true, false
+		}
+		return false, false
+	}
+	if anyUnbounded {
+		return false, false
+	}
+	if acl.hasNonRate {
+		return true, false
+	}
+	if len(byFetch) > 0 {
+		return true, true
+	}
+	return true, false
+}
+
+// haproxyBranchesTailTautology reports whether a disjunction of AND-branches is
+// guaranteed true once all live (non-zero) tracked rate counters grow past
+// every finite threshold (including compound multi-fetch branches such as
+// `{ sc_gpc0_rate(0) ge 1 } { sc_http_req_rate(0) ge 1 }` and propositional
+// tautologies over remaining non-rate atoms).
+func haproxyBranchesTailTautology(
+	branches [][]haproxyCondTerm,
+	sectionACLs, defaultsACLs map[string]haproxyNamedACL,
+	canon haproxyFetchCanon,
+	zeroFetch func(haproxyRateFetch) bool,
+) bool {
+	if len(branches) == 0 {
+		return false
+	}
+	type lit struct {
+		atomIdx int
+		negated bool
+	}
+	atomIdxMap := make(map[string]int)
+	var liveClauses [][]lit
+	singlePos := make(map[string]bool)
+	singleNeg := make(map[string]bool)
+
+	for _, br := range branches {
+		if len(br) == 0 {
+			continue
+		}
+		dead, _ := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, zeroFetch)
+		if dead {
+			continue
+		}
+		var uncertain []haproxyCondTerm
+		branchDeadInTail := false
+		for _, term := range br {
+			mayHold, mustHold := haproxyTermTailEval(term, sectionACLs, defaultsACLs, canon, zeroFetch)
+			if !mayHold {
+				branchDeadInTail = true
+				break
+			}
+			if mustHold {
+				continue
+			}
+			uncertain = append(uncertain, term)
+		}
+		if branchDeadInTail {
+			continue
+		}
+		if len(uncertain) == 0 {
+			return true
+		}
+		if len(uncertain) == 1 {
+			k := haproxyCondTermAtomKey(uncertain[0])
+			if k != "" {
+				if uncertain[0].negated {
+					if singlePos[k] {
+						return true
+					}
+					singleNeg[k] = true
+				} else {
+					if singleNeg[k] {
+						return true
+					}
+					singlePos[k] = true
+				}
+			}
+		}
+		clause := make([]lit, 0, len(uncertain))
+		validClause := true
+		for _, term := range uncertain {
+			k := haproxyCondTermAtomKey(term)
+			if k == "" {
+				validClause = false
+				break
+			}
+			idx, exists := atomIdxMap[k]
+			if !exists {
+				idx = len(atomIdxMap)
+				atomIdxMap[k] = idx
+			}
+			clause = append(clause, lit{atomIdx: idx, negated: term.negated})
+		}
+		if validClause {
+			liveClauses = append(liveClauses, clause)
+		}
+	}
+
+	numAtoms := len(atomIdxMap)
+	if numAtoms > 0 && numAtoms <= 8 && len(liveClauses) > 1 {
+		limit := 1 << numAtoms
+		allSat := true
+		for mask := 0; mask < limit; mask++ {
+			anyClauseTrue := false
+			for _, cl := range liveClauses {
+				clauseTrue := true
+				for _, l := range cl {
+					bit := (mask>>l.atomIdx)&1 == 1
+					if l.negated {
+						bit = !bit
+					}
+					if !bit {
+						clauseTrue = false
+						break
+					}
+				}
+				if clauseTrue {
+					anyClauseTrue = true
+					break
+				}
+			}
+			if !anyClauseTrue {
+				allSat = false
+				break
+			}
+		}
+		if allSat {
+			return true
+		}
+	}
+	return false
+}
+
+func haproxyShortCircuitBlocksTail(
+	scRest []haproxyTok,
+	sectionACLs, defaultsACLs map[string]haproxyNamedACL,
+	canon haproxyFetchCanon,
+	zeroFetch func(haproxyRateFetch) bool,
+) bool {
+	polarity, condTokens, hasCond := findHAProxyActionCondition(scRest)
+	if !hasCond {
+		return true
+	}
+	branches := parseHAProxyCondBranches(condTokens)
+	if len(branches) == 0 {
+		return false
+	}
+	if polarity == "if" {
+		return haproxyBranchesTailTautology(branches, sectionACLs, defaultsACLs, canon, zeroFetch)
+	}
+	// polarity == "unless": short-circuits in the tail if every live branch is false in the tail.
+	for _, br := range branches {
+		if len(br) == 0 {
+			continue
+		}
+		if dead, _ := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, zeroFetch); dead {
+			continue
+		}
+		branchLiveInTail := true
+		for _, term := range br {
+			mayHold, _ := haproxyTermTailEval(term, sectionACLs, defaultsACLs, canon, zeroFetch)
+			if !mayHold {
+				branchLiveInTail = false
+				break
+			}
+		}
+		if branchLiveInTail {
+			return false
+		}
+	}
+	return true
+}
+
 // haproxyGPCIncHasUnboundedTail verifies that a `sc-inc-gpc*` rule can keep
 // incrementing its target `gpc*_rate` counter across `[0, +inf)` without a
 // finite ceiling or unreachable barrier from either its own condition or
@@ -7160,14 +7440,48 @@ func haproxyActionCondIsReachable(
 // same phase.
 func haproxyGPCIncHasUnboundedTail(
 	rest []haproxyTok,
-	targetCF haproxyRateFetch,
+	slot int,
+	gpcRate string,
 	phaseShortCircuits [][]haproxyTok,
 	sectionACLs, defaultsACLs map[string]haproxyNamedACL,
 	canon haproxyFetchCanon,
 	baseZeroFetch func(haproxyRateFetch) bool,
 ) bool {
+	return haproxyGPCIncHasUnboundedTailWithTargets(
+		rest, slot, gpcRate, canon.slotCandidateTables[slot],
+		phaseShortCircuits, sectionACLs, defaultsACLs, canon, baseZeroFetch,
+	)
+}
+
+func haproxyGPCIncHasUnboundedTailWithTargets(
+	rest []haproxyTok,
+	slot int,
+	gpcRate string,
+	targetTables map[string]bool,
+	phaseShortCircuits [][]haproxyTok,
+	sectionACLs, defaultsACLs map[string]haproxyNamedACL,
+	canon haproxyFetchCanon,
+	baseZeroFetch func(haproxyRateFetch) bool,
+) bool {
+	var targetCF haproxyRateFetch
+	hasTargetSlot := slot >= 0
+	if hasTargetSlot {
+		targetCF = canon.canonicalize(haproxyRateFetch{usesSlot: true, slot: slot, rateType: gpcRate})
+	}
+	isTargetFetch := func(cf haproxyRateFetch) bool {
+		if hasTargetSlot && cf == targetCF {
+			return true
+		}
+		if cf.rateType != gpcRate {
+			return false
+		}
+		if cf.usesSlot {
+			return hasTargetSlot && cf.slot == slot && (cf.tableName == "" || targetTables[cf.tableName])
+		}
+		return targetTables[cf.tableName]
+	}
 	nonZeroTargetFetch := func(raw haproxyRateFetch) bool {
-		if canon.canonicalize(raw) == targetCF {
+		if isTargetFetch(canon.canonicalize(raw)) {
 			return false
 		}
 		if baseZeroFetch != nil {
@@ -7177,9 +7491,16 @@ func haproxyGPCIncHasUnboundedTail(
 	}
 
 	allowedByFetch := make(map[haproxyRateFetch][]haproxyRateInterval)
+	var scIfBranches [][]haproxyCondTerm
 	for _, scRest := range phaseShortCircuits {
 		if haproxyActionIsUnconditionallyTrue(scRest, sectionACLs, defaultsACLs, canon, nonZeroTargetFetch) {
 			return false
+		}
+		if haproxyShortCircuitBlocksTail(scRest, sectionACLs, defaultsACLs, canon, nonZeroTargetFetch) {
+			return false
+		}
+		if scPol, scCondTokens, hasSCCond := findHAProxyActionCondition(scRest); hasSCCond && scPol == "if" {
+			scIfBranches = append(scIfBranches, parseHAProxyCondBranches(scCondTokens)...)
 		}
 		for cf, ivs := range haproxyAllowRuleMatchedIntervals(scRest, sectionACLs, defaultsACLs, canon, nonZeroTargetFetch) {
 			merged := haproxyNormalizeIntervals(append(allowedByFetch[cf], ivs...))
@@ -7188,6 +7509,15 @@ func haproxyGPCIncHasUnboundedTail(
 				return false
 			}
 		}
+	}
+
+	for _, allowed := range allowedByFetch {
+		if !haproxyIntervalsUnboundedAbove(haproxyComplementIntervals(allowed)) {
+			return false
+		}
+	}
+	if len(scIfBranches) > 0 && haproxyBranchesTailTautology(scIfBranches, sectionACLs, defaultsACLs, canon, nonZeroTargetFetch) {
+		return false
 	}
 
 	subtractAllowed := func(cf haproxyRateFetch, ivs []haproxyRateInterval) []haproxyRateInterval {
@@ -7199,8 +7529,16 @@ func haproxyGPCIncHasUnboundedTail(
 
 	polarity, condTokens, hasCond := findHAProxyActionCondition(rest)
 	if !hasCond {
-		rem := subtractAllowed(targetCF, []haproxyRateInterval{{lo: 0, hi: math.MaxInt}})
-		return haproxyIntervalsCoverAll(rem)
+		for cf, allowed := range allowedByFetch {
+			if isTargetFetch(cf) && !haproxyIntervalsCoverAll(haproxyComplementIntervals(allowed)) {
+				return false
+			}
+		}
+		if hasTargetSlot {
+			rem := subtractAllowed(targetCF, []haproxyRateInterval{{lo: 0, hi: math.MaxInt}})
+			return haproxyIntervalsCoverAll(rem)
+		}
+		return true
 	}
 
 	branches := parseHAProxyCondBranches(condTokens)
@@ -7208,7 +7546,20 @@ func haproxyGPCIncHasUnboundedTail(
 		return false
 	}
 	if polarity == "if" {
-		var reachableTarget []haproxyRateInterval
+		type analyzedBranch struct {
+			bounds    map[haproxyRateFetch][]haproxyRateInterval
+			multiACLs []map[haproxyRateFetch][]haproxyRateInterval
+		}
+		observedTargets := make(map[haproxyRateFetch]bool)
+		if hasTargetSlot {
+			observedTargets[targetCF] = true
+		}
+		for cf := range allowedByFetch {
+			if isTargetFetch(cf) {
+				observedTargets[cf] = true
+			}
+		}
+		var liveBranches []analyzedBranch
 		for _, br := range branches {
 			dead, bounds := haproxyAnalyzeAndBranch(br, sectionACLs, defaultsACLs, canon, nonZeroTargetFetch)
 			if dead {
@@ -7216,6 +7567,9 @@ func haproxyGPCIncHasUnboundedTail(
 			}
 			branchShadowed := false
 			for cf, ivs := range bounds {
+				if isTargetFetch(cf) {
+					observedTargets[cf] = true
+				}
 				if len(subtractAllowed(cf, ivs)) == 0 {
 					branchShadowed = true
 					break
@@ -7224,6 +7578,7 @@ func haproxyGPCIncHasUnboundedTail(
 			if branchShadowed {
 				continue
 			}
+			var multiACLs []map[haproxyRateFetch][]haproxyRateInterval
 			for _, term := range br {
 				if term.isAnon || term.negated {
 					continue
@@ -7232,45 +7587,113 @@ func haproxyGPCIncHasUnboundedTail(
 				if !ok || acl.hasNonRate || acl.alwaysTrue || len(acl.ratePreds) == 0 {
 					continue
 				}
-				anyReachable := false
+				byFetch := make(map[haproxyRateFetch][]haproxyRatePredicate)
+				anyZeroTrue := false
 				for _, p := range acl.ratePreds {
 					if nonZeroTargetFetch(p.fetch) {
 						if haproxyIntervalsContainZero(haproxyIntervalsForPreds([]haproxyRatePredicate{p})) {
-							anyReachable = true
+							anyZeroTrue = true
 							break
 						}
 						continue
 					}
 					cf := canon.canonicalize(p.fetch)
+					if isTargetFetch(cf) {
+						observedTargets[cf] = true
+					}
+					byFetch[cf] = append(byFetch[cf], p)
+				}
+				if anyZeroTrue {
+					continue
+				}
+				aclByFetch := make(map[haproxyRateFetch][]haproxyRateInterval, len(byFetch))
+				anyReachable := false
+				for cf, fPreds := range byFetch {
 					cur, hasB := bounds[cf]
 					if !hasB {
 						cur = []haproxyRateInterval{{lo: 0, hi: math.MaxInt}}
 					}
-					pIvs := haproxyIntervalsForPreds([]haproxyRatePredicate{p})
-					if len(subtractAllowed(cf, haproxyIntersectIntervals(cur, pIvs))) > 0 {
+					rem := subtractAllowed(cf, haproxyIntersectIntervals(cur, haproxyIntervalsForPreds(fPreds)))
+					if len(rem) > 0 {
+						aclByFetch[cf] = rem
 						anyReachable = true
-						break
 					}
 				}
 				if !anyReachable {
 					branchShadowed = true
 					break
 				}
+				multiACLs = append(multiACLs, aclByFetch)
 			}
 			if branchShadowed {
 				continue
 			}
-			targetIvs, hasB := bounds[targetCF]
-			if !hasB {
-				targetIvs = []haproxyRateInterval{{lo: 0, hi: math.MaxInt}}
-			}
-			reachableTarget = append(reachableTarget, subtractAllowed(targetCF, targetIvs)...)
+			liveBranches = append(liveBranches, analyzedBranch{
+				bounds:    bounds,
+				multiACLs: multiACLs,
+			})
 		}
-		return haproxyIntervalsCoverAll(reachableTarget)
+		if len(liveBranches) == 0 {
+			return false
+		}
+		for tf := range observedTargets {
+			var reachableTarget []haproxyRateInterval
+			for _, lb := range liveBranches {
+				otherBounded := false
+				for cf, ivs := range lb.bounds {
+					if cf == tf {
+						continue
+					}
+					if !haproxyIntervalsUnboundedAbove(subtractAllowed(cf, ivs)) {
+						otherBounded = true
+						break
+					}
+				}
+				if otherBounded {
+					continue
+				}
+				targetIvs, hasB := lb.bounds[tf]
+				if !hasB {
+					targetIvs = []haproxyRateInterval{{lo: 0, hi: math.MaxInt}}
+				}
+				targetIvs = subtractAllowed(tf, targetIvs)
+				for _, aclByFetch := range lb.multiACLs {
+					hasUnboundedOther := false
+					for cf, rem := range aclByFetch {
+						if cf != tf && haproxyIntervalsUnboundedAbove(rem) {
+							hasUnboundedOther = true
+							break
+						}
+					}
+					if hasUnboundedOther {
+						continue
+					}
+					tfIvs, hasTF := aclByFetch[tf]
+					if !hasTF {
+						targetIvs = nil
+						break
+					}
+					targetIvs = haproxyIntersectIntervals(targetIvs, tfIvs)
+				}
+				if len(targetIvs) > 0 {
+					reachableTarget = append(reachableTarget, targetIvs...)
+				}
+			}
+			if !haproxyIntervalsCoverAll(reachableTarget) {
+				return false
+			}
+		}
+		return true
 	}
 
 	// polarity == "unless": fires when every branch is false.
 	if haproxyBranchesAreTautology(branches, sectionACLs, defaultsACLs, canon, nonZeroTargetFetch) {
+		return false
+	}
+	allBlockingBranches := make([][]haproxyCondTerm, 0, len(scIfBranches)+len(branches))
+	allBlockingBranches = append(allBlockingBranches, scIfBranches...)
+	allBlockingBranches = append(allBlockingBranches, branches...)
+	if haproxyBranchesTailTautology(allBlockingBranches, sectionACLs, defaultsACLs, canon, nonZeroTargetFetch) {
 		return false
 	}
 	guaranteedByFetch := make(map[haproxyRateFetch][]haproxyRateInterval)
@@ -7282,23 +7705,30 @@ func haproxyGPCIncHasUnboundedTail(
 			guaranteedByFetch[cf] = haproxyNormalizeIntervals(append(guaranteedByFetch[cf], ivs...))
 		}
 	}
-	for cf, allowed := range allowedByFetch {
-		if len(allowed) == 0 {
-			continue
-		}
-		if gIvs, ok := guaranteedByFetch[cf]; ok && len(gIvs) > 0 {
-			combined := make([]haproxyRateInterval, 0, len(allowed)+len(gIvs))
-			combined = append(combined, allowed...)
-			combined = append(combined, gIvs...)
-			if haproxyIntervalsCoverAll(combined) {
+	allFetches := make(map[haproxyRateFetch]bool, len(allowedByFetch)+len(guaranteedByFetch)+1)
+	if hasTargetSlot {
+		allFetches[targetCF] = true
+	}
+	for cf := range allowedByFetch {
+		allFetches[cf] = true
+	}
+	for cf := range guaranteedByFetch {
+		allFetches[cf] = true
+	}
+	for cf := range allFetches {
+		blocked := make([]haproxyRateInterval, 0, len(allowedByFetch[cf])+len(guaranteedByFetch[cf]))
+		blocked = append(blocked, allowedByFetch[cf]...)
+		blocked = append(blocked, guaranteedByFetch[cf]...)
+		rem := haproxyComplementIntervals(blocked)
+		if isTargetFetch(cf) {
+			if !haproxyIntervalsCoverAll(rem) {
 				return false
 			}
+		} else if !haproxyIntervalsUnboundedAbove(rem) {
+			return false
 		}
 	}
-	blocked := make([]haproxyRateInterval, 0, len(allowedByFetch[targetCF])+len(guaranteedByFetch[targetCF]))
-	blocked = append(blocked, allowedByFetch[targetCF]...)
-	blocked = append(blocked, guaranteedByFetch[targetCF]...)
-	return haproxyIntervalsCoverAll(haproxyComplementIntervals(blocked))
+	return true
 }
 
 func parseHAProxyTrackSCArgs(rest []haproxyTok) (trackKey, tableName string, hasCond bool, polarity string, condTokens []string, ok bool) {
@@ -7835,7 +8265,7 @@ func envoyEdgeHCMConfigNode(hcmNode *yaml.Node) *yaml.Node {
 	if hcmNode == nil || hcmNode.Kind != yaml.MappingNode || !isEnvoyHCMNode(hcmNode) {
 		return nil
 	}
-	for _, containerKey := range []string{"listeners", "filter_chains", "filterChains", "transport_socket", "transportSocket", "clusters", "static_resources", "staticResources"} {
+	for _, containerKey := range []string{"listeners", "filter_chains", "filterChains", "default_filter_chain", "defaultFilterChain", "transport_socket", "transportSocket", "clusters", "static_resources", "staticResources"} {
 		if yamlMappingValue(hcmNode, containerKey) != nil {
 			return nil
 		}
@@ -7935,7 +8365,8 @@ func walkEnvoyEdgeNode(relPath string, node *yaml.Node, depth int, active, activ
 		// Detect Envoy listener address to avoid flagging loopback-only listeners.
 		loopback := inLoopback
 		curListener := listenerName
-		if yamlMappingValue(node, "filter_chains") != nil || yamlMappingValue(node, "filterChains") != nil {
+		if yamlMappingValue(node, "filter_chains") != nil || yamlMappingValue(node, "filterChains") != nil ||
+			yamlMappingValue(node, "default_filter_chain") != nil || yamlMappingValue(node, "defaultFilterChain") != nil {
 			loopback = isEnvoyListenerLoopbackBudget(node, visits, budgetExceeded)
 			if budgetExceeded != nil && *budgetExceeded {
 				return
