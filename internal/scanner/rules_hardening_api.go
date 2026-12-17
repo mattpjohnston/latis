@@ -2861,19 +2861,31 @@ type openAPIUnresolvedPathKey struct {
 }
 
 type openAPIDocOpProfile struct {
-	hasBody                 bool
-	hasBodyFinding          bool
-	unresolvedBodyCount     int
-	strictMediaTypes        map[string]bool
-	weakMediaTypes          map[string]bool
-	pathSwaggerBodies       int
-	strictPathSwaggerBodies int
-	opSwaggerBodies         int
-	strictOpSwaggerBodies   int
-	pathUnresolvedParams    int
-	opUnresolvedParams      int
-	strictParams            map[string]bool
-	weakParams              map[string]bool
+	docIndex                     int
+	serverIdentity               string
+	hasBody                      bool
+	hasBodyFinding               bool
+	unresolvedBodyCount          int
+	strictMediaTypes             map[string]bool
+	weakMediaTypes               map[string]bool
+	pathSwaggerBodies            int
+	strictPathSwaggerBodies      int
+	opSwaggerBodies              int
+	strictOpSwaggerBodies        int
+	effectiveSwaggerBodies       int
+	effectiveStrictSwaggerBodies int
+	pathUnresolvedParams         int
+	opUnresolvedParams           int
+	strictParams                 map[string]bool
+	weakParams                   map[string]bool
+}
+
+type openAPIDocInventory struct {
+	isOpenAPI3      bool
+	rootServerID    string
+	hasRootFinding  bool
+	unresolvedPaths map[string]bool
+	ops             map[openAPIOpKey]openAPIDocOpProfile
 }
 
 type openAPIOpInventory struct {
@@ -2897,6 +2909,7 @@ type openAPISpecInventory struct {
 	pathDocCounts           map[openAPIUnresolvedPathKey]int
 	unresolvedPaths         map[openAPIUnresolvedPathKey]int
 	ops                     map[openAPIOpKey]*openAPIOpInventory
+	docs                    []openAPIDocInventory
 }
 
 func rawJSONOpenAPIKind(stripped []byte) (isOpenAPI, isOpenAPI3 bool) {
@@ -3017,6 +3030,7 @@ func inspectOpenAPI3ParamListForInventory(root, params *yaml.Node, isOpenAPI31 b
 
 type openAPIDocOpAccum struct {
 	entry                      *openAPIOpInventory
+	serverIDs                  map[string]bool
 	mediaTypes                 map[string]bool
 	mediaTypesWithSchema       map[string]bool
 	weakMediaTypes             map[string]bool
@@ -3029,6 +3043,12 @@ type openAPIDocOpAccum struct {
 	docStrictPathSwaggerBodies int
 	docOpSwaggerBodies         int
 	docStrictOpSwaggerBodies   int
+	docPathBodyNames           map[string]int
+	docStrictPathBodyNames     map[string]int
+	docPathUnnamedBodies       int
+	docOpBodyNames             map[string]int
+	docStrictOpBodyNames       map[string]int
+	docOpUnnamedBodies         int
 	strictParams               map[string]bool
 	weakParams                 map[string]bool
 }
@@ -3126,6 +3146,9 @@ func inspectSwagger2OpBodyParamsForInventory(root *yaml.Node, holders []*yaml.No
 			}
 			listBodies := 0
 			listStrictBodies := 0
+			listBodyNames := make(map[string]int)
+			listStrictBodyNames := make(map[string]int)
+			listUnnamedBodies := 0
 			for _, pe := range params.Content {
 				p, _, pUnresolved := resolveOpenAPINodeRefStrict(root, pe, make(map[string]bool), 0, budget)
 				if pUnresolved || p == nil || p.Kind != yaml.MappingNode {
@@ -3154,16 +3177,20 @@ func inspectSwagger2OpBodyParamsForInventory(root *yaml.Node, holders []*yaml.No
 				}
 				// Count every `in: body` slot within a single `parameters` list (even when unnamed
 				// or schema-less) so an unnamed `in: body` alongside a strict `in: body` cannot be
-				// deleted, while tracking path-level and op-level counts separately so overriding a
-				// path-level `in: body` with an op-level `in: body` does not double-count.
+				// deleted, while tracking per-(in, name) counts at path vs op level so Swagger 2.0
+				// override semantics (op-level `(body, name)` overrides same-name path-level body,
+				// while non-overridden path-level bodies are inherited) are exact.
 				listBodies++
 				acc.docHasBody = true
 				bodyStrict := true
 				if !hasKey {
+					listUnnamedBodies++
 					bodyStrict = false
 					entry.hasAnyFinding = true
 					entry.hasBodyFinding = true
 					acc.docHasBodyFinding = true
+				} else {
+					listBodyNames[pk]++
 				}
 				schemas := yamlMappingValuesExact(p, "schema")
 				if len(schemas) == 0 {
@@ -3182,6 +3209,7 @@ func inspectSwagger2OpBodyParamsForInventory(root *yaml.Node, holders []*yaml.No
 				}
 				if bodyStrict {
 					listStrictBodies++
+					listStrictBodyNames[pk]++
 				}
 			}
 			if isPathLevel {
@@ -3191,12 +3219,50 @@ func inspectSwagger2OpBodyParamsForInventory(root *yaml.Node, holders []*yaml.No
 				if listStrictBodies > acc.docStrictPathSwaggerBodies {
 					acc.docStrictPathSwaggerBodies = listStrictBodies
 				}
+				if listUnnamedBodies > acc.docPathUnnamedBodies {
+					acc.docPathUnnamedBodies = listUnnamedBodies
+				}
+				for pk, cnt := range listBodyNames {
+					if acc.docPathBodyNames == nil {
+						acc.docPathBodyNames = make(map[string]int, len(listBodyNames))
+					}
+					if cnt > acc.docPathBodyNames[pk] {
+						acc.docPathBodyNames[pk] = cnt
+					}
+				}
+				for pk, cnt := range listStrictBodyNames {
+					if acc.docStrictPathBodyNames == nil {
+						acc.docStrictPathBodyNames = make(map[string]int, len(listStrictBodyNames))
+					}
+					if cnt > acc.docStrictPathBodyNames[pk] {
+						acc.docStrictPathBodyNames[pk] = cnt
+					}
+				}
 			} else {
 				if listBodies > acc.docOpSwaggerBodies {
 					acc.docOpSwaggerBodies = listBodies
 				}
 				if listStrictBodies > acc.docStrictOpSwaggerBodies {
 					acc.docStrictOpSwaggerBodies = listStrictBodies
+				}
+				if listUnnamedBodies > acc.docOpUnnamedBodies {
+					acc.docOpUnnamedBodies = listUnnamedBodies
+				}
+				for pk, cnt := range listBodyNames {
+					if acc.docOpBodyNames == nil {
+						acc.docOpBodyNames = make(map[string]int, len(listBodyNames))
+					}
+					if cnt > acc.docOpBodyNames[pk] {
+						acc.docOpBodyNames[pk] = cnt
+					}
+				}
+				for pk, cnt := range listStrictBodyNames {
+					if acc.docStrictOpBodyNames == nil {
+						acc.docStrictOpBodyNames = make(map[string]int, len(listStrictBodyNames))
+					}
+					if cnt > acc.docStrictOpBodyNames[pk] {
+						acc.docStrictOpBodyNames[pk] = cnt
+					}
 				}
 			}
 		}
@@ -3258,6 +3324,7 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 			continue
 		}
 		inv.isOpenAPI = true
+		docIdx := len(inv.docs)
 
 		docUnresolvedPaths := make(map[openAPIUnresolvedPathKey]bool)
 		docOps := make(map[openAPIOpKey]*openAPIDocOpAccum)
@@ -3267,6 +3334,7 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 			}
 			acc := &openAPIDocOpAccum{
 				entry:                ensureOp(k),
+				serverIDs:            make(map[string]bool),
 				mediaTypes:           make(map[string]bool),
 				mediaTypesWithSchema: make(map[string]bool),
 				weakMediaTypes:       make(map[string]bool),
@@ -3308,18 +3376,24 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 			hostIsLocal = anyHost && allLocal
 		}
 
+		var docRootServerID string
 		if isOA3 {
-			for _, servers := range yamlMappingValuesExact(root, "servers") {
+			rootServerNodes := yamlMappingValuesExact(root, "servers")
+			docRootServerID, _ = extractOpenAPI3ServersIdentity(rootServerNodes)
+			for _, servers := range rootServerNodes {
 				if openAPI3ServersHasCleartextHTTP(servers) {
 					docHasRootTransportFinding = true
 					inv.hasRootTransportFinding = true
 				}
 			}
-		} else if !hostIsLocal {
-			for _, schemes := range yamlMappingValuesExact(root, "schemes") {
-				if swagger2SchemesHasCleartextHTTP(schemes) {
-					docHasRootTransportFinding = true
-					inv.hasRootTransportFinding = true
+		} else {
+			docRootServerID = extractSwagger2ServerIdentity(root)
+			if !hostIsLocal {
+				for _, schemes := range yamlMappingValuesExact(root, "schemes") {
+					if swagger2SchemesHasCleartextHTTP(schemes) {
+						docHasRootTransportFinding = true
+						inv.hasRootTransportFinding = true
+					}
 				}
 			}
 		}
@@ -3352,9 +3426,13 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 				pathUnresolvedParams := 0
 				pathStrictParams := make(map[string]bool)
 				pathWeakParams := make(map[string]bool)
+				pathServerID := docRootServerID
 				if isOA3 {
+					var pathServerNodes []*yaml.Node
 					for _, pathItem := range pathItems {
-						for _, pServers := range yamlMappingValuesExact(pathItem, "servers") {
+						pServs := yamlMappingValuesExact(pathItem, "servers")
+						pathServerNodes = append(pathServerNodes, pServs...)
+						for _, pServers := range pServs {
 							if openAPI3ServersHasCleartextHTTP(pServers) {
 								pathHasHTTPServer = true
 							}
@@ -3366,6 +3444,9 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 							}
 							pathUnresolvedParams += unresolvedCount
 						}
+					}
+					if psID, ok := extractOpenAPI3ServersIdentity(pathServerNodes); ok {
+						pathServerID = psID
 					}
 				}
 
@@ -3396,6 +3477,15 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 						}
 						if docHasRootTransportFinding || pathHasHTTPServer || pathHasParamFinding {
 							entry.hasAnyFinding = true
+						}
+						opServerID := pathServerID
+						if isOA3 && op != nil && op.Kind == yaml.MappingNode {
+							if osID, ok := extractOpenAPI3ServersIdentity(yamlMappingValuesExact(op, "servers")); ok {
+								opServerID = osID
+							}
+						}
+						if opServerID != "" {
+							acc.serverIDs[opServerID] = true
 						}
 						if isOA3 && !pathParamsApplied[opKey] {
 							pathParamsApplied[opKey] = true
@@ -3461,10 +3551,18 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 			}
 		}
 
+		docInv := openAPIDocInventory{
+			isOpenAPI3:      isOA3,
+			rootServerID:    docRootServerID,
+			hasRootFinding:  docHasRootTransportFinding,
+			unresolvedPaths: make(map[string]bool, len(docUnresolvedPaths)),
+			ops:             make(map[openAPIOpKey]openAPIDocOpProfile, len(docOps)),
+		}
 		docPathKeys := make(map[openAPIUnresolvedPathKey]bool, len(docUnresolvedPaths))
 		for upk := range docUnresolvedPaths {
 			inv.unresolvedPaths[upk]++
 			docPathKeys[upk] = true
+			docInv.unresolvedPaths[upk.path] = true
 		}
 		for opKey, acc := range docOps {
 			docPathKeys[openAPIUnresolvedPathKey{isOpenAPI3: opKey.isOpenAPI3, path: opKey.path}] = true
@@ -3475,9 +3573,22 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 				docUnresolvedBodyCount = 1
 				entry.unresolvedBodyCount++
 			}
-			swBodies := max(acc.docPathSwaggerBodies, acc.docOpSwaggerBodies)
-			if swBodies > 0 {
-				entry.swaggerBodySchemas += swBodies
+			effectiveSwaggerBodies := acc.docOpUnnamedBodies + acc.docPathUnnamedBodies
+			effectiveStrictSwaggerBodies := 0
+			for pk, cnt := range acc.docOpBodyNames {
+				effectiveSwaggerBodies += cnt
+				effectiveStrictSwaggerBodies += acc.docStrictOpBodyNames[pk]
+			}
+			for pk, cnt := range acc.docPathBodyNames {
+				if acc.docOpBodyNames[pk] > 0 {
+					// Swagger 2.0: op-level parameter with same (in, name) overrides path-level parameter.
+					continue
+				}
+				effectiveSwaggerBodies += cnt
+				effectiveStrictSwaggerBodies += acc.docStrictPathBodyNames[pk]
+			}
+			if effectiveSwaggerBodies > 0 {
+				entry.swaggerBodySchemas += effectiveSwaggerBodies
 			}
 			entry.unresolvedParamCount += acc.docPathUnresolvedParams + acc.docOpUnresolvedParams
 
@@ -3504,27 +3615,211 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 				entry.strictParamCounts[pk]++
 			}
 
-			entry.docProfiles = append(entry.docProfiles, openAPIDocOpProfile{
-				hasBody:                 acc.docHasBody,
-				hasBodyFinding:          acc.docHasBodyFinding,
-				unresolvedBodyCount:     docUnresolvedBodyCount,
-				strictMediaTypes:        docStrictMediaTypes,
-				weakMediaTypes:          acc.weakMediaTypes,
-				pathSwaggerBodies:       acc.docPathSwaggerBodies,
-				strictPathSwaggerBodies: acc.docStrictPathSwaggerBodies,
-				opSwaggerBodies:         acc.docOpSwaggerBodies,
-				strictOpSwaggerBodies:   acc.docStrictOpSwaggerBodies,
-				pathUnresolvedParams:    acc.docPathUnresolvedParams,
-				opUnresolvedParams:      acc.docOpUnresolvedParams,
-				strictParams:            acc.strictParams,
-				weakParams:              acc.weakParams,
-			})
+			serverIdentity := ""
+			if len(acc.serverIDs) > 0 {
+				ids := make([]string, 0, len(acc.serverIDs))
+				for sid := range acc.serverIDs {
+					ids = append(ids, sid)
+				}
+				sort.Strings(ids)
+				serverIdentity = strings.Join(ids, "\x00")
+			}
+
+			profile := openAPIDocOpProfile{
+				docIndex:                     docIdx,
+				serverIdentity:               serverIdentity,
+				hasBody:                      acc.docHasBody,
+				hasBodyFinding:               acc.docHasBodyFinding,
+				unresolvedBodyCount:          docUnresolvedBodyCount,
+				strictMediaTypes:             docStrictMediaTypes,
+				weakMediaTypes:               acc.weakMediaTypes,
+				pathSwaggerBodies:            acc.docPathSwaggerBodies,
+				strictPathSwaggerBodies:      acc.docStrictPathSwaggerBodies,
+				opSwaggerBodies:              acc.docOpSwaggerBodies,
+				strictOpSwaggerBodies:        acc.docStrictOpSwaggerBodies,
+				effectiveSwaggerBodies:       effectiveSwaggerBodies,
+				effectiveStrictSwaggerBodies: effectiveStrictSwaggerBodies,
+				pathUnresolvedParams:         acc.docPathUnresolvedParams,
+				opUnresolvedParams:           acc.docOpUnresolvedParams,
+				strictParams:                 acc.strictParams,
+				weakParams:                   acc.weakParams,
+			}
+			entry.docProfiles = append(entry.docProfiles, profile)
+			docInv.ops[opKey] = profile
 		}
+		inv.docs = append(inv.docs, docInv)
 		for pk := range docPathKeys {
 			inv.pathDocCounts[pk]++
 		}
 	}
 	return inv
+}
+
+// canonicalOpenAPIServerURL normalizes an OpenAPI server URL to a transport-scheme-independent
+// target identity so remediating cleartext `http://` -> `https://` preserves server identity
+// while distinguishing distinct hosts, non-default ports, and base paths.
+func canonicalOpenAPIServerURL(rawURL string) string {
+	s := strings.TrimSpace(rawURL)
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	schemePrefix := ""
+	defaultPort := ""
+	rest := ""
+	hasAuthority := false
+	switch {
+	case strings.HasPrefix(lower, "https://"):
+		rest = s[len("https://"):]
+		defaultPort = ":443"
+		hasAuthority = true
+	case strings.HasPrefix(lower, "http://"):
+		rest = s[len("http://"):]
+		defaultPort = ":80"
+		hasAuthority = true
+	case strings.HasPrefix(lower, "wss://"):
+		schemePrefix = "ws://"
+		rest = s[len("wss://"):]
+		defaultPort = ":443"
+		hasAuthority = true
+	case strings.HasPrefix(lower, "ws://"):
+		schemePrefix = "ws://"
+		rest = s[len("ws://"):]
+		defaultPort = ":80"
+		hasAuthority = true
+	case strings.HasPrefix(s, "//"):
+		rest = s[2:]
+		hasAuthority = true
+	default:
+		if idx := strings.Index(s, "://"); idx > 0 {
+			schemePrefix = strings.ToLower(s[:idx]) + "://"
+			rest = s[idx+3:]
+			hasAuthority = true
+		}
+	}
+	if !hasAuthority {
+		if s == "/" {
+			return "/"
+		}
+		return strings.TrimRight(s, "/")
+	}
+	splitIdx := strings.IndexAny(rest, "/?#")
+	var authority, tail string
+	if splitIdx >= 0 {
+		authority = rest[:splitIdx]
+		tail = rest[splitIdx:]
+	} else {
+		authority = rest
+	}
+	authority = strings.ToLower(strings.TrimSpace(authority))
+	if defaultPort != "" && strings.HasSuffix(authority, defaultPort) {
+		hostPart := strings.TrimSuffix(authority, defaultPort)
+		if !strings.Contains(hostPart, ":") || (strings.HasPrefix(hostPart, "[") && strings.HasSuffix(hostPart, "]")) {
+			authority = hostPart
+		}
+	}
+	if tail == "/" {
+		tail = ""
+	} else if !strings.ContainsAny(tail, "?#") {
+		tail = strings.TrimRight(tail, "/")
+	}
+	return schemePrefix + authority + tail
+}
+
+func extractOpenAPI3ServersIdentity(serverNodes []*yaml.Node) (string, bool) {
+	seen := make(map[string]bool)
+	var urls []string
+	addURL := func(raw string) {
+		norm := canonicalOpenAPIServerURL(raw)
+		if norm != "" && !seen[norm] {
+			seen[norm] = true
+			urls = append(urls, norm)
+		}
+	}
+	for _, servers := range serverNodes {
+		if servers == nil || servers.Kind != yaml.SequenceNode {
+			continue
+		}
+		for _, elem := range servers.Content {
+			srv := resolveYAMLAlias(elem)
+			if srv == nil || srv.Kind != yaml.MappingNode {
+				continue
+			}
+			for _, urlNode := range yamlMappingValuesExact(srv, "url") {
+				if rawURL, ok := yamlPlainStringScalar(urlNode); ok && strings.TrimSpace(rawURL) != "" {
+					expanded, truncated := expandOpenAPI3ServerURLs(srv, rawURL)
+					for _, cand := range expanded {
+						addURL(cand)
+					}
+					if truncated {
+						addURL(rawURL)
+					}
+				}
+			}
+		}
+	}
+	if len(urls) == 0 {
+		return "", false
+	}
+	sort.Strings(urls)
+	return strings.Join(urls, "\x00"), true
+}
+
+func extractSwagger2ServerIdentity(root *yaml.Node) string {
+	var hosts []string
+	seenHost := make(map[string]bool)
+	for _, hn := range yamlMappingValuesExact(root, "host") {
+		if hv, ok := yamlPlainStringScalar(hn); ok {
+			h := strings.ToLower(strings.TrimSpace(hv))
+			if h != "" && !seenHost[h] {
+				seenHost[h] = true
+				hosts = append(hosts, h)
+			}
+		}
+	}
+	var basePaths []string
+	seenBP := make(map[string]bool)
+	for _, bpn := range yamlMappingValuesExact(root, "basePath") {
+		if bpv, ok := yamlPlainStringScalar(bpn); ok {
+			bp := strings.TrimRight(strings.TrimSpace(bpv), "/")
+			if bp != "" && !strings.HasPrefix(bp, "/") {
+				bp = "/" + bp
+			}
+			if bp != "" && !seenBP[bp] {
+				seenBP[bp] = true
+				basePaths = append(basePaths, bp)
+			}
+		}
+	}
+	if len(hosts) == 0 && len(basePaths) == 0 {
+		return ""
+	}
+	var targets []string
+	seenTarget := make(map[string]bool)
+	addTarget := func(t string) {
+		if t != "" && !seenTarget[t] {
+			seenTarget[t] = true
+			targets = append(targets, t)
+		}
+	}
+	switch {
+	case len(hosts) > 0 && len(basePaths) > 0:
+		for _, h := range hosts {
+			for _, bp := range basePaths {
+				addTarget(h + bp)
+			}
+		}
+	case len(hosts) > 0:
+		for _, h := range hosts {
+			addTarget(h)
+		}
+	default:
+		for _, bp := range basePaths {
+			addTarget(bp)
+		}
+	}
+	sort.Strings(targets)
+	return strings.Join(targets, "\x00")
 }
 
 func openAPI3ServersHasCleartextHTTP(servers *yaml.Node) bool {
