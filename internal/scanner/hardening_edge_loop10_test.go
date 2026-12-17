@@ -344,17 +344,17 @@ frontend http_in
 frontend http_in
   bind *:80
   stick-table type ip size 100k expire 30s store http_req_rate(10s)
-  http-request track-sc0 src
-  acl bypass sc_http_req_rate(1) eq 0
+  acl bypass src_http_req_rate eq 0
   acl bypass path_beg /health
   http-request allow if bypass
+  http-request track-sc0 src
   http-request deny deny_status 429 if { sc_http_req_rate(0) gt 100 }
 `,
 			"repro3_pre_track_sc0_allow": `
 frontend http_in
   bind *:80
   stick-table type ip size 100k expire 30s store http_req_rate(10s)
-  http-request allow if { sc_http_req_rate(0) eq 0 }
+  http-request allow unless { sc_http_req_rate(0) eq 0 }
   http-request track-sc0 src
   http-request deny deny_status 429 if { sc_http_req_rate(0) gt 100 }
 `,
@@ -380,20 +380,20 @@ frontend http_in
   http-request track-sc0 src
   http-request deny deny_status 429 if { sc_http_req_rate(0) gt 100 }
 `,
-			"allow_untracked_slot1_eq0_and_tracked_gt50_shadows_deny": `
+			"allow_untracked_slot1_not_eq0_and_tracked_gt50_shadows_deny": `
 frontend http_in
   bind *:80
   stick-table type ip size 100k expire 30s store http_req_rate(10s)
   http-request track-sc0 src
-  http-request allow if { sc_http_req_rate(1) eq 0 } { sc_http_req_rate(0) gt 50 }
+  http-request allow if !{ sc_http_req_rate(1) eq 0 } { sc_http_req_rate(0) gt 50 }
   http-request deny deny_status 429 if { sc_http_req_rate(0) gt 100 }
 `,
-			"deny_unless_or_untracked_slot1_eq0": `
+			"deny_unless_or_untracked_slot1_not_eq0": `
 frontend http_in
   bind *:80
   stick-table type ip size 100k expire 30s store http_req_rate(10s)
   http-request track-sc0 src
-  http-request deny deny_status 429 unless { sc_http_req_rate(0) le 100 } || { sc_http_req_rate(1) eq 0 }
+  http-request deny deny_status 429 unless { sc_http_req_rate(0) le 100 } || !{ sc_http_req_rate(1) eq 0 }
 `,
 			"pre_track_src_rate_eq0_blocks_population": `
 frontend http_in
@@ -411,11 +411,11 @@ frontend http_in
   http-request track-sc0 src
   http-request deny deny_status 429 if { sc_http_req_rate(0) gt 100 }
 `,
-			"tcp_accept_pre_track_sc0_eq0_skips_tcp_track": `
+			"tcp_accept_pre_track_sc0_not_eq0_skips_tcp_track": `
 frontend http_in
   bind *:80
   stick-table type ip size 100k expire 30s store http_req_rate(10s)
-  tcp-request connection accept if { sc_http_req_rate(0) eq 0 }
+  tcp-request connection accept if !{ sc_http_req_rate(0) eq 0 }
   tcp-request connection track-sc0 src
   http-request deny deny_status 429 if { sc_http_req_rate(0) gt 100 }
 `,

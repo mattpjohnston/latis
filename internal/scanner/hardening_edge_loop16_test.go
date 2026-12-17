@@ -526,11 +526,11 @@ frontend api
   http-request allow if { path /p1 } || !{ path /p1 } { path /p2 } || !{ path /p1 } !{ path /p2 } { path /p3 } || !{ path /p1 } !{ path /p2 } !{ path /p3 } { path /p4 } || !{ path /p1 } !{ path /p2 } !{ path /p3 } !{ path /p4 } { path /p5 } || !{ path /p1 } !{ path /p2 } !{ path /p3 } !{ path /p4 } !{ path /p5 } { path /p6 } || !{ path /p1 } !{ path /p2 } !{ path /p3 } !{ path /p4 } !{ path /p5 } !{ path /p6 } { path /p7 } || !{ path /p1 } !{ path /p2 } !{ path /p3 } !{ path /p4 } !{ path /p5 } !{ path /p6 } !{ path /p7 } { path /p8 } || !{ path /p1 } !{ path /p2 } !{ path /p3 } !{ path /p4 } !{ path /p5 } !{ path /p6 } !{ path /p7 } !{ path /p8 } { path /p9 } || !{ path /p1 } !{ path /p2 } !{ path /p3 } !{ path /p4 } !{ path /p5 } !{ path /p6 } !{ path /p7 } !{ path /p8 } !{ path /p9 }
   http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
 `,
-			"hap3a_pre_track_allow_eq_0_combines_with_post_track_allow": `
+			"hap3a_pre_track_allow_not_eq_0_combines_with_post_track_allow": `
 frontend api
   bind *:80
   stick-table type ip size 100k expire 30s store http_req_rate(10s)
-  http-request allow if { path_beg /a } { sc_http_req_rate(0) eq 0 }
+  http-request allow if { path_beg /a } !{ sc_http_req_rate(0) eq 0 }
   http-request track-sc0 src
   http-request allow if !{ path_beg /a }
   http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }

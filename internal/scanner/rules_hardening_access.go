@@ -11,10 +11,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	crossplane "github.com/nginxinc/nginx-go-crossplane"
 	"github.com/odvcencio/gotreesitter"
 	"go.yaml.in/yaml/v3"
+	"golang.org/x/text/unicode/norm"
 
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
@@ -381,6 +383,12 @@ type hclJSONVariant struct {
 	hasDupKeys bool
 }
 
+// hclCanonicalObjectKey normalizes HCL2 object keys and identifiers to Unicode NFC
+// matching OpenTofu/HCL2 semantics while preserving exact case and significant whitespace.
+func hclCanonicalObjectKey(k string) string {
+	return norm.NFC.String(k)
+}
+
 type hclLocalVal struct {
 	hasStr               bool
 	str                  string
@@ -396,7 +404,7 @@ type hclLocalVal struct {
 	unresolvedElems      int
 	listVals             []hclLocalVal
 	objVal               map[string]hclLocalVal
-	objHasOwnDupOrDynKey bool
+	objHasDynamicKey     bool
 	objShadowedVals      map[string][]hclLocalVal
 	objShadowedTruncated map[string]bool
 	ambiguousVal         bool
@@ -447,13 +455,14 @@ func (s hclEvalScope) isActiveLocal(name string) bool {
 func (s hclEvalScope) resolveRoot(rootIdent, attr1 string, isLeaf bool) (hclLocalVal, bool) {
 	switch {
 	case rootIdent == "local":
-		if s.isActiveLocal(attr1) {
+		canonAttr := hclCanonicalObjectKey(attr1)
+		if s.isActiveLocal(canonAttr) {
 			return hclLocalVal{}, false
 		}
-		v, ok := s.locals[attr1]
+		v, ok := s.locals[canonAttr]
 		if !ok {
 			if s.parent != nil {
-				return s.parent.resolveRoot(rootIdent, attr1, isLeaf)
+				return s.parent.resolveRoot(rootIdent, canonAttr, isLeaf)
 			}
 			return hclLocalVal{}, false
 		}
@@ -646,6 +655,7 @@ func hclProjectVariantByKey(v hclJSONVariant, lookupKey string, out *[]hclJSONVa
 	if !ok {
 		return true
 	}
+	lookupKey = hclCanonicalObjectKey(lookupKey)
 	var matched []any
 	if val, exists := m[lookupKey]; exists {
 		matched = append(matched, val)
@@ -655,7 +665,7 @@ func hclProjectVariantByKey(v hclJSONVariant, lookupKey string, out *[]hclJSONVa
 		if k == lookupKey {
 			continue
 		}
-		if isTFInterpString(k) {
+		if isTFInterpString(k) || hclCanonicalObjectKey(k) == lookupKey {
 			altKeys = append(altKeys, k)
 		}
 	}
@@ -735,16 +745,18 @@ func hclResolveScopeValSteps(cur hclLocalVal, parentNode *gotreesitter.Node, sta
 	}
 
 	collectSiblingCandidates := func(obj hclLocalVal, lookupKey string, stepIdx int) {
-		if !obj.objHasOwnDupOrDynKey {
+		hasKeyShadow := len(obj.objShadowedVals[lookupKey]) > 0
+		hasKeyTruncated := obj.objShadowedTruncated[lookupKey]
+		if !obj.objHasDynamicKey && !hasKeyShadow && !hasKeyTruncated {
 			return
 		}
 		inheritDupKeys = true
 		inheritAmbiguous = true
-		if obj.objShadowedTruncated[lookupKey] {
+		if hasKeyTruncated {
 			inheritUnverified = true
 		}
 		var sibs []hclLocalVal
-		if obj.objVal != nil {
+		if obj.objHasDynamicKey && obj.objVal != nil {
 			var extraKeys []string
 			for k := range obj.objVal {
 				if k == lookupKey {
@@ -759,7 +771,7 @@ func hclResolveScopeValSteps(cur hclLocalVal, parentNode *gotreesitter.Node, sta
 				sibs = append(sibs, obj.objVal[k])
 			}
 		}
-		if len(obj.objShadowedVals[lookupKey]) > 0 {
+		if hasKeyShadow {
 			sibs = append(sibs, obj.objShadowedVals[lookupKey]...)
 		}
 		for _, sib := range sibs {
@@ -790,6 +802,7 @@ func hclResolveScopeValSteps(cur hclLocalVal, parentNode *gotreesitter.Node, sta
 	}
 
 	stepObjectLookup := func(lookupKey string, stepIdx int) (ok, stop bool) {
+		lookupKey = hclCanonicalObjectKey(lookupKey)
 		if len(steppedVariants) > 0 {
 			var nextStepped []hclJSONVariant
 			for _, sv := range steppedVariants {
@@ -822,7 +835,7 @@ func hclResolveScopeValSteps(cur hclLocalVal, parentNode *gotreesitter.Node, sta
 			cur = next
 			return true, false
 		}
-		if cur.objHasOwnDupOrDynKey && (len(altCandidates) > 0 || inheritUnverified) {
+		if (cur.objHasDynamicKey || len(cur.objShadowedVals[lookupKey]) > 0 || cur.objShadowedTruncated[lookupKey]) && (len(altCandidates) > 0 || inheritUnverified) {
 			if stepIdx+1 < parentNode.NamedChildCount() && len(steppedVariants) > 0 {
 				inheritUnverified = true
 			}
@@ -954,6 +967,14 @@ func hclResolveScopeValSteps(cur hclLocalVal, parentNode *gotreesitter.Node, sta
 					default:
 						return hclLocalVal{}, false
 					}
+				} else if rendered, resolved, isTmpl := hclResolveTemplateStringInScopeDepth(keyExpr, lang, src, scope, depth+1); isTmpl && resolved && !isTFInterpString(rendered) {
+					ok, stop := stepObjectLookup(rendered, i)
+					if !ok {
+						return hclLocalVal{}, false
+					}
+					if stop {
+						i = parentNode.NamedChildCount()
+					}
 				} else {
 					return hclLocalVal{}, false
 				}
@@ -1084,7 +1105,7 @@ func hclResolveScopeValDepth(expr *gotreesitter.Node, lang *gotreesitter.Languag
 	if n == nil || n.HasError() {
 		return hclLocalVal{}, false
 	}
-	if inner, ok := hclTemplateSingleInterpExpr(n, lang, src); ok {
+	if inner, ok := hclTemplateExactSingleInterpExpr(n, lang, src); ok {
 		n = hclUnwrapExpr(inner, lang)
 		if n == nil || n.HasError() {
 			return hclLocalVal{}, false
@@ -1304,7 +1325,7 @@ func collectTFFileLocalsWithBudget(root *gotreesitter.Node, lang *gotreesitter.L
 				switch part.Type(lang) {
 				case "identifier":
 					if attrName == "" {
-						attrName = strings.TrimSpace(part.Text(src))
+						attrName = hclCanonicalObjectKey(strings.TrimSpace(part.Text(src)))
 					}
 				case "expression":
 					exprNode = part
@@ -1644,7 +1665,6 @@ func hclEvalLocalExpr(expr *gotreesitter.Node, lang *gotreesitter.Language, src 
 		var objShadowedTruncated map[string]bool
 		allResolved := true
 		hasDupKeys := false
-		sawOwnDupKey := false
 		hadDirective := false
 		unverifiedBranches := false
 		hasDynamicKey := false
@@ -1677,7 +1697,6 @@ func hclEvalLocalExpr(expr *gotreesitter.Node, lang *gotreesitter.Language, src 
 			}
 			if seenKeys[key] {
 				hasDupKeys = true
-				sawOwnDupKey = true
 				if objShadowed == nil {
 					objShadowed = make(map[string][]hclLocalVal)
 				}
@@ -1727,7 +1746,7 @@ func hclEvalLocalExpr(expr *gotreesitter.Node, lang *gotreesitter.Language, src 
 		}
 		return hclLocalVal{
 			objVal:               obj,
-			objHasOwnDupOrDynKey: hasDynamicKey || sawOwnDupKey,
+			objHasDynamicKey:     hasDynamicKey,
 			objShadowedVals:      objShadowed,
 			objShadowedTruncated: objShadowedTruncated,
 			unresolvedElems:      unresolvedElems,
@@ -1743,17 +1762,24 @@ func hclEvalLocalExpr(expr *gotreesitter.Node, lang *gotreesitter.Language, src 
 }
 
 func hclExprResolveStringInScope(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope) (string, bool) {
-	if s, ok := hclExprStaticString(expr, lang, src); ok {
+	return hclExprResolveStringInScopeDepth(expr, lang, src, scope, 0)
+}
+
+func hclExprResolveStringInScopeDepth(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, depth int) (string, bool) {
+	if depth > maxHCLSingleInterpDepth {
+		return "", false
+	}
+	if s, ok := hclExactStaticString(expr, lang, src); ok {
 		return s, true
 	}
 	target := expr
-	if inner, ok := hclTemplateSingleInterpExpr(expr, lang, src); ok {
-		if s, okS := hclExprStaticString(inner, lang, src); okS {
+	if inner, ok := hclTemplateExactSingleInterpExpr(expr, lang, src); ok {
+		if s, okS := hclExactStaticString(inner, lang, src); okS {
 			return s, true
 		}
 		target = inner
 	}
-	if v, found := hclResolveScopeVal(target, lang, src, scope); found {
+	if v, found := hclResolveScopeValDepth(target, lang, src, scope, depth+1); found {
 		if v.hasDupKeys || v.unverifiedBranches || len(v.rawAnyVariants) > 0 {
 			return "", false
 		}
@@ -1799,7 +1825,7 @@ func hclExprResolveStringsInScope(expr *gotreesitter.Node, lang *gotreesitter.La
 	if hclExprIsNull(expr, lang, src) {
 		return nil, true
 	}
-	if s, ok := hclExprStaticString(expr, lang, src); ok {
+	if s, ok := hclExactStaticString(expr, lang, src); ok {
 		return []string{s}, true
 	}
 	if v, found := hclResolveScopeVal(expr, lang, src, scope); found {
@@ -3059,6 +3085,171 @@ func hclTemplateSingleInterpExpr(expr *gotreesitter.Node, lang *gotreesitter.Lan
 	return inner, ok
 }
 
+// hclTemplateExactSingleInterpStep peels a quoted HCL2 template unwrap `"${expr}"`
+// only when there are zero surrounding literal bytes (including whitespace) and no strip markers.
+func hclTemplateExactSingleInterpStep(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (*gotreesitter.Node, bool) {
+	tmpl, isHeredoc := hclExprTemplateNode(expr, lang)
+	if tmpl == nil || isHeredoc || tmpl.HasError() {
+		return nil, false
+	}
+	var startNode, interpNode, endNode *gotreesitter.Node
+	for i := 0; i < tmpl.ChildCount(); i++ {
+		ch := tmpl.Child(i)
+		if ch == nil || ch.IsError() || ch.HasError() {
+			return nil, false
+		}
+		switch ch.Type(lang) {
+		case "quoted_template_start":
+			if startNode != nil {
+				return nil, false
+			}
+			startNode = ch
+		case "quoted_template_end":
+			if endNode != nil {
+				return nil, false
+			}
+			endNode = ch
+		case "template_interpolation":
+			if interpNode != nil {
+				return nil, false
+			}
+			interpNode = ch
+		default:
+			return nil, false
+		}
+	}
+	if startNode == nil || interpNode == nil || endNode == nil {
+		return nil, false
+	}
+	if startNode.EndByte() != interpNode.StartByte() || interpNode.EndByte() != endNode.StartByte() {
+		return nil, false
+	}
+	interpText := interpNode.Text(src)
+	if strings.HasPrefix(interpText, "${~") || strings.HasSuffix(interpText, "~}") {
+		return nil, false
+	}
+	inner := hclTemplateInterpExpr(interpNode, lang)
+	if inner == nil {
+		return nil, false
+	}
+	return inner, true
+}
+
+func hclTemplateExactSingleInterpExpr(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (*gotreesitter.Node, bool) {
+	cur := expr
+	peeled := false
+	for depth := 0; depth < maxHCLSingleInterpDepth; depth++ {
+		next, ok := hclTemplateExactSingleInterpStep(cur, lang, src)
+		if !ok {
+			break
+		}
+		cur = next
+		peeled = true
+	}
+	if !peeled {
+		return nil, false
+	}
+	if _, stillWrapped := hclTemplateExactSingleInterpStep(cur, lang, src); stillWrapped {
+		return nil, false
+	}
+	return cur, true
+}
+
+type hclTemplatePart struct {
+	rawLit string
+	node   *gotreesitter.Node
+}
+
+// hclQuotedSpanParts recovers complete literal fragments from source byte spans between
+// template delimiters so tree-sitter-hcl skipped whitespace extras are preserved verbatim.
+func hclQuotedSpanParts(spanStart, spanEnd uint32, nodes []*gotreesitter.Node, lang *gotreesitter.Language, src []byte) ([]hclTemplatePart, bool) {
+	if spanStart > spanEnd || int(spanEnd) > len(src) {
+		return nil, false
+	}
+	var parts []hclTemplatePart
+	cursor := spanStart
+	for _, ch := range nodes {
+		if ch == nil || ch.IsError() || ch.HasError() {
+			return nil, false
+		}
+		switch ch.Type(lang) {
+		case "template_interpolation", "template_directive":
+			if ch.StartByte() < cursor || ch.EndByte() > spanEnd {
+				return nil, false
+			}
+			if ch.StartByte() > cursor {
+				parts = append(parts, hclTemplatePart{rawLit: string(src[cursor:ch.StartByte()])})
+			}
+			parts = append(parts, hclTemplatePart{node: ch})
+			cursor = ch.EndByte()
+		case "template_literal":
+			// Covered by [cursor, nextNonLiteral.StartByte()] including skipped whitespace extras.
+		default:
+			// Ignore non-error extra nodes whose bytes are already inside the literal span.
+		}
+	}
+	if spanEnd > cursor {
+		parts = append(parts, hclTemplatePart{rawLit: string(src[cursor:spanEnd])})
+	}
+	return parts, true
+}
+
+func hclQuotedTemplateParts(tmpl *gotreesitter.Node, lang *gotreesitter.Language, src []byte) ([]hclTemplatePart, bool) {
+	if tmpl == nil || tmpl.HasError() {
+		return nil, false
+	}
+	var startNode, endNode *gotreesitter.Node
+	var inner []*gotreesitter.Node
+	for i := 0; i < tmpl.ChildCount(); i++ {
+		ch := tmpl.Child(i)
+		if ch == nil || ch.IsError() || ch.HasError() {
+			return nil, false
+		}
+		switch ch.Type(lang) {
+		case "quoted_template_start":
+			if startNode != nil {
+				return nil, false
+			}
+			startNode = ch
+		case "quoted_template_end":
+			if startNode == nil || endNode != nil {
+				return nil, false
+			}
+			endNode = ch
+		default:
+			if startNode == nil || endNode != nil {
+				return nil, false
+			}
+			inner = append(inner, ch)
+		}
+	}
+	if startNode == nil || endNode == nil {
+		return nil, false
+	}
+	return hclQuotedSpanParts(startNode.EndByte(), endNode.StartByte(), inner, lang, src)
+}
+
+func hclApplyQuotedPartStripMarkers(chunk string, parts []hclTemplatePart, idx int, lang *gotreesitter.Language, src []byte) string {
+	if idx > 0 && parts[idx-1].node != nil {
+		prev := parts[idx-1].node
+		if t := prev.Type(lang); t == "template_interpolation" || t == "template_directive" {
+			if strings.HasSuffix(prev.Text(src), "~}") {
+				chunk = strings.TrimLeftFunc(chunk, unicode.IsSpace)
+			}
+		}
+	}
+	if idx+1 < len(parts) && parts[idx+1].node != nil {
+		next := parts[idx+1].node
+		if t := next.Type(lang); t == "template_interpolation" || t == "template_directive" {
+			nextText := next.Text(src)
+			if strings.HasPrefix(nextText, "${~") || strings.HasPrefix(nextText, "%{~") {
+				chunk = strings.TrimRightFunc(chunk, unicode.IsSpace)
+			}
+		}
+	}
+	return chunk
+}
+
 func hclExprIsJSONEncodeCall(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
 	n := hclUnwrapExpr(expr, lang)
 	for n != nil && n.Type(lang) == "parenthesized_expression" && n.NamedChildCount() == 1 {
@@ -3636,10 +3827,64 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 
 		var renderChildren func(node *gotreesitter.Node, depth, tmplDepth int, curIsHeredoc bool) bool
 		var renderChild func(ch *gotreesitter.Node, depth, tmplDepth int, curIsHeredoc bool) bool
+		renderLiteralChunk := func(chunk string) {
+			if forJSON && !inJSONString && pendingEmptyValueIf {
+				switch firstNonSpaceByte(chunk) {
+				case 0:
+					// Pure whitespace; wait for the next non-whitespace token to decide.
+				case ',', '}', ']':
+					flushPendingEmptyValueIf()
+				default:
+					// A sibling JSON value follows; do not inject a placeholder.
+					pendingEmptyValueIf = false
+				}
+			}
+			curOut.WriteString(chunk)
+			if forJSON {
+				inJSONString, jsonEscaped = updateJSONStringState(chunk, inJSONString, jsonEscaped)
+			}
+		}
+		renderQuotedParts := func(parts []hclTemplatePart, depth, tmplDepth int, trimFirstLeading, trimLastTrailing bool) bool {
+			for idx, part := range parts {
+				if part.node == nil {
+					if !budget.consume() {
+						passUnverified = true
+						return false
+					}
+					chunk, unescOK := hclUnescapeQuoted(part.rawLit)
+					if !unescOK {
+						return false
+					}
+					if idx == 0 && trimFirstLeading {
+						chunk = strings.TrimLeftFunc(chunk, unicode.IsSpace)
+					}
+					if idx == len(parts)-1 && trimLastTrailing {
+						chunk = strings.TrimRightFunc(chunk, unicode.IsSpace)
+					}
+					chunk = hclApplyQuotedPartStripMarkers(chunk, parts, idx, lang, src)
+					renderLiteralChunk(chunk)
+					continue
+				}
+				if !renderChild(part.node, depth, tmplDepth, false) {
+					return false
+				}
+			}
+			return true
+		}
 
 		renderChildren = func(node *gotreesitter.Node, depth, tmplDepth int, curIsHeredoc bool) bool {
 			if node == nil || depth > 16 || tmplDepth >= maxHCLSingleInterpDepth {
 				return false
+			}
+			if !curIsHeredoc {
+				switch node.Type(lang) {
+				case "quoted_template", "string_lit":
+					parts, partsOK := hclQuotedTemplateParts(node, lang, src)
+					if !partsOK {
+						return false
+					}
+					return renderQuotedParts(parts, depth, tmplDepth, false, false)
+				}
 			}
 			for i := 0; i < node.ChildCount(); i++ {
 				if !renderChild(node.Child(i), depth, tmplDepth, curIsHeredoc) {
@@ -3673,21 +3918,7 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 						return false
 					}
 				}
-				if forJSON && !inJSONString && pendingEmptyValueIf {
-					switch firstNonSpaceByte(chunk) {
-					case 0:
-						// Pure whitespace; wait for the next non-whitespace token to decide.
-					case ',', '}', ']':
-						flushPendingEmptyValueIf()
-					default:
-						// A sibling JSON value follows; do not inject a placeholder.
-						pendingEmptyValueIf = false
-					}
-				}
-				curOut.WriteString(chunk)
-				if forJSON {
-					inJSONString, jsonEscaped = updateJSONStringState(chunk, inJSONString, jsonEscaped)
-				}
+				renderLiteralChunk(chunk)
 				return true
 			case "template_interpolation":
 				passInterp = true
@@ -3795,7 +4026,7 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 					inner := ch.NamedChild(0)
 					switch inner.Type(lang) {
 					case "template_if":
-						var ifIntro *gotreesitter.Node
+						var ifIntro, elseIntro, ifEnd *gotreesitter.Node
 						var thenNodes, elseNodes []*gotreesitter.Node
 						inElse := false
 						for j := 0; j < inner.ChildCount(); j++ {
@@ -3804,8 +4035,10 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 							case "template_if_intro":
 								ifIntro = part
 							case "template_else_intro":
+								elseIntro = part
 								inElse = true
 							case "template_if_end":
+								ifEnd = part
 							default:
 								if inElse {
 									elseNodes = append(elseNodes, part)
@@ -3814,8 +4047,20 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 								}
 							}
 						}
-						renderSlice := func(nodes []*gotreesitter.Node) (int, bool) {
+						renderBranch := func(nodes []*gotreesitter.Node, openDelim, closeDelim *gotreesitter.Node) (int, bool) {
 							beforeLen := curOut.Len()
+							if !curIsHeredoc && openDelim != nil && closeDelim != nil {
+								parts, partsOK := hclQuotedSpanParts(openDelim.EndByte(), closeDelim.StartByte(), nodes, lang, src)
+								if !partsOK {
+									return 0, false
+								}
+								trimLead := strings.HasSuffix(openDelim.Text(src), "~}")
+								trimTrail := strings.HasPrefix(closeDelim.Text(src), "%{~")
+								if !renderQuotedParts(parts, depth+1, tmplDepth, trimLead, trimTrail) {
+									return 0, false
+								}
+								return curOut.Len() - beforeLen, true
+							}
 							for _, sub := range nodes {
 								if !renderChild(sub, depth+1, tmplDepth, curIsHeredoc) {
 									return 0, false
@@ -3823,17 +4068,30 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 							}
 							return curOut.Len() - beforeLen, true
 						}
+						thenClose := ifEnd
+						if elseIntro != nil {
+							thenClose = elseIntro
+						}
+						renderThen := func() (int, bool) {
+							return renderBranch(thenNodes, ifIntro, thenClose)
+						}
+						renderElse := func() (int, bool) {
+							if elseIntro == nil {
+								return 0, true
+							}
+							return renderBranch(elseNodes, elseIntro, ifEnd)
+						}
 						// Always evaluate static %{if true}/%{if false} branches, including inside JSON strings
 						// and quoted HCL templates (e.g. `"Action": "%{if true}*%{endif}"`).
 						if condVal, isStatic := hclTemplateIfStaticCond(ifIntro, lang, src); isStatic {
-							var branch []*gotreesitter.Node
-							if condVal {
-								branch = thenNodes
-							} else {
-								branch = elseNodes
-							}
 							beforeLen := curOut.Len()
-							if _, okB := renderSlice(branch); !okB {
+							var okB bool
+							if condVal {
+								_, okB = renderThen()
+							} else {
+								_, okB = renderElse()
+							}
+							if !okB {
 								return false
 							}
 							if forJSON && !inJSONString && strings.TrimSpace(curOut.String()[beforeLen:]) == "" {
@@ -3862,11 +4120,11 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 						if inJSONString {
 							switch effectiveMode {
 							case hclTemplateDirThenOnly, hclTemplateDirIncludeBoth:
-								if _, okT := renderSlice(thenNodes); !okT {
+								if _, okT := renderThen(); !okT {
 									return false
 								}
 							case hclTemplateDirElseOnly:
-								if _, okE := renderSlice(elseNodes); !okE {
+								if _, okE := renderElse(); !okE {
 									return false
 								}
 							case hclTemplateDirOmitAll:
@@ -3881,14 +4139,14 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 							beforeLen := curOut.Len()
 							switch effectiveMode {
 							case hclTemplateDirThenOnly, hclTemplateDirIncludeBoth:
-								if _, okT := renderSlice(thenNodes); !okT {
+								if _, okT := renderThen(); !okT {
 									return false
 								}
 								if strings.TrimSpace(curOut.String()[beforeLen:]) == "" {
 									pendingEmptyValueIf = true
 								}
 							case hclTemplateDirElseOnly:
-								if _, okE := renderSlice(elseNodes); !okE {
+								if _, okE := renderElse(); !okE {
 									return false
 								}
 								if strings.TrimSpace(curOut.String()[beforeLen:]) == "" {
@@ -3904,7 +4162,7 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 							curOut.WriteByte(' ')
 							return true
 						case hclTemplateDirThenOnly:
-							written, okT := renderSlice(thenNodes)
+							written, okT := renderThen()
 							if !okT {
 								return false
 							}
@@ -3913,7 +4171,7 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 							}
 							return true
 						case hclTemplateDirElseOnly:
-							written, okE := renderSlice(elseNodes)
+							written, okE := renderElse()
 							if !okE {
 								return false
 							}
@@ -3922,7 +4180,7 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 							}
 							return true
 						default: // hclTemplateDirIncludeBoth
-							thenWritten, okT := renderSlice(thenNodes)
+							thenWritten, okT := renderThen()
 							if !okT {
 								return false
 							}
@@ -3930,7 +4188,7 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 								if thenWritten > 0 && !inJSONString {
 									curOut.WriteByte(',')
 								}
-								if _, okE := renderSlice(elseNodes); !okE {
+								if _, okE := renderElse(); !okE {
 									return false
 								}
 							}
@@ -3959,7 +4217,31 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 							return true
 						}
 						beforeLen := curOut.Len()
-						if !renderChildren(inner, depth+1, tmplDepth, curIsHeredoc) {
+						if !curIsHeredoc {
+							var forStart, forEnd *gotreesitter.Node
+							var forBody []*gotreesitter.Node
+							for j := 0; j < inner.ChildCount(); j++ {
+								part := inner.Child(j)
+								switch part.Type(lang) {
+								case "template_for_start":
+									forStart = part
+								case "template_for_end":
+									forEnd = part
+								default:
+									forBody = append(forBody, part)
+								}
+							}
+							if forStart != nil && forEnd != nil {
+								parts, partsOK := hclQuotedSpanParts(forStart.EndByte(), forEnd.StartByte(), forBody, lang, src)
+								if !partsOK || !renderQuotedParts(parts, depth+1, tmplDepth, strings.HasSuffix(forStart.Text(src), "~}"), strings.HasPrefix(forEnd.Text(src), "%{~")) {
+									passUnverified = true
+									return false
+								}
+							} else if !renderChildren(inner, depth+1, tmplDepth, curIsHeredoc) {
+								passUnverified = true
+								return false
+							}
+						} else if !renderChildren(inner, depth+1, tmplDepth, curIsHeredoc) {
 							passUnverified = true
 							return false
 						}
@@ -4249,60 +4531,78 @@ type hclAnyMeta struct {
 }
 
 func hclResolveTemplateStringInScope(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope) (rendered string, allResolved, isTemplate bool) {
-	n := hclUnwrapExpr(expr, lang)
-	if n == nil || n.HasError() {
-		return "", false, false
-	}
-	var tmpl *gotreesitter.Node
-	isHeredoc := false
-	switch n.Type(lang) {
-	case "literal_value":
-		if n.NamedChildCount() == 1 && n.NamedChild(0).Type(lang) == "string_lit" {
-			tmpl = n.NamedChild(0)
-		}
-	case "string_lit", "quoted_template":
-		tmpl = n
-	case "heredoc_template":
-		tmpl = n
-		isHeredoc = true
-	case "template_expr":
-		if n.NamedChildCount() == 1 {
-			ch := n.NamedChild(0)
-			switch ch.Type(lang) {
-			case "quoted_template", "string_lit":
-				tmpl = ch
-			case "heredoc_template":
-				tmpl = ch
-				isHeredoc = true
-			}
-		}
-	}
+	return hclResolveTemplateStringInScopeDepth(expr, lang, src, scope, 0)
+}
+
+func hclResolveTemplateStringInScopeDepth(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, depth int) (rendered string, allResolved, isTemplate bool) {
+	tmpl, isHeredoc := hclExprTemplateNode(expr, lang)
 	if tmpl == nil || tmpl.HasError() {
 		return "", false, false
+	}
+	if depth >= maxHCLSingleInterpDepth {
+		return hclInterpPlaceholder, false, true
+	}
+	if !isHeredoc {
+		parts, ok := hclQuotedTemplateParts(tmpl, lang, src)
+		if !ok {
+			return hclInterpPlaceholder, false, true
+		}
+		var out strings.Builder
+		allResolved = true
+		for idx, part := range parts {
+			if part.node == nil {
+				chunk, unescOK := hclUnescapeQuoted(part.rawLit)
+				if !unescOK {
+					return hclInterpPlaceholder, false, true
+				}
+				chunk = hclApplyQuotedPartStripMarkers(chunk, parts, idx, lang, src)
+				out.WriteString(chunk)
+				continue
+			}
+			ch := part.node
+			switch ch.Type(lang) {
+			case "template_interpolation":
+				innerExpr := hclTemplateInterpExpr(ch, lang)
+				if innerExpr != nil {
+					if s, okS := hclExprResolveStringInScopeDepth(innerExpr, lang, src, scope, depth+1); okS && !isTFInterpString(s) {
+						out.WriteString(s)
+						continue
+					}
+					if sub, subResolved, isSubTmpl := hclResolveTemplateStringInScopeDepth(innerExpr, lang, src, scope, depth+1); isSubTmpl && subResolved && !isTFInterpString(sub) {
+						out.WriteString(sub)
+						continue
+					}
+				}
+				allResolved = false
+				out.WriteString(hclInterpPlaceholder)
+			case "template_directive":
+				allResolved = false
+				out.WriteString(hclInterpPlaceholder)
+			default:
+				if ch.IsError() || ch.HasError() {
+					return hclInterpPlaceholder, false, true
+				}
+			}
+		}
+		return out.String(), allResolved, true
 	}
 	var out strings.Builder
 	allResolved = true
 	for i := 0; i < tmpl.ChildCount(); i++ {
 		ch := tmpl.Child(i)
 		switch ch.Type(lang) {
-		case "quoted_template_start", "quoted_template_end", "heredoc_start", "heredoc_identifier":
+		case "heredoc_start", "heredoc_identifier":
 		case "template_literal":
-			var chunk string
-			if isHeredoc {
-				chunk = hclUnescapeHeredocChunk(ch.Text(src))
-			} else {
-				var unescOK bool
-				chunk, unescOK = hclUnescapeQuoted(ch.Text(src))
-				if !unescOK {
-					return hclInterpPlaceholder, false, true
-				}
-			}
-			out.WriteString(chunk)
+			out.WriteString(hclUnescapeHeredocChunk(ch.Text(src)))
 		case "template_interpolation":
 			innerExpr := hclTemplateInterpExpr(ch, lang)
 			if innerExpr != nil {
-				if s, ok := hclExprResolveStringInScope(innerExpr, lang, src, scope); ok && !isTFInterpString(s) {
+				if s, ok := hclExprResolveStringInScopeDepth(innerExpr, lang, src, scope, depth+1); ok && !isTFInterpString(s) {
 					out.WriteString(s)
+					continue
+				}
+				if sub, subResolved, isSubTmpl := hclResolveTemplateStringInScopeDepth(innerExpr, lang, src, scope, depth+1); isSubTmpl && subResolved && !isTFInterpString(sub) {
+					out.WriteString(sub)
 					continue
 				}
 			}
@@ -4317,30 +4617,21 @@ func hclResolveTemplateStringInScope(expr *gotreesitter.Node, lang *gotreesitter
 			}
 		}
 	}
-	return out.String(), allResolved, true
+	res := out.String()
+	if hclHeredocIsIndented(tmpl, lang, src) {
+		res = hclStripHeredocIndent(res)
+	}
+	return res, allResolved, true
 }
 
 // hclExactStaticString extracts a static HCL string while preserving leading and trailing
 // whitespace that tree-sitter-hcl places in skipped extra tokens outside template_literal.
 func hclExactStaticString(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (string, bool) {
-	n := hclUnwrapExpr(expr, lang)
-	if n == nil || n.HasError() {
+	q, isHeredoc := hclExprTemplateNode(expr, lang)
+	if q == nil || q.HasError() {
 		return "", false
 	}
-	var q *gotreesitter.Node
-	switch n.Type(lang) {
-	case "literal_value":
-		if n.NamedChildCount() == 1 && n.NamedChild(0).Type(lang) == "string_lit" {
-			q = n.NamedChild(0)
-		}
-	case "string_lit", "quoted_template":
-		q = n
-	case "template_expr":
-		if n.NamedChildCount() == 1 && n.NamedChild(0).Type(lang) == "quoted_template" {
-			q = n.NamedChild(0)
-		}
-	}
-	if q != nil && !q.HasError() {
+	if !isHeredoc {
 		var startNode, endNode *gotreesitter.Node
 		for i := 0; i < q.ChildCount(); i++ {
 			ch := q.Child(i)
@@ -4361,8 +4652,9 @@ func hclExactStaticString(expr *gotreesitter.Node, lang *gotreesitter.Language, 
 		if startNode != nil && endNode != nil && startNode.EndByte() <= endNode.StartByte() && int(endNode.StartByte()) <= len(src) {
 			return hclUnescapeQuoted(string(src[startNode.EndByte():endNode.StartByte()]))
 		}
+		return "", false
 	}
-	return hclExprStaticString(expr, lang, src)
+	return hclExprStaticString(q, lang, src)
 }
 
 func hclResolveObjectElemKey(rawKey *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope) (string, bool) {
@@ -4380,25 +4672,25 @@ func hclResolveObjectElemKey(rawKey *gotreesitter.Node, lang *gotreesitter.Langu
 		for i := 0; i < ve.NamedChildCount(); i++ {
 			if ve.NamedChild(i).Type(lang) == "identifier" {
 				if ident := strings.TrimSpace(ve.NamedChild(i).Text(src)); ident != "" {
-					return ident, true
+					return hclCanonicalObjectKey(ident), true
 				}
 			}
 		}
 	}
 	if s, ok := hclExactStaticString(rawKey, lang, src); ok {
-		return s, true
+		return hclCanonicalObjectKey(s), true
 	}
 	// Resolve parenthesized local/iterator references such as `(local.p_key)` or `(statement.value.key)`.
 	if s, ok := hclExprResolveStringInScope(rawKey, lang, src, scope); ok {
 		if !isTFInterpString(s) {
-			return s, true
+			return hclCanonicalObjectKey(s), true
 		}
 		return s, false
 	}
 	// Resolve quoted templates such as `"${local.p_key}"` or mark `"${var.p_type}"` as dynamic placeholder.
 	if rendered, resolved, isTmpl := hclResolveTemplateStringInScope(rawKey, lang, src, scope); isTmpl {
 		if resolved {
-			return rendered, true
+			return hclCanonicalObjectKey(rendered), true
 		}
 		if !isTFInterpString(rendered) {
 			return hclInterpPlaceholder, false

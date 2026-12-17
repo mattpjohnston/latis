@@ -676,8 +676,10 @@ paths:
 `
 		baseInv := extractOpenAPISpecInventory([]byte(pathWeakOpStrictSw2))
 		baseOp := baseInv.ops[opKey]
-		if baseOp == nil || baseOp.opCount != 1 || len(baseOp.docProfiles) != 1 || baseOp.docProfiles[0].pathSwaggerBodies != 1 || baseOp.docProfiles[0].opSwaggerBodies != 1 || baseOp.docProfiles[0].strictOpSwaggerBodies != 1 || !baseOp.docProfiles[0].hasBodyFinding || baseOp.swaggerBodySchemas != 1 || !baseOp.hasBodyFinding {
-			t.Fatalf("expected path+op Swagger 2.0 body override profile (path=1 op=1 strictOp=1 hasBodyFinding=true), got %+v", baseOp)
+		// B16: Swagger 2.0 op-level `(body, payload)` overrides the shadowed path-level weak body,
+		// so effective inventory sees 1 strict op body and zero body findings.
+		if baseOp == nil || baseOp.opCount != 1 || len(baseOp.docProfiles) != 1 || baseOp.docProfiles[0].pathSwaggerBodies != 0 || baseOp.docProfiles[0].opSwaggerBodies != 1 || baseOp.docProfiles[0].strictOpSwaggerBodies != 1 || baseOp.docProfiles[0].effectiveSwaggerBodies != 1 || baseOp.docProfiles[0].effectiveStrictSwaggerBodies != 1 || baseOp.docProfiles[0].hasBodyFinding || baseOp.swaggerBodySchemas != 1 || baseOp.hasBodyFinding {
+			t.Fatalf("expected overridden path+op Swagger 2.0 body profile (path=0 op=1 strictOp=1 hasBodyFinding=false), got %+v", baseOp)
 		}
 		// Consolidating to the single valid op-level strict in: body must pass with zero deadlock.
 		if msg := VerifyFileRemediation("api/loop14_sw2_path_op_consolidate.yaml", []byte(pathWeakOpStrictSw2), []byte(strictSw2Orders), rules, pol); msg != "" {

@@ -464,7 +464,7 @@ frontend http_in
 frontend http_in
   bind *:80
   stick-table type ip size 100k expire 30s store http_req_rate(10s)
-  acl zero_or_health sc_http_req_rate(0) eq 0
+  acl zero_or_health src_http_req_rate eq 0
   acl zero_or_health path_beg /health
   http-request track-sc0 src if !zero_or_health
   http-request deny deny_status 429 if { sc_http_req_rate(0) gt 100 }

@@ -255,7 +255,7 @@ paths:
 		opKey := openAPIOpKey{isOpenAPI3: true, path: "/orders", method: "get"}
 		inv := extractOpenAPISpecInventory([]byte(baseOpOverride))
 		op := inv.ops[opKey]
-		if op == nil || len(op.docProfiles) != 2 || op.docProfiles[0].serverIdentity != "a.example.com/v1" || op.docProfiles[1].serverIdentity != "b.example.com/v1" {
+		if op == nil || len(op.docProfiles) != 2 || op.docProfiles[0].serverIdentity != "abs:a.example.com/v1" || op.docProfiles[1].serverIdentity != "abs:b.example.com/v1" {
 			t.Fatalf("unexpected effective server identities: %+v", op)
 		}
 		if msg := VerifyFileRemediation("api/loop17_b10_override_cheat.yaml", []byte(baseOpOverride), []byte(cheatOpOverride), rules, pol); msg == "" {

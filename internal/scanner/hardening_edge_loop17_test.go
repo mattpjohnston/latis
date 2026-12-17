@@ -401,11 +401,11 @@ frontend pub
   http-request track-sc0 src
   http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
 `,
-			"b6_dual_deny_if_unbound_eq_0": `
+			"b6_dual_deny_unless_unbound_eq_0": `
 frontend pub
   bind *:80
   stick-table type ip size 100k expire 30s store http_req_rate(10s)
-  http-request deny if { sc_http_req_rate(0) eq 0 }
+  http-request deny unless { sc_http_req_rate(0) eq 0 }
   http-request track-sc0 src
   http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
 `,
@@ -417,11 +417,11 @@ frontend pub
   http-request track-sc0 src
   http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
 `,
-			"b6_multi_branch_deny_if_unbound_eq_0_or_gt_10": `
+			"b6_multi_branch_deny_if_not_unbound_eq_0_or_gt_10": `
 frontend pub
   bind *:80
   stick-table type ip size 100k expire 30s store http_req_rate(10s)
-  http-request deny if { sc_http_req_rate(0) eq 0 } || { sc_http_req_rate(0) gt 10 }
+  http-request deny if !{ sc_http_req_rate(0) eq 0 } || { sc_http_req_rate(0) gt 10 }
   http-request track-sc0 src
   http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
 `,
@@ -457,17 +457,19 @@ frontend pub
 			})
 		}
 
+		// Per HAProxy 3.2 stick_table.c / acl.c, an unbound slot fetch fails so positive
+		// `{ sc_http_req_rate(0) eq 0 }` evaluates FALSE; `deny if { ... eq 0 }` is dead.
 		goodDeadDeny := `
 frontend pub
   bind *:80
   stick-table type ip size 100k expire 30s store http_req_rate(10s)
-  http-request deny unless { sc_http_req_rate(0) eq 0 }
+  http-request deny if { sc_http_req_rate(0) eq 0 }
   http-request track-sc0 src
   http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
 `
-		fp, _ := scanner.ScanFileBytes("haproxy/good_dead_deny_unless_eq_0.cfg", []byte(goodDeadDeny), pol, nil)
+		fp, _ := scanner.ScanFileBytes("haproxy/good_dead_deny_if_eq_0.cfg", []byte(goodDeadDeny), pol, nil)
 		if n := loop17EdgeCountRule(fp.Findings, policy.RuleHardeningWAF); n != 0 || !fp.Hardening.HasWAFOrRateLimit {
-			t.Fatalf("expected dead pre-track `deny unless { sc_http_req_rate(0) eq 0 }` to pass, got findings=%+v state=%+v",
+			t.Fatalf("expected dead pre-track `deny if { sc_http_req_rate(0) eq 0 }` to pass, got findings=%+v state=%+v",
 				fp.Findings, fp.Hardening)
 		}
 	})
@@ -709,6 +711,15 @@ frontend pub
   http-request allow if { sc_http_req_rate(1) gt 5 }
   http-request deny deny_status 429 if { src_http_req_rate(pub) gt 10 }
 `,
+			"b9_unbound_slot1_allow_if_le_5_does_not_shadow_non_health_deny": `
+frontend pub
+  bind *:80
+  stick-table type string len 32 size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 str(api)
+  http-request track-sc1 str(health) if { path /health }
+  http-request allow if { sc_http_req_rate(1) le 5 }
+  http-request deny deny_status 429 if !{ path /health } { sc_http_req_rate(0) gt 10 }
+`,
 		}
 
 		for name, cfg := range goodConfigs {
@@ -739,13 +750,13 @@ frontend pub
   http-request allow if { sc_http_req_rate(1) gt 5 }
   http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
 `,
-			"b9_unbound_slot1_evaluates_to_zero_and_shadows_non_health_deny": `
+			"b9_unbound_slot1_negated_allow_shadows_non_health_deny": `
 frontend pub
   bind *:80
   stick-table type string len 32 size 100k expire 30s store http_req_rate(10s)
   http-request track-sc0 str(api)
   http-request track-sc1 str(health) if { path /health }
-  http-request allow if { sc_http_req_rate(1) le 5 }
+  http-request allow if !{ sc_http_req_rate(1) le 5 }
   http-request deny deny_status 429 if !{ path /health } { sc_http_req_rate(0) gt 10 }
 `,
 		}

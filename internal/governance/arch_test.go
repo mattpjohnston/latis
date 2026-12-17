@@ -33,6 +33,7 @@ var (
 		"github.com/odvcencio/gotreesitter/grammars/hcl":        true,
 		"go.yaml.in/yaml/v3":                                    true,
 		"golang.org/x/text/encoding/charmap":                    true,
+		"golang.org/x/text/unicode/norm":                        true,
 	}
 
 	verifiedPermissiveGoModDirectDeps = map[string]bool{
