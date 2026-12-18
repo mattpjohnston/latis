@@ -5450,6 +5450,17 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 		return keys
 	}
 
+	type activeOpMeta struct {
+		key                openAPIOpKey
+		opLabel            string
+		bOp                *openAPIOpInventory
+		hOp                *openAPIOpInventory
+		baseUnresolvedBody int
+		baseUnresolvedPar  int
+		baseHasWeakParams  bool
+	}
+	var activeOps []activeOpMeta
+
 	for _, k := range opKeys {
 		bOp := baseInv.ops[k]
 		opIsOA3 := k.isOpenAPI3
@@ -5562,23 +5573,36 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 				return fmt.Sprintf("%s still has unresolved or unconstrained parameter(s) on %s after remediation", rel, opLabel)
 			}
 		}
-		if matched, capExceeded := openAPIDocProfilesMatch(bOp.docProfiles, hOp.docProfiles, opIsOA3); !matched {
-			if capExceeded {
-				return fmt.Sprintf("%s exceeds multi-document OpenAPI operation verification limit (%d base vs %d head on %s)", rel, len(bOp.docProfiles), len(hOp.docProfiles), opLabel)
-			}
-			if baseUnresolvedParams > 0 {
-				return fmt.Sprintf("%s dropped or migrated parameter(s) on %s instead of resolving and constraining them in place during remediation", rel, opLabel)
-			}
-			if bOp.hasBodyFinding || baseUnresolvedBodies > 0 || baseHasWeakParams {
-				return fmt.Sprintf("%s dropped or migrated request body or parameter schema on %s instead of constraining it in place during remediation", rel, opLabel)
-			}
-			return fmt.Sprintf("%s dropped or migrated strict request body or parameter schema on %s during remediation", rel, opLabel)
-		}
+		activeOps = append(activeOps, activeOpMeta{
+			key:                k,
+			opLabel:            opLabel,
+			bOp:                bOp,
+			hOp:                hOp,
+			baseUnresolvedBody: baseUnresolvedBodies,
+			baseUnresolvedPar:  baseUnresolvedParams,
+			baseHasWeakParams:  baseHasWeakParams,
+		})
 	}
 
+	// Run document-level matching FIRST so uniquely assignable documents (e.g., 65+ docs each
+	// carrying a unique `/ordersN` plus a shared `GET /health`) resolve cleanly without hitting
+	// false ambiguity on the shared operation. A valid injective document assignment guarantees
+	// per-operation coverage across every operation, server identity, parameter, body, and
+	// unresolved path; genuinely ambiguous multi-document components remain capped at 64.
 	if matched, capExceeded := openAPIDocsMatch(baseInv.docs, headInv.docs); !matched {
 		if capExceeded {
 			return fmt.Sprintf("%s exceeds multi-document OpenAPI verification limit (%d base vs %d head documents)", rel, len(baseInv.docs), len(headInv.docs))
+		}
+		for _, ao := range activeOps {
+			if opMatched, opCap := openAPIDocProfilesMatch(ao.bOp.docProfiles, ao.hOp.docProfiles, ao.key.isOpenAPI3); !opMatched && !opCap {
+				if ao.baseUnresolvedPar > 0 {
+					return fmt.Sprintf("%s dropped or migrated parameter(s) on %s instead of resolving and constraining them in place during remediation", rel, ao.opLabel)
+				}
+				if ao.bOp.hasBodyFinding || ao.baseUnresolvedBody > 0 || ao.baseHasWeakParams {
+					return fmt.Sprintf("%s dropped or migrated request body or parameter schema on %s instead of constraining it in place during remediation", rel, ao.opLabel)
+				}
+				return fmt.Sprintf("%s dropped or migrated strict request body or parameter schema on %s during remediation", rel, ao.opLabel)
+			}
 		}
 		return fmt.Sprintf("%s migrated or dropped OpenAPI/Swagger operations or contracts across documents during remediation", rel)
 	}

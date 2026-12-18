@@ -1690,11 +1690,6 @@ func hclEvalLocalExpr(expr *gotreesitter.Node, lang *gotreesitter.Language, src 
 					key = fmt.Sprintf("%s#%d", key, elemCount)
 				}
 			}
-			if key == "" {
-				allResolved = false
-				unresolvedElems++
-				continue
-			}
 			if seenKeys[key] {
 				hasDupKeys = true
 				if objShadowed == nil {
@@ -1810,7 +1805,7 @@ func hclExprResolveIntInScope(expr *gotreesitter.Node, lang *gotreesitter.Langua
 			}
 		}
 	}
-	if s, ok := hclExprStaticString(expr, lang, src); ok {
+	if s, ok := hclExactStaticString(expr, lang, src); ok {
 		if n, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
 			return n, true
 		}
@@ -2420,16 +2415,46 @@ func hclUnescapeHeredocChunk(s string) string {
 	return out.String()
 }
 
+// hclCountHeredocIndent counts leading horizontal/Unicode whitespace runes on a single
+// heredoc line (excluding CR/LF) and reports whether the line contains no other characters.
+func hclCountHeredocIndent(line string) (int, bool) {
+	indent := 0
+	for _, r := range line {
+		if r == '\r' || r == '\n' {
+			return indent, true
+		}
+		if !unicode.IsSpace(r) {
+			return indent, false
+		}
+		indent++
+	}
+	return indent, true
+}
+
+func hclTrimLeadingIndentRunes(line string, count int) string {
+	if count <= 0 {
+		return line
+	}
+	trimmed := 0
+	for i, r := range line {
+		if trimmed >= count {
+			return line[i:]
+		}
+		if r == '\r' || r == '\n' || !unicode.IsSpace(r) {
+			return line[i:]
+		}
+		trimmed++
+	}
+	return ""
+}
+
 func hclStripHeredocIndent(s string) string {
 	lines := strings.Split(s, "\n")
 	minIndent := -1
 	for _, line := range lines {
-		if strings.Trim(line, " \t\r") == "" {
+		indent, wsOnly := hclCountHeredocIndent(line)
+		if wsOnly {
 			continue
-		}
-		indent := 0
-		for indent < len(line) && line[indent] == ' ' {
-			indent++
 		}
 		if minIndent == -1 || indent < minIndent {
 			minIndent = indent
@@ -2439,15 +2464,11 @@ func hclStripHeredocIndent(s string) string {
 		return s
 	}
 	for i, line := range lines {
-		trim := minIndent
-		if trim > len(line) {
-			trim = len(line)
+		_, wsOnly := hclCountHeredocIndent(line)
+		if wsOnly {
+			continue
 		}
-		n := 0
-		for n < trim && line[n] == ' ' {
-			n++
-		}
-		lines[i] = line[n:]
+		lines[i] = hclTrimLeadingIndentRunes(line, minIndent)
 	}
 	return strings.Join(lines, "\n")
 }
@@ -3250,6 +3271,347 @@ func hclApplyQuotedPartStripMarkers(chunk string, parts []hclTemplatePart, idx i
 	return chunk
 }
 
+// hclHeredocBodySpan recovers the exact source byte span [bodyStart:bodyEnd] of a heredoc_template
+// between the end of the opening marker line and the start of the closing marker line,
+// preserving leading/trailing whitespace and the terminating newline.
+func hclHeredocBodySpan(tmpl *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (bodyStart, bodyEnd uint32, inner []*gotreesitter.Node, indented, ok bool) {
+	if tmpl == nil || tmpl.HasError() || tmpl.Type(lang) != "heredoc_template" {
+		return 0, 0, nil, false, false
+	}
+	var startNode, openIdent, closeIdent *gotreesitter.Node
+	childCount := tmpl.ChildCount()
+	for i := 0; i < childCount; i++ {
+		ch := tmpl.Child(i)
+		if ch == nil || ch.IsError() || ch.HasError() {
+			return 0, 0, nil, false, false
+		}
+		switch ch.Type(lang) {
+		case "heredoc_start":
+			if startNode != nil || openIdent != nil {
+				return 0, 0, nil, false, false
+			}
+			startNode = ch
+			indented = strings.Contains(ch.Text(src), "-")
+		case "heredoc_identifier":
+			if startNode == nil {
+				return 0, 0, nil, false, false
+			}
+			switch {
+			case openIdent == nil:
+				openIdent = ch
+			case i == childCount-1 && closeIdent == nil:
+				closeIdent = ch
+			default:
+				return 0, 0, nil, false, false
+			}
+		default:
+			if openIdent == nil || closeIdent != nil {
+				return 0, 0, nil, false, false
+			}
+			inner = append(inner, ch)
+		}
+	}
+	if startNode == nil || openIdent == nil || closeIdent == nil {
+		return 0, 0, nil, false, false
+	}
+	if openIdent.EndByte() <= openIdent.StartByte() || closeIdent.EndByte() <= closeIdent.StartByte() {
+		return 0, 0, nil, false, false
+	}
+	if openIdent.Text(src) != closeIdent.Text(src) {
+		return 0, 0, nil, false, false
+	}
+	p := openIdent.EndByte()
+	end := closeIdent.StartByte()
+	if uint64(end) > uint64(len(src)) || p > end {
+		return 0, 0, nil, false, false
+	}
+	if p < end && src[p] == '\r' {
+		p++
+	}
+	if p >= end || src[p] != '\n' {
+		return 0, 0, nil, false, false
+	}
+	p++
+	if indented {
+		for end > p && (src[end-1] == ' ' || src[end-1] == '\t') {
+			end--
+		}
+	}
+	if end > p && src[end-1] != '\n' {
+		return 0, 0, nil, false, false
+	}
+	return p, end, inner, indented, true
+}
+
+// hclApplyHeredocStripLeft mirrors HCL2's per-line heredoc literal trimming for `~}`:
+// only the immediately following line token is trimmed of leading whitespace.
+func hclApplyHeredocStripLeft(chunk string) string {
+	if chunk == "" {
+		return ""
+	}
+	if nl := strings.IndexByte(chunk, '\n'); nl >= 0 {
+		return strings.TrimLeftFunc(chunk[:nl+1], unicode.IsSpace) + chunk[nl+1:]
+	}
+	return strings.TrimLeftFunc(chunk, unicode.IsSpace)
+}
+
+// hclApplyHeredocStripRight mirrors HCL2's per-line heredoc literal trimming for `${~`/`%{~`:
+// only the immediately preceding line token is trimmed of trailing whitespace.
+func hclApplyHeredocStripRight(chunk string) string {
+	if chunk == "" {
+		return ""
+	}
+	searchEnd := len(chunk)
+	if chunk[searchEnd-1] == '\n' {
+		searchEnd--
+	}
+	if nl := strings.LastIndexByte(chunk[:searchEnd], '\n'); nl >= 0 {
+		return chunk[:nl+1] + strings.TrimRightFunc(chunk[nl+1:], unicode.IsSpace)
+	}
+	return strings.TrimRightFunc(chunk, unicode.IsSpace)
+}
+
+func hclPrepareHeredocPartChunk(parts []hclTemplatePart, idx int, trimFirstLeading, trimLastTrailing bool, lang *gotreesitter.Language, src []byte) string {
+	chunk := hclUnescapeHeredocChunk(parts[idx].rawLit)
+	if idx == 0 && trimFirstLeading {
+		chunk = hclApplyHeredocStripLeft(chunk)
+	} else if idx > 0 && parts[idx-1].node != nil {
+		prev := parts[idx-1].node
+		if t := prev.Type(lang); t == "template_interpolation" || t == "template_directive" {
+			if strings.HasSuffix(prev.Text(src), "~}") {
+				chunk = hclApplyHeredocStripLeft(chunk)
+			}
+		}
+	}
+	if idx+1 < len(parts) && parts[idx+1].node != nil {
+		next := parts[idx+1].node
+		if t := next.Type(lang); t == "template_interpolation" || t == "template_directive" {
+			nextText := next.Text(src)
+			if strings.HasPrefix(nextText, "${~") || strings.HasPrefix(nextText, "%{~") {
+				chunk = hclApplyHeredocStripRight(chunk)
+			}
+		}
+	} else if idx == len(parts)-1 && trimLastTrailing {
+		chunk = hclApplyHeredocStripRight(chunk)
+	}
+	return chunk
+}
+
+// hclHeredocMinIndent computes the flush-heredoc (`<<-`) minimum indentation across all
+// non-empty template lines after applying `~` strip markers, matching HCL2 parse-time semantics.
+func hclHeredocMinIndent(bodyStart, bodyEnd uint32, inner []*gotreesitter.Node, lang *gotreesitter.Language, src []byte, budget *hclTemplateRenderBudget) (int, bool) {
+	atLineStart := true
+	lineIndent := 0
+	minIndent := -1
+
+	recordNonLit := func() {
+		if atLineStart {
+			if minIndent == -1 || lineIndent < minIndent {
+				minIndent = lineIndent
+			}
+			atLineStart = false
+		}
+	}
+
+	consumeLit := func(chunk string) {
+		for len(chunk) > 0 {
+			nl := strings.IndexByte(chunk, '\n')
+			var seg string
+			hasNL := false
+			if nl >= 0 {
+				seg = chunk[:nl]
+				chunk = chunk[nl+1:]
+				hasNL = true
+			} else {
+				seg = chunk
+				chunk = ""
+			}
+			if atLineStart {
+				indent, wsOnly := hclCountHeredocIndent(seg)
+				lineIndent += indent
+				if !wsOnly {
+					if minIndent == -1 || lineIndent < minIndent {
+						minIndent = lineIndent
+					}
+					atLineStart = false
+				}
+			}
+			if hasNL {
+				atLineStart = true
+				lineIndent = 0
+			}
+		}
+	}
+
+	var walkSpan func(spanStart, spanEnd uint32, nodes []*gotreesitter.Node, trimLead, trimTrail bool, depth int) bool
+	walkSpan = func(spanStart, spanEnd uint32, nodes []*gotreesitter.Node, trimLead, trimTrail bool, depth int) bool {
+		if depth > 16 {
+			return false
+		}
+		parts, ok := hclQuotedSpanParts(spanStart, spanEnd, nodes, lang, src)
+		if !ok {
+			return false
+		}
+		for idx, part := range parts {
+			if budget != nil && !budget.consume() {
+				return false
+			}
+			if part.node == nil {
+				chunk := hclPrepareHeredocPartChunk(parts, idx, trimLead, trimTrail, lang, src)
+				consumeLit(chunk)
+				continue
+			}
+			ch := part.node
+			switch ch.Type(lang) {
+			case "template_interpolation":
+				recordNonLit()
+			case "template_directive":
+				if ch.NamedChildCount() != 1 {
+					recordNonLit()
+					continue
+				}
+				dir := ch.NamedChild(0)
+				switch dir.Type(lang) {
+				case "template_if":
+					var ifIntro, elseIntro, ifEnd *gotreesitter.Node
+					var thenNodes, elseNodes []*gotreesitter.Node
+					inElse := false
+					for j := 0; j < dir.ChildCount(); j++ {
+						p := dir.Child(j)
+						switch p.Type(lang) {
+						case "template_if_intro":
+							ifIntro = p
+						case "template_else_intro":
+							elseIntro = p
+							inElse = true
+						case "template_if_end":
+							ifEnd = p
+						default:
+							if inElse {
+								elseNodes = append(elseNodes, p)
+							} else {
+								thenNodes = append(thenNodes, p)
+							}
+						}
+					}
+					if ifIntro == nil || ifEnd == nil {
+						recordNonLit()
+						continue
+					}
+					recordNonLit()
+					thenClose := ifEnd
+					if elseIntro != nil {
+						thenClose = elseIntro
+					}
+					if !walkSpan(ifIntro.EndByte(), thenClose.StartByte(), thenNodes,
+						strings.HasSuffix(ifIntro.Text(src), "~}"),
+						strings.HasPrefix(thenClose.Text(src), "%{~"),
+						depth+1) {
+						return false
+					}
+					if elseIntro != nil {
+						recordNonLit()
+						if !walkSpan(elseIntro.EndByte(), ifEnd.StartByte(), elseNodes,
+							strings.HasSuffix(elseIntro.Text(src), "~}"),
+							strings.HasPrefix(ifEnd.Text(src), "%{~"),
+							depth+1) {
+							return false
+						}
+					}
+					recordNonLit()
+				case "template_for":
+					var forStart, forEnd *gotreesitter.Node
+					var forBody []*gotreesitter.Node
+					for j := 0; j < dir.ChildCount(); j++ {
+						p := dir.Child(j)
+						switch p.Type(lang) {
+						case "template_for_start":
+							forStart = p
+						case "template_for_end":
+							forEnd = p
+						default:
+							forBody = append(forBody, p)
+						}
+					}
+					if forStart == nil || forEnd == nil {
+						recordNonLit()
+						continue
+					}
+					recordNonLit()
+					if !walkSpan(forStart.EndByte(), forEnd.StartByte(), forBody,
+						strings.HasSuffix(forStart.Text(src), "~}"),
+						strings.HasPrefix(forEnd.Text(src), "%{~"),
+						depth+1) {
+						return false
+					}
+					recordNonLit()
+				default:
+					recordNonLit()
+				}
+			default:
+				recordNonLit()
+			}
+		}
+		return true
+	}
+
+	if !walkSpan(bodyStart, bodyEnd, inner, false, false, 0) {
+		return 0, false
+	}
+	if minIndent < 0 {
+		return 0, true
+	}
+	return minIndent, true
+}
+
+func hclStripHeredocChunkIndent(chunk string, minIndent int, atLineStart bool, followedByNonLit bool) (string, bool) {
+	if chunk == "" {
+		return "", atLineStart
+	}
+	if minIndent <= 0 {
+		if strings.HasSuffix(chunk, "\n") {
+			return chunk, true
+		}
+		if atLineStart {
+			if _, wsOnly := hclCountHeredocIndent(chunk); !wsOnly {
+				return chunk, false
+			}
+		}
+		return chunk, atLineStart
+	}
+	var out strings.Builder
+	out.Grow(len(chunk))
+	rest := chunk
+	for len(rest) > 0 {
+		nl := strings.IndexByte(rest, '\n')
+		var seg string
+		hasNL := false
+		if nl >= 0 {
+			seg = rest[:nl]
+			rest = rest[nl+1:]
+			hasNL = true
+		} else {
+			seg = rest
+			rest = ""
+		}
+		if atLineStart {
+			_, wsOnly := hclCountHeredocIndent(seg)
+			if !wsOnly || (!hasNL && followedByNonLit) {
+				seg = hclTrimLeadingIndentRunes(seg, minIndent)
+				if !wsOnly {
+					atLineStart = false
+				}
+			}
+		}
+		out.WriteString(seg)
+		if hasNL {
+			out.WriteByte('\n')
+			atLineStart = true
+		}
+	}
+	return out.String(), atLineStart
+}
+
 func hclExprIsJSONEncodeCall(expr *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
 	n := hclUnwrapExpr(expr, lang)
 	for n != nil && n.Type(lang) == "parenthesized_expression" && n.NamedChildCount() == 1 {
@@ -3796,20 +4158,47 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 		return nil, false, false, false, false
 	}
 	budget := newHCLTemplateRenderBudget()
+	var (
+		rootBodyStart uint32
+		rootBodyEnd   uint32
+		rootInner     []*gotreesitter.Node
+		rootIndented  bool
+		rootSpanOK    bool
+		rootMinIndent int
+	)
+	if isHeredoc {
+		rootBodyStart, rootBodyEnd, rootInner, rootIndented, rootSpanOK = hclHeredocBodySpan(tmpl, lang, src)
+		if !rootSpanOK {
+			return nil, false, false, false, false
+		}
+		if rootIndented {
+			var okIndent bool
+			rootMinIndent, okIndent = hclHeredocMinIndent(rootBodyStart, rootBodyEnd, rootInner, lang, src, budget)
+			if !okIndent {
+				if budget.exhausted {
+					if forJSON {
+						return nil, true, true, true, true
+					}
+					return []string{hclInterpPlaceholder}, true, true, true, true
+				}
+				return nil, false, false, false, false
+			}
+		}
+	}
 
 	renderPass := func(dirMode hclTemplateDirectiveMode, ifChoices map[hclNodeSpan]bool) (string, bool, bool, bool, bool) {
-		rootIndentedHeredoc := isHeredoc && hclHeredocIsIndented(tmpl, lang, src)
 		var out strings.Builder
 		curOut := &out
-		parentEndsWithColon := false
 		currentEndsWithColon := func() bool {
 			if curOut.Len() > 0 {
 				if b := lastNonSpaceByte(curOut.String()); b != 0 {
 					return b == ':'
 				}
 			}
-			return parentEndsWithColon
+			return false
 		}
+		heredocMinIndent := 0
+		heredocAtLineStart := true
 		inJSONString := false
 		jsonEscaped := false
 		passInterp := false
@@ -3871,6 +4260,28 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 			}
 			return true
 		}
+		renderHeredocParts := func(parts []hclTemplatePart, depth, tmplDepth int, trimFirstLeading, trimLastTrailing, endHasNonLit bool) bool {
+			for idx, part := range parts {
+				if part.node == nil {
+					if !budget.consume() {
+						passUnverified = true
+						return false
+					}
+					chunk := hclPrepareHeredocPartChunk(parts, idx, trimFirstLeading, trimLastTrailing, lang, src)
+					if heredocMinIndent > 0 {
+						followedByNonLit := (idx+1 < len(parts) && parts[idx+1].node != nil) || (idx == len(parts)-1 && endHasNonLit)
+						chunk, heredocAtLineStart = hclStripHeredocChunkIndent(chunk, heredocMinIndent, heredocAtLineStart, followedByNonLit)
+					}
+					renderLiteralChunk(chunk)
+					continue
+				}
+				heredocAtLineStart = false
+				if !renderChild(part.node, depth, tmplDepth, true) {
+					return false
+				}
+			}
+			return true
+		}
 
 		renderChildren = func(node *gotreesitter.Node, depth, tmplDepth int, curIsHeredoc bool) bool {
 			if node == nil || depth > 16 || tmplDepth >= maxHCLSingleInterpDepth {
@@ -3885,6 +4296,42 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 					}
 					return renderQuotedParts(parts, depth, tmplDepth, false, false)
 				}
+			} else if node.Type(lang) == "heredoc_template" {
+				var (
+					bodyStart uint32
+					bodyEnd   uint32
+					inner     []*gotreesitter.Node
+					minIndent int
+				)
+				if node == tmpl && rootSpanOK {
+					bodyStart, bodyEnd, inner, minIndent = rootBodyStart, rootBodyEnd, rootInner, rootMinIndent
+				} else {
+					var indented, spanOK bool
+					bodyStart, bodyEnd, inner, indented, spanOK = hclHeredocBodySpan(node, lang, src)
+					if !spanOK {
+						return false
+					}
+					if indented {
+						var okIndent bool
+						minIndent, okIndent = hclHeredocMinIndent(bodyStart, bodyEnd, inner, lang, src, budget)
+						if !okIndent {
+							if budget.exhausted {
+								passUnverified = true
+							}
+							return false
+						}
+					}
+				}
+				parts, partsOK := hclQuotedSpanParts(bodyStart, bodyEnd, inner, lang, src)
+				if !partsOK {
+					return false
+				}
+				prevMinIndent, prevAtLineStart := heredocMinIndent, heredocAtLineStart
+				heredocMinIndent = minIndent
+				heredocAtLineStart = true
+				okSub := renderHeredocParts(parts, depth, tmplDepth, false, false, false)
+				heredocMinIndent, heredocAtLineStart = prevMinIndent, prevAtLineStart
+				return okSub
 			}
 			for i := 0; i < node.ChildCount(); i++ {
 				if !renderChild(node.Child(i), depth, tmplDepth, curIsHeredoc) {
@@ -3963,29 +4410,9 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 					}
 					if !depthExceeded {
 						if subTmpl, subIsHeredoc := hclExprTemplateNode(innerExpr, lang); subTmpl != nil {
-							switch {
-							case tmplDepth+1 >= maxHCLSingleInterpDepth:
+							if tmplDepth+1 >= maxHCLSingleInterpDepth {
 								passUnverified = true
-							case subIsHeredoc && hclHeredocIsIndented(subTmpl, lang, src):
-								// Render indented sub-heredocs into an isolated buffer so indent stripping
-								// only affects this heredoc while preserving inherited JSON state and branch choices.
-								prevOut := curOut
-								prevParentColon := parentEndsWithColon
-								parentEndsWithColon = forJSON && !inJSONString && currentEndsWithColon()
-								var subOut strings.Builder
-								curOut = &subOut
-								okSub := renderChildren(subTmpl, depth, tmplDepth+1, true)
-								curOut = prevOut
-								parentEndsWithColon = prevParentColon
-								if okSub {
-									curOut.WriteString(hclStripHeredocIndent(subOut.String()))
-									return true
-								}
-								if forJSON {
-									passUnverified = true
-								}
-								return false
-							default:
+							} else {
 								if renderChildren(subTmpl, depth, tmplDepth+1, subIsHeredoc) {
 									return true
 								}
@@ -4049,14 +4476,20 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 						}
 						renderBranch := func(nodes []*gotreesitter.Node, openDelim, closeDelim *gotreesitter.Node) (int, bool) {
 							beforeLen := curOut.Len()
-							if !curIsHeredoc && openDelim != nil && closeDelim != nil {
+							if openDelim != nil && closeDelim != nil {
 								parts, partsOK := hclQuotedSpanParts(openDelim.EndByte(), closeDelim.StartByte(), nodes, lang, src)
 								if !partsOK {
 									return 0, false
 								}
 								trimLead := strings.HasSuffix(openDelim.Text(src), "~}")
 								trimTrail := strings.HasPrefix(closeDelim.Text(src), "%{~")
-								if !renderQuotedParts(parts, depth+1, tmplDepth, trimLead, trimTrail) {
+								if curIsHeredoc {
+									heredocAtLineStart = false
+									if !renderHeredocParts(parts, depth+1, tmplDepth, trimLead, trimTrail, true) {
+										return 0, false
+									}
+									heredocAtLineStart = false
+								} else if !renderQuotedParts(parts, depth+1, tmplDepth, trimLead, trimTrail) {
 									return 0, false
 								}
 								return curOut.Len() - beforeLen, true
@@ -4217,27 +4650,35 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 							return true
 						}
 						beforeLen := curOut.Len()
-						if !curIsHeredoc {
-							var forStart, forEnd *gotreesitter.Node
-							var forBody []*gotreesitter.Node
-							for j := 0; j < inner.ChildCount(); j++ {
-								part := inner.Child(j)
-								switch part.Type(lang) {
-								case "template_for_start":
-									forStart = part
-								case "template_for_end":
-									forEnd = part
-								default:
-									forBody = append(forBody, part)
-								}
+						var forStart, forEnd *gotreesitter.Node
+						var forBody []*gotreesitter.Node
+						for j := 0; j < inner.ChildCount(); j++ {
+							part := inner.Child(j)
+							switch part.Type(lang) {
+							case "template_for_start":
+								forStart = part
+							case "template_for_end":
+								forEnd = part
+							default:
+								forBody = append(forBody, part)
 							}
-							if forStart != nil && forEnd != nil {
-								parts, partsOK := hclQuotedSpanParts(forStart.EndByte(), forEnd.StartByte(), forBody, lang, src)
-								if !partsOK || !renderQuotedParts(parts, depth+1, tmplDepth, strings.HasSuffix(forStart.Text(src), "~}"), strings.HasPrefix(forEnd.Text(src), "%{~")) {
+						}
+						if forStart != nil && forEnd != nil {
+							parts, partsOK := hclQuotedSpanParts(forStart.EndByte(), forEnd.StartByte(), forBody, lang, src)
+							trimLead := strings.HasSuffix(forStart.Text(src), "~}")
+							trimTrail := strings.HasPrefix(forEnd.Text(src), "%{~")
+							if !partsOK {
+								passUnverified = true
+								return false
+							}
+							if curIsHeredoc {
+								heredocAtLineStart = false
+								if !renderHeredocParts(parts, depth+1, tmplDepth, trimLead, trimTrail, true) {
 									passUnverified = true
 									return false
 								}
-							} else if !renderChildren(inner, depth+1, tmplDepth, curIsHeredoc) {
+								heredocAtLineStart = false
+							} else if !renderQuotedParts(parts, depth+1, tmplDepth, trimLead, trimTrail) {
 								passUnverified = true
 								return false
 							}
@@ -4281,9 +4722,6 @@ func hclRenderTemplatePassesInScope(expr *gotreesitter.Node, lang *gotreesitter.
 		}
 		flushPendingEmptyValueIf()
 		res := out.String()
-		if rootIndentedHeredoc {
-			res = hclStripHeredocIndent(res)
-		}
 		if forJSON && passDirective {
 			res = normalizeJSONDirectiveArtifacts(res)
 		}
@@ -4586,18 +5024,42 @@ func hclResolveTemplateStringInScopeDepth(expr *gotreesitter.Node, lang *gotrees
 		}
 		return out.String(), allResolved, true
 	}
+	bodyStart, bodyEnd, inner, indented, ok := hclHeredocBodySpan(tmpl, lang, src)
+	if !ok {
+		return hclInterpPlaceholder, false, true
+	}
+	parts, ok := hclQuotedSpanParts(bodyStart, bodyEnd, inner, lang, src)
+	if !ok {
+		return hclInterpPlaceholder, false, true
+	}
+	minIndent := 0
+	if indented {
+		var okIndent bool
+		minIndent, okIndent = hclHeredocMinIndent(bodyStart, bodyEnd, inner, lang, src, newHCLTemplateRenderBudget())
+		if !okIndent {
+			return hclInterpPlaceholder, false, true
+		}
+	}
 	var out strings.Builder
 	allResolved = true
-	for i := 0; i < tmpl.ChildCount(); i++ {
-		ch := tmpl.Child(i)
+	atLineStart := true
+	for idx, part := range parts {
+		if part.node == nil {
+			chunk := hclPrepareHeredocPartChunk(parts, idx, false, false, lang, src)
+			if minIndent > 0 {
+				followedByNonLit := idx+1 < len(parts) && parts[idx+1].node != nil
+				chunk, atLineStart = hclStripHeredocChunkIndent(chunk, minIndent, atLineStart, followedByNonLit)
+			}
+			out.WriteString(chunk)
+			continue
+		}
+		atLineStart = false
+		ch := part.node
 		switch ch.Type(lang) {
-		case "heredoc_start", "heredoc_identifier":
-		case "template_literal":
-			out.WriteString(hclUnescapeHeredocChunk(ch.Text(src)))
 		case "template_interpolation":
 			innerExpr := hclTemplateInterpExpr(ch, lang)
 			if innerExpr != nil {
-				if s, ok := hclExprResolveStringInScopeDepth(innerExpr, lang, src, scope, depth+1); ok && !isTFInterpString(s) {
+				if s, okS := hclExprResolveStringInScopeDepth(innerExpr, lang, src, scope, depth+1); okS && !isTFInterpString(s) {
 					out.WriteString(s)
 					continue
 				}
@@ -4617,11 +5079,7 @@ func hclResolveTemplateStringInScopeDepth(expr *gotreesitter.Node, lang *gotrees
 			}
 		}
 	}
-	res := out.String()
-	if hclHeredocIsIndented(tmpl, lang, src) {
-		res = hclStripHeredocIndent(res)
-	}
-	return res, allResolved, true
+	return out.String(), allResolved, true
 }
 
 // hclExactStaticString extracts a static HCL string while preserving leading and trailing
@@ -4654,7 +5112,26 @@ func hclExactStaticString(expr *gotreesitter.Node, lang *gotreesitter.Language, 
 		}
 		return "", false
 	}
-	return hclExprStaticString(q, lang, src)
+	bodyStart, bodyEnd, inner, indented, ok := hclHeredocBodySpan(q, lang, src)
+	if !ok {
+		return "", false
+	}
+	for _, ch := range inner {
+		switch ch.Type(lang) {
+		case "template_literal":
+		case "template_interpolation", "template_directive":
+			return "", false
+		default:
+			if ch.IsError() || ch.HasError() {
+				return "", false
+			}
+		}
+	}
+	res := hclUnescapeHeredocChunk(string(src[bodyStart:bodyEnd]))
+	if indented {
+		res = hclStripHeredocIndent(res)
+	}
+	return res, true
 }
 
 func hclResolveObjectElemKey(rawKey *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope) (string, bool) {
@@ -4806,9 +5283,6 @@ func hclExprToAnyInScopeWithDup(expr *gotreesitter.Node, lang *gotreesitter.Lang
 				if _, exists := obj[key]; exists {
 					key = fmt.Sprintf("%s#%d", key, elemCount)
 				}
-			}
-			if key == "" {
-				continue
 			}
 			if seenKeys[key] && meta != nil {
 				meta.hasDupKeys = true

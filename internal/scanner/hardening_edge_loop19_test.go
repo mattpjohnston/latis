@@ -1,0 +1,576 @@
+package scanner_test
+
+import (
+	"fmt"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/scanner"
+)
+
+func loop19EdgeHardeningPolicy(t *testing.T) policy.Policy {
+	t.Helper()
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatalf("policy.Default: %v", err)
+	}
+	pol.Pack = model.PackHardening
+	return pol
+}
+
+func loop19EdgeCountRule(findings []model.Finding, ruleID model.RuleID) int {
+	n := 0
+	for _, f := range findings {
+		if !f.Exempted && f.RuleID == ruleID {
+			n++
+		}
+	}
+	return n
+}
+
+func loop19MeasureAlloc(t *testing.T, pol policy.Policy, name string, cfg []byte, maxBytes uint64) (model.FilePosture, uint64, time.Duration) {
+	t.Helper()
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	start := time.Now()
+	fp, _ := scanner.ScanFileBytes(name, cfg, pol, nil)
+	elapsed := time.Since(start)
+	runtime.ReadMemStats(&after)
+	delta := after.TotalAlloc - before.TotalAlloc
+	t.Logf("%s: TotalAlloc=%.2f MiB, elapsed=%v, HasWAF=%v, findings=%d",
+		name, float64(delta)/(1024*1024), elapsed, fp.Hardening.HasWAFOrRateLimit, len(fp.Findings))
+	if delta > maxBytes {
+		t.Fatalf("%s allocated %.2f MiB (limit %.2f MiB)", name, float64(delta)/(1024*1024), float64(maxBytes)/(1024*1024))
+	}
+	if elapsed >= 5*time.Second {
+		t.Fatalf("%s took %v (limit 5s)", name, elapsed)
+	}
+	return fp, delta, elapsed
+}
+
+func TestHardeningEdgeLoop19(t *testing.T) {
+	pol := loop19EdgeHardeningPolicy(t)
+
+	t.Run("b4_haproxy_linear_field_mutation_history", func(t *testing.T) {
+		buildHeaderWrites := func(n int) []byte {
+			var sb strings.Builder
+			sb.WriteString("frontend pub\n")
+			sb.WriteString("  bind *:80\n")
+			sb.WriteString("  stick-table type ip size 100k expire 30s store http_req_rate(10s)\n")
+			sb.WriteString("  http-request track-sc0 src\n")
+			for i := 0; i < n; i++ {
+				fmt.Fprintf(&sb, "  http-request set-header X-%d value\n", i)
+			}
+			sb.WriteString("  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n")
+			return []byte(sb.String())
+		}
+
+		var prevAlloc uint64
+		for _, n := range []int{128, 256, 512, 1024} {
+			maxBytes := uint64(25 * 1024 * 1024)
+			if n == 1024 {
+				maxBytes = 15 * 1024 * 1024
+			}
+			fp, alloc, _ := loop19MeasureAlloc(t, pol, fmt.Sprintf("haproxy/b4_hdr_%d.cfg", n), buildHeaderWrites(n), maxBytes)
+			if got := loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF); got != 0 || !fp.Hardening.HasWAFOrRateLimit {
+				t.Fatalf("b4 %d set-header rules: expected valid credit, got findings=%+v state=%+v", n, fp.Findings, fp.Hardening)
+			}
+			if prevAlloc > 0 && alloc > prevAlloc*3 {
+				t.Fatalf("b4 scaling from %d to %d appears super-linear: prev=%.2f MiB cur=%.2f MiB",
+					n/2, n, float64(prevAlloc)/(1024*1024), float64(alloc)/(1024*1024))
+			}
+			prevAlloc = alloc
+		}
+
+		// Distinct set-var writes must also scale linearly.
+		var varSB strings.Builder
+		varSB.WriteString("frontend pub\n")
+		varSB.WriteString("  bind *:80\n")
+		varSB.WriteString("  stick-table type ip size 100k expire 30s store http_req_rate(10s)\n")
+		varSB.WriteString("  http-request track-sc0 src\n")
+		for i := 0; i < 1024; i++ {
+			fmt.Fprintf(&varSB, "  http-request set-var(txn.v%d) str(val)\n", i)
+		}
+		varSB.WriteString("  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n")
+		fpVar, _, _ := loop19MeasureAlloc(t, pol, "haproxy/b4_var_1024.cfg", []byte(varSB.String()), 15*1024*1024)
+		if got := loop19EdgeCountRule(fpVar.Findings, policy.RuleHardeningWAF); got != 0 || !fpVar.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("b4 1024 set-var rules: expected valid credit, got findings=%+v state=%+v", fpVar.Findings, fpVar.Hardening)
+		}
+
+		// Exceeding haproxyMaxMutationEntries (16,384) must fail closed deterministically.
+		fpOver, _, _ := loop19MeasureAlloc(t, pol, "haproxy/b4_hdr_16500.cfg", buildHeaderWrites(16500), 120*1024*1024)
+		if got := loop19EdgeCountRule(fpOver.Findings, policy.RuleHardeningWAF); got != 1 || fpOver.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("b4 16500 set-header rules: expected deterministic fail-closed, got findings=%+v state=%+v", fpOver.Findings, fpOver.Hardening)
+		}
+
+		// Historical snapshot binary search & wildcard clear semantics.
+		histBad := `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request set-header X-Role admin
+  http-request deny if { hdr(X-Role) admin }
+  http-request set-header X-Role guest
+  http-request set-header X-Role other
+  http-request deny deny_status 429 if { hdr(X-Role) other } { sc_http_req_rate(0) gt 10 }
+`
+		fpHistBad, _ := scanner.ScanFileBytes("haproxy/b4_hist_bad.cfg", []byte(histBad), pol, nil)
+		if got := loop19EdgeCountRule(fpHistBad.Findings, policy.RuleHardeningWAF); got != 1 || fpHistBad.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("b4 historical pre-overwrite deny: expected fail-closed, got findings=%+v state=%+v", fpHistBad.Findings, fpHistBad.Hardening)
+		}
+
+		// Wildcard del-header clears subsequent known values while preserving earlier snapshot.
+		wildcardGood := `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request set-header X-Role guest
+  http-request del-header -m beg X-
+  http-request deny deny_status 429 if { hdr(X-Role) admin } { sc_http_req_rate(0) gt 10 }
+`
+		fpWild, _ := scanner.ScanFileBytes("haproxy/b4_wildcard_clear.cfg", []byte(wildcardGood), pol, nil)
+		if got := loop19EdgeCountRule(fpWild.Findings, policy.RuleHardeningWAF); got != 0 || !fpWild.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("b4 wildcard clear: expected valid credit, got findings=%+v state=%+v", fpWild.Findings, fpWild.Hardening)
+		}
+	})
+
+	t.Run("b5_haproxy_interleaved_allow_track_linear_and_section_budget", func(t *testing.T) {
+		buildInterleaved := func(n int) []byte {
+			var sb strings.Builder
+			sb.WriteString("frontend pub\n")
+			sb.WriteString("  bind *:80\n")
+			sb.WriteString("  stick-table type ip size 100k expire 30s store http_req_rate(10s)\n")
+			for i := 0; i < n; i++ {
+				fmt.Fprintf(&sb, "  http-request allow if { path_beg /a_%d }\n", i)
+				fmt.Fprintf(&sb, "  http-request track-sc0 src if { path_beg /t_%d }\n", i)
+			}
+			sb.WriteString("  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n")
+			return []byte(sb.String())
+		}
+
+		var prevAlloc uint64
+		for _, n := range []int{128, 256, 512, 1024} {
+			maxBytes := uint64(40 * 1024 * 1024)
+			fp, alloc, _ := loop19MeasureAlloc(t, pol, fmt.Sprintf("haproxy/b5_interleaved_%d.cfg", n), buildInterleaved(n), maxBytes)
+			if got := loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF); got != 0 || !fp.Hardening.HasWAFOrRateLimit {
+				t.Fatalf("b5 %d interleaved pairs: expected valid credit, got findings=%+v state=%+v", n, fp.Findings, fp.Hardening)
+			}
+			if prevAlloc > 0 && alloc > prevAlloc*3 {
+				t.Fatalf("b5 scaling from %d to %d appears super-linear: prev=%.2f MiB cur=%.2f MiB",
+					n/2, n, float64(prevAlloc)/(1024*1024), float64(alloc)/(1024*1024))
+			}
+			prevAlloc = alloc
+		}
+
+		// Soundness: overlapping allow + track-sc0 must fall back to SAT and reject unreachable tracker.
+		overlapCfg := `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request allow if { path_beg /a_0 }
+  http-request track-sc0 src if { path_beg /a_0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`
+		fpOverlap, _ := scanner.ScanFileBytes("haproxy/b5_overlap.cfg", []byte(overlapCfg), pol, nil)
+		if got := loop19EdgeCountRule(fpOverlap.Findings, policy.RuleHardeningWAF); got != 1 || fpOverlap.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("b5 overlapping allow/track: expected rejected, got findings=%+v state=%+v", fpOverlap.Findings, fpOverlap.Hardening)
+		}
+
+		// Adversarial non-trivial interleaved rules (negated blockers bypass trivial fast path)
+		// must hit cumulative sectionPrepWork cap deterministically with bounded memory and fail closed.
+		var advSB strings.Builder
+		advSB.WriteString("frontend pub\n")
+		advSB.WriteString("  bind *:80\n")
+		advSB.WriteString("  stick-table type ip size 100k expire 30s store http_req_rate(10s)\n")
+		for i := 0; i < 400; i++ {
+			fmt.Fprintf(&advSB, "  http-request allow if !{ path_beg /a_%d }\n", i)
+			fmt.Fprintf(&advSB, "  http-request track-sc0 src if { path_beg /t_%d }\n", i)
+		}
+		advSB.WriteString("  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n")
+		fpAdv, _, _ := loop19MeasureAlloc(t, pol, "haproxy/b5_adversarial_section_budget.cfg", []byte(advSB.String()), 50*1024*1024)
+		if got := loop19EdgeCountRule(fpAdv.Findings, policy.RuleHardeningWAF); got != 1 || fpAdv.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("b5 adversarial section budget: expected fail-closed, got findings=%+v state=%+v", fpAdv.Findings, fpAdv.Hardening)
+		}
+	})
+
+	t.Run("b6_haproxy_linear_stick_counter_slot_snapshots", func(t *testing.T) {
+		buildSlots := func(n int) []byte {
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "global\n  tune.stick-counters %d\n\n", n)
+			sb.WriteString("frontend pub\n")
+			sb.WriteString("  bind *:80\n")
+			sb.WriteString("  stick-table type ip size 100k expire 30s store http_req_rate(10s)\n")
+			for i := 0; i < n; i++ {
+				fmt.Fprintf(&sb, "  http-request track-sc%d src\n", i)
+			}
+			sb.WriteString("  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n")
+			return []byte(sb.String())
+		}
+
+		var prevAlloc uint64
+		for _, n := range []int{128, 256, 512, 1024} {
+			maxBytes := uint64(15 * 1024 * 1024)
+			fp, alloc, _ := loop19MeasureAlloc(t, pol, fmt.Sprintf("haproxy/b6_slots_%d.cfg", n), buildSlots(n), maxBytes)
+			if got := loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF); got != 0 || !fp.Hardening.HasWAFOrRateLimit {
+				t.Fatalf("b6 %d stick-counter slots: expected valid credit, got findings=%+v state=%+v", n, fp.Findings, fp.Hardening)
+			}
+			if prevAlloc > 0 && alloc > prevAlloc*3 {
+				t.Fatalf("b6 scaling from %d to %d appears super-linear: prev=%.2f MiB cur=%.2f MiB",
+					n/2, n, float64(prevAlloc)/(1024*1024), float64(alloc)/(1024*1024))
+			}
+			prevAlloc = alloc
+		}
+
+		// Interleaved allow + multi-slot tracks must also avoid O(N^2) slot map cloning.
+		var interSlots strings.Builder
+		interSlots.WriteString("global\n  tune.stick-counters 512\n\n")
+		interSlots.WriteString("frontend pub\n")
+		interSlots.WriteString("  bind *:80\n")
+		interSlots.WriteString("  stick-table type ip size 100k expire 30s store http_req_rate(10s)\n")
+		for i := 0; i < 512; i++ {
+			fmt.Fprintf(&interSlots, "  http-request allow if { path /skip_%d }\n", i)
+			fmt.Fprintf(&interSlots, "  http-request track-sc%d src if { path /hit_%d }\n", i, i)
+		}
+		interSlots.WriteString("  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n")
+		fpIS, _, _ := loop19MeasureAlloc(t, pol, "haproxy/b6_interleaved_slots_512.cfg", []byte(interSlots.String()), 20*1024*1024)
+		if got := loop19EdgeCountRule(fpIS.Findings, policy.RuleHardeningWAF); got != 0 || !fpIS.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("b6 interleaved 512 slots: expected valid credit, got findings=%+v state=%+v", fpIS.Findings, fpIS.Hardening)
+		}
+	})
+
+	t.Run("b7_haproxy_cond_write_exhaustion_fails_closed", func(t *testing.T) {
+		buildCondPathWrites := func(n int) string {
+			var sb strings.Builder
+			sb.WriteString("frontend pub\n")
+			sb.WriteString("  bind *:80\n")
+			sb.WriteString("  stick-table type ip size 100k expire 30s store http_req_rate(10s)\n")
+			sb.WriteString("  http-request track-sc0 src\n")
+			sb.WriteString("  http-request set-path /public\n")
+			for i := 0; i < n; i++ {
+				sb.WriteString("  http-request set-path /other if { method GET }\n")
+			}
+			sb.WriteString("  http-request deny deny_status 429 if { path /internal } { sc_http_req_rate(0) gt 10 }\n")
+			return sb.String()
+		}
+
+		for _, n := range []int{8, 9, 20} {
+			cfg := buildCondPathWrites(n)
+			fp, _ := scanner.ScanFileBytes(fmt.Sprintf("haproxy/b7_path_%d.cfg", n), []byte(cfg), pol, nil)
+			if got := loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF); got != 1 || fp.Hardening.HasWAFOrRateLimit {
+				t.Fatalf("b7 %d conditional set-path writes: expected rejected (1 finding, HasWAF=false), got findings=%+v state=%+v",
+					n, fp.Findings, fp.Hardening)
+			}
+		}
+
+		// Header, var, and method conditional-write exhaustion must also fail closed.
+		otherExhausted := map[string]string{
+			"hdr_9_cond_writes": func() string {
+				var sb strings.Builder
+				sb.WriteString("frontend pub\n  bind *:80\n  stick-table type ip size 100k expire 30s store http_req_rate(10s)\n")
+				sb.WriteString("  http-request track-sc0 src\n  http-request set-header X-Role guest\n")
+				for i := 0; i < 9; i++ {
+					sb.WriteString("  http-request set-header X-Role other if { method GET }\n")
+				}
+				sb.WriteString("  http-request deny deny_status 429 if { hdr(X-Role) admin } { sc_http_req_rate(0) gt 10 }\n")
+				return sb.String()
+			}(),
+			"var_9_cond_writes": func() string {
+				var sb strings.Builder
+				sb.WriteString("frontend pub\n  bind *:80\n  stick-table type ip size 100k expire 30s store http_req_rate(10s)\n")
+				sb.WriteString("  http-request track-sc0 src\n  http-request set-var(txn.role) str(guest)\n")
+				for i := 0; i < 9; i++ {
+					sb.WriteString("  http-request set-var(txn.role) str(other) if { method GET }\n")
+				}
+				sb.WriteString("  http-request deny deny_status 429 if { var(txn.role) -m str admin } { sc_http_req_rate(0) gt 10 }\n")
+				return sb.String()
+			}(),
+			"method_9_cond_writes": func() string {
+				var sb strings.Builder
+				sb.WriteString("frontend pub\n  bind *:80\n  stick-table type ip size 100k expire 30s store http_req_rate(10s)\n")
+				sb.WriteString("  http-request track-sc0 src\n  http-request set-method GET\n")
+				for i := 0; i < 9; i++ {
+					sb.WriteString("  http-request set-method HEAD if { path /x }\n")
+				}
+				sb.WriteString("  http-request deny deny_status 429 if { method POST } { sc_http_req_rate(0) gt 10 }\n")
+				return sb.String()
+			}(),
+		}
+		for name, cfg := range otherExhausted {
+			t.Run(name, func(t *testing.T) {
+				fp, _ := scanner.ScanFileBytes("haproxy/b7_"+name+".cfg", []byte(cfg), pol, nil)
+				if got := loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF); got != 1 || fp.Hardening.HasWAFOrRateLimit {
+					t.Fatalf("b7 %s: expected rejected, got findings=%+v state=%+v", name, fp.Findings, fp.Hardening)
+				}
+			})
+		}
+
+		// Exhausting an unrelated header does not falsely reject a limiter that never inspects it.
+		var unrelated strings.Builder
+		unrelated.WriteString("frontend pub\n  bind *:80\n  stick-table type ip size 100k expire 30s store http_req_rate(10s)\n")
+		unrelated.WriteString("  http-request track-sc0 src\n")
+		for i := 0; i < 9; i++ {
+			unrelated.WriteString("  http-request set-header X-Noise 1 if { method GET }\n")
+		}
+		unrelated.WriteString("  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n")
+		fpUnrel, _ := scanner.ScanFileBytes("haproxy/b7_unrelated_hdr.cfg", []byte(unrelated.String()), pol, nil)
+		if got := loop19EdgeCountRule(fpUnrel.Findings, policy.RuleHardeningWAF); got != 0 || !fpUnrel.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("b7 unrelated header exhaustion: expected valid credit, got findings=%+v state=%+v", fpUnrel.Findings, fpUnrel.Hardening)
+		}
+	})
+
+	t.Run("b8_haproxy_set_query_preserves_path_identity", func(t *testing.T) {
+		badConfigs := map[string]string{
+			"repro1_deny_path_then_set_query_then_limiter": `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request deny if { path /internal }
+  http-request set-query a=b
+  http-request deny deny_status 429 if { path /internal } { sc_http_req_rate(0) gt 10 }
+`,
+			"set_path_public_then_set_query_preserves_known_path": `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request set-path /public
+  http-request set-query a=b
+  http-request deny deny_status 429 if { path /internal } { sc_http_req_rate(0) gt 10 }
+`,
+			"set_path_preserves_query_contradiction": `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request deny if { query a=b }
+  http-request set-path /other
+  http-request deny deny_status 429 if { query a=b } { sc_http_req_rate(0) gt 10 }
+`,
+		}
+		for name, cfg := range badConfigs {
+			t.Run("bad_"+name, func(t *testing.T) {
+				fp, _ := scanner.ScanFileBytes("haproxy/b8_"+name+".cfg", []byte(cfg), pol, nil)
+				if got := loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF); got != 1 || fp.Hardening.HasWAFOrRateLimit {
+					t.Fatalf("b8 %s: expected rejected (1 finding), got findings=%+v state=%+v", name, fp.Findings, fp.Hardening)
+				}
+			})
+		}
+
+		goodConfigs := map[string]string{
+			"repro2_track_path_set_query_track_path_aliases": `
+frontend pub
+  bind *:80
+  stick-table type string len 32 size 100k expire 30s store gpc0_rate(10s)
+  http-request track-sc0 path
+  http-request set-query a=b
+  http-request track-sc1 path
+  http-request sc-inc-gpc0(0)
+  http-request deny deny_status 429 if { sc_gpc0_rate(1) gt 10 }
+`,
+			"set_query_bumps_query_epoch_for_query_predicate": `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request deny if { query a=b }
+  http-request set-query a=b
+  http-request deny deny_status 429 if { query a=b } { sc_http_req_rate(0) gt 10 }
+`,
+			"set_query_bumps_combined_url_predicate": `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request deny if { url /internal?a=b }
+  http-request set-query a=b
+  http-request deny deny_status 429 if { url /internal?a=b } { sc_http_req_rate(0) gt 10 }
+`,
+			"set_uri_dynamic_bumps_path_epoch": `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request deny if { path /internal }
+  http-request set-uri %[hdr(X-Next-Uri)]
+  http-request deny deny_status 429 if { path /internal } { sc_http_req_rate(0) gt 10 }
+`,
+		}
+		for name, cfg := range goodConfigs {
+			t.Run("good_"+name, func(t *testing.T) {
+				fp, _ := scanner.ScanFileBytes("haproxy/b8_"+name+".cfg", []byte(cfg), pol, nil)
+				if got := loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF); got != 0 || !fp.Hardening.HasWAFOrRateLimit {
+					t.Fatalf("b8 %s: expected valid credit (0 findings), got findings=%+v state=%+v", name, fp.Findings, fp.Hardening)
+				}
+			})
+		}
+	})
+
+	t.Run("b14_haproxy_explicit_table_unstored_counter_unavailable", func(t *testing.T) {
+		goodConfigs := map[string]string{
+			"sc_conn_rate_implicit_table": `
+frontend public
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request allow if { sc_conn_rate(0) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+			"sc_conn_rate_explicit_self_table": `
+frontend public
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request allow if { sc_conn_rate(0,public) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+			"src_conn_rate_explicit_self_table": `
+frontend public
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request allow if { src_conn_rate(public) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+			"src_conn_rate_explicit_other_table_unstored": `
+backend other_tbl
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+
+frontend public
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request allow if { src_conn_rate(other_tbl) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+			"named_acl_src_conn_rate_explicit_self_table": `
+frontend public
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  acl no_conn src_conn_rate(public) eq 0
+  http-request track-sc0 src
+  http-request allow if no_conn
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+		}
+		for name, cfg := range goodConfigs {
+			t.Run("good_"+name, func(t *testing.T) {
+				fp, _ := scanner.ScanFileBytes("haproxy/b14_"+name+".cfg", []byte(cfg), pol, nil)
+				if got := loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF); got != 0 || !fp.Hardening.HasWAFOrRateLimit {
+					t.Fatalf("b14 %s: expected reachable (0 findings, HasWAF=true), got findings=%+v state=%+v", name, fp.Findings, fp.Hardening)
+				}
+			})
+		}
+
+		badConfigs := map[string]string{
+			"src_http_req_rate_explicit_self_table_untracked_still_numeric_zero": `
+frontend public
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request allow if { src_http_req_rate(public) eq 0 }
+  http-request track-sc0 src
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+			"deny_unless_sc_conn_rate_explicit_self_table_denies_all": `
+frontend public
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request deny unless { sc_conn_rate(0,public) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+			"deny_unless_src_conn_rate_explicit_self_table_denies_all": `
+frontend public
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request deny unless { src_conn_rate(public) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+		}
+		for name, cfg := range badConfigs {
+			t.Run("bad_"+name, func(t *testing.T) {
+				fp, _ := scanner.ScanFileBytes("haproxy/b14_"+name+".cfg", []byte(cfg), pol, nil)
+				if got := loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF); got != 1 || fp.Hardening.HasWAFOrRateLimit {
+					t.Fatalf("b14 %s: expected rejected (1 finding, HasWAF=false), got findings=%+v state=%+v", name, fp.Findings, fp.Hardening)
+				}
+			})
+		}
+	})
+
+	t.Run("nit1_exhaustion_branches_and_incremental_prior_bound", func(t *testing.T) {
+		// 1 & 2. Compact fixtures with 200 conditional trackers (numVars << 4096) and repeated
+		// slot-rate ACL checks: 350 checks overflow `*prepWork > haproxyMaxSATPrepWork` inside
+		// haproxyCollectFetchBreakpoints; 250 checks pass breakpoints and overflow `b.prepWork`
+		// inside haproxyCNFBuilder.chargePrep.
+		buildSlotRatePrepExhaust := func(numTrackers, numChecks int) []byte {
+			var sb strings.Builder
+			sb.WriteString("frontend pub\n")
+			sb.WriteString("  bind *:80\n")
+			sb.WriteString("  stick-table type ip size 100k expire 30s store http_req_rate(10s)\n")
+			sb.WriteString("  acl high sc_http_req_rate(0) gt 10\n")
+			for i := 0; i < numTrackers; i++ {
+				fmt.Fprintf(&sb, "  http-request track-sc0 src if { path /p%d }\n", i)
+			}
+			sb.WriteString("  http-request deny deny_status 429 if")
+			for i := 0; i < numChecks; i++ {
+				sb.WriteString(" high")
+			}
+			sb.WriteByte('\n')
+			return []byte(sb.String())
+		}
+
+		fpBP, _, _ := loop19MeasureAlloc(t, pol, "haproxy/nit1_breakpoints_prepwork.cfg", buildSlotRatePrepExhaust(200, 350), 25*1024*1024)
+		if got := loop19EdgeCountRule(fpBP.Findings, policy.RuleHardeningWAF); got != 1 || fpBP.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("nit1 breakpoints prepWork exhaustion: expected fail-closed, got findings=%+v state=%+v", fpBP.Findings, fpBP.Hardening)
+		}
+
+		fpCP, _, _ := loop19MeasureAlloc(t, pol, "haproxy/nit1_builder_chargeprep.cfg", buildSlotRatePrepExhaust(200, 250), 25*1024*1024)
+		if got := loop19EdgeCountRule(fpCP.Findings, policy.RuleHardeningWAF); got != 1 || fpCP.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("nit1 builder chargePrep exhaustion: expected fail-closed, got findings=%+v state=%+v", fpCP.Findings, fpCP.Hardening)
+		}
+
+		// 3. Incremental prior-bound evaluation (`evalAnyPriorBound`) with heterogeneous slot-0 bindings.
+		priorBoundGood := `
+backend t_other
+  stick-table type string len 32 size 100k expire 30s store gpc0
+
+frontend pub
+  bind *:80
+  stick-table type string len 32 size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 str(k0) table t_other if { path /k0 }
+  http-request track-sc0 str(k1) table t_other if { path /k1 }
+  http-request track-sc0 str(k2) if { path /k2 }
+  http-request track-sc0 str(k3) if { path /k3 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`
+		fpPBGood, _ := scanner.ScanFileBytes("haproxy/nit1_prior_bound_good.cfg", []byte(priorBoundGood), pol, nil)
+		if got := loop19EdgeCountRule(fpPBGood.Findings, policy.RuleHardeningWAF); got != 0 || !fpPBGood.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("nit1 evalAnyPriorBound reachable: expected valid credit, got findings=%+v state=%+v", fpPBGood.Findings, fpPBGood.Hardening)
+		}
+
+		priorBoundShadowed := `
+backend t_other
+  stick-table type string len 32 size 100k expire 30s store gpc0
+
+frontend pub
+  bind *:80
+  stick-table type string len 32 size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 str(k0) table t_other if { path /k0 }
+  http-request track-sc0 str(k1) table t_other if !{ path /k0 }
+  http-request track-sc0 str(k2) if { path /k2 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`
+		fpPBShadow, _ := scanner.ScanFileBytes("haproxy/nit1_prior_bound_shadowed.cfg", []byte(priorBoundShadowed), pol, nil)
+		if got := loop19EdgeCountRule(fpPBShadow.Findings, policy.RuleHardeningWAF); got != 1 || fpPBShadow.Hardening.HasWAFOrRateLimit {
+			t.Fatalf("nit1 evalAnyPriorBound shadowed: expected rejected, got findings=%+v state=%+v", fpPBShadow.Findings, fpPBShadow.Hardening)
+		}
+	})
+}

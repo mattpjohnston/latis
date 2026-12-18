@@ -1,12 +1,17 @@
 package scanner
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/netip"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/odvcencio/gotreesitter"
 	"go.yaml.in/yaml/v3"
@@ -697,43 +702,44 @@ func openAPIServerVarScalar(node *yaml.Node) (string, bool) {
 	}
 }
 
-func extractServerURLTemplateVars(rawURL string) []string {
-	var vars []string
-	seen := map[string]bool{}
-	for i := 0; i < len(rawURL); i++ {
-		if rawURL[i] != '{' {
-			continue
-		}
-		end := strings.IndexByte(rawURL[i+1:], '}')
-		if end <= 0 {
-			continue
-		}
-		name := rawURL[i+1 : i+1+end]
-		if strings.ContainsAny(name, "{}/") {
-			continue
-		}
-		if !seen[name] {
-			seen[name] = true
-			vars = append(vars, name)
-		}
-		i += end + 1
-	}
-	return vars
-}
-
-func serverURLTemplateCanProduceHTTP(rawURL string, singleVals map[string]string) bool {
-	resolved := rawURL
-	for vName, val := range singleVals {
-		resolved = strings.ReplaceAll(resolved, "{"+vName+"}", val)
-	}
-	lowerTrim := strings.ToLower(strings.TrimSpace(resolved))
-	firstBrace := strings.IndexByte(lowerTrim, '{')
-	if firstBrace < 0 {
-		return strings.HasPrefix(lowerTrim, "http://")
-	}
+func serverURLTemplateCanProduceHTTP(segs []openAPIServerURLSegment, singleVals map[string]string) bool {
 	const httpPrefix = "http://"
-	litPrefix := lowerTrim[:firstBrace]
-	return strings.HasPrefix(litPrefix, httpPrefix) || (len(litPrefix) < len(httpPrefix) && httpPrefix[:len(litPrefix)] == litPrefix)
+	matched := 0
+	sawNonSpace := false
+	for _, seg := range segs {
+		var chunk string
+		if seg.isVar {
+			v, ok := singleVals[seg.text]
+			if !ok {
+				// Multi-valued or undefined variable before "http://" prefix is decided.
+				return true
+			}
+			chunk = v
+		} else {
+			chunk = seg.text
+		}
+		if !sawNonSpace {
+			chunk = strings.TrimLeftFunc(chunk, unicode.IsSpace)
+			if chunk == "" {
+				continue
+			}
+			sawNonSpace = true
+		}
+		for i := 0; i < len(chunk); i++ {
+			c := chunk[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != httpPrefix[matched] {
+				return false
+			}
+			matched++
+			if matched == len(httpPrefix) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func serverURLTransportPrefix(rawURL string) string {
@@ -794,7 +800,11 @@ func prioritizeServerVarValues(vals []string, defVal string, isSchemeVar, includ
 }
 
 func expandOpenAPI3ServerURLs(srv *yaml.Node, rawURL string) (urls []string, truncatedUnverified bool) {
-	varNames := extractServerURLTemplateVars(rawURL)
+	// Only variables in the scheme/authority prefix can affect cleartext HTTP or localhost
+	// classification; restricting transport expansion to transportPrefix prevents path-only
+	// variables (including repeated path substitutions) from inflating transport checks.
+	transportPrefix := serverURLTransportPrefix(rawURL)
+	segs, varNames := parseServerURLTemplateSegments(transportPrefix)
 	if len(varNames) == 0 {
 		return []string{rawURL}, false
 	}
@@ -850,132 +860,132 @@ func expandOpenAPI3ServerURLs(srv *yaml.Node, rawURL string) (urls []string, tru
 		valLists[vName] = vals
 	}
 
-	render := func(binding map[string]string) string {
-		res := rawURL
-		for _, vName := range varNames {
-			res = strings.ReplaceAll(res, "{"+vName+"}", binding[vName])
-		}
-		return res
-	}
-
-	seenOut := map[string]bool{}
-	var out []string
-	addOut := func(s string) {
-		if !seenOut[s] {
-			seenOut[s] = true
-			out = append(out, s)
-		}
-	}
-
-	// 1. Always include the all-defaults URL.
-	addOut(render(defaults))
-
-	// 2. Always include every single-variable override against defaults so a huge later enum
-	// cannot crowd out an earlier/later `{scheme}` or `{host}` enum entry.
-	for _, vName := range varNames {
-		for _, v := range valLists[vName] {
-			binding := make(map[string]string, len(varNames))
-			for k, d := range defaults {
-				binding[k] = d
-			}
-			binding[vName] = v
-			addOut(render(binding))
-		}
-	}
-
-	// Identify variables in the scheme/authority prefix so path-only variables do not
-	// crowd out multi-variable scheme/host expansion.
-	transportPrefix := serverURLTransportPrefix(rawURL)
-	transportVars := extractServerURLTemplateVars(transportPrefix)
 	singleVals := make(map[string]string, len(varNames))
+	var multiTransportVars []string
 	for _, vName := range varNames {
 		if len(valLists[vName]) == 1 {
 			singleVals[vName] = valLists[vName][0]
-		}
-	}
-	canProduceHTTP := serverURLTemplateCanProduceHTTP(rawURL, singleVals)
-
-	var multiTransportVars []string
-	multiTransportSet := make(map[string]bool, len(transportVars))
-	for _, vName := range transportVars {
-		if len(valLists[vName]) > 1 {
+		} else {
 			multiTransportVars = append(multiTransportVars, vName)
-			multiTransportSet[vName] = true
+		}
+	}
+	canProduceHTTP := serverURLTemplateCanProduceHTTP(segs, singleVals)
+	litBytes, varOccur := serverURLTemplateStats(segs)
+	remainingBudget := int64(maxServerIdentityTotalBytes)
+	truncated := false
+
+	seenOut := map[string]bool{}
+	var out []string
+	addBinding := func(binding map[string]string) bool {
+		cand, ok := renderServerURLTemplateBounded(segs, litBytes, varOccur, binding, &remainingBudget)
+		if !ok {
+			truncated = true
+			return false
+		}
+		if !seenOut[cand] {
+			seenOut[cand] = true
+			out = append(out, cand)
+		}
+		return true
+	}
+
+	// 1. Always include the all-defaults URL.
+	addBinding(defaults)
+
+	// 2. Always include every single-variable override against defaults so a huge later enum
+	// cannot crowd out an earlier/later `{scheme}` or `{host}` enum entry.
+	binding := make(map[string]string, len(varNames))
+	for k, d := range defaults {
+		binding[k] = d
+	}
+	singleOverrideStopped := false
+	for _, vName := range varNames {
+		orig := defaults[vName]
+		for _, v := range valLists[vName] {
+			binding[vName] = v
+			if !addBinding(binding) {
+				singleOverrideStopped = true
+				break
+			}
+		}
+		binding[vName] = orig
+		if singleOverrideStopped {
+			break
 		}
 	}
 
-	// Build base template with all non-multi-transport vars substituted to their defaults.
-	baseTemplate := rawURL
-	for _, vName := range varNames {
-		if !multiTransportSet[vName] {
-			baseTemplate = strings.ReplaceAll(baseTemplate, "{"+vName+"}", defaults[vName])
+	expandComboLists := func(lists [][]string) {
+		for k, d := range defaults {
+			binding[k] = d
 		}
+		emitted := 0
+		stopped := false
+		var rec func(idx int)
+		rec = func(idx int) {
+			if stopped {
+				return
+			}
+			if idx == len(multiTransportVars) {
+				if emitted >= maxServerURLExpansions {
+					stopped = true
+					return
+				}
+				emitted++
+				if !addBinding(binding) {
+					stopped = true
+				}
+				return
+			}
+			vName := multiTransportVars[idx]
+			for _, v := range lists[idx] {
+				binding[vName] = v
+				rec(idx + 1)
+				if stopped {
+					return
+				}
+			}
+		}
+		rec(0)
 	}
 
 	// 3. Before bounded Cartesian expansion, probe worst-case combinations prioritizing
 	// non-`https` scheme candidates and non-localhost host candidates so large loopback/safe
 	// enum lists cannot crowd out cleartext combinations like `http://api.example.com`.
-	if len(multiTransportVars) >= 2 {
-		trimmed := strings.TrimSpace(rawURL)
+	if len(multiTransportVars) >= 2 && !truncated {
+		trimmed := strings.TrimSpace(transportPrefix)
 		sepIdx := strings.Index(trimmed, "://")
 		schemeVarSet := make(map[string]bool)
 		if sepIdx >= 0 {
-			for _, sv := range extractServerURLTemplateVars(trimmed[:sepIdx]) {
+			_, schemeVars := parseServerURLTemplateSegments(trimmed[:sepIdx])
+			for _, sv := range schemeVars {
 				schemeVarSet[sv] = true
 			}
 		}
-		prioCombos := []string{baseTemplate}
-		for _, vName := range multiTransportVars {
+		prioLists := make([][]string, len(multiTransportVars))
+		for i, vName := range multiTransportVars {
 			isScheme := sepIdx < 0 || schemeVarSet[vName]
 			includeHost := sepIdx < 0 || !schemeVarSet[vName]
-			pVals := prioritizeServerVarValues(valLists[vName], defaults[vName], isScheme, includeHost)
-			next := make([]string, 0, min(len(prioCombos)*len(pVals), maxServerURLExpansions))
-			placeholder := "{" + vName + "}"
-			for _, base := range prioCombos {
-				for _, v := range pVals {
-					next = append(next, strings.ReplaceAll(base, placeholder, v))
-					if len(next) >= maxServerURLExpansions {
-						break
-					}
-				}
-				if len(next) >= maxServerURLExpansions {
-					break
-				}
-			}
-			prioCombos = next
+			prioLists[i] = prioritizeServerVarValues(valLists[vName], defaults[vName], isScheme, includeHost)
 		}
-		for _, c := range prioCombos {
-			addOut(c)
-		}
+		expandComboLists(prioLists)
 	}
 
 	// 4. Also expand bounded Cartesian combinations for multi-variable scheme/authority URLs.
 	// Track truncation whenever the full Cartesian product exceeds maxServerURLExpansions.
-	truncated := false
 	if len(multiTransportVars) >= 2 {
-		combos := []string{baseTemplate}
-		for _, vName := range multiTransportVars {
+		prod := 1
+		rawLists := make([][]string, len(multiTransportVars))
+		for i, vName := range multiTransportVars {
 			vals := valLists[vName]
-			if len(combos) > maxServerURLExpansions/len(vals) || len(combos)*len(vals) > maxServerURLExpansions {
+			rawLists[i] = vals
+			if len(vals) > maxServerURLExpansions || prod > maxServerURLExpansions/len(vals) {
 				truncated = true
+			} else {
+				prod *= len(vals)
 			}
-			next := make([]string, 0, min(len(combos)*len(vals), maxServerURLExpansions))
-			placeholder := "{" + vName + "}"
-			for _, base := range combos {
-				for _, v := range vals {
-					next = append(next, strings.ReplaceAll(base, placeholder, v))
-					if len(next) >= maxServerURLExpansions {
-						break
-					}
-				}
-				if len(next) >= maxServerURLExpansions {
-					break
-				}
-			}
-			combos = next
 		}
-		for _, c := range combos {
-			addOut(c)
+		if remainingBudget > 0 {
+			expandComboLists(rawLists)
 		}
 	}
 
@@ -1375,7 +1385,7 @@ func collectSwagger2EffectiveParams(root, opNode *yaml.Node, pathItems []*yaml.N
 				}
 				isBody := false
 				for _, inNode := range yamlMappingValuesExact(param, "in") {
-					if inVal, ok := yamlPlainStringScalar(inNode); ok && strings.EqualFold(inVal, "body") {
+					if inVal, ok := yamlRawStringScalar(inNode); ok && strings.EqualFold(inVal, "body") {
 						isBody = true
 						break
 					}
@@ -3019,13 +3029,13 @@ func openAPI3ParamIdentityKey(param *yaml.Node) (string, bool) {
 	}
 	var inVal, nameVal string
 	for _, n := range yamlMappingValuesExact(param, "in") {
-		if s, ok := yamlPlainStringScalar(n); ok && s != "" {
+		if s, ok := yamlRawStringScalar(n); ok && strings.TrimSpace(s) != "" {
 			inVal = strings.ToLower(s)
 			break
 		}
 	}
 	for _, n := range yamlMappingValuesExact(param, "name") {
-		if s, ok := yamlPlainStringScalar(n); ok && s != "" {
+		if s, ok := yamlRawStringScalar(n); ok && strings.TrimSpace(s) != "" {
 			nameVal = s
 			break
 		}
@@ -3462,7 +3472,7 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 		var docRootServerID string
 		if isOA3 {
 			rootServerNodes := yamlMappingValuesExact(root, "servers")
-			docRootServerID, _ = extractOpenAPI3ServersIdentity(rootServerNodes)
+			docRootServerID, _ = extractOpenAPI3ServersIdentity(rootServerNodes, true)
 			for _, servers := range rootServerNodes {
 				if openAPI3ServersHasCleartextHTTP(servers) {
 					docHasRootTransportFinding = true
@@ -3525,7 +3535,7 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 					} else {
 						pathServerNodes = yamlMappingValuesExact(rawPathItem, "servers")
 					}
-					if psID, ok := extractOpenAPI3ServersIdentity(pathServerNodes); ok {
+					if psID, ok := extractOpenAPI3ServersIdentity(pathServerNodes, false); ok {
 						pathServerID = psID
 					}
 				}
@@ -3567,7 +3577,7 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 						}
 						opServerID := pathServerID
 						if isOA3 && op != nil && op.Kind == yaml.MappingNode {
-							if osID, ok := extractOpenAPI3ServersIdentity(yamlMappingValuesExact(op, "servers")); ok {
+							if osID, ok := extractOpenAPI3ServersIdentity(yamlMappingValuesExact(op, "servers"), false); ok {
 								opServerID = osID
 							}
 						}
@@ -3813,7 +3823,12 @@ func canonicalOpenAPIServerURL(rawURL string) string {
 	return "abs:" + schemePrefix + authority + tail
 }
 
-const maxServerIdentityExpansions = 64
+const (
+	maxServerIdentityExpansions = 64
+	maxServerRenderedURLLen     = 2048
+	maxServerIdentityTotalBytes = 16384
+	maxServerTemplateRawSigLen  = 512
+)
 
 type openAPIServerURLSegment struct {
 	isVar bool
@@ -3854,8 +3869,44 @@ func parseServerURLTemplateSegments(rawURL string) ([]openAPIServerURLSegment, [
 	return segs, vars
 }
 
-func renderServerURLTemplate(segs []openAPIServerURLSegment, binding map[string]string) string {
+func serverURLTemplateStats(segs []openAPIServerURLSegment) (litBytes int64, varOccur map[string]int64) {
+	varOccur = make(map[string]int64)
+	for _, seg := range segs {
+		if seg.isVar {
+			varOccur[seg.text]++
+		} else {
+			litBytes += int64(len(seg.text))
+		}
+	}
+	return litBytes, varOccur
+}
+
+func serverURLRenderedLen(litBytes int64, varOccur map[string]int64, binding map[string]string, maxLen int64) (int64, bool) {
+	if litBytes > maxLen {
+		return 0, false
+	}
+	total := litBytes
+	for vName, cnt := range varOccur {
+		if cnt <= 0 {
+			continue
+		}
+		vLen := int64(len(binding[vName]))
+		if vLen > (maxLen-total)/cnt {
+			return 0, false
+		}
+		total += cnt * vLen
+	}
+	return total, true
+}
+
+func renderServerURLTemplateBounded(segs []openAPIServerURLSegment, litBytes int64, varOccur map[string]int64, binding map[string]string, remainingBudget *int64) (string, bool) {
+	renderedLen, ok := serverURLRenderedLen(litBytes, varOccur, binding, maxServerRenderedURLLen)
+	if !ok || renderedLen > *remainingBudget {
+		return "", false
+	}
+	*remainingBudget -= renderedLen
 	var b strings.Builder
+	b.Grow(int(renderedLen))
 	for _, seg := range segs {
 		if seg.isVar {
 			b.WriteString(binding[seg.text])
@@ -3863,15 +3914,90 @@ func renderServerURLTemplate(segs []openAPIServerURLSegment, binding map[string]
 			b.WriteString(seg.text)
 		}
 	}
-	return b.String()
+	return b.String(), true
+}
+
+func formatOpenAPIServerTemplateIdentity(rawURL string, varNames []string, varKinds map[string]string, valLists map[string][]string) string {
+	canonURL := canonicalOpenAPIServerURL(rawURL)
+	sortedVars := append([]string(nil), varNames...)
+	sort.Strings(sortedVars)
+	sortedValsByVar := make([][]string, len(sortedVars))
+	rawLen := int64(len("template:")) + int64(len(canonURL))
+	exceedsRaw := rawLen > maxServerTemplateRawSigLen
+	for i, vName := range sortedVars {
+		kind := varKinds[vName]
+		vals := valLists[vName]
+		var sv []string
+		if len(vals) > 0 {
+			sv = append([]string(nil), vals...)
+			sort.Strings(sv)
+			sortedValsByVar[i] = sv
+		}
+		if !exceedsRaw {
+			vLenStr := strconv.Itoa(len(vName))
+			rawLen += 1 + int64(len(vLenStr)) + 1 + int64(len(vName)) + 1 + int64(len(kind))
+			if len(sv) > 0 {
+				rawLen++ // ':'
+				for j, v := range sv {
+					if j > 0 {
+						rawLen++ // '\x1e'
+					}
+					vl := strconv.Itoa(len(v))
+					rawLen += int64(len(vl)) + 1 + int64(len(v))
+					if rawLen > maxServerTemplateRawSigLen {
+						exceedsRaw = true
+						break
+					}
+				}
+			}
+			if rawLen > maxServerTemplateRawSigLen {
+				exceedsRaw = true
+			}
+		}
+	}
+	writeSig := func(write func(string)) {
+		write("template:")
+		write(canonURL)
+		for i, vName := range sortedVars {
+			write("\x1f")
+			write(strconv.Itoa(len(vName)))
+			write(":")
+			write(vName)
+			write("=")
+			write(varKinds[vName])
+			if sv := sortedValsByVar[i]; len(sv) > 0 {
+				write(":")
+				for j, v := range sv {
+					if j > 0 {
+						write("\x1e")
+					}
+					write(strconv.Itoa(len(v)))
+					write(":")
+					write(v)
+				}
+			}
+		}
+	}
+	if !exceedsRaw {
+		var sig strings.Builder
+		sig.Grow(int(rawLen))
+		writeSig(func(s string) { sig.WriteString(s) })
+		return sig.String()
+	}
+	h := sha256.New()
+	writeSig(func(s string) { _, _ = io.WriteString(h, s) })
+	return "template:sha256:" + hex.EncodeToString(h.Sum(nil))
 }
 
 // expandOpenAPIServerURLsForIdentity expands an OpenAPI 3.x Server Object URL template
 // using the complete bounded Cartesian product across every `{var}` placeholder (scheme,
-// authority, and path). When every variable is defined and the Cartesian product stays within
-// maxServerIdentityExpansions (64), it returns all canonicalized target URLs so a template
-// and its exact manual expansion share one identity. Otherwise it emits a distinct
-// `template:` token so unchanged templates still match without allowing incomplete expansions.
+// authority, and path). Concrete expansion occurs only when every referenced variable has
+// a finite non-empty `enum` and the Cartesian product fits within both
+// maxServerIdentityExpansions (64) and rendered-byte budgets (2048 B/URL, 16384 B total).
+// Scheme variables are expanded BEFORE canonicalization so repeated scheme placeholders
+// (`{s}://host/{s}`) and scheme-dependent default ports (`{s}://host:80`) are preserved
+// accurately. Open-ended (default-only), undefined, or over-budget templates emit a
+// bounded deterministic `template:` identity token.
 func expandOpenAPIServerURLsForIdentity(srv *yaml.Node, rawURL string) []string {
 	segs, varNames := parseServerURLTemplateSegments(rawURL)
 	if len(varNames) == 0 {
@@ -3881,10 +4007,10 @@ func expandOpenAPIServerURLsForIdentity(srv *yaml.Node, rawURL string) []string 
 		return nil
 	}
 
-	rawLower := strings.ToLower(strings.TrimSpace(rawURL))
 	varsNodes := yamlMappingValuesExact(srv, "variables")
 	valLists := make(map[string][]string, len(varNames))
-	undefined := false
+	varKinds := make(map[string]string, len(varNames))
+	unexpandable := false
 
 	for _, vName := range varNames {
 		seenVal := make(map[string]bool)
@@ -3895,6 +4021,9 @@ func expandOpenAPIServerURLsForIdentity(srv *yaml.Node, rawURL string) []string 
 				vals = append(vals, v)
 			}
 		}
+		sawVarDef := false
+		hasOpenEndedDef := false
+		hasEnumVal := false
 		for _, varsMap := range varsNodes {
 			if varsMap == nil || varsMap.Kind != yaml.MappingNode {
 				continue
@@ -3903,87 +4032,136 @@ func expandOpenAPIServerURLsForIdentity(srv *yaml.Node, rawURL string) []string 
 				if varDef == nil || varDef.Kind != yaml.MappingNode {
 					continue
 				}
+				sawVarDef = true
 				for _, defNode := range yamlMappingValuesExact(varDef, "default") {
 					if v, ok := openAPIServerVarScalar(defNode); ok {
 						addVal(v)
 					}
 				}
+				defEnumCount := 0
+				defEnumInvalid := false
 				for _, enumNode := range yamlMappingValuesExact(varDef, "enum") {
 					if enumNode == nil || enumNode.Kind != yaml.SequenceNode {
+						defEnumInvalid = true
 						continue
 					}
 					for _, elem := range enumNode.Content {
 						if v, ok := openAPIServerVarScalar(elem); ok {
 							addVal(v)
+							defEnumCount++
+							hasEnumVal = true
+						} else {
+							defEnumInvalid = true
 						}
 					}
 				}
-			}
-		}
-		if len(vals) == 0 {
-			undefined = true
-			continue
-		}
-		// Collapse pure http/https scheme variables before Cartesian expansion since
-		// canonicalOpenAPIServerURL maps both schemes to the same authority identity.
-		if strings.HasPrefix(rawLower, "{"+strings.ToLower(vName)+"}://") {
-			allHTTPOrHTTPS := true
-			for _, v := range vals {
-				lv := strings.ToLower(strings.TrimSpace(v))
-				if lv != "http" && lv != "https" {
-					allHTTPOrHTTPS = false
-					break
+				if defEnumCount == 0 || defEnumInvalid {
+					hasOpenEndedDef = true
 				}
 			}
-			if allHTTPOrHTTPS {
-				vals = []string{"https"}
-			}
 		}
-		valLists[vName] = vals
+		switch {
+		case !sawVarDef || len(vals) == 0:
+			varKinds[vName] = "<undef>"
+			unexpandable = true
+		case !hasEnumVal || hasOpenEndedDef:
+			varKinds[vName] = "<open>"
+			valLists[vName] = vals
+			unexpandable = true
+		default:
+			varKinds[vName] = "<enum>"
+			valLists[vName] = vals
+		}
 	}
 
-	exceedsCap := undefined
+	litBytes, varOccur := serverURLTemplateStats(segs)
+	exceedsCap := unexpandable
 	prod := 1
 	if !exceedsCap {
 		for _, vName := range varNames {
 			n := len(valLists[vName])
-			if n > maxServerIdentityExpansions || prod > maxServerIdentityExpansions/n {
+			if n == 0 || n > maxServerIdentityExpansions || prod > maxServerIdentityExpansions/n {
 				exceedsCap = true
 				break
 			}
 			prod *= n
 		}
 	}
+	if !exceedsCap {
+		if litBytes > maxServerRenderedURLLen {
+			exceedsCap = true
+		} else {
+			maxRenderedLen := litBytes
+			for _, vName := range varNames {
+				cnt := varOccur[vName]
+				if cnt <= 0 {
+					continue
+				}
+				var maxValLen int64
+				for _, v := range valLists[vName] {
+					if int64(len(v)) > maxValLen {
+						maxValLen = int64(len(v))
+					}
+				}
+				if maxValLen > (maxServerRenderedURLLen-maxRenderedLen)/cnt {
+					exceedsCap = true
+					break
+				}
+				maxRenderedLen += cnt * maxValLen
+			}
+		}
+	}
+	if !exceedsCap {
+		totalBytes := int64(prod) * litBytes
+		if totalBytes > maxServerIdentityTotalBytes {
+			exceedsCap = true
+		} else {
+			for _, vName := range varNames {
+				cnt := varOccur[vName]
+				if cnt <= 0 {
+					continue
+				}
+				vals := valLists[vName]
+				repsPerVal := int64(prod / len(vals))
+				for _, v := range vals {
+					vLen := int64(len(v))
+					if vLen > 0 {
+						rem := maxServerIdentityTotalBytes - totalBytes
+						if cnt > rem/repsPerVal || vLen > rem/(repsPerVal*cnt) {
+							exceedsCap = true
+							break
+						}
+						totalBytes += repsPerVal * cnt * vLen
+					}
+				}
+				if exceedsCap {
+					break
+				}
+			}
+		}
+	}
 
 	if exceedsCap {
-		sortedVars := append([]string(nil), varNames...)
-		sort.Strings(sortedVars)
-		var sig strings.Builder
-		sig.WriteString("template:")
-		sig.WriteString(canonicalOpenAPIServerURL(rawURL))
-		for _, vName := range sortedVars {
-			sig.WriteByte('\x1f')
-			sig.WriteString(vName)
-			sig.WriteByte('=')
-			vals := valLists[vName]
-			if len(vals) == 0 {
-				sig.WriteString("<undef>")
-				continue
-			}
-			sortedVals := append([]string(nil), vals...)
-			sort.Strings(sortedVals)
-			sig.WriteString(strings.Join(sortedVals, "\x1e"))
-		}
-		return []string{sig.String()}
+		return []string{formatOpenAPIServerTemplateIdentity(rawURL, varNames, varKinds, valLists)}
 	}
 
 	expanded := make([]string, 0, prod)
 	seenNorm := make(map[string]bool, prod)
 	binding := make(map[string]string, len(varNames))
+	remainingBudget := int64(maxServerIdentityTotalBytes)
+	budgetExceeded := false
 	var expand func(idx int)
 	expand = func(idx int) {
+		if budgetExceeded {
+			return
+		}
 		if idx == len(varNames) {
-			norm := canonicalOpenAPIServerURL(renderServerURLTemplate(segs, binding))
+			rendered, ok := renderServerURLTemplateBounded(segs, litBytes, varOccur, binding, &remainingBudget)
+			if !ok {
+				budgetExceeded = true
+				return
+			}
+			norm := canonicalOpenAPIServerURL(rendered)
 			if norm != "" && !seenNorm[norm] {
 				seenNorm[norm] = true
 				expanded = append(expanded, norm)
@@ -3994,13 +4172,20 @@ func expandOpenAPIServerURLsForIdentity(srv *yaml.Node, rawURL string) []string 
 		for _, v := range valLists[vName] {
 			binding[vName] = v
 			expand(idx + 1)
+			if budgetExceeded {
+				return
+			}
 		}
 	}
 	expand(0)
+	if budgetExceeded {
+		return []string{formatOpenAPIServerTemplateIdentity(rawURL, varNames, varKinds, valLists)}
+	}
+	sort.Strings(expanded)
 	return expanded
 }
 
-func extractOpenAPI3ServersIdentity(serverNodes []*yaml.Node) (string, bool) {
+func extractOpenAPI3ServersIdentity(serverNodes []*yaml.Node, normalizeDefaultRoot bool) (string, bool) {
 	seen := make(map[string]bool)
 	var urls []string
 	for _, servers := range serverNodes {
@@ -4027,11 +4212,11 @@ func extractOpenAPI3ServersIdentity(serverNodes []*yaml.Node) (string, bool) {
 	if len(urls) == 0 {
 		return "", false
 	}
-	// Per OpenAPI 3.0.3, omitted `servers`, `servers: []`, and `servers: [{url: /}]`
-	// all represent the implicit root default server. Returning ("", true) normalizes
-	// the default root server at document level while still allowing path/op-level
-	// `servers: [{url: /}]` to override a non-default root server.
-	if len(urls) == 1 && urls[0] == "rel:/" {
+	// Per OpenAPI 3.0.3, omitted root `servers`, root `servers: []`, and root `servers: [{url: /}]`
+	// all represent the implicit document default server. Normalize `rel:/` to "" ONLY at document
+	// root so explicit path-item or operation `servers: [{url: /}]` overrides retain `"rel:/"` and
+	// cannot be silently dropped to inherit a non-default parent authority.
+	if normalizeDefaultRoot && len(urls) == 1 && urls[0] == "rel:/" {
 		return "", true
 	}
 	sort.Strings(urls)
