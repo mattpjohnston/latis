@@ -203,6 +203,8 @@ frontend pub
 			{"method_then_path_128", 128, false, false, 15 * 1024 * 1024},
 			{"path_then_method_512", 512, true, false, 30 * 1024 * 1024},
 			{"method_then_path_512", 512, false, false, 30 * 1024 * 1024},
+			{"path_then_method_1024", 1024, true, false, 80 * 1024 * 1024},
+			{"method_then_path_1024", 1024, false, false, 80 * 1024 * 1024},
 			{"path_then_method_two_atom_target_64", 64, true, true, 15 * 1024 * 1024},
 			{"method_then_path_two_atom_target_64", 64, false, true, 15 * 1024 * 1024},
 		} {
@@ -1298,9 +1300,14 @@ backend worker
 		for _, tc := range stickCases {
 			t.Run("stick_"+tc.name, func(t *testing.T) {
 				fp, _ := scanner.ScanFileBytes("haproxy/l18_"+tc.name+".cfg", []byte(tc.cfg), pol, nil)
-				gotCredit := fp.Hardening.HasWAFOrRateLimit && loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF) == 0
-				if gotCredit != tc.want {
-					t.Fatalf("stick %s: got credit=%v want %v (findings=%+v)", tc.name, gotCredit, tc.want, fp.Findings)
+				wantFindings := 1
+				if tc.want {
+					wantFindings = 0
+				}
+				gotFindings := loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF)
+				if fp.Hardening.HasWAFOrRateLimit != tc.want || gotFindings != wantFindings {
+					t.Fatalf("stick %s: got HasWAF=%v findings=%d, want HasWAF=%v findings=%d (all=%+v)",
+						tc.name, fp.Hardening.HasWAFOrRateLimit, gotFindings, tc.want, wantFindings, fp.Findings)
 				}
 			})
 		}
@@ -1404,9 +1411,14 @@ frontend shop
 		} {
 			t.Run("dynamic_"+tc.name, func(t *testing.T) {
 				fp, _ := scanner.ScanFileBytes("haproxy/l18_dyn_"+tc.name+".cfg", []byte(dynBase+tc.seed), pol, nil)
-				gotCredit := fp.Hardening.HasWAFOrRateLimit && loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF) == 0
-				if gotCredit != tc.want {
-					t.Fatalf("dynamic %s: got credit=%v want %v (findings=%+v)", tc.name, gotCredit, tc.want, fp.Findings)
+				wantFindings := 1
+				if tc.want {
+					wantFindings = 0
+				}
+				gotFindings := loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF)
+				if fp.Hardening.HasWAFOrRateLimit != tc.want || gotFindings != wantFindings {
+					t.Fatalf("dynamic %s: got HasWAF=%v findings=%d, want HasWAF=%v findings=%d (all=%+v)",
+						tc.name, fp.Hardening.HasWAFOrRateLimit, gotFindings, tc.want, wantFindings, fp.Findings)
 				}
 			})
 		}
@@ -1456,6 +1468,386 @@ frontend shop
 		}
 		if elapsedConj > 2*time.Second {
 			t.Fatalf("repeated conjunction 2048 took too long: %v", elapsedConj)
+		}
+	})
+
+	t.Run("loop19_exact_str_dynamic_values_cycle_budget_and_dyn_fanout", func(t *testing.T) {
+		assertCredit := func(t *testing.T, name string, fp model.FilePosture, want bool) {
+			t.Helper()
+			wantFindings := 1
+			if want {
+				wantFindings = 0
+			}
+			gotFindings := loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF)
+			if fp.Hardening.HasWAFOrRateLimit != want || gotFindings != wantFindings {
+				t.Fatalf("%s: got HasWAF=%v findings=%d, want HasWAF=%v findings=%d (all=%+v)",
+					name, fp.Hardening.HasWAFOrRateLimit, gotFindings, want, wantFindings, fp.Findings)
+			}
+		}
+
+		// 1. Exact-string comparison boundaries (9+ patterns, 16+ predicates, cross-rule CNF, mixed CS/CI, large disjoint lists).
+		exactCases := []struct {
+			name string
+			cfg  string
+			want bool
+		}{
+			{
+				name: "eight_patterns_disjoint_y_reject",
+				want: false,
+				cfg: `defaults
+  mode http
+frontend shop
+  bind *:8080
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+  http-request track-sc0 src if { path /x0 /x1 /x2 /x3 /x4 /x5 /x6 /x7 } { path /y }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+			},
+			{
+				name: "nine_patterns_disjoint_y_reject",
+				want: false,
+				cfg: `defaults
+  mode http
+frontend shop
+  bind *:8080
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+  http-request track-sc0 src if { path /x0 /x1 /x2 /x3 /x4 /x5 /x6 /x7 /x8 } { path /y }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+			},
+			{
+				name: "nine_patterns_overlapping_x1_credit",
+				want: true,
+				cfg: `defaults
+  mode http
+frontend shop
+  bind *:8080
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+  http-request track-sc0 src if { path /x0 /x1 /x2 /x3 /x4 /x5 /x6 /x7 /x8 } { path /x1 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+			},
+			{
+				name: "sixteen_compat_preds_then_disjoint_y_reject",
+				want: false,
+				cfg: func() string {
+					var sb strings.Builder
+					sb.WriteString("defaults\n  mode http\nfrontend shop\n  bind *:8080\n")
+					sb.WriteString("  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n")
+					sb.WriteString("  http-request track-sc0 src if")
+					for i := 0; i < 16; i++ {
+						fmt.Fprintf(&sb, " { path /x /x%d }", i)
+					}
+					sb.WriteString(" { path /y }\n  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n")
+					return sb.String()
+				}(),
+			},
+			{
+				name: "cross_rule_nine_patterns_disjoint_y_reject",
+				want: false,
+				cfg: `backend spare
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+frontend shop
+  bind *:8080
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request allow if { src_conn_rate(spare) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+frontend seed
+  bind 127.0.0.1:8090
+  use_backend worker if { path /x0 /x1 /x2 /x3 /x4 /x5 /x6 /x7 /x8 }
+backend worker
+  http-request track-sc0 src table spare if { path /y }
+  server one 127.0.0.1:9001
+`,
+			},
+			{
+				name: "cross_rule_nine_patterns_overlap_x1_credit",
+				want: true,
+				cfg: `backend spare
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+frontend shop
+  bind *:8080
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request allow if { src_conn_rate(spare) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+frontend seed
+  bind 127.0.0.1:8090
+  use_backend worker if { path /x0 /x1 /x2 /x3 /x4 /x5 /x6 /x7 /x8 }
+backend worker
+  http-request track-sc0 src table spare if { path /x1 }
+  server one 127.0.0.1:9001
+`,
+			},
+			{
+				name: "mixed_cs_ci_nine_patterns_disjoint_reject",
+				want: false,
+				cfg: `frontend shop
+  bind *:8080
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+  http-request track-sc0 src if { path /A0 /A1 /A2 /A3 /A4 /A5 /A6 /A7 /A8 } { path -i /y }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+			},
+			{
+				name: "mixed_cs_ci_nine_patterns_overlap_credit",
+				want: true,
+				cfg: `frontend shop
+  bind *:8080
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+  http-request track-sc0 src if { path /A0 /A1 /A2 /A3 /A4 /A5 /A6 /A7 /A8 } { path -i /a1 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+			},
+		}
+		for _, tc := range exactCases {
+			t.Run("exact_"+tc.name, func(t *testing.T) {
+				fp, _ := scanner.ScanFileBytes("haproxy/l19_"+tc.name+".cfg", []byte(tc.cfg), pol, nil)
+				assertCredit(t, tc.name, fp, tc.want)
+			})
+		}
+
+		// Large disjoint pattern lists must reject accurately in linear time.
+		for _, n := range []int{512, 2048} {
+			var sb strings.Builder
+			sb.WriteString("frontend shop\n  bind *:8080\n  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n")
+			sb.WriteString("  http-request track-sc0 src if { path")
+			for i := 0; i < n; i++ {
+				fmt.Fprintf(&sb, " /x%d", i)
+			}
+			sb.WriteString(" } { path")
+			for i := 0; i < n; i++ {
+				fmt.Fprintf(&sb, " /y%d", i)
+			}
+			sb.WriteString(" }\n  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n")
+			fpDisj, _, elapsedDisj := loop19MeasureAlloc(t, pol, fmt.Sprintf("haproxy/l19_disjoint_%d.cfg", n), []byte(sb.String()), 25*1024*1024)
+			assertCredit(t, fmt.Sprintf("disjoint_large_%d", n), fpDisj, false)
+			if elapsedDisj > 2*time.Second {
+				t.Fatalf("disjoint large %d took too long: %v", n, elapsedDisj)
+			}
+		}
+
+		// 2. Dynamic backend expressions with provably fixed values must reject unreachable writers.
+		const l19Consumer = `defaults
+  mode http
+backend spare
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+frontend shop
+  bind *:8080
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request allow if { src_conn_rate(spare) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`
+		dynValCases := []struct {
+			name string
+			tail string
+			want bool
+		}{
+			{
+				name: "hdr_set_other_reject",
+				want: false,
+				tail: `frontend seed
+  bind 127.0.0.1:8090
+  http-request set-header X-Pool other
+  use_backend %[req.hdr(X-Pool)]
+backend other
+  server one 127.0.0.1:9001
+backend fill
+  http-request track-sc0 src table spare
+  server two 127.0.0.1:9002
+`,
+			},
+			{
+				name: "hdr_set_other_shadows_default_fill_reject",
+				want: false,
+				tail: `frontend seed
+  bind 127.0.0.1:8090
+  http-request set-header X-Pool other
+  use_backend %[req.hdr(X-Pool)]
+  default_backend fill
+backend other
+  server one 127.0.0.1:9001
+backend fill
+  http-request track-sc0 src table spare
+  server two 127.0.0.1:9002
+`,
+			},
+			{
+				name: "hdr_cond_both_branches_other_reject",
+				want: false,
+				tail: `frontend seed
+  bind 127.0.0.1:8090
+  http-request set-header X-Pool other if { method GET }
+  http-request set-header X-Pool other unless { method GET }
+  use_backend %[req.hdr(X-Pool)]
+backend other
+  server one 127.0.0.1:9001
+backend fill
+  http-request track-sc0 src table spare
+  server two 127.0.0.1:9002
+`,
+			},
+			{
+				name: "str_other_suffix_pool_reject",
+				want: false,
+				tail: `frontend seed
+  bind 127.0.0.1:8090
+  use_backend %[str(other)]_pool
+backend other_pool
+  server one 127.0.0.1:9001
+backend fill_pool
+  http-request track-sc0 src table spare
+  server two 127.0.0.1:9002
+`,
+			},
+			{
+				name: "str_concat_other_reject",
+				want: false,
+				tail: `frontend seed
+  bind 127.0.0.1:8090
+  use_backend %[str(oth)]%[str(er)]
+backend other
+  server one 127.0.0.1:9001
+backend fill
+  http-request track-sc0 src table spare
+  server two 127.0.0.1:9002
+`,
+			},
+			{
+				name: "hdr_set_fill_credit",
+				want: true,
+				tail: `frontend seed
+  bind 127.0.0.1:8090
+  http-request set-header X-Pool fill
+  use_backend %[req.hdr(X-Pool)]
+backend other
+  server one 127.0.0.1:9001
+backend fill
+  http-request track-sc0 src table spare
+  server two 127.0.0.1:9002
+`,
+			},
+			{
+				name: "str_fill_suffix_pool_credit",
+				want: true,
+				tail: `frontend seed
+  bind 127.0.0.1:8090
+  use_backend %[str(fill)]_pool
+backend other_pool
+  server one 127.0.0.1:9001
+backend fill_pool
+  http-request track-sc0 src table spare
+  server two 127.0.0.1:9002
+`,
+			},
+		}
+		for _, tc := range dynValCases {
+			t.Run("dynval_"+tc.name, func(t *testing.T) {
+				fp, _ := scanner.ScanFileBytes("haproxy/l19_"+tc.name+".cfg", []byte(l19Consumer+tc.tail), pol, nil)
+				assertCredit(t, tc.name, fp, tc.want)
+				fpSC, _ := scanner.ScanFileBytes("haproxy/l19_sc_"+tc.name+".cfg",
+					[]byte(strings.ReplaceAll(l19Consumer, "src_conn_rate(spare)", "sc_conn_rate(0,spare)")+tc.tail), pol, nil)
+				assertCredit(t, tc.name+"_sc", fpSC, tc.want)
+			})
+		}
+
+		// 3. Recursive unseeded cyclic dependency graph must not re-traverse exponentially.
+		buildCyclicPairs := func(pairs int) string {
+			var sb strings.Builder
+			sb.WriteString("defaults\n  mode http\n")
+			sb.WriteString("backend ta\n  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n")
+			sb.WriteString("backend tb\n  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n")
+			for i := 0; i < pairs; i++ {
+				fmt.Fprintf(&sb, "frontend seed%02d\n  bind 127.0.0.1:%d\n  http-request track-sc0 src table ta unless { src_conn_rate(tb) eq 0 }\n", i*2, 4000+i*2)
+				fmt.Fprintf(&sb, "frontend seed%02d\n  bind 127.0.0.1:%d\n  http-request track-sc0 src table tb unless { src_conn_rate(ta) eq 0 }\n", i*2+1, 4000+i*2+1)
+			}
+			return sb.String()
+		}
+		for _, pairs := range []int{1, 4, 8} {
+			cfg := buildCyclicPairs(pairs) + `frontend shop
+  bind *:8080
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request allow if { src_conn_rate(ta) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`
+			fpCyc, _, _ := loop19MeasureAlloc(t, pol, fmt.Sprintf("haproxy/l19_cycle_%d.cfg", pairs), []byte(cfg), 4*1024*1024)
+			assertCredit(t, fmt.Sprintf("cycle_%d", pairs), fpCyc, false)
+		}
+
+		// 4. Shared verification budget must not make legitimate credit declaration-order dependent.
+		const condSpare = `frontend conditional
+  bind 127.0.0.1:8100
+  http-request track-sc0 src table spare unless { src_conn_rate(ta) eq 0 }
+`
+		const uncondSpare = `frontend seed
+  bind 127.0.0.1:8090
+  http-request track-sc0 src table spare
+`
+		fpOrdA1, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l19_ordA_cond_first.cfg",
+			[]byte(buildCyclicPairs(4)+l19Consumer+condSpare+uncondSpare), 4*1024*1024)
+		assertCredit(t, "ordA_cond_first", fpOrdA1, true)
+		fpOrdA2, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l19_ordA_uncond_first.cfg",
+			[]byte(buildCyclicPairs(4)+l19Consumer+uncondSpare+condSpare), 4*1024*1024)
+		assertCredit(t, "ordA_uncond_first", fpOrdA2, true)
+
+		buildAcyclicShared := func(distinctPaths, includeSeed, seedFirst bool) []byte {
+			var sb strings.Builder
+			sb.WriteString(l19Consumer)
+			if includeSeed && seedFirst {
+				sb.WriteString(uncondSpare)
+			}
+			for i := 0; i < 256; i++ {
+				if distinctPaths {
+					fmt.Fprintf(&sb, "frontend cand%d\n  bind 127.0.0.1:%d\n  use_backend fill if { path /a%d }\n", i, 5000+i, i)
+				} else {
+					fmt.Fprintf(&sb, "frontend cand%d\n  bind 127.0.0.1:%d\n  use_backend fill if { path /a }\n", i, 5000+i)
+				}
+			}
+			sb.WriteString("backend fill\n")
+			for i := 0; i < 256; i++ {
+				fmt.Fprintf(&sb, "  http-request set-header X-H-%d val\n", i)
+			}
+			sb.WriteString("  http-request track-sc0 src table spare if { path /b }\n")
+			if includeSeed && !seedFirst {
+				sb.WriteString(uncondSpare)
+			}
+			return []byte(sb.String())
+		}
+		fpOrdBBefore, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l19_ordB_before.cfg", buildAcyclicShared(false, true, true), 10*1024*1024)
+		assertCredit(t, "ordB_before", fpOrdBBefore, true)
+		fpOrdBAfter, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l19_ordB_after.cfg", buildAcyclicShared(false, true, false), 10*1024*1024)
+		assertCredit(t, "ordB_after", fpOrdBAfter, true)
+		fpOrdBNoSeed, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l19_ordB_noseed.cfg", buildAcyclicShared(false, false, false), 10*1024*1024)
+		assertCredit(t, "ordB_noseed", fpOrdBNoSeed, false)
+		fpOrdBDistinctAfter, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l19_ordB_distinct_after.cfg", buildAcyclicShared(true, true, false), 10*1024*1024)
+		assertCredit(t, "ordB_distinct_after", fpOrdBDistinctAfter, true)
+
+		// 5. Dynamic candidate indexing must stay O(N) instead of eagerly building N^2 associations.
+		buildDynFanout := func(n int) []byte {
+			var sb strings.Builder
+			sb.WriteString("frontend shop\n  bind *:8080\n  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n")
+			sb.WriteString("  http-request track-sc0 src\n  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n")
+			for i := 0; i < n; i++ {
+				fmt.Fprintf(&sb, "frontend seed%d\n  bind 127.0.0.1:%d\n  use_backend %%[req.hdr(X-Pool)]\n", i, 4000+i)
+				fmt.Fprintf(&sb, "backend pool%d\n  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n  http-request track-sc0 src\n", i)
+			}
+			return []byte(sb.String())
+		}
+		fpDyn256, allocDyn256, _ := loop19MeasureAlloc(t, pol, "haproxy/l19_dyn_fanout_256.cfg", buildDynFanout(256), 10*1024*1024)
+		assertCredit(t, "dyn_fanout_256", fpDyn256, true)
+		fpDyn1024, allocDyn1024, _ := loop19MeasureAlloc(t, pol, "haproxy/l19_dyn_fanout_1024.cfg", buildDynFanout(1024), 20*1024*1024)
+		assertCredit(t, "dyn_fanout_1024", fpDyn1024, true)
+		if allocDyn256 > 0 {
+			ratio := float64(allocDyn1024) / float64(allocDyn256)
+			t.Logf("l19 dyn fanout alloc: n=256 %.2f MiB -> n=1024 %.2f MiB (ratio=%.2fx)",
+				float64(allocDyn256)/(1<<20), float64(allocDyn1024)/(1<<20), ratio)
+			if ratio > 6.0 {
+				t.Fatalf("l19 dyn fanout allocation grew super-linearly: %.2fx (%.2f -> %.2f MiB)",
+					ratio, float64(allocDyn256)/(1<<20), float64(allocDyn1024)/(1<<20))
+			}
 		}
 	})
 }
