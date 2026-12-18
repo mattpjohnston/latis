@@ -1806,5 +1806,39 @@ paths:
 		if elapsed := time.Since(start); elapsed > 3*time.Second {
 			t.Fatalf("expected cached colon check to run quickly for N=%d, took %v", nCPU, elapsed)
 		}
+
+		// Loop 17 nit: repeated bracketed singleton enum value `[a:bbb...]` MUST be cached
+		// after its first scan so repeated `{h}` stays linear in N.
+		const nBracket = 4096
+		bracketVal := "[a:" + strings.Repeat("b", nBracket) + "]"
+		bracketBase := []byte(fmt.Sprintf(`openapi: "3.0.3"
+servers:
+  - url: "https://%s.example.test/{market}"
+    variables:
+      h:
+        default: "%s"
+        enum: ["%s"]
+      market:
+        default: west
+  - url: "https://fixed.example.test"
+security: [{ oauth: [] }]
+paths:
+  /items:
+    get:
+      parameters:
+        - name: sku
+          in: query
+          schema: {}
+      responses:
+        "200": { description: ok }
+`, strings.Repeat("{h}", nBracket), bracketVal, bracketVal))
+		bracketHead := []byte(strings.Replace(string(bracketBase), "schema: {}", "schema: "+strictSchema, 1))
+		bStart := time.Now()
+		if msg := VerifyFileRemediation("api/loop17_bracketed_singleton_cpu.yaml", bracketBase, bracketHead, rules, pol); msg != "" {
+			t.Fatalf("expected repeated bracketed singleton enum fixture to pass, got: %s", msg)
+		}
+		if elapsed := time.Since(bStart); elapsed > 2*time.Second {
+			t.Fatalf("expected cached bracketed singleton check to run quickly for N=%d, took %v", nBracket, elapsed)
+		}
 	})
 }

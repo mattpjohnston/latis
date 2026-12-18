@@ -1024,4 +1024,169 @@ frontend shop
 			})
 		}
 	})
+
+	t.Run("loop17_b14_unreachable_external_writers_and_linear_alloc", func(t *testing.T) {
+		const shopAndSpare = `
+backend spare
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+
+backend fill
+  http-request track-sc0 src table spare
+
+backend other_be
+  server s1 127.0.0.1:9999
+
+frontend shop
+  bind *:8080
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request allow if { src_conn_rate(spare) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`
+		unreachableSeeds := map[string]string{
+			"denied_frontend_routing_to_writer": `
+frontend seed
+  bind 127.0.0.1:8088
+  http-request deny
+  default_backend fill
+`,
+			"shadowed_use_backend_before_default_backend": `
+frontend seed
+  bind 127.0.0.1:8088
+  use_backend other_be
+  default_backend fill
+`,
+			"prior_uncond_local_track_sc0_occupies_slot": `
+frontend seed
+  bind 127.0.0.1:8088
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request track-sc0 src table spare
+`,
+			"direct_writer_contradictory_exact_paths": `
+frontend seed
+  bind 127.0.0.1:8088
+  http-request track-sc0 src table spare if { path /a } { path /b }
+`,
+			"backend_route_contradictory_exact_paths": `
+frontend seed
+  bind 127.0.0.1:8088
+  use_backend fill if { path /a } { path /b }
+`,
+			"cross_rule_frontend_route_backend_contradiction": `
+backend fill_b
+  http-request track-sc0 src table spare if { path /b }
+
+frontend seed
+  bind 127.0.0.1:8088
+  use_backend fill_b if { path /a }
+`,
+			"tcp_connection_reject_before_http_track": `
+frontend seed
+  bind 127.0.0.1:8088
+  tcp-request connection reject
+  http-request track-sc0 src table spare
+`,
+		}
+		for name, seed := range unreachableSeeds {
+			t.Run("reject_"+name, func(t *testing.T) {
+				for _, order := range []struct {
+					label string
+					cfg   string
+				}{
+					{"seed_after_shop", shopAndSpare + seed},
+					{"seed_before_shop", seed + shopAndSpare},
+					{"sc_conn_rate", strings.Replace(shopAndSpare+seed, "src_conn_rate(spare)", "sc_conn_rate(0,spare)", 1)},
+				} {
+					fp, _ := scanner.ScanFileBytes("haproxy/l17_"+name+"_"+order.label+".cfg", []byte(order.cfg), pol, nil)
+					if got := loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF); got != 1 || fp.Hardening.HasWAFOrRateLimit {
+						t.Fatalf("l17 %s (%s): expected rejected (1 finding, HasWAF=false), got findings=%+v state=%+v", name, order.label, fp.Findings, fp.Hardening)
+					}
+				}
+			})
+		}
+
+		// Reachable controls must still receive credit.
+		reachableSeeds := map[string]string{
+			"reachable_direct_overlapping_paths": `
+frontend seed
+  bind 127.0.0.1:8088
+  http-request track-sc0 src table spare if { path /a /b } { path /b /c }
+`,
+			"reachable_routed_writer": `
+frontend seed
+  bind 127.0.0.1:8088
+  use_backend fill if { path /a }
+`,
+		}
+		for name, seed := range reachableSeeds {
+			t.Run("credit_"+name, func(t *testing.T) {
+				fp, _ := scanner.ScanFileBytes("haproxy/l17_"+name+".cfg", []byte(shopAndSpare+seed), pol, nil)
+				if got := loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF); got != 0 || !fp.Hardening.HasWAFOrRateLimit {
+					t.Fatalf("l17 %s: expected credited (0 findings, HasWAF=true), got findings=%+v state=%+v", name, fp.Findings, fp.Hardening)
+				}
+			})
+		}
+
+		// B14 (lazy external lookup): 256 -> 512 independent public frontends must scale linearly
+		// without copying a per-frontend external writer map.
+		buildIndependentFrontends := func(n int) []byte {
+			var sb strings.Builder
+			for i := 0; i < n; i++ {
+				fmt.Fprintf(&sb, "frontend shop%d\n  bind *:%d\n  stick-table type ip size 100k expire 30s store http_req_rate(5s)\n  http-request track-sc0 src\n  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n", i, 2000+i)
+			}
+			return []byte(sb.String())
+		}
+		_, _, _ = loop19MeasureAlloc(t, pol, "haproxy/l17_fe_warm.cfg", buildIndependentFrontends(64), 30*1024*1024)
+		fp256, alloc256, _ := loop19MeasureAlloc(t, pol, "haproxy/l17_fe_256.cfg", buildIndependentFrontends(256), 60*1024*1024)
+		if !fp256.Hardening.HasWAFOrRateLimit || loop19EdgeCountRule(fp256.Findings, policy.RuleHardeningWAF) != 0 {
+			t.Fatalf("l17 independent frontends n=256: expected credit, got findings=%+v", fp256.Findings)
+		}
+		fp512, alloc512, _ := loop19MeasureAlloc(t, pol, "haproxy/l17_fe_512.cfg", buildIndependentFrontends(512), 120*1024*1024)
+		if !fp512.Hardening.HasWAFOrRateLimit || loop19EdgeCountRule(fp512.Findings, policy.RuleHardeningWAF) != 0 {
+			t.Fatalf("l17 independent frontends n=512: expected credit, got findings=%+v", fp512.Findings)
+		}
+		if alloc256 > 0 {
+			ratio := float64(alloc512) / float64(alloc256)
+			t.Logf("l17 independent frontends alloc: n=256 %.2f MiB -> n=512 %.2f MiB (ratio=%.2fx)",
+				float64(alloc256)/(1<<20), float64(alloc512)/(1<<20), ratio)
+			if ratio > 2.6 {
+				t.Fatalf("l17 independent frontends allocation grew super-linearly: %.2fx (%.2f -> %.2f MiB)",
+					ratio, float64(alloc256)/(1<<20), float64(alloc512)/(1<<20))
+			}
+		}
+
+		// B8 (zero-alloc query prefix matching): large uppercase prefix + 1,024 impossible `-i` rules
+		// must stay tightly bounded in allocation.
+		buildQueryPrefixStress := func(n int) []byte {
+			var sb strings.Builder
+			sb.WriteString("frontend pub\n  bind *:80\n  stick-table type ip size 100k expire 30s store http_req_rate(5s)\n")
+			sb.WriteString("  http-request track-sc0 src\n")
+			sb.WriteString("  http-request set-path /x?")
+			sb.WriteString(strings.Repeat("A", 4*n))
+			sb.WriteByte('\n')
+			for i := 0; i < n; i++ {
+				fmt.Fprintf(&sb, "  http-request allow if { query -i -m str x=%d }\n", i)
+			}
+			sb.WriteString("  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n")
+			return []byte(sb.String())
+		}
+		fpQ512, allocQ512, _ := loop19MeasureAlloc(t, pol, "haproxy/l17_q_512.cfg", buildQueryPrefixStress(512), 40*1024*1024)
+		if !fpQ512.Hardening.HasWAFOrRateLimit || loop19EdgeCountRule(fpQ512.Findings, policy.RuleHardeningWAF) != 0 {
+			t.Fatalf("l17 query prefix stress n=512: expected credit, got findings=%+v", fpQ512.Findings)
+		}
+		fpQ1024, allocQ1024, _ := loop19MeasureAlloc(t, pol, "haproxy/l17_q_1024.cfg", buildQueryPrefixStress(1024), 80*1024*1024)
+		if !fpQ1024.Hardening.HasWAFOrRateLimit || loop19EdgeCountRule(fpQ1024.Findings, policy.RuleHardeningWAF) != 0 {
+			t.Fatalf("l17 query prefix stress n=1024: expected credit, got findings=%+v", fpQ1024.Findings)
+		}
+		if allocQ512 > 0 {
+			ratio := float64(allocQ1024) / float64(allocQ512)
+			t.Logf("l17 query prefix alloc: n=512 %.2f MiB -> n=1024 %.2f MiB (ratio=%.2fx)",
+				float64(allocQ512)/(1<<20), float64(allocQ1024)/(1<<20), ratio)
+			if ratio > 2.8 {
+				t.Fatalf("l17 query prefix allocation grew super-linearly: %.2fx (%.2f -> %.2f MiB)",
+					ratio, float64(allocQ512)/(1<<20), float64(allocQ1024)/(1<<20))
+			}
+		}
+	})
 }

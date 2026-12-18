@@ -4211,6 +4211,7 @@ func openAPIServerAuthorityHasSymbolicPort(authority string, varKinds map[string
 	seenPortColon := false
 	portHasVar := false
 	portMultiEnumNonDefault := false
+	var varSingletonBrackets map[string]bool
 	var portBuf []byte
 	consumeText := func(txt string, fromVar bool) bool {
 		for j := 0; j < len(txt); j++ {
@@ -4275,8 +4276,18 @@ func openAPIServerAuthorityHasSymbolicPort(authority string, varKinds map[string
 			}
 			if !inBrackets && hasColonVal(seg.text) {
 				if varKinds[seg.text] == "<enum>" && len(valLists[seg.text]) == 1 {
+					if endInBrackets, cached := varSingletonBrackets[seg.text]; cached {
+						inBrackets = endInBrackets
+						continue
+					}
 					if !consumeText(valLists[seg.text][0], true) {
 						return true
+					}
+					if !seenPortColon {
+						if varSingletonBrackets == nil {
+							varSingletonBrackets = make(map[string]bool, len(vars))
+						}
+						varSingletonBrackets[seg.text] = inBrackets
 					}
 					continue
 				}
