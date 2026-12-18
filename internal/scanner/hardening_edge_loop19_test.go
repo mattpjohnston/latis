@@ -169,18 +169,98 @@ frontend pub
 			prevAlloc = alloc
 		}
 
-		// Soundness: overlapping allow + track-sc0 must fall back to SAT and reject unreachable tracker.
-		overlapCfg := `
+		// Loop 15 B5: ACL term ordering in multi-atom blockers must be invariant at scale
+		// (128 and 512 pairs for both `{ path /t%d } { method GET }` and `{ method GET } { path /t%d }`),
+		// while overlapping multi-atom contradictions still fall back to SAT and reject.
+		buildOrderedPairs := func(n int, pathFirst, twoAtomTarget bool) []byte {
+			var sb strings.Builder
+			sb.WriteString("frontend pub\n")
+			sb.WriteString("  bind *:80\n")
+			sb.WriteString("  stick-table type ip size 100k expire 30s store http_req_rate(10s)\n")
+			for i := 0; i < n; i++ {
+				if pathFirst {
+					fmt.Fprintf(&sb, "  http-request allow if { path /t%d } { method GET }\n", i)
+				} else {
+					fmt.Fprintf(&sb, "  http-request allow if { method GET } { path /t%d }\n", i)
+				}
+				if twoAtomTarget {
+					fmt.Fprintf(&sb, "  http-request track-sc0 src if { path /t%d } { hdr(X-A) 1 }\n", i)
+				} else {
+					fmt.Fprintf(&sb, "  http-request track-sc0 src if { path /t%d }\n", i)
+				}
+			}
+			sb.WriteString("  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n")
+			return []byte(sb.String())
+		}
+		for _, tc := range []struct {
+			name          string
+			n             int
+			pathFirst     bool
+			twoAtomTarget bool
+			maxBytes      uint64
+		}{
+			{"path_then_method_128", 128, true, false, 15 * 1024 * 1024},
+			{"method_then_path_128", 128, false, false, 15 * 1024 * 1024},
+			{"path_then_method_512", 512, true, false, 30 * 1024 * 1024},
+			{"method_then_path_512", 512, false, false, 30 * 1024 * 1024},
+			{"path_then_method_two_atom_target_64", 64, true, true, 15 * 1024 * 1024},
+			{"method_then_path_two_atom_target_64", 64, false, true, 15 * 1024 * 1024},
+		} {
+			fp, _, _ := loop19MeasureAlloc(t, pol, "haproxy/b5_"+tc.name+".cfg", buildOrderedPairs(tc.n, tc.pathFirst, tc.twoAtomTarget), tc.maxBytes)
+			if got := loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF); got != 0 || !fp.Hardening.HasWAFOrRateLimit {
+				t.Fatalf("b5 %s: expected valid credit, got findings=%+v state=%+v", tc.name, fp.Findings, fp.Hardening)
+			}
+		}
+
+		// Soundness: overlapping allow + track-sc0 (single-atom and multi-atom in either order)
+		// must fall back to SAT and reject unreachable tracker.
+		overlapCfgs := map[string]string{
+			"single_atom": `
 frontend pub
   bind *:80
   stick-table type ip size 100k expire 30s store http_req_rate(10s)
   http-request allow if { path_beg /a_0 }
   http-request track-sc0 src if { path_beg /a_0 }
   http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
-`
-		fpOverlap, _ := scanner.ScanFileBytes("haproxy/b5_overlap.cfg", []byte(overlapCfg), pol, nil)
-		if got := loop19EdgeCountRule(fpOverlap.Findings, policy.RuleHardeningWAF); got != 1 || fpOverlap.Hardening.HasWAFOrRateLimit {
-			t.Fatalf("b5 overlapping allow/track: expected rejected, got findings=%+v state=%+v", fpOverlap.Findings, fpOverlap.Hardening)
+`,
+			"multi_atom_same_order": `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request allow if { path /t0 } { method GET }
+  http-request track-sc0 src if { path /t0 } { method GET }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+			"multi_atom_reversed_order": `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request allow if { path /t0 } { method GET }
+  http-request track-sc0 src if { method GET } { path /t0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+			"multi_atom_superset_target": `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request allow if { path /t0 } { method GET }
+  http-request track-sc0 src if { path /t0 } { method GET } { hdr(X-A) 1 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+			"duplicate_blocker_atom": `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request allow if { path /t0 } { path /t0 }
+  http-request track-sc0 src if { path /t0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+		}
+		for name, cfg := range overlapCfgs {
+			fpOverlap, _ := scanner.ScanFileBytes("haproxy/b5_overlap_"+name+".cfg", []byte(cfg), pol, nil)
+			if got := loop19EdgeCountRule(fpOverlap.Findings, policy.RuleHardeningWAF); got != 1 || fpOverlap.Hardening.HasWAFOrRateLimit {
+				t.Fatalf("b5 overlapping allow/track %s: expected rejected, got findings=%+v state=%+v", name, fpOverlap.Findings, fpOverlap.Hardening)
+			}
 		}
 
 		// Adversarial non-trivial interleaved rules (negated blockers bypass trivial fast path)
@@ -354,6 +434,32 @@ frontend pub
   http-request set-path /other
   http-request deny deny_status 429 if { query a=b } { sc_http_req_rate(0) gt 10 }
 `,
+			"replace_path_without_query_delim_preserves_query_contradiction": `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request deny if { query -m str a=b }
+  http-request replace-path ^/x$ /y
+  http-request deny deny_status 429 if { query -m str a=b } { sc_http_req_rate(0) gt 10 }
+`,
+			"set_path_with_query_sets_known_path_prefix_only_deny_matches": `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request set-path /x?a=b
+  http-request deny if { path /x }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+			"set_path_with_query_does_not_include_query_in_known_path": `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request set-path /x?a=b
+  http-request deny deny_status 429 if { path /x?a=b } { sc_http_req_rate(0) gt 10 }
+`,
 		}
 		for name, cfg := range badConfigs {
 			t.Run("bad_"+name, func(t *testing.T) {
@@ -402,6 +508,42 @@ frontend pub
   http-request set-uri %[hdr(X-Next-Uri)]
   http-request deny deny_status 429 if { path /internal } { sc_http_req_rate(0) gt 10 }
 `,
+			"set_path_with_query_delimiter_bumps_query_epoch": `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request deny if { query -m str a=b }
+  http-request set-path /x?a=b
+  http-request deny deny_status 429 if { query -m str a=b } { sc_http_req_rate(0) gt 10 }
+`,
+			"replace_path_with_query_delimiter_bumps_query_epoch": `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request deny if { query -m str a=b }
+  http-request replace-path ^/x$ /x?a=b
+  http-request deny deny_status 429 if { query -m str a=b } { sc_http_req_rate(0) gt 10 }
+`,
+			"set_path_dynamic_fmt_bumps_query_epoch": `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request deny if { query -m str a=b }
+  http-request set-path /x%[hdr(X-Suffix)]
+  http-request deny deny_status 429 if { query -m str a=b } { sc_http_req_rate(0) gt 10 }
+`,
+			"replace_path_backref_bumps_query_epoch": `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request deny if { query -m str a=b }
+  http-request replace-path ^/x/(.*)$ '/y/\1'
+  http-request deny deny_status 429 if { query -m str a=b } { sc_http_req_rate(0) gt 10 }
+`,
 		}
 		for name, cfg := range goodConfigs {
 			t.Run("good_"+name, func(t *testing.T) {
@@ -439,7 +581,7 @@ frontend public
   http-request allow if { src_conn_rate(public) eq 0 }
   http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
 `,
-			"src_conn_rate_explicit_other_table_unstored": `
+			"src_conn_rate_explicit_tracked_other_table_unstored": `
 backend other_tbl
   stick-table type ip size 100k expire 30s store http_req_rate(10s)
 
@@ -447,8 +589,45 @@ frontend public
   bind *:80
   stick-table type ip size 100k expire 30s store http_req_rate(10s)
   http-request track-sc0 src
+  http-request track-sc1 src table other_tbl
   http-request allow if { src_conn_rate(other_tbl) eq 0 }
   http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+			"sc_conn_rate_explicit_tracked_other_table_unstored": `
+backend other_tbl
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+
+frontend public
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request track-sc1 src table other_tbl
+  http-request allow if { sc_conn_rate(0,other_tbl) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+			"src_conn_rate_cond_tracked_other_table_allow": `
+backend other_tbl
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+
+frontend public
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request track-sc1 src table other_tbl if { path /seed }
+  http-request allow if { src_conn_rate(other_tbl) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+			"src_conn_rate_cond_tracked_other_table_deny_unless_disjoint": `
+backend other_tbl
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+
+frontend public
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request track-sc1 src table other_tbl if { path /seed }
+  http-request deny unless { src_conn_rate(other_tbl) eq 0 }
+  http-request deny deny_status 429 if { path /api } { sc_http_req_rate(0) gt 10 }
 `,
 			"named_acl_src_conn_rate_explicit_self_table": `
 frontend public
@@ -492,6 +671,69 @@ frontend public
   stick-table type ip size 100k expire 30s store http_req_rate(10s)
   http-request track-sc0 src
   http-request deny unless { src_conn_rate(public) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+			"src_conn_rate_empty_alternate_table_returns_zero": `
+backend empty
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+
+frontend public
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request allow if { src_conn_rate(empty) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+			"sc_conn_rate_empty_alternate_table_returns_zero": `
+backend empty
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+
+frontend public
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request allow if { sc_conn_rate(0,empty) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+			"named_acl_src_conn_rate_empty_alternate_table_returns_zero": `
+backend empty
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+
+frontend public
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  acl no_conn src_conn_rate(empty) eq 0
+  http-request track-sc0 src
+  http-request allow if no_conn
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+			"src_conn_rate_self_table_before_track_returns_zero": `
+frontend public
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request allow if { src_conn_rate(public) eq 0 }
+  http-request track-sc0 src
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+			"cond_track_self_table_then_deny_unless_src_conn_rate_rejects": `
+frontend public
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src if { path /seed }
+  http-request deny unless { src_conn_rate(public) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+			"cond_track_other_table_allow_and_deny_unless_contradiction": `
+backend other_tbl
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+
+frontend public
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request track-sc0 src
+  http-request track-sc1 src table other_tbl if { path /seed }
+  http-request allow if { src_conn_rate(other_tbl) eq 0 }
+  http-request deny unless { src_conn_rate(other_tbl) eq 0 }
   http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
 `,
 		}

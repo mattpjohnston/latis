@@ -182,6 +182,81 @@ paths:
 		if msg := scanner.VerifyFileRemediation("api/e2e_l19_b15_open_kept.yaml", []byte(openEndedBase), []byte(openEndedKeptHead), apiRules, pol); msg != "" {
 			t.Fatalf("expected keeping unchanged open-ended server template to pass, got: %s", msg)
 		}
+
+		// Loop 15 B15 E2E: `{Host}.{host}` swap and `http://host:{port}` -> `https://host:{port}` MUST reject.
+		const casePlaceholderBase = `openapi: "3.0.3"
+servers:
+  - url: "https://{Host}.{host}.example.test"
+    variables:
+      Host: { default: private }
+      host: { default: public }
+security: [{ oauth: [] }]
+paths:
+  /orders:
+    get:
+      parameters:
+        - name: id
+          in: query
+          schema: {}
+      responses:
+        "200": { description: ok }
+`
+		const casePlaceholderSwapped = `openapi: "3.0.3"
+servers:
+  - url: "https://{host}.{Host}.example.test"
+    variables:
+      Host: { default: private }
+      host: { default: public }
+security: [{ oauth: [] }]
+paths:
+  /orders:
+    get:
+      parameters:
+        - name: id
+          in: query
+          schema: { type: string, minLength: 1, maxLength: 32 }
+      responses:
+        "200": { description: ok }
+`
+		if msg := scanner.VerifyFileRemediation("api/e2e_l19_b15_case_swap.yaml", []byte(casePlaceholderBase), []byte(casePlaceholderSwapped), apiRules, pol); msg == "" {
+			t.Fatal("expected E2E rejection when `{Host}.{host}` placeholders are swapped")
+		}
+
+		const symbolicPortBase = `openapi: "3.0.3"
+servers:
+  - url: "http://api.example.test:{port}"
+    variables:
+      port: { default: "80" }
+security: [{ oauth: [] }]
+paths:
+  /orders:
+    get:
+      parameters:
+        - name: id
+          in: query
+          schema: {}
+      responses:
+        "200": { description: ok }
+`
+		const symbolicPortHTTPS = `openapi: "3.0.3"
+servers:
+  - url: "https://api.example.test:{port}"
+    variables:
+      port: { default: "80" }
+security: [{ oauth: [] }]
+paths:
+  /orders:
+    get:
+      parameters:
+        - name: id
+          in: query
+          schema: { type: string, minLength: 1, maxLength: 32 }
+      responses:
+        "200": { description: ok }
+`
+		if msg := scanner.VerifyFileRemediation("api/e2e_l19_b15_symbolic_port.yaml", []byte(symbolicPortBase), []byte(symbolicPortHTTPS), apiRules, pol); msg == "" {
+			t.Fatal("expected E2E rejection when `http://api.example.test:{port}` (default 80) upgrades to `https://api.example.test:{port}`")
+		}
 	})
 
 	t.Run("b16_e2e_64_target_repeated_var_allocation_bounded", func(t *testing.T) {
@@ -229,6 +304,36 @@ paths:
 		}
 		if msg != "" {
 			t.Fatalf("expected unchanged over-byte-budget server template to pass E2E, got: %s", msg)
+		}
+
+		// Loop 15 B16 E2E: Exact 64-combo 200-byte localhost template (12,800 B < 16,384 B) emits 0 findings.
+		localhostURL := "http://{a}.{b}." + strings.Repeat(strings.Repeat("c", 44)+".", 4) + "localhost"
+		var aVals, bVals strings.Builder
+		for i := 0; i < 8; i++ {
+			fmt.Fprintf(&aVals, "          - \"%d\"\n", i)
+			fmt.Fprintf(&bVals, "          - \"%d\"\n", i)
+		}
+		localhostSpec := fmt.Sprintf(`openapi: "3.0.3"
+servers:
+  - url: "%s"
+    variables:
+      a:
+        default: "0"
+        enum:
+%s      b:
+        default: "0"
+        enum:
+%ssecurity: [{ oauth: [] }]
+paths:
+  /orders:
+    get:
+      responses:
+        "200": { description: ok }
+`, localhostURL, aVals.String(), bVals.String())
+		var assets []model.Asset
+		fpLocal, _ := scanner.ScanFileBytes("api/e2e_l19_b16_64combo_localhost.yaml", []byte(localhostSpec), pol, &assets)
+		if len(fpLocal.Findings) != 0 || fpLocal.Hardening.HasWeakAPISchema {
+			t.Fatalf("expected E2E 64-combo 200B localhost template to emit 0 findings, got findings=%+v state=%+v", fpLocal.Findings, fpLocal.Hardening)
 		}
 	})
 
@@ -287,6 +392,81 @@ paths:
 		}
 		if msg := scanner.VerifyFileRemediation("api/e2e_l19_b17a_kept.yaml", []byte(pathSlashBase), []byte(pathSlashKept), apiRules, pol); msg != "" {
 			t.Fatalf("expected E2E acceptance when path-level `servers: [{url: /}]` override is preserved, got: %s", msg)
+		}
+
+		// Loop 15 B17A E2E: Removing redundant path/op `servers: [{url: /}]` over omitted/`[]`/`[{url: /}]` doc root MUST pass.
+		for _, docServers := range []struct {
+			name  string
+			block string
+		}{
+			{name: "omitted", block: ""},
+			{name: "empty", block: "servers: []\n"},
+			{name: "slash", block: "servers:\n  - url: /\n"},
+		} {
+			basePath := fmt.Sprintf(`openapi: "3.0.3"
+%ssecurity: [{ oauth: [] }]
+paths:
+  /health:
+    servers:
+      - url: https://health.example.test
+    get:
+      responses:
+        "200": { description: ok }
+  /orders:
+    servers:
+      - url: /
+    get:
+      parameters:
+        - name: tenant
+          in: query
+          schema: {}
+      responses:
+        "200": { description: ok }
+`, docServers.block)
+			baseOp := fmt.Sprintf(`openapi: "3.0.3"
+%ssecurity: [{ oauth: [] }]
+paths:
+  /health:
+    servers:
+      - url: https://health.example.test
+    get:
+      responses:
+        "200": { description: ok }
+  /orders:
+    get:
+      servers:
+        - url: /
+      parameters:
+        - name: tenant
+          in: query
+          schema: {}
+      responses:
+        "200": { description: ok }
+`, docServers.block)
+			headClean := fmt.Sprintf(`openapi: "3.0.3"
+%ssecurity: [{ oauth: [] }]
+paths:
+  /health:
+    servers:
+      - url: https://health.example.test
+    get:
+      responses:
+        "200": { description: ok }
+  /orders:
+    get:
+      parameters:
+        - name: tenant
+          in: query
+          schema: { type: string, minLength: 1, maxLength: 32 }
+      responses:
+        "200": { description: ok }
+`, docServers.block)
+			if msg := scanner.VerifyFileRemediation("api/e2e_l19_b17a_red_path_"+docServers.name+".yaml", []byte(basePath), []byte(headClean), apiRules, pol); msg != "" {
+				t.Fatalf("E2E B17A %s path redundant slash removal failed: %s", docServers.name, msg)
+			}
+			if msg := scanner.VerifyFileRemediation("api/e2e_l19_b17a_red_op_"+docServers.name+".yaml", []byte(baseOp), []byte(headClean), apiRules, pol); msg != "" {
+				t.Fatalf("E2E B17A %s op redundant slash removal failed: %s", docServers.name, msg)
+			}
 		}
 
 		var base65, head65 strings.Builder
@@ -350,6 +530,53 @@ paths:
 		if msg65 != "" {
 			t.Fatalf("expected E2E 65 uniquely assignable docs sharing GET /health to pass, got: %s", msg65)
 		}
+
+		// Loop 15 B17B E2E: Failed doc match on 100/200/400 docs sharing 16 ops scales linearly.
+		buildFailedDiagDocs := func(n int, dropExtra bool, tighten bool) string {
+			var b strings.Builder
+			for i := 0; i < n; i++ {
+				if i > 0 {
+					b.WriteString("---\n")
+				}
+				b.WriteString("openapi: \"3.0.3\"\nservers: [{ url: https://api.example.test }]\nsecurity: [{ oauth: [] }]\npaths:\n")
+				for opIdx := 0; opIdx < 16; opIdx++ {
+					s := "{ type: string, minLength: 1, maxLength: 16 }"
+					if i == 0 && opIdx == 0 && !tighten {
+						s = "{}"
+					}
+					fmt.Fprintf(&b, "  /shared%d:\n    get:\n      parameters:\n        - name: p\n          in: query\n          schema: %s\n      responses:\n        \"200\": { description: ok }\n", opIdx, s)
+				}
+				if i == 0 && !dropExtra {
+					b.WriteString("  /extra0:\n    get:\n      responses:\n        \"200\": { description: ok }\n")
+				}
+			}
+			return b.String()
+		}
+		_ = scanner.VerifyFileRemediation("api/e2e_l19_b17b_diag_warm.yaml", []byte(buildFailedDiagDocs(10, false, false)), []byte(buildFailedDiagDocs(10, true, true)), apiRules, pol)
+		e2eAllocs := make(map[int]uint64, 3)
+		for _, n := range []int{100, 200, 400} {
+			base := buildFailedDiagDocs(n, false, false)
+			head := buildFailedDiagDocs(n, true, true)
+			runtime.GC()
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			s := time.Now()
+			msg := scanner.VerifyFileRemediation(fmt.Sprintf("api/e2e_l19_b17b_diag_%d.yaml", n), []byte(base), []byte(head), apiRules, pol)
+			el := time.Since(s)
+			runtime.ReadMemStats(&after)
+			e2eAllocs[n] = after.TotalAlloc - before.TotalAlloc
+			t.Logf("E2E B17B failed-match docs=%d alloc=%.2f MiB elapsed=%v", n, float64(e2eAllocs[n])/(1024*1024), el)
+			if msg == "" || strings.Contains(msg, "verification limit") {
+				t.Fatalf("E2E B17B n=%d expected clean rejection, got: %q", n, msg)
+			}
+			if el > 30*time.Second {
+				t.Fatalf("E2E B17B n=%d took too long: %v", n, el)
+			}
+		}
+		if e2eAllocs[100] > 0 && e2eAllocs[400] > e2eAllocs[100]*6 {
+			t.Fatalf("E2E B17B expected linear allocation 100->400, got 100=%.2f MiB 200=%.2f MiB 400=%.2f MiB",
+				float64(e2eAllocs[100])/(1024*1024), float64(e2eAllocs[200])/(1024*1024), float64(e2eAllocs[400])/(1024*1024))
+		}
 	})
 
 	t.Run("b18_e2e_swagger_and_openapi_param_whitespace_sensitivity", func(t *testing.T) {
@@ -410,6 +637,64 @@ paths:
 		fp, _ := scanner.ScanFileBytes("api/e2e_l19_b18_body_space.yaml", []byte(sw2BodySpaceOverride), pol, &assets)
 		if len(fp.Findings) == 0 || fp.Hardening.HasStrictAPISchema {
 			t.Fatalf("expected Swagger 2.0 op `name: \"body \"` NOT to shadow weak path `name: body`, got findings=%+v state=%+v", fp.Findings, fp.Hardening)
+		}
+
+		// Loop 15 B18 E2E: Swagger 2.0 `in: "body "` with `schema: {}` MUST emit a finding and reject HTTP->HTTPS-only remediation.
+		const sw2BadBodyLocBase = `swagger: "2.0"
+host: api.example.com
+schemes: [http]
+security: [{ apiKey: [] }]
+paths:
+  /orders:
+    post:
+      parameters:
+        - name: payload
+          in: "body "
+          schema: {}
+      responses:
+        "200": { description: ok }
+`
+		const sw2BadBodyLocHTTPSOnly = `swagger: "2.0"
+host: api.example.com
+schemes: [https]
+security: [{ apiKey: [] }]
+paths:
+  /orders:
+    post:
+      parameters:
+        - name: payload
+          in: "body "
+          schema: {}
+      responses:
+        "200": { description: ok }
+`
+		const sw2BadBodyLocFixed = `swagger: "2.0"
+host: api.example.com
+schemes: [https]
+security: [{ apiKey: [] }]
+paths:
+  /orders:
+    post:
+      parameters:
+        - name: payload
+          in: body
+          schema:
+            type: object
+            additionalProperties: false
+            properties:
+              id: { type: string, maxLength: 20 }
+      responses:
+        "200": { description: ok }
+`
+		fpBadLoc, _ := scanner.ScanFileBytes("api/e2e_l19_b18_bad_body_loc.yaml", []byte(sw2BadBodyLocHTTPSOnly), pol, &assets)
+		if len(fpBadLoc.Findings) == 0 || fpBadLoc.Hardening.HasStrictAPISchema {
+			t.Fatalf("expected E2E Swagger 2.0 `in: \"body \"` to emit finding and withhold strict posture, got findings=%+v state=%+v", fpBadLoc.Findings, fpBadLoc.Hardening)
+		}
+		if msg := scanner.VerifyFileRemediation("api/e2e_l19_b18_bad_body_loc_http_only.yaml", []byte(sw2BadBodyLocBase), []byte(sw2BadBodyLocHTTPSOnly), apiRules, pol); msg == "" {
+			t.Fatal("expected E2E rejection for HTTP->HTTPS-only remediation retaining `in: \"body \"`")
+		}
+		if msg := scanner.VerifyFileRemediation("api/e2e_l19_b18_bad_body_loc_fixed.yaml", []byte(sw2BadBodyLocBase), []byte(sw2BadBodyLocFixed), apiRules, pol); msg != "" {
+			t.Fatalf("expected E2E acceptance when fixing `in: \"body \"` to `in: body` with strict schema, got: %s", msg)
 		}
 	})
 }

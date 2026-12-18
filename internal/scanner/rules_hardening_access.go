@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	crossplane "github.com/nginxinc/nginx-go-crossplane"
 	"github.com/odvcencio/gotreesitter"
@@ -3332,8 +3333,22 @@ func hclHeredocBodySpan(tmpl *gotreesitter.Node, lang *gotreesitter.Language, sr
 		return 0, 0, nil, false, false
 	}
 	p++
-	if indented {
-		for end > p && (src[end-1] == ' ' || src[end-1] == '\t') {
+	// Strip leading horizontal whitespace on the closing delimiter line independently of
+	// `indented` (`<<-`), since HCL2 allows indented closing delimiters on ordinary `<<`
+	// heredocs while reserving body flush-stripping for `<<-`.
+	for end > p {
+		if b := src[end-1]; b < utf8.RuneSelf {
+			if b != ' ' && b != '\t' && b != '\v' && b != '\f' {
+				break
+			}
+			end--
+			continue
+		}
+		r, sz := utf8.DecodeLastRune(src[p:end])
+		if sz <= 0 || !unicode.IsSpace(r) {
+			break
+		}
+		for range sz {
 			end--
 		}
 	}

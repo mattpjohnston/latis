@@ -115,10 +115,8 @@ resource "aws_iam_role_policy" "p" {
 					wildcardKey: `"prod\n"`,
 				},
 				{
-					name: "standard_heredoc_leading_and_trailing_spaces",
-					hereExpr: `<<EOT
-  prod  
-EOT`,
+					name:        "standard_heredoc_leading_and_trailing_spaces",
+					hereExpr:    "<<EOT\n  prod  \nEOT",
 					strictKey:   `"prod"`,
 					wildcardKey: `"  prod  \n"`,
 				},
@@ -216,10 +214,8 @@ EOT`,
 					wildcardKey: `"prod"`,
 				},
 				{
-					name: "both_strip_markers_remove_surrounding_space_and_newline",
-					hereExpr: `<<EOT
-  ${~"prod"~}  
-EOT`,
+					name:        "both_strip_markers_remove_surrounding_space_and_newline",
+					hereExpr:    "<<EOT\n  ${~\"prod\"~}  \nEOT",
 					strictKey:   `"prod\n"`,
 					wildcardKey: `"prod"`,
 				},
@@ -350,10 +346,8 @@ EOT`,
 					wildcardKey: `"prod"`,
 				},
 				{
-					name: "strip_marker_heredoc_strict_unnewline_key",
-					hereExpr: `<<EOT
-  ${~"prod"~}  
-EOT`,
+					name:        "strip_marker_heredoc_strict_unnewline_key",
+					hereExpr:    "<<EOT\n  ${~\"prod\"~}  \nEOT",
 					strictKey:   `"prod"`,
 					wildcardKey: `"prod\n"`,
 				},
@@ -388,6 +382,159 @@ resource "aws_iam_role_policy" "p" {
 					}
 				})
 			}
+		})
+
+		t.Run("ordinary_heredoc_indented_closing_delimiter_direct_iam_policy", func(t *testing.T) {
+			wildcardCases := []struct {
+				name       string
+				closeDelim string
+			}{
+				{name: "spaces_closing_delimiter", closeDelim: "  EOT"},
+				{name: "tab_closing_delimiter", closeDelim: "\tEOT"},
+				{name: "mixed_ws_closing_delimiter", closeDelim: " \t EOT"},
+			}
+			for _, tc := range wildcardCases {
+				t.Run(tc.name, func(t *testing.T) {
+					tf := "resource \"aws_iam_role_policy\" \"p\" {\n" +
+						"  role = \"app\"\n" +
+						"  name = \"p\"\n" +
+						"  policy = <<EOT\n" +
+						"{\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"*\",\"Resource\":\"*\"}]}\n" +
+						tc.closeDelim + "\n" +
+						"}\n"
+					relPath := "infra/loop19_b1_direct_indented_close_" + tc.name + ".tf"
+					fp, _ := scanner.ScanFileBytes(relPath, []byte(tf), pol, nil)
+					if got := countAccessFindings(fp.Findings); got != 1 || !hasExplicitWildcardFinding(fp.Findings) {
+						t.Fatalf("%s: expected 1 explicit wildcard finding, got count=%d findings=%+v", tc.name, got, fp.Findings)
+					}
+					if !fp.Hardening.HasWeakAccessControl || fp.Hardening.HasStrictAuthOrMTLS {
+						t.Fatalf("%s: expected HasWeak=true HasStrict=false, got %+v", tc.name, fp.Hardening)
+					}
+					if msg := scanner.VerifyFileRemediation(relPath, []byte(baseWildcardRolePolicy), []byte(tf), accessRules, pol); msg == "" {
+						t.Fatalf("%s: expected VerifyFileRemediation to REJECT", tc.name)
+					}
+				})
+			}
+
+			t.Run("strict_direct_policy_with_indented_closing_delimiter_passes", func(t *testing.T) {
+				tf := "resource \"aws_iam_role_policy\" \"p\" {\n" +
+					"  role = \"app\"\n" +
+					"  name = \"p\"\n" +
+					"  policy = <<EOT\n" +
+					"{\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::example/*\"}]}\n" +
+					"  EOT\n" +
+					"}\n"
+				relPath := "infra/loop19_b1_direct_indented_close_strict.tf"
+				fp, _ := scanner.ScanFileBytes(relPath, []byte(tf), pol, nil)
+				if got := countAccessFindings(fp.Findings); got != 0 {
+					t.Fatalf("expected 0 findings for strict direct heredoc with indented closer, got %d: %+v", got, fp.Findings)
+				}
+				if fp.Hardening.HasWeakAccessControl || !fp.Hardening.HasStrictAuthOrMTLS {
+					t.Fatalf("expected HasWeak=false HasStrict=true, got %+v", fp.Hardening)
+				}
+				if msg := scanner.VerifyFileRemediation(relPath, []byte(baseWildcardRolePolicy), []byte(tf), accessRules, pol); msg != "" {
+					t.Fatalf("expected VerifyFileRemediation to PASS, got %q", msg)
+				}
+			})
+		})
+
+		t.Run("ordinary_heredoc_indented_closing_delimiter_keyed_lookup", func(t *testing.T) {
+			cases := []struct {
+				name        string
+				hereExpr    string
+				strictKey   string
+				wildcardKey string
+			}{
+				{
+					name:        "spaces_closing_delimiter_selects_trailing_newline",
+					hereExpr:    "<<EOT\nprod\n  EOT",
+					strictKey:   `"prod"`,
+					wildcardKey: `"prod\n"`,
+				},
+				{
+					name:        "tab_closing_delimiter_selects_trailing_newline",
+					hereExpr:    "<<EOT\nprod\n\tEOT",
+					strictKey:   `"prod"`,
+					wildcardKey: `"prod\n"`,
+				},
+				{
+					name:        "ordinary_heredoc_preserves_body_indent_despite_indented_closer",
+					hereExpr:    "<<EOT\n  prod\n  EOT",
+					strictKey:   `"prod\n"`,
+					wildcardKey: `"  prod\n"`,
+				},
+				{
+					name:        "empty_ordinary_heredoc_with_indented_closer_selects_empty_key",
+					hereExpr:    "<<EOT\n  EOT",
+					strictKey:   `"  "`,
+					wildcardKey: `""`,
+				},
+				{
+					name:        "interpolated_ordinary_heredoc_with_indented_closer_preserves_body_indent",
+					hereExpr:    "<<EOT\n  ${\"prod\"}\n  EOT",
+					strictKey:   `"prod\n"`,
+					wildcardKey: `"  prod\n"`,
+				},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					tf := fmt.Sprintf(`
+locals {
+  here = %s
+  policies = {
+    %s = %s
+    %s = %s
+  }
+}
+
+resource "aws_iam_role_policy" "p" {
+  name   = "p"
+  role   = "app"
+  policy = local.policies[local.here]
+}
+`, tc.hereExpr, tc.strictKey, restrictedExpr, tc.wildcardKey, wildcardExpr)
+					relPath := "infra/loop19_b1_keyed_indented_close_" + tc.name + ".tf"
+					fp, _ := scanner.ScanFileBytes(relPath, []byte(tf), pol, nil)
+					if got := countAccessFindings(fp.Findings); got != 1 || !hasExplicitWildcardFinding(fp.Findings) {
+						t.Fatalf("%s: expected 1 explicit wildcard finding, got count=%d findings=%+v", tc.name, got, fp.Findings)
+					}
+					if !fp.Hardening.HasWeakAccessControl || fp.Hardening.HasStrictAuthOrMTLS {
+						t.Fatalf("%s: expected HasWeak=true HasStrict=false, got %+v", tc.name, fp.Hardening)
+					}
+					if msg := scanner.VerifyFileRemediation(relPath, []byte(baseWildcardRolePolicy), []byte(tf), accessRules, pol); msg == "" {
+						t.Fatalf("%s: expected VerifyFileRemediation to REJECT", tc.name)
+					}
+				})
+			}
+
+			t.Run("strict_keyed_lookup_with_indented_closer_passes", func(t *testing.T) {
+				tf := fmt.Sprintf(`
+locals {
+  here = %s
+  policies = {
+    "prod"   = %s
+    "prod\n" = %s
+  }
+}
+
+resource "aws_iam_role_policy" "p" {
+  name   = "p"
+  role   = "app"
+  policy = local.policies[local.here]
+}
+`, "<<EOT\nprod\n  EOT", wildcardExpr, restrictedExpr)
+				relPath := "infra/loop19_b1_keyed_indented_close_strict.tf"
+				fp, _ := scanner.ScanFileBytes(relPath, []byte(tf), pol, nil)
+				if got := countAccessFindings(fp.Findings); got != 0 {
+					t.Fatalf("expected 0 findings for strict keyed lookup with indented closer, got %d: %+v", got, fp.Findings)
+				}
+				if fp.Hardening.HasWeakAccessControl || !fp.Hardening.HasStrictAuthOrMTLS {
+					t.Fatalf("expected HasWeak=false HasStrict=true, got %+v", fp.Hardening)
+				}
+				if msg := scanner.VerifyFileRemediation(relPath, []byte(baseWildcardRolePolicy), []byte(tf), accessRules, pol); msg != "" {
+					t.Fatalf("expected VerifyFileRemediation to PASS, got %q", msg)
+				}
+			})
 		})
 	})
 

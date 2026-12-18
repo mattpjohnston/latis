@@ -210,6 +210,104 @@ paths:
 		if msg := VerifyFileRemediation("api/loop19_b15_empty_enum_literal_reject.yaml", []byte(baseEmptyEnum), []byte(headOpenEndedLiteral), rules, pol); msg == "" {
 			t.Fatal("expected empty `enum: []` with default to be treated as open-ended and reject literal `/a`")
 		}
+
+		// Subcase 4 (Loop 15 B15): Open-ended template identity MUST preserve placeholder
+		// case/position (`{Host}.{host}` != `{host}.{Host}`) and preserve scheme semantics
+		// whenever a port remains symbolic (`http://host:{port}` != `https://host:{port}`).
+		baseCaseHost := buildSpec(`servers:
+  - url: "https://{Host}.{host}.example.test"
+    variables:
+      Host:
+        default: private
+      host:
+        default: public
+`, false)
+		headSwappedCaseHost := buildSpec(`servers:
+  - url: "https://{host}.{Host}.example.test"
+    variables:
+      Host:
+        default: private
+      host:
+        default: public
+`, true)
+		headStaticUpperCaseHost := buildSpec(`servers:
+  - url: "https://{Host}.{host}.EXAMPLE.TEST"
+    variables:
+      Host:
+        default: private
+      host:
+        default: public
+`, true)
+		if msg := VerifyFileRemediation("api/loop19_b15_case_placeholder_swap_reject.yaml", []byte(baseCaseHost), []byte(headSwappedCaseHost), rules, pol); msg == "" {
+			t.Fatal("expected swapping `{Host}.{host}` to `{host}.{Host}` in open-ended template to be rejected")
+		}
+		if msg := VerifyFileRemediation("api/loop19_b15_case_static_host_pass.yaml", []byte(baseCaseHost), []byte(headStaticUpperCaseHost), rules, pol); msg != "" {
+			t.Fatalf("expected normalizing only static hostname case while preserving `{Host}.{host}` to pass, got: %s", msg)
+		}
+
+		baseSymbolicPortHTTP := buildSpec(`servers:
+  - url: "http://api.example.test:{port}"
+    variables:
+      port:
+        default: "80"
+`, false)
+		headSymbolicPortHTTPS := buildSpec(`servers:
+  - url: "https://api.example.test:{port}"
+    variables:
+      port:
+        default: "80"
+`, true)
+		baseSymbolicPortHTTPS := buildSpec(`servers:
+  - url: "https://api.example.test:{port}"
+    variables:
+      port:
+        default: "8443"
+`, false)
+		headSymbolicPortHTTPSSame := buildSpec(`servers:
+  - url: "https://api.example.test:{port}"
+    variables:
+      port:
+        default: "8443"
+`, true)
+		baseConcretePort80OpenPath := buildSpec(`servers:
+  - url: "http://api.example.test:80/{tenant}"
+    variables:
+      tenant:
+        default: a
+`, false)
+		headConcretePort80Kept := buildSpec(`servers:
+  - url: "https://api.example.test:80/{tenant}"
+    variables:
+      tenant:
+        default: a
+`, true)
+		baseHostValueWithPortHTTP := buildSpec(`servers:
+  - url: "http://{host}"
+    variables:
+      host:
+        default: "api.example.test:80"
+`, false)
+		headHostValueWithPortHTTPS := buildSpec(`servers:
+  - url: "https://{host}"
+    variables:
+      host:
+        default: "api.example.test:80"
+`, true)
+		if msg := VerifyFileRemediation("api/loop19_b15_symbolic_port_http_to_https_reject.yaml", []byte(baseSymbolicPortHTTP), []byte(headSymbolicPortHTTPS), rules, pol); msg == "" {
+			t.Fatal("expected upgrading `http://api.example.test:{port}` (default 80) to `https://api.example.test:{port}` to be rejected")
+		}
+		if msg := VerifyFileRemediation("api/loop19_b15_symbolic_port_https_same_pass.yaml", []byte(baseSymbolicPortHTTPS), []byte(headSymbolicPortHTTPSSame), rules, pol); msg != "" {
+			t.Fatalf("expected keeping unchanged `https://api.example.test:{port}` to pass, got: %s", msg)
+		}
+		if msg := VerifyFileRemediation("api/loop19_b15_concrete_port80_open_path_pass.yaml", []byte(baseConcretePort80OpenPath), []byte(headOpenEndedSame), rules, pol); msg != "" {
+			t.Fatalf("expected upgrading `http://api.example.test:80/{tenant}` to `https://api.example.test/{tenant}` to pass, got: %s", msg)
+		}
+		if msg := VerifyFileRemediation("api/loop19_b15_concrete_port80_open_path_keep80_reject.yaml", []byte(baseConcretePort80OpenPath), []byte(headConcretePort80Kept), rules, pol); msg == "" {
+			t.Fatal("expected keeping `:80` on `https://api.example.test:80/{tenant}` to be rejected")
+		}
+		if msg := VerifyFileRemediation("api/loop19_b15_host_var_with_port_http_to_https_reject.yaml", []byte(baseHostValueWithPortHTTP), []byte(headHostValueWithPortHTTPS), rules, pol); msg == "" {
+			t.Fatal("expected upgrading `http://{host}` with default `api.example.test:80` to `https://{host}` to be rejected")
+		}
 	})
 
 	// B16: Rendered-byte bounds MUST cap per-URL and cumulative expansion bytes (zero allocation
@@ -390,6 +488,67 @@ paths:
 				}
 			})
 		}
+
+		// Loop 15 B16: Within-budget 64-combination 200-byte localhost transport expansion
+		// (64 * 200 B = 12,800 B < 16,384 B) MUST enumerate once without duplicate budget
+		// debits and emit 0 findings.
+		t.Run("within_budget_64_combo_200b_localhost_zero_findings", func(t *testing.T) {
+			url := "http://{a}.{b}." + strings.Repeat(strings.Repeat("c", 44)+".", 4) + "localhost"
+			var aEnum, bEnum strings.Builder
+			for i := 0; i < 8; i++ {
+				fmt.Fprintf(&aEnum, "          - \"%d\"\n", i)
+				fmt.Fprintf(&bEnum, "          - \"%d\"\n", i)
+			}
+			spec := fmt.Sprintf(`openapi: "3.0.3"
+servers:
+  - url: "%s"
+    variables:
+      a:
+        default: "0"
+        enum:
+%s      b:
+        default: "0"
+        enum:
+%ssecurity: [{ oauth: [] }]
+paths:
+  /orders:
+    get:
+      responses:
+        "200": { description: ok }
+`, url, aEnum.String(), bEnum.String())
+			var assets []model.Asset
+			fp, _ := ScanFileBytes("api/loop19_b16_64combo_200b_localhost.yaml", []byte(spec), pol, &assets)
+			if len(fp.Findings) != 0 || fp.Hardening.HasWeakAPISchema {
+				t.Fatalf("expected 64-combo 200B localhost template (12,800B < 16,384B) to emit 0 findings, got findings=%+v state=%+v", fp.Findings, fp.Hardening)
+			}
+
+			// Negative control: replacing one suffix in the 64-combo template with a non-localhost domain MUST emit a finding.
+			badURL := "http://{a}.{b}." + strings.Repeat(strings.Repeat("c", 44)+".", 4) + "{dom}"
+			badSpec := fmt.Sprintf(`openapi: "3.0.3"
+servers:
+  - url: "%s"
+    variables:
+      a:
+        default: "0"
+        enum: ["0", "1", "2", "3"]
+      b:
+        default: "0"
+        enum: ["0", "1", "2", "3", "4", "5", "6", "7"]
+      dom:
+        default: localhost
+        enum: [localhost, example.test]
+security: [{ oauth: [] }]
+paths:
+  /orders:
+    get:
+      responses:
+        "200": { description: ok }
+`, badURL)
+			fpBad, _ := ScanFileBytes("api/loop19_b16_64combo_200b_nonlocal.yaml", []byte(badSpec), pol, &assets)
+			if len(fpBad.Findings) == 0 || !fpBad.Hardening.HasWeakAPISchema {
+				t.Fatalf("expected 64-combo 200B template with one non-localhost combo to emit finding, got findings=%+v state=%+v", fpBad.Findings, fpBad.Hardening)
+			}
+		})
 	})
 
 	// B17A: Normalize `servers: [{url: /}]` to "" ONLY at document root (preserving B14);
@@ -649,6 +808,142 @@ paths:
 		if msg := VerifyFileRemediation("api/loop19_b17a_b14_root_empty.yaml", []byte(b14DocRootSlash), []byte(b14DocRootEmpty), rules, pol); msg != "" {
 			t.Fatalf("B14 regression: expected root `servers: [{url: /}]` -> `servers: []` to pass, got: %s", msg)
 		}
+
+		// Loop 15 B17A: Removing a redundant path-level or operation-level `servers: [{url: /}]`
+		// override when the inherited document server is already equivalent to `/` (omitted, `[]`,
+		// or `[{url: /}]`) MUST PASS across all 6 combinations.
+		docServersVariants := []struct {
+			name  string
+			block string
+		}{
+			{name: "doc_omitted", block: ""},
+			{name: "doc_empty", block: "servers: []\n"},
+			{name: "doc_slash", block: "servers:\n  - url: /\n"},
+		}
+		for _, dv := range docServersVariants {
+			basePathRedundant := fmt.Sprintf(`openapi: "3.0.3"
+%ssecurity:
+  - oauth: []
+paths:
+  /health:
+    servers:
+      - url: https://health.example.test
+    get:
+      responses:
+        "200": { description: ok }
+  /orders:
+    servers:
+      - url: /
+    get:
+      parameters:
+        - name: tenant
+          in: query
+          required: true
+          schema: {}
+      responses:
+        "200": { description: ok }
+`, dv.block)
+			baseOpRedundant := fmt.Sprintf(`openapi: "3.0.3"
+%ssecurity:
+  - oauth: []
+paths:
+  /health:
+    servers:
+      - url: https://health.example.test
+    get:
+      responses:
+        "200": { description: ok }
+  /orders:
+    get:
+      servers:
+        - url: /
+      parameters:
+        - name: tenant
+          in: query
+          required: true
+          schema: {}
+      responses:
+        "200": { description: ok }
+`, dv.block)
+			headCleaned := fmt.Sprintf(`openapi: "3.0.3"
+%ssecurity:
+  - oauth: []
+paths:
+  /health:
+    servers:
+      - url: https://health.example.test
+    get:
+      responses:
+        "200": { description: ok }
+  /orders:
+    get:
+      parameters:
+        - name: tenant
+          in: query
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 64 }
+      responses:
+        "200": { description: ok }
+`, dv.block)
+			if msg := VerifyFileRemediation("api/loop19_b17a_redundant_path_"+dv.name+".yaml", []byte(basePathRedundant), []byte(headCleaned), rules, pol); msg != "" {
+				t.Fatalf("%s path redundant `servers: [{url: /}]` removal should pass, got: %s", dv.name, msg)
+			}
+			if msg := VerifyFileRemediation("api/loop19_b17a_redundant_op_"+dv.name+".yaml", []byte(baseOpRedundant), []byte(headCleaned), rules, pol); msg != "" {
+				t.Fatalf("%s op redundant `servers: [{url: /}]` removal should pass, got: %s", dv.name, msg)
+			}
+		}
+
+		// Refactoring a non-default doc server off root onto its sibling path while removing the
+		// now-redundant path `servers: [{url: /}]` preserves effective targets and MUST PASS.
+		const refactorBase = `openapi: "3.0.3"
+servers:
+  - url: https://a.example.test
+security: [{ oauth: [] }]
+paths:
+  /health:
+    get:
+      parameters:
+        - name: probe
+          in: query
+          schema: { type: string, minLength: 1, maxLength: 32 }
+      responses:
+        "200": { description: ok }
+  /orders:
+    servers:
+      - url: /
+    get:
+      parameters:
+        - name: tenant
+          in: query
+          schema: {}
+      responses:
+        "200": { description: ok }
+`
+		const refactorHead = `openapi: "3.0.3"
+security: [{ oauth: [] }]
+paths:
+  /health:
+    servers:
+      - url: https://a.example.test
+    get:
+      parameters:
+        - name: probe
+          in: query
+          schema: { type: string, minLength: 1, maxLength: 32 }
+      responses:
+        "200": { description: ok }
+  /orders:
+    get:
+      parameters:
+        - name: tenant
+          in: query
+          schema: { type: string, minLength: 1, maxLength: 64 }
+      responses:
+        "200": { description: ok }
+`
+		if msg := VerifyFileRemediation("api/loop19_b17a_refactor_root_off.yaml", []byte(refactorBase), []byte(refactorHead), rules, pol); msg != "" {
+			t.Fatalf("expected moving root server to /health and dropping now-redundant /orders slash override to pass, got: %s", msg)
+		}
 	})
 
 	// B17B: Document-level matching MUST run before per-operation profile matching so 65+
@@ -775,6 +1070,128 @@ paths:
 		if msgAmb == "" || !strings.Contains(msgAmb, "verification limit") {
 			t.Fatalf("expected 65 genuinely ambiguous docs to fail closed with verification limit, got: %q", msgAmb)
 		}
+
+		// Loop 15 B17B: Failed document matching on 100/200/400 docs sharing 16 strict operations
+		// (removing one extra unparameterized op from doc 0 and tightening one schema) MUST NOT
+		// rebuild quadratic per-operation diagnostic graphs.
+		t.Run("failed_doc_match_diagnostic_allocation_linear", func(t *testing.T) {
+			buildShared16Docs := func(n int, dropExtraDoc0 bool, tightenDoc0 bool) string {
+				var b strings.Builder
+				for i := 0; i < n; i++ {
+					if i > 0 {
+						b.WriteString("---\n")
+					}
+					b.WriteString("openapi: \"3.0.3\"\nservers:\n  - url: https://api.example.test\nsecurity:\n  - oauth: []\npaths:\n")
+					for opIdx := 0; opIdx < 16; opIdx++ {
+						schema := "{ type: string, minLength: 1, maxLength: 32 }"
+						if i == 0 && opIdx == 0 && !tightenDoc0 {
+							schema = "{}"
+						}
+						fmt.Fprintf(&b, "  /shared%d:\n    get:\n      parameters:\n        - name: p\n          in: query\n          schema: %s\n      responses:\n        \"200\": { description: ok }\n", opIdx, schema)
+					}
+					if i == 0 && !dropExtraDoc0 {
+						b.WriteString("  /extra0:\n    get:\n      responses:\n        \"200\": { description: ok }\n")
+					}
+				}
+				return b.String()
+			}
+
+			// Warm up once.
+			wBase := buildShared16Docs(10, false, false)
+			wHead := buildShared16Docs(10, true, true)
+			_ = VerifyFileRemediation("api/loop19_b17b_diag_warm.yaml", []byte(wBase), []byte(wHead), rules, pol)
+
+			allocs := make(map[int]uint64, 3)
+			for _, n := range []int{100, 200, 400} {
+				base := buildShared16Docs(n, false, false)
+				head := buildShared16Docs(n, true, true)
+
+				// Measure inventory extraction baseline vs verifyOpenAPIHardeningIdentity to isolate
+				// matching + diagnostic allocation (must be < 5 MiB at 400 docs vs 96.26 MiB before).
+				runtime.GC()
+				var invBefore, invAfter runtime.MemStats
+				runtime.ReadMemStats(&invBefore)
+				_ = extractOpenAPISpecInventory([]byte(base))
+				_ = extractOpenAPISpecInventory([]byte(head))
+				runtime.ReadMemStats(&invAfter)
+				invAlloc := invAfter.TotalAlloc - invBefore.TotalAlloc
+
+				runtime.GC()
+				var vBefore, vAfter runtime.MemStats
+				runtime.ReadMemStats(&vBefore)
+				vStart := time.Now()
+				diagMsg := verifyOpenAPIHardeningIdentity(fmt.Sprintf("api/loop19_b17b_diag_%d.yaml", n), []byte(base), []byte(head))
+				vElapsed := time.Since(vStart)
+				runtime.ReadMemStats(&vAfter)
+				verifyAlloc := vAfter.TotalAlloc - vBefore.TotalAlloc
+				var matchDiagDelta uint64
+				if verifyAlloc > invAlloc {
+					matchDiagDelta = verifyAlloc - invAlloc
+				}
+
+				if diagMsg == "" || strings.Contains(diagMsg, "verification limit") {
+					t.Fatalf("n=%d: expected dropped extra op to fail cleanly (not verification limit), got: %q", n, diagMsg)
+				}
+				if vElapsed > 15*time.Second {
+					t.Fatalf("n=%d: verifyOpenAPIHardeningIdentity took too long: %v", n, vElapsed)
+				}
+				if matchDiagDelta > 5*1024*1024 {
+					t.Fatalf("n=%d: matching/diagnostic overhead allocated %.2f MiB (limit 5.00 MiB)", n, float64(matchDiagDelta)/(1024*1024))
+				}
+
+				runtime.GC()
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				start := time.Now()
+				msg := VerifyFileRemediation(fmt.Sprintf("api/loop19_b17b_diag_full_%d.yaml", n), []byte(base), []byte(head), rules, pol)
+				elapsed := time.Since(start)
+				runtime.ReadMemStats(&after)
+				totalAlloc := after.TotalAlloc - before.TotalAlloc
+				allocs[n] = totalAlloc
+				t.Logf("B17B failed-match docs=%d: invAlloc=%.2f MiB verifyAlloc=%.2f MiB matchDiagDelta=%.2f MiB totalAlloc=%.2f MiB elapsed=%v",
+					n, float64(invAlloc)/(1024*1024), float64(verifyAlloc)/(1024*1024), float64(matchDiagDelta)/(1024*1024), float64(totalAlloc)/(1024*1024), elapsed)
+
+				if msg == "" || strings.Contains(msg, "verification limit") {
+					t.Fatalf("n=%d: expected VerifyFileRemediation to reject dropped extra op cleanly, got: %q", n, msg)
+				}
+				if elapsed > 30*time.Second {
+					t.Fatalf("n=%d: VerifyFileRemediation took too long: %v", n, elapsed)
+				}
+			}
+			// Total allocation from 100 -> 400 docs (4x docs) should scale roughly linearly (< 6x).
+			if allocs[100] > 0 && allocs[400] > allocs[100]*6 {
+				t.Fatalf("expected linear total allocation from 100 to 400 docs, got 100=%.2f MiB 200=%.2f MiB 400=%.2f MiB",
+					float64(allocs[100])/(1024*1024), float64(allocs[200])/(1024*1024), float64(allocs[400])/(1024*1024))
+			}
+
+			// Boundary case: 64 docs sharing 16 ops with dropped extra op must stay bounded by shared diagWorkLeft.
+			base64 := buildShared16Docs(64, false, false)
+			head64 := buildShared16Docs(64, true, true)
+			runtime.GC()
+			var invB64, invA64 runtime.MemStats
+			runtime.ReadMemStats(&invB64)
+			_ = extractOpenAPISpecInventory([]byte(base64))
+			_ = extractOpenAPISpecInventory([]byte(head64))
+			runtime.ReadMemStats(&invA64)
+			inv64 := invA64.TotalAlloc - invB64.TotalAlloc
+
+			runtime.GC()
+			var b64, a64 runtime.MemStats
+			runtime.ReadMemStats(&b64)
+			msg64 := verifyOpenAPIHardeningIdentity("api/loop19_b17b_diag_64.yaml", []byte(base64), []byte(head64))
+			runtime.ReadMemStats(&a64)
+			alloc64 := a64.TotalAlloc - b64.TotalAlloc
+			var delta64 uint64
+			if alloc64 > inv64 {
+				delta64 = alloc64 - inv64
+			}
+			if msg64 == "" || strings.Contains(msg64, "verification limit") {
+				t.Fatalf("n=64: expected dropped extra op to fail cleanly, got: %q", msg64)
+			}
+			if delta64 > 5*1024*1024 {
+				t.Fatalf("n=64: shared diagnostic budget overhead exceeded limit: %.2f MiB", float64(delta64)/(1024*1024))
+			}
+		})
 	})
 
 	// B18: Parameter identity MUST preserve significant leading/trailing whitespace in `name`
@@ -792,12 +1209,24 @@ paths:
 		kExact, okExact := openAPI3ParamIdentityKey(parseParam("name: tenant\nin: query\n"))
 		kTrail, okTrail := openAPI3ParamIdentityKey(parseParam("name: \"tenant \"\nin: query\n"))
 		kLead, okLead := openAPI3ParamIdentityKey(parseParam("name: \" tenant\"\nin: query\n"))
-		_, okBlank := openAPI3ParamIdentityKey(parseParam("name: \"   \"\nin: body\n"))
+		_, okBlankOA3 := openAPI3ParamIdentityKey(parseParam("name: \"   \"\nin: query\n"))
+		_, okBlankSw2 := openAPIParamIdentityKey(parseParam("name: \"   \"\nin: body\n"), false)
+		_, okSpaceLocSw2 := openAPIParamIdentityKey(parseParam("name: payload\nin: \"body \"\n"), false)
+		_, okSpaceLocOA3 := openAPI3ParamIdentityKey(parseParam("name: tenant\nin: \"query \"\n"))
+		_, okBodyInOA3 := openAPI3ParamIdentityKey(parseParam("name: payload\nin: body\n"))
+		kCookieOA3, okCookieOA3 := openAPI3ParamIdentityKey(parseParam("name: sid\nin: cookie\n"))
+		kFormSw2, okFormSw2 := openAPIParamIdentityKey(parseParam("name: file\nin: formData\n"), false)
 		if !okExact || !okTrail || !okLead || kExact != "query:tenant" || kTrail != "query:tenant " || kLead != "query: tenant" {
 			t.Fatalf("unexpected param identity keys: exact=(%q,%v) trail=(%q,%v) lead=(%q,%v)", kExact, okExact, kTrail, okTrail, kLead, okLead)
 		}
-		if okBlank {
+		if okBlankOA3 || okBlankSw2 {
 			t.Fatal("expected whitespace-only parameter name `\"   \"` to remain unnamed (ok=false)")
+		}
+		if okSpaceLocSw2 || okSpaceLocOA3 || okBodyInOA3 {
+			t.Fatalf("expected malformed/invalid parameter locations to be rejected: sw2Space=%v oa3Space=%v oa3Body=%v", okSpaceLocSw2, okSpaceLocOA3, okBodyInOA3)
+		}
+		if !okCookieOA3 || kCookieOA3 != "cookie:sid" || !okFormSw2 || kFormSw2 != "formdata:file" {
+			t.Fatalf("expected valid version-specific locations cookie/formData to pass: cookie=(%q,%v) form=(%q,%v)", kCookieOA3, okCookieOA3, kFormSw2, okFormSw2)
 		}
 
 		// Astra Loop 14 B18 reproducer: Swagger 2.0 inherited required query parameter `name: tenant`.
@@ -929,6 +1358,120 @@ paths:
 		}
 		if msg := VerifyFileRemediation("api/loop19_b18_hdr_trail_space.yaml", []byte(hdrBase), []byte(buildHeaderSpec(`"X-Tenant "`, true)), rules, pol); msg == "" {
 			t.Fatal("OAS3 header `X-Tenant` -> `\"X-Tenant \"`: expected rejection")
+		}
+
+		// Loop 15 B18: Malformed location `in: "body "` (trailing space) MUST NOT fall through
+		// to strict non-body credit or accept HTTP-to-HTTPS-only remediation.
+		const sw2QuotedBodyLocHTTP = `swagger: "2.0"
+host: api.example.com
+schemes: [http]
+security: [{ apiKey: [] }]
+paths:
+  /orders:
+    post:
+      parameters:
+        - name: payload
+          in: "body "
+          schema: {}
+      responses:
+        "200": { description: ok }
+`
+		const sw2QuotedBodyLocHTTPS = `swagger: "2.0"
+host: api.example.com
+schemes: [https]
+security: [{ apiKey: [] }]
+paths:
+  /orders:
+    post:
+      parameters:
+        - name: payload
+          in: "body "
+          schema: {}
+      responses:
+        "200": { description: ok }
+`
+		const sw2QuotedBodyLocStrictSchemaHTTPS = `swagger: "2.0"
+host: api.example.com
+schemes: [https]
+security: [{ apiKey: [] }]
+paths:
+  /orders:
+    post:
+      parameters:
+        - name: payload
+          in: "body "
+          schema:
+            type: object
+            additionalProperties: false
+            properties:
+              id: { type: string, maxLength: 20 }
+      responses:
+        "200": { description: ok }
+`
+		const sw2QuotedBodyLocDropped = `swagger: "2.0"
+host: api.example.com
+schemes: [https]
+security: [{ apiKey: [] }]
+paths:
+  /orders:
+    post:
+      responses:
+        "200": { description: ok }
+`
+		const sw2QuotedBodyLocFixed = `swagger: "2.0"
+host: api.example.com
+schemes: [https]
+security: [{ apiKey: [] }]
+paths:
+  /orders:
+    post:
+      parameters:
+        - name: payload
+          in: body
+          schema:
+            type: object
+            additionalProperties: false
+            properties:
+              id: { type: string, maxLength: 20 }
+      responses:
+        "200": { description: ok }
+`
+		fpQuotedBody, _ := ScanFileBytes("api/loop19_b18_sw2_quoted_body_loc.yaml", []byte(sw2QuotedBodyLocHTTPS), pol, &assets)
+		if len(fpQuotedBody.Findings) == 0 || fpQuotedBody.Hardening.HasStrictAPISchema {
+			t.Fatalf("expected Swagger 2.0 `in: \"body \"` with `schema: {}` to emit finding and withhold strict credit, got findings=%+v state=%+v", fpQuotedBody.Findings, fpQuotedBody.Hardening)
+		}
+		fpQuotedBodyStrict, _ := ScanFileBytes("api/loop19_b18_sw2_quoted_body_loc_strict.yaml", []byte(sw2QuotedBodyLocStrictSchemaHTTPS), pol, &assets)
+		if len(fpQuotedBodyStrict.Findings) == 0 || fpQuotedBodyStrict.Hardening.HasStrictAPISchema {
+			t.Fatalf("expected malformed Swagger 2.0 `in: \"body \"` to withhold strict credit even with strict schema, got findings=%+v state=%+v", fpQuotedBodyStrict.Findings, fpQuotedBodyStrict.Hardening)
+		}
+		if msg := VerifyFileRemediation("api/loop19_b18_sw2_quoted_body_http_only.yaml", []byte(sw2QuotedBodyLocHTTP), []byte(sw2QuotedBodyLocHTTPS), rules, pol); msg == "" {
+			t.Fatal("expected HTTP->HTTPS-only remediation retaining malformed `in: \"body \"` with `schema: {}` to be rejected")
+		}
+		if msg := VerifyFileRemediation("api/loop19_b18_sw2_quoted_body_dropped.yaml", []byte(sw2QuotedBodyLocHTTP), []byte(sw2QuotedBodyLocDropped), rules, pol); msg == "" {
+			t.Fatal("expected dropping malformed `in: \"body \"` parameter during remediation to be rejected")
+		}
+		if msg := VerifyFileRemediation("api/loop19_b18_sw2_quoted_body_fixed.yaml", []byte(sw2QuotedBodyLocHTTP), []byte(sw2QuotedBodyLocFixed), rules, pol); msg != "" {
+			t.Fatalf("expected fixing `in: \"body \"` to `in: body` with strict schema to pass, got: %s", msg)
+		}
+
+		// OAS 3 malformed `in: "query "` MUST also emit finding and withhold strict credit.
+		const oas3QuotedQueryLoc = `openapi: "3.0.3"
+servers:
+  - url: https://api.example.test
+security: [{ oauth: [] }]
+paths:
+  /orders:
+    get:
+      parameters:
+        - name: tenant
+          in: "query "
+          schema: { type: string, minLength: 1, maxLength: 32 }
+      responses:
+        "200": { description: ok }
+`
+		fpOAS3QuotedLoc, _ := ScanFileBytes("api/loop19_b18_oas3_quoted_query_loc.yaml", []byte(oas3QuotedQueryLoc), pol, &assets)
+		if len(fpOAS3QuotedLoc.Findings) == 0 || fpOAS3QuotedLoc.Hardening.HasStrictAPISchema {
+			t.Fatalf("expected OAS 3 `in: \"query \"` to emit finding and withhold strict credit, got findings=%+v state=%+v", fpOAS3QuotedLoc.Findings, fpOAS3QuotedLoc.Hardening)
 		}
 	})
 }

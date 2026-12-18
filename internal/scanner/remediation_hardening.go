@@ -5593,15 +5593,22 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 		if capExceeded {
 			return fmt.Sprintf("%s exceeds multi-document OpenAPI verification limit (%d base vs %d head documents)", rel, len(baseInv.docs), len(headInv.docs))
 		}
-		for _, ao := range activeOps {
-			if opMatched, opCap := openAPIDocProfilesMatch(ao.bOp.docProfiles, ao.hOp.docProfiles, ao.key.isOpenAPI3); !opMatched && !opCap {
-				if ao.baseUnresolvedPar > 0 {
-					return fmt.Sprintf("%s dropped or migrated parameter(s) on %s instead of resolving and constraining them in place during remediation", rel, ao.opLabel)
+		if len(baseInv.docs) <= maxOpenAPIDocProfilesPerOp && len(headInv.docs) <= maxOpenAPIDocProfilesPerOp {
+			diagWorkLeft := maxOpenAPIDiagMatchWork
+			for _, ao := range activeOps {
+				opMatched, opCap := openAPIDocProfilesMatchWithBudget(ao.bOp.docProfiles, ao.hOp.docProfiles, ao.key.isOpenAPI3, &diagWorkLeft)
+				if opCap {
+					break
 				}
-				if ao.bOp.hasBodyFinding || ao.baseUnresolvedBody > 0 || ao.baseHasWeakParams {
-					return fmt.Sprintf("%s dropped or migrated request body or parameter schema on %s instead of constraining it in place during remediation", rel, ao.opLabel)
+				if !opMatched {
+					if ao.baseUnresolvedPar > 0 {
+						return fmt.Sprintf("%s dropped or migrated parameter(s) on %s instead of resolving and constraining them in place during remediation", rel, ao.opLabel)
+					}
+					if ao.bOp.hasBodyFinding || ao.baseUnresolvedBody > 0 || ao.baseHasWeakParams {
+						return fmt.Sprintf("%s dropped or migrated request body or parameter schema on %s instead of constraining it in place during remediation", rel, ao.opLabel)
+					}
+					return fmt.Sprintf("%s dropped or migrated strict request body or parameter schema on %s during remediation", rel, ao.opLabel)
 				}
-				return fmt.Sprintf("%s dropped or migrated strict request body or parameter schema on %s during remediation", rel, ao.opLabel)
 			}
 		}
 		return fmt.Sprintf("%s migrated or dropped OpenAPI/Swagger operations or contracts across documents during remediation", rel)
@@ -5612,6 +5619,7 @@ func verifyOpenAPIHardeningIdentity(rel string, baseBytes, headBytes []byte) str
 const (
 	maxOpenAPIDocProfilesPerOp = 64
 	maxOpenAPIDocMatchWork     = 250000
+	maxOpenAPIDiagMatchWork    = 16384
 )
 
 type openAPIServerKey struct {
@@ -5620,19 +5628,22 @@ type openAPIServerKey struct {
 }
 
 func openAPIServerIdentityCompatible(bServer, hServer string, isOpenAPI3 bool, bOwnerID int, baseServerOwners map[openAPIServerKey]map[int]bool) bool {
-	if bServer != "" {
-		return hServer == bServer
-	}
-	if hServer == "" {
+	if bServer == "" {
+		if hServer == "" || (isOpenAPI3 && hServer == "rel:/") {
+			return true
+		}
+		owners := baseServerOwners[openAPIServerKey{isOpenAPI3: isOpenAPI3, serverID: hServer}]
+		for ownerID := range owners {
+			if ownerID != bOwnerID {
+				return false
+			}
+		}
 		return true
 	}
-	owners := baseServerOwners[openAPIServerKey{isOpenAPI3: isOpenAPI3, serverID: hServer}]
-	for ownerID := range owners {
-		if ownerID != bOwnerID {
-			return false
-		}
+	if isOpenAPI3 && bServer == "rel:/" {
+		return hServer == "rel:/" || hServer == ""
 	}
-	return true
+	return hServer == bServer
 }
 
 func openAPIDocProfileCoversWithServers(bDoc, hDoc openAPIDocOpProfile, isOpenAPI3 bool, bOwnerID int, baseServerOwners map[openAPIServerKey]map[int]bool) bool {
@@ -5879,6 +5890,11 @@ func openAPIMatchBipartiteComponents(adj [][]int, nHead int) (matched bool, capE
 // forced-match peeling, and per-component Kuhn augmenting-path matching bounded by
 // maxOpenAPIDocProfilesPerOp (64) per ambiguous component and maxOpenAPIDocMatchWork overall.
 func openAPIDocProfilesMatch(baseDocs, headDocs []openAPIDocOpProfile, isOpenAPI3 bool) (matched bool, capExceeded bool) {
+	workLeft := maxOpenAPIDocMatchWork
+	return openAPIDocProfilesMatchWithBudget(baseDocs, headDocs, isOpenAPI3, &workLeft)
+}
+
+func openAPIDocProfilesMatchWithBudget(baseDocs, headDocs []openAPIDocOpProfile, isOpenAPI3 bool, workLeft *int) (matched bool, capExceeded bool) {
 	nBase := len(baseDocs)
 	nHead := len(headDocs)
 	if nBase == 0 {
@@ -5899,6 +5915,10 @@ func openAPIDocProfilesMatch(baseDocs, headDocs []openAPIDocOpProfile, isOpenAPI
 		baseServerOwners[sk][bi] = true
 	}
 	if nBase == 1 && nHead == 1 {
+		if *workLeft <= 0 {
+			return false, true
+		}
+		*workLeft--
 		return openAPIDocProfileCoversWithServers(baseDocs[0], headDocs[0], isOpenAPI3, 0, baseServerOwners), false
 	}
 	headByServer := make(map[string][]int, nHead)
@@ -5906,19 +5926,25 @@ func openAPIDocProfilesMatch(baseDocs, headDocs []openAPIDocOpProfile, isOpenAPI
 	for hi, hDoc := range headDocs {
 		allHead[hi] = hi
 		headByServer[hDoc.serverIdentity] = append(headByServer[hDoc.serverIdentity], hi)
+		if isOpenAPI3 && hDoc.serverIdentity == "" {
+			headByServer["rel:/"] = append(headByServer["rel:/"], hi)
+		}
 	}
-	work := 0
 	adj := make([][]int, nBase)
 	for bi := 0; bi < nBase; bi++ {
 		cands := allHead
 		if baseDocs[bi].serverIdentity != "" {
 			cands = headByServer[baseDocs[bi].serverIdentity]
 		}
+		if len(cands) == 0 {
+			return false, false
+		}
+		if len(cands) > *workLeft {
+			*workLeft = 0
+			return false, true
+		}
 		for _, hi := range cands {
-			work++
-			if work > maxOpenAPIDocMatchWork {
-				return false, true
-			}
+			*workLeft--
 			if openAPIDocProfileCoversWithServers(baseDocs[bi], headDocs[hi], isOpenAPI3, bi, baseServerOwners) {
 				adj[bi] = append(adj[bi], hi)
 			}
@@ -6048,6 +6074,9 @@ func openAPIDocsMatch(baseDocs, headDocs []openAPIDocInventory) (matched bool, c
 			if hOp.serverIdentity != "" {
 				sk := openAPIOpServerKey{opKey: opKey, serverID: hOp.serverIdentity}
 				headByOpServer[sk] = append(headByOpServer[sk], hi)
+			} else if hDoc.isOpenAPI3 {
+				sk := openAPIOpServerKey{opKey: opKey, serverID: "rel:/"}
+				headByOpServer[sk] = append(headByOpServer[sk], hi)
 			}
 			pk := openAPIUnresolvedPathKey{isOpenAPI3: hDoc.isOpenAPI3, path: opKey.path}
 			if !seenPaths[pk] {
@@ -6057,8 +6086,7 @@ func openAPIDocsMatch(baseDocs, headDocs []openAPIDocInventory) (matched bool, c
 		}
 	}
 
-	work := 0
-	adj := make([][]int, nBase)
+	candsByBase := make([][]int, nBase)
 	for bi, bEntry := range relevantBase {
 		bDoc := bEntry.doc
 		var cands []int
@@ -6081,7 +6109,14 @@ func openAPIDocsMatch(baseDocs, headDocs []openAPIDocInventory) (matched bool, c
 		if !hasCands || len(cands) == 0 {
 			return false, false
 		}
-		for _, hi := range cands {
+		candsByBase[bi] = cands
+	}
+
+	work := 0
+	adj := make([][]int, nBase)
+	for bi, bEntry := range relevantBase {
+		bDoc := bEntry.doc
+		for _, hi := range candsByBase[bi] {
 			work++
 			if work > maxOpenAPIDocMatchWork {
 				return false, true
