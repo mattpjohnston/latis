@@ -696,5 +696,64 @@ paths:
 		if msg := scanner.VerifyFileRemediation("api/e2e_l19_b18_bad_body_loc_fixed.yaml", []byte(sw2BadBodyLocBase), []byte(sw2BadBodyLocFixed), apiRules, pol); msg != "" {
 			t.Fatalf("expected E2E acceptance when fixing `in: \"body \"` to `in: body` with strict schema, got: %s", msg)
 		}
+
+		// Loop 16 B18 E2E: Malformed `in: "body "` MUST reject substitution with a query parameter.
+		const sw2BadBodyLocToQuery = `swagger: "2.0"
+host: api.example.com
+schemes: [https]
+security: [{ apiKey: [] }]
+paths:
+  /orders:
+    post:
+      parameters:
+        - name: page
+          in: query
+          type: integer
+      responses:
+        "200": { description: ok }
+`
+		if msg := scanner.VerifyFileRemediation("api/e2e_l16_b18_body_to_query.yaml", []byte(sw2BadBodyLocBase), []byte(sw2BadBodyLocToQuery), apiRules, pol); msg == "" {
+			t.Fatal("expected E2E rejection when replacing Swagger `in: \"body \"` with `{name: page, in: query}`")
+		}
+
+		// Loop 16 B15 E2E: Fixed singleton non-default port `8443` with open-ended path `{market}`
+		// MUST accept HTTPS upgrade while `"80"` still rejects.
+		const fixedPort8443Base = `openapi: "3.0.3"
+servers:
+  - url: "http://api.example.test:{p}/{market}"
+    variables:
+      p: { default: "8443", enum: ["8443"] }
+      market: { default: west }
+security: [{ oauth: [] }]
+paths:
+  /orders:
+    get:
+      parameters:
+        - name: sku
+          in: query
+          schema: {}
+      responses:
+        "200": { description: ok }
+`
+		const fixedPort8443Head = `openapi: "3.0.3"
+servers:
+  - url: "https://api.example.test:{p}/{market}"
+    variables:
+      p: { default: "8443", enum: ["8443"] }
+      market: { default: west }
+security: [{ oauth: [] }]
+paths:
+  /orders:
+    get:
+      parameters:
+        - name: sku
+          in: query
+          schema: { type: string, minLength: 1, maxLength: 32 }
+      responses:
+        "200": { description: ok }
+`
+		if msg := scanner.VerifyFileRemediation("api/e2e_l16_b15_port_8443.yaml", []byte(fixedPort8443Base), []byte(fixedPort8443Head), apiRules, pol); msg != "" {
+			t.Fatalf("expected E2E acceptance for fixed non-default port 8443 HTTPS upgrade, got: %s", msg)
+		}
 	})
 }

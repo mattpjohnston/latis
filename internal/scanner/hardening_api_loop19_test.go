@@ -1473,5 +1473,338 @@ paths:
 		if len(fpOAS3QuotedLoc.Findings) == 0 || fpOAS3QuotedLoc.Hardening.HasStrictAPISchema {
 			t.Fatalf("expected OAS 3 `in: \"query \"` to emit finding and withhold strict credit, got findings=%+v state=%+v", fpOAS3QuotedLoc.Findings, fpOAS3QuotedLoc.Hardening)
 		}
+
+		// Loop 16 B18: whitespace-malformed parameter locations MUST retain their recoverable
+		// `(trimmed-in, exact-name)` obligation so unrelated parameter substitutions fail closed.
+		const oas3BadQueryLocBase = `openapi: "3.0.3"
+servers:
+  - url: https://api.example.test
+security: [{ oauth: [] }]
+paths:
+  /items:
+    get:
+      parameters:
+        - name: sku
+          in: "query "
+          required: true
+          schema: {}
+      responses:
+        "200": { description: ok }
+`
+		const oas3BadQueryLocSubst = `openapi: "3.0.3"
+servers:
+  - url: https://api.example.test
+security: [{ oauth: [] }]
+paths:
+  /items:
+    get:
+      parameters:
+        - name: unrelated
+          in: query
+          required: true
+          schema: { type: integer }
+      responses:
+        "200": { description: ok }
+`
+		const oas3BadQueryLocWrongIn = `openapi: "3.0.3"
+servers:
+  - url: https://api.example.test
+security: [{ oauth: [] }]
+paths:
+  /items:
+    get:
+      parameters:
+        - name: sku
+          in: header
+          required: true
+          schema: { type: integer }
+      responses:
+        "200": { description: ok }
+`
+		const oas3BadQueryLocFixed = `openapi: "3.0.3"
+servers:
+  - url: https://api.example.test
+security: [{ oauth: [] }]
+paths:
+  /items:
+    get:
+      parameters:
+        - name: sku
+          in: query
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 32 }
+      responses:
+        "200": { description: ok }
+`
+		if msg := VerifyFileRemediation("api/loop16_b18_oas3_subst.yaml", []byte(oas3BadQueryLocBase), []byte(oas3BadQueryLocSubst), rules, pol); msg == "" {
+			t.Fatal("expected replacing OAS 3 `{name: sku, in: \"query \"}` with `{name: unrelated, in: query}` to be rejected")
+		}
+		if msg := VerifyFileRemediation("api/loop16_b18_oas3_wrong_in.yaml", []byte(oas3BadQueryLocBase), []byte(oas3BadQueryLocWrongIn), rules, pol); msg == "" {
+			t.Fatal("expected changing OAS 3 `{name: sku, in: \"query \"}` to `in: header` to be rejected")
+		}
+		if msg := VerifyFileRemediation("api/loop16_b18_oas3_fixed.yaml", []byte(oas3BadQueryLocBase), []byte(oas3BadQueryLocFixed), rules, pol); msg != "" {
+			t.Fatalf("expected fixing OAS 3 `{name: sku, in: \"query \"}` in place to pass, got: %s", msg)
+		}
+
+		// Swagger 2.0 `{name: data, in: "body ", schema: {}}` MUST reject substitution with a query
+		// param or a differently-named body param while accepting in-place repair.
+		const sw2BadBodyBase = `swagger: "2.0"
+host: api.example.com
+schemes: [http]
+security: [{ apiKey: [] }]
+paths:
+  /orders:
+    post:
+      parameters:
+        - name: data
+          in: "body "
+          schema: {}
+      responses:
+        "200": { description: ok }
+`
+		const sw2BadBodyToQuery = `swagger: "2.0"
+host: api.example.com
+schemes: [https]
+security: [{ apiKey: [] }]
+paths:
+  /orders:
+    post:
+      parameters:
+        - name: page
+          in: query
+          type: integer
+      responses:
+        "200": { description: ok }
+`
+		const sw2BadBodyToOtherBody = `swagger: "2.0"
+host: api.example.com
+schemes: [https]
+security: [{ apiKey: [] }]
+paths:
+  /orders:
+    post:
+      parameters:
+        - name: other
+          in: body
+          schema:
+            type: object
+            additionalProperties: false
+            properties:
+              id: { type: integer }
+      responses:
+        "200": { description: ok }
+`
+		const sw2BadBodyFixed = `swagger: "2.0"
+host: api.example.com
+schemes: [https]
+security: [{ apiKey: [] }]
+paths:
+  /orders:
+    post:
+      parameters:
+        - name: data
+          in: body
+          schema:
+            type: object
+            additionalProperties: false
+            properties:
+              id: { type: integer }
+      responses:
+        "200": { description: ok }
+`
+		if msg := VerifyFileRemediation("api/loop16_b18_sw2_to_query.yaml", []byte(sw2BadBodyBase), []byte(sw2BadBodyToQuery), rules, pol); msg == "" {
+			t.Fatal("expected replacing Swagger `{name: data, in: \"body \"}` with `{name: page, in: query}` to be rejected")
+		}
+		if msg := VerifyFileRemediation("api/loop16_b18_sw2_other_body.yaml", []byte(sw2BadBodyBase), []byte(sw2BadBodyToOtherBody), rules, pol); msg == "" {
+			t.Fatal("expected replacing Swagger `{name: data, in: \"body \"}` with `{name: other, in: body}` to be rejected")
+		}
+		if msg := VerifyFileRemediation("api/loop16_b18_sw2_fixed.yaml", []byte(sw2BadBodyBase), []byte(sw2BadBodyFixed), rules, pol); msg != "" {
+			t.Fatalf("expected fixing Swagger `{name: data, in: \"body \"}` in place to pass, got: %s", msg)
+		}
+
+		// Swagger 2.0 non-body `{name: sku, in: "query "}` MUST also reject unrelated substitution.
+		const sw2BadQueryBase = `swagger: "2.0"
+host: api.example.com
+schemes: [https]
+security: [{ apiKey: [] }]
+paths:
+  /items:
+    get:
+      parameters:
+        - name: sku
+          in: "query "
+          type: string
+      responses:
+        "200": { description: ok }
+`
+		const sw2BadQuerySubst = `swagger: "2.0"
+host: api.example.com
+schemes: [https]
+security: [{ apiKey: [] }]
+paths:
+  /items:
+    get:
+      parameters:
+        - name: unrelated
+          in: query
+          type: string
+      responses:
+        "200": { description: ok }
+`
+		const sw2BadQueryFixed = `swagger: "2.0"
+host: api.example.com
+schemes: [https]
+security: [{ apiKey: [] }]
+paths:
+  /items:
+    get:
+      parameters:
+        - name: sku
+          in: query
+          type: string
+      responses:
+        "200": { description: ok }
+`
+		if msg := VerifyFileRemediation("api/loop16_b18_sw2_query_subst.yaml", []byte(sw2BadQueryBase), []byte(sw2BadQuerySubst), rules, pol); msg == "" {
+			t.Fatal("expected replacing Swagger `{name: sku, in: \"query \"}` with `unrelated` to be rejected")
+		}
+		if msg := VerifyFileRemediation("api/loop16_b18_sw2_query_fixed.yaml", []byte(sw2BadQueryBase), []byte(sw2BadQueryFixed), rules, pol); msg != "" {
+			t.Fatalf("expected fixing Swagger `{name: sku, in: \"query \"}` in place to pass, got: %s", msg)
+		}
+	})
+
+	t.Run("loop16_b15_singleton_fixed_port_and_cached_colon_check", func(t *testing.T) {
+		mkSpec := func(scheme, portVarDef, schema string) []byte {
+			return []byte(fmt.Sprintf(`openapi: "3.0.3"
+servers:
+  - url: "%s://api.example.test:{p}/{market}"
+    variables:
+      p:
+%s      market:
+        default: west
+security: [{ oauth: [] }]
+paths:
+  /items:
+    get:
+      parameters:
+        - name: sku
+          in: query
+          schema: %s
+      responses:
+        "200": { description: ok }
+`, scheme, portVarDef, schema))
+		}
+		const strictSchema = `{ type: string, minLength: 1, maxLength: 32 }`
+
+		// Fixed non-default singleton enum port "8443" (and multi-value non-default ["8443","8444"])
+		// MUST allow valid HTTP->HTTPS upgrade even with open-ended `{market}`.
+		for _, tc := range []struct {
+			name   string
+			varDef string
+		}{
+			{"singleton_8443", "        default: \"8443\"\n        enum: [\"8443\"]\n"},
+			{"multi_nondefault_8443_8444", "        default: \"8443\"\n        enum: [\"8443\", \"8444\"]\n"},
+		} {
+			t.Run("accept_"+tc.name, func(t *testing.T) {
+				base := mkSpec("http", tc.varDef, "{}")
+				head := mkSpec("https", tc.varDef, strictSchema)
+				if msg := VerifyFileRemediation("api/loop16_b15_"+tc.name+".yaml", base, head, rules, pol); msg != "" {
+					t.Fatalf("expected HTTPS upgrade for %s to pass, got: %s", tc.name, msg)
+				}
+			})
+		}
+
+		// Default-port enums ("80", "443", mixed ["80","8443"]) and open-ended port variables
+		// MUST remain scheme-sensitive and reject HTTP->HTTPS upgrade retaining `{p}`.
+		for _, tc := range []struct {
+			name   string
+			varDef string
+		}{
+			{"singleton_80", "        default: \"80\"\n        enum: [\"80\"]\n"},
+			{"singleton_443", "        default: \"443\"\n        enum: [\"443\"]\n"},
+			{"mixed_80_8443", "        default: \"80\"\n        enum: [\"80\", \"8443\"]\n"},
+			{"open_ended_8443", "        default: \"8443\"\n"},
+			{"open_ended_80", "        default: \"80\"\n"},
+		} {
+			t.Run("reject_"+tc.name, func(t *testing.T) {
+				base := mkSpec("http", tc.varDef, "{}")
+				head := mkSpec("https", tc.varDef, strictSchema)
+				if msg := VerifyFileRemediation("api/loop16_b15_"+tc.name+".yaml", base, head, rules, pol); msg == "" {
+					t.Fatalf("expected HTTPS upgrade for %s to be rejected", tc.name)
+				}
+			})
+		}
+
+		// Literal HTTP `:80` removal with open-ended `{market}` MUST still pass.
+		litBase := []byte(`openapi: "3.0.3"
+servers:
+  - url: "http://api.example.test:80/{market}"
+    variables:
+      market: { default: west }
+security: [{ oauth: [] }]
+paths:
+  /items:
+    get:
+      parameters:
+        - name: sku
+          in: query
+          schema: {}
+      responses:
+        "200": { description: ok }
+`)
+		litHead := []byte(`openapi: "3.0.3"
+servers:
+  - url: "https://api.example.test/{market}"
+    variables:
+      market: { default: west }
+security: [{ oauth: [] }]
+paths:
+  /items:
+    get:
+      parameters:
+        - name: sku
+          in: query
+          schema: { type: string, minLength: 1, maxLength: 32 }
+      responses:
+        "200": { description: ok }
+`)
+		if msg := VerifyFileRemediation("api/loop16_b15_lit_80_removed.yaml", litBase, litHead, rules, pol); msg != "" {
+			t.Fatalf("expected literal HTTP :80 removal on HTTPS upgrade to pass, got: %s", msg)
+		}
+
+		// Cached per-variable colon check prevents quadratic CPU growth when `{h}` is repeated
+		// N times with N distinct colon-free enum values.
+		const nCPU = 2048
+		var vals strings.Builder
+		for i := 0; i < nCPU; i++ {
+			fmt.Fprintf(&vals, "          - h%d\n", i)
+		}
+		cpuBase := []byte(fmt.Sprintf(`openapi: "3.0.3"
+servers:
+  - url: "https://%s.example.test"
+    variables:
+      h:
+        default: h0
+        enum:
+%s  - url: "https://fixed.example.test"
+security: [{ oauth: [] }]
+paths:
+  /items:
+    get:
+      parameters:
+        - name: sku
+          in: query
+          schema: {}
+      responses:
+        "200": { description: ok }
+`, strings.Repeat("{h}", nCPU), vals.String()))
+		cpuHead := []byte(strings.Replace(string(cpuBase), "schema: {}", "schema: "+strictSchema, 1))
+		start := time.Now()
+		if msg := VerifyFileRemediation("api/loop16_b15_cpu_linear.yaml", cpuBase, cpuHead, rules, pol); msg != "" {
+			t.Fatalf("expected repeated-var linear CPU fixture to pass, got: %s", msg)
+		}
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("expected cached colon check to run quickly for N=%d, took %v", nCPU, elapsed)
+		}
 	})
 }

@@ -5729,6 +5729,11 @@ func openAPIDocProfileCoversWithServers(bDoc, hDoc openAPIDocOpProfile, isOpenAP
 	if bDoc.hasBody && (!hDoc.hasBody || hDoc.hasBodyFinding || hEffectiveBodies == 0) {
 		return false
 	}
+	for bk := range bDoc.recoverableWeakBodyKeys {
+		if hDoc.hasBodyFinding || !hDoc.strictSwaggerBodyKeys[bk] {
+			return false
+		}
+	}
 	if bUnresParams > 0 {
 		if hDoc.hasBodyFinding {
 			return false

@@ -815,4 +815,213 @@ frontend pub
 			t.Fatalf("nit1 evalAnyPriorBound shadowed: expected rejected, got findings=%+v state=%+v", fpPBShadow.Findings, fpPBShadow.Hardening)
 		}
 	})
+
+	t.Run("loop16_b8_set_path_query_prefix_and_b14_shared_table_and_prefix_budget", func(t *testing.T) {
+		// B8: literal `set-path /x?a=b` guarantees runtime query is `a=b` or `a=b?...`.
+		b8Rejected := map[string]string{
+			"impossible_exact_query_c_eq_d": `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request deny if { query -m str c=d }
+  http-request set-path /x?a=b
+  http-request deny deny_status 429 if { query -m str c=d } { sc_http_req_rate(0) gt 10 }
+`,
+			"impossible_adjacent_exact_query_a_eq_b2": `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request set-path /x?a=b
+  http-request deny deny_status 429 if { query -m str a=b2 } { sc_http_req_rate(0) gt 10 }
+`,
+			"impossible_default_match_query_c_eq_d": `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request set-path /x?a=b
+  http-request deny deny_status 429 if { query c=d } { sc_http_req_rate(0) gt 10 }
+`,
+			"guaranteed_true_allow_beg_a_eq_b": `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request set-path /x?a=b
+  http-request allow if { query -m beg a=b }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+		}
+		for name, cfg := range b8Rejected {
+			t.Run("b8_bad_"+name, func(t *testing.T) {
+				fp, _ := scanner.ScanFileBytes("haproxy/l16_"+name+".cfg", []byte(cfg), pol, nil)
+				if got := loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF); got != 1 || fp.Hardening.HasWAFOrRateLimit {
+					t.Fatalf("b8 %s: expected rejected (1 finding, HasWAF=false), got findings=%+v state=%+v", name, fp.Findings, fp.Hardening)
+				}
+			})
+		}
+
+		b8Credited := map[string]string{
+			"feasible_exact_a_eq_b": `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request deny if { query -m str a=b }
+  http-request set-path /x?a=b
+  http-request deny deny_status 429 if { query -m str a=b } { sc_http_req_rate(0) gt 10 }
+`,
+			"feasible_retained_suffix_a_eq_b_q_x": `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request set-path /x?a=b
+  http-request deny deny_status 429 if { query -m str a=b?x=1 } { sc_http_req_rate(0) gt 10 }
+`,
+			"subsequent_set_query_clears_prefix": `
+frontend pub
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request set-path /x?a=b
+  http-request set-query c=d
+  http-request deny deny_status 429 if { query -m str c=d } { sc_http_req_rate(0) gt 10 }
+`,
+		}
+		for name, cfg := range b8Credited {
+			t.Run("b8_good_"+name, func(t *testing.T) {
+				fp, _ := scanner.ScanFileBytes("haproxy/l16_"+name+".cfg", []byte(cfg), pol, nil)
+				if got := loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF); got != 0 || !fp.Hardening.HasWAFOrRateLimit {
+					t.Fatalf("b8 %s: expected credited (0 findings, HasWAF=true), got findings=%+v state=%+v", name, fp.Findings, fp.Hardening)
+				}
+			})
+		}
+
+		// B14 (prefix budget): 256, 350, and 512 conditional track-sc0 rules before
+		// `allow if { src_conn_rate(shop) eq 0 }` must not exhaust SAT prep budget.
+		for _, n := range []int{256, 350, 512} {
+			t.Run(fmt.Sprintf("b14_prefix_budget_%d", n), func(t *testing.T) {
+				var sb strings.Builder
+				sb.WriteString("frontend shop\n")
+				sb.WriteString("  bind *:80\n")
+				sb.WriteString("  stick-table type ip size 100k expire 30s store http_req_rate(5s)\n")
+				for i := 0; i < n; i++ {
+					fmt.Fprintf(&sb, "  http-request track-sc0 src if { path /item%d }\n", i)
+				}
+				sb.WriteString("  http-request allow if { src_conn_rate(shop) eq 0 }\n")
+				sb.WriteString("  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n")
+				fp, _ := scanner.ScanFileBytes(fmt.Sprintf("haproxy/l16_prefix_%d.cfg", n), []byte(sb.String()), pol, nil)
+				if got := loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF); got != 0 || !fp.Hardening.HasWAFOrRateLimit {
+					t.Fatalf("b14 prefix n=%d: expected credited (0 findings, HasWAF=true), got findings=%+v state=%+v", n, fp.Findings, fp.Hardening)
+				}
+			})
+		}
+
+		// B14 (shared stick-table across frontends): another frontend writing to `spare`
+		// makes `spare` conditionally populated in both declaration orders and for both
+		// `src_conn_rate(spare)` and `sc_conn_rate(0,spare)`.
+		sharedGood := map[string]string{
+			"seed_before_shop_src_conn_rate": `
+backend spare
+  stick-table type ip size 100k expire 30s store http_req_rate(5s)
+
+frontend seed
+  bind 127.0.0.1:8081
+  http-request track-sc0 src table spare
+
+frontend shop
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request allow if { src_conn_rate(spare) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+			"shop_before_seed_src_conn_rate": `
+frontend shop
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request allow if { src_conn_rate(spare) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+
+frontend seed
+  bind 127.0.0.1:8081
+  http-request track-sc0 src table spare
+
+backend spare
+  stick-table type ip size 100k expire 30s store http_req_rate(5s)
+`,
+			"shop_before_seed_sc_conn_rate": `
+frontend shop
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request allow if { sc_conn_rate(0,spare) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+
+frontend seed
+  bind 127.0.0.1:8081
+  http-request track-sc0 src table spare
+
+backend spare
+  stick-table type ip size 100k expire 30s store http_req_rate(5s)
+`,
+			"seed_via_routed_backend": `
+backend spare
+  stick-table type ip size 100k expire 30s store http_req_rate(5s)
+
+backend seed_be
+  http-request track-sc0 src table spare
+
+frontend seed
+  bind 127.0.0.1:8081
+  default_backend seed_be
+
+frontend shop
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request allow if { src_conn_rate(spare) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+		}
+		for name, cfg := range sharedGood {
+			t.Run("b14_shared_good_"+name, func(t *testing.T) {
+				fp, _ := scanner.ScanFileBytes("haproxy/l16_shared_"+name+".cfg", []byte(cfg), pol, nil)
+				if got := loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF); got != 0 || !fp.Hardening.HasWAFOrRateLimit {
+					t.Fatalf("b14 shared %s: expected credited (0 findings, HasWAF=true), got findings=%+v state=%+v", name, fp.Findings, fp.Hardening)
+				}
+			})
+		}
+
+		sharedBad := map[string]string{
+			"dead_seed_cannot_populate_spare": `
+backend spare
+  stick-table type ip size 100k expire 30s store http_req_rate(5s)
+
+frontend seed
+  bind 127.0.0.1:8081
+  http-request deny
+  http-request track-sc0 src table spare
+
+frontend shop
+  bind *:80
+  stick-table type ip size 100k expire 30s store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request allow if { src_conn_rate(spare) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`,
+		}
+		for name, cfg := range sharedBad {
+			t.Run("b14_shared_bad_"+name, func(t *testing.T) {
+				fp, _ := scanner.ScanFileBytes("haproxy/l16_shared_"+name+".cfg", []byte(cfg), pol, nil)
+				if got := loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF); got != 1 || fp.Hardening.HasWAFOrRateLimit {
+					t.Fatalf("b14 shared %s: expected rejected (1 finding, HasWAF=false), got findings=%+v state=%+v", name, fp.Findings, fp.Hardening)
+				}
+			})
+		}
+	})
 }

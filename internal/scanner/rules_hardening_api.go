@@ -1415,18 +1415,21 @@ func inspectOpenAPI3RequestBody(relPath string, root *yaml.Node, isOpenAPI31 boo
 }
 
 type swagger2EffectiveParam struct {
-	isPathLevel   bool
-	listIdx       int
-	elemIdx       int
-	rawElem       *yaml.Node
-	param         *yaml.Node
-	unresolvedRef string
-	isInvalidList bool
-	isUnresolved  bool
-	isMalformed   bool
-	isBody        bool
-	paramKey      string
-	hasKey        bool
+	isPathLevel       bool
+	listIdx           int
+	elemIdx           int
+	rawElem           *yaml.Node
+	param             *yaml.Node
+	unresolvedRef     string
+	isInvalidList     bool
+	isUnresolved      bool
+	isMalformed       bool
+	isBody            bool
+	paramKey          string
+	hasKey            bool
+	recoverableKey    string
+	hasRecoverableKey bool
+	recoverableIsBody bool
 }
 
 // collectSwagger2EffectiveParams computes the effective Swagger 2.0 parameter list for a
@@ -1476,7 +1479,7 @@ func collectSwagger2EffectiveParams(root, opNode *yaml.Node, pathItems []*yaml.N
 					})
 					continue
 				}
-				pk, hasKey := openAPIParamIdentityKey(param, false)
+				pk, recLoc, hasKey, recoverable := openAPIParamIdentityKeyWithRecovery(param, false)
 				if isPathLevel && hasKey && opOverriddenKeys[pk] {
 					// Swagger 2.0: operation-level parameter with same (in, name) overrides path-level parameter.
 					continue
@@ -1492,14 +1495,17 @@ func collectSwagger2EffectiveParams(root, opNode *yaml.Node, pathItems []*yaml.N
 					}
 				}
 				out = append(out, swagger2EffectiveParam{
-					isPathLevel: isPathLevel,
-					listIdx:     listIdx,
-					elemIdx:     idx,
-					rawElem:     elem,
-					param:       param,
-					isBody:      isBody,
-					paramKey:    pk,
-					hasKey:      hasKey,
+					isPathLevel:       isPathLevel,
+					listIdx:           listIdx,
+					elemIdx:           idx,
+					rawElem:           elem,
+					param:             param,
+					isBody:            isBody,
+					paramKey:          pk,
+					hasKey:            hasKey,
+					recoverableKey:    pk,
+					hasRecoverableKey: recoverable && pk != "",
+					recoverableIsBody: recoverable && recLoc == "body",
 				})
 			}
 		}
@@ -3068,6 +3074,8 @@ type openAPIDocOpProfile struct {
 	opUnresolvedParams           int
 	strictParams                 map[string]bool
 	weakParams                   map[string]bool
+	strictSwaggerBodyKeys        map[string]bool
+	recoverableWeakBodyKeys      map[string]bool
 }
 
 type openAPIDocInventory struct {
@@ -3124,42 +3132,58 @@ func rawJSONOpenAPIKind(stripped []byte) (isOpenAPI, isOpenAPI3 bool) {
 	return false, false
 }
 
-func parseValidOpenAPIParamLocation(node *yaml.Node, isOpenAPI3 bool) (string, bool) {
+func parseRecoverableOpenAPIParamLocation(node *yaml.Node, isOpenAPI3 bool) (loc string, exactValid bool, recoverable bool) {
 	s, ok := yamlRawStringScalar(node)
-	if !ok || s != strings.TrimSpace(s) {
-		return "", false
+	if !ok {
+		return "", false, false
 	}
-	lower := strings.ToLower(s)
+	trimmed := strings.TrimSpace(s)
+	lower := strings.ToLower(trimmed)
+	valid := false
 	switch lower {
 	case "query", "header", "path":
-		return lower, true
+		valid = true
 	case "cookie":
-		return lower, isOpenAPI3
+		valid = isOpenAPI3
 	case "body", "formdata":
-		return lower, !isOpenAPI3
-	default:
-		return "", false
+		valid = !isOpenAPI3
 	}
+	if !valid {
+		return "", false, false
+	}
+	if s == trimmed {
+		return lower, true, false
+	}
+	return lower, false, true
 }
 
-func openAPIParamIdentityKey(param *yaml.Node, isOpenAPI3 bool) (string, bool) {
+func parseValidOpenAPIParamLocation(node *yaml.Node, isOpenAPI3 bool) (string, bool) {
+	loc, exactValid, _ := parseRecoverableOpenAPIParamLocation(node, isOpenAPI3)
+	return loc, exactValid
+}
+
+func openAPIParamIdentityKeyWithRecovery(param *yaml.Node, isOpenAPI3 bool) (key, loc string, exactValid, recoverable bool) {
 	if param == nil || param.Kind != yaml.MappingNode {
-		return "", false
+		return "", "", false, false
 	}
 	inNodes := yamlMappingValuesExact(param, "in")
 	if len(inNodes) == 0 {
-		return "", false
+		return "", "", false, false
 	}
 	var inVal string
+	allExact := true
 	for _, n := range inNodes {
-		loc, ok := parseValidOpenAPIParamLocation(n, isOpenAPI3)
-		if !ok {
-			return "", false
+		parsedLoc, ex, rec := parseRecoverableOpenAPIParamLocation(n, isOpenAPI3)
+		if !ex && !rec {
+			return "", "", false, false
+		}
+		if !ex {
+			allExact = false
 		}
 		if inVal == "" {
-			inVal = loc
-		} else if inVal != loc {
-			return "", false
+			inVal = parsedLoc
+		} else if inVal != parsedLoc {
+			return "", "", false, false
 		}
 	}
 	var nameVal string
@@ -3169,10 +3193,18 @@ func openAPIParamIdentityKey(param *yaml.Node, isOpenAPI3 bool) (string, bool) {
 			break
 		}
 	}
-	if inVal == "" || nameVal == "" {
-		return "", false
+	if inVal == "" {
+		return "", "", false, false
 	}
-	return inVal + ":" + nameVal, true
+	if nameVal == "" {
+		return "", inVal, false, !allExact
+	}
+	return inVal + ":" + nameVal, inVal, allExact, !allExact
+}
+
+func openAPIParamIdentityKey(param *yaml.Node, isOpenAPI3 bool) (string, bool) {
+	pk, _, exactValid, _ := openAPIParamIdentityKeyWithRecovery(param, isOpenAPI3)
+	return pk, exactValid
 }
 
 func openAPI3ParamIdentityKey(param *yaml.Node) (string, bool) {
@@ -3233,14 +3265,19 @@ func inspectOpenAPI3ParamListForInventory(root, params *yaml.Node, isOpenAPI31 b
 			unresolvedCount++
 			continue
 		}
-		pk, hasKey := openAPI3ParamIdentityKey(param)
+		pk, _, hasKey, recoverable := openAPIParamIdentityKeyWithRecovery(param, true)
 		if !hasKey {
 			hasAnyFinding = true
-			unresolvedCount++
+			if recoverable && pk != "" {
+				weakKeys[pk] = true
+				delete(strictKeys, pk)
+			} else {
+				unresolvedCount++
+			}
 		}
 		if openAPI3ParamHasFinding(root, param, isOpenAPI31, budget) {
 			hasAnyFinding = true
-			if hasKey {
+			if hasKey || (recoverable && pk != "") {
 				weakKeys[pk] = true
 				delete(strictKeys, pk)
 			}
@@ -3274,6 +3311,7 @@ type openAPIDocOpAccum struct {
 	docOpUnnamedBodies         int
 	strictParams               map[string]bool
 	weakParams                 map[string]bool
+	recoverableWeakBodyKeys    map[string]bool
 }
 
 func inspectOpenAPI3OpRequestBodiesForInventory(root, op *yaml.Node, isOpenAPI31 bool, acc *openAPIDocOpAccum, budget *openAPISchemaWalkBudget) {
@@ -3389,10 +3427,36 @@ func inspectSwagger2OpBodyParamsForInventory(root, op *yaml.Node, pathItems []*y
 			continue
 		}
 		if !ep.isBody {
-			if !ep.hasKey {
+			switch {
+			case ep.hasKey:
+				if !acc.weakParams[ep.paramKey] {
+					acc.strictParams[ep.paramKey] = true
+				}
+			case ep.recoverableIsBody:
+				// Retain a whitespace-malformed `in: "body "` as a non-strict body
+				// obligation so remediation must repair and constrain it in place
+				// rather than substituting an unrelated parameter.
+				lc := ensureList(ep.listIdx, ep.isPathLevel)
+				lc.bodies++
+				acc.docHasBody = true
+				entry.hasAnyFinding = true
+				entry.hasBodyFinding = true
+				acc.docHasBodyFinding = true
+				if ep.hasRecoverableKey {
+					lc.bodyNames[ep.recoverableKey]++
+					if acc.recoverableWeakBodyKeys == nil {
+						acc.recoverableWeakBodyKeys = make(map[string]bool)
+					}
+					acc.recoverableWeakBodyKeys[ep.recoverableKey] = true
+				} else {
+					lc.unnamedBodies++
+				}
+			case ep.hasRecoverableKey:
+				entry.hasAnyFinding = true
+				acc.weakParams[ep.recoverableKey] = true
+				delete(acc.strictParams, ep.recoverableKey)
+			default:
 				addUnres(ep.isPathLevel)
-			} else {
-				acc.strictParams[ep.paramKey] = true
 			}
 			continue
 		}
@@ -3405,11 +3469,19 @@ func inspectSwagger2OpBodyParamsForInventory(root, op *yaml.Node, pathItems []*y
 		acc.docHasBody = true
 		bodyStrict := true
 		if !ep.hasKey {
-			lc.unnamedBodies++
 			bodyStrict = false
 			entry.hasAnyFinding = true
 			entry.hasBodyFinding = true
 			acc.docHasBodyFinding = true
+			if ep.hasRecoverableKey {
+				lc.bodyNames[ep.recoverableKey]++
+				if acc.recoverableWeakBodyKeys == nil {
+					acc.recoverableWeakBodyKeys = make(map[string]bool)
+				}
+				acc.recoverableWeakBodyKeys[ep.recoverableKey] = true
+			} else {
+				lc.unnamedBodies++
+			}
 		} else {
 			lc.bodyNames[ep.paramKey]++
 		}
@@ -3802,9 +3874,17 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 			}
 			effectiveSwaggerBodies := acc.docOpUnnamedBodies + acc.docPathUnnamedBodies
 			effectiveStrictSwaggerBodies := 0
+			var strictSwaggerBodyKeys map[string]bool
 			for pk, cnt := range acc.docOpBodyNames {
 				effectiveSwaggerBodies += cnt
-				effectiveStrictSwaggerBodies += acc.docStrictOpBodyNames[pk]
+				strictCnt := acc.docStrictOpBodyNames[pk]
+				effectiveStrictSwaggerBodies += strictCnt
+				if strictCnt > 0 && !acc.recoverableWeakBodyKeys[pk] {
+					if strictSwaggerBodyKeys == nil {
+						strictSwaggerBodyKeys = make(map[string]bool)
+					}
+					strictSwaggerBodyKeys[pk] = true
+				}
 			}
 			for pk, cnt := range acc.docPathBodyNames {
 				if acc.docOpBodyNames[pk] > 0 {
@@ -3812,7 +3892,14 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 					continue
 				}
 				effectiveSwaggerBodies += cnt
-				effectiveStrictSwaggerBodies += acc.docStrictPathBodyNames[pk]
+				strictCnt := acc.docStrictPathBodyNames[pk]
+				effectiveStrictSwaggerBodies += strictCnt
+				if strictCnt > 0 && !acc.recoverableWeakBodyKeys[pk] {
+					if strictSwaggerBodyKeys == nil {
+						strictSwaggerBodyKeys = make(map[string]bool)
+					}
+					strictSwaggerBodyKeys[pk] = true
+				}
 			}
 			if effectiveSwaggerBodies > 0 {
 				entry.swaggerBodySchemas += effectiveSwaggerBodies
@@ -3870,6 +3957,8 @@ func extractOpenAPISpecInventory(data []byte) openAPISpecInventory {
 				opUnresolvedParams:           acc.docOpUnresolvedParams,
 				strictParams:                 acc.strictParams,
 				weakParams:                   acc.weakParams,
+				strictSwaggerBodyKeys:        strictSwaggerBodyKeys,
+				recoverableWeakBodyKeys:      acc.recoverableWeakBodyKeys,
 			}
 			entry.docProfiles = append(entry.docProfiles, profile)
 			docInv.ops[opKey] = profile
@@ -4069,7 +4158,20 @@ func lowercaseTemplateLiterals(raw string) string {
 	return b.String()
 }
 
-func openAPIServerAuthorityHasSymbolicPort(authority string, valLists map[string][]string) bool {
+func isNonDefaultNumericPort(s string) bool {
+	if len(s) == 0 || len(s) > 10 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(s)
+	return err == nil && n >= 1 && n <= 65535 && n != 80 && n != 443
+}
+
+func openAPIServerAuthorityHasSymbolicPort(authority string, varKinds map[string]string, valLists map[string][]string) bool {
 	segs, vars := parseServerURLTemplateSegments(authority)
 	if len(vars) == 0 {
 		return false
@@ -4084,31 +4186,49 @@ func openAPIServerAuthorityHasSymbolicPort(authority string, valLists map[string
 			}
 		}
 	}
+	var varHasColon map[string]bool
+	hasColonVal := func(name string) bool {
+		if varHasColon != nil {
+			if cached, ok := varHasColon[name]; ok {
+				return cached
+			}
+		}
+		found := false
+		for _, v := range valLists[name] {
+			if strings.ContainsRune(v, ':') {
+				found = true
+				break
+			}
+		}
+		if varHasColon == nil {
+			varHasColon = make(map[string]bool, len(vars))
+		}
+		varHasColon[name] = found
+		return found
+	}
+
 	inBrackets := false
 	seenPortColon := false
-	for i, seg := range segs {
-		if i < lastAtSeg {
-			continue
-		}
-		if seg.isVar {
-			if seenPortColon {
-				return true
-			}
-			if !inBrackets {
-				for _, v := range valLists[seg.text] {
-					if strings.ContainsRune(v, ':') {
-						return true
-					}
-				}
-			}
-			continue
-		}
-		txt := seg.text
-		if i == lastAtSeg {
-			txt = txt[lastAtPos+1:]
-		}
+	portHasVar := false
+	portMultiEnumNonDefault := false
+	var portBuf []byte
+	consumeText := func(txt string, fromVar bool) bool {
 		for j := 0; j < len(txt); j++ {
-			switch txt[j] {
+			ch := txt[j]
+			if fromVar && ch == '@' {
+				return false
+			}
+			if seenPortColon {
+				if len(portBuf) >= 64 {
+					return false
+				}
+				portBuf = append(portBuf, ch)
+				if fromVar {
+					portHasVar = true
+				}
+				continue
+			}
+			switch ch {
 			case '[':
 				inBrackets = true
 			case ']':
@@ -4116,17 +4236,73 @@ func openAPIServerAuthorityHasSymbolicPort(authority string, valLists map[string
 			case ':':
 				if !inBrackets {
 					seenPortColon = true
+					if fromVar {
+						portHasVar = true
+					}
 				}
 			}
 		}
+		return true
 	}
-	return false
+
+	for i, seg := range segs {
+		if i < lastAtSeg {
+			continue
+		}
+		if seg.isVar {
+			if seenPortColon {
+				portHasVar = true
+				if varKinds[seg.text] != "<enum>" {
+					return true
+				}
+				vals := valLists[seg.text]
+				if len(vals) == 1 {
+					if !consumeText(vals[0], true) {
+						return true
+					}
+					continue
+				}
+				if len(vals) > 1 && len(portBuf) == 0 && i == len(segs)-1 {
+					for _, v := range vals {
+						if !isNonDefaultNumericPort(v) {
+							return true
+						}
+					}
+					portMultiEnumNonDefault = true
+					continue
+				}
+				return true
+			}
+			if !inBrackets && hasColonVal(seg.text) {
+				if varKinds[seg.text] == "<enum>" && len(valLists[seg.text]) == 1 {
+					if !consumeText(valLists[seg.text][0], true) {
+						return true
+					}
+					continue
+				}
+				return true
+			}
+			continue
+		}
+		txt := seg.text
+		if i == lastAtSeg {
+			txt = txt[lastAtPos+1:]
+		}
+		if !consumeText(txt, false) {
+			return true
+		}
+	}
+	if !portHasVar || portMultiEnumNonDefault {
+		return false
+	}
+	return !isNonDefaultNumericPort(string(portBuf))
 }
 
 // canonicalOpenAPIServerTemplateURL normalizes an unresolved OpenAPI server URL template
 // without lowercasing `{Placeholder}` segments, and preserves scheme distinctions (`http://`
-// vs `https://`, `ws://` vs `wss://`) whenever the authority port remains symbolic.
-func canonicalOpenAPIServerTemplateURL(rawURL string, valLists map[string][]string) string {
+// vs `https://`, `ws://` vs `wss://`) whenever the authority port remains symbolic or
+// default-port sensitive.
+func canonicalOpenAPIServerTemplateURL(rawURL string, varKinds map[string]string, valLists map[string][]string) string {
 	s := strings.TrimSpace(rawURL)
 	if s == "" {
 		return ""
@@ -4204,7 +4380,7 @@ func canonicalOpenAPIServerTemplateURL(rawURL string, valLists map[string][]stri
 		authority = rest
 	}
 	authority = lowercaseTemplateLiterals(strings.TrimSpace(authority))
-	hasSymbolicPort := openAPIServerAuthorityHasSymbolicPort(authority, valLists)
+	hasSymbolicPort := openAPIServerAuthorityHasSymbolicPort(authority, varKinds, valLists)
 	schemePrefix := normalizedScheme
 	if hasSymbolicPort {
 		schemePrefix = exactScheme
@@ -4225,7 +4401,7 @@ func canonicalOpenAPIServerTemplateURL(rawURL string, valLists map[string][]stri
 }
 
 func formatOpenAPIServerTemplateIdentity(rawURL string, varNames []string, varKinds map[string]string, valLists map[string][]string) string {
-	canonURL := canonicalOpenAPIServerTemplateURL(rawURL, valLists)
+	canonURL := canonicalOpenAPIServerTemplateURL(rawURL, varKinds, valLists)
 	sortedVars := append([]string(nil), varNames...)
 	sort.Strings(sortedVars)
 	sortedValsByVar := make([][]string, len(sortedVars))
