@@ -7210,10 +7210,31 @@ func haproxyGPCIncCandidateKeys(slotBinds haproxySlotBindSnap, slot int, gpcRate
 	return out
 }
 
-func collectHAProxyStickDirectiveTables(blk haproxySectionBlock, hasLocal bool, namedStickTableExists map[string]bool) []string {
-	var out []string
-	var seen map[string]bool
-	for _, e := range blk.Entries {
+type haproxyStickWrite struct {
+	tbl        string
+	hasCond    bool
+	polarity   string
+	condTokens []string
+}
+
+func findHAProxyStickCondition(rest []haproxyTok) (polarity string, condTokens []string, hasCond bool) {
+	// `stick <on|store-request|store-response> <pattern> [table <name>] [if|unless <cond>]`
+	for i := 2; i < len(rest); i++ {
+		lower := strings.ToLower(strings.TrimSpace(rest[i].text))
+		if lower == "table" {
+			i++
+			continue
+		}
+		if lower == "if" || lower == "unless" {
+			return lower, haproxyTokTexts(rest[i+1:]), true
+		}
+	}
+	return "", nil, false
+}
+
+func collectHAProxyStickDirectives(blk haproxySectionBlock, hasLocal bool, namedStickTableExists map[string]bool) []haproxyStickWrite {
+	var out []haproxyStickWrite
+	for idx, e := range blk.Entries {
 		if e.Directive != "stick" || len(e.Args) < 2 {
 			continue
 		}
@@ -7243,22 +7264,107 @@ func collectHAProxyStickDirectiveTables(blk haproxySectionBlock, hasLocal bool, 
 				tbl = target
 			}
 		}
-		if seen == nil {
-			seen = make(map[string]bool)
-		}
-		if !seen[tbl] {
-			seen[tbl] = true
-			out = append(out, tbl)
-		}
+		pol, condToks, hasCond := findHAProxyStickCondition(blk.EntryTokens[idx])
+		out = append(out, haproxyStickWrite{
+			tbl:        tbl,
+			hasCond:    hasCond,
+			polarity:   pol,
+			condTokens: condToks,
+		})
 	}
 	return out
 }
 
-// collectHAProxySyntacticTableWriters performs a fast O(entries) syntactic scan
-// returning the existing named stick-tables that `blk` might populate directly.
-// Actual reachability (terminal denials, routing priority, slot occupancy, and
-// ACL feasibility) is verified lazily via collectHAProxySectionReachability.
-func collectHAProxySyntacticTableWriters(blk haproxySectionBlock, namedStickTableExists map[string]bool) []string {
+func resolveHAProxyStaticBackendExpr(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	if !strings.Contains(s, "%") {
+		return s, true
+	}
+	if strings.HasPrefix(s, "%[") && strings.HasSuffix(s, "]") {
+		if lit, ok := parseHAProxyStrLiteralExpr(s[2 : len(s)-1]); ok {
+			if trimmed := strings.TrimSpace(lit); trimmed != "" {
+				return trimmed, true
+			}
+		}
+	}
+	return "", false
+}
+
+func haproxyDynamicBackendCanMatch(expr, beName string) bool {
+	if beName == "" {
+		return false
+	}
+	firstPct := strings.IndexByte(expr, '%')
+	if firstPct < 0 {
+		return expr == beName
+	}
+	prefix := expr[:firstPct]
+	if prefix != "" && !strings.HasPrefix(beName, prefix) {
+		return false
+	}
+	lastPct := strings.LastIndexByte(expr, '%')
+	lastClose := strings.LastIndexByte(expr, ']')
+	suffix := ""
+	if lastClose > lastPct && lastClose+1 < len(expr) {
+		suffix = expr[lastClose+1:]
+		if !strings.HasSuffix(beName, suffix) {
+			return false
+		}
+	}
+	return len(beName) >= len(prefix)+len(suffix)
+}
+
+func haproxyBarePassthroughBackend(blk haproxySectionBlock, namedStickTableExists map[string]bool) (string, bool) {
+	if blk.Name != "" && namedStickTableExists[blk.Name] {
+		return "", false
+	}
+	var defaultBE string
+	var uncondUseBE string
+	for idx, e := range blk.Entries {
+		if _, _, okPhase := haproxyPhaseOrder(e.Directive, e.Args); okPhase {
+			return "", false
+		}
+		switch e.Directive {
+		case "stick-table", "acl", "stick":
+			return "", false
+		case "default_backend":
+			if len(e.Args) < 1 {
+				return "", false
+			}
+			defaultBE = strings.TrimSpace(e.Args[0])
+		case "use_backend":
+			if len(e.Args) < 1 {
+				return "", false
+			}
+			beName, isStatic := resolveHAProxyStaticBackendExpr(e.Args[0])
+			if !isStatic {
+				return "", false
+			}
+			if _, _, hasCond := findHAProxyActionCondition(blk.EntryTokens[idx][1:]); hasCond {
+				return "", false
+			}
+			if uncondUseBE == "" {
+				uncondUseBE = beName
+			}
+		}
+	}
+	if uncondUseBE != "" {
+		return uncondUseBE, true
+	}
+	if defaultBE != "" {
+		return defaultBE, true
+	}
+	return "", false
+}
+
+// collectHAProxySyntacticTableWriters performs a fast O(entries) phase-aware scan
+// returning the existing named stick-tables that `blk` might populate directly,
+// skipping writers after unconditional phase short-circuits/denials, and reports
+// whether an unconditional terminal denial kills all requests before routing.
+func collectHAProxySyntacticTableWriters(blk haproxySectionBlock, namedStickTableExists map[string]bool) (writers []string, reqDead bool) {
 	hasLocal := false
 	for _, e := range blk.Entries {
 		if e.Directive == "stick-table" {
@@ -7266,7 +7372,6 @@ func collectHAProxySyntacticTableWriters(blk haproxySectionBlock, namedStickTabl
 			break
 		}
 	}
-	var out []string
 	var seen map[string]bool
 	mark := func(tbl string) {
 		if tbl == "" || !namedStickTableExists[tbl] {
@@ -7277,15 +7382,38 @@ func collectHAProxySyntacticTableWriters(blk haproxySectionBlock, namedStickTabl
 		}
 		if !seen[tbl] {
 			seen[tbl] = true
-			out = append(out, tbl)
+			writers = append(writers, tbl)
 		}
 	}
-	for idx, e := range blk.Entries {
-		_, actionIdx, okPhase := haproxyPhaseOrder(e.Directive, e.Args)
-		if okPhase {
+	for phase := 1; phase <= 4 && !reqDead; phase++ {
+		phaseDead := false
+		phaseHadNonTerm := false
+		for idx, e := range blk.Entries {
+			p, actionIdx, okPhase := haproxyPhaseOrder(e.Directive, e.Args)
+			if !okPhase || p != phase {
+				continue
+			}
+			if phaseDead {
+				break
+			}
 			action := strings.ToLower(e.Args[actionIdx])
+			rest := blk.EntryTokens[idx][actionIdx+1:]
+			isSC := isHAProxyPhaseShortCircuit(phase, action)
+			isDeny := isHAProxyPhaseDenyAction(phase, action)
+			if isSC || isDeny {
+				isTerm := isDeny || (phase == 4 && (action == "return" || action == "redirect"))
+				_, _, hasCond := findHAProxyActionCondition(rest)
+				if !hasCond {
+					phaseDead = true
+					if isTerm && !phaseHadNonTerm {
+						reqDead = true
+					}
+				} else if !isTerm {
+					phaseHadNonTerm = true
+				}
+				continue
+			}
 			if _, okSlot := parseHAProxyTrackSCSlot(action); okSlot {
-				rest := blk.EntryTokens[idx][actionIdx+1:]
 				_, tbl, _, _, _, okArgs := parseHAProxyTrackSCArgs(rest)
 				if !okArgs {
 					continue
@@ -7298,9 +7426,13 @@ func collectHAProxySyntacticTableWriters(blk haproxySectionBlock, namedStickTabl
 					mark(tbl)
 				}
 			}
-			continue
 		}
-		if e.Directive == "stick" && len(e.Args) >= 2 {
+	}
+	if !reqDead {
+		for _, e := range blk.Entries {
+			if e.Directive != "stick" || len(e.Args) < 2 {
+				continue
+			}
 			sub := strings.ToLower(strings.TrimSpace(e.Args[0]))
 			if sub != "on" && sub != "store-request" && sub != "store-response" {
 				continue
@@ -7318,7 +7450,7 @@ func collectHAProxySyntacticTableWriters(blk haproxySectionBlock, namedStickTabl
 			mark(target)
 		}
 	}
-	return out
+	return writers, reqDead
 }
 
 func verifyHAProxySectionTableWriters(
@@ -7328,8 +7460,13 @@ func verifyHAProxySectionTableWriters(
 	namedStickTables map[string]map[string]bool,
 	namedStickTableExists map[string]bool,
 	backendBlocks map[string][]haproxyBackendInfo,
-	hasExternalWriter func(curBlkIdx int, targetNamedTbl string) bool,
-) map[string]bool {
+	backendSyntacticWriters map[string][]string,
+	hasExternalWriter func(curBlkIdx int, targetNamedTbl string, callerSkippedActive *bool) bool,
+	extPrepWork *int,
+) (written map[string]bool, depSkippedActive bool) {
+	if extPrepWork != nil && *extPrepWork > haproxyMaxSATPrepWork {
+		return nil, false
+	}
 	hasLocalStickTable := false
 	localStoredRates := make(map[string]bool)
 	sectionACLs := make(map[string]haproxyNamedACL)
@@ -7357,19 +7494,22 @@ func verifyHAProxySectionTableWriters(
 			}
 			targetTbl = blk.Name
 		}
-		return hasExternalWriter(blkIdx, targetTbl)
+		return hasExternalWriter(blkIdx, targetTbl, &depSkippedActive)
 	}
-	prepWork := 0
+	localPrepWork := 0
 	mutWrites := 0
 	_, everTrackedEntryTables, _, _, _ := collectHAProxySectionReachability(
 		blk, hasLocalStickTable, localStoredRates, sectionACLs, defaultsACLs,
 		namedStickTables, namedStickTableExists, externalHasEntry, backendBlocks,
-		&prepWork, &mutWrites,
+		backendSyntacticWriters, &localPrepWork, &mutWrites,
 	)
-	if len(everTrackedEntryTables) == 0 {
-		return nil
+	if extPrepWork != nil {
+		*extPrepWork += localPrepWork + mutWrites + 1
 	}
-	written := make(map[string]bool, len(everTrackedEntryTables))
+	if len(everTrackedEntryTables) == 0 {
+		return nil, depSkippedActive
+	}
+	written = make(map[string]bool, len(everTrackedEntryTables))
 	for tbl := range everTrackedEntryTables {
 		if tbl == "" {
 			if hasLocalStickTable && blk.Name != "" {
@@ -7379,7 +7519,7 @@ func verifyHAProxySectionTableWriters(
 			written[tbl] = true
 		}
 	}
-	return written
+	return written, depSkippedActive
 }
 
 func collectHAProxySectionReachability(
@@ -7391,6 +7531,7 @@ func collectHAProxySectionReachability(
 	namedStickTableExists map[string]bool,
 	externalTableHasEntry func(globalTbl string) bool,
 	backendBlocks map[string][]haproxyBackendInfo,
+	backendSyntacticWriters map[string][]string,
 	sectionPrepWork *int,
 	sectionMutWrites *int,
 ) (
@@ -7429,18 +7570,28 @@ func collectHAProxySectionReachability(
 			if len(e.Args) < 1 {
 				continue
 			}
-			name := strings.TrimSpace(e.Args[0])
-			if name == "" {
+			rawName := strings.TrimSpace(e.Args[0])
+			if rawName == "" {
 				continue
 			}
-			isDyn := strings.Contains(name, "%")
-			feUseBackends = append(feUseBackends, haproxyUseBackendRule{
-				backendName: name,
-				isDynamic:   isDyn,
-				rest:        blk.EntryTokens[idx][1:],
-			})
-			if !isDyn {
-				refBackendsSet[name] = true
+			if staticName, isStatic := resolveHAProxyStaticBackendExpr(rawName); isStatic {
+				feUseBackends = append(feUseBackends, haproxyUseBackendRule{
+					backendName: staticName,
+					isDynamic:   false,
+					rest:        blk.EntryTokens[idx][1:],
+				})
+				refBackendsSet[staticName] = true
+			} else {
+				feUseBackends = append(feUseBackends, haproxyUseBackendRule{
+					backendName: rawName,
+					isDynamic:   true,
+					rest:        blk.EntryTokens[idx][1:],
+				})
+				for beName := range backendSyntacticWriters {
+					if haproxyDynamicBackendCanMatch(rawName, beName) {
+						refBackendsSet[beName] = true
+					}
+				}
 			}
 		}
 	}
@@ -7452,8 +7603,8 @@ func collectHAProxySectionReachability(
 		refBackends = append(refBackends, name)
 	}
 	sort.Strings(refBackends)
-	feStickTables := collectHAProxyStickDirectiveTables(blk, hasLocalStickTable, namedStickTableExists)
-	needPhaseHistory := len(refBackends) > 0 || len(feStickTables) > 0
+	feStickWrites := collectHAProxyStickDirectives(blk, hasLocalStickTable, namedStickTableExists)
+	needPhaseHistory := len(refBackends) > 0 || len(feStickWrites) > 0
 
 	for iter := 0; iter < 4; iter++ {
 		changed := false
@@ -7905,7 +8056,7 @@ func collectHAProxySectionReachability(
 			}
 		}
 
-		if len(feStickTables) > 0 && !reqTerminated {
+		if len(feStickWrites) > 0 && !reqTerminated {
 			hasPhase4Terminal := false
 			for _, r := range frontendPhase4Rules {
 				if r.isTerminal {
@@ -7913,33 +8064,53 @@ func collectHAProxySectionReachability(
 					break
 				}
 			}
-			feSurvives := true
-			if len(frontendEarlyChains) > 0 || hasPhase4Terminal {
-				feEarlyInputs := make([][]haproxyRuleInput, 0, len(frontendEarlyChains))
+			var feEarlyInputs [][]haproxyRuleInput
+			if len(frontendEarlyChains) > 0 {
+				feEarlyInputs = make([][]haproxyRuleInput, 0, len(frontendEarlyChains))
 				for _, ch := range frontendEarlyChains {
 					feEarlyInputs = append(feEarlyInputs, makeHAProxyShortCircuitRuleInputs(ch, feCtx, preFetchState, preZeroCanonFetch))
 				}
-				var p4Inputs []haproxyRuleInput
-				if hasPhase4Terminal {
-					p4Inputs = makeHAProxyShortCircuitRuleInputs(frontendPhase4Rules, feCtx, preFetchState, preZeroCanonFetch)
-				}
-				if haproxyEvalBackendPath(
-					feEarlyInputs, p4Inputs, "", nil, "",
-					feCtx, preFetchState, preZeroCanonFetch, feCrossPhaseEpochs, feSlotBinds.snapshot(),
-					nil, nil, nil, haproxyEvalGeneral, nil, nil, 0, nil, sectionPrepWork,
-				) != haproxySATTrue {
-					feSurvives = false
-				}
 			}
-			if isSectionBudgetBlown() {
-				return everTrackedTables, everTrackedEntryTables, everGPCIncTables, everGPCIncKeys, true
+			var p4Inputs []haproxyRuleInput
+			if hasPhase4Terminal {
+				p4Inputs = makeHAProxyShortCircuitRuleInputs(frontendPhase4Rules, feCtx, preFetchState, preZeroCanonFetch)
 			}
-			if feSurvives {
-				for _, tbl := range feStickTables {
-					if !everTrackedEntryTables[tbl] {
-						everTrackedEntryTables[tbl] = true
-						changed = true
+			feSnap := feSlotBinds.snapshot()
+			for _, sw := range feStickWrites {
+				if everTrackedEntryTables[sw.tbl] {
+					continue
+				}
+				if sw.hasCond && haproxyConditionIsAlwaysFalse(sw.polarity, sw.condTokens, sectionACLs, defaultsACLs, preCanon, preFetchState) {
+					continue
+				}
+				var targetPtr *haproxyRuleInput
+				if sw.hasCond {
+					t := haproxyRuleInput{
+						hasParsedCond:  true,
+						polarity:       sw.polarity,
+						condTokens:     sw.condTokens,
+						ctx:            feCtx,
+						fetchState:     preFetchState,
+						zeroCanonFetch: preZeroCanonFetch,
+						epochs:         feCrossPhaseEpochs,
+						slotBinds:      feSnap,
 					}
+					targetPtr = &t
+				}
+				res := haproxySATTrue
+				if len(feEarlyInputs) > 0 || len(p4Inputs) > 0 || targetPtr != nil {
+					res = haproxyEvalBackendPath(
+						feEarlyInputs, p4Inputs, "", nil, "",
+						feCtx, preFetchState, preZeroCanonFetch, feCrossPhaseEpochs, feSnap,
+						nil, nil, targetPtr, haproxyEvalGeneral, nil, nil, 0, nil, sectionPrepWork,
+					)
+				}
+				if isSectionBudgetBlown() {
+					return everTrackedTables, everTrackedEntryTables, everGPCIncTables, everGPCIncKeys, true
+				}
+				if res == haproxySATTrue {
+					everTrackedEntryTables[sw.tbl] = true
+					changed = true
 				}
 			}
 		}
@@ -8155,7 +8326,7 @@ func collectHAProxySectionReachability(
 
 					// HAProxy only executes `tcp-request content` (phase 3) and `http-request`
 					// (phase 4) in `backend` sections; `tcp-request connection`/`session` do not run there.
-					beStickTables := collectHAProxyStickDirectiveTables(beBlk, beHasLocalStickTable, namedStickTableExists)
+					beStickWrites := collectHAProxyStickDirectives(beBlk, beHasLocalStickTable, namedStickTableExists)
 					var bePhase3Chain []haproxyPhase4Rule
 					var bePhase4Chain []haproxyPhase4Rule
 					bePhase3HasTerminal := false
@@ -8204,7 +8375,7 @@ func collectHAProxySectionReachability(
 								bePhaseTriv.addBlocker(scRule, beCtx)
 								if phase == 3 {
 									bePhase3Chain = append(bePhase3Chain, scRule)
-								} else if len(beStickTables) > 0 {
+								} else if len(beStickWrites) > 0 {
 									bePhase4Chain = append(bePhase4Chain, scRule)
 									if scRule.isTerminal {
 										bePhase4HasTerminal = true
@@ -8237,7 +8408,7 @@ func collectHAProxySectionReachability(
 									if phase == 3 {
 										bePhase3Chain = append(bePhase3Chain, nonRateDeny)
 										bePhase3HasTerminal = true
-									} else if len(beStickTables) > 0 {
+									} else if len(beStickWrites) > 0 {
 										bePhase4Chain = append(bePhase4Chain, nonRateDeny)
 										bePhase4HasTerminal = true
 									}
@@ -8474,7 +8645,7 @@ func collectHAProxySectionReachability(
 							}
 						}
 					}
-					if len(beStickTables) > 0 {
+					if len(beStickWrites) > 0 {
 						var beEarlyChains [][]haproxyRuleInput
 						if bePhase3HasTerminal {
 							beEarlyChains = append(beEarlyChains, makeHAProxyShortCircuitRuleInputs(bePhase3Chain, beCtx, beFetchState, beZeroCanonFetch))
@@ -8482,21 +8653,39 @@ func collectHAProxySectionReachability(
 						if bePhase4HasTerminal {
 							beEarlyChains = append(beEarlyChains, makeHAProxyShortCircuitRuleInputs(bePhase4Chain, beCtx, beFetchState, beZeroCanonFetch))
 						}
-						if haproxyEvalBackendPath(
-							feEarlyInputsGen, fePhase4InputsGen, beName, feUseBackends, feDefaultBackend,
-							feCtx, preFetchState, preZeroCanonFetch, feCrossPhaseEpochs, feEndSlotBinds,
-							beEarlyChains, nil, nil, haproxyEvalGeneral, nil, nil, 0, nil, sectionPrepWork,
-						) == haproxySATTrue {
-							for _, tbl := range beStickTables {
-								if feTbl, okFe := toFrontTable(tbl); okFe {
-									if !everTrackedEntryTables[feTbl] {
-										everTrackedEntryTables[feTbl] = true
-										changed = true
-									}
-								}
+						beSnap := beSlotBinds.snapshot()
+						for _, sw := range beStickWrites {
+							feTbl, okFe := toFrontTable(sw.tbl)
+							if !okFe || everTrackedEntryTables[feTbl] {
+								continue
 							}
-						} else if isSectionBudgetBlown() {
-							return everTrackedTables, everTrackedEntryTables, everGPCIncTables, everGPCIncKeys, true
+							if sw.hasCond && haproxyConditionIsAlwaysFalse(sw.polarity, sw.condTokens, beACLs, beInfo.defaultsACLs, beCanon, beFetchState) {
+								continue
+							}
+							var beTargetPtr *haproxyRuleInput
+							if sw.hasCond {
+								t := haproxyRuleInput{
+									hasParsedCond:  true,
+									polarity:       sw.polarity,
+									condTokens:     sw.condTokens,
+									ctx:            beCtx,
+									fetchState:     beFetchState,
+									zeroCanonFetch: beZeroCanonFetch,
+									epochs:         beEpochs,
+									slotBinds:      beSnap,
+								}
+								beTargetPtr = &t
+							}
+							if haproxyEvalBackendPath(
+								feEarlyInputsGen, fePhase4InputsGen, beName, feUseBackends, feDefaultBackend,
+								feCtx, preFetchState, preZeroCanonFetch, feCrossPhaseEpochs, feEndSlotBinds,
+								beEarlyChains, nil, beTargetPtr, haproxyEvalGeneral, nil, nil, 0, nil, sectionPrepWork,
+							) == haproxySATTrue {
+								everTrackedEntryTables[feTbl] = true
+								changed = true
+							} else if isSectionBudgetBlown() {
+								return everTrackedTables, everTrackedEntryTables, everGPCIncTables, everGPCIncKeys, true
+							}
 						}
 					}
 				}
@@ -8614,16 +8803,18 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 		}
 	}
 
-	// Build a lightweight O(entries) syntactic index of candidate frontend/listen
-	// sections that mention writes (directly or via statically routed backends)
-	// to each named stick-table. Actual writer reachability (denials, routing
-	// priority, slot occupancy, ACL feasibility) is verified lazily on demand
-	// via collectHAProxySectionReachability and cached per writer section.
+	// Build a lightweight O(entries) phase-aware syntactic index of candidate
+	// frontend/listen sections that can reach writes (directly or via routed
+	// backends) to each named stick-table. Actual writer reachability (denials,
+	// routing priority, slot occupancy, ACL feasibility) is verified lazily on
+	// demand via collectHAProxySectionReachability with bare-passthrough backend
+	// caching and bounded monotone least-fixed-point resolution.
 	backendSyntacticWriters := make(map[string][]string, len(backendBlocks))
 	for beName, beList := range backendBlocks {
 		var seen map[string]bool
 		for _, beInfo := range beList {
-			for _, tbl := range collectHAProxySyntacticTableWriters(beInfo.blk, namedStickTableExists) {
+			beWriters, _ := collectHAProxySyntacticTableWriters(beInfo.blk, namedStickTableExists)
+			for _, tbl := range beWriters {
 				if seen == nil {
 					seen = make(map[string]bool)
 				}
@@ -8634,10 +8825,14 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 			}
 		}
 	}
+	barePassthroughBackend := make(map[int]string)
 	candidateWritersByTable := make(map[string][]int)
 	for blkIdx, blk := range blocks {
 		if blk.Kind != "frontend" && blk.Kind != "listen" {
 			continue
+		}
+		if bareBE, isBare := haproxyBarePassthroughBackend(blk, namedStickTableExists); isBare {
+			barePassthroughBackend[blkIdx] = bareBE
 		}
 		var seenTbl map[string]bool
 		addCand := func(tbl string) {
@@ -8650,18 +8845,51 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 			seenTbl[tbl] = true
 			candidateWritersByTable[tbl] = append(candidateWritersByTable[tbl], blkIdx)
 		}
-		for _, tbl := range collectHAProxySyntacticTableWriters(blk, namedStickTableExists) {
+		feWriters, feDead := collectHAProxySyntacticTableWriters(blk, namedStickTableExists)
+		for _, tbl := range feWriters {
 			addCand(tbl)
 		}
-		for _, e := range blk.Entries {
-			if (e.Directive == "default_backend" || e.Directive == "use_backend") && len(e.Args) >= 1 {
-				beName := strings.TrimSpace(e.Args[0])
-				if beName == "" || (e.Directive == "use_backend" && strings.Contains(beName, "%")) {
+		if feDead {
+			continue
+		}
+		routeShadowed := false
+		var defaultBE string
+		for idx, e := range blk.Entries {
+			switch e.Directive {
+			case "default_backend":
+				if len(e.Args) >= 1 {
+					defaultBE = strings.TrimSpace(e.Args[0])
+				}
+			case "use_backend":
+				if routeShadowed || len(e.Args) < 1 {
 					continue
 				}
-				for _, tbl := range backendSyntacticWriters[beName] {
-					addCand(tbl)
+				rawName := strings.TrimSpace(e.Args[0])
+				if rawName == "" {
+					continue
 				}
+				if staticName, isStatic := resolveHAProxyStaticBackendExpr(rawName); isStatic {
+					for _, tbl := range backendSyntacticWriters[staticName] {
+						addCand(tbl)
+					}
+					if _, _, hasCond := findHAProxyActionCondition(blk.EntryTokens[idx][1:]); !hasCond {
+						routeShadowed = true
+					}
+				} else {
+					for beName, tbls := range backendSyntacticWriters {
+						if !haproxyDynamicBackendCanMatch(rawName, beName) {
+							continue
+						}
+						for _, tbl := range tbls {
+							addCand(tbl)
+						}
+					}
+				}
+			}
+		}
+		if !routeShadowed && defaultBE != "" {
+			for _, tbl := range backendSyntacticWriters[defaultBE] {
+				addCand(tbl)
 			}
 		}
 	}
@@ -8671,11 +8899,30 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 		hasMultiple bool
 		exhausted   bool
 	}
-	verifiedSectionWriters := make(map[int]map[string]bool)
+	knownWritersByTable := make(map[string]map[int]bool)
+	knownWriteVersion := 0
+	recordKnownWriter := func(tbl string, wIdx int) {
+		m := knownWritersByTable[tbl]
+		if m == nil {
+			m = make(map[int]bool)
+			knownWritersByTable[tbl] = m
+		}
+		if m[wIdx] {
+			return
+		}
+		m[wIdx] = true
+		knownWriteVersion++
+	}
+	verifiedSectionFinal := make(map[int]map[string]bool)
+	verifiedBareBackendFinal := make(map[string]map[string]bool)
 	verifiedTableState := make(map[string]*haproxyVerifiedTableState)
 	verifyingSection := make(map[int]bool)
-	var hasVerifiedExternalTableWriter func(curBlkIdx int, targetNamedTbl string) bool
-	hasVerifiedExternalTableWriter = func(curBlkIdx int, targetNamedTbl string) bool {
+	extWriterPrepWork := 0
+	var hasVerifiedExternalTableWriter func(curBlkIdx int, targetNamedTbl string, callerSkippedActive *bool) bool
+	hasVerifiedExternalTableWriter = func(curBlkIdx int, targetNamedTbl string, callerSkippedActive *bool) bool {
+		if known := knownWritersByTable[targetNamedTbl]; len(known) > 1 || (len(known) == 1 && !known[curBlkIdx]) {
+			return true
+		}
 		cands := candidateWritersByTable[targetNamedTbl]
 		if len(cands) == 0 || (len(cands) == 1 && cands[0] == curBlkIdx) {
 			return false
@@ -8691,42 +8938,82 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 		if st.exhausted {
 			return false
 		}
-		skippedActive := false
-		skippedSelfUnverified := false
-		for _, wIdx := range cands {
-			if wIdx == curBlkIdx {
-				if _, ok := verifiedSectionWriters[wIdx]; !ok {
-					skippedSelfUnverified = true
-				}
-				continue
-			}
-			if verifyingSection[wIdx] {
-				// Least fixed point from empty tables breaks cyclic cross-frontend dependencies fail-closed.
-				skippedActive = true
-				continue
-			}
-			written, ok := verifiedSectionWriters[wIdx]
-			if !ok {
-				verifyingSection[wIdx] = true
-				written = verifyHAProxySectionTableWriters(
-					wIdx, blocks[wIdx], feDefaultsByIdx[wIdx],
-					namedStickTables, namedStickTableExists, backendBlocks,
-					hasVerifiedExternalTableWriter,
-				)
-				delete(verifyingSection, wIdx)
-				verifiedSectionWriters[wIdx] = written
-			}
-			if written[targetNamedTbl] {
-				if st.firstWriter < 0 {
-					st.firstWriter = wIdx
-				} else if st.firstWriter != wIdx {
-					st.hasMultiple = true
-				}
-				return true
-			}
+		maxPasses := 1
+		if callerSkippedActive == nil {
+			maxPasses = 4
 		}
-		if !skippedActive && !skippedSelfUnverified {
-			st.exhausted = true
+		for pass := 0; pass < maxPasses; pass++ {
+			startVer := knownWriteVersion
+			passSkippedActive := false
+			passSkippedSelfUnverified := false
+			for _, wIdx := range cands {
+				if wIdx == curBlkIdx {
+					if _, ok := verifiedSectionFinal[wIdx]; !ok {
+						passSkippedSelfUnverified = true
+					}
+					continue
+				}
+				if verifyingSection[wIdx] {
+					passSkippedActive = true
+					continue
+				}
+				written, isFinal := verifiedSectionFinal[wIdx]
+				if !isFinal {
+					bareBE, isBare := barePassthroughBackend[wIdx]
+					if isBare {
+						if bw, okBare := verifiedBareBackendFinal[bareBE]; okBare {
+							verifiedSectionFinal[wIdx] = bw
+							written = bw
+							isFinal = true
+							for tbl := range bw {
+								recordKnownWriter(tbl, wIdx)
+							}
+						}
+					}
+					if !isFinal {
+						verifyingSection[wIdx] = true
+						var childSkippedActive bool
+						written, childSkippedActive = verifyHAProxySectionTableWriters(
+							wIdx, blocks[wIdx], feDefaultsByIdx[wIdx],
+							namedStickTables, namedStickTableExists, backendBlocks,
+							backendSyntacticWriters, hasVerifiedExternalTableWriter, &extWriterPrepWork,
+						)
+						delete(verifyingSection, wIdx)
+						for tbl := range written {
+							recordKnownWriter(tbl, wIdx)
+						}
+						if !childSkippedActive {
+							verifiedSectionFinal[wIdx] = written
+							if isBare {
+								verifiedBareBackendFinal[bareBE] = written
+							}
+						} else {
+							passSkippedActive = true
+						}
+					}
+				}
+				if written[targetNamedTbl] || knownWritersByTable[targetNamedTbl][wIdx] {
+					if st.firstWriter < 0 {
+						st.firstWriter = wIdx
+					} else if st.firstWriter != wIdx {
+						st.hasMultiple = true
+					}
+					return true
+				}
+			}
+			if !passSkippedActive {
+				if !passSkippedSelfUnverified {
+					st.exhausted = true
+				}
+				return false
+			}
+			if callerSkippedActive != nil {
+				*callerSkippedActive = true
+				return false
+			}
+			if knownWriteVersion == startVer {
+				return false
+			}
 		}
 		return false
 	}
@@ -8824,13 +9111,13 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 				}
 				targetTbl = blk.Name
 			}
-			return hasVerifiedExternalTableWriter(blkIdx, targetTbl)
+			return hasVerifiedExternalTableWriter(blkIdx, targetTbl, nil)
 		}
 
 		everTrackedTables, everTrackedEntryTables, everGPCIncTables, everGPCIncKeys, sectionBudgetExhausted := collectHAProxySectionReachability(
 			blk, hasLocalStickTable, localStoredRates, sectionACLs, defaultsACLs,
 			namedStickTables, namedStickTableExists, externalTableHasEntry, backendBlocks,
-			&sectionPrepWork, &sectionMutWrites,
+			backendSyntacticWriters, &sectionPrepWork, &sectionMutWrites,
 		)
 		feTableHasAnyEntry := func(globalTbl string) bool {
 			return everTrackedEntryTables[globalTbl] || trackedEntryTablesSoFar[globalTbl] || externalTableHasEntry(globalTbl)
@@ -10325,8 +10612,11 @@ func haproxyAnalyzeAndBranch(
 	var posMultiRateACLs []map[haproxyRateFetch][]haproxyRateInterval
 	var posExactPreds []haproxyExactStrPred
 	checkPosExact := func(tokens []string) bool {
+		if len(posExactPreds) >= 16 {
+			return false
+		}
 		pred, ok := parseHAProxyExactStrPred(tokens)
-		if !ok {
+		if !ok || len(pred.patterns) > 8 {
 			return false
 		}
 		for _, prev := range posExactPreds {
@@ -10351,10 +10641,16 @@ func haproxyAnalyzeAndBranch(
 				if seenPos[key] {
 					return true, bounds
 				}
+				if seenNeg[key] {
+					continue
+				}
 				seenNeg[key] = true
 			} else {
 				if seenNeg[key] {
 					return true, bounds
+				}
+				if seenPos[key] {
+					continue
 				}
 				seenPos[key] = true
 			}
@@ -13756,6 +14052,39 @@ func (b *haproxyCNFBuilder) encodeRoutingToBackend(
 			break
 		}
 		if u.isDynamic {
+			if !haproxyDynamicBackendCanMatch(u.backendName, targetBackend) {
+				continue
+			}
+			er := b.evalRule(haproxyRuleInput{
+				rest:           u.rest,
+				ctx:            feCtx,
+				fetchState:     feFetchState,
+				zeroCanonFetch: feZeroCanonFetch,
+				epochs:         feEndEpochs,
+				slotBinds:      feEndSlotBinds,
+			})
+			if b.overflow {
+				return
+			}
+			switch er.kind {
+			case haproxyRuleConstFalse:
+				continue
+			case haproxyRuleConstTrue:
+				if rCur == 0 {
+					return
+				}
+				routeWins = append(routeWins, rCur)
+			default:
+				w := b.newVar()
+				if b.overflow {
+					return
+				}
+				if rCur > 0 {
+					b.addClause([]int{-w, rCur})
+				}
+				b.assertRuleTrue(w, er)
+				routeWins = append(routeWins, w)
+			}
 			continue
 		}
 		er := b.evalRule(haproxyRuleInput{
@@ -13793,7 +14122,8 @@ func (b *haproxyCNFBuilder) encodeRoutingToBackend(
 				hasLaterTarget := defaultBackend == targetBackend
 				if !hasLaterTarget {
 					for k := i + 1; k < len(useRules); k++ {
-						if !useRules[k].isDynamic && useRules[k].backendName == targetBackend {
+						if (useRules[k].isDynamic && haproxyDynamicBackendCanMatch(useRules[k].backendName, targetBackend)) ||
+							(!useRules[k].isDynamic && useRules[k].backendName == targetBackend) {
 							hasLaterTarget = true
 							break
 						}
@@ -14256,16 +14586,14 @@ func haproxyEvalBackendPath(
 	}
 	allRules = append(allRules, fePhase4Inputs...)
 	for _, u := range useRules {
-		if !u.isDynamic {
-			allRules = append(allRules, haproxyRuleInput{
-				rest:           u.rest,
-				ctx:            feEndCtx,
-				fetchState:     feEndFetchState,
-				zeroCanonFetch: feEndZeroCanonFetch,
-				epochs:         feEndEpochs,
-				slotBinds:      feEndSlotBinds,
-			})
-		}
+		allRules = append(allRules, haproxyRuleInput{
+			rest:           u.rest,
+			ctx:            feEndCtx,
+			fetchState:     feEndFetchState,
+			zeroCanonFetch: feEndZeroCanonFetch,
+			epochs:         feEndEpochs,
+			slotBinds:      feEndSlotBinds,
+		})
 	}
 	for _, ch := range beEarlyChains {
 		allRules = append(allRules, ch...)
@@ -14479,16 +14807,14 @@ func haproxyBackendGPCIncHasUnboundedTail(
 	}
 	allRules = append(allRules, fePhase4Inputs...)
 	for _, u := range useRules {
-		if !u.isDynamic {
-			allRules = append(allRules, haproxyRuleInput{
-				rest:           u.rest,
-				ctx:            feCtx,
-				fetchState:     feBaseFetchState,
-				zeroCanonFetch: feBaseZeroCanonFetch,
-				epochs:         feEndEpochs,
-				slotBinds:      feEndSlotBinds,
-			})
-		}
+		allRules = append(allRules, haproxyRuleInput{
+			rest:           u.rest,
+			ctx:            feCtx,
+			fetchState:     feBaseFetchState,
+			zeroCanonFetch: feBaseZeroCanonFetch,
+			epochs:         feEndEpochs,
+			slotBinds:      feEndSlotBinds,
+		})
 	}
 	for _, ch := range beEarlyChains {
 		allRules = append(allRules, ch...)

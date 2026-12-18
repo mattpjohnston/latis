@@ -1189,4 +1189,273 @@ frontend seed
 			}
 		}
 	})
+
+	t.Run("loop18_b14_stick_conditions_fixedpoint_dynamic_backend_and_shared_alloc", func(t *testing.T) {
+		// 1. Stick-store directives must respect their own `if`/`unless` conditions and routing path.
+		stickCases := []struct {
+			name string
+			cfg  string
+			want bool
+		}{
+			{
+				name: "backend_stick_if_FALSE_rejected",
+				want: false,
+				cfg: `
+backend spare
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+
+frontend shop
+  bind *:8080
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request allow if { src_conn_rate(spare) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+  use_backend worker if { path /a }
+
+backend worker
+  stick store-request src table spare if FALSE
+  server one 127.0.0.1:9001
+`,
+			},
+			{
+				name: "backend_stick_path_b_behind_route_a_rejected",
+				want: false,
+				cfg: `
+backend spare
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+
+frontend shop
+  bind *:8080
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request allow if { src_conn_rate(spare) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+  use_backend worker if { path /a }
+
+backend worker
+  stick store-request src table spare if { path /b }
+  server one 127.0.0.1:9001
+`,
+			},
+			{
+				name: "listen_stick_if_FALSE_rejected",
+				want: false,
+				cfg: `
+backend spare
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+
+listen shop
+  bind *:8080
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request allow if { src_conn_rate(spare) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+  stick store-request src table spare if FALSE
+  server one 127.0.0.1:9001
+`,
+			},
+			{
+				name: "backend_stick_path_a_behind_route_a_credited",
+				want: true,
+				cfg: `
+backend spare
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+
+frontend shop
+  bind *:8080
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request allow if { src_conn_rate(spare) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+  use_backend worker if { path /a }
+
+backend worker
+  stick store-request src table spare if { path /a }
+  server one 127.0.0.1:9001
+`,
+			},
+			{
+				name: "backend_stick_unconditional_credited",
+				want: true,
+				cfg: `
+backend spare
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+
+frontend shop
+  bind *:8080
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request allow if { src_conn_rate(spare) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+  use_backend worker if { path /a }
+
+backend worker
+  stick store-request src table spare
+  server one 127.0.0.1:9001
+`,
+			},
+		}
+		for _, tc := range stickCases {
+			t.Run("stick_"+tc.name, func(t *testing.T) {
+				fp, _ := scanner.ScanFileBytes("haproxy/l18_"+tc.name+".cfg", []byte(tc.cfg), pol, nil)
+				gotCredit := fp.Hardening.HasWAFOrRateLimit && loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF) == 0
+				if gotCredit != tc.want {
+					t.Fatalf("stick %s: got credit=%v want %v (findings=%+v)", tc.name, gotCredit, tc.want, fp.Findings)
+				}
+			})
+		}
+
+		// 2. Recursive external writer verification must not cache incomplete negative results.
+		const recursiveTables = `
+backend ta
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+
+backend tb
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+`
+		const seedAndSecond = `
+frontend seed
+  bind 127.0.0.1:8090
+  http-request track-sc0 src table ta
+  http-request track-sc1 src table ta unless { src_conn_rate(tb) eq 0 }
+
+frontend second
+  bind 127.0.0.1:8091
+  http-request track-sc0 src table tb unless { src_conn_rate(ta) eq 0 }
+`
+		const shopTAThenTB = `
+frontend shop
+  bind *:8080
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request allow if { src_conn_rate(ta) eq 0 }
+  http-request allow if { src_conn_rate(tb) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`
+		const shopTBThenTA = `
+frontend shop
+  bind *:8080
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request allow if { src_conn_rate(tb) eq 0 }
+  http-request allow if { src_conn_rate(ta) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`
+		for _, tc := range []struct {
+			name string
+			cfg  string
+		}{
+			{"ta_then_tb", recursiveTables + seedAndSecond + shopTAThenTB},
+			{"tb_then_ta", recursiveTables + seedAndSecond + shopTBThenTA},
+			{"ta_then_tb_sc_conn_rate", strings.ReplaceAll(recursiveTables+seedAndSecond+shopTAThenTB, "src_conn_rate(", "sc_conn_rate(0,")},
+		} {
+			t.Run("recursive_credit_"+tc.name, func(t *testing.T) {
+				fp, _ := scanner.ScanFileBytes("haproxy/l18_rec_"+tc.name+".cfg", []byte(tc.cfg), pol, nil)
+				if !fp.Hardening.HasWAFOrRateLimit || loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF) != 0 {
+					t.Fatalf("recursive %s: expected credited, got findings=%+v state=%+v", tc.name, fp.Findings, fp.Hardening)
+				}
+			})
+		}
+
+		// Unseeded mutual cycle must still fail closed.
+		const unseededCycle = recursiveTables + `
+frontend seed
+  bind 127.0.0.1:8090
+  http-request track-sc0 src table ta unless { src_conn_rate(tb) eq 0 }
+
+frontend second
+  bind 127.0.0.1:8091
+  http-request track-sc0 src table tb unless { src_conn_rate(ta) eq 0 }
+` + shopTAThenTB
+		fpCycle, _ := scanner.ScanFileBytes("haproxy/l18_unseeded_cycle.cfg", []byte(unseededCycle), pol, nil)
+		if fpCycle.Hardening.HasWAFOrRateLimit || loop19EdgeCountRule(fpCycle.Findings, policy.RuleHardeningWAF) != 1 {
+			t.Fatalf("unseeded mutual cycle: expected rejected, got findings=%+v state=%+v", fpCycle.Findings, fpCycle.Hardening)
+		}
+
+		// 3. Dynamic `use_backend` writers (`%[str(fill)]` and `%[req.hdr(X-Pool)]`).
+		const dynBase = `
+backend spare
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+
+backend fill
+  http-request track-sc0 src table spare
+
+backend other_be
+  server s1 127.0.0.1:9999
+
+frontend shop
+  bind *:8080
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request allow if { src_conn_rate(spare) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`
+		for _, tc := range []struct {
+			name string
+			seed string
+			want bool
+		}{
+			{"const_str_fill", "\nfrontend seed\n  bind 127.0.0.1:8090\n  use_backend %[str(fill)]\n", true},
+			{"dynamic_hdr_pool", "\nfrontend seed\n  bind 127.0.0.1:8090\n  use_backend %[req.hdr(X-Pool)]\n", true},
+			{"denied_dynamic_hdr_pool", "\nfrontend seed\n  bind 127.0.0.1:8090\n  http-request deny\n  use_backend %[req.hdr(X-Pool)]\n", false},
+			{"const_str_other_shadows_fill", "\nfrontend seed\n  bind 127.0.0.1:8090\n  use_backend %[str(other_be)]\n  default_backend fill\n", false},
+			{"mismatched_prefix_dynamic", "\nfrontend seed\n  bind 127.0.0.1:8090\n  use_backend bk_%[req.hdr(X-Pool)]\n", false},
+			{"dynamic_contradictory_cond", "\nfrontend seed\n  bind 127.0.0.1:8090\n  use_backend %[req.hdr(X-Pool)] if { path /a } { path /b }\n", false},
+		} {
+			t.Run("dynamic_"+tc.name, func(t *testing.T) {
+				fp, _ := scanner.ScanFileBytes("haproxy/l18_dyn_"+tc.name+".cfg", []byte(dynBase+tc.seed), pol, nil)
+				gotCredit := fp.Hardening.HasWAFOrRateLimit && loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF) == 0
+				if gotCredit != tc.want {
+					t.Fatalf("dynamic %s: got credit=%v want %v (findings=%+v)", tc.name, gotCredit, tc.want, fp.Findings)
+				}
+			})
+		}
+
+		// 4. Shared backend quadratic allocation: 1,024 loopback frontends routing to a single
+		// backend with 1,024 set-header rules + dead writer must stay tightly bounded.
+		buildSharedBackendStress := func(n int, conditionalDead bool) []byte {
+			var sb strings.Builder
+			sb.WriteString("backend spare\n  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n")
+			sb.WriteString("frontend shop\n  bind *:8080\n  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n")
+			sb.WriteString("  http-request track-sc0 src\n  http-request allow if { src_conn_rate(spare) eq 0 }\n")
+			sb.WriteString("  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n")
+			for i := 0; i < n; i++ {
+				fmt.Fprintf(&sb, "frontend seed%d\n  bind 127.0.0.1:%d\n  default_backend fill\n", i, 4000+i)
+			}
+			sb.WriteString("backend fill\n")
+			for i := 0; i < n; i++ {
+				fmt.Fprintf(&sb, "  http-request set-header X-Tag-%d ok\n", i)
+			}
+			if conditionalDead {
+				sb.WriteString("  http-request deny if { path /a }\n  http-request track-sc0 src table spare if { path /a }\n")
+			} else {
+				sb.WriteString("  http-request deny\n  http-request track-sc0 src table spare\n")
+			}
+			return []byte(sb.String())
+		}
+		fpSharedUncond, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l18_shared_uncond_1024.cfg", buildSharedBackendStress(1024, false), 15*1024*1024)
+		if fpSharedUncond.Hardening.HasWAFOrRateLimit || loop19EdgeCountRule(fpSharedUncond.Findings, policy.RuleHardeningWAF) != 1 {
+			t.Fatalf("shared backend uncond dead 1024: expected rejected, got findings=%+v", fpSharedUncond.Findings)
+		}
+		fpSharedCond, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l18_shared_cond_512.cfg", buildSharedBackendStress(512, true), 15*1024*1024)
+		if fpSharedCond.Hardening.HasWAFOrRateLimit || loop19EdgeCountRule(fpSharedCond.Findings, policy.RuleHardeningWAF) != 1 {
+			t.Fatalf("shared backend cond dead 512: expected rejected, got findings=%+v", fpSharedCond.Findings)
+		}
+
+		// 5. Nit: bounded/deduped exact-string branch exclusion avoids quadratic CPU.
+		var conjSB strings.Builder
+		conjSB.WriteString("frontend pub\n  bind *:80\n  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n")
+		conjSB.WriteString("  http-request track-sc0 src if")
+		for i := 0; i < 2048; i++ {
+			conjSB.WriteString(" { path /x }")
+		}
+		conjSB.WriteString("\n  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n")
+		fpConj, _, elapsedConj := loop19MeasureAlloc(t, pol, "haproxy/l18_conj_2048.cfg", []byte(conjSB.String()), 30*1024*1024)
+		if !fpConj.Hardening.HasWAFOrRateLimit || loop19EdgeCountRule(fpConj.Findings, policy.RuleHardeningWAF) != 0 {
+			t.Fatalf("repeated conjunction 2048: expected credited, got findings=%+v", fpConj.Findings)
+		}
+		if elapsedConj > 2*time.Second {
+			t.Fatalf("repeated conjunction 2048 took too long: %v", elapsedConj)
+		}
+	})
 }
