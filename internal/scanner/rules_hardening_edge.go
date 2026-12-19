@@ -15829,6 +15829,11 @@ func solveHAProxyCNF(numVars int, clauses [][]int, theoryFields []*haproxyExactS
 			}
 			if len(negCI) <= 8 || preferDirectNeg {
 				for _, n := range negCI {
+					if !preferDirectNeg && !n.inited && len(n.rawPatterns) > 16 {
+						if !n.ensureInited(chargeScan) {
+							return false
+						}
+					}
 					found, ok := n.containsRaw(fk, chargeScan)
 					if !ok || found {
 						return false
@@ -15853,6 +15858,11 @@ func solveHAProxyCNF(numVars int, clauses [][]int, theoryFields []*haproxyExactS
 			}
 			if len(negCS) <= 8 || preferDirectNeg {
 				for _, n := range negCS {
+					if !preferDirectNeg && !n.inited && len(n.rawPatterns) > 16 {
+						if !n.ensureInited(chargeScan) {
+							return false
+						}
+					}
 					found, ok := n.containsRaw(s, chargeScan)
 					if !ok || found {
 						return false

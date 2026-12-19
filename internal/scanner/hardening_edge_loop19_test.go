@@ -2201,28 +2201,41 @@ backend fill
 		fpDirDisj, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l21_direct_disj_none.cfg", buildDirectDisj(false), 5*1024*1024)
 		assertCredit(t, "direct_disj_none", fpDirDisj, false)
 
-		buildNegSubsumed := func(includeOK bool) []byte {
-			var blkSB strings.Builder
-			var alts []string
-			for i := 0; i < 256; i++ {
-				fmt.Fprintf(&blkSB, " /w%d", i)
-				alts = append(alts, fmt.Sprintf("{ path /w%d }", i))
+		buildNegSubsumed := func(n int, order string, ci bool) []byte {
+			flag := ""
+			if ci {
+				flag = "-i "
 			}
-			if includeOK {
-				alts = append(alts, "{ path /ok }")
-			} else {
-				alts = append(alts, "{ path /w0 }")
+			var blkSB strings.Builder
+			alts := make([]string, 0, n+1)
+			for i := 0; i < n; i++ {
+				fmt.Fprintf(&blkSB, " /w%d", i)
+				alts = append(alts, fmt.Sprintf("{ path %s/w%d }", flag, i))
+			}
+			switch order {
+			case "first":
+				alts = append([]string{fmt.Sprintf("{ path %s/ok }", flag)}, alts...)
+			case "last":
+				alts = append(alts, fmt.Sprintf("{ path %s/ok }", flag))
+			case "disjoint":
+				alts = append(alts, fmt.Sprintf("{ path %s/w0 }", flag))
 			}
 			return []byte("defaults\n  mode http\nfrontend pub\n  bind *:80\n" +
 				"  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n" +
-				"  http-request allow if { path" + blkSB.String() + " }\n" +
+				"  http-request allow if { path " + flag + strings.TrimPrefix(blkSB.String(), " ") + " }\n" +
 				"  http-request track-sc0 src if " + strings.Join(alts, " or ") + "\n" +
 				"  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n")
 		}
-		fpNegSubOK, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l21_neg_sub_ok.cfg", buildNegSubsumed(true), 5*1024*1024)
-		assertCredit(t, "neg_sub_ok", fpNegSubOK, true)
-		fpNegSubNo, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l21_neg_sub_no.cfg", buildNegSubsumed(false), 5*1024*1024)
-		assertCredit(t, "neg_sub_no", fpNegSubNo, false)
+		for _, n := range []int{256, 384, 512, 768} {
+			for _, order := range []string{"first", "last", "disjoint"} {
+				fpNegSub, _, _ := loop19MeasureAlloc(t, pol, fmt.Sprintf("haproxy/l21_neg_sub_%d_%s.cfg", n, order), buildNegSubsumed(n, order, false), 8*1024*1024)
+				assertCredit(t, fmt.Sprintf("neg_sub_%d_%s", n, order), fpNegSub, order != "disjoint")
+			}
+		}
+		for _, order := range []string{"first", "last", "disjoint"} {
+			fpNegSubCI, _, _ := loop19MeasureAlloc(t, pol, fmt.Sprintf("haproxy/l21_neg_sub_ci_768_%s.cfg", order), buildNegSubsumed(768, order, true), 8*1024*1024)
+			assertCredit(t, fmt.Sprintf("neg_sub_ci_768_%s", order), fpNegSubCI, order != "disjoint")
+		}
 
 		// 2. SAT-local exhaustion does NOT halt subsequent independent candidates.
 		buildLocalUnknown := func(numDistractors int, includeGood, goodFirst bool) []byte {
