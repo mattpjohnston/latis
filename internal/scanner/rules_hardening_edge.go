@@ -7950,13 +7950,15 @@ func verifyHAProxySectionTableWriters(
 	namedStickTables map[string]map[string]bool,
 	namedStickTableExists map[string]bool,
 	backendBlocks map[string][]haproxyBackendInfo,
+	backendTargetExists map[string]bool,
+	maxBackendNameLen int,
 	backendSyntacticWriters map[string][]string,
 	dynTargetBackends map[string]bool,
-	hasExternalWriter func(curBlkIdx int, targetNamedTbl string, callerSkippedActive *bool, callerBudgetExhausted *bool) bool,
+	hasExternalWriter func(curBlkIdx int, targetNamedTbl string, callerSkippedActive *bool, callerBudgetExhausted *bool, callerIncomplete *bool) bool,
 	budget int,
-) (written map[string]bool, depSkippedActive bool, budgetExhausted bool, usedPrep int) {
+) (written map[string]bool, depSkippedActive bool, sharedBudgetExhausted bool, candIncomplete bool, usedPrep int) {
 	if budget <= 0 {
-		return nil, false, true, 0
+		return nil, false, true, false, 0
 	}
 	hasLocalStickTable := false
 	localStoredRates := make(map[string]bool)
@@ -7975,6 +7977,7 @@ func verifyHAProxySectionTableWriters(
 		}
 	}
 	childBudgetExhausted := false
+	childIncomplete := false
 	externalHasEntry := func(globalTbl string) bool {
 		if hasExternalWriter == nil {
 			return false
@@ -7986,7 +7989,7 @@ func verifyHAProxySectionTableWriters(
 			}
 			targetTbl = blk.Name
 		}
-		return hasExternalWriter(blkIdx, targetTbl, &depSkippedActive, &childBudgetExhausted)
+		return hasExternalWriter(blkIdx, targetTbl, &depSkippedActive, &childBudgetExhausted, &childIncomplete)
 	}
 	initPrep := 0
 	if budget < haproxyMaxSectionSATPrepWork {
@@ -7998,12 +8001,14 @@ func verifyHAProxySectionTableWriters(
 	_, everTrackedEntryTables, _, _, secBudgetExhausted := collectHAProxySectionReachability(
 		blk, hasLocalStickTable, localStoredRates, sectionACLs, defaultsACLs,
 		namedStickTables, namedStickTableExists, externalHasEntry, backendBlocks,
-		backendSyntacticWriters, dynTargetBackends, &localPrepWork, &mutWrites, &secHadSATUnknown,
+		backendTargetExists, maxBackendNameLen, backendSyntacticWriters, dynTargetBackends,
+		&localPrepWork, &mutWrites, &secHadSATUnknown,
 	)
 	usedPrep = (localPrepWork - initPrep) + mutWrites + 1
-	budgetExhausted = secBudgetExhausted || secHadSATUnknown || childBudgetExhausted
+	sharedBudgetExhausted = secBudgetExhausted || childBudgetExhausted
+	candIncomplete = secHadSATUnknown || childIncomplete
 	if len(everTrackedEntryTables) == 0 {
-		return nil, depSkippedActive, budgetExhausted, usedPrep
+		return nil, depSkippedActive, sharedBudgetExhausted, candIncomplete, usedPrep
 	}
 	written = make(map[string]bool, len(everTrackedEntryTables))
 	for tbl := range everTrackedEntryTables {
@@ -8015,7 +8020,7 @@ func verifyHAProxySectionTableWriters(
 			written[tbl] = true
 		}
 	}
-	return written, depSkippedActive, budgetExhausted, usedPrep
+	return written, depSkippedActive, sharedBudgetExhausted, candIncomplete, usedPrep
 }
 
 func collectHAProxySectionReachability(
@@ -8027,6 +8032,8 @@ func collectHAProxySectionReachability(
 	namedStickTableExists map[string]bool,
 	externalTableHasEntry func(globalTbl string) bool,
 	backendBlocks map[string][]haproxyBackendInfo,
+	backendTargetExists map[string]bool,
+	maxBackendNameLen int,
 	backendSyntacticWriters map[string][]string,
 	dynTargetBackends map[string]bool,
 	sectionPrepWork *int,
@@ -8058,13 +8065,6 @@ func collectHAProxySectionReachability(
 	const unnamedFrontSentinel = "\x00unnamed_frontend"
 	const unnamedBackSentinel = "\x00unnamed_backend"
 
-	maxBackendNameLen := 0
-	for beName := range backendBlocks {
-		if len(beName) > maxBackendNameLen {
-			maxBackendNameLen = len(beName)
-		}
-	}
-
 	// Record `default_backend` first (HAProxy applies it regardless of line order),
 	// then ordered `use_backend` rules in this section.
 	var feUseBackends []haproxyUseBackendRule
@@ -8092,7 +8092,7 @@ func collectHAProxySectionReachability(
 				fromFormat:  fromFormat,
 				rest:        blk.EntryTokens[idx][1:],
 			})
-			if staticName != "" && (!fromFormat || len(backendBlocks[staticName]) > 0) {
+			if staticName != "" && (!fromFormat || backendTargetExists[staticName]) {
 				refBackendsSet[staticName] = true
 			}
 		} else {
@@ -8155,7 +8155,7 @@ func collectHAProxySectionReachability(
 			aclScope:          "fe:",
 			tableStoresRate:   feTableStoresRate,
 			tableHasAnyEntry:  feTableHasAnyEntry,
-			knownBackend:      func(name string) bool { return len(backendBlocks[name]) > 0 },
+			knownBackend:      func(name string) bool { return backendTargetExists[name] },
 			maxBackendNameLen: maxBackendNameLen,
 		}
 		feSlotBinds := newHAProxySlotBindStore()
@@ -9288,6 +9288,7 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 	namedStickTables := make(map[string]map[string]bool)
 	namedStickTableExists := make(map[string]bool)
 	backendBlocks := make(map[string][]haproxyBackendInfo)
+	backendTargetExists := make(map[string]bool)
 	feDefaultsByIdx := make(map[int]map[string]haproxyNamedACL)
 	feDefaultsGenByIdx := make(map[int]int)
 	beDefaultsACLs := make(map[string]haproxyNamedACL)
@@ -9302,11 +9303,18 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 					recordHAProxyNamedACL(beDefaultsACLs, e.Args[0], e.Args[1:])
 				}
 			}
-		case "frontend", "listen":
+		case "frontend":
 			feDefaultsByIdx[blkIdx] = beDefaultsACLs
 			feDefaultsGenByIdx[blkIdx] = defaultsGen
+		case "listen":
+			feDefaultsByIdx[blkIdx] = beDefaultsACLs
+			feDefaultsGenByIdx[blkIdx] = defaultsGen
+			if name := strings.TrimSpace(blk.Name); name != "" {
+				backendTargetExists[name] = true
+			}
 		case "backend":
 			if name := strings.TrimSpace(blk.Name); name != "" {
+				backendTargetExists[name] = true
 				backendBlocks[name] = append(backendBlocks[name], haproxyBackendInfo{
 					blk:          blk,
 					defaultsACLs: beDefaultsACLs,
@@ -9343,10 +9351,12 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 	backendsWritingTable := make(map[string][]string)
 	backendsUncondWritingTable := make(map[string][]string)
 	maxBackendNameLen := 0
-	for beName, beList := range backendBlocks {
+	for beName := range backendTargetExists {
 		if len(beName) > maxBackendNameLen {
 			maxBackendNameLen = len(beName)
 		}
+	}
+	for beName, beList := range backendBlocks {
 		var seen map[string]bool
 		var seenUncond map[string]bool
 		for _, beInfo := range beList {
@@ -9455,7 +9465,7 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 				_, _, hasCond := findHAProxyActionCondition(blk.EntryTokens[idx][1:])
 				if staticName, isStatic, fromFormat := resolveHAProxyStaticBackendExpr(rawName); isStatic {
 					effectiveName := staticName
-					if fromFormat && (staticName == "" || len(backendBlocks[staticName]) == 0) {
+					if fromFormat && (staticName == "" || !backendTargetExists[staticName]) {
 						// HAProxy falls back directly to default_backend and stops
 						// evaluating subsequent use_backend rules when a formatted
 						// backend name resolves to a missing backend.
@@ -9560,18 +9570,21 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 	verifiedRoutingSigFinal := make(map[string]map[string]bool)
 	verifiedDynFinal := make(map[haproxyDynTargetKey]bool)
 	verifiedRoutingSigDynFinal := make(map[haproxySigTargetKey]bool)
+	verifiedDynPartialFinal := make(map[haproxyDynTargetKey]bool)
+	verifiedRoutingSigDynPartialFinal := make(map[haproxySigTargetKey]bool)
 	// Generation-stamped incomplete memoization (value = knownWriteVersion + 1) prevents
 	// exponential re-traversal of unseeded cyclic dependencies within a single generation.
 	attemptedSectionGen := make(map[int]int)
 	attemptedDynGen := make(map[haproxyDynTargetKey]int)
+	attemptedDynPartialGen := make(map[haproxyDynTargetKey]int)
 	verifiedTableState := make(map[string]*haproxyVerifiedTableState)
 	verifyingSection := make(map[int]bool)
 	tablePrepWork := make(map[string]int)
 	totalExtPrepWork := 0
 	const haproxyMaxTotalExtPrepWork = haproxyMaxSATPrepWork * 4
 
-	var hasVerifiedExternalTableWriter func(curBlkIdx int, targetNamedTbl string, callerSkippedActive *bool, callerBudgetExhausted *bool) bool
-	hasVerifiedExternalTableWriter = func(curBlkIdx int, targetNamedTbl string, callerSkippedActive *bool, callerBudgetExhausted *bool) bool {
+	var hasVerifiedExternalTableWriter func(curBlkIdx int, targetNamedTbl string, callerSkippedActive *bool, callerBudgetExhausted *bool, callerIncomplete *bool) bool
+	hasVerifiedExternalTableWriter = func(curBlkIdx int, targetNamedTbl string, callerSkippedActive *bool, callerBudgetExhausted *bool, callerIncomplete *bool) bool {
 		if known := knownWritersByTable[targetNamedTbl]; len(known) > 1 || (len(known) == 1 && !known[curBlkIdx]) {
 			return true
 		}
@@ -9628,6 +9641,7 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 			passSkippedActive := false
 			passSkippedSelfUnverified := false
 			passBudgetExhausted := false
+			passIncomplete := false
 
 			// evalCand verifies a single candidate. Returns (proved, ranVerify).
 			// When partialDynFilter != nil, dynamic verification checks only that subset
@@ -9635,6 +9649,7 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 			// it covers all targetBEList backends.
 			evalCand := func(wIdx int, isTier0Direct bool, partialDynFilter map[string]bool) (proved, ranVerify bool) {
 				isDyn := hasDynamicRoute[wIdx]
+				isPartial := isDyn && partialDynFilter != nil && len(partialDynFilter) < len(targetBEList)
 				if wIdx == curBlkIdx {
 					if isDyn {
 						if !verifiedDynFinal[haproxyDynTargetKey{blkIdx: wIdx, tbl: targetNamedTbl}] {
@@ -9695,7 +9710,8 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 					if verifiedDynFinal[dKey] {
 						return false, false
 					}
-					if sr, hasSR := simpleRoutingSigByIdx[wIdx]; hasSR && sr.isDynamic {
+					sr, hasSR := simpleRoutingSigByIdx[wIdx]
+					if hasSR && sr.isDynamic {
 						if verifiedRoutingSigDynFinal[haproxySigTargetKey{sig: sr.sig, tbl: targetNamedTbl}] {
 							verifiedDynFinal[dKey] = true
 							return false, false
@@ -9704,6 +9720,21 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 					if attemptedDynGen[dKey] == knownWriteVersion+1 {
 						passSkippedActive = true
 						return false, false
+					}
+					if isPartial {
+						if verifiedDynPartialFinal[dKey] {
+							return false, false
+						}
+						if hasSR && sr.isDynamic {
+							if verifiedRoutingSigDynPartialFinal[haproxySigTargetKey{sig: sr.sig, tbl: targetNamedTbl}] {
+								verifiedDynPartialFinal[dKey] = true
+								return false, false
+							}
+						}
+						if attemptedDynPartialGen[dKey] == knownWriteVersion+1 {
+							passSkippedActive = true
+							return false, false
+						}
 					}
 				}
 
@@ -9739,9 +9770,10 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 				}
 				candStartVer := knownWriteVersion
 				verifyingSection[wIdx] = true
-				written, childSkippedActive, childBudgetExhausted, usedPrep := verifyHAProxySectionTableWriters(
+				written, childSkippedActive, childBudgetExhausted, childIncomplete, usedPrep := verifyHAProxySectionTableWriters(
 					wIdx, blocks[wIdx], feDefaultsByIdx[wIdx],
 					namedStickTables, namedStickTableExists, backendBlocks,
+					backendTargetExists, maxBackendNameLen,
 					backendSyntacticWriters, dynFilter, hasVerifiedExternalTableWriter, budget,
 				)
 				delete(verifyingSection, wIdx)
@@ -9753,24 +9785,56 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 				switch {
 				case childBudgetExhausted:
 					passBudgetExhausted = true
+				case childIncomplete:
+					passIncomplete = true
+					if childSkippedActive {
+						passSkippedActive = true
+					}
+					if !isDyn {
+						attemptedSectionGen[wIdx] = candStartVer + 1
+					} else {
+						dKey := haproxyDynTargetKey{blkIdx: wIdx, tbl: targetNamedTbl}
+						switch {
+						case coversAllDyn:
+							attemptedDynGen[dKey] = candStartVer + 1
+						case isPartial:
+							attemptedDynPartialGen[dKey] = candStartVer + 1
+						}
+					}
 				case !childSkippedActive:
 					if !isDyn {
 						verifiedSectionFinal[wIdx] = written
 						if sr, hasSR := simpleRoutingSigByIdx[wIdx]; hasSR && !sr.isDynamic {
 							verifiedRoutingSigFinal[sr.sig] = written
 						}
-					} else if coversAllDyn && !written[targetNamedTbl] {
-						verifiedDynFinal[haproxyDynTargetKey{blkIdx: wIdx, tbl: targetNamedTbl}] = true
-						if sr, hasSR := simpleRoutingSigByIdx[wIdx]; hasSR && sr.isDynamic {
-							verifiedRoutingSigDynFinal[haproxySigTargetKey{sig: sr.sig, tbl: targetNamedTbl}] = true
+					} else if !written[targetNamedTbl] {
+						dKey := haproxyDynTargetKey{blkIdx: wIdx, tbl: targetNamedTbl}
+						sr, hasSR := simpleRoutingSigByIdx[wIdx]
+						switch {
+						case coversAllDyn:
+							verifiedDynFinal[dKey] = true
+							if hasSR && sr.isDynamic {
+								verifiedRoutingSigDynFinal[haproxySigTargetKey{sig: sr.sig, tbl: targetNamedTbl}] = true
+							}
+						case isPartial:
+							verifiedDynPartialFinal[dKey] = true
+							if hasSR && sr.isDynamic {
+								verifiedRoutingSigDynPartialFinal[haproxySigTargetKey{sig: sr.sig, tbl: targetNamedTbl}] = true
+							}
 						}
 					}
 				default:
 					passSkippedActive = true
 					if !isDyn {
 						attemptedSectionGen[wIdx] = candStartVer + 1
-					} else if coversAllDyn {
-						attemptedDynGen[haproxyDynTargetKey{blkIdx: wIdx, tbl: targetNamedTbl}] = candStartVer + 1
+					} else {
+						dKey := haproxyDynTargetKey{blkIdx: wIdx, tbl: targetNamedTbl}
+						switch {
+						case coversAllDyn:
+							attemptedDynGen[dKey] = candStartVer + 1
+						case isPartial:
+							attemptedDynPartialGen[dKey] = candStartVer + 1
+						}
 					}
 				}
 				if written[targetNamedTbl] || knownWritersByTable[targetNamedTbl][wIdx] {
@@ -9802,7 +9866,8 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 
 			// Helper to step a dynamic candidate list until 1 matching uncached verification executes.
 			dynMatchChecks := 0
-			stepDynList := func(list []haproxyDynamicRouteFront, cursor *int, beList []string, filter map[string]bool) bool {
+			stepDynList := func(list []haproxyDynamicRouteFront, cursor *int, beList []string, filter map[string]bool, maxTblWork int) bool {
+				isPartial := filter != nil && len(filter) < len(targetBEList)
 				for *cursor < len(list) {
 					df := list[*cursor]
 					*cursor++
@@ -9816,11 +9881,35 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 					if verifiedDynFinal[dKey] {
 						continue
 					}
-					if sr, hasSR := simpleRoutingSigByIdx[df.blkIdx]; hasSR && sr.isDynamic {
+					sr, hasSR := simpleRoutingSigByIdx[df.blkIdx]
+					if hasSR && sr.isDynamic {
 						if verifiedRoutingSigDynFinal[haproxySigTargetKey{sig: sr.sig, tbl: targetNamedTbl}] {
 							verifiedDynFinal[dKey] = true
 							continue
 						}
+					}
+					if attemptedDynGen[dKey] == knownWriteVersion+1 {
+						passSkippedActive = true
+						continue
+					}
+					if isPartial {
+						if verifiedDynPartialFinal[dKey] {
+							continue
+						}
+						if hasSR && sr.isDynamic {
+							if verifiedRoutingSigDynPartialFinal[haproxySigTargetKey{sig: sr.sig, tbl: targetNamedTbl}] {
+								verifiedDynPartialFinal[dKey] = true
+								continue
+							}
+						}
+						if attemptedDynPartialGen[dKey] == knownWriteVersion+1 {
+							passSkippedActive = true
+							continue
+						}
+					}
+					if maxTblWork > 0 && tablePrepWork[targetNamedTbl] >= maxTblWork {
+						*cursor--
+						return false
 					}
 					if tablePrepWork[targetNamedTbl] > haproxyMaxSATPrepWork || totalExtPrepWork > haproxyMaxTotalExtPrepWork {
 						passBudgetExhausted = true
@@ -9859,7 +9948,7 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 
 			// Class A: inexpensive unconditional direct writers first, then fair round-robin
 			// across simple unconditional static-routed and simple unconditional dynamic-routed
-			// writers so neither can starve the other.
+			// writers, capped at half the table budget so Class B retains capacity.
 			for _, wIdx := range t0 {
 				if p, _ := evalCand(wIdx, true, nil); p {
 					return true
@@ -9870,15 +9959,27 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 			if hasSimpleDynCands {
 				uncondDynFilter = getTargetUncondBESet()
 			}
-			for (i1 < len(t1) || (hasSimpleDynCands && i2 < len(simpleDynRouteFrontends))) && !passBudgetExhausted {
-				if i1 < len(t1) && stepStaticList(t1, &i1) {
-					return true
-				}
-				if hasSimpleDynCands && i2 < len(simpleDynRouteFrontends) && !passBudgetExhausted {
-					if stepDynList(simpleDynRouteFrontends, &i2, targetUncondBEList, uncondDynFilter) {
+			runClassA := func(limit int) bool {
+				for (i1 < len(t1) || (hasSimpleDynCands && i2 < len(simpleDynRouteFrontends))) && !passBudgetExhausted {
+					if limit > 0 && tablePrepWork[targetNamedTbl] >= limit {
+						break
+					}
+					if i1 < len(t1) && stepStaticList(t1, &i1) {
 						return true
 					}
+					if hasSimpleDynCands && i2 < len(simpleDynRouteFrontends) && !passBudgetExhausted {
+						if limit > 0 && tablePrepWork[targetNamedTbl] >= limit {
+							break
+						}
+						if stepDynList(simpleDynRouteFrontends, &i2, targetUncondBEList, uncondDynFilter, limit) {
+							return true
+						}
+					}
 				}
+				return false
+			}
+			if runClassA(haproxyMaxSATPrepWork / 2) {
+				return true
 			}
 
 			// Class B: fair round-robin across conditional/complex direct, static-routed,
@@ -9893,13 +9994,18 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 					return true
 				}
 				if hasDynCands && i5 < len(dynamicRouteFrontends) && !passBudgetExhausted {
-					if stepDynList(dynamicRouteFrontends, &i5, targetBEList, nil) {
+					if stepDynList(dynamicRouteFrontends, &i5, targetBEList, nil, 0) {
 						return true
 					}
 				}
 			}
+			if !passBudgetExhausted && (i1 < len(t1) || (hasSimpleDynCands && i2 < len(simpleDynRouteFrontends))) {
+				if runClassA(0) {
+					return true
+				}
+			}
 
-			if !passSkippedActive && !passBudgetExhausted {
+			if !passSkippedActive && !passBudgetExhausted && !passIncomplete {
 				if !passSkippedSelfUnverified {
 					st.exhausted = true
 				}
@@ -9912,9 +10018,12 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 				if passBudgetExhausted && callerBudgetExhausted != nil {
 					*callerBudgetExhausted = true
 				}
+				if passIncomplete && callerIncomplete != nil {
+					*callerIncomplete = true
+				}
 				return false
 			}
-			if passBudgetExhausted && !passSkippedActive {
+			if (passBudgetExhausted || passIncomplete) && !passSkippedActive {
 				return false
 			}
 			if knownWriteVersion == startVer {
@@ -10017,7 +10126,7 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 				}
 				targetTbl = blk.Name
 			}
-			return hasVerifiedExternalTableWriter(blkIdx, targetTbl, nil, nil)
+			return hasVerifiedExternalTableWriter(blkIdx, targetTbl, nil, nil, nil)
 		}
 
 		var pubDynTargetBackends map[string]bool
@@ -10033,7 +10142,8 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 		everTrackedTables, everTrackedEntryTables, everGPCIncTables, everGPCIncKeys, sectionBudgetExhausted := collectHAProxySectionReachability(
 			blk, hasLocalStickTable, localStoredRates, sectionACLs, defaultsACLs,
 			namedStickTables, namedStickTableExists, externalTableHasEntry, backendBlocks,
-			backendSyntacticWriters, pubDynTargetBackends, &sectionPrepWork, &sectionMutWrites, nil,
+			backendTargetExists, maxBackendNameLen, backendSyntacticWriters, pubDynTargetBackends,
+			&sectionPrepWork, &sectionMutWrites, nil,
 		)
 		feTableHasAnyEntry := func(globalTbl string) bool {
 			return everTrackedEntryTables[globalTbl] || trackedEntryTablesSoFar[globalTbl] || externalTableHasEntry(globalTbl)
@@ -10045,7 +10155,7 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 			aclScope:          "fe:",
 			tableStoresRate:   feTableStoresRate,
 			tableHasAnyEntry:  feTableHasAnyEntry,
-			knownBackend:      func(name string) bool { return len(backendBlocks[name]) > 0 },
+			knownBackend:      func(name string) bool { return backendTargetExists[name] },
 			maxBackendNameLen: maxBackendNameLen,
 		}
 
@@ -15291,6 +15401,115 @@ func (b *haproxyCNFBuilder) solve() haproxySATResult {
 	return solveHAProxyCNF(b.numVars, b.clauses, theoryFields, b.sectionPrepWork)
 }
 
+type haproxyNegFoldCache struct {
+	csAtomIdx     []int
+	seenBlocked   map[string]int
+	blockedByFold map[string]int
+	ciAtomIdx     []int
+	negCISet      map[string]int
+}
+
+func (c *haproxyNegFoldCache) resetCS() {
+	c.csAtomIdx = nil
+	c.seenBlocked = nil
+	c.blockedByFold = nil
+}
+
+func (c *haproxyNegFoldCache) resetCI() {
+	c.ciAtomIdx = nil
+	c.negCISet = nil
+}
+
+func syncHAProxyNegAtomSet(
+	cachedIdx *[]int,
+	newIdx []int,
+	atoms []*haproxyExactStrTheoryAtom,
+	totalPats int,
+	seenMap *map[string]int,
+	foldMap *map[string]int,
+	charge func() bool,
+) bool {
+	if *seenMap != nil && len(*cachedIdx) == len(newIdx) {
+		same := true
+		for k := range newIdx {
+			if (*cachedIdx)[k] != newIdx[k] {
+				same = false
+				break
+			}
+		}
+		if same {
+			return true
+		}
+	}
+	if *seenMap == nil {
+		*cachedIdx = (*cachedIdx)[:0]
+		*seenMap = make(map[string]int, totalPats)
+		if foldMap != nil {
+			*foldMap = make(map[string]int)
+		}
+	}
+	applyStr := func(s string, delta int) bool {
+		if !charge() {
+			return false
+		}
+		if delta > 0 {
+			prev := (*seenMap)[s]
+			(*seenMap)[s] = prev + 1
+			if prev == 0 && foldMap != nil {
+				(*foldMap)[haproxyFoldStrKey(s)]++
+			}
+			return true
+		}
+		next := (*seenMap)[s] - 1
+		if next <= 0 {
+			delete(*seenMap, s)
+			if foldMap != nil {
+				fk := haproxyFoldStrKey(s)
+				if (*foldMap)[fk] <= 1 {
+					delete(*foldMap, fk)
+				} else {
+					(*foldMap)[fk]--
+				}
+			}
+		} else {
+			(*seenMap)[s] = next
+		}
+		return true
+	}
+	applyAtom := func(a *haproxyExactStrTheoryAtom, delta int) bool {
+		if a.isSingle {
+			return applyStr(a.single, delta)
+		}
+		for _, s := range a.ordered {
+			if !applyStr(s, delta) {
+				return false
+			}
+		}
+		return true
+	}
+	oldIdx := *cachedIdx
+	i, j := 0, 0
+	for i < len(oldIdx) || j < len(newIdx) {
+		switch {
+		case i < len(oldIdx) && (j == len(newIdx) || oldIdx[i] < newIdx[j]):
+			if !applyAtom(atoms[oldIdx[i]], -1) {
+				return false
+			}
+			i++
+		case j < len(newIdx) && (i == len(oldIdx) || newIdx[j] < oldIdx[i]):
+			if !applyAtom(atoms[newIdx[j]], 1) {
+				return false
+			}
+			j++
+		default:
+			i++
+			j++
+		}
+	}
+	*cachedIdx = append((*cachedIdx)[:0], newIdx...)
+	return true
+}
+
 func solveHAProxyCNF(numVars int, clauses [][]int, theoryFields []*haproxyExactStrTheoryField, sectionPrepWork *int) haproxySATResult {
 	if len(clauses) == 0 {
 		return haproxySATTrue
@@ -15299,17 +15518,42 @@ func solveHAProxyCNF(numVars int, clauses [][]int, theoryFields []*haproxyExactS
 		return haproxySATUnknown
 	}
 	var varToField []int
+	var varToAtom []*haproxyExactStrTheoryAtom
 	var fldPosCount []int
+	var fldNegCount []int
 	var fldDirty []bool
 	var dirtyFields []int
+	var fldHasCS []bool
+	var fldHasCI []bool
+	var fldHasSmallMulti []bool
+	var fldDupCSState []uint8
+	var fldDupCIState []uint8
+	var negFoldCaches []haproxyNegFoldCache
 	if len(theoryFields) > 0 {
 		varToField = make([]int, numVars+1)
+		varToAtom = make([]*haproxyExactStrTheoryAtom, numVars+1)
 		fldPosCount = make([]int, len(theoryFields))
+		fldNegCount = make([]int, len(theoryFields))
 		fldDirty = make([]bool, len(theoryFields))
+		fldHasCS = make([]bool, len(theoryFields))
+		fldHasCI = make([]bool, len(theoryFields))
+		fldHasSmallMulti = make([]bool, len(theoryFields))
+		fldDupCSState = make([]uint8, len(theoryFields))
+		fldDupCIState = make([]uint8, len(theoryFields))
+		negFoldCaches = make([]haproxyNegFoldCache, len(theoryFields))
 		for fIdx, fld := range theoryFields {
 			for _, a := range fld.atoms {
 				if a.lit > 0 && a.lit <= numVars {
 					varToField[a.lit] = fIdx + 1
+					varToAtom[a.lit] = a
+				}
+				if a.ci {
+					fldHasCI[fIdx] = true
+				} else {
+					fldHasCS[fIdx] = true
+				}
+				if len(a.rawPatterns) >= 2 && len(a.rawPatterns) <= 16 {
+					fldHasSmallMulti[fIdx] = true
 				}
 			}
 		}
@@ -15339,13 +15583,39 @@ func solveHAProxyCNF(numVars int, clauses [][]int, theoryFields []*haproxyExactS
 	}
 
 	markFieldDirty := func(fIdx int) {
-		if fldPosCount[fIdx] > 0 && !fldDirty[fIdx] {
+		if !fldDirty[fIdx] {
 			fldDirty[fIdx] = true
 			dirtyFields = append(dirtyFields, fIdx)
 		}
 	}
 
-	setLit := func(lit int) bool {
+	hasDupSingle := func(fIdx int, ci bool, state []uint8) bool {
+		if state[fIdx] != 0 {
+			return state[fIdx] == 2
+		}
+		var seenKeys map[string]struct{}
+		for _, a := range theoryFields[fIdx].atoms {
+			if a.ci != ci || len(a.rawPatterns) != 1 {
+				continue
+			}
+			k := a.rawPatterns[0]
+			if ci {
+				k = haproxyFoldStrKey(k)
+			}
+			if seenKeys == nil {
+				seenKeys = make(map[string]struct{}, 8)
+			}
+			if _, dup := seenKeys[k]; dup {
+				state[fIdx] = 2
+				return true
+			}
+			seenKeys[k] = struct{}{}
+		}
+		state[fIdx] = 1
+		return false
+	}
+
+	assignLit := func(lit int, triggerTheory bool) bool {
 		v := lit
 		want := int8(1)
 		if lit < 0 {
@@ -15368,21 +15638,43 @@ func solveHAProxyCNF(numVars int, clauses [][]int, theoryFields []*haproxyExactS
 				fIdx := fTag - 1
 				if want == 1 {
 					fldPosCount[fIdx]++
+					if triggerTheory {
+						markFieldDirty(fIdx)
+					}
+				} else {
+					fldNegCount[fIdx]++
+					if triggerTheory {
+						if fldPosCount[fIdx] > 0 {
+							markFieldDirty(fIdx)
+						} else if a := varToAtom[v]; a != nil {
+							canSubsume := len(a.rawPatterns) > 1 ||
+								(a.ci && (fldHasCS[fIdx] || fldHasSmallMulti[fIdx] || hasDupSingle(fIdx, true, fldDupCIState))) ||
+								(!a.ci && (fldHasCI[fIdx] || fldHasSmallMulti[fIdx] || hasDupSingle(fIdx, false, fldDupCSState)))
+							if canSubsume {
+								markFieldDirty(fIdx)
+							}
+						}
+					}
 				}
-				markFieldDirty(fIdx)
 			}
 		}
 		return true
 	}
+	setLit := func(lit int) bool { return assignLit(lit, true) }
+	setLitFromTheory := func(lit int) bool { return assignLit(lit, false) }
 
 	undoTo := func(mark int) {
 		for i := len(trail) - 1; i >= mark; i-- {
 			v := trail[i]
 			old := assign[v]
 			assign[v] = 0
-			if len(varToField) > 0 && old == 1 {
+			if len(varToField) > 0 && old != 0 {
 				if fTag := varToField[v]; fTag > 0 {
-					fldPosCount[fTag-1]--
+					if old == 1 {
+						fldPosCount[fTag-1]--
+					} else {
+						fldNegCount[fTag-1]--
+					}
 				}
 			}
 		}
@@ -15393,15 +15685,19 @@ func solveHAProxyCNF(numVars int, clauses [][]int, theoryFields []*haproxyExactS
 		dirtyFields = dirtyFields[:0]
 	}
 
-	checkFieldConsistent := func(fld *haproxyExactStrTheoryField) (consistent bool) {
+	checkAndPropagateField := func(fIdx int, propagate bool) (consistent bool, didProp bool) {
+		fld := theoryFields[fIdx]
 		var posCS, posCI, negCS, negCI []*haproxyExactStrTheoryAtom
-		for _, a := range fld.atoms {
+		var negCSIdx, negCIIdx []int
+		hasUnassigned := false
+		for idx, a := range fld.atoms {
 			av := assign[a.lit]
 			if av == 0 {
+				hasUnassigned = true
 				continue
 			}
 			if !a.ensureInited(chargeScan) {
-				return false
+				return false, false
 			}
 			switch {
 			case av == 1 && !a.ci:
@@ -15410,13 +15706,136 @@ func solveHAProxyCNF(numVars int, clauses [][]int, theoryFields []*haproxyExactS
 				posCI = append(posCI, a)
 			case av == -1 && !a.ci:
 				negCS = append(negCS, a)
+				negCSIdx = append(negCSIdx, idx)
 			default:
 				negCI = append(negCI, a)
+				negCIIdx = append(negCIIdx, idx)
 			}
 		}
 		if len(posCS) == 0 && len(posCI) == 0 {
+			if !propagate || !hasUnassigned || (len(negCS) == 0 && len(negCI) == 0) {
+				return true, false
+			}
+		}
+
+		c := &negFoldCaches[fIdx]
+		totalNegCS := 0
+		for _, n := range negCS {
+			totalNegCS += n.size()
+		}
+		totalNegCI := 0
+		for _, n := range negCI {
+			totalNegCI += n.size()
+		}
+		ensureCS := func() bool {
+			if !syncHAProxyNegAtomSet(&c.csAtomIdx, negCSIdx, fld.atoms, totalNegCS, &c.seenBlocked, &c.blockedByFold, chargeScan) {
+				c.resetCS()
+				return false
+			}
 			return true
 		}
+		ensureCI := func() bool {
+			if !syncHAProxyNegAtomSet(&c.ciAtomIdx, negCIIdx, fld.atoms, totalNegCI, &c.negCISet, nil, chargeScan) {
+				c.resetCI()
+				return false
+			}
+			return true
+		}
+		negAllowsCI := func(fk string) bool {
+			if len(negCI) == 0 {
+				return true
+			}
+			if len(negCI) <= 8 {
+				for _, n := range negCI {
+					if !chargeScan() || n.contains(fk) {
+						return false
+					}
+				}
+				return true
+			}
+			if !ensureCI() || !chargeScan() {
+				return false
+			}
+			return c.negCISet[fk] == 0
+		}
+		negAllowsCSExact := func(s string) bool {
+			if len(negCS) == 0 {
+				return true
+			}
+			if len(negCS) <= 8 {
+				for _, n := range negCS {
+					if !chargeScan() || n.contains(s) {
+						return false
+					}
+				}
+				return true
+			}
+			if !ensureCS() || !chargeScan() {
+				return false
+			}
+			return c.seenBlocked[s] == 0
+		}
+		witnessOKCS := func(s string, skipPos *haproxyExactStrTheoryAtom) bool {
+			if !chargeScan() {
+				return false
+			}
+			for _, p := range posCS {
+				if p == skipPos {
+					continue
+				}
+				if !chargeScan() || !p.contains(s) {
+					return false
+				}
+			}
+			if len(posCI) > 0 || len(negCI) > 0 {
+				fk := haproxyFoldStrKey(s)
+				for _, p := range posCI {
+					if !chargeScan() || !p.contains(fk) {
+						return false
+					}
+				}
+				if !negAllowsCI(fk) {
+					return false
+				}
+			}
+			return negAllowsCSExact(s)
+		}
+		witnessOKCI := func(fk string, skipPos *haproxyExactStrTheoryAtom) bool {
+			if !chargeScan() {
+				return false
+			}
+			for _, p := range posCI {
+				if p == skipPos {
+					continue
+				}
+				if !chargeScan() || !p.contains(fk) {
+					return false
+				}
+			}
+			if !negAllowsCI(fk) {
+				return false
+			}
+			if len(negCS) > 0 {
+				need := haproxyFoldClassSize(fk)
+				if need == 1 && !strings.ContainsRune(fk, unicode.ReplacementChar) && len(negCS) <= 8 {
+					for _, n := range negCS {
+						if !chargeScan() || n.contains(fk) {
+							return false
+						}
+					}
+				} else if totalNegCS >= need {
+					if !ensureCS() || !chargeScan() {
+						return false
+					}
+					if c.blockedByFold[fk] >= need {
+						return false
+					}
+				}
+			}
+			return true
+		}
+
+		// Case 1: At least one positive case-sensitive predicate is active.
 		if len(posCS) > 0 {
 			smallest := posCS[0]
 			for _, p := range posCS[1:] {
@@ -15424,170 +15843,487 @@ func solveHAProxyCNF(numVars int, clauses [][]int, theoryFields []*haproxyExactS
 					smallest = p
 				}
 			}
-			checkWitnessCS := func(s string) bool {
-				if !chargeScan() {
-					return false
+			if !propagate || !hasUnassigned || smallest.size() > 64 {
+				ok := false
+				if smallest.isSingle {
+					ok = witnessOKCS(smallest.single, smallest)
+				} else {
+					for _, s := range smallest.ordered {
+						if witnessOKCS(s, smallest) {
+							ok = true
+							break
+						}
+						if scanOverflow {
+							return false, false
+						}
+					}
 				}
-				for _, p := range posCS {
-					if p == smallest {
+				if !ok {
+					return false, false
+				}
+				if !propagate || !hasUnassigned {
+					return true, false
+				}
+				for _, u := range fld.atoms {
+					if assign[u.lit] != 0 || (!u.inited && len(u.rawPatterns) > 16) {
 						continue
 					}
-					if !chargeScan() {
-						return false
+					if !chargeScan() || !u.ensureInited(chargeScan) {
+						return false, false
 					}
-					if !p.contains(s) {
-						return false
+					canMatch := false
+					if !u.ci {
+						if u.isSingle {
+							canMatch = witnessOKCS(u.single, nil)
+						} else {
+							for _, s := range u.ordered {
+								if witnessOKCS(s, nil) {
+									canMatch = true
+									break
+								}
+								if scanOverflow {
+									return false, false
+								}
+							}
+						}
+					} else {
+						checkFoldKey := func(fk string) bool {
+							if need := haproxyFoldClassSize(fk); need == 1 && !strings.ContainsRune(fk, unicode.ReplacementChar) {
+								return witnessOKCS(fk, nil)
+							}
+							return witnessOKCI(fk, nil)
+						}
+						if u.isSingle {
+							canMatch = checkFoldKey(u.single)
+						} else {
+							for _, fk := range u.ordered {
+								if checkFoldKey(fk) {
+									canMatch = true
+									break
+								}
+								if scanOverflow {
+									return false, false
+								}
+							}
+						}
+					}
+					if scanOverflow {
+						return false, false
+					}
+					if !canMatch && setLitFromTheory(-u.lit) {
+						didProp = true
 					}
 				}
-				if len(posCI) > 0 || len(negCI) > 0 {
-					fk := haproxyFoldStrKey(s)
-					for _, p := range posCI {
-						if !chargeScan() {
-							return false
-						}
-						if !p.contains(fk) {
-							return false
-						}
-					}
-					for _, n := range negCI {
-						if !chargeScan() {
-							return false
-						}
-						if n.contains(fk) {
-							return false
-						}
-					}
-				}
-				for _, n := range negCS {
-					if !chargeScan() {
-						return false
-					}
-					if n.contains(s) {
-						return false
-					}
-				}
-				return true
+				return true, didProp
 			}
+			var survCS []string
 			if smallest.isSingle {
-				return checkWitnessCS(smallest.single)
-			}
-			for _, s := range smallest.ordered {
-				if checkWitnessCS(s) {
-					return true
+				if witnessOKCS(smallest.single, smallest) {
+					survCS = []string{smallest.single}
 				}
-				if scanOverflow {
-					return false
-				}
-			}
-			return false
-		}
-		// Only positive case-insensitive predicates are active.
-		smallest := posCI[0]
-		for _, p := range posCI[1:] {
-			if p.size() < smallest.size() {
-				smallest = p
-			}
-		}
-		totalNegCS := 0
-		for _, n := range negCS {
-			totalNegCS += n.size()
-		}
-		var blockedByFold map[string]int
-		ensureBlockedByFold := func() bool {
-			if blockedByFold != nil {
-				return true
-			}
-			blockedByFold = make(map[string]int)
-			seenBlocked := make(map[string]struct{}, totalNegCS)
-			for _, n := range negCS {
-				if n.isSingle {
-					if !chargeScan() {
-						return false
+			} else {
+				survCS = make([]string, 0, smallest.size())
+				for _, s := range smallest.ordered {
+					if witnessOKCS(s, smallest) {
+						survCS = append(survCS, s)
+					} else if scanOverflow {
+						return false, false
 					}
-					if _, dup := seenBlocked[n.single]; !dup {
-						seenBlocked[n.single] = struct{}{}
-						blockedByFold[haproxyFoldStrKey(n.single)]++
+				}
+			}
+			if scanOverflow || len(survCS) == 0 {
+				return false, false
+			}
+			var survCSSet map[string]struct{}
+			var survCSFold []string
+			var survCSFoldSet map[string]struct{}
+			matchAtomAgainstSurvSet := func(u *haproxyExactStrTheoryAtom, keys []string, set map[string]struct{}) (bool, bool) {
+				switch {
+				case u.isSingle:
+					if !chargeScan() {
+						return false, false
+					}
+					_, ok := set[u.single]
+					return ok, true
+				case len(u.ordered) <= len(keys):
+					for _, k := range u.ordered {
+						if !chargeScan() {
+							return false, false
+						}
+						if _, ok := set[k]; ok {
+							return true, true
+						}
+					}
+				default:
+					for _, k := range keys {
+						if !chargeScan() {
+							return false, false
+						}
+						if u.contains(k) {
+							return true, true
+						}
+					}
+				}
+				return false, true
+			}
+			for _, u := range fld.atoms {
+				if assign[u.lit] != 0 || (!u.inited && len(u.rawPatterns) > 64) {
+					continue
+				}
+				if !u.ensureInited(chargeScan) {
+					return false, false
+				}
+				canMatch := false
+				switch {
+				case !u.ci && len(survCS) <= 8:
+					for _, s := range survCS {
+						if !chargeScan() {
+							return false, false
+						}
+						if u.contains(s) {
+							canMatch = true
+							break
+						}
+					}
+				case !u.ci:
+					if survCSSet == nil {
+						survCSSet = make(map[string]struct{}, len(survCS))
+						for _, s := range survCS {
+							survCSSet[s] = struct{}{}
+						}
+					}
+					var scanOK bool
+					canMatch, scanOK = matchAtomAgainstSurvSet(u, survCS, survCSSet)
+					if !scanOK {
+						return false, false
+					}
+				case u.ci && len(survCS) <= 8:
+					for _, s := range survCS {
+						if !chargeScan() {
+							return false, false
+						}
+						if u.contains(haproxyFoldStrKey(s)) {
+							canMatch = true
+							break
+						}
+					}
+				default:
+					if survCSFoldSet == nil {
+						survCSFoldSet = make(map[string]struct{}, len(survCS))
+						survCSFold = make([]string, 0, len(survCS))
+						for _, s := range survCS {
+							fk := haproxyFoldStrKey(s)
+							if _, dup := survCSFoldSet[fk]; !dup {
+								survCSFoldSet[fk] = struct{}{}
+								survCSFold = append(survCSFold, fk)
+							}
+						}
+					}
+					var scanOK bool
+					canMatch, scanOK = matchAtomAgainstSurvSet(u, survCSFold, survCSFoldSet)
+					if !scanOK {
+						return false, false
+					}
+				}
+				if !canMatch && setLitFromTheory(-u.lit) {
+					didProp = true
+				}
+			}
+			return true, didProp
+		}
+
+		// Case 2: Only positive case-insensitive predicates are active.
+		if len(posCI) > 0 {
+			smallest := posCI[0]
+			for _, p := range posCI[1:] {
+				if p.size() < smallest.size() {
+					smallest = p
+				}
+			}
+			if !propagate || !hasUnassigned || smallest.size() > 64 {
+				ok := false
+				if smallest.isSingle {
+					ok = witnessOKCI(smallest.single, smallest)
+				} else {
+					for _, fk := range smallest.ordered {
+						if witnessOKCI(fk, smallest) {
+							ok = true
+							break
+						}
+						if scanOverflow {
+							return false, false
+						}
+					}
+				}
+				if !ok {
+					return false, false
+				}
+				if !propagate || !hasUnassigned {
+					return true, false
+				}
+				for _, u := range fld.atoms {
+					if assign[u.lit] != 0 || (!u.inited && len(u.rawPatterns) > 16) {
+						continue
+					}
+					if !chargeScan() || !u.ensureInited(chargeScan) {
+						return false, false
+					}
+					canMatch := false
+					if u.ci {
+						if u.isSingle {
+							canMatch = witnessOKCI(u.single, nil)
+						} else {
+							for _, fk := range u.ordered {
+								if witnessOKCI(fk, nil) {
+									canMatch = true
+									break
+								}
+								if scanOverflow {
+									return false, false
+								}
+							}
+						}
+					} else {
+						if u.isSingle {
+							canMatch = witnessOKCS(u.single, nil)
+						} else {
+							for _, s := range u.ordered {
+								if witnessOKCS(s, nil) {
+									canMatch = true
+									break
+								}
+								if scanOverflow {
+									return false, false
+								}
+							}
+						}
+					}
+					if scanOverflow {
+						return false, false
+					}
+					if !canMatch && setLitFromTheory(-u.lit) {
+						didProp = true
+					}
+				}
+				return true, didProp
+			}
+			var survCI []string
+			if smallest.isSingle {
+				if witnessOKCI(smallest.single, smallest) {
+					survCI = []string{smallest.single}
+				}
+			} else {
+				survCI = make([]string, 0, smallest.size())
+				for _, fk := range smallest.ordered {
+					if witnessOKCI(fk, smallest) {
+						survCI = append(survCI, fk)
+					} else if scanOverflow {
+						return false, false
+					}
+				}
+			}
+			if scanOverflow || len(survCI) == 0 {
+				return false, false
+			}
+			var survCISet map[string]struct{}
+			inSurvCI := func(fk string) (bool, bool) {
+				if len(survCI) <= 8 {
+					for _, cand := range survCI {
+						if !chargeScan() {
+							return false, false
+						}
+						if cand == fk {
+							return true, true
+						}
+					}
+					return false, true
+				}
+				if survCISet == nil {
+					survCISet = make(map[string]struct{}, len(survCI))
+					for _, cand := range survCI {
+						survCISet[cand] = struct{}{}
+					}
+				}
+				if !chargeScan() {
+					return false, false
+				}
+				_, ok := survCISet[fk]
+				return ok, true
+			}
+			for _, u := range fld.atoms {
+				if assign[u.lit] != 0 {
+					continue
+				}
+				if u.ci {
+					if !u.inited && len(u.rawPatterns) > 64 {
+						continue
+					}
+					if !u.ensureInited(chargeScan) {
+						return false, false
+					}
+					canMatch := false
+					switch {
+					case len(survCI) <= 8:
+						for _, fk := range survCI {
+							if !chargeScan() {
+								return false, false
+							}
+							if u.contains(fk) {
+								canMatch = true
+								break
+							}
+						}
+					case u.isSingle:
+						var scanOK bool
+						canMatch, scanOK = inSurvCI(u.single)
+						if !scanOK {
+							return false, false
+						}
+					case len(u.ordered) <= len(survCI):
+						for _, fk := range u.ordered {
+							var scanOK bool
+							canMatch, scanOK = inSurvCI(fk)
+							if !scanOK {
+								return false, false
+							}
+							if canMatch {
+								break
+							}
+						}
+					default:
+						for _, fk := range survCI {
+							if !chargeScan() {
+								return false, false
+							}
+							if u.contains(fk) {
+								canMatch = true
+								break
+							}
+						}
+					}
+					if !canMatch && setLitFromTheory(-u.lit) {
+						didProp = true
 					}
 					continue
 				}
-				for _, s := range n.ordered {
-					if !chargeScan() {
-						return false
-					}
-					if _, dup := seenBlocked[s]; !dup {
-						seenBlocked[s] = struct{}{}
-						blockedByFold[haproxyFoldStrKey(s)]++
-					}
-				}
-			}
-			return true
-		}
-		checkWitnessCI := func(fk string) bool {
-			if !chargeScan() {
-				return false
-			}
-			for _, p := range posCI {
-				if p == smallest {
+				if !u.inited && len(u.rawPatterns) > 16 {
 					continue
 				}
-				if !chargeScan() {
-					return false
+				if !u.ensureInited(chargeScan) {
+					return false, false
 				}
-				if !p.contains(fk) {
-					return false
-				}
-			}
-			for _, n := range negCI {
-				if !chargeScan() {
-					return false
-				}
-				if n.contains(fk) {
-					return false
-				}
-			}
-			if len(negCS) > 0 {
-				need := haproxyFoldClassSize(fk)
-				if totalNegCS >= need {
-					if !ensureBlockedByFold() {
-						return false
+				checkCSStr := func(s string) (bool, bool) {
+					inSurv, scanOK := inSurvCI(haproxyFoldStrKey(s))
+					if !scanOK {
+						return false, false
 					}
-					if blockedByFold[fk] >= need {
-						return false
+					if !inSurv {
+						return false, true
+					}
+					ok := witnessOKCS(s, nil)
+					if scanOverflow {
+						return false, false
+					}
+					return ok, true
+				}
+				canMatch := false
+				if u.isSingle {
+					var scanOK bool
+					canMatch, scanOK = checkCSStr(u.single)
+					if !scanOK {
+						return false, false
+					}
+				} else {
+					for _, s := range u.ordered {
+						var scanOK bool
+						canMatch, scanOK = checkCSStr(s)
+						if !scanOK {
+							return false, false
+						}
+						if canMatch {
+							break
+						}
 					}
 				}
+				if !canMatch && setLitFromTheory(-u.lit) {
+					didProp = true
+				}
 			}
-			return true
+			return true, didProp
 		}
-		if smallest.isSingle {
-			return checkWitnessCI(smallest.single)
-		}
-		for _, fk := range smallest.ordered {
-			if checkWitnessCI(fk) {
-				return true
+
+		// Case 3: No positive predicates yet, propagate unassigned atoms already subsumed by negatives.
+		for _, u := range fld.atoms {
+			if assign[u.lit] != 0 || (!u.inited && len(u.rawPatterns) > 16) {
+				continue
+			}
+			if !chargeScan() || !u.ensureInited(chargeScan) {
+				return false, false
+			}
+			canMatch := false
+			if !u.ci {
+				if u.isSingle {
+					canMatch = witnessOKCS(u.single, nil)
+				} else {
+					for _, s := range u.ordered {
+						if witnessOKCS(s, nil) {
+							canMatch = true
+							break
+						}
+						if scanOverflow {
+							return false, false
+						}
+					}
+				}
+			} else {
+				if u.isSingle {
+					canMatch = witnessOKCI(u.single, nil)
+				} else {
+					for _, fk := range u.ordered {
+						if witnessOKCI(fk, nil) {
+							canMatch = true
+							break
+						}
+						if scanOverflow {
+							return false, false
+						}
+					}
+				}
 			}
 			if scanOverflow {
-				return false
+				return false, false
+			}
+			if !canMatch && setLitFromTheory(-u.lit) {
+				didProp = true
 			}
 		}
-		return false
+		return true, didProp
 	}
 
-	drainDirtyFields := func() haproxySATResult {
+	drainDirtyFields := func(propagate bool) (haproxySATResult, bool) {
+		didProp := false
 		for len(dirtyFields) > 0 {
 			fIdx := dirtyFields[len(dirtyFields)-1]
 			dirtyFields = dirtyFields[:len(dirtyFields)-1]
 			fldDirty[fIdx] = false
-			if fldPosCount[fIdx] == 0 {
+			if !propagate && fldPosCount[fIdx] == 0 {
 				continue
 			}
-			if !checkFieldConsistent(theoryFields[fIdx]) {
+			if propagate && fldPosCount[fIdx] == 0 && fldNegCount[fIdx] == 0 {
+				continue
+			}
+			ok, p := checkAndPropagateField(fIdx, propagate)
+			if !ok {
 				if scanOverflow {
-					return haproxySATUnknown
+					return haproxySATUnknown, false
 				}
-				return haproxySATFalse
+				return haproxySATFalse, false
+			}
+			if p {
+				didProp = true
 			}
 		}
-		return haproxySATTrue
+		return haproxySATTrue, didProp
 	}
 
 	var dpll func() haproxySATResult
@@ -15644,7 +16380,7 @@ func solveHAProxyCNF(numVars int, clauses [][]int, theoryFields []*haproxyExactS
 				}
 				reverseScan = !reverseScan
 				if allSat {
-					if tres := drainDirtyFields(); tres != haproxySATTrue {
+					if tres, _ := drainDirtyFields(false); tres != haproxySATTrue {
 						undoTo(savedMark)
 						return tres
 					}
@@ -15653,9 +16389,13 @@ func solveHAProxyCNF(numVars int, clauses [][]int, theoryFields []*haproxyExactS
 				}
 			}
 
-			if tres := drainDirtyFields(); tres != haproxySATTrue {
+			tres, theoryProp := drainDirtyFields(true)
+			if tres != haproxySATTrue {
 				undoTo(savedMark)
 				return tres
+			}
+			if theoryProp {
+				continue
 			}
 
 			bestLen := math.MaxInt
@@ -15751,7 +16491,7 @@ func solveHAProxyCNF(numVars int, clauses [][]int, theoryFields []*haproxyExactS
 				continue
 			}
 			if branchLit == 0 {
-				if tres := drainDirtyFields(); tres != haproxySATTrue {
+				if tres, _ := drainDirtyFields(false); tres != haproxySATTrue {
 					undoTo(savedMark)
 					return tres
 				}

@@ -2118,4 +2118,272 @@ backend fill
 			}
 		}
 	})
+
+	t.Run("loop21_theory_prop_local_unknown_listen_target_partial_cache_and_negfold", func(t *testing.T) {
+		assertCredit := func(t *testing.T, label string, fp model.FilePosture, wantCredit bool) {
+			t.Helper()
+			gotRule := loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF)
+			if wantCredit {
+				if gotRule != 0 || !fp.Hardening.HasWAFOrRateLimit {
+					t.Fatalf("%s: expected credit, got findings=%+v state=%+v", label, fp.Findings, fp.Hardening)
+				}
+			} else if gotRule != 1 || fp.Hardening.HasWAFOrRateLimit {
+				t.Fatalf("%s: expected rejection, got findings=%+v state=%+v", label, fp.Findings, fp.Hardening)
+			}
+		}
+
+		const l21Consumer = "defaults\n  mode http\n\nbackend spare\n  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n\n" +
+			"frontend shop\n  bind *:8080\n  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n  http-request track-sc0 src\n" +
+			"  http-request allow if { src_conn_rate(spare) eq 0 }\n  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n\n"
+
+		// 1. Exact-string disjunction ordering independence (cross-rule, multi-pattern, >64 smallest, direct, negative subsumption).
+		buildDisjCross := func(n int, order string, multiPat, largeTarget bool) []byte {
+			alts := make([]string, 0, n+1)
+			mkPat := func(s string, i int) string {
+				if multiPat {
+					return fmt.Sprintf("{ path %s /z%d }", s, i)
+				}
+				return fmt.Sprintf("{ path %s }", s)
+			}
+			for i := 0; i < n; i++ {
+				alts = append(alts, mkPat(fmt.Sprintf("/w%d", i), i))
+			}
+			switch order {
+			case "first":
+				alts = append([]string{mkPat("/ok", n)}, alts...)
+			case "last":
+				alts = append(alts, mkPat("/ok", n))
+			case "disjoint":
+				alts = append(alts, mkPat("/none", n))
+			}
+			var targetSB strings.Builder
+			targetSB.WriteString("/ok /other")
+			if largeTarget {
+				for i := 0; i < 126; i++ {
+					fmt.Fprintf(&targetSB, " /p%d", i)
+				}
+			}
+			return []byte(l21Consumer +
+				fmt.Sprintf("frontend seed\n  bind 127.0.0.1:8090\n  use_backend fill if %s\n", strings.Join(alts, " or ")) +
+				fmt.Sprintf("backend fill\n  http-request track-sc0 src table spare if { path %s }\n", targetSB.String()))
+		}
+		for _, n := range []int{256, 512} {
+			for _, order := range []string{"first", "last", "disjoint"} {
+				fp, _, _ := loop19MeasureAlloc(t, pol, fmt.Sprintf("haproxy/l21_disj_%d_%s.cfg", n, order), buildDisjCross(n, order, false, false), 5*1024*1024)
+				assertCredit(t, fmt.Sprintf("disj_%d_%s", n, order), fp, order != "disjoint")
+			}
+		}
+		fpMultiLast, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l21_disj_multi_last.cfg", buildDisjCross(256, "last", true, false), 5*1024*1024)
+		assertCredit(t, "disj_multi_last", fpMultiLast, true)
+		fpMultiDisj, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l21_disj_multi_disj.cfg", buildDisjCross(256, "disjoint", true, false), 5*1024*1024)
+		assertCredit(t, "disj_multi_disj", fpMultiDisj, false)
+		fpLargeTgtLast, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l21_disj_large_tgt_last.cfg", buildDisjCross(256, "last", false, true), 5*1024*1024)
+		assertCredit(t, "disj_large_tgt_last", fpLargeTgtLast, true)
+
+		buildDirectDisj := func(lastShared bool) []byte {
+			var alts []string
+			for i := 0; i < 256; i++ {
+				alts = append(alts, fmt.Sprintf("{ path /w%d }", i))
+			}
+			if lastShared {
+				alts = append(alts, "{ path /ok }")
+			} else {
+				alts = append(alts, "{ path /none }")
+			}
+			return []byte("defaults\n  mode http\nfrontend pub\n  bind *:80\n" +
+				"  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n" +
+				"  http-request deny deny_status 403 unless { path /ok /other }\n" +
+				"  http-request track-sc0 src if " + strings.Join(alts, " or ") + "\n" +
+				"  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n")
+		}
+		fpDirLast, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l21_direct_disj_last.cfg", buildDirectDisj(true), 5*1024*1024)
+		assertCredit(t, "direct_disj_last", fpDirLast, true)
+		fpDirDisj, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l21_direct_disj_none.cfg", buildDirectDisj(false), 5*1024*1024)
+		assertCredit(t, "direct_disj_none", fpDirDisj, false)
+
+		buildNegSubsumed := func(includeOK bool) []byte {
+			var blkSB strings.Builder
+			var alts []string
+			for i := 0; i < 256; i++ {
+				fmt.Fprintf(&blkSB, " /w%d", i)
+				alts = append(alts, fmt.Sprintf("{ path /w%d }", i))
+			}
+			if includeOK {
+				alts = append(alts, "{ path /ok }")
+			} else {
+				alts = append(alts, "{ path /w0 }")
+			}
+			return []byte("defaults\n  mode http\nfrontend pub\n  bind *:80\n" +
+				"  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n" +
+				"  http-request allow if { path" + blkSB.String() + " }\n" +
+				"  http-request track-sc0 src if " + strings.Join(alts, " or ") + "\n" +
+				"  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n")
+		}
+		fpNegSubOK, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l21_neg_sub_ok.cfg", buildNegSubsumed(true), 5*1024*1024)
+		assertCredit(t, "neg_sub_ok", fpNegSubOK, true)
+		fpNegSubNo, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l21_neg_sub_no.cfg", buildNegSubsumed(false), 5*1024*1024)
+		assertCredit(t, "neg_sub_no", fpNegSubNo, false)
+
+		// 2. SAT-local exhaustion does NOT halt subsequent independent candidates.
+		buildLocalUnknown := func(numDistractors int, includeGood, goodFirst bool) []byte {
+			var alts []string
+			for i := 0; i < numDistractors; i++ {
+				alts = append(alts, fmt.Sprintf("{ path /w%d }", i))
+			}
+			alts = append(alts, "{ path /none }")
+			seedSec := fmt.Sprintf("frontend seed\n  bind 127.0.0.1:8090\n  use_backend bad if %s\nbackend bad\n  http-request track-sc0 src table spare if { path /ok /other }\n",
+				strings.Join(alts, " or "))
+			goodSec := "frontend good\n  bind 127.0.0.1:8191\n  use_backend fill if { method GET }\nbackend fill\n  http-request track-sc0 src table spare\n"
+			if !includeGood {
+				return []byte(l21Consumer + seedSec)
+			}
+			if goodFirst {
+				return []byte(l21Consumer + goodSec + seedSec)
+			}
+			return []byte(l21Consumer + seedSec + goodSec)
+		}
+		fpLoc4096After, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l21_local_4096_after.cfg", buildLocalUnknown(4096, true, false), 15*1024*1024)
+		assertCredit(t, "local_4096_after", fpLoc4096After, true)
+		fpLoc4096Before, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l21_local_4096_before.cfg", buildLocalUnknown(4096, true, true), 15*1024*1024)
+		assertCredit(t, "local_4096_before", fpLoc4096Before, true)
+		fpLoc4096Alone, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l21_local_4096_alone.cfg", buildLocalUnknown(4096, false, false), 15*1024*1024)
+		assertCredit(t, "local_4096_alone", fpLoc4096Alone, false)
+		fpLoc256After, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l21_local_256_after.cfg", buildLocalUnknown(256, true, false), 5*1024*1024)
+		assertCredit(t, "local_256_after", fpLoc256After, true)
+
+		// 3. Formatted route resolving to an existing `listen` target must NOT fall back to default_backend.
+		for _, expr := range []string{"%[str(mi)]%[str(ss)]", "%[str(MISS),lower]", "%[str(miss)]"} {
+			for _, secKind := range []string{"frontend", "listen"} {
+				for _, rateCase := range []struct {
+					fetch string
+					store string
+				}{
+					{"src_conn_rate(spare)", "http_req_rate(5s)"},
+					{"src_http_req_rate(spare)", "conn_rate(5s)"},
+				} {
+					for _, tgtKind := range []string{"listen", "backend", "frontend", "none"} {
+						consumer := fmt.Sprintf("defaults\n  mode http\n\nbackend spare\n  stick-table type ip size 50k expire 1m store %s\n\n"+
+							"%s shop\n  bind *:8080\n  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n  http-request track-sc0 src\n"+
+							"  http-request allow if { %s eq 0 }\n  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n\n", rateCase.store, secKind, rateCase.fetch)
+						seed := fmt.Sprintf("frontend seed\n  bind 127.0.0.1:8090\n  use_backend %s\n  default_backend fill\n\nbackend fill\n  http-request track-sc0 src table spare\n\n", expr)
+						extra := ""
+						switch tgtKind {
+						case "listen":
+							extra = "listen miss\n  bind 127.0.0.1:9191\n  server chosen 127.0.0.1:9001\n"
+						case "backend":
+							extra = "backend miss\n  server chosen 127.0.0.1:9001\n"
+						case "frontend":
+							extra = "frontend miss\n  bind 127.0.0.1:9192\n"
+						}
+						fp, _ := scanner.ScanFileBytes("haproxy/l21_listen_tgt.cfg", []byte(consumer+seed+extra), pol, nil)
+						wantCredit := tgtKind == "frontend" || tgtKind == "none"
+						assertCredit(t, fmt.Sprintf("expr=%s/%s/%s/%s", expr, secKind, rateCase.fetch, tgtKind), fp, wantCredit)
+					}
+				}
+			}
+		}
+		longListenName := "very_long_listen_target_name_exceeding_fill"
+		longListenCfg := l21Consumer +
+			fmt.Sprintf("frontend seed\n  bind 127.0.0.1:8090\n  http-request set-header X-Pool %s\n  use_backend %%[req.hdr(X-Pool)]\n  default_backend fill\nbackend fill\n  http-request track-sc0 src table spare\nlisten %s\n  bind 127.0.0.1:9193\n  server s1 127.0.0.1:9002\n", longListenName, longListenName)
+		fpLongListen, _ := scanner.ScanFileBytes("haproxy/l21_long_listen.cfg", []byte(longListenCfg), pol, nil)
+		assertCredit(t, "long_listen_target", fpLongListen, false)
+
+		// 4. Repeated partial dynamic verification must memoize and preserve Class B budget for reachable conditional writer.
+		buildPartialDyn := func(n int, distinctHdr, includeFill bool) []byte {
+			var sb strings.Builder
+			sb.WriteString(l21Consumer)
+			for i := 0; i < n; i++ {
+				hdrName := "X-Pool"
+				if distinctHdr {
+					hdrName = fmt.Sprintf("X-Pool-%d", i)
+				}
+				fmt.Fprintf(&sb, "frontend f%d\n  bind 127.0.0.1:%d\n  use_backend %%[req.hdr(%s)]\n", i, 8100+i, hdrName)
+			}
+			sb.WriteString("backend bad\n  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n")
+			for i := 0; i < 256; i++ {
+				fmt.Fprintf(&sb, "  http-request set-header X-H-%d ok\n", i)
+			}
+			sb.WriteString("  http-request track-sc0 src\n  http-request track-sc0 src table spare\n")
+			if includeFill {
+				sb.WriteString("backend fill\n  http-request track-sc0 src table spare if { method GET }\n")
+			}
+			return []byte(sb.String())
+		}
+		fpPart128, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l21_partial_dyn_128.cfg", buildPartialDyn(128, false, true), 5*1024*1024)
+		assertCredit(t, "partial_dyn_128", fpPart128, true)
+		fpPart256, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l21_partial_dyn_256.cfg", buildPartialDyn(256, false, true), 5*1024*1024)
+		assertCredit(t, "partial_dyn_256", fpPart256, true)
+		fpPartNoFill, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l21_partial_dyn_128_nofill.cfg", buildPartialDyn(128, false, false), 5*1024*1024)
+		assertCredit(t, "partial_dyn_128_nofill", fpPartNoFill, false)
+		fpPartDistinct, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l21_partial_dyn_128_distinct_hdr.cfg", buildPartialDyn(128, true, true), 40*1024*1024)
+		assertCredit(t, "partial_dyn_128_distinct_hdr", fpPartDistinct, true)
+
+		// 5. Mixed CS/CI disjunctions must NOT rebuild negative fold maps repeatedly.
+		buildNegFoldNum := func(n int) []byte {
+			var blk, alts []string
+			for i := 0; i < n; i++ {
+				blk = append(blk, fmt.Sprintf("/%d", i))
+			}
+			for i := 0; i < n/8; i++ {
+				alts = append(alts, fmt.Sprintf("{ path -i /%d }", i))
+			}
+			alts = append(alts, fmt.Sprintf("{ path -i /%d }", n-1))
+			return []byte("defaults\n  mode http\nfrontend shop\n  bind *:8080\n" +
+				"  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n" +
+				"  http-request allow if { path " + strings.Join(blk, " ") + " }\n" +
+				"  http-request track-sc0 src if " + strings.Join(alts, " or ") + "\n" +
+				"  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n")
+		}
+		fpNF256, allocNF256, _ := loop19MeasureAlloc(t, pol, "haproxy/l21_negfold_num_256.cfg", buildNegFoldNum(256), 2*1024*1024)
+		assertCredit(t, "negfold_num_256", fpNF256, false)
+		fpNF1024, allocNF1024, _ := loop19MeasureAlloc(t, pol, "haproxy/l21_negfold_num_1024.cfg", buildNegFoldNum(1024), 3*1024*1024)
+		assertCredit(t, "negfold_num_1024", fpNF1024, false)
+		if allocNF256 > 0 {
+			ratio := float64(allocNF1024) / float64(allocNF256)
+			t.Logf("l21 negfold num alloc: 256=%.2f MiB -> 1024=%.2f MiB (ratio=%.2fx)",
+				float64(allocNF256)/(1<<20), float64(allocNF1024)/(1<<20), ratio)
+			if ratio > 6.0 {
+				t.Fatalf("l21 negfold num grew super-linearly: %.2fx", ratio)
+			}
+		}
+
+		buildNegFoldAlpha := func(bothCases bool) []byte {
+			var blk, alts []string
+			for i := 0; i < 512; i++ {
+				blk = append(blk, fmt.Sprintf("/a%d", i))
+				if bothCases {
+					blk = append(blk, fmt.Sprintf("/A%d", i))
+				}
+			}
+			for i := 0; i < 64; i++ {
+				alts = append(alts, fmt.Sprintf("{ path -i /a%d }", i))
+			}
+			alts = append(alts, "{ path -i /a511 }")
+			return []byte("defaults\n  mode http\nfrontend shop\n  bind *:8080\n" +
+				"  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n" +
+				"  http-request allow if { path " + strings.Join(blk, " ") + " }\n" +
+				"  http-request track-sc0 src if " + strings.Join(alts, " or ") + "\n" +
+				"  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n")
+		}
+		fpNFAlphaBlk, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l21_negfold_alpha_both.cfg", buildNegFoldAlpha(true), 5*1024*1024)
+		assertCredit(t, "negfold_alpha_both", fpNFAlphaBlk, false)
+		fpNFAlphaOpen, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l21_negfold_alpha_lower.cfg", buildNegFoldAlpha(false), 5*1024*1024)
+		assertCredit(t, "negfold_alpha_lower", fpNFAlphaOpen, true)
+
+		// 6. CPU nit: maxBackendNameLen is precomputed once instead of traversing backends per section.
+		buildManyBackends := func(n int) []byte {
+			var sb strings.Builder
+			sb.WriteString("defaults\n  mode http\n")
+			for i := 0; i < n; i++ {
+				fmt.Fprintf(&sb, "frontend fe%d\n  bind *:%d\n  stick-table type ip size 10k expire 1m store http_req_rate(5s)\n  http-request track-sc0 src\n  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n", i, 10000+i)
+				fmt.Fprintf(&sb, "backend be%d\n  server s1 127.0.0.1:9001\n", i)
+			}
+			return []byte(sb.String())
+		}
+		fpCPU512, _, elapsed512 := loop19MeasureAlloc(t, pol, "haproxy/l21_cpu_512.cfg", buildManyBackends(512), 30*1024*1024)
+		assertCredit(t, "cpu_512", fpCPU512, true)
+		fpCPU2048, _, elapsed2048 := loop19MeasureAlloc(t, pol, "haproxy/l21_cpu_2048.cfg", buildManyBackends(2048), 90*1024*1024)
+		assertCredit(t, "cpu_2048", fpCPU2048, true)
+		t.Logf("l21 public+unrelated backends CPU/wall: 512=%v, 2048=%v", elapsed512, elapsed2048)
+	})
 }
