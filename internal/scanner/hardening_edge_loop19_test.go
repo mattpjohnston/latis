@@ -1850,4 +1850,272 @@ backend fill_pool
 			}
 		}
 	})
+
+	t.Run("loop20_dpllt_exact_str_missing_format_tier_fairness_and_expr_alloc", func(t *testing.T) {
+		assertCredit := func(t *testing.T, name string, fp model.FilePosture, want bool) {
+			t.Helper()
+			wantFindings := 1
+			if want {
+				wantFindings = 0
+			}
+			gotFindings := loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF)
+			if fp.Hardening.HasWAFOrRateLimit != want || gotFindings != wantFindings {
+				t.Fatalf("%s: got HasWAF=%v findings=%d, want HasWAF=%v findings=%d (all=%+v)",
+					name, fp.Hardening.HasWAFOrRateLimit, gotFindings, want, wantFindings, fp.Findings)
+			}
+		}
+
+		const l20Consumer = `defaults
+  mode http
+backend spare
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+frontend shop
+  bind *:8080
+  stick-table type ip size 50k expire 1m store http_req_rate(5s)
+  http-request track-sc0 src
+  http-request allow if { src_conn_rate(spare) eq 0 }
+  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }
+`
+
+		seqStr := func(n int, tmpl string) string {
+			var sb strings.Builder
+			for i := 0; i < n; i++ {
+				fmt.Fprintf(&sb, tmpl, i)
+			}
+			return sb.String()
+		}
+
+		// 1. Pattern-order independence on feasible overlapping exact-string lists (direct and cross-rule).
+		for _, n := range []int{128, 512} {
+			shared := fmt.Sprintf("/x%d", n-1)
+			second := "{ path" + seqStr(n-1, " /z%d") + " " + shared + " }"
+			firstSharedLast := "{ path" + seqStr(n, " /x%d") + " }"
+			firstSharedFirst := "{ path " + shared + seqStr(n-1, " /x%d") + " }"
+
+			for _, orderCase := range []struct {
+				label string
+				first string
+			}{
+				{"shared_first", firstSharedFirst},
+				{"shared_last", firstSharedLast},
+			} {
+				directCfg := fmt.Sprintf("defaults\n  mode http\nfrontend shop\n  bind *:8080\n  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n  http-request track-sc0 src if %s %s\n  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n",
+					orderCase.first, second)
+				fpDirect, _, _ := loop19MeasureAlloc(t, pol, fmt.Sprintf("haproxy/l20_perm_direct_%d_%s.cfg", n, orderCase.label), []byte(directCfg), 10*1024*1024)
+				assertCredit(t, fmt.Sprintf("perm_direct_%d_%s", n, orderCase.label), fpDirect, true)
+
+				crossCfg := l20Consumer + fmt.Sprintf("frontend seed\n  bind 127.0.0.1:8090\n  use_backend worker if %s\nbackend worker\n  http-request track-sc0 src table spare if %s\n  server one 127.0.0.1:9001\n",
+					orderCase.first, second)
+				fpCross, _, _ := loop19MeasureAlloc(t, pol, fmt.Sprintf("haproxy/l20_perm_cross_%d_%s.cfg", n, orderCase.label), []byte(crossCfg), 10*1024*1024)
+				assertCredit(t, fmt.Sprintf("perm_cross_%d_%s", n, orderCase.label), fpCross, true)
+			}
+
+			disjointSecond := "{ path" + seqStr(n, " /z%d") + " }"
+			crossDisjoint := l20Consumer + fmt.Sprintf("frontend seed\n  bind 127.0.0.1:8090\n  use_backend worker if %s\nbackend worker\n  http-request track-sc0 src table spare if %s\n  server one 127.0.0.1:9001\n",
+				firstSharedLast, disjointSecond)
+			fpDisjCross, _ := scanner.ScanFileBytes(fmt.Sprintf("haproxy/l20_disj_cross_%d.cfg", n), []byte(crossDisjoint), pol, nil)
+			assertCredit(t, fmt.Sprintf("disj_cross_%d", n), fpDisjCross, false)
+		}
+
+		// Negated superset exact-string short-circuit must still shadow tracked subset, while disjoint allows credit.
+		negShadowed := "frontend shop\n  bind *:8080\n  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n" +
+			"  http-request allow if { path" + seqStr(16, " /x%d") + " }\n" +
+			"  http-request track-sc0 src if { path /x1 }\n" +
+			"  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n"
+		fpNegShad, _ := scanner.ScanFileBytes("haproxy/l20_neg_shadowed.cfg", []byte(negShadowed), pol, nil)
+		assertCredit(t, "neg_shadowed", fpNegShad, false)
+
+		negDisjoint := "frontend shop\n  bind *:8080\n  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n" +
+			"  http-request allow if { path" + seqStr(16, " /x%d") + " }\n" +
+			"  http-request track-sc0 src if { path /y }\n" +
+			"  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n"
+		fpNegDisj, _ := scanner.ScanFileBytes("haproxy/l20_neg_disjoint.cfg", []byte(negDisjoint), pol, nil)
+		assertCredit(t, "neg_disjoint", fpNegDisj, true)
+
+		// 2. Single feasible 4,096 and 8,192 pattern predicates (direct and cross-rule) must credit.
+		for _, n := range []int{4096, 8192} {
+			pred := "{ path" + seqStr(n, " /x%d") + " }"
+			directSingle := fmt.Sprintf("defaults\n  mode http\nfrontend shop\n  bind *:8080\n  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n  http-request track-sc0 src if %s\n  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n", pred)
+			fpSingle, _, _ := loop19MeasureAlloc(t, pol, fmt.Sprintf("haproxy/l20_single_%d.cfg", n), []byte(directSingle), 30*1024*1024)
+			assertCredit(t, fmt.Sprintf("single_%d", n), fpSingle, true)
+
+			crossOverlap := l20Consumer + fmt.Sprintf("frontend seed\n  bind 127.0.0.1:8090\n  use_backend worker if %s\nbackend worker\n  http-request track-sc0 src table spare if { path /x1 }\n  server one 127.0.0.1:9001\n", pred)
+			fpCrossOvlp, _, _ := loop19MeasureAlloc(t, pol, fmt.Sprintf("haproxy/l20_cross_overlap_%d.cfg", n), []byte(crossOverlap), 30*1024*1024)
+			assertCredit(t, fmt.Sprintf("cross_overlap_%d", n), fpCrossOvlp, true)
+		}
+
+		// 3. Constant-folded missing backend must fall back to default_backend and stop later use_backend rules.
+		missingFmtCases := []struct {
+			name string
+			tail string
+			want bool
+		}{
+			{
+				name: "str_concat_miss_fallback_credit",
+				want: true,
+				tail: `frontend seed
+  bind 127.0.0.1:8090
+  use_backend %[str(mi)]%[str(ss)]
+  default_backend fill
+backend fill
+  http-request track-sc0 src table spare
+`,
+			},
+			{
+				name: "str_suffix_pool_miss_fallback_credit",
+				want: true,
+				tail: `frontend seed
+  bind 127.0.0.1:8090
+  use_backend %[str(miss)]_pool
+  default_backend fill
+backend fill
+  http-request track-sc0 src table spare
+`,
+			},
+			{
+				name: "str_lower_miss_fallback_credit",
+				want: true,
+				tail: `frontend seed
+  bind 127.0.0.1:8090
+  use_backend %[str(MISS),lower]
+  default_backend fill
+backend fill
+  http-request track-sc0 src table spare
+`,
+			},
+			{
+				name: "empty_str_fallback_credit",
+				want: true,
+				tail: `frontend seed
+  bind 127.0.0.1:8090
+  use_backend %[str()]
+  default_backend fill
+backend fill
+  http-request track-sc0 src table spare
+`,
+			},
+			{
+				name: "str_concat_miss_present_nonwriter_reject",
+				want: false,
+				tail: `frontend seed
+  bind 127.0.0.1:8090
+  use_backend %[str(mi)]%[str(ss)]
+  default_backend fill
+backend miss
+  server one 127.0.0.1:9001
+backend fill
+  http-request track-sc0 src table spare
+`,
+			},
+			{
+				name: "str_concat_miss_stops_later_use_backend_reject",
+				want: false,
+				tail: `frontend seed
+  bind 127.0.0.1:8090
+  use_backend %[str(mi)]%[str(ss)]
+  use_backend fill
+backend fill
+  http-request track-sc0 src table spare
+`,
+			},
+		}
+		for _, tc := range missingFmtCases {
+			t.Run("missing_fmt_"+tc.name, func(t *testing.T) {
+				fp, _ := scanner.ScanFileBytes("haproxy/l20_"+tc.name+".cfg", []byte(l20Consumer+tc.tail), pol, nil)
+				assertCredit(t, tc.name, fp, tc.want)
+				fpSC, _ := scanner.ScanFileBytes("haproxy/l20_sc_"+tc.name+".cfg",
+					[]byte(strings.ReplaceAll(l20Consumer, "src_conn_rate(spare)", "sc_conn_rate(0,spare)")+tc.tail), pol, nil)
+				assertCredit(t, tc.name+"_sc", fpSC, tc.want)
+			})
+		}
+
+		// 4. Candidate-tier scheduling must not starve inexpensive static or dynamic writers.
+		const indStatic = "frontend seed\n  bind 127.0.0.1:8090\n  default_backend independent\nbackend independent\n  http-request track-sc0 src table spare\n"
+		buildTierReproA := func(includeSeed, seedFirst bool) []byte {
+			var sb strings.Builder
+			sb.WriteString(l20Consumer)
+			if includeSeed && seedFirst {
+				sb.WriteString(indStatic)
+			}
+			for i := 0; i < 256; i++ {
+				fmt.Fprintf(&sb, "frontend cand%d\n  bind 127.0.0.1:%d\n  http-request deny if { path /a }\n  http-request track-sc0 src table spare if { path /a }\n  default_backend fill\n", i, 5000+i)
+			}
+			sb.WriteString("backend fill\n")
+			for i := 0; i < 256; i++ {
+				fmt.Fprintf(&sb, "  http-request set-header X-H-%d val\n", i)
+			}
+			sb.WriteString("  http-request track-sc0 src table spare if { path /a }\n")
+			if includeSeed && !seedFirst {
+				sb.WriteString(indStatic)
+			}
+			return []byte(sb.String())
+		}
+		fpTierAFirst, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l20_tierA_seed_first.cfg", buildTierReproA(true, true), 5*1024*1024)
+		assertCredit(t, "tierA_seed_first", fpTierAFirst, true)
+		fpTierALast, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l20_tierA_seed_last.cfg", buildTierReproA(true, false), 5*1024*1024)
+		assertCredit(t, "tierA_seed_last", fpTierALast, true)
+		fpTierANoSeed, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l20_tierA_noseed.cfg", buildTierReproA(false, false), 30*1024*1024)
+		assertCredit(t, "tierA_noseed", fpTierANoSeed, false)
+
+		buildTierReproB := func(condDyn, seedFirst bool) []byte {
+			var sb strings.Builder
+			sb.WriteString(l20Consumer)
+			seed := "frontend seed\n  bind 127.0.0.1:8090\n  use_backend %[req.hdr(X-Pool)]\nbackend independent\n  http-request track-sc0 src table spare\n"
+			if condDyn {
+				seed = "frontend seed\n  bind 127.0.0.1:8090\n  use_backend %[req.hdr(X-Pool)] if { path /ok }\nbackend independent\n  http-request track-sc0 src table spare\n"
+			}
+			if seedFirst {
+				sb.WriteString(seed)
+			}
+			for i := 0; i < 256; i++ {
+				fmt.Fprintf(&sb, "frontend cand%d\n  bind 127.0.0.1:%d\n  use_backend fill if { path /a%d }\n", i, 6000+i, i)
+			}
+			sb.WriteString("backend fill\n")
+			for i := 0; i < 256; i++ {
+				fmt.Fprintf(&sb, "  http-request set-header X-H-%d val\n", i)
+			}
+			sb.WriteString("  http-request track-sc0 src table spare if { path /b }\n")
+			if !seedFirst {
+				sb.WriteString(seed)
+			}
+			return []byte(sb.String())
+		}
+		fpTierBUncondFirst, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l20_tierB_uncond_first.cfg", buildTierReproB(false, true), 5*1024*1024)
+		assertCredit(t, "tierB_uncond_first", fpTierBUncondFirst, true)
+		fpTierBUncondLast, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l20_tierB_uncond_last.cfg", buildTierReproB(false, false), 5*1024*1024)
+		assertCredit(t, "tierB_uncond_last", fpTierBUncondLast, true)
+		fpTierBCondFirst, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l20_tierB_cond_first.cfg", buildTierReproB(true, true), 15*1024*1024)
+		assertCredit(t, "tierB_cond_first", fpTierBCondFirst, true)
+
+		// 5. Backend expression folding must concatenate in O(N) without quadratic string copies.
+		buildExprHdrFold := func(n int) []byte {
+			return []byte(l20Consumer +
+				"frontend seed\n  bind 127.0.0.1:8090\n  http-request set-header X-Pool " +
+				strings.Repeat("x", 512) + "\n  use_backend " +
+				strings.Repeat("%[req.hdr(X-Pool)]", n) +
+				"\nbackend fill\n  http-request track-sc0 src table spare\n")
+		}
+		fpExprHdr128, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l20_expr_hdr_128.cfg", buildExprHdrFold(128), 2*1024*1024)
+		assertCredit(t, "expr_hdr_128", fpExprHdr128, false)
+		fpExprHdr512, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l20_expr_hdr_512.cfg", buildExprHdrFold(512), 2*1024*1024)
+		assertCredit(t, "expr_hdr_512", fpExprHdr512, false)
+
+		buildExprConstFold := func(n int) []byte {
+			return []byte("frontend shop\n  bind *:8080\n  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n  http-request track-sc0 src\n  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n" +
+				"frontend other\n  bind 127.0.0.1:8090\n  use_backend " + strings.Repeat("%[str(a)]", n) + "\n")
+		}
+		fpExprConst2048, allocConst2048, _ := loop19MeasureAlloc(t, pol, "haproxy/l20_expr_const_2048.cfg", buildExprConstFold(2048), 5*1024*1024)
+		assertCredit(t, "expr_const_2048", fpExprConst2048, true)
+		fpExprConst8192, allocConst8192, _ := loop19MeasureAlloc(t, pol, "haproxy/l20_expr_const_8192.cfg", buildExprConstFold(8192), 5*1024*1024)
+		assertCredit(t, "expr_const_8192", fpExprConst8192, true)
+		if allocConst2048 > 0 {
+			ratio := float64(allocConst8192) / float64(allocConst2048)
+			t.Logf("l20 const expr fold alloc: n=2048 %.2f MiB -> n=8192 %.2f MiB (ratio=%.2fx)",
+				float64(allocConst2048)/(1<<20), float64(allocConst8192)/(1<<20), ratio)
+			if ratio > 6.0 {
+				t.Fatalf("l20 const expr fold grew super-linearly: %.2fx (%.2f -> %.2f MiB)",
+					ratio, float64(allocConst2048)/(1<<20), float64(allocConst8192)/(1<<20))
+			}
+		}
+	})
 }

@@ -6129,13 +6129,99 @@ type haproxyExactStrPred struct {
 	patterns        []string
 }
 
-type haproxyExactStrField struct {
-	csValVar   map[string]int
-	csKeys     []string
-	csVars     []int
-	foldValVar map[string]int
-	foldVars   []int
-	hasCI      bool
+type haproxyExactStrTheoryAtom struct {
+	lit         int
+	ci          bool
+	rawPatterns []string
+	inited      bool
+	isSingle    bool
+	single      string // exact if !ci, folded if ci
+	set         map[string]struct{}
+	ordered     []string
+}
+
+func (a *haproxyExactStrTheoryAtom) ensureInited(charge func() bool) bool {
+	if a.inited {
+		return true
+	}
+	if len(a.rawPatterns) == 1 {
+		if a.ci {
+			a.single = haproxyFoldStrKey(a.rawPatterns[0])
+		} else {
+			a.single = a.rawPatterns[0]
+		}
+		a.isSingle = true
+		a.inited = true
+		return true
+	}
+	a.set = make(map[string]struct{}, len(a.rawPatterns))
+	a.ordered = make([]string, 0, len(a.rawPatterns))
+	for _, p := range a.rawPatterns {
+		if charge != nil && !charge() {
+			a.set = nil
+			a.ordered = nil
+			return false
+		}
+		key := p
+		if a.ci {
+			key = haproxyFoldStrKey(p)
+		}
+		if _, dup := a.set[key]; dup {
+			continue
+		}
+		a.set[key] = struct{}{}
+		a.ordered = append(a.ordered, key)
+	}
+	if len(a.ordered) == 1 {
+		a.single = a.ordered[0]
+		a.isSingle = true
+		a.set = nil
+		a.ordered = nil
+	}
+	a.inited = true
+	return true
+}
+
+func (a *haproxyExactStrTheoryAtom) size() int {
+	if a.isSingle {
+		return 1
+	}
+	return len(a.ordered)
+}
+
+func (a *haproxyExactStrTheoryAtom) contains(key string) bool {
+	if a.isSingle {
+		return a.single == key
+	}
+	_, ok := a.set[key]
+	return ok
+}
+
+type haproxyExactStrTheoryField struct {
+	atoms []*haproxyExactStrTheoryAtom
+}
+
+// haproxyFoldClassSize returns the number of distinct strings folding to the
+// canonical key `k` under unicode.SimpleFold, capped at 1<<20.
+func haproxyFoldClassSize(k string) int {
+	const maxSize = 1 << 20
+	size := 1
+	for _, r := range k {
+		if r < 0x80 && (r < 'a' || r > 'z') {
+			continue
+		}
+		cycle := 1
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			cycle++
+		}
+		if cycle > 1 {
+			size *= cycle
+			if size >= maxSize {
+				return maxSize
+			}
+		}
+	}
+	return size
 }
 
 // haproxyFoldStrKey maps a string to its canonical Unicode SimpleFold key so that
@@ -7142,6 +7228,8 @@ func (t *haproxyPhaseTrivialState) targetTriviallySAT(target haproxyRuleInput) b
 type haproxyUseBackendRule struct {
 	backendName string
 	isDynamic   bool
+	fromFormat  bool
+	parts       []haproxyBackendExprPart
 	rest        []haproxyTok
 }
 
@@ -7382,37 +7470,36 @@ func evalHAProxyConstBackendSample(inner string) (string, bool) {
 
 func parseHAProxyBackendExprParts(raw string) []haproxyBackendExprPart {
 	var parts []haproxyBackendExprPart
-	appendLit := func(lit string) {
-		if lit == "" {
+	var litBuf strings.Builder
+	flushLit := func() {
+		if litBuf.Len() == 0 {
 			return
 		}
-		if len(parts) > 0 && !parts[len(parts)-1].isExpr {
-			parts[len(parts)-1].text += lit
-			return
-		}
-		parts = append(parts, haproxyBackendExprPart{isExpr: false, text: lit})
+		parts = append(parts, haproxyBackendExprPart{isExpr: false, text: litBuf.String()})
+		litBuf.Reset()
 	}
 	i := 0
 	for i < len(raw) {
 		pct := strings.IndexByte(raw[i:], '%')
 		if pct < 0 {
-			appendLit(raw[i:])
+			litBuf.WriteString(raw[i:])
 			break
 		}
 		if pct > 0 {
-			appendLit(raw[i : i+pct])
+			litBuf.WriteString(raw[i : i+pct])
 		}
 		i += pct
 		if i+1 >= len(raw) {
-			appendLit("%")
+			litBuf.WriteByte('%')
 			break
 		}
 		if raw[i+1] == '%' {
-			appendLit("%")
+			litBuf.WriteByte('%')
 			i += 2
 			continue
 		}
 		if raw[i+1] != '[' {
+			flushLit()
 			parts = append(parts, haproxyBackendExprPart{isExpr: true, text: raw[i : i+2]})
 			i += 2
 			continue
@@ -7443,35 +7530,39 @@ func parseHAProxyBackendExprParts(raw string) []haproxyBackendExprPart {
 			j++
 		}
 		if !closed {
+			flushLit()
 			parts = append(parts, haproxyBackendExprPart{isExpr: true, text: raw[i:]})
 			break
 		}
 		inner := strings.TrimSpace(raw[i+2 : j])
 		if lit, ok := evalHAProxyConstBackendSample(inner); ok {
-			appendLit(lit)
+			litBuf.WriteString(lit)
 		} else {
+			flushLit()
 			parts = append(parts, haproxyBackendExprPart{isExpr: true, text: inner})
 		}
 		i = j + 1
 	}
+	flushLit()
 	return parts
 }
 
-func resolveHAProxyStaticBackendExpr(raw string) (string, bool) {
+func resolveHAProxyStaticBackendExpr(raw string) (name string, isStatic, fromFormat bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return "", false
+		return "", false, false
 	}
 	if !strings.Contains(s, "%") {
-		return s, true
+		return s, true, false
 	}
 	parts := parseHAProxyBackendExprParts(s)
-	if len(parts) == 1 && !parts[0].isExpr {
-		if trimmed := strings.TrimSpace(parts[0].text); trimmed != "" {
-			return trimmed, true
-		}
+	if len(parts) == 0 {
+		return "", true, true
 	}
-	return "", false
+	if len(parts) == 1 && !parts[0].isExpr {
+		return strings.TrimSpace(parts[0].text), true, true
+	}
+	return "", false, true
 }
 
 func haproxyBackendPartsCanMatch(parts []haproxyBackendExprPart, beName string) bool {
@@ -7590,32 +7681,42 @@ func resolveHAProxySampleAtEpochs(expr string, ep haproxyMutationEpochs) (val st
 	return applyHAProxySimpleCaseConvs(rawVal, convTail)
 }
 
-func resolveHAProxyBackendPartsAtEpochs(raw string, ep haproxyMutationEpochs) (parts []haproxyBackendExprPart, allResolved bool, resolvedVal string) {
-	parsed := parseHAProxyBackendExprParts(strings.TrimSpace(raw))
-	out := make([]haproxyBackendExprPart, 0, len(parsed))
-	appendLit := func(lit string) {
-		if lit == "" {
+func resolveHAProxyBackendPartsAtEpochs(parsed []haproxyBackendExprPart, ep haproxyMutationEpochs, maxKnownLen int) (parts []haproxyBackendExprPart, allResolved bool, resolvedVal string) {
+	var out []haproxyBackendExprPart
+	var litBuf strings.Builder
+	flushLit := func() {
+		if litBuf.Len() == 0 {
 			return
 		}
-		if len(out) > 0 && !out[len(out)-1].isExpr {
-			out[len(out)-1].text += lit
-			return
-		}
-		out = append(out, haproxyBackendExprPart{isExpr: false, text: lit})
+		out = append(out, haproxyBackendExprPart{isExpr: false, text: litBuf.String()})
+		litBuf.Reset()
 	}
+	knownBytes := 0
 	hasExpr := false
 	for _, p := range parsed {
+		var lit string
 		if !p.isExpr {
-			appendLit(p.text)
-			continue
-		}
-		if val, ok := resolveHAProxySampleAtEpochs(p.text, ep); ok {
-			appendLit(val)
+			lit = p.text
+		} else if val, ok := resolveHAProxySampleAtEpochs(p.text, ep); ok {
+			lit = val
 		} else {
+			flushLit()
 			hasExpr = true
 			out = append(out, p)
+			continue
 		}
+		if lit == "" {
+			continue
+		}
+		knownBytes += len(lit)
+		if maxKnownLen > 0 && knownBytes > maxKnownLen {
+			// Exceeds every known backend name in the config; guaranteed to resolve
+			// to a missing backend name (triggering fallback to default_backend).
+			return nil, true, ""
+		}
+		litBuf.WriteString(lit)
 	}
+	flushLit()
 	if !hasExpr {
 		if len(out) == 0 {
 			return nil, true, ""
@@ -7663,8 +7764,12 @@ func haproxySimpleRoutingKey(blk haproxySectionBlock, defaultsGen int, namedStic
 				continue
 			}
 			hasRoute = true
-			if staticName, isStatic := resolveHAProxyStaticBackendExpr(raw); isStatic {
-				sb.WriteString("\x00us:")
+			if staticName, isStatic, fromFormat := resolveHAProxyStaticBackendExpr(raw); isStatic {
+				if fromFormat {
+					sb.WriteString("\x00uf:")
+				} else {
+					sb.WriteString("\x00us:")
+				}
 				sb.WriteString(staticName)
 			} else {
 				isDyn = true
@@ -7889,13 +7994,14 @@ func verifyHAProxySectionTableWriters(
 	}
 	localPrepWork := initPrep
 	mutWrites := 0
+	secHadSATUnknown := false
 	_, everTrackedEntryTables, _, _, secBudgetExhausted := collectHAProxySectionReachability(
 		blk, hasLocalStickTable, localStoredRates, sectionACLs, defaultsACLs,
 		namedStickTables, namedStickTableExists, externalHasEntry, backendBlocks,
-		backendSyntacticWriters, dynTargetBackends, &localPrepWork, &mutWrites,
+		backendSyntacticWriters, dynTargetBackends, &localPrepWork, &mutWrites, &secHadSATUnknown,
 	)
 	usedPrep = (localPrepWork - initPrep) + mutWrites + 1
-	budgetExhausted = secBudgetExhausted || childBudgetExhausted
+	budgetExhausted = secBudgetExhausted || secHadSATUnknown || childBudgetExhausted
 	if len(everTrackedEntryTables) == 0 {
 		return nil, depSkippedActive, budgetExhausted, usedPrep
 	}
@@ -7925,6 +8031,7 @@ func collectHAProxySectionReachability(
 	dynTargetBackends map[string]bool,
 	sectionPrepWork *int,
 	sectionMutWrites *int,
+	hadSATUnknown *bool,
 ) (
 	everTrackedTables map[string]map[string]bool,
 	everTrackedEntryTables map[string]bool,
@@ -7941,55 +8048,72 @@ func collectHAProxySectionReachability(
 	isSectionBudgetBlown := func() bool {
 		return sectionPrepWork != nil && *sectionPrepWork > haproxyMaxSectionSATPrepWork
 	}
+	noteSATRes := func(res haproxySATResult) haproxySATResult {
+		if res == haproxySATUnknown && hadSATUnknown != nil {
+			*hadSATUnknown = true
+		}
+		return res
+	}
 
 	const unnamedFrontSentinel = "\x00unnamed_frontend"
 	const unnamedBackSentinel = "\x00unnamed_backend"
 
-	// Record ordered `use_backend` rules and `default_backend` in this section.
+	maxBackendNameLen := 0
+	for beName := range backendBlocks {
+		if len(beName) > maxBackendNameLen {
+			maxBackendNameLen = len(beName)
+		}
+	}
+
+	// Record `default_backend` first (HAProxy applies it regardless of line order),
+	// then ordered `use_backend` rules in this section.
 	var feUseBackends []haproxyUseBackendRule
 	var feDefaultBackend string
+	for _, e := range blk.Entries {
+		if e.Directive == "default_backend" && len(e.Args) >= 1 {
+			if name := strings.TrimSpace(e.Args[0]); name != "" {
+				feDefaultBackend = name
+			}
+		}
+	}
 	refBackendsSet := make(map[string]bool)
 	for idx, e := range blk.Entries {
-		switch e.Directive {
-		case "default_backend":
-			if len(e.Args) >= 1 {
-				if name := strings.TrimSpace(e.Args[0]); name != "" {
-					feDefaultBackend = name
-				}
-			}
-		case "use_backend":
-			if len(e.Args) < 1 {
-				continue
-			}
-			rawName := strings.TrimSpace(e.Args[0])
-			if rawName == "" {
-				continue
-			}
-			if staticName, isStatic := resolveHAProxyStaticBackendExpr(rawName); isStatic {
-				feUseBackends = append(feUseBackends, haproxyUseBackendRule{
-					backendName: staticName,
-					isDynamic:   false,
-					rest:        blk.EntryTokens[idx][1:],
-				})
+		if e.Directive != "use_backend" || len(e.Args) < 1 {
+			continue
+		}
+		rawName := strings.TrimSpace(e.Args[0])
+		if rawName == "" {
+			continue
+		}
+		if staticName, isStatic, fromFormat := resolveHAProxyStaticBackendExpr(rawName); isStatic {
+			feUseBackends = append(feUseBackends, haproxyUseBackendRule{
+				backendName: staticName,
+				isDynamic:   false,
+				fromFormat:  fromFormat,
+				rest:        blk.EntryTokens[idx][1:],
+			})
+			if staticName != "" && (!fromFormat || len(backendBlocks[staticName]) > 0) {
 				refBackendsSet[staticName] = true
-			} else {
-				feUseBackends = append(feUseBackends, haproxyUseBackendRule{
-					backendName: rawName,
-					isDynamic:   true,
-					rest:        blk.EntryTokens[idx][1:],
-				})
-				parts := parseHAProxyBackendExprParts(rawName)
-				if dynTargetBackends != nil {
-					for beName := range dynTargetBackends {
-						if haproxyBackendPartsCanMatch(parts, beName) {
-							refBackendsSet[beName] = true
-						}
+			}
+		} else {
+			parts := parseHAProxyBackendExprParts(rawName)
+			feUseBackends = append(feUseBackends, haproxyUseBackendRule{
+				backendName: rawName,
+				isDynamic:   true,
+				fromFormat:  true,
+				parts:       parts,
+				rest:        blk.EntryTokens[idx][1:],
+			})
+			if dynTargetBackends != nil {
+				for beName := range dynTargetBackends {
+					if haproxyBackendPartsCanMatch(parts, beName) {
+						refBackendsSet[beName] = true
 					}
-				} else {
-					for beName := range backendSyntacticWriters {
-						if haproxyBackendPartsCanMatch(parts, beName) {
-							refBackendsSet[beName] = true
-						}
+				}
+			} else {
+				for beName := range backendSyntacticWriters {
+					if haproxyBackendPartsCanMatch(parts, beName) {
+						refBackendsSet[beName] = true
 					}
 				}
 			}
@@ -8025,13 +8149,14 @@ func collectHAProxySectionReachability(
 			return everTrackedEntryTables[globalTbl] || trackedEntryTablesSoFar[globalTbl] || (externalTableHasEntry != nil && externalTableHasEntry(globalTbl))
 		}
 		feCtx := &haproxyEvalContext{
-			sectionACLs:      sectionACLs,
-			defaultsACLs:     defaultsACLs,
-			canon:            preCanon,
-			aclScope:         "fe:",
-			tableStoresRate:  feTableStoresRate,
-			tableHasAnyEntry: feTableHasAnyEntry,
-			knownBackend:     func(name string) bool { return len(backendBlocks[name]) > 0 },
+			sectionACLs:       sectionACLs,
+			defaultsACLs:      defaultsACLs,
+			canon:             preCanon,
+			aclScope:          "fe:",
+			tableStoresRate:   feTableStoresRate,
+			tableHasAnyEntry:  feTableHasAnyEntry,
+			knownBackend:      func(name string) bool { return len(backendBlocks[name]) > 0 },
+			maxBackendNameLen: maxBackendNameLen,
 		}
 		feSlotBinds := newHAProxySlotBindStore()
 		nextBindEventID := 1
@@ -8229,7 +8354,7 @@ func collectHAProxySectionReachability(
 					if len(phaseShortCircuits) >= 1 && len(phaseShortCircuits) != checkedShortCircuitsLen {
 						checkedShortCircuitsLen = len(phaseShortCircuits)
 						if !phaseTriv.eligible || feEpochs.mutExhausted || isSectionBudgetBlown() {
-							if haproxyEvalSinglePhaseRule(phaseBlockerInputs, nil, haproxyEvalGeneral, nil, nil, 0, nil, sectionPrepWork) != haproxySATTrue {
+							if noteSATRes(haproxyEvalSinglePhaseRule(phaseBlockerInputs, nil, haproxyEvalGeneral, nil, nil, 0, nil, sectionPrepWork)) != haproxySATTrue {
 								phaseStopped = true
 								continue
 							}
@@ -8263,7 +8388,7 @@ func collectHAProxySectionReachability(
 					if len(phaseShortCircuits) >= 1 && len(phaseShortCircuits) != checkedShortCircuitsLen {
 						checkedShortCircuitsLen = len(phaseShortCircuits)
 						if !phaseTriv.eligible {
-							if haproxyEvalSinglePhaseRule(phaseBlockerInputs, nil, haproxyEvalGeneral, nil, nil, 0, nil, sectionPrepWork) != haproxySATTrue {
+							if noteSATRes(haproxyEvalSinglePhaseRule(phaseBlockerInputs, nil, haproxyEvalGeneral, nil, nil, 0, nil, sectionPrepWork)) != haproxySATTrue {
 								phaseStopped = true
 								return false
 							}
@@ -8319,6 +8444,7 @@ func collectHAProxySectionReachability(
 								needTail = false
 							} else {
 								resGen, hadRates := haproxyEvalSinglePhaseRuleWithMeta(phaseBlockerInputs, targetPtr, haproxyEvalGeneral, nil, nil, 0, nil, sectionPrepWork)
+								noteSATRes(resGen)
 								if isSectionBudgetBlown() {
 									return everTrackedTables, everTrackedEntryTables, everGPCIncTables, everGPCIncKeys, true
 								}
@@ -8335,7 +8461,7 @@ func collectHAProxySectionReachability(
 						if needTail {
 							targetKeys := map[haproxyTableKey]bool{{tableName: tbl, trackKey: trackKey}: true}
 							tailInf := makeHAProxyTailInfCheck(targetKeys, uncondTrackedKeys)
-							if haproxyEvalSinglePhaseRule(phaseBlockerInputs, targetPtr, haproxyEvalTail, nil, tailInf, 0, nil, sectionPrepWork) != haproxySATTrue {
+							if noteSATRes(haproxyEvalSinglePhaseRule(phaseBlockerInputs, targetPtr, haproxyEvalTail, nil, tailInf, 0, nil, sectionPrepWork)) != haproxySATTrue {
 								if isSectionBudgetBlown() {
 									return everTrackedTables, everTrackedEntryTables, everGPCIncTables, everGPCIncKeys, true
 								}
@@ -8500,11 +8626,11 @@ func collectHAProxySectionReachability(
 				}
 				res := haproxySATTrue
 				if len(feEarlyInputs) > 0 || len(p4Inputs) > 0 || targetPtr != nil {
-					res = haproxyEvalBackendPath(
+					res = noteSATRes(haproxyEvalBackendPath(
 						feEarlyInputs, p4Inputs, "", nil, "",
 						feCtx, preFetchState, preZeroCanonFetch, feCrossPhaseEpochs, feSnap,
 						nil, nil, targetPtr, haproxyEvalGeneral, nil, nil, 0, nil, sectionPrepWork,
-					)
+					))
 				}
 				if isSectionBudgetBlown() {
 					return everTrackedTables, everTrackedEntryTables, everGPCIncTables, everGPCIncKeys, true
@@ -8535,11 +8661,11 @@ func collectHAProxySectionReachability(
 				if isSectionBudgetBlown() {
 					return everTrackedTables, everTrackedEntryTables, everGPCIncTables, everGPCIncKeys, true
 				}
-				if haproxyEvalBackendPath(
+				if noteSATRes(haproxyEvalBackendPath(
 					feEarlyInputsGen, fePhase4InputsGen, beName, feUseBackends, feDefaultBackend,
 					feCtx, preFetchState, preZeroCanonFetch, feCrossPhaseEpochs, feEndSlotBinds,
 					nil, nil, nil, haproxyEvalGeneral, nil, nil, 0, nil, sectionPrepWork,
-				) != haproxySATTrue {
+				)) != haproxySATTrue {
 					if isSectionBudgetBlown() {
 						return everTrackedTables, everTrackedEntryTables, everGPCIncTables, everGPCIncKeys, true
 					}
@@ -8837,7 +8963,7 @@ func collectHAProxySectionReachability(
 								if len(bePhaseShortCircuits) >= 1 && len(bePhaseShortCircuits) != beCheckedShortCircuitsLen {
 									beCheckedShortCircuitsLen = len(bePhaseShortCircuits)
 									if !bePhaseTriv.eligible || beEpochs.mutExhausted || isSectionBudgetBlown() {
-										if haproxyEvalSinglePhaseRule(bePhaseBlockerInputs, nil, haproxyEvalGeneral, nil, nil, 0, nil, sectionPrepWork) != haproxySATTrue {
+										if noteSATRes(haproxyEvalSinglePhaseRule(bePhaseBlockerInputs, nil, haproxyEvalGeneral, nil, nil, 0, nil, sectionPrepWork)) != haproxySATTrue {
 											phaseStopped = true
 											break
 										}
@@ -8862,7 +8988,7 @@ func collectHAProxySectionReachability(
 							if len(bePhaseShortCircuits) >= 1 && len(bePhaseShortCircuits) != beCheckedShortCircuitsLen {
 								beCheckedShortCircuitsLen = len(bePhaseShortCircuits)
 								if !bePhaseTriv.eligible || beEpochs.mutExhausted || isSectionBudgetBlown() {
-									if haproxyEvalSinglePhaseRule(bePhaseBlockerInputs, nil, haproxyEvalGeneral, nil, nil, 0, nil, sectionPrepWork) != haproxySATTrue {
+									if noteSATRes(haproxyEvalSinglePhaseRule(bePhaseBlockerInputs, nil, haproxyEvalGeneral, nil, nil, 0, nil, sectionPrepWork)) != haproxySATTrue {
 										phaseStopped = true
 										break
 									}
@@ -8911,12 +9037,12 @@ func collectHAProxySectionReachability(
 									}
 									beTargetPtr = &t
 								}
-								if haproxyEvalBackendPath(
+								if noteSATRes(haproxyEvalBackendPath(
 									feEarlyInputsGen, fePhase4InputsGen, beName, feUseBackends, feDefaultBackend,
 									feCtx, preFetchState, preZeroCanonFetch, feCrossPhaseEpochs, feEndSlotBinds,
 									beEarlyChains, bePhaseBlockerInputs, beTargetPtr,
 									haproxyEvalGeneral, nil, nil, 0, nil, sectionPrepWork,
-								) != haproxySATTrue {
+								)) != haproxySATTrue {
 									if isSectionBudgetBlown() {
 										return everTrackedTables, everTrackedEntryTables, everGPCIncTables, everGPCIncKeys, true
 									}
@@ -9077,11 +9203,11 @@ func collectHAProxySectionReachability(
 								}
 								beTargetPtr = &t
 							}
-							if haproxyEvalBackendPath(
+							if noteSATRes(haproxyEvalBackendPath(
 								feEarlyInputsGen, fePhase4InputsGen, beName, feUseBackends, feDefaultBackend,
 								feCtx, preFetchState, preZeroCanonFetch, feCrossPhaseEpochs, feEndSlotBinds,
 								beEarlyChains, nil, beTargetPtr, haproxyEvalGeneral, nil, nil, 0, nil, sectionPrepWork,
-							) == haproxySATTrue {
+							)) == haproxySATTrue {
 								everTrackedEntryTables[feTbl] = true
 								changed = true
 							} else if isSectionBudgetBlown() {
@@ -9215,8 +9341,14 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 	backendSyntacticWriters := make(map[string][]string, len(backendBlocks))
 	backendUncondWriters := make(map[string]map[string]bool, len(backendBlocks))
 	backendsWritingTable := make(map[string][]string)
+	backendsUncondWritingTable := make(map[string][]string)
+	maxBackendNameLen := 0
 	for beName, beList := range backendBlocks {
+		if len(beName) > maxBackendNameLen {
+			maxBackendNameLen = len(beName)
+		}
 		var seen map[string]bool
+		var seenUncond map[string]bool
 		for _, beInfo := range beList {
 			beWriters, beUncond, _ := collectHAProxySyntacticTableWriters(beInfo.blk, namedStickTableExists)
 			for _, tbl := range beWriters {
@@ -9234,24 +9366,36 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 					backendUncondWriters[beName] = make(map[string]bool)
 				}
 				backendUncondWriters[beName][tbl] = true
+				if seenUncond == nil {
+					seenUncond = make(map[string]bool)
+				}
+				if !seenUncond[tbl] {
+					seenUncond[tbl] = true
+					backendsUncondWritingTable[tbl] = append(backendsUncondWritingTable[tbl], beName)
+				}
 			}
 		}
 	}
 	for tbl := range backendsWritingTable {
 		sort.Strings(backendsWritingTable[tbl])
 	}
+	for tbl := range backendsUncondWritingTable {
+		sort.Strings(backendsUncondWritingTable[tbl])
+	}
 
 	type haproxyDynamicRouteFront struct {
-		blkIdx int
-		parts  [][]haproxyBackendExprPart
+		blkIdx   int
+		isSimple bool
+		parts    [][]haproxyBackendExprPart
 	}
 	simpleRoutingSigByIdx := make(map[int]haproxySimpleRoutingInfo)
 	hasDynamicRoute := make(map[int]bool)
 	directUncondByTable := make(map[string][]int)
-	directOtherByTable := make(map[string][]int)
 	routedSimpleByTable := make(map[string][]int)
+	directOtherByTable := make(map[string][]int)
 	routedOtherByTable := make(map[string][]int)
 	var dynamicRouteFrontends []haproxyDynamicRouteFront
+	var simpleDynRouteFrontends []haproxyDynamicRouteFront
 
 	for blkIdx, blk := range blocks {
 		if blk.Kind != "frontend" && blk.Kind != "listen" {
@@ -9260,7 +9404,9 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 		if sr, okSR := haproxySimpleRoutingKey(blk, feDefaultsGenByIdx[blkIdx], namedStickTableExists); okSR {
 			simpleRoutingSigByIdx[blkIdx] = sr
 		}
-		// Track best (lowest) static tier per table for this frontend so it appears at most once.
+		// Track best (lowest) static tier per table for this frontend so it appears at most once:
+		// 0 = unconditional direct (Class A), 1 = simple unconditional static route (Class A),
+		// 2 = other direct (Class B), 3 = other static route (Class B).
 		var bestTier map[string]uint8
 		recordStaticTier := func(tbl string, tier uint8) {
 			if bestTier == nil {
@@ -9275,61 +9421,73 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 			if feUncond[tbl] {
 				recordStaticTier(tbl, 0)
 			} else {
-				recordStaticTier(tbl, 1)
+				recordStaticTier(tbl, 2)
 			}
 		}
 		if !feDead {
 			hasPhaseRules := false
+			var defaultBE string
 			for _, e := range blk.Entries {
-				if _, _, okPhase := haproxyPhaseOrder(e.Directive, e.Args); okPhase {
-					hasPhaseRules = true
-					break
+				if !hasPhaseRules {
+					if _, _, okPhase := haproxyPhaseOrder(e.Directive, e.Args); okPhase {
+						hasPhaseRules = true
+					}
+				}
+				if e.Directive == "default_backend" && len(e.Args) >= 1 {
+					if name := strings.TrimSpace(e.Args[0]); name != "" {
+						defaultBE = name
+					}
 				}
 			}
 			routeShadowed := false
 			hadPriorCondUse := false
-			var defaultBE string
+			hasSimpleDyn := false
 			var dynExprParts [][]haproxyBackendExprPart
 			var seenDynRaw map[string]bool
 			for idx, e := range blk.Entries {
-				switch e.Directive {
-				case "default_backend":
-					if len(e.Args) >= 1 {
-						defaultBE = strings.TrimSpace(e.Args[0])
+				if e.Directive != "use_backend" || routeShadowed || len(e.Args) < 1 {
+					continue
+				}
+				rawName := strings.TrimSpace(e.Args[0])
+				if rawName == "" {
+					continue
+				}
+				_, _, hasCond := findHAProxyActionCondition(blk.EntryTokens[idx][1:])
+				if staticName, isStatic, fromFormat := resolveHAProxyStaticBackendExpr(rawName); isStatic {
+					effectiveName := staticName
+					if fromFormat && (staticName == "" || len(backendBlocks[staticName]) == 0) {
+						// HAProxy falls back directly to default_backend and stops
+						// evaluating subsequent use_backend rules when a formatted
+						// backend name resolves to a missing backend.
+						effectiveName = defaultBE
 					}
-				case "use_backend":
-					if routeShadowed || len(e.Args) < 1 {
-						continue
-					}
-					rawName := strings.TrimSpace(e.Args[0])
-					if rawName == "" {
-						continue
-					}
-					if staticName, isStatic := resolveHAProxyStaticBackendExpr(rawName); isStatic {
-						_, _, hasCond := findHAProxyActionCondition(blk.EntryTokens[idx][1:])
-						isSimpleUncondRoute := !hasPhaseRules && !hasCond && !hadPriorCondUse
-						for _, tbl := range backendSyntacticWriters[staticName] {
-							if isSimpleUncondRoute && backendUncondWriters[staticName][tbl] {
-								recordStaticTier(tbl, 2)
+					isSimpleUncondRoute := !hasPhaseRules && !hasCond && !hadPriorCondUse
+					if effectiveName != "" {
+						for _, tbl := range backendSyntacticWriters[effectiveName] {
+							if isSimpleUncondRoute && backendUncondWriters[effectiveName][tbl] {
+								recordStaticTier(tbl, 1)
 							} else {
 								recordStaticTier(tbl, 3)
 							}
 						}
-						if !hasCond {
-							routeShadowed = true
-						} else {
-							hadPriorCondUse = true
-						}
+					}
+					if !hasCond {
+						routeShadowed = true
 					} else {
 						hadPriorCondUse = true
-						if seenDynRaw == nil {
-							seenDynRaw = make(map[string]bool)
-						}
-						if !seenDynRaw[rawName] {
-							seenDynRaw[rawName] = true
-							if parsed := parseHAProxyBackendExprParts(rawName); len(parsed) > 0 {
-								dynExprParts = append(dynExprParts, parsed)
-							}
+					}
+				} else {
+					if !hasPhaseRules && !hasCond && !hadPriorCondUse {
+						hasSimpleDyn = true
+					}
+					hadPriorCondUse = true
+					if seenDynRaw == nil {
+						seenDynRaw = make(map[string]bool)
+					}
+					if !seenDynRaw[rawName] {
+						seenDynRaw[rawName] = true
+						if parsed := parseHAProxyBackendExprParts(rawName); len(parsed) > 0 {
+							dynExprParts = append(dynExprParts, parsed)
 						}
 					}
 				}
@@ -9338,7 +9496,7 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 				isSimpleUncondRoute := !hasPhaseRules && !hadPriorCondUse
 				for _, tbl := range backendSyntacticWriters[defaultBE] {
 					if isSimpleUncondRoute && backendUncondWriters[defaultBE][tbl] {
-						recordStaticTier(tbl, 2)
+						recordStaticTier(tbl, 1)
 					} else {
 						recordStaticTier(tbl, 3)
 					}
@@ -9346,10 +9504,15 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 			}
 			if len(dynExprParts) > 0 {
 				hasDynamicRoute[blkIdx] = true
-				dynamicRouteFrontends = append(dynamicRouteFrontends, haproxyDynamicRouteFront{
-					blkIdx: blkIdx,
-					parts:  dynExprParts,
-				})
+				df := haproxyDynamicRouteFront{
+					blkIdx:   blkIdx,
+					isSimple: hasSimpleDyn,
+					parts:    dynExprParts,
+				}
+				dynamicRouteFrontends = append(dynamicRouteFrontends, df)
+				if hasSimpleDyn {
+					simpleDynRouteFrontends = append(simpleDynRouteFrontends, df)
+				}
 			}
 		}
 		for tbl, tier := range bestTier {
@@ -9357,9 +9520,9 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 			case 0:
 				directUncondByTable[tbl] = append(directUncondByTable[tbl], blkIdx)
 			case 1:
-				directOtherByTable[tbl] = append(directOtherByTable[tbl], blkIdx)
-			case 2:
 				routedSimpleByTable[tbl] = append(routedSimpleByTable[tbl], blkIdx)
+			case 2:
+				directOtherByTable[tbl] = append(directOtherByTable[tbl], blkIdx)
 			default:
 				routedOtherByTable[tbl] = append(routedOtherByTable[tbl], blkIdx)
 			}
@@ -9424,12 +9587,14 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 			return false
 		}
 		t0 := directUncondByTable[targetNamedTbl]
-		t1 := directOtherByTable[targetNamedTbl]
-		t2 := routedSimpleByTable[targetNamedTbl]
-		t3 := routedOtherByTable[targetNamedTbl]
+		t1 := routedSimpleByTable[targetNamedTbl]
+		t3 := directOtherByTable[targetNamedTbl]
+		t4 := routedOtherByTable[targetNamedTbl]
 		targetBEList := backendsWritingTable[targetNamedTbl]
+		targetUncondBEList := backendsUncondWritingTable[targetNamedTbl]
+		hasSimpleDynCands := len(targetUncondBEList) > 0 && len(simpleDynRouteFrontends) > 0
 		hasDynCands := len(targetBEList) > 0 && len(dynamicRouteFrontends) > 0
-		if len(t0)+len(t1)+len(t2)+len(t3) == 0 && !hasDynCands {
+		if len(t0)+len(t1)+len(t3)+len(t4) == 0 && !hasDynCands {
 			st.exhausted = true
 			return false
 		}
@@ -9443,6 +9608,16 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 			}
 			return targetBESet
 		}
+		var targetUncondBESet map[string]bool
+		getTargetUncondBESet := func() map[string]bool {
+			if targetUncondBESet == nil {
+				targetUncondBESet = make(map[string]bool, len(targetUncondBEList))
+				for _, be := range targetUncondBEList {
+					targetUncondBESet[be] = true
+				}
+			}
+			return targetUncondBESet
+		}
 
 		maxPasses := 1
 		if callerSkippedActive == nil {
@@ -9454,7 +9629,11 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 			passSkippedSelfUnverified := false
 			passBudgetExhausted := false
 
-			evalCand := func(wIdx int, isTier0Direct bool) bool {
+			// evalCand verifies a single candidate. Returns (proved, ranVerify).
+			// When partialDynFilter != nil, dynamic verification checks only that subset
+			// of backends and therefore does not finalize negative dynamic caches unless
+			// it covers all targetBEList backends.
+			evalCand := func(wIdx int, isTier0Direct bool, partialDynFilter map[string]bool) (proved, ranVerify bool) {
 				isDyn := hasDynamicRoute[wIdx]
 				if wIdx == curBlkIdx {
 					if isDyn {
@@ -9464,7 +9643,7 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 					} else if _, ok := verifiedSectionFinal[wIdx]; !ok {
 						passSkippedSelfUnverified = true
 					}
-					return false
+					return false, false
 				}
 				if knownWritersByTable[targetNamedTbl][wIdx] {
 					if st.firstWriter < 0 {
@@ -9472,11 +9651,11 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 					} else if st.firstWriter != wIdx {
 						st.hasMultiple = true
 					}
-					return true
+					return true, false
 				}
 				if verifyingSection[wIdx] {
 					passSkippedActive = true
-					return false
+					return false, false
 				}
 				if !isDyn {
 					if written, isFinal := verifiedSectionFinal[wIdx]; isFinal {
@@ -9486,9 +9665,9 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 							} else if st.firstWriter != wIdx {
 								st.hasMultiple = true
 							}
-							return true
+							return true, false
 						}
-						return false
+						return false, false
 					}
 					if sr, hasSR := simpleRoutingSigByIdx[wIdx]; hasSR && !sr.isDynamic {
 						if bw, okSR := verifiedRoutingSigFinal[sr.sig]; okSR {
@@ -9502,29 +9681,29 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 								} else if st.firstWriter != wIdx {
 									st.hasMultiple = true
 								}
-								return true
+								return true, false
 							}
-							return false
+							return false, false
 						}
 					}
 					if attemptedSectionGen[wIdx] == knownWriteVersion+1 {
 						passSkippedActive = true
-						return false
+						return false, false
 					}
 				} else {
 					dKey := haproxyDynTargetKey{blkIdx: wIdx, tbl: targetNamedTbl}
 					if verifiedDynFinal[dKey] {
-						return false
+						return false, false
 					}
 					if sr, hasSR := simpleRoutingSigByIdx[wIdx]; hasSR && sr.isDynamic {
 						if verifiedRoutingSigDynFinal[haproxySigTargetKey{sig: sr.sig, tbl: targetNamedTbl}] {
 							verifiedDynFinal[dKey] = true
-							return false
+							return false, false
 						}
 					}
 					if attemptedDynGen[dKey] == knownWriteVersion+1 {
 						passSkippedActive = true
-						return false
+						return false, false
 					}
 				}
 
@@ -9532,7 +9711,7 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 				if isTier0Direct {
 					if totalExtPrepWork > haproxyMaxTotalExtPrepWork*2 {
 						passBudgetExhausted = true
-						return false
+						return false, false
 					}
 					budget = haproxyMaxSATPrepWork
 				} else {
@@ -9544,13 +9723,19 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 					}
 					if budget <= 0 {
 						passBudgetExhausted = true
-						return false
+						return false, false
 					}
 				}
 
 				var dynFilter map[string]bool
+				coversAllDyn := true
 				if isDyn {
-					dynFilter = getTargetBESet()
+					if partialDynFilter != nil {
+						dynFilter = partialDynFilter
+						coversAllDyn = len(partialDynFilter) >= len(targetBEList)
+					} else {
+						dynFilter = getTargetBESet()
+					}
 				}
 				candStartVer := knownWriteVersion
 				verifyingSection[wIdx] = true
@@ -9574,7 +9759,7 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 						if sr, hasSR := simpleRoutingSigByIdx[wIdx]; hasSR && !sr.isDynamic {
 							verifiedRoutingSigFinal[sr.sig] = written
 						}
-					} else if !written[targetNamedTbl] {
+					} else if coversAllDyn && !written[targetNamedTbl] {
 						verifiedDynFinal[haproxyDynTargetKey{blkIdx: wIdx, tbl: targetNamedTbl}] = true
 						if sr, hasSR := simpleRoutingSigByIdx[wIdx]; hasSR && sr.isDynamic {
 							verifiedRoutingSigDynFinal[haproxySigTargetKey{sig: sr.sig, tbl: targetNamedTbl}] = true
@@ -9584,7 +9769,7 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 					passSkippedActive = true
 					if !isDyn {
 						attemptedSectionGen[wIdx] = candStartVer + 1
-					} else {
+					} else if coversAllDyn {
 						attemptedDynGen[haproxyDynTargetKey{blkIdx: wIdx, tbl: targetNamedTbl}] = candStartVer + 1
 					}
 				}
@@ -9594,34 +9779,33 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 					} else if st.firstWriter != wIdx {
 						st.hasMultiple = true
 					}
-					return true
+					return true, true
+				}
+				return false, true
+			}
+
+			// Helper to step a static candidate list until 1 uncached verification executes.
+			stepStaticList := func(list []int, cursor *int) bool {
+				for *cursor < len(list) {
+					wIdx := list[*cursor]
+					*cursor++
+					p, ran := evalCand(wIdx, false, nil)
+					if p {
+						return true
+					}
+					if ran || passBudgetExhausted {
+						return false
+					}
 				}
 				return false
 			}
 
-			for _, wIdx := range t0 {
-				if evalCand(wIdx, true) {
-					return true
-				}
-			}
-			for _, wIdx := range t1 {
-				if evalCand(wIdx, false) {
-					return true
-				}
-			}
-			for _, wIdx := range t2 {
-				if evalCand(wIdx, false) {
-					return true
-				}
-			}
-			for _, wIdx := range t3 {
-				if evalCand(wIdx, false) {
-					return true
-				}
-			}
-			if hasDynCands {
-				dynMatchChecks := 0
-				for _, df := range dynamicRouteFrontends {
+			// Helper to step a dynamic candidate list until 1 matching uncached verification executes.
+			dynMatchChecks := 0
+			stepDynList := func(list []haproxyDynamicRouteFront, cursor *int, beList []string, filter map[string]bool) bool {
+				for *cursor < len(list) {
+					df := list[*cursor]
+					*cursor++
 					if df.blkIdx == curBlkIdx {
 						if !verifiedDynFinal[haproxyDynTargetKey{blkIdx: df.blkIdx, tbl: targetNamedTbl}] {
 							passSkippedSelfUnverified = true
@@ -9640,11 +9824,11 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 					}
 					if tablePrepWork[targetNamedTbl] > haproxyMaxSATPrepWork || totalExtPrepWork > haproxyMaxTotalExtPrepWork {
 						passBudgetExhausted = true
-						break
+						return false
 					}
 					matched := false
 					for _, parts := range df.parts {
-						for _, beName := range targetBEList {
+						for _, beName := range beList {
 							dynMatchChecks++
 							if dynMatchChecks&15 == 0 {
 								tablePrepWork[targetNamedTbl]++
@@ -9662,7 +9846,54 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 					if !matched {
 						continue
 					}
-					if evalCand(df.blkIdx, false) {
+					p, ran := evalCand(df.blkIdx, false, filter)
+					if p {
+						return true
+					}
+					if ran || passBudgetExhausted {
+						return false
+					}
+				}
+				return false
+			}
+
+			// Class A: inexpensive unconditional direct writers first, then fair round-robin
+			// across simple unconditional static-routed and simple unconditional dynamic-routed
+			// writers so neither can starve the other.
+			for _, wIdx := range t0 {
+				if p, _ := evalCand(wIdx, true, nil); p {
+					return true
+				}
+			}
+			i1, i2 := 0, 0
+			var uncondDynFilter map[string]bool
+			if hasSimpleDynCands {
+				uncondDynFilter = getTargetUncondBESet()
+			}
+			for (i1 < len(t1) || (hasSimpleDynCands && i2 < len(simpleDynRouteFrontends))) && !passBudgetExhausted {
+				if i1 < len(t1) && stepStaticList(t1, &i1) {
+					return true
+				}
+				if hasSimpleDynCands && i2 < len(simpleDynRouteFrontends) && !passBudgetExhausted {
+					if stepDynList(simpleDynRouteFrontends, &i2, targetUncondBEList, uncondDynFilter) {
+						return true
+					}
+				}
+			}
+
+			// Class B: fair round-robin across conditional/complex direct, static-routed,
+			// and dynamic-routed candidates so an expensive tier cannot starve valid
+			// inexpensive candidates in another tier.
+			i3, i4, i5 := 0, 0, 0
+			for (i3 < len(t3) || i4 < len(t4) || (hasDynCands && i5 < len(dynamicRouteFrontends))) && !passBudgetExhausted {
+				if i3 < len(t3) && stepStaticList(t3, &i3) {
+					return true
+				}
+				if i4 < len(t4) && !passBudgetExhausted && stepStaticList(t4, &i4) {
+					return true
+				}
+				if hasDynCands && i5 < len(dynamicRouteFrontends) && !passBudgetExhausted {
+					if stepDynList(dynamicRouteFrontends, &i5, targetBEList, nil) {
 						return true
 					}
 				}
@@ -9802,19 +10033,20 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 		everTrackedTables, everTrackedEntryTables, everGPCIncTables, everGPCIncKeys, sectionBudgetExhausted := collectHAProxySectionReachability(
 			blk, hasLocalStickTable, localStoredRates, sectionACLs, defaultsACLs,
 			namedStickTables, namedStickTableExists, externalTableHasEntry, backendBlocks,
-			backendSyntacticWriters, pubDynTargetBackends, &sectionPrepWork, &sectionMutWrites,
+			backendSyntacticWriters, pubDynTargetBackends, &sectionPrepWork, &sectionMutWrites, nil,
 		)
 		feTableHasAnyEntry := func(globalTbl string) bool {
 			return everTrackedEntryTables[globalTbl] || trackedEntryTablesSoFar[globalTbl] || externalTableHasEntry(globalTbl)
 		}
 		feCtx := &haproxyEvalContext{
-			sectionACLs:      sectionACLs,
-			defaultsACLs:     defaultsACLs,
-			canon:            canon,
-			aclScope:         "fe:",
-			tableStoresRate:  feTableStoresRate,
-			tableHasAnyEntry: feTableHasAnyEntry,
-			knownBackend:     func(name string) bool { return len(backendBlocks[name]) > 0 },
+			sectionACLs:       sectionACLs,
+			defaultsACLs:      defaultsACLs,
+			canon:             canon,
+			aclScope:          "fe:",
+			tableStoresRate:   feTableStoresRate,
+			tableHasAnyEntry:  feTableHasAnyEntry,
+			knownBackend:      func(name string) bool { return len(backendBlocks[name]) > 0 },
+			maxBackendNameLen: maxBackendNameLen,
 		}
 
 		// allowZeroCanonFetch / allowFetchState distinguish unavailable samples (unbound
@@ -12086,14 +12318,15 @@ const (
 )
 
 type haproxyEvalContext struct {
-	sectionACLs      map[string]haproxyNamedACL
-	defaultsACLs     map[string]haproxyNamedACL
-	canon            haproxyFetchCanon
-	aclScope         string
-	mapFetch         func(haproxyRateFetch) haproxyRateFetch
-	tableStoresRate  func(rawTableName, rateType string) (tableExists, storesRate bool)
-	tableHasAnyEntry func(globalTableName string) bool
-	knownBackend     func(name string) bool
+	sectionACLs       map[string]haproxyNamedACL
+	defaultsACLs      map[string]haproxyNamedACL
+	canon             haproxyFetchCanon
+	aclScope          string
+	mapFetch          func(haproxyRateFetch) haproxyRateFetch
+	tableStoresRate   func(rawTableName, rateType string) (tableExists, storesRate bool)
+	tableHasAnyEntry  func(globalTableName string) bool
+	knownBackend      func(name string) bool
+	maxBackendNameLen int
 }
 
 func (ctx *haproxyEvalContext) canonicalizeFetch(raw haproxyRateFetch) haproxyRateFetch {
@@ -12948,7 +13181,7 @@ type haproxyCNFBuilder struct {
 	sectionPrepWork   *int
 	clauses           [][]int
 	atomVars          map[string]int
-	exactStrFields    map[string]*haproxyExactStrField
+	exactStrFields    map[string]*haproxyExactStrTheoryField
 	exactStrFieldKeys []string
 	orMemo            map[string]int
 	or2Memo           map[[2]int]int
@@ -13753,9 +13986,6 @@ func (b *haproxyCNFBuilder) evalNonRateTokens(tokens []string, cachedBaseKey str
 	}
 	if !existed {
 		if pred, okP := parseHAProxyExactStrPred(tokens); okP {
-			if !b.chargePrep(len(pred.patterns) + 1) {
-				return 0, false, false
-			}
 			var fieldEp int
 			switch pred.field {
 			case "path":
@@ -13767,159 +13997,19 @@ func (b *haproxyCNFBuilder) evalNonRateTokens(tokens []string, cachedBaseKey str
 			}
 			feKey := fmt.Sprintf("%s:%d:%d", pred.field, ep.global, fieldEp)
 			if b.exactStrFields == nil {
-				b.exactStrFields = make(map[string]*haproxyExactStrField)
+				b.exactStrFields = make(map[string]*haproxyExactStrTheoryField)
 			}
 			fld := b.exactStrFields[feKey]
 			if fld == nil {
-				fld = &haproxyExactStrField{
-					csValVar:   make(map[string]int),
-					foldValVar: make(map[string]int),
-				}
+				fld = &haproxyExactStrTheoryField{}
 				b.exactStrFields[feKey] = fld
 				b.exactStrFieldKeys = append(b.exactStrFieldKeys, feKey)
 			}
-			getFoldVal := func(k string, reuseLit int) int {
-				if lv, ok := fld.foldValVar[k]; ok {
-					return lv
-				}
-				lv := reuseLit
-				if lv == 0 {
-					lv = b.newVar()
-					if b.overflow {
-						return 0
-					}
-				}
-				fld.foldValVar[k] = lv
-				fld.foldVars = append(fld.foldVars, lv)
-				return lv
-			}
-			getCSVal := func(p string, reuseLit int) int {
-				if lv, ok := fld.csValVar[p]; ok {
-					return lv
-				}
-				lv := reuseLit
-				if lv == 0 {
-					lv = b.newVar()
-					if b.overflow {
-						return 0
-					}
-				}
-				fld.csValVar[p] = lv
-				fld.csKeys = append(fld.csKeys, p)
-				fld.csVars = append(fld.csVars, lv)
-				if fld.hasCI {
-					fv := getFoldVal(haproxyFoldStrKey(p), 0)
-					if b.overflow {
-						return 0
-					}
-					b.addClause([]int{-lv, fv})
-					if b.overflow {
-						return 0
-					}
-				}
-				return lv
-			}
-			if !pred.caseInsensitive {
-				uniq := make([]string, 0, len(pred.patterns))
-				seenP := make(map[string]struct{}, len(pred.patterns))
-				for _, p := range pred.patterns {
-					if _, dup := seenP[p]; dup {
-						continue
-					}
-					seenP[p] = struct{}{}
-					uniq = append(uniq, p)
-				}
-				if len(uniq) == 1 {
-					lv := getCSVal(uniq[0], v)
-					if b.overflow {
-						return 0, false, false
-					}
-					if lv != v {
-						b.addClause([]int{-v, lv})
-						b.addClause([]int{-lv, v})
-						if b.overflow {
-							return 0, false, false
-						}
-					}
-				} else if len(uniq) > 1 {
-					cl := make([]int, 0, len(uniq)+1)
-					cl = append(cl, -v)
-					for _, p := range uniq {
-						lv := getCSVal(p, 0)
-						if b.overflow {
-							return 0, false, false
-						}
-						cl = append(cl, lv)
-						b.addClause([]int{-lv, v})
-						if b.overflow {
-							return 0, false, false
-						}
-					}
-					b.addClause(cl)
-					if b.overflow {
-						return 0, false, false
-					}
-				}
-			} else {
-				if !fld.hasCI {
-					fld.hasCI = true
-					if !b.chargePrep(len(fld.csKeys) + 1) {
-						return 0, false, false
-					}
-					for _, p := range fld.csKeys {
-						csLit := fld.csValVar[p]
-						fv := getFoldVal(haproxyFoldStrKey(p), 0)
-						if b.overflow {
-							return 0, false, false
-						}
-						b.addClause([]int{-csLit, fv})
-						if b.overflow {
-							return 0, false, false
-						}
-					}
-				}
-				uniqFold := make([]string, 0, len(pred.patterns))
-				seenF := make(map[string]struct{}, len(pred.patterns))
-				for _, p := range pred.patterns {
-					k := haproxyFoldStrKey(p)
-					if _, dup := seenF[k]; dup {
-						continue
-					}
-					seenF[k] = struct{}{}
-					uniqFold = append(uniqFold, k)
-				}
-				if len(uniqFold) == 1 {
-					lv := getFoldVal(uniqFold[0], v)
-					if b.overflow {
-						return 0, false, false
-					}
-					if lv != v {
-						b.addClause([]int{-v, lv})
-						b.addClause([]int{-lv, v})
-						if b.overflow {
-							return 0, false, false
-						}
-					}
-				} else if len(uniqFold) > 1 {
-					cl := make([]int, 0, len(uniqFold)+1)
-					cl = append(cl, -v)
-					for _, k := range uniqFold {
-						lv := getFoldVal(k, 0)
-						if b.overflow {
-							return 0, false, false
-						}
-						cl = append(cl, lv)
-						b.addClause([]int{-lv, v})
-						if b.overflow {
-							return 0, false, false
-						}
-					}
-					b.addClause(cl)
-					if b.overflow {
-						return 0, false, false
-					}
-				}
-			}
+			fld.atoms = append(fld.atoms, &haproxyExactStrTheoryAtom{
+				lit:         v,
+				ci:          pred.caseInsensitive,
+				rawPatterns: pred.patterns,
+			})
 		}
 	}
 	// Sound HAProxy axiom: a positive header/var value predicate implies the header/var is present.
@@ -14928,15 +15018,43 @@ func (b *haproxyCNFBuilder) encodeRoutingToBackend(
 	if b.unsat || b.overflow {
 		return
 	}
+	const noDefaultBackendSentinel = "\x00no_default_backend"
+	maxKnownLen := len(targetBackend)
+	if feCtx != nil && feCtx.maxBackendNameLen > maxKnownLen {
+		maxKnownLen = feCtx.maxBackendNameLen
+	}
+	isKnownBE := func(name string) bool {
+		return name != "" && feCtx != nil && feCtx.knownBackend != nil && feCtx.knownBackend(name)
+	}
+	effectiveFormattedTarget := func(resolvedName string) string {
+		if resolvedName != "" && (resolvedName == targetBackend || isKnownBE(resolvedName)) {
+			return resolvedName
+		}
+		// In HAProxy 3.2, a formatted use_backend resolving to an unavailable backend
+		// stops processing subsequent use_backend rules and falls back directly to default_backend.
+		if defaultBackend != "" {
+			return defaultBackend
+		}
+		return noDefaultBackendSentinel
+	}
+	ruleParts := func(r haproxyUseBackendRule) []haproxyBackendExprPart {
+		if r.parts != nil {
+			return r.parts
+		}
+		return parseHAProxyBackendExprParts(strings.TrimSpace(r.backendName))
+	}
 	rCur := 0
 	var routeWins []int
 	ruleCanMatchTarget := func(r haproxyUseBackendRule) bool {
 		if !r.isDynamic {
+			if r.fromFormat {
+				return effectiveFormattedTarget(r.backendName) == targetBackend
+			}
 			return r.backendName == targetBackend
 		}
-		parts, allRes, resVal := resolveHAProxyBackendPartsAtEpochs(r.backendName, feEndEpochs)
+		parts, allRes, resVal := resolveHAProxyBackendPartsAtEpochs(ruleParts(r), feEndEpochs, maxKnownLen)
 		if allRes {
-			return resVal != "" && resVal == targetBackend
+			return effectiveFormattedTarget(resVal) == targetBackend
 		}
 		return haproxyBackendPartsCanMatch(parts, targetBackend)
 	}
@@ -14946,21 +15064,14 @@ func (b *haproxyCNFBuilder) encodeRoutingToBackend(
 		}
 		staticName := u.backendName
 		isStaticRule := !u.isDynamic
+		if !u.isDynamic && u.fromFormat {
+			staticName = effectiveFormattedTarget(u.backendName)
+		}
 		if u.isDynamic {
-			parts, allRes, resVal := resolveHAProxyBackendPartsAtEpochs(u.backendName, feEndEpochs)
+			parts, allRes, resVal := resolveHAProxyBackendPartsAtEpochs(ruleParts(u), feEndEpochs, maxKnownLen)
 			if allRes {
-				switch {
-				case resVal == "":
-					continue
-				case resVal == targetBackend:
-					staticName = resVal
-					isStaticRule = true
-				case feCtx != nil && feCtx.knownBackend != nil && feCtx.knownBackend(resVal):
-					staticName = resVal
-					isStaticRule = true
-				default:
-					continue
-				}
+				staticName = effectiveFormattedTarget(resVal)
+				isStaticRule = true
 			} else {
 				if !haproxyBackendPartsCanMatch(parts, targetBackend) {
 					continue
@@ -15170,33 +15281,35 @@ func (b *haproxyCNFBuilder) solve() haproxySATResult {
 	if b.overflow {
 		return haproxySATUnknown
 	}
-	var amoGroups [][]int
+	var theoryFields []*haproxyExactStrTheoryField
 	for _, k := range b.exactStrFieldKeys {
 		fld := b.exactStrFields[k]
-		if len(fld.csVars) >= 2 {
-			amoGroups = append(amoGroups, fld.csVars)
-		}
-		if len(fld.foldVars) >= 2 {
-			amoGroups = append(amoGroups, fld.foldVars)
+		if len(fld.atoms) >= 2 {
+			theoryFields = append(theoryFields, fld)
 		}
 	}
-	return solveHAProxyCNF(b.numVars, b.clauses, amoGroups, b.sectionPrepWork)
+	return solveHAProxyCNF(b.numVars, b.clauses, theoryFields, b.sectionPrepWork)
 }
 
-func solveHAProxyCNF(numVars int, clauses [][]int, amoGroups [][]int, sectionPrepWork *int) haproxySATResult {
+func solveHAProxyCNF(numVars int, clauses [][]int, theoryFields []*haproxyExactStrTheoryField, sectionPrepWork *int) haproxySATResult {
 	if len(clauses) == 0 {
 		return haproxySATTrue
 	}
 	if sectionPrepWork != nil && *sectionPrepWork > haproxyMaxSectionSATPrepWork {
 		return haproxySATUnknown
 	}
-	var varToAMO [][]int
-	if len(amoGroups) > 0 {
-		varToAMO = make([][]int, numVars+1)
-		for gIdx, g := range amoGroups {
-			for _, v := range g {
-				if v > 0 && v <= numVars {
-					varToAMO[v] = append(varToAMO[v], gIdx)
+	var varToField []int
+	var fldPosCount []int
+	var fldDirty []bool
+	var dirtyFields []int
+	if len(theoryFields) > 0 {
+		varToField = make([]int, numVars+1)
+		fldPosCount = make([]int, len(theoryFields))
+		fldDirty = make([]bool, len(theoryFields))
+		for fIdx, fld := range theoryFields {
+			for _, a := range fld.atoms {
+				if a.lit > 0 && a.lit <= numVars {
+					varToField[a.lit] = fIdx + 1
 				}
 			}
 		}
@@ -15225,6 +15338,13 @@ func solveHAProxyCNF(numVars int, clauses [][]int, amoGroups [][]int, sectionPre
 		return true
 	}
 
+	markFieldDirty := func(fIdx int) {
+		if fldPosCount[fIdx] > 0 && !fldDirty[fIdx] {
+			fldDirty[fIdx] = true
+			dirtyFields = append(dirtyFields, fIdx)
+		}
+	}
+
 	setLit := func(lit int) bool {
 		v := lit
 		want := int8(1)
@@ -15243,23 +15363,13 @@ func solveHAProxyCNF(numVars int, clauses [][]int, amoGroups [][]int, sectionPre
 		}
 		assign[v] = want
 		trail = append(trail, v)
-		if want == 1 && len(varToAMO) > 0 {
-			for _, gIdx := range varToAMO[v] {
-				for _, other := range amoGroups[gIdx] {
-					if other == v {
-						continue
-					}
-					if !chargeScan() {
-						return false
-					}
-					if assign[other] == 1 {
-						return false
-					}
-					if assign[other] == 0 {
-						assign[other] = -1
-						trail = append(trail, other)
-					}
+		if len(varToField) > 0 {
+			if fTag := varToField[v]; fTag > 0 {
+				fIdx := fTag - 1
+				if want == 1 {
+					fldPosCount[fIdx]++
 				}
+				markFieldDirty(fIdx)
 			}
 		}
 		return true
@@ -15267,9 +15377,217 @@ func solveHAProxyCNF(numVars int, clauses [][]int, amoGroups [][]int, sectionPre
 
 	undoTo := func(mark int) {
 		for i := len(trail) - 1; i >= mark; i-- {
-			assign[trail[i]] = 0
+			v := trail[i]
+			old := assign[v]
+			assign[v] = 0
+			if len(varToField) > 0 && old == 1 {
+				if fTag := varToField[v]; fTag > 0 {
+					fldPosCount[fTag-1]--
+				}
+			}
 		}
 		trail = trail[:mark]
+		for _, fIdx := range dirtyFields {
+			fldDirty[fIdx] = false
+		}
+		dirtyFields = dirtyFields[:0]
+	}
+
+	checkFieldConsistent := func(fld *haproxyExactStrTheoryField) (consistent bool) {
+		var posCS, posCI, negCS, negCI []*haproxyExactStrTheoryAtom
+		for _, a := range fld.atoms {
+			av := assign[a.lit]
+			if av == 0 {
+				continue
+			}
+			if !a.ensureInited(chargeScan) {
+				return false
+			}
+			switch {
+			case av == 1 && !a.ci:
+				posCS = append(posCS, a)
+			case av == 1 && a.ci:
+				posCI = append(posCI, a)
+			case av == -1 && !a.ci:
+				negCS = append(negCS, a)
+			default:
+				negCI = append(negCI, a)
+			}
+		}
+		if len(posCS) == 0 && len(posCI) == 0 {
+			return true
+		}
+		if len(posCS) > 0 {
+			smallest := posCS[0]
+			for _, p := range posCS[1:] {
+				if p.size() < smallest.size() {
+					smallest = p
+				}
+			}
+			checkWitnessCS := func(s string) bool {
+				if !chargeScan() {
+					return false
+				}
+				for _, p := range posCS {
+					if p == smallest {
+						continue
+					}
+					if !chargeScan() {
+						return false
+					}
+					if !p.contains(s) {
+						return false
+					}
+				}
+				if len(posCI) > 0 || len(negCI) > 0 {
+					fk := haproxyFoldStrKey(s)
+					for _, p := range posCI {
+						if !chargeScan() {
+							return false
+						}
+						if !p.contains(fk) {
+							return false
+						}
+					}
+					for _, n := range negCI {
+						if !chargeScan() {
+							return false
+						}
+						if n.contains(fk) {
+							return false
+						}
+					}
+				}
+				for _, n := range negCS {
+					if !chargeScan() {
+						return false
+					}
+					if n.contains(s) {
+						return false
+					}
+				}
+				return true
+			}
+			if smallest.isSingle {
+				return checkWitnessCS(smallest.single)
+			}
+			for _, s := range smallest.ordered {
+				if checkWitnessCS(s) {
+					return true
+				}
+				if scanOverflow {
+					return false
+				}
+			}
+			return false
+		}
+		// Only positive case-insensitive predicates are active.
+		smallest := posCI[0]
+		for _, p := range posCI[1:] {
+			if p.size() < smallest.size() {
+				smallest = p
+			}
+		}
+		totalNegCS := 0
+		for _, n := range negCS {
+			totalNegCS += n.size()
+		}
+		var blockedByFold map[string]int
+		ensureBlockedByFold := func() bool {
+			if blockedByFold != nil {
+				return true
+			}
+			blockedByFold = make(map[string]int)
+			seenBlocked := make(map[string]struct{}, totalNegCS)
+			for _, n := range negCS {
+				if n.isSingle {
+					if !chargeScan() {
+						return false
+					}
+					if _, dup := seenBlocked[n.single]; !dup {
+						seenBlocked[n.single] = struct{}{}
+						blockedByFold[haproxyFoldStrKey(n.single)]++
+					}
+					continue
+				}
+				for _, s := range n.ordered {
+					if !chargeScan() {
+						return false
+					}
+					if _, dup := seenBlocked[s]; !dup {
+						seenBlocked[s] = struct{}{}
+						blockedByFold[haproxyFoldStrKey(s)]++
+					}
+				}
+			}
+			return true
+		}
+		checkWitnessCI := func(fk string) bool {
+			if !chargeScan() {
+				return false
+			}
+			for _, p := range posCI {
+				if p == smallest {
+					continue
+				}
+				if !chargeScan() {
+					return false
+				}
+				if !p.contains(fk) {
+					return false
+				}
+			}
+			for _, n := range negCI {
+				if !chargeScan() {
+					return false
+				}
+				if n.contains(fk) {
+					return false
+				}
+			}
+			if len(negCS) > 0 {
+				need := haproxyFoldClassSize(fk)
+				if totalNegCS >= need {
+					if !ensureBlockedByFold() {
+						return false
+					}
+					if blockedByFold[fk] >= need {
+						return false
+					}
+				}
+			}
+			return true
+		}
+		if smallest.isSingle {
+			return checkWitnessCI(smallest.single)
+		}
+		for _, fk := range smallest.ordered {
+			if checkWitnessCI(fk) {
+				return true
+			}
+			if scanOverflow {
+				return false
+			}
+		}
+		return false
+	}
+
+	drainDirtyFields := func() haproxySATResult {
+		for len(dirtyFields) > 0 {
+			fIdx := dirtyFields[len(dirtyFields)-1]
+			dirtyFields = dirtyFields[:len(dirtyFields)-1]
+			fldDirty[fIdx] = false
+			if fldPosCount[fIdx] == 0 {
+				continue
+			}
+			if !checkFieldConsistent(theoryFields[fIdx]) {
+				if scanOverflow {
+					return haproxySATUnknown
+				}
+				return haproxySATFalse
+			}
+		}
+		return haproxySATTrue
 	}
 
 	var dpll func() haproxySATResult
@@ -15319,9 +15637,6 @@ func solveHAProxyCNF(numVars int, clauses [][]int, amoGroups [][]int, sectionPre
 					if unassignedCount == 1 {
 						if !setLit(lastUnassigned) {
 							undoTo(savedMark)
-							if scanOverflow {
-								return haproxySATUnknown
-							}
 							return haproxySATFalse
 						}
 						propagated = true
@@ -15329,9 +15644,18 @@ func solveHAProxyCNF(numVars int, clauses [][]int, amoGroups [][]int, sectionPre
 				}
 				reverseScan = !reverseScan
 				if allSat {
+					if tres := drainDirtyFields(); tres != haproxySATTrue {
+						undoTo(savedMark)
+						return tres
+					}
 					undoTo(savedMark)
 					return haproxySATTrue
 				}
+			}
+
+			if tres := drainDirtyFields(); tres != haproxySATTrue {
+				undoTo(savedMark)
+				return tres
 			}
 
 			bestLen := math.MaxInt
@@ -15408,11 +15732,11 @@ func solveHAProxyCNF(numVars int, clauses [][]int, amoGroups [][]int, sectionPre
 			for _, v := range touched {
 				pol := seen[v]
 				seen[v] = 0
+				if len(varToField) > 0 && varToField[v] > 0 {
+					continue
+				}
 				switch pol {
 				case 1:
-					if len(varToAMO) > 0 && len(varToAMO[v]) > 0 {
-						continue
-					}
 					if setLit(v) {
 						assignedPure = true
 					}
@@ -15427,6 +15751,10 @@ func solveHAProxyCNF(numVars int, clauses [][]int, amoGroups [][]int, sectionPre
 				continue
 			}
 			if branchLit == 0 {
+				if tres := drainDirtyFields(); tres != haproxySATTrue {
+					undoTo(savedMark)
+					return tres
+				}
 				undoTo(savedMark)
 				return haproxySATTrue
 			}
@@ -15443,9 +15771,6 @@ func solveHAProxyCNF(numVars int, clauses [][]int, amoGroups [][]int, sectionPre
 					undoTo(savedMark)
 					return res
 				}
-			} else if scanOverflow {
-				undoTo(savedMark)
-				return haproxySATUnknown
 			}
 			undoTo(branchMark)
 
@@ -15455,9 +15780,6 @@ func solveHAProxyCNF(numVars int, clauses [][]int, amoGroups [][]int, sectionPre
 				return res
 			}
 			undoTo(savedMark)
-			if scanOverflow {
-				return haproxySATUnknown
-			}
 			return haproxySATFalse
 		}
 	}
