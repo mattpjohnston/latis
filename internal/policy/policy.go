@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/mattpjohnston/latis/internal/model"
@@ -23,54 +24,64 @@ const (
 	ProfileCNSA20 ProfileName = "cnsa-2.0"
 )
 
-// Policy owns every cryptographic threshold and rule decision so scanners stay data-driven.
+// Policy owns every cryptographic and hardening threshold and rule decision so scanners stay data-driven.
 type Policy struct {
-	Profile                 ProfileName
-	Pack                    model.PackID
-	FlagTestFiles           bool
-	MinRSABits              int
-	MinPQCSigLevel          int
-	MinPQCKEMLevel          int
-	MinGoMinor              int // Go 1.<MinGoMinor>
-	MinOpenSSLMinor         int // OpenSSL 3.<MinOpenSSLMinor>
-	MinAlpineMinor          int // Alpine 3.<MinAlpineMinor>
-	MinOpenSSHMajor         int // OpenSSH <MinOpenSSHMajor>.<MinOpenSSHMinor> for 10.6+ features
-	MinOpenSSHMinor         int
-	MinNodeMajor            int
-	MinNodeMLDSAMinor       int // Node 24.<MinNodeMLDSAMinor>
-	MinJoseMajor            int
-	MinJoseMinor            int
-	MinRustlsMinor          int
-	MinRustlsPatch          int
-	AllowClassicalStopgap   bool
-	AllowSntrupFallback     bool
-	AllowBareEd25519HostKey bool
-	WarnNilGoCurvePrefs     bool
-	RequireSSHPubkeyPinning bool
-	ElevateAuthFindings     bool
-	TLSFlightWarnBytes      int
-	TLSFlightHighRiskBytes  int
+	Profile                    ProfileName
+	Pack                       model.PackID
+	FlagTestFiles              bool
+	MinRSABits                 int
+	MinPQCSigLevel             int
+	MinPQCKEMLevel             int
+	MinGoMinor                 int // Go 1.<MinGoMinor>
+	MinOpenSSLMinor            int // OpenSSL 3.<MinOpenSSLMinor>
+	MinAlpineMinor             int // Alpine 3.<MinAlpineMinor>
+	MinOpenSSHMajor            int // OpenSSH <MinOpenSSHMajor>.<MinOpenSSHMinor> for 10.6+ features
+	MinOpenSSHMinor            int
+	MinNodeMajor               int
+	MinNodeMLDSAMinor          int // Node 24.<MinNodeMLDSAMinor>
+	MinJoseMajor               int
+	MinJoseMinor               int
+	MinRustlsMinor             int
+	MinRustlsPatch             int
+	AllowClassicalStopgap      bool
+	AllowSntrupFallback        bool
+	AllowBareEd25519HostKey    bool
+	WarnNilGoCurvePrefs        bool
+	RequireSSHPubkeyPinning    bool
+	ElevateAuthFindings        bool
+	TLSFlightWarnBytes         int
+	TLSFlightHighRiskBytes     int
+	HardeningSensitivePorts    []int
+	HardeningSensitivePaths    []string
+	HardeningJWTSensitivePaths []string
+	HardeningBroadIPv4MinBits  int
+	HardeningBroadIPv6MinBits  int
 }
 
 // Default returns the canonical Policy for a named profile.
 func Default(name string) (Policy, error) {
 	base := Policy{
-		Pack:                    model.PackPQC,
-		MinRSABits:              3072,
-		MinGoMinor:              24,
-		MinOpenSSLMinor:         5,
-		MinAlpineMinor:          22,
-		MinOpenSSHMajor:         10,
-		MinOpenSSHMinor:         6,
-		MinNodeMajor:            24,
-		MinNodeMLDSAMinor:       7,
-		MinJoseMajor:            6,
-		MinJoseMinor:            1,
-		MinRustlsMinor:          23,
-		MinRustlsPatch:          27,
-		RequireSSHPubkeyPinning: true,
-		TLSFlightWarnBytes:      4096,
-		TLSFlightHighRiskBytes:  10000,
+		Pack:                       model.PackPQC,
+		MinRSABits:                 3072,
+		MinGoMinor:                 24,
+		MinOpenSSLMinor:            5,
+		MinAlpineMinor:             22,
+		MinOpenSSHMajor:            10,
+		MinOpenSSHMinor:            6,
+		MinNodeMajor:               24,
+		MinNodeMLDSAMinor:          7,
+		MinJoseMajor:               6,
+		MinJoseMinor:               1,
+		MinRustlsMinor:             23,
+		MinRustlsPatch:             27,
+		RequireSSHPubkeyPinning:    true,
+		TLSFlightWarnBytes:         4096,
+		TLSFlightHighRiskBytes:     10000,
+		HardeningSensitivePorts:    slices.Clone(defaultHardeningSensitivePorts),
+		HardeningSensitivePaths:    slices.Clone(defaultHardeningSensitivePaths),
+		HardeningJWTSensitivePaths: slices.Clone(defaultHardeningJWTSensitivePaths),
+		HardeningBroadIPv4MinBits:  defaultHardeningBroadIPv4MinBits,
+		HardeningBroadIPv6MinBits:  defaultHardeningBroadIPv6MinBits,
 	}
 
 	switch ProfileName(strings.ToLower(strings.TrimSpace(name))) {

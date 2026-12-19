@@ -3834,7 +3834,7 @@ func extractCFNReferencedLogicalIDs(node *yaml.Node, depth int, budget *cfnEdgeB
 
 // scanHardeningFile dispatches Pillars 1 (WAF/rate-limit), 4 (Access/Zero-Trust/mTLS),
 // and 5 (API Schema enforcement) over a single file's bytes.
-func scanHardeningFile(relPath string, data []byte, lines []string, fp *model.FilePosture, wafIdx *hardeningWAFIndex) {
+func scanHardeningFile(relPath string, data []byte, lines []string, pol policy.Policy, fp *model.FilePosture, wafIdx *hardeningWAFIndex) {
 	isTest := isTestPath(relPath)
 	exempts := newFileExemptionCache(lines)
 	ext := strings.ToLower(filepath.Ext(relPath))
@@ -3855,7 +3855,7 @@ func scanHardeningFile(relPath string, data []byte, lines []string, fp *model.Fi
 			collectTFWAFAssociationsFromRoot(relPath, root, lang, stripped, localIdx)
 		}
 		scanTerraformEdgeHardening(relPath, root, lang, stripped, exempts, fp, isTest, allowPositive, localIdx)
-		scanTerraformAccessHardening(relPath, root, lang, stripped, exempts, fp, isTest, allowPositive)
+		scanTerraformAccessHardening(relPath, root, lang, stripped, pol, exempts, fp, isTest, allowPositive)
 		scanTerraformAPIHardening(relPath, root, lang, stripped, exempts, fp, isTest, allowPositive)
 
 	case ext == ".yaml" || ext == ".yml":
@@ -3867,13 +3867,13 @@ func scanHardeningFile(relPath string, data []byte, lines []string, fp *model.Fi
 			return
 		}
 		scanCFNYAMLEdgeHardening(relPath, docs, exempts, fp, isTest)
-		scanCFNYAMLAccessHardening(relPath, docs, exempts, fp, isTest)
+		scanCFNYAMLAccessHardening(relPath, docs, pol, exempts, fp, isTest)
 		scanCFNYAMLAPIHardening(relPath, docs, exempts, fp, isTest)
 		scanEnvoyEdgeHardening(relPath, docs, exempts, fp, isTest)
-		scanEnvoyAccessHardening(relPath, docs, exempts, fp, isTest)
+		scanEnvoyAccessHardening(relPath, docs, pol, exempts, fp, isTest)
 		scanTraefikYAMLEdgeHardening(relPath, docs, exempts, fp, isTest)
 		scanK8sIngressEdgeHardening(relPath, docs, exempts, fp, isTest)
-		scanK8sIngressAccessHardening(relPath, docs, exempts, fp, isTest)
+		scanK8sIngressAccessHardening(relPath, docs, pol, exempts, fp, isTest)
 		scanIstioPeerAuthAccessHardening(relPath, docs, exempts, fp, isTest)
 		scanOpenAPIHardeningDocs(relPath, docs, exempts, fp, isTest)
 
@@ -3889,12 +3889,12 @@ func scanHardeningFile(relPath string, data []byte, lines []string, fp *model.Fi
 		isCFN, isEnvoy, isOpenAPI := classifyHardeningJSONDocs(docs)
 		if isCFN {
 			scanCFNYAMLEdgeHardening(relPath, docs, exempts, fp, isTest)
-			scanCFNYAMLAccessHardening(relPath, docs, exempts, fp, isTest)
+			scanCFNYAMLAccessHardening(relPath, docs, pol, exempts, fp, isTest)
 			scanCFNYAMLAPIHardening(relPath, docs, exempts, fp, isTest)
 		}
 		if isEnvoy {
 			scanEnvoyEdgeHardening(relPath, docs, exempts, fp, isTest)
-			scanEnvoyAccessHardening(relPath, docs, exempts, fp, isTest)
+			scanEnvoyAccessHardening(relPath, docs, pol, exempts, fp, isTest)
 		}
 		if isOpenAPI {
 			scanOpenAPIHardeningDocs(relPath, docs, exempts, fp, isTest)
@@ -3908,7 +3908,7 @@ func scanHardeningFile(relPath string, data []byte, lines []string, fp *model.Fi
 		case isNginxConfigPath(relPath):
 			dirs, parseOK := parseNginxASTWithCrossplane(stripped)
 			scanNginxEdgeHardening(relPath, dirs, parseOK, exempts, fp, isTest)
-			scanNginxAccessHardening(relPath, dirs, parseOK, exempts, fp, isTest)
+			scanNginxAccessHardening(relPath, dirs, parseOK, pol, exempts, fp, isTest)
 		case isHAProxyConfig(relPath, stripped):
 			scanHAProxyEdgeHardening(relPath, stripped, exempts, fp, isTest)
 		case isTraefikHardeningTOML(relPath, stripped):
@@ -4530,7 +4530,7 @@ func nginxLocationBlockStatus(list crossplane.Directives, inheritedDenyAll bool)
 			hasOwnAccessRule = true
 			if len(d.Args) > 0 && !sawDenyAll {
 				arg0 := strings.TrimSpace(d.Args[0])
-				if isPublicCIDR(arg0) || strings.EqualFold(arg0, "all") {
+				if policy.IsPublicCIDR(arg0) || strings.EqualFold(arg0, "all") {
 					sawPublicAllow = true
 				} else if arg0 != "" {
 					allowedCIDRs = append(allowedCIDRs, arg0)
@@ -4539,7 +4539,7 @@ func nginxLocationBlockStatus(list crossplane.Directives, inheritedDenyAll bool)
 		case "deny":
 			hasOwnAccessRule = true
 			if len(d.Args) > 0 && strings.EqualFold(strings.TrimSpace(d.Args[0]), "all") {
-				if !sawPublicAllow && !cidrListCoversInternet(allowedCIDRs) {
+				if !sawPublicAllow && !policy.CIDRListCoversInternet(allowedCIDRs) {
 					ownDenyAll = true
 				}
 				sawDenyAll = true

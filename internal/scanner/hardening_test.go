@@ -4485,3 +4485,137 @@ resource "aws_api_gateway_stage" "prod" {
 		}
 	})
 }
+
+func TestHardeningAccessPolicyThresholdsFromPolicyPackage(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	customPol := hardeningPolicy(t, model.PackHardening)
+	customPol.HardeningSensitivePorts = []int{8443}
+	customPol.HardeningSensitivePaths = []string{"/vault"}
+	customPol.HardeningJWTSensitivePaths = []string{"/billing"}
+	customPol.HardeningBroadIPv4MinBits = 24
+
+	// 1. Terraform SG sensitive port override: 8443 flagged, 22 not flagged.
+	tfPorts := map[string][]byte{
+		"infra/sg.tf": []byte(`
+resource "aws_security_group" "custom" {
+  ingress {
+    from_port   = 8443
+    to_port     = 8443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  ingress {
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+`),
+	}
+	resTFPorts := scanner.EvaluateFiles("tf-ports", tfPorts, customPol, nil, now)
+	var tfAccess []model.Finding
+	for _, f := range resTFPorts.ActiveFindings {
+		if f.RuleID == policy.RuleHardeningAccess {
+			tfAccess = append(tfAccess, f)
+		}
+	}
+	if len(tfAccess) != 1 || !strings.Contains(tfAccess[0].Message, "port 8443") {
+		t.Fatalf("expected 1 LATIS-HARD-002 finding for custom port 8443 only, got %+v", resTFPorts.ActiveFindings)
+	}
+
+	// 2. Terraform SG CIDR breadth override: /20 withheld under MinBits=24; /24 credited.
+	tfBroad := []byte(`
+resource "aws_security_group" "mid" {
+  ingress {
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["203.0.113.0/20"]
+  }
+}
+`)
+	tfNarrow := []byte(`
+resource "aws_security_group" "narrow" {
+  ingress {
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["203.0.113.0/24"]
+  }
+}
+`)
+	fpBroad, _ := scanner.ScanFileBytes("infra/sg_broad.tf", tfBroad, customPol, nil)
+	fpNarrow, _ := scanner.ScanFileBytes("infra/sg_narrow.tf", tfNarrow, customPol, nil)
+	if fpBroad.Hardening.HasStrictAuthOrMTLS {
+		t.Fatalf("expected /20 not to receive restricted SG credit under HardeningBroadIPv4MinBits=24, got %+v", fpBroad.Hardening)
+	}
+	if !fpNarrow.Hardening.HasStrictAuthOrMTLS {
+		t.Fatalf("expected /24 to receive restricted SG credit under HardeningBroadIPv4MinBits=24, got %+v", fpNarrow.Hardening)
+	}
+
+	// 3. Nginx sensitive path override: /vault flagged, /admin ignored.
+	nginxFiles := map[string][]byte{
+		"nginx/site.conf": []byte(`
+http {
+  server {
+    listen 443 ssl;
+    location /admin {
+      proxy_pass http://admin;
+    }
+    location /vault {
+      proxy_pass http://vault;
+    }
+  }
+}
+`),
+	}
+	resNginx := scanner.EvaluateFiles("nginx-paths", nginxFiles, customPol, nil, now)
+	var nginxAccess []model.Finding
+	for _, f := range resNginx.ActiveFindings {
+		if f.RuleID == policy.RuleHardeningAccess {
+			nginxAccess = append(nginxAccess, f)
+		}
+	}
+	if len(nginxAccess) != 1 || !strings.Contains(nginxAccess[0].Message, "/vault") {
+		t.Fatalf("expected 1 LATIS-HARD-002 finding for custom path /vault only, got %+v", resNginx.ActiveFindings)
+	}
+
+	// 4. Envoy JWT sensitive path override: preceding allow on /billing blocks credit; preceding allow on /api does not.
+	envoyYAML := func(allowPath string) []byte {
+		return []byte(fmt.Sprintf(`
+static_resources:
+  listeners:
+    - name: pub
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 8443 }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                http_filters:
+                  - name: envoy.filters.http.jwt_authn
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
+                      providers:
+                        idp:
+                          issuer: https://issuer.example.com
+                      rules:
+                        - match: { prefix: %s }
+                        - match: { prefix: / }
+                          requires: { provider_name: idp }
+                  - name: envoy.filters.http.router
+`, allowPath))
+	}
+	fpEnvoyBilling, _ := scanner.ScanFileBytes("envoy/edge.yaml", envoyYAML("/billing"), customPol, nil)
+	fpEnvoyAPI, _ := scanner.ScanFileBytes("envoy/edge.yaml", envoyYAML("/api"), customPol, nil)
+	if fpEnvoyBilling.Hardening.HasStrictAuthOrMTLS {
+		t.Fatalf("expected preceding unauthenticated /billing rule to block Envoy JWT credit under custom policy, got %+v", fpEnvoyBilling.Hardening)
+	}
+	if !fpEnvoyAPI.Hardening.HasStrictAuthOrMTLS {
+		t.Fatalf("expected preceding unauthenticated /api rule to allow Envoy JWT credit when /api is removed from custom policy, got %+v", fpEnvoyAPI.Hardening)
+	}
+}

@@ -2,7 +2,6 @@ package scanner
 
 import (
 	"bytes"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -22,206 +21,6 @@ import (
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
 )
-
-var (
-	hardeningSensitivePorts = []int{22, 3389, 5432, 3306, 6379, 27017, 9200, 2379, 6443}
-	hardeningSensitivePaths = []string{"/admin", "/internal", "/metrics", "/debug"}
-)
-
-func isPublicCIDRKeyword(raw string) bool {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "0.0.0.0/0", "::/0", "*", "any", "internet":
-		return true
-	default:
-		return false
-	}
-}
-
-func isPublicCIDR(raw string) bool {
-	s := strings.TrimSpace(raw)
-	if isPublicCIDRKeyword(s) {
-		return true
-	}
-	p, err := netip.ParsePrefix(s)
-	if err != nil {
-		return false
-	}
-	if p.Bits() <= 1 {
-		return true
-	}
-	if p.Addr().Is4In6() && p.Bits() <= 97 {
-		return true
-	}
-	return false
-}
-
-func isOverlyBroadCIDR(raw string) bool {
-	s := strings.TrimSpace(raw)
-	if isPublicCIDR(s) {
-		return true
-	}
-	p, err := netip.ParsePrefix(s)
-	if err != nil {
-		return false
-	}
-	p = p.Masked()
-	addr := p.Addr()
-	if addr.Is4() {
-		return p.Bits() < 8
-	}
-	if addr.Is4In6() {
-		return p.Bits() < 104
-	}
-	return !addr.IsPrivate() && p.Bits() < 16
-}
-
-type cidrV4Interval struct {
-	start uint32
-	end   uint32
-}
-
-type cidrU128 struct {
-	hi uint64
-	lo uint64
-}
-
-type cidrV6Interval struct {
-	start cidrU128
-	end   cidrU128
-}
-
-func cmpCidrU128(a, b cidrU128) int {
-	if a.hi < b.hi {
-		return -1
-	}
-	if a.hi > b.hi {
-		return 1
-	}
-	if a.lo < b.lo {
-		return -1
-	}
-	if a.lo > b.lo {
-		return 1
-	}
-	return 0
-}
-
-func addOneCidrU128(a cidrU128) cidrU128 {
-	if a.lo == math.MaxUint64 {
-		return cidrU128{hi: a.hi + 1, lo: 0}
-	}
-	return cidrU128{hi: a.hi, lo: a.lo + 1}
-}
-
-func cidrListCoversInternet(cidrs []string) bool {
-	var v4 []cidrV4Interval
-	var v6 []cidrV6Interval
-
-	for _, raw := range cidrs {
-		s := strings.TrimSpace(raw)
-		if isPublicCIDRKeyword(s) {
-			return true
-		}
-		p, err := netip.ParsePrefix(s)
-		if err != nil {
-			continue
-		}
-		p = p.Masked()
-		addr := p.Addr()
-		bits := p.Bits()
-		if addr.Is4() {
-			if bits == 0 {
-				return true
-			}
-			b := addr.As4()
-			start := binary.BigEndian.Uint32(b[:])
-			hostBits := uint(32 - bits)
-			mask := (uint32(1) << hostBits) - 1
-			v4 = append(v4, cidrV4Interval{start: start, end: start | mask})
-			continue
-		}
-		if addr.Is6() {
-			if bits == 0 {
-				return true
-			}
-			b := addr.As16()
-			hi := binary.BigEndian.Uint64(b[0:8])
-			lo := binary.BigEndian.Uint64(b[8:16])
-			hostBits := uint(128 - bits)
-			endHi, endLo := hi, lo
-			switch {
-			case hostBits == 0:
-			case hostBits < 64:
-				endLo |= (uint64(1) << hostBits) - 1
-			case hostBits == 64:
-				endLo = math.MaxUint64
-			default:
-				endHi |= (uint64(1) << (hostBits - 64)) - 1
-				endLo = math.MaxUint64
-			}
-			v6 = append(v6, cidrV6Interval{
-				start: cidrU128{hi: hi, lo: lo},
-				end:   cidrU128{hi: endHi, lo: endLo},
-			})
-		}
-	}
-
-	if len(v4) > 0 {
-		sort.Slice(v4, func(i, j int) bool {
-			if v4[i].start != v4[j].start {
-				return v4[i].start < v4[j].start
-			}
-			return v4[i].end < v4[j].end
-		})
-		if v4[0].start == 0 {
-			curEnd := v4[0].end
-			for _, iv := range v4[1:] {
-				if curEnd == math.MaxUint32 {
-					return true
-				}
-				if iv.start > curEnd+1 {
-					break
-				}
-				if iv.end > curEnd {
-					curEnd = iv.end
-				}
-			}
-			if curEnd == math.MaxUint32 {
-				return true
-			}
-		}
-	}
-
-	if len(v6) > 0 {
-		sort.Slice(v6, func(i, j int) bool {
-			if c := cmpCidrU128(v6[i].start, v6[j].start); c != 0 {
-				return c < 0
-			}
-			return cmpCidrU128(v6[i].end, v6[j].end) < 0
-		})
-		zero := cidrU128{}
-		max128 := cidrU128{hi: math.MaxUint64, lo: math.MaxUint64}
-		if v6[0].start == zero {
-			curEnd := v6[0].end
-			for _, iv := range v6[1:] {
-				if curEnd == max128 {
-					return true
-				}
-				if cmpCidrU128(iv.start, addOneCidrU128(curEnd)) > 0 {
-					break
-				}
-				if cmpCidrU128(iv.end, curEnd) > 0 {
-					curEnd = iv.end
-				}
-			}
-			if curEnd == max128 {
-				return true
-			}
-		}
-	}
-
-	return false
-}
 
 type sgPortCIDRAggregator struct {
 	cidrsByPort   map[int][]string
@@ -250,131 +49,19 @@ func (a *sgPortCIDRAggregator) record(ports []int, cidrs []string, flagged bool)
 	}
 }
 
-func (a *sgPortCIDRAggregator) firstUnflaggedInternetCoveredPort() (int, []string, bool) {
+func (a *sgPortCIDRAggregator) firstUnflaggedInternetCoveredPort(pol policy.Policy) (int, []string, bool) {
 	if a == nil {
 		return 0, nil, false
 	}
-	for _, sp := range hardeningSensitivePorts {
+	for _, sp := range pol.EffectiveHardeningSensitivePorts() {
 		if a.flaggedByPort[sp] {
 			continue
 		}
-		if cs := a.cidrsByPort[sp]; len(cs) > 0 && cidrListCoversInternet(cs) {
+		if cs := a.cidrsByPort[sp]; len(cs) > 0 && policy.CIDRListCoversInternet(cs) {
 			return sp, cs, true
 		}
 	}
 	return 0, nil, false
-}
-
-func sensitivePortsExposedByRange(fromPort, toPort int, hasRange bool, proto string) []int {
-	pLower := strings.ToLower(strings.TrimSpace(proto))
-	if pLower == "-1" || pLower == "all" || pLower == "*" {
-		return hardeningSensitivePorts
-	}
-	if !hasRange {
-		return nil
-	}
-	if fromPort > toPort {
-		fromPort, toPort = toPort, fromPort
-	}
-	if (fromPort <= 0 && toPort >= 65535) || (fromPort == 1 && toPort >= 65535) {
-		return hardeningSensitivePorts
-	}
-	var out []int
-	for _, sp := range hardeningSensitivePorts {
-		if fromPort <= sp && sp <= toPort {
-			out = append(out, sp)
-		}
-	}
-	return out
-}
-
-func sensitivePortsExposedBySpec(spec string) []int {
-	s := strings.TrimSpace(spec)
-	if s == "" {
-		return nil
-	}
-	if s == "*" || strings.EqualFold(s, "all") {
-		return hardeningSensitivePorts
-	}
-	if dash := strings.IndexByte(s, '-'); dash >= 0 {
-		lo, errLo := strconv.Atoi(strings.TrimSpace(s[:dash]))
-		hi, errHi := strconv.Atoi(strings.TrimSpace(s[dash+1:]))
-		if errLo == nil && errHi == nil {
-			return sensitivePortsExposedByRange(lo, hi, true, "tcp")
-		}
-		return nil
-	}
-	p, err := strconv.Atoi(s)
-	if err != nil {
-		return nil
-	}
-	return sensitivePortsExposedByRange(p, p, true, "tcp")
-}
-
-func portRangeExposesSensitive(fromPort, toPort int, hasRange bool, proto string) (string, bool) {
-	pLower := strings.ToLower(strings.TrimSpace(proto))
-	if pLower == "-1" || pLower == "all" || pLower == "*" {
-		return "all ports (protocol " + proto + ")", true
-	}
-	if !hasRange {
-		return "", false
-	}
-	if fromPort > toPort {
-		fromPort, toPort = toPort, fromPort
-	}
-	if fromPort <= 0 && toPort >= 65535 {
-		return fmt.Sprintf("all ports (%d-%d)", fromPort, toPort), true
-	}
-	if fromPort == 1 && toPort >= 65535 {
-		return fmt.Sprintf("all ports (%d-%d)", fromPort, toPort), true
-	}
-	for _, sp := range hardeningSensitivePorts {
-		if fromPort <= sp && sp <= toPort {
-			return fmt.Sprintf("port %d", sp), true
-		}
-	}
-	return "", false
-}
-
-func portSpecExposesSensitive(spec string) (string, bool) {
-	s := strings.TrimSpace(spec)
-	if s == "" {
-		return "", false
-	}
-	if s == "*" || strings.EqualFold(s, "all") {
-		return "all ports (*)", true
-	}
-	if dash := strings.IndexByte(s, '-'); dash >= 0 {
-		lo, errLo := strconv.Atoi(strings.TrimSpace(s[:dash]))
-		hi, errHi := strconv.Atoi(strings.TrimSpace(s[dash+1:]))
-		if errLo == nil && errHi == nil {
-			return portRangeExposesSensitive(lo, hi, true, "tcp")
-		}
-		return "", false
-	}
-	p, err := strconv.Atoi(s)
-	if err != nil {
-		return "", false
-	}
-	return portRangeExposesSensitive(p, p, true, "tcp")
-}
-
-func isSensitiveEndpointPath(raw string) bool {
-	s := strings.ToLower(strings.TrimSpace(raw))
-	if s == "" {
-		return false
-	}
-	// Strip leading regex anchors such as "^" in nginx regex locations (e.g. `~* ^/admin`).
-	s = strings.TrimLeft(s, "^")
-	if idx := strings.IndexAny(s, "?$"); idx >= 0 {
-		s = s[:idx]
-	}
-	for _, prefix := range hardeningSensitivePaths {
-		if s == prefix || strings.HasPrefix(s, prefix+"/") || strings.HasPrefix(s, prefix+"(") || strings.HasPrefix(s, prefix+".") {
-			return true
-		}
-	}
-	return false
 }
 
 // --- Terraform File-Level Locals & Dynamic Iterator Scope ---
@@ -5487,7 +5174,7 @@ func collectTFIAMPolicyDocBodies(root *gotreesitter.Node, lang *gotreesitter.Lan
 	return docs
 }
 
-func scanTerraformAccessHardening(relPath string, root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
+func scanTerraformAccessHardening(relPath string, root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
 	locals, localsBudgetExceeded := collectTFFileLocalsWithBudget(root, lang, src)
 	if localsBudgetExceeded {
 		allowPositive = false
@@ -5523,7 +5210,7 @@ func scanTerraformAccessHardening(relPath string, root *gotreesitter.Node, lang 
 		blockAllowPositive := allowPositive && !hclBodyCountIsZero(blkBody, lang, src)
 
 		if blkType == "data" && resType == "aws_iam_policy_document" {
-			scanTFIAMPolicyDocumentDataWithDocs(relPath, resName, startLine, blkBody, lang, src, scope, docBodies, nil, exempts, fp, isTest, blockAllowPositive)
+			scanTFIAMPolicyDocumentDataWithDocs(relPath, resName, startLine, blkBody, lang, src, scope, docBodies, nil, pol, exempts, fp, isTest, blockAllowPositive)
 			continue
 		}
 		if blkType != "resource" {
@@ -5532,22 +5219,22 @@ func scanTerraformAccessHardening(relPath string, root *gotreesitter.Node, lang 
 
 		switch resType {
 		case "aws_security_group":
-			scanTFAWSSecurityGroup(relPath, resName, startLine, blkBody, lang, src, scope, exempts, fp, isTest, blockAllowPositive)
+			scanTFAWSSecurityGroup(relPath, resName, startLine, blkBody, lang, src, scope, pol, exempts, fp, isTest, blockAllowPositive)
 		case "aws_security_group_rule":
-			scanTFAWSSecurityGroupRule(relPath, resName, startLine, blkBody, lang, src, scope, exempts, fp, isTest, blockAllowPositive)
+			scanTFAWSSecurityGroupRule(relPath, resName, startLine, blkBody, lang, src, scope, pol, exempts, fp, isTest, blockAllowPositive)
 		case "aws_vpc_security_group_ingress_rule":
-			scanTFAWSVPCSGIngressRule(relPath, resName, startLine, blkBody, lang, src, scope, exempts, fp, isTest, blockAllowPositive)
+			scanTFAWSVPCSGIngressRule(relPath, resName, startLine, blkBody, lang, src, scope, pol, exempts, fp, isTest, blockAllowPositive)
 		case "azurerm_network_security_group":
-			scanTFAzureNSG(relPath, resName, startLine, blkBody, lang, src, scope, exempts, fp, isTest, blockAllowPositive)
+			scanTFAzureNSG(relPath, resName, startLine, blkBody, lang, src, scope, pol, exempts, fp, isTest, blockAllowPositive)
 		case "azurerm_network_security_rule":
-			scanTFAzureNSGRule(relPath, resName, startLine, blkBody, lang, src, scope, exempts, fp, isTest, blockAllowPositive)
+			scanTFAzureNSGRule(relPath, resName, startLine, blkBody, lang, src, scope, pol, exempts, fp, isTest, blockAllowPositive)
 		case "google_compute_firewall":
-			scanTFGCPFirewall(relPath, resName, startLine, blkBody, lang, src, scope, exempts, fp, isTest, blockAllowPositive)
+			scanTFGCPFirewall(relPath, resName, startLine, blkBody, lang, src, scope, pol, exempts, fp, isTest, blockAllowPositive)
 		case "aws_iam_policy", "aws_iam_role_policy", "aws_iam_user_policy", "aws_iam_group_policy",
 			"aws_s3_bucket_policy", "aws_sqs_queue_policy", "aws_sns_topic_policy", "aws_kms_key":
-			scanTFIAMPolicyAttr(relPath, resType+"."+resName, "tf-iam-strict:"+resType+"."+resName, startLine, blkBody, "policy", lang, src, scope, exempts, fp, isTest, blockAllowPositive)
+			scanTFIAMPolicyAttr(relPath, resType+"."+resName, "tf-iam-strict:"+resType+"."+resName, startLine, blkBody, "policy", lang, src, scope, pol, exempts, fp, isTest, blockAllowPositive)
 		case "aws_iam_role":
-			scanTFAWSIAMRole(relPath, resType, resName, startLine, blkBody, lang, src, scope, exempts, fp, isTest, blockAllowPositive)
+			scanTFAWSIAMRole(relPath, resType, resName, startLine, blkBody, lang, src, scope, pol, exempts, fp, isTest, blockAllowPositive)
 		}
 	}
 }
@@ -5557,7 +5244,7 @@ func hclExprIsIAMPolicyDocJSONRef(expr *gotreesitter.Node, lang *gotreesitter.La
 	return ok && len(parts) == 4 && parts[0] == "data" && parts[1] == "aws_iam_policy_document" && parts[3] == "json"
 }
 
-func scanTFAWSIAMRole(relPath, resType, resName string, startLine int, blkBody *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, exempts *fileExemptionCache, fp *model.FilePosture, isTest, blockAllowPositive bool) {
+func scanTFAWSIAMRole(relPath, resType, resName string, startLine int, blkBody *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, isTest, blockAllowPositive bool) {
 	var dynFP model.FilePosture
 	dynUnresolved := false
 
@@ -5622,7 +5309,7 @@ func scanTFAWSIAMRole(relPath, resType, resName string, startLine int, blkBody *
 							continue
 						}
 						var itemFP model.FilePosture
-						scanTFIAMPolicyAttr(relPath, resType+"."+resName+"."+inlineKey, "tf-iam-strict:"+resType+"."+resName+"."+inlineKey, cLine, contentBody, "policy", lang, src, iterScope, exempts, &itemFP, isTest, itemAllowPositive)
+						scanTFIAMPolicyAttr(relPath, resType+"."+resName+"."+inlineKey, "tf-iam-strict:"+resType+"."+resName+"."+inlineKey, cLine, contentBody, "policy", lang, src, iterScope, pol, exempts, &itemFP, isTest, itemAllowPositive)
 						if len(itemFP.Findings) > 0 {
 							dynFP.Findings = append(dynFP.Findings, itemFP.Findings...)
 						}
@@ -5662,19 +5349,19 @@ func scanTFAWSIAMRole(relPath, resType, resName string, startLine int, blkBody *
 				inlineKey = fmt.Sprintf("inline_policy.dynamic[%d].%s", dynIdx, inName)
 			}
 			cLine := int(contentBlk.StartPoint().Row) + 1
-			scanTFIAMPolicyAttr(relPath, resType+"."+resName+"."+inlineKey, "tf-iam-strict:"+resType+"."+resName+"."+inlineKey, cLine, contentBody, "policy", lang, src, scope, exempts, &dynFP, isTest, false)
+			scanTFIAMPolicyAttr(relPath, resType+"."+resName+"."+inlineKey, "tf-iam-strict:"+resType+"."+resName+"."+inlineKey, cLine, contentBody, "policy", lang, src, scope, pol, exempts, &dynFP, isTest, false)
 		}
 	}
 
 	roleAllowPositive := blockAllowPositive && !dynUnresolved
-	scanTFIAMPolicyAttr(relPath, resType+"."+resName, "tf-iam-strict:"+resType+"."+resName+".assume_role_policy", startLine, blkBody, "assume_role_policy", lang, src, scope, exempts, fp, isTest, roleAllowPositive)
+	scanTFIAMPolicyAttr(relPath, resType+"."+resName, "tf-iam-strict:"+resType+"."+resName+".assume_role_policy", startLine, blkBody, "assume_role_policy", lang, src, scope, pol, exempts, fp, isTest, roleAllowPositive)
 	for subIdx, sub := range hclSubBlocks(blkBody, lang, src, "inline_policy") {
 		_, _, subBody := hclBlockHeader(sub, lang, src)
 		inlineKey := fmt.Sprintf("inline_policy[%d]", subIdx)
 		if inName, ok := hclBodyFirstStaticString(subBody, lang, src, "name"); ok && inName != "" {
 			inlineKey = "inline_policy." + inName
 		}
-		scanTFIAMPolicyAttr(relPath, resType+"."+resName+"."+inlineKey, "tf-iam-strict:"+resType+"."+resName+"."+inlineKey, int(sub.StartPoint().Row)+1, subBody, "policy", lang, src, scope, exempts, fp, isTest, roleAllowPositive)
+		scanTFIAMPolicyAttr(relPath, resType+"."+resName+"."+inlineKey, "tf-iam-strict:"+resType+"."+resName+"."+inlineKey, int(sub.StartPoint().Row)+1, subBody, "policy", lang, src, scope, pol, exempts, fp, isTest, roleAllowPositive)
 	}
 	if len(dynFP.Findings) > 0 {
 		fp.Findings = append(fp.Findings, dynFP.Findings...)
@@ -5696,7 +5383,7 @@ type sgRuleEvalOutcome struct {
 	overlyBroad bool
 }
 
-func scanTFAWSSecurityGroup(relPath, resName string, startLine int, blkBody *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
+func scanTFAWSSecurityGroup(relPath, resName string, startLine int, blkBody *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
 	agg := newSGPortCIDRAggregator()
 	var sgOutcome sgRuleEvalOutcome
 	mergeOutcome := func(o sgRuleEvalOutcome) {
@@ -5711,7 +5398,7 @@ func scanTFAWSSecurityGroup(relPath, resName string, startLine int, blkBody *got
 			continue
 		}
 		ingLine := int(ing.StartPoint().Row) + 1
-		mergeOutcome(evalTFAWSIngressBody(relPath, fmt.Sprintf("aws_security_group.%s[%d]", resName, idx), ingLine, startLine, ingBody, lang, src, scope, agg, exempts, fp, isTest, allowPositive, false))
+		mergeOutcome(evalTFAWSIngressBody(relPath, fmt.Sprintf("aws_security_group.%s[%d]", resName, idx), ingLine, startLine, ingBody, lang, src, scope, pol, agg, exempts, fp, isTest, allowPositive, false))
 	}
 	for dynIdx, dyn := range hclSubBlocks(blkBody, lang, src, "dynamic") {
 		_, dynLabels, dynBody := hclBlockHeader(dyn, lang, src)
@@ -5761,7 +5448,7 @@ func scanTFAWSSecurityGroup(relPath, resName string, startLine int, blkBody *got
 							continue
 						}
 						cLine := int(contentBlk.StartPoint().Row) + 1
-						mergeOutcome(evalTFAWSIngressBody(relPath, fmt.Sprintf("aws_security_group.%s.dynamic[%d][%s]", resName, dynIdx, item.key), cLine, startLine, contentBody, lang, src, iterScope, agg, exempts, fp, isTest, itemAllowPositive, false))
+						mergeOutcome(evalTFAWSIngressBody(relPath, fmt.Sprintf("aws_security_group.%s.dynamic[%d][%s]", resName, dynIdx, item.key), cLine, startLine, contentBody, lang, src, iterScope, pol, agg, exempts, fp, isTest, itemAllowPositive, false))
 					}
 				}
 				continue
@@ -5776,10 +5463,10 @@ func scanTFAWSSecurityGroup(relPath, resName string, startLine int, blkBody *got
 				continue
 			}
 			cLine := int(contentBlk.StartPoint().Row) + 1
-			mergeOutcome(evalTFAWSIngressBody(relPath, fmt.Sprintf("aws_security_group.%s.dynamic[%d]", resName, dynIdx), cLine, startLine, contentBody, lang, src, scope, agg, exempts, fp, isTest, false, false))
+			mergeOutcome(evalTFAWSIngressBody(relPath, fmt.Sprintf("aws_security_group.%s.dynamic[%d]", resName, dynIdx), cLine, startLine, contentBody, lang, src, scope, pol, agg, exempts, fp, isTest, false, false))
 		}
 	}
-	if sp, cs, ok := agg.firstUnflaggedInternetCoveredPort(); ok {
+	if sp, cs, ok := agg.firstUnflaggedInternetCoveredPort(pol); ok {
 		sgOutcome.violation = true
 		portDesc := fmt.Sprintf("port %d", sp)
 		fp.Hardening.HasPermissiveIngress = true
@@ -5804,19 +5491,19 @@ func scanTFAWSSecurityGroup(relPath, resName string, startLine int, blkBody *got
 	}
 }
 
-func scanTFAWSSecurityGroupRule(relPath, resName string, startLine int, blkBody *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
+func scanTFAWSSecurityGroupRule(relPath, resName string, startLine int, blkBody *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
 	ruleType, present, resolved := hclBodyFirstStaticStringInScope(blkBody, lang, src, "type", scope)
 	if !present || !resolved || !strings.EqualFold(ruleType, "ingress") {
 		return
 	}
-	evalTFAWSIngressBody(relPath, "aws_security_group_rule."+resName, startLine, startLine, blkBody, lang, src, scope, nil, exempts, fp, isTest, allowPositive, true)
+	evalTFAWSIngressBody(relPath, "aws_security_group_rule."+resName, startLine, startLine, blkBody, lang, src, scope, pol, nil, exempts, fp, isTest, allowPositive, true)
 }
 
-func scanTFAWSVPCSGIngressRule(relPath, resName string, startLine int, blkBody *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
-	evalTFAWSIngressBody(relPath, "aws_vpc_security_group_ingress_rule."+resName, startLine, startLine, blkBody, lang, src, scope, nil, exempts, fp, isTest, allowPositive, true)
+func scanTFAWSVPCSGIngressRule(relPath, resName string, startLine int, blkBody *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
+	evalTFAWSIngressBody(relPath, "aws_vpc_security_group_ingress_rule."+resName, startLine, startLine, blkBody, lang, src, scope, pol, nil, exempts, fp, isTest, allowPositive, true)
 }
 
-func evalTFAWSIngressBody(relPath, label string, lineNo, parentLine int, body *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, agg *sgPortCIDRAggregator, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive, emitControl bool) sgRuleEvalOutcome {
+func evalTFAWSIngressBody(relPath, label string, lineNo, parentLine int, body *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, pol policy.Policy, agg *sgPortCIDRAggregator, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive, emitControl bool) sgRuleEvalOutcome {
 	var cidrs []string
 	hasUnresolved := false
 	for _, attrName := range []string{"cidr_blocks", "ipv6_cidr_blocks", "cidr_ipv4", "cidr_ipv6"} {
@@ -5859,25 +5546,25 @@ func evalTFAWSIngressBody(relPath, label string, lineNo, parentLine int, body *g
 		hasUnresolved = true
 	}
 	hasRange := hasFrom && hasTo
-	exposedPorts := sensitivePortsExposedByRange(fromPort, toPort, hasRange, proto)
+	exposedPorts := pol.SensitivePortsExposedByRange(fromPort, toPort, hasRange, proto)
 
 	var publicMatched []string
 	hasRestrictedCIDR := false
 	hasOverlyBroadCIDR := false
 	for _, c := range cidrs {
-		if isPublicCIDR(c) {
+		if policy.IsPublicCIDR(c) {
 			publicMatched = append(publicMatched, c)
 		} else if t := strings.TrimSpace(c); t != "" {
 			if _, err := netip.ParsePrefix(t); err != nil {
 				hasUnresolved = true
-			} else if isOverlyBroadCIDR(t) {
+			} else if pol.IsOverlyBroadCIDR(t) {
 				hasOverlyBroadCIDR = true
 			} else {
 				hasRestrictedCIDR = true
 			}
 		}
 	}
-	if len(publicMatched) == 0 && cidrListCoversInternet(cidrs) {
+	if len(publicMatched) == 0 && policy.CIDRListCoversInternet(cidrs) {
 		for _, c := range cidrs {
 			if t := strings.TrimSpace(c); t != "" {
 				publicMatched = append(publicMatched, t)
@@ -5886,7 +5573,7 @@ func evalTFAWSIngressBody(relPath, label string, lineNo, parentLine int, body *g
 	}
 
 	if len(publicMatched) > 0 {
-		if portDesc, exposed := portRangeExposesSensitive(fromPort, toPort, hasRange, proto); exposed {
+		if portDesc, exposed := pol.PortRangeExposesSensitive(fromPort, toPort, hasRange, proto); exposed {
 			agg.record(exposedPorts, cidrs, true)
 			fp.Hardening.HasPermissiveIngress = true
 			fp.Hardening.HasWeakAccessControl = true
@@ -5922,7 +5609,7 @@ func evalTFAWSIngressBody(relPath, label string, lineNo, parentLine int, body *g
 	}
 }
 
-func scanTFAzureNSG(relPath, resName string, startLine int, blkBody *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
+func scanTFAzureNSG(relPath, resName string, startLine int, blkBody *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
 	agg := newSGPortCIDRAggregator()
 	for idx, sub := range hclSubBlocks(blkBody, lang, src, "security_rule") {
 		_, _, subBody := hclBlockHeader(sub, lang, src)
@@ -5934,9 +5621,9 @@ func scanTFAzureNSG(relPath, resName string, startLine int, blkBody *gotreesitte
 		if rName, ok := hclBodyFirstStaticString(subBody, lang, src, "name"); ok && rName != "" {
 			ruleLabel = fmt.Sprintf("azurerm_network_security_group.%s.%s", resName, rName)
 		}
-		evalTFAzureNSGRuleBody(relPath, ruleLabel, ruleLine, startLine, subBody, lang, src, scope, agg, exempts, fp, isTest, allowPositive)
+		evalTFAzureNSGRuleBody(relPath, ruleLabel, ruleLine, startLine, subBody, lang, src, scope, pol, agg, exempts, fp, isTest, allowPositive)
 	}
-	if sp, cs, ok := agg.firstUnflaggedInternetCoveredPort(); ok {
+	if sp, cs, ok := agg.firstUnflaggedInternetCoveredPort(pol); ok {
 		portDesc := fmt.Sprintf("port %d", sp)
 		fp.Hardening.HasPermissiveIngress = true
 		fp.Hardening.HasWeakAccessControl = true
@@ -5957,11 +5644,11 @@ func scanTFAzureNSG(relPath, resName string, startLine int, blkBody *gotreesitte
 	}
 }
 
-func scanTFAzureNSGRule(relPath, resName string, startLine int, blkBody *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
-	evalTFAzureNSGRuleBody(relPath, "azurerm_network_security_rule."+resName, startLine, startLine, blkBody, lang, src, scope, nil, exempts, fp, isTest, allowPositive)
+func scanTFAzureNSGRule(relPath, resName string, startLine int, blkBody *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
+	evalTFAzureNSGRuleBody(relPath, "azurerm_network_security_rule."+resName, startLine, startLine, blkBody, lang, src, scope, pol, nil, exempts, fp, isTest, allowPositive)
 }
 
-func evalTFAzureNSGRuleBody(relPath, label string, lineNo, parentLine int, body *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, agg *sgPortCIDRAggregator, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
+func evalTFAzureNSGRuleBody(relPath, label string, lineNo, parentLine int, body *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, pol policy.Policy, agg *sgPortCIDRAggregator, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
 	dir, _, _ := hclBodyFirstStaticStringInScope(body, lang, src, "direction", scope)
 	access, _, _ := hclBodyFirstStaticStringInScope(body, lang, src, "access", scope)
 	if !strings.EqualFold(dir, "Inbound") || !strings.EqualFold(access, "Allow") {
@@ -5984,11 +5671,11 @@ func evalTFAzureNSGRuleBody(relPath, label string, lineNo, parentLine int, body 
 	hasRestricted := false
 	hasOverlyBroad := false
 	for _, s := range sources {
-		if isPublicCIDR(s) {
+		if policy.IsPublicCIDR(s) {
 			publicMatched = append(publicMatched, s)
 		} else if t := strings.TrimSpace(s); t != "" {
 			if _, err := netip.ParsePrefix(t); err == nil {
-				if isOverlyBroadCIDR(t) {
+				if pol.IsOverlyBroadCIDR(t) {
 					hasOverlyBroad = true
 				} else {
 					hasRestricted = true
@@ -6001,7 +5688,7 @@ func evalTFAzureNSGRuleBody(relPath, label string, lineNo, parentLine int, body 
 			}
 		}
 	}
-	if len(publicMatched) == 0 && cidrListCoversInternet(sources) {
+	if len(publicMatched) == 0 && policy.CIDRListCoversInternet(sources) {
 		for _, s := range sources {
 			if t := strings.TrimSpace(s); t != "" {
 				publicMatched = append(publicMatched, t)
@@ -6022,12 +5709,12 @@ func evalTFAzureNSGRuleBody(relPath, label string, lineNo, parentLine int, body 
 
 	var exposedPorts []int
 	for _, ps := range portSpecs {
-		exposedPorts = append(exposedPorts, sensitivePortsExposedBySpec(ps)...)
+		exposedPorts = append(exposedPorts, pol.SensitivePortsExposedBySpec(ps)...)
 	}
 
 	if len(publicMatched) > 0 {
 		for _, ps := range portSpecs {
-			if portDesc, exposed := portSpecExposesSensitive(ps); exposed {
+			if portDesc, exposed := pol.PortSpecExposesSensitive(ps); exposed {
 				agg.record(exposedPorts, sources, true)
 				fp.Hardening.HasPermissiveIngress = true
 				fp.Hardening.HasWeakAccessControl = true
@@ -6058,7 +5745,7 @@ func evalTFAzureNSGRuleBody(relPath, label string, lineNo, parentLine int, body 
 	}
 }
 
-func scanTFGCPFirewall(relPath, resName string, startLine int, blkBody *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
+func scanTFGCPFirewall(relPath, resName string, startLine int, blkBody *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
 	if disabled, ok := hclBodyFirstStaticBool(blkBody, lang, src, "disabled"); ok && disabled {
 		return
 	}
@@ -6083,19 +5770,19 @@ func scanTFGCPFirewall(relPath, resName string, startLine int, blkBody *gotreesi
 	hasRestricted := false
 	hasOverlyBroad := false
 	for _, s := range sources {
-		if isPublicCIDR(s) {
+		if policy.IsPublicCIDR(s) {
 			publicMatched = append(publicMatched, s)
 		} else if t := strings.TrimSpace(s); t != "" {
 			if _, err := netip.ParsePrefix(t); err != nil {
 				hasUnresolved = true
-			} else if isOverlyBroadCIDR(t) {
+			} else if pol.IsOverlyBroadCIDR(t) {
 				hasOverlyBroad = true
 			} else {
 				hasRestricted = true
 			}
 		}
 	}
-	if len(publicMatched) == 0 && cidrListCoversInternet(sources) {
+	if len(publicMatched) == 0 && policy.CIDRListCoversInternet(sources) {
 		for _, s := range sources {
 			if t := strings.TrimSpace(s); t != "" {
 				publicMatched = append(publicMatched, t)
@@ -6126,7 +5813,7 @@ func scanTFGCPFirewall(relPath, resName string, startLine int, blkBody *gotreesi
 				exposedDesc = fmt.Sprintf("all ports (protocol %s)", proto)
 			} else {
 				for _, ps := range ports {
-					if desc, ok := portSpecExposesSensitive(ps); ok {
+					if desc, ok := pol.PortSpecExposesSensitive(ps); ok {
 						exposedDesc = desc
 						break
 					}
@@ -6172,7 +5859,7 @@ func isGCPICMPProtocol(proto string) bool {
 
 // --- Terraform IAM Policy Document & JSON/jsonencode IAM Policies ---
 
-func scanTFIAMPolicyDocumentDataWithDocs(relPath, resName string, startLine int, blkBody *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, docBodies map[string]tfIAMPolicyDocRef, visited map[string]bool, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
+func scanTFIAMPolicyDocumentDataWithDocs(relPath, resName string, startLine int, blkBody *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, docBodies map[string]tfIAMPolicyDocRef, visited map[string]bool, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
 	stmts := hclSubBlocks(blkBody, lang, src, "statement")
 	dynBlks := hclSubBlocks(blkBody, lang, src, "dynamic")
 	hasPolicyDocAttrs := false
@@ -6197,7 +5884,7 @@ func scanTFIAMPolicyDocumentDataWithDocs(relPath, resName string, startLine int,
 			continue
 		}
 		stLine := int(st.StartPoint().Row) + 1
-		v, u, nr := evalTFIAMStatementBody(relPath, resName, fmt.Sprintf("data.aws_iam_policy_document.%s[%d]", resName, idx), idx+1, stLine, startLine, stBody, lang, src, scope, exempts, fp, isTest)
+		v, u, nr := evalTFIAMStatementBody(relPath, resName, fmt.Sprintf("data.aws_iam_policy_document.%s[%d]", resName, idx), idx+1, stLine, startLine, stBody, lang, src, scope, pol, exempts, fp, isTest)
 		hadViolation = hadViolation || v
 		hasUnresolved = hasUnresolved || u
 		hadNotResource = hadNotResource || nr
@@ -6257,7 +5944,7 @@ func scanTFIAMPolicyDocumentDataWithDocs(relPath, resName string, startLine int,
 							continue
 						}
 						cLine := int(contentBlk.StartPoint().Row) + 1
-						v, u, nr := evalTFIAMStatementBody(relPath, resName, fmt.Sprintf("data.aws_iam_policy_document.%s.dynamic[%d][%s]", resName, dynIdx, item.key), len(stmts)+itemIdx+1, cLine, startLine, contentBody, lang, src, iterScope, exempts, fp, isTest)
+						v, u, nr := evalTFIAMStatementBody(relPath, resName, fmt.Sprintf("data.aws_iam_policy_document.%s.dynamic[%d][%s]", resName, dynIdx, item.key), len(stmts)+itemIdx+1, cLine, startLine, contentBody, lang, src, iterScope, pol, exempts, fp, isTest)
 						hadViolation = hadViolation || v
 						hasUnresolved = hasUnresolved || u
 						hadNotResource = hadNotResource || nr
@@ -6275,7 +5962,7 @@ func scanTFIAMPolicyDocumentDataWithDocs(relPath, resName string, startLine int,
 				continue
 			}
 			cLine := int(contentBlk.StartPoint().Row) + 1
-			v, _, nr := evalTFIAMStatementBody(relPath, resName, fmt.Sprintf("data.aws_iam_policy_document.%s.dynamic[%d]", resName, dynIdx), len(stmts)+dynIdx+1, cLine, startLine, contentBody, lang, src, scope, exempts, fp, isTest)
+			v, _, nr := evalTFIAMStatementBody(relPath, resName, fmt.Sprintf("data.aws_iam_policy_document.%s.dynamic[%d]", resName, dynIdx), len(stmts)+dynIdx+1, cLine, startLine, contentBody, lang, src, scope, pol, exempts, fp, isTest)
 			hadViolation = hadViolation || v
 			hadNotResource = hadNotResource || nr
 		}
@@ -6290,7 +5977,7 @@ func scanTFIAMPolicyDocumentDataWithDocs(relPath, resName string, startLine int,
 		for _, attrName := range []string{"override_policy_documents", "source_policy_documents", "override_json", "source_json"} {
 			isListAttr := attrName == "override_policy_documents" || attrName == "source_policy_documents"
 			for _, a := range hclBodyAttrs(blkBody, lang, src, attrName) {
-				subHasContent, subViol, subUnres := evalTFIAMDocPolicyAttr(relPath, resName, attrName, isListAttr, a, startLine, lang, src, scope, docBodies, visited, exempts, fp, isTest)
+				subHasContent, subViol, subUnres := evalTFIAMDocPolicyAttr(relPath, resName, attrName, isListAttr, a, startLine, lang, src, scope, docBodies, visited, pol, exempts, fp, isTest)
 				hasAnyPolicyContent = hasAnyPolicyContent || subHasContent
 				hadViolation = hadViolation || subViol
 				hasUnresolved = hasUnresolved || subUnres
@@ -6303,7 +5990,7 @@ func scanTFIAMPolicyDocumentDataWithDocs(relPath, resName string, startLine int,
 	}
 }
 
-func evalTFIAMDocPolicyAttr(relPath, resName, attrName string, isListAttr bool, a hclAttrMatch, startLine int, lang *gotreesitter.Language, src []byte, scope hclEvalScope, docBodies map[string]tfIAMPolicyDocRef, visited map[string]bool, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) (hasContent, hadViolation, hasUnresolved bool) {
+func evalTFIAMDocPolicyAttr(relPath, resName, attrName string, isListAttr bool, a hclAttrMatch, startLine int, lang *gotreesitter.Language, src []byte, scope hclEvalScope, docBodies map[string]tfIAMPolicyDocRef, visited map[string]bool, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) (hasContent, hadViolation, hasUnresolved bool) {
 	if a.expr == nil || a.expr.HasError() {
 		return true, false, true
 	}
@@ -6329,7 +6016,7 @@ func evalTFIAMDocPolicyAttr(relPath, resName, attrName string, isListAttr bool, 
 			}
 		}
 		if (strings.EqualFold(fnName, "toset") || strings.EqualFold(fnName, "tolist")) && argsNode != nil && argsNode.NamedChildCount() == 1 {
-			return evalTFIAMDocPolicyAttr(relPath, resName, attrName, isListAttr, hclAttrMatch{expr: argsNode.NamedChild(0), lineNo: a.lineNo}, startLine, lang, src, scope, docBodies, visited, exempts, fp, isTest)
+			return evalTFIAMDocPolicyAttr(relPath, resName, attrName, isListAttr, hclAttrMatch{expr: argsNode.NamedChild(0), lineNo: a.lineNo}, startLine, lang, src, scope, docBodies, visited, pol, exempts, fp, isTest)
 		}
 	}
 	if n.Type(lang) == "collection_value" && n.NamedChildCount() == 1 {
@@ -6343,7 +6030,7 @@ func evalTFIAMDocPolicyAttr(relPath, resName, attrName string, isListAttr bool, 
 			if t == "tuple_start" || t == "tuple_end" {
 				continue
 			}
-			hc, v, u := evalTFIAMDocPolicyRefElem(relPath, resName, attrName, elemIdx, ch, int(ch.StartPoint().Row)+1, startLine, lang, src, scope, docBodies, visited, exempts, fp, isTest)
+			hc, v, u := evalTFIAMDocPolicyRefElem(relPath, resName, attrName, elemIdx, ch, int(ch.StartPoint().Row)+1, startLine, lang, src, scope, docBodies, visited, pol, exempts, fp, isTest)
 			hasContent = hasContent || hc
 			hadViolation = hadViolation || v
 			hasUnresolved = hasUnresolved || u
@@ -6362,7 +6049,7 @@ func evalTFIAMDocPolicyAttr(relPath, resName, attrName string, isListAttr bool, 
 					for elemIdx, item := range slice {
 						subLabel := fmt.Sprintf("data.aws_iam_policy_document.%s.%s[%d]", resName, attrName, elemIdx)
 						var itemFP model.FilePosture
-						ihc, iv, iu := evalTFIAMRawAnyPolicyDoc(relPath, subLabel, a.lineNo, startLine, item, dupKeys, allowPos, exempts, &itemFP, isTest)
+						ihc, iv, iu := evalTFIAMRawAnyPolicyDoc(relPath, subLabel, a.lineNo, startLine, item, dupKeys, allowPos, pol, exempts, &itemFP, isTest)
 						mergeVariantHardeningFindings(fp, &itemFP, seen)
 						hc = hc || ihc
 						v = v || iv
@@ -6372,7 +6059,7 @@ func evalTFIAMDocPolicyAttr(relPath, resName, attrName string, isListAttr bool, 
 				}
 				subLabel := fmt.Sprintf("data.aws_iam_policy_document.%s.%s", resName, attrName)
 				var altFP model.FilePosture
-				hc, v, u = evalTFIAMRawAnyPolicyDoc(relPath, subLabel, a.lineNo, startLine, raw, dupKeys, allowPos, exempts, &altFP, isTest)
+				hc, v, u = evalTFIAMRawAnyPolicyDoc(relPath, subLabel, a.lineNo, startLine, raw, dupKeys, allowPos, pol, exempts, &altFP, isTest)
 				mergeVariantHardeningFindings(fp, &altFP, seen)
 				return hc, v, u
 			}
@@ -6381,7 +6068,7 @@ func evalTFIAMDocPolicyAttr(relPath, resName, attrName string, isListAttr bool, 
 				for elemIdx, item := range lv.listVals {
 					subLabel := fmt.Sprintf("data.aws_iam_policy_document.%s.%s[%d]", resName, attrName, elemIdx)
 					var itemFP model.FilePosture
-					hc, v, u := evalTFIAMLocalPolicyDoc(relPath, subLabel, a.lineNo, startLine, item, exempts, &itemFP, isTest)
+					hc, v, u := evalTFIAMLocalPolicyDoc(relPath, subLabel, a.lineNo, startLine, item, pol, exempts, &itemFP, isTest)
 					mergeVariantHardeningFindings(fp, &itemFP, seen)
 					hasContent = hasContent || hc
 					hadViolation = hadViolation || v
@@ -6442,7 +6129,7 @@ func evalTFIAMDocPolicyAttr(relPath, resName, attrName string, isListAttr bool, 
 				return false, false, false
 			}
 			for elemIdx, rawJSON := range vals {
-				hc, v, u := evalTFIAMInlineDocJSON(relPath, fmt.Sprintf("data.aws_iam_policy_document.%s.%s[%d]", resName, attrName, elemIdx), a.lineNo, startLine, rawJSON, true, exempts, fp, isTest)
+				hc, v, u := evalTFIAMInlineDocJSON(relPath, fmt.Sprintf("data.aws_iam_policy_document.%s.%s[%d]", resName, attrName, elemIdx), a.lineNo, startLine, rawJSON, true, pol, exempts, fp, isTest)
 				hasContent = hasContent || hc
 				hadViolation = hadViolation || v
 				hasUnresolved = hasUnresolved || u
@@ -6451,7 +6138,7 @@ func evalTFIAMDocPolicyAttr(relPath, resName, attrName string, isListAttr bool, 
 		}
 		return true, false, true
 	}
-	return evalTFIAMDocPolicyRefElem(relPath, resName, attrName, 0, a.expr, a.lineNo, startLine, lang, src, scope, docBodies, visited, exempts, fp, isTest)
+	return evalTFIAMDocPolicyRefElem(relPath, resName, attrName, 0, a.expr, a.lineNo, startLine, lang, src, scope, docBodies, visited, pol, exempts, fp, isTest)
 }
 
 type hardeningVariantFindingKey struct {
@@ -6501,16 +6188,16 @@ func mergeVariantHardeningFindings(dst *model.FilePosture, src *model.FilePostur
 	}
 }
 
-func evalTFIAMLocalPolicyDoc(relPath, label string, lineNo, startLine int, lv hclLocalVal, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) (hasContent, hadViolation, hasUnresolved bool) {
+func evalTFIAMLocalPolicyDoc(relPath, label string, lineNo, startLine int, lv hclLocalVal, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) (hasContent, hadViolation, hasUnresolved bool) {
 	switch {
 	case lv.hasRawAny:
 		seen := make(map[hardeningVariantFindingKey]int)
 		var baseFP model.FilePosture
-		hc, v, u := evalTFIAMRawAnyPolicyDoc(relPath, label, lineNo, startLine, lv.rawAny, lv.hasDupKeys, !lv.hadDirective && !lv.unverifiedBranches, exempts, &baseFP, isTest)
+		hc, v, u := evalTFIAMRawAnyPolicyDoc(relPath, label, lineNo, startLine, lv.rawAny, lv.hasDupKeys, !lv.hadDirective && !lv.unverifiedBranches, pol, exempts, &baseFP, isTest)
 		mergeVariantHardeningFindings(fp, &baseFP, seen)
 		for _, extra := range lv.rawAnyVariants {
 			var extraFP model.FilePosture
-			ehc, ev, eu := evalTFIAMRawAnyPolicyDoc(relPath, label, lineNo, startLine, extra.doc, extra.hasDupKeys, false, exempts, &extraFP, isTest)
+			ehc, ev, eu := evalTFIAMRawAnyPolicyDoc(relPath, label, lineNo, startLine, extra.doc, extra.hasDupKeys, false, pol, exempts, &extraFP, isTest)
 			mergeVariantHardeningFindings(fp, &extraFP, seen)
 			hc = hc || ehc
 			v = v || ev
@@ -6526,11 +6213,11 @@ func evalTFIAMLocalPolicyDoc(relPath, label string, lineNo, startLine int, lv hc
 	case lv.hasStr:
 		seen := make(map[hardeningVariantFindingKey]int)
 		var baseFP model.FilePosture
-		hc, v, u := evalTFIAMInlineDocJSON(relPath, label, lineNo, startLine, lv.str, !lv.hasDupKeys && !lv.hadDirective && !lv.unverifiedBranches && len(lv.rawAnyVariants) == 0, exempts, &baseFP, isTest)
+		hc, v, u := evalTFIAMInlineDocJSON(relPath, label, lineNo, startLine, lv.str, !lv.hasDupKeys && !lv.hadDirective && !lv.unverifiedBranches && len(lv.rawAnyVariants) == 0, pol, exempts, &baseFP, isTest)
 		mergeVariantHardeningFindings(fp, &baseFP, seen)
 		for _, extra := range lv.rawAnyVariants {
 			var extraFP model.FilePosture
-			ehc, ev, eu := evalTFIAMRawAnyPolicyDoc(relPath, label, lineNo, startLine, extra.doc, extra.hasDupKeys, false, exempts, &extraFP, isTest)
+			ehc, ev, eu := evalTFIAMRawAnyPolicyDoc(relPath, label, lineNo, startLine, extra.doc, extra.hasDupKeys, false, pol, exempts, &extraFP, isTest)
 			mergeVariantHardeningFindings(fp, &extraFP, seen)
 			hc = hc || ehc
 			v = v || ev
@@ -6555,11 +6242,11 @@ func evalTFIAMLocalPolicyDoc(relPath, label string, lineNo, startLine int, lv hc
 		}
 		seen := make(map[hardeningVariantFindingKey]int)
 		var baseFP model.FilePosture
-		hc, v, u := evalTFIAMRawAnyPolicyDoc(relPath, label, lineNo, startLine, anyVal, lv.hasDupKeys || meta.hasDupKeys, !lv.hadDirective && !meta.hadDirective && !unverified, exempts, &baseFP, isTest)
+		hc, v, u := evalTFIAMRawAnyPolicyDoc(relPath, label, lineNo, startLine, anyVal, lv.hasDupKeys || meta.hasDupKeys, !lv.hadDirective && !meta.hadDirective && !unverified, pol, exempts, &baseFP, isTest)
 		mergeVariantHardeningFindings(fp, &baseFP, seen)
 		for _, extra := range meta.extraDocs {
 			var extraFP model.FilePosture
-			ehc, ev, eu := evalTFIAMRawAnyPolicyDoc(relPath, label, lineNo, startLine, extra.doc, extra.hasDupKeys, false, exempts, &extraFP, isTest)
+			ehc, ev, eu := evalTFIAMRawAnyPolicyDoc(relPath, label, lineNo, startLine, extra.doc, extra.hasDupKeys, false, pol, exempts, &extraFP, isTest)
 			mergeVariantHardeningFindings(fp, &extraFP, seen)
 			hc = hc || ehc
 			v = v || ev
@@ -6579,13 +6266,13 @@ func evalTFIAMLocalPolicyDoc(relPath, label string, lineNo, startLine int, lv hc
 	}
 }
 
-func evalTFIAMRawAnyPolicyDoc(relPath, label string, lineNo, startLine int, raw any, dupKeys, allowPositive bool, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) (hasContent, hadViolation, hasUnresolved bool) {
+func evalTFIAMRawAnyPolicyDoc(relPath, label string, lineNo, startLine int, raw any, dupKeys, allowPositive bool, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) (hasContent, hadViolation, hasUnresolved bool) {
 	switch v := raw.(type) {
 	case string:
-		return evalTFIAMInlineDocJSON(relPath, label, lineNo, startLine, v, allowPositive, exempts, fp, isTest)
+		return evalTFIAMInlineDocJSON(relPath, label, lineNo, startLine, v, allowPositive, pol, exempts, fp, isTest)
 	case map[string]any:
 		var subFP model.FilePosture
-		evalIAMPolicyDocWithDupKeys(relPath, label, "tf-iam-sub-strict:"+label, lineNo, startLine, v, exempts, &subFP, isTest, allowPositive, dupKeys)
+		evalIAMPolicyDocWithDupKeys(relPath, label, "tf-iam-sub-strict:"+label, lineNo, startLine, v, pol, exempts, &subFP, isTest, allowPositive, dupKeys)
 		if len(subFP.Findings) > 0 {
 			fp.Findings = append(fp.Findings, subFP.Findings...)
 		}
@@ -6598,14 +6285,14 @@ func evalTFIAMRawAnyPolicyDoc(relPath, label string, lineNo, startLine int, raw 
 	}
 }
 
-func evalTFIAMInlineDocJSON(relPath, label string, lineNo, startLine int, rawJSON string, allowPositive bool, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) (hasContent, hadViolation, hasUnresolved bool) {
+func evalTFIAMInlineDocJSON(relPath, label string, lineNo, startLine int, rawJSON string, allowPositive bool, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) (hasContent, hadViolation, hasUnresolved bool) {
 	var doc any
 	if err := json.Unmarshal([]byte(rawJSON), &doc); err != nil {
 		return true, false, true
 	}
 	dupKeys := jsonBytesHasDuplicateCIKeys([]byte(rawJSON))
 	var subFP model.FilePosture
-	evalIAMPolicyDocWithDupKeys(relPath, label, "tf-iam-sub-strict:"+label, lineNo, startLine, doc, exempts, &subFP, isTest, allowPositive, dupKeys)
+	evalIAMPolicyDocWithDupKeys(relPath, label, "tf-iam-sub-strict:"+label, lineNo, startLine, doc, pol, exempts, &subFP, isTest, allowPositive, dupKeys)
 	if len(subFP.Findings) > 0 {
 		fp.Findings = append(fp.Findings, subFP.Findings...)
 	}
@@ -6615,7 +6302,7 @@ func evalTFIAMInlineDocJSON(relPath, label string, lineNo, startLine int, rawJSO
 	return true, len(subFP.Findings) > 0 || subFP.Hardening.HasWeakAccessControl, !subFP.Hardening.HasStrictAuthOrMTLS
 }
 
-func evalTFIAMDocPolicyRefElem(relPath, resName, attrName string, elemIdx int, expr *gotreesitter.Node, lineNo, startLine int, lang *gotreesitter.Language, src []byte, scope hclEvalScope, docBodies map[string]tfIAMPolicyDocRef, visited map[string]bool, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) (hasContent, hadViolation, hasUnresolved bool) {
+func evalTFIAMDocPolicyRefElem(relPath, resName, attrName string, elemIdx int, expr *gotreesitter.Node, lineNo, startLine int, lang *gotreesitter.Language, src []byte, scope hclEvalScope, docBodies map[string]tfIAMPolicyDocRef, visited map[string]bool, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) (hasContent, hadViolation, hasUnresolved bool) {
 	if expr == nil || expr.HasError() {
 		return true, false, true
 	}
@@ -6633,7 +6320,7 @@ func evalTFIAMDocPolicyRefElem(relPath, resName, attrName string, elemIdx int, e
 		var checkFP model.FilePosture
 		emptyExempts := newFileExemptionCache(nil)
 		targetAllowPos := !hclBodyCountIsZero(ref.body, lang, src)
-		scanTFIAMPolicyDocumentDataWithDocs(relPath, targetName, ref.startLine, ref.body, lang, src, scope, docBodies, visited, emptyExempts, &checkFP, isTest, targetAllowPos)
+		scanTFIAMPolicyDocumentDataWithDocs(relPath, targetName, ref.startLine, ref.body, lang, src, scope, docBodies, visited, pol, emptyExempts, &checkFP, isTest, targetAllowPos)
 		if len(checkFP.Findings) > 0 || checkFP.Hardening.HasWeakAccessControl {
 			return true, true, false
 		}
@@ -6643,7 +6330,7 @@ func evalTFIAMDocPolicyRefElem(relPath, resName, attrName string, elemIdx int, e
 		return true, false, false
 	}
 	if rawJSON, ok := hclExprResolveStringInScope(expr, lang, src, scope); ok {
-		return evalTFIAMInlineDocJSON(relPath, subLabel, lineNo, startLine, rawJSON, true, exempts, fp, isTest)
+		return evalTFIAMInlineDocJSON(relPath, subLabel, lineNo, startLine, rawJSON, true, pol, exempts, fp, isTest)
 	}
 	if _, delegates := hclSingleInterpDelegatesToAny(expr, lang, src, scope); !delegates {
 		if variants, _, hadDirective, unverifiedBranches, ok := hclRenderTemplateJSONVariantsInScope(expr, lang, src, scope); ok {
@@ -6653,7 +6340,7 @@ func evalTFIAMDocPolicyRefElem(relPath, resName, attrName string, elemIdx int, e
 			anyUnres := hadDirective || unverifiedBranches
 			for _, renderedJSON := range variants {
 				var varFP model.FilePosture
-				hc, v, u := evalTFIAMInlineDocJSON(relPath, subLabel, lineNo, startLine, renderedJSON, !hadDirective && !unverifiedBranches, exempts, &varFP, isTest)
+				hc, v, u := evalTFIAMInlineDocJSON(relPath, subLabel, lineNo, startLine, renderedJSON, !hadDirective && !unverifiedBranches, pol, exempts, &varFP, isTest)
 				mergeVariantHardeningFindings(fp, &varFP, seen)
 				anyContent = anyContent || hc
 				anyViol = anyViol || v
@@ -6684,11 +6371,11 @@ func evalTFIAMDocPolicyRefElem(relPath, resName, attrName string, elemIdx int, e
 		if _, isMap := val.(map[string]any); isMap {
 			seen := make(map[hardeningVariantFindingKey]int)
 			var baseFP model.FilePosture
-			hc, v, u := evalTFIAMRawAnyPolicyDoc(relPath, subLabel, lineNo, startLine, val, meta.hasDupKeys, !meta.hadDirective && !meta.unverifiedBranches, exempts, &baseFP, isTest)
+			hc, v, u := evalTFIAMRawAnyPolicyDoc(relPath, subLabel, lineNo, startLine, val, meta.hasDupKeys, !meta.hadDirective && !meta.unverifiedBranches, pol, exempts, &baseFP, isTest)
 			mergeVariantHardeningFindings(fp, &baseFP, seen)
 			for _, extra := range meta.extraDocs {
 				var extraFP model.FilePosture
-				ehc, ev, eu := evalTFIAMRawAnyPolicyDoc(relPath, subLabel, lineNo, startLine, extra.doc, extra.hasDupKeys, false, exempts, &extraFP, isTest)
+				ehc, ev, eu := evalTFIAMRawAnyPolicyDoc(relPath, subLabel, lineNo, startLine, extra.doc, extra.hasDupKeys, false, pol, exempts, &extraFP, isTest)
 				mergeVariantHardeningFindings(fp, &extraFP, seen)
 				hc = hc || ehc
 				v = v || ev
@@ -6713,7 +6400,7 @@ func evalTFIAMDocPolicyRefElem(relPath, resName, attrName string, elemIdx int, e
 	return true, false, true
 }
 
-func evalTFIAMStatementBody(relPath, resName, stmtLabel string, stmtNum, stLine, startLine int, stBody *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) (hadViolation, hasUnresolved, hadNotResource bool) {
+func evalTFIAMStatementBody(relPath, resName, stmtLabel string, stmtNum, stLine, startLine int, stBody *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope hclEvalScope, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) (hadViolation, hasUnresolved, hadNotResource bool) {
 	// Terraform defaults aws_iam_policy_document statement effect to "Allow" when omitted.
 	effect, hasEffectAttr, effectResolved := hclBodyFirstStaticStringInScope(stBody, lang, src, "effect", scope)
 	if hasEffectAttr {
@@ -6949,7 +6636,7 @@ func evalTFIAMStatementBody(relPath, resName, stmtLabel string, stmtNum, stLine,
 	hasCallerConstraint := false
 	if !hasUnknownDynCond {
 		for _, grp := range condGroups {
-			if !grp.tainted && iamConditionConstrainsCaller(grp.test, grp.variable, grp.values) {
+			if !grp.tainted && iamConditionConstrainsCaller(grp.test, grp.variable, grp.values, pol) {
 				hasCallerConstraint = true
 				break
 			}
@@ -7078,12 +6765,12 @@ func mapHasDuplicateCIKeys(m map[string]any) bool {
 	return false
 }
 
-func scanTFIAMPolicyAttr(relPath, label, controlKey string, startLine int, blkBody *gotreesitter.Node, attrName string, lang *gotreesitter.Language, src []byte, scope hclEvalScope, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
+func scanTFIAMPolicyAttr(relPath, label, controlKey string, startLine int, blkBody *gotreesitter.Node, attrName string, lang *gotreesitter.Language, src []byte, scope hclEvalScope, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool) {
 	for _, a := range hclBodyAttrs(blkBody, lang, src, attrName) {
 		if rawJSON, ok := hclExprResolveStringInScope(a.expr, lang, src, scope); ok {
 			var doc any
 			if err := json.Unmarshal([]byte(rawJSON), &doc); err == nil {
-				evalIAMPolicyDocWithDupKeys(relPath, label, controlKey, a.lineNo, startLine, doc, exempts, fp, isTest, allowPositive, jsonBytesHasDuplicateCIKeys([]byte(rawJSON)))
+				evalIAMPolicyDocWithDupKeys(relPath, label, controlKey, a.lineNo, startLine, doc, pol, exempts, fp, isTest, allowPositive, jsonBytesHasDuplicateCIKeys([]byte(rawJSON)))
 			}
 			continue
 		}
@@ -7095,7 +6782,7 @@ func scanTFIAMPolicyAttr(relPath, label, controlKey string, startLine int, blkBo
 					var doc any
 					if err := json.Unmarshal([]byte(renderedJSON), &doc); err == nil {
 						var varFP model.FilePosture
-						evalIAMPolicyDocWithDupKeys(relPath, label, controlKey, a.lineNo, startLine, doc, exempts, &varFP, isTest, allowPositive && !hadDirective && !unverifiedBranches, jsonBytesHasDuplicateCIKeys([]byte(renderedJSON)))
+						evalIAMPolicyDocWithDupKeys(relPath, label, controlKey, a.lineNo, startLine, doc, pol, exempts, &varFP, isTest, allowPositive && !hadDirective && !unverifiedBranches, jsonBytesHasDuplicateCIKeys([]byte(renderedJSON)))
 						if len(varFP.Findings) > 0 || varFP.Hardening.HasWeakAccessControl {
 							hadFinding = true
 						}
@@ -7129,7 +6816,7 @@ func scanTFIAMPolicyAttr(relPath, label, controlKey string, startLine int, blkBo
 			seen := make(map[hardeningVariantFindingKey]int)
 			hadFinding := false
 			var baseFP model.FilePosture
-			evalIAMPolicyDocWithDupKeys(relPath, label, controlKey, a.lineNo, startLine, val, exempts, &baseFP, isTest, allowPositive && !meta.hadDirective && !meta.unverifiedBranches, meta.hasDupKeys)
+			evalIAMPolicyDocWithDupKeys(relPath, label, controlKey, a.lineNo, startLine, val, pol, exempts, &baseFP, isTest, allowPositive && !meta.hadDirective && !meta.unverifiedBranches, meta.hasDupKeys)
 			if len(baseFP.Findings) > 0 || baseFP.Hardening.HasWeakAccessControl {
 				hadFinding = true
 			}
@@ -7141,7 +6828,7 @@ func scanTFIAMPolicyAttr(relPath, label, controlKey string, startLine int, blkBo
 			}
 			for _, extra := range meta.extraDocs {
 				var extraFP model.FilePosture
-				evalIAMPolicyDocWithDupKeys(relPath, label, controlKey, a.lineNo, startLine, extra.doc, exempts, &extraFP, isTest, false, extra.hasDupKeys)
+				evalIAMPolicyDocWithDupKeys(relPath, label, controlKey, a.lineNo, startLine, extra.doc, pol, exempts, &extraFP, isTest, false, extra.hasDupKeys)
 				if len(extraFP.Findings) > 0 || extraFP.Hardening.HasWeakAccessControl {
 					hadFinding = true
 				}
@@ -7266,7 +6953,7 @@ func iamResourceFieldIsAnalyzable(raw any) bool {
 	}
 }
 
-func evalIAMPolicyDocWithDupKeys(relPath, label, controlKey string, lineNo, parentLine int, doc any, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive, policyHasDupKeys bool) {
+func evalIAMPolicyDocWithDupKeys(relPath, label, controlKey string, lineNo, parentLine int, doc any, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive, policyHasDupKeys bool) {
 	m, ok := doc.(map[string]any)
 	if !ok {
 		return
@@ -7394,7 +7081,7 @@ func evalIAMPolicyDocWithDupKeys(relPath, label, controlKey string, lineNo, pare
 
 		hasWildcardPrincipal := iamPrincipalIsWildcard(st)
 		hasNotPrincipal := iamHasNonEmptyNotPrincipal(st)
-		hasCallerConstraint, condTainted := iamHasCallerConstrainingCondition(st)
+		hasCallerConstraint, condTainted := iamHasCallerConstrainingCondition(st, pol)
 		if condTainted {
 			hasUnanalyzable = true
 		}
@@ -7619,7 +7306,7 @@ func isCallerConstrainingConditionKey(keyLower string) bool {
 	}
 }
 
-func iamConditionConstrainsCaller(op, key string, values []string) bool {
+func iamConditionConstrainsCaller(op, key string, values []string, pol policy.Policy) bool {
 	opLower := strings.ToLower(strings.TrimSpace(op))
 	if opLower == "" || strings.Contains(opLower, "ifexists") || strings.HasPrefix(opLower, "forallvalues:") {
 		return false
@@ -7648,7 +7335,7 @@ func iamConditionConstrainsCaller(op, key string, values []string) bool {
 	if opLower == "ipaddress" && !isSourceIPKey {
 		return false
 	}
-	if isSourceIPKey && cidrListCoversInternet(values) {
+	if isSourceIPKey && policy.CIDRListCoversInternet(values) {
 		return false
 	}
 	for _, rawVal := range values {
@@ -7660,7 +7347,7 @@ func iamConditionConstrainsCaller(op, key string, values []string) bool {
 			return false
 		}
 		if isSourceIPKey {
-			if isPublicCIDR(v) || isOverlyBroadCIDR(v) {
+			if policy.IsPublicCIDR(v) || pol.IsOverlyBroadCIDR(v) {
 				return false
 			}
 			if _, errP := netip.ParsePrefix(v); errP != nil {
@@ -7692,7 +7379,7 @@ func anyToExactStringSlice(raw any) ([]string, bool) {
 	}
 }
 
-func iamHasCallerConstrainingCondition(st map[string]any) (constrained bool, tainted bool) {
+func iamHasCallerConstrainingCondition(st map[string]any, pol policy.Policy) (constrained bool, tainted bool) {
 	raw, ok := jsonMapLookup(st, "Condition")
 	if !ok || raw == nil {
 		return false, false
@@ -7727,7 +7414,7 @@ func iamHasCallerConstrainingCondition(st map[string]any) (constrained bool, tai
 				}
 				continue
 			}
-			if iamConditionConstrainsCaller(op, key, vals) {
+			if iamConditionConstrainsCaller(op, key, vals, pol) {
 				constrained = true
 			}
 		}
@@ -7783,7 +7470,7 @@ func evalCFNYAMLResourceConditionWithEval(resBody *yaml.Node, condEval *cfnYAMLE
 	return cfnCondTrue
 }
 
-func scanCFNYAMLAccessHardening(relPath string, docs []*yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) {
+func scanCFNYAMLAccessHardening(relPath string, docs []*yaml.Node, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) {
 	type docResult struct {
 		findings       []model.Finding
 		controls       []string
@@ -7845,14 +7532,14 @@ func scanCFNYAMLAccessHardening(relPath string, docs []*yaml.Node, exempts *file
 					for idx, elem := range ing.Content {
 						rule := resolveYAMLAlias(elem)
 						if rule != nil && rule.Kind == yaml.MappingNode {
-							o := evalCFNSGIngressRule(relPath, fmt.Sprintf("%s[%d]", resName, idx), maxLine(rule.Line, parentLine), parentLine, rule, agg, exempts, &docFP, isTest, allowPositive, false)
+							o := evalCFNSGIngressRule(relPath, fmt.Sprintf("%s[%d]", resName, idx), maxLine(rule.Line, parentLine), parentLine, rule, pol, agg, exempts, &docFP, isTest, allowPositive, false)
 							sgOutcome.restricted = sgOutcome.restricted || o.restricted
 							sgOutcome.violation = sgOutcome.violation || o.violation
 							sgOutcome.unresolved = sgOutcome.unresolved || o.unresolved
 							sgOutcome.overlyBroad = sgOutcome.overlyBroad || o.overlyBroad
 						}
 					}
-					if sp, cs, ok := agg.firstUnflaggedInternetCoveredPort(); ok {
+					if sp, cs, ok := agg.firstUnflaggedInternetCoveredPort(pol); ok {
 						sgOutcome.violation = true
 						portDesc := fmt.Sprintf("port %d", sp)
 						docFP.Hardening.HasPermissiveIngress = true
@@ -7877,15 +7564,15 @@ func scanCFNYAMLAccessHardening(relPath string, docs []*yaml.Node, exempts *file
 					}
 				}
 			case strings.EqualFold(typeVal, "AWS::EC2::SecurityGroupIngress"):
-				evalCFNSGIngressRule(relPath, resName, parentLine, parentLine, props, nil, exempts, &docFP, isTest, allowPositive, true)
+				evalCFNSGIngressRule(relPath, resName, parentLine, parentLine, props, pol, nil, exempts, &docFP, isTest, allowPositive, true)
 			case strings.EqualFold(typeVal, "AWS::IAM::Policy"),
 				strings.EqualFold(typeVal, "AWS::IAM::ManagedPolicy"),
 				strings.EqualFold(typeVal, "AWS::S3::BucketPolicy"),
 				strings.EqualFold(typeVal, "AWS::SQS::QueuePolicy"),
 				strings.EqualFold(typeVal, "AWS::SNS::TopicPolicy"):
-				evalCFNYAMLIAMPolicyNodeWithEval(relPath, resName, parentLine, root, yamlMappingValue(props, "PolicyDocument"), exempts, &docFP, isTest, allowPositive, &ifVisits, condEval)
+				evalCFNYAMLIAMPolicyNodeWithEval(relPath, resName, parentLine, root, yamlMappingValue(props, "PolicyDocument"), pol, exempts, &docFP, isTest, allowPositive, &ifVisits, condEval)
 			case strings.EqualFold(typeVal, "AWS::KMS::Key"):
-				evalCFNYAMLIAMPolicyNodeWithEval(relPath, resName, parentLine, root, yamlMappingValue(props, "KeyPolicy"), exempts, &docFP, isTest, allowPositive, &ifVisits, condEval)
+				evalCFNYAMLIAMPolicyNodeWithEval(relPath, resName, parentLine, root, yamlMappingValue(props, "KeyPolicy"), pol, exempts, &docFP, isTest, allowPositive, &ifVisits, condEval)
 			case strings.EqualFold(typeVal, "AWS::IAM::Role"),
 				strings.EqualFold(typeVal, "AWS::IAM::User"),
 				strings.EqualFold(typeVal, "AWS::IAM::Group"):
@@ -7942,7 +7629,7 @@ func scanCFNYAMLAccessHardening(relPath string, docs []*yaml.Node, exempts *file
 								if len(entries) > 1 {
 									entryLabel = fmt.Sprintf("%s#b%d", entryLabel, eIdx)
 								}
-								hadF, unres, opaque := evalCFNYAMLIAMPolicyNodeDetailed(relPath, entryLabel, maxLine(pm.Line, parentLine), root, yamlMappingValue(pm, "PolicyDocument"), exempts, &roleFP, isTest, allowPositive, &ifVisits, condEval)
+								hadF, unres, opaque := evalCFNYAMLIAMPolicyNodeDetailed(relPath, entryLabel, maxLine(pm.Line, parentLine), root, yamlMappingValue(pm, "PolicyDocument"), pol, exempts, &roleFP, isTest, allowPositive, &ifVisits, condEval)
 								if hadF {
 									inlineHadFinding = true
 								}
@@ -7964,7 +7651,7 @@ func scanCFNYAMLAccessHardening(relPath string, docs []*yaml.Node, exempts *file
 				}
 				assumeAllowPositive := allowPositive && !roleHasUnresolvedPolicyList && !inlineDocUnresolved && !inlineOpaqueDoc && !inlineHadFinding
 				if assume := yamlMappingValue(props, "AssumeRolePolicyDocument"); assume != nil {
-					hadF, _, opaque := evalCFNYAMLIAMPolicyNodeDetailed(relPath, resName+".AssumeRolePolicyDocument", parentLine, root, assume, exempts, &roleFP, isTest, assumeAllowPositive, &ifVisits, condEval)
+					hadF, _, opaque := evalCFNYAMLIAMPolicyNodeDetailed(relPath, resName+".AssumeRolePolicyDocument", parentLine, root, assume, pol, exempts, &roleFP, isTest, assumeAllowPositive, &ifVisits, condEval)
 					if hadF {
 						inlineHadFinding = true
 					}
@@ -8036,7 +7723,7 @@ func scanCFNYAMLAccessHardening(relPath string, docs []*yaml.Node, exempts *file
 	}
 }
 
-func evalCFNSGIngressRule(relPath, label string, lineNo, parentLine int, rule *yaml.Node, agg *sgPortCIDRAggregator, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive, emitControl bool) sgRuleEvalOutcome {
+func evalCFNSGIngressRule(relPath, label string, lineNo, parentLine int, rule *yaml.Node, pol policy.Policy, agg *sgPortCIDRAggregator, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive, emitControl bool) sgRuleEvalOutcome {
 	var cidrs []string
 	hasUnresolved := false
 	if cidrNode := yamlMappingValue(rule, "CidrIp"); cidrNode != nil {
@@ -8079,25 +7766,25 @@ func evalCFNSGIngressRule(relPath, label string, lineNo, parentLine int, rule *y
 	if toPortNode != nil && !hasTo {
 		hasUnresolved = true
 	}
-	exposedPorts := sensitivePortsExposedByRange(fromPort, toPort, hasFrom && hasTo, proto)
+	exposedPorts := pol.SensitivePortsExposedByRange(fromPort, toPort, hasFrom && hasTo, proto)
 
 	var publicMatched []string
 	hasRestricted := false
 	hasOverlyBroad := false
 	for _, c := range cidrs {
-		if isPublicCIDR(c) {
+		if policy.IsPublicCIDR(c) {
 			publicMatched = append(publicMatched, c)
 		} else if t := strings.TrimSpace(c); t != "" {
 			if _, err := netip.ParsePrefix(t); err != nil {
 				hasUnresolved = true
-			} else if isOverlyBroadCIDR(t) {
+			} else if pol.IsOverlyBroadCIDR(t) {
 				hasOverlyBroad = true
 			} else {
 				hasRestricted = true
 			}
 		}
 	}
-	if len(publicMatched) == 0 && cidrListCoversInternet(cidrs) {
+	if len(publicMatched) == 0 && policy.CIDRListCoversInternet(cidrs) {
 		for _, c := range cidrs {
 			if t := strings.TrimSpace(c); t != "" {
 				publicMatched = append(publicMatched, t)
@@ -8106,7 +7793,7 @@ func evalCFNSGIngressRule(relPath, label string, lineNo, parentLine int, rule *y
 	}
 
 	if len(publicMatched) > 0 {
-		if portDesc, exposed := portRangeExposesSensitive(fromPort, toPort, hasFrom && hasTo, proto); exposed {
+		if portDesc, exposed := pol.PortRangeExposesSensitive(fromPort, toPort, hasFrom && hasTo, proto); exposed {
 			agg.record(exposedPorts, cidrs, true)
 			fp.Hardening.HasPermissiveIngress = true
 			fp.Hardening.HasWeakAccessControl = true
@@ -8463,8 +8150,8 @@ func cfnYAMLPolicyNodeHasIfStatement(stmtNode *yaml.Node) bool {
 	return false
 }
 
-func evalCFNYAMLIAMPolicyNodeWithEval(relPath, label string, parentLine int, root, polNode *yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool, visits *int, condEval *cfnYAMLEval) (hadFinding, hasUnresolved bool) {
-	hadFinding, hasUnresolved, _ = evalCFNYAMLIAMPolicyNodeDetailed(relPath, label, parentLine, root, polNode, exempts, fp, isTest, allowPositive, visits, condEval)
+func evalCFNYAMLIAMPolicyNodeWithEval(relPath, label string, parentLine int, root, polNode *yaml.Node, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool, visits *int, condEval *cfnYAMLEval) (hadFinding, hasUnresolved bool) {
+	hadFinding, hasUnresolved, _ = evalCFNYAMLIAMPolicyNodeDetailed(relPath, label, parentLine, root, polNode, pol, exempts, fp, isTest, allowPositive, visits, condEval)
 	return hadFinding, hasUnresolved
 }
 
@@ -8800,7 +8487,7 @@ func cfnIAMPolicyDocHasOpaqueStatement(docMap map[string]any) bool {
 	}
 }
 
-func evalCFNYAMLIAMPolicyNodeDetailed(relPath, label string, parentLine int, root, polNode *yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool, visits *int, condEval *cfnYAMLEval) (hadFinding, hasUnresolved, hasOpaqueDoc bool) {
+func evalCFNYAMLIAMPolicyNodeDetailed(relPath, label string, parentLine int, root, polNode *yaml.Node, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool, visits *int, condEval *cfnYAMLEval) (hadFinding, hasUnresolved, hasOpaqueDoc bool) {
 	if polNode == nil {
 		return false, true, true
 	}
@@ -8880,7 +8567,7 @@ func evalCFNYAMLIAMPolicyNodeDetailed(relPath, label string, parentLine int, roo
 				hasOpaqueDoc = true
 			}
 			var subFP model.FilePosture
-			evalIAMPolicyDocWithDupKeys(relPath, branchLabel, controlKey, maxLine(pn.Line, parentLine), parentLine, docMap, exempts, &subFP, isTest, true, rawDupKeys)
+			evalIAMPolicyDocWithDupKeys(relPath, branchLabel, controlKey, maxLine(pn.Line, parentLine), parentLine, docMap, pol, exempts, &subFP, isTest, true, rawDupKeys)
 			mergeVariantHardeningFindings(fp, &subFP, seen)
 			subHadFinding := len(subFP.Findings) > 0 || subFP.Hardening.HasWeakAccessControl
 			if subHadFinding {
@@ -9014,7 +8701,7 @@ func evalCFNYAMLIAMPolicyNodeDetailed(relPath, label string, parentLine int, roo
 		}
 
 		var subFP model.FilePosture
-		evalIAMPolicyDocWithDupKeys(relPath, branchLabel, controlKey, maxLine(pn.Line, parentLine), parentLine, docMap, exempts, &subFP, isTest, true, dupKeys)
+		evalIAMPolicyDocWithDupKeys(relPath, branchLabel, controlKey, maxLine(pn.Line, parentLine), parentLine, docMap, pol, exempts, &subFP, isTest, true, dupKeys)
 		mergeVariantHardeningFindings(fp, &subFP, seen)
 		subHadFinding := len(subFP.Findings) > 0 || subFP.Hardening.HasWeakAccessControl
 		if subHadFinding {
@@ -9267,7 +8954,7 @@ type nginxAuthState struct {
 	hasPublicAllow    bool
 }
 
-func (s nginxAuthState) applyScope(list crossplane.Directives) nginxAuthState {
+func (s nginxAuthState) applyScope(list crossplane.Directives, pol policy.Policy) nginxAuthState {
 	out := s
 	hasAccessRule := false
 	for _, d := range list {
@@ -9330,14 +9017,14 @@ func (s nginxAuthState) applyScope(list crossplane.Directives) nginxAuthState {
 				if sawDenyAll {
 					continue
 				}
-				if arg0 == "all" || isPublicCIDR(arg0) || isOverlyBroadCIDR(arg0) {
+				if arg0 == "all" || policy.IsPublicCIDR(arg0) || pol.IsOverlyBroadCIDR(arg0) {
 					sawPublicAllow = true
 				} else if arg0 != "" {
 					allowedCIDRs = append(allowedCIDRs, arg0)
 				}
 			case "deny":
 				if arg0 == "all" {
-					if !sawPublicAllow && !cidrListCoversInternet(allowedCIDRs) {
+					if !sawPublicAllow && !policy.CIDRListCoversInternet(allowedCIDRs) {
 						restricted = true
 					}
 					sawDenyAll = true
@@ -9347,7 +9034,7 @@ func (s nginxAuthState) applyScope(list crossplane.Directives) nginxAuthState {
 		out.denyAllRestricted = restricted
 		// In Nginx ngx_http_access_module, any allow/deny rule list without a terminating
 		// `deny all;` implicitly allows all unmatched client IPs (0.0.0.0/0).
-		out.hasPublicAllow = !sawDenyAll || sawPublicAllow || cidrListCoversInternet(allowedCIDRs)
+		out.hasPublicAllow = !sawDenyAll || sawPublicAllow || policy.CIDRListCoversInternet(allowedCIDRs)
 	}
 	return out
 }
@@ -9422,13 +9109,13 @@ func nginxBlockHasServer(list crossplane.Directives) bool {
 	return false
 }
 
-func nginxBlockHasChildLocDisabling(list crossplane.Directives, parentState nginxAuthState, kind string) bool {
+func nginxBlockHasChildLocDisabling(list crossplane.Directives, parentState nginxAuthState, pol policy.Policy, kind string) bool {
 	for _, d := range list {
 		if d == nil || d.IsComment() || !d.IsBlock() {
 			continue
 		}
 		name := strings.ToLower(d.Directive)
-		childState := parentState.applyScope(d.Block)
+		childState := parentState.applyScope(d.Block, pol)
 		if name == "location" || name == "limit_except" {
 			switch kind {
 			case "auth_request":
@@ -9441,14 +9128,14 @@ func nginxBlockHasChildLocDisabling(list crossplane.Directives, parentState ngin
 				}
 			}
 		}
-		if nginxBlockHasChildLocDisabling(d.Block, childState, kind) {
+		if nginxBlockHasChildLocDisabling(d.Block, childState, pol, kind) {
 			return true
 		}
 	}
 	return false
 }
 
-func nginxBlockHasLimitExceptUnprotected(list crossplane.Directives, locState nginxAuthState, srvHasSSL bool) bool {
+func nginxBlockHasLimitExceptUnprotected(list crossplane.Directives, locState nginxAuthState, pol policy.Policy, srvHasSSL bool) bool {
 	for _, d := range list {
 		if d == nil || d.IsComment() || !d.IsBlock() {
 			continue
@@ -9458,13 +9145,13 @@ func nginxBlockHasLimitExceptUnprotected(list crossplane.Directives, locState ng
 			continue
 		}
 		if name == "limit_except" {
-			leState := locState.applyScope(d.Block)
+			leState := locState.applyScope(d.Block, pol)
 			if !leState.isProtected(srvHasSSL) {
 				return true
 			}
 			continue
 		}
-		if nginxBlockHasLimitExceptUnprotected(d.Block, locState.applyScope(d.Block), srvHasSSL) {
+		if nginxBlockHasLimitExceptUnprotected(d.Block, locState.applyScope(d.Block, pol), pol, srvHasSSL) {
 			return true
 		}
 	}
@@ -9511,14 +9198,14 @@ func nextNginxAccessServerKey(block crossplane.Directives, seen map[string]int) 
 	return base
 }
 
-func scanNginxAccessHardening(relPath string, rootDirs crossplane.Directives, parseOK bool, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) {
+func scanNginxAccessHardening(relPath string, rootDirs crossplane.Directives, parseOK bool, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) {
 	seenServers := make(map[string]int)
 	seenWeakVerify := make(map[string]int)
 	seenSensitiveLoc := make(map[string]int)
 
 	var walk func(list crossplane.Directives, inherited nginxAuthState, serverScope, locScope string, inServer, isServerBody, srvHasSSL bool, seenLocs map[string]int)
 	walk = func(list crossplane.Directives, inherited nginxAuthState, serverScope, locScope string, inServer, isServerBody, srvHasSSL bool, seenLocs map[string]int) {
-		scopeState := inherited.applyScope(list)
+		scopeState := inherited.applyScope(list, pol)
 		controlScope := serverScope
 		if locScope != "" {
 			controlScope = serverScope + ":" + locScope
@@ -9558,27 +9245,27 @@ func scanNginxAccessHardening(relPath string, rootDirs crossplane.Directives, pa
 				if scopeState.effectiveSSLVerifyClient(srvHasSSL) {
 					fp.Hardening.AddAuthControl("nginx-verify-client:" + serverScope)
 				}
-				if scopeState.effectiveAuthRequest() && !nginxBlockHasChildLocDisabling(list, scopeState, "auth_request") {
+				if scopeState.effectiveAuthRequest() && !nginxBlockHasChildLocDisabling(list, scopeState, pol, "auth_request") {
 					fp.Hardening.AddAuthControl("nginx-auth-request:" + serverScope)
 				}
-				if scopeState.effectiveAuthBasic() && !nginxBlockHasChildLocDisabling(list, scopeState, "auth_basic") {
+				if scopeState.effectiveAuthBasic() && !nginxBlockHasChildLocDisabling(list, scopeState, pol, "auth_basic") {
 					fp.Hardening.AddAuthControl("nginx-auth-basic:" + serverScope)
 				}
 			case locScope != "":
-				if scopeState.effectiveAuthRequest() && !nginxBlockHasChildLocDisabling(list, scopeState, "auth_request") {
+				if scopeState.effectiveAuthRequest() && !nginxBlockHasChildLocDisabling(list, scopeState, pol, "auth_request") {
 					fp.Hardening.AddAuthControl("nginx-auth-request:" + controlScope)
 				}
-				if scopeState.effectiveAuthBasic() && !nginxBlockHasChildLocDisabling(list, scopeState, "auth_basic") {
+				if scopeState.effectiveAuthBasic() && !nginxBlockHasChildLocDisabling(list, scopeState, pol, "auth_basic") {
 					fp.Hardening.AddAuthControl("nginx-auth-basic:" + controlScope)
 				}
 			case !inServer && !nginxBlockHasServer(list):
 				if scopeState.effectiveSSLVerifyClient(scopeState.sslOn) {
 					fp.Hardening.AddAuthControl("nginx-verify-client:" + controlScope)
 				}
-				if scopeState.effectiveAuthRequest() && !nginxBlockHasChildLocDisabling(list, scopeState, "auth_request") {
+				if scopeState.effectiveAuthRequest() && !nginxBlockHasChildLocDisabling(list, scopeState, pol, "auth_request") {
 					fp.Hardening.AddAuthControl("nginx-auth-request:" + controlScope)
 				}
-				if scopeState.effectiveAuthBasic() && !nginxBlockHasChildLocDisabling(list, scopeState, "auth_basic") {
+				if scopeState.effectiveAuthBasic() && !nginxBlockHasChildLocDisabling(list, scopeState, pol, "auth_basic") {
 					fp.Hardening.AddAuthControl("nginx-auth-basic:" + controlScope)
 				}
 			}
@@ -9604,9 +9291,9 @@ func scanNginxAccessHardening(relPath string, rootDirs crossplane.Directives, pa
 						locKey = fmt.Sprintf("%s#%d", locPath, seenLocs[locPath])
 					}
 				}
-				locState := scopeState.applyScope(d.Block)
-				if isSensitiveEndpointPath(locPath) {
-					if locState.isProtected(srvHasSSL) && !nginxBlockHasLimitExceptUnprotected(d.Block, locState, srvHasSSL) {
+				locState := scopeState.applyScope(d.Block, pol)
+				if pol.IsSensitiveEndpointPath(locPath) {
+					if locState.isProtected(srvHasSSL) && !nginxBlockHasLimitExceptUnprotected(d.Block, locState, pol, srvHasSSL) {
 						if parseOK {
 							fp.Hardening.AddAuthControl(fmt.Sprintf("nginx-sensitive-loc:%s:%s", serverScope, locKey))
 						}
@@ -9757,7 +9444,7 @@ func yamlDocHasEnvoyAccessAST(root *yaml.Node) bool {
 	return walk(root, 0)
 }
 
-func scanEnvoyAccessHardening(relPath string, docs []*yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) {
+func scanEnvoyAccessHardening(relPath string, docs []*yaml.Node, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) {
 	type docResult struct {
 		findings []model.Finding
 		controls []string
@@ -9782,7 +9469,7 @@ func scanEnvoyAccessHardening(relPath string, docs []*yaml.Node, exempts *fileEx
 		visits := 0
 		budgetExceeded := false
 		var docFP model.FilePosture
-		walkEnvoyAccessNode(relPath, root, 0, active, nil, &ctxIdx, &authIdx, "", seenListeners, exempts, &docFP, isTest, allowPositive, &visits, &budgetExceeded)
+		walkEnvoyAccessNode(relPath, root, 0, active, nil, &ctxIdx, &authIdx, "", seenListeners, pol, exempts, &docFP, isTest, allowPositive, &visits, &budgetExceeded)
 		if budgetExceeded {
 			anyBudgetExceeded = true
 			lineNo := maxLine(root.Line, 1)
@@ -9983,7 +9670,7 @@ func findEnvoyAcceptUntrustedNode(tlsCtx *yaml.Node) *yaml.Node {
 	return nil
 }
 
-func walkEnvoyAccessNode(relPath string, node *yaml.Node, depth int, active map[*yaml.Node]bool, skipHCM *yaml.Node, ctxIdx, authIdx *int, listenerKey string, seenListeners map[string]int, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool, visits *int, budgetExceeded *bool) {
+func walkEnvoyAccessNode(relPath string, node *yaml.Node, depth int, active map[*yaml.Node]bool, skipHCM *yaml.Node, ctxIdx, authIdx *int, listenerKey string, seenListeners map[string]int, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, isTest, allowPositive bool, visits *int, budgetExceeded *bool) {
 	if node == nil || !envoyAccessConsumeVisit(visits, budgetExceeded) || depth > maxHardeningYAMLDepth {
 		return
 	}
@@ -9993,7 +9680,7 @@ func walkEnvoyAccessNode(relPath string, node *yaml.Node, depth int, active map[
 		}
 		active[node.Alias] = true
 		defer delete(active, node.Alias)
-		walkEnvoyAccessNode(relPath, node.Alias, depth+1, active, skipHCM, ctxIdx, authIdx, listenerKey, seenListeners, exempts, fp, isTest, allowPositive, visits, budgetExceeded)
+		walkEnvoyAccessNode(relPath, node.Alias, depth+1, active, skipHCM, ctxIdx, authIdx, listenerKey, seenListeners, pol, exempts, fp, isTest, allowPositive, visits, budgetExceeded)
 		return
 	}
 
@@ -10003,7 +9690,7 @@ func walkEnvoyAccessNode(relPath string, node *yaml.Node, depth int, active map[
 			if budgetExceeded != nil && *budgetExceeded {
 				return
 			}
-			walkEnvoyAccessNode(relPath, ch, depth+1, active, nil, ctxIdx, authIdx, listenerKey, seenListeners, exempts, fp, isTest, allowPositive, visits, budgetExceeded)
+			walkEnvoyAccessNode(relPath, ch, depth+1, active, nil, ctxIdx, authIdx, listenerKey, seenListeners, pol, exempts, fp, isTest, allowPositive, visits, budgetExceeded)
 		}
 	case yaml.MappingNode:
 		// Detect Envoy jwt_authn or ext_authz strictly inside HttpConnectionManager http_filters,
@@ -10012,7 +9699,7 @@ func walkEnvoyAccessNode(relPath string, node *yaml.Node, depth int, active map[
 		var skipChildHCM *yaml.Node
 		if isEnvoyHCMNode(node) {
 			if cfg := envoyHCMConfigNode(node); cfg != nil && node != skipHCM {
-				inspectEnvoyHCMAccess(node, authIdx, listenerKey, fp, allowPositive, visits, budgetExceeded)
+				inspectEnvoyHCMAccess(node, authIdx, listenerKey, pol, fp, allowPositive, visits, budgetExceeded)
 				if budgetExceeded != nil && *budgetExceeded {
 					return
 				}
@@ -10098,7 +9785,7 @@ func walkEnvoyAccessNode(relPath string, node *yaml.Node, depth int, active map[
 								return
 							}
 							lKey := nextEnvoyAccessListenerKey(resolveYAMLAlias(elem), idx, seenListeners)
-							walkEnvoyAccessNode(relPath, elem, depth+1, active, nil, ctxIdx, authIdx, lKey, seenListeners, exempts, fp, isTest, allowPositive, visits, budgetExceeded)
+							walkEnvoyAccessNode(relPath, elem, depth+1, active, nil, ctxIdx, authIdx, lKey, seenListeners, pol, exempts, fp, isTest, allowPositive, visits, budgetExceeded)
 						}
 					case "filter_chains", "filterchains":
 						for idx, elem := range v.Content {
@@ -10116,7 +9803,7 @@ func walkEnvoyAccessNode(relPath string, node *yaml.Node, depth int, active map[
 									chainKey = fmt.Sprintf("fc%d", idx)
 								}
 							}
-							walkEnvoyAccessNode(relPath, elem, depth+1, active, nil, ctxIdx, authIdx, chainKey, seenListeners, exempts, fp, isTest, allowPositive, visits, budgetExceeded)
+							walkEnvoyAccessNode(relPath, elem, depth+1, active, nil, ctxIdx, authIdx, chainKey, seenListeners, pol, exempts, fp, isTest, allowPositive, visits, budgetExceeded)
 						}
 					}
 					if rawV.Kind == yaml.AliasNode && rawV.Alias != nil {
@@ -10129,7 +9816,7 @@ func walkEnvoyAccessNode(relPath string, node *yaml.Node, depth int, active map[
 					if listenerKey != "" {
 						chainKey = listenerKey + "#default"
 					}
-					walkEnvoyAccessNode(relPath, rawV, depth+1, active, nil, ctxIdx, authIdx, chainKey, seenListeners, exempts, fp, isTest, allowPositive, visits, budgetExceeded)
+					walkEnvoyAccessNode(relPath, rawV, depth+1, active, nil, ctxIdx, authIdx, chainKey, seenListeners, pol, exempts, fp, isTest, allowPositive, visits, budgetExceeded)
 					continue
 				}
 			}
@@ -10140,7 +9827,7 @@ func walkEnvoyAccessNode(relPath string, node *yaml.Node, depth int, active map[
 					nextSkip = skipChildHCM
 				}
 			}
-			walkEnvoyAccessNode(relPath, rawV, depth+1, active, nextSkip, ctxIdx, authIdx, listenerKey, seenListeners, exempts, fp, isTest, allowPositive, visits, budgetExceeded)
+			walkEnvoyAccessNode(relPath, rawV, depth+1, active, nextSkip, ctxIdx, authIdx, listenerKey, seenListeners, pol, exempts, fp, isTest, allowPositive, visits, budgetExceeded)
 		}
 	case yaml.ScalarNode, yaml.AliasNode:
 	}
@@ -10233,7 +9920,7 @@ func envoyAuthFilterTypedConfig(m *yaml.Node) (*yaml.Node, string) {
 	return nil, ""
 }
 
-func inspectEnvoyHCMAccess(hcmNode *yaml.Node, authIdx *int, listenerKey string, fp *model.FilePosture, allowPositive bool, visits *int, budgetExceeded *bool) {
+func inspectEnvoyHCMAccess(hcmNode *yaml.Node, authIdx *int, listenerKey string, pol policy.Policy, fp *model.FilePosture, allowPositive bool, visits *int, budgetExceeded *bool) {
 	if !allowPositive || hcmNode == nil || (budgetExceeded != nil && *budgetExceeded) {
 		return
 	}
@@ -10264,7 +9951,7 @@ func inspectEnvoyHCMAccess(hcmNode *yaml.Node, authIdx *int, listenerKey string,
 		if isEnvoyAuthTerminalRouterFilter(f) {
 			break
 		}
-		authKind := envoyAuthFilterKindWithBudget(f, visits, budgetExceeded)
+		authKind := envoyAuthFilterKindWithBudget(f, pol, visits, budgetExceeded)
 		if budgetExceeded != nil && *budgetExceeded {
 			return
 		}
@@ -10272,7 +9959,7 @@ func inspectEnvoyHCMAccess(hcmNode *yaml.Node, authIdx *int, listenerKey string,
 			continue
 		}
 		filterName, _ := yamlRawStringScalar(yamlMappingValue(f, "name"))
-		if !envoyHCMAuthFilterEffectiveForNodeWithBudget(cfg, f, filterName, authKind, visits, budgetExceeded) {
+		if !envoyHCMAuthFilterEffectiveForNodeWithBudget(cfg, f, filterName, authKind, pol, visits, budgetExceeded) {
 			if budgetExceeded != nil && *budgetExceeded {
 				return
 			}
@@ -10319,7 +10006,7 @@ func envoyClusterWeightIsZero(cl *yaml.Node) bool {
 	return false
 }
 
-func envoyHCMAuthFilterEffectiveForNodeWithBudget(cfg, filterNode *yaml.Node, filterName, authKind string, visits *int, budgetExceeded *bool) bool {
+func envoyHCMAuthFilterEffectiveForNodeWithBudget(cfg, filterNode *yaml.Node, filterName, authKind string, pol policy.Policy, visits *int, budgetExceeded *bool) bool {
 	if !envoyAccessConsumeVisit(visits, budgetExceeded) {
 		return false
 	}
@@ -10331,7 +10018,7 @@ func envoyHCMAuthFilterEffectiveForNodeWithBudget(cfg, filterNode *yaml.Node, fi
 	var enforcingReqMap map[string]bool
 	if authKind == "jwt" {
 		tc, _ := envoyAuthFilterTypedConfig(filterNode)
-		info := analyzeEnvoyJWTConfig(tc, visits, budgetExceeded)
+		info := analyzeEnvoyJWTConfig(tc, pol, visits, budgetExceeded)
 		if (budgetExceeded != nil && *budgetExceeded) || !info.valid {
 			return false
 		}
@@ -10860,7 +10547,7 @@ func extractEnvoyBoolValue(node *yaml.Node) (bool, bool) {
 	return false, false
 }
 
-func envoyAuthFilterKindWithBudget(m *yaml.Node, visits *int, budgetExceeded *bool) string {
+func envoyAuthFilterKindWithBudget(m *yaml.Node, pol policy.Policy, visits *int, budgetExceeded *bool) string {
 	if !envoyAccessConsumeVisit(visits, budgetExceeded) {
 		return ""
 	}
@@ -10892,7 +10579,7 @@ func envoyAuthFilterKindWithBudget(m *yaml.Node, visits *int, budgetExceeded *bo
 		if envoyNodeHasJWTAllowMissing(tc, make(map[*yaml.Node]bool), 0, visits, budgetExceeded) {
 			return ""
 		}
-		if !envoyJWTConfigIsEnforcing(tc, visits, budgetExceeded) {
+		if !envoyJWTConfigIsEnforcing(tc, pol, visits, budgetExceeded) {
 			return ""
 		}
 		return "jwt"
@@ -11067,42 +10754,7 @@ func envoyJWTRuleMatchIsCatchAll(rule *yaml.Node) bool {
 	return hasCatchAllPath
 }
 
-var envoyJWTSensitivePaths = []string{"/admin", "/internal", "/metrics", "/debug", "/api", "/auth"}
-
-func envoyJWTPathIsSensitive(raw string) bool {
-	if isSensitiveEndpointPath(raw) {
-		return true
-	}
-	pl := strings.ToLower(strings.TrimSpace(raw))
-	for _, sp := range envoyJWTSensitivePaths {
-		if pl == sp || strings.HasPrefix(pl, sp+"/") {
-			return true
-		}
-	}
-	return false
-}
-
-func envoyJWTPrefixMayMatchSensitive(raw string, pathSeparated bool) bool {
-	pl := strings.ToLower(strings.TrimSpace(raw))
-	if pl == "" || pl == "/" {
-		return true
-	}
-	if envoyJWTPathIsSensitive(pl) {
-		return true
-	}
-	for _, sp := range envoyJWTSensitivePaths {
-		if !pathSeparated {
-			if strings.HasPrefix(sp, pl) {
-				return true
-			}
-		} else if pl == sp || strings.HasPrefix(sp, pl+"/") {
-			return true
-		}
-	}
-	return false
-}
-
-func envoyJWTRuleMatchTargetsSensitivePath(rule *yaml.Node) bool {
+func envoyJWTRuleMatchTargetsSensitivePath(rule *yaml.Node, pol policy.Policy) bool {
 	m := resolveYAMLAlias(yamlMappingValue(rule, "match"))
 	if m == nil || m.Kind != yaml.MappingNode || yamlNodeHasDuplicateKeys(m) {
 		return true
@@ -11121,19 +10773,19 @@ func envoyJWTRuleMatchTargetsSensitivePath(rule *yaml.Node) bool {
 		case "prefix":
 			hasKnownPathMatcher = true
 			p, ok := yamlPlainStringScalar(vNode)
-			if !ok || envoyJWTPrefixMayMatchSensitive(p, false) {
+			if !ok || pol.JWTPrefixMayMatchSensitivePath(p, false) {
 				return true
 			}
 		case "path_separated_prefix", "pathseparatedprefix":
 			hasKnownPathMatcher = true
 			p, ok := yamlPlainStringScalar(vNode)
-			if !ok || envoyJWTPrefixMayMatchSensitive(p, true) {
+			if !ok || pol.JWTPrefixMayMatchSensitivePath(p, true) {
 				return true
 			}
 		case "path":
 			hasKnownPathMatcher = true
 			p, ok := yamlPlainStringScalar(vNode)
-			if !ok || envoyJWTPathIsSensitive(p) {
+			if !ok || pol.IsSensitiveJWTPath(p) {
 				return true
 			}
 		case "case_sensitive", "casesensitive", "headers", "query_parameters", "queryparameters", "dynamic_metadata", "dynamicmetadata", "runtime_fraction", "runtimefraction":
@@ -11152,7 +10804,7 @@ type envoyJWTConfigInfo struct {
 	enforcingReqMap map[string]bool
 }
 
-func analyzeEnvoyJWTConfig(tc *yaml.Node, visits *int, budgetExceeded *bool) envoyJWTConfigInfo {
+func analyzeEnvoyJWTConfig(tc *yaml.Node, pol policy.Policy, visits *int, budgetExceeded *bool) envoyJWTConfigInfo {
 	if !envoyAccessConsumeVisit(visits, budgetExceeded) {
 		return envoyJWTConfigInfo{}
 	}
@@ -11239,7 +10891,7 @@ func analyzeEnvoyJWTConfig(tc *yaml.Node, visits *int, budgetExceeded *bool) env
 				// A catch-all rule shadows all subsequent rules regardless of whether it enforces.
 				break
 			}
-			if !ruleEnforces && envoyJWTRuleMatchTargetsSensitivePath(rule) {
+			if !ruleEnforces && envoyJWTRuleMatchTargetsSensitivePath(rule, pol) {
 				sensitiveBypassed = true
 			}
 		}
@@ -11252,8 +10904,8 @@ func analyzeEnvoyJWTConfig(tc *yaml.Node, visits *int, budgetExceeded *bool) env
 	}
 }
 
-func envoyJWTConfigIsEnforcing(tc *yaml.Node, visits *int, budgetExceeded *bool) bool {
-	info := analyzeEnvoyJWTConfig(tc, visits, budgetExceeded)
+func envoyJWTConfigIsEnforcing(tc *yaml.Node, pol policy.Policy, visits *int, budgetExceeded *bool) bool {
+	info := analyzeEnvoyJWTConfig(tc, pol, visits, budgetExceeded)
 	if budgetExceeded != nil && *budgetExceeded {
 		return false
 	}
@@ -11438,7 +11090,7 @@ func k8sIngressStrictAuthControls(root, anns *yaml.Node, ingNS, name string, tra
 	return controls
 }
 
-func scanK8sIngressAccessHardening(relPath string, docs []*yaml.Node, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) {
+func scanK8sIngressAccessHardening(relPath string, docs []*yaml.Node, pol policy.Policy, exempts *fileExemptionCache, fp *model.FilePosture, isTest bool) {
 	traefikMWs := collectK8sTraefikMiddlewares(docs)
 	ingressClasses := collectK8sIngressClasses(docs)
 
@@ -11484,7 +11136,7 @@ func scanK8sIngressAccessHardening(relPath string, docs []*yaml.Node, exempts *f
 				pMap := resolveYAMLAlias(pElem)
 				pNode := yamlMappingValue(pMap, "path")
 				pVal, okP := yamlPlainStringScalar(pNode)
-				if !okP || !isSensitiveEndpointPath(pVal) {
+				if !okP || !pol.IsSensitiveEndpointPath(pVal) {
 					continue
 				}
 				if hasAuthAnn {

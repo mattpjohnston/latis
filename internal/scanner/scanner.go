@@ -455,7 +455,7 @@ func scanFileBytesWithContext(relPath string, data []byte, pol policy.Policy, as
 	}
 
 	if runHardening {
-		scanHardeningFile(relPath, data, lines, &fp, wafIdx)
+		scanHardeningFile(relPath, data, lines, pol, &fp, wafIdx)
 	}
 
 	return fp, 0
