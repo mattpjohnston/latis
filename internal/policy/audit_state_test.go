@@ -1,8 +1,11 @@
 package policy_test
 
 import (
+	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -322,6 +325,137 @@ func TestAuditStateSecurityConfinementAndMetadataPreservation(t *testing.T) {
 		ledger.RecordFindings([]model.Finding{{Fingerprint: "   ", File: "a.go"}}, "quantum-leap-2027", "", time.Now().UTC())
 		if len(ledger.Findings) != 0 {
 			t.Fatalf("expected blank fingerprint to be skipped by RecordFindings, got %+v", ledger.Findings)
+		}
+	})
+}
+
+func TestAuditStateSaveCompactFallbackAndSizeLimitPreservesExistingLedger(t *testing.T) {
+	t.Parallel()
+
+	const maxBytes = 16 * 1024 * 1024
+	sha := policy.ContentSHA256([]byte("package demo\n"))
+
+	t.Run("compact_fallback_keeps_51k_custom_policy_ledger_readable", func(t *testing.T) {
+		pol, err := policy.Default("")
+		if err != nil {
+			t.Fatalf("policy.Default: %v", err)
+		}
+		pol.Pack = model.PackHardening
+		pol.HardeningSensitivePaths = []string{"/vault"}
+		customScope := pol.AuditScopeKey()
+
+		ledger := policy.NewAuditStateLedger()
+		ledger.Policy = customScope
+		const numFiles = 51000
+		for i := range numFiles {
+			rel := fmt.Sprintf("f%05d.go", i)
+			ledger.Files[rel] = policy.AuditedFileRecord{
+				File:          rel,
+				ContentSHA256: sha,
+				Policy:        customScope,
+				Clean:         true,
+				AuditedAt:     "2026-12-19T00:00:00Z",
+			}
+		}
+
+		repo := t.TempDir()
+		if saveErr := ledger.Save(repo); saveErr != nil {
+			t.Fatalf("Save 51k custom policy ledger: %v", saveErr)
+		}
+		raw, err := os.ReadFile(policy.AuditStatePath(repo))
+		if err != nil {
+			t.Fatalf("read saved ledger: %v", err)
+		}
+		if len(raw) > maxBytes {
+			t.Fatalf("saved ledger size %d exceeds %d", len(raw), maxBytes)
+		}
+		if bytes.Contains(raw, []byte("\n  ")) {
+			t.Fatalf("expected compact JSON fallback without indentation for 51k custom policy ledger (size=%d)", len(raw))
+		}
+		loaded, err := policy.LoadAuditState(repo)
+		if err != nil {
+			t.Fatalf("LoadAuditState: %v", err)
+		}
+		if len(loaded.Files) != numFiles {
+			t.Fatalf("loaded %d files, want %d", len(loaded.Files), numFiles)
+		}
+		if !loaded.CanSkipCleanFile("f00000.go", sha, customScope) {
+			t.Fatal("expected f00000.go to remain skippable under customScope after reload")
+		}
+	})
+
+	makeOversizedLedger := func() *policy.AuditStateLedger {
+		l := policy.NewAuditStateLedger()
+		reason := strings.Repeat("x", 60*1024)
+		for i := range 300 {
+			fp := model.Fingerprint(fmt.Sprintf("latis-fp-%04d", i))
+			l.Findings[fp] = policy.AuditFindingRecord{
+				Fingerprint:    fp,
+				Status:         model.AuditNeedsValidation,
+				EvidenceSource: model.EvidenceStatic,
+				Reason:         reason,
+				UpdatedAt:      "2026-12-19T00:00:00Z",
+			}
+		}
+		return l
+	}
+
+	t.Run("oversized_even_when_compact_fails_and_preserves_existing_readable_ledger", func(t *testing.T) {
+		repo := t.TempDir()
+		initial := policy.NewAuditStateLedger()
+		if err := initial.RecordFile(policy.AuditedFileRecord{
+			File:          "initial.go",
+			ContentSHA256: sha,
+			Policy:        "nsa-hybrid-2026",
+			Clean:         true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := initial.Save(repo); err != nil {
+			t.Fatalf("save initial ledger: %v", err)
+		}
+		origBytes, err := os.ReadFile(policy.AuditStatePath(repo))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		err = makeOversizedLedger().Save(repo)
+		if err == nil || !strings.Contains(err.Error(), "exceeds maximum allowed size") {
+			t.Fatalf("expected size-limit error, got %v", err)
+		}
+		afterBytes, readErr := os.ReadFile(policy.AuditStatePath(repo))
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if !bytes.Equal(origBytes, afterBytes) {
+			t.Fatal("existing readable ledger was modified after oversized Save failure")
+		}
+		entries, dirErr := os.ReadDir(filepath.Join(repo, ".latis"))
+		if dirErr != nil {
+			t.Fatal(dirErr)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".audit-state-") && strings.HasSuffix(e.Name(), ".tmp") {
+				t.Fatalf("unexpected leaked temp file %q after failed oversized Save", e.Name())
+			}
+		}
+		loaded, loadErr := policy.LoadAuditState(repo)
+		if loadErr != nil {
+			t.Fatalf("LoadAuditState after failed Save: %v", loadErr)
+		}
+		if !loaded.CanSkipCleanFile("initial.go", sha, "nsa-hybrid-2026") {
+			t.Fatal("expected initial.go record to remain intact")
+		}
+	})
+
+	t.Run("oversized_on_fresh_repo_does_not_create_latis_dir", func(t *testing.T) {
+		freshRepo := t.TempDir()
+		err := makeOversizedLedger().Save(freshRepo)
+		if err == nil || !strings.Contains(err.Error(), "exceeds maximum allowed size") {
+			t.Fatalf("expected size-limit error, got %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(freshRepo, ".latis")); !os.IsNotExist(statErr) {
+			t.Fatalf("expected .latis dir not to be created on oversized Save, statErr=%v", statErr)
 		}
 	})
 }
