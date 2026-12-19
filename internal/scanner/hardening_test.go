@@ -4619,3 +4619,144 @@ static_resources:
 		t.Fatalf("expected preceding unauthenticated /api rule to allow Envoy JWT credit when /api is removed from custom policy, got %+v", fpEnvoyAPI.Hardening)
 	}
 }
+
+func TestHardeningAuditStateCacheInvalidationOnPolicyOverrides(t *testing.T) {
+	t.Parallel()
+
+	writeRepoFile := func(t *testing.T, dir, rel, content string) {
+		t.Helper()
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", full, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", full, err)
+		}
+	}
+	countAccess := func(res *model.ScanResult) int {
+		n := 0
+		for _, f := range res.ActiveFindings {
+			if f.RuleID == policy.RuleHardeningAccess {
+				n++
+			}
+		}
+		return n
+	}
+
+	cases := []struct {
+		name      string
+		pack      model.PackID
+		relPath   string
+		content   string
+		customize func(*policy.Policy)
+		// defIsClean=true tests default->custom (new finding appears); false tests custom->default.
+		defIsClean bool
+	}{
+		{
+			name:    "nginx_vault_default_to_custom_hardening",
+			pack:    model.PackHardening,
+			relPath: "nginx.conf",
+			content: "http {\n  server {\n    listen 127.0.0.1:8080;\n    location /vault { proxy_pass http://app; }\n  }\n}\n",
+			customize: func(p *policy.Policy) {
+				p.HardeningSensitivePaths = []string{"/vault"}
+			},
+			defIsClean: true,
+		},
+		{
+			name:    "nginx_vault_default_to_custom_all",
+			pack:    model.PackAll,
+			relPath: "nginx.conf",
+			content: "http {\n  server {\n    listen 127.0.0.1:8080;\n    location /vault { proxy_pass http://app; }\n  }\n}\n",
+			customize: func(p *policy.Policy) {
+				p.HardeningSensitivePaths = []string{"/vault"}
+			},
+			defIsClean: true,
+		},
+		{
+			name:    "nginx_admin_custom_to_default_hardening",
+			pack:    model.PackHardening,
+			relPath: "nginx.conf",
+			content: "http {\n  server {\n    listen 127.0.0.1:8080;\n    location /admin { proxy_pass http://app; }\n  }\n}\n",
+			customize: func(p *policy.Policy) {
+				p.HardeningSensitivePaths = []string{"/vault"}
+			},
+			defIsClean: false,
+		},
+		{
+			name:    "nginx_admin_custom_to_default_all",
+			pack:    model.PackAll,
+			relPath: "nginx.conf",
+			content: "http {\n  server {\n    listen 127.0.0.1:8080;\n    location /admin { proxy_pass http://app; }\n  }\n}\n",
+			customize: func(p *policy.Policy) {
+				p.HardeningSensitivePaths = []string{"/vault"}
+			},
+			defIsClean: false,
+		},
+		{
+			name:    "tf_port_8443_default_to_custom_hardening",
+			pack:    model.PackHardening,
+			relPath: "infra/sg.tf",
+			content: "resource \"aws_security_group\" \"app\" {\n  ingress {\n    from_port   = 8443\n    to_port     = 8443\n    protocol    = \"tcp\"\n    cidr_blocks = [\"0.0.0.0/0\"]\n  }\n}\n",
+			customize: func(p *policy.Policy) {
+				p.HardeningSensitivePorts = []int{8443}
+			},
+			defIsClean: true,
+		},
+		{
+			name:    "tf_port_22_custom_to_default_hardening",
+			pack:    model.PackHardening,
+			relPath: "infra/sg.tf",
+			content: "resource \"aws_security_group\" \"ssh\" {\n  ingress {\n    from_port   = 22\n    to_port     = 22\n    protocol    = \"tcp\"\n    cidr_blocks = [\"0.0.0.0/0\"]\n  }\n}\n",
+			customize: func(p *policy.Policy) {
+				p.HardeningSensitivePorts = []int{8443}
+			},
+			defIsClean: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repoDir := t.TempDir()
+			writeRepoFile(t, repoDir, tc.relPath, tc.content)
+
+			defPol := hardeningPolicy(t, tc.pack)
+			customPol := hardeningPolicy(t, tc.pack)
+			tc.customize(&customPol)
+
+			cleanPol, findingPol := defPol, customPol
+			if !tc.defIsClean {
+				cleanPol, findingPol = customPol, defPol
+			}
+
+			// 1. Save clean audit-state record under cleanPol.
+			res1, err := scanner.ScanRepoWithOptions(t.Context(), repoDir, cleanPol, scanner.ScanOptions{SaveAuditState: true})
+			if err != nil {
+				t.Fatalf("initial scan: %v", err)
+			}
+			if res1.FilesScanned != 1 || res1.AuditSkipped != 0 || countAccess(res1) != 0 {
+				t.Fatalf("initial clean scan mismatch: scanned=%d skipped=%d access=%d findings=%+v",
+					res1.FilesScanned, res1.AuditSkipped, countAccess(res1), res1.ActiveFindings)
+			}
+
+			// 2. Rescanning with the same cleanPol reuses the cached clean-file skip.
+			resSame, err := scanner.ScanRepoWithOptions(t.Context(), repoDir, cleanPol, scanner.ScanOptions{UseAuditState: true})
+			if err != nil {
+				t.Fatalf("same-policy cached scan: %v", err)
+			}
+			if resSame.FilesScanned != 0 || resSame.AuditSkipped != 1 {
+				t.Fatalf("same-policy scan should skip clean file: scanned=%d skipped=%d", resSame.FilesScanned, resSame.AuditSkipped)
+			}
+
+			// 3. Rescanning with findingPol MUST NOT reuse cleanPol's cached clean record.
+			resChanged, err := scanner.ScanRepoWithOptions(t.Context(), repoDir, findingPol, scanner.ScanOptions{UseAuditState: true})
+			if err != nil {
+				t.Fatalf("changed-policy cached scan: %v", err)
+			}
+			if resChanged.FilesScanned != 1 || resChanged.AuditSkipped != 0 || countAccess(resChanged) != 1 {
+				t.Fatalf("changed-policy scan reused stale cache: scanned=%d skipped=%d access=%d findings=%+v",
+					resChanged.FilesScanned, resChanged.AuditSkipped, countAccess(resChanged), resChanged.ActiveFindings)
+			}
+		})
+	}
+}

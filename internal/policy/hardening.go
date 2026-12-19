@@ -1,7 +1,9 @@
 package policy
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"net/netip"
@@ -17,10 +19,57 @@ const (
 )
 
 var (
-	defaultHardeningSensitivePorts    = []int{22, 3389, 5432, 3306, 6379, 27017, 9200, 2379, 6443}
-	defaultHardeningSensitivePaths    = []string{"/admin", "/internal", "/metrics", "/debug"}
-	defaultHardeningJWTSensitivePaths = []string{"/admin", "/internal", "/metrics", "/debug", "/api", "/auth"}
+	defaultHardeningSensitivePorts          = []int{22, 3389, 5432, 3306, 6379, 27017, 9200, 2379, 6443}
+	defaultHardeningSensitivePaths          = []string{"/admin", "/internal", "/metrics", "/debug"}
+	defaultHardeningJWTSensitivePaths       = []string{"/admin", "/internal", "/metrics", "/debug", "/api", "/auth"}
+	defaultSortedHardeningSensitivePaths    = canonicalHardeningPathSet(defaultHardeningSensitivePaths)
+	defaultSortedHardeningJWTSensitivePaths = canonicalHardeningPathSet(defaultHardeningJWTSensitivePaths)
 )
+
+func canonicalHardeningPathSet(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, s := range raw {
+		norm := strings.ToLower(strings.TrimSpace(s))
+		if norm == "" {
+			continue
+		}
+		out = append(out, norm)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func (p Policy) hardeningAuditConfigDigest() string {
+	v4 := p.hardeningBroadIPv4MinBits()
+	v6 := p.hardeningBroadIPv6MinBits()
+	ports := p.hardeningSensitivePorts()
+	paths := canonicalHardeningPathSet(p.hardeningSensitivePaths())
+	jwtPaths := canonicalHardeningPathSet(p.hardeningJWTSensitivePaths())
+	if v4 == defaultHardeningBroadIPv4MinBits &&
+		v6 == defaultHardeningBroadIPv6MinBits &&
+		slices.Equal(ports, defaultHardeningSensitivePorts) &&
+		slices.Equal(paths, defaultSortedHardeningSensitivePaths) &&
+		slices.Equal(jwtPaths, defaultSortedHardeningJWTSensitivePaths) {
+		return ""
+	}
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "v4:%d;v6:%d;ports:%d:", v4, v6, len(ports))
+	for _, port := range ports {
+		_, _ = fmt.Fprintf(h, "%d;", port)
+	}
+	writeStrList := func(tag string, items []string) {
+		_, _ = fmt.Fprintf(h, "%s:%d:", tag, len(items))
+		for _, s := range items {
+			_, _ = fmt.Fprintf(h, "%d:%s|", len(s), s)
+		}
+	}
+	writeStrList("paths", paths)
+	writeStrList("jwt", jwtPaths)
+	return hex.EncodeToString(h.Sum(nil)[:16])
+}
 
 func (p Policy) hardeningSensitivePorts() []int {
 	if len(p.HardeningSensitivePorts) > 0 {

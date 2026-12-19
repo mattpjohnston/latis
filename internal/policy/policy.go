@@ -143,12 +143,21 @@ func (p Policy) EffectivePack() model.PackID {
 
 // AuditScopeKey returns the audit-state scope key for this policy and pack.
 // Default PQC scans use the bare profile name for backwards compatibility,
-// while non-default packs qualify the key so clean-file skips never collide.
+// non-default packs qualify the key with "+<pack>", and non-default
+// hardening thresholds append a canonical config digest so clean-file skips
+// never collide across threshold overrides.
 func (p Policy) AuditScopeKey() string {
-	if pack := p.EffectivePack(); pack != model.PackPQC {
-		return string(p.Profile) + "+" + string(pack)
+	pack := p.EffectivePack()
+	if pack == model.PackPQC {
+		return string(p.Profile)
 	}
-	return string(p.Profile)
+	base := string(p.Profile) + "+" + string(pack)
+	if pack.Includes(model.PackHardening) {
+		if cfgDigest := p.hardeningAuditConfigDigest(); cfgDigest != "" {
+			return base + "+cfg-" + cfgDigest
+		}
+	}
+	return base
 }
 
 // Decision captures a pure cryptographic policy evaluation result.

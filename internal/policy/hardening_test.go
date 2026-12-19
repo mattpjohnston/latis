@@ -2,8 +2,10 @@ package policy_test
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
+	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
 )
 
@@ -133,5 +135,86 @@ func TestHardeningPolicyCustomOverrides(t *testing.T) {
 	}
 	if !pol.JWTPrefixMayMatchSensitivePath("/vau", false) || !pol.JWTPrefixMayMatchSensitivePath("/bill", false) || pol.JWTPrefixMayMatchSensitivePath("/ad", false) {
 		t.Fatal("custom JWT prefix override mismatch")
+	}
+}
+
+func TestHardeningPolicyAuditScopeKey(t *testing.T) {
+	t.Parallel()
+
+	// Default PQC and unset pack keep the bare profile name even with hardening overrides.
+	pqc, err := policy.Default("")
+	if err != nil {
+		t.Fatalf("policy.Default: %v", err)
+	}
+	pqc.HardeningSensitivePaths = []string{"/vault"}
+	if got := pqc.AuditScopeKey(); got != "nsa-hybrid-2026" {
+		t.Fatalf("PQC AuditScopeKey with hardening override = %q, want %q", got, "nsa-hybrid-2026")
+	}
+	pqc.Pack = ""
+	if got := pqc.AuditScopeKey(); got != "nsa-hybrid-2026" {
+		t.Fatalf("unset-pack AuditScopeKey with hardening override = %q, want %q", got, "nsa-hybrid-2026")
+	}
+
+	// Default PackHardening and PackAll keep legacy keys; zero-value and normalized equivalents match.
+	hardDef, err := policy.Default("")
+	if err != nil {
+		t.Fatalf("policy.Default: %v", err)
+	}
+	hardDef.Pack = model.PackHardening
+	if got := hardDef.AuditScopeKey(); got != "nsa-hybrid-2026+hardening" {
+		t.Fatalf("default hardening AuditScopeKey = %q, want %q", got, "nsa-hybrid-2026+hardening")
+	}
+
+	allDef := hardDef
+	allDef.Pack = model.PackAll
+	if got := allDef.AuditScopeKey(); got != "nsa-hybrid-2026+all" {
+		t.Fatalf("default all AuditScopeKey = %q, want %q", got, "nsa-hybrid-2026+all")
+	}
+
+	zeroHard := policy.Policy{Profile: policy.ProfileNSAHybrid2026, Pack: model.PackHardening}
+	if got := zeroHard.AuditScopeKey(); got != "nsa-hybrid-2026+hardening" {
+		t.Fatalf("zero-value hardening AuditScopeKey = %q, want %q", got, "nsa-hybrid-2026+hardening")
+	}
+
+	normEquiv := hardDef
+	normEquiv.HardeningSensitivePaths = []string{" /DEBUG ", "/metrics", "/INTERNAL", "/admin", "/admin"}
+	if got := normEquiv.AuditScopeKey(); got != "nsa-hybrid-2026+hardening" {
+		t.Fatalf("equivalent normalized paths AuditScopeKey = %q, want %q", got, "nsa-hybrid-2026+hardening")
+	}
+
+	// Each override, reordered ports, and whitespace-only paths produce distinct +cfg- keys.
+	seen := map[string]string{"default": hardDef.AuditScopeKey()}
+	variants := []struct {
+		name string
+		mod  func(*policy.Policy)
+	}{
+		{"ports_custom", func(p *policy.Policy) { p.HardeningSensitivePorts = []int{8443} }},
+		{"ports_reordered", func(p *policy.Policy) {
+			p.HardeningSensitivePorts = []int{3389, 22, 5432, 3306, 6379, 27017, 9200, 2379, 6443}
+		}},
+		{"paths_custom", func(p *policy.Policy) { p.HardeningSensitivePaths = []string{"/vault"} }},
+		{"paths_whitespace_only", func(p *policy.Policy) { p.HardeningSensitivePaths = []string{"  "} }},
+		{"jwt_paths_custom", func(p *policy.Policy) { p.HardeningJWTSensitivePaths = []string{"/billing"} }},
+		{"v4_min_bits", func(p *policy.Policy) { p.HardeningBroadIPv4MinBits = 24 }},
+		{"v6_min_bits", func(p *policy.Policy) { p.HardeningBroadIPv6MinBits = 48 }},
+	}
+	for _, v := range variants {
+		cp := hardDef
+		v.mod(&cp)
+		key := cp.AuditScopeKey()
+		if !strings.HasPrefix(key, "nsa-hybrid-2026+hardening+cfg-") {
+			t.Fatalf("variant %s: AuditScopeKey = %q, want +cfg- suffix", v.name, key)
+		}
+		if prev, dup := seen[key]; dup {
+			t.Fatalf("variant %s collided with %s on AuditScopeKey %q", v.name, prev, key)
+		}
+		seen[key] = v.name
+
+		allVariant := cp
+		allVariant.Pack = model.PackAll
+		allKey := allVariant.AuditScopeKey()
+		if !strings.HasPrefix(allKey, "nsa-hybrid-2026+all+cfg-") {
+			t.Fatalf("variant %s (all): AuditScopeKey = %q, want +all+cfg- suffix", v.name, allKey)
+		}
 	}
 }
