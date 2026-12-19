@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
 )
 
@@ -64,6 +65,13 @@ func LoadManifest(manifestPath string) (*Manifest, error) {
 			return nil, fmt.Errorf("manifest policy: %w", err)
 		}
 	}
+	if m.Pack != "" {
+		parsedPack, err := policy.ParsePack(string(m.Pack))
+		if err != nil {
+			return nil, fmt.Errorf("manifest pack: %w", err)
+		}
+		m.Pack = parsedPack
+	}
 
 	baseDir := filepath.Dir(absPath)
 	seenIDs := make(map[string]bool, len(m.Repos))
@@ -99,6 +107,13 @@ func LoadManifest(manifestPath string) (*Manifest, error) {
 			if _, err := policy.Default(rt.Policy); err != nil {
 				return nil, fmt.Errorf("manifest repo %q policy: %w", rt.ID, err)
 			}
+		}
+		if rt.Pack != "" {
+			parsedPack, err := policy.ParsePack(string(rt.Pack))
+			if err != nil {
+				return nil, fmt.Errorf("manifest repo %q pack: %w", rt.ID, err)
+			}
+			rt.Pack = parsedPack
 		}
 		rt.Tags = normalizeTags(rt.Tags)
 	}
@@ -146,22 +161,34 @@ func DiscoverReposDir(dir string) ([]RepoTarget, error) {
 // ResolveTargets merges --manifest, --repos-dir, and explicit --repos inputs into
 // a validated, deduplicated, tag-filtered slice of RepoTarget definitions.
 func ResolveTargets(opts Options) (string, string, []RepoTarget, error) {
+	fleetName, defaultPolicy, _, targets, err := resolveTargetsWithPack(opts)
+	if err != nil {
+		return "", "", nil, err
+	}
+	return fleetName, defaultPolicy, targets, nil
+}
+
+func resolveTargetsWithPack(opts Options) (string, string, model.PackID, []RepoTarget, error) {
 	fleetName := strings.TrimSpace(opts.FleetName)
 	defaultPolicy := strings.TrimSpace(opts.PolicyName)
 	defaultBase := strings.TrimSpace(opts.BaseBranch)
+	var manifestPack model.PackID
 
 	var rawTargets []RepoTarget
 
 	if strings.TrimSpace(opts.ManifestPath) != "" {
 		m, err := LoadManifest(opts.ManifestPath)
 		if err != nil {
-			return "", "", nil, err
+			return "", "", "", nil, err
 		}
 		if fleetName == "" {
 			fleetName = m.Name
 		}
 		if defaultPolicy == "" {
 			defaultPolicy = m.Policy
+		}
+		if m.Pack != "" {
+			manifestPack = m.Pack
 		}
 		if defaultBase == "" {
 			defaultBase = m.BaseBranch
@@ -172,7 +199,7 @@ func ResolveTargets(opts Options) (string, string, []RepoTarget, error) {
 	if strings.TrimSpace(opts.ReposDir) != "" {
 		discovered, err := DiscoverReposDir(opts.ReposDir)
 		if err != nil {
-			return "", "", nil, err
+			return "", "", "", nil, err
 		}
 		rawTargets = append(rawTargets, discovered...)
 	}
@@ -184,7 +211,7 @@ func ResolveTargets(opts Options) (string, string, []RepoTarget, error) {
 		}
 		absPath, err := filepath.Abs(trimmed)
 		if err != nil {
-			return "", "", nil, fmt.Errorf("resolve repo path %q: %w", p, err)
+			return "", "", "", nil, fmt.Errorf("resolve repo path %q: %w", p, err)
 		}
 		id := sanitizeRepoID(filepath.Base(absPath))
 		rawTargets = append(rawTargets, RepoTarget{
@@ -194,7 +221,7 @@ func ResolveTargets(opts Options) (string, string, []RepoTarget, error) {
 	}
 
 	if len(rawTargets) == 0 {
-		return "", "", nil, errors.New("at least one repository is required via --manifest, --repos-dir, or --repos")
+		return "", "", "", nil, errors.New("at least one repository is required via --manifest, --repos-dir, or --repos")
 	}
 
 	if fleetName == "" {
@@ -204,7 +231,17 @@ func ResolveTargets(opts Options) (string, string, []RepoTarget, error) {
 		defaultPolicy = string(policy.ProfileNSAHybrid2026)
 	}
 	if _, err := policy.Default(defaultPolicy); err != nil {
-		return "", "", nil, err
+		return "", "", "", nil, err
+	}
+	defaultPack := model.PackPQC
+	if opts.Pack != "" {
+		parsedPack, err := policy.ParsePack(string(opts.Pack))
+		if err != nil {
+			return "", "", "", nil, err
+		}
+		defaultPack = parsedPack
+	} else if manifestPack != "" {
+		defaultPack = manifestPack
 	}
 	if defaultBase == "" {
 		defaultBase = "main"
@@ -218,24 +255,24 @@ func ResolveTargets(opts Options) (string, string, []RepoTarget, error) {
 	for _, rt := range rawTargets {
 		absPath, err := filepath.Abs(rt.Path)
 		if err != nil {
-			return "", "", nil, fmt.Errorf("resolve repo %q path: %w", rt.ID, err)
+			return "", "", "", nil, fmt.Errorf("resolve repo %q path: %w", rt.ID, err)
 		}
 		if seenPath[absPath] {
 			continue
 		}
 		info, statErr := os.Stat(absPath)
 		if statErr != nil || !info.IsDir() {
-			return "", "", nil, fmt.Errorf("repository %q path %q must be an existing directory", rt.ID, rt.Path)
+			return "", "", "", nil, fmt.Errorf("repository %q path %q must be an existing directory", rt.ID, rt.Path)
 		}
 		id := rt.ID
 		if id == "" {
 			id = sanitizeRepoID(filepath.Base(absPath))
 		}
 		if err := ValidateRepoID(id); err != nil {
-			return "", "", nil, err
+			return "", "", "", nil, err
 		}
 		if seenID[id] {
-			return "", "", nil, fmt.Errorf("duplicate repository id %q across fleet inputs (use explicit unique ids in --manifest)", id)
+			return "", "", "", nil, fmt.Errorf("duplicate repository id %q across fleet inputs (use explicit unique ids in --manifest)", id)
 		}
 		rt.ID = id
 		rt.Path = absPath
@@ -246,7 +283,16 @@ func ResolveTargets(opts Options) (string, string, []RepoTarget, error) {
 			rt.Policy = defaultPolicy
 		}
 		if _, polErr := policy.Default(rt.Policy); polErr != nil {
-			return "", "", nil, fmt.Errorf("repo %q policy: %w", rt.ID, polErr)
+			return "", "", "", nil, fmt.Errorf("repo %q policy: %w", rt.ID, polErr)
+		}
+		if rt.Pack == "" {
+			rt.Pack = defaultPack
+		} else {
+			parsedPack, packErr := policy.ParsePack(string(rt.Pack))
+			if packErr != nil {
+				return "", "", "", nil, fmt.Errorf("repo %q pack: %w", rt.ID, packErr)
+			}
+			rt.Pack = parsedPack
 		}
 		rt.Tags = normalizeTags(rt.Tags)
 		if len(filterTags) > 0 && !hasAnyTag(rt.Tags, filterTags) {
@@ -258,10 +304,10 @@ func ResolveTargets(opts Options) (string, string, []RepoTarget, error) {
 	}
 
 	if len(targets) == 0 {
-		return "", "", nil, fmt.Errorf("no repositories matched tag filter %v", filterTags)
+		return "", "", "", nil, fmt.Errorf("no repositories matched tag filter %v", filterTags)
 	}
 
-	return fleetName, defaultPolicy, targets, nil
+	return fleetName, defaultPolicy, defaultPack, targets, nil
 }
 
 func sanitizeRepoID(raw string) string {

@@ -237,6 +237,86 @@ run_mutant_all \
   "./internal/fleet" \
   "-run" "TestFleetCheckpointSymlinkConfinementAndInvariants|TestFleetReviewHardeningRegressions/symlinked_parent_dir"
 
+run_mutant \
+  "diffgate-hardening-waf-removal-guard" \
+  "internal/diffgate/diffgate.go" \
+  "if baseP.Hardening.HasWAFOrRateLimit && !headP.Hardening.HasWAFOrRateLimit {" \
+  "if false && baseP.Hardening.HasWAFOrRateLimit && !headP.Hardening.HasWAFOrRateLimit {" \
+  "./cmd/latis" \
+  "-run" "TestCLIHardeningDiff"
+
+run_mutant \
+  "scanner-hardening-remediation-waf-guard" \
+  "internal/scanner/remediation_hardening.go" \
+  "if !headPosture.Hardening.HasWAFOrRateLimit {" \
+  "if false && !headPosture.Hardening.HasWAFOrRateLimit {" \
+  "./internal/scanner" \
+  "-run" "TestVerifyFileRemediation_HardeningFailClosed"
+
+run_mutant \
+  "probe-exposure-drift-private-guard" \
+  "internal/probe/exposure.go" \
+  "dt.DeclaredExposure == model.ExposurePrivate &&" \
+  "false && dt.DeclaredExposure == model.ExposurePrivate &&" \
+  "./internal/probe" \
+  "-run" "TestDiffExposurePure|TestLiveLoopbackExposureDriftPacks"
+
+run_mutant \
+  "scanner-waf-module-scoping-guard" \
+  "internal/scanner/rules_hardening_edge.go" \
+  "return path.Clean(path.Dir(filepath.ToSlash(relPath)))" \
+  "return path.Clean(\".\")" \
+  "./internal/scanner" \
+  "-run" "TestHardeningIssue1_WAFScopingAndConditionals"
+
+run_mutant \
+  "scanner-remediation-object-identity-guard" \
+  "internal/scanner/remediation_hardening.go" \
+  "if len(baseBytes) > 0 && hasTargetedHardeningRuleSet(ruleSet) {" \
+  "if false && len(baseBytes) > 0 && hasTargetedHardeningRuleSet(ruleSet) {" \
+  "./internal/scanner" \
+  "-run" "TestHardeningIssue2_PerObjectIdentityRemediation"
+
+run_mutant \
+  "probe-tls-cleartext-guard" \
+  "internal/probe/exposure.go" \
+  "((tcpConnected && cleartextObserved) ||" \
+  "((false && tcpConnected && cleartextObserved) ||" \
+  "./internal/probe" \
+  "-run" "TestLiveLoopbackCleartextDetection"
+
+run_mutant \
+  "fleet-pr-receipt-legacy-pack-guard" \
+  "internal/fleet/fleet.go" \
+  "return pr.Pack != \"\" &&" \
+  "return (true || pr.Pack != \"\") &&" \
+  "./internal/fleet" \
+  "-run" "TestFleetResumeLiveFreshnessAndPackBoundPRReceipts/legacy_unset_pack_pr_receipt_not_trusted_under_pqc_resume"
+
+run_mutant \
+  "fleet-pr-receipt-pack-guard" \
+  "internal/fleet/fleet.go" \
+  "effectivePack(pr.Pack) == effectivePack(wantPack) &&" \
+  "(true || effectivePack(pr.Pack) == effectivePack(wantPack)) &&" \
+  "./internal/fleet" \
+  "-run" "TestFleetResumeLiveFreshnessAndPackBoundPRReceipts/hardening_verified_pr_receipt_not_trusted_under_pack_all_after_scan_only_pass"
+
+run_mutant \
+  "fleet-resume-cache-pack-guard" \
+  "internal/fleet/fleet.go" \
+  "if effectivePack(prev.Pack) != wantPack {" \
+  "if false && effectivePack(prev.Pack) != wantPack {" \
+  "./internal/fleet" \
+  "-run" "TestResumeCacheInvalidationOnPackSwitch"
+
+run_mutant \
+  "fleet-upsert-pr-pack-branch-guard" \
+  "internal/fleet/checkpoint.go" \
+  "sameBranch = headMatches && baseMatches" \
+  "sameBranch = true || (headMatches && baseMatches)" \
+  "./internal/fleet" \
+  "-run" "TestFleetGatePRPackIsolationAndBudgetAccounting"
+
 elapsed_str="${SECONDS}s"
 
 echo ""

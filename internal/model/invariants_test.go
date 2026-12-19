@@ -115,6 +115,76 @@ func TestEnumIsValid(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("PackID", func(t *testing.T) {
+		t.Parallel()
+		for _, v := range []model.PackID{
+			model.PackPQC,
+			model.PackHardening,
+			model.PackAll,
+		} {
+			if !v.IsValid() {
+				t.Errorf("PackID(%q).IsValid() = false, want true", v)
+			}
+		}
+		for _, v := range []model.PackID{"", "PQC", "hardening+pqc", "unknown"} {
+			if v.IsValid() {
+				t.Errorf("PackID(%q).IsValid() = true, want false", v)
+			}
+		}
+	})
+
+	t.Run("ExposureClass", func(t *testing.T) {
+		t.Parallel()
+		for _, v := range []model.ExposureClass{
+			model.ExposureUnknown,
+			model.ExposurePublic,
+			model.ExposurePrivate,
+		} {
+			if !v.IsValid() {
+				t.Errorf("ExposureClass(%q).IsValid() = false, want true", v)
+			}
+		}
+		for _, v := range []model.ExposureClass{"", "PUBLIC", "internal", "external"} {
+			if v.IsValid() {
+				t.Errorf("ExposureClass(%q).IsValid() = true, want false", v)
+			}
+		}
+	})
+}
+
+func TestPackIDIncludes(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		pack   model.PackID
+		target model.PackID
+		want   bool
+	}{
+		{"", model.PackPQC, true},
+		{"", model.PackHardening, false},
+		{"", model.PackAll, false},
+		{"", "", false},
+		{model.PackPQC, model.PackPQC, true},
+		{model.PackPQC, model.PackHardening, false},
+		{model.PackPQC, model.PackAll, false},
+		{model.PackHardening, model.PackPQC, false},
+		{model.PackHardening, model.PackHardening, true},
+		{model.PackHardening, model.PackAll, false},
+		{model.PackAll, model.PackPQC, true},
+		{model.PackAll, model.PackHardening, true},
+		{model.PackAll, model.PackAll, true},
+		{model.PackAll, "", false},
+		{model.PackAll, model.PackID("bogus"), false},
+		{model.PackID("bogus"), model.PackPQC, false},
+		{model.PackID("bogus"), model.PackID("bogus"), false},
+	}
+
+	for _, tc := range cases {
+		if got := tc.pack.Includes(tc.target); got != tc.want {
+			t.Errorf("PackID(%q).Includes(%q) = %v, want %v", tc.pack, tc.target, got, tc.want)
+		}
+	}
 }
 
 func validFinding() model.Finding {
@@ -310,23 +380,26 @@ func TestScanResultValidateInvariants(t *testing.T) {
 
 	t.Run("valid scan result passes", func(t *testing.T) {
 		t.Parallel()
-		r := &model.ScanResult{
-			Repo:           ".",
-			Policy:         "nsa-hybrid-2026",
-			FilesScanned:   10,
-			CertsInspected: 2,
-			ActiveFindings: []model.Finding{validFinding()},
-			ExemptedCount:  1,
-			TestSuppressed: 3,
-			FeedbackMuted:  1,
-			AuditSkipped:   4,
-			Assets: []model.Asset{
-				validAsset("crypto/alg/1"),
-				validAsset("crypto/alg/2"),
-			},
-		}
-		if err := r.ValidateInvariants(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
+		for _, pack := range []model.PackID{"", model.PackPQC, model.PackHardening, model.PackAll} {
+			r := &model.ScanResult{
+				Repo:           ".",
+				Policy:         "nsa-hybrid-2026",
+				Pack:           pack,
+				FilesScanned:   10,
+				CertsInspected: 2,
+				ActiveFindings: []model.Finding{validFinding()},
+				ExemptedCount:  1,
+				TestSuppressed: 3,
+				FeedbackMuted:  1,
+				AuditSkipped:   4,
+				Assets: []model.Asset{
+					validAsset("crypto/alg/1"),
+					validAsset("crypto/alg/2"),
+				},
+			}
+			if err := r.ValidateInvariants(); err != nil {
+				t.Fatalf("pack=%q: unexpected error: %v", pack, err)
+			}
 		}
 	})
 
@@ -334,6 +407,10 @@ func TestScanResultValidateInvariants(t *testing.T) {
 		name   string
 		mutate func(*model.ScanResult)
 	}{
+		{
+			name:   "invalid non-empty Pack",
+			mutate: func(r *model.ScanResult) { r.Pack = model.PackID("bogus") },
+		},
 		{
 			name:   "negative FilesScanned",
 			mutate: func(r *model.ScanResult) { r.FilesScanned = -1 },
@@ -421,13 +498,16 @@ func TestDiffResultValidateInvariants(t *testing.T) {
 
 	t.Run("valid GatePass with zero regressions", func(t *testing.T) {
 		t.Parallel()
-		d := &model.DiffResult{
-			GateStatus:   model.GatePass,
-			Regressions:  nil,
-			CompatIssues: []model.Finding{validFinding()},
-		}
-		if err := d.ValidateInvariants(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
+		for _, pack := range []model.PackID{"", model.PackPQC, model.PackHardening, model.PackAll} {
+			d := &model.DiffResult{
+				Pack:         pack,
+				GateStatus:   model.GatePass,
+				Regressions:  nil,
+				CompatIssues: []model.Finding{validFinding()},
+			}
+			if err := d.ValidateInvariants(); err != nil {
+				t.Fatalf("pack=%q: unexpected error: %v", pack, err)
+			}
 		}
 	})
 
@@ -446,6 +526,13 @@ func TestDiffResultValidateInvariants(t *testing.T) {
 		name string
 		diff model.DiffResult
 	}{
+		{
+			name: "invalid non-empty Pack",
+			diff: model.DiffResult{
+				Pack:       model.PackID("bogus"),
+				GateStatus: model.GatePass,
+			},
+		},
 		{
 			name: "invalid GateStatus",
 			diff: model.DiffResult{

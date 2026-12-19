@@ -176,6 +176,28 @@ func LoadAuditState(repoRoot string) (*AuditStateLedger, error) {
 	return &ledger, nil
 }
 
+func marshalAuditStateLedger(l *AuditStateLedger) ([]byte, error) {
+	b, err := json.MarshalIndent(l, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	b = append(b, '\n')
+	if len(b) <= maxAuditStateBytes {
+		return b, nil
+	}
+	compact, err := json.Marshal(l)
+	if err != nil {
+		return nil, err
+	}
+	if len(compact)+1 <= maxAuditStateBytes {
+		return append(compact, '\n'), nil
+	}
+	if len(compact) <= maxAuditStateBytes {
+		return compact, nil
+	}
+	return nil, fmt.Errorf("audit state ledger exceeds maximum allowed size (%d bytes)", maxAuditStateBytes)
+}
+
 // Save writes the coverage ledger atomically to .latis/audit-state.json confined within repoRoot.
 func (l *AuditStateLedger) Save(repoRoot string) error {
 	if l == nil {
@@ -192,10 +214,9 @@ func (l *AuditStateLedger) Save(repoRoot string) error {
 	}
 	defer func() { _ = root.Close() }()
 
+	needMkdir := false
 	if dirInfo, statErr := root.Lstat(".latis"); errors.Is(statErr, os.ErrNotExist) {
-		if mkErr := root.Mkdir(".latis", 0o750); mkErr != nil {
-			return fmt.Errorf("create .latis dir: %w", mkErr)
-		}
+		needMkdir = true
 	} else if statErr != nil {
 		return fmt.Errorf("stat .latis dir: %w", statErr)
 	} else if !dirInfo.IsDir() {
@@ -203,12 +224,14 @@ func (l *AuditStateLedger) Save(repoRoot string) error {
 	}
 
 	const relPath = ".latis/audit-state.json"
-	if fileInfo, statErr := root.Lstat(relPath); statErr == nil {
-		if !fileInfo.Mode().IsRegular() {
-			return errors.New(".latis/audit-state.json must be a regular file (symlinks are not allowed)")
+	if !needMkdir {
+		if fileInfo, statErr := root.Lstat(relPath); statErr == nil {
+			if !fileInfo.Mode().IsRegular() {
+				return errors.New(".latis/audit-state.json must be a regular file (symlinks are not allowed)")
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return fmt.Errorf("stat audit state ledger: %w", statErr)
 		}
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return fmt.Errorf("stat audit state ledger: %w", statErr)
 	}
 
 	if l.Files == nil {
@@ -217,11 +240,15 @@ func (l *AuditStateLedger) Save(repoRoot string) error {
 	if l.Findings == nil {
 		l.Findings = map[model.Fingerprint]AuditFindingRecord{}
 	}
-	b, err := json.MarshalIndent(l, "", "  ")
+	b, err := marshalAuditStateLedger(l)
 	if err != nil {
 		return err
 	}
-	b = append(b, '\n')
+	if needMkdir {
+		if mkErr := root.Mkdir(".latis", 0o750); mkErr != nil {
+			return fmt.Errorf("create .latis dir: %w", mkErr)
+		}
+	}
 
 	var randBytes [8]byte
 	if _, randErr := rand.Read(randBytes[:]); randErr != nil {

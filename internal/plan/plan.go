@@ -15,11 +15,12 @@ type Scope string
 
 // Supported Scope values.
 const (
-	ScopeRepoRuntime Scope = "repo-runtime"
-	ScopeRepoKEX     Scope = "repo-kex"
-	ScopeCloudIaC    Scope = "cloud-iac"
-	ScopeRepoAuth    Scope = "repo-auth"
-	ScopeLiveInfra   Scope = "live-infra"
+	ScopeRepoRuntime   Scope = "repo-runtime"
+	ScopeRepoKEX       Scope = "repo-kex"
+	ScopeCloudIaC      Scope = "cloud-iac"
+	ScopeRepoAuth      Scope = "repo-auth"
+	ScopeRepoHardening Scope = "repo-hardening"
+	ScopeLiveInfra     Scope = "live-infra"
 )
 
 // Step describes one bounded, dependency-ordered remediation unit (a stacked PR or infra rollout step).
@@ -40,13 +41,14 @@ type Step struct {
 
 // Plan holds a deterministic wave-ordered remediation stack derived from a ScanResult.
 type Plan struct {
-	Repo          string `json:"repo"`
-	Policy        string `json:"policy"`
-	CommitSHA     string `json:"commit_sha,omitempty"`
-	BaseBranch    string `json:"base_branch"`
-	TotalFindings int    `json:"total_findings"`
-	TotalSteps    int    `json:"total_steps"`
-	Steps         []Step `json:"steps"`
+	Repo          string       `json:"repo"`
+	Policy        string       `json:"policy"`
+	Pack          model.PackID `json:"pack,omitempty"`
+	CommitSHA     string       `json:"commit_sha,omitempty"`
+	BaseBranch    string       `json:"base_branch"`
+	TotalFindings int          `json:"total_findings"`
+	TotalSteps    int          `json:"total_steps"`
+	Steps         []Step       `json:"steps"`
 }
 
 type bucketDef struct {
@@ -59,18 +61,22 @@ type bucketDef struct {
 
 var canonicalBuckets = []bucketDef{
 	{id: "w1-runtime-floors", wave: 1, scope: ScopeRepoRuntime, title: "Upgrade runtime, container, and dependency PQC floors", branch: "pqc/w1-runtime-floors"},
+	{id: "w1-harden-access", wave: 1, scope: ScopeRepoHardening, title: "Harden permissive ingress, wildcard IAM, and mTLS/auth controls", branch: "harden/w1-access-controls"},
 	{id: "w2-tls-go", wave: 2, scope: ScopeRepoKEX, title: "Upgrade Go TLS 1.3 and hybrid ML-KEM key exchange", branch: "pqc/w2-tls-go"},
 	{id: "w2-tls-proxy", wave: 2, scope: ScopeRepoKEX, title: "Upgrade proxy and server TLS 1.3 ML-KEM key exchange", branch: "pqc/w2-tls-proxy"},
 	{id: "w2-ssh-kex", wave: 2, scope: ScopeRepoKEX, title: "Upgrade OpenSSH KexAlgorithms to ML-KEM hybrid", branch: "pqc/w2-ssh-kex"},
 	{id: "w2-cloud-iac", wave: 2, scope: ScopeCloudIaC, title: "Pin cloud and Kubernetes IaC TLS listeners to PQC policies", branch: "pqc/w2-cloud-iac"},
 	{id: "w2-live-tls", wave: 2, scope: ScopeLiveInfra, title: "Enable TLS 1.3 ML-KEM hybrid KEX on live TLS endpoints"},
 	{id: "w2-live-ssh", wave: 2, scope: ScopeLiveInfra, title: "Enable ML-KEM hybrid KEX on live SSH endpoints"},
+	{id: "w2-harden-edge", wave: 2, scope: ScopeRepoHardening, title: "Enforce edge WAF and rate-limiting controls", branch: "harden/w2-edge-waf-ratelimit"},
+	{id: "w2-harden-api-schema", wave: 2, scope: ScopeRepoHardening, title: "Enforce strict OpenAPI schema, authentication, and HTTPS transport", branch: "harden/w2-api-schema"},
 	{id: "w3-repo-certs", wave: 3, scope: ScopeRepoAuth, title: "Rotate quantum-vulnerable repository certificates", branch: "pqc/w3-repo-certs"},
 	{id: "w3-ssh-auth", wave: 3, scope: ScopeRepoAuth, title: "Harden OpenSSH host and user key algorithms", branch: "pqc/w3-ssh-auth"},
 	{id: "w3-app-asym", wave: 3, scope: ScopeRepoAuth, title: "Migrate classical asymmetric application cryptography", branch: "pqc/w3-app-asym"},
 	{id: "w3-live-certs", wave: 3, scope: ScopeLiveInfra, title: "Rotate quantum-vulnerable certificates on live TLS endpoints"},
 	{id: "w3-live-ssh-auth", wave: 3, scope: ScopeLiveInfra, title: "Harden host key algorithms on live SSH endpoints"},
 	{id: "w3-live-jwks", wave: 3, scope: ScopeLiveInfra, title: "Rotate classical signing keys on live JWKS and OIDC endpoints"},
+	{id: "w3-live-exposure-drift", wave: 3, scope: ScopeLiveInfra, title: "Resolve live network exposure drift against declared IaC/proxy posture"},
 }
 
 // Build constructs a deterministic, dependency-ordered remediation plan from a ScanResult.
@@ -81,6 +87,7 @@ func Build(res *model.ScanResult, baseBranch string) *Plan {
 	out := &Plan{
 		Repo:       res.Repo,
 		Policy:     res.Policy,
+		Pack:       res.Pack,
 		CommitSHA:  res.CommitSHA,
 		BaseBranch: baseBranch,
 		Steps:      []Step{},
@@ -107,6 +114,7 @@ func Build(res *model.ScanResult, baseBranch string) *Plan {
 	}
 
 	wave1Present := len(grouped["w1-runtime-floors"]) > 0
+	hardenAccessPresent := len(grouped["w1-harden-access"]) > 0
 	sshKexPresent := len(grouped["w2-ssh-kex"]) > 0
 	liveTLSPresent := len(grouped["w2-live-tls"]) > 0
 	liveSSHPresent := len(grouped["w2-live-ssh"]) > 0
@@ -136,7 +144,7 @@ func Build(res *model.ScanResult, baseBranch string) *Plan {
 
 		files := uniqueFiles(findings)
 		rules := uniqueRules(findings)
-		deps := computeDeps(def.id, wave1Present, sshKexPresent, liveTLSPresent, liveSSHPresent)
+		deps := computeDeps(def.id, wave1Present, hardenAccessPresent, sshKexPresent, liveTLSPresent, liveSSHPresent)
 
 		stepBase := ""
 		if def.scope != ScopeLiveInfra {
@@ -161,7 +169,7 @@ func Build(res *model.ScanResult, baseBranch string) *Plan {
 			Rules:        rules,
 			FindingCount: len(findings),
 			Findings:     findings,
-			VerifyCmds:   buildVerifyCmds(def.id, def.scope, stepBase, files),
+			VerifyCmds:   buildVerifyCmds(def.id, def.scope, stepBase, files, res.Pack),
 		}
 		out.Steps = append(out.Steps, step)
 		out.TotalFindings += len(findings)
@@ -174,9 +182,21 @@ func Build(res *model.ScanResult, baseBranch string) *Plan {
 // RenderMarkdown formats a Plan as an actionable stacked-PR and infra rollout checklist.
 func RenderMarkdown(p *Plan) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# Latis PQC Remediation Plan\n\n")
+	title := "PQC Remediation Plan"
+	switch p.Pack {
+	case model.PackPQC:
+		title = "PQC Remediation Plan"
+	case model.PackHardening:
+		title = "Security Hardening Remediation Plan"
+	case model.PackAll:
+		title = "PQC & Hardening Remediation Plan"
+	}
+	fmt.Fprintf(&b, "# Latis %s\n\n", title)
 	fmt.Fprintf(&b, "- Target: `%s`\n", p.Repo)
 	fmt.Fprintf(&b, "- Policy: `%s`\n", p.Policy)
+	if p.Pack == model.PackHardening || p.Pack == model.PackAll {
+		fmt.Fprintf(&b, "- Pack: `%s`\n", p.Pack)
+	}
 	fmt.Fprintf(&b, "- Base branch: `%s`\n", p.BaseBranch)
 	fmt.Fprintf(&b, "- Planned steps: %d (%d actionable findings)\n\n", p.TotalSteps, p.TotalFindings)
 
@@ -273,17 +293,29 @@ func classifyFinding(f model.Finding, hasRuntimeWave bool) string {
 			return "w3-live-jwks"
 		}
 		return "w3-app-asym"
+	case policy.RuleHardeningAccess:
+		return "w1-harden-access"
+	case policy.RuleHardeningWAF:
+		return "w2-harden-edge"
+	case policy.RuleHardeningAPISchema:
+		return "w2-harden-api-schema"
+	case policy.RuleHardeningExposureDrift:
+		return "w3-live-exposure-drift"
 	default:
 		return "w3-app-asym"
 	}
 }
 
-func computeDeps(id string, wave1Present, sshKexPresent, liveTLSPresent, liveSSHPresent bool) []string {
+func computeDeps(id string, wave1Present, hardenAccessPresent, sshKexPresent, liveTLSPresent, liveSSHPresent bool) []string {
 	deps := []string{}
 	switch id {
 	case "w2-tls-go", "w2-tls-proxy", "w3-repo-certs", "w3-app-asym":
 		if wave1Present {
 			deps = append(deps, "w1-runtime-floors")
+		}
+	case "w2-harden-edge", "w2-harden-api-schema":
+		if hardenAccessPresent {
+			deps = append(deps, "w1-harden-access")
 		}
 	case "w3-ssh-auth":
 		if sshKexPresent {
@@ -301,15 +333,58 @@ func computeDeps(id string, wave1Present, sshKexPresent, liveTLSPresent, liveSSH
 	return deps
 }
 
-func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string) []string {
+func allLiveProbeURIs(files []string) bool {
+	if len(files) == 0 {
+		return false
+	}
+	for _, f := range files {
+		if !strings.HasPrefix(f, "tls://") &&
+			!strings.HasPrefix(f, "ssh://") &&
+			!strings.HasPrefix(f, "jwks://") &&
+			!strings.HasPrefix(f, "oidc://") {
+			return false
+		}
+	}
+	return true
+}
+
+func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string, pack model.PackID) []string {
 	if scope == ScopeLiveInfra {
+		if id == "w3-live-exposure-drift" {
+			if allLiveProbeURIs(files) {
+				quoted := make([]string, 0, len(files))
+				for _, f := range files {
+					quoted = append(quoted, shellQuoteIfNeeded(f))
+				}
+				return []string{fmt.Sprintf("latis probe %s --pack hardening --fail-on-error", strings.Join(quoted, " "))}
+			}
+			return []string{"latis probe --discover . --pack hardening --fail-on-error"}
+		}
 		quoted := make([]string, 0, len(files))
 		for _, f := range files {
 			quoted = append(quoted, shellQuoteIfNeeded(f))
 		}
 		return []string{fmt.Sprintf("latis probe %s --fail-on-error", strings.Join(quoted, " "))}
 	}
-	diffCmd := fmt.Sprintf("latis diff . --range %s..HEAD --fail-on-compat", baseBranch)
+	rangeArg := shellQuoteIfNeeded(baseBranch + "..HEAD")
+	if scope == ScopeRepoHardening {
+		if pack == model.PackAll {
+			return []string{
+				fmt.Sprintf("latis diff . --range %s --pack all --fail-on-compat", rangeArg),
+				"latis scan . --pack all --fail-on-error",
+			}
+		}
+		return []string{
+			fmt.Sprintf("latis diff . --range %s --pack hardening", rangeArg),
+			"latis scan . --pack hardening --fail-on-error",
+		}
+	}
+	diffCmd := fmt.Sprintf("latis diff . --range %s --fail-on-compat", rangeArg)
+	scanCmd := "latis scan . --fail-on-error"
+	if pack == model.PackAll {
+		diffCmd = fmt.Sprintf("latis diff . --range %s --pack all --fail-on-compat", rangeArg)
+		scanCmd = "latis scan . --pack all --fail-on-error"
+	}
 	switch id {
 	case "w1-runtime-floors":
 		cmds := []string{diffCmd}
@@ -350,10 +425,10 @@ func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string) 
 				cmds = append(cmds, fmt.Sprintf("latis verify --sshd-config %s", shellQuoteIfNeeded(f)))
 			}
 		}
-		cmds = append(cmds, diffCmd, "latis scan . --fail-on-error")
+		cmds = append(cmds, diffCmd, scanCmd)
 		return cmds
 	default:
-		return []string{diffCmd, "latis scan . --fail-on-error"}
+		return []string{diffCmd, scanCmd}
 	}
 }
 

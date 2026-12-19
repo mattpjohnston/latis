@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/mattpjohnston/latis/internal/gitutil"
+	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
 )
 
@@ -71,9 +72,11 @@ func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep S
 		}
 	}
 
+	titlePrefix, remediationLabel := prCopyForStep(step)
+
 	var body strings.Builder
 	fmt.Fprintf(&body, "## Summary\n\n")
-	fmt.Fprintf(&body, "Autonomous Latis post-quantum remediation for wave %d step `%s`.\n\n", step.Wave, step.ID)
+	fmt.Fprintf(&body, "Autonomous Latis %s for wave %d step `%s`.\n\n", remediationLabel, step.Wave, step.ID)
 	fmt.Fprintf(&body, "- Branch: `%s`\n", step.Branch)
 	fmt.Fprintf(&body, "- Base branch: `%s`\n", step.BaseBranch)
 	fmt.Fprintf(&body, "- Verified commit: `%s`\n", rep.CommitSHA)
@@ -88,18 +91,53 @@ func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep S
 		fmt.Fprintf(&body, "- `%s`: %s\n", chk.Name, verdict)
 	}
 
-	title := fmt.Sprintf("pqc(wave-%d): %s", step.Wave, step.Title)
+	title := fmt.Sprintf("%s(wave-%d): %s", titlePrefix, step.Wave, step.Title)
 	return runGHPRCreate(ctx, repoRoot, step.BaseBranch, step.Branch, title, body.String(), step.ID)
 }
 
-func openGatePullRequest(ctx context.Context, repoRoot, baseBranch, gateBranch, gateCommitSHA string, files []string) (string, error) {
+func prCopyForStep(step plan.Step) (titlePrefix, remediationLabel string) {
+	pack := prPackForStep(step)
+	switch pack {
+	case model.PackHardening:
+		return "harden", "security hardening remediation"
+	case model.PackAll:
+		return "security", "post-quantum and security hardening remediation"
+	default:
+		return "pqc", "post-quantum remediation"
+	}
+}
+
+func prPackForStep(step plan.Step) model.PackID {
+	needPQC, needHardening := stepRequiredPacks(step)
+	switch {
+	case needHardening && needPQC:
+		return model.PackAll
+	case needHardening:
+		return model.PackHardening
+	case needPQC:
+		return model.PackPQC
+	}
+	switch {
+	case strings.HasPrefix(step.Branch, "harden/"):
+		return model.PackHardening
+	case strings.HasPrefix(step.Branch, "security/"):
+		return model.PackAll
+	default:
+		return model.PackPQC
+	}
+}
+
+func openGatePullRequest(ctx context.Context, repoRoot, baseBranch, gateBranch, gateCommitSHA, title string, files []string) (string, error) {
 	if gitHasRemote(ctx, repoRoot, "origin") {
 		if pushErr := gitPushCommitRef(ctx, repoRoot, "origin", gateCommitSHA, gateBranch); pushErr != nil {
 			return "", fmt.Errorf("push gate branch %s before gh pr create: %w", gateBranch, pushErr)
 		}
 	}
-	body := fmt.Sprintf("Installs the Latis post-quantum PR downgrade gate via `latis init`.\n\nFiles:\n- %s\n", strings.Join(files, "\n- "))
-	return runGHPRCreate(ctx, repoRoot, baseBranch, gateBranch, "ci: install Latis PQC downgrade gate", body, gateBranch)
+	if strings.TrimSpace(title) == "" {
+		title = "ci: install Latis PQC downgrade gate"
+	}
+	body := fmt.Sprintf("Installs the Latis PR downgrade gate via `latis init`.\n\nFiles:\n- %s\n", strings.Join(files, "\n- "))
+	return runGHPRCreate(ctx, repoRoot, baseBranch, gateBranch, title, body, gateBranch)
 }
 
 func runGHPRCreate(ctx context.Context, repoRoot, base, head, title, body, label string) (string, error) {

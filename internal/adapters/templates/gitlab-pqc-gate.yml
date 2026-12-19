@@ -3,7 +3,7 @@ latis-pqc-gate:
   stage: test
   variables:
     LATIS_REPO: __LATIS_REPO__
-    LATIS_VERSION: __LATIS_VERSION__
+    LATIS_VERSION: "__LATIS_VERSION__"
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
   script:
@@ -16,7 +16,7 @@ latis-pqc-gate:
     - tar -xzf "${ARCHIVE}" latis
     - install -m 0755 latis /usr/local/bin/latis
     - git fetch origin "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
-    - latis diff . --range "origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}..HEAD" --sarif latis-mr.sarif --fail-on-compat
+    - latis diff . --range "origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}..HEAD" --sarif latis-mr.sarif __LATIS_DIFF_FLAGS__
   artifacts:
     when: always
     paths:

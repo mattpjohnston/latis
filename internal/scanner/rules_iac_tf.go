@@ -2,6 +2,8 @@ package scanner
 
 import (
 	"fmt"
+	"math"
+	"math/big"
 	"strconv"
 	"strings"
 
@@ -424,67 +426,174 @@ func hclUnescapeQuoted(s string) (string, bool) {
 	return out.String(), true
 }
 
-func hclEvalStaticNumber(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (float64, bool) {
+const (
+	maxHCLStaticArithDepth = 64
+	maxHCLStaticRatBits    = 1024
+)
+
+func hclRatWithinBitLimit(r *big.Rat) bool {
+	return r != nil && r.Num().BitLen() <= maxHCLStaticRatBits && r.Denom().BitLen() <= maxHCLStaticRatBits
+}
+
+func hclParseStaticRatLit(raw string) (*big.Rat, bool) {
+	lit := strings.TrimSpace(raw)
+	if lit == "" || len(lit) > 256 {
+		return nil, false
+	}
+	expIdx := -1
+	for i := 0; i < len(lit); i++ {
+		c := lit[i]
+		switch {
+		case c >= '0' && c <= '9', c == '.':
+		case c == 'e' || c == 'E':
+			if expIdx >= 0 {
+				return nil, false
+			}
+			expIdx = i
+		case c == '+' || c == '-':
+			if i != 0 && i != expIdx+1 {
+				return nil, false
+			}
+		default:
+			return nil, false
+		}
+	}
+	if expIdx >= 0 {
+		expStr := lit[expIdx+1:]
+		if expStr == "" {
+			return nil, false
+		}
+		exp, err := strconv.Atoi(expStr)
+		if err != nil || exp < -320 || exp > 320 {
+			return nil, false
+		}
+	}
+	r, ok := new(big.Rat).SetString(lit)
+	if !ok || !hclRatWithinBitLimit(r) {
+		return nil, false
+	}
+	return r, true
+}
+
+func hclEvalStaticRat(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, depth int) (*big.Rat, bool) {
+	if depth > maxHCLStaticArithDepth {
+		return nil, false
+	}
 	n = hclUnwrapExpr(n, lang)
 	if n == nil || n.HasError() {
-		return 0, false
+		return nil, false
 	}
 	switch n.Type(lang) {
 	case "literal_value":
 		if n.NamedChildCount() == 1 && n.NamedChild(0).Type(lang) == "numeric_lit" {
-			v, err := strconv.ParseFloat(strings.TrimSpace(n.NamedChild(0).Text(src)), 64)
-			return v, err == nil
+			return hclParseStaticRatLit(n.NamedChild(0).Text(src))
 		}
 	case "numeric_lit":
-		v, err := strconv.ParseFloat(strings.TrimSpace(n.Text(src)), 64)
-		return v, err == nil
+		return hclParseStaticRatLit(n.Text(src))
 	case "operation":
 		if n.NamedChildCount() == 1 {
-			return hclEvalStaticNumber(n.NamedChild(0), lang, src)
+			return hclEvalStaticRat(n.NamedChild(0), lang, src, depth+1)
 		}
 	case "unary_operation":
 		if n.ChildCount() >= 2 && n.NamedChildCount() == 1 {
 			op := strings.TrimSpace(n.Child(0).Text(src))
-			v, ok := hclEvalStaticNumber(n.NamedChild(0), lang, src)
+			v, ok := hclEvalStaticRat(n.NamedChild(0), lang, src, depth+1)
 			if !ok {
-				return 0, false
+				return nil, false
 			}
 			switch op {
 			case "-":
-				return -v, true
+				res := new(big.Rat).Neg(v)
+				if !hclRatWithinBitLimit(res) {
+					return nil, false
+				}
+				return res, true
 			case "+":
 				return v, true
 			}
 		}
 	case "binary_operation":
 		if n.NamedChildCount() == 2 {
-			lhs, okL := hclEvalStaticNumber(n.NamedChild(0), lang, src)
-			rhs, okR := hclEvalStaticNumber(n.NamedChild(1), lang, src)
+			lhs, okL := hclEvalStaticRat(n.NamedChild(0), lang, src, depth+1)
+			rhs, okR := hclEvalStaticRat(n.NamedChild(1), lang, src, depth+1)
 			if !okL || !okR {
-				return 0, false
+				return nil, false
 			}
 			for i := 0; i < n.ChildCount(); i++ {
 				ch := n.Child(i)
 				if ch.IsNamed() {
 					continue
 				}
+				var res *big.Rat
 				switch strings.TrimSpace(ch.Text(src)) {
 				case "+":
-					return lhs + rhs, true
+					res = new(big.Rat).Add(lhs, rhs)
 				case "-":
-					return lhs - rhs, true
+					res = new(big.Rat).Sub(lhs, rhs)
 				case "*":
-					return lhs * rhs, true
+					res = new(big.Rat).Mul(lhs, rhs)
 				case "/":
-					if rhs == 0 {
-						return 0, false
+					if rhs.Sign() == 0 {
+						return nil, false
 					}
-					return lhs / rhs, true
+					res = new(big.Rat).Quo(lhs, rhs)
+				case "%":
+					if rhs.Sign() == 0 {
+						return nil, false
+					}
+					qRat := new(big.Rat).Quo(lhs, rhs)
+					qInt := new(big.Int).Quo(qRat.Num(), qRat.Denom())
+					prod := new(big.Rat).Mul(new(big.Rat).SetInt(qInt), rhs)
+					res = new(big.Rat).Sub(lhs, prod)
+				default:
+					continue
 				}
+				if !hclRatWithinBitLimit(res) {
+					return nil, false
+				}
+				return res, true
 			}
 		}
 	}
-	return 0, false
+	return nil, false
+}
+
+func hclEvalStaticNumber(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (float64, bool) {
+	r, ok := hclEvalStaticRat(n, lang, src, 0)
+	if !ok {
+		return 0, false
+	}
+	if r.IsInt() {
+		num := r.Num()
+		if num.BitLen() > 53 || !num.IsInt64() {
+			return 0, false
+		}
+		return float64(num.Int64()), true
+	}
+	f, _ := r.Float64()
+	if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) == f {
+		return 0, false
+	}
+	if (r.Sign() > 0 && f <= 0) || (r.Sign() < 0 && f >= 0) {
+		return 0, false
+	}
+	return f, true
+}
+
+func hclEvalStaticInt(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (int, bool) {
+	r, ok := hclEvalStaticRat(n, lang, src, 0)
+	if !ok || !r.IsInt() {
+		return 0, false
+	}
+	num := r.Num()
+	if !num.IsInt64() {
+		return 0, false
+	}
+	iv := num.Int64()
+	if iv < math.MinInt || iv > math.MaxInt {
+		return 0, false
+	}
+	return int(iv), true
 }
 
 func emitTFKMSSpec(relPath string, lineNo int, spec string, origLines []string, pol policy.Policy, fp *model.FilePosture, assets *[]model.Asset, isTest bool, allowPositive bool) {

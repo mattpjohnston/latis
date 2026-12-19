@@ -76,6 +76,26 @@ func (k FindingSubkind) IsValid() bool {
 	}
 }
 
+// IsValid reports whether p is a defined PackID enum value.
+func (p PackID) IsValid() bool {
+	switch p {
+	case PackPQC, PackHardening, PackAll:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValid reports whether e is a defined ExposureClass enum value.
+func (e ExposureClass) IsValid() bool {
+	switch e {
+	case ExposureUnknown, ExposurePublic, ExposurePrivate:
+		return true
+	default:
+		return false
+	}
+}
+
 // ValidateInvariants checks runtime domain invariants on a Finding.
 func (f Finding) ValidateInvariants() error {
 	if strings.TrimSpace(string(f.RuleID)) == "" {
@@ -148,6 +168,9 @@ func (r *ScanResult) ValidateInvariants() error {
 	if r == nil {
 		return errors.New("scan result invariant violated: nil ScanResult")
 	}
+	if r.Pack != "" && !r.Pack.IsValid() {
+		return fmt.Errorf("scan result invariant violated: invalid pack %q", r.Pack)
+	}
 	if r.FilesScanned < 0 || r.CertsInspected < 0 || r.ExemptedCount < 0 || r.TestSuppressed < 0 || r.FeedbackMuted < 0 || r.AuditSkipped < 0 {
 		return errors.New("scan result invariant violated: negative counter")
 	}
@@ -176,6 +199,9 @@ func (r *ScanResult) ValidateInvariants() error {
 func (d *DiffResult) ValidateInvariants() error {
 	if d == nil {
 		return errors.New("diff result invariant violated: nil DiffResult")
+	}
+	if d.Pack != "" && !d.Pack.IsValid() {
+		return fmt.Errorf("diff result invariant violated: invalid pack %q", d.Pack)
 	}
 	if !d.GateStatus.IsValid() {
 		return fmt.Errorf("diff result invariant violated: invalid gate_status %q", d.GateStatus)

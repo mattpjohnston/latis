@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"context"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -24,10 +25,31 @@ var (
 	reExemptMarker = regexp.MustCompile(`(?i)(?:pqc|latis)-exempt\s*:`)
 )
 
+// IsIgnoredPath reports whether rel lies under any directory skipped by ScanRepo
+// (.git, node_modules, vendor, .venv, dist, build, target, .latis).
+func IsIgnoredPath(rel string) bool {
+	cleaned := strings.TrimPrefix(filepath.ToSlash(rel), "./")
+	for _, seg := range strings.Split(cleaned, "/") {
+		if skipDirs[seg] {
+			return true
+		}
+	}
+	return false
+}
+
 // HasExemptionMarker reports whether line contains any inline Latis/PQC exemption marker,
 // including bare markers without a note.
 func HasExemptionMarker(line string) bool {
 	return reExemptMarker.MatchString(line)
+}
+
+// NeutralizeExemptionMarkers rewrites inline Latis/PQC exemption markers in data so callers can
+// re-evaluate underlying findings without altering line numbers.
+func NeutralizeExemptionMarkers(data []byte) ([]byte, bool) {
+	if !reExemptMarker.Match(data) {
+		return data, false
+	}
+	return reExemptMarker.ReplaceAll(data, []byte("latis-exempt-checked:")), true
 }
 
 // ScanOptions configures optional audit-state coverage ledger reuse and persistence.
@@ -44,6 +66,9 @@ func ScanRepo(ctx context.Context, repoRoot string, pol policy.Policy) (*model.S
 // ScanRepoWithOptions reads a repository through a symlink-confined os.Root and evaluates PQC posture,
 // optionally reusing and/or updating the .latis/audit-state.json coverage ledger.
 func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy, opts ScanOptions) (*model.ScanResult, error) {
+	if pol.Pack != "" && !pol.Pack.IsValid() {
+		return nil, fmt.Errorf("unknown rule pack %q (valid: %s, %s, %s)", pol.Pack, model.PackPQC, model.PackHardening, model.PackAll)
+	}
 	start := time.Now()
 	absRoot, err := filepath.Abs(repoRoot)
 	if err != nil {
@@ -131,7 +156,7 @@ func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy
 			f.EvidenceSource = ""
 			staticFindings = append(staticFindings, f)
 		}
-		auditLedger.RecordFindings(staticFindings, string(pol.Profile), res.CommitSHA, now)
+		auditLedger.RecordFindings(staticFindings, pol.AuditScopeKey(), res.CommitSHA, now)
 		if saveErr := auditLedger.Save(absRoot); saveErr != nil {
 			return nil, saveErr
 		}
@@ -183,6 +208,15 @@ func evaluateFilesWithAuditState(
 		scannedMeta = make([]scannedFileMeta, 0, len(paths))
 	}
 	policyName := string(pol.Profile)
+	auditScope := pol.AuditScopeKey()
+	pack := pol.EffectivePack()
+	runPQC := pack.Includes(model.PackPQC)
+	runHardening := pack.Includes(model.PackHardening)
+
+	var wafIdx *hardeningWAFIndex
+	if runHardening {
+		wafIdx = collectRepoWAFAssociations(files)
+	}
 
 	for _, rel := range paths {
 		data := files[rel]
@@ -191,13 +225,14 @@ func evaluateFilesWithAuditState(
 			sha = policy.ContentSHA256(data)
 		}
 		sshPath := isSSHConfigPath(rel)
-		if opts.UseAuditState && !sshPath && auditLedger.CanSkipCleanFile(rel, sha, policyName) {
+		hasHardeningCross := runHardening && wafIdx.fileHasCrossSignal(rel)
+		if opts.UseAuditState && !sshPath && !hasHardeningCross && auditLedger.CanSkipCleanFile(rel, sha, auditScope) {
 			auditSkipped++
 			continue
 		}
 
 		var fileAssets []model.Asset
-		fp, cCount := ScanFileBytesWithTree(rel, data, pol, &fileAssets, sshTree)
+		fp, cCount := scanFileBytesWithContext(rel, data, pol, &fileAssets, sshTree, wafIdx)
 		certsInspected += cCount
 		postures = append(postures, fp)
 		assets = append(assets, fileAssets...)
@@ -209,12 +244,14 @@ func evaluateFilesWithAuditState(
 				sha256:              sha,
 				rawFindingCount:     len(fp.Findings),
 				assetCount:          len(fileAssets),
-				hasCrossFileSignals: fp.Needs != 0 || fp.Pins != 0 || fp.SSH.HasInclude || sshPath,
+				hasCrossFileSignals: fp.Needs != 0 || fp.Pins != 0 || fp.SSH.HasInclude || sshPath || hasHardeningCross,
 			})
 		}
 	}
 
-	allFindings = append(allFindings, CheckCrossFileCompat(postures)...)
+	if runPQC {
+		allFindings = append(allFindings, CheckCrossFileCompat(postures)...)
+	}
 
 	type findingKey struct {
 		rule model.RuleID
@@ -291,7 +328,7 @@ func evaluateFilesWithAuditState(
 			fileRecords = append(fileRecords, policy.AuditedFileRecord{
 				File:                m.rel,
 				ContentSHA256:       m.sha256,
-				Policy:              policyName,
+				Policy:              auditScope,
 				Clean:               m.rawFindingCount == 0 && activeCount == 0,
 				FindingCount:        activeCount,
 				AssetCount:          m.assetCount,
@@ -304,6 +341,7 @@ func evaluateFilesWithAuditState(
 	return &model.ScanResult{
 		Repo:           repoLabel,
 		Policy:         policyName,
+		Pack:           pack,
 		FilesScanned:   len(paths) - auditSkipped,
 		CertsInspected: certsInspected,
 		ActiveFindings: active,
@@ -323,48 +361,102 @@ func ScanFileBytes(relPath string, data []byte, pol policy.Policy, assets *[]mod
 // ScanFileBytesWithTree evaluates a file's contents in memory and, when sshTree is non-nil,
 // resolves OpenSSH Include directives strictly within that verified tree.
 func ScanFileBytesWithTree(relPath string, data []byte, pol policy.Policy, assets *[]model.Asset, sshTree SSHFileTree) (model.FilePosture, int) {
+	return scanFileBytesWithContext(relPath, data, pol, assets, sshTree, nil)
+}
+
+// ScanFileBytesInModule evaluates relPath using moduleFiles to build the module-scoped
+// Terraform WAF/throttling association index when hardening rules are active.
+func ScanFileBytesInModule(relPath string, moduleFiles map[string][]byte, pol policy.Policy, assets *[]model.Asset) (model.FilePosture, int) {
+	var wafIdx *hardeningWAFIndex
+	if pol.EffectivePack().Includes(model.PackHardening) && len(moduleFiles) > 0 {
+		wafIdx = collectRepoWAFAssociations(moduleFiles)
+	}
+	data := moduleFiles[filepath.ToSlash(relPath)]
+	return scanFileBytesWithContext(relPath, data, pol, assets, nil, wafIdx)
+}
+
+// ScanModuleFiles evaluates every file in moduleFiles while building the module-scoped
+// Terraform WAF/throttling association index once (O(N) per directory instead of O(N^2)).
+func ScanModuleFiles(moduleFiles map[string][]byte, pol policy.Policy) map[string]model.FilePosture {
+	out := make(map[string]model.FilePosture, len(moduleFiles))
+	if len(moduleFiles) == 0 {
+		return out
+	}
+	var wafIdx *hardeningWAFIndex
+	if pol.EffectivePack().Includes(model.PackHardening) {
+		wafIdx = collectRepoWAFAssociations(moduleFiles)
+	}
+	paths := make([]string, 0, len(moduleFiles))
+	for p := range moduleFiles {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		var assets []model.Asset
+		fp, _ := scanFileBytesWithContext(p, moduleFiles[p], pol, &assets, nil, wafIdx)
+		out[p] = fp
+	}
+	return out
+}
+
+func scanFileBytesWithContext(relPath string, data []byte, pol policy.Policy, assets *[]model.Asset, sshTree SSHFileTree, wafIdx *hardeningWAFIndex) (model.FilePosture, int) {
 	relPath = filepath.ToSlash(relPath)
 	fp := model.FilePosture{File: relPath}
 	ext := strings.ToLower(filepath.Ext(relPath))
+	pack := pol.EffectivePack()
 
 	if ext == ".pem" || ext == ".crt" || ext == ".cer" {
-		c := scanCertFile(relPath, data, pol, &fp, assets)
-		return fp, c
+		if pack.Includes(model.PackPQC) {
+			return fp, scanCertFile(relPath, data, pol, &fp, assets)
+		}
+		return fp, 0
+	}
+
+	runPQC := pack.Includes(model.PackPQC)
+	runHardening := pack.Includes(model.PackHardening)
+	if !runPQC && !runHardening {
+		return fp, 0
 	}
 
 	content := string(data)
 	lines := strings.Split(content, "\n")
 
-	if isProxyConfigPath(relPath) {
-		scanProxyTLSConfig(relPath, data, lines, &fp, assets)
-	}
-	if isSSHConfigPath(relPath) {
-		var sshAssets []model.Asset
-		sshFP := model.FilePosture{File: relPath}
-		scanSSHConfig(relPath, lines, pol, &sshFP, &sshAssets)
-		if sshFP.SSH.HasInclude && sshTree != nil {
-			if resolved, resErr := ResolveSSHConfig(relPath, data, sshTree); resErr == nil {
-				var resolvedAssets []model.Asset
-				effFP := ScanResolvedSSHConfig(resolved, pol, &resolvedAssets)
-				sshFP.SSH = effFP.SSH
-				sshFP.Needs |= effFP.Needs
-				sshFP.Findings = effFP.Findings
-				sshAssets = resolvedAssets
+	if runPQC {
+		if isProxyConfigPath(relPath) {
+			scanProxyTLSConfig(relPath, data, lines, &fp, assets)
+		}
+		if isSSHConfigPath(relPath) {
+			var sshAssets []model.Asset
+			sshFP := model.FilePosture{File: relPath}
+			scanSSHConfig(relPath, lines, pol, &sshFP, &sshAssets)
+			if sshFP.SSH.HasInclude && sshTree != nil {
+				if resolved, resErr := ResolveSSHConfig(relPath, data, sshTree); resErr == nil {
+					var resolvedAssets []model.Asset
+					effFP := ScanResolvedSSHConfig(resolved, pol, &resolvedAssets)
+					sshFP.SSH = effFP.SSH
+					sshFP.Needs |= effFP.Needs
+					sshFP.Findings = effFP.Findings
+					sshAssets = resolvedAssets
+				}
+			}
+			fp.SSH = sshFP.SSH
+			fp.Needs |= sshFP.Needs
+			fp.Findings = append(fp.Findings, sshFP.Findings...)
+			if assets != nil {
+				*assets = append(*assets, sshAssets...)
 			}
 		}
-		fp.SSH = sshFP.SSH
-		fp.Needs |= sshFP.Needs
-		fp.Findings = append(fp.Findings, sshFP.Findings...)
-		if assets != nil {
-			*assets = append(*assets, sshAssets...)
+		if ext == ".go" {
+			scanGoFile(relPath, content, lines, pol, &fp, assets)
 		}
+		scanAppSource(relPath, data, lines, pol, &fp, assets)
+		scanRuntimeManifest(relPath, lines, pol, &fp)
+		scanIaCAndK8s(relPath, data, lines, pol, &fp, assets)
 	}
-	if ext == ".go" {
-		scanGoFile(relPath, content, lines, pol, &fp, assets)
+
+	if runHardening {
+		scanHardeningFile(relPath, data, lines, pol, &fp, wafIdx)
 	}
-	scanAppSource(relPath, data, lines, pol, &fp, assets)
-	scanRuntimeManifest(relPath, lines, pol, &fp)
-	scanIaCAndK8s(relPath, data, lines, pol, &fp, assets)
 
 	return fp, 0
 }

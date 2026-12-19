@@ -18,9 +18,151 @@ import (
 	"github.com/mattpjohnston/latis/internal/scanner"
 )
 
+var canonicalRulePacks = func() map[model.RuleID]model.PackID {
+	rules := policy.Rules()
+	m := make(map[model.RuleID]model.PackID, len(rules))
+	for _, r := range rules {
+		m[r.ID] = r.Pack
+	}
+	return m
+}()
+
+func stepRequiredPacks(step plan.Step) (needPQC, needHardening bool) {
+	switch step.Scope {
+	case plan.ScopeRepoHardening:
+		needHardening = true
+	case plan.ScopeRepoRuntime, plan.ScopeRepoKEX, plan.ScopeCloudIaC, plan.ScopeRepoAuth:
+		needPQC = true
+	case plan.ScopeLiveInfra:
+		// Live infra steps infer required packs from step.Rules and step.Findings below.
+	}
+	for _, r := range step.Rules {
+		switch canonicalRulePacks[r] {
+		case model.PackHardening:
+			needHardening = true
+		case model.PackPQC:
+			needPQC = true
+		case model.PackAll:
+			needPQC = true
+			needHardening = true
+		}
+	}
+	for _, f := range step.Findings {
+		switch canonicalRulePacks[f.RuleID] {
+		case model.PackHardening:
+			needHardening = true
+		case model.PackPQC:
+			needPQC = true
+		case model.PackAll:
+			needPQC = true
+			needHardening = true
+		}
+	}
+	return needPQC, needHardening
+}
+
+func validateStepPackCompatibility(step plan.Step, pol policy.Policy) error {
+	if pol.Pack != "" && !pol.Pack.IsValid() {
+		return fmt.Errorf("invalid policy pack %q", pol.Pack)
+	}
+	runPack := pol.EffectivePack()
+	needPQC, needHardening := stepRequiredPacks(step)
+	if needHardening && !runPack.Includes(model.PackHardening) {
+		return fmt.Errorf("step %q requires rule pack %q, which is excluded by run pack %q (pass --pack hardening or --pack all)", step.ID, model.PackHardening, runPack)
+	}
+	if needPQC && !runPack.Includes(model.PackPQC) {
+		return fmt.Errorf("step %q requires rule pack %q, which is excluded by run pack %q (pass --pack pqc or --pack all)", step.ID, model.PackPQC, runPack)
+	}
+	return nil
+}
+
+func isHardeningOnlyStep(step plan.Step, runPol policy.Policy) bool {
+	needPQC, needHardening := stepRequiredPacks(step)
+	if needPQC {
+		return false
+	}
+	return needHardening || runPol.EffectivePack() == model.PackHardening
+}
+
+func targetPackForStep(step plan.Step, runPol policy.Policy) model.PackID {
+	needPQC, needHardening := stepRequiredPacks(step)
+	switch {
+	case needHardening && !needPQC:
+		return model.PackHardening
+	case needPQC && !needHardening:
+		return model.PackPQC
+	case needPQC && needHardening:
+		return model.PackAll
+	default:
+		return runPol.EffectivePack()
+	}
+}
+
+func ruleMatchesPack(ruleID model.RuleID, targetPack model.PackID) bool {
+	if targetPack == model.PackAll {
+		return true
+	}
+	rulePack, ok := canonicalRulePacks[ruleID]
+	if !ok || rulePack == "" {
+		return targetPack.Includes(model.PackPQC)
+	}
+	if rulePack == model.PackAll {
+		return true
+	}
+	return targetPack.Includes(rulePack)
+}
+
+func baseCompatFingerprints(ctx context.Context, repoRoot, baseSHA string, pol policy.Policy) map[model.Fingerprint]bool {
+	baseTree := gitutil.NewSSHTree(ctx, repoRoot, baseSHA)
+	baseFiles, err := baseTree.ListPaths()
+	if err != nil {
+		return map[model.Fingerprint]bool{}
+	}
+	var postures []model.FilePosture
+	var dummyAssets []model.Asset
+	for _, f := range baseFiles {
+		if scanner.IsIgnoredPath(f) || !scanner.ShouldScanPath(f) {
+			continue
+		}
+		b, isSymlink, _, readErr := baseTree.ReadEntry(f)
+		if readErr != nil || isSymlink {
+			continue
+		}
+		p, _ := scanner.ScanFileBytesWithTree(f, b, pol, &dummyAssets, baseTree)
+		postures = append(postures, p)
+	}
+	issues := scanner.CheckCrossFileCompat(postures)
+	fps := make(map[model.Fingerprint]bool, len(issues))
+	for _, iss := range issues {
+		fps[iss.Fingerprint] = true
+	}
+	return fps
+}
+
+// verificationPolicyForStep returns a policy whose Pack is the union of pol.EffectivePack(),
+// model.PackPQC (always preserving PQC downgrade protection), and every pack implied by
+// step.Rules, step.Findings, or step.Scope.
+func verificationPolicyForStep(pol policy.Policy, step plan.Step) policy.Policy {
+	verifyPol := pol
+	_, stepNeedsHardening := stepRequiredPacks(step)
+	if pol.EffectivePack().Includes(model.PackHardening) || stepNeedsHardening {
+		verifyPol.Pack = model.PackAll
+	} else {
+		verifyPol.Pack = model.PackPQC
+	}
+	return verifyPol
+}
+
 // VerifyStep runs deterministic adversarial verification over step.BaseBranch..HEAD
 // inside repoRoot without ever invoking a shell on repository-controlled paths.
 func VerifyStep(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy) ([]CheckResult, []string, bool) {
+	if packErr := validateStepPackCompatibility(step, pol); packErr != nil {
+		return []CheckResult{{
+			Name:   "step-pack",
+			Passed: false,
+			Error:  packErr.Error(),
+		}}, nil, false
+	}
 	baseSHA, err := gitRevParse(ctx, repoRoot, step.BaseBranch)
 	if err != nil {
 		return []CheckResult{{
@@ -51,6 +193,20 @@ func VerifyStep(ctx context.Context, repoRoot string, step plan.Step, pol policy
 // verifyStepAtCommit binds every deterministic verification check to exact immutable
 // baseSHA, headCommitSHA, and headTreeSHA objects captured before any check runs.
 func verifyStepAtCommit(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy, baseSHA, headCommitSHA, headTreeSHA string) ([]CheckResult, []string, bool) {
+	if packErr := validateStepPackCompatibility(step, pol); packErr != nil {
+		return []CheckResult{{
+			Name:   "step-pack",
+			Passed: false,
+			Error:  packErr.Error(),
+		}}, nil, false
+	}
+
+	verifyPol := verificationPolicyForStep(pol, step)
+	hardeningOnly := isHardeningOnlyStep(step, pol)
+	var preExistingCompat map[model.Fingerprint]bool
+	if hardeningOnly {
+		preExistingCompat = baseCompatFingerprints(ctx, repoRoot, baseSHA, verifyPol)
+	}
 	checks := []CheckResult{}
 	allPassed := true
 
@@ -83,10 +239,10 @@ func verifyStepAtCommit(ctx context.Context, repoRoot string, step plan.Step, po
 
 	coreChecks := []CheckResult{
 		checkStepScope(step, changes),
-		checkTargetIntegrityAtTree(ctx, repoRoot, step, pol, baseSHA, headTreeSHA),
+		checkTargetIntegrityAtTree(ctx, repoRoot, step, verifyPol, baseSHA, headTreeSHA),
 		checkMaskingExemptionsAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, changed),
-		checkTargetFindingsResolvedAtCommit(ctx, repoRoot, step, pol, headCommitSHA),
-		checkDiffGateAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, pol),
+		checkTargetFindingsResolvedAtCommit(ctx, repoRoot, step, pol, verifyPol, headCommitSHA, hardeningOnly, preExistingCompat),
+		checkDiffGateAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, verifyPol, preExistingCompat),
 	}
 	for _, chk := range coreChecks {
 		checks = append(checks, chk)
@@ -95,7 +251,7 @@ func verifyStepAtCommit(ctx context.Context, repoRoot string, step plan.Step, po
 		}
 	}
 
-	cmdChecks, cmdPassed := runStepVerifyCommands(ctx, repoRoot, step, pol, headTreeSHA)
+	cmdChecks, cmdPassed := runStepVerifyCommands(ctx, repoRoot, step, verifyPol, headTreeSHA)
 	checks = append(checks, cmdChecks...)
 	if !cmdPassed {
 		allPassed = false
@@ -287,7 +443,7 @@ func checkTargetIntegrityAtTree(ctx context.Context, repoRoot string, step plan.
 		}
 	}
 
-	var sshTree *gitutil.SSHTree
+	var baseTree, headTree *gitutil.SSHTree
 	violations := []string{}
 	for _, rawFile := range step.Files {
 		rel := filepath.ToSlash(rawFile)
@@ -331,10 +487,13 @@ func checkTargetIntegrityAtTree(ctx context.Context, repoRoot string, step plan.
 			targetRules = step.Rules
 		}
 
-		if sshTree == nil {
-			sshTree = gitutil.NewSSHTree(ctx, repoRoot, headTreeSHA)
+		if baseTree == nil {
+			baseTree = gitutil.NewSSHTree(ctx, repoRoot, baseSHA)
 		}
-		if msg := scanner.VerifyFileRemediationWithTree(rel, baseBytes, headBytes, targetRules, pol, sshTree); msg != "" {
+		if headTree == nil {
+			headTree = gitutil.NewSSHTree(ctx, repoRoot, headTreeSHA)
+		}
+		if msg := scanner.VerifyFileRemediationWithTrees(rel, baseBytes, headBytes, targetRules, pol, baseTree, headTree); msg != "" {
 			violations = append(violations, msg)
 		}
 	}
@@ -468,7 +627,7 @@ func checkMaskingExemptionsAtCommit(ctx context.Context, repoRoot, baseSHA, head
 	}
 }
 
-func checkTargetFindingsResolvedAtCommit(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy, headCommitSHA string) CheckResult {
+func checkTargetFindingsResolvedAtCommit(ctx context.Context, repoRoot string, step plan.Step, runPol, verifyPol policy.Policy, headCommitSHA string, hardeningOnly bool, preExistingCompat map[model.Fingerprint]bool) CheckResult {
 	if !gitWorkingTreeMatchesCommit(ctx, repoRoot, headCommitSHA) {
 		return CheckResult{
 			Name:   "target-findings",
@@ -476,7 +635,7 @@ func checkTargetFindingsResolvedAtCommit(ctx context.Context, repoRoot string, s
 			Error:  fmt.Sprintf("working tree drifted from bound commit %s before scan", gitutil.ShortSHA(headCommitSHA)),
 		}
 	}
-	scanRes, err := scanner.ScanRepo(ctx, repoRoot, pol)
+	scanRes, err := scanner.ScanRepo(ctx, repoRoot, verifyPol)
 	if err != nil {
 		return CheckResult{
 			Name:   "target-findings",
@@ -509,6 +668,7 @@ func checkTargetFindingsResolvedAtCommit(ctx context.Context, repoRoot string, s
 		targetFiles[filepath.ToSlash(f)] = true
 	}
 
+	stepPack := targetPackForStep(step, runPol)
 	remaining := []model.Finding{}
 	for _, f := range scanRes.ActiveFindings {
 		if f.Severity == model.SeverityNote {
@@ -521,10 +681,24 @@ func checkTargetFindingsResolvedAtCommit(ctx context.Context, repoRoot string, s
 				continue
 			}
 			if f.RuleID == policy.RuleCompatMismatch && targetFiles[rel] {
-				remaining = append(remaining, f)
+				if !hardeningOnly || !preExistingCompat[f.Fingerprint] {
+					remaining = append(remaining, f)
+				}
 			}
 		} else if targetFiles[rel] && f.Severity == model.SeverityError {
-			remaining = append(remaining, f)
+			if f.RuleID == policy.RuleCompatMismatch {
+				if slices.Contains(step.Rules, policy.RuleCompatMismatch) || !hardeningOnly || !preExistingCompat[f.Fingerprint] {
+					remaining = append(remaining, f)
+				}
+				continue
+			}
+			if len(step.Rules) > 0 {
+				if slices.Contains(step.Rules, f.RuleID) {
+					remaining = append(remaining, f)
+				}
+			} else if ruleMatchesPack(f.RuleID, stepPack) {
+				remaining = append(remaining, f)
+			}
 		}
 	}
 
@@ -542,9 +716,18 @@ func checkTargetFindingsResolvedAtCommit(ctx context.Context, repoRoot string, s
 	}
 }
 
-func checkDiffGateAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA string, pol policy.Policy) CheckResult {
+func checkDiffGateAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA string, pol policy.Policy, preExistingCompat map[model.Fingerprint]bool) CheckResult {
 	gitRange := baseSHA + ".." + headCommitSHA
-	cmdLabel := fmt.Sprintf("latis diff . --range %s --fail-on-compat", gitRange)
+	pack := pol.EffectivePack()
+	var cmdLabel string
+	switch pack {
+	case model.PackHardening:
+		cmdLabel = fmt.Sprintf("latis diff . --range %s --pack %s", gitRange, pack)
+	case model.PackAll:
+		cmdLabel = fmt.Sprintf("latis diff . --range %s --pack %s --fail-on-compat", gitRange, pack)
+	default:
+		cmdLabel = fmt.Sprintf("latis diff . --range %s --fail-on-compat", gitRange)
+	}
 	res, err := diffgate.EvaluateRange(ctx, repoRoot, gitRange, pol)
 	if err != nil {
 		return CheckResult{
@@ -555,17 +738,28 @@ func checkDiffGateAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA
 		}
 	}
 
-	combined := make([]model.Finding, 0, len(res.Regressions)+len(res.CompatIssues))
-	combined = append(combined, res.Regressions...)
-	combined = append(combined, res.CompatIssues...)
+	compatIssues := res.CompatIssues
+	if preExistingCompat != nil && len(compatIssues) > 0 {
+		filtered := make([]model.Finding, 0, len(compatIssues))
+		for _, iss := range compatIssues {
+			if !preExistingCompat[iss.Fingerprint] {
+				filtered = append(filtered, iss)
+			}
+		}
+		compatIssues = filtered
+	}
 
-	if res.GateStatus == model.GateFail || len(res.CompatIssues) > 0 {
+	combined := make([]model.Finding, 0, len(res.Regressions)+len(compatIssues))
+	combined = append(combined, res.Regressions...)
+	combined = append(combined, compatIssues...)
+
+	if res.GateStatus == model.GateFail || len(compatIssues) > 0 {
 		return CheckResult{
 			Name:     "latis-diff",
 			Command:  cmdLabel,
 			Passed:   false,
 			Findings: combined,
-			Error:    fmt.Sprintf("gate=%s regressions=%d compat_issues=%d", res.GateStatus, len(res.Regressions), len(res.CompatIssues)),
+			Error:    fmt.Sprintf("gate=%s regressions=%d compat_issues=%d", res.GateStatus, len(res.Regressions), len(compatIssues)),
 		}
 	}
 	return CheckResult{

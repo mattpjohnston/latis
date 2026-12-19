@@ -15,8 +15,8 @@ import (
 )
 
 func loadOrBuildPlan(ctx context.Context, opts Options) (*plan.Plan, *model.ScanResult, error) {
-	scanRes, scanErr := scanner.ScanRepo(ctx, opts.RepoRoot, opts.Policy)
 	if opts.PlanPath == "" {
+		scanRes, scanErr := scanner.ScanRepo(ctx, opts.RepoRoot, opts.Policy)
 		if scanErr != nil {
 			return nil, nil, fmt.Errorf("scan repository: %w", scanErr)
 		}
@@ -34,6 +34,9 @@ func loadOrBuildPlan(ctx context.Context, opts Options) (*plan.Plan, *model.Scan
 	if loaded.Steps == nil {
 		return nil, nil, fmt.Errorf("plan file %s is missing a steps array", opts.PlanPath)
 	}
+	if loaded.Pack != "" && !loaded.Pack.IsValid() {
+		return nil, nil, fmt.Errorf("plan file %s has invalid pack %q", opts.PlanPath, loaded.Pack)
+	}
 	if strings.TrimSpace(loaded.BaseBranch) == "" {
 		loaded.BaseBranch = opts.BaseBranch
 	}
@@ -44,32 +47,42 @@ func loadOrBuildPlan(ctx context.Context, opts Options) (*plan.Plan, *model.Scan
 				s.BaseBranch = loaded.BaseBranch
 			}
 			if strings.TrimSpace(s.Branch) == "" {
-				s.Branch = defaultStepBranch(s.Wave, s.ID)
+				s.Branch = defaultStepBranch(s.Wave, s.ID, s.Scope)
 			}
 		}
 		if s.DependsOn == nil {
 			s.DependsOn = []string{}
 		}
 	}
+
+	scanPol := opts.Policy
+	if scanPol.Pack == "" && loaded.Pack != "" {
+		scanPol.Pack = loaded.Pack
+	}
+	scanRes, _ := scanner.ScanRepo(ctx, opts.RepoRoot, scanPol)
 	return &loaded, scanRes, nil
 }
 
-func defaultStepBranch(wave int, id string) string {
+func defaultStepBranch(wave int, id string, scope plan.Scope) string {
 	cleanID := strings.TrimSpace(id)
 	if cleanID == "" {
 		cleanID = "step"
 	}
-	if strings.HasPrefix(cleanID, "pqc/") {
+	ns := "pqc/"
+	if scope == plan.ScopeRepoHardening {
+		ns = "harden/"
+	}
+	if strings.HasPrefix(cleanID, ns) {
 		return cleanID
 	}
 	prefix := fmt.Sprintf("w%d-", wave)
 	if strings.HasPrefix(cleanID, prefix) {
-		return "pqc/" + cleanID
+		return ns + cleanID
 	}
 	if wave > 0 {
-		return fmt.Sprintf("pqc/w%d-%s", wave, cleanID)
+		return fmt.Sprintf("%sw%d-%s", ns, wave, cleanID)
 	}
-	return "pqc/" + cleanID
+	return ns + cleanID
 }
 
 func filterPlanSteps(all []plan.Step, wave int, stepID string, targets []string) ([]plan.Step, error) {

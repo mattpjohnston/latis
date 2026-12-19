@@ -2,7 +2,6 @@ package scanner
 
 import (
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 
@@ -268,12 +267,12 @@ func scanTFVaultPKI(
 	keyBits := 0
 	hasBits := false
 	if attrs := hclBodyAttrs(blkBody, lang, src, "key_bits"); len(attrs) > 0 {
-		v, ok := hclEvalStaticNumber(attrs[0].expr, lang, src)
-		if !ok || v < 0 || math.Trunc(v) != v {
+		v, ok := hclEvalStaticInt(attrs[0].expr, lang, src)
+		if !ok || v < 0 {
 			return
 		}
 		if v > 0 {
-			keyBits = int(v)
+			keyBits = v
 			hasBits = true
 		}
 	}
