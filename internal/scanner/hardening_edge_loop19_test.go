@@ -2386,4 +2386,274 @@ backend fill
 		assertCredit(t, "cpu_2048", fpCPU2048, true)
 		t.Logf("l21 public+unrelated backends CPU/wall: 512=%v, 2048=%v", elapsed512, elapsed2048)
 	})
+
+	t.Run("loop22_scheduler_interleave_and_bounded_dpllt_prop", func(t *testing.T) {
+		assertCredit := func(t *testing.T, label string, fp model.FilePosture, wantCredit bool) {
+			t.Helper()
+			gotRule := loop19EdgeCountRule(fp.Findings, policy.RuleHardeningWAF)
+			if wantCredit {
+				if gotRule != 0 || !fp.Hardening.HasWAFOrRateLimit {
+					t.Fatalf("%s: expected credit, got findings=%+v state=%+v", label, fp.Findings, fp.Hardening)
+				}
+			} else if gotRule != 1 || fp.Hardening.HasWAFOrRateLimit {
+				t.Fatalf("%s: expected rejection, got findings=%+v state=%+v", label, fp.Findings, fp.Hardening)
+			}
+		}
+
+		const l22Consumer = "defaults\n  mode http\n\nbackend spare\n  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n\n" +
+			"frontend shop\n  bind *:8080\n  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n  http-request track-sc0 src\n" +
+			"  http-request allow if { src_conn_rate(spare) eq 0 }\n  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n\n"
+
+		// 1. Loop 22 #1A: Class B must NOT starve resumed Class A dynamic writers.
+		buildSchedDyn := func(nA int, includeOK bool) []byte {
+			var sb strings.Builder
+			sb.WriteString(l22Consumer)
+			for i := 0; i < nA; i++ {
+				fmt.Fprintf(&sb, "frontend a%d\n  bind 127.0.0.1:%d\n  use_backend bad_%%[req.hdr(X-Pool-%d)]\n", i, 9000+i, i)
+			}
+			if includeOK {
+				sb.WriteString("frontend seed\n  bind 127.0.0.1:8090\n  use_backend ok_%[req.hdr(X-Pool)]\n")
+			}
+			sb.WriteString("backend bad_one\n  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n")
+			for i := 0; i < 256; i++ {
+				fmt.Fprintf(&sb, "  http-request set-header X-H-%d ok\n", i)
+			}
+			sb.WriteString("  http-request track-sc0 src\n  http-request track-sc0 src table spare\n")
+			sb.WriteString("backend ok_one\n  http-request track-sc0 src table spare\n")
+			sb.WriteString("backend fill\n  http-request track-sc0 src table spare if { method GET }\n")
+			return []byte(sb.String())
+		}
+		for _, nA := range []int{64, 80, 96} {
+			fpOK, _, _ := loop19MeasureAlloc(t, pol, fmt.Sprintf("haproxy/l22_sched_dyn_%d_ok.cfg", nA), buildSchedDyn(nA, true), 15*1024*1024)
+			assertCredit(t, fmt.Sprintf("sched_dyn_%d_ok", nA), fpOK, true)
+		}
+		fpSchedDynNoOK, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l22_sched_dyn_64_no_ok.cfg", buildSchedDyn(64, false), 15*1024*1024)
+		assertCredit(t, "sched_dyn_64_no_ok", fpSchedDynNoOK, false)
+
+		// 2. Loop 22 #1B + Neon #2A: Compact4B_v2 (Class B before Class A) & static t1 vs t4.
+		buildCompact4Bv2 := func(includeGoodA bool) []byte {
+			var sb strings.Builder
+			sb.WriteString(l22Consumer)
+			for i := 0; i < 80; i++ {
+				fmt.Fprintf(&sb, "frontend fb%d\n  bind 127.0.0.1:%d\n  use_backend bad%%[req.hdr(X-B-%d)] if { method POST }\n", i, 8100+i, i)
+			}
+			for i := 0; i < 70; i++ {
+				fmt.Fprintf(&sb, "frontend fa%d\n  bind 127.0.0.1:%d\n  use_backend bad%%[req.hdr(X-A-%d)]\n", i, 8300+i, i)
+			}
+			if includeGoodA {
+				sb.WriteString("frontend goodA\n  bind 127.0.0.1:8999\n  use_backend fill_%[req.hdr(X-Good)]\n")
+			}
+			sb.WriteString("backend bad_one\n  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n")
+			for i := 0; i < 256; i++ {
+				fmt.Fprintf(&sb, "  http-request set-header X-H-%d ok\n", i)
+			}
+			sb.WriteString("  http-request track-sc0 src\n  http-request track-sc0 src table spare\n")
+			sb.WriteString("backend fill_a\n  http-request track-sc0 src table spare\n")
+			return []byte(sb.String())
+		}
+		fpC4B, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l22_compact4b_v2_ok.cfg", buildCompact4Bv2(true), 20*1024*1024)
+		assertCredit(t, "compact4b_v2_ok", fpC4B, true)
+		fpC4BNo, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l22_compact4b_v2_no.cfg", buildCompact4Bv2(false), 20*1024*1024)
+		assertCredit(t, "compact4b_v2_no", fpC4BNo, false)
+
+		buildStaticT1vsT4 := func(nA int) []byte {
+			var sb strings.Builder
+			sb.WriteString(l22Consumer)
+			for i := 0; i < nA; i++ {
+				fmt.Fprintf(&sb, "frontend fa%d\n  bind 127.0.0.1:%d\n  default_backend bad_one\n", i, 9000+i)
+			}
+			sb.WriteString("frontend goodA\n  bind 127.0.0.1:8999\n  default_backend ok_one\n")
+			for i := 0; i < 80; i++ {
+				fmt.Fprintf(&sb, "frontend fb%d\n  bind 127.0.0.1:%d\n  use_backend bad_one if { path /c%d }\n", i, 9500+i, i)
+			}
+			sb.WriteString("backend bad_one\n  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n")
+			for i := 0; i < 256; i++ {
+				fmt.Fprintf(&sb, "  http-request set-header X-H-%d ok\n", i)
+			}
+			sb.WriteString("  http-request track-sc0 src\n  http-request track-sc0 src table spare\n")
+			sb.WriteString("backend ok_one\n  http-request track-sc0 src table spare\n")
+			return []byte(sb.String())
+		}
+		for _, nA := range []int{64, 100} {
+			fpSt, _, _ := loop19MeasureAlloc(t, pol, fmt.Sprintf("haproxy/l22_static_t1_t4_%d.cfg", nA), buildStaticT1vsT4(nA), 25*1024*1024)
+			assertCredit(t, fmt.Sprintf("static_t1_t4_%d", nA), fpSt, true)
+		}
+
+		// 3. Neon #2B: Unreachable t0 direct writers must not block t1[0] or exhaust Class A.
+		buildT0StarveT1 := func(nT0 int) []byte {
+			var sb strings.Builder
+			sb.WriteString(l22Consumer)
+			for i := 0; i < nT0; i++ {
+				fmt.Fprintf(&sb, "frontend ft0_%d\n  bind 127.0.0.1:%d\n  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n", i, 10000+i)
+				for h := 0; h < 256; h++ {
+					fmt.Fprintf(&sb, "  http-request set-header X-H-%d ok\n", h)
+				}
+				sb.WriteString("  http-request track-sc0 src\n  http-request track-sc0 src table spare\n")
+			}
+			sb.WriteString("frontend goodT1_0\n  bind 127.0.0.1:8999\n  default_backend ok_one\n")
+			for i := 0; i < 80; i++ {
+				fmt.Fprintf(&sb, "frontend fb%d\n  bind 127.0.0.1:%d\n  use_backend bad_one if { path /c%d }\n", i, 11000+i, i)
+			}
+			sb.WriteString("backend bad_one\n  http-request track-sc0 src table spare if { path /only_x }\n")
+			sb.WriteString("backend ok_one\n  http-request track-sc0 src table spare\n")
+			return []byte(sb.String())
+		}
+		for _, nT0 := range []int{64, 100} {
+			fpT0, _, _ := loop19MeasureAlloc(t, pol, fmt.Sprintf("haproxy/l22_t0_starve_t1_%d.cfg", nT0), buildT0StarveT1(nT0), 65*1024*1024)
+			assertCredit(t, fmt.Sprintf("t0_starve_t1_%d", nT0), fpT0, true)
+		}
+
+		// 4. Neon #2C: Single expensive Class A candidate must not consume all budget and starve Class B.
+		buildSingleExpensiveClassA := func(dynClassA, includeFill bool) []byte {
+			var sb strings.Builder
+			sb.WriteString(l22Consumer)
+			if dynClassA {
+				sb.WriteString("frontend heavyA\n  bind 127.0.0.1:8090\n  use_backend bad_%[req.hdr(X-Pool)]\n")
+			} else {
+				sb.WriteString("frontend heavyA\n  bind 127.0.0.1:8090\n  default_backend bad_be\n")
+			}
+			sb.WriteString("frontend goodB\n  bind 127.0.0.1:8091\n  use_backend fill if { method GET }\n")
+			sb.WriteString("backend bad_be\n  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n")
+			for i := 0; i < 200; i++ {
+				fmt.Fprintf(&sb, "  http-request track-sc0 src if { path /p%d }\n", i)
+			}
+			for i := 0; i < 260; i++ {
+				fmt.Fprintf(&sb, "  http-request set-header X-H-%d val if { sc_http_req_rate(0) gt %d }\n", i, i+1)
+			}
+			sb.WriteString("  http-request track-sc0 src\n  http-request track-sc0 src table spare\n")
+			if includeFill {
+				sb.WriteString("backend fill\n  http-request track-sc0 src table spare if { method GET }\n")
+			}
+			return []byte(sb.String())
+		}
+		fpSingleAStatic, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l22_single_heavyA_static.cfg", buildSingleExpensiveClassA(false, true), 15*1024*1024)
+		assertCredit(t, "single_heavyA_static", fpSingleAStatic, true)
+		fpSingleADyn, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l22_single_heavyA_dyn.cfg", buildSingleExpensiveClassA(true, true), 15*1024*1024)
+		assertCredit(t, "single_heavyA_dyn", fpSingleADyn, true)
+		fpSingleANoFill, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l22_single_heavyA_nofill.cfg", buildSingleExpensiveClassA(false, false), 15*1024*1024)
+		assertCredit(t, "single_heavyA_nofill", fpSingleANoFill, false)
+
+		// 5. Loop 22 #2: Wide exact-string disjunctions with feasible first alternative must credit.
+		var extra63 strings.Builder
+		for j := 0; j < 63; j++ {
+			fmt.Fprintf(&extra63, " /%d", j)
+		}
+		buildWideDisj := func(n int, firstPat string) []byte {
+			alts := make([]string, 0, n+1)
+			alts = append(alts, fmt.Sprintf("{ path %s }", firstPat))
+			for i := 0; i < n; i++ {
+				alts = append(alts, fmt.Sprintf("{ path /w%d%s }", i, extra63.String()))
+			}
+			return []byte(l22Consumer +
+				fmt.Sprintf("frontend seed\n  bind 127.0.0.1:8090\n  use_backend fill if %s\n", strings.Join(alts, " or ")) +
+				"backend fill\n  http-request track-sc0 src table spare if { path /ok /other }\n")
+		}
+		fpWide2048, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l22_wide_2048_64.cfg", buildWideDisj(2048, "/ok"), 140*1024*1024)
+		assertCredit(t, "wide_2048_64", fpWide2048, true)
+		fpWide3072, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l22_wide_3072_64.cfg", buildWideDisj(3072, "/ok"), 210*1024*1024)
+		assertCredit(t, "wide_3072_64", fpWide3072, true)
+		fpWideNo, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l22_wide_2048_disjoint.cfg", buildWideDisj(2048, "/no"), 140*1024*1024)
+		assertCredit(t, "wide_2048_disjoint", fpWideNo, false)
+
+		// 6. Loop 22 #3 + Neon Nit 1: Long uppercase witness must be folded once, not per CI distractor.
+		sharedUpper := "/" + strings.Repeat("A", 8*1024)
+		longFoldAlts := make([]string, 0, 1025)
+		longFoldAlts = append(longFoldAlts, "{ path -i "+sharedUpper+" }")
+		for i := 0; i < 1024; i++ {
+			longFoldAlts = append(longFoldAlts, fmt.Sprintf("{ path -i /w%d }", i))
+		}
+		longFoldCfg := []byte(l22Consumer +
+			"frontend seed\n  bind 127.0.0.1:8090\n  use_backend fill if " + strings.Join(longFoldAlts, " or ") + "\n" +
+			"backend fill\n  http-request track-sc0 src table spare if { path " + sharedUpper + " }\n")
+		fpLongFold, _, _ := loop19MeasureAlloc(t, pol, "haproxy/l22_long_upper_fold_1024.cfg", longFoldCfg, 12*1024*1024)
+		assertCredit(t, "long_upper_fold_1024", fpLongFold, true)
+
+		// 7. Neon #1A: 65-pattern CS target (>64) vs 256 CI singletons must be branch-order independent.
+		buildCSgt64vsCI := func(order string, direct bool) []byte {
+			var csPats strings.Builder
+			csPats.WriteString("/ok")
+			for i := 0; i < 65; i++ {
+				fmt.Fprintf(&csPats, " /p%d", i)
+			}
+			alts := make([]string, 0, 257)
+			for i := 0; i < 256; i++ {
+				alts = append(alts, fmt.Sprintf("{ path -i /w%d }", i))
+			}
+			switch order {
+			case "first":
+				alts = append([]string{"{ path -i /ok }"}, alts...)
+			case "last":
+				alts = append(alts, "{ path -i /ok }")
+			case "disjoint":
+				alts = append(alts, "{ path -i /no }")
+			}
+			if direct {
+				return []byte("defaults\n  mode http\nfrontend shop\n  bind *:8080\n" +
+					"  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n" +
+					"  http-request deny deny_status 403 unless { path " + csPats.String() + " }\n" +
+					"  http-request track-sc0 src if " + strings.Join(alts, " or ") + "\n" +
+					"  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n")
+			}
+			return []byte(l22Consumer +
+				"frontend seed\n  bind 127.0.0.1:8090\n  use_backend fill if " + strings.Join(alts, " or ") + "\n" +
+				"backend fill\n  http-request track-sc0 src table spare if { path " + csPats.String() + " }\n")
+		}
+		for _, direct := range []bool{false, true} {
+			for _, order := range []string{"first", "last", "disjoint"} {
+				fp, _, _ := loop19MeasureAlloc(t, pol, fmt.Sprintf("haproxy/l22_cs66_ci256_dir%v_%s.cfg", direct, order), buildCSgt64vsCI(order, direct), 8*1024*1024)
+				assertCredit(t, fmt.Sprintf("cs66_ci256_dir%v_%s", direct, order), fp, order != "disjoint")
+			}
+		}
+
+		// 8. Neon #1B: 17-pattern alternatives must propagate cleanly in all 3 cases.
+		var pad16 strings.Builder
+		for j := 0; j < 16; j++ {
+			fmt.Fprintf(&pad16, " /q%d", j)
+		}
+		build17PatCross := func(n int, order string) []byte {
+			alts := make([]string, 0, n+1)
+			for i := 0; i < n; i++ {
+				alts = append(alts, fmt.Sprintf("{ path /w%d%s }", i, pad16.String()))
+			}
+			switch order {
+			case "first":
+				alts = append([]string{"{ path /ok" + pad16.String() + " }"}, alts...)
+			case "last":
+				alts = append(alts, "{ path /ok"+pad16.String()+" }")
+			case "disjoint":
+				alts = append(alts, "{ path /no"+pad16.String()+" }")
+			}
+			return []byte(l22Consumer +
+				"frontend seed\n  bind 127.0.0.1:8090\n  use_backend fill if " + strings.Join(alts, " or ") + "\n" +
+				"backend fill\n  http-request track-sc0 src table spare if { path -i /ok /other }\n")
+		}
+		for _, order := range []string{"first", "last", "disjoint"} {
+			fp, _, _ := loop19MeasureAlloc(t, pol, fmt.Sprintf("haproxy/l22_17pat_ci_384_%s.cfg", order), build17PatCross(384, order), 15*1024*1024)
+			assertCredit(t, fmt.Sprintf("17pat_ci_384_%s", order), fp, order != "disjoint")
+		}
+		build17PatNegOnly := func(order string) []byte {
+			var blk strings.Builder
+			alts := make([]string, 0, 257)
+			for i := 0; i < 256; i++ {
+				fmt.Fprintf(&blk, " /w%d", i)
+				alts = append(alts, fmt.Sprintf("{ path /w%d%s }", i, pad16.String()))
+			}
+			blk.WriteString(pad16.String())
+			switch order {
+			case "first":
+				alts = append([]string{"{ path /ok" + pad16.String() + " }"}, alts...)
+			case "last":
+				alts = append(alts, "{ path /ok"+pad16.String()+" }")
+			}
+			return []byte("defaults\n  mode http\nfrontend shop\n  bind *:8080\n" +
+				"  stick-table type ip size 50k expire 1m store http_req_rate(5s)\n" +
+				"  http-request allow if { path" + blk.String() + " }\n" +
+				"  http-request track-sc0 src if " + strings.Join(alts, " or ") + "\n" +
+				"  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 10 }\n")
+		}
+		for _, order := range []string{"first", "last", "disjoint"} {
+			fp, _, _ := loop19MeasureAlloc(t, pol, fmt.Sprintf("haproxy/l22_17pat_negonly_%s.cfg", order), build17PatNegOnly(order), 20*1024*1024)
+			assertCredit(t, fmt.Sprintf("17pat_negonly_%s", order), fp, order != "disjoint")
+		}
+	})
 }
