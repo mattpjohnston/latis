@@ -5,9 +5,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -39,19 +41,51 @@ func readCLISARIFRuleCounts(t *testing.T, path string) map[string]int {
 	return counts
 }
 
+var testNonPublicPrivateSpacePrefixes = []netip.Prefix{
+	netip.MustParsePrefix("10.0.0.0/8"),     // RFC 1918
+	netip.MustParsePrefix("172.16.0.0/12"),  // RFC 1918
+	netip.MustParsePrefix("192.168.0.0/16"), // RFC 1918
+	netip.MustParsePrefix("100.64.0.0/10"),  // RFC 6598 CGNAT / private mesh
+	netip.MustParsePrefix("169.254.0.0/16"), // IPv4 link-local
+	netip.MustParsePrefix("fc00::/7"),       // RFC 4193 ULA
+	netip.MustParsePrefix("fe80::/10"),      // IPv6 link-local
+}
+
+func isTestNonPublicPrivateSpaceAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.WithZone("").Unmap()
+	for _, pfx := range testNonPublicPrivateSpacePrefixes {
+		if pfx.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseListenerAddr(listenerAddr string) (port string, boundIP netip.Addr, ok bool) {
+	ap, err := netip.ParseAddrPort(listenerAddr)
+	if err != nil {
+		return "", netip.Addr{}, false
+	}
+	return strconv.Itoa(int(ap.Port())), ap.Addr().WithZone("").Unmap(), true
+}
+
 // startDiscoverableCLITLSServer starts a local httptest TLS server whose host
 // passes probe.Discover host normalization (which filters bare 127.0.0.1 and localhost).
-func startDiscoverableCLITLSServer(t *testing.T) (host, port string, cleanup func()) {
+func startDiscoverableCLITLSServer(t *testing.T) (host, port string, boundIP netip.Addr, cleanup func()) {
 	t.Helper()
 	return startDiscoverableCLIServer(t, true)
 }
 
 func startDiscoverableCLIHTTPServer(t *testing.T) (host, port string, cleanup func()) {
 	t.Helper()
-	return startDiscoverableCLIServer(t, false)
+	host, port, _, cleanup = startDiscoverableCLIServer(t, false)
+	return host, port, cleanup
 }
 
-func startDiscoverableCLIServer(t *testing.T, useTLS bool) (host, port string, cleanup func()) {
+func startDiscoverableCLIServer(t *testing.T, useTLS bool) (host, port string, boundIP netip.Addr, cleanup func()) {
 	t.Helper()
 	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -69,9 +103,8 @@ func startDiscoverableCLIServer(t *testing.T, useTLS bool) (host, port string, c
 			if ip.Equal(net.IPv4(127, 0, 0, 1)) {
 				srv := httptest.NewUnstartedServer(handler)
 				startServer(srv)
-				_, p, splitErr := net.SplitHostPort(srv.Listener.Addr().String())
-				if splitErr == nil {
-					return "localhost4", p, srv.Close
+				if p, addr, parseOK := parseListenerAddr(srv.Listener.Addr().String()); parseOK {
+					return "localhost4", p, addr, srv.Close
 				}
 				srv.Close()
 			}
@@ -94,11 +127,11 @@ func startDiscoverableCLIServer(t *testing.T, useTLS bool) (host, port string, c
 				continue
 			}
 			srv := httptest.NewUnstartedServer(handler)
+			_ = srv.Listener.Close()
 			srv.Listener = ln
 			startServer(srv)
-			_, p, splitErr := net.SplitHostPort(srv.Listener.Addr().String())
-			if splitErr == nil {
-				return ip.String(), p, srv.Close
+			if p, boundAddr, parseOK := parseListenerAddr(srv.Listener.Addr().String()); parseOK {
+				return boundAddr.String(), p, boundAddr, srv.Close
 			}
 			srv.Close()
 		}
@@ -113,11 +146,11 @@ func startDiscoverableCLIServer(t *testing.T, useTLS bool) (host, port string, c
 					continue
 				}
 				srv := httptest.NewUnstartedServer(handler)
+				_ = srv.Listener.Close()
 				srv.Listener = ln
 				startServer(srv)
-				_, p, splitErr := net.SplitHostPort(srv.Listener.Addr().String())
-				if splitErr == nil {
-					return strings.ToLower(hn), p, srv.Close
+				if p, boundAddr, parseOK := parseListenerAddr(srv.Listener.Addr().String()); parseOK {
+					return strings.ToLower(hn), p, boundAddr, srv.Close
 				}
 				srv.Close()
 			}
@@ -125,7 +158,7 @@ func startDiscoverableCLIServer(t *testing.T, useTLS bool) (host, port string, c
 	}
 
 	t.Fatal("could not find a discoverable local host/IP to bind httptest server")
-	return "", "", func() {}
+	return "", "", netip.Addr{}, func() {}
 }
 
 func TestCLIHardeningScan(t *testing.T) {
@@ -326,7 +359,7 @@ func TestCLIHardeningDiff(t *testing.T) {
 }
 
 func TestCLIHardeningProbe(t *testing.T) {
-	host, port, cleanup := startDiscoverableCLITLSServer(t)
+	host, port, boundIP, cleanup := startDiscoverableCLITLSServer(t)
 	defer cleanup()
 
 	workDir := t.TempDir()
@@ -350,7 +383,10 @@ func TestCLIHardeningProbe(t *testing.T) {
 
 		var rep struct {
 			Reachable int `json:"reachable"`
-			Scan      struct {
+			TLSProbes []struct {
+				DialedRemoteAddr string `json:"dialed_remote_addr"`
+			} `json:"tls_probes"`
+			Scan struct {
 				Pack     string `json:"pack"`
 				Findings []struct {
 					RuleID         string `json:"rule_id"`
@@ -365,18 +401,58 @@ func TestCLIHardeningProbe(t *testing.T) {
 		if err := json.Unmarshal([]byte(res.stdout), &rep); err != nil {
 			t.Fatalf("parse probe JSON: %v\n%s", err, res.stdout)
 		}
-		if rep.Reachable != 1 || rep.Scan.Pack != "hardening" {
-			t.Fatalf("expected 1 reachable target under pack=hardening, got %+v", rep)
+		if rep.Reachable != 1 || rep.Scan.Pack != "hardening" || len(rep.TLSProbes) != 1 {
+			t.Fatalf("expected 1 reachable target and 1 TLS probe under pack=hardening, got %+v", rep)
+		}
+		dialedAP, err := netip.ParseAddrPort(rep.TLSProbes[0].DialedRemoteAddr)
+		if err != nil {
+			t.Fatalf("parse dialed_remote_addr %q: %v", rep.TLSProbes[0].DialedRemoteAddr, err)
+		}
+		if dialedAP.Addr().WithZone("").Unmap() != boundIP {
+			t.Fatalf("dialed_remote_addr IP = %s, want boundIP %s", dialedAP.Addr().WithZone("").Unmap(), boundIP)
 		}
 		if len(rep.Scan.Findings) != 1 {
 			t.Fatalf("expected exactly 1 LATIS-HARD-004 finding, got %+v", rep.Scan.Findings)
 		}
 		f := rep.Scan.Findings[0]
-		if f.RuleID != "LATIS-HARD-004" || f.Severity != "error" || f.AuditStatus != "confirmed" || f.EvidenceSource != "wire" {
-			t.Fatalf("unexpected LATIS-HARD-004 metadata: %+v", f)
+		expectPrivateSpace := isTestNonPublicPrivateSpaceAddr(boundIP)
+		wantAuditStatus := "confirmed"
+		if expectPrivateSpace {
+			wantAuditStatus = "needs_validation"
+		}
+		if f.RuleID != "LATIS-HARD-004" || f.Severity != "error" || f.AuditStatus != wantAuditStatus || f.EvidenceSource != "wire" {
+			t.Fatalf("unexpected LATIS-HARD-004 metadata (want audit_status=%q for boundIP=%s): %+v", wantAuditStatus, boundIP, f)
 		}
 		if f.File != "nginx/private.conf" || !strings.Contains(f.Message, "nginx/private.conf") {
 			t.Fatalf("expected finding to cite nginx/private.conf, got file=%q msg=%q", f.File, f.Message)
+		}
+		if expectPrivateSpace {
+			if !strings.Contains(f.Message, "non-public private IP space") || !strings.Contains(f.Message, boundIP.String()) {
+				t.Fatalf("expected private-IP-space message mentioning %s, got %q", boundIP, f.Message)
+			}
+		} else if strings.Contains(f.Message, "non-public private IP space") {
+			t.Fatalf("did not expect private-IP-space downgrade message for boundIP=%s, got %q", boundIP, f.Message)
+		}
+	})
+
+	t.Run("internal_vantage_suppresses_private_tls_shadow_exposure", func(t *testing.T) {
+		res := runLatis(t, workDir, "probe", "--discover", discDir, "--pack", "hardening", "--vantage", "internal", "--insecure", "--fail-on-error")
+		assertExitCode(t, res, 0)
+
+		var rep struct {
+			Reachable int `json:"reachable"`
+			Scan      struct {
+				Pack     string `json:"pack"`
+				Findings []struct {
+					RuleID string `json:"rule_id"`
+				} `json:"findings"`
+			} `json:"scan"`
+		}
+		if err := json.Unmarshal([]byte(res.stdout), &rep); err != nil {
+			t.Fatalf("parse probe JSON: %v\n%s", err, res.stdout)
+		}
+		if rep.Reachable != 1 || rep.Scan.Pack != "hardening" || len(rep.Scan.Findings) != 0 {
+			t.Fatalf("expected 1 reachable target and 0 findings under --vantage internal, got %+v", rep)
 		}
 	})
 
