@@ -203,10 +203,11 @@ func (l *AuditStateLedger) Save(repoRoot string) error {
 	if l == nil {
 		return errors.New("cannot save nil audit state ledger")
 	}
-	if l.Version == "" {
-		l.Version = auditStateVersion
-	} else if l.Version != auditStateVersion {
-		return fmt.Errorf("unsupported audit state ledger version %q (supported: %q)", l.Version, auditStateVersion)
+	targetVersion := l.Version
+	if targetVersion == "" {
+		targetVersion = auditStateVersion
+	} else if targetVersion != auditStateVersion {
+		return fmt.Errorf("unsupported audit state ledger version %q (supported: %q)", targetVersion, auditStateVersion)
 	}
 	root, err := os.OpenRoot(repoRoot)
 	if err != nil {
@@ -234,19 +235,37 @@ func (l *AuditStateLedger) Save(repoRoot string) error {
 		}
 	}
 
-	if l.Files == nil {
-		l.Files = map[string]AuditedFileRecord{}
+	toMarshal := *l
+	toMarshal.Version = targetVersion
+	if toMarshal.Files == nil {
+		toMarshal.Files = map[string]AuditedFileRecord{}
 	}
-	if l.Findings == nil {
-		l.Findings = map[model.Fingerprint]AuditFindingRecord{}
+	if toMarshal.Findings == nil {
+		toMarshal.Findings = map[model.Fingerprint]AuditFindingRecord{}
 	}
-	b, err := marshalAuditStateLedger(l)
+	b, err := marshalAuditStateLedger(&toMarshal)
 	if err != nil {
 		return err
 	}
 	if needMkdir {
 		if mkErr := root.Mkdir(".latis", 0o750); mkErr != nil {
-			return fmt.Errorf("create .latis dir: %w", mkErr)
+			if !errors.Is(mkErr, os.ErrExist) {
+				return fmt.Errorf("create .latis dir: %w", mkErr)
+			}
+			raceDirInfo, raceStatErr := root.Lstat(".latis")
+			if raceStatErr != nil {
+				return fmt.Errorf("stat .latis dir: %w", raceStatErr)
+			}
+			if !raceDirInfo.IsDir() {
+				return errors.New(".latis must be a regular directory (symlinks are not allowed)")
+			}
+			if raceFileInfo, raceFileErr := root.Lstat(relPath); raceFileErr == nil {
+				if !raceFileInfo.Mode().IsRegular() {
+					return errors.New(".latis/audit-state.json must be a regular file (symlinks are not allowed)")
+				}
+			} else if !errors.Is(raceFileErr, os.ErrNotExist) {
+				return fmt.Errorf("stat audit state ledger: %w", raceFileErr)
+			}
 		}
 	}
 
@@ -282,6 +301,13 @@ func (l *AuditStateLedger) Save(repoRoot string) error {
 	}
 	if renameErr := root.Rename(tmpRel, relPath); renameErr != nil {
 		return renameErr
+	}
+	l.Version = targetVersion
+	if l.Files == nil {
+		l.Files = toMarshal.Files
+	}
+	if l.Findings == nil {
+		l.Findings = toMarshal.Findings
 	}
 	success = true
 	return nil
