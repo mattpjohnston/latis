@@ -109,7 +109,9 @@ type Options struct {
 	PromptFile      string
 	Progress        io.Writer
 	EventWriter     io.Writer
+	Emitter         *EventEmitter
 	RunID           string
+	Nested          bool
 
 	// Optional dependency hooks for hermetic testing. Nil uses standard OS defaults.
 	Runner           AgentRunner

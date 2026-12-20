@@ -47,13 +47,6 @@ type Server struct {
 	cfg Config
 }
 
-type rpcRequest struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params,omitempty"`
-}
-
 type rpcResponse struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id"`
@@ -180,7 +173,7 @@ func readBoundedLine(br *bufio.Reader, limit int) (line []byte, tooLong bool, er
 	}
 }
 
-func writeRPCResponse(w io.Writer, resp rpcResponse) error {
+func writeRPCResponse(w io.Writer, resp any) error {
 	b, err := json.Marshal(resp)
 	if err != nil {
 		return err
@@ -190,32 +183,144 @@ func writeRPCResponse(w io.Writer, resp rpcResponse) error {
 	return err
 }
 
-func (s *Server) handleRawLine(ctx context.Context, raw []byte) (rpcResponse, bool) {
-	var req rpcRequest
-	if err := json.Unmarshal(raw, &req); err != nil {
+func (s *Server) handleRawLine(ctx context.Context, raw []byte) (any, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, false
+	}
+	// First check raw JSON syntax strictly so type mismatches return -32600 instead of -32700.
+	var syntaxCheck json.RawMessage
+	if err := json.Unmarshal(trimmed, &syntaxCheck); err != nil {
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      json.RawMessage("null"),
 			Error:   &rpcError{Code: rpcErrParseError, Message: "invalid JSON: " + err.Error()},
 		}, true
 	}
-	id := req.ID
-	if len(bytes.TrimSpace(id)) == 0 {
-		// Notification without id: never emit a reply.
-		if req.Method == "notifications/initialized" || strings.HasPrefix(req.Method, "notifications/") {
-			return rpcResponse{}, false
+
+	if trimmed[0] == '[' {
+		var batch []json.RawMessage
+		if err := json.Unmarshal(trimmed, &batch); err != nil {
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
+				Error:   &rpcError{Code: rpcErrInvalidRequest, Message: "invalid JSON-RPC batch"},
+			}, true
 		}
-		id = json.RawMessage("null")
+		if len(batch) == 0 {
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
+				Error:   &rpcError{Code: rpcErrInvalidRequest, Message: "empty JSON-RPC batch"},
+			}, true
+		}
+		replies := make([]rpcResponse, 0, len(batch))
+		for _, item := range batch {
+			if resp, hasReply := s.handleSingleValue(ctx, item); hasReply {
+				replies = append(replies, resp)
+			}
+		}
+		if len(replies) == 0 {
+			return nil, false
+		}
+		return replies, true
 	}
-	if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
+
+	resp, hasReply := s.handleSingleValue(ctx, trimmed)
+	if !hasReply {
+		return nil, false
+	}
+	return resp, true
+}
+
+func isValidRPCID(raw json.RawMessage) bool {
+	t := bytes.TrimSpace(raw)
+	if len(t) == 0 {
+		return false
+	}
+	if bytes.Equal(t, []byte("null")) {
+		return true
+	}
+	if t[0] == '"' {
+		var s string
+		return json.Unmarshal(t, &s) == nil
+	}
+	if t[0] == '-' || (t[0] >= '0' && t[0] <= '9') {
+		var n json.Number
+		return json.Unmarshal(t, &n) == nil
+	}
+	return false
+}
+
+func (s *Server) handleSingleValue(ctx context.Context, raw []byte) (rpcResponse, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return rpcResponse{
 			JSONRPC: "2.0",
-			ID:      id,
-			Error:   &rpcError{Code: rpcErrInvalidRequest, Message: "expected jsonrpc 2.0 request with non-empty method"},
+			ID:      json.RawMessage("null"),
+			Error:   &rpcError{Code: rpcErrInvalidRequest, Message: "expected jsonrpc 2.0 request object"},
 		}, true
 	}
 
-	switch req.Method {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil {
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("null"),
+			Error:   &rpcError{Code: rpcErrInvalidRequest, Message: "expected jsonrpc 2.0 request object"},
+		}, true
+	}
+
+	rawID, hasID := fields["id"]
+	id := json.RawMessage("null")
+	if hasID {
+		if !isValidRPCID(rawID) {
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
+				Error:   &rpcError{Code: rpcErrInvalidRequest, Message: "invalid jsonrpc id (expected string, number, or null)"},
+			}, true
+		}
+		id = bytes.TrimSpace(rawID)
+	}
+
+	var versionStr string
+	if rawVer, ok := fields["jsonrpc"]; !ok || json.Unmarshal(rawVer, &versionStr) != nil || versionStr != "2.0" {
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      id,
+			Error:   &rpcError{Code: rpcErrInvalidRequest, Message: "expected jsonrpc \"2.0\""},
+		}, true
+	}
+
+	var method string
+	if rawMethod, ok := fields["method"]; !ok || json.Unmarshal(rawMethod, &method) != nil || strings.TrimSpace(method) == "" {
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      id,
+			Error:   &rpcError{Code: rpcErrInvalidRequest, Message: "expected non-empty string method"},
+		}, true
+	}
+
+	var params json.RawMessage
+	if rawParams, ok := fields["params"]; ok {
+		pt := bytes.TrimSpace(rawParams)
+		if len(pt) == 0 || (pt[0] != '{' && pt[0] != '[') {
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      id,
+				Error:   &rpcError{Code: rpcErrInvalidParams, Message: "expected params object or array"},
+			}, true
+		}
+		params = pt
+	}
+
+	// Per JSON-RPC 2.0, any valid request with an absent "id" member is a notification and gets no reply.
+	if !hasID {
+		return rpcResponse{}, false
+	}
+
+	switch method {
 	case "initialize":
 		execMode := "passive"
 		if s.cfg.AllowExec {
@@ -236,8 +341,6 @@ func (s *Server) handleRawLine(ctx context.Context, raw []byte) (rpcResponse, bo
 				},
 			},
 		}, true
-	case "notifications/initialized":
-		return rpcResponse{}, false
 	case "ping":
 		return rpcResponse{
 			JSONRPC: "2.0",
@@ -253,15 +356,15 @@ func (s *Server) handleRawLine(ctx context.Context, raw []byte) (rpcResponse, bo
 			},
 		}, true
 	case "tools/call":
-		var params toolCallParams
-		if err := json.Unmarshal(req.Params, &params); err != nil {
+		var callParams toolCallParams
+		if err := json.Unmarshal(params, &callParams); err != nil {
 			return rpcResponse{
 				JSONRPC: "2.0",
 				ID:      id,
 				Error:   &rpcError{Code: rpcErrInvalidParams, Message: "invalid tools/call params: " + err.Error()},
 			}, true
 		}
-		res := s.callTool(ctx, params)
+		res := s.callTool(ctx, callParams)
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      id,
@@ -271,7 +374,7 @@ func (s *Server) handleRawLine(ctx context.Context, raw []byte) (rpcResponse, bo
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      id,
-			Error:   &rpcError{Code: rpcErrMethodNotFound, Message: fmt.Sprintf("unknown method %q", req.Method)},
+			Error:   &rpcError{Code: rpcErrMethodNotFound, Message: fmt.Sprintf("unknown method %q", method)},
 		}, true
 	}
 }

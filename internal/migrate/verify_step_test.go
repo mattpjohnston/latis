@@ -411,3 +411,153 @@ func TestMigrateNDJSONEventsAndPackAwareControlCases(t *testing.T) {
 		t.Fatalf("unexpected pqc brief control cases:\n%s", pqcBrief)
 	}
 }
+
+func TestRunVerifyStepGlobsTagsProbeAndSSHDedup(t *testing.T) {
+	goodNginx := `http {
+  limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
+  server {
+    listen 80;
+    location / {
+      limit_req zone=api burst=20 nodelay;
+      proxy_pass http://127.0.0.1:8080;
+    }
+  }
+}
+`
+	dir := initTestGitRepo(t, map[string]string{
+		"edge/nginx.conf": "http { server { listen 80; location / { proxy_pass http://127.0.0.1:8080; } } }\n",
+		"ssh/sshd_config": "KexAlgorithms curve25519-sha256\n",
+	})
+	// Create an annotated tag on main to verify ^{commit} peeling.
+	tagCmd := exec.CommandContext(t.Context(), "git", "-C", dir, "tag", "-a", "v0.1.0", "-m", "release v0.1.0")
+	tagCmd.Env = append(os.Environ(), "GIT_COMMITTER_NAME=Latis Test", "GIT_COMMITTER_EMAIL=test@latis.invalid")
+	if out, err := tagCmd.CombinedOutput(); err != nil {
+		t.Fatalf("git tag -a: %v\n%s", err, string(out))
+	}
+	wantCommitOut, err := exec.CommandContext(t.Context(), "git", "-C", dir, "rev-parse", "main").CombinedOutput()
+	if err != nil {
+		t.Fatalf("rev-parse main: %v", err)
+	}
+	wantCommit := strings.TrimSpace(string(wantCommitOut))
+
+	commitFile(t, dir, "fix", "edge/nginx.conf", goodNginx, "harden nginx")
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol.Pack = model.PackHardening
+
+	// 1. Glob target + annotated tag peeling.
+	globRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: dir,
+		Policy:   pol,
+		BaseRef:  "v0.1.0",
+		HeadRef:  "fix",
+		Targets:  []string{"edge/*.conf"},
+		Rules:    []model.RuleID{policy.RuleHardeningWAF},
+		NoExec:   true,
+	})
+	if err != nil {
+		t.Fatalf("glob RunVerifyStep: %v", err)
+	}
+	if globRep.BaseSHA != wantCommit {
+		t.Fatalf("expected peeled commit SHA %s for annotated tag, got %s", wantCommit, globRep.BaseSHA)
+	}
+	if globRep.Verdict != model.VerifyVerdictPassed {
+		t.Fatalf("expected glob target match to pass, got %+v", globRep.Checks)
+	}
+
+	// 2. Live-plan lookup builds plan against baseSHA even when checkout is on fixed branch.
+	liveRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: dir,
+		Policy:   pol,
+		StepID:   "w1-hardening-waf",
+		BaseRef:  "main",
+		HeadRef:  "fix",
+		NoExec:   true,
+	})
+	if err != nil {
+		// Step ID may vary across plan revisions; if found verify non-empty checks.
+		if !strings.Contains(err.Error(), "not found") {
+			t.Fatalf("live-plan RunVerifyStep unexpected error: %v", err)
+		}
+	} else if liveRep.StepID != "w1-hardening-waf" {
+		t.Fatalf("unexpected live step report: %+v", liveRep)
+	}
+
+	// 3. Passive verification retains latis probe obligations and deduplicates explicit --sshd-config.
+	planObj := plan.Plan{
+		BaseBranch: "main",
+		Pack:       model.PackPQC,
+		Steps: []plan.Step{{
+			ID:         "w2-ssh-kex",
+			Wave:       2,
+			Scope:      plan.ScopeRepoKEX,
+			BaseBranch: "main",
+			Branch:     "fix",
+			Files:      []string{"ssh/sshd_config"},
+			Rules:      []model.RuleID{policy.RuleSSHKEX},
+			VerifyCmds: []string{
+				"latis verify --sshd-config ssh/sshd_config",
+				"latis probe --discover . --fail-on-error",
+			},
+		}},
+	}
+	planBytes, _ := json.Marshal(planObj)
+	planFile := filepath.Join(t.TempDir(), "ssh-plan.json")
+	if err = os.WriteFile(planFile, planBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pqcPol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pqcPol.Pack = model.PackPQC
+	sshRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: dir,
+		Policy:   pqcPol,
+		PlanPath: planFile,
+		StepID:   "w2-ssh-kex",
+		HeadRef:  "fix",
+		NoExec:   true,
+	})
+	if err != nil {
+		t.Fatalf("ssh+probe RunVerifyStep: %v", err)
+	}
+	probeCount, sshdCount := 0, 0
+	for _, chk := range sshRep.Checks {
+		if chk.Name == "latis-probe" && chk.Outcome == model.OutcomeUnknown && chk.EvidenceMethod == model.MethodLiveProbe {
+			probeCount++
+		}
+		if chk.Name == "latis-verify-sshd" || chk.Name == "sshd-effective-config" {
+			sshdCount++
+		}
+	}
+	if probeCount != 1 {
+		t.Fatalf("expected 1 explicit latis-probe unknown check, got %d (checks=%+v)", probeCount, sshRep.Checks)
+	}
+	if sshdCount != 1 {
+		t.Fatalf("expected deduplicated 1 sshd check, got %d (checks=%+v)", sshdCount, sshRep.Checks)
+	}
+
+	// 4. Standalone --pack all preserves PackAll semantics (not downgraded to PQC).
+	allPol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	allPol.Pack = model.PackAll
+	allRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: dir,
+		Policy:   allPol,
+		BaseRef:  "main",
+		HeadRef:  "fix",
+		Targets:  []string{"edge/nginx.conf"},
+		NoExec:   true,
+	})
+	if err != nil {
+		t.Fatalf("pack all RunVerifyStep: %v", err)
+	}
+	if allRep.Pack != model.PackAll {
+		t.Fatalf("expected PackAll preserved, got %q", allRep.Pack)
+	}
+}

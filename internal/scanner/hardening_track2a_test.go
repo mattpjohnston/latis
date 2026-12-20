@@ -119,4 +119,19 @@ func TestScanRepoHardeningControlsPopulatedOnlyForPassingHardeningFiles(t *testi
 	if len(resPQC.HardeningControls) != 0 {
 		t.Fatalf("expected empty HardeningControls under pqc pack, got %+v", resPQC.HardeningControls)
 	}
+
+	// Root-level testdata/ fixtures must be excluded from HardeningControls.
+	if err = os.MkdirAll(filepath.Join(dir, "testdata"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(dir, "testdata", "sample.conf"), []byte(goodNginx), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resRootTD, err := scanner.ScanRepo(t.Context(), dir, polHard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resRootTD.HardeningControls["testdata/sample.conf"]) != 0 {
+		t.Fatalf("expected root-level testdata/sample.conf excluded from HardeningControls, got %+v", resRootTD.HardeningControls)
+	}
 }

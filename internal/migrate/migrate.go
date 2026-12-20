@@ -21,8 +21,39 @@ import (
 
 // Run executes the deterministic factual-tier planner, filters steps, and runs either
 // a zero-mutation dry-run or the closed-loop stacked-branch remediation engine.
-func Run(ctx context.Context, opts Options) (*Report, error) {
+func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	start := time.Now()
+	emitter := opts.Emitter
+	if emitter == nil {
+		emitter = NewEventEmitter(opts.EventWriter, opts.RunID)
+	}
+	started := false
+	defer func() {
+		if !started && emitter == nil {
+			return
+		}
+		status := "ok"
+		errMsg := ""
+		if runErr != nil {
+			status = "error"
+			errMsg = runErr.Error()
+		} else if report != nil && report.HasFailures() {
+			status = "failed"
+		}
+		payload := map[string]any{
+			"scope":      "migrate",
+			"nested":     opts.Nested,
+			"status":     status,
+			"elapsed_ms": elapsedMS(start),
+		}
+		if errMsg != "" {
+			payload["error"] = errMsg
+		}
+		if report != nil {
+			payload["summary"] = report.Summary
+		}
+		emitter.Emit(EventRunCompleted, opts.RepoRoot, "", 0, payload)
+	}()
 
 	if opts.Wave < 0 || opts.Wave > 3 {
 		return nil, fmt.Errorf("invalid --wave %d (valid: 1, 2, 3)", opts.Wave)
@@ -73,7 +104,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			}
 			opts.Policy.Pack = resolvedPack
 		}
-		report := &Report{
+		report = &Report{
 			Repo:       opts.RepoRoot,
 			Policy:     string(opts.Policy.Profile),
 			Pack:       opts.Policy.EffectivePack(),
@@ -150,7 +181,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		return nil, err
 	}
 
-	report := &Report{
+	report = &Report{
 		Repo:       opts.RepoRoot,
 		Policy:     string(opts.Policy.Profile),
 		Pack:       opts.Policy.EffectivePack(),
@@ -162,20 +193,16 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	if challengerRunner != nil {
 		report.Challenger = challengerRunner.Name()
 	}
-	emitter := NewEventEmitter(opts.EventWriter, opts.RunID)
+	started = true
 	emitter.Emit(EventRunStarted, opts.RepoRoot, "", 0, map[string]any{
+		"scope":       "migrate",
+		"nested":      opts.Nested,
 		"policy":      report.Policy,
 		"pack":        report.Pack,
 		"base_branch": report.BaseBranch,
 		"dry_run":     report.DryRun,
 		"step_count":  len(steps),
 	})
-	defer func() {
-		emitter.Emit(EventRunCompleted, opts.RepoRoot, "", 0, map[string]any{
-			"summary":    report.Summary,
-			"elapsed_ms": report.ElapsedMS,
-		})
-	}()
 
 	if opts.DryRun {
 		report.Runner = "dry-run"

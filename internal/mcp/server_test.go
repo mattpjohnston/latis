@@ -234,8 +234,66 @@ func TestMCPOversizedRequestAndResponseTruncation(t *testing.T) {
 	if replies[1]["result"] == nil {
 		t.Fatalf("expected server to keep serving after oversized request, got %+v", replies[1])
 	}
+	res2 := replies[2]["result"].(map[string]any)
+	rawText2 := res2["content"].([]any)[0].(map[string]any)["text"].(string)
+	if len(rawText2) > 128 {
+		t.Fatalf("expected truncated fallback <= 128 bytes, got %d bytes: %s", len(rawText2), rawText2)
+	}
 	truncPayload, isErr := toolJSON(t, replies[2])
 	if isErr || truncPayload["truncated"] != true {
 		t.Fatalf("expected truncated response fallback, got err=%v payload=%+v", isErr, truncPayload)
 	}
+}
+
+func TestMCPJSONRPC2Conformance(t *testing.T) {
+	repoDir, _ := initMCPRepo(t)
+	srv, err := mcp.NewServer(mcp.Config{RepoRoot: repoDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var in bytes.Buffer
+	lines := []string{
+		`{"jsonrpc":"2.0","method":"ping"}`,           // notification (absent id) -> no reply
+		`{"jsonrpc":"2.0","id":1,"method":123}`,       // valid JSON, numeric method -> -32600
+		`{"jsonrpc":"2.0","id":true,"method":"ping"}`, // invalid id -> -32600
+		`[]`,                                  // empty batch -> -32600
+		`[{"jsonrpc":"2.0","method":"ping"}]`, // notification-only batch -> no reply
+		`[{"jsonrpc":"2.0","id":10,"method":"ping"},{"jsonrpc":"2.0","method":"x"}]`, // mixed batch -> 1-elem array
+		`123`,       // non-object value -> -32600
+		`{bad json`, // syntax error -> -32700
+	}
+	for _, l := range lines {
+		in.WriteString(l + "\n")
+	}
+	var out bytes.Buffer
+	if err := srv.Serve(t.Context(), &in, &out); err != nil {
+		t.Fatalf("Serve failed: %v", err)
+	}
+	outLines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(outLines) != 6 {
+		t.Fatalf("expected 6 JSON-RPC reply lines, got %d:\n%s", len(outLines), out.String())
+	}
+
+	// Check error codes on lines 0, 1, 2, 4, 5.
+	wantCode := func(idx int, code int) {
+		t.Helper()
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(outLines[idx]), &obj); err != nil {
+			t.Fatalf("line %d invalid JSON %q: %v", idx, outLines[idx], err)
+		}
+		errMap, ok := obj["error"].(map[string]any)
+		if !ok || int(errMap["code"].(float64)) != code {
+			t.Fatalf("line %d expected error code %d, got %+v", idx, code, obj)
+		}
+	}
+	wantCode(0, -32600)
+	wantCode(1, -32600)
+	wantCode(2, -32600)
+	var batch []map[string]any
+	if err := json.Unmarshal([]byte(outLines[3]), &batch); err != nil || len(batch) != 1 || int(batch[0]["id"].(float64)) != 10 {
+		t.Fatalf("line 3 expected 1-element batch reply for id=10, got %q (err=%v)", outLines[3], err)
+	}
+	wantCode(4, -32600)
+	wantCode(5, -32700)
 }

@@ -137,7 +137,7 @@ func TestCLITrack2AVerifyStepEventsMCPAndHooks(t *testing.T) {
 		t.Fatalf("expected 3 MCP replies, got %d:\n%s", len(mcpLines), mcpOut.String())
 	}
 
-	// 6. latis init --hooks --pack hardening.
+	// 6. latis init --hooks --pack hardening, then actually execute the generated hook.
 	cmdInit := exec.CommandContext(t.Context(), bin, "init", repo, "--target", "codex", "--pack", "hardening", "--hooks")
 	if outInit, err := cmdInit.CombinedOutput(); err != nil {
 		t.Fatalf("latis init --hooks failed: %v\n%s", err, string(outInit))
@@ -146,5 +146,60 @@ func TestCLITrack2AVerifyStepEventsMCPAndHooks(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(repo, filepath.FromSlash(rel))); err != nil {
 			t.Fatalf("expected %s created by init --hooks: %v", rel, err)
 		}
+	}
+	hookPath := filepath.Join(repo, ".latis", "hooks", "pre-commit-verify.sh")
+	hookEnv := append(os.Environ(), "PATH="+filepath.Dir(bin)+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// Clean index -> hook exits 0.
+	cmdHookClean := exec.CommandContext(t.Context(), hookPath)
+	cmdHookClean.Dir = repo
+	cmdHookClean.Env = hookEnv
+	if outClean, err := cmdHookClean.CombinedOutput(); err != nil {
+		t.Fatalf("generated hook failed on clean index: %v\n%s", err, string(outClean))
+	}
+
+	// Stage a hardening regression (remove limit_req) -> hook exits non-zero.
+	if err := os.WriteFile(filepath.Join(repo, "nginx.conf"), []byte("http { server { listen 80; location / { proxy_pass http://127.0.0.1:8080; } } }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if outAdd, err := exec.CommandContext(t.Context(), "git", "-C", repo, "add", "nginx.conf").CombinedOutput(); err != nil {
+		t.Fatalf("git add regression: %v\n%s", err, string(outAdd))
+	}
+	cmdHookBad := exec.CommandContext(t.Context(), hookPath)
+	cmdHookBad.Dir = repo
+	cmdHookBad.Env = hookEnv
+	if outBad, err := cmdHookBad.CombinedOutput(); err == nil {
+		t.Fatalf("expected generated hook to reject staged hardening regression, out=%s", string(outBad))
+	}
+
+	// 7. Restore clean repo and verify error path with --events ndjson emits strictly parseable NDJSON with status=error (no plain error line).
+	if outReset, err := exec.CommandContext(t.Context(), "git", "-C", repo, "reset", "--hard", "HEAD").CombinedOutput(); err != nil {
+		t.Fatalf("git reset --hard HEAD: %v\n%s", err, string(outReset))
+	}
+	cmdErrEv := exec.CommandContext(t.Context(), bin, "migrate", repo, "--base", "track2a-missing-branch", "--events", "ndjson")
+	var errEvStderr bytes.Buffer
+	cmdErrEv.Stderr = &errEvStderr
+	if err := cmdErrEv.Run(); err == nil {
+		t.Fatal("expected non-zero exit for missing base branch")
+	}
+	errLines := strings.Split(strings.TrimSpace(errEvStderr.String()), "\n")
+	if len(errLines) == 0 || errLines[0] == "" {
+		t.Fatalf("expected NDJSON error event on stderr")
+	}
+	sawErrCompleted := false
+	for _, line := range errLines {
+		var ev map[string]any
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("stderr corrupted with non-JSON line %q: %v", line, err)
+		}
+		if ev["event"] == "run_completed" {
+			payload, _ := ev["payload"].(map[string]any)
+			if payload["status"] == "error" && strings.Contains(payload["error"].(string), "track2a-missing-branch") {
+				sawErrCompleted = true
+			}
+		}
+	}
+	if !sawErrCompleted {
+		t.Fatalf("expected run_completed status=error event, got:\n%s", errEvStderr.String())
 	}
 }

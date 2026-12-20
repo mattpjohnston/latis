@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -109,7 +111,9 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 
 	var step plan.Step
 	hasStep := false
-	if opts.PlanPath != "" || opts.StepID != "" {
+	var loadedPlan *plan.Plan
+	var deferredLiveStepLookup bool
+	if opts.PlanPath != "" {
 		migOpts := Options{
 			RepoRoot:   opts.RepoRoot,
 			Policy:     opts.Policy,
@@ -123,13 +127,12 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 		if planErr != nil {
 			return nil, planErr
 		}
-		if opts.PlanPath != "" {
-			resolvedPack, packErr := reconcilePolicyPackWithPlan(opts.Policy.Pack, remPlan)
-			if packErr != nil {
-				return nil, packErr
-			}
-			opts.Policy.Pack = resolvedPack
+		resolvedPack, packErr := reconcilePolicyPackWithPlan(opts.Policy.Pack, remPlan)
+		if packErr != nil {
+			return nil, packErr
 		}
+		opts.Policy.Pack = resolvedPack
+		loadedPlan = remPlan
 		switch {
 		case opts.StepID != "":
 			filtered, filtErr := filterPlanSteps(remPlan.Steps, 0, opts.StepID, nil)
@@ -150,6 +153,8 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 		if baseRef == "" && strings.TrimSpace(remPlan.BaseBranch) != "" {
 			baseRef = remPlan.BaseBranch
 		}
+	} else if opts.StepID != "" {
+		deferredLiveStepLookup = true
 	}
 	if baseRef == "" {
 		baseRef = "main"
@@ -161,11 +166,12 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 		return nil, err
 	}
 
-	baseSHA, err := gitRevParse(ctx, opts.RepoRoot, baseRef)
+	// Peel annotated tags (e.g. v0.3.0-rc.1) to underlying commit SHAs for stable identities.
+	baseSHA, err := gitRevParse(ctx, opts.RepoRoot, baseRef+"^{commit}")
 	if err != nil {
 		return nil, fmt.Errorf("resolve base ref %q: %w", baseRef, err)
 	}
-	headCommitSHA, err := gitRevParse(ctx, opts.RepoRoot, headRef)
+	headCommitSHA, err := gitRevParse(ctx, opts.RepoRoot, headRef+"^{commit}")
 	if err != nil {
 		return nil, fmt.Errorf("resolve head ref %q: %w", headRef, err)
 	}
@@ -174,18 +180,50 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 		return nil, fmt.Errorf("resolve head tree for %q: %w", headRef, err)
 	}
 
+	// For live-plan lookups (no --plan JSON), build the plan against baseSHA in a detached
+	// temp worktree so steps already fixed on headRef do not disappear from the plan.
+	if deferredLiveStepLookup {
+		baseWT, mkErr := os.MkdirTemp("", "latis-verify-base-wt-*")
+		if mkErr != nil {
+			return nil, fmt.Errorf("create temp base worktree dir: %w", mkErr)
+		}
+		baseDir := filepath.Join(baseWT, "checkout")
+		defer func() {
+			gitRemoveWorktree(context.Background(), opts.RepoRoot, baseDir)
+			_ = os.RemoveAll(baseWT)
+		}()
+		if _, wtErr := runGit(ctx, opts.RepoRoot, "worktree", "add", "--detach", baseDir, baseSHA); wtErr != nil {
+			return nil, fmt.Errorf("checkout detached base worktree at %s: %w", gitutil.ShortSHA(baseSHA), wtErr)
+		}
+		remPlan, _, planErr := loadOrBuildPlan(ctx, Options{
+			RepoRoot:   baseDir,
+			Policy:     opts.Policy,
+			BaseBranch: baseRef,
+		})
+		if planErr != nil {
+			return nil, planErr
+		}
+		filtered, filtErr := filterPlanSteps(remPlan.Steps, 0, opts.StepID, nil)
+		if filtErr != nil {
+			return nil, filtErr
+		}
+		step = filtered[0]
+		hasStep = true
+	}
+
+	changes, err := gitDiffNameStatus(ctx, opts.RepoRoot, baseSHA, headCommitSHA)
+	if err != nil {
+		return nil, err
+	}
 	if !hasStep {
 		step = plan.Step{
 			ID:         "verify-step",
 			BaseBranch: baseRef,
 			Rules:      opts.Rules,
-			Files:      normalizeTargets(opts.Targets),
 		}
-		if len(step.Files) == 0 {
-			changes, diffErr := gitDiffNameStatus(ctx, opts.RepoRoot, baseSHA, headCommitSHA)
-			if diffErr != nil {
-				return nil, diffErr
-			}
+		if len(opts.Targets) > 0 {
+			step.Files = resolveTargetPatternsAtTrees(ctx, opts.RepoRoot, baseSHA, headCommitSHA, changes, opts.Targets)
+		} else {
 			for _, ch := range changes {
 				if !strings.HasPrefix(ch.Status, "D") {
 					step.Files = append(step.Files, filepath.ToSlash(ch.Path))
@@ -193,7 +231,7 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 			}
 		}
 	} else if len(opts.Targets) > 0 {
-		step.Files = normalizeTargets(opts.Targets)
+		step.Files = resolveTargetPatternsAtTrees(ctx, opts.RepoRoot, baseSHA, headCommitSHA, changes, opts.Targets)
 	}
 	if len(opts.Rules) > 0 && hasStep {
 		step.Rules = opts.Rules
@@ -201,13 +239,10 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 	if step.BaseBranch == "" {
 		step.BaseBranch = baseRef
 	}
-	if step.Scope == "" {
-		switch opts.Policy.EffectivePack() {
-		case model.PackHardening:
-			step.Scope = plan.ScopeRepoHardening
-		default:
-			step.Scope = plan.ScopeRepoRuntime
-		}
+	if step.Scope == "" && loadedPlan == nil && opts.Policy.EffectivePack() == model.PackHardening {
+		step.Scope = plan.ScopeRepoHardening
+	} else if step.Scope == "" && opts.Policy.EffectivePack() == model.PackPQC {
+		step.Scope = plan.ScopeRepoRuntime
 	}
 
 	var challengerRunner AgentRunner
@@ -290,6 +325,70 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 		Challenger:    chalRes,
 		ElapsedMS:     elapsedMS(start),
 	}, nil
+}
+
+func resolveTargetPatternsAtTrees(ctx context.Context, repoRoot, baseSHA, headCommitSHA string, changes []gitFileChange, rawTargets []string) []string {
+	patterns := normalizeTargets(rawTargets)
+	if len(patterns) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	var candidates []string
+	addCand := func(p string) {
+		norm := strings.TrimPrefix(filepath.ToSlash(p), "./")
+		if norm == "" || seen[norm] {
+			return
+		}
+		seen[norm] = true
+		candidates = append(candidates, norm)
+	}
+	for _, ch := range changes {
+		if !strings.HasPrefix(ch.Status, "D") {
+			addCand(ch.Path)
+		}
+	}
+	for _, rev := range []string{baseSHA, headCommitSHA} {
+		if paths, err := gitutil.NewSSHTree(ctx, repoRoot, rev).ListPaths(); err == nil {
+			for _, p := range paths {
+				addCand(p)
+			}
+		}
+	}
+
+	resolved := []string{}
+	added := map[string]bool{}
+	addRes := func(p string) {
+		if p == "" || added[p] {
+			return
+		}
+		added[p] = true
+		resolved = append(resolved, p)
+	}
+	for _, pat := range patterns {
+		matchedAny := false
+		trimmed := strings.TrimSuffix(pat, "/")
+		for _, cand := range candidates {
+			if cand == trimmed || strings.HasPrefix(cand, trimmed+"/") {
+				addRes(cand)
+				matchedAny = true
+				continue
+			}
+			if ok, _ := path.Match(pat, cand); ok {
+				addRes(cand)
+				matchedAny = true
+				continue
+			}
+			if ok, _ := path.Match(pat, path.Base(cand)); ok {
+				addRes(cand)
+				matchedAny = true
+			}
+		}
+		if !matchedAny {
+			addRes(pat)
+		}
+	}
+	sort.Strings(resolved)
+	return resolved
 }
 
 func validateGitRefArg(label, ref string) error {

@@ -14,33 +14,33 @@ import (
 	"github.com/mattpjohnston/latis/internal/policy"
 )
 
-func configureEventOutput(eventsFmt, eventsFile string, dryRun bool) (progress io.Writer, eventWriter io.Writer, cleanup func(), err error) {
+func configureEventOutput(eventsFmt, eventsFile string, dryRun bool) (progress io.Writer, emitter *migrate.EventEmitter, ndjsonStderr bool, cleanup func(), err error) {
 	cleanup = func() {}
 	fmtNorm := strings.ToLower(strings.TrimSpace(eventsFmt))
 	fileNorm := strings.TrimSpace(eventsFile)
 	if fmtNorm != "" && fmtNorm != "ndjson" {
-		return nil, nil, cleanup, fmt.Errorf("invalid --events %q (valid: ndjson)", eventsFmt)
+		return nil, nil, false, cleanup, fmt.Errorf("invalid --events %q (valid: ndjson)", eventsFmt)
 	}
 	if fileNorm != "" {
 		f, openErr := os.OpenFile(fileNorm, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if openErr != nil {
-			return nil, nil, cleanup, fmt.Errorf("open --events-file %s: %w", fileNorm, openErr)
+			return nil, nil, false, cleanup, fmt.Errorf("open --events-file %s: %w", fileNorm, openErr)
 		}
 		cleanup = func() { _ = f.Close() }
-		eventWriter = f
+		emitter = migrate.NewEventEmitter(f, "")
 		if !dryRun {
 			progress = os.Stderr
 		}
-		return progress, eventWriter, cleanup, nil
+		return progress, emitter, false, cleanup, nil
 	}
 	if fmtNorm == "ndjson" {
 		// Keep stderr strictly parseable NDJSON when streaming events without --events-file.
-		return nil, os.Stderr, cleanup, nil
+		return nil, migrate.NewEventEmitter(os.Stderr, ""), true, cleanup, nil
 	}
 	if !dryRun {
 		progress = os.Stderr
 	}
-	return progress, nil, cleanup, nil
+	return progress, nil, false, cleanup, nil
 }
 
 func runVerifyStep(ctx context.Context, args []string) (int, error) {

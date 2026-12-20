@@ -56,12 +56,38 @@ func installGateBranchForPack(pack model.PackID) string {
 
 // Run orchestrates multi-repository scanning, endpoint discovery/probing, CycloneDX/DuckDB
 // estate rollup, optional wave-budgeted remediation, resumable checkpointing, and centralized PR tracking.
-func Run(ctx context.Context, opts Options) (*Report, error) {
+func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	start := time.Now()
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	emitter := opts.Emitter
+	if emitter == nil {
+		emitter = migrate.NewEventEmitter(opts.EventWriter, opts.RunID)
+	}
+	defer func() {
+		status := "ok"
+		errMsg := ""
+		if runErr != nil {
+			status = "error"
+			errMsg = runErr.Error()
+		} else if report != nil && report.HasFailures() {
+			status = "failed"
+		}
+		payload := map[string]any{
+			"scope":      "fleet",
+			"status":     status,
+			"elapsed_ms": float64(time.Since(start).Microseconds()) / 1000.0,
+		}
+		if errMsg != "" {
+			payload["error"] = errMsg
+		}
+		if report != nil {
+			payload["summary"] = report.Summary
+		}
+		emitter.Emit(migrate.EventRunCompleted, "", "", 0, payload)
+	}()
 
 	if err := opts.Budget.Validate(); err != nil {
 		return nil, err
@@ -106,20 +132,13 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
-	emitter := migrate.NewEventEmitter(opts.EventWriter, opts.RunID)
 	emitter.Emit(migrate.EventRunStarted, "", "", 0, map[string]any{
+		"scope":  "fleet",
 		"fleet":  fleetName,
 		"policy": defaultPolicyName,
 		"pack":   defaultPack,
 		"repos":  len(targets),
 	})
-	var completedSummary Summary
-	defer func() {
-		emitter.Emit(migrate.EventRunCompleted, "", "", 0, map[string]any{
-			"summary":    completedSummary,
-			"elapsed_ms": float64(time.Since(start).Microseconds()) / 1000.0,
-		})
-	}()
 
 	stateDir := strings.TrimSpace(opts.StateDir)
 	if stateDir == "" {
@@ -562,7 +581,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 
 			effMaxWave := effectiveMaxWave(opts.Budget.MaxWave, w.target.Wave)
 			migSum, finalStatus, ranStep, detailMsg, migErr := executeBudgetedRepoMigration(
-				ctx, opts, absStateDir, ckpt, w.target, w.pol, w.headSHA, repoSteps, effMaxWave, resumed, nowFn,
+				ctx, opts, emitter, absStateDir, ckpt, w.target, w.pol, w.headSHA, repoSteps, effMaxWave, resumed, nowFn,
 			)
 			if w.priorStalled && !ranStep && migErr == nil && finalStatus == RepoBudgetDeferred {
 				// Budget ran out before any migration step on this stalled repo could be retried
@@ -611,14 +630,10 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	}
 
 	elapsedMS := float64(time.Since(start).Microseconds()) / 1000.0
-	var report *Report
 	if len(opts.Tags) > 0 {
-		report = ckpt.buildReportForRepos(resumed, opts.Migrate, opts.DryRun, elapsedMS, activeIDs)
-	} else {
-		report = ckpt.BuildReport(resumed, opts.Migrate, opts.DryRun, elapsedMS)
+		return ckpt.buildReportForRepos(resumed, opts.Migrate, opts.DryRun, elapsedMS, activeIDs), nil
 	}
-	completedSummary = report.Summary
-	return report, nil
+	return ckpt.BuildReport(resumed, opts.Migrate, opts.DryRun, elapsedMS), nil
 }
 
 // Status loads the persisted checkpoint from stateDir and builds a deterministic status report.
@@ -1028,6 +1043,7 @@ func finalizeMigrateSummary(
 func executeBudgetedRepoMigration(
 	ctx context.Context,
 	opts Options,
+	emitter *migrate.EventEmitter,
 	absStateDir string,
 	ckpt *Checkpoint,
 	tgt RepoTarget,
@@ -1156,7 +1172,8 @@ func executeBudgetedRepoMigration(
 			InstallGate:     true,
 			InstallGateOnly: true,
 			Progress:        opts.Progress,
-			EventWriter:     opts.EventWriter,
+			Emitter:         emitter,
+			Nested:          true,
 			RunID:           opts.RunID,
 			LookPath:        opts.LookPath,
 			Getenv:          opts.Getenv,
@@ -1298,7 +1315,8 @@ func executeBudgetedRepoMigration(
 			ChallengerModel:  opts.ChallengerModel,
 			PromptFile:       opts.PromptFile,
 			Progress:         opts.Progress,
-			EventWriter:      opts.EventWriter,
+			Emitter:          emitter,
+			Nested:           true,
 			RunID:            opts.RunID,
 			Runner:           opts.Runner,
 			ChallengerRunner: opts.ChallengerRunner,

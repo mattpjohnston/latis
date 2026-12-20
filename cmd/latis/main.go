@@ -686,7 +686,7 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 		}
 	}
 
-	progress, eventWriter, closeEvents, err := configureEventOutput(*eventsFmt, *eventsFile, *dryRun)
+	progress, emitter, ndjsonStderr, closeEvents, err := configureEventOutput(*eventsFmt, *eventsFile, *dryRun)
 	if err != nil {
 		return 2, err
 	}
@@ -713,9 +713,12 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 		ChallengerModel: *challengerModel,
 		PromptFile:      *promptFile,
 		Progress:        progress,
-		EventWriter:     eventWriter,
+		Emitter:         emitter,
 	})
 	if err != nil {
+		if ndjsonStderr {
+			return 1, nil
+		}
 		return 1, err
 	}
 
@@ -1109,7 +1112,7 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 			}
 		}
 
-		progress, eventWriter, closeEvents, err := configureEventOutput(*eventsFmt, *eventsFile, *dryRun)
+		progress, emitter, ndjsonStderr, closeEvents, err := configureEventOutput(*eventsFmt, *eventsFile, *dryRun)
 		if err != nil {
 			return 2, err
 		}
@@ -1157,9 +1160,12 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 			FailFast:        *failFast,
 			Version:         version,
 			Progress:        progress,
-			EventWriter:     eventWriter,
+			Emitter:         emitter,
 		})
 		if err != nil {
+			if ndjsonStderr {
+				return 1, nil
+			}
 			return 1, err
 		}
 

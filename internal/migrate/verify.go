@@ -324,18 +324,53 @@ func collectPendingVerifyCommands(step plan.Step) []CheckResult {
 		cmdStr := strings.TrimSpace(rawCmd)
 		if cmdStr == "" ||
 			strings.HasPrefix(cmdStr, "latis diff ") ||
-			strings.HasPrefix(cmdStr, "latis scan ") ||
-			strings.HasPrefix(cmdStr, "latis probe ") {
+			strings.HasPrefix(cmdStr, "latis scan ") {
+			continue
+		}
+		if cmdStr == "latis probe" || strings.HasPrefix(cmdStr, "latis probe ") {
+			checks = append(checks, CheckResult{
+				Name:           "latis-probe",
+				Command:        cmdStr,
+				Passed:         false,
+				Outcome:        model.OutcomeUnknown,
+				ReasonCode:     model.ReasonExecDisabled,
+				EvidenceMethod: model.MethodLiveProbe,
+				Output:         "live probe execution disabled in passive mode (--no-exec)",
+			})
 			continue
 		}
 		if cmdStr == "latis verify" || strings.HasPrefix(cmdStr, "latis verify ") {
-			switch {
-			case strings.Contains(cmdStr, "--loopback"):
-				sawLoopback = true
-				pending("latis-verify-loopback", "latis verify --loopback")
-			case strings.Contains(cmdStr, "--sshd-config"):
-				pending("latis-verify-sshd", cmdStr)
-			default:
+			fields, parseErr := splitCommandArgs(cmdStr)
+			if parseErr != nil {
+				pending("latis-verify", cmdStr)
+				continue
+			}
+			hasSpecific := false
+			for i := 2; i < len(fields); i++ {
+				switch fields[i] {
+				case "--loopback":
+					hasSpecific = true
+					sawLoopback = true
+					pending("latis-verify-loopback", "latis verify --loopback")
+				case "--sshd-config":
+					hasSpecific = true
+					if i+1 >= len(fields) || strings.HasPrefix(fields[i+1], "-") {
+						pending("latis-verify-sshd", cmdStr)
+						continue
+					}
+					i++
+					for _, rel := range strings.Split(fields[i], ",") {
+						rel = strings.TrimSpace(rel)
+						if rel == "" {
+							continue
+						}
+						norm := filepath.ToSlash(rel)
+						checkedSSHD[norm] = true
+						pending("latis-verify-sshd", "sshd -T -f "+norm)
+					}
+				}
+			}
+			if !hasSpecific {
 				pending("latis-verify", cmdStr)
 			}
 			continue
@@ -406,8 +441,19 @@ func runStepVerifyCommands(ctx context.Context, repoRoot string, step plan.Step,
 		cmdStr := strings.TrimSpace(rawCmd)
 		if cmdStr == "" ||
 			strings.HasPrefix(cmdStr, "latis diff ") ||
-			strings.HasPrefix(cmdStr, "latis scan ") ||
-			strings.HasPrefix(cmdStr, "latis probe ") {
+			strings.HasPrefix(cmdStr, "latis scan ") {
+			continue
+		}
+		if cmdStr == "latis probe" || strings.HasPrefix(cmdStr, "latis probe ") {
+			record(CheckResult{
+				Name:           "latis-probe",
+				Command:        cmdStr,
+				Passed:         false,
+				Outcome:        model.OutcomeUnknown,
+				ReasonCode:     model.ReasonCheckerUnavailable,
+				EvidenceMethod: model.MethodLiveProbe,
+				Output:         "live probe verification requires external network or operator execution",
+			})
 			continue
 		}
 		if cmdStr == "latis verify" || strings.HasPrefix(cmdStr, "latis verify ") {

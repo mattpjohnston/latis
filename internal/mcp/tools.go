@@ -161,16 +161,25 @@ func (s *Server) jsonToolResult(payload any) toolCallResult {
 		return errorToolResult("marshal tool output: " + err.Error())
 	}
 	if len(b) > s.cfg.MaxResponseBytes {
-		previewCap := max(s.cfg.MaxResponseBytes-256, 256)
-		if previewCap > len(b) {
-			previewCap = len(b)
+		minimal, _ := json.Marshal(map[string]any{"truncated": true})
+		previewCap := min(max(s.cfg.MaxResponseBytes-len(minimal)-48, 0), len(b))
+		fallback := minimal
+		for previewCap > 0 {
+			candidate, mErr := json.Marshal(map[string]any{
+				"truncated":    true,
+				"total_bytes":  len(b),
+				"max_bytes":    s.cfg.MaxResponseBytes,
+				"preview_text": string(b[:previewCap]),
+			})
+			if mErr == nil && len(candidate) <= s.cfg.MaxResponseBytes {
+				fallback = candidate
+				break
+			}
+			previewCap /= 2
 		}
-		fallback, _ := json.Marshal(map[string]any{
-			"truncated":    true,
-			"total_bytes":  len(b),
-			"max_bytes":    s.cfg.MaxResponseBytes,
-			"preview_text": string(b[:previewCap]),
-		})
+		if len(fallback) == 0 || len(fallback) > s.cfg.MaxResponseBytes {
+			fallback = minimal
+		}
 		return toolCallResult{
 			Content: []toolTextContent{{Type: "text", Text: string(fallback)}},
 		}

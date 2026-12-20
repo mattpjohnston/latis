@@ -539,6 +539,7 @@ func isTestPath(rel string) bool {
 	lower := strings.ToLower(filepath.ToSlash(rel))
 	return strings.HasPrefix(lower, "test/") ||
 		strings.HasPrefix(lower, "tests/") ||
+		strings.HasPrefix(lower, "testdata/") ||
 		strings.Contains(lower, "/test/") ||
 		strings.Contains(lower, "/tests/") ||
 		strings.Contains(lower, "/testdata/") ||
