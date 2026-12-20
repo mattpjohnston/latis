@@ -4947,16 +4947,21 @@ const (
 	haproxySampleUnknown haproxySampleType = iota
 	haproxySampleStr
 	haproxySampleInt
+	haproxySampleBool
 	haproxySampleNonIntScalar
 	haproxySampleIP
 )
 
 func (st haproxySampleType) isNonEmptyScalar() bool {
-	return st == haproxySampleInt || st == haproxySampleNonIntScalar || st == haproxySampleIP
+	return st == haproxySampleInt || st == haproxySampleBool || st == haproxySampleNonIntScalar || st == haproxySampleIP
 }
 
 func (st haproxySampleType) isNonInt() bool {
-	return st == haproxySampleStr || st == haproxySampleNonIntScalar || st == haproxySampleIP
+	return st == haproxySampleStr || st == haproxySampleBool || st == haproxySampleNonIntScalar || st == haproxySampleIP
+}
+
+func (st haproxySampleType) hasStrDomain() bool {
+	return st == haproxySampleInt || st == haproxySampleBool || st == haproxySampleIP
 }
 
 type haproxyKnownVal struct {
@@ -5997,7 +6002,7 @@ func (e *haproxyMutationEpochs) applyCond(
 					return
 				}
 			}
-			if act.setsVar && act.isLiteral && prevKV.hasVal && knownSet && prevKV.val == act.literalVal {
+			if act.setsVar && act.isLiteral && prevKV.hasVal && knownSet && prevKV.val == act.literalVal && act.sampleType != haproxySampleUnknown && prevKV.sampleType == act.sampleType {
 				return
 			}
 			if act.delsVar && knownNotExists {
@@ -6281,8 +6286,11 @@ func haproxyActionMutationInfo(lowerAction string, rest []haproxyTok) (haproxyMu
 					case "hdr", "req.hdr", "fhdr", "req.fhdr", "path", "pathq", "url", "base", "unique-id", "uuid", "str":
 						act.sampleType = haproxySampleStr
 						act.varCondFlags &^= haproxyVarCondIntCmp
-					case "method", "bool":
+					case "method":
 						act.sampleType = haproxySampleNonIntScalar
+						act.varCondFlags &^= haproxyVarCondIntCmp
+					case "bool":
+						act.sampleType = haproxySampleBool
 						act.varCondFlags &^= haproxyVarCondIntCmp
 					case "ipv4", "ipv6", "src", "fc_src", "bc_src", "dst":
 						act.sampleType = haproxySampleIP
@@ -6640,6 +6648,10 @@ func haproxyMatchDynScalarStr(tokens []string, st haproxySampleType) (matched, o
 			if n, err := strconv.ParseInt(pat, 10, 64); err == nil && strconv.FormatInt(n, 10) == pat {
 				return false, false
 			}
+		case haproxySampleBool:
+			if pat == "0" || pat == "1" {
+				return false, false
+			}
 		case haproxySampleIP:
 			if _, err := netip.ParseAddr(pat); err == nil {
 				return false, false
@@ -6718,7 +6730,7 @@ func haproxyMatchStaticLiteral(ff haproxyFetchField, tokens []string, kv haproxy
 	}
 	hasHeaderLines := ff.isHdrValue && (kv.hasExactLines() || len(kv.appendedLines()) > 0)
 	if !kv.hasVal && !hasHeaderLines {
-		if kv.dynPresent && (kv.sampleType == haproxySampleInt || kv.sampleType == haproxySampleIP) {
+		if kv.dynPresent && kv.sampleType.hasStrDomain() {
 			return haproxyMatchDynScalarStr(tokens, kv.sampleType)
 		}
 		return false, false
@@ -15830,6 +15842,16 @@ func (b *haproxyCNFBuilder) evalVarIsInt(varName string, ep haproxyMutationEpoch
 		case cw.sampleType.isNonInt():
 			thenRes = haproxySlotLit{constVal: false, isConst: true}
 		default:
+			if cw.sampleSrcKey != "" {
+				srcFF := haproxyParseFetchField(cw.sampleSrcKey)
+				if !srcFF.hasConv && srcFF.fetchName == "var" && srcFF.varName != "" {
+					thenRes = b.evalVarIsInt(srcFF.varName, cw.prevEpochs)
+					if b.overflow {
+						return haproxySlotLit{}
+					}
+					break
+				}
+			}
 			ff := haproxyFetchField{dom: haproxyDomVar, varName: varName}
 			thenRes = haproxySlotLit{lit: b.internAtom(haproxyEpochAtomKey("varisint:var("+varName+")", ff, ep))}
 		}
@@ -16165,6 +16187,12 @@ func (b *haproxyCNFBuilder) evalNonRateTokens(tokens []string, cachedBaseKey str
 					break
 				}
 			}
+			if !b.overflow && ff.isVarValue && ff.varName != "" && !cw.deleted && cw.sampleType.hasStrDomain() {
+				if m, okM := haproxyMatchDynScalarStr(tokens, cw.sampleType); okM {
+					thenRes = haproxySlotLit{constVal: m, isConst: true}
+					break
+				}
+			}
 			v := b.internAtom(haproxyEpochAtomKey(baseKey, ff, ep))
 			thenRes = haproxySlotLit{lit: v}
 			if !b.overflow && ff.isVarValue && ff.varName != "" {
@@ -16362,6 +16390,12 @@ func (b *haproxyCNFBuilder) evalSampleSrcMatchesVarPred(
 					return haproxySlotLit{}, false
 				}
 			default:
+				if varCW.sampleType.hasStrDomain() {
+					if m, okM := haproxyMatchDynScalarStr(tokens, varCW.sampleType); okM {
+						thenLit = haproxySlotLit{constVal: m, isConst: true}
+						break
+					}
+				}
 				return haproxySlotLit{}, false
 			}
 			elseLit, okE := b.evalSampleSrcMatchesVarPred(sampleSrcKey, varCW.prevEpochs, varFF, tokens, depth+1)
@@ -16379,6 +16413,11 @@ func (b *haproxyCNFBuilder) evalSampleSrcMatchesVarPred(
 		}
 		if lit, _, okLit := resolveHAProxyKnownSampleLiteral(sampleSrcKey, ep); okLit {
 			if m, okM := haproxyMatchStaticLiteral(varFF, tokens, haproxyKnownVal{hasVal: true, val: lit}); okM {
+				return haproxySlotLit{constVal: m, isConst: true}, true
+			}
+		}
+		if kv, okKV := ep.knownVar(srcFF.varName); okKV && kv.dynPresent && kv.sampleType.hasStrDomain() {
+			if m, okM := haproxyMatchDynScalarStr(tokens, kv.sampleType); okM {
 				return haproxySlotLit{constVal: m, isConst: true}, true
 			}
 		}

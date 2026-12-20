@@ -1300,5 +1300,78 @@ frontend public
   http-request track-sc0 src
   http-request deny deny_status 429 if { var(txn.x) -m str a } { sc_http_req_rate(0) gt 10 }
 `, false)
+		check(t, "r7_b7_str_5_then_cond_int_5_then_ifgt_10_str_5_credited", `
+frontend public
+  bind *:80
+  mode http
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request set-var(txn.x) str(5)
+  http-request set-var(txn.x) int(5) if { method GET }
+  http-request set-var(txn.x,ifgt) int(10)
+  http-request track-sc0 src
+  http-request deny deny_status 429 if { method GET } { var(txn.x) -m str 5 } { sc_http_req_rate(0) gt 10 }
+`, true)
+		check(t, "r7_b7_int_5_then_cond_str_5_then_ifgt_10_str_5_rejected", `
+frontend public
+  bind *:80
+  mode http
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request set-var(txn.x) int(5)
+  http-request set-var(txn.x) str(5) if { method GET }
+  http-request set-var(txn.x,ifgt) int(10)
+  http-request track-sc0 src
+  http-request deny deny_status 429 if { method GET } { var(txn.x) -m str 5 } { sc_http_req_rate(0) gt 10 }
+`, false)
+		check(t, "r7_b7_cond_str_hello_var_copy_ifgt_int_1_str_hello_rejected", `
+frontend public
+  bind *:80
+  mode http
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request set-var(txn.a) str(hello) if { method GET }
+  http-request set-var(txn.x) var(txn.a)
+  http-request set-var(txn.x,ifgt) int(1)
+  http-request track-sc0 src
+  http-request deny deny_status 429 if { method GET } { var(txn.x) -m str hello } { sc_http_req_rate(0) gt 10 }
+`, false)
+		check(t, "r7_b7_str_a_then_ifgt_bool_1_str_a_rejected", `
+frontend public
+  bind *:80
+  mode http
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request set-var(txn.x) str(a)
+  http-request set-var(txn.x,ifgt) bool(1)
+  http-request track-sc0 src
+  http-request deny deny_status 429 if { var(txn.x) -m str a } { sc_http_req_rate(0) gt 10 }
+`, false)
+		check(t, "r7_b7_cond_src_var_copy_str_hello_rejected", `
+frontend public
+  bind *:80
+  mode http
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request set-var(txn.a) src if { method GET }
+  http-request set-var(txn.x) var(txn.a)
+  http-request track-sc0 src
+  http-request deny deny_status 429 if { method GET } { var(txn.x) -m str hello } { sc_http_req_rate(0) gt 10 }
+`, false)
+		check(t, "r7_b7_str_a_then_ifgt_bool_1_str_1_credited", `
+frontend public
+  bind *:80
+  mode http
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request set-var(txn.x) str(a)
+  http-request set-var(txn.x,ifgt) bool(1)
+  http-request track-sc0 src
+  http-request deny deny_status 429 if { var(txn.x) -m str 1 } { sc_http_req_rate(0) gt 10 }
+`, true)
+		check(t, "r7_b7_cond_src_var_copy_str_ipv4_credited", `
+frontend public
+  bind *:80
+  mode http
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request set-var(txn.a) src if { method GET }
+  http-request set-var(txn.x) var(txn.a)
+  http-request track-sc0 src
+  http-request deny deny_status 429 if { method GET } { var(txn.x) -m str 1.2.3.4 } { sc_http_req_rate(0) gt 10 }
+`, true)
 	})
 }
