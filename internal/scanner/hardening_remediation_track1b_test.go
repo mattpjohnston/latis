@@ -481,6 +481,23 @@ EGRESS
 			name:    "r4_b3_try_tolist_coerced_tomap_attr_and_bool",
 			dirExpr: `try({x="INGRESS",y=tolist([tomap({a=1,b="c"}).a,true])},{x="EGRESS"}).x`,
 		},
+		// Round 5 B3: coerced element types preserved across try() postfix steps and conditional collections.
+		{
+			name:    "r5_b3_try_postfix_index_tolist_coerced_string",
+			dirExpr: `try({x="INGRESS",y=tolist([try(tolist([1,"a"]))[0],true])},{x="EGRESS"}).x`,
+		},
+		{
+			name:    "r5_b3_try_postfix_attr_tomap_coerced_string",
+			dirExpr: `try({x="INGRESS",y=tolist([try(tomap({a=1,b="c"})).a,true])},{x="EGRESS"}).x`,
+		},
+		{
+			name:    "r5_b3_conditional_tolist_element_coerced_string",
+			dirExpr: `try({x="INGRESS",y=tolist([element(true ? tolist([1,"a"]) : null, 0), true])},{x="EGRESS"}).x`,
+		},
+		{
+			name:    "r5_b3_conditional_tomap_lookup_coerced_string",
+			dirExpr: `try({x="INGRESS",y=tolist([lookup(true ? tomap({a=1,b="c"}) : null, "a"), true])},{x="EGRESS"}).x`,
+		},
 	}
 
 	for _, tc := range rejectCases {
@@ -492,4 +509,16 @@ EGRESS
 			}
 		})
 	}
+	t.Run("reject_r5_b3_local_try_postfix_and_conditional_collection", func(t *testing.T) {
+		base1 := buildBase(`  x = tolist([1, "a"])`+"\n", `try({x="INGRESS",y=tolist([try(local.x)[0],true])},{x="EGRESS"}).x`)
+		assertTriggersBudget(t, "r5_b3_local_try_postfix", base1)
+		if msg := scanner.VerifyFileRemediation("infra/t1b_b3_r5_local_try.tf", []byte(base1), []byte(headLiteralEgress), accessRules, pol); msg == "" {
+			t.Fatal("r5_b3_local_try_postfix: expected remediation to be rejected")
+		}
+		base2 := buildBase(`  x = true ? tolist([1, "a"]) : null`+"\n", `try({x="INGRESS",y=tolist([element(local.x, 0), true])},{x="EGRESS"}).x`)
+		assertTriggersBudget(t, "r5_b3_local_cond_coll", base2)
+		if msg := scanner.VerifyFileRemediation("infra/t1b_b3_r5_local_cond.tf", []byte(base2), []byte(headLiteralEgress), accessRules, pol); msg == "" {
+			t.Fatal("r5_b3_local_cond_coll: expected remediation to be rejected")
+		}
+	})
 }

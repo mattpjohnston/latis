@@ -3415,7 +3415,7 @@ func (st *tfTargetedEvalState) resolveNodeTyped(expr *gotreesitter.Node, steps [
 				if resSt != tfTargetedResolved {
 					return nil, nil, tfKindUnknown, resSt
 				}
-				if len(steps) == 0 && len(resRem) == 0 && unifiedKind != tfKindNull && unifiedKind != tfKindUnknown {
+				if len(steps) == 0 && len(resRem) == 0 && unifiedKind != tfKindNull && unifiedKind != tfKindUnknown && !hclTargetedIsCollectionNode(resNode, st.lang) {
 					return resNode, resRem, unifiedKind, tfTargetedResolved
 				}
 				return resNode, resRem, innerKind, resSt
@@ -3671,7 +3671,14 @@ func (st *tfTargetedEvalState) resolveNodeTyped(expr *gotreesitter.Node, steps [
 								return nil, nil, tfKindUnknown, tfTargetedUnresolved
 							}
 							if len(steps) > 0 {
-								return st.resolveNodeTyped(cand, steps, depth+1)
+								resNode, resRem, innerKind, resSt := st.resolveNodeTyped(cand, steps, depth+1)
+								if resSt != tfTargetedResolved {
+									return nil, nil, tfKindUnknown, resSt
+								}
+								if len(steps) == 1 && len(resRem) == 0 && (candKind == tfKindString || candKind == tfKindNumber || candKind == tfKindBool) {
+									return resNode, resRem, candKind, tfTargetedResolved
+								}
+								return resNode, resRem, innerKind, resSt
 							}
 							return cand, nil, candKind, tfTargetedResolved
 						}

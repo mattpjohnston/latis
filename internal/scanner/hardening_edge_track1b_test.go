@@ -1049,4 +1049,176 @@ frontend public
   http-request deny deny_status 429 if !{ var(txn.x) -m str a } { sc_http_req_rate(0) gt 10 }
 `, false)
 	})
+
+	t.Run("r5_b6_cond_dyn_set_hdr_avail_and_uncond_add_cross_shift", func(t *testing.T) {
+		check(t, "r5_b6_del_cond_dyn_set_hdr_not_found_rejected", `
+frontend public
+  bind *:80
+  mode http
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request del-header X
+  http-request set-header X %[path] if { method GET }
+  http-request track-sc0 src
+  http-request deny deny_status 429 if { method GET } !{ hdr(X) -m found } { sc_http_req_rate(0) gt 10 }
+`, false)
+		check(t, "r5_b6_uncond_add_a_fhdr_le_1_hdr_gt_2_rejected", `
+frontend public
+  bind *:80
+  mode http
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request add-header X a
+  http-request track-sc0 src
+  http-request deny deny_status 429 if { req.fhdr_cnt(X) le 1 } { hdr_cnt(X) gt 2 } { sc_http_req_rate(0) gt 10 }
+`, false)
+		check(t, "r5_b6_uncond_add_ab_fhdr_ge_2_hdr_le_2_rejected", `
+frontend public
+  bind *:80
+  mode http
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request add-header X a,b
+  http-request track-sc0 src
+  http-request deny deny_status 429 if { req.fhdr_cnt(X) ge 2 } { hdr_cnt(X) le 2 } { sc_http_req_rate(0) gt 10 }
+`, false)
+	})
+
+	t.Run("r5_b7_non_literal_var_avail_exists_and_modifier_semantics", func(t *testing.T) {
+		check(t, "r5_b7_ifgt_int_1_not_found_rejected", `
+frontend public
+  bind *:80
+  mode http
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request set-var(txn.x,ifgt) int(1)
+  http-request track-sc0 src
+  http-request deny deny_status 429 if !{ var(txn.x) -m found } { sc_http_req_rate(0) gt 10 }
+`, false)
+		check(t, "r5_b7_ifgt_hdr_cnt_not_found_rejected", `
+frontend public
+  bind *:80
+  mode http
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request set-var(txn.x,ifgt) hdr_cnt(X)
+  http-request track-sc0 src
+  http-request deny deny_status 429 if !{ var(txn.x) -m found } { sc_http_req_rate(0) gt 10 }
+`, false)
+		check(t, "r5_b7_set_int_5_then_ifgt_int_10_not_found_rejected", `
+frontend public
+  bind *:80
+  mode http
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request set-var(txn.x) int(5)
+  http-request set-var(txn.x,ifgt) int(10)
+  http-request track-sc0 src
+  http-request deny deny_status 429 if !{ var(txn.x) -m found } { sc_http_req_rate(0) gt 10 }
+`, false)
+		check(t, "r5_b7_ifgt_known_str_var_not_found_rejected", `
+frontend public
+  bind *:80
+  mode http
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request set-var(txn.a) str(hello)
+  http-request set-var(txn.x,ifgt) var(txn.a)
+  http-request track-sc0 src
+  http-request deny deny_status 429 if !{ var(txn.x) -m found } { sc_http_req_rate(0) gt 10 }
+`, false)
+		check(t, "r5_b7_iflt_known_str_var_not_str_hello_rejected", `
+frontend public
+  bind *:80
+  mode http
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request set-var(txn.a) str(hello)
+  http-request set-var(txn.x,iflt) var(txn.a)
+  http-request track-sc0 src
+  http-request deny deny_status 429 if !{ var(txn.x) -m str hello } { sc_http_req_rate(0) gt 10 }
+`, false)
+		check(t, "r5_b7_ifgt_dyn_hdr_not_found_rejected", `
+frontend public
+  bind *:80
+  mode http
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request set-header X %[path]
+  http-request set-var(txn.x,ifgt) hdr(X)
+  http-request track-sc0 src
+  http-request deny deny_status 429 if !{ var(txn.x) -m found } { sc_http_req_rate(0) gt 10 }
+`, false)
+		check(t, "r5_b7_ifgt_set_var_fmt_path_not_found_rejected", `
+frontend public
+  bind *:80
+  mode http
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request set-var-fmt(txn.x,ifgt) %[path]
+  http-request track-sc0 src
+  http-request deny deny_status 429 if !{ var(txn.x) -m found } { sc_http_req_rate(0) gt 10 }
+`, false)
+		check(t, "r5_b7_dyn_set_hdr_then_set_var_hdr_not_found_rejected", `
+frontend public
+  bind *:80
+  mode http
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request set-header X %[path]
+  http-request set-var(txn.x) hdr(X)
+  http-request track-sc0 src
+  http-request deny deny_status 429 if !{ var(txn.x) -m found } { sc_http_req_rate(0) gt 10 }
+`, false)
+		check(t, "r5_b7_set_var_hdr_found_implies_var_found_rejected", `
+frontend public
+  bind *:80
+  mode http
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request set-var(txn.x) hdr(X)
+  http-request track-sc0 src
+  http-request deny deny_status 429 if { hdr(X) -m found } !{ var(txn.x) -m found } { sc_http_req_rate(0) gt 10 }
+`, false)
+		check(t, "r5_b7_del_cond_set_hdr_a_then_uncond_set_var_hdr_rejected", `
+frontend public
+  bind *:80
+  mode http
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request del-header X
+  http-request set-header X a if { method GET }
+  http-request set-var(txn.x) hdr(X)
+  http-request track-sc0 src
+  http-request deny deny_status 429 if { method GET } !{ var(txn.x) -m found } { sc_http_req_rate(0) gt 10 }
+`, false)
+		check(t, "r5_b7_del_cond_set_hdr_a_then_uncond_set_var_hdr_str_rejected", `
+frontend public
+  bind *:80
+  mode http
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request del-header X
+  http-request set-header X a if { method GET }
+  http-request set-var(txn.x) hdr(X)
+  http-request track-sc0 src
+  http-request deny deny_status 429 if { method GET } !{ var(txn.x) -m str a } { sc_http_req_rate(0) gt 10 }
+`, false)
+		check(t, "r5_b7_set_var_hdr_creates_container_for_ifexists_rejected", `
+frontend public
+  bind *:80
+  mode http
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request set-var(txn.x) hdr(X)
+  http-request set-var(txn.x,ifexists) str(b)
+  http-request track-sc0 src
+  http-request deny deny_status 429 if { hdr(X) -m found } !{ var(txn.x) -m str b } { sc_http_req_rate(0) gt 10 }
+`, false)
+		check(t, "r5_b7_dyn_ifempty_hdr_creates_container_for_ifexists_rejected", `
+frontend public
+  bind *:80
+  mode http
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request set-header X %[path]
+  http-request set-var(txn.x,ifempty) hdr(X)
+  http-request set-var(txn.x,ifexists) str(b)
+  http-request track-sc0 src
+  http-request deny deny_status 429 if !{ var(txn.x) -m str b } { sc_http_req_rate(0) gt 10 }
+`, false)
+		check(t, "r5_b7_ifempty_scalar_int_0_found_rejected", `
+frontend public
+  bind *:80
+  mode http
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request set-var(txn.x,ifempty) int(0)
+  http-request track-sc0 src
+  http-request deny deny_status 429 if { var(txn.x) -m found } { sc_http_req_rate(0) gt 10 }
+`, false)
+	})
 }
