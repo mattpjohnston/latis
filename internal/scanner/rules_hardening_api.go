@@ -3139,19 +3139,27 @@ func parseRecoverableOpenAPIParamLocation(node *yaml.Node, isOpenAPI3 bool) (loc
 	}
 	trimmed := strings.TrimSpace(s)
 	lower := strings.ToLower(trimmed)
-	valid := false
+	expected := ""
 	switch lower {
 	case "query", "header", "path":
-		valid = true
+		expected = lower
 	case "cookie":
-		valid = isOpenAPI3
-	case "body", "formdata":
-		valid = !isOpenAPI3
+		if isOpenAPI3 {
+			expected = "cookie"
+		}
+	case "body":
+		if !isOpenAPI3 {
+			expected = "body"
+		}
+	case "formdata":
+		if !isOpenAPI3 {
+			expected = "formData"
+		}
 	}
-	if !valid {
+	if expected == "" {
 		return "", false, false
 	}
-	if s == trimmed {
+	if s == expected {
 		return lower, true, false
 	}
 	return lower, false, true
