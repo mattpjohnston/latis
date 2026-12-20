@@ -511,4 +511,65 @@ func TestAuditStateSaveCompactFallbackAndSizeLimitPreservesExistingLedger(t *tes
 			}
 		}
 	})
+
+	t.Run("raced_path_validation_error_leaves_receiver_unchanged", func(t *testing.T) {
+		for _, kind := range []string{"file", "symlink_dir", "symlink_ledger"} {
+			t.Run(kind, func(t *testing.T) {
+				freshRepo := t.TempDir()
+				targetDir := t.TempDir()
+				targetFile := filepath.Join(t.TempDir(), "outside.json")
+				if err := os.WriteFile(targetFile, []byte("{}"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				ledger := &policy.AuditStateLedger{Policy: strings.Repeat("p", 5*1024*1024)}
+				done := make(chan error, 1)
+				go func() {
+					done <- ledger.Save(freshRepo)
+				}()
+				latisPath := filepath.Join(freshRepo, ".latis")
+				switch kind {
+				case "file":
+					_ = os.WriteFile(latisPath, []byte("not-a-dir"), 0o600)
+				case "symlink_dir":
+					_ = os.Symlink(targetDir, latisPath)
+				case "symlink_ledger":
+					_ = os.Mkdir(latisPath, 0o750)
+					_ = os.Symlink(targetFile, filepath.Join(latisPath, "audit-state.json"))
+				}
+				saveErr := <-done
+				if saveErr == nil {
+					// If the fast save won the race before the injected entry existed,
+					// retry deterministically with the invalid entry pre-created.
+					freshRepo2 := t.TempDir()
+					latisPath2 := filepath.Join(freshRepo2, ".latis")
+					switch kind {
+					case "file":
+						if err := os.WriteFile(latisPath2, []byte("not-a-dir"), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					case "symlink_dir":
+						if err := os.Symlink(targetDir, latisPath2); err != nil {
+							t.Fatal(err)
+						}
+					case "symlink_ledger":
+						if err := os.Mkdir(latisPath2, 0o750); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Symlink(targetFile, filepath.Join(latisPath2, "audit-state.json")); err != nil {
+							t.Fatal(err)
+						}
+					}
+					ledger = &policy.AuditStateLedger{Policy: strings.Repeat("p", 5*1024*1024)}
+					saveErr = ledger.Save(freshRepo2)
+					if saveErr == nil {
+						t.Fatalf("%s: expected Save to reject invalid path", kind)
+					}
+				}
+				if saveErr != nil && (ledger.Version != "" || ledger.Files != nil || ledger.Findings != nil) {
+					t.Fatalf("%s: expected failed Save not to mutate receiver, got version=%q files=%v findings=%v (err=%v)",
+						kind, ledger.Version, ledger.Files, ledger.Findings, saveErr)
+				}
+			})
+		}
+	})
 }

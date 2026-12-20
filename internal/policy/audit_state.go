@@ -247,13 +247,6 @@ func (l *AuditStateLedger) Save(repoRoot string) error {
 	if err != nil {
 		return err
 	}
-	l.Version = targetVersion
-	if l.Files == nil {
-		l.Files = toMarshal.Files
-	}
-	if l.Findings == nil {
-		l.Findings = toMarshal.Findings
-	}
 	if needMkdir {
 		if mkErr := root.Mkdir(".latis", 0o750); mkErr != nil {
 			if !errors.Is(mkErr, os.ErrExist) {
@@ -308,6 +301,13 @@ func (l *AuditStateLedger) Save(repoRoot string) error {
 	}
 	if renameErr := root.Rename(tmpRel, relPath); renameErr != nil {
 		return renameErr
+	}
+	l.Version = targetVersion
+	if l.Files == nil {
+		l.Files = toMarshal.Files
+	}
+	if l.Findings == nil {
+		l.Findings = toMarshal.Findings
 	}
 	success = true
 	return nil

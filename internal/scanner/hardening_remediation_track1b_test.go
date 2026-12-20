@@ -201,6 +201,18 @@ EGRESS
 			name:    "substr_crlf_cluster",
 			dirExpr: `substr("\r\nEGRESS", 1, 6)`,
 		},
+		{
+			name:    "substr_indic_conjunct_cluster",
+			dirExpr: `substr("क्षEGRESS", 1, 6)`,
+		},
+		{
+			name:    "substr_thai_spacing_mark_sara_am",
+			dirExpr: `substr("กิำEGRESS", 1, 6)`,
+		},
+		{
+			name:    "try_tolist_bool_and_string_unifies",
+			dirExpr: `try({x="EGRESS", y=tolist([true,"a"])}, {x="INGRESS"}).x`,
+		},
 	}
 
 	for _, tc := range egressCases {
@@ -251,6 +263,54 @@ EGRESS
 		{
 			name:    "try_element_egress_with_failing_sibling_resolves_ingress",
 			dirExpr: `try(element(["EGRESS", ["oops"][1]], 0), "INGRESS")`,
+		},
+		// Round 1 B1: numeric parser bounds must not trigger try() fallback.
+		{
+			name:    "b1_try_oversized_exp_0e321_fails_closed",
+			dirExpr: `try({x="INGRESS", y=["ok"]["0e321"]}, {x="EGRESS"}).x`,
+		},
+		{
+			name:    "b1_try_oversized_zero_string_fails_closed",
+			dirExpr: fmt.Sprintf(`try({x="INGRESS", y=["ok"][%q]}, {x="EGRESS"}).x`, strings.Repeat("0", 257)),
+		},
+		// Round 1 B2: signed zero through binary arithmetic and non-dyadic precision mismatch.
+		{
+			name:    "b2_try_binary_div_neg_zero_matches_key",
+			dirExpr: `try({x="INGRESS", y=lookup({"-0"=true}, 0 / -1)}, {x="EGRESS"}).x`,
+		},
+		{
+			name:    "b2_try_non_dyadic_arith_03_minus_02_fails_closed",
+			dirExpr: `try({"0.1"="EGRESS"}[0.3 - 0.2], "INGRESS")`,
+		},
+		// Round 1 B3: eager arg, conditional predicate, and conversion validation under try().
+		{
+			name:    "b3_try_lookup_eager_default_error",
+			dirExpr: `try({x="EGRESS", y=lookup({a="ok"}, "a", [][0])}, {x="INGRESS"}).x`,
+		},
+		{
+			name:    "b3_try_coalesce_eager_trailing_error",
+			dirExpr: `try({x="EGRESS", y=coalesce("a", [][0])}, {x="INGRESS"}).x`,
+		},
+		{
+			name:    "b3_try_conditional_predicate_error",
+			dirExpr: `try({x="EGRESS", y=([][0] ? 1 : 1)}, {x="INGRESS"}).x`,
+		},
+		{
+			name:    "b3_try_tomap_incompatible_types",
+			dirExpr: `try({x="EGRESS", y=tomap({a=true,b=[]})}, {x="INGRESS"}).x`,
+		},
+		{
+			name:    "b3_try_tomap_number_and_bool_incompatible",
+			dirExpr: `try({x="EGRESS", y=tomap({a=1,b=true})}, {x="INGRESS"}).x`,
+		},
+		{
+			name:    "b3_try_tolist_number_and_bool_incompatible",
+			dirExpr: `try({x="EGRESS", y=tolist([1,true])}, {x="INGRESS"}).x`,
+		},
+		// Round 1 B4: U+2324 is not Extended_Pictographic; must not merge with following emoji.
+		{
+			name:    "b4_substr_non_emoji_zwj_does_not_merge",
+			dirExpr: `try({"EGRESS"="EGRESS"}[substr("\u2324\u200d😀EGRESS",1,6)],"INGRESS")`,
 		},
 	}
 
