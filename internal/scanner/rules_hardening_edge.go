@@ -4748,7 +4748,125 @@ const (
 	haproxyMaxCondWriteDepth         = 8
 	haproxyMaxMutationEntries        = 16384
 	haproxyMaxSectionMutationEntries = 65536
+	haproxyMaxKnownHdrLines          = 8
 )
+
+type haproxyStickTableKeySpec struct {
+	keyType string
+	keyLen  int
+}
+
+func parseHAProxyStickTableKeySpec(args []string) haproxyStickTableKeySpec {
+	var spec haproxyStickTableKeySpec
+	for i := 0; i < len(args); i++ {
+		tok := strings.ToLower(strings.TrimSpace(args[i]))
+		switch tok {
+		case "type":
+			if i+1 < len(args) {
+				i++
+				spec.keyType = strings.ToLower(strings.TrimSpace(args[i]))
+			}
+		case "len":
+			if i+1 < len(args) {
+				i++
+				if n, err := strconv.Atoi(strings.TrimSpace(args[i])); err == nil && n > 0 {
+					spec.keyLen = n
+				}
+			}
+		}
+	}
+	if (spec.keyType == "string" || spec.keyType == "binary") && spec.keyLen <= 0 {
+		spec.keyLen = 32
+	}
+	return spec
+}
+
+func haproxySectionHasFilterDirective(blk haproxySectionBlock) bool {
+	for _, e := range blk.Entries {
+		if e.Directive == "filter" {
+			return true
+		}
+	}
+	return false
+}
+
+func isHAProxyTxnLocalVar(varName string) bool {
+	return strings.HasPrefix(varName, "txn.") || strings.HasPrefix(varName, "req.") || strings.HasPrefix(varName, "res.")
+}
+
+func haproxyHeaderCommaCount(line string) int {
+	count := 0
+	for _, part := range strings.Split(line, ",") {
+		if strings.Trim(part, " \t") != "" {
+			count++
+		}
+	}
+	return count
+}
+
+func haproxyLastHeaderCommaItem(line string) string {
+	if idx := strings.LastIndexByte(line, ','); idx >= 0 {
+		return strings.Trim(line[idx+1:], " \t")
+	}
+	return strings.Trim(line, " \t")
+}
+
+func applyHAProxyAddHeader(prev haproxyKnownVal, hasPrev, isLit bool, litVal string) haproxyKnownVal {
+	if !hasPrev {
+		prev = haproxyKnownVal{}
+	}
+	if prev.deleted {
+		if isLit {
+			return haproxyKnownVal{hasVal: true, val: litVal}
+		}
+		return haproxyKnownVal{dynSingleLine: true}
+	}
+	if isLit && prev.hasExactLines() && len(prev.exactLines()) < haproxyMaxKnownHdrLines {
+		prevLines := prev.exactLines()
+		nextLines := make([]string, len(prevLines)+1)
+		copy(nextLines, prevLines)
+		nextLines[len(prevLines)] = litVal
+		appended := nextLines
+		if len(appended) > haproxyMaxKnownHdrLines {
+			appended = appended[:haproxyMaxKnownHdrLines]
+		}
+		return haproxyKnownVal{
+			hasVal: len(nextLines) == 1,
+			val:    litVal,
+			hdr: &haproxyKnownHdr{
+				hasExactLines: true,
+				exactLines:    nextLines,
+				appendedLines: appended,
+				hasLastLine:   true,
+				lastLine:      litVal,
+				minLineCount:  len(nextLines),
+				minValCount:   prev.minValCount() + haproxyHeaderCommaCount(litVal),
+			},
+		}
+	}
+	var appended []string
+	if prevApp := prev.appendedLines(); len(prevApp) > 0 {
+		appended = make([]string, len(prevApp))
+		copy(appended, prevApp)
+	}
+	if isLit && len(appended) < haproxyMaxKnownHdrLines {
+		appended = append(appended, litVal)
+	}
+	minLines := max(prev.minLineCount(), 0) + 1
+	minVals := max(prev.minValCount(), 0)
+	if isLit {
+		minVals += haproxyHeaderCommaCount(litVal)
+	}
+	return haproxyKnownVal{
+		hdr: &haproxyKnownHdr{
+			appendedLines: appended,
+			hasLastLine:   isLit,
+			lastLine:      litVal,
+			minLineCount:  minLines,
+			minValCount:   minVals,
+		},
+	}
+}
 
 type haproxyFetchConstState uint8
 
@@ -4759,10 +4877,81 @@ const (
 	haproxyFetchCondZero
 )
 
+type haproxyKnownHdr struct {
+	hasExactLines bool
+	exactLines    []string
+	appendedLines []string
+	hasLastLine   bool
+	lastLine      string
+	minLineCount  int
+	minValCount   int
+}
+
 type haproxyKnownVal struct {
-	deleted bool
-	hasVal  bool
-	val     string
+	deleted       bool
+	hasVal        bool
+	dynSingleLine bool
+	val           string
+	hdr           *haproxyKnownHdr
+}
+
+func (kv haproxyKnownVal) hasExactLines() bool {
+	return kv.deleted || kv.hasVal || (kv.hdr != nil && kv.hdr.hasExactLines)
+}
+
+func (kv haproxyKnownVal) exactLines() []string {
+	if kv.hdr != nil && kv.hdr.hasExactLines {
+		return kv.hdr.exactLines
+	}
+	if kv.hasVal {
+		return []string{kv.val}
+	}
+	return nil
+}
+
+func (kv haproxyKnownVal) appendedLines() []string {
+	if kv.hdr == nil {
+		return nil
+	}
+	return kv.hdr.appendedLines
+}
+
+func (kv haproxyKnownVal) hasLastLine() bool {
+	return kv.hasVal || (kv.hdr != nil && kv.hdr.hasLastLine)
+}
+
+func (kv haproxyKnownVal) lastLine() string {
+	if kv.hdr != nil && kv.hdr.hasLastLine {
+		return kv.hdr.lastLine
+	}
+	if kv.hasVal {
+		return kv.val
+	}
+	return ""
+}
+
+func (kv haproxyKnownVal) minLineCount() int {
+	if kv.hdr != nil {
+		return kv.hdr.minLineCount
+	}
+	if kv.hasVal || kv.dynSingleLine {
+		return 1
+	}
+	return 0
+}
+
+func (kv haproxyKnownVal) minValCount() int {
+	if kv.hdr != nil {
+		return kv.hdr.minValCount
+	}
+	if kv.hasVal {
+		return haproxyHeaderCommaCount(kv.val)
+	}
+	return 0
+}
+
+func (kv haproxyKnownVal) isHdrPresent() bool {
+	return kv.hasVal || kv.dynSingleLine || (kv.hdr != nil && (kv.hdr.minLineCount > 0 || kv.hdr.hasLastLine || len(kv.hdr.appendedLines) > 0))
 }
 
 type haproxyFieldHistoryEntry struct {
@@ -4797,6 +4986,7 @@ type haproxyCondWrite struct {
 	condTokens     []string
 	isLiteral      bool
 	deleted        bool
+	added          bool
 	literalVal     string
 	epoch          int
 }
@@ -4847,12 +5037,13 @@ type haproxyMutationEpochs struct {
 
 	// Shared append-only per-field history store; snapshotting copies only the
 	// store pointer and monotonic positions in O(1) with zero heap allocations.
-	store         *haproxyFieldHistoryStore
-	sectionWrites *int
-	histPos       int
-	hdrClearPos   int
-	varClearPos   int
-	mutExhausted  bool
+	store                  *haproxyFieldHistoryStore
+	sectionWrites          *int
+	histPos                int
+	hdrClearPos            int
+	varClearPos            int
+	mutExhausted           bool
+	txnVarsInitiallyAbsent bool
 }
 
 func newHAProxyMutationEpochs(sectionWrites *int) haproxyMutationEpochs {
@@ -5030,6 +5221,16 @@ func (e haproxyMutationEpochs) fieldCondExhausted(ff haproxyFetchField) bool {
 	return false
 }
 
+func (e haproxyMutationEpochs) isUninitTxnVar(varName string) bool {
+	return e.txnVarsInitiallyAbsent &&
+		isHAProxyTxnLocalVar(varName) &&
+		e.global == 0 &&
+		e.varAll == 0 &&
+		e.varEpoch(varName) == 0 &&
+		e.varCond(varName) == nil &&
+		!e.varCondExhausted(varName)
+}
+
 func (e haproxyMutationEpochs) fieldIsPureSymbolic(ff haproxyFetchField) bool {
 	if e.mutExhausted || e.fieldCondExhausted(ff) {
 		return false
@@ -5061,6 +5262,9 @@ func (e haproxyMutationEpochs) fieldIsPureSymbolic(ff haproxyFetchField) bool {
 				return false
 			}
 			if _, ok := e.knownVar(ff.varName); ok {
+				return false
+			}
+			if e.isUninitTxnVar(ff.varName) {
 				return false
 			}
 		} else if e.store != nil {
@@ -5245,10 +5449,13 @@ func (e *haproxyMutationEpochs) applyUncond(act haproxyMutationAction) {
 				ent.hasKnown = true
 				ent.known = haproxyKnownVal{hasVal: true, val: act.literalVal}
 			case act.setsHdr:
-				// Unconditional dynamic overwrite resets prior conditional exhaustion.
-			case act.addsHdr && act.isLiteral && hasPrevKH && prevKH.deleted:
+				// Unconditional dynamic overwrite resets prior conditional exhaustion while
+				// still guaranteeing at least one header line exists.
 				ent.hasKnown = true
-				ent.known = haproxyKnownVal{hasVal: true, val: act.literalVal}
+				ent.known = haproxyKnownVal{dynSingleLine: true}
+			case act.addsHdr:
+				ent.hasKnown = true
+				ent.known = applyHAProxyAddHeader(prevKH, hasPrevKH, act.isLiteral, act.literalVal)
 				ent.condExhausted = prevExh
 			default:
 				ent.condExhausted = prevExh
@@ -5303,6 +5510,11 @@ func (e *haproxyMutationEpochs) applyCond(
 ) {
 	prev := *e
 	if act.dom&haproxyDomPath != 0 && act.setsPath && (act.dom & ^(haproxyDomPath|haproxyDomQuery)) == 0 {
+		if act.dom == haproxyDomPath && act.isLiteral &&
+			prev.hasKnownPath && prev.pathCond == nil && !prev.pathCondExhausted &&
+			prev.knownPath == act.literalVal {
+			return
+		}
 		if act.dom&haproxyDomQuery != 0 {
 			e.query++
 			e.hasQueryPrefix = false
@@ -5339,6 +5551,11 @@ func (e *haproxyMutationEpochs) applyCond(
 		return
 	}
 	if act.dom == haproxyDomMethod && act.setsMethod {
+		if act.isLiteral &&
+			prev.hasKnownMethod && prev.methodCond == nil && !prev.methodCondExhausted &&
+			prev.knownMethod == act.literalVal {
+			return
+		}
 		e.method++
 		e.hasKnownMethod = false
 		e.knownMethod = ""
@@ -5368,7 +5585,17 @@ func (e *haproxyMutationEpochs) applyCond(
 		}
 		return
 	}
-	if act.dom == haproxyDomHdr && act.hdrName != "" && (act.setsHdr || act.delsHdr) {
+	if act.dom == haproxyDomHdr && act.hdrName != "" && (act.setsHdr || act.delsHdr || act.addsHdr) {
+		if prev.hdrCond(act.hdrName) == nil && !prev.hdrCondExhausted(act.hdrName) {
+			if kh, ok := prev.knownHdr(act.hdrName); ok {
+				if act.setsHdr && act.isLiteral && kh.hasExactLines() && len(kh.exactLines()) == 1 && kh.exactLines()[0] == act.literalVal {
+					return
+				}
+				if act.delsHdr && kh.deleted {
+					return
+				}
+			}
+		}
 		e.hdrAny++
 		nextEp := prev.hdrEpoch(act.hdrName) + 1
 		prevCW := prev.hdrCond(act.hdrName)
@@ -5391,8 +5618,9 @@ func (e *haproxyMutationEpochs) applyCond(
 					zeroCanonFetch: zeroCanonFetch,
 					polarity:       polarity,
 					condTokens:     condTokens,
-					isLiteral:      act.setsHdr && act.isLiteral,
+					isLiteral:      (act.setsHdr || act.addsHdr) && act.isLiteral,
 					deleted:        act.delsHdr,
+					added:          act.addsHdr,
 					literalVal:     act.literalVal,
 					epoch:          nextEp,
 				},
@@ -5407,6 +5635,18 @@ func (e *haproxyMutationEpochs) applyCond(
 		return
 	}
 	if act.dom == haproxyDomVar && act.varName != "" && (act.setsVar || act.delsVar) {
+		if prev.varCond(act.varName) == nil && !prev.varCondExhausted(act.varName) {
+			if act.setsVar && act.isLiteral {
+				if kv, ok := prev.knownVar(act.varName); ok && kv.hasVal && kv.val == act.literalVal {
+					return
+				}
+			}
+			if act.delsVar {
+				if kv, ok := prev.knownVar(act.varName); (ok && kv.deleted) || prev.isUninitTxnVar(act.varName) {
+					return
+				}
+			}
+		}
 		e.varAny++
 		nextEp := prev.varEpoch(act.varName) + 1
 		prevCW := prev.varCond(act.varName)
@@ -5483,6 +5723,14 @@ func parseHAProxyActionParenArg(lowerAction string) string {
 		return ""
 	}
 	return strings.TrimSpace(lowerAction[open+1 : len(lowerAction)-1])
+}
+
+func parseHAProxyVarActionArg(lowerAction string) (varName string, hasCondMod bool) {
+	inner := parseHAProxyActionParenArg(lowerAction)
+	if name, _, hasComma := strings.Cut(inner, ","); hasComma {
+		return strings.TrimSpace(name), true
+	}
+	return inner, false
 }
 
 func haproxyActionMutationInfo(lowerAction string, rest []haproxyTok) (haproxyMutationAction, bool) {
@@ -5614,8 +5862,9 @@ func haproxyActionMutationInfo(lowerAction string, rest []haproxyTok) (haproxyMu
 	}
 	switch {
 	case strings.HasPrefix(lowerAction, "set-var("):
-		act := haproxyMutationAction{dom: haproxyDomVar, condRest: skipArgs(1), varName: parseHAProxyActionParenArg(lowerAction), setsVar: true}
-		if len(rest) >= 1 {
+		varName, hasCondMod := parseHAProxyVarActionArg(lowerAction)
+		act := haproxyMutationAction{dom: haproxyDomVar, condRest: skipArgs(1), varName: varName, setsVar: true}
+		if !hasCondMod && len(rest) >= 1 {
 			if lit, okLit := parseHAProxyStrLiteralExpr(rest[0].text); okLit {
 				act.isLiteral = true
 				act.literalVal = lit
@@ -5623,14 +5872,16 @@ func haproxyActionMutationInfo(lowerAction string, rest []haproxyTok) (haproxyMu
 		}
 		return act, true
 	case strings.HasPrefix(lowerAction, "set-var-fmt("):
-		act := haproxyMutationAction{dom: haproxyDomVar, condRest: skipArgs(1), varName: parseHAProxyActionParenArg(lowerAction), setsVar: true}
-		if len(rest) >= 1 && isLitFmt(rest[0].text) {
+		varName, hasCondMod := parseHAProxyVarActionArg(lowerAction)
+		act := haproxyMutationAction{dom: haproxyDomVar, condRest: skipArgs(1), varName: varName, setsVar: true}
+		if !hasCondMod && len(rest) >= 1 && isLitFmt(rest[0].text) {
 			act.isLiteral = true
 			act.literalVal = rest[0].text
 		}
 		return act, true
 	case strings.HasPrefix(lowerAction, "unset-var("):
-		return haproxyMutationAction{dom: haproxyDomVar, condRest: rest, varName: parseHAProxyActionParenArg(lowerAction), delsVar: true}, true
+		varName, _ := parseHAProxyVarActionArg(lowerAction)
+		return haproxyMutationAction{dom: haproxyDomVar, condRest: rest, varName: varName, delsVar: true}, true
 	case strings.HasPrefix(lowerAction, "do-resolve("):
 		return haproxyMutationAction{dom: haproxyDomVar, condRest: skipArgs(1)}, true
 	case strings.HasPrefix(lowerAction, "sc-set-gpt"), strings.HasPrefix(lowerAction, "sc-add-gpc"),
@@ -5885,8 +6136,94 @@ func haproxyMatchDirSegment(val, pat string) bool {
 	return false
 }
 
+func isHAProxyDirectFoundPred(tokens []string) bool {
+	if len(tokens) < 3 {
+		return false
+	}
+	matchMethod := ""
+	idx := 1
+	for idx < len(tokens) {
+		t := strings.TrimSpace(tokens[idx])
+		if t == "--" {
+			idx++
+			break
+		}
+		if strings.HasPrefix(t, "-") {
+			switch t {
+			case "-i":
+				idx++
+			case "-m":
+				if idx+1 >= len(tokens) {
+					return false
+				}
+				matchMethod = strings.ToLower(strings.TrimSpace(tokens[idx+1]))
+				idx += 2
+			default:
+				return false
+			}
+			continue
+		}
+		break
+	}
+	return matchMethod == "found" && idx == len(tokens)
+}
+
+func isHAProxyHdrCntFetch(fetchName string) bool {
+	return fetchName == "hdr_cnt" || fetchName == "req.hdr_cnt" ||
+		fetchName == "fhdr_cnt" || fetchName == "req.fhdr_cnt"
+}
+
 func haproxyMatchStaticLiteral(ff haproxyFetchField, tokens []string, kv haproxyKnownVal) (matched, ok bool) {
 	if len(tokens) == 0 || ff.hasConv {
+		return false, false
+	}
+	if isHAProxyHdrCntFetch(ff.fetchName) && ff.hdrName != "" && !ff.hdrHasOcc {
+		if isHAProxyDirectFoundPred(tokens) {
+			return true, true
+		}
+		ivs, okIvs := parseHAProxyIntIntervals(tokens[1:])
+		if !okIvs {
+			return false, false
+		}
+		isFullLine := ff.fetchName == "fhdr_cnt" || ff.fetchName == "req.fhdr_cnt"
+		if kv.deleted {
+			return haproxyIntervalsContain(ivs, 0), true
+		}
+		if kv.hasExactLines() {
+			exLines := kv.exactLines()
+			exact := len(exLines)
+			if !isFullLine {
+				exact = 0
+				for _, line := range exLines {
+					exact += haproxyHeaderCommaCount(line)
+				}
+			}
+			return haproxyIntervalsContain(ivs, exact), true
+		}
+		minCount := kv.minValCount()
+		if isFullLine {
+			minCount = kv.minLineCount()
+		}
+		if minCount > 0 {
+			tail := []haproxyRateInterval{{lo: minCount, hi: math.MaxInt}}
+			if len(ivs) > 0 && ivs[len(ivs)-1].hi == math.MaxInt {
+				for _, iv := range ivs {
+					if iv.lo <= minCount && iv.hi == math.MaxInt {
+						return true, true
+					}
+				}
+			}
+			overlap := false
+			for _, iv := range ivs {
+				if iv.hi >= tail[0].lo && iv.lo <= tail[0].hi {
+					overlap = true
+					break
+				}
+			}
+			if !overlap {
+				return false, true
+			}
+		}
 		return false, false
 	}
 	if kv.deleted {
@@ -5895,7 +6232,8 @@ func haproxyMatchStaticLiteral(ff haproxyFetchField, tokens []string, kv haproxy
 		}
 		return false, false
 	}
-	if !kv.hasVal || ff.hdrHasOcc {
+	hasHeaderLines := ff.isHdrValue && !ff.hdrHasOcc && (kv.hasExactLines() || len(kv.appendedLines()) > 0)
+	if !kv.hasVal && !hasHeaderLines || ff.hdrHasOcc {
 		return false, false
 	}
 
@@ -5928,6 +6266,9 @@ func haproxyMatchStaticLiteral(ff haproxyFetchField, tokens []string, kv haproxy
 	}
 
 	if matchMethod == "found" {
+		if !kv.hasVal && !kv.hasExactLines() && len(kv.appendedLines()) == 0 {
+			return false, false
+		}
 		return true, true
 	}
 
@@ -5970,19 +6311,31 @@ func haproxyMatchStaticLiteral(ff haproxyFetchField, tokens []string, kv haproxy
 		return false, false
 	}
 
+	lines := []string{kv.val}
+	exactLines := true
+	if hasHeaderLines {
+		if kv.hasExactLines() {
+			lines = kv.exactLines()
+		} else {
+			lines = kv.appendedLines()
+			exactLines = false
+		}
+	}
 	var vals []string
 	switch ff.fetchName {
 	case "hdr", "req.hdr", "hdr_beg", "req.hdr_beg", "hdr_end", "req.hdr_end",
 		"hdr_sub", "req.hdr_sub", "hdr_dir", "req.hdr_dir":
-		if strings.Contains(kv.val, ",") {
-			for _, part := range strings.Split(kv.val, ",") {
-				vals = append(vals, strings.Trim(part, " \t"))
+		for _, line := range lines {
+			if strings.Contains(line, ",") {
+				for _, part := range strings.Split(line, ",") {
+					vals = append(vals, strings.Trim(part, " \t"))
+				}
+			} else {
+				vals = append(vals, line)
 			}
-		} else {
-			vals = []string{kv.val}
 		}
 	default:
-		vals = []string{kv.val}
+		vals = lines
 	}
 
 	for _, v := range vals {
@@ -6018,6 +6371,9 @@ func haproxyMatchStaticLiteral(ff haproxyFetchField, tokens []string, kv haproxy
 				}
 			}
 		}
+	}
+	if !exactLines {
+		return false, false
 	}
 	return false, true
 }
@@ -6416,7 +6772,7 @@ func classifyHAProxyTrackKeyAvail(rawTrackKey string, ep haproxyMutationEpochs) 
 			if kh.deleted {
 				return haproxyKeyAlwaysAbsent
 			}
-			if kh.hasVal && !ff.hdrHasOcc &&
+			if kh.isHdrPresent() && !ff.hdrHasOcc &&
 				(ff.fetchName == "hdr" || ff.fetchName == "req.hdr" || ff.fetchName == "fhdr" || ff.fetchName == "req.fhdr") {
 				return haproxyKeyAlwaysPresent
 			}
@@ -6426,6 +6782,9 @@ func classifyHAProxyTrackKeyAvail(rawTrackKey string, ep haproxyMutationEpochs) 
 	if ff.isVarValue && ff.varName != "" {
 		if ep.varCond(ff.varName) != nil || ep.varCondExhausted(ff.varName) {
 			return haproxyKeyOptional
+		}
+		if ep.isUninitTxnVar(ff.varName) {
+			return haproxyKeyAlwaysAbsent
 		}
 		if kv, ok := ep.knownVar(ff.varName); ok {
 			if kv.deleted {
@@ -6440,37 +6799,204 @@ func classifyHAProxyTrackKeyAvail(rawTrackKey string, ep haproxyMutationEpochs) 
 	return haproxyKeyOptional
 }
 
-func resolveHAProxyTrackKey(rawTrackKey string, ep haproxyMutationEpochs) string {
+func canonicalizeHAProxyTableTrackKey(trackKey string, spec haproxyStickTableKeySpec) string {
+	val, ok := parseHAProxyStrLiteralExpr(trackKey)
+	if !ok {
+		return trackKey
+	}
+	switch spec.keyType {
+	case "string":
+		if nul := strings.IndexByte(val, 0); nul >= 0 {
+			val = val[:nul]
+		}
+		if spec.keyLen > 0 && len(val) > spec.keyLen {
+			val = val[:spec.keyLen]
+		}
+		return "str(" + val + ")"
+	case "binary":
+		if spec.keyLen > 0 && len(val) > spec.keyLen {
+			val = val[:spec.keyLen]
+		}
+		return "str(" + val + ")"
+	case "ip":
+		if addr, err := netip.ParseAddr(strings.TrimSpace(val)); err == nil && addr.Is4() {
+			return "ip(" + addr.String() + ")"
+		}
+	case "ipv6":
+		if addr, err := netip.ParseAddr(strings.TrimSpace(val)); err == nil && !addr.Is4() {
+			return "ipv6(" + addr.String() + ")"
+		}
+	}
+	return trackKey
+}
+
+func resolveHAProxySrcTrackKey(ep haproxyMutationEpochs) string {
+	return resolveHAProxyTrackKeyForTable("src", ep, haproxyStickTableKeySpec{})
+}
+
+func resolveHAProxyTrackKeyForTable(rawTrackKey string, ep haproxyMutationEpochs, tblSpec haproxyStickTableKeySpec) string {
 	canonKey := canonicalizeHAProxyTrackKey(rawTrackKey)
 	if canonKey == "" {
 		return ""
+	}
+	if lit, okLit := parseHAProxyStrLiteralExpr(rawTrackKey); okLit {
+		return canonicalizeHAProxyTableTrackKey("str("+lit+")", tblSpec)
 	}
 	ff := haproxyParseFetchField(rawTrackKey)
 	if !ff.hasConv && !ff.hdrHasOcc {
 		switch ff.fetchName {
 		case "path":
 			if ep.hasKnownPath && ep.pathCond == nil && !ep.pathCondExhausted {
-				return "str(" + ep.knownPath + ")"
+				return canonicalizeHAProxyTableTrackKey("str("+ep.knownPath+")", tblSpec)
 			}
 		case "method":
 			if ep.hasKnownMethod && ep.methodCond == nil && !ep.methodCondExhausted {
-				return "str(" + ep.knownMethod + ")"
+				return canonicalizeHAProxyTableTrackKey("str("+ep.knownMethod+")", tblSpec)
 			}
-		case "hdr", "req.hdr", "fhdr", "req.fhdr":
+		case "hdr", "req.hdr":
 			if ff.hdrName != "" && ep.hdrCond(ff.hdrName) == nil && !ep.hdrCondExhausted(ff.hdrName) {
-				if kh, ok := ep.knownHdr(ff.hdrName); ok && kh.hasVal {
-					return "str(" + kh.val + ")"
+				if kh, ok := ep.knownHdr(ff.hdrName); ok {
+					switch {
+					case kh.hasLastLine():
+						return canonicalizeHAProxyTableTrackKey("str("+haproxyLastHeaderCommaItem(kh.lastLine())+")", tblSpec)
+					case kh.hasVal:
+						return canonicalizeHAProxyTableTrackKey("str("+haproxyLastHeaderCommaItem(kh.val)+")", tblSpec)
+					}
+				}
+			}
+		case "fhdr", "req.fhdr":
+			if ff.hdrName != "" && ep.hdrCond(ff.hdrName) == nil && !ep.hdrCondExhausted(ff.hdrName) {
+				if kh, ok := ep.knownHdr(ff.hdrName); ok {
+					switch {
+					case kh.hasLastLine():
+						return canonicalizeHAProxyTableTrackKey("str("+kh.lastLine()+")", tblSpec)
+					case kh.hasVal:
+						return canonicalizeHAProxyTableTrackKey("str("+kh.val+")", tblSpec)
+					}
 				}
 			}
 		case "var":
 			if ff.varName != "" && ep.varCond(ff.varName) == nil && !ep.varCondExhausted(ff.varName) {
 				if kv, ok := ep.knownVar(ff.varName); ok && kv.hasVal {
-					return "str(" + kv.val + ")"
+					return canonicalizeHAProxyTableTrackKey("str("+kv.val+")", tblSpec)
 				}
 			}
 		}
 	}
 	return haproxyEpochAtomKey(canonKey, ff, ep)
+}
+
+type haproxyTrackKeyBranch struct {
+	trackKey string
+	absent   bool
+	posCW    *haproxyCondWrite
+	negCWs   []*haproxyCondWrite
+}
+
+func resolveHAProxyTrackKeyBranches(rawTrackKey string, ep haproxyMutationEpochs, tblSpec haproxyStickTableKeySpec) []haproxyTrackKeyBranch {
+	ff := haproxyParseFetchField(rawTrackKey)
+	if ff.hasConv || ff.hdrHasOcc {
+		return []haproxyTrackKeyBranch{{trackKey: resolveHAProxyTrackKeyForTable(rawTrackKey, ep, tblSpec)}}
+	}
+	var headCW *haproxyCondWrite
+	exhausted := false
+	switch ff.fetchName {
+	case "path":
+		headCW = ep.pathCond
+		exhausted = ep.pathCondExhausted
+	case "method":
+		headCW = ep.methodCond
+		exhausted = ep.methodCondExhausted
+	case "hdr", "req.hdr", "fhdr", "req.fhdr":
+		if ff.hdrName != "" {
+			headCW = ep.hdrCond(ff.hdrName)
+			exhausted = ep.hdrCondExhausted(ff.hdrName)
+		}
+	case "var":
+		if ff.varName != "" {
+			headCW = ep.varCond(ff.varName)
+			exhausted = ep.varCondExhausted(ff.varName)
+		}
+	}
+	if headCW == nil || exhausted {
+		if classifyHAProxyTrackKeyAvail(rawTrackKey, ep) == haproxyKeyAlwaysAbsent {
+			return []haproxyTrackKeyBranch{{absent: true}}
+		}
+		return []haproxyTrackKeyBranch{{trackKey: resolveHAProxyTrackKeyForTable(rawTrackKey, ep, tblSpec)}}
+	}
+
+	canonKey := canonicalizeHAProxyTrackKey(rawTrackKey)
+	var branches []haproxyTrackKeyBranch
+	var negSoFar []*haproxyCondWrite
+	cur := headCW
+	var baseEp haproxyMutationEpochs
+	for steps := 0; cur != nil && steps <= haproxyMaxCondWriteDepth; steps++ {
+		negCopy := make([]*haproxyCondWrite, len(negSoFar))
+		copy(negCopy, negSoFar)
+		var br haproxyTrackKeyBranch
+		br.posCW = cur
+		br.negCWs = negCopy
+		switch {
+		case cur.deleted:
+			br.absent = true
+		case cur.isLiteral:
+			rawVal := cur.literalVal
+			if ff.fetchName == "hdr" || ff.fetchName == "req.hdr" {
+				rawVal = haproxyLastHeaderCommaItem(rawVal)
+			}
+			br.trackKey = canonicalizeHAProxyTableTrackKey("str("+rawVal+")", tblSpec)
+		default:
+			epAt := ep
+			switch ff.fetchName {
+			case "path":
+				epAt.path = cur.epoch
+			case "method":
+				epAt.method = cur.epoch
+			case "hdr", "req.hdr", "fhdr", "req.fhdr":
+				// Use epoch-tagged key unique to this conditional write branch.
+				br.trackKey = fmt.Sprintf("%s@cw:%d", canonKey, cur.id)
+			case "var":
+				br.trackKey = fmt.Sprintf("%s@cw:%d", canonKey, cur.id)
+			}
+			if br.trackKey == "" {
+				br.trackKey = haproxyEpochAtomKey(canonKey, ff, epAt)
+			}
+		}
+		branches = append(branches, br)
+		negSoFar = append(negSoFar, cur)
+		baseEp = cur.prevEpochs
+		cur = cur.prev
+	}
+	baseNeg := make([]*haproxyCondWrite, len(negSoFar))
+	copy(baseNeg, negSoFar)
+	if classifyHAProxyTrackKeyAvail(rawTrackKey, baseEp) == haproxyKeyAlwaysAbsent {
+		branches = append(branches, haproxyTrackKeyBranch{absent: true, negCWs: baseNeg})
+	} else {
+		branches = append(branches, haproxyTrackKeyBranch{
+			trackKey: resolveHAProxyTrackKeyForTable(rawTrackKey, baseEp, tblSpec),
+			negCWs:   baseNeg,
+		})
+	}
+
+	allPresent := true
+	firstKey := ""
+	allSame := true
+	for _, br := range branches {
+		if br.absent {
+			allPresent = false
+			allSame = false
+			break
+		}
+		if firstKey == "" {
+			firstKey = br.trackKey
+		} else if br.trackKey != firstKey {
+			allSame = false
+		}
+	}
+	if allPresent && allSame && firstKey != "" {
+		return []haproxyTrackKeyBranch{{trackKey: firstKey}}
+	}
+	return branches
 }
 
 func isHAProxyHeaderSampleFetch(lowerFetch string) bool {
@@ -6559,8 +7085,9 @@ func canonicalizeHAProxyTrackKey(raw string) string {
 }
 
 type haproxyBackendInfo struct {
-	blk          haproxySectionBlock
-	defaultsACLs map[string]haproxyNamedACL
+	blk               haproxySectionBlock
+	defaultsACLs      map[string]haproxyNamedACL
+	defaultsHasFilter bool
 }
 
 func tokenizeHAProxyLineWithQuotes(line string) ([]haproxyTok, bool) {
@@ -6960,6 +7487,8 @@ type haproxySlotBindEvent struct {
 	zeroCanonFetch  func(haproxyRateFetch) bool
 	epochs          haproxyMutationEpochs
 	slotBinds       haproxySlotBindSnap
+	keyPosCW        *haproxyCondWrite
+	keyNegCWs       []*haproxyCondWrite
 }
 
 type haproxySlotBindAssert struct {
@@ -7037,6 +7566,9 @@ func haproxySimplePureSymbolicAtomKey(term haproxyCondTerm, ctx *haproxyEvalCont
 		if _, isRate := parseHAProxyRatePredicates(term.anonTokens); isRate {
 			return "", false
 		}
+		if isHAProxyDirectFoundPred(term.anonTokens) {
+			return "", false
+		}
 		baseKey := term.anonKey
 		if baseKey == "" {
 			baseKey = haproxyNormalizedAnonKey(term.anonTokens)
@@ -7045,6 +7577,9 @@ func haproxySimplePureSymbolicAtomKey(term haproxyCondTerm, ctx *haproxyEvalCont
 			return "", false
 		}
 		ff := haproxyParseFetchField(term.anonTokens[0])
+		if isHAProxyHdrCntFetch(ff.fetchName) {
+			return "", false
+		}
 		if !ep.fieldIsPureSymbolic(ff) {
 			return "", false
 		}
@@ -7701,11 +8236,28 @@ func resolveHAProxySampleAtEpochs(expr string, ep haproxyMutationEpochs) (val st
 	var rawVal string
 	haveVal := false
 	switch {
-	case (ff.fetchName == "hdr" || ff.fetchName == "req.hdr" || ff.fetchName == "fhdr" || ff.fetchName == "req.fhdr") && ff.hdrName != "" && !ff.hdrHasOcc:
+	case (ff.fetchName == "hdr" || ff.fetchName == "req.hdr") && ff.hdrName != "" && !ff.hdrHasOcc:
 		if kh, ok := ep.knownHdr(ff.hdrName); ok {
 			switch {
 			case kh.deleted:
 				rawVal = ""
+				haveVal = true
+			case kh.hasLastLine():
+				rawVal = haproxyLastHeaderCommaItem(kh.lastLine())
+				haveVal = true
+			case kh.hasVal:
+				rawVal = haproxyLastHeaderCommaItem(kh.val)
+				haveVal = true
+			}
+		}
+	case (ff.fetchName == "fhdr" || ff.fetchName == "req.fhdr") && ff.hdrName != "" && !ff.hdrHasOcc:
+		if kh, ok := ep.knownHdr(ff.hdrName); ok {
+			switch {
+			case kh.deleted:
+				rawVal = ""
+				haveVal = true
+			case kh.hasLastLine():
+				rawVal = kh.lastLine()
 				haveVal = true
 			case kh.hasVal:
 				rawVal = kh.val
@@ -7713,7 +8265,10 @@ func resolveHAProxySampleAtEpochs(expr string, ep haproxyMutationEpochs) (val st
 			}
 		}
 	case ff.fetchName == "var" && ff.varName != "":
-		if kv, ok := ep.knownVar(ff.varName); ok {
+		if ep.isUninitTxnVar(ff.varName) {
+			rawVal = ""
+			haveVal = true
+		} else if kv, ok := ep.knownVar(ff.varName); ok {
 			switch {
 			case kv.deleted:
 				rawVal = ""
@@ -8002,8 +8557,10 @@ func verifyHAProxySectionTableWriters(
 	blkIdx int,
 	blk haproxySectionBlock,
 	defaultsACLs map[string]haproxyNamedACL,
+	defaultsHasFilter bool,
 	namedStickTables map[string]map[string]bool,
 	namedStickTableExists map[string]bool,
+	namedStickTableSpecs map[string]haproxyStickTableKeySpec,
 	backendBlocks map[string][]haproxyBackendInfo,
 	backendTargetExists map[string]bool,
 	maxBackendNameLen int,
@@ -8017,11 +8574,13 @@ func verifyHAProxySectionTableWriters(
 	}
 	hasLocalStickTable := false
 	localStoredRates := make(map[string]bool)
+	var localStickTableSpec haproxyStickTableKeySpec
 	sectionACLs := make(map[string]haproxyNamedACL)
 	for _, e := range blk.Entries {
 		switch e.Directive {
 		case "stick-table":
 			hasLocalStickTable = true
+			localStickTableSpec = parseHAProxyStickTableKeySpec(e.Args)
 			for r := range haproxyStickTableStoredRateTypes(e.Args) {
 				localStoredRates[r] = true
 			}
@@ -8054,8 +8613,9 @@ func verifyHAProxySectionTableWriters(
 	mutWrites := 0
 	secHadSATUnknown := false
 	_, everTrackedEntryTables, _, _, secBudgetExhausted := collectHAProxySectionReachability(
-		blk, hasLocalStickTable, localStoredRates, sectionACLs, defaultsACLs,
-		namedStickTables, namedStickTableExists, externalHasEntry, backendBlocks,
+		blk, hasLocalStickTable, localStoredRates, localStickTableSpec,
+		sectionACLs, defaultsACLs, defaultsHasFilter,
+		namedStickTables, namedStickTableExists, namedStickTableSpecs, externalHasEntry, backendBlocks,
 		backendTargetExists, maxBackendNameLen, backendSyntacticWriters, dynTargetBackends,
 		&localPrepWork, &mutWrites, &secHadSATUnknown,
 	)
@@ -8082,9 +8642,12 @@ func collectHAProxySectionReachability(
 	blk haproxySectionBlock,
 	hasLocalStickTable bool,
 	localStoredRates map[string]bool,
+	localStickTableSpec haproxyStickTableKeySpec,
 	sectionACLs, defaultsACLs map[string]haproxyNamedACL,
+	defaultsHasFilter bool,
 	namedStickTables map[string]map[string]bool,
 	namedStickTableExists map[string]bool,
+	namedStickTableSpecs map[string]haproxyStickTableKeySpec,
 	externalTableHasEntry func(globalTbl string) bool,
 	backendBlocks map[string][]haproxyBackendInfo,
 	backendTargetExists map[string]bool,
@@ -8203,12 +8766,19 @@ func collectHAProxySectionReachability(
 		feTableHasAnyEntry := func(globalTbl string) bool {
 			return everTrackedEntryTables[globalTbl] || trackedEntryTablesSoFar[globalTbl] || (externalTableHasEntry != nil && externalTableHasEntry(globalTbl))
 		}
+		feTableKeySpec := func(globalTbl string) haproxyStickTableKeySpec {
+			if globalTbl == "" {
+				return localStickTableSpec
+			}
+			return namedStickTableSpecs[globalTbl]
+		}
 		feCtx := &haproxyEvalContext{
 			sectionACLs:       sectionACLs,
 			defaultsACLs:      defaultsACLs,
 			canon:             preCanon,
 			aclScope:          "fe:",
 			tableStoresRate:   feTableStoresRate,
+			tableKeySpec:      feTableKeySpec,
 			tableHasAnyEntry:  feTableHasAnyEntry,
 			knownBackend:      func(name string) bool { return backendTargetExists[name] },
 			maxBackendNameLen: maxBackendNameLen,
@@ -8219,6 +8789,10 @@ func collectHAProxySectionReachability(
 		nextCWID := 1
 		feEpochs := newHAProxyMutationEpochs(sectionMutWrites)
 		feCrossPhaseEpochs := newHAProxyMutationEpochs(sectionMutWrites)
+		if (blk.Kind == "frontend" || blk.Kind == "listen") && !defaultsHasFilter && !haproxySectionHasFilterDirective(blk) {
+			feEpochs.txnVarsInitiallyAbsent = true
+			feCrossPhaseEpochs.txnVarsInitiallyAbsent = true
+		}
 
 		preZeroCanonFetch := func(cf haproxyRateFetch) bool {
 			if !everTrackedTables[cf.tableName][cf.rateType] && !trackedTablesSoFar[cf.tableName][cf.rateType] {
@@ -8464,7 +9038,9 @@ func collectHAProxySectionReachability(
 					if keyAvail == haproxyKeyAlwaysAbsent {
 						continue
 					}
-					trackKey := resolveHAProxyTrackKey(rawTrackKey, feEpochs)
+					tbl := preCanon.canonTable(rawTableName)
+					tblSpec := feTableKeySpec(tbl)
+					branches := resolveHAProxyTrackKeyBranches(rawTrackKey, feEpochs, tblSpec)
 					slotFetchState := func(raw haproxyRateFetch) haproxyFetchConstState {
 						if raw.usesSlot && raw.slot == slot {
 							return haproxyFetchUnavailable
@@ -8475,117 +9051,139 @@ func collectHAProxySectionReachability(
 						haproxyConditionIsShadowed(polarity, condTokens, sectionACLs, defaultsACLs, preCanon, phaseAllowedRates, slotFetchState)) {
 						continue
 					}
-					tbl := preCanon.canonTable(rawTableName)
 					snapBinds := feSlotBinds.snapshot()
-					if hasCond || len(phaseShortCircuits) > 0 {
-						var targetPtr *haproxyRuleInput
-						if hasCond {
-							t := haproxyRuleInput{
-								hasParsedCond:  true,
-								polarity:       polarity,
-								condTokens:     condTokens,
-								ctx:            feCtx,
-								fetchState:     slotFetchState,
-								zeroCanonFetch: preZeroCanonFetch,
-								epochs:         feEpochs,
-								slotBinds:      snapBinds,
-							}
-							targetPtr = &t
-						}
-						needTail := true
-						if hasCond {
-							if !isSectionBudgetBlown() && phaseTriv.targetTriviallySAT(*targetPtr) {
-								checkedShortCircuitsLen = len(phaseShortCircuits)
-								needTail = false
-							} else {
-								resGen, hadRates := haproxyEvalSinglePhaseRuleWithMeta(phaseBlockerInputs, targetPtr, haproxyEvalGeneral, nil, nil, 0, nil, sectionPrepWork)
-								noteSATRes(resGen)
-								if isSectionBudgetBlown() {
-									return everTrackedTables, everTrackedEntryTables, everGPCIncTables, everGPCIncKeys, true
-								}
-								if resGen != haproxySATTrue {
-									checkPhaseFallthrough()
-									continue
-								}
-								checkedShortCircuitsLen = len(phaseShortCircuits)
-								needTail = hadRates
-							}
-						} else if !checkPhaseFallthrough() {
-							continue
-						}
-						if needTail {
-							targetKeys := map[haproxyTableKey]bool{{tableName: tbl, trackKey: trackKey}: true}
-							tailInf := makeHAProxyTailInfCheck(targetKeys, uncondTrackedKeys)
-							if noteSATRes(haproxyEvalSinglePhaseRule(phaseBlockerInputs, targetPtr, haproxyEvalTail, nil, tailInf, 0, nil, sectionPrepWork)) != haproxySATTrue {
-								if isSectionBudgetBlown() {
-									return everTrackedTables, everTrackedEntryTables, everGPCIncTables, everGPCIncKeys, true
-								}
-								continue
-							}
-						}
-					}
 					condAlwaysTrue := !hasCond || haproxyConditionIsUnconditionallyTrue(polarity, condTokens, sectionACLs, defaultsACLs, preCanon, slotFetchState)
-					isCondUncond := condAlwaysTrue && keyAvail == haproxyKeyAlwaysPresent
-					isGloballyUncond := isCondUncond && !haproxyHasNonTerminalRule(phaseShortCircuits)
+					singleUncond := len(branches) == 1 && !branches[0].absent && branches[0].posCW == nil && len(branches[0].negCWs) == 0
+					hasAbsentBranch := false
+					anyBound := false
 					var stored map[string]bool
 					if tbl != "" {
 						stored = namedStickTables[tbl]
 					} else {
 						stored = localStoredRates
 					}
-					ev := haproxySlotBindEvent{
-						id:              nextBindEventID,
-						slot:            slot,
-						tableName:       tbl,
-						globalTable:     tbl,
-						rawTrackKey:     rawTrackKey,
-						trackKey:        trackKey,
-						rates:           stored,
-						hasCond:         hasCond && !condAlwaysTrue,
-						polarity:        polarity,
-						condTokens:      condTokens,
-						priorShortCircs: haproxyFreezePhase4Rules(phaseShortCircuits),
-						ctx:             feCtx,
-						fetchState:      slotFetchState,
-						scBaseState:     preFetchState,
-						zeroCanonFetch:  preZeroCanonFetch,
-						epochs:          feEpochs,
-						slotBinds:       snapBinds,
+					tblExists := (tbl == "" && hasLocalStickTable) || (tbl != "" && namedStickTableExists[tbl])
+					reqKey := ""
+					if keyAvail == haproxyKeyOptional {
+						reqKey = rawTrackKey
 					}
-					nextBindEventID++
-					feSlotBinds.appendEvent(slot, ev)
-					preCanon.recordSlot(slot, tbl, trackKey)
-					checkedShortCircuitsLen = 0
-					if isCondUncond {
+					for _, br := range branches {
+						if br.absent {
+							hasAbsentBranch = true
+							continue
+						}
+						trackKey := br.trackKey
+						needBranchSAT := hasCond || len(phaseShortCircuits) > 0 || br.posCW != nil || len(br.negCWs) > 0 || reqKey != ""
+						if needBranchSAT {
+							var targetPtr *haproxyRuleInput
+							if hasCond || reqKey != "" || br.posCW != nil || len(br.negCWs) > 0 {
+								t := haproxyRuleInput{
+									hasNoCond:       !hasCond,
+									hasParsedCond:   hasCond,
+									polarity:        polarity,
+									condTokens:      condTokens,
+									ctx:             feCtx,
+									fetchState:      slotFetchState,
+									zeroCanonFetch:  preZeroCanonFetch,
+									epochs:          feEpochs,
+									slotBinds:       snapBinds,
+									requireTrackKey: reqKey,
+									keyPosCW:        br.posCW,
+									keyNegCWs:       br.negCWs,
+								}
+								targetPtr = &t
+							}
+							needTail := true
+							if hasCond || reqKey != "" || br.posCW != nil || len(br.negCWs) > 0 {
+								canTriv := hasCond && reqKey == "" && br.posCW == nil && len(br.negCWs) == 0 && !isSectionBudgetBlown() && phaseTriv.targetTriviallySAT(*targetPtr)
+								if canTriv {
+									checkedShortCircuitsLen = len(phaseShortCircuits)
+									needTail = false
+								} else {
+									resGen, hadRates := haproxyEvalSinglePhaseRuleWithMeta(phaseBlockerInputs, targetPtr, haproxyEvalGeneral, nil, nil, 0, nil, sectionPrepWork)
+									noteSATRes(resGen)
+									if isSectionBudgetBlown() {
+										return everTrackedTables, everTrackedEntryTables, everGPCIncTables, everGPCIncKeys, true
+									}
+									if resGen != haproxySATTrue {
+										if singleUncond {
+											checkPhaseFallthrough()
+										}
+										continue
+									}
+									checkedShortCircuitsLen = len(phaseShortCircuits)
+									needTail = hadRates
+								}
+							} else if !checkPhaseFallthrough() {
+								continue
+							}
+							if needTail {
+								targetKeys := map[haproxyTableKey]bool{{tableName: tbl, trackKey: trackKey}: true}
+								tailInf := makeHAProxyTailInfCheck(targetKeys, uncondTrackedKeys)
+								if noteSATRes(haproxyEvalSinglePhaseRule(phaseBlockerInputs, targetPtr, haproxyEvalTail, nil, tailInf, 0, nil, sectionPrepWork)) != haproxySATTrue {
+									if isSectionBudgetBlown() {
+										return everTrackedTables, everTrackedEntryTables, everGPCIncTables, everGPCIncKeys, true
+									}
+									continue
+								}
+							}
+						}
+						anyBound = true
+						ev := haproxySlotBindEvent{
+							id:              nextBindEventID,
+							slot:            slot,
+							tableName:       tbl,
+							globalTable:     tbl,
+							rawTrackKey:     rawTrackKey,
+							trackKey:        trackKey,
+							rates:           stored,
+							hasCond:         hasCond && !condAlwaysTrue,
+							polarity:        polarity,
+							condTokens:      condTokens,
+							priorShortCircs: haproxyFreezePhase4Rules(phaseShortCircuits),
+							ctx:             feCtx,
+							fetchState:      slotFetchState,
+							scBaseState:     preFetchState,
+							zeroCanonFetch:  preZeroCanonFetch,
+							epochs:          feEpochs,
+							slotBinds:       snapBinds,
+							keyPosCW:        br.posCW,
+							keyNegCWs:       br.negCWs,
+						}
+						nextBindEventID++
+						feSlotBinds.appendEvent(slot, ev)
+						preCanon.recordSlot(slot, tbl, trackKey)
+						checkedShortCircuitsLen = 0
+						if tblExists {
+							trackedEntryTablesSoFar[tbl] = true
+							if !everTrackedEntryTables[tbl] {
+								everTrackedEntryTables[tbl] = true
+								changed = true
+							}
+							feSlotBinds.recordTableKeyEntry(slot, haproxyTableKey{tableName: tbl, trackKey: trackKey})
+							if singleUncond && condAlwaysTrue && keyAvail == haproxyKeyAlwaysPresent && snapBinds.allEventsMatchTableKey(slot, tbl, trackKey) {
+								feSlotBinds.recordUncondEntry(phase, !haproxyHasNonTerminalRule(phaseShortCircuits), haproxyTableKey{tableName: tbl, trackKey: trackKey})
+							}
+						}
+						if len(stored) == 0 {
+							continue
+						}
+						if singleUncond && condAlwaysTrue && !haproxyHasNonTerminalRule(phaseShortCircuits) {
+							uncondTrackedKeys[haproxyTableKey{tableName: tbl, trackKey: trackKey}] = true
+						}
+						for r := range stored {
+							markHAProxyNestedBool(trackedSlotsSoFar, slot, r)
+							markHAProxyNestedBool(trackedTablesSoFar, tbl, r)
+							if markHAProxyNestedBool(everTrackedTables, tbl, r) {
+								changed = true
+							}
+						}
+					}
+					if anyBound && condAlwaysTrue && !hasAbsentBranch && keyAvail == haproxyKeyAlwaysPresent {
 						phaseBoundSlots[slot] = true
 						preCanon.slotUncondBound[slot] = true
-					}
-					if isGloballyUncond {
-						globalBoundSlots[slot] = true
-					}
-					tblExists := (tbl == "" && hasLocalStickTable) || (tbl != "" && namedStickTableExists[tbl])
-					if tblExists {
-						trackedEntryTablesSoFar[tbl] = true
-						if !everTrackedEntryTables[tbl] {
-							everTrackedEntryTables[tbl] = true
-							changed = true
-						}
-						feSlotBinds.recordTableKeyEntry(slot, haproxyTableKey{tableName: tbl, trackKey: trackKey})
-						if isCondUncond && snapBinds.allEventsMatchTableKey(slot, tbl, trackKey) {
-							feSlotBinds.recordUncondEntry(phase, isGloballyUncond, haproxyTableKey{tableName: tbl, trackKey: trackKey})
-						}
-					}
-					if len(stored) == 0 {
-						continue
-					}
-					if condAlwaysTrue && !haproxyHasNonTerminalRule(phaseShortCircuits) {
-						uncondTrackedKeys[haproxyTableKey{tableName: tbl, trackKey: trackKey}] = true
-					}
-					for r := range stored {
-						markHAProxyNestedBool(trackedSlotsSoFar, slot, r)
-						markHAProxyNestedBool(trackedTablesSoFar, tbl, r)
-						if markHAProxyNestedBool(everTrackedTables, tbl, r) {
-							changed = true
+						if !haproxyHasNonTerminalRule(phaseShortCircuits) {
+							globalBoundSlots[slot] = true
 						}
 					}
 					continue
@@ -8731,11 +9329,13 @@ func collectHAProxySectionReachability(
 					beBlk := beInfo.blk
 					beHasLocalStickTable := false
 					beLocalRates := make(map[string]bool)
+					var beLocalStickTableSpec haproxyStickTableKeySpec
 					beACLs := make(map[string]haproxyNamedACL)
 					for _, e := range beBlk.Entries {
 						switch e.Directive {
 						case "stick-table":
 							beHasLocalStickTable = true
+							beLocalStickTableSpec = parseHAProxyStickTableKeySpec(e.Args)
 							for r := range haproxyStickTableStoredRateTypes(e.Args) {
 								beLocalRates[r] = true
 							}
@@ -8760,6 +9360,9 @@ func collectHAProxySectionReachability(
 					}
 					beSlotBinds := feSlotBinds.fork(feEndSlotBinds)
 					beEpochs := feCrossPhaseEpochs.fork()
+					if beInfo.defaultsHasFilter || haproxySectionHasFilterDirective(beBlk) {
+						beEpochs.txnVarsInitiallyAbsent = false
+					}
 					beCanon := newHAProxyFetchCanon(beBlk.Name)
 					for s, tbl := range preCanon.slotTables {
 						if preCanon.slotAmbiguous[s] {
@@ -8811,12 +9414,19 @@ func collectHAProxySectionReachability(
 						}
 						return everTrackedEntryTables[globalTbl] || trackedEntryTablesSoFar[globalTbl] || (externalTableHasEntry != nil && externalTableHasEntry(globalTbl))
 					}
+					beTableKeySpec := func(globalTbl string) haproxyStickTableKeySpec {
+						if globalTbl == unnamedBackSentinel {
+							return beLocalStickTableSpec
+						}
+						return feTableKeySpec(globalTbl)
+					}
 					beCtx := &haproxyEvalContext{
 						sectionACLs:      beACLs,
 						defaultsACLs:     beInfo.defaultsACLs,
 						canon:            beCanon,
 						aclScope:         "be:",
 						tableStoresRate:  beTableStoresRate,
+						tableKeySpec:     beTableKeySpec,
 						tableHasAnyEntry: beTableHasAnyEntry,
 						mapFetch: func(cf haproxyRateFetch) haproxyRateFetch {
 							if cf.usesSlot && cf.tableName == "" {
@@ -9062,7 +9672,14 @@ func collectHAProxySectionReachability(
 								if keyAvail == haproxyKeyAlwaysAbsent {
 									continue
 								}
-								trackKey := resolveHAProxyTrackKey(rawTrackKey, beEpochs)
+								tbl := beCanon.canonTable(rawTableName)
+								feTbl, okFe := toFrontTable(tbl)
+								globalTbl := feTbl
+								if !okFe {
+									globalTbl = unnamedBackSentinel
+								}
+								tblSpec := beTableKeySpec(globalTbl)
+								branches := resolveHAProxyTrackKeyBranches(rawTrackKey, beEpochs, tblSpec)
 								slotFetchState := func(raw haproxyRateFetch) haproxyFetchConstState {
 									if raw.usesSlot && raw.slot == slot {
 										return haproxyFetchUnavailable
@@ -9078,99 +9695,111 @@ func collectHAProxySectionReachability(
 									beEarlyChains = append(beEarlyChains, makeHAProxyShortCircuitRuleInputs(bePhase3Chain, beCtx, beFetchState, beZeroCanonFetch))
 								}
 								snapBinds := beSlotBinds.snapshot()
-								var beTargetPtr *haproxyRuleInput
-								if hasCond {
-									t := haproxyRuleInput{
-										hasParsedCond:  true,
-										polarity:       polarity,
-										condTokens:     condTokens,
-										ctx:            beCtx,
-										fetchState:     slotFetchState,
-										zeroCanonFetch: beZeroCanonFetch,
-										epochs:         beEpochs,
-										slotBinds:      snapBinds,
-									}
-									beTargetPtr = &t
-								}
-								if noteSATRes(haproxyEvalBackendPath(
-									feEarlyInputsGen, fePhase4InputsGen, beName, feUseBackends, feDefaultBackend,
-									feCtx, preFetchState, preZeroCanonFetch, feCrossPhaseEpochs, feEndSlotBinds,
-									beEarlyChains, bePhaseBlockerInputs, beTargetPtr,
-									haproxyEvalGeneral, nil, nil, 0, nil, sectionPrepWork,
-								)) != haproxySATTrue {
-									if isSectionBudgetBlown() {
-										return everTrackedTables, everTrackedEntryTables, everGPCIncTables, everGPCIncKeys, true
-									}
-									continue
-								}
-
-								tbl := beCanon.canonTable(rawTableName)
 								condAlwaysTrue := !hasCond || haproxyConditionIsUnconditionallyTrue(polarity, condTokens, beACLs, beInfo.defaultsACLs, beCanon, slotFetchState)
-								isCondUncond := condAlwaysTrue && keyAvail == haproxyKeyAlwaysPresent
-								isBeGloballyUncond := isCondUncond && !haproxyHasNonTerminalRule(bePhaseShortCircuits)
+								singleUncond := len(branches) == 1 && !branches[0].absent && branches[0].posCW == nil && len(branches[0].negCWs) == 0
+								hasAbsentBranch := false
+								anyBound := false
 								var stored map[string]bool
 								if tbl != "" {
 									stored = namedStickTables[tbl]
 								} else {
 									stored = beLocalRates
 								}
-								feTbl, okFe := toFrontTable(tbl)
-								globalTbl := feTbl
-								if !okFe {
-									globalTbl = unnamedBackSentinel
-								}
-								ev := haproxySlotBindEvent{
-									id:              nextBindEventID,
-									slot:            slot,
-									tableName:       tbl,
-									globalTable:     globalTbl,
-									rawTrackKey:     rawTrackKey,
-									trackKey:        trackKey,
-									rates:           stored,
-									hasCond:         hasCond && !condAlwaysTrue,
-									polarity:        polarity,
-									condTokens:      condTokens,
-									priorShortCircs: haproxyFreezePhase4Rules(bePhaseShortCircuits),
-									ctx:             beCtx,
-									fetchState:      slotFetchState,
-									scBaseState:     beFetchState,
-									zeroCanonFetch:  beZeroCanonFetch,
-									epochs:          beEpochs,
-									slotBinds:       snapBinds,
-								}
-								nextBindEventID++
-								beSlotBinds.appendEvent(slot, ev)
-								beCanon.recordSlot(slot, tbl, trackKey)
-								beCheckedShortCircuitsLen = 0
-								if isCondUncond {
-									bePhaseBoundSlots[slot] = true
-									beCanon.slotUncondBound[slot] = true
-								}
-								if isBeGloballyUncond {
-									beGlobalBoundSlots[slot] = true
-								}
 								beTblExists := (tbl == "" && beHasLocalStickTable) || (tbl != "" && namedStickTableExists[tbl])
-								if beTblExists {
-									if okFe {
-										if !everTrackedEntryTables[feTbl] {
-											everTrackedEntryTables[feTbl] = true
+								reqKey := ""
+								if keyAvail == haproxyKeyOptional {
+									reqKey = rawTrackKey
+								}
+								for _, br := range branches {
+									if br.absent {
+										hasAbsentBranch = true
+										continue
+									}
+									trackKey := br.trackKey
+									var beTargetPtr *haproxyRuleInput
+									if hasCond || reqKey != "" || br.posCW != nil || len(br.negCWs) > 0 {
+										t := haproxyRuleInput{
+											hasNoCond:       !hasCond,
+											hasParsedCond:   hasCond,
+											polarity:        polarity,
+											condTokens:      condTokens,
+											ctx:             beCtx,
+											fetchState:      slotFetchState,
+											zeroCanonFetch:  beZeroCanonFetch,
+											epochs:          beEpochs,
+											slotBinds:       snapBinds,
+											requireTrackKey: reqKey,
+											keyPosCW:        br.posCW,
+											keyNegCWs:       br.negCWs,
+										}
+										beTargetPtr = &t
+									}
+									if noteSATRes(haproxyEvalBackendPath(
+										feEarlyInputsGen, fePhase4InputsGen, beName, feUseBackends, feDefaultBackend,
+										feCtx, preFetchState, preZeroCanonFetch, feCrossPhaseEpochs, feEndSlotBinds,
+										beEarlyChains, bePhaseBlockerInputs, beTargetPtr,
+										haproxyEvalGeneral, nil, nil, 0, nil, sectionPrepWork,
+									)) != haproxySATTrue {
+										if isSectionBudgetBlown() {
+											return everTrackedTables, everTrackedEntryTables, everGPCIncTables, everGPCIncKeys, true
+										}
+										continue
+									}
+									anyBound = true
+									ev := haproxySlotBindEvent{
+										id:              nextBindEventID,
+										slot:            slot,
+										tableName:       tbl,
+										globalTable:     globalTbl,
+										rawTrackKey:     rawTrackKey,
+										trackKey:        trackKey,
+										rates:           stored,
+										hasCond:         hasCond && !condAlwaysTrue,
+										polarity:        polarity,
+										condTokens:      condTokens,
+										priorShortCircs: haproxyFreezePhase4Rules(bePhaseShortCircuits),
+										ctx:             beCtx,
+										fetchState:      slotFetchState,
+										scBaseState:     beFetchState,
+										zeroCanonFetch:  beZeroCanonFetch,
+										epochs:          beEpochs,
+										slotBinds:       snapBinds,
+										keyPosCW:        br.posCW,
+										keyNegCWs:       br.negCWs,
+									}
+									nextBindEventID++
+									beSlotBinds.appendEvent(slot, ev)
+									beCanon.recordSlot(slot, tbl, trackKey)
+									beCheckedShortCircuitsLen = 0
+									if beTblExists {
+										if okFe {
+											if !everTrackedEntryTables[feTbl] {
+												everTrackedEntryTables[feTbl] = true
+												changed = true
+											}
+										} else {
+											beTrackedLocalEntry = true
+										}
+										beSlotBinds.recordTableKeyEntry(slot, haproxyTableKey{tableName: globalTbl, trackKey: trackKey})
+										if singleUncond && condAlwaysTrue && keyAvail == haproxyKeyAlwaysPresent && snapBinds.allEventsMatchTableKey(slot, globalTbl, trackKey) {
+											beSlotBinds.recordUncondEntry(phase, !haproxyHasNonTerminalRule(bePhaseShortCircuits), haproxyTableKey{tableName: globalTbl, trackKey: trackKey})
+										}
+									}
+									if len(stored) == 0 {
+										continue
+									}
+									for r := range stored {
+										markHAProxyNestedBool(beTrackedSlots, slot, r)
+										if okFe && markHAProxyNestedBool(everTrackedTables, feTbl, r) {
 											changed = true
 										}
-									} else {
-										beTrackedLocalEntry = true
-									}
-									beSlotBinds.recordTableKeyEntry(slot, haproxyTableKey{tableName: globalTbl, trackKey: trackKey})
-									if isCondUncond && snapBinds.allEventsMatchTableKey(slot, globalTbl, trackKey) {
-										beSlotBinds.recordUncondEntry(phase, isBeGloballyUncond, haproxyTableKey{tableName: globalTbl, trackKey: trackKey})
 									}
 								}
-								if len(stored) == 0 {
-									continue
-								}
-								for r := range stored {
-									markHAProxyNestedBool(beTrackedSlots, slot, r)
-									if okFe && markHAProxyNestedBool(everTrackedTables, feTbl, r) {
-										changed = true
+								if anyBound && condAlwaysTrue && !hasAbsentBranch && keyAvail == haproxyKeyAlwaysPresent {
+									bePhaseBoundSlots[slot] = true
+									beCanon.slotUncondBound[slot] = true
+									if !haproxyHasNonTerminalRule(bePhaseShortCircuits) {
+										beGlobalBoundSlots[slot] = true
 									}
 								}
 								continue
@@ -9342,17 +9971,21 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 	// and index backend blocks alongside the `defaults` ACLs active at each section.
 	namedStickTables := make(map[string]map[string]bool)
 	namedStickTableExists := make(map[string]bool)
+	namedStickTableSpecs := make(map[string]haproxyStickTableKeySpec)
 	backendBlocks := make(map[string][]haproxyBackendInfo)
 	backendTargetExists := make(map[string]bool)
 	feDefaultsByIdx := make(map[int]map[string]haproxyNamedACL)
+	feDefaultsHasFilterByIdx := make(map[int]bool)
 	feDefaultsGenByIdx := make(map[int]int)
 	beDefaultsACLs := make(map[string]haproxyNamedACL)
+	beDefaultsHasFilter := false
 	defaultsGen := 0
 	for blkIdx, blk := range blocks {
 		switch blk.Kind {
 		case "defaults":
 			defaultsGen++
 			beDefaultsACLs = make(map[string]haproxyNamedACL)
+			beDefaultsHasFilter = haproxySectionHasFilterDirective(blk)
 			for _, e := range blk.Entries {
 				if e.Directive == "acl" && len(e.Args) >= 2 {
 					recordHAProxyNamedACL(beDefaultsACLs, e.Args[0], e.Args[1:])
@@ -9360,9 +9993,11 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 			}
 		case "frontend":
 			feDefaultsByIdx[blkIdx] = beDefaultsACLs
+			feDefaultsHasFilterByIdx[blkIdx] = beDefaultsHasFilter
 			feDefaultsGenByIdx[blkIdx] = defaultsGen
 		case "listen":
 			feDefaultsByIdx[blkIdx] = beDefaultsACLs
+			feDefaultsHasFilterByIdx[blkIdx] = beDefaultsHasFilter
 			feDefaultsGenByIdx[blkIdx] = defaultsGen
 			if name := strings.TrimSpace(blk.Name); name != "" {
 				backendTargetExists[name] = true
@@ -9371,8 +10006,9 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 			if name := strings.TrimSpace(blk.Name); name != "" {
 				backendTargetExists[name] = true
 				backendBlocks[name] = append(backendBlocks[name], haproxyBackendInfo{
-					blk:          blk,
-					defaultsACLs: beDefaultsACLs,
+					blk:               blk,
+					defaultsACLs:      beDefaultsACLs,
+					defaultsHasFilter: beDefaultsHasFilter,
 				})
 			}
 		}
@@ -9384,6 +10020,7 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 				continue
 			}
 			namedStickTableExists[blk.Name] = true
+			namedStickTableSpecs[blk.Name] = parseHAProxyStickTableKeySpec(e.Args)
 			rates := haproxyStickTableStoredRateTypes(e.Args)
 			if len(rates) == 0 {
 				continue
@@ -9839,8 +10476,8 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 				candStartVer := knownWriteVersion
 				verifyingSection[wIdx] = true
 				written, childSkippedActive, childBudgetExhausted, childIncomplete, usedPrep := verifyHAProxySectionTableWriters(
-					wIdx, blocks[wIdx], feDefaultsByIdx[wIdx],
-					namedStickTables, namedStickTableExists, backendBlocks,
+					wIdx, blocks[wIdx], feDefaultsByIdx[wIdx], feDefaultsHasFilterByIdx[wIdx],
+					namedStickTables, namedStickTableExists, namedStickTableSpecs, backendBlocks,
 					backendTargetExists, maxBackendNameLen,
 					backendSyntacticWriters, dynFilter, hasVerifiedExternalTableWriter, budget,
 				)
@@ -10093,9 +10730,11 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 	}
 
 	defaultsACLs := make(map[string]haproxyNamedACL)
+	defaultsHasFilter := false
 	for blkIdx, blk := range blocks {
 		if blk.Kind == "defaults" {
 			defaultsACLs = make(map[string]haproxyNamedACL)
+			defaultsHasFilter = haproxySectionHasFilterDirective(blk)
 			for _, e := range blk.Entries {
 				if e.Directive == "acl" && len(e.Args) >= 2 {
 					recordHAProxyNamedACL(defaultsACLs, e.Args[0], e.Args[1:])
@@ -10109,11 +10748,13 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 
 		hasLocalStickTable := false
 		localStoredRates := make(map[string]bool)
+		var localStickTableSpec haproxyStickTableKeySpec
 		sectionACLs := make(map[string]haproxyNamedACL)
 		for _, e := range blk.Entries {
 			switch e.Directive {
 			case "stick-table":
 				hasLocalStickTable = true
+				localStickTableSpec = parseHAProxyStickTableKeySpec(e.Args)
 				for r := range haproxyStickTableStoredRateTypes(e.Args) {
 					localStoredRates[r] = true
 				}
@@ -10176,6 +10817,9 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 		nextSCRuleID := 1
 		nextCWID := 1
 		curEpochs := newHAProxyMutationEpochs(&sectionMutWrites)
+		if !defaultsHasFilter && !haproxySectionHasFilterDirective(blk) {
+			curEpochs.txnVarsInitiallyAbsent = true
+		}
 
 		externalTableHasEntry := func(globalTbl string) bool {
 			targetTbl := globalTbl
@@ -10199,13 +10843,20 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 		}
 
 		everTrackedTables, everTrackedEntryTables, everGPCIncTables, everGPCIncKeys, sectionBudgetExhausted := collectHAProxySectionReachability(
-			blk, hasLocalStickTable, localStoredRates, sectionACLs, defaultsACLs,
-			namedStickTables, namedStickTableExists, externalTableHasEntry, backendBlocks,
+			blk, hasLocalStickTable, localStoredRates, localStickTableSpec,
+			sectionACLs, defaultsACLs, defaultsHasFilter,
+			namedStickTables, namedStickTableExists, namedStickTableSpecs, externalTableHasEntry, backendBlocks,
 			backendTargetExists, maxBackendNameLen, backendSyntacticWriters, pubDynTargetBackends,
 			&sectionPrepWork, &sectionMutWrites, nil,
 		)
 		feTableHasAnyEntry := func(globalTbl string) bool {
 			return everTrackedEntryTables[globalTbl] || trackedEntryTablesSoFar[globalTbl] || externalTableHasEntry(globalTbl)
+		}
+		feTableKeySpec := func(globalTbl string) haproxyStickTableKeySpec {
+			if globalTbl == "" {
+				return localStickTableSpec
+			}
+			return namedStickTableSpecs[globalTbl]
 		}
 		feCtx := &haproxyEvalContext{
 			sectionACLs:       sectionACLs,
@@ -10213,6 +10864,7 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 			canon:             canon,
 			aclScope:          "fe:",
 			tableStoresRate:   feTableStoresRate,
+			tableKeySpec:      feTableKeySpec,
 			tableHasAnyEntry:  feTableHasAnyEntry,
 			knownBackend:      func(name string) bool { return backendTargetExists[name] },
 			maxBackendNameLen: maxBackendNameLen,
@@ -10421,7 +11073,9 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 					if keyAvail == haproxyKeyAlwaysAbsent {
 						continue
 					}
-					trackKey := resolveHAProxyTrackKey(rawTrackKey, curEpochs)
+					tbl := canon.canonTable(rawTableName)
+					tblSpec := feTableKeySpec(tbl)
+					branches := resolveHAProxyTrackKeyBranches(rawTrackKey, curEpochs, tblSpec)
 					slotFetchState := func(raw haproxyRateFetch) haproxyFetchConstState {
 						if raw.usesSlot && raw.slot == slot {
 							return haproxyFetchUnavailable
@@ -10432,130 +11086,158 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 						haproxyConditionIsShadowed(polarity, condTokens, sectionACLs, defaultsACLs, canon, phaseAllowedRates, slotFetchState)) {
 						continue
 					}
-					tbl := canon.canonTable(rawTableName)
 					snapBinds := slotBinds.snapshot()
-					if hasCond || len(phaseShortCircuits) > 0 {
-						var targetPtr *haproxyRuleInput
-						if hasCond {
-							t := haproxyRuleInput{
-								hasParsedCond:  true,
-								polarity:       polarity,
-								condTokens:     condTokens,
-								ctx:            feCtx,
-								fetchState:     slotFetchState,
-								zeroCanonFetch: allowZeroCanonFetch,
-								epochs:         curEpochs,
-								slotBinds:      snapBinds,
-							}
-							targetPtr = &t
-						}
-						needTail := true
-						if hasCond {
-							if !isSectionBudgetBlown() && phaseTriv.targetTriviallySAT(*targetPtr) {
-								checkedShortCircuitsLen = len(phaseShortCircuits)
-								needTail = false
-							} else {
-								resGen, hadRates := haproxyEvalSinglePhaseRuleWithMeta(phaseBlockerInputs, targetPtr, haproxyEvalGeneral, nil, nil, 0, nil, &sectionPrepWork)
-								if isSectionBudgetBlown() {
-									sectionBudgetExhausted = true
-									break
-								}
-								if resGen != haproxySATTrue {
-									if !checkPhaseFallthrough() {
-										break
-									}
-									continue
-								}
-								checkedShortCircuitsLen = len(phaseShortCircuits)
-								needTail = hadRates
-							}
-						} else if !checkPhaseFallthrough() {
-							break
-						}
-						if needTail {
-							targetKeys := map[haproxyTableKey]bool{{tableName: tbl, trackKey: trackKey}: true}
-							tailInf := makeHAProxyTailInfCheck(targetKeys, uncondTrackedKeys)
-							if haproxyEvalSinglePhaseRule(phaseBlockerInputs, targetPtr, haproxyEvalTail, nil, tailInf, 0, nil, &sectionPrepWork) != haproxySATTrue {
-								if isSectionBudgetBlown() {
-									sectionBudgetExhausted = true
-									break
-								}
-								continue
-							}
-						}
-					}
 					condAlwaysTrue := !hasCond || haproxyConditionIsUnconditionallyTrue(polarity, condTokens, sectionACLs, defaultsACLs, canon, slotFetchState)
-					isCondUncond := condAlwaysTrue && keyAvail == haproxyKeyAlwaysPresent
-					isGloballyUncond := isCondUncond && !haproxyHasNonTerminalRule(phaseShortCircuits)
+					singleUncond := len(branches) == 1 && !branches[0].absent && branches[0].posCW == nil && len(branches[0].negCWs) == 0
+					hasAbsentBranch := false
+					anyBound := false
 					var stored map[string]bool
 					if tbl != "" {
 						stored = namedStickTables[tbl]
 					} else {
 						stored = localStoredRates
 					}
-					ev := haproxySlotBindEvent{
-						id:              nextBindEventID,
-						slot:            slot,
-						tableName:       tbl,
-						globalTable:     tbl,
-						rawTrackKey:     rawTrackKey,
-						trackKey:        trackKey,
-						rates:           stored,
-						hasCond:         hasCond && !condAlwaysTrue,
-						polarity:        polarity,
-						condTokens:      condTokens,
-						priorShortCircs: haproxyFreezePhase4Rules(phaseShortCircuits),
-						ctx:             feCtx,
-						fetchState:      slotFetchState,
-						scBaseState:     allowFetchState,
-						zeroCanonFetch:  allowZeroCanonFetch,
-						epochs:          curEpochs,
-						slotBinds:       snapBinds,
-					}
-					nextBindEventID++
-					slotBinds.appendEvent(slot, ev)
-					canon.recordSlot(slot, tbl, trackKey)
-					checkedShortCircuitsLen = 0
-					if isCondUncond {
-						phaseBoundSlots[slot] = true
-						canon.slotUncondBound[slot] = true
-					}
-					if isGloballyUncond {
-						globalBoundSlots[slot] = true
-					}
 					tblExists := (tbl == "" && hasLocalStickTable) || (tbl != "" && namedStickTableExists[tbl])
-					if tblExists {
-						trackedEntryTablesSoFar[tbl] = true
-						slotBinds.recordTableKeyEntry(slot, haproxyTableKey{tableName: tbl, trackKey: trackKey})
-						if isCondUncond && snapBinds.allEventsMatchTableKey(slot, tbl, trackKey) {
-							slotBinds.recordUncondEntry(phase, isGloballyUncond, haproxyTableKey{tableName: tbl, trackKey: trackKey})
+					reqKey := ""
+					if keyAvail == haproxyKeyOptional {
+						reqKey = rawTrackKey
+					}
+					stoppedMidLoop := false
+					for _, br := range branches {
+						if br.absent {
+							hasAbsentBranch = true
+							continue
+						}
+						trackKey := br.trackKey
+						needBranchSAT := hasCond || len(phaseShortCircuits) > 0 || br.posCW != nil || len(br.negCWs) > 0 || reqKey != ""
+						if needBranchSAT {
+							var targetPtr *haproxyRuleInput
+							if hasCond || reqKey != "" || br.posCW != nil || len(br.negCWs) > 0 {
+								t := haproxyRuleInput{
+									hasNoCond:       !hasCond,
+									hasParsedCond:   hasCond,
+									polarity:        polarity,
+									condTokens:      condTokens,
+									ctx:             feCtx,
+									fetchState:      slotFetchState,
+									zeroCanonFetch:  allowZeroCanonFetch,
+									epochs:          curEpochs,
+									slotBinds:       snapBinds,
+									requireTrackKey: reqKey,
+									keyPosCW:        br.posCW,
+									keyNegCWs:       br.negCWs,
+								}
+								targetPtr = &t
+							}
+							needTail := true
+							if hasCond || reqKey != "" || br.posCW != nil || len(br.negCWs) > 0 {
+								canTriv := hasCond && reqKey == "" && br.posCW == nil && len(br.negCWs) == 0 && !isSectionBudgetBlown() && phaseTriv.targetTriviallySAT(*targetPtr)
+								if canTriv {
+									checkedShortCircuitsLen = len(phaseShortCircuits)
+									needTail = false
+								} else {
+									resGen, hadRates := haproxyEvalSinglePhaseRuleWithMeta(phaseBlockerInputs, targetPtr, haproxyEvalGeneral, nil, nil, 0, nil, &sectionPrepWork)
+									if isSectionBudgetBlown() {
+										sectionBudgetExhausted = true
+										stoppedMidLoop = true
+										break
+									}
+									if resGen != haproxySATTrue {
+										if singleUncond && !checkPhaseFallthrough() {
+											stoppedMidLoop = true
+											break
+										}
+										continue
+									}
+									checkedShortCircuitsLen = len(phaseShortCircuits)
+									needTail = hadRates
+								}
+							} else if !checkPhaseFallthrough() {
+								stoppedMidLoop = true
+								break
+							}
+							if needTail {
+								targetKeys := map[haproxyTableKey]bool{{tableName: tbl, trackKey: trackKey}: true}
+								tailInf := makeHAProxyTailInfCheck(targetKeys, uncondTrackedKeys)
+								if haproxyEvalSinglePhaseRule(phaseBlockerInputs, targetPtr, haproxyEvalTail, nil, tailInf, 0, nil, &sectionPrepWork) != haproxySATTrue {
+									if isSectionBudgetBlown() {
+										sectionBudgetExhausted = true
+										stoppedMidLoop = true
+										break
+									}
+									continue
+								}
+							}
+						}
+						anyBound = true
+						ev := haproxySlotBindEvent{
+							id:              nextBindEventID,
+							slot:            slot,
+							tableName:       tbl,
+							globalTable:     tbl,
+							rawTrackKey:     rawTrackKey,
+							trackKey:        trackKey,
+							rates:           stored,
+							hasCond:         hasCond && !condAlwaysTrue,
+							polarity:        polarity,
+							condTokens:      condTokens,
+							priorShortCircs: haproxyFreezePhase4Rules(phaseShortCircuits),
+							ctx:             feCtx,
+							fetchState:      slotFetchState,
+							scBaseState:     allowFetchState,
+							zeroCanonFetch:  allowZeroCanonFetch,
+							epochs:          curEpochs,
+							slotBinds:       snapBinds,
+							keyPosCW:        br.posCW,
+							keyNegCWs:       br.negCWs,
+						}
+						nextBindEventID++
+						slotBinds.appendEvent(slot, ev)
+						canon.recordSlot(slot, tbl, trackKey)
+						checkedShortCircuitsLen = 0
+						if tblExists {
+							trackedEntryTablesSoFar[tbl] = true
+							slotBinds.recordTableKeyEntry(slot, haproxyTableKey{tableName: tbl, trackKey: trackKey})
+							if singleUncond && condAlwaysTrue && keyAvail == haproxyKeyAlwaysPresent && snapBinds.allEventsMatchTableKey(slot, tbl, trackKey) {
+								slotBinds.recordUncondEntry(phase, !haproxyHasNonTerminalRule(phaseShortCircuits), haproxyTableKey{tableName: tbl, trackKey: trackKey})
+							}
+						}
+						if len(stored) == 0 {
+							continue
+						}
+						if singleUncond && condAlwaysTrue && !haproxyHasNonTerminalRule(phaseShortCircuits) {
+							uncondTrackedKeys[haproxyTableKey{tableName: tbl, trackKey: trackKey}] = true
+						}
+						teKey := haproxyTrackEventKey{slot: slot, tableName: tbl, trackKey: trackKey}
+						if !seenTrackEvents[teKey] {
+							seenTrackEvents[teKey] = true
+							trackEvents = append(trackEvents, haproxyTrackEvent{
+								slot:      slot,
+								tableName: tbl,
+								trackKey:  trackKey,
+								rates:     stored,
+							})
+						}
+						if trackedSlotsSoFar[slot] == nil {
+							trackedSlotsSoFar[slot] = make(map[string]bool)
+						}
+						if trackedTablesSoFar[tbl] == nil {
+							trackedTablesSoFar[tbl] = make(map[string]bool)
+						}
+						for r := range stored {
+							trackedSlotsSoFar[slot][r] = true
+							trackedTablesSoFar[tbl][r] = true
 						}
 					}
-					if len(stored) == 0 {
-						continue
+					if stoppedMidLoop {
+						break
 					}
-					if condAlwaysTrue && !haproxyHasNonTerminalRule(phaseShortCircuits) {
-						uncondTrackedKeys[haproxyTableKey{tableName: tbl, trackKey: trackKey}] = true
-					}
-					teKey := haproxyTrackEventKey{slot: slot, tableName: tbl, trackKey: trackKey}
-					if !seenTrackEvents[teKey] {
-						seenTrackEvents[teKey] = true
-						trackEvents = append(trackEvents, haproxyTrackEvent{
-							slot:      slot,
-							tableName: tbl,
-							trackKey:  trackKey,
-							rates:     stored,
-						})
-					}
-					if trackedSlotsSoFar[slot] == nil {
-						trackedSlotsSoFar[slot] = make(map[string]bool)
-					}
-					if trackedTablesSoFar[tbl] == nil {
-						trackedTablesSoFar[tbl] = make(map[string]bool)
-					}
-					for r := range stored {
-						trackedSlotsSoFar[slot][r] = true
-						trackedTablesSoFar[tbl][r] = true
+					if anyBound && condAlwaysTrue && !hasAbsentBranch && keyAvail == haproxyKeyAlwaysPresent {
+						phaseBoundSlots[slot] = true
+						canon.slotUncondBound[slot] = true
+						if !haproxyHasNonTerminalRule(phaseShortCircuits) {
+							globalBoundSlots[slot] = true
+						}
 					}
 					continue
 				}
@@ -11142,15 +11824,16 @@ func (p haproxyRatePredicate) enforcesUpperBound(inverted bool) bool {
 		(p.op == "range" && p.hiVal >= 0)
 }
 
-func parseHAProxyRatePredicates(tokens []string) ([]haproxyRatePredicate, bool) {
-	if len(tokens) == 0 {
-		return nil, false
-	}
-	fetch, ok := parseHAProxyRateFetch(tokens[0])
+func parseHAProxyIntIntervals(tokens []string) ([]haproxyRateInterval, bool) {
+	preds, ok := parseHAProxyIntPredicates(haproxyRateFetch{}, tokens)
 	if !ok {
 		return nil, false
 	}
-	idx := 1
+	return haproxyIntervalsForPreds(preds), true
+}
+
+func parseHAProxyIntPredicates(fetch haproxyRateFetch, tokens []string) ([]haproxyRatePredicate, bool) {
+	idx := 0
 	for idx < len(tokens) {
 		t := strings.TrimSpace(tokens[idx])
 		if t == "--" {
@@ -11244,6 +11927,17 @@ func parseHAProxyRatePredicates(tokens []string) ([]haproxyRatePredicate, bool) 
 		return nil, false
 	}
 	return preds, true
+}
+
+func parseHAProxyRatePredicates(tokens []string) ([]haproxyRatePredicate, bool) {
+	if len(tokens) == 0 {
+		return nil, false
+	}
+	fetch, ok := parseHAProxyRateFetch(tokens[0])
+	if !ok {
+		return nil, false
+	}
+	return parseHAProxyIntPredicates(fetch, tokens[1:])
 }
 
 const haproxyMaxNamedACLNonRateKeys = 64
@@ -12493,6 +13187,7 @@ type haproxyEvalContext struct {
 	aclScope          string
 	mapFetch          func(haproxyRateFetch) haproxyRateFetch
 	tableStoresRate   func(rawTableName, rateType string) (tableExists, storesRate bool)
+	tableKeySpec      func(globalTableName string) haproxyStickTableKeySpec
 	tableHasAnyEntry  func(globalTableName string) bool
 	knownBackend      func(name string) bool
 	maxBackendNameLen int
@@ -12570,7 +13265,7 @@ func (ctx *haproxyEvalContext) unstoredFetchState(raw haproxyRateFetch, snap hap
 	}
 	cf := ctx.canonicalizeFetch(raw)
 	if raw.isSrc && (ep.src > 0 || ep.global > 0) {
-		cf.trackKey = resolveHAProxyTrackKey("src", ep)
+		cf.trackKey = resolveHAProxySrcTrackKey(ep)
 	}
 	switch ctx.unstoredTableEntryPresence(cf.tableName, cf.trackKey, snap) {
 	case haproxyEntryPresent:
@@ -12583,19 +13278,22 @@ func (ctx *haproxyEvalContext) unstoredFetchState(raw haproxyRateFetch, snap hap
 }
 
 type haproxyRuleInput struct {
-	ruleID         int
-	isTerminal     bool
-	rest           []haproxyTok
-	hasNoCond      bool
-	hasParsedCond  bool
-	polarity       string
-	condTokens     []string
-	parsedBranches [][]haproxyCondTerm
-	ctx            *haproxyEvalContext
-	fetchState     func(haproxyRateFetch) haproxyFetchConstState
-	zeroCanonFetch func(haproxyRateFetch) bool
-	epochs         haproxyMutationEpochs
-	slotBinds      haproxySlotBindSnap
+	ruleID          int
+	isTerminal      bool
+	rest            []haproxyTok
+	hasNoCond       bool
+	hasParsedCond   bool
+	polarity        string
+	condTokens      []string
+	parsedBranches  [][]haproxyCondTerm
+	ctx             *haproxyEvalContext
+	fetchState      func(haproxyRateFetch) haproxyFetchConstState
+	zeroCanonFetch  func(haproxyRateFetch) bool
+	epochs          haproxyMutationEpochs
+	slotBinds       haproxySlotBindSnap
+	requireTrackKey string
+	keyPosCW        *haproxyCondWrite
+	keyNegCWs       []*haproxyCondWrite
 }
 
 func (r haproxyRuleInput) isZeroCanon(cf, raw haproxyRateFetch) bool {
@@ -12610,13 +13308,17 @@ func (r haproxyRuleInput) isZeroCanon(cf, raw haproxyRateFetch) bool {
 
 func resolveHAProxySlotFetch(raw haproxyRateFetch, ev haproxySlotBindEvent, ctx *haproxyEvalContext) haproxyRateFetch {
 	if raw.tableName != "" && ctx != nil {
-		return ctx.canonicalizeFetch(haproxyRateFetch{
+		cf := ctx.canonicalizeFetch(haproxyRateFetch{
 			usesSlot:  false,
 			isSrc:     ev.trackKey == "src",
 			trackKey:  ev.trackKey,
 			tableName: raw.tableName,
 			rateType:  raw.rateType,
 		})
+		if ctx.tableKeySpec != nil {
+			cf.trackKey = canonicalizeHAProxyTableTrackKey(cf.trackKey, ctx.tableKeySpec(cf.tableName))
+		}
+		return cf
 	}
 	return haproxyRateFetch{
 		usesSlot:  false,
@@ -13145,7 +13847,7 @@ func haproxyCollectFetchBreakpoints(
 		}
 		cf := r.ctx.canonicalizeFetch(raw)
 		if raw.isSrc && (r.epochs.src > 0 || r.epochs.global > 0) {
-			cf.trackKey = resolveHAProxyTrackKey("src", r.epochs)
+			cf.trackKey = resolveHAProxySrcTrackKey(r.epochs)
 		}
 		if unstored {
 			if r.ctx.unstoredTableEntryPresence(cf.tableName, cf.trackKey, r.slotBinds) == haproxyEntryConditional {
@@ -13961,7 +14663,7 @@ func (b *haproxyCNFBuilder) evalHdrAvail(hdrName string, ep haproxyMutationEpoch
 		switch {
 		case cw.deleted:
 			thenRes = haproxySlotLit{constVal: false, isConst: true}
-		case cw.isLiteral:
+		case cw.isLiteral || cw.added:
 			thenRes = haproxySlotLit{constVal: true, isConst: true}
 		default:
 			ff := haproxyFetchField{dom: haproxyDomHdr, hdrName: hdrName}
@@ -13978,7 +14680,7 @@ func (b *haproxyCNFBuilder) evalHdrAvail(hdrName string, ep haproxyMutationEpoch
 		if kh.deleted {
 			return haproxySlotLit{constVal: false, isConst: true}
 		}
-		if kh.hasVal {
+		if kh.isHdrPresent() {
 			return haproxySlotLit{constVal: true, isConst: true}
 		}
 	}
@@ -14013,6 +14715,9 @@ func (b *haproxyCNFBuilder) evalVarAvail(varName string, ep haproxyMutationEpoch
 			return haproxySlotLit{}
 		}
 		return b.evalSlotLitITE(cond, thenRes, elseRes)
+	}
+	if ep.isUninitTxnVar(varName) {
+		return haproxySlotLit{constVal: false, isConst: true}
 	}
 	if kv, ok := ep.knownVar(varName); ok {
 		if kv.deleted {
@@ -14075,6 +14780,13 @@ func (b *haproxyCNFBuilder) evalNonRateTokens(tokens []string, cachedBaseKey str
 		return 0, false, false
 	}
 
+	// Resolve direct `-m found` presence predicates to the exact availability literal
+	// used by `track-sc*`, including mutation and conditional-write history.
+	if isHAProxyDirectFoundPred(tokens) {
+		avail := b.evalTrackKeyAvail(tokens[0], ep)
+		return avail.lit, avail.constVal, avail.isConst
+	}
+
 	// Check pending conditional writes for single-field predicates (`path`, `method`, `hdr(H)`, `var(V)`).
 	var cw *haproxyCondWrite
 	switch {
@@ -14092,25 +14804,53 @@ func (b *haproxyCNFBuilder) evalNonRateTokens(tokens []string, cachedBaseKey str
 		if b.overflow {
 			return 0, false, false
 		}
+		el, ecv, eic := b.evalNonRateTokens(tokens, baseKey, cw.prevEpochs)
+		if b.overflow {
+			return 0, false, false
+		}
 		var thenRes haproxySlotLit
-		if cw.deleted || cw.isLiteral {
-			if matched, ok := haproxyMatchStaticLiteral(ff, tokens, haproxyKnownVal{
-				deleted: cw.deleted,
-				hasVal:  cw.isLiteral,
-				val:     cw.literalVal,
-			}); ok {
+		switch {
+		case cw.added:
+			resolvedThen := false
+			if cw.prevEpochs.hdrCond(ff.hdrName) == nil && !cw.prevEpochs.hdrCondExhausted(ff.hdrName) {
+				prevKH, hasPrevKH := cw.prevEpochs.knownHdr(ff.hdrName)
+				nextKH := applyHAProxyAddHeader(prevKH, hasPrevKH, cw.isLiteral, cw.literalVal)
+				if matched, ok := haproxyMatchStaticLiteral(ff, tokens, nextKH); ok {
+					thenRes = haproxySlotLit{constVal: matched, isConst: true}
+					resolvedThen = true
+				}
+			}
+			if !resolvedThen && cw.isLiteral && ff.isHdrValue && !ff.hdrHasOcc {
+				if matched, ok := haproxyMatchStaticLiteral(ff, tokens, haproxyKnownVal{hdr: &haproxyKnownHdr{appendedLines: []string{cw.literalVal}}}); ok && matched {
+					thenRes = haproxySlotLit{constVal: true, isConst: true}
+					resolvedThen = true
+				}
+			}
+			if !resolvedThen && ff.isHdrValue && !ff.hdrHasOcc && eic && ecv {
+				// `add-header` never removes existing header lines, so a guaranteed prior match persists.
+				thenRes = haproxySlotLit{constVal: true, isConst: true}
+				resolvedThen = true
+			}
+			if !resolvedThen {
+				v := b.internAtom(haproxyEpochAtomKey(baseKey, ff, ep))
+				thenRes = haproxySlotLit{lit: v}
+			}
+		case cw.deleted || cw.isLiteral:
+			var kv haproxyKnownVal
+			if cw.deleted {
+				kv = haproxyKnownVal{deleted: true}
+			} else {
+				kv = haproxyKnownVal{hasVal: true, val: cw.literalVal}
+			}
+			if matched, ok := haproxyMatchStaticLiteral(ff, tokens, kv); ok {
 				thenRes = haproxySlotLit{constVal: matched, isConst: true}
 			} else {
 				v := b.internAtom(haproxyEpochAtomKey(baseKey, ff, ep))
 				thenRes = haproxySlotLit{lit: v}
 			}
-		} else {
+		default:
 			v := b.internAtom(haproxyEpochAtomKey(baseKey, ff, ep))
 			thenRes = haproxySlotLit{lit: v}
-		}
-		el, ecv, eic := b.evalNonRateTokens(tokens, baseKey, cw.prevEpochs)
-		if b.overflow {
-			return 0, false, false
 		}
 		res := b.evalSlotLitITE(cond, thenRes, haproxySlotLit{lit: el, constVal: ecv, isConst: eic})
 		return res.lit, res.constVal, res.isConst
@@ -14138,9 +14878,39 @@ func (b *haproxyCNFBuilder) evalNonRateTokens(tokens []string, cachedBaseKey str
 				return 0, matched, true
 			}
 		}
+		if isHAProxyHdrCntFetch(ff.fetchName) && !ff.hasConv && !ff.hdrHasOcc {
+			if ivs, okIvs := parseHAProxyIntIntervals(tokens[1:]); okIvs {
+				hasZero := haproxyIntervalsContainZero(ivs)
+				exactPosAll := len(ivs) == 1 && ivs[0].lo == 1 && ivs[0].hi == math.MaxInt
+				exactZeroOnly := len(ivs) == 1 && ivs[0].lo == 0 && ivs[0].hi == 0
+				if exactPosAll {
+					avail := b.evalHdrAvail(ff.hdrName, ep)
+					return avail.lit, avail.constVal, avail.isConst
+				}
+				if exactZeroOnly {
+					avail := b.evalSlotLitNot(b.evalHdrAvail(ff.hdrName, ep))
+					return avail.lit, avail.constVal, avail.isConst
+				}
+				if !hasZero {
+					avail := b.evalHdrAvail(ff.hdrName, ep)
+					if !b.overflow && avail.isConst && !avail.constVal {
+						return 0, false, true
+					}
+					v := b.internAtom(haproxyEpochAtomKey(baseKey, ff, ep))
+					if !b.overflow && !avail.isConst {
+						b.addClause([]int{-v, avail.lit})
+					}
+					return v, false, false
+				}
+			}
+		}
 	}
 	if ff.dom == haproxyDomVar && ff.varName != "" {
-		if kv, okK := ep.knownVar(ff.varName); okK {
+		if ep.isUninitTxnVar(ff.varName) {
+			if matched, okM := haproxyMatchStaticLiteral(ff, tokens, haproxyKnownVal{deleted: true}); okM {
+				return 0, matched, true
+			}
+		} else if kv, okK := ep.knownVar(ff.varName); okK {
 			if matched, okM := haproxyMatchStaticLiteral(ff, tokens, kv); okM {
 				return 0, matched, true
 			}
@@ -14184,13 +14954,23 @@ func (b *haproxyCNFBuilder) evalNonRateTokens(tokens []string, cachedBaseKey str
 	// Sound HAProxy axiom: a positive header/var value predicate implies the header/var is present.
 	if ff.isHdrValue && ff.hdrName != "" && !ff.hdrHasOcc {
 		avail := b.evalHdrAvail(ff.hdrName, ep)
-		if !b.overflow && !avail.isConst {
-			b.addClause([]int{-v, avail.lit})
+		if !b.overflow {
+			if avail.isConst && !avail.constVal {
+				return 0, false, true
+			}
+			if !avail.isConst {
+				b.addClause([]int{-v, avail.lit})
+			}
 		}
 	} else if ff.isVarValue && ff.varName != "" {
 		avail := b.evalVarAvail(ff.varName, ep)
-		if !b.overflow && !avail.isConst {
-			b.addClause([]int{-v, avail.lit})
+		if !b.overflow {
+			if avail.isConst && !avail.constVal {
+				return 0, false, true
+			}
+			if !avail.isConst {
+				b.addClause([]int{-v, avail.lit})
+			}
 		}
 	}
 	return v, false, false
@@ -14304,6 +15084,29 @@ func (b *haproxyCNFBuilder) evalBindEventFired(ev haproxySlotBindEvent) haproxyS
 			return haproxySlotLit{}
 		}
 		acc = b.evalSlotLitAnd(acc, keyLit)
+		if b.overflow {
+			return haproxySlotLit{}
+		}
+	}
+	if (!acc.isConst || acc.constVal) && ev.keyPosCW != nil {
+		posLit := b.evalCondWriteTrigger(ev.keyPosCW)
+		if b.overflow {
+			return haproxySlotLit{}
+		}
+		acc = b.evalSlotLitAnd(acc, posLit)
+		if b.overflow {
+			return haproxySlotLit{}
+		}
+	}
+	for _, ncw := range ev.keyNegCWs {
+		if acc.isConst && !acc.constVal {
+			break
+		}
+		negLit := b.evalSlotLitNot(b.evalCondWriteTrigger(ncw))
+		if b.overflow {
+			return haproxySlotLit{}
+		}
+		acc = b.evalSlotLitAnd(acc, negLit)
 		if b.overflow {
 			return haproxySlotLit{}
 		}
@@ -14766,14 +15569,14 @@ func (b *haproxyCNFBuilder) evalTerm(term haproxyCondTerm, r haproxyRuleInput) (
 			case ctx != nil && ctx.isUnstoredTableFetch(raw):
 				cf := ctx.canonicalizeFetch(raw)
 				if raw.isSrc && (r.epochs.src > 0 || r.epochs.global > 0) {
-					cf.trackKey = resolveHAProxyTrackKey("src", r.epochs)
+					cf.trackKey = resolveHAProxySrcTrackKey(r.epochs)
 				}
 				res := b.evalUnstoredTablePredicate(cf.tableName, cf.trackKey, haproxyIntervalsContainZero(ivs), r)
 				l, cv, ic = res.lit, res.constVal, res.isConst
 			default:
 				cf := ctx.canonicalizeFetch(raw)
 				if raw.isSrc && (r.epochs.src > 0 || r.epochs.global > 0) {
-					cf.trackKey = resolveHAProxyTrackKey("src", r.epochs)
+					cf.trackKey = resolveHAProxySrcTrackKey(r.epochs)
 				}
 				if (b.isTargetFetch == nil || !b.isTargetFetch(cf)) && r.isZeroCanon(cf, raw) {
 					cv, ic = haproxyIntervalsContainZero(ivs), true
@@ -14862,7 +15665,7 @@ func (b *haproxyCNFBuilder) evalTerm(term haproxyCondTerm, r haproxyRuleInput) (
 		} else {
 			cf := ctx.canonicalizeFetch(p.fetch)
 			if p.fetch.isSrc && (r.epochs.src > 0 || r.epochs.global > 0) {
-				cf.trackKey = resolveHAProxyTrackKey("src", r.epochs)
+				cf.trackKey = resolveHAProxySrcTrackKey(r.epochs)
 			}
 			nonSlotPreds[cf] = append(nonSlotPreds[cf], p)
 		}
@@ -16491,6 +17294,54 @@ func haproxyEvalSinglePhaseRule(
 	return res
 }
 
+func (b *haproxyCNFBuilder) assertTargetExtra(target *haproxyRuleInput) {
+	if target == nil || b.unsat || b.overflow {
+		return
+	}
+	if target.requireTrackKey != "" {
+		avail := b.evalTrackKeyAvail(target.requireTrackKey, target.epochs)
+		if b.overflow {
+			return
+		}
+		if avail.isConst {
+			if !avail.constVal {
+				b.unsat = true
+				return
+			}
+		} else {
+			b.addClause([]int{avail.lit})
+		}
+	}
+	if target.keyPosCW != nil {
+		posLit := b.evalCondWriteTrigger(target.keyPosCW)
+		if b.overflow {
+			return
+		}
+		if posLit.isConst {
+			if !posLit.constVal {
+				b.unsat = true
+				return
+			}
+		} else {
+			b.addClause([]int{posLit.lit})
+		}
+	}
+	for _, ncw := range target.keyNegCWs {
+		negLit := b.evalSlotLitNot(b.evalCondWriteTrigger(ncw))
+		if b.overflow {
+			return
+		}
+		if negLit.isConst {
+			if !negLit.constVal {
+				b.unsat = true
+				return
+			}
+		} else {
+			b.addClause([]int{negLit.lit})
+		}
+	}
+}
+
 func haproxyEvalSinglePhaseRuleWithMeta(
 	blockers []haproxyRuleInput,
 	target *haproxyRuleInput,
@@ -16532,6 +17383,7 @@ func haproxyEvalSinglePhaseRuleWithMeta(
 	if target != nil {
 		er := b.evalRule(*target)
 		b.assertRuleTrue(0, er)
+		b.assertTargetExtra(target)
 		if b.unsat {
 			return haproxySATFalse, hadRates
 		}
@@ -16658,6 +17510,7 @@ func haproxyEvalBackendPath(
 	if beTarget != nil {
 		er := b.evalRule(*beTarget)
 		b.assertRuleTrue(0, er)
+		b.assertTargetExtra(beTarget)
 		if b.unsat {
 			return haproxySATFalse
 		}
@@ -17118,7 +17971,7 @@ func haproxyRuleEnforcesRateLimit(
 			} else {
 				cf := ef
 				if cf.isSrc && (epochs.src > 0 || epochs.global > 0) {
-					cf.trackKey = resolveHAProxyTrackKey("src", epochs)
+					cf.trackKey = resolveHAProxySrcTrackKey(epochs)
 				}
 				enforcedTargetFetches[cf] = true
 				targetKeys[haproxyTableKey{tableName: cf.tableName, trackKey: cf.trackKey}] = true
