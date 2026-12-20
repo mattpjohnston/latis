@@ -572,4 +572,27 @@ func TestAuditStateSaveCompactFallbackAndSizeLimitPreservesExistingLedger(t *tes
 			})
 		}
 	})
+
+	t.Run("non_writable_dot_latis_dir_leaves_receiver_unchanged", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses directory write permissions")
+		}
+		repo := t.TempDir()
+		latisDir := filepath.Join(repo, ".latis")
+		if err := os.Mkdir(latisDir, 0o550); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(latisDir, 0o750)
+		})
+		ledger := &policy.AuditStateLedger{}
+		saveErr := ledger.Save(repo)
+		if saveErr == nil {
+			t.Fatal("expected Save to fail on non-writable .latis directory")
+		}
+		if ledger.Version != "" || ledger.Files != nil || ledger.Findings != nil {
+			t.Fatalf("expected failed Save not to mutate receiver, got version=%q files=%v findings=%v (err=%v)",
+				ledger.Version, ledger.Files, ledger.Findings, saveErr)
+		}
+	})
 }

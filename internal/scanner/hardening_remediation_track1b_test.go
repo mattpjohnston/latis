@@ -213,6 +213,27 @@ EGRESS
 			name:    "try_tolist_bool_and_string_unifies",
 			dirExpr: `try({x="EGRESS", y=tolist([true,"a"])}, {x="INGRESS"}).x`,
 		},
+		// Round 2 positive checks.
+		{
+			name:    "r2_b1_try_non_numeric_string_bad_falls_back",
+			dirExpr: `try(["INGRESS"]["bad"], "EGRESS")`,
+		},
+		{
+			name:    "r2_b2_object_index_literal_0_3",
+			dirExpr: `{"0.3"="EGRESS"}[0.3]`,
+		},
+		{
+			name:    "r2_b2_object_index_exact_dyadic_arith",
+			dirExpr: `{"0"="EGRESS"}[0.5 - 0.25 - 0.25]`,
+		},
+		{
+			name:    "r2_b3_coalesce_primitive_trailing_args",
+			dirExpr: `try(coalesce("EGRESS", 1, true), "INGRESS")`,
+		},
+		{
+			name:    "r2_b3_lookup_tomap_matching_default_type",
+			dirExpr: `try({x="EGRESS", y=lookup(tomap({a=1}), "a", 2)}, {x="INGRESS"}).x`,
+		},
 	}
 
 	for _, tc := range egressCases {
@@ -311,6 +332,94 @@ EGRESS
 		{
 			name:    "b4_substr_non_emoji_zwj_does_not_merge",
 			dirExpr: `try({"EGRESS"="EGRESS"}[substr("\u2324\u200d😀EGRESS",1,6)],"INGRESS")`,
+		},
+		// Round 2 B1: binary-exponent, hex, and precision-rounded indices must fail closed.
+		{
+			name:    "r2_b1_try_binexp_0p0_fails_closed",
+			dirExpr: `try(["INGRESS"]["0p0"], "EGRESS")`,
+		},
+		{
+			name:    "r2_b1_try_binexp_2p_minus_1_fails_closed",
+			dirExpr: `try(["A","INGRESS"]["2p-1"], "EGRESS")`,
+		},
+		{
+			name:    "r2_b1_try_hex_0x0_fails_closed",
+			dirExpr: `try(["INGRESS"]["0x0"], "EGRESS")`,
+		},
+		{
+			name:    "r2_b1_try_long_precision_rounded_decimal_fails_closed",
+			dirExpr: fmt.Sprintf(`try(["A","INGRESS"]["1.%s1"], "EGRESS")`, strings.Repeat("0", 160)),
+		},
+		// Round 2 B2: exact rational cancellation hides 512-bit floating-point residual.
+		{
+			name:    "r2_b2_try_obj_03_minus_02_minus_01_fails_closed",
+			dirExpr: `try({"0"="EGRESS"}[0.3 - 0.2 - 0.1], "INGRESS")`,
+		},
+		{
+			name:    "r2_b2_try_tuple_03_minus_02_minus_01_fails_closed",
+			dirExpr: `try(["EGRESS"][0.3 - 0.2 - 0.1], "INGRESS")`,
+		},
+		{
+			name:    "r2_b2_try_tuple_third_times_3_minus_1_fails_closed",
+			dirExpr: `try(["EGRESS"][(1 / 3) * 3 - 1], "INGRESS")`,
+		},
+		// Round 2 B3: nested collection unification, coalesce, conditional predicates/branches, lookup default.
+		{
+			name:    "r2_b3_try_tolist_nested_tuples_incompatible",
+			dirExpr: `try({x="EGRESS", y=tolist([[1],[true]])}, {x="INGRESS"}).x`,
+		},
+		{
+			name:    "r2_b3_try_tomap_nested_objects_incompatible",
+			dirExpr: `try({x="EGRESS", y=tomap({a={v=1},b={v=true}})}, {x="INGRESS"}).x`,
+		},
+		{
+			name:    "r2_b3_try_coalesce_non_primitive_list",
+			dirExpr: `try(coalesce("EGRESS", []), "INGRESS")`,
+		},
+		{
+			name:    "r2_b3_try_conditional_null_predicate",
+			dirExpr: `try({x="EGRESS", y=(null ? 1 : 1)}, {x="INGRESS"}).x`,
+		},
+		{
+			name:    "r2_b3_try_conditional_number_predicate",
+			dirExpr: `try({x="EGRESS", y=(1 ? 1 : 1)}, {x="INGRESS"}).x`,
+		},
+		{
+			name:    "r2_b3_try_conditional_invalid_string_predicate",
+			dirExpr: `try({x="EGRESS", y=("yes" ? 1 : 2)}, {x="INGRESS"}).x`,
+		},
+		{
+			name:    "r2_b3_try_conditional_incompatible_num_list",
+			dirExpr: `try({x="EGRESS", y=(true ? 1 : [])}, {x="INGRESS"}).x`,
+		},
+		{
+			name:    "r2_b3_try_conditional_incompatible_num_bool",
+			dirExpr: `try({x="EGRESS", y=(true ? 1 : true)}, {x="INGRESS"}).x`,
+		},
+		{
+			name:    "r2_b3_try_lookup_tomap_list_default",
+			dirExpr: `try({x="EGRESS", y=lookup(tomap({a=1}), "a", [])}, {x="INGRESS"}).x`,
+		},
+		{
+			name:    "r2_b3_try_lookup_tomap_string_default",
+			dirExpr: `try({x="EGRESS", y=lookup(tomap({a=1}), "a", "x")}, {x="INGRESS"}).x`,
+		},
+		{
+			name:    "r2_b3_try_lookup_tomap_bool_default",
+			dirExpr: `try({x="EGRESS", y=lookup(tomap({a=1}), "a", true)}, {x="INGRESS"}).x`,
+		},
+		// Round 2 B4: ZWNJ in Devanagari, newer Unicode 16.0 emoji U+1FA89, and Myanmar conjunct must fail closed.
+		{
+			name:    "r2_b4_substr_devanagari_zwnj_fails_closed",
+			dirExpr: `try({"EGRESS"="EGRESS"}[substr("क्\u200cषEGRESS",1,6)],"INGRESS")`,
+		},
+		{
+			name:    "r2_b4_substr_u1fa89_zwj_fails_closed",
+			dirExpr: `try({"EGRESS"="EGRESS"}[substr("\U0001FA89\u200d😀EGRESS",2,6)],"INGRESS")`,
+		},
+		{
+			name:    "r2_b4_substr_myanmar_conjunct_fails_closed",
+			dirExpr: `try({"EGRESS"="EGRESS"}[substr("က္ကEGRESS",1,6)],"INGRESS")`,
 		},
 	}
 
