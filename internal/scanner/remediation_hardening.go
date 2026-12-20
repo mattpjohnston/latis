@@ -3303,24 +3303,29 @@ func hclTargetedIsCollectionNode(n *gotreesitter.Node, lang *gotreesitter.Langua
 // the shared depth and visit budget, returning either a resolved leaf node (with empty
 // remaining steps) or a dynamic conditional/try/coalesce node alongside any remaining steps.
 func (st *tfTargetedEvalState) resolveNode(expr *gotreesitter.Node, steps []tfTargetedStep, depth int) (*gotreesitter.Node, []tfTargetedStep, tfTargetedEvalStatus) {
+	node, remSteps, _, status := st.resolveNodeTyped(expr, steps, depth)
+	return node, remSteps, status
+}
+
+func (st *tfTargetedEvalState) resolveNodeTyped(expr *gotreesitter.Node, steps []tfTargetedStep, depth int) (*gotreesitter.Node, []tfTargetedStep, tfElemKind, tfTargetedEvalStatus) {
 	if expr == nil || depth > maxTargetedDepth || st.visits >= maxTargetedVisits {
-		return nil, nil, tfTargetedUnresolved
+		return nil, nil, tfKindUnknown, tfTargetedUnresolved
 	}
 	if expr.HasError() {
-		return nil, nil, tfTargetedAmbiguous
+		return nil, nil, tfKindUnknown, tfTargetedAmbiguous
 	}
 	st.visits++
 
 	n := hclTargetedUnwrapParens(expr, st.lang)
 	if n == nil {
-		return nil, nil, tfTargetedUnresolved
+		return nil, nil, tfKindUnknown, tfTargetedUnresolved
 	}
 	if n.HasError() {
-		return nil, nil, tfTargetedAmbiguous
+		return nil, nil, tfKindUnknown, tfTargetedAmbiguous
 	}
 
 	if inner, ok := hclTargetedSingleInterpExpr(n, st.lang); ok {
-		return st.resolveNode(inner, steps, depth+1)
+		return st.resolveNodeTyped(inner, steps, depth+1)
 	}
 
 	if n.Type(st.lang) == "expression" {
@@ -3331,49 +3336,49 @@ func (st *tfTargetedEvalState) resolveNode(expr *gotreesitter.Node, steps []tfTa
 			if first != nil && first.Type(st.lang) == "variable_expr" && hclNodeIdentifierText(first, st.lang, st.src) == "local" && second != nil && second.Type(st.lang) == "get_attr" {
 				localName := hclCanonicalObjectKey(hclNodeIdentifierText(second, st.lang, st.src))
 				if localName == "" {
-					return nil, nil, tfTargetedUnresolved
+					return nil, nil, tfKindUnknown, tfTargetedUnresolved
 				}
 				refSteps, stepSt := st.evalPostfixSteps(exprKids, 2, depth+1)
 				if stepSt != tfTargetedResolved {
-					return nil, nil, stepSt
+					return nil, nil, tfKindUnknown, stepSt
 				}
 				if st.lm == nil {
-					return nil, nil, tfTargetedUnresolved
+					return nil, nil, tfKindUnknown, tfTargetedUnresolved
 				}
 				if st.lm.dups[localName] {
-					return nil, nil, tfTargetedAmbiguous
+					return nil, nil, tfKindUnknown, tfTargetedAmbiguous
 				}
 				if st.visiting[localName] {
-					return nil, nil, tfTargetedUnresolved
+					return nil, nil, tfKindUnknown, tfTargetedUnresolved
 				}
 				targetExpr, exists := st.lm.exprs[localName]
 				if !exists || targetExpr == nil {
-					return nil, nil, tfTargetedUnresolved
+					return nil, nil, tfKindUnknown, tfTargetedUnresolved
 				}
 				combined := make([]tfTargetedStep, 0, len(refSteps)+len(steps))
 				combined = append(combined, refSteps...)
 				combined = append(combined, steps...)
 				if len(combined) > maxTargetedDepth {
-					return nil, nil, tfTargetedUnresolved
+					return nil, nil, tfKindUnknown, tfTargetedUnresolved
 				}
 				st.visiting[localName] = true
 				defer delete(st.visiting, localName)
-				return st.resolveNode(targetExpr, combined, depth+1)
+				return st.resolveNodeTyped(targetExpr, combined, depth+1)
 			}
 			if first != nil && first.Type(st.lang) != "variable_expr" {
 				refSteps, stepSt := st.evalPostfixSteps(exprKids, 1, depth+1)
 				if stepSt != tfTargetedResolved {
-					return nil, nil, stepSt
+					return nil, nil, tfKindUnknown, stepSt
 				}
 				combined := make([]tfTargetedStep, 0, len(refSteps)+len(steps))
 				combined = append(combined, refSteps...)
 				combined = append(combined, steps...)
 				if len(combined) > maxTargetedDepth {
-					return nil, nil, tfTargetedUnresolved
+					return nil, nil, tfKindUnknown, tfTargetedUnresolved
 				}
-				return st.resolveNode(first, combined, depth+1)
+				return st.resolveNodeTyped(first, combined, depth+1)
 			}
-			return nil, nil, tfTargetedUnresolved
+			return nil, nil, tfKindUnknown, tfTargetedUnresolved
 		}
 	}
 
@@ -3383,33 +3388,47 @@ func (st *tfTargetedEvalState) resolveNode(expr *gotreesitter.Node, steps []tfTa
 			b, condSt := st.evalBoolPredicate(condKids[0], depth+1)
 			switch condSt {
 			case tfTargetedResolved:
-				if st.inTry > 0 {
-					tk, tSt := st.inferElemKind(condKids[1], depth+1)
-					fk, fSt := st.inferElemKind(condKids[2], depth+1)
-					if tSt == tfTargetedUnresolved || fSt == tfTargetedUnresolved {
-						return nil, nil, tfTargetedUnresolved
-					}
-					if tSt == tfTargetedResolved && fSt == tfTargetedResolved {
-						if _, uSt := unifyTFCollectionElemKinds(tk, fk); uSt != tfTargetedResolved {
-							return nil, nil, tfTargetedUnresolved
-						}
-					}
-				}
 				branch := condKids[2]
 				if b {
 					branch = condKids[1]
 				}
-				return st.resolveNode(branch, steps, depth+1)
+				unifiedKind := tfKindUnknown
+				if st.inTry > 0 {
+					tk, tSt := st.inferElemKind(condKids[1], depth+1)
+					fk, fSt := st.inferElemKind(condKids[2], depth+1)
+					if b && tSt != tfTargetedResolved {
+						return nil, nil, tfKindUnknown, tSt
+					}
+					if !b && fSt != tfTargetedResolved {
+						return nil, nil, tfKindUnknown, fSt
+					}
+					if tSt != tfTargetedResolved || fSt != tfTargetedResolved {
+						return nil, nil, tfKindUnknown, tfTargetedUnresolved
+					}
+					uk, uSt := unifyTFCollectionElemKinds(tk, fk)
+					if uSt != tfTargetedResolved {
+						return nil, nil, tfKindUnknown, tfTargetedUnresolved
+					}
+					unifiedKind = uk
+				}
+				resNode, resRem, innerKind, resSt := st.resolveNodeTyped(branch, steps, depth+1)
+				if resSt != tfTargetedResolved {
+					return nil, nil, tfKindUnknown, resSt
+				}
+				if len(steps) == 0 && len(resRem) == 0 && unifiedKind != tfKindNull && unifiedKind != tfKindUnknown {
+					return resNode, resRem, unifiedKind, tfTargetedResolved
+				}
+				return resNode, resRem, innerKind, resSt
 			case tfTargetedAmbiguous:
-				return nil, nil, tfTargetedAmbiguous
+				return nil, nil, tfKindUnknown, tfTargetedAmbiguous
 			case tfTargetedNotFound:
-				return nil, nil, tfTargetedNotFound
+				return nil, nil, tfKindUnknown, tfTargetedNotFound
 			default:
 				if st.inTry > 0 {
-					return nil, nil, tfTargetedUnresolved
+					return nil, nil, tfKindUnknown, tfTargetedUnresolved
 				}
 				// Dynamic condition: hand back to caller with remaining steps so both branches are checked.
-				return n, steps, tfTargetedResolved
+				return n, steps, tfKindUnknown, tfTargetedResolved
 			}
 		}
 	}
@@ -3420,26 +3439,26 @@ func (st *tfTargetedEvalState) resolveNode(expr *gotreesitter.Node, steps []tfTa
 			switch fnName {
 			case "tolist", "tomap":
 				if len(args) != 1 {
-					return nil, nil, tfTargetedNotFound
+					return nil, nil, tfKindUnknown, tfTargetedNotFound
 				}
 				innerUnwrapped := hclTargetedUnwrapParens(args[0], st.lang)
 				if fnName == "tolist" && innerUnwrapped != nil && innerUnwrapped.Type(st.lang) == "function_call" {
 					if innerFn, _, okInner := hclTargetedFunctionCallNameAndArgs(innerUnwrapped, st.lang, st.src); okInner && innerFn == "toset" {
 						// tolist(toset(...)) reorders elements lexicographically; do not index blindly.
-						return nil, nil, tfTargetedUnresolved
+						return nil, nil, tfKindUnknown, tfTargetedUnresolved
 					}
 				}
 				if st.inTry > 0 {
-					collCand, collRem, collCandSt := st.resolveNode(args[0], nil, depth+1)
+					collCand, collRem, _, collCandSt := st.resolveNodeTyped(args[0], nil, depth+1)
 					if collCandSt != tfTargetedResolved {
-						return nil, nil, collCandSt
+						return nil, nil, tfKindUnknown, collCandSt
 					}
 					if len(collRem) > 0 || collCand == nil {
-						return nil, nil, tfTargetedUnresolved
+						return nil, nil, tfKindUnknown, tfTargetedUnresolved
 					}
 					collNode := hclTargetedUnwrapCollection(collCand, st.lang)
 					if collNode == nil {
-						return nil, nil, tfTargetedUnresolved
+						return nil, nil, tfKindUnknown, tfTargetedUnresolved
 					}
 					wantType := "tuple"
 					if fnName == "tomap" {
@@ -3447,105 +3466,123 @@ func (st *tfTargetedEvalState) resolveNode(expr *gotreesitter.Node, steps []tfTa
 					}
 					if collNode.Type(st.lang) != wantType {
 						if collNode.Type(st.lang) == "tuple" || collNode.Type(st.lang) == "object" {
-							return nil, nil, tfTargetedNotFound
+							return nil, nil, tfKindUnknown, tfTargetedNotFound
 						}
 						if _, _, isStr := hclTargetedExactStaticString(collNode, st.lang, st.src); isStr {
-							return nil, nil, tfTargetedNotFound
+							return nil, nil, tfKindUnknown, tfTargetedNotFound
 						}
 						if _, okNum := hclEvalTargetedRat(collNode, st.lang, st.src, 0); okNum {
-							return nil, nil, tfTargetedNotFound
+							return nil, nil, tfKindUnknown, tfTargetedNotFound
 						}
 						if _, okBool := hclExprStaticBool(collNode, st.lang, st.src); okBool {
-							return nil, nil, tfTargetedNotFound
+							return nil, nil, tfKindUnknown, tfTargetedNotFound
 						}
-						return nil, nil, tfTargetedUnresolved
+						return nil, nil, tfKindUnknown, tfTargetedUnresolved
 					}
 					if valSt := st.validateCollection(collNode, depth+1); valSt != tfTargetedResolved {
-						return nil, nil, valSt
+						return nil, nil, tfKindUnknown, valSt
 					}
-					if unifSt := st.validateUniformCollectionTypes(collNode, depth+1); unifSt != tfTargetedResolved {
-						return nil, nil, unifSt
+					elemKind, unifSt := st.inferUnifiedCollectionElemKind(collNode, depth+1)
+					if unifSt != tfTargetedResolved {
+						return nil, nil, tfKindUnknown, unifSt
 					}
-					return st.resolveNode(collNode, steps, depth+1)
+					resNode, resRem, innerKind, resSt := st.resolveNodeTyped(collNode, steps, depth+1)
+					if resSt != tfTargetedResolved {
+						return nil, nil, tfKindUnknown, resSt
+					}
+					if len(steps) == 1 && len(resRem) == 0 && (elemKind == tfKindString || elemKind == tfKindNumber || elemKind == tfKindBool) {
+						return resNode, resRem, elemKind, tfTargetedResolved
+					}
+					if len(steps) == 0 && len(resRem) == 0 {
+						return resNode, resRem, elemKind, tfTargetedResolved
+					}
+					return resNode, resRem, innerKind, resSt
 				}
-				return st.resolveNode(args[0], steps, depth+1)
+				return st.resolveNodeTyped(args[0], steps, depth+1)
 			case "element":
 				if len(args) != 2 {
-					return nil, nil, tfTargetedNotFound
+					return nil, nil, tfKindUnknown, tfTargetedNotFound
 				}
 				idx, idxSt := st.evalInt(args[1], depth+1)
 				if idxSt != tfTargetedResolved {
-					return nil, nil, idxSt
+					return nil, nil, tfKindUnknown, idxSt
 				}
-				listNode, remSteps, listSt := st.resolveNode(args[0], nil, depth+1)
+				listNode, remSteps, collElemKind, listSt := st.resolveNodeTyped(args[0], nil, depth+1)
 				if listSt != tfTargetedResolved {
-					return nil, nil, listSt
+					return nil, nil, tfKindUnknown, listSt
 				}
 				if len(remSteps) > 0 || listNode == nil {
-					return nil, nil, tfTargetedUnresolved
+					return nil, nil, tfKindUnknown, tfTargetedUnresolved
 				}
 				listNode = hclTargetedUnwrapCollection(listNode, st.lang)
 				if listNode == nil || listNode.Type(st.lang) != "tuple" {
 					if listNode != nil && listNode.Type(st.lang) == "object" {
-						return nil, nil, tfTargetedNotFound
+						return nil, nil, tfKindUnknown, tfTargetedNotFound
 					}
-					return nil, nil, tfTargetedUnresolved
+					return nil, nil, tfKindUnknown, tfTargetedUnresolved
 				}
 				if st.inTry > 0 {
 					if collSt := st.validateCollection(listNode, depth+1); collSt != tfTargetedResolved {
-						return nil, nil, collSt
+						return nil, nil, tfKindUnknown, collSt
 					}
 				}
 				elems, elemSt := hclTargetedTupleElems(listNode, st.lang, &st.objElemBudget)
 				if elemSt != tfTargetedResolved {
-					return nil, nil, elemSt
+					return nil, nil, tfKindUnknown, elemSt
 				}
 				if len(elems) == 0 {
-					return nil, nil, tfTargetedNotFound
+					return nil, nil, tfKindUnknown, tfTargetedNotFound
 				}
 				// OpenTofu/Terraform `element` wraps modulo len(list) (including negative indices).
 				wrapped := ((idx % len(elems)) + len(elems)) % len(elems)
-				return st.resolveNode(elems[wrapped], steps, depth+1)
+				resNode, resRem, innerKind, resSt := st.resolveNodeTyped(elems[wrapped], steps, depth+1)
+				if resSt != tfTargetedResolved {
+					return nil, nil, tfKindUnknown, resSt
+				}
+				if len(steps) == 0 && len(resRem) == 0 && (collElemKind == tfKindString || collElemKind == tfKindNumber || collElemKind == tfKindBool) {
+					return resNode, resRem, collElemKind, tfTargetedResolved
+				}
+				return resNode, resRem, innerKind, resSt
 			case "lookup":
 				if len(args) != 2 && len(args) != 3 {
-					return nil, nil, tfTargetedNotFound
+					return nil, nil, tfKindUnknown, tfTargetedNotFound
 				}
 				key, keySt := st.evalScalarAsString(args[1], depth+1)
 				if keySt != tfTargetedResolved {
-					return nil, nil, keySt
+					return nil, nil, tfKindUnknown, keySt
 				}
-				mapNode, remSteps, mapSt := st.resolveNode(args[0], nil, depth+1)
+				mapNode, remSteps, collElemKind, mapSt := st.resolveNodeTyped(args[0], nil, depth+1)
 				if mapSt != tfTargetedResolved {
-					return nil, nil, mapSt
+					return nil, nil, tfKindUnknown, mapSt
 				}
 				if len(remSteps) > 0 || mapNode == nil {
-					return nil, nil, tfTargetedUnresolved
+					return nil, nil, tfKindUnknown, tfTargetedUnresolved
 				}
 				mapNode = hclTargetedUnwrapCollection(mapNode, st.lang)
 				if mapNode == nil || mapNode.Type(st.lang) != "object" {
 					if mapNode != nil && mapNode.Type(st.lang) == "tuple" {
-						return nil, nil, tfTargetedNotFound
+						return nil, nil, tfKindUnknown, tfTargetedNotFound
 					}
-					return nil, nil, tfTargetedUnresolved
+					return nil, nil, tfKindUnknown, tfTargetedUnresolved
 				}
 				if st.inTry > 0 {
 					if collSt := st.validateCollection(mapNode, depth+1); collSt != tfTargetedResolved {
-						return nil, nil, collSt
+						return nil, nil, tfKindUnknown, collSt
 					}
 					if len(args) == 3 {
 						if defSt := st.validateValue(args[2], depth+1); defSt != tfTargetedResolved {
-							return nil, nil, defSt
+							return nil, nil, tfKindUnknown, defSt
 						}
 						defKind, defKSt := st.inferElemKind(args[2], depth+1)
 						if defKSt != tfTargetedResolved {
-							return nil, nil, defKSt
+							return nil, nil, tfKindUnknown, defKSt
 						}
 						if defKind == tfKindUnknown {
-							return nil, nil, tfTargetedUnresolved
+							return nil, nil, tfKindUnknown, tfTargetedUnresolved
 						}
 						if defKind != tfKindNull {
 							if defKind == tfKindTuple || defKind == tfKindObject {
-								return nil, nil, tfTargetedUnresolved
+								return nil, nil, tfKindUnknown, tfTargetedUnresolved
 							}
 							for i := 0; i < mapNode.NamedChildCount(); i++ {
 								elem := mapNode.NamedChild(i)
@@ -3558,10 +3595,10 @@ func (st *tfTargetedEvalState) resolveNode(expr *gotreesitter.Node, steps []tfTa
 								}
 								vk, vkSt := st.inferElemKind(elemKids[1], depth+1)
 								if vkSt != tfTargetedResolved {
-									return nil, nil, vkSt
+									return nil, nil, tfKindUnknown, vkSt
 								}
 								if vk != tfKindNull && vk != defKind {
-									return nil, nil, tfTargetedUnresolved
+									return nil, nil, tfKindUnknown, tfTargetedUnresolved
 								}
 							}
 						}
@@ -3570,18 +3607,32 @@ func (st *tfTargetedEvalState) resolveNode(expr *gotreesitter.Node, steps []tfTa
 				valExpr, lookupSt := hclTargetedObjectLookup(mapNode, key, st.lang, st.src, &st.objElemBudget)
 				switch lookupSt {
 				case tfTargetedResolved:
-					return st.resolveNode(valExpr, steps, depth+1)
+					resNode, resRem, innerKind, resSt := st.resolveNodeTyped(valExpr, steps, depth+1)
+					if resSt != tfTargetedResolved {
+						return nil, nil, tfKindUnknown, resSt
+					}
+					if len(steps) == 0 && len(resRem) == 0 && (collElemKind == tfKindString || collElemKind == tfKindNumber || collElemKind == tfKindBool) {
+						return resNode, resRem, collElemKind, tfTargetedResolved
+					}
+					return resNode, resRem, innerKind, resSt
 				case tfTargetedNotFound:
 					if len(args) == 3 {
-						return st.resolveNode(args[2], steps, depth+1)
+						resNode, resRem, innerKind, resSt := st.resolveNodeTyped(args[2], steps, depth+1)
+						if resSt != tfTargetedResolved {
+							return nil, nil, tfKindUnknown, resSt
+						}
+						if len(steps) == 0 && len(resRem) == 0 && (collElemKind == tfKindString || collElemKind == tfKindNumber || collElemKind == tfKindBool) {
+							return resNode, resRem, collElemKind, tfTargetedResolved
+						}
+						return resNode, resRem, innerKind, resSt
 					}
-					return nil, nil, tfTargetedNotFound
+					return nil, nil, tfKindUnknown, tfTargetedNotFound
 				default:
-					return nil, nil, lookupSt
+					return nil, nil, tfKindUnknown, lookupSt
 				}
 			case "try":
 				if len(args) == 0 {
-					return nil, nil, tfTargetedNotFound
+					return nil, nil, tfKindUnknown, tfTargetedNotFound
 				}
 				// Resolve collection-returning `try(...)` expressions directly so pending
 				// postfix steps (e.g. `element(try({dirs = ["EGRESS"]}).dirs, 0)`) are
@@ -3590,21 +3641,21 @@ func (st *tfTargetedEvalState) resolveNode(expr *gotreesitter.Node, steps []tfTa
 				for _, arg := range args {
 					if hclExprIsNull(hclTargetedUnwrapParens(arg, st.lang), st.lang, st.src) {
 						if len(steps) > 0 {
-							return nil, nil, tfTargetedNotFound
+							return nil, nil, tfKindUnknown, tfTargetedNotFound
 						}
-						return nil, nil, tfTargetedAmbiguous
+						return nil, nil, tfKindUnknown, tfTargetedAmbiguous
 					}
 					st.inTry++
-					cand, candRem, candSt := st.resolveNode(arg, nil, depth+1)
+					cand, candRem, candKind, candSt := st.resolveNodeTyped(arg, nil, depth+1)
 					st.inTry--
 					switch candSt {
 					case tfTargetedNotFound:
 						continue
 					case tfTargetedAmbiguous:
-						return nil, nil, tfTargetedAmbiguous
+						return nil, nil, tfKindUnknown, tfTargetedAmbiguous
 					case tfTargetedResolved:
 						if len(candRem) > 0 || cand == nil {
-							return nil, nil, tfTargetedUnresolved
+							return nil, nil, tfKindUnknown, tfTargetedUnresolved
 						}
 						if hclTargetedIsCollectionNode(cand, st.lang) {
 							st.inTry++
@@ -3615,39 +3666,39 @@ func (st *tfTargetedEvalState) resolveNode(expr *gotreesitter.Node, steps []tfTa
 							case tfTargetedNotFound:
 								continue
 							case tfTargetedAmbiguous:
-								return nil, nil, tfTargetedAmbiguous
+								return nil, nil, tfKindUnknown, tfTargetedAmbiguous
 							case tfTargetedUnresolved:
-								return nil, nil, tfTargetedUnresolved
+								return nil, nil, tfKindUnknown, tfTargetedUnresolved
 							}
 							if len(steps) > 0 {
-								return st.resolveNode(cand, steps, depth+1)
+								return st.resolveNodeTyped(cand, steps, depth+1)
 							}
-							return cand, nil, tfTargetedResolved
+							return cand, nil, candKind, tfTargetedResolved
 						}
 						if len(steps) == 0 {
 							// Scalar/template/function-call leaf: hand back to evalString so
 							// `try` catches scalar evaluation failures (e.g. format errors).
-							return n, nil, tfTargetedResolved
+							return n, nil, candKind, tfTargetedResolved
 						}
 						// Indexing a non-collection leaf outside `try` cannot succeed.
 						if _, strSt, isStr := hclTargetedExactStaticString(cand, st.lang, st.src); isStr && strSt == tfTargetedResolved {
-							return nil, nil, tfTargetedNotFound
+							return nil, nil, tfKindUnknown, tfTargetedNotFound
 						}
 						if _, okNum := hclEvalStaticNumber(cand, st.lang, st.src); okNum {
-							return nil, nil, tfTargetedNotFound
+							return nil, nil, tfKindUnknown, tfTargetedNotFound
 						}
 						if _, okBool := hclExprStaticBool(cand, st.lang, st.src); okBool {
-							return nil, nil, tfTargetedNotFound
+							return nil, nil, tfKindUnknown, tfTargetedNotFound
 						}
-						return nil, nil, tfTargetedUnresolved
+						return nil, nil, tfKindUnknown, tfTargetedUnresolved
 					default:
-						return nil, nil, tfTargetedUnresolved
+						return nil, nil, tfKindUnknown, tfTargetedUnresolved
 					}
 				}
-				return nil, nil, tfTargetedNotFound
+				return nil, nil, tfKindUnknown, tfTargetedNotFound
 			case "coalesce":
 				if len(steps) > 0 {
-					return n, steps, tfTargetedResolved
+					return n, steps, tfKindUnknown, tfTargetedResolved
 				}
 			}
 		}
@@ -3656,11 +3707,11 @@ func (st *tfTargetedEvalState) resolveNode(expr *gotreesitter.Node, steps []tfTa
 	if len(steps) > 0 {
 		coll := hclTargetedUnwrapCollection(n, st.lang)
 		if coll == nil || coll.HasError() {
-			return nil, nil, tfTargetedAmbiguous
+			return nil, nil, tfKindUnknown, tfTargetedAmbiguous
 		}
 		if st.inTry > 0 && (coll.Type(st.lang) == "tuple" || coll.Type(st.lang) == "object") {
 			if collSt := st.validateCollection(coll, depth+1); collSt != tfTargetedResolved {
-				return nil, nil, collSt
+				return nil, nil, tfKindUnknown, collSt
 			}
 		}
 		step := steps[0]
@@ -3672,30 +3723,30 @@ func (st *tfTargetedEvalState) resolveNode(expr *gotreesitter.Node, steps []tfTa
 				idx = step.index
 			case tfStepNumber:
 				if step.num.fromArith && step.num.inexactBinary {
-					return nil, nil, tfTargetedUnresolved
+					return nil, nil, tfKindUnknown, tfTargetedUnresolved
 				}
 				var ok bool
 				idx, ok = tfTargetedNumberToExactInt(step.num)
 				if !ok {
-					return nil, nil, tfTargetedNotFound
+					return nil, nil, tfKindUnknown, tfTargetedNotFound
 				}
 			case tfStepString:
 				var idxSt tfTargetedEvalStatus
 				idx, idxSt = parseTFStrictIndexInt(step.key)
 				if idxSt != tfTargetedResolved {
-					return nil, nil, idxSt
+					return nil, nil, tfKindUnknown, idxSt
 				}
 			default:
-				return nil, nil, tfTargetedNotFound
+				return nil, nil, tfKindUnknown, tfTargetedNotFound
 			}
 			elems, elemSt := hclTargetedTupleElems(coll, st.lang, &st.objElemBudget)
 			if elemSt != tfTargetedResolved {
-				return nil, nil, elemSt
+				return nil, nil, tfKindUnknown, elemSt
 			}
 			if idx < 0 || idx >= len(elems) {
-				return nil, nil, tfTargetedNotFound
+				return nil, nil, tfKindUnknown, tfTargetedNotFound
 			}
-			return st.resolveNode(elems[idx], steps[1:], depth+1)
+			return st.resolveNodeTyped(elems[idx], steps[1:], depth+1)
 		case "object":
 			var key string
 			switch step.kind {
@@ -3707,22 +3758,22 @@ func (st *tfTargetedEvalState) resolveNode(expr *gotreesitter.Node, steps []tfTa
 				var ok bool
 				key, ok = formatTFTargetedNumber(step.num)
 				if !ok {
-					return nil, nil, tfTargetedUnresolved
+					return nil, nil, tfKindUnknown, tfTargetedUnresolved
 				}
 			default:
-				return nil, nil, tfTargetedNotFound
+				return nil, nil, tfKindUnknown, tfTargetedNotFound
 			}
 			valExpr, lookupSt := hclTargetedObjectLookup(coll, key, st.lang, st.src, &st.objElemBudget)
 			if lookupSt != tfTargetedResolved {
-				return nil, nil, lookupSt
+				return nil, nil, tfKindUnknown, lookupSt
 			}
-			return st.resolveNode(valExpr, steps[1:], depth+1)
+			return st.resolveNodeTyped(valExpr, steps[1:], depth+1)
 		default:
-			return nil, nil, tfTargetedUnresolved
+			return nil, nil, tfKindUnknown, tfTargetedUnresolved
 		}
 	}
 
-	return n, nil, tfTargetedResolved
+	return n, nil, tfKindUnknown, tfTargetedResolved
 }
 
 type tfElemKind uint8
@@ -3763,12 +3814,15 @@ func (st *tfTargetedEvalState) inferElemKind(expr *gotreesitter.Node, depth int)
 	if _, okBool := hclExprStaticBool(unwrapped, st.lang, st.src); okBool {
 		return tfKindBool, tfTargetedResolved
 	}
-	node, remSteps, status := st.resolveNode(expr, nil, depth)
+	node, remSteps, coercedKind, status := st.resolveNodeTyped(expr, nil, depth)
 	if status != tfTargetedResolved {
 		return tfKindUnknown, status
 	}
 	if len(remSteps) > 0 || node == nil {
 		return tfKindUnknown, tfTargetedUnresolved
+	}
+	if coercedKind != tfKindUnknown && !hclTargetedIsCollectionNode(node, st.lang) {
+		return coercedKind, tfTargetedResolved
 	}
 	if hclExprIsNull(node, st.lang, st.src) {
 		return tfKindNull, tfTargetedResolved
@@ -3827,9 +3881,9 @@ func unifyTFCollectionElemKinds(acc, next tfElemKind) (tfElemKind, tfTargetedEva
 	return tfKindUnknown, tfTargetedNotFound
 }
 
-func (st *tfTargetedEvalState) validateUniformCollectionTypes(coll *gotreesitter.Node, depth int) tfTargetedEvalStatus {
+func (st *tfTargetedEvalState) inferUnifiedCollectionElemKind(coll *gotreesitter.Node, depth int) (tfElemKind, tfTargetedEvalStatus) {
 	if coll == nil || depth > maxTargetedDepth {
-		return tfTargetedUnresolved
+		return tfKindUnknown, tfTargetedUnresolved
 	}
 	var exprs []*gotreesitter.Node
 	switch coll.Type(st.lang) {
@@ -3837,11 +3891,11 @@ func (st *tfTargetedEvalState) validateUniformCollectionTypes(coll *gotreesitter
 		var elemSt tfTargetedEvalStatus
 		exprs, elemSt = hclTargetedTupleElems(coll, st.lang, &st.objElemBudget)
 		if elemSt != tfTargetedResolved {
-			return elemSt
+			return tfKindUnknown, elemSt
 		}
 	case "object":
 		if coll.NamedChildCount() > maxTargetedCollElemsPerNode {
-			return tfTargetedUnresolved
+			return tfKindUnknown, tfTargetedUnresolved
 		}
 		for i := 0; i < coll.NamedChildCount(); i++ {
 			elem := coll.NamedChild(i)
@@ -3854,7 +3908,7 @@ func (st *tfTargetedEvalState) validateUniformCollectionTypes(coll *gotreesitter
 			}
 		}
 	default:
-		return tfTargetedUnresolved
+		return tfKindUnknown, tfTargetedUnresolved
 	}
 	acc := tfKindNull
 	sawNull := false
@@ -3868,9 +3922,9 @@ func (st *tfTargetedEvalState) validateUniformCollectionTypes(coll *gotreesitter
 		k, stK := st.inferElemKind(e, depth+1)
 		switch stK {
 		case tfTargetedNotFound:
-			return tfTargetedNotFound
+			return tfKindUnknown, tfTargetedNotFound
 		case tfTargetedAmbiguous:
-			return tfTargetedAmbiguous
+			return tfKindUnknown, tfTargetedAmbiguous
 		case tfTargetedUnresolved:
 			sawUnknown = true
 			continue
@@ -3901,25 +3955,38 @@ func (st *tfTargetedEvalState) validateUniformCollectionTypes(coll *gotreesitter
 			if (sawNumber && sawBool) && !sawTuple && !sawObject {
 				continue
 			}
-			return tfTargetedNotFound
+			return tfKindUnknown, tfTargetedNotFound
 		}
 		if unifySt != tfTargetedResolved {
-			return unifySt
+			return tfKindUnknown, unifySt
 		}
 	}
 	if sawUnknown {
-		return tfTargetedUnresolved
+		return tfKindUnknown, tfTargetedUnresolved
 	}
 	if sawNull && (sawTuple || sawObject) {
-		return tfTargetedUnresolved
+		return tfKindUnknown, tfTargetedUnresolved
 	}
 	if (sawTuple && sawObject) || ((sawTuple || sawObject) && (sawString || sawNumber || sawBool)) {
-		return tfTargetedNotFound
+		return tfKindUnknown, tfTargetedNotFound
 	}
 	if sawNumber && sawBool && !sawString {
-		return tfTargetedNotFound
+		return tfKindUnknown, tfTargetedNotFound
 	}
-	return tfTargetedResolved
+	switch {
+	case sawString:
+		return tfKindString, tfTargetedResolved
+	case sawNumber:
+		return tfKindNumber, tfTargetedResolved
+	case sawBool:
+		return tfKindBool, tfTargetedResolved
+	case sawTuple:
+		return tfKindTuple, tfTargetedResolved
+	case sawObject:
+		return tfKindObject, tfTargetedResolved
+	default:
+		return tfKindNull, tfTargetedResolved
+	}
 }
 
 func (st *tfTargetedEvalState) validateValue(expr *gotreesitter.Node, depth int) tfTargetedEvalStatus {

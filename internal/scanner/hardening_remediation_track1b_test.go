@@ -460,6 +460,27 @@ EGRESS
 			name:    "r3_b4_substr_devanagari_skin_tone_1f3fb_fails_closed",
 			dirExpr: `try({"EGRESS"="EGRESS"}[substr("क्\U0001F3FBषEGRESS",2,6)],"INGRESS")`,
 		},
+		// Round 4 B3: preserve coerced conditional and collection element types under try().
+		{
+			name:    "r4_b3_try_tolist_typed_null_and_bool",
+			dirExpr: `try({x="EGRESS",y=tolist(["1" ? null : 1,true])},{x="INGRESS"}).x`,
+		},
+		{
+			name:    "r4_b3_try_nested_conditional_incompatible_arm",
+			dirExpr: `try({x="EGRESS",y=("1" ? 1 : (null ? true : false))},{x="INGRESS"}).x`,
+		},
+		{
+			name:    "r4_b3_try_tolist_coerced_conditional_string_and_bool",
+			dirExpr: `try({x="INGRESS",y=tolist([true ? 1 : "s",true])},{x="EGRESS"}).x`,
+		},
+		{
+			name:    "r4_b3_try_tolist_coerced_tolist_elem_and_bool",
+			dirExpr: `try({x="INGRESS",y=tolist([tolist([1,"a"])[0],true])},{x="EGRESS"}).x`,
+		},
+		{
+			name:    "r4_b3_try_tolist_coerced_tomap_attr_and_bool",
+			dirExpr: `try({x="INGRESS",y=tolist([tomap({a=1,b="c"}).a,true])},{x="EGRESS"}).x`,
+		},
 	}
 
 	for _, tc := range rejectCases {

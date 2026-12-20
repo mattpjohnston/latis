@@ -4897,6 +4897,8 @@ func applyHAProxyAddHeader(prev haproxyKnownVal, hasPrev, isLit bool, litVal str
 	minVals := max(prev.minValCount(), 0)
 	if isLit {
 		minVals += litVC
+	} else {
+		minVals++
 	}
 	return haproxyKnownVal{
 		hdr: &haproxyKnownHdr{
@@ -5043,6 +5045,9 @@ func (kv haproxyKnownVal) minValCount() int {
 		c, _ := haproxyHeaderCommaCount(kv.val)
 		return c
 	}
+	if kv.dynSingleLine {
+		return 1
+	}
 	return 0
 }
 
@@ -5078,6 +5083,7 @@ const (
 	haproxyVarCondIfNotSet
 	haproxyVarCondIfEmpty
 	haproxyVarCondIfNotEmpty
+	haproxyVarCondIntCmp
 	haproxyVarCondUnknown
 )
 
@@ -5503,6 +5509,37 @@ func (e *haproxyMutationEpochs) applyOpaque(act haproxyMutationAction) {
 	}
 }
 
+func resolveHAProxyKnownSampleLiteral(rawKey string, ep haproxyMutationEpochs) (val string, isHdrStr bool, ok bool) {
+	ff := haproxyParseFetchField(rawKey)
+	if ff.hasConv || ff.hdrHasOcc {
+		return "", false, false
+	}
+	switch ff.fetchName {
+	case "hdr", "req.hdr":
+		if ff.hdrName == "" || ep.hdrCond(ff.hdrName) != nil || ep.hdrCondExhausted(ff.hdrName) {
+			return "", false, false
+		}
+		if kh, hasKH := ep.knownHdr(ff.hdrName); hasKH && !kh.deleted && (kh.hasVal || (kh.hdr != nil && kh.hdr.hasLastLine)) {
+			return haproxyLastHeaderCommaItem(kh.lastLine()), true, true
+		}
+	case "fhdr", "req.fhdr":
+		if ff.hdrName == "" || ep.hdrCond(ff.hdrName) != nil || ep.hdrCondExhausted(ff.hdrName) {
+			return "", false, false
+		}
+		if kh, hasKH := ep.knownHdr(ff.hdrName); hasKH && !kh.deleted && (kh.hasVal || (kh.hdr != nil && kh.hdr.hasLastLine)) {
+			return strings.Trim(kh.lastLine(), " \t"), true, true
+		}
+	case "var":
+		if ff.varName == "" || ep.varCond(ff.varName) != nil || ep.varCondExhausted(ff.varName) {
+			return "", false, false
+		}
+		if kv, hasKV := ep.knownVar(ff.varName); hasKV && kv.hasVal {
+			return kv.val, false, true
+		}
+	}
+	return "", false, false
+}
+
 func (e *haproxyMutationEpochs) applyUncond(act haproxyMutationAction) {
 	if act.dom&haproxyDomGlobal != 0 {
 		e.applyOpaque(act)
@@ -5603,10 +5640,23 @@ func (e *haproxyMutationEpochs) applyUncond(act haproxyMutationAction) {
 	if act.dom&haproxyDomVar != 0 {
 		e.varAny++
 		if act.varName != "" {
-			if act.setsVar && act.sampleSrcKey != "" && classifyHAProxyTrackKeyAvail(act.sampleSrcKey, *e) == haproxyKeyAlwaysAbsent {
-				// HAProxy's action_store skips var_set completely when sample_process fails.
-				goto doneVar
+			if act.setsVar && act.sampleSrcKey != "" {
+				if classifyHAProxyTrackKeyAvail(act.sampleSrcKey, *e) == haproxyKeyAlwaysAbsent {
+					// HAProxy's action_store skips var_set completely when sample_process fails.
+					goto doneVar
+				}
+				if !act.isLiteral {
+					if lit, isHdrStr, okLit := resolveHAProxyKnownSampleLiteral(act.sampleSrcKey, *e); okLit {
+						act.isLiteral = true
+						act.literalVal = lit
+						act.sampleSrcKey = ""
+						if isHdrStr {
+							act.varCondFlags &^= haproxyVarCondIntCmp
+						}
+					}
+				}
 			}
+			sampleAlwaysAvail := act.sampleSrcKey == "" || classifyHAProxyTrackKeyAvail(act.sampleSrcKey, *e) == haproxyKeyAlwaysPresent
 			nextEp := e.varEpoch(act.varName) + 1
 			prevKV, hasPrevKV := e.knownVar(act.varName)
 			prevCond := e.varCond(act.varName)
@@ -5616,12 +5666,12 @@ func (e *haproxyMutationEpochs) applyUncond(act haproxyMutationAction) {
 			case act.delsVar:
 				ent.hasKnown = true
 				ent.known = haproxyKnownVal{deleted: true}
-			case act.setsVar && act.varCondFlags == 0:
+			case act.setsVar && act.varCondFlags == 0 && sampleAlwaysAvail:
 				if act.isLiteral {
 					ent.hasKnown = true
 					ent.known = haproxyKnownVal{hasVal: true, val: act.literalVal}
 				}
-			case act.setsVar && act.varCondFlags != 0:
+			case act.setsVar:
 				flags := act.varCondFlags
 				knownNotExists := prevCond == nil && !prevExh && ((hasPrevKV && prevKV.deleted && !prevKV.existsUnset) || e.isUninitTxnVar(act.varName))
 				knownExists := prevCond == nil && !prevExh && hasPrevKV && (prevKV.hasVal || prevKV.existsUnset)
@@ -5646,7 +5696,7 @@ func (e *haproxyMutationEpochs) applyUncond(act haproxyMutationAction) {
 							goto doneVar
 						}
 					}
-					guaranteed := flags&haproxyVarCondUnknown == 0 && !sampleDynamic && !sampleBlocked &&
+					guaranteed := sampleAlwaysAvail && flags&(haproxyVarCondUnknown|haproxyVarCondIntCmp) == 0 && !sampleDynamic && !sampleBlocked &&
 						(flags&haproxyVarCondIfExists == 0 || knownExists) &&
 						(flags&haproxyVarCondIfNotExists == 0 || knownNotExists) &&
 						(flags&haproxyVarCondIfSet == 0 || knownSet) &&
@@ -5682,8 +5732,6 @@ func (e *haproxyMutationEpochs) applyUncond(act haproxyMutationAction) {
 					e.anyVarCondExhausted = true
 					ent.condExhausted = true
 				}
-			case act.setsVar:
-				// Unconditional dynamic overwrite resets prior conditional exhaustion.
 			default:
 				ent.condExhausted = prevExh
 			}
@@ -5839,8 +5887,20 @@ func (e *haproxyMutationEpochs) applyCond(
 		return
 	}
 	if act.dom == haproxyDomVar && act.varName != "" && (act.setsVar || act.delsVar) {
-		if act.setsVar && act.sampleSrcKey != "" && classifyHAProxyTrackKeyAvail(act.sampleSrcKey, prev) == haproxyKeyAlwaysAbsent {
-			return
+		if act.setsVar && act.sampleSrcKey != "" {
+			if classifyHAProxyTrackKeyAvail(act.sampleSrcKey, prev) == haproxyKeyAlwaysAbsent {
+				return
+			}
+			if !act.isLiteral {
+				if lit, isHdrStr, okLit := resolveHAProxyKnownSampleLiteral(act.sampleSrcKey, prev); okLit {
+					act.isLiteral = true
+					act.literalVal = lit
+					act.sampleSrcKey = ""
+					if isHdrStr {
+						act.varCondFlags &^= haproxyVarCondIntCmp
+					}
+				}
+			}
 		}
 		if prev.varCond(act.varName) == nil && !prev.varCondExhausted(act.varName) {
 			prevKV, hasPrevKV := prev.knownVar(act.varName)
@@ -5967,6 +6027,8 @@ func parseHAProxyVarActionArg(lowerAction string) (varName string, condFlags hap
 			condFlags |= haproxyVarCondIfEmpty
 		case "ifnotempty":
 			condFlags |= haproxyVarCondIfNotEmpty
+		case "ifgt", "iflt":
+			condFlags |= haproxyVarCondIntCmp
 		default:
 			condFlags |= haproxyVarCondUnknown
 		}
@@ -6109,6 +6171,8 @@ func haproxyActionMutationInfo(lowerAction string, rest []haproxyTok) (haproxyMu
 			if lit, okLit := parseHAProxyStrLiteralExpr(rest[0].text); okLit {
 				act.isLiteral = true
 				act.literalVal = lit
+				// HAProxy 3.2.0 ignores ifgt/iflt for non-integer (SMP_T_STR) samples.
+				act.varCondFlags &^= haproxyVarCondIntCmp
 			} else {
 				ff := haproxyParseFetchField(rest[0].text)
 				if !ff.hasConv && ((ff.isHdrValue && ff.hdrName != "" && (ff.fetchName == "hdr" || ff.fetchName == "req.hdr" || ff.fetchName == "fhdr" || ff.fetchName == "req.fhdr")) || (ff.isVarValue && ff.varName != "")) {
@@ -6123,6 +6187,7 @@ func haproxyActionMutationInfo(lowerAction string, rest []haproxyTok) (haproxyMu
 		if len(rest) >= 1 && isLitFmt(rest[0].text) {
 			act.isLiteral = true
 			act.literalVal = rest[0].text
+			act.varCondFlags &^= haproxyVarCondIntCmp
 		}
 		return act, true
 	case strings.HasPrefix(lowerAction, "unset-var("):
@@ -6483,8 +6548,9 @@ func haproxyMatchStaticLiteral(ff haproxyFetchField, tokens []string, kv haproxy
 	if !kv.hasVal && !hasHeaderLines {
 		return false, false
 	}
+	extractedOcc := false
 	if ff.hdrHasOcc {
-		if (ff.fetchName != "hdr" && ff.fetchName != "req.hdr" && ff.fetchName != "fhdr" && ff.fetchName != "req.fhdr") || !kv.hasExactLines() {
+		if ff.fetchName != "hdr" && ff.fetchName != "req.hdr" && ff.fetchName != "fhdr" && ff.fetchName != "req.fhdr" {
 			return false, false
 		}
 		occ, okOcc := parseHAProxyHdrOccIndex(tokens[0])
@@ -6494,26 +6560,30 @@ func haproxyMatchStaticLiteral(ff haproxyFetchField, tokens []string, kv haproxy
 		if occ == math.MinInt {
 			return false, true
 		}
-		isFullLine := ff.fetchName == "fhdr" || ff.fetchName == "req.fhdr"
-		var items []string
-		for _, line := range kv.exactLines() {
-			if isFullLine {
-				items = append(items, line)
-			} else {
-				items = append(items, haproxySplitHeaderValues(line)...)
+		if occ != 0 {
+			if !kv.hasExactLines() {
+				return false, false
 			}
+			isFullLine := ff.fetchName == "fhdr" || ff.fetchName == "req.fhdr"
+			var items []string
+			for _, line := range kv.exactLines() {
+				if isFullLine {
+					items = append(items, strings.Trim(line, " \t"))
+				} else {
+					items = append(items, haproxySplitHeaderValues(line)...)
+				}
+			}
+			idx := occ - 1
+			if occ < 0 {
+				idx = len(items) + occ
+			}
+			if idx < 0 || idx >= len(items) {
+				return false, true
+			}
+			kv = haproxyKnownVal{hasVal: true, val: items[idx]}
+			hasHeaderLines = false
+			extractedOcc = true
 		}
-		idx := len(items) - 1
-		switch {
-		case occ > 0:
-			idx = occ - 1
-		case occ < 0:
-			idx = len(items) + occ
-		}
-		if idx < 0 || idx >= len(items) {
-			return false, true
-		}
-		kv = haproxyKnownVal{hasVal: true, val: items[idx]}
 	}
 
 	caseInsensitive := false
@@ -6601,14 +6671,22 @@ func haproxyMatchStaticLiteral(ff haproxyFetchField, tokens []string, kv haproxy
 		}
 	}
 	var vals []string
-	switch ff.fetchName {
-	case "hdr", "req.hdr", "hdr_beg", "req.hdr_beg", "hdr_end", "req.hdr_end",
-		"hdr_sub", "req.hdr_sub", "hdr_dir", "req.hdr_dir":
-		for _, line := range lines {
-			vals = append(vals, haproxySplitHeaderValues(line)...)
+	if extractedOcc {
+		vals = []string{kv.val}
+	} else {
+		switch ff.fetchName {
+		case "hdr", "req.hdr", "hdr_beg", "req.hdr_beg", "hdr_end", "req.hdr_end",
+			"hdr_sub", "req.hdr_sub", "hdr_dir", "req.hdr_dir":
+			for _, line := range lines {
+				vals = append(vals, haproxySplitHeaderValues(line)...)
+			}
+		case "fhdr", "req.fhdr":
+			for _, line := range lines {
+				vals = append(vals, strings.Trim(line, " \t"))
+			}
+		default:
+			vals = lines
 		}
-	default:
-		vals = lines
 	}
 
 	for _, v := range vals {
@@ -7091,6 +7169,9 @@ func classifyHAProxyTrackKeyAvail(rawTrackKey string, ep haproxyMutationEpochs) 
 							if absOcc > kh.exactValCount() {
 								return haproxyKeyAlwaysAbsent
 							}
+							return haproxyKeyAlwaysPresent
+						}
+						if (isFullLine && absOcc <= kh.minLineCount()) || (!isFullLine && absOcc <= kh.minValCount()) {
 							return haproxyKeyAlwaysPresent
 						}
 					}
@@ -15008,6 +15089,9 @@ func (b *haproxyCNFBuilder) evalCondWriteTrigger(cw *haproxyCondWrite) haproxySl
 }
 
 func (b *haproxyCNFBuilder) internHdrCntBoundAtom(hdrName string, isFullLine bool, ep haproxyMutationEpochs, isGE bool, bound int) haproxySlotLit {
+	if !b.chargePrep(1) {
+		return haproxySlotLit{}
+	}
 	ek := haproxyHdrCntEpochKey{
 		hdrName:  hdrName,
 		hdrEpoch: ep.hdrEpoch(hdrName),
@@ -15053,68 +15137,110 @@ func (b *haproxyCNFBuilder) internHdrCntBoundAtom(hdrName string, isFullLine boo
 			b.hdrCntBounds = make(map[haproxyHdrCntEpochKey][]haproxyHdrCntBoundEntry)
 		}
 		entries := b.hdrCntBounds[ek]
-		if len(entries) < 128 {
-			var prevSame, nextSame *haproxyHdrCntBoundEntry
-			var tightCross *haproxyHdrCntBoundEntry
-			for i := range entries {
-				other := &entries[i]
-				if other.isFullLine != isFullLine {
-					// In HAProxy every full header line contributes at least one comma-separated
-					// occurrence, so fhdr_cnt(X) <= hdr_cnt(X) holds unconditionally.
-					switch {
-					case isFullLine && isGE && !other.isFullLine && !other.isGE && bound > other.bound:
-						b.addClause([]int{-v, -other.lit})
-					case !isFullLine && !isGE && other.isFullLine && other.isGE && other.bound > bound:
-						b.addClause([]int{-other.lit, -v})
-					case isFullLine && isGE && !other.isFullLine && other.isGE && bound >= other.bound:
-						b.addClause([]int{-v, other.lit})
-					case !isFullLine && isGE && other.isFullLine && other.isGE && other.bound >= bound:
-						b.addClause([]int{-other.lit, v})
-					case !isFullLine && !isGE && other.isFullLine && !other.isGE && bound <= other.bound:
-						b.addClause([]int{-v, other.lit})
-					case isFullLine && !isGE && !other.isFullLine && !other.isGE && other.bound <= bound:
-						b.addClause([]int{-other.lit, v})
-					}
-					continue
-				}
-				if other.isGE == isGE {
-					if other.bound < bound && (prevSame == nil || other.bound > prevSame.bound) {
-						prevSame = other
-					}
-					if other.bound > bound && (nextSame == nil || other.bound < nextSame.bound) {
-						nextSame = other
-					}
-				} else {
-					if isGE && other.bound < bound && (tightCross == nil || other.bound > tightCross.bound) {
-						tightCross = other
-					}
-					if !isGE && other.bound > bound && (tightCross == nil || other.bound < tightCross.bound) {
-						tightCross = other
-					}
-				}
-			}
-			if prevSame != nil {
-				if isGE {
-					b.addClause([]int{-v, prevSame.lit})
-				} else {
-					b.addClause([]int{-prevSame.lit, v})
-				}
-			}
-			if nextSame != nil {
-				if isGE {
-					b.addClause([]int{-nextSame.lit, v})
-				} else {
-					b.addClause([]int{-v, nextSame.lit})
-				}
-			}
-			if tightCross != nil {
-				b.addClause([]int{-v, -tightCross.lit})
-				if (isGE && bound == tightCross.bound+1) || (!isGE && tightCross.bound == bound+1) {
-					b.addClause([]int{v, tightCross.lit})
-				}
-			}
-			b.hdrCntBounds[ek] = append(entries, haproxyHdrCntBoundEntry{isFullLine: isFullLine, isGE: isGE, bound: bound, lit: v})
+		if len(entries) >= 512 {
+			b.overflow = true
+			return haproxySlotLit{}
 		}
+		var prevSame, nextSame *haproxyHdrCntBoundEntry
+		var tightDisjoint, tightCover *haproxyHdrCntBoundEntry
+		var bestCrossImpl, bestCrossDisjoint, bestCrossCover *haproxyHdrCntBoundEntry
+		for i := range entries {
+			other := &entries[i]
+			if other.isFullLine != isFullLine {
+				// In HAProxy every full header line contributes at least one comma-separated
+				// occurrence, so fhdr_cnt(X) <= hdr_cnt(X) holds unconditionally.
+				switch {
+				case isFullLine && isGE && !other.isGE && bound > other.bound:
+					if bestCrossDisjoint == nil || other.bound > bestCrossDisjoint.bound {
+						bestCrossDisjoint = other
+					}
+				case !isFullLine && !isGE && other.isGE && other.bound > bound:
+					if bestCrossDisjoint == nil || other.bound < bestCrossDisjoint.bound {
+						bestCrossDisjoint = other
+					}
+				case isFullLine && isGE && other.isGE && bound >= other.bound:
+					if bestCrossImpl == nil || other.bound > bestCrossImpl.bound {
+						bestCrossImpl = other
+					}
+				case !isFullLine && isGE && other.isGE && other.bound >= bound:
+					if bestCrossImpl == nil || other.bound < bestCrossImpl.bound {
+						bestCrossImpl = other
+					}
+				case !isFullLine && !isGE && !other.isGE && bound <= other.bound:
+					if bestCrossImpl == nil || other.bound < bestCrossImpl.bound {
+						bestCrossImpl = other
+					}
+				case isFullLine && !isGE && !other.isGE && other.bound <= bound:
+					if bestCrossImpl == nil || other.bound > bestCrossImpl.bound {
+						bestCrossImpl = other
+					}
+				case isFullLine && !isGE && other.isGE && bound < math.MaxInt && other.bound <= bound+1:
+					if bestCrossCover == nil || other.bound > bestCrossCover.bound {
+						bestCrossCover = other
+					}
+				case !isFullLine && isGE && !other.isGE && bound > math.MinInt && other.bound >= bound-1:
+					if bestCrossCover == nil || other.bound < bestCrossCover.bound {
+						bestCrossCover = other
+					}
+				}
+				continue
+			}
+			if other.isGE == isGE {
+				if other.bound < bound && (prevSame == nil || other.bound > prevSame.bound) {
+					prevSame = other
+				}
+				if other.bound > bound && (nextSame == nil || other.bound < nextSame.bound) {
+					nextSame = other
+				}
+			} else {
+				if isGE && other.bound < bound && (tightDisjoint == nil || other.bound > tightDisjoint.bound) {
+					tightDisjoint = other
+				}
+				if !isGE && other.bound > bound && (tightDisjoint == nil || other.bound < tightDisjoint.bound) {
+					tightDisjoint = other
+				}
+				if isGE && bound > math.MinInt && other.bound >= bound-1 && (tightCover == nil || other.bound < tightCover.bound) {
+					tightCover = other
+				}
+				if !isGE && bound < math.MaxInt && other.bound <= bound+1 && (tightCover == nil || other.bound > tightCover.bound) {
+					tightCover = other
+				}
+			}
+		}
+		if prevSame != nil {
+			if isGE {
+				b.addClause([]int{-v, prevSame.lit})
+			} else {
+				b.addClause([]int{-prevSame.lit, v})
+			}
+		}
+		if nextSame != nil {
+			if isGE {
+				b.addClause([]int{-nextSame.lit, v})
+			} else {
+				b.addClause([]int{-v, nextSame.lit})
+			}
+		}
+		if tightDisjoint != nil {
+			b.addClause([]int{-v, -tightDisjoint.lit})
+		}
+		if tightCover != nil {
+			b.addClause([]int{v, tightCover.lit})
+		}
+		if bestCrossImpl != nil {
+			if (isFullLine && isGE) || (!isFullLine && !isGE) {
+				b.addClause([]int{-v, bestCrossImpl.lit})
+			} else {
+				b.addClause([]int{-bestCrossImpl.lit, v})
+			}
+		}
+		if bestCrossDisjoint != nil {
+			b.addClause([]int{-v, -bestCrossDisjoint.lit})
+		}
+		if bestCrossCover != nil {
+			b.addClause([]int{v, bestCrossCover.lit})
+		}
+		b.hdrCntBounds[ek] = append(entries, haproxyHdrCntBoundEntry{isFullLine: isFullLine, isGE: isGE, bound: bound, lit: v})
 	}
 	return haproxySlotLit{lit: v}
 }
@@ -15148,13 +15274,24 @@ func (b *haproxyCNFBuilder) evalHdrCountMayBeAtMost(hdrName string, isFullLine b
 		case cw.deleted:
 			thenRes = haproxySlotLit{constVal: true, isConst: true}
 		case cw.added:
-			minAdd := 1
-			if !isFullLine && cw.isLiteral {
+			switch {
+			case isFullLine:
+				thenRes = b.evalHdrCountMayBeAtMost(hdrName, true, cw.prevEpochs, maxAllowed-1)
+			case cw.isLiteral:
+				minAdd := 1
 				if vc, ok := haproxyHeaderCommaCount(cw.literalVal); ok && vc > minAdd {
 					minAdd = vc
 				}
+				thenRes = b.evalHdrCountMayBeAtMost(hdrName, false, cw.prevEpochs, maxAllowed-minAdd)
+			case maxAllowed <= 0:
+				thenRes = haproxySlotLit{constVal: false, isConst: true}
+			default:
+				prevAtMost := b.evalHdrCountMayBeAtMost(hdrName, false, cw.prevEpochs, maxAllowed-1)
+				if b.overflow {
+					return haproxySlotLit{}
+				}
+				thenRes = b.evalSlotLitAnd(prevAtMost, b.internHdrCntBoundAtom(hdrName, false, ep, false, maxAllowed))
 			}
-			thenRes = b.evalHdrCountMayBeAtMost(hdrName, isFullLine, cw.prevEpochs, maxAllowed-minAdd)
 		case cw.isLiteral:
 			if isFullLine {
 				thenRes = haproxySlotLit{constVal: 1 <= maxAllowed, isConst: true}
@@ -15260,10 +15397,14 @@ func (b *haproxyCNFBuilder) evalHdrCountMayBeAtLeast(hdrName string, isFullLine 
 				}
 				thenRes = b.evalHdrCountMayBeAtLeast(hdrName, false, cw.prevEpochs, minRequired-maxAdd)
 			default:
-				if minRequired == 1 {
+				if minRequired <= 1 {
 					thenRes = haproxySlotLit{constVal: true, isConst: true}
 				} else {
-					thenRes = b.internHdrCntBoundAtom(hdrName, false, ep, true, minRequired)
+					prevAtLeast := b.evalHdrCountMayBeAtLeast(hdrName, false, cw.prevEpochs, minRequired-1)
+					if b.overflow {
+						return haproxySlotLit{}
+					}
+					thenRes = b.evalSlotLitOr(prevAtLeast, b.internHdrCntBoundAtom(hdrName, false, ep, true, minRequired))
 				}
 			}
 		case cw.isLiteral:
@@ -15511,7 +15652,7 @@ func (b *haproxyCNFBuilder) evalVarWriteEffectiveCond(varName string, cw *haprox
 			return haproxySlotLit{}
 		}
 	}
-	if flags&haproxyVarCondUnknown != 0 || (!cw.isLiteral && flags&(haproxyVarCondIfEmpty|haproxyVarCondIfNotEmpty) != 0) {
+	if flags&(haproxyVarCondUnknown|haproxyVarCondIntCmp) != 0 || (!cw.isLiteral && flags&(haproxyVarCondIfEmpty|haproxyVarCondIfNotEmpty) != 0) {
 		c = b.evalSlotLitAnd(c, haproxySlotLit{lit: b.internAtom(fmt.Sprintf("varcond:%s:%d:%d", varName, cw.epoch, cw.id))})
 	}
 	return c
@@ -15586,22 +15727,7 @@ func (b *haproxyCNFBuilder) evalTrackKeyAvail(rawTrackKey string, ep haproxyMuta
 	}
 	if ff.isHdrValue && ff.hdrName != "" &&
 		(ff.fetchName == "hdr" || ff.fetchName == "req.hdr" || ff.fetchName == "fhdr" || ff.fetchName == "req.fhdr") {
-		if !ff.hdrHasOcc {
-			return b.evalHdrAvail(ff.hdrName, ep)
-		}
-		occAvail := b.evalHdrOccAvail(rawTrackKey, ff, ep)
-		if b.overflow {
-			return haproxySlotLit{}
-		}
-		if occAvail.isConst && !occAvail.constVal {
-			return haproxySlotLit{constVal: false, isConst: true}
-		}
-		canonKey := canonicalizeHAProxyTrackKey(rawTrackKey)
-		v := b.internAtom(haproxyEpochAtomKey("keyavail:"+canonKey, ff, ep))
-		if !b.overflow && !occAvail.isConst {
-			b.addClause([]int{-v, occAvail.lit})
-		}
-		return haproxySlotLit{lit: v}
+		return b.evalHdrOccAvail(rawTrackKey, ff, ep)
 	}
 	if ff.isVarValue && ff.varName != "" {
 		return b.evalVarAvail(ff.varName, ep)
@@ -15681,47 +15807,30 @@ func (b *haproxyCNFBuilder) evalNonRateTokens(tokens []string, cachedBaseKey str
 				return 0, true, true
 			}
 			isFullLine := ff.fetchName == "fhdr_cnt" || ff.fetchName == "req.fhdr_cnt"
-			if len(ivs) <= 16 {
-				disj := haproxySlotLit{constVal: false, isConst: true}
-				for _, iv := range ivs {
-					ivLit := haproxySlotLit{constVal: true, isConst: true}
-					if iv.lo > 0 {
-						ivLit = b.evalSlotLitAnd(ivLit, b.evalHdrCountMayBeAtLeast(ff.hdrName, isFullLine, ep, iv.lo))
-					}
-					if !b.overflow && iv.hi < math.MaxInt {
-						ivLit = b.evalSlotLitAnd(ivLit, b.evalHdrCountMayBeAtMost(ff.hdrName, isFullLine, ep, iv.hi))
-					}
-					if b.overflow {
-						return 0, false, false
-					}
-					disj = b.evalSlotLitOr(disj, ivLit)
-					if b.overflow {
-						return 0, false, false
-					}
-					if disj.isConst && disj.constVal {
-						return 0, true, true
-					}
+			disj := haproxySlotLit{constVal: false, isConst: true}
+			for _, iv := range ivs {
+				if !b.chargePrep(1) {
+					return 0, false, false
 				}
-				return disj.lit, disj.constVal, disj.isConst
+				ivLit := haproxySlotLit{constVal: true, isConst: true}
+				if iv.lo > 0 {
+					ivLit = b.evalSlotLitAnd(ivLit, b.evalHdrCountMayBeAtLeast(ff.hdrName, isFullLine, ep, iv.lo))
+				}
+				if !b.overflow && iv.hi < math.MaxInt {
+					ivLit = b.evalSlotLitAnd(ivLit, b.evalHdrCountMayBeAtMost(ff.hdrName, isFullLine, ep, iv.hi))
+				}
+				if b.overflow {
+					return 0, false, false
+				}
+				disj = b.evalSlotLitOr(disj, ivLit)
+				if b.overflow {
+					return 0, false, false
+				}
+				if disj.isConst && disj.constVal {
+					return 0, true, true
+				}
 			}
-			boundRes := haproxySlotLit{constVal: true, isConst: true}
-			if ivs[0].lo > 0 {
-				boundRes = b.evalSlotLitAnd(boundRes, b.evalHdrCountMayBeAtLeast(ff.hdrName, isFullLine, ep, ivs[0].lo))
-			}
-			if !b.overflow && ivs[len(ivs)-1].hi < math.MaxInt {
-				boundRes = b.evalSlotLitAnd(boundRes, b.evalHdrCountMayBeAtMost(ff.hdrName, isFullLine, ep, ivs[len(ivs)-1].hi))
-			}
-			if b.overflow {
-				return 0, false, false
-			}
-			if boundRes.isConst && !boundRes.constVal {
-				return 0, false, true
-			}
-			v := b.internAtom(haproxyEpochAtomKey(baseKey, ff, ep))
-			if !b.overflow && !boundRes.isConst {
-				b.addClause([]int{-v, boundRes.lit})
-			}
-			return v, false, false
+			return disj.lit, disj.constVal, disj.isConst
 		}
 	}
 	if cw != nil {
