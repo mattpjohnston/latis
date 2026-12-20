@@ -3,6 +3,7 @@ package scanner
 import (
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"path"
 	"slices"
 	"sort"
@@ -14,6 +15,7 @@ import (
 	crossplane "github.com/nginxinc/nginx-go-crossplane"
 	"github.com/odvcencio/gotreesitter"
 	"go.yaml.in/yaml/v3"
+	"golang.org/x/text/unicode/norm"
 
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
@@ -2527,6 +2529,7 @@ func collectTFTargetedLocalMap(root *gotreesitter.Node, lang *gotreesitter.Langu
 			if attrName == "" || exprNode == nil {
 				continue
 			}
+			attrName = hclCanonicalObjectKey(attrName)
 			if lm.dups[attrName] {
 				continue
 			}
@@ -2541,11 +2544,27 @@ func collectTFTargetedLocalMap(root *gotreesitter.Node, lang *gotreesitter.Langu
 	return lm
 }
 
+type tfTargetedStepKind uint8
+
+const (
+	tfStepAttr tfTargetedStepKind = iota
+	tfStepLegacyIndex
+	tfStepString
+	tfStepNumber
+	tfStepBool
+)
+
+type tfTargetedNumber struct {
+	rat     *big.Rat
+	negZero bool
+}
+
 type tfTargetedStep struct {
-	isIndex      bool
-	fromNewIndex bool
-	key          string
-	index        int
+	kind    tfTargetedStepKind
+	key     string
+	index   int
+	num     tfTargetedNumber
+	boolVal bool
 }
 
 type tfTargetedEvalStatus uint8
@@ -2569,6 +2588,7 @@ type tfTargetedEvalState struct {
 	visiting      map[string]bool
 	visits        int
 	objElemBudget int
+	inTry         int
 }
 
 const (
@@ -2672,6 +2692,9 @@ func hclTargetedExactStaticString(expr *gotreesitter.Node, lang *gotreesitter.La
 	}
 	s, ok := hclExactStaticString(strNode, lang, src)
 	if !ok {
+		if strNode.Type(lang) == "quoted_template" || strNode.Type(lang) == "heredoc_template" {
+			return "", tfTargetedUnresolved, false
+		}
 		return "", tfTargetedAmbiguous, true
 	}
 	if len(s) > maxTargetedStrLen || isTFInterpString(s) {
@@ -2729,27 +2752,157 @@ func hclTargetedSingleInterpExpr(expr *gotreesitter.Node, lang *gotreesitter.Lan
 	return cur, true
 }
 
-func parseTFStrictBase10Int(s string) (int, bool) {
-	if s == "" || len(s) > 20 {
+func hclEvalTargetedRat(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, depth int) (tfTargetedNumber, bool) {
+	if depth > maxHCLStaticArithDepth {
+		return tfTargetedNumber{}, false
+	}
+	n = hclUnwrapExpr(n, lang)
+	if n == nil || n.HasError() {
+		return tfTargetedNumber{}, false
+	}
+	if n.Type(lang) == "operation" && n.NamedChildCount() == 1 {
+		return hclEvalTargetedRat(n.NamedChild(0), lang, src, depth+1)
+	}
+	if n.Type(lang) == "unary_operation" && n.ChildCount() >= 2 && n.NamedChildCount() == 1 {
+		op := strings.TrimSpace(n.Child(0).Text(src))
+		inner, ok := hclEvalTargetedRat(n.NamedChild(0), lang, src, depth+1)
+		if !ok {
+			return tfTargetedNumber{}, false
+		}
+		if op == "-" {
+			res := new(big.Rat).Neg(inner.rat)
+			if !hclRatWithinBitLimit(res) {
+				return tfTargetedNumber{}, false
+			}
+			return tfTargetedNumber{rat: res, negZero: res.Sign() == 0 && !inner.negZero}, true
+		}
+		if op == "+" {
+			return inner, true
+		}
+		return tfTargetedNumber{}, false
+	}
+	r, ok := hclEvalStaticRat(n, lang, src, depth)
+	if !ok {
+		return tfTargetedNumber{}, false
+	}
+	return tfTargetedNumber{rat: r}, true
+}
+
+func tfTargetedNumberToExactInt(n tfTargetedNumber) (int, bool) {
+	if n.rat == nil || !n.rat.IsInt() {
 		return 0, false
 	}
-	start := 0
-	if s[0] == '-' || s[0] == '+' {
-		if len(s) == 1 {
-			return 0, false
-		}
-		start = 1
-	}
-	for i := start; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return 0, false
-		}
-	}
-	v, err := strconv.Atoi(s)
-	if err != nil {
+	num := n.rat.Num()
+	if !num.IsInt64() {
 		return 0, false
 	}
-	return v, true
+	iv := num.Int64()
+	if iv < int64(minIntVal) || iv > int64(maxIntVal) {
+		return 0, false
+	}
+	return int(iv), true
+}
+
+const (
+	minIntVal = -1 << (strconv.IntSize - 1)
+	maxIntVal = 1<<(strconv.IntSize-1) - 1
+)
+
+func formatTFTargetedNumber(n tfTargetedNumber) (string, bool) {
+	if n.rat == nil {
+		return "", false
+	}
+	if n.rat.Sign() == 0 {
+		if n.negZero {
+			return "-0", true
+		}
+		return "0", true
+	}
+	if n.rat.IsInt() {
+		s := n.rat.Num().String()
+		if len(s) > maxTargetedStrLen {
+			return "", false
+		}
+		return s, true
+	}
+	neg := n.rat.Sign() < 0
+	num := new(big.Int).Abs(n.rat.Num())
+	den := new(big.Int).Set(n.rat.Denom())
+	if !hclRatWithinBitLimit(n.rat) {
+		return "", false
+	}
+	// Factor powers of 2 and 5 from the reduced denominator to format exact terminating decimals
+	// matching OpenTofu's arbitrary-precision decimal string conversion.
+	two := big.NewInt(2)
+	five := big.NewInt(5)
+	rem := new(big.Int)
+	twos, fives := 0, 0
+	for {
+		q, r := new(big.Int).QuoRem(den, two, rem)
+		if r.Sign() != 0 {
+			break
+		}
+		den = q
+		twos++
+		if twos > 350 {
+			return "", false
+		}
+	}
+	for {
+		q, r := new(big.Int).QuoRem(den, five, rem)
+		if r.Sign() != 0 {
+			break
+		}
+		den = q
+		fives++
+		if fives > 350 {
+			return "", false
+		}
+	}
+	if den.Cmp(big.NewInt(1)) != 0 {
+		return "", false
+	}
+	scale := twos
+	if fives > scale {
+		scale = fives
+	}
+	if scale > twos {
+		pow := new(big.Int).Exp(two, big.NewInt(int64(scale-twos)), nil)
+		num.Mul(num, pow)
+	} else if scale > fives {
+		pow := new(big.Int).Exp(five, big.NewInt(int64(scale-fives)), nil)
+		num.Mul(num, pow)
+	}
+	digits := num.String()
+	var s string
+	if len(digits) <= scale {
+		s = "0." + strings.Repeat("0", scale-len(digits)) + digits
+	} else {
+		split := len(digits) - scale
+		s = digits[:split] + "." + digits[split:]
+	}
+	s = strings.TrimRight(s, "0")
+	s = strings.TrimSuffix(s, ".")
+	if neg {
+		s = "-" + s
+	}
+	if len(s) > maxTargetedStrLen {
+		return "", false
+	}
+	return s, true
+}
+
+// parseTFStrictIndexInt parses OpenTofu's string-to-sequence-index coercion: exact decimal
+// syntax with no surrounding whitespace, yielding a whole integer (e.g. "0.0", "+0", "-0", "0e0").
+func parseTFStrictIndexInt(s string) (int, bool) {
+	if s == "" || len(s) > 256 || strings.TrimSpace(s) != s {
+		return 0, false
+	}
+	r, ok := hclParseStaticRatLit(s)
+	if !ok {
+		return 0, false
+	}
+	return tfTargetedNumberToExactInt(tfTargetedNumber{rat: r})
 }
 
 func hclTargetedObjectLookup(objNode *gotreesitter.Node, field string, lang *gotreesitter.Language, src []byte, objElemBudget *int) (valExpr *gotreesitter.Node, status tfTargetedEvalStatus) {
@@ -2759,6 +2912,7 @@ func hclTargetedObjectLookup(objNode *gotreesitter.Node, field string, lang *got
 	if objNode.NamedChildCount() > maxTargetedCollElemsPerNode {
 		return nil, tfTargetedUnresolved
 	}
+	canonField := hclCanonicalObjectKey(field)
 	seen := make(map[string]bool, objNode.NamedChildCount())
 	var matched *gotreesitter.Node
 	for i := 0; i < objNode.NamedChildCount(); i++ {
@@ -2804,11 +2958,12 @@ func hclTargetedObjectLookup(objNode *gotreesitter.Node, field string, lang *got
 		if !keyStatic {
 			return nil, tfTargetedAmbiguous
 		}
+		key = hclCanonicalObjectKey(key)
 		if seen[key] {
 			return nil, tfTargetedAmbiguous
 		}
 		seen[key] = true
-		if key == field {
+		if key == canonField {
 			matched = elemKids[1]
 		}
 	}
@@ -2908,7 +3063,7 @@ func (st *tfTargetedEvalState) evalPostfixSteps(children []*gotreesitter.Node, s
 			if field == "" {
 				return nil, tfTargetedUnresolved
 			}
-			steps = append(steps, tfTargetedStep{key: field})
+			steps = append(steps, tfTargetedStep{kind: tfStepAttr, key: hclCanonicalObjectKey(field)})
 		case "index":
 			idxKids := hclNonCommentNamedChildren(ch, st.lang)
 			if len(idxKids) != 1 {
@@ -2928,18 +3083,23 @@ func (st *tfTargetedEvalState) evalPostfixSteps(children []*gotreesitter.Node, s
 				if keyExpr == nil || keyExpr.HasError() {
 					return nil, tfTargetedAmbiguous
 				}
-				if iv, intSt := st.evalInt(keyExpr, depth+1); intSt == tfTargetedResolved {
-					steps = append(steps, tfTargetedStep{isIndex: true, fromNewIndex: true, index: iv})
-					continue
-				} else if intSt == tfTargetedAmbiguous || intSt == tfTargetedNotFound {
-					return nil, intSt
-				}
-				// Reject non-integer static numbers (e.g. 0.5) cleanly rather than falling through.
-				if _, isNum := hclEvalStaticNumber(hclTargetedUnwrapParens(keyExpr, st.lang), st.lang, st.src); isNum {
+				if hclExprIsNull(hclTargetedUnwrapParens(keyExpr, st.lang), st.lang, st.src) {
 					return nil, tfTargetedNotFound
 				}
+				if nv, numSt := st.evalNumber(keyExpr, depth+1); numSt == tfTargetedResolved {
+					steps = append(steps, tfTargetedStep{kind: tfStepNumber, num: nv})
+					continue
+				} else if numSt == tfTargetedAmbiguous || numSt == tfTargetedNotFound {
+					return nil, numSt
+				}
+				if bv, boolSt := st.evalBool(keyExpr, depth+1); boolSt == tfTargetedResolved {
+					steps = append(steps, tfTargetedStep{kind: tfStepBool, boolVal: bv})
+					continue
+				} else if boolSt == tfTargetedAmbiguous || boolSt == tfTargetedNotFound {
+					return nil, boolSt
+				}
 				if s, strSt := st.evalString(keyExpr, nil, depth+1); strSt == tfTargetedResolved {
-					steps = append(steps, tfTargetedStep{fromNewIndex: true, key: s})
+					steps = append(steps, tfTargetedStep{kind: tfStepString, key: s})
 					continue
 				} else if strSt == tfTargetedAmbiguous || strSt == tfTargetedNotFound {
 					return nil, strSt
@@ -2951,7 +3111,7 @@ func (st *tfTargetedEvalState) evalPostfixSteps(children []*gotreesitter.Node, s
 				if err != nil {
 					return nil, tfTargetedNotFound
 				}
-				steps = append(steps, tfTargetedStep{isIndex: true, index: idx})
+				steps = append(steps, tfTargetedStep{kind: tfStepLegacyIndex, index: idx})
 			default:
 				return nil, tfTargetedUnresolved
 			}
@@ -3012,7 +3172,7 @@ func (st *tfTargetedEvalState) resolveNode(expr *gotreesitter.Node, steps []tfTa
 			first := exprKids[0]
 			second := exprKids[1]
 			if first != nil && first.Type(st.lang) == "variable_expr" && hclNodeIdentifierText(first, st.lang, st.src) == "local" && second != nil && second.Type(st.lang) == "get_attr" {
-				localName := hclNodeIdentifierText(second, st.lang, st.src)
+				localName := hclCanonicalObjectKey(hclNodeIdentifierText(second, st.lang, st.src))
 				if localName == "" {
 					return nil, nil, tfTargetedUnresolved
 				}
@@ -3118,6 +3278,11 @@ func (st *tfTargetedEvalState) resolveNode(expr *gotreesitter.Node, steps []tfTa
 					}
 					return nil, nil, tfTargetedUnresolved
 				}
+				if st.inTry > 0 {
+					if collSt := st.validateCollection(listNode, depth+1); collSt != tfTargetedResolved {
+						return nil, nil, collSt
+					}
+				}
 				elems, elemSt := hclTargetedTupleElems(listNode, st.lang, &st.objElemBudget)
 				if elemSt != tfTargetedResolved {
 					return nil, nil, elemSt
@@ -3150,6 +3315,11 @@ func (st *tfTargetedEvalState) resolveNode(expr *gotreesitter.Node, steps []tfTa
 					}
 					return nil, nil, tfTargetedUnresolved
 				}
+				if st.inTry > 0 {
+					if collSt := st.validateCollection(mapNode, depth+1); collSt != tfTargetedResolved {
+						return nil, nil, collSt
+					}
+				}
 				valExpr, lookupSt := hclTargetedObjectLookup(mapNode, key, st.lang, st.src, &st.objElemBudget)
 				switch lookupSt {
 				case tfTargetedResolved:
@@ -3169,6 +3339,7 @@ func (st *tfTargetedEvalState) resolveNode(expr *gotreesitter.Node, steps []tfTa
 				// Resolve collection-returning `try(...)` expressions directly so pending
 				// postfix steps (e.g. `element(try({dirs = ["EGRESS"]}).dirs, 0)`) are
 				// applied outside `try(...)` after the winning argument is selected.
+				// Validate collection elements completely before accepting a candidate branch.
 				for _, arg := range args {
 					if hclExprIsNull(hclTargetedUnwrapParens(arg, st.lang), st.lang, st.src) {
 						if len(steps) > 0 {
@@ -3176,7 +3347,9 @@ func (st *tfTargetedEvalState) resolveNode(expr *gotreesitter.Node, steps []tfTa
 						}
 						return nil, nil, tfTargetedAmbiguous
 					}
+					st.inTry++
 					cand, candRem, candSt := st.resolveNode(arg, nil, depth+1)
+					st.inTry--
 					switch candSt {
 					case tfTargetedNotFound:
 						continue
@@ -3187,6 +3360,18 @@ func (st *tfTargetedEvalState) resolveNode(expr *gotreesitter.Node, steps []tfTa
 							return nil, nil, tfTargetedUnresolved
 						}
 						if hclTargetedIsCollectionNode(cand, st.lang) {
+							st.inTry++
+							collSt := st.validateCollection(hclTargetedUnwrapCollection(cand, st.lang), depth+1)
+							st.inTry--
+							switch collSt {
+							case tfTargetedResolved:
+							case tfTargetedNotFound:
+								continue
+							case tfTargetedAmbiguous:
+								return nil, nil, tfTargetedAmbiguous
+							case tfTargetedUnresolved:
+								return nil, nil, tfTargetedUnresolved
+							}
 							if len(steps) > 0 {
 								return st.resolveNode(cand, steps, depth+1)
 							}
@@ -3226,84 +3411,267 @@ func (st *tfTargetedEvalState) resolveNode(expr *gotreesitter.Node, steps []tfTa
 		if coll == nil || coll.HasError() {
 			return nil, nil, tfTargetedAmbiguous
 		}
+		if st.inTry > 0 && (coll.Type(st.lang) == "tuple" || coll.Type(st.lang) == "object") {
+			if collSt := st.validateCollection(coll, depth+1); collSt != tfTargetedResolved {
+				return nil, nil, collSt
+			}
+		}
 		step := steps[0]
-		if step.isIndex {
-			if coll.Type(st.lang) == "tuple" {
-				elems, elemSt := hclTargetedTupleElems(coll, st.lang, &st.objElemBudget)
-				if elemSt != tfTargetedResolved {
-					return nil, nil, elemSt
-				}
-				if step.index < 0 || step.index >= len(elems) {
+		switch coll.Type(st.lang) {
+		case "tuple":
+			var idx int
+			switch step.kind {
+			case tfStepLegacyIndex:
+				idx = step.index
+			case tfStepNumber:
+				var ok bool
+				idx, ok = tfTargetedNumberToExactInt(step.num)
+				if !ok {
 					return nil, nil, tfTargetedNotFound
 				}
-				return st.resolveNode(elems[step.index], steps[1:], depth+1)
-			}
-			if coll.Type(st.lang) == "object" {
-				// Terraform/OpenTofu coerces integer index keys (e.g. `{"0" = "EGRESS"}[0]`)
-				// to their base-10 string key on objects/maps.
-				valExpr, lookupSt := hclTargetedObjectLookup(coll, strconv.Itoa(step.index), st.lang, st.src, &st.objElemBudget)
-				if lookupSt != tfTargetedResolved {
-					return nil, nil, lookupSt
+			case tfStepString:
+				var ok bool
+				idx, ok = parseTFStrictIndexInt(step.key)
+				if !ok {
+					return nil, nil, tfTargetedNotFound
 				}
-				return st.resolveNode(valExpr, steps[1:], depth+1)
+			default:
+				return nil, nil, tfTargetedNotFound
 			}
-			return nil, nil, tfTargetedUnresolved
-		}
-		if coll.Type(st.lang) == "object" {
-			valExpr, lookupSt := hclTargetedObjectLookup(coll, step.key, st.lang, st.src, &st.objElemBudget)
+			elems, elemSt := hclTargetedTupleElems(coll, st.lang, &st.objElemBudget)
+			if elemSt != tfTargetedResolved {
+				return nil, nil, elemSt
+			}
+			if idx < 0 || idx >= len(elems) {
+				return nil, nil, tfTargetedNotFound
+			}
+			return st.resolveNode(elems[idx], steps[1:], depth+1)
+		case "object":
+			var key string
+			switch step.kind {
+			case tfStepAttr, tfStepString:
+				key = step.key
+			case tfStepBool:
+				key = strconv.FormatBool(step.boolVal)
+			case tfStepNumber:
+				var ok bool
+				key, ok = formatTFTargetedNumber(step.num)
+				if !ok {
+					return nil, nil, tfTargetedUnresolved
+				}
+			default:
+				return nil, nil, tfTargetedNotFound
+			}
+			valExpr, lookupSt := hclTargetedObjectLookup(coll, key, st.lang, st.src, &st.objElemBudget)
 			if lookupSt != tfTargetedResolved {
 				return nil, nil, lookupSt
 			}
 			return st.resolveNode(valExpr, steps[1:], depth+1)
+		default:
+			return nil, nil, tfTargetedUnresolved
 		}
-		if coll.Type(st.lang) == "tuple" {
-			// Terraform/OpenTofu coerces strict base-10 integer strings (e.g. `["EGRESS"]["0"]`)
-			// when indexing tuples/lists via bracket syntax.
-			if step.fromNewIndex {
-				if idx, ok := parseTFStrictBase10Int(step.key); ok {
-					elems, elemSt := hclTargetedTupleElems(coll, st.lang, &st.objElemBudget)
-					if elemSt != tfTargetedResolved {
-						return nil, nil, elemSt
-					}
-					if idx < 0 || idx >= len(elems) {
-						return nil, nil, tfTargetedNotFound
-					}
-					return st.resolveNode(elems[idx], steps[1:], depth+1)
-				}
-			}
-			return nil, nil, tfTargetedNotFound
-		}
-		return nil, nil, tfTargetedUnresolved
 	}
 
 	return n, nil, tfTargetedResolved
 }
 
-func (st *tfTargetedEvalState) evalInt(expr *gotreesitter.Node, depth int) (int, tfTargetedEvalStatus) {
-	if expr == nil || depth > maxTargetedDepth {
-		return 0, tfTargetedUnresolved
+func (st *tfTargetedEvalState) validateValue(expr *gotreesitter.Node, depth int) tfTargetedEvalStatus {
+	if expr == nil || depth > maxTargetedDepth || st.visits >= maxTargetedVisits {
+		return tfTargetedUnresolved
 	}
 	unwrapped := hclTargetedUnwrapParens(expr, st.lang)
 	if unwrapped == nil {
-		return 0, tfTargetedUnresolved
+		return tfTargetedUnresolved
 	}
 	if unwrapped.HasError() {
-		return 0, tfTargetedAmbiguous
+		return tfTargetedAmbiguous
 	}
-	if iv, ok := hclEvalStaticInt(unwrapped, st.lang, st.src); ok {
-		return iv, tfTargetedResolved
+	if hclExprIsNull(unwrapped, st.lang, st.src) {
+		return tfTargetedResolved
+	}
+	if _, strSt, isStr := hclTargetedExactStaticString(unwrapped, st.lang, st.src); isStr {
+		return strSt
+	}
+	if _, okNum := hclEvalTargetedRat(unwrapped, st.lang, st.src, 0); okNum {
+		return tfTargetedResolved
+	}
+	if _, okBool := hclExprStaticBool(unwrapped, st.lang, st.src); okBool {
+		return tfTargetedResolved
 	}
 	node, remSteps, status := st.resolveNode(expr, nil, depth)
 	if status != tfTargetedResolved {
-		return 0, status
+		return status
 	}
 	if len(remSteps) > 0 || node == nil {
-		return 0, tfTargetedUnresolved
+		return tfTargetedUnresolved
 	}
-	if iv, ok := hclEvalStaticInt(node, st.lang, st.src); ok {
-		return iv, tfTargetedResolved
+	if hclExprIsNull(node, st.lang, st.src) {
+		return tfTargetedResolved
 	}
-	return 0, tfTargetedUnresolved
+	if hclTargetedIsCollectionNode(node, st.lang) {
+		return st.validateCollection(hclTargetedUnwrapCollection(node, st.lang), depth+1)
+	}
+	if node.Type(st.lang) == "conditional" {
+		condKids := hclNonCommentNamedChildren(node, st.lang)
+		if len(condKids) == 3 {
+			ts := st.validateValue(condKids[1], depth+1)
+			fs := st.validateValue(condKids[2], depth+1)
+			if ts == tfTargetedAmbiguous || fs == tfTargetedAmbiguous {
+				return tfTargetedAmbiguous
+			}
+			if ts == tfTargetedResolved && fs == tfTargetedResolved {
+				return tfTargetedResolved
+			}
+			return tfTargetedUnresolved
+		}
+		return tfTargetedUnresolved
+	}
+	if _, strSt := st.evalString(node, nil, depth+1); strSt != tfTargetedUnresolved {
+		return strSt
+	}
+	if _, numSt := st.evalNumber(node, depth+1); numSt != tfTargetedUnresolved {
+		return numSt
+	}
+	if _, boolSt := st.evalBool(node, depth+1); boolSt != tfTargetedUnresolved {
+		return boolSt
+	}
+	return tfTargetedUnresolved
+}
+
+func (st *tfTargetedEvalState) validateCollection(coll *gotreesitter.Node, depth int) tfTargetedEvalStatus {
+	if coll == nil || coll.HasError() {
+		return tfTargetedAmbiguous
+	}
+	if depth > maxTargetedDepth {
+		return tfTargetedUnresolved
+	}
+	sawUnresolved := false
+	switch coll.Type(st.lang) {
+	case "object":
+		if coll.NamedChildCount() > maxTargetedCollElemsPerNode {
+			return tfTargetedUnresolved
+		}
+		seen := make(map[string]bool, coll.NamedChildCount())
+		for i := 0; i < coll.NamedChildCount(); i++ {
+			st.objElemBudget++
+			if st.objElemBudget > maxTargetedCollElemsTotal {
+				return tfTargetedUnresolved
+			}
+			elem := coll.NamedChild(i)
+			if elem.HasError() {
+				return tfTargetedAmbiguous
+			}
+			if elem.Type(st.lang) != "object_elem" {
+				continue
+			}
+			elemKids := hclNonCommentNamedChildren(elem, st.lang)
+			if len(elemKids) < 2 {
+				continue
+			}
+			rawKey := elemKids[0]
+			if rawKey == nil || rawKey.HasError() {
+				return tfTargetedAmbiguous
+			}
+			var key string
+			keyStatic := false
+			rawKeyKids := hclNonCommentNamedChildren(rawKey, st.lang)
+			if rawKey.Type(st.lang) == "variable_expr" ||
+				(rawKey.Type(st.lang) == "expression" && len(rawKeyKids) == 1 && rawKeyKids[0].Type(st.lang) == "variable_expr") {
+				ve := rawKey
+				if rawKey.Type(st.lang) == "expression" {
+					ve = rawKeyKids[0]
+				}
+				if ident := hclNodeIdentifierText(ve, st.lang, st.src); ident != "" {
+					key = ident
+					keyStatic = true
+				}
+			} else if s, strSt, isStr := hclTargetedExactStaticString(rawKey, st.lang, st.src); isStr {
+				if strSt != tfTargetedResolved {
+					return strSt
+				}
+				key = s
+				keyStatic = true
+			}
+			if !keyStatic {
+				return tfTargetedAmbiguous
+			}
+			key = hclCanonicalObjectKey(key)
+			if seen[key] {
+				return tfTargetedAmbiguous
+			}
+			seen[key] = true
+			switch st.validateValue(elemKids[1], depth+1) {
+			case tfTargetedResolved:
+			case tfTargetedNotFound:
+				return tfTargetedNotFound
+			case tfTargetedAmbiguous:
+				return tfTargetedAmbiguous
+			case tfTargetedUnresolved:
+				sawUnresolved = true
+			}
+		}
+	case "tuple":
+		elems, elemSt := hclTargetedTupleElems(coll, st.lang, &st.objElemBudget)
+		if elemSt != tfTargetedResolved {
+			return elemSt
+		}
+		for _, elem := range elems {
+			switch st.validateValue(elem, depth+1) {
+			case tfTargetedResolved:
+			case tfTargetedNotFound:
+				return tfTargetedNotFound
+			case tfTargetedAmbiguous:
+				return tfTargetedAmbiguous
+			case tfTargetedUnresolved:
+				sawUnresolved = true
+			}
+		}
+	default:
+		return tfTargetedUnresolved
+	}
+	if sawUnresolved {
+		return tfTargetedUnresolved
+	}
+	return tfTargetedResolved
+}
+
+func (st *tfTargetedEvalState) evalNumber(expr *gotreesitter.Node, depth int) (tfTargetedNumber, tfTargetedEvalStatus) {
+	if expr == nil || depth > maxTargetedDepth {
+		return tfTargetedNumber{}, tfTargetedUnresolved
+	}
+	unwrapped := hclTargetedUnwrapParens(expr, st.lang)
+	if unwrapped == nil {
+		return tfTargetedNumber{}, tfTargetedUnresolved
+	}
+	if unwrapped.HasError() {
+		return tfTargetedNumber{}, tfTargetedAmbiguous
+	}
+	if nv, ok := hclEvalTargetedRat(unwrapped, st.lang, st.src, 0); ok {
+		return nv, tfTargetedResolved
+	}
+	node, remSteps, status := st.resolveNode(expr, nil, depth)
+	if status != tfTargetedResolved {
+		return tfTargetedNumber{}, status
+	}
+	if len(remSteps) > 0 || node == nil {
+		return tfTargetedNumber{}, tfTargetedUnresolved
+	}
+	if nv, ok := hclEvalTargetedRat(node, st.lang, st.src, 0); ok {
+		return nv, tfTargetedResolved
+	}
+	return tfTargetedNumber{}, tfTargetedUnresolved
+}
+
+func (st *tfTargetedEvalState) evalInt(expr *gotreesitter.Node, depth int) (int, tfTargetedEvalStatus) {
+	nv, status := st.evalNumber(expr, depth)
+	if status != tfTargetedResolved {
+		return 0, status
+	}
+	iv, ok := tfTargetedNumberToExactInt(nv)
+	if !ok {
+		return 0, tfTargetedNotFound
+	}
+	return iv, tfTargetedResolved
 }
 
 func (st *tfTargetedEvalState) evalBool(expr *gotreesitter.Node, depth int) (bool, tfTargetedEvalStatus) {
@@ -3340,15 +3708,18 @@ func (st *tfTargetedEvalState) evalScalarAsString(expr *gotreesitter.Node, depth
 	if s, stS := st.evalString(expr, nil, depth); stS != tfTargetedUnresolved {
 		return s, stS
 	}
-	if iv, stI := st.evalInt(expr, depth); stI == tfTargetedResolved {
-		return strconv.Itoa(iv), tfTargetedResolved
-	} else if stI == tfTargetedAmbiguous {
-		return "", tfTargetedAmbiguous
+	if nv, stN := st.evalNumber(expr, depth); stN == tfTargetedResolved {
+		if formatted, ok := formatTFTargetedNumber(nv); ok {
+			return formatted, tfTargetedResolved
+		}
+		return "", tfTargetedUnresolved
+	} else if stN == tfTargetedAmbiguous || stN == tfTargetedNotFound {
+		return "", stN
 	}
 	if bv, stB := st.evalBool(expr, depth); stB == tfTargetedResolved {
 		return strconv.FormatBool(bv), tfTargetedResolved
-	} else if stB == tfTargetedAmbiguous {
-		return "", tfTargetedAmbiguous
+	} else if stB == tfTargetedAmbiguous || stB == tfTargetedNotFound {
+		return "", stB
 	}
 	return "", tfTargetedUnresolved
 }
@@ -3386,121 +3757,109 @@ func (st *tfTargetedEvalState) evalTemplateString(n *gotreesitter.Node, depth in
 	}
 	var out strings.Builder
 	if !isHeredoc {
-		var startNode, endNode *gotreesitter.Node
-		var interps []*gotreesitter.Node
-		for i := 0; i < tmpl.ChildCount(); i++ {
-			ch := tmpl.Child(i)
-			switch ch.Type(st.lang) {
-			case "quoted_template_start":
-				startNode = ch
-			case "quoted_template_end":
-				endNode = ch
-			case "template_literal":
+		parts, ok := hclQuotedTemplateParts(tmpl, st.lang, st.src)
+		if !ok {
+			return "", tfTargetedAmbiguous, true
+		}
+		for idx, part := range parts {
+			if part.node == nil {
+				if len(part.rawLit) > maxTargetedStrLen*10+16 {
+					return "", tfTargetedUnresolved, true
+				}
+				chunk, unescOK := hclUnescapeQuoted(part.rawLit)
+				if !unescOK {
+					return "", tfTargetedAmbiguous, true
+				}
+				chunk = hclApplyQuotedPartStripMarkers(chunk, parts, idx, st.lang, st.src)
+				if out.Len()+len(chunk) > maxTargetedStrLen {
+					return "", tfTargetedUnresolved, true
+				}
+				out.WriteString(chunk)
+				continue
+			}
+			switch part.node.Type(st.lang) {
 			case "template_interpolation":
-				interps = append(interps, ch)
+				innerExpr := hclTemplateInterpExpr(part.node, st.lang)
+				if innerExpr == nil {
+					return "", tfTargetedAmbiguous, true
+				}
+				partVal, partSt := st.evalScalarAsString(innerExpr, depth+1)
+				if partSt != tfTargetedResolved {
+					return "", partSt, true
+				}
+				if out.Len()+len(partVal) > maxTargetedStrLen {
+					return "", tfTargetedUnresolved, true
+				}
+				out.WriteString(partVal)
 			case "template_directive":
 				return "", tfTargetedUnresolved, true
 			default:
-				if ch.IsError() || ch.HasError() {
+				if part.node.IsError() || part.node.HasError() {
 					return "", tfTargetedAmbiguous, true
 				}
 			}
 		}
-		if startNode == nil || endNode == nil || startNode.EndByte() > endNode.StartByte() || int(endNode.StartByte()) > len(st.src) {
-			return "", tfTargetedAmbiguous, true
-		}
-		appendQuotedLit := func(startByte, endByte uint32) tfTargetedEvalStatus {
-			if endByte <= startByte {
-				return tfTargetedResolved
-			}
-			if int(endByte-startByte) > maxTargetedStrLen*10+16 {
-				return tfTargetedUnresolved
-			}
-			chunk, ok := hclUnescapeQuoted(string(st.src[startByte:endByte]))
-			if !ok {
-				return tfTargetedAmbiguous
-			}
-			if out.Len()+len(chunk) > maxTargetedStrLen {
-				return tfTargetedUnresolved
-			}
-			out.WriteString(chunk)
-			return tfTargetedResolved
-		}
-		cursor := startNode.EndByte()
-		for _, interp := range interps {
-			if interp.StartByte() < cursor || interp.EndByte() > endNode.StartByte() {
-				return "", tfTargetedAmbiguous, true
-			}
-			if litSt := appendQuotedLit(cursor, interp.StartByte()); litSt != tfTargetedResolved {
-				return "", litSt, true
-			}
-			innerExpr := hclTemplateInterpExpr(interp, st.lang)
-			if innerExpr == nil {
-				return "", tfTargetedAmbiguous, true
-			}
-			part, partSt := st.evalScalarAsString(innerExpr, depth+1)
-			if partSt != tfTargetedResolved {
-				return "", partSt, true
-			}
-			if out.Len()+len(part) > maxTargetedStrLen {
-				return "", tfTargetedUnresolved, true
-			}
-			out.WriteString(part)
-			cursor = interp.EndByte()
-		}
-		if litSt := appendQuotedLit(cursor, endNode.StartByte()); litSt != tfTargetedResolved {
-			return "", litSt, true
-		}
 		return out.String(), tfTargetedResolved, true
 	}
 
-	stripIndent := false
-	for i := 0; i < tmpl.ChildCount(); i++ {
-		ch := tmpl.Child(i)
-		switch ch.Type(st.lang) {
-		case "quoted_template_start", "quoted_template_end", "heredoc_identifier":
-		case "heredoc_start":
-			if strings.HasPrefix(strings.TrimSpace(ch.Text(st.src)), "<<-") {
-				stripIndent = true
+	bodyStart, bodyEnd, inner, indented, spanOK := hclHeredocBodySpan(tmpl, st.lang, st.src)
+	if !spanOK {
+		return "", tfTargetedAmbiguous, true
+	}
+	if int(bodyEnd-bodyStart) > maxTargetedStrLen*2+16 {
+		return "", tfTargetedUnresolved, true
+	}
+	parts, partsOK := hclQuotedSpanParts(bodyStart, bodyEnd, inner, st.lang, st.src)
+	if !partsOK {
+		return "", tfTargetedAmbiguous, true
+	}
+	minIndent := 0
+	if indented {
+		budget := newHCLTemplateRenderBudget()
+		var minOK bool
+		minIndent, minOK = hclHeredocMinIndent(bodyStart, bodyEnd, inner, st.lang, st.src, budget)
+		if !minOK || budget.exhausted {
+			return "", tfTargetedUnresolved, true
+		}
+	}
+	atLineStart := true
+	for idx, part := range parts {
+		if part.node == nil {
+			chunk := hclPrepareHeredocPartChunk(parts, idx, false, false, st.lang, st.src)
+			if minIndent > 0 {
+				followedByNonLit := idx+1 < len(parts) && parts[idx+1].node != nil
+				chunk, atLineStart = hclStripHeredocChunkIndent(chunk, minIndent, atLineStart, followedByNonLit)
 			}
-		case "template_literal":
-			if ch.EndByte() > ch.StartByte() && int(ch.EndByte()-ch.StartByte()) > maxTargetedStrLen*2+16 {
-				return "", tfTargetedUnresolved, true
-			}
-			chunk := hclUnescapeHeredocChunk(ch.Text(st.src))
 			if out.Len()+len(chunk) > maxTargetedStrLen {
 				return "", tfTargetedUnresolved, true
 			}
 			out.WriteString(chunk)
+			continue
+		}
+		atLineStart = false
+		switch part.node.Type(st.lang) {
 		case "template_interpolation":
-			innerExpr := hclTemplateInterpExpr(ch, st.lang)
+			innerExpr := hclTemplateInterpExpr(part.node, st.lang)
 			if innerExpr == nil {
 				return "", tfTargetedAmbiguous, true
 			}
-			part, partSt := st.evalScalarAsString(innerExpr, depth+1)
+			partVal, partSt := st.evalScalarAsString(innerExpr, depth+1)
 			if partSt != tfTargetedResolved {
 				return "", partSt, true
 			}
-			if out.Len()+len(part) > maxTargetedStrLen {
+			if out.Len()+len(partVal) > maxTargetedStrLen {
 				return "", tfTargetedUnresolved, true
 			}
-			out.WriteString(part)
+			out.WriteString(partVal)
 		case "template_directive":
 			return "", tfTargetedUnresolved, true
 		default:
-			if ch.IsError() || ch.HasError() {
+			if part.node.IsError() || part.node.HasError() {
 				return "", tfTargetedAmbiguous, true
 			}
 		}
 	}
-	res := out.String()
-	if stripIndent {
-		res = hclStripHeredocIndent(res)
-	}
-	if len(res) > maxTargetedStrLen {
-		return "", tfTargetedUnresolved, true
-	}
-	return res, tfTargetedResolved, true
+	return out.String(), tfTargetedResolved, true
 }
 
 func (st *tfTargetedEvalState) evalFormatCall(args []*gotreesitter.Node, depth int) (string, tfTargetedEvalStatus) {
@@ -3703,9 +4062,156 @@ func hclTargetedTitle(s string) string {
 	return out.String()
 }
 
-func hclTargetedSubstr(s string, offset, length int) string {
+type graphemeBreakProp uint8
+
+const (
+	gbOther graphemeBreakProp = iota
+	gbCR
+	gbLF
+	gbControl
+	gbExtend
+	gbZWJ
+	gbRegionalIndicator
+	gbPrepend
+	gbSpacingMark
+	gbL
+	gbV
+	gbT
+	gbLV
+	gbLVT
+	gbExtendedPictographic
+)
+
+func classifyGraphemeBreakProp(r rune) graphemeBreakProp {
+	switch {
+	case r == '\r':
+		return gbCR
+	case r == '\n':
+		return gbLF
+	case r == 0x200D:
+		return gbZWJ
+	case r >= 0x1F1E6 && r <= 0x1F1FF:
+		return gbRegionalIndicator
+	case r == 0x200C,
+		r >= 0xFE00 && r <= 0xFE0F,
+		r >= 0xE0100 && r <= 0xE01EF,
+		r >= 0x1F3FB && r <= 0x1F3FF,
+		r >= 0xE0020 && r <= 0xE007F:
+		return gbExtend
+	case r == 0x0600, r == 0x0601, r == 0x0602, r == 0x0603, r == 0x0604, r == 0x0605,
+		r == 0x06DD, r == 0x070F, r == 0x0890, r == 0x0891, r == 0x08E2, r == 0x0D4E,
+		r == 0x110BD, r == 0x110CD, r == 0x111C2, r == 0x111C3, r == 0x1193F, r == 0x11941,
+		r == 0x11A3A, r == 0x11A84, r == 0x11A85, r == 0x11A86, r == 0x11A87, r == 0x11A88,
+		r == 0x11A89, r == 0x11D46, r == 0x11F02:
+		return gbPrepend
+	case (r >= 0x1100 && r <= 0x115F) || (r >= 0xA960 && r <= 0xA97C):
+		return gbL
+	case (r >= 0x1160 && r <= 0x11A7) || (r >= 0xD7B0 && r <= 0xD7C6):
+		return gbV
+	case (r >= 0x11A8 && r <= 0x11FF) || (r >= 0xD7CB && r <= 0xD7FB):
+		return gbT
+	case r >= 0xAC00 && r <= 0xD7A3:
+		if (r-0xAC00)%28 == 0 {
+			return gbLV
+		}
+		return gbLVT
+	case r == 0x00AD, r == 0x180E, r == 0x200B, r == 0x200E, r == 0x200F,
+		r >= 0x2028 && r <= 0x202E, r >= 0x2060 && r <= 0x206F, r == 0xFEFF,
+		r >= 0xFFF0 && r <= 0xFFFB, unicode.Is(unicode.Cc, r):
+		return gbControl
+	case unicode.Is(unicode.Mn, r), unicode.Is(unicode.Me, r):
+		return gbExtend
+	case unicode.Is(unicode.Mc, r):
+		return gbSpacingMark
+	case r == 0x00A9, r == 0x00AE, r == 0x203C, r == 0x2049, r == 0x2122, r == 0x2139,
+		r >= 0x2194 && r <= 0x2199, r == 0x21A9, r == 0x21AA, r >= 0x231A && r <= 0x23FF,
+		r >= 0x24C2 && r <= 0x24C2, r >= 0x25AA && r <= 0x25FE,
+		r >= 0x2600 && r <= 0x27BF, r >= 0x2934 && r <= 0x2935,
+		r >= 0x2B05 && r <= 0x2B55, r == 0x3030, r == 0x303D, r == 0x3297, r == 0x3299,
+		r >= 0x1F000 && r <= 0x1FAFF:
+		return gbExtendedPictographic
+	default:
+		return gbOther
+	}
+}
+
+func splitUnicodeGraphemeClusters(s string) []string {
+	if s == "" {
+		return nil
+	}
 	runes := []rune(s)
-	n := len(runes)
+	props := make([]graphemeBreakProp, len(runes))
+	for i, r := range runes {
+		props[i] = classifyGraphemeBreakProp(r)
+	}
+	var clusters []string
+	start := 0
+	riCount := 0
+	if props[0] == gbRegionalIndicator {
+		riCount = 1
+	}
+	// Tracks GB11 state: Extended_Pictographic Extend* ZWJ seen immediately before current position.
+	picState := 0 // 0=none, 1=pic/ext, 2=pic/ext+zwj
+	if props[0] == gbExtendedPictographic {
+		picState = 1
+	}
+	for i := 1; i < len(runes); i++ {
+		prev := props[i-1]
+		cur := props[i]
+		keep := false
+		switch {
+		case prev == gbCR && cur == gbLF: // GB3
+			keep = true
+		case prev == gbControl || prev == gbCR || prev == gbLF: // GB4
+			keep = false
+		case cur == gbControl || cur == gbCR || cur == gbLF: // GB5
+			keep = false
+		case prev == gbL && (cur == gbL || cur == gbV || cur == gbLV || cur == gbLVT): // GB6
+			keep = true
+		case (prev == gbLV || prev == gbV) && (cur == gbV || cur == gbT): // GB7
+			keep = true
+		case (prev == gbLVT || prev == gbT) && cur == gbT: // GB8
+			keep = true
+		case cur == gbExtend || cur == gbZWJ || cur == gbSpacingMark: // GB9, GB9a
+			keep = true
+		case prev == gbPrepend: // GB9b
+			keep = true
+		case picState == 2 && cur == gbExtendedPictographic: // GB11
+			keep = true
+		case prev == gbRegionalIndicator && cur == gbRegionalIndicator && riCount%2 == 1: // GB12, GB13
+			keep = true
+		}
+		if !keep {
+			clusters = append(clusters, string(runes[start:i]))
+			start = i
+		}
+		if cur == gbRegionalIndicator {
+			if keep && prev == gbRegionalIndicator {
+				riCount++
+			} else {
+				riCount = 1
+			}
+		} else {
+			riCount = 0
+		}
+		switch {
+		case cur == gbExtendedPictographic:
+			picState = 1
+		case picState == 1 && cur == gbExtend:
+			picState = 1
+		case picState == 1 && cur == gbZWJ:
+			picState = 2
+		default:
+			picState = 0
+		}
+	}
+	clusters = append(clusters, string(runes[start:]))
+	return clusters
+}
+
+func hclTargetedSubstr(s string, offset, length int) string {
+	clusters := splitUnicodeGraphemeClusters(norm.NFC.String(s))
+	n := len(clusters)
 	if offset < 0 {
 		offset = n + offset
 		if offset < 0 {
@@ -3716,13 +4222,13 @@ func hclTargetedSubstr(s string, offset, length int) string {
 		return ""
 	}
 	if length < 0 {
-		return string(runes[offset:])
+		return strings.Join(clusters[offset:], "")
 	}
 	end := offset + length
 	if end > n || end < offset {
 		end = n
 	}
-	return string(runes[offset:end])
+	return strings.Join(clusters[offset:end], "")
 }
 
 func (st *tfTargetedEvalState) evalString(expr *gotreesitter.Node, steps []tfTargetedStep, depth int) (string, tfTargetedEvalStatus) {
@@ -3769,7 +4275,9 @@ func (st *tfTargetedEvalState) evalString(expr *gotreesitter.Node, steps []tfTar
 					// In Terraform `try(null, ...)` succeeds with `null` (not EGRESS).
 					return "", tfTargetedAmbiguous
 				}
+				st.inTry++
 				val, argSt := st.evalString(arg, remSteps, depth+1)
+				st.inTry--
 				switch argSt {
 				case tfTargetedResolved:
 					return val, tfTargetedResolved
