@@ -340,38 +340,28 @@ func collectPendingVerifyCommands(step plan.Step) []CheckResult {
 			continue
 		}
 		if cmdStr == "latis verify" || strings.HasPrefix(cmdStr, "latis verify ") {
-			fields, parseErr := splitCommandArgs(cmdStr)
-			if parseErr != nil {
-				pending("latis-verify", cmdStr)
-				continue
-			}
-			hasSpecific := false
-			for i := 2; i < len(fields); i++ {
-				switch fields[i] {
-				case "--loopback":
-					hasSpecific = true
+			for _, act := range parseLatisVerifyCmd(cmdStr) {
+				switch act.kind {
+				case latisVerifyActionLoopback:
 					sawLoopback = true
-					pending("latis-verify-loopback", "latis verify --loopback")
-				case "--sshd-config":
-					hasSpecific = true
-					if i+1 >= len(fields) || strings.HasPrefix(fields[i+1], "-") {
-						pending("latis-verify-sshd", cmdStr)
+					pending(act.name, act.cmdLabel)
+				case latisVerifyActionSSHD:
+					if checkedSSHD[act.normPath] {
 						continue
 					}
-					i++
-					for _, rel := range strings.Split(fields[i], ",") {
-						rel = strings.TrimSpace(rel)
-						if rel == "" {
-							continue
-						}
-						norm := filepath.ToSlash(rel)
-						checkedSSHD[norm] = true
-						pending("latis-verify-sshd", "sshd -T -f "+norm)
-					}
+					checkedSSHD[act.normPath] = true
+					pending(act.name, act.cmdLabel)
+				case latisVerifyActionError:
+					checks = append(checks, CheckResult{
+						Name:           act.name,
+						Command:        act.cmdLabel,
+						Passed:         false,
+						Outcome:        model.OutcomeFailed,
+						FailureCode:    model.FailureVerifyCmdFailed,
+						EvidenceMethod: model.MethodWorkingDirCommand,
+						Error:          act.errMsg,
+					})
 				}
-			}
-			if !hasSpecific {
-				pending("latis-verify", cmdStr)
 			}
 			continue
 		}
@@ -411,7 +401,7 @@ func collectPendingVerifyCommands(step plan.Step) []CheckResult {
 	}
 	if step.ID == "w2-ssh-kex" || step.ID == "w3-ssh-auth" || slices.Contains(step.Rules, policy.RuleSSHKEX) || slices.Contains(step.Rules, policy.RuleSSHAuth) {
 		for _, f := range step.Files {
-			norm := filepath.ToSlash(f)
+			norm := normalizeSSHDCheckKey(f)
 			if strings.Contains(strings.ToLower(path.Base(norm)), "sshd_config") && !checkedSSHD[norm] {
 				checkedSSHD[norm] = true
 				pending("sshd-effective-config", "sshd -T -f "+norm)
@@ -511,7 +501,7 @@ func runStepVerifyCommands(ctx context.Context, repoRoot string, step plan.Step,
 	// for SSH KEX and SSH auth steps even when a custom plan omits verify_cmds.
 	if step.ID == "w2-ssh-kex" || step.ID == "w3-ssh-auth" || slices.Contains(step.Rules, policy.RuleSSHKEX) || slices.Contains(step.Rules, policy.RuleSSHAuth) {
 		for _, f := range step.Files {
-			norm := filepath.ToSlash(f)
+			norm := normalizeSSHDCheckKey(f)
 			if strings.Contains(strings.ToLower(path.Base(norm)), "sshd_config") && !checkedSSHD[norm] {
 				checkedSSHD[norm] = true
 				record(verifySSHDConfigCheckAtTree(ctx, repoRoot, norm, step, pol, headTreeSHA))

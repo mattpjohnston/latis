@@ -222,7 +222,7 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 			Rules:      opts.Rules,
 		}
 		if len(opts.Targets) > 0 {
-			step.Files = resolveTargetPatternsAtTrees(ctx, opts.RepoRoot, baseSHA, headCommitSHA, changes, opts.Targets)
+			step.Files = resolveTargetPatternsForChanges(changes, opts.Targets)
 		} else {
 			for _, ch := range changes {
 				if !strings.HasPrefix(ch.Status, "D") {
@@ -231,7 +231,7 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 			}
 		}
 	} else if len(opts.Targets) > 0 {
-		step.Files = resolveTargetPatternsAtTrees(ctx, opts.RepoRoot, baseSHA, headCommitSHA, changes, opts.Targets)
+		step.Files = resolveTargetPatternsForChanges(changes, opts.Targets)
 	}
 	if len(opts.Rules) > 0 && hasStep {
 		step.Rules = opts.Rules
@@ -327,32 +327,48 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 	}, nil
 }
 
-func resolveTargetPatternsAtTrees(ctx context.Context, repoRoot, baseSHA, headCommitSHA string, changes []gitFileChange, rawTargets []string) []string {
-	patterns := normalizeTargets(rawTargets)
+func parseVerifyTargetTokens(raw []string) []string {
+	out := []string{}
+	for _, item := range raw {
+		for _, tok := range strings.Split(item, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			slash := filepath.ToSlash(tok)
+			trailingSlash := strings.HasSuffix(slash, "/")
+			cleaned := path.Clean(slash)
+			if cleaned == "." {
+				out = append(out, ".")
+				continue
+			}
+			if trailingSlash && !strings.HasSuffix(cleaned, "/") {
+				out = append(out, cleaned+"/")
+				continue
+			}
+			out = append(out, cleaned)
+		}
+	}
+	return out
+}
+
+func resolveTargetPatternsForChanges(changes []gitFileChange, rawTargets []string) []string {
+	patterns := parseVerifyTargetTokens(rawTargets)
 	if len(patterns) == 0 {
 		return nil
 	}
 	seen := map[string]bool{}
 	var candidates []string
-	addCand := func(p string) {
-		norm := strings.TrimPrefix(filepath.ToSlash(p), "./")
+	for _, ch := range changes {
+		if strings.HasPrefix(ch.Status, "D") {
+			continue
+		}
+		norm := strings.TrimPrefix(filepath.ToSlash(ch.Path), "./")
 		if norm == "" || seen[norm] {
-			return
+			continue
 		}
 		seen[norm] = true
 		candidates = append(candidates, norm)
-	}
-	for _, ch := range changes {
-		if !strings.HasPrefix(ch.Status, "D") {
-			addCand(ch.Path)
-		}
-	}
-	for _, rev := range []string{baseSHA, headCommitSHA} {
-		if paths, err := gitutil.NewSSHTree(ctx, repoRoot, rev).ListPaths(); err == nil {
-			for _, p := range paths {
-				addCand(p)
-			}
-		}
 	}
 
 	resolved := []string{}
@@ -365,26 +381,53 @@ func resolveTargetPatternsAtTrees(ctx context.Context, repoRoot, baseSHA, headCo
 		resolved = append(resolved, p)
 	}
 	for _, pat := range patterns {
-		matchedAny := false
+		if pat == "." {
+			if len(candidates) == 0 {
+				addRes(".")
+				continue
+			}
+			for _, cand := range candidates {
+				addRes(cand)
+			}
+			continue
+		}
+		dirOnly := strings.HasSuffix(pat, "/")
 		trimmed := strings.TrimSuffix(pat, "/")
+		hasGlob := strings.ContainsAny(pat, "*?[")
+		hasSlash := strings.Contains(pat, "/")
+		matchedAny := false
 		for _, cand := range candidates {
-			if cand == trimmed || strings.HasPrefix(cand, trimmed+"/") {
-				addRes(cand)
-				matchedAny = true
-				continue
-			}
-			if ok, _ := path.Match(pat, cand); ok {
-				addRes(cand)
-				matchedAny = true
-				continue
-			}
-			if ok, _ := path.Match(pat, path.Base(cand)); ok {
-				addRes(cand)
-				matchedAny = true
+			switch {
+			case dirOnly:
+				if strings.HasPrefix(cand, trimmed+"/") {
+					addRes(cand)
+					matchedAny = true
+				}
+			case !hasGlob:
+				if cand == trimmed || strings.HasPrefix(cand, trimmed+"/") {
+					addRes(cand)
+					matchedAny = true
+				}
+			default:
+				if ok, _ := path.Match(pat, cand); ok {
+					addRes(cand)
+					matchedAny = true
+					continue
+				}
+				if !hasSlash {
+					if ok, _ := path.Match(pat, path.Base(cand)); ok {
+						addRes(cand)
+						matchedAny = true
+					}
+				}
 			}
 		}
 		if !matchedAny {
-			addRes(pat)
+			if trimmed != "" {
+				addRes(trimmed)
+			} else {
+				addRes(pat)
+			}
 		}
 	}
 	sort.Strings(resolved)

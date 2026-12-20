@@ -17,5 +17,8 @@ if git diff --cached --quiet; then
   exit 0
 fi
 
+# Evaluate immutable Git objects only (HEAD..staged tree).
+# Waiver trust policy: only waivers already committed in HEAD:.latis/feedback.json
+# are trusted; unstaged local edits and unreviewed self-staged waivers are ignored.
 STAGED_TREE="$(git write-tree)"
 latis diff . --range "HEAD..${STAGED_TREE}" __LATIS_DIFF_FLAGS__

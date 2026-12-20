@@ -2,6 +2,7 @@ package fleet_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -13,6 +14,28 @@ import (
 	"github.com/mattpjohnston/latis/internal/migrate"
 	"github.com/mattpjohnston/latis/internal/model"
 )
+
+type hardenNginxRunner struct{}
+
+func (hardenNginxRunner) Name() string { return "stub-harden" }
+
+func (hardenNginxRunner) Run(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+	good := `http {
+  limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
+  server {
+    listen 80;
+    location / {
+      limit_req zone=api burst=20 nodelay;
+      proxy_pass http://127.0.0.1:8080;
+    }
+  }
+}
+`
+	if err := os.WriteFile(filepath.Join(req.RepoRoot, "nginx.conf"), []byte(good), 0o600); err != nil {
+		return migrate.AgentResponse{}, err
+	}
+	return migrate.AgentResponse{Output: "hardened nginx.conf"}, nil
+}
 
 func TestFleetEventsShareMonotonicSequenceAcrossNestedMigrate(t *testing.T) {
 	makeRepo := func(name string) string {
@@ -93,5 +116,101 @@ func TestFleetEventsShareMonotonicSequenceAcrossNestedMigrate(t *testing.T) {
 	if !sawFleetStart || !sawFleetEnd || !sawNestedMigrate {
 		t.Fatalf("missing expected fleet/nested lifecycle events (fleetStart=%v fleetEnd=%v nested=%v):\n%s",
 			sawFleetStart, sawFleetEnd, sawNestedMigrate, evBuf.String())
+	}
+}
+
+func TestFleetEventsPairInstallGateLifecycleEvents(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "repo-gate")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "nginx.conf"), []byte("http { server { listen 80; location / { proxy_pass http://127.0.0.1:8080; } } }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Latis Test",
+			"GIT_AUTHOR_EMAIL=test@latis.invalid",
+			"GIT_COMMITTER_NAME=Latis Test",
+			"GIT_COMMITTER_EMAIL=test@latis.invalid",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	runGit("add", "nginx.conf")
+	runGit("commit", "-m", "init")
+
+	stateDir := filepath.Join(t.TempDir(), "state")
+	var evBuf bytes.Buffer
+	rep, err := fleet.Run(t.Context(), fleet.Options{
+		RepoPaths:   []string{dir},
+		StateDir:    stateDir,
+		Pack:        model.PackHardening,
+		BaseBranch:  "main",
+		Migrate:     true,
+		InstallGate: true,
+		Runner:      hardenNginxRunner{},
+		EventWriter: &evBuf,
+		RunID:       "fleet-gate-pair-test",
+	})
+	if err != nil {
+		t.Fatalf("fleet.Run with InstallGate: %v", err)
+	}
+	if rep.HasFailures() {
+		t.Fatalf("unexpected fleet failures: %+v", rep)
+	}
+
+	lines := strings.Split(strings.TrimSpace(evBuf.String()), "\n")
+	prevSeq := 0
+	openRuns := map[string]int{}
+	sawInstallGateStart := false
+	sawInstallGateEnd := false
+	for _, line := range lines {
+		var ev migrate.Event
+		if uErr := json.Unmarshal([]byte(line), &ev); uErr != nil {
+			t.Fatalf("invalid NDJSON event %q: %v", line, uErr)
+		}
+		if ev.Seq <= prevSeq {
+			t.Fatalf("event sequence restarted or repeated: got seq=%d after prev=%d (line=%s)", ev.Seq, prevSeq, line)
+		}
+		prevSeq = ev.Seq
+		payload, _ := ev.Payload.(map[string]any)
+		scope, _ := payload["scope"].(string)
+		nested, _ := payload["nested"].(bool)
+		key := scope + "|" + ev.Repo
+		if nested {
+			key += "|nested"
+		}
+		switch ev.Event {
+		case migrate.EventRunStarted:
+			openRuns[key]++
+			if scope == "migrate" && nested && payload["install_gate_only"] == true {
+				sawInstallGateStart = true
+			}
+		case migrate.EventRunCompleted:
+			if openRuns[key] <= 0 {
+				t.Fatalf("unpaired run_completed without matching run_started for %q:\n%s", key, evBuf.String())
+			}
+			openRuns[key]--
+			if scope == "migrate" && nested && payload["status"] == "ok" && sawInstallGateStart {
+				sawInstallGateEnd = true
+			}
+		default:
+			// Ignore step-level events for run lifecycle pairing.
+		}
+	}
+	for k, n := range openRuns {
+		if n != 0 {
+			t.Fatalf("unclosed run_started count %d for %q:\n%s", n, k, evBuf.String())
+		}
+	}
+	if !sawInstallGateStart || !sawInstallGateEnd {
+		t.Fatalf("expected paired nested install_gate_only run_started/run_completed (start=%v end=%v):\n%s",
+			sawInstallGateStart, sawInstallGateEnd, evBuf.String())
 	}
 }

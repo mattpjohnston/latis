@@ -265,6 +265,7 @@ type Options struct {
 	ChallengerCmd     string
 	ChallengerModel   string
 	PromptFile        string
+	ReportPath        string
 	FailFast          bool
 	Version           string
 	Progress          io.Writer

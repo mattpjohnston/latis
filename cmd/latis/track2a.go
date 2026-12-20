@@ -43,6 +43,63 @@ func configureEventOutput(eventsFmt, eventsFile string, dryRun bool) (progress i
 	return progress, nil, false, cleanup, nil
 }
 
+func detectNDJSONStderrMode(fs *flag.FlagSet, args []string) bool {
+	type boolFlag interface {
+		IsBoolFlag() bool
+	}
+	var eventsFmt, eventsFile string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			continue
+		}
+		name := strings.TrimPrefix(arg, "-")
+		name = strings.TrimPrefix(name, "-")
+		if name == "" {
+			continue
+		}
+		val := ""
+		hasEq := false
+		if eqIdx := strings.IndexByte(name, '='); eqIdx >= 0 {
+			val = name[eqIdx+1:]
+			name = name[:eqIdx]
+			hasEq = true
+		}
+		f := fs.Lookup(name)
+		if !hasEq && f != nil {
+			isBool := false
+			if bf, ok := f.Value.(boolFlag); ok && bf.IsBoolFlag() {
+				isBool = true
+			}
+			if !isBool && i+1 < len(args) {
+				i++
+				val = args[i]
+			}
+		}
+		switch name {
+		case "events":
+			eventsFmt = val
+		case "events-file":
+			eventsFile = val
+		}
+	}
+	return strings.EqualFold(strings.TrimSpace(eventsFmt), "ndjson") && strings.TrimSpace(eventsFile) == ""
+}
+
+func emitCLIErrorEvent(emitter *migrate.EventEmitter, scope string, err error) {
+	if emitter == nil {
+		emitter = migrate.NewEventEmitter(os.Stderr, "")
+	}
+	emitter.Emit(migrate.EventRunCompleted, "", "", 0, map[string]any{
+		"scope":  scope,
+		"status": "error",
+		"error":  err.Error(),
+	})
+}
+
 func runVerifyStep(ctx context.Context, args []string) (int, error) {
 	fs := flag.NewFlagSet("verify-step", flag.ContinueOnError)
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")

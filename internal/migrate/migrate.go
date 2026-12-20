@@ -27,9 +27,19 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	if emitter == nil {
 		emitter = NewEventEmitter(opts.EventWriter, opts.RunID)
 	}
-	started := false
 	defer func() {
-		if !started && emitter == nil {
+		if runErr == nil && report != nil && strings.TrimSpace(opts.ReportPath) != "" {
+			b, marshalErr := json.MarshalIndent(report, "", "  ")
+			if marshalErr != nil {
+				runErr = fmt.Errorf("marshal migration report: %w", marshalErr)
+			} else {
+				b = append(b, '\n')
+				if writeErr := os.WriteFile(opts.ReportPath, b, 0o600); writeErr != nil {
+					runErr = writeErr
+				}
+			}
+		}
+		if emitter == nil {
 			return
 		}
 		status := "ok"
@@ -114,6 +124,16 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			Runner:     "none",
 			Steps:      []StepReport{},
 		}
+		emitter.Emit(EventRunStarted, opts.RepoRoot, "", 0, map[string]any{
+			"scope":             "migrate",
+			"nested":            opts.Nested,
+			"policy":            report.Policy,
+			"pack":              report.Pack,
+			"base_branch":       report.BaseBranch,
+			"dry_run":           report.DryRun,
+			"install_gate_only": true,
+			"step_count":        0,
+		})
 		if opts.DryRun {
 			report.Runner = "dry-run"
 			report.ElapsedMS = elapsedMS(start)
@@ -193,7 +213,6 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	if challengerRunner != nil {
 		report.Challenger = challengerRunner.Name()
 	}
-	started = true
 	emitter.Emit(EventRunStarted, opts.RepoRoot, "", 0, map[string]any{
 		"scope":       "migrate",
 		"nested":      opts.Nested,

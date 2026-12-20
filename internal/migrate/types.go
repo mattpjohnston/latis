@@ -107,6 +107,7 @@ type Options struct {
 	ChallengerCmd   string
 	ChallengerModel string
 	PromptFile      string
+	ReportPath      string
 	Progress        io.Writer
 	EventWriter     io.Writer
 	Emitter         *EventEmitter

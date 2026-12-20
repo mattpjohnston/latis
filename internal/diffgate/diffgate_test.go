@@ -5,10 +5,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/mattpjohnston/latis/internal/diffgate"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/scanner"
 )
 
 func TestDiffGateAllFourScenarios(t *testing.T) {
@@ -173,4 +175,86 @@ func TestDiffGateSSHDropInOnlyRegressionFails(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDiffGatePQCFeedbackWaiverTrust(t *testing.T) {
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol.Pack = model.PackPQC
+
+	weakNginx := "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n"
+	var dummyAssets []model.Asset
+	posture, _ := scanner.ScanFileBytes("nginx/site.conf", []byte(weakNginx), pol, &dummyAssets)
+	if len(posture.Findings) == 0 {
+		t.Fatal("expected classical TLS finding in fixture")
+	}
+
+	ledger := &policy.FeedbackLedger{Version: "1"}
+	for _, f := range posture.Findings {
+		if upsertErr := ledger.Upsert(policy.FeedbackEntry{
+			Fingerprint: f.Fingerprint,
+			RuleID:      f.RuleID,
+			File:        f.File,
+			Status:      model.FeedbackFalsePos,
+			Reason:      "test PQC waiver",
+			UpdatedAt:   time.Now().UTC().Format(time.RFC3339),
+		}); upsertErr != nil {
+			t.Fatalf("Upsert feedback: %v", upsertErr)
+		}
+	}
+
+	t.Run("unstaged_and_pr_added_waivers_rejected_while_base_committed_waiver_passes", func(t *testing.T) {
+		r := newGitTestRepo(t)
+		r.write("README.md", "# test\n")
+		r.commitAll("base without waiver")
+
+		r.branch("pr-self-waive")
+		r.write("nginx/site.conf", weakNginx)
+		if saveErr := ledger.Save(r.dir); saveErr != nil {
+			t.Fatalf("Save PR feedback: %v", saveErr)
+		}
+		r.commitAll("add classical TLS with PR self-waiver")
+
+		resPR := evalAndValidate(t, r.dir, "main..pr-self-waive", pol)
+		if resPR.GateStatus != model.GateFail || len(resPR.Regressions) == 0 {
+			t.Fatalf("expected PR-only PQC waiver to be rejected, got %+v", resPR)
+		}
+
+		// Working-tree uncommitted waiver on base checkout MUST also be rejected.
+		r.git("checkout", "main")
+		if saveErr := ledger.Save(r.dir); saveErr != nil {
+			t.Fatalf("Save working-tree feedback: %v", saveErr)
+		}
+		resWorking := evalAndValidate(t, r.dir, "main..pr-self-waive", pol)
+		if resWorking.GateStatus != model.GateFail || len(resWorking.Regressions) == 0 {
+			t.Fatalf("expected unstaged working-tree PQC waiver to be rejected, got %+v", resWorking)
+		}
+
+		// Commit waiver on main (baseRef), then open branch adding waived config -> PASS.
+		r.commitAll("commit trusted base PQC waiver")
+		r.branch("pr-waived-from-base")
+		r.write("nginx/site.conf", weakNginx)
+		r.commitAll("add waived classical TLS")
+
+		resBase := evalAndValidate(t, r.dir, "main..pr-waived-from-base", pol)
+		if resBase.GateStatus != model.GatePass || len(resBase.Regressions) != 0 {
+			t.Fatalf("expected base-ref committed PQC waiver to pass, got %+v", resBase)
+		}
+	})
+
+	t.Run("malformed_base_ref_feedback_ledger_fails_closed", func(t *testing.T) {
+		r := newGitTestRepo(t)
+		r.write(".latis/feedback.json", "{invalid-json")
+		r.commitAll("base with malformed feedback ledger")
+
+		r.branch("pr-change")
+		r.write("README.md", "updated\n")
+		r.commitAll("unrelated edit")
+
+		if _, evalErr := diffgate.EvaluateRange(t.Context(), r.dir, "main..pr-change", pol); evalErr == nil {
+			t.Fatal("expected malformed base-ref .latis/feedback.json to fail closed for PQC pack")
+		}
+	})
 }

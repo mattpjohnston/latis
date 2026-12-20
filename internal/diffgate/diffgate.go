@@ -37,14 +37,6 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 	runPQC := pack.Includes(model.PackPQC)
 	runHardening := pack.Includes(model.PackHardening)
 
-	var pqcLedger *policy.FeedbackLedger
-	if runPQC {
-		pqcLedger, err = policy.LoadFeedback(absRoot)
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	changed, renamedTo, renamedFrom, err := gitChangedFilesWithRenames(ctx, absRoot, baseRef, headRef)
 	if err != nil {
 		return nil, err
@@ -79,12 +71,11 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 		}
 	}
 
-	var hardeningLedger *policy.FeedbackLedger
-	if runHardening {
-		hardeningLedger, err = loadBaseRefFeedbackLedger(baseTree, baseRef)
-		if err != nil {
-			return nil, err
-		}
+	// Trust only waivers already committed in the immutable base ref ledger across
+	// PQC, hardening, and combined packs so unstaged or PR-added self-waivers cannot pass.
+	baseLedger, err := loadBaseRefFeedbackLedger(baseTree, baseRef)
+	if err != nil {
+		return nil, err
 	}
 
 	regressions := []model.Finding{}
@@ -344,7 +335,7 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 				if isSuppressedByHardeningPostureRemoval(removedPillars[rel], f.RuleID) {
 					continue
 				}
-				if baseFPs[f.Fingerprint] || isWaivedInLedger(hardeningLedger, f.Fingerprint, now) {
+				if baseFPs[f.Fingerprint] || isWaivedInLedger(baseLedger, f.Fingerprint, now) {
 					continue
 				}
 				regressions = append(regressions, newHardeningFindingRegression(f))
@@ -356,7 +347,7 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 			if alreadyGatedTLSOrSSH && policy.IsSuppressedByKEXDowngradeGate(f.RuleID, f.Subkind) {
 				continue
 			}
-			if baseFPs[f.Fingerprint] || isWaivedInLedger(pqcLedger, f.Fingerprint, now) {
+			if baseFPs[f.Fingerprint] || isWaivedInLedger(baseLedger, f.Fingerprint, now) {
 				continue
 			}
 			regressions = append(regressions, model.Finding{
@@ -373,7 +364,7 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 	}
 
 	if runHardening {
-		tfRegs, tfErr := evaluateTerraformHardeningDelta(absRoot, changed, renamedTo, renamedFrom, pol, hardeningLedger, now, baseTree, headTree)
+		tfRegs, tfErr := evaluateTerraformHardeningDelta(absRoot, changed, renamedTo, renamedFrom, pol, baseLedger, now, baseTree, headTree)
 		if tfErr != nil {
 			return nil, tfErr
 		}

@@ -425,6 +425,7 @@ func TestRunVerifyStepGlobsTagsProbeAndSSHDedup(t *testing.T) {
 }
 `
 	dir := initTestGitRepo(t, map[string]string{
+		"nginx.conf":      "http { server { listen 80; location / { proxy_pass http://127.0.0.1:8080; } } }\n",
 		"edge/nginx.conf": "http { server { listen 80; location / { proxy_pass http://127.0.0.1:8080; } } }\n",
 		"ssh/sshd_config": "KexAlgorithms curve25519-sha256\n",
 	})
@@ -447,7 +448,7 @@ func TestRunVerifyStepGlobsTagsProbeAndSSHDedup(t *testing.T) {
 	}
 	pol.Pack = model.PackHardening
 
-	// 1. Glob target + annotated tag peeling.
+	// 1. Glob target + annotated tag peeling + literal vs basename + repo-root targets.
 	globRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
 		RepoRoot: dir,
 		Policy:   pol,
@@ -467,25 +468,100 @@ func TestRunVerifyStepGlobsTagsProbeAndSSHDedup(t *testing.T) {
 		t.Fatalf("expected glob target match to pass, got %+v", globRep.Checks)
 	}
 
-	// 2. Live-plan lookup builds plan against baseSHA even when checkout is on fixed branch.
+	// Literal target ./nginx.conf or nginx.conf MUST NOT authorize edge/nginx.conf.
+	for _, literalTarget := range []string{"./nginx.conf", "nginx.conf"} {
+		litRep, litErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: dir,
+			Policy:   pol,
+			BaseRef:  "main",
+			HeadRef:  "fix",
+			Targets:  []string{literalTarget},
+			Rules:    []model.RuleID{policy.RuleHardeningWAF},
+			NoExec:   true,
+		})
+		if litErr != nil {
+			t.Fatalf("literal target %q RunVerifyStep: %v", literalTarget, litErr)
+		}
+		if litRep.Verdict != model.VerifyVerdictFailed {
+			t.Fatalf("expected literal target %q to reject edge/nginx.conf change, got %s (%+v)", literalTarget, litRep.Verdict, litRep.Checks)
+		}
+		sawScopeViolation := false
+		for _, chk := range litRep.Checks {
+			if chk.FailureCode == model.FailureScopeViolation {
+				sawScopeViolation = true
+			}
+		}
+		if !sawScopeViolation {
+			t.Fatalf("expected scope_violation for literal target %q, got %+v", literalTarget, litRep.Checks)
+		}
+	}
+
+	// Repository-root targets (., ./) and dir/glob targets authorize nested edge/nginx.conf.
+	for _, okTarget := range []string{".", "./", "edge/", "*.conf"} {
+		okRep, okErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: dir,
+			Policy:   pol,
+			BaseRef:  "main",
+			HeadRef:  "fix",
+			Targets:  []string{okTarget},
+			Rules:    []model.RuleID{policy.RuleHardeningWAF},
+			NoExec:   true,
+		})
+		if okErr != nil {
+			t.Fatalf("target %q RunVerifyStep: %v", okTarget, okErr)
+		}
+		if okRep.Verdict != model.VerifyVerdictPassed {
+			t.Fatalf("expected target %q to pass on edge/nginx.conf change, got %s (%+v)", okTarget, okRep.Verdict, okRep.Checks)
+		}
+	}
+
+	// 2. Live-plan lookup builds plan against baseSHA even when checkout is on fixed branch,
+	// AND must not prune unrelated moved/prunable worktree registrations.
+	staleWTDir := filepath.Join(t.TempDir(), "unrelated-wt")
+	movedWTDir := filepath.Join(t.TempDir(), "unrelated-wt-moved")
+	if out, wtErr := exec.CommandContext(t.Context(), "git", "-C", dir, "worktree", "add", "--detach", staleWTDir, "main").CombinedOutput(); wtErr != nil {
+		t.Fatalf("add unrelated worktree: %v\n%s", wtErr, string(out))
+	}
+	if mvErr := os.Rename(staleWTDir, movedWTDir); mvErr != nil {
+		t.Fatalf("move unrelated worktree: %v", mvErr)
+	}
+	t.Cleanup(func() {
+		_ = os.RemoveAll(movedWTDir)
+	})
+
 	liveRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
 		RepoRoot: dir,
 		Policy:   pol,
-		StepID:   "w1-hardening-waf",
+		StepID:   "w2-harden-edge",
 		BaseRef:  "main",
 		HeadRef:  "fix",
 		NoExec:   true,
 	})
 	if err != nil {
-		// Step ID may vary across plan revisions; if found verify non-empty checks.
-		if !strings.Contains(err.Error(), "not found") {
-			t.Fatalf("live-plan RunVerifyStep unexpected error: %v", err)
-		}
-	} else if liveRep.StepID != "w1-hardening-waf" {
-		t.Fatalf("unexpected live step report: %+v", liveRep)
+		t.Fatalf("live-plan RunVerifyStep w2-harden-edge: %v", err)
+	}
+	if liveRep.StepID != "w2-harden-edge" {
+		t.Fatalf("expected step ID w2-harden-edge, got %q", liveRep.StepID)
+	}
+	// w2-harden-edge covers both nginx.conf and edge/nginx.conf; edge/nginx.conf was hardened
+	// while root nginx.conf stays unchanged so live-plan lookup succeeded without disappearing.
+	if len(liveRep.Checks) == 0 {
+		t.Fatalf("expected non-empty checks from live-plan lookup: %+v", liveRep)
+	}
+	wtListOut, wtListErr := exec.CommandContext(t.Context(), "git", "-C", dir, "worktree", "list").CombinedOutput()
+	if wtListErr != nil {
+		t.Fatalf("git worktree list: %v\n%s", wtListErr, string(wtListOut))
+	}
+	wtList := string(wtListOut)
+	if !strings.Contains(wtList, staleWTDir) {
+		t.Fatalf("RunVerifyStep pruned unrelated worktree registration %q:\n%s", staleWTDir, wtList)
+	}
+	if strings.Contains(wtList, "latis-verify-base-wt-") || strings.Contains(wtList, "latis-verify-step-wt-") {
+		t.Fatalf("RunVerifyStep leaked temporary worktree registration:\n%s", wtList)
 	}
 
-	// 3. Passive verification retains latis probe obligations and deduplicates explicit --sshd-config.
+	// 3. Passive verification retains latis probe obligations and deduplicates explicit --sshd-config
+	// across repeated CSV paths, ./ prefix, and inferred step files.
 	planObj := plan.Plan{
 		BaseBranch: "main",
 		Pack:       model.PackPQC,
@@ -498,7 +574,8 @@ func TestRunVerifyStepGlobsTagsProbeAndSSHDedup(t *testing.T) {
 			Files:      []string{"ssh/sshd_config"},
 			Rules:      []model.RuleID{policy.RuleSSHKEX},
 			VerifyCmds: []string{
-				"latis verify --sshd-config ssh/sshd_config",
+				"latis verify --sshd-config ssh/sshd_config,ssh/sshd_config",
+				"latis verify --sshd-config ./ssh/sshd_config",
 				"latis probe --discover . --fail-on-error",
 			},
 		}},
@@ -540,17 +617,73 @@ func TestRunVerifyStepGlobsTagsProbeAndSSHDedup(t *testing.T) {
 		t.Fatalf("expected deduplicated 1 sshd check, got %d (checks=%+v)", sshdCount, sshRep.Checks)
 	}
 
-	// 4. Standalone --pack all preserves PackAll semantics (not downgraded to PQC).
+	// Empty --sshd-config "" argument MUST fail in both passive and active modes (never silently pass).
+	emptySSHPlan := plan.Plan{
+		BaseBranch: "main",
+		Pack:       model.PackPQC,
+		Steps: []plan.Step{{
+			ID:         "empty-ssh",
+			Wave:       2,
+			Scope:      plan.ScopeRepoKEX,
+			BaseBranch: "main",
+			Branch:     "fix",
+			Files:      []string{"edge/nginx.conf"},
+			VerifyCmds: []string{`latis verify --sshd-config ""`},
+		}},
+	}
+	emptySSHBytes, _ := json.Marshal(emptySSHPlan)
+	emptySSHFile := filepath.Join(t.TempDir(), "empty-ssh-plan.json")
+	if err = os.WriteFile(emptySSHFile, emptySSHBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, noExec := range []bool{true, false} {
+		emptyRep, emptyErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: dir,
+			Policy:   pqcPol,
+			PlanPath: emptySSHFile,
+			StepID:   "empty-ssh",
+			HeadRef:  "fix",
+			NoExec:   noExec,
+		})
+		if emptyErr != nil {
+			t.Fatalf("empty --sshd-config (noExec=%v) unexpected error: %v", noExec, emptyErr)
+		}
+		if emptyRep.Verdict != model.VerifyVerdictFailed {
+			t.Fatalf("expected empty --sshd-config (noExec=%v) to fail, got %s (%+v)", noExec, emptyRep.Verdict, emptyRep.Checks)
+		}
+	}
+
+	// 4. Standalone --pack all preserves PackAll semantics (real finding-resolution divergence vs --pack pqc).
+	packDir := initTestGitRepo(t, map[string]string{
+		"edge/nginx.conf": "http {\n  server {\n    listen 443 ssl;\n    ssl_protocols TLSv1.2;\n    ssl_ecdh_curve prime256v1;\n    location / { proxy_pass http://127.0.0.1:8080; }\n  }\n}\n",
+	})
+	commitFile(t, packDir, "pqc-only", "edge/nginx.conf", "http {\n  server {\n    listen 443 ssl;\n    ssl_protocols TLSv1.3;\n    ssl_conf_command Groups X25519MLKEM768:X25519;\n    location / { proxy_pass http://127.0.0.1:8080; }\n  }\n}\n", "upgrade TLS only")
+
+	pqcOnlyRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: packDir,
+		Policy:   pqcPol,
+		BaseRef:  "main",
+		HeadRef:  "pqc-only",
+		Targets:  []string{"edge/nginx.conf"},
+		NoExec:   true,
+	})
+	if err != nil {
+		t.Fatalf("pack pqc RunVerifyStep: %v", err)
+	}
+	if pqcOnlyRep.Verdict != model.VerifyVerdictPassed {
+		t.Fatalf("expected --pack pqc to pass when PQC is fixed despite missing WAF/rate-limit, got %s (%+v)", pqcOnlyRep.Verdict, pqcOnlyRep.Checks)
+	}
+
 	allPol, err := policy.Default("")
 	if err != nil {
 		t.Fatal(err)
 	}
 	allPol.Pack = model.PackAll
 	allRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
-		RepoRoot: dir,
+		RepoRoot: packDir,
 		Policy:   allPol,
 		BaseRef:  "main",
-		HeadRef:  "fix",
+		HeadRef:  "pqc-only",
 		Targets:  []string{"edge/nginx.conf"},
 		NoExec:   true,
 	})
@@ -559,5 +692,8 @@ func TestRunVerifyStepGlobsTagsProbeAndSSHDedup(t *testing.T) {
 	}
 	if allRep.Pack != model.PackAll {
 		t.Fatalf("expected PackAll preserved, got %q", allRep.Pack)
+	}
+	if allRep.Verdict != model.VerifyVerdictFailed {
+		t.Fatalf("expected --pack all to fail when hardening defect remains, got %s (%+v)", allRep.Verdict, allRep.Checks)
 	}
 }

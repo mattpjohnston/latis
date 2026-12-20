@@ -243,6 +243,43 @@ func TestMCPOversizedRequestAndResponseTruncation(t *testing.T) {
 	if isErr || truncPayload["truncated"] != true {
 		t.Fatalf("expected truncated response fallback, got err=%v payload=%+v", isErr, truncPayload)
 	}
+
+	// Minimum supported response limit is enforced in NewServer.
+	for _, badLimit := range []int{-1, 1, 16, 17, mcp.MinResponseBytes - 1} {
+		if _, badErr := mcp.NewServer(mcp.Config{RepoRoot: repoDir, MaxResponseBytes: badLimit}); badErr == nil {
+			t.Fatalf("expected NewServer to reject MaxResponseBytes=%d", badLimit)
+		}
+	}
+
+	// At MinResponseBytes (64), both normal and error payloads stay strictly bounded.
+	minSrv, minErr := mcp.NewServer(mcp.Config{RepoRoot: repoDir, MaxResponseBytes: mcp.MinResponseBytes})
+	if minErr != nil {
+		t.Fatalf("expected NewServer to accept MinResponseBytes=%d: %v", mcp.MinResponseBytes, minErr)
+	}
+	longTool := strings.Repeat("x", 200)
+	minReplies := sendRPC(
+		t,
+		minSrv,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"latis_diff","arguments":{"range":"main..fix","pack":"hardening"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"`+longTool+`","arguments":{}}}`,
+	)
+	if len(minReplies) != 2 {
+		t.Fatalf("expected 2 replies from minSrv, got %d", len(minReplies))
+	}
+	for i, reply := range minReplies {
+		res := reply["result"].(map[string]any)
+		raw := res["content"].([]any)[0].(map[string]any)["text"].(string)
+		if len(raw) > mcp.MinResponseBytes {
+			t.Fatalf("reply %d exceeded MinResponseBytes (%d > %d): %s", i, len(raw), mcp.MinResponseBytes, raw)
+		}
+		payload, errFlag := toolJSON(t, reply)
+		if payload["truncated"] != true {
+			t.Fatalf("reply %d expected truncated=true, got %+v", i, payload)
+		}
+		if i == 1 && !errFlag {
+			t.Fatalf("expected oversized error response to preserve isError=true, got %+v", reply)
+		}
+	}
 }
 
 func TestMCPJSONRPC2Conformance(t *testing.T) {

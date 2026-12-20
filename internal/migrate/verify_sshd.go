@@ -17,69 +17,140 @@ import (
 	"github.com/mattpjohnston/latis/internal/verify"
 )
 
-func runLatisVerifyCmd(ctx context.Context, repoRoot, cmdStr string, step plan.Step, pol policy.Policy, headTreeSHA string, checkedSSHD map[string]bool) []CheckResult {
+type latisVerifyActionKind int
+
+const (
+	latisVerifyActionLoopback latisVerifyActionKind = iota
+	latisVerifyActionSSHD
+	latisVerifyActionError
+)
+
+type latisVerifyAction struct {
+	kind     latisVerifyActionKind
+	name     string
+	cmdLabel string
+	rawPath  string
+	normPath string
+	errMsg   string
+}
+
+func normalizeSSHDCheckKey(rel string) string {
+	if safeRel, err := sanitizeRepoRelPath(rel); err == nil {
+		return filepath.ToSlash(safeRel)
+	}
+	return path.Clean(filepath.ToSlash(strings.TrimSpace(rel)))
+}
+
+func parseLatisVerifyCmd(cmdStr string) []latisVerifyAction {
 	fields, parseErr := splitCommandArgs(cmdStr)
 	if parseErr != nil {
-		return []CheckResult{{
-			Name:    "latis-verify",
-			Command: cmdStr,
-			Passed:  false,
-			Error:   fmt.Sprintf("invalid latis verify command: %v", parseErr),
+		return []latisVerifyAction{{
+			kind:     latisVerifyActionError,
+			name:     "latis-verify",
+			cmdLabel: cmdStr,
+			errMsg:   fmt.Sprintf("invalid latis verify command: %v", parseErr),
 		}}
 	}
 
-	results := []CheckResult{}
+	var actions []latisVerifyAction
 	hasSpecific := false
 	for i := 2; i < len(fields); i++ {
-		switch fields[i] {
-		case "--loopback":
+		field := fields[i]
+		switch {
+		case field == "--loopback":
 			hasSpecific = true
-			results = append(results, runLoopbackCheck(ctx))
-		case "--sshd-config":
+			actions = append(actions, latisVerifyAction{
+				kind:     latisVerifyActionLoopback,
+				name:     "latis-verify-loopback",
+				cmdLabel: "latis verify --loopback",
+			})
+		case field == "--sshd-config" || strings.HasPrefix(field, "--sshd-config="):
 			hasSpecific = true
-			if i+1 >= len(fields) || strings.HasPrefix(fields[i+1], "-") {
-				results = append(results, CheckResult{
-					Name:    "latis-verify-sshd",
-					Command: cmdStr,
-					Passed:  false,
-					Error:   "missing path argument for --sshd-config",
-				})
-				continue
+			var rawArg string
+			if strings.HasPrefix(field, "--sshd-config=") {
+				rawArg = strings.TrimPrefix(field, "--sshd-config=")
+			} else {
+				if i+1 >= len(fields) || strings.HasPrefix(fields[i+1], "-") {
+					actions = append(actions, latisVerifyAction{
+						kind:     latisVerifyActionError,
+						name:     "latis-verify-sshd",
+						cmdLabel: cmdStr,
+						errMsg:   "missing path argument for --sshd-config",
+					})
+					continue
+				}
+				i++
+				rawArg = fields[i]
 			}
-			i++
 			added := 0
-			for _, rel := range strings.Split(fields[i], ",") {
+			for _, rel := range strings.Split(rawArg, ",") {
 				rel = strings.TrimSpace(rel)
 				if rel == "" {
 					continue
 				}
 				added++
-				norm := filepath.ToSlash(rel)
-				if checkedSSHD != nil {
-					checkedSSHD[norm] = true
-				}
-				results = append(results, verifySSHDConfigCheckAtTree(ctx, repoRoot, rel, step, pol, headTreeSHA))
+				norm := normalizeSSHDCheckKey(rel)
+				actions = append(actions, latisVerifyAction{
+					kind:     latisVerifyActionSSHD,
+					name:     "latis-verify-sshd",
+					cmdLabel: "sshd -T -f " + norm,
+					rawPath:  rel,
+					normPath: norm,
+				})
 			}
 			if added == 0 {
-				results = append(results, CheckResult{
-					Name:    "latis-verify-sshd",
-					Command: cmdStr,
-					Passed:  false,
-					Error:   "empty path argument for --sshd-config",
+				actions = append(actions, latisVerifyAction{
+					kind:     latisVerifyActionError,
+					name:     "latis-verify-sshd",
+					cmdLabel: cmdStr,
+					errMsg:   "empty path argument for --sshd-config",
 				})
 			}
 		default:
 			hasSpecific = true
-			results = append(results, CheckResult{
-				Name:    "latis-verify",
-				Command: cmdStr,
-				Passed:  false,
-				Error:   fmt.Sprintf("unsupported latis verify flag %q in offline migration verification", fields[i]),
+			actions = append(actions, latisVerifyAction{
+				kind:     latisVerifyActionError,
+				name:     "latis-verify",
+				cmdLabel: cmdStr,
+				errMsg:   fmt.Sprintf("unsupported latis verify flag %q in offline migration verification", field),
 			})
 		}
 	}
 	if !hasSpecific {
-		results = append(results, runLoopbackCheck(ctx))
+		actions = append(actions, latisVerifyAction{
+			kind:     latisVerifyActionLoopback,
+			name:     "latis-verify-loopback",
+			cmdLabel: "latis verify --loopback",
+		})
+	}
+	return actions
+}
+
+func runLatisVerifyCmd(ctx context.Context, repoRoot, cmdStr string, step plan.Step, pol policy.Policy, headTreeSHA string, checkedSSHD map[string]bool) []CheckResult {
+	results := []CheckResult{}
+	for _, act := range parseLatisVerifyCmd(cmdStr) {
+		switch act.kind {
+		case latisVerifyActionLoopback:
+			results = append(results, runLoopbackCheck(ctx))
+		case latisVerifyActionSSHD:
+			if checkedSSHD != nil {
+				if checkedSSHD[act.normPath] {
+					continue
+				}
+				checkedSSHD[act.normPath] = true
+			}
+			results = append(results, verifySSHDConfigCheckAtTree(ctx, repoRoot, act.rawPath, step, pol, headTreeSHA))
+		case latisVerifyActionError:
+			results = append(results, CheckResult{
+				Name:           act.name,
+				Command:        act.cmdLabel,
+				Passed:         false,
+				Outcome:        model.OutcomeFailed,
+				FailureCode:    model.FailureVerifyCmdFailed,
+				EvidenceMethod: model.MethodWorkingDirCommand,
+				Error:          act.errMsg,
+			})
+		}
 	}
 	return results
 }

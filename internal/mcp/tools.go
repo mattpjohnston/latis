@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/mattpjohnston/latis/internal/diffgate"
 	"github.com/mattpjohnston/latis/internal/migrate"
@@ -139,18 +140,56 @@ func (s *Server) callTool(ctx context.Context, params toolCallParams) toolCallRe
 	case "latis_audit_status":
 		payload, err = s.handleAuditStatus(params.Arguments)
 	default:
-		return errorToolResult(fmt.Sprintf("unknown tool %q", params.Name))
+		return s.errorToolResult(fmt.Sprintf("unknown tool %q", params.Name))
 	}
 	if err != nil {
-		return errorToolResult(err.Error())
+		return s.errorToolResult(err.Error())
 	}
 	return s.jsonToolResult(payload)
 }
 
-func errorToolResult(msg string) toolCallResult {
+func utf8SafeTruncate(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+func (s *Server) errorToolResult(msg string) toolCallResult {
 	b, _ := json.Marshal(map[string]any{"error": msg})
+	if len(b) <= s.cfg.MaxResponseBytes {
+		return toolCallResult{
+			Content: []toolTextContent{{Type: "text", Text: string(b)}},
+			IsError: true,
+		}
+	}
+	minimal, _ := json.Marshal(map[string]any{"error": "truncated", "truncated": true})
+	fallback := minimal
+	capBytes := min(s.cfg.MaxResponseBytes, len(msg))
+	for capBytes > 0 {
+		trimmed := utf8SafeTruncate(msg, capBytes)
+		candidate, mErr := json.Marshal(map[string]any{
+			"error":     trimmed,
+			"truncated": true,
+		})
+		if mErr == nil && len(candidate) <= s.cfg.MaxResponseBytes {
+			fallback = candidate
+			break
+		}
+		if len(trimmed) <= 1 {
+			break
+		}
+		capBytes = len(trimmed) / 2
+	}
 	return toolCallResult{
-		Content: []toolTextContent{{Type: "text", Text: string(b)}},
+		Content: []toolTextContent{{Type: "text", Text: string(fallback)}},
 		IsError: true,
 	}
 }
@@ -158,24 +197,29 @@ func errorToolResult(msg string) toolCallResult {
 func (s *Server) jsonToolResult(payload any) toolCallResult {
 	b, err := json.Marshal(payload)
 	if err != nil {
-		return errorToolResult("marshal tool output: " + err.Error())
+		return s.errorToolResult("marshal tool output: " + err.Error())
 	}
 	if len(b) > s.cfg.MaxResponseBytes {
 		minimal, _ := json.Marshal(map[string]any{"truncated": true})
 		previewCap := min(max(s.cfg.MaxResponseBytes-len(minimal)-48, 0), len(b))
 		fallback := minimal
+		raw := string(b)
 		for previewCap > 0 {
+			trimmed := utf8SafeTruncate(raw, previewCap)
 			candidate, mErr := json.Marshal(map[string]any{
 				"truncated":    true,
 				"total_bytes":  len(b),
 				"max_bytes":    s.cfg.MaxResponseBytes,
-				"preview_text": string(b[:previewCap]),
+				"preview_text": trimmed,
 			})
 			if mErr == nil && len(candidate) <= s.cfg.MaxResponseBytes {
 				fallback = candidate
 				break
 			}
-			previewCap /= 2
+			if len(trimmed) <= 1 {
+				break
+			}
+			previewCap = len(trimmed) / 2
 		}
 		if len(fallback) == 0 || len(fallback) > s.cfg.MaxResponseBytes {
 			fallback = minimal

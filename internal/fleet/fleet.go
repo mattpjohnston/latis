@@ -67,6 +67,17 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 		emitter = migrate.NewEventEmitter(opts.EventWriter, opts.RunID)
 	}
 	defer func() {
+		if runErr == nil && report != nil && strings.TrimSpace(opts.ReportPath) != "" {
+			b, marshalErr := json.MarshalIndent(report, "", "  ")
+			if marshalErr != nil {
+				runErr = fmt.Errorf("marshal fleet report: %w", marshalErr)
+			} else {
+				b = append(b, '\n')
+				if writeErr := os.WriteFile(opts.ReportPath, b, 0o600); writeErr != nil {
+					runErr = writeErr
+				}
+			}
+		}
 		status := "ok"
 		errMsg := ""
 		if runErr != nil {

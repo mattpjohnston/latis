@@ -203,3 +203,220 @@ func TestCLITrack2AVerifyStepEventsMCPAndHooks(t *testing.T) {
 		t.Fatalf("expected run_completed status=error event, got:\n%s", errEvStderr.String())
 	}
 }
+
+func assertPureNDJSONError(t *testing.T, stderr string, wantErrSubstr string) {
+	t.Helper()
+	trimmed := strings.TrimSpace(stderr)
+	if trimmed == "" {
+		t.Fatalf("expected NDJSON error event on stderr, got empty output")
+	}
+	lines := strings.Split(trimmed, "\n")
+	sawErrCompleted := false
+	sawOKCompleted := false
+	for _, line := range lines {
+		var ev map[string]any
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("stderr corrupted with non-JSON line %q: %v\nfull stderr:\n%s", line, err, stderr)
+		}
+		if ev["schema"] != "latis-event/v1" {
+			t.Fatalf("unexpected event schema %q in line %q", ev["schema"], line)
+		}
+		if ev["event"] == "run_completed" {
+			payload, _ := ev["payload"].(map[string]any)
+			switch payload["status"] {
+			case "ok":
+				sawOKCompleted = true
+			case "error":
+				errText, _ := payload["error"].(string)
+				if errText != "" && (wantErrSubstr == "" || strings.Contains(errText, wantErrSubstr)) {
+					sawErrCompleted = true
+				}
+			}
+		}
+	}
+	if sawOKCompleted {
+		t.Fatalf("unexpected run_completed status=ok on failing command:\n%s", stderr)
+	}
+	if !sawErrCompleted {
+		t.Fatalf("expected run_completed status=error matching %q, got:\n%s", wantErrSubstr, stderr)
+	}
+}
+
+func TestCLINDJSONStderrErrorPaths(t *testing.T) {
+	bin := buildLatisBinary(t)
+	repo := initCLITestRepo(t)
+	stateDir := filepath.Join(t.TempDir(), "fleet-state")
+
+	cases := []struct {
+		name     string
+		args     []string
+		wantCode int
+		wantErr  string
+	}{
+		{
+			name:     "migrate_invalid_wave",
+			args:     []string{"migrate", "--events", "ndjson", "--wave", "9"},
+			wantCode: 2,
+			wantErr:  "invalid --wave",
+		},
+		{
+			name:     "migrate_flag_parse_error",
+			args:     []string{"migrate", "--events=ndjson", "--wave", "oops"},
+			wantCode: 2,
+			wantErr:  "wave",
+		},
+		{
+			name:     "fleet_run_validation_error",
+			args:     []string{"fleet", "run", "--events", "ndjson"},
+			wantCode: 2,
+			wantErr:  "fleet run requires",
+		},
+		{
+			name:     "migrate_report_write_error",
+			args:     []string{"migrate", repo, "--dry-run", "--events", "ndjson", "--report", repo},
+			wantCode: 1,
+			wantErr:  "",
+		},
+		{
+			name:     "fleet_report_write_error",
+			args:     []string{"fleet", "run", "--repos", repo, "--state-dir", stateDir, "--events", "ndjson", "--report", stateDir},
+			wantCode: 1,
+			wantErr:  "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), bin, tc.args...)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			err := cmd.Run()
+			if err == nil || cmd.ProcessState.ExitCode() != tc.wantCode {
+				t.Fatalf("expected exit %d, got err=%v code=%d stdout=%s stderr=%s",
+					tc.wantCode, err, cmd.ProcessState.ExitCode(), stdout.String(), stderr.String())
+			}
+			assertPureNDJSONError(t, stderr.String(), tc.wantErr)
+		})
+	}
+
+	// --help still exits 0 and emits usage text cleanly even with --events ndjson.
+	t.Run("migrate_help_still_works", func(t *testing.T) {
+		cmd := exec.CommandContext(t.Context(), bin, "migrate", "--events", "ndjson", "--help")
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("expected --help exit 0, got %v stderr=%s", err, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "Usage of migrate") {
+			t.Fatalf("expected flag usage text on --help, got %q", stderr.String())
+		}
+	})
+}
+
+func TestCLIPreCommitHookPQCWaiverTrust(t *testing.T) {
+	bin := buildLatisBinary(t)
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Latis Test",
+			"GIT_AUTHOR_EMAIL=test@latis.invalid",
+			"GIT_COMMITTER_NAME=Latis Test",
+			"GIT_COMMITTER_EMAIL=test@latis.invalid",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	weakNginx := "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n"
+
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("# test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-m", "initial commit")
+
+	if out, err := exec.CommandContext(t.Context(), bin, "init", repo, "--target", "codex", "--pack", "pqc", "--hooks").CombinedOutput(); err != nil {
+		t.Fatalf("latis init --hooks --pack pqc: %v\n%s", err, string(out))
+	}
+	hookPath := filepath.Join(repo, ".latis", "hooks", "pre-commit-verify.sh")
+	hookEnv := append(os.Environ(), "PATH="+filepath.Dir(bin)+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// Stage a newly added classical TLS file (triggers LATIS-GATE-003) and collect its fingerprint(s).
+	if err := os.WriteFile(filepath.Join(repo, "nginx.conf"), []byte(weakNginx), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "nginx.conf")
+
+	runHook := func() error {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), hookPath)
+		cmd.Dir = repo
+		cmd.Env = hookEnv
+		return cmd.Run()
+	}
+	if err := runHook(); err == nil {
+		t.Fatal("expected PQC hook to reject staged classical TLS regression")
+	}
+
+	scanOut, err := exec.CommandContext(t.Context(), bin, "scan", repo, "--pack", "pqc", "--json").CombinedOutput()
+	if err != nil {
+		t.Fatalf("latis scan: %v\n%s", err, string(scanOut))
+	}
+	var scanRep struct {
+		Findings []struct {
+			Fingerprint string `json:"fingerprint"`
+			RuleID      string `json:"rule_id"`
+		} `json:"findings"`
+	}
+	if err := json.Unmarshal(scanOut, &scanRep); err != nil {
+		t.Fatalf("unmarshal scan output: %v\n%s", err, string(scanOut))
+	}
+	if len(scanRep.Findings) == 0 {
+		t.Fatalf("expected PQC findings for weak nginx, got %s", string(scanOut))
+	}
+	for _, f := range scanRep.Findings {
+		if out, err := exec.CommandContext(
+			t.Context(),
+			bin, "feedback", "set",
+			"--repo", repo,
+			"--fingerprint", f.Fingerprint,
+			"--rule", f.RuleID,
+			"--file", "nginx.conf",
+			"--status", "false_positive",
+			"--expires", "2027-12-31",
+			"--reason", "test waiver trust policy",
+		).CombinedOutput(); err != nil {
+			t.Fatalf("latis feedback set: %v\n%s", err, string(out))
+		}
+	}
+
+	// Unstaged local waiver MUST NOT flip the staged hook verdict.
+	if err := runHook(); err == nil {
+		t.Fatal("expected unstaged .latis/feedback.json waiver to be rejected by staged PQC hook")
+	}
+
+	// Self-staged waiver in the same index MUST NOT flip the staged hook verdict.
+	runGit("add", ".latis/feedback.json")
+	if err := runHook(); err == nil {
+		t.Fatal("expected self-staged .latis/feedback.json waiver to be rejected by staged PQC hook")
+	}
+
+	// Commit the waiver on HEAD (without nginx.conf), then re-stage weak nginx -> PASS.
+	runGit("reset", "HEAD", "--", "nginx.conf")
+	if err := os.Remove(filepath.Join(repo, "nginx.conf")); err != nil {
+		t.Fatal(err)
+	}
+	runGit("commit", "-m", "commit approved waiver on HEAD")
+	if err := os.WriteFile(filepath.Join(repo, "nginx.conf"), []byte(weakNginx), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "nginx.conf")
+	if err := runHook(); err != nil {
+		t.Fatalf("expected hook to pass when waiver is committed on HEAD: %v", err)
+	}
+}

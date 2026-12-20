@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -638,34 +639,69 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 	eventsFile := fs.String("events-file", "", "optional path to write structured NDJSON events")
 	jsonOut := fs.Bool("json", true, "print structured JSON report to stdout (false prints Markdown)")
 
+	earlyNDJSONStderr := detectNDJSONStderrMode(fs, args)
+	var flagBuf bytes.Buffer
+	if earlyNDJSONStderr {
+		fs.SetOutput(&flagBuf)
+	}
 	repo, err := parseRepoFlags(fs, args)
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			if earlyNDJSONStderr {
+				_, _ = os.Stderr.Write(flagBuf.Bytes())
+			}
+			return 0, flag.ErrHelp
+		}
+		if earlyNDJSONStderr {
+			emitCLIErrorEvent(nil, "migrate", err)
+			return 2, nil
+		}
 		return 2, err
 	}
 
+	progress, emitter, ndjsonStderr, closeEvents, err := configureEventOutput(*eventsFmt, *eventsFile, *dryRun)
+	if err != nil {
+		if earlyNDJSONStderr {
+			emitCLIErrorEvent(nil, "migrate", err)
+			return 2, nil
+		}
+		return 2, err
+	}
+	defer closeEvents()
+
+	failValidation := func(valErr error) (int, error) {
+		if ndjsonStderr || emitter != nil {
+			emitCLIErrorEvent(emitter, "migrate", valErr)
+		}
+		if ndjsonStderr {
+			return 2, nil
+		}
+		return 2, valErr
+	}
+
 	if *wave < 0 || *wave > 3 {
-		return 2, fmt.Errorf("invalid --wave %d (valid: 1, 2, 3)", *wave)
+		return failValidation(fmt.Errorf("invalid --wave %d (valid: 1, 2, 3)", *wave))
 	}
 	if *maxRetries < 0 {
-		return 2, fmt.Errorf("invalid --max-retries %d (must be >= 0)", *maxRetries)
+		return failValidation(fmt.Errorf("invalid --max-retries %d (must be >= 0)", *maxRetries))
 	}
 	if *agentTimeout <= 0 {
-		return 2, fmt.Errorf("invalid --agent-timeout %s (must be > 0)", *agentTimeout)
+		return failValidation(fmt.Errorf("invalid --agent-timeout %s (must be > 0)", *agentTimeout))
 	}
 	if strings.TrimSpace(*challenger) != "" && strings.TrimSpace(*challengerCmd) != "" {
-		return 2, fmt.Errorf("--challenger and --challenger-cmd are mutually exclusive")
+		return failValidation(fmt.Errorf("--challenger and --challenger-cmd are mutually exclusive"))
 	}
 	if strings.TrimSpace(*challengerModel) != "" && strings.TrimSpace(*challenger) == "" && strings.TrimSpace(*challengerCmd) == "" {
-		return 2, fmt.Errorf("--challenger-model requires --challenger or --challenger-cmd")
+		return failValidation(fmt.Errorf("--challenger-model requires --challenger or --challenger-cmd"))
 	}
 
 	pol, err := policy.Default(*polName)
 	if err != nil {
-		return 2, err
+		return failValidation(err)
 	}
 	pack, err := policy.ParsePack(*packName)
 	if err != nil {
-		return 2, err
+		return failValidation(err)
 	}
 	packExplicit := false
 	fs.Visit(func(f *flag.Flag) {
@@ -685,12 +721,6 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 			targets = append(targets, tok)
 		}
 	}
-
-	progress, emitter, ndjsonStderr, closeEvents, err := configureEventOutput(*eventsFmt, *eventsFile, *dryRun)
-	if err != nil {
-		return 2, err
-	}
-	defer closeEvents()
 
 	rep, err := migrate.Run(ctx, migrate.Options{
 		RepoRoot:        repo,
@@ -712,6 +742,7 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 		ChallengerCmd:   *challengerCmd,
 		ChallengerModel: *challengerModel,
 		PromptFile:      *promptFile,
+		ReportPath:      *reportPath,
 		Progress:        progress,
 		Emitter:         emitter,
 	})
@@ -720,17 +751,6 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 			return 1, nil
 		}
 		return 1, err
-	}
-
-	if *reportPath != "" {
-		b, marshalErr := json.MarshalIndent(rep, "", "  ")
-		if marshalErr != nil {
-			return 1, fmt.Errorf("marshal migration report: %w", marshalErr)
-		}
-		b = append(b, '\n')
-		if writeErr := os.WriteFile(*reportPath, b, 0o600); writeErr != nil {
-			return 1, writeErr
-		}
 	}
 
 	if *jsonOut {
@@ -1036,46 +1056,82 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		eventsFile := fs.String("events-file", "", "optional path to write structured NDJSON events")
 		jsonOut := fs.Bool("json", true, "print structured JSON fleet report to stdout (false prints Markdown)")
 
+		earlyNDJSONStderr := detectNDJSONStderrMode(fs, args[1:])
+		var flagBuf bytes.Buffer
+		if earlyNDJSONStderr {
+			fs.SetOutput(&flagBuf)
+		}
 		if err := fs.Parse(args[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				if earlyNDJSONStderr {
+					_, _ = os.Stderr.Write(flagBuf.Bytes())
+				}
+				return 0, flag.ErrHelp
+			}
+			if earlyNDJSONStderr {
+				emitCLIErrorEvent(nil, "fleet", err)
+				return 2, nil
+			}
 			return 2, err
 		}
+
+		progress, emitter, ndjsonStderr, closeEvents, err := configureEventOutput(*eventsFmt, *eventsFile, *dryRun)
+		if err != nil {
+			if earlyNDJSONStderr {
+				emitCLIErrorEvent(nil, "fleet", err)
+				return 2, nil
+			}
+			return 2, err
+		}
+		defer closeEvents()
+
+		failValidation := func(valErr error) (int, error) {
+			if ndjsonStderr || emitter != nil {
+				emitCLIErrorEvent(emitter, "fleet", valErr)
+			}
+			if ndjsonStderr {
+				return 2, nil
+			}
+			return 2, valErr
+		}
+
 		if fs.NArg() > 0 {
-			return 2, fmt.Errorf("unexpected positional arguments to fleet run: %v", fs.Args())
+			return failValidation(fmt.Errorf("unexpected positional arguments to fleet run: %v", fs.Args()))
 		}
 		if *maxWave < 0 || *maxWave > 3 {
-			return 2, fmt.Errorf("invalid --max-wave %d (valid: 0..3)", *maxWave)
+			return failValidation(fmt.Errorf("invalid --max-wave %d (valid: 0..3)", *maxWave))
 		}
 		if *maxRepos < 0 || *maxSteps < 0 || *maxOpenPRs < 0 {
-			return 2, fmt.Errorf("--max-repos, --max-steps, and --max-open-prs must be >= 0")
+			return failValidation(fmt.Errorf("--max-repos, --max-steps, and --max-open-prs must be >= 0"))
 		}
 		if *maxRetries < 0 {
-			return 2, fmt.Errorf("invalid --max-retries %d (must be >= 0)", *maxRetries)
+			return failValidation(fmt.Errorf("invalid --max-retries %d (must be >= 0)", *maxRetries))
 		}
 		if *agentTimeout <= 0 {
-			return 2, fmt.Errorf("invalid --agent-timeout %s (must be > 0)", *agentTimeout)
+			return failValidation(fmt.Errorf("invalid --agent-timeout %s (must be > 0)", *agentTimeout))
 		}
 		if *probeTimeout <= 0 {
-			return 2, fmt.Errorf("invalid --probe-timeout %s (must be > 0)", *probeTimeout)
+			return failValidation(fmt.Errorf("invalid --probe-timeout %s (must be > 0)", *probeTimeout))
 		}
 		if *probeConcurrency <= 0 {
-			return 2, fmt.Errorf("invalid --probe-concurrency %d (must be > 0)", *probeConcurrency)
+			return failValidation(fmt.Errorf("invalid --probe-concurrency %d (must be > 0)", *probeConcurrency))
 		}
 		if *probeLive && !*discoverEndpoints {
-			return 2, fmt.Errorf("--probe-live requires --discover=true")
+			return failValidation(fmt.Errorf("--probe-live requires --discover=true"))
 		}
 		if *probeInsecure && !*probeLive {
-			return 2, fmt.Errorf("--probe-insecure requires --probe-live")
+			return failValidation(fmt.Errorf("--probe-insecure requires --probe-live"))
 		}
 		probeVantage := probe.Vantage(strings.ToLower(strings.TrimSpace(*probeVantageName)))
 		if !probeVantage.IsValid() {
-			return 2, fmt.Errorf("invalid --probe-vantage %q (valid: external, internal)", *probeVantageName)
+			return failValidation(fmt.Errorf("invalid --probe-vantage %q (valid: external, internal)", *probeVantageName))
 		}
 		if (*openPRs || *installGate) && !*doMigrate {
-			return 2, fmt.Errorf("--open-prs and --install-gate require --migrate")
+			return failValidation(fmt.Errorf("--open-prs and --install-gate require --migrate"))
 		}
 		if strings.TrimSpace(*polName) != "" {
-			if _, err := policy.Default(*polName); err != nil {
-				return 2, err
+			if _, polErr := policy.Default(*polName); polErr != nil {
+				return failValidation(polErr)
 			}
 		}
 		var pack model.PackID
@@ -1083,17 +1139,17 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 			var packErr error
 			pack, packErr = policy.ParsePack(*packName)
 			if packErr != nil {
-				return 2, packErr
+				return failValidation(packErr)
 			}
 		}
 		if strings.TrimSpace(*challenger) != "" && strings.TrimSpace(*challengerCmd) != "" {
-			return 2, fmt.Errorf("--challenger and --challenger-cmd are mutually exclusive")
+			return failValidation(fmt.Errorf("--challenger and --challenger-cmd are mutually exclusive"))
 		}
 		if strings.TrimSpace(*challengerModel) != "" && strings.TrimSpace(*challenger) == "" && strings.TrimSpace(*challengerCmd) == "" {
-			return 2, fmt.Errorf("--challenger-model requires --challenger or --challenger-cmd")
+			return failValidation(fmt.Errorf("--challenger-model requires --challenger or --challenger-cmd"))
 		}
 		if *saveAuditState && *doMigrate && !*dryRun {
-			return 2, fmt.Errorf("--save-audit-state cannot be combined with non-dry-run --migrate")
+			return failValidation(fmt.Errorf("--save-audit-state cannot be combined with non-dry-run --migrate"))
 		}
 
 		var repoPaths []string
@@ -1103,7 +1159,7 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 			}
 		}
 		if strings.TrimSpace(*manifestPath) == "" && strings.TrimSpace(*reposDir) == "" && len(repoPaths) == 0 {
-			return 2, fmt.Errorf("fleet run requires at least one of --manifest, --repos-dir, or --repos")
+			return failValidation(fmt.Errorf("fleet run requires at least one of --manifest, --repos-dir, or --repos"))
 		}
 		var tags []string
 		for _, tok := range strings.Split(*tagsCSV, ",") {
@@ -1111,12 +1167,6 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 				tags = append(tags, tok)
 			}
 		}
-
-		progress, emitter, ndjsonStderr, closeEvents, err := configureEventOutput(*eventsFmt, *eventsFile, *dryRun)
-		if err != nil {
-			return 2, err
-		}
-		defer closeEvents()
 
 		rep, err := fleet.Run(ctx, fleet.Options{
 			ManifestPath:      *manifestPath,
@@ -1157,6 +1207,7 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 			ChallengerCmd:   *challengerCmd,
 			ChallengerModel: *challengerModel,
 			PromptFile:      *promptFile,
+			ReportPath:      *reportPath,
 			FailFast:        *failFast,
 			Version:         version,
 			Progress:        progress,
@@ -1167,17 +1218,6 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 				return 1, nil
 			}
 			return 1, err
-		}
-
-		if *reportPath != "" {
-			b, marshalErr := json.MarshalIndent(rep, "", "  ")
-			if marshalErr != nil {
-				return 1, fmt.Errorf("marshal fleet report: %w", marshalErr)
-			}
-			b = append(b, '\n')
-			if writeErr := os.WriteFile(*reportPath, b, 0o600); writeErr != nil {
-				return 1, writeErr
-			}
 		}
 
 		if *jsonOut {

@@ -24,6 +24,8 @@ const (
 	DefaultMaxRequestBytes = 4 * 1024 * 1024
 	// DefaultMaxResponseBytes bounds serialized tool result payload size.
 	DefaultMaxResponseBytes = 256 * 1024
+	// MinResponseBytes is the smallest supported serialized tool response limit.
+	MinResponseBytes = 64
 
 	rpcErrParseError     = -32700
 	rpcErrInvalidRequest = -32600
@@ -109,8 +111,10 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.MaxRequestBytes <= 0 {
 		cfg.MaxRequestBytes = DefaultMaxRequestBytes
 	}
-	if cfg.MaxResponseBytes <= 0 {
+	if cfg.MaxResponseBytes == 0 {
 		cfg.MaxResponseBytes = DefaultMaxResponseBytes
+	} else if cfg.MaxResponseBytes < MinResponseBytes {
+		return nil, fmt.Errorf("invalid MaxResponseBytes %d (minimum supported: %d)", cfg.MaxResponseBytes, MinResponseBytes)
 	}
 	return &Server{cfg: cfg}, nil
 }
