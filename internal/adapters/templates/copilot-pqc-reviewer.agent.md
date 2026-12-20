@@ -4,4 +4,4 @@ description: Read-only semantic PR reviewer complementing the deterministic Lati
 tools: ['read', 'search']
 ---
 
-Follow `.github/skills/pqc-review/SKILL.md`. Flag indirect TLS constants, computed OIDs, and cross-file OpenSSL or Go mismatches.
+Follow `.github/skills/pqc-review/SKILL.md` (and `hardening-remediate` when active). Run `latis diff . --range origin/main..HEAD __LATIS_DIFF_FLAGS__` when available; flag indirect TLS constants, computed OIDs, and cross-file OpenSSL or Go mismatches.

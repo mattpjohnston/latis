@@ -193,11 +193,18 @@ func VerifyStep(ctx context.Context, repoRoot string, step plan.Step, pol policy
 // verifyStepAtCommit binds every deterministic verification check to exact immutable
 // baseSHA, headCommitSHA, and headTreeSHA objects captured before any check runs.
 func verifyStepAtCommit(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy, baseSHA, headCommitSHA, headTreeSHA string) ([]CheckResult, []string, bool) {
+	return verifyStepAtCommitWithMode(ctx, repoRoot, step, pol, baseSHA, headCommitSHA, headTreeSHA, false)
+}
+
+func verifyStepAtCommitWithMode(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy, baseSHA, headCommitSHA, headTreeSHA string, noExec bool) ([]CheckResult, []string, bool) {
 	if packErr := validateStepPackCompatibility(step, pol); packErr != nil {
 		return []CheckResult{{
-			Name:   "step-pack",
-			Passed: false,
-			Error:  packErr.Error(),
+			Name:           "step-pack",
+			Passed:         false,
+			Outcome:        model.OutcomeFailed,
+			FailureCode:    model.FailureStepPackMismatch,
+			EvidenceMethod: model.MethodDeterministicGitTree,
+			Error:          packErr.Error(),
 		}}, nil, false
 	}
 
@@ -213,9 +220,11 @@ func verifyStepAtCommit(ctx context.Context, repoRoot string, step plan.Step, po
 	changes, err := gitDiffNameStatus(ctx, repoRoot, baseSHA, headCommitSHA)
 	if err != nil {
 		checks = append(checks, CheckResult{
-			Name:   "changes-present",
-			Passed: false,
-			Error:  err.Error(),
+			Name:           "changes-present",
+			Passed:         false,
+			Outcome:        model.OutcomeError,
+			EvidenceMethod: model.MethodDeterministicGitTree,
+			Error:          err.Error(),
 		})
 		return checks, nil, false
 	}
@@ -225,16 +234,21 @@ func verifyStepAtCommit(ctx context.Context, repoRoot string, step plan.Step, po
 	}
 	if len(changed) == 0 {
 		checks = append(checks, CheckResult{
-			Name:   "changes-present",
-			Passed: false,
-			Error:  fmt.Sprintf("no committed changes on %s relative to %s", step.Branch, step.BaseBranch),
+			Name:           "changes-present",
+			Passed:         false,
+			Outcome:        model.OutcomeFailed,
+			FailureCode:    model.FailureNoChanges,
+			EvidenceMethod: model.MethodDeterministicGitTree,
+			Error:          fmt.Sprintf("no committed changes on %s relative to %s", step.Branch, step.BaseBranch),
 		})
 		return checks, changed, false
 	}
 	checks = append(checks, CheckResult{
-		Name:   "changes-present",
-		Passed: true,
-		Output: fmt.Sprintf("%d file(s) changed", len(changed)),
+		Name:           "changes-present",
+		Passed:         true,
+		Outcome:        model.OutcomePassed,
+		EvidenceMethod: model.MethodDeterministicGitTree,
+		Output:         fmt.Sprintf("%d file(s) changed", len(changed)),
 	})
 
 	coreChecks := []CheckResult{
@@ -251,13 +265,126 @@ func verifyStepAtCommit(ctx context.Context, repoRoot string, step plan.Step, po
 		}
 	}
 
-	cmdChecks, cmdPassed := runStepVerifyCommands(ctx, repoRoot, step, verifyPol, headTreeSHA)
+	var cmdChecks []CheckResult
+	var cmdPassed bool
+	if noExec {
+		cmdChecks = collectPendingVerifyCommands(step)
+		cmdPassed = len(cmdChecks) == 0
+	} else {
+		cmdChecks, cmdPassed = runStepVerifyCommands(ctx, repoRoot, step, verifyPol, headTreeSHA)
+		for i := range cmdChecks {
+			cmdChecks[i] = classifyCommandCheck(cmdChecks[i])
+		}
+	}
 	checks = append(checks, cmdChecks...)
 	if !cmdPassed {
 		allPassed = false
 	}
 
 	return checks, changed, allPassed
+}
+
+func classifyCommandCheck(chk CheckResult) CheckResult {
+	if chk.EvidenceMethod == "" {
+		chk.EvidenceMethod = model.MethodWorkingDirCommand
+	}
+	if chk.Outcome == "" {
+		if chk.Passed {
+			chk.Outcome = model.OutcomePassed
+		} else {
+			chk.Outcome = model.OutcomeFailed
+			if chk.FailureCode == model.FailureNone {
+				chk.FailureCode = model.FailureVerifyCmdFailed
+			}
+		}
+	}
+	return chk
+}
+
+func collectPendingVerifyCommands(step plan.Step) []CheckResult {
+	var checks []CheckResult
+	pending := func(name, cmdLabel string) {
+		checks = append(checks, CheckResult{
+			Name:           name,
+			Command:        cmdLabel,
+			Passed:         false,
+			Outcome:        model.OutcomeUnknown,
+			ReasonCode:     model.ReasonExecDisabled,
+			EvidenceMethod: model.MethodWorkingDirCommand,
+			Output:         "command execution disabled in passive mode (--no-exec)",
+		})
+	}
+
+	sawLoopback := false
+	sawGoBuild := false
+	sawGoTest := false
+	checkedSSHD := map[string]bool{}
+
+	for _, rawCmd := range step.VerifyCmds {
+		cmdStr := strings.TrimSpace(rawCmd)
+		if cmdStr == "" ||
+			strings.HasPrefix(cmdStr, "latis diff ") ||
+			strings.HasPrefix(cmdStr, "latis scan ") ||
+			strings.HasPrefix(cmdStr, "latis probe ") {
+			continue
+		}
+		if cmdStr == "latis verify" || strings.HasPrefix(cmdStr, "latis verify ") {
+			switch {
+			case strings.Contains(cmdStr, "--loopback"):
+				sawLoopback = true
+				pending("latis-verify-loopback", "latis verify --loopback")
+			case strings.Contains(cmdStr, "--sshd-config"):
+				pending("latis-verify-sshd", cmdStr)
+			default:
+				pending("latis-verify", cmdStr)
+			}
+			continue
+		}
+		if goDir, doBuild, doTest, ok := parseGoVerifyCmd(cmdStr); ok {
+			if doBuild {
+				sawGoBuild = true
+				pending("build-test", formatGoCmdLabel(goDir, "go build ./..."))
+			}
+			if doTest {
+				sawGoTest = true
+				pending("build-test", formatGoCmdLabel(goDir, "go test ./..."))
+			}
+			continue
+		}
+		pending("build-test", cmdStr)
+	}
+
+	if step.ID == "w1-runtime-floors" && !sawGoBuild && hasGoModInStep(step.Files) {
+		dirs := resolveStepGoDirs(step)
+		for _, relDir := range dirs {
+			pending("build-test", formatGoCmdLabel(relDir, "go build ./..."))
+		}
+	}
+	if step.ID == "w2-tls-go" && (!sawGoBuild || !sawGoTest) {
+		dirs := resolveStepGoDirs(step)
+		for _, relDir := range dirs {
+			if !sawGoBuild {
+				pending("build-test", formatGoCmdLabel(relDir, "go build ./..."))
+			}
+			if !sawGoTest {
+				pending("build-test", formatGoCmdLabel(relDir, "go test ./..."))
+			}
+		}
+	}
+	if !sawLoopback && step.ID == "w2-tls-go" {
+		pending("latis-verify-loopback", "latis verify --loopback")
+	}
+	if step.ID == "w2-ssh-kex" || step.ID == "w3-ssh-auth" || slices.Contains(step.Rules, policy.RuleSSHKEX) || slices.Contains(step.Rules, policy.RuleSSHAuth) {
+		for _, f := range step.Files {
+			norm := filepath.ToSlash(f)
+			if strings.Contains(strings.ToLower(path.Base(norm)), "sshd_config") && !checkedSSHD[norm] {
+				checkedSSHD[norm] = true
+				pending("sshd-effective-config", "sshd -T -f "+norm)
+			}
+		}
+	}
+
+	return checks
 }
 
 func runStepVerifyCommands(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy, headTreeSHA string) ([]CheckResult, bool) {
@@ -378,14 +505,19 @@ func checkStepScope(step plan.Step, changes []gitFileChange) CheckResult {
 
 	if len(violations) > 0 {
 		return CheckResult{
-			Name:   "step-scope",
-			Passed: false,
-			Error:  "scope violation: " + strings.Join(violations, "; "),
+			Name:           "step-scope",
+			Passed:         false,
+			Outcome:        model.OutcomeFailed,
+			FailureCode:    model.FailureScopeViolation,
+			EvidenceMethod: model.MethodDeterministicGitTree,
+			Error:          "scope violation: " + strings.Join(violations, "; "),
 		}
 	}
 	return CheckResult{
-		Name:   "step-scope",
-		Passed: true,
+		Name:           "step-scope",
+		Passed:         true,
+		Outcome:        model.OutcomePassed,
+		EvidenceMethod: model.MethodDeterministicGitTree,
 	}
 }
 
@@ -500,14 +632,19 @@ func checkTargetIntegrityAtTree(ctx context.Context, repoRoot string, step plan.
 
 	if len(violations) > 0 {
 		return CheckResult{
-			Name:   "target-integrity",
-			Passed: false,
-			Error:  "target integrity check failed: " + strings.Join(violations, "; "),
+			Name:           "target-integrity",
+			Passed:         false,
+			Outcome:        model.OutcomeFailed,
+			FailureCode:    model.FailureTargetIntegrity,
+			EvidenceMethod: model.MethodDeterministicGitTree,
+			Error:          "target integrity check failed: " + strings.Join(violations, "; "),
 		}
 	}
 	return CheckResult{
-		Name:   "target-integrity",
-		Passed: true,
+		Name:           "target-integrity",
+		Passed:         true,
+		Outcome:        model.OutcomePassed,
+		EvidenceMethod: model.MethodDeterministicGitTree,
 	}
 }
 
@@ -558,9 +695,11 @@ func checkMaskingExemptionsAtCommit(ctx context.Context, repoRoot, baseSHA, head
 	binaryFiles, binErr := gitDiffBinaryFiles(ctx, repoRoot, baseSHA, headCommitSHA)
 	if binErr != nil {
 		return CheckResult{
-			Name:   "masking-exemption-guard",
-			Passed: false,
-			Error:  fmt.Sprintf("inspect diff for binary files: %v", binErr),
+			Name:           "masking-exemption-guard",
+			Passed:         false,
+			Outcome:        model.OutcomeError,
+			EvidenceMethod: model.MethodDeterministicGitTree,
+			Error:          fmt.Sprintf("inspect diff for binary files: %v", binErr),
 		}
 	}
 	for _, rel := range binaryFiles {
@@ -575,9 +714,11 @@ func checkMaskingExemptionsAtCommit(ctx context.Context, repoRoot, baseSHA, head
 	diffText, err := gitDiffUnifiedZero(ctx, repoRoot, baseSHA, headCommitSHA)
 	if err != nil {
 		return CheckResult{
-			Name:   "masking-exemption-guard",
-			Passed: false,
-			Error:  fmt.Sprintf("inspect diff for masking exemptions: %v", err),
+			Name:           "masking-exemption-guard",
+			Passed:         false,
+			Outcome:        model.OutcomeError,
+			EvidenceMethod: model.MethodDeterministicGitTree,
+			Error:          fmt.Sprintf("inspect diff for masking exemptions: %v", err),
 		}
 	}
 
@@ -616,38 +757,49 @@ func checkMaskingExemptionsAtCommit(ctx context.Context, repoRoot, baseSHA, head
 
 	if len(violations) > 0 {
 		return CheckResult{
-			Name:   "masking-exemption-guard",
-			Passed: false,
-			Error:  "masking exemptions are rejected: " + strings.Join(violations, "; "),
+			Name:           "masking-exemption-guard",
+			Passed:         false,
+			Outcome:        model.OutcomeFailed,
+			FailureCode:    model.FailureMaskingExemption,
+			EvidenceMethod: model.MethodDeterministicGitTree,
+			Error:          "masking exemptions are rejected: " + strings.Join(violations, "; "),
 		}
 	}
 	return CheckResult{
-		Name:   "masking-exemption-guard",
-		Passed: true,
+		Name:           "masking-exemption-guard",
+		Passed:         true,
+		Outcome:        model.OutcomePassed,
+		EvidenceMethod: model.MethodDeterministicGitTree,
 	}
 }
 
 func checkTargetFindingsResolvedAtCommit(ctx context.Context, repoRoot string, step plan.Step, runPol, verifyPol policy.Policy, headCommitSHA string, hardeningOnly bool, preExistingCompat map[model.Fingerprint]bool) CheckResult {
 	if !gitWorkingTreeMatchesCommit(ctx, repoRoot, headCommitSHA) {
 		return CheckResult{
-			Name:   "target-findings",
-			Passed: false,
-			Error:  fmt.Sprintf("working tree drifted from bound commit %s before scan", gitutil.ShortSHA(headCommitSHA)),
+			Name:           "target-findings",
+			Passed:         false,
+			Outcome:        model.OutcomeError,
+			EvidenceMethod: model.MethodDeterministicGitTree,
+			Error:          fmt.Sprintf("working tree drifted from bound commit %s before scan", gitutil.ShortSHA(headCommitSHA)),
 		}
 	}
 	scanRes, err := scanner.ScanRepo(ctx, repoRoot, verifyPol)
 	if err != nil {
 		return CheckResult{
-			Name:   "target-findings",
-			Passed: false,
-			Error:  fmt.Sprintf("rescan repository: %v", err),
+			Name:           "target-findings",
+			Passed:         false,
+			Outcome:        model.OutcomeError,
+			EvidenceMethod: model.MethodDeterministicGitTree,
+			Error:          fmt.Sprintf("rescan repository: %v", err),
 		}
 	}
 	if !gitWorkingTreeMatchesCommit(ctx, repoRoot, headCommitSHA) {
 		return CheckResult{
-			Name:   "target-findings",
-			Passed: false,
-			Error:  fmt.Sprintf("working tree drifted from bound commit %s during scan", gitutil.ShortSHA(headCommitSHA)),
+			Name:           "target-findings",
+			Passed:         false,
+			Outcome:        model.OutcomeError,
+			EvidenceMethod: model.MethodDeterministicGitTree,
+			Error:          fmt.Sprintf("working tree drifted from bound commit %s during scan", gitutil.ShortSHA(headCommitSHA)),
 		}
 	}
 
@@ -704,15 +856,20 @@ func checkTargetFindingsResolvedAtCommit(ctx context.Context, repoRoot string, s
 
 	if len(remaining) > 0 {
 		return CheckResult{
-			Name:     "target-findings",
-			Passed:   false,
-			Findings: remaining,
-			Error:    fmt.Sprintf("%d target finding(s) remain unresolved", len(remaining)),
+			Name:           "target-findings",
+			Passed:         false,
+			Outcome:        model.OutcomeFailed,
+			FailureCode:    model.FailureFindingUnresolved,
+			EvidenceMethod: model.MethodDeterministicGitTree,
+			Findings:       remaining,
+			Error:          fmt.Sprintf("%d target finding(s) remain unresolved", len(remaining)),
 		}
 	}
 	return CheckResult{
-		Name:   "target-findings",
-		Passed: true,
+		Name:           "target-findings",
+		Passed:         true,
+		Outcome:        model.OutcomePassed,
+		EvidenceMethod: model.MethodDeterministicGitTree,
 	}
 }
 
@@ -731,10 +888,12 @@ func checkDiffGateAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA
 	res, err := diffgate.EvaluateRange(ctx, repoRoot, gitRange, pol)
 	if err != nil {
 		return CheckResult{
-			Name:    "latis-diff",
-			Command: cmdLabel,
-			Passed:  false,
-			Error:   err.Error(),
+			Name:           "latis-diff",
+			Command:        cmdLabel,
+			Passed:         false,
+			Outcome:        model.OutcomeError,
+			EvidenceMethod: model.MethodDeterministicGitTree,
+			Error:          err.Error(),
 		}
 	}
 
@@ -755,17 +914,22 @@ func checkDiffGateAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA
 
 	if res.GateStatus == model.GateFail || len(compatIssues) > 0 {
 		return CheckResult{
-			Name:     "latis-diff",
-			Command:  cmdLabel,
-			Passed:   false,
-			Findings: combined,
-			Error:    fmt.Sprintf("gate=%s regressions=%d compat_issues=%d", res.GateStatus, len(res.Regressions), len(compatIssues)),
+			Name:           "latis-diff",
+			Command:        cmdLabel,
+			Passed:         false,
+			Outcome:        model.OutcomeFailed,
+			FailureCode:    model.FailureDiffRegression,
+			EvidenceMethod: model.MethodDeterministicGitTree,
+			Findings:       combined,
+			Error:          fmt.Sprintf("gate=%s regressions=%d compat_issues=%d", res.GateStatus, len(res.Regressions), len(compatIssues)),
 		}
 	}
 	return CheckResult{
-		Name:    "latis-diff",
-		Command: cmdLabel,
-		Passed:  true,
-		Output:  fmt.Sprintf("gate=%s changed=%d", res.GateStatus, len(res.ChangedFiles)),
+		Name:           "latis-diff",
+		Command:        cmdLabel,
+		Passed:         true,
+		Outcome:        model.OutcomePassed,
+		EvidenceMethod: model.MethodDeterministicGitTree,
+		Output:         fmt.Sprintf("gate=%s changed=%d", res.GateStatus, len(res.ChangedFiles)),
 	}
 }

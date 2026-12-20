@@ -6,7 +6,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -51,6 +50,12 @@ func run(args []string) int {
 		exitCode, err = runDiff(ctx, args[1:])
 	case "verify":
 		exitCode, err = runVerify(ctx, args[1:])
+	case "verify-step":
+		verifyStepCtx, verifyStepCancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer verifyStepCancel()
+		exitCode, err = runVerifyStep(verifyStepCtx, args[1:])
+	case "mcp":
+		exitCode, err = runMCP(args[1:])
 	case "probe":
 		exitCode, err = runProbe(ctx, args[1:])
 	case "plan":
@@ -103,6 +108,8 @@ Usage:
   latis scan [path] [flags]      Inventory repo into CycloneDX 1.7 CBOM and SARIF 2.1.0 (--pack pqc|hardening|all)
   latis diff [path] [flags]      PR posture-delta downgrade gate (base..head)
   latis verify [flags]           Live native Go TLS 1.3 ML-KEM probe, loopback test, and rootless sshd -T
+  latis verify-step [path]       Verify an independently authored change (base..head) against immutable git objects
+  latis mcp [flags]              Run thin read-only pure-Go stdio JSON-RPC 2.0 MCP server (--allow-exec=false by default)
   latis probe [targets...]       Probe live TLS, SSH, and JWKS/OIDC endpoints (or --discover <path>) into CycloneDX 1.7 CBOM and SARIF 2.1.0
   latis plan [path] [flags]      Build dependency-ordered stacked-PR and infra remediation plan
   latis migrate [path] [flags]   Execute bounded, adversarially verified wave remediation steps
@@ -627,6 +634,8 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 	challengerModel := fs.String("challenger-model", "", "optional model override for the adversarial challenger agent")
 	promptFile := fs.String("prompt-file", "", "optional Markdown prompt override layered after .latis/prompts/remediate.md")
 	reportPath := fs.String("report", "", "write full structured JSON migration report to path")
+	eventsFmt := fs.String("events", "", "optional structured event stream format (ndjson)")
+	eventsFile := fs.String("events-file", "", "optional path to write structured NDJSON events")
 	jsonOut := fs.Bool("json", true, "print structured JSON report to stdout (false prints Markdown)")
 
 	repo, err := parseRepoFlags(fs, args)
@@ -677,10 +686,11 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 		}
 	}
 
-	var progress io.Writer
-	if !*dryRun {
-		progress = os.Stderr
+	progress, eventWriter, closeEvents, err := configureEventOutput(*eventsFmt, *eventsFile, *dryRun)
+	if err != nil {
+		return 2, err
 	}
+	defer closeEvents()
 
 	rep, err := migrate.Run(ctx, migrate.Options{
 		RepoRoot:        repo,
@@ -703,6 +713,7 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 		ChallengerModel: *challengerModel,
 		PromptFile:      *promptFile,
 		Progress:        progress,
+		EventWriter:     eventWriter,
 	})
 	if err != nil {
 		return 1, err
@@ -736,6 +747,7 @@ func runInit(args []string) (int, error) {
 	target := fs.String("target", "all", "adapter target ("+strings.Join(adapters.ValidTargets, " | ")+")")
 	packName := fs.String("pack", string(model.PackPQC), "rule pack for generated CI gates (pqc | hardening | all)")
 	releaseVersion := fs.String("release-version", "", "optional Latis release version pinned in generated CI workflows (e.g. 0.3.0-rc.1)")
+	hooks := fs.Bool("hooks", false, "write opt-in passive verification hook (.latis/hooks/pre-commit-verify.sh) and MCP config snippet (never overwrites existing .mcp.json)")
 
 	repo, err := parseRepoFlags(fs, args)
 	if err != nil {
@@ -752,6 +764,7 @@ func runInit(args []string) (int, error) {
 	written, err := adapters.InitWithOptions(repo, *target, adapters.InitOptions{
 		Pack:           string(pack),
 		ReleaseVersion: *releaseVersion,
+		Hooks:          *hooks,
 	})
 	if err != nil {
 		return 1, err
@@ -1016,6 +1029,8 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		promptFile := fs.String("prompt-file", "", "optional Markdown prompt override layered on each migrated repo")
 		failFast := fs.Bool("fail-fast", false, "stop processing remaining repos after the first failed or plateaued repo")
 		reportPath := fs.String("report", "", "write full structured JSON fleet report to path")
+		eventsFmt := fs.String("events", "", "optional structured event stream format (ndjson)")
+		eventsFile := fs.String("events-file", "", "optional path to write structured NDJSON events")
 		jsonOut := fs.Bool("json", true, "print structured JSON fleet report to stdout (false prints Markdown)")
 
 		if err := fs.Parse(args[1:]); err != nil {
@@ -1094,10 +1109,11 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 			}
 		}
 
-		var progress io.Writer
-		if !*dryRun {
-			progress = os.Stderr
+		progress, eventWriter, closeEvents, err := configureEventOutput(*eventsFmt, *eventsFile, *dryRun)
+		if err != nil {
+			return 2, err
 		}
+		defer closeEvents()
 
 		rep, err := fleet.Run(ctx, fleet.Options{
 			ManifestPath:      *manifestPath,
@@ -1141,6 +1157,7 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 			FailFast:        *failFast,
 			Version:         version,
 			Progress:        progress,
+			EventWriter:     eventWriter,
 		})
 		if err != nil {
 			return 1, err

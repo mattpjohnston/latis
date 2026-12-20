@@ -1,0 +1,122 @@
+package scanner_test
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/scanner"
+)
+
+func TestHAProxyBCSrcNotUnconditionallyAvailable(t *testing.T) {
+	run := func(t *testing.T, cfg string) bool {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "haproxy.cfg"), []byte(cfg), 0o600); err != nil {
+			t.Fatalf("write haproxy.cfg: %v", err)
+		}
+		pol, err := policy.Default("")
+		if err != nil {
+			t.Fatalf("policy.Default: %v", err)
+		}
+		pol.Pack = model.PackHardening
+		res, err := scanner.ScanRepo(t.Context(), dir, pol)
+		if err != nil {
+			t.Fatalf("ScanRepo: %v", err)
+		}
+		for _, f := range res.ActiveFindings {
+			if f.RuleID == policy.RuleHardeningWAF && f.Severity == model.SeverityError {
+				return false
+			}
+		}
+		return true
+	}
+
+	// src is always present in http-request, so !{ var(txn.x) -m found } is unreachable (no credit).
+	if run(t, `
+frontend public
+  bind *:80
+  mode http
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request set-var(txn.x) src
+  http-request track-sc0 src
+  http-request deny deny_status 429 if !{ var(txn.x) -m found } { sc_http_req_rate(0) gt 10 }
+`) {
+		t.Fatal("expected !{ var(txn.x) -m found } after set-var(txn.x) src NOT to grant rate-limit credit")
+	}
+
+	// bc_src (backend connection source IP) is unavailable during http-request before server connect;
+	// it must NOT be treated as unconditionally always-present, so !{ var(txn.x) -m found } remains reachable.
+	if !run(t, `
+frontend public
+  bind *:80
+  mode http
+  stick-table type ip size 100k expire 30s store http_req_rate(10s)
+  http-request set-var(txn.x) bc_src
+  http-request track-sc0 src
+  http-request deny deny_status 429 if !{ var(txn.x) -m found } { sc_http_req_rate(0) gt 10 }
+`) {
+		t.Fatal("expected !{ var(txn.x) -m found } after set-var(txn.x) bc_src to stay reachable and grant rate-limit credit")
+	}
+}
+
+func TestScanRepoHardeningControlsPopulatedOnlyForPassingHardeningFiles(t *testing.T) {
+	dir := t.TempDir()
+	goodNginx := `http {
+  limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
+  server {
+    listen 80;
+    location / {
+      limit_req zone=api burst=20 nodelay;
+      proxy_pass http://127.0.0.1:8080;
+    }
+  }
+}
+`
+	badNginx := `http {
+  server {
+    listen 80;
+    location / {
+      proxy_pass http://127.0.0.1:8080;
+    }
+  }
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "good.conf"), []byte(goodNginx), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bad.conf"), []byte(badNginx), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	polHard, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	polHard.Pack = model.PackHardening
+	resHard, err := scanner.ScanRepo(t.Context(), dir, polHard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resHard.HardeningControls["good.conf"]) == 0 {
+		t.Fatalf("expected good.conf in HardeningControls, got %+v", resHard.HardeningControls)
+	}
+	if len(resHard.HardeningControls["bad.conf"]) != 0 {
+		t.Fatalf("expected failing bad.conf excluded from HardeningControls, got %+v", resHard.HardeningControls)
+	}
+
+	polPQC, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	polPQC.Pack = model.PackPQC
+	resPQC, err := scanner.ScanRepo(t.Context(), dir, polPQC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resPQC.HardeningControls) != 0 {
+		t.Fatalf("expected empty HardeningControls under pqc pack, got %+v", resPQC.HardeningControls)
+	}
+}

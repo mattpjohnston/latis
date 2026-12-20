@@ -283,19 +283,20 @@ type FilePosture struct {
 
 // ScanResult holds the full deterministic repository scan output.
 type ScanResult struct {
-	Repo           string    `json:"repo"`
-	Policy         string    `json:"policy"`
-	Pack           PackID    `json:"pack,omitempty"`
-	CommitSHA      string    `json:"commit_sha,omitempty"`
-	ElapsedMS      float64   `json:"elapsed_ms"`
-	FilesScanned   int       `json:"files_scanned"`
-	CertsInspected int       `json:"certs_inspected"`
-	ActiveFindings []Finding `json:"findings"`
-	ExemptedCount  int       `json:"exempted_count"`
-	TestSuppressed int       `json:"test_suppressed"`
-	FeedbackMuted  int       `json:"feedback_muted"`
-	AuditSkipped   int       `json:"audit_skipped,omitempty"`
-	Assets         []Asset   `json:"assets"`
+	Repo              string              `json:"repo"`
+	Policy            string              `json:"policy"`
+	Pack              PackID              `json:"pack,omitempty"`
+	CommitSHA         string              `json:"commit_sha,omitempty"`
+	ElapsedMS         float64             `json:"elapsed_ms"`
+	FilesScanned      int                 `json:"files_scanned"`
+	CertsInspected    int                 `json:"certs_inspected"`
+	ActiveFindings    []Finding           `json:"findings"`
+	ExemptedCount     int                 `json:"exempted_count"`
+	TestSuppressed    int                 `json:"test_suppressed"`
+	FeedbackMuted     int                 `json:"feedback_muted"`
+	AuditSkipped      int                 `json:"audit_skipped,omitempty"`
+	Assets            []Asset             `json:"assets"`
+	HardeningControls map[string][]string `json:"-"`
 }
 
 // DiffResult holds the deterministic PR downgrade gate result.

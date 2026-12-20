@@ -106,6 +106,20 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
+	emitter := migrate.NewEventEmitter(opts.EventWriter, opts.RunID)
+	emitter.Emit(migrate.EventRunStarted, "", "", 0, map[string]any{
+		"fleet":  fleetName,
+		"policy": defaultPolicyName,
+		"pack":   defaultPack,
+		"repos":  len(targets),
+	})
+	var completedSummary Summary
+	defer func() {
+		emitter.Emit(migrate.EventRunCompleted, "", "", 0, map[string]any{
+			"summary":    completedSummary,
+			"elapsed_ms": float64(time.Since(start).Microseconds()) / 1000.0,
+		})
+	}()
 
 	stateDir := strings.TrimSpace(opts.StateDir)
 	if stateDir == "" {
@@ -597,10 +611,14 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	}
 
 	elapsedMS := float64(time.Since(start).Microseconds()) / 1000.0
+	var report *Report
 	if len(opts.Tags) > 0 {
-		return ckpt.buildReportForRepos(resumed, opts.Migrate, opts.DryRun, elapsedMS, activeIDs), nil
+		report = ckpt.buildReportForRepos(resumed, opts.Migrate, opts.DryRun, elapsedMS, activeIDs)
+	} else {
+		report = ckpt.BuildReport(resumed, opts.Migrate, opts.DryRun, elapsedMS)
 	}
-	return ckpt.BuildReport(resumed, opts.Migrate, opts.DryRun, elapsedMS), nil
+	completedSummary = report.Summary
+	return report, nil
 }
 
 // Status loads the persisted checkpoint from stateDir and builds a deterministic status report.
@@ -1138,6 +1156,8 @@ func executeBudgetedRepoMigration(
 			InstallGate:     true,
 			InstallGateOnly: true,
 			Progress:        opts.Progress,
+			EventWriter:     opts.EventWriter,
+			RunID:           opts.RunID,
 			LookPath:        opts.LookPath,
 			Getenv:          opts.Getenv,
 		})
@@ -1278,6 +1298,8 @@ func executeBudgetedRepoMigration(
 			ChallengerModel:  opts.ChallengerModel,
 			PromptFile:       opts.PromptFile,
 			Progress:         opts.Progress,
+			EventWriter:      opts.EventWriter,
+			RunID:            opts.RunID,
 			Runner:           opts.Runner,
 			ChallengerRunner: opts.ChallengerRunner,
 			LookPath:         opts.LookPath,

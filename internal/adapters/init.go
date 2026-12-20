@@ -26,6 +26,7 @@ const (
 type InitOptions struct {
 	Pack           string
 	ReleaseVersion string
+	Hooks          bool
 }
 
 //go:embed templates/*
@@ -140,7 +141,7 @@ func InitWithOptions(repoRoot string, target string, opts InitOptions) ([]string
 
 	written := []string{}
 	seen := map[string]bool{}
-	write := func(rel string, data []byte) error {
+	writeWithMode := func(rel string, data []byte, mode os.FileMode) error {
 		if seen[rel] {
 			return nil
 		}
@@ -149,11 +150,14 @@ func InitWithOptions(repoRoot string, target string, opts InitOptions) ([]string
 		if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
 			return err
 		}
-		if err := os.WriteFile(dst, data, 0o600); err != nil {
+		if err := os.WriteFile(dst, data, mode); err != nil {
 			return err
 		}
 		written = append(written, rel)
 		return nil
+	}
+	write := func(rel string, data []byte) error {
+		return writeWithMode(rel, data, 0o600)
 	}
 
 	targets := []string{t}
@@ -187,6 +191,7 @@ func InitWithOptions(repoRoot string, target string, opts InitOptions) ([]string
 			"__LATIS_REPO__", DefaultReleaseRepo,
 			"__LATIS_VERSION__", releaseVersion,
 			"__LATIS_DIFF_FLAGS__", diffFlags,
+			"__LATIS_PACK__", normPack,
 		)
 		for _, fm := range files {
 			raw, err := templateFS.ReadFile(fm.tmpl)
@@ -196,6 +201,34 @@ func InitWithOptions(repoRoot string, target string, opts InitOptions) ([]string
 			rendered := replacer.Replace(string(raw))
 			if err := write(fm.dest, []byte(rendered)); err != nil {
 				return written, err
+			}
+		}
+	}
+
+	if opts.Hooks {
+		hookReplacer := strings.NewReplacer(
+			"__LATIS_DIFF_FLAGS__", diffFlags,
+			"__LATIS_PACK__", normPack,
+		)
+		hookRaw, hookReadErr := templateFS.ReadFile("templates/hook-pre-commit-verify.sh")
+		if hookReadErr != nil {
+			return written, hookReadErr
+		}
+		if writeErr := writeWithMode(".latis/hooks/pre-commit-verify.sh", []byte(hookReplacer.Replace(string(hookRaw))), 0o750); writeErr != nil {
+			return written, writeErr
+		}
+		mcpRaw, mcpReadErr := templateFS.ReadFile("templates/mcp-config.json")
+		if mcpReadErr != nil {
+			return written, mcpReadErr
+		}
+		mcpRendered := []byte(hookReplacer.Replace(string(mcpRaw)))
+		if writeErr := write(".latis/mcp.example.json", mcpRendered); writeErr != nil {
+			return written, writeErr
+		}
+		// Never clobber a pre-existing user .mcp.json configuration.
+		if _, statErr := os.Lstat(filepath.Join(repoRoot, ".mcp.json")); os.IsNotExist(statErr) {
+			if writeErr := write(".mcp.json", mcpRendered); writeErr != nil {
+				return written, writeErr
 			}
 		}
 	}

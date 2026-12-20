@@ -268,6 +268,8 @@ type Options struct {
 	FailFast          bool
 	Version           string
 	Progress          io.Writer
+	EventWriter       io.Writer
+	RunID             string
 
 	// Optional dependency hooks for hermetic testing. Nil uses standard OS defaults.
 	Runner           migrate.AgentRunner

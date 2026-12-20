@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "latis": {
+      "command": "latis",
+      "args": ["mcp", "--repo", ".", "--pack", "__LATIS_PACK__"]
+    }
+  }
+}

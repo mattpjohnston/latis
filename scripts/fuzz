@@ -12,4 +12,5 @@ go test ./internal/scanner -run='^$' -fuzz='^FuzzScanFileBytes$' -fuzztime="$FUZ
 go test ./internal/migrate -run='^$' -fuzz='^FuzzParseChallengerVerdict$' -fuzztime="$FUZZTIME"
 go test ./internal/fleet -run='^$' -fuzz='^FuzzLoadCheckpoint$' -fuzztime="$FUZZTIME"
 go test ./internal/fleet -run='^$' -fuzz='^FuzzLoadManifest$' -fuzztime="$FUZZTIME"
+go test ./internal/mcp -run='^$' -fuzz='^FuzzMCPJSONRPCRequest$' -fuzztime="$FUZZTIME"
 echo "==> PASS: all fuzz targets clean"

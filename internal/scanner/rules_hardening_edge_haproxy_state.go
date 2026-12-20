@@ -2619,7 +2619,7 @@ func parseHAProxyHdrOccIndex(rawTok string) (occ int, hasOcc bool) {
 func classifyHAProxyTrackKeyAvail(rawTrackKey string, ep haproxyMutationEpochs) haproxyTrackKeyAvail {
 	ff := haproxyParseFetchField(rawTrackKey)
 	switch ff.fetchName {
-	case "src", "fc_src", "bc_src", "src_port", "dst", "dst_port",
+	case "src", "fc_src", "src_port", "dst", "dst_port",
 		"str", "int", "bool", "ipv4", "ipv6", "bin",
 		"path", "pathq", "url", "url32", "url32+src", "method",
 		"base", "base32", "base32+src", "date", "rand", "uuid",

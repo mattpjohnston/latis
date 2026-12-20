@@ -159,9 +159,9 @@ func BuildStepBrief(in BriefInput) string {
 			fmt.Fprintf(&b, "- %s\n", line)
 		}
 	}
-	controls := extractControlCases(in.Scan, in.Step.Files)
+	controls, heading := extractControlCasesForPack(in.Scan, in.Step.Files, in.Pack)
 	if len(controls) > 0 {
-		b.WriteString("\nPassing PQC-ready control-case files already present in this repository for direct comparison:\n")
+		b.WriteString("\n" + heading + "\n")
 		for _, c := range controls {
 			fmt.Fprintf(&b, "- %s\n", c)
 		}
@@ -293,36 +293,71 @@ func extractRuntimeConstraints(scan *model.ScanResult) []string {
 	return out
 }
 
-func extractControlCases(scan *model.ScanResult, stepFiles []string) []string {
+func extractControlCasesForPack(scan *model.ScanResult, stepFiles []string, pack model.PackID) ([]string, string) {
 	if scan == nil {
-		return nil
+		return nil, ""
 	}
 	stepSet := map[string]bool{}
 	for _, f := range stepFiles {
 		stepSet[f] = true
 	}
-	byFile := map[string][]string{}
-	for _, a := range scan.Assets {
-		if a.Posture != model.PosturePQCReady {
-			continue
+	collectPQC := func() []string {
+		byFile := map[string][]string{}
+		for _, a := range scan.Assets {
+			if a.Posture != model.PosturePQCReady {
+				continue
+			}
+			if stepSet[a.File] || strings.HasPrefix(a.File, "tls://") || strings.HasPrefix(a.File, "ssh://") {
+				continue
+			}
+			byFile[sanitizePromptCodeSpan(a.File)] = append(byFile[sanitizePromptCodeSpan(a.File)], sanitizePromptText(a.Name))
 		}
-		if stepSet[a.File] || strings.HasPrefix(a.File, "tls://") || strings.HasPrefix(a.File, "ssh://") {
-			continue
+		files := make([]string, 0, len(byFile))
+		for f := range byFile {
+			files = append(files, f)
 		}
-		byFile[sanitizePromptCodeSpan(a.File)] = append(byFile[sanitizePromptCodeSpan(a.File)], sanitizePromptText(a.Name))
+		sort.Strings(files)
+		out := make([]string, 0, len(files))
+		for _, f := range files {
+			names := uniqueStrings(byFile[f])
+			out = append(out, fmt.Sprintf("`%s` (%s)", f, strings.Join(names, ", ")))
+		}
+		return out
 	}
-	files := make([]string, 0, len(byFile))
-	for f := range byFile {
-		files = append(files, f)
+	collectHardening := func() []string {
+		if len(scan.HardeningControls) == 0 {
+			return nil
+		}
+		files := make([]string, 0, len(scan.HardeningControls))
+		for f := range scan.HardeningControls {
+			if stepSet[f] || strings.HasPrefix(f, "tls://") || strings.HasPrefix(f, "ssh://") {
+				continue
+			}
+			files = append(files, f)
+		}
+		sort.Strings(files)
+		out := make([]string, 0, len(files))
+		for _, f := range files {
+			rawKeys := scan.HardeningControls[f]
+			safeKeys := make([]string, 0, len(rawKeys))
+			for _, k := range rawKeys {
+				safeKeys = append(safeKeys, sanitizePromptText(k))
+			}
+			out = append(out, fmt.Sprintf("`%s` (%s)", sanitizePromptCodeSpan(f), strings.Join(uniqueStrings(safeKeys), ", ")))
+		}
+		return out
 	}
-	sort.Strings(files)
 
-	out := make([]string, 0, len(files))
-	for _, f := range files {
-		names := uniqueStrings(byFile[f])
-		out = append(out, fmt.Sprintf("`%s` (%s)", f, strings.Join(names, ", ")))
+	switch pack {
+	case model.PackHardening:
+		return collectHardening(), "Passing hardening control-case files already present in this repository for direct comparison:"
+	case model.PackAll:
+		combined := append(collectPQC(), collectHardening()...)
+		sort.Strings(combined)
+		return combined, "Passing control-case files already present in this repository for direct comparison:"
+	default:
+		return collectPQC(), "Passing PQC-ready control-case files already present in this repository for direct comparison:"
 	}
-	return out
 }
 
 // sanitizePromptText neutralizes untrusted config/finding text interpolated into single-line
