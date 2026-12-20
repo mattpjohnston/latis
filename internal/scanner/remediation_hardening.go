@@ -2864,7 +2864,11 @@ func hclEvalTargetedRat(n *gotreesitter.Node, lang *gotreesitter.Language, src [
 					qInt := new(big.Int).Quo(qRat.Num(), qRat.Denom())
 					prod := new(big.Rat).Mul(new(big.Rat).SetInt(qInt), rhs.rat)
 					res = new(big.Rat).Sub(lhs.rat, prod)
-					negZero = res.Sign() == 0 && lhs.negZero
+					if res.Sign() == 0 && lhsNeg {
+						// Signed-zero modulo depends on operand signs (`-0 % -1 == 0`, `-0 % 1 == -0`).
+						return tfTargetedNumber{}, false
+					}
+					negZero = false
 				default:
 					continue
 				}
@@ -2975,6 +2979,11 @@ func formatTFTargetedNumber(n tfTargetedNumber) (string, bool) {
 		num.Mul(num, pow)
 	}
 	digits := num.String()
+	// OpenTofu/cty formats non-integer binary floats via 512-bit precision decimal conversion,
+	// so very long expansions (e.g. 2^-224) can round differently than exact rational expansion.
+	if scale > 64 || len(digits) > 64 {
+		return "", false
+	}
 	var s string
 	if len(digits) <= scale {
 		s = "0." + strings.Repeat("0", scale-len(digits)) + digits
@@ -3377,6 +3386,9 @@ func (st *tfTargetedEvalState) resolveNode(expr *gotreesitter.Node, steps []tfTa
 				if st.inTry > 0 {
 					tk, tSt := st.inferElemKind(condKids[1], depth+1)
 					fk, fSt := st.inferElemKind(condKids[2], depth+1)
+					if tSt == tfTargetedUnresolved || fSt == tfTargetedUnresolved {
+						return nil, nil, tfTargetedUnresolved
+					}
 					if tSt == tfTargetedResolved && fSt == tfTargetedResolved {
 						if _, uSt := unifyTFCollectionElemKinds(tk, fk); uSt != tfTargetedResolved {
 							return nil, nil, tfTargetedUnresolved
@@ -3393,6 +3405,9 @@ func (st *tfTargetedEvalState) resolveNode(expr *gotreesitter.Node, steps []tfTa
 			case tfTargetedNotFound:
 				return nil, nil, tfTargetedNotFound
 			default:
+				if st.inTry > 0 {
+					return nil, nil, tfTargetedUnresolved
+				}
 				// Dynamic condition: hand back to caller with remaining steps so both branches are checked.
 				return n, steps, tfTargetedResolved
 			}
@@ -3842,6 +3857,7 @@ func (st *tfTargetedEvalState) validateUniformCollectionTypes(coll *gotreesitter
 		return tfTargetedUnresolved
 	}
 	acc := tfKindNull
+	sawNull := false
 	sawString := false
 	sawNumber := false
 	sawBool := false
@@ -3872,6 +3888,7 @@ func (st *tfTargetedEvalState) validateUniformCollectionTypes(coll *gotreesitter
 		case tfKindObject:
 			sawObject = true
 		case tfKindNull:
+			sawNull = true
 		case tfKindUnknown:
 			sawUnknown = true
 			continue
@@ -3891,6 +3908,9 @@ func (st *tfTargetedEvalState) validateUniformCollectionTypes(coll *gotreesitter
 		}
 	}
 	if sawUnknown {
+		return tfTargetedUnresolved
+	}
+	if sawNull && (sawTuple || sawObject) {
 		return tfTargetedUnresolved
 	}
 	if (sawTuple && sawObject) || ((sawTuple || sawObject) && (sawString || sawNumber || sawBool)) {
@@ -4130,12 +4150,12 @@ func (st *tfTargetedEvalState) evalStaticBoolTarget(target *gotreesitter.Node) (
 			return false, strSt
 		}
 		switch s {
-		case "true":
+		case "true", "1":
 			return true, tfTargetedResolved
-		case "false":
+		case "false", "0":
 			return false, tfTargetedResolved
 		default:
-			return false, tfTargetedNotFound
+			return false, tfTargetedUnresolved
 		}
 	}
 	return false, tfTargetedUnresolved
@@ -4647,7 +4667,7 @@ func isExactSMPExtendedPictographic(r rune) bool {
 		(r >= 0x1F250 && r <= 0x1F251) || (r >= 0x1F300 && r <= 0x1F321) ||
 		(r >= 0x1F324 && r <= 0x1F393) || (r >= 0x1F396 && r <= 0x1F397) ||
 		(r >= 0x1F399 && r <= 0x1F39B) || (r >= 0x1F39E && r <= 0x1F3F0) ||
-		(r >= 0x1F3F3 && r <= 0x1F3F5) || (r >= 0x1F3F7 && r <= 0x1F4FD) ||
+		(r >= 0x1F3F3 && r <= 0x1F3F5) || (r >= 0x1F3F7 && r <= 0x1F3FA) || (r >= 0x1F400 && r <= 0x1F4FD) ||
 		(r >= 0x1F4FF && r <= 0x1F53D) || (r >= 0x1F549 && r <= 0x1F54E) ||
 		(r >= 0x1F550 && r <= 0x1F567) || (r >= 0x1F56F && r <= 0x1F570) ||
 		(r >= 0x1F573 && r <= 0x1F57A) || r == 0x1F587 || (r >= 0x1F58A && r <= 0x1F58D) ||
@@ -4846,12 +4866,12 @@ func isSupportedSubstrNFC(s string) bool {
 			prevInEP = false
 		case (r >= 0x0E01 && r <= 0x0E5B) || (r >= 0x0E81 && r <= 0x0EDF):
 			prevInEP = false
-		case isStableSubstrEP(r):
-			prevInEP = true
 		case r >= 0x1F3FB && r <= 0x1F3FF:
 			if !hasPrev || !prevInEP {
 				return false
 			}
+			prevInEP = true
+		case isStableSubstrEP(r):
 			prevInEP = true
 		case r == 0xFE0F:
 			if !hasPrev || !prevInEP {
@@ -4910,6 +4930,13 @@ func (st *tfTargetedEvalState) evalString(expr *gotreesitter.Node, steps []tfTar
 	if node.Type(st.lang) == "conditional" {
 		condKids := hclNonCommentNamedChildren(node, st.lang)
 		if len(condKids) == 3 {
+			if st.inTry > 0 {
+				if _, predSt := st.evalBoolPredicate(condKids[0], depth+1); predSt == tfTargetedNotFound {
+					return "", tfTargetedNotFound
+				} else if predSt != tfTargetedResolved {
+					return "", tfTargetedUnresolved
+				}
+			}
 			tv, tst := st.evalString(condKids[1], remSteps, depth+1)
 			fv, fst := st.evalString(condKids[2], remSteps, depth+1)
 			if tst == tfTargetedAmbiguous || fst == tfTargetedAmbiguous {

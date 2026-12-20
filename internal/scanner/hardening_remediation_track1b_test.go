@@ -421,6 +421,45 @@ EGRESS
 			name:    "r2_b4_substr_myanmar_conjunct_fails_closed",
 			dirExpr: `try({"EGRESS"="EGRESS"}[substr("က္ကEGRESS",1,6)],"INGRESS")`,
 		},
+		// Round 3 B2: signed-zero modulo and very long dyadic decimal formatting.
+		{
+			name:    "r3_b2_try_neg_zero_mod_neg_one_fails_closed",
+			dirExpr: `try({"0"="INGRESS"}[-0 % -1], "EGRESS")`,
+		},
+		{
+			name:    "r3_b2_try_long_dyadic_tostring_fails_closed",
+			dirExpr: `try({"5"="EGRESS"}[substr(tostring(1 / 26959946667150639794667015087019630673637144422540572481103610249216),-1,1)],"INGRESS")`,
+		},
+		// Round 3 B3: numeric-string predicates, null+tuple list, unresolved branch kind, dynamic predicate.
+		{
+			name:    "r3_b3_try_conditional_string_1_predicate",
+			dirExpr: `try({x="INGRESS",y=("1" ? 1 : 2)},{x="EGRESS"}).x`,
+		},
+		{
+			name:    "r3_b3_try_conditional_string_0_predicate",
+			dirExpr: `try({x="INGRESS",y=("0" ? 1 : 2)},{x="EGRESS"}).x`,
+		},
+		{
+			name:    "r3_b3_try_tolist_null_and_tuple_fails_closed",
+			dirExpr: `try({x="EGRESS",y=tolist([null,[1]])},{x="INGRESS"}).x`,
+		},
+		{
+			name:    "r3_b3_try_conditional_unresolved_other_branch",
+			dirExpr: `try({x="EGRESS",y=(true ? 1 : can(1))},{x="INGRESS"}).x`,
+		},
+		{
+			name:    "r3_b3_try_dynamic_flag_same_branch_fails_closed",
+			dirExpr: `try(var.flag ? "EGRESS" : "EGRESS","INGRESS")`,
+		},
+		// Round 3 B4: skin-tone modifier inside Devanagari conjunct must fail closed.
+		{
+			name:    "r3_b4_substr_devanagari_skin_tone_1f3fd_fails_closed",
+			dirExpr: `try({"EGRESS"="EGRESS"}[substr("क्\U0001F3FDषEGRESS",2,6)],"INGRESS")`,
+		},
+		{
+			name:    "r3_b4_substr_devanagari_skin_tone_1f3fb_fails_closed",
+			dirExpr: `try({"EGRESS"="EGRESS"}[substr("क्\U0001F3FBषEGRESS",2,6)],"INGRESS")`,
+		},
 	}
 
 	for _, tc := range rejectCases {
