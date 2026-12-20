@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -456,6 +457,58 @@ func TestAuditStateSaveCompactFallbackAndSizeLimitPreservesExistingLedger(t *tes
 		}
 		if _, statErr := os.Stat(filepath.Join(freshRepo, ".latis")); !os.IsNotExist(statErr) {
 			t.Fatalf("expected .latis dir not to be created on oversized Save, statErr=%v", statErr)
+		}
+	})
+
+	t.Run("oversized_zero_value_ledger_leaves_receiver_unchanged", func(t *testing.T) {
+		freshRepo := t.TempDir()
+		oversized := &policy.AuditStateLedger{Policy: strings.Repeat("x", maxBytes+1)}
+		saveErr := oversized.Save(freshRepo)
+		if saveErr == nil || !strings.Contains(saveErr.Error(), "exceeds maximum allowed size") {
+			t.Fatalf("expected size-limit error, got %v", saveErr)
+		}
+		if oversized.Version != "" || oversized.Files != nil || oversized.Findings != nil {
+			t.Fatalf("expected failed Save not to mutate receiver fields, got version=%q files=%v findings=%v",
+				oversized.Version, oversized.Files, oversized.Findings)
+		}
+	})
+
+	t.Run("concurrent_first_save_into_fresh_repo_succeeds", func(t *testing.T) {
+		for attempt := range 3 {
+			freshRepo := t.TempDir()
+			large := policy.NewAuditStateLedger()
+			large.Policy = strings.Repeat("p", 12*1024*1024)
+			small := policy.NewAuditStateLedger()
+			small.Policy = "nsa-hybrid-2026"
+
+			errs := make([]error, 2)
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				errs[0] = large.Save(freshRepo)
+			}()
+			go func() {
+				defer wg.Done()
+				time.Sleep(5 * time.Millisecond)
+				errs[1] = small.Save(freshRepo)
+			}()
+			wg.Wait()
+			if errs[0] != nil || errs[1] != nil {
+				t.Fatalf("attempt %d: concurrent first-save errors: large=%v small=%v", attempt, errs[0], errs[1])
+			}
+			entries, dirErr := os.ReadDir(filepath.Join(freshRepo, ".latis"))
+			if dirErr != nil {
+				t.Fatalf("attempt %d: ReadDir(.latis): %v", attempt, dirErr)
+			}
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), ".audit-state-") && strings.HasSuffix(e.Name(), ".tmp") {
+					t.Fatalf("attempt %d: leaked temp file %q", attempt, e.Name())
+				}
+			}
+			if _, loadErr := policy.LoadAuditState(freshRepo); loadErr != nil {
+				t.Fatalf("attempt %d: LoadAuditState after concurrent first-save: %v", attempt, loadErr)
+			}
 		}
 	})
 }
