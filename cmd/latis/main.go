@@ -270,12 +270,26 @@ func runVerify(ctx context.Context, args []string) (int, error) {
 		}
 	}
 
-	if *sshConfigs != "" {
+	sshConfigsExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "sshd-config" {
+			sshConfigsExplicit = true
+		}
+	})
+
+	if sshConfigsExplicit {
+		var sshPaths []string
 		for _, p := range strings.Split(*sshConfigs, ",") {
 			p = strings.TrimSpace(p)
 			if p == "" {
 				continue
 			}
+			sshPaths = append(sshPaths, p)
+		}
+		if len(sshPaths) == 0 {
+			return 2, errors.New("empty path argument for --sshd-config")
+		}
+		for _, p := range sshPaths {
 			r := verify.SSHConfig(ctx, p)
 			rep.SSHChecks = append(rep.SSHChecks, r)
 			if r.Error != "" || !r.PQCKEXActive {
@@ -284,7 +298,7 @@ func runVerify(ctx context.Context, args []string) (int, error) {
 		}
 	}
 
-	if *loopback && *tlsTargets == "" && *sshConfigs == "" {
+	if *loopback && *tlsTargets == "" && !sshConfigsExplicit {
 		pqcRes, classicRes, err := verify.LoopbackSelfTest(ctx)
 		if err != nil {
 			return 1, err
@@ -657,6 +671,14 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 			return 2, nil
 		}
 		return 2, err
+	}
+
+	if valErr := validateReportAndEventsPaths(*reportPath, *eventsFile); valErr != nil {
+		if earlyNDJSONStderr {
+			emitCLIErrorEvent(nil, "migrate", valErr)
+			return 2, nil
+		}
+		return 2, valErr
 	}
 
 	progress, emitter, ndjsonStderr, closeEvents, err := configureEventOutput(*eventsFmt, *eventsFile, *dryRun)
@@ -1073,6 +1095,14 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 				return 2, nil
 			}
 			return 2, err
+		}
+
+		if valErr := validateReportAndEventsPaths(*reportPath, *eventsFile); valErr != nil {
+			if earlyNDJSONStderr {
+				emitCLIErrorEvent(nil, "fleet", valErr)
+				return 2, nil
+			}
+			return 2, valErr
 		}
 
 		progress, emitter, ndjsonStderr, closeEvents, err := configureEventOutput(*eventsFmt, *eventsFile, *dryRun)

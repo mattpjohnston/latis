@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/mattpjohnston/latis/internal/mcp"
@@ -69,6 +71,7 @@ func detectNDJSONStderrMode(fs *flag.FlagSet, args []string) bool {
 			hasEq = true
 		}
 		f := fs.Lookup(name)
+		consumedNext := false
 		if !hasEq && f != nil {
 			isBool := false
 			if bf, ok := f.Value.(boolFlag); ok && bf.IsBoolFlag() {
@@ -77,16 +80,53 @@ func detectNDJSONStderrMode(fs *flag.FlagSet, args []string) bool {
 			if !isBool && i+1 < len(args) {
 				i++
 				val = args[i]
+				consumedNext = true
 			}
 		}
 		switch name {
 		case "events":
-			eventsFmt = val
+			if hasEq || consumedNext {
+				eventsFmt = val
+			}
 		case "events-file":
-			eventsFile = val
+			if hasEq || consumedNext {
+				eventsFile = val
+			}
 		}
 	}
 	return strings.EqualFold(strings.TrimSpace(eventsFmt), "ndjson") && strings.TrimSpace(eventsFile) == ""
+}
+
+func validateReportAndEventsPaths(reportPath, eventsFile string) error {
+	if reportPath != "" && strings.TrimSpace(reportPath) == "" {
+		return errors.New("invalid --report path: must not be whitespace-only")
+	}
+	if eventsFile != "" && strings.TrimSpace(eventsFile) == "" {
+		return errors.New("invalid --events-file path: must not be whitespace-only")
+	}
+	rTrim := strings.TrimSpace(reportPath)
+	eTrim := strings.TrimSpace(eventsFile)
+	if rTrim != "" && eTrim != "" {
+		if canonicalComparablePath(rTrim) == canonicalComparablePath(eTrim) {
+			return errors.New("--report and --events-file must not point to the same path")
+		}
+	}
+	return nil
+}
+
+func canonicalComparablePath(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	if resolved, evalErr := filepath.EvalSymlinks(abs); evalErr == nil {
+		return filepath.Clean(resolved)
+	}
+	parent := filepath.Dir(abs)
+	if resolvedParent, evalErr := filepath.EvalSymlinks(parent); evalErr == nil {
+		return filepath.Clean(filepath.Join(resolvedParent, filepath.Base(abs)))
+	}
+	return filepath.Clean(abs)
 }
 
 func emitCLIErrorEvent(emitter *migrate.EventEmitter, scope string, err error) {

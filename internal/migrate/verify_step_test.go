@@ -696,4 +696,113 @@ func TestRunVerifyStepGlobsTagsProbeAndSSHDedup(t *testing.T) {
 	if allRep.Verdict != model.VerifyVerdictFailed {
 		t.Fatalf("expected --pack all to fail when hardening defect remains, got %s (%+v)", allRep.Verdict, allRep.Checks)
 	}
+	sawHardTargetFinding := false
+	for _, chk := range allRep.Checks {
+		if chk.Name == "target-findings" && !chk.Passed {
+			for _, f := range chk.Findings {
+				if f.RuleID == policy.RuleHardeningWAF {
+					sawHardTargetFinding = true
+				}
+			}
+		}
+	}
+	if !sawHardTargetFinding {
+		t.Fatalf("expected --pack all to fail specifically on target-findings with %s, got %+v", policy.RuleHardeningWAF, allRep.Checks)
+	}
+
+	// 5. Unmatched directory selector in combined targets must not cause false integrity failure;
+	// unmatched directory selector alone leaves scope empty and rejects changed files.
+	comboDirRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: dir,
+		Policy:   pol,
+		BaseRef:  "main",
+		HeadRef:  "fix",
+		Targets:  []string{"edge/nginx.conf", "other/"},
+		Rules:    []model.RuleID{policy.RuleHardeningWAF},
+		NoExec:   true,
+	})
+	if err != nil {
+		t.Fatalf("combined unmatched dir RunVerifyStep: %v", err)
+	}
+	if comboDirRep.Verdict != model.VerifyVerdictPassed {
+		t.Fatalf("expected edge/nginx.conf,other/ to pass, got %s (%+v)", comboDirRep.Verdict, comboDirRep.Checks)
+	}
+	onlyOtherDirRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: dir,
+		Policy:   pol,
+		BaseRef:  "main",
+		HeadRef:  "fix",
+		Targets:  []string{"other/"},
+		Rules:    []model.RuleID{policy.RuleHardeningWAF},
+		NoExec:   true,
+	})
+	if err != nil {
+		t.Fatalf("only unmatched dir RunVerifyStep: %v", err)
+	}
+	sawOtherScopeErr := false
+	for _, chk := range onlyOtherDirRep.Checks {
+		if chk.FailureCode == model.FailureScopeViolation {
+			sawOtherScopeErr = true
+		}
+	}
+	if onlyOtherDirRep.Verdict != model.VerifyVerdictFailed || !sawOtherScopeErr {
+		t.Fatalf("expected other/ alone to fail with scope_violation, got %s (%+v)", onlyOtherDirRep.Verdict, onlyOtherDirRep.Checks)
+	}
+}
+
+func TestRunVerifyStepDiscoversSSHParentForChangedDropIn(t *testing.T) {
+	dir := initTestGitRepo(t, map[string]string{
+		"ssh/sshd_config":           "Include sshd_config.d/*.conf\n",
+		"ssh/sshd_config.d/10.conf": "KexAlgorithms curve25519-sha256\n",
+	})
+	commitFile(t, dir, "ssh-dropin", "ssh/sshd_config.d/10.conf", "KexAlgorithms mlkem768x25519-sha256\nInvalidDirective yes\n", "update drop-in with invalid directive")
+
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol.Pack = model.PackPQC
+
+	// Passive mode must emit an unknown sshd-effective-config check for the unchanged parent ssh/sshd_config.
+	passiveRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: dir,
+		Policy:   pol,
+		BaseRef:  "main",
+		HeadRef:  "ssh-dropin",
+		Targets:  []string{"ssh/"},
+		Rules:    []model.RuleID{policy.RuleSSHKEX},
+		NoExec:   true,
+	})
+	if err != nil {
+		t.Fatalf("passive drop-in RunVerifyStep: %v", err)
+	}
+	if passiveRep.Verdict != model.VerifyVerdictReviewRequired {
+		t.Fatalf("expected review_required in passive mode for changed SSH drop-in, got %s (%+v)", passiveRep.Verdict, passiveRep.Checks)
+	}
+	sawParentCheck := false
+	for _, chk := range passiveRep.Checks {
+		if chk.Name == "sshd-effective-config" && chk.Outcome == model.OutcomeUnknown && strings.Contains(chk.Command, "ssh/sshd_config") {
+			sawParentCheck = true
+		}
+	}
+	if !sawParentCheck {
+		t.Fatalf("expected sshd-effective-config check for parent ssh/sshd_config, got %+v", passiveRep.Checks)
+	}
+
+	// Active mode must execute sshd -T against parent ssh/sshd_config and fail on InvalidDirective.
+	activeRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: dir,
+		Policy:   pol,
+		BaseRef:  "main",
+		HeadRef:  "ssh-dropin",
+		Targets:  []string{"ssh/"},
+		Rules:    []model.RuleID{policy.RuleSSHKEX},
+		NoExec:   false,
+	})
+	if err != nil {
+		t.Fatalf("active drop-in RunVerifyStep: %v", err)
+	}
+	if activeRep.Verdict != model.VerifyVerdictFailed {
+		t.Fatalf("expected active mode to fail on invalid directive in SSH drop-in, got %s (%+v)", activeRep.Verdict, activeRep.Checks)
+	}
 }

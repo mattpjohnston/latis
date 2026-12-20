@@ -265,13 +265,14 @@ func verifyStepAtCommitWithMode(ctx context.Context, repoRoot string, step plan.
 		}
 	}
 
+	sshParents := discoverSSHParentsForStep(ctx, repoRoot, headTreeSHA, step)
 	var cmdChecks []CheckResult
 	var cmdPassed bool
 	if noExec {
-		cmdChecks = collectPendingVerifyCommands(step)
+		cmdChecks = collectPendingVerifyCommands(step, sshParents)
 		cmdPassed = len(cmdChecks) == 0
 	} else {
-		cmdChecks, cmdPassed = runStepVerifyCommands(ctx, repoRoot, step, verifyPol, headTreeSHA)
+		cmdChecks, cmdPassed = runStepVerifyCommands(ctx, repoRoot, step, verifyPol, headTreeSHA, sshParents)
 		for i := range cmdChecks {
 			cmdChecks[i] = classifyCommandCheck(cmdChecks[i])
 		}
@@ -301,7 +302,57 @@ func classifyCommandCheck(chk CheckResult) CheckResult {
 	return chk
 }
 
-func collectPendingVerifyCommands(step plan.Step) []CheckResult {
+func isSSHParentConfigPath(p string) bool {
+	lower := strings.ToLower(p)
+	if strings.HasPrefix(lower, "sshd_config.d/") || strings.Contains(lower, "/sshd_config.d/") {
+		return false
+	}
+	return strings.HasPrefix(path.Base(lower), "sshd_config")
+}
+
+func discoverSSHParentsForStep(ctx context.Context, repoRoot, headTreeSHA string, step plan.Step) []string {
+	if step.ID != "w2-ssh-kex" && step.ID != "w3-ssh-auth" && !slices.Contains(step.Rules, policy.RuleSSHKEX) && !slices.Contains(step.Rules, policy.RuleSSHAuth) {
+		return nil
+	}
+	if len(step.Files) == 0 {
+		return nil
+	}
+	paths, err := gitutil.NewSSHTree(ctx, repoRoot, headTreeSHA).ListPaths()
+	if err != nil {
+		return nil
+	}
+	normFiles := make([]string, 0, len(step.Files))
+	for _, f := range step.Files {
+		norm := normalizeSSHDCheckKey(f)
+		if norm != "" {
+			normFiles = append(normFiles, norm)
+		}
+	}
+	seen := map[string]bool{}
+	var parents []string
+	for _, p := range paths {
+		normP := normalizeSSHDCheckKey(p)
+		if !isSSHParentConfigPath(normP) || seen[normP] {
+			continue
+		}
+		parentDir := path.Dir(normP)
+		for _, f := range normFiles {
+			if f == normP {
+				continue
+			}
+			if (parentDir == "." && strings.HasPrefix(strings.ToLower(f), "sshd_config.d/")) ||
+				(parentDir != "." && strings.HasPrefix(f, parentDir+"/")) {
+				seen[normP] = true
+				parents = append(parents, normP)
+				break
+			}
+		}
+	}
+	slices.Sort(parents)
+	return parents
+}
+
+func collectPendingVerifyCommands(step plan.Step, extraSSHParents []string) []CheckResult {
 	var checks []CheckResult
 	pending := func(name, cmdLabel string) {
 		checks = append(checks, CheckResult{
@@ -407,12 +458,18 @@ func collectPendingVerifyCommands(step plan.Step) []CheckResult {
 				pending("sshd-effective-config", "sshd -T -f "+norm)
 			}
 		}
+		for _, norm := range extraSSHParents {
+			if !checkedSSHD[norm] {
+				checkedSSHD[norm] = true
+				pending("sshd-effective-config", "sshd -T -f "+norm)
+			}
+		}
 	}
 
 	return checks
 }
 
-func runStepVerifyCommands(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy, headTreeSHA string) ([]CheckResult, bool) {
+func runStepVerifyCommands(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy, headTreeSHA string, extraSSHParents []string) ([]CheckResult, bool) {
 	var checks []CheckResult
 	allPassed := true
 	record := func(chk CheckResult) {
@@ -503,6 +560,12 @@ func runStepVerifyCommands(ctx context.Context, repoRoot string, step plan.Step,
 		for _, f := range step.Files {
 			norm := normalizeSSHDCheckKey(f)
 			if strings.Contains(strings.ToLower(path.Base(norm)), "sshd_config") && !checkedSSHD[norm] {
+				checkedSSHD[norm] = true
+				record(verifySSHDConfigCheckAtTree(ctx, repoRoot, norm, step, pol, headTreeSHA))
+			}
+		}
+		for _, norm := range extraSSHParents {
+			if !checkedSSHD[norm] {
 				checkedSSHD[norm] = true
 				record(verifySSHDConfigCheckAtTree(ctx, repoRoot, norm, step, pol, headTreeSHA))
 			}

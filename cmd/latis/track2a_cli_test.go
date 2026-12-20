@@ -283,6 +283,30 @@ func TestCLINDJSONStderrErrorPaths(t *testing.T) {
 			wantCode: 1,
 			wantErr:  "",
 		},
+		{
+			name:     "migrate_repeated_malformed_events_flag",
+			args:     []string{"migrate", "--events", "ndjson", "--events"},
+			wantCode: 2,
+			wantErr:  "flag needs an argument",
+		},
+		{
+			name:     "fleet_repeated_malformed_events_flag",
+			args:     []string{"fleet", "run", "--events", "ndjson", "--events"},
+			wantCode: 2,
+			wantErr:  "flag needs an argument",
+		},
+		{
+			name:     "migrate_whitespace_report_path",
+			args:     []string{"migrate", repo, "--dry-run", "--events", "ndjson", "--report", " "},
+			wantCode: 2,
+			wantErr:  "whitespace-only",
+		},
+		{
+			name:     "fleet_whitespace_report_path",
+			args:     []string{"fleet", "run", "--repos", repo, "--state-dir", stateDir, "--events", "ndjson", "--report", " "},
+			wantCode: 2,
+			wantErr:  "whitespace-only",
+		},
 	}
 
 	for _, tc := range cases {
@@ -298,6 +322,38 @@ func TestCLINDJSONStderrErrorPaths(t *testing.T) {
 			}
 			assertPureNDJSONError(t, stderr.String(), tc.wantErr)
 		})
+	}
+
+	// Overlapping --report and --events-file paths must fail before truncating either file.
+	for _, sub := range [][]string{
+		{"migrate", repo, "--dry-run"},
+		{"fleet", "run", "--repos", repo, "--state-dir", stateDir},
+	} {
+		shared := filepath.Join(t.TempDir(), "shared.out")
+		args := append(append([]string{}, sub...), "--report", shared, "--events-file", shared)
+		cmd := exec.CommandContext(t.Context(), bin, args...)
+		out, err := cmd.CombinedOutput()
+		if err == nil || cmd.ProcessState.ExitCode() != 2 {
+			t.Fatalf("expected exit 2 for overlapping --report/--events-file (%v), got err=%v code=%d out=%s",
+				sub[0], err, cmd.ProcessState.ExitCode(), string(out))
+		}
+		if _, statErr := os.Stat(shared); statErr == nil {
+			t.Fatalf("expected overlapping path %s not to be created", shared)
+		}
+	}
+
+	// Standalone latis verify rejects empty, equals-empty, and comma-only --sshd-config arguments.
+	for _, verifyArgs := range [][]string{
+		{"verify", "--sshd-config", ""},
+		{"verify", "--sshd-config="},
+		{"verify", "--sshd-config=,"},
+	} {
+		cmd := exec.CommandContext(t.Context(), bin, verifyArgs...)
+		out, err := cmd.CombinedOutput()
+		if err == nil || cmd.ProcessState.ExitCode() != 2 {
+			t.Fatalf("expected exit 2 for %v, got err=%v code=%d out=%s",
+				verifyArgs, err, cmd.ProcessState.ExitCode(), string(out))
+		}
 	}
 
 	// --help still exits 0 and emits usage text cleanly even with --events ndjson.

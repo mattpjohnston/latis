@@ -222,7 +222,7 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 			Rules:      opts.Rules,
 		}
 		if len(opts.Targets) > 0 {
-			step.Files = resolveTargetPatternsForChanges(changes, opts.Targets)
+			step.Files = resolveTargetPatternsForChanges(ctx, opts.RepoRoot, baseSHA, headCommitSHA, changes, opts.Targets)
 		} else {
 			for _, ch := range changes {
 				if !strings.HasPrefix(ch.Status, "D") {
@@ -231,7 +231,7 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 			}
 		}
 	} else if len(opts.Targets) > 0 {
-		step.Files = resolveTargetPatternsForChanges(changes, opts.Targets)
+		step.Files = resolveTargetPatternsForChanges(ctx, opts.RepoRoot, baseSHA, headCommitSHA, changes, opts.Targets)
 	}
 	if len(opts.Rules) > 0 && hasStep {
 		step.Rules = opts.Rules
@@ -352,7 +352,7 @@ func parseVerifyTargetTokens(raw []string) []string {
 	return out
 }
 
-func resolveTargetPatternsForChanges(changes []gitFileChange, rawTargets []string) []string {
+func resolveTargetPatternsForChanges(ctx context.Context, repoRoot, baseSHA, headCommitSHA string, changes []gitFileChange, rawTargets []string) []string {
 	patterns := parseVerifyTargetTokens(rawTargets)
 	if len(patterns) == 0 {
 		return nil
@@ -382,10 +382,6 @@ func resolveTargetPatternsForChanges(changes []gitFileChange, rawTargets []strin
 	}
 	for _, pat := range patterns {
 		if pat == "." {
-			if len(candidates) == 0 {
-				addRes(".")
-				continue
-			}
 			for _, cand := range candidates {
 				addRes(cand)
 			}
@@ -422,12 +418,14 @@ func resolveTargetPatternsForChanges(changes []gitFileChange, rawTargets []strin
 				}
 			}
 		}
-		if !matchedAny {
-			if trimmed != "" {
-				addRes(trimmed)
-			} else {
-				addRes(pat)
+		if !matchedAny && !dirOnly && !hasGlob && trimmed != "" {
+			if mode, ok := gitTreeEntryMode(ctx, repoRoot, baseSHA, trimmed); ok && mode == "040000" {
+				continue
 			}
+			if mode, ok := gitTreeEntryMode(ctx, repoRoot, headCommitSHA, trimmed); ok && mode == "040000" {
+				continue
+			}
+			addRes(trimmed)
 		}
 	}
 	sort.Strings(resolved)

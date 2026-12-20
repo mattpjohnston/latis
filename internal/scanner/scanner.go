@@ -535,8 +535,9 @@ func ShouldScanPath(rel string) bool {
 	return false
 }
 
-func isTestPath(rel string) bool {
-	lower := strings.ToLower(filepath.ToSlash(rel))
+// IsTestPath reports whether rel lies within a conventional test or testdata path.
+func IsTestPath(rel string) bool {
+	lower := strings.ToLower(strings.TrimPrefix(filepath.ToSlash(rel), "./"))
 	return strings.HasPrefix(lower, "test/") ||
 		strings.HasPrefix(lower, "tests/") ||
 		strings.HasPrefix(lower, "testdata/") ||
@@ -547,6 +548,10 @@ func isTestPath(rel string) bool {
 		strings.HasSuffix(lower, "_test.go") ||
 		strings.HasSuffix(lower, ".test.ts") ||
 		strings.HasSuffix(lower, ".spec.ts")
+}
+
+func isTestPath(rel string) bool {
+	return IsTestPath(rel)
 }
 
 func hasInlineExemption(line string) (bool, string) {
