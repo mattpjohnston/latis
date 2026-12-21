@@ -9,11 +9,32 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
+	"unicode"
 )
 
 const reviewRoundBaselineRelPath = "internal/governance/testdata/review_round_names.baseline"
+
+var allowedDomainAcronyms = map[string]bool{
+	"b2b":      true,
+	"b2c":      true,
+	"c2c":      true,
+	"cbom17":   true,
+	"crc32":    true,
+	"ec2":      true,
+	"f5":       true,
+	"jsonrpc2": true,
+	"m2m":      true,
+	"rc4":      true,
+	"rpc2":     true,
+	"utf16":    true,
+	"utf32":    true,
+	"utf7":     true,
+	"utf8":     true,
+	"w3c":      true,
+}
 
 func TestNoReviewRoundNames(t *testing.T) {
 	t.Parallel()
@@ -39,7 +60,8 @@ func TestReviewRoundNameChecker(t *testing.T) {
 		t.Parallel()
 
 		dir := t.TempDir()
-		writeFixtureFile(t, dir, "internal/example/behaviour_test.go", `package example_test
+		writeFixtureTree(t, dir, map[string]string{
+			"internal/example/behaviour_test.go": `package example_test
 
 import "testing"
 
@@ -68,17 +90,19 @@ func TestX509Certificate(t *testing.T) {}
 func TestMigrateStackedBranchesWave1ToWave2(t *testing.T) {}
 func TestHardeningPillar1_EdgeWAF(t *testing.T) {}
 func TestCLITrack2AVerify(t *testing.T) {}
-`)
-		writeFixtureFile(t, dir, "internal/example/openapi_v3_test.go", "package example_test\n")
-		writeFixtureFile(t, dir, "internal/example/waf_v2_test.go", "package example_test\n")
-		writeFixtureFile(t, dir, "internal/example/p12_test.go", "package example_test\n")
-		writeFixtureFile(t, dir, "internal/example/topic_track1b_test.go", `package example_test
+`,
+			"internal/example/openapi_v3_test.go": "package example_test\n",
+			"internal/example/waf_v2_test.go":     "package example_test\n",
+			"internal/example/p12_test.go":        "package example_test\n",
+			"internal/example/topic_track1b_test.go": `package example_test
 
 import "testing"
 
 func TestTopicTrack1b_ParamCaseSensitivity(t *testing.T) {}
-`)
-		baseline := writeFixtureFile(t, dir, "baseline.txt", "# shrink-only baseline\n")
+`,
+			"baseline.txt": "# reviewed baseline\n",
+		})
+		baseline := filepath.Join(dir, "baseline.txt")
 
 		violations, stale, err := checkReviewRoundNames(dir, baseline)
 		if err != nil {
@@ -96,13 +120,14 @@ func TestTopicTrack1b_ParamCaseSensitivity(t *testing.T) {}
 		t.Parallel()
 
 		dir := t.TempDir()
-		writeFixtureFile(t, dir, "internal/fleet/resume_round2_test.go", `package fleet_test
+		writeFixtureTree(t, dir, map[string]string{
+			"internal/fleet/resume_round2_test.go": `package fleet_test
 
 import "testing"
 
 func TestFleetResumeCleanName(t *testing.T) {}
-`)
-		writeFixtureFile(t, dir, "internal/fleet/resume_loop12_test.go", `package fleet_test
+`,
+			"internal/fleet/resume_loop12_test.go": `package fleet_test
 
 import "testing"
 
@@ -113,8 +138,8 @@ func TestHardeningFixRound3_Blocking(t *testing.T) {}
 func TestProbeNit5_TargetOrder(t *testing.T) {}
 func TestScannerBlocking19_Timeout(t *testing.T) {}
 func TestDiffGateFinding4_Allowlist(t *testing.T) {}
-`)
-		writeFixtureFile(t, dir, "internal/fleet/fleet_b3_test.go", `package fleet_test
+`,
+			"internal/fleet/fleet_b3_test.go": `package fleet_test
 
 import "testing"
 
@@ -123,12 +148,14 @@ func TestPRLOOP4Uppercase(t *testing.T) {}
 func TestPRROUND2Uppercase(t *testing.T) {}
 func TestTLSROUND2Uppercase(t *testing.T) {}
 func TestFleetRound2bSuffix(t *testing.T) {}
-`)
-		writeFixtureFile(t, dir, "internal/fleet/hardeningloop4_test.go", "package fleet_test\n")
-		writeFixtureFile(t, dir, "internal/fleet/hardeninground2_test.go", "package fleet_test\n")
-		writeFixtureFile(t, dir, "internal/fleet/schemaround2_test.go", "package fleet_test\n")
-		writeFixtureFile(t, dir, "internal/fleet/round2fix_test.go", "package fleet_test\n")
-		baseline := writeFixtureFile(t, dir, "baseline.txt", "")
+`,
+			"internal/fleet/hardeningloop4_test.go":  "package fleet_test\n",
+			"internal/fleet/hardeninground2_test.go": "package fleet_test\n",
+			"internal/fleet/schemaround2_test.go":    "package fleet_test\n",
+			"internal/fleet/round2fix_test.go":       "package fleet_test\n",
+			"baseline.txt":                           "",
+		})
+		baseline := filepath.Join(dir, "baseline.txt")
 
 		violations, stale, err := checkReviewRoundNames(dir, baseline)
 		if err != nil {
@@ -175,23 +202,35 @@ func TestFleetRound2bSuffix(t *testing.T) {}
 		}
 	})
 
-	t.Run("shrink-only baseline passes exact entries and fails on stale or new entries", func(t *testing.T) {
+	t.Run("baseline passes exact entries and fails on stale or new entries", func(t *testing.T) {
 		t.Parallel()
 
 		dir := t.TempDir()
-		writeFixtureFile(t, dir, "internal/fleet/resume_round2_test.go", `package fleet_test
+		writeFixtureTree(t, dir, map[string]string{
+			"internal/fleet/resume_round2_test.go": `package fleet_test
 
 import "testing"
 
-func TestFleetW1Example(t *testing.T) {}
-`)
-		exactBaseline := writeFixtureFile(t, dir, "exact.baseline", strings.Join([]string{
-			"# comment",
-			"file:internal/fleet/resume_round2_test.go",
-			"func:internal/fleet/resume_round2_test.go:TestFleetW1Example",
-		}, "\n")+"\n")
+func TestFleetW1Example(t *testing.T) {
+	t.Run("b1_subtest_case", func(t *testing.T) {})
+}
+`,
+			"exact.baseline": strings.Join([]string{
+				"# comment",
+				"file:internal/fleet/resume_round2_test.go",
+				"func:internal/fleet/resume_round2_test.go:TestFleetW1Example",
+				`subtest:internal/fleet/resume_round2_test.go:TestFleetW1Example:"b1_subtest_case"`,
+			}, "\n") + "\n",
+			"stale.baseline": strings.Join([]string{
+				"file:internal/fleet/resume_round2_test.go",
+				"func:internal/fleet/resume_round2_test.go:TestFleetW1Example",
+				`subtest:internal/fleet/resume_round2_test.go:TestFleetW1Example:"b1_subtest_case"`,
+				"func:internal/fleet/resume_round2_test.go:TestFleetW2Gone",
+				`subtest:internal/fleet/resume_round2_test.go:TestFleetW1Example:"b2_gone"`,
+			}, "\n") + "\n",
+		})
 
-		violations, stale, err := checkReviewRoundNames(dir, exactBaseline)
+		violations, stale, err := checkReviewRoundNames(dir, filepath.Join(dir, "exact.baseline"))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -199,21 +238,16 @@ func TestFleetW1Example(t *testing.T) {}
 			t.Fatalf("expected clean baseline pass, got violations=%v stale=%v", violations, stale)
 		}
 
-		staleBaseline := writeFixtureFile(t, dir, "stale.baseline", strings.Join([]string{
-			"file:internal/fleet/resume_round2_test.go",
-			"func:internal/fleet/resume_round2_test.go:TestFleetW1Example",
-			"func:internal/fleet/resume_round2_test.go:TestFleetW2Gone",
-		}, "\n")+"\n")
-
-		violations, stale, err = checkReviewRoundNames(dir, staleBaseline)
+		violations, stale, err = checkReviewRoundNames(dir, filepath.Join(dir, "stale.baseline"))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if len(violations) != 0 {
 			t.Fatalf("expected no new violations, got %v", violations)
 		}
-		if len(stale) != 1 || !strings.Contains(stale[0], "TestFleetW2Gone") || !strings.Contains(stale[0], "delete it") {
-			t.Fatalf("expected stale entry instructing deletion, got %v", stale)
+		staleJoined := strings.Join(stale, "\n")
+		if len(stale) != 2 || !strings.Contains(staleJoined, "TestFleetW2Gone") || !strings.Contains(staleJoined, "b2_gone") || !strings.Contains(staleJoined, "delete it") {
+			t.Fatalf("expected stale entries instructing deletion, got %v", stale)
 		}
 	})
 
@@ -221,7 +255,9 @@ func TestFleetW1Example(t *testing.T) {}
 		t.Parallel()
 
 		dir := t.TempDir()
-		writeFixtureFile(t, dir, "internal/example/ok_test.go", "package example_test\n")
+		writeFixtureTree(t, dir, map[string]string{
+			"internal/example/ok_test.go": "package example_test\n",
+		})
 
 		if _, _, err := checkReviewRoundNames(dir, filepath.Join(dir, "does_not_exist.baseline")); err == nil {
 			t.Error("expected error for missing baseline file")
@@ -238,6 +274,9 @@ func TestFleetW1Example(t *testing.T) {}
 			{name: "missing_func_name", content: "func:internal/example/ok_test.go\n"},
 			{name: "non_test_file_path", content: "file:internal/example/ok.go\n"},
 			{name: "non_test_func_name", content: "func:internal/example/ok_test.go:helperFn\n"},
+			{name: "malformed_subtest_unquoted", content: "subtest:internal/example/ok_test.go:TestOk:b1_case\n"},
+			{name: "malformed_subtest_missing_name", content: "subtest:internal/example/ok_test.go:TestOk\n"},
+			{name: "malformed_subtest_bad_ident", content: "subtest:internal/example/ok_test.go:123bad:\"b1_case\"\n"},
 			{name: "path_traversal", content: "file:../outside_test.go\n"},
 			{name: "duplicate_entry", content: "file:internal/example/ok_test.go\nfile:internal/example/ok_test.go\n"},
 			{name: "leading_space", content: " file:internal/example/ok_test.go\n"},
@@ -245,11 +284,178 @@ func TestFleetW1Example(t *testing.T) {}
 		for _, tc := range malformedCases {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
-				path := writeFixtureFile(t, dir, tc.name+".baseline", tc.content)
+				writeFixtureTree(t, dir, map[string]string{tc.name + ".baseline": tc.content})
+				path := filepath.Join(dir, tc.name+".baseline")
 				if _, _, err := checkReviewRoundNames(dir, path); err == nil {
 					t.Errorf("expected malformed baseline %q to fail", tc.name)
 				}
 			})
+		}
+	})
+
+	t.Run("rejects subtest markers embedded keywords split suffixes and unicode safely", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		writeFixtureTree(t, dir, map[string]string{
+			"internal/example/subtests_test.go": `package example_test
+
+import "testing"
+
+func TestBehaviouralSubtests(t *testing.T) {
+	t.Run("rejects weak RSA keys", func(t *testing.T) {})
+	t.Run("b1_tf_locals", func(t *testing.T) {})
+	t.Run("nit5_timeout", func(t *testing.T) {})
+	t.Run("loop4_case", func(t *testing.T) {})
+}
+
+var runSubtestHelper = func(t *testing.T) {
+	t.Run("b3_var_subtest", func(t *testing.T) {})
+}
+`,
+			"internal/example/embedded_test.go": `package example_test
+
+import "testing"
+
+func TestPRNIT4Uppercase(t *testing.T) {}
+func TestTLSBLOCKING2Uppercase(t *testing.T) {}
+func TestAPIFINDING4Uppercase(t *testing.T) {}
+func TestFleetRound_2bSuffix(t *testing.T) {}
+func TestFleetW1aResidual(t *testing.T) {}
+func TestAPIB3Fix(t *testing.T) {}
+func TestTLSF4Handshake(t *testing.T) {}
+func TestȺloop4(t *testing.T) {}
+func TestFleetM2Residual(t *testing.T) {}
+func TestFleetB2Check(t *testing.T) {}
+func TestFleetW3Check(t *testing.T) {}
+func TestFleetF4Check(t *testing.T) {}
+`,
+			"internal/example/hardeningnit4_test.go":      "package example_test\n",
+			"internal/example/hardeningnit5_test.go":      "package example_test\n",
+			"internal/example/hardeningblocking4_test.go": "package example_test\n",
+			"internal/example/hardeningfinding4_test.go":  "package example_test\n",
+			"internal/example/fleet_round_2b_test.go":     "package example_test\n",
+			"internal/example/resume_round_2b_test.go":    "package example_test\n",
+			"internal/example/fleet_w1a_test.go":          "package example_test\n",
+			"baseline.txt":                                "",
+		})
+		baseline := filepath.Join(dir, "baseline.txt")
+
+		violations, stale, err := checkReviewRoundNames(dir, baseline)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(stale) != 0 {
+			t.Fatalf("expected no stale entries, got %v", stale)
+		}
+
+		expected := []string{
+			"b1_tf_locals",
+			"nit5_timeout",
+			"loop4_case",
+			"b3_var_subtest",
+			"TestPRNIT4Uppercase",
+			"TestTLSBLOCKING2Uppercase",
+			"TestAPIFINDING4Uppercase",
+			"TestFleetRound_2bSuffix",
+			"TestFleetW1aResidual",
+			"TestAPIB3Fix",
+			"TestTLSF4Handshake",
+			"TestȺloop4",
+			"TestFleetM2Residual",
+			"TestFleetB2Check",
+			"TestFleetW3Check",
+			"TestFleetF4Check",
+			"internal/example/hardeningnit4_test.go:",
+			"internal/example/hardeningnit5_test.go:",
+			"internal/example/hardeningblocking4_test.go:",
+			"internal/example/hardeningfinding4_test.go:",
+			"internal/example/fleet_round_2b_test.go:",
+			"internal/example/resume_round_2b_test.go:",
+			"internal/example/fleet_w1a_test.go:",
+		}
+		joined := strings.Join(violations, "\n")
+		for _, want := range expected {
+			if !strings.Contains(joined, want) {
+				t.Errorf("expected violation mentioning %q, got:\n%s", want, joined)
+			}
+		}
+		if len(violations) != len(expected) {
+			t.Fatalf("expected %d violations, got %d:\n%s", len(expected), len(violations), joined)
+		}
+	})
+
+	t.Run("accepts domain acronyms ordinary words and ignores non-go-package directories", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		writeFixtureTree(t, dir, map[string]string{
+			"internal/example/domain_test.go": `package example_test
+
+import "testing"
+
+func TestM2MTokenExchange(t *testing.T) {}
+func TestOAuthM2MGrant(t *testing.T) {}
+func TestB2BAuth(t *testing.T) {}
+func TestB2CFlow(t *testing.T) {}
+func TestW3CTraceContext(t *testing.T) {}
+func TestF5LoadBalancer(t *testing.T) {}
+func TestEC2Metadata(t *testing.T) {}
+func TestRC4Reject(t *testing.T) {}
+func TestCRC32Checksum(t *testing.T) {}
+func TestMCPJSONRPC2Conformance(t *testing.T) {}
+func TestGoldenCBOM17(t *testing.T) {}
+func TestUTF7Reject(t *testing.T) {}
+func TestInit2Setup(t *testing.T) {}
+func TestReinit1State(t *testing.T) {}
+func TestUnit2Parser(t *testing.T) {}
+func TestSubunit3Check(t *testing.T) {}
+func TestNonblocking2IO(t *testing.T) {}
+func TestPathfinding2Graph(t *testing.T) {}
+func TestFactfinding1Query(t *testing.T) {}
+`,
+			"internal/example/f5_load_balancer_test.go": "package example_test\n",
+			"internal/example/m2m_test.go":              "package example_test\n",
+			"internal/example/b2b_test.go":              "package example_test\n",
+			"internal/example/w3c_test.go":              "package example_test\n",
+			"internal/example/init2_test.go":            "package example_test\n",
+			"internal/example/unit2_test.go":            "package example_test\n",
+			"_fixtures/bad_loop4_test.go":               "package fixtures_test\n\nimport \"testing\"\n\nfunc TestBadLoop4(t *testing.T) {}\n",
+			".hidden/bad_round2_test.go":                "package hidden_test\n\nimport \"testing\"\n\nfunc TestBadRound2(t *testing.T) {}\n",
+			"internal/example/_ignored_loop5_test.go":   "package example_test\n\nimport \"testing\"\n\nfunc TestIgnoredLoop5(t *testing.T) {}\n",
+			"internal/example/.dot_round3_test.go":      "package example_test\n\nimport \"testing\"\n\nfunc TestDotRound3(t *testing.T) {}\n",
+			"baseline.txt":                              "",
+		})
+		baseline := filepath.Join(dir, "baseline.txt")
+
+		violations, stale, err := checkReviewRoundNames(dir, baseline)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(violations) != 0 {
+			t.Fatalf("expected no violations, got:\n%s", strings.Join(violations, "\n"))
+		}
+		if len(stale) != 0 {
+			t.Fatalf("expected no stale entries, got %v", stale)
+		}
+	})
+
+	t.Run("baseline headers and AGENTS.md do not claim tooling-enforced shrink-only", func(t *testing.T) {
+		t.Parallel()
+
+		root := findRepoRoot(t)
+		for _, rel := range []string{
+			reviewRoundBaselineRelPath,
+			duplicateBodiesBaselineRelPath,
+			"AGENTS.md",
+		} {
+			data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+			if err != nil {
+				t.Fatalf("read %s: %v", rel, err)
+			}
+			if strings.Contains(strings.ToLower(string(data)), "shrink-only") {
+				t.Errorf("%s claims shrink-only enforcement; state instead that baseline additions appear as reviewed diff lines", rel)
+			}
 		}
 	})
 }
@@ -281,23 +487,75 @@ func checkReviewRoundNames(root, baselinePath string) ([]string, []string, error
 			return fmt.Errorf("%s: parse AST: %w", relPath, parseErr)
 		}
 
+		inspectSubtests := func(enclosing string, node ast.Node) {
+			ast.Inspect(node, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok || len(call.Args) != 2 {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != "Run" {
+					return true
+				}
+				lit, ok := call.Args[0].(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					return true
+				}
+				subName, unquoteErr := strconv.Unquote(lit.Value)
+				if unquoteErr != nil {
+					return true
+				}
+				marker, bad := reviewRoundMarker(subName, false)
+				if !bad {
+					return true
+				}
+				key := "subtest:" + relPath + ":" + enclosing + ":" + strconv.Quote(subName)
+				observed[key] = true
+				if !baseline[key] {
+					line := fset.Position(call.Pos()).Line
+					violations = append(violations, fmt.Sprintf(
+						"%s:%d: subtest %q in %s carries review marker %q; add the case as a table row in <topic>_test.go and name the test after the behaviour",
+						relPath, line, subName, enclosing, marker,
+					))
+				}
+				return true
+			})
+		}
+
 		for _, decl := range f.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Recv != nil || !strings.HasPrefix(fn.Name.Name, "Test") {
-				continue
-			}
-			marker, bad := reviewRoundMarker(fn.Name.Name, false)
-			if !bad {
-				continue
-			}
-			key := "func:" + relPath + ":" + fn.Name.Name
-			observed[key] = true
-			if !baseline[key] {
-				line := fset.Position(fn.Pos()).Line
-				violations = append(violations, fmt.Sprintf(
-					"%s:%d: test function %s carries review marker %q; add the case as a table row in <topic>_test.go and name the test after the behaviour",
-					relPath, line, fn.Name.Name, marker,
-				))
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Recv == nil && strings.HasPrefix(d.Name.Name, "Test") {
+					if marker, bad := reviewRoundMarker(d.Name.Name, false); bad {
+						key := "func:" + relPath + ":" + d.Name.Name
+						observed[key] = true
+						if !baseline[key] {
+							line := fset.Position(d.Pos()).Line
+							violations = append(violations, fmt.Sprintf(
+								"%s:%d: test function %s carries review marker %q; add the case as a table row in <topic>_test.go and name the test after the behaviour",
+								relPath, line, d.Name.Name, marker,
+							))
+						}
+					}
+				}
+				if d.Body != nil {
+					inspectSubtests(d.Name.Name, d.Body)
+				}
+			case *ast.GenDecl:
+				if d.Tok != token.VAR {
+					continue
+				}
+				for _, spec := range d.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for i, name := range vs.Names {
+						if i < len(vs.Values) {
+							inspectSubtests(name.Name, vs.Values[i])
+						}
+					}
+				}
 			}
 		}
 		return nil
@@ -337,15 +595,28 @@ func loadReviewRoundBaseline(path string) (map[string]bool, error) {
 			return nil, fmt.Errorf("%s:%d: malformed baseline line has surrounding whitespace %q", path, lineNo, line)
 		}
 
-		parts := strings.Split(line, ":")
-		switch parts[0] {
+		kind, rest, hasColon := strings.Cut(line, ":")
+		if !hasColon {
+			return nil, fmt.Errorf("%s:%d: unknown baseline entry prefix in %q", path, lineNo, line)
+		}
+		switch kind {
 		case "file":
-			if len(parts) != 2 || !isValidBaselineRelPath(parts[1], true) {
+			if !isValidBaselineRelPath(rest, true) {
 				return nil, fmt.Errorf("%s:%d: malformed file baseline entry %q", path, lineNo, line)
 			}
 		case "func":
-			if len(parts) != 3 || !isValidBaselineRelPath(parts[1], true) || !strings.HasPrefix(parts[2], "Test") || !token.IsIdentifier(parts[2]) {
+			relPath, funcName, ok := strings.Cut(rest, ":")
+			if !ok || !isValidBaselineRelPath(relPath, true) || !strings.HasPrefix(funcName, "Test") || !token.IsIdentifier(funcName) {
 				return nil, fmt.Errorf("%s:%d: malformed func baseline entry %q", path, lineNo, line)
+			}
+		case "subtest":
+			parts := strings.SplitN(rest, ":", 3)
+			if len(parts) != 3 || !isValidBaselineRelPath(parts[0], true) || !token.IsIdentifier(parts[1]) {
+				return nil, fmt.Errorf("%s:%d: malformed subtest baseline entry %q", path, lineNo, line)
+			}
+			unquoted, unquoteErr := strconv.Unquote(parts[2])
+			if unquoteErr != nil || strconv.Quote(unquoted) != parts[2] {
+				return nil, fmt.Errorf("%s:%d: malformed subtest name in baseline entry %q", path, lineNo, line)
 			}
 		default:
 			return nil, fmt.Errorf("%s:%d: unknown baseline entry prefix in %q", path, lineNo, line)
@@ -375,57 +646,102 @@ func reviewRoundMarker(name string, isFile bool) (string, bool) {
 		if isReviewKeywordWithDigits(low) {
 			return tok, true
 		}
-		if marker, ok := embeddedLoopOrRoundMarker(tok, low); ok {
+		if marker, ok := embeddedReviewMarker(tok); ok {
 			return marker, true
 		}
-		if isReviewKeyword(low) && i+1 < len(tokens) && isAllASCII(tokens[i+1], isASCIIDigit) {
-			return tok + "_" + tokens[i+1], true
+		if isReviewKeyword(low) && i+1 < len(tokens) {
+			nextRunes := []rune(tokens[i+1])
+			if len(nextRunes) > 0 && isASCIIDigitRune(nextRunes[0]) {
+				return tok + "_" + tokens[i+1], true
+			}
 		}
-		if isFindingIDToken(tok) {
-			return tok, true
+		if marker, ok := findingIDMarker(tok); ok {
+			return marker, true
 		}
 	}
 	return "", false
 }
 
-func embeddedLoopOrRoundMarker(tok, low string) (string, bool) {
-	for _, kw := range []string{"loop", "round"} {
-		offset := 0
-		for offset < len(low) {
-			idx := strings.Index(low[offset:], kw)
-			if idx < 0 {
-				break
+func embeddedReviewMarker(tok string) (string, bool) {
+	origRunes := []rune(tok)
+	lowRunes := make([]rune, len(origRunes))
+	for i, r := range origRunes {
+		lowRunes[i] = unicode.ToLower(r)
+	}
+	keywords := [][]rune{
+		[]rune("loop"),
+		[]rune("round"),
+		[]rune("nits"),
+		[]rune("nit"),
+		[]rune("blocking"),
+		[]rune("finding"),
+	}
+	for _, kw := range keywords {
+		kwStr := string(kw)
+		for pos := 0; pos+len(kw) < len(lowRunes); pos++ {
+			match := true
+			for j := range kw {
+				if lowRunes[pos+j] != kw[j] {
+					match = false
+					break
+				}
 			}
-			pos := offset + idx
+			if !match {
+				continue
+			}
 			after := pos + len(kw)
-			if after < len(low) && isASCIIDigit(low[after]) {
-				if kw == "round" && isEnglishRoundWordPrefix(low[:pos]) {
-					offset = after
-					continue
-				}
-				end := after
-				for end < len(low) && isASCIIDigit(low[end]) {
-					end++
-				}
-				return tok[pos:end], true
+			if !isASCIIDigitRune(lowRunes[after]) {
+				continue
 			}
-			offset = after
+			if isSafeKeywordPrefix(kwStr, string(lowRunes[:pos])) {
+				continue
+			}
+			end := after
+			for end < len(lowRunes) && isASCIIDigitRune(lowRunes[end]) {
+				end++
+			}
+			return string(origRunes[pos:end]), true
 		}
 	}
 	return "", false
 }
 
-func isEnglishRoundWordPrefix(prefix string) bool {
+func isSafeKeywordPrefix(kw, prefix string) bool {
 	if prefix == "" {
 		return false
 	}
-	switch prefix {
-	case "a", "ag", "g":
-		return true
-	}
-	for _, stem := range []string{"backg", "foreg", "playg", "underg", "worka", "turna", "wrapa", "sur"} {
-		if strings.HasSuffix(prefix, stem) {
+	switch kw {
+	case "round":
+		switch prefix {
+		case "a", "ag", "g":
 			return true
+		}
+		for _, stem := range []string{"backg", "foreg", "playg", "underg", "worka", "turna", "wrapa", "sur"} {
+			if strings.HasSuffix(prefix, stem) {
+				return true
+			}
+		}
+	case "nit", "nits":
+		switch prefix {
+		case "i", "u":
+			return true
+		}
+		for _, stem := range []string{"rei", "uni", "prei", "subu"} {
+			if strings.HasSuffix(prefix, stem) {
+				return true
+			}
+		}
+	case "blocking":
+		for _, stem := range []string{"non", "un", "re", "ad"} {
+			if prefix == stem || strings.HasSuffix(prefix, stem) {
+				return true
+			}
+		}
+	case "finding":
+		for _, stem := range []string{"path", "fact", "fault", "way", "root", "key"} {
+			if prefix == stem || strings.HasSuffix(prefix, stem) {
+				return true
+			}
 		}
 	}
 	return false
@@ -433,24 +749,31 @@ func isEnglishRoundWordPrefix(prefix string) bool {
 
 func splitNameTokens(s string) []string {
 	var tokens []string
-	for _, part := range strings.FieldsFunc(s, func(r rune) bool { return r == '_' || r == '-' }) {
-		if part == "" {
+	parts := strings.FieldsFunc(s, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	for _, part := range parts {
+		runes := []rune(part)
+		if len(runes) == 0 {
 			continue
 		}
 		start := 0
-		for i := 1; i < len(part); i++ {
-			prev := part[i-1]
-			cur := part[i]
-			nextIsLower := i+1 < len(part) && isASCIILower(part[i+1])
-			boundary := (isASCIILower(prev) && isASCIIUpper(cur)) ||
-				(isASCIIDigit(prev) && isASCIIUpper(cur)) ||
-				(isASCIIUpper(prev) && isASCIIUpper(cur) && nextIsLower)
+		for i := 1; i < len(runes); i++ {
+			prev := runes[i-1]
+			cur := runes[i]
+			nextIsLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			nextStartsTitleWord := i+2 < len(runes) && unicode.IsUpper(runes[i+1]) && unicode.IsLower(runes[i+2])
+			digitToNewWord := isASCIIDigitRune(prev) && unicode.IsUpper(cur) &&
+				(nextIsLower || (i+1 < len(runes) && unicode.IsUpper(runes[i+1]) && !nextStartsTitleWord))
+			boundary := (unicode.IsLower(prev) && unicode.IsUpper(cur)) ||
+				digitToNewWord ||
+				(unicode.IsUpper(prev) && unicode.IsUpper(cur) && nextIsLower)
 			if boundary {
-				tokens = append(tokens, part[start:i])
+				tokens = append(tokens, string(runes[start:i]))
 				start = i
 			}
 		}
-		tokens = append(tokens, part[start:])
+		tokens = append(tokens, string(runes[start:]))
 	}
 	return tokens
 }
@@ -466,40 +789,79 @@ func isReviewKeyword(low string) bool {
 
 func isReviewKeywordWithDigits(low string) bool {
 	for _, prefix := range []string{"loop", "round", "nits", "nit", "blocking", "finding"} {
-		if strings.HasPrefix(low, prefix) && len(low) > len(prefix) && isASCIIDigit(low[len(prefix)]) {
+		if strings.HasPrefix(low, prefix) && len(low) > len(prefix) && isASCIIDigitRune(rune(low[len(prefix)])) {
 			return true
 		}
 	}
 	return false
 }
 
-func isFindingIDToken(tok string) bool {
-	if len(tok) < 2 || len(tok) > 3 {
+func hasAllowedDomainAcronym(low string) bool {
+	if allowedDomainAcronyms[low] {
+		return true
+	}
+	for acr := range allowedDomainAcronyms {
+		if strings.HasSuffix(low, acr) {
+			return true
+		}
+	}
+	return false
+}
+
+func isFindingIDRunes(rs []rune) bool {
+	if len(rs) < 2 || len(rs) > 4 {
 		return false
 	}
-	switch strings.ToUpper(tok[:1]) {
-	case "B", "C", "F", "M", "N", "W":
-		return isAllASCII(tok[1:], isASCIIDigit)
+	switch unicode.ToUpper(rs[0]) {
+	case 'B', 'C', 'F', 'M', 'N', 'W':
 	default:
 		return false
 	}
-}
-
-func isASCIILower(b byte) bool { return b >= 'a' && b <= 'z' }
-func isASCIIUpper(b byte) bool { return b >= 'A' && b <= 'Z' }
-func isASCIIDigit(b byte) bool { return b >= '0' && b <= '9' }
-
-func isAllASCII(s string, pred func(byte) bool) bool {
-	if s == "" {
+	digits := 0
+	i := 1
+	for i < len(rs) && isASCIIDigitRune(rs[i]) {
+		digits++
+		i++
+	}
+	if digits < 1 || digits > 2 {
 		return false
 	}
-	for i := 0; i < len(s); i++ {
-		if !pred(s[i]) {
-			return false
+	if i == len(rs) {
+		return true
+	}
+	return i == len(rs)-1 && isASCIILetterRune(rs[i])
+}
+
+func findingIDMarker(tok string) (string, bool) {
+	low := strings.ToLower(tok)
+	if hasAllowedDomainAcronym(low) {
+		return "", false
+	}
+	rs := []rune(tok)
+	if isFindingIDRunes(rs) {
+		return tok, true
+	}
+	for split := 2; split <= len(rs)-2; split++ {
+		allUpper := true
+		for j := 0; j < split; j++ {
+			if !isASCIIUpperRune(rs[j]) {
+				allUpper = false
+				break
+			}
+		}
+		if !allUpper {
+			break
+		}
+		if isASCIIUpperRune(rs[split]) && isFindingIDRunes(rs[split:]) {
+			return string(rs[split:]), true
 		}
 	}
-	return true
+	return "", false
 }
+
+func isASCIIUpperRune(r rune) bool  { return r >= 'A' && r <= 'Z' }
+func isASCIIDigitRune(r rune) bool  { return r >= '0' && r <= '9' }
+func isASCIILetterRune(r rune) bool { return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') }
 
 func isValidBaselineRelPath(rel string, requireTestSuffix bool) bool {
 	if rel == "" || strings.HasPrefix(rel, "/") || strings.ContainsAny(rel, "\\ \t\r\n:") {
@@ -527,14 +889,17 @@ func walkRepoGoFiles(root string, testsOnly bool, fn func(relPath, absPath strin
 		if walkErr != nil {
 			return walkErr
 		}
-		if d.IsDir() {
-			switch d.Name() {
-			case ".git", "vendor", "testdata", "node_modules":
+		name := d.Name()
+		if path != root && d.IsDir() {
+			if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") ||
+				name == "vendor" || name == "testdata" || name == "node_modules" {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		name := d.Name()
+		if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+			return nil
+		}
 		if !strings.HasSuffix(name, ".go") {
 			return nil
 		}
@@ -573,14 +938,15 @@ func baselineDisplayPath(root, baselinePath string) string {
 	return filepath.ToSlash(baselinePath)
 }
 
-func writeFixtureFile(t *testing.T, root, relPath, content string) string {
+func writeFixtureTree(t *testing.T, root string, files map[string]string) {
 	t.Helper()
-	absPath := filepath.Join(root, filepath.FromSlash(relPath))
-	if err := os.MkdirAll(filepath.Dir(absPath), 0o750); err != nil {
-		t.Fatalf("mkdir %s: %v", filepath.Dir(absPath), err)
+	for rel, content := range files {
+		absPath := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(absPath), 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(absPath), err)
+		}
+		if err := os.WriteFile(absPath, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", absPath, err)
+		}
 	}
-	if err := os.WriteFile(absPath, []byte(content), 0o600); err != nil {
-		t.Fatalf("write %s: %v", absPath, err)
-	}
-	return absPath
 }

@@ -53,7 +53,8 @@ func TestDuplicateFunctionBodyChecker(t *testing.T) {
 		t.Parallel()
 
 		dir := t.TempDir()
-		writeFixtureFile(t, dir, "internal/alpha/alpha.go", `package alpha
+		writeFixtureTree(t, dir, map[string]string{
+			"internal/alpha/alpha.go": `package alpha
 
 type A struct{}
 
@@ -81,8 +82,8 @@ func distinctOne(x int) int {
 	}
 	return x + 10
 }
-`)
-		writeFixtureFile(t, dir, "internal/beta/beta.go", `package beta
+`,
+			"internal/beta/beta.go": `package beta
 
 type B struct{}
 
@@ -110,10 +111,11 @@ func distinctTwo(x int) int {
 	}
 	return x + 10
 }
-`)
-		baseline := writeFixtureFile(t, dir, "baseline.txt", "# shrink-only baseline\n")
+`,
+			"baseline.txt": "# reviewed baseline\n",
+		})
 
-		violations, stale, err := checkDuplicateFunctionBodies(dir, baseline)
+		violations, stale, err := checkDuplicateFunctionBodies(dir, filepath.Join(dir, "baseline.txt"))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -129,7 +131,8 @@ func distinctTwo(x int) int {
 		t.Parallel()
 
 		dir := t.TempDir()
-		writeFixtureFile(t, dir, "internal/alpha/helper_test.go", `package alpha_test
+		writeFixtureTree(t, dir, map[string]string{
+			"internal/alpha/helper_test.go": `package alpha_test
 
 func exactFiveA(x int) int {
 	a := x + 1
@@ -148,14 +151,16 @@ func firstCopy(items []string, target string) int {
 	}
 	return count
 }
-`)
-		writeFixtureFile(t, dir, "internal/beta/helper_test.go", `package beta_test
+`,
+			"internal/alpha/sibling_test.go": `package alpha_test
 
-func exactFiveB(x int) int {
+func exactFiveSibling(x int) int {
 	a := x + 1
 	b := a * 2
 	return b
 }
+`,
+			"internal/beta/helper_test.go": `package beta_test
 
 func secondCopy(
 	items []string,
@@ -165,8 +170,8 @@ func secondCopy(
 	for _, item := range items { if item == target { count++ } }
 	return count
 }
-`)
-		writeFixtureFile(t, dir, "internal/alpha/literal_test.go", `package alpha_test
+`,
+			"internal/alpha/literal_test.go": `package alpha_test
 
 type sampleCfg struct {
 	Host string
@@ -181,8 +186,8 @@ func buildFirstConfig() sampleCfg {
 		Mode: "strict",
 	}
 }
-`)
-		writeFixtureFile(t, dir, "internal/beta/literal_test.go", `package beta_test
+`,
+			"internal/beta/literal_test.go": `package beta_test
 
 type sampleCfg struct {
 	Host string
@@ -193,10 +198,11 @@ type sampleCfg struct {
 func buildSecondConfig() sampleCfg {
 	return sampleCfg{Host: "localhost", Port: 8443, Mode: "strict"}
 }
-`)
-		baseline := writeFixtureFile(t, dir, "baseline.txt", "")
+`,
+			"baseline.txt": "",
+		})
 
-		violations, stale, err := checkDuplicateFunctionBodies(dir, baseline)
+		violations, stale, err := checkDuplicateFunctionBodies(dir, filepath.Join(dir, "baseline.txt"))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -208,24 +214,27 @@ func buildSecondConfig() sampleCfg {
 		}
 		joined := strings.Join(violations, "\n")
 		for _, want := range []string{
-			"internal/beta/helper_test.go:",
-			"exactFiveB (5 lines) matches internal/alpha/helper_test.go:exactFiveA",
+			"internal/alpha/sibling_test.go:3: duplicate function body exactFiveSibling (5 lines) matches internal/alpha/helper_test.go:exactFiveA; consolidate into one shared helper in internal/alpha",
 			"secondCopy (9 lines) matches internal/alpha/helper_test.go:firstCopy",
 			"buildSecondConfig (7 lines) matches internal/alpha/literal_test.go:buildFirstConfig",
-			"internal/testutil",
 			"owning package",
+			"packageDAGRules",
 		} {
 			if !strings.Contains(joined, want) {
 				t.Errorf("violations %q missing %q", joined, want)
 			}
 		}
+		if strings.Contains(joined, "internal/testutil") {
+			t.Errorf("violations must not advise unregistered internal/testutil:\n%s", joined)
+		}
 	})
 
-	t.Run("shrink-only baseline passes exact copy and rejects extra or stale copies", func(t *testing.T) {
+	t.Run("baseline passes exact copy and rejects extra or stale copies", func(t *testing.T) {
 		t.Parallel()
 
 		dir := t.TempDir()
-		writeFixtureFile(t, dir, "internal/alpha/helper.go", `package alpha
+		writeFixtureTree(t, dir, map[string]string{
+			"internal/alpha/helper.go": `package alpha
 
 func countMatches(items []string, target string) int {
 	count := 0
@@ -236,8 +245,8 @@ func countMatches(items []string, target string) int {
 	}
 	return count
 }
-`)
-		writeFixtureFile(t, dir, "internal/beta/helper.go", `package beta
+`,
+			"internal/beta/helper.go": `package beta
 
 func countMatchingItems(items []string, target string) int {
 	count := 0
@@ -248,7 +257,8 @@ func countMatchingItems(items []string, target string) int {
 	}
 	return count
 }
-`)
+`,
+		})
 		records, err := collectDuplicatePlainFuncs(dir)
 		if err != nil {
 			t.Fatalf("collect duplicates: %v", err)
@@ -259,7 +269,8 @@ func countMatchingItems(items []string, target string) int {
 		dup := records[0][1]
 		exactLine := dup.hash + " " + dup.relPath + ":" + dup.name
 
-		exactBaseline := writeFixtureFile(t, dir, "exact.baseline", exactLine+"\n")
+		writeFixtureTree(t, dir, map[string]string{"exact.baseline": exactLine + "\n"})
+		exactBaseline := filepath.Join(dir, "exact.baseline")
 		violations, stale, err := checkDuplicateFunctionBodies(dir, exactBaseline)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -268,7 +279,8 @@ func countMatchingItems(items []string, target string) int {
 			t.Fatalf("expected clean baseline pass, got violations=%v stale=%v", violations, stale)
 		}
 
-		writeFixtureFile(t, dir, "internal/gamma/helper.go", `package gamma
+		writeFixtureTree(t, dir, map[string]string{
+			"internal/gamma/helper.go": `package gamma
 
 func thirdCopy(items []string, target string) int {
 	count := 0
@@ -279,7 +291,8 @@ func thirdCopy(items []string, target string) int {
 	}
 	return count
 }
-`)
+`,
+		})
 		violations, stale, err = checkDuplicateFunctionBodies(dir, exactBaseline)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -291,12 +304,14 @@ func thirdCopy(items []string, target string) int {
 			t.Fatalf("expected violation for unbaselined third copy, got %v", violations)
 		}
 
-		staleBaseline := writeFixtureFile(t, dir, "stale.baseline", strings.Join([]string{
-			exactLine,
-			dup.hash + " internal/gamma/helper.go:thirdCopy",
-			strings.Repeat("a", 64) + " internal/deleted/old.go:oldCopy",
-		}, "\n")+"\n")
-		violations, stale, err = checkDuplicateFunctionBodies(dir, staleBaseline)
+		writeFixtureTree(t, dir, map[string]string{
+			"stale.baseline": strings.Join([]string{
+				exactLine,
+				dup.hash + " internal/gamma/helper.go:thirdCopy",
+				strings.Repeat("a", 64) + " internal/deleted/old.go:oldCopy",
+			}, "\n") + "\n",
+		})
+		violations, stale, err = checkDuplicateFunctionBodies(dir, filepath.Join(dir, "stale.baseline"))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -312,7 +327,9 @@ func thirdCopy(items []string, target string) int {
 		t.Parallel()
 
 		dir := t.TempDir()
-		writeFixtureFile(t, dir, "internal/example/ok.go", "package example\n")
+		writeFixtureTree(t, dir, map[string]string{
+			"internal/example/ok.go": "package example\n",
+		})
 
 		if _, _, err := checkDuplicateFunctionBodies(dir, filepath.Join(dir, "missing.baseline")); err == nil {
 			t.Error("expected error for missing baseline file")
@@ -338,11 +355,146 @@ func thirdCopy(items []string, target string) int {
 		for _, tc := range malformedCases {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
-				path := writeFixtureFile(t, dir, tc.name+".baseline", tc.content)
+				writeFixtureTree(t, dir, map[string]string{tc.name + ".baseline": tc.content})
+				path := filepath.Join(dir, tc.name+".baseline")
 				if _, _, err := checkDuplicateFunctionBodies(dir, path); err == nil {
 					t.Errorf("expected malformed baseline %q to fail", tc.name)
 				}
 			})
+		}
+	})
+
+	t.Run("detects alpha-renamed params locals grouped params and package-level var funcs", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		writeFixtureTree(t, dir, map[string]string{
+			"internal/alpha/alpha.go": `package alpha
+
+import "strings"
+
+type cfg struct {
+	Pack string
+	Mode string
+}
+
+func countRuleA(findings []string, ruleID string) int {
+	n := 0
+	for _, f := range findings {
+		if f == ruleID {
+			n++
+		}
+	}
+	return n
+}
+
+func groupedParams(x, y int) int {
+	sum := x + y
+	if sum < 0 {
+		return -sum
+	}
+	return sum
+}
+
+func distinctFieldA(v string) cfg {
+	s := strings.TrimSpace(v)
+	if s == "" {
+		s = "default"
+	}
+	return cfg{Pack: s}
+}
+
+func distinctPkgCallA(v string) string {
+	s := strings.TrimSpace(v)
+	if s == "" {
+		return ""
+	}
+	return strings.ToLower(s)
+}
+`,
+			"internal/beta/beta.go": `package beta
+
+import "strings"
+
+type cfg struct {
+	Pack string
+	Mode string
+}
+
+func countRuleB(items []string, target string) int {
+	total := 0
+	for _, item := range items {
+		if item == target {
+			total++
+		}
+	}
+	return total
+}
+
+var splitParamsVar = func(a int, b int) int {
+	res := a + b
+	if res < 0 {
+		return -res
+	}
+	return res
+}
+
+func distinctFieldB(v string) cfg {
+	s := strings.TrimSpace(v)
+	if s == "" {
+		s = "default"
+	}
+	return cfg{Mode: s}
+}
+
+func distinctPkgCallB(v string) string {
+	s := strings.TrimSpace(v)
+	if s == "" {
+		return ""
+	}
+	return strings.ToUpper(s)
+}
+`,
+			"_fixtures/ignored_dup.go": `package fixtures
+
+func ignoredCopy(items []string, target string) int {
+	total := 0
+	for _, item := range items {
+		if item == target {
+			total++
+		}
+	}
+	return total
+}
+`,
+			"baseline.txt": "",
+		})
+
+		violations, stale, err := checkDuplicateFunctionBodies(dir, filepath.Join(dir, "baseline.txt"))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(stale) != 0 {
+			t.Fatalf("expected no stale entries, got %v", stale)
+		}
+		joined := strings.Join(violations, "\n")
+		if len(violations) != 2 {
+			t.Fatalf("expected 2 violations, got %d:\n%s", len(violations), joined)
+		}
+		for _, want := range []string{
+			"internal/beta/beta.go:",
+			"countRuleB",
+			"internal/alpha/alpha.go:countRuleA",
+			"splitParamsVar",
+			"internal/alpha/alpha.go:groupedParams",
+			"packageDAGRules",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("expected violation mentioning %q, got:\n%s", want, joined)
+			}
+		}
+		if strings.Contains(joined, "internal/testutil") {
+			t.Errorf("remediation advice must not point at unregistered internal/testutil:\n%s", joined)
 		}
 	})
 }
@@ -366,9 +518,10 @@ func checkDuplicateFunctionBodies(root, baselinePath string) ([]string, []string
 			key := dup.hash + " " + dup.relPath + ":" + dup.name
 			observed[key] = true
 			if !baseline[key] {
+				advice := duplicateRemediationAdvice(first.relPath, dup.relPath)
 				violations = append(violations, fmt.Sprintf(
-					"%s:%d: duplicate function body %s (%d lines) matches %s:%s; move shared helpers to internal/testutil (or the owning package for production code)",
-					dup.relPath, dup.line, dup.name, dup.normLines, first.relPath, first.name,
+					"%s:%d: duplicate function body %s (%d lines) matches %s:%s; %s",
+					dup.relPath, dup.line, dup.name, dup.normLines, first.relPath, first.name, advice,
 				))
 			}
 		}
@@ -388,6 +541,15 @@ func checkDuplicateFunctionBodies(root, baselinePath string) ([]string, []string
 	return violations, stale, nil
 }
 
+func duplicateRemediationAdvice(firstRelPath, dupRelPath string) string {
+	firstDir := filepath.ToSlash(filepath.Dir(firstRelPath))
+	dupDir := filepath.ToSlash(filepath.Dir(dupRelPath))
+	if firstDir == dupDir {
+		return fmt.Sprintf("consolidate into one shared helper in %s", dupDir)
+	}
+	return "move the shared helper to the owning package (or a shared package registered in packageDAGRules in internal/governance/arch_test.go)"
+}
+
 func collectDuplicatePlainFuncs(root string) ([][]plainFuncRecord, error) {
 	fset := token.NewFileSet()
 	byHash := make(map[string][]plainFuncRecord)
@@ -397,22 +559,52 @@ func collectDuplicatePlainFuncs(root string) ([][]plainFuncRecord, error) {
 		if parseErr != nil {
 			return fmt.Errorf("%s: parse AST: %w", relPath, parseErr)
 		}
-		for _, decl := range f.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Recv != nil || fn.Body == nil {
-				continue
-			}
-			hash, lines, canonErr := canonicalPlainFunc(fset, fn)
+		recordFunc := func(name string, pos token.Pos, ft *ast.FuncType, body *ast.BlockStmt) error {
+			hash, lines, canonErr := canonicalPlainFunc(fset, ft, body)
 			if canonErr != nil {
-				return fmt.Errorf("%s:%s: canonicalise AST: %w", relPath, fn.Name.Name, canonErr)
+				return fmt.Errorf("%s:%s: canonicalise AST: %w", relPath, name, canonErr)
 			}
 			byHash[hash] = append(byHash[hash], plainFuncRecord{
 				relPath:   relPath,
-				name:      fn.Name.Name,
-				line:      fset.Position(fn.Pos()).Line,
+				name:      name,
+				line:      fset.Position(pos).Line,
 				normLines: lines,
 				hash:      hash,
 			})
+			return nil
+		}
+		for _, decl := range f.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Recv != nil || d.Body == nil {
+					continue
+				}
+				if err := recordFunc(d.Name.Name, d.Pos(), d.Type, d.Body); err != nil {
+					return err
+				}
+			case *ast.GenDecl:
+				if d.Tok != token.VAR {
+					continue
+				}
+				for _, spec := range d.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for i, name := range vs.Names {
+						if i >= len(vs.Values) {
+							continue
+						}
+						fl := unwrapFuncLit(vs.Values[i])
+						if fl == nil || fl.Body == nil {
+							continue
+						}
+						if err := recordFunc(name.Name, name.Pos(), fl.Type, fl.Body); err != nil {
+							return err
+						}
+					}
+				}
+			}
 		}
 		return nil
 	})
@@ -466,21 +658,21 @@ func collectDuplicatePlainFuncs(root string) ([][]plainFuncRecord, error) {
 	return groups, nil
 }
 
-func canonicalPlainFunc(fset *token.FileSet, fn *ast.FuncDecl) (string, int, error) {
-	norm := &ast.FuncDecl{
-		Name: ast.NewIdent("_"),
-		Type: fn.Type,
-		Body: fn.Body,
+func unwrapFuncLit(expr ast.Expr) *ast.FuncLit {
+	for {
+		paren, ok := expr.(*ast.ParenExpr)
+		if !ok {
+			break
+		}
+		expr = paren.X
 	}
-	var canonBuf bytes.Buffer
-	if err := printer.Fprint(&canonBuf, token.NewFileSet(), norm); err != nil {
-		return "", 0, err
-	}
-	rendered := strings.TrimSpace(canonBuf.String())
-	lines := strings.Count(rendered, "\n") + 1
+	fl, _ := expr.(*ast.FuncLit)
+	return fl
+}
 
+func canonicalPlainFunc(fset *token.FileSet, ft *ast.FuncType, body *ast.BlockStmt) (string, int, error) {
 	var srcBuf bytes.Buffer
-	if err := printer.Fprint(&srcBuf, fset, fn.Body); err != nil {
+	if err := printer.Fprint(&srcBuf, fset, body); err != nil {
 		return "", 0, err
 	}
 	formattedLines := 0
@@ -489,12 +681,386 @@ func canonicalPlainFunc(fset *token.FileSet, fn *ast.FuncDecl) (string, int, err
 			formattedLines++
 		}
 	}
+
+	alpha := &alphaNormaliser{}
+	alpha.pushScope()
+	normType := alpha.normaliseFuncType(ft)
+	alpha.visitStmts(body.List)
+	alpha.popScope()
+
+	norm := &ast.FuncDecl{
+		Name: ast.NewIdent("_"),
+		Type: normType,
+		Body: body,
+	}
+	var canonBuf bytes.Buffer
+	if err := printer.Fprint(&canonBuf, token.NewFileSet(), norm); err != nil {
+		return "", 0, err
+	}
+	rendered := strings.TrimSpace(canonBuf.String())
+	lines := strings.Count(rendered, "\n") + 1
 	if formattedLines > lines {
 		lines = formattedLines
 	}
 
 	sum := sha256.Sum256([]byte(rendered))
 	return hex.EncodeToString(sum[:]), lines, nil
+}
+
+type alphaNormaliser struct {
+	scopes  []map[string]string
+	counter int
+}
+
+func (a *alphaNormaliser) pushScope() {
+	a.scopes = append(a.scopes, make(map[string]string))
+}
+
+func (a *alphaNormaliser) popScope() {
+	a.scopes = a.scopes[:len(a.scopes)-1]
+}
+
+func (a *alphaNormaliser) bind(name string) string {
+	if name == "" || name == "_" {
+		return name
+	}
+	top := a.scopes[len(a.scopes)-1]
+	if existing, ok := top[name]; ok {
+		return existing
+	}
+	canon := fmt.Sprintf("v%d", a.counter)
+	a.counter++
+	top[name] = canon
+	return canon
+}
+
+func (a *alphaNormaliser) lookup(name string) (string, bool) {
+	for i := len(a.scopes) - 1; i >= 0; i-- {
+		if canon, ok := a.scopes[i][name]; ok {
+			return canon, true
+		}
+	}
+	return "", false
+}
+
+func (a *alphaNormaliser) renameIdent(id *ast.Ident) {
+	if id == nil || id.Name == "_" {
+		return
+	}
+	if canon, ok := a.lookup(id.Name); ok {
+		id.Name = canon
+	}
+}
+
+func (a *alphaNormaliser) expandTypeParams(fl *ast.FieldList) *ast.FieldList {
+	if fl == nil {
+		return nil
+	}
+	out := &ast.FieldList{}
+	for _, f := range fl.List {
+		if len(f.Names) == 0 {
+			out.List = append(out.List, &ast.Field{Type: f.Type, Tag: f.Tag})
+			continue
+		}
+		for _, n := range f.Names {
+			newName := a.bind(n.Name)
+			out.List = append(out.List, &ast.Field{
+				Names: []*ast.Ident{ast.NewIdent(newName)},
+				Type:  f.Type,
+				Tag:   f.Tag,
+			})
+		}
+	}
+	for _, f := range fl.List {
+		a.visitExpr(f.Type)
+	}
+	return out
+}
+
+func (a *alphaNormaliser) expandFieldList(fl *ast.FieldList) *ast.FieldList {
+	if fl == nil {
+		return nil
+	}
+	out := &ast.FieldList{}
+	for _, f := range fl.List {
+		a.visitExpr(f.Type)
+		if len(f.Names) == 0 {
+			out.List = append(out.List, &ast.Field{Type: f.Type, Tag: f.Tag})
+			continue
+		}
+		for _, n := range f.Names {
+			newName := a.bind(n.Name)
+			out.List = append(out.List, &ast.Field{
+				Names: []*ast.Ident{ast.NewIdent(newName)},
+				Type:  f.Type,
+				Tag:   f.Tag,
+			})
+		}
+	}
+	return out
+}
+
+func (a *alphaNormaliser) normaliseFuncType(ft *ast.FuncType) *ast.FuncType {
+	if ft == nil {
+		return nil
+	}
+	return &ast.FuncType{
+		TypeParams: a.expandTypeParams(ft.TypeParams),
+		Params:     a.expandFieldList(ft.Params),
+		Results:    a.expandFieldList(ft.Results),
+	}
+}
+
+func (a *alphaNormaliser) visitStmts(stmts []ast.Stmt) {
+	for _, stmt := range stmts {
+		a.visitStmt(stmt)
+	}
+}
+
+func (a *alphaNormaliser) visitStmt(stmt ast.Stmt) {
+	if stmt == nil {
+		return
+	}
+	switch s := stmt.(type) {
+	case *ast.BlockStmt:
+		a.pushScope()
+		a.visitStmts(s.List)
+		a.popScope()
+	case *ast.ExprStmt:
+		a.visitExpr(s.X)
+	case *ast.SendStmt:
+		a.visitExpr(s.Chan)
+		a.visitExpr(s.Value)
+	case *ast.IncDecStmt:
+		a.visitExpr(s.X)
+	case *ast.AssignStmt:
+		for _, r := range s.Rhs {
+			a.visitExpr(r)
+		}
+		if s.Tok == token.DEFINE {
+			for _, l := range s.Lhs {
+				if id, ok := l.(*ast.Ident); ok && id.Name != "_" {
+					id.Name = a.bind(id.Name)
+				} else {
+					a.visitExpr(l)
+				}
+			}
+		} else {
+			for _, l := range s.Lhs {
+				a.visitExpr(l)
+			}
+		}
+	case *ast.GoStmt:
+		a.visitExpr(s.Call)
+	case *ast.DeferStmt:
+		a.visitExpr(s.Call)
+	case *ast.ReturnStmt:
+		for _, r := range s.Results {
+			a.visitExpr(r)
+		}
+	case *ast.BranchStmt:
+	case *ast.LabeledStmt:
+		a.visitStmt(s.Stmt)
+	case *ast.IfStmt:
+		a.pushScope()
+		a.visitStmt(s.Init)
+		a.visitExpr(s.Cond)
+		a.visitStmt(s.Body)
+		a.visitStmt(s.Else)
+		a.popScope()
+	case *ast.SwitchStmt:
+		a.pushScope()
+		a.visitStmt(s.Init)
+		a.visitExpr(s.Tag)
+		if s.Body != nil {
+			for _, c := range s.Body.List {
+				a.visitStmt(c)
+			}
+		}
+		a.popScope()
+	case *ast.TypeSwitchStmt:
+		a.pushScope()
+		a.visitStmt(s.Init)
+		a.visitStmt(s.Assign)
+		if s.Body != nil {
+			for _, c := range s.Body.List {
+				a.visitStmt(c)
+			}
+		}
+		a.popScope()
+	case *ast.CaseClause:
+		for _, e := range s.List {
+			a.visitExpr(e)
+		}
+		a.pushScope()
+		a.visitStmts(s.Body)
+		a.popScope()
+	case *ast.SelectStmt:
+		if s.Body != nil {
+			for _, c := range s.Body.List {
+				a.visitStmt(c)
+			}
+		}
+	case *ast.CommClause:
+		a.pushScope()
+		a.visitStmt(s.Comm)
+		a.visitStmts(s.Body)
+		a.popScope()
+	case *ast.ForStmt:
+		a.pushScope()
+		a.visitStmt(s.Init)
+		a.visitExpr(s.Cond)
+		a.visitStmt(s.Post)
+		a.visitStmt(s.Body)
+		a.popScope()
+	case *ast.RangeStmt:
+		a.visitExpr(s.X)
+		a.pushScope()
+		if s.Tok == token.DEFINE {
+			if id, ok := s.Key.(*ast.Ident); ok && id.Name != "_" {
+				id.Name = a.bind(id.Name)
+			} else {
+				a.visitExpr(s.Key)
+			}
+			if id, ok := s.Value.(*ast.Ident); ok && id.Name != "_" {
+				id.Name = a.bind(id.Name)
+			} else {
+				a.visitExpr(s.Value)
+			}
+		} else {
+			a.visitExpr(s.Key)
+			a.visitExpr(s.Value)
+		}
+		a.visitStmt(s.Body)
+		a.popScope()
+	case *ast.DeclStmt:
+		gd, ok := s.Decl.(*ast.GenDecl)
+		if !ok {
+			return
+		}
+		for _, spec := range gd.Specs {
+			switch sp := spec.(type) {
+			case *ast.ValueSpec:
+				a.visitExpr(sp.Type)
+				for _, v := range sp.Values {
+					a.visitExpr(v)
+				}
+				for _, n := range sp.Names {
+					if n.Name != "_" {
+						n.Name = a.bind(n.Name)
+					}
+				}
+			case *ast.TypeSpec:
+				if sp.Name.Name != "_" {
+					sp.Name.Name = a.bind(sp.Name.Name)
+				}
+				if sp.TypeParams != nil {
+					sp.TypeParams = a.expandTypeParams(sp.TypeParams)
+				}
+				a.visitExpr(sp.Type)
+			}
+		}
+	}
+}
+
+func isMapOrSliceLitType(t ast.Expr) bool {
+	switch t.(type) {
+	case *ast.MapType, *ast.ArrayType, *ast.Ellipsis:
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *alphaNormaliser) visitExpr(expr ast.Expr) {
+	if expr == nil {
+		return
+	}
+	switch e := expr.(type) {
+	case *ast.Ident:
+		a.renameIdent(e)
+	case *ast.ParenExpr:
+		a.visitExpr(e.X)
+	case *ast.SelectorExpr:
+		a.visitExpr(e.X)
+	case *ast.IndexExpr:
+		a.visitExpr(e.X)
+		a.visitExpr(e.Index)
+	case *ast.IndexListExpr:
+		a.visitExpr(e.X)
+		for _, idx := range e.Indices {
+			a.visitExpr(idx)
+		}
+	case *ast.SliceExpr:
+		a.visitExpr(e.X)
+		a.visitExpr(e.Low)
+		a.visitExpr(e.High)
+		a.visitExpr(e.Max)
+	case *ast.TypeAssertExpr:
+		a.visitExpr(e.X)
+		a.visitExpr(e.Type)
+	case *ast.CallExpr:
+		a.visitExpr(e.Fun)
+		for _, arg := range e.Args {
+			a.visitExpr(arg)
+		}
+	case *ast.StarExpr:
+		a.visitExpr(e.X)
+	case *ast.UnaryExpr:
+		a.visitExpr(e.X)
+	case *ast.BinaryExpr:
+		a.visitExpr(e.X)
+		a.visitExpr(e.Y)
+	case *ast.KeyValueExpr:
+		a.visitExpr(e.Key)
+		a.visitExpr(e.Value)
+	case *ast.CompositeLit:
+		a.visitExpr(e.Type)
+		keyIsExpr := isMapOrSliceLitType(e.Type)
+		for _, elt := range e.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok && !keyIsExpr {
+				if _, isBareIdent := kv.Key.(*ast.Ident); !isBareIdent {
+					a.visitExpr(kv.Key)
+				}
+				a.visitExpr(kv.Value)
+			} else {
+				a.visitExpr(elt)
+			}
+		}
+	case *ast.FuncLit:
+		a.pushScope()
+		e.Type = a.normaliseFuncType(e.Type)
+		if e.Body != nil {
+			a.visitStmts(e.Body.List)
+		}
+		a.popScope()
+	case *ast.ArrayType:
+		a.visitExpr(e.Len)
+		a.visitExpr(e.Elt)
+	case *ast.MapType:
+		a.visitExpr(e.Key)
+		a.visitExpr(e.Value)
+	case *ast.ChanType:
+		a.visitExpr(e.Value)
+	case *ast.Ellipsis:
+		a.visitExpr(e.Elt)
+	case *ast.FuncType:
+		a.pushScope()
+		*e = *a.normaliseFuncType(e)
+		a.popScope()
+	case *ast.StructType:
+		if e.Fields != nil {
+			for _, f := range e.Fields.List {
+				a.visitExpr(f.Type)
+			}
+		}
+	case *ast.InterfaceType:
+		if e.Methods != nil {
+			for _, f := range e.Methods.List {
+				a.visitExpr(f.Type)
+			}
+		}
+	}
 }
 
 func loadDuplicateBodiesBaseline(path string) (map[string]bool, error) {
