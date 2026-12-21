@@ -389,8 +389,23 @@ func isRelevantToAnySSHTarget(normParent string, targetSet map[string]bool) bool
 	return false
 }
 
+func requiresSSHVerification(step plan.Step) bool {
+	if step.ID == "w2-ssh-kex" || step.ID == "w3-ssh-auth" {
+		return true
+	}
+	if slices.Contains(step.Rules, policy.RuleSSHKEX) || slices.Contains(step.Rules, policy.RuleSSHAuth) {
+		return true
+	}
+	for _, f := range step.Findings {
+		if f.RuleID == policy.RuleSSHKEX || f.RuleID == policy.RuleSSHAuth {
+			return true
+		}
+	}
+	return false
+}
+
 func discoverSSHParentsForStep(ctx context.Context, repoRoot, headTreeSHA string, step plan.Step) ([]string, error) {
-	if step.ID != "w2-ssh-kex" && step.ID != "w3-ssh-auth" && !slices.Contains(step.Rules, policy.RuleSSHKEX) && !slices.Contains(step.Rules, policy.RuleSSHAuth) {
+	if !requiresSSHVerification(step) {
 		return nil, nil
 	}
 	if len(step.Files) == 0 {
@@ -427,18 +442,14 @@ func discoverSSHParentsForStep(ctx context.Context, repoRoot, headTreeSHA string
 			}
 			continue
 		}
-		hasIndeterminateBranch := false
 		for _, bErr := range graph.BranchErrors {
 			if errors.Is(bErr, gitutil.ErrTreeIO) {
 				return nil, fmt.Errorf("resolve SSH parent %s at %s: %w", normP, gitutil.ShortSHA(headTreeSHA), bErr)
 			}
-			if !errors.Is(bErr, gitutil.ErrNotFound) {
-				hasIndeterminateBranch = true
-			}
 		}
 		matchedTarget := false
 		for f := range targetSet {
-			if f == normP || f == graph.CanonicalRoot {
+			if f == normP {
 				continue
 			}
 			if graph.IncludedPaths[f] {
@@ -446,7 +457,7 @@ func discoverSSHParentsForStep(ctx context.Context, repoRoot, headTreeSHA string
 				break
 			}
 		}
-		if matchedTarget || (hasIndeterminateBranch && isRelevantToAnySSHTarget(normP, targetSet)) {
+		if matchedTarget || (graph.Indeterminate && isRelevantToAnySSHTarget(normP, targetSet)) {
 			seen[normP] = true
 			parents = append(parents, normP)
 		}
@@ -553,7 +564,7 @@ func collectPendingVerifyCommands(step plan.Step, extraSSHParents []string) []Ch
 	if !sawLoopback && step.ID == "w2-tls-go" {
 		pending("latis-verify-loopback", "latis verify --loopback")
 	}
-	if step.ID == "w2-ssh-kex" || step.ID == "w3-ssh-auth" || slices.Contains(step.Rules, policy.RuleSSHKEX) || slices.Contains(step.Rules, policy.RuleSSHAuth) {
+	if requiresSSHVerification(step) {
 		for _, f := range step.Files {
 			norm := normalizeSSHDCheckKey(f)
 			if strings.Contains(strings.ToLower(path.Base(norm)), "sshd_config") && !checkedSSHD[norm] {
@@ -659,7 +670,7 @@ func runStepVerifyCommands(ctx context.Context, repoRoot string, step plan.Step,
 
 	// Ensure sshd -T effective-config verification always runs on sshd_config targets
 	// for SSH KEX and SSH auth steps even when a custom plan omits verify_cmds.
-	if step.ID == "w2-ssh-kex" || step.ID == "w3-ssh-auth" || slices.Contains(step.Rules, policy.RuleSSHKEX) || slices.Contains(step.Rules, policy.RuleSSHAuth) {
+	if requiresSSHVerification(step) {
 		for _, f := range step.Files {
 			norm := normalizeSSHDCheckKey(f)
 			if strings.Contains(strings.ToLower(path.Base(norm)), "sshd_config") && !checkedSSHD[norm] {

@@ -1,8 +1,11 @@
 package scanner_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"testing"
 
 	"github.com/mattpjohnston/latis/internal/model"
@@ -133,5 +136,54 @@ func TestScanRepoHardeningControlsPopulatedOnlyForPassingHardeningFiles(t *testi
 	}
 	if len(resRootTD.HardeningControls["testdata/sample.conf"]) != 0 {
 		t.Fatalf("expected root-level testdata/sample.conf excluded from HardeningControls, got %+v", resRootTD.HardeningControls)
+	}
+}
+
+type countingMemSSHTree struct {
+	files map[string][]byte
+	reads int
+}
+
+func (c *countingMemSSHTree) ListPaths() ([]string, error) {
+	out := make([]string, 0, len(c.files))
+	for p := range c.files {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func (c *countingMemSSHTree) ReadEntry(rel string) ([]byte, bool, string, error) {
+	c.reads++
+	b, ok := c.files[rel]
+	if !ok {
+		return nil, false, "", os.ErrNotExist
+	}
+	return b, false, "", nil
+}
+
+func TestInspectSSHIncludeGraphStopsAtVisitBudget(t *testing.T) {
+	files := make(map[string][]byte, 277)
+	var b strings.Builder
+	for i := 1; i <= 276; i++ {
+		name := fmt.Sprintf("sshd_config.d/%03d.conf", i)
+		fmt.Fprintf(&b, "Include %s\n", name)
+		files[name] = []byte("KexAlgorithms mlkem768x25519-sha256\n")
+	}
+	files["sshd_config"] = []byte(b.String())
+
+	tree := &countingMemSSHTree{files: files}
+	graph := scanner.InspectSSHIncludeGraph("sshd_config", tree)
+	if !graph.Incomplete || !graph.Indeterminate {
+		t.Fatalf("expected Incomplete=true and Indeterminate=true, got %+v", graph)
+	}
+	if len(graph.BranchErrors) != 1 || !strings.Contains(graph.BranchErrors[0].Error(), "expansion limit") {
+		t.Fatalf("expected exactly 1 expansion-limit error, got %+v", graph.BranchErrors)
+	}
+	if graph.IncludedPaths["sshd_config.d/276.conf"] {
+		t.Fatalf("expected final 276th file NOT recorded after budget exhaustion")
+	}
+	if len(graph.IncludedPaths) > 257 || tree.reads > 257 {
+		t.Fatalf("expected strictly bounded reads/paths <= 257, got reads=%d included=%d", tree.reads, len(graph.IncludedPaths))
 	}
 }
