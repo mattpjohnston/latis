@@ -2187,3 +2187,187 @@ func TestRunVerifyStepLoop12WhitespaceWildcardBackupsAndDirDeletion(t *testing.T
 		t.Fatalf("N11.2 active expected failing latis-verify-sshd for ssh/sshd_config, got %+v", dwActive.Checks)
 	}
 }
+
+func TestRunVerifyStepLoop13BackslashPathsDeletionOnlyAndAliasRetarget(t *testing.T) {
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol.Pack = model.PackPQC
+	gitRun := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Latis Test",
+			"GIT_AUTHOR_EMAIL=test@latis.invalid",
+			"GIT_COMMITTER_NAME=Latis Test",
+			"GIT_COMMITTER_EMAIL=test@latis.invalid",
+		)
+		if out, cErr := cmd.CombinedOutput(); cErr != nil {
+			t.Fatalf("git %v: %v\n%s", args, cErr, string(out))
+		}
+	}
+
+	// B12.1a: Direct target with a literal backslash in its filename must keep SSH eligibility.
+	bsDirectDir := initTestGitRepo(t, map[string]string{
+		"ssh/notes": "# baseline\n",
+	})
+	commitFile(t, bsDirectDir, "add-bs-target", "ssh/sshd_config\\alt", "KexAlgorithms mlkem768x25519-sha256\nInvalidDirective yes\n", "add backslash sshd_config")
+	bdPassive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: bsDirectDir, Policy: pol, BaseRef: "main", HeadRef: "add-bs-target",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: true,
+	})
+	if err != nil || bdPassive.Verdict != model.VerifyVerdictReviewRequired {
+		t.Fatalf("B12.1a passive expected review_required, err=%v rep=%+v", err, bdPassive)
+	}
+	sawBDPassive := false
+	for _, chk := range bdPassive.Checks {
+		if chk.Name == "sshd-effective-config" && strings.Contains(chk.Command, "ssh/sshd_config\\alt") {
+			sawBDPassive = true
+		}
+	}
+	if !sawBDPassive {
+		t.Fatalf("B12.1a passive expected sshd-effective-config for ssh/sshd_config\\alt, got %+v", bdPassive.Checks)
+	}
+	bdActive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: bsDirectDir, Policy: pol, BaseRef: "main", HeadRef: "add-bs-target",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
+	})
+	if err != nil || bdActive.Verdict != model.VerifyVerdictFailed {
+		t.Fatalf("B12.1a active expected failed, err=%v rep=%+v", err, bdActive)
+	}
+	sawBDActive := false
+	for _, chk := range bdActive.Checks {
+		if chk.Name == "latis-verify-sshd" && strings.Contains(chk.Command, "ssh/sshd_config\\alt") && !chk.Passed {
+			sawBDActive = true
+		}
+	}
+	if !sawBDActive {
+		t.Fatalf("B12.1a active expected failing latis-verify-sshd for ssh/sshd_config\\alt, got %+v", bdActive.Checks)
+	}
+
+	// B12.1b: Unchanged parent with a literal backslash under a relevant target directory fails discovery closed.
+	bsParentDir := initTestGitRepo(t, map[string]string{
+		"ssh/sshd_config\\alt": "Include active/*.conf\n",
+		"ssh/profiles/10.conf": "KexAlgorithms mlkem768x25519-sha256\nInvalidDirective yes\n",
+	})
+	gitRun(bsParentDir, "checkout", "-b", "add-bs-alias")
+	if sErr := os.Symlink("profiles", filepath.Join(bsParentDir, "ssh", "active")); sErr != nil {
+		t.Fatal(sErr)
+	}
+	gitRun(bsParentDir, "add", "ssh/active")
+	gitRun(bsParentDir, "commit", "-m", "add active symlink")
+	for _, noExec := range []bool{true, false} {
+		rep, runErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: bsParentDir, Policy: pol, BaseRef: "main", HeadRef: "add-bs-alias",
+			Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: noExec,
+		})
+		if runErr != nil || rep.Verdict != model.VerifyVerdictFailed {
+			t.Fatalf("B12.1b (noExec=%v) expected failed, err=%v rep=%+v", noExec, runErr, rep)
+		}
+		sawDiscErr := false
+		for _, chk := range rep.Checks {
+			if chk.Name == "sshd-parent-discovery" && chk.Outcome == model.OutcomeError {
+				sawDiscErr = true
+			}
+		}
+		if !sawDiscErr {
+			t.Fatalf("B12.1b (noExec=%v) expected sshd-parent-discovery OutcomeError, got %+v", noExec, rep.Checks)
+		}
+	}
+
+	// N12.1: Deletion-only change must still run parent discovery against base deletedDirs.
+	delOnlyDir := initTestGitRepo(t, map[string]string{
+		"ssh/sshd_config":      "Include arch*/../profiles/10.conf\n",
+		"ssh/archive/keep":     "# exists in base\n",
+		"ssh/profiles/10.conf": "KexAlgorithms mlkem768x25519-sha256\n",
+	})
+	gitRun(delOnlyDir, "checkout", "-b", "del-only")
+	gitRun(delOnlyDir, "rm", "ssh/archive/keep")
+	gitRun(delOnlyDir, "commit", "-m", "delete archive/keep only")
+	doPassive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: delOnlyDir, Policy: pol, BaseRef: "main", HeadRef: "del-only",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: true,
+	})
+	if err != nil {
+		t.Fatalf("N12.1 passive err: %v", err)
+	}
+	sawDOPassive := false
+	for _, chk := range doPassive.Checks {
+		if chk.Name == "sshd-effective-config" && strings.Contains(chk.Command, "ssh/sshd_config") {
+			sawDOPassive = true
+		}
+	}
+	if !sawDOPassive {
+		t.Fatalf("N12.1 passive expected sshd-effective-config for ssh/sshd_config, got %+v", doPassive.Checks)
+	}
+	doActive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: delOnlyDir, Policy: pol, BaseRef: "main", HeadRef: "del-only",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
+	})
+	if err != nil {
+		t.Fatalf("N12.1 active err: %v", err)
+	}
+	sawDOActive := false
+	for _, chk := range doActive.Checks {
+		if chk.Name == "latis-verify-sshd" && strings.Contains(chk.Command, "ssh/sshd_config") && !chk.Passed {
+			sawDOActive = true
+		}
+	}
+	if !sawDOActive {
+		t.Fatalf("N12.1 active expected failing latis-verify-sshd for ssh/sshd_config, got %+v", doActive.Checks)
+	}
+
+	// N12.2: Retargeting a wildcard directory alias must still schedule its parent via baseGraph.IncludedPaths.
+	retargetDir := initTestGitRepo(t, map[string]string{
+		"ssh/sshd_config":      "Include act*/*.conf\n",
+		"ssh/profiles/10.conf": "KexAlgorithms mlkem768x25519-sha256\n",
+		"ssh/archive/keep":     "# existing dir\n",
+	})
+	if sErr := os.Symlink("profiles", filepath.Join(retargetDir, "ssh", "active")); sErr != nil {
+		t.Fatal(sErr)
+	}
+	gitRun(retargetDir, "add", "ssh/active")
+	gitRun(retargetDir, "commit", "-m", "add active -> profiles")
+	gitRun(retargetDir, "checkout", "-b", "retarget-alias")
+	if rmErr := os.Remove(filepath.Join(retargetDir, "ssh", "active")); rmErr != nil {
+		t.Fatal(rmErr)
+	}
+	if sErr := os.Symlink("archive", filepath.Join(retargetDir, "ssh", "active")); sErr != nil {
+		t.Fatal(sErr)
+	}
+	gitRun(retargetDir, "add", "ssh/active")
+	gitRun(retargetDir, "commit", "-m", "retarget active -> archive")
+	rtPassive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: retargetDir, Policy: pol, BaseRef: "main", HeadRef: "retarget-alias",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: true,
+	})
+	if err != nil {
+		t.Fatalf("N12.2 passive err: %v", err)
+	}
+	sawRTPassive := false
+	for _, chk := range rtPassive.Checks {
+		if chk.Name == "sshd-effective-config" && strings.Contains(chk.Command, "ssh/sshd_config") {
+			sawRTPassive = true
+		}
+	}
+	if !sawRTPassive {
+		t.Fatalf("N12.2 passive expected sshd-effective-config for ssh/sshd_config, got %+v", rtPassive.Checks)
+	}
+	rtActive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: retargetDir, Policy: pol, BaseRef: "main", HeadRef: "retarget-alias",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
+	})
+	if err != nil {
+		t.Fatalf("N12.2 active err: %v", err)
+	}
+	sawRTActive := false
+	for _, chk := range rtActive.Checks {
+		if chk.Name == "latis-verify-sshd" && strings.Contains(chk.Command, "ssh/sshd_config") && !chk.Passed {
+			sawRTActive = true
+		}
+	}
+	if !sawRTActive {
+		t.Fatalf("N12.2 active expected failing latis-verify-sshd for ssh/sshd_config, got %+v", rtActive.Checks)
+	}
+}

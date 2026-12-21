@@ -42,7 +42,8 @@ func normalizeSSHDCheckKey(rel string) string {
 }
 
 // sanitizeGitTreePath validates an immutable Git tree path without trimming
-// leading or trailing whitespace so filenames ending in spaces keep exact identity.
+// leading or trailing whitespace or rewriting literal backslashes so POSIX
+// filenames keep exact identity.
 func sanitizeGitTreePath(raw string) (string, error) {
 	if raw == "" {
 		return "", fmt.Errorf("path is required")
@@ -50,7 +51,7 @@ func sanitizeGitTreePath(raw string) (string, error) {
 	if strings.HasPrefix(raw, "/") || filepath.IsAbs(raw) {
 		return "", fmt.Errorf("absolute path %q is not allowed", raw)
 	}
-	cleaned := path.Clean(strings.ReplaceAll(raw, "\\", "/"))
+	cleaned := path.Clean(raw)
 	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
 		return "", fmt.Errorf("path %q escapes repository root", raw)
 	}
@@ -64,7 +65,7 @@ func normalizeGitTreePath(rel string) string {
 	if safe, err := sanitizeGitTreePath(rel); err == nil {
 		return safe
 	}
-	return strings.TrimPrefix(path.Clean(filepath.ToSlash(rel)), "./")
+	return strings.TrimPrefix(path.Clean(rel), "./")
 }
 
 func parseLatisVerifyCmd(cmdStr string) []latisVerifyAction {

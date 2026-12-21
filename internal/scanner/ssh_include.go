@@ -421,6 +421,9 @@ func resolveSSHFile(
 		}
 		var children []*ResolvedSSHFile
 		for _, rawPat := range patterns {
+			if *visits >= maxSSHIncludeVisits {
+				return nil, fmt.Errorf("SSH Include expansion limit (%d files) exceeded", maxSSHIncludeVisits)
+			}
 			relPat, mapErr := mapSSHIncludePattern(rawPat)
 			if mapErr != nil {
 				return nil, fmt.Errorf("%s:%d: %w", rel, idx+1, mapErr)
@@ -430,16 +433,16 @@ func resolveSSHFile(
 				return nil, fmt.Errorf("%s:%d: %w", rel, idx+1, expErr)
 			}
 			for _, matchPath := range matchedPaths {
+				if *visits >= maxSSHIncludeVisits {
+					return nil, fmt.Errorf("SSH Include expansion limit (%d files) exceeded", maxSSHIncludeVisits)
+				}
+				*visits++
 				canonPath, childData, _, _, readErr := readConfinedSSHEntry(tree, sshRoot, matchPath, treeIdx.dirs)
 				if readErr != nil {
 					return nil, fmt.Errorf("%s:%d: Include %q (%s): %w", rel, idx+1, rawPat, matchPath, readErr)
 				}
 				if inStack[canonPath] {
 					return nil, fmt.Errorf("%s:%d: SSH Include cycle detected involving %s", rel, idx+1, canonPath)
-				}
-				*visits++
-				if *visits > maxSSHIncludeVisits {
-					return nil, fmt.Errorf("SSH Include expansion limit (%d files) exceeded", maxSSHIncludeVisits)
 				}
 				inStack[canonPath] = true
 				child, childErr := resolveSSHFile(canonPath, childData, sshRoot, tree, treeIdx, depth+1, inStack, visits)

@@ -318,7 +318,7 @@ func verifyStepAtCommitWithMode(ctx context.Context, repoRoot string, step plan.
 		}
 	}
 
-	sshParents, sshParentErr := discoverSSHParentsForStep(ctx, repoRoot, baseSHA, headTreeSHA, step)
+	sshParents, sshParentErr := discoverSSHParentsForStep(ctx, repoRoot, baseSHA, headTreeSHA, step, changes)
 	if sshParentErr != nil {
 		checks = append(checks, CheckResult{
 			Name:           "sshd-parent-discovery",
@@ -404,7 +404,7 @@ func requiresSSHVerification(step plan.Step) bool {
 func collectTreeDirs(paths []string) map[string]bool {
 	dirs := map[string]bool{}
 	for _, p := range paths {
-		cur := strings.TrimPrefix(path.Clean(filepath.ToSlash(p)), "./")
+		cur := strings.TrimPrefix(path.Clean(p), "./")
 		if cur == "" || cur == "." {
 			continue
 		}
@@ -423,11 +423,8 @@ func collectTreeDirs(paths []string) map[string]bool {
 	return dirs
 }
 
-func discoverSSHParentsForStep(ctx context.Context, repoRoot, baseSHA, headTreeSHA string, step plan.Step) ([]string, error) {
+func discoverSSHParentsForStep(ctx context.Context, repoRoot, baseSHA, headTreeSHA string, step plan.Step, changes []gitFileChange) ([]string, error) {
 	if !requiresSSHVerification(step) {
-		return nil, nil
-	}
-	if len(step.Files) == 0 {
 		return nil, nil
 	}
 	targetSet := make(map[string]bool, len(step.Files))
@@ -437,8 +434,24 @@ func discoverSSHParentsForStep(ctx context.Context, repoRoot, baseSHA, headTreeS
 			targetSet[norm] = true
 		}
 	}
-	if len(targetSet) == 0 {
+	deletedSet := map[string]bool{}
+	for _, ch := range changes {
+		if strings.HasPrefix(ch.Status, "D") {
+			norm := normalizeGitTreePath(ch.Path)
+			if norm != "" {
+				deletedSet[norm] = true
+			}
+		}
+	}
+	if len(targetSet) == 0 && len(deletedSet) == 0 {
 		return nil, nil
+	}
+	relevantSet := make(map[string]bool, len(targetSet)+len(deletedSet))
+	for f := range targetSet {
+		relevantSet[f] = true
+	}
+	for f := range deletedSet {
+		relevantSet[f] = true
 	}
 
 	baseTree := gitutil.NewSSHTree(ctx, repoRoot, baseSHA)
@@ -465,12 +478,9 @@ func discoverSSHParentsForStep(ctx context.Context, repoRoot, baseSHA, headTreeS
 			createdDirs[d] = true
 		}
 	}
-	var basePathSet map[string]bool
-	if len(deletedDirs) > 0 {
-		basePathSet = make(map[string]bool, len(basePaths))
-		for _, p := range basePaths {
-			basePathSet[normalizeGitTreePath(p)] = true
-		}
+	basePathSet := make(map[string]bool, len(basePaths))
+	for _, p := range basePaths {
+		basePathSet[normalizeGitTreePath(p)] = true
 	}
 
 	seen := map[string]bool{}
@@ -482,7 +492,7 @@ func discoverSSHParentsForStep(ctx context.Context, repoRoot, baseSHA, headTreeS
 		}
 		graph := scanner.InspectSSHIncludeGraph(normP, headTree)
 		if graph.ParentErr != nil {
-			if errors.Is(graph.ParentErr, gitutil.ErrTreeIO) || isRelevantToAnySSHTarget(normP, targetSet) {
+			if errors.Is(graph.ParentErr, gitutil.ErrTreeIO) || isRelevantToAnySSHTarget(normP, relevantSet) {
 				return nil, fmt.Errorf("resolve SSH parent %s at %s: %w", normP, gitutil.ShortSHA(headTreeSHA), graph.ParentErr)
 			}
 			continue
@@ -493,7 +503,7 @@ func discoverSSHParentsForStep(ctx context.Context, repoRoot, baseSHA, headTreeS
 			}
 		}
 		matchedTarget := false
-		for f := range targetSet {
+		for f := range relevantSet {
 			if f == normP {
 				continue
 			}
@@ -510,7 +520,7 @@ func discoverSSHParentsForStep(ctx context.Context, repoRoot, baseSHA, headTreeS
 				}
 			}
 		}
-		if !matchedTarget && len(deletedDirs) > 0 && basePathSet[normP] {
+		if !matchedTarget && basePathSet[normP] && (len(deletedDirs) > 0 || isRelevantToAnySSHTarget(normP, relevantSet)) {
 			baseGraph := scanner.InspectSSHIncludeGraph(normP, baseTree)
 			if baseGraph.ParentErr != nil && errors.Is(baseGraph.ParentErr, gitutil.ErrTreeIO) {
 				return nil, fmt.Errorf("resolve SSH parent %s at base %s: %w", normP, gitutil.ShortSHA(baseSHA), baseGraph.ParentErr)
@@ -520,14 +530,22 @@ func discoverSSHParentsForStep(ctx context.Context, repoRoot, baseSHA, headTreeS
 					return nil, fmt.Errorf("resolve SSH parent %s at base %s: %w", normP, gitutil.ShortSHA(baseSHA), bErr)
 				}
 			}
-			for d := range baseGraph.DirDeps {
-				if deletedDirs[d] {
+			for f := range relevantSet {
+				if f != normP && baseGraph.IncludedPaths[f] {
 					matchedTarget = true
 					break
 				}
 			}
+			if !matchedTarget && len(deletedDirs) > 0 {
+				for d := range baseGraph.DirDeps {
+					if deletedDirs[d] {
+						matchedTarget = true
+						break
+					}
+				}
+			}
 		}
-		if matchedTarget || (graph.Indeterminate && isRelevantToAnySSHTarget(normP, targetSet)) {
+		if matchedTarget || (graph.Indeterminate && isRelevantToAnySSHTarget(normP, relevantSet)) {
 			seen[normP] = true
 			parents = append(parents, normP)
 		}

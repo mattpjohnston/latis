@@ -662,6 +662,19 @@ func TestInspectSSHIncludeGraphLoop12BranchDepsAndBudgetReads(t *testing.T) {
 				if tc.checkAbsent != "" && graph.IncludedPaths[tc.checkAbsent] {
 					t.Fatalf("expected %s NOT recorded after visit budget exhausted", tc.checkAbsent)
 				}
+
+				resolveTree := &countingSymlinkMemSSHTree{files: files, links: links}
+				_, resErr := scanner.ResolveSSHConfigFromTree("ssh/sshd_config", resolveTree)
+				if tc.wantLimit {
+					if resErr == nil || !strings.Contains(resErr.Error(), "expansion limit") {
+						t.Fatalf("N12.3 expected ResolveSSHConfigFromTree expansion limit error, got %v", resErr)
+					}
+				} else if resErr != nil {
+					t.Fatalf("N12.3 expected ResolveSSHConfigFromTree to succeed at 256 visits, got %v", resErr)
+				}
+				if resolveTree.reads != 257 {
+					t.Fatalf("N12.3 expected ResolveSSHConfigFromTree exactly 257 ReadEntry calls, got %d", resolveTree.reads)
+				}
 			})
 		}
 	})
