@@ -318,7 +318,7 @@ func verifyStepAtCommitWithMode(ctx context.Context, repoRoot string, step plan.
 		}
 	}
 
-	sshParents, sshParentErr := discoverSSHParentsForStep(ctx, repoRoot, headTreeSHA, step)
+	sshParents, sshParentErr := discoverSSHParentsForStep(ctx, repoRoot, baseSHA, headTreeSHA, step)
 	if sshParentErr != nil {
 		checks = append(checks, CheckResult{
 			Name:           "sshd-parent-discovery",
@@ -401,7 +401,29 @@ func requiresSSHVerification(step plan.Step) bool {
 	return false
 }
 
-func discoverSSHParentsForStep(ctx context.Context, repoRoot, headTreeSHA string, step plan.Step) ([]string, error) {
+func collectTreeDirs(paths []string) map[string]bool {
+	dirs := map[string]bool{}
+	for _, p := range paths {
+		cur := strings.TrimPrefix(path.Clean(filepath.ToSlash(p)), "./")
+		if cur == "" || cur == "." {
+			continue
+		}
+		for {
+			d := path.Dir(cur)
+			if d == "." || d == "" {
+				break
+			}
+			if dirs[d] {
+				break
+			}
+			dirs[d] = true
+			cur = d
+		}
+	}
+	return dirs
+}
+
+func discoverSSHParentsForStep(ctx context.Context, repoRoot, baseSHA, headTreeSHA string, step plan.Step) ([]string, error) {
 	if !requiresSSHVerification(step) {
 		return nil, nil
 	}
@@ -419,10 +441,28 @@ func discoverSSHParentsForStep(ctx context.Context, repoRoot, headTreeSHA string
 		return nil, nil
 	}
 
+	baseTree := gitutil.NewSSHTree(ctx, repoRoot, baseSHA)
+	basePaths, err := baseTree.ListPaths()
+	if err != nil {
+		return nil, fmt.Errorf("discover SSH parent configs at base %s: %w", gitutil.ShortSHA(baseSHA), err)
+	}
 	headTree := gitutil.NewSSHTree(ctx, repoRoot, headTreeSHA)
 	paths, err := headTree.ListPaths()
 	if err != nil {
 		return nil, fmt.Errorf("discover SSH parent configs at %s: %w", gitutil.ShortSHA(headTreeSHA), err)
+	}
+	baseDirs := collectTreeDirs(basePaths)
+	headDirs := collectTreeDirs(paths)
+	changedDirs := map[string]bool{}
+	for d := range baseDirs {
+		if !headDirs[d] {
+			changedDirs[d] = true
+		}
+	}
+	for d := range headDirs {
+		if !baseDirs[d] {
+			changedDirs[d] = true
+		}
 	}
 
 	seen := map[string]bool{}
@@ -452,6 +492,14 @@ func discoverSSHParentsForStep(ctx context.Context, repoRoot, headTreeSHA string
 			if graph.IncludedPaths[f] {
 				matchedTarget = true
 				break
+			}
+		}
+		if !matchedTarget {
+			for d := range graph.DirDeps {
+				if changedDirs[d] {
+					matchedTarget = true
+					break
+				}
 			}
 		}
 		if matchedTarget || (graph.Indeterminate && isRelevantToAnySSHTarget(normP, targetSet)) {

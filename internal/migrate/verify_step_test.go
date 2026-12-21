@@ -1919,3 +1919,117 @@ func TestRunVerifyStepLoop10SymlinkDiscoveryOrderAndBackups(t *testing.T) {
 		}
 	}
 }
+
+func TestRunVerifyStepLoop11LiteralFileAliasBracketRootAndDirActivation(t *testing.T) {
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol.Pack = model.PackPQC
+	gitRun := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Latis Test",
+			"GIT_AUTHOR_EMAIL=test@latis.invalid",
+			"GIT_COMMITTER_NAME=Latis Test",
+			"GIT_COMMITTER_EMAIL=test@latis.invalid",
+		)
+		if out, cErr := cmd.CombinedOutput(); cErr != nil {
+			t.Fatalf("git %v: %v\n%s", args, cErr, string(out))
+		}
+	}
+	hasInvalidDirectiveErr := func(checks []migrate.CheckResult) bool {
+		for _, chk := range checks {
+			if strings.Contains(chk.Error, "InvalidDirective") || strings.Contains(chk.Error, "Bad configuration option") {
+				return true
+			}
+		}
+		return false
+	}
+
+	// B10.1: Adding only a literal directory symlink pointing to a regular file must trigger SSH verification.
+	litFileDir := initTestGitRepo(t, map[string]string{
+		"ssh/sshd_config": "Include active/*.conf\n",
+		"ssh/notes":       "# regular file\n",
+	})
+	gitRun(litFileDir, "checkout", "-b", "add-active-notes")
+	if sErr := os.Symlink("notes", filepath.Join(litFileDir, "ssh", "active")); sErr != nil {
+		t.Fatal(sErr)
+	}
+	gitRun(litFileDir, "add", "ssh/active")
+	gitRun(litFileDir, "commit", "-m", "add active symlink pointing to regular file")
+	lfPassive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: litFileDir, Policy: pol, BaseRef: "main", HeadRef: "add-active-notes",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: true,
+	})
+	if err != nil || lfPassive.Verdict != model.VerifyVerdictReviewRequired {
+		t.Fatalf("B10.1 passive expected review_required, err=%v rep=%+v", err, lfPassive)
+	}
+	lfActive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: litFileDir, Policy: pol, BaseRef: "main", HeadRef: "add-active-notes",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
+	})
+	if err != nil || lfActive.Verdict != model.VerifyVerdictFailed {
+		t.Fatalf("B10.1 active expected failed, err=%v rep=%+v", err, lfActive)
+	}
+
+	// B10.2: Glob metacharacters in sshRoot (ssh[1]/) must stay literal during parent discovery.
+	bracketRootDir := initTestGitRepo(t, map[string]string{
+		"ssh[1]/sshd_config":      "Include active/*.conf\n",
+		"ssh[1]/profiles/10.conf": "KexAlgorithms mlkem768x25519-sha256\nInvalidDirective yes\n",
+	})
+	gitRun(bracketRootDir, "checkout", "-b", "add-bracket-active")
+	if sErr := os.Symlink("profiles", filepath.Join(bracketRootDir, "ssh[1]", "active")); sErr != nil {
+		t.Fatal(sErr)
+	}
+	gitRun(bracketRootDir, "add", "ssh[1]/active")
+	gitRun(bracketRootDir, "commit", "-m", "add active symlink under ssh[1]")
+	brPassive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: bracketRootDir, Policy: pol, BaseRef: "main", HeadRef: "add-bracket-active",
+		Targets: []string{"ssh[1]/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: true,
+	})
+	if err != nil || brPassive.Verdict != model.VerifyVerdictReviewRequired {
+		t.Fatalf("B10.2 passive expected review_required, err=%v rep=%+v", err, brPassive)
+	}
+	brActive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: bracketRootDir, Policy: pol, BaseRef: "main", HeadRef: "add-bracket-active",
+		Targets: []string{"ssh[1]/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
+	})
+	if err != nil || brActive.Verdict != model.VerifyVerdictFailed || !hasInvalidDirectiveErr(brActive.Checks) {
+		t.Fatalf("B10.2 active expected InvalidDirective failure, err=%v rep=%+v", err, brActive)
+	}
+
+	// B10.3: Creating an intermediate directory (ssh/archive/keep) activates Include archive/../profiles/10.conf,
+	// while unrelated backup ssh/sshd_config.old (Include archive/10.conf) remains excluded.
+	dirActDir := initTestGitRepo(t, map[string]string{
+		"ssh/sshd_config":      "Include archive/../profiles/10.conf\n",
+		"ssh/sshd_config.old":  "Include archive/10.conf\n",
+		"ssh/profiles/10.conf": "KexAlgorithms mlkem768x25519-sha256\nInvalidDirective yes\n",
+	})
+	commitFile(t, dirActDir, "add-archive", "ssh/archive/keep", "# activate archive dir\n", "create ssh/archive directory")
+	daPassive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: dirActDir, Policy: pol, BaseRef: "main", HeadRef: "add-archive",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: true,
+	})
+	if err != nil || daPassive.Verdict != model.VerifyVerdictReviewRequired {
+		t.Fatalf("B10.3 passive expected review_required, err=%v rep=%+v", err, daPassive)
+	}
+	for _, chk := range daPassive.Checks {
+		if strings.Contains(chk.Command, "sshd_config.old") {
+			t.Fatalf("B10.3 passive unexpected sshd_config.old verification: %+v", chk)
+		}
+	}
+	daActive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: dirActDir, Policy: pol, BaseRef: "main", HeadRef: "add-archive",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
+	})
+	if err != nil || daActive.Verdict != model.VerifyVerdictFailed || !hasInvalidDirectiveErr(daActive.Checks) {
+		t.Fatalf("B10.3 active expected InvalidDirective failure, err=%v rep=%+v", err, daActive)
+	}
+	for _, chk := range daActive.Checks {
+		if strings.Contains(chk.Command, "sshd_config.old") {
+			t.Fatalf("B10.3 active unexpected sshd_config.old verification: %+v", chk)
+		}
+	}
+}

@@ -393,3 +393,151 @@ func TestInspectSSHIncludeGraphLoop10SymlinkDiscoveryOrderAndSlashes(t *testing.
 		}
 	})
 }
+
+func TestInspectSSHIncludeGraphLoop11DirDepsRootGlobsAndBudget(t *testing.T) {
+	t.Run("B10.1 literal file alias recorded while wildcard file alias skipped", func(t *testing.T) {
+		litTree := &symlinkMemSSHTree{
+			files: map[string][]byte{
+				"ssh/sshd_config": []byte("Include active/*.conf\n"),
+				"ssh/notes":       []byte("# regular file\n"),
+			},
+			links: map[string]string{
+				"ssh/active": "notes",
+			},
+		}
+		litGraph := scanner.InspectSSHIncludeGraph("ssh/sshd_config", litTree)
+		if !litGraph.IncludedPaths["ssh/active"] {
+			t.Fatalf("expected literal ssh/active recorded in IncludedPaths, got %+v", litGraph.IncludedPaths)
+		}
+
+		wcTree := &symlinkMemSSHTree{
+			files: map[string][]byte{
+				"ssh/sshd_config":      []byte("Include */10.conf\n"),
+				"ssh/notes":            []byte("# regular file\n"),
+				"ssh/profiles/10.conf": []byte("KexAlgorithms mlkem768x25519-sha256\n"),
+			},
+			links: map[string]string{
+				"ssh/current": "notes",
+			},
+		}
+		wcGraph := scanner.InspectSSHIncludeGraph("ssh/sshd_config", wcTree)
+		if wcGraph.Indeterminate || len(wcGraph.BranchErrors) != 0 {
+			t.Fatalf("unexpected wildcard errors: indeterminate=%v errs=%+v", wcGraph.Indeterminate, wcGraph.BranchErrors)
+		}
+		if wcGraph.IncludedPaths["ssh/current"] {
+			t.Fatalf("expected incidental wildcard file symlink ssh/current NOT recorded, got %+v", wcGraph.IncludedPaths)
+		}
+	})
+
+	t.Run("B10.2 bracket-bearing sshRoot stays literal for glob and literal includes", func(t *testing.T) {
+		tree := &symlinkMemSSHTree{
+			files: map[string][]byte{
+				"ssh[1]/sshd_config":      []byte("Include active/*.conf\nInclude profiles/10.conf\n"),
+				"ssh[1]/profiles/10.conf": []byte("KexAlgorithms mlkem768x25519-sha256\n"),
+			},
+			links: map[string]string{
+				"ssh[1]/active": "profiles",
+			},
+		}
+		graph := scanner.InspectSSHIncludeGraph("ssh[1]/sshd_config", tree)
+		if graph.Indeterminate || len(graph.BranchErrors) != 0 {
+			t.Fatalf("unexpected bracket root errors: indeterminate=%v errs=%+v", graph.Indeterminate, graph.BranchErrors)
+		}
+		for _, want := range []string{"ssh[1]/active", "ssh[1]/profiles/10.conf"} {
+			if !graph.IncludedPaths[want] {
+				t.Fatalf("expected %s in IncludedPaths, got %+v", want, graph.IncludedPaths)
+			}
+		}
+		if _, err := scanner.ResolveSSHConfigFromTree("ssh[1]/sshd_config", tree); err != nil {
+			t.Fatalf("expected ResolveSSHConfigFromTree to succeed under ssh[1]/, got %v", err)
+		}
+	})
+
+	t.Run("B10.3 tracks directory deps for resolved traversal without promoting backup dirs", func(t *testing.T) {
+		activeTree := &symlinkMemSSHTree{
+			files: map[string][]byte{
+				"ssh/sshd_config":      []byte("Include archive/../profiles/10.conf\n"),
+				"ssh/archive/keep":     []byte("# dir exists\n"),
+				"ssh/profiles/10.conf": []byte("KexAlgorithms mlkem768x25519-sha256\n"),
+			},
+		}
+		activeGraph := scanner.InspectSSHIncludeGraph("ssh/sshd_config", activeTree)
+		if !activeGraph.DirDeps["ssh/archive"] {
+			t.Fatalf("expected ssh/archive in DirDeps, got %+v", activeGraph.DirDeps)
+		}
+
+		backupTree := &symlinkMemSSHTree{
+			files: map[string][]byte{
+				"ssh/sshd_config.old": []byte("Include archive/10.conf\n"),
+				"ssh/archive/keep":    []byte("# dir exists but 10.conf missing\n"),
+			},
+		}
+		backupGraph := scanner.InspectSSHIncludeGraph("ssh/sshd_config.old", backupTree)
+		if backupGraph.Indeterminate {
+			t.Fatalf("expected backup Indeterminate=false, got %+v", backupGraph)
+		}
+		if backupGraph.DirDeps["ssh/archive"] {
+			t.Fatalf("expected existing ssh/archive NOT promoted into DirDeps for missing backup file, got %+v", backupGraph.DirDeps)
+		}
+	})
+
+	t.Run("N10.1 records dangling symlink matched by wildcard dir", func(t *testing.T) {
+		tree := &symlinkMemSSHTree{
+			files: map[string][]byte{
+				"ssh/sshd_config": []byte("Include bad*/*.conf\n"),
+			},
+			links: map[string]string{
+				"ssh/bad": "missing",
+			},
+		}
+		graph := scanner.InspectSSHIncludeGraph("ssh/sshd_config", tree)
+		if !graph.Indeterminate || !graph.IncludedPaths["ssh/bad"] {
+			t.Fatalf("expected Indeterminate=true and ssh/bad in IncludedPaths, got %+v", graph)
+		}
+	})
+
+	t.Run("N10.2 visits a-/ before a/ even when truncated at visit budget", func(t *testing.T) {
+		tree := &symlinkMemSSHTree{
+			files: map[string][]byte{
+				"ssh/sshd_config": []byte("Include */*.conf\n"),
+				"ssh/a-/10.conf":  []byte("KexAlgorithms mlkem768x25519-sha256\n"),
+			},
+		}
+		for i := 1; i <= 257; i++ {
+			tree.files[fmt.Sprintf("ssh/a/%03d.conf", i)] = []byte("KexAlgorithms mlkem768x25519-sha256\n")
+		}
+		graph := scanner.InspectSSHIncludeGraph("ssh/sshd_config", tree)
+		if !graph.Incomplete || !graph.Indeterminate {
+			t.Fatalf("expected Incomplete=true and Indeterminate=true, got %+v", graph)
+		}
+		if !graph.IncludedPaths["ssh/a-/10.conf"] {
+			t.Fatalf("expected lexically first ssh/a-/10.conf visited before truncation")
+		}
+	})
+
+	t.Run("N10.3 does not expand or record aliases after visit budget is exhausted", func(t *testing.T) {
+		var cfg strings.Builder
+		files := make(map[string][]byte, 258)
+		for i := 1; i <= 256; i++ {
+			name := fmt.Sprintf("lit/%03d.conf", i)
+			fmt.Fprintf(&cfg, "Include %s\n", name)
+			files["ssh/"+name] = []byte("KexAlgorithms mlkem768x25519-sha256\n")
+		}
+		cfg.WriteString("Include alias*/*.conf\n")
+		files["ssh/sshd_config"] = []byte(cfg.String())
+		files["ssh/profiles/10.conf"] = []byte("KexAlgorithms mlkem768x25519-sha256\n")
+		tree := &symlinkMemSSHTree{
+			files: files,
+			links: map[string]string{
+				"ssh/alias": "profiles",
+			},
+		}
+		graph := scanner.InspectSSHIncludeGraph("ssh/sshd_config", tree)
+		if !graph.Incomplete || !graph.Indeterminate {
+			t.Fatalf("expected Incomplete=true and Indeterminate=true, got %+v", graph)
+		}
+		if graph.IncludedPaths["ssh/alias"] {
+			t.Fatalf("expected ssh/alias NOT recorded after visit budget exhausted, got %+v", graph.IncludedPaths)
+		}
+	})
+}
