@@ -375,13 +375,10 @@ func isSSHParentConfigPath(p string) bool {
 
 func isRelevantToAnySSHTarget(normParent string, targetSet map[string]bool) bool {
 	parentDir := path.Dir(normParent)
+	if parentDir == "." {
+		return len(targetSet) > 0
+	}
 	for f := range targetSet {
-		if parentDir == "." {
-			if strings.HasPrefix(strings.ToLower(f), "sshd_config.d/") {
-				return true
-			}
-			continue
-		}
 		if strings.HasPrefix(f, parentDir+"/") {
 			return true
 		}
