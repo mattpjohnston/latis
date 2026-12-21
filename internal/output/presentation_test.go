@@ -1,0 +1,475 @@
+package output_test
+
+import (
+	"slices"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/output"
+	"github.com/mattpjohnston/latis/internal/plan"
+	"github.com/mattpjohnston/latis/internal/policy"
+)
+
+func wrapToWidth(s string, width int) string {
+	var out strings.Builder
+	for _, line := range strings.Split(s, "\n") {
+		runes := []rune(line)
+		if len(runes) <= width {
+			out.WriteString(line + "\n")
+			continue
+		}
+		for len(runes) > width {
+			out.WriteString(string(runes[:width]) + "\n")
+			runes = runes[width:]
+		}
+		if len(runes) > 0 {
+			out.WriteString(string(runes) + "\n")
+		}
+	}
+	return out.String()
+}
+
+func assertNoANSIOrEmptyCode(t *testing.T, label, s string) {
+	t.Helper()
+	if strings.Contains(s, "\x1b[") {
+		t.Errorf("%s contains ANSI escape sequence", label)
+	}
+	if strings.Contains(s, " `` ") || strings.Contains(s, "|``|") {
+		t.Errorf("%s contains empty code span:\n%s", label, s)
+	}
+}
+
+func assertNoEmptyCodeSpan(t *testing.T, label, s string) {
+	t.Helper()
+	if strings.Contains(s, "\x1b[") {
+		t.Errorf("%s contains ANSI escape sequence", label)
+	}
+	// Normal fixtures with no literal backticks must never emit adjacent backticks.
+	if strings.Contains(s, "``") {
+		t.Errorf("%s contains empty code span ``:\n%s", label, s)
+	}
+}
+
+func assertTableRowsMaxWidth(t *testing.T, label, md string, maxWidth int) {
+	t.Helper()
+	for i, line := range strings.Split(md, "\n") {
+		if strings.HasPrefix(line, "|") && utf8.RuneCountInString(line) > maxWidth {
+			t.Errorf("%s line %d table row width %d > %d: %s", label, i+1, utf8.RuneCountInString(line), maxWidth, line)
+		}
+	}
+}
+
+func sampleDiffResult() *model.DiffResult {
+	return &model.DiffResult{
+		Repo:         "acme/edge-gateway",
+		Policy:       string(policy.ProfileNSAHybrid2026),
+		Range:        "main..HEAD",
+		ElapsedMS:    12.4,
+		GateStatus:   model.GateFail,
+		ChangedFiles: []string{"deploy/nginx.conf", "deploy/Dockerfile"},
+		Regressions: []model.Finding{
+			{
+				Fingerprint:    "latis-aaaa1111bbbb2222",
+				RuleID:         policy.RuleGateTLSDowngrade,
+				File:           "deploy/nginx.conf",
+				Line:           9,
+				Message:        "PQC TLS key exchange (X25519MLKEM768 | SecP384r1MLKEM1024) removed in deploy/nginx.conf",
+				Remediation:    "Preserve `X25519MLKEM768` | `SecP384r1MLKEM1024` as the preferred group.",
+				Severity:       model.SeverityError,
+				Posture:        model.PostureQuantumVulnerable,
+				AuditStatus:    model.AuditConfirmed,
+				EvidenceSource: model.EvidenceStatic,
+			},
+		},
+		CompatIssues: []model.Finding{
+			{
+				Fingerprint: "latis-cccc3333dddd4444",
+				RuleID:      policy.RuleCompatMismatch,
+				File:        "deploy/nginx.conf",
+				Line:        1,
+				Message:     "Cross-file runtime mismatch: PQC proxy config (deploy/nginx.conf) requires OpenSSL >= 3.5, but container manifest (deploy/Dockerfile) pins OpenSSL < 3.5.",
+				Remediation: "Upgrade deploy/Dockerfile to OpenSSL >= 3.5.",
+				Severity:    model.SeverityError,
+				Posture:     model.PostureQuantumVulnerable,
+			},
+		},
+	}
+}
+
+func TestPresentationContinuityAndNarrowWidths(t *testing.T) {
+	scan := canonicalGoldenScanResult()
+	remPlan := plan.Build(scan, "main")
+	scanText := output.RenderScanText(scan)
+	planMD := plan.RenderMarkdown(remPlan)
+
+	assertNoEmptyCodeSpan(t, "RenderScanText", scanText)
+	assertNoEmptyCodeSpan(t, "plan.RenderMarkdown", planMD)
+	assertTableRowsMaxWidth(t, "plan_markdown", planMD, 80)
+
+	// Verify revision, rule ID, location, fingerprint, and remediation survive scan -> plan handoff.
+	for _, token := range []string{
+		scan.CommitSHA,
+		"latis-1111111111111111",
+		"latis-2222222222222222",
+		"latis-3333333333333333",
+		"latis-4444444444444444",
+		"latis-5555555555555555",
+		"latis-6666666666666666",
+		"certs/legacy.pem",
+		"go.mod:3",
+		"infra/ssh/sshd_config:12",
+		"Upgrade go.mod to go 1.24 or newer.",
+	} {
+		if !strings.Contains(scanText, token) {
+			t.Errorf("RenderScanText missing %q:\n%s", token, scanText)
+		}
+		if !strings.Contains(planMD, token) {
+			t.Errorf("plan.RenderMarkdown missing %q:\n%s", token, planMD)
+		}
+	}
+	if strings.Contains(scanText, "certs/legacy.pem:0") || strings.Contains(planMD, "certs/legacy.pem:0") {
+		t.Errorf("line-0 finding must omit :0 suffix")
+	}
+	if !strings.Contains(planMD, "- Revision: `"+scan.CommitSHA+"`") {
+		t.Errorf("plan.RenderMarkdown missing full CommitSHA revision line:\n%s", planMD)
+	}
+	if !strings.Contains(planMD, "Action required: 5 steps (6 actionable findings)") {
+		t.Errorf("plan.RenderMarkdown missing leading decision line:\n%s", planMD)
+	}
+	if !strings.Contains(scanText, "Findings: 6 active (5 errors, 1 warning)") {
+		t.Errorf("RenderScanText missing leading decision/count line:\n%s", scanText)
+	}
+
+	diffRes := sampleDiffResult()
+	diffText := output.RenderDiffText(diffRes)
+	prMD := output.RenderPRMarkdown(diffRes)
+
+	assertNoEmptyCodeSpan(t, "RenderDiffText", diffText)
+	assertNoEmptyCodeSpan(t, "RenderPRMarkdown", prMD)
+	assertTableRowsMaxWidth(t, "pr_comment", prMD, 80)
+
+	for _, token := range []string{
+		"Latis PQC gate: FAIL (1 regression, 1 compatibility warning)",
+		"acme/edge-gateway",
+		"main..HEAD",
+		"nsa-hybrid-2026",
+		"LATIS-GATE-001",
+		"deploy/nginx.conf:9",
+		"latis-aaaa1111bbbb2222",
+		"confirmed (static)",
+		"LATIS-COMPAT-001",
+		"deploy/nginx.conf:1",
+		"latis-cccc3333dddd4444",
+		"not a LATIS-GATE-* regression fingerprint",
+		"underlying scan finding fingerprint",
+		"--fingerprint <scan-fingerprint> --status false_positive --reason",
+	} {
+		// PR comment wraps LATIS-GATE-* in backticks; match normalized text for shared assertions.
+		normDiff := strings.ReplaceAll(diffText, "`", "")
+		normPR := strings.ReplaceAll(prMD, "`", "")
+		if !strings.Contains(normDiff, token) {
+			t.Errorf("RenderDiffText missing %q:\n%s", token, diffText)
+		}
+		if !strings.Contains(normPR, token) {
+			t.Errorf("RenderPRMarkdown missing %q:\n%s", token, prMD)
+		}
+	}
+	if !strings.Contains(diffText, "latis feedback set --repo acme/edge-gateway --fingerprint <scan-fingerprint>") {
+		t.Errorf("RenderDiffText missing --repo on waiver command:\n%s", diffText)
+	}
+
+	// Real narrow-width assertions BEFORE rejoining wrapped lines.
+	for _, width := range []int{60, 80, 120} {
+		for _, tc := range []struct {
+			name      string
+			text      string
+			wantFirst string
+		}{
+			{"scan", scanText, "Findings: 6 active (5 errors, 1 warning)"},
+			{"diff", diffText, "Latis PQC gate: FAIL (1 regression,"},
+			{"plan", planMD, "# Latis PQC Remediation Plan"},
+		} {
+			wrapped := wrapToWidth(tc.text, width)
+			lines := strings.Split(strings.TrimRight(wrapped, "\n"), "\n")
+			for i, l := range lines {
+				if !utf8.ValidString(l) {
+					t.Errorf("%s width %d line %d produced invalid UTF-8", tc.name, width, i+1)
+				}
+				if got := utf8.RuneCountInString(l); got > width {
+					t.Errorf("%s width %d line %d exceeded width (%d > %d): %s", tc.name, width, i+1, got, width, l)
+				}
+			}
+			if !strings.Contains(lines[0], tc.wantFirst) {
+				t.Errorf("%s width %d first line %q missing %q", tc.name, width, lines[0], tc.wantFirst)
+			}
+		}
+
+		// At 80 and 120 cols, table rows in PR and plan must stay intact on single unwrapped lines.
+		if width >= 80 {
+			for _, tc := range []struct {
+				name   string
+				text   string
+				needle string
+			}{
+				{"pr_comment", prMD, "|regression|`LATIS-GATE-001`|`deploy/nginx.conf:9`|`latis-aaaa1111bbbb2222`|"},
+				{"plan_markdown", planMD, "| 1 | `w1-runtime-floors` | none | 2 |"},
+			} {
+				wrapped := wrapToWidth(tc.text, width)
+				if !strings.Contains(wrapped, tc.needle) {
+					t.Errorf("%s at width %d split table row %q:\n%s", tc.name, width, tc.needle, wrapped)
+				}
+			}
+		}
+	}
+
+	// Realistic long path + multibyte message wrap cleanly without invalid UTF-8.
+	longDiff := &model.DiffResult{
+		Repo:       "/tmp/my edge repo",
+		Policy:     string(policy.ProfileCNSA20),
+		Pack:       model.PackAll,
+		Range:      "main..HEAD",
+		GateStatus: model.GateFail,
+		Regressions: []model.Finding{
+			{
+				Fingerprint: "latis-1234567890abcdef",
+				RuleID:      policy.RuleGateTLSDowngrade,
+				File:        "services/payments-edge/internal/gateway/nginx-ingress.conf",
+				Line:        142,
+				Message:     "Clé TLS post-quantique retirée dans la passerelle 日本語",
+				Severity:    model.SeverityError,
+			},
+		},
+	}
+	longText := output.RenderDiffText(longDiff)
+	wrappedLong := wrapToWidth(longText, 60)
+	if !utf8.ValidString(wrappedLong) || !strings.Contains(wrappedLong, "Latis PQC & hardening gate: FAIL (1 regression)") {
+		t.Fatalf("long/multibyte diff failed 60-col wrap check:\n%s", wrappedLong)
+	}
+}
+
+func TestPresentationPreservesScanContextAndEscapesMarkdown(t *testing.T) {
+	// B2: external repo path with spaces + non-default policy + pack must survive in Next command.
+	scan := &model.ScanResult{
+		Repo:   "/tmp/my edge repo",
+		Policy: string(policy.ProfileCNSA20),
+		Pack:   model.PackHardening,
+		ActiveFindings: []model.Finding{
+			{
+				Fingerprint: "latis-aaaa",
+				RuleID:      policy.RuleHardeningAccess,
+				File:        "infra/sg.tf",
+				Line:        12,
+				Message:     "Open ingress",
+				Severity:    model.SeverityError,
+			},
+		},
+	}
+	scanText := output.RenderScanText(scan)
+	wantScanCmd := "Next: latis plan '/tmp/my edge repo' --policy cnsa-2.0 --pack hardening --markdown plan.md"
+	if !strings.Contains(scanText, wantScanCmd) {
+		t.Errorf("RenderScanText lost context; want %q in:\n%s", wantScanCmd, scanText)
+	}
+
+	diffRes := &model.DiffResult{
+		Repo:       "/tmp/my edge repo",
+		Policy:     string(policy.ProfileCNSA20),
+		Pack:       model.PackAll,
+		Range:      "base`ref\nnext..head|1",
+		GateStatus: model.GateFail,
+		Regressions: []model.Finding{
+			{
+				Fingerprint: "latis-fp`1|a\nb",
+				RuleID:      policy.RuleGateTLSDowngrade,
+				File:        "dir/a`b|c\nd.conf",
+				Line:        7,
+				Message:     "Line one\nLine two with `code`",
+				Remediation: "Fix line one\nFix line two",
+				Severity:    model.SeverityError,
+			},
+		},
+	}
+	diffText := output.RenderDiffText(diffRes)
+	wantDiffCmd := "Next (run from a checkout of the compared head revision): latis plan '/tmp/my edge repo' --base 'base`ref\nnext' --policy cnsa-2.0 --pack all --markdown plan.md"
+	if !strings.Contains(diffText, wantDiffCmd) {
+		t.Errorf("RenderDiffText lost context; want %q in:\n%s", wantDiffCmd, diffText)
+	}
+	wantWaiver := "latis feedback set --repo '/tmp/my edge repo' --fingerprint <scan-fingerprint>"
+	if !strings.Contains(diffText, wantWaiver) {
+		t.Errorf("RenderDiffText missing --repo on waiver command; want %q in:\n%s", wantWaiver, diffText)
+	}
+
+	prMD := output.RenderPRMarkdown(diffRes)
+	assertNoANSIOrEmptyCode(t, "escaped prMD", prMD)
+	// PR comments run inside the checked-out PR (`.`), while preserving non-default policy and pack.
+	wantPRCmd := "_Plan remediation (run from a checkout of the compared head revision): ``latis plan . --base 'base`ref next' --policy cnsa-2.0 --pack all --markdown plan.md``._"
+	if !strings.Contains(prMD, wantPRCmd) {
+		t.Errorf("RenderPRMarkdown lost policy/pack context; want %q in:\n%s", wantPRCmd, prMD)
+	}
+	// Embedded newline in filename/range/fingerprint must not split the table row into multiple lines.
+	tableRows := 0
+	for _, line := range strings.Split(prMD, "\n") {
+		if strings.HasPrefix(line, "|regression|") {
+			tableRows++
+			if !strings.HasSuffix(line, "|") {
+				t.Errorf("escaped table row missing closing pipe: %s", line)
+			}
+			if !strings.Contains(line, "``dir/a`b\\|c d.conf:7``") {
+				t.Errorf("expected variable-length backticks, escaped pipe, and normalized newline in row: %s", line)
+			}
+		}
+	}
+	if tableRows != 1 {
+		t.Errorf("expected exactly 1 regression table row, got %d:\n%s", tableRows, prMD)
+	}
+
+	// Plan Markdown must also escape backticks and newlines in file paths.
+	escPlan := plan.Build(&model.ScanResult{
+		Repo:   "repo`1\nname",
+		Policy: string(policy.ProfileNSAHybrid2026),
+		ActiveFindings: []model.Finding{
+			{
+				Fingerprint: "latis-`fp`\nx",
+				RuleID:      policy.RuleTLSKEX,
+				File:        "nginx/a`b.conf",
+				Line:        3,
+				Message:     "bad\nline",
+				Severity:    model.SeverityError,
+			},
+		},
+	}, "main")
+	escPlanMD := plan.RenderMarkdown(escPlan)
+	if !strings.Contains(escPlanMD, "- Target: ``repo`1 name``") {
+		t.Errorf("plan.RenderMarkdown did not escape Target backtick/newline:\n%s", escPlanMD)
+	}
+	if !strings.Contains(escPlanMD, "``nginx/a`b.conf:3``") {
+		t.Errorf("plan.RenderMarkdown did not escape finding location backtick:\n%s", escPlanMD)
+	}
+
+	// Non-default comparison base and test-file findings must be preserved in suggested plan commands.
+	relDiff := &model.DiffResult{
+		Repo:       "/tmp/edge",
+		Policy:     string(policy.ProfileNSAHybrid2026),
+		Range:      "release...HEAD",
+		GateStatus: model.GateFail,
+		Regressions: []model.Finding{
+			{Fingerprint: "latis-rel", RuleID: policy.RuleGateTLSDowngrade, File: "nginx.conf", Line: 1, Message: "downgraded"},
+		},
+	}
+	relText := output.RenderDiffText(relDiff)
+	relPR := output.RenderPRMarkdown(relDiff)
+	if !strings.Contains(relText, "latis plan /tmp/edge --base release --markdown plan.md") {
+		t.Errorf("RenderDiffText missing --base release:\n%s", relText)
+	}
+	if !strings.Contains(relPR, "`latis plan . --base release --markdown plan.md`") {
+		t.Errorf("RenderPRMarkdown missing --base release:\n%s", relPR)
+	}
+
+	testScan := &model.ScanResult{
+		Repo:   "/tmp/edge",
+		Policy: string(policy.ProfileNSAHybrid2026),
+		ActiveFindings: []model.Finding{
+			{Fingerprint: "latis-tst", RuleID: policy.RuleTLSVersion, File: "pkg/tls_test.go", Line: 5, Message: "TLS 1.2", IsTest: true, Severity: model.SeverityError},
+		},
+	}
+	testScanText := output.RenderScanText(testScan)
+	if !strings.Contains(testScanText, "Next: latis plan /tmp/edge --include-tests --markdown plan.md") {
+		t.Errorf("RenderScanText missing --include-tests:\n%s", testScanText)
+	}
+}
+
+func TestPresentationOrderIndependence(t *testing.T) {
+	scanA := canonicalGoldenScanResult()
+	scanB := canonicalGoldenScanResult()
+	scanB.ActiveFindings = slices.Clone(scanB.ActiveFindings)
+	slices.Reverse(scanB.ActiveFindings)
+
+	mdA := plan.RenderMarkdown(plan.Build(scanA, "main"))
+	mdB := plan.RenderMarkdown(plan.Build(scanB, "main"))
+	if mdA != mdB {
+		t.Fatalf("plan.RenderMarkdown changed when input finding order reversed:\n--- A ---\n%s\n--- B ---\n%s", mdA, mdB)
+	}
+}
+
+func TestPresentationPacksCleanCompatAndEmptyFingerprint(t *testing.T) {
+	// Hardening clean scan omits 0 certs / 0 CBOM assets noise.
+	hardScan := &model.ScanResult{
+		Repo:         "acme/edge",
+		Policy:       string(policy.ProfileNSAHybrid2026),
+		Pack:         model.PackHardening,
+		FilesScanned: 4,
+		ElapsedMS:    1.2,
+	}
+	hardText := output.RenderScanText(hardScan)
+	assertNoEmptyCodeSpan(t, "hardening clean scan", hardText)
+	if !strings.Contains(hardText, "Clean: 0 active findings") {
+		t.Fatalf("missing clean summary:\n%s", hardText)
+	}
+	if strings.Contains(hardText, "certs") || strings.Contains(hardText, "CBOM") {
+		t.Fatalf("hardening scan with zero certs/assets should omit cert/CBOM counts:\n%s", hardText)
+	}
+
+	// Hardening clean PR comment uses hardening marker and avoids PQC wording.
+	hardCleanDiff := &model.DiffResult{
+		Repo:         "acme/edge",
+		Policy:       string(policy.ProfileNSAHybrid2026),
+		Pack:         model.PackHardening,
+		Range:        "main..HEAD",
+		GateStatus:   model.GatePass,
+		ChangedFiles: []string{"infra/sg.tf"},
+		ElapsedMS:    2.1,
+	}
+	hardPR := output.RenderPRMarkdown(hardCleanDiff)
+	assertNoEmptyCodeSpan(t, "hardening clean PR", hardPR)
+	if !strings.Contains(hardPR, "<!-- latis-hardening-gate -->") || !strings.Contains(hardPR, "### Latis hardening gate: PASS (0 regressions)") {
+		t.Fatalf("unexpected hardening PR header:\n%s", hardPR)
+	}
+	if strings.Contains(strings.ToLower(hardPR), "post-quantum") {
+		t.Fatalf("hardening clean PR should not claim post-quantum downgrades:\n%s", hardPR)
+	}
+
+	// PackAll failing PR keeps latis-pqc-gate marker, includes PackAll title and --pack all plan command.
+	allDiff := &model.DiffResult{
+		Repo:       "acme/edge",
+		Policy:     string(policy.ProfileNSAHybrid2026),
+		Pack:       model.PackAll,
+		Range:      "main..HEAD",
+		GateStatus: model.GateFail,
+		Regressions: []model.Finding{
+			{RuleID: policy.RuleGateHardeningRegression, File: "infra/sg.tf", Line: 0, Message: "Ingress opened", Severity: model.SeverityError},
+		},
+	}
+	allPR := output.RenderPRMarkdown(allDiff)
+	assertNoEmptyCodeSpan(t, "pack all PR", allPR)
+	if !strings.Contains(allPR, "<!-- latis-pqc-gate -->") || !strings.Contains(allPR, "### Latis PQC & hardening gate: FAIL (1 regression)") {
+		t.Fatalf("unexpected pack-all PR header:\n%s", allPR)
+	}
+	if !strings.Contains(allPR, "`latis plan . --pack all --markdown plan.md`") {
+		t.Fatalf("pack-all PR missing --pack all plan command:\n%s", allPR)
+	}
+	if !strings.Contains(allPR, "|regression|`"+string(policy.RuleGateHardeningRegression)+"`|`infra/sg.tf`|-|") {
+		t.Fatalf("expected '-' for missing fingerprint and no :0 on line 0:\n%s", allPR)
+	}
+
+	// Compat-only PASS result stays consistent across text and PR comment.
+	compatDiff := &model.DiffResult{
+		Repo:       "acme/edge",
+		Policy:     string(policy.ProfileNSAHybrid2026),
+		Range:      "main..HEAD",
+		GateStatus: model.GatePass,
+		CompatIssues: []model.Finding{
+			{Fingerprint: "latis-1234", RuleID: policy.RuleCompatMismatch, File: "nginx.conf", Line: 1, Message: "OpenSSL mismatch"},
+			{Fingerprint: "latis-5678", RuleID: policy.RuleCompatMismatch, File: "Dockerfile", Line: 2, Message: "Base image mismatch"},
+		},
+	}
+	compatText := output.RenderDiffText(compatDiff)
+	compatPR := output.RenderPRMarkdown(compatDiff)
+	if !strings.Contains(compatText, "PASS with 2 runtime compatibility warnings") ||
+		!strings.Contains(compatPR, "PASS with 2 runtime compatibility warnings") {
+		t.Fatalf("compat-only summary mismatch:\ntext:\n%s\npr:\n%s", compatText, compatPR)
+	}
+	if strings.Contains(compatPR, "<!-- latis-hardening-gate -->") {
+		t.Fatalf("default pack should preserve latis-pqc-gate marker:\n%s", compatPR)
+	}
+}

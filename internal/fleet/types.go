@@ -347,6 +347,8 @@ func RenderMarkdown(r *Report) string {
 		}
 	}
 	fmt.Fprintf(&b, "# Latis Fleet Report (%s)\n\n", mode)
+	fmt.Fprintf(&b, "Summary: %d/%d completed, %d failed, %d plateau, %d budget-deferred\n\n",
+		r.Summary.Completed, r.Summary.TotalRepos, r.Summary.Failed, r.Summary.Plateau, r.Summary.BudgetDeferred)
 	fmt.Fprintf(&b, "- Fleet: `%s`\n", r.FleetName)
 	fmt.Fprintf(&b, "- Policy: `%s`\n", r.Policy)
 	if r.Pack != "" && r.Pack != model.PackPQC {
@@ -417,12 +419,66 @@ func RenderMarkdown(r *Report) string {
 			repo.RepoID, repo.Status, findingsCol, endpoints, repo.PlanSteps, migCol, detail)
 	}
 
+	var provRepos []RepoCheckpoint
+	for _, repo := range r.Repos {
+		if repo.HeadSHA != "" || repo.UpdatedAt != "" || repo.StalledHeadSHA != "" || (repo.Probe != nil && repo.Probe.TargetsProbed > 0) {
+			provRepos = append(provRepos, repo)
+		}
+	}
+	if len(provRepos) > 0 {
+		b.WriteString("\n## Repository Provenance\n\n")
+		for _, repo := range provRepos {
+			fmt.Fprintf(&b, "- **%s** (%s)\n", mdCodeSpan(repo.RepoID), mdCodeSpan(string(repo.Status)))
+			if repo.BaseBranch != "" {
+				fmt.Fprintf(&b, "  - Base branch: %s\n", mdCodeSpan(repo.BaseBranch))
+			}
+			if repo.HeadSHA != "" {
+				fmt.Fprintf(&b, "  - Head: %s\n", mdCodeSpan(repo.HeadSHA))
+			}
+			if repo.StalledHeadSHA != "" {
+				fmt.Fprintf(&b, "  - Stalled head: %s\n", mdCodeSpan(repo.StalledHeadSHA))
+			}
+			if repo.UpdatedAt != "" {
+				fmt.Fprintf(&b, "  - Updated: %s\n", mdCodeSpan(repo.UpdatedAt))
+			}
+			if repo.Probe != nil && repo.Probe.TargetsProbed > 0 {
+				fmt.Fprintf(&b, "  - Live probe: %d probed (%d reachable, %d unreachable)\n",
+					repo.Probe.TargetsProbed, repo.Probe.Reachable, repo.Probe.Unreachable)
+			}
+		}
+	}
+
 	if len(r.PRs) > 0 {
 		b.WriteString("\n## Centralized PR Tracker\n\n")
 		b.WriteString(RenderPRsMarkdown(r.PRs))
 	}
 
 	return b.String()
+}
+
+func mdCodeSpan(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	maxRun := 0
+	curRun := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			curRun++
+			if curRun > maxRun {
+				maxRun = curRun
+			}
+		} else {
+			curRun = 0
+		}
+	}
+	delim := strings.Repeat("`", maxRun+1)
+	needsPad := strings.HasPrefix(s, "`") || strings.HasSuffix(s, "`") ||
+		(strings.HasPrefix(s, " ") && strings.HasSuffix(s, " ") && strings.Trim(s, " ") != "")
+	if needsPad {
+		return delim + " " + s + " " + delim
+	}
+	return delim + s + delim
 }
 
 // RenderPRsMarkdown renders the centralized fleet PR table.

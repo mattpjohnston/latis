@@ -1,12 +1,27 @@
 <!-- latis-pqc-gate -->
-### Latis PQC gate: FAIL (1 regressions, `nsa-hybrid-2026`)
+### Latis PQC gate: FAIL (1 regression, 1 compatibility warning)
 
-| Rule | Location | Finding | Remediation |
-| :--- | :--- | :--- | :--- |
-| `LATIS-GATE-001` | `deploy/nginx.conf:9` | PQC TLS key exchange (X25519MLKEM768 \| SecP384r1MLKEM1024) removed in deploy/nginx.conf | Preserve `X25519MLKEM768` \| `SecP384r1MLKEM1024` as the preferred group. |
+- Target: `acme/edge-gateway`
+- Range: `main..HEAD`
+- Policy: `nsa-hybrid-2026`
+- Changed files: 2 (12.4 ms)
 
-#### Cross-file runtime compatibility warnings
+|Kind|Rule|Location|Finding|
+|:---|:---|:---|:---|
+|regression|`LATIS-GATE-001`|`deploy/nginx.conf:9`|`latis-aaaa1111bbbb2222`|
+|compat|`LATIS-COMPAT-001`|`deploy/nginx.conf:1`|`latis-cccc3333dddd4444`|
 
-- **`LATIS-COMPAT-001` (`deploy/nginx.conf`)**: Cross-file runtime mismatch: PQC proxy config (deploy/nginx.conf) requires OpenSSL >= 3.5, but container manifest (deploy/Dockerfile) pins OpenSSL < 3.5. Upgrade deploy/Dockerfile to OpenSSL >= 3.5.
+#### Regressions
 
-_To record a dated false-positive or stopgap waiver, run `latis feedback set <fingerprint> --status false_positive --reason "..."`._
+- **`LATIS-GATE-001`** `deploy/nginx.conf:9` (`latis-aaaa1111bbbb2222`)
+  - Finding: PQC TLS key exchange (X25519MLKEM768 | SecP384r1MLKEM1024) removed in deploy/nginx.conf
+  - Next: Preserve `X25519MLKEM768` | `SecP384r1MLKEM1024` as the preferred group.
+
+#### Runtime compatibility warnings
+
+- **`LATIS-COMPAT-001`** `deploy/nginx.conf:1` (`latis-cccc3333dddd4444`)
+  - Finding: Cross-file runtime mismatch: PQC proxy config (deploy/nginx.conf) requires OpenSSL >= 3.5, but container manifest (deploy/Dockerfile) pins OpenSSL < 3.5.
+  - Next: Upgrade deploy/Dockerfile to OpenSSL >= 3.5.
+
+_Plan remediation (run from a checkout of the compared head revision): `latis plan . --markdown plan.md`._
+_Eligible waivers require the underlying scan finding fingerprint (not a `LATIS-GATE-*` regression fingerprint) in the base-branch `.latis/feedback.json` ledger via `latis feedback set --fingerprint <scan-fingerprint> --status false_positive --reason "..."`._

@@ -165,15 +165,7 @@ func runScan(ctx context.Context, args []string) (int, error) {
 	if *jsonOut {
 		writeJSON(res)
 	} else {
-		skipNote := ""
-		if res.AuditSkipped > 0 {
-			skipNote = fmt.Sprintf(" (%d audit-skipped)", res.AuditSkipped)
-		}
-		fmt.Printf("latis scan (%s): %d files%s, %d certs, %d active findings, %d CBOM assets (%.1f ms)\n",
-			res.Policy, res.FilesScanned, skipNote, res.CertsInspected, len(res.ActiveFindings), len(res.Assets), res.ElapsedMS)
-		for _, f := range res.ActiveFindings {
-			fmt.Printf("  [%s] %s:%d (%s) %s\n", strings.ToUpper(string(f.Severity)), f.File, f.Line, f.RuleID, f.Message)
-		}
+		fmt.Print(output.RenderScanText(res))
 	}
 
 	if *failOnError {
@@ -194,6 +186,7 @@ func runDiff(ctx context.Context, args []string) (int, error) {
 	sarifPath := fs.String("sarif", "", "write SARIF 2.1.0 JSON to path")
 	prComment := fs.String("pr-comment", "", "write zero-GHAS Markdown PR comment to path")
 	failOnCompat := fs.Bool("fail-on-compat", false, "exit 1 on cross-file runtime compatibility warnings too")
+	jsonOut := fs.Bool("json", true, "print JSON diff result to stdout (false prints human summary)")
 
 	repo, err := parseRepoFlags(fs, args)
 	if err != nil {
@@ -222,14 +215,25 @@ func runDiff(ctx context.Context, args []string) (int, error) {
 			return 1, err
 		}
 	}
+	displayRes := res
+	if *failOnCompat && res.GateStatus == model.GatePass && len(res.CompatIssues) > 0 {
+		cp := *res
+		cp.GateStatus = model.GateFail
+		displayRes = &cp
+	}
+
 	if *prComment != "" {
-		md := output.RenderPRMarkdown(res)
+		md := output.RenderPRMarkdown(displayRes)
 		if err := os.WriteFile(*prComment, []byte(md), 0o600); err != nil {
 			return 1, err
 		}
 	}
 
-	writeJSON(res)
+	if *jsonOut {
+		writeJSON(res)
+	} else {
+		fmt.Print(output.RenderDiffText(displayRes))
+	}
 
 	if res.GateStatus == model.GateFail || (*failOnCompat && len(res.CompatIssues) > 0) {
 		return 1, nil
@@ -918,8 +922,12 @@ func runAudit(args []string) (int, error) {
 		if *jsonOut {
 			writeJSON(sum)
 		} else {
+			polLabel := sum.Policy
+			if polLabel == "" {
+				polLabel = "no ledger"
+			}
 			fmt.Printf("latis audit (%s): %d files (%d clean, %d skippable), %d findings (%d confirmed, %d needs_validation, %d rejected)\n",
-				sum.Policy, sum.TotalFiles, sum.CleanFiles, sum.SkippableFiles, sum.TotalFindings, sum.Confirmed, sum.NeedsValidation, sum.Rejected)
+				polLabel, sum.TotalFiles, sum.CleanFiles, sum.SkippableFiles, sum.TotalFindings, sum.Confirmed, sum.NeedsValidation, sum.Rejected)
 		}
 		return 0, nil
 
