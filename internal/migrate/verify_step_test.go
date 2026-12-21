@@ -2371,3 +2371,117 @@ func TestRunVerifyStepLoop13BackslashPathsDeletionOnlyAndAliasRetarget(t *testin
 		t.Fatalf("N12.2 active expected failing latis-verify-sshd for ssh/sshd_config, got %+v", rtActive.Checks)
 	}
 }
+
+func TestRunVerifyStepLoop14NestedWildcardAliasBackupAndControl(t *testing.T) {
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol.Pack = model.PackPQC
+	gitRun := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Latis Test",
+			"GIT_AUTHOR_EMAIL=test@latis.invalid",
+			"GIT_COMMITTER_NAME=Latis Test",
+			"GIT_COMMITTER_EMAIL=test@latis.invalid",
+		)
+		if out, cErr := cmd.CombinedOutput(); cErr != nil {
+			t.Fatalf("git %v: %v\n%s", args, cErr, string(out))
+		}
+	}
+	hasInvalidDirectiveErr := func(checks []migrate.CheckResult) bool {
+		for _, chk := range checks {
+			if strings.Contains(chk.Error, "InvalidDirective") || strings.Contains(chk.Error, "Bad configuration option") {
+				return true
+			}
+		}
+		return false
+	}
+
+	// B13.1 negative control: dead nested alias ssh/dead/active replaced with regular file must not schedule backup ssh/sshd_config.old.
+	negDir := initTestGitRepo(t, map[string]string{
+		"ssh/sshd_config.old":     "Include */active/*.conf\n",
+		"ssh/live/active/10.conf": "KexAlgorithms mlkem768x25519-sha256\nInvalidDirective yes\n",
+		"ssh/profiles/keep":       "#\n",
+	})
+	if mkErr := os.MkdirAll(filepath.Join(negDir, "ssh", "dead"), 0o750); mkErr != nil {
+		t.Fatal(mkErr)
+	}
+	if sErr := os.Symlink("../profiles", filepath.Join(negDir, "ssh", "dead", "active")); sErr != nil {
+		t.Fatal(sErr)
+	}
+	gitRun(negDir, "add", "ssh/dead/active")
+	gitRun(negDir, "commit", "-m", "add dead nested alias")
+	gitRun(negDir, "checkout", "-b", "replace-dead-alias")
+	if rmErr := os.Remove(filepath.Join(negDir, "ssh", "dead", "active")); rmErr != nil {
+		t.Fatal(rmErr)
+	}
+	if wErr := os.WriteFile(filepath.Join(negDir, "ssh", "dead", "active"), []byte("KexAlgorithms mlkem768x25519-sha256\n"), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+	gitRun(negDir, "add", "ssh/dead/active")
+	gitRun(negDir, "commit", "-m", "replace dead alias with regular file")
+	for _, noExec := range []bool{true, false} {
+		rep, runErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: negDir, Policy: pol, BaseRef: "main", HeadRef: "replace-dead-alias",
+			Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: noExec,
+		})
+		if runErr != nil || rep.Verdict != model.VerifyVerdictPassed {
+			t.Fatalf("B13.1 negative (noExec=%v) expected passed, err=%v rep=%+v", noExec, runErr, rep)
+		}
+		for _, chk := range rep.Checks {
+			if strings.Contains(chk.Command, "sshd_config.old") {
+				t.Fatalf("B13.1 negative (noExec=%v) unexpected sshd_config.old check: %+v", noExec, chk)
+			}
+		}
+	}
+
+	// B13.1 positive control: when ssh/dead/active originally contributed a matching file, replacing it schedules ssh/sshd_config.
+	posDir := initTestGitRepo(t, map[string]string{
+		"ssh/sshd_config":         "Include */active/*.conf\n",
+		"ssh/live/active/10.conf": "KexAlgorithms mlkem768x25519-sha256\nInvalidDirective yes\n",
+		"ssh/profiles/10.conf":    "KexAlgorithms mlkem768x25519-sha256\n",
+	})
+	if mkErr := os.MkdirAll(filepath.Join(posDir, "ssh", "dead"), 0o750); mkErr != nil {
+		t.Fatal(mkErr)
+	}
+	if sErr := os.Symlink("../profiles", filepath.Join(posDir, "ssh", "dead", "active")); sErr != nil {
+		t.Fatal(sErr)
+	}
+	gitRun(posDir, "add", "ssh/dead/active")
+	gitRun(posDir, "commit", "-m", "add matching nested alias")
+	gitRun(posDir, "checkout", "-b", "replace-matching-alias")
+	if rmErr := os.Remove(filepath.Join(posDir, "ssh", "dead", "active")); rmErr != nil {
+		t.Fatal(rmErr)
+	}
+	if wErr := os.WriteFile(filepath.Join(posDir, "ssh", "dead", "active"), []byte("KexAlgorithms mlkem768x25519-sha256\n"), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+	gitRun(posDir, "add", "ssh/dead/active")
+	gitRun(posDir, "commit", "-m", "replace matching alias with regular file")
+	posPassive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: posDir, Policy: pol, BaseRef: "main", HeadRef: "replace-matching-alias",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: true,
+	})
+	if err != nil || posPassive.Verdict != model.VerifyVerdictReviewRequired {
+		t.Fatalf("B13.1 positive passive expected review_required, err=%v rep=%+v", err, posPassive)
+	}
+	sawPosPassive := false
+	for _, chk := range posPassive.Checks {
+		if chk.Name == "sshd-effective-config" && strings.Contains(chk.Command, "ssh/sshd_config") {
+			sawPosPassive = true
+		}
+	}
+	if !sawPosPassive {
+		t.Fatalf("B13.1 positive passive expected sshd-effective-config for ssh/sshd_config, got %+v", posPassive.Checks)
+	}
+	posActive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: posDir, Policy: pol, BaseRef: "main", HeadRef: "replace-matching-alias",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
+	})
+	if err != nil || posActive.Verdict != model.VerifyVerdictFailed || !hasInvalidDirectiveErr(posActive.Checks) {
+		t.Fatalf("B13.1 positive active expected InvalidDirective failure, err=%v rep=%+v", err, posActive)
+	}
+}

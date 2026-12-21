@@ -679,3 +679,54 @@ func TestInspectSSHIncludeGraphLoop12BranchDepsAndBudgetReads(t *testing.T) {
 		}
 	})
 }
+
+func TestInspectSSHIncludeGraphLoop14NestedWildcardAlias(t *testing.T) {
+	t.Run("B13.1 dead nested alias beneath wildcard stays excluded", func(t *testing.T) {
+		tree := &symlinkMemSSHTree{
+			files: map[string][]byte{
+				"ssh/sshd_config.old":     []byte("Include */active/*.conf\n"),
+				"ssh/live/active/10.conf": []byte("KexAlgorithms mlkem768x25519-sha256\n"),
+				"ssh/profiles/keep":       []byte("#\n"),
+			},
+			links: map[string]string{
+				"ssh/dead/active": "../profiles",
+			},
+		}
+		graph := scanner.InspectSSHIncludeGraph("ssh/sshd_config.old", tree)
+		if graph.Indeterminate || len(graph.BranchErrors) != 0 {
+			t.Fatalf("unexpected graph errors: indeterminate=%v errs=%+v", graph.Indeterminate, graph.BranchErrors)
+		}
+		if graph.IncludedPaths["ssh/dead/active"] {
+			t.Fatalf("expected dead nested alias ssh/dead/active excluded from IncludedPaths, got %+v", graph.IncludedPaths)
+		}
+		for _, absentDir := range []string{"ssh/dead", "ssh/profiles"} {
+			if graph.DirDeps[absentDir] {
+				t.Fatalf("expected %s excluded from DirDeps, got %+v", absentDir, graph.DirDeps)
+			}
+		}
+	})
+
+	t.Run("B13.1 matching nested alias beneath wildcard is recorded", func(t *testing.T) {
+		tree := &symlinkMemSSHTree{
+			files: map[string][]byte{
+				"ssh/sshd_config":      []byte("Include */active/*.conf\n"),
+				"ssh/profiles/10.conf": []byte("KexAlgorithms mlkem768x25519-sha256\n"),
+			},
+			links: map[string]string{
+				"ssh/dead/active": "../profiles",
+			},
+		}
+		graph := scanner.InspectSSHIncludeGraph("ssh/sshd_config", tree)
+		if graph.Indeterminate || len(graph.BranchErrors) != 0 {
+			t.Fatalf("unexpected graph errors: indeterminate=%v errs=%+v", graph.Indeterminate, graph.BranchErrors)
+		}
+		if !graph.IncludedPaths["ssh/dead/active"] {
+			t.Fatalf("expected matching nested alias ssh/dead/active in IncludedPaths, got %+v", graph.IncludedPaths)
+		}
+		for _, wantDir := range []string{"ssh/dead", "ssh/profiles"} {
+			if !graph.DirDeps[wantDir] {
+				t.Fatalf("expected %s in DirDeps, got %+v", wantDir, graph.DirDeps)
+			}
+		}
+	})
+}
