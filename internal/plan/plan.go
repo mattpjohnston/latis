@@ -190,14 +190,25 @@ func RenderMarkdown(p *Plan) string {
 		title = "Security Hardening Remediation Plan"
 	case model.PackAll:
 		title = "PQC & Hardening Remediation Plan"
+	default:
 	}
 	fmt.Fprintf(&b, "# Latis %s\n\n", title)
-	fmt.Fprintf(&b, "- Target: `%s`\n", p.Repo)
-	fmt.Fprintf(&b, "- Policy: `%s`\n", p.Policy)
-	if p.Pack == model.PackHardening || p.Pack == model.PackAll {
-		fmt.Fprintf(&b, "- Pack: `%s`\n", p.Pack)
+	if len(p.Steps) == 0 {
+		b.WriteString("Clean: 0 steps (0 actionable findings)\n\n")
+	} else {
+		fmt.Fprintf(&b, "Action required: %d %s (%d actionable %s)\n\n",
+			p.TotalSteps, pluralize(p.TotalSteps, "step", "steps"),
+			p.TotalFindings, pluralize(p.TotalFindings, "finding", "findings"))
 	}
-	fmt.Fprintf(&b, "- Base branch: `%s`\n", p.BaseBranch)
+	fmt.Fprintf(&b, "- Target: %s\n", mdCodeSpan(p.Repo))
+	fmt.Fprintf(&b, "- Policy: %s\n", mdCodeSpan(p.Policy))
+	if p.Pack == model.PackHardening || p.Pack == model.PackAll {
+		fmt.Fprintf(&b, "- Pack: %s\n", mdCodeSpan(string(p.Pack)))
+	}
+	fmt.Fprintf(&b, "- Base branch: %s\n", mdCodeSpan(p.BaseBranch))
+	if p.CommitSHA != "" {
+		fmt.Fprintf(&b, "- Revision: %s\n", mdCodeSpan(p.CommitSHA))
+	}
 	fmt.Fprintf(&b, "- Planned steps: %d (%d actionable findings)\n\n", p.TotalSteps, p.TotalFindings)
 
 	if len(p.Steps) == 0 {
@@ -205,46 +216,124 @@ func RenderMarkdown(p *Plan) string {
 		return b.String()
 	}
 
-	b.WriteString("| Wave | Step | Scope | Branch / Base | Depends on | Findings |\n")
-	b.WriteString("| --- | --- | --- | --- | --- | --- |\n")
+	b.WriteString("| Wave | Step | Depends on | Findings |\n")
+	b.WriteString("| --- | --- | --- | --- |\n")
 	for _, s := range p.Steps {
-		branchCol := "live rollout"
-		if s.Branch != "" {
-			branchCol = fmt.Sprintf("`%s` on `%s`", s.Branch, s.BaseBranch)
-		}
 		depsCol := "none"
 		if len(s.DependsOn) > 0 {
-			depsCol = strings.Join(s.DependsOn, ", ")
+			depsCol = strings.Join(formatTableCodeList(s.DependsOn), ", ")
 		}
-		fmt.Fprintf(&b, "| %d | `%s` | `%s` | %s | %s | %d |\n",
-			s.Wave, s.ID, s.Scope, branchCol, depsCol, s.FindingCount)
+		fmt.Fprintf(&b, "| %d | %s | %s | %d |\n",
+			s.Wave, mdTableCodeSpan(s.ID), depsCol, s.FindingCount)
 	}
 
 	for _, s := range p.Steps {
-		fmt.Fprintf(&b, "\n## Wave %d: %s (`%s`)\n\n", s.Wave, s.Title, s.ID)
-		if s.Branch != "" {
-			fmt.Fprintf(&b, "- Branch: `%s` (base: `%s`)\n", s.Branch, s.BaseBranch)
+		fmt.Fprintf(&b, "\n## Wave %d: %s (%s)\n\n", s.Wave, normalizeMDLine(s.Title), mdCodeSpan(s.ID))
+		fmt.Fprintf(&b, "- Scope: %s\n", mdCodeSpan(string(s.Scope)))
+		switch {
+		case s.Branch != "":
+			fmt.Fprintf(&b, "- Branch: %s (base: %s)\n", mdCodeSpan(s.Branch), mdCodeSpan(s.BaseBranch))
+		case s.Scope == ScopeLiveInfra:
+			b.WriteString("- Rollout: live infrastructure\n")
 		}
 		if len(s.DependsOn) > 0 {
-			fmt.Fprintf(&b, "- Depends on: %s\n", strings.Join(s.DependsOn, ", "))
+			fmt.Fprintf(&b, "- Depends on: %s\n", strings.Join(formatCodeList(s.DependsOn), ", "))
+		} else {
+			b.WriteString("- Depends on: none\n")
 		}
 		fmt.Fprintf(&b, "- Targets: %s\n", strings.Join(formatCodeList(s.Files), ", "))
 		b.WriteString("- Findings:\n")
 		for _, f := range s.Findings {
-			if f.Line > 0 {
-				fmt.Fprintf(&b, "  - `%s:%d` (`%s`, %s): %s\n", f.File, f.Line, f.RuleID, f.Severity, f.Message)
+			loc := formatPlanLocation(f.File, f.Line)
+			if f.Fingerprint != "" {
+				fmt.Fprintf(&b, "  - **%s** (%s) %s (%s)\n", mdCodeSpan(string(f.RuleID)), normalizeMDLine(string(f.Severity)), mdCodeSpan(loc), mdCodeSpan(string(f.Fingerprint)))
 			} else {
-				fmt.Fprintf(&b, "  - `%s` (`%s`, %s): %s\n", f.File, f.RuleID, f.Severity, f.Message)
+				fmt.Fprintf(&b, "  - **%s** (%s) %s\n", mdCodeSpan(string(f.RuleID)), normalizeMDLine(string(f.Severity)), mdCodeSpan(loc))
+			}
+			if ev := formatPlanEvidence(f.AuditStatus, f.EvidenceSource); ev != "" {
+				fmt.Fprintf(&b, "    - Evidence: %s\n", normalizeMDLine(ev))
+			}
+			fmt.Fprintf(&b, "    - Finding: %s\n", normalizeMDLine(f.Message))
+			if f.Remediation != "" {
+				fmt.Fprintf(&b, "    - Next: %s\n", normalizeMDLine(f.Remediation))
 			}
 		}
 		if len(s.VerifyCmds) > 0 {
 			b.WriteString("- Verify:\n")
 			for _, cmd := range s.VerifyCmds {
-				fmt.Fprintf(&b, "  - `%s`\n", cmd)
+				fmt.Fprintf(&b, "  - %s\n", mdCodeSpan(cmd))
 			}
 		}
 	}
 	return b.String()
+}
+
+func normalizeMDLine(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	return strings.ReplaceAll(s, "\n", " ")
+}
+
+func mdCodeSpan(s string) string {
+	s = normalizeMDLine(s)
+	maxRun := 0
+	curRun := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			curRun++
+			if curRun > maxRun {
+				maxRun = curRun
+			}
+		} else {
+			curRun = 0
+		}
+	}
+	delim := strings.Repeat("`", maxRun+1)
+	needsPad := strings.HasPrefix(s, "`") || strings.HasSuffix(s, "`") ||
+		(strings.HasPrefix(s, " ") && strings.HasSuffix(s, " ") && strings.Trim(s, " ") != "")
+	if needsPad {
+		return delim + " " + s + " " + delim
+	}
+	return delim + s + delim
+}
+
+func mdTableCodeSpan(s string) string {
+	return mdCodeSpan(strings.ReplaceAll(normalizeMDLine(s), "|", "\\|"))
+}
+
+func formatTableCodeList(items []string) []string {
+	out := make([]string, len(items))
+	for i, s := range items {
+		out[i] = mdTableCodeSpan(s)
+	}
+	return out
+}
+
+func formatPlanLocation(file string, line int) string {
+	if line > 0 {
+		return fmt.Sprintf("%s:%d", file, line)
+	}
+	return file
+}
+
+func formatPlanEvidence(status model.AuditStatus, source model.EvidenceSource) string {
+	switch {
+	case status != "" && source != "":
+		return fmt.Sprintf("%s (%s)", status, source)
+	case status != "":
+		return string(status)
+	case source != "":
+		return string(source)
+	default:
+		return ""
+	}
+}
+
+func pluralize(n int, singular, plural string) string {
+	if n == 1 {
+		return singular
+	}
+	return plural
 }
 
 func classifyFinding(f model.Finding, hasRuntimeWave bool) string {
@@ -474,7 +563,7 @@ func uniqueRules(findings []model.Finding) []model.RuleID {
 func formatCodeList(items []string) []string {
 	out := make([]string, len(items))
 	for i, s := range items {
-		out[i] = "`" + s + "`"
+		out[i] = mdCodeSpan(s)
 	}
 	return out
 }

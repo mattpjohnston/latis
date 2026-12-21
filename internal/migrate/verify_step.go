@@ -480,30 +480,152 @@ func computeVerifyVerdict(checks []CheckResult) model.VerifyVerdict {
 
 // RenderVerifyStepMarkdown renders a concise human-readable summary of a VerifyStepReport.
 func RenderVerifyStepMarkdown(r *VerifyStepReport) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "# Latis Step Verification (%s)\n\n", r.Verdict)
-	fmt.Fprintf(&b, "- Schema: `%s`\n", r.SchemaVersion)
-	fmt.Fprintf(&b, "- Execution mode: `%s`\n", r.ExecutionMode)
-	fmt.Fprintf(&b, "- Policy / Pack: `%s` / `%s`\n", r.Policy, r.Pack)
-	fmt.Fprintf(&b, "- Range: `%s` (`%s`) .. `%s` (`%s`, tree `%s`)\n",
-		r.BaseRef, gitutil.ShortSHA(r.BaseSHA), r.HeadRef, gitutil.ShortSHA(r.HeadCommitSHA), gitutil.ShortSHA(r.HeadTreeSHA))
-	if r.StepID != "" {
-		fmt.Fprintf(&b, "- Step: `%s`\n", r.StepID)
+	var passed, failed, pending int
+	for _, chk := range r.Checks {
+		switch chk.Outcome {
+		case model.OutcomeFailed, model.OutcomeDisproven, model.OutcomeError:
+			failed++
+		case model.OutcomeUnknown:
+			pending++
+		case model.OutcomePassed, model.OutcomeProven:
+			if chk.Passed {
+				passed++
+			} else {
+				failed++
+			}
+		default:
+			if chk.Passed {
+				passed++
+			} else {
+				failed++
+			}
+		}
 	}
-	fmt.Fprintf(&b, "- Changed files: %d\n\n", len(r.ChangedFiles))
-	b.WriteString("| Check | Outcome | Code | Method | Detail |\n")
-	b.WriteString("| --- | --- | --- | --- | --- |\n")
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "# Latis Step Verification: %s (%d passed, %d failed, %d pending)\n\n",
+		r.Verdict, passed, failed, pending)
+	if r.Repo != "" {
+		fmt.Fprintf(&b, "- Target: %s\n", mdCodeSpan(r.Repo))
+	}
+	if r.StepID != "" {
+		fmt.Fprintf(&b, "- Step: %s\n", mdCodeSpan(r.StepID))
+	}
+	fmt.Fprintf(&b, "- Schema: %s\n", mdCodeSpan(r.SchemaVersion))
+	fmt.Fprintf(&b, "- Execution mode: %s\n", mdCodeSpan(r.ExecutionMode))
+	fmt.Fprintf(&b, "- Policy / Pack: %s / %s\n", mdCodeSpan(r.Policy), mdCodeSpan(string(r.Pack)))
+	fmt.Fprintf(&b, "- Base: %s (%s)\n", mdCodeSpan(r.BaseRef), mdCodeSpan(r.BaseSHA))
+	fmt.Fprintf(&b, "- Head: %s (%s, tree %s)\n", mdCodeSpan(r.HeadRef), mdCodeSpan(r.HeadCommitSHA), mdCodeSpan(r.HeadTreeSHA))
+	fmt.Fprintf(&b, "- Changed files: %d\n", len(r.ChangedFiles))
+	const maxChangedFiles = 10
+	for i := range min(len(r.ChangedFiles), maxChangedFiles) {
+		fmt.Fprintf(&b, "  - %s\n", mdCodeSpan(r.ChangedFiles[i]))
+	}
+	if len(r.ChangedFiles) > maxChangedFiles {
+		fmt.Fprintf(&b, "  - ... and %d more file(s)\n", len(r.ChangedFiles)-maxChangedFiles)
+	}
+	b.WriteString("\n")
+
+	b.WriteString("| Check | Outcome | Code | Method |\n")
+	b.WriteString("| --- | --- | --- | --- |\n")
 	for _, chk := range r.Checks {
 		code := string(chk.FailureCode)
 		if code == "" {
 			code = string(chk.ReasonCode)
 		}
-		detail := compactEvidenceLine(chk.Error, 160)
-		if detail == "" {
-			detail = compactEvidenceLine(chk.Output, 160)
+		codeCell := "-"
+		if code != "" {
+			codeCell = mdTableCodeSpan(code)
 		}
-		fmt.Fprintf(&b, "| `%s` | `%s` | `%s` | `%s` | %s |\n",
-			chk.Name, chk.Outcome, code, chk.EvidenceMethod, detail)
+		methodCell := "-"
+		if chk.EvidenceMethod != "" {
+			methodCell = mdTableCodeSpan(string(chk.EvidenceMethod))
+		}
+		fmt.Fprintf(&b, "| %s | %s | %s | %s |\n",
+			mdTableCodeSpan(chk.Name), mdTableCodeSpan(string(chk.Outcome)), codeCell, methodCell)
+	}
+
+	var detailChecks []CheckResult
+	for _, chk := range r.Checks {
+		if !chk.Passed || chk.Outcome == model.OutcomeUnknown || chk.Command != "" || len(chk.Findings) > 0 || chk.Error != "" || chk.Output != "" {
+			detailChecks = append(detailChecks, chk)
+		}
+	}
+	if len(detailChecks) > 0 {
+		b.WriteString("\n## Check details\n\n")
+		const maxFindings = 10
+		for _, chk := range detailChecks {
+			code := string(chk.FailureCode)
+			if code == "" {
+				code = string(chk.ReasonCode)
+			}
+			var meta []string
+			meta = append(meta, mdCodeSpan(string(chk.Outcome)))
+			if code != "" {
+				meta = append(meta, "code "+mdCodeSpan(code))
+			}
+			if chk.EvidenceMethod != "" {
+				meta = append(meta, "method "+mdCodeSpan(string(chk.EvidenceMethod)))
+			}
+			fmt.Fprintf(&b, "- **%s** (%s)\n", mdCodeSpan(chk.Name), strings.Join(meta, ", "))
+			if chk.Command != "" {
+				fmt.Fprintf(&b, "  - Command: %s\n", mdCodeSpan(chk.Command))
+			}
+			detail := compactEvidenceLine(chk.Error, 240)
+			if detail == "" {
+				detail = compactEvidenceLine(chk.Output, 240)
+			}
+			if detail != "" {
+				fmt.Fprintf(&b, "  - Detail: %s\n", detail)
+			}
+			for i := range min(len(chk.Findings), maxFindings) {
+				f := chk.Findings[i]
+				loc := formatFindingLocation(f.File, f.Line)
+				if f.Fingerprint != "" {
+					fmt.Fprintf(&b, "  - Finding: %s %s (%s): %s\n", mdCodeSpan(string(f.RuleID)), mdCodeSpan(loc), mdCodeSpan(string(f.Fingerprint)), compactEvidenceLine(f.Message, 180))
+				} else {
+					fmt.Fprintf(&b, "  - Finding: %s %s: %s\n", mdCodeSpan(string(f.RuleID)), mdCodeSpan(loc), compactEvidenceLine(f.Message, 180))
+				}
+				if f.Remediation != "" {
+					fmt.Fprintf(&b, "    - Next: %s\n", compactEvidenceLine(f.Remediation, 180))
+				}
+			}
+			if len(chk.Findings) > maxFindings {
+				fmt.Fprintf(&b, "  - ... and %d more finding(s)\n", len(chk.Findings)-maxFindings)
+			}
+		}
+	}
+
+	if r.Challenger != nil {
+		b.WriteString("\n## Challenger review\n\n")
+		if r.Challenger.Runner != "" {
+			fmt.Fprintf(&b, "- Runner: %s\n", mdCodeSpan(r.Challenger.Runner))
+		}
+		if r.Challenger.Model != "" {
+			fmt.Fprintf(&b, "- Model: %s\n", mdCodeSpan(r.Challenger.Model))
+		}
+		fmt.Fprintf(&b, "- Verdict: %s\n", mdCodeSpan(string(r.Challenger.Verdict)))
+		if r.Challenger.Summary != "" {
+			fmt.Fprintf(&b, "- Summary: %s\n", compactEvidenceLine(r.Challenger.Summary, 240))
+		}
+		if r.Challenger.Error != "" {
+			fmt.Fprintf(&b, "- Error: %s\n", compactEvidenceLine(r.Challenger.Error, 240))
+		}
+		for _, issue := range r.Challenger.Issues {
+			loc := formatFindingLocation(issue.File, issue.Line)
+			if loc != "" {
+				fmt.Fprintf(&b, "- %s: %s\n", mdCodeSpan(loc), compactEvidenceLine(issue.Issue, 200))
+			} else {
+				fmt.Fprintf(&b, "- %s\n", compactEvidenceLine(issue.Issue, 200))
+			}
+			if issue.Evidence != "" {
+				fmt.Fprintf(&b, "  - Evidence: %s\n", compactEvidenceLine(issue.Evidence, 200))
+			}
+		}
+	}
+
+	if r.Verdict == model.VerifyVerdictReviewRequired && r.ExecutionMode == "passive" {
+		b.WriteString("\nNext: review the pending checks above or re-run `latis verify-step` without `--no-exec` in an authorized environment to execute them.\n")
 	}
 	return b.String()
 }
