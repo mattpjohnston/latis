@@ -337,6 +337,10 @@ func TestMCPJSONRPC2Conformance(t *testing.T) {
 
 func TestMCPVerifyStepRejectsUnknownRuleID(t *testing.T) {
 	repoDir, _ := initMCPRepo(t)
+	badPlan := `{"pack":"hardening","steps":[{"id":"custom","files":["edge/nginx.conf"],"rules":["LATIS-HARD-01"]}]}`
+	if wErr := os.WriteFile(filepath.Join(repoDir, "bad-plan.json"), []byte(badPlan), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
 	srv, err := mcp.NewServer(mcp.Config{RepoRoot: repoDir})
 	if err != nil {
 		t.Fatal(err)
@@ -345,16 +349,22 @@ func TestMCPVerifyStepRejectsUnknownRuleID(t *testing.T) {
 		t,
 		srv,
 		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"latis_verify_step","arguments":{"base":"main","head":"fix","pack":"hardening","targets":["edge/"],"rules":["LATIS-HARD-01"]}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"latis_verify_step","arguments":{"base":"main","head":"fix","pack":"hardening","targets":["edge/"],"rules":[""]}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"latis_verify_step","arguments":{"base":"main","head":"fix","pack":"hardening","targets":["edge/"],"rules":[" "]}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"latis_verify_step","arguments":{"base":"main","head":"fix","pack":"hardening","targets":["edge/"],"rules":["","LATIS-HARD-001"]}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"latis_verify_step","arguments":{"base":"main","head":"fix","plan_path":"bad-plan.json","step_id":"custom"}}}`,
 	)
-	if len(replies) != 1 {
-		t.Fatalf("expected 1 reply, got %d", len(replies))
+	if len(replies) != 5 {
+		t.Fatalf("expected 5 replies, got %d", len(replies))
 	}
-	payload, isErr := toolJSON(t, replies[0])
-	if !isErr {
-		t.Fatalf("expected isError=true for unknown rule ID, got %+v", payload)
-	}
-	errMsg, _ := payload["error"].(string)
-	if !strings.Contains(errMsg, "unknown rule ID") {
-		t.Fatalf("expected unknown rule ID error message, got %q", errMsg)
+	for i, reply := range replies {
+		payload, isErr := toolJSON(t, reply)
+		if !isErr {
+			t.Fatalf("reply %d expected isError=true for invalid rule ID, got %+v", i, payload)
+		}
+		errMsg, _ := payload["error"].(string)
+		if !strings.Contains(errMsg, "unknown rule ID") {
+			t.Fatalf("reply %d expected unknown rule ID error message, got %q", i, errMsg)
+		}
 	}
 }

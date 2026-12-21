@@ -982,3 +982,157 @@ func TestRunVerifyStepSSHParentDiscoveryErrorFailsClosed(t *testing.T) {
 		})
 	}
 }
+
+func TestRunVerifyStepBrokenIncludeSymlinkParentBackupsAndPlanRules(t *testing.T) {
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol.Pack = model.PackPQC
+
+	// 1. B6.1 broken include graph: sibling missing.conf must not hide changed invalid drop-in.
+	brokenDir := initTestGitRepo(t, map[string]string{
+		"ssh/sshd_config":           "Include sshd_config.d/*.conf\nInclude missing.conf\n",
+		"ssh/sshd_config.d/10.conf": "KexAlgorithms curve25519-sha256\n",
+	})
+	commitFile(t, brokenDir, "fix", "ssh/sshd_config.d/10.conf", "KexAlgorithms mlkem768x25519-sha256\nInvalidDirective yes\n", "invalid drop-in")
+	for _, noExec := range []bool{true, false} {
+		rep, runErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: brokenDir,
+			Policy:   pol,
+			BaseRef:  "main",
+			HeadRef:  "fix",
+			Targets:  []string{"ssh/"},
+			Rules:    []model.RuleID{policy.RuleSSHKEX},
+			NoExec:   noExec,
+		})
+		if runErr != nil {
+			t.Fatalf("broken include (noExec=%v): %v", noExec, runErr)
+		}
+		want := model.VerifyVerdictFailed
+		if noExec {
+			want = model.VerifyVerdictReviewRequired
+		}
+		if rep.Verdict != want {
+			t.Fatalf("broken include (noExec=%v) expected %s, got %s (%+v)", noExec, want, rep.Verdict, rep.Checks)
+		}
+	}
+
+	// 2. B6.1 symlinked SSH parent config: in-tree symlink resolved; escaping symlink fails closed.
+	symDir := initTestGitRepo(t, map[string]string{
+		"ssh/base.conf":             "Include sshd_config.d/*.conf\n",
+		"ssh/sshd_config.d/10.conf": "KexAlgorithms curve25519-sha256\n",
+	})
+	if sErr := os.Symlink("base.conf", filepath.Join(symDir, "ssh", "sshd_config")); sErr != nil {
+		t.Fatal(sErr)
+	}
+	for _, args := range [][]string{{"-C", symDir, "add", "ssh/sshd_config"}, {"-C", symDir, "commit", "-m", "add symlinked parent"}} {
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=Latis Test", "GIT_AUTHOR_EMAIL=test@latis.invalid", "GIT_COMMITTER_NAME=Latis Test", "GIT_COMMITTER_EMAIL=test@latis.invalid")
+		if out, cErr := cmd.CombinedOutput(); cErr != nil {
+			t.Fatalf("git %v: %v\n%s", args, cErr, string(out))
+		}
+	}
+	commitFile(t, symDir, "sym-bad", "ssh/sshd_config.d/10.conf", "KexAlgorithms mlkem768x25519-sha256\nInvalidDirective yes\n", "invalid drop-in via symlink")
+	commitFile(t, symDir, "sym-good", "ssh/sshd_config.d/10.conf", "KexAlgorithms mlkem768x25519-sha256\n", "valid drop-in via symlink")
+
+	symPassive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: symDir, Policy: pol, BaseRef: "main", HeadRef: "sym-bad",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: true,
+	})
+	if err != nil || symPassive.Verdict != model.VerifyVerdictReviewRequired {
+		t.Fatalf("symlinked parent passive expected review_required, err=%v rep=%+v", err, symPassive)
+	}
+	symActiveBad, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: symDir, Policy: pol, BaseRef: "main", HeadRef: "sym-bad",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
+	})
+	if err != nil || symActiveBad.Verdict != model.VerifyVerdictFailed {
+		t.Fatalf("symlinked parent active bad expected failed, err=%v rep=%+v", err, symActiveBad)
+	}
+	symActiveGood, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: symDir, Policy: pol, BaseRef: "main", HeadRef: "sym-good",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
+	})
+	if err != nil || symActiveGood.Verdict != model.VerifyVerdictPassed {
+		t.Fatalf("symlinked parent active good expected passed, err=%v rep=%+v", err, symActiveGood)
+	}
+
+	escDir := initTestGitRepo(t, map[string]string{
+		"ssh/sshd_config.d/10.conf": "KexAlgorithms curve25519-sha256\n",
+	})
+	if sErr := os.Symlink("/etc/passwd", filepath.Join(escDir, "ssh", "sshd_config")); sErr != nil {
+		t.Fatal(sErr)
+	}
+	for _, args := range [][]string{{"-C", escDir, "add", "ssh/sshd_config"}, {"-C", escDir, "commit", "-m", "add escaping parent"}} {
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=Latis Test", "GIT_AUTHOR_EMAIL=test@latis.invalid", "GIT_COMMITTER_NAME=Latis Test", "GIT_COMMITTER_EMAIL=test@latis.invalid")
+		if out, cErr := cmd.CombinedOutput(); cErr != nil {
+			t.Fatalf("git %v: %v\n%s", args, cErr, string(out))
+		}
+	}
+	commitFile(t, escDir, "esc-fix", "ssh/sshd_config.d/10.conf", "KexAlgorithms mlkem768x25519-sha256\n", "update drop-in")
+	escRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: escDir, Policy: pol, BaseRef: "main", HeadRef: "esc-fix",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: true,
+	})
+	if err != nil || escRep.Verdict != model.VerifyVerdictFailed {
+		t.Fatalf("escaping parent symlink expected failed verdict, err=%v rep=%+v", err, escRep)
+	}
+
+	// 3. N1: Unrelated backup referencing 10.conf.old or "unable to read.conf" must not trigger false failure or OutcomeError.
+	bakDir := initTestGitRepo(t, map[string]string{
+		"ssh/sshd_config":           "Include sshd_config.d/*.conf\n",
+		"ssh/sshd_config.old":       "Include sshd_config.d/10.conf.old\nInclude \"unable to read.conf\"\n",
+		"ssh/sshd_config.d/10.conf": "KexAlgorithms curve25519-sha256\n",
+	})
+	commitFile(t, bakDir, "bak-fix", "ssh/sshd_config.d/10.conf", "KexAlgorithms mlkem768x25519-sha256\n", "upgrade valid drop-in")
+	bakRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: bakDir, Policy: pol, BaseRef: "main", HeadRef: "bak-fix",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
+	})
+	if err != nil || bakRep.Verdict != model.VerifyVerdictPassed {
+		t.Fatalf("unrelated backup config expected passed, err=%v rep=%+v", err, bakRep)
+	}
+
+	// 4. B7 custom plan rules & findings: whitespace-padded rule ID normalized and enforced;
+	// unknown/empty rule IDs in steps or findings rejected even when opts.Rules overrides.
+	writePlan := func(name string, body string) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), name)
+		if wErr := os.WriteFile(p, []byte(body), 0o600); wErr != nil {
+			t.Fatal(wErr)
+		}
+		return p
+	}
+	paddedPlan := writePlan("padded.json", `{"pack":"pqc","steps":[{"id":"custom","files":["ssh/sshd_config.d/10.conf"],"rules":[" LATIS-SSH-001 "]}]}`)
+	padPassive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: brokenDir, Policy: pol, PlanPath: paddedPlan, StepID: "custom", BaseRef: "main", HeadRef: "fix", NoExec: true,
+	})
+	if err != nil || padPassive.Verdict != model.VerifyVerdictReviewRequired {
+		t.Fatalf("padded plan rule passive expected review_required, err=%v rep=%+v", err, padPassive)
+	}
+	padActive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: brokenDir, Policy: pol, PlanPath: paddedPlan, StepID: "custom", BaseRef: "main", HeadRef: "fix", NoExec: false,
+	})
+	if err != nil || padActive.Verdict != model.VerifyVerdictFailed {
+		t.Fatalf("padded plan rule active expected failed, err=%v rep=%+v", err, padActive)
+	}
+
+	for _, tc := range []struct {
+		name string
+		body string
+		over []model.RuleID
+	}{
+		{"unknown_step_rule", `{"pack":"pqc","steps":[{"id":"custom","files":["ssh/sshd_config.d/10.conf"],"rules":["LATIS-HARD-01"]}]}`, []model.RuleID{policy.RuleSSHKEX}},
+		{"empty_step_rule", `{"pack":"pqc","steps":[{"id":"custom","files":["ssh/sshd_config.d/10.conf"],"rules":[""]}]}`, nil},
+		{"unknown_finding_rule", `{"pack":"pqc","steps":[{"id":"custom","files":["ssh/sshd_config.d/10.conf"],"findings":[{"file":"ssh/sshd_config.d/10.conf","rule_id":"LATIS-HARD-01"}]}]}`, nil},
+	} {
+		p := writePlan(tc.name+".json", tc.body)
+		if _, pErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: brokenDir, Policy: pol, PlanPath: p, StepID: "custom", BaseRef: "main", HeadRef: "fix", Rules: tc.over, NoExec: true,
+		}); pErr == nil || !strings.Contains(pErr.Error(), "unknown rule ID") {
+			t.Fatalf("plan %s expected unknown rule ID error, got %v", tc.name, pErr)
+		}
+	}
+}

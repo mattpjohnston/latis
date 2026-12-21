@@ -19,14 +19,16 @@ import (
 func configureEventOutput(eventsFmt, eventsFile string, dryRun bool) (progress io.Writer, emitter *migrate.EventEmitter, ndjsonStderr bool, cleanup func(), err error) {
 	cleanup = func() {}
 	fmtNorm := strings.ToLower(strings.TrimSpace(eventsFmt))
-	fileNorm := strings.TrimSpace(eventsFile)
 	if fmtNorm != "" && fmtNorm != "ndjson" {
 		return nil, nil, false, cleanup, fmt.Errorf("invalid --events %q (valid: ndjson)", eventsFmt)
 	}
-	if fileNorm != "" {
-		f, openErr := os.OpenFile(fileNorm, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if eventsFile != "" && strings.TrimSpace(eventsFile) == "" {
+		return nil, nil, false, cleanup, errors.New("invalid --events-file path: must not be whitespace-only")
+	}
+	if eventsFile != "" {
+		f, openErr := os.OpenFile(eventsFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if openErr != nil {
-			return nil, nil, false, cleanup, fmt.Errorf("open --events-file %s: %w", fileNorm, openErr)
+			return nil, nil, false, cleanup, fmt.Errorf("open --events-file %s: %w", eventsFile, openErr)
 		}
 		cleanup = func() { _ = f.Close() }
 		emitter = migrate.NewEventEmitter(f, "")
@@ -104,67 +106,70 @@ func validateReportAndEventsPaths(reportPath, eventsFile string) error {
 	if eventsFile != "" && strings.TrimSpace(eventsFile) == "" {
 		return errors.New("invalid --events-file path: must not be whitespace-only")
 	}
-	rTrim := strings.TrimSpace(reportPath)
-	eTrim := strings.TrimSpace(eventsFile)
-	if rTrim != "" && eTrim != "" {
-		rInfo, rErr := os.Stat(rTrim)
-		eInfo, eErr := os.Stat(eTrim)
+	if reportPath != "" && eventsFile != "" {
+		rInfo, rErr := os.Stat(reportPath)
+		eInfo, eErr := os.Stat(eventsFile)
 		if rErr == nil && eErr == nil && os.SameFile(rInfo, eInfo) {
 			return errors.New("--report and --events-file must not point to the same file")
 		}
-		if resolveProspectivePath(rTrim, 40) == resolveProspectivePath(eTrim, 40) {
+		if resolveProspectivePath(reportPath, 40) == resolveProspectivePath(eventsFile, 40) {
 			return errors.New("--report and --events-file must not point to the same path")
 		}
 	}
 	return nil
 }
 
+// resolveProspectivePath resolves existing symlink components strictly left-to-right
+// before applying ".." segments, preserving verbatim names (including trailing spaces)
+// and remaining accurate even when the leaf target does not exist yet.
 func resolveProspectivePath(p string, maxHops int) string {
-	cur, err := filepath.Abs(p)
-	if err != nil {
-		return filepath.Clean(p)
-	}
-	for range maxHops {
-		if resolved, evalErr := filepath.EvalSymlinks(cur); evalErr == nil {
-			return filepath.Clean(resolved)
+	sep := string(os.PathSeparator)
+	var cur string
+	var segs []string
+	if filepath.IsAbs(p) {
+		vol := filepath.VolumeName(p)
+		cur = vol + sep
+		segs = strings.Split(strings.TrimPrefix(p, vol), sep)
+	} else {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return p
 		}
-		cur = resolveExistingParentPrefix(cur)
-		fi, lErr := os.Lstat(cur)
-		if lErr == nil && fi.Mode()&os.ModeSymlink != 0 {
-			target, rErr := os.Readlink(cur)
-			if rErr != nil {
-				break
-			}
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(cur), target)
-			}
-			cur = filepath.Clean(target)
+		vol := filepath.VolumeName(cwd)
+		cur = vol + sep
+		segs = append(strings.Split(strings.TrimPrefix(cwd, vol), sep), strings.Split(p, sep)...)
+	}
+
+	hops := 0
+	for len(segs) > 0 {
+		seg := segs[0]
+		segs = segs[1:]
+		if seg == "" || seg == "." {
 			continue
 		}
-		break
-	}
-	return filepath.Clean(cur)
-}
-
-func resolveExistingParentPrefix(p string) string {
-	cur := filepath.Clean(p)
-	var tail []string
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return filepath.Clean(p)
+		if seg == ".." {
+			cur = filepath.Dir(cur)
+			continue
 		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			parts := make([]string, 0, len(tail)+1)
-			parts = append(parts, resolved)
-			for i := len(tail) - 1; i >= 0; i-- {
-				parts = append(parts, tail[i])
+		next := filepath.Join(cur, seg)
+		fi, lErr := os.Lstat(next)
+		if lErr == nil && fi.Mode()&os.ModeSymlink != 0 && hops < maxHops {
+			target, rErr := os.Readlink(next)
+			if rErr == nil {
+				hops++
+				if filepath.IsAbs(target) {
+					vol := filepath.VolumeName(target)
+					cur = vol + sep
+					target = strings.TrimPrefix(target, vol)
+				}
+				targetSegs := strings.Split(target, sep)
+				segs = append(targetSegs, segs...)
+				continue
 			}
-			return filepath.Clean(filepath.Join(parts...))
 		}
+		cur = next
 	}
+	return cur
 }
 
 func emitCLIErrorEvent(emitter *migrate.EventEmitter, scope string, err error) {
@@ -237,13 +242,10 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 		}
 	}
 	var rules []model.RuleID
-	for _, tok := range strings.Split(*rulesCSV, ",") {
-		if tok = strings.TrimSpace(tok); tok != "" {
+	if rulesExplicit {
+		for _, tok := range strings.Split(*rulesCSV, ",") {
 			rules = append(rules, model.RuleID(tok))
 		}
-	}
-	if rulesExplicit && len(rules) == 0 {
-		return 2, errors.New("empty rule ID list for --rules")
 	}
 
 	rep, err := migrate.RunVerifyStep(ctx, migrate.VerifyStepOptions{

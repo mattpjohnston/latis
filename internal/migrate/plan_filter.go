@@ -53,6 +53,9 @@ func loadOrBuildPlan(ctx context.Context, opts Options) (*plan.Plan, *model.Scan
 		if s.DependsOn == nil {
 			s.DependsOn = []string{}
 		}
+		if ruleErr := normalizeAndValidateStepRules(s); ruleErr != nil {
+			return nil, nil, fmt.Errorf("plan file %s step %q: %w", opts.PlanPath, s.ID, ruleErr)
+		}
 	}
 
 	scanPol := opts.Policy

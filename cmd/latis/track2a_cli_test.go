@@ -356,8 +356,8 @@ func TestCLINDJSONStderrErrorPaths(t *testing.T) {
 		}
 	}
 
-	// verify-step rejects unknown and empty --rules IDs.
-	for _, rulesArg := range []string{"LATIS-HARD-01", ","} {
+	// verify-step rejects unknown, empty, trailing-comma --rules IDs, and malformed custom plans with exit 2.
+	for _, rulesArg := range []string{"LATIS-HARD-01", ",", "LATIS-HARD-001,"} {
 		cmd := exec.CommandContext(t.Context(), bin, "verify-step", repo, "--pack", "hardening", "--base", "main", "--head", "fix", "--targets", "nginx.conf", "--rules", rulesArg, "--no-exec")
 		out, err := cmd.CombinedOutput()
 		if err == nil || cmd.ProcessState.ExitCode() != 2 {
@@ -365,8 +365,17 @@ func TestCLINDJSONStderrErrorPaths(t *testing.T) {
 				rulesArg, err, cmd.ProcessState.ExitCode(), string(out))
 		}
 	}
+	badPlanPath := filepath.Join(t.TempDir(), "bad-plan.json")
+	if wErr := os.WriteFile(badPlanPath, []byte(`{"pack":"hardening","steps":[{"id":"custom","files":["nginx.conf"],"rules":["LATIS-HARD-01"]}]}`), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+	cmdBadPlan := exec.CommandContext(t.Context(), bin, "verify-step", repo, "--plan", badPlanPath, "--step", "custom", "--base", "main", "--head", "fix", "--no-exec")
+	if outBadPlan, errBadPlan := cmdBadPlan.CombinedOutput(); errBadPlan == nil || cmdBadPlan.ProcessState.ExitCode() != 2 {
+		t.Fatalf("expected exit 2 for malformed plan rule, err=%v code=%d out=%s", errBadPlan, cmdBadPlan.ProcessState.ExitCode(), string(outBadPlan))
+	}
 
-	// Hard-linked and dangling-symlink aliases for --report and --events-file must fail before truncating/creating files.
+	// Hard-linked, trailing-space, and symlinked-parent ".." aliases for --report and --events-file
+	// must fail before truncating/creating files.
 	for _, sub := range [][]string{
 		{"migrate", repo, "--dry-run"},
 		{"fleet", "run", "--repos", repo, "--state-dir", stateDir},
@@ -392,6 +401,18 @@ func TestCLINDJSONStderrErrorPaths(t *testing.T) {
 			t.Fatalf("hard-linked alias modified report file: err=%v got=%q", rErr, string(got))
 		}
 
+		// Trailing-space hard-linked filename.
+		spaceReport := filepath.Join(aliasDir, "report-space ")
+		if lErr := os.Link(fileA, spaceReport); lErr != nil {
+			t.Fatal(lErr)
+		}
+		spaceArgs := append(append([]string{}, sub...), "--report", spaceReport, "--events-file", fileB)
+		cmdSpace := exec.CommandContext(t.Context(), bin, spaceArgs...)
+		if outSpace, errSpace := cmdSpace.CombinedOutput(); errSpace == nil || cmdSpace.ProcessState.ExitCode() != 2 {
+			t.Fatalf("expected exit 2 for trailing-space hard-linked report (%v), err=%v code=%d out=%s",
+				sub[0], errSpace, cmdSpace.ProcessState.ExitCode(), string(outSpace))
+		}
+
 		missingTarget := filepath.Join(aliasDir, "missing-target.out")
 		danglingLink := filepath.Join(aliasDir, "dangling-report.json")
 		if sErr := os.Symlink(missingTarget, danglingLink); sErr != nil {
@@ -406,6 +427,27 @@ func TestCLINDJSONStderrErrorPaths(t *testing.T) {
 		}
 		if _, statErr := os.Stat(missingTarget); statErr == nil {
 			t.Fatalf("dangling symlink target %s should not have been created", missingTarget)
+		}
+
+		// Symlinked directory followed by ".." pointing at a nonexistent sibling target.
+		realSub := filepath.Join(aliasDir, "real", "sub")
+		if mErr := os.MkdirAll(realSub, 0o750); mErr != nil {
+			t.Fatal(mErr)
+		}
+		dirLink := filepath.Join(aliasDir, "dirlink")
+		if sErr := os.Symlink(realSub, dirLink); sErr != nil {
+			t.Fatal(sErr)
+		}
+		realEvents := filepath.Join(aliasDir, "real", "events")
+		dotdotReport := dirLink + "/../events"
+		dotdotArgs := append(append([]string{}, sub...), "--report", dotdotReport, "--events-file", realEvents)
+		cmdDotDot := exec.CommandContext(t.Context(), bin, dotdotArgs...)
+		if outDD, errDD := cmdDotDot.CombinedOutput(); errDD == nil || cmdDotDot.ProcessState.ExitCode() != 2 {
+			t.Fatalf("expected exit 2 for dirlink/../events alias (%v), err=%v code=%d out=%s",
+				sub[0], errDD, cmdDotDot.ProcessState.ExitCode(), string(outDD))
+		}
+		if _, statErr := os.Stat(realEvents); statErr == nil {
+			t.Fatalf("realEvents %s should not have been created", realEvents)
 		}
 	}
 

@@ -494,8 +494,9 @@ func (s *Server) handleVerifyStep(ctx context.Context, raw json.RawMessage) (any
 		}
 	}
 	var rules []model.RuleID
-	for _, r := range args.Rules {
-		if r = strings.TrimSpace(r); r != "" {
+	if len(args.Rules) > 0 {
+		rules = make([]model.RuleID, 0, len(args.Rules))
+		for _, r := range args.Rules {
 			rules = append(rules, model.RuleID(r))
 		}
 	}

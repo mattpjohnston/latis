@@ -65,6 +65,134 @@ func ResolveSSHConfig(mainRel string, mainData []byte, tree SSHFileTree) (*Resol
 	return resolveSSHFile(normMain, mainData, sshRoot, tree, allPaths, 0, inStack, &visits)
 }
 
+// ResolveSSHConfigFromTree resolves mainRel (following confined in-root symlinks)
+// and expands all nested Include directives strictly within tree.
+func ResolveSSHConfigFromTree(mainRel string, tree SSHFileTree) (*ResolvedSSHFile, error) {
+	if tree == nil {
+		return nil, fmt.Errorf("no verified tree available to resolve SSH Include directives")
+	}
+	normMain := strings.TrimPrefix(path.Clean(filepath.ToSlash(mainRel)), "./")
+	sshRoot := computeSSHRoot(normMain)
+	canonMain, mainData, err := readConfinedSSHEntry(tree, sshRoot, normMain)
+	if err != nil {
+		return nil, err
+	}
+	return ResolveSSHConfig(canonMain, mainData, tree)
+}
+
+// SSHIncludeGraph records structured include membership and per-branch errors
+// while inspecting a candidate SSH config file inside an immutable tree.
+type SSHIncludeGraph struct {
+	CanonicalRoot string
+	IncludedPaths map[string]bool
+	ParentErr     error
+	BranchErrors  []error
+}
+
+// InspectSSHIncludeGraph walks all Include branches reachable from mainRel inside tree
+// without aborting on individual branch errors, preserving exact path membership and
+// wrapped underlying errors so callers can classify I/O vs not-found vs policy errors.
+func InspectSSHIncludeGraph(mainRel string, tree SSHFileTree) SSHIncludeGraph {
+	if tree == nil {
+		return SSHIncludeGraph{ParentErr: fmt.Errorf("no verified tree available to resolve SSH Include directives")}
+	}
+	normMain := strings.TrimPrefix(path.Clean(filepath.ToSlash(mainRel)), "./")
+	sshRoot := computeSSHRoot(normMain)
+	allPaths, err := tree.ListPaths()
+	if err != nil {
+		return SSHIncludeGraph{ParentErr: fmt.Errorf("list verified tree for SSH Include: %w", err)}
+	}
+	if !sort.StringsAreSorted(allPaths) {
+		allPaths = slices.Clone(allPaths)
+		sort.Strings(allPaths)
+	}
+	canonMain, mainData, err := readConfinedSSHEntry(tree, sshRoot, normMain)
+	if err != nil {
+		return SSHIncludeGraph{ParentErr: err}
+	}
+
+	graph := SSHIncludeGraph{
+		CanonicalRoot: canonMain,
+		IncludedPaths: map[string]bool{
+			normMain:  true,
+			canonMain: true,
+		},
+	}
+	inStack := map[string]bool{canonMain: true}
+	visits := 0
+	inspectSSHIncludeBranches(canonMain, mainData, sshRoot, tree, allPaths, 0, inStack, &visits, &graph)
+	return graph
+}
+
+func inspectSSHIncludeBranches(
+	rel string,
+	data []byte,
+	sshRoot string,
+	tree SSHFileTree,
+	allPaths []string,
+	depth int,
+	inStack map[string]bool,
+	visits *int,
+	graph *SSHIncludeGraph,
+) {
+	if depth > maxSSHIncludeDepth {
+		graph.BranchErrors = append(graph.BranchErrors, fmt.Errorf("SSH Include depth limit (%d) exceeded at %s", maxSSHIncludeDepth, rel))
+		return
+	}
+	lines := strings.Split(string(data), "\n")
+	for idx, line := range lines {
+		if !isSSHIncludeLine(line) {
+			continue
+		}
+		if hasSSHControlChar(line) {
+			graph.BranchErrors = append(graph.BranchErrors, fmt.Errorf("SSH Include line %s:%d contains unsafe control character", rel, idx+1))
+			continue
+		}
+		patterns, patErr := parseSSHIncludePatterns(line)
+		if patErr != nil {
+			graph.BranchErrors = append(graph.BranchErrors, fmt.Errorf("invalid SSH Include directive at %s:%d: %w", rel, idx+1, patErr))
+			continue
+		}
+		if len(patterns) == 0 {
+			graph.BranchErrors = append(graph.BranchErrors, fmt.Errorf("empty SSH Include directive at %s:%d", rel, idx+1))
+			continue
+		}
+		for _, rawPat := range patterns {
+			treePat, mapErr := mapSSHIncludePattern(sshRoot, rawPat)
+			if mapErr != nil {
+				graph.BranchErrors = append(graph.BranchErrors, fmt.Errorf("%s:%d: %w", rel, idx+1, mapErr))
+				continue
+			}
+			matchedPaths, expErr := expandSSHIncludePattern(treePat, allPaths)
+			if expErr != nil {
+				graph.BranchErrors = append(graph.BranchErrors, fmt.Errorf("%s:%d: %w", rel, idx+1, expErr))
+				continue
+			}
+			for _, matchPath := range matchedPaths {
+				graph.IncludedPaths[matchPath] = true
+				canonPath, childData, readErr := readConfinedSSHEntry(tree, sshRoot, matchPath)
+				if readErr != nil {
+					graph.BranchErrors = append(graph.BranchErrors, fmt.Errorf("%s:%d: Include %q (%s): %w", rel, idx+1, rawPat, matchPath, readErr))
+					continue
+				}
+				graph.IncludedPaths[canonPath] = true
+				if inStack[canonPath] {
+					graph.BranchErrors = append(graph.BranchErrors, fmt.Errorf("%s:%d: SSH Include cycle detected involving %s", rel, idx+1, canonPath))
+					continue
+				}
+				*visits++
+				if *visits > maxSSHIncludeVisits {
+					graph.BranchErrors = append(graph.BranchErrors, fmt.Errorf("SSH Include expansion limit (%d files) exceeded", maxSSHIncludeVisits))
+					continue
+				}
+				inStack[canonPath] = true
+				inspectSSHIncludeBranches(canonPath, childData, sshRoot, tree, allPaths, depth+1, inStack, visits, graph)
+				delete(inStack, canonPath)
+			}
+		}
+	}
+}
+
 // computeSSHRoot maps the entry config path to its virtual /etc/ssh root inside the tree.
 // If normMain lives inside a sshd_config.d/ or ssh_config.d/ drop-in directory (e.g.
 // etc/ssh/sshd_config.d/00-entry.conf), sshRoot is the parent of the .d directory so

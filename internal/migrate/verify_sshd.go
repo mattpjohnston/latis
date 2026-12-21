@@ -167,20 +167,11 @@ func verifySSHDConfigCheckAtTree(ctx context.Context, repoRoot, rel string, step
 	}
 	norm := filepath.ToSlash(safeRel)
 
-	// Read and resolve the exact committed sshd_config (and any tree-confined Include files)
-	// from headTreeSHA so sshd -T inspects only the immutable bound tree snapshot.
-	data, ok := gitutil.ShowFile(ctx, repoRoot, headTreeSHA, norm)
-	if !ok {
-		return CheckResult{
-			Name:    "latis-verify-sshd",
-			Command: "latis verify --sshd-config " + rel,
-			Passed:  false,
-			Error:   fmt.Sprintf("unable to read %s from bound tree %s", norm, gitutil.ShortSHA(headTreeSHA)),
-		}
-	}
-
+	// Resolve the exact committed sshd_config (following safe in-tree parent symlinks
+	// and tree-confined Include files) from headTreeSHA so sshd -T inspects only the
+	// immutable bound tree snapshot.
 	sshTree := gitutil.NewSSHTree(ctx, repoRoot, headTreeSHA)
-	resolved, resErr := scanner.ResolveSSHConfig(norm, data, sshTree)
+	resolved, resErr := scanner.ResolveSSHConfigFromTree(norm, sshTree)
 	if resErr != nil {
 		return CheckResult{
 			Name:    "latis-verify-sshd",

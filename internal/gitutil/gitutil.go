@@ -4,6 +4,7 @@ package gitutil
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,6 +12,12 @@ import (
 	"slices"
 	"strings"
 )
+
+// ErrTreeIO indicates a git plumbing I/O failure while reading or listing an immutable tree.
+var ErrTreeIO = errors.New("git tree I/O error")
+
+// ErrNotFound indicates a requested path does not exist in the bound immutable git tree.
+var ErrNotFound = errors.New("path not found in git tree")
 
 // Command builds an exec.Cmd for git rooted at dir with repository hooks and replace objects disabled.
 func Command(ctx context.Context, dir string, args ...string) *exec.Cmd {
@@ -68,7 +75,7 @@ func (g *SSHTree) load() error {
 	cmd := Command(g.ctx, g.repoRoot, "ls-tree", "-r", "-z", g.treeRef)
 	out, err := cmd.Output()
 	if err != nil {
-		return fmt.Errorf("git ls-tree %s: %w", ShortSHA(g.treeRef), err)
+		return fmt.Errorf("%w: git ls-tree %s: %w", ErrTreeIO, ShortSHA(g.treeRef), err)
 	}
 	g.modes = map[string]string{}
 	g.paths = nil
@@ -112,11 +119,11 @@ func (g *SSHTree) ReadEntry(rel string) ([]byte, bool, string, error) {
 	norm := strings.TrimPrefix(filepath.ToSlash(rel), "./")
 	mode, ok := g.modes[norm]
 	if !ok {
-		return nil, false, "", fmt.Errorf("file %s does not exist in git ref %s", norm, ShortSHA(g.treeRef))
+		return nil, false, "", fmt.Errorf("%w: %s in git ref %s", ErrNotFound, norm, ShortSHA(g.treeRef))
 	}
 	data, showOK := ShowFile(g.ctx, g.repoRoot, g.treeRef, norm)
 	if !showOK {
-		return nil, false, "", fmt.Errorf("unable to read %s from git ref %s", norm, ShortSHA(g.treeRef))
+		return nil, false, "", fmt.Errorf("%w: unable to read %s from git ref %s", ErrTreeIO, norm, ShortSHA(g.treeRef))
 	}
 	if mode == "120000" {
 		return nil, true, string(data), nil

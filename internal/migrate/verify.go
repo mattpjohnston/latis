@@ -3,6 +3,7 @@ package migrate
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -84,12 +85,28 @@ func validateCanonicalRuleIDs(rules []model.RuleID) ([]model.RuleID, error) {
 	return out, nil
 }
 
+func normalizeAndValidateStepRules(step *plan.Step) error {
+	canonRules, err := validateCanonicalRuleIDs(step.Rules)
+	if err != nil {
+		return err
+	}
+	step.Rules = canonRules
+	for i := range step.Findings {
+		canon, fErr := validateCanonicalRuleIDs([]model.RuleID{step.Findings[i].RuleID})
+		if fErr != nil {
+			return fmt.Errorf("finding %s: %w", step.Findings[i].File, fErr)
+		}
+		step.Findings[i].RuleID = canon[0]
+	}
+	return nil
+}
+
 func validateStepPackCompatibility(step plan.Step, pol policy.Policy) error {
 	if pol.Pack != "" && !pol.Pack.IsValid() {
 		return fmt.Errorf("invalid policy pack %q", pol.Pack)
 	}
-	if _, ruleErr := validateCanonicalRuleIDs(step.Rules); ruleErr != nil {
-		return ruleErr
+	if err := normalizeAndValidateStepRules(&step); err != nil {
+		return err
 	}
 	runPack := pol.EffectivePack()
 	needPQC, needHardening := stepRequiredPacks(step)
@@ -223,6 +240,16 @@ func verifyStepAtCommit(ctx context.Context, repoRoot string, step plan.Step, po
 }
 
 func verifyStepAtCommitWithMode(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy, baseSHA, headCommitSHA, headTreeSHA string, noExec bool) ([]CheckResult, []string, bool) {
+	if ruleErr := normalizeAndValidateStepRules(&step); ruleErr != nil {
+		return []CheckResult{{
+			Name:           "step-rules",
+			Passed:         false,
+			Outcome:        model.OutcomeFailed,
+			FailureCode:    model.FailureStepPackMismatch,
+			EvidenceMethod: model.MethodDeterministicGitTree,
+			Error:          ruleErr.Error(),
+		}}, nil, false
+	}
 	if packErr := validateStepPackCompatibility(step, pol); packErr != nil {
 		return []CheckResult{{
 			Name:           "step-pack",
@@ -346,6 +373,22 @@ func isSSHParentConfigPath(p string) bool {
 	return strings.HasPrefix(path.Base(lower), "sshd_config")
 }
 
+func isRelevantToAnySSHTarget(normParent string, targetSet map[string]bool) bool {
+	parentDir := path.Dir(normParent)
+	for f := range targetSet {
+		if parentDir == "." {
+			if strings.HasPrefix(strings.ToLower(f), "sshd_config.d/") {
+				return true
+			}
+			continue
+		}
+		if strings.HasPrefix(f, parentDir+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 func discoverSSHParentsForStep(ctx context.Context, repoRoot, headTreeSHA string, step plan.Step) ([]string, error) {
 	if step.ID != "w2-ssh-kex" && step.ID != "w3-ssh-auth" && !slices.Contains(step.Rules, policy.RuleSSHKEX) && !slices.Contains(step.Rules, policy.RuleSSHAuth) {
 		return nil, nil
@@ -377,37 +420,35 @@ func discoverSSHParentsForStep(ctx context.Context, repoRoot, headTreeSHA string
 		if !isSSHParentConfigPath(normP) || targetSet[normP] || seen[normP] {
 			continue
 		}
-		data, isSym, _, readErr := headTree.ReadEntry(normP)
-		if readErr != nil {
-			return nil, fmt.Errorf("read candidate SSH parent %s at %s: %w", normP, gitutil.ShortSHA(headTreeSHA), readErr)
-		}
-		if isSym {
-			continue
-		}
-		resolved, resErr := scanner.ResolveSSHConfig(normP, data, headTree)
-		if resErr != nil {
-			errText := resErr.Error()
-			if strings.Contains(errText, "unable to read") || strings.Contains(errText, "git ls-tree") {
-				return nil, fmt.Errorf("resolve SSH parent %s: %w", normP, resErr)
-			}
-			for f := range targetSet {
-				if strings.Contains(errText, f) {
-					seen[normP] = true
-					parents = append(parents, normP)
-					break
-				}
+		graph := scanner.InspectSSHIncludeGraph(normP, headTree)
+		if graph.ParentErr != nil {
+			if errors.Is(graph.ParentErr, gitutil.ErrTreeIO) || isRelevantToAnySSHTarget(normP, targetSet) {
+				return nil, fmt.Errorf("resolve SSH parent %s at %s: %w", normP, gitutil.ShortSHA(headTreeSHA), graph.ParentErr)
 			}
 			continue
 		}
-		included := map[string]bool{}
-		collectResolvedSSHPaths(resolved, included)
-		delete(included, normP)
+		hasIndeterminateBranch := false
+		for _, bErr := range graph.BranchErrors {
+			if errors.Is(bErr, gitutil.ErrTreeIO) {
+				return nil, fmt.Errorf("resolve SSH parent %s at %s: %w", normP, gitutil.ShortSHA(headTreeSHA), bErr)
+			}
+			if !errors.Is(bErr, gitutil.ErrNotFound) {
+				hasIndeterminateBranch = true
+			}
+		}
+		matchedTarget := false
 		for f := range targetSet {
-			if included[f] {
-				seen[normP] = true
-				parents = append(parents, normP)
+			if f == normP || f == graph.CanonicalRoot {
+				continue
+			}
+			if graph.IncludedPaths[f] {
+				matchedTarget = true
 				break
 			}
+		}
+		if matchedTarget || (hasIndeterminateBranch && isRelevantToAnySSHTarget(normP, targetSet)) {
+			seen[normP] = true
+			parents = append(parents, normP)
 		}
 	}
 	slices.Sort(parents)
