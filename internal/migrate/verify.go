@@ -432,7 +432,7 @@ func discoverSSHParentsForStep(ctx context.Context, repoRoot, baseSHA, headTreeS
 	}
 	targetSet := make(map[string]bool, len(step.Files))
 	for _, f := range step.Files {
-		norm := normalizeSSHDCheckKey(f)
+		norm := normalizeGitTreePath(f)
 		if norm != "" {
 			targetSet[norm] = true
 		}
@@ -453,22 +453,30 @@ func discoverSSHParentsForStep(ctx context.Context, repoRoot, baseSHA, headTreeS
 	}
 	baseDirs := collectTreeDirs(basePaths)
 	headDirs := collectTreeDirs(paths)
-	changedDirs := map[string]bool{}
+	createdDirs := map[string]bool{}
+	deletedDirs := map[string]bool{}
 	for d := range baseDirs {
 		if !headDirs[d] {
-			changedDirs[d] = true
+			deletedDirs[d] = true
 		}
 	}
 	for d := range headDirs {
 		if !baseDirs[d] {
-			changedDirs[d] = true
+			createdDirs[d] = true
+		}
+	}
+	var basePathSet map[string]bool
+	if len(deletedDirs) > 0 {
+		basePathSet = make(map[string]bool, len(basePaths))
+		for _, p := range basePaths {
+			basePathSet[normalizeGitTreePath(p)] = true
 		}
 	}
 
 	seen := map[string]bool{}
 	var parents []string
 	for _, p := range paths {
-		normP := normalizeSSHDCheckKey(p)
+		normP := normalizeGitTreePath(p)
 		if !isSSHParentConfigPath(normP) || targetSet[normP] || seen[normP] {
 			continue
 		}
@@ -496,7 +504,24 @@ func discoverSSHParentsForStep(ctx context.Context, repoRoot, baseSHA, headTreeS
 		}
 		if !matchedTarget {
 			for d := range graph.DirDeps {
-				if changedDirs[d] {
+				if createdDirs[d] || deletedDirs[d] {
+					matchedTarget = true
+					break
+				}
+			}
+		}
+		if !matchedTarget && len(deletedDirs) > 0 && basePathSet[normP] {
+			baseGraph := scanner.InspectSSHIncludeGraph(normP, baseTree)
+			if baseGraph.ParentErr != nil && errors.Is(baseGraph.ParentErr, gitutil.ErrTreeIO) {
+				return nil, fmt.Errorf("resolve SSH parent %s at base %s: %w", normP, gitutil.ShortSHA(baseSHA), baseGraph.ParentErr)
+			}
+			for _, bErr := range baseGraph.BranchErrors {
+				if errors.Is(bErr, gitutil.ErrTreeIO) {
+					return nil, fmt.Errorf("resolve SSH parent %s at base %s: %w", normP, gitutil.ShortSHA(baseSHA), bErr)
+				}
+			}
+			for d := range baseGraph.DirDeps {
+				if deletedDirs[d] {
 					matchedTarget = true
 					break
 				}
@@ -611,7 +636,7 @@ func collectPendingVerifyCommands(step plan.Step, extraSSHParents []string) []Ch
 	}
 	if requiresSSHVerification(step) {
 		for _, f := range step.Files {
-			norm := normalizeSSHDCheckKey(f)
+			norm := normalizeGitTreePath(f)
 			if strings.Contains(strings.ToLower(path.Base(norm)), "sshd_config") && !checkedSSHD[norm] {
 				checkedSSHD[norm] = true
 				pending("sshd-effective-config", "sshd -T -f "+norm)
@@ -717,7 +742,7 @@ func runStepVerifyCommands(ctx context.Context, repoRoot string, step plan.Step,
 	// for SSH KEX and SSH auth steps even when a custom plan omits verify_cmds.
 	if requiresSSHVerification(step) {
 		for _, f := range step.Files {
-			norm := normalizeSSHDCheckKey(f)
+			norm := normalizeGitTreePath(f)
 			if strings.Contains(strings.ToLower(path.Base(norm)), "sshd_config") && !checkedSSHD[norm] {
 				checkedSSHD[norm] = true
 				record(verifySSHDConfigCheckAtTree(ctx, repoRoot, norm, step, pol, headTreeSHA))

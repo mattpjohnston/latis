@@ -2033,3 +2033,157 @@ func TestRunVerifyStepLoop11LiteralFileAliasBracketRootAndDirActivation(t *testi
 		}
 	}
 }
+
+func TestRunVerifyStepLoop12WhitespaceWildcardBackupsAndDirDeletion(t *testing.T) {
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol.Pack = model.PackPQC
+	gitRun := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Latis Test",
+			"GIT_AUTHOR_EMAIL=test@latis.invalid",
+			"GIT_COMMITTER_NAME=Latis Test",
+			"GIT_COMMITTER_EMAIL=test@latis.invalid",
+		)
+		if out, cErr := cmd.CombinedOutput(); cErr != nil {
+			t.Fatalf("git %v: %v\n%s", args, cErr, string(out))
+		}
+	}
+	hasInvalidDirectiveErr := func(checks []migrate.CheckResult) bool {
+		for _, chk := range checks {
+			if strings.Contains(chk.Error, "InvalidDirective") || strings.Contains(chk.Error, "Bad configuration option") {
+				return true
+			}
+		}
+		return false
+	}
+
+	// B11.1a: Wildcard directory alias ending in trailing whitespace must be discovered.
+	wsWildDir := initTestGitRepo(t, map[string]string{
+		"ssh/sshd_config":      "Include act*/*.conf\n",
+		"ssh/profiles/10.conf": "KexAlgorithms mlkem768x25519-sha256\nInvalidDirective yes\n",
+	})
+	gitRun(wsWildDir, "checkout", "-b", "add-ws-wild")
+	if sErr := os.Symlink("profiles", filepath.Join(wsWildDir, "ssh", "active ")); sErr != nil {
+		t.Fatal(sErr)
+	}
+	gitRun(wsWildDir, "add", "ssh/active ")
+	gitRun(wsWildDir, "commit", "-m", "add trailing-space directory alias")
+	wwPassive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: wsWildDir, Policy: pol, BaseRef: "main", HeadRef: "add-ws-wild",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: true,
+	})
+	if err != nil || wwPassive.Verdict != model.VerifyVerdictReviewRequired {
+		t.Fatalf("B11.1a passive expected review_required, err=%v rep=%+v", err, wwPassive)
+	}
+	wwActive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: wsWildDir, Policy: pol, BaseRef: "main", HeadRef: "add-ws-wild",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
+	})
+	if err != nil || wwActive.Verdict != model.VerifyVerdictFailed || !hasInvalidDirectiveErr(wwActive.Checks) {
+		t.Fatalf("B11.1a active expected InvalidDirective failure, err=%v rep=%+v", err, wwActive)
+	}
+
+	// B11.1b: Quoted literal directory symlink ending in trailing whitespace pointing to a regular file must be discovered.
+	wsLitDir := initTestGitRepo(t, map[string]string{
+		"ssh/sshd_config": "Include \"active /*.conf\"\n",
+		"ssh/notes":       "# regular file\n",
+	})
+	gitRun(wsLitDir, "checkout", "-b", "add-ws-lit")
+	if sErr := os.Symlink("notes", filepath.Join(wsLitDir, "ssh", "active ")); sErr != nil {
+		t.Fatal(sErr)
+	}
+	gitRun(wsLitDir, "add", "ssh/active ")
+	gitRun(wsLitDir, "commit", "-m", "add trailing-space file symlink")
+	wlPassive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: wsLitDir, Policy: pol, BaseRef: "main", HeadRef: "add-ws-lit",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: true,
+	})
+	if err != nil || wlPassive.Verdict != model.VerifyVerdictReviewRequired {
+		t.Fatalf("B11.1b passive expected review_required, err=%v rep=%+v", err, wlPassive)
+	}
+	wlActive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: wsLitDir, Policy: pol, BaseRef: "main", HeadRef: "add-ws-lit",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
+	})
+	if err != nil || wlActive.Verdict != model.VerifyVerdictFailed {
+		t.Fatalf("B11.1b active expected failed, err=%v rep=%+v", err, wlActive)
+	}
+
+	// B11.2: Creating an unrelated sibling directory (ssh/archive/keep) must not trigger backup ssh/sshd_config.old.
+	bkWildDir := initTestGitRepo(t, map[string]string{
+		"ssh/sshd_config":      "KexAlgorithms mlkem768x25519-sha256\n",
+		"ssh/sshd_config.old":  "Include */10.conf\n",
+		"ssh/profiles/10.conf": "KexAlgorithms mlkem768x25519-sha256\nInvalidDirective yes\n",
+	})
+	commitFile(t, bkWildDir, "add-unrelated-archive", "ssh/archive/keep", "# unrelated\n", "create unrelated archive directory")
+	bwPassive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: bkWildDir, Policy: pol, BaseRef: "main", HeadRef: "add-unrelated-archive",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: true,
+	})
+	if err != nil || bwPassive.Verdict != model.VerifyVerdictPassed {
+		t.Fatalf("B11.2 passive expected passed without scheduling sshd_config.old, err=%v rep=%+v", err, bwPassive)
+	}
+	bwActive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: bkWildDir, Policy: pol, BaseRef: "main", HeadRef: "add-unrelated-archive",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
+	})
+	if err != nil || bwActive.Verdict != model.VerifyVerdictPassed {
+		t.Fatalf("B11.2 active expected passed without scheduling sshd_config.old, err=%v rep=%+v", err, bwActive)
+	}
+	for _, chk := range append(bwPassive.Checks, bwActive.Checks...) {
+		if strings.Contains(chk.Command, "sshd_config.old") {
+			t.Fatalf("B11.2 unexpected sshd_config.old verification: %+v", chk)
+		}
+	}
+
+	// N11.2: Deleting ssh/archive/keep must still schedule ssh/sshd_config for wildcard arch*/../profiles/10.conf.
+	delWildDir := initTestGitRepo(t, map[string]string{
+		"ssh/sshd_config":      "Include arch*/../profiles/10.conf\n",
+		"ssh/archive/keep":     "# exists in base\n",
+		"ssh/profiles/10.conf": "KexAlgorithms mlkem768x25519-sha256\n",
+	})
+	gitRun(delWildDir, "checkout", "-b", "del-archive")
+	gitRun(delWildDir, "rm", "ssh/archive/keep")
+	if wErr := os.WriteFile(filepath.Join(delWildDir, "ssh", "unrelated.txt"), []byte("ok\n"), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+	gitRun(delWildDir, "add", "ssh/unrelated.txt")
+	gitRun(delWildDir, "commit", "-m", "delete archive/keep and add unrelated file")
+	dwPassive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: delWildDir, Policy: pol, BaseRef: "main", HeadRef: "del-archive",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: true,
+	})
+	if err != nil {
+		t.Fatalf("N11.2 passive err: %v", err)
+	}
+	sawDWPassive := false
+	for _, chk := range dwPassive.Checks {
+		if chk.Name == "sshd-effective-config" && strings.Contains(chk.Command, "ssh/sshd_config") {
+			sawDWPassive = true
+		}
+	}
+	if !sawDWPassive {
+		t.Fatalf("N11.2 passive expected sshd-effective-config for ssh/sshd_config, got %+v", dwPassive.Checks)
+	}
+	dwActive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: delWildDir, Policy: pol, BaseRef: "main", HeadRef: "del-archive",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
+	})
+	if err != nil {
+		t.Fatalf("N11.2 active err: %v", err)
+	}
+	sawDWActive := false
+	for _, chk := range dwActive.Checks {
+		if chk.Name == "latis-verify-sshd" && strings.Contains(chk.Command, "ssh/sshd_config") && !chk.Passed {
+			sawDWActive = true
+		}
+	}
+	if !sawDWActive {
+		t.Fatalf("N11.2 active expected failing latis-verify-sshd for ssh/sshd_config, got %+v", dwActive.Checks)
+	}
+}

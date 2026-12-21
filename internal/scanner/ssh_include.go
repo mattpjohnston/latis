@@ -283,6 +283,12 @@ func inspectSSHIncludeBranches(
 			if graph.Incomplete {
 				return
 			}
+			if *visits >= maxSSHIncludeVisits {
+				graph.Incomplete = true
+				graph.Indeterminate = true
+				graph.BranchErrors = append(graph.BranchErrors, fmt.Errorf("SSH Include expansion limit (%d files) exceeded", maxSSHIncludeVisits))
+				return
+			}
 			relPat, mapErr := mapSSHIncludePattern(rawPat)
 			if mapErr != nil {
 				graph.Indeterminate = true
@@ -290,14 +296,6 @@ func inspectSSHIncludeBranches(
 				continue
 			}
 			matchedPaths, expTraversed, expDirs, expErr := expandSSHIncludePattern(tree, sshRoot, relPat, treeIdx)
-			if expErr == nil && len(matchedPaths) > 0 && *visits >= maxSSHIncludeVisits {
-				if !graph.Incomplete {
-					graph.Incomplete = true
-					graph.Indeterminate = true
-					graph.BranchErrors = append(graph.BranchErrors, fmt.Errorf("SSH Include expansion limit (%d files) exceeded", maxSSHIncludeVisits))
-				}
-				return
-			}
 			for _, p := range expTraversed {
 				graph.IncludedPaths[p] = true
 			}
@@ -714,21 +712,25 @@ func expandSSHIncludePattern(tree SSHFileTree, sshRoot, relPat string, idx sshTr
 	// Preserve ordered logical matches without canonical deduplication so Include
 	// precedence and the per-expansion visit budget match OpenSSH; leaf symlinks
 	// are validated once by readConfinedSSHEntry with cumulative hop accounting.
+	// Track directory and wildcard-alias deps per branch so dead sibling branches
+	// do not promote unrelated existing directories into dirDeps.
 	var matches []string
 	var traversed []string
 	var dirDeps []string
-	var expandGlob func(physDir, logDir string, remSegs []string, hops int) error
-	expandGlob = func(physDir, logDir string, remSegs []string, hops int) error {
+	var expandGlob func(physDir, logDir string, remSegs []string, hops int, branchDirs, branchTraversed []string) error
+	expandGlob = func(physDir, logDir string, remSegs []string, hops int, branchDirs, branchTraversed []string) error {
 		if len(matches) > maxSSHIncludeVisits || len(remSegs) == 0 {
 			return nil
 		}
 		seg := remSegs[0]
 		rest := remSegs[1:]
 		if seg == "" || seg == "." {
-			return expandGlob(physDir, logDir, rest, hops)
+			return expandGlob(physDir, logDir, rest, hops, branchDirs, branchTraversed)
 		}
 		if seg == ".." {
 			if physDir == "" {
+				dirDeps = append(dirDeps, branchDirs...)
+				traversed = append(traversed, branchTraversed...)
 				return fmt.Errorf("SSH Include glob %q escapes verified tree", patLabel)
 			}
 			parent := path.Dir(physDir)
@@ -736,9 +738,11 @@ func expandSSHIncludePattern(tree SSHFileTree, sshRoot, relPat string, idx sshTr
 				parent = ""
 			}
 			if !isWithinOrEqualSSHRoot(sshRoot, parent) {
+				dirDeps = append(dirDeps, branchDirs...)
+				traversed = append(traversed, branchTraversed...)
 				return fmt.Errorf("SSH Include glob %q escapes SSH config root %q", patLabel, sshRoot)
 			}
-			return expandGlob(parent, joinLogical(logDir, ".."), rest, hops)
+			return expandGlob(parent, joinLogical(logDir, ".."), rest, hops, branchDirs, branchTraversed)
 		}
 		if !strings.ContainsAny(seg, "*?[") {
 			physNext := joinLogical(physDir, seg)
@@ -746,26 +750,29 @@ func expandSSHIncludePattern(tree SSHFileTree, sshRoot, relPat string, idx sshTr
 			if len(rest) == 0 {
 				if idx.paths[physNext] && isWithinSSHRoot(sshRoot, physNext) {
 					matches = append(matches, logNext)
+					dirDeps = append(dirDeps, branchDirs...)
+					traversed = append(traversed, branchTraversed...)
 				}
 				return nil
 			}
 			if idx.dirs[physNext] {
-				dirDeps = append(dirDeps, physNext)
-				return expandGlob(physNext, logNext, rest, hops)
+				nextDirs := append(slices.Clip(branchDirs), physNext)
+				return expandGlob(physNext, logNext, rest, hops, nextDirs, branchTraversed)
 			}
 			if idx.paths[physNext] {
 				targetDir, nextHops, linkTraversed, linkDirs, err := resolveConfinedDirSymlink(tree, sshRoot, physNext, idx, hops)
 				traversed = append(traversed, linkTraversed...)
-				if err == nil || !errors.Is(err, errSSHNotDirectory) {
-					dirDeps = append(dirDeps, linkDirs...)
-				}
 				if err != nil {
 					if errors.Is(err, errSSHNotDirectory) {
 						return nil
 					}
+					dirDeps = append(dirDeps, branchDirs...)
+					dirDeps = append(dirDeps, linkDirs...)
+					traversed = append(traversed, branchTraversed...)
 					return err
 				}
-				return expandGlob(targetDir, logNext, rest, nextHops)
+				nextDirs := append(slices.Clip(branchDirs), linkDirs...)
+				return expandGlob(targetDir, logNext, rest, nextHops, nextDirs, branchTraversed)
 			}
 			dirDeps = append(dirDeps, physNext)
 			return nil
@@ -800,12 +807,14 @@ func expandSSHIncludePattern(tree SSHFileTree, sshRoot, relPat string, idx sshTr
 			if len(rest) == 0 {
 				if idx.paths[physNext] && isWithinSSHRoot(sshRoot, physNext) {
 					matches = append(matches, logNext)
+					dirDeps = append(dirDeps, branchDirs...)
+					traversed = append(traversed, branchTraversed...)
 				}
 				continue
 			}
 			if idx.dirs[physNext] {
-				dirDeps = append(dirDeps, physNext)
-				if err := expandGlob(physNext, logNext, rest, hops); err != nil {
+				nextDirs := append(slices.Clip(branchDirs), physNext)
+				if err := expandGlob(physNext, logNext, rest, hops, nextDirs, branchTraversed); err != nil {
 					return err
 				}
 			} else if idx.paths[physNext] {
@@ -814,13 +823,15 @@ func expandSSHIncludePattern(tree SSHFileTree, sshRoot, relPat string, idx sshTr
 					if errors.Is(err, errSSHNotDirectory) {
 						continue
 					}
-					traversed = append(traversed, linkTraversed...)
+					dirDeps = append(dirDeps, branchDirs...)
 					dirDeps = append(dirDeps, linkDirs...)
+					traversed = append(traversed, branchTraversed...)
+					traversed = append(traversed, linkTraversed...)
 					return err
 				}
-				traversed = append(traversed, linkTraversed...)
-				dirDeps = append(dirDeps, linkDirs...)
-				if err := expandGlob(targetDir, logNext, rest, nextHops); err != nil {
+				nextDirs := append(slices.Clip(branchDirs), linkDirs...)
+				nextTraversed := append(slices.Clip(branchTraversed), linkTraversed...)
+				if err := expandGlob(targetDir, logNext, rest, nextHops, nextDirs, nextTraversed); err != nil {
 					return err
 				}
 			}
@@ -828,7 +839,7 @@ func expandSSHIncludePattern(tree SSHFileTree, sshRoot, relPat string, idx sshTr
 		return nil
 	}
 
-	if err := expandGlob(rootDir, rootDir, strings.Split(relPat, "/"), 0); err != nil {
+	if err := expandGlob(rootDir, rootDir, strings.Split(relPat, "/"), 0, nil, nil); err != nil {
 		return nil, traversed, dirDeps, err
 	}
 	if len(matches) == 0 {

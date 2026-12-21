@@ -41,6 +41,32 @@ func normalizeSSHDCheckKey(rel string) string {
 	return path.Clean(filepath.ToSlash(strings.TrimSpace(rel)))
 }
 
+// sanitizeGitTreePath validates an immutable Git tree path without trimming
+// leading or trailing whitespace so filenames ending in spaces keep exact identity.
+func sanitizeGitTreePath(raw string) (string, error) {
+	if raw == "" {
+		return "", fmt.Errorf("path is required")
+	}
+	if strings.HasPrefix(raw, "/") || filepath.IsAbs(raw) {
+		return "", fmt.Errorf("absolute path %q is not allowed", raw)
+	}
+	cleaned := path.Clean(strings.ReplaceAll(raw, "\\", "/"))
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return "", fmt.Errorf("path %q escapes repository root", raw)
+	}
+	if cleaned == ".git" || strings.HasPrefix(cleaned, ".git/") {
+		return "", fmt.Errorf("modifying .git path %q is not allowed", raw)
+	}
+	return cleaned, nil
+}
+
+func normalizeGitTreePath(rel string) string {
+	if safe, err := sanitizeGitTreePath(rel); err == nil {
+		return safe
+	}
+	return strings.TrimPrefix(path.Clean(filepath.ToSlash(rel)), "./")
+}
+
 func parseLatisVerifyCmd(cmdStr string) []latisVerifyAction {
 	fields, parseErr := splitCommandArgs(cmdStr)
 	if parseErr != nil {
@@ -156,7 +182,7 @@ func runLatisVerifyCmd(ctx context.Context, repoRoot, cmdStr string, step plan.S
 }
 
 func verifySSHDConfigCheckAtTree(ctx context.Context, repoRoot, rel string, step plan.Step, pol policy.Policy, headTreeSHA string) CheckResult {
-	safeRel, relErr := sanitizeRepoRelPath(rel)
+	norm, relErr := sanitizeGitTreePath(rel)
 	if relErr != nil {
 		return CheckResult{
 			Name:    "latis-verify-sshd",
@@ -165,7 +191,6 @@ func verifySSHDConfigCheckAtTree(ctx context.Context, repoRoot, rel string, step
 			Error:   relErr.Error(),
 		}
 	}
-	norm := filepath.ToSlash(safeRel)
 
 	// Resolve the exact committed sshd_config (following safe in-tree parent symlinks
 	// and tree-confined Include files) from headTreeSHA so sshd -T inspects only the

@@ -541,3 +541,128 @@ func TestInspectSSHIncludeGraphLoop11DirDepsRootGlobsAndBudget(t *testing.T) {
 		}
 	})
 }
+
+type countingSymlinkMemSSHTree struct {
+	files map[string][]byte
+	links map[string]string
+	reads int
+}
+
+func (c *countingSymlinkMemSSHTree) ListPaths() ([]string, error) {
+	out := make([]string, 0, len(c.files)+len(c.links))
+	for p := range c.files {
+		out = append(out, p)
+	}
+	for p := range c.links {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func (c *countingSymlinkMemSSHTree) ReadEntry(rel string) ([]byte, bool, string, error) {
+	c.reads++
+	if target, ok := c.links[rel]; ok {
+		return nil, true, target, nil
+	}
+	if b, ok := c.files[rel]; ok {
+		return b, false, "", nil
+	}
+	return nil, false, "", os.ErrNotExist
+}
+
+func TestInspectSSHIncludeGraphLoop12BranchDepsAndBudgetReads(t *testing.T) {
+	t.Run("B11.2 dead sibling wildcard branch does not pollute DirDeps", func(t *testing.T) {
+		tree := &symlinkMemSSHTree{
+			files: map[string][]byte{
+				"ssh/sshd_config.old":  []byte("Include */10.conf\n"),
+				"ssh/profiles/10.conf": []byte("KexAlgorithms mlkem768x25519-sha256\n"),
+				"ssh/archive/keep":     []byte("# unrelated dir\n"),
+			},
+		}
+		graph := scanner.InspectSSHIncludeGraph("ssh/sshd_config.old", tree)
+		if graph.Indeterminate || len(graph.BranchErrors) != 0 {
+			t.Fatalf("unexpected graph errors: indeterminate=%v errs=%+v", graph.Indeterminate, graph.BranchErrors)
+		}
+		if !graph.DirDeps["ssh/profiles"] {
+			t.Fatalf("expected matching ssh/profiles in DirDeps, got %+v", graph.DirDeps)
+		}
+		if graph.DirDeps["ssh/archive"] {
+			t.Fatalf("expected non-matching sibling ssh/archive excluded from DirDeps, got %+v", graph.DirDeps)
+		}
+	})
+
+	t.Run("N11.1 stops before expanding or reading any pattern after 256 visits", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			extraLine   string
+			alias       string
+			target      string
+			wantLimit   bool
+			extraFile   string
+			checkAbsent string
+		}{
+			{
+				name:      "exactly 256 visits without extra pattern",
+				wantLimit: false,
+			},
+			{
+				name:        "successful alias glob after 256 visits",
+				extraLine:   "Include alias*/*.conf\n",
+				alias:       "ssh/alias",
+				target:      "profiles",
+				extraFile:   "ssh/profiles/10.conf",
+				wantLimit:   true,
+				checkAbsent: "ssh/alias",
+			},
+			{
+				name:        "unmatched alias glob after 256 visits",
+				extraLine:   "Include empty*/*.conf\n",
+				alias:       "ssh/empty",
+				target:      "empty_dir",
+				extraFile:   "ssh/empty_dir/keep.txt",
+				wantLimit:   true,
+				checkAbsent: "ssh/empty",
+			},
+			{
+				name:        "dangling alias glob after 256 visits",
+				extraLine:   "Include bad*/*.conf\n",
+				alias:       "ssh/bad",
+				target:      "missing",
+				wantLimit:   true,
+				checkAbsent: "ssh/bad",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var cfg strings.Builder
+				files := make(map[string][]byte, 259)
+				for i := 1; i <= 256; i++ {
+					name := fmt.Sprintf("lit/%03d.conf", i)
+					fmt.Fprintf(&cfg, "Include %s\n", name)
+					files["ssh/"+name] = []byte("KexAlgorithms mlkem768x25519-sha256\n")
+				}
+				cfg.WriteString(tc.extraLine)
+				files["ssh/sshd_config"] = []byte(cfg.String())
+				if tc.extraFile != "" {
+					files[tc.extraFile] = []byte("KexAlgorithms mlkem768x25519-sha256\n")
+				}
+				links := map[string]string{}
+				if tc.alias != "" {
+					links[tc.alias] = tc.target
+				}
+				tree := &countingSymlinkMemSSHTree{files: files, links: links}
+				graph := scanner.InspectSSHIncludeGraph("ssh/sshd_config", tree)
+				if graph.Incomplete != tc.wantLimit || graph.Indeterminate != tc.wantLimit {
+					t.Fatalf("expected Incomplete=%v Indeterminate=%v, got %+v", tc.wantLimit, tc.wantLimit, graph)
+				}
+				if tree.reads != 257 {
+					t.Fatalf("expected exactly 257 ReadEntry calls, got %d", tree.reads)
+				}
+				if tc.checkAbsent != "" && graph.IncludedPaths[tc.checkAbsent] {
+					t.Fatalf("expected %s NOT recorded after visit budget exhausted", tc.checkAbsent)
+				}
+			})
+		}
+	})
+}
