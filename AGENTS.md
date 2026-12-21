@@ -9,7 +9,7 @@ This repository pushes invariants into deterministic tooling first, reserving pr
 Run `./scripts/install-hooks` once per clone to wire `.githooks/pre-commit` (`./scripts/verify --fast`).
 
 1. **Codebase shape**: Branded domain types and enum validators live in `internal/model/` (`IsValid()`, `ValidateInvariants()`). Use AST codemods (`gofmt -r`, `go fix`) for repo-wide mechanical rewrites instead of find-and-replace. Delete dead code rather than deprecating internal APIs.
-2. **Static analysis & architecture boundaries**: `.golangci.yml` (`depguard`, `unused`, `forbidigo`, `exhaustive`, `gosec`) and `internal/governance/arch_test.go` enforce the acyclic package DAG, zero CGO, verified permissive dependency allowlist, zero library stdout/exit side effects, rule catalog completeness, policy/prose separation, and zero dead internal exports.
+2. **Static analysis & architecture boundaries**: `.golangci.yml` (`depguard`, `unused`, `forbidigo`, `exhaustive`, `gosec`) and `internal/governance/` enforce the acyclic package DAG, zero CGO, verified permissive dependency allowlist, zero library stdout/exit side effects, rule catalog completeness, policy/prose separation, zero dead internal exports, and shrink-only baselines against review-round test names and duplicate function bodies.
 3. **Behavioral, property, fuzz, differential, contract & mutation tests**:
    - Integration & E2E: `cmd/latis/main_test.go`, `internal/bench/` (`./scripts/bench`).
    - Golden snapshots & open-format contracts: `internal/output/{golden,contract}_test.go` (CycloneDX 1.7 CBOM, SARIF 2.1.0, PR Markdown, plan Markdown).
