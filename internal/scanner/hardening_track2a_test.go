@@ -187,3 +187,108 @@ func TestInspectSSHIncludeGraphStopsAtVisitBudget(t *testing.T) {
 		t.Fatalf("expected strictly bounded reads/paths <= 257, got reads=%d included=%d", tree.reads, len(graph.IncludedPaths))
 	}
 }
+
+type symlinkMemSSHTree struct {
+	files map[string][]byte
+	links map[string]string
+}
+
+func (s *symlinkMemSSHTree) ListPaths() ([]string, error) {
+	out := make([]string, 0, len(s.files)+len(s.links))
+	for p := range s.files {
+		out = append(out, p)
+	}
+	for p := range s.links {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func (s *symlinkMemSSHTree) ReadEntry(rel string) ([]byte, bool, string, error) {
+	if target, ok := s.links[rel]; ok {
+		return nil, true, target, nil
+	}
+	if b, ok := s.files[rel]; ok {
+		return b, false, "", nil
+	}
+	return nil, false, "", os.ErrNotExist
+}
+
+func TestInspectSSHIncludeGraphLoop9SymlinkSemantics(t *testing.T) {
+	t.Run("B8.3b repeated symlink targets hit visit budget", func(t *testing.T) {
+		tree := &symlinkMemSSHTree{
+			files: map[string][]byte{
+				"ssh/sshd_config": []byte("Include */10.conf\n"),
+				"ssh/shared.conf": []byte("KexAlgorithms mlkem768x25519-sha256\n"),
+			},
+			links: make(map[string]string, 257),
+		}
+		for i := 1; i <= 257; i++ {
+			tree.links[fmt.Sprintf("ssh/dir%03d/10.conf", i)] = "../shared.conf"
+		}
+		graph := scanner.InspectSSHIncludeGraph("ssh/sshd_config", tree)
+		if !graph.Incomplete || !graph.Indeterminate {
+			t.Fatalf("expected Incomplete=true and Indeterminate=true, got %+v", graph)
+		}
+		if len(graph.BranchErrors) != 1 || !strings.Contains(graph.BranchErrors[0].Error(), "expansion limit") {
+			t.Fatalf("expected 1 expansion-limit error, got %+v", graph.BranchErrors)
+		}
+		if _, err := scanner.ResolveSSHConfigFromTree("ssh/sshd_config", tree); err == nil || !strings.Contains(err.Error(), "expansion limit") {
+			t.Fatalf("expected ResolveSSHConfigFromTree expansion limit error, got %v", err)
+		}
+	})
+
+	t.Run("B8.2 symlink targets with brackets stay literal", func(t *testing.T) {
+		tree := &symlinkMemSSHTree{
+			files: map[string][]byte{
+				"ssh/sshd_config":         []byte("Include active/*.conf\nInclude other/10.conf\n"),
+				"ssh/profiles[1]/10.conf": []byte("KexAlgorithms mlkem768x25519-sha256\n"),
+				"ssh/profiles[1]/a.conf":  []byte("KexAlgorithms mlkem768x25519-sha256\n"),
+				"ssh/profiles1/10.conf":   []byte("KexAlgorithms curve25519-sha256\n"),
+				"ssh/profiles1/a.conf":    []byte("KexAlgorithms curve25519-sha256\n"),
+			},
+			links: map[string]string{
+				"ssh/active":        "profiles[1]",
+				"ssh/other/10.conf": "../profiles[1]/a.conf",
+			},
+		}
+		graph := scanner.InspectSSHIncludeGraph("ssh/sshd_config", tree)
+		if graph.Indeterminate || len(graph.BranchErrors) != 0 {
+			t.Fatalf("unexpected graph errors: indeterminate=%v errs=%+v", graph.Indeterminate, graph.BranchErrors)
+		}
+		if !graph.IncludedPaths["ssh/profiles[1]/10.conf"] || !graph.IncludedPaths["ssh/profiles[1]/a.conf"] {
+			t.Fatalf("expected literal bracket targets recorded, got %+v", graph.IncludedPaths)
+		}
+		if graph.IncludedPaths["ssh/profiles1/10.conf"] || graph.IncludedPaths["ssh/profiles1/a.conf"] {
+			t.Fatalf("unexpected glob expansion of symlink target into profiles1: %+v", graph.IncludedPaths)
+		}
+	})
+
+	t.Run("B8.4 cumulative dir and leaf hops fail at 17", func(t *testing.T) {
+		tree := &symlinkMemSSHTree{
+			files: map[string][]byte{
+				"ssh/sshd_config": []byte("Include active/*.conf\n"),
+				"ssh/base.conf":   []byte("KexAlgorithms mlkem768x25519-sha256\n"),
+			},
+			links: map[string]string{
+				"ssh/active": "profiles",
+			},
+		}
+		prev := "../base.conf"
+		for i := 15; i >= 1; i-- {
+			name := fmt.Sprintf("link%d", i)
+			tree.links["ssh/profiles/"+name] = prev
+			prev = name
+		}
+		tree.links["ssh/profiles/10.conf"] = prev
+
+		graph := scanner.InspectSSHIncludeGraph("ssh/sshd_config", tree)
+		if !graph.Indeterminate || len(graph.BranchErrors) == 0 || !strings.Contains(strings.ToLower(graph.BranchErrors[0].Error()), "symlink loop or depth exceeded") {
+			t.Fatalf("expected indeterminate symlink depth error, got %+v", graph)
+		}
+		if _, err := scanner.ResolveSSHConfigFromTree("ssh/sshd_config", tree); err == nil || !strings.Contains(strings.ToLower(err.Error()), "symlink loop or depth exceeded") {
+			t.Fatalf("expected ResolveSSHConfigFromTree symlink depth error, got %v", err)
+		}
+	})
+}
