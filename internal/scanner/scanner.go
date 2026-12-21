@@ -262,6 +262,8 @@ func evaluateFilesWithAuditState(
 	seenFinding := make(map[findingKey]bool, len(allFindings))
 	active := []model.Finding{}
 	activeByFile := map[string]int{}
+	activeHardeningByFile := map[string]int{}
+	hardeningRules := hardeningRuleIDSet()
 	var (
 		exemptedCount  int
 		testSuppressed int
@@ -290,6 +292,9 @@ func evaluateFilesWithAuditState(
 		}
 		auditLedger.ApplyFindingState(&f)
 		activeByFile[f.File]++
+		if hardeningRules[f.RuleID] {
+			activeHardeningByFile[f.File]++
+		}
 		active = append(active, f)
 	}
 
@@ -338,19 +343,68 @@ func evaluateFilesWithAuditState(
 		}
 	}
 
+	var hardeningControls map[string][]string
+	if runHardening {
+		for _, fp := range postures {
+			if isTestPath(fp.File) || activeHardeningByFile[fp.File] > 0 {
+				continue
+			}
+			keys := collectSortedHardeningControlKeys(fp.Hardening)
+			if len(keys) == 0 {
+				continue
+			}
+			if hardeningControls == nil {
+				hardeningControls = make(map[string][]string)
+			}
+			hardeningControls[fp.File] = keys
+		}
+	}
+
 	return &model.ScanResult{
-		Repo:           repoLabel,
-		Policy:         policyName,
-		Pack:           pack,
-		FilesScanned:   len(paths) - auditSkipped,
-		CertsInspected: certsInspected,
-		ActiveFindings: active,
-		ExemptedCount:  exemptedCount,
-		TestSuppressed: testSuppressed,
-		FeedbackMuted:  feedbackMuted,
-		AuditSkipped:   auditSkipped,
-		Assets:         assets,
+		Repo:              repoLabel,
+		Policy:            policyName,
+		Pack:              pack,
+		FilesScanned:      len(paths) - auditSkipped,
+		CertsInspected:    certsInspected,
+		ActiveFindings:    active,
+		ExemptedCount:     exemptedCount,
+		TestSuppressed:    testSuppressed,
+		FeedbackMuted:     feedbackMuted,
+		AuditSkipped:      auditSkipped,
+		Assets:            assets,
+		HardeningControls: hardeningControls,
 	}, fileRecords
+}
+
+func hardeningRuleIDSet() map[model.RuleID]bool {
+	rules := policy.Rules()
+	set := make(map[model.RuleID]bool, len(rules))
+	for _, r := range rules {
+		if r.Pack == model.PackHardening {
+			set[r.ID] = true
+		}
+	}
+	return set
+}
+
+func collectSortedHardeningControlKeys(hs model.HardeningState) []string {
+	total := len(hs.WAFControls) + len(hs.AuthControls) + len(hs.APISchemaControls)
+	if total == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, total)
+	out := make([]string, 0, total)
+	for _, group := range [][]string{hs.WAFControls, hs.AuthControls, hs.APISchemaControls} {
+		for _, k := range group {
+			if k == "" || seen[k] {
+				continue
+			}
+			seen[k] = true
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // ScanFileBytes evaluates a single file's contents in memory (shared by EvaluateFiles and diffgate).
@@ -481,10 +535,12 @@ func ShouldScanPath(rel string) bool {
 	return false
 }
 
-func isTestPath(rel string) bool {
-	lower := strings.ToLower(filepath.ToSlash(rel))
+// IsTestPath reports whether rel lies within a conventional test or testdata path.
+func IsTestPath(rel string) bool {
+	lower := strings.ToLower(strings.TrimPrefix(filepath.ToSlash(rel), "./"))
 	return strings.HasPrefix(lower, "test/") ||
 		strings.HasPrefix(lower, "tests/") ||
+		strings.HasPrefix(lower, "testdata/") ||
 		strings.Contains(lower, "/test/") ||
 		strings.Contains(lower, "/tests/") ||
 		strings.Contains(lower, "/testdata/") ||
@@ -492,6 +548,10 @@ func isTestPath(rel string) bool {
 		strings.HasSuffix(lower, "_test.go") ||
 		strings.HasSuffix(lower, ".test.ts") ||
 		strings.HasSuffix(lower, ".spec.ts")
+}
+
+func isTestPath(rel string) bool {
+	return IsTestPath(rel)
 }
 
 func hasInlineExemption(line string) (bool, string) {

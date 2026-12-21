@@ -514,3 +514,77 @@ func TestInitQuotesLatisVersionAndValidatesLeadingChar(t *testing.T) {
 		}
 	}
 }
+
+func TestInitHooksAndPackAwareReviewers(t *testing.T) {
+	dir := t.TempDir()
+
+	written, err := adapters.InitWithOptions(dir, "codex", adapters.InitOptions{
+		Pack:  "hardening",
+		Hooks: true,
+	})
+	if err != nil {
+		t.Fatalf("InitWithOptions(hooks): %v", err)
+	}
+	seen := map[string]bool{}
+	for _, rel := range written {
+		seen[rel] = true
+	}
+	for _, want := range []string{".latis/hooks/pre-commit-verify.sh", ".latis/mcp.example.json", ".mcp.json"} {
+		if !seen[want] {
+			t.Fatalf("expected %s in written files, got %v", want, written)
+		}
+	}
+
+	hookInfo, err := os.Stat(filepath.Join(dir, ".latis", "hooks", "pre-commit-verify.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hookInfo.Mode().Perm()&0o100 == 0 {
+		t.Fatalf("expected executable pre-commit-verify.sh, got mode %v", hookInfo.Mode())
+	}
+	hookBody, _ := os.ReadFile(filepath.Join(dir, ".latis", "hooks", "pre-commit-verify.sh"))
+	if !strings.Contains(string(hookBody), "--pack hardening") || strings.Contains(string(hookBody), "__LATIS_") {
+		t.Fatalf("unexpected hook contents:\n%s", string(hookBody))
+	}
+	mcpBody, _ := os.ReadFile(filepath.Join(dir, ".mcp.json"))
+	if !strings.Contains(string(mcpBody), `"hardening"`) || strings.Contains(string(mcpBody), "__LATIS_") {
+		t.Fatalf("unexpected .mcp.json contents:\n%s", string(mcpBody))
+	}
+
+	// Pre-existing .mcp.json must NEVER be overwritten.
+	customMCP := `{"mcpServers":{"custom":{"command":"echo"}}}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, ".mcp.json"), []byte(customMCP), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adapters.InitWithOptions(dir, "claude", adapters.InitOptions{Pack: "all", Hooks: true}); err != nil {
+		t.Fatalf("second InitWithOptions(hooks): %v", err)
+	}
+	afterMCP, _ := os.ReadFile(filepath.Join(dir, ".mcp.json"))
+	if string(afterMCP) != customMCP {
+		t.Fatalf("InitWithOptions overwrote pre-existing .mcp.json:\n%s", string(afterMCP))
+	}
+
+	// Reviewer templates must substitute pack-specific diff flags cleanly.
+	for _, tc := range []struct {
+		target string
+		file   string
+	}{
+		{"claude", ".claude/agents/pqc-reviewer.md"},
+		{"codex", ".codex/pqc-review.md"},
+		{"grok-build", ".grok_build/SECURITY_REVIEW.md"},
+		{"copilot", ".github/agents/pqc-reviewer.agent.md"},
+	} {
+		tmp := t.TempDir()
+		if _, err := adapters.InitForPack(tmp, tc.target, "hardening"); err != nil {
+			t.Fatalf("InitForPack(%s, hardening): %v", tc.target, err)
+		}
+		raw, err := os.ReadFile(filepath.Join(tmp, filepath.FromSlash(tc.file)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(raw)
+		if !strings.Contains(text, "--pack hardening") || strings.Contains(text, "__LATIS_") {
+			t.Fatalf("%s did not render --pack hardening:\n%s", tc.file, text)
+		}
+	}
+}

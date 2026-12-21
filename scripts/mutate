@@ -317,6 +317,22 @@ run_mutant \
   "./internal/fleet" \
   "-run" "TestFleetGatePRPackIsolationAndBudgetAccounting"
 
+run_mutant \
+  "mcp-passive-no-exec-guard" \
+  "internal/mcp/tools.go" \
+  "if !s.cfg.AllowExec && args.AllowExec {" \
+  "if false && !s.cfg.AllowExec && args.AllowExec {" \
+  "./internal/mcp" \
+  "-run" "TestMCPHandshakeToolsConfinementAndPassiveExec"
+
+run_mutant \
+  "mcp-openroot-confinement-guard" \
+  "internal/mcp/tools.go" \
+  "info, err := root.Stat(clean)" \
+  "info, err := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(clean)))" \
+  "./internal/mcp" \
+  "-run" "TestMCPHandshakeToolsConfinementAndPassiveExec"
+
 elapsed_str="${SECONDS}s"
 
 echo ""

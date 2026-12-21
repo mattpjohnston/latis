@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
 )
 
@@ -464,10 +465,13 @@ func runChallengerAtCommit(
 			Error:     errMsg,
 		}
 		chk := CheckResult{
-			Name:   challengerCheckName,
-			Passed: false,
-			Output: res.RawOutput,
-			Error:  fmt.Sprintf("challenger (%s) inconclusive: %s", runnerName, errMsg),
+			Name:           challengerCheckName,
+			Passed:         false,
+			Outcome:        model.OutcomeUnknown,
+			ReasonCode:     model.ReasonCheckerUnavailable,
+			EvidenceMethod: model.MethodAdversarialChallenger,
+			Output:         res.RawOutput,
+			Error:          fmt.Sprintf("challenger (%s) inconclusive: %s", runnerName, errMsg),
 		}
 		return res, chk
 	}
@@ -545,18 +549,23 @@ func runChallengerAtCommit(
 			summary = "confirmed"
 		}
 		return res, CheckResult{
-			Name:   challengerCheckName,
-			Passed: true,
-			Output: summary,
+			Name:           challengerCheckName,
+			Passed:         true,
+			Outcome:        model.OutcomePassed,
+			EvidenceMethod: model.MethodAdversarialChallenger,
+			Output:         summary,
 		}
 	case VerdictRejected:
 		errMsg := formatChallengerRejectionError(res)
 		issuesOut := formatChallengerIssues(res.Issues)
 		return res, CheckResult{
-			Name:   challengerCheckName,
-			Passed: false,
-			Output: issuesOut,
-			Error:  errMsg,
+			Name:           challengerCheckName,
+			Passed:         false,
+			Outcome:        model.OutcomeFailed,
+			FailureCode:    model.FailureChallengerReject,
+			EvidenceMethod: model.MethodAdversarialChallenger,
+			Output:         issuesOut,
+			Error:          errMsg,
 		}
 	default:
 		errMsg := res.Error
@@ -564,10 +573,13 @@ func runChallengerAtCommit(
 			errMsg = "unparseable or unsupported challenger verdict"
 		}
 		return res, CheckResult{
-			Name:   challengerCheckName,
-			Passed: false,
-			Output: res.RawOutput,
-			Error:  fmt.Sprintf("challenger (%s) inconclusive: %s", runnerName, errMsg),
+			Name:           challengerCheckName,
+			Passed:         false,
+			Outcome:        model.OutcomeUnknown,
+			ReasonCode:     model.ReasonCheckerUnavailable,
+			EvidenceMethod: model.MethodAdversarialChallenger,
+			Output:         res.RawOutput,
+			Error:          fmt.Sprintf("challenger (%s) inconclusive: %s", runnerName, errMsg),
 		}
 	}
 }

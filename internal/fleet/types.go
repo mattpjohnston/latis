@@ -265,9 +265,13 @@ type Options struct {
 	ChallengerCmd     string
 	ChallengerModel   string
 	PromptFile        string
+	ReportPath        string
 	FailFast          bool
 	Version           string
 	Progress          io.Writer
+	EventWriter       io.Writer
+	Emitter           *migrate.EventEmitter
+	RunID             string
 
 	// Optional dependency hooks for hermetic testing. Nil uses standard OS defaults.
 	Runner           migrate.AgentRunner

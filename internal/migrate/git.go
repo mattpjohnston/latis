@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -295,8 +296,63 @@ func gitAddWorktree(ctx context.Context, repoRoot, wtDir, branch, baseRef string
 }
 
 func gitRemoveWorktree(ctx context.Context, repoRoot, wtDir string) {
-	_, _ = runGit(ctx, repoRoot, "worktree", "remove", "--force", wtDir)
-	_, _ = runGit(ctx, repoRoot, "worktree", "prune")
+	if _, err := runGit(ctx, repoRoot, "worktree", "remove", "--force", wtDir); err == nil {
+		return
+	}
+	// Never run repository-wide `git worktree prune`; remove only the admin entry
+	// owned by wtDir so unrelated moved/prunable worktrees stay registered.
+	removeOwnedWorktreeAdminEntry(ctx, repoRoot, wtDir)
+	_ = os.RemoveAll(wtDir)
+}
+
+func removeOwnedWorktreeAdminEntry(ctx context.Context, repoRoot, wtDir string) {
+	commonDir, err := runGit(ctx, repoRoot, "rev-parse", "--git-common-dir")
+	if err != nil || commonDir == "" {
+		return
+	}
+	if !filepath.IsAbs(commonDir) {
+		commonDir = filepath.Join(repoRoot, commonDir)
+	}
+	worktreesDir := filepath.Join(commonDir, "worktrees")
+	entries, readErr := os.ReadDir(worktreesDir)
+	if readErr != nil {
+		return
+	}
+	absWT, absErr := filepath.Abs(wtDir)
+	if absErr != nil {
+		absWT = wtDir
+	}
+	want := filepath.Clean(filepath.Join(absWT, ".git"))
+	wantEval := ""
+	if resolved, evalErr := filepath.EvalSymlinks(absWT); evalErr == nil {
+		wantEval = filepath.Clean(filepath.Join(resolved, ".git"))
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		entryDir := filepath.Join(worktreesDir, entry.Name())
+		raw, gErr := os.ReadFile(filepath.Join(entryDir, "gitdir"))
+		if gErr != nil {
+			continue
+		}
+		got := strings.TrimSpace(string(raw))
+		if got == "" {
+			continue
+		}
+		if !filepath.IsAbs(got) {
+			got = filepath.Join(entryDir, got)
+		}
+		gotClean := filepath.Clean(got)
+		gotEval := ""
+		if resolved, evalErr := filepath.EvalSymlinks(filepath.Dir(gotClean)); evalErr == nil {
+			gotEval = filepath.Clean(filepath.Join(resolved, filepath.Base(gotClean)))
+		}
+		if gotClean == want || (wantEval != "" && gotClean == wantEval) || (gotEval != "" && (gotEval == want || (wantEval != "" && gotEval == wantEval))) {
+			_ = os.RemoveAll(entryDir)
+			return
+		}
+	}
 }
 
 func gitResetWorktreeToBranch(ctx context.Context, wtDir, branch, sha string) {

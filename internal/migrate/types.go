@@ -107,7 +107,12 @@ type Options struct {
 	ChallengerCmd   string
 	ChallengerModel string
 	PromptFile      string
+	ReportPath      string
 	Progress        io.Writer
+	EventWriter     io.Writer
+	Emitter         *EventEmitter
+	RunID           string
+	Nested          bool
 
 	// Optional dependency hooks for hermetic testing. Nil uses standard OS defaults.
 	Runner           AgentRunner
@@ -118,13 +123,18 @@ type Options struct {
 
 // CheckResult records one deterministic verification gate result for an attempt.
 type CheckResult struct {
-	Name      string          `json:"name"`
-	Command   string          `json:"command,omitempty"`
-	Passed    bool            `json:"passed"`
-	Findings  []model.Finding `json:"findings,omitempty"`
-	Output    string          `json:"output,omitempty"`
-	Error     string          `json:"error,omitempty"`
-	rawOutput string
+	Name           string                `json:"name"`
+	Command        string                `json:"command,omitempty"`
+	Passed         bool                  `json:"passed"`
+	Outcome        model.CheckOutcome    `json:"outcome,omitempty"`
+	FailureCode    model.FailureCode     `json:"failure_code,omitempty"`
+	ReasonCode     model.ReasonCode      `json:"reason_code,omitempty"`
+	EvidenceMethod model.EvidenceMethod  `json:"evidence_method,omitempty"`
+	Counterexample *model.Counterexample `json:"counterexample,omitempty"`
+	Findings       []model.Finding       `json:"findings,omitempty"`
+	Output         string                `json:"output,omitempty"`
+	Error          string                `json:"error,omitempty"`
+	rawOutput      string
 }
 
 // AttemptTrace preserves the full factual evidence trace of a single remediation attempt.

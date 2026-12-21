@@ -56,15 +56,59 @@ func installGateBranchForPack(pack model.PackID) string {
 
 // Run orchestrates multi-repository scanning, endpoint discovery/probing, CycloneDX/DuckDB
 // estate rollup, optional wave-budgeted remediation, resumable checkpointing, and centralized PR tracking.
-func Run(ctx context.Context, opts Options) (*Report, error) {
+func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	start := time.Now()
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	emitter := opts.Emitter
+	if emitter == nil {
+		emitter = migrate.NewEventEmitter(opts.EventWriter, opts.RunID)
+	}
+	defer func() {
+		if runErr == nil && report != nil && opts.ReportPath != "" {
+			if strings.TrimSpace(opts.ReportPath) == "" {
+				runErr = errors.New("invalid --report path: must not be whitespace-only")
+			} else {
+				b, marshalErr := json.MarshalIndent(report, "", "  ")
+				if marshalErr != nil {
+					runErr = fmt.Errorf("marshal fleet report: %w", marshalErr)
+				} else {
+					b = append(b, '\n')
+					if writeErr := os.WriteFile(opts.ReportPath, b, 0o600); writeErr != nil {
+						runErr = writeErr
+					}
+				}
+			}
+		}
+		status := "ok"
+		errMsg := ""
+		if runErr != nil {
+			status = "error"
+			errMsg = runErr.Error()
+		} else if report != nil && report.HasFailures() {
+			status = "failed"
+		}
+		payload := map[string]any{
+			"scope":      "fleet",
+			"status":     status,
+			"elapsed_ms": float64(time.Since(start).Microseconds()) / 1000.0,
+		}
+		if errMsg != "" {
+			payload["error"] = errMsg
+		}
+		if report != nil {
+			payload["summary"] = report.Summary
+		}
+		emitter.Emit(migrate.EventRunCompleted, "", "", 0, payload)
+	}()
 
 	if err := opts.Budget.Validate(); err != nil {
 		return nil, err
+	}
+	if opts.ReportPath != "" && strings.TrimSpace(opts.ReportPath) == "" {
+		return nil, errors.New("invalid --report path: must not be whitespace-only")
 	}
 	if opts.MaxRetries < 0 {
 		return nil, fmt.Errorf("invalid --max-retries %d (must be >= 0)", opts.MaxRetries)
@@ -106,6 +150,13 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
+	emitter.Emit(migrate.EventRunStarted, "", "", 0, map[string]any{
+		"scope":  "fleet",
+		"fleet":  fleetName,
+		"policy": defaultPolicyName,
+		"pack":   defaultPack,
+		"repos":  len(targets),
+	})
 
 	stateDir := strings.TrimSpace(opts.StateDir)
 	if stateDir == "" {
@@ -548,7 +599,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 
 			effMaxWave := effectiveMaxWave(opts.Budget.MaxWave, w.target.Wave)
 			migSum, finalStatus, ranStep, detailMsg, migErr := executeBudgetedRepoMigration(
-				ctx, opts, absStateDir, ckpt, w.target, w.pol, w.headSHA, repoSteps, effMaxWave, resumed, nowFn,
+				ctx, opts, emitter, absStateDir, ckpt, w.target, w.pol, w.headSHA, repoSteps, effMaxWave, resumed, nowFn,
 			)
 			if w.priorStalled && !ranStep && migErr == nil && finalStatus == RepoBudgetDeferred {
 				// Budget ran out before any migration step on this stalled repo could be retried
@@ -1010,6 +1061,7 @@ func finalizeMigrateSummary(
 func executeBudgetedRepoMigration(
 	ctx context.Context,
 	opts Options,
+	emitter *migrate.EventEmitter,
 	absStateDir string,
 	ckpt *Checkpoint,
 	tgt RepoTarget,
@@ -1138,6 +1190,9 @@ func executeBudgetedRepoMigration(
 			InstallGate:     true,
 			InstallGateOnly: true,
 			Progress:        opts.Progress,
+			Emitter:         emitter,
+			Nested:          true,
+			RunID:           opts.RunID,
 			LookPath:        opts.LookPath,
 			Getenv:          opts.Getenv,
 		})
@@ -1278,6 +1333,9 @@ func executeBudgetedRepoMigration(
 			ChallengerModel:  opts.ChallengerModel,
 			PromptFile:       opts.PromptFile,
 			Progress:         opts.Progress,
+			Emitter:          emitter,
+			Nested:           true,
+			RunID:            opts.RunID,
 			Runner:           opts.Runner,
 			ChallengerRunner: opts.ChallengerRunner,
 			LookPath:         opts.LookPath,

@@ -33,25 +33,26 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 		return nil, err
 	}
 
+	baseTreeID, err := resolveImmutableTreeID(ctx, absRoot, baseRef)
+	if err != nil {
+		return nil, fmt.Errorf("resolve base tree %q: %w", baseRef, err)
+	}
+	headTreeID, err := resolveImmutableTreeID(ctx, absRoot, headRef)
+	if err != nil {
+		return nil, fmt.Errorf("resolve head tree %q: %w", headRef, err)
+	}
+
 	pack := pol.EffectivePack()
 	runPQC := pack.Includes(model.PackPQC)
 	runHardening := pack.Includes(model.PackHardening)
 
-	var pqcLedger *policy.FeedbackLedger
-	if runPQC {
-		pqcLedger, err = policy.LoadFeedback(absRoot)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	changed, renamedTo, renamedFrom, err := gitChangedFilesWithRenames(ctx, absRoot, baseRef, headRef)
+	changed, renamedTo, renamedFrom, err := gitChangedFilesWithRenames(ctx, absRoot, baseTreeID, headTreeID)
 	if err != nil {
 		return nil, err
 	}
 
-	baseTree := gitutil.NewSSHTree(ctx, absRoot, baseRef)
-	headTree := gitutil.NewSSHTree(ctx, absRoot, headRef)
+	baseTree := gitutil.NewSSHTree(ctx, absRoot, baseTreeID)
+	headTree := gitutil.NewSSHTree(ctx, absRoot, headTreeID)
 	if _, listErr := baseTree.ListPaths(); listErr != nil {
 		return nil, fmt.Errorf("list base git tree %s: %w", baseRef, listErr)
 	}
@@ -79,12 +80,11 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 		}
 	}
 
-	var hardeningLedger *policy.FeedbackLedger
-	if runHardening {
-		hardeningLedger, err = loadBaseRefFeedbackLedger(baseTree, baseRef)
-		if err != nil {
-			return nil, err
-		}
+	// Trust only waivers already committed in the immutable base ref ledger across
+	// PQC, hardening, and combined packs so unstaged or PR-added self-waivers cannot pass.
+	baseLedger, err := loadBaseRefFeedbackLedger(baseTree, baseRef)
+	if err != nil {
+		return nil, err
 	}
 
 	regressions := []model.Finding{}
@@ -135,8 +135,8 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 		}
 		baseIgnored := scanner.IsIgnoredPath(basePath)
 		headIgnored := scanner.IsIgnoredPath(rel)
-		baseTestSuppressed := !pol.FlagTestFiles && isTestPath(basePath)
-		headTestSuppressed := !pol.FlagTestFiles && isTestPath(rel)
+		baseTestSuppressed := !pol.FlagTestFiles && scanner.IsTestPath(basePath)
+		headTestSuppressed := !pol.FlagTestFiles && scanner.IsTestPath(rel)
 
 		var baseAssets, headAssets []model.Asset
 		var baseP, basePForFPs, headP model.FilePosture
@@ -344,7 +344,7 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 				if isSuppressedByHardeningPostureRemoval(removedPillars[rel], f.RuleID) {
 					continue
 				}
-				if baseFPs[f.Fingerprint] || isWaivedInLedger(hardeningLedger, f.Fingerprint, now) {
+				if baseFPs[f.Fingerprint] || isWaivedInLedger(baseLedger, f.Fingerprint, now) {
 					continue
 				}
 				regressions = append(regressions, newHardeningFindingRegression(f))
@@ -356,7 +356,7 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 			if alreadyGatedTLSOrSSH && policy.IsSuppressedByKEXDowngradeGate(f.RuleID, f.Subkind) {
 				continue
 			}
-			if baseFPs[f.Fingerprint] || isWaivedInLedger(pqcLedger, f.Fingerprint, now) {
+			if baseFPs[f.Fingerprint] || isWaivedInLedger(baseLedger, f.Fingerprint, now) {
 				continue
 			}
 			regressions = append(regressions, model.Finding{
@@ -373,7 +373,7 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 	}
 
 	if runHardening {
-		tfRegs, tfErr := evaluateTerraformHardeningDelta(absRoot, changed, renamedTo, renamedFrom, pol, hardeningLedger, now, baseTree, headTree)
+		tfRegs, tfErr := evaluateTerraformHardeningDelta(absRoot, changed, renamedTo, renamedFrom, pol, baseLedger, now, baseTree, headTree)
 		if tfErr != nil {
 			return nil, tfErr
 		}
@@ -527,21 +527,6 @@ func isHardeningRule(rule model.RuleID) bool {
 func isTerraformHardeningPath(rel string) bool {
 	ext := strings.ToLower(path.Ext(filepath.ToSlash(rel)))
 	return ext == ".tf"
-}
-
-// isTestPath mirrors scanner.isTestPath so diffgate applies the exact same test-path
-// suppression boundary as ScanRepo when !pol.FlagTestFiles.
-func isTestPath(rel string) bool {
-	lower := strings.ToLower(strings.TrimPrefix(filepath.ToSlash(rel), "./"))
-	return strings.HasPrefix(lower, "test/") ||
-		strings.HasPrefix(lower, "tests/") ||
-		strings.Contains(lower, "/test/") ||
-		strings.Contains(lower, "/tests/") ||
-		strings.Contains(lower, "/testdata/") ||
-		strings.HasPrefix(path.Base(lower), "test_") ||
-		strings.HasSuffix(lower, "_test.go") ||
-		strings.HasSuffix(lower, ".test.ts") ||
-		strings.HasSuffix(lower, ".spec.ts")
 }
 
 func isSuppressedByHardeningPostureRemoval(removed hardeningRemovedPillars, rule model.RuleID) bool {
@@ -755,7 +740,7 @@ func evaluateTerraformModulePosture(files map[string][]byte, tfPol policy.Policy
 	postures := scanner.ScanModuleFiles(files, tfPol)
 
 	for _, p := range paths {
-		if scanner.IsIgnoredPath(p) || (!tfPol.FlagTestFiles && isTestPath(p)) {
+		if scanner.IsIgnoredPath(p) || (!tfPol.FlagTestFiles && scanner.IsTestPath(p)) {
 			continue
 		}
 		fp := postures[p]
@@ -929,7 +914,7 @@ func evaluateTerraformHardeningDelta(
 			if _, existsInBase := baseFiles[newP]; existsInBase {
 				return "", false
 			}
-			if !tfPol.FlagTestFiles && isTestPath(oldP) != isTestPath(newP) {
+			if !tfPol.FlagTestFiles && scanner.IsTestPath(oldP) != scanner.IsTestPath(newP) {
 				return "", false
 			}
 			return newP, true
@@ -1351,11 +1336,28 @@ func splitRange(r string) (string, string, error) {
 	return "", "", fmt.Errorf("invalid git range %q (expected base..head or base...head)", r)
 }
 
-func gitChangedFilesWithRenames(ctx context.Context, repoRoot, baseRef, headRef string) ([]string, map[string]string, map[string]string, error) {
-	cmd := gitutil.Command(ctx, repoRoot, "diff", "--name-status", "-z", "-M", baseRef+".."+headRef)
+func resolveImmutableTreeID(ctx context.Context, repoRoot, ref string) (string, error) {
+	trimmed := strings.TrimSpace(ref)
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") {
+		return "", fmt.Errorf("invalid git ref %q", ref)
+	}
+	cmd := gitutil.Command(ctx, repoRoot, "rev-parse", "--verify", trimmed+"^{tree}")
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("git diff --name-status -z -M %s..%s: %w", baseRef, headRef, err)
+		return "", fmt.Errorf("git rev-parse --verify %s^{tree}: %w", trimmed, err)
+	}
+	treeID := strings.TrimSpace(string(out))
+	if treeID == "" {
+		return "", fmt.Errorf("empty tree object ID for ref %q", ref)
+	}
+	return treeID, nil
+}
+
+func gitChangedFilesWithRenames(ctx context.Context, repoRoot, baseTreeID, headTreeID string) ([]string, map[string]string, map[string]string, error) {
+	cmd := gitutil.Command(ctx, repoRoot, "diff", "--name-status", "-z", "-M", baseTreeID, headTreeID, "--")
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("git diff --name-status -z -M %s %s: %w", gitutil.ShortSHA(baseTreeID), gitutil.ShortSHA(headTreeID), err)
 	}
 	if len(out) == 0 {
 		return []string{}, map[string]string{}, map[string]string{}, nil

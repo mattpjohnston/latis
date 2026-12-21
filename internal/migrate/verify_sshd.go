@@ -17,75 +17,173 @@ import (
 	"github.com/mattpjohnston/latis/internal/verify"
 )
 
-func runLatisVerifyCmd(ctx context.Context, repoRoot, cmdStr string, step plan.Step, pol policy.Policy, headTreeSHA string, checkedSSHD map[string]bool) []CheckResult {
+type latisVerifyActionKind int
+
+const (
+	latisVerifyActionLoopback latisVerifyActionKind = iota
+	latisVerifyActionSSHD
+	latisVerifyActionError
+)
+
+type latisVerifyAction struct {
+	kind     latisVerifyActionKind
+	name     string
+	cmdLabel string
+	rawPath  string
+	normPath string
+	errMsg   string
+}
+
+func normalizeSSHDCheckKey(rel string) string {
+	if safeRel, err := sanitizeRepoRelPath(rel); err == nil {
+		return filepath.ToSlash(safeRel)
+	}
+	return path.Clean(filepath.ToSlash(strings.TrimSpace(rel)))
+}
+
+// sanitizeGitTreePath validates an immutable Git tree path without trimming
+// leading or trailing whitespace or rewriting literal backslashes so POSIX
+// filenames keep exact identity.
+func sanitizeGitTreePath(raw string) (string, error) {
+	if raw == "" {
+		return "", fmt.Errorf("path is required")
+	}
+	if strings.HasPrefix(raw, "/") || filepath.IsAbs(raw) {
+		return "", fmt.Errorf("absolute path %q is not allowed", raw)
+	}
+	cleaned := path.Clean(raw)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return "", fmt.Errorf("path %q escapes repository root", raw)
+	}
+	if cleaned == ".git" || strings.HasPrefix(cleaned, ".git/") {
+		return "", fmt.Errorf("modifying .git path %q is not allowed", raw)
+	}
+	return cleaned, nil
+}
+
+func normalizeGitTreePath(rel string) string {
+	if safe, err := sanitizeGitTreePath(rel); err == nil {
+		return safe
+	}
+	return strings.TrimPrefix(path.Clean(rel), "./")
+}
+
+func parseLatisVerifyCmd(cmdStr string) []latisVerifyAction {
 	fields, parseErr := splitCommandArgs(cmdStr)
 	if parseErr != nil {
-		return []CheckResult{{
-			Name:    "latis-verify",
-			Command: cmdStr,
-			Passed:  false,
-			Error:   fmt.Sprintf("invalid latis verify command: %v", parseErr),
+		return []latisVerifyAction{{
+			kind:     latisVerifyActionError,
+			name:     "latis-verify",
+			cmdLabel: cmdStr,
+			errMsg:   fmt.Sprintf("invalid latis verify command: %v", parseErr),
 		}}
 	}
 
-	results := []CheckResult{}
+	var actions []latisVerifyAction
 	hasSpecific := false
 	for i := 2; i < len(fields); i++ {
-		switch fields[i] {
-		case "--loopback":
+		field := fields[i]
+		switch {
+		case field == "--loopback":
 			hasSpecific = true
-			results = append(results, runLoopbackCheck(ctx))
-		case "--sshd-config":
+			actions = append(actions, latisVerifyAction{
+				kind:     latisVerifyActionLoopback,
+				name:     "latis-verify-loopback",
+				cmdLabel: "latis verify --loopback",
+			})
+		case field == "--sshd-config" || strings.HasPrefix(field, "--sshd-config="):
 			hasSpecific = true
-			if i+1 >= len(fields) || strings.HasPrefix(fields[i+1], "-") {
-				results = append(results, CheckResult{
-					Name:    "latis-verify-sshd",
-					Command: cmdStr,
-					Passed:  false,
-					Error:   "missing path argument for --sshd-config",
-				})
-				continue
+			var rawArg string
+			if strings.HasPrefix(field, "--sshd-config=") {
+				rawArg = strings.TrimPrefix(field, "--sshd-config=")
+			} else {
+				if i+1 >= len(fields) || strings.HasPrefix(fields[i+1], "-") {
+					actions = append(actions, latisVerifyAction{
+						kind:     latisVerifyActionError,
+						name:     "latis-verify-sshd",
+						cmdLabel: cmdStr,
+						errMsg:   "missing path argument for --sshd-config",
+					})
+					continue
+				}
+				i++
+				rawArg = fields[i]
 			}
-			i++
 			added := 0
-			for _, rel := range strings.Split(fields[i], ",") {
+			for _, rel := range strings.Split(rawArg, ",") {
 				rel = strings.TrimSpace(rel)
 				if rel == "" {
 					continue
 				}
 				added++
-				norm := filepath.ToSlash(rel)
-				if checkedSSHD != nil {
-					checkedSSHD[norm] = true
-				}
-				results = append(results, verifySSHDConfigCheckAtTree(ctx, repoRoot, rel, step, pol, headTreeSHA))
+				norm := normalizeSSHDCheckKey(rel)
+				actions = append(actions, latisVerifyAction{
+					kind:     latisVerifyActionSSHD,
+					name:     "latis-verify-sshd",
+					cmdLabel: "sshd -T -f " + norm,
+					rawPath:  rel,
+					normPath: norm,
+				})
 			}
 			if added == 0 {
-				results = append(results, CheckResult{
-					Name:    "latis-verify-sshd",
-					Command: cmdStr,
-					Passed:  false,
-					Error:   "empty path argument for --sshd-config",
+				actions = append(actions, latisVerifyAction{
+					kind:     latisVerifyActionError,
+					name:     "latis-verify-sshd",
+					cmdLabel: cmdStr,
+					errMsg:   "empty path argument for --sshd-config",
 				})
 			}
 		default:
 			hasSpecific = true
-			results = append(results, CheckResult{
-				Name:    "latis-verify",
-				Command: cmdStr,
-				Passed:  false,
-				Error:   fmt.Sprintf("unsupported latis verify flag %q in offline migration verification", fields[i]),
+			actions = append(actions, latisVerifyAction{
+				kind:     latisVerifyActionError,
+				name:     "latis-verify",
+				cmdLabel: cmdStr,
+				errMsg:   fmt.Sprintf("unsupported latis verify flag %q in offline migration verification", field),
 			})
 		}
 	}
 	if !hasSpecific {
-		results = append(results, runLoopbackCheck(ctx))
+		actions = append(actions, latisVerifyAction{
+			kind:     latisVerifyActionLoopback,
+			name:     "latis-verify-loopback",
+			cmdLabel: "latis verify --loopback",
+		})
+	}
+	return actions
+}
+
+func runLatisVerifyCmd(ctx context.Context, repoRoot, cmdStr string, step plan.Step, pol policy.Policy, headTreeSHA string, checkedSSHD map[string]bool) []CheckResult {
+	results := []CheckResult{}
+	for _, act := range parseLatisVerifyCmd(cmdStr) {
+		switch act.kind {
+		case latisVerifyActionLoopback:
+			results = append(results, runLoopbackCheck(ctx))
+		case latisVerifyActionSSHD:
+			if checkedSSHD != nil {
+				if checkedSSHD[act.normPath] {
+					continue
+				}
+				checkedSSHD[act.normPath] = true
+			}
+			results = append(results, verifySSHDConfigCheckAtTree(ctx, repoRoot, act.rawPath, step, pol, headTreeSHA))
+		case latisVerifyActionError:
+			results = append(results, CheckResult{
+				Name:           act.name,
+				Command:        act.cmdLabel,
+				Passed:         false,
+				Outcome:        model.OutcomeFailed,
+				FailureCode:    model.FailureVerifyCmdFailed,
+				EvidenceMethod: model.MethodWorkingDirCommand,
+				Error:          act.errMsg,
+			})
+		}
 	}
 	return results
 }
 
 func verifySSHDConfigCheckAtTree(ctx context.Context, repoRoot, rel string, step plan.Step, pol policy.Policy, headTreeSHA string) CheckResult {
-	safeRel, relErr := sanitizeRepoRelPath(rel)
+	norm, relErr := sanitizeGitTreePath(rel)
 	if relErr != nil {
 		return CheckResult{
 			Name:    "latis-verify-sshd",
@@ -94,22 +192,12 @@ func verifySSHDConfigCheckAtTree(ctx context.Context, repoRoot, rel string, step
 			Error:   relErr.Error(),
 		}
 	}
-	norm := filepath.ToSlash(safeRel)
 
-	// Read and resolve the exact committed sshd_config (and any tree-confined Include files)
-	// from headTreeSHA so sshd -T inspects only the immutable bound tree snapshot.
-	data, ok := gitutil.ShowFile(ctx, repoRoot, headTreeSHA, norm)
-	if !ok {
-		return CheckResult{
-			Name:    "latis-verify-sshd",
-			Command: "latis verify --sshd-config " + rel,
-			Passed:  false,
-			Error:   fmt.Sprintf("unable to read %s from bound tree %s", norm, gitutil.ShortSHA(headTreeSHA)),
-		}
-	}
-
+	// Resolve the exact committed sshd_config (following safe in-tree parent symlinks
+	// and tree-confined Include files) from headTreeSHA so sshd -T inspects only the
+	// immutable bound tree snapshot.
 	sshTree := gitutil.NewSSHTree(ctx, repoRoot, headTreeSHA)
-	resolved, resErr := scanner.ResolveSSHConfig(norm, data, sshTree)
+	resolved, resErr := scanner.ResolveSSHConfigFromTree(norm, sshTree)
 	if resErr != nil {
 		return CheckResult{
 			Name:    "latis-verify-sshd",
