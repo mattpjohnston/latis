@@ -334,3 +334,27 @@ func TestMCPJSONRPC2Conformance(t *testing.T) {
 	wantCode(4, -32600)
 	wantCode(5, -32700)
 }
+
+func TestMCPVerifyStepRejectsUnknownRuleID(t *testing.T) {
+	repoDir, _ := initMCPRepo(t)
+	srv, err := mcp.NewServer(mcp.Config{RepoRoot: repoDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replies := sendRPC(
+		t,
+		srv,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"latis_verify_step","arguments":{"base":"main","head":"fix","pack":"hardening","targets":["edge/"],"rules":["LATIS-HARD-01"]}}}`,
+	)
+	if len(replies) != 1 {
+		t.Fatalf("expected 1 reply, got %d", len(replies))
+	}
+	payload, isErr := toolJSON(t, replies[0])
+	if !isErr {
+		t.Fatalf("expected isError=true for unknown rule ID, got %+v", payload)
+	}
+	errMsg, _ := payload["error"].(string)
+	if !strings.Contains(errMsg, "unknown rule ID") {
+		t.Fatalf("expected unknown rule ID error message, got %q", errMsg)
+	}
+}

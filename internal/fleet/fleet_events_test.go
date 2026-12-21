@@ -214,3 +214,30 @@ func TestFleetEventsPairInstallGateLifecycleEvents(t *testing.T) {
 			sawInstallGateStart, sawInstallGateEnd, evBuf.String())
 	}
 }
+
+func TestFleetRejectsWhitespaceReportPathBeforeCreatingArtifacts(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "repo-ws")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), "git", "-C", dir, "init", "-b", "main")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, string(out))
+	}
+
+	stateDir := filepath.Join(t.TempDir(), "fresh-state")
+	_, err := fleet.Run(t.Context(), fleet.Options{
+		RepoPaths:  []string{dir},
+		StateDir:   stateDir,
+		ReportPath: " ",
+	})
+	if err == nil || !strings.Contains(err.Error(), "whitespace-only") {
+		t.Fatalf("expected whitespace-only report path error, got %v", err)
+	}
+	if _, statErr := os.Stat(stateDir); statErr == nil {
+		t.Fatalf("expected fresh state dir %s not to be created on invalid ReportPath", stateDir)
+	}
+}

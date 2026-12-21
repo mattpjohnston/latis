@@ -107,6 +107,9 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	if err := opts.Budget.Validate(); err != nil {
 		return nil, err
 	}
+	if opts.ReportPath != "" && strings.TrimSpace(opts.ReportPath) == "" {
+		return nil, errors.New("invalid --report path: must not be whitespace-only")
+	}
 	if opts.MaxRetries < 0 {
 		return nil, fmt.Errorf("invalid --max-retries %d (must be >= 0)", opts.MaxRetries)
 	}

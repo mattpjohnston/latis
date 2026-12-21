@@ -107,26 +107,64 @@ func validateReportAndEventsPaths(reportPath, eventsFile string) error {
 	rTrim := strings.TrimSpace(reportPath)
 	eTrim := strings.TrimSpace(eventsFile)
 	if rTrim != "" && eTrim != "" {
-		if canonicalComparablePath(rTrim) == canonicalComparablePath(eTrim) {
+		rInfo, rErr := os.Stat(rTrim)
+		eInfo, eErr := os.Stat(eTrim)
+		if rErr == nil && eErr == nil && os.SameFile(rInfo, eInfo) {
+			return errors.New("--report and --events-file must not point to the same file")
+		}
+		if resolveProspectivePath(rTrim, 40) == resolveProspectivePath(eTrim, 40) {
 			return errors.New("--report and --events-file must not point to the same path")
 		}
 	}
 	return nil
 }
 
-func canonicalComparablePath(p string) string {
-	abs, err := filepath.Abs(p)
+func resolveProspectivePath(p string, maxHops int) string {
+	cur, err := filepath.Abs(p)
 	if err != nil {
 		return filepath.Clean(p)
 	}
-	if resolved, evalErr := filepath.EvalSymlinks(abs); evalErr == nil {
-		return filepath.Clean(resolved)
+	for range maxHops {
+		if resolved, evalErr := filepath.EvalSymlinks(cur); evalErr == nil {
+			return filepath.Clean(resolved)
+		}
+		cur = resolveExistingParentPrefix(cur)
+		fi, lErr := os.Lstat(cur)
+		if lErr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			target, rErr := os.Readlink(cur)
+			if rErr != nil {
+				break
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(cur), target)
+			}
+			cur = filepath.Clean(target)
+			continue
+		}
+		break
 	}
-	parent := filepath.Dir(abs)
-	if resolvedParent, evalErr := filepath.EvalSymlinks(parent); evalErr == nil {
-		return filepath.Clean(filepath.Join(resolvedParent, filepath.Base(abs)))
+	return filepath.Clean(cur)
+}
+
+func resolveExistingParentPrefix(p string) string {
+	cur := filepath.Clean(p)
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(p)
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...))
+		}
 	}
-	return filepath.Clean(abs)
 }
 
 func emitCLIErrorEvent(emitter *migrate.EventEmitter, scope string, err error) {
@@ -177,9 +215,13 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 		return 2, err
 	}
 	packExplicit := false
+	rulesExplicit := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "pack" {
+		switch f.Name {
+		case "pack":
 			packExplicit = true
+		case "rules":
+			rulesExplicit = true
 		}
 	})
 	if *planPath != "" && !packExplicit {
@@ -199,6 +241,9 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 		if tok = strings.TrimSpace(tok); tok != "" {
 			rules = append(rules, model.RuleID(tok))
 		}
+	}
+	if rulesExplicit && len(rules) == 0 {
+		return 2, errors.New("empty rule ID list for --rules")
 	}
 
 	rep, err := migrate.RunVerifyStep(ctx, migrate.VerifyStepOptions{

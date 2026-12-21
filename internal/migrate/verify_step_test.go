@@ -806,3 +806,179 @@ func TestRunVerifyStepDiscoversSSHParentForChangedDropIn(t *testing.T) {
 		t.Fatalf("expected active mode to fail on invalid directive in SSH drop-in, got %s (%+v)", activeRep.Verdict, activeRep.Checks)
 	}
 }
+
+func TestRunVerifyStepRootSSHIncludeUnrelatedOldAndDiscoveryError(t *testing.T) {
+	// 1. B6.1: Root sshd_config including ssh/sshd_config.d/*.conf must be discovered when only the nested drop-in changes.
+	rootDir := initTestGitRepo(t, map[string]string{
+		"sshd_config":               "Include ssh/sshd_config.d/*.conf\n",
+		"ssh/sshd_config.d/10.conf": "KexAlgorithms curve25519-sha256\n",
+	})
+	commitFile(t, rootDir, "root-dropin", "ssh/sshd_config.d/10.conf", "KexAlgorithms mlkem768x25519-sha256\nInvalidDirective yes\n", "invalid directive in nested include")
+
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol.Pack = model.PackPQC
+
+	rootPassive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: rootDir,
+		Policy:   pol,
+		BaseRef:  "main",
+		HeadRef:  "root-dropin",
+		Targets:  []string{"ssh/"},
+		Rules:    []model.RuleID{policy.RuleSSHKEX},
+		NoExec:   true,
+	})
+	if err != nil {
+		t.Fatalf("root include passive RunVerifyStep: %v", err)
+	}
+	if rootPassive.Verdict != model.VerifyVerdictReviewRequired {
+		t.Fatalf("expected review_required for root sshd_config include graph, got %s (%+v)", rootPassive.Verdict, rootPassive.Checks)
+	}
+	sawRootParent := false
+	for _, chk := range rootPassive.Checks {
+		if chk.Name == "sshd-effective-config" && chk.Outcome == model.OutcomeUnknown && strings.Contains(chk.Command, "sshd_config") && !strings.Contains(chk.Command, "ssh/sshd_config") {
+			sawRootParent = true
+		}
+	}
+	if !sawRootParent {
+		t.Fatalf("expected passive check targeting root sshd_config, got %+v", rootPassive.Checks)
+	}
+
+	rootActive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: rootDir,
+		Policy:   pol,
+		BaseRef:  "main",
+		HeadRef:  "root-dropin",
+		Targets:  []string{"ssh/"},
+		Rules:    []model.RuleID{policy.RuleSSHKEX},
+		NoExec:   false,
+	})
+	if err != nil {
+		t.Fatalf("root include active RunVerifyStep: %v", err)
+	}
+	if rootActive.Verdict != model.VerifyVerdictFailed {
+		t.Fatalf("expected active failure for root sshd_config include graph, got %s (%+v)", rootActive.Verdict, rootActive.Checks)
+	}
+
+	// 2. Non-blocking: Unrelated ssh/sshd_config.old without an Include pointing to the drop-in must NOT fail remediation.
+	oldDir := initTestGitRepo(t, map[string]string{
+		"ssh/sshd_config":           "Include sshd_config.d/*.conf\n",
+		"ssh/sshd_config.old":       "InvalidDirective yes\n",
+		"ssh/sshd_config.d/10.conf": "KexAlgorithms curve25519-sha256\n",
+	})
+	commitFile(t, oldDir, "valid-dropin", "ssh/sshd_config.d/10.conf", "KexAlgorithms mlkem768x25519-sha256\n", "upgrade drop-in KEX")
+	oldRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: oldDir,
+		Policy:   pol,
+		BaseRef:  "main",
+		HeadRef:  "valid-dropin",
+		Targets:  []string{"ssh/"},
+		Rules:    []model.RuleID{policy.RuleSSHKEX},
+		NoExec:   false,
+	})
+	if err != nil {
+		t.Fatalf("unrelated sshd_config.old RunVerifyStep: %v", err)
+	}
+	if oldRep.Verdict != model.VerifyVerdictPassed {
+		t.Fatalf("expected valid drop-in with unrelated ssh/sshd_config.old to pass, got %s (%+v)", oldRep.Verdict, oldRep.Checks)
+	}
+
+	// 3. B7: Unknown or empty rule IDs must be rejected explicitly before verification runs.
+	for _, badRule := range []model.RuleID{"LATIS-HARD-01", ""} {
+		if _, badErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: rootDir,
+			Policy:   pol,
+			BaseRef:  "main",
+			HeadRef:  "root-dropin",
+			Rules:    []model.RuleID{badRule},
+			NoExec:   true,
+		}); badErr == nil || !strings.Contains(badErr.Error(), "unknown rule ID") {
+			t.Fatalf("expected unknown rule ID error for %q, got %v", badRule, badErr)
+		}
+	}
+}
+
+func TestRunVerifyStepSSHParentDiscoveryErrorFailsClosed(t *testing.T) {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("look up git: %v", err)
+	}
+	dir := initTestGitRepo(t, map[string]string{
+		"ssh/sshd_config":           "Include sshd_config.d/*.conf\n",
+		"ssh/sshd_config.d/10.conf": "KexAlgorithms curve25519-sha256\n",
+	})
+	commitFile(t, dir, "ssh-dropin", "ssh/sshd_config.d/10.conf", "KexAlgorithms mlkem768x25519-sha256\nInvalidDirective yes\n", "invalid directive")
+	treeOut, err := exec.CommandContext(t.Context(), realGit, "-C", dir, "rev-parse", "ssh-dropin^{tree}").Output()
+	if err != nil {
+		t.Fatalf("rev-parse head tree: %v", err)
+	}
+	headTreeSHA := strings.TrimSpace(string(treeOut))
+
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol.Pack = model.PackPQC
+
+	for _, noExec := range []bool{true, false} {
+		modeName := "active"
+		if noExec {
+			modeName = "passive"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			wrapDir := t.TempDir()
+			counter := filepath.Join(wrapDir, "count")
+			wrapper := "#!/usr/bin/env bash\n" +
+				"set -euo pipefail\n" +
+				"has_ls=0\n" +
+				"has_tree=0\n" +
+				"for arg in \"$@\"; do\n" +
+				"  if [[ \"$arg\" == \"ls-tree\" ]]; then has_ls=1; fi\n" +
+				"  if [[ \"$arg\" == \"" + headTreeSHA + "\" ]]; then has_tree=1; fi\n" +
+				"done\n" +
+				"if [[ $has_ls -eq 1 && $has_tree -eq 1 ]]; then\n" +
+				"  n=0\n" +
+				"  if [[ -f " + counter + " ]]; then n=$(cat " + counter + "); fi\n" +
+				"  n=$((n + 1))\n" +
+				"  echo \"$n\" > " + counter + "\n" +
+				"  if [[ $n -ge 2 ]]; then\n" +
+				"    echo \"injected ls-tree failure\" >&2\n" +
+				"    exit 128\n" +
+				"  fi\n" +
+				"fi\n" +
+				"exec " + realGit + " \"$@\"\n"
+			wrapPath := filepath.Join(wrapDir, "git")
+			if wErr := os.WriteFile(wrapPath, []byte(wrapper), 0o700); wErr != nil {
+				t.Fatal(wErr)
+			}
+			t.Setenv("PATH", wrapDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			rep, runErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+				RepoRoot: dir,
+				Policy:   pol,
+				BaseRef:  "main",
+				HeadRef:  "ssh-dropin",
+				Targets:  []string{"ssh/"},
+				Rules:    []model.RuleID{policy.RuleSSHKEX},
+				NoExec:   noExec,
+			})
+			if runErr != nil {
+				t.Fatalf("RunVerifyStep unexpected error: %v", runErr)
+			}
+			if rep.Verdict != model.VerifyVerdictFailed {
+				t.Fatalf("expected failed verdict on SSH parent discovery error (%s), got %s (%+v)", modeName, rep.Verdict, rep.Checks)
+			}
+			sawErrCheck := false
+			for _, chk := range rep.Checks {
+				if chk.Name == "sshd-parent-discovery" && chk.Outcome == model.OutcomeError && !chk.Passed {
+					sawErrCheck = true
+				}
+			}
+			if !sawErrCheck {
+				t.Fatalf("expected sshd-parent-discovery OutcomeError check, got %+v", rep.Checks)
+			}
+		})
+	}
+}

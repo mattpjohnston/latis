@@ -61,9 +61,35 @@ func stepRequiredPacks(step plan.Step) (needPQC, needHardening bool) {
 	return needPQC, needHardening
 }
 
+func validateCanonicalRuleIDs(rules []model.RuleID) ([]model.RuleID, error) {
+	if len(rules) == 0 {
+		return nil, nil
+	}
+	seen := make(map[model.RuleID]bool, len(rules))
+	out := make([]model.RuleID, 0, len(rules))
+	for _, raw := range rules {
+		trimmed := model.RuleID(strings.TrimSpace(string(raw)))
+		if trimmed == "" {
+			return nil, fmt.Errorf("unknown rule ID %q (must be a canonical Latis rule ID such as LATIS-TLS-001 or LATIS-HARD-001)", raw)
+		}
+		if _, ok := canonicalRulePacks[trimmed]; !ok {
+			return nil, fmt.Errorf("unknown rule ID %q (must be a canonical Latis rule ID such as LATIS-TLS-001 or LATIS-HARD-001)", raw)
+		}
+		if seen[trimmed] {
+			continue
+		}
+		seen[trimmed] = true
+		out = append(out, trimmed)
+	}
+	return out, nil
+}
+
 func validateStepPackCompatibility(step plan.Step, pol policy.Policy) error {
 	if pol.Pack != "" && !pol.Pack.IsValid() {
 		return fmt.Errorf("invalid policy pack %q", pol.Pack)
+	}
+	if _, ruleErr := validateCanonicalRuleIDs(step.Rules); ruleErr != nil {
+		return ruleErr
 	}
 	runPack := pol.EffectivePack()
 	needPQC, needHardening := stepRequiredPacks(step)
@@ -265,7 +291,17 @@ func verifyStepAtCommitWithMode(ctx context.Context, repoRoot string, step plan.
 		}
 	}
 
-	sshParents := discoverSSHParentsForStep(ctx, repoRoot, headTreeSHA, step)
+	sshParents, sshParentErr := discoverSSHParentsForStep(ctx, repoRoot, headTreeSHA, step)
+	if sshParentErr != nil {
+		checks = append(checks, CheckResult{
+			Name:           "sshd-parent-discovery",
+			Passed:         false,
+			Outcome:        model.OutcomeError,
+			EvidenceMethod: model.MethodDeterministicGitTree,
+			Error:          sshParentErr.Error(),
+		})
+		allPassed = false
+	}
 	var cmdChecks []CheckResult
 	var cmdPassed bool
 	if noExec {
@@ -310,38 +346,64 @@ func isSSHParentConfigPath(p string) bool {
 	return strings.HasPrefix(path.Base(lower), "sshd_config")
 }
 
-func discoverSSHParentsForStep(ctx context.Context, repoRoot, headTreeSHA string, step plan.Step) []string {
+func discoverSSHParentsForStep(ctx context.Context, repoRoot, headTreeSHA string, step plan.Step) ([]string, error) {
 	if step.ID != "w2-ssh-kex" && step.ID != "w3-ssh-auth" && !slices.Contains(step.Rules, policy.RuleSSHKEX) && !slices.Contains(step.Rules, policy.RuleSSHAuth) {
-		return nil
+		return nil, nil
 	}
 	if len(step.Files) == 0 {
-		return nil
+		return nil, nil
 	}
-	paths, err := gitutil.NewSSHTree(ctx, repoRoot, headTreeSHA).ListPaths()
-	if err != nil {
-		return nil
-	}
-	normFiles := make([]string, 0, len(step.Files))
+	targetSet := make(map[string]bool, len(step.Files))
 	for _, f := range step.Files {
 		norm := normalizeSSHDCheckKey(f)
 		if norm != "" {
-			normFiles = append(normFiles, norm)
+			targetSet[norm] = true
 		}
 	}
+	if len(targetSet) == 0 {
+		return nil, nil
+	}
+
+	headTree := gitutil.NewSSHTree(ctx, repoRoot, headTreeSHA)
+	paths, err := headTree.ListPaths()
+	if err != nil {
+		return nil, fmt.Errorf("discover SSH parent configs at %s: %w", gitutil.ShortSHA(headTreeSHA), err)
+	}
+
 	seen := map[string]bool{}
 	var parents []string
 	for _, p := range paths {
 		normP := normalizeSSHDCheckKey(p)
-		if !isSSHParentConfigPath(normP) || seen[normP] {
+		if !isSSHParentConfigPath(normP) || targetSet[normP] || seen[normP] {
 			continue
 		}
-		parentDir := path.Dir(normP)
-		for _, f := range normFiles {
-			if f == normP {
-				continue
+		data, isSym, _, readErr := headTree.ReadEntry(normP)
+		if readErr != nil {
+			return nil, fmt.Errorf("read candidate SSH parent %s at %s: %w", normP, gitutil.ShortSHA(headTreeSHA), readErr)
+		}
+		if isSym {
+			continue
+		}
+		resolved, resErr := scanner.ResolveSSHConfig(normP, data, headTree)
+		if resErr != nil {
+			errText := resErr.Error()
+			if strings.Contains(errText, "unable to read") || strings.Contains(errText, "git ls-tree") {
+				return nil, fmt.Errorf("resolve SSH parent %s: %w", normP, resErr)
 			}
-			if (parentDir == "." && strings.HasPrefix(strings.ToLower(f), "sshd_config.d/")) ||
-				(parentDir != "." && strings.HasPrefix(f, parentDir+"/")) {
+			for f := range targetSet {
+				if strings.Contains(errText, f) {
+					seen[normP] = true
+					parents = append(parents, normP)
+					break
+				}
+			}
+			continue
+		}
+		included := map[string]bool{}
+		collectResolvedSSHPaths(resolved, included)
+		delete(included, normP)
+		for f := range targetSet {
+			if included[f] {
 				seen[normP] = true
 				parents = append(parents, normP)
 				break
@@ -349,7 +411,7 @@ func discoverSSHParentsForStep(ctx context.Context, repoRoot, headTreeSHA string
 		}
 	}
 	slices.Sort(parents)
-	return parents
+	return parents, nil
 }
 
 func collectPendingVerifyCommands(step plan.Step, extraSSHParents []string) []CheckResult {

@@ -356,6 +356,59 @@ func TestCLINDJSONStderrErrorPaths(t *testing.T) {
 		}
 	}
 
+	// verify-step rejects unknown and empty --rules IDs.
+	for _, rulesArg := range []string{"LATIS-HARD-01", ","} {
+		cmd := exec.CommandContext(t.Context(), bin, "verify-step", repo, "--pack", "hardening", "--base", "main", "--head", "fix", "--targets", "nginx.conf", "--rules", rulesArg, "--no-exec")
+		out, err := cmd.CombinedOutput()
+		if err == nil || cmd.ProcessState.ExitCode() != 2 {
+			t.Fatalf("expected exit 2 for --rules %q, got err=%v code=%d out=%s",
+				rulesArg, err, cmd.ProcessState.ExitCode(), string(out))
+		}
+	}
+
+	// Hard-linked and dangling-symlink aliases for --report and --events-file must fail before truncating/creating files.
+	for _, sub := range [][]string{
+		{"migrate", repo, "--dry-run"},
+		{"fleet", "run", "--repos", repo, "--state-dir", stateDir},
+	} {
+		aliasDir := t.TempDir()
+		fileA := filepath.Join(aliasDir, "report.json")
+		fileB := filepath.Join(aliasDir, "events.ndjson")
+		orig := []byte("keep-original-content\n")
+		if wErr := os.WriteFile(fileA, orig, 0o600); wErr != nil {
+			t.Fatal(wErr)
+		}
+		if lErr := os.Link(fileA, fileB); lErr != nil {
+			t.Fatal(lErr)
+		}
+		hardArgs := append(append([]string{}, sub...), "--report", fileA, "--events-file", fileB)
+		cmdHard := exec.CommandContext(t.Context(), bin, hardArgs...)
+		outHard, errHard := cmdHard.CombinedOutput()
+		if errHard == nil || cmdHard.ProcessState.ExitCode() != 2 {
+			t.Fatalf("expected exit 2 for hard-linked outputs (%v), got err=%v code=%d out=%s",
+				sub[0], errHard, cmdHard.ProcessState.ExitCode(), string(outHard))
+		}
+		if got, rErr := os.ReadFile(fileA); rErr != nil || !bytes.Equal(got, orig) {
+			t.Fatalf("hard-linked alias modified report file: err=%v got=%q", rErr, string(got))
+		}
+
+		missingTarget := filepath.Join(aliasDir, "missing-target.out")
+		danglingLink := filepath.Join(aliasDir, "dangling-report.json")
+		if sErr := os.Symlink(missingTarget, danglingLink); sErr != nil {
+			t.Fatal(sErr)
+		}
+		dangArgs := append(append([]string{}, sub...), "--report", danglingLink, "--events-file", missingTarget)
+		cmdDang := exec.CommandContext(t.Context(), bin, dangArgs...)
+		outDang, errDang := cmdDang.CombinedOutput()
+		if errDang == nil || cmdDang.ProcessState.ExitCode() != 2 {
+			t.Fatalf("expected exit 2 for dangling symlink alias (%v), got err=%v code=%d out=%s",
+				sub[0], errDang, cmdDang.ProcessState.ExitCode(), string(outDang))
+		}
+		if _, statErr := os.Stat(missingTarget); statErr == nil {
+			t.Fatalf("dangling symlink target %s should not have been created", missingTarget)
+		}
+	}
+
 	// --help still exits 0 and emits usage text cleanly even with --events ndjson.
 	t.Run("migrate_help_still_works", func(t *testing.T) {
 		cmd := exec.CommandContext(t.Context(), bin, "migrate", "--events", "ndjson", "--help")

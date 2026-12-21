@@ -72,6 +72,9 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	if opts.Wave < 0 || opts.Wave > 3 {
 		return nil, fmt.Errorf("invalid --wave %d (valid: 1, 2, 3)", opts.Wave)
 	}
+	if opts.ReportPath != "" && strings.TrimSpace(opts.ReportPath) == "" {
+		return nil, errors.New("invalid --report path: must not be whitespace-only")
+	}
 	if opts.MaxRetries < 0 {
 		opts.MaxRetries = DefaultMaxRetries
 	}

@@ -80,6 +80,13 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 	if strings.TrimSpace(opts.ChallengerModel) != "" && !hasChallenger {
 		return nil, errors.New("--challenger-model requires --challenger or --challenger-cmd")
 	}
+	if len(opts.Rules) > 0 {
+		validRules, ruleErr := validateCanonicalRuleIDs(opts.Rules)
+		if ruleErr != nil {
+			return nil, ruleErr
+		}
+		opts.Rules = validRules
+	}
 
 	if strings.TrimSpace(opts.RepoRoot) == "" {
 		opts.RepoRoot = "."
