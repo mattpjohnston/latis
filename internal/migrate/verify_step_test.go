@@ -1508,6 +1508,15 @@ func TestRunVerifyStepLoop8SymlinkGlobsBudgetAndRootBroken(t *testing.T) {
 	if err != nil || h16Rep.Verdict != model.VerifyVerdictPassed {
 		t.Fatalf("N8.1 16-hop root symlink expected passed, err=%v rep=%+v", err, h16Rep)
 	}
+	sawH16SSHD := false
+	for _, chk := range h16Rep.Checks {
+		if chk.Name == "latis-verify-sshd" && chk.Passed && strings.Contains(chk.Output, "kex=mlkem768x25519-sha256") {
+			sawH16SSHD = true
+		}
+	}
+	if !sawH16SSHD {
+		t.Fatalf("N9.2 16-hop root symlink expected passing latis-verify-sshd with kex=mlkem768x25519-sha256, got %+v", h16Rep.Checks)
+	}
 
 	// N8.1: Exact 17-hop root symlink chain (16 intermediate links + sshd_config) must fail both modes with sshd-parent-discovery OutcomeError.
 	hop17Dir := initTestGitRepo(t, map[string]string{
@@ -1745,5 +1754,168 @@ func TestRunVerifyStepLoop9GlobSymlinkSemantics(t *testing.T) {
 	}
 	if !sawDepthErr {
 		t.Fatalf("B8.4 active expected symlink depth exceeded error, got %+v", cActive.Checks)
+	}
+}
+
+func TestRunVerifyStepLoop10SymlinkDiscoveryOrderAndBackups(t *testing.T) {
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol.Pack = model.PackPQC
+	gitRun := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Latis Test",
+			"GIT_AUTHOR_EMAIL=test@latis.invalid",
+			"GIT_COMMITTER_NAME=Latis Test",
+			"GIT_COMMITTER_EMAIL=test@latis.invalid",
+		)
+		if out, cErr := cmd.CombinedOutput(); cErr != nil {
+			t.Fatalf("git %v: %v\n%s", args, cErr, string(out))
+		}
+	}
+	hasInvalidDirectiveErr := func(checks []migrate.CheckResult) bool {
+		for _, chk := range checks {
+			if strings.Contains(chk.Error, "InvalidDirective") || strings.Contains(chk.Error, "Bad configuration option") {
+				return true
+			}
+		}
+		return false
+	}
+
+	// B9.1a: Adding only a physical leaf symlink traversed via a directory alias must trigger SSH verification.
+	leafAliasDir := initTestGitRepo(t, map[string]string{
+		"ssh/sshd_config":   "Include active/*.conf\n",
+		"ssh/profiles/keep": "# keep\n",
+		"ssh/base.conf":     "KexAlgorithms mlkem768x25519-sha256\nInvalidDirective yes\n",
+	})
+	if sErr := os.Symlink("profiles", filepath.Join(leafAliasDir, "ssh", "active")); sErr != nil {
+		t.Fatal(sErr)
+	}
+	gitRun(leafAliasDir, "add", "ssh/active")
+	gitRun(leafAliasDir, "commit", "-m", "add active symlink")
+	gitRun(leafAliasDir, "checkout", "-b", "add-leaf")
+	if sErr := os.Symlink("../base.conf", filepath.Join(leafAliasDir, "ssh", "profiles", "10.conf")); sErr != nil {
+		t.Fatal(sErr)
+	}
+	gitRun(leafAliasDir, "add", "ssh/profiles/10.conf")
+	gitRun(leafAliasDir, "commit", "-m", "add physical leaf symlink")
+	laPassive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: leafAliasDir, Policy: pol, BaseRef: "main", HeadRef: "add-leaf",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: true,
+	})
+	if err != nil || laPassive.Verdict != model.VerifyVerdictReviewRequired {
+		t.Fatalf("B9.1a passive expected review_required, err=%v rep=%+v", err, laPassive)
+	}
+	laActive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: leafAliasDir, Policy: pol, BaseRef: "main", HeadRef: "add-leaf",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
+	})
+	if err != nil || laActive.Verdict != model.VerifyVerdictFailed || !hasInvalidDirectiveErr(laActive.Checks) {
+		t.Fatalf("B9.1a active expected InvalidDirective failure, err=%v rep=%+v", err, laActive)
+	}
+
+	// B9.1b: Adding only the directory alias itself must also trigger SSH verification.
+	dirAliasDir := initTestGitRepo(t, map[string]string{
+		"ssh/sshd_config":      "Include active/*.conf\n",
+		"ssh/profiles/10.conf": "KexAlgorithms mlkem768x25519-sha256\nInvalidDirective yes\n",
+	})
+	gitRun(dirAliasDir, "checkout", "-b", "add-alias")
+	if sErr := os.Symlink("profiles", filepath.Join(dirAliasDir, "ssh", "active")); sErr != nil {
+		t.Fatal(sErr)
+	}
+	gitRun(dirAliasDir, "add", "ssh/active")
+	gitRun(dirAliasDir, "commit", "-m", "add directory alias symlink")
+	daPassive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: dirAliasDir, Policy: pol, BaseRef: "main", HeadRef: "add-alias",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: true,
+	})
+	if err != nil || daPassive.Verdict != model.VerifyVerdictReviewRequired {
+		t.Fatalf("B9.1b passive expected review_required, err=%v rep=%+v", err, daPassive)
+	}
+	daActive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: dirAliasDir, Policy: pol, BaseRef: "main", HeadRef: "add-alias",
+		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
+	})
+	if err != nil || daActive.Verdict != model.VerifyVerdictFailed || !hasInvalidDirectiveErr(daActive.Checks) {
+		t.Fatalf("B9.1b active expected InvalidDirective failure, err=%v rep=%+v", err, daActive)
+	}
+
+	// B9.2: Full logical path sort in C byte order places ssh/a-/10.conf before ssh/a/10.conf.
+	sortDir := initTestGitRepo(t, map[string]string{
+		"ssh/sshd_config": "Include */10.conf\n",
+		"ssh/a/10.conf":   "KexAlgorithms curve25519-sha256\n",
+		"ssh/a-/10.conf":  "KexAlgorithms mlkem768x25519-sha256,curve25519-sha256\n",
+	})
+	commitFile(t, sortDir, "sort-fix", "ssh/a/10.conf", "KexAlgorithms mlkem768x25519-sha256\n", "upgrade a/10.conf")
+	sortActive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: sortDir, Policy: pol, BaseRef: "main", HeadRef: "sort-fix",
+		Targets: []string{"ssh/a/10.conf"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
+	})
+	if err != nil {
+		t.Fatalf("B9.2 active err: %v", err)
+	}
+	sawSortKEX := false
+	for _, chk := range sortActive.Checks {
+		if chk.Name == "latis-verify-sshd" && strings.Contains(chk.Output, "kex=mlkem768x25519-sha256,curve25519-sha256") {
+			sawSortKEX = true
+		}
+	}
+	if !sawSortKEX {
+		t.Fatalf("B9.2 expected effective kex=mlkem768x25519-sha256,curve25519-sha256, got %+v", sortActive.Checks)
+	}
+
+	// B9.3: Valid file symlinks encountered by wildcard directory traversal must be skipped, not rejected.
+	fileLinkDir := initTestGitRepo(t, map[string]string{
+		"ssh/config":           "Include */10.conf\n",
+		"ssh/notes":            "# harmless\n",
+		"ssh/profiles/10.conf": "KexAlgorithms curve25519-sha256\n",
+	})
+	if sErr := os.Symlink("config", filepath.Join(fileLinkDir, "ssh", "sshd_config")); sErr != nil {
+		t.Fatal(sErr)
+	}
+	if sErr := os.Symlink("notes", filepath.Join(fileLinkDir, "ssh", "current")); sErr != nil {
+		t.Fatal(sErr)
+	}
+	gitRun(fileLinkDir, "add", "ssh/sshd_config", "ssh/current")
+	gitRun(fileLinkDir, "commit", "-m", "add valid file symlinks")
+	commitFile(t, fileLinkDir, "fl-fix", "ssh/profiles/10.conf", "KexAlgorithms mlkem768x25519-sha256\n", "upgrade profiles/10.conf")
+	flActive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: fileLinkDir, Policy: pol, BaseRef: "main", HeadRef: "fl-fix",
+		Targets: []string{"ssh/profiles/10.conf"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
+	})
+	if err != nil || flActive.Verdict != model.VerifyVerdictPassed {
+		t.Fatalf("B9.3 expected passed, err=%v rep=%+v", err, flActive)
+	}
+	sawFLSSHD := false
+	for _, chk := range flActive.Checks {
+		if chk.Name == "latis-verify-sshd" && chk.Passed {
+			sawFLSSHD = true
+		}
+	}
+	if !sawFLSSHD {
+		t.Fatalf("B9.3 expected passing latis-verify-sshd check, got %+v", flActive.Checks)
+	}
+
+	// B9.4: Unrelated backup referencing missing literal directory must not trigger verification.
+	backupDir := initTestGitRepo(t, map[string]string{
+		"ssh/sshd_config":      "Include profiles/*.conf\n",
+		"ssh/sshd_config.old":  "Include archive/10.conf\n",
+		"ssh/profiles/10.conf": "KexAlgorithms curve25519-sha256\n",
+	})
+	commitFile(t, backupDir, "bk-fix", "ssh/profiles/10.conf", "KexAlgorithms mlkem768x25519-sha256\n", "upgrade profiles/10.conf")
+	bkActive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: backupDir, Policy: pol, BaseRef: "main", HeadRef: "bk-fix",
+		Targets: []string{"ssh/profiles/10.conf"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
+	})
+	if err != nil || bkActive.Verdict != model.VerifyVerdictPassed {
+		t.Fatalf("B9.4 expected passed without scheduling sshd_config.old, err=%v rep=%+v", err, bkActive)
+	}
+	for _, chk := range bkActive.Checks {
+		if strings.Contains(chk.Command, "sshd_config.old") {
+			t.Fatalf("B9.4 unexpected sshd_config.old verification: %+v", chk)
+		}
 	}
 }

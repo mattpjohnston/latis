@@ -242,7 +242,7 @@ func TestInspectSSHIncludeGraphLoop9SymlinkSemantics(t *testing.T) {
 	t.Run("B8.2 symlink targets with brackets stay literal", func(t *testing.T) {
 		tree := &symlinkMemSSHTree{
 			files: map[string][]byte{
-				"ssh/sshd_config":         []byte("Include active/*.conf\nInclude other/10.conf\n"),
+				"ssh/sshd_config":         []byte("Include active/*.conf\nInclude oth*/10.conf\n"),
 				"ssh/profiles[1]/10.conf": []byte("KexAlgorithms mlkem768x25519-sha256\n"),
 				"ssh/profiles[1]/a.conf":  []byte("KexAlgorithms mlkem768x25519-sha256\n"),
 				"ssh/profiles1/10.conf":   []byte("KexAlgorithms curve25519-sha256\n"),
@@ -289,6 +289,107 @@ func TestInspectSSHIncludeGraphLoop9SymlinkSemantics(t *testing.T) {
 		}
 		if _, err := scanner.ResolveSSHConfigFromTree("ssh/sshd_config", tree); err == nil || !strings.Contains(strings.ToLower(err.Error()), "symlink loop or depth exceeded") {
 			t.Fatalf("expected ResolveSSHConfigFromTree symlink depth error, got %v", err)
+		}
+	})
+}
+
+func TestInspectSSHIncludeGraphLoop10SymlinkDiscoveryOrderAndSlashes(t *testing.T) {
+	t.Run("B9.1 records traversed symlink entries in IncludedPaths", func(t *testing.T) {
+		tree := &symlinkMemSSHTree{
+			files: map[string][]byte{
+				"ssh/sshd_config": []byte("Include active/*.conf\n"),
+				"ssh/base.conf":   []byte("KexAlgorithms mlkem768x25519-sha256\n"),
+			},
+			links: map[string]string{
+				"ssh/active":           "profiles",
+				"ssh/profiles/10.conf": "../base.conf",
+			},
+		}
+		graph := scanner.InspectSSHIncludeGraph("ssh/sshd_config", tree)
+		if graph.Indeterminate || len(graph.BranchErrors) != 0 {
+			t.Fatalf("unexpected graph errors: indeterminate=%v errs=%+v", graph.Indeterminate, graph.BranchErrors)
+		}
+		for _, want := range []string{"ssh/active", "ssh/profiles/10.conf", "ssh/active/10.conf", "ssh/base.conf"} {
+			if !graph.IncludedPaths[want] {
+				t.Fatalf("expected %s in IncludedPaths, got %+v", want, graph.IncludedPaths)
+			}
+		}
+	})
+
+	t.Run("B9.2 sorts complete logical paths in C byte order", func(t *testing.T) {
+		tree := &symlinkMemSSHTree{
+			files: map[string][]byte{
+				"ssh/sshd_config": []byte("Include */10.conf\n"),
+				"ssh/a/10.conf":   []byte("KexAlgorithms mlkem768x25519-sha256\n"),
+				"ssh/a-/10.conf":  []byte("KexAlgorithms mlkem768x25519-sha256,curve25519-sha256\n"),
+			},
+		}
+		resolved, err := scanner.ResolveSSHConfigFromTree("ssh/sshd_config", tree)
+		if err != nil {
+			t.Fatalf("ResolveSSHConfigFromTree: %v", err)
+		}
+		got := resolved.Includes[0]
+		if len(got) != 2 || got[0].RelPath != "ssh/a-/10.conf" || got[1].RelPath != "ssh/a/10.conf" {
+			t.Fatalf("expected [ssh/a-/10.conf, ssh/a/10.conf], got %+v", got)
+		}
+	})
+
+	t.Run("B9.3 skips valid file symlinks in wildcard dir position and rejects invalid intermediate targets", func(t *testing.T) {
+		tree := &symlinkMemSSHTree{
+			files: map[string][]byte{
+				"ssh/config":           []byte("Include */10.conf\n"),
+				"ssh/notes":            []byte("# harmless\n"),
+				"ssh/profiles/10.conf": []byte("KexAlgorithms mlkem768x25519-sha256\n"),
+			},
+			links: map[string]string{
+				"ssh/sshd_config": "config",
+				"ssh/current":     "notes",
+			},
+		}
+		graph := scanner.InspectSSHIncludeGraph("ssh/sshd_config", tree)
+		if graph.Indeterminate || len(graph.BranchErrors) != 0 {
+			t.Fatalf("expected clean graph with valid file symlinks, indeterminate=%v errs=%+v", graph.Indeterminate, graph.BranchErrors)
+		}
+		if _, err := scanner.ResolveSSHConfigFromTree("ssh/sshd_config", tree); err != nil {
+			t.Fatalf("expected ResolveSSHConfigFromTree to succeed, got %v", err)
+		}
+
+		tree.links["ssh/bad"] = "config/sub"
+		badGraph := scanner.InspectSSHIncludeGraph("ssh/sshd_config", tree)
+		if !badGraph.Indeterminate || len(badGraph.BranchErrors) == 0 {
+			t.Fatalf("expected indeterminate error for bad intermediate symlink target, got %+v", badGraph)
+		}
+		if _, err := scanner.ResolveSSHConfigFromTree("ssh/sshd_config", tree); err == nil {
+			t.Fatalf("expected ResolveSSHConfigFromTree to fail for ssh/bad -> config/sub")
+		}
+	})
+
+	t.Run("B9.4 plain missing literal directory stays non-indeterminate in backup graph", func(t *testing.T) {
+		tree := &symlinkMemSSHTree{
+			files: map[string][]byte{
+				"ssh/sshd_config.old": []byte("Include archive/10.conf\n"),
+			},
+		}
+		graph := scanner.InspectSSHIncludeGraph("ssh/sshd_config.old", tree)
+		if graph.Indeterminate || len(graph.BranchErrors) != 1 {
+			t.Fatalf("expected Indeterminate=false and 1 branch error, got indeterminate=%v errs=%+v", graph.Indeterminate, graph.BranchErrors)
+		}
+		if _, err := scanner.ResolveSSHConfigFromTree("ssh/sshd_config.old", tree); err == nil {
+			t.Fatalf("expected ResolveSSHConfigFromTree to fail for missing archive/10.conf")
+		}
+	})
+
+	t.Run("N9.1 trailing slash rejected on both absolute and relative patterns", func(t *testing.T) {
+		for _, pat := range []string{"/etc/ssh/sub/10.conf/", "/etc/ssh/sub/*.conf/", "sub/10.conf/", "sub/*.conf/"} {
+			tree := &symlinkMemSSHTree{
+				files: map[string][]byte{
+					"ssh/sshd_config": []byte("Include " + pat + "\n"),
+					"ssh/sub/10.conf": []byte("KexAlgorithms mlkem768x25519-sha256\n"),
+				},
+			}
+			if _, err := scanner.ResolveSSHConfigFromTree("ssh/sshd_config", tree); err == nil {
+				t.Fatalf("expected trailing-slash pattern %q to fail closed on regular file", pat)
+			}
 		}
 	})
 }

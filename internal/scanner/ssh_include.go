@@ -174,7 +174,7 @@ func ResolveSSHConfigFromTree(mainRel string, tree SSHFileTree) (*ResolvedSSHFil
 		sort.Strings(allPaths)
 	}
 	idx := buildSSHTreeIndex(allPaths)
-	canonMain, mainData, err := readConfinedSSHEntry(tree, sshRoot, normMain, idx.dirs)
+	canonMain, mainData, _, err := readConfinedSSHEntry(tree, sshRoot, normMain, idx.dirs)
 	if err != nil {
 		return nil, err
 	}
@@ -210,7 +210,7 @@ func InspectSSHIncludeGraph(mainRel string, tree SSHFileTree) SSHIncludeGraph {
 		sort.Strings(allPaths)
 	}
 	treeIdx := buildSSHTreeIndex(allPaths)
-	canonMain, mainData, err := readConfinedSSHEntry(tree, sshRoot, normMain, treeIdx.dirs)
+	canonMain, mainData, mainTraversed, err := readConfinedSSHEntry(tree, sshRoot, normMain, treeIdx.dirs)
 	if err != nil {
 		return SSHIncludeGraph{ParentErr: err}
 	}
@@ -221,6 +221,9 @@ func InspectSSHIncludeGraph(mainRel string, tree SSHFileTree) SSHIncludeGraph {
 			normMain:  true,
 			canonMain: true,
 		},
+	}
+	for _, p := range mainTraversed {
+		graph.IncludedPaths[p] = true
 	}
 	inStack := map[string]bool{canonMain: true}
 	visits := 0
@@ -281,7 +284,10 @@ func inspectSSHIncludeBranches(
 				graph.BranchErrors = append(graph.BranchErrors, fmt.Errorf("%s:%d: %w", rel, idx+1, mapErr))
 				continue
 			}
-			matchedPaths, expErr := expandSSHIncludePattern(tree, sshRoot, treePat, treeIdx)
+			matchedPaths, expTraversed, expErr := expandSSHIncludePattern(tree, sshRoot, treePat, treeIdx)
+			for _, p := range expTraversed {
+				graph.IncludedPaths[p] = true
+			}
 			if expErr != nil {
 				if !errors.Is(expErr, errUnmatchedSSHIncludeGlob) {
 					graph.Indeterminate = true
@@ -300,7 +306,10 @@ func inspectSSHIncludeBranches(
 				}
 				*visits++
 				graph.IncludedPaths[matchPath] = true
-				canonPath, childData, readErr := readConfinedSSHEntry(tree, sshRoot, matchPath, treeIdx.dirs)
+				canonPath, childData, readTraversed, readErr := readConfinedSSHEntry(tree, sshRoot, matchPath, treeIdx.dirs)
+				for _, p := range readTraversed {
+					graph.IncludedPaths[p] = true
+				}
 				if readErr != nil {
 					if errors.Is(readErr, errSSHUnsafePath) {
 						graph.Indeterminate = true
@@ -387,12 +396,12 @@ func resolveSSHFile(
 			if mapErr != nil {
 				return nil, fmt.Errorf("%s:%d: %w", rel, idx+1, mapErr)
 			}
-			matchedPaths, expErr := expandSSHIncludePattern(tree, sshRoot, treePat, treeIdx)
+			matchedPaths, _, expErr := expandSSHIncludePattern(tree, sshRoot, treePat, treeIdx)
 			if expErr != nil {
 				return nil, fmt.Errorf("%s:%d: %w", rel, idx+1, expErr)
 			}
 			for _, matchPath := range matchedPaths {
-				canonPath, childData, readErr := readConfinedSSHEntry(tree, sshRoot, matchPath, treeIdx.dirs)
+				canonPath, childData, _, readErr := readConfinedSSHEntry(tree, sshRoot, matchPath, treeIdx.dirs)
 				if readErr != nil {
 					return nil, fmt.Errorf("%s:%d: Include %q (%s): %w", rel, idx+1, rawPat, matchPath, readErr)
 				}
@@ -537,6 +546,9 @@ func mapSSHIncludePattern(sshRoot, rawPat string) (string, error) {
 			return "", fmt.Errorf("SSH Include %q escapes SSH config root via path traversal", rawPat)
 		}
 		suffix = strings.Join(rem, "/")
+		if strings.HasSuffix(rawPat, "/") {
+			suffix += "/"
+		}
 	} else {
 		firstMeaningful := ""
 		for _, s := range strings.Split(rawPat, "/") {
@@ -581,13 +593,13 @@ func joinLogical(dir, seg string) string {
 // resolveConfinedDirSymlink resolves a symlink appearing in a non-final path position
 // strictly as literal path components (never glob patterns) while checking confinement
 // and sharing the caller's cumulative symlink hop count.
-func resolveConfinedDirSymlink(tree SSHFileTree, sshRoot, linkPath string, idx sshTreeIndex, hops int) (string, int, error) {
+func resolveConfinedDirSymlink(tree SSHFileTree, sshRoot, linkPath string, idx sshTreeIndex, hops int) (string, int, []string, error) {
 	cur := path.Dir(linkPath)
 	if cur == "." {
 		cur = ""
 	}
 	segs := []string{path.Base(linkPath)}
-	followed := false
+	var traversed []string
 	for len(segs) > 0 {
 		seg := segs[0]
 		segs = segs[1:]
@@ -596,14 +608,14 @@ func resolveConfinedDirSymlink(tree SSHFileTree, sshRoot, linkPath string, idx s
 		}
 		if seg == ".." {
 			if cur == "" {
-				return "", hops, fmt.Errorf("%w: symlink %s escapes verified tree", errSSHUnsafePath, linkPath)
+				return "", hops, traversed, fmt.Errorf("%w: symlink %s escapes verified tree", errSSHUnsafePath, linkPath)
 			}
 			parent := path.Dir(cur)
 			if parent == "." {
 				parent = ""
 			}
 			if !isWithinOrEqualSSHRoot(sshRoot, parent) {
-				return "", hops, fmt.Errorf("%w: symlink %s escapes SSH config root %q", errSSHUnsafePath, linkPath, sshRoot)
+				return "", hops, traversed, fmt.Errorf("%w: symlink %s escapes SSH config root %q", errSSHUnsafePath, linkPath, sshRoot)
 			}
 			cur = parent
 			continue
@@ -615,49 +627,52 @@ func resolveConfinedDirSymlink(tree SSHFileTree, sshRoot, linkPath string, idx s
 		}
 		_, isLink, linkTarget, err := tree.ReadEntry(next)
 		if err != nil {
-			return "", hops, fmt.Errorf("%w: %w", errSSHUnsafePath, err)
+			return "", hops, traversed, fmt.Errorf("%w: %w", errSSHUnsafePath, err)
 		}
 		if isLink {
+			traversed = append(traversed, next)
 			if hops >= maxSSHSymlinkHops {
-				return "", hops, fmt.Errorf("%w: SSH Include symlink loop or depth exceeded at %s", errSSHUnsafePath, linkPath)
+				return "", hops, traversed, fmt.Errorf("%w: SSH Include symlink loop or depth exceeded at %s", errSSHUnsafePath, linkPath)
 			}
 			hops++
-			followed = true
 			if linkTarget == "" {
-				return "", hops, fmt.Errorf("%w: empty symlink target at %s", errSSHUnsafePath, next)
+				return "", hops, traversed, fmt.Errorf("%w: empty symlink target at %s", errSSHUnsafePath, next)
 			}
 			if strings.HasPrefix(linkTarget, "/") {
-				return "", hops, fmt.Errorf("%w: symlink %s -> %s points to absolute host path outside verified tree", errSSHUnsafePath, next, linkTarget)
+				return "", hops, traversed, fmt.Errorf("%w: symlink %s -> %s points to absolute host path outside verified tree", errSSHUnsafePath, next, linkTarget)
 			}
 			if strings.Contains(linkTarget, "\\") {
-				return "", hops, fmt.Errorf("%w: symlink %s -> %s contains unsupported backslash", errSSHUnsafePath, next, linkTarget)
+				return "", hops, traversed, fmt.Errorf("%w: symlink %s -> %s contains unsupported backslash", errSSHUnsafePath, next, linkTarget)
 			}
 			targetSegs := strings.Split(filepath.ToSlash(linkTarget), "/")
 			segs = append(targetSegs, segs...)
 			continue
 		}
-		if followed {
-			return "", hops, fmt.Errorf("%w: %s is not a directory", errSSHUnsafePath, next)
+		if len(segs) > 0 {
+			return "", hops, traversed, fmt.Errorf("%w: %s is not a directory", errSSHUnsafePath, next)
 		}
-		return "", hops, fmt.Errorf("%w: %s is not a directory", errSSHNotDirectory, next)
+		if !isWithinSSHRoot(sshRoot, next) {
+			return "", hops, traversed, fmt.Errorf("%w: symlink %s escapes SSH config root %q", errSSHUnsafePath, linkPath, sshRoot)
+		}
+		return "", hops, traversed, fmt.Errorf("%w: %s is not a directory", errSSHNotDirectory, next)
 	}
 	if cur != "" && !idx.dirs[cur] {
-		return "", hops, fmt.Errorf("%w: %s is not a directory", errSSHUnsafePath, cur)
+		return "", hops, traversed, fmt.Errorf("%w: %s is not a directory", errSSHUnsafePath, cur)
 	}
 	if !isWithinOrEqualSSHRoot(sshRoot, cur) {
-		return "", hops, fmt.Errorf("%w: symlink %s escapes SSH config root %q", errSSHUnsafePath, linkPath, sshRoot)
+		return "", hops, traversed, fmt.Errorf("%w: symlink %s escapes SSH config root %q", errSSHUnsafePath, linkPath, sshRoot)
 	}
-	return cur, hops, nil
+	return cur, hops, traversed, nil
 }
 
-func expandSSHIncludePattern(tree SSHFileTree, sshRoot, treePat string, idx sshTreeIndex) ([]string, error) {
+func expandSSHIncludePattern(tree SSHFileTree, sshRoot, treePat string, idx sshTreeIndex) ([]string, []string, error) {
 	if !strings.ContainsAny(treePat, "*?[") {
-		return []string{treePat}, nil
+		return []string{treePat}, nil, nil
 	}
 	// Validate glob syntax even when allPaths is empty.
 	for _, seg := range strings.Split(treePat, "/") {
 		if _, err := path.Match(seg, ""); err != nil {
-			return nil, fmt.Errorf("invalid SSH Include glob %q: %w", treePat, err)
+			return nil, nil, fmt.Errorf("invalid SSH Include glob %q: %w", treePat, err)
 		}
 	}
 
@@ -665,6 +680,7 @@ func expandSSHIncludePattern(tree SSHFileTree, sshRoot, treePat string, idx sshT
 	// precedence and the per-expansion visit budget match OpenSSH; leaf symlinks
 	// are validated once by readConfinedSSHEntry with cumulative hop accounting.
 	var matches []string
+	var traversed []string
 	var expandGlob func(physDir, logDir string, remSegs []string, hops int) error
 	expandGlob = func(physDir, logDir string, remSegs []string, hops int) error {
 		if len(matches) > maxSSHIncludeVisits || len(remSegs) == 0 {
@@ -701,13 +717,14 @@ func expandSSHIncludePattern(tree SSHFileTree, sshRoot, treePat string, idx sshT
 				return expandGlob(physNext, logNext, rest, hops)
 			}
 			if idx.paths[physNext] {
-				targetDir, nextHops, err := resolveConfinedDirSymlink(tree, sshRoot, physNext, idx, hops)
+				targetDir, nextHops, linkTraversed, err := resolveConfinedDirSymlink(tree, sshRoot, physNext, idx, hops)
 				if err != nil {
 					if errors.Is(err, errSSHNotDirectory) {
 						return nil
 					}
 					return err
 				}
+				traversed = append(traversed, linkTraversed...)
 				return expandGlob(targetDir, logNext, rest, nextHops)
 			}
 			return nil
@@ -740,13 +757,14 @@ func expandSSHIncludePattern(tree SSHFileTree, sshRoot, treePat string, idx sshT
 					return err
 				}
 			} else if idx.paths[physNext] {
-				targetDir, nextHops, err := resolveConfinedDirSymlink(tree, sshRoot, physNext, idx, hops)
+				targetDir, nextHops, linkTraversed, err := resolveConfinedDirSymlink(tree, sshRoot, physNext, idx, hops)
 				if err != nil {
 					if errors.Is(err, errSSHNotDirectory) {
 						continue
 					}
 					return err
 				}
+				traversed = append(traversed, linkTraversed...)
 				if err := expandGlob(targetDir, logNext, rest, nextHops); err != nil {
 					return err
 				}
@@ -756,32 +774,34 @@ func expandSSHIncludePattern(tree SSHFileTree, sshRoot, treePat string, idx sshT
 	}
 
 	if err := expandGlob("", "", strings.Split(treePat, "/"), 0); err != nil {
-		return nil, err
+		return nil, traversed, err
 	}
 	if len(matches) == 0 {
-		return nil, fmt.Errorf("%w: %q", errUnmatchedSSHIncludeGlob, treePat)
+		return nil, traversed, fmt.Errorf("%w: %q", errUnmatchedSSHIncludeGlob, treePat)
 	}
-	return matches, nil
+	sort.Strings(matches)
+	return matches, traversed, nil
 }
 
 // readConfinedSSHEntry resolves targetRel left-to-right against the immutable tree,
 // checking directory existence and following safe in-root symlinks before applying ".."
 // segments so nonexistent prefixes or symlinked directories never resolve lexically.
-func readConfinedSSHEntry(tree SSHFileTree, sshRoot, targetRel string, dirSet map[string]bool) (string, []byte, error) {
+func readConfinedSSHEntry(tree SSHFileTree, sshRoot, targetRel string, dirSet map[string]bool) (string, []byte, []string, error) {
 	slash := filepath.ToSlash(targetRel)
 	if slash == "" {
-		return "", nil, fmt.Errorf("%w: empty SSH config path", errSSHUnsafePath)
+		return "", nil, nil, fmt.Errorf("%w: empty SSH config path", errSSHUnsafePath)
 	}
 	if strings.HasPrefix(slash, "/") {
-		return "", nil, fmt.Errorf("%w: absolute SSH config path %q is outside verified tree", errSSHUnsafePath, targetRel)
+		return "", nil, nil, fmt.Errorf("%w: absolute SSH config path %q is outside verified tree", errSSHUnsafePath, targetRel)
 	}
 	if strings.Contains(slash, "\\") {
-		return "", nil, fmt.Errorf("%w: SSH config path %q contains unsupported backslash", errSSHUnsafePath, targetRel)
+		return "", nil, nil, fmt.Errorf("%w: SSH config path %q contains unsupported backslash", errSSHUnsafePath, targetRel)
 	}
 
 	cur := ""
 	segs := strings.Split(slash, "/")
 	hops := 0
+	var traversed []string
 	for len(segs) > 0 {
 		seg := segs[0]
 		segs = segs[1:]
@@ -790,14 +810,14 @@ func readConfinedSSHEntry(tree SSHFileTree, sshRoot, targetRel string, dirSet ma
 		}
 		if seg == ".." {
 			if cur == "" {
-				return "", nil, fmt.Errorf("%w: resolved path for %q escapes verified tree", errSSHUnsafePath, targetRel)
+				return "", nil, traversed, fmt.Errorf("%w: resolved path for %q escapes verified tree", errSSHUnsafePath, targetRel)
 			}
 			parent := path.Dir(cur)
 			if parent == "." {
 				parent = ""
 			}
 			if !isWithinOrEqualSSHRoot(sshRoot, parent) {
-				return "", nil, fmt.Errorf("%w: resolved path %q escapes SSH config root %q", errSSHUnsafePath, parent, sshRoot)
+				return "", nil, traversed, fmt.Errorf("%w: resolved path %q escapes SSH config root %q", errSSHUnsafePath, parent, sshRoot)
 			}
 			cur = parent
 			continue
@@ -806,7 +826,7 @@ func readConfinedSSHEntry(tree SSHFileTree, sshRoot, targetRel string, dirSet ma
 		next := joinLogical(cur, seg)
 		if dirSet[next] {
 			if !hasRemainingSegment(segs) {
-				return "", nil, fmt.Errorf("%w: %s is a directory, not a regular SSH config file", errSSHUnsafePath, next)
+				return "", nil, traversed, fmt.Errorf("%w: %s is a directory, not a regular SSH config file", errSSHUnsafePath, next)
 			}
 			cur = next
 			continue
@@ -814,38 +834,39 @@ func readConfinedSSHEntry(tree SSHFileTree, sshRoot, targetRel string, dirSet ma
 
 		data, isLink, linkTarget, err := tree.ReadEntry(next)
 		if err != nil {
-			if hops > 0 || len(segs) > 0 {
-				return "", nil, fmt.Errorf("%w: %w", errSSHUnsafePath, err)
+			if hops > 0 {
+				return "", nil, traversed, fmt.Errorf("%w: %w", errSSHUnsafePath, err)
 			}
-			return "", nil, err
+			return "", nil, traversed, err
 		}
 		if isLink {
+			traversed = append(traversed, next)
 			if hops >= maxSSHSymlinkHops {
-				return "", nil, fmt.Errorf("%w: SSH Include symlink loop or depth exceeded at %s", errSSHUnsafePath, targetRel)
+				return "", nil, traversed, fmt.Errorf("%w: SSH Include symlink loop or depth exceeded at %s", errSSHUnsafePath, targetRel)
 			}
 			hops++
 			if linkTarget == "" {
-				return "", nil, fmt.Errorf("%w: empty symlink target at %s", errSSHUnsafePath, next)
+				return "", nil, traversed, fmt.Errorf("%w: empty symlink target at %s", errSSHUnsafePath, next)
 			}
 			if strings.HasPrefix(linkTarget, "/") {
-				return "", nil, fmt.Errorf("%w: symlink %s -> %s points to absolute host path outside verified tree", errSSHUnsafePath, next, linkTarget)
+				return "", nil, traversed, fmt.Errorf("%w: symlink %s -> %s points to absolute host path outside verified tree", errSSHUnsafePath, next, linkTarget)
 			}
 			if strings.Contains(linkTarget, "\\") {
-				return "", nil, fmt.Errorf("%w: symlink %s -> %s contains unsupported backslash", errSSHUnsafePath, next, linkTarget)
+				return "", nil, traversed, fmt.Errorf("%w: symlink %s -> %s contains unsupported backslash", errSSHUnsafePath, next, linkTarget)
 			}
 			targetSegs := strings.Split(filepath.ToSlash(linkTarget), "/")
 			segs = append(targetSegs, segs...)
 			continue
 		}
 		if len(segs) > 0 {
-			return "", nil, fmt.Errorf("%w: %s is not a directory", errSSHUnsafePath, next)
+			return "", nil, traversed, fmt.Errorf("%w: %s is not a directory", errSSHUnsafePath, next)
 		}
 		if !isWithinSSHRoot(sshRoot, next) {
-			return "", nil, fmt.Errorf("%w: resolved path %q escapes SSH config root %q", errSSHUnsafePath, next, sshRoot)
+			return "", nil, traversed, fmt.Errorf("%w: resolved path %q escapes SSH config root %q", errSSHUnsafePath, next, sshRoot)
 		}
-		return next, data, nil
+		return next, data, traversed, nil
 	}
-	return "", nil, fmt.Errorf("%w: %q resolved to a directory, not a regular SSH config file", errSSHUnsafePath, targetRel)
+	return "", nil, traversed, fmt.Errorf("%w: %q resolved to a directory, not a regular SSH config file", errSSHUnsafePath, targetRel)
 }
 
 // Materialize writes the resolved SSH config graph into dir with all Include directives
