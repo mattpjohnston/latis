@@ -40,6 +40,7 @@ func loop13CountRule(findings []model.Finding, ruleID model.RuleID) int {
 }
 
 func TestHardeningEdgeLoop13(t *testing.T) {
+	t.Parallel()
 	pol := loop13EdgeHardeningPolicy(t)
 
 	t.Run("b5_envoy_typedstruct_spurious_inner_type_and_router", func(t *testing.T) {

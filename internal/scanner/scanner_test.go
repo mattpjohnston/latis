@@ -20,6 +20,7 @@ import (
 )
 
 func TestScanRepoPolyglotAndCrossFileCompat(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	writeFile(t, dir, "nginx/legacy.conf", `
@@ -174,6 +175,7 @@ func signSelfCert(t *testing.T, pub, priv any) []byte {
 }
 
 func TestOpenSSH106CrossFileCompatAndDirectives(t *testing.T) {
+	t.Parallel()
 	pol, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -331,6 +333,7 @@ func TestOpenSSH106CrossFileCompatAndDirectives(t *testing.T) {
 }
 
 func TestVerifyFileRemediationWarnWeakCryptoAliasesAndKEXDowngrade(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -391,6 +394,7 @@ func TestVerifyFileRemediationWarnWeakCryptoAliasesAndKEXDowngrade(t *testing.T)
 }
 
 func TestPackHardeningIsolationAndAuditScope(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	writeFile(t, dir, "pkg/clean.go", "package clean\n\nfunc Identity(x int) int { return x }\n")

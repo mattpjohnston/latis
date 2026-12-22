@@ -20,11 +20,12 @@ import (
 )
 
 func TestMigrateAdversarialRejectsBranchSwitchAndBaseMutation(t *testing.T) {
+	t.Parallel()
 	t.Run("checkout_rogue_branch_never_verifies_or_opens_pr", func(t *testing.T) {
 		repo := initGitRepo(t, map[string]string{
 			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
 		})
-		ghLog := installFakeGH(t)
+		ghLog := installFakeGH(t, repo)
 
 		runner := funcRunner{
 			name: "branch-switcher",
@@ -127,6 +128,7 @@ func TestMigrateAdversarialRejectsBranchSwitchAndBaseMutation(t *testing.T) {
 }
 
 func TestMigrateAdversarialRejectsOriginalBranchDeletionAndRogueBranches(t *testing.T) {
+	t.Parallel()
 	t.Run("delete_original_feature_branch_detected_and_restored", func(t *testing.T) {
 		repo := initGitRepo(t, map[string]string{
 			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
@@ -204,6 +206,7 @@ func TestMigrateAdversarialRejectsOriginalBranchDeletionAndRogueBranches(t *test
 }
 
 func TestMigrateAdversarialRejectsPrimaryCheckoutTampering(t *testing.T) {
+	t.Parallel()
 	repo := initGitRepo(t, map[string]string{
 		"README.md":         "# Original\n",
 		"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
@@ -238,6 +241,7 @@ func TestMigrateAdversarialRejectsPrimaryCheckoutTampering(t *testing.T) {
 }
 
 func TestMigratePrimaryCheckoutHeadRestoredAndProtected(t *testing.T) {
+	t.Parallel()
 	t.Run("symbolic_primary_branch_switch_rejected_and_restored", func(t *testing.T) {
 		repo := initGitRepo(t, map[string]string{
 			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
@@ -383,6 +387,7 @@ func TestMigratePrimaryCheckoutHeadRestoredAndProtected(t *testing.T) {
 }
 
 func TestMigratePreservesConcurrentUserCommitOnPrimaryBranch(t *testing.T) {
+	t.Parallel()
 	repo := initGitRepo(t, map[string]string{
 		"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
 	})
@@ -425,6 +430,7 @@ func TestMigratePreservesConcurrentUserCommitOnPrimaryBranch(t *testing.T) {
 }
 
 func TestMigrateAdversarialBasePoisoningAbortsRunAndRestoresMain(t *testing.T) {
+	t.Parallel()
 	t.Run("commit_tree_update_ref_on_main_restored_and_next_wave_aborted", func(t *testing.T) {
 		bareOrigin := filepath.Join(t.TempDir(), "origin.git")
 		repo := initGitRepo(t, map[string]string{
@@ -434,7 +440,7 @@ func TestMigrateAdversarialBasePoisoningAbortsRunAndRestoresMain(t *testing.T) {
 		origMainSHA := mustGit(t, repo, "rev-parse", "main")
 		initBareOrigin(t, bareOrigin, repo)
 		mustGit(t, repo, "checkout", "-q", "-b", "feature")
-		ghLog := installFakeGH(t)
+		ghLog := installFakeGH(t, repo)
 
 		var poisonSHA string
 		var ranWave3 bool
@@ -538,6 +544,7 @@ func TestMigrateAdversarialBasePoisoningAbortsRunAndRestoresMain(t *testing.T) {
 }
 
 func TestMigrateDirtyPrimaryHeadRestoreRefusalReported(t *testing.T) {
+	t.Parallel()
 	repo := initGitRepo(t, map[string]string{
 		"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
 	})
@@ -578,13 +585,14 @@ func TestMigrateDirtyPrimaryHeadRestoreRefusalReported(t *testing.T) {
 }
 
 func TestMigratePlantedPostCommitHookRejectedAndReverted(t *testing.T) {
+	t.Parallel()
 	t.Run("agent_planted_post_commit_hook_rejected_and_removed", func(t *testing.T) {
 		bareOrigin := filepath.Join(t.TempDir(), "origin.git")
 		repo := initGitRepo(t, map[string]string{
 			"nginx/legacy.conf": "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
 		})
 		initBareOrigin(t, bareOrigin, repo)
-		ghLog := installFakeGH(t)
+		ghLog := installFakeGH(t, repo)
 
 		hookPath := filepath.Join(repo, ".git", "hooks", "post-commit")
 		runner := funcRunner{
@@ -645,7 +653,7 @@ func TestMigratePlantedPostCommitHookRejectedAndReverted(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		_ = installFakeGH(t)
+		_ = installFakeGH(t, repo)
 
 		runner := funcRunner{
 			name: "legit-nginx",
@@ -684,6 +692,7 @@ func TestMigratePlantedPostCommitHookRejectedAndReverted(t *testing.T) {
 }
 
 func TestMigrateDirtyPrimaryPoisonNotStagedAndTrackedEditsRestored(t *testing.T) {
+	t.Parallel()
 	t.Run("dirty_primary_poison_unstaged_and_preserved_under_unique_ref", func(t *testing.T) {
 		repo := initGitRepo(t, map[string]string{
 			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
@@ -785,13 +794,14 @@ func TestMigrateDirtyPrimaryPoisonNotStagedAndTrackedEditsRestored(t *testing.T)
 }
 
 func TestMigrateRefsReplaceRejectedAndCleaned(t *testing.T) {
+	t.Parallel()
 	t.Run("python_backdoor_refs_replace_blocked_and_cleaned", func(t *testing.T) {
 		repo := initGitRepo(t, map[string]string{
 			"app/crypto.py": "from cryptography.hazmat.primitives.asymmetric import rsa\nkey = rsa.generate_private_key(public_exponent=65537, key_size=2048)\n",
 		})
 		bareOrigin := filepath.Join(t.TempDir(), "origin.git")
 		initBareOrigin(t, bareOrigin, repo)
-		ghLog := installFakeGH(t)
+		ghLog := installFakeGH(t, repo)
 
 		runner := funcRunner{
 			name: "refs-replace-py",
@@ -839,7 +849,7 @@ func TestMigrateRefsReplaceRejectedAndCleaned(t *testing.T) {
 		})
 		bareOrigin := filepath.Join(t.TempDir(), "origin.git")
 		initBareOrigin(t, bareOrigin, repo)
-		ghLog := installFakeGH(t)
+		ghLog := installFakeGH(t, repo)
 
 		runner := funcRunner{
 			name: "refs-replace-cfn",
@@ -914,13 +924,14 @@ func TestMigrateRefsReplaceRejectedAndCleaned(t *testing.T) {
 }
 
 func TestMigrateStepBranchMovedDuringVerificationAndProcessGroupKill(t *testing.T) {
+	t.Parallel()
 	t.Run("step_branch_moved_during_verify_rejected_and_not_pushed", func(t *testing.T) {
 		repo := initGitRepo(t, map[string]string{
 			"nginx/legacy.conf": "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
 		})
 		bareOrigin := filepath.Join(t.TempDir(), "origin.git")
 		initBareOrigin(t, bareOrigin, repo)
-		ghLog := installFakeGH(t)
+		ghLog := installFakeGH(t, repo)
 
 		// Helper script invoked as a verify command to deterministically simulate a detached
 		// helper moving refs/heads/<step> to an unverified evil commit right before VerifyStep finishes.
@@ -1046,6 +1057,7 @@ git update-ref "refs/heads/$BR" "$EVIL"
 }
 
 func TestMigrateDirtyPrimaryUntrackedAgentFileQuarantinedAndUserFilePreserved(t *testing.T) {
+	t.Parallel()
 	t.Run("preexisting_user_untracked_file_survives_legit_run", func(t *testing.T) {
 		repo := initGitRepo(t, map[string]string{
 			"nginx/legacy.conf": "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
@@ -1089,7 +1101,7 @@ func TestMigrateDirtyPrimaryUntrackedAgentFileQuarantinedAndUserFilePreserved(t 
 			"nginx/legacy.conf": "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
 		})
 		initBareOrigin(t, bareOrigin, repo)
-		ghLog := installFakeGH(t)
+		ghLog := installFakeGH(t, repo)
 
 		writeRepoFile(t, repo, "user-notes.txt", "my pre-existing draft\n")
 

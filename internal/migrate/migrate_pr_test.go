@@ -14,11 +14,12 @@ import (
 )
 
 func TestMigrateOpenPRsOnlyOnVerifiedSteps(t *testing.T) {
+	t.Parallel()
 	t.Run("opens_pr_on_verified_step", func(t *testing.T) {
 		repo := initGitRepo(t, map[string]string{
 			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
 		})
-		ghLog := installFakeGH(t)
+		ghLog := installFakeGH(t, repo)
 
 		runner := funcRunner{
 			name: "fix-ok",
@@ -54,7 +55,7 @@ func TestMigrateOpenPRsOnlyOnVerifiedSteps(t *testing.T) {
 		repo := initGitRepo(t, map[string]string{
 			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
 		})
-		ghLog := installFakeGH(t)
+		ghLog := installFakeGH(t, repo)
 
 		runner := funcRunner{
 			name: "always-fails",
@@ -85,7 +86,7 @@ func TestMigrateOpenPRsOnlyOnVerifiedSteps(t *testing.T) {
 		repo := initGitRepo(t, map[string]string{
 			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
 		})
-		ghLog := installFakeGH(t)
+		ghLog := installFakeGH(t, repo)
 
 		rep, err := migrate.Run(t.Context(), migrate.Options{
 			RepoRoot:   repo,
@@ -109,7 +110,7 @@ func TestMigrateOpenPRsOnlyOnVerifiedSteps(t *testing.T) {
 		repo := initGitRepo(t, map[string]string{
 			"nginx/pqc.conf": "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n",
 		})
-		ghLog := installFakeGH(t)
+		ghLog := installFakeGH(t, repo)
 
 		custom := plan.Plan{
 			Repo:       repo,
@@ -154,12 +155,13 @@ func TestMigrateOpenPRsOnlyOnVerifiedSteps(t *testing.T) {
 }
 
 func TestMigrateOpenPRsPushesVerifiedBranchToOrigin(t *testing.T) {
+	t.Parallel()
 	bareOrigin := filepath.Join(t.TempDir(), "origin.git")
 	repo := initGitRepo(t, map[string]string{
 		"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
 	})
 	initBareOrigin(t, bareOrigin, repo)
-	_ = installFakeGH(t)
+	_ = installFakeGH(t, repo)
 
 	runner := funcRunner{
 		name: "fix-ok",
@@ -191,6 +193,7 @@ func TestMigrateOpenPRsPushesVerifiedBranchToOrigin(t *testing.T) {
 }
 
 func TestMigrateOpenPRsDoesNotPushUnverifiedPreexistingBaseBranch(t *testing.T) {
+	t.Parallel()
 	bareOrigin := filepath.Join(t.TempDir(), "origin.git")
 	repo := initGitRepo(t, map[string]string{
 		"go.mod": "module example.com/svc\n\ngo 1.24.0\n",
@@ -206,7 +209,7 @@ func TestMigrateOpenPRsDoesNotPushUnverifiedPreexistingBaseBranch(t *testing.T) 
 	mustGit(t, repo, "commit", "-q", "-m", "local scratch")
 	mustGit(t, repo, "checkout", "-q", "main")
 
-	_ = installFakeGH(t)
+	_ = installFakeGH(t, repo)
 
 	runner := funcRunner{
 		name: "fix-go-tls",
@@ -241,6 +244,7 @@ func TestMigrateOpenPRsDoesNotPushUnverifiedPreexistingBaseBranch(t *testing.T) 
 }
 
 func TestMigrateOpenPRsRejectsUnverifiedStackedBaseAncestry(t *testing.T) {
+	t.Parallel()
 	bareOrigin := filepath.Join(t.TempDir(), "origin.git")
 	repo := initGitRepo(t, map[string]string{
 		"go.mod": "module example.com/svc\n\ngo 1.22.0\n",
@@ -256,7 +260,7 @@ func TestMigrateOpenPRsRejectsUnverifiedStackedBaseAncestry(t *testing.T) {
 	mustGit(t, repo, "commit", "-q", "-m", "WIP unreviewed")
 	mustGit(t, repo, "checkout", "-q", "main")
 
-	ghLog := installFakeGH(t)
+	ghLog := installFakeGH(t, repo)
 
 	runner := funcRunner{
 		name: "fix-go-tls",

@@ -12,6 +12,7 @@ import (
 )
 
 func TestHardeningAPILoop6(t *testing.T) {
+	t.Parallel()
 	pol := hardeningPolicy(t, model.PackHardening)
 
 	t.Run("non_mapping_non_boolean_schema_fails_closed", func(t *testing.T) {

@@ -202,6 +202,7 @@ resource "google_compute_firewall" "egress" {
 
 		for _, tc := range egressCases {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 				base := buildBase(tc.extraLocals, tc.dirExpr, false)
 				// Confirm base triggers locals-budget-exceeded.
 				baseFP, _ := scanner.ScanFileBytes("infra/loop17_"+tc.name+".tf", []byte(base), pol, nil)
@@ -344,6 +345,7 @@ resource "google_compute_firewall" "egress" {
 
 		for _, tc := range rejectCases {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 				base := buildBase(tc.extraLocals, tc.dirExpr, tc.withDest)
 				head := headLiteralEgress
 				if tc.withDest {

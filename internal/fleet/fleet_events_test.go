@@ -38,6 +38,7 @@ func (hardenNginxRunner) Run(_ context.Context, req migrate.AgentRequest) (migra
 }
 
 func TestFleetEventsShareMonotonicSequenceAcrossNestedMigrate(t *testing.T) {
+	t.Parallel()
 	makeRepo := func(name string) string {
 		t.Helper()
 		dir := filepath.Join(t.TempDir(), name)
@@ -120,6 +121,7 @@ func TestFleetEventsShareMonotonicSequenceAcrossNestedMigrate(t *testing.T) {
 }
 
 func TestFleetEventsPairInstallGateLifecycleEvents(t *testing.T) {
+	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "repo-gate")
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		t.Fatal(err)
@@ -216,6 +218,7 @@ func TestFleetEventsPairInstallGateLifecycleEvents(t *testing.T) {
 }
 
 func TestFleetRejectsWhitespaceReportPathBeforeCreatingArtifacts(t *testing.T) {
+	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "repo-ws")
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		t.Fatal(err)

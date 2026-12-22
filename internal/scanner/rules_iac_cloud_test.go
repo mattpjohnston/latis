@@ -19,6 +19,7 @@ func mustPolicy(t *testing.T, name string) policy.Policy {
 }
 
 func TestCloudTLSTerraformResources(t *testing.T) {
+	t.Parallel()
 	hybrid := mustPolicy(t, "nsa-hybrid-2026")
 
 	cases := []struct {
@@ -705,6 +706,7 @@ func TestCloudTLSTerraformResources(t *testing.T) {
 }
 
 func TestCloudFormationAWSCloudTLSResources(t *testing.T) {
+	t.Parallel()
 	hybrid := mustPolicy(t, "nsa-hybrid-2026")
 
 	cases := []struct {
@@ -1073,6 +1075,7 @@ Resources:
 }
 
 func TestCloudAsymmetricTerraformResourcesAcrossProfiles(t *testing.T) {
+	t.Parallel()
 	hybrid := mustPolicy(t, "nsa-hybrid-2026")
 	cnsa := mustPolicy(t, "cnsa-2.0")
 
@@ -1429,6 +1432,7 @@ func TestCloudAsymmetricTerraformResourcesAcrossProfiles(t *testing.T) {
 }
 
 func TestCloudFormationEmptyTLSPoliciesEmitWeakFinding(t *testing.T) {
+	t.Parallel()
 	hybrid := mustPolicy(t, "nsa-hybrid-2026")
 
 	cases := []struct {
@@ -1583,6 +1587,7 @@ Resources:
 }
 
 func TestAzureKeyVaultDuplicateAttributesDoNotDropWeakFindings(t *testing.T) {
+	t.Parallel()
 	hybrid := mustPolicy(t, "nsa-hybrid-2026")
 
 	cases := []struct {
@@ -1635,6 +1640,7 @@ func TestAzureKeyVaultDuplicateAttributesDoNotDropWeakFindings(t *testing.T) {
 }
 
 func TestAzureAppGatewayRemediationHintValidSyntax(t *testing.T) {
+	t.Parallel()
 	hybrid := mustPolicy(t, "nsa-hybrid-2026")
 	inputs := []string{
 		`resource "azurerm_application_gateway" "gw" {
@@ -1664,6 +1670,7 @@ func TestAzureAppGatewayRemediationHintValidSyntax(t *testing.T) {
 }
 
 func TestVerifyFileRemediationMultiCloudIaC(t *testing.T) {
+	t.Parallel()
 	hybrid := mustPolicy(t, "nsa-hybrid-2026")
 
 	t.Run("deleting_weak_cloudfront_with_unrelated_compliant_resource_fails", func(t *testing.T) {

@@ -9,6 +9,7 @@ import (
 )
 
 func TestDiffGateHardeningLoop8(t *testing.T) {
+	t.Parallel()
 	polPQC := policyWithPack(t, model.PackPQC)
 	polAll := policyWithPack(t, model.PackAll)
 

@@ -9,6 +9,7 @@ import (
 )
 
 func TestCertManagerScannerAndRemediation(t *testing.T) {
+	t.Parallel()
 	hybrid, _ := policy.Default("nsa-hybrid-2026")
 	ql2027, _ := policy.Default("quantum-leap-2027")
 
@@ -89,6 +90,7 @@ spec:
 }
 
 func TestVaultPKIScannerAndRemediation(t *testing.T) {
+	t.Parallel()
 	hybrid, _ := policy.Default("nsa-hybrid-2026")
 	ql2027, _ := policy.Default("quantum-leap-2027")
 
@@ -153,6 +155,7 @@ func TestVaultPKIScannerAndRemediation(t *testing.T) {
 }
 
 func TestIstioMeshMTLSScannerAndRemediation(t *testing.T) {
+	t.Parallel()
 	hybrid, _ := policy.Default("nsa-hybrid-2026")
 	ql2027, _ := policy.Default("quantum-leap-2027")
 
@@ -218,6 +221,7 @@ spec:
 }
 
 func TestSPIREServerScannerAndRemediation(t *testing.T) {
+	t.Parallel()
 	hybrid, _ := policy.Default("nsa-hybrid-2026")
 	ql2027, _ := policy.Default("quantum-leap-2027")
 

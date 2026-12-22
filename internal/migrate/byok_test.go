@@ -225,6 +225,7 @@ func TestBYOKAnthropicToolLoopEditsRepo(t *testing.T) {
 }
 
 func TestBYOKToolConfinementAndMaxTurns(t *testing.T) {
+	t.Parallel()
 	parentDir := t.TempDir()
 	outsideFile := filepath.Join(parentDir, "secret.txt")
 	if err := os.WriteFile(outsideFile, []byte("outside-secret"), 0o600); err != nil {
@@ -307,6 +308,7 @@ func TestBYOKToolConfinementAndMaxTurns(t *testing.T) {
 }
 
 func TestBYOKPreservesExecutableModeAndDefaultsTo0644(t *testing.T) {
+	t.Parallel()
 	repoDir := t.TempDir()
 	scriptPath := filepath.Join(repoDir, "scripts", "deploy.sh")
 	if err := os.MkdirAll(filepath.Dir(scriptPath), 0o750); err != nil {
@@ -421,6 +423,7 @@ func TestBYOKPreservesExecutableModeAndDefaultsTo0644(t *testing.T) {
 }
 
 func TestBYOKRetriesTransientHTTPAndFallbackBaseURL(t *testing.T) {
+	t.Parallel()
 	t.Run("openai_base_url_fallback_and_retries_429_503", func(t *testing.T) {
 		var calls atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -514,6 +517,7 @@ func TestBYOKRetriesTransientHTTPAndFallbackBaseURL(t *testing.T) {
 }
 
 func TestBYOKTruncationErrors(t *testing.T) {
+	t.Parallel()
 	t.Run("openai_finish_reason_length_errors", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")

@@ -57,6 +57,7 @@ func evalDiffGateAPILoop7(t *testing.T, relPath, baseContent, headContent string
 }
 
 func TestHardeningAPILoop7(t *testing.T) {
+	t.Parallel()
 	pol := hardeningPolicy(t, model.PackHardening)
 	rules := []model.RuleID{policy.RuleHardeningAPISchema}
 

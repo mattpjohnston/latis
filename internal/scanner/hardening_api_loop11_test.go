@@ -30,6 +30,7 @@ func loop11CountRule(findings []model.Finding, ruleID model.RuleID) int {
 }
 
 func TestHardeningAPILoop11(t *testing.T) {
+	t.Parallel()
 	pol := loop11APIHardeningPolicy(t)
 	rules := []model.RuleID{policy.RuleHardeningAPISchema}
 

@@ -64,6 +64,7 @@ func findRepoRoot(t *testing.T) string {
 }
 
 func TestGotreesitterGrammarImportsLicenseAllowlist(t *testing.T) {
+	t.Parallel()
 	root := findRepoRoot(t)
 	fset := token.NewFileSet()
 

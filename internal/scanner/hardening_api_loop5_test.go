@@ -12,6 +12,7 @@ import (
 )
 
 func TestHardeningAPILoop5(t *testing.T) {
+	t.Parallel()
 	pol := hardeningPolicy(t, model.PackHardening)
 
 	t.Run("valid_json_in_yaml_yml_and_json_unicode_escapes", func(t *testing.T) {

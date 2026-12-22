@@ -10,6 +10,7 @@ import (
 )
 
 func TestHardeningAPILoop4(t *testing.T) {
+	t.Parallel()
 	pol := hardeningPolicy(t, model.PackHardening)
 
 	t.Run("json_openapi_escaped_slash_and_emoji_surrogate", func(t *testing.T) {

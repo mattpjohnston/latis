@@ -9,6 +9,7 @@ import (
 )
 
 func TestVerifyFileRemediationRejectsCommentAndStringSpoofing(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -113,6 +114,7 @@ func TestVerifyFileRemediationRejectsCommentAndStringSpoofing(t *testing.T) {
 }
 
 func TestVerifyFileRemediationRejectsMultilineStringAndHeredocSpoofs(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -264,6 +266,7 @@ func TestVerifyFileRemediationRejectsMultilineStringAndHeredocSpoofs(t *testing.
 }
 
 func TestScannerRestoresKMSFindingsInLongCFNAndModules(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -318,6 +321,7 @@ func TestScannerRestoresKMSFindingsInLongCFNAndModules(t *testing.T) {
 }
 
 func TestVerifyFileRemediationRejectsGuttedNodeAndRustOverrides(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -348,6 +352,7 @@ func TestVerifyFileRemediationRejectsGuttedNodeAndRustOverrides(t *testing.T) {
 }
 
 func TestScannerLexersPreserveRustLifetimesJSXAndJSRegex(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -382,6 +387,7 @@ func TestScannerLexersPreserveRustLifetimesJSXAndJSRegex(t *testing.T) {
 }
 
 func TestTargetIntegrityRejectsParserSpoofs(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -483,6 +489,7 @@ func TestTargetIntegrityRejectsParserSpoofs(t *testing.T) {
 }
 
 func TestYAMLAndJSONParityShapes(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -543,6 +550,7 @@ func TestYAMLAndJSONParityShapes(t *testing.T) {
 }
 
 func TestNodeGuttingAndPythonStandInRejected(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -596,6 +604,7 @@ func TestNodeGuttingAndPythonStandInRejected(t *testing.T) {
 }
 
 func TestSemanticBindingSpoofsAndPythonFStringInterpolation(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -653,6 +662,7 @@ func TestSemanticBindingSpoofsAndPythonFStringInterpolation(t *testing.T) {
 }
 
 func TestTerraformHCLGotreesitterParity(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)

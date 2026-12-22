@@ -236,10 +236,18 @@ EGRESS
 		},
 	}
 
+	// Verify the shared localsBomb template triggers locals-budget-exceeded once up front
+	// (resource direction expressions do not alter locals evaluation); subtests with extraLocals
+	// still verify budget exhaustion individually.
+	assertTriggersBudget(t, "shared_locals_bomb", buildBase("", `"EGRESS"`))
+
 	for _, tc := range egressCases {
 		t.Run("accept_"+tc.name, func(t *testing.T) {
+			t.Parallel()
 			base := buildBase(tc.extraLocals, tc.dirExpr)
-			assertTriggersBudget(t, tc.name, base)
+			if tc.extraLocals != "" {
+				assertTriggersBudget(t, tc.name, base)
+			}
 			if msg := scanner.VerifyFileRemediation("infra/t1b_b3_"+tc.name+".tf", []byte(base), []byte(headLiteralEgress), accessRules, pol); msg != "" {
 				t.Fatalf("%s: expected EGRESS expression to pass, got: %s", tc.name, msg)
 			}
@@ -502,14 +510,15 @@ EGRESS
 
 	for _, tc := range rejectCases {
 		t.Run("reject_"+tc.name, func(t *testing.T) {
+			t.Parallel()
 			base := buildBase("", tc.dirExpr)
-			assertTriggersBudget(t, tc.name, base)
 			if msg := scanner.VerifyFileRemediation("infra/t1b_b3_rej_"+tc.name+".tf", []byte(base), []byte(headLiteralEgress), accessRules, pol); msg == "" {
 				t.Fatalf("%s: expected %s to be rejected when switching to EGRESS", tc.name, tc.dirExpr)
 			}
 		})
 	}
 	t.Run("reject_r5_b3_local_try_postfix_and_conditional_collection", func(t *testing.T) {
+		t.Parallel()
 		base1 := buildBase(`  x = tolist([1, "a"])`+"\n", `try({x="INGRESS",y=tolist([try(local.x)[0],true])},{x="EGRESS"}).x`)
 		assertTriggersBudget(t, "r5_b3_local_try_postfix", base1)
 		if msg := scanner.VerifyFileRemediation("infra/t1b_b3_r5_local_try.tf", []byte(base1), []byte(headLiteralEgress), accessRules, pol); msg == "" {

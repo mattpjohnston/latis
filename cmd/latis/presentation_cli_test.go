@@ -9,6 +9,7 @@ import (
 )
 
 func TestCLIPresentationAndUnchangedJSON(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 	repo := filepath.Join(workDir, "repo")
 	mustGit := initTestGitRepo(t, repo)

@@ -34,7 +34,6 @@ func loop19EdgeCountRule(findings []model.Finding, ruleID model.RuleID) int {
 
 func loop19MeasureAlloc(t *testing.T, pol policy.Policy, name string, cfg []byte, maxBytes uint64) (model.FilePosture, uint64, time.Duration) {
 	t.Helper()
-	runtime.GC()
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	start := time.Now()
@@ -55,6 +54,7 @@ func loop19MeasureAlloc(t *testing.T, pol policy.Policy, name string, cfg []byte
 
 func TestHardeningEdgeLoop19(t *testing.T) {
 	pol := loop19EdgeHardeningPolicy(t)
+	runtime.GC()
 
 	t.Run("b4_haproxy_linear_field_mutation_history", func(t *testing.T) {
 		buildHeaderWrites := func(n int) []byte {

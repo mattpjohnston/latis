@@ -149,6 +149,7 @@ func startDiscoverableTLSServer(t *testing.T) (host, port string, cleanup func()
 }
 
 func TestManifestAndCLIPackValidation(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	repoA := initGitRepo(t, filepath.Join(root, "repos", "repo-a"), map[string]string{
 		"README.md": "a\n",
@@ -281,6 +282,7 @@ func TestManifestAndCLIPackValidation(t *testing.T) {
 }
 
 func TestFleetInventoryHardeningAndAllPacks(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	mixedRepo := initGitRepo(t, filepath.Join(root, "edge-gw"), map[string]string{
 		"nginx/site.conf": `http {
@@ -414,6 +416,7 @@ func TestFleetInventoryHardeningAndAllPacks(t *testing.T) {
 }
 
 func TestResumeCacheInvalidationOnPackSwitch(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	stateDir := filepath.Join(root, "state")
 	repo := initGitRepo(t, filepath.Join(root, "svc-edge"), map[string]string{
@@ -549,6 +552,7 @@ func TestResumeCacheInvalidationOnPackSwitch(t *testing.T) {
 }
 
 func TestResumeMigratePackSwitchDoesNotTrustPriorPackPRs(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	stateDir := filepath.Join(root, "state")
 	repo := initGitRepo(t, filepath.Join(root, "svc-migrate"), map[string]string{
@@ -620,6 +624,7 @@ func TestResumeMigratePackSwitchDoesNotTrustPriorPackPRs(t *testing.T) {
 }
 
 func TestFleetLiveLoopbackExposureDrift(t *testing.T) {
+	t.Parallel()
 	host, port, cleanup := startDiscoverableTLSServer(t)
 	defer cleanup()
 
@@ -712,6 +717,7 @@ func TestFleetLiveLoopbackExposureDrift(t *testing.T) {
 }
 
 func TestCheckpointValidateInvariantsPackAndProbeDrift(t *testing.T) {
+	t.Parallel()
 	validBase := func() *fleet.Checkpoint {
 		ckpt := fleet.NewCheckpoint("inv-fleet", string(policy.ProfileNSAHybrid2026), "/tmp/state", fleet.Budget{}, time.Unix(0, 0).UTC())
 		ckpt.Pack = model.PackHardening
@@ -827,6 +833,7 @@ func TestCheckpointValidateInvariantsPackAndProbeDrift(t *testing.T) {
 }
 
 func TestFleetResumeLiveFreshnessAndPackBoundPRReceipts(t *testing.T) {
+	t.Parallel()
 	t.Run("static_completed_run_resumed_with_discover_and_probe_live_never_skips_and_detects_drift", func(t *testing.T) {
 		host, port, cleanup := startDiscoverableTLSServer(t)
 		defer cleanup()
@@ -936,6 +943,7 @@ func TestFleetResumeLiveFreshnessAndPackBoundPRReceipts(t *testing.T) {
 	})
 
 	t.Run("hardening_verified_pr_receipt_not_trusted_under_pack_all_after_scan_only_pass", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state-pack-receipts")
 		const vulnSG = `resource "aws_security_group" "db" {
@@ -1086,6 +1094,7 @@ func TestFleetResumeLiveFreshnessAndPackBoundPRReceipts(t *testing.T) {
 	})
 
 	t.Run("legacy_unset_pack_pr_receipt_not_trusted_under_pqc_resume", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state-legacy-pr-pack")
 		repo := initGitRepo(t, filepath.Join(root, "legacy-svc"), map[string]string{
@@ -1158,10 +1167,12 @@ func TestFleetResumeLiveFreshnessAndPackBoundPRReceipts(t *testing.T) {
 }
 
 func TestFleetGatePRPackIsolationAndBudgetAccounting(t *testing.T) {
+	t.Parallel()
 	t.Run("two_pass_hardening_to_all_gate_pr_does_not_collide_or_bypass_max_open_prs", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state-gate-b11")
-		_, ghLog := installFakeGH(t)
+		_, ghLog := installFakeGH(t, root)
 
 		const vulnSG = `resource "aws_security_group" "db" {
   name = "db-sg"
@@ -1326,9 +1337,10 @@ func TestFleetGatePRPackIsolationAndBudgetAccounting(t *testing.T) {
 	})
 
 	t.Run("two_pass_pqc_to_all_gate_pr_zero_branch_collision_with_origin_remote", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state-pqc-to-all")
-		ghCounter, ghLog := installFakeGH(t)
+		ghCounter, ghLog := installFakeGH(t, root)
 
 		bareOrigin := filepath.Join(root, "origin.git")
 		if err := os.MkdirAll(bareOrigin, 0o750); err != nil {
@@ -1430,9 +1442,10 @@ func TestFleetGatePRPackIsolationAndBudgetAccounting(t *testing.T) {
 	})
 
 	t.Run("three_pass_cross_pack_same_branch_preserves_opened_and_enforces_max_open_prs", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state-cross-pack-max-prs")
-		ghCounter, _ := installFakeGH(t)
+		ghCounter, _ := installFakeGH(t, root)
 
 		const vulnSG = `resource "aws_security_group" "db" {
   name = "db-sg"
@@ -1564,9 +1577,10 @@ func TestFleetGatePRPackIsolationAndBudgetAccounting(t *testing.T) {
 	})
 
 	t.Run("legacy_v1_opened_install_gate_does_not_duplicate_gh_pr_create", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state-legacy-gate")
-		ghCounter, _ := installFakeGH(t)
+		ghCounter, _ := installFakeGH(t, root)
 
 		repo := initGitRepo(t, filepath.Join(root, "legacy-gate-svc"), map[string]string{
 			"nginx/site.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
@@ -1802,6 +1816,7 @@ func TestFleetGatePRPackIsolationAndBudgetAccounting(t *testing.T) {
 }
 
 func TestFleetMarkdownShowsPerRepoPackOverrides(t *testing.T) {
+	t.Parallel()
 	rep := &fleet.Report{
 		FleetName: "mixed-fleet",
 		StateDir:  "/tmp/state",
@@ -1826,6 +1841,7 @@ func TestFleetMarkdownShowsPerRepoPackOverrides(t *testing.T) {
 }
 
 func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
+	t.Parallel()
 	const vulnSG = `resource "aws_security_group" "db" {
   name = "db-sg"
   ingress {
@@ -1888,10 +1904,7 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 	initBackedRepo := func(t *testing.T, root, name string, files map[string]string) (repo, bareOrigin string) {
 		t.Helper()
 		bareOrigin = filepath.Join(root, name+"-origin.git")
-		if err := os.MkdirAll(bareOrigin, 0o750); err != nil {
-			t.Fatal(err)
-		}
-		mustGit(t, bareOrigin, "init", "--bare")
+		initBareOriginDir(t, bareOrigin)
 		repo = initGitRepo(t, filepath.Join(root, name), files)
 		mustGit(t, repo, "remote", "add", "origin", bareOrigin)
 		mustGit(t, repo, "push", "-u", "origin", "main")
@@ -1899,9 +1912,10 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 	}
 
 	t.Run("identical_tree_fast_restores_origin_sha_and_unblocks_stacked_wave2", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state-stacked-identical")
-		ghCounter, ghLog := installFakeGH(t)
+		ghCounter, ghLog := installFakeGH(t, root)
 		repo, bareOrigin := initBackedRepo(t, root, "svc-stacked", map[string]string{
 			"infra/sg.tf":     vulnSG,
 			"nginx/site.conf": vulnEdgeNginx,
@@ -1929,9 +1943,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 
 		// Pass 1 (timestamp T0): --pack hardening --migrate --open-prs --max-open-prs 1.
 		// Opens /pull/1 on harden/w1-access-controls, pushes it to bare origin, defers Wave 2.
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:00Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:00Z")
 		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			Getenv:     gitDateGetenv("2026-12-14T12:00:00Z"),
 			RepoPaths:  []string{repo},
 			StateDir:   stateDir,
 			Pack:       model.PackHardening,
@@ -1962,9 +1975,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 		// Pass 2 (timestamp T0 + 5s): --resume --pack all --migrate --open-prs --max-open-prs 2.
 		// Re-verifies Wave 1 with byte-identical tree; must fast-restore local harden/w1-access-controls
 		// back to w1SHA1 (matching origin with zero force-push) so stacked Wave 2 opens /pull/2!
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:05Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:05Z")
 		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			Getenv:     gitDateGetenv("2026-12-14T12:00:05Z"),
 			RepoPaths:  []string{repo},
 			StateDir:   stateDir,
 			Resume:     true,
@@ -2046,9 +2058,10 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 	})
 
 	t.Run("changed_tree_pushes_with_force_with_lease_and_unblocks_stacked_wave2", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state-stacked-changed")
-		ghCounter, _ := installFakeGH(t)
+		ghCounter, _ := installFakeGH(t, root)
 		repo, bareOrigin := initBackedRepo(t, root, "svc-changed", map[string]string{
 			"infra/sg.tf":     vulnSG,
 			"nginx/site.conf": vulnEdgeNginx,
@@ -2074,9 +2087,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 		clk := fixedClock(5)
 
 		// Pass 1: Opens /pull/1 on harden/w1-access-controls with fixedSGv1.
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:00Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:00Z")
 		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			Getenv:     gitDateGetenv("2026-12-14T12:00:00Z"),
 			RepoPaths:  []string{repo},
 			StateDir:   stateDir,
 			Pack:       model.PackHardening,
@@ -2095,9 +2107,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 		// Pass 2: Wave 1 produces a DIFFERENT verified tree (fixedSGv2). Must push cleanly
 		// via --force-with-lease to origin, update checkpoint CommitSHA, and open Wave 2 /pull/2!
 		sgContent = fixedSGv2
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:05Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:05Z")
 		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			Getenv:     gitDateGetenv("2026-12-14T12:00:05Z"),
 			RepoPaths:  []string{repo},
 			StateDir:   stateDir,
 			Resume:     true,
@@ -2138,9 +2149,10 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 	})
 
 	t.Run("external_origin_push_fails_closed_on_lease_mismatch", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state-lease-conflict")
-		ghCounter, _ := installFakeGH(t)
+		ghCounter, _ := installFakeGH(t, root)
 		repo, bareOrigin := initBackedRepo(t, root, "svc-conflict", map[string]string{
 			"infra/sg.tf":     vulnSG,
 			"nginx/site.conf": vulnEdgeNginx,
@@ -2161,9 +2173,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 		clk := fixedClock(5)
 
 		// Pass 1: Opens /pull/1 at w1SHA1.
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:00Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:00Z")
 		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			Getenv:     gitDateGetenv("2026-12-14T12:00:00Z"),
 			RepoPaths:  []string{repo},
 			StateDir:   stateDir,
 			Pack:       model.PackHardening,
@@ -2195,9 +2206,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 		// Pass 2: Re-verifying Wave 1 under PackAll must fail closed on --force-with-lease,
 		// preserving the human commit on origin and never recording a desynced local CommitSHA!
 		sgContent = fixedSGv2
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:05Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:05Z")
 		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			Getenv:     gitDateGetenv("2026-12-14T12:00:05Z"),
 			RepoPaths:  []string{repo},
 			StateDir:   stateDir,
 			Resume:     true,
@@ -2236,9 +2246,10 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 	})
 
 	t.Run("external_origin_push_after_git_fetch_fails_closed_and_cas_restores_local_branch", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state-fetch-clobber")
-		ghCounter, _ := installFakeGH(t)
+		ghCounter, _ := installFakeGH(t, root)
 		repo, bareOrigin := initBackedRepo(t, root, "svc-fetch-clobber", map[string]string{
 			"infra/sg.tf":     vulnSG,
 			"nginx/site.conf": vulnEdgeNginx,
@@ -2259,9 +2270,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 		clk := fixedClock(5)
 
 		// Pass 1: Opens /pull/1 on harden/w1-access-controls at w1SHA1.
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:00Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:00Z")
 		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			Getenv:     gitDateGetenv("2026-12-14T12:00:00Z"),
 			RepoPaths:  []string{repo},
 			StateDir:   stateDir,
 			Pack:       model.PackHardening,
@@ -2307,9 +2317,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 		// Pass 2: --resume --pack all --open-prs MUST fail closed against checkpoint OriginCommitSHA,
 		// preserve humanSHA on origin, and CAS-restore local branch back to w1SHA1!
 		sgContent = fixedSGv2
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:05Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:05Z")
 		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			Getenv:     gitDateGetenv("2026-12-14T12:00:05Z"),
 			RepoPaths:  []string{repo},
 			StateDir:   stateDir,
 			Resume:     true,
@@ -2347,9 +2356,10 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 	})
 
 	t.Run("cleared_origin_and_commit_sha_refuses_blind_force_push", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state-no-lease")
-		ghCounter, _ := installFakeGH(t)
+		ghCounter, _ := installFakeGH(t, root)
 		repo, bareOrigin := initBackedRepo(t, root, "svc-no-lease", map[string]string{
 			"infra/sg.tf":     vulnSG,
 			"nginx/site.conf": vulnEdgeNginx,
@@ -2369,9 +2379,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 		}
 		clk := fixedClock(5)
 
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:00Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:00Z")
 		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			Getenv:     gitDateGetenv("2026-12-14T12:00:00Z"),
 			RepoPaths:  []string{repo},
 			StateDir:   stateDir,
 			Pack:       model.PackHardening,
@@ -2416,9 +2425,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 		}
 
 		sgContent = fixedSGv2
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:05Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:05Z")
 		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			Getenv:     gitDateGetenv("2026-12-14T12:00:05Z"),
 			RepoPaths:  []string{repo},
 			StateDir:   stateDir,
 			Resume:     true,
@@ -2449,9 +2457,10 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 	})
 
 	t.Run("local_only_resume_with_changed_tree_preserves_origin_commit_sha", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state-local-preserves-origin")
-		ghCounter, _ := installFakeGH(t)
+		ghCounter, _ := installFakeGH(t, root)
 		repo, bareOrigin := initBackedRepo(t, root, "svc-local-origin", map[string]string{
 			"infra/sg.tf":     vulnSG,
 			"nginx/site.conf": vulnEdgeNginx,
@@ -2472,9 +2481,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 		clk := fixedClock(5)
 
 		// Pass 1: Opens /pull/1 on harden/w1-access-controls at w1SHA1.
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:00Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:00Z")
 		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			Getenv:     gitDateGetenv("2026-12-14T12:00:00Z"),
 			RepoPaths:  []string{repo},
 			StateDir:   stateDir,
 			Pack:       model.PackHardening,
@@ -2510,9 +2518,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 		// Pass 2: OpenPRs=false with changed tree (fixedSGv2) creates local commit w1SHA2 != w1SHA1.
 		// Must preserve OriginCommitSHA == w1SHA1 instead of overwriting it with unpushed local SHA!
 		sgContent = fixedSGv2
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:05Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:05Z")
 		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			Getenv:     gitDateGetenv("2026-12-14T12:00:05Z"),
 			RepoPaths:  []string{repo},
 			StateDir:   stateDir,
 			Resume:     true,
@@ -2544,9 +2551,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 
 		// Pass 3: OpenPRs=true must detect origin != local, push cleanly using preserved lease w1SHA1,
 		// update OriginCommitSHA to the pushed commit, and open stacked Wave 2 /pull/2!
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:10Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:10Z")
 		rep3, err := fleet.Run(t.Context(), fleet.Options{
+			Getenv:     gitDateGetenv("2026-12-14T12:00:10Z"),
 			RepoPaths:  []string{repo},
 			StateDir:   stateDir,
 			Resume:     true,
@@ -2576,9 +2582,10 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 	})
 
 	t.Run("deleted_remote_branch_fails_closed_without_resurrection", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state-deleted-remote")
-		ghCounter, _ := installFakeGH(t)
+		ghCounter, _ := installFakeGH(t, root)
 		repo, bareOrigin := initBackedRepo(t, root, "svc-deleted-remote", map[string]string{
 			"infra/sg.tf":     vulnSG,
 			"nginx/site.conf": vulnEdgeNginx,
@@ -2598,9 +2605,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 		clk := fixedClock(5)
 
 		// Pass 1: Opens /pull/1 on harden/w1-access-controls and pushes to origin.
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:00Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:00Z")
 		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			Getenv:     gitDateGetenv("2026-12-14T12:00:00Z"),
 			RepoPaths:  []string{repo},
 			StateDir:   stateDir,
 			Pack:       model.PackHardening,
@@ -2620,9 +2626,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 		mustGit(t, bareOrigin, "update-ref", "-d", "refs/heads/harden/w1-access-controls")
 
 		// Pass 2: --resume --open-prs MUST fail closed without resurrecting origin/harden/w1-access-controls!
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:05Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:05Z")
 		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			Getenv:     gitDateGetenv("2026-12-14T12:00:05Z"),
 			RepoPaths:  []string{repo},
 			StateDir:   stateDir,
 			Resume:     true,
@@ -2654,9 +2659,10 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 	})
 
 	t.Run("merged_install_gate_does_not_resurrect_remote_gate_branch", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state-merged-gate")
-		ghCounter, _ := installFakeGH(t)
+		ghCounter, _ := installFakeGH(t, root)
 		repo, bareOrigin := initBackedRepo(t, root, "svc-merged-gate", map[string]string{
 			"nginx/site.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
 		})
@@ -2673,9 +2679,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 		clk := fixedClock(5)
 
 		// Pass 1: Opens /pull/1 on pqc/install-gate with MaxOpenPRs=1 (defers w2-tls-proxy).
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:00Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:00Z")
 		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			Getenv:      gitDateGetenv("2026-12-14T12:00:00Z"),
 			RepoPaths:   []string{repo},
 			StateDir:    stateDir,
 			Pack:        model.PackPQC,
@@ -2692,9 +2697,7 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 		}
 
 		// Merge pqc/install-gate into main, push main to origin, and delete origin/pqc/install-gate.
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:02Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:02Z")
-		mustGit(t, repo, "merge", "--no-ff", "-m", "merge pqc gate PR", "pqc/install-gate")
+		mustGitWithDate(t, repo, "2026-12-14T12:00:02Z", "merge", "--no-ff", "-m", "merge pqc gate PR", "pqc/install-gate")
 		mustGit(t, repo, "push", "origin", "main")
 		mustGit(t, bareOrigin, "update-ref", "-d", "refs/heads/pqc/install-gate")
 		mustGit(t, repo, "branch", "-D", "pqc/install-gate")
@@ -2702,9 +2705,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 
 		// Pass 2: --resume --install-gate --open-prs MUST NOT push mainSHA onto origin/pqc/install-gate;
 		// it marks the gate PR as merged (freeing MaxOpenPRs=1) and opens w2-tls-proxy as /pull/2!
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:05Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:05Z")
 		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			Getenv:      gitDateGetenv("2026-12-14T12:00:05Z"),
 			RepoPaths:   []string{repo},
 			StateDir:    stateDir,
 			Resume:      true,
@@ -2778,9 +2780,10 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 	})
 
 	t.Run("updated_wave1_evicts_cached_wave2_and_restacks_on_origin", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state-evict-wave2")
-		ghCounter, _ := installFakeGH(t)
+		ghCounter, _ := installFakeGH(t, root)
 		repo, bareOrigin := initBackedRepo(t, root, "svc-evict-w2", map[string]string{
 			"infra/sg.tf":     vulnSG,
 			"nginx/site.conf": vulnEdgeNginx,
@@ -2803,9 +2806,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 		clk := fixedClock(5)
 
 		// Pass 1: Opens Wave 1 (w1SHA1, /pull/1) + stacked Wave 2 (w2SHA1, /pull/2).
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:00Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:00Z")
 		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			Getenv:     gitDateGetenv("2026-12-14T12:00:00Z"),
 			RepoPaths:  []string{repo},
 			StateDir:   stateDir,
 			Pack:       model.PackAll,
@@ -2832,9 +2834,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 
 		// Pass 2: Wave 1 produces w1SHA2; Wave 2 MUST be evicted from verifiedIDs, re-run on top
 		// of w1SHA2, push updated Wave 2 to origin, and satisfy gitIsAncestor(w1SHA2, origin/w2)!
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:05Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:05Z")
 		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			Getenv:     gitDateGetenv("2026-12-14T12:00:05Z"),
 			RepoPaths:  []string{repo},
 			StateDir:   stateDir,
 			Resume:     true,
@@ -2894,9 +2895,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 		}
 
 		calledSteps = nil
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:10Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:10Z")
 		rep3, err := fleet.Run(t.Context(), fleet.Options{
+			Getenv:     gitDateGetenv("2026-12-14T12:00:10Z"),
 			RepoPaths:  []string{repo},
 			StateDir:   stateDir,
 			Resume:     true,
@@ -2924,9 +2924,10 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 	})
 
 	t.Run("already_opened_gate_branch_syncs_with_origin_on_legacy_resume", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state-gate-origin-sync")
-		ghCounter, _ := installFakeGH(t)
+		ghCounter, _ := installFakeGH(t, root)
 		repo, bareOrigin := initBackedRepo(t, root, "svc-gate-sync", map[string]string{
 			"nginx/site.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
 		})
@@ -2941,9 +2942,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 		clk := fixedClock(5)
 
 		// Pass 1 (T0): Open gate PR on pqc/install-gate and push to bare origin.
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:00Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:00Z")
 		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			Getenv:      gitDateGetenv("2026-12-14T12:00:00Z"),
 			RepoPaths:   []string{repo},
 			StateDir:    stateDir,
 			Pack:        model.PackPQC,
@@ -2974,9 +2974,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 		}
 
 		// Pass 2 (T0 + 5s): Must fast-restore local pqc/install-gate to gateSHA1 matching origin!
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:05Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:05Z")
 		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			Getenv:      gitDateGetenv("2026-12-14T12:00:05Z"),
 			RepoPaths:   []string{repo},
 			StateDir:    stateDir,
 			Resume:      true,
@@ -3011,9 +3010,10 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 	})
 
 	t.Run("detached_head_on_old_merged_gate_commit_does_not_skip_gate_when_base_branch_moves", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state-detached-gate")
-		ghCounter, _ := installFakeGH(t)
+		ghCounter, _ := installFakeGH(t, root)
 		repo, bareOrigin := initBackedRepo(t, root, "svc-detached-gate", map[string]string{
 			"nginx/site.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
 		})
@@ -3028,9 +3028,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 		clk := fixedClock(5)
 
 		// Pass 1: Opens /pull/1 on pqc/install-gate with MaxOpenPRs=1 (defers w2-tls-proxy).
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:00Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:00Z")
 		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			Getenv:      gitDateGetenv("2026-12-14T12:00:00Z"),
 			RepoPaths:   []string{repo},
 			StateDir:    stateDir,
 			Pack:        model.PackPQC,
@@ -3047,18 +3046,15 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 		}
 
 		// Merge pqc/install-gate into main (M1), push main, and delete gate branch locally & on origin.
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:02Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:02Z")
-		mustGit(t, repo, "merge", "--no-ff", "-m", "merge pqc gate PR", "pqc/install-gate")
+		mustGitWithDate(t, repo, "2026-12-14T12:00:02Z", "merge", "--no-ff", "-m", "merge pqc gate PR", "pqc/install-gate")
 		mustGit(t, repo, "push", "origin", "main")
 		mustGit(t, bareOrigin, "update-ref", "-d", "refs/heads/pqc/install-gate")
 		mustGit(t, repo, "branch", "-D", "pqc/install-gate")
 		mergedM1 := mustGit(t, repo, "rev-parse", "main")
 
 		// Pass 2: Marks gate PR as merged at M1 and opens w2-tls-proxy as /pull/2.
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:05Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:05Z")
 		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			Getenv:      gitDateGetenv("2026-12-14T12:00:05Z"),
 			RepoPaths:   []string{repo},
 			StateDir:    stateDir,
 			Resume:      true,
@@ -3084,10 +3080,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 		}
 
 		// Advance main to M2 removing .github/workflows/latis-pqc-gate.yml, then detach HEAD back on M1.
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:08Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:08Z")
 		mustGit(t, repo, "rm", ".github/workflows/latis-pqc-gate.yml")
-		mustGit(t, repo, "commit", "-m", "revert pqc gate workflow")
+		mustGitWithDate(t, repo, "2026-12-14T12:00:08Z", "commit", "-m", "revert pqc gate workflow")
 		mustGit(t, repo, "push", "origin", "main")
 		revertedM2 := mustGit(t, repo, "rev-parse", "main")
 		if revertedM2 == mergedM1 {
@@ -3100,9 +3094,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 
 		// Pass 3: --resume --pack pqc --migrate --install-gate --open-prs MUST NOT skip --install-gate
 		// despite detached HEAD == M1; it must install the gate workflow onto M2 and open a new PR!
-		t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:12Z")
-		t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:12Z")
 		rep3, err := fleet.Run(t.Context(), fleet.Options{
+			Getenv:      gitDateGetenv("2026-12-14T12:00:12Z"),
 			RepoPaths:   []string{repo},
 			StateDir:    stateDir,
 			Resume:      true,
@@ -3151,9 +3144,10 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 
 	t.Run("absent_local_step_and_gate_branches_cas_deleted_on_sync_failure", func(t *testing.T) {
 		t.Run("step_branch", func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			stateDir := filepath.Join(root, "state-absent-step")
-			ghCounter, _ := installFakeGH(t)
+			ghCounter, _ := installFakeGH(t, root)
 			repo, bareOrigin := initBackedRepo(t, root, "svc-absent-step", map[string]string{
 				"infra/sg.tf":     vulnSG,
 				"nginx/site.conf": vulnEdgeNginx,
@@ -3173,9 +3167,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 			clk := fixedClock(5)
 
 			// Pass 1: Opens /pull/1 on harden/w1-access-controls.
-			t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:00Z")
-			t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:00Z")
 			rep1, err := fleet.Run(t.Context(), fleet.Options{
+				Getenv:     gitDateGetenv("2026-12-14T12:00:00Z"),
 				RepoPaths:  []string{repo},
 				StateDir:   stateDir,
 				Pack:       model.PackHardening,
@@ -3199,9 +3192,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 			mustGit(t, bareOrigin, "update-ref", "-d", "refs/heads/harden/w1-access-controls")
 
 			// Pass 2: sync fails closed and MUST CAS-delete the newly created local branch (not leave it stranded!).
-			t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:05Z")
-			t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:05Z")
 			rep2, err := fleet.Run(t.Context(), fleet.Options{
+				Getenv:     gitDateGetenv("2026-12-14T12:00:05Z"),
 				RepoPaths:  []string{repo},
 				StateDir:   stateDir,
 				Resume:     true,
@@ -3234,9 +3226,10 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 		})
 
 		t.Run("gate_branch", func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			stateDir := filepath.Join(root, "state-absent-gate")
-			ghCounter, _ := installFakeGH(t)
+			ghCounter, _ := installFakeGH(t, root)
 			repo, bareOrigin := initBackedRepo(t, root, "svc-absent-gate", map[string]string{
 				"nginx/site.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
 			})
@@ -3251,9 +3244,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 			clk := fixedClock(5)
 
 			// Pass 1: Opens /pull/1 on pqc/install-gate.
-			t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:00Z")
-			t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:00Z")
 			rep1, err := fleet.Run(t.Context(), fleet.Options{
+				Getenv:      gitDateGetenv("2026-12-14T12:00:00Z"),
 				RepoPaths:   []string{repo},
 				StateDir:    stateDir,
 				Pack:        model.PackPQC,
@@ -3289,9 +3281,8 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 			mustGit(t, repo, "gc", "--prune=now")
 
 			// Pass 2: sync fails closed on lease mismatch and MUST CAS-delete local pqc/install-gate!
-			t.Setenv("GIT_AUTHOR_DATE", "2026-12-14T12:00:05Z")
-			t.Setenv("GIT_COMMITTER_DATE", "2026-12-14T12:00:05Z")
 			rep2, err := fleet.Run(t.Context(), fleet.Options{
+				Getenv:      gitDateGetenv("2026-12-14T12:00:05Z"),
 				RepoPaths:   []string{repo},
 				StateDir:    stateDir,
 				Resume:      true,
@@ -3325,6 +3316,7 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 	})
 
 	t.Run("can_skip_repo_requires_all_planned_steps_represented", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state-plan-steps")
 		repo := initGitRepo(t, filepath.Join(root, "svc-two-steps"), map[string]string{
@@ -3435,6 +3427,7 @@ func TestFleetCrossPackStackedPRSyncWithOrigin(t *testing.T) {
 }
 
 func TestFleetRepoCheckpointRecordsFailureAndPlateauReasons(t *testing.T) {
+	t.Parallel()
 	const vulnSG = `resource "aws_security_group" "db" {
   name = "db-sg"
   ingress {
@@ -3457,6 +3450,7 @@ func TestFleetRepoCheckpointRecordsFailureAndPlateauReasons(t *testing.T) {
 `
 
 	t.Run("plateau_populates_repo_checkpoint_error", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state-plateau-err")
 		repo := initGitRepo(t, filepath.Join(root, "svc-plateau"), map[string]string{
@@ -3498,20 +3492,16 @@ func TestFleetRepoCheckpointRecordsFailureAndPlateauReasons(t *testing.T) {
 	})
 
 	t.Run("failed_step_populates_repo_checkpoint_error", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state-failed-err")
 		repo := initGitRepo(t, filepath.Join(root, "svc-failed"), map[string]string{
 			"infra/sg.tf": vulnSG,
 		})
 
-		// Install a fake gh CLI that always fails so w1-harden-access verifies then fails gh-pr-create
+		// Install a fake gh CLI scoped to root that always fails so w1-harden-access verifies then fails gh-pr-create
 		// (producing migrate.StatusFailed with a concrete FailureSummary).
-		binDir := t.TempDir()
-		ghPath := filepath.Join(binDir, "gh")
-		if writeErr := os.WriteFile(ghPath, []byte("#!/bin/sh\necho 'simulated gh auth failure' >&2\nexit 1\n"), 0o700); writeErr != nil {
-			t.Fatal(writeErr)
-		}
-		t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+		installFailingFakeGH(t, root, "simulated gh auth failure")
 
 		rep, err := fleet.Run(t.Context(), fleet.Options{
 			RepoPaths:  []string{repo},
@@ -3575,10 +3565,7 @@ func TestLoop9_Nit4_BranchDeleteRefusesCheckedOutHEAD(t *testing.T) {
 	initBacked := func(t *testing.T, root, name string) (repo, bareOrigin string) {
 		t.Helper()
 		bareOrigin = filepath.Join(root, name+"-origin.git")
-		if err := os.MkdirAll(bareOrigin, 0o750); err != nil {
-			t.Fatal(err)
-		}
-		mustGit(t, bareOrigin, "init", "--bare")
+		initBareOriginDir(t, bareOrigin)
 		repo = initGitRepo(t, filepath.Join(root, name), map[string]string{
 			"infra/sg.tf": vulnSG,
 		})
@@ -3598,7 +3585,7 @@ func TestLoop9_Nit4_BranchDeleteRefusesCheckedOutHEAD(t *testing.T) {
 	t.Run("refuses_to_delete_currently_checked_out_head_branch", func(t *testing.T) {
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state-checked-out")
-		installFakeGH(t)
+		installFakeGH(t, root)
 		repo, bareOrigin := initBacked(t, root, "svc-head-guard")
 		clk := fixedClock(5)
 
@@ -3701,7 +3688,7 @@ exec "$LATIS_TEST_REAL_GIT" "$@"
 	t.Run("deletes_unchecked_out_branch_cleanly", func(t *testing.T) {
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state-unchecked-out")
-		installFakeGH(t)
+		installFakeGH(t, root)
 		repo, bareOrigin := initBacked(t, root, "svc-unchecked-out")
 		clk := fixedClock(5)
 

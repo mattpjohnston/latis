@@ -19,34 +19,7 @@ import (
 
 func initTestGitRepo(t *testing.T, files map[string]string) string {
 	t.Helper()
-	dir := t.TempDir()
-	run := func(args ...string) {
-		t.Helper()
-		cmd := exec.CommandContext(t.Context(), "git", args...)
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(),
-			"GIT_AUTHOR_NAME=Latis Test",
-			"GIT_AUTHOR_EMAIL=test@latis.invalid",
-			"GIT_COMMITTER_NAME=Latis Test",
-			"GIT_COMMITTER_EMAIL=test@latis.invalid",
-		)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
-		}
-	}
-	run("init", "-b", "main")
-	for rel, body := range files {
-		full := filepath.Join(dir, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	run("add", "-A")
-	run("commit", "-m", "initial")
-	return dir
+	return initGitRepo(t, files)
 }
 
 func commitFile(t *testing.T, dir, branch, rel, body, msg string) {
@@ -94,6 +67,7 @@ func (s stubRunner) Run(_ context.Context, req migrate.AgentRequest) (migrate.Ag
 }
 
 func TestRunVerifyStepOutcomesAndPassiveMode(t *testing.T) {
+	t.Parallel()
 	goodNginx := `http {
   limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
   server {
@@ -341,6 +315,7 @@ func TestRunVerifyStepOutcomesAndPassiveMode(t *testing.T) {
 }
 
 func TestMigrateNDJSONEventsAndPackAwareControlCases(t *testing.T) {
+	t.Parallel()
 	dir := initTestGitRepo(t, map[string]string{
 		"nginx.conf": "http { server { listen 80; location / { proxy_pass http://127.0.0.1:8080; } } }\n",
 	})
@@ -414,6 +389,7 @@ func TestMigrateNDJSONEventsAndPackAwareControlCases(t *testing.T) {
 }
 
 func TestRunVerifyStepGlobsTagsProbeAndSSHDedup(t *testing.T) {
+	t.Parallel()
 	goodNginx := `http {
   limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
   server {
@@ -752,6 +728,7 @@ func TestRunVerifyStepGlobsTagsProbeAndSSHDedup(t *testing.T) {
 }
 
 func TestRunVerifyStepDiscoversSSHParentForChangedDropIn(t *testing.T) {
+	t.Parallel()
 	dir := initTestGitRepo(t, map[string]string{
 		"ssh/sshd_config":           "Include sshd_config.d/*.conf\n",
 		"ssh/sshd_config.d/10.conf": "KexAlgorithms curve25519-sha256\n",
@@ -809,6 +786,7 @@ func TestRunVerifyStepDiscoversSSHParentForChangedDropIn(t *testing.T) {
 }
 
 func TestRunVerifyStepRootSSHIncludeUnrelatedOldAndDiscoveryError(t *testing.T) {
+	t.Parallel()
 	// 1. B6.1: Root sshd_config including ssh/sshd_config.d/*.conf must be discovered when only the nested drop-in changes.
 	rootDir := initTestGitRepo(t, map[string]string{
 		"sshd_config":               "Include ssh/sshd_config.d/*.conf\n",
@@ -985,6 +963,7 @@ func TestRunVerifyStepSSHParentDiscoveryErrorFailsClosed(t *testing.T) {
 }
 
 func TestRunVerifyStepBrokenIncludeSymlinkParentBackupsAndPlanRules(t *testing.T) {
+	t.Parallel()
 	pol, err := policy.Default("")
 	if err != nil {
 		t.Fatal(err)
@@ -1139,6 +1118,7 @@ func TestRunVerifyStepBrokenIncludeSymlinkParentBackupsAndPlanRules(t *testing.T
 }
 
 func TestRunVerifyStepLoop7SSHSymlinksFindingsAndBackups(t *testing.T) {
+	t.Parallel()
 	pol, err := policy.Default("")
 	if err != nil {
 		t.Fatal(err)
@@ -1336,12 +1316,13 @@ func TestRunVerifyStepLoop7SSHSymlinksFindingsAndBackups(t *testing.T) {
 }
 
 func TestRunVerifyStepLoop8SymlinkGlobsBudgetAndRootBroken(t *testing.T) {
+	t.Parallel()
 	pol, err := policy.Default("")
 	if err != nil {
 		t.Fatal(err)
 	}
 	pol.Pack = model.PackPQC
-	gitRun := func(dir string, args ...string) {
+	gitRun := func(t *testing.T, dir string, args ...string) {
 		t.Helper()
 		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...)
 		cmd.Env = append(os.Environ(),
@@ -1364,199 +1345,218 @@ func TestRunVerifyStepLoop8SymlinkGlobsBudgetAndRootBroken(t *testing.T) {
 	}
 
 	// 1. B7.1: Include active/*.conf with ssh/active -> profiles symlinked directory.
-	globDir := initTestGitRepo(t, map[string]string{
-		"ssh/sshd_config":      "Include active/*.conf\n",
-		"ssh/profiles/10.conf": "KexAlgorithms curve25519-sha256\n",
-	})
-	if sErr := os.Symlink("profiles", filepath.Join(globDir, "ssh", "active")); sErr != nil {
-		t.Fatal(sErr)
-	}
-	gitRun(globDir, "add", "ssh/active")
-	gitRun(globDir, "commit", "-m", "add symlinked active directory")
-	commitFile(t, globDir, "glob-bad", "ssh/profiles/10.conf", "KexAlgorithms mlkem768x25519-sha256\nInvalidDirective yes\n", "invalid symlink-glob drop-in")
-	commitFile(t, globDir, "glob-good", "ssh/profiles/10.conf", "KexAlgorithms mlkem768x25519-sha256\n", "valid symlink-glob drop-in")
+	t.Run("b7_1_symlink_dir_glob", func(t *testing.T) {
+		t.Parallel()
+		globDir := initTestGitRepo(t, map[string]string{
+			"ssh/sshd_config":      "Include active/*.conf\n",
+			"ssh/profiles/10.conf": "KexAlgorithms curve25519-sha256\n",
+		})
+		if sErr := os.Symlink("profiles", filepath.Join(globDir, "ssh", "active")); sErr != nil {
+			t.Fatal(sErr)
+		}
+		gitRun(t, globDir, "add", "ssh/active")
+		gitRun(t, globDir, "commit", "-m", "add symlinked active directory")
+		commitFile(t, globDir, "glob-bad", "ssh/profiles/10.conf", "KexAlgorithms mlkem768x25519-sha256\nInvalidDirective yes\n", "invalid symlink-glob drop-in")
+		commitFile(t, globDir, "glob-good", "ssh/profiles/10.conf", "KexAlgorithms mlkem768x25519-sha256\n", "valid symlink-glob drop-in")
 
-	gPassive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
-		RepoRoot: globDir, Policy: pol, BaseRef: "main", HeadRef: "glob-bad",
-		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: true,
+		gPassive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: globDir, Policy: pol, BaseRef: "main", HeadRef: "glob-bad",
+			Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: true,
+		})
+		if err != nil || gPassive.Verdict != model.VerifyVerdictReviewRequired {
+			t.Fatalf("B7.1 passive expected review_required, err=%v rep=%+v", err, gPassive)
+		}
+		gActiveBad, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: globDir, Policy: pol, BaseRef: "main", HeadRef: "glob-bad",
+			Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
+		})
+		if err != nil || gActiveBad.Verdict != model.VerifyVerdictFailed || !hasInvalidDirectiveErr(gActiveBad.Checks) {
+			t.Fatalf("B7.1 active bad expected InvalidDirective failure, err=%v rep=%+v", err, gActiveBad)
+		}
+		gActiveGood, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: globDir, Policy: pol, BaseRef: "main", HeadRef: "glob-good",
+			Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
+		})
+		if err != nil || gActiveGood.Verdict != model.VerifyVerdictPassed {
+			t.Fatalf("B7.1 active good expected passed, err=%v rep=%+v", err, gActiveGood)
+		}
 	})
-	if err != nil || gPassive.Verdict != model.VerifyVerdictReviewRequired {
-		t.Fatalf("B7.1 passive expected review_required, err=%v rep=%+v", err, gPassive)
-	}
-	gActiveBad, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
-		RepoRoot: globDir, Policy: pol, BaseRef: "main", HeadRef: "glob-bad",
-		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
-	})
-	if err != nil || gActiveBad.Verdict != model.VerifyVerdictFailed || !hasInvalidDirectiveErr(gActiveBad.Checks) {
-		t.Fatalf("B7.1 active bad expected InvalidDirective failure, err=%v rep=%+v", err, gActiveBad)
-	}
-	gActiveGood, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
-		RepoRoot: globDir, Policy: pol, BaseRef: "main", HeadRef: "glob-good",
-		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
-	})
-	if err != nil || gActiveGood.Verdict != model.VerifyVerdictPassed {
-		t.Fatalf("B7.1 active good expected passed, err=%v rep=%+v", err, gActiveGood)
-	}
 
 	// 2. B7.2: Root sshd_config exhausting 256-visit budget must still schedule root parent for nested ssh/ target.
-	var budgetCfg strings.Builder
-	for range 256 {
-		budgetCfg.WriteString("Include same.conf\n")
-	}
-	budgetCfg.WriteString("Include ssh/sshd_config.d/*.conf\n")
-	budgetDir := initTestGitRepo(t, map[string]string{
-		"sshd_config":               budgetCfg.String(),
-		"same.conf":                 "# harmless\n",
-		"ssh/sshd_config.d/10.conf": "KexAlgorithms curve25519-sha256\n",
+	t.Run("b7_2_visit_budget_root_parent", func(t *testing.T) {
+		t.Parallel()
+		var budgetCfg strings.Builder
+		for range 256 {
+			budgetCfg.WriteString("Include same.conf\n")
+		}
+		budgetCfg.WriteString("Include ssh/sshd_config.d/*.conf\n")
+		budgetDir := initTestGitRepo(t, map[string]string{
+			"sshd_config":               budgetCfg.String(),
+			"same.conf":                 "# harmless\n",
+			"ssh/sshd_config.d/10.conf": "KexAlgorithms curve25519-sha256\n",
+		})
+		commitFile(t, budgetDir, "budget-bad", "ssh/sshd_config.d/10.conf", "KexAlgorithms mlkem768x25519-sha256\nInvalidDirective yes\n", "invalid nested drop-in")
+		bPassive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: budgetDir, Policy: pol, BaseRef: "main", HeadRef: "budget-bad",
+			Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: true,
+		})
+		if err != nil || bPassive.Verdict != model.VerifyVerdictReviewRequired {
+			t.Fatalf("B7.2 passive expected review_required, err=%v rep=%+v", err, bPassive)
+		}
+		bActive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: budgetDir, Policy: pol, BaseRef: "main", HeadRef: "budget-bad",
+			Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
+		})
+		if err != nil || bActive.Verdict != model.VerifyVerdictFailed {
+			t.Fatalf("B7.2 active expected failed, err=%v rep=%+v", err, bActive)
+		}
 	})
-	commitFile(t, budgetDir, "budget-bad", "ssh/sshd_config.d/10.conf", "KexAlgorithms mlkem768x25519-sha256\nInvalidDirective yes\n", "invalid nested drop-in")
-	bPassive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
-		RepoRoot: budgetDir, Policy: pol, BaseRef: "main", HeadRef: "budget-bad",
-		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: true,
-	})
-	if err != nil || bPassive.Verdict != model.VerifyVerdictReviewRequired {
-		t.Fatalf("B7.2 passive expected review_required, err=%v rep=%+v", err, bPassive)
-	}
-	bActive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
-		RepoRoot: budgetDir, Policy: pol, BaseRef: "main", HeadRef: "budget-bad",
-		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
-	})
-	if err != nil || bActive.Verdict != model.VerifyVerdictFailed {
-		t.Fatalf("B7.2 active expected failed, err=%v rep=%+v", err, bActive)
-	}
 
 	// 3. B7.3: Include dirlink/../base.conf must follow dirlink before applying "..".
-	incDir := initTestGitRepo(t, map[string]string{
-		"ssh/sshd_config":     "Include dirlink/../base.conf\n",
-		"ssh/base.conf":       "KexAlgorithms mlkem768x25519-sha256\n",
-		"ssh/sub/base.conf":   "KexAlgorithms curve25519-sha256\n",
-		"ssh/sub/nested/keep": "ok\n",
-	})
-	if sErr := os.Symlink("sub/nested", filepath.Join(incDir, "ssh", "dirlink")); sErr != nil {
-		t.Fatal(sErr)
-	}
-	gitRun(incDir, "add", "ssh/dirlink")
-	gitRun(incDir, "commit", "-m", "add dirlink symlink")
-	commitFile(t, incDir, "inc-bad", "ssh/sub/base.conf", "KexAlgorithms mlkem768x25519-sha256\nInvalidDirective yes\n", "invalid real include target")
+	t.Run("b7_3_dirlink_dotdot", func(t *testing.T) {
+		t.Parallel()
+		incDir := initTestGitRepo(t, map[string]string{
+			"ssh/sshd_config":     "Include dirlink/../base.conf\n",
+			"ssh/base.conf":       "KexAlgorithms mlkem768x25519-sha256\n",
+			"ssh/sub/base.conf":   "KexAlgorithms curve25519-sha256\n",
+			"ssh/sub/nested/keep": "ok\n",
+		})
+		if sErr := os.Symlink("sub/nested", filepath.Join(incDir, "ssh", "dirlink")); sErr != nil {
+			t.Fatal(sErr)
+		}
+		gitRun(t, incDir, "add", "ssh/dirlink")
+		gitRun(t, incDir, "commit", "-m", "add dirlink symlink")
+		commitFile(t, incDir, "inc-bad", "ssh/sub/base.conf", "KexAlgorithms mlkem768x25519-sha256\nInvalidDirective yes\n", "invalid real include target")
 
-	iPassive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
-		RepoRoot: incDir, Policy: pol, BaseRef: "main", HeadRef: "inc-bad",
-		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: true,
+		iPassive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: incDir, Policy: pol, BaseRef: "main", HeadRef: "inc-bad",
+			Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: true,
+		})
+		if err != nil || iPassive.Verdict != model.VerifyVerdictReviewRequired {
+			t.Fatalf("B7.3 passive expected review_required, err=%v rep=%+v", err, iPassive)
+		}
+		iActive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: incDir, Policy: pol, BaseRef: "main", HeadRef: "inc-bad",
+			Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
+		})
+		if err != nil || iActive.Verdict != model.VerifyVerdictFailed || !hasInvalidDirectiveErr(iActive.Checks) {
+			t.Fatalf("B7.3 active expected InvalidDirective failure, err=%v rep=%+v", err, iActive)
+		}
 	})
-	if err != nil || iPassive.Verdict != model.VerifyVerdictReviewRequired {
-		t.Fatalf("B7.3 passive expected review_required, err=%v rep=%+v", err, iPassive)
-	}
-	iActive, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
-		RepoRoot: incDir, Policy: pol, BaseRef: "main", HeadRef: "inc-bad",
-		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
-	})
-	if err != nil || iActive.Verdict != model.VerifyVerdictFailed || !hasInvalidDirectiveErr(iActive.Checks) {
-		t.Fatalf("B7.3 active expected InvalidDirective failure, err=%v rep=%+v", err, iActive)
-	}
 
 	// 4. B7.4: Broken root symlink (missing/../ssh/base.conf) and 17-hop root symlink chain must fail closed.
-	brokenRootDir := initTestGitRepo(t, map[string]string{
-		"ssh/base.conf": "KexAlgorithms curve25519-sha256\n",
-	})
-	if sErr := os.Symlink("missing/../ssh/base.conf", filepath.Join(brokenRootDir, "sshd_config")); sErr != nil {
-		t.Fatal(sErr)
-	}
-	gitRun(brokenRootDir, "add", "sshd_config")
-	gitRun(brokenRootDir, "commit", "-m", "add dangling root sshd_config symlink")
-	commitFile(t, brokenRootDir, "root-fix", "ssh/base.conf", "KexAlgorithms mlkem768x25519-sha256\n", "update nested base.conf")
-	for _, noExec := range []bool{true, false} {
-		rep, runErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
-			RepoRoot: brokenRootDir, Policy: pol, BaseRef: "main", HeadRef: "root-fix",
-			Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: noExec,
+	t.Run("b7_4_dangling_root_symlink", func(t *testing.T) {
+		t.Parallel()
+		brokenRootDir := initTestGitRepo(t, map[string]string{
+			"ssh/base.conf": "KexAlgorithms curve25519-sha256\n",
 		})
-		if runErr != nil || rep.Verdict != model.VerifyVerdictFailed {
-			t.Fatalf("B7.4 dangling root symlink (noExec=%v) expected failed, err=%v rep=%+v", noExec, runErr, rep)
+		if sErr := os.Symlink("missing/../ssh/base.conf", filepath.Join(brokenRootDir, "sshd_config")); sErr != nil {
+			t.Fatal(sErr)
 		}
-		sawDiscErr := false
-		for _, chk := range rep.Checks {
-			if chk.Name == "sshd-parent-discovery" && chk.Outcome == model.OutcomeError {
-				sawDiscErr = true
+		gitRun(t, brokenRootDir, "add", "sshd_config")
+		gitRun(t, brokenRootDir, "commit", "-m", "add dangling root sshd_config symlink")
+		commitFile(t, brokenRootDir, "root-fix", "ssh/base.conf", "KexAlgorithms mlkem768x25519-sha256\n", "update nested base.conf")
+		for _, noExec := range []bool{true, false} {
+			rep, runErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+				RepoRoot: brokenRootDir, Policy: pol, BaseRef: "main", HeadRef: "root-fix",
+				Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: noExec,
+			})
+			if runErr != nil || rep.Verdict != model.VerifyVerdictFailed {
+				t.Fatalf("B7.4 dangling root symlink (noExec=%v) expected failed, err=%v rep=%+v", noExec, runErr, rep)
+			}
+			sawDiscErr := false
+			for _, chk := range rep.Checks {
+				if chk.Name == "sshd-parent-discovery" && chk.Outcome == model.OutcomeError {
+					sawDiscErr = true
+				}
+			}
+			if !sawDiscErr {
+				t.Fatalf("B7.4 dangling root symlink expected sshd-parent-discovery OutcomeError, got %+v", rep.Checks)
 			}
 		}
-		if !sawDiscErr {
-			t.Fatalf("B7.4 dangling root symlink expected sshd-parent-discovery OutcomeError, got %+v", rep.Checks)
-		}
-	}
+	})
 
 	// N8.1: Exact 16-hop root symlink chain (15 intermediate links + sshd_config) must pass active mode.
-	hop16Dir := initTestGitRepo(t, map[string]string{
-		"ssh/base.conf": "KexAlgorithms curve25519-sha256\n",
-	})
-	prevTarget16 := "ssh/base.conf"
-	for i := 15; i >= 1; i-- {
-		name := "l" + string(rune('a'+(i-1)))
-		if sErr := os.Symlink(prevTarget16, filepath.Join(hop16Dir, name)); sErr != nil {
-			t.Fatal(sErr)
-		}
-		prevTarget16 = name
-	}
-	if sErr := os.Symlink(prevTarget16, filepath.Join(hop16Dir, "sshd_config")); sErr != nil {
-		t.Fatal(sErr)
-	}
-	gitRun(hop16Dir, "add", ".")
-	gitRun(hop16Dir, "commit", "-m", "add 16-hop root sshd_config symlink")
-	commitFile(t, hop16Dir, "hop16-fix", "ssh/base.conf", "KexAlgorithms mlkem768x25519-sha256\n", "update nested base.conf")
-	h16Rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
-		RepoRoot: hop16Dir, Policy: pol, BaseRef: "main", HeadRef: "hop16-fix",
-		Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
-	})
-	if err != nil || h16Rep.Verdict != model.VerifyVerdictPassed {
-		t.Fatalf("N8.1 16-hop root symlink expected passed, err=%v rep=%+v", err, h16Rep)
-	}
-	sawH16SSHD := false
-	for _, chk := range h16Rep.Checks {
-		if chk.Name == "latis-verify-sshd" && chk.Passed && strings.Contains(chk.Output, "kex=mlkem768x25519-sha256") {
-			sawH16SSHD = true
-		}
-	}
-	if !sawH16SSHD {
-		t.Fatalf("N9.2 16-hop root symlink expected passing latis-verify-sshd with kex=mlkem768x25519-sha256, got %+v", h16Rep.Checks)
-	}
-
-	// N8.1: Exact 17-hop root symlink chain (16 intermediate links + sshd_config) must fail both modes with sshd-parent-discovery OutcomeError.
-	hop17Dir := initTestGitRepo(t, map[string]string{
-		"ssh/base.conf": "KexAlgorithms curve25519-sha256\n",
-	})
-	prevTarget17 := "ssh/base.conf"
-	for i := 16; i >= 1; i-- {
-		name := "l" + string(rune('a'+(i-1)))
-		if sErr := os.Symlink(prevTarget17, filepath.Join(hop17Dir, name)); sErr != nil {
-			t.Fatal(sErr)
-		}
-		prevTarget17 = name
-	}
-	if sErr := os.Symlink(prevTarget17, filepath.Join(hop17Dir, "sshd_config")); sErr != nil {
-		t.Fatal(sErr)
-	}
-	gitRun(hop17Dir, "add", ".")
-	gitRun(hop17Dir, "commit", "-m", "add 17-hop root sshd_config symlink")
-	commitFile(t, hop17Dir, "hop17-fix", "ssh/base.conf", "KexAlgorithms mlkem768x25519-sha256\n", "update nested base.conf")
-	for _, noExec := range []bool{true, false} {
-		rep, runErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
-			RepoRoot: hop17Dir, Policy: pol, BaseRef: "main", HeadRef: "hop17-fix",
-			Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: noExec,
+	t.Run("n8_1_16_hop_root_symlink_passes", func(t *testing.T) {
+		t.Parallel()
+		hop16Dir := initTestGitRepo(t, map[string]string{
+			"ssh/base.conf": "KexAlgorithms curve25519-sha256\n",
 		})
-		if runErr != nil || rep.Verdict != model.VerifyVerdictFailed {
-			t.Fatalf("N8.1 17-hop root symlink (noExec=%v) expected failed, err=%v rep=%+v", noExec, runErr, rep)
+		prevTarget16 := "ssh/base.conf"
+		for i := 15; i >= 1; i-- {
+			name := "l" + string(rune('a'+(i-1)))
+			if sErr := os.Symlink(prevTarget16, filepath.Join(hop16Dir, name)); sErr != nil {
+				t.Fatal(sErr)
+			}
+			prevTarget16 = name
 		}
-		sawDiscErr := false
-		for _, chk := range rep.Checks {
-			if chk.Name == "sshd-parent-discovery" && chk.Outcome == model.OutcomeError {
-				sawDiscErr = true
+		if sErr := os.Symlink(prevTarget16, filepath.Join(hop16Dir, "sshd_config")); sErr != nil {
+			t.Fatal(sErr)
+		}
+		gitRun(t, hop16Dir, "add", ".")
+		gitRun(t, hop16Dir, "commit", "-m", "add 16-hop root sshd_config symlink")
+		commitFile(t, hop16Dir, "hop16-fix", "ssh/base.conf", "KexAlgorithms mlkem768x25519-sha256\n", "update nested base.conf")
+		h16Rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: hop16Dir, Policy: pol, BaseRef: "main", HeadRef: "hop16-fix",
+			Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: false,
+		})
+		if err != nil || h16Rep.Verdict != model.VerifyVerdictPassed {
+			t.Fatalf("N8.1 16-hop root symlink expected passed, err=%v rep=%+v", err, h16Rep)
+		}
+		sawH16SSHD := false
+		for _, chk := range h16Rep.Checks {
+			if chk.Name == "latis-verify-sshd" && chk.Passed && strings.Contains(chk.Output, "kex=mlkem768x25519-sha256") {
+				sawH16SSHD = true
 			}
 		}
-		if !sawDiscErr {
-			t.Fatalf("N8.1 17-hop root symlink (noExec=%v) expected sshd-parent-discovery OutcomeError, got %+v", noExec, rep.Checks)
+		if !sawH16SSHD {
+			t.Fatalf("N9.2 16-hop root symlink expected passing latis-verify-sshd with kex=mlkem768x25519-sha256, got %+v", h16Rep.Checks)
 		}
-	}
+	})
+
+	// N8.1: Exact 17-hop root symlink chain (16 intermediate links + sshd_config) must fail both modes with sshd-parent-discovery OutcomeError.
+	t.Run("n8_1_17_hop_root_symlink_fails", func(t *testing.T) {
+		t.Parallel()
+		hop17Dir := initTestGitRepo(t, map[string]string{
+			"ssh/base.conf": "KexAlgorithms curve25519-sha256\n",
+		})
+		prevTarget17 := "ssh/base.conf"
+		for i := 16; i >= 1; i-- {
+			name := "l" + string(rune('a'+(i-1)))
+			if sErr := os.Symlink(prevTarget17, filepath.Join(hop17Dir, name)); sErr != nil {
+				t.Fatal(sErr)
+			}
+			prevTarget17 = name
+		}
+		if sErr := os.Symlink(prevTarget17, filepath.Join(hop17Dir, "sshd_config")); sErr != nil {
+			t.Fatal(sErr)
+		}
+		gitRun(t, hop17Dir, "add", ".")
+		gitRun(t, hop17Dir, "commit", "-m", "add 17-hop root sshd_config symlink")
+		commitFile(t, hop17Dir, "hop17-fix", "ssh/base.conf", "KexAlgorithms mlkem768x25519-sha256\n", "update nested base.conf")
+		for _, noExec := range []bool{true, false} {
+			rep, runErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+				RepoRoot: hop17Dir, Policy: pol, BaseRef: "main", HeadRef: "hop17-fix",
+				Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX}, NoExec: noExec,
+			})
+			if runErr != nil || rep.Verdict != model.VerifyVerdictFailed {
+				t.Fatalf("N8.1 17-hop root symlink (noExec=%v) expected failed, err=%v rep=%+v", noExec, runErr, rep)
+			}
+			sawDiscErr := false
+			for _, chk := range rep.Checks {
+				if chk.Name == "sshd-parent-discovery" && chk.Outcome == model.OutcomeError {
+					sawDiscErr = true
+				}
+			}
+			if !sawDiscErr {
+				t.Fatalf("N8.1 17-hop root symlink (noExec=%v) expected sshd-parent-discovery OutcomeError, got %+v", noExec, rep.Checks)
+			}
+		}
+	})
 }
 
 func TestRunVerifyStepLoop9GlobSymlinkSemantics(t *testing.T) {
+	t.Parallel()
 	pol, err := policy.Default("")
 	if err != nil {
 		t.Fatal(err)
@@ -1758,6 +1758,7 @@ func TestRunVerifyStepLoop9GlobSymlinkSemantics(t *testing.T) {
 }
 
 func TestRunVerifyStepLoop10SymlinkDiscoveryOrderAndBackups(t *testing.T) {
+	t.Parallel()
 	pol, err := policy.Default("")
 	if err != nil {
 		t.Fatal(err)
@@ -1921,6 +1922,7 @@ func TestRunVerifyStepLoop10SymlinkDiscoveryOrderAndBackups(t *testing.T) {
 }
 
 func TestRunVerifyStepLoop11LiteralFileAliasBracketRootAndDirActivation(t *testing.T) {
+	t.Parallel()
 	pol, err := policy.Default("")
 	if err != nil {
 		t.Fatal(err)
@@ -2035,6 +2037,7 @@ func TestRunVerifyStepLoop11LiteralFileAliasBracketRootAndDirActivation(t *testi
 }
 
 func TestRunVerifyStepLoop12WhitespaceWildcardBackupsAndDirDeletion(t *testing.T) {
+	t.Parallel()
 	pol, err := policy.Default("")
 	if err != nil {
 		t.Fatal(err)
@@ -2189,6 +2192,7 @@ func TestRunVerifyStepLoop12WhitespaceWildcardBackupsAndDirDeletion(t *testing.T
 }
 
 func TestRunVerifyStepLoop13BackslashPathsDeletionOnlyAndAliasRetarget(t *testing.T) {
+	t.Parallel()
 	pol, err := policy.Default("")
 	if err != nil {
 		t.Fatal(err)
@@ -2373,6 +2377,7 @@ func TestRunVerifyStepLoop13BackslashPathsDeletionOnlyAndAliasRetarget(t *testin
 }
 
 func TestRunVerifyStepLoop14NestedWildcardAliasBackupAndControl(t *testing.T) {
+	t.Parallel()
 	pol, err := policy.Default("")
 	if err != nil {
 		t.Fatal(err)

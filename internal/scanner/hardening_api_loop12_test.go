@@ -186,6 +186,7 @@ components:
 }
 
 func TestHardeningAPILoop12(t *testing.T) {
+	t.Parallel()
 	pol := loop12APIHardeningPolicy(t)
 	rules := []model.RuleID{policy.RuleHardeningAPISchema}
 

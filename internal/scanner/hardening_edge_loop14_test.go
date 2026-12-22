@@ -40,6 +40,7 @@ func loop14CountRule(findings []model.Finding, ruleID model.RuleID) int {
 }
 
 func TestHardeningEdgeLoop14(t *testing.T) {
+	t.Parallel()
 	pol := loop14EdgeHardeningPolicy(t)
 
 	t.Run("b4_envoy_default_filter_chain_loopback_skip", func(t *testing.T) {

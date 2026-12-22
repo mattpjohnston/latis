@@ -85,6 +85,7 @@ func startAcceptEOFListener(t *testing.T) (addr string, cleanup func()) {
 //     interrupted by a parent ctx deadline MUST NOT silently return 0 findings:
 //     both LATIS-TLS-001 probe-error and LATIS-HARD-004 exposure-probe-incomplete fire.
 func TestLoop5_Blocking19_ParentCtxIncompleteFailsClosedAcrossNonPrivateAndPackAll(t *testing.T) {
+	t.Parallel()
 	hardPol, err := policy.Default("")
 	if err != nil {
 		t.Fatal(err)
@@ -355,6 +356,7 @@ func TestLoop5_Blocking19_ParentCtxIncompleteFailsClosedAcrossNonPrivateAndPackA
 //  3. A firewall-dropped (TCPConnected=false) per-target timeout under a healthy parent ctx
 //     does NOT false-positive as exposure-probe-incomplete.
 func TestLoop5_Blocking20_PrivateJWKSAcceptEOFAndPerTargetTimeout(t *testing.T) {
+	t.Parallel()
 	hardPol, err := policy.Default("")
 	if err != nil {
 		t.Fatal(err)
@@ -555,6 +557,7 @@ func TestLoop5_Blocking20_PrivateJWKSAcceptEOFAndPerTargetTimeout(t *testing.T) 
 //     IPv4-compatible IPv6, and 6to4 embedding denied IPv4s are all rejected by discovery.
 //  2. Discovery caps total returned targets deterministically at 1024 in sorted order.
 func TestLoop5_Nit4_SSRFHostDenylistAndDiscoveryTargetCap(t *testing.T) {
+	t.Parallel()
 	t.Run("ssrf_denylist_rejects_obfuscated_and_metadata_hosts", func(t *testing.T) {
 		root := t.TempDir()
 
@@ -686,6 +689,7 @@ spec:
 // preserves real non-context errors (connection refused / cert error) without marking
 // ProbeIncomplete when parent ctx is healthy or errors are non-context.
 func TestLoop5_Nit14_RealErrorNotOverwrittenByParentCtx(t *testing.T) {
+	t.Parallel()
 	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

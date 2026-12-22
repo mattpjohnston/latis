@@ -6,6 +6,7 @@ import (
 	"crypto/elliptic"
 	"crypto/tls"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -41,23 +42,23 @@ func newQuietTLSServer(handler http.Handler) *httptest.Server {
 //  4. Dial/handshake timeout when parent ctx deadline governs (deadlineFromParentCtx)
 //     MUST set ProbeIncomplete=true while healthy parent ctx does not false-positive.
 func TestLoop7_Blocking21_JWKSParentCtxFailClosed(t *testing.T) {
+	t.Parallel()
 	hardPol, err := policy.Default("")
 	if err != nil {
 		t.Fatal(err)
 	}
 	hardPol.Pack = model.PackHardening
 
-	assertJWKSIncompleteFinding := func(t *testing.T, label string, target probe.Target, rep *probe.Report) {
-		t.Helper()
+	checkJWKSIncompleteFinding := func(label string, target probe.Target, rep *probe.Report) error {
 		if invErr := rep.Scan.ValidateInvariants(); invErr != nil {
-			t.Fatalf("%s: ScanResult violated invariants: %v", label, invErr)
+			return fmt.Errorf("%s: ScanResult violated invariants: %w", label, invErr)
 		}
 		if len(rep.JWKSProbes) != 1 {
-			t.Fatalf("%s: expected 1 JWKS probe result, got %d", label, len(rep.JWKSProbes))
+			return fmt.Errorf("%s: expected 1 JWKS probe result, got %d", label, len(rep.JWKSProbes))
 		}
 		jp := rep.JWKSProbes[0]
 		if !jp.ProbeIncomplete || jp.Error == "" {
-			t.Fatalf("%s: expected ProbeIncomplete=true and non-empty Error, got %+v", label, jp)
+			return fmt.Errorf("%s: expected ProbeIncomplete=true and non-empty Error, got %+v", label, jp)
 		}
 		wantFP := policy.Fingerprint(policy.RuleHardeningExposureDrift, target.CanonicalKey(), "exposure-probe-incomplete")
 		found := false
@@ -70,7 +71,14 @@ func TestLoop7_Blocking21_JWKSParentCtxFailClosed(t *testing.T) {
 			}
 		}
 		if !found {
-			t.Fatalf("%s: fail-open (missing LATIS-HARD-004 exposure-probe-incomplete %s); probe=%+v findings=%+v", label, wantFP, jp, rep.Scan.ActiveFindings)
+			return fmt.Errorf("%s: fail-open (missing LATIS-HARD-004 exposure-probe-incomplete %s); probe=%+v findings=%+v", label, wantFP, jp, rep.Scan.ActiveFindings)
+		}
+		return nil
+	}
+	assertJWKSIncompleteFinding := func(t *testing.T, label string, target probe.Target, rep *probe.Report) {
+		t.Helper()
+		if err := checkJWKSIncompleteFinding(label, target, rep); err != nil {
+			t.Fatal(err)
 		}
 	}
 
@@ -92,40 +100,81 @@ func TestLoop7_Blocking21_JWKSParentCtxFailClosed(t *testing.T) {
 			t.Fatal(parseErr)
 		}
 
-		// 100 iterations with 20ms parent deadline against 2s per-target timeout.
+		// 100 iterations with 20ms parent deadline against 2s per-target timeout (bounded concurrency).
+		const workers = 10
+		deadlineCh := make(chan int, 100)
 		for iter := range 100 {
-			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
-			rep, runErr := probe.Run(ctx, []probe.Target{target}, probe.Options{
-				Name:               "loop7-21-deadline",
-				InsecureSkipVerify: true,
-				Timeout:            2 * time.Second,
-				Concurrency:        1,
-				Vantage:            probe.VantageExternal,
-			}, hardPol)
-			cancel()
-			if runErr != nil {
-				t.Fatalf("deadline iter %d: probe.Run: %v", iter, runErr)
-			}
-			assertJWKSIncompleteFinding(t, "deadline", target, rep)
+			deadlineCh <- iter
+		}
+		close(deadlineCh)
+		var deadlineWG sync.WaitGroup
+		deadlineWG.Add(workers)
+		for range workers {
+			go func() {
+				defer deadlineWG.Done()
+				for iter := range deadlineCh {
+					ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+					rep, runErr := probe.Run(ctx, []probe.Target{target}, probe.Options{
+						Name:               "loop7-21-deadline",
+						InsecureSkipVerify: true,
+						Timeout:            2 * time.Second,
+						Concurrency:        1,
+						Vantage:            probe.VantageExternal,
+					}, hardPol)
+					cancel()
+					if runErr != nil {
+						t.Errorf("deadline iter %d: probe.Run: %v", iter, runErr)
+						return
+					}
+					if err := checkJWKSIncompleteFinding("deadline", target, rep); err != nil {
+						t.Errorf("deadline iter %d: %v", iter, err)
+						return
+					}
+				}
+			}()
+		}
+		deadlineWG.Wait()
+		if t.Failed() {
+			t.FailNow()
 		}
 
-		// 30 iterations with 40ms parent cancel against 2s per-target timeout.
+		// 30 iterations with 40ms parent cancel against 2s per-target timeout (bounded concurrency).
+		cancelCh := make(chan int, 30)
 		for iter := range 30 {
-			ctx, cancel := context.WithCancel(t.Context())
-			timer := time.AfterFunc(40*time.Millisecond, cancel)
-			rep, runErr := probe.Run(ctx, []probe.Target{target}, probe.Options{
-				Name:               "loop7-21-cancel",
-				InsecureSkipVerify: true,
-				Timeout:            2 * time.Second,
-				Concurrency:        1,
-				Vantage:            probe.VantageExternal,
-			}, hardPol)
-			timer.Stop()
-			cancel()
-			if runErr != nil {
-				t.Fatalf("cancel iter %d: probe.Run: %v", iter, runErr)
-			}
-			assertJWKSIncompleteFinding(t, "cancel", target, rep)
+			cancelCh <- iter
+		}
+		close(cancelCh)
+		var cancelWG sync.WaitGroup
+		cancelWG.Add(workers)
+		for range workers {
+			go func() {
+				defer cancelWG.Done()
+				for iter := range cancelCh {
+					ctx, cancel := context.WithCancel(t.Context())
+					timer := time.AfterFunc(40*time.Millisecond, cancel)
+					rep, runErr := probe.Run(ctx, []probe.Target{target}, probe.Options{
+						Name:               "loop7-21-cancel",
+						InsecureSkipVerify: true,
+						Timeout:            2 * time.Second,
+						Concurrency:        1,
+						Vantage:            probe.VantageExternal,
+					}, hardPol)
+					timer.Stop()
+					cancel()
+					if runErr != nil {
+						t.Errorf("cancel iter %d: probe.Run: %v", iter, runErr)
+						return
+					}
+					if err := checkJWKSIncompleteFinding("cancel", target, rep); err != nil {
+						t.Errorf("cancel iter %d: %v", iter, err)
+						return
+					}
+				}
+			}()
+		}
+		cancelWG.Wait()
+		if t.Failed() {
+			t.FailNow()
 		}
 
 		// Deterministic handler-entry cancel so extreme CPU load cannot starve handler entry.
@@ -356,6 +405,7 @@ func TestLoop7_Blocking21_JWKSParentCtxFailClosed(t *testing.T) {
 //   - Coalesced pre-banner lines + SSH banner + SSH_MSG_KEXINIT written in a single TCP
 //     packet MUST still parse cleanly without losing buffered KEXINIT bytes.
 func TestLoop7_Nit4_SSHBannerBoundedRead(t *testing.T) {
+	t.Parallel()
 	t.Run("100kb_stream_without_newline_fails_bounded_and_fast", func(t *testing.T) {
 		ln, listenErr := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 		if listenErr != nil {
@@ -484,6 +534,7 @@ func TestLoop7_Nit4_SSHBannerBoundedRead(t *testing.T) {
 //   - probe.Run(nil, ...) MUST default nil ctx to context.Background() without panicking.
 //   - Empty or whitespace-only Target.Addr MUST fail upfront with an explicit validation error.
 func TestLoop7_Nit5_ProbeRunNilCtxAndEmptyTargetAddr(t *testing.T) {
+	t.Parallel()
 	pol, err := policy.Default("")
 	if err != nil {
 		t.Fatal(err)
@@ -542,6 +593,7 @@ func TestLoop7_Nit5_ProbeRunNilCtxAndEmptyTargetAddr(t *testing.T) {
 //   - Conversely, when parent ctx deadline is shorter than opts.Timeout (or opts.Timeout == 0),
 //     ProbeIncomplete MUST be true.
 func TestLoop7_Nit6_ProbeTLSHandshakeDeadlineWindowSkew(t *testing.T) {
+	t.Parallel()
 	silentAddr, stopSilent := startSilentTCPListener(t)
 	defer stopSilent()
 
