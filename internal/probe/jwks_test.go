@@ -19,6 +19,7 @@ import (
 )
 
 func TestParseJWKSAndOIDCTargets(t *testing.T) {
+	t.Parallel()
 	t1, err := probe.ParseTarget("jwks://auth.example.com/.well-known/jwks.json")
 	if err != nil {
 		t.Fatal(err)
@@ -49,6 +50,7 @@ func TestParseJWKSAndOIDCTargets(t *testing.T) {
 }
 
 func TestLiveJWKSAndOIDCProbe(t *testing.T) {
+	t.Parallel()
 	rsa2048, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
@@ -200,6 +202,7 @@ func TestLiveJWKSAndOIDCProbe(t *testing.T) {
 }
 
 func TestDiscoverJWKSTargets(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	istioRA := `apiVersion: security.istio.io/v1
 kind: RequestAuthentication

@@ -45,6 +45,7 @@ func assertScanDifferentialEqual(t *testing.T, label string, fresh, cached *mode
 }
 
 func TestDifferentialAuditStateSkipEquivalence(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	// Clean Go files (no crypto assets or cross-file signals -> eligible for audit-state skipping).

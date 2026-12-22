@@ -67,6 +67,7 @@ func buildSwagger2JSONDiamondSpec(levels int, rootInline bool, leafSchema string
 }
 
 func TestHardeningAPILoop10(t *testing.T) {
+	t.Parallel()
 	pol := hardeningPolicy(t, model.PackHardening)
 	rules := []model.RuleID{policy.RuleHardeningAPISchema}
 

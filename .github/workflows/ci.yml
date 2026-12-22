@@ -9,7 +9,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  tests:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -26,16 +26,28 @@ jobs:
           go mod tidy -diff
       - name: Check formatting
         run: test -z "$(gofmt -l .)"
+      - name: Run go vet
+        run: go vet ./...
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
           version: v2.15.0
-      - name: Run go vet and full race test suite
-        run: |
-          go vet ./...
-          go test -race -count=1 -v ./...
       - name: Run Z3 formal invariant proofs
         run: ./scripts/verify-formal
+
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
+          cache: true
+          cache-dependency-path: go.sum
+      - name: Verify Go modules
+        run: go mod verify
+      - name: Run full race test suite
+        run: go test -race -count=1 ./...
 
   resilience:
     runs-on: ubuntu-latest
@@ -52,6 +64,18 @@ jobs:
         run: ./scripts/mutate
       - name: Run bounded fuzz smoke sweep
         run: FUZZTIME=2s ./scripts/fuzz
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
+          cache: true
+          cache-dependency-path: go.sum
+      - name: Verify Go modules
+        run: go mod verify
       - name: Build reproducible static binary, run loopback self-test, and self-scan
         run: |
           GRAMMAR_TAGS="grammar_subset,grammar_subset_python,grammar_subset_java,grammar_subset_kotlin,grammar_subset_rust,grammar_subset_javascript,grammar_subset_typescript,grammar_subset_tsx,grammar_subset_hcl"
@@ -64,12 +88,14 @@ jobs:
           ./latis-1 scan . --json=false --fail-on-error
 
   verify:
-    needs: [tests, resilience]
+    needs: [lint, tests, resilience, build]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Require both suites
+      - name: Require all suites
         env:
+          LINT: ${{ needs.lint.result }}
           TESTS: ${{ needs.tests.result }}
           RESILIENCE: ${{ needs.resilience.result }}
-        run: test "$TESTS" = success && test "$RESILIENCE" = success
+          BUILD: ${{ needs.build.result }}
+        run: test "$LINT" = success && test "$TESTS" = success && test "$RESILIENCE" = success && test "$BUILD" = success

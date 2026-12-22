@@ -66,6 +66,7 @@ func buildSyntheticPQCDERCert(t *testing.T, cn string, keyOID, sigOID asn1.Objec
 }
 
 func TestInspectMLDSASLHDSAAndMTCCertificates(t *testing.T) {
+	t.Parallel()
 	ql2027, _ := policy.Default("quantum-leap-2027")
 	cnsa, _ := policy.Default("cnsa-2.0")
 

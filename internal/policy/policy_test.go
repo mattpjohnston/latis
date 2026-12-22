@@ -9,6 +9,7 @@ import (
 )
 
 func TestPolicyDecisionsByProfile(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -54,6 +55,7 @@ func TestPolicyDecisionsByProfile(t *testing.T) {
 }
 
 func TestFeedbackBoundaryParsingAndExpiry(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	ledger, err := policy.LoadFeedback(dir)
 	if err != nil {
@@ -115,6 +117,7 @@ func TestFeedbackBoundaryParsingAndExpiry(t *testing.T) {
 }
 
 func TestPolicyComplianceAndEvaluators(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -188,6 +191,7 @@ func TestPolicyComplianceAndEvaluators(t *testing.T) {
 }
 
 func TestQuantumLeap2027PolicyProfile(t *testing.T) {
+	t.Parallel()
 	ql, err := policy.Default("quantum-leap-2027")
 	if err != nil {
 		t.Fatal(err)
@@ -251,6 +255,7 @@ func TestQuantumLeap2027PolicyProfile(t *testing.T) {
 }
 
 func TestOpenSSH106PolicyEvaluators(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -396,6 +401,7 @@ func TestOpenSSH106PolicyEvaluators(t *testing.T) {
 }
 
 func TestParsePackAndScopeKeys(t *testing.T) {
+	t.Parallel()
 	validCases := []struct {
 		raw  string
 		want model.PackID
@@ -463,6 +469,7 @@ func TestParsePackAndScopeKeys(t *testing.T) {
 }
 
 func TestRuleCatalogPackAssignments(t *testing.T) {
+	t.Parallel()
 	catalog := policy.Rules()
 	pqcCount := 0
 	hardeningRules := map[model.RuleID]model.RuleMeta{}

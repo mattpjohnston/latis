@@ -298,51 +298,72 @@ func runFleetSimulation(t *testing.T, sc fleetSimScenario) fleetSimOutcome {
 }
 
 func TestDeterministicFleetSimulation(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping multi-pass fleet simulation in -short mode")
 	}
-	var seed1First fleetSimOutcome
 	for seed := uint64(1); seed <= 4; seed++ {
 		sc := buildFleetSimScenario(seed)
 		t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {
-			out := runFleetSimulation(t, sc)
-			if seed == 1 {
-				seed1First = out
-				if out.hasFailures || out.trackedCount != 4 {
-					t.Fatalf("seed 1 expected all clean with 4 tracked PRs, got hasFailures=%v prs=%d", out.hasFailures, out.trackedCount)
+			t.Parallel()
+			if seed != 1 {
+				out := runFleetSimulation(t, sc)
+				if !out.hasFailures {
+					t.Fatalf("seed %d has a plateauing repo and must report HasFailures()=true", seed)
 				}
-			} else if !out.hasFailures {
-				t.Fatalf("seed %d has a plateauing repo and must report HasFailures()=true", seed)
+				return
+			}
+
+			// Run seed 1 and its independent determinism replay concurrently inside the same
+			// selectable subtest so targeted `-run` filters never compare against a zero value.
+			var (
+				seed1First     fleetSimOutcome
+				seed1Replay    fleetSimOutcome
+				seed1FirstRan  bool
+				seed1ReplayRan bool
+			)
+			t.Run("runs", func(t *testing.T) {
+				t.Run("first", func(t *testing.T) {
+					t.Parallel()
+					seed1First = runFleetSimulation(t, sc)
+					seed1FirstRan = true
+					if seed1First.hasFailures || seed1First.trackedCount != 4 {
+						t.Fatalf("seed 1 expected all clean with 4 tracked PRs, got hasFailures=%v prs=%d", seed1First.hasFailures, seed1First.trackedCount)
+					}
+				})
+				t.Run("replay", func(t *testing.T) {
+					t.Parallel()
+					seed1Replay = runFleetSimulation(t, buildFleetSimScenario(1))
+					seed1ReplayRan = true
+				})
+			})
+			if t.Failed() || !seed1FirstRan || !seed1ReplayRan {
+				return
+			}
+			if seed1Replay.passes != seed1First.passes || seed1Replay.trackedCount != seed1First.trackedCount || seed1Replay.hasFailures != seed1First.hasFailures {
+				t.Fatalf("seed 1 replay diverged: first=%+v replay=%+v", seed1First, seed1Replay)
+			}
+			if len(seed1Replay.finalStatus) != len(seed1First.finalStatus) {
+				t.Fatalf("seed 1 status map size diverged: %v vs %v", seed1First.finalStatus, seed1Replay.finalStatus)
+			}
+			for id, st := range seed1First.finalStatus {
+				if seed1Replay.finalStatus[id] != st {
+					t.Fatalf("seed 1 repo %s status diverged: first=%s replay=%s", id, st, seed1Replay.finalStatus[id])
+				}
+			}
+			for k, st := range seed1First.prKeys {
+				if seed1Replay.prKeys[k] != st {
+					t.Fatalf("seed 1 PR %s status diverged: first=%s replay=%s", k, st, seed1Replay.prKeys[k])
+				}
+			}
+			if len(seed1Replay.passUsage) != len(seed1First.passUsage) {
+				t.Fatalf("seed 1 passUsage length diverged: %+v vs %+v", seed1First.passUsage, seed1Replay.passUsage)
+			}
+			for i := range seed1First.passUsage {
+				if seed1Replay.passUsage[i] != seed1First.passUsage[i] {
+					t.Fatalf("seed 1 pass %d usage diverged: first=%+v replay=%+v", i+1, seed1First.passUsage[i], seed1Replay.passUsage[i])
+				}
 			}
 		})
 	}
-
-	// Re-run seed 1 independently and assert identical deterministic convergence.
-	t.Run("seed_1_determinism_replay", func(t *testing.T) {
-		replay := runFleetSimulation(t, buildFleetSimScenario(1))
-		if replay.passes != seed1First.passes || replay.trackedCount != seed1First.trackedCount || replay.hasFailures != seed1First.hasFailures {
-			t.Fatalf("seed 1 replay diverged: first=%+v replay=%+v", seed1First, replay)
-		}
-		if len(replay.finalStatus) != len(seed1First.finalStatus) {
-			t.Fatalf("seed 1 status map size diverged: %v vs %v", seed1First.finalStatus, replay.finalStatus)
-		}
-		for id, st := range seed1First.finalStatus {
-			if replay.finalStatus[id] != st {
-				t.Fatalf("seed 1 repo %s status diverged: first=%s replay=%s", id, st, replay.finalStatus[id])
-			}
-		}
-		for k, st := range seed1First.prKeys {
-			if replay.prKeys[k] != st {
-				t.Fatalf("seed 1 PR %s status diverged: first=%s replay=%s", k, st, replay.prKeys[k])
-			}
-		}
-		if len(replay.passUsage) != len(seed1First.passUsage) {
-			t.Fatalf("seed 1 passUsage length diverged: %+v vs %+v", seed1First.passUsage, replay.passUsage)
-		}
-		for i := range seed1First.passUsage {
-			if replay.passUsage[i] != seed1First.passUsage[i] {
-				t.Fatalf("seed 1 pass %d usage diverged: first=%+v replay=%+v", i+1, seed1First.passUsage[i], replay.passUsage[i])
-			}
-		}
-	})
 }

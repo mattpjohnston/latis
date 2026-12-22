@@ -31,6 +31,7 @@ type refFindingState struct {
 }
 
 func TestModelAuditStateLedgerStateMachine(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(42, 99))
 	repoDir := t.TempDir()
 	ledger := policy.NewAuditStateLedger()

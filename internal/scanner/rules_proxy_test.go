@@ -9,6 +9,7 @@ import (
 )
 
 func TestHAProxyTLSScanning(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -225,6 +226,7 @@ version = 1.0.0
 }
 
 func TestEnvoyYAMLAndJSONTLSScanning(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -474,6 +476,7 @@ spec:
 }
 
 func TestTraefikYAMLCRDAndTOMLTLSScanning(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -800,6 +803,7 @@ spec:
 }
 
 func TestProxyFileDiscoveryAndTOMLManifestNonRegression(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)

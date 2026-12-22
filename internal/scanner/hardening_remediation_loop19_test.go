@@ -557,7 +557,6 @@ paths:
 		for _, n := range []int{100, 200, 400} {
 			base := buildFailedDiagDocs(n, false, false)
 			head := buildFailedDiagDocs(n, true, true)
-			runtime.GC()
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)
 			s := time.Now()

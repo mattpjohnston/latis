@@ -13,6 +13,7 @@ import (
 )
 
 func TestRenderVerifyStepMarkdownPassiveAndFailed(t *testing.T) {
+	t.Parallel()
 	passive := &migrate.VerifyStepReport{
 		SchemaVersion: migrate.VerifyStepSchemaVersion,
 		Verdict:       model.VerifyVerdictReviewRequired,
@@ -150,6 +151,7 @@ func TestRenderVerifyStepMarkdownPassiveAndFailed(t *testing.T) {
 }
 
 func TestMigrateRenderMarkdownPackTitlesAndEvidence(t *testing.T) {
+	t.Parallel()
 	hardRep := &migrate.Report{
 		Repo:       "/repo/acme",
 		Policy:     string(policy.ProfileNSAHybrid2026),
@@ -236,6 +238,7 @@ func TestMigrateRenderMarkdownPackTitlesAndEvidence(t *testing.T) {
 }
 
 func TestVerifyStepTruncationAndEscapingAndUTF8(t *testing.T) {
+	t.Parallel()
 	files := make([]string, 12)
 	findings := make([]model.Finding, 12)
 	for i := range 12 {

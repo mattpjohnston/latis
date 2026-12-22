@@ -10,6 +10,7 @@ import (
 )
 
 func TestFleetRenderMarkdownProvenance(t *testing.T) {
+	t.Parallel()
 	rep := &fleet.Report{
 		FleetName: "edge-fleet",
 		StateDir:  "/tmp/state",

@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math/big"
 	"net"
 	"os"
@@ -23,7 +24,10 @@ import (
 	"time"
 )
 
-var latisBin string
+var (
+	latisBin      string
+	cliGitSkelDir string
+)
 
 type cliResult struct {
 	exitCode int
@@ -50,10 +54,61 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 
+	skelDir := filepath.Join(tmpDir, "git-skeleton")
+	if err := os.MkdirAll(skelDir, 0o750); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		fmt.Fprintf(os.Stderr, "mkdir git skeleton: %v\n", err)
+		os.Exit(1)
+	}
+	for _, args := range [][]string{
+		{"init", "-b", "main"},
+		{"config", "user.name", "Latis Test"},
+		{"config", "user.email", "test@latis.invalid"},
+		{"config", "commit.gpgsign", "false"},
+	} {
+		gitCmd := exec.CommandContext(context.Background(), "git", append([]string{"-C", skelDir}, args...)...)
+		gitCmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+		if out, gErr := gitCmd.CombinedOutput(); gErr != nil {
+			_ = os.RemoveAll(tmpDir)
+			fmt.Fprintf(os.Stderr, "init cli git skeleton %v: %v\n%s", args, gErr, out)
+			os.Exit(1)
+		}
+	}
+
 	latisBin = binPath
+	cliGitSkelDir = skelDir
 	code := m.Run()
 	_ = os.RemoveAll(tmpDir)
 	os.Exit(code)
+}
+
+func copyCLIGitSkeleton(src, dst string) error {
+	return filepath.WalkDir(src, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o750)
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		perm := info.Mode().Perm()
+		if perm == 0 {
+			perm = 0o600
+		}
+		return os.WriteFile(target, data, perm)
+	})
 }
 
 func runLatis(t *testing.T, workDir string, args ...string) cliResult {
@@ -101,8 +156,8 @@ func writeTestFile(t *testing.T, root, rel, content string) string {
 
 func initTestGitRepo(t *testing.T, repo string) func(args ...string) {
 	t.Helper()
-	if err := os.MkdirAll(repo, 0o750); err != nil {
-		t.Fatal(err)
+	if err := copyCLIGitSkeleton(cliGitSkelDir, repo); err != nil {
+		t.Fatalf("copy cached git skeleton: %v", err)
 	}
 	mustGit := func(args ...string) {
 		t.Helper()
@@ -112,10 +167,6 @@ func initTestGitRepo(t *testing.T, repo string) func(args ...string) {
 			t.Fatalf("git %v failed: %v\n%s", args, err, out)
 		}
 	}
-	mustGit("init", "-b", "main")
-	mustGit("config", "user.name", "Latis Test")
-	mustGit("config", "user.email", "test@latis.invalid")
-	mustGit("config", "commit.gpgsign", "false")
 	return mustGit
 }
 
@@ -172,6 +223,7 @@ func startLoopbackTLS(t *testing.T, cert tls.Certificate, curves []tls.CurveID) 
 }
 
 func TestCLITopLevelExitCodes(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 
 	t.Run("no_args_usage_exit_2", func(t *testing.T) {
@@ -202,6 +254,7 @@ func TestCLITopLevelExitCodes(t *testing.T) {
 }
 
 func TestCLIScanExitCodes(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 
 	cleanRepo := filepath.Join(workDir, "clean")
@@ -245,6 +298,7 @@ func TestCLIScanExitCodes(t *testing.T) {
 }
 
 func TestCLIDiffExitCodes(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 	repo := filepath.Join(workDir, "repo")
 	mustGit := initTestGitRepo(t, repo)
@@ -309,6 +363,7 @@ func TestCLIDiffExitCodes(t *testing.T) {
 }
 
 func TestCLIVerifyExitCodes(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 
 	p384Cert := generateLoopbackCert(t, elliptic.P384(), "verify-pqc.local")
@@ -351,6 +406,7 @@ func TestCLIVerifyExitCodes(t *testing.T) {
 }
 
 func TestCLIProbeExitCodes(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 
 	p384Cert := generateLoopbackCert(t, elliptic.P384(), "probe-pqc.local")
@@ -401,6 +457,7 @@ func TestCLIProbeExitCodes(t *testing.T) {
 }
 
 func TestCLIInitExitCodes(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 	targetRepo := filepath.Join(workDir, "target-repo")
 	if err := os.MkdirAll(targetRepo, 0o750); err != nil {
@@ -425,6 +482,7 @@ func TestCLIInitExitCodes(t *testing.T) {
 }
 
 func TestCLIRollupExitCodes(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 	repoDir := filepath.Join(workDir, "repo")
 	writeTestFile(t, repoDir, "nginx/pqc.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
@@ -467,6 +525,7 @@ func TestCLIRollupExitCodes(t *testing.T) {
 }
 
 func TestCLIFeedbackExitCodes(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 	repoDir := filepath.Join(workDir, "repo")
 	if err := os.MkdirAll(repoDir, 0o750); err != nil {
@@ -527,6 +586,7 @@ func TestCLIFeedbackExitCodes(t *testing.T) {
 }
 
 func TestCLIPlanExitCodes(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 	repoDir := filepath.Join(workDir, "repo")
 	writeTestFile(t, repoDir, "go/go.mod", "module example.com/app\n\ngo 1.22\n")
@@ -576,6 +636,7 @@ func TestCLIPlanExitCodes(t *testing.T) {
 }
 
 func TestCLIMigrateExitCodes(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 
 	initRepo := func(t *testing.T, name string) string {
@@ -744,6 +805,7 @@ func TestCLIMigrateExitCodes(t *testing.T) {
 }
 
 func TestCLIDiffGateFailsYAMLShapes(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 	repo := filepath.Join(workDir, "yaml-shapes-repo")
 	mustGit := initTestGitRepo(t, repo)
@@ -785,6 +847,7 @@ func TestCLIDiffGateFailsYAMLShapes(t *testing.T) {
 }
 
 func TestCLIDiffGateFailsSSHCRSeparator(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 	repo := filepath.Join(workDir, "ssh-cr-repo")
 	mustGit := initTestGitRepo(t, repo)
@@ -812,6 +875,7 @@ func TestCLIDiffGateFailsSSHCRSeparator(t *testing.T) {
 }
 
 func TestCLIProbeDiscover(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 	discDir := filepath.Join(workDir, "infra-repo")
 	writeTestFile(t, discDir, "nginx/edge.conf", "server {\n  listen 443 ssl;\n  server_name edge.example.com _ *.wild.example.com;\n}\n")
@@ -905,6 +969,7 @@ func TestCLIProbeDiscover(t *testing.T) {
 }
 
 func TestCLIQuantumLeap2027PolicyEscalation(t *testing.T) {
+	t.Parallel()
 	repo := t.TempDir()
 	writeTestFile(t, repo, "etc/ssh/sshd_config", strings.Join([]string{
 		"KexAlgorithms mlkem768x25519-sha256",
@@ -926,6 +991,7 @@ func TestCLIQuantumLeap2027PolicyEscalation(t *testing.T) {
 }
 
 func TestCLIAuditStateAndChallengerWorkflow(t *testing.T) {
+	t.Parallel()
 	repo := t.TempDir()
 	mustGit := initTestGitRepo(t, repo)
 

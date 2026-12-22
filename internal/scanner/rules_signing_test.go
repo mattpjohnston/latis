@@ -56,6 +56,7 @@ func indentPEM(pemStr, indent string) string {
 }
 
 func TestSigstoreAndKyvernoSigningPolicies(t *testing.T) {
+	t.Parallel()
 	hybrid, _ := policy.Default("nsa-hybrid-2026")
 	ql2027, _ := policy.Default("quantum-leap-2027")
 
@@ -115,6 +116,7 @@ spec:
 }
 
 func TestGitHubActionsAndGPGConfSigningScanner(t *testing.T) {
+	t.Parallel()
 	hybrid, _ := policy.Default("nsa-hybrid-2026")
 	ql2027, _ := policy.Default("quantum-leap-2027")
 

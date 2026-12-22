@@ -14,6 +14,7 @@ import (
 )
 
 func TestDiscoverDeclaredExposure(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 
 	// 1. Nginx: loopback/RFC1918 binds, server-level deny all private CIDRs, and public binds.
@@ -404,6 +405,7 @@ spec:
 }
 
 func TestDiscoverDeduplicationPreservesStricterExposure(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 
 	// Public declaration sorts alphabetically BEFORE private declaration.
@@ -444,6 +446,7 @@ spec:
 }
 
 func TestDiffExposurePure(t *testing.T) {
+	t.Parallel()
 	hardPol, err := policy.Default("")
 	if err != nil {
 		t.Fatal(err)
@@ -657,6 +660,7 @@ func TestDiffExposurePure(t *testing.T) {
 }
 
 func TestLiveLoopbackExposureDriftPacks(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -792,6 +796,7 @@ func TestLiveLoopbackExposureDriftPacks(t *testing.T) {
 }
 
 func TestLiveLoopbackCleartextDetection(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 
 	hardPol, err := policy.Default("")
@@ -888,6 +893,7 @@ func TestLiveLoopbackCleartextDetection(t *testing.T) {
 }
 
 func TestVantageAndExposureLayerDrift(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 
 	hardPol, err := policy.Default("")
@@ -1054,6 +1060,7 @@ spec:
 }
 
 func TestDiscoverNginxCleartextHTTPListeners(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	writeDiscoverFixture(t, root, "nginx/http.conf", `
 http {
@@ -1183,6 +1190,7 @@ http {
 }
 
 func TestDiscoverK8sIngressAnnotationPrecedence(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	writeDiscoverFixture(t, root, "k8s/precedence.yaml", `
 apiVersion: networking.k8s.io/v1
@@ -1275,6 +1283,7 @@ spec:
 }
 
 func TestTargetCanonicalKeyAndNoJWKSCollision(t *testing.T) {
+	t.Parallel()
 	httpJWKS := probe.Target{Kind: probe.TargetJWKS, Addr: "http://auth.example.com:8443/.well-known/jwks.json"}
 	httpsJWKS := probe.Target{Kind: probe.TargetJWKS, Addr: "https://auth.example.com:8443/.well-known/jwks.json"}
 	bareJWKS := probe.Target{Kind: probe.TargetJWKS, Addr: "AUTH.Example.COM.:8443/.well-known/jwks.json"}
@@ -1347,6 +1356,7 @@ func TestTargetCanonicalKeyAndNoJWKSCollision(t *testing.T) {
 }
 
 func TestDiscoverNginxIfRedirectConditions(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	writeDiscoverFixture(t, root, "nginx/if-redirects.conf", `
 http {
@@ -1578,6 +1588,7 @@ http {
 }
 
 func TestDiscoverNginxImplicitPort80Listeners(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	writeDiscoverFixture(t, root, "nginx/implicit.conf", `
 http {
@@ -1700,6 +1711,7 @@ server {
 }
 
 func TestDiscoverK8sIngressWhitelistSourceRangeLayer(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	writeDiscoverFixture(t, root, "k8s/whitelist.yaml", `
 apiVersion: networking.k8s.io/v1

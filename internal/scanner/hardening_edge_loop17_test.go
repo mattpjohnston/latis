@@ -30,6 +30,7 @@ func loop17EdgeCountRule(findings []model.Finding, ruleID model.RuleID) int {
 }
 
 func TestHardeningEdgeLoop17(t *testing.T) {
+	t.Parallel()
 	pol := loop17EdgeHardeningPolicy(t)
 
 	t.Run("b3_envoy_edge_exact_filter_key_match_and_nit3_v2alpha1", func(t *testing.T) {

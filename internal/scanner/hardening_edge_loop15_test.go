@@ -32,6 +32,7 @@ func loop15EdgeCountRule(findings []model.Finding, ruleID model.RuleID) int {
 }
 
 func TestHardeningEdgeLoop15(t *testing.T) {
+	t.Parallel()
 	pol := loop15EdgeHardeningPolicy(t)
 
 	t.Run("b5_haproxy_frontend_allow_before_terminal_return_redirect", func(t *testing.T) {

@@ -15,6 +15,7 @@ import (
 )
 
 func TestDiffGateAllFourScenarios(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	ctx := t.Context()
 	mustGit := func(args ...string) {
@@ -104,6 +105,7 @@ func TestDiffGateAllFourScenarios(t *testing.T) {
 }
 
 func TestDiffGateSSHDropInOnlyRegressionFails(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	ctx := t.Context()
 	mustGit := func(args ...string) {
@@ -179,6 +181,7 @@ func TestDiffGateSSHDropInOnlyRegressionFails(t *testing.T) {
 }
 
 func TestDiffGatePQCFeedbackWaiverTrust(t *testing.T) {
+	t.Parallel()
 	pol, err := policy.Default("")
 	if err != nil {
 		t.Fatal(err)
@@ -351,6 +354,7 @@ func TestDiffGateImmutableTreeIDsAgainstMovingBaseRef(t *testing.T) {
 }
 
 func TestDiffGateRootTestdataSuppressionMatchesNested(t *testing.T) {
+	t.Parallel()
 	polHard := policyWithPack(t, model.PackHardening)
 	goodNginx := "http {\n  limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;\n  server {\n    listen 80;\n    location / {\n      limit_req zone=api burst=20 nodelay;\n      proxy_pass http://127.0.0.1:8080;\n    }\n  }\n}\n"
 	badNginx := "http { server { listen 80; location / { proxy_pass http://127.0.0.1:8080; } } }\n"

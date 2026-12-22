@@ -9,6 +9,7 @@ import (
 )
 
 func TestFailureFingerprintNormalizesVolatileNoise(t *testing.T) {
+	t.Parallel()
 	checksRun1 := []migrate.CheckResult{
 		{
 			Name:    "build-test",
