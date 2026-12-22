@@ -88,32 +88,30 @@ run_mutant_mode() {
     return 0
   fi
 
-  # Verify the mutant still compiles so kills come from test assertions, not compile errors.
-  local compile_log="$TMP_DIR/compile-${id}.log"
+  # -o retains proof of compilation while go test runs the same binary once.
   local test_bin="$TMP_DIR/compile-${id}.test"
-  if ! go test -c -o "$test_bin" "$pkg" >"$compile_log" 2>&1; then
-    rm -f "$test_bin"
-    mv "$backup" "$file"
-    ERRORS=$((ERRORS + 1))
-    local first_err
-    first_err="$(head -n 2 "$compile_log" | tr '\n' ' ')"
-    RESULTS+=("$(printf "%-10s %-36s %-32s %s" "[ERROR]" "$id" "$file" "compile failed: ${first_err}")")
-    return 0
-  fi
-  rm -f "$test_bin"
-
   local test_log="$TMP_DIR/test-${id}.log"
-  if go test -count=1 "$pkg" ${extra_args[@]+"${extra_args[@]}"} >"$test_log" 2>&1; then
+  local status=0 fail_test=""
+  go test -count=1 -o "$test_bin" "$pkg" ${extra_args[@]+"${extra_args[@]}"} >"$test_log" 2>&1 || status=$?
+  if [[ "$status" -eq 1 && -s "$test_bin" ]]; then
+    fail_test="$(awk '/^--- FAIL: / {print $3; exit}' "$test_log")"
+  fi
+
+  if [[ "$status" -eq 0 ]]; then
     SURVIVED=$((SURVIVED + 1))
     RESULTS+=("$(printf "%-10s %-36s %-32s %s" "[SURVIVED]" "$id" "$file" "tests passed on mutant")")
-  else
+  elif [[ -n "$fail_test" ]]; then
     KILLED=$((KILLED + 1))
-    local fail_test
-    fail_test="$(grep -m1 '^--- FAIL:' "$test_log" | awk '{print $3}' || true)"
-    [[ -z "$fail_test" ]] && fail_test="test failure"
     RESULTS+=("$(printf "%-10s %-36s %-32s %s" "[KILLED]" "$id" "$file" "caught by ${fail_test}")")
+  else
+    ERRORS=$((ERRORS + 1))
+    local reason="test command failed without a failing test" first_err
+    [[ -s "$test_bin" ]] || reason="compile failed"
+    first_err="$(head -n 2 "$test_log" | tr '\n' ' ')"
+    RESULTS+=("$(printf "%-10s %-36s %-32s %s" "[ERROR]" "$id" "$file" "${reason}: ${first_err}")")
   fi
 
+  rm -f "$test_bin"
   mv "$backup" "$file"
 }
 
