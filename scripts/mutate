@@ -92,8 +92,8 @@ run_mutant_mode() {
   local test_bin="$TMP_DIR/compile-${id}.test"
   local test_log="$TMP_DIR/test-${id}.log"
   local status=0 fail_test=""
-  # The verdict parser needs test names in plain text, even under GOFLAGS=-json.
-  go test -json=false -count=1 -o "$test_bin" "$pkg" ${extra_args[@]+"${extra_args[@]}"} >"$test_log" 2>&1 || status=$?
+  # Pin both output layers: go test JSON and the test binary's test2json framing.
+  go test -json=false -v=false -count=1 -o "$test_bin" "$pkg" ${extra_args[@]+"${extra_args[@]}"} >"$test_log" 2>&1 || status=$?
   if [[ "$status" -eq 1 && -s "$test_bin" ]]; then
     fail_test="$(awk '/^--- FAIL: / {print $3; exit}' "$test_log")"
   fi
