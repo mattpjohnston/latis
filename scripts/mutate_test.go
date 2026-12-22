@@ -58,7 +58,7 @@ func TestBoundary(t *testing.T) {
 
 	cmd := exec.CommandContext(t.Context(), "bash", "scripts/mutate")
 	cmd.Dir = root
-	cmd.Env = append(cmd.Environ(), "GOWORK=off", "GOPROXY=off")
+	cmd.Env = append(cmd.Environ(), "GOWORK=off", "GOPROXY=off", "GOFLAGS=-json")
 	out, err := cmd.CombinedOutput()
 	var exitErr *exec.ExitError
 	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
