@@ -1710,19 +1710,26 @@ func queryRemotePRView(ctx context.Context, workDir, prURL string) (remotePRView
 	cmd := exec.CommandContext(ctx, "gh", "pr", "view", prURL, "--json", "state,baseRefName,headRefName")
 	cmd.Dir = workDir
 	cmd.Env = gitutil.CleanGHEnv(os.Environ())
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return remotePRView{}, fmt.Errorf("gh pr view failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		errDetail := strings.TrimSpace(stderr.String())
+		if errDetail == "" {
+			errDetail = strings.TrimSpace(stdout.String())
+		}
+		return remotePRView{}, fmt.Errorf("gh pr view failed: %w (%s)", err, errDetail)
 	}
+	out := bytes.TrimSpace(stdout.Bytes())
 	var payload remotePRView
-	if unmarshalErr := json.Unmarshal(bytes.TrimSpace(out), &payload); unmarshalErr != nil {
-		return remotePRView{}, fmt.Errorf("parse gh pr view JSON: %w (%s)", unmarshalErr, strings.TrimSpace(string(out)))
+	if unmarshalErr := json.Unmarshal(out, &payload); unmarshalErr != nil {
+		return remotePRView{}, fmt.Errorf("parse gh pr view JSON: %w (%s)", unmarshalErr, string(out))
 	}
 	payload.State = strings.ToUpper(strings.TrimSpace(payload.State))
 	payload.BaseRefName = strings.TrimSpace(payload.BaseRefName)
 	payload.HeadRefName = strings.TrimSpace(payload.HeadRefName)
 	if payload.State == "" {
-		return remotePRView{}, fmt.Errorf("empty PR state from gh pr view (%s)", strings.TrimSpace(string(out)))
+		return remotePRView{}, fmt.Errorf("empty PR state from gh pr view (%s)", string(out))
 	}
 	return payload, nil
 }
@@ -1741,13 +1748,20 @@ func queryRemotePRsForBranch(ctx context.Context, workDir, originURL, headBranch
 	cmd := exec.CommandContext(ctx, "gh", args...)
 	cmd.Dir = workDir
 	cmd.Env = gitutil.CleanGHEnv(os.Environ())
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return nil, fmt.Errorf("gh pr list failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		errDetail := strings.TrimSpace(stderr.String())
+		if errDetail == "" {
+			errDetail = strings.TrimSpace(stdout.String())
+		}
+		return nil, fmt.Errorf("gh pr list failed: %w (%s)", err, errDetail)
 	}
+	out := bytes.TrimSpace(stdout.Bytes())
 	var items []remotePRView
-	if unmarshalErr := json.Unmarshal(bytes.TrimSpace(out), &items); unmarshalErr != nil {
-		return nil, fmt.Errorf("parse gh pr list JSON: %w (%s)", unmarshalErr, strings.TrimSpace(string(out)))
+	if unmarshalErr := json.Unmarshal(out, &items); unmarshalErr != nil {
+		return nil, fmt.Errorf("parse gh pr list JSON: %w (%s)", unmarshalErr, string(out))
 	}
 	for i := range items {
 		items[i].State = strings.ToUpper(strings.TrimSpace(items[i].State))
@@ -2215,7 +2229,8 @@ func executeBudgetedRepoMigration(
 		}
 		preserveConflictingGateRemote := gateExisted && hasUnreconciledRemoteReceipt(prevGate) && !gateSameRepoBranch && (!opts.OpenPRs || gateSatisfiedOnBase)
 		preserveLegacyGateReceipt := false
-		if (!opts.OpenPRs || (gateSatisfiedOnBase && !gateMergedOnOrigin)) && gateSameRepoHead {
+		gateSameHead := gateExisted && prevGate.Branch == gateBranch
+		if (!opts.OpenPRs || (gateSatisfiedOnBase && !gateMergedOnOrigin)) && gateSameHead {
 			leaseSHA, leaseOrigin, keepLegacy := resolvePreservedOriginLease(ctx, tgt.Path, prevGate, gateOriginCommitSHA, gateOriginRemoteURL)
 			gateOriginCommitSHA = leaseSHA
 			gateOriginRemoteURL = leaseOrigin
@@ -2519,7 +2534,8 @@ func executeBudgetedRepoMigration(
 				// (pending PR creations/updates, closed remote PR URLs, or recorded origin leases/identity),
 				// including preserving same-head origin lease & identity across local-only base switches.
 				preserveLegacyReceipt := false
-				if !opts.OpenPRs && sameRepoHead {
+				stepSameHead := existed && prev.Branch == sr.Branch
+				if !opts.OpenPRs && stepSameHead {
 					leaseSHA, leaseOrigin, keepLegacy := resolvePreservedOriginLease(ctx, tgt.Path, prev, originCommitSHA, originRemoteURL)
 					originCommitSHA = leaseSHA
 					originRemoteURL = leaseOrigin
@@ -3221,10 +3237,21 @@ func originMatchesTrackedPR(pr TrackedPR, gotOriginURL string) bool {
 		return gotOrigin == wantOrigin
 	}
 	// Legacy checkpoints lacking OriginRemoteURL must positively establish identity by matching
-	// the canonical GitHub/GHE host/owner/repo derived from both origin and PRURL; fail closed otherwise.
+	// the canonical GitHub/GHE host/owner/repo derived from both origin and PRURL (or archived
+	// HistoricalPRs URLs); fail closed otherwise.
 	originSpec := gitutil.GHRepoSpecifier(gotOrigin)
-	prSpec := gitutil.GHRepoSpecifierFromPRURL(pr.PRURL)
-	return originSpec != "" && prSpec != "" && strings.EqualFold(originSpec, prSpec)
+	if originSpec == "" {
+		return false
+	}
+	if prSpec := gitutil.GHRepoSpecifierFromPRURL(pr.PRURL); prSpec != "" {
+		return strings.EqualFold(originSpec, prSpec)
+	}
+	for _, h := range pr.HistoricalPRs {
+		if hSpec := gitutil.GHRepoSpecifierFromPRURL(h.URL); hSpec != "" && strings.EqualFold(originSpec, hSpec) {
+			return true
+		}
+	}
+	return false
 }
 
 func gitCompareAndSwapRemoteTrackingRef(ctx context.Context, repoRoot, remote, branch, wantSHA, oldSHA string) error {
@@ -3653,6 +3680,22 @@ func persistPendingPushedPR(
 			originLeaseSHA = strings.TrimSpace(prev.CommitSHA)
 		}
 	}
+	baselinePRNum := 0
+	if originRemoteURL != "" && cleanPushed == "" && (!existed || prev.LastRemotePRNum == 0) {
+		if preList, listErr := queryRemotePRsForBranch(ctx, tgt.Path, originRemoteURL, branch); listErr == nil {
+			for i := range preList {
+				cand := &preList[i]
+				if cand.IsCrossRepository || cand.HeadRefName != branch {
+					continue
+				}
+				if cand.State == "MERGED" || cand.State == "CLOSED" {
+					if n, ok := parsePRNumber(cand.URL); ok && n > baselinePRNum {
+						baselinePRNum = n
+					}
+				}
+			}
+		}
+	}
 	hadPending := existed && (prev.Status == PRStatusOpened || strings.TrimSpace(prev.PendingCreateSHA) != "")
 	if _, err := ckpt.UpsertPR(TrackedPR{
 		RepoID:                tgt.ID,
@@ -3670,6 +3713,7 @@ func persistPendingPushedPR(
 		PendingCreateSHA:      pendingSHA,
 		PriorClosedPRURL:      priorClosedURL,
 		PriorClosedBaseBranch: priorClosedBase,
+		LastRemotePRNum:       baselinePRNum,
 		VerifiedTreeSHA:       treeSHA,
 		StepScopeDigest:       stepScopeDigest,
 		VerifiedInputs:        verifiedInputs,

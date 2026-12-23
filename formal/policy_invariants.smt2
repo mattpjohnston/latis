@@ -1016,9 +1016,16 @@
             pr_opened))
        prev_status))
 
+; Models CountActiveBudgetPRs: a tracked PR occupies 1 --max-open-prs slot whenever it is
+; confirmed pr_opened OR still has an active PendingCreateSHA reservation.
+(define-fun pr_occupies_budget
+  ((status FleetPRStatus) (has_pending Bool)) Bool
+  (or (= status pr_opened) has_pending))
+
 ; Full reconciliation including pending PR creation adoption (open, closed, merged, or confirmed absent),
 ; and fail-closed conflict preservation when a prior closed PR on the same base is reopened while a
-; replacement PR also exists (mirrors internal/fleet/fleet.go:reconcileRemotePRStates).
+; replacement PR also exists (mirrors internal/fleet/fleet.go:reconcileRemotePRStates, which aborts
+; reconciliation without mutating prev_status or clearing PendingCreateSHA).
 (define-fun same_base_pending_conflict
   ((prev_status FleetPRStatus) (prev_has_pending Bool) (open_prs_mode Bool)
    (remote_state RemotePRState) (pending_outcome PendingReconcileOutcome)) Bool
@@ -1035,7 +1042,7 @@
    (open_prs_mode Bool) (remote_state RemotePRState)
    (pending_outcome PendingReconcileOutcome)) FleetPRStatus
   (ite (same_base_pending_conflict prev_status prev_has_pending open_prs_mode remote_state pending_outcome)
-       pr_opened
+       prev_status
   (ite (and open_prs_mode prev_has_pending)
        (ite (= pending_outcome pending_adopted_open)
             pr_opened
@@ -1056,8 +1063,11 @@
                (= pending_outcome pending_adopted_merged)))))
 
 (define-fun reconcile_pr_has_pending
-  ((prev_has_pending Bool) (open_prs_mode Bool)) Bool
-  (and (not open_prs_mode) prev_has_pending))
+  ((prev_status FleetPRStatus) (prev_has_pending Bool)
+   (open_prs_mode Bool) (remote_state RemotePRState)
+   (pending_outcome PendingReconcileOutcome)) Bool
+  (or (and (not open_prs_mode) prev_has_pending)
+      (same_base_pending_conflict prev_status prev_has_pending open_prs_mode remote_state pending_outcome)))
 
 (define-fun has_unreconciled_remote_receipt
   ((status FleetPRStatus) (has_url Bool) (has_pending Bool)) Bool
@@ -1081,7 +1091,7 @@
    (has_origin Bool) (origin_identity_matches Bool) (gate_commit_merged_on_origin Bool)) FleetPRStatus
   (let ((rec_status (reconcile_pr_status_full prev_gate_status prev_has_pending open_prs_mode remote_state pending_outcome))
         (rec_has_url (reconcile_pr_has_url prev_gate_has_url prev_has_pending open_prs_mode pending_outcome))
-        (rec_pending (reconcile_pr_has_pending prev_has_pending open_prs_mode)))
+        (rec_pending (reconcile_pr_has_pending prev_gate_status prev_has_pending open_prs_mode remote_state pending_outcome)))
     (let ((conflicting_unreconciled
             (and prev_existed (not same_repo_branch)
                  (has_unreconciled_remote_receipt rec_status rec_has_url rec_pending))))
@@ -1168,7 +1178,7 @@
    (prev_base Int) (req_base Int)) Int
   (let ((rec_status (reconcile_pr_status_full prev_status prev_has_pending open_prs_mode remote_state pending_outcome))
         (rec_has_url (reconcile_pr_has_url prev_has_url prev_has_pending open_prs_mode pending_outcome))
-        (rec_pending (reconcile_pr_has_pending prev_has_pending open_prs_mode)))
+        (rec_pending (reconcile_pr_has_pending prev_status prev_has_pending open_prs_mode remote_state pending_outcome)))
     (ite (or (and prev_existed (not same_repo_branch)
                   (has_unreconciled_remote_receipt rec_status rec_has_url rec_pending))
              (preserve_legacy_receipt prev_existed same_repo_head prev_has_origin_lease rec_has_url prev_has_origin_url legacy_origin_matches))
@@ -1288,6 +1298,25 @@
        (not req_has_origin_lease)
        (or prev_has_origin_lease
            (and (= prev_status pr_opened) prev_has_commit))))
+
+; Models internal/fleet/checkpoint.go:UpsertPR relocation branch (!same_repo_path):
+; when a non-opened, non-pending receipt with remote history relocates to a new checkout path
+; on the same head branch with compatible origin, UpsertPR retains OriginCommitSHA (or terminal
+; CommitSHA fallback for closed/merged receipts) so subsequent replacements keep --force-with-lease.
+(define-fun upsert_relocation_inherits_origin_lease
+  ((prev_existed Bool) (same_repo_path Bool) (head_matches Bool) (origin_matches Bool)
+   (prev_status FleetPRStatus) (prev_has_pending Bool) (prev_has_remote_history Bool)
+   (prev_has_origin_lease Bool) (prev_has_commit Bool) (req_has_origin_lease Bool)) Bool
+  (and prev_existed
+       (not same_repo_path)
+       (not (= prev_status pr_opened))
+       (not prev_has_pending)
+       prev_has_remote_history
+       head_matches
+       origin_matches
+       (not req_has_origin_lease)
+       (or prev_has_origin_lease
+           (and (or (= prev_status pr_closed) (= prev_status pr_merged)) prev_has_commit))))
 
 ; Composes fleet.go's gate-satisfied requested lease with checkpoint.go:UpsertPR lease inheritance:
 ; - when not confirmed merged on origin, same-head lease is explicitly preserved even across base switches;
@@ -1413,7 +1442,7 @@
 (define-fun conflicting_gate_rec_has_url () Bool
   (reconcile_pr_has_url prev_has_url prev_has_pending open_prs_mode pending_outcome))
 (define-fun conflicting_gate_rec_pending () Bool
-  (reconcile_pr_has_pending prev_has_pending open_prs_mode))
+  (reconcile_pr_has_pending prev_status prev_has_pending open_prs_mode remote_state pending_outcome))
 (define-fun conflicting_gate_saved () FleetPRStatus
   (gate_satisfied_saved_status prev_existed same_branch prev_status prev_has_url prev_has_pending open_prs_mode remote_state pending_outcome has_origin origin_identity_matches gate_commit_merged_on_origin))
 (define-fun conflicting_gate_base () Int
@@ -1446,6 +1475,16 @@
   (same_base_pending_conflict pr_closed true true remote_open pending_adopted_closed))
 (define-fun same_base_conflict_closed_reopened_status () FleetPRStatus
   (reconcile_pr_status_full pr_closed true true remote_open pending_adopted_closed))
+(define-fun same_base_conflict_closed_reopened_pending () Bool
+  (reconcile_pr_has_pending pr_closed true true remote_open pending_adopted_closed))
+(define-fun same_base_conflict_budget_occupied () Bool
+  (pr_occupies_budget same_base_conflict_closed_reopened_status same_base_conflict_closed_reopened_pending))
+(define-fun relocated_merged_local_lease_inherited () Bool
+  (upsert_relocation_inherits_origin_lease true false true true pr_merged false true true false false))
+(define-fun relocated_merged_commit_fallback_inherited () Bool
+  (upsert_relocation_inherits_origin_lease true false true true pr_merged false true false true false))
+(define-fun relocated_incompatible_origin_no_lease () Bool
+  (not (upsert_relocation_inherits_origin_lease true false true false pr_merged false true true true false)))
 (define-fun pending_relocation_rejected () Bool
   (not (fleet_pr_reassignment_allowed true false true false pr_local_branch true false true)))
 (define-fun history_origin_mismatch_relocation_rejected () Bool
@@ -1516,7 +1555,12 @@
     cross_base_conflict_closed_reopened
     (= cross_base_conflict_closed_reopened_status pr_opened)
     same_base_conflict_closed_reopened
-    (= same_base_conflict_closed_reopened_status pr_opened)
+    (= same_base_conflict_closed_reopened_status pr_closed)
+    same_base_conflict_closed_reopened_pending
+    same_base_conflict_budget_occupied
+    relocated_merged_local_lease_inherited
+    relocated_merged_commit_fallback_inherited
+    relocated_incompatible_origin_no_lease
     pending_relocation_rejected
     history_origin_mismatch_relocation_rejected
     ; After successful replacement, closing replacement PR #2 and reopening historical PR #1 restores pr_opened,

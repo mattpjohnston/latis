@@ -36,6 +36,9 @@ func installStatefulGHWithFaults(t *testing.T, root, failBeforeCreateMarker, fai
 	callsFile = filepath.Join(dbDir, "gh-calls.log")
 	script := fmt.Sprintf(`#!/bin/sh
 echo "$1 $2" >> %q
+if [ -n "${GH_DEBUG:-}" ]; then
+  echo "[gh-debug] $1 $2 stderr diagnostic" >&2
+fi
 if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
   pr_num="${3##*/}"
   line=$(grep "^${pr_num}|" %q 2>/dev/null | tail -n 1)
@@ -4882,6 +4885,77 @@ func TestFleetRemoteLifecycleAndBaseIntegrityGuards(t *testing.T) {
 		}
 		if gotRefs := mustGit(t, bareOrigin, "for-each-ref", "--format=%(refname)", "refs/heads/pqc"); gotRefs != "" {
 			t.Fatalf("subdirectory target must not push any pqc/* branch to origin, got:\n%s", gotRefs)
+		}
+	})
+
+	t.Run("gh_stderr_diagnostics_and_preexisting_merged_pr_baseline", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		failBeforeMarker := filepath.Join(t.TempDir(), "fail-before")
+		prsFile, _ := installStatefulGHWithFaults(t, root, failBeforeMarker, "")
+		t.Setenv("GH_DEBUG", "1")
+		repo := initGitRepo(t, filepath.Join(root, "r"), map[string]string{
+			"nginx/site.conf": rsWeakNginx,
+		})
+		_ = initOriginRemote(t, repo)
+
+		// Seed a pre-existing MERGED PR #1 on pqc/w2-tls-proxy at an older SHA BEFORE this
+		// fresh state directory has ever seen the repo!
+		if wErr := os.WriteFile(prsFile, []byte(fmt.Sprintf("1|%s|pqc/w2-tls-proxy|main|1111111111111111111111111111111111111111|MERGED\n", repo)), 0o600); wErr != nil {
+			t.Fatal(wErr)
+		}
+		// Fail gh pr create BEFORE creating PR #2 -> PendingCreateSHA persisted with LastRemotePRNum=1 baseline.
+		if wErr := os.WriteFile(failBeforeMarker, []byte("fail\n"), 0o600); wErr != nil {
+			t.Fatal(wErr)
+		}
+		calls := 0
+		runner := fixAllNginxRunner("baseline-fixer", &calls, nil)
+		if _, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Migrate:    true,
+			OpenPRs:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(1),
+		}); err != nil {
+			t.Fatalf("pass 1 unexpected top-level error: %v", err)
+		}
+		// Retry under GH_DEBUG=1 (one-shot fail-before marker was already consumed in pass 1):
+		// 1. Pre-existing MERGED PR #1 must NOT deadlock recovery as ambiguousTerminal.
+		// 2. GH_DEBUG stderr output must NOT corrupt stored PRURL or break gh pr list/view JSON parsing.
+		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(2),
+		})
+		if err != nil || rep2.HasFailures() || len(readStatefulPRLines(t, prsFile)) != 2 {
+			t.Fatalf("expected recovery past pre-existing merged PR #1 under GH_DEBUG=1 to open PR #2: err=%v rep=%+v prs=%v", err, rep2, readStatefulPRLines(t, prsFile))
+		}
+		ckpt2, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotURL := ckpt2.PRs[fleet.PRKey("r", "w2-tls-proxy")].PRURL; gotURL != "https://github.com/example/fleet/pull/2" {
+			t.Fatalf("GH_DEBUG stderr polluted persisted PRURL: got %q", gotURL)
+		}
+		// Pass 3 exercises gh pr view under GH_DEBUG=1 on the stored clean URL!
+		if rep3, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(3),
+		}); err != nil || rep3.HasFailures() {
+			t.Fatalf("pass 3 gh pr view under GH_DEBUG=1 failed: err=%v rep=%+v", err, rep3)
 		}
 	})
 }

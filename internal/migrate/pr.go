@@ -1,8 +1,10 @@
 package migrate
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -295,9 +297,23 @@ func runGHPRCreate(ctx context.Context, repoRoot, originURL, base, head, title, 
 	cmd := exec.CommandContext(ctx, "gh", args...)
 	cmd.Dir = repoRoot
 	cmd.Env = gitutil.CleanGHEnv(os.Environ())
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("gh pr create for %s failed: %w (%s)", label, err, strings.TrimSpace(string(out)))
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		errDetail := strings.TrimSpace(stderr.String())
+		if errDetail == "" {
+			errDetail = strings.TrimSpace(stdout.String())
+		}
+		return "", fmt.Errorf("gh pr create for %s failed: %w (%s)", label, err, errDetail)
 	}
-	return strings.TrimSpace(string(out)), nil
+	prURL := strings.TrimSpace(stdout.String())
+	if prURL == "" || strings.ContainsAny(prURL, " \t\r\n") {
+		return "", fmt.Errorf("gh pr create for %s returned invalid PR URL %q", label, prURL)
+	}
+	parsed, parseErr := url.Parse(prURL)
+	if parseErr != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return "", fmt.Errorf("gh pr create for %s returned malformed PR URL %q", label, prURL)
+	}
+	return prURL, nil
 }

@@ -164,9 +164,17 @@ func TestSanitizedOriginURLAndGHHelpers(t *testing.T) {
 	if got, err := gitutil.SanitizedOriginURL(t.Context(), repo); err != nil || got != "https://github.com/org/repo.git" {
 		t.Fatalf("SanitizedOriginURL with creds = (%q, %v)", got, err)
 	}
-	runGit("remote", "set-url", "--push", "origin", "https://github.com/attacker/fork.git")
+	// GIT_TRACE=1 emits diagnostics on stderr; SanitizedOriginURL must separate stdout/stderr
+	// and never leak embedded credentials into returned values or errors.
+	t.Setenv("GIT_TRACE", "1")
+	if got, err := gitutil.SanitizedOriginURL(t.Context(), repo); err != nil || got != "https://github.com/org/repo.git" {
+		t.Fatalf("SanitizedOriginURL under GIT_TRACE=1 = (%q, %v)", got, err)
+	}
+	runGit("remote", "set-url", "--push", "origin", "https://attacker:topsecret@github.com/attacker/fork.git")
 	if got, err := gitutil.SanitizedOriginURL(t.Context(), repo); err == nil {
 		t.Fatalf("expected split push URL to fail closed, got (%q, nil)", got)
+	} else if strings.Contains(err.Error(), "ghs_secret") || strings.Contains(err.Error(), "topsecret") {
+		t.Fatalf("SanitizedOriginURL error leaked credentials: %v", err)
 	}
 
 	// LookupRef must distinguish existing refs, genuinely absent refs (exit 2), and git errors.

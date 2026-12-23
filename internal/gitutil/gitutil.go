@@ -199,52 +199,95 @@ func (g *SSHTree) ReadEntry(rel string) ([]byte, bool, string, error) {
 	return data, false, "", nil
 }
 
-func sanitizeRemoteURL(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
+func containsControlOrWhitespace(s string) bool {
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f {
+			return true
+		}
 	}
-	if u, parseErr := url.Parse(raw); parseErr == nil && u.Scheme != "" {
+	return false
+}
+
+func sanitizeRemoteURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if containsControlOrWhitespace(trimmed) {
+		return "", errors.New("malformed remote URL output (contains whitespace or control characters)")
+	}
+	if strings.Contains(trimmed, "://") {
+		u, parseErr := url.Parse(trimmed)
+		if parseErr != nil || u.Scheme == "" {
+			return "", errors.New("malformed remote URL (failed to parse scheme URL)")
+		}
 		u.User = nil
-		return u.String()
+		return u.String(), nil
 	}
-	return raw
+	// Strip any embedded password from SCP-style user:pass@host:path URLs without echoing credentials.
+	if colon := strings.IndexByte(trimmed, ':'); colon > 0 {
+		if slash := strings.IndexByte(trimmed, '/'); slash < 0 || colon < slash {
+			hostPart := trimmed[:colon]
+			if at := strings.LastIndexByte(hostPart, '@'); at >= 0 {
+				userInfo := hostPart[:at]
+				if userColon := strings.IndexByte(userInfo, ':'); userColon >= 0 {
+					trimmed = userInfo[:userColon] + "@" + hostPart[at+1:] + trimmed[colon:]
+				}
+			}
+		}
+	}
+	return trimmed, nil
 }
 
 // SanitizedOriginURL returns the repository's origin remote URL with URL userinfo credentials removed.
 // It returns ("", nil) only when the repository has no "origin" remote; context cancellation, git
-// execution errors, or split/multiple push URLs differing from the fetch URL are returned fail-closed.
+// execution errors, malformed URL output, or split/multiple push URLs differing from the fetch URL
+// are returned fail-closed without ever interpolating unsanitized credentials into errors.
 func SanitizedOriginURL(ctx context.Context, repoRoot string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	out, err := Command(ctx, repoRoot, "remote", "get-url", "origin").CombinedOutput()
-	if err != nil {
+	cmd := Command(ctx, repoRoot, "remote", "get-url", "origin")
+	var fetchOut, fetchErrBuf bytes.Buffer
+	cmd.Stdout = &fetchOut
+	cmd.Stderr = &fetchErrBuf
+	if err := cmd.Run(); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "", ctxErr
 		}
-		msg := strings.TrimSpace(string(out))
+		msg := strings.TrimSpace(fetchErrBuf.String())
 		if strings.Contains(strings.ToLower(msg), "no such remote") {
 			return "", nil
 		}
-		return "", fmt.Errorf("git remote get-url origin: %w (%s)", err, msg)
+		return "", fmt.Errorf("git remote get-url origin: %w", err)
 	}
-	fetchURL := sanitizeRemoteURL(string(out))
+	fetchURL, sanitizeErr := sanitizeRemoteURL(fetchOut.String())
+	if sanitizeErr != nil {
+		return "", fmt.Errorf("git remote get-url origin: %w", sanitizeErr)
+	}
 	if fetchURL == "" {
 		return "", nil
 	}
-	pushOut, pushErr := Command(ctx, repoRoot, "remote", "get-url", "--push", "--all", "origin").CombinedOutput()
-	if pushErr != nil {
+	pushCmd := Command(ctx, repoRoot, "remote", "get-url", "--push", "--all", "origin")
+	var pushOut, pushErrBuf bytes.Buffer
+	pushCmd.Stdout = &pushOut
+	pushCmd.Stderr = &pushErrBuf
+	if pushErr := pushCmd.Run(); pushErr != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "", ctxErr
 		}
-		return "", fmt.Errorf("git remote get-url --push --all origin: %w (%s)", pushErr, strings.TrimSpace(string(pushOut)))
+		return "", fmt.Errorf("git remote get-url --push --all origin: %w", pushErr)
 	}
 	var pushURLs []string
-	for _, line := range strings.Split(strings.TrimSpace(string(pushOut)), "\n") {
-		if clean := sanitizeRemoteURL(line); clean != "" {
-			pushURLs = append(pushURLs, clean)
+	for _, line := range strings.Split(strings.TrimSpace(pushOut.String()), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
 		}
+		clean, lineErr := sanitizeRemoteURL(line)
+		if lineErr != nil {
+			return "", fmt.Errorf("git remote get-url --push --all origin: %w", lineErr)
+		}
+		pushURLs = append(pushURLs, clean)
 	}
 	if len(pushURLs) == 0 {
 		return "", fmt.Errorf("origin remote has empty push URL (fetch URL %q)", fetchURL)
