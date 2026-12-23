@@ -59,12 +59,23 @@ func gitCommitIdentityArgs(ctx context.Context, repoRoot string) []string {
 	return args
 }
 
+func runGitStdout(ctx context.Context, repoRoot string, args ...string) (string, error) {
+	cmd := gitutil.Command(ctx, repoRoot, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return strings.TrimSpace(stdout.String()), fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return strings.TrimSpace(stdout.String()), nil
+}
+
 func gitStatusPorcelain(ctx context.Context, repoRoot string) (string, error) {
-	return runGit(ctx, repoRoot, "status", "--porcelain")
+	return runGitStdout(ctx, repoRoot, "status", "--porcelain")
 }
 
 func gitStatusTrackedPorcelain(ctx context.Context, repoRoot string) (string, error) {
-	return runGit(ctx, repoRoot, "status", "--porcelain", "--untracked-files=no")
+	return runGitStdout(ctx, repoRoot, "status", "--porcelain", "--untracked-files=no")
 }
 
 // gitListUntrackedFiles returns slash-normalized paths of non-ignored untracked files

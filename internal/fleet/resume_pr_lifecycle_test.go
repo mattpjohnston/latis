@@ -4530,9 +4530,19 @@ func TestFleetRemoteLifecycleAndBaseIntegrityGuards(t *testing.T) {
 			"nginx/site.conf": rsWeakNginx,
 		})
 		mustGit(t, repo, "config", "core.autocrlf", "true")
-		// Replace working-tree file with CRLF checkout equivalent to the committed LF blob.
-		crlfNginx := strings.ReplaceAll(rsWeakNginx, "\n", "\r\n")
-		writeRepoFile(t, repo, "nginx/site.conf", crlfNginx)
+		// Produce a genuine core.autocrlf=true CRLF working-tree checkout matching the committed LF blob.
+		siteConf := filepath.Join(repo, "nginx", "site.conf")
+		if err := os.Remove(siteConf); err != nil {
+			t.Fatal(err)
+		}
+		mustGit(t, repo, "checkout", "--", "nginx/site.conf")
+		onDisk, err := os.ReadFile(siteConf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(onDisk), "\r\n") {
+			t.Fatalf("expected core.autocrlf=true checkout to contain CRLF, got %q", string(onDisk))
+		}
 
 		calls := 0
 		rep, err := fleet.Run(t.Context(), fleet.Options{
