@@ -10,7 +10,17 @@ Latis separates post-quantum migration into three tiers.
 
 ## Quickstart
 
-Build from source or download a checksum-verified release archive from GitHub Releases.
+Install a checksum-verified release archive with `install.sh` (Linux and macOS) or `install.ps1` (Windows). While this repository is private, pass `GITHUB_TOKEN` (or `GH_TOKEN`). A `mattpjohnston/homebrew-tap` formula will follow when the repository is public.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mattpjohnston/latis/main/install.sh | sh
+```
+
+```powershell
+irm https://raw.githubusercontent.com/mattpjohnston/latis/main/install.ps1 | iex
+```
+
+Or build from source or download a checksum-verified release archive from GitHub Releases.
 
 ```bash
 go build -o latis ./cmd/latis

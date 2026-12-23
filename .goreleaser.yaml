@@ -31,7 +31,7 @@ archives:
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
 
 checksum:
-  name_template: "checksums.txt"
+  name_template: "SHA256SUMS.txt"
   algorithm: sha256
 
 changelog:
