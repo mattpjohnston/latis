@@ -176,6 +176,14 @@ func TestSanitizedOriginURLAndGHHelpers(t *testing.T) {
 	} else if strings.Contains(err.Error(), "ghs_secret") || strings.Contains(err.Error(), "topsecret") {
 		t.Fatalf("SanitizedOriginURL error leaked credentials: %v", err)
 	}
+	runGit("remote", "set-url", "origin", "git:scpsecret@github.com:org/repo.git")
+	runGit("remote", "set-url", "--push", "origin", "git:scpsecret@github.com:org/repo.git")
+	if got, err := gitutil.SanitizedOriginURL(t.Context(), repo); err != nil || got != "git@github.com:org/repo.git" {
+		t.Fatalf("SanitizedOriginURL SCP creds = (%q, %v), want git@github.com:org/repo.git", got, err)
+	}
+	if spec := gitutil.GHRepoSpecifier("git:scpsecret@github.com:org/repo.git"); spec != "github.com/org/repo" {
+		t.Fatalf("GHRepoSpecifier SCP creds = %q, want github.com/org/repo", spec)
+	}
 
 	// LookupRef must distinguish existing refs, genuinely absent refs (exit 2), and git errors.
 	if _, exists, err := gitutil.LookupRef(t.Context(), repo, "refs/heads/nonexistent"); err != nil || exists {

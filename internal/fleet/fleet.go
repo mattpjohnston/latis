@@ -2928,11 +2928,15 @@ func gitLSRemoteOriginBranch(ctx context.Context, repoRoot, branch string) (stri
 		return "", false, err
 	}
 	ref := "refs/heads/" + branch
-	out, err := gitutil.Command(ctx, repoRoot, "ls-remote", "--heads", "origin", ref).CombinedOutput()
-	if err != nil {
-		return "", false, fmt.Errorf("git ls-remote origin %s: %w (%s)", ref, err, strings.TrimSpace(string(out)))
+	cmd := gitutil.Command(ctx, repoRoot, "ls-remote", "--heads", "origin", ref)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		// Never echo raw git stderr (which under GIT_TRACE=1 can contain credential-bearing remote URLs).
+		return "", false, fmt.Errorf("git ls-remote origin %s: %w", ref, err)
 	}
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+	for _, line := range strings.Split(strings.TrimSpace(stdout.String()), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) >= 2 && fields[1] == ref {
 			return fields[0], true, nil
@@ -3682,16 +3686,18 @@ func persistPendingPushedPR(
 	}
 	baselinePRNum := 0
 	if originRemoteURL != "" && cleanPushed == "" && (!existed || prev.LastRemotePRNum == 0) {
-		if preList, listErr := queryRemotePRsForBranch(ctx, tgt.Path, originRemoteURL, branch); listErr == nil {
-			for i := range preList {
-				cand := &preList[i]
-				if cand.IsCrossRepository || cand.HeadRefName != branch {
-					continue
-				}
-				if cand.State == "MERGED" || cand.State == "CLOSED" {
-					if n, ok := parsePRNumber(cand.URL); ok && n > baselinePRNum {
-						baselinePRNum = n
-					}
+		preList, listErr := queryRemotePRsForBranch(ctx, tgt.Path, originRemoteURL, branch)
+		if listErr != nil {
+			return false, fmt.Errorf("inspect existing remote PRs for %s before creating PR: %w", branch, listErr)
+		}
+		for i := range preList {
+			cand := &preList[i]
+			if cand.IsCrossRepository || cand.HeadRefName != branch {
+				continue
+			}
+			if cand.State == "MERGED" || cand.State == "CLOSED" {
+				if n, ok := parsePRNumber(cand.URL); ok && n > baselinePRNum {
+					baselinePRNum = n
 				}
 			}
 		}

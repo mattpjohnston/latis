@@ -225,13 +225,17 @@ func sanitizeRemoteURL(raw string) (string, error) {
 		return u.String(), nil
 	}
 	// Strip any embedded password from SCP-style user:pass@host:path URLs without echoing credentials.
-	if colon := strings.IndexByte(trimmed, ':'); colon > 0 {
-		if slash := strings.IndexByte(trimmed, '/'); slash < 0 || colon < slash {
-			hostPart := trimmed[:colon]
-			if at := strings.LastIndexByte(hostPart, '@'); at >= 0 {
-				userInfo := hostPart[:at]
-				if userColon := strings.IndexByte(userInfo, ':'); userColon >= 0 {
-					trimmed = userInfo[:userColon] + "@" + hostPart[at+1:] + trimmed[colon:]
+	if at := strings.IndexByte(trimmed, '@'); at > 0 {
+		slash := strings.IndexByte(trimmed, '/')
+		if slash < 0 || at < slash {
+			afterAt := trimmed[at+1:]
+			if colon := strings.IndexByte(afterAt, ':'); colon > 0 {
+				afterSlash := strings.IndexByte(afterAt, '/')
+				if afterSlash < 0 || colon < afterSlash {
+					userInfo := trimmed[:at]
+					if userColon := strings.IndexByte(userInfo, ':'); userColon >= 0 {
+						trimmed = userInfo[:userColon] + "@" + afterAt
+					}
 				}
 			}
 		}
@@ -322,21 +326,23 @@ func GHRepoSpecifier(rawOriginURL string) string {
 			return ""
 		}
 	} else {
-		colon := strings.IndexByte(raw, ':')
-		slash := strings.IndexByte(raw, '/')
+		rest := raw
+		if at := strings.IndexByte(rest, '@'); at > 0 {
+			if slash := strings.IndexByte(rest, '/'); slash < 0 || at < slash {
+				rest = rest[at+1:]
+			}
+		}
+		colon := strings.IndexByte(rest, ':')
+		slash := strings.IndexByte(rest, '/')
 		if colon <= 0 || (slash >= 0 && slash < colon) {
 			return ""
 		}
-		hostPart := raw[:colon]
-		if at := strings.LastIndexByte(hostPart, '@'); at >= 0 {
-			hostPart = hostPart[at+1:]
-		}
-		host = strings.TrimSpace(hostPart)
+		host = strings.TrimSpace(rest[:colon])
 		// Reject Windows drive letters such as C:\path\repo.git.
 		if len(host) <= 1 {
 			return ""
 		}
-		repoPath = raw[colon+1:]
+		repoPath = rest[colon+1:]
 	}
 	if host == "" {
 		return ""

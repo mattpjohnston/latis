@@ -1137,7 +1137,7 @@
   ((has_prior_closed_url Bool) (pending_outcome PendingReconcileOutcome)
    (remote_state RemotePRState)) FleetPRStatus
   (ite (cross_base_pending_conflict has_prior_closed_url pending_outcome remote_state)
-       pr_opened
+       pr_local_branch
   (ite (= pending_outcome pending_adopted_open)
        pr_opened
   (ite (= pending_outcome pending_adopted_closed)
@@ -1147,6 +1147,11 @@
   (ite (and (= pending_outcome pending_confirmed_absent) has_prior_closed_url)
        (reconcile_pr_status pr_closed true remote_state)
        pr_local_branch))))))
+
+(define-fun cross_base_pending_reconciled_pending
+  ((has_prior_closed_url Bool) (pending_outcome PendingReconcileOutcome)
+   (remote_state RemotePRState)) Bool
+  (cross_base_pending_conflict has_prior_closed_url pending_outcome remote_state))
 
 (define-fun cross_base_pending_reconciled_has_url
   ((has_prior_closed_url Bool) (pending_outcome PendingReconcileOutcome)) Bool
@@ -1471,6 +1476,10 @@
   (cross_base_pending_conflict true pending_adopted_closed remote_open))
 (define-fun cross_base_conflict_closed_reopened_status () FleetPRStatus
   (cross_base_pending_reconciled_status true pending_adopted_closed remote_open))
+(define-fun cross_base_conflict_closed_reopened_pending () Bool
+  (cross_base_pending_reconciled_pending true pending_adopted_closed remote_open))
+(define-fun cross_base_conflict_budget_occupied () Bool
+  (pr_occupies_budget cross_base_conflict_closed_reopened_status cross_base_conflict_closed_reopened_pending))
 (define-fun same_base_conflict_closed_reopened () Bool
   (same_base_pending_conflict pr_closed true true remote_open pending_adopted_closed))
 (define-fun same_base_conflict_closed_reopened_status () FleetPRStatus
@@ -1553,7 +1562,9 @@
     (= cross_base_absent_reopened pr_opened)
     cross_base_absent_has_url
     cross_base_conflict_closed_reopened
-    (= cross_base_conflict_closed_reopened_status pr_opened)
+    (= cross_base_conflict_closed_reopened_status pr_local_branch)
+    cross_base_conflict_closed_reopened_pending
+    cross_base_conflict_budget_occupied
     same_base_conflict_closed_reopened
     (= same_base_conflict_closed_reopened_status pr_closed)
     same_base_conflict_closed_reopened_pending
