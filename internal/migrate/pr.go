@@ -67,16 +67,14 @@ func openPullRequest(
 	if originErr != nil {
 		return "", "", fmt.Errorf("resolve origin remote before opening PR for %s: %w", step.ID, originErr)
 	}
-	if gitHasRemote(ctx, repoRoot, "origin") {
+	hasOrigin := gitHasRemote(ctx, repoRoot, "origin")
+	if hasOrigin {
 		if originURL == "" {
 			return "", "", fmt.Errorf("refusing to open PR for %s: origin remote URL is empty", step.ID)
 		}
 		if verifiedBaseSHA != "" {
 			if baseSHA != verifiedBaseSHA {
 				return "", "", fmt.Errorf("refusing to push %s: verified base branch %s drifted from %s to %s", step.Branch, step.BaseBranch, gitutil.ShortSHA(verifiedBaseSHA), gitutil.ShortSHA(baseSHA))
-			}
-			if pushErr := gitPushCommitRef(ctx, repoRoot, "origin", verifiedBaseSHA, step.BaseBranch); pushErr != nil {
-				return "", "", fmt.Errorf("push base branch %s before gh pr create: %w", step.BaseBranch, pushErr)
 			}
 		} else {
 			// Refuse to push any step whose base branch was neither verified this run nor already
@@ -85,6 +83,30 @@ func openPullRequest(
 			originBaseSHA, exists := gitLSRemoteBranch(ctx, repoRoot, "origin", step.BaseBranch)
 			if !exists || originBaseSHA != baseSHA {
 				return "", "", fmt.Errorf("refusing to push %s: base branch %s (%s) was neither verified in this run nor present on origin at the same commit", step.Branch, step.BaseBranch, gitutil.ShortSHA(baseSHA))
+			}
+		}
+	}
+
+	// Persist durable pending reservation BEFORE any remote git push or gh pr create so a crash
+	// or checkpoint write failure cannot leave an untracked pushed branch or created PR.
+	if beforePRCreate != nil {
+		if hookErr := beforePRCreate(ctx, PendingPRInfo{
+			StepID:          step.ID,
+			Wave:            step.Wave,
+			Branch:          step.Branch,
+			BaseBranch:      step.BaseBranch,
+			CommitSHA:       rep.CommitSHA,
+			VerifiedTreeSHA: rep.VerifiedTreeSHA,
+			OriginRemoteURL: originURL,
+		}); hookErr != nil {
+			return "", "", fmt.Errorf("persist pending PR reservation for %s before push/create: %w", step.ID, hookErr)
+		}
+	}
+
+	if hasOrigin {
+		if verifiedBaseSHA != "" {
+			if pushErr := gitPushCommitRef(ctx, repoRoot, "origin", verifiedBaseSHA, step.BaseBranch); pushErr != nil {
+				return "", "", fmt.Errorf("push base branch %s before gh pr create: %w", step.BaseBranch, pushErr)
 			}
 		}
 		if pushErr := pushBranchForPR(ctx, repoRoot, rep.CommitSHA, step.Branch, existing); pushErr != nil {
@@ -110,21 +132,6 @@ func openPullRequest(
 			verdict = "passed"
 		}
 		fmt.Fprintf(&body, "- `%s`: %s\n", chk.Name, verdict)
-	}
-
-	if beforePRCreate != nil {
-		if hookErr := beforePRCreate(ctx, PendingPRInfo{
-			StepID:          step.ID,
-			Wave:            step.Wave,
-			Branch:          step.Branch,
-			BaseBranch:      step.BaseBranch,
-			CommitSHA:       rep.CommitSHA,
-			PushedCommitSHA: pushedSHA,
-			VerifiedTreeSHA: rep.VerifiedTreeSHA,
-			OriginRemoteURL: originURL,
-		}); hookErr != nil {
-			return "", pushedSHA, fmt.Errorf("persist pending PR reservation for %s before gh pr create: %w", step.ID, hookErr)
-		}
 	}
 
 	title := fmt.Sprintf("%s(wave-%d): %s", titlePrefix, step.Wave, step.Title)
@@ -201,7 +208,8 @@ func openGatePullRequest(
 	if originErr != nil {
 		return "", "", fmt.Errorf("resolve origin remote before opening gate PR %s: %w", gateBranch, originErr)
 	}
-	if gitHasRemote(ctx, repoRoot, "origin") {
+	hasOrigin := gitHasRemote(ctx, repoRoot, "origin")
+	if hasOrigin {
 		if originURL == "" {
 			return "", "", fmt.Errorf("refusing to open gate PR %s: origin remote URL is empty", gateBranch)
 		}
@@ -213,10 +221,6 @@ func openGatePullRequest(
 		if !exists || originBaseSHA != baseSHA {
 			return "", "", fmt.Errorf("refusing to push gate branch %s: base branch %s (%s) is not present on origin at the same commit", gateBranch, baseBranch, gitutil.ShortSHA(baseSHA))
 		}
-		if pushErr := pushBranchForPR(ctx, repoRoot, gateCommitSHA, gateBranch, existing); pushErr != nil {
-			return "", "", fmt.Errorf("push gate branch %s before gh pr create: %w", gateBranch, pushErr)
-		}
-		pushedSHA = gateCommitSHA
 	}
 	if beforePRCreate != nil {
 		gateTreeSHA, _ := gitRevParse(ctx, repoRoot, gateCommitSHA+"^{tree}")
@@ -226,12 +230,17 @@ func openGatePullRequest(
 			Branch:          gateBranch,
 			BaseBranch:      baseBranch,
 			CommitSHA:       gateCommitSHA,
-			PushedCommitSHA: pushedSHA,
 			VerifiedTreeSHA: gateTreeSHA,
 			OriginRemoteURL: originURL,
 		}); hookErr != nil {
-			return "", pushedSHA, fmt.Errorf("persist pending gate PR reservation for %s before gh pr create: %w", gateBranch, hookErr)
+			return "", "", fmt.Errorf("persist pending gate PR reservation for %s before push/create: %w", gateBranch, hookErr)
 		}
+	}
+	if hasOrigin {
+		if pushErr := pushBranchForPR(ctx, repoRoot, gateCommitSHA, gateBranch, existing); pushErr != nil {
+			return "", "", fmt.Errorf("push gate branch %s before gh pr create: %w", gateBranch, pushErr)
+		}
+		pushedSHA = gateCommitSHA
 	}
 	if strings.TrimSpace(title) == "" {
 		title = "ci: install Latis PQC downgrade gate"

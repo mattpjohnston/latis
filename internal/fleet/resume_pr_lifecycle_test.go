@@ -1737,8 +1737,8 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 				callsBefore, calls, len(readStatefulPRLines(t, prsFile)))
 		}
 		rc3 := findRepoCheckpoint(t, rep3.Repos, "r")
-		if rc3.Status != fleet.RepoCompleted || rc3.Migrate == nil || rc3.Migrate.StepsFailed != 0 || rc3.Migrate.StepsPlateau != 0 || rc3.Migrate.StepsVerified != 1 {
-			t.Fatalf("pass 3 expected clean completed MigrateSummary after adopting PR #2, got status=%s migrate=%+v", rc3.Status, rc3.Migrate)
+		if rc3.Status != fleet.RepoCompleted || rc3.Migrate == nil || rc3.Migrate.StepsFailed != 0 || rc3.Migrate.StepsPlateau != 0 || rc3.Migrate.StepsVerified != 1 || rc3.Migrate.ReportPath != "" {
+			t.Fatalf("pass 3 expected clean completed MigrateSummary without stale failed ReportPath after adopting PR #2, got status=%s migrate=%+v", rc3.Status, rc3.Migrate)
 		}
 	})
 
@@ -2214,7 +2214,7 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 
 		calls := 0
 		runner := fixAllNginxRunner("new-base-pending-fixer", &calls, nil)
-		// Pass 1: open PR #1 against main.
+		// Pass 1: open PR #1 against main with fixed timestamp T1.
 		if rep1, err := fleet.Run(t.Context(), fleet.Options{
 			RepoPaths:  []string{repo},
 			StateDir:   stateDir,
@@ -2223,11 +2223,14 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 			OpenPRs:    true,
 			MaxRetries: 1,
 			Runner:     runner,
+			Getenv:     gitDateGetenv("2026-12-14T12:00:00Z"),
 			Now:        fixedClock(1),
 		}); err != nil || rep1.HasFailures() {
 			t.Fatalf("pass 1 failed: err=%v rep=%+v", err, rep1)
 		}
-		// Close PR #1 on GitHub, create release branch on origin, then fail gh pr create on release.
+		// Close PR #1 on GitHub, create release branch on origin, then fail gh pr create on release
+		// with a DISTINCT commit timestamp T2 (forcing a different commit SHA so push requires the
+		// retained same-head --force-with-lease across the base switch!).
 		setStatefulPRState(t, prsFile, 1, "CLOSED")
 		mustGit(t, repo, "branch", "release", "main")
 		mustGit(t, repo, "push", "-q", "origin", "release")
@@ -2243,6 +2246,7 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 			OpenPRs:    true,
 			MaxRetries: 1,
 			Runner:     runner,
+			Getenv:     gitDateGetenv("2026-12-14T13:00:00Z"),
 			Now:        fixedClock(2),
 		}); err != nil {
 			t.Fatalf("pass 2 unexpected top-level error: %v", err)
@@ -2255,10 +2259,7 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 		if pr.BaseBranch != "release" || pr.PendingCreateSHA == "" || pr.PRURL != "" || pr.Status != fleet.PRStatusLocalBranch {
 			t.Fatalf("pending replacement on release must not inherit closed main PR URL/status, got %+v", pr)
 		}
-		// Reopening PR #1 on main must not cause a false retargeting error against the release pending receipt.
-		setStatefulPRState(t, prsFile, 1, "OPEN")
-		// Switch PR #1 back to CLOSED and retry release -> succeeds cleanly without inheriting PR #1 URL.
-		setStatefulPRState(t, prsFile, 1, "CLOSED")
+		// Retry release with a third distinct timestamp T3 -> succeeds via retained head lease!
 		rep3, err := fleet.Run(t.Context(), fleet.Options{
 			RepoPaths:  []string{repo},
 			StateDir:   stateDir,
@@ -2268,6 +2269,7 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 			OpenPRs:    true,
 			MaxRetries: 1,
 			Runner:     runner,
+			Getenv:     gitDateGetenv("2026-12-14T14:00:00Z"),
 			Now:        fixedClock(3),
 		})
 		if err != nil || rep3.HasFailures() || len(readStatefulPRLines(t, prsFile)) != 2 {
@@ -2345,6 +2347,112 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 		}
 		if findRepoCheckpoint(t, rep3.Repos, "b-svc").Status != fleet.RepoBudgetDeferred || len(readStatefulPRLines(t, prsFile)) != 1 {
 			t.Fatalf("reopened PR #1 must enforce MaxOpenPRs=1 against repoB, got repos=%+v prs=%v", rep3.Repos, readStatefulPRLines(t, prsFile))
+		}
+	})
+
+	t.Run("ambiguous_updated_closed_pr_preserves_pending_reservation", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		failAfterMarker := filepath.Join(t.TempDir(), "fail-after-create")
+		prsFile, _ := installStatefulGHWithFaults(t, root, "", failAfterMarker)
+		repoA := initGitRepo(t, filepath.Join(root, "a-svc"), map[string]string{"nginx/site.conf": rsWeakNginx})
+		repoB := initGitRepo(t, filepath.Join(root, "b-svc"), map[string]string{"nginx/site.conf": rsWeakNginx})
+		_ = initOriginRemote(t, repoA)
+		_ = initOriginRemote(t, repoB)
+		if err := os.WriteFile(failAfterMarker, []byte("1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		calls := 0
+		runner := fixAllNginxRunner("ambiguous-closed-fixer", &calls, nil)
+		if _, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repoA},
+			StateDir:   stateDir,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(1),
+		}); err != nil {
+			t.Fatalf("pass 1 unexpected error: %v", err)
+		}
+		// Simulate maintainer updating the PR branch OID and closing PR #1 before reconciliation.
+		updateStatefulPRField(t, prsFile, 1, 4, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
+		setStatefulPRState(t, prsFile, 1, "CLOSED")
+
+		if _, recErr := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repoB},
+			StateDir:   stateDir,
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(2),
+		}); recErr == nil || !strings.Contains(recErr.Error(), "cannot safely confirm absence") {
+			t.Fatalf("expected ambiguous updated-and-closed PR to fail closed instead of clearing pending reservation, got %v", recErr)
+		}
+		ckpt, loadErr := fleet.LoadCheckpoint(stateDir)
+		if loadErr != nil || ckpt.CountActiveBudgetPRs() != 1 {
+			t.Fatalf("pending reservation must remain active after ambiguous terminal PR error, got err=%v count=%d", loadErr, ckpt.CountActiveBudgetPRs())
+		}
+	})
+
+	t.Run("interrupted_after_push_before_gh_create_recovers_lease_on_retry", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		dbDir := t.TempDir()
+		prsFile := filepath.Join(dbDir, "prs.db")
+		repo := initGitRepo(t, filepath.Join(root, "a-svc"), map[string]string{"nginx/site.conf": rsWeakNginx})
+		bareOrigin := initOriginRemote(t, repo)
+
+		// Child process persists pending intent BEFORE push, pushes to origin, then dies via SIGKILL
+		// inside fake `gh pr create` BEFORE creating any PR on GitHub!
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestFleetSubprocessInterruptHelper$")
+		cmd.Env = append(os.Environ(),
+			"LATIS_SUBPROCESS_INTERRUPT=1",
+			"LATIS_SUBPROCESS_MODE=kill_before_create",
+			"LATIS_SUBPROCESS_ROOT="+root,
+			"LATIS_SUBPROCESS_STATE="+stateDir,
+			"LATIS_SUBPROCESS_REPO="+repo,
+			"LATIS_SUBPROCESS_PRS="+prsFile,
+			"LATIS_SUBPROCESS_GATE=false",
+		)
+		if out, runErr := cmd.CombinedOutput(); runErr == nil {
+			t.Fatalf("expected SIGKILLed subprocess to exit non-zero, output:\n%s", string(out))
+		}
+		if got := len(readStatefulPRLines(t, prsFile)); got != 0 {
+			t.Fatalf("expected 0 PRs created before SIGKILL in kill_before_create mode, got %d", got)
+		}
+		pushedSHA := mustGit(t, bareOrigin, "rev-parse", "refs/heads/pqc/w2-tls-proxy")
+		ckptAfterKill, loadErr := fleet.LoadCheckpoint(stateDir)
+		if loadErr != nil {
+			t.Fatalf("LoadCheckpoint after SIGKILL: %v", loadErr)
+		}
+		if pr := ckptAfterKill.PRs[fleet.PRKey("a-svc", "w2-tls-proxy")]; pr.PendingCreateSHA != pushedSHA {
+			t.Fatalf("expected pre-push durable PendingCreateSHA=%s after SIGKILL, got %+v", pushedSHA, pr)
+		}
+
+		// Recovery run with a DIFFERENT git commit timestamp produces a new commit SHA and MUST
+		// reconcile origin/pqc/w2-tls-proxy == pushedSHA into OriginCommitSHA, force-with-lease push,
+		// and open PR #1 cleanly!
+		prsFile2, _ := installStatefulGH(t, root)
+		calls := 0
+		rep, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    true,
+			MaxRetries: 1,
+			Runner:     fixAllNginxRunner("post-push-kill-recovery-fixer", &calls, nil),
+			Getenv:     gitDateGetenv("2026-12-15T00:00:00Z"),
+			Now:        fixedClock(2),
+		})
+		if err != nil || rep.HasFailures() || len(readStatefulPRLines(t, prsFile2)) != 1 {
+			t.Fatalf("recovery after push-then-SIGKILL failed: err=%v rep=%+v prs=%v", err, rep, readStatefulPRLines(t, prsFile2))
 		}
 	})
 
@@ -2466,7 +2574,12 @@ func TestFleetSubprocessInterruptHelper(t *testing.T) {
 	prsFile := os.Getenv("LATIS_SUBPROCESS_PRS")
 	installGate := os.Getenv("LATIS_SUBPROCESS_GATE") == "true"
 
-	script := fmt.Sprintf(`#!/bin/sh
+	mode := os.Getenv("LATIS_SUBPROCESS_MODE")
+	var script string
+	if mode == "kill_before_create" {
+		script = fmt.Sprintf("#!/bin/sh\nkill -KILL %d\nexit 137\n", os.Getpid())
+	} else {
+		script = fmt.Sprintf(`#!/bin/sh
 head=""
 base=""
 while [ $# -gt 0 ]; do
@@ -2480,6 +2593,7 @@ echo "1|$cwd|$head|$base|$oid|OPEN" >> %q
 kill -KILL %d
 exit 137
 `, prsFile, os.Getpid())
+	}
 	registerFleetGHHook(t, root, script)
 
 	calls := 0
@@ -2492,6 +2606,7 @@ exit 137
 		Budget:      fleet.Budget{MaxOpenPRs: 1},
 		MaxRetries:  1,
 		Runner:      fixAllNginxRunner("subprocess-interrupt-fixer", &calls, nil),
+		Getenv:      gitDateGetenv("2026-12-14T12:00:00Z"),
 		Now:         fixedClock(1),
 	})
 }
@@ -2855,6 +2970,94 @@ func TestFleetRemoteLifecycleAndBaseIntegrityGuards(t *testing.T) {
 		}
 		if gotBranchSHA := mustGit(t, repo, "rev-parse", "refs/heads/"+origPR.Branch); gotBranchSHA != origPR.CommitSHA {
 			t.Fatalf("failed update with missing origin must restore local branch %s to %s, got %s", origPR.Branch, origPR.CommitSHA, gotBranchSHA)
+		}
+	})
+
+	t.Run("switched_origin_to_fork_fails_closed_on_reuse_and_update", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		_, _ = installStatefulGH(t, root)
+		repo := initGitRepo(t, filepath.Join(root, "r"), map[string]string{
+			"nginx/site.conf": rsWeakNginx,
+		})
+		originA := initOriginRemote(t, repo)
+
+		calls := 0
+		runner := fixAllNginxRunner("fork-origin-fixer", &calls, nil)
+		// Pass 1 opens PR #1 against originA.
+		if rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Migrate:    true,
+			OpenPRs:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(1),
+		}); err != nil || rep1.HasFailures() {
+			t.Fatalf("pass 1 failed: err=%v rep=%+v", err, rep1)
+		}
+		ckpt1, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origPR := ckpt1.PRs[fleet.PRKey("r", "w2-tls-proxy")]
+
+		// Clone originA into a separate bare fork with IDENTICAL refs/SHAs and switch origin to the fork.
+		originFork := filepath.Join(root, "origin-fork.git")
+		initBareOriginDir(t, originFork)
+		mustGit(t, repo, "remote", "add", "fork", originFork)
+		mustGit(t, repo, "push", "-q", "fork", "main", origPR.Branch)
+		mustGit(t, repo, "remote", "remove", "fork")
+		mustGit(t, repo, "remote", "set-url", "origin", originFork)
+
+		// Pass 2: even with identical refs/SHAs on fork, reuse MUST NOT skip and update MUST fail closed!
+		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(2),
+		})
+		if err != nil {
+			t.Fatalf("pass 2 unexpected top-level error: %v", err)
+		}
+		rc2 := findRepoCheckpoint(t, rep2.Repos, "r")
+		if rc2.ResumedFromCache || rc2.Status != fleet.RepoFailed || !strings.Contains(rc2.Error, "recorded PR origin") {
+			t.Fatalf("switched origin to fork must fail closed without cache reuse, got resumed=%v status=%s err=%q",
+				rc2.ResumedFromCache, rc2.Status, rc2.Error)
+		}
+		ckpt2, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotPR := ckpt2.PRs[fleet.PRKey("r", "w2-tls-proxy")]; gotPR.OriginRemoteURL != originA || gotPR.CommitSHA != origPR.CommitSHA {
+			t.Fatalf("fork mismatch must preserve original PR receipt, got %+v want origin=%q sha=%s", gotPR, originA, origPR.CommitSHA)
+		}
+
+		// Restore fetch URL to originA but configure a split --push URL pointing to originFork:
+		// must ALSO fail closed!
+		mustGit(t, repo, "remote", "set-url", "origin", originA)
+		mustGit(t, repo, "remote", "set-url", "--push", "origin", originFork)
+		rep3, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(3),
+		})
+		if err != nil {
+			t.Fatalf("pass 3 unexpected top-level error: %v", err)
+		}
+		rc3 := findRepoCheckpoint(t, rep3.Repos, "r")
+		if rc3.ResumedFromCache || rc3.Status != fleet.RepoFailed || !strings.Contains(rc3.Error, "push URL") {
+			t.Fatalf("split fetch/push origin URL must fail closed, got resumed=%v status=%s err=%q",
+				rc3.ResumedFromCache, rc3.Status, rc3.Error)
 		}
 	})
 

@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +33,9 @@ import (
 )
 
 const (
+	// pendingPRListLimit bounds `gh pr list --state all` during pending PR reconciliation;
+	// hitting the limit without a match fails closed because truncation prevents confirming absence.
+	pendingPRListLimit      = 100
 	installGateStepID       = "install-gate"
 	maxRepoContentFileBytes = 64 * 1024 * 1024
 )
@@ -735,11 +739,9 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 					if rc.Migrate != nil {
 						rebuilt.Runner = rc.Migrate.Runner
 						rebuilt.Challenger = rc.Migrate.Challenger
-						rebuilt.ReportPath = rc.Migrate.ReportPath
 					} else if priorRC, hadPrior := priorRepos[w.target.ID]; hadPrior && priorRC.Migrate != nil {
 						rebuilt.Runner = priorRC.Migrate.Runner
 						rebuilt.Challenger = priorRC.Migrate.Challenger
-						rebuilt.ReportPath = priorRC.Migrate.ReportPath
 					}
 					rc.Migrate = rebuilt
 				}
@@ -1320,6 +1322,9 @@ func reconcileRemotePRStates(
 			}
 			var matchedOpen *remotePRView
 			var matchedTerminal *remotePRView
+			var ambiguousTerminal *remotePRView
+			trackedURL := strings.TrimSpace(pr.PRURL)
+			trackedNum, hasTrackedNum := parsePRNumber(trackedURL)
 			for i := range remoteList {
 				cand := &remoteList[i]
 				if cand.HeadRefName != pr.Branch {
@@ -1338,14 +1343,23 @@ func reconcileRemotePRStates(
 						key, cand.URL, pr.Branch, pr.BaseBranch, gitutil.ShortSHA(cand.HeadRefOid), gitutil.ShortSHA(pendingSHA))
 				}
 				if (cand.State == "MERGED" || cand.State == "CLOSED") &&
-					(pr.BaseBranch == "" || cand.BaseRefName == pr.BaseBranch) &&
-					strings.TrimSpace(cand.HeadRefOid) == pendingSHA {
-					// Prefer MERGED over CLOSED; if multiple closed PRs share the exact SHA,
-					// prefer the newest URL not already tracked as an older receipt.
-					if matchedTerminal == nil ||
-						(matchedTerminal.State != "MERGED" && cand.State == "MERGED") ||
-						(cand.State == matchedTerminal.State && cand.URL != strings.TrimSpace(pr.PRURL)) {
-						matchedTerminal = cand
+					(pr.BaseBranch == "" || cand.BaseRefName == pr.BaseBranch) {
+					if strings.TrimSpace(cand.HeadRefOid) == pendingSHA {
+						// Prefer MERGED over CLOSED; if multiple closed PRs share the exact SHA,
+						// prefer the newest URL not already tracked as an older receipt.
+						if matchedTerminal == nil ||
+							(matchedTerminal.State != "MERGED" && cand.State == "MERGED") ||
+							(cand.State == matchedTerminal.State && cand.URL != trackedURL) {
+							matchedTerminal = cand
+						}
+						continue
+					}
+					if cand.URL != trackedURL {
+						candNum, hasCandNum := parsePRNumber(cand.URL)
+						isOlderHistorical := hasTrackedNum && hasCandNum && candNum <= trackedNum
+						if !isOlderHistorical && ambiguousTerminal == nil {
+							ambiguousTerminal = cand
+						}
 					}
 				}
 			}
@@ -1356,10 +1370,8 @@ func reconcileRemotePRStates(
 				pr.Status = PRStatusOpened
 				pr.PRURL = strings.TrimSpace(matchedOpen.URL)
 				pr.CommitSHA = pendingSHA
-				if pr.OriginCommitSHA == "" && gotOriginURL != "" {
+				if gotOriginURL != "" {
 					pr.OriginCommitSHA = pendingSHA
-				}
-				if pr.OriginRemoteURL == "" && gotOriginURL != "" {
 					pr.OriginRemoteURL = gotOriginURL
 				}
 				pr.PendingCreateSHA = ""
@@ -1379,10 +1391,8 @@ func reconcileRemotePRStates(
 				}
 				pr.PRURL = strings.TrimSpace(matchedTerminal.URL)
 				pr.CommitSHA = pendingSHA
-				if pr.OriginCommitSHA == "" && gotOriginURL != "" {
+				if gotOriginURL != "" {
 					pr.OriginCommitSHA = pendingSHA
-				}
-				if pr.OriginRemoteURL == "" && gotOriginURL != "" {
 					pr.OriginRemoteURL = gotOriginURL
 				}
 				pr.PendingCreateSHA = ""
@@ -1390,6 +1400,25 @@ func reconcileRemotePRStates(
 				ckpt.PRs[key] = pr
 				changed = true
 				continue
+			}
+			if ambiguousTerminal != nil {
+				return fmt.Errorf("reconcile pending PR %s: found %s PR %s for %s -> %s at commit %s (expected pushed commit %s); cannot safely confirm absence or clear pending reservation",
+					key, ambiguousTerminal.State, ambiguousTerminal.URL, pr.Branch, pr.BaseBranch, gitutil.ShortSHA(ambiguousTerminal.HeadRefOid), gitutil.ShortSHA(pendingSHA))
+			}
+			if len(remoteList) >= pendingPRListLimit {
+				return fmt.Errorf("reconcile pending PR %s: gh pr list returned %d PRs (limit %d); cannot safely confirm absence of pending PR creation",
+					key, len(remoteList), pendingPRListLimit)
+			}
+			// Reconcile actual remote branch state before clearing PendingCreateSHA so an interrupted
+			// push-before-gh-create recovers its exact OriginCommitSHA lease on the next retry.
+			if gotOriginURL != "" {
+				originSHA, exists, lsErr := gitLSRemoteOriginBranch(ctx, pendingRepoDir, pr.Branch)
+				if lsErr != nil {
+					return fmt.Errorf("reconcile pending PR %s: inspect origin/%s before clearing pending reservation: %w", key, pr.Branch, lsErr)
+				}
+				if exists && originSHA == pendingSHA {
+					pr.OriginCommitSHA = pendingSHA
+				}
 			}
 			// Confirmed no PR in any state was created for pendingSHA on GitHub: release the pending
 			// budget reservation while keeping OriginCommitSHA so retry can lease-update safely.
@@ -1481,6 +1510,7 @@ func queryRemotePRsForBranch(ctx context.Context, workDir, originURL, headBranch
 	args = append(args,
 		"--head", headBranch,
 		"--state", "all",
+		"--limit", strconv.Itoa(pendingPRListLimit),
 		"--json", "url,state,headRefName,baseRefName,headRefOid",
 	)
 	cmd := exec.CommandContext(ctx, "gh", args...)
@@ -1752,9 +1782,10 @@ func executeBudgetedRepoMigration(
 			partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
 			return partialSum, RepoFailed, ranStep, "", fmt.Errorf("gate PR %q is already opened on %s -> %s (cannot reassign to %s -> %s while open under --open-prs)", gateKey, prevGate.Branch, prevGate.BaseBranch, wantGateBranch, tgt.BaseBranch)
 		}
-		gateSameRepoBranch := gateExisted &&
+		gateSameRepoHead := gateExisted &&
 			(prevGate.RepoPath == "" || prevGate.RepoPath == tgt.Path) &&
-			prevGate.Branch == wantGateBranch &&
+			prevGate.Branch == wantGateBranch
+		gateSameRepoBranch := gateSameRepoHead &&
 			(prevGate.BaseBranch == "" || prevGate.BaseBranch == tgt.BaseBranch)
 		gateUpdateInPlace := gateSameRepoBranch && prevGate.Status == PRStatusOpened
 		if opts.OpenPRs && opts.Budget.MaxOpenPRs > 0 {
@@ -1763,16 +1794,20 @@ func executeBudgetedRepoMigration(
 			}
 		}
 		var existingGatePRs map[string]migrate.ExistingPR
-		if opts.OpenPRs && !gateUpdateInPlace && gateSameRepoBranch {
-			expectedRemoteSHA := strings.TrimSpace(prevGate.OriginCommitSHA)
-			if expectedRemoteSHA == "" && (prevGate.Status == PRStatusMerged || prevGate.Status == PRStatusClosed) {
-				expectedRemoteSHA = strings.TrimSpace(prevGate.CommitSHA)
-			}
-			if expectedRemoteSHA != "" {
-				existingGatePRs = map[string]migrate.ExistingPR{
-					installGateStepIDForPack(wantPack): {
-						ExpectedRemoteSHA: expectedRemoteSHA,
-					},
+		if opts.OpenPRs && !gateUpdateInPlace && gateSameRepoHead {
+			curOriginURL, originErr := gitutil.SanitizedOriginURL(ctx, tgt.Path)
+			originCompatible := originErr == nil && (prevGate.OriginRemoteURL == "" || curOriginURL == "" || prevGate.OriginRemoteURL == curOriginURL)
+			if originCompatible {
+				expectedRemoteSHA := strings.TrimSpace(prevGate.OriginCommitSHA)
+				if expectedRemoteSHA == "" && (prevGate.Status == PRStatusMerged || prevGate.Status == PRStatusClosed) {
+					expectedRemoteSHA = strings.TrimSpace(prevGate.CommitSHA)
+				}
+				if expectedRemoteSHA != "" {
+					existingGatePRs = map[string]migrate.ExistingPR{
+						installGateStepIDForPack(wantPack): {
+							ExpectedRemoteSHA: expectedRemoteSHA,
+						},
+					}
 				}
 			}
 		}
@@ -1827,6 +1862,13 @@ func executeBudgetedRepoMigration(
 			touchedRepo = true
 		}
 		if gateErr != nil {
+			if gateRep != nil && strings.TrimSpace(gateRep.InstallGatePushedSHA) != "" {
+				if cur, ok := ckpt.PRs[gateKey]; ok && cur.PendingCreateSHA != "" {
+					cur.OriginCommitSHA = strings.TrimSpace(gateRep.InstallGatePushedSHA)
+					cur.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
+					ckpt.PRs[gateKey] = cur
+				}
+			}
 			ckpt.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 			_ = ckpt.Save(absStateDir)
 			partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
@@ -2029,9 +2071,10 @@ func executeBudgetedRepoMigration(
 			}
 			continue
 		}
-		stepSameRepoBranch := stepExisted &&
+		stepSameRepoHead := stepExisted &&
 			(prevStepPR.RepoPath == "" || prevStepPR.RepoPath == tgt.Path) &&
-			prevStepPR.Branch == step.Branch &&
+			prevStepPR.Branch == step.Branch
+		stepSameRepoBranch := stepSameRepoHead &&
 			(prevStepPR.BaseBranch == "" || prevStepPR.BaseBranch == step.BaseBranch)
 		stepUpdateInPlace := stepSameRepoBranch && prevStepPR.Status == PRStatusOpened
 
@@ -2044,16 +2087,20 @@ func executeBudgetedRepoMigration(
 		}
 
 		var existingOpenPRs map[string]migrate.ExistingPR
-		if opts.OpenPRs && !opts.DryRun && !stepUpdateInPlace && stepSameRepoBranch {
-			expectedRemoteSHA := strings.TrimSpace(prevStepPR.OriginCommitSHA)
-			if expectedRemoteSHA == "" && (prevStepPR.Status == PRStatusMerged || prevStepPR.Status == PRStatusClosed) {
-				expectedRemoteSHA = strings.TrimSpace(prevStepPR.CommitSHA)
-			}
-			if expectedRemoteSHA != "" {
-				existingOpenPRs = map[string]migrate.ExistingPR{
-					step.ID: {
-						ExpectedRemoteSHA: expectedRemoteSHA,
-					},
+		if opts.OpenPRs && !opts.DryRun && !stepUpdateInPlace && stepSameRepoHead {
+			curOriginURL, originErr := gitutil.SanitizedOriginURL(ctx, tgt.Path)
+			originCompatible := originErr == nil && (prevStepPR.OriginRemoteURL == "" || curOriginURL == "" || prevStepPR.OriginRemoteURL == curOriginURL)
+			if originCompatible {
+				expectedRemoteSHA := strings.TrimSpace(prevStepPR.OriginCommitSHA)
+				if expectedRemoteSHA == "" && (prevStepPR.Status == PRStatusMerged || prevStepPR.Status == PRStatusClosed) {
+					expectedRemoteSHA = strings.TrimSpace(prevStepPR.CommitSHA)
+				}
+				if expectedRemoteSHA != "" {
+					existingOpenPRs = map[string]migrate.ExistingPR{
+						step.ID: {
+							ExpectedRemoteSHA: expectedRemoteSHA,
+						},
+					}
 				}
 			}
 		}
@@ -2256,6 +2303,14 @@ func executeBudgetedRepoMigration(
 				stepReports = append(stepReports, sr)
 				sawFailed = true
 				failedStepIDs[sr.ID] = true
+				if pushed := strings.TrimSpace(sr.PushedCommitSHA); pushed != "" {
+					k := PRKey(tgt.ID, sr.ID)
+					if cur, ok := ckpt.PRs[k]; ok && cur.PendingCreateSHA != "" {
+						cur.OriginCommitSHA = pushed
+						cur.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
+						ckpt.PRs[k] = cur
+					}
+				}
 				if stepFailureReason == "" {
 					stepFailureReason = stepReportFailureDetail(sr)
 				}
@@ -2823,7 +2878,37 @@ func gitOriginMatchesTrackedPR(ctx context.Context, repoRoot string, pr TrackedP
 	if pr.OriginCommitSHA != "" && strings.TrimSpace(pr.OriginCommitSHA) != strings.TrimSpace(pr.CommitSHA) {
 		return false
 	}
+	gotOrigin, err := gitutil.SanitizedOriginURL(ctx, repoRoot)
+	if err != nil {
+		return false
+	}
+	if wantOrigin := strings.TrimSpace(pr.OriginRemoteURL); wantOrigin != "" && gotOrigin != wantOrigin {
+		return false
+	}
 	return gitOriginBranchMatchesCommit(ctx, repoRoot, pr.Branch, pr.CommitSHA)
+}
+
+func parsePRNumber(prURL string) (int, bool) {
+	u := strings.TrimSpace(prURL)
+	idx := strings.LastIndex(u, "/pull/")
+	if idx < 0 {
+		return 0, false
+	}
+	rest := u[idx+len("/pull/"):]
+	for i := 0; i < len(rest); i++ {
+		if rest[i] < '0' || rest[i] > '9' {
+			rest = rest[:i]
+			break
+		}
+	}
+	if rest == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(rest)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 func gitCommitTreeSHA(ctx context.Context, repoRoot, commitSHA string) string {
@@ -3037,15 +3122,23 @@ func persistPendingPushedPR(
 	prev, existed := ckpt.PRs[key]
 	prevPRsOpened := ckpt.Usage.PRsOpened
 	prevUpdatedAt := ckpt.UpdatedAt
-	sameRepoBranch := existed &&
+	sameRepoHead := existed &&
 		(prev.RepoPath == "" || prev.RepoPath == tgt.Path) &&
-		prev.Branch == branch &&
+		prev.Branch == branch
+	sameRepoBranch := sameRepoHead &&
 		(prev.BaseBranch == "" || prev.BaseBranch == baseBranch)
 	status := PRStatusLocalBranch
 	prURL := ""
 	if sameRepoBranch && (prev.Status == PRStatusMerged || prev.Status == PRStatusClosed) {
 		status = prev.Status
 		prURL = prev.PRURL
+	}
+	originLeaseSHA := cleanPushed
+	if originLeaseSHA == "" && sameRepoHead && (prev.OriginRemoteURL == "" || originRemoteURL == "" || prev.OriginRemoteURL == originRemoteURL) {
+		originLeaseSHA = strings.TrimSpace(prev.OriginCommitSHA)
+		if originLeaseSHA == "" && (prev.Status == PRStatusMerged || prev.Status == PRStatusClosed) {
+			originLeaseSHA = strings.TrimSpace(prev.CommitSHA)
+		}
 	}
 	hadPending := existed && (prev.Status == PRStatusOpened || strings.TrimSpace(prev.PendingCreateSHA) != "")
 	if _, err := ckpt.UpsertPR(TrackedPR{
@@ -3059,7 +3152,7 @@ func persistPendingPushedPR(
 		Branch:           branch,
 		BaseBranch:       baseBranch,
 		CommitSHA:        commitSHA,
-		OriginCommitSHA:  cleanPushed,
+		OriginCommitSHA:  originLeaseSHA,
 		OriginRemoteURL:  originRemoteURL,
 		PendingCreateSHA: pendingSHA,
 		VerifiedTreeSHA:  treeSHA,
@@ -3163,6 +3256,14 @@ func syncAlreadyOpenedBranchWithOrigin(
 			return prevCommitSHA, "", nil
 		}
 		return "", "", fmt.Errorf("refusing to publish changed commit %s for already-opened PR branch %q under --open-prs without git remote \"origin\"", gitutil.ShortSHA(newCommitSHA), branch)
+	}
+
+	gotOriginURL, originErr := gitutil.SanitizedOriginURL(ctx, repoRoot)
+	if originErr != nil {
+		return "", "", fmt.Errorf("refusing to update already-opened PR branch %q: resolve origin remote: %w", branch, originErr)
+	}
+	if wantOrigin := strings.TrimSpace(prevPR.OriginRemoteURL); wantOrigin != "" && gotOriginURL != wantOrigin {
+		return "", "", fmt.Errorf("refusing to update already-opened PR branch %q: origin %q does not match recorded PR origin %q", branch, gotOriginURL, wantOrigin)
 	}
 
 	expectedLeaseSHA := strings.TrimSpace(prevPR.OriginCommitSHA)

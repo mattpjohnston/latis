@@ -135,9 +135,21 @@ func (g *SSHTree) ReadEntry(rel string) ([]byte, bool, string, error) {
 	return data, false, "", nil
 }
 
+func sanitizeRemoteURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if u, parseErr := url.Parse(raw); parseErr == nil && u.Scheme != "" {
+		u.User = nil
+		return u.String()
+	}
+	return raw
+}
+
 // SanitizedOriginURL returns the repository's origin remote URL with URL userinfo credentials removed.
-// It returns ("", nil) only when the repository has no "origin" remote; context cancellation or git
-// execution errors are returned fail-closed.
+// It returns ("", nil) only when the repository has no "origin" remote; context cancellation, git
+// execution errors, or split/multiple push URLs differing from the fetch URL are returned fail-closed.
 func SanitizedOriginURL(ctx context.Context, repoRoot string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -153,15 +165,32 @@ func SanitizedOriginURL(ctx context.Context, repoRoot string) (string, error) {
 		}
 		return "", fmt.Errorf("git remote get-url origin: %w (%s)", err, msg)
 	}
-	raw := strings.TrimSpace(string(out))
-	if raw == "" {
+	fetchURL := sanitizeRemoteURL(string(out))
+	if fetchURL == "" {
 		return "", nil
 	}
-	if u, parseErr := url.Parse(raw); parseErr == nil && u.Scheme != "" {
-		u.User = nil
-		return u.String(), nil
+	pushOut, pushErr := Command(ctx, repoRoot, "remote", "get-url", "--push", "--all", "origin").CombinedOutput()
+	if pushErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
+		return "", fmt.Errorf("git remote get-url --push --all origin: %w (%s)", pushErr, strings.TrimSpace(string(pushOut)))
 	}
-	return raw, nil
+	var pushURLs []string
+	for _, line := range strings.Split(strings.TrimSpace(string(pushOut)), "\n") {
+		if clean := sanitizeRemoteURL(line); clean != "" {
+			pushURLs = append(pushURLs, clean)
+		}
+	}
+	if len(pushURLs) == 0 {
+		return "", fmt.Errorf("origin remote has empty push URL (fetch URL %q)", fetchURL)
+	}
+	for _, p := range pushURLs {
+		if p != fetchURL {
+			return "", fmt.Errorf("origin remote push URL %q does not match fetch URL %q", p, fetchURL)
+		}
+	}
+	return fetchURL, nil
 }
 
 // GHRepoSpecifier extracts a canonical "HOST/OWNER/REPO" repository selector suitable for

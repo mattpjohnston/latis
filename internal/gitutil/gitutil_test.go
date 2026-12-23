@@ -148,4 +148,8 @@ func TestSanitizedOriginURLAndGHHelpers(t *testing.T) {
 	if got, err := gitutil.SanitizedOriginURL(t.Context(), repo); err != nil || got != "https://github.com/org/repo.git" {
 		t.Fatalf("SanitizedOriginURL with creds = (%q, %v)", got, err)
 	}
+	runGit("remote", "set-url", "--push", "origin", "https://github.com/attacker/fork.git")
+	if got, err := gitutil.SanitizedOriginURL(t.Context(), repo); err == nil {
+		t.Fatalf("expected split push URL to fail closed, got (%q, nil)", got)
+	}
 }
