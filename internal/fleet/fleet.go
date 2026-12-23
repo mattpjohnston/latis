@@ -916,8 +916,14 @@ func canSkipRepoForRun(ctx context.Context, ckpt *Checkpoint, tgt RepoTarget, cu
 				if !gitIsBranchAncestor(ctx, tgt.Path, pr.BaseBranch, pr.Branch) {
 					return false
 				}
-				if hasOrigin && pr.Status == PRStatusOpened && !gitOriginMatchesTrackedPR(ctx, tgt.Path, pr) {
-					return false
+				if pr.Status == PRStatusOpened {
+					if hasOrigin {
+						if !gitOriginMatchesTrackedPR(ctx, tgt.Path, pr) {
+							return false
+						}
+					} else if opts.OpenPRs && (strings.TrimSpace(pr.OriginRemoteURL) != "" || strings.TrimSpace(pr.OriginCommitSHA) != "") {
+						return false
+					}
 				}
 				checked[i] = true
 				verifiedBranches[pr.Branch] = true
@@ -1905,6 +1911,11 @@ func executeBudgetedRepoMigration(
 
 	wantPack := pol.EffectivePack()
 	wantGateBranch := installGateBranchForPack(wantPack)
+	if !opts.DryRun {
+		if rootErr := gitutil.VerifyWorktreeRoot(ctx, tgt.Path); rootErr != nil {
+			return nil, RepoFailed, false, "", fmt.Errorf("cannot migrate %s: %w", tgt.ID, rootErr)
+		}
+	}
 	hasOrigin := opts.OpenPRs && !opts.DryRun && gitHasOriginRemote(ctx, tgt.Path)
 	orderedSteps := topologicalOrderSteps(repoSteps)
 	planStepByBranch := make(map[string]string, len(orderedSteps))
@@ -1965,6 +1976,15 @@ func executeBudgetedRepoMigration(
 			if !gitIsBranchAncestor(ctx, tgt.Path, step.BaseBranch, step.Branch) {
 				continue
 			}
+			if prevPR.Status == PRStatusOpened {
+				if hasOrigin {
+					if !gitOriginMatchesTrackedPR(ctx, tgt.Path, prevPR) {
+						continue
+					}
+				} else if opts.OpenPRs && (strings.TrimSpace(prevPR.OriginRemoteURL) != "" || strings.TrimSpace(prevPR.OriginCommitSHA) != "") {
+					continue
+				}
+			}
 			verifiedIDs[step.ID] = true
 		}
 	}
@@ -2013,10 +2033,10 @@ func executeBudgetedRepoMigration(
 			}
 		}
 		var existingGatePRs map[string]migrate.ExistingPR
-		if opts.OpenPRs && !gateUpdateInPlace && gateSameRepoHead && hasTrackedRemoteIdentity(prevGate) {
+		if opts.OpenPRs && !gateUpdateInPlace && gateExisted && prevGate.Branch == wantGateBranch && hasTrackedRemoteIdentity(prevGate) {
 			curOriginURL, originErr := gitutil.SanitizedOriginURL(ctx, tgt.Path)
 			originCompatible := originErr == nil && curOriginURL != "" && originMatchesTrackedPR(prevGate, curOriginURL)
-			if originCompatible {
+			if originCompatible && (gateSameRepoHead || hasPositiveOriginIdentity(prevGate, curOriginURL)) {
 				expectedRemoteSHA := strings.TrimSpace(prevGate.OriginCommitSHA)
 				if expectedRemoteSHA == "" && (prevGate.Status == PRStatusMerged || prevGate.Status == PRStatusClosed) {
 					expectedRemoteSHA = strings.TrimSpace(prevGate.CommitSHA)
@@ -2335,10 +2355,10 @@ func executeBudgetedRepoMigration(
 		}
 
 		var existingOpenPRs map[string]migrate.ExistingPR
-		if opts.OpenPRs && !opts.DryRun && !stepUpdateInPlace && stepSameRepoHead && hasTrackedRemoteIdentity(prevStepPR) {
+		if opts.OpenPRs && !opts.DryRun && !stepUpdateInPlace && stepExisted && prevStepPR.Branch == step.Branch && hasTrackedRemoteIdentity(prevStepPR) {
 			curOriginURL, originErr := gitutil.SanitizedOriginURL(ctx, tgt.Path)
 			originCompatible := originErr == nil && curOriginURL != "" && originMatchesTrackedPR(prevStepPR, curOriginURL)
-			if originCompatible {
+			if originCompatible && (stepSameRepoHead || hasPositiveOriginIdentity(prevStepPR, curOriginURL)) {
 				expectedRemoteSHA := strings.TrimSpace(prevStepPR.OriginCommitSHA)
 				if expectedRemoteSHA == "" && (prevStepPR.Status == PRStatusMerged || prevStepPR.Status == PRStatusClosed) {
 					expectedRemoteSHA = strings.TrimSpace(prevStepPR.CommitSHA)
@@ -3299,7 +3319,36 @@ func gitOriginMatchesTrackedPR(ctx context.Context, repoRoot string, pr TrackedP
 	if err != nil || !originMatchesTrackedPR(pr, gotOrigin) {
 		return false
 	}
-	return gitOriginBranchMatchesCommit(ctx, repoRoot, pr.Branch, pr.CommitSHA)
+	if !gitOriginBranchMatchesCommit(ctx, repoRoot, pr.Branch, pr.CommitSHA) {
+		return false
+	}
+	baseBranch := strings.TrimSpace(pr.BaseBranch)
+	if baseBranch == "" {
+		return false
+	}
+	localBaseSHA := gitBranchCommitSHA(ctx, repoRoot, baseBranch)
+	if localBaseSHA == "" {
+		return false
+	}
+	return gitOriginBranchMatchesCommit(ctx, repoRoot, baseBranch, localBaseSHA)
+}
+
+func hasPositiveOriginIdentity(pr TrackedPR, curOriginURL string) bool {
+	cur := strings.TrimSpace(curOriginURL)
+	if cur == "" {
+		return false
+	}
+	if rec := strings.TrimSpace(pr.OriginRemoteURL); rec != "" {
+		return rec == cur
+	}
+	curSpec := gitutil.GHRepoSpecifier(cur)
+	if curSpec == "" {
+		return false
+	}
+	if prSpec := gitutil.GHRepoSpecifierFromPRURL(pr.PRURL); prSpec != "" {
+		return curSpec == prSpec
+	}
+	return false
 }
 
 func parsePRNumber(prURL string) (int, bool) {
@@ -3460,25 +3509,8 @@ func verifyPendingCheckoutIdentity(ctx context.Context, pendingRepoDir, wantOrig
 	if pendingRepoDir == "" {
 		return "", fmt.Errorf("repository checkout %q is unavailable; cannot safely verify pending PR creation", pendingRepoDir)
 	}
-	info, statErr := os.Stat(pendingRepoDir)
-	if statErr != nil || !info.IsDir() {
-		return "", fmt.Errorf("repository checkout %q is unavailable; cannot safely verify pending PR creation", pendingRepoDir)
-	}
-	topOut, topErr := gitutil.Command(ctx, pendingRepoDir, "rev-parse", "--show-toplevel").Output()
-	if topErr != nil {
-		return "", fmt.Errorf("repository checkout %q is not a git repository; cannot safely verify pending PR creation", pendingRepoDir)
-	}
-	topPath := strings.TrimSpace(string(topOut))
-	realPending, pErr := filepath.EvalSymlinks(pendingRepoDir)
-	if pErr != nil {
-		realPending, _ = filepath.Abs(pendingRepoDir)
-	}
-	realTop, tErr := filepath.EvalSymlinks(topPath)
-	if tErr != nil {
-		realTop, _ = filepath.Abs(topPath)
-	}
-	if realPending != realTop {
-		return "", fmt.Errorf("repository checkout %q is not a git worktree root (top-level is %q); cannot safely verify pending PR creation", pendingRepoDir, topPath)
+	if rootErr := gitutil.VerifyWorktreeRoot(ctx, pendingRepoDir); rootErr != nil {
+		return "", fmt.Errorf("%w; cannot safely verify pending PR creation", rootErr)
 	}
 	gotOriginURL, originErr := gitutil.SanitizedOriginURL(ctx, pendingRepoDir)
 	if originErr != nil {
@@ -3613,7 +3645,9 @@ func persistPendingPushedPR(
 		priorClosedBase = strings.TrimSpace(prev.BaseBranch)
 	}
 	originLeaseSHA := cleanPushed
-	if originLeaseSHA == "" && sameRepoHead && hasTrackedRemote && originRemoteURL != "" && originMatchesTrackedPR(prev, originRemoteURL) {
+	sameHeadOrVerifiedRelocation := sameRepoHead ||
+		(existed && prev.Branch == branch && hasPositiveOriginIdentity(prev, originRemoteURL))
+	if originLeaseSHA == "" && sameHeadOrVerifiedRelocation && hasTrackedRemote && originRemoteURL != "" && originMatchesTrackedPR(prev, originRemoteURL) {
 		originLeaseSHA = strings.TrimSpace(prev.OriginCommitSHA)
 		if originLeaseSHA == "" && (prev.Status == PRStatusMerged || prev.Status == PRStatusClosed) {
 			originLeaseSHA = strings.TrimSpace(prev.CommitSHA)

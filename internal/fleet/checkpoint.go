@@ -718,7 +718,8 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 	if existed && !sameRepoPath {
 		prevHasRemoteHistory := len(prev.HistoricalPRs) > 0 ||
 			strings.TrimSpace(prev.PRURL) != "" ||
-			strings.TrimSpace(prev.PriorClosedPRURL) != ""
+			strings.TrimSpace(prev.PriorClosedPRURL) != "" ||
+			strings.TrimSpace(prev.OriginCommitSHA) != ""
 		if prevHasRemoteHistory {
 			originMatches := strings.TrimSpace(pr.OriginRemoteURL) == "" ||
 				strings.TrimSpace(prev.OriginRemoteURL) == "" ||
@@ -727,6 +728,7 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 				return false, fmt.Errorf("tracked PR %q has remote PR history for origin %q on %q (cannot reassign to origin %q on %q; use distinct repo IDs or state directories)",
 					pr.Key, prev.OriginRemoteURL, prev.RepoPath, pr.OriginRemoteURL, pr.RepoPath)
 			}
+			headMatches := pr.Branch == "" || prev.Branch == "" || pr.Branch == prev.Branch
 			var extraHist []HistoricalPR
 			if prevURL := strings.TrimSpace(prev.PRURL); prevURL != "" && prevURL != strings.TrimSpace(pr.PRURL) {
 				extraHist = append(extraHist, HistoricalPR{
@@ -750,6 +752,13 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 			}
 			if strings.TrimSpace(pr.OriginRemoteURL) == "" && strings.TrimSpace(prev.OriginRemoteURL) != "" {
 				pr.OriginRemoteURL = prev.OriginRemoteURL
+			}
+			if headMatches && strings.TrimSpace(pr.OriginCommitSHA) == "" {
+				if prev.OriginCommitSHA != "" {
+					pr.OriginCommitSHA = prev.OriginCommitSHA
+				} else if (prev.Status == PRStatusClosed || prev.Status == PRStatusMerged) && prev.CommitSHA != "" {
+					pr.OriginCommitSHA = prev.CommitSHA
+				}
 			}
 		}
 	}

@@ -4725,6 +4725,165 @@ func TestFleetRemoteLifecycleAndBaseIntegrityGuards(t *testing.T) {
 			t.Fatalf("expected reopened PR #2 after checkout relocation to fail closed against merged PR #1, got %v", recErr)
 		}
 	})
+
+	t.Run("relocated_checkout_retains_remote_lease_for_replacement_pr", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		prsFile, _ := installStatefulGH(t, root)
+		repoA := initGitRepo(t, filepath.Join(root, "a-svc"), map[string]string{
+			"nginx/site.conf": rsWeakNginx,
+		})
+		bareOrigin := initOriginRemote(t, repoA)
+
+		calls := 0
+		runner := fixAllNginxRunner("reloc-lease-fixer", &calls, nil)
+		if rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repoA},
+			StateDir:   stateDir,
+			Migrate:    true,
+			OpenPRs:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Getenv:     gitDateGetenv("2026-12-17T01:00:00Z"),
+			Now:        fixedClock(1),
+		}); err != nil || rep1.HasFailures() || len(readStatefulPRLines(t, prsFile)) != 1 {
+			t.Fatalf("pass 1 failed: err=%v rep=%+v prs=%v", err, rep1, readStatefulPRLines(t, prsFile))
+		}
+
+		// Close PR #1 WITHOUT deleting origin/pqc/w2-tls-proxy, then relocate checkout to a new path
+		// with the same repo ID ("a-svc") and identical origin remote!
+		setStatefulPRState(t, prsFile, 1, "CLOSED")
+		movedParent := filepath.Join(root, "moved")
+		if err := os.MkdirAll(movedParent, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		movedRepoA := filepath.Join(movedParent, "a-svc")
+		mustGit(t, root, "clone", "-q", "-b", "main", bareOrigin, movedRepoA)
+		mustGit(t, movedRepoA, "config", "user.name", "Latis Test")
+		mustGit(t, movedRepoA, "config", "user.email", "latis-test@example.invalid")
+		mustGit(t, movedRepoA, "config", "commit.gpgsign", "false")
+
+		// Replacement with a different commit timestamp must reuse the recorded origin lease via --force-with-lease!
+		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{movedRepoA},
+			StateDir:   stateDir,
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Getenv:     gitDateGetenv("2026-12-17T02:00:00Z"),
+			Now:        fixedClock(2),
+		})
+		if err != nil || rep2.HasFailures() || len(readStatefulPRLines(t, prsFile)) != 2 {
+			t.Fatalf("relocated checkout replacement PR failed: err=%v rep=%+v prs=%v", err, rep2, readStatefulPRLines(t, prsFile))
+		}
+		ckpt2, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pr2 := ckpt2.PRs[fleet.PRKey("a-svc", "w2-tls-proxy")]
+		if pr2.PRURL != "https://github.com/example/fleet/pull/2" || len(pr2.HistoricalPRs) != 1 || pr2.HistoricalPRs[0].URL != "https://github.com/example/fleet/pull/1" {
+			t.Fatalf("expected PR #2 active with PR #1 preserved after relocation, got %+v", pr2)
+		}
+	})
+
+	t.Run("remote_base_drift_invalidates_completed_cache_and_step_reuse", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		_, _ = installStatefulGH(t, root)
+		repo := initGitRepo(t, filepath.Join(root, "r"), map[string]string{
+			"nginx/site.conf": rsWeakNginx,
+		})
+		bareOrigin := initOriginRemote(t, repo)
+
+		calls := 0
+		runner := fixAllNginxRunner("base-drift-fixer", &calls, nil)
+		if rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Migrate:    true,
+			OpenPRs:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(1),
+		}); err != nil || rep1.HasFailures() {
+			t.Fatalf("pass 1 failed: err=%v rep=%+v", err, rep1)
+		}
+
+		// Advance origin/main from another checkout WITHOUT updating local main; PR head stays unchanged.
+		otherClone := filepath.Join(root, "other")
+		mustGit(t, root, "clone", "-q", "-b", "main", bareOrigin, otherClone)
+		mustGit(t, otherClone, "config", "user.name", "Maintainer")
+		mustGit(t, otherClone, "config", "user.email", "maintainer@latis.invalid")
+		mustGit(t, otherClone, "config", "commit.gpgsign", "false")
+		writeRepoFile(t, otherClone, "UPSTREAM.txt", "upstream main advanced\n")
+		mustGit(t, otherClone, "add", "UPSTREAM.txt")
+		mustGit(t, otherClone, "commit", "-qm", "advance origin main")
+		mustGit(t, otherClone, "push", "-q", "origin", "main")
+
+		// Pass 2 must NOT serve a cached completion or reuse the opened PR step against drifted origin/main!
+		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(2),
+		})
+		if err != nil {
+			t.Fatalf("pass 2 unexpected top-level error: %v", err)
+		}
+		rc2 := findRepoCheckpoint(t, rep2.Repos, "r")
+		if rc2.ResumedFromCache || rc2.Status != fleet.RepoFailed || !strings.Contains(rc2.Error, "not present on origin at the same commit") {
+			t.Fatalf("expected remote base drift to invalidate cache & fail closed, got %+v", rc2)
+		}
+	})
+
+	t.Run("subdirectory_target_rejected_before_gate_or_step_publication", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		prsFile, _ := installStatefulGH(t, root)
+		parentRepo := initGitRepo(t, filepath.Join(root, "parent"), map[string]string{
+			"services/api/nginx/site.conf": rsWeakNginx,
+		})
+		bareOrigin := initOriginRemote(t, parentRepo)
+		subDir := filepath.Join(parentRepo, "services", "api")
+
+		calls := 0
+		rep, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{subDir},
+			StateDir:    stateDir,
+			Migrate:     true,
+			InstallGate: true,
+			OpenPRs:     true,
+			MaxRetries:  1,
+			Runner:      fixAllNginxRunner("subdir-fixer", &calls, nil),
+			Now:         fixedClock(1),
+		})
+		if err != nil {
+			t.Fatalf("unexpected top-level error: %v", err)
+		}
+		rc := findRepoCheckpoint(t, rep.Repos, "api")
+		if rc.Status != fleet.RepoFailed || !strings.Contains(rc.Error, "worktree root") {
+			t.Fatalf("expected subdirectory target to fail closed on worktree root check, got %+v", rc)
+		}
+		if calls != 0 {
+			t.Fatalf("subdirectory target must fail before invoking agent (calls=0), got %d", calls)
+		}
+		if len(readStatefulPRLines(t, prsFile)) != 0 {
+			t.Fatalf("subdirectory target must not open any PR, got %v", readStatefulPRLines(t, prsFile))
+		}
+		ckpt, loadErr := fleet.LoadCheckpoint(stateDir)
+		if loadErr != nil || len(ckpt.PRs) != 0 {
+			t.Fatalf("subdirectory target must not strand any pending PR reservation, got err=%v prs=%+v", loadErr, ckpt.PRs)
+		}
+		if gotRefs := mustGit(t, bareOrigin, "for-each-ref", "--format=%(refname)", "refs/heads/pqc"); gotRefs != "" {
+			t.Fatalf("subdirectory target must not push any pqc/* branch to origin, got:\n%s", gotRefs)
+		}
+	})
 }
 
 func TestFleetConcurrentRunsSerializeWithStateDirLock(t *testing.T) {

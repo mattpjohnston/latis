@@ -83,6 +83,36 @@ func LookupRef(ctx context.Context, repoRoot, ref string) (sha string, exists bo
 	return "", false, fmt.Errorf("lookup git ref %s: %w (%s)", ref, existsErr, strings.TrimSpace(string(existsOut)))
 }
 
+// VerifyWorktreeRoot verifies that dir is an existing directory equal to the canonical
+// git worktree top-level directory (rejecting non-git dirs and repository subdirectories).
+func VerifyWorktreeRoot(ctx context.Context, dir string) error {
+	cleanDir := strings.TrimSpace(dir)
+	if cleanDir == "" {
+		return errors.New("repository checkout path is empty")
+	}
+	info, statErr := os.Stat(cleanDir)
+	if statErr != nil || !info.IsDir() {
+		return fmt.Errorf("repository checkout %q is missing or not a directory", cleanDir)
+	}
+	topOut, topErr := Command(ctx, cleanDir, "rev-parse", "--show-toplevel").Output()
+	if topErr != nil {
+		return fmt.Errorf("repository checkout %q is not a git repository", cleanDir)
+	}
+	topPath := strings.TrimSpace(string(topOut))
+	realDir, pErr := filepath.EvalSymlinks(cleanDir)
+	if pErr != nil {
+		realDir, _ = filepath.Abs(cleanDir)
+	}
+	realTop, tErr := filepath.EvalSymlinks(topPath)
+	if tErr != nil {
+		realTop, _ = filepath.Abs(topPath)
+	}
+	if realDir != realTop {
+		return fmt.Errorf("repository checkout %q is not a git worktree root (top-level is %q)", cleanDir, topPath)
+	}
+	return nil
+}
+
 // SSHTree implements scanner.SSHFileTree over an immutable git tree or commit reference
 // without reading the mutable working tree or host filesystem.
 type SSHTree struct {

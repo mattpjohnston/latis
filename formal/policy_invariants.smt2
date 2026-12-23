@@ -1016,11 +1016,26 @@
             pr_opened))
        prev_status))
 
-; Full reconciliation including pending PR creation adoption (open, closed, merged, or confirmed absent).
+; Full reconciliation including pending PR creation adoption (open, closed, merged, or confirmed absent),
+; and fail-closed conflict preservation when a prior closed PR on the same base is reopened while a
+; replacement PR also exists (mirrors internal/fleet/fleet.go:reconcileRemotePRStates).
+(define-fun same_base_pending_conflict
+  ((prev_status FleetPRStatus) (prev_has_pending Bool) (open_prs_mode Bool)
+   (remote_state RemotePRState) (pending_outcome PendingReconcileOutcome)) Bool
+  (and open_prs_mode
+       prev_has_pending
+       (= prev_status pr_closed)
+       (= remote_state remote_open)
+       (or (= pending_outcome pending_adopted_open)
+           (= pending_outcome pending_adopted_closed)
+           (= pending_outcome pending_adopted_merged))))
+
 (define-fun reconcile_pr_status_full
   ((prev_status FleetPRStatus) (prev_has_pending Bool)
    (open_prs_mode Bool) (remote_state RemotePRState)
    (pending_outcome PendingReconcileOutcome)) FleetPRStatus
+  (ite (same_base_pending_conflict prev_status prev_has_pending open_prs_mode remote_state pending_outcome)
+       pr_opened
   (ite (and open_prs_mode prev_has_pending)
        (ite (= pending_outcome pending_adopted_open)
             pr_opened
@@ -1029,7 +1044,7 @@
        (ite (= pending_outcome pending_adopted_merged)
             pr_merged
             (reconcile_pr_status prev_status open_prs_mode remote_state))))
-       (reconcile_pr_status prev_status open_prs_mode remote_state)))
+       (reconcile_pr_status prev_status open_prs_mode remote_state))))
 
 (define-fun reconcile_pr_has_url
   ((prev_has_url Bool) (prev_has_pending Bool)
@@ -1177,15 +1192,18 @@
    (gate_commit_merged_on_origin Bool)) Bool
   (and open_prs_mode has_origin origin_identity_matches gate_commit_merged_on_origin))
 
-; Models fleet.Run + UpsertPR open-PR preservation across repo_path and (head, base) changes:
-; - reassigning a repo_id to a different repo_path while pr_opened is ALWAYS rejected;
+; Models fleet.Run + UpsertPR open/pending PR preservation across repo_path and (head, base) changes:
+; - reassigning a repo_id to a different repo_path while pr_opened OR prev_has_pending is ALWAYS rejected;
+; - reassigning across repo_path while remote PR history exists with an incompatible origin is rejected;
 ; - under --open-prs, switching (head, base) while pr_opened is rejected;
 ; - in local-only runs (--open-prs=false), a pr_local_branch write on a different (head, base)
 ;   preserves the existing pr_opened record intact rather than overwriting it.
 (define-fun fleet_pr_reassignment_allowed
   ((prev_existed Bool) (same_repo_path Bool) (same_branch Bool) (open_prs_mode Bool)
-   (prev_status FleetPRStatus)) Bool
-  (and (not (and prev_existed (= prev_status pr_opened) (not same_repo_path)))
+   (prev_status FleetPRStatus) (prev_has_pending Bool)
+   (prev_has_remote_history Bool) (origin_matches Bool)) Bool
+  (and (not (and prev_existed (or (= prev_status pr_opened) prev_has_pending) (not same_repo_path)))
+       (not (and prev_existed (not same_repo_path) prev_has_remote_history (not origin_matches)))
        (not (and prev_existed (= prev_status pr_opened) open_prs_mode (not same_branch)))))
 
 ; Unified branch-keyed UpsertPR model from internal/fleet/checkpoint.go.
@@ -1424,6 +1442,14 @@
   (cross_base_pending_conflict true pending_adopted_closed remote_open))
 (define-fun cross_base_conflict_closed_reopened_status () FleetPRStatus
   (cross_base_pending_reconciled_status true pending_adopted_closed remote_open))
+(define-fun same_base_conflict_closed_reopened () Bool
+  (same_base_pending_conflict pr_closed true true remote_open pending_adopted_closed))
+(define-fun same_base_conflict_closed_reopened_status () FleetPRStatus
+  (reconcile_pr_status_full pr_closed true true remote_open pending_adopted_closed))
+(define-fun pending_relocation_rejected () Bool
+  (not (fleet_pr_reassignment_allowed true false true false pr_local_branch true false true)))
+(define-fun history_origin_mismatch_relocation_rejected () Bool
+  (not (fleet_pr_reassignment_allowed true false true false pr_merged false true false)))
 (define-fun replaced_closed_hist_reopened_status () FleetPRStatus
   (historical_pr_reconciled_status true remote_closed remote_open))
 (define-fun replaced_open_hist_reopened_conflict () Bool
@@ -1489,6 +1515,10 @@
     cross_base_absent_has_url
     cross_base_conflict_closed_reopened
     (= cross_base_conflict_closed_reopened_status pr_opened)
+    same_base_conflict_closed_reopened
+    (= same_base_conflict_closed_reopened_status pr_opened)
+    pending_relocation_rejected
+    history_origin_mismatch_relocation_rejected
     ; After successful replacement, closing replacement PR #2 and reopening historical PR #1 restores pr_opened,
     ; while reopening #1 alongside an OPEN or MERGED #2 fails closed with conflict.
     (= replaced_closed_hist_reopened_status pr_opened)
@@ -1519,10 +1549,10 @@
              (has_unreconciled_remote_receipt conflicting_gate_rec_status conflicting_gate_rec_has_url conflicting_gate_rec_pending))
         (and (= conflicting_gate_saved conflicting_gate_rec_status)
              (= conflicting_gate_base prev_base)))
-    (=> (and prev_existed (= prev_status pr_opened) (not same_repo_path))
-        (not (fleet_pr_reassignment_allowed prev_existed same_repo_path same_branch open_prs_mode prev_status)))
+    (=> (and prev_existed (or (= prev_status pr_opened) prev_has_pending) (not same_repo_path))
+        (not (fleet_pr_reassignment_allowed prev_existed same_repo_path same_branch open_prs_mode prev_status prev_has_pending prev_has_url origin_identity_matches)))
     (=> (and prev_existed (= prev_status pr_opened) open_prs_mode (not same_branch))
-        (not (fleet_pr_reassignment_allowed prev_existed same_repo_path same_branch open_prs_mode prev_status)))
+        (not (fleet_pr_reassignment_allowed prev_existed same_repo_path same_branch open_prs_mode prev_status prev_has_pending prev_has_url origin_identity_matches)))
     (=> (and prev_existed same_repo_path (= prev_status pr_opened) (not same_branch)
              (not open_prs_mode) (= req_status pr_local_branch))
         (= (fleet_effective_saved_status prev_existed same_repo_path same_branch open_prs_mode prev_status req_status)

@@ -185,4 +185,17 @@ func TestSanitizedOriginURLAndGHHelpers(t *testing.T) {
 	if _, exists, err := gitutil.LookupRef(t.Context(), nonRepo, "refs/heads/main"); err == nil || exists {
 		t.Fatalf("LookupRef outside git repo = (_, %v, %v), want fail-closed error", exists, err)
 	}
+	if err := gitutil.VerifyWorktreeRoot(t.Context(), repo); err != nil {
+		t.Fatalf("VerifyWorktreeRoot on repo root failed: %v", err)
+	}
+	subDir := filepath.Join(repo, "sub")
+	if err := os.MkdirAll(subDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := gitutil.VerifyWorktreeRoot(t.Context(), subDir); err == nil {
+		t.Fatal("VerifyWorktreeRoot on repo subdirectory must fail closed")
+	}
+	if err := gitutil.VerifyWorktreeRoot(t.Context(), nonRepo); err == nil {
+		t.Fatal("VerifyWorktreeRoot on non-git directory must fail closed")
+	}
 }

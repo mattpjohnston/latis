@@ -146,6 +146,9 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			report.ElapsedMS = elapsedMS(start)
 			return report, nil
 		}
+		if rootErr := gitutil.VerifyWorktreeRoot(ctx, opts.RepoRoot); rootErr != nil {
+			return nil, rootErr
+		}
 		if cleanErr := gitVerifyRepoClean(ctx, opts.RepoRoot); cleanErr != nil {
 			return nil, cleanErr
 		}
@@ -263,7 +266,10 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 		return report, nil
 	}
 
-	// Non-dry-run: require clean git repository and resolvable runner before touching branches.
+	// Non-dry-run: require canonical git worktree root, clean repository, and resolvable runner before touching branches.
+	if rootErr := gitutil.VerifyWorktreeRoot(ctx, opts.RepoRoot); rootErr != nil {
+		return nil, rootErr
+	}
 	if cleanErr := gitVerifyRepoClean(ctx, opts.RepoRoot); cleanErr != nil {
 		return nil, cleanErr
 	}
