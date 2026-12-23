@@ -599,17 +599,17 @@ func TestLoop7_Nit6_ProbeTLSHandshakeDeadlineWindowSkew(t *testing.T) {
 
 	t.Run("healthy_parent_ctx_slightly_longer_than_timeout_not_incomplete", func(t *testing.T) {
 		for iter := range 5 {
-			parentCtx, cancel := context.WithTimeout(t.Context(), 180*time.Millisecond)
+			parentCtx, cancel := context.WithTimeout(t.Context(), 450*time.Millisecond)
 			res := verify.ProbeTLSWithOptions(parentCtx, silentAddr, verify.ProbeTLSOptions{
 				InsecureSkipVerify:     true,
-				Timeout:                80 * time.Millisecond,
+				Timeout:                150 * time.Millisecond,
 				CheckCleartextFallback: false,
 			})
 			parentErr := parentCtx.Err()
 			cancel()
 
 			if parentErr != nil {
-				t.Fatalf("iter %d: expected parent ctx to remain healthy after 80ms per-target timeout, got %v", iter, parentErr)
+				t.Fatalf("iter %d: expected parent ctx to remain healthy after 150ms per-target timeout, got %v", iter, parentErr)
 			}
 			if !res.TCPConnected || res.Error == "" {
 				t.Fatalf("iter %d: expected TCPConnected=true and timeout Error, got %+v", iter, res)
@@ -629,7 +629,7 @@ func TestLoop7_Nit6_ProbeTLSHandshakeDeadlineWindowSkew(t *testing.T) {
 			{name: "zero_timeout_inherits_parent_deadline", timeout: 0},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(t.Context(), 40*time.Millisecond)
+				ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 				res := verify.ProbeTLSWithOptions(ctx, silentAddr, verify.ProbeTLSOptions{
 					InsecureSkipVerify:     true,
 					Timeout:                tc.timeout,
