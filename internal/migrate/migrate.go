@@ -801,9 +801,9 @@ func installGateCommitTitle(pack model.PackID) string {
 func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 	pack := opts.Policy.EffectivePack()
 	gateBranch := installGateBranchForPack(pack)
-	var priorSHA string
-	if gitRefExists(ctx, opts.RepoRoot, gateBranch) {
-		priorSHA, _ = gitRevParse(ctx, opts.RepoRoot, gateBranch)
+	priorSHA, priorExists, lookupErr := gitutil.LookupRef(ctx, opts.RepoRoot, "refs/heads/"+gateBranch)
+	if lookupErr != nil {
+		return fmt.Errorf("inspect existing gate branch %s: %w", gateBranch, lookupErr)
 	}
 
 	wtParent, err := os.MkdirTemp("", "latis-gate-wt-*")
@@ -816,7 +816,7 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 		_ = os.RemoveAll(wtParent)
 	}()
 
-	if priorSHA != "" {
+	if priorExists && priorSHA != "" {
 		gateBaseRefSHA, baseRevErr := gitRevParse(ctx, opts.RepoRoot, opts.BaseBranch)
 		if baseRevErr != nil {
 			return fmt.Errorf("resolve gate base branch %s: %w", opts.BaseBranch, baseRevErr)

@@ -457,6 +457,83 @@ func TestFleetResumeInvalidatesOnTargetsAndOptionChanges(t *testing.T) {
 			t.Fatalf("expected SARIF artifact regenerated after cache invalidation: %v", statErr)
 		}
 	})
+
+	t.Run("damaged_migrate_report_invalidates_and_rebuilds_cleanly", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		repo := initGitRepo(t, filepath.Join(root, "rep-svc"), map[string]string{
+			"nginx/site.conf": rsWeakNginx,
+		})
+		calls := 0
+		runner := funcRunner{
+			name: "report-check-fixer",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				calls++
+				writeRepoFile(t, req.RepoRoot, "nginx/site.conf", rsFixedNginx)
+				return migrate.AgentResponse{Output: "fixed"}, nil
+			},
+		}
+
+		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Migrate:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(1),
+		})
+		if err != nil || rep1.HasFailures() {
+			t.Fatalf("pass 1 failed: err=%v rep=%+v", err, rep1)
+		}
+		rc1 := findRepoCheckpoint(t, rep1.Repos, "rep-svc")
+		if rc1.Migrate == nil || rc1.Migrate.ReportPath == "" || rc1.Migrate.ReportSHA256 == "" {
+			t.Fatalf("pass 1 must persist migrate report path & digest, got %+v", rc1.Migrate)
+		}
+
+		// Corrupt the persisted migrate report while keeping the verified remediation branch intact.
+		if writeErr := os.WriteFile(filepath.Join(stateDir, rc1.Migrate.ReportPath), []byte("corrupted\n"), 0o600); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Resume:     true,
+			Migrate:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(2),
+		})
+		if err != nil || rep2.HasFailures() {
+			t.Fatalf("pass 2 failed: err=%v rep=%+v", err, rep2)
+		}
+		rc2 := findRepoCheckpoint(t, rep2.Repos, "rep-svc")
+		if rc2.ResumedFromCache {
+			t.Fatalf("corrupted migrate report must invalidate cache hit, got %+v", rc2)
+		}
+		if calls != 1 {
+			t.Fatalf("expected verified branch reuse without re-running agent (calls=1), got %d", calls)
+		}
+		if rc2.Migrate == nil || rc2.Migrate.ReportPath != "" || rc2.Migrate.ReportSHA256 != "" {
+			t.Fatalf("rebuilt MigrateSummary must clear damaged report reference, got %+v", rc2.Migrate)
+		}
+
+		// Pass 3 must now resume cleanly from cache without repeatedly invalidating.
+		rep3, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Resume:     true,
+			Migrate:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(3),
+		})
+		if err != nil || rep3.HasFailures() {
+			t.Fatalf("pass 3 failed: err=%v rep=%+v", err, rep3)
+		}
+		if rc3 := findRepoCheckpoint(t, rep3.Repos, "rep-svc"); !rc3.ResumedFromCache {
+			t.Fatalf("pass 3 expected clean cache hit after rebuilding summary, got %+v", rc3)
+		}
+	})
 }
 
 // F3: --resume must invalidate cached repo scans when the Latis tool version changes

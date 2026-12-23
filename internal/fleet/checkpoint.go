@@ -705,11 +705,54 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 		c.PRs = map[string]TrackedPR{}
 	}
 	prev, existed := c.PRs[pr.Key]
-	if existed && prev.Status == PRStatusOpened && prev.RepoPath != "" && pr.RepoPath != "" && prev.RepoPath != pr.RepoPath {
-		return false, fmt.Errorf("tracked PR %q is already opened for repo path %q (cannot reassign to %q; use distinct repo IDs or state directories)", pr.Key, prev.RepoPath, pr.RepoPath)
+	if existed && prev.RepoPath != "" && pr.RepoPath != "" && prev.RepoPath != pr.RepoPath {
+		if prev.Status == PRStatusOpened {
+			return false, fmt.Errorf("tracked PR %q is already opened for repo path %q (cannot reassign to %q; use distinct repo IDs or state directories)", pr.Key, prev.RepoPath, pr.RepoPath)
+		}
+		if strings.TrimSpace(prev.PendingCreateSHA) != "" {
+			return false, fmt.Errorf("tracked PR %q has a pending PR creation for repo path %q (cannot reassign to %q; reconcile or use distinct repo IDs)", pr.Key, prev.RepoPath, pr.RepoPath)
+		}
 	}
 	sameRepoPath := prev.RepoPath == "" || pr.RepoPath == "" || prev.RepoPath == pr.RepoPath
 	sameBranch := false
+	if existed && !sameRepoPath {
+		prevHasRemoteHistory := len(prev.HistoricalPRs) > 0 ||
+			strings.TrimSpace(prev.PRURL) != "" ||
+			strings.TrimSpace(prev.PriorClosedPRURL) != ""
+		if prevHasRemoteHistory {
+			originMatches := strings.TrimSpace(pr.OriginRemoteURL) == "" ||
+				strings.TrimSpace(prev.OriginRemoteURL) == "" ||
+				strings.TrimSpace(pr.OriginRemoteURL) == strings.TrimSpace(prev.OriginRemoteURL)
+			if !originMatches {
+				return false, fmt.Errorf("tracked PR %q has remote PR history for origin %q on %q (cannot reassign to origin %q on %q; use distinct repo IDs or state directories)",
+					pr.Key, prev.OriginRemoteURL, prev.RepoPath, pr.OriginRemoteURL, pr.RepoPath)
+			}
+			var extraHist []HistoricalPR
+			if prevURL := strings.TrimSpace(prev.PRURL); prevURL != "" && prevURL != strings.TrimSpace(pr.PRURL) {
+				extraHist = append(extraHist, HistoricalPR{
+					URL:        prevURL,
+					BaseBranch: strings.TrimSpace(prev.BaseBranch),
+				})
+			}
+			if priorURL := strings.TrimSpace(prev.PriorClosedPRURL); priorURL != "" && priorURL != strings.TrimSpace(pr.PRURL) {
+				extraHist = append(extraHist, HistoricalPR{
+					URL:        priorURL,
+					BaseBranch: strings.TrimSpace(prev.PriorClosedBaseBranch),
+				})
+			}
+			pr.HistoricalPRs = mergeHistoricalPRs(prev.HistoricalPRs, append(extraHist, pr.HistoricalPRs...), pr.PRURL)
+			prevNum := prev.LastRemotePRNum
+			if n, ok := parsePRNumber(prev.PRURL); ok && n > prevNum {
+				prevNum = n
+			}
+			if prevNum > pr.LastRemotePRNum {
+				pr.LastRemotePRNum = prevNum
+			}
+			if strings.TrimSpace(pr.OriginRemoteURL) == "" && strings.TrimSpace(prev.OriginRemoteURL) != "" {
+				pr.OriginRemoteURL = prev.OriginRemoteURL
+			}
+		}
+	}
 	if existed && sameRepoPath {
 		headMatches := pr.Branch == "" || prev.Branch == "" || pr.Branch == prev.Branch
 		baseMatches := pr.BaseBranch == "" || prev.BaseBranch == "" || pr.BaseBranch == prev.BaseBranch

@@ -168,4 +168,21 @@ func TestSanitizedOriginURLAndGHHelpers(t *testing.T) {
 	if got, err := gitutil.SanitizedOriginURL(t.Context(), repo); err == nil {
 		t.Fatalf("expected split push URL to fail closed, got (%q, nil)", got)
 	}
+
+	// LookupRef must distinguish existing refs, genuinely absent refs (exit 2), and git errors.
+	if _, exists, err := gitutil.LookupRef(t.Context(), repo, "refs/heads/nonexistent"); err != nil || exists {
+		t.Fatalf("LookupRef missing ref = (_, %v, %v), want (_, false, nil)", exists, err)
+	}
+	runGit("config", "user.name", "Test")
+	runGit("config", "user.email", "test@latis.invalid")
+	runGit("config", "commit.gpgsign", "false")
+	runGit("commit", "--allow-empty", "-qm", "init")
+	sha, exists, err := gitutil.LookupRef(t.Context(), repo, "refs/heads/main")
+	if err != nil || !exists || len(sha) != 40 {
+		t.Fatalf("LookupRef existing main = (%q, %v, %v), want 40-char SHA, true, nil", sha, exists, err)
+	}
+	nonRepo := t.TempDir()
+	if _, exists, err := gitutil.LookupRef(t.Context(), nonRepo, "refs/heads/main"); err == nil || exists {
+		t.Fatalf("LookupRef outside git repo = (_, %v, %v), want fail-closed error", exists, err)
+	}
 }

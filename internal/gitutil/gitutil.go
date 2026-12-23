@@ -49,6 +49,40 @@ func ShortSHA(sha string) string {
 	return sha
 }
 
+// LookupRef resolves the commit SHA of a full git ref name (e.g. "refs/heads/main").
+// It returns ("", false, nil) only when git show-ref --exists confirms genuine absence
+// (exit code 2); permission, I/O, or context errors are returned fail-closed.
+func LookupRef(ctx context.Context, repoRoot, ref string) (sha string, exists bool, err error) {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", false, ctxErr
+	}
+	cmd := Command(ctx, repoRoot, "show-ref", "--verify", "--hash", ref)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	cmdErr := cmd.Run()
+	if cmdErr == nil {
+		return strings.TrimSpace(stdout.String()), true, nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", false, ctxErr
+	}
+	// Distinguish genuine ref absence (git show-ref --exists exit code 2) from permission/I/O
+	// failures (exit code 1 or other non-2 errors) so unreadable refs never masquerade as absent.
+	existsOut, existsErr := Command(ctx, repoRoot, "show-ref", "--exists", ref).CombinedOutput()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", false, ctxErr
+	}
+	if existsErr == nil {
+		return "", true, fmt.Errorf("lookup git ref %s: ref exists but hash lookup failed: %w (%s)", ref, cmdErr, strings.TrimSpace(stderr.String()))
+	}
+	var exitErr *exec.ExitError
+	if errors.As(existsErr, &exitErr) && exitErr.ExitCode() == 2 {
+		return "", false, nil
+	}
+	return "", false, fmt.Errorf("lookup git ref %s: %w (%s)", ref, existsErr, strings.TrimSpace(string(existsOut)))
+}
+
 // SSHTree implements scanner.SSHFileTree over an immutable git tree or commit reference
 // without reading the mutable working tree or host filesystem.
 type SSHTree struct {

@@ -800,10 +800,12 @@
   ((prev_status FleetRepoStatus)
    (prev_has_resume_key Bool)
    (key_match Bool)
-   (cbom_exists Bool)
+   (scan_cbom_digest_ok Bool)
+   (scan_sarif_digest_ok Bool)
    (discover_cur Bool)
    (prev_has_probe Bool)
-   (live_cbom_ok Bool)
+   (live_artifacts_digest_ok Bool)
+   (migrate_report_digest_ok Bool)
    (migrate_mode Bool)
    (cur_dry_run Bool)
    (plan_steps Int)
@@ -815,9 +817,11 @@
   (and (= prev_status repo_completed)
        prev_has_resume_key
        key_match
-       cbom_exists
+       scan_cbom_digest_ok
+       scan_sarif_digest_ok
        (=> discover_cur prev_has_probe)
-       live_cbom_ok
+       live_artifacts_digest_ok
+       migrate_report_digest_ok
        (not (and migrate_mode (> plan_steps 0) (not has_migrate_record)))
        (not (and migrate_mode has_migrate_record prev_dry_run))
        (=> (and migrate_mode (not cur_dry_run) (> plan_steps 0))
@@ -827,11 +831,12 @@
 ; Proof 6b: Resumable checkpoint skip soundness (cached == fresh congruence + F1/F2/F3/F5/V3/V5/V6).
 ; Whenever can_skip_repo holds:
 ; 1. The cached repo evaluation equals a fresh evaluation by congruence of fleet_eval_repo.
-; 2. prev_status = repo_completed, prev_has_resume_key, cbom_exists, (discover_cur => prev_has_probe),
-;    live_cbom_ok, and (not migrate_mode || plan_steps = 0 || (has_migrate_record && not prev_dry_run)).
+; 2. prev_status = repo_completed, prev_has_resume_key, scan CBOM & SARIF digest match,
+;    (discover_cur => prev_has_probe), live artifact digest match, migrate report digest match,
+;    and (not migrate_mode || plan_steps = 0 || (has_migrate_record && not prev_dry_run)).
 ; 3. Any content digest mismatch (F1/V3), changed scan/discovery/probe/target/base_sha input (F2/V5),
-;    missing resume_key or changed tool_version/policy_digest (F3/V4), unverified remediation or gate
-;    branch (F5), or non-completed status is NEVER skipped.
+;    missing resume_key or changed tool_version/policy_digest (F3/V4), missing/overwritten scan/probe/
+;    migrate artifacts, unverified remediation or gate branch (F5), or non-completed status is NEVER skipped.
 (push)
 (declare-const prev_status FleetRepoStatus)
 (declare-const prev_has_resume_key Bool)
@@ -877,9 +882,11 @@
 (declare-const audit_hash_cur Int)
 (declare-const challenger_prev Int)
 (declare-const challenger_cur Int)
-(declare-const cbom_exists Bool)
+(declare-const scan_cbom_digest_ok Bool)
+(declare-const scan_sarif_digest_ok Bool)
 (declare-const prev_has_probe Bool)
-(declare-const live_cbom_ok Bool)
+(declare-const live_artifacts_digest_ok Bool)
+(declare-const migrate_report_digest_ok Bool)
 (declare-const migrate_mode Bool)
 (declare-const cur_dry_run Bool)
 (declare-const plan_steps Int)
@@ -905,8 +912,9 @@
     audit_hash_prev audit_hash_cur challenger_prev challenger_cur))
 
 (define-fun skip_ok () Bool
-  (can_skip_repo prev_status prev_has_resume_key key_match cbom_exists
-                 discover_cur prev_has_probe live_cbom_ok
+  (can_skip_repo prev_status prev_has_resume_key key_match
+                 scan_cbom_digest_ok scan_sarif_digest_ok
+                 discover_cur prev_has_probe live_artifacts_digest_ok migrate_report_digest_ok
                  migrate_mode cur_dry_run plan_steps has_migrate_record prev_dry_run
                  all_step_branches_verified install_gate_mode gate_branch_verified))
 
@@ -934,13 +942,21 @@
     (=> skip_ok
         (and (= prev_status repo_completed)
              prev_has_resume_key
-             cbom_exists
+             scan_cbom_digest_ok
+             scan_sarif_digest_ok
              (=> discover_cur prev_has_probe)
-             live_cbom_ok
+             live_artifacts_digest_ok
+             migrate_report_digest_ok
              (or (not migrate_mode)
                  (= plan_steps 0)
                  (and has_migrate_record (not prev_dry_run)))
              (not (and migrate_mode has_migrate_record prev_dry_run))))
+    ; Missing or overwritten scan CBOM/SARIF, live probe CBOM/SARIF, or migration report never skips.
+    (=> (or (not scan_cbom_digest_ok)
+            (not scan_sarif_digest_ok)
+            (not live_artifacts_digest_ok)
+            (not migrate_report_digest_ok))
+        (not skip_ok))
     ; F1/V3: any working-tree content change, missing digest, non-git checkout, or moved HEAD/base never skips.
     (=> (or (= content_prev 0) (= content_cur 0) (not (= content_prev content_cur))
             (= head_cur 0) (= tree_cur 0)

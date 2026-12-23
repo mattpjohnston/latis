@@ -734,7 +734,8 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 					rc.Migrate.DryRun ||
 					rc.Migrate.StepsFailed > 0 ||
 					rc.Migrate.StepsPlateau > 0 ||
-					rc.Migrate.StepsVerified < len(repoSteps)
+					rc.Migrate.StepsVerified < len(repoSteps) ||
+					(rc.Migrate.ReportPath != "" && !confinedArtifactMatchesDigest(absStateDir, rc.Migrate.ReportPath, rc.Migrate.ReportSHA256))
 				if needRebuild {
 					rebuilt := &MigrateSummary{
 						StepsTotal:    len(repoSteps),
@@ -1334,6 +1335,12 @@ func reconcileRemotePRStates(
 			trackedURL := strings.TrimSpace(pr.PRURL)
 			priorClosedURL := strings.TrimSpace(pr.PriorClosedPRURL)
 			priorClosedBase := strings.TrimSpace(pr.PriorClosedBaseBranch)
+			priorTrackedClosedURL := ""
+			priorTrackedClosedBase := ""
+			if pr.Status == PRStatusClosed && trackedURL != "" {
+				priorTrackedClosedURL = trackedURL
+				priorTrackedClosedBase = strings.TrimSpace(pr.BaseBranch)
+			}
 			trackedNum := pr.LastRemotePRNum
 			if n, ok := parsePRNumber(trackedURL); ok && n > trackedNum {
 				trackedNum = n
@@ -1345,10 +1352,15 @@ func reconcileRemotePRStates(
 					continue
 				}
 				if cand.State == "OPEN" {
-					// If this is a known prior closed/historical PR reopened while a replacement
-					// was pending, verify its base branch and record it so we fail closed if a
-					// replacement PR also exists, or restore it cleanly on confirmed absence.
-					if matchedPrior, baseMismatch, wantPriorBase := matchTrackedPriorPR(cand.URL, cand.BaseRefName, priorClosedURL, priorClosedBase, pr.HistoricalPRs); matchedPrior {
+					// If this is a known prior closed/historical PR (including same-base closed pr.PRURL)
+					// reopened while a replacement was pending, verify its base branch and record it so
+					// we fail closed if a replacement PR also exists, or restore it cleanly on absence.
+					if matchedPrior, baseMismatch, wantPriorBase := matchTrackedPriorPR(
+						cand.URL, cand.BaseRefName,
+						priorClosedURL, priorClosedBase,
+						priorTrackedClosedURL, priorTrackedClosedBase,
+						pr.HistoricalPRs,
+					); matchedPrior {
 						if baseMismatch {
 							return fmt.Errorf("reconcile pending PR %s: prior PR %s for %s was reopened targeting base %q (expected %q; PR retargeted on GitHub)",
 								key, cand.URL, pr.Branch, cand.BaseRefName, wantPriorBase)
@@ -1412,6 +1424,10 @@ func reconcileRemotePRStates(
 				}
 				return fmt.Errorf("reconcile pending PR %s: prior PR %s (%s) was reopened while replacement PR %s (%s, state=%s) also exists; resolve conflicting PRs on GitHub before retrying",
 					key, reopenedPrior.URL, reopenedPrior.BaseRefName, repl.URL, repl.BaseRefName, repl.State)
+			}
+			if matchedOpen != nil && matchedTerminal != nil {
+				return fmt.Errorf("reconcile pending PR %s: conflicting remote PRs (%s OPEN and %s %s) both match %s -> %s at commit %s; resolve conflicting PRs on GitHub before retrying",
+					key, matchedOpen.URL, matchedTerminal.URL, matchedTerminal.State, pr.Branch, pr.BaseBranch, gitutil.ShortSHA(pendingSHA))
 			}
 			if matchedOpen != nil {
 				if strings.TrimSpace(matchedOpen.URL) == "" {
@@ -1599,6 +1615,7 @@ func reconcileRemotePRStates(
 		if len(pr.HistoricalPRs) > 0 {
 			var reopenedHist *HistoricalPR
 			var reopenedView remotePRView
+			var mergedHist *HistoricalPR
 			for i := range pr.HistoricalPRs {
 				hist := pr.HistoricalPRs[i]
 				hURL := strings.TrimSpace(hist.URL)
@@ -1608,6 +1625,13 @@ func reconcileRemotePRStates(
 				hView, hErr := queryRemotePRView(ctx, workDir, hURL)
 				if hErr != nil {
 					return fmt.Errorf("reconcile historical PR state for %s (%s): %w", key, hURL, hErr)
+				}
+				if hView.State == "MERGED" {
+					if mergedHist == nil {
+						hCopy := hist
+						mergedHist = &hCopy
+					}
+					continue
 				}
 				if hView.State != "OPEN" {
 					continue
@@ -1633,6 +1657,10 @@ func reconcileRemotePRStates(
 				hCopy := hist
 				reopenedHist = &hCopy
 				reopenedView = hView
+			}
+			if reopenedHist != nil && mergedHist != nil {
+				return fmt.Errorf("reconcile historical PR %s: prior PR %s (%s) was reopened after replacement PR %s (%s) was MERGED on GitHub; resolve conflicting PRs before retrying",
+					key, reopenedHist.URL, reopenedView.BaseRefName, mergedHist.URL, mergedHist.BaseBranch)
 			}
 			if reopenedHist != nil {
 				var extraHist []HistoricalPR
@@ -3179,37 +3207,6 @@ func originMatchesTrackedPR(pr TrackedPR, gotOriginURL string) bool {
 	return originSpec != "" && prSpec != "" && strings.EqualFold(originSpec, prSpec)
 }
 
-func gitLookupRef(ctx context.Context, repoRoot, ref string) (sha string, exists bool, err error) {
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return "", false, ctxErr
-	}
-	cmd := gitutil.Command(ctx, repoRoot, "show-ref", "--verify", "--hash", ref)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	cmdErr := cmd.Run()
-	if cmdErr == nil {
-		return strings.TrimSpace(stdout.String()), true, nil
-	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return "", false, ctxErr
-	}
-	// Distinguish genuine ref absence (git show-ref --exists exit code 2) from permission/I/O
-	// failures (exit code 1 or other non-2 errors) so unreadable refs never masquerade as absent.
-	existsOut, existsErr := gitutil.Command(ctx, repoRoot, "show-ref", "--exists", ref).CombinedOutput()
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return "", false, ctxErr
-	}
-	if existsErr == nil {
-		return "", true, fmt.Errorf("lookup git ref %s: ref exists but hash lookup failed: %w (%s)", ref, cmdErr, strings.TrimSpace(stderr.String()))
-	}
-	var exitErr *exec.ExitError
-	if errors.As(existsErr, &exitErr) && exitErr.ExitCode() == 2 {
-		return "", false, nil
-	}
-	return "", false, fmt.Errorf("lookup git ref %s: %w (%s)", ref, existsErr, strings.TrimSpace(string(existsOut)))
-}
-
 func gitCompareAndSwapRemoteTrackingRef(ctx context.Context, repoRoot, remote, branch, wantSHA, oldSHA string) error {
 	if err := validateBranchName(branch); err != nil {
 		return err
@@ -3220,7 +3217,7 @@ func gitCompareAndSwapRemoteTrackingRef(ctx context.Context, repoRoot, remote, b
 		return nil
 	}
 	ref := "refs/remotes/" + remote + "/" + branch
-	curSHA, exists, lookupErr := gitLookupRef(ctx, repoRoot, ref)
+	curSHA, exists, lookupErr := gitutil.LookupRef(ctx, repoRoot, ref)
 	if lookupErr != nil {
 		return lookupErr
 	}
@@ -3230,7 +3227,7 @@ func gitCompareAndSwapRemoteTrackingRef(ctx context.Context, repoRoot, remote, b
 	cmd := gitutil.Command(ctx, repoRoot, "update-ref", ref, wantSHA, oldSHA)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		// Accept a concurrent update only if a fresh error-checked read confirms the tracking ref already reached wantSHA.
-		latestSHA, latestExists, latestErr := gitLookupRef(ctx, repoRoot, ref)
+		latestSHA, latestExists, latestErr := gitutil.LookupRef(ctx, repoRoot, ref)
 		if latestErr == nil && latestExists && latestSHA == wantSHA {
 			return nil
 		}
@@ -3497,7 +3494,12 @@ func verifyPendingCheckoutIdentity(ctx context.Context, pendingRepoDir, wantOrig
 	return gotOriginURL, nil
 }
 
-func matchTrackedPriorPR(candURL, candBase, priorClosedURL, priorClosedBase string, historical []HistoricalPR) (matched bool, baseMismatch bool, expectedBase string) {
+func matchTrackedPriorPR(
+	candURL, candBase string,
+	priorClosedURL, priorClosedBase string,
+	priorTrackedClosedURL, priorTrackedClosedBase string,
+	historical []HistoricalPR,
+) (matched bool, baseMismatch bool, expectedBase string) {
 	u := strings.TrimSpace(candURL)
 	if u == "" {
 		return false, false, ""
@@ -3507,6 +3509,12 @@ func matchTrackedPriorPR(candURL, candBase, priorClosedURL, priorClosedBase stri
 			return true, true, priorClosedBase
 		}
 		return true, false, priorClosedBase
+	}
+	if priorTrackedClosedURL != "" && u == priorTrackedClosedURL {
+		if priorTrackedClosedBase != "" && candBase != priorTrackedClosedBase {
+			return true, true, priorTrackedClosedBase
+		}
+		return true, false, priorTrackedClosedBase
 	}
 	for _, h := range historical {
 		if strings.TrimSpace(h.URL) == u {
