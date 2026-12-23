@@ -320,12 +320,22 @@ import "testing"
 func TestPRNIT4Uppercase(t *testing.T) {}
 func TestTLSBLOCKING2Uppercase(t *testing.T) {}
 func TestAPIFINDING4Uppercase(t *testing.T) {}
+func TestPRLOOP_4SplitEmbedded(t *testing.T) {}
+func TestAPIROUND_2SplitEmbedded(t *testing.T) {}
+func TestPRNIT_4SplitEmbedded(t *testing.T) {}
+func TestTLSBLOCKING_2SplitEmbedded(t *testing.T) {}
+func TestAPIFINDING_4SplitEmbedded(t *testing.T) {}
+func TestȺloop_4SplitUnicode(t *testing.T) {}
+func TestM2MB3FindingAfterAcronym(t *testing.T) {}
+func TestF5W1FindingAfterAcronym(t *testing.T) {}
+func TestFleetF50Finding(t *testing.T) {}
 func TestFleetRound_2bSuffix(t *testing.T) {}
 func TestFleetW1aResidual(t *testing.T) {}
 func TestAPIB3Fix(t *testing.T) {}
 func TestTLSF4Handshake(t *testing.T) {}
 func TestȺloop4(t *testing.T) {}
 func TestFleetM2Residual(t *testing.T) {}
+func TestFleetM2Mock(t *testing.T) {}
 func TestFleetB2Check(t *testing.T) {}
 func TestFleetW3Check(t *testing.T) {}
 func TestFleetF4Check(t *testing.T) {}
@@ -334,6 +344,7 @@ func TestFleetF4Check(t *testing.T) {}
 			"internal/example/hardeningnit5_test.go":      "package example_test\n",
 			"internal/example/hardeningblocking4_test.go": "package example_test\n",
 			"internal/example/hardeningfinding4_test.go":  "package example_test\n",
+			"internal/example/hardeningloop_4_test.go":    "package example_test\n",
 			"internal/example/fleet_round_2b_test.go":     "package example_test\n",
 			"internal/example/resume_round_2b_test.go":    "package example_test\n",
 			"internal/example/fleet_w1a_test.go":          "package example_test\n",
@@ -357,12 +368,22 @@ func TestFleetF4Check(t *testing.T) {}
 			"TestPRNIT4Uppercase",
 			"TestTLSBLOCKING2Uppercase",
 			"TestAPIFINDING4Uppercase",
+			"TestPRLOOP_4SplitEmbedded",
+			"TestAPIROUND_2SplitEmbedded",
+			"TestPRNIT_4SplitEmbedded",
+			"TestTLSBLOCKING_2SplitEmbedded",
+			"TestAPIFINDING_4SplitEmbedded",
+			"TestȺloop_4SplitUnicode",
+			"TestM2MB3FindingAfterAcronym",
+			"TestF5W1FindingAfterAcronym",
+			"TestFleetF50Finding",
 			"TestFleetRound_2bSuffix",
 			"TestFleetW1aResidual",
 			"TestAPIB3Fix",
 			"TestTLSF4Handshake",
 			"TestȺloop4",
 			"TestFleetM2Residual",
+			"TestFleetM2Mock",
 			"TestFleetB2Check",
 			"TestFleetW3Check",
 			"TestFleetF4Check",
@@ -370,6 +391,7 @@ func TestFleetF4Check(t *testing.T) {}
 			"internal/example/hardeningnit5_test.go:",
 			"internal/example/hardeningblocking4_test.go:",
 			"internal/example/hardeningfinding4_test.go:",
+			"internal/example/hardeningloop_4_test.go:",
 			"internal/example/fleet_round_2b_test.go:",
 			"internal/example/resume_round_2b_test.go:",
 			"internal/example/fleet_w1a_test.go:",
@@ -395,10 +417,14 @@ func TestFleetF4Check(t *testing.T) {}
 import "testing"
 
 func TestM2MTokenExchange(t *testing.T) {}
+func TestM2MJWTValidation(t *testing.T) {}
 func TestOAuthM2MGrant(t *testing.T) {}
 func TestB2BAuth(t *testing.T) {}
+func TestB2BAPIKey(t *testing.T) {}
 func TestB2CFlow(t *testing.T) {}
+func TestB2COAuthFlow(t *testing.T) {}
 func TestW3CTraceContext(t *testing.T) {}
+func TestW3CXMLSignature(t *testing.T) {}
 func TestF5LoadBalancer(t *testing.T) {}
 func TestEC2Metadata(t *testing.T) {}
 func TestRC4Reject(t *testing.T) {}
@@ -406,12 +432,19 @@ func TestCRC32Checksum(t *testing.T) {}
 func TestMCPJSONRPC2Conformance(t *testing.T) {}
 func TestGoldenCBOM17(t *testing.T) {}
 func TestUTF7Reject(t *testing.T) {}
+func TestUTF16LEDecode(t *testing.T) {}
 func TestInit2Setup(t *testing.T) {}
+func TestInit_2Setup(t *testing.T) {}
 func TestReinit1State(t *testing.T) {}
 func TestUnit2Parser(t *testing.T) {}
+func TestUnits_2Parser(t *testing.T) {}
 func TestSubunit3Check(t *testing.T) {}
+func TestBackground_2Worker(t *testing.T) {}
+func TestWorkaround_2Fallback(t *testing.T) {}
 func TestNonblocking2IO(t *testing.T) {}
+func TestNonblocking_2IO(t *testing.T) {}
 func TestPathfinding2Graph(t *testing.T) {}
+func TestPathfinding_2Graph(t *testing.T) {}
 func TestFactfinding1Query(t *testing.T) {}
 `,
 			"internal/example/f5_load_balancer_test.go": "package example_test\n",
@@ -649,15 +682,53 @@ func reviewRoundMarker(name string, isFile bool) (string, bool) {
 		if marker, ok := embeddedReviewMarker(tok); ok {
 			return marker, true
 		}
-		if isReviewKeyword(low) && i+1 < len(tokens) {
+		if kw, ok := trailingReviewKeyword(tok); ok && i+1 < len(tokens) {
 			nextRunes := []rune(tokens[i+1])
 			if len(nextRunes) > 0 && isASCIIDigitRune(nextRunes[0]) {
-				return tok + "_" + tokens[i+1], true
+				return kw + "_" + tokens[i+1], true
 			}
 		}
 		if marker, ok := findingIDMarker(tok); ok {
 			return marker, true
 		}
+	}
+	return "", false
+}
+
+var reviewKeywords = [][]rune{
+	[]rune("loop"),
+	[]rune("round"),
+	[]rune("nits"),
+	[]rune("nit"),
+	[]rune("blocking"),
+	[]rune("finding"),
+}
+
+func trailingReviewKeyword(tok string) (string, bool) {
+	origRunes := []rune(tok)
+	lowRunes := make([]rune, len(origRunes))
+	for i, r := range origRunes {
+		lowRunes[i] = unicode.ToLower(r)
+	}
+	for _, kw := range reviewKeywords {
+		if len(lowRunes) < len(kw) {
+			continue
+		}
+		pos := len(lowRunes) - len(kw)
+		match := true
+		for j := range kw {
+			if lowRunes[pos+j] != kw[j] {
+				match = false
+				break
+			}
+		}
+		if !match {
+			continue
+		}
+		if isSafeKeywordPrefix(string(kw), string(lowRunes[:pos])) {
+			continue
+		}
+		return string(origRunes[pos:]), true
 	}
 	return "", false
 }
@@ -668,15 +739,7 @@ func embeddedReviewMarker(tok string) (string, bool) {
 	for i, r := range origRunes {
 		lowRunes[i] = unicode.ToLower(r)
 	}
-	keywords := [][]rune{
-		[]rune("loop"),
-		[]rune("round"),
-		[]rune("nits"),
-		[]rune("nit"),
-		[]rune("blocking"),
-		[]rune("finding"),
-	}
-	for _, kw := range keywords {
+	for _, kw := range reviewKeywords {
 		kwStr := string(kw)
 		for pos := 0; pos+len(kw) < len(lowRunes); pos++ {
 			match := true
@@ -763,9 +826,14 @@ func splitNameTokens(s string) []string {
 			cur := runes[i]
 			nextIsLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
 			nextStartsTitleWord := i+2 < len(runes) && unicode.IsUpper(runes[i+1]) && unicode.IsLower(runes[i+2])
-			digitToNewWord := isASCIIDigitRune(prev) && unicode.IsUpper(cur) &&
+			completesAllowedAcronym := !nextIsLower && isASCIIDigitRune(prev) && unicode.IsUpper(cur) &&
+				hasAllowedDomainAcronym(strings.ToLower(string(runes[start:i+1])))
+			afterAllowedAcronym := unicode.IsUpper(cur) &&
+				hasAllowedDomainAcronym(strings.ToLower(string(runes[start:i])))
+			digitToNewWord := !completesAllowedAcronym && isASCIIDigitRune(prev) && unicode.IsUpper(cur) &&
 				(nextIsLower || (i+1 < len(runes) && unicode.IsUpper(runes[i+1]) && !nextStartsTitleWord))
 			boundary := (unicode.IsLower(prev) && unicode.IsUpper(cur)) ||
+				afterAllowedAcronym ||
 				digitToNewWord ||
 				(unicode.IsUpper(prev) && unicode.IsUpper(cur) && nextIsLower)
 			if boundary {
@@ -776,15 +844,6 @@ func splitNameTokens(s string) []string {
 		tokens = append(tokens, string(runes[start:]))
 	}
 	return tokens
-}
-
-func isReviewKeyword(low string) bool {
-	switch low {
-	case "loop", "round", "nit", "nits", "blocking", "finding":
-		return true
-	default:
-		return false
-	}
 }
 
 func isReviewKeywordWithDigits(low string) bool {
