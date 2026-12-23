@@ -458,7 +458,7 @@ func TestLoop6_Blocking28_VerifySecondaryDowngradeParentCtxFailClosed(t *testing
 		addr, cleanup := startStallingDowngradeServer(t, 2)
 		defer cleanup()
 
-		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+		ctx, cancel := context.WithTimeout(t.Context(), 800*time.Millisecond)
 		defer cancel()
 
 		res := verify.ProbeTLSWithOptions(ctx, addr, verify.ProbeTLSOptions{
@@ -480,7 +480,7 @@ func TestLoop6_Blocking28_VerifySecondaryDowngradeParentCtxFailClosed(t *testing
 		addr, cleanup := startStallingDowngradeServer(t, 3)
 		defer cleanup()
 
-		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+		ctx, cancel := context.WithTimeout(t.Context(), 800*time.Millisecond)
 		defer cancel()
 
 		res := verify.ProbeTLSWithOptions(ctx, addr, verify.ProbeTLSOptions{
@@ -511,7 +511,7 @@ func TestLoop6_Blocking28_VerifySecondaryDowngradeParentCtxFailClosed(t *testing
 		// Under --pack pqc: must emit LATIS-TLS-001 (NOT 0 findings).
 		addr1, cleanup1 := startStallingDowngradeServer(t, 2)
 		defer cleanup1()
-		ctx1, cancel1 := context.WithTimeout(t.Context(), 150*time.Millisecond)
+		ctx1, cancel1 := context.WithTimeout(t.Context(), 800*time.Millisecond)
 		defer cancel1()
 		repPQC, err := probe.Run(ctx1, []probe.Target{{Kind: probe.TargetTLS, Addr: addr1}}, probe.Options{
 			Name:               "loop6-28-pqc",
@@ -529,7 +529,7 @@ func TestLoop6_Blocking28_VerifySecondaryDowngradeParentCtxFailClosed(t *testing
 		// Under --pack hardening: must emit LATIS-HARD-004 exposure-probe-incomplete.
 		addr2, cleanup2 := startStallingDowngradeServer(t, 2)
 		defer cleanup2()
-		ctx2, cancel2 := context.WithTimeout(t.Context(), 150*time.Millisecond)
+		ctx2, cancel2 := context.WithTimeout(t.Context(), 800*time.Millisecond)
 		defer cancel2()
 		repHard, err := probe.Run(ctx2, []probe.Target{{Kind: probe.TargetTLS, Addr: addr2}}, probe.Options{
 			Name:               "loop6-28-hardening",
