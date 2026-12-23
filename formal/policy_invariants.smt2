@@ -1012,24 +1012,35 @@
 
 ; Explicit next-state transition functions for local-only runs (!open_prs_mode) over
 ; pending creation SHA, closed remote URL, origin lease SHA, and tracked base branch.
-(define-fun local_run_next_has_pending
+(define-fun local_run_saved_base
+  ((prev_existed Bool) (same_repo_branch Bool)
+   (prev_status FleetPRStatus) (prev_has_pending Bool) (prev_closed_with_url Bool)
+   (prev_base Int) (req_base Int)) Int
+  (ite (and prev_existed (not same_repo_branch)
+            (or (= prev_status pr_opened) prev_has_pending prev_closed_with_url))
+       prev_base
+       req_base))
+
+(define-fun gate_satisfied_saved_base
+  ((prev_existed Bool) (same_repo_branch Bool)
+   (prev_status FleetPRStatus) (prev_has_pending Bool) (prev_closed_with_url Bool)
+   (prev_base Int) (req_base Int)) Int
+  (ite (and prev_existed (not same_repo_branch)
+            (or (= prev_status pr_opened) prev_has_pending prev_closed_with_url))
+       prev_base
+       req_base))
+
+(define-fun local_run_saved_pending
   ((prev_existed Bool) (same_repo_branch Bool) (prev_has_pending Bool)) Bool
   (and prev_existed prev_has_pending))
 
-(define-fun local_run_next_has_closed_url
+(define-fun local_run_saved_closed_url
   ((prev_existed Bool) (same_repo_branch Bool) (prev_closed_with_url Bool)) Bool
   (and prev_existed prev_closed_with_url))
 
-(define-fun local_run_next_has_origin_lease
+(define-fun local_run_saved_origin_lease
   ((prev_existed Bool) (same_repo_branch Bool) (prev_has_origin_lease Bool)) Bool
   (and prev_existed same_repo_branch prev_has_origin_lease))
-
-(define-fun local_run_preserves_original_base
-  ((prev_existed Bool) (same_repo_branch Bool)
-   (prev_status FleetPRStatus) (prev_has_pending Bool) (prev_closed_with_url Bool)) Bool
-  (and prev_existed
-       (not same_repo_branch)
-       (or (= prev_status pr_opened) prev_has_pending prev_closed_with_url)))
 
 ; Models fleet.Run + UpsertPR open-PR preservation across repo_path and (head, base) changes:
 ; - reassigning a repo_id to a different repo_path while pr_opened is ALWAYS rejected;
@@ -1121,6 +1132,8 @@
 (declare-const gate_commit_merged_on_origin Bool)
 (declare-const prev_has_pending Bool)
 (declare-const prev_has_origin_lease Bool)
+(declare-const prev_base Int)
+(declare-const req_base Int)
 
 (assert (>= opened_count 0))
 
@@ -1150,11 +1163,11 @@
 
 ; Gate workflow present on base while gate PR is still OPEN (missing origin, unpublished
 ; local merge, local-only run, or independently-landed workflow) preserves pr_opened;
-; a closed gate PR with URL stays pr_closed instead of collapsing to pr_merged.
+; a closed gate PR with URL stays pr_closed across BOTH open_prs_mode=true and open_prs_mode=false.
 (define-fun live_gate_saved () FleetPRStatus
   (gate_satisfied_saved_status pr_opened true open_prs_mode remote_open has_origin gate_commit_merged_on_origin))
 (define-fun closed_gate_saved () FleetPRStatus
-  (gate_satisfied_saved_status pr_closed true false remote_closed has_origin gate_commit_merged_on_origin))
+  (gate_satisfied_saved_status pr_closed true open_prs_mode remote_closed has_origin gate_commit_merged_on_origin))
 
 ; Two-step same-branch sequence: opened -> local_branch -> opened.
 (define-fun step1_status () FleetPRStatus
@@ -1185,16 +1198,19 @@
     (=> (or (not open_prs_mode) (not has_origin) (not gate_commit_merged_on_origin))
         (= live_gate_saved pr_opened))
     (= closed_gate_saved pr_closed)
-    ; Local-only runs preserve pending creation SHA, closed PR URL, same-branch origin lease,
-    ; and original base branch on conflicting remote receipts.
+    ; Local-only and gate-satisfied runs preserve pending creation SHA, closed PR URL,
+    ; same-branch origin lease, and the original tracked base branch on conflicting updates.
     (=> (and prev_existed prev_has_pending)
-        (local_run_next_has_pending prev_existed same_branch prev_has_pending))
+        (local_run_saved_pending prev_existed same_branch prev_has_pending))
     (=> (and prev_existed (= prev_status pr_closed) prev_has_url)
-        (local_run_next_has_closed_url prev_existed same_branch (and (= prev_status pr_closed) prev_has_url)))
+        (local_run_saved_closed_url prev_existed same_branch (and (= prev_status pr_closed) prev_has_url)))
     (=> (and prev_existed same_branch prev_has_origin_lease)
-        (local_run_next_has_origin_lease prev_existed same_branch prev_has_origin_lease))
+        (local_run_saved_origin_lease prev_existed same_branch prev_has_origin_lease))
     (=> (and prev_existed (not same_branch) (or (= prev_status pr_opened) prev_has_pending (and (= prev_status pr_closed) prev_has_url)))
-        (local_run_preserves_original_base prev_existed same_branch prev_status prev_has_pending (and (= prev_status pr_closed) prev_has_url)))
+        (and (= (local_run_saved_base prev_existed same_branch prev_status prev_has_pending (and (= prev_status pr_closed) prev_has_url) prev_base req_base)
+                prev_base)
+             (= (gate_satisfied_saved_base prev_existed same_branch prev_status prev_has_pending (and (= prev_status pr_closed) prev_has_url) prev_base req_base)
+                prev_base)))
     (=> (and prev_existed (= prev_status pr_opened) (not same_repo_path))
         (not (fleet_pr_reassignment_allowed prev_existed same_repo_path same_branch open_prs_mode prev_status)))
     (=> (and prev_existed (= prev_status pr_opened) open_prs_mode (not same_branch))

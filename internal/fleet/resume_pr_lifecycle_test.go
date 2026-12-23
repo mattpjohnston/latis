@@ -1878,12 +1878,14 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 
 	t.Run("missing_repo_checkout_fails_pending_reconciliation_preserving_reservation", func(t *testing.T) {
 		root := t.TempDir()
-		// Place stateDir inside an unrelated git repo to prove reconciliation never falls back to absStateDir.
+		// Place repoA nested inside unrelatedRepo (with its own origin remote) so removing repoA/.git
+		// tests parent git repo fallback even when the parent has a valid git repo and origin!
 		unrelatedRepo := initGitRepo(t, filepath.Join(root, "unrelated"), map[string]string{"main.go": "package main\n"})
+		_ = initOriginRemote(t, unrelatedRepo)
 		stateDir := filepath.Join(unrelatedRepo, ".latis-fleet")
 		failAfterMarker := filepath.Join(t.TempDir(), "fail-after-create")
 		_, _ = installStatefulGHWithFaults(t, root, "", failAfterMarker)
-		repoA := initGitRepo(t, filepath.Join(root, "a-svc"), map[string]string{"nginx/site.conf": rsWeakNginx})
+		repoA := initGitRepo(t, filepath.Join(unrelatedRepo, "a-svc"), map[string]string{"nginx/site.conf": rsWeakNginx})
 		repoB := initGitRepo(t, filepath.Join(root, "b-svc"), map[string]string{"nginx/site.conf": rsWeakNginx})
 		_ = initOriginRemote(t, repoA)
 		_ = initOriginRemote(t, repoB)
@@ -1905,8 +1907,10 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("pass 1 unexpected top-level error: %v", err)
 		}
-		// Remove repoA checkout before next run targeting repoB.
-		if rmErr := os.RemoveAll(repoA); rmErr != nil {
+		// Remove nested repoA's .git while keeping the directory inside parent git repo unrelatedRepo:
+		// git rev-parse --is-inside-work-tree would return true (parent repo), so reconciliation MUST
+		// check --show-toplevel and recorded origin remote URL and fail closed!
+		if rmErr := os.RemoveAll(filepath.Join(repoA, ".git")); rmErr != nil {
 			t.Fatal(rmErr)
 		}
 		if _, recErr := fleet.Run(t.Context(), fleet.Options{
@@ -1918,12 +1922,28 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 			MaxRetries: 1,
 			Runner:     runner,
 			Now:        fixedClock(2),
+		}); recErr == nil || !strings.Contains(recErr.Error(), "origin") {
+			t.Fatalf("expected nested checkout stripped of .git inside parent git repo to fail origin identity check, got %v", recErr)
+		}
+		// Also verify complete removal of repoA fails closed as unavailable.
+		if rmErr := os.RemoveAll(repoA); rmErr != nil {
+			t.Fatal(rmErr)
+		}
+		if _, recErr := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repoB},
+			StateDir:   stateDir,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(3),
 		}); recErr == nil || !strings.Contains(recErr.Error(), "unavailable") {
 			t.Fatalf("expected missing checkout during pending PR reconciliation to fail closed, got %v", recErr)
 		}
 		ckpt, loadErr := fleet.LoadCheckpoint(stateDir)
 		if loadErr != nil || ckpt.CountActiveBudgetPRs() != 1 {
-			t.Fatalf("pending PR reservation must remain intact after unavailable-checkout error, got err=%v count=%d", loadErr, ckpt.CountActiveBudgetPRs())
+			t.Fatalf("pending PR reservation must remain intact after checkout identity/missing errors, got err=%v count=%d", loadErr, ckpt.CountActiveBudgetPRs())
 		}
 	})
 
@@ -2201,10 +2221,36 @@ func TestFleetRemoteLifecycleAndBaseIntegrityGuards(t *testing.T) {
 		if g4 := ckpt4.PRs[fleet.PRKey("r", "install-gate")]; g4.Status != fleet.PRStatusClosed || g4.PRURL == "" {
 			t.Fatalf("closed gate PR on satisfied base must retain PRStatusClosed and URL, got %+v", g4)
 		}
+		// Running --open-prs --install-gate --base release where release already has the workflow
+		// MUST keep the closed gate receipt's original base ("main"), not overwrite it with "release".
+		mustGit(t, repo, "branch", "release", "main")
+		if rep4b, runErr := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{repo},
+			StateDir:    stateDir,
+			BaseBranch:  "release",
+			Resume:      true,
+			Migrate:     true,
+			InstallGate: true,
+			OpenPRs:     true,
+			Budget:      fleet.Budget{MaxWave: 1, MaxOpenPRs: 1},
+			MaxRetries:  1,
+			Runner:      runner,
+			Now:         fixedClock(5),
+		}); runErr != nil || rep4b.HasFailures() {
+			t.Fatalf("pass 4b (closed gate satisfied on release base) failed: err=%v rep=%+v", runErr, rep4b)
+		}
+		ckpt4b, ckpt4bErr := fleet.LoadCheckpoint(stateDir)
+		if ckpt4bErr != nil {
+			t.Fatal(ckpt4bErr)
+		}
+		if g4b := ckpt4b.PRs[fleet.PRKey("r", "install-gate")]; g4b.Status != fleet.PRStatusClosed || g4b.BaseBranch != "main" {
+			t.Fatalf("closed gate PR satisfied on release base must preserve original base=main, got %+v", g4b)
+		}
 		setStatefulPRState(t, prsFile, 1, "OPEN")
 		if rep5, runErr := fleet.Run(t.Context(), fleet.Options{
 			RepoPaths:   []string{repo},
 			StateDir:    stateDir,
+			BaseBranch:  "main",
 			Resume:      true,
 			Migrate:     true,
 			InstallGate: true,
@@ -2212,7 +2258,7 @@ func TestFleetRemoteLifecycleAndBaseIntegrityGuards(t *testing.T) {
 			Budget:      fleet.Budget{MaxOpenPRs: 1},
 			MaxRetries:  1,
 			Runner:      runner,
-			Now:         fixedClock(5),
+			Now:         fixedClock(6),
 		}); runErr != nil || rep5.HasFailures() {
 			t.Fatalf("pass 5 (reopened gate) failed: err=%v rep=%+v", runErr, rep5)
 		}

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -1278,23 +1279,16 @@ func reconcileRemotePRStates(
 		}
 
 		// Reconcile pending PR creations where git push succeeded before gh pr create failed/timed out.
-		// Require a verified git checkout for the tracked repository (never falling back to absStateDir)
-		// and query by head without filtering by base so retargeted open PRs cannot escape detection.
+		// Verify both checkout top-level root and sanitized origin remote URL (never falling back to
+		// absStateDir or a parent git repo) and query by head without filtering by base so retargeted
+		// open PRs cannot escape detection.
 		if pendingSHA := strings.TrimSpace(pr.PendingCreateSHA); pendingSHA != "" {
 			pendingRepoDir := strings.TrimSpace(pr.RepoPath)
 			if pendingRepoDir == "" {
 				pendingRepoDir = targetPathByID[pr.RepoID]
 			}
-			repoValid := false
-			if pendingRepoDir != "" {
-				if info, statErr := os.Stat(pendingRepoDir); statErr == nil && info.IsDir() {
-					if out, wtErr := gitutil.Command(ctx, pendingRepoDir, "rev-parse", "--is-inside-work-tree").Output(); wtErr == nil && strings.TrimSpace(string(out)) == "true" {
-						repoValid = true
-					}
-				}
-			}
-			if !repoValid {
-				return fmt.Errorf("reconcile pending PR %s: repository checkout %q is unavailable; cannot safely verify pending PR creation", key, pendingRepoDir)
+			if err := verifyPendingCheckoutIdentity(ctx, pendingRepoDir, pr.OriginRemoteURL); err != nil {
+				return fmt.Errorf("reconcile pending PR %s: %w", key, err)
 			}
 			openList, listErr := queryOpenPRsForBranch(ctx, pendingRepoDir, pr.Branch)
 			if listErr != nil {
@@ -1729,7 +1723,7 @@ func executeBudgetedRepoMigration(
 		if gateErr != nil {
 			if gateRep != nil && strings.TrimSpace(gateRep.InstallGatePushedSHA) != "" {
 				gateInputs := curMigKey
-				persistPendingPushedPR(ckpt, absStateDir, tgt, wantPack, headSHA, installGateStepIDForPack(wantPack), 0, wantGateBranch, tgt.BaseBranch, gateRep.InstallGateCommitSHA, gateRep.InstallGatePushedSHA, "", "", &gateInputs, nowFn)
+				persistPendingPushedPR(ctx, ckpt, absStateDir, tgt, wantPack, headSHA, installGateStepIDForPack(wantPack), 0, wantGateBranch, tgt.BaseBranch, gateRep.InstallGateCommitSHA, gateRep.InstallGatePushedSHA, "", "", &gateInputs, nowFn)
 			}
 			partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
 			return partialSum, RepoFailed, ranStep, "", fmt.Errorf("install gate failed: %w", gateErr)
@@ -1783,10 +1777,15 @@ func executeBudgetedRepoMigration(
 					gateCommitSHA = prevGate.CommitSHA
 					gateOriginCommitSHA = prevGate.OriginCommitSHA
 				}
-			case gateExisted && prevGate.Status == PRStatusClosed && strings.TrimSpace(prevGate.PRURL) != "":
+			case gateSameRepoBranch && prevGate.Status == PRStatusClosed && strings.TrimSpace(prevGate.PRURL) != "":
 				// Preserve closed remote gate PR metadata so a later reopen on GitHub is still reconciled.
 				gateStatus = PRStatusClosed
 				gatePRURL = prevGate.PRURL
+				gateOriginCommitSHA = prevGate.OriginCommitSHA
+			case !opts.OpenPRs && gateSameRepoBranch && strings.TrimSpace(prevGate.PendingCreateSHA) != "":
+				// Preserve unconfirmed pending gate PR creation as local_branch during local-only runs.
+				gateStatus = PRStatusLocalBranch
+				gateCommitSHA = prevGate.CommitSHA
 				gateOriginCommitSHA = prevGate.OriginCommitSHA
 			default:
 				gateStatus = PRStatusMerged
@@ -1804,10 +1803,12 @@ func executeBudgetedRepoMigration(
 			gateCommitSHA = syncedSHA
 			gateOriginCommitSHA = syncedOriginSHA
 		}
-		preserveConflictingGateRemote := !opts.OpenPRs && gateExisted && hasUnreconciledRemoteReceipt(prevGate) && !gateSameRepoBranch
+		preserveConflictingGateRemote := gateExisted && hasUnreconciledRemoteReceipt(prevGate) && !gateSameRepoBranch && (!opts.OpenPRs || gateSatisfiedOnBase)
+		gateOriginRemoteURL := ""
 		if !opts.OpenPRs && gateSameRepoBranch {
 			if strings.TrimSpace(prevGate.PendingCreateSHA) != "" {
 				gatePendingCreateSHA = prevGate.PendingCreateSHA
+				gateOriginRemoteURL = prevGate.OriginRemoteURL
 			}
 			if gateOriginCommitSHA == "" && strings.TrimSpace(prevGate.OriginCommitSHA) != "" {
 				gateOriginCommitSHA = prevGate.OriginCommitSHA
@@ -1818,7 +1819,7 @@ func executeBudgetedRepoMigration(
 			}
 		}
 		// Preserve any unreconciled remote gate receipt (opened, pending creation, or closed with URL)
-		// targeting a different repo/base/head during local-only runs.
+		// targeting a different repo/base/head during local-only or already-satisfied base runs.
 		if !gateConflictsOpened && !preserveConflictingGateRemote {
 			gateTreeSHA := gitRevParse(ctx, tgt.Path, "refs/heads/"+gateBranch+"^{tree}")
 			gateInputs := curMigKey
@@ -1834,6 +1835,7 @@ func executeBudgetedRepoMigration(
 				BaseBranch:       tgt.BaseBranch,
 				CommitSHA:        gateCommitSHA,
 				OriginCommitSHA:  gateOriginCommitSHA,
+				OriginRemoteURL:  gateOriginRemoteURL,
 				PendingCreateSHA: gatePendingCreateSHA,
 				VerifiedTreeSHA:  gateTreeSHA,
 				VerifiedInputs:   &gateInputs,
@@ -2025,9 +2027,11 @@ func executeBudgetedRepoMigration(
 				}
 				// Local-only runs must never erase unreconciled remote lifecycle metadata
 				// (pending PR creations, closed remote PR URLs, or recorded origin leases).
+				originRemoteURL := ""
 				if !opts.OpenPRs && sameRepoBranch {
 					if strings.TrimSpace(prev.PendingCreateSHA) != "" {
 						pendingCreateSHA = prev.PendingCreateSHA
+						originRemoteURL = prev.OriginRemoteURL
 					}
 					if originCommitSHA == "" && strings.TrimSpace(prev.OriginCommitSHA) != "" {
 						originCommitSHA = prev.OriginCommitSHA
@@ -2059,6 +2063,7 @@ func executeBudgetedRepoMigration(
 						BaseBranch:       sr.BaseBranch,
 						CommitSHA:        sr.CommitSHA,
 						OriginCommitSHA:  originCommitSHA,
+						OriginRemoteURL:  originRemoteURL,
 						PendingCreateSHA: pendingCreateSHA,
 						VerifiedTreeSHA:  sr.VerifiedTreeSHA,
 						StepScopeDigest:  stepDigests[sr.ID],
@@ -2088,7 +2093,7 @@ func executeBudgetedRepoMigration(
 				failedStepIDs[sr.ID] = true
 				if strings.TrimSpace(sr.PushedCommitSHA) != "" {
 					stepInputs := curMigKey
-					persistPendingPushedPR(ckpt, absStateDir, tgt, wantPack, headSHA, sr.ID, sr.Wave, sr.Branch, sr.BaseBranch, sr.CommitSHA, sr.PushedCommitSHA, sr.VerifiedTreeSHA, stepDigests[sr.ID], &stepInputs, nowFn)
+					persistPendingPushedPR(ctx, ckpt, absStateDir, tgt, wantPack, headSHA, sr.ID, sr.Wave, sr.Branch, sr.BaseBranch, sr.CommitSHA, sr.PushedCommitSHA, sr.VerifiedTreeSHA, stepDigests[sr.ID], &stepInputs, nowFn)
 				}
 				if stepFailureReason == "" {
 					stepFailureReason = stepReportFailureDetail(sr)
@@ -2791,7 +2796,56 @@ func canFastRestoreCommit(
 // missing recorded origin SHA, deleted remote branches, remote drift, or remote-tracking mismatch,
 // and CAS-restoring the local branch to priorLocalSHA (or CAS-deleting it when previously absent)
 // on any sync error.
+func gitOriginRemoteURLSanitized(ctx context.Context, repoRoot string) string {
+	out, err := gitutil.Command(ctx, repoRoot, "remote", "get-url", "origin").Output()
+	if err != nil {
+		return ""
+	}
+	raw := strings.TrimSpace(string(out))
+	if raw == "" {
+		return ""
+	}
+	if u, parseErr := url.Parse(raw); parseErr == nil && u.Scheme != "" {
+		u.User = nil
+		return u.String()
+	}
+	return raw
+}
+
+func verifyPendingCheckoutIdentity(ctx context.Context, pendingRepoDir, wantOriginURL string) error {
+	if pendingRepoDir == "" {
+		return fmt.Errorf("repository checkout %q is unavailable; cannot safely verify pending PR creation", pendingRepoDir)
+	}
+	info, statErr := os.Stat(pendingRepoDir)
+	if statErr != nil || !info.IsDir() {
+		return fmt.Errorf("repository checkout %q is unavailable; cannot safely verify pending PR creation", pendingRepoDir)
+	}
+	topOut, topErr := gitutil.Command(ctx, pendingRepoDir, "rev-parse", "--show-toplevel").Output()
+	if topErr != nil {
+		return fmt.Errorf("repository checkout %q is not a git repository; cannot safely verify pending PR creation", pendingRepoDir)
+	}
+	topPath := strings.TrimSpace(string(topOut))
+	realPending, pErr := filepath.EvalSymlinks(pendingRepoDir)
+	if pErr != nil {
+		realPending, _ = filepath.Abs(pendingRepoDir)
+	}
+	realTop, tErr := filepath.EvalSymlinks(topPath)
+	if tErr != nil {
+		realTop, _ = filepath.Abs(topPath)
+	}
+	gotOriginURL := gitOriginRemoteURLSanitized(ctx, pendingRepoDir)
+	wantOrigin := strings.TrimSpace(wantOriginURL)
+	if wantOrigin != "" && gotOriginURL != wantOrigin {
+		return fmt.Errorf("repository checkout %q origin %q does not match recorded origin %q; cannot safely verify pending PR creation", pendingRepoDir, gotOriginURL, wantOrigin)
+	}
+	if realPending != realTop && (wantOrigin == "" || gotOriginURL != wantOrigin) {
+		return fmt.Errorf("repository checkout %q is not a git worktree root (top-level is %q); cannot safely verify pending PR creation", pendingRepoDir, topPath)
+	}
+	return nil
+}
+
 func persistPendingPushedPR(
+	ctx context.Context,
 	ckpt *Checkpoint,
 	absStateDir string,
 	tgt RepoTarget,
@@ -2821,6 +2875,7 @@ func persistPendingPushedPR(
 	}
 	cleanPushed := strings.TrimSpace(pushedSHA)
 	hadPending := existed && (prev.Status == PRStatusOpened || strings.TrimSpace(prev.PendingCreateSHA) != "")
+	originRemoteURL := gitOriginRemoteURLSanitized(ctx, tgt.Path)
 	if _, err := ckpt.UpsertPR(TrackedPR{
 		RepoID:           tgt.ID,
 		RepoPath:         tgt.Path,
@@ -2833,6 +2888,7 @@ func persistPendingPushedPR(
 		BaseBranch:       baseBranch,
 		CommitSHA:        commitSHA,
 		OriginCommitSHA:  cleanPushed,
+		OriginRemoteURL:  originRemoteURL,
 		PendingCreateSHA: cleanPushed,
 		VerifiedTreeSHA:  treeSHA,
 		StepScopeDigest:  stepScopeDigest,
