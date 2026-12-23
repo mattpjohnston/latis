@@ -347,15 +347,18 @@ func TestFleetB2Check(t *testing.T) {}
 func TestFleetW3Check(t *testing.T) {}
 func TestFleetF4Check(t *testing.T) {}
 `,
-			"internal/example/hardeningnit4_test.go":      "package example_test\n",
-			"internal/example/hardeningnit5_test.go":      "package example_test\n",
-			"internal/example/hardeningblocking4_test.go": "package example_test\n",
-			"internal/example/hardeningfinding4_test.go":  "package example_test\n",
-			"internal/example/hardeningloop_4_test.go":    "package example_test\n",
-			"internal/example/fleet_round_2b_test.go":     "package example_test\n",
-			"internal/example/resume_round_2b_test.go":    "package example_test\n",
-			"internal/example/fleet_w1a_test.go":          "package example_test\n",
-			"baseline.txt":                                "",
+			"internal/example/hardeningnit4_test.go":       "package example_test\n",
+			"internal/example/hardeningnit5_test.go":       "package example_test\n",
+			"internal/example/hardeningblocking4_test.go":  "package example_test\n",
+			"internal/example/hardeningfinding4_test.go":   "package example_test\n",
+			"internal/example/hardeningloop_4_test.go":     "package example_test\n",
+			"internal/example/exposureblocking19_test.go":  "package example_test\n",
+			"internal/example/exposureblocking_19_test.go": "package example_test\n",
+			"internal/example/gatewayfinding4_test.go":     "package example_test\n",
+			"internal/example/fleet_round_2b_test.go":      "package example_test\n",
+			"internal/example/resume_round_2b_test.go":     "package example_test\n",
+			"internal/example/fleet_w1a_test.go":           "package example_test\n",
+			"baseline.txt":                                 "",
 		})
 		baseline := filepath.Join(dir, "baseline.txt")
 
@@ -406,6 +409,9 @@ func TestFleetF4Check(t *testing.T) {}
 			"internal/example/hardeningblocking4_test.go:",
 			"internal/example/hardeningfinding4_test.go:",
 			"internal/example/hardeningloop_4_test.go:",
+			"internal/example/exposureblocking19_test.go:",
+			"internal/example/exposureblocking_19_test.go:",
+			"internal/example/gatewayfinding4_test.go:",
 			"internal/example/fleet_round_2b_test.go:",
 			"internal/example/resume_round_2b_test.go:",
 			"internal/example/fleet_w1a_test.go:",
@@ -832,18 +838,8 @@ func isSafeKeywordPrefix(kw, prefix string) bool {
 				return true
 			}
 		}
-	case "blocking":
-		for _, stem := range []string{"non", "un", "re", "ad"} {
-			if prefix == stem || strings.HasSuffix(prefix, stem) {
-				return true
-			}
-		}
-	case "finding":
-		for _, stem := range []string{"path", "fact", "fault", "way", "root", "key"} {
-			if prefix == stem || strings.HasSuffix(prefix, stem) {
-				return true
-			}
-		}
+	case "blocking", "finding":
+		return isSafeCamelCasePrefix(kw, prefix)
 	}
 	return false
 }
