@@ -131,7 +131,7 @@ func TestFleetResumeUntrackedFilesDoNotLivelockOrMaskPlateau(t *testing.T) {
 
 	t.Run("gitignored_state_dir_in_repo_root", func(t *testing.T) {
 		root := t.TempDir()
-		openedFile := installDupRefusingGH(t)
+		openedFile := installDupRefusingGH(t, root)
 		repo := initGitRepo(t, filepath.Join(root, "app"), map[string]string{
 			".gitignore":      ".latis-fleet/\n",
 			"nginx/site.conf": rsWeakNginx,
@@ -272,7 +272,7 @@ func TestFleetResumeOpenPRUpgradeAndResetWithOrigin(t *testing.T) {
 	t.Run("upgrade_over_legacy_05676e4_checkpoint_with_origin", func(t *testing.T) {
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
-		openedFile := installDupRefusingGH(t)
+		openedFile := installDupRefusingGH(t, root)
 		repo := initGitRepo(t, filepath.Join(root, "svc"), map[string]string{
 			"nginx/site.conf": rsWeakNginx,
 		})
@@ -377,7 +377,7 @@ func TestFleetResumeOpenPRUpgradeAndResetWithOrigin(t *testing.T) {
 	t.Run("branch_reset_with_open_prs_and_origin_converges", func(t *testing.T) {
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
-		openedFile := installDupRefusingGH(t)
+		openedFile := installDupRefusingGH(t, root)
 		repo := initGitRepo(t, filepath.Join(root, "svc"), map[string]string{
 			"nginx/site.conf": rsWeakNginx,
 		})
@@ -453,7 +453,7 @@ func TestFleetResumeOpenPRUpgradeAndResetWithOrigin(t *testing.T) {
 	t.Run("base_branch_moved_updates_existing_open_pr_with_origin", func(t *testing.T) {
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
-		openedFile := installDupRefusingGH(t)
+		openedFile := installDupRefusingGH(t, root)
 		repo := initGitRepo(t, filepath.Join(root, "svc"), map[string]string{
 			"nginx/site.conf": rsWeakNginx,
 		})

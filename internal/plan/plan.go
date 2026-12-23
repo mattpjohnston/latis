@@ -15,11 +15,12 @@ type Scope string
 
 // Supported Scope values.
 const (
-	ScopeRepoRuntime Scope = "repo-runtime"
-	ScopeRepoKEX     Scope = "repo-kex"
-	ScopeCloudIaC    Scope = "cloud-iac"
-	ScopeRepoAuth    Scope = "repo-auth"
-	ScopeLiveInfra   Scope = "live-infra"
+	ScopeRepoRuntime   Scope = "repo-runtime"
+	ScopeRepoKEX       Scope = "repo-kex"
+	ScopeCloudIaC      Scope = "cloud-iac"
+	ScopeRepoAuth      Scope = "repo-auth"
+	ScopeRepoHardening Scope = "repo-hardening"
+	ScopeLiveInfra     Scope = "live-infra"
 )
 
 // Step describes one bounded, dependency-ordered remediation unit (a stacked PR or infra rollout step).
@@ -40,13 +41,14 @@ type Step struct {
 
 // Plan holds a deterministic wave-ordered remediation stack derived from a ScanResult.
 type Plan struct {
-	Repo          string `json:"repo"`
-	Policy        string `json:"policy"`
-	CommitSHA     string `json:"commit_sha,omitempty"`
-	BaseBranch    string `json:"base_branch"`
-	TotalFindings int    `json:"total_findings"`
-	TotalSteps    int    `json:"total_steps"`
-	Steps         []Step `json:"steps"`
+	Repo          string       `json:"repo"`
+	Policy        string       `json:"policy"`
+	Pack          model.PackID `json:"pack,omitempty"`
+	CommitSHA     string       `json:"commit_sha,omitempty"`
+	BaseBranch    string       `json:"base_branch"`
+	TotalFindings int          `json:"total_findings"`
+	TotalSteps    int          `json:"total_steps"`
+	Steps         []Step       `json:"steps"`
 }
 
 type bucketDef struct {
@@ -59,18 +61,22 @@ type bucketDef struct {
 
 var canonicalBuckets = []bucketDef{
 	{id: "w1-runtime-floors", wave: 1, scope: ScopeRepoRuntime, title: "Upgrade runtime, container, and dependency PQC floors", branch: "pqc/w1-runtime-floors"},
+	{id: "w1-harden-access", wave: 1, scope: ScopeRepoHardening, title: "Harden permissive ingress, wildcard IAM, and mTLS/auth controls", branch: "harden/w1-access-controls"},
 	{id: "w2-tls-go", wave: 2, scope: ScopeRepoKEX, title: "Upgrade Go TLS 1.3 and hybrid ML-KEM key exchange", branch: "pqc/w2-tls-go"},
 	{id: "w2-tls-proxy", wave: 2, scope: ScopeRepoKEX, title: "Upgrade proxy and server TLS 1.3 ML-KEM key exchange", branch: "pqc/w2-tls-proxy"},
 	{id: "w2-ssh-kex", wave: 2, scope: ScopeRepoKEX, title: "Upgrade OpenSSH KexAlgorithms to ML-KEM hybrid", branch: "pqc/w2-ssh-kex"},
 	{id: "w2-cloud-iac", wave: 2, scope: ScopeCloudIaC, title: "Pin cloud and Kubernetes IaC TLS listeners to PQC policies", branch: "pqc/w2-cloud-iac"},
 	{id: "w2-live-tls", wave: 2, scope: ScopeLiveInfra, title: "Enable TLS 1.3 ML-KEM hybrid KEX on live TLS endpoints"},
 	{id: "w2-live-ssh", wave: 2, scope: ScopeLiveInfra, title: "Enable ML-KEM hybrid KEX on live SSH endpoints"},
+	{id: "w2-harden-edge", wave: 2, scope: ScopeRepoHardening, title: "Enforce edge WAF and rate-limiting controls", branch: "harden/w2-edge-waf-ratelimit"},
+	{id: "w2-harden-api-schema", wave: 2, scope: ScopeRepoHardening, title: "Enforce strict OpenAPI schema, authentication, and HTTPS transport", branch: "harden/w2-api-schema"},
 	{id: "w3-repo-certs", wave: 3, scope: ScopeRepoAuth, title: "Rotate quantum-vulnerable repository certificates", branch: "pqc/w3-repo-certs"},
 	{id: "w3-ssh-auth", wave: 3, scope: ScopeRepoAuth, title: "Harden OpenSSH host and user key algorithms", branch: "pqc/w3-ssh-auth"},
 	{id: "w3-app-asym", wave: 3, scope: ScopeRepoAuth, title: "Migrate classical asymmetric application cryptography", branch: "pqc/w3-app-asym"},
 	{id: "w3-live-certs", wave: 3, scope: ScopeLiveInfra, title: "Rotate quantum-vulnerable certificates on live TLS endpoints"},
 	{id: "w3-live-ssh-auth", wave: 3, scope: ScopeLiveInfra, title: "Harden host key algorithms on live SSH endpoints"},
 	{id: "w3-live-jwks", wave: 3, scope: ScopeLiveInfra, title: "Rotate classical signing keys on live JWKS and OIDC endpoints"},
+	{id: "w3-live-exposure-drift", wave: 3, scope: ScopeLiveInfra, title: "Resolve live network exposure drift against declared IaC/proxy posture"},
 }
 
 // Build constructs a deterministic, dependency-ordered remediation plan from a ScanResult.
@@ -81,6 +87,7 @@ func Build(res *model.ScanResult, baseBranch string) *Plan {
 	out := &Plan{
 		Repo:       res.Repo,
 		Policy:     res.Policy,
+		Pack:       res.Pack,
 		CommitSHA:  res.CommitSHA,
 		BaseBranch: baseBranch,
 		Steps:      []Step{},
@@ -107,6 +114,7 @@ func Build(res *model.ScanResult, baseBranch string) *Plan {
 	}
 
 	wave1Present := len(grouped["w1-runtime-floors"]) > 0
+	hardenAccessPresent := len(grouped["w1-harden-access"]) > 0
 	sshKexPresent := len(grouped["w2-ssh-kex"]) > 0
 	liveTLSPresent := len(grouped["w2-live-tls"]) > 0
 	liveSSHPresent := len(grouped["w2-live-ssh"]) > 0
@@ -136,7 +144,7 @@ func Build(res *model.ScanResult, baseBranch string) *Plan {
 
 		files := uniqueFiles(findings)
 		rules := uniqueRules(findings)
-		deps := computeDeps(def.id, wave1Present, sshKexPresent, liveTLSPresent, liveSSHPresent)
+		deps := computeDeps(def.id, wave1Present, hardenAccessPresent, sshKexPresent, liveTLSPresent, liveSSHPresent)
 
 		stepBase := ""
 		if def.scope != ScopeLiveInfra {
@@ -161,7 +169,7 @@ func Build(res *model.ScanResult, baseBranch string) *Plan {
 			Rules:        rules,
 			FindingCount: len(findings),
 			Findings:     findings,
-			VerifyCmds:   buildVerifyCmds(def.id, def.scope, stepBase, files),
+			VerifyCmds:   buildVerifyCmds(def.id, def.scope, stepBase, files, res.Pack),
 		}
 		out.Steps = append(out.Steps, step)
 		out.TotalFindings += len(findings)
@@ -174,10 +182,33 @@ func Build(res *model.ScanResult, baseBranch string) *Plan {
 // RenderMarkdown formats a Plan as an actionable stacked-PR and infra rollout checklist.
 func RenderMarkdown(p *Plan) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# Latis PQC Remediation Plan\n\n")
-	fmt.Fprintf(&b, "- Target: `%s`\n", p.Repo)
-	fmt.Fprintf(&b, "- Policy: `%s`\n", p.Policy)
-	fmt.Fprintf(&b, "- Base branch: `%s`\n", p.BaseBranch)
+	title := "PQC Remediation Plan"
+	switch p.Pack {
+	case model.PackPQC:
+		title = "PQC Remediation Plan"
+	case model.PackHardening:
+		title = "Security Hardening Remediation Plan"
+	case model.PackAll:
+		title = "PQC & Hardening Remediation Plan"
+	default:
+	}
+	fmt.Fprintf(&b, "# Latis %s\n\n", title)
+	if len(p.Steps) == 0 {
+		b.WriteString("Clean: 0 steps (0 actionable findings)\n\n")
+	} else {
+		fmt.Fprintf(&b, "Action required: %d %s (%d actionable %s)\n\n",
+			p.TotalSteps, pluralize(p.TotalSteps, "step", "steps"),
+			p.TotalFindings, pluralize(p.TotalFindings, "finding", "findings"))
+	}
+	fmt.Fprintf(&b, "- Target: %s\n", mdCodeSpan(p.Repo))
+	fmt.Fprintf(&b, "- Policy: %s\n", mdCodeSpan(p.Policy))
+	if p.Pack == model.PackHardening || p.Pack == model.PackAll {
+		fmt.Fprintf(&b, "- Pack: %s\n", mdCodeSpan(string(p.Pack)))
+	}
+	fmt.Fprintf(&b, "- Base branch: %s\n", mdCodeSpan(p.BaseBranch))
+	if p.CommitSHA != "" {
+		fmt.Fprintf(&b, "- Revision: %s\n", mdCodeSpan(p.CommitSHA))
+	}
 	fmt.Fprintf(&b, "- Planned steps: %d (%d actionable findings)\n\n", p.TotalSteps, p.TotalFindings)
 
 	if len(p.Steps) == 0 {
@@ -185,46 +216,124 @@ func RenderMarkdown(p *Plan) string {
 		return b.String()
 	}
 
-	b.WriteString("| Wave | Step | Scope | Branch / Base | Depends on | Findings |\n")
-	b.WriteString("| --- | --- | --- | --- | --- | --- |\n")
+	b.WriteString("| Wave | Step | Depends on | Findings |\n")
+	b.WriteString("| --- | --- | --- | --- |\n")
 	for _, s := range p.Steps {
-		branchCol := "live rollout"
-		if s.Branch != "" {
-			branchCol = fmt.Sprintf("`%s` on `%s`", s.Branch, s.BaseBranch)
-		}
 		depsCol := "none"
 		if len(s.DependsOn) > 0 {
-			depsCol = strings.Join(s.DependsOn, ", ")
+			depsCol = strings.Join(formatTableCodeList(s.DependsOn), ", ")
 		}
-		fmt.Fprintf(&b, "| %d | `%s` | `%s` | %s | %s | %d |\n",
-			s.Wave, s.ID, s.Scope, branchCol, depsCol, s.FindingCount)
+		fmt.Fprintf(&b, "| %d | %s | %s | %d |\n",
+			s.Wave, mdTableCodeSpan(s.ID), depsCol, s.FindingCount)
 	}
 
 	for _, s := range p.Steps {
-		fmt.Fprintf(&b, "\n## Wave %d: %s (`%s`)\n\n", s.Wave, s.Title, s.ID)
-		if s.Branch != "" {
-			fmt.Fprintf(&b, "- Branch: `%s` (base: `%s`)\n", s.Branch, s.BaseBranch)
+		fmt.Fprintf(&b, "\n## Wave %d: %s (%s)\n\n", s.Wave, normalizeMDLine(s.Title), mdCodeSpan(s.ID))
+		fmt.Fprintf(&b, "- Scope: %s\n", mdCodeSpan(string(s.Scope)))
+		switch {
+		case s.Branch != "":
+			fmt.Fprintf(&b, "- Branch: %s (base: %s)\n", mdCodeSpan(s.Branch), mdCodeSpan(s.BaseBranch))
+		case s.Scope == ScopeLiveInfra:
+			b.WriteString("- Rollout: live infrastructure\n")
 		}
 		if len(s.DependsOn) > 0 {
-			fmt.Fprintf(&b, "- Depends on: %s\n", strings.Join(s.DependsOn, ", "))
+			fmt.Fprintf(&b, "- Depends on: %s\n", strings.Join(formatCodeList(s.DependsOn), ", "))
+		} else {
+			b.WriteString("- Depends on: none\n")
 		}
 		fmt.Fprintf(&b, "- Targets: %s\n", strings.Join(formatCodeList(s.Files), ", "))
 		b.WriteString("- Findings:\n")
 		for _, f := range s.Findings {
-			if f.Line > 0 {
-				fmt.Fprintf(&b, "  - `%s:%d` (`%s`, %s): %s\n", f.File, f.Line, f.RuleID, f.Severity, f.Message)
+			loc := formatPlanLocation(f.File, f.Line)
+			if f.Fingerprint != "" {
+				fmt.Fprintf(&b, "  - **%s** (%s) %s (%s)\n", mdCodeSpan(string(f.RuleID)), normalizeMDLine(string(f.Severity)), mdCodeSpan(loc), mdCodeSpan(string(f.Fingerprint)))
 			} else {
-				fmt.Fprintf(&b, "  - `%s` (`%s`, %s): %s\n", f.File, f.RuleID, f.Severity, f.Message)
+				fmt.Fprintf(&b, "  - **%s** (%s) %s\n", mdCodeSpan(string(f.RuleID)), normalizeMDLine(string(f.Severity)), mdCodeSpan(loc))
+			}
+			if ev := formatPlanEvidence(f.AuditStatus, f.EvidenceSource); ev != "" {
+				fmt.Fprintf(&b, "    - Evidence: %s\n", normalizeMDLine(ev))
+			}
+			fmt.Fprintf(&b, "    - Finding: %s\n", normalizeMDLine(f.Message))
+			if f.Remediation != "" {
+				fmt.Fprintf(&b, "    - Next: %s\n", normalizeMDLine(f.Remediation))
 			}
 		}
 		if len(s.VerifyCmds) > 0 {
 			b.WriteString("- Verify:\n")
 			for _, cmd := range s.VerifyCmds {
-				fmt.Fprintf(&b, "  - `%s`\n", cmd)
+				fmt.Fprintf(&b, "  - %s\n", mdCodeSpan(cmd))
 			}
 		}
 	}
 	return b.String()
+}
+
+func normalizeMDLine(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	return strings.ReplaceAll(s, "\n", " ")
+}
+
+func mdCodeSpan(s string) string {
+	s = normalizeMDLine(s)
+	maxRun := 0
+	curRun := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			curRun++
+			if curRun > maxRun {
+				maxRun = curRun
+			}
+		} else {
+			curRun = 0
+		}
+	}
+	delim := strings.Repeat("`", maxRun+1)
+	needsPad := strings.HasPrefix(s, "`") || strings.HasSuffix(s, "`") ||
+		(strings.HasPrefix(s, " ") && strings.HasSuffix(s, " ") && strings.Trim(s, " ") != "")
+	if needsPad {
+		return delim + " " + s + " " + delim
+	}
+	return delim + s + delim
+}
+
+func mdTableCodeSpan(s string) string {
+	return mdCodeSpan(strings.ReplaceAll(normalizeMDLine(s), "|", "\\|"))
+}
+
+func formatTableCodeList(items []string) []string {
+	out := make([]string, len(items))
+	for i, s := range items {
+		out[i] = mdTableCodeSpan(s)
+	}
+	return out
+}
+
+func formatPlanLocation(file string, line int) string {
+	if line > 0 {
+		return fmt.Sprintf("%s:%d", file, line)
+	}
+	return file
+}
+
+func formatPlanEvidence(status model.AuditStatus, source model.EvidenceSource) string {
+	switch {
+	case status != "" && source != "":
+		return fmt.Sprintf("%s (%s)", status, source)
+	case status != "":
+		return string(status)
+	case source != "":
+		return string(source)
+	default:
+		return ""
+	}
+}
+
+func pluralize(n int, singular, plural string) string {
+	if n == 1 {
+		return singular
+	}
+	return plural
 }
 
 func classifyFinding(f model.Finding, hasRuntimeWave bool) string {
@@ -273,17 +382,29 @@ func classifyFinding(f model.Finding, hasRuntimeWave bool) string {
 			return "w3-live-jwks"
 		}
 		return "w3-app-asym"
+	case policy.RuleHardeningAccess:
+		return "w1-harden-access"
+	case policy.RuleHardeningWAF:
+		return "w2-harden-edge"
+	case policy.RuleHardeningAPISchema:
+		return "w2-harden-api-schema"
+	case policy.RuleHardeningExposureDrift:
+		return "w3-live-exposure-drift"
 	default:
 		return "w3-app-asym"
 	}
 }
 
-func computeDeps(id string, wave1Present, sshKexPresent, liveTLSPresent, liveSSHPresent bool) []string {
+func computeDeps(id string, wave1Present, hardenAccessPresent, sshKexPresent, liveTLSPresent, liveSSHPresent bool) []string {
 	deps := []string{}
 	switch id {
 	case "w2-tls-go", "w2-tls-proxy", "w3-repo-certs", "w3-app-asym":
 		if wave1Present {
 			deps = append(deps, "w1-runtime-floors")
+		}
+	case "w2-harden-edge", "w2-harden-api-schema":
+		if hardenAccessPresent {
+			deps = append(deps, "w1-harden-access")
 		}
 	case "w3-ssh-auth":
 		if sshKexPresent {
@@ -301,15 +422,58 @@ func computeDeps(id string, wave1Present, sshKexPresent, liveTLSPresent, liveSSH
 	return deps
 }
 
-func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string) []string {
+func allLiveProbeURIs(files []string) bool {
+	if len(files) == 0 {
+		return false
+	}
+	for _, f := range files {
+		if !strings.HasPrefix(f, "tls://") &&
+			!strings.HasPrefix(f, "ssh://") &&
+			!strings.HasPrefix(f, "jwks://") &&
+			!strings.HasPrefix(f, "oidc://") {
+			return false
+		}
+	}
+	return true
+}
+
+func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string, pack model.PackID) []string {
 	if scope == ScopeLiveInfra {
+		if id == "w3-live-exposure-drift" {
+			if allLiveProbeURIs(files) {
+				quoted := make([]string, 0, len(files))
+				for _, f := range files {
+					quoted = append(quoted, shellQuoteIfNeeded(f))
+				}
+				return []string{fmt.Sprintf("latis probe %s --pack hardening --fail-on-error", strings.Join(quoted, " "))}
+			}
+			return []string{"latis probe --discover . --pack hardening --fail-on-error"}
+		}
 		quoted := make([]string, 0, len(files))
 		for _, f := range files {
 			quoted = append(quoted, shellQuoteIfNeeded(f))
 		}
 		return []string{fmt.Sprintf("latis probe %s --fail-on-error", strings.Join(quoted, " "))}
 	}
-	diffCmd := fmt.Sprintf("latis diff . --range %s..HEAD --fail-on-compat", baseBranch)
+	rangeArg := shellQuoteIfNeeded(baseBranch + "..HEAD")
+	if scope == ScopeRepoHardening {
+		if pack == model.PackAll {
+			return []string{
+				fmt.Sprintf("latis diff . --range %s --pack all --fail-on-compat", rangeArg),
+				"latis scan . --pack all --fail-on-error",
+			}
+		}
+		return []string{
+			fmt.Sprintf("latis diff . --range %s --pack hardening", rangeArg),
+			"latis scan . --pack hardening --fail-on-error",
+		}
+	}
+	diffCmd := fmt.Sprintf("latis diff . --range %s --fail-on-compat", rangeArg)
+	scanCmd := "latis scan . --fail-on-error"
+	if pack == model.PackAll {
+		diffCmd = fmt.Sprintf("latis diff . --range %s --pack all --fail-on-compat", rangeArg)
+		scanCmd = "latis scan . --pack all --fail-on-error"
+	}
 	switch id {
 	case "w1-runtime-floors":
 		cmds := []string{diffCmd}
@@ -350,10 +514,10 @@ func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string) 
 				cmds = append(cmds, fmt.Sprintf("latis verify --sshd-config %s", shellQuoteIfNeeded(f)))
 			}
 		}
-		cmds = append(cmds, diffCmd, "latis scan . --fail-on-error")
+		cmds = append(cmds, diffCmd, scanCmd)
 		return cmds
 	default:
-		return []string{diffCmd, "latis scan . --fail-on-error"}
+		return []string{diffCmd, scanCmd}
 	}
 }
 
@@ -399,7 +563,7 @@ func uniqueRules(findings []model.Finding) []model.RuleID {
 func formatCodeList(items []string) []string {
 	out := make([]string, len(items))
 	for i, s := range items {
-		out[i] = "`" + s + "`"
+		out[i] = mdCodeSpan(s)
 	}
 	return out
 }

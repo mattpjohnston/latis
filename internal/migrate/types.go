@@ -117,7 +117,12 @@ type Options struct {
 	ChallengerCmd   string
 	ChallengerModel string
 	PromptFile      string
+	ReportPath      string
 	Progress        io.Writer
+	EventWriter     io.Writer
+	Emitter         *EventEmitter
+	RunID           string
+	Nested          bool
 
 	// Optional dependency hooks for hermetic testing. Nil uses standard OS defaults.
 	Runner           AgentRunner
@@ -128,13 +133,18 @@ type Options struct {
 
 // CheckResult records one deterministic verification gate result for an attempt.
 type CheckResult struct {
-	Name      string          `json:"name"`
-	Command   string          `json:"command,omitempty"`
-	Passed    bool            `json:"passed"`
-	Findings  []model.Finding `json:"findings,omitempty"`
-	Output    string          `json:"output,omitempty"`
-	Error     string          `json:"error,omitempty"`
-	rawOutput string
+	Name           string                `json:"name"`
+	Command        string                `json:"command,omitempty"`
+	Passed         bool                  `json:"passed"`
+	Outcome        model.CheckOutcome    `json:"outcome,omitempty"`
+	FailureCode    model.FailureCode     `json:"failure_code,omitempty"`
+	ReasonCode     model.ReasonCode      `json:"reason_code,omitempty"`
+	EvidenceMethod model.EvidenceMethod  `json:"evidence_method,omitempty"`
+	Counterexample *model.Counterexample `json:"counterexample,omitempty"`
+	Findings       []model.Finding       `json:"findings,omitempty"`
+	Output         string                `json:"output,omitempty"`
+	Error          string                `json:"error,omitempty"`
+	rawOutput      string
 }
 
 // AttemptTrace preserves the full factual evidence trace of a single remediation attempt.
@@ -188,6 +198,7 @@ type ReportSummary struct {
 type Report struct {
 	Repo                 string        `json:"repo"`
 	Policy               string        `json:"policy"`
+	Pack                 model.PackID  `json:"pack,omitempty"`
 	BaseBranch           string        `json:"base_branch"`
 	Runner               string        `json:"runner"`
 	Challenger           string        `json:"challenger,omitempty"`
@@ -225,19 +236,32 @@ func RenderMarkdown(r *Report) string {
 	if r.DryRun {
 		mode = "dry-run"
 	}
-	fmt.Fprintf(&b, "# Latis PQC Migration Report (%s)\n\n", mode)
-	fmt.Fprintf(&b, "- Repository: `%s`\n", r.Repo)
-	fmt.Fprintf(&b, "- Policy: `%s`\n", r.Policy)
-	fmt.Fprintf(&b, "- Base branch: `%s`\n", r.BaseBranch)
-	fmt.Fprintf(&b, "- Runner: `%s`\n", r.Runner)
+	title := "Latis PQC Migration Report"
+	switch r.Pack {
+	case model.PackHardening:
+		title = "Latis Security Hardening Migration Report"
+	case model.PackAll:
+		title = "Latis PQC & Hardening Migration Report"
+	default:
+	}
+	fmt.Fprintf(&b, "# %s (%s)\n\n", title, mode)
+	fmt.Fprintf(&b, "Status: %d verified, %d failed, %d plateau, %d dry-run, %d skipped (%d total)\n\n",
+		r.Summary.Verified, r.Summary.Failed, r.Summary.Plateau, r.Summary.DryRun, r.Summary.Skipped, r.Summary.Total)
+	fmt.Fprintf(&b, "- Repository: %s\n", mdCodeSpan(r.Repo))
+	fmt.Fprintf(&b, "- Policy: %s\n", mdCodeSpan(r.Policy))
+	if r.Pack == model.PackHardening || r.Pack == model.PackAll {
+		fmt.Fprintf(&b, "- Pack: %s\n", mdCodeSpan(string(r.Pack)))
+	}
+	fmt.Fprintf(&b, "- Base branch: %s\n", mdCodeSpan(r.BaseBranch))
+	fmt.Fprintf(&b, "- Runner: %s\n", mdCodeSpan(r.Runner))
 	if r.Challenger != "" {
-		fmt.Fprintf(&b, "- Challenger: `%s`\n", r.Challenger)
+		fmt.Fprintf(&b, "- Challenger: %s\n", mdCodeSpan(r.Challenger))
 	}
 	fmt.Fprintf(&b, "- Max retries: %d\n", r.MaxRetries)
 	fmt.Fprintf(&b, "- Steps: %d total (%d verified, %d dry-run, %d plateau, %d failed, %d skipped)\n",
 		r.Summary.Total, r.Summary.Verified, r.Summary.DryRun, r.Summary.Plateau, r.Summary.Failed, r.Summary.Skipped)
 	if len(r.InstallGateFiles) > 0 {
-		fmt.Fprintf(&b, "- Gate installed on `%s`: %s\n", r.InstallGateBranch, strings.Join(r.InstallGateFiles, ", "))
+		fmt.Fprintf(&b, "- Gate installed on %s: %s\n", mdCodeSpan(r.InstallGateBranch), strings.Join(wrapCodeSpans(r.InstallGateFiles), ", "))
 	}
 	b.WriteString("\n")
 
@@ -246,28 +270,49 @@ func RenderMarkdown(r *Report) string {
 		return b.String()
 	}
 
-	b.WriteString("| Wave | Step | Branch / Base | Status | Attempts | Details |\n")
-	b.WriteString("| --- | --- | --- | --- | --- | --- |\n")
+	b.WriteString("| Wave | Step | Status | Attempts | Revision / PR |\n")
+	b.WriteString("| --- | --- | --- | --- | --- |\n")
 	for _, s := range r.Steps {
-		branchCol := "live rollout"
+		ref := "-"
+		switch {
+		case s.PRURL != "":
+			ref = strings.ReplaceAll(normalizeMDLine(s.PRURL), "|", "\\|")
+		case s.CommitSHA != "":
+			ref = mdTableCodeSpan(gitutil.ShortSHA(s.CommitSHA))
+		}
+		fmt.Fprintf(&b, "| %d | %s | %s | %d | %s |\n",
+			s.Wave, mdTableCodeSpan(s.ID), mdTableCodeSpan(string(s.Status)), len(s.Attempts), ref)
+	}
+
+	b.WriteString("\n## Step Details\n")
+	for _, s := range r.Steps {
+		fmt.Fprintf(&b, "\n### %s (%s)\n", mdCodeSpan(s.ID), mdCodeSpan(string(s.Status)))
 		if s.Branch != "" {
-			branchCol = fmt.Sprintf("`%s` on `%s`", s.Branch, s.BaseBranch)
+			fmt.Fprintf(&b, "- Branch: %s (base: %s)\n", mdCodeSpan(s.Branch), mdCodeSpan(s.BaseBranch))
+		} else if s.Scope == plan.ScopeLiveInfra {
+			b.WriteString("- Rollout: live infrastructure\n")
 		}
-		detail := s.SkipReason
-		if detail == "" {
-			detail = s.PlateauReason
+		if len(s.DependsOn) > 0 {
+			fmt.Fprintf(&b, "- Depends on: %s\n", strings.Join(wrapCodeSpans(s.DependsOn), ", "))
 		}
-		if detail == "" && s.PRURL != "" {
-			detail = s.PRURL
+		if len(s.Files) > 0 {
+			fmt.Fprintf(&b, "- Targets: %s\n", strings.Join(wrapCodeSpans(s.Files), ", "))
 		}
-		if detail == "" && s.CommitSHA != "" {
-			detail = "commit `" + gitutil.ShortSHA(s.CommitSHA) + "`"
+		if s.CommitSHA != "" {
+			fmt.Fprintf(&b, "- Commit: %s\n", mdCodeSpan(s.CommitSHA))
 		}
-		if detail == "" && s.Status == StatusDryRun {
-			detail = fmt.Sprintf("%d target file(s)", len(s.Files))
+		if s.VerifiedTreeSHA != "" {
+			fmt.Fprintf(&b, "- Verified tree: %s\n", mdCodeSpan(s.VerifiedTreeSHA))
 		}
-		fmt.Fprintf(&b, "| %d | `%s` | %s | `%s` | %d | %s |\n",
-			s.Wave, s.ID, branchCol, s.Status, len(s.Attempts), detail)
+		if s.PRURL != "" {
+			fmt.Fprintf(&b, "- PR: %s\n", normalizeMDLine(s.PRURL))
+		}
+		if s.SkipReason != "" {
+			fmt.Fprintf(&b, "- Skip reason: %s\n", normalizeMDLine(s.SkipReason))
+		}
+		if s.PlateauReason != "" {
+			fmt.Fprintf(&b, "- Plateau: %s\n", normalizeMDLine(s.PlateauReason))
+		}
 	}
 
 	var problemSteps []StepReport
@@ -279,14 +324,14 @@ func RenderMarkdown(r *Report) string {
 	if len(problemSteps) > 0 {
 		b.WriteString("\n## Failure & Plateau Evidence\n")
 		for _, s := range problemSteps {
-			fmt.Fprintf(&b, "\n### `%s` (`%s`)\n", s.ID, s.Status)
+			fmt.Fprintf(&b, "\n### %s (%s)\n", mdCodeSpan(s.ID), mdCodeSpan(string(s.Status)))
 			if s.PlateauReason != "" {
-				fmt.Fprintf(&b, "- Plateau: %s\n", s.PlateauReason)
+				fmt.Fprintf(&b, "- Plateau: %s\n", normalizeMDLine(s.PlateauReason))
 			}
 			for _, att := range s.Attempts {
 				fpNote := ""
 				if att.FailureFingerprint != "" {
-					fpNote = fmt.Sprintf(" (fingerprint `%s`)", att.FailureFingerprint)
+					fpNote = fmt.Sprintf(" (fingerprint %s)", mdCodeSpan(att.FailureFingerprint))
 				}
 				fmt.Fprintf(&b, "- Attempt %d%s:\n", att.Attempt, fpNote)
 				if att.AgentError != "" {
@@ -305,11 +350,19 @@ func RenderMarkdown(r *Report) string {
 					if detail == "" {
 						detail = "failed"
 					}
-					fmt.Fprintf(&b, "  - `%s`: %s\n", chk.Name, detail)
+					fmt.Fprintf(&b, "  - %s: %s\n", mdCodeSpan(chk.Name), detail)
 					limit := min(len(chk.Findings), 5)
 					for i := range limit {
 						f := chk.Findings[i]
-						fmt.Fprintf(&b, "    - `[%s]` `%s:%d`: %s\n", f.RuleID, f.File, f.Line, compactEvidenceLine(f.Message, 180))
+						loc := formatFindingLocation(f.File, f.Line)
+						if f.Fingerprint != "" {
+							fmt.Fprintf(&b, "    - %s %s (%s): %s\n", mdCodeSpan("["+string(f.RuleID)+"]"), mdCodeSpan(loc), mdCodeSpan(string(f.Fingerprint)), compactEvidenceLine(f.Message, 180))
+						} else {
+							fmt.Fprintf(&b, "    - %s %s: %s\n", mdCodeSpan("["+string(f.RuleID)+"]"), mdCodeSpan(loc), compactEvidenceLine(f.Message, 180))
+						}
+						if f.Remediation != "" {
+							fmt.Fprintf(&b, "      - Next: %s\n", compactEvidenceLine(f.Remediation, 180))
+						}
 					}
 					if len(chk.Findings) > limit {
 						fmt.Fprintf(&b, "    - ... and %d more finding(s)\n", len(chk.Findings)-limit)
@@ -324,10 +377,59 @@ func RenderMarkdown(r *Report) string {
 	return b.String()
 }
 
+func formatFindingLocation(file string, line int) string {
+	if line > 0 {
+		return fmt.Sprintf("%s:%d", file, line)
+	}
+	return file
+}
+
+func normalizeMDLine(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	return strings.ReplaceAll(s, "\n", " ")
+}
+
+func mdCodeSpan(s string) string {
+	s = normalizeMDLine(s)
+	maxRun := 0
+	curRun := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			curRun++
+			if curRun > maxRun {
+				maxRun = curRun
+			}
+		} else {
+			curRun = 0
+		}
+	}
+	delim := strings.Repeat("`", maxRun+1)
+	needsPad := strings.HasPrefix(s, "`") || strings.HasSuffix(s, "`") ||
+		(strings.HasPrefix(s, " ") && strings.HasSuffix(s, " ") && strings.Trim(s, " ") != "")
+	if needsPad {
+		return delim + " " + s + " " + delim
+	}
+	return delim + s + delim
+}
+
+func mdTableCodeSpan(s string) string {
+	return mdCodeSpan(strings.ReplaceAll(normalizeMDLine(s), "|", "\\|"))
+}
+
+func wrapCodeSpans(items []string) []string {
+	out := make([]string, len(items))
+	for i, s := range items {
+		out[i] = mdCodeSpan(s)
+	}
+	return out
+}
+
 func compactEvidenceLine(s string, maxLen int) string {
 	collapsed := strings.Join(strings.Fields(s), " ")
-	if len(collapsed) <= maxLen {
+	runes := []rune(collapsed)
+	if len(runes) <= maxLen {
 		return collapsed
 	}
-	return collapsed[:maxLen] + "..."
+	return string(runes[:maxLen]) + "..."
 }

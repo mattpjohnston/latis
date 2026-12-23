@@ -4,14 +4,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/mattpjohnston/latis/internal/diffgate"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/scanner"
 )
 
 func TestDiffGateAllFourScenarios(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	ctx := t.Context()
 	mustGit := func(args ...string) {
@@ -101,6 +105,7 @@ func TestDiffGateAllFourScenarios(t *testing.T) {
 }
 
 func TestDiffGateSSHDropInOnlyRegressionFails(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	ctx := t.Context()
 	mustGit := func(args ...string) {
@@ -170,6 +175,202 @@ func TestDiffGateSSHDropInOnlyRegressionFails(t *testing.T) {
 			}
 			if !hasParentDowngrade {
 				t.Fatalf("expected parent ssh/sshd_config LATIS-GATE-002 downgrade finding for %s, got %+v", branch, res.Regressions)
+			}
+		})
+	}
+}
+
+func TestDiffGatePQCFeedbackWaiverTrust(t *testing.T) {
+	t.Parallel()
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol.Pack = model.PackPQC
+
+	weakNginx := "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n"
+	var dummyAssets []model.Asset
+	posture, _ := scanner.ScanFileBytes("nginx/site.conf", []byte(weakNginx), pol, &dummyAssets)
+	if len(posture.Findings) == 0 {
+		t.Fatal("expected classical TLS finding in fixture")
+	}
+
+	ledger := &policy.FeedbackLedger{Version: "1"}
+	for _, f := range posture.Findings {
+		if upsertErr := ledger.Upsert(policy.FeedbackEntry{
+			Fingerprint: f.Fingerprint,
+			RuleID:      f.RuleID,
+			File:        f.File,
+			Status:      model.FeedbackFalsePos,
+			Reason:      "test PQC waiver",
+			UpdatedAt:   time.Now().UTC().Format(time.RFC3339),
+		}); upsertErr != nil {
+			t.Fatalf("Upsert feedback: %v", upsertErr)
+		}
+	}
+
+	t.Run("unstaged_and_pr_added_waivers_rejected_while_base_committed_waiver_passes", func(t *testing.T) {
+		r := newGitTestRepo(t)
+		r.write("README.md", "# test\n")
+		r.commitAll("base without waiver")
+
+		r.branch("pr-self-waive")
+		r.write("nginx/site.conf", weakNginx)
+		if saveErr := ledger.Save(r.dir); saveErr != nil {
+			t.Fatalf("Save PR feedback: %v", saveErr)
+		}
+		r.commitAll("add classical TLS with PR self-waiver")
+
+		resPR := evalAndValidate(t, r.dir, "main..pr-self-waive", pol)
+		if resPR.GateStatus != model.GateFail || len(resPR.Regressions) == 0 {
+			t.Fatalf("expected PR-only PQC waiver to be rejected, got %+v", resPR)
+		}
+
+		// Working-tree uncommitted waiver on base checkout MUST also be rejected.
+		r.git("checkout", "main")
+		if saveErr := ledger.Save(r.dir); saveErr != nil {
+			t.Fatalf("Save working-tree feedback: %v", saveErr)
+		}
+		resWorking := evalAndValidate(t, r.dir, "main..pr-self-waive", pol)
+		if resWorking.GateStatus != model.GateFail || len(resWorking.Regressions) == 0 {
+			t.Fatalf("expected unstaged working-tree PQC waiver to be rejected, got %+v", resWorking)
+		}
+
+		// Commit waiver on main (baseRef), then open branch adding waived config -> PASS.
+		r.commitAll("commit trusted base PQC waiver")
+		r.branch("pr-waived-from-base")
+		r.write("nginx/site.conf", weakNginx)
+		r.commitAll("add waived classical TLS")
+
+		resBase := evalAndValidate(t, r.dir, "main..pr-waived-from-base", pol)
+		if resBase.GateStatus != model.GatePass || len(resBase.Regressions) != 0 {
+			t.Fatalf("expected base-ref committed PQC waiver to pass, got %+v", resBase)
+		}
+	})
+
+	t.Run("malformed_base_ref_feedback_ledger_fails_closed", func(t *testing.T) {
+		r := newGitTestRepo(t)
+		r.write(".latis/feedback.json", "{invalid-json")
+		r.commitAll("base with malformed feedback ledger")
+
+		r.branch("pr-change")
+		r.write("README.md", "updated\n")
+		r.commitAll("unrelated edit")
+
+		if _, evalErr := diffgate.EvaluateRange(t.Context(), r.dir, "main..pr-change", pol); evalErr == nil {
+			t.Fatal("expected malformed base-ref .latis/feedback.json to fail closed for PQC pack")
+		}
+	})
+}
+
+func TestDiffGateImmutableTreeIDsAgainstMovingBaseRef(t *testing.T) {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("look up git: %v", err)
+	}
+
+	polAll, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	polAll.Pack = model.PackAll
+
+	weakNginx := "http {\n  server {\n    listen 443 ssl;\n    ssl_protocols TLSv1.2;\n    ssl_ecdh_curve prime256v1;\n    location / { proxy_pass http://127.0.0.1:8080; }\n  }\n}\n"
+	var dummyAssets []model.Asset
+	posture, _ := scanner.ScanFileBytes("nginx/site.conf", []byte(weakNginx), polAll, &dummyAssets)
+	if len(posture.Findings) == 0 {
+		t.Fatal("expected findings for weakNginx")
+	}
+
+	ledger := &policy.FeedbackLedger{Version: "1"}
+	for _, f := range posture.Findings {
+		if uErr := ledger.Upsert(policy.FeedbackEntry{
+			Fingerprint: f.Fingerprint,
+			RuleID:      f.RuleID,
+			File:        f.File,
+			Status:      model.FeedbackFalsePos,
+			Reason:      "moved base ref waiver",
+			UpdatedAt:   time.Now().UTC().Format(time.RFC3339),
+		}); uErr != nil {
+			t.Fatalf("Upsert: %v", uErr)
+		}
+	}
+
+	r := newGitTestRepo(t)
+	r.write("README.md", "# base\n")
+	r.commitAll("initial base")
+	r.git("branch", "reviewbase")
+
+	// Branch with the same unhardened classical TLS file (no waiver in original reviewbase).
+	r.branch("feature")
+	r.write("nginx/site.conf", weakNginx)
+	r.commitAll("add weak nginx")
+
+	// Separate commit containing a waiver ledger that we will advance reviewbase to mid-eval.
+	r.git("checkout", "reviewbase")
+	r.git("checkout", "-b", "reviewbase-waived")
+	if sErr := ledger.Save(r.dir); sErr != nil {
+		t.Fatalf("Save waiver: %v", sErr)
+	}
+	r.commitAll("commit waiver on replacement base")
+	waivedOut, wErr := exec.CommandContext(t.Context(), realGit, "-C", r.dir, "rev-parse", "reviewbase-waived").Output()
+	if wErr != nil {
+		t.Fatalf("rev-parse reviewbase-waived: %v", wErr)
+	}
+	waivedSHA := strings.TrimSpace(string(waivedOut))
+
+	// Create a PATH-prepended git wrapper that moves reviewbase to waivedSHA right before
+	// ls-tree runs (after initial ref resolution), proving EvaluateRange never re-resolves reviewbase.
+	wrapDir := t.TempDir()
+	marker := filepath.Join(wrapDir, "moved")
+	wrapper := "#!/usr/bin/env bash\n" +
+		"set -euo pipefail\n" +
+		"if [[ ! -f " + marker + " ]]; then\n" +
+		"  for arg in \"$@\"; do\n" +
+		"    if [[ \"$arg\" == \"ls-tree\" ]]; then\n" +
+		"      touch " + marker + "\n" +
+		"      " + realGit + " -C " + r.dir + " branch -f reviewbase " + waivedSHA + "\n" +
+		"      break\n" +
+		"    fi\n" +
+		"  done\n" +
+		"fi\n" +
+		"exec " + realGit + " \"$@\"\n"
+	wrapPath := filepath.Join(wrapDir, "git")
+	if writeErr := os.WriteFile(wrapPath, []byte(wrapper), 0o700); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	t.Setenv("PATH", wrapDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	res, evalErr := diffgate.EvaluateRange(t.Context(), r.dir, "reviewbase..feature", polAll)
+	if evalErr != nil {
+		t.Fatalf("EvaluateRange with moving reviewbase: %v", evalErr)
+	}
+	if _, statErr := os.Stat(marker); statErr != nil {
+		t.Fatalf("expected git wrapper to trigger on ls-tree: %v", statErr)
+	}
+	if res.GateStatus != model.GateFail || len(res.Regressions) == 0 {
+		t.Fatalf("expected moving reviewbase not to swap in replacement waiver ledger, got status=%s regs=%+v", res.GateStatus, res.Regressions)
+	}
+}
+
+func TestDiffGateRootTestdataSuppressionMatchesNested(t *testing.T) {
+	t.Parallel()
+	polHard := policyWithPack(t, model.PackHardening)
+	goodNginx := "http {\n  limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;\n  server {\n    listen 80;\n    location / {\n      limit_req zone=api burst=20 nodelay;\n      proxy_pass http://127.0.0.1:8080;\n    }\n  }\n}\n"
+	badNginx := "http { server { listen 80; location / { proxy_pass http://127.0.0.1:8080; } } }\n"
+
+	for _, rel := range []string{"testdata/nginx.conf", "other/testdata/nginx.conf"} {
+		t.Run(rel, func(t *testing.T) {
+			r := newGitTestRepo(t)
+			r.write(rel, goodNginx)
+			r.commitAll("add hardened fixture")
+			r.branch("pr-edit")
+			r.write(rel, badNginx)
+			r.commitAll("weaken testdata fixture")
+
+			res := evalAndValidate(t, r.dir, "main..pr-edit", polHard)
+			if res.GateStatus != model.GatePass || len(res.Regressions) != 0 {
+				t.Fatalf("expected %s regression to be suppressed as test path, got %+v", rel, res)
 			}
 		})
 	}

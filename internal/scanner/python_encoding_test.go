@@ -25,6 +25,7 @@ func encodeUTF16WithBOM(s string, order binary.ByteOrder) []byte {
 }
 
 func TestPythonAllowedCharmapsAreASCIISupersets(t *testing.T) {
+	t.Parallel()
 	for name, cm := range pythonAllowedCharmaps {
 		for b := byte(0); b < 0x80; b++ {
 			if got := cm.DecodeByte(b); got != rune(b) {
@@ -35,6 +36,7 @@ func TestPythonAllowedCharmapsAreASCIISupersets(t *testing.T) {
 }
 
 func TestPythonPEP263LegitEncodingsVerify(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -122,6 +124,7 @@ func TestPythonPEP263LegitEncodingsVerify(t *testing.T) {
 }
 
 func TestPythonPEP263SpoofsFailClosed(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -282,6 +285,7 @@ func TestPythonPEP263SpoofsFailClosed(t *testing.T) {
 }
 
 func TestPythonPEP263CodingCookieRejected(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -323,6 +327,7 @@ func TestPythonPEP263CodingCookieRejected(t *testing.T) {
 }
 
 func TestPythonDecodeErrorStillReportsWeakRSA(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)

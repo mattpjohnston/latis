@@ -33,6 +33,7 @@ var (
 		"github.com/odvcencio/gotreesitter/grammars/hcl":        true,
 		"go.yaml.in/yaml/v3":                                    true,
 		"golang.org/x/text/encoding/charmap":                    true,
+		"golang.org/x/text/unicode/norm":                        true,
 	}
 
 	verifiedPermissiveGoModDirectDeps = map[string]bool{
@@ -137,12 +138,24 @@ var packageDAGRules = map[string]packageLayerRule{
 	"internal/bench": {
 		allowedInternal: strSet(),
 	},
+	"internal/mcp": {
+		allowedInternal: strSet(
+			"internal/diffgate",
+			"internal/migrate",
+			"internal/model",
+			"internal/plan",
+			"internal/policy",
+			"internal/probe",
+			"internal/scanner",
+		),
+	},
 	"cmd/latis": {
 		allowedInternal: strSet(
 			"internal/adapters",
 			"internal/diffgate",
 			"internal/fleet",
 			"internal/gitutil",
+			"internal/mcp",
 			"internal/migrate",
 			"internal/model",
 			"internal/output",

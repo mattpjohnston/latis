@@ -11,6 +11,7 @@ import (
 )
 
 func TestPythonSSLContextAndTLSVersionRules(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -354,6 +355,7 @@ func TestPythonSSLContextAndTLSVersionRules(t *testing.T) {
 }
 
 func TestPythonDottedCurveOIDsAndCryptoDefaultsParity(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -568,6 +570,7 @@ class C:
 }
 
 func TestPythonBitshiftAndConstantFoldedRSA(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)

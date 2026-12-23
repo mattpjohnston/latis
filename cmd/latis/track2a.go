@@ -1,0 +1,323 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/mattpjohnston/latis/internal/mcp"
+	"github.com/mattpjohnston/latis/internal/migrate"
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/policy"
+)
+
+func configureEventOutput(eventsFmt, eventsFile string, dryRun bool) (progress io.Writer, emitter *migrate.EventEmitter, ndjsonStderr bool, cleanup func(), err error) {
+	cleanup = func() {}
+	fmtNorm := strings.ToLower(strings.TrimSpace(eventsFmt))
+	if fmtNorm != "" && fmtNorm != "ndjson" {
+		return nil, nil, false, cleanup, fmt.Errorf("invalid --events %q (valid: ndjson)", eventsFmt)
+	}
+	if eventsFile != "" && strings.TrimSpace(eventsFile) == "" {
+		return nil, nil, false, cleanup, errors.New("invalid --events-file path: must not be whitespace-only")
+	}
+	if eventsFile != "" {
+		f, openErr := os.OpenFile(eventsFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if openErr != nil {
+			return nil, nil, false, cleanup, fmt.Errorf("open --events-file %s: %w", eventsFile, openErr)
+		}
+		cleanup = func() { _ = f.Close() }
+		emitter = migrate.NewEventEmitter(f, "")
+		if !dryRun {
+			progress = os.Stderr
+		}
+		return progress, emitter, false, cleanup, nil
+	}
+	if fmtNorm == "ndjson" {
+		// Keep stderr strictly parseable NDJSON when streaming events without --events-file.
+		return nil, migrate.NewEventEmitter(os.Stderr, ""), true, cleanup, nil
+	}
+	if !dryRun {
+		progress = os.Stderr
+	}
+	return progress, nil, false, cleanup, nil
+}
+
+func detectNDJSONStderrMode(fs *flag.FlagSet, args []string) bool {
+	type boolFlag interface {
+		IsBoolFlag() bool
+	}
+	var eventsFmt, eventsFile string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			continue
+		}
+		name := strings.TrimPrefix(arg, "-")
+		name = strings.TrimPrefix(name, "-")
+		if name == "" {
+			continue
+		}
+		val := ""
+		hasEq := false
+		if eqIdx := strings.IndexByte(name, '='); eqIdx >= 0 {
+			val = name[eqIdx+1:]
+			name = name[:eqIdx]
+			hasEq = true
+		}
+		f := fs.Lookup(name)
+		consumedNext := false
+		if !hasEq && f != nil {
+			isBool := false
+			if bf, ok := f.Value.(boolFlag); ok && bf.IsBoolFlag() {
+				isBool = true
+			}
+			if !isBool && i+1 < len(args) {
+				i++
+				val = args[i]
+				consumedNext = true
+			}
+		}
+		switch name {
+		case "events":
+			if hasEq || consumedNext {
+				eventsFmt = val
+			}
+		case "events-file":
+			if hasEq || consumedNext {
+				eventsFile = val
+			}
+		}
+	}
+	return strings.EqualFold(strings.TrimSpace(eventsFmt), "ndjson") && strings.TrimSpace(eventsFile) == ""
+}
+
+func validateReportAndEventsPaths(reportPath, eventsFile string) error {
+	if reportPath != "" && strings.TrimSpace(reportPath) == "" {
+		return errors.New("invalid --report path: must not be whitespace-only")
+	}
+	if eventsFile != "" && strings.TrimSpace(eventsFile) == "" {
+		return errors.New("invalid --events-file path: must not be whitespace-only")
+	}
+	if reportPath != "" && eventsFile != "" {
+		rInfo, rErr := os.Stat(reportPath)
+		eInfo, eErr := os.Stat(eventsFile)
+		if rErr == nil && eErr == nil && os.SameFile(rInfo, eInfo) {
+			return errors.New("--report and --events-file must not point to the same file")
+		}
+		if resolveProspectivePath(reportPath, 40) == resolveProspectivePath(eventsFile, 40) {
+			return errors.New("--report and --events-file must not point to the same path")
+		}
+	}
+	return nil
+}
+
+// resolveProspectivePath resolves existing symlink components strictly left-to-right
+// before applying ".." segments, preserving verbatim names (including trailing spaces)
+// and remaining accurate even when the leaf target does not exist yet.
+func resolveProspectivePath(p string, maxHops int) string {
+	sep := string(os.PathSeparator)
+	var cur string
+	var segs []string
+	if filepath.IsAbs(p) {
+		vol := filepath.VolumeName(p)
+		cur = vol + sep
+		segs = strings.Split(strings.TrimPrefix(p, vol), sep)
+	} else {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return p
+		}
+		vol := filepath.VolumeName(cwd)
+		cur = vol + sep
+		segs = append(strings.Split(strings.TrimPrefix(cwd, vol), sep), strings.Split(p, sep)...)
+	}
+
+	hops := 0
+	for len(segs) > 0 {
+		seg := segs[0]
+		segs = segs[1:]
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			cur = filepath.Dir(cur)
+			continue
+		}
+		next := filepath.Join(cur, seg)
+		fi, lErr := os.Lstat(next)
+		if lErr == nil && fi.Mode()&os.ModeSymlink != 0 && hops < maxHops {
+			target, rErr := os.Readlink(next)
+			if rErr == nil {
+				hops++
+				if filepath.IsAbs(target) {
+					vol := filepath.VolumeName(target)
+					cur = vol + sep
+					target = strings.TrimPrefix(target, vol)
+				}
+				targetSegs := strings.Split(target, sep)
+				segs = append(targetSegs, segs...)
+				continue
+			}
+		}
+		cur = next
+	}
+	return cur
+}
+
+func emitCLIErrorEvent(emitter *migrate.EventEmitter, scope string, err error) {
+	if emitter == nil {
+		emitter = migrate.NewEventEmitter(os.Stderr, "")
+	}
+	emitter.Emit(migrate.EventRunCompleted, "", "", 0, map[string]any{
+		"scope":  scope,
+		"status": "error",
+		"error":  err.Error(),
+	})
+}
+
+func runVerifyStep(ctx context.Context, args []string) (int, error) {
+	fs := flag.NewFlagSet("verify-step", flag.ContinueOnError)
+	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
+	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | all)")
+	planPath := fs.String("plan", "", "optional JSON plan from `latis plan`")
+	stepID := fs.String("step", "", "step ID in --plan (or live plan)")
+	baseRef := fs.String("base", "", "base git ref or commit SHA (default: step.BaseBranch or main)")
+	headRef := fs.String("head", "HEAD", "head git ref or commit SHA")
+	targetsCSV := fs.String("targets", "", "comma-separated target file paths or globs")
+	rulesCSV := fs.String("rules", "", "comma-separated expected rule IDs")
+	noExec := fs.Bool("no-exec", false, "skip working-dir build/test/custom verify commands (emits unknown with reason_code exec_disabled)")
+	challenger := fs.String("challenger", "", "optional fresh-context adversarial challenger agent")
+	challengerCmd := fs.String("challenger-cmd", "", "optional custom adversarial challenger command template")
+	challengerModel := fs.String("challenger-model", "", "optional model override for the adversarial challenger agent")
+	agentTimeout := fs.Duration("agent-timeout", migrate.DefaultAgentTimeout, "timeout for optional challenger execution")
+	jsonOut := fs.Bool("json", true, "print structured latis-verify-step/v1 JSON to stdout (false prints Markdown)")
+
+	repo, err := parseRepoFlags(fs, args)
+	if err != nil {
+		return 2, err
+	}
+	if *agentTimeout <= 0 {
+		return 2, fmt.Errorf("invalid --agent-timeout %s (must be > 0)", *agentTimeout)
+	}
+	if *noExec && (strings.TrimSpace(*challenger) != "" || strings.TrimSpace(*challengerCmd) != "") {
+		return 2, fmt.Errorf("--no-exec cannot be combined with --challenger or --challenger-cmd")
+	}
+
+	pol, err := policy.Default(*polName)
+	if err != nil {
+		return 2, err
+	}
+	pack, err := policy.ParsePack(*packName)
+	if err != nil {
+		return 2, err
+	}
+	packExplicit := false
+	rulesExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "pack":
+			packExplicit = true
+		case "rules":
+			rulesExplicit = true
+		}
+	})
+	if *planPath != "" && !packExplicit {
+		pol.Pack = ""
+	} else {
+		pol.Pack = pack
+	}
+
+	var targets []string
+	for _, tok := range strings.Split(*targetsCSV, ",") {
+		if tok = strings.TrimSpace(tok); tok != "" {
+			targets = append(targets, tok)
+		}
+	}
+	var rules []model.RuleID
+	if rulesExplicit {
+		for _, tok := range strings.Split(*rulesCSV, ",") {
+			rules = append(rules, model.RuleID(tok))
+		}
+	}
+
+	rep, err := migrate.RunVerifyStep(ctx, migrate.VerifyStepOptions{
+		RepoRoot:        repo,
+		Policy:          pol,
+		PlanPath:        *planPath,
+		StepID:          *stepID,
+		BaseRef:         *baseRef,
+		HeadRef:         *headRef,
+		Targets:         targets,
+		Rules:           rules,
+		NoExec:          *noExec,
+		Challenger:      *challenger,
+		ChallengerCmd:   *challengerCmd,
+		ChallengerModel: *challengerModel,
+		AgentTimeout:    *agentTimeout,
+	})
+	if err != nil {
+		return 2, err
+	}
+
+	if *jsonOut {
+		writeJSON(rep)
+	} else {
+		fmt.Print(migrate.RenderVerifyStepMarkdown(rep))
+	}
+	if rep.Verdict == model.VerifyVerdictPassed {
+		return 0, nil
+	}
+	return 1, nil
+}
+
+func runMCP(args []string) (int, error) {
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	repo := fs.String("repo", ".", "repository root to confine MCP tool calls")
+	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "default policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
+	packName := fs.String("pack", string(model.PackPQC), "default rule pack (pqc | hardening | all)")
+	allowExec := fs.Bool("allow-exec", false, "permit callers to opt into executing repository verify commands in latis_verify_step")
+	maxReqBytes := fs.Int("max-request-bytes", mcp.DefaultMaxRequestBytes, "maximum incoming JSON-RPC request line size in bytes")
+
+	if err := fs.Parse(args); err != nil {
+		return 2, err
+	}
+	if fs.NArg() > 0 {
+		return 2, fmt.Errorf("unexpected positional arguments to mcp: %v", fs.Args())
+	}
+	if *maxReqBytes <= 0 {
+		return 2, fmt.Errorf("invalid --max-request-bytes %d (must be > 0)", *maxReqBytes)
+	}
+	pol, err := policy.Default(*polName)
+	if err != nil {
+		return 2, err
+	}
+	pack, err := policy.ParsePack(*packName)
+	if err != nil {
+		return 2, err
+	}
+	pol.Pack = pack
+
+	srv, err := mcp.NewServer(mcp.Config{
+		RepoRoot:        *repo,
+		Policy:          pol,
+		Pack:            pack,
+		Version:         version,
+		AllowExec:       *allowExec,
+		MaxRequestBytes: *maxReqBytes,
+	})
+	if err != nil {
+		return 2, err
+	}
+	if err := srv.Serve(context.Background(), os.Stdin, os.Stdout); err != nil {
+		return 1, err
+	}
+	return 0, nil
+}

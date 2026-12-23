@@ -9,6 +9,7 @@ import (
 )
 
 func TestPolicyDecisionsByProfile(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -54,6 +55,7 @@ func TestPolicyDecisionsByProfile(t *testing.T) {
 }
 
 func TestFeedbackBoundaryParsingAndExpiry(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	ledger, err := policy.LoadFeedback(dir)
 	if err != nil {
@@ -92,9 +94,30 @@ func TestFeedbackBoundaryParsingAndExpiry(t *testing.T) {
 	if _, ok := reloaded.Lookup("latis-ok", after); ok {
 		t.Fatal("expected expired feedback entry to be ignored")
 	}
+
+	parsed, err := policy.ParseFeedback([]byte(`{"entries":[{"fingerprint":"latis-raw","rule_id":"LATIS-HARD-001","file":"nginx/site.conf","status":"false_positive","expires_at":"2027-01-01"}]}`))
+	if err != nil {
+		t.Fatalf("ParseFeedback valid JSON failed: %v", err)
+	}
+	if parsed.Version != "1" {
+		t.Fatalf("ParseFeedback default version = %q, want %q", parsed.Version, "1")
+	}
+	if _, ok := parsed.Lookup("latis-raw", before); !ok {
+		t.Fatal("expected parsed entry to match before expiry")
+	}
+	if _, ok := parsed.Lookup("latis-raw", after); ok {
+		t.Fatal("expected parsed entry to expire after expires_at")
+	}
+	if _, err := policy.ParseFeedback([]byte(`{not-json`)); err == nil {
+		t.Fatal("expected ParseFeedback to reject malformed JSON")
+	}
+	if _, err := policy.ParseFeedback([]byte(`{"entries":[{"fingerprint":"latis-bad","status":"bogus"}]}`)); err == nil {
+		t.Fatal("expected ParseFeedback to reject invalid status")
+	}
 }
 
 func TestPolicyComplianceAndEvaluators(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -168,6 +191,7 @@ func TestPolicyComplianceAndEvaluators(t *testing.T) {
 }
 
 func TestQuantumLeap2027PolicyProfile(t *testing.T) {
+	t.Parallel()
 	ql, err := policy.Default("quantum-leap-2027")
 	if err != nil {
 		t.Fatal(err)
@@ -231,6 +255,7 @@ func TestQuantumLeap2027PolicyProfile(t *testing.T) {
 }
 
 func TestOpenSSH106PolicyEvaluators(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -371,6 +396,117 @@ func TestOpenSSH106PolicyEvaluators(t *testing.T) {
 		}
 		if d := strict.EvaluateSSHPubkey(mixedLevels); d.Reason == "" || d.NISTLevel != 2 || strict.IsCompliantPosture(d.Posture) {
 			t.Fatalf("%s EvaluateSSHPubkey(%q) = %+v, want non-compliant level 2 (< required %d)", strict.Profile, mixedLevels, d, strict.MinPQCSigLevel)
+		}
+	}
+}
+
+func TestParsePackAndScopeKeys(t *testing.T) {
+	t.Parallel()
+	validCases := []struct {
+		raw  string
+		want model.PackID
+	}{
+		{"", model.PackPQC},
+		{"   ", model.PackPQC},
+		{"pqc", model.PackPQC},
+		{"PQC", model.PackPQC},
+		{"hardening", model.PackHardening},
+		{" Hardening ", model.PackHardening},
+		{"all", model.PackAll},
+		{"ALL", model.PackAll},
+	}
+	for _, tc := range validCases {
+		got, err := policy.ParsePack(tc.raw)
+		if err != nil {
+			t.Fatalf("ParsePack(%q) unexpected error: %v", tc.raw, err)
+		}
+		if got != tc.want {
+			t.Fatalf("ParsePack(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	for _, bad := range []string{"invalid", "pqc+hardening", "none", "sec"} {
+		if got, err := policy.ParsePack(bad); err == nil {
+			t.Fatalf("ParsePack(%q) = %q, want error", bad, got)
+		}
+	}
+
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pol.Pack != model.PackPQC {
+		t.Fatalf("Default().Pack = %q, want %q", pol.Pack, model.PackPQC)
+	}
+	if pol.EffectivePack() != model.PackPQC {
+		t.Fatalf("EffectivePack() = %q, want %q", pol.EffectivePack(), model.PackPQC)
+	}
+	if got := pol.AuditScopeKey(); got != string(policy.ProfileNSAHybrid2026) {
+		t.Fatalf("default PQC AuditScopeKey() = %q, want %q", got, policy.ProfileNSAHybrid2026)
+	}
+
+	pol.Pack = ""
+	if pol.EffectivePack() != model.PackPQC {
+		t.Fatalf("unset Pack EffectivePack() = %q, want %q", pol.EffectivePack(), model.PackPQC)
+	}
+	if got := pol.AuditScopeKey(); got != string(policy.ProfileNSAHybrid2026) {
+		t.Fatalf("unset Pack AuditScopeKey() = %q, want %q", got, policy.ProfileNSAHybrid2026)
+	}
+
+	pol.Pack = model.PackHardening
+	if pol.EffectivePack() != model.PackHardening {
+		t.Fatalf("hardening EffectivePack() = %q, want %q", pol.EffectivePack(), model.PackHardening)
+	}
+	if got := pol.AuditScopeKey(); got != "nsa-hybrid-2026+hardening" {
+		t.Fatalf("hardening AuditScopeKey() = %q, want %q", got, "nsa-hybrid-2026+hardening")
+	}
+
+	pol.Profile = policy.ProfileCNSA20
+	pol.Pack = model.PackAll
+	if got := pol.AuditScopeKey(); got != "cnsa-2.0+all" {
+		t.Fatalf("all AuditScopeKey() = %q, want %q", got, "cnsa-2.0+all")
+	}
+}
+
+func TestRuleCatalogPackAssignments(t *testing.T) {
+	t.Parallel()
+	catalog := policy.Rules()
+	pqcCount := 0
+	hardeningRules := map[model.RuleID]model.RuleMeta{}
+	for _, r := range catalog {
+		if !r.Pack.IsValid() {
+			t.Errorf("rule %s has invalid Pack %q", r.ID, r.Pack)
+		}
+		switch r.Pack {
+		case model.PackPQC:
+			pqcCount++
+		case model.PackHardening:
+			hardeningRules[r.ID] = r
+		default:
+			t.Errorf("rule %s has unexpected Pack %q", r.ID, r.Pack)
+		}
+	}
+	if pqcCount != 12 {
+		t.Fatalf("expected 12 PQC rules, got %d", pqcCount)
+	}
+	wantHardening := []model.RuleID{
+		policy.RuleHardeningWAF,
+		policy.RuleHardeningAccess,
+		policy.RuleHardeningAPISchema,
+		policy.RuleHardeningExposureDrift,
+		policy.RuleGateHardeningRegression,
+	}
+	if len(hardeningRules) != len(wantHardening) {
+		t.Fatalf("expected %d hardening rules, got %d", len(wantHardening), len(hardeningRules))
+	}
+	for _, id := range wantHardening {
+		meta, ok := hardeningRules[id]
+		if !ok {
+			t.Errorf("missing hardening rule %s from policy.Rules()", id)
+			continue
+		}
+		if meta.DefaultSeverity != model.SeverityError {
+			t.Errorf("hardening rule %s DefaultSeverity = %q, want %q", id, meta.DefaultSeverity, model.SeverityError)
 		}
 	}
 }

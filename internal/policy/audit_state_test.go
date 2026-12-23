@@ -1,8 +1,12 @@
 package policy_test
 
 import (
+	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,6 +15,7 @@ import (
 )
 
 func TestAuditStateLedgerRoundTripAndValidation(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	// Missing ledger loads cleanly as empty.
@@ -161,6 +166,7 @@ func TestAuditStateLedgerRoundTripAndValidation(t *testing.T) {
 }
 
 func TestAuditStateSecurityConfinementAndMetadataPreservation(t *testing.T) {
+	t.Parallel()
 	t.Run("symlink_dot_latis_dir_rejected_on_load_and_save", func(t *testing.T) {
 		repo := t.TempDir()
 		outside := t.TempDir()
@@ -322,6 +328,291 @@ func TestAuditStateSecurityConfinementAndMetadataPreservation(t *testing.T) {
 		ledger.RecordFindings([]model.Finding{{Fingerprint: "   ", File: "a.go"}}, "quantum-leap-2027", "", time.Now().UTC())
 		if len(ledger.Findings) != 0 {
 			t.Fatalf("expected blank fingerprint to be skipped by RecordFindings, got %+v", ledger.Findings)
+		}
+	})
+}
+
+func TestAuditStateSaveCompactFallbackAndSizeLimitPreservesExistingLedger(t *testing.T) {
+	t.Parallel()
+
+	const maxBytes = 16 * 1024 * 1024
+	sha := policy.ContentSHA256([]byte("package demo\n"))
+
+	t.Run("compact_fallback_keeps_51k_custom_policy_ledger_readable", func(t *testing.T) {
+		t.Parallel()
+		pol, err := policy.Default("")
+		if err != nil {
+			t.Fatalf("policy.Default: %v", err)
+		}
+		pol.Pack = model.PackHardening
+		pol.HardeningSensitivePaths = []string{"/vault"}
+		customScope := pol.AuditScopeKey()
+
+		ledger := policy.NewAuditStateLedger()
+		ledger.Policy = customScope
+		const numFiles = 51000
+		for i := range numFiles {
+			rel := fmt.Sprintf("f%05d.go", i)
+			ledger.Files[rel] = policy.AuditedFileRecord{
+				File:          rel,
+				ContentSHA256: sha,
+				Policy:        customScope,
+				Clean:         true,
+				AuditedAt:     "2026-12-19T00:00:00Z",
+			}
+		}
+
+		repo := t.TempDir()
+		if saveErr := ledger.Save(repo); saveErr != nil {
+			t.Fatalf("Save 51k custom policy ledger: %v", saveErr)
+		}
+		raw, err := os.ReadFile(policy.AuditStatePath(repo))
+		if err != nil {
+			t.Fatalf("read saved ledger: %v", err)
+		}
+		if len(raw) > maxBytes {
+			t.Fatalf("saved ledger size %d exceeds %d", len(raw), maxBytes)
+		}
+		if bytes.Contains(raw, []byte("\n  ")) {
+			t.Fatalf("expected compact JSON fallback without indentation for 51k custom policy ledger (size=%d)", len(raw))
+		}
+		loaded, err := policy.LoadAuditState(repo)
+		if err != nil {
+			t.Fatalf("LoadAuditState: %v", err)
+		}
+		if len(loaded.Files) != numFiles {
+			t.Fatalf("loaded %d files, want %d", len(loaded.Files), numFiles)
+		}
+		if !loaded.CanSkipCleanFile("f00000.go", sha, customScope) {
+			t.Fatal("expected f00000.go to remain skippable under customScope after reload")
+		}
+	})
+
+	makeOversizedLedger := func() *policy.AuditStateLedger {
+		l := policy.NewAuditStateLedger()
+		reason := strings.Repeat("x", 60*1024)
+		for i := range 300 {
+			fp := model.Fingerprint(fmt.Sprintf("latis-fp-%04d", i))
+			l.Findings[fp] = policy.AuditFindingRecord{
+				Fingerprint:    fp,
+				Status:         model.AuditNeedsValidation,
+				EvidenceSource: model.EvidenceStatic,
+				Reason:         reason,
+				UpdatedAt:      "2026-12-19T00:00:00Z",
+			}
+		}
+		return l
+	}
+
+	oversizedLedger := makeOversizedLedger()
+
+	t.Run("oversized_even_when_compact_fails_and_preserves_existing_readable_ledger", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		initial := policy.NewAuditStateLedger()
+		if err := initial.RecordFile(policy.AuditedFileRecord{
+			File:          "initial.go",
+			ContentSHA256: sha,
+			Policy:        "nsa-hybrid-2026",
+			Clean:         true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := initial.Save(repo); err != nil {
+			t.Fatalf("save initial ledger: %v", err)
+		}
+		origBytes, err := os.ReadFile(policy.AuditStatePath(repo))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		err = oversizedLedger.Save(repo)
+		if err == nil || !strings.Contains(err.Error(), "exceeds maximum allowed size") {
+			t.Fatalf("expected size-limit error, got %v", err)
+		}
+		afterBytes, readErr := os.ReadFile(policy.AuditStatePath(repo))
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if !bytes.Equal(origBytes, afterBytes) {
+			t.Fatal("existing readable ledger was modified after oversized Save failure")
+		}
+		entries, dirErr := os.ReadDir(filepath.Join(repo, ".latis"))
+		if dirErr != nil {
+			t.Fatal(dirErr)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".audit-state-") && strings.HasSuffix(e.Name(), ".tmp") {
+				t.Fatalf("unexpected leaked temp file %q after failed oversized Save", e.Name())
+			}
+		}
+		loaded, loadErr := policy.LoadAuditState(repo)
+		if loadErr != nil {
+			t.Fatalf("LoadAuditState after failed Save: %v", loadErr)
+		}
+		if !loaded.CanSkipCleanFile("initial.go", sha, "nsa-hybrid-2026") {
+			t.Fatal("expected initial.go record to remain intact")
+		}
+	})
+
+	t.Run("oversized_on_fresh_repo_does_not_create_latis_dir", func(t *testing.T) {
+		t.Parallel()
+		freshRepo := t.TempDir()
+		err := oversizedLedger.Save(freshRepo)
+		if err == nil || !strings.Contains(err.Error(), "exceeds maximum allowed size") {
+			t.Fatalf("expected size-limit error, got %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(freshRepo, ".latis")); !os.IsNotExist(statErr) {
+			t.Fatalf("expected .latis dir not to be created on oversized Save, statErr=%v", statErr)
+		}
+	})
+
+	t.Run("oversized_zero_value_ledger_leaves_receiver_unchanged", func(t *testing.T) {
+		t.Parallel()
+		freshRepo := t.TempDir()
+		oversized := &policy.AuditStateLedger{Policy: strings.Repeat("x", maxBytes+1)}
+		saveErr := oversized.Save(freshRepo)
+		if saveErr == nil || !strings.Contains(saveErr.Error(), "exceeds maximum allowed size") {
+			t.Fatalf("expected size-limit error, got %v", saveErr)
+		}
+		if oversized.Version != "" || oversized.Files != nil || oversized.Findings != nil {
+			t.Fatalf("expected failed Save not to mutate receiver fields, got version=%q files=%v findings=%v",
+				oversized.Version, oversized.Files, oversized.Findings)
+		}
+	})
+
+	t.Run("concurrent_first_save_into_fresh_repo_succeeds", func(t *testing.T) {
+		t.Parallel()
+		largePolicy := strings.Repeat("p", 512*1024)
+		for attempt := range 3 {
+			freshRepo := t.TempDir()
+			large := policy.NewAuditStateLedger()
+			large.Policy = largePolicy
+			small := policy.NewAuditStateLedger()
+			small.Policy = "nsa-hybrid-2026"
+
+			errs := make([]error, 2)
+			start := make(chan struct{})
+			var ready, wg sync.WaitGroup
+			ready.Add(2)
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				ready.Done()
+				<-start
+				errs[0] = large.Save(freshRepo)
+			}()
+			go func() {
+				defer wg.Done()
+				ready.Done()
+				<-start
+				errs[1] = small.Save(freshRepo)
+			}()
+			ready.Wait()
+			close(start)
+			wg.Wait()
+			if errs[0] != nil || errs[1] != nil {
+				t.Fatalf("attempt %d: concurrent first-save errors: large=%v small=%v", attempt, errs[0], errs[1])
+			}
+			entries, dirErr := os.ReadDir(filepath.Join(freshRepo, ".latis"))
+			if dirErr != nil {
+				t.Fatalf("attempt %d: ReadDir(.latis): %v", attempt, dirErr)
+			}
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), ".audit-state-") && strings.HasSuffix(e.Name(), ".tmp") {
+					t.Fatalf("attempt %d: leaked temp file %q", attempt, e.Name())
+				}
+			}
+			if _, loadErr := policy.LoadAuditState(freshRepo); loadErr != nil {
+				t.Fatalf("attempt %d: LoadAuditState after concurrent first-save: %v", attempt, loadErr)
+			}
+		}
+	})
+
+	t.Run("raced_path_validation_error_leaves_receiver_unchanged", func(t *testing.T) {
+		t.Parallel()
+		for _, kind := range []string{"file", "symlink_dir", "symlink_ledger"} {
+			t.Run(kind, func(t *testing.T) {
+				t.Parallel()
+				freshRepo := t.TempDir()
+				targetDir := t.TempDir()
+				targetFile := filepath.Join(t.TempDir(), "outside.json")
+				if err := os.WriteFile(targetFile, []byte("{}"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				ledger := &policy.AuditStateLedger{Policy: strings.Repeat("p", 512*1024)}
+				done := make(chan error, 1)
+				go func() {
+					done <- ledger.Save(freshRepo)
+				}()
+				latisPath := filepath.Join(freshRepo, ".latis")
+				switch kind {
+				case "file":
+					_ = os.WriteFile(latisPath, []byte("not-a-dir"), 0o600)
+				case "symlink_dir":
+					_ = os.Symlink(targetDir, latisPath)
+				case "symlink_ledger":
+					_ = os.Mkdir(latisPath, 0o750)
+					_ = os.Symlink(targetFile, filepath.Join(latisPath, "audit-state.json"))
+				}
+				saveErr := <-done
+				if saveErr == nil {
+					// If the fast save won the race before the injected entry existed,
+					// retry deterministically with the invalid entry pre-created.
+					freshRepo2 := t.TempDir()
+					latisPath2 := filepath.Join(freshRepo2, ".latis")
+					switch kind {
+					case "file":
+						if err := os.WriteFile(latisPath2, []byte("not-a-dir"), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					case "symlink_dir":
+						if err := os.Symlink(targetDir, latisPath2); err != nil {
+							t.Fatal(err)
+						}
+					case "symlink_ledger":
+						if err := os.Mkdir(latisPath2, 0o750); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Symlink(targetFile, filepath.Join(latisPath2, "audit-state.json")); err != nil {
+							t.Fatal(err)
+						}
+					}
+					ledger = &policy.AuditStateLedger{Policy: strings.Repeat("p", 512*1024)}
+					saveErr = ledger.Save(freshRepo2)
+					if saveErr == nil {
+						t.Fatalf("%s: expected Save to reject invalid path", kind)
+					}
+				}
+				if saveErr != nil && (ledger.Version != "" || ledger.Files != nil || ledger.Findings != nil) {
+					t.Fatalf("%s: expected failed Save not to mutate receiver, got version=%q files=%v findings=%v (err=%v)",
+						kind, ledger.Version, ledger.Files, ledger.Findings, saveErr)
+				}
+			})
+		}
+	})
+
+	t.Run("non_writable_dot_latis_dir_leaves_receiver_unchanged", func(t *testing.T) {
+		t.Parallel()
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses directory write permissions")
+		}
+		repo := t.TempDir()
+		latisDir := filepath.Join(repo, ".latis")
+		if err := os.Mkdir(latisDir, 0o550); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(latisDir, 0o750)
+		})
+		ledger := &policy.AuditStateLedger{}
+		saveErr := ledger.Save(repo)
+		if saveErr == nil {
+			t.Fatal("expected Save to fail on non-writable .latis directory")
+		}
+		if ledger.Version != "" || ledger.Files != nil || ledger.Findings != nil {
+			t.Fatalf("expected failed Save not to mutate receiver, got version=%q files=%v findings=%v (err=%v)",
+				ledger.Version, ledger.Files, ledger.Findings, saveErr)
 		}
 	})
 }

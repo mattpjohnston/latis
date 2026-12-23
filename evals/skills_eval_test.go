@@ -141,7 +141,7 @@ func TestSkillFrontmatterAndTokenBudgets(t *testing.T) {
 		})
 	}
 
-	for _, req := range []string{"pqc-audit", "pqc-review", "pqc-remediate"} {
+	for _, req := range []string{"pqc-audit", "pqc-review", "pqc-remediate", "hardening-remediate"} {
 		if !seenSkills[req] {
 			t.Errorf("expected required skill %q under skills/", req)
 		}
@@ -603,6 +603,129 @@ func TestSkillWorkflowScenariosEndToEnd(t *testing.T) {
 		// Dry-run must leave the repository completely clean.
 		if dirty := strings.TrimSpace(mustGit(t, repo, "status", "--porcelain")); dirty != "" {
 			t.Fatalf("latis migrate --dry-run dirtied repo:\n%s", dirty)
+		}
+	})
+
+	t.Run("hardening-remediate", func(t *testing.T) {
+		repo := initGitRepo(t)
+		writeFixtureFile(t, repo, "infra/sg.tf", `resource "aws_security_group" "admin" {
+  name = "admin"
+  ingress {
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+`)
+		writeFixtureFile(t, repo, "nginx/site.conf", `http {
+  server {
+    listen 443 ssl;
+    server_name api.example.com;
+    ssl_protocols TLSv1.3;
+    location / {
+      proxy_pass http://app:8080;
+    }
+  }
+}
+`)
+		mustGit(t, repo, "add", ".")
+		mustGit(t, repo, "commit", "-m", "unhardened baseline")
+
+		// Step 1: scan --pack hardening --fail-on-error fails on active hardening findings.
+		scanOut, scanErr, scanCode := runCLI(t, repo, "scan", ".", "--pack", "hardening", "--fail-on-error")
+		if scanCode != 1 {
+			t.Fatalf("expected latis scan --pack hardening --fail-on-error exit 1, got %d\nstdout:\n%s\nstderr:\n%s", scanCode, scanOut, scanErr)
+		}
+		var scanRes model.ScanResult
+		if err := json.Unmarshal([]byte(scanOut), &scanRes); err != nil {
+			t.Fatalf("parse hardening scan JSON: %v\n%s", err, scanOut)
+		}
+		if scanRes.Pack != model.PackHardening || len(scanRes.ActiveFindings) < 2 {
+			t.Fatalf("expected hardening pack with >= 2 findings, got pack=%q findings=%d", scanRes.Pack, len(scanRes.ActiveFindings))
+		}
+
+		// Step 2: plan --pack hardening --base main --json=false builds hardening waves.
+		planOut, planErr, planCode := runCLI(t, repo, "plan", ".", "--pack", "hardening", "--base", "main", "--json=false")
+		if planCode != 0 {
+			t.Fatalf("latis plan --pack hardening exited %d\nstderr:\n%s", planCode, planErr)
+		}
+		if !strings.Contains(planOut, "harden/w1-access-controls") || !strings.Contains(planOut, "harden/w2-edge-waf-ratelimit") {
+			t.Fatalf("expected Wave 1 and Wave 2 hardening branches in plan:\n%s", planOut)
+		}
+
+		// Step 3: migrate --pack hardening --base main --dry-run emits hardening skill briefs without mutating git.
+		migOut, migErr, migCode := runCLI(t, repo, "migrate", ".", "--pack", "hardening", "--base", "main", "--dry-run")
+		if migCode != 0 {
+			t.Fatalf("latis migrate --pack hardening --dry-run exited %d\nstdout:\n%s\nstderr:\n%s", migCode, migOut, migErr)
+		}
+		var migRep struct {
+			Pack   string `json:"pack"`
+			DryRun bool   `json:"dry_run"`
+			Steps  []struct {
+				ID            string `json:"id"`
+				PromptPreview string `json:"prompt_preview"`
+			} `json:"steps"`
+		}
+		if err := json.Unmarshal([]byte(migOut), &migRep); err != nil {
+			t.Fatalf("parse hardening migrate dry-run JSON: %v\n%s", err, migOut)
+		}
+		if migRep.Pack != "hardening" || !migRep.DryRun || len(migRep.Steps) < 2 {
+			t.Fatalf("unexpected hardening migrate dry-run report: %+v", migRep)
+		}
+		for _, s := range migRep.Steps {
+			if !strings.Contains(s.PromptPreview, "skills/hardening-remediate/SKILL.md") {
+				t.Errorf("step %q missing embedded hardening-remediate skill in prompt_preview", s.ID)
+			}
+		}
+		if dirty := strings.TrimSpace(mustGit(t, repo, "status", "--porcelain")); dirty != "" {
+			t.Fatalf("latis migrate --pack hardening --dry-run dirtied repo:\n%s", dirty)
+		}
+
+		// Step 4: diff --pack hardening fails on removing rate limiting and passes when unchanged.
+		mustGit(t, repo, "checkout", "-b", "harden/good")
+		writeFixtureFile(t, repo, "nginx/site.conf", `http {
+  limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
+  server {
+    listen 443 ssl;
+    server_name api.example.com;
+    ssl_protocols TLSv1.3;
+    location / {
+      limit_req zone=api burst=20;
+      proxy_pass http://app:8080;
+    }
+  }
+}
+`)
+		mustGit(t, repo, "commit", "-am", "add nginx rate limiting")
+		passOut, passErr, passCode := runCLI(t, repo, "diff", ".", "--range", "main..HEAD", "--pack", "hardening")
+		if passCode != 0 {
+			t.Fatalf("expected hardening upgrade diff to pass, got %d\nstdout:\n%s\nstderr:\n%s", passCode, passOut, passErr)
+		}
+
+		mustGit(t, repo, "checkout", "-b", "harden/regress")
+		writeFixtureFile(t, repo, "nginx/site.conf", `http {
+  server {
+    listen 443 ssl;
+    server_name api.example.com;
+    ssl_protocols TLSv1.3;
+    location / {
+      proxy_pass http://app:8080;
+    }
+  }
+}
+`)
+		mustGit(t, repo, "commit", "-am", "strip nginx rate limiting")
+		failOut, failErr, failCode := runCLI(t, repo, "diff", ".", "--range", "harden/good..HEAD", "--pack", "hardening")
+		if failCode == 0 {
+			t.Fatalf("expected latis diff --pack hardening to fail on removed rate limiting\nstdout:\n%s\nstderr:\n%s", failOut, failErr)
+		}
+		var diffRes model.DiffResult
+		if err := json.Unmarshal([]byte(failOut), &diffRes); err != nil {
+			t.Fatalf("parse hardening diff JSON: %v\n%s", err, failOut)
+		}
+		if diffRes.GateStatus != model.GateFail || len(diffRes.Regressions) == 0 {
+			t.Fatalf("expected FAIL with regressions, got %+v", diffRes)
 		}
 	})
 }

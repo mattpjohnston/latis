@@ -1,12 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -51,6 +51,12 @@ func run(args []string) int {
 		exitCode, err = runDiff(ctx, args[1:])
 	case "verify":
 		exitCode, err = runVerify(ctx, args[1:])
+	case "verify-step":
+		verifyStepCtx, verifyStepCancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer verifyStepCancel()
+		exitCode, err = runVerifyStep(verifyStepCtx, args[1:])
+	case "mcp":
+		exitCode, err = runMCP(args[1:])
 	case "probe":
 		exitCode, err = runProbe(ctx, args[1:])
 	case "plan":
@@ -97,12 +103,14 @@ func run(args []string) int {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, `latis: deterministic post-quantum cryptography scanner, PR downgrade gate, wire verifier, planner, and migration runner
+	fmt.Fprintln(os.Stderr, `latis: deterministic post-quantum cryptography and security hardening scanner, PR downgrade gate, wire verifier, planner, and migration runner
 
 Usage:
-  latis scan [path] [flags]      Inventory repo into CycloneDX 1.7 CBOM and SARIF 2.1.0
+  latis scan [path] [flags]      Inventory repo into CycloneDX 1.7 CBOM and SARIF 2.1.0 (--pack pqc|hardening|all)
   latis diff [path] [flags]      PR posture-delta downgrade gate (base..head)
   latis verify [flags]           Live native Go TLS 1.3 ML-KEM probe, loopback test, and rootless sshd -T
+  latis verify-step [path]       Verify an independently authored change (base..head) against immutable git objects
+  latis mcp [flags]              Run thin read-only pure-Go stdio JSON-RPC 2.0 MCP server (--allow-exec=false by default)
   latis probe [targets...]       Probe live TLS, SSH, and JWKS/OIDC endpoints (or --discover <path>) into CycloneDX 1.7 CBOM and SARIF 2.1.0
   latis plan [path] [flags]      Build dependency-ordered stacked-PR and infra remediation plan
   latis migrate [path] [flags]   Execute bounded, adversarially verified wave remediation steps
@@ -117,6 +125,7 @@ Usage:
 func runScan(ctx context.Context, args []string) (int, error) {
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
+	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | all)")
 	cbomPath := fs.String("cbom", "", "write CycloneDX 1.7 CBOM JSON to path")
 	sarifPath := fs.String("sarif", "", "write SARIF 2.1.0 JSON to path")
 	flagTests := fs.Bool("include-tests", false, "include findings in test files")
@@ -134,6 +143,11 @@ func runScan(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
+	pack, err := policy.ParsePack(*packName)
+	if err != nil {
+		return 2, err
+	}
+	pol.Pack = pack
 	pol.FlagTestFiles = *flagTests
 
 	res, err := scanner.ScanRepoWithOptions(ctx, repo, pol, scanner.ScanOptions{
@@ -151,15 +165,7 @@ func runScan(ctx context.Context, args []string) (int, error) {
 	if *jsonOut {
 		writeJSON(res)
 	} else {
-		skipNote := ""
-		if res.AuditSkipped > 0 {
-			skipNote = fmt.Sprintf(" (%d audit-skipped)", res.AuditSkipped)
-		}
-		fmt.Printf("latis scan (%s): %d files%s, %d certs, %d active findings, %d CBOM assets (%.1f ms)\n",
-			res.Policy, res.FilesScanned, skipNote, res.CertsInspected, len(res.ActiveFindings), len(res.Assets), res.ElapsedMS)
-		for _, f := range res.ActiveFindings {
-			fmt.Printf("  [%s] %s:%d (%s) %s\n", strings.ToUpper(string(f.Severity)), f.File, f.Line, f.RuleID, f.Message)
-		}
+		fmt.Print(output.RenderScanText(res))
 	}
 
 	if *failOnError {
@@ -175,10 +181,12 @@ func runScan(ctx context.Context, args []string) (int, error) {
 func runDiff(ctx context.Context, args []string) (int, error) {
 	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
+	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | all)")
 	gitRange := fs.String("range", "main..HEAD", "git range (base..head or base...head)")
 	sarifPath := fs.String("sarif", "", "write SARIF 2.1.0 JSON to path")
 	prComment := fs.String("pr-comment", "", "write zero-GHAS Markdown PR comment to path")
 	failOnCompat := fs.Bool("fail-on-compat", false, "exit 1 on cross-file runtime compatibility warnings too")
+	jsonOut := fs.Bool("json", true, "print JSON diff result to stdout (false prints human summary)")
 
 	repo, err := parseRepoFlags(fs, args)
 	if err != nil {
@@ -189,6 +197,11 @@ func runDiff(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
+	pack, err := policy.ParsePack(*packName)
+	if err != nil {
+		return 2, err
+	}
+	pol.Pack = pack
 
 	res, err := diffgate.EvaluateRange(ctx, repo, *gitRange, pol)
 	if err != nil {
@@ -198,18 +211,29 @@ func runDiff(ctx context.Context, args []string) (int, error) {
 	if *sarifPath != "" {
 		combined := append([]model.Finding{}, res.Regressions...)
 		combined = append(combined, res.CompatIssues...)
-		if err := writeSARIFArtifact(combined, *sarifPath); err != nil {
+		if err := writeSARIFArtifact(combined, *sarifPath, res.Pack); err != nil {
 			return 1, err
 		}
 	}
+	displayRes := res
+	if *failOnCompat && res.GateStatus == model.GatePass && len(res.CompatIssues) > 0 {
+		cp := *res
+		cp.GateStatus = model.GateFail
+		displayRes = &cp
+	}
+
 	if *prComment != "" {
-		md := output.RenderPRMarkdown(res)
+		md := output.RenderPRMarkdown(displayRes)
 		if err := os.WriteFile(*prComment, []byte(md), 0o600); err != nil {
 			return 1, err
 		}
 	}
 
-	writeJSON(res)
+	if *jsonOut {
+		writeJSON(res)
+	} else {
+		fmt.Print(output.RenderDiffText(displayRes))
+	}
 
 	if res.GateStatus == model.GateFail || (*failOnCompat && len(res.CompatIssues) > 0) {
 		return 1, nil
@@ -238,7 +262,11 @@ func runVerify(ctx context.Context, args []string) (int, error) {
 			if t == "" {
 				continue
 			}
-			r := verify.ProbeTLS(ctx, t, *insecure, 5*time.Second)
+			r := verify.ProbeTLSWithOptions(ctx, t, verify.ProbeTLSOptions{
+				InsecureSkipVerify:     *insecure,
+				Timeout:                5 * time.Second,
+				CheckCleartextFallback: false,
+			})
 			rep.TLSProbes = append(rep.TLSProbes, r)
 			if r.Error != "" || !r.PQCKEXActive {
 				failed = true
@@ -246,12 +274,26 @@ func runVerify(ctx context.Context, args []string) (int, error) {
 		}
 	}
 
-	if *sshConfigs != "" {
+	sshConfigsExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "sshd-config" {
+			sshConfigsExplicit = true
+		}
+	})
+
+	if sshConfigsExplicit {
+		var sshPaths []string
 		for _, p := range strings.Split(*sshConfigs, ",") {
 			p = strings.TrimSpace(p)
 			if p == "" {
 				continue
 			}
+			sshPaths = append(sshPaths, p)
+		}
+		if len(sshPaths) == 0 {
+			return 2, errors.New("empty path argument for --sshd-config")
+		}
+		for _, p := range sshPaths {
 			r := verify.SSHConfig(ctx, p)
 			rep.SSHChecks = append(rep.SSHChecks, r)
 			if r.Error != "" || !r.PQCKEXActive {
@@ -260,7 +302,7 @@ func runVerify(ctx context.Context, args []string) (int, error) {
 		}
 	}
 
-	if *loopback && *tlsTargets == "" && *sshConfigs == "" {
+	if *loopback && *tlsTargets == "" && !sshConfigsExplicit {
 		pqcRes, classicRes, err := verify.LoopbackSelfTest(ctx)
 		if err != nil {
 			return 1, err
@@ -289,6 +331,8 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 	discoverOnly := fs.Bool("discover-only", false, "print discovered endpoints without dialing the network and exit 0")
 	estateName := fs.String("name", "live-estate", "estate label written to CBOM metadata")
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
+	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | all)")
+	vantageName := fs.String("vantage", string(probe.VantageExternal), "probe network vantage (external | internal)")
 	insecure := fs.Bool("insecure", false, "skip TLS certificate chain verification for internal/self-signed targets")
 	timeout := fs.Duration("timeout", 5*time.Second, "per-endpoint dial and handshake timeout")
 	concurrency := fs.Int("concurrency", 8, "maximum concurrent live probes")
@@ -307,6 +351,12 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 	if err := fs.Parse(args[i:]); err != nil {
 		return 2, err
 	}
+	if *timeout <= 0 {
+		return 2, fmt.Errorf("invalid --timeout %s (must be > 0)", *timeout)
+	}
+	if *concurrency <= 0 {
+		return 2, fmt.Errorf("invalid --concurrency %d (must be > 0)", *concurrency)
+	}
 
 	if strings.TrimSpace(*saveAuditStateRepo) != "" {
 		if *discoverOnly {
@@ -322,6 +372,15 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
+	pack, err := policy.ParsePack(*packName)
+	if err != nil {
+		return 2, err
+	}
+	pol.Pack = pack
+	vantage := probe.Vantage(strings.ToLower(strings.TrimSpace(*vantageName)))
+	if !vantage.IsValid() {
+		return 2, fmt.Errorf("invalid --vantage %q (valid: external, internal)", *vantageName)
+	}
 
 	var discovered []probe.DiscoveredTarget
 	discRoot := *discoverPath
@@ -330,7 +389,7 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 	}
 	if discRoot != "" {
 		var discErr error
-		discovered, discErr = probe.Discover(discRoot)
+		discovered, discErr = (probe.DiscoverOptions{Pack: pack}).Discover(discRoot)
 		if discErr != nil {
 			return 1, discErr
 		}
@@ -362,7 +421,10 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 	var targets []probe.Target
 	seenTarget := map[string]bool{}
 	appendTarget := func(t probe.Target) {
-		key := t.String()
+		key := t.CanonicalKey()
+		if key == "" {
+			key = t.String()
+		}
 		if seenTarget[key] {
 			return
 		}
@@ -427,6 +489,8 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 		InsecureSkipVerify: *insecure,
 		Timeout:            *timeout,
 		Concurrency:        *concurrency,
+		Discovered:         discovered,
+		Vantage:            vantage,
 	}, pol)
 	if err != nil {
 		return 1, err
@@ -473,6 +537,7 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 func runPlan(ctx context.Context, args []string) (int, error) {
 	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
+	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | all)")
 	baseBranch := fs.String("base", "main", "base git branch for Wave 1 pull requests")
 	inputPath := fs.String("input", "", "optional JSON input from `latis scan` or `latis probe`")
 	flagTests := fs.Bool("include-tests", false, "include findings in test files when scanning a repo")
@@ -483,6 +548,16 @@ func runPlan(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
+	pack, err := policy.ParsePack(*packName)
+	if err != nil {
+		return 2, err
+	}
+	packExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "pack" {
+			packExplicit = true
+		}
+	})
 
 	var scanRes *model.ScanResult
 	if *inputPath != "" {
@@ -490,12 +565,22 @@ func runPlan(ctx context.Context, args []string) (int, error) {
 		if loadErr != nil {
 			return 1, loadErr
 		}
+		if packExplicit {
+			inputPack := loaded.Pack
+			if inputPack == "" {
+				inputPack = model.PackPQC
+			}
+			if inputPack != pack {
+				return 2, fmt.Errorf("--pack %q conflicts with --input %s (recorded pack %q); omit --pack or re-run `latis scan --pack %s`", pack, *inputPath, inputPack, pack)
+			}
+		}
 		scanRes = loaded
 	} else {
-		pol, err := policy.Default(*polName)
-		if err != nil {
-			return 2, err
+		pol, polErr := policy.Default(*polName)
+		if polErr != nil {
+			return 2, polErr
 		}
+		pol.Pack = pack
 		pol.FlagTestFiles = *flagTests
 		scanned, scanErr := scanner.ScanRepo(ctx, repo, pol)
 		if scanErr != nil {
@@ -528,6 +613,9 @@ func loadScanInput(path string) (*model.ScanResult, error) {
 		Scan *model.ScanResult `json:"scan"`
 	}
 	if err := json.Unmarshal(data, &wrapped); err == nil && wrapped.Scan != nil {
+		if wrapped.Scan.Pack != "" && !wrapped.Scan.Pack.IsValid() {
+			return nil, fmt.Errorf("plan input %s has invalid pack %q", path, wrapped.Scan.Pack)
+		}
 		return wrapped.Scan, nil
 	}
 	var direct model.ScanResult
@@ -537,12 +625,16 @@ func loadScanInput(path string) (*model.ScanResult, error) {
 	if direct.Repo == "" && direct.Policy == "" && len(direct.ActiveFindings) == 0 && len(direct.Assets) == 0 {
 		return nil, fmt.Errorf("plan input %s does not contain a Latis scan or probe report", path)
 	}
+	if direct.Pack != "" && !direct.Pack.IsValid() {
+		return nil, fmt.Errorf("plan input %s has invalid pack %q", path, direct.Pack)
+	}
 	return &direct, nil
 }
 
 func runMigrate(ctx context.Context, args []string) (int, error) {
 	fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
+	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | all)")
 	baseBranch := fs.String("base", "main", "base git branch for Wave 1 stacked branches")
 	planPath := fs.String("plan", "", "optional JSON plan from `latis plan`")
 	wave := fs.Int("wave", 0, "restrict execution to one wave (1, 2, or 3)")
@@ -552,7 +644,7 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 	maxRetries := fs.Int("max-retries", migrate.DefaultMaxRetries, "maximum retries per step before plateau stop")
 	agentTimeout := fs.Duration("agent-timeout", migrate.DefaultAgentTimeout, "per-attempt timeout for each agent invocation")
 	openPRs := fs.Bool("open-prs", false, "open pull requests with `gh pr create --base <step.BaseBranch>` only on verified steps")
-	installGate := fs.Bool("install-gate", false, "install the Latis PR downgrade gate via `latis init` on branch pqc/install-gate")
+	installGate := fs.Bool("install-gate", false, "install the Latis PR downgrade gate via latis init on pack-aware branch (pqc/install-gate, harden/install-gate, or security/install-gate)")
 	agent := fs.String("agent", "auto", "agent runner (auto | claude | codex | opencode | agy | pi | byok | openai | anthropic)")
 	agentCmd := fs.String("agent-cmd", "", "custom agent command template (placeholders: {prompt_file}, {prompt}, {repo}, {step}, {wave}, {branch}, {base}, {model})")
 	modelName := fs.String("model", "", "optional model override for the agent runner or BYOK API")
@@ -561,32 +653,92 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 	challengerModel := fs.String("challenger-model", "", "optional model override for the adversarial challenger agent")
 	promptFile := fs.String("prompt-file", "", "optional Markdown prompt override layered after .latis/prompts/remediate.md")
 	reportPath := fs.String("report", "", "write full structured JSON migration report to path")
+	eventsFmt := fs.String("events", "", "optional structured event stream format (ndjson)")
+	eventsFile := fs.String("events-file", "", "optional path to write structured NDJSON events")
 	jsonOut := fs.Bool("json", true, "print structured JSON report to stdout (false prints Markdown)")
 
+	earlyNDJSONStderr := detectNDJSONStderrMode(fs, args)
+	var flagBuf bytes.Buffer
+	if earlyNDJSONStderr {
+		fs.SetOutput(&flagBuf)
+	}
 	repo, err := parseRepoFlags(fs, args)
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			if earlyNDJSONStderr {
+				_, _ = os.Stderr.Write(flagBuf.Bytes())
+			}
+			return 0, flag.ErrHelp
+		}
+		if earlyNDJSONStderr {
+			emitCLIErrorEvent(nil, "migrate", err)
+			return 2, nil
+		}
 		return 2, err
 	}
 
+	if valErr := validateReportAndEventsPaths(*reportPath, *eventsFile); valErr != nil {
+		if earlyNDJSONStderr {
+			emitCLIErrorEvent(nil, "migrate", valErr)
+			return 2, nil
+		}
+		return 2, valErr
+	}
+
+	progress, emitter, ndjsonStderr, closeEvents, err := configureEventOutput(*eventsFmt, *eventsFile, *dryRun)
+	if err != nil {
+		if earlyNDJSONStderr {
+			emitCLIErrorEvent(nil, "migrate", err)
+			return 2, nil
+		}
+		return 2, err
+	}
+	defer closeEvents()
+
+	failValidation := func(valErr error) (int, error) {
+		if ndjsonStderr || emitter != nil {
+			emitCLIErrorEvent(emitter, "migrate", valErr)
+		}
+		if ndjsonStderr {
+			return 2, nil
+		}
+		return 2, valErr
+	}
+
 	if *wave < 0 || *wave > 3 {
-		return 2, fmt.Errorf("invalid --wave %d (valid: 1, 2, 3)", *wave)
+		return failValidation(fmt.Errorf("invalid --wave %d (valid: 1, 2, 3)", *wave))
 	}
 	if *maxRetries < 0 {
-		return 2, fmt.Errorf("invalid --max-retries %d (must be >= 0)", *maxRetries)
+		return failValidation(fmt.Errorf("invalid --max-retries %d (must be >= 0)", *maxRetries))
 	}
 	if *agentTimeout <= 0 {
-		return 2, fmt.Errorf("invalid --agent-timeout %s (must be > 0)", *agentTimeout)
+		return failValidation(fmt.Errorf("invalid --agent-timeout %s (must be > 0)", *agentTimeout))
 	}
 	if strings.TrimSpace(*challenger) != "" && strings.TrimSpace(*challengerCmd) != "" {
-		return 2, fmt.Errorf("--challenger and --challenger-cmd are mutually exclusive")
+		return failValidation(fmt.Errorf("--challenger and --challenger-cmd are mutually exclusive"))
 	}
 	if strings.TrimSpace(*challengerModel) != "" && strings.TrimSpace(*challenger) == "" && strings.TrimSpace(*challengerCmd) == "" {
-		return 2, fmt.Errorf("--challenger-model requires --challenger or --challenger-cmd")
+		return failValidation(fmt.Errorf("--challenger-model requires --challenger or --challenger-cmd"))
 	}
 
 	pol, err := policy.Default(*polName)
 	if err != nil {
-		return 2, err
+		return failValidation(err)
+	}
+	pack, err := policy.ParsePack(*packName)
+	if err != nil {
+		return failValidation(err)
+	}
+	packExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "pack" {
+			packExplicit = true
+		}
+	})
+	if *planPath != "" && !packExplicit {
+		pol.Pack = ""
+	} else {
+		pol.Pack = pack
 	}
 
 	var targets []string
@@ -594,11 +746,6 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 		if tok = strings.TrimSpace(tok); tok != "" {
 			targets = append(targets, tok)
 		}
-	}
-
-	var progress io.Writer
-	if !*dryRun {
-		progress = os.Stderr
 	}
 
 	rep, err := migrate.Run(ctx, migrate.Options{
@@ -621,21 +768,15 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 		ChallengerCmd:   *challengerCmd,
 		ChallengerModel: *challengerModel,
 		PromptFile:      *promptFile,
+		ReportPath:      *reportPath,
 		Progress:        progress,
+		Emitter:         emitter,
 	})
 	if err != nil {
+		if ndjsonStderr {
+			return 1, nil
+		}
 		return 1, err
-	}
-
-	if *reportPath != "" {
-		b, marshalErr := json.MarshalIndent(rep, "", "  ")
-		if marshalErr != nil {
-			return 1, fmt.Errorf("marshal migration report: %w", marshalErr)
-		}
-		b = append(b, '\n')
-		if writeErr := os.WriteFile(*reportPath, b, 0o600); writeErr != nil {
-			return 1, writeErr
-		}
 	}
 
 	if *jsonOut {
@@ -653,13 +794,27 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 func runInit(args []string) (int, error) {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	target := fs.String("target", "all", "adapter target ("+strings.Join(adapters.ValidTargets, " | ")+")")
+	packName := fs.String("pack", string(model.PackPQC), "rule pack for generated CI gates (pqc | hardening | all)")
+	releaseVersion := fs.String("release-version", "", "optional Latis release version pinned in generated CI workflows (e.g. 0.3.0-rc.1)")
+	hooks := fs.Bool("hooks", false, "write opt-in passive verification hook (.latis/hooks/pre-commit-verify.sh) and MCP config snippet (never overwrites existing .mcp.json)")
 
 	repo, err := parseRepoFlags(fs, args)
 	if err != nil {
 		return 2, err
 	}
+	pack, err := policy.ParsePack(*packName)
+	if err != nil {
+		return 2, err
+	}
+	if _, verErr := adapters.NormalizeReleaseVersion(*releaseVersion); verErr != nil {
+		return 2, verErr
+	}
 
-	written, err := adapters.Init(repo, *target)
+	written, err := adapters.InitWithOptions(repo, *target, adapters.InitOptions{
+		Pack:           string(pack),
+		ReleaseVersion: *releaseVersion,
+		Hooks:          *hooks,
+	})
 	if err != nil {
 		return 1, err
 	}
@@ -767,8 +922,12 @@ func runAudit(args []string) (int, error) {
 		if *jsonOut {
 			writeJSON(sum)
 		} else {
+			polLabel := sum.Policy
+			if polLabel == "" {
+				polLabel = "no ledger"
+			}
 			fmt.Printf("latis audit (%s): %d files (%d clean, %d skippable), %d findings (%d confirmed, %d needs_validation, %d rejected)\n",
-				sum.Policy, sum.TotalFiles, sum.CleanFiles, sum.SkippableFiles, sum.TotalFindings, sum.Confirmed, sum.NeedsValidation, sum.Rejected)
+				polLabel, sum.TotalFiles, sum.CleanFiles, sum.SkippableFiles, sum.TotalFindings, sum.Confirmed, sum.NeedsValidation, sum.Rejected)
 		}
 		return 0, nil
 
@@ -893,6 +1052,7 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		stateDir := fs.String("state-dir", fleet.DefaultStateDir, "directory for resumable checkpoint, CBOMs, SARIFs, and DuckDB estate SQL")
 		resume := fs.Bool("resume", false, "resume from existing checkpoint in --state-dir, skipping unchanged completed repos")
 		polName := fs.String("policy", "", "default policy profile (overrides manifest default; per-repo manifest policy takes precedence)")
+		packName := fs.String("pack", "", "default rule pack (pqc | hardening | all; overrides manifest default; per-repo manifest pack takes precedence)")
 		baseBranch := fs.String("base", "", "default base git branch (defaults to manifest base_branch or \"main\")")
 		includeTests := fs.Bool("include-tests", false, "include findings in test files")
 		useAuditState := fs.Bool("use-audit-state", false, "skip unchanged clean non-asset files recorded in each repo's .latis/audit-state.json")
@@ -900,6 +1060,7 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		discoverEndpoints := fs.Bool("discover", true, "run zero-config endpoint discovery per repo")
 		probeLive := fs.Bool("probe-live", false, "dial discovered live TLS/SSH/JWKS endpoints per repo")
 		probeInsecure := fs.Bool("probe-insecure", false, "skip TLS cert verification when --probe-live is set")
+		probeVantageName := fs.String("probe-vantage", string(probe.VantageExternal), "live probe network vantage (external | internal)")
 		probeTimeout := fs.Duration("probe-timeout", 5*time.Second, "per-endpoint dial timeout when --probe-live is set")
 		probeConcurrency := fs.Int("probe-concurrency", 8, "concurrent live probes per repo when --probe-live is set")
 		doMigrate := fs.Bool("migrate", false, "execute wave-budgeted autonomous remediation across candidate repositories")
@@ -911,7 +1072,7 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		maxRetries := fs.Int("max-retries", migrate.DefaultMaxRetries, "maximum retries per migration step before plateau stop")
 		agentTimeout := fs.Duration("agent-timeout", migrate.DefaultAgentTimeout, "per-attempt timeout for each agent invocation")
 		openPRs := fs.Bool("open-prs", false, "open pull requests with gh pr create on verified migration steps")
-		installGate := fs.Bool("install-gate", false, "install the Latis PR downgrade gate on pqc/install-gate per migrated repo")
+		installGate := fs.Bool("install-gate", false, "install the Latis PR downgrade gate on pack-aware branch (pqc/install-gate, harden/install-gate, or security/install-gate) per migrated repo")
 		agent := fs.String("agent", "auto", "agent runner (auto | claude | codex | opencode | agy | pi | byok | openai | anthropic)")
 		agentCmd := fs.String("agent-cmd", "", "custom agent command template (placeholders: {prompt_file}, {prompt}, {repo}, {step}, {wave}, {branch}, {base}, {model})")
 		modelName := fs.String("model", "", "optional model override for the agent runner or BYOK API")
@@ -921,54 +1082,112 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		promptFile := fs.String("prompt-file", "", "optional Markdown prompt override layered on each migrated repo")
 		failFast := fs.Bool("fail-fast", false, "stop processing remaining repos after the first failed or plateaued repo")
 		reportPath := fs.String("report", "", "write full structured JSON fleet report to path")
+		eventsFmt := fs.String("events", "", "optional structured event stream format (ndjson)")
+		eventsFile := fs.String("events-file", "", "optional path to write structured NDJSON events")
 		jsonOut := fs.Bool("json", true, "print structured JSON fleet report to stdout (false prints Markdown)")
 
+		earlyNDJSONStderr := detectNDJSONStderrMode(fs, args[1:])
+		var flagBuf bytes.Buffer
+		if earlyNDJSONStderr {
+			fs.SetOutput(&flagBuf)
+		}
 		if err := fs.Parse(args[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				if earlyNDJSONStderr {
+					_, _ = os.Stderr.Write(flagBuf.Bytes())
+				}
+				return 0, flag.ErrHelp
+			}
+			if earlyNDJSONStderr {
+				emitCLIErrorEvent(nil, "fleet", err)
+				return 2, nil
+			}
 			return 2, err
 		}
+
+		if valErr := validateReportAndEventsPaths(*reportPath, *eventsFile); valErr != nil {
+			if earlyNDJSONStderr {
+				emitCLIErrorEvent(nil, "fleet", valErr)
+				return 2, nil
+			}
+			return 2, valErr
+		}
+
+		progress, emitter, ndjsonStderr, closeEvents, err := configureEventOutput(*eventsFmt, *eventsFile, *dryRun)
+		if err != nil {
+			if earlyNDJSONStderr {
+				emitCLIErrorEvent(nil, "fleet", err)
+				return 2, nil
+			}
+			return 2, err
+		}
+		defer closeEvents()
+
+		failValidation := func(valErr error) (int, error) {
+			if ndjsonStderr || emitter != nil {
+				emitCLIErrorEvent(emitter, "fleet", valErr)
+			}
+			if ndjsonStderr {
+				return 2, nil
+			}
+			return 2, valErr
+		}
+
 		if fs.NArg() > 0 {
-			return 2, fmt.Errorf("unexpected positional arguments to fleet run: %v", fs.Args())
+			return failValidation(fmt.Errorf("unexpected positional arguments to fleet run: %v", fs.Args()))
 		}
 		if *maxWave < 0 || *maxWave > 3 {
-			return 2, fmt.Errorf("invalid --max-wave %d (valid: 0..3)", *maxWave)
+			return failValidation(fmt.Errorf("invalid --max-wave %d (valid: 0..3)", *maxWave))
 		}
 		if *maxRepos < 0 || *maxSteps < 0 || *maxOpenPRs < 0 {
-			return 2, fmt.Errorf("--max-repos, --max-steps, and --max-open-prs must be >= 0")
+			return failValidation(fmt.Errorf("--max-repos, --max-steps, and --max-open-prs must be >= 0"))
 		}
 		if *maxRetries < 0 {
-			return 2, fmt.Errorf("invalid --max-retries %d (must be >= 0)", *maxRetries)
+			return failValidation(fmt.Errorf("invalid --max-retries %d (must be >= 0)", *maxRetries))
 		}
 		if *agentTimeout <= 0 {
-			return 2, fmt.Errorf("invalid --agent-timeout %s (must be > 0)", *agentTimeout)
+			return failValidation(fmt.Errorf("invalid --agent-timeout %s (must be > 0)", *agentTimeout))
 		}
 		if *probeTimeout <= 0 {
-			return 2, fmt.Errorf("invalid --probe-timeout %s (must be > 0)", *probeTimeout)
+			return failValidation(fmt.Errorf("invalid --probe-timeout %s (must be > 0)", *probeTimeout))
 		}
 		if *probeConcurrency <= 0 {
-			return 2, fmt.Errorf("invalid --probe-concurrency %d (must be > 0)", *probeConcurrency)
+			return failValidation(fmt.Errorf("invalid --probe-concurrency %d (must be > 0)", *probeConcurrency))
 		}
 		if *probeLive && !*discoverEndpoints {
-			return 2, fmt.Errorf("--probe-live requires --discover=true")
+			return failValidation(fmt.Errorf("--probe-live requires --discover=true"))
 		}
 		if *probeInsecure && !*probeLive {
-			return 2, fmt.Errorf("--probe-insecure requires --probe-live")
+			return failValidation(fmt.Errorf("--probe-insecure requires --probe-live"))
+		}
+		probeVantage := probe.Vantage(strings.ToLower(strings.TrimSpace(*probeVantageName)))
+		if !probeVantage.IsValid() {
+			return failValidation(fmt.Errorf("invalid --probe-vantage %q (valid: external, internal)", *probeVantageName))
 		}
 		if (*openPRs || *installGate) && !*doMigrate {
-			return 2, fmt.Errorf("--open-prs and --install-gate require --migrate")
+			return failValidation(fmt.Errorf("--open-prs and --install-gate require --migrate"))
 		}
 		if strings.TrimSpace(*polName) != "" {
-			if _, err := policy.Default(*polName); err != nil {
-				return 2, err
+			if _, polErr := policy.Default(*polName); polErr != nil {
+				return failValidation(polErr)
+			}
+		}
+		var pack model.PackID
+		if strings.TrimSpace(*packName) != "" {
+			var packErr error
+			pack, packErr = policy.ParsePack(*packName)
+			if packErr != nil {
+				return failValidation(packErr)
 			}
 		}
 		if strings.TrimSpace(*challenger) != "" && strings.TrimSpace(*challengerCmd) != "" {
-			return 2, fmt.Errorf("--challenger and --challenger-cmd are mutually exclusive")
+			return failValidation(fmt.Errorf("--challenger and --challenger-cmd are mutually exclusive"))
 		}
 		if strings.TrimSpace(*challengerModel) != "" && strings.TrimSpace(*challenger) == "" && strings.TrimSpace(*challengerCmd) == "" {
-			return 2, fmt.Errorf("--challenger-model requires --challenger or --challenger-cmd")
+			return failValidation(fmt.Errorf("--challenger-model requires --challenger or --challenger-cmd"))
 		}
 		if *saveAuditState && *doMigrate && !*dryRun {
-			return 2, fmt.Errorf("--save-audit-state cannot be combined with non-dry-run --migrate")
+			return failValidation(fmt.Errorf("--save-audit-state cannot be combined with non-dry-run --migrate"))
 		}
 
 		var repoPaths []string
@@ -978,18 +1197,13 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 			}
 		}
 		if strings.TrimSpace(*manifestPath) == "" && strings.TrimSpace(*reposDir) == "" && len(repoPaths) == 0 {
-			return 2, fmt.Errorf("fleet run requires at least one of --manifest, --repos-dir, or --repos")
+			return failValidation(fmt.Errorf("fleet run requires at least one of --manifest, --repos-dir, or --repos"))
 		}
 		var tags []string
 		for _, tok := range strings.Split(*tagsCSV, ",") {
 			if tok = strings.TrimSpace(tok); tok != "" {
 				tags = append(tags, tok)
 			}
-		}
-
-		var progress io.Writer
-		if !*dryRun {
-			progress = os.Stderr
 		}
 
 		rep, err := fleet.Run(ctx, fleet.Options{
@@ -1001,6 +1215,7 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 			StateDir:          *stateDir,
 			Resume:            *resume,
 			PolicyName:        *polName,
+			Pack:              pack,
 			BaseBranch:        *baseBranch,
 			IncludeTests:      *includeTests,
 			UseAuditState:     *useAuditState,
@@ -1008,6 +1223,7 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 			DiscoverEndpoints: *discoverEndpoints,
 			ProbeLive:         *probeLive,
 			ProbeInsecure:     *probeInsecure,
+			ProbeVantage:      probeVantage,
 			ProbeTimeout:      *probeTimeout,
 			ProbeConcurrency:  *probeConcurrency,
 			Migrate:           *doMigrate,
@@ -1029,23 +1245,17 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 			ChallengerCmd:   *challengerCmd,
 			ChallengerModel: *challengerModel,
 			PromptFile:      *promptFile,
+			ReportPath:      *reportPath,
 			FailFast:        *failFast,
 			Version:         version,
 			Progress:        progress,
+			Emitter:         emitter,
 		})
 		if err != nil {
+			if ndjsonStderr {
+				return 1, nil
+			}
 			return 1, err
-		}
-
-		if *reportPath != "" {
-			b, marshalErr := json.MarshalIndent(rep, "", "  ")
-			if marshalErr != nil {
-				return 1, fmt.Errorf("marshal fleet report: %w", marshalErr)
-			}
-			b = append(b, '\n')
-			if writeErr := os.WriteFile(*reportPath, b, 0o600); writeErr != nil {
-				return 1, writeErr
-			}
 		}
 
 		if *jsonOut {
@@ -1121,15 +1331,15 @@ func writeScanArtifacts(res *model.ScanResult, cbomPath, sarifPath string) error
 		}
 	}
 	if sarifPath != "" {
-		if err := writeSARIFArtifact(res.ActiveFindings, sarifPath); err != nil {
+		if err := writeSARIFArtifact(res.ActiveFindings, sarifPath, res.Pack); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func writeSARIFArtifact(findings []model.Finding, sarifPath string) error {
-	b, err := output.RenderSARIF(findings, version)
+func writeSARIFArtifact(findings []model.Finding, sarifPath string, pack model.PackID) error {
+	b, err := output.RenderSARIFForPack(findings, version, pack)
 	if err != nil {
 		return err
 	}

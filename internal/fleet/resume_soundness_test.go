@@ -23,9 +23,8 @@ const (
 	rsFixedSSH   = "KexAlgorithms mlkem768x25519-sha256\nHostKeyAlgorithms ecdsa-sha2-nistp384\nPubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n"
 )
 
-func installDupRefusingGH(t *testing.T) string {
+func installDupRefusingGH(t *testing.T, root string) string {
 	t.Helper()
-	binDir := t.TempDir()
 	openedFile := filepath.Join(t.TempDir(), "opened-prs")
 	script := fmt.Sprintf(`#!/bin/sh
 head=""
@@ -43,10 +42,7 @@ echo "$key" >> %q
 n=$(wc -l < %q | tr -d ' ')
 echo "https://github.com/example/fleet/pull/$n"
 `, openedFile, openedFile, openedFile, openedFile)
-	if err := os.WriteFile(filepath.Join(binDir, "gh"), []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	registerFleetGHHook(t, root, script)
 	return openedFile
 }
 
@@ -494,7 +490,7 @@ func TestFleetNonResumePreservesPRTrackerAndOpenPRBudget(t *testing.T) {
 	t.Run("rerun_without_resume_enforces_max_open_prs", func(t *testing.T) {
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
-		openedFile := installDupRefusingGH(t)
+		openedFile := installDupRefusingGH(t, root)
 		repoA := initGitRepo(t, filepath.Join(root, "a-svc"), map[string]string{"nginx/site.conf": rsWeakNginx})
 		repoB := initGitRepo(t, filepath.Join(root, "b-svc"), map[string]string{"nginx/site.conf": rsWeakNginx})
 
@@ -642,7 +638,7 @@ func TestFleetResumeReverifiesResetRemediationBranch(t *testing.T) {
 	t.Run("completed_repo_opened_pr_branch_reset", func(t *testing.T) {
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
-		installFakeGH(t)
+		installFakeGH(t, root)
 		repo := initGitRepo(t, filepath.Join(root, "open-svc"), map[string]string{
 			"nginx/site.conf": rsWeakNginx,
 		})

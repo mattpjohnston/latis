@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/mattpjohnston/latis/internal/model"
@@ -23,52 +24,64 @@ const (
 	ProfileCNSA20 ProfileName = "cnsa-2.0"
 )
 
-// Policy owns every cryptographic threshold and rule decision so scanners stay data-driven.
+// Policy owns every cryptographic and hardening threshold and rule decision so scanners stay data-driven.
 type Policy struct {
-	Profile                 ProfileName
-	FlagTestFiles           bool
-	MinRSABits              int
-	MinPQCSigLevel          int
-	MinPQCKEMLevel          int
-	MinGoMinor              int // Go 1.<MinGoMinor>
-	MinOpenSSLMinor         int // OpenSSL 3.<MinOpenSSLMinor>
-	MinAlpineMinor          int // Alpine 3.<MinAlpineMinor>
-	MinOpenSSHMajor         int // OpenSSH <MinOpenSSHMajor>.<MinOpenSSHMinor> for 10.6+ features
-	MinOpenSSHMinor         int
-	MinNodeMajor            int
-	MinNodeMLDSAMinor       int // Node 24.<MinNodeMLDSAMinor>
-	MinJoseMajor            int
-	MinJoseMinor            int
-	MinRustlsMinor          int
-	MinRustlsPatch          int
-	AllowClassicalStopgap   bool
-	AllowSntrupFallback     bool
-	AllowBareEd25519HostKey bool
-	WarnNilGoCurvePrefs     bool
-	RequireSSHPubkeyPinning bool
-	ElevateAuthFindings     bool
-	TLSFlightWarnBytes      int
-	TLSFlightHighRiskBytes  int
+	Profile                    ProfileName
+	Pack                       model.PackID
+	FlagTestFiles              bool
+	MinRSABits                 int
+	MinPQCSigLevel             int
+	MinPQCKEMLevel             int
+	MinGoMinor                 int // Go 1.<MinGoMinor>
+	MinOpenSSLMinor            int // OpenSSL 3.<MinOpenSSLMinor>
+	MinAlpineMinor             int // Alpine 3.<MinAlpineMinor>
+	MinOpenSSHMajor            int // OpenSSH <MinOpenSSHMajor>.<MinOpenSSHMinor> for 10.6+ features
+	MinOpenSSHMinor            int
+	MinNodeMajor               int
+	MinNodeMLDSAMinor          int // Node 24.<MinNodeMLDSAMinor>
+	MinJoseMajor               int
+	MinJoseMinor               int
+	MinRustlsMinor             int
+	MinRustlsPatch             int
+	AllowClassicalStopgap      bool
+	AllowSntrupFallback        bool
+	AllowBareEd25519HostKey    bool
+	WarnNilGoCurvePrefs        bool
+	RequireSSHPubkeyPinning    bool
+	ElevateAuthFindings        bool
+	TLSFlightWarnBytes         int
+	TLSFlightHighRiskBytes     int
+	HardeningSensitivePorts    []int
+	HardeningSensitivePaths    []string
+	HardeningJWTSensitivePaths []string
+	HardeningBroadIPv4MinBits  int
+	HardeningBroadIPv6MinBits  int
 }
 
 // Default returns the canonical Policy for a named profile.
 func Default(name string) (Policy, error) {
 	base := Policy{
-		MinRSABits:              3072,
-		MinGoMinor:              24,
-		MinOpenSSLMinor:         5,
-		MinAlpineMinor:          22,
-		MinOpenSSHMajor:         10,
-		MinOpenSSHMinor:         6,
-		MinNodeMajor:            24,
-		MinNodeMLDSAMinor:       7,
-		MinJoseMajor:            6,
-		MinJoseMinor:            1,
-		MinRustlsMinor:          23,
-		MinRustlsPatch:          27,
-		RequireSSHPubkeyPinning: true,
-		TLSFlightWarnBytes:      4096,
-		TLSFlightHighRiskBytes:  10000,
+		Pack:                       model.PackPQC,
+		MinRSABits:                 3072,
+		MinGoMinor:                 24,
+		MinOpenSSLMinor:            5,
+		MinAlpineMinor:             22,
+		MinOpenSSHMajor:            10,
+		MinOpenSSHMinor:            6,
+		MinNodeMajor:               24,
+		MinNodeMLDSAMinor:          7,
+		MinJoseMajor:               6,
+		MinJoseMinor:               1,
+		MinRustlsMinor:             23,
+		MinRustlsPatch:             27,
+		RequireSSHPubkeyPinning:    true,
+		TLSFlightWarnBytes:         4096,
+		TLSFlightHighRiskBytes:     10000,
+		HardeningSensitivePorts:    slices.Clone(defaultHardeningSensitivePorts),
+		HardeningSensitivePaths:    slices.Clone(defaultHardeningSensitivePaths),
+		HardeningJWTSensitivePaths: slices.Clone(defaultHardeningJWTSensitivePaths),
+		HardeningBroadIPv4MinBits:  defaultHardeningBroadIPv4MinBits,
+		HardeningBroadIPv6MinBits:  defaultHardeningBroadIPv6MinBits,
 	}
 
 	switch ProfileName(strings.ToLower(strings.TrimSpace(name))) {
@@ -103,6 +116,48 @@ func Default(name string) (Policy, error) {
 	default:
 		return Policy{}, fmt.Errorf("unknown policy profile %q (valid: %s, %s, %s)", name, ProfileNSAHybrid2026, ProfileQuantumLeap2027, ProfileCNSA20)
 	}
+}
+
+// ParsePack parses a CLI or config pack identifier into a canonical model.PackID.
+// An empty string defaults to model.PackPQC.
+func ParsePack(raw string) (model.PackID, error) {
+	switch model.PackID(strings.ToLower(strings.TrimSpace(raw))) {
+	case "", model.PackPQC:
+		return model.PackPQC, nil
+	case model.PackHardening:
+		return model.PackHardening, nil
+	case model.PackAll:
+		return model.PackAll, nil
+	default:
+		return "", fmt.Errorf("unknown rule pack %q (valid: %s, %s, %s)", raw, model.PackPQC, model.PackHardening, model.PackAll)
+	}
+}
+
+// EffectivePack returns p.Pack when valid, defaulting to model.PackPQC when unset or invalid.
+func (p Policy) EffectivePack() model.PackID {
+	if p.Pack == "" || !p.Pack.IsValid() {
+		return model.PackPQC
+	}
+	return p.Pack
+}
+
+// AuditScopeKey returns the audit-state scope key for this policy and pack.
+// Default PQC scans use the bare profile name for backwards compatibility,
+// non-default packs qualify the key with "+<pack>", and non-default
+// hardening thresholds append a canonical config digest so clean-file skips
+// never collide across threshold overrides.
+func (p Policy) AuditScopeKey() string {
+	pack := p.EffectivePack()
+	if pack == model.PackPQC {
+		return string(p.Profile)
+	}
+	base := string(p.Profile) + "+" + string(pack)
+	if pack.Includes(model.PackHardening) {
+		if cfgDigest := p.hardeningAuditConfigDigest(); cfgDigest != "" {
+			return base + "+cfg-" + cfgDigest
+		}
+	}
+	return base
 }
 
 // Decision captures a pure cryptographic policy evaluation result.

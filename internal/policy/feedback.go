@@ -38,6 +38,26 @@ func LedgerPath(repoRoot string) string {
 	return filepath.Join(repoRoot, ".latis", "feedback.json")
 }
 
+// ParseFeedback decodes and validates raw .latis/feedback.json bytes at the boundary.
+func ParseFeedback(data []byte) (*FeedbackLedger, error) {
+	var ledger FeedbackLedger
+	if err := json.Unmarshal(data, &ledger); err != nil {
+		return nil, fmt.Errorf("parse feedback ledger: %w", err)
+	}
+	if ledger.Version == "" {
+		ledger.Version = "1"
+	}
+	if ledger.Entries == nil {
+		ledger.Entries = []FeedbackEntry{}
+	}
+	for i := range ledger.Entries {
+		if err := validateAndParseEntry(&ledger.Entries[i]); err != nil {
+			return nil, fmt.Errorf("feedback ledger entry %d (%s): %w", i, ledger.Entries[i].Fingerprint, err)
+		}
+	}
+	return &ledger, nil
+}
+
 // LoadFeedback reads and validates .latis/feedback.json at the boundary.
 // Missing files return an empty ledger.
 func LoadFeedback(repoRoot string) (*FeedbackLedger, error) {
@@ -49,19 +69,11 @@ func LoadFeedback(repoRoot string) (*FeedbackLedger, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read feedback ledger: %w", err)
 	}
-	var ledger FeedbackLedger
-	if err := json.Unmarshal(data, &ledger); err != nil {
-		return nil, fmt.Errorf("parse feedback ledger %s: %w", p, err)
+	ledger, err := ParseFeedback(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", p, err)
 	}
-	if ledger.Version == "" {
-		ledger.Version = "1"
-	}
-	for i := range ledger.Entries {
-		if err := validateAndParseEntry(&ledger.Entries[i]); err != nil {
-			return nil, fmt.Errorf("feedback ledger entry %d (%s): %w", i, ledger.Entries[i].Fingerprint, err)
-		}
-	}
-	return &ledger, nil
+	return ledger, nil
 }
 
 // Save writes the feedback ledger atomically to .latis/feedback.json.

@@ -21,6 +21,7 @@ func writeDiscoverFixture(t *testing.T, root, rel, content string) {
 }
 
 func TestDiscoverAllExtractorsAndNormalization(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 
 	// 1. Nginx
@@ -371,6 +372,7 @@ ListenAddress 203.0.113.51:2225
 }
 
 func TestDiscoverCyclicYAMLAliasesDoNotOverflow(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 
 	// Generic self-referential YAML anchor across YAML extractors (Envoy, Traefik, K8s, CFN).
@@ -460,6 +462,7 @@ Resources:
 }
 
 func TestDiscoverRejectsLinkLocalAndMulticastIPs(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 
 	// Nginx
@@ -586,6 +589,7 @@ ListenAddress 203.0.113.48
 }
 
 func TestDiscoverTraefikTOMLHygiene(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 
 	// Cargo.toml and pyproject.toml must be ignored even if they contain a rule key.

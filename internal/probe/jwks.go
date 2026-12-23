@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.yaml.in/yaml/v3"
@@ -30,14 +31,17 @@ const (
 )
 
 var blockedSSRFPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),      // "this network" (routes to loopback on Linux)
-	netip.MustParsePrefix("100.64.0.0/10"),  // CGNAT / Alibaba IMDS 100.100.100.200
-	netip.MustParsePrefix("192.0.0.0/24"),   // IETF protocol assignments
-	netip.MustParsePrefix("198.18.0.0/15"),  // benchmarking
-	netip.MustParsePrefix("240.0.0.0/4"),    // reserved / broadcast
-	netip.MustParsePrefix("64:ff9b::/96"),   // NAT64 well-known prefix
-	netip.MustParsePrefix("64:ff9b:1::/48"), // NAT64 local-use prefix
-	netip.MustParsePrefix("2002::/16"),      // 6to4
+	netip.MustParsePrefix("0.0.0.0/8"),       // "this network" (routes to loopback on Linux)
+	netip.MustParsePrefix("100.64.0.0/10"),   // CGNAT / Alibaba IMDS 100.100.100.200
+	netip.MustParsePrefix("192.0.0.0/24"),    // IETF protocol assignments
+	netip.MustParsePrefix("198.18.0.0/15"),   // benchmarking
+	netip.MustParsePrefix("240.0.0.0/4"),     // reserved / broadcast
+	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 well-known prefix
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 local-use prefix
+	netip.MustParsePrefix("::ffff:0:0:0/96"), // SIIT IPv4-translated addresses (RFC 2765)
+	netip.MustParsePrefix("::/96"),           // deprecated IPv4-compatible IPv6
+	netip.MustParsePrefix("2001::/32"),       // Teredo tunneling (RFC 4380)
+	netip.MustParsePrefix("2002::/16"),       // 6to4
 }
 
 // JWKSKeySummary captures one public signing key discovered from a live JWKS endpoint.
@@ -58,6 +62,9 @@ type JWKSKeySummary struct {
 type JWKSProbeResult struct {
 	Target               string           `json:"target"`
 	URL                  string           `json:"url"`
+	TCPConnected         bool             `json:"tcp_connected,omitempty"`
+	DialedRemoteAddr     string           `json:"dialed_remote_addr,omitempty"`
+	ProbeIncomplete      bool             `json:"probe_incomplete,omitempty"`
 	Issuer               string           `json:"issuer,omitempty"`
 	JWKSURI              string           `json:"jwks_uri,omitempty"`
 	SupportedSigningAlgs []string         `json:"supported_signing_algs,omitempty"`
@@ -150,8 +157,22 @@ func parseJWKSOrOIDCTarget(kind TargetKind, raw, rest string) (Target, error) {
 func isBlockedIMDSHostname(host string) bool {
 	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	switch h {
-	case "metadata.google.internal", "metadata.goog", "instance-data",
-		"metadata.azure.internal", "metadata.azure.com", "169.254.169.254":
+	case "metadata", "metadata.google.internal", "metadata.goog",
+		"instance-data", "instance-data.ec2.internal", "metadata.ec2.internal",
+		"metadata.azure.internal", "metadata.azure.com", "metadata.nic.internal",
+		"169.254.169.254":
+		return true
+	}
+	if strings.HasSuffix(h, ".metadata.google.internal") ||
+		strings.HasSuffix(h, ".metadata.goog") ||
+		strings.HasSuffix(h, ".metadata.azure.com") ||
+		strings.HasSuffix(h, ".metadata.azure.internal") ||
+		strings.HasSuffix(h, ".instance-data.ec2.internal") ||
+		strings.HasSuffix(h, ".metadata.ec2.internal") {
+		return true
+	}
+	if (strings.HasPrefix(h, "instance-data.") || strings.HasPrefix(h, "metadata.")) &&
+		(strings.HasSuffix(h, ".ec2.internal") || strings.HasSuffix(h, ".compute.internal")) {
 		return true
 	}
 	return false
@@ -181,7 +202,7 @@ func isDisallowedSSRFIP(ip net.IP, allowLoopback bool) bool {
 }
 
 func isExplicitLoopbackHost(host string) bool {
-	h := strings.ToLower(strings.TrimSpace(host))
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	if h == "localhost" {
 		return true
 	}
@@ -191,11 +212,30 @@ func isExplicitLoopbackHost(host string) bool {
 	return false
 }
 
+func sameLoopbackHost(initialHost, candidateHost string) bool {
+	initNorm := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(initialHost), "."))
+	candNorm := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(candidateHost), "."))
+	if initNorm == "" || candNorm == "" {
+		return false
+	}
+	if initIP, err1 := netip.ParseAddr(initNorm); err1 == nil {
+		candIP, err2 := netip.ParseAddr(candNorm)
+		if err2 != nil {
+			return false
+		}
+		return initIP.WithZone("").Unmap() == candIP.WithZone("").Unmap()
+	}
+	return initNorm == candNorm
+}
+
 // JWKS fetches and evaluates a live JWKS or OIDC discovery endpoint over HTTPS.
-func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Duration, pol policy.Policy) JWKSProbeResult {
+func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Duration, pol policy.Policy) (res JWKSProbeResult) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	start := time.Now()
 	endpointURL := "https://" + target.Addr
-	res := JWKSProbeResult{
+	res = JWKSProbeResult{
 		Target: target.String(),
 		URL:    endpointURL,
 	}
@@ -209,6 +249,12 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 		res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 		return res
 	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		res.ProbeIncomplete = true
+		res.Error = ctxErr.Error()
+		res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
+		return res
+	}
 	initialPort := parsedEndpoint.Port()
 	if initialPort == "" {
 		initialPort = "443"
@@ -216,6 +262,27 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 	initialHost := parsedEndpoint.Hostname()
 	allowLoopback := isExplicitLoopbackHost(initialHost)
 	baseDialer := &net.Dialer{Timeout: timeout}
+
+	var (
+		dialMu           sync.Mutex
+		tcpConnected     bool
+		dialedRemoteAddr string
+	)
+	recordDialedConn := func(c net.Conn) {
+		if c == nil {
+			return
+		}
+		remote := ""
+		if ra := c.RemoteAddr(); ra != nil {
+			remote = ra.String()
+		}
+		dialMu.Lock()
+		tcpConnected = true
+		if dialedRemoteAddr == "" && remote != "" {
+			dialedRemoteAddr = remote
+		}
+		dialMu.Unlock()
+	}
 
 	tr := &http.Transport{
 		DisableKeepAlives: true,
@@ -231,13 +298,17 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 			if isBlockedIMDSHostname(host) {
 				return nil, fmt.Errorf("refusing connection to blocked metadata host %q", host)
 			}
-			// Lock loopback access strictly to the initial explicit target's port so redirects or jwks_uri cannot pivot.
-			loopbackOK := allowLoopback && port == initialPort
+			// Lock loopback access strictly to the initial explicit target's host and port so redirects or jwks_uri cannot pivot.
+			loopbackOK := allowLoopback && port == initialPort && sameLoopbackHost(initialHost, host)
 			if ip := net.ParseIP(host); ip != nil {
 				if isDisallowedSSRFIP(ip, loopbackOK) {
 					return nil, fmt.Errorf("refusing connection to disallowed IP %s", ip.String())
 				}
-				return baseDialer.DialContext(dialCtx, network, net.JoinHostPort(ip.String(), port))
+				c, dialErr := baseDialer.DialContext(dialCtx, network, net.JoinHostPort(ip.String(), port))
+				if dialErr == nil {
+					recordDialedConn(c)
+				}
+				return c, dialErr
 			}
 			ips, lookupErr := net.DefaultResolver.LookupIPAddr(dialCtx, host)
 			if lookupErr != nil {
@@ -255,14 +326,28 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 			for _, ipAddr := range ips {
 				c, dialErr := baseDialer.DialContext(dialCtx, network, net.JoinHostPort(ipAddr.IP.String(), port))
 				if dialErr == nil {
+					recordDialedConn(c)
 					return c, nil
 				}
 				lastErr = dialErr
+				if dialCtx.Err() != nil {
+					break
+				}
 			}
 			return nil, lastErr
 		},
 	}
-	defer tr.CloseIdleConnections()
+	defer func() {
+		tr.CloseIdleConnections()
+		dialMu.Lock()
+		res.TCPConnected = tcpConnected
+		res.DialedRemoteAddr = dialedRemoteAddr
+		dialMu.Unlock()
+		if res.Error != "" && ctx.Err() != nil {
+			res.ProbeIncomplete = true
+		}
+		res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
+	}()
 
 	client := &http.Client{
 		Timeout:   timeout,
@@ -281,10 +366,13 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 		},
 	}
 
+	reqDeadlineFromParent := deadlineFromParentCtx(ctx, timeout)
 	body, err := fetchJWKSBytes(ctx, client, endpointURL)
 	if err != nil {
+		if isJWKSFetchInterrupted(ctx, err, reqDeadlineFromParent) {
+			res.ProbeIncomplete = true
+		}
 		res.Error = err.Error()
-		res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 		return res
 	}
 
@@ -293,7 +381,6 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 		var disc oidcDiscoveryDoc
 		if unmarshalErr := json.Unmarshal(body, &disc); unmarshalErr != nil {
 			res.Error = fmt.Sprintf("parse OIDC discovery JSON: %v", unmarshalErr)
-			res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 			return res
 		}
 		res.Issuer = strings.TrimSpace(disc.Issuer)
@@ -301,19 +388,20 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 		res.SupportedSigningAlgs = disc.IDTokenSigningAlgValuesSupported
 		if res.JWKSURI == "" {
 			res.Error = "OIDC discovery document missing jwks_uri"
-			res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 			return res
 		}
 		jwksURL, parseErr := validateJWKSFollowURL(res.JWKSURI)
 		if parseErr != nil {
 			res.Error = parseErr.Error()
-			res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 			return res
 		}
+		reqDeadlineFromParent = deadlineFromParentCtx(ctx, timeout)
 		jwksBody, err = fetchJWKSBytes(ctx, client, jwksURL)
 		if err != nil {
+			if isJWKSFetchInterrupted(ctx, err, reqDeadlineFromParent) {
+				res.ProbeIncomplete = true
+			}
 			res.Error = fmt.Sprintf("fetch jwks_uri %s: %v", jwksURL, err)
-			res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 			return res
 		}
 	}
@@ -321,7 +409,6 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 	var doc jwksDocument
 	if err := json.Unmarshal(jwksBody, &doc); err != nil {
 		res.Error = fmt.Sprintf("parse JWKS JSON: %v", err)
-		res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 		return res
 	}
 
@@ -335,18 +422,19 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 			jwksURL, parseErr := validateJWKSFollowURL(res.JWKSURI)
 			if parseErr != nil {
 				res.Error = parseErr.Error()
-				res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 				return res
 			}
+			reqDeadlineFromParent = deadlineFromParentCtx(ctx, timeout)
 			fetched, fetchErr := fetchJWKSBytes(ctx, client, jwksURL)
 			if fetchErr != nil {
+				if isJWKSFetchInterrupted(ctx, fetchErr, reqDeadlineFromParent) {
+					res.ProbeIncomplete = true
+				}
 				res.Error = fmt.Sprintf("fetch jwks_uri %s: %v", jwksURL, fetchErr)
-				res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 				return res
 			}
 			if unmarshalErr := json.Unmarshal(fetched, &doc); unmarshalErr != nil {
 				res.Error = fmt.Sprintf("parse JWKS JSON from %s: %v", jwksURL, unmarshalErr)
-				res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 				return res
 			}
 		}
@@ -354,7 +442,6 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 
 	if len(doc.Keys) == 0 && len(res.SupportedSigningAlgs) == 0 {
 		res.Error = "JWKS document contains no keys"
-		res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 		return res
 	}
 
@@ -374,7 +461,6 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 		}
 	}
 
-	res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
 	return res
 }
 
@@ -387,6 +473,16 @@ func validateJWKSFollowURL(raw string) (string, error) {
 		return "", fmt.Errorf("refusing jwks_uri targeting metadata host %q", u.Hostname())
 	}
 	return u.String(), nil
+}
+
+func isJWKSFetchInterrupted(ctx context.Context, err error, reqDeadlineFromParent bool) bool {
+	if err == nil {
+		return false
+	}
+	if isParentContextError(ctx, err) {
+		return true
+	}
+	return (isNetTimeoutError(err) || errors.Is(err, context.DeadlineExceeded)) && (reqDeadlineFromParent || ctx.Err() != nil)
 }
 
 func fetchJWKSBytes(ctx context.Context, client *http.Client, rawURL string) ([]byte, error) {
@@ -407,6 +503,9 @@ func fetchJWKSBytes(ctx context.Context, client *http.Client, rawURL string) ([]
 	data, err := io.ReadAll(limited)
 	if err != nil {
 		return nil, err
+	}
+	if len(data) == 0 && ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	if len(data) > maxJWKSBodyBytes {
 		return nil, fmt.Errorf("response from %s exceeds %d byte limit", rawURL, maxJWKSBodyBytes)

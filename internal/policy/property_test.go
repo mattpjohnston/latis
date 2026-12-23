@@ -32,6 +32,7 @@ func mustPolicy(t *testing.T, profile policy.ProfileName) policy.Policy {
 }
 
 func TestPropertyPolicyStrictnessMonotonicity(t *testing.T) {
+	t.Parallel()
 	cnsa := mustPolicy(t, policy.ProfileCNSA20)
 	ql27 := mustPolicy(t, policy.ProfileQuantumLeap2027)
 	nsa26 := mustPolicy(t, policy.ProfileNSAHybrid2026)
@@ -107,6 +108,7 @@ func TestPropertyPolicyStrictnessMonotonicity(t *testing.T) {
 }
 
 func TestPropertyRSABitSizeMonotonicity(t *testing.T) {
+	t.Parallel()
 	profiles := []policy.ProfileName{
 		policy.ProfileNSAHybrid2026,
 		policy.ProfileQuantumLeap2027,
@@ -136,6 +138,7 @@ func TestPropertyRSABitSizeMonotonicity(t *testing.T) {
 }
 
 func TestPropertyPQCLevelMonotonicity(t *testing.T) {
+	t.Parallel()
 	profiles := []policy.ProfileName{
 		policy.ProfileNSAHybrid2026,
 		policy.ProfileQuantumLeap2027,
@@ -173,6 +176,7 @@ func TestPropertyPQCLevelMonotonicity(t *testing.T) {
 }
 
 func TestPropertyFingerprintInvariants(t *testing.T) {
+	t.Parallel()
 	prop := func(ruleID, relPath, key string) bool {
 		fp1 := policy.Fingerprint(model.RuleID(ruleID), relPath, key)
 		fp2 := policy.Fingerprint(model.RuleID(ruleID), relPath, key)

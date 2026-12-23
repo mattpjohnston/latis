@@ -21,9 +21,8 @@ import (
 // installStatefulGH installs a fake `gh` CLI that tracks PR lifecycle state (OPEN, MERGED, CLOSED)
 // per (repo cwd, head branch), refusing duplicate `gh pr create` only while an OPEN PR exists for
 // that branch, matching real GitHub CLI behavior.
-func installStatefulGH(t *testing.T) (prsFile, callsFile string) {
+func installStatefulGH(t *testing.T, root string) (prsFile, callsFile string) {
 	t.Helper()
-	binDir := t.TempDir()
 	dbDir := t.TempDir()
 	prsFile = filepath.Join(dbDir, "prs.db")
 	callsFile = filepath.Join(dbDir, "gh-calls.log")
@@ -44,10 +43,7 @@ n=$(( $(wc -l < %q | tr -d ' ') + 1 ))
 echo "$n|$key|OPEN" >> %q
 echo "https://github.com/example/fleet/pull/$n"
 `, callsFile, prsFile, prsFile, prsFile, prsFile)
-	if err := os.WriteFile(filepath.Join(binDir, "gh"), []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	registerFleetGHHook(t, root, script)
 	return prsFile, callsFile
 }
 
@@ -124,11 +120,11 @@ func fixAllNginxRunner(name string, calls *int, mu *sync.Mutex) migrate.AgentRun
 // W1: After a tracked PR is merged or closed on GitHub (or when another repo shares the same
 // repo_id under a different repo_path), latis must open a real new PR instead of reusing the
 // stale URL without calling gh pr create.
-func TestFleetW1MergedAndClosedPROpensNewPR(t *testing.T) {
+func TestFleetMergedAndClosedPROpensNewPR(t *testing.T) {
 	t.Run("merged_pr_branch_deleted_opens_new_pr_across_passes", func(t *testing.T) {
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
-		prsFile, _ := installStatefulGH(t)
+		prsFile, _ := installStatefulGH(t, root)
 		repo := initGitRepo(t, filepath.Join(root, "r"), map[string]string{
 			"nginx/site.conf": rsWeakNginx,
 		})
@@ -216,7 +212,7 @@ func TestFleetW1MergedAndClosedPROpensNewPR(t *testing.T) {
 	t.Run("merged_pr_branch_kept_opens_new_pr_across_passes", func(t *testing.T) {
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
-		prsFile, _ := installStatefulGH(t)
+		prsFile, _ := installStatefulGH(t, root)
 		repo := initGitRepo(t, filepath.Join(root, "r"), map[string]string{
 			"nginx/site.conf": rsWeakNginx,
 		})
@@ -273,7 +269,7 @@ func TestFleetW1MergedAndClosedPROpensNewPR(t *testing.T) {
 	t.Run("closed_pr_opens_new_pr", func(t *testing.T) {
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
-		prsFile, _ := installStatefulGH(t)
+		prsFile, _ := installStatefulGH(t, root)
 		repo := initGitRepo(t, filepath.Join(root, "r"), map[string]string{
 			"nginx/site.conf": rsWeakNginx,
 		})
@@ -326,7 +322,7 @@ func TestFleetW1MergedAndClosedPROpensNewPR(t *testing.T) {
 	t.Run("same_repo_id_different_repo_path_opens_distinct_pr", func(t *testing.T) {
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
-		prsFile, _ := installStatefulGH(t)
+		prsFile, _ := installStatefulGH(t, root)
 		repoX := initGitRepo(t, filepath.Join(root, "x", "svc"), map[string]string{
 			"nginx/site.conf": rsWeakNginx,
 		})
@@ -374,11 +370,11 @@ func TestFleetW1MergedAndClosedPROpensNewPR(t *testing.T) {
 
 // W2: After an upgrade, a new --include-tests flag, or a removed waiver, --resume --open-prs
 // must never keep a stale PR that the current scanner/policy rejects or did not verify.
-func TestFleetW2StaleOpenPRNotKeptAfterInputOrToolChange(t *testing.T) {
+func TestFleetStaleOpenPRNotKeptAfterInputOrToolChange(t *testing.T) {
 	t.Run("upgrade_rejects_unverified_legacy_pr", func(t *testing.T) {
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
-		_, _ = installStatefulGH(t)
+		_, _ = installStatefulGH(t, root)
 		repo := initGitRepo(t, filepath.Join(root, "r"), map[string]string{
 			"ssh_config": "Host *\n    KexAlgorithms curve25519-sha256\n",
 		})
@@ -486,7 +482,7 @@ func TestFleetW2StaleOpenPRNotKeptAfterInputOrToolChange(t *testing.T) {
 	t.Run("include_tests_added_updates_open_pr", func(t *testing.T) {
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
-		prsFile, _ := installStatefulGH(t)
+		prsFile, _ := installStatefulGH(t, root)
 		repo := initGitRepo(t, filepath.Join(root, "r"), map[string]string{
 			"nginx/site.conf":       rsWeakNginx,
 			"tests/nginx/edge.conf": rsWeakNginx,
@@ -555,7 +551,7 @@ func TestFleetW2StaleOpenPRNotKeptAfterInputOrToolChange(t *testing.T) {
 	t.Run("waiver_removed_updates_open_pr", func(t *testing.T) {
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
-		prsFile, _ := installStatefulGH(t)
+		prsFile, _ := installStatefulGH(t, root)
 		repo := initGitRepo(t, filepath.Join(root, "r"), map[string]string{
 			"nginx/site.conf":  rsWeakNginx,
 			"nginx/admin.conf": rsWeakNginx,
@@ -652,13 +648,13 @@ func TestFleetW2StaleOpenPRNotKeptAfterInputOrToolChange(t *testing.T) {
 
 // W3: A step that plateaus on a new main commit must remain RepoPlateau across pass 2, pass 3,
 // and pass 4 --resume (never trusting the stale commit verified against an older main).
-func TestFleetW3PlateauNeverTurnsGreenOnThirdResume(t *testing.T) {
+func TestFleetPlateauNeverTurnsGreenOnRepeatedResume(t *testing.T) {
 	runPlateauCase := func(t *testing.T, openPRs bool) {
 		t.Helper()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
 		if openPRs {
-			_, _ = installStatefulGH(t)
+			_, _ = installStatefulGH(t, root)
 		}
 		repo := initGitRepo(t, filepath.Join(root, "r"), map[string]string{
 			"nginx/site.conf": rsWeakNginx,
@@ -730,10 +726,10 @@ func TestFleetW3PlateauNeverTurnsGreenOnThirdResume(t *testing.T) {
 
 // W6 guard 1: Compare-and-swap --force-with-lease must refuse to overwrite a reviewer's commit
 // pushed to origin on the open PR branch. Replacing the lease with plain --force must fail this test.
-func TestFleetW6LeaseProtectsReviewerCommitOnOrigin(t *testing.T) {
+func TestFleetLeaseProtectsReviewerCommitOnOrigin(t *testing.T) {
 	root := t.TempDir()
 	stateDir := filepath.Join(root, "state")
-	_, _ = installStatefulGH(t)
+	_, _ = installStatefulGH(t, root)
 	repo := initGitRepo(t, filepath.Join(root, "r"), map[string]string{
 		"nginx/site.conf": rsWeakNginx,
 	})
@@ -793,12 +789,12 @@ func TestFleetW6LeaseProtectsReviewerCommitOnOrigin(t *testing.T) {
 
 // W6 guard 2: Trusting a tracked PR commit requires that the step's current base branch is an
 // ancestor of the PR's CommitSHA. Deleting the gitIsAncestor check must fail this test.
-func TestFleetW6BaseAncestorCheckRejectsOrphanPRCommit(t *testing.T) {
+func TestFleetBaseAncestorCheckRejectsOrphanPRCommit(t *testing.T) {
 	runOrphanCase := func(t *testing.T, initialStatus fleet.RepoStatus) {
 		t.Helper()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
-		_, _ = installStatefulGH(t)
+		_, _ = installStatefulGH(t, root)
 		repo := initGitRepo(t, filepath.Join(root, "r"), map[string]string{
 			"nginx/site.conf": rsWeakNginx,
 		})
@@ -835,6 +831,7 @@ func TestFleetW6BaseAncestorCheckRejectsOrphanPRCommit(t *testing.T) {
 		prKey := fleet.PRKey("r", "w2-tls-proxy")
 		pr := ckpt.PRs[prKey]
 		pr.CommitSHA = orphanSHA
+		pr.OriginCommitSHA = orphanSHA
 		pr.VerifiedTreeSHA = verifiedTree
 		ckpt.PRs[prKey] = pr
 		if saveErr := ckpt.Save(stateDir); saveErr != nil {
@@ -879,7 +876,7 @@ func TestFleetW6BaseAncestorCheckRejectsOrphanPRCommit(t *testing.T) {
 
 // W5 (rest of F1) and V5 timeout precision: symlinks into skipped directories, >2 MiB files edited
 // with identical byte length, and sub-millisecond vs second probe timeouts must invalidate cache.
-func TestFleetW5AndV5ResidualSoundness(t *testing.T) {
+func TestFleetResumeSymlinkLargeFileAndTimeoutSoundness(t *testing.T) {
 	t.Run("symlink_into_skipped_dir_invalidates_cache", func(t *testing.T) {
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
@@ -922,8 +919,55 @@ func TestFleetW5AndV5ResidualSoundness(t *testing.T) {
 			t.Fatalf("pass 2: %v", err)
 		}
 		rc2 := findRepoCheckpoint(t, rep2.Repos, "r")
+		if rc2.ResumedFromCache {
+			t.Fatalf("symlink target edit inside build/ must invalidate resume cache, got cached=%v scan=%+v",
+				rc2.ResumedFromCache, rc2.Scan)
+		}
+	})
+
+	t.Run("symlink_into_in_tree_dir_invalidates_cache_and_rescans", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		repo := initGitRepo(t, filepath.Join(root, "r"), map[string]string{
+			"ssh_config":       "Include ssh.d/*\nHost *\n    KexAlgorithms mlkem768x25519-sha256\n",
+			"shared/site.conf": "KexAlgorithms mlkem768x25519-sha256\n",
+		})
+		if mkErr := os.MkdirAll(filepath.Join(repo, "ssh.d"), 0o750); mkErr != nil {
+			t.Fatal(mkErr)
+		}
+		if symErr := os.Symlink("../shared/site.conf", filepath.Join(repo, "ssh.d", "10-site.conf")); symErr != nil {
+			t.Fatal(symErr)
+		}
+		mustGit(t, repo, "add", "-A")
+		mustGit(t, repo, "commit", "-qm", "add in-tree symlink")
+
+		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths: []string{repo},
+			StateDir:  stateDir,
+			Now:       fixedClock(1),
+		})
+		if err != nil {
+			t.Fatalf("pass 1: %v", err)
+		}
+		if rc1 := findRepoCheckpoint(t, rep1.Repos, "r"); rc1.Scan == nil || rc1.Scan.ActiveFindings != 0 {
+			t.Fatalf("pass 1 expected 0 findings, got %+v", rc1.Scan)
+		}
+
+		// Mutate symlink target inside shared/ directory.
+		writeRepoFile(t, repo, "shared/site.conf", "KexAlgorithms diffie-hellman-group14-sha1\n")
+
+		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths: []string{repo},
+			StateDir:  stateDir,
+			Resume:    true,
+			Now:       fixedClock(2),
+		})
+		if err != nil {
+			t.Fatalf("pass 2: %v", err)
+		}
+		rc2 := findRepoCheckpoint(t, rep2.Repos, "r")
 		if rc2.ResumedFromCache || rc2.Scan == nil || rc2.Scan.ErrorFindings != 1 {
-			t.Fatalf("symlink target edit inside build/ must invalidate cache and find 1 error, got cached=%v scan=%+v",
+			t.Fatalf("symlink target edit inside shared/ must invalidate cache and find 1 error, got cached=%v scan=%+v",
 				rc2.ResumedFromCache, rc2.Scan)
 		}
 	})

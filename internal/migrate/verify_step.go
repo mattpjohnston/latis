@@ -1,0 +1,631 @@
+package migrate
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/mattpjohnston/latis/internal/gitutil"
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/plan"
+	"github.com/mattpjohnston/latis/internal/policy"
+)
+
+// VerifyStepSchemaVersion identifies the versioned JSON contract of latis verify-step.
+const VerifyStepSchemaVersion = "latis-verify-step/v1"
+
+// VerifyStepOptions configures standalone verification of an independently authored change.
+type VerifyStepOptions struct {
+	RepoRoot        string
+	Policy          policy.Policy
+	PlanPath        string
+	StepID          string
+	BaseRef         string
+	HeadRef         string
+	Targets         []string
+	Rules           []model.RuleID
+	NoExec          bool
+	Challenger      string
+	ChallengerCmd   string
+	ChallengerModel string
+	AgentTimeout    time.Duration
+
+	// Optional dependency hooks for hermetic testing. Nil uses standard OS defaults.
+	ChallengerRunner AgentRunner
+	LookPath         func(file string) (string, error)
+	Getenv           func(key string) string
+}
+
+// VerifyStepReport is the structured result emitted by RunVerifyStep and latis verify-step.
+type VerifyStepReport struct {
+	SchemaVersion string              `json:"schema_version"`
+	Verdict       model.VerifyVerdict `json:"verdict"`
+	ExecutionMode string              `json:"execution_mode"`
+	Policy        string              `json:"policy"`
+	Pack          model.PackID        `json:"pack"`
+	Repo          string              `json:"repo"`
+	BaseRef       string              `json:"base_ref"`
+	HeadRef       string              `json:"head_ref"`
+	BaseSHA       string              `json:"base_sha"`
+	HeadCommitSHA string              `json:"head_commit_sha"`
+	HeadTreeSHA   string              `json:"head_tree_sha"`
+	StepID        string              `json:"step_id,omitempty"`
+	ChangedFiles  []string            `json:"changed_files"`
+	Checks        []CheckResult       `json:"checks"`
+	Challenger    *ChallengerResult   `json:"challenger,omitempty"`
+	ElapsedMS     float64             `json:"elapsed_ms"`
+}
+
+// RunVerifyStep verifies base..head inside repoRoot using the exact immutable-object
+// checks enforced by latis migrate without requiring migration orchestration.
+// When NoExec is true, working-directory build/test/custom/probe commands are skipped
+// and emitted as unknown checks with reason_code exec_disabled.
+func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepReport, error) {
+	start := time.Now()
+
+	hasChallenger := opts.ChallengerRunner != nil || strings.TrimSpace(opts.Challenger) != "" || strings.TrimSpace(opts.ChallengerCmd) != ""
+	if opts.NoExec && hasChallenger {
+		return nil, errors.New("--no-exec cannot be combined with --challenger")
+	}
+	if strings.TrimSpace(opts.Challenger) != "" && strings.TrimSpace(opts.ChallengerCmd) != "" {
+		return nil, errors.New("--challenger and --challenger-cmd are mutually exclusive")
+	}
+	if strings.TrimSpace(opts.ChallengerModel) != "" && !hasChallenger {
+		return nil, errors.New("--challenger-model requires --challenger or --challenger-cmd")
+	}
+	if len(opts.Rules) > 0 {
+		validRules, ruleErr := validateCanonicalRuleIDs(opts.Rules)
+		if ruleErr != nil {
+			return nil, ruleErr
+		}
+		opts.Rules = validRules
+	}
+
+	if strings.TrimSpace(opts.RepoRoot) == "" {
+		opts.RepoRoot = "."
+	}
+	absRepo, err := filepath.Abs(opts.RepoRoot)
+	if err != nil {
+		return nil, fmt.Errorf("resolve repo root: %w", err)
+	}
+	opts.RepoRoot = absRepo
+
+	if opts.Policy.Pack != "" && !opts.Policy.Pack.IsValid() {
+		return nil, fmt.Errorf("invalid policy pack %q", opts.Policy.Pack)
+	}
+	if opts.Policy.Profile == "" {
+		pack := opts.Policy.Pack
+		pol, polErr := policy.Default("")
+		if polErr != nil {
+			return nil, polErr
+		}
+		pol.Pack = pack
+		opts.Policy = pol
+	}
+
+	baseRef := strings.TrimSpace(opts.BaseRef)
+	headRef := strings.TrimSpace(opts.HeadRef)
+	if headRef == "" {
+		headRef = "HEAD"
+	}
+
+	var step plan.Step
+	hasStep := false
+	var loadedPlan *plan.Plan
+	var deferredLiveStepLookup bool
+	if opts.PlanPath != "" {
+		migOpts := Options{
+			RepoRoot:   opts.RepoRoot,
+			Policy:     opts.Policy,
+			BaseBranch: baseRef,
+			PlanPath:   opts.PlanPath,
+		}
+		if migOpts.BaseBranch == "" {
+			migOpts.BaseBranch = "main"
+		}
+		remPlan, _, planErr := loadOrBuildPlan(ctx, migOpts)
+		if planErr != nil {
+			return nil, planErr
+		}
+		resolvedPack, packErr := reconcilePolicyPackWithPlan(opts.Policy.Pack, remPlan)
+		if packErr != nil {
+			return nil, packErr
+		}
+		opts.Policy.Pack = resolvedPack
+		loadedPlan = remPlan
+		switch {
+		case opts.StepID != "":
+			filtered, filtErr := filterPlanSteps(remPlan.Steps, 0, opts.StepID, nil)
+			if filtErr != nil {
+				return nil, filtErr
+			}
+			step = filtered[0]
+			hasStep = true
+		case len(remPlan.Steps) == 1:
+			step = remPlan.Steps[0]
+			hasStep = true
+		default:
+			return nil, fmt.Errorf("--plan %s contains %d steps; pass --step <id>", opts.PlanPath, len(remPlan.Steps))
+		}
+		if baseRef == "" && strings.TrimSpace(step.BaseBranch) != "" {
+			baseRef = step.BaseBranch
+		}
+		if baseRef == "" && strings.TrimSpace(remPlan.BaseBranch) != "" {
+			baseRef = remPlan.BaseBranch
+		}
+	} else if opts.StepID != "" {
+		deferredLiveStepLookup = true
+	}
+	if baseRef == "" {
+		baseRef = "main"
+	}
+	if err = validateGitRefArg("base ref", baseRef); err != nil {
+		return nil, err
+	}
+	if err = validateGitRefArg("head ref", headRef); err != nil {
+		return nil, err
+	}
+
+	// Peel annotated tags (e.g. v0.3.0-rc.1) to underlying commit SHAs for stable identities.
+	baseSHA, err := gitRevParse(ctx, opts.RepoRoot, baseRef+"^{commit}")
+	if err != nil {
+		return nil, fmt.Errorf("resolve base ref %q: %w", baseRef, err)
+	}
+	headCommitSHA, err := gitRevParse(ctx, opts.RepoRoot, headRef+"^{commit}")
+	if err != nil {
+		return nil, fmt.Errorf("resolve head ref %q: %w", headRef, err)
+	}
+	headTreeSHA, err := gitRevParse(ctx, opts.RepoRoot, headCommitSHA+"^{tree}")
+	if err != nil {
+		return nil, fmt.Errorf("resolve head tree for %q: %w", headRef, err)
+	}
+
+	// For live-plan lookups (no --plan JSON), build the plan against baseSHA in a detached
+	// temp worktree so steps already fixed on headRef do not disappear from the plan.
+	if deferredLiveStepLookup {
+		baseWT, mkErr := os.MkdirTemp("", "latis-verify-base-wt-*")
+		if mkErr != nil {
+			return nil, fmt.Errorf("create temp base worktree dir: %w", mkErr)
+		}
+		baseDir := filepath.Join(baseWT, "checkout")
+		defer func() {
+			gitRemoveWorktree(context.Background(), opts.RepoRoot, baseDir)
+			_ = os.RemoveAll(baseWT)
+		}()
+		if _, wtErr := runGit(ctx, opts.RepoRoot, "worktree", "add", "--detach", baseDir, baseSHA); wtErr != nil {
+			return nil, fmt.Errorf("checkout detached base worktree at %s: %w", gitutil.ShortSHA(baseSHA), wtErr)
+		}
+		remPlan, _, planErr := loadOrBuildPlan(ctx, Options{
+			RepoRoot:   baseDir,
+			Policy:     opts.Policy,
+			BaseBranch: baseRef,
+		})
+		if planErr != nil {
+			return nil, planErr
+		}
+		filtered, filtErr := filterPlanSteps(remPlan.Steps, 0, opts.StepID, nil)
+		if filtErr != nil {
+			return nil, filtErr
+		}
+		step = filtered[0]
+		hasStep = true
+	}
+
+	changes, err := gitDiffNameStatus(ctx, opts.RepoRoot, baseSHA, headCommitSHA)
+	if err != nil {
+		return nil, err
+	}
+	if !hasStep {
+		step = plan.Step{
+			ID:         "verify-step",
+			BaseBranch: baseRef,
+			Rules:      opts.Rules,
+		}
+		if len(opts.Targets) > 0 {
+			step.Files = resolveTargetPatternsForChanges(ctx, opts.RepoRoot, baseSHA, headCommitSHA, changes, opts.Targets)
+		} else {
+			for _, ch := range changes {
+				if !strings.HasPrefix(ch.Status, "D") {
+					step.Files = append(step.Files, filepath.ToSlash(ch.Path))
+				}
+			}
+		}
+	} else if len(opts.Targets) > 0 {
+		step.Files = resolveTargetPatternsForChanges(ctx, opts.RepoRoot, baseSHA, headCommitSHA, changes, opts.Targets)
+	}
+	if len(opts.Rules) > 0 && hasStep {
+		step.Rules = opts.Rules
+	}
+	if step.BaseBranch == "" {
+		step.BaseBranch = baseRef
+	}
+	if step.Scope == "" && loadedPlan == nil && opts.Policy.EffectivePack() == model.PackHardening {
+		step.Scope = plan.ScopeRepoHardening
+	} else if step.Scope == "" && opts.Policy.EffectivePack() == model.PackPQC {
+		step.Scope = plan.ScopeRepoRuntime
+	}
+
+	var challengerRunner AgentRunner
+	if hasChallenger {
+		migOpts := Options{
+			RepoRoot:         opts.RepoRoot,
+			Policy:           opts.Policy,
+			Challenger:       opts.Challenger,
+			ChallengerCmd:    opts.ChallengerCmd,
+			ChallengerModel:  opts.ChallengerModel,
+			AgentTimeout:     opts.AgentTimeout,
+			ChallengerRunner: opts.ChallengerRunner,
+			LookPath:         opts.LookPath,
+			Getenv:           opts.Getenv,
+		}
+		challengerRunner, err = ResolveChallengerRunner(migOpts)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Verify inside a detached temporary worktree whenever headCommitSHA differs
+	// from the repository's current working tree so immutable commit checks never
+	// fail spuriously or mutate the caller's checkout.
+	verifyDir := opts.RepoRoot
+	if !gitWorkingTreeMatchesCommit(ctx, opts.RepoRoot, headCommitSHA) {
+		wtParent, mkErr := os.MkdirTemp("", "latis-verify-step-wt-*")
+		if mkErr != nil {
+			return nil, fmt.Errorf("create temp verify worktree dir: %w", mkErr)
+		}
+		wtDir := filepath.Join(wtParent, "checkout")
+		defer func() {
+			gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
+			_ = os.RemoveAll(wtParent)
+		}()
+		if _, wtErr := runGit(ctx, opts.RepoRoot, "worktree", "add", "--detach", wtDir, headCommitSHA); wtErr != nil {
+			return nil, fmt.Errorf("checkout detached verify worktree at %s: %w", gitutil.ShortSHA(headCommitSHA), wtErr)
+		}
+		verifyDir = wtDir
+	}
+
+	checks, changed, allPassed := verifyStepAtCommitWithMode(ctx, verifyDir, step, opts.Policy, baseSHA, headCommitSHA, headTreeSHA, opts.NoExec)
+
+	var chalRes *ChallengerResult
+	if !opts.NoExec && allPassed && challengerRunner != nil {
+		migOpts := Options{
+			RepoRoot:        opts.RepoRoot,
+			Policy:          opts.Policy,
+			ChallengerModel: opts.ChallengerModel,
+			AgentTimeout:    opts.AgentTimeout,
+		}
+		cr, chalCheck := runChallengerAtCommit(ctx, migOpts, challengerRunner, step, 1, baseSHA, headCommitSHA, checks)
+		chalRes = &cr
+		checks = append(checks, chalCheck)
+	}
+
+	mode := "exec_enabled"
+	if opts.NoExec {
+		mode = "passive"
+	}
+	if changed == nil {
+		changed = []string{}
+	}
+
+	return &VerifyStepReport{
+		SchemaVersion: VerifyStepSchemaVersion,
+		Verdict:       computeVerifyVerdict(checks),
+		ExecutionMode: mode,
+		Policy:        string(opts.Policy.Profile),
+		Pack:          opts.Policy.EffectivePack(),
+		Repo:          opts.RepoRoot,
+		BaseRef:       baseRef,
+		HeadRef:       headRef,
+		BaseSHA:       baseSHA,
+		HeadCommitSHA: headCommitSHA,
+		HeadTreeSHA:   headTreeSHA,
+		StepID:        step.ID,
+		ChangedFiles:  changed,
+		Checks:        checks,
+		Challenger:    chalRes,
+		ElapsedMS:     elapsedMS(start),
+	}, nil
+}
+
+func parseVerifyTargetTokens(raw []string) []string {
+	out := []string{}
+	for _, item := range raw {
+		for _, tok := range strings.Split(item, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			slash := filepath.ToSlash(tok)
+			trailingSlash := strings.HasSuffix(slash, "/")
+			cleaned := path.Clean(slash)
+			if cleaned == "." {
+				out = append(out, ".")
+				continue
+			}
+			if trailingSlash && !strings.HasSuffix(cleaned, "/") {
+				out = append(out, cleaned+"/")
+				continue
+			}
+			out = append(out, cleaned)
+		}
+	}
+	return out
+}
+
+func resolveTargetPatternsForChanges(ctx context.Context, repoRoot, baseSHA, headCommitSHA string, changes []gitFileChange, rawTargets []string) []string {
+	patterns := parseVerifyTargetTokens(rawTargets)
+	if len(patterns) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	var candidates []string
+	for _, ch := range changes {
+		if strings.HasPrefix(ch.Status, "D") {
+			continue
+		}
+		norm := strings.TrimPrefix(filepath.ToSlash(ch.Path), "./")
+		if norm == "" || seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		candidates = append(candidates, norm)
+	}
+
+	resolved := []string{}
+	added := map[string]bool{}
+	addRes := func(p string) {
+		if p == "" || added[p] {
+			return
+		}
+		added[p] = true
+		resolved = append(resolved, p)
+	}
+	for _, pat := range patterns {
+		if pat == "." {
+			for _, cand := range candidates {
+				addRes(cand)
+			}
+			continue
+		}
+		dirOnly := strings.HasSuffix(pat, "/")
+		trimmed := strings.TrimSuffix(pat, "/")
+		hasGlob := strings.ContainsAny(pat, "*?[")
+		hasSlash := strings.Contains(pat, "/")
+		matchedAny := false
+		for _, cand := range candidates {
+			switch {
+			case dirOnly:
+				if strings.HasPrefix(cand, trimmed+"/") {
+					addRes(cand)
+					matchedAny = true
+				}
+			case !hasGlob:
+				if cand == trimmed || strings.HasPrefix(cand, trimmed+"/") {
+					addRes(cand)
+					matchedAny = true
+				}
+			default:
+				if ok, _ := path.Match(pat, cand); ok {
+					addRes(cand)
+					matchedAny = true
+					continue
+				}
+				if !hasSlash {
+					if ok, _ := path.Match(pat, path.Base(cand)); ok {
+						addRes(cand)
+						matchedAny = true
+					}
+				}
+			}
+		}
+		if !matchedAny && !dirOnly && !hasGlob && trimmed != "" {
+			if mode, ok := gitTreeEntryMode(ctx, repoRoot, baseSHA, trimmed); ok && mode == "040000" {
+				continue
+			}
+			if mode, ok := gitTreeEntryMode(ctx, repoRoot, headCommitSHA, trimmed); ok && mode == "040000" {
+				continue
+			}
+			addRes(trimmed)
+		}
+	}
+	sort.Strings(resolved)
+	return resolved
+}
+
+func validateGitRefArg(label, ref string) error {
+	if ref == "" {
+		return fmt.Errorf("empty %s", label)
+	}
+	if strings.HasPrefix(ref, "-") {
+		return fmt.Errorf("invalid %s %q: leading '-' is not allowed", label, ref)
+	}
+	for _, r := range ref {
+		if r == 0 || r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return fmt.Errorf("invalid %s %q: contains control or whitespace character", label, ref)
+		}
+	}
+	return nil
+}
+
+func computeVerifyVerdict(checks []CheckResult) model.VerifyVerdict {
+	sawUnknown := false
+	for _, chk := range checks {
+		switch chk.Outcome {
+		case model.OutcomeFailed, model.OutcomeDisproven, model.OutcomeError:
+			return model.VerifyVerdictFailed
+		case model.OutcomeUnknown:
+			sawUnknown = true
+		case model.OutcomePassed, model.OutcomeProven:
+			if !chk.Passed {
+				return model.VerifyVerdictFailed
+			}
+		default:
+			if !chk.Passed {
+				return model.VerifyVerdictFailed
+			}
+		}
+	}
+	if sawUnknown {
+		return model.VerifyVerdictReviewRequired
+	}
+	return model.VerifyVerdictPassed
+}
+
+// RenderVerifyStepMarkdown renders a concise human-readable summary of a VerifyStepReport.
+func RenderVerifyStepMarkdown(r *VerifyStepReport) string {
+	var passed, failed, pending int
+	for _, chk := range r.Checks {
+		switch chk.Outcome {
+		case model.OutcomeFailed, model.OutcomeDisproven, model.OutcomeError:
+			failed++
+		case model.OutcomeUnknown:
+			pending++
+		case model.OutcomePassed, model.OutcomeProven:
+			if chk.Passed {
+				passed++
+			} else {
+				failed++
+			}
+		default:
+			if chk.Passed {
+				passed++
+			} else {
+				failed++
+			}
+		}
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "# Latis Step Verification: %s (%d passed, %d failed, %d pending)\n\n",
+		r.Verdict, passed, failed, pending)
+	if r.Repo != "" {
+		fmt.Fprintf(&b, "- Target: %s\n", mdCodeSpan(r.Repo))
+	}
+	if r.StepID != "" {
+		fmt.Fprintf(&b, "- Step: %s\n", mdCodeSpan(r.StepID))
+	}
+	fmt.Fprintf(&b, "- Schema: %s\n", mdCodeSpan(r.SchemaVersion))
+	fmt.Fprintf(&b, "- Execution mode: %s\n", mdCodeSpan(r.ExecutionMode))
+	fmt.Fprintf(&b, "- Policy / Pack: %s / %s\n", mdCodeSpan(r.Policy), mdCodeSpan(string(r.Pack)))
+	fmt.Fprintf(&b, "- Base: %s (%s)\n", mdCodeSpan(r.BaseRef), mdCodeSpan(r.BaseSHA))
+	fmt.Fprintf(&b, "- Head: %s (%s, tree %s)\n", mdCodeSpan(r.HeadRef), mdCodeSpan(r.HeadCommitSHA), mdCodeSpan(r.HeadTreeSHA))
+	fmt.Fprintf(&b, "- Changed files: %d\n", len(r.ChangedFiles))
+	const maxChangedFiles = 10
+	for i := range min(len(r.ChangedFiles), maxChangedFiles) {
+		fmt.Fprintf(&b, "  - %s\n", mdCodeSpan(r.ChangedFiles[i]))
+	}
+	if len(r.ChangedFiles) > maxChangedFiles {
+		fmt.Fprintf(&b, "  - ... and %d more file(s)\n", len(r.ChangedFiles)-maxChangedFiles)
+	}
+	b.WriteString("\n")
+
+	b.WriteString("| Check | Outcome | Code | Method |\n")
+	b.WriteString("| --- | --- | --- | --- |\n")
+	for _, chk := range r.Checks {
+		code := string(chk.FailureCode)
+		if code == "" {
+			code = string(chk.ReasonCode)
+		}
+		codeCell := "-"
+		if code != "" {
+			codeCell = mdTableCodeSpan(code)
+		}
+		methodCell := "-"
+		if chk.EvidenceMethod != "" {
+			methodCell = mdTableCodeSpan(string(chk.EvidenceMethod))
+		}
+		fmt.Fprintf(&b, "| %s | %s | %s | %s |\n",
+			mdTableCodeSpan(chk.Name), mdTableCodeSpan(string(chk.Outcome)), codeCell, methodCell)
+	}
+
+	var detailChecks []CheckResult
+	for _, chk := range r.Checks {
+		if !chk.Passed || chk.Outcome == model.OutcomeUnknown || chk.Command != "" || len(chk.Findings) > 0 || chk.Error != "" || chk.Output != "" {
+			detailChecks = append(detailChecks, chk)
+		}
+	}
+	if len(detailChecks) > 0 {
+		b.WriteString("\n## Check details\n\n")
+		const maxFindings = 10
+		for _, chk := range detailChecks {
+			code := string(chk.FailureCode)
+			if code == "" {
+				code = string(chk.ReasonCode)
+			}
+			var meta []string
+			meta = append(meta, mdCodeSpan(string(chk.Outcome)))
+			if code != "" {
+				meta = append(meta, "code "+mdCodeSpan(code))
+			}
+			if chk.EvidenceMethod != "" {
+				meta = append(meta, "method "+mdCodeSpan(string(chk.EvidenceMethod)))
+			}
+			fmt.Fprintf(&b, "- **%s** (%s)\n", mdCodeSpan(chk.Name), strings.Join(meta, ", "))
+			if chk.Command != "" {
+				fmt.Fprintf(&b, "  - Command: %s\n", mdCodeSpan(chk.Command))
+			}
+			detail := compactEvidenceLine(chk.Error, 240)
+			if detail == "" {
+				detail = compactEvidenceLine(chk.Output, 240)
+			}
+			if detail != "" {
+				fmt.Fprintf(&b, "  - Detail: %s\n", detail)
+			}
+			for i := range min(len(chk.Findings), maxFindings) {
+				f := chk.Findings[i]
+				loc := formatFindingLocation(f.File, f.Line)
+				if f.Fingerprint != "" {
+					fmt.Fprintf(&b, "  - Finding: %s %s (%s): %s\n", mdCodeSpan(string(f.RuleID)), mdCodeSpan(loc), mdCodeSpan(string(f.Fingerprint)), compactEvidenceLine(f.Message, 180))
+				} else {
+					fmt.Fprintf(&b, "  - Finding: %s %s: %s\n", mdCodeSpan(string(f.RuleID)), mdCodeSpan(loc), compactEvidenceLine(f.Message, 180))
+				}
+				if f.Remediation != "" {
+					fmt.Fprintf(&b, "    - Next: %s\n", compactEvidenceLine(f.Remediation, 180))
+				}
+			}
+			if len(chk.Findings) > maxFindings {
+				fmt.Fprintf(&b, "  - ... and %d more finding(s)\n", len(chk.Findings)-maxFindings)
+			}
+		}
+	}
+
+	if r.Challenger != nil {
+		b.WriteString("\n## Challenger review\n\n")
+		if r.Challenger.Runner != "" {
+			fmt.Fprintf(&b, "- Runner: %s\n", mdCodeSpan(r.Challenger.Runner))
+		}
+		if r.Challenger.Model != "" {
+			fmt.Fprintf(&b, "- Model: %s\n", mdCodeSpan(r.Challenger.Model))
+		}
+		fmt.Fprintf(&b, "- Verdict: %s\n", mdCodeSpan(string(r.Challenger.Verdict)))
+		if r.Challenger.Summary != "" {
+			fmt.Fprintf(&b, "- Summary: %s\n", compactEvidenceLine(r.Challenger.Summary, 240))
+		}
+		if r.Challenger.Error != "" {
+			fmt.Fprintf(&b, "- Error: %s\n", compactEvidenceLine(r.Challenger.Error, 240))
+		}
+		for _, issue := range r.Challenger.Issues {
+			loc := formatFindingLocation(issue.File, issue.Line)
+			if loc != "" {
+				fmt.Fprintf(&b, "- %s: %s\n", mdCodeSpan(loc), compactEvidenceLine(issue.Issue, 200))
+			} else {
+				fmt.Fprintf(&b, "- %s\n", compactEvidenceLine(issue.Issue, 200))
+			}
+			if issue.Evidence != "" {
+				fmt.Fprintf(&b, "  - Evidence: %s\n", compactEvidenceLine(issue.Evidence, 200))
+			}
+		}
+	}
+
+	if r.Verdict == model.VerifyVerdictReviewRequired && r.ExecutionMode == "passive" {
+		b.WriteString("\nNext: review the pending checks above or re-run `latis verify-step` without `--no-exec` in an authorized environment to execute them.\n")
+	}
+	return b.String()
+}

@@ -70,11 +70,37 @@ type sarifRegion struct {
 	StartLine int `json:"startLine"`
 }
 
-// RenderSARIF emits valid SARIF 2.1.0 JSON for either full-repo scans or PR downgrade gates.
+// RenderSARIF emits valid SARIF 2.1.0 JSON for default PQC scans or PR downgrade gates,
+// automatically including any additional rule packs referenced by findings.
 func RenderSARIF(findings []model.Finding, toolVersion string) ([]byte, error) {
+	return RenderSARIFForPack(findings, toolVersion, model.PackPQC)
+}
+
+// RenderSARIFForPack emits valid SARIF 2.1.0 JSON declaring all rules in pack
+// (defaulting empty pack to PackPQC) plus any rules explicitly referenced by findings.
+func RenderSARIFForPack(findings []model.Finding, toolVersion string, pack model.PackID) ([]byte, error) {
+	if pack == "" {
+		pack = model.PackPQC
+	}
 	catalog := policy.Rules()
+	packByRule := make(map[model.RuleID]model.PackID, len(catalog))
+	for _, r := range catalog {
+		packByRule[r.ID] = r.Pack
+	}
+	includedPacks := map[model.PackID]bool{}
+	referencedRules := make(map[model.RuleID]bool, len(findings))
+	for _, f := range findings {
+		referencedRules[f.RuleID] = true
+		if p := packByRule[f.RuleID]; p != "" {
+			includedPacks[p] = true
+		}
+	}
+
 	rules := make([]sarifRule, 0, len(catalog))
 	for _, r := range catalog {
+		if r.Pack != "" && !pack.Includes(r.Pack) && !includedPacks[r.Pack] && !referencedRules[r.ID] {
+			continue
+		}
 		rules = append(rules, sarifRule{
 			ID:               string(r.ID),
 			Name:             r.Name,

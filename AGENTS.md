@@ -16,12 +16,14 @@ Run `./scripts/install-hooks` once per clone to wire `.githooks/pre-commit` (`./
    - Property-based (`testing/quick`), model-based state machine, and differential tests: `internal/policy/{property,model}_test.go`, `internal/scanner/differential_test.go`.
    - Native fuzzing: `./scripts/fuzz` (`FuzzLoadAuditState`, `FuzzScanFileBytes`, `FuzzParseChallengerVerdict`, `FuzzLoadCheckpoint`, `FuzzLoadManifest`).
    - Mutation testing: `./scripts/mutate` (kills 100% of security-invariant mutants).
-4. **Formal methods**: `formal/policy_invariants.smt2` proves policy monotonicity, cross-file compatibility soundness, audit-state trust-lattice monotonicity, clean-file skip losslessness, challenger fail-closed soundness, and fleet budget enforcement, resumable checkpoint soundness, and PR tracking idempotency (Theorem 6) via Z3 (`./scripts/verify-formal`).
+4. **Formal methods**: `formal/policy_invariants.smt2` proves policy monotonicity, cross-file compatibility soundness, audit-state trust-lattice monotonicity, clean-file skip losslessness, challenger fail-closed soundness, fleet budget/checkpoint/PR invariants (Theorem 6), and pluggable rule pack isolation, hardening PR gate monotonicity, and live exposure drift soundness (Theorem 7) via Z3 (`./scripts/verify-formal`).
 5. **Runtime invariants & deterministic simulation**: `model.*.ValidateInvariants()`, `fleet.Checkpoint.ValidateInvariants()`, `latis verify --loopback`, and seeded simulation tests in `internal/migrate/sim_test.go`.
 6. **Feedback loop**: `./scripts/verify --fast` for sub-10s inner iteration; `./scripts/verify` for the full hermetic gate including reproducible `CGO_ENABLED=0` static build SHA-256 verification and `latis scan . --fail-on-error`.
 7. **Agent judgment & skill evals**: `skills/` contains portable agent guidance only for judgment calls tools cannot decide, verified by `evals/skills_eval_test.go` and `./scripts/eval-skills` (supports `--live --agent <cli>` A/B evaluation).
 
 ## Judgment rules (things tools cannot decide alone)
+
+- For human reports, lead with the decision and count. Keep rule IDs, locations and next actions together. Use native Markdown tables and code spans; let the terminal or review host choose the font. Compare narrow reports in Paper Mono and the host default without relying on colour, padding, ligatures or alternate spacing. Keep machine output independent of presentation.
 
 - Keep policy thresholds and rule semantics in `internal/policy`, detection in `internal/scanner`, and keep `skills/*.md` concise and free of copied rule lists.
 - Never add a third-party Go dependency unless pure-Go, permissively licensed (MIT, Apache-2.0, BSD), and strictly required for real parsing or protocol work; update the allowlists in `internal/governance/arch_test.go` and `.golangci.yml` only with explicit rationale.

@@ -497,4 +497,154 @@ func TestSARIF210Contract(t *testing.T) {
 			t.Errorf("result[%d] fingerprint = %q, want %q", i, fp, findings[i].Fingerprint)
 		}
 	}
+
+	// Default PQC-only SARIF must not emit hardening pack rules.
+	for _, id := range []model.RuleID{
+		policy.RuleHardeningWAF,
+		policy.RuleHardeningAccess,
+		policy.RuleHardeningAPISchema,
+		policy.RuleHardeningExposureDrift,
+		policy.RuleGateHardeningRegression,
+	} {
+		if knownRules[string(id)] {
+			t.Errorf("PQC-only SARIF unexpectedly included hardening rule %q", id)
+		}
+	}
+}
+
+func TestSARIF210HardeningPackRulesIncluded(t *testing.T) {
+	findings := []model.Finding{
+		{
+			Fingerprint: "latis-2000000000000001",
+			RuleID:      policy.RuleHardeningWAF,
+			File:        "infra/alb.tf",
+			Line:        12,
+			Message:     "Public ALB lacks WAF association",
+			Remediation: "Attach an AWS WAFv2 Web ACL or explicit rate limit.",
+			Severity:    model.SeverityError,
+			Posture:     model.PostureQuantumVulnerable,
+		},
+		{
+			Fingerprint: "latis-2000000000000002",
+			RuleID:      policy.RuleHardeningAccess,
+			File:        "infra/iam.tf",
+			Line:        8,
+			Message:     "Wildcard IAM action and resource",
+			Severity:    model.SeverityError,
+			Posture:     model.PostureQuantumVulnerable,
+		},
+	}
+
+	raw, err := output.RenderSARIF(findings, "1.2.3")
+	if err != nil {
+		t.Fatalf("RenderSARIF: %v", err)
+	}
+
+	var doc contractSARIFDoc
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal SARIF: %v", err)
+	}
+	if len(doc.Runs) != 1 {
+		t.Fatalf("runs len = %d, want 1", len(doc.Runs))
+	}
+
+	knownRules := make(map[string]bool, len(doc.Runs[0].Tool.Driver.Rules))
+	for _, r := range doc.Runs[0].Tool.Driver.Rules {
+		if knownRules[r.ID] {
+			t.Errorf("duplicate rule id %q", r.ID)
+		}
+		knownRules[r.ID] = true
+		if !validSARIFLevels[r.DefaultConfiguration.Level] {
+			t.Errorf("rule %q has invalid level %q", r.ID, r.DefaultConfiguration.Level)
+		}
+	}
+
+	for _, want := range []model.RuleID{
+		policy.RuleHardeningWAF,
+		policy.RuleHardeningAccess,
+		policy.RuleHardeningAPISchema,
+		policy.RuleHardeningExposureDrift,
+		policy.RuleGateHardeningRegression,
+	} {
+		if !knownRules[string(want)] {
+			t.Errorf("expected hardening rule %q in tool.driver.rules", want)
+		}
+	}
+
+	if len(doc.Runs[0].Results) != len(findings) {
+		t.Fatalf("results len = %d, want %d", len(doc.Runs[0].Results), len(findings))
+	}
+	for i, res := range doc.Runs[0].Results {
+		if !knownRules[res.RuleID] {
+			t.Errorf("result[%d].ruleId %q missing from tool.driver.rules", i, res.RuleID)
+		}
+	}
+}
+
+func TestSARIF210RenderForPackEmptyFindings(t *testing.T) {
+	parseRules := func(t *testing.T, raw []byte) map[string]bool {
+		t.Helper()
+		var doc contractSARIFDoc
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("unmarshal SARIF: %v", err)
+		}
+		if len(doc.Runs) != 1 {
+			t.Fatalf("runs len = %d, want 1", len(doc.Runs))
+		}
+		out := make(map[string]bool, len(doc.Runs[0].Tool.Driver.Rules))
+		for _, r := range doc.Runs[0].Tool.Driver.Rules {
+			if out[r.ID] {
+				t.Errorf("duplicate rule id %q", r.ID)
+			}
+			out[r.ID] = true
+		}
+		return out
+	}
+
+	t.Run("hardening_pack_declares_only_hardening_rules_on_clean_scan", func(t *testing.T) {
+		raw, err := output.RenderSARIFForPack(nil, "test", model.PackHardening)
+		if err != nil {
+			t.Fatalf("RenderSARIFForPack(hardening): %v", err)
+		}
+		rules := parseRules(t, raw)
+		for _, want := range []model.RuleID{
+			policy.RuleHardeningWAF,
+			policy.RuleHardeningAccess,
+			policy.RuleHardeningAPISchema,
+			policy.RuleHardeningExposureDrift,
+			policy.RuleGateHardeningRegression,
+		} {
+			if !rules[string(want)] {
+				t.Errorf("expected hardening rule %q in clean PackHardening SARIF", want)
+			}
+		}
+		if rules[string(policy.RuleTLSVersion)] || rules[string(policy.RuleTLSKEX)] || rules[string(policy.RuleGateTLSDowngrade)] {
+			t.Errorf("unexpected PQC rules in clean PackHardening SARIF: %v", rules)
+		}
+	})
+
+	t.Run("all_pack_declares_both_pqc_and_hardening_rules_on_clean_scan", func(t *testing.T) {
+		raw, err := output.RenderSARIFForPack(nil, "test", model.PackAll)
+		if err != nil {
+			t.Fatalf("RenderSARIFForPack(all): %v", err)
+		}
+		rules := parseRules(t, raw)
+		if !rules[string(policy.RuleTLSVersion)] || !rules[string(policy.RuleHardeningWAF)] || !rules[string(policy.RuleGateHardeningRegression)] {
+			t.Errorf("expected both PQC and hardening rules in PackAll SARIF, got %v", rules)
+		}
+	})
+
+	t.Run("empty_pack_defaults_to_pqc_only", func(t *testing.T) {
+		raw, err := output.RenderSARIFForPack(nil, "test", "")
+		if err != nil {
+			t.Fatalf("RenderSARIFForPack(empty): %v", err)
+		}
+		rules := parseRules(t, raw)
+		if !rules[string(policy.RuleTLSVersion)] {
+			t.Errorf("expected PQC rule %q for empty pack default", policy.RuleTLSVersion)
+		}
+		if rules[string(policy.RuleHardeningWAF)] || rules[string(policy.RuleGateHardeningRegression)] {
+			t.Errorf("unexpected hardening rules for empty pack default: %v", rules)
+		}
+	})
 }

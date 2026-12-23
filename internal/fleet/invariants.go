@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -86,6 +87,9 @@ func (c *Checkpoint) ValidateInvariants() error {
 	if c.Version != "" && c.Version != CheckpointVersion {
 		return fmt.Errorf("fleet checkpoint invariant violated: unsupported version %q", c.Version)
 	}
+	if c.Pack != "" && !c.Pack.IsValid() {
+		return fmt.Errorf("fleet checkpoint invariant violated: invalid pack %q", c.Pack)
+	}
 	if err := c.Budget.Validate(); err != nil {
 		return fmt.Errorf("fleet checkpoint invariant violated: %w", err)
 	}
@@ -111,6 +115,9 @@ func (c *Checkpoint) ValidateInvariants() error {
 		}
 		if !rc.Status.IsValid() {
 			return fmt.Errorf("fleet checkpoint repo %q: invalid status %q", id, rc.Status)
+		}
+		if rc.Pack != "" && !rc.Pack.IsValid() {
+			return fmt.Errorf("fleet checkpoint repo %q: invalid pack %q", id, rc.Pack)
 		}
 		if rc.PlanSteps < 0 {
 			return fmt.Errorf("fleet checkpoint repo %q: negative plan_steps %d", id, rc.PlanSteps)
@@ -161,7 +168,7 @@ func (c *Checkpoint) ValidateInvariants() error {
 			}
 		}
 		if rc.Probe != nil {
-			if rc.Probe.EndpointsDiscovered < 0 || rc.Probe.TargetsProbed < 0 || rc.Probe.Reachable < 0 || rc.Probe.Unreachable < 0 {
+			if rc.Probe.EndpointsDiscovered < 0 || rc.Probe.TargetsProbed < 0 || rc.Probe.Reachable < 0 || rc.Probe.Unreachable < 0 || rc.Probe.DriftFindings < 0 {
 				return fmt.Errorf("fleet checkpoint repo %q: negative probe summary counter", id)
 			}
 			if rc.Probe.Reachable+rc.Probe.Unreachable > rc.Probe.TargetsProbed {
@@ -170,6 +177,11 @@ func (c *Checkpoint) ValidateInvariants() error {
 			if rc.Probe.CBOMPath != "" {
 				if _, err := validateArtifactRelPath(rc.Probe.CBOMPath); err != nil {
 					return fmt.Errorf("fleet checkpoint repo %q probe.cbom_path: %w", id, err)
+				}
+			}
+			if rc.Probe.SARIFPath != "" {
+				if _, err := validateArtifactRelPath(rc.Probe.SARIFPath); err != nil {
+					return fmt.Errorf("fleet checkpoint repo %q probe.sarif_path: %w", id, err)
 				}
 			}
 		}
@@ -200,7 +212,19 @@ func (c *Checkpoint) ValidateInvariants() error {
 		}
 	}
 
-	for key, pr := range c.PRs {
+	type repoBranch struct {
+		repoID string
+		branch string
+	}
+	seenBranches := make(map[repoBranch]string, len(c.PRs))
+	prKeys := make([]string, 0, len(c.PRs))
+	for key := range c.PRs {
+		prKeys = append(prKeys, key)
+	}
+	sort.Strings(prKeys)
+
+	for _, key := range prKeys {
+		pr := c.PRs[key]
 		if strings.TrimSpace(key) == "" || strings.TrimSpace(key) != key {
 			return fmt.Errorf("fleet checkpoint PR key %q is empty or untrimmed", key)
 		}
@@ -220,10 +244,18 @@ func (c *Checkpoint) ValidateInvariants() error {
 		if pr.Wave < 0 || pr.Wave > 3 {
 			return fmt.Errorf("fleet checkpoint PR %q: invalid wave %d", key, pr.Wave)
 		}
+		if pr.Pack != "" && !pr.Pack.IsValid() {
+			return fmt.Errorf("fleet checkpoint PR %q: invalid pack %q", key, pr.Pack)
+		}
 		if pr.Branch != "" {
 			if err := validateBranchName(pr.Branch); err != nil {
 				return fmt.Errorf("fleet checkpoint PR %q: %w", key, err)
 			}
+			rb := repoBranch{repoID: pr.RepoID, branch: pr.Branch}
+			if otherKey, dup := seenBranches[rb]; dup {
+				return fmt.Errorf("fleet checkpoint PR %q shares branch %q on repo %q with PR %q", key, pr.Branch, pr.RepoID, otherKey)
+			}
+			seenBranches[rb] = key
 		}
 		if !pr.Status.IsValid() {
 			return fmt.Errorf("fleet checkpoint PR %q: invalid status %q", key, pr.Status)

@@ -45,22 +45,72 @@ func VerifyFileRemediationWithTree(
 	pol policy.Policy,
 	sshTree SSHFileTree,
 ) string {
-	rel := filepath.ToSlash(relPath)
+	return VerifyFileRemediationWithTrees(relPath, baseBytes, headBytes, targetRules, pol, nil, sshTree)
+}
+
+// VerifyFileRemediationWithTrees checks that headBytes preserves valid structure and satisfies
+// policy-compliant positive posture for every rule targeted on relPath, using baseTree for
+// pre-remediation module context and headTree for post-remediation module and SSH Include context.
+func VerifyFileRemediationWithTrees(
+	relPath string,
+	baseBytes []byte,
+	headBytes []byte,
+	targetRules []model.RuleID,
+	pol policy.Policy,
+	baseTree SSHFileTree,
+	headTree SSHFileTree,
+) string {
+	rel := strings.TrimPrefix(filepath.ToSlash(relPath), "./")
 	if len(bytes.TrimSpace(headBytes)) == 0 {
 		return fmt.Sprintf("%s was blanked or emptied", rel)
+	}
+
+	scanPol := pol
+	if hasHardeningTargetRule(targetRules) && !scanPol.EffectivePack().Includes(model.PackHardening) {
+		if scanPol.EffectivePack().Includes(model.PackPQC) {
+			scanPol.Pack = model.PackAll
+		} else {
+			scanPol.Pack = model.PackHardening
+		}
+	}
+
+	var baseWAFIdx, headWAFIdx *hardeningWAFIndex
+	if strings.EqualFold(filepath.Ext(rel), ".tf") && scanPol.EffectivePack().Includes(model.PackHardening) {
+		if len(baseBytes) > 0 && baseTree != nil {
+			baseSiblings := collectTFModuleSiblingsFromTree(rel, baseTree)
+			if len(baseSiblings) > 0 {
+				baseFiles := make(map[string][]byte, len(baseSiblings)+1)
+				for k, v := range baseSiblings {
+					baseFiles[k] = v
+				}
+				baseFiles[rel] = baseBytes
+				baseWAFIdx = collectRepoWAFAssociations(baseFiles)
+			}
+		}
+		if headTree != nil {
+			headSiblings := collectTFModuleSiblingsFromTree(rel, headTree)
+			if len(headSiblings) > 0 {
+				headFiles := make(map[string][]byte, len(headSiblings)+1)
+				for k, v := range headSiblings {
+					headFiles[k] = v
+				}
+				headFiles[rel] = headBytes
+				headWAFIdx = collectRepoWAFAssociations(headFiles)
+			}
+		}
 	}
 
 	var baseAssets []model.Asset
 	var basePosture model.FilePosture
 	if len(baseBytes) > 0 {
-		basePosture, _ = ScanFileBytes(rel, baseBytes, pol, &baseAssets)
+		basePosture, _ = scanFileBytesWithContext(rel, baseBytes, scanPol, &baseAssets, nil, baseWAFIdx)
 	}
 
 	var headAssets []model.Asset
-	headPosture, headCerts := ScanFileBytes(rel, headBytes, pol, &headAssets)
+	headPosture, headCerts := scanFileBytesWithContext(rel, headBytes, scanPol, &headAssets, nil, headWAFIdx)
 
-	if isSSHConfigPath(rel) && headPosture.SSH.HasInclude && sshTree != nil {
-		resolved, resErr := ResolveSSHConfig(rel, headBytes, sshTree)
+	if isSSHConfigPath(rel) && headPosture.SSH.HasInclude && headTree != nil {
+		resolved, resErr := ResolveSSHConfig(rel, headBytes, headTree)
 		if resErr != nil {
 			return fmt.Sprintf("%s failed SSH Include resolution: %v", rel, resErr)
 		}
@@ -96,7 +146,7 @@ func VerifyFileRemediationWithTree(
 			return fmt.Sprintf("%s failed PEP 263 Python decoding and cannot be positively verified: %v", rel, decErr)
 		}
 	}
-	if !isValidStructuredIaC(rel, headBytes) || !isValidProxyConfig(rel, headBytes) || !isValidAppAST(ext, headBytes) {
+	if !isValidStructuredIaC(rel, headBytes) || !isValidProxyConfig(rel, headBytes) || !isValidHardeningConfig(rel, headBytes) || !isValidAppAST(ext, headBytes) {
 		return fmt.Sprintf("%s has syntax errors and cannot be positively verified", rel)
 	}
 
@@ -170,6 +220,10 @@ func VerifyFileRemediationWithTree(
 		}
 	}
 
+	if msg := verifyHardeningRemediation(rel, baseBytes, headBytes, basePosture, headPosture, ruleSet, scanPol, baseWAFIdx, headWAFIdx); msg != "" {
+		return msg
+	}
+
 	if len(ruleSet) == 0 && len(baseAssets) > 0 && len(headAssets) == 0 {
 		overrideRemoval := isOverrideRemovalExt(ext) &&
 			basePosture.TLS.HasClassicalOnlyKEX &&
@@ -181,6 +235,30 @@ func VerifyFileRemediationWithTree(
 	}
 
 	return ""
+}
+
+func collectTFModuleSiblingsFromTree(rel string, tree SSHFileTree) map[string][]byte {
+	if tree == nil {
+		return nil
+	}
+	paths, err := tree.ListPaths()
+	if err != nil {
+		return nil
+	}
+	wantDir := tfModuleDir(rel)
+	siblings := map[string][]byte{}
+	for _, p := range paths {
+		pSlash := strings.TrimPrefix(filepath.ToSlash(p), "./")
+		if pSlash == rel || !strings.EqualFold(filepath.Ext(pSlash), ".tf") || tfModuleDir(pSlash) != wantDir {
+			continue
+		}
+		data, isSym, _, readErr := tree.ReadEntry(pSlash)
+		if readErr != nil || isSym {
+			continue
+		}
+		siblings[pSlash] = data
+	}
+	return siblings
 }
 
 func verifyTLSKEXRemediation(

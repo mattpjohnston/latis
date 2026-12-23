@@ -12,6 +12,7 @@ import (
 )
 
 func TestAuditStateCoverageLedgerSkipInvalidationAndLosslessScan(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	// Clean non-asset files eligible for ledger skipping.
@@ -184,6 +185,7 @@ func LegacyConfig() *tls.Config {
 }
 
 func TestAuditStateFindingProvenancePreservedAcrossStaticRescans(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	writeFile(t, dir, "nginx/legacy.conf", `server {

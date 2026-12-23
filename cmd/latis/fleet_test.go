@@ -9,6 +9,7 @@ import (
 )
 
 func TestCLIFleet(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 
 	t.Run("help_exit_0", func(t *testing.T) {

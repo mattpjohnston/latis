@@ -3,14 +3,19 @@ package fleet_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,6 +35,236 @@ func (f funcRunner) Run(ctx context.Context, req migrate.AgentRequest) (migrate.
 	return f.fn(ctx, req)
 }
 
+var (
+	fleetFixtureRoot   string
+	fleetGHHooksDir    string
+	fleetGHHookCounter atomic.Uint64
+
+	fleetBaseGitOnce sync.Once
+	fleetBaseGitDir  string
+	fleetBaseGitErr  error
+
+	fleetBareGitOnce sync.Once
+	fleetBareGitDir  string
+	fleetBareGitErr  error
+
+	fleetCommitCacheMu sync.Mutex
+	fleetCommitCache   = map[string]*fleetCommittedFixture{}
+)
+
+type fleetCommittedFixture struct {
+	once sync.Once
+	dir  string
+	err  error
+}
+
+func TestMain(m *testing.M) {
+	root, err := os.MkdirTemp("", "latis-fleet-fixtures-*")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mktemp fleet fixtures: %v\n", err)
+		os.Exit(1)
+	}
+	fleetFixtureRoot = root
+
+	// Install a process-wide gh dispatcher shim once before any tests run so per-test
+	// installFakeGH hooks stay isolated to each test's root directory and t.Parallel()-safe.
+	// Dispatch is restricted strictly to registered test-owned roots and fails closed
+	// (never falling back to a developer's real gh CLI).
+	shimDir := filepath.Join(root, "gh-shim")
+	hooksDir := filepath.Join(root, "gh-hooks")
+	if err := os.MkdirAll(shimDir, 0o750); err != nil {
+		_ = os.RemoveAll(root)
+		fmt.Fprintf(os.Stderr, "mkdir gh shim: %v\n", err)
+		os.Exit(1)
+	}
+	if err := os.MkdirAll(hooksDir, 0o750); err != nil {
+		_ = os.RemoveAll(root)
+		fmt.Fprintf(os.Stderr, "mkdir gh hooks: %v\n", err)
+		os.Exit(1)
+	}
+	fleetGHHooksDir = hooksDir
+	origPath := os.Getenv("PATH")
+	escapedHooksDir := strings.ReplaceAll(hooksDir, "'", "'\\''")
+	shimScript := fmt.Sprintf(`#!/bin/sh
+cur=$(pwd -P)
+for rf in '%s'/*.root; do
+  [ -f "$rf" ] || continue
+  root=$(cat "$rf" 2>/dev/null || true)
+  [ -n "$root" ] || continue
+  case "$cur" in
+    "$root"|"$root"/*)
+      hook="${rf%%.root}.sh"
+      if [ -x "$hook" ]; then
+        exec "$hook" "$@"
+      fi
+      ;;
+  esac
+done
+echo "latis test gh shim: no registered fake gh hook for $cur" >&2
+exit 127
+`, escapedHooksDir)
+	if err := os.WriteFile(filepath.Join(shimDir, "gh"), []byte(shimScript), 0o700); err != nil {
+		_ = os.RemoveAll(root)
+		fmt.Fprintf(os.Stderr, "write gh shim: %v\n", err)
+		os.Exit(1)
+	}
+	if err := os.Setenv("PATH", shimDir+string(os.PathListSeparator)+origPath); err != nil {
+		_ = os.RemoveAll(root)
+		fmt.Fprintf(os.Stderr, "set PATH for gh shim: %v\n", err)
+		os.Exit(1)
+	}
+
+	code := m.Run()
+	_ = os.RemoveAll(root)
+	os.Exit(code)
+}
+
+func runFleetGitNoT(repo string, args ...string) error {
+	cmd := exec.CommandContext(context.Background(), "git", append([]string{"-C", repo}, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("git %v: %w\n%s", args, err, string(out))
+	}
+	return nil
+}
+
+func ensureFleetBaseGitSkeleton() (string, error) {
+	fleetBaseGitOnce.Do(func() {
+		dir := filepath.Join(fleetFixtureRoot, "base-skeleton")
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			fleetBaseGitErr = err
+			return
+		}
+		for _, args := range [][]string{
+			{"init", "-b", "main"},
+			{"config", "user.name", "Latis Fleet Test"},
+			{"config", "user.email", "fleet-test@latis.invalid"},
+			{"config", "commit.gpgsign", "false"},
+			{"config", "maintenance.auto", "false"},
+			{"config", "gc.auto", "0"},
+		} {
+			if err := runFleetGitNoT(dir, args...); err != nil {
+				fleetBaseGitErr = err
+				return
+			}
+		}
+		fleetBaseGitDir = dir
+	})
+	return fleetBaseGitDir, fleetBaseGitErr
+}
+
+func ensureFleetBareGitSkeleton() (string, error) {
+	fleetBareGitOnce.Do(func() {
+		dir := filepath.Join(fleetFixtureRoot, "bare-skeleton")
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			fleetBareGitErr = err
+			return
+		}
+		if err := runFleetGitNoT(dir, "init", "--bare"); err != nil {
+			fleetBareGitErr = err
+			return
+		}
+		fleetBareGitDir = dir
+	})
+	return fleetBareGitDir, fleetBareGitErr
+}
+
+func copyFleetDirTree(src, dst string) error {
+	return filepath.WalkDir(src, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o750)
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			linkTarget, linkErr := os.Readlink(path)
+			if linkErr != nil {
+				return linkErr
+			}
+			return os.Symlink(linkTarget, target)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		perm := info.Mode().Perm()
+		if perm == 0 {
+			perm = 0o600
+		}
+		return os.WriteFile(target, data, perm)
+	})
+}
+
+func fleetFilesFixtureKey(files map[string]string) string {
+	keys := make([]string, 0, len(files))
+	for k := range files {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	h := sha256.New()
+	for _, k := range keys {
+		fmt.Fprintf(h, "%d:%s=%d:", len(k), k, len(files[k]))
+		_, _ = h.Write([]byte(files[k]))
+		_, _ = h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))[:24]
+}
+
+func ensureFleetCommittedFixture(files map[string]string) (string, error) {
+	key := fleetFilesFixtureKey(files)
+	fleetCommitCacheMu.Lock()
+	entry := fleetCommitCache[key]
+	if entry == nil {
+		entry = &fleetCommittedFixture{}
+		fleetCommitCache[key] = entry
+	}
+	fleetCommitCacheMu.Unlock()
+
+	entry.once.Do(func() {
+		skel, err := ensureFleetBaseGitSkeleton()
+		if err != nil {
+			entry.err = err
+			return
+		}
+		dir := filepath.Join(fleetFixtureRoot, "repo-"+key)
+		if err := copyFleetDirTree(skel, dir); err != nil {
+			entry.err = err
+			return
+		}
+		for rel, content := range files {
+			full := filepath.Join(dir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+				entry.err = err
+				return
+			}
+			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+				entry.err = err
+				return
+			}
+		}
+		if err := runFleetGitNoT(dir, "add", "."); err != nil {
+			entry.err = err
+			return
+		}
+		if err := runFleetGitNoT(dir, "commit", "-m", "initial commit"); err != nil {
+			entry.err = err
+			return
+		}
+		entry.dir = dir
+	})
+	return entry.dir, entry.err
+}
+
 func writeRepoFile(t *testing.T, repo, rel, content string) string {
 	t.Helper()
 	full := filepath.Join(repo, filepath.FromSlash(rel))
@@ -44,8 +279,16 @@ func writeRepoFile(t *testing.T, repo, rel, content string) string {
 
 func mustGit(t *testing.T, repo string, args ...string) string {
 	t.Helper()
+	return mustGitWithEnv(t, repo, nil, args...)
+}
+
+func mustGitWithEnv(t *testing.T, repo string, extraEnv []string, args ...string) string {
+	t.Helper()
 	cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...)
 	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	if len(extraEnv) > 0 {
+		cmd.Env = append(cmd.Env, extraEnv...)
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %v in %s failed: %v\n%s", args, repo, err, string(out))
@@ -53,26 +296,78 @@ func mustGit(t *testing.T, repo string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
+func mustGitWithDate(t *testing.T, repo, ts string, args ...string) string {
+	t.Helper()
+	return mustGitWithEnv(t, repo, []string{
+		"GIT_AUTHOR_DATE=" + ts,
+		"GIT_COMMITTER_DATE=" + ts,
+	}, args...)
+}
+
+func gitDateGetenv(ts string) func(string) string {
+	return func(key string) string {
+		switch key {
+		case "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE":
+			return ts
+		default:
+			return os.Getenv(key)
+		}
+	}
+}
+
+func initBareOriginDir(t *testing.T, bareOrigin string) {
+	t.Helper()
+	skel, err := ensureFleetBareGitSkeleton()
+	if err != nil {
+		t.Fatalf("build cached bare origin skeleton: %v", err)
+	}
+	if err := copyFleetDirTree(skel, bareOrigin); err != nil {
+		t.Fatalf("copy bare origin skeleton: %v", err)
+	}
+}
+
 func initGitRepo(t *testing.T, dir string, files map[string]string) string {
 	t.Helper()
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		t.Fatalf("mkdir repo %s: %v", dir, err)
+	src, err := ensureFleetCommittedFixture(files)
+	if err != nil {
+		t.Fatalf("build cached git fixture: %v", err)
 	}
-	for rel, content := range files {
-		writeRepoFile(t, dir, rel, content)
+	if err := copyFleetDirTree(src, dir); err != nil {
+		t.Fatalf("copy cached git fixture to %s: %v", dir, err)
 	}
-	mustGit(t, dir, "init", "-b", "main")
-	mustGit(t, dir, "config", "user.name", "Latis Fleet Test")
-	mustGit(t, dir, "config", "user.email", "fleet-test@latis.invalid")
-	mustGit(t, dir, "config", "commit.gpgsign", "false")
-	mustGit(t, dir, "add", ".")
-	mustGit(t, dir, "commit", "-m", "initial commit")
 	return dir
 }
 
-func installFakeGH(t *testing.T) (counterFile, logFile string) {
+func registerFleetGHHook(t *testing.T, root, script string) {
 	t.Helper()
-	binDir := t.TempDir()
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		realRoot, err = filepath.Abs(root)
+		if err != nil {
+			t.Fatalf("resolve root for fake gh: %v", err)
+		}
+	}
+	id := fleetGHHookCounter.Add(1)
+	hookScript := filepath.Join(fleetGHHooksDir, fmt.Sprintf("%d.sh", id))
+	rootTmp := filepath.Join(fleetGHHooksDir, fmt.Sprintf("%d.root.tmp", id))
+	rootFile := filepath.Join(fleetGHHooksDir, fmt.Sprintf("%d.root", id))
+	if err := os.WriteFile(hookScript, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake gh hook: %v", err)
+	}
+	if err := os.WriteFile(rootTmp, []byte(realRoot), 0o600); err != nil {
+		t.Fatalf("write fake gh root tmp: %v", err)
+	}
+	if err := os.Rename(rootTmp, rootFile); err != nil {
+		t.Fatalf("register fake gh root: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Remove(rootFile)
+		_ = os.Remove(hookScript)
+	})
+}
+
+func installFakeGH(t *testing.T, root string) (counterFile, logFile string) {
+	t.Helper()
 	counterFile = filepath.Join(t.TempDir(), "gh-counter")
 	logFile = filepath.Join(t.TempDir(), "gh.log")
 	script := fmt.Sprintf(`#!/bin/sh
@@ -85,12 +380,15 @@ printf '%%s' "$n" > %q
 echo "$*" >> %q
 echo "https://github.com/example/fleet/pull/$n"
 `, counterFile, counterFile, counterFile, logFile)
-	ghPath := filepath.Join(binDir, "gh")
-	if err := os.WriteFile(ghPath, []byte(script), 0o700); err != nil {
-		t.Fatalf("write fake gh: %v", err)
-	}
-	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	registerFleetGHHook(t, root, script)
 	return counterFile, logFile
+}
+
+func installFailingFakeGH(t *testing.T, root, stderrMsg string) {
+	t.Helper()
+	escaped := strings.ReplaceAll(stderrMsg, "'", "'\\''")
+	script := fmt.Sprintf("#!/bin/sh\necho '%s' >&2\nexit 1\n", escaped)
+	registerFleetGHHook(t, root, script)
 }
 
 func fixedClock(stepSeconds int) func() time.Time {
@@ -118,7 +416,9 @@ func findRepoCheckpoint(t *testing.T, repos []fleet.RepoCheckpoint, id string) f
 }
 
 func TestManifestAndDiscoveryResolution(t *testing.T) {
+	t.Parallel()
 	t.Run("valid_manifest_tags_and_overrides", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		repoAlpha := initGitRepo(t, filepath.Join(root, "repos", "alpha"), map[string]string{
 			"README.md": "alpha\n",
@@ -205,6 +505,7 @@ func TestManifestAndDiscoveryResolution(t *testing.T) {
 	})
 
 	t.Run("repos_dir_discovery_and_explicit_repos_dedup", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		reposDir := filepath.Join(root, "estate")
 		svcB := initGitRepo(t, filepath.Join(reposDir, "svc-b"), map[string]string{"README.md": "b\n"})
@@ -252,6 +553,7 @@ func TestManifestAndDiscoveryResolution(t *testing.T) {
 	})
 
 	t.Run("boundary_rejections", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		validRepo := initGitRepo(t, filepath.Join(root, "ok-repo"), map[string]string{"README.md": "ok\n"})
 
@@ -310,6 +612,7 @@ func TestManifestAndDiscoveryResolution(t *testing.T) {
 }
 
 func TestFleetInventoryDiscoverAndDuckDBRollup(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	stateDir := filepath.Join(root, "fleet-state")
 
@@ -519,7 +822,9 @@ func TestFleetInventoryDiscoverAndDuckDBRollup(t *testing.T) {
 }
 
 func TestFleetWaveBudgetDeferralAndResumableCheckpoints(t *testing.T) {
+	t.Parallel()
 	t.Run("priority_wave_step_budget_resume_and_head_invalidation", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
 
@@ -777,6 +1082,7 @@ func TestFleetWaveBudgetDeferralAndResumableCheckpoints(t *testing.T) {
 	})
 
 	t.Run("max_repos_deferral", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
 		repo1 := initGitRepo(t, filepath.Join(root, "svc-1"), map[string]string{
@@ -815,9 +1121,10 @@ func TestFleetWaveBudgetDeferralAndResumableCheckpoints(t *testing.T) {
 	})
 
 	t.Run("max_open_prs_deferral_and_lowered_budget_on_resume", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
-		ghCounter, ghLog := installFakeGH(t)
+		ghCounter, ghLog := installFakeGH(t, root)
 
 		repo1 := initGitRepo(t, filepath.Join(root, "pr-repo-1"), map[string]string{
 			"nginx/site.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
@@ -911,7 +1218,9 @@ func TestFleetWaveBudgetDeferralAndResumableCheckpoints(t *testing.T) {
 }
 
 func TestFleetCheckpointSymlinkConfinementAndInvariants(t *testing.T) {
+	t.Parallel()
 	t.Run("symlinked_state_dir_rejected", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		outsideDir := t.TempDir()
 		realInWorkspace := filepath.Join(root, "real-state")
@@ -996,6 +1305,7 @@ func TestFleetCheckpointSymlinkConfinementAndInvariants(t *testing.T) {
 	})
 
 	t.Run("symlinked_cboms_subdir_rejected_by_run", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		repo := initGitRepo(t, filepath.Join(root, "repo"), map[string]string{
 			"nginx/pqc.conf": "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n",
@@ -1265,6 +1575,7 @@ func TestFleetCheckpointSymlinkConfinementAndInvariants(t *testing.T) {
 }
 
 func TestFleetFailureAndPlateauIsolation(t *testing.T) {
+	t.Parallel()
 	setupRepos := func(t *testing.T) (string, string, func(context.Context, migrate.AgentRequest) (migrate.AgentResponse, error), *[]string) {
 		t.Helper()
 		root := t.TempDir()
@@ -1460,10 +1771,12 @@ func TestFleetFailureAndPlateauIsolation(t *testing.T) {
 }
 
 func TestFleetReviewHardeningRegressions(t *testing.T) {
+	t.Parallel()
 	t.Run("install_gate_open_prs_respects_max_open_prs_1_and_skips_reinstall_on_resume", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
-		ghCounter, ghLog := installFakeGH(t)
+		ghCounter, ghLog := installFakeGH(t, root)
 
 		repo := initGitRepo(t, filepath.Join(root, "gate-svc"), map[string]string{
 			"nginx/site.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
@@ -1546,6 +1859,7 @@ func TestFleetReviewHardeningRegressions(t *testing.T) {
 	})
 
 	t.Run("policy_change_closed_pr_and_drifted_branch_reinvoke_runner", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
 		repo := initGitRepo(t, filepath.Join(root, "policy-svc"), map[string]string{
@@ -1650,6 +1964,7 @@ func TestFleetReviewHardeningRegressions(t *testing.T) {
 	})
 
 	t.Run("skipped_repo_step_fails_cleanly_and_stage1_target_filters_align", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
 		repo := initGitRepo(t, filepath.Join(root, "stacked-svc"), map[string]string{
@@ -1703,6 +2018,7 @@ func TestFleetReviewHardeningRegressions(t *testing.T) {
 	})
 
 	t.Run("three_repo_prior_stalled_preserves_failure_without_oscillation", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
 
@@ -1823,6 +2139,7 @@ func TestFleetReviewHardeningRegressions(t *testing.T) {
 	})
 
 	t.Run("removed_repo_pruned_from_rollup_and_failures", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
 		badRepo := initGitRepo(t, filepath.Join(root, "bad-svc"), map[string]string{
@@ -1972,6 +2289,7 @@ func TestFleetReviewHardeningRegressions(t *testing.T) {
 	})
 
 	t.Run("symlinked_parent_dir_in_root_cbom_symlink_and_fifo_manifest_rejected", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		outside := t.TempDir()
 		repo := initGitRepo(t, filepath.Join(root, "sec-svc"), map[string]string{
@@ -2073,9 +2391,10 @@ func TestFleetReviewHardeningRegressions(t *testing.T) {
 	})
 
 	t.Run("resume_adding_install_gate_open_prs_or_base_change_does_not_skip", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
-		ghCounter, _ := installFakeGH(t)
+		ghCounter, _ := installFakeGH(t, root)
 
 		repo := initGitRepo(t, filepath.Join(root, "upgrade-svc"), map[string]string{
 			"nginx/site.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
@@ -2194,9 +2513,10 @@ func TestFleetReviewHardeningRegressions(t *testing.T) {
 	})
 
 	t.Run("prior_stalled_preserves_plateau_when_install_gate_exhausts_max_open_prs", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
-		_, _ = installFakeGH(t)
+		_, _ = installFakeGH(t, root)
 
 		repo := initGitRepo(t, filepath.Join(root, "stalled-gate-svc"), map[string]string{
 			"nginx/site.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
@@ -2249,6 +2569,7 @@ func TestFleetReviewHardeningRegressions(t *testing.T) {
 	})
 
 	t.Run("blank_and_comma_only_targets_behave_as_unfiltered", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
 		repo := initGitRepo(t, filepath.Join(root, "blank-targets-svc"), map[string]string{

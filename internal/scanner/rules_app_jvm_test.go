@@ -24,6 +24,7 @@ func mustPolicies(t *testing.T) (policy.Policy, policy.Policy) {
 }
 
 func TestJavaSSLContextAndEnabledProtocols(t *testing.T) {
+	t.Parallel()
 	hybrid, _ := mustPolicies(t)
 
 	for _, tc := range []struct {
@@ -248,6 +249,7 @@ class Net {
 }
 
 func TestJavaIndirectKeyPairGeneratorAndSpecs(t *testing.T) {
+	t.Parallel()
 	hybrid, cnsa := mustPolicies(t)
 
 	t.Run("rsa_bitshift_arithmetic_and_const", func(t *testing.T) {
@@ -391,6 +393,7 @@ class Sigs {
 }
 
 func TestJavaMLDSAAndMLKEMPolicies(t *testing.T) {
+	t.Parallel()
 	hybrid, cnsa := mustPolicies(t)
 
 	t.Run("java_mldsa_variants", func(t *testing.T) {
@@ -480,6 +483,7 @@ fun setup() {
 }
 
 func TestJavaVerifyFileRemediationFailClosed(t *testing.T) {
+	t.Parallel()
 	hybrid, cnsa := mustPolicies(t)
 
 	javaTLSBase := []byte(`import javax.net.ssl.SSLContext;

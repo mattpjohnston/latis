@@ -11,6 +11,7 @@ import (
 )
 
 func TestCloudFormationConditionStaticallyFalseFailsClosed(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -232,6 +233,7 @@ Resources:
 }
 
 func TestCloudFormationConditionParameterDrivenAndStaticallyTrue(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -409,6 +411,7 @@ Resources:
 }
 
 func TestCloudFormationInvalidNeverFlipsAndDiamondDAGMemoized(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)

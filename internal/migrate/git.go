@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -18,12 +19,33 @@ type gitFileChange struct {
 }
 
 func runGit(ctx context.Context, repoRoot string, args ...string) (string, error) {
+	return runGitWithEnv(ctx, repoRoot, nil, args...)
+}
+
+func runGitWithEnv(ctx context.Context, repoRoot string, extraEnv []string, args ...string) (string, error) {
 	cmd := gitutil.Command(ctx, repoRoot, args...)
+	if len(extraEnv) > 0 {
+		cmd.Env = append(cmd.Env, extraEnv...)
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return strings.TrimSpace(string(out)), fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+func gitCommitDateEnv(getenv func(string) string) []string {
+	if getenv == nil {
+		return nil
+	}
+	var env []string
+	if v := getenv("GIT_AUTHOR_DATE"); v != "" {
+		env = append(env, "GIT_AUTHOR_DATE="+v)
+	}
+	if v := getenv("GIT_COMMITTER_DATE"); v != "" {
+		env = append(env, "GIT_COMMITTER_DATE="+v)
+	}
+	return env
 }
 
 func gitCommitIdentityArgs(ctx context.Context, repoRoot string) []string {
@@ -305,8 +327,63 @@ func gitAddWorktree(ctx context.Context, repoRoot, wtDir, branch, baseRef string
 }
 
 func gitRemoveWorktree(ctx context.Context, repoRoot, wtDir string) {
-	_, _ = runGit(ctx, repoRoot, "worktree", "remove", "--force", wtDir)
-	_, _ = runGit(ctx, repoRoot, "worktree", "prune")
+	if _, err := runGit(ctx, repoRoot, "worktree", "remove", "--force", wtDir); err == nil {
+		return
+	}
+	// Never run repository-wide `git worktree prune`; remove only the admin entry
+	// owned by wtDir so unrelated moved/prunable worktrees stay registered.
+	removeOwnedWorktreeAdminEntry(ctx, repoRoot, wtDir)
+	_ = os.RemoveAll(wtDir)
+}
+
+func removeOwnedWorktreeAdminEntry(ctx context.Context, repoRoot, wtDir string) {
+	commonDir, err := runGit(ctx, repoRoot, "rev-parse", "--git-common-dir")
+	if err != nil || commonDir == "" {
+		return
+	}
+	if !filepath.IsAbs(commonDir) {
+		commonDir = filepath.Join(repoRoot, commonDir)
+	}
+	worktreesDir := filepath.Join(commonDir, "worktrees")
+	entries, readErr := os.ReadDir(worktreesDir)
+	if readErr != nil {
+		return
+	}
+	absWT, absErr := filepath.Abs(wtDir)
+	if absErr != nil {
+		absWT = wtDir
+	}
+	want := filepath.Clean(filepath.Join(absWT, ".git"))
+	wantEval := ""
+	if resolved, evalErr := filepath.EvalSymlinks(absWT); evalErr == nil {
+		wantEval = filepath.Clean(filepath.Join(resolved, ".git"))
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		entryDir := filepath.Join(worktreesDir, entry.Name())
+		raw, gErr := os.ReadFile(filepath.Join(entryDir, "gitdir"))
+		if gErr != nil {
+			continue
+		}
+		got := strings.TrimSpace(string(raw))
+		if got == "" {
+			continue
+		}
+		if !filepath.IsAbs(got) {
+			got = filepath.Join(entryDir, got)
+		}
+		gotClean := filepath.Clean(got)
+		gotEval := ""
+		if resolved, evalErr := filepath.EvalSymlinks(filepath.Dir(gotClean)); evalErr == nil {
+			gotEval = filepath.Clean(filepath.Join(resolved, filepath.Base(gotClean)))
+		}
+		if gotClean == want || (wantEval != "" && gotClean == wantEval) || (gotEval != "" && (gotEval == want || (wantEval != "" && gotEval == wantEval))) {
+			_ = os.RemoveAll(entryDir)
+			return
+		}
+	}
 }
 
 func gitResetWorktreeToBranch(ctx context.Context, wtDir, branch, sha string) {
@@ -328,7 +405,7 @@ func gitRestoreOrDeleteBranch(ctx context.Context, repoRoot, branch, priorBranch
 	}
 }
 
-func gitCommitWorkingTree(ctx context.Context, repoRoot, message string) (bool, error) {
+func gitCommitWorkingTree(ctx context.Context, repoRoot, message string, getenv func(string) string) (bool, error) {
 	status, err := runGit(ctx, repoRoot, "status", "--porcelain")
 	if err != nil {
 		return false, err
@@ -340,7 +417,7 @@ func gitCommitWorkingTree(ctx context.Context, repoRoot, message string) (bool, 
 		return false, err
 	}
 	commitArgs := append(gitCommitIdentityArgs(ctx, repoRoot), "commit", "--no-verify", "-m", message)
-	if _, err := runGit(ctx, repoRoot, commitArgs...); err != nil {
+	if _, err := runGitWithEnv(ctx, repoRoot, gitCommitDateEnv(getenv), commitArgs...); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -349,7 +426,7 @@ func gitCommitWorkingTree(ctx context.Context, repoRoot, message string) (bool, 
 // gitSquashOntoBasePlumbing builds the squashed commit directly from the pre-verified
 // verifiedTreeSHA using hook-free git plumbing (commit-tree + atomic compare-and-swap update-ref)
 // against expectedStepSHA and asserts tree equality throughout.
-func gitSquashOntoBasePlumbing(ctx context.Context, repoRoot, wtDir, branch, baseSHA, expectedStepSHA, verifiedTreeSHA, message string) (string, error) {
+func gitSquashOntoBasePlumbing(ctx context.Context, repoRoot, wtDir, branch, baseSHA, expectedStepSHA, verifiedTreeSHA, message string, getenv func(string) string) (string, error) {
 	if expectedStepSHA == "" || verifiedTreeSHA == "" {
 		return "", errors.New("verified commit SHA and tree SHA are required before squash")
 	}
@@ -379,7 +456,7 @@ func gitSquashOntoBasePlumbing(ctx context.Context, repoRoot, wtDir, branch, bas
 	}
 
 	commitArgs := append(gitCommitIdentityArgs(ctx, repoRoot), "commit-tree", verifiedTreeSHA, "-p", baseSHA, "-m", message)
-	newSHA, err := runGit(ctx, repoRoot, commitArgs...)
+	newSHA, err := runGitWithEnv(ctx, repoRoot, gitCommitDateEnv(getenv), commitArgs...)
 	if err != nil {
 		return "", err
 	}

@@ -12,6 +12,7 @@ import (
 )
 
 func TestNodeTLSVersionsAndContextsAcrossExtensions(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -233,6 +234,7 @@ import { createServer } from 'node:https';
 }
 
 func TestNodeConstantFoldingModulusCurveAndOIDs(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -334,6 +336,7 @@ export const out = [
 }
 
 func TestNodeVerifyFileRemediationFailClosed(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)

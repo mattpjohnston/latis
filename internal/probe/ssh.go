@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/mattpjohnston/latis/internal/policy"
@@ -17,6 +18,9 @@ import (
 // SSHProbeResult captures RFC 4253 SSH_MSG_KEXINIT wire negotiation offers.
 type SSHProbeResult struct {
 	Target            string   `json:"target"`
+	TCPConnected      bool     `json:"tcp_connected,omitempty"`
+	DialedRemoteAddr  string   `json:"dialed_remote_addr,omitempty"`
+	ProbeIncomplete   bool     `json:"probe_incomplete,omitempty"`
 	Banner            string   `json:"banner,omitempty"`
 	KEXAlgorithms     []string `json:"kex_algorithms,omitempty"`
 	HostKeyAlgorithms []string `json:"host_key_algorithms,omitempty"`
@@ -28,6 +32,9 @@ type SSHProbeResult struct {
 // SSH connects directly over TCP, exchanges RFC 4253 version banners, and parses
 // the server's SSH_MSG_KEXINIT packet without shelling out to external ssh binaries.
 func SSH(ctx context.Context, target string, timeout time.Duration) SSHProbeResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
@@ -35,39 +42,86 @@ func SSH(ctx context.Context, target string, timeout time.Duration) SSHProbeResu
 		target = net.JoinHostPort(strings.Trim(target, "[]"), "22")
 	}
 
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return SSHProbeResult{
+			Target:          target,
+			ProbeIncomplete: true,
+			Error:           ctxErr.Error(),
+		}
+	}
+
+	dialDeadlineFromParentCtx := deadlineFromParentCtx(ctx, timeout)
+
 	dialer := &net.Dialer{Timeout: timeout}
 	conn, err := dialer.DialContext(ctx, "tcp", target)
 	if err != nil {
-		return SSHProbeResult{Target: target, Error: err.Error()}
+		incomplete := isParentContextError(ctx, err) ||
+			(isNetTimeoutError(err) && (dialDeadlineFromParentCtx || ctx.Err() != nil))
+		return SSHProbeResult{
+			Target:          target,
+			ProbeIncomplete: incomplete,
+			Error:           err.Error(),
+		}
 	}
 	defer func() { _ = conn.Close() }()
 
+	remoteAddr := ""
+	if ra := conn.RemoteAddr(); ra != nil {
+		remoteAddr = ra.String()
+	}
+	res := SSHProbeResult{
+		Target:           target,
+		TCPConnected:     true,
+		DialedRemoteAddr: remoteAddr,
+	}
+
 	deadline := time.Now().Add(timeout)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+	deadlineFromParentCtx := false
+	if ctxDeadline, ok := ctx.Deadline(); ok && !ctxDeadline.After(deadline) {
 		deadline = ctxDeadline
+		deadlineFromParentCtx = true
 	}
 	_ = conn.SetDeadline(deadline)
+
+	var closedByParentCtx atomic.Bool
+	stopCancel := context.AfterFunc(ctx, func() {
+		closedByParentCtx.Store(true)
+		_ = conn.SetDeadline(time.Now())
+		_ = conn.Close()
+	})
+	defer stopCancel()
+
+	isInterrupted := func(opErr error) bool {
+		return closedByParentCtx.Load() ||
+			isParentContextError(ctx, opErr) ||
+			(isNetTimeoutError(opErr) && (deadlineFromParentCtx || ctx.Err() != nil))
+	}
 
 	reader := bufio.NewReaderSize(conn, 8192)
 	banner, err := readSSHBanner(reader)
 	if err != nil {
-		return SSHProbeResult{Target: target, Error: err.Error()}
+		res.ProbeIncomplete = isInterrupted(err)
+		res.Error = err.Error()
+		return res
 	}
 	if _, writeErr := io.WriteString(conn, "SSH-2.0-LatisProbe\r\n"); writeErr != nil {
-		return SSHProbeResult{Target: target, Banner: banner, Error: fmt.Sprintf("write client banner: %v", writeErr)}
+		res.Banner = banner
+		res.ProbeIncomplete = isInterrupted(writeErr)
+		res.Error = fmt.Sprintf("write client banner: %v", writeErr)
+		return res
 	}
 
 	kexAlgos, hostKeyAlgos, err := readSSHKexInit(reader)
 	if err != nil {
-		return SSHProbeResult{Target: target, Banner: banner, Error: err.Error()}
+		res.Banner = banner
+		res.ProbeIncomplete = isInterrupted(err)
+		res.Error = err.Error()
+		return res
 	}
 
-	res := SSHProbeResult{
-		Target:            target,
-		Banner:            banner,
-		KEXAlgorithms:     kexAlgos,
-		HostKeyAlgorithms: hostKeyAlgos,
-	}
+	res.Banner = banner
+	res.KEXAlgorithms = kexAlgos
+	res.HostKeyAlgorithms = hostKeyAlgos
 	for _, k := range kexAlgos {
 		if strings.Contains(strings.ToLower(k), "mlkem") {
 			res.PQCKEXActive = true
@@ -83,16 +137,38 @@ func SSH(ctx context.Context, target string, timeout time.Duration) SSHProbeResu
 	return res
 }
 
+func isNetTimeoutError(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+const (
+	maxSSHBannerLines     = 32
+	maxSSHBannerLineBytes = 512
+)
+
 func readSSHBanner(r *bufio.Reader) (string, error) {
-	for range 32 {
-		line, err := r.ReadString('\n')
-		if err != nil {
-			return "", fmt.Errorf("read SSH banner: %w", err)
+	var buf [maxSSHBannerLineBytes]byte
+	for range maxSSHBannerLines {
+		// Read byte-by-byte from the shared bufio.Reader with a hard per-line bound
+		// so a stream without '\n' cannot allocate unbounded memory while preserving
+		// any coalesced SSH_MSG_KEXINIT bytes buffered after the banner's '\n'.
+		n := 0
+		for {
+			b, err := r.ReadByte()
+			if err != nil {
+				return "", fmt.Errorf("read SSH banner: %w", err)
+			}
+			buf[n] = b
+			n++
+			if b == '\n' {
+				break
+			}
+			if n >= maxSSHBannerLineBytes {
+				return "", errors.New("SSH banner line exceeded 512 bytes")
+			}
 		}
-		if len(line) > 512 {
-			return "", errors.New("SSH banner line exceeded 512 bytes")
-		}
-		trimmed := strings.TrimRight(line, "\r\n")
+		trimmed := strings.TrimRight(string(buf[:n]), "\r\n")
 		if strings.HasPrefix(trimmed, "SSH-") {
 			return trimmed, nil
 		}

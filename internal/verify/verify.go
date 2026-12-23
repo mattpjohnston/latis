@@ -1,6 +1,7 @@
 package verify
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -10,13 +11,17 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/mattpjohnston/latis/internal/policy"
@@ -39,6 +44,10 @@ type CertSummary struct {
 // TLSProbeResult captures ground-truth wire-level TLS handshake negotiation.
 type TLSProbeResult struct {
 	Target                  string        `json:"target"`
+	TCPConnected            bool          `json:"tcp_connected,omitempty"`
+	DialedRemoteAddr        string        `json:"dialed_remote_addr,omitempty"`
+	CleartextObserved       bool          `json:"cleartext_observed,omitempty"`
+	ProbeIncomplete         bool          `json:"probe_incomplete,omitempty"`
 	TLSVersion              string        `json:"tls_version"`
 	CipherSuite             string        `json:"cipher_suite"`
 	NegotiatedGroup         string        `json:"negotiated_group"`
@@ -83,19 +92,44 @@ type Report struct {
 	LoopbackClassic *TLSProbeResult   `json:"loopback_classical_downgrade,omitempty"`
 }
 
+// ProbeTLSOptions configures native Go TLS wire probing behavior.
+type ProbeTLSOptions struct {
+	InsecureSkipVerify bool
+	Timeout            time.Duration
+	// CheckCleartextFallback enables bounded HTTP cleartext detection after a TLS
+	// handshake failure. Defaults to false so PQC-only probes preserve wire behavior.
+	CheckCleartextFallback bool
+}
+
 // ProbeTLS performs a native Go TLS 1.3 handshake against host:port using hybrid ML-KEM,
 // captures the full peer certificate chain, and runs classical-only and TLS 1.2 downgrade
 // probes to determine ground-truth fallback posture on the wire.
 func ProbeTLS(ctx context.Context, target string, insecureSkipVerify bool, timeout time.Duration) TLSProbeResult {
-	if !strings.Contains(target, ":") {
-		target += ":443"
+	return ProbeTLSWithOptions(ctx, target, ProbeTLSOptions{
+		InsecureSkipVerify:     insecureSkipVerify,
+		Timeout:                timeout,
+		CheckCleartextFallback: true,
+	})
+}
+
+// ProbeTLSWithOptions performs a native Go TLS 1.3 handshake against host:port using opts.
+// Cleartext HTTP fallback verification runs only when opts.CheckCleartextFallback is true.
+func ProbeTLSWithOptions(ctx context.Context, target string, opts ProbeTLSOptions) TLSProbeResult {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	host, _, _ := net.SplitHostPort(target)
+	var host string
+	target, host = normalizeTLSTarget(target)
+	if target == "" {
+		return TLSProbeResult{
+			Error: "empty TLS probe target",
+		}
+	}
 
 	pqcCfg := &tls.Config{
 		ServerName:         host,
-		InsecureSkipVerify: insecureSkipVerify, //nolint:gosec // probe mode for internal or self-signed staging endpoints
-		MinVersion:         tls.VersionTLS12,   // latis-exempt: probe must connect to legacy TLS 1.2 endpoints to diagnose them
+		InsecureSkipVerify: opts.InsecureSkipVerify, //nolint:gosec // probe mode for internal or self-signed staging endpoints
+		MinVersion:         tls.VersionTLS12,        // latis-exempt: probe must connect to legacy TLS 1.2 endpoints to diagnose them
 		CurvePreferences: []tls.CurveID{
 			tls.X25519MLKEM768,
 			tls.SecP384r1MLKEM1024,
@@ -106,20 +140,61 @@ func ProbeTLS(ctx context.Context, target string, insecureSkipVerify bool, timeo
 
 	dialCtx := ctx
 	var cancel context.CancelFunc
-	if timeout > 0 {
-		dialCtx, cancel = context.WithTimeout(ctx, timeout)
+	if opts.Timeout > 0 {
+		dialCtx, cancel = context.WithTimeout(ctx, opts.Timeout)
 		defer cancel()
 	}
+	// Compare ctx.Deadline() against dialCtx's actual deadline captured before dialing
+	// so TCP dial latency cannot skew hsDeadlineFromParent into false-positive ProbeIncomplete.
+	hsDeadlineFromParent := false
+	if ctxDeadline, ok := ctx.Deadline(); ok {
+		if dialDeadline, hasDialDeadline := dialCtx.Deadline(); hasDialDeadline && !ctxDeadline.After(dialDeadline) {
+			hsDeadlineFromParent = true
+		}
+	}
 
-	tcpConn, err := (&net.Dialer{Timeout: timeout}).DialContext(dialCtx, "tcp", target)
+	// Pass the parent ctx to net.Dialer so per-target SYN timeouts surface as net i/o timeouts
+	// rather than context.DeadlineExceeded while still honoring parent context cancellation/deadlines.
+	dialDeadlineFromParent := deadlineFromParentCtx(ctx, opts.Timeout)
+	tcpConn, err := (&net.Dialer{Timeout: opts.Timeout}).DialContext(ctx, "tcp", target)
 	if err != nil {
-		return TLSProbeResult{Target: target, Error: err.Error()}
+		interrupted, _ := parentCtxInterrupted(ctx, err, dialDeadlineFromParent)
+		return TLSProbeResult{
+			Target:          target,
+			ProbeIncomplete: interrupted,
+			Error:           err.Error(),
+		}
+	}
+	remoteAddr := ""
+	if ra := tcpConn.RemoteAddr(); ra != nil {
+		remoteAddr = ra.String()
 	}
 	fc := newFlightCountingConn(tcpConn)
 	conn := tls.Client(fc, pqcCfg)
 	if hsErr := conn.HandshakeContext(dialCtx); hsErr != nil {
 		_ = conn.Close()
-		return TLSProbeResult{Target: target, Error: hsErr.Error()}
+		flight := fc.StopAndSnapshot()
+		probeIncomplete, _ := parentCtxInterrupted(ctx, hsErr, hsDeadlineFromParent)
+		cleartext := false
+		if opts.CheckCleartextFallback {
+			cleartextDialAddr := target
+			if remoteAddr != "" {
+				cleartextDialAddr = remoteAddr
+			}
+			var cleartextInterrupted bool
+			cleartext, cleartextInterrupted = detectCleartextAfterTLSFailure(ctx, cleartextDialAddr, host, opts.Timeout, hsErr, flight.ServerFlightBytes)
+			if cleartextInterrupted && !cleartext {
+				probeIncomplete = true
+			}
+		}
+		return TLSProbeResult{
+			Target:            target,
+			TCPConnected:      true,
+			DialedRemoteAddr:  remoteAddr,
+			CleartextObserved: cleartext,
+			ProbeIncomplete:   probeIncomplete,
+			Error:             hsErr.Error(),
+		}
 	}
 	flight := fc.StopAndSnapshot()
 	st := conn.ConnectionState()
@@ -130,6 +205,8 @@ func ProbeTLS(ctx context.Context, target string, insecureSkipVerify bool, timeo
 
 	res := TLSProbeResult{
 		Target:                  target,
+		TCPConnected:            true,
+		DialedRemoteAddr:        remoteAddr,
 		TLSVersion:              tls.VersionName(st.Version),
 		CipherSuite:             tls.CipherSuiteName(st.CipherSuite),
 		NegotiatedGroup:         st.CurveID.String(),
@@ -189,11 +266,12 @@ func ProbeTLS(ctx context.Context, target string, insecureSkipVerify bool, timeo
 		}
 	}
 
+	classicDeadlineFromParent := deadlineFromParentCtx(ctx, opts.Timeout)
 	classicDialer := &tls.Dialer{
-		NetDialer: &net.Dialer{Timeout: timeout},
+		NetDialer: &net.Dialer{Timeout: opts.Timeout},
 		Config: &tls.Config{
 			ServerName:         host,
-			InsecureSkipVerify: insecureSkipVerify,                       //nolint:gosec // probe mode for internal or self-signed staging endpoints
+			InsecureSkipVerify: opts.InsecureSkipVerify,                  //nolint:gosec // probe mode for internal or self-signed staging endpoints
 			MinVersion:         tls.VersionTLS12,                         // latis-exempt: probe must connect to legacy TLS 1.2 endpoints to diagnose them
 			CurvePreferences:   []tls.CurveID{tls.X25519, tls.CurveP256}, // latis-exempt: intentional classical-only fallback probe
 		},
@@ -201,15 +279,20 @@ func ProbeTLS(ctx context.Context, target string, insecureSkipVerify bool, timeo
 	if c2, err2 := classicDialer.DialContext(ctx, "tcp", target); err2 == nil {
 		res.ClassicalFallback = true
 		_ = c2.Close()
+	} else if interrupted, errMsg := parentCtxInterrupted(ctx, err2, classicDeadlineFromParent); interrupted {
+		res.ProbeIncomplete = true
+		res.Error = errMsg
+		return res
 	}
 
+	tls12DeadlineFromParent := deadlineFromParentCtx(ctx, opts.Timeout)
 	tls12Dialer := &tls.Dialer{
-		NetDialer: &net.Dialer{Timeout: timeout},
+		NetDialer: &net.Dialer{Timeout: opts.Timeout},
 		Config: &tls.Config{
 			ServerName:         host,
-			InsecureSkipVerify: insecureSkipVerify, //nolint:gosec // probe mode for internal or self-signed staging endpoints
-			MinVersion:         tls.VersionTLS12,   // latis-exempt: intentional TLS 1.2 downgrade probe
-			MaxVersion:         tls.VersionTLS12,   // latis-exempt: intentional TLS 1.2 downgrade probe
+			InsecureSkipVerify: opts.InsecureSkipVerify, //nolint:gosec // probe mode for internal or self-signed staging endpoints
+			MinVersion:         tls.VersionTLS12,        // latis-exempt: intentional TLS 1.2 downgrade probe
+			MaxVersion:         tls.VersionTLS12,        // latis-exempt: intentional TLS 1.2 downgrade probe
 		},
 	}
 	if c3, err3 := tls12Dialer.DialContext(ctx, "tcp", target); err3 == nil {
@@ -217,6 +300,10 @@ func ProbeTLS(ctx context.Context, target string, insecureSkipVerify bool, timeo
 			res.TLS12DowngradeAllowed = true
 		}
 		_ = c3.Close()
+	} else if interrupted, errMsg := parentCtxInterrupted(ctx, err3, tls12DeadlineFromParent); interrupted {
+		res.ProbeIncomplete = true
+		res.Error = errMsg
+		return res
 	}
 
 	return res
@@ -312,6 +399,187 @@ func SSHConfig(ctx context.Context, cfgFile string) SSHConfigResult {
 
 func isPQCCurveID(id tls.CurveID) bool {
 	return id == tls.X25519MLKEM768 || id == tls.SecP256r1MLKEM768 || id == tls.SecP384r1MLKEM1024 || id == tls.CurveID(514)
+}
+
+func isParentContextError(ctx context.Context, err error) bool {
+	if ctx == nil || ctx.Err() == nil || err == nil {
+		return false
+	}
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+}
+
+func deadlineFromParentCtx(ctx context.Context, timeout time.Duration) bool {
+	if ctx == nil {
+		return false
+	}
+	ctxDeadline, ok := ctx.Deadline()
+	if !ok {
+		return false
+	}
+	return timeout <= 0 || !ctxDeadline.After(time.Now().Add(timeout))
+}
+
+func parentCtxInterrupted(ctx context.Context, err error, fromParentDeadline bool) (bool, string) {
+	if err == nil {
+		return false, ""
+	}
+	if isParentContextError(ctx, err) {
+		return true, ctx.Err().Error()
+	}
+	if fromParentDeadline && (isNetTimeoutError(err) || errors.Is(err, context.DeadlineExceeded)) {
+		if ctx != nil && ctx.Err() != nil {
+			return true, ctx.Err().Error()
+		}
+		return true, context.DeadlineExceeded.Error()
+	}
+	if ctx != nil && ctx.Err() != nil && isNetTimeoutError(err) {
+		return true, ctx.Err().Error()
+	}
+	return false, ""
+}
+
+func detectCleartextAfterTLSFailure(ctx context.Context, target, host string, timeout time.Duration, hsErr error, serverBytes int) (cleartext bool, ctxInterrupted bool) {
+	var recErr tls.RecordHeaderError
+	if errors.As(hsErr, &recErr) {
+		if hasCleartextHTTPPrefix(recErr.RecordHeader[:]) {
+			return true, false
+		}
+		return probeCleartextHTTP(ctx, target, host, timeout)
+	}
+
+	// If the peer already sent bytes and crypto/tls did not report a RecordHeaderError,
+	// it spoke valid TLS record framing (e.g. TLS alert or certificate verification failure).
+	if serverBytes > 0 {
+		return false, false
+	}
+
+	// Some plaintext HTTP servers (including Go net/http) block waiting for '\n' on a
+	// binary TLS ClientHello that happens to contain no 0x0a byte, causing HandshakeContext
+	// to time out or receive EOF without a RecordHeaderError. Other plaintext HTTP servers
+	// reject the binary ClientHello after reading an initial chunk and close without draining
+	// unread socket bytes, producing a TCP RST (*net.OpError such as ECONNRESET/EPIPE/ECONNABORTED)
+	// with zero server flight bytes. Positively verify with a short bounded HTTP HEAD request;
+	// only an explicit "HTTP/" response counts as cleartext.
+	var opErr *net.OpError
+	if errors.Is(hsErr, context.DeadlineExceeded) || errors.Is(hsErr, context.Canceled) || errors.Is(hsErr, io.EOF) || errors.Is(hsErr, io.ErrUnexpectedEOF) || isNetTimeoutError(hsErr) || errors.As(hsErr, &opErr) {
+		if ctx.Err() != nil {
+			return false, true
+		}
+		return probeCleartextHTTP(ctx, target, host, timeout)
+	}
+	return false, false
+}
+
+func normalizeTLSTarget(raw string) (string, string) {
+	target := strings.TrimSpace(raw)
+	if target == "" {
+		return "", ""
+	}
+	if host, port, err := net.SplitHostPort(target); err == nil {
+		if strings.TrimSpace(host) == "" {
+			return "", ""
+		}
+		if port == "" {
+			return net.JoinHostPort(host, "443"), host
+		}
+		return target, host
+	}
+	bare := target
+	if strings.HasPrefix(bare, "[") && strings.HasSuffix(bare, "]") {
+		bare = bare[1 : len(bare)-1]
+		if strings.TrimSpace(bare) == "" {
+			return "", ""
+		}
+	}
+	if addr, err := netip.ParseAddr(bare); err == nil {
+		normHost := addr.String()
+		return net.JoinHostPort(normHost, "443"), normHost
+	}
+	if !strings.Contains(target, ":") {
+		return net.JoinHostPort(target, "443"), target
+	}
+	return target, ""
+}
+
+func probeCleartextHTTP(ctx context.Context, target, host string, timeout time.Duration) (cleartext bool, ctxInterrupted bool) {
+	if ctx.Err() != nil {
+		return false, true
+	}
+	probeTimeout := shortCleartextProbeTimeout(timeout)
+
+	// Pass the parent ctx directly to net.Dialer (with Timeout: probeTimeout) so per-target
+	// dial timeouts surface as net i/o timeouts while parent ctx cancellation/deadlines
+	// surface directly as context errors.
+	dialDeadlineFromParent := deadlineFromParentCtx(ctx, probeTimeout)
+	conn, err := (&net.Dialer{Timeout: probeTimeout}).DialContext(ctx, "tcp", target)
+	if err != nil {
+		interrupted, _ := parentCtxInterrupted(ctx, err, dialDeadlineFromParent)
+		return false, interrupted
+	}
+	defer func() { _ = conn.Close() }()
+
+	var closedByParentCtx atomic.Bool
+	stopCancel := context.AfterFunc(ctx, func() {
+		closedByParentCtx.Store(true)
+		_ = conn.Close()
+	})
+	defer stopCancel()
+
+	deadline := time.Now().Add(probeTimeout)
+	deadlineFromParentCtx := false
+	if ctxDeadline, ok := ctx.Deadline(); ok && !ctxDeadline.After(deadline) {
+		deadline = ctxDeadline
+		deadlineFromParentCtx = true
+	}
+	_ = conn.SetDeadline(deadline)
+
+	req := fmt.Sprintf("HEAD / HTTP/1.0\r\nHost: %s\r\n\r\n", formatHTTPHostHeader(host))
+	if _, writeErr := io.WriteString(conn, req); writeErr != nil {
+		interrupted := closedByParentCtx.Load() || isParentContextError(ctx, writeErr) ||
+			(isNetTimeoutError(writeErr) && (deadlineFromParentCtx || ctx.Err() != nil))
+		return false, interrupted
+	}
+
+	var buf [64]byte
+	n, err := io.ReadAtLeast(conn, buf[:], len("HTTP/"))
+	if err != nil {
+		interrupted := closedByParentCtx.Load() || isParentContextError(ctx, err) ||
+			(isNetTimeoutError(err) && (deadlineFromParentCtx || ctx.Err() != nil))
+		return false, interrupted
+	}
+	if n < len("HTTP/") {
+		return false, false
+	}
+	return hasCleartextHTTPPrefix(buf[:n]), false
+}
+
+func hasCleartextHTTPPrefix(b []byte) bool {
+	return bytes.HasPrefix(b, []byte("HTTP/"))
+}
+
+func shortCleartextProbeTimeout(timeout time.Duration) time.Duration {
+	const maxProbe = 500 * time.Millisecond
+	if timeout <= 0 || timeout > maxProbe {
+		return maxProbe
+	}
+	return timeout
+}
+
+func formatHTTPHostHeader(host string) string {
+	h := strings.TrimSpace(host)
+	h = strings.NewReplacer("\r", "", "\n", "").Replace(h)
+	if h == "" {
+		return "localhost"
+	}
+	if strings.Contains(h, ":") && !strings.HasPrefix(h, "[") {
+		return "[" + h + "]"
+	}
+	return h
+}
+
+func isNetTimeoutError(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func serveLoopback(ctx context.Context, ln net.Listener, maxConns int) {

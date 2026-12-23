@@ -13,6 +13,7 @@ import (
 )
 
 func TestCLIOpenSSH106ObsoleteAlgorithmScan(t *testing.T) {
+	t.Parallel()
 	repo := t.TempDir()
 	writeTestFile(t, repo, "sshd_config", strings.Join([]string{
 		"KexAlgorithms mlkem768x25519-sha256",
@@ -93,6 +94,7 @@ func TestCLIOpenSSH106ObsoleteAlgorithmScan(t *testing.T) {
 }
 
 func TestCLIOpenSSH106WarnWeakCryptoScan(t *testing.T) {
+	t.Parallel()
 	t.Run("flags_warnweakcrypto_no_in_sshd_and_ssh_config", func(t *testing.T) {
 		repo := t.TempDir()
 		writeTestFile(t, repo, "sshd_config", strings.Join([]string{
@@ -177,6 +179,7 @@ func TestCLIOpenSSH106WarnWeakCryptoScan(t *testing.T) {
 }
 
 func TestCLIOpenSSH106DiffGateRegressions(t *testing.T) {
+	t.Parallel()
 	baseCfg := strings.Join([]string{
 		"KexAlgorithms mlkem768x25519-sha256",
 		"HostKeyAlgorithms ssh-mldsa44-ed25519",
@@ -227,6 +230,7 @@ func TestCLIOpenSSH106DiffGateRegressions(t *testing.T) {
 }
 
 func TestCLIOpenSSH106CrossFileCompat(t *testing.T) {
+	t.Parallel()
 	sshdCfg := strings.Join([]string{
 		"KexAlgorithms mlkem768x25519-sha256",
 		"HostKeyAlgorithms ssh-mldsa44-ed25519",
@@ -261,6 +265,7 @@ func TestCLIOpenSSH106CrossFileCompat(t *testing.T) {
 }
 
 func TestCLIOpenSSH106PlanSteps(t *testing.T) {
+	t.Parallel()
 	t.Run("schedules_step_for_obsolete_openssh_suffix", func(t *testing.T) {
 		repo := t.TempDir()
 		writeTestFile(t, repo, "sshd_config", strings.Join([]string{
@@ -310,6 +315,7 @@ func TestCLIOpenSSH106PlanSteps(t *testing.T) {
 }
 
 func TestCLIOpenSSH106MigrateRejectsObsoleteTarget(t *testing.T) {
+	t.Parallel()
 	repo := t.TempDir()
 	mustGit := initTestGitRepo(t, repo)
 	writeTestFile(t, repo, "sshd_config", strings.Join([]string{
@@ -340,6 +346,7 @@ func TestCLIOpenSSH106MigrateRejectsObsoleteTarget(t *testing.T) {
 }
 
 func TestCLIOpenSSH106ProbeObsoleteAndValid(t *testing.T) {
+	t.Parallel()
 	startMockSSH := func(t *testing.T, banner, kex, hostKeys string) string {
 		t.Helper()
 		var lc net.ListenConfig
@@ -451,6 +458,7 @@ func TestCLIOpenSSH106ProbeObsoleteAndValid(t *testing.T) {
 }
 
 func TestCLIOpenSSH106ValidScanControls(t *testing.T) {
+	t.Parallel()
 	repo := t.TempDir()
 	writeTestFile(t, repo, "sshd_config", strings.Join([]string{
 		"KexAlgorithms mlkem768x25519-sha256",
@@ -535,6 +543,7 @@ func startLoopbackMockSSH(t *testing.T, banner, kex, hostKeys string) string {
 }
 
 func TestCLIOpenSSH106ObsoleteCertSuffixFailsClosed(t *testing.T) {
+	t.Parallel()
 	t.Run("scan_rejects_obsolete_cert_v01_and_accepts_106_cert", func(t *testing.T) {
 		repo := t.TempDir()
 		writeTestFile(t, repo, "sshd_config", strings.Join([]string{
@@ -659,6 +668,7 @@ func TestCLIOpenSSH106ObsoleteCertSuffixFailsClosed(t *testing.T) {
 }
 
 func TestCLIOpenSSH106WarnWeakCryptoAliases(t *testing.T) {
+	t.Parallel()
 	for _, val := range []string{"no-pq-kex", "false", "NO-PQ-KEX", "FALSE"} {
 		t.Run("scan_"+val, func(t *testing.T) {
 			repo := t.TempDir()
@@ -725,6 +735,7 @@ func TestCLIOpenSSH106WarnWeakCryptoAliases(t *testing.T) {
 }
 
 func TestCLIOpenSSH106MinusRemovalListAndIncludeContextAndCASig(t *testing.T) {
+	t.Parallel()
 	t.Run("minus_removal_list_adds_no_106_compat_and_no_obsolete_error", func(t *testing.T) {
 		repo := t.TempDir()
 		writeTestFile(t, repo, "Dockerfile", "FROM debian:trixie\nRUN apt-get install -y openssh-server=1:9.9p1-1\n")

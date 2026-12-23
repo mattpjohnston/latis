@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/mattpjohnston/latis/internal/migrate"
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/probe"
 	"github.com/mattpjohnston/latis/internal/rollup"
 )
 
@@ -71,20 +73,22 @@ type Manifest struct {
 	Version    string       `json:"version"`
 	Name       string       `json:"name,omitempty"`
 	Policy     string       `json:"policy,omitempty"`
+	Pack       model.PackID `json:"pack,omitempty"`
 	BaseBranch string       `json:"base_branch,omitempty"`
 	Repos      []RepoTarget `json:"repos"`
 }
 
 // RepoTarget defines one repository managed inside a fleet manifest.
 type RepoTarget struct {
-	ID         string   `json:"id"`
-	Path       string   `json:"path"`
-	BaseBranch string   `json:"base_branch,omitempty"`
-	Policy     string   `json:"policy,omitempty"`
-	Priority   int      `json:"priority,omitempty"`
-	Tags       []string `json:"tags,omitempty"`
-	Wave       int      `json:"wave,omitempty"`
-	Targets    []string `json:"targets,omitempty"`
+	ID         string       `json:"id"`
+	Path       string       `json:"path"`
+	BaseBranch string       `json:"base_branch,omitempty"`
+	Policy     string       `json:"policy,omitempty"`
+	Pack       model.PackID `json:"pack,omitempty"`
+	Priority   int          `json:"priority,omitempty"`
+	Tags       []string     `json:"tags,omitempty"`
+	Wave       int          `json:"wave,omitempty"`
+	Targets    []string     `json:"targets,omitempty"`
 }
 
 // Budget bounds fleet-scale migration blast radius across repositories, waves, steps, and open PRs.
@@ -138,7 +142,9 @@ type ProbeSummary struct {
 	TargetsProbed       int    `json:"targets_probed,omitempty"`
 	Reachable           int    `json:"reachable,omitempty"`
 	Unreachable         int    `json:"unreachable,omitempty"`
+	DriftFindings       int    `json:"drift_findings,omitempty"`
 	CBOMPath            string `json:"cbom_path,omitempty"`
+	SARIFPath           string `json:"sarif_path,omitempty"`
 }
 
 // MigrateSummary records bounded remediation metrics for one repository.
@@ -176,25 +182,26 @@ type MigrationInputKey struct {
 // RepoResumeKey captures every deterministic input that can change a repository's
 // scan, endpoint discovery/probe, remediation plan, or migration outcome.
 type RepoResumeKey struct {
-	RepoPath          string   `json:"repo_path,omitempty"`
-	BaseBranch        string   `json:"base_branch,omitempty"`
-	BaseBranchSHA     string   `json:"base_branch_sha,omitempty"`
-	Policy            string   `json:"policy,omitempty"`
-	PolicyDigest      string   `json:"policy_digest,omitempty"`
-	HeadSHA           string   `json:"head_sha,omitempty"`
-	TreeSHA           string   `json:"tree_sha,omitempty"`
-	ContentDigest     string   `json:"content_digest,omitempty"`
-	ToolVersion       string   `json:"tool_version,omitempty"`
-	IncludeTests      bool     `json:"include_tests,omitempty"`
-	UseAuditState     bool     `json:"use_audit_state,omitempty"`
-	SaveAuditState    bool     `json:"save_audit_state,omitempty"`
-	DiscoverEndpoints bool     `json:"discover_endpoints,omitempty"`
-	ProbeLive         bool     `json:"probe_live,omitempty"`
-	ProbeInsecure     bool     `json:"probe_insecure,omitempty"`
-	ProbeTimeoutNS    int64    `json:"probe_timeout_ns,omitempty"`
-	Targets           []string `json:"targets,omitempty"`
-	FeedbackHash      string   `json:"feedback_hash,omitempty"`
-	AuditStateHash    string   `json:"audit_state_hash,omitempty"`
+	RepoPath          string        `json:"repo_path,omitempty"`
+	BaseBranch        string        `json:"base_branch,omitempty"`
+	BaseBranchSHA     string        `json:"base_branch_sha,omitempty"`
+	Policy            string        `json:"policy,omitempty"`
+	PolicyDigest      string        `json:"policy_digest,omitempty"`
+	HeadSHA           string        `json:"head_sha,omitempty"`
+	TreeSHA           string        `json:"tree_sha,omitempty"`
+	ContentDigest     string        `json:"content_digest,omitempty"`
+	ToolVersion       string        `json:"tool_version,omitempty"`
+	IncludeTests      bool          `json:"include_tests,omitempty"`
+	UseAuditState     bool          `json:"use_audit_state,omitempty"`
+	SaveAuditState    bool          `json:"save_audit_state,omitempty"`
+	DiscoverEndpoints bool          `json:"discover_endpoints,omitempty"`
+	ProbeLive         bool          `json:"probe_live,omitempty"`
+	ProbeInsecure     bool          `json:"probe_insecure,omitempty"`
+	ProbeVantage      probe.Vantage `json:"probe_vantage,omitempty"`
+	ProbeTimeoutNS    int64         `json:"probe_timeout_ns,omitempty"`
+	Targets           []string      `json:"targets,omitempty"`
+	FeedbackHash      string        `json:"feedback_hash,omitempty"`
+	AuditStateHash    string        `json:"audit_state_hash,omitempty"`
 }
 
 // RepoCheckpoint persists the resumable per-repository orchestration state.
@@ -203,6 +210,7 @@ type RepoCheckpoint struct {
 	RepoPath         string            `json:"repo_path"`
 	BaseBranch       string            `json:"base_branch"`
 	Policy           string            `json:"policy"`
+	Pack             model.PackID      `json:"pack,omitempty"`
 	Priority         int               `json:"priority,omitempty"`
 	Tags             []string          `json:"tags,omitempty"`
 	HeadSHA          string            `json:"head_sha,omitempty"`
@@ -225,11 +233,15 @@ type TrackedPR struct {
 	Key             string             `json:"key"`
 	RepoID          string             `json:"repo_id"`
 	RepoPath        string             `json:"repo_path"`
+	Policy          string             `json:"policy,omitempty"`
+	Pack            model.PackID       `json:"pack,omitempty"`
+	BaseCommitSHA   string             `json:"base_commit_sha,omitempty"`
 	StepID          string             `json:"step_id"`
 	Wave            int                `json:"wave"`
 	Branch          string             `json:"branch"`
 	BaseBranch      string             `json:"base_branch"`
 	CommitSHA       string             `json:"commit_sha,omitempty"`
+	OriginCommitSHA string             `json:"origin_commit_sha,omitempty"`
 	VerifiedTreeSHA string             `json:"verified_tree_sha,omitempty"`
 	VerifiedInputs  *MigrationInputKey `json:"verified_inputs,omitempty"`
 	PRURL           string             `json:"pr_url,omitempty"`
@@ -251,6 +263,7 @@ type Checkpoint struct {
 	Version        string                    `json:"version"`
 	FleetName      string                    `json:"fleet_name,omitempty"`
 	Policy         string                    `json:"policy,omitempty"`
+	Pack           model.PackID              `json:"pack,omitempty"`
 	StateDir       string                    `json:"state_dir,omitempty"`
 	MigrateEnabled bool                      `json:"migrate_enabled,omitempty"`
 	DryRun         bool                      `json:"dry_run,omitempty"`
@@ -273,6 +286,7 @@ type Options struct {
 	StateDir          string
 	Resume            bool
 	PolicyName        string
+	Pack              model.PackID
 	BaseBranch        string
 	IncludeTests      bool
 	UseAuditState     bool
@@ -280,6 +294,7 @@ type Options struct {
 	DiscoverEndpoints bool
 	ProbeLive         bool
 	ProbeInsecure     bool
+	ProbeVantage      probe.Vantage
 	ProbeTimeout      time.Duration
 	ProbeConcurrency  int
 	Migrate           bool
@@ -296,9 +311,13 @@ type Options struct {
 	ChallengerCmd     string
 	ChallengerModel   string
 	PromptFile        string
+	ReportPath        string
 	FailFast          bool
 	Version           string
 	Progress          io.Writer
+	EventWriter       io.Writer
+	Emitter           *migrate.EventEmitter
+	RunID             string
 
 	// Optional dependency hooks for hermetic testing. Nil uses standard OS defaults.
 	Runner           migrate.AgentRunner
@@ -333,6 +352,7 @@ type Report struct {
 	FleetName      string           `json:"fleet_name"`
 	StateDir       string           `json:"state_dir"`
 	Policy         string           `json:"policy"`
+	Pack           model.PackID     `json:"pack,omitempty"`
 	Resumed        bool             `json:"resumed"`
 	MigrateEnabled bool             `json:"migrate_enabled"`
 	DryRun         bool             `json:"dry_run,omitempty"`
@@ -365,9 +385,24 @@ func RenderMarkdown(r *Report) string {
 			mode = "migrate"
 		}
 	}
+	fleetPack := effectivePack(r.Pack)
+	packOverrides := []string{}
+	for _, repo := range r.Repos {
+		if repo.Pack != "" && effectivePack(repo.Pack) != fleetPack {
+			packOverrides = append(packOverrides, fmt.Sprintf("`%s=%s`", repo.RepoID, effectivePack(repo.Pack)))
+		}
+	}
 	fmt.Fprintf(&b, "# Latis Fleet Report (%s)\n\n", mode)
+	fmt.Fprintf(&b, "Summary: %d/%d completed, %d failed, %d plateau, %d budget-deferred\n\n",
+		r.Summary.Completed, r.Summary.TotalRepos, r.Summary.Failed, r.Summary.Plateau, r.Summary.BudgetDeferred)
 	fmt.Fprintf(&b, "- Fleet: `%s`\n", r.FleetName)
 	fmt.Fprintf(&b, "- Policy: `%s`\n", r.Policy)
+	if r.Pack != "" && r.Pack != model.PackPQC {
+		fmt.Fprintf(&b, "- Pack: `%s`\n", r.Pack)
+	}
+	if len(packOverrides) > 0 {
+		fmt.Fprintf(&b, "- Pack overrides: %s\n", strings.Join(packOverrides, ", "))
+	}
 	fmt.Fprintf(&b, "- State directory: `%s`\n", r.StateDir)
 	fmt.Fprintf(&b, "- Repositories: %d total (%d completed, %d resumed, %d budget-deferred, %d plateau, %d failed)\n",
 		r.Summary.TotalRepos, r.Summary.Completed, r.Summary.Resumed, r.Summary.BudgetDeferred, r.Summary.Plateau, r.Summary.Failed)
@@ -418,8 +453,45 @@ func RenderMarkdown(r *Report) string {
 		if detail == "" && repo.Status == RepoBudgetDeferred {
 			detail = "deferred by wave/step/PR budget"
 		}
+		if repo.Pack != "" && effectivePack(repo.Pack) != fleetPack {
+			overrideNote := fmt.Sprintf("pack=%s", effectivePack(repo.Pack))
+			if detail == "" {
+				detail = overrideNote
+			} else {
+				detail = overrideNote + "; " + detail
+			}
+		}
 		fmt.Fprintf(&b, "| `%s` | `%s` | %s | %d | %d | %s | %s |\n",
 			repo.RepoID, repo.Status, findingsCol, endpoints, repo.PlanSteps, migCol, detail)
+	}
+
+	var provRepos []RepoCheckpoint
+	for _, repo := range r.Repos {
+		if repo.HeadSHA != "" || repo.UpdatedAt != "" || repo.StalledHeadSHA != "" || (repo.Probe != nil && repo.Probe.TargetsProbed > 0) {
+			provRepos = append(provRepos, repo)
+		}
+	}
+	if len(provRepos) > 0 {
+		b.WriteString("\n## Repository Provenance\n\n")
+		for _, repo := range provRepos {
+			fmt.Fprintf(&b, "- **%s** (%s)\n", mdCodeSpan(repo.RepoID), mdCodeSpan(string(repo.Status)))
+			if repo.BaseBranch != "" {
+				fmt.Fprintf(&b, "  - Base branch: %s\n", mdCodeSpan(repo.BaseBranch))
+			}
+			if repo.HeadSHA != "" {
+				fmt.Fprintf(&b, "  - Head: %s\n", mdCodeSpan(repo.HeadSHA))
+			}
+			if repo.StalledHeadSHA != "" {
+				fmt.Fprintf(&b, "  - Stalled head: %s\n", mdCodeSpan(repo.StalledHeadSHA))
+			}
+			if repo.UpdatedAt != "" {
+				fmt.Fprintf(&b, "  - Updated: %s\n", mdCodeSpan(repo.UpdatedAt))
+			}
+			if repo.Probe != nil && repo.Probe.TargetsProbed > 0 {
+				fmt.Fprintf(&b, "  - Live probe: %d probed (%d reachable, %d unreachable)\n",
+					repo.Probe.TargetsProbed, repo.Probe.Reachable, repo.Probe.Unreachable)
+			}
+		}
 	}
 
 	if len(r.PRs) > 0 {
@@ -428,6 +500,31 @@ func RenderMarkdown(r *Report) string {
 	}
 
 	return b.String()
+}
+
+func mdCodeSpan(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	maxRun := 0
+	curRun := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			curRun++
+			if curRun > maxRun {
+				maxRun = curRun
+			}
+		} else {
+			curRun = 0
+		}
+	}
+	delim := strings.Repeat("`", maxRun+1)
+	needsPad := strings.HasPrefix(s, "`") || strings.HasSuffix(s, "`") ||
+		(strings.HasPrefix(s, " ") && strings.HasSuffix(s, " ") && strings.Trim(s, " ") != "")
+	if needsPad {
+		return delim + " " + s + " " + delim
+	}
+	return delim + s + delim
 }
 
 // RenderPRsMarkdown renders the centralized fleet PR table.

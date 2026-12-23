@@ -3,12 +3,66 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/latis-mutate-XXXXXX")"
-trap 'rm -rf "$TMP_DIR"' EXIT
+WORKER_PIDS=()
+LAUNCHING=0
+PENDING_EXIT=0
+cleanup() {
+  trap '' INT TERM
+  local pid tries watchdog=""
+  if (( ${#WORKER_PIDS[@]} > 0 )); then
+    for pid in "${WORKER_PIDS[@]}"; do
+      kill -TERM -- -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+    done
+    # Bound blocking waits against TERM-resistant descendants by escalating to
+    # SIGKILL on each worker process group after 2s. Run watchdog in its own
+    # process group so cancelling it with SIGKILL tears down both shell and sleep.
+    set -m
+    (
+      trap - EXIT
+      sleep 2
+      for pid in "${WORKER_PIDS[@]}"; do
+        kill -KILL -- -"$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+      done
+    ) >/dev/null 2>&1 &
+    watchdog="$!"
+    set +m
+    for pid in "${WORKER_PIDS[@]}"; do
+      wait "$pid" 2>/dev/null || true
+    done
+    kill -KILL -- -"$watchdog" 2>/dev/null || kill -KILL "$watchdog" 2>/dev/null || true
+    wait "$watchdog" 2>/dev/null || true
+    # Wait for any orphaned descendants in each worker PGID (e.g. if a worker
+    # shell was SIGKILLed externally) and escalate to SIGKILL if needed.
+    for pid in "${WORKER_PIDS[@]}"; do
+      tries=0
+      while kill -0 -- -"$pid" 2>/dev/null; do
+        tries=$((tries + 1))
+        if (( tries == 40 )); then
+          kill -KILL -- -"$pid" 2>/dev/null || true
+        elif (( tries >= 80 )); then
+          break
+        fi
+        sleep 0.05 || true
+      done
+    done
+  fi
+  rm -rf "$TMP_DIR"
+}
+on_signal() {
+  local rc="$1"
+  if (( LAUNCHING )); then
+    PENDING_EXIT="$rc"
+    return 0
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
 
 WORK="$TMP_DIR/repo"
 mkdir -p "$WORK"
 tar --exclude='.git' -C "$ROOT" -cf - . | tar -C "$WORK" -xf -
-cd "$WORK"
 
 TOTAL=0
 KILLED=0
@@ -16,7 +70,47 @@ SURVIVED=0
 ERRORS=0
 RESULTS=()
 
+M_MODE=()
+M_ID=()
+M_FILE=()
+M_OLD=()
+M_NEW=()
+M_PKG=()
+
 SECONDS=0
+
+detect_jobs() {
+  if [[ -n "${LATIS_MUTATE_JOBS:-}" ]]; then
+    echo "$LATIS_MUTATE_JOBS"
+    return
+  fi
+  local n=""
+  if [[ -n "${GOMAXPROCS:-}" && "${GOMAXPROCS}" =~ ^[0-9]+$ && "${GOMAXPROCS}" -gt 0 ]]; then
+    n="$GOMAXPROCS"
+  elif command -v nproc >/dev/null 2>&1; then
+    n="$(nproc)"
+  elif command -v sysctl >/dev/null 2>&1; then
+    n="$(sysctl -n hw.ncpu 2>/dev/null || echo 2)"
+  else
+    n=2
+  fi
+  if [[ "$n" -gt 4 ]]; then
+    n=4
+  elif [[ "$n" -lt 1 ]]; then
+    n=1
+  fi
+  echo "$n"
+}
+
+clone_workspace() {
+  local src="$1"
+  local dst="$2"
+  if cp -al "$src" "$dst" 2>/dev/null; then
+    return 0
+  fi
+  mkdir -p "$dst"
+  tar -C "$src" -cf - . | tar -C "$dst" -xf -
+}
 
 mutate_first() {
   local file="$1"
@@ -60,69 +154,173 @@ mutate_first() {
   mv "$out" "$file"
 }
 
-run_mutant_mode() {
-  local replace_all="$1"
-  local id="$2"
-  local file="$3"
-  local old="$4"
-  local new="$5"
-  local pkg="$6"
+register_mutant_mode() {
+  local idx="$TOTAL"
+  M_MODE+=("$1")
+  M_ID+=("$2")
+  M_FILE+=("$3")
+  M_OLD+=("$4")
+  M_NEW+=("$5")
+  M_PKG+=("$6")
   shift 6
-  local extra_args=("$@")
-
+  : >"$TMP_DIR/args-${idx}"
+  local arg
+  for arg in "$@"; do
+    printf '%s\n' "$arg" >>"$TMP_DIR/args-${idx}"
+  done
   TOTAL=$((TOTAL + 1))
-
-  if [[ ! -f "$file" ]]; then
-    ERRORS=$((ERRORS + 1))
-    RESULTS+=("$(printf "%-10s %-36s %-32s %s" "[ERROR]" "$id" "$file" "file not found")")
-    return 0
-  fi
-
-  local backup="$file.orig"
-  cp "$file" "$backup"
-
-  if ! mutate_first "$file" "$old" "$new" "$replace_all"; then
-    mv "$backup" "$file"
-    ERRORS=$((ERRORS + 1))
-    RESULTS+=("$(printf "%-10s %-36s %-32s %s" "[ERROR]" "$id" "$file" "pattern not found")")
-    return 0
-  fi
-
-  # Verify the mutant still compiles so kills come from test assertions, not compile errors.
-  local compile_log="$TMP_DIR/compile-${id}.log"
-  local test_bin="$TMP_DIR/compile-${id}.test"
-  if ! go test -c -o "$test_bin" "$pkg" >"$compile_log" 2>&1; then
-    rm -f "$test_bin"
-    mv "$backup" "$file"
-    ERRORS=$((ERRORS + 1))
-    local first_err
-    first_err="$(head -n 2 "$compile_log" | tr '\n' ' ')"
-    RESULTS+=("$(printf "%-10s %-36s %-32s %s" "[ERROR]" "$id" "$file" "compile failed: ${first_err}")")
-    return 0
-  fi
-  rm -f "$test_bin"
-
-  local test_log="$TMP_DIR/test-${id}.log"
-  if go test -count=1 "$pkg" ${extra_args[@]+"${extra_args[@]}"} >"$test_log" 2>&1; then
-    SURVIVED=$((SURVIVED + 1))
-    RESULTS+=("$(printf "%-10s %-36s %-32s %s" "[SURVIVED]" "$id" "$file" "tests passed on mutant")")
-  else
-    KILLED=$((KILLED + 1))
-    local fail_test
-    fail_test="$(grep -m1 '^--- FAIL:' "$test_log" | awk '{print $3}' || true)"
-    [[ -z "$fail_test" ]] && fail_test="test failure"
-    RESULTS+=("$(printf "%-10s %-36s %-32s %s" "[KILLED]" "$id" "$file" "caught by ${fail_test}")")
-  fi
-
-  mv "$backup" "$file"
 }
 
 run_mutant() {
-  run_mutant_mode 0 "$@"
+  register_mutant_mode 0 "$@"
 }
 
 run_mutant_all() {
-  run_mutant_mode 1 "$@"
+  register_mutant_mode 1 "$@"
+}
+
+execute_mutant() {
+  local work_dir="$1"
+  local idx="$2"
+  local replace_all="${M_MODE[$idx]}"
+  local id="${M_ID[$idx]}"
+  local file="${M_FILE[$idx]}"
+  local old="${M_OLD[$idx]}"
+  local new="${M_NEW[$idx]}"
+  local pkg="${M_PKG[$idx]}"
+  local extra_args=()
+  local line
+  while IFS= read -r line; do
+    extra_args+=("$line")
+  done <"$TMP_DIR/args-${idx}"
+
+  local status_file="$TMP_DIR/status-${idx}"
+  local result_file="$TMP_DIR/result-${idx}"
+
+  if [[ ! -f "$work_dir/$file" ]]; then
+    echo "ERROR" >"$status_file"
+    printf "%-10s %-36s %-32s %s\n" "[ERROR]" "$id" "$file" "file not found" >"$result_file"
+    return 0
+  fi
+
+  local full_file="$work_dir/$file"
+  local backup="$full_file.orig"
+  cp "$full_file" "$backup"
+
+  if ! mutate_first "$full_file" "$old" "$new" "$replace_all"; then
+    mv "$backup" "$full_file"
+    echo "ERROR" >"$status_file"
+    printf "%-10s %-36s %-32s %s\n" "[ERROR]" "$id" "$file" "pattern not found" >"$result_file"
+    return 0
+  fi
+
+  # -o retains proof of compilation while go test runs the same binary once.
+  local test_bin="$TMP_DIR/compile-${idx}-${id}.test"
+  local test_log="$TMP_DIR/test-${idx}-${id}.log"
+  local status=0 fail_test="" child_pid=""
+  # Pin both output layers: go test JSON and the test binary's test2json framing.
+  (
+    cd "$work_dir"
+    exec go test -failfast -json=false -v=false -count=1 -o "$test_bin" "$pkg" ${extra_args[@]+"${extra_args[@]}"}
+  ) >"$test_log" 2>&1 &
+  child_pid="$!"
+  wait "$child_pid" || status=$?
+  if [[ "$status" -eq 1 && -s "$test_bin" ]]; then
+    fail_test="$(awk '/^--- FAIL: / {print $3; exit}' "$test_log")"
+  fi
+
+  if [[ "$status" -eq 0 ]]; then
+    echo "SURVIVED" >"$status_file"
+    printf "%-10s %-36s %-32s %s\n" "[SURVIVED]" "$id" "$file" "tests passed on mutant" >"$result_file"
+  elif [[ -n "$fail_test" ]]; then
+    echo "KILLED" >"$status_file"
+    printf "%-10s %-36s %-32s %s\n" "[KILLED]" "$id" "$file" "caught by ${fail_test}" >"$result_file"
+  else
+    echo "ERROR" >"$status_file"
+    local reason="test command failed without a failing test" first_err
+    [[ -s "$test_bin" ]] || reason="compile failed"
+    first_err="$(head -n 2 "$test_log" | tr '\n' ' ')"
+    printf "%-10s %-36s %-32s %s\n" "[ERROR]" "$id" "$file" "${reason}: ${first_err}" >"$result_file"
+  fi
+
+  rm -f "$test_bin"
+  mv "$backup" "$full_file"
+}
+
+run_registered_mutants() {
+  local jobs
+  jobs="$(detect_jobs)"
+  if [[ "$jobs" -gt "$TOTAL" && "$TOTAL" -gt 0 ]]; then
+    jobs="$TOTAL"
+  fi
+
+  if [[ "$TOTAL" -gt 0 ]]; then
+    if [[ "$jobs" -lt 1 ]]; then
+      jobs=1
+    fi
+    WORKER_PIDS=()
+    local slot
+    # Pre-clone worker workspaces before launching any background worker so a
+    # clone failure exits cleanly without leaving active test subprocesses running.
+    if [[ "$jobs" -gt 1 ]]; then
+      for ((slot = 0; slot < jobs; slot++)); do
+        clone_workspace "$WORK" "$TMP_DIR/worker-${slot}"
+      done
+    fi
+    # Use the same tracked process-group lifecycle (PGID == PID) for all job
+    # counts, deferring signal exit until each launched PID is registered.
+    LAUNCHING=1
+    set -m
+    for ((slot = 0; slot < jobs; slot++)); do
+      local slot_work="$WORK"
+      if [[ "$jobs" -gt 1 ]]; then
+        slot_work="$TMP_DIR/worker-${slot}"
+      fi
+      (
+        trap - EXIT
+        trap 'trap "" TERM INT; kill -TERM 0 2>/dev/null || true; wait 2>/dev/null || true; exit 143' TERM INT
+        local idx
+        for ((idx = slot; idx < TOTAL; idx += jobs)); do
+          execute_mutant "$slot_work" "$idx"
+        done
+      ) &
+      WORKER_PIDS+=("$!")
+      if (( PENDING_EXIT )); then
+        break
+      fi
+    done
+    set +m
+    LAUNCHING=0
+    if (( PENDING_EXIT )); then
+      exit "$PENDING_EXIT"
+    fi
+    local worker_failed=0
+    local pid
+    for pid in "${WORKER_PIDS[@]}"; do
+      if ! wait "$pid"; then
+        worker_failed=1
+      fi
+    done
+    if [[ "$worker_failed" -ne 0 ]]; then
+      # Keep WORKER_PIDS populated so EXIT cleanup reaps any surviving
+      # descendants in failed/killed worker process groups before rm -rf.
+      echo "FAIL: one or more mutation workers exited unexpectedly" >&2
+      return 1
+    fi
+    WORKER_PIDS=()
+  fi
+
+  local idx st res_line
+  for ((idx = 0; idx < TOTAL; idx++)); do
+    st="$(cat "$TMP_DIR/status-${idx}")"
+    res_line="$(cat "$TMP_DIR/result-${idx}")"
+    RESULTS+=("$res_line")
+    case "$st" in
+      KILLED) KILLED=$((KILLED + 1)) ;;
+      SURVIVED) SURVIVED=$((SURVIVED + 1)) ;;
+      *) ERRORS=$((ERRORS + 1)) ;;
+    esac
+  done
 }
 
 echo "==> Running targeted security-invariant mutation testing in isolated temp workspace"
@@ -160,28 +358,32 @@ run_mutant \
   "internal/policy/audit_state.go" \
   "if source == model.EvidenceStatic &&" \
   "if false && source == model.EvidenceStatic &&" \
-  "./internal/policy"
+  "./internal/policy" \
+  "-run" "TestModelAuditStateLedgerStateMachine|TestAuditState"
 
 run_mutant \
   "scanner-crossfile-openssl-guard" \
   "internal/scanner/crossfile.go" \
   "if len(oldOpenSSL) > 0 {" \
   "if false && len(oldOpenSSL) > 0 {" \
-  "./internal/scanner"
+  "./internal/scanner" \
+  "-run" "TestScanRepoPolyglotAndCrossFileCompat|TestAuditStateCoverageLedgerSkipInvalidationAndLosslessScan"
 
 run_mutant \
   "scanner-crossfile-go-guard" \
   "internal/scanner/crossfile.go" \
   "if len(oldGoRuntime) > 0 {" \
   "if false && len(oldGoRuntime) > 0 {" \
-  "./internal/scanner"
+  "./internal/scanner" \
+  "-run" "TestCrossFileCatchesDockerGoBuilderMismatch"
 
 run_mutant \
   "scanner-crossfile-openssh-guard" \
   "internal/scanner/crossfile.go" \
   "if len(oldOpenSSH) > 0 {" \
   "if false && len(oldOpenSSH) > 0 {" \
-  "./internal/scanner"
+  "./internal/scanner" \
+  "-run" "TestOpenSSH106CrossFileCompatAndDirectives"
 
 run_mutant \
   "migrate-challenger-conflict-guard" \
@@ -196,21 +398,24 @@ run_mutant \
   "internal/diffgate/diffgate.go" \
   "if baseP.TLS.HasHybridKEX && !headP.TLS.HasHybridKEX {" \
   "if false && baseP.TLS.HasHybridKEX && !headP.TLS.HasHybridKEX {" \
-  "./internal/diffgate"
+  "./internal/diffgate" \
+  "-run" "TestDiffGateAllFourScenarios"
 
 run_mutant \
   "diffgate-ssh-pqc-downgrade-guard" \
   "internal/diffgate/diffgate.go" \
   "if baseP.SSH.HasMLKEMKEX && !headP.SSH.HasMLKEMKEX {" \
   "if false && baseP.SSH.HasMLKEMKEX && !headP.SSH.HasMLKEMKEX {" \
-  "./internal/diffgate"
+  "./internal/diffgate" \
+  "-run" "TestDiffGateAllFourScenarios"
 
 run_mutant \
   "diffgate-fail-verdict-guard" \
   "internal/diffgate/diffgate.go" \
   "if len(regressions) > 0 {" \
   "if false && len(regressions) > 0 {" \
-  "./internal/diffgate"
+  "./internal/diffgate" \
+  "-run" "TestDiffGateAllFourScenarios"
 
 # Mutate both pre-repo and per-step MaxSteps guards so defense-in-depth cannot mask the mutant.
 run_mutant_all \
@@ -260,6 +465,104 @@ run_mutant \
   "if !ok || (false && !trackedBranchVerified(ctx, tgt.Path, pr, wantBranch, opts.OpenPRs, true)) {" \
   "./internal/fleet" \
   "-run" "TestFleetResumeReverifiesResetRemediationBranch"
+
+run_mutant \
+  "diffgate-hardening-waf-removal-guard" \
+  "internal/diffgate/diffgate.go" \
+  "if baseP.Hardening.HasWAFOrRateLimit && !headP.Hardening.HasWAFOrRateLimit {" \
+  "if false && baseP.Hardening.HasWAFOrRateLimit && !headP.Hardening.HasWAFOrRateLimit {" \
+  "./cmd/latis" \
+  "-run" "TestCLIHardeningDiff"
+
+run_mutant \
+  "scanner-hardening-remediation-waf-guard" \
+  "internal/scanner/remediation_hardening.go" \
+  "if !headPosture.Hardening.HasWAFOrRateLimit {" \
+  "if false && !headPosture.Hardening.HasWAFOrRateLimit {" \
+  "./internal/scanner" \
+  "-run" "TestVerifyFileRemediation_HardeningFailClosed"
+
+run_mutant \
+  "probe-exposure-drift-private-guard" \
+  "internal/probe/exposure.go" \
+  "dt.DeclaredExposure == model.ExposurePrivate &&" \
+  "false && dt.DeclaredExposure == model.ExposurePrivate &&" \
+  "./internal/probe" \
+  "-run" "TestDiffExposurePure|TestLiveLoopbackExposureDriftPacks"
+
+run_mutant \
+  "scanner-waf-module-scoping-guard" \
+  "internal/scanner/rules_hardening_edge.go" \
+  "return path.Clean(path.Dir(filepath.ToSlash(relPath)))" \
+  "return path.Clean(\".\")" \
+  "./internal/scanner" \
+  "-run" "TestHardeningIssue1_WAFScopingAndConditionals"
+
+run_mutant \
+  "scanner-remediation-object-identity-guard" \
+  "internal/scanner/remediation_hardening.go" \
+  "if len(baseBytes) > 0 && hasTargetedHardeningRuleSet(ruleSet) {" \
+  "if false && len(baseBytes) > 0 && hasTargetedHardeningRuleSet(ruleSet) {" \
+  "./internal/scanner" \
+  "-run" "TestHardeningIssue2_PerObjectIdentityRemediation"
+
+run_mutant \
+  "probe-tls-cleartext-guard" \
+  "internal/probe/exposure.go" \
+  "((tcpConnected && cleartextObserved) ||" \
+  "((false && tcpConnected && cleartextObserved) ||" \
+  "./internal/probe" \
+  "-run" "TestLiveLoopbackCleartextDetection"
+
+run_mutant \
+  "fleet-pr-receipt-legacy-pack-guard" \
+  "internal/fleet/fleet.go" \
+  "return pr.Pack != \"\" &&" \
+  "return (true || pr.Pack != \"\") &&" \
+  "./internal/fleet" \
+  "-run" "TestFleetResumeLiveFreshnessAndPackBoundPRReceipts/legacy_unset_pack_pr_receipt_not_trusted_under_pqc_resume"
+
+run_mutant \
+  "fleet-pr-receipt-pack-guard" \
+  "internal/fleet/fleet.go" \
+  "effectivePack(pr.Pack) == effectivePack(wantPack) &&" \
+  "(true || effectivePack(pr.Pack) == effectivePack(wantPack)) &&" \
+  "./internal/fleet" \
+  "-run" "TestFleetResumeLiveFreshnessAndPackBoundPRReceipts/hardening_verified_pr_receipt_not_trusted_under_pack_all_after_scan_only_pass"
+
+run_mutant \
+  "fleet-resume-cache-pack-guard" \
+  "internal/fleet/fleet.go" \
+  "if effectivePack(prev.Pack) != wantPack {" \
+  "if false && effectivePack(prev.Pack) != wantPack {" \
+  "./internal/fleet" \
+  "-run" "TestResumeCacheInvalidationOnPackSwitch"
+
+run_mutant \
+  "fleet-upsert-pr-pack-branch-guard" \
+  "internal/fleet/checkpoint.go" \
+  "sameBranch = headMatches && baseMatches" \
+  "sameBranch = true || (headMatches && baseMatches)" \
+  "./internal/fleet" \
+  "-run" "TestFleetGatePRPackIsolationAndBudgetAccounting"
+
+run_mutant \
+  "mcp-passive-no-exec-guard" \
+  "internal/mcp/tools.go" \
+  "if !s.cfg.AllowExec && args.AllowExec {" \
+  "if false && !s.cfg.AllowExec && args.AllowExec {" \
+  "./internal/mcp" \
+  "-run" "TestMCPHandshakeToolsConfinementAndPassiveExec"
+
+run_mutant \
+  "mcp-openroot-confinement-guard" \
+  "internal/mcp/tools.go" \
+  "info, err := root.Stat(clean)" \
+  "info, err := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(clean)))" \
+  "./internal/mcp" \
+  "-run" "TestMCPHandshakeToolsConfinementAndPassiveExec"
+
+run_registered_mutants
 
 elapsed_str="${SECONDS}s"
 

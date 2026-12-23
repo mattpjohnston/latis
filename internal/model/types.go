@@ -78,6 +78,35 @@ const (
 	SubkindSSHWarnWeakCrypto FindingSubkind = "ssh-warn-weak-crypto"
 )
 
+// PackID identifies a pluggable Latis rule pack.
+type PackID string
+
+// PackID values.
+const (
+	PackPQC       PackID = "pqc"
+	PackHardening PackID = "hardening"
+	PackAll       PackID = "all"
+)
+
+// Includes reports whether p enables the target rule pack.
+// An unset PackID ("") defaults to PackPQC.
+func (p PackID) Includes(target PackID) bool {
+	if !target.IsValid() {
+		return false
+	}
+	return p == PackAll || p == target || (p == "" && target == PackPQC)
+}
+
+// ExposureClass classifies the declared or observed network reachability of an endpoint.
+type ExposureClass string
+
+// ExposureClass values.
+const (
+	ExposureUnknown ExposureClass = "unknown"
+	ExposurePublic  ExposureClass = "public"
+	ExposurePrivate ExposureClass = "private"
+)
+
 // Finding represents a single deterministic PQC issue or PR regression.
 type Finding struct {
 	Fingerprint    Fingerprint    `json:"fingerprint"`
@@ -195,38 +224,86 @@ type IaCState struct {
 	HasCompliantUnconditionalCFNTransfer   bool
 }
 
-// FilePosture captures parsed cryptographic posture for one file to support
+// HardeningState summarizes parsed modern security hardening posture for a single file.
+type HardeningState struct {
+	HasWAFOrRateLimit        bool
+	HasMissingWAFOrRateLimit bool
+	HasStrictAuthOrMTLS      bool
+	HasWeakAccessControl     bool
+	HasPermissiveIngress     bool
+	HasStrictAPISchema       bool
+	HasWeakAPISchema         bool
+	WAFControls              []string
+	AuthControls             []string
+	APISchemaControls        []string
+}
+
+// AddWAFControl records a positive WAF or rate-limiting control key and sets HasWAFOrRateLimit.
+func (h *HardeningState) AddWAFControl(key string) {
+	h.HasWAFOrRateLimit = true
+	h.WAFControls = appendUniqueControlKey(h.WAFControls, key)
+}
+
+// AddAuthControl records a positive access-control, mTLS, or restricted-ingress key and sets HasStrictAuthOrMTLS.
+func (h *HardeningState) AddAuthControl(key string) {
+	h.HasStrictAuthOrMTLS = true
+	h.AuthControls = appendUniqueControlKey(h.AuthControls, key)
+}
+
+// AddAPISchemaControl records a positive strict API schema/transport key and sets HasStrictAPISchema.
+func (h *HardeningState) AddAPISchemaControl(key string) {
+	h.HasStrictAPISchema = true
+	h.APISchemaControls = appendUniqueControlKey(h.APISchemaControls, key)
+}
+
+func appendUniqueControlKey(keys []string, key string) []string {
+	if key == "" {
+		return keys
+	}
+	for _, existing := range keys {
+		if existing == key {
+			return keys
+		}
+	}
+	return append(keys, key)
+}
+
+// FilePosture captures parsed cryptographic and hardening posture for one file to support
 // posture-delta PR downgrade gating and cross-file runtime compatibility checks.
 type FilePosture struct {
-	File     string
-	TLS      TLSState
-	SSH      SSHState
-	IaC      IaCState
-	Needs    RuntimeNeed
-	Pins     RuntimePin
-	Findings []Finding
+	File      string
+	TLS       TLSState
+	SSH       SSHState
+	IaC       IaCState
+	Hardening HardeningState
+	Needs     RuntimeNeed
+	Pins      RuntimePin
+	Findings  []Finding
 }
 
 // ScanResult holds the full deterministic repository scan output.
 type ScanResult struct {
-	Repo           string    `json:"repo"`
-	Policy         string    `json:"policy"`
-	CommitSHA      string    `json:"commit_sha,omitempty"`
-	ElapsedMS      float64   `json:"elapsed_ms"`
-	FilesScanned   int       `json:"files_scanned"`
-	CertsInspected int       `json:"certs_inspected"`
-	ActiveFindings []Finding `json:"findings"`
-	ExemptedCount  int       `json:"exempted_count"`
-	TestSuppressed int       `json:"test_suppressed"`
-	FeedbackMuted  int       `json:"feedback_muted"`
-	AuditSkipped   int       `json:"audit_skipped,omitempty"`
-	Assets         []Asset   `json:"assets"`
+	Repo              string              `json:"repo"`
+	Policy            string              `json:"policy"`
+	Pack              PackID              `json:"pack,omitempty"`
+	CommitSHA         string              `json:"commit_sha,omitempty"`
+	ElapsedMS         float64             `json:"elapsed_ms"`
+	FilesScanned      int                 `json:"files_scanned"`
+	CertsInspected    int                 `json:"certs_inspected"`
+	ActiveFindings    []Finding           `json:"findings"`
+	ExemptedCount     int                 `json:"exempted_count"`
+	TestSuppressed    int                 `json:"test_suppressed"`
+	FeedbackMuted     int                 `json:"feedback_muted"`
+	AuditSkipped      int                 `json:"audit_skipped,omitempty"`
+	Assets            []Asset             `json:"assets"`
+	HardeningControls map[string][]string `json:"-"`
 }
 
 // DiffResult holds the deterministic PR downgrade gate result.
 type DiffResult struct {
 	Repo         string     `json:"repo"`
 	Policy       string     `json:"policy"`
+	Pack         PackID     `json:"pack,omitempty"`
 	Range        string     `json:"range"`
 	ElapsedMS    float64    `json:"elapsed_ms"`
 	GateStatus   GateStatus `json:"gate_status"`
@@ -238,6 +315,7 @@ type DiffResult struct {
 // RuleMeta describes a canonical Latis rule for SARIF and docs.
 type RuleMeta struct {
 	ID               RuleID
+	Pack             PackID
 	Name             string
 	ShortDescription string
 	FullDescription  string

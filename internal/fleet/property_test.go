@@ -15,6 +15,7 @@ import (
 const repoIDAlphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
 
 func TestPropertyValidateRepoID(t *testing.T) {
+	t.Parallel()
 	t.Run("valid_non_traversal_slugs_always_accepted", func(t *testing.T) {
 		prop := func(raw []byte) bool {
 			if len(raw) == 0 {
@@ -114,6 +115,7 @@ func TestPropertyValidateRepoID(t *testing.T) {
 }
 
 func TestPropertyUpsertPRIdempotency(t *testing.T) {
+	t.Parallel()
 	repos := []string{"repo-a", "repo-b", "repo-c"}
 	steps := []string{"w1-runtime-floors", "w2-tls-proxy", "w2-ssh-kex"}
 	statuses := []fleet.PRStatus{
@@ -217,6 +219,7 @@ func TestPropertyUpsertPRIdempotency(t *testing.T) {
 }
 
 func TestPropertyBudgetValidation(t *testing.T) {
+	t.Parallel()
 	prop := func(rawWave, rawRepos, rawSteps, rawOpenPRs int8) bool {
 		// Narrow rawWave slightly to frequently exercise boundary values -2..5 as well as extremes.
 		maxWave := int(rawWave)

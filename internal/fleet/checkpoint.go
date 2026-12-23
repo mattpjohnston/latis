@@ -508,7 +508,7 @@ func (k RepoResumeKey) Matches(other RepoResumeKey) bool {
 	if k.ContentDigest == "" || k.ContentDigest != other.ContentDigest {
 		return false
 	}
-	if k.ProbeLive && k.ProbeTimeoutNS != other.ProbeTimeoutNS {
+	if k.ProbeLive && (k.ProbeTimeoutNS != other.ProbeTimeoutNS || k.ProbeVantage != other.ProbeVantage) {
 		return false
 	}
 	return k.SaveAuditState == other.SaveAuditState &&
@@ -606,6 +606,9 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 	if pr.Wave < 0 || pr.Wave > 3 {
 		return false, fmt.Errorf("invalid PR wave %d (valid: 0..3)", pr.Wave)
 	}
+	if pr.Pack != "" && !pr.Pack.IsValid() {
+		return false, fmt.Errorf("invalid PR pack %q", pr.Pack)
+	}
 	if pr.Branch != "" {
 		if err := validateBranchName(pr.Branch); err != nil {
 			return false, err
@@ -620,9 +623,23 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 	}
 	prev, existed := c.PRs[pr.Key]
 	sameRepoPath := prev.RepoPath == "" || pr.RepoPath == "" || prev.RepoPath == pr.RepoPath
+	sameBranch := false
 	if existed && sameRepoPath {
+		headMatches := pr.Branch == "" || prev.Branch == "" || pr.Branch == prev.Branch
+		baseMatches := pr.BaseBranch == "" || prev.BaseBranch == "" || pr.BaseBranch == prev.BaseBranch
+		sameBranch = headMatches && baseMatches
+
 		if pr.RepoPath == "" {
 			pr.RepoPath = prev.RepoPath
+		}
+		if pr.Policy == "" {
+			pr.Policy = prev.Policy
+		}
+		if pr.Pack == "" {
+			pr.Pack = prev.Pack
+		}
+		if pr.BaseCommitSHA == "" {
+			pr.BaseCommitSHA = prev.BaseCommitSHA
 		}
 		if pr.Wave == 0 && prev.Wave > 0 {
 			pr.Wave = prev.Wave
@@ -633,27 +650,46 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 		if pr.BaseBranch == "" {
 			pr.BaseBranch = prev.BaseBranch
 		}
-		if pr.CommitSHA == "" {
-			pr.CommitSHA = prev.CommitSHA
+		if sameBranch {
+			inheritRemoteMetadata := pr.Status != PRStatusLocalBranch || prev.Status == PRStatusOpened
+			if pr.CommitSHA == "" {
+				pr.CommitSHA = prev.CommitSHA
+			}
+			if inheritRemoteMetadata && pr.OriginCommitSHA == "" {
+				if prev.OriginCommitSHA != "" {
+					pr.OriginCommitSHA = prev.OriginCommitSHA
+				} else if prev.Status == PRStatusOpened && prev.CommitSHA != "" {
+					pr.OriginCommitSHA = prev.CommitSHA
+				}
+			}
+			if pr.VerifiedTreeSHA == "" {
+				pr.VerifiedTreeSHA = prev.VerifiedTreeSHA
+			}
+			if pr.VerifiedInputs == nil && prev.VerifiedInputs != nil &&
+				(pr.CommitSHA == "" || pr.CommitSHA == prev.CommitSHA) &&
+				(pr.Pack == "" || effectivePack(pr.Pack) == effectivePack(prev.Pack)) {
+				cp := *prev.VerifiedInputs
+				pr.VerifiedInputs = &cp
+			}
+			if inheritRemoteMetadata && pr.PRURL == "" && prev.PRURL != "" {
+				pr.PRURL = prev.PRURL
+			}
+			if prev.Status == PRStatusOpened && pr.Status == PRStatusLocalBranch {
+				pr.Status = PRStatusOpened
+			}
 		}
-		if pr.VerifiedTreeSHA == "" {
-			pr.VerifiedTreeSHA = prev.VerifiedTreeSHA
-		}
-		if pr.VerifiedInputs == nil && prev.VerifiedInputs != nil && (pr.CommitSHA == "" || pr.CommitSHA == prev.CommitSHA) {
-			cp := *prev.VerifiedInputs
-			pr.VerifiedInputs = &cp
-		}
-		if pr.PRURL == "" && prev.PRURL != "" {
-			pr.PRURL = prev.PRURL
-		}
-		if prev.Status == PRStatusOpened && pr.Status == PRStatusLocalBranch {
-			pr.Status = PRStatusOpened
+	}
+	if pr.Branch != "" {
+		for otherKey, other := range c.PRs {
+			if otherKey != pr.Key && other.RepoID == pr.RepoID && other.Branch == pr.Branch {
+				return false, fmt.Errorf("tracked PR %q cannot reuse branch %q already tracked by %q", pr.Key, pr.Branch, otherKey)
+			}
 		}
 	}
 	if pr.Status == PRStatusOpened && strings.TrimSpace(pr.PRURL) == "" {
 		return false, errors.New("tracked PR with status=opened requires non-empty pr_url")
 	}
-	wasOpened := existed && sameRepoPath && prev.Status == PRStatusOpened
+	wasOpened := existed && sameRepoPath && sameBranch && prev.Status == PRStatusOpened
 	c.PRs[pr.Key] = pr
 	return pr.Status == PRStatusOpened && !wasOpened, nil
 }
@@ -778,6 +814,7 @@ func (c *Checkpoint) buildReportForRepos(resumed, migrateEnabled, dryRun bool, e
 		FleetName:      c.FleetName,
 		StateDir:       c.StateDir,
 		Policy:         c.Policy,
+		Pack:           c.Pack,
 		Resumed:        resumed,
 		MigrateEnabled: migrateEnabled,
 		DryRun:         dryRun,
