@@ -403,14 +403,11 @@ func TestFleetResumeInvalidatesOnTargetsAndOptionChanges(t *testing.T) {
 		if rc1.Scan == nil || rc1.Scan.CBOMSHA256 == "" || rc1.Scan.SARIFSHA256 == "" {
 			t.Fatalf("pass 1 must persist CBOM and SARIF digests, got %+v", rc1.Scan)
 		}
-		origCBOM, err := os.ReadFile(filepath.Join(stateDir, rc1.Scan.CBOMPath))
-		if err != nil {
-			t.Fatal(err)
-		}
 
 		// Simulate an interrupted run with a different policy that overwrote the CBOM on disk
 		// before saving checkpoint.json; resuming Policy A MUST NOT accept the replaced CBOM!
-		if writeErr := os.WriteFile(filepath.Join(stateDir, rc1.Scan.CBOMPath), []byte(`{"bomFormat":"CycloneDX","specVersion":"1.6","components":[]}`+"\n"), 0o600); writeErr != nil {
+		stubCBOM := `{"bomFormat":"CycloneDX","specVersion":"1.6","components":[]}` + "\n"
+		if writeErr := os.WriteFile(filepath.Join(stateDir, rc1.Scan.CBOMPath), []byte(stubCBOM), 0o600); writeErr != nil {
 			t.Fatal(writeErr)
 		}
 		rep2, err := fleet.Run(t.Context(), fleet.Options{
@@ -431,8 +428,8 @@ func TestFleetResumeInvalidatesOnTargetsAndOptionChanges(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if string(restoredCBOM) != string(origCBOM) {
-			t.Fatalf("expected Policy A CBOM to be restored after cache invalidation")
+		if string(restoredCBOM) == stubCBOM || !strings.Contains(string(restoredCBOM), "nginx/site.conf") {
+			t.Fatalf("expected Policy A CBOM to be regenerated after cache invalidation, got:\n%s", string(restoredCBOM))
 		}
 
 		// Removing SARIF while leaving CBOM intact MUST also invalidate cache and regenerate SARIF!

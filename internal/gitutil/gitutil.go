@@ -92,7 +92,7 @@ func VerifyWorktreeRoot(ctx context.Context, dir string) error {
 	}
 	info, statErr := os.Stat(cleanDir)
 	if statErr != nil || !info.IsDir() {
-		return fmt.Errorf("repository checkout %q is missing or not a directory", cleanDir)
+		return fmt.Errorf("repository checkout %q is unavailable", cleanDir)
 	}
 	topOut, topErr := Command(ctx, cleanDir, "rev-parse", "--show-toplevel").Output()
 	if topErr != nil {
