@@ -242,6 +242,34 @@ func GHRepoSpecifier(rawOriginURL string) string {
 	return host + "/" + parts[0] + "/" + parts[1]
 }
 
+// GHRepoSpecifierFromPRURL extracts a canonical "HOST/OWNER/REPO" repository selector from a
+// GitHub/GitHub Enterprise pull request URL (e.g. "https://github.com/org/repo/pull/42").
+// Returns "" for invalid or non-PR URLs.
+func GHRepoSpecifierFromPRURL(prURL string) string {
+	raw := strings.TrimSpace(prURL)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+	default:
+		return ""
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return ""
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) < 4 || parts[0] == "" || parts[1] == "" || parts[2] != "pull" || parts[3] == "" {
+		return ""
+	}
+	return host + "/" + parts[0] + "/" + parts[1]
+}
+
 // CleanGHEnv returns a copy of env with GH_REPO removed so ambient environment overrides
 // cannot redirect `gh` CLI invocations away from the target repository checkout.
 func CleanGHEnv(env []string) []string {

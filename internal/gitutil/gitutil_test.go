@@ -123,6 +123,22 @@ func TestSanitizedOriginURLAndGHHelpers(t *testing.T) {
 		}
 	}
 
+	prCases := []struct {
+		raw  string
+		want string
+	}{
+		{"https://github.com/org/repo/pull/42", "github.com/org/repo"},
+		{"https://ghe.example.internal/team/svc/pull/7/files", "ghe.example.internal/team/svc"},
+		{"https://github.com/org/repo/issues/42", ""},
+		{"/tmp/local/pull/1", ""},
+		{"", ""},
+	}
+	for _, tc := range prCases {
+		if got := gitutil.GHRepoSpecifierFromPRURL(tc.raw); got != tc.want {
+			t.Fatalf("GHRepoSpecifierFromPRURL(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
 	cleaned := gitutil.CleanGHEnv([]string{"PATH=/usr/bin", "GH_REPO=evil/other", "gh_repo=evil/lower", "HOME=/tmp"})
 	if slices.Contains(cleaned, "GH_REPO=evil/other") || slices.Contains(cleaned, "gh_repo=evil/lower") {
 		t.Fatalf("CleanGHEnv retained GH_REPO: %v", cleaned)
