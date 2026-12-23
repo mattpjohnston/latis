@@ -59,12 +59,23 @@ func gitCommitIdentityArgs(ctx context.Context, repoRoot string) []string {
 	return args
 }
 
+func runGitStdout(ctx context.Context, repoRoot string, args ...string) (string, error) {
+	cmd := gitutil.Command(ctx, repoRoot, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return strings.TrimSpace(stdout.String()), fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return strings.TrimSpace(stdout.String()), nil
+}
+
 func gitStatusPorcelain(ctx context.Context, repoRoot string) (string, error) {
-	return runGit(ctx, repoRoot, "status", "--porcelain")
+	return runGitStdout(ctx, repoRoot, "status", "--porcelain")
 }
 
 func gitStatusTrackedPorcelain(ctx context.Context, repoRoot string) (string, error) {
-	return runGit(ctx, repoRoot, "status", "--porcelain", "--untracked-files=no")
+	return runGitStdout(ctx, repoRoot, "status", "--porcelain", "--untracked-files=no")
 }
 
 // gitListUntrackedFiles returns slash-normalized paths of non-ignored untracked files
@@ -164,19 +175,27 @@ func gitHasRemote(ctx context.Context, repoRoot, remote string) bool {
 	return err == nil
 }
 
-func gitLSRemoteBranch(ctx context.Context, repoRoot, remote, branch string) (string, bool) {
+func gitHasAnyRemote(ctx context.Context, repoRoot string) bool {
+	out, err := runGit(ctx, repoRoot, "remote")
+	return err == nil && strings.TrimSpace(out) != ""
+}
+
+func gitLSRemoteBranch(ctx context.Context, repoRoot, remote, branch string) (string, bool, error) {
 	ref := "refs/heads/" + branch
 	out, err := runGit(ctx, repoRoot, "ls-remote", "--heads", remote, ref)
-	if err != nil || out == "" {
-		return "", false
+	if err != nil {
+		return "", false, err
+	}
+	if out == "" {
+		return "", false, nil
 	}
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) >= 2 && fields[1] == ref {
-			return fields[0], true
+			return fields[0], true, nil
 		}
 	}
-	return "", false
+	return "", false, nil
 }
 
 // gitPushCommitRef pushes an exact verified commit SHA to refs/heads/<branch> on remote.
@@ -185,6 +204,27 @@ func gitPushCommitRef(ctx context.Context, repoRoot, remote, commitSHA, branch s
 		return errors.New("commit SHA and branch name are required for push")
 	}
 	_, err := runGit(ctx, repoRoot, "push", "-u", remote, commitSHA+":refs/heads/"+branch)
+	return err
+}
+
+// gitPushCommitRefWithLease updates refs/heads/<branch> on remote only if it still points at expectedRemoteSHA.
+func gitPushCommitRefWithLease(ctx context.Context, repoRoot, remote, commitSHA, branch, expectedRemoteSHA string) error {
+	if commitSHA == "" || branch == "" || expectedRemoteSHA == "" {
+		return errors.New("commit SHA, branch name, and expected remote SHA are required for lease push")
+	}
+	lease := fmt.Sprintf("--force-with-lease=refs/heads/%s:%s", branch, expectedRemoteSHA)
+	_, err := runGit(ctx, repoRoot, "push", lease, "-u", remote, commitSHA+":refs/heads/"+branch)
+	return err
+}
+
+// gitPushCommitRefIfAbsent creates refs/heads/<branch> on remote using an empty-expectation lease
+// so concurrent remote creation cannot bypass expected-lease checks.
+func gitPushCommitRefIfAbsent(ctx context.Context, repoRoot, remote, commitSHA, branch string) error {
+	if commitSHA == "" || branch == "" {
+		return errors.New("commit SHA and branch name are required for absent-lease push")
+	}
+	lease := fmt.Sprintf("--force-with-lease=refs/heads/%s:", branch)
+	_, err := runGit(ctx, repoRoot, "push", lease, "-u", remote, commitSHA+":refs/heads/"+branch)
 	return err
 }
 
@@ -240,6 +280,27 @@ func gitSavePreservedRef(ctx context.Context, repoRoot, branch, sha string) stri
 	uniqueRef := "refs/latis/preserved/" + branch + "-" + gitutil.ShortSHA(sha)
 	_, _ = runGit(ctx, repoRoot, "update-ref", uniqueRef, sha)
 	return uniqueRef
+}
+
+// gitSavePreservedRefChecked writes the collision-free preservation ref
+// refs/latis/preserved/<branch>-<shortSHA>, verifies it resolves to sha, and fails closed on error.
+func gitSavePreservedRefChecked(ctx context.Context, repoRoot, branch, sha string) (string, error) {
+	if branch == "" || sha == "" {
+		return "", nil
+	}
+	uniqueRef := "refs/latis/preserved/" + branch + "-" + gitutil.ShortSHA(sha)
+	if _, err := runGit(ctx, repoRoot, "update-ref", uniqueRef, sha); err != nil {
+		return "", err
+	}
+	gotSHA, revErr := gitRevParse(ctx, repoRoot, uniqueRef)
+	if revErr != nil {
+		return "", fmt.Errorf("verify preserved ref %s: %w", uniqueRef, revErr)
+	}
+	if gotSHA != sha {
+		return "", fmt.Errorf("verify preserved ref %s: got %q want %q", uniqueRef, gotSHA, sha)
+	}
+	_, _ = runGit(ctx, repoRoot, "update-ref", "refs/latis/preserved/"+branch, sha)
+	return uniqueRef, nil
 }
 
 func gitWorkingTreeMatchesCommit(ctx context.Context, repoRoot, sha string) bool {

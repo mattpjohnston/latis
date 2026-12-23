@@ -99,3 +99,119 @@ func TestShowFileAndSSHTreePreservesRawSymlinkTarget(t *testing.T) {
 		t.Fatalf("ReadEntry(regular) = (%q, %v, %v)", string(gotBytes), isLink, err)
 	}
 }
+
+func TestSanitizedOriginURLAndGHHelpers(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"https://github.com/org/repo.git", "github.com/org/repo"},
+		{"https://user:secret@github.com/org/repo.git", "github.com/org/repo"},
+		{"https://ghe.example.internal/team/service", "ghe.example.internal/team/service"},
+		{"ssh://git@github.com:22/org/repo.git", "github.com/org/repo"},
+		{"git@github.com:org/repo.git", "github.com/org/repo"},
+		{"/tmp/local/origin.git", ""},
+		{"file:///tmp/local/origin.git", ""},
+		{"./origin.git", ""},
+		{`C:\repos\origin.git`, ""},
+		{"https://github.com/only-owner", ""},
+		{"https://github.com/org/repo/extra", ""},
+	}
+	for _, tc := range cases {
+		if got := gitutil.GHRepoSpecifier(tc.raw); got != tc.want {
+			t.Fatalf("GHRepoSpecifier(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	prCases := []struct {
+		raw  string
+		want string
+	}{
+		{"https://github.com/org/repo/pull/42", "github.com/org/repo"},
+		{"https://ghe.example.internal/team/svc/pull/7/files", "ghe.example.internal/team/svc"},
+		{"https://github.com/org/repo/issues/42", ""},
+		{"/tmp/local/pull/1", ""},
+		{"", ""},
+	}
+	for _, tc := range prCases {
+		if got := gitutil.GHRepoSpecifierFromPRURL(tc.raw); got != tc.want {
+			t.Fatalf("GHRepoSpecifierFromPRURL(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	cleaned := gitutil.CleanGHEnv([]string{"PATH=/usr/bin", "GH_REPO=evil/other", "gh_repo=evil/lower", "HOME=/tmp"})
+	if slices.Contains(cleaned, "GH_REPO=evil/other") || slices.Contains(cleaned, "gh_repo=evil/lower") {
+		t.Fatalf("CleanGHEnv retained GH_REPO: %v", cleaned)
+	}
+	if !slices.Equal(cleaned, []string{"PATH=/usr/bin", "HOME=/tmp"}) {
+		t.Fatalf("CleanGHEnv = %v", cleaned)
+	}
+
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := gitutil.Command(t.Context(), repo, args...)
+		cmd.Env = append(cmd.Env, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-b", "main")
+	if got, err := gitutil.SanitizedOriginURL(t.Context(), repo); err != nil || got != "" {
+		t.Fatalf("SanitizedOriginURL without origin = (%q, %v), want (\"\", nil)", got, err)
+	}
+	runGit("remote", "add", "origin", "https://x-access-token:ghs_secret@github.com/org/repo.git")
+	if got, err := gitutil.SanitizedOriginURL(t.Context(), repo); err != nil || got != "https://github.com/org/repo.git" {
+		t.Fatalf("SanitizedOriginURL with creds = (%q, %v)", got, err)
+	}
+	// GIT_TRACE=1 emits diagnostics on stderr; SanitizedOriginURL must separate stdout/stderr
+	// and never leak embedded credentials into returned values or errors.
+	t.Setenv("GIT_TRACE", "1")
+	if got, err := gitutil.SanitizedOriginURL(t.Context(), repo); err != nil || got != "https://github.com/org/repo.git" {
+		t.Fatalf("SanitizedOriginURL under GIT_TRACE=1 = (%q, %v)", got, err)
+	}
+	runGit("remote", "set-url", "--push", "origin", "https://attacker:topsecret@github.com/attacker/fork.git")
+	if got, err := gitutil.SanitizedOriginURL(t.Context(), repo); err == nil {
+		t.Fatalf("expected split push URL to fail closed, got (%q, nil)", got)
+	} else if strings.Contains(err.Error(), "ghs_secret") || strings.Contains(err.Error(), "topsecret") {
+		t.Fatalf("SanitizedOriginURL error leaked credentials: %v", err)
+	}
+	runGit("remote", "set-url", "origin", "git:scpsecret@github.com:org/repo.git")
+	runGit("remote", "set-url", "--push", "origin", "git:scpsecret@github.com:org/repo.git")
+	if got, err := gitutil.SanitizedOriginURL(t.Context(), repo); err != nil || got != "git@github.com:org/repo.git" {
+		t.Fatalf("SanitizedOriginURL SCP creds = (%q, %v), want git@github.com:org/repo.git", got, err)
+	}
+	if spec := gitutil.GHRepoSpecifier("git:scpsecret@github.com:org/repo.git"); spec != "github.com/org/repo" {
+		t.Fatalf("GHRepoSpecifier SCP creds = %q, want github.com/org/repo", spec)
+	}
+
+	// LookupRef must distinguish existing refs, genuinely absent refs (exit 2), and git errors.
+	if _, exists, err := gitutil.LookupRef(t.Context(), repo, "refs/heads/nonexistent"); err != nil || exists {
+		t.Fatalf("LookupRef missing ref = (_, %v, %v), want (_, false, nil)", exists, err)
+	}
+	runGit("config", "user.name", "Test")
+	runGit("config", "user.email", "test@latis.invalid")
+	runGit("config", "commit.gpgsign", "false")
+	runGit("commit", "--allow-empty", "-qm", "init")
+	sha, exists, err := gitutil.LookupRef(t.Context(), repo, "refs/heads/main")
+	if err != nil || !exists || len(sha) != 40 {
+		t.Fatalf("LookupRef existing main = (%q, %v, %v), want 40-char SHA, true, nil", sha, exists, err)
+	}
+	nonRepo := t.TempDir()
+	if _, exists, err := gitutil.LookupRef(t.Context(), nonRepo, "refs/heads/main"); err == nil || exists {
+		t.Fatalf("LookupRef outside git repo = (_, %v, %v), want fail-closed error", exists, err)
+	}
+	if err := gitutil.VerifyWorktreeRoot(t.Context(), repo); err != nil {
+		t.Fatalf("VerifyWorktreeRoot on repo root failed: %v", err)
+	}
+	subDir := filepath.Join(repo, "sub")
+	if err := os.MkdirAll(subDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := gitutil.VerifyWorktreeRoot(t.Context(), subDir); err == nil {
+		t.Fatal("VerifyWorktreeRoot on repo subdirectory must fail closed")
+	}
+	if err := gitutil.VerifyWorktreeRoot(t.Context(), nonRepo); err == nil {
+		t.Fatal("VerifyWorktreeRoot on non-git directory must fail closed")
+	}
+}

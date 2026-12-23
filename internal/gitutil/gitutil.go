@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -46,6 +47,70 @@ func ShortSHA(sha string) string {
 		return sha[:12]
 	}
 	return sha
+}
+
+// LookupRef resolves the commit SHA of a full git ref name (e.g. "refs/heads/main").
+// It returns ("", false, nil) only when git show-ref --exists confirms genuine absence
+// (exit code 2); permission, I/O, or context errors are returned fail-closed.
+func LookupRef(ctx context.Context, repoRoot, ref string) (sha string, exists bool, err error) {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", false, ctxErr
+	}
+	cmd := Command(ctx, repoRoot, "show-ref", "--verify", "--hash", ref)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	cmdErr := cmd.Run()
+	if cmdErr == nil {
+		return strings.TrimSpace(stdout.String()), true, nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", false, ctxErr
+	}
+	// Distinguish genuine ref absence (git show-ref --exists exit code 2) from permission/I/O
+	// failures (exit code 1 or other non-2 errors) so unreadable refs never masquerade as absent.
+	existsOut, existsErr := Command(ctx, repoRoot, "show-ref", "--exists", ref).CombinedOutput()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", false, ctxErr
+	}
+	if existsErr == nil {
+		return "", true, fmt.Errorf("lookup git ref %s: ref exists but hash lookup failed: %w (%s)", ref, cmdErr, strings.TrimSpace(stderr.String()))
+	}
+	var exitErr *exec.ExitError
+	if errors.As(existsErr, &exitErr) && exitErr.ExitCode() == 2 {
+		return "", false, nil
+	}
+	return "", false, fmt.Errorf("lookup git ref %s: %w (%s)", ref, existsErr, strings.TrimSpace(string(existsOut)))
+}
+
+// VerifyWorktreeRoot verifies that dir is an existing directory equal to the canonical
+// git worktree top-level directory (rejecting non-git dirs and repository subdirectories).
+func VerifyWorktreeRoot(ctx context.Context, dir string) error {
+	cleanDir := strings.TrimSpace(dir)
+	if cleanDir == "" {
+		return errors.New("repository checkout path is empty")
+	}
+	info, statErr := os.Stat(cleanDir)
+	if statErr != nil || !info.IsDir() {
+		return fmt.Errorf("repository checkout %q is unavailable", cleanDir)
+	}
+	topOut, topErr := Command(ctx, cleanDir, "rev-parse", "--show-toplevel").Output()
+	if topErr != nil {
+		return fmt.Errorf("repository checkout %q is not a git repository", cleanDir)
+	}
+	topPath := strings.TrimSpace(string(topOut))
+	realDir, pErr := filepath.EvalSymlinks(cleanDir)
+	if pErr != nil {
+		realDir, _ = filepath.Abs(cleanDir)
+	}
+	realTop, tErr := filepath.EvalSymlinks(topPath)
+	if tErr != nil {
+		realTop, _ = filepath.Abs(topPath)
+	}
+	if realDir != realTop {
+		return fmt.Errorf("repository checkout %q is not a git worktree root (top-level is %q)", cleanDir, topPath)
+	}
+	return nil
 }
 
 // SSHTree implements scanner.SSHFileTree over an immutable git tree or commit reference
@@ -132,4 +197,202 @@ func (g *SSHTree) ReadEntry(rel string) ([]byte, bool, string, error) {
 		return nil, false, "", fmt.Errorf("unsupported git mode %s for %s", mode, norm)
 	}
 	return data, false, "", nil
+}
+
+func containsControlOrWhitespace(s string) bool {
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeRemoteURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if containsControlOrWhitespace(trimmed) {
+		return "", errors.New("malformed remote URL output (contains whitespace or control characters)")
+	}
+	if strings.Contains(trimmed, "://") {
+		u, parseErr := url.Parse(trimmed)
+		if parseErr != nil || u.Scheme == "" {
+			return "", errors.New("malformed remote URL (failed to parse scheme URL)")
+		}
+		u.User = nil
+		return u.String(), nil
+	}
+	// Strip any embedded password from SCP-style user:pass@host:path URLs without echoing credentials.
+	if at := strings.IndexByte(trimmed, '@'); at > 0 {
+		slash := strings.IndexByte(trimmed, '/')
+		if slash < 0 || at < slash {
+			afterAt := trimmed[at+1:]
+			if colon := strings.IndexByte(afterAt, ':'); colon > 0 {
+				afterSlash := strings.IndexByte(afterAt, '/')
+				if afterSlash < 0 || colon < afterSlash {
+					userInfo := trimmed[:at]
+					if userColon := strings.IndexByte(userInfo, ':'); userColon >= 0 {
+						trimmed = userInfo[:userColon] + "@" + afterAt
+					}
+				}
+			}
+		}
+	}
+	return trimmed, nil
+}
+
+// SanitizedOriginURL returns the repository's origin remote URL with URL userinfo credentials removed.
+// It returns ("", nil) only when the repository has no "origin" remote; context cancellation, git
+// execution errors, malformed URL output, or split/multiple push URLs differing from the fetch URL
+// are returned fail-closed without ever interpolating unsanitized credentials into errors.
+func SanitizedOriginURL(ctx context.Context, repoRoot string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	cmd := Command(ctx, repoRoot, "remote", "get-url", "origin")
+	var fetchOut, fetchErrBuf bytes.Buffer
+	cmd.Stdout = &fetchOut
+	cmd.Stderr = &fetchErrBuf
+	if err := cmd.Run(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
+		msg := strings.TrimSpace(fetchErrBuf.String())
+		if strings.Contains(strings.ToLower(msg), "no such remote") {
+			return "", nil
+		}
+		return "", fmt.Errorf("git remote get-url origin: %w", err)
+	}
+	fetchURL, sanitizeErr := sanitizeRemoteURL(fetchOut.String())
+	if sanitizeErr != nil {
+		return "", fmt.Errorf("git remote get-url origin: %w", sanitizeErr)
+	}
+	if fetchURL == "" {
+		return "", nil
+	}
+	pushCmd := Command(ctx, repoRoot, "remote", "get-url", "--push", "--all", "origin")
+	var pushOut, pushErrBuf bytes.Buffer
+	pushCmd.Stdout = &pushOut
+	pushCmd.Stderr = &pushErrBuf
+	if pushErr := pushCmd.Run(); pushErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
+		return "", fmt.Errorf("git remote get-url --push --all origin: %w", pushErr)
+	}
+	var pushURLs []string
+	for _, line := range strings.Split(strings.TrimSpace(pushOut.String()), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		clean, lineErr := sanitizeRemoteURL(line)
+		if lineErr != nil {
+			return "", fmt.Errorf("git remote get-url --push --all origin: %w", lineErr)
+		}
+		pushURLs = append(pushURLs, clean)
+	}
+	if len(pushURLs) == 0 {
+		return "", fmt.Errorf("origin remote has empty push URL (fetch URL %q)", fetchURL)
+	}
+	for _, p := range pushURLs {
+		if p != fetchURL {
+			return "", fmt.Errorf("origin remote push URL %q does not match fetch URL %q", p, fetchURL)
+		}
+	}
+	return fetchURL, nil
+}
+
+// GHRepoSpecifier extracts a canonical "HOST/OWNER/REPO" repository selector suitable for
+// `gh --repo` from an HTTPS, SSH, or SCP-style git remote URL. Local filesystem paths and
+// unrecognized URLs return "".
+func GHRepoSpecifier(rawOriginURL string) string {
+	raw := strings.TrimSpace(rawOriginURL)
+	if raw == "" {
+		return ""
+	}
+	var host, repoPath string
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return ""
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "http", "https", "ssh", "git":
+			host = strings.TrimSpace(u.Hostname())
+			repoPath = u.Path
+		default:
+			return ""
+		}
+	} else {
+		rest := raw
+		if at := strings.IndexByte(rest, '@'); at > 0 {
+			if slash := strings.IndexByte(rest, '/'); slash < 0 || at < slash {
+				rest = rest[at+1:]
+			}
+		}
+		colon := strings.IndexByte(rest, ':')
+		slash := strings.IndexByte(rest, '/')
+		if colon <= 0 || (slash >= 0 && slash < colon) {
+			return ""
+		}
+		host = strings.TrimSpace(rest[:colon])
+		// Reject Windows drive letters such as C:\path\repo.git.
+		if len(host) <= 1 {
+			return ""
+		}
+		repoPath = rest[colon+1:]
+	}
+	if host == "" {
+		return ""
+	}
+	cleanPath := strings.Trim(strings.TrimSuffix(strings.TrimSpace(repoPath), ".git"), "/")
+	parts := strings.Split(cleanPath, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return ""
+	}
+	return host + "/" + parts[0] + "/" + parts[1]
+}
+
+// GHRepoSpecifierFromPRURL extracts a canonical "HOST/OWNER/REPO" repository selector from a
+// GitHub/GitHub Enterprise pull request URL (e.g. "https://github.com/org/repo/pull/42").
+// Returns "" for invalid or non-PR URLs.
+func GHRepoSpecifierFromPRURL(prURL string) string {
+	raw := strings.TrimSpace(prURL)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+	default:
+		return ""
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return ""
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) < 4 || parts[0] == "" || parts[1] == "" || parts[2] != "pull" || parts[3] == "" {
+		return ""
+	}
+	return host + "/" + parts[0] + "/" + parts[1]
+}
+
+// CleanGHEnv returns a copy of env with GH_REPO removed so ambient environment overrides
+// cannot redirect `gh` CLI invocations away from the target repository checkout.
+func CleanGHEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		key, _, hasEq := strings.Cut(entry, "=")
+		if hasEq && strings.EqualFold(key, "GH_REPO") {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
 }

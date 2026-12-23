@@ -133,7 +133,9 @@ type ScanSummary struct {
 	AuditSkipped   int    `json:"audit_skipped,omitempty"`
 	AssetsCount    int    `json:"assets_count"`
 	CBOMPath       string `json:"cbom_path,omitempty"`
+	CBOMSHA256     string `json:"cbom_sha256,omitempty"`
 	SARIFPath      string `json:"sarif_path,omitempty"`
+	SARIFSHA256    string `json:"sarif_sha256,omitempty"`
 }
 
 // ProbeSummary records endpoint discovery and optional live probe results for one repository.
@@ -144,7 +146,9 @@ type ProbeSummary struct {
 	Unreachable         int    `json:"unreachable,omitempty"`
 	DriftFindings       int    `json:"drift_findings,omitempty"`
 	CBOMPath            string `json:"cbom_path,omitempty"`
+	CBOMSHA256          string `json:"cbom_sha256,omitempty"`
 	SARIFPath           string `json:"sarif_path,omitempty"`
+	SARIFSHA256         string `json:"sarif_sha256,omitempty"`
 }
 
 // MigrateSummary records bounded remediation metrics for one repository.
@@ -159,48 +163,112 @@ type MigrateSummary struct {
 	StepsFailed   int    `json:"steps_failed,omitempty"`
 	StepsSkipped  int    `json:"steps_skipped,omitempty"`
 	ReportPath    string `json:"report_path,omitempty"`
+	ReportSHA256  string `json:"report_sha256,omitempty"`
+}
+
+// MigrationInputKey captures the exact committed git, policy, tool, option, target, and
+// waiver/audit inputs that determine whether a verified remediation step or gate PR remains valid.
+type MigrationInputKey struct {
+	RepoPath       string   `json:"repo_path,omitempty"`
+	BaseBranch     string   `json:"base_branch,omitempty"`
+	BaseBranchSHA  string   `json:"base_branch_sha,omitempty"`
+	Policy         string   `json:"policy,omitempty"`
+	PolicyDigest   string   `json:"policy_digest,omitempty"`
+	HeadSHA        string   `json:"head_sha,omitempty"`
+	TreeSHA        string   `json:"tree_sha,omitempty"`
+	ToolVersion    string   `json:"tool_version,omitempty"`
+	IncludeTests   bool     `json:"include_tests,omitempty"`
+	UseAuditState  bool     `json:"use_audit_state,omitempty"`
+	Targets        []string `json:"targets,omitempty"`
+	FeedbackHash   string   `json:"feedback_hash,omitempty"`
+	AuditStateHash string   `json:"audit_state_hash,omitempty"`
+	ChallengerKey  string   `json:"challenger_key,omitempty"`
+}
+
+// RepoResumeKey captures every deterministic input that can change a repository's
+// scan, endpoint discovery/probe, remediation plan, or migration outcome.
+type RepoResumeKey struct {
+	RepoPath          string        `json:"repo_path,omitempty"`
+	BaseBranch        string        `json:"base_branch,omitempty"`
+	BaseBranchSHA     string        `json:"base_branch_sha,omitempty"`
+	Policy            string        `json:"policy,omitempty"`
+	PolicyDigest      string        `json:"policy_digest,omitempty"`
+	HeadSHA           string        `json:"head_sha,omitempty"`
+	TreeSHA           string        `json:"tree_sha,omitempty"`
+	ContentDigest     string        `json:"content_digest,omitempty"`
+	ToolVersion       string        `json:"tool_version,omitempty"`
+	IncludeTests      bool          `json:"include_tests,omitempty"`
+	UseAuditState     bool          `json:"use_audit_state,omitempty"`
+	SaveAuditState    bool          `json:"save_audit_state,omitempty"`
+	DiscoverEndpoints bool          `json:"discover_endpoints,omitempty"`
+	ProbeLive         bool          `json:"probe_live,omitempty"`
+	ProbeInsecure     bool          `json:"probe_insecure,omitempty"`
+	ProbeVantage      probe.Vantage `json:"probe_vantage,omitempty"`
+	ProbeTimeoutNS    int64         `json:"probe_timeout_ns,omitempty"`
+	Targets           []string      `json:"targets,omitempty"`
+	FeedbackHash      string        `json:"feedback_hash,omitempty"`
+	AuditStateHash    string        `json:"audit_state_hash,omitempty"`
+	ChallengerKey     string        `json:"challenger_key,omitempty"`
 }
 
 // RepoCheckpoint persists the resumable per-repository orchestration state.
 type RepoCheckpoint struct {
-	RepoID           string          `json:"repo_id"`
-	RepoPath         string          `json:"repo_path"`
-	BaseBranch       string          `json:"base_branch"`
-	Policy           string          `json:"policy"`
-	Pack             model.PackID    `json:"pack,omitempty"`
-	Priority         int             `json:"priority,omitempty"`
-	Tags             []string        `json:"tags,omitempty"`
-	HeadSHA          string          `json:"head_sha,omitempty"`
-	StalledHeadSHA   string          `json:"stalled_head_sha,omitempty"`
-	Status           RepoStatus      `json:"status"`
-	ResumedFromCache bool            `json:"resumed_from_cache,omitempty"`
-	Scan             *ScanSummary    `json:"scan,omitempty"`
-	Probe            *ProbeSummary   `json:"probe,omitempty"`
-	PlanSteps        int             `json:"plan_steps"`
-	WaveCounts       map[int]int     `json:"wave_counts,omitempty"`
-	Migrate          *MigrateSummary `json:"migrate,omitempty"`
-	Error            string          `json:"error,omitempty"`
-	UpdatedAt        string          `json:"updated_at"`
+	RepoID           string            `json:"repo_id"`
+	RepoPath         string            `json:"repo_path"`
+	BaseBranch       string            `json:"base_branch"`
+	Policy           string            `json:"policy"`
+	Pack             model.PackID      `json:"pack,omitempty"`
+	Priority         int               `json:"priority,omitempty"`
+	Tags             []string          `json:"tags,omitempty"`
+	HeadSHA          string            `json:"head_sha,omitempty"`
+	StalledHeadSHA   string            `json:"stalled_head_sha,omitempty"`
+	ResumeKey        *RepoResumeKey    `json:"resume_key,omitempty"`
+	Status           RepoStatus        `json:"status"`
+	ResumedFromCache bool              `json:"resumed_from_cache,omitempty"`
+	Scan             *ScanSummary      `json:"scan,omitempty"`
+	Probe            *ProbeSummary     `json:"probe,omitempty"`
+	PlanSteps        int               `json:"plan_steps"`
+	PlanStepBranches map[string]string `json:"plan_step_branches,omitempty"`
+	WaveCounts       map[int]int       `json:"wave_counts,omitempty"`
+	Migrate          *MigrateSummary   `json:"migrate,omitempty"`
+	Error            string            `json:"error,omitempty"`
+	UpdatedAt        string            `json:"updated_at"`
+}
+
+// HistoricalPR retains the identity of a prior PR URL and base branch replaced on the
+// same repository and head branch so reopening an older PR still counts against --max-open-prs.
+type HistoricalPR struct {
+	URL        string `json:"url"`
+	BaseBranch string `json:"base_branch,omitempty"`
 }
 
 // TrackedPR records one verified remediation branch or pull request tracked centrally across the fleet.
 type TrackedPR struct {
-	Key             string       `json:"key"`
-	RepoID          string       `json:"repo_id"`
-	RepoPath        string       `json:"repo_path"`
-	Policy          string       `json:"policy,omitempty"`
-	Pack            model.PackID `json:"pack,omitempty"`
-	BaseCommitSHA   string       `json:"base_commit_sha,omitempty"`
-	StepID          string       `json:"step_id"`
-	Wave            int          `json:"wave"`
-	Branch          string       `json:"branch"`
-	BaseBranch      string       `json:"base_branch"`
-	CommitSHA       string       `json:"commit_sha,omitempty"`
-	OriginCommitSHA string       `json:"origin_commit_sha,omitempty"`
-	VerifiedTreeSHA string       `json:"verified_tree_sha,omitempty"`
-	PRURL           string       `json:"pr_url,omitempty"`
-	Status          PRStatus     `json:"status"`
-	UpdatedAt       string       `json:"updated_at"`
+	Key                   string             `json:"key"`
+	RepoID                string             `json:"repo_id"`
+	RepoPath              string             `json:"repo_path"`
+	Policy                string             `json:"policy,omitempty"`
+	Pack                  model.PackID       `json:"pack,omitempty"`
+	BaseCommitSHA         string             `json:"base_commit_sha,omitempty"`
+	StepID                string             `json:"step_id"`
+	Wave                  int                `json:"wave"`
+	Branch                string             `json:"branch"`
+	BaseBranch            string             `json:"base_branch"`
+	CommitSHA             string             `json:"commit_sha,omitempty"`
+	OriginCommitSHA       string             `json:"origin_commit_sha,omitempty"`
+	OriginRemoteURL       string             `json:"origin_remote_url,omitempty"`
+	PendingCreateSHA      string             `json:"pending_create_sha,omitempty"`
+	PendingUpdateSHA      string             `json:"pending_update_sha,omitempty"`
+	PriorClosedPRURL      string             `json:"prior_closed_pr_url,omitempty"`
+	PriorClosedBaseBranch string             `json:"prior_closed_base_branch,omitempty"`
+	HistoricalPRs         []HistoricalPR     `json:"historical_prs,omitempty"`
+	LastRemotePRNum       int                `json:"last_remote_pr_num,omitempty"`
+	VerifiedTreeSHA       string             `json:"verified_tree_sha,omitempty"`
+	StepScopeDigest       string             `json:"step_scope_digest,omitempty"`
+	VerifiedInputs        *MigrationInputKey `json:"verified_inputs,omitempty"`
+	PRURL                 string             `json:"pr_url,omitempty"`
+	Status                PRStatus           `json:"status"`
+	UpdatedAt             string             `json:"updated_at"`
 }
 
 // RollupArtifacts holds the multi-repo CycloneDX estate rollup and DuckDB SQL paths.

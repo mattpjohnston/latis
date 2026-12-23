@@ -122,6 +122,28 @@ func (c *Checkpoint) ValidateInvariants() error {
 		if rc.PlanSteps < 0 {
 			return fmt.Errorf("fleet checkpoint repo %q: negative plan_steps %d", id, rc.PlanSteps)
 		}
+		if len(rc.PlanStepBranches) > rc.PlanSteps {
+			return fmt.Errorf("fleet checkpoint repo %q: plan_step_branches count (%d) exceeds plan_steps (%d)", id, len(rc.PlanStepBranches), rc.PlanSteps)
+		}
+		for stepID, branch := range rc.PlanStepBranches {
+			if strings.TrimSpace(stepID) == "" || strings.TrimSpace(stepID) != stepID {
+				return fmt.Errorf("fleet checkpoint repo %q: invalid plan_step_branches step_id %q", id, stepID)
+			}
+			if branchErr := validateBranchName(branch); branchErr != nil {
+				return fmt.Errorf("fleet checkpoint repo %q plan_step_branches[%q]: %w", id, stepID, branchErr)
+			}
+		}
+		if rc.ResumeKey != nil {
+			if rc.ResumeKey.Policy != "" && rc.Policy != "" && rc.ResumeKey.Policy != rc.Policy {
+				return fmt.Errorf("fleet checkpoint repo %q: resume_key.policy %q mismatches policy %q", id, rc.ResumeKey.Policy, rc.Policy)
+			}
+			if rc.ResumeKey.HeadSHA != "" && rc.HeadSHA != "" && rc.ResumeKey.HeadSHA != rc.HeadSHA {
+				return fmt.Errorf("fleet checkpoint repo %q: resume_key.head_sha %q mismatches head_sha %q", id, rc.ResumeKey.HeadSHA, rc.HeadSHA)
+			}
+			if rc.ResumeKey.BaseBranch != "" && rc.BaseBranch != "" && rc.ResumeKey.BaseBranch != rc.BaseBranch {
+				return fmt.Errorf("fleet checkpoint repo %q: resume_key.base_branch %q mismatches base_branch %q", id, rc.ResumeKey.BaseBranch, rc.BaseBranch)
+			}
+		}
 		for wave, count := range rc.WaveCounts {
 			if wave < 1 || wave > 3 || count < 0 {
 				return fmt.Errorf("fleet checkpoint repo %q: invalid wave_counts[%d]=%d", id, wave, count)
@@ -240,6 +262,17 @@ func (c *Checkpoint) ValidateInvariants() error {
 		}
 		if pr.Status == PRStatusOpened && strings.TrimSpace(pr.PRURL) == "" {
 			return fmt.Errorf("fleet checkpoint PR %q: status=opened requires non-empty pr_url", key)
+		}
+		for i, hist := range pr.HistoricalPRs {
+			u := strings.TrimSpace(hist.URL)
+			if u == "" || u != hist.URL || strings.ContainsAny(u, " \t\r\n") {
+				return fmt.Errorf("fleet checkpoint PR %q: historical_prs[%d] has invalid url %q", key, i, hist.URL)
+			}
+			if hist.BaseBranch != "" {
+				if err := validateBranchName(hist.BaseBranch); err != nil {
+					return fmt.Errorf("fleet checkpoint PR %q: historical_prs[%d] base_branch: %w", key, i, err)
+				}
+			}
 		}
 	}
 	return nil

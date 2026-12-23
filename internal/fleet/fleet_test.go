@@ -368,9 +368,27 @@ func registerFleetGHHook(t *testing.T, root, script string) {
 
 func installFakeGH(t *testing.T, root string) (counterFile, logFile string) {
 	t.Helper()
-	counterFile = filepath.Join(t.TempDir(), "gh-counter")
-	logFile = filepath.Join(t.TempDir(), "gh.log")
+	tmpDir := t.TempDir()
+	counterFile = filepath.Join(tmpDir, "gh-counter")
+	logFile = filepath.Join(tmpDir, "gh.log")
+	metaFile := filepath.Join(tmpDir, "gh-prs.meta")
 	script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  pr_num="${3##*/}"
+  line=$(grep "^${pr_num}|" %q 2>/dev/null | tail -n 1)
+  if [ -n "$line" ]; then
+    head=$(printf '%%s' "$line" | cut -d'|' -f2)
+    base=$(printf '%%s' "$line" | cut -d'|' -f3)
+    printf '{"state":"OPEN","headRefName":"%%s","baseRefName":"%%s"}\n' "$head" "$base"
+    exit 0
+  fi
+  echo '{"state":"OPEN"}'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  echo '[]'
+  exit 0
+fi
 n=0
 if [ -f %q ]; then
   n=$(cat %q)
@@ -378,8 +396,16 @@ fi
 n=$((n + 1))
 printf '%%s' "$n" > %q
 echo "$*" >> %q
+head=""
+base=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--head" ]; then head="$2"; fi
+  if [ "$1" = "--base" ]; then base="$2"; fi
+  shift
+done
+echo "$n|$head|$base" >> %q
 echo "https://github.com/example/fleet/pull/$n"
-`, counterFile, counterFile, counterFile, logFile)
+`, metaFile, counterFile, counterFile, counterFile, logFile, metaFile)
 	registerFleetGHHook(t, root, script)
 	return counterFile, logFile
 }
@@ -1036,13 +1062,22 @@ func TestFleetWaveBudgetDeferralAndResumableCheckpoints(t *testing.T) {
 		if newHeadB == oldHeadB {
 			t.Fatal("expected repo-b HEAD to advance")
 		}
-		if ckpt3.CanSkipRepo("repo-b", newHeadB, string(policy.ProfileNSAHybrid2026), stateDir, true) {
+		if ckpt3.Repos["repo-b"].ResumeKey == nil {
+			t.Fatal("expected Pass 3 repo-b ResumeKey to be persisted")
+		}
+		baseKeyB := *ckpt3.Repos["repo-b"].ResumeKey
+		movedKeyB := baseKeyB
+		movedKeyB.HeadSHA = newHeadB
+		movedKeyB.TreeSHA = mustGit(t, repoB, "rev-parse", "HEAD^{tree}")
+		if ckpt3.CanSkipRepo("repo-b", stateDir, movedKeyB, true) {
 			t.Fatal("CanSkipRepo must return false when git HEAD changed")
 		}
-		if !ckpt3.CanSkipRepo("repo-b", oldHeadB, string(policy.ProfileNSAHybrid2026), stateDir, true) {
+		if !ckpt3.CanSkipRepo("repo-b", stateDir, baseKeyB, true) {
 			t.Fatal("CanSkipRepo should return true for matching unchanged HEAD")
 		}
-		if ckpt3.CanSkipRepo("repo-b", oldHeadB, string(policy.ProfileQuantumLeap2027), stateDir, true) {
+		polChangedKeyB := baseKeyB
+		polChangedKeyB.Policy = string(policy.ProfileQuantumLeap2027)
+		if ckpt3.CanSkipRepo("repo-b", stateDir, polChangedKeyB, true) {
 			t.Fatal("CanSkipRepo must return false when policy changed")
 		}
 
@@ -2322,8 +2357,12 @@ func TestFleetReviewHardeningRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LoadCheckpoint: %v", err)
 		}
-		headSHA := mustGit(t, repo, "rev-parse", "HEAD")
-		if ckpt.CanSkipRepo("sec-svc", headSHA, string(policy.ProfileNSAHybrid2026), stateDir, false) {
+		if ckpt.Repos["sec-svc"].ResumeKey == nil {
+			t.Fatal("expected sec-svc ResumeKey to be persisted")
+		}
+		secKey := *ckpt.Repos["sec-svc"].ResumeKey
+		secKey.HeadSHA = mustGit(t, repo, "rev-parse", "HEAD")
+		if ckpt.CanSkipRepo("sec-svc", stateDir, secKey, false) {
 			t.Fatal("CanSkipRepo must return false when cboms/ is an in-root symlink")
 		}
 		if _, err := fleet.Run(t.Context(), fleet.Options{

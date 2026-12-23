@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -436,11 +438,105 @@ func writeConfinedArtifact(stateDir, relPath string, data []byte) error {
 	return nil
 }
 
+// MigrationInputs extracts the committed migration-input key from a RepoResumeKey.
+func (k RepoResumeKey) MigrationInputs() MigrationInputKey {
+	return MigrationInputKey{
+		RepoPath:       k.RepoPath,
+		BaseBranch:     k.BaseBranch,
+		BaseBranchSHA:  k.BaseBranchSHA,
+		Policy:         k.Policy,
+		PolicyDigest:   k.PolicyDigest,
+		HeadSHA:        k.HeadSHA,
+		TreeSHA:        k.TreeSHA,
+		ToolVersion:    k.ToolVersion,
+		IncludeTests:   k.IncludeTests,
+		UseAuditState:  k.UseAuditState,
+		Targets:        canonicalTargetFilters(k.Targets),
+		FeedbackHash:   k.FeedbackHash,
+		AuditStateHash: k.AuditStateHash,
+		ChallengerKey:  k.ChallengerKey,
+	}
+}
+
+// Matches reports whether two MigrationInputKey values describe the exact same committed
+// git base/HEAD state, policy/tool identity, and static plan/remediation inputs.
+func (k MigrationInputKey) Matches(other MigrationInputKey) bool {
+	if k.RepoPath == "" || k.RepoPath != other.RepoPath {
+		return false
+	}
+	if k.BaseBranch == "" || k.BaseBranch != other.BaseBranch {
+		return false
+	}
+	if k.BaseBranchSHA != other.BaseBranchSHA {
+		return false
+	}
+	if k.Policy == "" || k.Policy != other.Policy {
+		return false
+	}
+	if k.PolicyDigest == "" || k.PolicyDigest != other.PolicyDigest {
+		return false
+	}
+	if k.HeadSHA == "" || k.HeadSHA != other.HeadSHA {
+		return false
+	}
+	if k.TreeSHA == "" || k.TreeSHA != other.TreeSHA {
+		return false
+	}
+	if k.ToolVersion == "" || k.ToolVersion != other.ToolVersion {
+		return false
+	}
+	if k.IncludeTests != other.IncludeTests || k.UseAuditState != other.UseAuditState {
+		return false
+	}
+	if k.FeedbackHash != other.FeedbackHash || k.AuditStateHash != other.AuditStateHash {
+		return false
+	}
+	if k.ChallengerKey != other.ChallengerKey {
+		return false
+	}
+	return slices.Equal(canonicalTargetFilters(k.Targets), canonicalTargetFilters(other.Targets))
+}
+
+// MatchesMigrationInputs reports whether two RepoResumeKey values describe the exact same
+// committed git base/HEAD state, policy/tool identity, and static plan/remediation inputs.
+// Untracked working-tree files do not invalidate committed migration branches built in isolated worktrees.
+func (k RepoResumeKey) MatchesMigrationInputs(other RepoResumeKey) bool {
+	return k.MigrationInputs().Matches(other.MigrationInputs())
+}
+
+// Matches reports whether two RepoResumeKey values describe identical inputs across
+// working-tree content, scanning, endpoint discovery/probing, planning, and migration.
+func (k RepoResumeKey) Matches(other RepoResumeKey) bool {
+	if !k.MatchesMigrationInputs(other) {
+		return false
+	}
+	if k.ContentDigest == "" || k.ContentDigest != other.ContentDigest {
+		return false
+	}
+	if k.ProbeLive && (k.ProbeTimeoutNS != other.ProbeTimeoutNS || k.ProbeVantage != other.ProbeVantage) {
+		return false
+	}
+	return k.SaveAuditState == other.SaveAuditState &&
+		k.DiscoverEndpoints == other.DiscoverEndpoints &&
+		k.ProbeLive == other.ProbeLive &&
+		k.ProbeInsecure == other.ProbeInsecure
+}
+
+func canonicalTargetFilters(raw []string) []string {
+	norm := normalizeTargetFilters(raw)
+	if len(norm) == 0 {
+		return nil
+	}
+	slices.Sort(norm)
+	return slices.Compact(norm)
+}
+
 // CanSkipRepo reports whether repoID can be safely skipped during a --resume run.
 // A repository is only skippable when it previously reached RepoCompleted under the exact
-// same git HEAD SHA and policy profile, its CBOM artifact still exists inside stateDir,
-// and (when migrateEnabled is true) it already completed migration or had zero repo steps.
-func (c *Checkpoint) CanSkipRepo(repoID, headSHA, policyName, stateDir string, migrateEnabled bool) bool {
+// same clean git tree, policy, options, targets, and tool identity, its confined artifacts
+// still exist inside stateDir, and (when migrateEnabled is true) it already completed
+// non-dry-run migration or had zero repo steps.
+func (c *Checkpoint) CanSkipRepo(repoID, stateDir string, key RepoResumeKey, migrateEnabled bool) bool {
 	if c == nil || len(c.Repos) == 0 {
 		return false
 	}
@@ -451,18 +547,40 @@ func (c *Checkpoint) CanSkipRepo(repoID, headSHA, policyName, stateDir string, m
 	if prev.Status != RepoCompleted {
 		return false
 	}
-	if prev.Policy != policyName {
+	if prev.ResumeKey == nil || !prev.ResumeKey.Matches(key) {
 		return false
 	}
-	// Require matching non-empty git HEAD SHA so uncommitted or moved checkouts always rescan.
-	if headSHA == "" || prev.HeadSHA == "" || prev.HeadSHA != headSHA {
+	if prev.Policy != key.Policy || prev.BaseBranch != key.BaseBranch {
 		return false
 	}
-	if prev.Scan == nil || prev.Scan.CBOMPath == "" {
+	if key.HeadSHA == "" || prev.HeadSHA == "" || prev.HeadSHA != key.HeadSHA {
 		return false
 	}
-	if !confinedArtifactExists(stateDir, prev.Scan.CBOMPath) {
+	if prev.Scan == nil || prev.Scan.CBOMPath == "" || prev.Scan.SARIFPath == "" {
 		return false
+	}
+	if !confinedArtifactMatchesDigest(stateDir, prev.Scan.CBOMPath, prev.Scan.CBOMSHA256) {
+		return false
+	}
+	if !confinedArtifactMatchesDigest(stateDir, prev.Scan.SARIFPath, prev.Scan.SARIFSHA256) {
+		return false
+	}
+	if key.DiscoverEndpoints && prev.Probe == nil {
+		return false
+	}
+	if prev.Probe != nil {
+		if prev.Probe.CBOMPath != "" {
+			if !confinedArtifactMatchesDigest(stateDir, prev.Probe.CBOMPath, prev.Probe.CBOMSHA256) {
+				return false
+			}
+			if prev.Probe.SARIFPath == "" || !confinedArtifactMatchesDigest(stateDir, prev.Probe.SARIFPath, prev.Probe.SARIFSHA256) {
+				return false
+			}
+		} else if prev.Probe.SARIFPath != "" {
+			if !confinedArtifactMatchesDigest(stateDir, prev.Probe.SARIFPath, prev.Probe.SARIFSHA256) {
+				return false
+			}
+		}
 	}
 	if migrateEnabled && prev.PlanSteps > 0 && prev.Migrate == nil {
 		return false
@@ -470,10 +588,24 @@ func (c *Checkpoint) CanSkipRepo(repoID, headSHA, policyName, stateDir string, m
 	if migrateEnabled && prev.Migrate != nil && prev.Migrate.DryRun {
 		return false
 	}
+	if prev.Migrate != nil && prev.Migrate.ReportPath != "" {
+		if !confinedArtifactMatchesDigest(stateDir, prev.Migrate.ReportPath, prev.Migrate.ReportSHA256) {
+			return false
+		}
+	}
 	return true
 }
 
-func confinedArtifactExists(stateDir, relPath string) bool {
+func sha256HexBytes(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func confinedArtifactMatchesDigest(stateDir, relPath, wantSHA256 string) bool {
+	want := strings.TrimSpace(wantSHA256)
+	if want == "" {
+		return false
+	}
 	cleanRel, err := validateArtifactRelPath(relPath)
 	if err != nil {
 		return false
@@ -486,8 +618,58 @@ func confinedArtifactExists(stateDir, relPath string) bool {
 	if dirErr := validateIntermediateDirsNoFollow(root, cleanRel); dirErr != nil {
 		return false
 	}
-	info, err := root.Lstat(cleanRel)
-	return err == nil && info.Mode().IsRegular()
+	lstatInfo, err := root.Lstat(cleanRel)
+	if err != nil || !lstatInfo.Mode().IsRegular() {
+		return false
+	}
+	f, err := root.Open(cleanRel)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	fInfo, err := f.Stat()
+	if err != nil || !fInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, fInfo) {
+		return false
+	}
+	h := sha256.New()
+	if _, copyErr := io.Copy(h, f); copyErr != nil {
+		return false
+	}
+	return hex.EncodeToString(h.Sum(nil)) == want
+}
+
+func mergeHistoricalPRs(existing []HistoricalPR, extra []HistoricalPR, activeURL string) []HistoricalPR {
+	active := strings.TrimSpace(activeURL)
+	byURL := make(map[string]string, len(existing)+len(extra))
+	add := func(h HistoricalPR) {
+		u := strings.TrimSpace(h.URL)
+		if u == "" || u == active {
+			return
+		}
+		b := strings.TrimSpace(h.BaseBranch)
+		if cur, ok := byURL[u]; !ok || (cur == "" && b != "") {
+			byURL[u] = b
+		}
+	}
+	for _, h := range existing {
+		add(h)
+	}
+	for _, h := range extra {
+		add(h)
+	}
+	if len(byURL) == 0 {
+		return nil
+	}
+	urls := make([]string, 0, len(byURL))
+	for u := range byURL {
+		urls = append(urls, u)
+	}
+	sort.Strings(urls)
+	out := make([]HistoricalPR, 0, len(urls))
+	for _, u := range urls {
+		out = append(out, HistoricalPR{URL: u, BaseBranch: byURL[u]})
+	}
+	return out
 }
 
 // UpsertPR records or updates a centrally tracked PR/branch keyed by (repo_id, step_id).
@@ -523,8 +705,64 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 		c.PRs = map[string]TrackedPR{}
 	}
 	prev, existed := c.PRs[pr.Key]
+	if existed && prev.RepoPath != "" && pr.RepoPath != "" && prev.RepoPath != pr.RepoPath {
+		if prev.Status == PRStatusOpened {
+			return false, fmt.Errorf("tracked PR %q is already opened for repo path %q (cannot reassign to %q; use distinct repo IDs or state directories)", pr.Key, prev.RepoPath, pr.RepoPath)
+		}
+		if strings.TrimSpace(prev.PendingCreateSHA) != "" {
+			return false, fmt.Errorf("tracked PR %q has a pending PR creation for repo path %q (cannot reassign to %q; reconcile or use distinct repo IDs)", pr.Key, prev.RepoPath, pr.RepoPath)
+		}
+	}
+	sameRepoPath := prev.RepoPath == "" || pr.RepoPath == "" || prev.RepoPath == pr.RepoPath
 	sameBranch := false
-	if existed {
+	if existed && !sameRepoPath {
+		prevHasRemoteHistory := len(prev.HistoricalPRs) > 0 ||
+			strings.TrimSpace(prev.PRURL) != "" ||
+			strings.TrimSpace(prev.PriorClosedPRURL) != "" ||
+			strings.TrimSpace(prev.OriginCommitSHA) != ""
+		if prevHasRemoteHistory {
+			originMatches := strings.TrimSpace(pr.OriginRemoteURL) == "" ||
+				strings.TrimSpace(prev.OriginRemoteURL) == "" ||
+				strings.TrimSpace(pr.OriginRemoteURL) == strings.TrimSpace(prev.OriginRemoteURL)
+			if !originMatches {
+				return false, fmt.Errorf("tracked PR %q has remote PR history for origin %q on %q (cannot reassign to origin %q on %q; use distinct repo IDs or state directories)",
+					pr.Key, prev.OriginRemoteURL, prev.RepoPath, pr.OriginRemoteURL, pr.RepoPath)
+			}
+			headMatches := pr.Branch == "" || prev.Branch == "" || pr.Branch == prev.Branch
+			var extraHist []HistoricalPR
+			if prevURL := strings.TrimSpace(prev.PRURL); prevURL != "" && prevURL != strings.TrimSpace(pr.PRURL) {
+				extraHist = append(extraHist, HistoricalPR{
+					URL:        prevURL,
+					BaseBranch: strings.TrimSpace(prev.BaseBranch),
+				})
+			}
+			if priorURL := strings.TrimSpace(prev.PriorClosedPRURL); priorURL != "" && priorURL != strings.TrimSpace(pr.PRURL) {
+				extraHist = append(extraHist, HistoricalPR{
+					URL:        priorURL,
+					BaseBranch: strings.TrimSpace(prev.PriorClosedBaseBranch),
+				})
+			}
+			pr.HistoricalPRs = mergeHistoricalPRs(prev.HistoricalPRs, append(extraHist, pr.HistoricalPRs...), pr.PRURL)
+			prevNum := prev.LastRemotePRNum
+			if n, ok := parsePRNumber(prev.PRURL); ok && n > prevNum {
+				prevNum = n
+			}
+			if prevNum > pr.LastRemotePRNum {
+				pr.LastRemotePRNum = prevNum
+			}
+			if strings.TrimSpace(pr.OriginRemoteURL) == "" && strings.TrimSpace(prev.OriginRemoteURL) != "" {
+				pr.OriginRemoteURL = prev.OriginRemoteURL
+			}
+			if headMatches && strings.TrimSpace(pr.OriginCommitSHA) == "" {
+				if prev.OriginCommitSHA != "" {
+					pr.OriginCommitSHA = prev.OriginCommitSHA
+				} else if (prev.Status == PRStatusClosed || prev.Status == PRStatusMerged) && prev.CommitSHA != "" {
+					pr.OriginCommitSHA = prev.CommitSHA
+				}
+			}
+		}
+	}
+	if existed && sameRepoPath {
 		headMatches := pr.Branch == "" || prev.Branch == "" || pr.Branch == prev.Branch
 		baseMatches := pr.BaseBranch == "" || prev.BaseBranch == "" || pr.BaseBranch == prev.BaseBranch
 		sameBranch = headMatches && baseMatches
@@ -550,8 +788,23 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 		if pr.BaseBranch == "" {
 			pr.BaseBranch = prev.BaseBranch
 		}
+		originMatches := strings.TrimSpace(pr.OriginRemoteURL) == "" ||
+			strings.TrimSpace(prev.OriginRemoteURL) == "" ||
+			strings.TrimSpace(pr.OriginRemoteURL) == strings.TrimSpace(prev.OriginRemoteURL)
+		if headMatches && originMatches {
+			prevNum := prev.LastRemotePRNum
+			if n, ok := parsePRNumber(prev.PRURL); ok && n > prevNum {
+				prevNum = n
+			}
+			if prevNum > pr.LastRemotePRNum {
+				pr.LastRemotePRNum = prevNum
+			}
+		}
 		if sameBranch {
-			inheritRemoteMetadata := pr.Status != PRStatusLocalBranch || prev.Status == PRStatusOpened
+			if prev.Status == PRStatusOpened && !originMatches {
+				return false, fmt.Errorf("cannot overwrite opened PR %q from origin %q with mismatched origin %q", pr.Key, prev.OriginRemoteURL, pr.OriginRemoteURL)
+			}
+			inheritRemoteMetadata := originMatches && (pr.Status != PRStatusLocalBranch || prev.Status == PRStatusOpened)
 			if pr.CommitSHA == "" {
 				pr.CommitSHA = prev.CommitSHA
 			}
@@ -562,8 +815,22 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 					pr.OriginCommitSHA = prev.CommitSHA
 				}
 			}
+			if (inheritRemoteMetadata || (originMatches && strings.TrimSpace(pr.PendingCreateSHA) != "")) && pr.OriginRemoteURL == "" && prev.OriginRemoteURL != "" {
+				pr.OriginRemoteURL = prev.OriginRemoteURL
+			}
 			if pr.VerifiedTreeSHA == "" {
 				pr.VerifiedTreeSHA = prev.VerifiedTreeSHA
+			}
+			if pr.StepScopeDigest == "" && prev.StepScopeDigest != "" &&
+				(pr.CommitSHA == "" || pr.CommitSHA == prev.CommitSHA) &&
+				(pr.Pack == "" || effectivePack(pr.Pack) == effectivePack(prev.Pack)) {
+				pr.StepScopeDigest = prev.StepScopeDigest
+			}
+			if pr.VerifiedInputs == nil && prev.VerifiedInputs != nil &&
+				(pr.CommitSHA == "" || pr.CommitSHA == prev.CommitSHA) &&
+				(pr.Pack == "" || effectivePack(pr.Pack) == effectivePack(prev.Pack)) {
+				cp := *prev.VerifiedInputs
+				pr.VerifiedInputs = &cp
 			}
 			if inheritRemoteMetadata && pr.PRURL == "" && prev.PRURL != "" {
 				pr.PRURL = prev.PRURL
@@ -572,6 +839,35 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 				pr.Status = PRStatusOpened
 			}
 		}
+		if headMatches && originMatches {
+			var extraHist []HistoricalPR
+			if prevURL := strings.TrimSpace(prev.PRURL); prevURL != "" && prevURL != strings.TrimSpace(pr.PRURL) {
+				extraHist = append(extraHist, HistoricalPR{
+					URL:        prevURL,
+					BaseBranch: strings.TrimSpace(prev.BaseBranch),
+				})
+			}
+			if priorURL := strings.TrimSpace(prev.PriorClosedPRURL); priorURL != "" && priorURL != strings.TrimSpace(pr.PRURL) {
+				extraHist = append(extraHist, HistoricalPR{
+					URL:        priorURL,
+					BaseBranch: strings.TrimSpace(prev.PriorClosedBaseBranch),
+				})
+			}
+			pr.HistoricalPRs = mergeHistoricalPRs(prev.HistoricalPRs, append(extraHist, pr.HistoricalPRs...), pr.PRURL)
+		}
+	}
+	pr.HistoricalPRs = mergeHistoricalPRs(pr.HistoricalPRs, nil, pr.PRURL)
+	if pr.Status == PRStatusOpened {
+		pr.PendingCreateSHA = ""
+		pr.PriorClosedPRURL = ""
+		pr.PriorClosedBaseBranch = ""
+	}
+	if strings.TrimSpace(pr.PendingCreateSHA) == "" {
+		pr.PriorClosedPRURL = ""
+		pr.PriorClosedBaseBranch = ""
+	}
+	if n, ok := parsePRNumber(pr.PRURL); ok && n > pr.LastRemotePRNum {
+		pr.LastRemotePRNum = n
 	}
 	if pr.Branch != "" {
 		for otherKey, other := range c.PRs {
@@ -583,7 +879,7 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 	if pr.Status == PRStatusOpened && strings.TrimSpace(pr.PRURL) == "" {
 		return false, errors.New("tracked PR with status=opened requires non-empty pr_url")
 	}
-	wasOpened := existed && sameBranch && prev.Status == PRStatusOpened
+	wasOpened := existed && sameRepoPath && sameBranch && prev.Status == PRStatusOpened
 	c.PRs[pr.Key] = pr
 	return pr.Status == PRStatusOpened && !wasOpened, nil
 }
@@ -596,6 +892,22 @@ func (c *Checkpoint) CountOpenedPRs() int {
 	n := 0
 	for _, pr := range c.PRs {
 		if pr.Status == PRStatusOpened {
+			n++
+		}
+	}
+	return n
+}
+
+// CountActiveBudgetPRs returns the number of tracked PRs currently occupying --max-open-prs
+// capacity: both confirmed PRStatusOpened PRs and ambiguous PendingCreateSHA creations awaiting
+// remote reconciliation.
+func (c *Checkpoint) CountActiveBudgetPRs() int {
+	if c == nil {
+		return 0
+	}
+	n := 0
+	for _, pr := range c.PRs {
+		if pr.Status == PRStatusOpened || strings.TrimSpace(pr.PendingCreateSHA) != "" {
 			n++
 		}
 	}

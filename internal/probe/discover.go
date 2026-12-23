@@ -44,6 +44,7 @@ var (
 		"build":        true,
 		"target":       true,
 		".latis":       true,
+		".latis-fleet": true,
 	}
 
 	nonHostDNSRecordTypes = map[string]bool{

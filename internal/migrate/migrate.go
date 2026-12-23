@@ -146,6 +146,9 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			report.ElapsedMS = elapsedMS(start)
 			return report, nil
 		}
+		if rootErr := gitutil.VerifyWorktreeRoot(ctx, opts.RepoRoot); rootErr != nil {
+			return nil, rootErr
+		}
 		if cleanErr := gitVerifyRepoClean(ctx, opts.RepoRoot); cleanErr != nil {
 			return nil, cleanErr
 		}
@@ -157,7 +160,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			_ = gitRestorePrimaryHead(context.Background(), opts.RepoRoot, primaryHead)
 		}()
 		if gateErr := runInstallGate(ctx, opts, report); gateErr != nil {
-			return nil, gateErr
+			return report, gateErr
 		}
 		if report.InstallGatePRURL != "" {
 			report.Summary.PRsOpened++
@@ -263,7 +266,10 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 		return report, nil
 	}
 
-	// Non-dry-run: require clean git repository and resolvable runner before touching branches.
+	// Non-dry-run: require canonical git worktree root, clean repository, and resolvable runner before touching branches.
+	if rootErr := gitutil.VerifyWorktreeRoot(ctx, opts.RepoRoot); rootErr != nil {
+		return nil, rootErr
+	}
 	if cleanErr := gitVerifyRepoClean(ctx, opts.RepoRoot); cleanErr != nil {
 		return nil, cleanErr
 	}
@@ -294,7 +300,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 
 	if opts.InstallGate {
 		if gateErr := runInstallGate(ctx, opts, report); gateErr != nil {
-			return nil, gateErr
+			return report, gateErr
 		}
 	}
 
@@ -423,7 +429,12 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			if verifiedBranches[step.BaseBranch] {
 				verifiedBaseSHA = verifiedCommits[step.BaseBranch]
 			}
-			prURL, prErr := openPullRequest(ctx, opts.RepoRoot, step, executed, verifiedBaseSHA)
+			var existingPR ExistingPR
+			if opts.ExistingOpenPRs != nil {
+				existingPR = opts.ExistingOpenPRs[step.ID]
+			}
+			prURL, pushedSHA, prErr := openPullRequest(ctx, opts.RepoRoot, step, executed, verifiedBaseSHA, existingPR, opts.BeforePRCreate)
+			executed.PushedCommitSHA = pushedSHA
 			if prErr != nil {
 				executed.Status = StatusFailed
 				executed.Verified = false
@@ -544,6 +555,14 @@ func executeStep(
 		restoreProtectedRefs(context.Background(), opts.RepoRoot, snap, lastWtHeadSHA)
 		_ = os.RemoveAll(wtParent)
 	}()
+
+	if snap.priorStepSHA != "" && snap.priorStepSHA != baseSHA && !gitIsAncestor(ctx, opts.RepoRoot, snap.priorStepSHA, baseSHA) {
+		preservedRef, presErr := gitSavePreservedRefChecked(ctx, opts.RepoRoot, step.Branch, snap.priorStepSHA)
+		if presErr != nil {
+			return failStepSetup("git-worktree", fmt.Sprintf("preserve existing branch %s (%s): %v", step.Branch, gitutil.ShortSHA(snap.priorStepSHA), presErr))
+		}
+		logProgress(opts.Progress, "latis migrate: preserved prior %s commit %s at %s", step.Branch, gitutil.ShortSHA(snap.priorStepSHA), preservedRef)
+	}
 
 	if err := gitAddWorktree(ctx, opts.RepoRoot, wtDir, step.Branch, step.BaseBranch); err != nil {
 		return failStepSetup("git-worktree", err.Error())
@@ -788,9 +807,9 @@ func installGateCommitTitle(pack model.PackID) string {
 func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 	pack := opts.Policy.EffectivePack()
 	gateBranch := installGateBranchForPack(pack)
-	var priorSHA string
-	if gitRefExists(ctx, opts.RepoRoot, gateBranch) {
-		priorSHA, _ = gitRevParse(ctx, opts.RepoRoot, gateBranch)
+	priorSHA, priorExists, lookupErr := gitutil.LookupRef(ctx, opts.RepoRoot, "refs/heads/"+gateBranch)
+	if lookupErr != nil {
+		return fmt.Errorf("inspect existing gate branch %s: %w", gateBranch, lookupErr)
 	}
 
 	wtParent, err := os.MkdirTemp("", "latis-gate-wt-*")
@@ -802,6 +821,20 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 		gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
 		_ = os.RemoveAll(wtParent)
 	}()
+
+	if priorExists && priorSHA != "" {
+		gateBaseRefSHA, baseRevErr := gitRevParse(ctx, opts.RepoRoot, opts.BaseBranch)
+		if baseRevErr != nil {
+			return fmt.Errorf("resolve gate base branch %s: %w", opts.BaseBranch, baseRevErr)
+		}
+		if priorSHA != gateBaseRefSHA && !gitIsAncestor(ctx, opts.RepoRoot, priorSHA, gateBaseRefSHA) {
+			preservedRef, presErr := gitSavePreservedRefChecked(ctx, opts.RepoRoot, gateBranch, priorSHA)
+			if presErr != nil {
+				return fmt.Errorf("preserve existing gate branch %s (%s): %w", gateBranch, gitutil.ShortSHA(priorSHA), presErr)
+			}
+			logProgress(opts.Progress, "latis migrate: preserved prior %s commit %s at %s", gateBranch, gitutil.ShortSHA(priorSHA), preservedRef)
+		}
+	}
 
 	if addErr := gitAddWorktree(ctx, opts.RepoRoot, wtDir, gateBranch, opts.BaseBranch); addErr != nil {
 		return fmt.Errorf("create worktree for %s: %w", gateBranch, addErr)
@@ -863,7 +896,20 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 		return fmt.Errorf("installed gate failed diff check: %s", diffChk.Error)
 	}
 	if opts.OpenPRs {
-		prURL, prErr := openGatePullRequest(ctx, opts.RepoRoot, opts.BaseBranch, gateBranch, gateCommitSHA, commitTitle, written)
+		gateStepID := "install-gate"
+		if pack == model.PackHardening || pack == model.PackAll {
+			gateStepID = "install-gate:" + string(pack)
+		}
+		var existingGatePR ExistingPR
+		if opts.ExistingOpenPRs != nil {
+			if ep, ok := opts.ExistingOpenPRs[gateStepID]; ok {
+				existingGatePR = ep
+			} else {
+				existingGatePR = opts.ExistingOpenPRs["install-gate"]
+			}
+		}
+		prURL, pushedSHA, prErr := openGatePullRequest(ctx, opts.RepoRoot, opts.BaseBranch, gateBranch, gateStepID, gateCommitSHA, commitTitle, written, existingGatePR, opts.BeforePRCreate)
+		report.InstallGatePushedSHA = pushedSHA
 		if prErr != nil {
 			return prErr
 		}

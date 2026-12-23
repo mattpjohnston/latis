@@ -722,64 +722,504 @@
 (check-sat)
 (pop)
 
+; Uninterpreted deterministic repository evaluation function over every input that can
+; change scan findings, endpoint discovery/probing, or planned remediation steps.
+; Integer IDs represent non-empty canonical strings/digests (0 = empty/missing).
+(declare-fun fleet_eval_repo
+  (Int Int Int Int Int Int Int Int Int Bool Bool Bool Bool Bool Bool Int Int Int Int Int Int) Int)
+
+(define-fun migration_inputs_match
+  ((head_prev Int) (head_cur Int)
+   (tree_prev Int) (tree_cur Int)
+   (base_sha_prev Int) (base_sha_cur Int)
+   (policy_prev Int) (policy_cur Int)
+   (policy_digest_prev Int) (policy_digest_cur Int)
+   (base_prev Int) (base_cur Int)
+   (path_prev Int) (path_cur Int)
+   (tool_prev Int) (tool_cur Int)
+   (inc_tests_prev Bool) (inc_tests_cur Bool)
+   (use_audit_prev Bool) (use_audit_cur Bool)
+   (targets_prev Int) (targets_cur Int)
+   (fb_hash_prev Int) (fb_hash_cur Int)
+   (audit_hash_prev Int) (audit_hash_cur Int)
+   (challenger_prev Int) (challenger_cur Int)) Bool
+  (and (not (= path_prev 0)) (= path_prev path_cur)
+       (not (= base_prev 0)) (= base_prev base_cur)
+       (= base_sha_prev base_sha_cur)
+       (not (= policy_prev 0)) (= policy_prev policy_cur)
+       (not (= policy_digest_prev 0)) (= policy_digest_prev policy_digest_cur)
+       (not (= head_prev 0)) (= head_prev head_cur)
+       (not (= tree_prev 0)) (= tree_prev tree_cur)
+       (not (= tool_prev 0)) (= tool_prev tool_cur)
+       (= inc_tests_prev inc_tests_cur)
+       (= use_audit_prev use_audit_cur)
+       (= targets_prev targets_cur)
+       (= fb_hash_prev fb_hash_cur)
+       (= audit_hash_prev audit_hash_cur)
+       (= challenger_prev challenger_cur)))
+
+(define-fun resume_key_matches
+  ((head_prev Int) (head_cur Int)
+   (tree_prev Int) (tree_cur Int)
+   (base_sha_prev Int) (base_sha_cur Int)
+   (content_prev Int) (content_cur Int)
+   (policy_prev Int) (policy_cur Int)
+   (policy_digest_prev Int) (policy_digest_cur Int)
+   (base_prev Int) (base_cur Int)
+   (path_prev Int) (path_cur Int)
+   (tool_prev Int) (tool_cur Int)
+   (inc_tests_prev Bool) (inc_tests_cur Bool)
+   (use_audit_prev Bool) (use_audit_cur Bool)
+   (save_audit_prev Bool) (save_audit_cur Bool)
+   (discover_prev Bool) (discover_cur Bool)
+   (probe_live_prev Bool) (probe_live_cur Bool)
+   (probe_insec_prev Bool) (probe_insec_cur Bool)
+   (probe_timeout_prev Int) (probe_timeout_cur Int)
+   (probe_vantage_prev Int) (probe_vantage_cur Int)
+   (targets_prev Int) (targets_cur Int)
+   (fb_hash_prev Int) (fb_hash_cur Int)
+   (audit_hash_prev Int) (audit_hash_cur Int)
+   (challenger_prev Int) (challenger_cur Int)) Bool
+  (and (migration_inputs_match
+         head_prev head_cur tree_prev tree_cur base_sha_prev base_sha_cur
+         policy_prev policy_cur policy_digest_prev policy_digest_cur
+         base_prev base_cur path_prev path_cur tool_prev tool_cur
+         inc_tests_prev inc_tests_cur use_audit_prev use_audit_cur
+         targets_prev targets_cur fb_hash_prev fb_hash_cur
+         audit_hash_prev audit_hash_cur challenger_prev challenger_cur)
+       (not (= content_prev 0)) (= content_prev content_cur)
+       (= save_audit_prev save_audit_cur)
+       (= discover_prev discover_cur)
+       (= probe_live_prev probe_live_cur)
+       (= probe_insec_prev probe_insec_cur)
+       (=> probe_live_prev
+           (and (= probe_timeout_prev probe_timeout_cur)
+                (= probe_vantage_prev probe_vantage_cur)))))
+
 (define-fun can_skip_repo
   ((prev_status FleetRepoStatus)
-   (head_sha_match Bool)
-   (head_sha_nonempty Bool)
-   (policy_match Bool)
-   (cbom_exists Bool)
+   (prev_has_resume_key Bool)
+   (key_match Bool)
+   (scan_cbom_digest_ok Bool)
+   (scan_sarif_digest_ok Bool)
+   (discover_cur Bool)
+   (prev_has_probe Bool)
+   (live_artifacts_digest_ok Bool)
+   (migrate_report_digest_ok Bool)
    (migrate_mode Bool)
+   (cur_dry_run Bool)
    (plan_steps Int)
    (has_migrate_record Bool)
-   (prev_dry_run Bool)) Bool
+   (prev_dry_run Bool)
+   (all_step_branches_verified Bool)
+   (install_gate_mode Bool)
+   (gate_branch_verified Bool)) Bool
   (and (= prev_status repo_completed)
-       policy_match
-       head_sha_nonempty
-       head_sha_match
-       cbom_exists
+       prev_has_resume_key
+       key_match
+       scan_cbom_digest_ok
+       scan_sarif_digest_ok
+       (=> discover_cur prev_has_probe)
+       live_artifacts_digest_ok
+       migrate_report_digest_ok
        (not (and migrate_mode (> plan_steps 0) (not has_migrate_record)))
-       (not (and migrate_mode has_migrate_record prev_dry_run))))
+       (not (and migrate_mode has_migrate_record prev_dry_run))
+       (=> (and migrate_mode (not cur_dry_run) (> plan_steps 0))
+           (and all_step_branches_verified
+                (=> install_gate_mode gate_branch_verified)))))
 
-; Proof 6b: Resumable checkpoint skip soundness.
-; Under valid checkpoint invariants (plan_steps >= 0), can_skip_repo IMPLIES
-; prev_status = repo_completed, matching non-empty HEAD SHA, matching policy,
-; existing CBOM artifact, and (not migrate_mode || plan_steps = 0 ||
-; (has_migrate_record && not prev_dry_run)). Any budget_deferred, failed,
-; plateau, or pending repository is NEVER skipped.
+; Proof 6b: Resumable checkpoint skip soundness (cached == fresh congruence + F1/F2/F3/F5/V3/V5/V6).
+; Whenever can_skip_repo holds:
+; 1. The cached repo evaluation equals a fresh evaluation by congruence of fleet_eval_repo.
+; 2. prev_status = repo_completed, prev_has_resume_key, scan CBOM & SARIF digest match,
+;    (discover_cur => prev_has_probe), live artifact digest match, migrate report digest match,
+;    and (not migrate_mode || plan_steps = 0 || (has_migrate_record && not prev_dry_run)).
+; 3. Any content digest mismatch (F1/V3), changed scan/discovery/probe/target/base_sha input (F2/V5),
+;    missing resume_key or changed tool_version/policy_digest (F3/V4), missing/overwritten scan/probe/
+;    migrate artifacts, unverified remediation or gate branch (F5), or non-completed status is NEVER skipped.
 (push)
 (declare-const prev_status FleetRepoStatus)
-(declare-const head_sha_match Bool)
-(declare-const head_sha_nonempty Bool)
-(declare-const policy_match Bool)
-(declare-const cbom_exists Bool)
+(declare-const prev_has_resume_key Bool)
+(declare-const head_prev Int)
+(declare-const head_cur Int)
+(declare-const tree_prev Int)
+(declare-const tree_cur Int)
+(declare-const base_sha_prev Int)
+(declare-const base_sha_cur Int)
+(declare-const content_prev Int)
+(declare-const content_cur Int)
+(declare-const policy_prev Int)
+(declare-const policy_cur Int)
+(declare-const policy_digest_prev Int)
+(declare-const policy_digest_cur Int)
+(declare-const base_prev Int)
+(declare-const base_cur Int)
+(declare-const path_prev Int)
+(declare-const path_cur Int)
+(declare-const tool_prev Int)
+(declare-const tool_cur Int)
+(declare-const inc_tests_prev Bool)
+(declare-const inc_tests_cur Bool)
+(declare-const use_audit_prev Bool)
+(declare-const use_audit_cur Bool)
+(declare-const save_audit_prev Bool)
+(declare-const save_audit_cur Bool)
+(declare-const discover_prev Bool)
+(declare-const discover_cur Bool)
+(declare-const probe_live_prev Bool)
+(declare-const probe_live_cur Bool)
+(declare-const probe_insec_prev Bool)
+(declare-const probe_insec_cur Bool)
+(declare-const probe_timeout_prev Int)
+(declare-const probe_timeout_cur Int)
+(declare-const probe_vantage_prev Int)
+(declare-const probe_vantage_cur Int)
+(declare-const targets_prev Int)
+(declare-const targets_cur Int)
+(declare-const fb_hash_prev Int)
+(declare-const fb_hash_cur Int)
+(declare-const audit_hash_prev Int)
+(declare-const audit_hash_cur Int)
+(declare-const challenger_prev Int)
+(declare-const challenger_cur Int)
+(declare-const scan_cbom_digest_ok Bool)
+(declare-const scan_sarif_digest_ok Bool)
+(declare-const prev_has_probe Bool)
+(declare-const live_artifacts_digest_ok Bool)
+(declare-const migrate_report_digest_ok Bool)
 (declare-const migrate_mode Bool)
+(declare-const cur_dry_run Bool)
 (declare-const plan_steps Int)
 (declare-const has_migrate_record Bool)
 (declare-const prev_dry_run Bool)
+(declare-const all_step_branches_verified Bool)
+(declare-const install_gate_mode Bool)
+(declare-const gate_branch_verified Bool)
 
 (assert (>= plan_steps 0))
 
+(define-fun key_match () Bool
+  (resume_key_matches
+    head_prev head_cur tree_prev tree_cur base_sha_prev base_sha_cur
+    content_prev content_cur policy_prev policy_cur policy_digest_prev policy_digest_cur
+    base_prev base_cur path_prev path_cur tool_prev tool_cur
+    inc_tests_prev inc_tests_cur use_audit_prev use_audit_cur
+    save_audit_prev save_audit_cur discover_prev discover_cur
+    probe_live_prev probe_live_cur probe_insec_prev probe_insec_cur
+    probe_timeout_prev probe_timeout_cur
+    probe_vantage_prev probe_vantage_cur
+    targets_prev targets_cur fb_hash_prev fb_hash_cur
+    audit_hash_prev audit_hash_cur challenger_prev challenger_cur))
+
+(define-fun skip_ok () Bool
+  (can_skip_repo prev_status prev_has_resume_key key_match
+                 scan_cbom_digest_ok scan_sarif_digest_ok
+                 discover_cur prev_has_probe live_artifacts_digest_ok migrate_report_digest_ok
+                 migrate_mode cur_dry_run plan_steps has_migrate_record prev_dry_run
+                 all_step_branches_verified install_gate_mode gate_branch_verified))
+
+(define-fun cached_eval () Int
+  (fleet_eval_repo head_prev tree_prev base_sha_prev content_prev policy_prev policy_digest_prev
+                   base_prev path_prev tool_prev inc_tests_prev use_audit_prev
+                   save_audit_prev discover_prev probe_live_prev probe_insec_prev
+                   (ite probe_live_prev probe_timeout_prev 0)
+                   (ite probe_live_prev probe_vantage_prev 0)
+                   targets_prev fb_hash_prev audit_hash_prev challenger_prev))
+
+(define-fun fresh_eval () Int
+  (fleet_eval_repo head_cur tree_cur base_sha_cur content_cur policy_cur policy_digest_cur
+                   base_cur path_cur tool_cur inc_tests_cur use_audit_cur
+                   save_audit_cur discover_cur probe_live_cur probe_insec_cur
+                   (ite probe_live_cur probe_timeout_cur 0)
+                   (ite probe_live_cur probe_vantage_cur 0)
+                   targets_cur fb_hash_cur audit_hash_cur challenger_cur))
+
 (assert (not
   (and
-    (=> (can_skip_repo prev_status head_sha_match head_sha_nonempty policy_match
-                       cbom_exists migrate_mode plan_steps has_migrate_record prev_dry_run)
+    ; Cached-equals-fresh semantic equivalence (congruence over all deterministic inputs).
+    (=> skip_ok (= cached_eval fresh_eval))
+    ; Artifact, probe, and non-dry-run migration record soundness conclusions (V6).
+    (=> skip_ok
         (and (= prev_status repo_completed)
-             head_sha_nonempty
-             head_sha_match
-             policy_match
-             cbom_exists
+             prev_has_resume_key
+             scan_cbom_digest_ok
+             scan_sarif_digest_ok
+             (=> discover_cur prev_has_probe)
+             live_artifacts_digest_ok
+             migrate_report_digest_ok
              (or (not migrate_mode)
                  (= plan_steps 0)
                  (and has_migrate_record (not prev_dry_run)))
              (not (and migrate_mode has_migrate_record prev_dry_run))))
+    ; Missing or overwritten scan CBOM/SARIF, live probe CBOM/SARIF, or migration report never skips.
+    (=> (or (not scan_cbom_digest_ok)
+            (not scan_sarif_digest_ok)
+            (not live_artifacts_digest_ok)
+            (not migrate_report_digest_ok))
+        (not skip_ok))
+    ; F1/V3: any working-tree content change, missing digest, non-git checkout, or moved HEAD/base never skips.
+    (=> (or (= content_prev 0) (= content_cur 0) (not (= content_prev content_cur))
+            (= head_cur 0) (= tree_cur 0)
+            (not (= head_prev head_cur)) (not (= tree_prev tree_cur))
+            (not (= base_sha_prev base_sha_cur)))
+        (not skip_ok))
+    ; F2/V5: any scan, discovery, probe, or manifest target change never skips.
+    (=> (or (not (= targets_prev targets_cur))
+            (not (= inc_tests_prev inc_tests_cur))
+            (not (= discover_prev discover_cur))
+            (not (= probe_live_prev probe_live_cur))
+            (not (= probe_insec_prev probe_insec_cur))
+            (and probe_live_cur (not (= probe_timeout_prev probe_timeout_cur)))
+            (and probe_live_cur (not (= probe_vantage_prev probe_vantage_cur)))
+            (not (= use_audit_prev use_audit_cur))
+            (not (= save_audit_prev save_audit_cur))
+            (not (= challenger_prev challenger_cur)))
+        (not skip_ok))
+    ; F3/V4: legacy checkpoint without resume_key or changed tool/policy identity never skips.
+    (=> (or (not prev_has_resume_key)
+            (= tool_prev 0) (= tool_cur 0) (not (= tool_prev tool_cur))
+            (not (= policy_digest_prev policy_digest_cur)))
+        (not skip_ok))
+    ; F5: completed repo with unverified/reset remediation or gate branch never skips.
+    (=> (and migrate_mode (not cur_dry_run) (> plan_steps 0)
+             (or (not all_step_branches_verified)
+                 (and install_gate_mode (not gate_branch_verified))))
+        (not skip_ok))
+    ; Non-completed statuses never skip.
     (=> (or (= prev_status repo_budget_deferred)
             (= prev_status repo_failed)
             (= prev_status repo_plateau)
             (= prev_status repo_pending))
-        (not (can_skip_repo prev_status head_sha_match head_sha_nonempty policy_match
-                            cbom_exists migrate_mode plan_steps has_migrate_record prev_dry_run))))))
+        (not skip_ok)))))
 (check-sat)
 (pop)
+
+(declare-datatypes ((RemotePRState 0)) (
+  ((remote_open) (remote_merged) (remote_closed))))
+
+(declare-datatypes ((PendingReconcileOutcome 0)) (
+  ((pending_none)
+   (pending_adopted_open)
+   (pending_adopted_closed)
+   (pending_adopted_merged)
+   (pending_confirmed_absent))))
+
+; Models internal/fleet/fleet.go:reconcileRemotePRStates (reconciling both pr_opened and pr_closed,
+; including reopened PRs transitioning pr_closed -> pr_opened).
+(define-fun reconcile_pr_status
+  ((prev_status FleetPRStatus) (open_prs_mode Bool) (remote_state RemotePRState)) FleetPRStatus
+  (ite (and open_prs_mode (or (= prev_status pr_opened) (= prev_status pr_closed)))
+       (ite (= remote_state remote_merged)
+            pr_merged
+       (ite (= remote_state remote_closed)
+            pr_closed
+            pr_opened))
+       prev_status))
+
+; Models CountActiveBudgetPRs: a tracked PR occupies 1 --max-open-prs slot whenever it is
+; confirmed pr_opened OR still has an active PendingCreateSHA reservation.
+(define-fun pr_occupies_budget
+  ((status FleetPRStatus) (has_pending Bool)) Bool
+  (or (= status pr_opened) has_pending))
+
+; Full reconciliation including pending PR creation adoption (open, closed, merged, or confirmed absent),
+; and fail-closed conflict preservation when a prior closed PR on the same base is reopened while a
+; replacement PR also exists (mirrors internal/fleet/fleet.go:reconcileRemotePRStates, which aborts
+; reconciliation without mutating prev_status or clearing PendingCreateSHA).
+(define-fun same_base_pending_conflict
+  ((prev_status FleetPRStatus) (prev_has_pending Bool) (open_prs_mode Bool)
+   (remote_state RemotePRState) (pending_outcome PendingReconcileOutcome)) Bool
+  (and open_prs_mode
+       prev_has_pending
+       (= prev_status pr_closed)
+       (= remote_state remote_open)
+       (or (= pending_outcome pending_adopted_open)
+           (= pending_outcome pending_adopted_closed)
+           (= pending_outcome pending_adopted_merged))))
+
+(define-fun reconcile_pr_status_full
+  ((prev_status FleetPRStatus) (prev_has_pending Bool)
+   (open_prs_mode Bool) (remote_state RemotePRState)
+   (pending_outcome PendingReconcileOutcome)) FleetPRStatus
+  (ite (same_base_pending_conflict prev_status prev_has_pending open_prs_mode remote_state pending_outcome)
+       prev_status
+  (ite (and open_prs_mode prev_has_pending)
+       (ite (= pending_outcome pending_adopted_open)
+            pr_opened
+       (ite (= pending_outcome pending_adopted_closed)
+            pr_closed
+       (ite (= pending_outcome pending_adopted_merged)
+            pr_merged
+            (reconcile_pr_status prev_status open_prs_mode remote_state))))
+       (reconcile_pr_status prev_status open_prs_mode remote_state))))
+
+(define-fun reconcile_pr_has_url
+  ((prev_has_url Bool) (prev_has_pending Bool)
+   (open_prs_mode Bool) (pending_outcome PendingReconcileOutcome)) Bool
+  (or prev_has_url
+      (and open_prs_mode prev_has_pending
+           (or (= pending_outcome pending_adopted_open)
+               (= pending_outcome pending_adopted_closed)
+               (= pending_outcome pending_adopted_merged)))))
+
+(define-fun reconcile_pr_has_pending
+  ((prev_status FleetPRStatus) (prev_has_pending Bool)
+   (open_prs_mode Bool) (remote_state RemotePRState)
+   (pending_outcome PendingReconcileOutcome)) Bool
+  (or (and (not open_prs_mode) prev_has_pending)
+      (same_base_pending_conflict prev_status prev_has_pending open_prs_mode remote_state pending_outcome)))
+
+(define-fun has_unreconciled_remote_receipt
+  ((status FleetPRStatus) (has_url Bool) (has_pending Bool)) Bool
+  (or (= status pr_opened)
+      has_pending
+      (and (= status pr_closed) has_url)))
+
+; Models internal/fleet/fleet.go gate status resolution when workflow is already on base:
+; - reconciliation runs FIRST under --open-prs, then conflict preservation checks the RECONCILED
+;   receipt (matching reconcileRemotePRStates -> hasUnreconciledRemoteReceipt in Go);
+; - a conflicting reconciled remote receipt (!same_repo_branch) preserves reconciled status & base;
+; - an existing/adopted opened gate PR transitions to pr_merged ONLY when --open-prs is active AND
+;   origin exists AND matches the tracked repository identity AND confirms base ancestry + remote gate deletion;
+; - a previously closed or adopted closed gate PR with URL remains pr_closed so reopening is still reconciled;
+; - an unconfirmed pending gate creation in a local-only run stays pr_local_branch.
+(define-fun gate_satisfied_saved_status
+  ((prev_existed Bool) (same_repo_branch Bool)
+   (prev_gate_status FleetPRStatus) (prev_gate_has_url Bool) (prev_has_pending Bool)
+   (open_prs_mode Bool) (remote_state RemotePRState)
+   (pending_outcome PendingReconcileOutcome)
+   (has_origin Bool) (origin_identity_matches Bool) (gate_commit_merged_on_origin Bool)) FleetPRStatus
+  (let ((rec_status (reconcile_pr_status_full prev_gate_status prev_has_pending open_prs_mode remote_state pending_outcome))
+        (rec_has_url (reconcile_pr_has_url prev_gate_has_url prev_has_pending open_prs_mode pending_outcome))
+        (rec_pending (reconcile_pr_has_pending prev_gate_status prev_has_pending open_prs_mode remote_state pending_outcome)))
+    (let ((conflicting_unreconciled
+            (and prev_existed (not same_repo_branch)
+                 (has_unreconciled_remote_receipt rec_status rec_has_url rec_pending))))
+      (ite conflicting_unreconciled
+           rec_status
+      (ite (and prev_existed same_repo_branch (= rec_status pr_opened))
+           (ite (and open_prs_mode has_origin origin_identity_matches gate_commit_merged_on_origin)
+                pr_merged
+                pr_opened)
+      (ite (and prev_existed same_repo_branch (= rec_status pr_closed) rec_has_url)
+           pr_closed
+      (ite (and prev_existed same_repo_branch rec_pending)
+           pr_local_branch
+           pr_merged)))))))
+
+(define-fun preserve_legacy_receipt
+  ((prev_existed Bool) (same_repo_head Bool) (prev_has_origin_lease Bool)
+   (prev_has_url Bool) (prev_has_origin_url Bool) (legacy_origin_matches Bool)) Bool
+  (and prev_existed same_repo_head prev_has_origin_lease
+       prev_has_url (not prev_has_origin_url) (not legacy_origin_matches)))
+
+(define-fun upgraded_origin_url
+  ((prev_has_origin_url Bool) (prev_has_origin_lease Bool)
+   (prev_has_url Bool) (legacy_origin_matches Bool)) Bool
+  (or prev_has_origin_url
+      (and prev_has_origin_lease prev_has_url legacy_origin_matches)))
+
+; Models internal/fleet/fleet.go:reconcileRemotePRStates cross-base pending restoration:
+; - if the prior closed PR was reopened (remote_state = remote_open) AND a replacement PR also
+;   exists (adopted open/closed/merged), reconciliation fails closed preserving active budget
+;   (modeled as conflict_fail_closed = true, keeping reservation active instead of dropping to pr_closed);
+; - when confirmed absent, the prior closed PR status, URL, and base are restored and reconciled.
+(define-fun cross_base_pending_conflict
+  ((has_prior_closed_url Bool) (pending_outcome PendingReconcileOutcome)
+   (remote_state RemotePRState)) Bool
+  (and has_prior_closed_url
+       (= remote_state remote_open)
+       (or (= pending_outcome pending_adopted_open)
+           (= pending_outcome pending_adopted_closed)
+           (= pending_outcome pending_adopted_merged))))
+
+(define-fun cross_base_pending_reconciled_status
+  ((has_prior_closed_url Bool) (pending_outcome PendingReconcileOutcome)
+   (remote_state RemotePRState)) FleetPRStatus
+  (ite (cross_base_pending_conflict has_prior_closed_url pending_outcome remote_state)
+       pr_local_branch
+  (ite (= pending_outcome pending_adopted_open)
+       pr_opened
+  (ite (= pending_outcome pending_adopted_closed)
+       pr_closed
+  (ite (= pending_outcome pending_adopted_merged)
+       pr_merged
+  (ite (and (= pending_outcome pending_confirmed_absent) has_prior_closed_url)
+       (reconcile_pr_status pr_closed true remote_state)
+       pr_local_branch))))))
+
+(define-fun cross_base_pending_reconciled_pending
+  ((has_prior_closed_url Bool) (pending_outcome PendingReconcileOutcome)
+   (remote_state RemotePRState)) Bool
+  (cross_base_pending_conflict has_prior_closed_url pending_outcome remote_state))
+
+(define-fun cross_base_pending_reconciled_has_url
+  ((has_prior_closed_url Bool) (pending_outcome PendingReconcileOutcome)) Bool
+  (or (= pending_outcome pending_adopted_open)
+      (= pending_outcome pending_adopted_closed)
+      (= pending_outcome pending_adopted_merged)
+      (and (= pending_outcome pending_confirmed_absent) has_prior_closed_url)))
+
+; Explicit next-state transition functions for local-only runs (!open_prs_mode) and
+; gate-satisfied runs over pending creation SHA, closed remote URL, origin lease SHA,
+; legacy receipt preservation/upgrade, and tracked base branch.
+(define-fun local_run_saved_base
+  ((prev_existed Bool) (same_repo_head Bool) (same_repo_branch Bool)
+   (prev_status FleetPRStatus) (prev_has_pending Bool) (prev_has_url Bool)
+   (prev_has_origin_lease Bool) (prev_has_origin_url Bool) (legacy_origin_matches Bool)
+   (prev_base Int) (req_base Int)) Int
+  (ite (or (and prev_existed (not same_repo_branch)
+                (or (= prev_status pr_opened) prev_has_pending (and (= prev_status pr_closed) prev_has_url)))
+           (preserve_legacy_receipt prev_existed same_repo_head prev_has_origin_lease prev_has_url prev_has_origin_url legacy_origin_matches))
+       prev_base
+       req_base))
+
+(define-fun gate_satisfied_saved_base
+  ((prev_existed Bool) (same_repo_head Bool) (same_repo_branch Bool)
+   (prev_status FleetPRStatus) (prev_has_url Bool) (prev_has_pending Bool)
+   (prev_has_origin_lease Bool) (prev_has_origin_url Bool) (legacy_origin_matches Bool)
+   (open_prs_mode Bool) (remote_state RemotePRState)
+   (pending_outcome PendingReconcileOutcome)
+   (prev_base Int) (req_base Int)) Int
+  (let ((rec_status (reconcile_pr_status_full prev_status prev_has_pending open_prs_mode remote_state pending_outcome))
+        (rec_has_url (reconcile_pr_has_url prev_has_url prev_has_pending open_prs_mode pending_outcome))
+        (rec_pending (reconcile_pr_has_pending prev_status prev_has_pending open_prs_mode remote_state pending_outcome)))
+    (ite (or (and prev_existed (not same_repo_branch)
+                  (has_unreconciled_remote_receipt rec_status rec_has_url rec_pending))
+             (preserve_legacy_receipt prev_existed same_repo_head prev_has_origin_lease rec_has_url prev_has_origin_url legacy_origin_matches))
+         prev_base
+         req_base)))
+
+(define-fun local_run_saved_pending
+  ((prev_existed Bool) (same_repo_branch Bool) (prev_has_pending Bool)) Bool
+  (and prev_existed prev_has_pending))
+
+(define-fun local_run_saved_closed_url
+  ((prev_existed Bool) (same_repo_branch Bool) (prev_closed_with_url Bool)) Bool
+  (and prev_existed prev_closed_with_url))
+
+(define-fun local_run_saved_origin_lease
+  ((prev_existed Bool) (same_repo_head Bool) (prev_has_origin_lease Bool)) Bool
+  (and prev_existed same_repo_head prev_has_origin_lease))
+
+(define-fun gate_effective_merged_on_origin
+  ((open_prs_mode Bool) (has_origin Bool) (origin_identity_matches Bool)
+   (gate_commit_merged_on_origin Bool)) Bool
+  (and open_prs_mode has_origin origin_identity_matches gate_commit_merged_on_origin))
+
+; Models fleet.Run + UpsertPR open/pending PR preservation across repo_path and (head, base) changes:
+; - reassigning a repo_id to a different repo_path while pr_opened OR prev_has_pending is ALWAYS rejected;
+; - reassigning across repo_path while remote PR history exists with an incompatible origin is rejected;
+; - under --open-prs, switching (head, base) while pr_opened is rejected;
+; - in local-only runs (--open-prs=false), a pr_local_branch write on a different (head, base)
+;   preserves the existing pr_opened record intact rather than overwriting it.
+(define-fun fleet_pr_reassignment_allowed
+  ((prev_existed Bool) (same_repo_path Bool) (same_branch Bool) (open_prs_mode Bool)
+   (prev_status FleetPRStatus) (prev_has_pending Bool)
+   (prev_has_remote_history Bool) (origin_matches Bool)) Bool
+  (and (not (and prev_existed (or (= prev_status pr_opened) prev_has_pending) (not same_repo_path)))
+       (not (and prev_existed (not same_repo_path) prev_has_remote_history (not origin_matches)))
+       (not (and prev_existed (= prev_status pr_opened) open_prs_mode (not same_branch)))))
 
 ; Unified branch-keyed UpsertPR model from internal/fleet/checkpoint.go.
 ; PR existence on GitHub is identified by (repo, head branch, base branch), NEVER by --pack.
@@ -796,20 +1236,108 @@
        pr_opened
        req_status))
 
-; Models internal/fleet/checkpoint.go:UpsertPR remote metadata inheritance:
-; a pr_local_branch upsert inherits prev.PRURL only when prev.Status == pr_opened
-; on the same (head, base) branch; non-local-branch status updates inherit prev.PRURL
-; on the same branch when req omits PRURL.
+(define-fun fleet_effective_saved_status
+  ((prev_existed Bool) (same_repo_path Bool) (same_branch Bool) (open_prs_mode Bool)
+   (prev_status FleetPRStatus) (req_status FleetPRStatus)) FleetPRStatus
+  (ite (and prev_existed same_repo_path (= prev_status pr_opened) (not same_branch)
+            (not open_prs_mode) (= req_status pr_local_branch))
+       pr_opened
+       (upsert_effective_status prev_existed same_branch prev_status req_status)))
+
+; Models historical PR reopen reconciliation after successful replacement:
+; - when replacement PR is CLOSED and a historical PR is reopened OPEN, reconciled status MUST be pr_opened;
+; - when replacement PR is OPEN or MERGED and a historical PR is reopened OPEN, reconciliation MUST fail closed (conflict).
+(define-fun historical_pr_conflict
+  ((has_historical_pr Bool) (replacement_state RemotePRState) (historical_state RemotePRState)) Bool
+  (and has_historical_pr
+       (= historical_state remote_open)
+       (or (= replacement_state remote_open) (= replacement_state remote_merged))))
+
+(define-fun historical_pr_reconciled_status
+  ((has_historical_pr Bool) (replacement_state RemotePRState) (historical_state RemotePRState)) FleetPRStatus
+  (ite (historical_pr_conflict has_historical_pr replacement_state historical_state)
+       pr_opened
+       (ite (and has_historical_pr (= replacement_state remote_closed) (= historical_state remote_open))
+            pr_opened
+            (reconcile_pr_status pr_opened true replacement_state))))
+
+; Models internal/fleet/checkpoint.go:UpsertPR origin compatibility and remote metadata inheritance:
+; - overwriting an opened same-branch PR across incompatible origins is rejected (preserving prev);
+; - remote metadata (PRURL, OriginCommitSHA) is NEVER inherited across incompatible origins;
+; - a pr_local_branch upsert inherits prev.PRURL only when origin_matches && prev.Status == pr_opened
+;   on the same (head, base) branch; non-local-branch status updates inherit prev.PRURL on the same
+;   branch when origin_matches && req omits PRURL.
+(define-fun upsert_origin_allowed
+  ((prev_existed Bool) (same_branch Bool) (origin_matches Bool)
+   (prev_status FleetPRStatus)) Bool
+  (not (and prev_existed same_branch (= prev_status pr_opened) (not origin_matches))))
+
+(define-fun upsert_saved_status
+  ((prev_existed Bool) (same_branch Bool) (origin_matches Bool)
+   (prev_status FleetPRStatus) (req_status FleetPRStatus)) FleetPRStatus
+  (ite (upsert_origin_allowed prev_existed same_branch origin_matches prev_status)
+       (upsert_effective_status prev_existed same_branch prev_status req_status)
+       prev_status))
+
 (define-fun upsert_inherits_prev_url
-  ((prev_existed Bool) (same_branch Bool)
+  ((prev_existed Bool) (same_branch Bool) (origin_matches Bool)
    (prev_status FleetPRStatus) (req_status FleetPRStatus)
    (prev_has_url Bool) (req_has_url Bool)) Bool
   (and prev_existed
        same_branch
+       origin_matches
        (or (not (= req_status pr_local_branch))
            (= prev_status pr_opened))
        (not req_has_url)
        prev_has_url))
+
+(define-fun upsert_inherits_prev_origin_lease
+  ((prev_existed Bool) (same_branch Bool) (origin_matches Bool)
+   (prev_status FleetPRStatus) (req_status FleetPRStatus)
+   (prev_has_origin_lease Bool) (prev_has_commit Bool) (req_has_origin_lease Bool)) Bool
+  (and prev_existed
+       same_branch
+       origin_matches
+       (or (not (= req_status pr_local_branch))
+           (= prev_status pr_opened))
+       (not req_has_origin_lease)
+       (or prev_has_origin_lease
+           (and (= prev_status pr_opened) prev_has_commit))))
+
+; Models internal/fleet/checkpoint.go:UpsertPR relocation branch (!same_repo_path):
+; when a non-opened, non-pending receipt with remote history relocates to a new checkout path
+; on the same head branch with compatible origin, UpsertPR retains OriginCommitSHA (or terminal
+; CommitSHA fallback for closed/merged receipts) so subsequent replacements keep --force-with-lease.
+(define-fun upsert_relocation_inherits_origin_lease
+  ((prev_existed Bool) (same_repo_path Bool) (head_matches Bool) (origin_matches Bool)
+   (prev_status FleetPRStatus) (prev_has_pending Bool) (prev_has_remote_history Bool)
+   (prev_has_origin_lease Bool) (prev_has_commit Bool) (req_has_origin_lease Bool)) Bool
+  (and prev_existed
+       (not same_repo_path)
+       (not (= prev_status pr_opened))
+       (not prev_has_pending)
+       prev_has_remote_history
+       head_matches
+       origin_matches
+       (not req_has_origin_lease)
+       (or prev_has_origin_lease
+           (and (or (= prev_status pr_closed) (= prev_status pr_merged)) prev_has_commit))))
+
+; Composes fleet.go's gate-satisfied requested lease with checkpoint.go:UpsertPR lease inheritance:
+; - when not confirmed merged on origin, same-head lease is explicitly preserved even across base switches;
+; - when confirmed merged on origin (same branch, matching origin), UpsertPR inherits the historical lease.
+(define-fun gate_satisfied_saved_origin_lease
+  ((prev_existed Bool) (same_repo_head Bool) (same_branch Bool)
+   (prev_status FleetPRStatus) (prev_has_origin_lease Bool) (prev_has_commit Bool)
+   (open_prs_mode Bool) (has_origin Bool) (origin_identity_matches Bool)
+   (gate_commit_merged_on_origin Bool)) Bool
+  (let ((explicit_lease
+          (and prev_existed same_repo_head prev_has_origin_lease
+               (not (gate_effective_merged_on_origin open_prs_mode has_origin origin_identity_matches gate_commit_merged_on_origin)))))
+    (or explicit_lease
+        (upsert_inherits_prev_origin_lease
+          prev_existed same_branch origin_identity_matches
+          prev_status pr_merged prev_has_origin_lease prev_has_commit explicit_lease))))
 
 (define-fun upsert_pr_newly_opened
   ((prev_existed Bool) (same_branch Bool)
@@ -825,23 +1353,42 @@
        (+ opened_count 1)
        opened_count))
 
-; Proof 6c: Centralized PR tracking idempotency & non-downgrade across repeated same-branch upserts
-; (unified with Proof 6e's branch-keyed UpsertPR semantics).
-; 1. On the same branch, if prev_existed && prev_status = pr_opened, newly_opened is ALWAYS false
-;    and count stays unchanged (even across pack switches).
-; 2. An already-opened same-branch PR is NEVER downgraded to pr_local_branch (so a subsequent
-;    --open-prs upsert can NEVER double-count it or leak MaxOpenPRs budget).
-; 3. A pr_local_branch upsert NEVER inherits a stale remote PRURL when prev_status != pr_opened
-;    (e.g. pr_closed or pr_merged), while preserving PRURL whenever prev_status = pr_opened.
-; 4. In all cases next_opened_count increases by at most 1.
+; Proof 6c: Centralized PR tracking idempotency, non-downgrade, replacement accounting,
+; gate live-status preservation, reopened-PR restoration, and open-PR reassignment protection.
+; 1. On the same branch, if prev_existed && reconciled_status = pr_opened (remote still OPEN),
+;    newly_opened is ALWAYS false and count stays unchanged (even across pack switches).
+; 2. An already-opened same-branch PR is NEVER downgraded to pr_local_branch.
+; 3. A pr_local_branch upsert NEVER inherits a stale remote PRURL when reconciled_status != pr_opened.
+; 4. After remote reconciliation transitions pr_opened -> pr_merged or pr_closed, creating a
+;    replacement PR (req_status = pr_opened) returns newly_opened = true and increments count by 1.
+; 5. Reopening a remotely closed PR restores pr_opened before budget checks.
+; 6. Reassigning an already-opened PR to a different repo_path or (head, base) branch is rejected.
+; 7. When a gate workflow lands independently on base while GitHub still reports the gate PR OPEN
+;    (and gate commit is not merged into base), saved gate status remains pr_opened (budget preserved).
 (push)
 (declare-const opened_count Int)
 (declare-const prev_existed Bool)
+(declare-const same_repo_path Bool)
+(declare-const same_repo_head Bool)
 (declare-const same_branch Bool)
 (declare-const prev_status FleetPRStatus)
 (declare-const req_status FleetPRStatus)
 (declare-const prev_has_url Bool)
 (declare-const req_has_url Bool)
+(declare-const open_prs_mode Bool)
+(declare-const remote_state RemotePRState)
+(declare-const pending_outcome PendingReconcileOutcome)
+(declare-const has_origin Bool)
+(declare-const origin_identity_matches Bool)
+(declare-const gate_commit_merged_on_origin Bool)
+(declare-const prev_has_pending Bool)
+(declare-const prev_has_origin_lease Bool)
+(declare-const prev_has_origin_url Bool)
+(declare-const legacy_origin_matches Bool)
+(declare-const prev_has_commit Bool)
+(declare-const req_has_origin_lease Bool)
+(declare-const prev_base Int)
+(declare-const req_base Int)
 
 (assert (>= opened_count 0))
 
@@ -849,13 +1396,114 @@
   (upsert_effective_status prev_existed same_branch prev_status req_status))
 
 (define-fun inh_url () Bool
-  (upsert_inherits_prev_url prev_existed same_branch prev_status req_status prev_has_url req_has_url))
+  (upsert_inherits_prev_url prev_existed same_branch origin_identity_matches prev_status req_status prev_has_url req_has_url))
+
+(define-fun inh_origin_lease () Bool
+  (upsert_inherits_prev_origin_lease prev_existed same_branch origin_identity_matches prev_status req_status prev_has_origin_lease prev_has_commit req_has_origin_lease))
+
+(define-fun origin_upsert_ok () Bool
+  (upsert_origin_allowed prev_existed same_branch origin_identity_matches prev_status))
+
+(define-fun origin_upsert_status () FleetPRStatus
+  (upsert_saved_status prev_existed same_branch origin_identity_matches prev_status req_status))
 
 (define-fun newly_opened () Bool
   (upsert_pr_newly_opened prev_existed same_branch prev_status req_status))
 
 (define-fun next_opened_count () Int
   (upsert_next_opened_count opened_count prev_existed same_branch prev_status req_status))
+
+; Replacement after remote PR merged or closed: reconciled status is pr_merged/pr_closed.
+(define-fun reconciled_after_remote () FleetPRStatus
+  (reconcile_pr_status pr_opened true remote_state))
+(define-fun replacement_newly () Bool
+  (upsert_pr_newly_opened true true reconciled_after_remote pr_opened))
+(define-fun replacement_count () Int
+  (upsert_next_opened_count opened_count true true reconciled_after_remote pr_opened))
+
+; Reopened PR: pr_closed reconciled against remote_open becomes pr_opened.
+(define-fun reopened_status () FleetPRStatus
+  (reconcile_pr_status pr_closed true remote_open))
+
+; Gate workflow present on base while gate PR is still OPEN (missing origin, unpublished
+; local merge, local-only run, or independently-landed workflow) preserves pr_opened;
+; a closed gate PR with URL stays pr_closed across BOTH open_prs_mode=true and open_prs_mode=false;
+; an unconfirmed pending gate PR during a local-only run stays pr_local_branch;
+; and a conflicting unreconciled gate receipt (!same_branch) preserves both status and base.
+(define-fun live_gate_saved () FleetPRStatus
+  (gate_satisfied_saved_status true true pr_opened true false open_prs_mode remote_open pending_none has_origin origin_identity_matches gate_commit_merged_on_origin))
+(define-fun closed_gate_saved () FleetPRStatus
+  (gate_satisfied_saved_status true true pr_closed true false open_prs_mode remote_closed pending_none has_origin origin_identity_matches gate_commit_merged_on_origin))
+(define-fun pending_local_gate_saved () FleetPRStatus
+  (gate_satisfied_saved_status true true pr_local_branch false true false remote_state pending_outcome has_origin origin_identity_matches gate_commit_merged_on_origin))
+(define-fun pending_adopted_open_gate_saved () FleetPRStatus
+  (gate_satisfied_saved_status true true pr_local_branch false true true remote_state pending_adopted_open has_origin origin_identity_matches gate_commit_merged_on_origin))
+(define-fun pending_adopted_closed_gate_saved () FleetPRStatus
+  (gate_satisfied_saved_status true true pr_local_branch false true true remote_state pending_adopted_closed has_origin origin_identity_matches gate_commit_merged_on_origin))
+(define-fun pending_absent_gate_saved () FleetPRStatus
+  (gate_satisfied_saved_status true true pr_local_branch false true true remote_state pending_confirmed_absent has_origin origin_identity_matches gate_commit_merged_on_origin))
+(define-fun conflicting_gate_rec_status () FleetPRStatus
+  (reconcile_pr_status_full prev_status prev_has_pending open_prs_mode remote_state pending_outcome))
+(define-fun conflicting_gate_rec_has_url () Bool
+  (reconcile_pr_has_url prev_has_url prev_has_pending open_prs_mode pending_outcome))
+(define-fun conflicting_gate_rec_pending () Bool
+  (reconcile_pr_has_pending prev_status prev_has_pending open_prs_mode remote_state pending_outcome))
+(define-fun conflicting_gate_saved () FleetPRStatus
+  (gate_satisfied_saved_status prev_existed same_branch prev_status prev_has_url prev_has_pending open_prs_mode remote_state pending_outcome has_origin origin_identity_matches gate_commit_merged_on_origin))
+(define-fun conflicting_gate_base () Int
+  (gate_satisfied_saved_base prev_existed same_repo_head same_branch prev_status prev_has_url prev_has_pending prev_has_origin_lease prev_has_origin_url legacy_origin_matches open_prs_mode remote_state pending_outcome prev_base req_base))
+(define-fun changed_base_adopted_closed_status () FleetPRStatus
+  (gate_satisfied_saved_status true false pr_local_branch false true true remote_closed pending_adopted_closed has_origin origin_identity_matches gate_commit_merged_on_origin))
+(define-fun changed_base_adopted_closed_base () Int
+  (gate_satisfied_saved_base true true false pr_local_branch false true false true true true remote_closed pending_adopted_closed prev_base req_base))
+(define-fun changed_base_confirmed_absent_status () FleetPRStatus
+  (gate_satisfied_saved_status true false pr_local_branch false true true remote_open pending_confirmed_absent has_origin origin_identity_matches gate_commit_merged_on_origin))
+(define-fun changed_base_confirmed_absent_base () Int
+  (gate_satisfied_saved_base true true false pr_local_branch false true false true true true remote_open pending_confirmed_absent prev_base req_base))
+(define-fun legacy_unmatched_local_base () Int
+  (local_run_saved_base true true false pr_merged false true true false false prev_base req_base))
+(define-fun legacy_unmatched_gate_base () Int
+  (gate_satisfied_saved_base true true false pr_merged true false true false false true remote_merged pending_none prev_base req_base))
+(define-fun legacy_matched_upgraded_origin () Bool
+  (upgraded_origin_url false true true true))
+(define-fun cross_base_absent_restored_closed () FleetPRStatus
+  (cross_base_pending_reconciled_status true pending_confirmed_absent remote_closed))
+(define-fun cross_base_absent_reopened () FleetPRStatus
+  (cross_base_pending_reconciled_status true pending_confirmed_absent remote_open))
+(define-fun cross_base_absent_has_url () Bool
+  (cross_base_pending_reconciled_has_url true pending_confirmed_absent))
+(define-fun cross_base_conflict_closed_reopened () Bool
+  (cross_base_pending_conflict true pending_adopted_closed remote_open))
+(define-fun cross_base_conflict_closed_reopened_status () FleetPRStatus
+  (cross_base_pending_reconciled_status true pending_adopted_closed remote_open))
+(define-fun cross_base_conflict_closed_reopened_pending () Bool
+  (cross_base_pending_reconciled_pending true pending_adopted_closed remote_open))
+(define-fun cross_base_conflict_budget_occupied () Bool
+  (pr_occupies_budget cross_base_conflict_closed_reopened_status cross_base_conflict_closed_reopened_pending))
+(define-fun same_base_conflict_closed_reopened () Bool
+  (same_base_pending_conflict pr_closed true true remote_open pending_adopted_closed))
+(define-fun same_base_conflict_closed_reopened_status () FleetPRStatus
+  (reconcile_pr_status_full pr_closed true true remote_open pending_adopted_closed))
+(define-fun same_base_conflict_closed_reopened_pending () Bool
+  (reconcile_pr_has_pending pr_closed true true remote_open pending_adopted_closed))
+(define-fun same_base_conflict_budget_occupied () Bool
+  (pr_occupies_budget same_base_conflict_closed_reopened_status same_base_conflict_closed_reopened_pending))
+(define-fun relocated_merged_local_lease_inherited () Bool
+  (upsert_relocation_inherits_origin_lease true false true true pr_merged false true true false false))
+(define-fun relocated_merged_commit_fallback_inherited () Bool
+  (upsert_relocation_inherits_origin_lease true false true true pr_merged false true false true false))
+(define-fun relocated_incompatible_origin_no_lease () Bool
+  (not (upsert_relocation_inherits_origin_lease true false true false pr_merged false true true true false)))
+(define-fun pending_relocation_rejected () Bool
+  (not (fleet_pr_reassignment_allowed true false true false pr_local_branch true false true)))
+(define-fun history_origin_mismatch_relocation_rejected () Bool
+  (not (fleet_pr_reassignment_allowed true false true false pr_merged false true false)))
+(define-fun replaced_closed_hist_reopened_status () FleetPRStatus
+  (historical_pr_reconciled_status true remote_closed remote_open))
+(define-fun replaced_open_hist_reopened_conflict () Bool
+  (historical_pr_conflict true remote_open remote_open))
+(define-fun replaced_merged_hist_reopened_conflict () Bool
+  (historical_pr_conflict true remote_merged remote_open))
 
 ; Two-step same-branch sequence: opened -> local_branch -> opened.
 (define-fun step1_status () FleetPRStatus
@@ -874,17 +1522,361 @@
     (=> (and prev_existed same_branch (= prev_status pr_opened))
         (and (not newly_opened)
              (= next_opened_count opened_count)))
-    (=> (and prev_existed same_branch (= prev_status pr_opened) (= req_status pr_local_branch))
+    (=> (and prev_existed same_branch origin_identity_matches (= prev_status pr_opened) (= req_status pr_local_branch))
         (and (= eff_status pr_opened)
-             (=> prev_has_url (or req_has_url inh_url))))
+             (=> prev_has_url (or req_has_url inh_url))
+             (=> (or prev_has_origin_lease prev_has_commit) (or req_has_origin_lease inh_origin_lease))))
     (=> (and (= req_status pr_local_branch) (not (= prev_status pr_opened)))
-        (not inh_url))
+        (and (not inh_url)
+             (not inh_origin_lease)))
+    ; Incompatible origins never inherit remote metadata (PRURL or OriginCommitSHA/fallback) or overwrite an opened receipt.
+    (=> (not origin_identity_matches)
+        (and (not inh_url)
+             (not inh_origin_lease)))
+    (=> (and prev_existed same_branch (= prev_status pr_opened) (not origin_identity_matches))
+        (and (not origin_upsert_ok)
+             (= origin_upsert_status pr_opened)))
+    (=> (not (= remote_state remote_open))
+        (and replacement_newly
+             (= replacement_count (+ opened_count 1))))
+    (= reopened_status pr_opened)
+    (=> (or (not open_prs_mode) (not has_origin) (not origin_identity_matches) (not gate_commit_merged_on_origin))
+        (= live_gate_saved pr_opened))
+    (= closed_gate_saved pr_closed)
+    (= pending_local_gate_saved pr_local_branch)
+    (=> (or (not has_origin) (not origin_identity_matches) (not gate_commit_merged_on_origin))
+        (= pending_adopted_open_gate_saved pr_opened))
+    (= pending_adopted_closed_gate_saved pr_closed)
+    (= pending_absent_gate_saved pr_merged)
+    (= changed_base_adopted_closed_status pr_closed)
+    (= changed_base_adopted_closed_base prev_base)
+    (= changed_base_confirmed_absent_status pr_merged)
+    (= changed_base_confirmed_absent_base req_base)
+    ; Legacy merged receipts with unmatchable origin preserve prev_base/original receipt;
+    ; legacy merged receipts with positively matched origin upgrade OriginRemoteURL cleanly.
+    (= legacy_unmatched_local_base prev_base)
+    (= legacy_unmatched_gate_base prev_base)
+    legacy_matched_upgraded_origin
+    ; Cross-base replacement confirmed absent restores prior closed receipt + URL and detects reopens.
+    (= cross_base_absent_restored_closed pr_closed)
+    (= cross_base_absent_reopened pr_opened)
+    cross_base_absent_has_url
+    cross_base_conflict_closed_reopened
+    (= cross_base_conflict_closed_reopened_status pr_local_branch)
+    cross_base_conflict_closed_reopened_pending
+    cross_base_conflict_budget_occupied
+    same_base_conflict_closed_reopened
+    (= same_base_conflict_closed_reopened_status pr_closed)
+    same_base_conflict_closed_reopened_pending
+    same_base_conflict_budget_occupied
+    relocated_merged_local_lease_inherited
+    relocated_merged_commit_fallback_inherited
+    relocated_incompatible_origin_no_lease
+    pending_relocation_rejected
+    history_origin_mismatch_relocation_rejected
+    ; After successful replacement, closing replacement PR #2 and reopening historical PR #1 restores pr_opened,
+    ; while reopening #1 alongside an OPEN or MERGED #2 fails closed with conflict.
+    (= replaced_closed_hist_reopened_status pr_opened)
+    replaced_open_hist_reopened_conflict
+    replaced_merged_hist_reopened_conflict
+    ; Local-only and gate-satisfied runs preserve pending creation SHA, closed PR URL,
+    ; same-head origin lease/identity (even across base switches), and reconciled status + tracked base branch on conflicting updates.
+    (=> (and prev_existed prev_has_pending)
+        (local_run_saved_pending prev_existed same_branch prev_has_pending))
+    (=> (and prev_existed (= prev_status pr_closed) prev_has_url)
+        (local_run_saved_closed_url prev_existed same_branch (and (= prev_status pr_closed) prev_has_url)))
+    (=> (and prev_existed same_repo_head prev_has_origin_lease)
+        (local_run_saved_origin_lease prev_existed same_repo_head prev_has_origin_lease))
+    (=> (and prev_existed same_repo_head prev_has_origin_lease
+             (not (gate_effective_merged_on_origin open_prs_mode has_origin origin_identity_matches gate_commit_merged_on_origin)))
+        (gate_satisfied_saved_origin_lease prev_existed same_repo_head same_branch prev_status prev_has_origin_lease prev_has_commit open_prs_mode has_origin origin_identity_matches gate_commit_merged_on_origin))
+    ; Confirmed gate merge on origin (same branch, matching origin) also retains the historical lease via UpsertPR.
+    (=> (and prev_existed same_repo_head same_branch (= prev_status pr_opened)
+             prev_has_origin_lease (gate_effective_merged_on_origin open_prs_mode has_origin origin_identity_matches gate_commit_merged_on_origin))
+        (gate_satisfied_saved_origin_lease prev_existed same_repo_head same_branch prev_status prev_has_origin_lease prev_has_commit open_prs_mode has_origin origin_identity_matches gate_commit_merged_on_origin))
+    (=> (and prev_existed (not same_branch) (or (= prev_status pr_opened) prev_has_pending (and (= prev_status pr_closed) prev_has_url)))
+        (= (local_run_saved_base prev_existed same_repo_head same_branch prev_status prev_has_pending prev_has_url prev_has_origin_lease prev_has_origin_url legacy_origin_matches prev_base req_base)
+           prev_base))
+    (=> (preserve_legacy_receipt prev_existed same_repo_head prev_has_origin_lease prev_has_url prev_has_origin_url legacy_origin_matches)
+        (= (local_run_saved_base prev_existed same_repo_head same_branch prev_status prev_has_pending prev_has_url prev_has_origin_lease prev_has_origin_url legacy_origin_matches prev_base req_base)
+           prev_base))
+    (=> (and prev_existed (not same_branch)
+             (has_unreconciled_remote_receipt conflicting_gate_rec_status conflicting_gate_rec_has_url conflicting_gate_rec_pending))
+        (and (= conflicting_gate_saved conflicting_gate_rec_status)
+             (= conflicting_gate_base prev_base)))
+    (=> (and prev_existed (or (= prev_status pr_opened) prev_has_pending) (not same_repo_path))
+        (not (fleet_pr_reassignment_allowed prev_existed same_repo_path same_branch open_prs_mode prev_status prev_has_pending prev_has_url origin_identity_matches)))
+    (=> (and prev_existed (= prev_status pr_opened) open_prs_mode (not same_branch))
+        (not (fleet_pr_reassignment_allowed prev_existed same_repo_path same_branch open_prs_mode prev_status prev_has_pending prev_has_url origin_identity_matches)))
+    (=> (and prev_existed same_repo_path (= prev_status pr_opened) (not same_branch)
+             (not open_prs_mode) (= req_status pr_local_branch))
+        (= (fleet_effective_saved_status prev_existed same_repo_path same_branch open_prs_mode prev_status req_status)
+           pr_opened))
     (= step1_status pr_opened)
     (not step1_newly)
     (not step2_newly)
     (= step2_count opened_count)
     (>= next_opened_count opened_count)
     (<= next_opened_count (+ opened_count 1)))))
+(check-sat)
+(pop)
+
+; Proof 6f: Cross-run PR tracker preservation, bidirectional remote lifecycle reconciliation,
+; same-run ambiguous pending-creation budget reservation, and cumulative + per-run max_open_prs.
+(define-fun fleet_loaded_opened_prs
+  ((has_existing_ckpt Bool) (existing_opened_prs Int) (resume_flag Bool)) Int
+  (ite has_existing_ckpt existing_opened_prs 0))
+
+(define-fun fleet_reconciled_opened_prs
+  ((loaded_opened Int) (open_prs_mode Bool)
+   (reconciled_closed_or_merged Int) (reconciled_reopened_or_adopted Int)) Int
+  (ite open_prs_mode
+       (+ (- loaded_opened reconciled_closed_or_merged) reconciled_reopened_or_adopted)
+       loaded_opened))
+
+(push)
+(declare-const has_existing_ckpt Bool)
+(declare-const existing_opened_prs Int)
+(declare-const reconciled_closed_or_merged Int)
+(declare-const reconciled_reopened_or_adopted Int)
+(declare-const resume_flag Bool)
+(declare-const migrate_mode Bool)
+(declare-const max_repos Int)
+(declare-const max_steps Int)
+(declare-const max_open_prs Int)
+(declare-const fleet_max_wave Int)
+(declare-const repo_wave Int)
+(declare-const step_wave Int)
+(declare-const is_plan_step Bool)
+(declare-const open_prs_mode Bool)
+(declare-const already_opened Bool)
+(declare-const action_opens_pr Bool)
+(declare-const repo1_ambiguous_pending Bool)
+
+(assert (>= existing_opened_prs 0))
+(assert (>= reconciled_closed_or_merged 0))
+(assert (<= reconciled_closed_or_merged existing_opened_prs))
+(assert (>= reconciled_reopened_or_adopted 0))
+(assert (=> (not has_existing_ckpt)
+            (and (= reconciled_closed_or_merged 0)
+                 (= reconciled_reopened_or_adopted 0))))
+(assert (>= max_repos 0))
+(assert (>= max_steps 0))
+(assert (>= max_open_prs 0))
+(assert (and (>= fleet_max_wave 0) (<= fleet_max_wave 3)))
+(assert (and (>= repo_wave 0) (<= repo_wave 3)))
+(assert (and (>= step_wave 1) (<= step_wave 3)))
+
+(define-fun loaded_opened () Int
+  (fleet_loaded_opened_prs has_existing_ckpt existing_opened_prs resume_flag))
+
+(define-fun reconciled_opened () Int
+  (fleet_reconciled_opened_prs loaded_opened open_prs_mode
+                               reconciled_closed_or_merged reconciled_reopened_or_adopted))
+
+(define-fun run2_can_exec () Bool
+  (and migrate_mode
+       (fleet_can_execute_action max_repos 0 false
+                                 max_steps 0
+                                 max_open_prs reconciled_opened 0
+                                 fleet_max_wave repo_wave step_wave
+                                 is_plan_step open_prs_mode already_opened)))
+
+; Explicit counter transitions for repo 1 (confirmed open PR or ambiguous pending creation).
+(define-fun repo1_opened_or_pending () Bool
+  (and run2_can_exec open_prs_mode (not already_opened) (or action_opens_pr repo1_ambiguous_pending)))
+
+(define-fun after_repo1_used_repos () Int
+  (fleet_next_used_repos run2_can_exec 0 false))
+
+(define-fun after_repo1_used_steps () Int
+  (fleet_next_used_steps run2_can_exec 0 is_plan_step))
+
+(define-fun after_repo1_budget_prs () Int
+  (ite repo1_opened_or_pending (+ reconciled_opened 1) reconciled_opened))
+
+(define-fun after_repo1_run_usage () Int
+  (ite repo1_opened_or_pending 1 0))
+
+; Subsequent repo in the same run checks CountActiveBudgetPRs (including pending creations),
+; run usage, and actual repos/steps consumed by repo 1 (gate actions consume 0 steps).
+(define-fun repo2_can_open_new () Bool
+  (and migrate_mode open_prs_mode
+       (fleet_can_execute_action max_repos after_repo1_used_repos false
+                                 max_steps after_repo1_used_steps
+                                 max_open_prs after_repo1_budget_prs after_repo1_run_usage
+                                 fleet_max_wave repo_wave step_wave
+                                 true true false)))
+
+(assert (not
+  (and
+    ; Existing tracked PRs are never lost by a non-resume inventory or migrate run.
+    (=> has_existing_ckpt (= loaded_opened existing_opened_prs))
+    (=> has_existing_ckpt (>= after_repo1_budget_prs reconciled_opened))
+    ; Plain inventory run (migrate_mode = false, open_prs_mode = false) keeps exact PR count.
+    (=> (and has_existing_ckpt (not resume_flag) (not migrate_mode) (not open_prs_mode))
+        (= after_repo1_budget_prs existing_opened_prs))
+    ; Reopened or adopted pending PRs count against max_open_prs before Stage 3 allocates budget.
+    (=> (and has_existing_ckpt open_prs_mode (> max_open_prs 0)
+             (>= reconciled_opened max_open_prs))
+        (not repo1_opened_or_pending))
+    ; Unconditional on implementation: whenever an eligible repo hits an ambiguous lost-response
+    ; creation under --open-prs, BOTH CountActiveBudgetPRs and run usage MUST increment by 1,
+    ; blocking repo 2 under max_open_prs=1.
+    (=> (and run2_can_exec open_prs_mode (not already_opened) repo1_ambiguous_pending)
+        (and (= after_repo1_budget_prs (+ reconciled_opened 1))
+             (= after_repo1_run_usage 1)))
+    (=> (and (= max_open_prs 1) (= reconciled_opened 0)
+             run2_can_exec open_prs_mode (not already_opened) repo1_ambiguous_pending)
+        (not repo2_can_open_new))
+    ; A failed/pending gate action on repo 1 (is_plan_step = false) charges 1 repo and 1 PR reservation
+    ; while consuming 0 plan steps, so under max_steps=1 and max_open_prs=2 repo 2 can still run 1 in-wave plan step.
+    (=> (and (= max_repos 0) (= max_steps 1) (= max_open_prs 2) (= reconciled_opened 0)
+             (<= step_wave (fleet_effective_max_wave fleet_max_wave repo_wave))
+             (not is_plan_step) run2_can_exec open_prs_mode (not already_opened) repo1_ambiguous_pending)
+        (and (= after_repo1_used_repos 1)
+             (= after_repo1_used_steps 0)
+             (= after_repo1_budget_prs 1)
+             repo2_can_open_new))
+    ; Across runs (even with resume_flag = false), cumulative and per-run max_open_prs are respected.
+    (=> (and has_existing_ckpt (> max_open_prs 0) (<= reconciled_opened max_open_prs))
+        (<= after_repo1_budget_prs max_open_prs))
+    (=> (and has_existing_ckpt (> max_open_prs 0) (> reconciled_opened max_open_prs))
+        (= after_repo1_budget_prs reconciled_opened))
+    (=> (> max_open_prs 0) (<= after_repo1_run_usage max_open_prs)))))
+(check-sat)
+(pop)
+
+; Proof 6g: Per-PR verified migration-input, step-scope, challenger, and remote-PR-state
+; trust soundness, coupled to replacement PR creation and budget accounting.
+; 1. Under --open-prs, a tracked PR is reconciled against live remote PR state FIRST;
+;    a remotely closed or merged PR is NEVER trusted (trust_ok && open_prs_mode && remote != open is UNSAT).
+; 2. A tracked PR is NEVER trusted unless it belongs to the same repo_path, carries explicit
+;    verified_inputs matching current migration/challenger inputs, matches the canonical
+;    step_scope_digest, has committed base files matching working-tree step files, descends
+;    from the step's current base branch, and passes branch verification.
+; 3. After a tracked PR is merged or closed on the remote (remote_state != remote_open),
+;    it transitions out of pr_opened so replacement creation goes through budget enforcement
+;    (newly_opened = true) and NEVER reuses the dead PR URL.
+(define-fun can_trust_tracked_pr
+  ((resumed Bool)
+   (open_prs_mode Bool)
+   (pr_existed Bool)
+   (raw_pr_status FleetPRStatus)
+   (remote_state RemotePRState)
+   (remote_refs_match Bool)
+   (pr_has_url Bool)
+   (repo_path_match Bool)
+   (pr_has_verified_inputs Bool)
+   (pr_inputs_match Bool)
+   (challenger_match Bool)
+   (step_scope_match Bool)
+   (step_files_match_base Bool)
+   (base_is_ancestor Bool)
+   (branch_verified Bool)) Bool
+  (let ((rec_status (reconcile_pr_status raw_pr_status open_prs_mode remote_state)))
+    (and pr_existed
+         (not (= rec_status pr_closed))
+         (not (= rec_status pr_merged))
+         (=> open_prs_mode (and (= rec_status pr_opened) remote_refs_match))
+         (or resumed (and open_prs_mode (= rec_status pr_opened) pr_has_url))
+         repo_path_match
+         pr_has_verified_inputs
+         pr_inputs_match
+         challenger_match
+         step_scope_match
+         step_files_match_base
+         base_is_ancestor
+         branch_verified)))
+
+; Models openPullRequest / openGatePullRequest after push succeeds:
+; returns 0 = fail-closed error, 1 = created new PR, 2 = reused existing open PR URL.
+(define-fun open_pr_outcome
+  ((existing_same_repo Bool)
+   (existing_has_url Bool)
+   (remote_state RemotePRState)
+   (gh_other_error Bool)) Int
+  (ite gh_other_error
+       0
+       (ite (not (= remote_state remote_open))
+            1
+            (ite (and existing_same_repo existing_has_url) 2 0))))
+
+; Models internal/fleet/fleet.go:reconcilePendingUpdateLease: adopting a different pending-update
+; commit SHA invalidates prior VerifiedInputs / challenger approval and StepScopeDigest.
+(define-fun adopt_pending_update_verified_inputs
+  ((prev_has_verified_inputs Bool) (adopted_different_commit Bool)) Bool
+  (and prev_has_verified_inputs (not adopted_different_commit)))
+
+(define-fun adopt_pending_update_scope_match
+  ((prev_scope_match Bool) (adopted_different_commit Bool)) Bool
+  (and prev_scope_match (not adopted_different_commit)))
+
+(push)
+(declare-const resumed Bool)
+(declare-const open_prs_mode Bool)
+(declare-const pr_existed Bool)
+(declare-const raw_pr_status FleetPRStatus)
+(declare-const remote_state RemotePRState)
+(declare-const remote_refs_match Bool)
+(declare-const pr_has_url Bool)
+(declare-const repo_path_match Bool)
+(declare-const pr_has_verified_inputs Bool)
+(declare-const pr_inputs_match Bool)
+(declare-const challenger_match Bool)
+(declare-const step_scope_match Bool)
+(declare-const step_files_match_base Bool)
+(declare-const base_is_ancestor Bool)
+(declare-const branch_verified Bool)
+(declare-const adopted_different_commit Bool)
+(declare-const existing_same_repo Bool)
+(declare-const existing_has_url Bool)
+(declare-const gh_other_error Bool)
+
+(define-fun trust_ok () Bool
+  (can_trust_tracked_pr resumed open_prs_mode pr_existed raw_pr_status remote_state remote_refs_match pr_has_url
+                        repo_path_match pr_has_verified_inputs pr_inputs_match
+                        challenger_match step_scope_match step_files_match_base
+                        base_is_ancestor branch_verified))
+
+(define-fun trust_after_pending_update () Bool
+  (can_trust_tracked_pr resumed open_prs_mode pr_existed raw_pr_status remote_state remote_refs_match pr_has_url
+                        repo_path_match
+                        (adopt_pending_update_verified_inputs pr_has_verified_inputs adopted_different_commit)
+                        pr_inputs_match
+                        challenger_match
+                        (adopt_pending_update_scope_match step_scope_match adopted_different_commit)
+                        step_files_match_base
+                        base_is_ancestor branch_verified))
+
+(define-fun pr_res () Int
+  (open_pr_outcome existing_same_repo existing_has_url remote_state gh_other_error))
+
+(assert (not
+  (and
+    ; Adopting a different interrupted-update commit invalidates prior verification & challenger approval.
+    (=> adopted_different_commit (not trust_after_pending_update))
+    ; Coupled remote-state and ref soundness: under --open-prs, a remotely closed, merged, or retargeted PR is NEVER trusted.
+    (=> (and open_prs_mode (or (not (= remote_state remote_open)) (not remote_refs_match))) (not trust_ok))
+    ; Legacy PR without verified_inputs, mismatched migration/challenger inputs, or changed step scope/files is never trusted.
+    (=> (or (not pr_has_verified_inputs)
+            (not pr_inputs_match)
+            (not challenger_match)
+            (not step_scope_match)
+            (not step_files_match_base))
+        (not trust_ok))
+    ; A PR commit that does not descend from the step's base branch is never trusted.
+    (=> (not base_is_ancestor) (not trust_ok))
+    ; repo_path mismatch or unverified branch is never trusted.
+    (=> (or (not repo_path_match) (not branch_verified)) (not trust_ok))
+    ; Merged or closed remote PR never reuses old URL and opens a new PR when gh succeeds.
+    (=> (and (not (= remote_state remote_open)) (not gh_other_error)) (= pr_res 1))
+    (=> (not (= remote_state remote_open)) (not (= pr_res 2)))
+    ; Mismatched repo_path never reuses another repo's PR URL.
+    (=> (not existing_same_repo) (not (= pr_res 2)))
+    ; Fail-closed on untracked already-exists or any other gh error.
+    (=> gh_other_error (= pr_res 0))
+    (=> (and (= remote_state remote_open) (or (not existing_same_repo) (not existing_has_url))) (= pr_res 0)))))
 (check-sat)
 (pop)
 
@@ -1042,6 +2034,7 @@
 (declare-const req_status FleetPRStatus)
 (declare-const prev_has_url Bool)
 (declare-const req_has_url Bool)
+(declare-const origin_matches Bool)
 (declare-const p1 PackID)
 (declare-const p2 PackID)
 (declare-const repo_a Int)
@@ -1055,7 +2048,7 @@
   (upsert_effective_status prev_existed same_br prev_status req_status))
 
 (define-fun inh_url () Bool
-  (upsert_inherits_prev_url prev_existed same_br prev_status req_status prev_has_url req_has_url))
+  (upsert_inherits_prev_url prev_existed same_br origin_matches prev_status req_status prev_has_url req_has_url))
 
 (define-fun newly () Bool
   (upsert_pr_newly_opened prev_existed same_br prev_status req_status))
@@ -1130,7 +2123,7 @@
              (= newly (= req_status pr_opened))))
     ; Same (head, base) branch preserves pr_opened and PRURL across pack switches,
     ; while a pr_local_branch upsert never inherits stale PRURL from a non-opened prior record.
-    (=> (and prev_existed same_br (= prev_status pr_opened) (= req_status pr_local_branch))
+    (=> (and prev_existed same_br origin_matches (= prev_status pr_opened) (= req_status pr_local_branch))
         (and (= eff_st pr_opened)
              (=> prev_has_url (or req_has_url inh_url))
              (not newly)))

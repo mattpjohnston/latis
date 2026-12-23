@@ -443,6 +443,54 @@ run_mutant_all \
   "-run" "TestFleetCheckpointSymlinkConfinementAndInvariants|TestFleetReviewHardeningRegressions/symlinked_parent_dir"
 
 run_mutant \
+  "fleet-resume-worktree-clean-guard" \
+  "internal/fleet/checkpoint.go" \
+  "if k.ContentDigest == \"\" || k.ContentDigest != other.ContentDigest {" \
+  "if false && (k.ContentDigest == \"\" || k.ContentDigest != other.ContentDigest) {" \
+  "./internal/fleet" \
+  "-run" "TestFleetResumeRescansDirtyWorktree"
+
+run_mutant \
+  "fleet-non-resume-pr-preserve-guard" \
+  "internal/fleet/fleet.go" \
+  "for key, pr := range loaded.PRs {" \
+  "for key, pr := range map[string]TrackedPR{} {" \
+  "./internal/fleet" \
+  "-run" "TestFleetNonResumePreservesPRTrackerAndOpenPRBudget"
+
+run_mutant \
+  "fleet-completed-branch-verify-guard" \
+  "internal/fleet/fleet.go" \
+  "if !ok || !trackedBranchVerified(ctx, tgt.Path, pr, wantBranch, opts.OpenPRs, true) {" \
+  "if !ok || (false && !trackedBranchVerified(ctx, tgt.Path, pr, wantBranch, opts.OpenPRs, true)) {" \
+  "./internal/fleet" \
+  "-run" "TestFleetResumeReverifiesResetRemediationBranch"
+
+run_mutant \
+  "fleet-resume-probe-timeout-vantage-guard" \
+  "internal/fleet/checkpoint.go" \
+  "if k.ProbeLive && (k.ProbeTimeoutNS != other.ProbeTimeoutNS || k.ProbeVantage != other.ProbeVantage) {" \
+  "if false && k.ProbeLive && (k.ProbeTimeoutNS != other.ProbeTimeoutNS || k.ProbeVantage != other.ProbeVantage) {" \
+  "./internal/fleet" \
+  "-run" "TestFleetResumeIsolatedGuardsAndOptions/probe_insecure_and_probe_timeout_invalidate_cache"
+
+run_mutant \
+  "fleet-resume-probe-insecure-guard" \
+  "internal/fleet/checkpoint.go" \
+  "k.ProbeInsecure == other.ProbeInsecure" \
+  "(true || k.ProbeInsecure == other.ProbeInsecure)" \
+  "./internal/fleet" \
+  "-run" "TestFleetResumeIsolatedGuardsAndOptions/probe_insecure_and_probe_timeout_invalidate_cache"
+
+run_mutant \
+  "fleet-resume-challenger-guard" \
+  "internal/fleet/checkpoint.go" \
+  "if k.ChallengerKey != other.ChallengerKey {" \
+  "if false && k.ChallengerKey != other.ChallengerKey {" \
+  "./internal/fleet" \
+  "-run" "TestFleetNewlyEnabledChallengerNotBypassedOnResumeOrRerun"
+
+run_mutant \
   "diffgate-hardening-waf-removal-guard" \
   "internal/diffgate/diffgate.go" \
   "if baseP.Hardening.HasWAFOrRateLimit && !headP.Hardening.HasWAFOrRateLimit {" \

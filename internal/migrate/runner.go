@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"slices"
@@ -128,6 +129,49 @@ func ResolveChallengerRunner(opts Options) (AgentRunner, error) {
 		valid := append(slices.Clone(CanonicalCLIAdapters), "byok", "openai", "anthropic")
 		return nil, fmt.Errorf("unknown --challenger %q (valid: %s)", opts.Challenger, strings.Join(valid, ", "))
 	}
+}
+
+// ChallengerIdentity returns a canonical, credential-free descriptor of the resolved
+// challenger runner and options (including resolved BYOK provider, model, and base URL)
+// so fleet resume caches and PR receipts invalidate whenever the effective reviewer changes.
+func ChallengerIdentity(r AgentRunner, opts Options) string {
+	if r == nil && strings.TrimSpace(opts.Challenger) == "" && strings.TrimSpace(opts.ChallengerCmd) == "" {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "challenger=%s\x00cmd=%s\x00model=%s\x00",
+		strings.ToLower(strings.TrimSpace(opts.Challenger)),
+		strings.TrimSpace(opts.ChallengerCmd),
+		strings.TrimSpace(opts.ChallengerModel),
+	)
+	if r != nil {
+		name := strings.TrimSpace(r.Name())
+		if name == "" {
+			name = "custom"
+		}
+		fmt.Fprintf(&b, "runner=%s\x00", name)
+		switch typed := r.(type) {
+		case *BYOKRunner:
+			fmt.Fprintf(&b, "byok_provider=%s\x00byok_model=%s\x00byok_base_url=%s\x00",
+				typed.cfg.Provider, typed.cfg.Model, sanitizeURLForIdentity(typed.cfg.BaseURL))
+		case *CLIRunner:
+			fmt.Fprintf(&b, "cli_adapter=%s\x00cli_bin=%s\x00", typed.adapter, typed.binPath)
+		}
+	}
+	return b.String()
+}
+
+func sanitizeURLForIdentity(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	u.User = nil
+	return u.String()
 }
 
 // CLIRunner invokes an installed local coding-agent CLI directly with explicit argument slices.

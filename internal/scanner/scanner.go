@@ -19,7 +19,7 @@ import (
 var (
 	skipDirs = map[string]bool{
 		".git": true, "node_modules": true, "vendor": true, ".venv": true,
-		"dist": true, "build": true, "target": true, ".latis": true,
+		"dist": true, "build": true, "target": true, ".latis": true, ".latis-fleet": true,
 	}
 	reExempt       = regexp.MustCompile(`(?i)(?:pqc|latis)-exempt\s*:\s*(.+)`)
 	reExemptMarker = regexp.MustCompile(`(?i)(?:pqc|latis)-exempt\s*:`)
@@ -97,7 +97,7 @@ func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy
 			return inErr
 		}
 		if d.IsDir() {
-			if skipDirs[d.Name()] {
+			if path != absRoot && skipDirs[d.Name()] {
 				return filepath.SkipDir
 			}
 			return nil

@@ -85,6 +85,28 @@ type AgentRunner interface {
 	Run(ctx context.Context, req AgentRequest) (AgentResponse, error)
 }
 
+// ExistingPR identifies a previously tracked open pull request whose branch can be updated in place
+// using compare-and-swap --force-with-lease when origin still matches ExpectedRemoteSHA.
+// gh pr create is still attempted so merged or closed PRs open a new PR; PRURL is reused only
+// when gh reports that an open PR for the branch already exists.
+type ExistingPR struct {
+	PRURL             string
+	ExpectedRemoteSHA string
+}
+
+// PendingPRInfo describes a verified branch about to invoke `gh pr create`, enabling callers
+// such as `latis fleet` to durably persist a pending PR reservation before external side effects.
+type PendingPRInfo struct {
+	StepID          string
+	Wave            int
+	Branch          string
+	BaseBranch      string
+	CommitSHA       string
+	PushedCommitSHA string
+	VerifiedTreeSHA string
+	OriginRemoteURL string
+}
+
 // Options configures a latis migrate run.
 type Options struct {
 	RepoRoot        string
@@ -98,6 +120,8 @@ type Options struct {
 	MaxRetries      int
 	AgentTimeout    time.Duration
 	OpenPRs         bool
+	ExistingOpenPRs map[string]ExistingPR
+	BeforePRCreate  func(ctx context.Context, info PendingPRInfo) error
 	InstallGate     bool
 	InstallGateOnly bool
 	Agent           string
@@ -167,6 +191,7 @@ type StepReport struct {
 	PlateauReason   string         `json:"plateau_reason,omitempty"`
 	SkipReason      string         `json:"skip_reason,omitempty"`
 	CommitSHA       string         `json:"commit_sha,omitempty"`
+	PushedCommitSHA string         `json:"pushed_commit_sha,omitempty"`
 	VerifiedTreeSHA string         `json:"verified_tree_sha,omitempty"`
 	PRURL           string         `json:"pr_url,omitempty"`
 	PromptPreview   string         `json:"prompt_preview,omitempty"`
@@ -196,6 +221,7 @@ type Report struct {
 	MaxRetries           int           `json:"max_retries"`
 	InstallGateBranch    string        `json:"install_gate_branch,omitempty"`
 	InstallGateCommitSHA string        `json:"install_gate_commit_sha,omitempty"`
+	InstallGatePushedSHA string        `json:"install_gate_pushed_sha,omitempty"`
 	InstallGateFiles     []string      `json:"install_gate_files,omitempty"`
 	InstallGatePRURL     string        `json:"install_gate_pr_url,omitempty"`
 	Steps                []StepReport  `json:"steps"`
