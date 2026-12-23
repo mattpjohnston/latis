@@ -140,6 +140,8 @@ func ensureFleetBaseGitSkeleton() (string, error) {
 			{"config", "user.name", "Latis Fleet Test"},
 			{"config", "user.email", "fleet-test@latis.invalid"},
 			{"config", "commit.gpgsign", "false"},
+			{"config", "maintenance.auto", "false"},
+			{"config", "gc.auto", "0"},
 		} {
 			if err := runFleetGitNoT(dir, args...); err != nil {
 				fleetBaseGitErr = err
