@@ -328,6 +328,9 @@ func TestAPIFINDING_4SplitEmbedded(t *testing.T) {}
 func TestȺloop_4SplitUnicode(t *testing.T) {}
 func TestM2MB3FindingAfterAcronym(t *testing.T) {}
 func TestF5W1FindingAfterAcronym(t *testing.T) {}
+func TestHTTP2B3Fix(t *testing.T) {}
+func TestTLS13B3Check(t *testing.T) {}
+func TestFleetW1B3Retry(t *testing.T) {}
 func TestFleetF50Finding(t *testing.T) {}
 func TestFleetRound_2bSuffix(t *testing.T) {}
 func TestFleetW1aResidual(t *testing.T) {}
@@ -376,6 +379,9 @@ func TestFleetF4Check(t *testing.T) {}
 			"TestȺloop_4SplitUnicode",
 			"TestM2MB3FindingAfterAcronym",
 			"TestF5W1FindingAfterAcronym",
+			"TestHTTP2B3Fix",
+			"TestTLS13B3Check",
+			"TestFleetW1B3Retry",
 			"TestFleetF50Finding",
 			"TestFleetRound_2bSuffix",
 			"TestFleetW1aResidual",
@@ -443,8 +449,12 @@ func TestBackground_2Worker(t *testing.T) {}
 func TestWorkaround_2Fallback(t *testing.T) {}
 func TestNonblocking2IO(t *testing.T) {}
 func TestNonblocking_2IO(t *testing.T) {}
+func TestNonBlocking2IO(t *testing.T) {}
+func TestNonBlocking_2IO(t *testing.T) {}
 func TestPathfinding2Graph(t *testing.T) {}
 func TestPathfinding_2Graph(t *testing.T) {}
+func TestPathFinding2Graph(t *testing.T) {}
+func TestPathFinding_2Graph(t *testing.T) {}
 func TestFactfinding1Query(t *testing.T) {}
 `,
 			"internal/example/f5_load_balancer_test.go": "package example_test\n",
@@ -675,20 +685,24 @@ func reviewRoundMarker(name string, isFile bool) (string, bool) {
 
 	tokens := splitNameTokens(stem)
 	for i, tok := range tokens {
-		low := strings.ToLower(tok)
-		if isReviewKeywordWithDigits(low) {
-			return tok, true
-		}
-		if marker, ok := embeddedReviewMarker(tok); ok {
-			return marker, true
-		}
-		if kw, ok := trailingReviewKeyword(tok); ok && i+1 < len(tokens) {
-			nextRunes := []rune(tokens[i+1])
-			if len(nextRunes) > 0 && isASCIIDigitRune(nextRunes[0]) {
-				return kw + "_" + tokens[i+1], true
+		low := strings.ToLower(tok.text)
+		if kw, ok := reviewKeywordWithDigitsPrefix(low); ok {
+			if !tok.joinedPrev || i == 0 || !isSafeKeywordPrefix(kw, strings.ToLower(tokens[i-1].text)) {
+				return tok.text, true
 			}
 		}
-		if marker, ok := findingIDMarker(tok); ok {
+		if marker, ok := embeddedReviewMarker(tok.text); ok {
+			return marker, true
+		}
+		if kw, prefixEmpty, ok := trailingReviewKeyword(tok.text); ok && i+1 < len(tokens) {
+			nextRunes := []rune(tokens[i+1].text)
+			if len(nextRunes) > 0 && isASCIIDigitRune(nextRunes[0]) {
+				if !prefixEmpty || !tok.joinedPrev || i == 0 || !isSafeKeywordPrefix(strings.ToLower(kw), strings.ToLower(tokens[i-1].text)) {
+					return kw + "_" + tokens[i+1].text, true
+				}
+			}
+		}
+		if marker, ok := findingIDMarker(tok.text); ok {
 			return marker, true
 		}
 	}
@@ -704,7 +718,7 @@ var reviewKeywords = [][]rune{
 	[]rune("finding"),
 }
 
-func trailingReviewKeyword(tok string) (string, bool) {
+func trailingReviewKeyword(tok string) (string, bool, bool) {
 	origRunes := []rune(tok)
 	lowRunes := make([]rune, len(origRunes))
 	for i, r := range origRunes {
@@ -728,9 +742,9 @@ func trailingReviewKeyword(tok string) (string, bool) {
 		if isSafeKeywordPrefix(string(kw), string(lowRunes[:pos])) {
 			continue
 		}
-		return string(origRunes[pos:]), true
+		return string(origRunes[pos:]), pos == 0, true
 	}
-	return "", false
+	return "", false, false
 }
 
 func embeddedReviewMarker(tok string) (string, bool) {
@@ -741,7 +755,7 @@ func embeddedReviewMarker(tok string) (string, bool) {
 	}
 	for _, kw := range reviewKeywords {
 		kwStr := string(kw)
-		for pos := 0; pos+len(kw) < len(lowRunes); pos++ {
+		for pos := 1; pos+len(kw) < len(lowRunes); pos++ {
 			match := true
 			for j := range kw {
 				if lowRunes[pos+j] != kw[j] {
@@ -810,8 +824,13 @@ func isSafeKeywordPrefix(kw, prefix string) bool {
 	return false
 }
 
-func splitNameTokens(s string) []string {
-	var tokens []string
+type nameToken struct {
+	text       string
+	joinedPrev bool
+}
+
+func splitNameTokens(s string) []nameToken {
+	var tokens []nameToken
 	parts := strings.FieldsFunc(s, func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
 	})
@@ -821,38 +840,46 @@ func splitNameTokens(s string) []string {
 			continue
 		}
 		start := 0
+		partStartIdx := len(tokens)
 		for i := 1; i < len(runes); i++ {
 			prev := runes[i-1]
 			cur := runes[i]
 			nextIsLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			nextIsDigit := i+1 < len(runes) && isASCIIDigitRune(runes[i+1])
 			nextStartsTitleWord := i+2 < len(runes) && unicode.IsUpper(runes[i+1]) && unicode.IsLower(runes[i+2])
 			completesAllowedAcronym := !nextIsLower && isASCIIDigitRune(prev) && unicode.IsUpper(cur) &&
 				hasAllowedDomainAcronym(strings.ToLower(string(runes[start:i+1])))
 			afterAllowedAcronym := unicode.IsUpper(cur) &&
 				hasAllowedDomainAcronym(strings.ToLower(string(runes[start:i])))
 			digitToNewWord := !completesAllowedAcronym && isASCIIDigitRune(prev) && unicode.IsUpper(cur) &&
-				(nextIsLower || (i+1 < len(runes) && unicode.IsUpper(runes[i+1]) && !nextStartsTitleWord))
+				(nextIsLower || nextIsDigit || (i+1 < len(runes) && unicode.IsUpper(runes[i+1]) && !nextStartsTitleWord))
 			boundary := (unicode.IsLower(prev) && unicode.IsUpper(cur)) ||
 				afterAllowedAcronym ||
 				digitToNewWord ||
 				(unicode.IsUpper(prev) && unicode.IsUpper(cur) && nextIsLower)
 			if boundary {
-				tokens = append(tokens, string(runes[start:i]))
+				tokens = append(tokens, nameToken{
+					text:       string(runes[start:i]),
+					joinedPrev: len(tokens) > partStartIdx,
+				})
 				start = i
 			}
 		}
-		tokens = append(tokens, string(runes[start:]))
+		tokens = append(tokens, nameToken{
+			text:       string(runes[start:]),
+			joinedPrev: len(tokens) > partStartIdx,
+		})
 	}
 	return tokens
 }
 
-func isReviewKeywordWithDigits(low string) bool {
+func reviewKeywordWithDigitsPrefix(low string) (string, bool) {
 	for _, prefix := range []string{"loop", "round", "nits", "nit", "blocking", "finding"} {
 		if strings.HasPrefix(low, prefix) && len(low) > len(prefix) && isASCIIDigitRune(rune(low[len(prefix)])) {
-			return true
+			return prefix, true
 		}
 	}
-	return false
+	return "", false
 }
 
 func hasAllowedDomainAcronym(low string) bool {

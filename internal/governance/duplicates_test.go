@@ -508,9 +508,13 @@ func ignoredCopy(items []string, target string) int {
 import (
 	"net/http"
 	"net/url"
+	"strings"
+	"text/template"
 )
 
 type customMap map[string]int
+type funcAlias = template.FuncMap
+type table[T any] []T
 
 type pair struct {
 	Pack string
@@ -550,6 +554,35 @@ func namedMapA(k string) customMap {
 	return customMap{k: 1}
 }
 
+func aliasMapA(k string) funcAlias {
+	if k == "" {
+		return nil
+	}
+	return funcAlias{k: strings.TrimSpace}
+}
+
+func genericTableA(k string) table[map[string]int] {
+	if k == "" {
+		return nil
+	}
+	return table[map[string]int]{{k: 1}}
+}
+
+func constrainedMapA[T ~map[string]int](k string) T {
+	if k == "" {
+		return nil
+	}
+	return T{k: 1}
+}
+
+func typeSwitchA(x any) string {
+	switch url := x.(type) {
+	case url.URL:
+		return url.Host
+	}
+	return ""
+}
+
 func structFieldShadowA(Pack string) pair {
 	if Pack == "" {
 		return pair{}
@@ -562,9 +595,13 @@ func structFieldShadowA(Pack string) pair {
 import (
 	"net/http"
 	"net/url"
+	"strings"
+	"text/template"
 )
 
 type customMap map[string]int
+type funcAlias = template.FuncMap
+type table[T any] []T
 
 type pair struct {
 	Pack string
@@ -604,6 +641,35 @@ func namedMapB(item string) customMap {
 	return customMap{item: 1}
 }
 
+func aliasMapB(key string) funcAlias {
+	if key == "" {
+		return nil
+	}
+	return funcAlias{key: strings.TrimSpace}
+}
+
+func genericTableB(key string) table[map[string]int] {
+	if key == "" {
+		return nil
+	}
+	return table[map[string]int]{{key: 1}}
+}
+
+func constrainedMapB[M ~map[string]int](item string) M {
+	if item == "" {
+		return nil
+	}
+	return M{item: 1}
+}
+
+func typeSwitchB(x any) string {
+	switch u := x.(type) {
+	case url.URL:
+		return u.Host
+	}
+	return ""
+}
+
 func structFieldShadowB(Mode string) pair {
 	if Mode == "" {
 		return pair{}
@@ -628,6 +694,10 @@ func structFieldShadowB(Mode string) pair {
 			"nestedMapB",
 			"headerMapB",
 			"namedMapB",
+			"aliasMapB",
+			"genericTableB",
+			"constrainedMapB",
+			"typeSwitchB",
 		}
 		for _, want := range expected {
 			if !strings.Contains(joined, want) {
@@ -702,7 +772,7 @@ func collectDuplicatePlainFuncs(root string) ([][]plainFuncRecord, error) {
 		file    *ast.File
 	}
 	var parsed []parsedFile
-	pkgTypes := make(map[string]map[string]ast.Expr)
+	pkgTypes := make(map[string]map[string]declaredType)
 
 	err := walkRepoGoFiles(root, false, func(relPath, absPath string) error {
 		f, parseErr := parser.ParseFile(fset, absPath, nil, 0)
@@ -711,7 +781,7 @@ func collectDuplicatePlainFuncs(root string) ([][]plainFuncRecord, error) {
 		}
 		pkgKey := filepath.ToSlash(filepath.Dir(relPath)) + ":" + f.Name.Name
 		if pkgTypes[pkgKey] == nil {
-			pkgTypes[pkgKey] = make(map[string]ast.Expr)
+			pkgTypes[pkgKey] = make(map[string]declaredType)
 		}
 		for _, decl := range f.Decls {
 			gd, ok := decl.(*ast.GenDecl)
@@ -720,7 +790,10 @@ func collectDuplicatePlainFuncs(root string) ([][]plainFuncRecord, error) {
 			}
 			for _, spec := range gd.Specs {
 				if ts, ok := spec.(*ast.TypeSpec); ok && ts.Name != nil && ts.Name.Name != "_" {
-					pkgTypes[pkgKey][ts.Name.Name] = ts.Type
+					pkgTypes[pkgKey][ts.Name.Name] = declaredType{
+						typeParams: extractTypeParamNames(ts.TypeParams),
+						underlying: ts.Type,
+					}
 				}
 			}
 		}
@@ -846,7 +919,30 @@ func unwrapFuncLit(expr ast.Expr) *ast.FuncLit {
 	return fl
 }
 
-func canonicalPlainFunc(fset *token.FileSet, ft *ast.FuncType, body *ast.BlockStmt, pkgTypes map[string]ast.Expr) (string, int, error) {
+type declaredType struct {
+	typeParams []string
+	underlying ast.Expr
+}
+
+type typeRef struct {
+	expr  ast.Expr
+	subst map[string]typeRef
+}
+
+func extractTypeParamNames(fl *ast.FieldList) []string {
+	if fl == nil {
+		return nil
+	}
+	var names []string
+	for _, f := range fl.List {
+		for _, n := range f.Names {
+			names = append(names, n.Name)
+		}
+	}
+	return names
+}
+
+func canonicalPlainFunc(fset *token.FileSet, ft *ast.FuncType, body *ast.BlockStmt, pkgTypes map[string]declaredType) (string, int, error) {
 	var srcBuf bytes.Buffer
 	if err := printer.Fprint(&srcBuf, fset, body); err != nil {
 		return "", 0, err
@@ -885,14 +981,14 @@ func canonicalPlainFunc(fset *token.FileSet, ft *ast.FuncType, body *ast.BlockSt
 
 type alphaNormaliser struct {
 	scopes     []map[string]string
-	typeScopes []map[string]ast.Expr
-	pkgTypes   map[string]ast.Expr
+	typeScopes []map[string]declaredType
+	pkgTypes   map[string]declaredType
 	counter    int
 }
 
 func (a *alphaNormaliser) pushScope() {
 	a.scopes = append(a.scopes, make(map[string]string))
-	a.typeScopes = append(a.typeScopes, make(map[string]ast.Expr))
+	a.typeScopes = append(a.typeScopes, make(map[string]declaredType))
 }
 
 func (a *alphaNormaliser) popScope() {
@@ -900,7 +996,7 @@ func (a *alphaNormaliser) popScope() {
 	a.typeScopes = a.typeScopes[:len(a.typeScopes)-1]
 }
 
-func (a *alphaNormaliser) lookupType(name string) (ast.Expr, bool) {
+func (a *alphaNormaliser) lookupType(name string) (declaredType, bool) {
 	for i := len(a.typeScopes) - 1; i >= 0; i-- {
 		if t, ok := a.typeScopes[i][name]; ok {
 			return t, true
@@ -909,7 +1005,13 @@ func (a *alphaNormaliser) lookupType(name string) (ast.Expr, bool) {
 	if t, ok := a.pkgTypes[name]; ok {
 		return t, true
 	}
-	return nil, false
+	return declaredType{}, false
+}
+
+func (a *alphaNormaliser) nextCanonName() string {
+	canon := fmt.Sprintf("v%d", a.counter)
+	a.counter++
+	return canon
 }
 
 func (a *alphaNormaliser) bind(name string) string {
@@ -920,8 +1022,7 @@ func (a *alphaNormaliser) bind(name string) string {
 	if existing, ok := top[name]; ok {
 		return existing
 	}
-	canon := fmt.Sprintf("v%d", a.counter)
-	a.counter++
+	canon := a.nextCanonName()
 	top[name] = canon
 	return canon
 }
@@ -949,6 +1050,8 @@ func (a *alphaNormaliser) expandTypeParams(fl *ast.FieldList) *ast.FieldList {
 		return nil
 	}
 	out := &ast.FieldList{}
+	var boundNames []string
+	var boundConstraints []ast.Expr
 	for _, f := range fl.List {
 		if len(f.Names) == 0 {
 			out.List = append(out.List, &ast.Field{Type: f.Type, Tag: f.Tag})
@@ -956,6 +1059,8 @@ func (a *alphaNormaliser) expandTypeParams(fl *ast.FieldList) *ast.FieldList {
 		}
 		for _, n := range f.Names {
 			newName := a.bind(n.Name)
+			boundNames = append(boundNames, newName)
+			boundConstraints = append(boundConstraints, f.Type)
 			out.List = append(out.List, &ast.Field{
 				Names: []*ast.Ident{ast.NewIdent(newName)},
 				Type:  f.Type,
@@ -965,6 +1070,10 @@ func (a *alphaNormaliser) expandTypeParams(fl *ast.FieldList) *ast.FieldList {
 	}
 	for _, f := range fl.List {
 		a.visitExpr(f.Type)
+	}
+	topTypes := a.typeScopes[len(a.typeScopes)-1]
+	for i, name := range boundNames {
+		topTypes[name] = declaredType{underlying: boundConstraints[i]}
 	}
 	return out
 }
@@ -1115,10 +1224,42 @@ func (a *alphaNormaliser) visitStmt(stmt ast.Stmt) {
 	case *ast.TypeSwitchStmt:
 		a.pushScope()
 		a.visitStmt(s.Init)
-		a.visitStmt(s.Assign)
+		guardOrig := ""
+		guardCanon := ""
+		if as, ok := s.Assign.(*ast.AssignStmt); ok && as.Tok == token.DEFINE {
+			for _, r := range as.Rhs {
+				a.visitExpr(r)
+			}
+			for _, l := range as.Lhs {
+				if id, ok := l.(*ast.Ident); ok && id.Name != "_" {
+					guardOrig = id.Name
+					guardCanon = a.nextCanonName()
+					id.Name = guardCanon
+				} else {
+					a.visitExpr(l)
+				}
+			}
+		} else {
+			a.visitStmt(s.Assign)
+		}
 		if s.Body != nil {
 			for _, c := range s.Body.List {
-				a.visitStmt(c)
+				cc, ok := c.(*ast.CaseClause)
+				if !ok {
+					a.visitStmt(c)
+					continue
+				}
+				// In Go, the type-switch guard variable enters scope inside each case body,
+				// not inside the case clause type expressions.
+				for _, e := range cc.List {
+					a.visitExpr(e)
+				}
+				a.pushScope()
+				if guardOrig != "" {
+					a.scopes[len(a.scopes)-1][guardOrig] = guardCanon
+				}
+				a.visitStmts(cc.Body)
+				a.popScope()
 			}
 		}
 		a.popScope()
@@ -1185,14 +1326,22 @@ func (a *alphaNormaliser) visitStmt(stmt ast.Stmt) {
 					}
 				}
 			case *ast.TypeSpec:
+				typeParams := extractTypeParamNames(sp.TypeParams)
 				if sp.Name.Name != "_" {
 					sp.Name.Name = a.bind(sp.Name.Name)
-					a.typeScopes[len(a.typeScopes)-1][sp.Name.Name] = sp.Type
+					a.typeScopes[len(a.typeScopes)-1][sp.Name.Name] = declaredType{
+						typeParams: typeParams,
+						underlying: sp.Type,
+					}
 				}
 				if sp.TypeParams != nil {
+					a.pushScope()
 					sp.TypeParams = a.expandTypeParams(sp.TypeParams)
+					a.visitExpr(sp.Type)
+					a.popScope()
+				} else {
+					a.visitExpr(sp.Type)
 				}
-				a.visitExpr(sp.Type)
 			}
 		}
 	}
@@ -1214,6 +1363,12 @@ func unwrapTypeWrappers(expr ast.Expr) ast.Expr {
 			expr = t.X
 		case *ast.StarExpr:
 			expr = t.X
+		case *ast.UnaryExpr:
+			if t.Op == token.TILDE {
+				expr = t.X
+				continue
+			}
+			return expr
 		case *ast.IndexExpr:
 			expr = t.X
 		case *ast.IndexListExpr:
@@ -1241,42 +1396,105 @@ func knownStdlibCompositeType(sel *ast.SelectorExpr) ast.Expr {
 	}
 }
 
-func (a *alphaNormaliser) resolveUnderlyingType(expr ast.Expr) ast.Expr {
-	cur := expr
+func (a *alphaNormaliser) resolveType(ref typeRef) (ast.Expr, map[string]typeRef) {
+	cur := ref.expr
+	subst := ref.subst
 	for depth := 0; depth < 16 && cur != nil; depth++ {
-		cur = unwrapTypeWrappers(cur)
+		var typeArgs []ast.Expr
+		unwrapped := true
+		for unwrapped && cur != nil {
+			unwrapped = false
+			switch t := cur.(type) {
+			case *ast.ParenExpr:
+				cur = t.X
+				unwrapped = true
+			case *ast.StarExpr:
+				cur = t.X
+				unwrapped = true
+			case *ast.UnaryExpr:
+				if t.Op == token.TILDE {
+					cur = t.X
+					unwrapped = true
+				}
+			case *ast.InterfaceType:
+				if t.Methods != nil && len(t.Methods.List) == 1 && len(t.Methods.List[0].Names) == 0 {
+					cur = t.Methods.List[0].Type
+					unwrapped = true
+				}
+			case *ast.IndexExpr:
+				if len(typeArgs) == 0 {
+					typeArgs = []ast.Expr{t.Index}
+				}
+				cur = t.X
+				unwrapped = true
+			case *ast.IndexListExpr:
+				if len(typeArgs) == 0 {
+					typeArgs = t.Indices
+				}
+				cur = t.X
+				unwrapped = true
+			}
+		}
 		switch t := cur.(type) {
 		case *ast.Ident:
-			next, ok := a.lookupType(t.Name)
-			if !ok {
-				return cur
+			if sub, ok := subst[t.Name]; ok {
+				cur = sub.expr
+				subst = sub.subst
+				continue
 			}
-			cur = next
+			decl, ok := a.lookupType(t.Name)
+			if !ok {
+				return cur, subst
+			}
+			var nextSubst map[string]typeRef
+			if len(decl.typeParams) > 0 && len(typeArgs) == len(decl.typeParams) {
+				nextSubst = make(map[string]typeRef, len(decl.typeParams))
+				for i, p := range decl.typeParams {
+					nextSubst[p] = typeRef{expr: typeArgs[i], subst: subst}
+				}
+			}
+			cur = decl.underlying
+			subst = nextSubst
 		case *ast.SelectorExpr:
 			if synth := knownStdlibCompositeType(t); synth != nil {
-				return synth
+				return synth, nil
 			}
-			return cur
+			return cur, subst
 		default:
-			return cur
+			return cur, subst
 		}
 	}
-	return cur
+	return cur, subst
 }
 
-func (a *alphaNormaliser) visitExprWithExpectedType(expr, expectedType ast.Expr) {
+func (a *alphaNormaliser) isMapOrSliceType(ref typeRef, depth int) bool {
+	if depth >= 16 || ref.expr == nil {
+		return false
+	}
+	resolved, subst := a.resolveType(ref)
+	if isMapOrSliceLitType(resolved) {
+		return true
+	}
+	if bin, ok := resolved.(*ast.BinaryExpr); ok && bin.Op == token.OR {
+		return a.isMapOrSliceType(typeRef{expr: bin.X, subst: subst}, depth+1) &&
+			a.isMapOrSliceType(typeRef{expr: bin.Y, subst: subst}, depth+1)
+	}
+	return false
+}
+
+func (a *alphaNormaliser) visitExprWithExpectedType(expr ast.Expr, expected typeRef) {
 	if expr == nil {
 		return
 	}
 	switch e := expr.(type) {
 	case *ast.CompositeLit:
-		a.visitCompositeLit(e, expectedType)
+		a.visitCompositeLit(e, expected)
 	case *ast.ParenExpr:
-		a.visitExprWithExpectedType(e.X, expectedType)
+		a.visitExprWithExpectedType(e.X, expected)
 	case *ast.UnaryExpr:
 		if e.Op == token.AND {
 			if cl, ok := e.X.(*ast.CompositeLit); ok {
-				a.visitCompositeLit(cl, expectedType)
+				a.visitCompositeLit(cl, expected)
 				return
 			}
 		}
@@ -1286,25 +1504,25 @@ func (a *alphaNormaliser) visitExprWithExpectedType(expr, expectedType ast.Expr)
 	}
 }
 
-func (a *alphaNormaliser) visitCompositeLit(e *ast.CompositeLit, expectedType ast.Expr) {
+func (a *alphaNormaliser) visitCompositeLit(e *ast.CompositeLit, expected typeRef) {
 	if e.Type != nil {
 		a.visitExpr(e.Type)
 	}
-	litType := e.Type
-	if litType == nil {
-		litType = expectedType
+	litRef := expected
+	if e.Type != nil {
+		litRef = typeRef{expr: e.Type}
 	}
-	resolved := a.resolveUnderlyingType(litType)
-	keyIsExpr := isMapOrSliceLitType(resolved)
-	var keyExpected, elemExpected ast.Expr
+	resolved, subst := a.resolveType(litRef)
+	keyIsExpr := a.isMapOrSliceType(typeRef{expr: resolved, subst: subst}, 0)
+	var keyExpected, elemExpected typeRef
 	switch rt := resolved.(type) {
 	case *ast.MapType:
-		keyExpected = rt.Key
-		elemExpected = rt.Value
+		keyExpected = typeRef{expr: rt.Key, subst: subst}
+		elemExpected = typeRef{expr: rt.Value, subst: subst}
 	case *ast.ArrayType:
-		elemExpected = rt.Elt
+		elemExpected = typeRef{expr: rt.Elt, subst: subst}
 	case *ast.Ellipsis:
-		elemExpected = rt.Elt
+		elemExpected = typeRef{expr: rt.Elt, subst: subst}
 	}
 	if !keyIsExpr {
 		for _, elt := range e.Elts {
@@ -1316,7 +1534,7 @@ func (a *alphaNormaliser) visitCompositeLit(e *ast.CompositeLit, expectedType as
 			}
 		}
 	}
-	_, isImportedType := unwrapTypeWrappers(litType).(*ast.SelectorExpr)
+	_, isImportedType := unwrapTypeWrappers(resolved).(*ast.SelectorExpr)
 	for _, elt := range e.Elts {
 		if kv, ok := elt.(*ast.KeyValueExpr); ok {
 			visitKey := keyIsExpr
@@ -1380,7 +1598,7 @@ func (a *alphaNormaliser) visitExpr(expr ast.Expr) {
 		a.visitExpr(e.Key)
 		a.visitExpr(e.Value)
 	case *ast.CompositeLit:
-		a.visitCompositeLit(e, nil)
+		a.visitCompositeLit(e, typeRef{})
 	case *ast.FuncLit:
 		a.pushScope()
 		e.Type = a.normaliseFuncType(e.Type)
