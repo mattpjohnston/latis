@@ -2007,6 +2007,14 @@ func executeBudgetedRepoMigration(
 			}
 		}
 		preserveConflictingGateRemote := gateExisted && hasUnreconciledRemoteReceipt(prevGate) && !gateSameRepoBranch && (!opts.OpenPRs || gateSatisfiedOnBase)
+		if !opts.OpenPRs && gateSameRepoHead {
+			if gateOriginCommitSHA == "" && strings.TrimSpace(prevGate.OriginCommitSHA) != "" {
+				gateOriginCommitSHA = prevGate.OriginCommitSHA
+			}
+			if gateOriginRemoteURL == "" && strings.TrimSpace(prevGate.OriginRemoteURL) != "" {
+				gateOriginRemoteURL = prevGate.OriginRemoteURL
+			}
+		}
 		if !opts.OpenPRs && gateSameRepoBranch {
 			if strings.TrimSpace(prevGate.PendingCreateSHA) != "" {
 				gatePendingCreateSHA = prevGate.PendingCreateSHA
@@ -2016,12 +2024,6 @@ func executeBudgetedRepoMigration(
 			}
 			if strings.TrimSpace(prevGate.PendingUpdateSHA) != "" {
 				gatePendingUpdateSHA = prevGate.PendingUpdateSHA
-			}
-			if gateOriginCommitSHA == "" && strings.TrimSpace(prevGate.OriginCommitSHA) != "" {
-				gateOriginCommitSHA = prevGate.OriginCommitSHA
-			}
-			if gateOriginRemoteURL == "" && strings.TrimSpace(prevGate.OriginRemoteURL) != "" {
-				gateOriginRemoteURL = prevGate.OriginRemoteURL
 			}
 			if prevGate.Status == PRStatusClosed && strings.TrimSpace(prevGate.PRURL) != "" && gateStatus != PRStatusOpened {
 				gateStatus = PRStatusClosed
@@ -2252,9 +2254,10 @@ func executeBudgetedRepoMigration(
 				if existed {
 					prevCommitSHA = strings.TrimSpace(prev.CommitSHA)
 				}
-				sameRepoBranch := existed &&
+				sameRepoHead := existed &&
 					(prev.RepoPath == "" || prev.RepoPath == tgt.Path) &&
-					prev.Branch == sr.Branch &&
+					prev.Branch == sr.Branch
+				sameRepoBranch := sameRepoHead &&
 					(prev.BaseBranch == "" || prev.BaseBranch == sr.BaseBranch)
 				alreadyOpened := sameRepoBranch && prev.Status == PRStatusOpened
 				prStatus := PRStatusLocalBranch
@@ -2298,7 +2301,16 @@ func executeBudgetedRepoMigration(
 					}
 				}
 				// Local-only runs must never erase unreconciled remote lifecycle metadata
-				// (pending PR creations/updates, closed remote PR URLs, or recorded origin leases).
+				// (pending PR creations/updates, closed remote PR URLs, or recorded origin leases/identity),
+				// including preserving same-head origin lease & identity across local-only base switches.
+				if !opts.OpenPRs && sameRepoHead {
+					if originCommitSHA == "" && strings.TrimSpace(prev.OriginCommitSHA) != "" {
+						originCommitSHA = prev.OriginCommitSHA
+					}
+					if originRemoteURL == "" && strings.TrimSpace(prev.OriginRemoteURL) != "" {
+						originRemoteURL = prev.OriginRemoteURL
+					}
+				}
 				if !opts.OpenPRs && sameRepoBranch {
 					if strings.TrimSpace(prev.PendingCreateSHA) != "" {
 						pendingCreateSHA = prev.PendingCreateSHA
@@ -2308,12 +2320,6 @@ func executeBudgetedRepoMigration(
 					}
 					if strings.TrimSpace(prev.PendingUpdateSHA) != "" {
 						pendingUpdateSHA = prev.PendingUpdateSHA
-					}
-					if originCommitSHA == "" && strings.TrimSpace(prev.OriginCommitSHA) != "" {
-						originCommitSHA = prev.OriginCommitSHA
-					}
-					if originRemoteURL == "" && strings.TrimSpace(prev.OriginRemoteURL) != "" {
-						originRemoteURL = prev.OriginRemoteURL
 					}
 					if prev.Status == PRStatusClosed && strings.TrimSpace(prev.PRURL) != "" && prStatus == PRStatusLocalBranch {
 						prStatus = PRStatusClosed

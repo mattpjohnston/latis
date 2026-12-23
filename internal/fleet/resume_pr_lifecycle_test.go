@@ -2045,7 +2045,7 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 		repoA := initGitRepo(t, filepath.Join(root, "a-svc"), map[string]string{"nginx/site.conf": rsWeakNginx})
 		repoB := initGitRepo(t, filepath.Join(root, "b-svc"), map[string]string{"nginx/site.conf": rsWeakNginx})
 		bareOriginA := initOriginRemote(t, repoA)
-		_ = initOriginRemote(t, repoB)
+		bareOriginB := initOriginRemote(t, repoB)
 
 		calls := 0
 		runner := fixAllNginxRunner("local-base-preserve-fixer", &calls, nil)
@@ -2125,27 +2125,30 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 		}); runErr != nil {
 			t.Fatalf("repoB reconcile pass 4 error: %v", runErr)
 		}
-		// Local-only same-branch run on repoB must preserve OriginCommitSHA recovery lease.
+		// Local-only CHANGED-BASE run on repoB (--base release, same head branch) must ALSO preserve
+		// both OriginCommitSHA recovery lease and OriginRemoteURL identity across base switches!
+		mustGit(t, repoB, "branch", "release", "main")
 		if rep5, runErr := fleet.Run(t.Context(), fleet.Options{
 			RepoPaths:  []string{repoB},
 			StateDir:   stateDir,
-			BaseBranch: "main",
+			BaseBranch: "release",
 			Migrate:    true,
 			OpenPRs:    false,
 			MaxRetries: 1,
 			Runner:     runner,
+			Getenv:     gitDateGetenv("2026-12-14T15:00:00Z"),
 			Now:        fixedClock(5),
 		}); runErr != nil || rep5.HasFailures() {
-			t.Fatalf("repoB local-only main pass 5 failed: err=%v rep=%+v", runErr, rep5)
+			t.Fatalf("repoB local-only release pass 5 failed: err=%v rep=%+v", runErr, rep5)
 		}
 		ckpt5, err := fleet.LoadCheckpoint(stateDir)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if prB := ckpt5.PRs[fleet.PRKey("b-svc", "w2-tls-proxy")]; prB.OriginCommitSHA == "" {
-			t.Fatalf("repoB local-only same-branch run discarded OriginCommitSHA recovery lease: %+v", prB)
+		if prB := ckpt5.PRs[fleet.PRKey("b-svc", "w2-tls-proxy")]; prB.OriginCommitSHA == "" || prB.OriginRemoteURL != bareOriginB {
+			t.Fatalf("repoB local-only changed-base run discarded OriginCommitSHA/OriginRemoteURL recovery lease: got %+v want origin=%q", prB, bareOriginB)
 		}
-		// Retry repoB with --open-prs MUST succeed using the preserved OriginCommitSHA lease!
+		// Retry repoB with --open-prs and a distinct commit timestamp MUST succeed using the preserved lease!
 		rep6, err := fleet.Run(t.Context(), fleet.Options{
 			RepoPaths:  []string{repoB},
 			StateDir:   stateDir,
@@ -2155,6 +2158,7 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 			OpenPRs:    true,
 			MaxRetries: 1,
 			Runner:     runner,
+			Getenv:     gitDateGetenv("2026-12-14T16:00:00Z"),
 			Now:        fixedClock(6),
 		})
 		if err != nil || rep6.HasFailures() || len(readStatefulPRLines(t, prsFile)) != 2 {

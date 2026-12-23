@@ -164,19 +164,22 @@ func gitHasRemote(ctx context.Context, repoRoot, remote string) bool {
 	return err == nil
 }
 
-func gitLSRemoteBranch(ctx context.Context, repoRoot, remote, branch string) (string, bool) {
+func gitLSRemoteBranch(ctx context.Context, repoRoot, remote, branch string) (string, bool, error) {
 	ref := "refs/heads/" + branch
 	out, err := runGit(ctx, repoRoot, "ls-remote", "--heads", remote, ref)
-	if err != nil || out == "" {
-		return "", false
+	if err != nil {
+		return "", false, err
+	}
+	if out == "" {
+		return "", false, nil
 	}
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) >= 2 && fields[1] == ref {
-			return fields[0], true
+			return fields[0], true, nil
 		}
 	}
-	return "", false
+	return "", false, nil
 }
 
 // gitPushCommitRef pushes an exact verified commit SHA to refs/heads/<branch> on remote.
@@ -194,6 +197,17 @@ func gitPushCommitRefWithLease(ctx context.Context, repoRoot, remote, commitSHA,
 		return errors.New("commit SHA, branch name, and expected remote SHA are required for lease push")
 	}
 	lease := fmt.Sprintf("--force-with-lease=refs/heads/%s:%s", branch, expectedRemoteSHA)
+	_, err := runGit(ctx, repoRoot, "push", lease, "-u", remote, commitSHA+":refs/heads/"+branch)
+	return err
+}
+
+// gitPushCommitRefIfAbsent creates refs/heads/<branch> on remote using an empty-expectation lease
+// so concurrent remote creation cannot bypass expected-lease checks.
+func gitPushCommitRefIfAbsent(ctx context.Context, repoRoot, remote, commitSHA, branch string) error {
+	if commitSHA == "" || branch == "" {
+		return errors.New("commit SHA and branch name are required for absent-lease push")
+	}
+	lease := fmt.Sprintf("--force-with-lease=refs/heads/%s:", branch)
 	_, err := runGit(ctx, repoRoot, "push", lease, "-u", remote, commitSHA+":refs/heads/"+branch)
 	return err
 }

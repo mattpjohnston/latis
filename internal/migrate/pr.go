@@ -80,7 +80,10 @@ func openPullRequest(
 			// Refuse to push any step whose base branch was neither verified this run nor already
 			// present on origin at the exact same commit (prevents unverified local commits from
 			// reaching origin as ancestors of step.Branch).
-			originBaseSHA, exists := gitLSRemoteBranch(ctx, repoRoot, "origin", step.BaseBranch)
+			originBaseSHA, exists, lsErr := gitLSRemoteBranch(ctx, repoRoot, "origin", step.BaseBranch)
+			if lsErr != nil {
+				return "", "", fmt.Errorf("inspect origin/%s before pushing %s: %w", step.BaseBranch, step.Branch, lsErr)
+			}
 			if !exists || originBaseSHA != baseSHA {
 				return "", "", fmt.Errorf("refusing to push %s: base branch %s (%s) was neither verified in this run nor present on origin at the same commit", step.Branch, step.BaseBranch, gitutil.ShortSHA(baseSHA))
 			}
@@ -147,7 +150,10 @@ func openPullRequest(
 
 func pushBranchForPR(ctx context.Context, repoRoot, commitSHA, branch string, existing ExistingPR) error {
 	if strings.TrimSpace(existing.PRURL) != "" || strings.TrimSpace(existing.ExpectedRemoteSHA) != "" {
-		originSHA, exists := gitLSRemoteBranch(ctx, repoRoot, "origin", branch)
+		originSHA, exists, lsErr := gitLSRemoteBranch(ctx, repoRoot, "origin", branch)
+		if lsErr != nil {
+			return fmt.Errorf("inspect origin/%s before pushing replacement branch: %w", branch, lsErr)
+		}
 		if exists && originSHA == commitSHA {
 			return nil
 		}
@@ -161,6 +167,8 @@ func pushBranchForPR(ctx context.Context, repoRoot, commitSHA, branch string, ex
 			}
 			return gitPushCommitRefWithLease(ctx, repoRoot, "origin", commitSHA, branch, expectedSHA)
 		}
+		// Confirmed absent on origin: use empty-expectation lease so concurrent branch creation cannot bypass expected lease.
+		return gitPushCommitRefIfAbsent(ctx, repoRoot, "origin", commitSHA, branch)
 	}
 	return gitPushCommitRef(ctx, repoRoot, "origin", commitSHA, branch)
 }
@@ -217,7 +225,10 @@ func openGatePullRequest(
 		if baseErr != nil {
 			return "", "", fmt.Errorf("refusing to push gate branch %s: base branch %s missing (%w)", gateBranch, baseBranch, baseErr)
 		}
-		originBaseSHA, exists := gitLSRemoteBranch(ctx, repoRoot, "origin", baseBranch)
+		originBaseSHA, exists, lsErr := gitLSRemoteBranch(ctx, repoRoot, "origin", baseBranch)
+		if lsErr != nil {
+			return "", "", fmt.Errorf("inspect origin/%s before pushing gate branch %s: %w", baseBranch, gateBranch, lsErr)
+		}
 		if !exists || originBaseSHA != baseSHA {
 			return "", "", fmt.Errorf("refusing to push gate branch %s: base branch %s (%s) is not present on origin at the same commit", gateBranch, baseBranch, gitutil.ShortSHA(baseSHA))
 		}

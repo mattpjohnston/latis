@@ -1100,8 +1100,8 @@
   (and prev_existed prev_closed_with_url))
 
 (define-fun local_run_saved_origin_lease
-  ((prev_existed Bool) (same_repo_branch Bool) (prev_has_origin_lease Bool)) Bool
-  (and prev_existed same_repo_branch prev_has_origin_lease))
+  ((prev_existed Bool) (same_repo_head Bool) (prev_has_origin_lease Bool)) Bool
+  (and prev_existed same_repo_head prev_has_origin_lease))
 
 ; Models fleet.Run + UpsertPR open-PR preservation across repo_path and (head, base) changes:
 ; - reassigning a repo_id to a different repo_path while pr_opened is ALWAYS rejected;
@@ -1210,6 +1210,7 @@
 (declare-const opened_count Int)
 (declare-const prev_existed Bool)
 (declare-const same_repo_path Bool)
+(declare-const same_repo_head Bool)
 (declare-const same_branch Bool)
 (declare-const prev_status FleetPRStatus)
 (declare-const req_status FleetPRStatus)
@@ -1347,13 +1348,13 @@
     (= changed_base_confirmed_absent_status pr_merged)
     (= changed_base_confirmed_absent_base req_base)
     ; Local-only and gate-satisfied runs preserve pending creation SHA, closed PR URL,
-    ; same-branch origin lease, and reconciled status + tracked base branch on conflicting updates.
+    ; same-head origin lease/identity (even across base switches), and reconciled status + tracked base branch on conflicting updates.
     (=> (and prev_existed prev_has_pending)
         (local_run_saved_pending prev_existed same_branch prev_has_pending))
     (=> (and prev_existed (= prev_status pr_closed) prev_has_url)
         (local_run_saved_closed_url prev_existed same_branch (and (= prev_status pr_closed) prev_has_url)))
-    (=> (and prev_existed same_branch prev_has_origin_lease)
-        (local_run_saved_origin_lease prev_existed same_branch prev_has_origin_lease))
+    (=> (and prev_existed same_repo_head prev_has_origin_lease)
+        (local_run_saved_origin_lease prev_existed same_repo_head prev_has_origin_lease))
     (=> (and prev_existed (not same_branch) (or (= prev_status pr_opened) prev_has_pending (and (= prev_status pr_closed) prev_has_url)))
         (= (local_run_saved_base prev_existed same_branch prev_status prev_has_pending (and (= prev_status pr_closed) prev_has_url) prev_base req_base)
            prev_base))
