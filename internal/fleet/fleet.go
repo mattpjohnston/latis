@@ -482,7 +482,9 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			AuditSkipped:   scanRes.AuditSkipped,
 			AssetsCount:    len(scanRes.Assets),
 			CBOMPath:       cbomRel,
+			CBOMSHA256:     sha256HexBytes(cbomBytes),
 			SARIFPath:      sarifRel,
+			SARIFSHA256:    sha256HexBytes(sarifBytes),
 		}
 
 		if opts.DiscoverEndpoints {
@@ -553,6 +555,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 						return nil, fmt.Errorf("write repo %s live CBOM: %w", tgt.ID, err)
 					}
 					ps.CBOMPath = liveCBOMRel
+					ps.CBOMSHA256 = sha256HexBytes(liveBytes)
 
 					liveSARIFRel := path.Join("sarif", "live", tgt.ID+".sarif")
 					liveSARIFBytes, sErr := output.RenderSARIFForPack(pRep.Scan.ActiveFindings, version, pol.EffectivePack())
@@ -563,6 +566,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 						return nil, fmt.Errorf("write repo %s live SARIF: %w", tgt.ID, err)
 					}
 					ps.SARIFPath = liveSARIFRel
+					ps.SARIFSHA256 = sha256HexBytes(liveSARIFBytes)
 				}
 			}
 			rc.Probe = ps
@@ -1249,6 +1253,7 @@ func finalizeMigrateSummary(
 			return sum, wErr
 		}
 		sum.ReportPath = reportRel
+		sum.ReportSHA256 = sha256HexBytes(reportPayload)
 	}
 	return sum, nil
 }
@@ -1280,6 +1285,7 @@ func reconcileRemotePRStates(
 	for k, pr := range ckpt.PRs {
 		if pr.Status == PRStatusOpened ||
 			(pr.Status == PRStatusClosed && strings.TrimSpace(pr.PRURL) != "") ||
+			len(pr.HistoricalPRs) > 0 ||
 			strings.TrimSpace(pr.PendingCreateSHA) != "" {
 			keys = append(keys, k)
 		}
@@ -1339,11 +1345,18 @@ func reconcileRemotePRStates(
 					continue
 				}
 				if cand.State == "OPEN" {
-					// If this is the exact prior closed PR reopened on its own prior base while
-					// a cross-base replacement was pending, record it so we fail closed if a
+					// If this is a known prior closed/historical PR reopened while a replacement
+					// was pending, verify its base branch and record it so we fail closed if a
 					// replacement PR also exists, or restore it cleanly on confirmed absence.
-					if priorClosedURL != "" && cand.URL == priorClosedURL &&
-						(priorClosedBase == "" || cand.BaseRefName == priorClosedBase) {
+					if matchedPrior, baseMismatch, wantPriorBase := matchTrackedPriorPR(cand.URL, cand.BaseRefName, priorClosedURL, priorClosedBase, pr.HistoricalPRs); matchedPrior {
+						if baseMismatch {
+							return fmt.Errorf("reconcile pending PR %s: prior PR %s for %s was reopened targeting base %q (expected %q; PR retargeted on GitHub)",
+								key, cand.URL, pr.Branch, cand.BaseRefName, wantPriorBase)
+						}
+						if reopenedPrior != nil {
+							return fmt.Errorf("reconcile pending PR %s: multiple prior PRs (%s and %s) were reopened on GitHub; resolve conflicting PRs before retrying",
+								key, reopenedPrior.URL, cand.URL)
+						}
 						reopenedPrior = cand
 						continue
 					}
@@ -1364,7 +1377,10 @@ func reconcileRemotePRStates(
 				}
 				if cand.State == "MERGED" || cand.State == "CLOSED" {
 					candNum, hasCandNum := parsePRNumber(cand.URL)
-					isKnownHistorical := cand.URL == trackedURL || (hasTrackedNum && hasCandNum && candNum <= trackedNum)
+					isKnownHistorical := cand.URL == trackedURL ||
+						cand.URL == priorClosedURL ||
+						hasHistoricalPRURL(pr.HistoricalPRs, cand.URL) ||
+						(hasTrackedNum && hasCandNum && candNum <= trackedNum)
 					if isKnownHistorical {
 						continue
 					}
@@ -1401,8 +1417,17 @@ func reconcileRemotePRStates(
 				if strings.TrimSpace(matchedOpen.URL) == "" {
 					return fmt.Errorf("reconcile pending PR %s: matched open PR missing URL", key)
 				}
+				newURL := strings.TrimSpace(matchedOpen.URL)
+				var extraHist []HistoricalPR
+				if trackedURL != "" && trackedURL != newURL {
+					extraHist = append(extraHist, HistoricalPR{URL: trackedURL, BaseBranch: strings.TrimSpace(pr.BaseBranch)})
+				}
+				if priorClosedURL != "" && priorClosedURL != newURL {
+					extraHist = append(extraHist, HistoricalPR{URL: priorClosedURL, BaseBranch: priorClosedBase})
+				}
+				pr.HistoricalPRs = mergeHistoricalPRs(pr.HistoricalPRs, extraHist, newURL)
 				pr.Status = PRStatusOpened
-				pr.PRURL = strings.TrimSpace(matchedOpen.URL)
+				pr.PRURL = newURL
 				if n, ok := parsePRNumber(pr.PRURL); ok && n > pr.LastRemotePRNum {
 					pr.LastRemotePRNum = n
 				}
@@ -1423,12 +1448,21 @@ func reconcileRemotePRStates(
 				if strings.TrimSpace(matchedTerminal.URL) == "" {
 					return fmt.Errorf("reconcile pending PR %s: matched %s PR missing URL", key, matchedTerminal.State)
 				}
+				newURL := strings.TrimSpace(matchedTerminal.URL)
+				var extraHist []HistoricalPR
+				if trackedURL != "" && trackedURL != newURL {
+					extraHist = append(extraHist, HistoricalPR{URL: trackedURL, BaseBranch: strings.TrimSpace(pr.BaseBranch)})
+				}
+				if priorClosedURL != "" && priorClosedURL != newURL {
+					extraHist = append(extraHist, HistoricalPR{URL: priorClosedURL, BaseBranch: priorClosedBase})
+				}
+				pr.HistoricalPRs = mergeHistoricalPRs(pr.HistoricalPRs, extraHist, newURL)
 				if matchedTerminal.State == "MERGED" {
 					pr.Status = PRStatusMerged
 				} else {
 					pr.Status = PRStatusClosed
 				}
-				pr.PRURL = strings.TrimSpace(matchedTerminal.URL)
+				pr.PRURL = newURL
 				if n, ok := parsePRNumber(pr.PRURL); ok && n > pr.LastRemotePRNum {
 					pr.LastRemotePRNum = n
 				}
@@ -1488,73 +1522,145 @@ func reconcileRemotePRStates(
 				pr.PriorClosedBaseBranch = ""
 			}
 			pr.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
+			pr.HistoricalPRs = mergeHistoricalPRs(pr.HistoricalPRs, nil, pr.PRURL)
 			ckpt.PRs[key] = pr
 			changed = true
-			if pr.Status != PRStatusClosed || strings.TrimSpace(pr.PRURL) == "" {
+			if (pr.Status != PRStatusClosed || strings.TrimSpace(pr.PRURL) == "") && len(pr.HistoricalPRs) == 0 {
 				continue
 			}
 		}
 
 		prURL := strings.TrimSpace(pr.PRURL)
-		if prURL == "" {
+		if pr.Status == PRStatusOpened && prURL == "" {
 			return fmt.Errorf("reconcile opened PR %q: missing pr_url", key)
 		}
-		view, viewErr := queryRemotePRView(ctx, workDir, prURL)
-		if viewErr != nil {
-			return fmt.Errorf("reconcile remote PR state for %s (%s): %w", key, prURL, viewErr)
+		if prURL != "" {
+			view, viewErr := queryRemotePRView(ctx, workDir, prURL)
+			if viewErr != nil {
+				return fmt.Errorf("reconcile remote PR state for %s (%s): %w", key, prURL, viewErr)
+			}
+			switch view.State {
+			case "OPEN":
+				if pr.BaseBranch != "" && view.BaseRefName != pr.BaseBranch {
+					return fmt.Errorf("reconcile remote PR %s (%s): remote base branch %q does not match tracked base branch %q (PR retargeted on GitHub)", key, prURL, view.BaseRefName, pr.BaseBranch)
+				}
+				if pr.Branch != "" && view.HeadRefName != pr.Branch {
+					return fmt.Errorf("reconcile remote PR %s (%s): remote head branch %q does not match tracked head branch %q", key, prURL, view.HeadRefName, pr.Branch)
+				}
+				if pr.Status != PRStatusOpened {
+					pr.Status = PRStatusOpened
+					pr.PendingCreateSHA = ""
+					pr.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
+					ckpt.PRs[key] = pr
+					changed = true
+				}
+				if strings.TrimSpace(pr.PendingUpdateSHA) != "" {
+					if recErr := reconcilePendingUpdateLease(ctx, key, &pr, targetPathByID, nowFn); recErr != nil {
+						return recErr
+					}
+					ckpt.PRs[key] = pr
+					changed = true
+				}
+			case "MERGED":
+				if strings.TrimSpace(pr.PendingUpdateSHA) != "" {
+					if recErr := reconcilePendingUpdateLease(ctx, key, &pr, targetPathByID, nowFn); recErr != nil {
+						return recErr
+					}
+					pr.Status = PRStatusMerged
+					ckpt.PRs[key] = pr
+					changed = true
+				} else if pr.Status != PRStatusMerged {
+					pr.Status = PRStatusMerged
+					pr.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
+					ckpt.PRs[key] = pr
+					changed = true
+				}
+			case "CLOSED":
+				if strings.TrimSpace(pr.PendingUpdateSHA) != "" {
+					if recErr := reconcilePendingUpdateLease(ctx, key, &pr, targetPathByID, nowFn); recErr != nil {
+						return recErr
+					}
+					pr.Status = PRStatusClosed
+					ckpt.PRs[key] = pr
+					changed = true
+				} else if pr.Status != PRStatusClosed {
+					pr.Status = PRStatusClosed
+					pr.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
+					ckpt.PRs[key] = pr
+					changed = true
+				}
+			default:
+				return fmt.Errorf("reconcile remote PR state for %s (%s): unexpected state %q", key, prURL, view.State)
+			}
 		}
-		switch view.State {
-		case "OPEN":
-			if pr.BaseBranch != "" && view.BaseRefName != pr.BaseBranch {
-				return fmt.Errorf("reconcile remote PR %s (%s): remote base branch %q does not match tracked base branch %q (PR retargeted on GitHub)", key, prURL, view.BaseRefName, pr.BaseBranch)
+
+		// Reconcile historical replaced PRs so reopening an older PR after closing or merging
+		// its replacement still consumes --max-open-prs capacity (or fails closed on conflict).
+		if len(pr.HistoricalPRs) > 0 {
+			var reopenedHist *HistoricalPR
+			var reopenedView remotePRView
+			for i := range pr.HistoricalPRs {
+				hist := pr.HistoricalPRs[i]
+				hURL := strings.TrimSpace(hist.URL)
+				if hURL == "" || hURL == strings.TrimSpace(pr.PRURL) {
+					continue
+				}
+				hView, hErr := queryRemotePRView(ctx, workDir, hURL)
+				if hErr != nil {
+					return fmt.Errorf("reconcile historical PR state for %s (%s): %w", key, hURL, hErr)
+				}
+				if hView.State != "OPEN" {
+					continue
+				}
+				if hist.BaseBranch != "" && hView.BaseRefName != hist.BaseBranch {
+					return fmt.Errorf("reconcile historical PR %s (%s): remote base branch %q does not match tracked base branch %q (PR retargeted on GitHub)", key, hURL, hView.BaseRefName, hist.BaseBranch)
+				}
+				if pr.Branch != "" && hView.HeadRefName != pr.Branch {
+					return fmt.Errorf("reconcile historical PR %s (%s): remote head branch %q does not match tracked head branch %q", key, hURL, hView.HeadRefName, pr.Branch)
+				}
+				if pr.Status == PRStatusOpened {
+					return fmt.Errorf("reconcile historical PR %s: prior PR %s (%s) was reopened while current PR %s (%s) is still OPEN on GitHub; resolve conflicting PRs before retrying",
+						key, hURL, hView.BaseRefName, pr.PRURL, pr.BaseBranch)
+				}
+				if pr.Status == PRStatusMerged {
+					return fmt.Errorf("reconcile historical PR %s: prior PR %s (%s) was reopened after replacement PR %s (%s) was MERGED on GitHub; resolve conflicting PRs before retrying",
+						key, hURL, hView.BaseRefName, pr.PRURL, pr.BaseBranch)
+				}
+				if reopenedHist != nil {
+					return fmt.Errorf("reconcile historical PR %s: multiple prior PRs (%s and %s) were reopened on GitHub; resolve conflicting PRs before retrying",
+						key, reopenedHist.URL, hURL)
+				}
+				hCopy := hist
+				reopenedHist = &hCopy
+				reopenedView = hView
 			}
-			if pr.Branch != "" && view.HeadRefName != pr.Branch {
-				return fmt.Errorf("reconcile remote PR %s (%s): remote head branch %q does not match tracked head branch %q", key, prURL, view.HeadRefName, pr.Branch)
-			}
-			if pr.Status != PRStatusOpened {
+			if reopenedHist != nil {
+				var extraHist []HistoricalPR
+				if oldURL := strings.TrimSpace(pr.PRURL); oldURL != "" && oldURL != reopenedHist.URL {
+					extraHist = append(extraHist, HistoricalPR{
+						URL:        oldURL,
+						BaseBranch: strings.TrimSpace(pr.BaseBranch),
+					})
+				}
+				pr.HistoricalPRs = mergeHistoricalPRs(pr.HistoricalPRs, extraHist, reopenedHist.URL)
+				pr.PRURL = reopenedHist.URL
+				if reopenedHist.BaseBranch != "" {
+					pr.BaseBranch = reopenedHist.BaseBranch
+				} else if reopenedView.BaseRefName != "" {
+					pr.BaseBranch = reopenedView.BaseRefName
+				}
+				if n, ok := parsePRNumber(pr.PRURL); ok && n > pr.LastRemotePRNum {
+					pr.LastRemotePRNum = n
+				}
 				pr.Status = PRStatusOpened
 				pr.PendingCreateSHA = ""
+				pr.VerifiedTreeSHA = ""
+				pr.StepScopeDigest = ""
+				pr.VerifiedInputs = nil
 				pr.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 				ckpt.PRs[key] = pr
 				changed = true
 			}
-			if strings.TrimSpace(pr.PendingUpdateSHA) != "" {
-				if recErr := reconcilePendingUpdateLease(ctx, key, &pr, targetPathByID, nowFn); recErr != nil {
-					return recErr
-				}
-				ckpt.PRs[key] = pr
-				changed = true
-			}
-		case "MERGED":
-			if strings.TrimSpace(pr.PendingUpdateSHA) != "" {
-				if recErr := reconcilePendingUpdateLease(ctx, key, &pr, targetPathByID, nowFn); recErr != nil {
-					return recErr
-				}
-				pr.Status = PRStatusMerged
-				ckpt.PRs[key] = pr
-				changed = true
-			} else if pr.Status != PRStatusMerged {
-				pr.Status = PRStatusMerged
-				pr.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
-				ckpt.PRs[key] = pr
-				changed = true
-			}
-		case "CLOSED":
-			if strings.TrimSpace(pr.PendingUpdateSHA) != "" {
-				if recErr := reconcilePendingUpdateLease(ctx, key, &pr, targetPathByID, nowFn); recErr != nil {
-					return recErr
-				}
-				pr.Status = PRStatusClosed
-				ckpt.PRs[key] = pr
-				changed = true
-			} else if pr.Status != PRStatusClosed {
-				pr.Status = PRStatusClosed
-				pr.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
-				ckpt.PRs[key] = pr
-				changed = true
-			}
-		default:
-			return fmt.Errorf("reconcile remote PR state for %s (%s): unexpected state %q", key, prURL, view.State)
 		}
 	}
 	if changed {
@@ -2505,7 +2611,7 @@ func buildAndWriteEstateRollup(absStateDir string, ckpt *Checkpoint, activeIDs m
 	cbomRels := make([]string, 0, len(ckpt.Repos))
 	seenRel := map[string]bool{}
 
-	appendConfinedCBOM := func(rawRel string) error {
+	appendConfinedCBOM := func(rawRel, wantSHA256 string) error {
 		if rawRel == "" {
 			return nil
 		}
@@ -2523,6 +2629,9 @@ func buildAndWriteEstateRollup(absStateDir string, ckpt *Checkpoint, activeIDs m
 		if readErr != nil {
 			return fmt.Errorf("read confined fleet CBOM %s: %w", cleanRel, readErr)
 		}
+		if want := strings.TrimSpace(wantSHA256); want != "" && sha256HexBytes(data) != want {
+			return fmt.Errorf("confined fleet CBOM %s digest mismatch (expected %s; artifact changed outside checkpoint)", cleanRel, want)
+		}
 		seenRel[cleanRel] = true
 		cbomRels = append(cbomRels, cleanRel)
 		docs = append(docs, rollup.Document{
@@ -2537,12 +2646,12 @@ func buildAndWriteEstateRollup(absStateDir string, ckpt *Checkpoint, activeIDs m
 			continue
 		}
 		if rc.Scan != nil {
-			if err := appendConfinedCBOM(rc.Scan.CBOMPath); err != nil {
+			if err := appendConfinedCBOM(rc.Scan.CBOMPath, rc.Scan.CBOMSHA256); err != nil {
 				return err
 			}
 		}
 		if rc.Probe != nil {
-			if err := appendConfinedCBOM(rc.Probe.CBOMPath); err != nil {
+			if err := appendConfinedCBOM(rc.Probe.CBOMPath, rc.Probe.CBOMSHA256); err != nil {
 				return err
 			}
 		}
@@ -3386,6 +3495,41 @@ func verifyPendingCheckoutIdentity(ctx context.Context, pendingRepoDir, wantOrig
 		return "", fmt.Errorf("repository checkout %q has no origin remote matching pushed commit %s; cannot safely verify pending PR creation", pendingRepoDir, gitutil.ShortSHA(originCommitSHA))
 	}
 	return gotOriginURL, nil
+}
+
+func matchTrackedPriorPR(candURL, candBase, priorClosedURL, priorClosedBase string, historical []HistoricalPR) (matched bool, baseMismatch bool, expectedBase string) {
+	u := strings.TrimSpace(candURL)
+	if u == "" {
+		return false, false, ""
+	}
+	if priorClosedURL != "" && u == priorClosedURL {
+		if priorClosedBase != "" && candBase != priorClosedBase {
+			return true, true, priorClosedBase
+		}
+		return true, false, priorClosedBase
+	}
+	for _, h := range historical {
+		if strings.TrimSpace(h.URL) == u {
+			if h.BaseBranch != "" && candBase != h.BaseBranch {
+				return true, true, h.BaseBranch
+			}
+			return true, false, h.BaseBranch
+		}
+	}
+	return false, false, ""
+}
+
+func hasHistoricalPRURL(historical []HistoricalPR, candURL string) bool {
+	u := strings.TrimSpace(candURL)
+	if u == "" {
+		return false
+	}
+	for _, h := range historical {
+		if strings.TrimSpace(h.URL) == u {
+			return true
+		}
+	}
+	return false
 }
 
 func persistPendingPushedPR(

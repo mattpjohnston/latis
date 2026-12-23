@@ -1195,6 +1195,23 @@
        pr_opened
        (upsert_effective_status prev_existed same_branch prev_status req_status)))
 
+; Models historical PR reopen reconciliation after successful replacement:
+; - when replacement PR is CLOSED and a historical PR is reopened OPEN, reconciled status MUST be pr_opened;
+; - when replacement PR is OPEN or MERGED and a historical PR is reopened OPEN, reconciliation MUST fail closed (conflict).
+(define-fun historical_pr_conflict
+  ((has_historical_pr Bool) (replacement_state RemotePRState) (historical_state RemotePRState)) Bool
+  (and has_historical_pr
+       (= historical_state remote_open)
+       (or (= replacement_state remote_open) (= replacement_state remote_merged))))
+
+(define-fun historical_pr_reconciled_status
+  ((has_historical_pr Bool) (replacement_state RemotePRState) (historical_state RemotePRState)) FleetPRStatus
+  (ite (historical_pr_conflict has_historical_pr replacement_state historical_state)
+       pr_opened
+       (ite (and has_historical_pr (= replacement_state remote_closed) (= historical_state remote_open))
+            pr_opened
+            (reconcile_pr_status pr_opened true replacement_state))))
+
 ; Models internal/fleet/checkpoint.go:UpsertPR origin compatibility and remote metadata inheritance:
 ; - overwriting an opened same-branch PR across incompatible origins is rejected (preserving prev);
 ; - remote metadata (PRURL, OriginCommitSHA) is NEVER inherited across incompatible origins;
@@ -1391,6 +1408,12 @@
   (cross_base_pending_conflict true pending_adopted_closed remote_open))
 (define-fun cross_base_conflict_closed_reopened_status () FleetPRStatus
   (cross_base_pending_reconciled_status true pending_adopted_closed remote_open))
+(define-fun replaced_closed_hist_reopened_status () FleetPRStatus
+  (historical_pr_reconciled_status true remote_closed remote_open))
+(define-fun replaced_open_hist_reopened_conflict () Bool
+  (historical_pr_conflict true remote_open remote_open))
+(define-fun replaced_merged_hist_reopened_conflict () Bool
+  (historical_pr_conflict true remote_merged remote_open))
 
 ; Two-step same-branch sequence: opened -> local_branch -> opened.
 (define-fun step1_status () FleetPRStatus
@@ -1450,6 +1473,11 @@
     cross_base_absent_has_url
     cross_base_conflict_closed_reopened
     (= cross_base_conflict_closed_reopened_status pr_opened)
+    ; After successful replacement, closing replacement PR #2 and reopening historical PR #1 restores pr_opened,
+    ; while reopening #1 alongside an OPEN or MERGED #2 fails closed with conflict.
+    (= replaced_closed_hist_reopened_status pr_opened)
+    replaced_open_hist_reopened_conflict
+    replaced_merged_hist_reopened_conflict
     ; Local-only and gate-satisfied runs preserve pending creation SHA, closed PR URL,
     ; same-head origin lease/identity (even across base switches), and reconciled status + tracked base branch on conflicting updates.
     (=> (and prev_existed prev_has_pending)
@@ -1557,17 +1585,24 @@
 (define-fun repo1_opened_or_pending () Bool
   (and run2_can_exec open_prs_mode (not already_opened) (or action_opens_pr repo1_ambiguous_pending)))
 
+(define-fun after_repo1_used_repos () Int
+  (fleet_next_used_repos run2_can_exec 0 false))
+
+(define-fun after_repo1_used_steps () Int
+  (fleet_next_used_steps run2_can_exec 0 is_plan_step))
+
 (define-fun after_repo1_budget_prs () Int
   (ite repo1_opened_or_pending (+ reconciled_opened 1) reconciled_opened))
 
 (define-fun after_repo1_run_usage () Int
   (ite repo1_opened_or_pending 1 0))
 
-; Subsequent repo in the same run checks CountActiveBudgetPRs (including pending creations) and run usage.
+; Subsequent repo in the same run checks CountActiveBudgetPRs (including pending creations),
+; run usage, and actual repos/steps consumed by repo 1 (gate actions consume 0 steps).
 (define-fun repo2_can_open_new () Bool
   (and migrate_mode open_prs_mode
-       (fleet_can_execute_action max_repos 1 false
-                                 max_steps 1
+       (fleet_can_execute_action max_repos after_repo1_used_repos false
+                                 max_steps after_repo1_used_steps
                                  max_open_prs after_repo1_budget_prs after_repo1_run_usage
                                  fleet_max_wave repo_wave step_wave
                                  true true false)))
@@ -1593,6 +1628,15 @@
     (=> (and (= max_open_prs 1) (= reconciled_opened 0)
              run2_can_exec open_prs_mode (not already_opened) repo1_ambiguous_pending)
         (not repo2_can_open_new))
+    ; A failed/pending gate action on repo 1 (is_plan_step = false) charges 1 repo and 1 PR reservation
+    ; while consuming 0 plan steps, so under max_steps=1 and max_open_prs=2 repo 2 can still run 1 in-wave plan step.
+    (=> (and (= max_repos 0) (= max_steps 1) (= max_open_prs 2) (= reconciled_opened 0)
+             (<= step_wave (fleet_effective_max_wave fleet_max_wave repo_wave))
+             (not is_plan_step) run2_can_exec open_prs_mode (not already_opened) repo1_ambiguous_pending)
+        (and (= after_repo1_used_repos 1)
+             (= after_repo1_used_steps 0)
+             (= after_repo1_budget_prs 1)
+             repo2_can_open_new))
     ; Across runs (even with resume_flag = false), cumulative and per-run max_open_prs are respected.
     (=> (and has_existing_ckpt (> max_open_prs 0) (<= reconciled_opened max_open_prs))
         (<= after_repo1_budget_prs max_open_prs))

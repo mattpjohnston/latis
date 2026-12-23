@@ -263,6 +263,17 @@ func (c *Checkpoint) ValidateInvariants() error {
 		if pr.Status == PRStatusOpened && strings.TrimSpace(pr.PRURL) == "" {
 			return fmt.Errorf("fleet checkpoint PR %q: status=opened requires non-empty pr_url", key)
 		}
+		for i, hist := range pr.HistoricalPRs {
+			u := strings.TrimSpace(hist.URL)
+			if u == "" || u != hist.URL || strings.ContainsAny(u, " \t\r\n") {
+				return fmt.Errorf("fleet checkpoint PR %q: historical_prs[%d] has invalid url %q", key, i, hist.URL)
+			}
+			if hist.BaseBranch != "" {
+				if err := validateBranchName(hist.BaseBranch); err != nil {
+					return fmt.Errorf("fleet checkpoint PR %q: historical_prs[%d] base_branch: %w", key, i, err)
+				}
+			}
+		}
 	}
 	return nil
 }

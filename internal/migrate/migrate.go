@@ -550,6 +550,14 @@ func executeStep(
 		_ = os.RemoveAll(wtParent)
 	}()
 
+	if snap.priorStepSHA != "" && snap.priorStepSHA != baseSHA && !gitIsAncestor(ctx, opts.RepoRoot, snap.priorStepSHA, baseSHA) {
+		preservedRef, presErr := gitSavePreservedRefChecked(ctx, opts.RepoRoot, step.Branch, snap.priorStepSHA)
+		if presErr != nil {
+			return failStepSetup("git-worktree", fmt.Sprintf("preserve existing branch %s (%s): %v", step.Branch, gitutil.ShortSHA(snap.priorStepSHA), presErr))
+		}
+		logProgress(opts.Progress, "latis migrate: preserved prior %s commit %s at %s", step.Branch, gitutil.ShortSHA(snap.priorStepSHA), preservedRef)
+	}
+
 	if err := gitAddWorktree(ctx, opts.RepoRoot, wtDir, step.Branch, step.BaseBranch); err != nil {
 		return failStepSetup("git-worktree", err.Error())
 	}
@@ -807,6 +815,20 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 		gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
 		_ = os.RemoveAll(wtParent)
 	}()
+
+	if priorSHA != "" {
+		gateBaseRefSHA, baseRevErr := gitRevParse(ctx, opts.RepoRoot, opts.BaseBranch)
+		if baseRevErr != nil {
+			return fmt.Errorf("resolve gate base branch %s: %w", opts.BaseBranch, baseRevErr)
+		}
+		if priorSHA != gateBaseRefSHA && !gitIsAncestor(ctx, opts.RepoRoot, priorSHA, gateBaseRefSHA) {
+			preservedRef, presErr := gitSavePreservedRefChecked(ctx, opts.RepoRoot, gateBranch, priorSHA)
+			if presErr != nil {
+				return fmt.Errorf("preserve existing gate branch %s (%s): %w", gateBranch, gitutil.ShortSHA(priorSHA), presErr)
+			}
+			logProgress(opts.Progress, "latis migrate: preserved prior %s commit %s at %s", gateBranch, gitutil.ShortSHA(priorSHA), preservedRef)
+		}
+	}
 
 	if addErr := gitAddWorktree(ctx, opts.RepoRoot, wtDir, gateBranch, opts.BaseBranch); addErr != nil {
 		return fmt.Errorf("create worktree for %s: %w", gateBranch, addErr)

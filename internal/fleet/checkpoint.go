@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -555,17 +556,31 @@ func (c *Checkpoint) CanSkipRepo(repoID, stateDir string, key RepoResumeKey, mig
 	if key.HeadSHA == "" || prev.HeadSHA == "" || prev.HeadSHA != key.HeadSHA {
 		return false
 	}
-	if prev.Scan == nil || prev.Scan.CBOMPath == "" {
+	if prev.Scan == nil || prev.Scan.CBOMPath == "" || prev.Scan.SARIFPath == "" {
 		return false
 	}
-	if !confinedArtifactExists(stateDir, prev.Scan.CBOMPath) {
+	if !confinedArtifactMatchesDigest(stateDir, prev.Scan.CBOMPath, prev.Scan.CBOMSHA256) {
+		return false
+	}
+	if !confinedArtifactMatchesDigest(stateDir, prev.Scan.SARIFPath, prev.Scan.SARIFSHA256) {
 		return false
 	}
 	if key.DiscoverEndpoints && prev.Probe == nil {
 		return false
 	}
-	if prev.Probe != nil && prev.Probe.CBOMPath != "" && !confinedArtifactExists(stateDir, prev.Probe.CBOMPath) {
-		return false
+	if prev.Probe != nil {
+		if prev.Probe.CBOMPath != "" {
+			if !confinedArtifactMatchesDigest(stateDir, prev.Probe.CBOMPath, prev.Probe.CBOMSHA256) {
+				return false
+			}
+			if prev.Probe.SARIFPath == "" || !confinedArtifactMatchesDigest(stateDir, prev.Probe.SARIFPath, prev.Probe.SARIFSHA256) {
+				return false
+			}
+		} else if prev.Probe.SARIFPath != "" {
+			if !confinedArtifactMatchesDigest(stateDir, prev.Probe.SARIFPath, prev.Probe.SARIFSHA256) {
+				return false
+			}
+		}
 	}
 	if migrateEnabled && prev.PlanSteps > 0 && prev.Migrate == nil {
 		return false
@@ -573,10 +588,24 @@ func (c *Checkpoint) CanSkipRepo(repoID, stateDir string, key RepoResumeKey, mig
 	if migrateEnabled && prev.Migrate != nil && prev.Migrate.DryRun {
 		return false
 	}
+	if prev.Migrate != nil && prev.Migrate.ReportPath != "" {
+		if !confinedArtifactMatchesDigest(stateDir, prev.Migrate.ReportPath, prev.Migrate.ReportSHA256) {
+			return false
+		}
+	}
 	return true
 }
 
-func confinedArtifactExists(stateDir, relPath string) bool {
+func sha256HexBytes(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func confinedArtifactMatchesDigest(stateDir, relPath, wantSHA256 string) bool {
+	want := strings.TrimSpace(wantSHA256)
+	if want == "" {
+		return false
+	}
 	cleanRel, err := validateArtifactRelPath(relPath)
 	if err != nil {
 		return false
@@ -589,8 +618,58 @@ func confinedArtifactExists(stateDir, relPath string) bool {
 	if dirErr := validateIntermediateDirsNoFollow(root, cleanRel); dirErr != nil {
 		return false
 	}
-	info, err := root.Lstat(cleanRel)
-	return err == nil && info.Mode().IsRegular()
+	lstatInfo, err := root.Lstat(cleanRel)
+	if err != nil || !lstatInfo.Mode().IsRegular() {
+		return false
+	}
+	f, err := root.Open(cleanRel)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	fInfo, err := f.Stat()
+	if err != nil || !fInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, fInfo) {
+		return false
+	}
+	h := sha256.New()
+	if _, copyErr := io.Copy(h, f); copyErr != nil {
+		return false
+	}
+	return hex.EncodeToString(h.Sum(nil)) == want
+}
+
+func mergeHistoricalPRs(existing []HistoricalPR, extra []HistoricalPR, activeURL string) []HistoricalPR {
+	active := strings.TrimSpace(activeURL)
+	byURL := make(map[string]string, len(existing)+len(extra))
+	add := func(h HistoricalPR) {
+		u := strings.TrimSpace(h.URL)
+		if u == "" || u == active {
+			return
+		}
+		b := strings.TrimSpace(h.BaseBranch)
+		if cur, ok := byURL[u]; !ok || (cur == "" && b != "") {
+			byURL[u] = b
+		}
+	}
+	for _, h := range existing {
+		add(h)
+	}
+	for _, h := range extra {
+		add(h)
+	}
+	if len(byURL) == 0 {
+		return nil
+	}
+	urls := make([]string, 0, len(byURL))
+	for u := range byURL {
+		urls = append(urls, u)
+	}
+	sort.Strings(urls)
+	out := make([]HistoricalPR, 0, len(urls))
+	for _, u := range urls {
+		out = append(out, HistoricalPR{URL: u, BaseBranch: byURL[u]})
+	}
+	return out
 }
 
 // UpsertPR records or updates a centrally tracked PR/branch keyed by (repo_id, step_id).
@@ -708,7 +787,24 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 				pr.Status = PRStatusOpened
 			}
 		}
+		if headMatches && originMatches {
+			var extraHist []HistoricalPR
+			if prevURL := strings.TrimSpace(prev.PRURL); prevURL != "" && prevURL != strings.TrimSpace(pr.PRURL) {
+				extraHist = append(extraHist, HistoricalPR{
+					URL:        prevURL,
+					BaseBranch: strings.TrimSpace(prev.BaseBranch),
+				})
+			}
+			if priorURL := strings.TrimSpace(prev.PriorClosedPRURL); priorURL != "" && priorURL != strings.TrimSpace(pr.PRURL) {
+				extraHist = append(extraHist, HistoricalPR{
+					URL:        priorURL,
+					BaseBranch: strings.TrimSpace(prev.PriorClosedBaseBranch),
+				})
+			}
+			pr.HistoricalPRs = mergeHistoricalPRs(prev.HistoricalPRs, append(extraHist, pr.HistoricalPRs...), pr.PRURL)
+		}
 	}
+	pr.HistoricalPRs = mergeHistoricalPRs(pr.HistoricalPRs, nil, pr.PRURL)
 	if pr.Status == PRStatusOpened {
 		pr.PendingCreateSHA = ""
 		pr.PriorClosedPRURL = ""

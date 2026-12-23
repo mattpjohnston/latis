@@ -133,7 +133,9 @@ type ScanSummary struct {
 	AuditSkipped   int    `json:"audit_skipped,omitempty"`
 	AssetsCount    int    `json:"assets_count"`
 	CBOMPath       string `json:"cbom_path,omitempty"`
+	CBOMSHA256     string `json:"cbom_sha256,omitempty"`
 	SARIFPath      string `json:"sarif_path,omitempty"`
+	SARIFSHA256    string `json:"sarif_sha256,omitempty"`
 }
 
 // ProbeSummary records endpoint discovery and optional live probe results for one repository.
@@ -144,7 +146,9 @@ type ProbeSummary struct {
 	Unreachable         int    `json:"unreachable,omitempty"`
 	DriftFindings       int    `json:"drift_findings,omitempty"`
 	CBOMPath            string `json:"cbom_path,omitempty"`
+	CBOMSHA256          string `json:"cbom_sha256,omitempty"`
 	SARIFPath           string `json:"sarif_path,omitempty"`
+	SARIFSHA256         string `json:"sarif_sha256,omitempty"`
 }
 
 // MigrateSummary records bounded remediation metrics for one repository.
@@ -159,6 +163,7 @@ type MigrateSummary struct {
 	StepsFailed   int    `json:"steps_failed,omitempty"`
 	StepsSkipped  int    `json:"steps_skipped,omitempty"`
 	ReportPath    string `json:"report_path,omitempty"`
+	ReportSHA256  string `json:"report_sha256,omitempty"`
 }
 
 // MigrationInputKey captures the exact committed git, policy, tool, option, target, and
@@ -230,6 +235,13 @@ type RepoCheckpoint struct {
 	UpdatedAt        string            `json:"updated_at"`
 }
 
+// HistoricalPR retains the identity of a prior PR URL and base branch replaced on the
+// same repository and head branch so reopening an older PR still counts against --max-open-prs.
+type HistoricalPR struct {
+	URL        string `json:"url"`
+	BaseBranch string `json:"base_branch,omitempty"`
+}
+
 // TrackedPR records one verified remediation branch or pull request tracked centrally across the fleet.
 type TrackedPR struct {
 	Key                   string             `json:"key"`
@@ -249,6 +261,7 @@ type TrackedPR struct {
 	PendingUpdateSHA      string             `json:"pending_update_sha,omitempty"`
 	PriorClosedPRURL      string             `json:"prior_closed_pr_url,omitempty"`
 	PriorClosedBaseBranch string             `json:"prior_closed_base_branch,omitempty"`
+	HistoricalPRs         []HistoricalPR     `json:"historical_prs,omitempty"`
 	LastRemotePRNum       int                `json:"last_remote_pr_num,omitempty"`
 	VerifiedTreeSHA       string             `json:"verified_tree_sha,omitempty"`
 	StepScopeDigest       string             `json:"step_scope_digest,omitempty"`

@@ -382,6 +382,81 @@ func TestFleetResumeInvalidatesOnTargetsAndOptionChanges(t *testing.T) {
 			t.Fatalf("enabling --probe-live on --resume must not skip from cache: %+v", rc2)
 		}
 	})
+
+	t.Run("interrupted_artifact_overwrite_or_missing_sarif_invalidates_cache", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		repo := initGitRepo(t, filepath.Join(root, "art-svc"), map[string]string{
+			"nginx/site.conf": rsWeakNginx,
+		})
+
+		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			PolicyName: string(policy.ProfileNSAHybrid2026),
+			Now:        fixedClock(1),
+		})
+		if err != nil {
+			t.Fatalf("pass 1: %v", err)
+		}
+		rc1 := findRepoCheckpoint(t, rep1.Repos, "art-svc")
+		if rc1.Scan == nil || rc1.Scan.CBOMSHA256 == "" || rc1.Scan.SARIFSHA256 == "" {
+			t.Fatalf("pass 1 must persist CBOM and SARIF digests, got %+v", rc1.Scan)
+		}
+		origCBOM, err := os.ReadFile(filepath.Join(stateDir, rc1.Scan.CBOMPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate an interrupted run with a different policy that overwrote the CBOM on disk
+		// before saving checkpoint.json; resuming Policy A MUST NOT accept the replaced CBOM!
+		if writeErr := os.WriteFile(filepath.Join(stateDir, rc1.Scan.CBOMPath), []byte(`{"bomFormat":"CycloneDX","specVersion":"1.6","components":[]}`+"\n"), 0o600); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Resume:     true,
+			PolicyName: string(policy.ProfileNSAHybrid2026),
+			Now:        fixedClock(2),
+		})
+		if err != nil {
+			t.Fatalf("pass 2: %v", err)
+		}
+		rc2 := findRepoCheckpoint(t, rep2.Repos, "art-svc")
+		if rc2.ResumedFromCache {
+			t.Fatalf("overwritten CBOM artifact must invalidate cache hit, got %+v", rc2)
+		}
+		restoredCBOM, err := os.ReadFile(filepath.Join(stateDir, rc2.Scan.CBOMPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(restoredCBOM) != string(origCBOM) {
+			t.Fatalf("expected Policy A CBOM to be restored after cache invalidation")
+		}
+
+		// Removing SARIF while leaving CBOM intact MUST also invalidate cache and regenerate SARIF!
+		sarifAbs := filepath.Join(stateDir, rc2.Scan.SARIFPath)
+		if rmErr := os.Remove(sarifAbs); rmErr != nil {
+			t.Fatal(rmErr)
+		}
+		rep3, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Resume:     true,
+			PolicyName: string(policy.ProfileNSAHybrid2026),
+			Now:        fixedClock(3),
+		})
+		if err != nil {
+			t.Fatalf("pass 3: %v", err)
+		}
+		if rc3 := findRepoCheckpoint(t, rep3.Repos, "art-svc"); rc3.ResumedFromCache {
+			t.Fatalf("missing SARIF artifact must invalidate cache hit, got %+v", rc3)
+		}
+		if _, statErr := os.Stat(sarifAbs); statErr != nil {
+			t.Fatalf("expected SARIF artifact regenerated after cache invalidation: %v", statErr)
+		}
+	})
 }
 
 // F3: --resume must invalidate cached repo scans when the Latis tool version changes
@@ -654,6 +729,9 @@ func TestFleetResumeReverifiesResetRemediationBranch(t *testing.T) {
 		if len(rep2.PRs) != 1 || rep2.PRs[0].CommitSHA != branchNow {
 			t.Fatalf("expected tracked PR commit %s, got %+v", branchNow, rep2.PRs)
 		}
+		if preserved := mustGit(t, repo, "for-each-ref", "--format=%(refname)", "refs/latis/preserved"); preserved != "" {
+			t.Fatalf("reset-to-base branch must not create bogus preservation refs, got:\n%s", preserved)
+		}
 	})
 
 	t.Run("completed_repo_opened_pr_branch_reset", func(t *testing.T) {
@@ -767,6 +845,62 @@ func TestFleetResumeReverifiesResetRemediationBranch(t *testing.T) {
 		}
 		if parent := mustGit(t, repo, "rev-parse", "pqc/w2-tls-proxy^"); parent != w1 {
 			t.Fatalf("w2 stacked on %s, want re-verified w1 %s", parent, w1)
+		}
+	})
+
+	t.Run("unpushed_developer_commit_preserved_under_latis_preserved_ref", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		repo := initGitRepo(t, filepath.Join(root, "dev-svc"), map[string]string{
+			"nginx/site.conf": rsWeakNginx,
+		})
+		calls := 0
+		runner := funcRunner{
+			name: "preserve-fixer",
+			fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+				calls++
+				writeRepoFile(t, req.RepoRoot, "nginx/site.conf", rsFixedNginx)
+				return migrate.AgentResponse{Output: "fixed"}, nil
+			},
+		}
+
+		opts := fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Migrate:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(1),
+		}
+		if rep1, err := fleet.Run(t.Context(), opts); err != nil || rep1.HasFailures() {
+			t.Fatalf("pass 1 failed: err=%v rep=%+v", err, rep1)
+		}
+
+		// Developer checks out the verified remediation branch, adds an unpushed commit, and returns to main.
+		mustGit(t, repo, "checkout", "-q", "pqc/w2-tls-proxy")
+		writeRepoFile(t, repo, "REVIEW_NOTE.txt", "important developer note\n")
+		mustGit(t, repo, "add", "REVIEW_NOTE.txt")
+		mustGit(t, repo, "commit", "-qm", "unpushed developer tweak")
+		devSHA := mustGit(t, repo, "rev-parse", "HEAD")
+		mustGit(t, repo, "checkout", "-q", "main")
+
+		// Pass 2 invalidates verification because branch SHA drifted, re-verifies the branch,
+		// AND preserves the developer's unpushed commit under refs/latis/preserved/<branch>-<shortSHA>.
+		opts.Resume = true
+		opts.Now = fixedClock(2)
+		rep2, err := fleet.Run(t.Context(), opts)
+		if err != nil || rep2.HasFailures() {
+			t.Fatalf("pass 2 failed: err=%v rep=%+v", err, rep2)
+		}
+		if rc2 := findRepoCheckpoint(t, rep2.Repos, "dev-svc"); rc2.ResumedFromCache || calls != 2 {
+			t.Fatalf("expected reverification on drifted branch, got cached=%v calls=%d", rc2.ResumedFromCache, calls)
+		}
+		preservedRef := "refs/latis/preserved/pqc/w2-tls-proxy-" + devSHA[:12]
+		if gotPreserved := mustGit(t, repo, "rev-parse", "--verify", preservedRef); gotPreserved != devSHA {
+			t.Fatalf("expected %s to point at developer commit %s, got %s", preservedRef, devSHA, gotPreserved)
+		}
+		if gotNote := mustGit(t, repo, "show", preservedRef+":REVIEW_NOTE.txt"); gotNote != "important developer note" {
+			t.Fatalf("expected preserved commit file content, got %q", gotNote)
 		}
 	})
 }

@@ -4452,6 +4452,134 @@ func TestFleetRemoteLifecycleAndBaseIntegrityGuards(t *testing.T) {
 			t.Fatalf("expected RepoCompleted on clean CRLF checkout, got %+v", rep.Repos)
 		}
 	})
+
+	t.Run("reopening_historical_pr_after_successful_replacement_consumes_budget_and_blocks_conflict", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		prsFile, _ := installStatefulGH(t, root)
+		repoA := initGitRepo(t, filepath.Join(root, "a-svc"), map[string]string{
+			"nginx/site.conf": rsWeakNginx,
+		})
+		_ = initOriginRemote(t, repoA)
+		repoB := initGitRepo(t, filepath.Join(root, "b-svc"), map[string]string{
+			"nginx/site.conf": rsWeakNginx,
+		})
+		_ = initOriginRemote(t, repoB)
+
+		calls := 0
+		runner := fixAllNginxRunner("hist-pr-fixer", &calls, nil)
+
+		// Pass 1: Repo A opens PR #1 against main.
+		if rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repoA},
+			StateDir:   stateDir,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries: 1,
+			Runner:     runner,
+			Getenv:     gitDateGetenv("2026-12-16T01:00:00Z"),
+			Now:        fixedClock(1),
+		}); err != nil || rep1.HasFailures() || len(readStatefulPRLines(t, prsFile)) != 1 {
+			t.Fatalf("pass 1 failed: err=%v rep=%+v prs=%v", err, rep1, readStatefulPRLines(t, prsFile))
+		}
+
+		// Maintainer closes PR #1 and fleet creates replacement PR #2 against release.
+		setStatefulPRState(t, prsFile, 1, "CLOSED")
+		mustGit(t, repoA, "checkout", "-q", "-b", "release")
+		mustGit(t, repoA, "push", "-q", "-u", "origin", "release")
+		if rep2, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repoA},
+			StateDir:   stateDir,
+			BaseBranch: "release",
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries: 1,
+			Runner:     runner,
+			Getenv:     gitDateGetenv("2026-12-16T02:00:00Z"),
+			Now:        fixedClock(2),
+		}); err != nil || rep2.HasFailures() || len(readStatefulPRLines(t, prsFile)) != 2 {
+			t.Fatalf("pass 2 replacement PR #2 failed: err=%v rep=%+v prs=%v", err, rep2, readStatefulPRLines(t, prsFile))
+		}
+		ckpt2, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prA2 := ckpt2.PRs[fleet.PRKey("a-svc", "w2-tls-proxy")]
+		if prA2.PRURL != "https://github.com/example/fleet/pull/2" || len(prA2.HistoricalPRs) != 1 || prA2.HistoricalPRs[0].URL != "https://github.com/example/fleet/pull/1" {
+			t.Fatalf("expected PR #2 active with PR #1 retained in HistoricalPRs, got %+v", prA2)
+		}
+
+		// Subcase A: Reopening PR #1 while PR #2 is STILL OPEN must fail closed on conflict.
+		setStatefulPRState(t, prsFile, 1, "OPEN")
+		if _, recErr := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repoB},
+			StateDir:   stateDir,
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(3),
+		}); recErr == nil || !strings.Contains(recErr.Error(), "was reopened while current PR") {
+			t.Fatalf("expected conflict error when historical PR #1 and current PR #2 are both OPEN, got %v", recErr)
+		}
+
+		// Subcase B: Closing PR #2 while PR #1 remains OPEN must promote PR #1 back to opened,
+		// occupy MaxOpenPRs=1, and defer Repo B (never opening a 2nd concurrent PR!).
+		setStatefulPRState(t, prsFile, 2, "CLOSED")
+		rep4, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repoB},
+			StateDir:   stateDir,
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(4),
+		})
+		if err != nil || rep4.HasFailures() {
+			t.Fatalf("pass 4 failed: err=%v rep=%+v", err, rep4)
+		}
+		if rcB := findRepoCheckpoint(t, rep4.Repos, "b-svc"); rcB.Status != fleet.RepoBudgetDeferred {
+			t.Fatalf("repo B must be deferred when historical PR #1 reopened under MaxOpenPRs=1, got %+v", rcB)
+		}
+		if len(readStatefulPRLines(t, prsFile)) != 2 {
+			t.Fatalf("budget exceeded: expected still 2 total PRs, got %v", readStatefulPRLines(t, prsFile))
+		}
+		ckpt4, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prA4 := ckpt4.PRs[fleet.PRKey("a-svc", "w2-tls-proxy")]
+		if prA4.Status != fleet.PRStatusOpened || prA4.PRURL != "https://github.com/example/fleet/pull/1" || prA4.BaseBranch != "main" || ckpt4.CountActiveBudgetPRs() != 1 {
+			t.Fatalf("expected PR #1 restored as active opened PR on main, got %+v count=%d", prA4, ckpt4.CountActiveBudgetPRs())
+		}
+		if len(prA4.HistoricalPRs) != 1 || prA4.HistoricalPRs[0].URL != "https://github.com/example/fleet/pull/2" {
+			t.Fatalf("expected closed PR #2 retained in HistoricalPRs after promoting PR #1, got %+v", prA4.HistoricalPRs)
+		}
+
+		// Subcase C: Merging PR #1 while PR #2 is reopened must also fail closed on conflict.
+		setStatefulPRState(t, prsFile, 1, "MERGED")
+		setStatefulPRState(t, prsFile, 2, "OPEN")
+		if _, recErr := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repoB},
+			StateDir:   stateDir,
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(5),
+		}); recErr == nil || !strings.Contains(recErr.Error(), "was reopened after replacement PR") {
+			t.Fatalf("expected conflict error when historical PR #2 is reopened after PR #1 merged, got %v", recErr)
+		}
+	})
 }
 
 func TestFleetConcurrentRunsSerializeWithStateDirLock(t *testing.T) {

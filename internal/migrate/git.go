@@ -271,6 +271,27 @@ func gitSavePreservedRef(ctx context.Context, repoRoot, branch, sha string) stri
 	return uniqueRef
 }
 
+// gitSavePreservedRefChecked writes the collision-free preservation ref
+// refs/latis/preserved/<branch>-<shortSHA>, verifies it resolves to sha, and fails closed on error.
+func gitSavePreservedRefChecked(ctx context.Context, repoRoot, branch, sha string) (string, error) {
+	if branch == "" || sha == "" {
+		return "", nil
+	}
+	uniqueRef := "refs/latis/preserved/" + branch + "-" + gitutil.ShortSHA(sha)
+	if _, err := runGit(ctx, repoRoot, "update-ref", uniqueRef, sha); err != nil {
+		return "", err
+	}
+	gotSHA, revErr := gitRevParse(ctx, repoRoot, uniqueRef)
+	if revErr != nil {
+		return "", fmt.Errorf("verify preserved ref %s: %w", uniqueRef, revErr)
+	}
+	if gotSHA != sha {
+		return "", fmt.Errorf("verify preserved ref %s: got %q want %q", uniqueRef, gotSHA, sha)
+	}
+	_, _ = runGit(ctx, repoRoot, "update-ref", "refs/latis/preserved/"+branch, sha)
+	return uniqueRef, nil
+}
+
 func gitWorkingTreeMatchesCommit(ctx context.Context, repoRoot, sha string) bool {
 	if sha == "" {
 		return false
