@@ -1324,6 +1324,7 @@ func reconcileRemotePRStates(
 			var matchedOpen *remotePRView
 			var matchedTerminal *remotePRView
 			var ambiguousTerminal *remotePRView
+			var reopenedPrior *remotePRView
 			trackedURL := strings.TrimSpace(pr.PRURL)
 			priorClosedURL := strings.TrimSpace(pr.PriorClosedPRURL)
 			priorClosedBase := strings.TrimSpace(pr.PriorClosedBaseBranch)
@@ -1339,10 +1340,11 @@ func reconcileRemotePRStates(
 				}
 				if cand.State == "OPEN" {
 					// If this is the exact prior closed PR reopened on its own prior base while
-					// a cross-base replacement was pending, defer to absence restoration below
-					// (which immediately reconciles it via gh pr view) instead of flagging retargeting.
+					// a cross-base replacement was pending, record it so we fail closed if a
+					// replacement PR also exists, or restore it cleanly on confirmed absence.
 					if priorClosedURL != "" && cand.URL == priorClosedURL &&
 						(priorClosedBase == "" || cand.BaseRefName == priorClosedBase) {
+						reopenedPrior = cand
 						continue
 					}
 					if pr.BaseBranch != "" && cand.BaseRefName != pr.BaseBranch {
@@ -1382,6 +1384,14 @@ func reconcileRemotePRStates(
 						ambiguousTerminal = cand
 					}
 				}
+			}
+			if reopenedPrior != nil && (matchedOpen != nil || matchedTerminal != nil) {
+				repl := matchedOpen
+				if repl == nil {
+					repl = matchedTerminal
+				}
+				return fmt.Errorf("reconcile pending PR %s: prior PR %s (%s) was reopened while replacement PR %s (%s, state=%s) also exists; resolve conflicting PRs on GitHub before retrying",
+					key, reopenedPrior.URL, reopenedPrior.BaseRefName, repl.URL, repl.BaseRefName, repl.State)
 			}
 			if matchedOpen != nil {
 				if strings.TrimSpace(matchedOpen.URL) == "" {

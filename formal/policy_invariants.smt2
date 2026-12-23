@@ -1079,11 +1079,24 @@
       (and prev_has_origin_lease prev_has_url legacy_origin_matches)))
 
 ; Models internal/fleet/fleet.go:reconcileRemotePRStates cross-base pending restoration:
-; when a cross-base replacement attempt for a prior closed PR is confirmed absent, the prior
-; closed PR status, URL, and base are restored and immediately reconciled against remote_state.
+; - if the prior closed PR was reopened (remote_state = remote_open) AND a replacement PR also
+;   exists (adopted open/closed/merged), reconciliation fails closed preserving active budget
+;   (modeled as conflict_fail_closed = true, keeping reservation active instead of dropping to pr_closed);
+; - when confirmed absent, the prior closed PR status, URL, and base are restored and reconciled.
+(define-fun cross_base_pending_conflict
+  ((has_prior_closed_url Bool) (pending_outcome PendingReconcileOutcome)
+   (remote_state RemotePRState)) Bool
+  (and has_prior_closed_url
+       (= remote_state remote_open)
+       (or (= pending_outcome pending_adopted_open)
+           (= pending_outcome pending_adopted_closed)
+           (= pending_outcome pending_adopted_merged))))
+
 (define-fun cross_base_pending_reconciled_status
   ((has_prior_closed_url Bool) (pending_outcome PendingReconcileOutcome)
    (remote_state RemotePRState)) FleetPRStatus
+  (ite (cross_base_pending_conflict has_prior_closed_url pending_outcome remote_state)
+       pr_opened
   (ite (= pending_outcome pending_adopted_open)
        pr_opened
   (ite (= pending_outcome pending_adopted_closed)
@@ -1092,7 +1105,7 @@
        pr_merged
   (ite (and (= pending_outcome pending_confirmed_absent) has_prior_closed_url)
        (reconcile_pr_status pr_closed true remote_state)
-       pr_local_branch)))))
+       pr_local_branch))))))
 
 (define-fun cross_base_pending_reconciled_has_url
   ((has_prior_closed_url Bool) (pending_outcome PendingReconcileOutcome)) Bool
@@ -1374,6 +1387,10 @@
   (cross_base_pending_reconciled_status true pending_confirmed_absent remote_open))
 (define-fun cross_base_absent_has_url () Bool
   (cross_base_pending_reconciled_has_url true pending_confirmed_absent))
+(define-fun cross_base_conflict_closed_reopened () Bool
+  (cross_base_pending_conflict true pending_adopted_closed remote_open))
+(define-fun cross_base_conflict_closed_reopened_status () FleetPRStatus
+  (cross_base_pending_reconciled_status true pending_adopted_closed remote_open))
 
 ; Two-step same-branch sequence: opened -> local_branch -> opened.
 (define-fun step1_status () FleetPRStatus
@@ -1431,6 +1448,8 @@
     (= cross_base_absent_restored_closed pr_closed)
     (= cross_base_absent_reopened pr_opened)
     cross_base_absent_has_url
+    cross_base_conflict_closed_reopened
+    (= cross_base_conflict_closed_reopened_status pr_opened)
     ; Local-only and gate-satisfied runs preserve pending creation SHA, closed PR URL,
     ; same-head origin lease/identity (even across base switches), and reconciled status + tracked base branch on conflicting updates.
     (=> (and prev_existed prev_has_pending)

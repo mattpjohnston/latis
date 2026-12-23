@@ -2330,6 +2330,80 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 		}
 	})
 
+	t.Run("reopened_prior_pr_with_closed_replacement_fails_closed_preserving_budget", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		failAfterMarker := filepath.Join(t.TempDir(), "fail-after-create")
+		prsFile, _ := installStatefulGHWithFaults(t, root, "", failAfterMarker)
+		repoA := initGitRepo(t, filepath.Join(root, "a-svc"), map[string]string{"nginx/site.conf": rsWeakNginx})
+		repoB := initGitRepo(t, filepath.Join(root, "b-svc"), map[string]string{"nginx/site.conf": rsWeakNginx})
+		_ = initOriginRemote(t, repoA)
+		_ = initOriginRemote(t, repoB)
+
+		calls := 0
+		runner := fixAllNginxRunner("reopen-conflict-fixer", &calls, nil)
+		// Pass 1 opens PR #1 on main, then maintainer closes PR #1.
+		if rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repoA},
+			StateDir:   stateDir,
+			BaseBranch: "main",
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries: 1,
+			Runner:     runner,
+			Getenv:     gitDateGetenv("2026-12-14T12:00:00Z"),
+			Now:        fixedClock(1),
+		}); err != nil || rep1.HasFailures() {
+			t.Fatalf("pass 1 failed: err=%v rep=%+v", err, rep1)
+		}
+		setStatefulPRState(t, prsFile, 1, "CLOSED")
+		mustGit(t, repoA, "branch", "release", "main")
+		mustGit(t, repoA, "push", "-q", "origin", "release")
+
+		// Pass 2: replacement on release creates PR #2 on GitHub, then drops the response.
+		if err := os.WriteFile(failAfterMarker, []byte("1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repoA},
+			StateDir:   stateDir,
+			BaseBranch: "release",
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries: 1,
+			Runner:     runner,
+			Getenv:     gitDateGetenv("2026-12-14T13:00:00Z"),
+			Now:        fixedClock(2),
+		}); err != nil {
+			t.Fatalf("pass 2 unexpected top-level error: %v", err)
+		}
+		// Before reconciliation, maintainer CLOSES replacement PR #2 AND REOPENS original PR #1!
+		setStatefulPRState(t, prsFile, 2, "CLOSED")
+		setStatefulPRState(t, prsFile, 1, "OPEN")
+
+		// Pass 3 targeting repoB MUST fail closed preserving active budget reservation (never dropping to 0!).
+		if _, recErr := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repoB},
+			StateDir:   stateDir,
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(3),
+		}); recErr == nil || !strings.Contains(recErr.Error(), "was reopened while replacement PR") {
+			t.Fatalf("expected reopened prior PR + closed replacement PR conflict to fail closed, got %v", recErr)
+		}
+		ckpt3, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil || ckpt3.CountActiveBudgetPRs() != 1 {
+			t.Fatalf("conflicting reopened prior PR + closed replacement must preserve active budget reservation, got err=%v count=%d", err, ckpt3.CountActiveBudgetPRs())
+		}
+	})
+
 	t.Run("same_sha_historical_closed_pr_on_main_does_not_block_release_recovery", func(t *testing.T) {
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
