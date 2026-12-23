@@ -2380,11 +2380,17 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("pass 2 unexpected top-level error: %v", err)
 		}
-		// Before reconciliation, maintainer CLOSES replacement PR #2 AND REOPENS original PR #1!
-		setStatefulPRState(t, prsFile, 2, "CLOSED")
+		// Before reconciliation, verify BOTH newest-first both-open conflict (PR #2 listed BEFORE PR #1,
+		// matching GitHub CLI newest-first order) AND closed-replacement + reopened-prior conflict fail closed!
 		setStatefulPRState(t, prsFile, 1, "OPEN")
-
-		// Pass 3 targeting repoB MUST fail closed preserving active budget reservation (never dropping to 0!).
+		// Reverse prsFile lines so PR #2 (OPEN replacement) appears BEFORE PR #1 (OPEN reopened prior)!
+		lines := readStatefulPRLines(t, prsFile)
+		if len(lines) != 2 {
+			t.Fatalf("expected 2 PR lines, got %v", lines)
+		}
+		if wErr := os.WriteFile(prsFile, []byte(lines[1]+"\n"+lines[0]+"\n"), 0o600); wErr != nil {
+			t.Fatal(wErr)
+		}
 		if _, recErr := fleet.Run(t.Context(), fleet.Options{
 			RepoPaths:  []string{repoB},
 			StateDir:   stateDir,
@@ -2395,6 +2401,29 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 			MaxRetries: 1,
 			Runner:     runner,
 			Now:        fixedClock(3),
+		}); recErr == nil || !strings.Contains(recErr.Error(), "was reopened while replacement PR") {
+			t.Fatalf("expected newest-first both-open replacement + reopened prior PR conflict to fail closed, got %v", recErr)
+		}
+		ckpt3a, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got3a := ckpt3a.PRs[fleet.PRKey("a-svc", "w2-tls-proxy")]; got3a.PendingCreateSHA == "" || got3a.PriorClosedPRURL != "https://github.com/example/fleet/pull/1" || ckpt3a.CountActiveBudgetPRs() != 1 {
+			t.Fatalf("both-open conflict must preserve PendingCreateSHA, PriorClosedPRURL, and budget reservation, got %+v count=%d", got3a, ckpt3a.CountActiveBudgetPRs())
+		}
+
+		// Now close replacement PR #2 while PR #1 stays OPEN -> MUST also fail closed preserving reservation!
+		setStatefulPRState(t, prsFile, 2, "CLOSED")
+		if _, recErr := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repoB},
+			StateDir:   stateDir,
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(4),
 		}); recErr == nil || !strings.Contains(recErr.Error(), "was reopened while replacement PR") {
 			t.Fatalf("expected reopened prior PR + closed replacement PR conflict to fail closed, got %v", recErr)
 		}

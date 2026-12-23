@@ -1352,8 +1352,12 @@ func reconcileRemotePRStates(
 							key, cand.URL, pr.Branch, cand.BaseRefName, pr.BaseBranch)
 					}
 					if strings.TrimSpace(cand.HeadRefOid) == pendingSHA {
+						if matchedOpen != nil {
+							return fmt.Errorf("reconcile pending PR %s: multiple remote open PRs (%s and %s) match %s -> %s at commit %s",
+								key, matchedOpen.URL, cand.URL, pr.Branch, pr.BaseBranch, gitutil.ShortSHA(pendingSHA))
+						}
 						matchedOpen = cand
-						break
+						continue
 					}
 					return fmt.Errorf("reconcile pending PR %s: remote already has open PR %s for %s -> %s at commit %s (expected pushed commit %s)",
 						key, cand.URL, pr.Branch, pr.BaseBranch, gitutil.ShortSHA(cand.HeadRefOid), gitutil.ShortSHA(pendingSHA))
