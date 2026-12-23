@@ -46,18 +46,19 @@ TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
 
 gh_curl() {
   if [ -n "$TOKEN" ]; then
-    curl --proto '=https' --tlsv1.2 --globoff -fsSL -H "Authorization: Bearer ${TOKEN}" "$@"
+    curl --proto '=https' --tlsv1.2 --globoff -H "Authorization: Bearer ${TOKEN}" "$@"
   else
-    curl --proto '=https' --tlsv1.2 --globoff -fsSL "$@"
+    curl --proto '=https' --tlsv1.2 --globoff "$@"
   fi
 }
 
-resolve_latest_tag() {
-  json_payload="$(gh_curl -H 'Accept: application/vnd.github+json' -- "https://api.github.com/repos/${REPO}/releases?per_page=20")"
+extract_tag_field() {
   if command -v python3 >/dev/null 2>&1; then
-    printf '%s' "$json_payload" | python3 -c '
+    python3 -c '
 import json, sys
-releases = [r for r in json.load(sys.stdin) if not r.get("draft")]
+data = json.load(sys.stdin)
+items = data if isinstance(data, list) else [data]
+releases = [r for r in items if not r.get("draft")]
 stable = [r for r in releases if not r.get("prerelease")]
 chosen = (stable or releases or [None])[0]
 if chosen is None or not chosen.get("tag_name"):
@@ -65,28 +66,43 @@ if chosen is None or not chosen.get("tag_name"):
 sys.stdout.write(chosen["tag_name"])
 '
   elif command -v jq >/dev/null 2>&1; then
-    printf '%s' "$json_payload" | jq -r '
-      map(select(.draft | not)) as $r |
-      ((($r | map(select(.prerelease | not))) + $r)[0].tag_name // empty)
+    jq -r '
+      (if type == "array" then . else [.] end)
+      | map(select(.draft | not)) as $r
+      | ((($r | map(select(.prerelease | not))) + $r)[0].tag_name // empty)
     '
   else
-    printf '%s' "$json_payload" | tr '\n' ' ' | awk '
-      {
-        n = split($0, parts, "\"tag_name\"")
-        for (i = 2; i <= n; i++) {
-          chunk = parts[i]
-          if (match(chunk, /:[[:space:]]*"[^"]+"/)) {
-            val = substr(chunk, RSTART, RLENGTH)
-            sub(/^:[[:space:]]*"/, "", val)
-            sub(/"$/, "", val)
-            print val
-            exit
-          }
-        }
-      }
-    '
+    printf "error: python3 or jq is required to resolve the latest release tag (or set LATIS_VERSION)\n" >&2
+    exit 1
   fi
 }
+
+resolve_latest_tag() {
+  tmp_api="$1"
+  status="$(gh_curl -sSL -H 'Accept: application/vnd.github+json' -o "${tmp_api}/latest.json" -w '%{http_code}' -- "https://api.github.com/repos/${REPO}/releases/latest")"
+  if [ "$status" = "200" ]; then
+    extract_tag_field < "${tmp_api}/latest.json"
+    return
+  fi
+  if [ "$status" != "404" ]; then
+    printf "error: GitHub API returned HTTP %s resolving latest release\n" "$status" >&2
+    exit 1
+  fi
+  gh_curl -fsSL -H 'Accept: application/vnd.github+json' -o "${tmp_api}/releases.json" -- "https://api.github.com/repos/${REPO}/releases?per_page=20"
+  extract_tag_field < "${tmp_api}/releases.json"
+}
+
+tmpdir="$(mktemp -d)"
+staged=""
+cleanup() {
+  if [ -n "${staged:-}" ] && [ -e "$staged" ]; then
+    rm -f "$staged" || true
+  fi
+  rm -rf "$tmpdir" || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [ -n "${LATIS_VERSION:-}" ]; then
   tag="$LATIS_VERSION"
@@ -96,7 +112,7 @@ if [ -n "${LATIS_VERSION:-}" ]; then
     *) tag="v${tag}" ;;
   esac
 else
-  tag="$(resolve_latest_tag)"
+  tag="$(resolve_latest_tag "$tmpdir")"
   if [ -z "$tag" ]; then
     printf "error: failed to resolve latest release tag from GitHub\n" >&2
     exit 1
@@ -112,21 +128,26 @@ ver="${tag#v}"
 archive="latis_${ver}_${goos}_${goarch}.tar.gz"
 base_url="https://github.com/${REPO}/releases/download/${tag}"
 
-tmpdir="$(mktemp -d)"
-trap 'rm -rf "$tmpdir"' EXIT INT TERM
-
 printf 'Downloading %s (%s)...\n' "$archive" "$tag"
-gh_curl -o "${tmpdir}/${archive}" -- "${base_url}/${archive}"
+gh_curl -fsSL -o "${tmpdir}/${archive}" -- "${base_url}/${archive}"
 
 sums_file="${tmpdir}/SHA256SUMS.txt"
-if ! gh_curl -o "$sums_file" -- "${base_url}/SHA256SUMS.txt" 2>/dev/null; then
+sums_status="$(gh_curl -sSL -o "$sums_file" -w '%{http_code}' -- "${base_url}/SHA256SUMS.txt")"
+if [ "$sums_status" = "404" ]; then
   # Releases prior to the unified naming contract published checksums.txt.
-  gh_curl -o "$sums_file" -- "${base_url}/checksums.txt"
+  gh_curl -fsSL -o "$sums_file" -- "${base_url}/checksums.txt"
+elif [ "$sums_status" != "200" ]; then
+  printf "error: HTTP %s downloading SHA256SUMS.txt\n" "$sums_status" >&2
+  exit 1
 fi
 
-expected="$(awk -v file="$archive" '{ gsub(/\r$/, ""); sub(/^\*/, "", $2); if ($2 == file) { print tolower($1); exit } }' "$sums_file")"
+expected="$(awk -v file="$archive" '{ gsub(/\r$/, ""); sub(/^\*/, "", $2); sub(/^\.\//, "", $2); if ($2 == file) { print tolower($1); exit } }' "$sums_file")"
 if [ -z "$expected" ]; then
   printf "error: %s missing from checksum file\n" "$archive" >&2
+  exit 1
+fi
+if ! EXPECTED_CHECK="$expected" awk 'BEGIN { exit !(ENVIRON["EXPECTED_CHECK"] ~ /^[0-9a-f]{64}$/) }'; then
+  printf "error: invalid SHA-256 checksum for %s\n" "$archive" >&2
   exit 1
 fi
 
@@ -158,6 +179,7 @@ staged="$(mktemp "${INSTALL_DIR}/.latis.tmp.XXXXXX")"
 cp "${extract_dir}/latis" "$staged"
 chmod 755 "$staged"
 mv -f "$staged" "${INSTALL_DIR}/latis"
+staged=""
 
 printf 'Installed latis %s to %s/latis\n' "$tag" "$INSTALL_DIR"
 
