@@ -325,6 +325,10 @@ func TestAPIROUND_2SplitEmbedded(t *testing.T) {}
 func TestPRNIT_4SplitEmbedded(t *testing.T) {}
 func TestTLSBLOCKING_2SplitEmbedded(t *testing.T) {}
 func TestAPIFINDING_4SplitEmbedded(t *testing.T) {}
+func TestExposureBlocking19Timeout(t *testing.T) {}
+func TestExposureBlocking_19Timeout(t *testing.T) {}
+func TestSignatureBlocking2FailClosed(t *testing.T) {}
+func TestGatewayFinding4Check(t *testing.T) {}
 func TestȺloop_4SplitUnicode(t *testing.T) {}
 func TestM2MB3FindingAfterAcronym(t *testing.T) {}
 func TestF5W1FindingAfterAcronym(t *testing.T) {}
@@ -376,6 +380,10 @@ func TestFleetF4Check(t *testing.T) {}
 			"TestPRNIT_4SplitEmbedded",
 			"TestTLSBLOCKING_2SplitEmbedded",
 			"TestAPIFINDING_4SplitEmbedded",
+			"TestExposureBlocking19Timeout",
+			"TestExposureBlocking_19Timeout",
+			"TestSignatureBlocking2FailClosed",
+			"TestGatewayFinding4Check",
 			"TestȺloop_4SplitUnicode",
 			"TestM2MB3FindingAfterAcronym",
 			"TestF5W1FindingAfterAcronym",
@@ -687,7 +695,7 @@ func reviewRoundMarker(name string, isFile bool) (string, bool) {
 	for i, tok := range tokens {
 		low := strings.ToLower(tok.text)
 		if kw, ok := reviewKeywordWithDigitsPrefix(low); ok {
-			if !tok.joinedPrev || i == 0 || !isSafeKeywordPrefix(kw, strings.ToLower(tokens[i-1].text)) {
+			if !tok.joinedPrev || i == 0 || !isSafeCamelCasePrefix(kw, strings.ToLower(tokens[i-1].text)) {
 				return tok.text, true
 			}
 		}
@@ -697,7 +705,7 @@ func reviewRoundMarker(name string, isFile bool) (string, bool) {
 		if kw, prefixEmpty, ok := trailingReviewKeyword(tok.text); ok && i+1 < len(tokens) {
 			nextRunes := []rune(tokens[i+1].text)
 			if len(nextRunes) > 0 && isASCIIDigitRune(nextRunes[0]) {
-				if !prefixEmpty || !tok.joinedPrev || i == 0 || !isSafeKeywordPrefix(strings.ToLower(kw), strings.ToLower(tokens[i-1].text)) {
+				if !prefixEmpty || !tok.joinedPrev || i == 0 || !isSafeCamelCasePrefix(strings.ToLower(kw), strings.ToLower(tokens[i-1].text)) {
 					return kw + "_" + tokens[i+1].text, true
 				}
 			}
@@ -781,6 +789,22 @@ func embeddedReviewMarker(tok string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func isSafeCamelCasePrefix(kw, prev string) bool {
+	switch kw {
+	case "blocking":
+		switch prev {
+		case "non", "un", "re", "ad":
+			return true
+		}
+	case "finding":
+		switch prev {
+		case "path", "fact", "fault", "way", "root", "key":
+			return true
+		}
+	}
+	return false
 }
 
 func isSafeKeywordPrefix(kw, prefix string) bool {
