@@ -19,7 +19,7 @@ func TestMutationRequiresFailedTest(t *testing.T) {
 	}
 	for name, body := range map[string]string{
 		"scripts/mutate": string(script),
-		"go.mod":         "module fixture\n\ngo 1.26\n",
+		"go.mod":         "module fixture\n\ngo 1.27.5\n",
 		"internal/policy/policy.go": `package policy
 import "os"
 func Allowed(bits int) bool {
