@@ -1024,9 +1024,20 @@
                (= pending_outcome pending_adopted_closed)
                (= pending_outcome pending_adopted_merged)))))
 
+(define-fun reconcile_pr_has_pending
+  ((prev_has_pending Bool) (open_prs_mode Bool)) Bool
+  (and (not open_prs_mode) prev_has_pending))
+
+(define-fun has_unreconciled_remote_receipt
+  ((status FleetPRStatus) (has_url Bool) (has_pending Bool)) Bool
+  (or (= status pr_opened)
+      has_pending
+      (and (= status pr_closed) has_url)))
+
 ; Models internal/fleet/fleet.go gate status resolution when workflow is already on base:
-; - a conflicting unreconciled gate receipt (!same_repo_branch) is preserved untouched;
-; - pending creations reconciled under --open-prs feed adopted status + acquired URL into gate resolution;
+; - reconciliation runs FIRST under --open-prs, then conflict preservation checks the RECONCILED
+;   receipt (matching reconcileRemotePRStates -> hasUnreconciledRemoteReceipt in Go);
+; - a conflicting reconciled remote receipt (!same_repo_branch) preserves reconciled status & base;
 ; - an existing/adopted opened gate PR transitions to pr_merged ONLY when --open-prs is active AND
 ;   origin exists AND confirms base ancestry + remote gate deletion;
 ; - a previously closed or adopted closed gate PR with URL remains pr_closed so reopening is still reconciled;
@@ -1039,26 +1050,24 @@
    (has_origin Bool) (gate_commit_merged_on_origin Bool)) FleetPRStatus
   (let ((rec_status (reconcile_pr_status_full prev_gate_status prev_has_pending open_prs_mode remote_state pending_outcome))
         (rec_has_url (reconcile_pr_has_url prev_gate_has_url prev_has_pending open_prs_mode pending_outcome))
-        (rec_pending (and (not open_prs_mode) prev_has_pending))
-        (conflicting_unreconciled
-          (and prev_existed (not same_repo_branch)
-               (or (= prev_gate_status pr_opened)
-                   prev_has_pending
-                   (and (= prev_gate_status pr_closed) prev_gate_has_url)))))
-    (ite conflicting_unreconciled
-         prev_gate_status
-    (ite (and prev_existed same_repo_branch (= rec_status pr_opened))
-         (ite (and open_prs_mode has_origin gate_commit_merged_on_origin)
-              pr_merged
-              pr_opened)
-    (ite (and prev_existed same_repo_branch (= rec_status pr_closed) rec_has_url)
-         pr_closed
-    (ite (and prev_existed same_repo_branch rec_pending)
-         pr_local_branch
-         pr_merged))))))
+        (rec_pending (reconcile_pr_has_pending prev_has_pending open_prs_mode)))
+    (let ((conflicting_unreconciled
+            (and prev_existed (not same_repo_branch)
+                 (has_unreconciled_remote_receipt rec_status rec_has_url rec_pending))))
+      (ite conflicting_unreconciled
+           rec_status
+      (ite (and prev_existed same_repo_branch (= rec_status pr_opened))
+           (ite (and open_prs_mode has_origin gate_commit_merged_on_origin)
+                pr_merged
+                pr_opened)
+      (ite (and prev_existed same_repo_branch (= rec_status pr_closed) rec_has_url)
+           pr_closed
+      (ite (and prev_existed same_repo_branch rec_pending)
+           pr_local_branch
+           pr_merged)))))))
 
-; Explicit next-state transition functions for local-only runs (!open_prs_mode) over
-; pending creation SHA, closed remote URL, origin lease SHA, and tracked base branch.
+; Explicit next-state transition functions for local-only runs (!open_prs_mode) and
+; gate-satisfied runs over pending creation SHA, closed remote URL, origin lease SHA, and tracked base branch.
 (define-fun local_run_saved_base
   ((prev_existed Bool) (same_repo_branch Bool)
    (prev_status FleetPRStatus) (prev_has_pending Bool) (prev_closed_with_url Bool)
@@ -1070,12 +1079,17 @@
 
 (define-fun gate_satisfied_saved_base
   ((prev_existed Bool) (same_repo_branch Bool)
-   (prev_status FleetPRStatus) (prev_has_pending Bool) (prev_closed_with_url Bool)
+   (prev_status FleetPRStatus) (prev_has_url Bool) (prev_has_pending Bool)
+   (open_prs_mode Bool) (remote_state RemotePRState)
+   (pending_outcome PendingReconcileOutcome)
    (prev_base Int) (req_base Int)) Int
-  (ite (and prev_existed (not same_repo_branch)
-            (or (= prev_status pr_opened) prev_has_pending prev_closed_with_url))
-       prev_base
-       req_base))
+  (let ((rec_status (reconcile_pr_status_full prev_status prev_has_pending open_prs_mode remote_state pending_outcome))
+        (rec_has_url (reconcile_pr_has_url prev_has_url prev_has_pending open_prs_mode pending_outcome))
+        (rec_pending (reconcile_pr_has_pending prev_has_pending open_prs_mode)))
+    (ite (and prev_existed (not same_repo_branch)
+              (has_unreconciled_remote_receipt rec_status rec_has_url rec_pending))
+         prev_base
+         req_base)))
 
 (define-fun local_run_saved_pending
   ((prev_existed Bool) (same_repo_branch Bool) (prev_has_pending Bool)) Bool
@@ -1226,8 +1240,24 @@
   (gate_satisfied_saved_status true true pr_local_branch false true true remote_state pending_adopted_closed has_origin gate_commit_merged_on_origin))
 (define-fun pending_absent_gate_saved () FleetPRStatus
   (gate_satisfied_saved_status true true pr_local_branch false true true remote_state pending_confirmed_absent has_origin gate_commit_merged_on_origin))
+(define-fun conflicting_gate_rec_status () FleetPRStatus
+  (reconcile_pr_status_full prev_status prev_has_pending open_prs_mode remote_state pending_outcome))
+(define-fun conflicting_gate_rec_has_url () Bool
+  (reconcile_pr_has_url prev_has_url prev_has_pending open_prs_mode pending_outcome))
+(define-fun conflicting_gate_rec_pending () Bool
+  (reconcile_pr_has_pending prev_has_pending open_prs_mode))
 (define-fun conflicting_gate_saved () FleetPRStatus
   (gate_satisfied_saved_status prev_existed same_branch prev_status prev_has_url prev_has_pending open_prs_mode remote_state pending_outcome has_origin gate_commit_merged_on_origin))
+(define-fun conflicting_gate_base () Int
+  (gate_satisfied_saved_base prev_existed same_branch prev_status prev_has_url prev_has_pending open_prs_mode remote_state pending_outcome prev_base req_base))
+(define-fun changed_base_adopted_closed_status () FleetPRStatus
+  (gate_satisfied_saved_status true false pr_local_branch false true true remote_closed pending_adopted_closed has_origin gate_commit_merged_on_origin))
+(define-fun changed_base_adopted_closed_base () Int
+  (gate_satisfied_saved_base true false pr_local_branch false true true remote_closed pending_adopted_closed prev_base req_base))
+(define-fun changed_base_confirmed_absent_status () FleetPRStatus
+  (gate_satisfied_saved_status true false pr_local_branch false true true remote_open pending_confirmed_absent has_origin gate_commit_merged_on_origin))
+(define-fun changed_base_confirmed_absent_base () Int
+  (gate_satisfied_saved_base true false pr_local_branch false true true remote_open pending_confirmed_absent prev_base req_base))
 
 ; Two-step same-branch sequence: opened -> local_branch -> opened.
 (define-fun step1_status () FleetPRStatus
@@ -1263,8 +1293,12 @@
         (= pending_adopted_open_gate_saved pr_opened))
     (= pending_adopted_closed_gate_saved pr_closed)
     (= pending_absent_gate_saved pr_merged)
+    (= changed_base_adopted_closed_status pr_closed)
+    (= changed_base_adopted_closed_base prev_base)
+    (= changed_base_confirmed_absent_status pr_merged)
+    (= changed_base_confirmed_absent_base req_base)
     ; Local-only and gate-satisfied runs preserve pending creation SHA, closed PR URL,
-    ; same-branch origin lease, and both status and tracked base branch on conflicting updates.
+    ; same-branch origin lease, and reconciled status + tracked base branch on conflicting updates.
     (=> (and prev_existed prev_has_pending)
         (local_run_saved_pending prev_existed same_branch prev_has_pending))
     (=> (and prev_existed (= prev_status pr_closed) prev_has_url)
@@ -1272,11 +1306,12 @@
     (=> (and prev_existed same_branch prev_has_origin_lease)
         (local_run_saved_origin_lease prev_existed same_branch prev_has_origin_lease))
     (=> (and prev_existed (not same_branch) (or (= prev_status pr_opened) prev_has_pending (and (= prev_status pr_closed) prev_has_url)))
-        (and (= conflicting_gate_saved prev_status)
-             (= (local_run_saved_base prev_existed same_branch prev_status prev_has_pending (and (= prev_status pr_closed) prev_has_url) prev_base req_base)
-                prev_base)
-             (= (gate_satisfied_saved_base prev_existed same_branch prev_status prev_has_pending (and (= prev_status pr_closed) prev_has_url) prev_base req_base)
-                prev_base)))
+        (= (local_run_saved_base prev_existed same_branch prev_status prev_has_pending (and (= prev_status pr_closed) prev_has_url) prev_base req_base)
+           prev_base))
+    (=> (and prev_existed (not same_branch)
+             (has_unreconciled_remote_receipt conflicting_gate_rec_status conflicting_gate_rec_has_url conflicting_gate_rec_pending))
+        (and (= conflicting_gate_saved conflicting_gate_rec_status)
+             (= conflicting_gate_base prev_base)))
     (=> (and prev_existed (= prev_status pr_opened) (not same_repo_path))
         (not (fleet_pr_reassignment_allowed prev_existed same_repo_path same_branch open_prs_mode prev_status)))
     (=> (and prev_existed (= prev_status pr_opened) open_prs_mode (not same_branch))
