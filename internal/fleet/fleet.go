@@ -1928,6 +1928,7 @@ func executeBudgetedRepoMigration(
 		gateOriginRemoteURL := ""
 		gatePendingCreateSHA := ""
 		gatePendingUpdateSHA := ""
+		gateMergedOnOrigin := false
 		gatePRURL := gateRep.InstallGatePRURL
 		switch {
 		case gateSatisfiedOnBase:
@@ -1939,7 +1940,6 @@ func executeBudgetedRepoMigration(
 			// GitHub reports OPEN).
 			switch {
 			case gatePreservedOpened:
-				mergedOnOrigin := false
 				if opts.OpenPRs && prevGate.CommitSHA != "" &&
 					gitIsCommitAncestor(ctx, tgt.Path, prevGate.CommitSHA, gateBaseSHA) &&
 					gitHasOriginRemote(ctx, tgt.Path) {
@@ -1947,12 +1947,12 @@ func executeBudgetedRepoMigration(
 					if originErr == nil && originMatchesTrackedPR(prevGate, gotOrigin) {
 						originBaseSHA, baseExists, baseErr := gitLSRemoteOriginBranch(ctx, tgt.Path, tgt.BaseBranch)
 						_, remoteGateExists, gateLSErr := gitLSRemoteOriginBranch(ctx, tgt.Path, gateBranch)
-						mergedOnOrigin = baseErr == nil && baseExists &&
+						gateMergedOnOrigin = baseErr == nil && baseExists &&
 							gitIsCommitAncestor(ctx, tgt.Path, prevGate.CommitSHA, originBaseSHA) &&
 							gateLSErr == nil && !remoteGateExists
 					}
 				}
-				if mergedOnOrigin {
+				if gateMergedOnOrigin {
 					gateStatus = PRStatusMerged
 				} else {
 					gateStatus = PRStatusOpened
@@ -2007,12 +2007,13 @@ func executeBudgetedRepoMigration(
 			}
 		}
 		preserveConflictingGateRemote := gateExisted && hasUnreconciledRemoteReceipt(prevGate) && !gateSameRepoBranch && (!opts.OpenPRs || gateSatisfiedOnBase)
-		if !opts.OpenPRs && gateSameRepoHead {
-			if gateOriginCommitSHA == "" && strings.TrimSpace(prevGate.OriginCommitSHA) != "" {
-				gateOriginCommitSHA = prevGate.OriginCommitSHA
-			}
-			if gateOriginRemoteURL == "" && strings.TrimSpace(prevGate.OriginRemoteURL) != "" {
-				gateOriginRemoteURL = prevGate.OriginRemoteURL
+		preserveLegacyGateReceipt := false
+		if (!opts.OpenPRs || (gateSatisfiedOnBase && !gateMergedOnOrigin)) && gateSameRepoHead {
+			leaseSHA, leaseOrigin, keepLegacy := resolvePreservedOriginLease(ctx, tgt.Path, prevGate, gateOriginCommitSHA, gateOriginRemoteURL)
+			gateOriginCommitSHA = leaseSHA
+			gateOriginRemoteURL = leaseOrigin
+			if keepLegacy && strings.TrimSpace(gatePRURL) == "" {
+				preserveLegacyGateReceipt = true
 			}
 		}
 		if !opts.OpenPRs && gateSameRepoBranch {
@@ -2031,8 +2032,9 @@ func executeBudgetedRepoMigration(
 			}
 		}
 		// Preserve any unreconciled remote gate receipt (opened, pending creation, or closed with URL)
-		// targeting a different repo/base/head during local-only or already-satisfied base runs.
-		if !gateConflictsOpened && !preserveConflictingGateRemote {
+		// targeting a different repo/base/head during local-only or already-satisfied base runs,
+		// as well as legacy receipts whose PRURL identity could not be upgraded to OriginRemoteURL.
+		if !gateConflictsOpened && !preserveConflictingGateRemote && !preserveLegacyGateReceipt {
 			gateTreeSHA := gitRevParse(ctx, tgt.Path, "refs/heads/"+gateBranch+"^{tree}")
 			gateInputs := curMigKey
 			newlyOpened, upErr := ckpt.UpsertPR(TrackedPR{
@@ -2303,12 +2305,13 @@ func executeBudgetedRepoMigration(
 				// Local-only runs must never erase unreconciled remote lifecycle metadata
 				// (pending PR creations/updates, closed remote PR URLs, or recorded origin leases/identity),
 				// including preserving same-head origin lease & identity across local-only base switches.
+				preserveLegacyReceipt := false
 				if !opts.OpenPRs && sameRepoHead {
-					if originCommitSHA == "" && strings.TrimSpace(prev.OriginCommitSHA) != "" {
-						originCommitSHA = prev.OriginCommitSHA
-					}
-					if originRemoteURL == "" && strings.TrimSpace(prev.OriginRemoteURL) != "" {
-						originRemoteURL = prev.OriginRemoteURL
+					leaseSHA, leaseOrigin, keepLegacy := resolvePreservedOriginLease(ctx, tgt.Path, prev, originCommitSHA, originRemoteURL)
+					originCommitSHA = leaseSHA
+					originRemoteURL = leaseOrigin
+					if keepLegacy && strings.TrimSpace(prURL) == "" {
+						preserveLegacyReceipt = true
 					}
 				}
 				if !opts.OpenPRs && sameRepoBranch {
@@ -2332,9 +2335,10 @@ func executeBudgetedRepoMigration(
 				}
 				verifiedIDs[sr.ID] = true
 				// Preserve any unreconciled remote PR receipt (opened, pending creation, or closed with URL)
-				// targeting a different repo/base/head during local-only runs.
+				// targeting a different repo/base/head during local-only runs, as well as legacy receipts
+				// whose PRURL identity could not be positively upgraded to OriginRemoteURL.
 				preserveConflictingRemote := !opts.OpenPRs && existed && hasUnreconciledRemoteReceipt(prev) && !sameRepoBranch
-				if !preserveConflictingRemote {
+				if !preserveConflictingRemote && !preserveLegacyReceipt {
 					stepInputs := curMigKey
 					newlyOpened, upErr := ckpt.UpsertPR(TrackedPR{
 						RepoID:           tgt.ID,
@@ -2946,6 +2950,37 @@ func gitOriginBranchMatchesCommit(ctx context.Context, repoRoot, branch, wantCom
 	}
 	originSHA, exists, err := gitLSRemoteOriginBranch(ctx, repoRoot, branch)
 	return err == nil && exists && originSHA == strings.TrimSpace(wantCommitSHA)
+}
+
+// resolvePreservedOriginLease preserves prev.OriginCommitSHA and prev.OriginRemoteURL across
+// same-head local-only or already-satisfied gate updates. For legacy receipts that carry PRURL
+// and OriginCommitSHA without OriginRemoteURL, it upgrades OriginRemoteURL only after positively
+// matching the current checkout's origin against prev.PRURL; otherwise it signals preserveOriginal
+// so the caller retains the legacy receipt instead of discarding PRURL and stranding the lease.
+func resolvePreservedOriginLease(
+	ctx context.Context,
+	repoRoot string,
+	prev TrackedPR,
+	curOriginCommitSHA string,
+	curOriginRemoteURL string,
+) (originCommitSHA, originRemoteURL string, preserveOriginal bool) {
+	originCommitSHA = strings.TrimSpace(curOriginCommitSHA)
+	if originCommitSHA == "" {
+		originCommitSHA = strings.TrimSpace(prev.OriginCommitSHA)
+	}
+	originRemoteURL = strings.TrimSpace(curOriginRemoteURL)
+	if originRemoteURL == "" {
+		originRemoteURL = strings.TrimSpace(prev.OriginRemoteURL)
+	}
+	if originCommitSHA != "" && originRemoteURL == "" && strings.TrimSpace(prev.PRURL) != "" {
+		gotOrigin, err := gitutil.SanitizedOriginURL(ctx, repoRoot)
+		if err == nil && originMatchesTrackedPR(prev, gotOrigin) {
+			originRemoteURL = gotOrigin
+		} else {
+			return originCommitSHA, "", true
+		}
+	}
+	return originCommitSHA, originRemoteURL, false
 }
 
 // hasTrackedRemoteIdentity reports whether pr represents a real tracked remote PR or push

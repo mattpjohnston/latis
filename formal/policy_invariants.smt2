@@ -1103,6 +1103,11 @@
   ((prev_existed Bool) (same_repo_head Bool) (prev_has_origin_lease Bool)) Bool
   (and prev_existed same_repo_head prev_has_origin_lease))
 
+(define-fun gate_satisfied_saved_origin_lease
+  ((prev_existed Bool) (same_repo_head Bool) (prev_has_origin_lease Bool)
+   (gate_merged_on_origin Bool)) Bool
+  (and prev_existed same_repo_head prev_has_origin_lease (not gate_merged_on_origin)))
+
 ; Models fleet.Run + UpsertPR open-PR preservation across repo_path and (head, base) changes:
 ; - reassigning a repo_id to a different repo_path while pr_opened is ALWAYS rejected;
 ; - under --open-prs, switching (head, base) while pr_opened is rejected;
@@ -1355,6 +1360,8 @@
         (local_run_saved_closed_url prev_existed same_branch (and (= prev_status pr_closed) prev_has_url)))
     (=> (and prev_existed same_repo_head prev_has_origin_lease)
         (local_run_saved_origin_lease prev_existed same_repo_head prev_has_origin_lease))
+    (=> (and prev_existed same_repo_head prev_has_origin_lease (not gate_commit_merged_on_origin))
+        (gate_satisfied_saved_origin_lease prev_existed same_repo_head prev_has_origin_lease false))
     (=> (and prev_existed (not same_branch) (or (= prev_status pr_opened) prev_has_pending (and (= prev_status pr_closed) prev_has_url)))
         (= (local_run_saved_base prev_existed same_branch prev_status prev_has_pending (and (= prev_status pr_closed) prev_has_url) prev_base req_base)
            prev_base))

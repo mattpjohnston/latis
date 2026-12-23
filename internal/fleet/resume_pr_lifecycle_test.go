@@ -3645,6 +3645,183 @@ func TestFleetRemoteLifecycleAndBaseIntegrityGuards(t *testing.T) {
 		}
 	})
 
+	t.Run("gate_satisfied_on_alternate_base_preserves_origin_lease_for_reinstall", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		failBeforeMarker := filepath.Join(t.TempDir(), "fail-before")
+		prsFile, _ := installStatefulGHWithFaults(t, root, failBeforeMarker, "")
+		repo := initGitRepo(t, filepath.Join(root, "r"), map[string]string{"nginx/site.conf": rsWeakNginx})
+		bareOrigin := initOriginRemote(t, repo)
+
+		calls := 0
+		runner := fixAllNginxRunner("gate-alt-base-lease-fixer", &calls, nil)
+		// Pass 1: gate push succeeds to origin/pqc/install-gate, gh pr create fails (502) ->
+		// PendingCreateSHA + OriginCommitSHA + OriginRemoteURL persisted.
+		if err := os.WriteFile(failBeforeMarker, []byte("1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{repo},
+			StateDir:    stateDir,
+			BaseBranch:  "main",
+			Migrate:     true,
+			InstallGate: true,
+			OpenPRs:     true,
+			Budget:      fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries:  1,
+			Runner:      runner,
+			Getenv:      gitDateGetenv("2026-12-14T12:00:00Z"),
+			Now:         fixedClock(1),
+		}); err != nil {
+			t.Fatalf("pass 1 unexpected top-level error: %v", err)
+		}
+		pushedGateSHA := mustGit(t, bareOrigin, "rev-parse", "refs/heads/pqc/install-gate")
+
+		// Create branch "release" WITH the exact gate workflow already installed, push release to origin.
+		rawWF, wfErr := exec.CommandContext(t.Context(), "git", "-C", repo, "show", "refs/heads/pqc/install-gate:.github/workflows/latis-pqc-gate.yml").Output()
+		if wfErr != nil {
+			t.Fatalf("read gate workflow blob: %v", wfErr)
+		}
+		mustGit(t, repo, "checkout", "-q", "-b", "release", "main")
+		writeRepoFile(t, repo, ".github/workflows/latis-pqc-gate.yml", string(rawWF))
+		mustGit(t, repo, "add", ".github/workflows/latis-pqc-gate.yml")
+		mustGit(t, repo, "commit", "-qm", "gate already installed on release")
+		mustGit(t, repo, "push", "-q", "origin", "release")
+		mustGit(t, repo, "checkout", "-q", "main")
+
+		// Pass 2: --open-prs --base release --install-gate reconciles confirmed absence of PR #1,
+		// sees workflow already on release (gateSatisfiedOnBase=true -> PRStatusMerged), and MUST
+		// preserve OriginCommitSHA + OriginRemoteURL on the same head branch!
+		noopRunner := funcRunner{
+			name: "noop-gate-only",
+			fn: func(_ context.Context, _ migrate.AgentRequest) (migrate.AgentResponse, error) {
+				return migrate.AgentResponse{Output: "noop"}, nil
+			},
+		}
+		if _, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{repo},
+			StateDir:    stateDir,
+			BaseBranch:  "release",
+			Resume:      true,
+			Migrate:     true,
+			InstallGate: true,
+			OpenPRs:     true,
+			MaxRetries:  0,
+			Runner:      noopRunner,
+			Now:         fixedClock(2),
+		}); err != nil {
+			t.Fatalf("pass 2 unexpected top-level error: %v", err)
+		}
+		ckpt2, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		g2 := ckpt2.PRs[fleet.PRKey("r", "install-gate")]
+		if g2.OriginCommitSHA != pushedGateSHA || g2.OriginRemoteURL != bareOrigin {
+			t.Fatalf("pass 2 (gate satisfied on release) lost origin lease/identity: got %+v want sha=%s origin=%q", g2, pushedGateSHA, bareOrigin)
+		}
+
+		// Pass 3: return to --base main with a distinct timestamp (producing a new gate commit SHA):
+		// MUST succeed using the preserved --force-with-lease against origin/pqc/install-gate!
+		rep3, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{repo},
+			StateDir:    stateDir,
+			BaseBranch:  "main",
+			Resume:      true,
+			Migrate:     true,
+			InstallGate: true,
+			OpenPRs:     true,
+			Budget:      fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries:  1,
+			Runner:      runner,
+			Getenv:      gitDateGetenv("2026-12-14T15:00:00Z"),
+			Now:         fixedClock(3),
+		})
+		if err != nil || rep3.HasFailures() || len(readStatefulPRLines(t, prsFile)) != 1 {
+			t.Fatalf("pass 3 gate reinstall on main using preserved lease failed: err=%v rep=%+v prs=%v", err, rep3, readStatefulPRLines(t, prsFile))
+		}
+	})
+
+	t.Run("legacy_merged_pr_preserves_origin_identity_across_local_only_run", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		prsFile, _ := installStatefulGH(t, root)
+		repo := initGitRepo(t, filepath.Join(root, "r"), map[string]string{"nginx/site.conf": rsWeakNginx})
+		_ = initOriginRemote(t, repo)
+
+		calls := 0
+		runner := fixAllNginxRunner("legacy-merged-identity-fixer", &calls, nil)
+		// Pass 1 opens PR #1 -> https://github.com/example/fleet/pull/1.
+		if rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Migrate:    true,
+			OpenPRs:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(1),
+		}); err != nil || rep1.HasFailures() {
+			t.Fatalf("pass 1 failed: err=%v rep=%+v", err, rep1)
+		}
+		// Convert checkpoint receipt to a legacy origin/main merged PR (OriginCommitSHA + PRURL, empty OriginRemoteURL).
+		ckpt1, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prKey := fleet.PRKey("r", "w2-tls-proxy")
+		legacy := ckpt1.PRs[prKey]
+		legacy.Status = fleet.PRStatusMerged
+		legacy.OriginRemoteURL = ""
+		ckpt1.PRs[prKey] = legacy
+		if saveErr := ckpt1.Save(stateDir); saveErr != nil {
+			t.Fatal(saveErr)
+		}
+		setStatefulPRState(t, prsFile, 1, "MERGED")
+
+		// Case A: checkout origin cannot positively match legacy PRURL (local bare path) ->
+		// local-only run MUST preserve the original legacy receipt (PRURL + OriginCommitSHA intact).
+		if repA, runErr := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Migrate:    true,
+			OpenPRs:    false,
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(2),
+		}); runErr != nil || repA.HasFailures() {
+			t.Fatalf("case A local-only run failed: err=%v rep=%+v", runErr, repA)
+		}
+		ckptA, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotA := ckptA.PRs[prKey]; gotA.PRURL != legacy.PRURL || gotA.OriginCommitSHA != legacy.OriginCommitSHA {
+			t.Fatalf("case A local-only run stranded legacy merged receipt: got %+v want PRURL=%q lease=%s", gotA, legacy.PRURL, legacy.OriginCommitSHA)
+		}
+
+		// Case B: checkout origin positively matches legacy PRURL (https://github.com/example/fleet.git) ->
+		// local-only run upgrades OriginRemoteURL while preserving OriginCommitSHA cleanly!
+		mustGit(t, repo, "remote", "set-url", "origin", "https://github.com/example/fleet.git")
+		if repB, runErr := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Migrate:    true,
+			OpenPRs:    false,
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(3),
+		}); runErr != nil || repB.HasFailures() {
+			t.Fatalf("case B local-only run failed: err=%v rep=%+v", runErr, repB)
+		}
+		ckptB, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotB := ckptB.PRs[prKey]; gotB.OriginRemoteURL != "https://github.com/example/fleet.git" || gotB.OriginCommitSHA != legacy.OriginCommitSHA {
+			t.Fatalf("case B local-only run did not upgrade OriginRemoteURL while preserving OriginCommitSHA: got %+v", gotB)
+		}
+	})
+
 	t.Run("base_branch_switch_preserves_open_pr_locally_and_fails_closed_for_open_prs", func(t *testing.T) {
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
