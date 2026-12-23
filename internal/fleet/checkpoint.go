@@ -665,6 +665,15 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 				return false, fmt.Errorf("cannot overwrite opened PR %q from origin %q with mismatched origin %q", pr.Key, prev.OriginRemoteURL, pr.OriginRemoteURL)
 			}
 			inheritRemoteMetadata := originMatches && (pr.Status != PRStatusLocalBranch || prev.Status == PRStatusOpened)
+			if originMatches {
+				prevNum := prev.LastRemotePRNum
+				if n, ok := parsePRNumber(prev.PRURL); ok && n > prevNum {
+					prevNum = n
+				}
+				if prevNum > pr.LastRemotePRNum {
+					pr.LastRemotePRNum = prevNum
+				}
+			}
 			if pr.CommitSHA == "" {
 				pr.CommitSHA = prev.CommitSHA
 			}
@@ -702,6 +711,9 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 	}
 	if pr.Status == PRStatusOpened {
 		pr.PendingCreateSHA = ""
+	}
+	if n, ok := parsePRNumber(pr.PRURL); ok && n > pr.LastRemotePRNum {
+		pr.LastRemotePRNum = n
 	}
 	if pr.Branch != "" {
 		for otherKey, other := range c.PRs {

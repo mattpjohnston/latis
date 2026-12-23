@@ -1325,7 +1325,11 @@ func reconcileRemotePRStates(
 			var matchedTerminal *remotePRView
 			var ambiguousTerminal *remotePRView
 			trackedURL := strings.TrimSpace(pr.PRURL)
-			trackedNum, hasTrackedNum := parsePRNumber(trackedURL)
+			trackedNum := pr.LastRemotePRNum
+			if n, ok := parsePRNumber(trackedURL); ok && n > trackedNum {
+				trackedNum = n
+			}
+			hasTrackedNum := trackedNum > 0
 			for i := range remoteList {
 				cand := &remoteList[i]
 				if cand.IsCrossRepository || cand.HeadRefName != pr.Branch {
@@ -1373,6 +1377,9 @@ func reconcileRemotePRStates(
 				}
 				pr.Status = PRStatusOpened
 				pr.PRURL = strings.TrimSpace(matchedOpen.URL)
+				if n, ok := parsePRNumber(pr.PRURL); ok && n > pr.LastRemotePRNum {
+					pr.LastRemotePRNum = n
+				}
 				pr.CommitSHA = pendingSHA
 				if gotOriginURL != "" {
 					pr.OriginCommitSHA = pendingSHA
@@ -1394,6 +1401,9 @@ func reconcileRemotePRStates(
 					pr.Status = PRStatusClosed
 				}
 				pr.PRURL = strings.TrimSpace(matchedTerminal.URL)
+				if n, ok := parsePRNumber(pr.PRURL); ok && n > pr.LastRemotePRNum {
+					pr.LastRemotePRNum = n
+				}
 				pr.CommitSHA = pendingSHA
 				if gotOriginURL != "" {
 					pr.OriginCommitSHA = pendingSHA

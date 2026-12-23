@@ -1066,28 +1066,45 @@
            pr_local_branch
            pr_merged)))))))
 
+(define-fun preserve_legacy_receipt
+  ((prev_existed Bool) (same_repo_head Bool) (prev_has_origin_lease Bool)
+   (prev_has_url Bool) (prev_has_origin_url Bool) (legacy_origin_matches Bool)) Bool
+  (and prev_existed same_repo_head prev_has_origin_lease
+       prev_has_url (not prev_has_origin_url) (not legacy_origin_matches)))
+
+(define-fun upgraded_origin_url
+  ((prev_has_origin_url Bool) (prev_has_origin_lease Bool)
+   (prev_has_url Bool) (legacy_origin_matches Bool)) Bool
+  (or prev_has_origin_url
+      (and prev_has_origin_lease prev_has_url legacy_origin_matches)))
+
 ; Explicit next-state transition functions for local-only runs (!open_prs_mode) and
-; gate-satisfied runs over pending creation SHA, closed remote URL, origin lease SHA, and tracked base branch.
+; gate-satisfied runs over pending creation SHA, closed remote URL, origin lease SHA,
+; legacy receipt preservation/upgrade, and tracked base branch.
 (define-fun local_run_saved_base
-  ((prev_existed Bool) (same_repo_branch Bool)
-   (prev_status FleetPRStatus) (prev_has_pending Bool) (prev_closed_with_url Bool)
+  ((prev_existed Bool) (same_repo_head Bool) (same_repo_branch Bool)
+   (prev_status FleetPRStatus) (prev_has_pending Bool) (prev_has_url Bool)
+   (prev_has_origin_lease Bool) (prev_has_origin_url Bool) (legacy_origin_matches Bool)
    (prev_base Int) (req_base Int)) Int
-  (ite (and prev_existed (not same_repo_branch)
-            (or (= prev_status pr_opened) prev_has_pending prev_closed_with_url))
+  (ite (or (and prev_existed (not same_repo_branch)
+                (or (= prev_status pr_opened) prev_has_pending (and (= prev_status pr_closed) prev_has_url)))
+           (preserve_legacy_receipt prev_existed same_repo_head prev_has_origin_lease prev_has_url prev_has_origin_url legacy_origin_matches))
        prev_base
        req_base))
 
 (define-fun gate_satisfied_saved_base
-  ((prev_existed Bool) (same_repo_branch Bool)
+  ((prev_existed Bool) (same_repo_head Bool) (same_repo_branch Bool)
    (prev_status FleetPRStatus) (prev_has_url Bool) (prev_has_pending Bool)
+   (prev_has_origin_lease Bool) (prev_has_origin_url Bool) (legacy_origin_matches Bool)
    (open_prs_mode Bool) (remote_state RemotePRState)
    (pending_outcome PendingReconcileOutcome)
    (prev_base Int) (req_base Int)) Int
   (let ((rec_status (reconcile_pr_status_full prev_status prev_has_pending open_prs_mode remote_state pending_outcome))
         (rec_has_url (reconcile_pr_has_url prev_has_url prev_has_pending open_prs_mode pending_outcome))
         (rec_pending (reconcile_pr_has_pending prev_has_pending open_prs_mode)))
-    (ite (and prev_existed (not same_repo_branch)
-              (has_unreconciled_remote_receipt rec_status rec_has_url rec_pending))
+    (ite (or (and prev_existed (not same_repo_branch)
+                  (has_unreconciled_remote_receipt rec_status rec_has_url rec_pending))
+             (preserve_legacy_receipt prev_existed same_repo_head prev_has_origin_lease rec_has_url prev_has_origin_url legacy_origin_matches))
          prev_base
          req_base)))
 
@@ -1103,10 +1120,17 @@
   ((prev_existed Bool) (same_repo_head Bool) (prev_has_origin_lease Bool)) Bool
   (and prev_existed same_repo_head prev_has_origin_lease))
 
+(define-fun gate_effective_merged_on_origin
+  ((open_prs_mode Bool) (has_origin Bool) (origin_identity_matches Bool)
+   (gate_commit_merged_on_origin Bool)) Bool
+  (and open_prs_mode has_origin origin_identity_matches gate_commit_merged_on_origin))
+
 (define-fun gate_satisfied_saved_origin_lease
   ((prev_existed Bool) (same_repo_head Bool) (prev_has_origin_lease Bool)
-   (gate_merged_on_origin Bool)) Bool
-  (and prev_existed same_repo_head prev_has_origin_lease (not gate_merged_on_origin)))
+   (open_prs_mode Bool) (has_origin Bool) (origin_identity_matches Bool)
+   (gate_commit_merged_on_origin Bool)) Bool
+  (and prev_existed same_repo_head prev_has_origin_lease
+       (not (gate_effective_merged_on_origin open_prs_mode has_origin origin_identity_matches gate_commit_merged_on_origin))))
 
 ; Models fleet.Run + UpsertPR open-PR preservation across repo_path and (head, base) changes:
 ; - reassigning a repo_id to a different repo_path while pr_opened is ALWAYS rejected;
@@ -1229,6 +1253,8 @@
 (declare-const gate_commit_merged_on_origin Bool)
 (declare-const prev_has_pending Bool)
 (declare-const prev_has_origin_lease Bool)
+(declare-const prev_has_origin_url Bool)
+(declare-const legacy_origin_matches Bool)
 (declare-const prev_has_commit Bool)
 (declare-const req_has_origin_lease Bool)
 (declare-const prev_base Int)
@@ -1295,15 +1321,21 @@
 (define-fun conflicting_gate_saved () FleetPRStatus
   (gate_satisfied_saved_status prev_existed same_branch prev_status prev_has_url prev_has_pending open_prs_mode remote_state pending_outcome has_origin origin_identity_matches gate_commit_merged_on_origin))
 (define-fun conflicting_gate_base () Int
-  (gate_satisfied_saved_base prev_existed same_branch prev_status prev_has_url prev_has_pending open_prs_mode remote_state pending_outcome prev_base req_base))
+  (gate_satisfied_saved_base prev_existed same_repo_head same_branch prev_status prev_has_url prev_has_pending prev_has_origin_lease prev_has_origin_url legacy_origin_matches open_prs_mode remote_state pending_outcome prev_base req_base))
 (define-fun changed_base_adopted_closed_status () FleetPRStatus
   (gate_satisfied_saved_status true false pr_local_branch false true true remote_closed pending_adopted_closed has_origin origin_identity_matches gate_commit_merged_on_origin))
 (define-fun changed_base_adopted_closed_base () Int
-  (gate_satisfied_saved_base true false pr_local_branch false true true remote_closed pending_adopted_closed prev_base req_base))
+  (gate_satisfied_saved_base true true false pr_local_branch false true false true true true remote_closed pending_adopted_closed prev_base req_base))
 (define-fun changed_base_confirmed_absent_status () FleetPRStatus
   (gate_satisfied_saved_status true false pr_local_branch false true true remote_open pending_confirmed_absent has_origin origin_identity_matches gate_commit_merged_on_origin))
 (define-fun changed_base_confirmed_absent_base () Int
-  (gate_satisfied_saved_base true false pr_local_branch false true true remote_open pending_confirmed_absent prev_base req_base))
+  (gate_satisfied_saved_base true true false pr_local_branch false true false true true true remote_open pending_confirmed_absent prev_base req_base))
+(define-fun legacy_unmatched_local_base () Int
+  (local_run_saved_base true true false pr_merged false true true false false prev_base req_base))
+(define-fun legacy_unmatched_gate_base () Int
+  (gate_satisfied_saved_base true true false pr_merged true false true false false true remote_merged pending_none prev_base req_base))
+(define-fun legacy_matched_upgraded_origin () Bool
+  (upgraded_origin_url false true true true))
 
 ; Two-step same-branch sequence: opened -> local_branch -> opened.
 (define-fun step1_status () FleetPRStatus
@@ -1352,6 +1384,11 @@
     (= changed_base_adopted_closed_base prev_base)
     (= changed_base_confirmed_absent_status pr_merged)
     (= changed_base_confirmed_absent_base req_base)
+    ; Legacy merged receipts with unmatchable origin preserve prev_base/original receipt;
+    ; legacy merged receipts with positively matched origin upgrade OriginRemoteURL cleanly.
+    (= legacy_unmatched_local_base prev_base)
+    (= legacy_unmatched_gate_base prev_base)
+    legacy_matched_upgraded_origin
     ; Local-only and gate-satisfied runs preserve pending creation SHA, closed PR URL,
     ; same-head origin lease/identity (even across base switches), and reconciled status + tracked base branch on conflicting updates.
     (=> (and prev_existed prev_has_pending)
@@ -1360,10 +1397,14 @@
         (local_run_saved_closed_url prev_existed same_branch (and (= prev_status pr_closed) prev_has_url)))
     (=> (and prev_existed same_repo_head prev_has_origin_lease)
         (local_run_saved_origin_lease prev_existed same_repo_head prev_has_origin_lease))
-    (=> (and prev_existed same_repo_head prev_has_origin_lease (not gate_commit_merged_on_origin))
-        (gate_satisfied_saved_origin_lease prev_existed same_repo_head prev_has_origin_lease false))
+    (=> (and prev_existed same_repo_head prev_has_origin_lease
+             (not (gate_effective_merged_on_origin open_prs_mode has_origin origin_identity_matches gate_commit_merged_on_origin)))
+        (gate_satisfied_saved_origin_lease prev_existed same_repo_head prev_has_origin_lease open_prs_mode has_origin origin_identity_matches gate_commit_merged_on_origin))
     (=> (and prev_existed (not same_branch) (or (= prev_status pr_opened) prev_has_pending (and (= prev_status pr_closed) prev_has_url)))
-        (= (local_run_saved_base prev_existed same_branch prev_status prev_has_pending (and (= prev_status pr_closed) prev_has_url) prev_base req_base)
+        (= (local_run_saved_base prev_existed same_repo_head same_branch prev_status prev_has_pending prev_has_url prev_has_origin_lease prev_has_origin_url legacy_origin_matches prev_base req_base)
+           prev_base))
+    (=> (preserve_legacy_receipt prev_existed same_repo_head prev_has_origin_lease prev_has_url prev_has_origin_url legacy_origin_matches)
+        (= (local_run_saved_base prev_existed same_repo_head same_branch prev_status prev_has_pending prev_has_url prev_has_origin_lease prev_has_origin_url legacy_origin_matches prev_base req_base)
            prev_base))
     (=> (and prev_existed (not same_branch)
              (has_unreconciled_remote_receipt conflicting_gate_rec_status conflicting_gate_rec_has_url conflicting_gate_rec_pending))

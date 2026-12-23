@@ -1628,7 +1628,7 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 			t.Fatalf("pass 1 failed: err=%v rep=%+v", err, rep1)
 		}
 
-		// Merge PR #1 (keeping origin branch), add new weak config, push main, and arm one transient gh failure.
+		// Merge PR #1 (keeping origin branch), add new weak config, push main.
 		mustGit(t, repo, "merge", "-q", "--no-ff", "-m", "Merge PR 1", "pqc/w2-tls-proxy")
 		mustGit(t, repo, "push", "-q", "origin", "main")
 		setStatefulPRState(t, prsFile, 1, "MERGED")
@@ -1636,13 +1636,31 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 		mustGit(t, repo, "add", "-A")
 		mustGit(t, repo, "commit", "-qm", "add weak nginx/new.conf")
 		mustGit(t, repo, "push", "-q", "origin", "main")
+
+		// Reconcile merged PR #1, then run an intervening local-only migration (which clears PRURL
+		// on the local branch while preserving LastRemotePRNum=1 so historical merged PR #1 is not
+		// mistaken for an ambiguous newer terminal PR when Pass 2 hits a transient 502!).
+		reconcileOpts := opts
+		reconcileOpts.Resume = true
+		reconcileOpts.Budget = fleet.Budget{MaxWave: 1}
+		reconcileOpts.Now = fixedClock(2)
+		if _, recErr := fleet.Run(t.Context(), reconcileOpts); recErr != nil {
+			t.Fatalf("pass 1b reconcile merged PR #1 error: %v", recErr)
+		}
+		localOpts := opts
+		localOpts.Resume = true
+		localOpts.OpenPRs = false
+		localOpts.Now = fixedClock(3)
+		if repLocal, locErr := fleet.Run(t.Context(), localOpts); locErr != nil || repLocal.HasFailures() {
+			t.Fatalf("pass 1c intervening local-only migration failed: err=%v rep=%+v", locErr, repLocal)
+		}
 		if err := os.WriteFile(failBeforeMarker, []byte("1\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 
 		// Pass 2: pushes replacement branch to origin, then fails gh pr create -> persists pushed SHA for recovery.
 		opts.Resume = true
-		opts.Now = fixedClock(2)
+		opts.Now = fixedClock(4)
 		rep2, err := fleet.Run(t.Context(), opts)
 		if err != nil {
 			t.Fatalf("pass 2 top-level error: %v", err)
@@ -1656,12 +1674,12 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 			t.Fatal(err)
 		}
 		pr2 := ckpt2.PRs[fleet.PRKey("r", "w2-tls-proxy")]
-		if pr2.OriginCommitSHA != pushedSHA || pr2.PendingCreateSHA != pushedSHA || pr2.Status == fleet.PRStatusOpened {
-			t.Fatalf("expected persisted OriginCommitSHA/PendingCreateSHA=%s with non-opened status after push+gh failure, got %+v", pushedSHA, pr2)
+		if pr2.OriginCommitSHA != pushedSHA || pr2.PendingCreateSHA != pushedSHA || pr2.Status == fleet.PRStatusOpened || pr2.LastRemotePRNum != 1 {
+			t.Fatalf("expected persisted OriginCommitSHA/PendingCreateSHA=%s and LastRemotePRNum=1 after push+gh failure, got %+v", pushedSHA, pr2)
 		}
 
-		// Pass 3: retry recovers cleanly using the persisted pushed SHA and opens PR #2!
-		opts.Now = fixedClock(3)
+		// Pass 3: retry recovers cleanly using the persisted pushed SHA + LastRemotePRNum=1 and opens PR #2!
+		opts.Now = fixedClock(5)
 		rep3, err := fleet.Run(t.Context(), opts)
 		if err != nil || rep3.HasFailures() {
 			t.Fatalf("pass 3 retry failed to recover: err=%v rep=%+v", err, rep3)

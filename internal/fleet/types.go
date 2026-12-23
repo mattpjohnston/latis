@@ -247,6 +247,7 @@ type TrackedPR struct {
 	OriginRemoteURL  string             `json:"origin_remote_url,omitempty"`
 	PendingCreateSHA string             `json:"pending_create_sha,omitempty"`
 	PendingUpdateSHA string             `json:"pending_update_sha,omitempty"`
+	LastRemotePRNum  int                `json:"last_remote_pr_num,omitempty"`
 	VerifiedTreeSHA  string             `json:"verified_tree_sha,omitempty"`
 	StepScopeDigest  string             `json:"step_scope_digest,omitempty"`
 	VerifiedInputs   *MigrationInputKey `json:"verified_inputs,omitempty"`
