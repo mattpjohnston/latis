@@ -94,6 +94,19 @@ type ExistingPR struct {
 	ExpectedRemoteSHA string
 }
 
+// PendingPRInfo describes a verified branch about to invoke `gh pr create`, enabling callers
+// such as `latis fleet` to durably persist a pending PR reservation before external side effects.
+type PendingPRInfo struct {
+	StepID          string
+	Wave            int
+	Branch          string
+	BaseBranch      string
+	CommitSHA       string
+	PushedCommitSHA string
+	VerifiedTreeSHA string
+	OriginRemoteURL string
+}
+
 // Options configures a latis migrate run.
 type Options struct {
 	RepoRoot        string
@@ -108,6 +121,7 @@ type Options struct {
 	AgentTimeout    time.Duration
 	OpenPRs         bool
 	ExistingOpenPRs map[string]ExistingPR
+	BeforePRCreate  func(ctx context.Context, info PendingPRInfo) error
 	InstallGate     bool
 	InstallGateOnly bool
 	Agent           string

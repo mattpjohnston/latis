@@ -3,6 +3,7 @@ package migrate
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 
@@ -18,7 +19,15 @@ import (
 // via --force-with-lease against ExpectedRemoteSHA (or skipped if already at rep.CommitSHA).
 // pushedSHA returns the commit SHA pushed to origin when push succeeded, even if gh pr create
 // subsequently fails, so callers can persist a recoverable origin lease SHA.
-func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep StepReport, verifiedBaseSHA string, existing ExistingPR) (prURL, pushedSHA string, err error) {
+func openPullRequest(
+	ctx context.Context,
+	repoRoot string,
+	step plan.Step,
+	rep StepReport,
+	verifiedBaseSHA string,
+	existing ExistingPR,
+	beforePRCreate func(context.Context, PendingPRInfo) error,
+) (prURL, pushedSHA string, err error) {
 	if rep.Status != StatusVerified || !rep.Verified || rep.CommitSHA == "" || rep.VerifiedTreeSHA == "" {
 		return "", "", fmt.Errorf("refusing to open PR for unverified step %s (status=%s)", step.ID, rep.Status)
 	}
@@ -54,7 +63,14 @@ func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep S
 		return "", "", fmt.Errorf("refusing to open PR for step %s: branch %s does not advance %s", step.ID, step.Branch, step.BaseBranch)
 	}
 
+	originURL, originErr := gitutil.SanitizedOriginURL(ctx, repoRoot)
+	if originErr != nil {
+		return "", "", fmt.Errorf("resolve origin remote before opening PR for %s: %w", step.ID, originErr)
+	}
 	if gitHasRemote(ctx, repoRoot, "origin") {
+		if originURL == "" {
+			return "", "", fmt.Errorf("refusing to open PR for %s: origin remote URL is empty", step.ID)
+		}
 		if verifiedBaseSHA != "" {
 			if baseSHA != verifiedBaseSHA {
 				return "", "", fmt.Errorf("refusing to push %s: verified base branch %s drifted from %s to %s", step.Branch, step.BaseBranch, gitutil.ShortSHA(verifiedBaseSHA), gitutil.ShortSHA(baseSHA))
@@ -96,8 +112,23 @@ func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep S
 		fmt.Fprintf(&body, "- `%s`: %s\n", chk.Name, verdict)
 	}
 
+	if beforePRCreate != nil {
+		if hookErr := beforePRCreate(ctx, PendingPRInfo{
+			StepID:          step.ID,
+			Wave:            step.Wave,
+			Branch:          step.Branch,
+			BaseBranch:      step.BaseBranch,
+			CommitSHA:       rep.CommitSHA,
+			PushedCommitSHA: pushedSHA,
+			VerifiedTreeSHA: rep.VerifiedTreeSHA,
+			OriginRemoteURL: originURL,
+		}); hookErr != nil {
+			return "", pushedSHA, fmt.Errorf("persist pending PR reservation for %s before gh pr create: %w", step.ID, hookErr)
+		}
+	}
+
 	title := fmt.Sprintf("%s(wave-%d): %s", titlePrefix, step.Wave, step.Title)
-	url, err := runGHPRCreate(ctx, repoRoot, step.BaseBranch, step.Branch, title, body.String(), step.ID)
+	url, err := runGHPRCreate(ctx, repoRoot, originURL, step.BaseBranch, step.Branch, title, body.String(), step.ID)
 	if err != nil {
 		if existingURL := strings.TrimSpace(existing.PRURL); existingURL != "" && isGHPRAlreadyExistsError(err) {
 			return existingURL, pushedSHA, nil
@@ -159,8 +190,21 @@ func prPackForStep(step plan.Step) model.PackID {
 	}
 }
 
-func openGatePullRequest(ctx context.Context, repoRoot, baseBranch, gateBranch, gateCommitSHA, title string, files []string, existing ExistingPR) (prURL, pushedSHA string, err error) {
+func openGatePullRequest(
+	ctx context.Context,
+	repoRoot, baseBranch, gateBranch, gateStepID, gateCommitSHA, title string,
+	files []string,
+	existing ExistingPR,
+	beforePRCreate func(context.Context, PendingPRInfo) error,
+) (prURL, pushedSHA string, err error) {
+	originURL, originErr := gitutil.SanitizedOriginURL(ctx, repoRoot)
+	if originErr != nil {
+		return "", "", fmt.Errorf("resolve origin remote before opening gate PR %s: %w", gateBranch, originErr)
+	}
 	if gitHasRemote(ctx, repoRoot, "origin") {
+		if originURL == "" {
+			return "", "", fmt.Errorf("refusing to open gate PR %s: origin remote URL is empty", gateBranch)
+		}
 		baseSHA, baseErr := gitRevParse(ctx, repoRoot, baseBranch)
 		if baseErr != nil {
 			return "", "", fmt.Errorf("refusing to push gate branch %s: base branch %s missing (%w)", gateBranch, baseBranch, baseErr)
@@ -174,11 +218,26 @@ func openGatePullRequest(ctx context.Context, repoRoot, baseBranch, gateBranch, 
 		}
 		pushedSHA = gateCommitSHA
 	}
+	if beforePRCreate != nil {
+		gateTreeSHA, _ := gitRevParse(ctx, repoRoot, gateCommitSHA+"^{tree}")
+		if hookErr := beforePRCreate(ctx, PendingPRInfo{
+			StepID:          gateStepID,
+			Wave:            0,
+			Branch:          gateBranch,
+			BaseBranch:      baseBranch,
+			CommitSHA:       gateCommitSHA,
+			PushedCommitSHA: pushedSHA,
+			VerifiedTreeSHA: gateTreeSHA,
+			OriginRemoteURL: originURL,
+		}); hookErr != nil {
+			return "", pushedSHA, fmt.Errorf("persist pending gate PR reservation for %s before gh pr create: %w", gateBranch, hookErr)
+		}
+	}
 	if strings.TrimSpace(title) == "" {
 		title = "ci: install Latis PQC downgrade gate"
 	}
 	body := fmt.Sprintf("Installs the Latis PR downgrade gate via `latis init`.\n\nFiles:\n- %s\n", strings.Join(files, "\n- "))
-	url, err := runGHPRCreate(ctx, repoRoot, baseBranch, gateBranch, title, body, gateBranch)
+	url, err := runGHPRCreate(ctx, repoRoot, originURL, baseBranch, gateBranch, title, body, gateBranch)
 	if err != nil {
 		if existingURL := strings.TrimSpace(existing.PRURL); existingURL != "" && isGHPRAlreadyExistsError(err) {
 			return existingURL, pushedSHA, nil
@@ -196,14 +255,20 @@ func isGHPRAlreadyExistsError(err error) bool {
 	return strings.Contains(msg, "pull request") && strings.Contains(msg, "already exists")
 }
 
-func runGHPRCreate(ctx context.Context, repoRoot, base, head, title, body, label string) (string, error) {
-	cmd := exec.CommandContext(ctx, "gh", "pr", "create",
+func runGHPRCreate(ctx context.Context, repoRoot, originURL, base, head, title, body, label string) (string, error) {
+	args := []string{"pr", "create"}
+	if repoSpec := gitutil.GHRepoSpecifier(originURL); repoSpec != "" {
+		args = append(args, "--repo", repoSpec)
+	}
+	args = append(args,
 		"--base", base,
 		"--head", head,
 		"--title", title,
 		"--body", body,
 	)
+	cmd := exec.CommandContext(ctx, "gh", args...)
 	cmd.Dir = repoRoot
+	cmd.Env = gitutil.CleanGHEnv(os.Environ())
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("gh pr create for %s failed: %w (%s)", label, err, strings.TrimSpace(string(out)))

@@ -994,21 +994,34 @@
        prev_status))
 
 ; Models internal/fleet/fleet.go gate status resolution when workflow is already on base:
+; - a conflicting unreconciled gate receipt (!same_repo_branch) is preserved untouched;
 ; - an existing opened gate PR transitions to pr_merged ONLY when --open-prs is active AND
 ;   origin exists AND confirms base ancestry + remote gate deletion;
-; - a previously closed gate PR with URL remains pr_closed so reopening is still reconciled.
+; - a previously closed gate PR with URL remains pr_closed so reopening is still reconciled;
+; - an unconfirmed pending gate creation in a local-only run stays pr_local_branch.
 (define-fun gate_satisfied_saved_status
-  ((prev_gate_status FleetPRStatus) (prev_gate_has_url Bool)
+  ((prev_existed Bool) (same_repo_branch Bool)
+   (prev_gate_status FleetPRStatus) (prev_gate_has_url Bool) (prev_has_pending Bool)
    (open_prs_mode Bool) (remote_state RemotePRState)
    (has_origin Bool) (gate_commit_merged_on_origin Bool)) FleetPRStatus
-  (let ((rec_status (reconcile_pr_status prev_gate_status open_prs_mode remote_state)))
-    (ite (= rec_status pr_opened)
+  (let ((rec_status (reconcile_pr_status prev_gate_status open_prs_mode remote_state))
+        (rec_pending (and (not open_prs_mode) prev_has_pending))
+        (conflicting_unreconciled
+          (and prev_existed (not same_repo_branch)
+               (or (= prev_gate_status pr_opened)
+                   prev_has_pending
+                   (and (= prev_gate_status pr_closed) prev_gate_has_url)))))
+    (ite conflicting_unreconciled
+         prev_gate_status
+    (ite (and prev_existed same_repo_branch (= rec_status pr_opened))
          (ite (and open_prs_mode has_origin gate_commit_merged_on_origin)
               pr_merged
               pr_opened)
-    (ite (and (= rec_status pr_closed) prev_gate_has_url)
+    (ite (and prev_existed same_repo_branch (= rec_status pr_closed) prev_gate_has_url)
          pr_closed
-         pr_merged))))
+    (ite (and prev_existed same_repo_branch rec_pending)
+         pr_local_branch
+         pr_merged))))))
 
 ; Explicit next-state transition functions for local-only runs (!open_prs_mode) over
 ; pending creation SHA, closed remote URL, origin lease SHA, and tracked base branch.
@@ -1163,11 +1176,17 @@
 
 ; Gate workflow present on base while gate PR is still OPEN (missing origin, unpublished
 ; local merge, local-only run, or independently-landed workflow) preserves pr_opened;
-; a closed gate PR with URL stays pr_closed across BOTH open_prs_mode=true and open_prs_mode=false.
+; a closed gate PR with URL stays pr_closed across BOTH open_prs_mode=true and open_prs_mode=false;
+; an unconfirmed pending gate PR during a local-only run stays pr_local_branch;
+; and a conflicting unreconciled gate receipt (!same_branch) preserves both status and base.
 (define-fun live_gate_saved () FleetPRStatus
-  (gate_satisfied_saved_status pr_opened true open_prs_mode remote_open has_origin gate_commit_merged_on_origin))
+  (gate_satisfied_saved_status true true pr_opened true false open_prs_mode remote_open has_origin gate_commit_merged_on_origin))
 (define-fun closed_gate_saved () FleetPRStatus
-  (gate_satisfied_saved_status pr_closed true open_prs_mode remote_closed has_origin gate_commit_merged_on_origin))
+  (gate_satisfied_saved_status true true pr_closed true false open_prs_mode remote_closed has_origin gate_commit_merged_on_origin))
+(define-fun pending_local_gate_saved () FleetPRStatus
+  (gate_satisfied_saved_status true true pr_local_branch false true false remote_state has_origin gate_commit_merged_on_origin))
+(define-fun conflicting_gate_saved () FleetPRStatus
+  (gate_satisfied_saved_status prev_existed same_branch prev_status prev_has_url prev_has_pending open_prs_mode remote_state has_origin gate_commit_merged_on_origin))
 
 ; Two-step same-branch sequence: opened -> local_branch -> opened.
 (define-fun step1_status () FleetPRStatus
@@ -1198,8 +1217,9 @@
     (=> (or (not open_prs_mode) (not has_origin) (not gate_commit_merged_on_origin))
         (= live_gate_saved pr_opened))
     (= closed_gate_saved pr_closed)
+    (= pending_local_gate_saved pr_local_branch)
     ; Local-only and gate-satisfied runs preserve pending creation SHA, closed PR URL,
-    ; same-branch origin lease, and the original tracked base branch on conflicting updates.
+    ; same-branch origin lease, and both status and tracked base branch on conflicting updates.
     (=> (and prev_existed prev_has_pending)
         (local_run_saved_pending prev_existed same_branch prev_has_pending))
     (=> (and prev_existed (= prev_status pr_closed) prev_has_url)
@@ -1207,7 +1227,8 @@
     (=> (and prev_existed same_branch prev_has_origin_lease)
         (local_run_saved_origin_lease prev_existed same_branch prev_has_origin_lease))
     (=> (and prev_existed (not same_branch) (or (= prev_status pr_opened) prev_has_pending (and (= prev_status pr_closed) prev_has_url)))
-        (and (= (local_run_saved_base prev_existed same_branch prev_status prev_has_pending (and (= prev_status pr_closed) prev_has_url) prev_base req_base)
+        (and (= conflicting_gate_saved prev_status)
+             (= (local_run_saved_base prev_existed same_branch prev_status prev_has_pending (and (= prev_status pr_closed) prev_has_url) prev_base req_base)
                 prev_base)
              (= (gate_satisfied_saved_base prev_existed same_branch prev_status prev_has_pending (and (= prev_status pr_closed) prev_has_url) prev_base req_base)
                 prev_base)))

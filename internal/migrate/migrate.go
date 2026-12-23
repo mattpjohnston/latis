@@ -427,7 +427,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			if opts.ExistingOpenPRs != nil {
 				existingPR = opts.ExistingOpenPRs[step.ID]
 			}
-			prURL, pushedSHA, prErr := openPullRequest(ctx, opts.RepoRoot, step, executed, verifiedBaseSHA, existingPR)
+			prURL, pushedSHA, prErr := openPullRequest(ctx, opts.RepoRoot, step, executed, verifiedBaseSHA, existingPR, opts.BeforePRCreate)
 			executed.PushedCommitSHA = pushedSHA
 			if prErr != nil {
 				executed.Status = StatusFailed
@@ -868,19 +868,19 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 		return fmt.Errorf("installed gate failed diff check: %s", diffChk.Error)
 	}
 	if opts.OpenPRs {
+		gateStepID := "install-gate"
+		if pack == model.PackHardening || pack == model.PackAll {
+			gateStepID = "install-gate:" + string(pack)
+		}
 		var existingGatePR ExistingPR
 		if opts.ExistingOpenPRs != nil {
-			gateStepID := "install-gate"
-			if pack == model.PackHardening || pack == model.PackAll {
-				gateStepID = "install-gate:" + string(pack)
-			}
 			if ep, ok := opts.ExistingOpenPRs[gateStepID]; ok {
 				existingGatePR = ep
 			} else {
 				existingGatePR = opts.ExistingOpenPRs["install-gate"]
 			}
 		}
-		prURL, pushedSHA, prErr := openGatePullRequest(ctx, opts.RepoRoot, opts.BaseBranch, gateBranch, gateCommitSHA, commitTitle, written, existingGatePR)
+		prURL, pushedSHA, prErr := openGatePullRequest(ctx, opts.RepoRoot, opts.BaseBranch, gateBranch, gateStepID, gateCommitSHA, commitTitle, written, existingGatePR, opts.BeforePRCreate)
 		report.InstallGatePushedSHA = pushedSHA
 		if prErr != nil {
 			return prErr

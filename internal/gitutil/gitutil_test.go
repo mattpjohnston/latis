@@ -99,3 +99,53 @@ func TestShowFileAndSSHTreePreservesRawSymlinkTarget(t *testing.T) {
 		t.Fatalf("ReadEntry(regular) = (%q, %v, %v)", string(gotBytes), isLink, err)
 	}
 }
+
+func TestSanitizedOriginURLAndGHHelpers(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"https://github.com/org/repo.git", "github.com/org/repo"},
+		{"https://user:secret@github.com/org/repo.git", "github.com/org/repo"},
+		{"https://ghe.example.internal/team/service", "ghe.example.internal/team/service"},
+		{"ssh://git@github.com:22/org/repo.git", "github.com/org/repo"},
+		{"git@github.com:org/repo.git", "github.com/org/repo"},
+		{"/tmp/local/origin.git", ""},
+		{"file:///tmp/local/origin.git", ""},
+		{"./origin.git", ""},
+		{`C:\repos\origin.git`, ""},
+		{"https://github.com/only-owner", ""},
+		{"https://github.com/org/repo/extra", ""},
+	}
+	for _, tc := range cases {
+		if got := gitutil.GHRepoSpecifier(tc.raw); got != tc.want {
+			t.Fatalf("GHRepoSpecifier(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	cleaned := gitutil.CleanGHEnv([]string{"PATH=/usr/bin", "GH_REPO=evil/other", "gh_repo=evil/lower", "HOME=/tmp"})
+	if slices.Contains(cleaned, "GH_REPO=evil/other") || slices.Contains(cleaned, "gh_repo=evil/lower") {
+		t.Fatalf("CleanGHEnv retained GH_REPO: %v", cleaned)
+	}
+	if !slices.Equal(cleaned, []string{"PATH=/usr/bin", "HOME=/tmp"}) {
+		t.Fatalf("CleanGHEnv = %v", cleaned)
+	}
+
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := gitutil.Command(t.Context(), repo, args...)
+		cmd.Env = append(cmd.Env, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-b", "main")
+	if got, err := gitutil.SanitizedOriginURL(t.Context(), repo); err != nil || got != "" {
+		t.Fatalf("SanitizedOriginURL without origin = (%q, %v), want (\"\", nil)", got, err)
+	}
+	runGit("remote", "add", "origin", "https://x-access-token:ghs_secret@github.com/org/repo.git")
+	if got, err := gitutil.SanitizedOriginURL(t.Context(), repo); err != nil || got != "https://github.com/org/repo.git" {
+		t.Fatalf("SanitizedOriginURL with creds = (%q, %v)", got, err)
+	}
+}

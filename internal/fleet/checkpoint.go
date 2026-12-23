@@ -669,6 +669,9 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 					pr.OriginCommitSHA = prev.CommitSHA
 				}
 			}
+			if (inheritRemoteMetadata || strings.TrimSpace(pr.PendingCreateSHA) != "") && pr.OriginRemoteURL == "" && prev.OriginRemoteURL != "" {
+				pr.OriginRemoteURL = prev.OriginRemoteURL
+			}
 			if pr.VerifiedTreeSHA == "" {
 				pr.VerifiedTreeSHA = prev.VerifiedTreeSHA
 			}

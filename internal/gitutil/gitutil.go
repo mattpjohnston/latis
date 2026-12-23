@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -132,4 +133,96 @@ func (g *SSHTree) ReadEntry(rel string) ([]byte, bool, string, error) {
 		return nil, false, "", fmt.Errorf("unsupported git mode %s for %s", mode, norm)
 	}
 	return data, false, "", nil
+}
+
+// SanitizedOriginURL returns the repository's origin remote URL with URL userinfo credentials removed.
+// It returns ("", nil) only when the repository has no "origin" remote; context cancellation or git
+// execution errors are returned fail-closed.
+func SanitizedOriginURL(ctx context.Context, repoRoot string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	out, err := Command(ctx, repoRoot, "remote", "get-url", "origin").CombinedOutput()
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
+		msg := strings.TrimSpace(string(out))
+		if strings.Contains(strings.ToLower(msg), "no such remote") {
+			return "", nil
+		}
+		return "", fmt.Errorf("git remote get-url origin: %w (%s)", err, msg)
+	}
+	raw := strings.TrimSpace(string(out))
+	if raw == "" {
+		return "", nil
+	}
+	if u, parseErr := url.Parse(raw); parseErr == nil && u.Scheme != "" {
+		u.User = nil
+		return u.String(), nil
+	}
+	return raw, nil
+}
+
+// GHRepoSpecifier extracts a canonical "HOST/OWNER/REPO" repository selector suitable for
+// `gh --repo` from an HTTPS, SSH, or SCP-style git remote URL. Local filesystem paths and
+// unrecognized URLs return "".
+func GHRepoSpecifier(rawOriginURL string) string {
+	raw := strings.TrimSpace(rawOriginURL)
+	if raw == "" {
+		return ""
+	}
+	var host, repoPath string
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return ""
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "http", "https", "ssh", "git":
+			host = strings.TrimSpace(u.Hostname())
+			repoPath = u.Path
+		default:
+			return ""
+		}
+	} else {
+		colon := strings.IndexByte(raw, ':')
+		slash := strings.IndexByte(raw, '/')
+		if colon <= 0 || (slash >= 0 && slash < colon) {
+			return ""
+		}
+		hostPart := raw[:colon]
+		if at := strings.LastIndexByte(hostPart, '@'); at >= 0 {
+			hostPart = hostPart[at+1:]
+		}
+		host = strings.TrimSpace(hostPart)
+		// Reject Windows drive letters such as C:\path\repo.git.
+		if len(host) <= 1 {
+			return ""
+		}
+		repoPath = raw[colon+1:]
+	}
+	if host == "" {
+		return ""
+	}
+	cleanPath := strings.Trim(strings.TrimSuffix(strings.TrimSpace(repoPath), ".git"), "/")
+	parts := strings.Split(cleanPath, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return ""
+	}
+	return host + "/" + parts[0] + "/" + parts[1]
+}
+
+// CleanGHEnv returns a copy of env with GH_REPO removed so ambient environment overrides
+// cannot redirect `gh` CLI invocations away from the target repository checkout.
+func CleanGHEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		key, _, hasEq := strings.Cut(entry, "=")
+		if hasEq && strings.EqualFold(key, "GH_REPO") {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
 }
