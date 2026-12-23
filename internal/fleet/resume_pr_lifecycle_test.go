@@ -2302,6 +2302,72 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 		}
 	})
 
+	t.Run("same_sha_historical_closed_pr_on_main_does_not_block_release_recovery", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		failBeforeMarker := filepath.Join(t.TempDir(), "fail-before-create")
+		prsFile, _ := installStatefulGHWithFaults(t, root, failBeforeMarker, "")
+		repo := initGitRepo(t, filepath.Join(root, "r"), map[string]string{"nginx/site.conf": rsWeakNginx})
+		_ = initOriginRemote(t, repo)
+
+		calls := 0
+		runner := fixAllNginxRunner("same-sha-base-switch-fixer", &calls, nil)
+		sameTS := gitDateGetenv("2026-12-14T12:00:00Z")
+		// Pass 1: open PR #1 against main with fixed timestamp T1.
+		if rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			BaseBranch: "main",
+			Migrate:    true,
+			OpenPRs:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Getenv:     sameTS,
+			Now:        fixedClock(1),
+		}); err != nil || rep1.HasFailures() {
+			t.Fatalf("pass 1 failed: err=%v rep=%+v", err, rep1)
+		}
+		// Close PR #1 on main, branch release from the exact same base commit, and hit transient 502
+		// on release with the EXACT SAME commit timestamp T1 (producing an identical commit SHA!).
+		setStatefulPRState(t, prsFile, 1, "CLOSED")
+		mustGit(t, repo, "branch", "release", "main")
+		mustGit(t, repo, "push", "-q", "origin", "release")
+		if err := os.WriteFile(failBeforeMarker, []byte("1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			BaseBranch: "release",
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Getenv:     sameTS,
+			Now:        fixedClock(2),
+		}); err != nil {
+			t.Fatalf("pass 2 unexpected top-level error: %v", err)
+		}
+		// Pass 3: retry on release MUST exclude known historical PR #1 (LastRemotePRNum=1) instead of
+		// falsely flagging it as retargeted, and open PR #2 cleanly!
+		rep3, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			BaseBranch: "release",
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Getenv:     sameTS,
+			Now:        fixedClock(3),
+		})
+		if err != nil || rep3.HasFailures() || len(readStatefulPRLines(t, prsFile)) != 2 {
+			t.Fatalf("pass 3 same-SHA release recovery failed: err=%v rep=%+v prs=%v", err, rep3, readStatefulPRLines(t, prsFile))
+		}
+	})
+
 	t.Run("closed_before_reconciliation_pr_retains_url_for_reopen_tracking", func(t *testing.T) {
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
@@ -2469,9 +2535,25 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 		}); recErr == nil || !strings.Contains(recErr.Error(), "retargeted") {
 			t.Fatalf("expected retargeted closed PR matching pending SHA to fail closed, got %v", recErr)
 		}
+		// Also verify a PR that was BOTH updated (different SHA) AND retargeted to "release" AND closed
+		// before reconciliation STILL fails closed instead of clearing the pending reservation!
+		updateStatefulPRField(t, prsFile, 1, 4, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
+		if _, recErr := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repoB},
+			StateDir:   stateDir,
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(3),
+		}); recErr == nil || !strings.Contains(recErr.Error(), "cannot safely confirm absence") {
+			t.Fatalf("expected updated+retargeted+closed PR to fail closed instead of clearing pending reservation, got %v", recErr)
+		}
 		ckpt, loadErr := fleet.LoadCheckpoint(stateDir)
 		if loadErr != nil || ckpt.CountActiveBudgetPRs() != 1 {
-			t.Fatalf("pending reservation must remain active after retargeted terminal PR error, got err=%v count=%d", loadErr, ckpt.CountActiveBudgetPRs())
+			t.Fatalf("pending reservation must remain active after retargeted/updated terminal PR errors, got err=%v count=%d", loadErr, ckpt.CountActiveBudgetPRs())
 		}
 	})
 

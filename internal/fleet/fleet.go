@@ -1348,6 +1348,11 @@ func reconcileRemotePRStates(
 						key, cand.URL, pr.Branch, pr.BaseBranch, gitutil.ShortSHA(cand.HeadRefOid), gitutil.ShortSHA(pendingSHA))
 				}
 				if cand.State == "MERGED" || cand.State == "CLOSED" {
+					candNum, hasCandNum := parsePRNumber(cand.URL)
+					isKnownHistorical := cand.URL == trackedURL || (hasTrackedNum && hasCandNum && candNum <= trackedNum)
+					if isKnownHistorical {
+						continue
+					}
 					if strings.TrimSpace(cand.HeadRefOid) == pendingSHA {
 						if pr.BaseBranch != "" && cand.BaseRefName != pr.BaseBranch {
 							return fmt.Errorf("reconcile pending PR %s: remote %s PR %s for %s targets base %q (expected %q; PR retargeted on GitHub before %s)",
@@ -1362,12 +1367,10 @@ func reconcileRemotePRStates(
 						}
 						continue
 					}
-					if (pr.BaseBranch == "" || cand.BaseRefName == pr.BaseBranch) && cand.URL != trackedURL {
-						candNum, hasCandNum := parsePRNumber(cand.URL)
-						isOlderHistorical := hasTrackedNum && hasCandNum && candNum <= trackedNum
-						if !isOlderHistorical && ambiguousTerminal == nil {
-							ambiguousTerminal = cand
-						}
+					// Any newer unrecognized same-repo, same-head terminal PR (regardless of base,
+					// in case it was updated AND retargeted before closing) makes absence ambiguous.
+					if ambiguousTerminal == nil {
+						ambiguousTerminal = cand
 					}
 				}
 			}
