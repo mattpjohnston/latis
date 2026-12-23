@@ -1125,13 +1125,6 @@
    (gate_commit_merged_on_origin Bool)) Bool
   (and open_prs_mode has_origin origin_identity_matches gate_commit_merged_on_origin))
 
-(define-fun gate_satisfied_saved_origin_lease
-  ((prev_existed Bool) (same_repo_head Bool) (prev_has_origin_lease Bool)
-   (open_prs_mode Bool) (has_origin Bool) (origin_identity_matches Bool)
-   (gate_commit_merged_on_origin Bool)) Bool
-  (and prev_existed same_repo_head prev_has_origin_lease
-       (not (gate_effective_merged_on_origin open_prs_mode has_origin origin_identity_matches gate_commit_merged_on_origin))))
-
 ; Models fleet.Run + UpsertPR open-PR preservation across repo_path and (head, base) changes:
 ; - reassigning a repo_id to a different repo_path while pr_opened is ALWAYS rejected;
 ; - under --open-prs, switching (head, base) while pr_opened is rejected;
@@ -1208,6 +1201,22 @@
        (not req_has_origin_lease)
        (or prev_has_origin_lease
            (and (= prev_status pr_opened) prev_has_commit))))
+
+; Composes fleet.go's gate-satisfied requested lease with checkpoint.go:UpsertPR lease inheritance:
+; - when not confirmed merged on origin, same-head lease is explicitly preserved even across base switches;
+; - when confirmed merged on origin (same branch, matching origin), UpsertPR inherits the historical lease.
+(define-fun gate_satisfied_saved_origin_lease
+  ((prev_existed Bool) (same_repo_head Bool) (same_branch Bool)
+   (prev_status FleetPRStatus) (prev_has_origin_lease Bool) (prev_has_commit Bool)
+   (open_prs_mode Bool) (has_origin Bool) (origin_identity_matches Bool)
+   (gate_commit_merged_on_origin Bool)) Bool
+  (let ((explicit_lease
+          (and prev_existed same_repo_head prev_has_origin_lease
+               (not (gate_effective_merged_on_origin open_prs_mode has_origin origin_identity_matches gate_commit_merged_on_origin)))))
+    (or explicit_lease
+        (upsert_inherits_prev_origin_lease
+          prev_existed same_branch origin_identity_matches
+          prev_status pr_merged prev_has_origin_lease prev_has_commit explicit_lease))))
 
 (define-fun upsert_pr_newly_opened
   ((prev_existed Bool) (same_branch Bool)
@@ -1399,7 +1408,11 @@
         (local_run_saved_origin_lease prev_existed same_repo_head prev_has_origin_lease))
     (=> (and prev_existed same_repo_head prev_has_origin_lease
              (not (gate_effective_merged_on_origin open_prs_mode has_origin origin_identity_matches gate_commit_merged_on_origin)))
-        (gate_satisfied_saved_origin_lease prev_existed same_repo_head prev_has_origin_lease open_prs_mode has_origin origin_identity_matches gate_commit_merged_on_origin))
+        (gate_satisfied_saved_origin_lease prev_existed same_repo_head same_branch prev_status prev_has_origin_lease prev_has_commit open_prs_mode has_origin origin_identity_matches gate_commit_merged_on_origin))
+    ; Confirmed gate merge on origin (same branch, matching origin) also retains the historical lease via UpsertPR.
+    (=> (and prev_existed same_repo_head same_branch (= prev_status pr_opened)
+             prev_has_origin_lease (gate_effective_merged_on_origin open_prs_mode has_origin origin_identity_matches gate_commit_merged_on_origin))
+        (gate_satisfied_saved_origin_lease prev_existed same_repo_head same_branch prev_status prev_has_origin_lease prev_has_commit open_prs_mode has_origin origin_identity_matches gate_commit_merged_on_origin))
     (=> (and prev_existed (not same_branch) (or (= prev_status pr_opened) prev_has_pending (and (= prev_status pr_closed) prev_has_url)))
         (= (local_run_saved_base prev_existed same_repo_head same_branch prev_status prev_has_pending prev_has_url prev_has_origin_lease prev_has_origin_url legacy_origin_matches prev_base req_base)
            prev_base))

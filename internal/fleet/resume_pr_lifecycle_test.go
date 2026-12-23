@@ -1637,9 +1637,10 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 		mustGit(t, repo, "commit", "-qm", "add weak nginx/new.conf")
 		mustGit(t, repo, "push", "-q", "origin", "main")
 
-		// Reconcile merged PR #1, then run an intervening local-only migration (which clears PRURL
-		// on the local branch while preserving LastRemotePRNum=1 so historical merged PR #1 is not
-		// mistaken for an ambiguous newer terminal PR when Pass 2 hits a transient 502!).
+		// Reconcile merged PR #1, then run an intervening local-only migration on an alternate base
+		// ("release", same head branch & origin) which clears PRURL while preserving BOTH
+		// OriginCommitSHA and LastRemotePRNum=1 so returning to main + hitting transient 502
+		// recognizes historical merged PR #1 instead of failing as ambiguousTerminal!
 		reconcileOpts := opts
 		reconcileOpts.Resume = true
 		reconcileOpts.Budget = fleet.Budget{MaxWave: 1}
@@ -1647,12 +1648,14 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 		if _, recErr := fleet.Run(t.Context(), reconcileOpts); recErr != nil {
 			t.Fatalf("pass 1b reconcile merged PR #1 error: %v", recErr)
 		}
+		mustGit(t, repo, "branch", "release", "main")
 		localOpts := opts
 		localOpts.Resume = true
+		localOpts.BaseBranch = "release"
 		localOpts.OpenPRs = false
 		localOpts.Now = fixedClock(3)
 		if repLocal, locErr := fleet.Run(t.Context(), localOpts); locErr != nil || repLocal.HasFailures() {
-			t.Fatalf("pass 1c intervening local-only migration failed: err=%v rep=%+v", locErr, repLocal)
+			t.Fatalf("pass 1c intervening local-only release migration failed: err=%v rep=%+v", locErr, repLocal)
 		}
 		if err := os.WriteFile(failBeforeMarker, []byte("1\n"), 0o600); err != nil {
 			t.Fatal(err)
