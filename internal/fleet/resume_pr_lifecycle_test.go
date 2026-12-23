@@ -3434,6 +3434,34 @@ func TestFleetRemoteLifecycleAndBaseIntegrityGuards(t *testing.T) {
 					pass, gotPR, originA, origPR.OriginCommitSHA)
 			}
 		}
+
+		// Renaming origin -> upstream (leaving no "origin" remote) on a CLOSED origin-bound PR
+		// MUST ALSO fail closed before pushing or calling gh pr create!
+		mustGit(t, repo, "remote", "set-url", "origin", originA)
+		mustGit(t, repo, "remote", "set-url", "--push", "origin", originA)
+		mustGit(t, repo, "remote", "rename", "origin", "upstream")
+		prsBeforeRename := len(readStatefulPRLines(t, prsFile))
+		repRenamed, renErr := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Getenv:     gitDateGetenv("2026-12-15T06:00:00Z"),
+			Now:        fixedClock(6),
+		})
+		if renErr != nil {
+			t.Fatalf("renamed-origin replacement unexpected top-level error: %v", renErr)
+		}
+		rcRen := findRepoCheckpoint(t, repRenamed.Repos, "r")
+		if rcRen.Status != fleet.RepoFailed || !strings.Contains(rcRen.Error, "tracked PR origin") {
+			t.Fatalf("renamed origin (missing origin remote) on closed origin-bound PR must fail closed, got status=%s err=%q", rcRen.Status, rcRen.Error)
+		}
+		if gotPRs := len(readStatefulPRLines(t, prsFile)); gotPRs != prsBeforeRename {
+			t.Fatalf("renamed origin replacement must not invoke gh pr create: prs=%d want %d", gotPRs, prsBeforeRename)
+		}
 	})
 
 	t.Run("gate_merge_inference_rejects_unrelated_fork_origin", func(t *testing.T) {

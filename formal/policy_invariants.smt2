@@ -1167,6 +1167,19 @@
        (not req_has_url)
        prev_has_url))
 
+(define-fun upsert_inherits_prev_origin_lease
+  ((prev_existed Bool) (same_branch Bool) (origin_matches Bool)
+   (prev_status FleetPRStatus) (req_status FleetPRStatus)
+   (prev_has_origin_lease Bool) (prev_has_commit Bool) (req_has_origin_lease Bool)) Bool
+  (and prev_existed
+       same_branch
+       origin_matches
+       (or (not (= req_status pr_local_branch))
+           (= prev_status pr_opened))
+       (not req_has_origin_lease)
+       (or prev_has_origin_lease
+           (and (= prev_status pr_opened) prev_has_commit))))
+
 (define-fun upsert_pr_newly_opened
   ((prev_existed Bool) (same_branch Bool)
    (prev_status FleetPRStatus) (req_status FleetPRStatus)) Bool
@@ -1210,6 +1223,8 @@
 (declare-const gate_commit_merged_on_origin Bool)
 (declare-const prev_has_pending Bool)
 (declare-const prev_has_origin_lease Bool)
+(declare-const prev_has_commit Bool)
+(declare-const req_has_origin_lease Bool)
 (declare-const prev_base Int)
 (declare-const req_base Int)
 
@@ -1220,6 +1235,9 @@
 
 (define-fun inh_url () Bool
   (upsert_inherits_prev_url prev_existed same_branch origin_identity_matches prev_status req_status prev_has_url req_has_url))
+
+(define-fun inh_origin_lease () Bool
+  (upsert_inherits_prev_origin_lease prev_existed same_branch origin_identity_matches prev_status req_status prev_has_origin_lease prev_has_commit req_has_origin_lease))
 
 (define-fun origin_upsert_ok () Bool
   (upsert_origin_allowed prev_existed same_branch origin_identity_matches prev_status))
@@ -1300,11 +1318,15 @@
              (= next_opened_count opened_count)))
     (=> (and prev_existed same_branch origin_identity_matches (= prev_status pr_opened) (= req_status pr_local_branch))
         (and (= eff_status pr_opened)
-             (=> prev_has_url (or req_has_url inh_url))))
+             (=> prev_has_url (or req_has_url inh_url))
+             (=> (or prev_has_origin_lease prev_has_commit) (or req_has_origin_lease inh_origin_lease))))
     (=> (and (= req_status pr_local_branch) (not (= prev_status pr_opened)))
-        (not inh_url))
-    ; Incompatible origins never inherit remote metadata or overwrite an opened receipt.
-    (=> (not origin_identity_matches) (not inh_url))
+        (and (not inh_url)
+             (not inh_origin_lease)))
+    ; Incompatible origins never inherit remote metadata (PRURL or OriginCommitSHA/fallback) or overwrite an opened receipt.
+    (=> (not origin_identity_matches)
+        (and (not inh_url)
+             (not inh_origin_lease)))
     (=> (and prev_existed same_branch (= prev_status pr_opened) (not origin_identity_matches))
         (and (not origin_upsert_ok)
              (= origin_upsert_status pr_opened)))

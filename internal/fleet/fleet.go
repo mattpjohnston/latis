@@ -1830,7 +1830,7 @@ func executeBudgetedRepoMigration(
 		var existingGatePRs map[string]migrate.ExistingPR
 		if opts.OpenPRs && !gateUpdateInPlace && gateSameRepoHead && hasTrackedRemoteIdentity(prevGate) {
 			curOriginURL, originErr := gitutil.SanitizedOriginURL(ctx, tgt.Path)
-			originCompatible := originErr == nil && (curOriginURL == "" || originMatchesTrackedPR(prevGate, curOriginURL))
+			originCompatible := originErr == nil && curOriginURL != "" && originMatchesTrackedPR(prevGate, curOriginURL)
 			if originCompatible {
 				expectedRemoteSHA := strings.TrimSpace(prevGate.OriginCommitSHA)
 				if expectedRemoteSHA == "" && (prevGate.Status == PRStatusMerged || prevGate.Status == PRStatusClosed) {
@@ -2142,7 +2142,7 @@ func executeBudgetedRepoMigration(
 		var existingOpenPRs map[string]migrate.ExistingPR
 		if opts.OpenPRs && !opts.DryRun && !stepUpdateInPlace && stepSameRepoHead && hasTrackedRemoteIdentity(prevStepPR) {
 			curOriginURL, originErr := gitutil.SanitizedOriginURL(ctx, tgt.Path)
-			originCompatible := originErr == nil && (curOriginURL == "" || originMatchesTrackedPR(prevStepPR, curOriginURL))
+			originCompatible := originErr == nil && curOriginURL != "" && originMatchesTrackedPR(prevStepPR, curOriginURL)
 			if originCompatible {
 				expectedRemoteSHA := strings.TrimSpace(prevStepPR.OriginCommitSHA)
 				if expectedRemoteSHA == "" && (prevStepPR.Status == PRStatusMerged || prevStepPR.Status == PRStatusClosed) {
@@ -2970,18 +2970,31 @@ func gitLookupRef(ctx context.Context, repoRoot, ref string) (sha string, exists
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return "", false, ctxErr
 	}
-	out, cmdErr := gitutil.Command(ctx, repoRoot, "show-ref", "--verify", "--hash", ref).CombinedOutput()
+	cmd := gitutil.Command(ctx, repoRoot, "show-ref", "--verify", "--hash", ref)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	cmdErr := cmd.Run()
 	if cmdErr == nil {
-		return strings.TrimSpace(string(out)), true, nil
+		return strings.TrimSpace(stdout.String()), true, nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return "", false, ctxErr
 	}
-	msg := strings.TrimSpace(string(out))
-	if strings.Contains(strings.ToLower(msg), "not a valid ref") {
+	// Distinguish genuine ref absence (git show-ref --exists exit code 2) from permission/I/O
+	// failures (exit code 1 or other non-2 errors) so unreadable refs never masquerade as absent.
+	existsOut, existsErr := gitutil.Command(ctx, repoRoot, "show-ref", "--exists", ref).CombinedOutput()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", false, ctxErr
+	}
+	if existsErr == nil {
+		return "", true, fmt.Errorf("lookup git ref %s: ref exists but hash lookup failed: %w (%s)", ref, cmdErr, strings.TrimSpace(stderr.String()))
+	}
+	var exitErr *exec.ExitError
+	if errors.As(existsErr, &exitErr) && exitErr.ExitCode() == 2 {
 		return "", false, nil
 	}
-	return "", false, fmt.Errorf("lookup git ref %s: %w (%s)", ref, cmdErr, msg)
+	return "", false, fmt.Errorf("lookup git ref %s: %w (%s)", ref, existsErr, strings.TrimSpace(string(existsOut)))
 }
 
 func gitCompareAndSwapRemoteTrackingRef(ctx context.Context, repoRoot, remote, branch, wantSHA, oldSHA string) error {
@@ -3319,7 +3332,8 @@ func persistPendingPushedPR(
 	sameRepoBranch := sameRepoHead &&
 		(prev.BaseBranch == "" || prev.BaseBranch == baseBranch)
 	hasTrackedRemote := existed && hasTrackedRemoteIdentity(prev)
-	if hasTrackedRemote && originRemoteURL != "" && !originMatchesTrackedPR(prev, originRemoteURL) {
+	wasOriginBound := existed && (strings.TrimSpace(prev.OriginRemoteURL) != "" || strings.TrimSpace(prev.OriginCommitSHA) != "")
+	if hasTrackedRemote && (originRemoteURL != "" || wasOriginBound) && !originMatchesTrackedPR(prev, originRemoteURL) {
 		return false, fmt.Errorf("refusing to persist pending PR %s: origin %q does not match tracked PR origin %q", key, originRemoteURL, prev.OriginRemoteURL)
 	}
 	status := PRStatusLocalBranch
@@ -3329,7 +3343,7 @@ func persistPendingPushedPR(
 		prURL = prev.PRURL
 	}
 	originLeaseSHA := cleanPushed
-	if originLeaseSHA == "" && sameRepoHead && hasTrackedRemote && (originRemoteURL == "" || originMatchesTrackedPR(prev, originRemoteURL)) {
+	if originLeaseSHA == "" && sameRepoHead && hasTrackedRemote && originRemoteURL != "" && originMatchesTrackedPR(prev, originRemoteURL) {
 		originLeaseSHA = strings.TrimSpace(prev.OriginCommitSHA)
 		if originLeaseSHA == "" && (prev.Status == PRStatusMerged || prev.Status == PRStatusClosed) {
 			originLeaseSHA = strings.TrimSpace(prev.CommitSHA)
