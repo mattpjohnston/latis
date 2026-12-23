@@ -68,6 +68,9 @@ func openPullRequest(
 		return "", "", fmt.Errorf("resolve origin remote before opening PR for %s: %w", step.ID, originErr)
 	}
 	hasOrigin := gitHasRemote(ctx, repoRoot, "origin")
+	if !hasOrigin && gitHasAnyRemote(ctx, repoRoot) {
+		return "", "", fmt.Errorf("refusing to open PR for %s: git remote \"origin\" is missing (cannot push verified branch to non-origin remotes)", step.ID)
+	}
 	if hasOrigin {
 		if originURL == "" {
 			return "", "", fmt.Errorf("refusing to open PR for %s: origin remote URL is empty", step.ID)
@@ -90,8 +93,8 @@ func openPullRequest(
 		}
 	}
 
-	// Persist durable pending reservation BEFORE any remote git push or gh pr create so a crash
-	// or checkpoint write failure cannot leave an untracked pushed branch or created PR.
+	// Persist durable pending reservation BEFORE any remote git push or gh pr create when the
+	// caller supplies a hook (fleet passes it when origin is configured or a prior receipt was origin-bound).
 	if beforePRCreate != nil {
 		if hookErr := beforePRCreate(ctx, PendingPRInfo{
 			StepID:          step.ID,
@@ -217,6 +220,9 @@ func openGatePullRequest(
 		return "", "", fmt.Errorf("resolve origin remote before opening gate PR %s: %w", gateBranch, originErr)
 	}
 	hasOrigin := gitHasRemote(ctx, repoRoot, "origin")
+	if !hasOrigin && gitHasAnyRemote(ctx, repoRoot) {
+		return "", "", fmt.Errorf("refusing to open gate PR %s: git remote \"origin\" is missing (cannot push verified gate branch to non-origin remotes)", gateBranch)
+	}
 	if hasOrigin {
 		if originURL == "" {
 			return "", "", fmt.Errorf("refusing to open gate PR %s: origin remote URL is empty", gateBranch)

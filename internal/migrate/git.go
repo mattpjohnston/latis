@@ -164,6 +164,11 @@ func gitHasRemote(ctx context.Context, repoRoot, remote string) bool {
 	return err == nil
 }
 
+func gitHasAnyRemote(ctx context.Context, repoRoot string) bool {
+	out, err := runGit(ctx, repoRoot, "remote")
+	return err == nil && strings.TrimSpace(out) != ""
+}
+
 func gitLSRemoteBranch(ctx context.Context, repoRoot, remote, branch string) (string, bool, error) {
 	ref := "refs/heads/" + branch
 	out, err := runGit(ctx, repoRoot, "ls-remote", "--heads", remote, ref)

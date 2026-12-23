@@ -2281,10 +2281,52 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 			t.Fatal(err)
 		}
 		pr := ckpt2.PRs[fleet.PRKey("r", "w2-tls-proxy")]
-		if pr.BaseBranch != "release" || pr.PendingCreateSHA == "" || pr.PRURL != "" || pr.Status != fleet.PRStatusLocalBranch {
-			t.Fatalf("pending replacement on release must not inherit closed main PR URL/status, got %+v", pr)
+		if pr.BaseBranch != "release" || pr.PendingCreateSHA == "" || pr.PRURL != "" || pr.Status != fleet.PRStatusLocalBranch || pr.PriorClosedPRURL != "https://github.com/example/fleet/pull/1" || pr.PriorClosedBaseBranch != "main" {
+			t.Fatalf("pending replacement on release must preserve prior closed main PR separately without attaching URL, got %+v", pr)
 		}
-		// Retry release with a third distinct timestamp T3 -> succeeds via retained head lease!
+		// Reconcile confirmed absence via an unrelated repoB run, then reopen PR #1 on main:
+		// PR #1 MUST be restored to PRStatusClosed on confirmed absence and PRStatusOpened on reopen,
+		// enforcing MaxOpenPRs=1 against repoB!
+		repoB := initGitRepo(t, filepath.Join(root, "b-svc"), map[string]string{"nginx/site.conf": rsWeakNginx})
+		_ = initOriginRemote(t, repoB)
+		if _, recErr := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repoB},
+			StateDir:   stateDir,
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxWave: 1, MaxOpenPRs: 1},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(3),
+		}); recErr != nil {
+			t.Fatalf("pass 2b reconcile confirmed absence error: %v", recErr)
+		}
+		ckpt2b, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if restored := ckpt2b.PRs[fleet.PRKey("r", "w2-tls-proxy")]; restored.Status != fleet.PRStatusClosed || restored.BaseBranch != "main" || restored.PRURL != "https://github.com/example/fleet/pull/1" || restored.PendingCreateSHA != "" {
+			t.Fatalf("confirmed absence of cross-base replacement must restore closed main PR #1, got %+v", restored)
+		}
+		// Maintainer reopens PR #1 on main -> repoB MUST defer under MaxOpenPRs=1!
+		setStatefulPRState(t, prsFile, 1, "OPEN")
+		repReopen, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repoB},
+			StateDir:   stateDir,
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(4),
+		})
+		if err != nil || repReopen.HasFailures() || findRepoCheckpoint(t, repReopen.Repos, "b-svc").Status != fleet.RepoBudgetDeferred {
+			t.Fatalf("reopened PR #1 after failed cross-base replacement must enforce MaxOpenPRs=1 against repoB: err=%v rep=%+v", err, repReopen)
+		}
+		// Close PR #1 again and retry release with a third distinct timestamp T3 -> succeeds via retained head lease!
+		setStatefulPRState(t, prsFile, 1, "CLOSED")
 		rep3, err := fleet.Run(t.Context(), fleet.Options{
 			RepoPaths:  []string{repo},
 			StateDir:   stateDir,
@@ -2295,7 +2337,7 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 			MaxRetries: 1,
 			Runner:     runner,
 			Getenv:     gitDateGetenv("2026-12-14T14:00:00Z"),
-			Now:        fixedClock(3),
+			Now:        fixedClock(5),
 		})
 		if err != nil || rep3.HasFailures() || len(readStatefulPRLines(t, prsFile)) != 2 {
 			t.Fatalf("pass 3 replacement on release failed: err=%v rep=%+v prs=%v", err, rep3, readStatefulPRLines(t, prsFile))
@@ -3563,11 +3605,63 @@ func TestFleetRemoteLifecycleAndBaseIntegrityGuards(t *testing.T) {
 			t.Fatalf("renamed-origin replacement unexpected top-level error: %v", renErr)
 		}
 		rcRen := findRepoCheckpoint(t, repRenamed.Repos, "r")
-		if rcRen.Status != fleet.RepoFailed || !strings.Contains(rcRen.Error, "tracked PR origin") {
+		if rcRen.Status != fleet.RepoFailed || !strings.Contains(rcRen.Error, "origin") {
 			t.Fatalf("renamed origin (missing origin remote) on closed origin-bound PR must fail closed, got status=%s err=%q", rcRen.Status, rcRen.Error)
 		}
 		if gotPRs := len(readStatefulPRLines(t, prsFile)); gotPRs != prsBeforeRename {
 			t.Fatalf("renamed origin replacement must not invoke gh pr create: prs=%d want %d", gotPRs, prsBeforeRename)
+		}
+	})
+
+	t.Run("fresh_repo_without_origin_does_not_strand_fleet_reservation", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		failNoRemote := filepath.Join(t.TempDir(), "fail-no-remote")
+		prsFile, _ := installStatefulGHWithFaults(t, root, failNoRemote, "")
+		// repoNoOrigin has ZERO git remotes; repoHealthy has a valid origin remote.
+		repoNoOrigin := initGitRepo(t, filepath.Join(root, "a-no-origin"), map[string]string{"nginx/site.conf": rsWeakNginx})
+		repoHealthy := initGitRepo(t, filepath.Join(root, "b-healthy"), map[string]string{"nginx/site.conf": rsWeakNginx})
+		_ = initOriginRemote(t, repoHealthy)
+		if err := os.WriteFile(failNoRemote, []byte("1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		calls := 0
+		runner := fixAllNginxRunner("no-origin-fleet-fixer", &calls, nil)
+		// Pass 1 fails gh pr create on repoNoOrigin (no git remotes -> must NOT persist a stranded pending reservation).
+		if _, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repoNoOrigin},
+			StateDir:   stateDir,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(1),
+		}); err != nil {
+			t.Fatalf("pass 1 unexpected top-level error: %v", err)
+		}
+		ckpt1, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ckpt1.CountActiveBudgetPRs() != 0 {
+			t.Fatalf("fresh remoteless repo failure must not strand pending PR reservation, got count=%d prs=%+v", ckpt1.CountActiveBudgetPRs(), ckpt1.PRs)
+		}
+		// Pass 2 targeting unrelated healthy repoB MUST succeed cleanly under MaxOpenPRs=1!
+		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repoHealthy},
+			StateDir:   stateDir,
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(2),
+		})
+		if err != nil || rep2.HasFailures() || len(readStatefulPRLines(t, prsFile)) != 1 {
+			t.Fatalf("unrelated healthy repo must not be blocked by remoteless repo failure: err=%v rep=%+v prs=%v", err, rep2, readStatefulPRLines(t, prsFile))
 		}
 	})
 

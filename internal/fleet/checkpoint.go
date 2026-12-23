@@ -711,6 +711,12 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 	}
 	if pr.Status == PRStatusOpened {
 		pr.PendingCreateSHA = ""
+		pr.PriorClosedPRURL = ""
+		pr.PriorClosedBaseBranch = ""
+	}
+	if strings.TrimSpace(pr.PendingCreateSHA) == "" {
+		pr.PriorClosedPRURL = ""
+		pr.PriorClosedBaseBranch = ""
 	}
 	if n, ok := parsePRNumber(pr.PRURL); ok && n > pr.LastRemotePRNum {
 		pr.LastRemotePRNum = n

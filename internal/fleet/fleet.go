@@ -1389,6 +1389,8 @@ func reconcileRemotePRStates(
 					pr.OriginRemoteURL = gotOriginURL
 				}
 				pr.PendingCreateSHA = ""
+				pr.PriorClosedPRURL = ""
+				pr.PriorClosedBaseBranch = ""
 				pr.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 				ckpt.PRs[key] = pr
 				changed = true
@@ -1413,6 +1415,8 @@ func reconcileRemotePRStates(
 					pr.OriginRemoteURL = gotOriginURL
 				}
 				pr.PendingCreateSHA = ""
+				pr.PriorClosedPRURL = ""
+				pr.PriorClosedBaseBranch = ""
 				pr.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 				ckpt.PRs[key] = pr
 				changed = true
@@ -1448,7 +1452,18 @@ func reconcileRemotePRStates(
 			}
 			// Confirmed no PR in any state was created for pendingSHA on GitHub: release the pending
 			// budget reservation while keeping OriginCommitSHA so retry can lease-update safely.
+			// If this failed attempt was a cross-base replacement for a prior closed PR, restore the
+			// prior closed PR URL & base so subsequent reopens on GitHub remain tracked!
 			pr.PendingCreateSHA = ""
+			if priorURL := strings.TrimSpace(pr.PriorClosedPRURL); priorURL != "" {
+				pr.Status = PRStatusClosed
+				pr.PRURL = priorURL
+				if priorBase := strings.TrimSpace(pr.PriorClosedBaseBranch); priorBase != "" {
+					pr.BaseBranch = priorBase
+				}
+				pr.PriorClosedPRURL = ""
+				pr.PriorClosedBaseBranch = ""
+			}
 			pr.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 			ckpt.PRs[key] = pr
 			changed = true
@@ -1860,8 +1875,9 @@ func executeBudgetedRepoMigration(
 		}
 		priorGateLocalSHA := gitBranchCommitSHA(ctx, tgt.Path, wantGateBranch)
 		gateReservedBudget := false
+		gateWasOriginBound := gateExisted && (strings.TrimSpace(prevGate.OriginRemoteURL) != "" || strings.TrimSpace(prevGate.OriginCommitSHA) != "")
 		var gateBeforePRCreate func(context.Context, migrate.PendingPRInfo) error
-		if opts.OpenPRs && !gateUpdateInPlace {
+		if opts.OpenPRs && !gateUpdateInPlace && (hasOrigin || gateWasOriginBound) {
 			gateBeforePRCreate = func(hookCtx context.Context, info migrate.PendingPRInfo) error {
 				prevTouched := touchedRepo
 				prevReposMigrated := ckpt.Usage.ReposMigrated
@@ -1941,6 +1957,8 @@ func executeBudgetedRepoMigration(
 		gateOriginRemoteURL := ""
 		gatePendingCreateSHA := ""
 		gatePendingUpdateSHA := ""
+		gatePriorClosedURL := ""
+		gatePriorClosedBase := ""
 		gateMergedOnOrigin := false
 		gatePRURL := gateRep.InstallGatePRURL
 		switch {
@@ -2032,6 +2050,8 @@ func executeBudgetedRepoMigration(
 		if !opts.OpenPRs && gateSameRepoBranch {
 			if strings.TrimSpace(prevGate.PendingCreateSHA) != "" {
 				gatePendingCreateSHA = prevGate.PendingCreateSHA
+				gatePriorClosedURL = prevGate.PriorClosedPRURL
+				gatePriorClosedBase = prevGate.PriorClosedBaseBranch
 				if gateOriginRemoteURL == "" {
 					gateOriginRemoteURL = prevGate.OriginRemoteURL
 				}
@@ -2051,25 +2071,27 @@ func executeBudgetedRepoMigration(
 			gateTreeSHA := gitRevParse(ctx, tgt.Path, "refs/heads/"+gateBranch+"^{tree}")
 			gateInputs := curMigKey
 			newlyOpened, upErr := ckpt.UpsertPR(TrackedPR{
-				RepoID:           tgt.ID,
-				RepoPath:         tgt.Path,
-				Policy:           tgt.Policy,
-				Pack:             wantPack,
-				BaseCommitSHA:    headSHA,
-				StepID:           installGateStepIDForPack(wantPack),
-				Wave:             0,
-				Branch:           gateBranch,
-				BaseBranch:       tgt.BaseBranch,
-				CommitSHA:        gateCommitSHA,
-				OriginCommitSHA:  gateOriginCommitSHA,
-				OriginRemoteURL:  gateOriginRemoteURL,
-				PendingCreateSHA: gatePendingCreateSHA,
-				PendingUpdateSHA: gatePendingUpdateSHA,
-				VerifiedTreeSHA:  gateTreeSHA,
-				VerifiedInputs:   &gateInputs,
-				PRURL:            gatePRURL,
-				Status:           gateStatus,
-				UpdatedAt:        nowFn().UTC().Format(time.RFC3339),
+				RepoID:                tgt.ID,
+				RepoPath:              tgt.Path,
+				Policy:                tgt.Policy,
+				Pack:                  wantPack,
+				BaseCommitSHA:         headSHA,
+				StepID:                installGateStepIDForPack(wantPack),
+				Wave:                  0,
+				Branch:                gateBranch,
+				BaseBranch:            tgt.BaseBranch,
+				CommitSHA:             gateCommitSHA,
+				OriginCommitSHA:       gateOriginCommitSHA,
+				OriginRemoteURL:       gateOriginRemoteURL,
+				PendingCreateSHA:      gatePendingCreateSHA,
+				PendingUpdateSHA:      gatePendingUpdateSHA,
+				PriorClosedPRURL:      gatePriorClosedURL,
+				PriorClosedBaseBranch: gatePriorClosedBase,
+				VerifiedTreeSHA:       gateTreeSHA,
+				VerifiedInputs:        &gateInputs,
+				PRURL:                 gatePRURL,
+				Status:                gateStatus,
+				UpdatedAt:             nowFn().UTC().Format(time.RFC3339),
 			})
 			if upErr != nil {
 				partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
@@ -2177,8 +2199,9 @@ func executeBudgetedRepoMigration(
 
 		priorStepLocalSHA := gitBranchCommitSHA(ctx, tgt.Path, step.Branch)
 		stepReservedBudget := false
+		stepWasOriginBound := stepExisted && (strings.TrimSpace(prevStepPR.OriginRemoteURL) != "" || strings.TrimSpace(prevStepPR.OriginCommitSHA) != "")
 		var stepBeforePRCreate func(context.Context, migrate.PendingPRInfo) error
-		if opts.OpenPRs && !opts.DryRun && !stepUpdateInPlace {
+		if opts.OpenPRs && !opts.DryRun && !stepUpdateInPlace && (hasOrigin || stepWasOriginBound) {
 			stepBeforePRCreate = func(hookCtx context.Context, info migrate.PendingPRInfo) error {
 				prevTouched := touchedRepo
 				prevReposMigrated := ckpt.Usage.ReposMigrated
@@ -2280,6 +2303,8 @@ func executeBudgetedRepoMigration(
 				originRemoteURL := ""
 				pendingCreateSHA := ""
 				pendingUpdateSHA := ""
+				priorClosedURL := ""
+				priorClosedBase := ""
 				prURL := sr.PRURL
 				if strings.TrimSpace(prURL) != "" {
 					prStatus = PRStatusOpened
@@ -2330,6 +2355,8 @@ func executeBudgetedRepoMigration(
 				if !opts.OpenPRs && sameRepoBranch {
 					if strings.TrimSpace(prev.PendingCreateSHA) != "" {
 						pendingCreateSHA = prev.PendingCreateSHA
+						priorClosedURL = prev.PriorClosedPRURL
+						priorClosedBase = prev.PriorClosedBaseBranch
 						if originRemoteURL == "" {
 							originRemoteURL = prev.OriginRemoteURL
 						}
@@ -2354,26 +2381,28 @@ func executeBudgetedRepoMigration(
 				if !preserveConflictingRemote && !preserveLegacyReceipt {
 					stepInputs := curMigKey
 					newlyOpened, upErr := ckpt.UpsertPR(TrackedPR{
-						RepoID:           tgt.ID,
-						RepoPath:         tgt.Path,
-						Policy:           tgt.Policy,
-						Pack:             wantPack,
-						BaseCommitSHA:    headSHA,
-						StepID:           sr.ID,
-						Wave:             sr.Wave,
-						Branch:           sr.Branch,
-						BaseBranch:       sr.BaseBranch,
-						CommitSHA:        sr.CommitSHA,
-						OriginCommitSHA:  originCommitSHA,
-						OriginRemoteURL:  originRemoteURL,
-						PendingCreateSHA: pendingCreateSHA,
-						PendingUpdateSHA: pendingUpdateSHA,
-						VerifiedTreeSHA:  sr.VerifiedTreeSHA,
-						StepScopeDigest:  stepDigests[sr.ID],
-						VerifiedInputs:   &stepInputs,
-						PRURL:            prURL,
-						Status:           prStatus,
-						UpdatedAt:        nowFn().UTC().Format(time.RFC3339),
+						RepoID:                tgt.ID,
+						RepoPath:              tgt.Path,
+						Policy:                tgt.Policy,
+						Pack:                  wantPack,
+						BaseCommitSHA:         headSHA,
+						StepID:                sr.ID,
+						Wave:                  sr.Wave,
+						Branch:                sr.Branch,
+						BaseBranch:            sr.BaseBranch,
+						CommitSHA:             sr.CommitSHA,
+						OriginCommitSHA:       originCommitSHA,
+						OriginRemoteURL:       originRemoteURL,
+						PendingCreateSHA:      pendingCreateSHA,
+						PendingUpdateSHA:      pendingUpdateSHA,
+						PriorClosedPRURL:      priorClosedURL,
+						PriorClosedBaseBranch: priorClosedBase,
+						VerifiedTreeSHA:       sr.VerifiedTreeSHA,
+						StepScopeDigest:       stepDigests[sr.ID],
+						VerifiedInputs:        &stepInputs,
+						PRURL:                 prURL,
+						Status:                prStatus,
+						UpdatedAt:             nowFn().UTC().Format(time.RFC3339),
 					})
 					if upErr != nil {
 						partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
@@ -3392,9 +3421,16 @@ func persistPendingPushedPR(
 	}
 	status := PRStatusLocalBranch
 	prURL := ""
+	priorClosedURL := ""
+	priorClosedBase := ""
 	if sameRepoBranch && hasTrackedRemote && (prev.Status == PRStatusMerged || prev.Status == PRStatusClosed) {
 		status = prev.Status
 		prURL = prev.PRURL
+	} else if !sameRepoBranch && hasTrackedRemote && prev.Status == PRStatusClosed && strings.TrimSpace(prev.PRURL) != "" {
+		// Retain prior closed PR URL & base separately across a cross-base replacement attempt
+		// so confirmed absence restores reopen tracking instead of stranding the closed receipt.
+		priorClosedURL = strings.TrimSpace(prev.PRURL)
+		priorClosedBase = strings.TrimSpace(prev.BaseBranch)
 	}
 	originLeaseSHA := cleanPushed
 	if originLeaseSHA == "" && sameRepoHead && hasTrackedRemote && originRemoteURL != "" && originMatchesTrackedPR(prev, originRemoteURL) {
@@ -3405,25 +3441,27 @@ func persistPendingPushedPR(
 	}
 	hadPending := existed && (prev.Status == PRStatusOpened || strings.TrimSpace(prev.PendingCreateSHA) != "")
 	if _, err := ckpt.UpsertPR(TrackedPR{
-		RepoID:           tgt.ID,
-		RepoPath:         tgt.Path,
-		Policy:           tgt.Policy,
-		Pack:             wantPack,
-		BaseCommitSHA:    headSHA,
-		StepID:           stepID,
-		Wave:             wave,
-		Branch:           branch,
-		BaseBranch:       baseBranch,
-		CommitSHA:        commitSHA,
-		OriginCommitSHA:  originLeaseSHA,
-		OriginRemoteURL:  originRemoteURL,
-		PendingCreateSHA: pendingSHA,
-		VerifiedTreeSHA:  treeSHA,
-		StepScopeDigest:  stepScopeDigest,
-		VerifiedInputs:   verifiedInputs,
-		PRURL:            prURL,
-		Status:           status,
-		UpdatedAt:        nowFn().UTC().Format(time.RFC3339),
+		RepoID:                tgt.ID,
+		RepoPath:              tgt.Path,
+		Policy:                tgt.Policy,
+		Pack:                  wantPack,
+		BaseCommitSHA:         headSHA,
+		StepID:                stepID,
+		Wave:                  wave,
+		Branch:                branch,
+		BaseBranch:            baseBranch,
+		CommitSHA:             commitSHA,
+		OriginCommitSHA:       originLeaseSHA,
+		OriginRemoteURL:       originRemoteURL,
+		PendingCreateSHA:      pendingSHA,
+		PriorClosedPRURL:      priorClosedURL,
+		PriorClosedBaseBranch: priorClosedBase,
+		VerifiedTreeSHA:       treeSHA,
+		StepScopeDigest:       stepScopeDigest,
+		VerifiedInputs:        verifiedInputs,
+		PRURL:                 prURL,
+		Status:                status,
+		UpdatedAt:             nowFn().UTC().Format(time.RFC3339),
 	}); err != nil {
 		return false, err
 	}
