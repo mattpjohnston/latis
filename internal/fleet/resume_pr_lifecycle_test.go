@@ -2459,15 +2459,26 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 
 		calls := 0
 		runner := fixAllNginxRunner("inplace-recovery-fixer", &calls, nil)
-		// Pass 1 opens PR #1 on pqc/w2-tls-proxy.
+		challengerCalls := 0
+		chalRunner := funcRunner{
+			name: "stub-challenger",
+			fn: func(_ context.Context, _ migrate.AgentRequest) (migrate.AgentResponse, error) {
+				challengerCalls++
+				return migrate.AgentResponse{Output: `{"verdict":"confirmed","summary":"verified","issues":[]}`}, nil
+			},
+		}
+		// Pass 1 opens PR #1 on pqc/w2-tls-proxy WITH challenger enabled so Pass 1 and Pass 2 share
+		// the EXACT SAME ChallengerKey (isolating metadata invalidation on pending-update adoption!).
 		if rep1, err := fleet.Run(t.Context(), fleet.Options{
-			RepoPaths:  []string{repo},
-			StateDir:   stateDir,
-			Migrate:    true,
-			OpenPRs:    true,
-			MaxRetries: 1,
-			Runner:     runner,
-			Now:        fixedClock(1),
+			RepoPaths:        []string{repo},
+			StateDir:         stateDir,
+			Migrate:          true,
+			OpenPRs:          true,
+			Challenger:       "codex",
+			ChallengerRunner: chalRunner,
+			MaxRetries:       1,
+			Runner:           runner,
+			Now:              fixedClock(1),
 		}); err != nil || rep1.HasFailures() {
 			t.Fatalf("pass 1 failed: err=%v rep=%+v", err, rep1)
 		}
@@ -2496,17 +2507,9 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 			t.Fatal(saveErr)
 		}
 
-		// Recovery pass with a challenger MUST NOT inherit C1's VerifiedInputs/challenger approval
-		// onto adopted C2 (challenger must run!), MUST CAS-update the stale tracking ref from C1 -> C2,
-		// and MUST update cleanly via the recovered C2 lease without lease mismatch!
-		challengerCalls := 0
-		chalRunner := funcRunner{
-			name: "stub-challenger",
-			fn: func(_ context.Context, _ migrate.AgentRequest) (migrate.AgentResponse, error) {
-				challengerCalls++
-				return migrate.AgentResponse{Output: `{"verdict":"confirmed","summary":"verified","issues":[]}`}, nil
-			},
-		}
+		// Reset challengerCalls to 0 and run Pass 2 with the IDENTICAL ChallengerKey: ONLY clearing
+		// VerifiedInputs/StepScopeDigest during C2 adoption forces challenger re-review!
+		challengerCalls = 0
 		rep2, err := fleet.Run(t.Context(), fleet.Options{
 			RepoPaths:        []string{repo},
 			StateDir:         stateDir,
@@ -2524,7 +2527,7 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 			t.Fatalf("expected recovery of interrupted in-place update C2 (with stale tracking ref) to succeed: err=%v rep=%+v", err, rep2)
 		}
 		if challengerCalls == 0 {
-			t.Fatal("expected challenger to re-verify after adopting interrupted pending update (must not inherit stale VerifiedInputs)")
+			t.Fatal("expected challenger to re-verify after adopting interrupted pending update with identical ChallengerKey")
 		}
 		ckpt2, err := fleet.LoadCheckpoint(stateDir)
 		if err != nil {
@@ -3211,7 +3214,7 @@ func TestFleetRemoteLifecycleAndBaseIntegrityGuards(t *testing.T) {
 	t.Run("switched_origin_to_fork_fails_closed_on_reuse_and_update", func(t *testing.T) {
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
-		_, _ = installStatefulGH(t, root)
+		prsFile, _ := installStatefulGH(t, root)
 		repo := initGitRepo(t, filepath.Join(root, "r"), map[string]string{
 			"nginx/site.conf": rsWeakNginx,
 		})
@@ -3315,6 +3318,40 @@ func TestFleetRemoteLifecycleAndBaseIntegrityGuards(t *testing.T) {
 		if rc3.ResumedFromCache || rc3.Status != fleet.RepoFailed || !strings.Contains(rc3.Error, "push URL") {
 			t.Fatalf("split fetch/push origin URL must fail closed, got resumed=%v status=%s err=%q",
 				rc3.ResumedFromCache, rc3.Status, rc3.Error)
+		}
+
+		// Also verify two consecutive replacement attempts on a CLOSED upstream PR after switching
+		// origin to an identical-ref fork BOTH fail closed without transferring origin or lease to fork!
+		mustGit(t, repo, "remote", "set-url", "origin", originFork)
+		mustGit(t, repo, "remote", "set-url", "--push", "origin", originFork)
+		setStatefulPRState(t, prsFile, 1, "CLOSED")
+		for pass := 4; pass <= 5; pass++ {
+			repRepl, replErr := fleet.Run(t.Context(), fleet.Options{
+				RepoPaths:  []string{repo},
+				StateDir:   stateDir,
+				Resume:     true,
+				Migrate:    true,
+				OpenPRs:    true,
+				MaxRetries: 1,
+				Runner:     runner,
+				Getenv:     gitDateGetenv(fmt.Sprintf("2026-12-15T0%d:00:00Z", pass)),
+				Now:        fixedClock(pass),
+			})
+			if replErr != nil {
+				t.Fatalf("fork replacement pass %d unexpected top-level error: %v", pass, replErr)
+			}
+			rcRepl := findRepoCheckpoint(t, repRepl.Repos, "r")
+			if rcRepl.Status != fleet.RepoFailed || !strings.Contains(rcRepl.Error, "tracked PR origin") {
+				t.Fatalf("fork replacement pass %d must fail closed on tracked PR origin mismatch, got status=%s err=%q", pass, rcRepl.Status, rcRepl.Error)
+			}
+			ckptAfter, loadErr := fleet.LoadCheckpoint(stateDir)
+			if loadErr != nil {
+				t.Fatal(loadErr)
+			}
+			if gotPR := ckptAfter.PRs[fleet.PRKey("r", "w2-tls-proxy")]; gotPR.OriginRemoteURL != originA || gotPR.OriginCommitSHA != origPR.OriginCommitSHA {
+				t.Fatalf("fork replacement pass %d transferred origin/lease to fork: got %+v want origin=%q sha=%s",
+					pass, gotPR, originA, origPR.OriginCommitSHA)
+			}
 		}
 	})
 

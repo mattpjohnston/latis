@@ -658,7 +658,13 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 			pr.BaseBranch = prev.BaseBranch
 		}
 		if sameBranch {
-			inheritRemoteMetadata := pr.Status != PRStatusLocalBranch || prev.Status == PRStatusOpened
+			originMatches := strings.TrimSpace(pr.OriginRemoteURL) == "" ||
+				strings.TrimSpace(prev.OriginRemoteURL) == "" ||
+				strings.TrimSpace(pr.OriginRemoteURL) == strings.TrimSpace(prev.OriginRemoteURL)
+			if prev.Status == PRStatusOpened && !originMatches {
+				return false, fmt.Errorf("cannot overwrite opened PR %q from origin %q with mismatched origin %q", pr.Key, prev.OriginRemoteURL, pr.OriginRemoteURL)
+			}
+			inheritRemoteMetadata := originMatches && (pr.Status != PRStatusLocalBranch || prev.Status == PRStatusOpened)
 			if pr.CommitSHA == "" {
 				pr.CommitSHA = prev.CommitSHA
 			}
@@ -669,7 +675,7 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 					pr.OriginCommitSHA = prev.CommitSHA
 				}
 			}
-			if (inheritRemoteMetadata || strings.TrimSpace(pr.PendingCreateSHA) != "") && pr.OriginRemoteURL == "" && prev.OriginRemoteURL != "" {
+			if (inheritRemoteMetadata || (originMatches && strings.TrimSpace(pr.PendingCreateSHA) != "")) && pr.OriginRemoteURL == "" && prev.OriginRemoteURL != "" {
 				pr.OriginRemoteURL = prev.OriginRemoteURL
 			}
 			if pr.VerifiedTreeSHA == "" {

@@ -1425,7 +1425,9 @@ func reconcileRemotePRStates(
 						prevLease = strings.TrimSpace(pr.CommitSHA)
 					}
 					if prevLease != "" && prevLease != pendingSHA {
-						_ = gitCompareAndSwapRemoteTrackingRef(ctx, pendingRepoDir, "origin", pr.Branch, pendingSHA, prevLease)
+						if casErr := gitCompareAndSwapRemoteTrackingRef(ctx, pendingRepoDir, "origin", pr.Branch, pendingSHA, prevLease); casErr != nil {
+							return fmt.Errorf("reconcile pending PR %s: advance stale tracking ref: %w", key, casErr)
+						}
 					}
 					pr.OriginCommitSHA = pendingSHA
 				}
@@ -2970,6 +2972,10 @@ func gitCompareAndSwapRemoteTrackingRef(ctx context.Context, repoRoot, remote, b
 	}
 	cmd := gitutil.Command(ctx, repoRoot, "update-ref", ref, wantSHA, oldSHA)
 	if out, err := cmd.CombinedOutput(); err != nil {
+		// Accept a concurrent update only if a fresh read confirms the tracking ref already reached wantSHA.
+		if latestSHA := gitRevParse(ctx, repoRoot, ref); latestSHA == wantSHA {
+			return nil
+		}
 		return fmt.Errorf("update remote-tracking ref %s: %w (%s)", ref, err, strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -3008,7 +3014,9 @@ func reconcilePendingUpdateLease(
 				prevLease = strings.TrimSpace(pr.CommitSHA)
 			}
 			if prevLease != "" && prevLease != pendingUpd {
-				_ = gitCompareAndSwapRemoteTrackingRef(ctx, pendingRepoDir, "origin", pr.Branch, pendingUpd, prevLease)
+				if casErr := gitCompareAndSwapRemoteTrackingRef(ctx, pendingRepoDir, "origin", pr.Branch, pendingUpd, prevLease); casErr != nil {
+					return fmt.Errorf("reconcile pending PR update %s: advance stale tracking ref: %w", key, casErr)
+				}
 			}
 			if strings.TrimSpace(pr.CommitSHA) != pendingUpd {
 				// Never inherit prior commit's VerifiedInputs / challenger approval or StepScopeDigest
@@ -3278,6 +3286,14 @@ func persistPendingPushedPR(
 		prev.Branch == branch
 	sameRepoBranch := sameRepoHead &&
 		(prev.BaseBranch == "" || prev.BaseBranch == baseBranch)
+	hasTrackedRemote := existed && (prev.Status == PRStatusOpened ||
+		prev.Status == PRStatusClosed ||
+		prev.Status == PRStatusMerged ||
+		strings.TrimSpace(prev.OriginRemoteURL) != "" ||
+		strings.TrimSpace(prev.PRURL) != "")
+	if hasTrackedRemote && originRemoteURL != "" && !originMatchesTrackedPR(prev, originRemoteURL) {
+		return false, fmt.Errorf("refusing to persist pending PR %s: origin %q does not match tracked PR origin %q", key, originRemoteURL, prev.OriginRemoteURL)
+	}
 	status := PRStatusLocalBranch
 	prURL := ""
 	if sameRepoBranch && (prev.Status == PRStatusMerged || prev.Status == PRStatusClosed) {

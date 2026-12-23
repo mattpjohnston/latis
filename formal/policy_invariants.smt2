@@ -1039,7 +1039,7 @@
 ;   receipt (matching reconcileRemotePRStates -> hasUnreconciledRemoteReceipt in Go);
 ; - a conflicting reconciled remote receipt (!same_repo_branch) preserves reconciled status & base;
 ; - an existing/adopted opened gate PR transitions to pr_merged ONLY when --open-prs is active AND
-;   origin exists AND confirms base ancestry + remote gate deletion;
+;   origin exists AND matches the tracked repository identity AND confirms base ancestry + remote gate deletion;
 ; - a previously closed or adopted closed gate PR with URL remains pr_closed so reopening is still reconciled;
 ; - an unconfirmed pending gate creation in a local-only run stays pr_local_branch.
 (define-fun gate_satisfied_saved_status
@@ -1047,7 +1047,7 @@
    (prev_gate_status FleetPRStatus) (prev_gate_has_url Bool) (prev_has_pending Bool)
    (open_prs_mode Bool) (remote_state RemotePRState)
    (pending_outcome PendingReconcileOutcome)
-   (has_origin Bool) (gate_commit_merged_on_origin Bool)) FleetPRStatus
+   (has_origin Bool) (origin_identity_matches Bool) (gate_commit_merged_on_origin Bool)) FleetPRStatus
   (let ((rec_status (reconcile_pr_status_full prev_gate_status prev_has_pending open_prs_mode remote_state pending_outcome))
         (rec_has_url (reconcile_pr_has_url prev_gate_has_url prev_has_pending open_prs_mode pending_outcome))
         (rec_pending (reconcile_pr_has_pending prev_has_pending open_prs_mode)))
@@ -1057,7 +1057,7 @@
       (ite conflicting_unreconciled
            rec_status
       (ite (and prev_existed same_repo_branch (= rec_status pr_opened))
-           (ite (and open_prs_mode has_origin gate_commit_merged_on_origin)
+           (ite (and open_prs_mode has_origin origin_identity_matches gate_commit_merged_on_origin)
                 pr_merged
                 pr_opened)
       (ite (and prev_existed same_repo_branch (= rec_status pr_closed) rec_has_url)
@@ -1191,6 +1191,7 @@
 (declare-const remote_state RemotePRState)
 (declare-const pending_outcome PendingReconcileOutcome)
 (declare-const has_origin Bool)
+(declare-const origin_identity_matches Bool)
 (declare-const gate_commit_merged_on_origin Bool)
 (declare-const prev_has_pending Bool)
 (declare-const prev_has_origin_lease Bool)
@@ -1229,17 +1230,17 @@
 ; an unconfirmed pending gate PR during a local-only run stays pr_local_branch;
 ; and a conflicting unreconciled gate receipt (!same_branch) preserves both status and base.
 (define-fun live_gate_saved () FleetPRStatus
-  (gate_satisfied_saved_status true true pr_opened true false open_prs_mode remote_open pending_none has_origin gate_commit_merged_on_origin))
+  (gate_satisfied_saved_status true true pr_opened true false open_prs_mode remote_open pending_none has_origin origin_identity_matches gate_commit_merged_on_origin))
 (define-fun closed_gate_saved () FleetPRStatus
-  (gate_satisfied_saved_status true true pr_closed true false open_prs_mode remote_closed pending_none has_origin gate_commit_merged_on_origin))
+  (gate_satisfied_saved_status true true pr_closed true false open_prs_mode remote_closed pending_none has_origin origin_identity_matches gate_commit_merged_on_origin))
 (define-fun pending_local_gate_saved () FleetPRStatus
-  (gate_satisfied_saved_status true true pr_local_branch false true false remote_state pending_outcome has_origin gate_commit_merged_on_origin))
+  (gate_satisfied_saved_status true true pr_local_branch false true false remote_state pending_outcome has_origin origin_identity_matches gate_commit_merged_on_origin))
 (define-fun pending_adopted_open_gate_saved () FleetPRStatus
-  (gate_satisfied_saved_status true true pr_local_branch false true true remote_state pending_adopted_open has_origin gate_commit_merged_on_origin))
+  (gate_satisfied_saved_status true true pr_local_branch false true true remote_state pending_adopted_open has_origin origin_identity_matches gate_commit_merged_on_origin))
 (define-fun pending_adopted_closed_gate_saved () FleetPRStatus
-  (gate_satisfied_saved_status true true pr_local_branch false true true remote_state pending_adopted_closed has_origin gate_commit_merged_on_origin))
+  (gate_satisfied_saved_status true true pr_local_branch false true true remote_state pending_adopted_closed has_origin origin_identity_matches gate_commit_merged_on_origin))
 (define-fun pending_absent_gate_saved () FleetPRStatus
-  (gate_satisfied_saved_status true true pr_local_branch false true true remote_state pending_confirmed_absent has_origin gate_commit_merged_on_origin))
+  (gate_satisfied_saved_status true true pr_local_branch false true true remote_state pending_confirmed_absent has_origin origin_identity_matches gate_commit_merged_on_origin))
 (define-fun conflicting_gate_rec_status () FleetPRStatus
   (reconcile_pr_status_full prev_status prev_has_pending open_prs_mode remote_state pending_outcome))
 (define-fun conflicting_gate_rec_has_url () Bool
@@ -1247,15 +1248,15 @@
 (define-fun conflicting_gate_rec_pending () Bool
   (reconcile_pr_has_pending prev_has_pending open_prs_mode))
 (define-fun conflicting_gate_saved () FleetPRStatus
-  (gate_satisfied_saved_status prev_existed same_branch prev_status prev_has_url prev_has_pending open_prs_mode remote_state pending_outcome has_origin gate_commit_merged_on_origin))
+  (gate_satisfied_saved_status prev_existed same_branch prev_status prev_has_url prev_has_pending open_prs_mode remote_state pending_outcome has_origin origin_identity_matches gate_commit_merged_on_origin))
 (define-fun conflicting_gate_base () Int
   (gate_satisfied_saved_base prev_existed same_branch prev_status prev_has_url prev_has_pending open_prs_mode remote_state pending_outcome prev_base req_base))
 (define-fun changed_base_adopted_closed_status () FleetPRStatus
-  (gate_satisfied_saved_status true false pr_local_branch false true true remote_closed pending_adopted_closed has_origin gate_commit_merged_on_origin))
+  (gate_satisfied_saved_status true false pr_local_branch false true true remote_closed pending_adopted_closed has_origin origin_identity_matches gate_commit_merged_on_origin))
 (define-fun changed_base_adopted_closed_base () Int
   (gate_satisfied_saved_base true false pr_local_branch false true true remote_closed pending_adopted_closed prev_base req_base))
 (define-fun changed_base_confirmed_absent_status () FleetPRStatus
-  (gate_satisfied_saved_status true false pr_local_branch false true true remote_open pending_confirmed_absent has_origin gate_commit_merged_on_origin))
+  (gate_satisfied_saved_status true false pr_local_branch false true true remote_open pending_confirmed_absent has_origin origin_identity_matches gate_commit_merged_on_origin))
 (define-fun changed_base_confirmed_absent_base () Int
   (gate_satisfied_saved_base true false pr_local_branch false true true remote_open pending_confirmed_absent prev_base req_base))
 
@@ -1285,11 +1286,11 @@
         (and replacement_newly
              (= replacement_count (+ opened_count 1))))
     (= reopened_status pr_opened)
-    (=> (or (not open_prs_mode) (not has_origin) (not gate_commit_merged_on_origin))
+    (=> (or (not open_prs_mode) (not has_origin) (not origin_identity_matches) (not gate_commit_merged_on_origin))
         (= live_gate_saved pr_opened))
     (= closed_gate_saved pr_closed)
     (= pending_local_gate_saved pr_local_branch)
-    (=> (or (not has_origin) (not gate_commit_merged_on_origin))
+    (=> (or (not has_origin) (not origin_identity_matches) (not gate_commit_merged_on_origin))
         (= pending_adopted_open_gate_saved pr_opened))
     (= pending_adopted_closed_gate_saved pr_closed)
     (= pending_absent_gate_saved pr_merged)
@@ -1494,6 +1495,16 @@
             1
             (ite (and existing_same_repo existing_has_url) 2 0))))
 
+; Models internal/fleet/fleet.go:reconcilePendingUpdateLease: adopting a different pending-update
+; commit SHA invalidates prior VerifiedInputs / challenger approval and StepScopeDigest.
+(define-fun adopt_pending_update_verified_inputs
+  ((prev_has_verified_inputs Bool) (adopted_different_commit Bool)) Bool
+  (and prev_has_verified_inputs (not adopted_different_commit)))
+
+(define-fun adopt_pending_update_scope_match
+  ((prev_scope_match Bool) (adopted_different_commit Bool)) Bool
+  (and prev_scope_match (not adopted_different_commit)))
+
 (push)
 (declare-const resumed Bool)
 (declare-const open_prs_mode Bool)
@@ -1510,6 +1521,7 @@
 (declare-const step_files_match_base Bool)
 (declare-const base_is_ancestor Bool)
 (declare-const branch_verified Bool)
+(declare-const adopted_different_commit Bool)
 (declare-const existing_same_repo Bool)
 (declare-const existing_has_url Bool)
 (declare-const gh_other_error Bool)
@@ -1520,11 +1532,23 @@
                         challenger_match step_scope_match step_files_match_base
                         base_is_ancestor branch_verified))
 
+(define-fun trust_after_pending_update () Bool
+  (can_trust_tracked_pr resumed open_prs_mode pr_existed raw_pr_status remote_state remote_refs_match pr_has_url
+                        repo_path_match
+                        (adopt_pending_update_verified_inputs pr_has_verified_inputs adopted_different_commit)
+                        pr_inputs_match
+                        challenger_match
+                        (adopt_pending_update_scope_match step_scope_match adopted_different_commit)
+                        step_files_match_base
+                        base_is_ancestor branch_verified))
+
 (define-fun pr_res () Int
   (open_pr_outcome existing_same_repo existing_has_url remote_state gh_other_error))
 
 (assert (not
   (and
+    ; Adopting a different interrupted-update commit invalidates prior verification & challenger approval.
+    (=> adopted_different_commit (not trust_after_pending_update))
     ; Coupled remote-state and ref soundness: under --open-prs, a remotely closed, merged, or retargeted PR is NEVER trusted.
     (=> (and open_prs_mode (or (not (= remote_state remote_open)) (not remote_refs_match))) (not trust_ok))
     ; Legacy PR without verified_inputs, mismatched migration/challenger inputs, or changed step scope/files is never trusted.
