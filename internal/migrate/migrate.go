@@ -157,7 +157,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			_ = gitRestorePrimaryHead(context.Background(), opts.RepoRoot, primaryHead)
 		}()
 		if gateErr := runInstallGate(ctx, opts, report); gateErr != nil {
-			return nil, gateErr
+			return report, gateErr
 		}
 		if report.InstallGatePRURL != "" {
 			report.Summary.PRsOpened++
@@ -294,7 +294,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 
 	if opts.InstallGate {
 		if gateErr := runInstallGate(ctx, opts, report); gateErr != nil {
-			return nil, gateErr
+			return report, gateErr
 		}
 	}
 
@@ -427,7 +427,8 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			if opts.ExistingOpenPRs != nil {
 				existingPR = opts.ExistingOpenPRs[step.ID]
 			}
-			prURL, prErr := openPullRequest(ctx, opts.RepoRoot, step, executed, verifiedBaseSHA, existingPR)
+			prURL, pushedSHA, prErr := openPullRequest(ctx, opts.RepoRoot, step, executed, verifiedBaseSHA, existingPR)
+			executed.PushedCommitSHA = pushedSHA
 			if prErr != nil {
 				executed.Status = StatusFailed
 				executed.Verified = false
@@ -879,7 +880,8 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 				existingGatePR = opts.ExistingOpenPRs["install-gate"]
 			}
 		}
-		prURL, prErr := openGatePullRequest(ctx, opts.RepoRoot, opts.BaseBranch, gateBranch, gateCommitSHA, commitTitle, written, existingGatePR)
+		prURL, pushedSHA, prErr := openGatePullRequest(ctx, opts.RepoRoot, opts.BaseBranch, gateBranch, gateCommitSHA, commitTitle, written, existingGatePR)
+		report.InstallGatePushedSHA = pushedSHA
 		if prErr != nil {
 			return prErr
 		}

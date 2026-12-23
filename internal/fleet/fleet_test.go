@@ -371,6 +371,10 @@ func installFakeGH(t *testing.T, root string) (counterFile, logFile string) {
 	counterFile = filepath.Join(t.TempDir(), "gh-counter")
 	logFile = filepath.Join(t.TempDir(), "gh.log")
 	script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  echo '{"state":"OPEN"}'
+  exit 0
+fi
 n=0
 if [ -f %q ]; then
   n=$(cat %q)

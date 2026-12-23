@@ -177,6 +177,7 @@ type StepReport struct {
 	PlateauReason   string         `json:"plateau_reason,omitempty"`
 	SkipReason      string         `json:"skip_reason,omitempty"`
 	CommitSHA       string         `json:"commit_sha,omitempty"`
+	PushedCommitSHA string         `json:"pushed_commit_sha,omitempty"`
 	VerifiedTreeSHA string         `json:"verified_tree_sha,omitempty"`
 	PRURL           string         `json:"pr_url,omitempty"`
 	PromptPreview   string         `json:"prompt_preview,omitempty"`
@@ -206,6 +207,7 @@ type Report struct {
 	MaxRetries           int           `json:"max_retries"`
 	InstallGateBranch    string        `json:"install_gate_branch,omitempty"`
 	InstallGateCommitSHA string        `json:"install_gate_commit_sha,omitempty"`
+	InstallGatePushedSHA string        `json:"install_gate_pushed_sha,omitempty"`
 	InstallGateFiles     []string      `json:"install_gate_files,omitempty"`
 	InstallGatePRURL     string        `json:"install_gate_pr_url,omitempty"`
 	Steps                []StepReport  `json:"steps"`

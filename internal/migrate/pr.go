@@ -14,53 +14,53 @@ import (
 // openPullRequest enforces that pull requests are only opened for deterministically verified steps
 // whose exact verified commit and tree live on step.Branch above a verified or origin-matched base.
 // verifiedBaseSHA is non-empty only when step.BaseBranch was verified in this run.
-// When existing has a non-empty PRURL, the remote branch is updated safely via --force-with-lease
-// against ExpectedRemoteSHA (when origin matches it). gh pr create is still attempted so a new PR
-// is opened if the previous PR was merged or closed; existing.PRURL is reused only when gh reports
-// that an open PR for the branch already exists.
-func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep StepReport, verifiedBaseSHA string, existing ExistingPR) (string, error) {
+// When existing carries PRURL or ExpectedRemoteSHA, an existing remote branch is updated safely
+// via --force-with-lease against ExpectedRemoteSHA (or skipped if already at rep.CommitSHA).
+// pushedSHA returns the commit SHA pushed to origin when push succeeded, even if gh pr create
+// subsequently fails, so callers can persist a recoverable origin lease SHA.
+func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep StepReport, verifiedBaseSHA string, existing ExistingPR) (prURL, pushedSHA string, err error) {
 	if rep.Status != StatusVerified || !rep.Verified || rep.CommitSHA == "" || rep.VerifiedTreeSHA == "" {
-		return "", fmt.Errorf("refusing to open PR for unverified step %s (status=%s)", step.ID, rep.Status)
+		return "", "", fmt.Errorf("refusing to open PR for unverified step %s (status=%s)", step.ID, rep.Status)
 	}
 	if step.Branch == "" || step.BaseBranch == "" {
-		return "", fmt.Errorf("step %s has no git branch metadata for PR creation", step.ID)
+		return "", "", fmt.Errorf("step %s has no git branch metadata for PR creation", step.ID)
 	}
 	if len(rep.Attempts) == 0 || !rep.Attempts[len(rep.Attempts)-1].Passed {
-		return "", fmt.Errorf("refusing to open PR for step %s: latest attempt did not pass", step.ID)
+		return "", "", fmt.Errorf("refusing to open PR for step %s: latest attempt did not pass", step.ID)
 	}
 	lastAttempt := rep.Attempts[len(rep.Attempts)-1]
 	for _, chk := range lastAttempt.Checks {
 		if !chk.Passed {
-			return "", fmt.Errorf("refusing to open PR for step %s: check %s failed", step.ID, chk.Name)
+			return "", "", fmt.Errorf("refusing to open PR for step %s: check %s failed", step.ID, chk.Name)
 		}
 	}
 
 	branchSHA, err := gitRevParse(ctx, repoRoot, "refs/heads/"+step.Branch)
 	if err != nil {
-		return "", fmt.Errorf("refusing to open PR for step %s: branch %s missing (%w)", step.ID, step.Branch, err)
+		return "", "", fmt.Errorf("refusing to open PR for step %s: branch %s missing (%w)", step.ID, step.Branch, err)
 	}
 	if branchSHA != rep.CommitSHA {
-		return "", fmt.Errorf("refusing to open PR for step %s: branch %s is at %s, expected verified commit %s", step.ID, step.Branch, branchSHA, rep.CommitSHA)
+		return "", "", fmt.Errorf("refusing to open PR for step %s: branch %s is at %s, expected verified commit %s", step.ID, step.Branch, branchSHA, rep.CommitSHA)
 	}
 	branchTreeSHA, err := gitRevParse(ctx, repoRoot, branchSHA+"^{tree}")
 	if err != nil || branchTreeSHA != rep.VerifiedTreeSHA {
-		return "", fmt.Errorf("refusing to open PR for step %s: commit %s tree %s does not match verified tree %s", step.ID, branchSHA, branchTreeSHA, rep.VerifiedTreeSHA)
+		return "", "", fmt.Errorf("refusing to open PR for step %s: commit %s tree %s does not match verified tree %s", step.ID, branchSHA, branchTreeSHA, rep.VerifiedTreeSHA)
 	}
 	baseSHA, err := gitRevParse(ctx, repoRoot, step.BaseBranch)
 	if err != nil {
-		return "", fmt.Errorf("refusing to open PR for step %s: base branch %s missing (%w)", step.ID, step.BaseBranch, err)
+		return "", "", fmt.Errorf("refusing to open PR for step %s: base branch %s missing (%w)", step.ID, step.BaseBranch, err)
 	}
 	if branchSHA == baseSHA || !gitIsAncestor(ctx, repoRoot, baseSHA, branchSHA) {
-		return "", fmt.Errorf("refusing to open PR for step %s: branch %s does not advance %s", step.ID, step.Branch, step.BaseBranch)
+		return "", "", fmt.Errorf("refusing to open PR for step %s: branch %s does not advance %s", step.ID, step.Branch, step.BaseBranch)
 	}
 
 	if gitHasRemote(ctx, repoRoot, "origin") {
 		if verifiedBaseSHA != "" {
 			if baseSHA != verifiedBaseSHA {
-				return "", fmt.Errorf("refusing to push %s: verified base branch %s drifted from %s to %s", step.Branch, step.BaseBranch, gitutil.ShortSHA(verifiedBaseSHA), gitutil.ShortSHA(baseSHA))
+				return "", "", fmt.Errorf("refusing to push %s: verified base branch %s drifted from %s to %s", step.Branch, step.BaseBranch, gitutil.ShortSHA(verifiedBaseSHA), gitutil.ShortSHA(baseSHA))
 			}
 			if pushErr := gitPushCommitRef(ctx, repoRoot, "origin", verifiedBaseSHA, step.BaseBranch); pushErr != nil {
-				return "", fmt.Errorf("push base branch %s before gh pr create: %w", step.BaseBranch, pushErr)
+				return "", "", fmt.Errorf("push base branch %s before gh pr create: %w", step.BaseBranch, pushErr)
 			}
 		} else {
 			// Refuse to push any step whose base branch was neither verified this run nor already
@@ -68,12 +68,13 @@ func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep S
 			// reaching origin as ancestors of step.Branch).
 			originBaseSHA, exists := gitLSRemoteBranch(ctx, repoRoot, "origin", step.BaseBranch)
 			if !exists || originBaseSHA != baseSHA {
-				return "", fmt.Errorf("refusing to push %s: base branch %s (%s) was neither verified in this run nor present on origin at the same commit", step.Branch, step.BaseBranch, gitutil.ShortSHA(baseSHA))
+				return "", "", fmt.Errorf("refusing to push %s: base branch %s (%s) was neither verified in this run nor present on origin at the same commit", step.Branch, step.BaseBranch, gitutil.ShortSHA(baseSHA))
 			}
 		}
 		if pushErr := pushBranchForPR(ctx, repoRoot, rep.CommitSHA, step.Branch, existing); pushErr != nil {
-			return "", fmt.Errorf("push step branch %s before gh pr create: %w", step.Branch, pushErr)
+			return "", "", fmt.Errorf("push step branch %s before gh pr create: %w", step.Branch, pushErr)
 		}
+		pushedSHA = rep.CommitSHA
 	}
 
 	titlePrefix, remediationLabel := prCopyForStep(step)
@@ -99,15 +100,15 @@ func openPullRequest(ctx context.Context, repoRoot string, step plan.Step, rep S
 	url, err := runGHPRCreate(ctx, repoRoot, step.BaseBranch, step.Branch, title, body.String(), step.ID)
 	if err != nil {
 		if existingURL := strings.TrimSpace(existing.PRURL); existingURL != "" && isGHPRAlreadyExistsError(err) {
-			return existingURL, nil
+			return existingURL, pushedSHA, nil
 		}
-		return "", err
+		return "", pushedSHA, err
 	}
-	return url, nil
+	return url, pushedSHA, nil
 }
 
 func pushBranchForPR(ctx context.Context, repoRoot, commitSHA, branch string, existing ExistingPR) error {
-	if strings.TrimSpace(existing.PRURL) != "" {
+	if strings.TrimSpace(existing.PRURL) != "" || strings.TrimSpace(existing.ExpectedRemoteSHA) != "" {
 		originSHA, exists := gitLSRemoteBranch(ctx, repoRoot, "origin", branch)
 		if exists && originSHA == commitSHA {
 			return nil
@@ -158,11 +159,20 @@ func prPackForStep(step plan.Step) model.PackID {
 	}
 }
 
-func openGatePullRequest(ctx context.Context, repoRoot, baseBranch, gateBranch, gateCommitSHA, title string, files []string, existing ExistingPR) (string, error) {
+func openGatePullRequest(ctx context.Context, repoRoot, baseBranch, gateBranch, gateCommitSHA, title string, files []string, existing ExistingPR) (prURL, pushedSHA string, err error) {
 	if gitHasRemote(ctx, repoRoot, "origin") {
-		if pushErr := pushBranchForPR(ctx, repoRoot, gateCommitSHA, gateBranch, existing); pushErr != nil {
-			return "", fmt.Errorf("push gate branch %s before gh pr create: %w", gateBranch, pushErr)
+		baseSHA, baseErr := gitRevParse(ctx, repoRoot, baseBranch)
+		if baseErr != nil {
+			return "", "", fmt.Errorf("refusing to push gate branch %s: base branch %s missing (%w)", gateBranch, baseBranch, baseErr)
 		}
+		originBaseSHA, exists := gitLSRemoteBranch(ctx, repoRoot, "origin", baseBranch)
+		if !exists || originBaseSHA != baseSHA {
+			return "", "", fmt.Errorf("refusing to push gate branch %s: base branch %s (%s) is not present on origin at the same commit", gateBranch, baseBranch, gitutil.ShortSHA(baseSHA))
+		}
+		if pushErr := pushBranchForPR(ctx, repoRoot, gateCommitSHA, gateBranch, existing); pushErr != nil {
+			return "", "", fmt.Errorf("push gate branch %s before gh pr create: %w", gateBranch, pushErr)
+		}
+		pushedSHA = gateCommitSHA
 	}
 	if strings.TrimSpace(title) == "" {
 		title = "ci: install Latis PQC downgrade gate"
@@ -171,11 +181,11 @@ func openGatePullRequest(ctx context.Context, repoRoot, baseBranch, gateBranch, 
 	url, err := runGHPRCreate(ctx, repoRoot, baseBranch, gateBranch, title, body, gateBranch)
 	if err != nil {
 		if existingURL := strings.TrimSpace(existing.PRURL); existingURL != "" && isGHPRAlreadyExistsError(err) {
-			return existingURL, nil
+			return existingURL, pushedSHA, nil
 		}
-		return "", err
+		return "", pushedSHA, err
 	}
-	return url, nil
+	return url, pushedSHA, nil
 }
 
 func isGHPRAlreadyExistsError(err error) bool {

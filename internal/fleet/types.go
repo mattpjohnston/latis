@@ -177,6 +177,7 @@ type MigrationInputKey struct {
 	Targets        []string `json:"targets,omitempty"`
 	FeedbackHash   string   `json:"feedback_hash,omitempty"`
 	AuditStateHash string   `json:"audit_state_hash,omitempty"`
+	ChallengerKey  string   `json:"challenger_key,omitempty"`
 }
 
 // RepoResumeKey captures every deterministic input that can change a repository's
@@ -202,6 +203,7 @@ type RepoResumeKey struct {
 	Targets           []string      `json:"targets,omitempty"`
 	FeedbackHash      string        `json:"feedback_hash,omitempty"`
 	AuditStateHash    string        `json:"audit_state_hash,omitempty"`
+	ChallengerKey     string        `json:"challenger_key,omitempty"`
 }
 
 // RepoCheckpoint persists the resumable per-repository orchestration state.
@@ -243,6 +245,7 @@ type TrackedPR struct {
 	CommitSHA       string             `json:"commit_sha,omitempty"`
 	OriginCommitSHA string             `json:"origin_commit_sha,omitempty"`
 	VerifiedTreeSHA string             `json:"verified_tree_sha,omitempty"`
+	StepScopeDigest string             `json:"step_scope_digest,omitempty"`
 	VerifiedInputs  *MigrationInputKey `json:"verified_inputs,omitempty"`
 	PRURL           string             `json:"pr_url,omitempty"`
 	Status          PRStatus           `json:"status"`

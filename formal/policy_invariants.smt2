@@ -726,7 +726,7 @@
 ; change scan findings, endpoint discovery/probing, or planned remediation steps.
 ; Integer IDs represent non-empty canonical strings/digests (0 = empty/missing).
 (declare-fun fleet_eval_repo
-  (Int Int Int Int Int Int Int Int Int Bool Bool Bool Bool Bool Bool Int Int Int Int Int) Int)
+  (Int Int Int Int Int Int Int Int Int Bool Bool Bool Bool Bool Bool Int Int Int Int Int Int) Int)
 
 (define-fun migration_inputs_match
   ((head_prev Int) (head_cur Int)
@@ -741,7 +741,8 @@
    (use_audit_prev Bool) (use_audit_cur Bool)
    (targets_prev Int) (targets_cur Int)
    (fb_hash_prev Int) (fb_hash_cur Int)
-   (audit_hash_prev Int) (audit_hash_cur Int)) Bool
+   (audit_hash_prev Int) (audit_hash_cur Int)
+   (challenger_prev Int) (challenger_cur Int)) Bool
   (and (not (= path_prev 0)) (= path_prev path_cur)
        (not (= base_prev 0)) (= base_prev base_cur)
        (= base_sha_prev base_sha_cur)
@@ -754,7 +755,8 @@
        (= use_audit_prev use_audit_cur)
        (= targets_prev targets_cur)
        (= fb_hash_prev fb_hash_cur)
-       (= audit_hash_prev audit_hash_cur)))
+       (= audit_hash_prev audit_hash_cur)
+       (= challenger_prev challenger_cur)))
 
 (define-fun resume_key_matches
   ((head_prev Int) (head_cur Int)
@@ -776,14 +778,15 @@
    (probe_vantage_prev Int) (probe_vantage_cur Int)
    (targets_prev Int) (targets_cur Int)
    (fb_hash_prev Int) (fb_hash_cur Int)
-   (audit_hash_prev Int) (audit_hash_cur Int)) Bool
+   (audit_hash_prev Int) (audit_hash_cur Int)
+   (challenger_prev Int) (challenger_cur Int)) Bool
   (and (migration_inputs_match
          head_prev head_cur tree_prev tree_cur base_sha_prev base_sha_cur
          policy_prev policy_cur policy_digest_prev policy_digest_cur
          base_prev base_cur path_prev path_cur tool_prev tool_cur
          inc_tests_prev inc_tests_cur use_audit_prev use_audit_cur
          targets_prev targets_cur fb_hash_prev fb_hash_cur
-         audit_hash_prev audit_hash_cur)
+         audit_hash_prev audit_hash_cur challenger_prev challenger_cur)
        (not (= content_prev 0)) (= content_prev content_cur)
        (= save_audit_prev save_audit_cur)
        (= discover_prev discover_cur)
@@ -872,6 +875,8 @@
 (declare-const fb_hash_cur Int)
 (declare-const audit_hash_prev Int)
 (declare-const audit_hash_cur Int)
+(declare-const challenger_prev Int)
+(declare-const challenger_cur Int)
 (declare-const cbom_exists Bool)
 (declare-const prev_has_probe Bool)
 (declare-const live_cbom_ok Bool)
@@ -897,7 +902,7 @@
     probe_timeout_prev probe_timeout_cur
     probe_vantage_prev probe_vantage_cur
     targets_prev targets_cur fb_hash_prev fb_hash_cur
-    audit_hash_prev audit_hash_cur))
+    audit_hash_prev audit_hash_cur challenger_prev challenger_cur))
 
 (define-fun skip_ok () Bool
   (can_skip_repo prev_status prev_has_resume_key key_match cbom_exists
@@ -911,7 +916,7 @@
                    save_audit_prev discover_prev probe_live_prev probe_insec_prev
                    (ite probe_live_prev probe_timeout_prev 0)
                    (ite probe_live_prev probe_vantage_prev 0)
-                   targets_prev fb_hash_prev audit_hash_prev))
+                   targets_prev fb_hash_prev audit_hash_prev challenger_prev))
 
 (define-fun fresh_eval () Int
   (fleet_eval_repo head_cur tree_cur base_sha_cur content_cur policy_cur policy_digest_cur
@@ -919,7 +924,7 @@
                    save_audit_cur discover_cur probe_live_cur probe_insec_cur
                    (ite probe_live_cur probe_timeout_cur 0)
                    (ite probe_live_cur probe_vantage_cur 0)
-                   targets_cur fb_hash_cur audit_hash_cur))
+                   targets_cur fb_hash_cur audit_hash_cur challenger_cur))
 
 (assert (not
   (and
@@ -951,7 +956,8 @@
             (and probe_live_cur (not (= probe_timeout_prev probe_timeout_cur)))
             (and probe_live_cur (not (= probe_vantage_prev probe_vantage_cur)))
             (not (= use_audit_prev use_audit_cur))
-            (not (= save_audit_prev save_audit_cur)))
+            (not (= save_audit_prev save_audit_cur))
+            (not (= challenger_prev challenger_cur)))
         (not skip_ok))
     ; F3/V4: legacy checkpoint without resume_key or changed tool/policy identity never skips.
     (=> (or (not prev_has_resume_key)
@@ -971,6 +977,26 @@
         (not skip_ok)))))
 (check-sat)
 (pop)
+
+(declare-datatypes ((RemotePRState 0)) (
+  ((remote_open) (remote_merged) (remote_closed))))
+
+; Models internal/fleet/fleet.go:reconcileOpenedPRStates
+(define-fun reconcile_pr_status
+  ((prev_status FleetPRStatus) (open_prs_mode Bool) (remote_state RemotePRState)) FleetPRStatus
+  (ite (and open_prs_mode (= prev_status pr_opened))
+       (ite (= remote_state remote_merged)
+            pr_merged
+       (ite (= remote_state remote_closed)
+            pr_closed
+            pr_opened))
+       prev_status))
+
+; Models internal/fleet/checkpoint.go:UpsertPR repo_path collision guard:
+; reassigning a repo_id to a different repo_path while a PR is still opened is rejected.
+(define-fun upsert_allowed
+  ((prev_existed Bool) (same_repo_path Bool) (prev_status FleetPRStatus)) Bool
+  (not (and prev_existed (not same_repo_path) (= prev_status pr_opened))))
 
 ; Unified branch-keyed UpsertPR model from internal/fleet/checkpoint.go.
 ; PR existence on GitHub is identified by (repo, head branch, base branch), NEVER by --pack.
@@ -1016,23 +1042,25 @@
        (+ opened_count 1)
        opened_count))
 
-; Proof 6c: Centralized PR tracking idempotency & non-downgrade across repeated same-branch upserts
-; (unified with Proof 6e's branch-keyed UpsertPR semantics).
-; 1. On the same branch, if prev_existed && prev_status = pr_opened, newly_opened is ALWAYS false
-;    and count stays unchanged (even across pack switches).
-; 2. An already-opened same-branch PR is NEVER downgraded to pr_local_branch (so a subsequent
-;    --open-prs upsert can NEVER double-count it or leak MaxOpenPRs budget).
-; 3. A pr_local_branch upsert NEVER inherits a stale remote PRURL when prev_status != pr_opened
-;    (e.g. pr_closed or pr_merged), while preserving PRURL whenever prev_status = pr_opened.
-; 4. In all cases next_opened_count increases by at most 1.
+; Proof 6c: Centralized PR tracking idempotency, non-downgrade, replacement accounting,
+; and repo-path collision protection across same-branch and lifecycle-reconciled upserts.
+; 1. On the same branch, if prev_existed && reconciled_status = pr_opened (remote still OPEN),
+;    newly_opened is ALWAYS false and count stays unchanged (even across pack switches).
+; 2. An already-opened same-branch PR is NEVER downgraded to pr_local_branch.
+; 3. A pr_local_branch upsert NEVER inherits a stale remote PRURL when reconciled_status != pr_opened.
+; 4. After remote reconciliation transitions pr_opened -> pr_merged or pr_closed, creating a
+;    replacement PR (req_status = pr_opened) returns newly_opened = true and increments count by 1.
+; 5. Reassigning a repo_id to a different repo_path while prev_status = pr_opened is rejected.
 (push)
 (declare-const opened_count Int)
 (declare-const prev_existed Bool)
+(declare-const same_repo_path Bool)
 (declare-const same_branch Bool)
 (declare-const prev_status FleetPRStatus)
 (declare-const req_status FleetPRStatus)
 (declare-const prev_has_url Bool)
 (declare-const req_has_url Bool)
+(declare-const remote_state RemotePRState)
 
 (assert (>= opened_count 0))
 
@@ -1047,6 +1075,14 @@
 
 (define-fun next_opened_count () Int
   (upsert_next_opened_count opened_count prev_existed same_branch prev_status req_status))
+
+; Replacement after remote PR merged or closed: reconciled status is pr_merged/pr_closed.
+(define-fun reconciled_after_remote () FleetPRStatus
+  (reconcile_pr_status pr_opened true remote_state))
+(define-fun replacement_newly () Bool
+  (upsert_pr_newly_opened true true reconciled_after_remote pr_opened))
+(define-fun replacement_count () Int
+  (upsert_next_opened_count opened_count true true reconciled_after_remote pr_opened))
 
 ; Two-step same-branch sequence: opened -> local_branch -> opened.
 (define-fun step1_status () FleetPRStatus
@@ -1070,6 +1106,11 @@
              (=> prev_has_url (or req_has_url inh_url))))
     (=> (and (= req_status pr_local_branch) (not (= prev_status pr_opened)))
         (not inh_url))
+    (=> (not (= remote_state remote_open))
+        (and replacement_newly
+             (= replacement_count (+ opened_count 1))))
+    (=> (and prev_existed (not same_repo_path) (= prev_status pr_opened))
+        (not (upsert_allowed prev_existed same_repo_path prev_status)))
     (= step1_status pr_opened)
     (not step1_newly)
     (not step2_newly)
@@ -1079,18 +1120,24 @@
 (check-sat)
 (pop)
 
-; Proof 6f: Cross-run PR tracker preservation and cumulative max_open_prs enforcement (F4).
-; Regardless of whether --resume is true or false, loading an existing checkpoint in
-; state_dir preserves all prior tracked opened PRs (never resetting the tracker on a
-; default non-resume inventory or migrate run), so subsequent runs NEVER exceed
-; max_open_prs across runs.
+; Proof 6f: Cross-run PR tracker preservation, remote lifecycle reconciliation, and
+; cumulative + per-run max_open_prs enforcement.
+; Loading an existing checkpoint preserves all prior tracked PRs regardless of --resume;
+; under --open-prs, remote lifecycle reconciliation transitions merged/closed PRs out of
+; pr_opened (freeing slots) before budget checks, and both new and replacement PRs respect
+; cumulative and per-run max_open_prs bounds.
 (define-fun fleet_loaded_opened_prs
   ((has_existing_ckpt Bool) (existing_opened_prs Int) (resume_flag Bool)) Int
   (ite has_existing_ckpt existing_opened_prs 0))
 
+(define-fun fleet_reconciled_opened_prs
+  ((loaded_opened Int) (open_prs_mode Bool) (reconciled_closed_or_merged Int)) Int
+  (ite open_prs_mode (- loaded_opened reconciled_closed_or_merged) loaded_opened))
+
 (push)
 (declare-const has_existing_ckpt Bool)
 (declare-const existing_opened_prs Int)
+(declare-const reconciled_closed_or_merged Int)
 (declare-const resume_flag Bool)
 (declare-const migrate_mode Bool)
 (declare-const max_repos Int)
@@ -1105,6 +1152,9 @@
 (declare-const action_opens_pr Bool)
 
 (assert (>= existing_opened_prs 0))
+(assert (>= reconciled_closed_or_merged 0))
+(assert (<= reconciled_closed_or_merged existing_opened_prs))
+(assert (=> (not has_existing_ckpt) (= reconciled_closed_or_merged 0)))
 (assert (>= max_repos 0))
 (assert (>= max_steps 0))
 (assert (>= max_open_prs 0))
@@ -1115,11 +1165,14 @@
 (define-fun loaded_opened () Int
   (fleet_loaded_opened_prs has_existing_ckpt existing_opened_prs resume_flag))
 
+(define-fun reconciled_opened () Int
+  (fleet_reconciled_opened_prs loaded_opened open_prs_mode reconciled_closed_or_merged))
+
 (define-fun run2_can_exec () Bool
   (and migrate_mode
        (fleet_can_execute_action max_repos 0 false
                                  max_steps 0
-                                 max_open_prs loaded_opened 0
+                                 max_open_prs reconciled_opened 0
                                  fleet_max_wave repo_wave step_wave
                                  is_plan_step open_prs_mode already_opened)))
 
@@ -1127,62 +1180,82 @@
   (fleet_opens_new_pr run2_can_exec open_prs_mode action_opens_pr already_opened))
 
 (define-fun after_run2_opened () Int
-  (ite run2_opens_new (+ loaded_opened 1) loaded_opened))
+  (ite run2_opens_new (+ reconciled_opened 1) reconciled_opened))
+
+(define-fun run2_usage_opened () Int
+  (ite run2_opens_new 1 0))
 
 (assert (not
   (and
     ; Existing tracked PRs are never lost by a non-resume inventory or migrate run.
     (=> has_existing_ckpt (= loaded_opened existing_opened_prs))
-    (=> has_existing_ckpt (>= after_run2_opened existing_opened_prs))
-    ; Plain inventory run (migrate_mode = false, resume_flag = false) keeps exact PR count.
-    (=> (and has_existing_ckpt (not resume_flag) (not migrate_mode))
+    (=> has_existing_ckpt (>= after_run2_opened reconciled_opened))
+    ; Plain inventory run (migrate_mode = false, open_prs_mode = false) keeps exact PR count.
+    (=> (and has_existing_ckpt (not resume_flag) (not migrate_mode) (not open_prs_mode))
         (= after_run2_opened existing_opened_prs))
-    ; Across runs (even with resume_flag = false), max_open_prs is never exceeded.
-    (=> (and has_existing_ckpt (> max_open_prs 0) (<= existing_opened_prs max_open_prs))
+    ; Remote merges/closures free budget slots before Stage 3 runs.
+    (=> (and has_existing_ckpt open_prs_mode (> reconciled_closed_or_merged 0))
+        (< reconciled_opened existing_opened_prs))
+    ; Across runs (even with resume_flag = false), cumulative and per-run max_open_prs are respected.
+    (=> (and has_existing_ckpt (> max_open_prs 0) (<= reconciled_opened max_open_prs))
         (<= after_run2_opened max_open_prs))
-    (=> (and has_existing_ckpt (> max_open_prs 0) (> existing_opened_prs max_open_prs))
-        (= after_run2_opened existing_opened_prs)))))
+    (=> (and has_existing_ckpt (> max_open_prs 0) (> reconciled_opened max_open_prs))
+        (= after_run2_opened reconciled_opened))
+    (=> (> max_open_prs 0) (<= run2_usage_opened max_open_prs)))))
 (check-sat)
 (pop)
 
-; Proof 6g: Per-PR verified migration-input trust soundness (W2, W3, W6) and
-; remote open-PR creation/reuse soundness (W1).
-; 1. A tracked PR is NEVER trusted unless it belongs to the same repo_path, carries
-;    explicit verified_inputs matching the current migration inputs (eliminating upgrade/
-;    waiver/include-tests bypasses in W2 and post-plateau stale PR acceptance in W3),
-;    descends from the step's current base branch (W6), and passes branch verification.
-; 2. After a tracked PR is merged or closed on the remote (remote_pr_open = false) or when
-;    repo_path differs (W1), open_pr_outcome NEVER reuses the stale URL and ALWAYS creates
-;    a new PR when gh pr create succeeds.
+; Proof 6g: Per-PR verified migration-input, step-scope, challenger, and remote-PR-state
+; trust soundness, coupled to replacement PR creation and budget accounting.
+; 1. Under --open-prs, a tracked PR is reconciled against live remote PR state FIRST;
+;    a remotely closed or merged PR is NEVER trusted (trust_ok && open_prs_mode && remote != open is UNSAT).
+; 2. A tracked PR is NEVER trusted unless it belongs to the same repo_path, carries explicit
+;    verified_inputs matching current migration/challenger inputs, matches the canonical
+;    step_scope_digest, has committed base files matching working-tree step files, descends
+;    from the step's current base branch, and passes branch verification.
+; 3. After a tracked PR is merged or closed on the remote (remote_state != remote_open),
+;    it transitions out of pr_opened so replacement creation goes through budget enforcement
+;    (newly_opened = true) and NEVER reuses the dead PR URL.
 (define-fun can_trust_tracked_pr
   ((resumed Bool)
    (open_prs_mode Bool)
    (pr_existed Bool)
-   (pr_status FleetPRStatus)
+   (raw_pr_status FleetPRStatus)
+   (remote_state RemotePRState)
    (pr_has_url Bool)
    (repo_path_match Bool)
    (pr_has_verified_inputs Bool)
    (pr_inputs_match Bool)
+   (challenger_match Bool)
+   (step_scope_match Bool)
+   (step_files_match_base Bool)
    (base_is_ancestor Bool)
    (branch_verified Bool)) Bool
-  (and pr_existed
-       (or resumed (and open_prs_mode (= pr_status pr_opened) pr_has_url))
-       repo_path_match
-       pr_has_verified_inputs
-       pr_inputs_match
-       base_is_ancestor
-       branch_verified))
+  (let ((rec_status (reconcile_pr_status raw_pr_status open_prs_mode remote_state)))
+    (and pr_existed
+         (not (= rec_status pr_closed))
+         (not (= rec_status pr_merged))
+         (=> open_prs_mode (= rec_status pr_opened))
+         (or resumed (and open_prs_mode (= rec_status pr_opened) pr_has_url))
+         repo_path_match
+         pr_has_verified_inputs
+         pr_inputs_match
+         challenger_match
+         step_scope_match
+         step_files_match_base
+         base_is_ancestor
+         branch_verified)))
 
 ; Models openPullRequest / openGatePullRequest after push succeeds:
 ; returns 0 = fail-closed error, 1 = created new PR, 2 = reused existing open PR URL.
 (define-fun open_pr_outcome
   ((existing_same_repo Bool)
    (existing_has_url Bool)
-   (remote_pr_open Bool)
+   (remote_state RemotePRState)
    (gh_other_error Bool)) Int
   (ite gh_other_error
        0
-       (ite (not remote_pr_open)
+       (ite (not (= remote_state remote_open))
             1
             (ite (and existing_same_repo existing_has_url) 2 0))))
 
@@ -1190,42 +1263,53 @@
 (declare-const resumed Bool)
 (declare-const open_prs_mode Bool)
 (declare-const pr_existed Bool)
-(declare-const pr_status FleetPRStatus)
+(declare-const raw_pr_status FleetPRStatus)
+(declare-const remote_state RemotePRState)
 (declare-const pr_has_url Bool)
 (declare-const repo_path_match Bool)
 (declare-const pr_has_verified_inputs Bool)
 (declare-const pr_inputs_match Bool)
+(declare-const challenger_match Bool)
+(declare-const step_scope_match Bool)
+(declare-const step_files_match_base Bool)
 (declare-const base_is_ancestor Bool)
 (declare-const branch_verified Bool)
 (declare-const existing_same_repo Bool)
 (declare-const existing_has_url Bool)
-(declare-const remote_pr_open Bool)
 (declare-const gh_other_error Bool)
 
 (define-fun trust_ok () Bool
-  (can_trust_tracked_pr resumed open_prs_mode pr_existed pr_status pr_has_url
+  (can_trust_tracked_pr resumed open_prs_mode pr_existed raw_pr_status remote_state pr_has_url
                         repo_path_match pr_has_verified_inputs pr_inputs_match
+                        challenger_match step_scope_match step_files_match_base
                         base_is_ancestor branch_verified))
 
 (define-fun pr_res () Int
-  (open_pr_outcome existing_same_repo existing_has_url remote_pr_open gh_other_error))
+  (open_pr_outcome existing_same_repo existing_has_url remote_state gh_other_error))
 
 (assert (not
   (and
-    ; W2/W3: legacy PR without verified_inputs or with mismatched migration inputs is never trusted.
-    (=> (or (not pr_has_verified_inputs) (not pr_inputs_match)) (not trust_ok))
-    ; W6: a PR commit that does not descend from the step's base branch is never trusted.
+    ; Coupled remote-state soundness: under --open-prs, a remotely closed or merged PR is NEVER trusted.
+    (=> (and open_prs_mode (not (= remote_state remote_open))) (not trust_ok))
+    ; Legacy PR without verified_inputs, mismatched migration/challenger inputs, or changed step scope/files is never trusted.
+    (=> (or (not pr_has_verified_inputs)
+            (not pr_inputs_match)
+            (not challenger_match)
+            (not step_scope_match)
+            (not step_files_match_base))
+        (not trust_ok))
+    ; A PR commit that does not descend from the step's base branch is never trusted.
     (=> (not base_is_ancestor) (not trust_ok))
-    ; W1/F5: repo_path mismatch or unverified branch is never trusted.
+    ; repo_path mismatch or unverified branch is never trusted.
     (=> (or (not repo_path_match) (not branch_verified)) (not trust_ok))
-    ; W1: merged or closed remote PR (remote_pr_open = false) never reuses old URL and opens a new PR.
-    (=> (and (not remote_pr_open) (not gh_other_error)) (= pr_res 1))
-    (=> (not remote_pr_open) (not (= pr_res 2)))
-    ; W1 Input C: mismatched repo_path never reuses another repo's PR URL.
+    ; Merged or closed remote PR never reuses old URL and opens a new PR when gh succeeds.
+    (=> (and (not (= remote_state remote_open)) (not gh_other_error)) (= pr_res 1))
+    (=> (not (= remote_state remote_open)) (not (= pr_res 2)))
+    ; Mismatched repo_path never reuses another repo's PR URL.
     (=> (not existing_same_repo) (not (= pr_res 2)))
     ; Fail-closed on untracked already-exists or any other gh error.
     (=> gh_other_error (= pr_res 0))
-    (=> (and remote_pr_open (or (not existing_same_repo) (not existing_has_url))) (= pr_res 0)))))
+    (=> (and (= remote_state remote_open) (or (not existing_same_repo) (not existing_has_url))) (= pr_res 0)))))
 (check-sat)
 (pop)
 

@@ -453,6 +453,7 @@ func (k RepoResumeKey) MigrationInputs() MigrationInputKey {
 		Targets:        canonicalTargetFilters(k.Targets),
 		FeedbackHash:   k.FeedbackHash,
 		AuditStateHash: k.AuditStateHash,
+		ChallengerKey:  k.ChallengerKey,
 	}
 }
 
@@ -487,6 +488,9 @@ func (k MigrationInputKey) Matches(other MigrationInputKey) bool {
 		return false
 	}
 	if k.FeedbackHash != other.FeedbackHash || k.AuditStateHash != other.AuditStateHash {
+		return false
+	}
+	if k.ChallengerKey != other.ChallengerKey {
 		return false
 	}
 	return slices.Equal(canonicalTargetFilters(k.Targets), canonicalTargetFilters(other.Targets))
@@ -622,6 +626,9 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 		c.PRs = map[string]TrackedPR{}
 	}
 	prev, existed := c.PRs[pr.Key]
+	if existed && prev.Status == PRStatusOpened && prev.RepoPath != "" && pr.RepoPath != "" && prev.RepoPath != pr.RepoPath {
+		return false, fmt.Errorf("tracked PR %q is already opened for repo path %q (cannot reassign to %q; use distinct repo IDs or state directories)", pr.Key, prev.RepoPath, pr.RepoPath)
+	}
 	sameRepoPath := prev.RepoPath == "" || pr.RepoPath == "" || prev.RepoPath == pr.RepoPath
 	sameBranch := false
 	if existed && sameRepoPath {
@@ -664,6 +671,11 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 			}
 			if pr.VerifiedTreeSHA == "" {
 				pr.VerifiedTreeSHA = prev.VerifiedTreeSHA
+			}
+			if pr.StepScopeDigest == "" && prev.StepScopeDigest != "" &&
+				(pr.CommitSHA == "" || pr.CommitSHA == prev.CommitSHA) &&
+				(pr.Pack == "" || effectivePack(pr.Pack) == effectivePack(prev.Pack)) {
+				pr.StepScopeDigest = prev.StepScopeDigest
 			}
 			if pr.VerifiedInputs == nil && prev.VerifiedInputs != nil &&
 				(pr.CommitSHA == "" || pr.CommitSHA == prev.CommitSHA) &&

@@ -3,8 +3,6 @@ package fleet_test
 import (
 	"context"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +15,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/migrate"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/probe"
 	"github.com/mattpjohnston/latis/internal/scanner"
 )
 
@@ -940,16 +939,13 @@ func TestFleetResumeIsolatedGuardsAndOptions(t *testing.T) {
 	})
 
 	t.Run("probe_insecure_and_probe_timeout_invalidate_cache", func(t *testing.T) {
-		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer srv.Close()
-		addr := strings.TrimPrefix(srv.URL, "https://")
+		host, port, cleanup := startDiscoverableTLSServer(t)
+		defer cleanup()
 
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
 		repo := initGitRepo(t, filepath.Join(root, "r"), map[string]string{
-			"nginx/site.conf": "server {\n  listen " + addr + " ssl;\n  server_name " + strings.Split(addr, ":")[0] + ";\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n",
+			"nginx/site.conf": "server {\n  listen 127.0.0.1:" + port + " ssl;\n  server_name " + host + ";\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n",
 		})
 		if _, err := fleet.Run(t.Context(), fleet.Options{
 			RepoPaths:         []string{repo},
@@ -957,47 +953,62 @@ func TestFleetResumeIsolatedGuardsAndOptions(t *testing.T) {
 			DiscoverEndpoints: true,
 			ProbeLive:         true,
 			ProbeInsecure:     false,
+			ProbeVantage:      probe.VantageExternal,
 			ProbeTimeout:      2 * time.Second,
 			ProbeConcurrency:  2,
 			Now:               fixedClock(1),
 		}); err != nil {
 			t.Fatalf("pass 1: %v", err)
 		}
-		// Flip --probe-insecure only.
-		rep2, err := fleet.Run(t.Context(), fleet.Options{
+		ckpt1, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatalf("load ckpt1: %v", err)
+		}
+		rk1 := ckpt1.Repos["r"].ResumeKey
+		if rk1 == nil {
+			t.Fatal("expected persisted ResumeKey after pass 1")
+		}
+		if !rk1.ProbeLive || rk1.ProbeInsecure || rk1.ProbeTimeoutNS != (2*time.Second).Nanoseconds() || rk1.ProbeVantage != probe.VantageExternal {
+			t.Fatalf("unexpected persisted probe resume key: %+v", rk1)
+		}
+		// Exact key matches CanSkipRepo at checkpoint layer; mutating any probe option must fail CanSkipRepo.
+		if !ckpt1.CanSkipRepo("r", stateDir, *rk1, false) {
+			t.Fatal("exact persisted key should satisfy Checkpoint.CanSkipRepo")
+		}
+		insecKey := *rk1
+		insecKey.ProbeInsecure = true
+		if ckpt1.CanSkipRepo("r", stateDir, insecKey, false) {
+			t.Fatal("flipping ProbeInsecure must fail Checkpoint.CanSkipRepo")
+		}
+		timeoutKey := *rk1
+		timeoutKey.ProbeTimeoutNS = (5 * time.Second).Nanoseconds()
+		if ckpt1.CanSkipRepo("r", stateDir, timeoutKey, false) {
+			t.Fatal("changing ProbeTimeoutNS must fail Checkpoint.CanSkipRepo")
+		}
+		vantageKey := *rk1
+		vantageKey.ProbeVantage = probe.VantageInternal
+		if ckpt1.CanSkipRepo("r", stateDir, vantageKey, false) {
+			t.Fatal("changing ProbeVantage must fail Checkpoint.CanSkipRepo")
+		}
+
+		// Live freshness: fleet.Run with ProbeLive=true never skips even on identical options.
+		repSame, err := fleet.Run(t.Context(), fleet.Options{
 			RepoPaths:         []string{repo},
 			StateDir:          stateDir,
 			Resume:            true,
 			DiscoverEndpoints: true,
 			ProbeLive:         true,
-			ProbeInsecure:     true,
+			ProbeInsecure:     false,
+			ProbeVantage:      probe.VantageExternal,
 			ProbeTimeout:      2 * time.Second,
 			ProbeConcurrency:  2,
 			Now:               fixedClock(2),
 		})
 		if err != nil {
-			t.Fatalf("pass 2: %v", err)
+			t.Fatalf("pass 2 (same live probe options): %v", err)
 		}
-		if findRepoCheckpoint(t, rep2.Repos, "r").ResumedFromCache {
-			t.Fatal("toggling --probe-insecure must invalidate cache")
-		}
-		// Flip --probe-timeout only.
-		rep3, err := fleet.Run(t.Context(), fleet.Options{
-			RepoPaths:         []string{repo},
-			StateDir:          stateDir,
-			Resume:            true,
-			DiscoverEndpoints: true,
-			ProbeLive:         true,
-			ProbeInsecure:     true,
-			ProbeTimeout:      5 * time.Second,
-			ProbeConcurrency:  2,
-			Now:               fixedClock(3),
-		})
-		if err != nil {
-			t.Fatalf("pass 3: %v", err)
-		}
-		if findRepoCheckpoint(t, rep3.Repos, "r").ResumedFromCache {
-			t.Fatal("changing --probe-timeout with --probe-live must invalidate cache")
+		if findRepoCheckpoint(t, repSame.Repos, "r").ResumedFromCache {
+			t.Fatal("live probe run must never skip from cache even with identical options")
 		}
 	})
 

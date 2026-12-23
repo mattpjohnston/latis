@@ -467,6 +467,30 @@ run_mutant \
   "-run" "TestFleetResumeReverifiesResetRemediationBranch"
 
 run_mutant \
+  "fleet-resume-probe-timeout-vantage-guard" \
+  "internal/fleet/checkpoint.go" \
+  "if k.ProbeLive && (k.ProbeTimeoutNS != other.ProbeTimeoutNS || k.ProbeVantage != other.ProbeVantage) {" \
+  "if false && k.ProbeLive && (k.ProbeTimeoutNS != other.ProbeTimeoutNS || k.ProbeVantage != other.ProbeVantage) {" \
+  "./internal/fleet" \
+  "-run" "TestFleetResumeIsolatedGuardsAndOptions/probe_insecure_and_probe_timeout_invalidate_cache"
+
+run_mutant \
+  "fleet-resume-probe-insecure-guard" \
+  "internal/fleet/checkpoint.go" \
+  "k.ProbeInsecure == other.ProbeInsecure" \
+  "(true || k.ProbeInsecure == other.ProbeInsecure)" \
+  "./internal/fleet" \
+  "-run" "TestFleetResumeIsolatedGuardsAndOptions/probe_insecure_and_probe_timeout_invalidate_cache"
+
+run_mutant \
+  "fleet-resume-challenger-guard" \
+  "internal/fleet/checkpoint.go" \
+  "if k.ChallengerKey != other.ChallengerKey {" \
+  "if false && k.ChallengerKey != other.ChallengerKey {" \
+  "./internal/fleet" \
+  "-run" "TestFleetNewlyEnabledChallengerNotBypassedOnResumeOrRerun"
+
+run_mutant \
   "diffgate-hardening-waf-removal-guard" \
   "internal/diffgate/diffgate.go" \
   "if baseP.Hardening.HasWAFOrRateLimit && !headP.Hardening.HasWAFOrRateLimit {" \

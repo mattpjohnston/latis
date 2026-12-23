@@ -27,6 +27,10 @@ func installDupRefusingGH(t *testing.T, root string) string {
 	t.Helper()
 	openedFile := filepath.Join(t.TempDir(), "opened-prs")
 	script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  echo '{"state":"OPEN"}'
+  exit 0
+fi
 head=""
 while [ $# -gt 0 ]; do
   if [ "$1" = "--head" ]; then head="$2"; fi
