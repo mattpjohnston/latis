@@ -65,6 +65,8 @@ func TestMain(m *testing.M) {
 		{"config", "user.name", "Latis Test"},
 		{"config", "user.email", "test@latis.invalid"},
 		{"config", "commit.gpgsign", "false"},
+		{"config", "maintenance.auto", "false"},
+		{"config", "gc.auto", "0"},
 	} {
 		gitCmd := exec.CommandContext(context.Background(), "git", append([]string{"-C", skelDir}, args...)...)
 		gitCmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")

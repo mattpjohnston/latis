@@ -136,6 +136,8 @@ func ensureBaseGitSkeleton() (string, error) {
 			{"config", "user.name", "Latis Test"},
 			{"config", "user.email", "test@latis.invalid"},
 			{"config", "commit.gpgsign", "false"},
+			{"config", "maintenance.auto", "false"},
+			{"config", "gc.auto", "0"},
 		} {
 			if err := runGitNoT(dir, args...); err != nil {
 				baseGitErr = err
