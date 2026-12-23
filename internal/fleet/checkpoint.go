@@ -691,6 +691,9 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 			}
 		}
 	}
+	if pr.Status == PRStatusOpened {
+		pr.PendingCreateSHA = ""
+	}
 	if pr.Branch != "" {
 		for otherKey, other := range c.PRs {
 			if otherKey != pr.Key && other.RepoID == pr.RepoID && other.Branch == pr.Branch {

@@ -196,26 +196,34 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	defer releaseLock()
 
 	// Validate runner & challenger configuration up front before mutating checkpoints or repositories.
-	if opts.Migrate && !opts.DryRun {
-		probeOpts := migrate.Options{
-			Agent:            opts.Agent,
-			AgentCmd:         opts.AgentCmd,
-			Model:            opts.Model,
-			Challenger:       opts.Challenger,
-			ChallengerCmd:    opts.ChallengerCmd,
-			ChallengerModel:  opts.ChallengerModel,
-			Runner:           opts.Runner,
-			ChallengerRunner: opts.ChallengerRunner,
-			LookPath:         opts.LookPath,
-			Getenv:           opts.Getenv,
-		}
-		if _, rErr := migrate.ResolveRunner(probeOpts); rErr != nil {
-			return nil, rErr
-		}
-		if _, cErr := migrate.ResolveChallengerRunner(probeOpts); cErr != nil {
-			return nil, cErr
+	var resolvedChallenger migrate.AgentRunner
+	probeOpts := migrate.Options{
+		Agent:            opts.Agent,
+		AgentCmd:         opts.AgentCmd,
+		Model:            opts.Model,
+		Challenger:       opts.Challenger,
+		ChallengerCmd:    opts.ChallengerCmd,
+		ChallengerModel:  opts.ChallengerModel,
+		Runner:           opts.Runner,
+		ChallengerRunner: opts.ChallengerRunner,
+		LookPath:         opts.LookPath,
+		Getenv:           opts.Getenv,
+	}
+	if opts.Migrate {
+		if !opts.DryRun {
+			if _, rErr := migrate.ResolveRunner(probeOpts); rErr != nil {
+				return nil, rErr
+			}
+			var cErr error
+			resolvedChallenger, cErr = migrate.ResolveChallengerRunner(probeOpts)
+			if cErr != nil {
+				return nil, cErr
+			}
+		} else if c, cErr := migrate.ResolveChallengerRunner(probeOpts); cErr == nil {
+			resolvedChallenger = c
 		}
 	}
+	challengerKey := computeChallengerKey(resolvedChallenger, probeOpts, opts.Migrate)
 
 	version := strings.TrimSpace(opts.Version)
 	if version == "" {
@@ -267,20 +275,38 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	ckpt.MigrateEnabled = opts.Migrate
 	ckpt.DryRun = opts.DryRun
 
-	// Reconcile previously opened PRs against live GitHub PR state before calculating
-	// available --max-open-prs budget or trusting cached receipts.
+	// Reconcile previously opened, closed (potentially reopened), and pending-create PRs
+	// against live GitHub PR state before calculating available --max-open-prs budget or trusting receipts.
 	if opts.OpenPRs && !opts.DryRun {
-		if recErr := reconcileOpenedPRStates(ctx, absStateDir, ckpt, targets, nowFn); recErr != nil {
+		if recErr := reconcileRemotePRStates(ctx, absStateDir, ckpt, targets, nowFn); recErr != nil {
 			return nil, recErr
 		}
 	}
 
-	// Reject colliding repo IDs targeting a different repository path while an existing
-	// PR for that repo ID is still opened, preserving cumulative PR accounting.
+	// Reject colliding repo IDs targeting a different repository path while an existing PR
+	// for that repo ID is still opened. When --open-prs is active, also reject switching
+	// repo base branch while PRs remain open so remote PR branches are never clobbered.
 	for _, tgt := range targets {
+		stackedBranches := make(map[string]bool)
+		for _, other := range ckpt.PRs {
+			if other.RepoID == tgt.ID && other.Branch != "" {
+				stackedBranches[other.Branch] = true
+			}
+		}
 		for _, pr := range ckpt.PRs {
-			if pr.RepoID == tgt.ID && pr.Status == PRStatusOpened && pr.RepoPath != "" && pr.RepoPath != tgt.Path {
+			if pr.RepoID != tgt.ID || pr.Status != PRStatusOpened {
+				continue
+			}
+			if pr.RepoPath != "" && pr.RepoPath != tgt.Path {
 				return nil, fmt.Errorf("repo id %q (%s) conflicts with already-opened PR %q tracked for different repo path %q; assign distinct repo IDs in a manifest or use a separate --state-dir", tgt.ID, tgt.Path, pr.Key, pr.RepoPath)
+			}
+			if opts.Migrate && opts.OpenPRs && !opts.DryRun {
+				if priorRC, ok := priorRepos[tgt.ID]; ok && priorRC.BaseBranch != "" && priorRC.BaseBranch != tgt.BaseBranch {
+					return nil, fmt.Errorf("repo %q has already-opened PR %q targeting base %q (cannot switch --base to %q while PRs remain open under --open-prs; close/merge open PRs or use a separate --state-dir)", tgt.ID, pr.Key, priorRC.BaseBranch, tgt.BaseBranch)
+				}
+				if pr.BaseBranch != "" && !stackedBranches[pr.BaseBranch] && pr.BaseBranch != tgt.BaseBranch {
+					return nil, fmt.Errorf("repo %q has already-opened PR %q targeting base %q (cannot switch --base to %q while PRs remain open under --open-prs; close/merge open PRs or use a separate --state-dir)", tgt.ID, pr.Key, pr.BaseBranch, tgt.BaseBranch)
+				}
 			}
 		}
 	}
@@ -327,7 +353,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 		pol.FlagTestFiles = opts.IncludeTests
 		wt := inspectRepoWorktree(ctx, tgt.Path, tgt.BaseBranch, nowFn())
 		headSHA := wt.HeadSHA
-		curKey := buildRepoResumeKey(tgt, pol, wt, toolID, opts)
+		curKey := buildRepoResumeKey(tgt, pol, wt, toolID, challengerKey, opts)
 
 		if resumed && canSkipRepoForRun(ctx, ckpt, tgt, curKey, absStateDir, opts) {
 			prev := ckpt.Repos[tgt.ID]
@@ -1196,7 +1222,15 @@ func finalizeMigrateSummary(
 	return sum, nil
 }
 
-func reconcileOpenedPRStates(
+type remotePRView struct {
+	URL         string `json:"url"`
+	State       string `json:"state"`
+	BaseRefName string `json:"baseRefName"`
+	HeadRefName string `json:"headRefName"`
+	HeadRefOid  string `json:"headRefOid"`
+}
+
+func reconcileRemotePRStates(
 	ctx context.Context,
 	absStateDir string,
 	ckpt *Checkpoint,
@@ -1212,7 +1246,9 @@ func reconcileOpenedPRStates(
 	}
 	keys := make([]string, 0, len(ckpt.PRs))
 	for k, pr := range ckpt.PRs {
-		if pr.Status == PRStatusOpened {
+		if pr.Status == PRStatusOpened ||
+			(pr.Status == PRStatusClosed && strings.TrimSpace(pr.PRURL) != "") ||
+			strings.TrimSpace(pr.PendingCreateSHA) != "" {
 			keys = append(keys, k)
 		}
 	}
@@ -1223,10 +1259,6 @@ func reconcileOpenedPRStates(
 	changed := false
 	for _, key := range keys {
 		pr := ckpt.PRs[key]
-		prURL := strings.TrimSpace(pr.PRURL)
-		if prURL == "" {
-			return fmt.Errorf("reconcile opened PR %q: missing pr_url", key)
-		}
 		workDir := strings.TrimSpace(pr.RepoPath)
 		if workDir == "" {
 			workDir = targetPathByID[pr.RepoID]
@@ -1238,25 +1270,86 @@ func reconcileOpenedPRStates(
 		} else {
 			workDir = absStateDir
 		}
-		state, stateErr := queryRemotePRState(ctx, workDir, prURL)
-		if stateErr != nil {
-			return fmt.Errorf("reconcile remote PR state for %s (%s): %w", key, prURL, stateErr)
+
+		// Reconcile pending PR creations where git push succeeded before gh pr create failed/timed out.
+		if pendingSHA := strings.TrimSpace(pr.PendingCreateSHA); pendingSHA != "" {
+			openList, listErr := queryOpenPRsForBranch(ctx, workDir, pr.Branch, pr.BaseBranch)
+			if listErr != nil {
+				return fmt.Errorf("reconcile pending PR creation for %s (%s -> %s): %w", key, pr.Branch, pr.BaseBranch, listErr)
+			}
+			var matched *remotePRView
+			for i := range openList {
+				cand := &openList[i]
+				if cand.HeadRefName != pr.Branch || cand.BaseRefName != pr.BaseBranch {
+					continue
+				}
+				if strings.TrimSpace(cand.HeadRefOid) == pendingSHA {
+					matched = cand
+					break
+				}
+				return fmt.Errorf("reconcile pending PR %s: remote already has open PR %s for %s -> %s at commit %s (expected pushed commit %s)",
+					key, cand.URL, pr.Branch, pr.BaseBranch, gitutil.ShortSHA(cand.HeadRefOid), gitutil.ShortSHA(pendingSHA))
+			}
+			if matched != nil {
+				if strings.TrimSpace(matched.URL) == "" {
+					return fmt.Errorf("reconcile pending PR %s: matched open PR missing URL", key)
+				}
+				pr.Status = PRStatusOpened
+				pr.PRURL = strings.TrimSpace(matched.URL)
+				pr.CommitSHA = pendingSHA
+				pr.OriginCommitSHA = pendingSHA
+				pr.PendingCreateSHA = ""
+				pr.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
+				ckpt.PRs[key] = pr
+				changed = true
+				continue
+			}
+			// No open PR was created for pendingSHA yet; if previous receipt was closed with an old URL,
+			// still verify it wasn't reopened before retrying creation.
+			if pr.Status != PRStatusClosed || strings.TrimSpace(pr.PRURL) == "" {
+				continue
+			}
 		}
-		switch state {
+
+		prURL := strings.TrimSpace(pr.PRURL)
+		if prURL == "" {
+			return fmt.Errorf("reconcile opened PR %q: missing pr_url", key)
+		}
+		view, viewErr := queryRemotePRView(ctx, workDir, prURL)
+		if viewErr != nil {
+			return fmt.Errorf("reconcile remote PR state for %s (%s): %w", key, prURL, viewErr)
+		}
+		switch view.State {
 		case "OPEN":
-			continue
+			if pr.BaseBranch != "" && view.BaseRefName != pr.BaseBranch {
+				return fmt.Errorf("reconcile remote PR %s (%s): remote base branch %q does not match tracked base branch %q (PR retargeted on GitHub)", key, prURL, view.BaseRefName, pr.BaseBranch)
+			}
+			if pr.Branch != "" && view.HeadRefName != pr.Branch {
+				return fmt.Errorf("reconcile remote PR %s (%s): remote head branch %q does not match tracked head branch %q", key, prURL, view.HeadRefName, pr.Branch)
+			}
+			if pr.Status != PRStatusOpened {
+				pr.Status = PRStatusOpened
+				pr.PendingCreateSHA = ""
+				pr.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
+				ckpt.PRs[key] = pr
+				changed = true
+			}
 		case "MERGED":
-			pr.Status = PRStatusMerged
-			pr.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
-			ckpt.PRs[key] = pr
-			changed = true
+			if pr.Status != PRStatusMerged {
+				pr.Status = PRStatusMerged
+				pr.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
+				ckpt.PRs[key] = pr
+				changed = true
+			}
 		case "CLOSED":
-			pr.Status = PRStatusClosed
-			pr.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
-			ckpt.PRs[key] = pr
-			changed = true
+			if pr.Status != PRStatusClosed {
+				pr.Status = PRStatusClosed
+				pr.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
+				ckpt.PRs[key] = pr
+				changed = true
+			}
 		default:
-			return fmt.Errorf("reconcile remote PR state for %s (%s): unexpected state %q", key, prURL, state)
+			return fmt.Errorf("reconcile remote PR state for %s (%s): unexpected state %q", key, prURL, view.State)
 		}
 	}
 	if changed {
@@ -1268,24 +1361,50 @@ func reconcileOpenedPRStates(
 	return nil
 }
 
-func queryRemotePRState(ctx context.Context, workDir, prURL string) (string, error) {
-	cmd := exec.CommandContext(ctx, "gh", "pr", "view", prURL, "--json", "state")
+func queryRemotePRView(ctx context.Context, workDir, prURL string) (remotePRView, error) {
+	cmd := exec.CommandContext(ctx, "gh", "pr", "view", prURL, "--json", "state,baseRefName,headRefName")
 	cmd.Dir = workDir
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return "", fmt.Errorf("gh pr view failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		return remotePRView{}, fmt.Errorf("gh pr view failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
-	var payload struct {
-		State string `json:"state"`
-	}
+	var payload remotePRView
 	if unmarshalErr := json.Unmarshal(bytes.TrimSpace(out), &payload); unmarshalErr != nil {
-		return "", fmt.Errorf("parse gh pr view JSON: %w (%s)", unmarshalErr, strings.TrimSpace(string(out)))
+		return remotePRView{}, fmt.Errorf("parse gh pr view JSON: %w (%s)", unmarshalErr, strings.TrimSpace(string(out)))
 	}
-	state := strings.ToUpper(strings.TrimSpace(payload.State))
-	if state == "" {
-		return "", fmt.Errorf("empty PR state from gh pr view (%s)", strings.TrimSpace(string(out)))
+	payload.State = strings.ToUpper(strings.TrimSpace(payload.State))
+	payload.BaseRefName = strings.TrimSpace(payload.BaseRefName)
+	payload.HeadRefName = strings.TrimSpace(payload.HeadRefName)
+	if payload.State == "" {
+		return remotePRView{}, fmt.Errorf("empty PR state from gh pr view (%s)", strings.TrimSpace(string(out)))
 	}
-	return state, nil
+	return payload, nil
+}
+
+func queryOpenPRsForBranch(ctx context.Context, workDir, headBranch, baseBranch string) ([]remotePRView, error) {
+	cmd := exec.CommandContext(ctx, "gh", "pr", "list",
+		"--head", headBranch,
+		"--base", baseBranch,
+		"--state", "open",
+		"--json", "url,state,headRefName,baseRefName,headRefOid",
+	)
+	cmd.Dir = workDir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("gh pr list failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	var items []remotePRView
+	if unmarshalErr := json.Unmarshal(bytes.TrimSpace(out), &items); unmarshalErr != nil {
+		return nil, fmt.Errorf("parse gh pr list JSON: %w (%s)", unmarshalErr, strings.TrimSpace(string(out)))
+	}
+	for i := range items {
+		items[i].State = strings.ToUpper(strings.TrimSpace(items[i].State))
+		items[i].BaseRefName = strings.TrimSpace(items[i].BaseRefName)
+		items[i].HeadRefName = strings.TrimSpace(items[i].HeadRefName)
+		items[i].HeadRefOid = strings.TrimSpace(items[i].HeadRefOid)
+		items[i].URL = strings.TrimSpace(items[i].URL)
+	}
+	return items, nil
 }
 
 func computeStepScopeDigest(step plan.Step, scanRes *model.ScanResult) string {
@@ -1369,37 +1488,35 @@ func stepFilesMatchCommittedBase(ctx context.Context, repoRoot, baseBranch strin
 		if readErr != nil || int64(len(wtBytes)) > maxRepoContentFileBytes {
 			return fmt.Errorf("read working tree file %q failed or exceeded limit", cleanRel)
 		}
-		baseBytes, gitErr := gitutil.Command(ctx, repoRoot, "show", baseBranch+":"+cleanRel).Output()
-		if gitErr != nil {
+		baseBlobOID := gitRevParse(ctx, repoRoot, baseBranch+":"+cleanRel)
+		if baseBlobOID == "" {
 			return fmt.Errorf("step target file %q is not committed on base branch %s (commit or stash working-tree changes before --migrate)", cleanRel, baseBranch)
 		}
-		if !bytes.Equal(wtBytes, baseBytes) {
+		// Hash the confined working-tree bytes using Git's own clean filters/core.autocrlf
+		// rules so clean CRLF checkouts match their committed LF blob OID identically.
+		hashCmd := gitutil.Command(ctx, repoRoot, "hash-object", "--stdin", "--path", cleanRel)
+		hashCmd.Stdin = bytes.NewReader(wtBytes)
+		wtBlobOut, hashErr := hashCmd.Output()
+		if hashErr != nil {
+			return fmt.Errorf("hash working tree file %q against git filters: %w", cleanRel, hashErr)
+		}
+		if strings.TrimSpace(string(wtBlobOut)) != baseBlobOID {
 			return fmt.Errorf("step target file %q has uncommitted working-tree changes differing from base branch %s (commit or stash changes before --migrate)", cleanRel, baseBranch)
 		}
 	}
 	return nil
 }
 
-func computeChallengerKey(opts Options) string {
-	if !opts.Migrate {
+func computeChallengerKey(resolved migrate.AgentRunner, probeOpts migrate.Options, migrateEnabled bool) string {
+	if !migrateEnabled {
 		return ""
 	}
-	chal := strings.TrimSpace(opts.Challenger)
-	chalCmd := strings.TrimSpace(opts.ChallengerCmd)
-	chalModel := strings.TrimSpace(opts.ChallengerModel)
-	chalRunner := ""
-	if opts.ChallengerRunner != nil {
-		chalRunner = strings.TrimSpace(opts.ChallengerRunner.Name())
-		if chalRunner == "" {
-			chalRunner = "custom"
-		}
-	}
-	if chal == "" && chalCmd == "" && chalModel == "" && chalRunner == "" {
+	id := migrate.ChallengerIdentity(resolved, probeOpts)
+	if id == "" {
 		return ""
 	}
-	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "challenger=%s\x00cmd=%s\x00model=%s\x00runner=%s\x00", chal, chalCmd, chalModel, chalRunner)
-	return hex.EncodeToString(h.Sum(nil))
+	sum := sha256.Sum256([]byte(id))
+	return hex.EncodeToString(sum[:])
 }
 
 func executeBudgetedRepoMigration(
@@ -1525,6 +1642,13 @@ func executeBudgetedRepoMigration(
 	}
 	if !gateHandled && hasInWaveStep {
 		prevGate, gateExisted := ckpt.PRs[gateKey]
+		gateConflictsOpened := gateExisted && prevGate.Status == PRStatusOpened &&
+			((prevGate.Branch != "" && prevGate.Branch != wantGateBranch) ||
+				(prevGate.BaseBranch != "" && prevGate.BaseBranch != tgt.BaseBranch))
+		if gateConflictsOpened && opts.OpenPRs {
+			partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
+			return partialSum, RepoFailed, ranStep, "", fmt.Errorf("gate PR %q is already opened on %s -> %s (cannot reassign to %s -> %s while open under --open-prs)", gateKey, prevGate.Branch, prevGate.BaseBranch, wantGateBranch, tgt.BaseBranch)
+		}
 		gateSameRepoBranch := gateExisted &&
 			(prevGate.RepoPath == "" || prevGate.RepoPath == tgt.Path) &&
 			prevGate.Branch == wantGateBranch &&
@@ -1568,7 +1692,8 @@ func executeBudgetedRepoMigration(
 		})
 		if gateErr != nil {
 			if gateRep != nil && strings.TrimSpace(gateRep.InstallGatePushedSHA) != "" {
-				persistPendingPushedPR(ckpt, absStateDir, tgt, wantPack, headSHA, installGateStepIDForPack(wantPack), 0, wantGateBranch, tgt.BaseBranch, gateRep.InstallGateCommitSHA, gateRep.InstallGatePushedSHA, "", nowFn)
+				gateInputs := curMigKey
+				persistPendingPushedPR(ckpt, absStateDir, tgt, wantPack, headSHA, installGateStepIDForPack(wantPack), 0, wantGateBranch, tgt.BaseBranch, gateRep.InstallGateCommitSHA, gateRep.InstallGatePushedSHA, "", "", &gateInputs, nowFn)
 			}
 			partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
 			return partialSum, RepoFailed, ranStep, "", fmt.Errorf("install gate failed: %w", gateErr)
@@ -1597,8 +1722,17 @@ func executeBudgetedRepoMigration(
 		switch {
 		case gateSatisfiedOnBase:
 			// Gate workflow is already present on tgt.BaseBranch (nothing committed):
-			// never push tgt.BaseBranch onto gateBranch or keep an already-merged gate PR open.
-			gateStatus = PRStatusMerged
+			// never push tgt.BaseBranch onto gateBranch. Only mark an existing opened gate PR
+			// as merged when its commit was actually merged into tgt.BaseBranch; if the workflow
+			// landed independently while GitHub still reports the gate PR as OPEN, preserve
+			// PRStatusOpened so cumulative --max-open-prs accounting stays accurate.
+			if gatePreservedOpened && (prevGate.CommitSHA == "" || !gitIsCommitAncestor(ctx, tgt.Path, prevGate.CommitSHA, gateBaseSHA)) {
+				gateStatus = PRStatusOpened
+				gateCommitSHA = prevGate.CommitSHA
+				gateOriginCommitSHA = prevGate.OriginCommitSHA
+			} else {
+				gateStatus = PRStatusMerged
+			}
 		case strings.TrimSpace(gateRep.InstallGatePRURL) != "":
 			gateStatus = PRStatusOpened
 			gateOriginCommitSHA = gateCommitSHA
@@ -1612,37 +1746,41 @@ func executeBudgetedRepoMigration(
 			gateCommitSHA = syncedSHA
 			gateOriginCommitSHA = syncedOriginSHA
 		}
-		gateTreeSHA := gitRevParse(ctx, tgt.Path, "refs/heads/"+gateBranch+"^{tree}")
-		gateInputs := curMigKey
-		newlyOpened, upErr := ckpt.UpsertPR(TrackedPR{
-			RepoID:          tgt.ID,
-			RepoPath:        tgt.Path,
-			Policy:          tgt.Policy,
-			Pack:            wantPack,
-			BaseCommitSHA:   headSHA,
-			StepID:          installGateStepIDForPack(wantPack),
-			Wave:            0,
-			Branch:          gateBranch,
-			BaseBranch:      tgt.BaseBranch,
-			CommitSHA:       gateCommitSHA,
-			OriginCommitSHA: gateOriginCommitSHA,
-			VerifiedTreeSHA: gateTreeSHA,
-			VerifiedInputs:  &gateInputs,
-			PRURL:           gateRep.InstallGatePRURL,
-			Status:          gateStatus,
-			UpdatedAt:       nowFn().UTC().Format(time.RFC3339),
-		})
-		if upErr != nil {
-			partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
-			return partialSum, RepoFailed, ranStep, "", upErr
-		}
-		if newlyOpened {
-			ckpt.Usage.PRsOpened++
-		}
-		ckpt.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
-		if saveErr := ckpt.Save(absStateDir); saveErr != nil {
-			partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
-			return partialSum, RepoFailed, ranStep, "", saveErr
+		// Preserve an already-opened gate PR targeting a different base/head during local-only
+		// migration runs so cumulative --max-open-prs accounting never loses a live open PR.
+		if !gateConflictsOpened {
+			gateTreeSHA := gitRevParse(ctx, tgt.Path, "refs/heads/"+gateBranch+"^{tree}")
+			gateInputs := curMigKey
+			newlyOpened, upErr := ckpt.UpsertPR(TrackedPR{
+				RepoID:          tgt.ID,
+				RepoPath:        tgt.Path,
+				Policy:          tgt.Policy,
+				Pack:            wantPack,
+				BaseCommitSHA:   headSHA,
+				StepID:          installGateStepIDForPack(wantPack),
+				Wave:            0,
+				Branch:          gateBranch,
+				BaseBranch:      tgt.BaseBranch,
+				CommitSHA:       gateCommitSHA,
+				OriginCommitSHA: gateOriginCommitSHA,
+				VerifiedTreeSHA: gateTreeSHA,
+				VerifiedInputs:  &gateInputs,
+				PRURL:           gateRep.InstallGatePRURL,
+				Status:          gateStatus,
+				UpdatedAt:       nowFn().UTC().Format(time.RFC3339),
+			})
+			if upErr != nil {
+				partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
+				return partialSum, RepoFailed, ranStep, "", upErr
+			}
+			if newlyOpened {
+				ckpt.Usage.PRsOpened++
+			}
+			ckpt.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
+			if saveErr := ckpt.Save(absStateDir); saveErr != nil {
+				partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
+				return partialSum, RepoFailed, ranStep, "", saveErr
+			}
 		}
 	}
 
@@ -1690,6 +1828,17 @@ func executeBudgetedRepoMigration(
 
 		stepKey := PRKey(tgt.ID, step.ID)
 		prevStepPR, stepExisted := ckpt.PRs[stepKey]
+		stepConflictsOpened := stepExisted && prevStepPR.Status == PRStatusOpened && !opts.DryRun &&
+			((prevStepPR.Branch != "" && prevStepPR.Branch != step.Branch) ||
+				(prevStepPR.BaseBranch != "" && prevStepPR.BaseBranch != step.BaseBranch))
+		if stepConflictsOpened && opts.OpenPRs {
+			sawFailed = true
+			failedStepIDs[step.ID] = true
+			if stepFailureReason == "" {
+				stepFailureReason = fmt.Sprintf("step %s failed: PR %q is already opened on %s -> %s (cannot reassign to %s -> %s while open under --open-prs)", step.ID, stepKey, prevStepPR.Branch, prevStepPR.BaseBranch, step.Branch, step.BaseBranch)
+			}
+			continue
+		}
 		stepSameRepoBranch := stepExisted &&
 			(prevStepPR.RepoPath == "" || prevStepPR.RepoPath == tgt.Path) &&
 			prevStepPR.Branch == step.Branch &&
@@ -1804,32 +1953,37 @@ func executeBudgetedRepoMigration(
 					evictDownstreamVerified(orderedSteps, verifiedIDs, sr.ID, sr.Branch)
 				}
 				verifiedIDs[sr.ID] = true
-				stepInputs := curMigKey
-				newlyOpened, upErr := ckpt.UpsertPR(TrackedPR{
-					RepoID:          tgt.ID,
-					RepoPath:        tgt.Path,
-					Policy:          tgt.Policy,
-					Pack:            wantPack,
-					BaseCommitSHA:   headSHA,
-					StepID:          sr.ID,
-					Wave:            sr.Wave,
-					Branch:          sr.Branch,
-					BaseBranch:      sr.BaseBranch,
-					CommitSHA:       sr.CommitSHA,
-					OriginCommitSHA: originCommitSHA,
-					VerifiedTreeSHA: sr.VerifiedTreeSHA,
-					StepScopeDigest: stepDigests[sr.ID],
-					VerifiedInputs:  &stepInputs,
-					PRURL:           sr.PRURL,
-					Status:          prStatus,
-					UpdatedAt:       nowFn().UTC().Format(time.RFC3339),
-				})
-				if upErr != nil {
-					partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
-					return partialSum, RepoFailed, ranStep, "", upErr
-				}
-				if newlyOpened {
-					ckpt.Usage.PRsOpened++
+				// Preserve an existing opened PR targeting a different base/head during local-only
+				// runs so cumulative --max-open-prs accounting never drops live opened PRs.
+				preserveConflictingOpened := existed && prev.Status == PRStatusOpened && !alreadyOpened && prStatus == PRStatusLocalBranch
+				if !preserveConflictingOpened {
+					stepInputs := curMigKey
+					newlyOpened, upErr := ckpt.UpsertPR(TrackedPR{
+						RepoID:          tgt.ID,
+						RepoPath:        tgt.Path,
+						Policy:          tgt.Policy,
+						Pack:            wantPack,
+						BaseCommitSHA:   headSHA,
+						StepID:          sr.ID,
+						Wave:            sr.Wave,
+						Branch:          sr.Branch,
+						BaseBranch:      sr.BaseBranch,
+						CommitSHA:       sr.CommitSHA,
+						OriginCommitSHA: originCommitSHA,
+						VerifiedTreeSHA: sr.VerifiedTreeSHA,
+						StepScopeDigest: stepDigests[sr.ID],
+						VerifiedInputs:  &stepInputs,
+						PRURL:           sr.PRURL,
+						Status:          prStatus,
+						UpdatedAt:       nowFn().UTC().Format(time.RFC3339),
+					})
+					if upErr != nil {
+						partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
+						return partialSum, RepoFailed, ranStep, "", upErr
+					}
+					if newlyOpened {
+						ckpt.Usage.PRsOpened++
+					}
 				}
 			case migrate.StatusPlateau:
 				stepReports = append(stepReports, sr)
@@ -1843,7 +1997,8 @@ func executeBudgetedRepoMigration(
 				sawFailed = true
 				failedStepIDs[sr.ID] = true
 				if strings.TrimSpace(sr.PushedCommitSHA) != "" {
-					persistPendingPushedPR(ckpt, absStateDir, tgt, wantPack, headSHA, sr.ID, sr.Wave, sr.Branch, sr.BaseBranch, sr.CommitSHA, sr.PushedCommitSHA, sr.VerifiedTreeSHA, nowFn)
+					stepInputs := curMigKey
+					persistPendingPushedPR(ckpt, absStateDir, tgt, wantPack, headSHA, sr.ID, sr.Wave, sr.Branch, sr.BaseBranch, sr.CommitSHA, sr.PushedCommitSHA, sr.VerifiedTreeSHA, stepDigests[sr.ID], &stepInputs, nowFn)
 				}
 				if stepFailureReason == "" {
 					stepFailureReason = stepReportFailureDetail(sr)
@@ -1994,7 +2149,7 @@ type repoWorktreeState struct {
 	AuditStateHash string
 }
 
-func buildRepoResumeKey(tgt RepoTarget, pol policy.Policy, wt repoWorktreeState, toolID string, opts Options) RepoResumeKey {
+func buildRepoResumeKey(tgt RepoTarget, pol policy.Policy, wt repoWorktreeState, toolID, challengerKey string, opts Options) RepoResumeKey {
 	var probeTimeoutNS int64
 	var probeVantage probe.Vantage
 	if opts.ProbeLive {
@@ -2022,7 +2177,7 @@ func buildRepoResumeKey(tgt RepoTarget, pol policy.Policy, wt repoWorktreeState,
 		Targets:           canonicalTargetFilters(tgt.Targets),
 		FeedbackHash:      wt.FeedbackHash,
 		AuditStateHash:    wt.AuditStateHash,
-		ChallengerKey:     computeChallengerKey(opts),
+		ChallengerKey:     challengerKey,
 	}
 }
 
@@ -2559,6 +2714,8 @@ func persistPendingPushedPR(
 	commitSHA string,
 	pushedSHA string,
 	treeSHA string,
+	stepScopeDigest string,
+	verifiedInputs *MigrationInputKey,
 	nowFn func() time.Time,
 ) {
 	if ckpt == nil || strings.TrimSpace(pushedSHA) == "" || strings.TrimSpace(branch) == "" {
@@ -2572,22 +2729,26 @@ func persistPendingPushedPR(
 		status = prev.Status
 		prURL = prev.PRURL
 	}
+	cleanPushed := strings.TrimSpace(pushedSHA)
 	if _, err := ckpt.UpsertPR(TrackedPR{
-		RepoID:          tgt.ID,
-		RepoPath:        tgt.Path,
-		Policy:          tgt.Policy,
-		Pack:            wantPack,
-		BaseCommitSHA:   headSHA,
-		StepID:          stepID,
-		Wave:            wave,
-		Branch:          branch,
-		BaseBranch:      baseBranch,
-		CommitSHA:       commitSHA,
-		OriginCommitSHA: strings.TrimSpace(pushedSHA),
-		VerifiedTreeSHA: treeSHA,
-		PRURL:           prURL,
-		Status:          status,
-		UpdatedAt:       nowFn().UTC().Format(time.RFC3339),
+		RepoID:           tgt.ID,
+		RepoPath:         tgt.Path,
+		Policy:           tgt.Policy,
+		Pack:             wantPack,
+		BaseCommitSHA:    headSHA,
+		StepID:           stepID,
+		Wave:             wave,
+		Branch:           branch,
+		BaseBranch:       baseBranch,
+		CommitSHA:        commitSHA,
+		OriginCommitSHA:  cleanPushed,
+		PendingCreateSHA: cleanPushed,
+		VerifiedTreeSHA:  treeSHA,
+		StepScopeDigest:  stepScopeDigest,
+		VerifiedInputs:   verifiedInputs,
+		PRURL:            prURL,
+		Status:           status,
+		UpdatedAt:        nowFn().UTC().Format(time.RFC3339),
 	}); err == nil {
 		ckpt.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 		_ = ckpt.Save(absStateDir)

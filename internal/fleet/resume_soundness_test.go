@@ -25,15 +25,31 @@ const (
 
 func installDupRefusingGH(t *testing.T, root string) string {
 	t.Helper()
-	openedFile := filepath.Join(t.TempDir(), "opened-prs")
+	tmpDir := t.TempDir()
+	openedFile := filepath.Join(tmpDir, "opened-prs")
+	metaFile := filepath.Join(tmpDir, "opened-prs.meta")
 	script := fmt.Sprintf(`#!/bin/sh
 if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  pr_num="${3##*/}"
+  line=$(grep "^${pr_num}|" %q 2>/dev/null | tail -n 1)
+  if [ -n "$line" ]; then
+    head=$(printf '%%s' "$line" | cut -d'|' -f2)
+    base=$(printf '%%s' "$line" | cut -d'|' -f3)
+    printf '{"state":"OPEN","headRefName":"%%s","baseRefName":"%%s"}\n' "$head" "$base"
+    exit 0
+  fi
   echo '{"state":"OPEN"}'
   exit 0
 fi
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  echo '[]'
+  exit 0
+fi
 head=""
+base=""
 while [ $# -gt 0 ]; do
   if [ "$1" = "--head" ]; then head="$2"; fi
+  if [ "$1" = "--base" ]; then base="$2"; fi
   shift
 done
 key="$(pwd)|$head"
@@ -44,8 +60,9 @@ if grep -qxF "$key" %q; then
 fi
 echo "$key" >> %q
 n=$(wc -l < %q | tr -d ' ')
+echo "$n|$head|$base" >> %q
 echo "https://github.com/example/fleet/pull/$n"
-`, openedFile, openedFile, openedFile, openedFile)
+`, metaFile, openedFile, openedFile, openedFile, openedFile, metaFile)
 	registerFleetGHHook(t, root, script)
 	return openedFile
 }

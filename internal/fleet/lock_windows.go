@@ -1,0 +1,90 @@
+//go:build windows
+
+package fleet
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+const (
+	stateDirLockRelPath     = ".latis-fleet.lock"
+	lockfileFailImmediately = 0x00000001
+	lockfileExclusiveLock   = 0x00000002
+	errLockViolation        = syscall.Errno(33) // ERROR_LOCK_VIOLATION
+)
+
+var (
+	modKernel32      = syscall.NewLazyDLL("kernel32.dll")
+	procLockFileEx   = modKernel32.NewProc("LockFileEx")
+	procUnlockFileEx = modKernel32.NewProc("UnlockFileEx")
+)
+
+// acquireStateDirLock acquires a kernel-owned exclusive file lock on a confined lockfile
+// inside absStateDir via LockFileEx so Windows automatically releases the lock if a
+// process terminates unexpectedly.
+func acquireStateDirLock(ctx context.Context, absStateDir string) (func(), error) {
+	root, err := openConfinedRootNoFollow(absStateDir, true)
+	if err != nil {
+		return nil, err
+	}
+	if info, statErr := root.Lstat(stateDirLockRelPath); statErr == nil {
+		if !info.Mode().IsRegular() {
+			_ = root.Close()
+			return nil, fmt.Errorf("fleet state lock %s must be a regular file (symlinks are not allowed)", stateDirLockRelPath)
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		_ = root.Close()
+		return nil, fmt.Errorf("stat fleet state lock: %w", statErr)
+	}
+
+	f, err := root.OpenFile(stateDirLockRelPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		_ = root.Close()
+		return nil, fmt.Errorf("open fleet state lock: %w", err)
+	}
+	if info, statErr := f.Stat(); statErr != nil || !info.Mode().IsRegular() {
+		_ = f.Close()
+		_ = root.Close()
+		return nil, fmt.Errorf("fleet state lock %s must be a regular file", stateDirLockRelPath)
+	}
+
+	for {
+		var ov syscall.Overlapped
+		r1, _, callErr := procLockFileEx.Call(
+			f.Fd(),
+			lockfileExclusiveLock|lockfileFailImmediately,
+			0,
+			1,
+			0,
+			uintptr(unsafe.Pointer(&ov)),
+		)
+		if r1 != 0 {
+			return func() {
+				var unlockOv syscall.Overlapped
+				_, _, _ = procUnlockFileEx.Call(f.Fd(), 0, 1, 0, uintptr(unsafe.Pointer(&unlockOv)))
+				_ = f.Close()
+				_ = root.Close()
+			}, nil
+		}
+		if !errors.Is(callErr, errLockViolation) {
+			_ = f.Close()
+			_ = root.Close()
+			return nil, fmt.Errorf("lock fleet state dir %s: %w", absStateDir, callErr)
+		}
+		timer := time.NewTimer(15 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			_ = f.Close()
+			_ = root.Close()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
