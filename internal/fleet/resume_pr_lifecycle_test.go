@@ -2450,6 +2450,87 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 		}
 	})
 
+	t.Run("pending_reconciliation_ignores_cross_repository_fork_prs", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		repo := initGitRepo(t, filepath.Join(root, "r"), map[string]string{"nginx/site.conf": rsWeakNginx})
+		_ = initOriginRemote(t, repo)
+
+		dbDir := t.TempDir()
+		failBeforeMarker := filepath.Join(dbDir, "fail-before")
+		prsFile := filepath.Join(dbDir, "prs.db")
+		if err := os.WriteFile(failBeforeMarker, []byte("1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Fake `gh pr list` always includes TWO cross-repository fork PRs on the exact same
+		// head branch name ("pqc/w2-tls-proxy") -> base ("main"): one with the exact pushed SHA
+		// and one with a different SHA! Both carry isCrossRepository=true and MUST be ignored.
+		script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  head=""
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "--head" ]; then head="$2"; fi
+    shift
+  done
+  oid=$(git rev-parse --verify --quiet "refs/heads/$head" 2>/dev/null || echo "0000000000000000000000000000000000000000")
+  printf '[{"url":"https://github.com/example/fleet/pull/901","state":"OPEN","headRefName":"%%s","baseRefName":"main","headRefOid":"%%s","isCrossRepository":true},{"url":"https://github.com/example/fleet/pull/902","state":"OPEN","headRefName":"%%s","baseRefName":"main","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","isCrossRepository":true}]\n' "$head" "$oid" "$head"
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  echo '{"state":"OPEN","headRefName":"pqc/w2-tls-proxy","baseRefName":"main"}'
+  exit 0
+fi
+if [ -f %q ]; then
+  rm -f %q
+  echo "HTTP 502 transient error" >&2
+  exit 1
+fi
+echo "created" >> %q
+echo "https://github.com/example/fleet/pull/1"
+`, failBeforeMarker, failBeforeMarker, prsFile)
+		registerFleetGHHook(t, root, script)
+
+		calls := 0
+		runner := fixAllNginxRunner("fork-pr-ignore-fixer", &calls, nil)
+		// Pass 1 pushes branch and fails gh pr create (transient 502) -> records PendingCreateSHA.
+		if _, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Migrate:    true,
+			OpenPRs:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Getenv:     gitDateGetenv("2026-12-14T12:00:00Z"),
+			Now:        fixedClock(1),
+		}); err != nil {
+			t.Fatalf("pass 1 unexpected top-level error: %v", err)
+		}
+		// Pass 2 reconciles pending PR: MUST ignore both cross-repository fork PRs (#901 same SHA,
+		// #902 different SHA) instead of adopting #901 or failing on #902, then create real PR #1!
+		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Getenv:     gitDateGetenv("2026-12-14T13:00:00Z"),
+			Now:        fixedClock(2),
+		})
+		if err != nil || rep2.HasFailures() {
+			t.Fatalf("pass 2 failed when cross-repository fork PRs were present: err=%v rep=%+v", err, rep2)
+		}
+		ckpt2, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := ckpt2.PRs[fleet.PRKey("r", "w2-tls-proxy")]
+		if got.Status != fleet.PRStatusOpened || got.PRURL != "https://github.com/example/fleet/pull/1" {
+			t.Fatalf("expected real upstream PR #1 (not cross-repo fork PR #901), got %+v", got)
+		}
+	})
+
 	t.Run("interrupted_in_place_update_recovers_recorded_sha_while_rejecting_reviewer_commits", func(t *testing.T) {
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
@@ -3439,6 +3520,96 @@ func TestFleetRemoteLifecycleAndBaseIntegrityGuards(t *testing.T) {
 		}
 		if g3 := ckpt3.PRs[fleet.PRKey("r", "install-gate")]; g3.Status != fleet.PRStatusOpened || ckpt3.CountOpenedPRs() != 1 {
 			t.Fatalf("legacy checkpoint without OriginRemoteURL must fail closed against unrelated fork merge inference, got %+v count=%d", g3, ckpt3.CountOpenedPRs())
+		}
+	})
+
+	t.Run("preinstalled_gate_workflow_removed_and_reinstalled_opens_pr", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		prsFile, _ := installStatefulGH(t, root)
+		repo := initGitRepo(t, filepath.Join(root, "r"), map[string]string{"nginx/site.conf": rsWeakNginx})
+		_ = initOriginRemote(t, repo)
+
+		// First generate the exact workflow bytes on a scratch repo so our preinstalled workflow
+		// matches latis init byte-for-byte without any prior PR in stateDir.
+		seedDir := t.TempDir()
+		seedRepo := initGitRepo(t, filepath.Join(seedDir, "seed"), map[string]string{"nginx/site.conf": rsWeakNginx})
+		calls := 0
+		runner := fixAllNginxRunner("preinstalled-gate-fixer", &calls, nil)
+		if _, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{seedRepo},
+			StateDir:    filepath.Join(seedDir, "state"),
+			Migrate:     true,
+			InstallGate: true,
+			OpenPRs:     false,
+			MaxRetries:  1,
+			Runner:      runner,
+			Now:         fixedClock(1),
+		}); err != nil {
+			t.Fatalf("seed gate generation failed: %v", err)
+		}
+		rawWF, wfErr := exec.CommandContext(t.Context(), "git", "-C", seedRepo, "show", "refs/heads/pqc/install-gate:.github/workflows/latis-pqc-gate.yml").Output()
+		if wfErr != nil {
+			t.Fatalf("read seed gate workflow: %v", wfErr)
+		}
+		writeRepoFile(t, repo, ".github/workflows/latis-pqc-gate.yml", string(rawWF))
+		mustGit(t, repo, "add", ".github/workflows/latis-pqc-gate.yml")
+		mustGit(t, repo, "commit", "-qm", "preinstall gate workflow on main")
+		mustGit(t, repo, "push", "-q", "origin", "main")
+
+		// Pass 1: workflow is already on main -> fleet records synthetic locally-satisfied PRStatusMerged
+		// (empty PRURL, empty OriginRemoteURL) and opens PR #1 for w2-tls-proxy.
+		rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{repo},
+			StateDir:    stateDir,
+			Migrate:     true,
+			InstallGate: true,
+			OpenPRs:     true,
+			MaxRetries:  1,
+			Runner:      runner,
+			Now:         fixedClock(1),
+		})
+		if err != nil || rep1.HasFailures() {
+			t.Fatalf("pass 1 failed: err=%v rep=%+v", err, rep1)
+		}
+		ckpt1, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if g1 := ckpt1.PRs[fleet.PRKey("r", "install-gate")]; g1.Status != fleet.PRStatusMerged || g1.PRURL != "" {
+			t.Fatalf("pass 1 expected locally-satisfied PRStatusMerged with empty PRURL, got %+v", g1)
+		}
+
+		// Remove the preinstalled workflow from main and push to origin.
+		if rmErr := os.Remove(filepath.Join(repo, ".github", "workflows", "latis-pqc-gate.yml")); rmErr != nil {
+			t.Fatal(rmErr)
+		}
+		mustGit(t, repo, "add", "-A")
+		mustGit(t, repo, "commit", "-qm", "remove preinstalled gate workflow")
+		mustGit(t, repo, "push", "-q", "origin", "main")
+
+		// Pass 2: reinstalling the removed gate workflow under --open-prs MUST succeed and open a gate PR!
+		rep2, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{repo},
+			StateDir:    stateDir,
+			Resume:      true,
+			Migrate:     true,
+			InstallGate: true,
+			OpenPRs:     true,
+			MaxRetries:  1,
+			Runner:      runner,
+			Now:         fixedClock(2),
+		})
+		if err != nil || rep2.HasFailures() {
+			t.Fatalf("pass 2 (reinstall removed preinstalled gate) failed: err=%v rep=%+v", err, rep2)
+		}
+		ckpt2, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		g2 := ckpt2.PRs[fleet.PRKey("r", "install-gate")]
+		if g2.Status != fleet.PRStatusOpened || g2.PRURL == "" || len(readStatefulPRLines(t, prsFile)) != 2 {
+			t.Fatalf("expected reinstalled gate PR opened cleanly, got gate=%+v prs=%v", g2, readStatefulPRLines(t, prsFile))
 		}
 	})
 

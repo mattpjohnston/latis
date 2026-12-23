@@ -1137,16 +1137,31 @@
        pr_opened
        (upsert_effective_status prev_existed same_branch prev_status req_status)))
 
-; Models internal/fleet/checkpoint.go:UpsertPR remote metadata inheritance:
-; a pr_local_branch upsert inherits prev.PRURL only when prev.Status == pr_opened
-; on the same (head, base) branch; non-local-branch status updates inherit prev.PRURL
-; on the same branch when req omits PRURL.
+; Models internal/fleet/checkpoint.go:UpsertPR origin compatibility and remote metadata inheritance:
+; - overwriting an opened same-branch PR across incompatible origins is rejected (preserving prev);
+; - remote metadata (PRURL, OriginCommitSHA) is NEVER inherited across incompatible origins;
+; - a pr_local_branch upsert inherits prev.PRURL only when origin_matches && prev.Status == pr_opened
+;   on the same (head, base) branch; non-local-branch status updates inherit prev.PRURL on the same
+;   branch when origin_matches && req omits PRURL.
+(define-fun upsert_origin_allowed
+  ((prev_existed Bool) (same_branch Bool) (origin_matches Bool)
+   (prev_status FleetPRStatus)) Bool
+  (not (and prev_existed same_branch (= prev_status pr_opened) (not origin_matches))))
+
+(define-fun upsert_saved_status
+  ((prev_existed Bool) (same_branch Bool) (origin_matches Bool)
+   (prev_status FleetPRStatus) (req_status FleetPRStatus)) FleetPRStatus
+  (ite (upsert_origin_allowed prev_existed same_branch origin_matches prev_status)
+       (upsert_effective_status prev_existed same_branch prev_status req_status)
+       prev_status))
+
 (define-fun upsert_inherits_prev_url
-  ((prev_existed Bool) (same_branch Bool)
+  ((prev_existed Bool) (same_branch Bool) (origin_matches Bool)
    (prev_status FleetPRStatus) (req_status FleetPRStatus)
    (prev_has_url Bool) (req_has_url Bool)) Bool
   (and prev_existed
        same_branch
+       origin_matches
        (or (not (= req_status pr_local_branch))
            (= prev_status pr_opened))
        (not req_has_url)
@@ -1204,7 +1219,13 @@
   (upsert_effective_status prev_existed same_branch prev_status req_status))
 
 (define-fun inh_url () Bool
-  (upsert_inherits_prev_url prev_existed same_branch prev_status req_status prev_has_url req_has_url))
+  (upsert_inherits_prev_url prev_existed same_branch origin_identity_matches prev_status req_status prev_has_url req_has_url))
+
+(define-fun origin_upsert_ok () Bool
+  (upsert_origin_allowed prev_existed same_branch origin_identity_matches prev_status))
+
+(define-fun origin_upsert_status () FleetPRStatus
+  (upsert_saved_status prev_existed same_branch origin_identity_matches prev_status req_status))
 
 (define-fun newly_opened () Bool
   (upsert_pr_newly_opened prev_existed same_branch prev_status req_status))
@@ -1277,11 +1298,16 @@
     (=> (and prev_existed same_branch (= prev_status pr_opened))
         (and (not newly_opened)
              (= next_opened_count opened_count)))
-    (=> (and prev_existed same_branch (= prev_status pr_opened) (= req_status pr_local_branch))
+    (=> (and prev_existed same_branch origin_identity_matches (= prev_status pr_opened) (= req_status pr_local_branch))
         (and (= eff_status pr_opened)
              (=> prev_has_url (or req_has_url inh_url))))
     (=> (and (= req_status pr_local_branch) (not (= prev_status pr_opened)))
         (not inh_url))
+    ; Incompatible origins never inherit remote metadata or overwrite an opened receipt.
+    (=> (not origin_identity_matches) (not inh_url))
+    (=> (and prev_existed same_branch (= prev_status pr_opened) (not origin_identity_matches))
+        (and (not origin_upsert_ok)
+             (= origin_upsert_status pr_opened)))
     (=> (not (= remote_state remote_open))
         (and replacement_newly
              (= replacement_count (+ opened_count 1))))
@@ -1727,6 +1753,7 @@
 (declare-const req_status FleetPRStatus)
 (declare-const prev_has_url Bool)
 (declare-const req_has_url Bool)
+(declare-const origin_matches Bool)
 (declare-const p1 PackID)
 (declare-const p2 PackID)
 (declare-const repo_a Int)
@@ -1740,7 +1767,7 @@
   (upsert_effective_status prev_existed same_br prev_status req_status))
 
 (define-fun inh_url () Bool
-  (upsert_inherits_prev_url prev_existed same_br prev_status req_status prev_has_url req_has_url))
+  (upsert_inherits_prev_url prev_existed same_br origin_matches prev_status req_status prev_has_url req_has_url))
 
 (define-fun newly () Bool
   (upsert_pr_newly_opened prev_existed same_br prev_status req_status))
@@ -1815,7 +1842,7 @@
              (= newly (= req_status pr_opened))))
     ; Same (head, base) branch preserves pr_opened and PRURL across pack switches,
     ; while a pr_local_branch upsert never inherits stale PRURL from a non-opened prior record.
-    (=> (and prev_existed same_br (= prev_status pr_opened) (= req_status pr_local_branch))
+    (=> (and prev_existed same_br origin_matches (= prev_status pr_opened) (= req_status pr_local_branch))
         (and (= eff_st pr_opened)
              (=> prev_has_url (or req_has_url inh_url))
              (not newly)))
