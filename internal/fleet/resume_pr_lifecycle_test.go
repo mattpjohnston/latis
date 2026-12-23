@@ -2284,32 +2284,11 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 		if pr.BaseBranch != "release" || pr.PendingCreateSHA == "" || pr.PRURL != "" || pr.Status != fleet.PRStatusLocalBranch || pr.PriorClosedPRURL != "https://github.com/example/fleet/pull/1" || pr.PriorClosedBaseBranch != "main" {
 			t.Fatalf("pending replacement on release must preserve prior closed main PR separately without attaching URL, got %+v", pr)
 		}
-		// Reconcile confirmed absence via an unrelated repoB run, then reopen PR #1 on main:
-		// PR #1 MUST be restored to PRStatusClosed on confirmed absence and PRStatusOpened on reopen,
-		// enforcing MaxOpenPRs=1 against repoB!
+		// Maintainer reopens PR #1 on main BEFORE the first reconciliation after failed release replacement:
+		// reconciliation MUST NOT falsely reject PR #1 as retargeted; it must confirm absence of any
+		// release PR, restore PR #1 on main as PRStatusOpened, and enforce MaxOpenPRs=1 against repoB!
 		repoB := initGitRepo(t, filepath.Join(root, "b-svc"), map[string]string{"nginx/site.conf": rsWeakNginx})
 		_ = initOriginRemote(t, repoB)
-		if _, recErr := fleet.Run(t.Context(), fleet.Options{
-			RepoPaths:  []string{repoB},
-			StateDir:   stateDir,
-			Resume:     true,
-			Migrate:    true,
-			OpenPRs:    true,
-			Budget:     fleet.Budget{MaxWave: 1, MaxOpenPRs: 1},
-			MaxRetries: 1,
-			Runner:     runner,
-			Now:        fixedClock(3),
-		}); recErr != nil {
-			t.Fatalf("pass 2b reconcile confirmed absence error: %v", recErr)
-		}
-		ckpt2b, err := fleet.LoadCheckpoint(stateDir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if restored := ckpt2b.PRs[fleet.PRKey("r", "w2-tls-proxy")]; restored.Status != fleet.PRStatusClosed || restored.BaseBranch != "main" || restored.PRURL != "https://github.com/example/fleet/pull/1" || restored.PendingCreateSHA != "" {
-			t.Fatalf("confirmed absence of cross-base replacement must restore closed main PR #1, got %+v", restored)
-		}
-		// Maintainer reopens PR #1 on main -> repoB MUST defer under MaxOpenPRs=1!
 		setStatefulPRState(t, prsFile, 1, "OPEN")
 		repReopen, err := fleet.Run(t.Context(), fleet.Options{
 			RepoPaths:  []string{repoB},
@@ -2320,10 +2299,17 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 			Budget:     fleet.Budget{MaxOpenPRs: 1},
 			MaxRetries: 1,
 			Runner:     runner,
-			Now:        fixedClock(4),
+			Now:        fixedClock(3),
 		})
 		if err != nil || repReopen.HasFailures() || findRepoCheckpoint(t, repReopen.Repos, "b-svc").Status != fleet.RepoBudgetDeferred {
-			t.Fatalf("reopened PR #1 after failed cross-base replacement must enforce MaxOpenPRs=1 against repoB: err=%v rep=%+v", err, repReopen)
+			t.Fatalf("reopened PR #1 before first reconciliation must restore opened PR #1 and enforce MaxOpenPRs=1 against repoB: err=%v rep=%+v", err, repReopen)
+		}
+		ckptReopen, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if restored := ckptReopen.PRs[fleet.PRKey("r", "w2-tls-proxy")]; restored.Status != fleet.PRStatusOpened || restored.BaseBranch != "main" || restored.PRURL != "https://github.com/example/fleet/pull/1" || restored.PendingCreateSHA != "" {
+			t.Fatalf("expected restored opened main PR #1 after reopen-before-reconciliation, got %+v", restored)
 		}
 		// Close PR #1 again and retry release with a third distinct timestamp T3 -> succeeds via retained head lease!
 		setStatefulPRState(t, prsFile, 1, "CLOSED")
@@ -2337,7 +2323,7 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 			MaxRetries: 1,
 			Runner:     runner,
 			Getenv:     gitDateGetenv("2026-12-14T14:00:00Z"),
-			Now:        fixedClock(5),
+			Now:        fixedClock(4),
 		})
 		if err != nil || rep3.HasFailures() || len(readStatefulPRLines(t, prsFile)) != 2 {
 			t.Fatalf("pass 3 replacement on release failed: err=%v rep=%+v prs=%v", err, rep3, readStatefulPRLines(t, prsFile))

@@ -1325,6 +1325,8 @@ func reconcileRemotePRStates(
 			var matchedTerminal *remotePRView
 			var ambiguousTerminal *remotePRView
 			trackedURL := strings.TrimSpace(pr.PRURL)
+			priorClosedURL := strings.TrimSpace(pr.PriorClosedPRURL)
+			priorClosedBase := strings.TrimSpace(pr.PriorClosedBaseBranch)
 			trackedNum := pr.LastRemotePRNum
 			if n, ok := parsePRNumber(trackedURL); ok && n > trackedNum {
 				trackedNum = n
@@ -1336,6 +1338,13 @@ func reconcileRemotePRStates(
 					continue
 				}
 				if cand.State == "OPEN" {
+					// If this is the exact prior closed PR reopened on its own prior base while
+					// a cross-base replacement was pending, defer to absence restoration below
+					// (which immediately reconciles it via gh pr view) instead of flagging retargeting.
+					if priorClosedURL != "" && cand.URL == priorClosedURL &&
+						(priorClosedBase == "" || cand.BaseRefName == priorClosedBase) {
+						continue
+					}
 					if pr.BaseBranch != "" && cand.BaseRefName != pr.BaseBranch {
 						return fmt.Errorf("reconcile pending PR %s: remote open PR %s for %s targets base %q (expected %q; PR retargeted on GitHub)",
 							key, cand.URL, pr.Branch, cand.BaseRefName, pr.BaseBranch)
@@ -1875,9 +1884,8 @@ func executeBudgetedRepoMigration(
 		}
 		priorGateLocalSHA := gitBranchCommitSHA(ctx, tgt.Path, wantGateBranch)
 		gateReservedBudget := false
-		gateWasOriginBound := gateExisted && (strings.TrimSpace(prevGate.OriginRemoteURL) != "" || strings.TrimSpace(prevGate.OriginCommitSHA) != "")
 		var gateBeforePRCreate func(context.Context, migrate.PendingPRInfo) error
-		if opts.OpenPRs && !gateUpdateInPlace && (hasOrigin || gateWasOriginBound) {
+		if opts.OpenPRs && !gateUpdateInPlace {
 			gateBeforePRCreate = func(hookCtx context.Context, info migrate.PendingPRInfo) error {
 				prevTouched := touchedRepo
 				prevReposMigrated := ckpt.Usage.ReposMigrated
@@ -2199,9 +2207,8 @@ func executeBudgetedRepoMigration(
 
 		priorStepLocalSHA := gitBranchCommitSHA(ctx, tgt.Path, step.Branch)
 		stepReservedBudget := false
-		stepWasOriginBound := stepExisted && (strings.TrimSpace(prevStepPR.OriginRemoteURL) != "" || strings.TrimSpace(prevStepPR.OriginCommitSHA) != "")
 		var stepBeforePRCreate func(context.Context, migrate.PendingPRInfo) error
-		if opts.OpenPRs && !opts.DryRun && !stepUpdateInPlace && (hasOrigin || stepWasOriginBound) {
+		if opts.OpenPRs && !opts.DryRun && !stepUpdateInPlace {
 			stepBeforePRCreate = func(hookCtx context.Context, info migrate.PendingPRInfo) error {
 				prevTouched := touchedRepo
 				prevReposMigrated := ckpt.Usage.ReposMigrated
@@ -3418,6 +3425,13 @@ func persistPendingPushedPR(
 	wasOriginBound := existed && (strings.TrimSpace(prev.OriginRemoteURL) != "" || strings.TrimSpace(prev.OriginCommitSHA) != "")
 	if hasTrackedRemote && (originRemoteURL != "" || wasOriginBound) && !originMatchesTrackedPR(prev, originRemoteURL) {
 		return false, fmt.Errorf("refusing to persist pending PR %s: origin %q does not match tracked PR origin %q", key, originRemoteURL, prev.OriginRemoteURL)
+	}
+	// Decide whether to persist a reservation at callback time using the current origin identity:
+	// a genuinely remoteless repository (empty origin, not pushed, and not previously origin-bound)
+	// cannot create a GitHub PR, so skipping reservation prevents stranding fleet checkpoints even
+	// if origin was removed mid-migration.
+	if originRemoteURL == "" && cleanPushed == "" && !wasOriginBound {
+		return false, nil
 	}
 	status := PRStatusLocalBranch
 	prURL := ""
