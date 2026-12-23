@@ -3228,9 +3228,13 @@ func TestFleetSubprocessInterruptHelper(t *testing.T) {
 	mode := os.Getenv("LATIS_SUBPROCESS_MODE")
 	var script string
 	if mode == "kill_before_create" {
-		script = fmt.Sprintf("#!/bin/sh\nkill -KILL %d\nexit 137\n", os.Getpid())
+		script = fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"pr\" ] && [ \"$2\" = \"list\" ]; then\n  echo '[]'\n  exit 0\nfi\nkill -KILL %d\nexit 137\n", os.Getpid())
 	} else {
 		script = fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  echo '[]'
+  exit 0
+fi
 head=""
 base=""
 while [ $# -gt 0 ]; do
