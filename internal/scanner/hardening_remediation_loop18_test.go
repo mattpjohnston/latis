@@ -12,18 +12,15 @@ import (
 	"github.com/mattpjohnston/latis/internal/scanner"
 )
 
-func TestHardeningRemediationLoop18(t *testing.T) {
-	pol := hardeningPolicy(t, model.PackHardening)
-	accessRules := []model.RuleID{policy.RuleHardeningAccess}
-
-	const localsBombEntries = `  l0 = { a = "x", b = "y", c = "z", d = "w", e = "v", f = "u" }
+const (
+	loop18LocalsBombEntries = `  l0 = { a = "x", b = "y", c = "z", d = "w", e = "v", f = "u" }
   l1 = [local.l0, local.l0, local.l0, local.l0, local.l0, local.l0, local.l0, local.l0]
   l2 = [local.l1, local.l1, local.l1, local.l1, local.l1, local.l1, local.l1, local.l1]
   l3 = [local.l2, local.l2, local.l2, local.l2, local.l2, local.l2, local.l2, local.l2]
   l4 = [local.l3, local.l3, local.l3, local.l3, local.l3, local.l3, local.l3, local.l3]
   bomb = jsonencode(local.l4)
 `
-	const strictSiblingIngress = `
+	loop18StrictSiblingIngress = `
 resource "google_compute_firewall" "allow_internal" {
   name          = "allow-internal"
   network       = "default"
@@ -35,7 +32,7 @@ resource "google_compute_firewall" "allow_internal" {
   }
 }
 `
-	headLiteralEgress := strictSiblingIngress + `
+	loop18HeadLiteralEgress = loop18StrictSiblingIngress + `
 resource "google_compute_firewall" "egress" {
   name      = "egress"
   network   = "default"
@@ -46,7 +43,7 @@ resource "google_compute_firewall" "egress" {
   }
 }
 `
-	headLiteralEgressWithDest := strictSiblingIngress + `
+	loop18HeadLiteralEgressWithDest = loop18StrictSiblingIngress + `
 resource "google_compute_firewall" "egress" {
   name               = "egress"
   network            = "default"
@@ -58,7 +55,7 @@ resource "google_compute_firewall" "egress" {
   }
 }
 `
-	headDisabledEgress := strictSiblingIngress + `
+	loop18HeadDisabledEgress = loop18StrictSiblingIngress + `
 resource "google_compute_firewall" "egress" {
   name      = "egress"
   network   = "default"
@@ -70,12 +67,14 @@ resource "google_compute_firewall" "egress" {
   }
 }
 `
-	buildBase := func(extraLocals, dirExpr string, withDest bool) string {
-		destAttr := ""
-		if withDest {
-			destAttr = "  destination_ranges = [\"10.0.0.0/8\"]\n"
-		}
-		return "locals {\n" + localsBombEntries + extraLocals + "}\n" + strictSiblingIngress + fmt.Sprintf(`
+)
+
+func loop18BuildBase(extraLocals, dirExpr string, withDest bool) string {
+	destAttr := ""
+	if withDest {
+		destAttr = "  destination_ranges = [\"10.0.0.0/8\"]\n"
+	}
+	return "locals {\n" + loop18LocalsBombEntries + extraLocals + "}\n" + loop18StrictSiblingIngress + fmt.Sprintf(`
 resource "google_compute_firewall" "egress" {
   name      = "egress"
   network   = "default"
@@ -86,7 +85,13 @@ resource "google_compute_firewall" "egress" {
   }
 }
 `, dirExpr, destAttr)
-	}
+}
+
+func TestHardeningRemediationLoop18(t *testing.T) {
+	pol := hardeningPolicy(t, model.PackHardening)
+	accessRules := []model.RuleID{policy.RuleHardeningAccess}
+	headLiteralEgress := loop18HeadLiteralEgress
+	buildBase := loop18BuildBase
 
 	// B4: Quadratic Terraform `replace()` allocation regression check (must stay well below 15 MB
 	// at length 8,192 AND at the exact 4,096 leaf-limit boundary, vs 70.36 MB before fix).
@@ -143,6 +148,19 @@ resource "google_compute_firewall" "egress" {
 			t.Fatalf("expected bounded replace() <= 4096 bytes resolving to EGRESS to pass, got: %s", msg)
 		}
 	})
+
+	// B5 runs as its own parallel top-level test below so its 29 HCL evaluations do not hold up
+	// the serial ReadMemStats phase.
+}
+
+func TestHardeningRemediationLoop18_B5(t *testing.T) {
+	t.Parallel()
+	pol := hardeningPolicy(t, model.PackHardening)
+	accessRules := []model.RuleID{policy.RuleHardeningAccess}
+	headLiteralEgress := loop18HeadLiteralEgress
+	headLiteralEgressWithDest := loop18HeadLiteralEgressWithDest
+	headDisabledEgress := loop18HeadDisabledEgress
+	buildBase := loop18BuildBase
 
 	// B5: All 10 OpenTofu-verified constant EGRESS expressions MUST resolve to EGRESS,
 	// while corresponding INGRESS negative controls and invalid expressions MUST be rejected.
@@ -214,6 +232,7 @@ resource "google_compute_firewall" "egress" {
 
 		for _, tc := range egressCases {
 			t.Run("pass_"+tc.name, func(t *testing.T) {
+				t.Parallel()
 				base := buildBase(tc.extraLocals, tc.dirExpr, false)
 				if msg := scanner.VerifyFileRemediation("infra/loop18_b5_"+tc.name+"_literal.tf", []byte(base), []byte(headLiteralEgress), accessRules, pol); msg != "" {
 					t.Fatalf("%s (%s): expected active EGRESS head to pass, got: %s", tc.name, tc.dirExpr, msg)
@@ -295,6 +314,7 @@ resource "google_compute_firewall" "egress" {
 
 		for _, tc := range rejectCases {
 			t.Run("reject_"+tc.name, func(t *testing.T) {
+				t.Parallel()
 				base := buildBase(tc.extraLocals, tc.dirExpr, true)
 				if msg := scanner.VerifyFileRemediation("infra/loop18_b5_reject_"+tc.name+".tf", []byte(base), []byte(headLiteralEgressWithDest), accessRules, pol); msg == "" {
 					t.Fatalf("%s (%s): expected VerifyFileRemediation to reject flipping to EGRESS", tc.name, tc.dirExpr)

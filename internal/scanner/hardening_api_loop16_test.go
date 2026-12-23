@@ -10,6 +10,7 @@ import (
 )
 
 func TestHardeningAPILoop16(t *testing.T) {
+	t.Parallel()
 	pol := loop11APIHardeningPolicy(t)
 	rules := []model.RuleID{policy.RuleHardeningAPISchema}
 

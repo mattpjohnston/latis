@@ -12,6 +12,7 @@ import (
 )
 
 func TestSSHIncludeCompliantVerifies(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -109,6 +110,7 @@ func TestSSHIncludeCompliantVerifies(t *testing.T) {
 }
 
 func TestSSHIncludeFailsClosed(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -278,6 +280,7 @@ func TestSSHIncludeFailsClosed(t *testing.T) {
 }
 
 func TestSSHIncludeInlineHashQuotesDropInRootModifiersAndTreeCache(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -425,6 +428,7 @@ func TestSSHIncludeInlineHashQuotesDropInRootModifiersAndTreeCache(t *testing.T)
 }
 
 func TestSSHMatchBlockAuthDoesNotSatisfyGlobalPosture(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -456,6 +460,7 @@ func TestSSHMatchBlockAuthDoesNotSatisfyGlobalPosture(t *testing.T) {
 }
 
 func TestSSHAuthModifiersEqualsAndFirstWins(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -517,6 +522,7 @@ func TestSSHAuthModifiersEqualsAndFirstWins(t *testing.T) {
 }
 
 func TestSSHCRSeparatorControlCharAndInclude(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)

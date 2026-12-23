@@ -1452,17 +1452,20 @@ func TestHardeningSelfScanLatisRepo(t *testing.T) {
 	}
 
 	for _, pack := range []model.PackID{model.PackPQC, model.PackHardening} {
-		pol := hardeningPolicy(t, pack)
-		res, err := scanner.ScanRepo(t.Context(), repoRoot, pol)
-		if err != nil {
-			t.Fatalf("ScanRepo(%s): %v", pack, err)
-		}
-		if invErr := res.ValidateInvariants(); invErr != nil {
-			t.Fatalf("ScanRepo(%s) invariants: %v", pack, invErr)
-		}
-		if len(res.ActiveFindings) != 0 {
-			t.Fatalf("expected 0 active findings on Latis repo under pack=%s, got %+v", pack, res.ActiveFindings)
-		}
+		t.Run(string(pack), func(t *testing.T) {
+			t.Parallel()
+			pol := hardeningPolicy(t, pack)
+			res, err := scanner.ScanRepo(t.Context(), repoRoot, pol)
+			if err != nil {
+				t.Fatalf("ScanRepo(%s): %v", pack, err)
+			}
+			if invErr := res.ValidateInvariants(); invErr != nil {
+				t.Fatalf("ScanRepo(%s) invariants: %v", pack, invErr)
+			}
+			if len(res.ActiveFindings) != 0 {
+				t.Fatalf("expected 0 active findings on Latis repo under pack=%s, got %+v", pack, res.ActiveFindings)
+			}
+		})
 	}
 }
 

@@ -2,6 +2,8 @@ package diffgate_test
 
 import (
 	"context"
+	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +17,69 @@ import (
 	"github.com/mattpjohnston/latis/internal/scanner"
 )
 
+var diffgateGitSkelDir string
+
+func TestMain(m *testing.M) {
+	tmpDir, err := os.MkdirTemp("", "latis-diffgate-fixtures-*")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mktemp diffgate fixtures: %v\n", err)
+		os.Exit(1)
+	}
+	skelDir := filepath.Join(tmpDir, "git-skeleton")
+	if err := os.MkdirAll(skelDir, 0o750); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		fmt.Fprintf(os.Stderr, "mkdir diffgate git skeleton: %v\n", err)
+		os.Exit(1)
+	}
+	for _, args := range [][]string{
+		{"init", "-b", "main"},
+		{"config", "user.name", "Test"},
+		{"config", "user.email", "test@latis.sh"},
+		{"config", "commit.gpgsign", "false"},
+	} {
+		cmd := exec.CommandContext(context.Background(), "git", append([]string{"-C", skelDir}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+		if out, gErr := cmd.CombinedOutput(); gErr != nil {
+			_ = os.RemoveAll(tmpDir)
+			fmt.Fprintf(os.Stderr, "init diffgate git skeleton %v: %v\n%s", args, gErr, out)
+			os.Exit(1)
+		}
+	}
+	diffgateGitSkelDir = skelDir
+	code := m.Run()
+	_ = os.RemoveAll(tmpDir)
+	os.Exit(code)
+}
+
+func copyDiffgateGitSkeleton(src, dst string) error {
+	return filepath.WalkDir(src, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o750)
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		perm := info.Mode().Perm()
+		if perm == 0 {
+			perm = 0o600
+		}
+		return os.WriteFile(target, data, perm)
+	})
+}
+
 type gitTestRepo struct {
 	t   *testing.T
 	dir string
@@ -22,16 +87,17 @@ type gitTestRepo struct {
 
 func newGitTestRepo(t *testing.T) *gitTestRepo {
 	t.Helper()
-	r := &gitTestRepo{t: t, dir: t.TempDir()}
-	r.git("init", "-b", "main")
-	r.git("config", "user.name", "Test")
-	r.git("config", "user.email", "test@latis.sh")
-	return r
+	dir := t.TempDir()
+	if err := copyDiffgateGitSkeleton(diffgateGitSkelDir, dir); err != nil {
+		t.Fatalf("copy diffgate git skeleton: %v", err)
+	}
+	return &gitTestRepo{t: t, dir: dir}
 }
 
 func (r *gitTestRepo) git(args ...string) {
 	r.t.Helper()
 	cmd := exec.CommandContext(r.t.Context(), "git", append([]string{"-C", r.dir}, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		r.t.Fatalf("git %v failed: %v\n%s", args, err, out)
 	}
@@ -96,6 +162,7 @@ func countRegRule(findings []model.Finding, rule model.RuleID) int {
 }
 
 func TestDiffGateHardeningCoreScenarios(t *testing.T) {
+	t.Parallel()
 	r := newGitTestRepo(t)
 
 	const protectedNginx = `http {
@@ -398,6 +465,7 @@ paths:
 }
 
 func TestDiffGateHardeningTerraformCrossFileWAF(t *testing.T) {
+	t.Parallel()
 	r := newGitTestRepo(t)
 
 	const albBase = `resource "aws_lb" "public" {
@@ -530,6 +598,7 @@ resource "aws_wafv2_web_acl_association" "edge" {
 }
 
 func TestDiffGateHardeningTerraformUnifiedModuleScopeAndRenames(t *testing.T) {
+	t.Parallel()
 	t.Run("intra_module_waf_refactor_from_lb_to_waf_tf_passes", func(t *testing.T) {
 		r := newGitTestRepo(t)
 		r.write("infra/lb.tf", `resource "aws_lb" "public" {
@@ -652,6 +721,7 @@ resource "aws_wafv2_web_acl_association" "public" {
 }
 
 func TestDiffGateHardeningFeedbackWaiverAndInlineExemptionTrust(t *testing.T) {
+	t.Parallel()
 	const unhardenedNginx = `http {
   server {
     listen 443 ssl;

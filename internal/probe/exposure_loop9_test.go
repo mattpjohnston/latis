@@ -14,6 +14,7 @@ import (
 // while continuing to suppress port-80 discovery when every nested location
 // also redirects to HTTPS or is a safe ACME HTTP-01 challenge location.
 func TestLoop9_Nit3_NginxNestedLocationRedirectDiscovery(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 
 	// Build a deeply nested (>64 levels) redirecting location block to ensure

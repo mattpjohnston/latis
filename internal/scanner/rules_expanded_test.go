@@ -12,6 +12,7 @@ import (
 )
 
 func TestExpandedCloudFormationK8sJavaRustNodeRules(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	writeFile(t, dir, "infra/cfn-legacy.yaml", `
@@ -133,6 +134,7 @@ const opts = { ecdhCurve: "prime256v1", modulusLength: 2048, namedCurve: "P-256"
 }
 
 func TestGoASTCatchesNumericIndirectTLS(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	writeFile(t, dir, "go/tls_factory.go", `package server
 
@@ -209,6 +211,7 @@ func MutateTLS(cfg *tls.Config) {
 }
 
 func TestCrossFileCatchesDockerGoBuilderMismatch(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	writeFile(t, dir, "go/go.mod", "module example.com/app\n\ngo 1.24.2\n")
 	writeFile(t, dir, "deploy/Dockerfile", "FROM golang:1.22-alpine3.19 AS builder\nWORKDIR /src\n")

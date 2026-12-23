@@ -8,6 +8,7 @@ import (
 )
 
 func TestNginxCrossplaneLegitAndQuotedConfigs(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -118,6 +119,7 @@ ssl_ecdh_curve X25519MLKEM768;
 }
 
 func TestNginxCrossplaneSpoofsAndSyntaxErrorsNeverGrantPositiveProof(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -206,6 +208,7 @@ func TestNginxCrossplaneSpoofsAndSyntaxErrorsNeverGrantPositiveProof(t *testing.
 }
 
 func TestNginxCrossplaneWeakDetectionSurvivesSyntaxError(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -235,6 +238,7 @@ func TestNginxCrossplaneWeakDetectionSurvivesSyntaxError(t *testing.T) {
 }
 
 func TestNonNginxProxyStructuredAndUnstructuredBoundaries(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)
@@ -285,6 +289,7 @@ func TestNonNginxProxyStructuredAndUnstructuredBoundaries(t *testing.T) {
 }
 
 func TestNginxCrossplaneRejectsCommentsAndQuotedDirectives(t *testing.T) {
+	t.Parallel()
 	hybrid, err := policy.Default("nsa-hybrid-2026")
 	if err != nil {
 		t.Fatal(err)

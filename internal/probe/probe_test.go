@@ -30,6 +30,7 @@ import (
 )
 
 func TestParseTargetAndLoadTargetsFile(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		in       string
 		wantKind probe.TargetKind
@@ -76,6 +77,7 @@ func TestParseTargetAndLoadTargetsFile(t *testing.T) {
 }
 
 func TestLiveEstateProbeTLSAndSSHIntoUnifiedRollup(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	p384Cert := generateTestCert(t, elliptic.P384(), "pqc-edge.local")
 	p256Cert := generateTestCert(t, elliptic.P256(), "legacy-edge.local")
@@ -184,6 +186,7 @@ func TestLiveEstateProbeTLSAndSSHIntoUnifiedRollup(t *testing.T) {
 }
 
 func TestLiveProbeInspectsFullCertChainWeakIntermediate(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	chainCert := generateP384LeafWithRSA2048Intermediate(t)
 
@@ -241,6 +244,7 @@ func TestLiveProbeInspectsFullCertChainWeakIntermediate(t *testing.T) {
 }
 
 func TestLiveProbeTLS12DowngradeSeverityByPolicy(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	p384Cert := generateTestCert(t, elliptic.P384(), "downgrade-edge.local")
 
@@ -466,6 +470,7 @@ func generateTestCert(t *testing.T, curve elliptic.Curve, cn string) tls.Certifi
 }
 
 func TestProbeOpenSSH104ObsoleteMLDSAFailsClosed(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	ln := startLoopbackSSH(t, ctx, "SSH-2.0-OpenSSH_10.4p1", []string{"mlkem768x25519-sha256"}, []string{"ssh-mldsa44-ed25519@openssh.com"})
 
@@ -500,6 +505,7 @@ func TestProbeOpenSSH104ObsoleteMLDSAFailsClosed(t *testing.T) {
 }
 
 func TestProbeOpenSSH104ObsoleteMLDSACertFailsClosed(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	ln := startLoopbackSSH(t, ctx, "SSH-2.0-OpenSSH_10.4p1", []string{"mlkem768x25519-sha256"}, []string{"ssh-mldsa44-ed25519-cert-v01@openssh.com"})
 

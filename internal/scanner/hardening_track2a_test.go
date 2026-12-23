@@ -14,6 +14,7 @@ import (
 )
 
 func TestHAProxyBCSrcNotUnconditionallyAvailable(t *testing.T) {
+	t.Parallel()
 	run := func(t *testing.T, cfg string) bool {
 		t.Helper()
 		dir := t.TempDir()
@@ -66,6 +67,7 @@ frontend public
 }
 
 func TestScanRepoHardeningControlsPopulatedOnlyForPassingHardeningFiles(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	goodNginx := `http {
   limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
@@ -163,6 +165,7 @@ func (c *countingMemSSHTree) ReadEntry(rel string) ([]byte, bool, string, error)
 }
 
 func TestInspectSSHIncludeGraphStopsAtVisitBudget(t *testing.T) {
+	t.Parallel()
 	files := make(map[string][]byte, 277)
 	var b strings.Builder
 	for i := 1; i <= 276; i++ {
@@ -216,6 +219,7 @@ func (s *symlinkMemSSHTree) ReadEntry(rel string) ([]byte, bool, string, error) 
 }
 
 func TestInspectSSHIncludeGraphLoop9SymlinkSemantics(t *testing.T) {
+	t.Parallel()
 	t.Run("B8.3b repeated symlink targets hit visit budget", func(t *testing.T) {
 		tree := &symlinkMemSSHTree{
 			files: map[string][]byte{
@@ -294,6 +298,7 @@ func TestInspectSSHIncludeGraphLoop9SymlinkSemantics(t *testing.T) {
 }
 
 func TestInspectSSHIncludeGraphLoop10SymlinkDiscoveryOrderAndSlashes(t *testing.T) {
+	t.Parallel()
 	t.Run("B9.1 records traversed symlink entries in IncludedPaths", func(t *testing.T) {
 		tree := &symlinkMemSSHTree{
 			files: map[string][]byte{
@@ -395,6 +400,7 @@ func TestInspectSSHIncludeGraphLoop10SymlinkDiscoveryOrderAndSlashes(t *testing.
 }
 
 func TestInspectSSHIncludeGraphLoop11DirDepsRootGlobsAndBudget(t *testing.T) {
+	t.Parallel()
 	t.Run("B10.1 literal file alias recorded while wildcard file alias skipped", func(t *testing.T) {
 		litTree := &symlinkMemSSHTree{
 			files: map[string][]byte{
@@ -572,6 +578,7 @@ func (c *countingSymlinkMemSSHTree) ReadEntry(rel string) ([]byte, bool, string,
 }
 
 func TestInspectSSHIncludeGraphLoop12BranchDepsAndBudgetReads(t *testing.T) {
+	t.Parallel()
 	t.Run("B11.2 dead sibling wildcard branch does not pollute DirDeps", func(t *testing.T) {
 		tree := &symlinkMemSSHTree{
 			files: map[string][]byte{
@@ -681,6 +688,7 @@ func TestInspectSSHIncludeGraphLoop12BranchDepsAndBudgetReads(t *testing.T) {
 }
 
 func TestInspectSSHIncludeGraphLoop14NestedWildcardAlias(t *testing.T) {
+	t.Parallel()
 	t.Run("B13.1 dead nested alias beneath wildcard stays excluded", func(t *testing.T) {
 		tree := &symlinkMemSSHTree{
 			files: map[string][]byte{

@@ -214,6 +214,7 @@ func TestResolveRunnerAutoDetectCLIAdapters(t *testing.T) {
 }
 
 func TestResolveRunnerFallsBackToBYOKAndErrorsWhenEmpty(t *testing.T) {
+	t.Parallel()
 	noCLI := func(string) (string, error) { return "", errors.New("not found") }
 
 	t.Run("openai_fallback", func(t *testing.T) {
@@ -275,6 +276,7 @@ func TestResolveRunnerFallsBackToBYOKAndErrorsWhenEmpty(t *testing.T) {
 }
 
 func TestCommandRunnerSafePlaceholderAndStdin(t *testing.T) {
+	t.Parallel()
 	repoDir := t.TempDir()
 	outFile := filepath.Join(repoDir, "captured.txt")
 

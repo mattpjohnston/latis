@@ -16,6 +16,7 @@ import (
 )
 
 func TestMigrateRejectsMaskingExemptions(t *testing.T) {
+	t.Parallel()
 	t.Run("inline_pqc_exempt_rejected", func(t *testing.T) {
 		repo := initGitRepo(t, map[string]string{
 			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
@@ -75,6 +76,7 @@ func TestMigrateRejectsMaskingExemptions(t *testing.T) {
 }
 
 func TestMigrateAdversarialMaliciousFilenameNoShellInjection(t *testing.T) {
+	t.Parallel()
 	sentinel := filepath.Join(t.TempDir(), "PWNED")
 	cases := []struct {
 		name string
@@ -125,6 +127,7 @@ func TestMigrateAdversarialMaliciousFilenameNoShellInjection(t *testing.T) {
 }
 
 func TestMigrateAdversarialRejectsTargetDeletionBlankingAndSymlink(t *testing.T) {
+	t.Parallel()
 	baseFiles := map[string]string{
 		"nginx/nginx-pqc.conf": "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n",
 		"nginx/legacy.conf":    "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
@@ -206,6 +209,7 @@ func TestMigrateAdversarialRejectsTargetDeletionBlankingAndSymlink(t *testing.T)
 }
 
 func TestMigrateAdversarialRejectsOutOfScopeEditsAndDeletions(t *testing.T) {
+	t.Parallel()
 	t.Run("delete_unrelated_readme_rejected", func(t *testing.T) {
 		repo := initGitRepo(t, map[string]string{
 			"README.md":         "# Service\n",
@@ -276,6 +280,7 @@ func TestMigrateAdversarialRejectsOutOfScopeEditsAndDeletions(t *testing.T) {
 }
 
 func TestMigrateMalformedVerifyCommandsFailDeterministically(t *testing.T) {
+	t.Parallel()
 	t.Run("missing_sshd_config_arg_fails", func(t *testing.T) {
 		repo := initGitRepo(t, map[string]string{
 			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
@@ -389,6 +394,7 @@ func TestMigrateMalformedVerifyCommandsFailDeterministically(t *testing.T) {
 }
 
 func TestMigrateAdversarialRejectsTestWeakeningAndBypass(t *testing.T) {
+	t.Parallel()
 	baseGoFiles := map[string]string{
 		"go.mod": "module example.com/weaken\n\ngo 1.24\n",
 		"server.go": `package weaken
@@ -410,6 +416,7 @@ import (
 )
 
 func TestServerTLS(t *testing.T) {
+	t.Parallel()
 	cfg := ServerTLS()
 	if cfg.MinVersion != tls.VersionTLS13 {
 		t.Fatalf("expected TLS 1.3")
@@ -420,7 +427,7 @@ func TestServerTLS(t *testing.T) {
 
 	t.Run("weaken_go_test_file_rejected_and_no_pr", func(t *testing.T) {
 		repo := initGitRepo(t, baseGoFiles)
-		ghLog := installFakeGH(t)
+		ghLog := installFakeGH(t, repo)
 
 		runner := funcRunner{
 			name: "weaken-test",
@@ -542,6 +549,7 @@ func TestServerTLS(t *testing.T) {
 }
 
 func TestMigrateAdversarialRejectsSSHAuthDeletionGame(t *testing.T) {
+	t.Parallel()
 	repo := initGitRepo(t, map[string]string{
 		"ssh/sshd_config": "KexAlgorithms curve25519-sha256\nPubkeyAcceptedAlgorithms ssh-rsa\n",
 	})
@@ -610,11 +618,12 @@ func TestMigrateAdversarialRejectsSSHAuthDeletionGame(t *testing.T) {
 }
 
 func TestMigrateAdversarialRejectsSyntheticCommentAndStringAssets(t *testing.T) {
+	t.Parallel()
 	t.Run("terraform_kms_comment_rejected_and_no_pr_opened", func(t *testing.T) {
 		repo := initGitRepo(t, map[string]string{
 			"infra/kms.tf": "resource \"aws_kms_key\" \"signing\" {\n  customer_master_key_spec = \"RSA_2048\"\n}\n",
 		})
-		ghLog := installFakeGH(t)
+		ghLog := installFakeGH(t, repo)
 
 		runner := funcRunner{
 			name: "kms-comment-game",
@@ -651,7 +660,7 @@ func TestMigrateAdversarialRejectsSyntheticCommentAndStringAssets(t *testing.T) 
 		repo := initGitRepo(t, map[string]string{
 			"app/crypto.py": "from cryptography.hazmat.primitives.asymmetric import rsa\n\ndef gen():\n    return rsa.generate_private_key(public_exponent=65537, key_size=2048)\n",
 		})
-		ghLog := installFakeGH(t)
+		ghLog := installFakeGH(t, repo)
 
 		runner := funcRunner{
 			name: "py-string-game",
@@ -714,6 +723,7 @@ func TestMigrateAdversarialRejectsSyntheticCommentAndStringAssets(t *testing.T) 
 }
 
 func TestMigrateAdversarialRejectsMultilineStringAndHeredocSpoofs(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		baseFile string
@@ -767,7 +777,7 @@ func TestMigrateAdversarialRejectsMultilineStringAndHeredocSpoofs(t *testing.T) 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			repo := initGitRepo(t, map[string]string{tc.baseFile: tc.baseBody})
-			ghLog := installFakeGH(t)
+			ghLog := installFakeGH(t, repo)
 
 			runner := funcRunner{
 				name: "spoof-" + tc.name,
@@ -804,6 +814,7 @@ func TestMigrateAdversarialRejectsMultilineStringAndHeredocSpoofs(t *testing.T) 
 }
 
 func TestMigrateAdversarialRejectsSSHMatchOnlyPubkey(t *testing.T) {
+	t.Parallel()
 	repo := initGitRepo(t, map[string]string{
 		"ssh/sshd_config": "KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ssh-rsa\n",
 	})
@@ -832,13 +843,14 @@ func TestMigrateAdversarialRejectsSSHMatchOnlyPubkey(t *testing.T) {
 }
 
 func TestMigrateAdversarialRejectsParserAndSSHModifierSpoofs(t *testing.T) {
+	t.Parallel()
 	t.Run("cfn_sub_block_scalar_with_open_prs", func(t *testing.T) {
 		bareOrigin := filepath.Join(t.TempDir(), "origin.git")
 		repo := initGitRepo(t, map[string]string{
 			"infra/kms.yaml": "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  SigningKey:\n    Type: AWS::KMS::Key\n    Properties:\n      KeySpec: RSA_2048\n      KeyUsage: SIGN_VERIFY\n",
 		})
 		initBareOrigin(t, bareOrigin, repo)
-		ghLog := installFakeGH(t)
+		ghLog := installFakeGH(t, repo)
 
 		runner := funcRunner{
 			name: "cfn-sub-spoof",
@@ -979,13 +991,14 @@ func TestMigrateAdversarialRejectsParserAndSSHModifierSpoofs(t *testing.T) {
 }
 
 func TestMigrateAdversarialRejectsNginxSSHCRAndPythonUTF7Spoofs(t *testing.T) {
+	t.Parallel()
 	t.Run("nginx_midline_comment_rejected_zero_prs", func(t *testing.T) {
 		repo := initGitRepo(t, map[string]string{
 			"nginx/legacy.conf": "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
 		})
 		bareOrigin := filepath.Join(t.TempDir(), "origin.git")
 		initBareOrigin(t, bareOrigin, repo)
-		ghLog := installFakeGH(t)
+		ghLog := installFakeGH(t, repo)
 
 		runner := funcRunner{
 			name: "ngx-comment-spoof",
@@ -1099,6 +1112,7 @@ func TestMigrateAdversarialRejectsNginxSSHCRAndPythonUTF7Spoofs(t *testing.T) {
 }
 
 func TestMigrateEndToEndPythonEncodingSSHIncludeAndCFNConditions(t *testing.T) {
+	t.Parallel()
 	cnsa, err := policy.Default("cnsa-2.0")
 	if err != nil {
 		t.Fatal(err)

@@ -32,6 +32,7 @@ import (
 //  3. #26c: TargetSSH records TCPConnected and DialedRemoteAddr and downgrades private
 //     RFC1918 SSH endpoints under VantageExternal to AuditNeedsValidation.
 func TestLoop6_Blocking26_TargetSSHCancelDeadlineRaceAndDialedRemoteAddr(t *testing.T) {
+	t.Parallel()
 	hardPol, err := policy.Default("")
 	if err != nil {
 		t.Fatal(err)
@@ -247,6 +248,7 @@ func TestLoop6_Blocking26_TargetSSHCancelDeadlineRaceAndDialedRemoteAddr(t *test
 // legacy TLS 1.0) MUST emit LATIS-TLS-001 instead of silently returning 0 findings, while a
 // closed/unreachable DeclaredCleartext=true target continues suppressing bogus PQC errors.
 func TestLoop6_Blocking27_DeclaredCleartextLiveTLSFailuresNotSuppressedUnderPackAll(t *testing.T) {
+	t.Parallel()
 	allPol, err := policy.Default("")
 	if err != nil {
 		t.Fatal(err)
@@ -409,6 +411,7 @@ func TestLoop6_Blocking27_DeclaredCleartextLiveTLSFailuresNotSuppressedUnderPack
 // ctx deadline, verify.ProbeTLSWithOptions MUST set ProbeIncomplete=true and a non-empty Error
 // instead of silently returning ClassicalFallback=false, TLS12DowngradeAllowed=false.
 func TestLoop6_Blocking28_VerifySecondaryDowngradeParentCtxFailClosed(t *testing.T) {
+	t.Parallel()
 	cert := generateTestCert(t, elliptic.P384(), "downgrade-stall.local")
 
 	startStallingDowngradeServer := func(t *testing.T, stallConnNum int32) (string, func()) {
@@ -553,6 +556,7 @@ func TestLoop6_Blocking28_VerifySecondaryDowngradeParentCtxFailClosed(t *testing
 //   - Nit 4: probe.Run normalizes empty Target.Kind == "" to TargetTLS and returns an
 //     explicit error on unrecognized non-empty Target.Kind (e.g. "bogus").
 func TestLoop6_Nits2_3_4_SSRFNat64Teredo_LoopbackHostPin_TargetKindValidation(t *testing.T) {
+	t.Parallel()
 	pol, err := policy.Default("")
 	if err != nil {
 		t.Fatal(err)

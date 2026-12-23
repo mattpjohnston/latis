@@ -26,6 +26,7 @@ import (
 // HEAD / MUST be detected 20/20 times under -race by both verify.ProbeTLSWithOptions
 // (CheckCleartextFallback: true) and end-to-end probe.Run (PackHardening -> LATIS-HARD-004).
 func TestLoop8_Blocking24_CleartextDetectionOnTCPRST(t *testing.T) {
+	t.Parallel()
 	hardPol, err := policy.Default("")
 	if err != nil {
 		t.Fatal(err)
@@ -235,6 +236,7 @@ func TestLoop8_Blocking24_CleartextDetectionOnTCPRST(t *testing.T) {
 // discovery, while server-level redirects and catch-all `location /` or catch-all
 // `rewrite` directives still suppress it.
 func TestLoop8_Nit8_NginxRedirectScoping(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	writeDiscoverFixture(t, root, "nginx/nit8-redirects.conf", `
 http {
@@ -385,6 +387,7 @@ http {
 //  2. Empty or non-normalized res.Target.Kind normalizes consistently in probe.DiffExposure.
 //  3. Exponential YAML alias DAGs in CloudFormation Ref/LoadBalancerArn graphs are bounded by the shared node-visit budget.
 func TestLoop8_Nit9_BareIPv6Normalization_ExposureKindAndCFNVisitCap(t *testing.T) {
+	t.Parallel()
 	t.Run("bare_ipv6_target_normalizes_to_bracketed_443", func(t *testing.T) {
 		cases := []struct {
 			input string

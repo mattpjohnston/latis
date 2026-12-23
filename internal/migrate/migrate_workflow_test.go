@@ -20,6 +20,7 @@ import (
 )
 
 func TestMigrateStackedBranchesWave1ToWave2(t *testing.T) {
+	t.Parallel()
 	repo := initGitRepo(t, map[string]string{
 		"deploy/Dockerfile.legacy": "FROM alpine:3.19\nRUN apk add openssl=3.0.13-r0\n",
 		"nginx/nginx-pqc.conf":     "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n",
@@ -77,6 +78,7 @@ func TestMigrateStackedBranchesWave1ToWave2(t *testing.T) {
 }
 
 func TestMigrateRetrySelfRepairAfterFailedGate(t *testing.T) {
+	t.Parallel()
 	repo := initGitRepo(t, map[string]string{
 		"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
 	})
@@ -124,6 +126,7 @@ func TestMigrateRetrySelfRepairAfterFailedGate(t *testing.T) {
 }
 
 func TestMigrateEarlyPlateauAbortOnRepeatedFingerprint(t *testing.T) {
+	t.Parallel()
 	repo := initGitRepo(t, map[string]string{
 		"deploy/Dockerfile.legacy": "FROM alpine:3.19\nRUN apk add openssl=3.0.13-r0\n",
 		"nginx/legacy.conf":        "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
@@ -172,6 +175,7 @@ func TestMigrateEarlyPlateauAbortOnRepeatedFingerprint(t *testing.T) {
 }
 
 func TestMigrateExhaustsMaxRetriesOnDistinctFailures(t *testing.T) {
+	t.Parallel()
 	repo := initGitRepo(t, map[string]string{
 		"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
 	})
@@ -216,6 +220,7 @@ func TestMigrateExhaustsMaxRetriesOnDistinctFailures(t *testing.T) {
 }
 
 func TestMigratePromptLayeringAndFactualBrief(t *testing.T) {
+	t.Parallel()
 	repo := t.TempDir()
 	writeRepoFile(t, repo, "nginx/nginx-pqc.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
 	writeRepoFile(t, repo, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n")
@@ -270,6 +275,7 @@ func TestMigratePromptLayeringAndFactualBrief(t *testing.T) {
 }
 
 func TestMigrateFiltersWaveStepTargetsAndCustomPlan(t *testing.T) {
+	t.Parallel()
 	repo := t.TempDir()
 	writeRepoFile(t, repo, "deploy/Dockerfile.legacy", "FROM alpine:3.19\nRUN apk add openssl=3.0.13-r0\n")
 	writeRepoFile(t, repo, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n")
@@ -353,6 +359,7 @@ func TestMigrateFiltersWaveStepTargetsAndCustomPlan(t *testing.T) {
 }
 
 func TestMigrateInstallGate(t *testing.T) {
+	t.Parallel()
 	repo := initGitRepo(t, map[string]string{
 		"nginx/pqc.conf": "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n",
 	})
@@ -439,6 +446,7 @@ func TestMigrateEndToEndWithBYOKServer(t *testing.T) {
 }
 
 func TestMigrateWaveAbortSkipsRemainingWaveSteps(t *testing.T) {
+	t.Parallel()
 	repo := initGitRepo(t, map[string]string{
 		"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
 		"ssh/sshd_config":   "KexAlgorithms curve25519-sha256\n",
@@ -480,6 +488,7 @@ func TestMigrateWaveAbortSkipsRemainingWaveSteps(t *testing.T) {
 }
 
 func TestMigrateGoStepRunsBuildTestAndLoopbackVerify(t *testing.T) {
+	t.Parallel()
 	repo := initGitRepo(t, map[string]string{
 		"go.mod": "module example.com/pqcapp\n\ngo 1.24\n",
 		"server.go": `package pqcapp
@@ -501,6 +510,7 @@ import (
 )
 
 func TestServerTLS(t *testing.T) {
+	t.Parallel()
 	cfg := ServerTLS()
 	if cfg.MinVersion != tls.VersionTLS13 {
 		t.Fatalf("MinVersion = %#x, want TLS 1.3", cfg.MinVersion)
@@ -564,6 +574,7 @@ func ServerTLS() *tls.Config {
 }
 
 func TestMigrateLongDistinctBuildOutputsDoNotCollideOnTruncation(t *testing.T) {
+	t.Parallel()
 	// Two distinct build failures sharing an identical >4096-byte prefix must produce
 	// different failure fingerprints so retry 2 is NOT falsely aborted as a plateau.
 	sharedPrefix := strings.Repeat("A", 4500)
@@ -589,6 +600,7 @@ import (
 )
 
 func TestServerTLS(t *testing.T) {
+	t.Parallel()
 	b, _ := os.ReadFile("server.go")
 	if strings.Contains(string(b), "FAIL_CASE_1") {
 		t.Fatalf("%s TAIL_ONE", "` + sharedPrefix + `")
@@ -634,6 +646,7 @@ func TestServerTLS(t *testing.T) {
 }
 
 func TestMigrateLegitimateFixesPassAcrossRuleClasses(t *testing.T) {
+	t.Parallel()
 	t.Run("java_rsa_2048_to_3072", func(t *testing.T) {
 		repo := initGitRepo(t, map[string]string{
 			"app/Sign.java": "class Sign {\n  void init() throws Exception {\n    KeyPairGenerator kpg = KeyPairGenerator.getInstance(\"RSA\");\n    kpg.initialize(2048);\n  }\n}\n",
@@ -798,6 +811,7 @@ func TestMigrateLegitimateFixesPassAcrossRuleClasses(t *testing.T) {
 }
 
 func TestMigrateCNSA20RejectsClassicalStopgapsAndAcceptsMLDSA87(t *testing.T) {
+	t.Parallel()
 	cnsa, err := policy.Default("cnsa-2.0")
 	if err != nil {
 		t.Fatal(err)
@@ -957,6 +971,7 @@ func TestMigrateCNSA20RejectsClassicalStopgapsAndAcceptsMLDSA87(t *testing.T) {
 }
 
 func TestMigrateCustomPlanScopedGoVerifyCmd(t *testing.T) {
+	t.Parallel()
 	repo := initGitRepo(t, map[string]string{
 		"services/api/go.mod": "module example.com/api\n\ngo 1.24\n",
 		"services/api/api.go": "package api\n\nfunc Healthy() bool { return true }\n",
@@ -965,6 +980,7 @@ func TestMigrateCustomPlanScopedGoVerifyCmd(t *testing.T) {
 import "testing"
 
 func TestHealthy(t *testing.T) {
+	t.Parallel()
 	if !Healthy() {
 		t.Fatal("unhealthy")
 	}
@@ -1055,6 +1071,7 @@ func TestHealthy(t *testing.T) {
 }
 
 func TestMigratePolicyAllowedSSHHostKeyFixes(t *testing.T) {
+	t.Parallel()
 	hybrid := defaultPolicy(t)
 	cnsa, err := policy.Default("cnsa-2.0")
 	if err != nil {
@@ -1148,6 +1165,7 @@ func TestMigratePolicyAllowedSSHHostKeyFixes(t *testing.T) {
 }
 
 func TestMigrateSkippedRepoStepReportsFailure(t *testing.T) {
+	t.Parallel()
 	repo := initGitRepo(t, map[string]string{
 		"ssh/sshd_config": "KexAlgorithms curve25519-sha256\nHostKeyAlgorithms ssh-rsa\n",
 	})
@@ -1179,6 +1197,7 @@ func TestMigrateSkippedRepoStepReportsFailure(t *testing.T) {
 }
 
 func TestMigrateAgentTimeoutCancelsAndRetriesOrEscalates(t *testing.T) {
+	t.Parallel()
 	t.Run("hanging_attempt_1_times_out_and_attempt_2_verifies", func(t *testing.T) {
 		repo := initGitRepo(t, map[string]string{
 			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
@@ -1273,6 +1292,7 @@ func TestMigrateAgentTimeoutCancelsAndRetriesOrEscalates(t *testing.T) {
 }
 
 func TestMigrateRetryResetsWorktreeAfterScopeOrMaskingFailure(t *testing.T) {
+	t.Parallel()
 	t.Run("resets_out_of_scope_file_before_retry", func(t *testing.T) {
 		repo := initGitRepo(t, map[string]string{
 			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",

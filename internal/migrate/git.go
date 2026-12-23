@@ -19,12 +19,33 @@ type gitFileChange struct {
 }
 
 func runGit(ctx context.Context, repoRoot string, args ...string) (string, error) {
+	return runGitWithEnv(ctx, repoRoot, nil, args...)
+}
+
+func runGitWithEnv(ctx context.Context, repoRoot string, extraEnv []string, args ...string) (string, error) {
 	cmd := gitutil.Command(ctx, repoRoot, args...)
+	if len(extraEnv) > 0 {
+		cmd.Env = append(cmd.Env, extraEnv...)
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return strings.TrimSpace(string(out)), fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+func gitCommitDateEnv(getenv func(string) string) []string {
+	if getenv == nil {
+		return nil
+	}
+	var env []string
+	if v := getenv("GIT_AUTHOR_DATE"); v != "" {
+		env = append(env, "GIT_AUTHOR_DATE="+v)
+	}
+	if v := getenv("GIT_COMMITTER_DATE"); v != "" {
+		env = append(env, "GIT_COMMITTER_DATE="+v)
+	}
+	return env
 }
 
 func gitCommitIdentityArgs(ctx context.Context, repoRoot string) []string {
@@ -374,7 +395,7 @@ func gitRestoreOrDeleteBranch(ctx context.Context, repoRoot, branch, priorBranch
 	}
 }
 
-func gitCommitWorkingTree(ctx context.Context, repoRoot, message string) (bool, error) {
+func gitCommitWorkingTree(ctx context.Context, repoRoot, message string, getenv func(string) string) (bool, error) {
 	status, err := runGit(ctx, repoRoot, "status", "--porcelain")
 	if err != nil {
 		return false, err
@@ -386,7 +407,7 @@ func gitCommitWorkingTree(ctx context.Context, repoRoot, message string) (bool, 
 		return false, err
 	}
 	commitArgs := append(gitCommitIdentityArgs(ctx, repoRoot), "commit", "--no-verify", "-m", message)
-	if _, err := runGit(ctx, repoRoot, commitArgs...); err != nil {
+	if _, err := runGitWithEnv(ctx, repoRoot, gitCommitDateEnv(getenv), commitArgs...); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -395,7 +416,7 @@ func gitCommitWorkingTree(ctx context.Context, repoRoot, message string) (bool, 
 // gitSquashOntoBasePlumbing builds the squashed commit directly from the pre-verified
 // verifiedTreeSHA using hook-free git plumbing (commit-tree + atomic compare-and-swap update-ref)
 // against expectedStepSHA and asserts tree equality throughout.
-func gitSquashOntoBasePlumbing(ctx context.Context, repoRoot, wtDir, branch, baseSHA, expectedStepSHA, verifiedTreeSHA, message string) (string, error) {
+func gitSquashOntoBasePlumbing(ctx context.Context, repoRoot, wtDir, branch, baseSHA, expectedStepSHA, verifiedTreeSHA, message string, getenv func(string) string) (string, error) {
 	if expectedStepSHA == "" || verifiedTreeSHA == "" {
 		return "", errors.New("verified commit SHA and tree SHA are required before squash")
 	}
@@ -425,7 +446,7 @@ func gitSquashOntoBasePlumbing(ctx context.Context, repoRoot, wtDir, branch, bas
 	}
 
 	commitArgs := append(gitCommitIdentityArgs(ctx, repoRoot), "commit-tree", verifiedTreeSHA, "-p", baseSHA, "-m", message)
-	newSHA, err := runGit(ctx, repoRoot, commitArgs...)
+	newSHA, err := runGitWithEnv(ctx, repoRoot, gitCommitDateEnv(getenv), commitArgs...)
 	if err != nil {
 		return "", err
 	}

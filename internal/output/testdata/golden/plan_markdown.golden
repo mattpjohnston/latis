@@ -1,36 +1,48 @@
 # Latis PQC Remediation Plan
 
+Action required: 5 steps (6 actionable findings)
+
 - Target: `acme/edge-gateway`
 - Policy: `nsa-hybrid-2026`
 - Base branch: `main`
+- Revision: `a1b2c3d4e5f60718293a4b5c6d7e8f9012345678`
 - Planned steps: 5 (6 actionable findings)
 
-| Wave | Step | Scope | Branch / Base | Depends on | Findings |
-| --- | --- | --- | --- | --- | --- |
-| 1 | `w1-runtime-floors` | `repo-runtime` | `pqc/w1-runtime-floors` on `main` | none | 2 |
-| 2 | `w2-tls-go` | `repo-kex` | `pqc/w2-tls-go` on `pqc/w1-runtime-floors` | w1-runtime-floors | 1 |
-| 2 | `w2-ssh-kex` | `repo-kex` | `pqc/w2-ssh-kex` on `main` | none | 1 |
-| 3 | `w3-repo-certs` | `repo-auth` | `pqc/w3-repo-certs` on `pqc/w1-runtime-floors` | w1-runtime-floors | 1 |
-| 3 | `w3-app-asym` | `repo-auth` | `pqc/w3-app-asym` on `pqc/w1-runtime-floors` | w1-runtime-floors | 1 |
+| Wave | Step | Depends on | Findings |
+| --- | --- | --- | --- |
+| 1 | `w1-runtime-floors` | none | 2 |
+| 2 | `w2-tls-go` | `w1-runtime-floors` | 1 |
+| 2 | `w2-ssh-kex` | none | 1 |
+| 3 | `w3-repo-certs` | `w1-runtime-floors` | 1 |
+| 3 | `w3-app-asym` | `w1-runtime-floors` | 1 |
 
 ## Wave 1: Upgrade runtime, container, and dependency PQC floors (`w1-runtime-floors`)
 
+- Scope: `repo-runtime`
 - Branch: `pqc/w1-runtime-floors` (base: `main`)
+- Depends on: none
 - Targets: `cmd/server/tls.go`, `go.mod`
 - Findings:
-  - `cmd/server/tls.go:1` (`LATIS-COMPAT-001`, error): Cross-file build mismatch: Go PQC TLS config (cmd/server/tls.go) references Go 1.24+ symbols, but go.mod pins Go < 1.24
-  - `go.mod:3` (`LATIS-DEP-001`, warning): Go directive 1.22 is below the Go 1.24 PQC TLS floor
+  - **`LATIS-COMPAT-001`** (error) `cmd/server/tls.go:1` (`latis-2222222222222222`)
+    - Finding: Cross-file build mismatch: Go PQC TLS config (cmd/server/tls.go) references Go 1.24+ symbols, but go.mod pins Go < 1.24
+    - Next: Upgrade go.mod and Go builder images to Go >= 1.24.
+  - **`LATIS-DEP-001`** (warning) `go.mod:3` (`latis-1111111111111111`)
+    - Finding: Go directive 1.22 is below the Go 1.24 PQC TLS floor
+    - Next: Upgrade go.mod to go 1.24 or newer.
 - Verify:
   - `latis diff . --range main..HEAD --fail-on-compat`
   - `go build ./...`
 
 ## Wave 2: Upgrade Go TLS 1.3 and hybrid ML-KEM key exchange (`w2-tls-go`)
 
+- Scope: `repo-kex`
 - Branch: `pqc/w2-tls-go` (base: `pqc/w1-runtime-floors`)
-- Depends on: w1-runtime-floors
+- Depends on: `w1-runtime-floors`
 - Targets: `cmd/server/tls.go`
 - Findings:
-  - `cmd/server/tls.go:24` (`LATIS-TLS-001`, error): TLS MinVersion allows TLS 1.2
+  - **`LATIS-TLS-001`** (error) `cmd/server/tls.go:24` (`latis-3333333333333333`)
+    - Finding: TLS MinVersion allows TLS 1.2
+    - Next: Set MinVersion: tls.VersionTLS13.
 - Verify:
   - `cd cmd/server && go build ./... && go test ./...`
   - `latis diff . --range pqc/w1-runtime-floors..HEAD --fail-on-compat`
@@ -38,32 +50,41 @@
 
 ## Wave 2: Upgrade OpenSSH KexAlgorithms to ML-KEM hybrid (`w2-ssh-kex`)
 
+- Scope: `repo-kex`
 - Branch: `pqc/w2-ssh-kex` (base: `main`)
+- Depends on: none
 - Targets: `infra/ssh/sshd_config`
 - Findings:
-  - `infra/ssh/sshd_config:12` (`LATIS-SSH-001`, error): OpenSSH KexAlgorithms uses classical-only key exchange
+  - **`LATIS-SSH-001`** (error) `infra/ssh/sshd_config:12` (`latis-4444444444444444`)
+    - Finding: OpenSSH KexAlgorithms uses classical-only key exchange
+    - Next: Prefer mlkem768x25519-sha256 in KexAlgorithms.
 - Verify:
   - `latis verify --sshd-config infra/ssh/sshd_config`
   - `latis diff . --range main..HEAD --fail-on-compat`
 
 ## Wave 3: Rotate quantum-vulnerable repository certificates (`w3-repo-certs`)
 
+- Scope: `repo-auth`
 - Branch: `pqc/w3-repo-certs` (base: `pqc/w1-runtime-floors`)
-- Depends on: w1-runtime-floors
+- Depends on: `w1-runtime-floors`
 - Targets: `certs/legacy.pem`
 - Findings:
-  - `certs/legacy.pem` (`LATIS-CERT-001`, error): X.509 certificate uses RSA-2048 (< 3072-bit stopgap minimum)
+  - **`LATIS-CERT-001`** (error) `certs/legacy.pem` (`latis-5555555555555555`)
+    - Finding: X.509 certificate uses RSA-2048 (< 3072-bit stopgap minimum)
 - Verify:
   - `latis diff . --range pqc/w1-runtime-floors..HEAD --fail-on-compat`
   - `latis scan . --fail-on-error`
 
 ## Wave 3: Migrate classical asymmetric application cryptography (`w3-app-asym`)
 
+- Scope: `repo-auth`
 - Branch: `pqc/w3-app-asym` (base: `pqc/w1-runtime-floors`)
-- Depends on: w1-runtime-floors
+- Depends on: `w1-runtime-floors`
 - Targets: `pkg/auth/jwt.go`
 - Findings:
-  - `pkg/auth/jwt.go:18` (`LATIS-ASYM-001`, error): classical JWT signing algorithm 'RS256' is quantum-vulnerable
+  - **`LATIS-ASYM-001`** (error) `pkg/auth/jwt.go:18` (`latis-6666666666666666`)
+    - Finding: classical JWT signing algorithm 'RS256' is quantum-vulnerable
+    - Next: Migrate to ML-DSA-65 or an approved P-384/RSA-3072 stopgap.
 - Verify:
   - `latis diff . --range pqc/w1-runtime-floors..HEAD --fail-on-compat`
   - `latis scan . --fail-on-error`

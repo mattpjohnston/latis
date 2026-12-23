@@ -10,44 +10,20 @@ import (
 	"testing"
 )
 
-func buildLatisBinary(t *testing.T) string {
-	t.Helper()
-	bin := filepath.Join(t.TempDir(), "latis")
-	cmd := exec.CommandContext(t.Context(), "go", "build", "-o", bin, ".")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("go build cmd/latis: %v\n%s", err, string(out))
-	}
-	return bin
-}
-
 func initCLITestRepo(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	run := func(args ...string) {
-		t.Helper()
-		cmd := exec.CommandContext(t.Context(), "git", args...)
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(),
-			"GIT_AUTHOR_NAME=Latis Test",
-			"GIT_AUTHOR_EMAIL=test@latis.invalid",
-			"GIT_COMMITTER_NAME=Latis Test",
-			"GIT_COMMITTER_EMAIL=test@latis.invalid",
-		)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, string(out))
-		}
-	}
+	mustGit := initTestGitRepo(t, dir)
 	write := func(rel, body string) {
 		t.Helper()
 		if err := os.WriteFile(filepath.Join(dir, rel), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	run("init", "-b", "main")
 	write("nginx.conf", "http { server { listen 80; location / { proxy_pass http://127.0.0.1:8080; } } }\n")
-	run("add", "nginx.conf")
-	run("commit", "-m", "init")
-	run("checkout", "-b", "fix")
+	mustGit("add", "nginx.conf")
+	mustGit("commit", "-m", "init")
+	mustGit("checkout", "-b", "fix")
 	write("nginx.conf", `http {
   limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
   server {
@@ -59,13 +35,14 @@ func initCLITestRepo(t *testing.T) string {
   }
 }
 `)
-	run("add", "nginx.conf")
-	run("commit", "-m", "harden")
+	mustGit("add", "nginx.conf")
+	mustGit("commit", "-m", "harden")
 	return dir
 }
 
 func TestCLITrack2AVerifyStepEventsMCPAndHooks(t *testing.T) {
-	bin := buildLatisBinary(t)
+	t.Parallel()
+	bin := latisBin
 	repo := initCLITestRepo(t)
 
 	// 1. latis verify-step passing change -> exit 0, latis-verify-step/v1 JSON.
@@ -243,7 +220,8 @@ func assertPureNDJSONError(t *testing.T, stderr string, wantErrSubstr string) {
 }
 
 func TestCLINDJSONStderrErrorPaths(t *testing.T) {
-	bin := buildLatisBinary(t)
+	t.Parallel()
+	bin := latisBin
 	repo := initCLITestRepo(t)
 	stateDir := filepath.Join(t.TempDir(), "fleet-state")
 
@@ -466,22 +444,10 @@ func TestCLINDJSONStderrErrorPaths(t *testing.T) {
 }
 
 func TestCLIPreCommitHookPQCWaiverTrust(t *testing.T) {
-	bin := buildLatisBinary(t)
+	t.Parallel()
+	bin := latisBin
 	repo := t.TempDir()
-	runGit := func(args ...string) {
-		t.Helper()
-		cmd := exec.CommandContext(t.Context(), "git", args...)
-		cmd.Dir = repo
-		cmd.Env = append(os.Environ(),
-			"GIT_AUTHOR_NAME=Latis Test",
-			"GIT_AUTHOR_EMAIL=test@latis.invalid",
-			"GIT_COMMITTER_NAME=Latis Test",
-			"GIT_COMMITTER_EMAIL=test@latis.invalid",
-		)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, string(out))
-		}
-	}
+	runGit := initTestGitRepo(t, repo)
 	weakNginx := "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n"
 
 	runGit("init", "-b", "main")

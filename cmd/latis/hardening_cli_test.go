@@ -162,6 +162,7 @@ func startDiscoverableCLIServer(t *testing.T, useTLS bool) (host, port string, b
 }
 
 func TestCLIHardeningScan(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 	repo := filepath.Join(workDir, "hardening-repo")
 	writeTestFile(t, repo, "nginx/edge.conf", strings.Join([]string{
@@ -243,6 +244,7 @@ func TestCLIHardeningScan(t *testing.T) {
 }
 
 func TestCLIHardeningDiff(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 	repo := filepath.Join(workDir, "diff-repo")
 	mustGit := initTestGitRepo(t, repo)
@@ -359,6 +361,7 @@ func TestCLIHardeningDiff(t *testing.T) {
 }
 
 func TestCLIHardeningProbe(t *testing.T) {
+	t.Parallel()
 	host, port, boundIP, cleanup := startDiscoverableCLITLSServer(t)
 	defer cleanup()
 
@@ -490,6 +493,7 @@ func TestCLIHardeningProbe(t *testing.T) {
 }
 
 func TestCLIHardeningPlanAndMigrate(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 	repo := filepath.Join(workDir, "plan-migrate-repo")
 	mustGit := initTestGitRepo(t, repo)
@@ -600,6 +604,7 @@ func TestCLIHardeningPlanAndMigrate(t *testing.T) {
 }
 
 func TestCLIHardeningFleet(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 	repo := filepath.Join(workDir, "fleet-hardening-repo")
 	mustGit := initTestGitRepo(t, repo)
@@ -672,6 +677,7 @@ func TestCLIHardeningFleet(t *testing.T) {
 }
 
 func TestCLIHardeningVantageCleartextSARIFAndInit(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 
 	// 1. Clean --pack hardening --sarif emits the hardening rule catalog without PQC rules.

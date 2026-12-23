@@ -652,7 +652,7 @@ func executeStep(
 
 		// Commit working-tree edits on step.Branch, then pin the exact commit SHA and tree SHA
 		// BEFORE any deterministic verification check runs.
-		if _, commitErr := gitCommitWorkingTree(ctx, wtDir, fmt.Sprintf("latis(migrate): %s attempt %d", step.ID, attempt)); commitErr != nil {
+		if _, commitErr := gitCommitWorkingTree(ctx, wtDir, fmt.Sprintf("latis(migrate): %s attempt %d", step.ID, attempt), opts.Getenv); commitErr != nil {
 			return failStepAttempt(trace, "git-commit", commitErr.Error(), false, false, agentErr)
 		}
 
@@ -705,7 +705,7 @@ func executeStep(
 			if step.Scope == plan.ScopeRepoHardening {
 				commitMsg = fmt.Sprintf("harden(%s): %s", step.ID, step.Title)
 			}
-			sha, squashErr := gitSquashOntoBasePlumbing(ctx, opts.RepoRoot, wtDir, step.Branch, baseSHA, attemptCommitSHA, attemptTreeSHA, commitMsg)
+			sha, squashErr := gitSquashOntoBasePlumbing(ctx, opts.RepoRoot, wtDir, step.Branch, baseSHA, attemptCommitSHA, attemptTreeSHA, commitMsg, opts.Getenv)
 			if squashErr != nil {
 				return failStepAttempt(trace, "git-squash", squashErr.Error(), true, false, nil)
 			}
@@ -815,7 +815,7 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 	}
 
 	commitTitle := installGateCommitTitle(pack)
-	committed, err := gitCommitWorkingTree(ctx, wtDir, commitTitle)
+	committed, err := gitCommitWorkingTree(ctx, wtDir, commitTitle, opts.Getenv)
 	if err != nil {
 		gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
 		gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, gateBranch, priorSHA)

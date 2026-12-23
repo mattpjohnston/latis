@@ -25,6 +25,7 @@ import (
 // must emit LATIS-HARD-004 (needs_validation, severity=error) instead of
 // silently succeeding with drift=0.
 func TestLoop4_B8_DeadlineExpiryFailsClosedForPrivateTargets(t *testing.T) {
+	t.Parallel()
 	// Target 0: silent TCP listener that accepts and holds connections open past the deadline.
 	silentLn, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
@@ -155,6 +156,7 @@ func TestLoop4_B8_DeadlineExpiryFailsClosedForPrivateTargets(t *testing.T) {
 // a declared-private TLS listener with a self-signed/private-CA certificate probed
 // WITHOUT --insecure completes TCP and MUST trigger LATIS-HARD-004 shadow-public drift.
 func TestLoop4_B8_PrivateSelfSignedTLSWithoutInsecureTriggersDrift(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -231,6 +233,7 @@ func TestLoop4_B8_PrivateSelfSignedTLSWithoutInsecureTriggersDrift(t *testing.T)
 // TestLoop4_Nit10_ProbeRejectsInvalidPack verifies that library callers passing an
 // unrecognized Policy.Pack to probe.Run receive an explicit error instead of silently scanning nothing.
 func TestLoop4_Nit10_ProbeRejectsInvalidPack(t *testing.T) {
+	t.Parallel()
 	pol, err := policy.Default("")
 	if err != nil {
 		t.Fatal(err)
@@ -251,6 +254,7 @@ func TestLoop4_Nit10_ProbeRejectsInvalidPack(t *testing.T) {
 // VantageExternal, DiffExposure downgrades AuditStatus from confirmed to needs_validation
 // instead of falsely asserting confirmed public-internet exposure.
 func TestLoop4_Nit11_PrivateSpaceDialedIPDowngradesExternalAuditStatus(t *testing.T) {
+	t.Parallel()
 	hardPol, err := policy.Default("")
 	if err != nil {
 		t.Fatal(err)
@@ -364,6 +368,7 @@ func TestLoop4_Nit11_PrivateSpaceDialedIPDowngradesExternalAuditStatus(t *testin
 // under --pack pqc, a failed TLS handshake MUST NOT open a second TCP connection
 // or send a cleartext HTTP HEAD / probe. Under --pack hardening, it MUST.
 func TestLoop4_Nit12_PackPQCDoesNotIssueCleartextFollowUp(t *testing.T) {
+	t.Parallel()
 	startBannerServer := func(t *testing.T) (addr string, connCount *atomic.Int32, sawHEAD *atomic.Bool, cleanup func()) {
 		t.Helper()
 		ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
@@ -559,6 +564,7 @@ func TestLoop4_Nit12_PackPQCDoesNotIssueCleartextFollowUp(t *testing.T) {
 // cleartext drift without emitting a bogus PQC LATIS-TLS-001 probe-error, while
 // --pack pqc preserves its existing behavior unchanged.
 func TestLoop4_Nit13_PackAllNoDoubleReportOnDiscoveredCleartextHTTP(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 
 	// 1. Verify discovery marks plain Nginx HTTP port-80 targets with DeclaredCleartext=true
@@ -680,6 +686,7 @@ http {
 //     non-ALB controller class is declared (nginx, haproxy, traefik, gce, or a same-file
 //     IngressClass with a non-ALB spec.controller).
 func TestLoop4_Nit14_MetadataHostDenylistAndK8sALBControllerScoping(t *testing.T) {
+	t.Parallel()
 	t.Run("cloud_metadata_hosts_and_ips_excluded", func(t *testing.T) {
 		root := t.TempDir()
 		writeDiscoverFixture(t, root, "nginx/imds.conf", `

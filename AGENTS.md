@@ -23,6 +23,8 @@ Run `./scripts/install-hooks` once per clone to wire `.githooks/pre-commit` (`./
 
 ## Judgment rules (things tools cannot decide alone)
 
+- For human reports, lead with the decision and count. Keep rule IDs, locations and next actions together. Use native Markdown tables and code spans; let the terminal or review host choose the font. Compare narrow reports in Paper Mono and the host default without relying on colour, padding, ligatures or alternate spacing. Keep machine output independent of presentation.
+
 - Keep policy thresholds and rule semantics in `internal/policy`, detection in `internal/scanner`, and keep `skills/*.md` concise and free of copied rule lists.
 - Never add a third-party Go dependency unless pure-Go, permissively licensed (MIT, Apache-2.0, BSD), and strictly required for real parsing or protocol work; update the allowlists in `internal/governance/arch_test.go` and `.golangci.yml` only with explicit rationale.
 - When changing policy thresholds, trust-lattice transitions, challenger resolution, or fleet budget/checkpoint/PR invariants, update both the Go implementation and `formal/policy_invariants.smt2` in the same change.

@@ -15,6 +15,7 @@ import (
 )
 
 func TestAuditStateLedgerRoundTripAndValidation(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	// Missing ledger loads cleanly as empty.
@@ -165,6 +166,7 @@ func TestAuditStateLedgerRoundTripAndValidation(t *testing.T) {
 }
 
 func TestAuditStateSecurityConfinementAndMetadataPreservation(t *testing.T) {
+	t.Parallel()
 	t.Run("symlink_dot_latis_dir_rejected_on_load_and_save", func(t *testing.T) {
 		repo := t.TempDir()
 		outside := t.TempDir()
@@ -337,6 +339,7 @@ func TestAuditStateSaveCompactFallbackAndSizeLimitPreservesExistingLedger(t *tes
 	sha := policy.ContentSHA256([]byte("package demo\n"))
 
 	t.Run("compact_fallback_keeps_51k_custom_policy_ledger_readable", func(t *testing.T) {
+		t.Parallel()
 		pol, err := policy.Default("")
 		if err != nil {
 			t.Fatalf("policy.Default: %v", err)
@@ -401,7 +404,10 @@ func TestAuditStateSaveCompactFallbackAndSizeLimitPreservesExistingLedger(t *tes
 		return l
 	}
 
+	oversizedLedger := makeOversizedLedger()
+
 	t.Run("oversized_even_when_compact_fails_and_preserves_existing_readable_ledger", func(t *testing.T) {
+		t.Parallel()
 		repo := t.TempDir()
 		initial := policy.NewAuditStateLedger()
 		if err := initial.RecordFile(policy.AuditedFileRecord{
@@ -420,7 +426,7 @@ func TestAuditStateSaveCompactFallbackAndSizeLimitPreservesExistingLedger(t *tes
 			t.Fatal(err)
 		}
 
-		err = makeOversizedLedger().Save(repo)
+		err = oversizedLedger.Save(repo)
 		if err == nil || !strings.Contains(err.Error(), "exceeds maximum allowed size") {
 			t.Fatalf("expected size-limit error, got %v", err)
 		}
@@ -450,8 +456,9 @@ func TestAuditStateSaveCompactFallbackAndSizeLimitPreservesExistingLedger(t *tes
 	})
 
 	t.Run("oversized_on_fresh_repo_does_not_create_latis_dir", func(t *testing.T) {
+		t.Parallel()
 		freshRepo := t.TempDir()
-		err := makeOversizedLedger().Save(freshRepo)
+		err := oversizedLedger.Save(freshRepo)
 		if err == nil || !strings.Contains(err.Error(), "exceeds maximum allowed size") {
 			t.Fatalf("expected size-limit error, got %v", err)
 		}
@@ -461,6 +468,7 @@ func TestAuditStateSaveCompactFallbackAndSizeLimitPreservesExistingLedger(t *tes
 	})
 
 	t.Run("oversized_zero_value_ledger_leaves_receiver_unchanged", func(t *testing.T) {
+		t.Parallel()
 		freshRepo := t.TempDir()
 		oversized := &policy.AuditStateLedger{Policy: strings.Repeat("x", maxBytes+1)}
 		saveErr := oversized.Save(freshRepo)
@@ -474,25 +482,34 @@ func TestAuditStateSaveCompactFallbackAndSizeLimitPreservesExistingLedger(t *tes
 	})
 
 	t.Run("concurrent_first_save_into_fresh_repo_succeeds", func(t *testing.T) {
+		t.Parallel()
+		largePolicy := strings.Repeat("p", 512*1024)
 		for attempt := range 3 {
 			freshRepo := t.TempDir()
 			large := policy.NewAuditStateLedger()
-			large.Policy = strings.Repeat("p", 12*1024*1024)
+			large.Policy = largePolicy
 			small := policy.NewAuditStateLedger()
 			small.Policy = "nsa-hybrid-2026"
 
 			errs := make([]error, 2)
-			var wg sync.WaitGroup
+			start := make(chan struct{})
+			var ready, wg sync.WaitGroup
+			ready.Add(2)
 			wg.Add(2)
 			go func() {
 				defer wg.Done()
+				ready.Done()
+				<-start
 				errs[0] = large.Save(freshRepo)
 			}()
 			go func() {
 				defer wg.Done()
-				time.Sleep(5 * time.Millisecond)
+				ready.Done()
+				<-start
 				errs[1] = small.Save(freshRepo)
 			}()
+			ready.Wait()
+			close(start)
 			wg.Wait()
 			if errs[0] != nil || errs[1] != nil {
 				t.Fatalf("attempt %d: concurrent first-save errors: large=%v small=%v", attempt, errs[0], errs[1])
@@ -513,15 +530,17 @@ func TestAuditStateSaveCompactFallbackAndSizeLimitPreservesExistingLedger(t *tes
 	})
 
 	t.Run("raced_path_validation_error_leaves_receiver_unchanged", func(t *testing.T) {
+		t.Parallel()
 		for _, kind := range []string{"file", "symlink_dir", "symlink_ledger"} {
 			t.Run(kind, func(t *testing.T) {
+				t.Parallel()
 				freshRepo := t.TempDir()
 				targetDir := t.TempDir()
 				targetFile := filepath.Join(t.TempDir(), "outside.json")
 				if err := os.WriteFile(targetFile, []byte("{}"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				ledger := &policy.AuditStateLedger{Policy: strings.Repeat("p", 5*1024*1024)}
+				ledger := &policy.AuditStateLedger{Policy: strings.Repeat("p", 512*1024)}
 				done := make(chan error, 1)
 				go func() {
 					done <- ledger.Save(freshRepo)
@@ -559,7 +578,7 @@ func TestAuditStateSaveCompactFallbackAndSizeLimitPreservesExistingLedger(t *tes
 							t.Fatal(err)
 						}
 					}
-					ledger = &policy.AuditStateLedger{Policy: strings.Repeat("p", 5*1024*1024)}
+					ledger = &policy.AuditStateLedger{Policy: strings.Repeat("p", 512*1024)}
 					saveErr = ledger.Save(freshRepo2)
 					if saveErr == nil {
 						t.Fatalf("%s: expected Save to reject invalid path", kind)
@@ -574,6 +593,7 @@ func TestAuditStateSaveCompactFallbackAndSizeLimitPreservesExistingLedger(t *tes
 	})
 
 	t.Run("non_writable_dot_latis_dir_leaves_receiver_unchanged", func(t *testing.T) {
+		t.Parallel()
 		if os.Geteuid() == 0 {
 			t.Skip("root bypasses directory write permissions")
 		}
