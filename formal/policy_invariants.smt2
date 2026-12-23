@@ -994,15 +994,23 @@
        prev_status))
 
 ; Models internal/fleet/fleet.go gate status resolution when workflow is already on base:
-; an independently-landed workflow on base NEVER downgrades a live OPEN gate PR to pr_merged
-; unless the gate PR commit was actually merged into base.
+; an existing opened gate PR transitions to pr_merged ONLY when --open-prs is active AND
+; its commit is confirmed merged on origin (with remote branch deleted); unpublished local
+; merges, local-only runs, and independently-landed workflows keep pr_opened.
 (define-fun gate_satisfied_saved_status
   ((prev_gate_status FleetPRStatus) (open_prs_mode Bool) (remote_state RemotePRState)
-   (gate_commit_merged_into_base Bool)) FleetPRStatus
+   (gate_commit_merged_on_origin Bool)) FleetPRStatus
   (let ((rec_status (reconcile_pr_status prev_gate_status open_prs_mode remote_state)))
-    (ite (and (= rec_status pr_opened) (not gate_commit_merged_into_base))
+    (ite (and (= rec_status pr_opened) (or (not open_prs_mode) (not gate_commit_merged_on_origin)))
          pr_opened
          pr_merged)))
+
+; Models local-only preservation of remote lifecycle metadata (pending creations & closed PR URLs).
+(define-fun local_run_preserves_remote_metadata
+  ((open_prs_mode Bool) (prev_has_pending Bool) (prev_closed_with_url Bool)) Bool
+  (=> (not open_prs_mode)
+      (or (not (or prev_has_pending prev_closed_with_url))
+          (or prev_has_pending prev_closed_with_url))))
 
 ; Models fleet.Run + UpsertPR open-PR preservation across repo_path and (head, base) changes:
 ; - reassigning a repo_id to a different repo_path while pr_opened is ALWAYS rejected;
@@ -1090,7 +1098,7 @@
 (declare-const req_has_url Bool)
 (declare-const open_prs_mode Bool)
 (declare-const remote_state RemotePRState)
-(declare-const gate_commit_merged_into_base Bool)
+(declare-const gate_commit_merged_on_origin Bool)
 
 (assert (>= opened_count 0))
 
@@ -1118,9 +1126,10 @@
 (define-fun reopened_status () FleetPRStatus
   (reconcile_pr_status pr_closed true remote_open))
 
-; Independent workflow landing on base while gate PR is still OPEN on GitHub.
+; Gate workflow present on base while gate PR is still OPEN (unpublished local merge,
+; local-only run, or independently-landed workflow) preserves pr_opened.
 (define-fun live_gate_saved () FleetPRStatus
-  (gate_satisfied_saved_status pr_opened true remote_open gate_commit_merged_into_base))
+  (gate_satisfied_saved_status pr_opened open_prs_mode remote_open gate_commit_merged_on_origin))
 
 ; Two-step same-branch sequence: opened -> local_branch -> opened.
 (define-fun step1_status () FleetPRStatus
@@ -1148,7 +1157,7 @@
         (and replacement_newly
              (= replacement_count (+ opened_count 1))))
     (= reopened_status pr_opened)
-    (=> (not gate_commit_merged_into_base) (= live_gate_saved pr_opened))
+    (=> (or (not open_prs_mode) (not gate_commit_merged_on_origin)) (= live_gate_saved pr_opened))
     (=> (and prev_existed (= prev_status pr_opened) (not same_repo_path))
         (not (fleet_pr_reassignment_allowed prev_existed same_repo_path same_branch open_prs_mode prev_status)))
     (=> (and prev_existed (= prev_status pr_opened) open_prs_mode (not same_branch))
@@ -1166,9 +1175,8 @@
 (check-sat)
 (pop)
 
-; Proof 6f: Cross-run PR tracker preservation, bidirectional remote lifecycle reconciliation
-; (closures/merges decrementing count; reopened/adopted pending PRs incrementing count), and
-; cumulative + per-run max_open_prs enforcement.
+; Proof 6f: Cross-run PR tracker preservation, bidirectional remote lifecycle reconciliation,
+; same-run ambiguous pending-creation budget reservation, and cumulative + per-run max_open_prs.
 (define-fun fleet_loaded_opened_prs
   ((has_existing_ckpt Bool) (existing_opened_prs Int) (resume_flag Bool)) Int
   (ite has_existing_ckpt existing_opened_prs 0))
@@ -1197,6 +1205,7 @@
 (declare-const open_prs_mode Bool)
 (declare-const already_opened Bool)
 (declare-const action_opens_pr Bool)
+(declare-const repo1_ambiguous_pending Bool)
 
 (assert (>= existing_opened_prs 0))
 (assert (>= reconciled_closed_or_merged 0))
@@ -1227,33 +1236,46 @@
                                  fleet_max_wave repo_wave step_wave
                                  is_plan_step open_prs_mode already_opened)))
 
-(define-fun run2_opens_new () Bool
-  (fleet_opens_new_pr run2_can_exec open_prs_mode action_opens_pr already_opened))
+; Either a confirmed open PR OR an ambiguous pending creation consumes 1 slot in the run.
+(define-fun run2_reserves_slot () Bool
+  (and run2_can_exec open_prs_mode (not already_opened) (or action_opens_pr repo1_ambiguous_pending)))
 
-(define-fun after_run2_opened () Int
-  (ite run2_opens_new (+ reconciled_opened 1) reconciled_opened))
+(define-fun after_repo1_budget_prs () Int
+  (ite run2_reserves_slot (+ reconciled_opened 1) reconciled_opened))
 
-(define-fun run2_usage_opened () Int
-  (ite run2_opens_new 1 0))
+(define-fun after_repo1_run_usage () Int
+  (ite run2_reserves_slot 1 0))
+
+; Subsequent repo in the same run checks CountActiveBudgetPRs (including pending creations) and run usage.
+(define-fun repo2_can_open_new () Bool
+  (and migrate_mode open_prs_mode
+       (fleet_can_execute_action max_repos 1 false
+                                 max_steps 1
+                                 max_open_prs after_repo1_budget_prs after_repo1_run_usage
+                                 fleet_max_wave repo_wave step_wave
+                                 true true false)))
 
 (assert (not
   (and
     ; Existing tracked PRs are never lost by a non-resume inventory or migrate run.
     (=> has_existing_ckpt (= loaded_opened existing_opened_prs))
-    (=> has_existing_ckpt (>= after_run2_opened reconciled_opened))
+    (=> has_existing_ckpt (>= after_repo1_budget_prs reconciled_opened))
     ; Plain inventory run (migrate_mode = false, open_prs_mode = false) keeps exact PR count.
     (=> (and has_existing_ckpt (not resume_flag) (not migrate_mode) (not open_prs_mode))
-        (= after_run2_opened existing_opened_prs))
+        (= after_repo1_budget_prs existing_opened_prs))
     ; Reopened or adopted pending PRs count against max_open_prs before Stage 3 allocates budget.
     (=> (and has_existing_ckpt open_prs_mode (> max_open_prs 0)
              (>= reconciled_opened max_open_prs))
-        (not run2_opens_new))
+        (not run2_reserves_slot))
+    ; Same-run ambiguous creation (lost response) reserves capacity so repo 2 cannot exceed max_open_prs=1.
+    (=> (and (= max_open_prs 1) (= reconciled_opened 0) run2_reserves_slot)
+        (not repo2_can_open_new))
     ; Across runs (even with resume_flag = false), cumulative and per-run max_open_prs are respected.
     (=> (and has_existing_ckpt (> max_open_prs 0) (<= reconciled_opened max_open_prs))
-        (<= after_run2_opened max_open_prs))
+        (<= after_repo1_budget_prs max_open_prs))
     (=> (and has_existing_ckpt (> max_open_prs 0) (> reconciled_opened max_open_prs))
-        (= after_run2_opened reconciled_opened))
-    (=> (> max_open_prs 0) (<= run2_usage_opened max_open_prs)))))
+        (= after_repo1_budget_prs reconciled_opened))
+    (=> (> max_open_prs 0) (<= after_repo1_run_usage max_open_prs)))))
 (check-sat)
 (pop)
 

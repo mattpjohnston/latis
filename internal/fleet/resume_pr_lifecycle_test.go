@@ -62,7 +62,7 @@ if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
   first=1
   if [ -f %q ]; then
     while IFS='|' read -r num pdir phead pbase poid pstate; do
-      if [ "$pdir" = "$cwd" ] && [ "$phead" = "$head" ] && [ "$pbase" = "$base" ] && [ "$pstate" = "OPEN" ]; then
+      if [ "$pdir" = "$cwd" ] && [ "$phead" = "$head" ] && { [ -z "$base" ] || [ "$pbase" = "$base" ]; } && [ "$pstate" = "OPEN" ]; then
         if [ "$first" -eq 0 ]; then out="$out,"; fi
         first=0
         out="$out{\"url\":\"https://github.com/example/fleet/pull/$num\",\"state\":\"$pstate\",\"headRefName\":\"$phead\",\"baseRefName\":\"$pbase\",\"headRefOid\":\"$poid\"}"
@@ -1715,6 +1715,166 @@ func TestFleetPartialPushFailureRecoversOnRetry(t *testing.T) {
 				callsBefore, calls, len(readStatefulPRLines(t, prsFile)))
 		}
 	})
+
+	t.Run("lost_response_reserves_same_run_budget_against_next_repo", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		failAfterMarker := filepath.Join(t.TempDir(), "fail-after-create")
+		prsFile, _ := installStatefulGHWithFaults(t, root, "", failAfterMarker)
+		repoA := initGitRepo(t, filepath.Join(root, "a-svc"), map[string]string{"nginx/site.conf": rsWeakNginx})
+		repoB := initGitRepo(t, filepath.Join(root, "b-svc"), map[string]string{"nginx/site.conf": rsWeakNginx})
+		_ = initOriginRemote(t, repoA)
+		_ = initOriginRemote(t, repoB)
+		if err := os.WriteFile(failAfterMarker, []byte("1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		calls := 0
+		rep, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repoA, repoB},
+			StateDir:   stateDir,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries: 1,
+			Runner:     fixAllNginxRunner("same-run-reserve-fixer", &calls, nil),
+			Now:        fixedClock(1),
+		})
+		if err != nil {
+			t.Fatalf("unexpected top-level error: %v", err)
+		}
+		if got := len(readStatefulPRLines(t, prsFile)); got != 1 {
+			t.Fatalf("lost creation response on a-svc must reserve MaxOpenPRs=1 so b-svc does not open PR #2 in same run; got %d PRs", got)
+		}
+		if findRepoCheckpoint(t, rep.Repos, "a-svc").Status != fleet.RepoFailed || findRepoCheckpoint(t, rep.Repos, "b-svc").Status != fleet.RepoBudgetDeferred {
+			t.Fatalf("expected a-svc failed (pending) and b-svc deferred, got %+v", rep.Repos)
+		}
+	})
+
+	t.Run("retargeted_pending_pr_fails_closed_during_reconciliation", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		failAfterMarker := filepath.Join(t.TempDir(), "fail-after-create")
+		prsFile, _ := installStatefulGHWithFaults(t, root, "", failAfterMarker)
+		repo := initGitRepo(t, filepath.Join(root, "r"), map[string]string{"nginx/site.conf": rsWeakNginx})
+		_ = initOriginRemote(t, repo)
+		if err := os.WriteFile(failAfterMarker, []byte("1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		calls := 0
+		opts := fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			Migrate:    true,
+			OpenPRs:    true,
+			MaxRetries: 1,
+			Runner:     fixAllNginxRunner("retarget-pending-fixer", &calls, nil),
+			Now:        fixedClock(1),
+		}
+		rep1, err := fleet.Run(t.Context(), opts)
+		if err != nil || !rep1.HasFailures() {
+			t.Fatalf("pass 1 expected lost-response failure, got err=%v rep=%+v", err, rep1)
+		}
+		// Maintainer retargets the pending PR on GitHub to release before retry runs.
+		setStatefulPRBase(t, prsFile, 1, "release")
+
+		opts.Resume = true
+		opts.Now = fixedClock(2)
+		if _, recErr := fleet.Run(t.Context(), opts); recErr == nil || !strings.Contains(recErr.Error(), "retargeted") {
+			t.Fatalf("expected retargeted pending PR reconciliation to fail closed, got %v", recErr)
+		}
+	})
+
+	t.Run("local_only_migration_preserves_pending_and_closed_pr_metadata", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		failAfterMarker := filepath.Join(t.TempDir(), "fail-after-create")
+		prsFile, _ := installStatefulGHWithFaults(t, root, "", failAfterMarker)
+		repoA := initGitRepo(t, filepath.Join(root, "a-svc"), map[string]string{"nginx/site.conf": rsWeakNginx})
+		repoB := initGitRepo(t, filepath.Join(root, "b-svc"), map[string]string{"nginx/site.conf": rsWeakNginx})
+		_ = initOriginRemote(t, repoA)
+		_ = initOriginRemote(t, repoB)
+
+		calls := 0
+		runner := fixAllNginxRunner("local-preserve-fixer", &calls, nil)
+		// Open PR #1 on a-svc, close it on GitHub, and reconcile it to CLOSED.
+		if rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repoA},
+			StateDir:   stateDir,
+			Migrate:    true,
+			OpenPRs:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(1),
+		}); err != nil || rep1.HasFailures() {
+			t.Fatalf("pass 1 failed: err=%v rep=%+v", err, rep1)
+		}
+		setStatefulPRState(t, prsFile, 1, "CLOSED")
+		// Run repoB with armed lost-response failure (reconciling repoA to CLOSED and leaving repoB PendingCreateSHA).
+		if err := os.WriteFile(failAfterMarker, []byte("1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repoB},
+			StateDir:   stateDir,
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    true,
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(2),
+		}); err != nil {
+			t.Fatalf("pass 2 unexpected error: %v", err)
+		}
+
+		// Local-only migration across both repos MUST preserve repoA's closed PRURL and repoB's PendingCreateSHA.
+		if rep3, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repoA, repoB},
+			StateDir:   stateDir,
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    false,
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(3),
+		}); err != nil || rep3.HasFailures() {
+			t.Fatalf("pass 3 local-only failed: err=%v rep=%+v", err, rep3)
+		}
+		ckpt3, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prA := ckpt3.PRs[fleet.PRKey("a-svc", "w2-tls-proxy")]
+		prB := ckpt3.PRs[fleet.PRKey("b-svc", "w2-tls-proxy")]
+		if prA.Status != fleet.PRStatusClosed || prA.PRURL != "https://github.com/example/fleet/pull/1" {
+			t.Fatalf("local-only run lost closed PRURL on a-svc: %+v", prA)
+		}
+		if prB.PendingCreateSHA == "" {
+			t.Fatalf("local-only run lost PendingCreateSHA on b-svc: %+v", prB)
+		}
+
+		// Reopen PR #1 on GitHub; next --open-prs run must restore PR #1 AND adopt PR #2!
+		setStatefulPRState(t, prsFile, 1, "OPEN")
+		rep4, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repoA, repoB},
+			StateDir:   stateDir,
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 2},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(4),
+		})
+		if err != nil || rep4.HasFailures() {
+			t.Fatalf("pass 4 reconcile failed: err=%v rep=%+v", err, rep4)
+		}
+		if rep4.Summary.OpenedPRs != 2 || len(readStatefulPRLines(t, prsFile)) != 2 {
+			t.Fatalf("expected reopened PR #1 and adopted PR #2 both tracked as opened (total 2), got summary=%+v prs=%v",
+				rep4.Summary, readStatefulPRLines(t, prsFile))
+		}
+	})
 }
 
 func TestFleetRemoteLifecycleAndBaseIntegrityGuards(t *testing.T) {
@@ -1725,7 +1885,7 @@ func TestFleetRemoteLifecycleAndBaseIntegrityGuards(t *testing.T) {
 		repo := initGitRepo(t, filepath.Join(root, "r"), map[string]string{
 			"nginx/site.conf": rsWeakNginx,
 		})
-		_ = initOriginRemote(t, repo)
+		bareOrigin := initOriginRemote(t, repo)
 
 		calls := 0
 		opts := fleet.Options{
@@ -1747,15 +1907,21 @@ func TestFleetRemoteLifecycleAndBaseIntegrityGuards(t *testing.T) {
 		if findRepoCheckpoint(t, rep1.Repos, "r").Status != fleet.RepoBudgetDeferred {
 			t.Fatalf("pass 1 expected deferred after gate PR #1, got %+v", rep1.Repos)
 		}
+		origOriginGate := mustGit(t, bareOrigin, "rev-parse", "refs/heads/pqc/install-gate")
 
-		// Independently commit the workflow onto main WITHOUT merging gate PR #1 (GitHub still says PR #1 OPEN).
-		gateWF := mustGit(t, repo, "show", "refs/heads/pqc/install-gate:.github/workflows/latis-pqc-gate.yml")
-		writeRepoFile(t, repo, ".github/workflows/latis-pqc-gate.yml", gateWF)
+		// Independently commit the EXACT workflow blob bytes (preserving trailing newline) onto main
+		// WITHOUT merging gate PR #1 (GitHub still says PR #1 OPEN).
+		rawWF, wfErr := exec.CommandContext(t.Context(), "git", "-C", repo, "show", "refs/heads/pqc/install-gate:.github/workflows/latis-pqc-gate.yml").Output()
+		if wfErr != nil {
+			t.Fatalf("read exact gate workflow blob: %v", wfErr)
+		}
+		writeRepoFile(t, repo, ".github/workflows/latis-pqc-gate.yml", string(rawWF))
 		mustGit(t, repo, "add", ".github/workflows/latis-pqc-gate.yml")
 		mustGit(t, repo, "commit", "-qm", "independently add gate workflow")
 		mustGit(t, repo, "push", "-q", "origin", "main")
 
-		// Pass 2: gate PR #1 is still OPEN on GitHub, so status MUST remain opened and w2-tls-proxy MUST remain deferred!
+		// Pass 2: gate PR #1 is still OPEN on GitHub, so status MUST remain opened, origin gate SHA
+		// MUST remain unchanged, and w2-tls-proxy MUST remain deferred!
 		opts.Resume = true
 		opts.Now = fixedClock(2)
 		rep2, err := fleet.Run(t.Context(), opts)
@@ -1766,8 +1932,64 @@ func TestFleetRemoteLifecycleAndBaseIntegrityGuards(t *testing.T) {
 			t.Fatalf("open gate PR must still consume MaxOpenPRs=1 when workflow landed independently, got summary=%+v prs=%v",
 				rep2.Summary, readStatefulPRLines(t, prsFile))
 		}
+		if gotOriginGate := mustGit(t, bareOrigin, "rev-parse", "refs/heads/pqc/install-gate"); gotOriginGate != origOriginGate {
+			t.Fatalf("origin gate branch unexpectedly modified: got %s want %s", gotOriginGate, origOriginGate)
+		}
 		if findRepoCheckpoint(t, rep2.Repos, "r").Status != fleet.RepoBudgetDeferred {
 			t.Fatalf("expected w2-tls-proxy deferred while gate PR #1 remains open, got %+v", rep2.Repos)
+		}
+	})
+
+	t.Run("unpublished_local_gate_merge_preserves_open_gate_receipt", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		prsFile, _ := installStatefulGH(t, root)
+		repo := initGitRepo(t, filepath.Join(root, "r"), map[string]string{
+			"nginx/site.conf": rsWeakNginx,
+		})
+		_ = initOriginRemote(t, repo)
+
+		calls := 0
+		runner := fixAllNginxRunner("unpub-gate-merge-fixer", &calls, nil)
+		// Pass 1 opens gate PR #1 under MaxOpenPRs=1.
+		if rep1, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{repo},
+			StateDir:    stateDir,
+			Migrate:     true,
+			InstallGate: true,
+			OpenPRs:     true,
+			Budget:      fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries:  1,
+			Runner:      runner,
+			Now:         fixedClock(1),
+		}); err != nil || rep1.HasFailures() {
+			t.Fatalf("pass 1 failed: err=%v rep=%+v", err, rep1)
+		}
+
+		// Merge pqc/install-gate into LOCAL main WITHOUT pushing to origin (GitHub PR #1 is still OPEN!).
+		mustGit(t, repo, "merge", "-q", "--no-ff", "-m", "local unpublished merge of gate", "pqc/install-gate")
+
+		// Pass 2: local-only --install-gate MUST NOT mark gate PR #1 as merged.
+		if rep2, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{repo},
+			StateDir:    stateDir,
+			Resume:      true,
+			Migrate:     true,
+			InstallGate: true,
+			OpenPRs:     false,
+			MaxRetries:  1,
+			Runner:      runner,
+			Now:         fixedClock(2),
+		}); err != nil || rep2.HasFailures() {
+			t.Fatalf("pass 2 local-only failed: err=%v rep=%+v", err, rep2)
+		}
+		ckpt2, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gatePR := ckpt2.PRs[fleet.PRKey("r", "install-gate")]
+		if gatePR.Status != fleet.PRStatusOpened || ckpt2.CountOpenedPRs() != 1 || len(readStatefulPRLines(t, prsFile)) != 1 {
+			t.Fatalf("unpublished local gate merge must keep gate PR opened, got %+v count=%d", gatePR, ckpt2.CountOpenedPRs())
 		}
 	})
 
@@ -1847,6 +2069,23 @@ func TestFleetRemoteLifecycleAndBaseIntegrityGuards(t *testing.T) {
 			Now:        fixedClock(4),
 		}); openErr == nil {
 			t.Fatal("expected switching --base with --open-prs while PR is open to fail closed")
+		}
+
+		// Returning to --base main WITH --open-prs MUST succeed because the preserved open PR targets main!
+		rep5, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:  []string{repo},
+			StateDir:   stateDir,
+			BaseBranch: "main",
+			Resume:     true,
+			Migrate:    true,
+			OpenPRs:    true,
+			Budget:     fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries: 1,
+			Runner:     runner,
+			Now:        fixedClock(5),
+		})
+		if err != nil || rep5.HasFailures() {
+			t.Fatalf("returning to original --base main with --open-prs should succeed, got err=%v rep=%+v", err, rep5)
 		}
 	})
 
@@ -2043,6 +2282,31 @@ func TestFleetRemoteLifecycleAndBaseIntegrityGuards(t *testing.T) {
 		mu.Unlock()
 		if len(modelsCopy) < 2 || modelsCopy[0] != "model-alpha" || modelsCopy[len(modelsCopy)-1] != "model-beta" {
 			t.Fatalf("expected both model-alpha and model-beta invoked, got %v", modelsCopy)
+		}
+
+		// Embedded userinfo credentials in endpoint URLs must be stripped from ChallengerIdentity.
+		r1, err := migrate.NewBYOKRunner(migrate.BYOKConfig{
+			Provider: "openai",
+			BaseURL:  "https://alice:secret1@gateway.example.invalid/v1",
+			APIKey:   "sk-1",
+			Model:    "model-alpha",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r2, err := migrate.NewBYOKRunner(migrate.BYOKConfig{
+			Provider: "openai",
+			BaseURL:  "https://bob:secret2@gateway.example.invalid/v1",
+			APIKey:   "sk-2",
+			Model:    "model-alpha",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id1 := migrate.ChallengerIdentity(r1, migrate.Options{Challenger: "byok"})
+		id2 := migrate.ChallengerIdentity(r2, migrate.Options{Challenger: "byok"})
+		if id1 != id2 || strings.Contains(id1, "secret") || strings.Contains(id1, "alice") {
+			t.Fatalf("ChallengerIdentity must strip URL credentials and stay stable across credential rotation: id1=%q id2=%q", id1, id2)
 		}
 	})
 

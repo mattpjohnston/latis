@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"slices"
@@ -152,12 +153,25 @@ func ChallengerIdentity(r AgentRunner, opts Options) string {
 		switch typed := r.(type) {
 		case *BYOKRunner:
 			fmt.Fprintf(&b, "byok_provider=%s\x00byok_model=%s\x00byok_base_url=%s\x00",
-				typed.cfg.Provider, typed.cfg.Model, typed.cfg.BaseURL)
+				typed.cfg.Provider, typed.cfg.Model, sanitizeURLForIdentity(typed.cfg.BaseURL))
 		case *CLIRunner:
 			fmt.Fprintf(&b, "cli_adapter=%s\x00cli_bin=%s\x00", typed.adapter, typed.binPath)
 		}
 	}
 	return b.String()
+}
+
+func sanitizeURLForIdentity(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	u.User = nil
+	return u.String()
 }
 
 // CLIRunner invokes an installed local coding-agent CLI directly with explicit argument slices.

@@ -285,12 +285,13 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 
 	// Reject colliding repo IDs targeting a different repository path while an existing PR
 	// for that repo ID is still opened. When --open-prs is active, also reject switching
-	// repo base branch while PRs remain open so remote PR branches are never clobbered.
+	// repo base branch while PRs remain open (validated against each opened PR's root base,
+	// not the latest local-only repo checkpoint base).
 	for _, tgt := range targets {
-		stackedBranches := make(map[string]bool)
+		prByBranch := make(map[string]TrackedPR)
 		for _, other := range ckpt.PRs {
 			if other.RepoID == tgt.ID && other.Branch != "" {
-				stackedBranches[other.Branch] = true
+				prByBranch[other.Branch] = other
 			}
 		}
 		for _, pr := range ckpt.PRs {
@@ -301,11 +302,16 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 				return nil, fmt.Errorf("repo id %q (%s) conflicts with already-opened PR %q tracked for different repo path %q; assign distinct repo IDs in a manifest or use a separate --state-dir", tgt.ID, tgt.Path, pr.Key, pr.RepoPath)
 			}
 			if opts.Migrate && opts.OpenPRs && !opts.DryRun {
-				if priorRC, ok := priorRepos[tgt.ID]; ok && priorRC.BaseBranch != "" && priorRC.BaseBranch != tgt.BaseBranch {
-					return nil, fmt.Errorf("repo %q has already-opened PR %q targeting base %q (cannot switch --base to %q while PRs remain open under --open-prs; close/merge open PRs or use a separate --state-dir)", tgt.ID, pr.Key, priorRC.BaseBranch, tgt.BaseBranch)
+				rootBase := pr.BaseBranch
+				for steps := 0; steps < len(prByBranch) && rootBase != ""; steps++ {
+					parent, ok := prByBranch[rootBase]
+					if !ok || parent.BaseBranch == "" || parent.BaseBranch == rootBase {
+						break
+					}
+					rootBase = parent.BaseBranch
 				}
-				if pr.BaseBranch != "" && !stackedBranches[pr.BaseBranch] && pr.BaseBranch != tgt.BaseBranch {
-					return nil, fmt.Errorf("repo %q has already-opened PR %q targeting base %q (cannot switch --base to %q while PRs remain open under --open-prs; close/merge open PRs or use a separate --state-dir)", tgt.ID, pr.Key, pr.BaseBranch, tgt.BaseBranch)
+				if rootBase != "" && rootBase != tgt.BaseBranch {
+					return nil, fmt.Errorf("repo %q has already-opened PR %q targeting base %q (cannot switch --base to %q while PRs remain open under --open-prs; close/merge open PRs or use a separate --state-dir)", tgt.ID, pr.Key, rootBase, tgt.BaseBranch)
 				}
 			}
 		}
@@ -1272,16 +1278,21 @@ func reconcileRemotePRStates(
 		}
 
 		// Reconcile pending PR creations where git push succeeded before gh pr create failed/timed out.
+		// Query by head without filtering by base so retargeted open PRs cannot escape detection.
 		if pendingSHA := strings.TrimSpace(pr.PendingCreateSHA); pendingSHA != "" {
-			openList, listErr := queryOpenPRsForBranch(ctx, workDir, pr.Branch, pr.BaseBranch)
+			openList, listErr := queryOpenPRsForBranch(ctx, workDir, pr.Branch)
 			if listErr != nil {
 				return fmt.Errorf("reconcile pending PR creation for %s (%s -> %s): %w", key, pr.Branch, pr.BaseBranch, listErr)
 			}
 			var matched *remotePRView
 			for i := range openList {
 				cand := &openList[i]
-				if cand.HeadRefName != pr.Branch || cand.BaseRefName != pr.BaseBranch {
+				if cand.HeadRefName != pr.Branch {
 					continue
+				}
+				if pr.BaseBranch != "" && cand.BaseRefName != pr.BaseBranch {
+					return fmt.Errorf("reconcile pending PR %s: remote open PR %s for %s targets base %q (expected %q; PR retargeted on GitHub)",
+						key, cand.URL, pr.Branch, cand.BaseRefName, pr.BaseBranch)
 				}
 				if strings.TrimSpace(cand.HeadRefOid) == pendingSHA {
 					matched = cand
@@ -1304,8 +1315,12 @@ func reconcileRemotePRStates(
 				changed = true
 				continue
 			}
-			// No open PR was created for pendingSHA yet; if previous receipt was closed with an old URL,
-			// still verify it wasn't reopened before retrying creation.
+			// Confirmed no open PR was created for pendingSHA on GitHub: release the pending
+			// budget reservation while keeping OriginCommitSHA so retry can lease-update safely.
+			pr.PendingCreateSHA = ""
+			pr.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
+			ckpt.PRs[key] = pr
+			changed = true
 			if pr.Status != PRStatusClosed || strings.TrimSpace(pr.PRURL) == "" {
 				continue
 			}
@@ -1381,10 +1396,9 @@ func queryRemotePRView(ctx context.Context, workDir, prURL string) (remotePRView
 	return payload, nil
 }
 
-func queryOpenPRsForBranch(ctx context.Context, workDir, headBranch, baseBranch string) ([]remotePRView, error) {
+func queryOpenPRsForBranch(ctx context.Context, workDir, headBranch string) ([]remotePRView, error) {
 	cmd := exec.CommandContext(ctx, "gh", "pr", "list",
 		"--head", headBranch,
-		"--base", baseBranch,
 		"--state", "open",
 		"--json", "url,state,headRefName,baseRefName,headRefOid",
 	)
@@ -1655,7 +1669,7 @@ func executeBudgetedRepoMigration(
 			(prevGate.BaseBranch == "" || prevGate.BaseBranch == tgt.BaseBranch)
 		gateUpdateInPlace := gateSameRepoBranch && prevGate.Status == PRStatusOpened
 		if opts.OpenPRs && opts.Budget.MaxOpenPRs > 0 {
-			if !gateUpdateInPlace && (ckpt.CountOpenedPRs() >= opts.Budget.MaxOpenPRs || ckpt.Usage.PRsOpened >= opts.Budget.MaxOpenPRs) {
+			if !gateUpdateInPlace && (ckpt.CountActiveBudgetPRs() >= opts.Budget.MaxOpenPRs || ckpt.Usage.PRsOpened >= opts.Budget.MaxOpenPRs) {
 				return nil, RepoBudgetDeferred, false, "", nil
 			}
 		}
@@ -1719,21 +1733,36 @@ func executeBudgetedRepoMigration(
 			(prevGate.BaseBranch == "" || prevGate.BaseBranch == tgt.BaseBranch)
 		gateStatus := PRStatusLocalBranch
 		gateOriginCommitSHA := ""
+		gatePendingCreateSHA := ""
+		gatePRURL := gateRep.InstallGatePRURL
 		switch {
 		case gateSatisfiedOnBase:
 			// Gate workflow is already present on tgt.BaseBranch (nothing committed):
 			// never push tgt.BaseBranch onto gateBranch. Only mark an existing opened gate PR
-			// as merged when its commit was actually merged into tgt.BaseBranch; if the workflow
-			// landed independently while GitHub still reports the gate PR as OPEN, preserve
-			// PRStatusOpened so cumulative --max-open-prs accounting stays accurate.
-			if gatePreservedOpened && (prevGate.CommitSHA == "" || !gitIsCommitAncestor(ctx, tgt.Path, prevGate.CommitSHA, gateBaseSHA)) {
-				gateStatus = PRStatusOpened
-				gateCommitSHA = prevGate.CommitSHA
-				gateOriginCommitSHA = prevGate.OriginCommitSHA
+			// as merged when --open-prs is active AND its commit is confirmed merged on origin
+			// (with its remote branch removed) rather than an unpublished local merge or
+			// independently-landed workflow while GitHub still reports the gate PR OPEN.
+			if gatePreservedOpened {
+				mergedOnOrigin := opts.OpenPRs && prevGate.CommitSHA != "" &&
+					gitIsCommitAncestor(ctx, tgt.Path, prevGate.CommitSHA, gateBaseSHA)
+				if mergedOnOrigin && gitHasOriginRemote(ctx, tgt.Path) {
+					originBaseSHA, baseExists, baseErr := gitLSRemoteOriginBranch(ctx, tgt.Path, tgt.BaseBranch)
+					_, remoteGateExists, gateLSErr := gitLSRemoteOriginBranch(ctx, tgt.Path, gateBranch)
+					mergedOnOrigin = baseErr == nil && baseExists &&
+						gitIsCommitAncestor(ctx, tgt.Path, prevGate.CommitSHA, originBaseSHA) &&
+						gateLSErr == nil && !remoteGateExists
+				}
+				if mergedOnOrigin {
+					gateStatus = PRStatusMerged
+				} else {
+					gateStatus = PRStatusOpened
+					gateCommitSHA = prevGate.CommitSHA
+					gateOriginCommitSHA = prevGate.OriginCommitSHA
+				}
 			} else {
 				gateStatus = PRStatusMerged
 			}
-		case strings.TrimSpace(gateRep.InstallGatePRURL) != "":
+		case strings.TrimSpace(gatePRURL) != "":
 			gateStatus = PRStatusOpened
 			gateOriginCommitSHA = gateCommitSHA
 		case gatePreservedOpened:
@@ -1746,28 +1775,42 @@ func executeBudgetedRepoMigration(
 			gateCommitSHA = syncedSHA
 			gateOriginCommitSHA = syncedOriginSHA
 		}
+		if !opts.OpenPRs && gateExisted {
+			if strings.TrimSpace(prevGate.PendingCreateSHA) != "" {
+				gatePendingCreateSHA = prevGate.PendingCreateSHA
+				gateOriginCommitSHA = prevGate.OriginCommitSHA
+			}
+			if prevGate.Status == PRStatusClosed && strings.TrimSpace(prevGate.PRURL) != "" && gateStatus == PRStatusLocalBranch {
+				gateStatus = PRStatusClosed
+				gatePRURL = prevGate.PRURL
+				if gateOriginCommitSHA == "" {
+					gateOriginCommitSHA = prevGate.OriginCommitSHA
+				}
+			}
+		}
 		// Preserve an already-opened gate PR targeting a different base/head during local-only
 		// migration runs so cumulative --max-open-prs accounting never loses a live open PR.
 		if !gateConflictsOpened {
 			gateTreeSHA := gitRevParse(ctx, tgt.Path, "refs/heads/"+gateBranch+"^{tree}")
 			gateInputs := curMigKey
 			newlyOpened, upErr := ckpt.UpsertPR(TrackedPR{
-				RepoID:          tgt.ID,
-				RepoPath:        tgt.Path,
-				Policy:          tgt.Policy,
-				Pack:            wantPack,
-				BaseCommitSHA:   headSHA,
-				StepID:          installGateStepIDForPack(wantPack),
-				Wave:            0,
-				Branch:          gateBranch,
-				BaseBranch:      tgt.BaseBranch,
-				CommitSHA:       gateCommitSHA,
-				OriginCommitSHA: gateOriginCommitSHA,
-				VerifiedTreeSHA: gateTreeSHA,
-				VerifiedInputs:  &gateInputs,
-				PRURL:           gateRep.InstallGatePRURL,
-				Status:          gateStatus,
-				UpdatedAt:       nowFn().UTC().Format(time.RFC3339),
+				RepoID:           tgt.ID,
+				RepoPath:         tgt.Path,
+				Policy:           tgt.Policy,
+				Pack:             wantPack,
+				BaseCommitSHA:    headSHA,
+				StepID:           installGateStepIDForPack(wantPack),
+				Wave:             0,
+				Branch:           gateBranch,
+				BaseBranch:       tgt.BaseBranch,
+				CommitSHA:        gateCommitSHA,
+				OriginCommitSHA:  gateOriginCommitSHA,
+				PendingCreateSHA: gatePendingCreateSHA,
+				VerifiedTreeSHA:  gateTreeSHA,
+				VerifiedInputs:   &gateInputs,
+				PRURL:            gatePRURL,
+				Status:           gateStatus,
+				UpdatedAt:        nowFn().UTC().Format(time.RFC3339),
 			})
 			if upErr != nil {
 				partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
@@ -1847,7 +1890,7 @@ func executeBudgetedRepoMigration(
 
 		// Check cumulative and per-run open PR budgets strictly when --open-prs is active.
 		if opts.OpenPRs && !opts.DryRun && opts.Budget.MaxOpenPRs > 0 {
-			if !stepUpdateInPlace && (ckpt.CountOpenedPRs() >= opts.Budget.MaxOpenPRs || ckpt.Usage.PRsOpened >= opts.Budget.MaxOpenPRs) {
+			if !stepUpdateInPlace && (ckpt.CountActiveBudgetPRs() >= opts.Budget.MaxOpenPRs || ckpt.Usage.PRsOpened >= opts.Budget.MaxOpenPRs) {
 				deferredAny = true
 				break
 			}
@@ -1932,7 +1975,9 @@ func executeBudgetedRepoMigration(
 					(prev.BaseBranch == "" || prev.BaseBranch == sr.BaseBranch)
 				prStatus := PRStatusLocalBranch
 				originCommitSHA := ""
-				if strings.TrimSpace(sr.PRURL) != "" {
+				pendingCreateSHA := ""
+				prURL := sr.PRURL
+				if strings.TrimSpace(prURL) != "" {
 					prStatus = PRStatusOpened
 					originCommitSHA = sr.CommitSHA
 				} else if alreadyOpened {
@@ -1948,6 +1993,21 @@ func executeBudgetedRepoMigration(
 					sr.CommitSHA = syncedSHA
 					originCommitSHA = syncedOriginSHA
 				}
+				// Local-only runs must never erase unreconciled remote lifecycle metadata
+				// (pending PR creations or closed remote PR URLs that may be reopened on GitHub).
+				if !opts.OpenPRs && existed {
+					if strings.TrimSpace(prev.PendingCreateSHA) != "" {
+						pendingCreateSHA = prev.PendingCreateSHA
+						originCommitSHA = prev.OriginCommitSHA
+					}
+					if prev.Status == PRStatusClosed && strings.TrimSpace(prev.PRURL) != "" && prStatus == PRStatusLocalBranch {
+						prStatus = PRStatusClosed
+						prURL = prev.PRURL
+						if originCommitSHA == "" {
+							originCommitSHA = prev.OriginCommitSHA
+						}
+					}
+				}
 				stepReports = append(stepReports, sr)
 				if prevCommitSHA == "" || sr.CommitSHA != prevCommitSHA {
 					evictDownstreamVerified(orderedSteps, verifiedIDs, sr.ID, sr.Branch)
@@ -1959,23 +2019,24 @@ func executeBudgetedRepoMigration(
 				if !preserveConflictingOpened {
 					stepInputs := curMigKey
 					newlyOpened, upErr := ckpt.UpsertPR(TrackedPR{
-						RepoID:          tgt.ID,
-						RepoPath:        tgt.Path,
-						Policy:          tgt.Policy,
-						Pack:            wantPack,
-						BaseCommitSHA:   headSHA,
-						StepID:          sr.ID,
-						Wave:            sr.Wave,
-						Branch:          sr.Branch,
-						BaseBranch:      sr.BaseBranch,
-						CommitSHA:       sr.CommitSHA,
-						OriginCommitSHA: originCommitSHA,
-						VerifiedTreeSHA: sr.VerifiedTreeSHA,
-						StepScopeDigest: stepDigests[sr.ID],
-						VerifiedInputs:  &stepInputs,
-						PRURL:           sr.PRURL,
-						Status:          prStatus,
-						UpdatedAt:       nowFn().UTC().Format(time.RFC3339),
+						RepoID:           tgt.ID,
+						RepoPath:         tgt.Path,
+						Policy:           tgt.Policy,
+						Pack:             wantPack,
+						BaseCommitSHA:    headSHA,
+						StepID:           sr.ID,
+						Wave:             sr.Wave,
+						Branch:           sr.Branch,
+						BaseBranch:       sr.BaseBranch,
+						CommitSHA:        sr.CommitSHA,
+						OriginCommitSHA:  originCommitSHA,
+						PendingCreateSHA: pendingCreateSHA,
+						VerifiedTreeSHA:  sr.VerifiedTreeSHA,
+						StepScopeDigest:  stepDigests[sr.ID],
+						VerifiedInputs:   &stepInputs,
+						PRURL:            prURL,
+						Status:           prStatus,
+						UpdatedAt:        nowFn().UTC().Format(time.RFC3339),
 					})
 					if upErr != nil {
 						partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
@@ -2298,14 +2359,14 @@ func gitHasOriginRemote(ctx context.Context, repoRoot string) bool {
 	return gitutil.Command(ctx, repoRoot, "remote", "get-url", "origin").Run() == nil
 }
 
-func gitLSRemoteBranch(ctx context.Context, repoRoot, remote, branch string) (string, bool, error) {
+func gitLSRemoteOriginBranch(ctx context.Context, repoRoot, branch string) (string, bool, error) {
 	if err := validateBranchName(branch); err != nil {
 		return "", false, err
 	}
 	ref := "refs/heads/" + branch
-	out, err := gitutil.Command(ctx, repoRoot, "ls-remote", "--heads", remote, ref).CombinedOutput()
+	out, err := gitutil.Command(ctx, repoRoot, "ls-remote", "--heads", "origin", ref).CombinedOutput()
 	if err != nil {
-		return "", false, fmt.Errorf("git ls-remote %s %s: %w (%s)", remote, ref, err, strings.TrimSpace(string(out)))
+		return "", false, fmt.Errorf("git ls-remote origin %s: %w (%s)", ref, err, strings.TrimSpace(string(out)))
 	}
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		fields := strings.Fields(line)
@@ -2559,7 +2620,7 @@ func gitOriginBranchMatchesCommit(ctx context.Context, repoRoot, branch, wantCom
 	if strings.TrimSpace(wantCommitSHA) == "" {
 		return false
 	}
-	originSHA, exists, err := gitLSRemoteBranch(ctx, repoRoot, "origin", branch)
+	originSHA, exists, err := gitLSRemoteOriginBranch(ctx, repoRoot, branch)
 	return err == nil && exists && originSHA == strings.TrimSpace(wantCommitSHA)
 }
 
@@ -2730,6 +2791,7 @@ func persistPendingPushedPR(
 		prURL = prev.PRURL
 	}
 	cleanPushed := strings.TrimSpace(pushedSHA)
+	hadPending := existed && (prev.Status == PRStatusOpened || strings.TrimSpace(prev.PendingCreateSHA) != "")
 	if _, err := ckpt.UpsertPR(TrackedPR{
 		RepoID:           tgt.ID,
 		RepoPath:         tgt.Path,
@@ -2750,6 +2812,12 @@ func persistPendingPushedPR(
 		Status:           status,
 		UpdatedAt:        nowFn().UTC().Format(time.RFC3339),
 	}); err == nil {
+		// Reserve a per-run budget slot for ambiguous creations (where GitHub may have
+		// created the PR before the response dropped) so later repos in the same run
+		// cannot exceed --max-open-prs.
+		if !hadPending && (ckpt.Budget.MaxOpenPRs == 0 || ckpt.Usage.PRsOpened < ckpt.Budget.MaxOpenPRs) {
+			ckpt.Usage.PRsOpened++
+		}
 		ckpt.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 		_ = ckpt.Save(absStateDir)
 	}
@@ -2815,7 +2883,7 @@ func syncAlreadyOpenedBranchWithOrigin(
 		return "", "", fmt.Errorf("refusing to push already-opened branch %q to origin without a recorded origin commit SHA (lease unavailable)", branch)
 	}
 
-	originSHA, exists, lsErr := gitLSRemoteBranch(ctx, repoRoot, "origin", branch)
+	originSHA, exists, lsErr := gitLSRemoteOriginBranch(ctx, repoRoot, branch)
 	if lsErr != nil {
 		return "", "", fmt.Errorf("inspect origin/%s before updating opened PR: %w", branch, lsErr)
 	}
@@ -2836,7 +2904,7 @@ func syncAlreadyOpenedBranchWithOrigin(
 	if localBaseSHA == "" {
 		return "", "", fmt.Errorf("refusing to update origin/%s: local base branch %s missing", branch, baseBranch)
 	}
-	originBaseSHA, baseExists, baseLSErr := gitLSRemoteBranch(ctx, repoRoot, "origin", baseBranch)
+	originBaseSHA, baseExists, baseLSErr := gitLSRemoteOriginBranch(ctx, repoRoot, baseBranch)
 	if baseLSErr != nil {
 		return "", "", fmt.Errorf("inspect origin/%s before updating opened PR %s: %w", baseBranch, branch, baseLSErr)
 	}

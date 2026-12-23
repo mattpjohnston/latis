@@ -723,6 +723,22 @@ func (c *Checkpoint) CountOpenedPRs() int {
 	return n
 }
 
+// CountActiveBudgetPRs returns the number of tracked PRs currently occupying --max-open-prs
+// capacity: both confirmed PRStatusOpened PRs and ambiguous PendingCreateSHA creations awaiting
+// remote reconciliation.
+func (c *Checkpoint) CountActiveBudgetPRs() int {
+	if c == nil {
+		return 0
+	}
+	n := 0
+	for _, pr := range c.PRs {
+		if pr.Status == PRStatusOpened || strings.TrimSpace(pr.PendingCreateSHA) != "" {
+			n++
+		}
+	}
+	return n
+}
+
 // SortedRepos returns all repository checkpoints in deterministic RepoID order.
 func (c *Checkpoint) SortedRepos() []RepoCheckpoint {
 	if c == nil || len(c.Repos) == 0 {
