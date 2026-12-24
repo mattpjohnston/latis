@@ -1,0 +1,33 @@
+name: Deep Verify
+
+on:
+  schedule:
+    - cron: "23 4 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GRAMMAR_TAGS: "grammar_subset,grammar_subset_python,grammar_subset_java,grammar_subset_kotlin,grammar_subset_rust,grammar_subset_javascript,grammar_subset_typescript,grammar_subset_tsx,grammar_subset_hcl"
+
+jobs:
+  deep-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.5'
+          cache: true
+          cache-dependency-path: go.sum
+      - name: Verify Go modules
+        run: go mod verify
+      - name: Run full race test suite
+        run: go test -tags="$GRAMMAR_TAGS" -race -count=1 ./...
+      - name: Run targeted security-invariant mutation tests
+        run: ./scripts/mutate
+      - name: Run bounded fuzz smoke sweep
+        env:
+          GOFLAGS: -tags=grammar_subset,grammar_subset_python,grammar_subset_java,grammar_subset_kotlin,grammar_subset_rust,grammar_subset_javascript,grammar_subset_typescript,grammar_subset_tsx,grammar_subset_hcl
+        run: FUZZTIME=2s ./scripts/fuzz
