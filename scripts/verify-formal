@@ -3,7 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-SPEC="${REPO_ROOT}/formal/policy_invariants.smt2"
+SPEC="${LATIS_FORMAL_SPEC:-${REPO_ROOT}/formal/policy_invariants.smt2}"
+INVENTORY="${LATIS_FORMAL_INVENTORY:-${REPO_ROOT}/formal/obligations.tsv}"
 
 if ! command -v z3 >/dev/null 2>&1; then
   echo "error: z3 not found in PATH; install Z3 to run formal invariant verification" >&2
@@ -15,9 +16,81 @@ if [[ ! -f "${SPEC}" ]]; then
   exit 1
 fi
 
-expected_checks="$(grep -E '^[[:space:]]*\(check-sat\)[[:space:]]*$' "${SPEC}" | wc -l | tr -d '[:space:]')"
-if [[ "${expected_checks}" -eq 0 ]]; then
-  echo "error: no (check-sat) obligations found in ${SPEC}" >&2
+if [[ ! -f "${INVENTORY}" ]]; then
+  echo "error: formal obligation inventory not found at ${INVENTORY}" >&2
+  exit 1
+fi
+
+declare -a inv_ids=()
+declare -a inv_kinds=()
+declare -a inv_expected=()
+declare -A seen_ids=()
+
+prop_count=0
+excl_count=0
+ctx_count=0
+row_num=0
+
+while IFS=$'\t' read -r oid kind expected owner_src owner_test extra || [[ -n "${oid:-}" ]]; do
+  [[ -z "${oid:-}" ]] && continue
+  row_num=$((row_num + 1))
+  if [[ "${row_num}" -eq 1 && "${oid}" == "id" ]]; then
+    continue
+  fi
+  if [[ -n "${extra:-}" ]]; then
+    echo "error: inventory row ${row_num} has unexpected extra column" >&2
+    exit 1
+  fi
+  if [[ -z "${kind:-}" || -z "${expected:-}" || -z "${owner_src:-}" || -z "${owner_test:-}" ]]; then
+    echo "error: inventory row ${row_num} (${oid}) is missing required fields" >&2
+    exit 1
+  fi
+  if [[ -n "${seen_ids[${oid}]:-}" ]]; then
+    echo "error: duplicate obligation id '${oid}' in ${INVENTORY}" >&2
+    exit 1
+  fi
+  case "${kind}" in
+    property)
+      if [[ "${expected}" != "unsat" ]]; then
+        echo "error: property obligation '${oid}' must expect 'unsat', got '${expected}'" >&2
+        exit 1
+      fi
+      prop_count=$((prop_count + 1))
+      ;;
+    exclusion)
+      if [[ "${expected}" != "unsat" ]]; then
+        echo "error: exclusion obligation '${oid}' must expect 'unsat', got '${expected}'" >&2
+        exit 1
+      fi
+      excl_count=$((excl_count + 1))
+      ;;
+    context)
+      if [[ "${expected}" != "sat" ]]; then
+        echo "error: context obligation '${oid}' must expect 'sat', got '${expected}'" >&2
+        exit 1
+      fi
+      ctx_count=$((ctx_count + 1))
+      ;;
+    *)
+      echo "error: invalid obligation kind '${kind}' for '${oid}' (valid: property, exclusion, context)" >&2
+      exit 1
+      ;;
+  esac
+  seen_ids["${oid}"]=1
+  inv_ids+=("${oid}")
+  inv_kinds+=("${kind}")
+  inv_expected+=("${expected}")
+done < "${INVENTORY}"
+
+inv_total="${#inv_ids[@]}"
+if [[ "${inv_total}" -eq 0 ]]; then
+  echo "error: no obligations found in ${INVENTORY}" >&2
+  exit 1
+fi
+
+spec_checks="$(grep -E '^[[:space:]]*\(check-sat\)[[:space:]]*$' "${SPEC}" | wc -l | tr -d '[:space:]')"
+if [[ "${spec_checks}" -ne "${inv_total}" ]]; then
+  echo "error: (check-sat) count (${spec_checks}) does not match obligation inventory (${inv_total})" >&2
   exit 1
 fi
 
@@ -32,19 +105,46 @@ if [[ "${z3_status}" -ne 0 ]]; then
   exit 1
 fi
 
-line_num=0
-while IFS= read -r line; do
+idx=0
+expecting_marker=1
+current_id=""
+while IFS= read -r raw_line; do
+  line="${raw_line%$'\r'}"
   [[ -z "${line}" ]] && continue
-  line_num=$((line_num + 1))
-  if [[ "${line}" != "unsat" ]]; then
-    echo "error: proof obligation #${line_num} failed: expected 'unsat', got '${line}'" >&2
-    exit 1
+  if [[ "${expecting_marker}" -eq 1 ]]; then
+    if [[ "${idx}" -ge "${inv_total}" ]]; then
+      echo "error: unexpected extra Z3 output after ${inv_total} obligations: '${line}'" >&2
+      exit 1
+    fi
+    clean_marker="${line#\"}"
+    clean_marker="${clean_marker%\"}"
+    want_id="${inv_ids[${idx}]}"
+    if [[ "${clean_marker}" != "OBLIGATION:${want_id}" ]]; then
+      echo "error: obligation marker mismatch at index $((idx + 1)): expected 'OBLIGATION:${want_id}', got '${line}'" >&2
+      exit 1
+    fi
+    current_id="${want_id}"
+    expecting_marker=0
+  else
+    want_verdict="${inv_expected[${idx}]}"
+    if [[ "${line}" != "${want_verdict}" ]]; then
+      echo "error: obligation '${current_id}' (${inv_kinds[${idx}]}) failed: expected '${want_verdict}', got '${line}'" >&2
+      exit 1
+    fi
+    idx=$((idx + 1))
+    expecting_marker=1
+    current_id=""
   fi
 done <<< "${output}"
 
-if [[ "${line_num}" -ne "${expected_checks}" ]]; then
-  echo "error: expected ${expected_checks} proof results, got ${line_num}" >&2
+if [[ "${expecting_marker}" -eq 0 ]]; then
+  echo "error: missing verdict for obligation '${current_id}'" >&2
   exit 1
 fi
 
-echo "verify-formal: PASS (${line_num}/${expected_checks} Z3 proof obligations unsat)"
+if [[ "${idx}" -ne "${inv_total}" ]]; then
+  echo "error: expected ${inv_total} named obligation results, got ${idx}" >&2
+  exit 1
+fi
+
+echo "verify-formal: PASS (${idx}/${inv_total} named Z3 obligations verified: ${prop_count} property unsat, ${excl_count} exclusion unsat, ${ctx_count} context sat)"

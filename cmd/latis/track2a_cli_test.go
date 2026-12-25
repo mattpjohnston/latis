@@ -87,6 +87,8 @@ func TestCLITrack2AVerifyStepEventsMCPAndHooks(t *testing.T) {
 	if len(evLines) < 2 {
 		t.Fatalf("expected NDJSON events on stderr, got %q", stderr.String())
 	}
+	var firstRunID string
+	sawComplete := false
 	for _, line := range evLines {
 		var ev map[string]any
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
@@ -95,6 +97,24 @@ func TestCLITrack2AVerifyStepEventsMCPAndHooks(t *testing.T) {
 		if ev["schema"] != "latis-event/v1" {
 			t.Fatalf("unexpected event schema: %+v", ev)
 		}
+		rid, _ := ev["run_id"].(string)
+		if rid == "" {
+			t.Fatalf("expected non-empty run_id in NDJSON event: %+v", ev)
+		}
+		if firstRunID == "" {
+			firstRunID = rid
+		} else if rid != firstRunID {
+			t.Fatalf("inconsistent run_id across NDJSON stream: got %q, want %q", rid, firstRunID)
+		}
+		if ev["event"] == "run_completed" {
+			payload, _ := ev["payload"].(map[string]any)
+			if payload["stream_complete"] == true {
+				sawComplete = true
+			}
+		}
+	}
+	if !sawComplete {
+		t.Fatalf("expected run_completed stream_complete=true, got:\n%s", stderr.String())
 	}
 
 	// 5. latis mcp over real stdin/stdout pipes.
@@ -198,6 +218,9 @@ func assertPureNDJSONError(t *testing.T, stderr string, wantErrSubstr string) {
 		if ev["schema"] != "latis-event/v1" {
 			t.Fatalf("unexpected event schema %q in line %q", ev["schema"], line)
 		}
+		if rid, _ := ev["run_id"].(string); rid == "" {
+			t.Fatalf("expected non-empty run_id in NDJSON error event: %s", line)
+		}
 		if ev["event"] == "run_completed" {
 			payload, _ := ev["payload"].(map[string]any)
 			switch payload["status"] {
@@ -205,7 +228,7 @@ func assertPureNDJSONError(t *testing.T, stderr string, wantErrSubstr string) {
 				sawOKCompleted = true
 			case "error":
 				errText, _ := payload["error"].(string)
-				if errText != "" && (wantErrSubstr == "" || strings.Contains(errText, wantErrSubstr)) {
+				if errText != "" && payload["stream_complete"] == true && (wantErrSubstr == "" || strings.Contains(errText, wantErrSubstr)) {
 					sawErrCompleted = true
 				}
 			}
@@ -535,5 +558,70 @@ func TestCLIPreCommitHookPQCWaiverTrust(t *testing.T) {
 	runGit("add", "nginx.conf")
 	if err := runHook(); err != nil {
 		t.Fatalf("expected hook to pass when waiver is committed on HEAD: %v", err)
+	}
+}
+
+func TestCLIPlanInputRejectsIncompatibleReports(t *testing.T) {
+	t.Parallel()
+	repo := initCLITestRepo(t)
+	tmp := t.TempDir()
+
+	writeFile := func(name, body string) string {
+		p := filepath.Join(tmp, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	diffRes := runLatis(t, tmp, "diff", repo, "--range", "main..fix", "--pack", "hardening")
+	diffPath := writeFile("diff.json", diffRes.stdout)
+	wrappedDiffPath := writeFile("wrapped-diff.json", `{"scan":`+diffRes.stdout+`}`)
+	wrappedEmptyPath := writeFile("wrapped-empty.json", `{"scan":{}}`)
+	planRes := runLatis(t, tmp, "plan", repo, "--pack", "hardening")
+	planPath := writeFile("plan.json", planRes.stdout)
+	migRes := runLatis(t, tmp, "migrate", repo, "--pack", "hardening", "--base", "main", "--dry-run")
+	migPath := writeFile("migrate.json", migRes.stdout)
+	vsRes := runLatis(t, tmp, "verify-step", repo, "--pack", "hardening", "--base", "main", "--head", "fix", "--targets", "nginx.conf", "--rules", "LATIS-HARD-001", "--no-exec")
+	vsPath := writeFile("verify-step.json", vsRes.stdout)
+
+	for _, tc := range []struct {
+		name      string
+		path      string
+		wantError string
+	}{
+		{"diff_report", diffPath, "diff gate report"},
+		{"wrapped_diff_report", wrappedDiffPath, "diff gate report"},
+		{"wrapped_empty_scan", wrappedEmptyPath, "does not contain a Latis scan or probe report"},
+		{"plan_report", planPath, "remediation plan report"},
+		{"migrate_report", migPath, "migration report"},
+		{"verify_step_report", vsPath, "verify-step report"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runLatis(t, tmp, "plan", "--input", tc.path)
+			assertExitCode(t, res, 1)
+			if !strings.Contains(res.stderr, tc.wantError) || !strings.Contains(res.stderr, "latis scan") {
+				t.Fatalf("expected %q and recovery hint in stderr, got:\n%s", tc.wantError, res.stderr)
+			}
+		})
+	}
+
+	// Clean zero-finding scan report must still be accepted by plan --input.
+	cleanRepo := t.TempDir()
+	cleanGit := initTestGitRepo(t, cleanRepo)
+	writeTestFile(t, cleanRepo, "main.go", "package main\nfunc main() {}\n")
+	cleanGit("add", "main.go")
+	cleanGit("commit", "-m", "clean")
+	cleanScan := runLatis(t, tmp, "scan", cleanRepo)
+	assertExitCode(t, cleanScan, 0)
+	cleanScanPath := writeFile("clean-scan.json", cleanScan.stdout)
+	cleanPlan := runLatis(t, tmp, "plan", "--input", cleanScanPath)
+	assertExitCode(t, cleanPlan, 0)
+	var cleanPlanObj map[string]any
+	if err := json.Unmarshal([]byte(cleanPlan.stdout), &cleanPlanObj); err != nil {
+		t.Fatalf("invalid clean plan JSON: %v\n%s", err, cleanPlan.stdout)
+	}
+	if cleanPlanObj["total_steps"] != float64(0) {
+		t.Fatalf("expected 0 steps from clean scan, got %+v", cleanPlanObj)
 	}
 }

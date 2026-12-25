@@ -138,6 +138,17 @@
 (define-fun compliant_pqc_kem ((p Profile) (lvl Int)) Bool
   (is_compliant_posture p (eval_pqc_kem p lvl)))
 
+; Context 1: Reachability witness confirming stopgap and strict profiles are non-vacuous.
+(push)
+(echo "OBLIGATION:ctx_1_profile_witnesses")
+(assert (and
+  (compliant_rsa nsa_hybrid_2026 3072)
+  (compliant_ecdsa nsa_hybrid_2026 curve_p384)
+  (compliant_pqc_sig cnsa_2_0 5)
+  (compliant_pqc_kem cnsa_2_0 5)))
+(check-sat)
+(pop)
+
 ; Proof 1a: Strictness total order across all cryptographic primitives:
 ;   compliant(cnsa-2.0) => compliant(quantum-leap-2027) => compliant(nsa-hybrid-2026)
 (push)
@@ -156,6 +167,25 @@
     (=> (compliant_pqc_sig quantum_leap_2027 sl) (compliant_pqc_sig nsa_hybrid_2026 sl))
     (=> (compliant_pqc_kem cnsa_2_0 kl) (compliant_pqc_kem quantum_leap_2027 kl))
     (=> (compliant_pqc_kem quantum_leap_2027 kl) (compliant_pqc_kem nsa_hybrid_2026 kl)))))
+(echo "OBLIGATION:proof_1a")
+(check-sat)
+(pop)
+
+; Exclusion 1a-RSA: Strict profiles never accept any classical RSA key length.
+(push)
+(declare-const b Int)
+(assert (or (compliant_rsa quantum_leap_2027 b)
+            (compliant_rsa cnsa_2_0 b)))
+(echo "OBLIGATION:proof_1a_strict_rsa_exclusion")
+(check-sat)
+(pop)
+
+; Exclusion 1a-ECDSA: Strict profiles never accept any classical ECDSA curve.
+(push)
+(declare-const c ECDSACurve)
+(assert (or (compliant_ecdsa quantum_leap_2027 c)
+            (compliant_ecdsa cnsa_2_0 c)))
+(echo "OBLIGATION:proof_1a_strict_ecdsa_exclusion")
 (check-sat)
 (pop)
 
@@ -169,6 +199,7 @@
 (assert (not
   (=> (<= b1 b2)
       (=> (compliant_rsa p b1) (compliant_rsa p b2)))))
+(echo "OBLIGATION:proof_1b")
 (check-sat)
 (pop)
 
@@ -184,6 +215,7 @@
       (and
         (=> (compliant_pqc_sig p l1) (compliant_pqc_sig p l2))
         (=> (compliant_pqc_kem p l1) (compliant_pqc_kem p l2))))))
+(echo "OBLIGATION:proof_1c")
 (check-sat)
 (pop)
 
@@ -250,6 +282,7 @@
           (eval_ssh_mldsa_list quantum_leap_2027 has_obsolete has_unknown_mldsa has_other_classical has_allowlisted lvl1 lvl2))
         (is_compliant_posture nsa_hybrid_2026
           (eval_ssh_mldsa_list nsa_hybrid_2026 has_obsolete has_unknown_mldsa has_other_classical has_allowlisted lvl1 lvl2))))))
+(echo "OBLIGATION:proof_1d")
 (check-sat)
 (pop)
 
@@ -292,6 +325,15 @@
     (and need_go124 pin_docker_go_pre124)
     (and need_openssh106 pin_openssh_pre106)))
 
+; Context 2: Reachability witness for blocking and non-blocking compatibility states.
+(push)
+(echo "OBLIGATION:ctx_2_compat_witnesses")
+(assert (and
+  (compat_blocked true false false false true false false false)
+  (not (compat_blocked true false false false false false false false))))
+(check-sat)
+(pop)
+
 ; Proof 2a: Any runtime need conflicting with a pinned legacy runtime MUST block.
 (push)
 (declare-const need_openssl35 Bool)
@@ -308,6 +350,7 @@
                             pin_openssl_pre35 pin_gomod_pre124 pin_docker_go_pre124 pin_openssh_pre106)
       (compat_blocked need_openssl35 need_go124 need_mldsa_decode need_openssh106
                       pin_openssl_pre35 pin_gomod_pre124 pin_docker_go_pre124 pin_openssh_pre106))))
+(echo "OBLIGATION:proof_2a")
 (check-sat)
 (pop)
 
@@ -326,6 +369,7 @@
   (=> (and (not pin_openssl_pre35) (not pin_gomod_pre124) (not pin_docker_go_pre124) (not pin_openssh_pre106))
       (not (compat_blocked need_openssl35 need_go124 need_mldsa_decode need_openssh106
                            pin_openssl_pre35 pin_gomod_pre124 pin_docker_go_pre124 pin_openssh_pre106)))))
+(echo "OBLIGATION:proof_2b")
 (check-sat)
 (pop)
 
@@ -360,6 +404,15 @@
    (st_new AuditStatus) (src_new EvidenceSource)) EvidenceSource
   (ite (preserve_existing st_old src_old st_new src_new) src_old src_new))
 
+; Context 3: Reachability witness for audit-state promotion and rejection preservation.
+(push)
+(echo "OBLIGATION:ctx_3_audit_witnesses")
+(assert (and
+  (= (next_status st_needs_validation src_static st_confirmed src_wire) st_confirmed)
+  (= (next_status st_rejected src_human st_confirmed src_wire) st_rejected)))
+(check-sat)
+(pop)
+
 ; Proof 3a: A static rescan (src_new = static) NEVER alters a non-static entry
 ; or a confirmed/rejected entry.
 (push)
@@ -375,6 +428,7 @@
                (= st_old st_rejected)))
       (and (= (next_status st_old src_old st_new src_new) st_old)
            (= (next_source st_old src_old st_new src_new) src_old)))))
+(echo "OBLIGATION:proof_3a")
 (check-sat)
 (pop)
 
@@ -392,6 +446,7 @@
            (or (= src_old src_human) (= src_old src_challenger)))
       (and (= (next_status st_old src_old st_new src_new) st_old)
            (= (next_source st_old src_old st_new src_new) src_old)))))
+(echo "OBLIGATION:proof_3b")
 (check-sat)
 (pop)
 
@@ -408,6 +463,7 @@
            (= st_old st_confirmed))
       (and (= (next_status st_old src_old st_new src_new) st_confirmed)
            (= (next_source st_old src_old st_new src_new) src_old)))))
+(echo "OBLIGATION:proof_3c")
 (check-sat)
 (pop)
 
@@ -429,6 +485,13 @@
        (not has_cross_file_signals)
        policy_match
        sha_match))
+
+; Context 4: Reachability witness confirming clean-file skipping can fire.
+(push)
+(echo "OBLIGATION:ctx_4_skip_witness")
+(assert (can_skip_clean_file true 0 0 false true true))
+(check-sat)
+(pop)
 
 ; Proof 4: Under deterministic scanning (same policy & content SHA-256 yields
 ; identical findings, assets, and cross-file signals), whenever CanSkipCleanFile
@@ -464,6 +527,7 @@
       (and (= (- actual_findings 0) 0)
            (= (- actual_assets 0) 0)
            (not actual_cross_file_signals)))))
+(echo "OBLIGATION:proof_4")
 (check-sat)
 (pop)
 
@@ -500,6 +564,13 @@
        v_rejected
        v_inconclusive)))))))))
 
+; Context 5: Reachability witness confirming challenger confirmed verdict is reachable.
+(push)
+(echo "OBLIGATION:ctx_5_challenger_witness")
+(assert (= (resolve_challenger_verdict true false false false false false false) v_confirmed))
+(check-sat)
+(pop)
+
 ; Proof 5: verdict_out = confirmed IMPLIES
 ;   saw_confirmed && !saw_rejected && !saw_inconclusive &&
 ;   !truncated && !unclosed_fence && !too_many_malformed_json && !has_issues
@@ -523,6 +594,7 @@
            (not unclosed_fence)
            (not too_many_malformed_json)
            (not has_issues)))))
+(echo "OBLIGATION:proof_5")
 (check-sat)
 (pop)
 
@@ -655,6 +727,15 @@
   ((can_exec Bool) (open_prs_mode Bool) (action_opens_pr Bool) (already_opened Bool)) Bool
   (and can_exec open_prs_mode action_opens_pr (not already_opened)))
 
+; Context 6: Reachability witness confirming fleet budget preconditions allow execution.
+(push)
+(echo "OBLIGATION:ctx_6_fleet_witnesses")
+(assert (and
+  (fleet_within_budget 5 2 10 3 2 1 1 3 3 2)
+  (fleet_can_execute_action 5 2 true 10 3 2 1 1 3 3 2 true true false)))
+(check-sat)
+(pop)
+
 ; Proof 6a: Fleet budget & wave-ceiling enforcement invariant preservation.
 ; For all valid preconditions (including lowered-budget --resume where cum_opened_prs > max_open_prs),
 ; executing or deferring a budgeted gate or step action NEVER violates max_repos, max_steps,
@@ -719,6 +800,7 @@
                (and (<= step_wave (fleet_effective_max_wave fleet_max_wave repo_wave))
                     (=> (> fleet_max_wave 0) (<= step_wave fleet_max_wave))
                     (=> (> repo_wave 0) (<= step_wave repo_wave))))))))
+(echo "OBLIGATION:proof_6a")
 (check-sat)
 (pop)
 
@@ -991,6 +1073,7 @@
             (= prev_status repo_plateau)
             (= prev_status repo_pending))
         (not skip_ok)))))
+(echo "OBLIGATION:proof_6b")
 (check-sat)
 (pop)
 
@@ -1618,6 +1701,7 @@
     (= step2_count opened_count)
     (>= next_opened_count opened_count)
     (<= next_opened_count (+ opened_count 1)))))
+(echo "OBLIGATION:proof_6c")
 (check-sat)
 (pop)
 
@@ -1744,6 +1828,7 @@
     (=> (and has_existing_ckpt (> max_open_prs 0) (> reconciled_opened max_open_prs))
         (= after_repo1_budget_prs reconciled_opened))
     (=> (> max_open_prs 0) (<= after_repo1_run_usage max_open_prs)))))
+(echo "OBLIGATION:proof_6f")
 (check-sat)
 (pop)
 
@@ -1877,6 +1962,7 @@
     ; Fail-closed on untracked already-exists or any other gh error.
     (=> gh_other_error (= pr_res 0))
     (=> (and (= remote_state remote_open) (or (not existing_same_repo) (not existing_has_url))) (= pr_res 0)))))
+(echo "OBLIGATION:proof_6g")
 (check-sat)
 (pop)
 
@@ -2004,6 +2090,7 @@
     (=> (and migrate_live (> plan_steps 0) install_gate
              (or (not gate_pr_exists) (not gate_key_match) (not gate_branch_match) (not gate_ctx_match) (not gate_status_ok)))
         (not skip_res)))))
+(echo "OBLIGATION:proof_6d")
 (check-sat)
 (pop)
 
@@ -2148,6 +2235,7 @@
              (= step_cum_2 1)
              (not step_already_opened_b)
              (not (fleet_can_execute_action 0 0 false 0 0 1 step_cum_2 0 0 0 1 true true step_already_opened_b)))))))
+(echo "OBLIGATION:proof_6e")
 (check-sat)
 (pop)
 
@@ -2241,6 +2329,17 @@
   (and (=> step_needs_hardening (pack_includes run_pack pack_hardening))
        (=> step_needs_pqc (pack_includes run_pack pack_pqc))))
 
+; Context 7: Reachability witness confirming pack union and compatibility states are satisfiable.
+(push)
+(echo "OBLIGATION:ctx_7_pack_hardening_witnesses")
+(assert (and
+  (pack_includes pack_all pack_hardening)
+  (pack_includes pack_all pack_pqc)
+  (= (verify_step_pack pack_pqc true) pack_all)
+  (step_pack_compatible pack_all true true)))
+(check-sat)
+(pop)
+
 ; Proof 7a: Pack Resolution (PackUnset -> PackPQC), Union Semilattice, Rule Partition
 ;           Completeness, and B9 Migration Verification Pack Preservation.
 (push)
@@ -2295,6 +2394,7 @@
         (not (step_pack_compatible run_pack step_needs_pqc step_needs_hardening)))
     (=> (and step_needs_pqc (= (effective_pack run_pack) pack_hardening))
         (not (step_pack_compatible run_pack step_needs_pqc step_needs_hardening))))))
+(echo "OBLIGATION:proof_7a")
 (check-sat)
 (pop)
 
@@ -2378,6 +2478,7 @@
     ; Pack isolation: pack_pqc and pack_unset never trigger hardening gate regressions.
     (=> (= (effective_pack p) pack_pqc)
         (not gate_fails)))))
+(echo "OBLIGATION:proof_7b")
 (check-sat)
 (pop)
 
@@ -2525,5 +2626,6 @@
        (merge_exposure_class e1 l1 (merge_exposure_class e2 l2 e3 l3) (merge_exposure_layer e2 l2 e3 l3)))
     (= (merge_exposure_class e1 l1 e1 l1) e1)
     (= (merge_exposure_layer e1 l1 e1 l1) (effective_layer l1)))))
+(echo "OBLIGATION:proof_7c")
 (check-sat)
 (pop)

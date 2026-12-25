@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -9,12 +11,19 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/mattpjohnston/latis/internal/mcp"
 	"github.com/mattpjohnston/latis/internal/migrate"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
 )
+
+func newCLIRunID() string {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("run-%d-%s", time.Now().UTC().UnixMilli(), hex.EncodeToString(b[:]))
+}
 
 func configureEventOutput(eventsFmt, eventsFile string, dryRun bool) (progress io.Writer, emitter *migrate.EventEmitter, ndjsonStderr bool, cleanup func(), err error) {
 	cleanup = func() {}
@@ -31,7 +40,7 @@ func configureEventOutput(eventsFmt, eventsFile string, dryRun bool) (progress i
 			return nil, nil, false, cleanup, fmt.Errorf("open --events-file %s: %w", eventsFile, openErr)
 		}
 		cleanup = func() { _ = f.Close() }
-		emitter = migrate.NewEventEmitter(f, "")
+		emitter = migrate.NewEventEmitter(f, newCLIRunID())
 		if !dryRun {
 			progress = os.Stderr
 		}
@@ -39,7 +48,7 @@ func configureEventOutput(eventsFmt, eventsFile string, dryRun bool) (progress i
 	}
 	if fmtNorm == "ndjson" {
 		// Keep stderr strictly parseable NDJSON when streaming events without --events-file.
-		return nil, migrate.NewEventEmitter(os.Stderr, ""), true, cleanup, nil
+		return nil, migrate.NewEventEmitter(os.Stderr, newCLIRunID()), true, cleanup, nil
 	}
 	if !dryRun {
 		progress = os.Stderr
@@ -174,12 +183,13 @@ func resolveProspectivePath(p string, maxHops int) string {
 
 func emitCLIErrorEvent(emitter *migrate.EventEmitter, scope string, err error) {
 	if emitter == nil {
-		emitter = migrate.NewEventEmitter(os.Stderr, "")
+		emitter = migrate.NewEventEmitter(os.Stderr, newCLIRunID())
 	}
 	emitter.Emit(migrate.EventRunCompleted, "", "", 0, map[string]any{
-		"scope":  scope,
-		"status": "error",
-		"error":  err.Error(),
+		"scope":           scope,
+		"status":          "error",
+		"error":           err.Error(),
+		"stream_complete": true,
 	})
 }
 

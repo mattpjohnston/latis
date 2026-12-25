@@ -118,9 +118,10 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			status = "failed"
 		}
 		payload := map[string]any{
-			"scope":      "fleet",
-			"status":     status,
-			"elapsed_ms": float64(time.Since(start).Microseconds()) / 1000.0,
+			"scope":           "fleet",
+			"status":          status,
+			"elapsed_ms":      float64(time.Since(start).Microseconds()) / 1000.0,
+			"stream_complete": true,
 		}
 		if errMsg != "" {
 			payload["error"] = errMsg

@@ -473,3 +473,81 @@ func TestPresentationPacksCleanCompatAndEmptyFingerprint(t *testing.T) {
 		t.Fatalf("default pack should preserve latis-pqc-gate marker:\n%s", compatPR)
 	}
 }
+
+func TestPresentationDiffSHAsDecisionAndSourceFingerprint(t *testing.T) {
+	baseSHA := "1111111111111111111111111111111111111111"
+	headSHA := "2222222222222222222222222222222222222222"
+	diffRes := &model.DiffResult{
+		Repo:       "acme/edge",
+		Policy:     string(policy.ProfileNSAHybrid2026),
+		Range:      "main..HEAD",
+		BaseSHA:    baseSHA,
+		HeadSHA:    headSHA,
+		GateStatus: model.GatePass,
+		Regressions: []model.Finding{
+			{
+				Fingerprint:       "latis-gate-1111",
+				SourceFingerprint: "latis-scan-2222",
+				RuleID:            policy.RuleGateNewClassical,
+				File:              "auth/jwt.go",
+				Line:              12,
+				Message:           "New classical JWT signing algorithm",
+				Severity:          model.SeverityError,
+			},
+		},
+		CompatIssues: []model.Finding{
+			{Fingerprint: "latis-compat-1", RuleID: policy.RuleCompatMismatch, File: "nginx.conf", Line: 1, Message: "OpenSSL mismatch"},
+		},
+	}
+	diffRes.ComputeDecision(true)
+	if diffRes.Decision != model.GateFail {
+		t.Fatalf("expected effective Decision=FAIL, got %s", diffRes.Decision)
+	}
+	text := output.RenderDiffText(diffRes)
+	pr := output.RenderPRMarkdown(diffRes)
+	for _, want := range []string{
+		"Base SHA: " + baseSHA,
+		"Head SHA: " + headSHA,
+		"Waiver fingerprint: latis-scan-2222",
+		"FAIL (1 regression, 1 compatibility warning)",
+	} {
+		normPR := strings.ReplaceAll(pr, "`", "")
+		if !strings.Contains(text, want) {
+			t.Errorf("RenderDiffText missing %q:\n%s", want, text)
+		}
+		if !strings.Contains(normPR, want) {
+			t.Errorf("RenderPRMarkdown missing %q:\n%s", want, pr)
+		}
+	}
+
+	exemptDiff := &model.DiffResult{
+		Repo:       "acme/edge",
+		Policy:     string(policy.ProfileNSAHybrid2026),
+		Pack:       model.PackHardening,
+		Range:      "main..HEAD",
+		GateStatus: model.GateFail,
+		Regressions: []model.Finding{
+			{
+				Fingerprint:       "latis-gate-9999",
+				SourceFingerprint: "latis-src-8888",
+				RuleID:            policy.RuleGateHardeningRegression,
+				File:              "nginx.conf",
+				Line:              3,
+				Message:           "New inline hardening exemption added without base approval (LATIS-HARD-001): missing WAF",
+				Severity:          model.SeverityError,
+			},
+		},
+	}
+	exemptText := output.RenderDiffText(exemptDiff)
+	exemptPR := output.RenderPRMarkdown(exemptDiff)
+	const wantLabel = "Source fingerprint (remove inline exemption before waiving): latis-src-8888"
+	if !strings.Contains(exemptText, wantLabel) {
+		t.Errorf("RenderDiffText missing inline exemption label %q:\n%s", wantLabel, exemptText)
+	}
+	if !strings.Contains(strings.ReplaceAll(exemptPR, "`", ""), wantLabel) {
+		t.Errorf("RenderPRMarkdown missing inline exemption label %q:\n%s", wantLabel, exemptPR)
+	}
+	if strings.Contains(exemptText, "Waiver fingerprint: latis-src-8888") || strings.Contains(exemptPR, "Waiver fingerprint:") {
+		t.Errorf("inline exemption regression must not label SourceFingerprint as Waiver fingerprint")
+	}
+}

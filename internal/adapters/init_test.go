@@ -588,3 +588,96 @@ func TestInitHooksAndPackAwareReviewers(t *testing.T) {
 		}
 	}
 }
+
+func TestInitPackAwareTemplatesAcrossPacks(t *testing.T) {
+	files := []struct {
+		target string
+		file   string
+	}{
+		{"codex", ".codex/pqc-review.md"},
+		{"claude", ".claude/agents/pqc-reviewer.md"},
+		{"grok-build", ".grok_build/SECURITY_REVIEW.md"},
+		{"copilot", ".github/agents/pqc-auditor.agent.md"},
+		{"copilot", ".github/agents/pqc-reviewer.agent.md"},
+		{"copilot", ".github/agents/pqc-remediator.agent.md"},
+		{"copilot", ".github/instructions/pqc-crypto.instructions.md"},
+	}
+	packs := []struct {
+		pack       string
+		wantSubstr []string
+		forbid     []string
+	}{
+		{
+			pack:       "pqc",
+			wantSubstr: []string{"post-quantum cryptography", "pqc-"},
+			forbid:     []string{"--pack hardening", "--pack all", "__LATIS_", "  --json=false"},
+		},
+		{
+			pack:       "hardening",
+			wantSubstr: []string{"security hardening", "hardening-remediate/SKILL.md", "WAF and rate-limiting"},
+			forbid:     []string{"--fail-on-compat", "computed OIDs", "__LATIS_", "  --json=false"},
+		},
+		{
+			pack:       "all",
+			wantSubstr: []string{"PQC and security hardening", "hardening-remediate/SKILL.md", "computed OIDs"},
+			forbid:     []string{"__LATIS_", "  --json=false"},
+		},
+	}
+
+	for _, p := range packs {
+		for _, tc := range files {
+			t.Run(p.pack+"_"+tc.target+"_"+filepath.Base(tc.file), func(t *testing.T) {
+				tmp := t.TempDir()
+				if _, err := adapters.InitForPack(tmp, tc.target, p.pack); err != nil {
+					t.Fatalf("InitForPack(%s, %s): %v", tc.target, p.pack, err)
+				}
+				raw, err := os.ReadFile(filepath.Join(tmp, filepath.FromSlash(tc.file)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				text := string(raw)
+				for _, want := range p.wantSubstr {
+					if !strings.Contains(text, want) {
+						t.Errorf("%s (%s) missing %q:\n%s", tc.file, p.pack, want, text)
+					}
+				}
+				for _, bad := range p.forbid {
+					if strings.Contains(text, bad) {
+						t.Errorf("%s (%s) unexpectedly contained %q:\n%s", tc.file, p.pack, bad, text)
+					}
+				}
+				if strings.Contains(text, "SKILL.md and ") {
+					t.Errorf("%s (%s) has malformed combined skill code span:\n%s", tc.file, p.pack, text)
+				}
+				if tc.file == ".github/agents/pqc-remediator.agent.md" {
+					switch p.pack {
+					case "hardening":
+						if !strings.Contains(text, "`latis scan . --pack hardening --fail-on-error`") ||
+							!strings.Contains(text, "latis probe --discover . --pack hardening --fail-on-error") {
+							t.Errorf("hardening remediator missing fail-closed verify/probe commands:\n%s", text)
+						}
+					case "all":
+						if !strings.Contains(text, "`latis scan . --pack all --fail-on-error && latis verify`") {
+							t.Errorf("all remediator missing combined verify command:\n%s", text)
+						}
+					}
+				}
+				if tc.file == ".github/instructions/pqc-crypto.instructions.md" && (p.pack == "pqc" || p.pack == "all") {
+					if !strings.Contains(text, "pqc-review/SKILL.md") || !strings.Contains(text, "Do not downgrade existing hybrid post-quantum key exchange") {
+						t.Errorf("instructions (%s) missing restored PQC guardrails or pqc-review skill:\n%s", p.pack, text)
+					}
+				}
+				if tc.file == ".grok_build/SECURITY_REVIEW.md" && (p.pack == "pqc" || p.pack == "all") {
+					if !strings.Contains(text, "Do not dismiss newly added quantum-vulnerable signing helpers") {
+						t.Errorf("grok-build (%s) missing restored helper guardrail:\n%s", p.pack, text)
+					}
+				}
+				if tc.file == ".grok_build/SECURITY_REVIEW.md" && p.pack == "hardening" {
+					if !strings.Contains(text, "Do not dismiss newly added permissive handlers") {
+						t.Errorf("grok-build hardening missing permissive-handler guardrail:\n%s", text)
+					}
+				}
+			})
+		}
+	}
+}

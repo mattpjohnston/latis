@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -45,22 +46,25 @@ type VerifyStepOptions struct {
 
 // VerifyStepReport is the structured result emitted by RunVerifyStep and latis verify-step.
 type VerifyStepReport struct {
-	SchemaVersion string              `json:"schema_version"`
-	Verdict       model.VerifyVerdict `json:"verdict"`
-	ExecutionMode string              `json:"execution_mode"`
-	Policy        string              `json:"policy"`
-	Pack          model.PackID        `json:"pack"`
-	Repo          string              `json:"repo"`
-	BaseRef       string              `json:"base_ref"`
-	HeadRef       string              `json:"head_ref"`
-	BaseSHA       string              `json:"base_sha"`
-	HeadCommitSHA string              `json:"head_commit_sha"`
-	HeadTreeSHA   string              `json:"head_tree_sha"`
-	StepID        string              `json:"step_id,omitempty"`
-	ChangedFiles  []string            `json:"changed_files"`
-	Checks        []CheckResult       `json:"checks"`
-	Challenger    *ChallengerResult   `json:"challenger,omitempty"`
-	ElapsedMS     float64             `json:"elapsed_ms"`
+	SchemaVersion    string              `json:"schema_version"`
+	Verdict          model.VerifyVerdict `json:"verdict"`
+	ExecutionMode    string              `json:"execution_mode"`
+	Policy           string              `json:"policy"`
+	Pack             model.PackID        `json:"pack"`
+	Repo             string              `json:"repo"`
+	BaseRef          string              `json:"base_ref"`
+	HeadRef          string              `json:"head_ref"`
+	BaseSHA          string              `json:"base_sha"`
+	HeadCommitSHA    string              `json:"head_commit_sha"`
+	HeadTreeSHA      string              `json:"head_tree_sha"`
+	StepID           string              `json:"step_id,omitempty"`
+	ApprovedTargets  []string            `json:"approved_targets,omitempty"`
+	EffectiveTargets []string            `json:"effective_targets,omitempty"`
+	ScopeOverridden  bool                `json:"scope_overridden,omitempty"`
+	ChangedFiles     []string            `json:"changed_files"`
+	Checks           []CheckResult       `json:"checks"`
+	Challenger       *ChallengerResult   `json:"challenger,omitempty"`
+	ElapsedMS        float64             `json:"elapsed_ms"`
 }
 
 // RunVerifyStep verifies base..head inside repoRoot using the exact immutable-object
@@ -222,6 +226,11 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 	if err != nil {
 		return nil, err
 	}
+	var approvedTargets []string
+	if hasStep {
+		approvedTargets = slices.Clone(step.Files)
+		sort.Strings(approvedTargets)
+	}
 	if !hasStep {
 		step = plan.Step{
 			ID:         "verify-step",
@@ -240,6 +249,9 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 	} else if len(opts.Targets) > 0 {
 		step.Files = resolveTargetPatternsForChanges(ctx, opts.RepoRoot, baseSHA, headCommitSHA, changes, opts.Targets)
 	}
+	effectiveTargets := slices.Clone(step.Files)
+	sort.Strings(effectiveTargets)
+	scopeOverridden := hasStep && len(opts.Targets) > 0 && !slices.Equal(approvedTargets, effectiveTargets)
 	if len(opts.Rules) > 0 && hasStep {
 		step.Rules = opts.Rules
 	}
@@ -315,22 +327,25 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 	}
 
 	return &VerifyStepReport{
-		SchemaVersion: VerifyStepSchemaVersion,
-		Verdict:       computeVerifyVerdict(checks),
-		ExecutionMode: mode,
-		Policy:        string(opts.Policy.Profile),
-		Pack:          opts.Policy.EffectivePack(),
-		Repo:          opts.RepoRoot,
-		BaseRef:       baseRef,
-		HeadRef:       headRef,
-		BaseSHA:       baseSHA,
-		HeadCommitSHA: headCommitSHA,
-		HeadTreeSHA:   headTreeSHA,
-		StepID:        step.ID,
-		ChangedFiles:  changed,
-		Checks:        checks,
-		Challenger:    chalRes,
-		ElapsedMS:     elapsedMS(start),
+		SchemaVersion:    VerifyStepSchemaVersion,
+		Verdict:          computeVerifyVerdict(checks),
+		ExecutionMode:    mode,
+		Policy:           string(opts.Policy.Profile),
+		Pack:             opts.Policy.EffectivePack(),
+		Repo:             opts.RepoRoot,
+		BaseRef:          baseRef,
+		HeadRef:          headRef,
+		BaseSHA:          baseSHA,
+		HeadCommitSHA:    headCommitSHA,
+		HeadTreeSHA:      headTreeSHA,
+		StepID:           step.ID,
+		ApprovedTargets:  approvedTargets,
+		EffectiveTargets: effectiveTargets,
+		ScopeOverridden:  scopeOverridden,
+		ChangedFiles:     changed,
+		Checks:           checks,
+		Challenger:       chalRes,
+		ElapsedMS:        elapsedMS(start),
 	}, nil
 }
 
@@ -516,6 +531,10 @@ func RenderVerifyStepMarkdown(r *VerifyStepReport) string {
 	fmt.Fprintf(&b, "- Policy / Pack: %s / %s\n", mdCodeSpan(r.Policy), mdCodeSpan(string(r.Pack)))
 	fmt.Fprintf(&b, "- Base: %s (%s)\n", mdCodeSpan(r.BaseRef), mdCodeSpan(r.BaseSHA))
 	fmt.Fprintf(&b, "- Head: %s (%s, tree %s)\n", mdCodeSpan(r.HeadRef), mdCodeSpan(r.HeadCommitSHA), mdCodeSpan(r.HeadTreeSHA))
+	if r.ScopeOverridden {
+		fmt.Fprintf(&b, "- Scope overridden: approved %s, effective %s\n",
+			formatMDCodeList(r.ApprovedTargets), formatMDCodeList(r.EffectiveTargets))
+	}
 	fmt.Fprintf(&b, "- Changed files: %d\n", len(r.ChangedFiles))
 	const maxChangedFiles = 10
 	for i := range min(len(r.ChangedFiles), maxChangedFiles) {
@@ -628,4 +647,15 @@ func RenderVerifyStepMarkdown(r *VerifyStepReport) string {
 		b.WriteString("\nNext: review the pending checks above or re-run `latis verify-step` without `--no-exec` in an authorized environment to execute them.\n")
 	}
 	return b.String()
+}
+
+func formatMDCodeList(items []string) string {
+	if len(items) == 0 {
+		return "none"
+	}
+	parts := make([]string, len(items))
+	for i, item := range items {
+		parts[i] = mdCodeSpan(item)
+	}
+	return strings.Join(parts, ", ")
 }

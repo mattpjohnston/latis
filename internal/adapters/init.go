@@ -187,11 +187,23 @@ func InitWithOptions(repoRoot string, target string, opts InitOptions) ([]string
 			}
 		}
 		releaseVersion := releaseVersionForTarget(cur, normPack, explicitVersion)
+		packCopy := packTemplateValues(cur, normPack)
 		replacer := strings.NewReplacer(
 			"__LATIS_REPO__", DefaultReleaseRepo,
 			"__LATIS_VERSION__", releaseVersion,
 			"__LATIS_DIFF_FLAGS__", diffFlags,
 			"__LATIS_PACK__", normPack,
+			"__LATIS_SCAN_FLAGS__", packCopy.scanFlags,
+			"__LATIS_PLAN_FLAGS__", packCopy.planFlags,
+			"__LATIS_PACK_SCOPE__", packCopy.scopeLabel,
+			"__LATIS_PACK_FOCUS__", packCopy.focus,
+			"__LATIS_PACK_GUARDRAILS__", packCopy.guardrails,
+			"__LATIS_REVIEW_SKILLS__", packCopy.reviewSkills,
+			"__LATIS_REMEDIATE_SKILLS__", packCopy.remediateSkills,
+			"__LATIS_AUDIT_SKILLS__", packCopy.auditSkills,
+			"__LATIS_REMEDIATE_AND_REVIEW_SKILLS__", packCopy.remediateAndReviewSkills,
+			"__LATIS_VERIFY_STEP__", packCopy.verifyCmd,
+			"__LATIS_DEPLOYED_VERIFY_NOTE__", packCopy.deployedVerifyNote,
 		)
 		for _, fm := range files {
 			raw, err := templateFS.ReadFile(fm.tmpl)
@@ -261,6 +273,83 @@ func targetFilesForPack(target, normPack string) ([]fileMapping, bool) {
 	}
 	files, ok := targetFiles[target]
 	return files, ok
+}
+
+type packTemplateCopy struct {
+	scanFlags                string
+	planFlags                string
+	scopeLabel               string
+	focus                    string
+	guardrails               string
+	reviewSkills             string
+	remediateSkills          string
+	auditSkills              string
+	remediateAndReviewSkills string
+	verifyCmd                string
+	deployedVerifyNote       string
+}
+
+func targetSkillDir(curTarget string) string {
+	if prefix, ok := targetSkillPrefix[curTarget]; ok {
+		return prefix
+	}
+	return ".agents/skills"
+}
+
+func formatSkillRefs(prefix string, names ...string) string {
+	parts := make([]string, len(names))
+	for i, n := range names {
+		parts[i] = "`" + prefix + "/" + n + "/SKILL.md`"
+	}
+	return strings.Join(parts, " and ")
+}
+
+func packTemplateValues(curTarget, normPack string) packTemplateCopy {
+	skillDir := targetSkillDir(curTarget)
+	switch normPack {
+	case "hardening":
+		return packTemplateCopy{
+			scanFlags:                " --pack hardening",
+			planFlags:                " --pack hardening",
+			scopeLabel:               "security hardening",
+			focus:                    "WAF and rate-limiting on edge listeners, mTLS/least-privilege IAM and restricted ingress CIDRs, strict OpenAPI schemas and HTTPS transport, live exposure drift, and masking exemptions",
+			guardrails:               "Do not remove WAF or rate-limiting controls, weaken mTLS/IAM/ingress restrictions, relax OpenAPI schemas or HTTPS transport, or add inline exemptions to bypass a failing gate. Do not dismiss newly added permissive handlers or policies because no route exposes them yet.",
+			reviewSkills:             formatSkillRefs(skillDir, "hardening-remediate"),
+			remediateSkills:          formatSkillRefs(skillDir, "hardening-remediate"),
+			auditSkills:              formatSkillRefs(skillDir, "hardening-remediate"),
+			remediateAndReviewSkills: formatSkillRefs(skillDir, "hardening-remediate"),
+			verifyCmd:                "latis scan . --pack hardening --fail-on-error",
+			deployedVerifyNote:       " For deployed endpoints, run `latis probe --discover . --pack hardening --fail-on-error`.",
+		}
+	case "all":
+		return packTemplateCopy{
+			scanFlags:                " --pack all",
+			planFlags:                " --pack all",
+			scopeLabel:               "PQC and security hardening",
+			focus:                    "hybrid PQC downgrades, indirect TLS/group constants, computed OIDs, cross-file runtime mismatches, WAF and rate-limiting, mTLS/IAM/ingress controls, strict OpenAPI schemas and HTTPS, live exposure drift, and masking exemptions",
+			guardrails:               "Do not downgrade existing hybrid post-quantum key exchange, introduce new quantum-vulnerable signing or key exchange on production paths, remove WAF or rate-limiting controls, weaken mTLS/IAM/ingress restrictions, relax OpenAPI schemas or HTTPS transport, or add masking exemptions to bypass a failing gate. Do not dismiss newly added quantum-vulnerable signing helpers or permissive policies because no route exposes them yet.",
+			reviewSkills:             formatSkillRefs(skillDir, "pqc-review", "hardening-remediate"),
+			remediateSkills:          formatSkillRefs(skillDir, "pqc-remediate", "hardening-remediate"),
+			auditSkills:              formatSkillRefs(skillDir, "pqc-audit", "hardening-remediate"),
+			remediateAndReviewSkills: formatSkillRefs(skillDir, "pqc-remediate", "pqc-review", "hardening-remediate"),
+			verifyCmd:                "latis scan . --pack all --fail-on-error && latis verify",
+			deployedVerifyNote:       " For deployed endpoints, run `latis probe --discover . --pack all --fail-on-error`.",
+		}
+	default:
+		return packTemplateCopy{
+			scanFlags:                "",
+			planFlags:                "",
+			scopeLabel:               "post-quantum cryptography",
+			focus:                    "indirect TLS or group constants, computed OIDs, cross-file wrappers, runtime version mismatches, and masking exemptions",
+			guardrails:               "Do not downgrade existing hybrid post-quantum key exchange, introduce new quantum-vulnerable signing or key exchange on production paths, or add masking exemptions to bypass a failing gate. Do not dismiss newly added quantum-vulnerable signing helpers because no HTTP route calls them yet.",
+			reviewSkills:             formatSkillRefs(skillDir, "pqc-review"),
+			remediateSkills:          formatSkillRefs(skillDir, "pqc-remediate"),
+			auditSkills:              formatSkillRefs(skillDir, "pqc-audit"),
+			remediateAndReviewSkills: formatSkillRefs(skillDir, "pqc-remediate", "pqc-review"),
+			verifyCmd:                "latis verify",
+			deployedVerifyNote:       "",
+		}
+	}
 }
 
 func diffFlagsForPack(pack string) (string, string, error) {

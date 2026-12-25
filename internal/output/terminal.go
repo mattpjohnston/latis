@@ -94,14 +94,15 @@ func RenderScanText(res *model.ScanResult) string {
 func RenderDiffText(res *model.DiffResult) string {
 	var b strings.Builder
 	title := gateTitleForPack(res.Pack)
+	decision := effectiveDiffDecision(res)
 	switch {
-	case res.GateStatus == model.GatePass && len(res.CompatIssues) == 0:
+	case decision == model.GatePass && len(res.CompatIssues) == 0:
 		if res.Pack == model.PackHardening {
 			fmt.Fprintf(&b, "%s: PASS (0 regressions)\n", title)
 		} else {
 			fmt.Fprintf(&b, "%s: PASS (0 regressions, 0 compatibility warnings)\n", title)
 		}
-	case res.GateStatus == model.GateFail:
+	case decision == model.GateFail:
 		summary := fmt.Sprintf("%d %s", len(res.Regressions), pluralize(len(res.Regressions), "regression", "regressions"))
 		if len(res.CompatIssues) > 0 {
 			summary += fmt.Sprintf(", %d compatibility %s", len(res.CompatIssues), pluralize(len(res.CompatIssues), "warning", "warnings"))
@@ -117,6 +118,12 @@ func RenderDiffText(res *model.DiffResult) string {
 	}
 	if res.Range != "" {
 		fmt.Fprintf(&b, "Range: %s\n", res.Range)
+	}
+	if res.BaseSHA != "" {
+		fmt.Fprintf(&b, "Base SHA: %s\n", res.BaseSHA)
+	}
+	if res.HeadSHA != "" {
+		fmt.Fprintf(&b, "Head SHA: %s\n", res.HeadSHA)
 	}
 	if res.Policy != "" {
 		if res.Pack != "" {
@@ -163,10 +170,24 @@ func writeTextFinding(b *strings.Builder, f model.Finding) {
 	if ev := formatEvidence(f.AuditStatus, f.EvidenceSource); ev != "" {
 		fmt.Fprintf(b, "  Evidence: %s\n", ev)
 	}
+	if f.SourceFingerprint != "" {
+		if strings.Contains(f.Message, "inline hardening exemption") {
+			fmt.Fprintf(b, "  Source fingerprint (remove inline exemption before waiving): %s\n", f.SourceFingerprint)
+		} else {
+			fmt.Fprintf(b, "  Waiver fingerprint: %s\n", f.SourceFingerprint)
+		}
+	}
 	fmt.Fprintf(b, "  Finding: %s\n", f.Message)
 	if f.Remediation != "" {
 		fmt.Fprintf(b, "  Next: %s\n", f.Remediation)
 	}
+}
+
+func effectiveDiffDecision(res *model.DiffResult) model.GateStatus {
+	if res.Decision != "" {
+		return res.Decision
+	}
+	return res.GateStatus
 }
 
 func gateTitleForPack(pack model.PackID) string {

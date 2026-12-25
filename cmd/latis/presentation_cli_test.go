@@ -71,6 +71,20 @@ func TestCLIPresentationAndUnchangedJSON(t *testing.T) {
 		if parsed["gate_status"] != "PASS" {
 			t.Fatalf("JSON gate_status must stay PASS for compatibility-only diff, got %v", parsed["gate_status"])
 		}
+		if parsed["decision"] != "FAIL" {
+			t.Fatalf("JSON decision must be FAIL under --fail-on-compat, got %v", parsed["decision"])
+		}
+		if parsed["base_sha"] == "" || parsed["head_sha"] == "" {
+			t.Fatalf("expected resolved base_sha and head_sha in diff JSON, got %+v", parsed)
+		}
+		reasons, _ := parsed["blocking_reasons"].([]any)
+		if len(reasons) != 1 || reasons[0] != "compat_issues" {
+			t.Fatalf("expected blocking_reasons=[compat_issues], got %+v", parsed["blocking_reasons"])
+		}
+		evalOpts, _ := parsed["evaluated_options"].(map[string]any)
+		if evalOpts["fail_on_compat"] != true {
+			t.Fatalf("expected evaluated_options.fail_on_compat=true, got %+v", evalOpts)
+		}
 
 		mdPath := filepath.Join(workDir, "compat-pr.md")
 		textRes := runLatis(t, workDir, "diff", compatRepo, "--range", "main..pr-compat", "--fail-on-compat", "--json=false", "--pr-comment", mdPath)

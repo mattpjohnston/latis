@@ -93,7 +93,9 @@ func TestFleetEventsShareMonotonicSequenceAcrossNestedMigrate(t *testing.T) {
 	}
 	prevSeq := 0
 	sawFleetStart, sawFleetEnd, sawNestedMigrate := false, false, false
-	for _, line := range lines {
+	streamCompleteCount := 0
+	streamCompleteIdx := -1
+	for i, line := range lines {
 		var ev migrate.Event
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
 			t.Fatalf("invalid NDJSON event %q: %v", line, err)
@@ -111,12 +113,23 @@ func TestFleetEventsShareMonotonicSequenceAcrossNestedMigrate(t *testing.T) {
 			}
 			if payload["scope"] == "migrate" && payload["nested"] == true {
 				sawNestedMigrate = true
+				if ev.Event == migrate.EventRunCompleted && payload["stream_complete"] != false {
+					t.Fatalf("nested migrate run_completed must set stream_complete=false, got: %s", line)
+				}
+			}
+			if payload["stream_complete"] == true {
+				streamCompleteCount++
+				streamCompleteIdx = i
 			}
 		}
 	}
 	if !sawFleetStart || !sawFleetEnd || !sawNestedMigrate {
 		t.Fatalf("missing expected fleet/nested lifecycle events (fleetStart=%v fleetEnd=%v nested=%v):\n%s",
 			sawFleetStart, sawFleetEnd, sawNestedMigrate, evBuf.String())
+	}
+	if streamCompleteCount != 1 || streamCompleteIdx != len(lines)-1 {
+		t.Fatalf("expected exactly one stream_complete=true on last event (count=%d idx=%d len=%d):\n%s",
+			streamCompleteCount, streamCompleteIdx, len(lines), evBuf.String())
 	}
 }
 
@@ -172,7 +185,9 @@ func TestFleetEventsPairInstallGateLifecycleEvents(t *testing.T) {
 	openRuns := map[string]int{}
 	sawInstallGateStart := false
 	sawInstallGateEnd := false
-	for _, line := range lines {
+	streamCompleteCount := 0
+	streamCompleteIdx := -1
+	for i, line := range lines {
 		var ev migrate.Event
 		if uErr := json.Unmarshal([]byte(line), &ev); uErr != nil {
 			t.Fatalf("invalid NDJSON event %q: %v", line, uErr)
@@ -184,6 +199,10 @@ func TestFleetEventsPairInstallGateLifecycleEvents(t *testing.T) {
 		payload, _ := ev.Payload.(map[string]any)
 		scope, _ := payload["scope"].(string)
 		nested, _ := payload["nested"].(bool)
+		if payload["stream_complete"] == true {
+			streamCompleteCount++
+			streamCompleteIdx = i
+		}
 		key := scope + "|" + ev.Repo
 		if nested {
 			key += "|nested"
@@ -199,6 +218,9 @@ func TestFleetEventsPairInstallGateLifecycleEvents(t *testing.T) {
 				t.Fatalf("unpaired run_completed without matching run_started for %q:\n%s", key, evBuf.String())
 			}
 			openRuns[key]--
+			if scope == "migrate" && nested && payload["stream_complete"] != false {
+				t.Fatalf("nested migrate run_completed must set stream_complete=false, got: %s", line)
+			}
 			if scope == "migrate" && nested && payload["status"] == "ok" && sawInstallGateStart {
 				sawInstallGateEnd = true
 			}
@@ -214,6 +236,10 @@ func TestFleetEventsPairInstallGateLifecycleEvents(t *testing.T) {
 	if !sawInstallGateStart || !sawInstallGateEnd {
 		t.Fatalf("expected paired nested install_gate_only run_started/run_completed (start=%v end=%v):\n%s",
 			sawInstallGateStart, sawInstallGateEnd, evBuf.String())
+	}
+	if streamCompleteCount != 1 || streamCompleteIdx != len(lines)-1 {
+		t.Fatalf("expected exactly one stream_complete=true on last event (count=%d idx=%d len=%d):\n%s",
+			streamCompleteCount, streamCompleteIdx, len(lines), evBuf.String())
 	}
 }
 

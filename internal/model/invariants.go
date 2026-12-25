@@ -212,6 +212,24 @@ func (d *DiffResult) ValidateInvariants() error {
 	if d.GateStatus == GateFail && len(d.Regressions) == 0 {
 		return errors.New("diff result invariant violated: GateFail with zero regressions")
 	}
+	if d.Decision != "" && !d.Decision.IsValid() {
+		return fmt.Errorf("diff result invariant violated: invalid decision %q", d.Decision)
+	}
+	if d.EvaluatedOptions != nil {
+		wantDecision := GatePass
+		if d.GateStatus == GateFail || (d.EvaluatedOptions.FailOnCompat && len(d.CompatIssues) > 0) {
+			wantDecision = GateFail
+		}
+		if d.Decision != wantDecision {
+			return fmt.Errorf("diff result invariant violated: decision %q does not match evaluated options (want %q)", d.Decision, wantDecision)
+		}
+		if d.Decision == GatePass && len(d.BlockingReasons) > 0 {
+			return fmt.Errorf("diff result invariant violated: GatePass decision with blocking reasons %v", d.BlockingReasons)
+		}
+		if d.Decision == GateFail && len(d.BlockingReasons) == 0 {
+			return errors.New("diff result invariant violated: GateFail decision with empty blocking reasons")
+		}
+	}
 	for i, f := range d.Regressions {
 		if err := f.ValidateInvariants(); err != nil {
 			return fmt.Errorf("regression %d: %w", i, err)
