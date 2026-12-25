@@ -8,26 +8,61 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   GRAMMAR_TAGS: "grammar_subset,grammar_subset_python,grammar_subset_java,grammar_subset_kotlin,grammar_subset_rust,grammar_subset_javascript,grammar_subset_typescript,grammar_subset_tsx,grammar_subset_hcl"
 
 jobs:
   deep-verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v7
         with:
           go-version: '1.27.5'
           cache: true
           cache-dependency-path: go.sum
       - name: Verify Go modules
-        run: go mod verify
-      - name: Run full race test suite
-        run: go test -tags="$GRAMMAR_TAGS" -race -count=1 ./...
+        run: |
+          set -euo pipefail
+          mkdir -p hygiene-report
+          go mod verify 2>&1 | tee -a hygiene-report/summary.txt
+      - name: Run govulncheck vulnerability scan
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p hygiene-report
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -tags="$GRAMMAR_TAGS" ./... 2>&1 | tee -a hygiene-report/summary.txt
+      - name: Run repeated shuffled race test suite
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p hygiene-report
+          go test -tags="$GRAMMAR_TAGS" -race -count=2 -timeout=20m -shuffle=on ./... 2>&1 | tee -a hygiene-report/summary.txt
       - name: Run targeted security-invariant mutation tests
-        run: ./scripts/mutate
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p hygiene-report
+          ./scripts/mutate 2>&1 | tee -a hygiene-report/summary.txt
       - name: Run bounded fuzz smoke sweep
+        if: always()
         env:
           GOFLAGS: -tags=grammar_subset,grammar_subset_python,grammar_subset_java,grammar_subset_kotlin,grammar_subset_rust,grammar_subset_javascript,grammar_subset_typescript,grammar_subset_tsx,grammar_subset_hcl
-        run: FUZZTIME=2s ./scripts/fuzz
+        run: |
+          set -euo pipefail
+          mkdir -p hygiene-report
+          FUZZTIME=2s ./scripts/fuzz 2>&1 | tee -a hygiene-report/summary.txt
+      - name: Upload hygiene summary
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: latis-deep-verify
+          path: hygiene-report/
+          retention-days: 7

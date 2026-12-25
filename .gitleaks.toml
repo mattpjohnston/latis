@@ -1,0 +1,16 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Test identifiers, baseline names, and curve enum fixtures that trigger generic-api-key"
+regexTarget = "secret"
+regexes = [
+    '^loop(11|12)APIHardeningPolicy$',
+    '^TestTLSF4Handshake$',
+    '^w3-live-exposure-drift$',
+    '^TestHardeningAPILoop(4|5|6|7|8|9|1[0-9])$',
+    '^b8_cfn_duplicate_conditions_keys_fail_closed$',
+    '^b15_independent_65_plus_docs_pass_and_65_ambiguous_fail_closed$',
+    '^EC_prime256v1$',
+    '^EC_secp384r1$',
+]
