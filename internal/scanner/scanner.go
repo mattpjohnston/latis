@@ -134,6 +134,7 @@ func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy
 	now := time.Now().UTC()
 	res, fileRecords := evaluateFilesWithAuditState(absRoot, files, pol, ledger, auditLedger, opts, now, NewRootSSHTree(absRoot))
 	res.CommitSHA = gitHeadSHA(ctx, absRoot)
+	policy.AssignOccurrenceIDs(res.CommitSHA, res.ActiveFindings)
 
 	if opts.SaveAuditState {
 		for rel := range auditLedger.Files {

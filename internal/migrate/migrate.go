@@ -55,10 +55,11 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			status = "failed"
 		}
 		payload := map[string]any{
-			"scope":      "migrate",
-			"nested":     opts.Nested,
-			"status":     status,
-			"elapsed_ms": elapsedMS(start),
+			"scope":           "migrate",
+			"nested":          opts.Nested,
+			"status":          status,
+			"elapsed_ms":      elapsedMS(start),
+			"stream_complete": !opts.Nested,
 		}
 		if errMsg != "" {
 			payload["error"] = errMsg

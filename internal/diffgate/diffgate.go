@@ -17,6 +17,17 @@ import (
 	"github.com/mattpjohnston/latis/internal/scanner"
 )
 
+// EvaluateRangeWithOptions runs deterministic posture-delta PR downgrade gating across
+// base..head and computes the effective Decision using opts.
+func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, pol policy.Policy, opts model.DiffEvalOptions) (*model.DiffResult, error) {
+	res, err := EvaluateRange(ctx, repoRoot, gitRange, pol)
+	if err != nil {
+		return nil, err
+	}
+	res.ComputeDecision(opts.FailOnCompat)
+	return res, nil
+}
+
 // EvaluateRange runs deterministic posture-delta PR downgrade gating across base..head.
 func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Policy) (*model.DiffResult, error) {
 	if pol.Pack != "" && !pol.Pack.IsValid() {
@@ -33,11 +44,21 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 		return nil, err
 	}
 
-	baseTreeID, err := resolveImmutableTreeID(ctx, absRoot, baseRef)
+	baseSHA := resolveOptionalCommitSHA(ctx, absRoot, baseRef)
+	baseTreeTarget := baseRef
+	if baseSHA != "" {
+		baseTreeTarget = baseSHA
+	}
+	baseTreeID, err := resolveImmutableTreeID(ctx, absRoot, baseTreeTarget)
 	if err != nil {
 		return nil, fmt.Errorf("resolve base tree %q: %w", baseRef, err)
 	}
-	headTreeID, err := resolveImmutableTreeID(ctx, absRoot, headRef)
+	headSHA := resolveOptionalCommitSHA(ctx, absRoot, headRef)
+	headTreeTarget := headRef
+	if headSHA != "" {
+		headTreeTarget = headSHA
+	}
+	headTreeID, err := resolveImmutableTreeID(ctx, absRoot, headTreeTarget)
 	if err != nil {
 		return nil, fmt.Errorf("resolve head tree %q: %w", headRef, err)
 	}
@@ -360,14 +381,15 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 				continue
 			}
 			regressions = append(regressions, model.Finding{
-				Fingerprint: policy.Fingerprint(policy.RuleGateNewClassical, rel, string(f.Fingerprint)),
-				RuleID:      policy.RuleGateNewClassical,
-				File:        rel,
-				Line:        f.Line,
-				Message:     fmt.Sprintf("New classical/vulnerable crypto introduced (%s): %s", f.RuleID, f.Message),
-				Remediation: f.Remediation,
-				Severity:    model.SeverityError,
-				Posture:     f.Posture,
+				Fingerprint:       policy.Fingerprint(policy.RuleGateNewClassical, rel, string(f.Fingerprint)),
+				SourceFingerprint: f.Fingerprint,
+				RuleID:            policy.RuleGateNewClassical,
+				File:              rel,
+				Line:              f.Line,
+				Message:           fmt.Sprintf("New classical/vulnerable crypto introduced (%s): %s", f.RuleID, f.Message),
+				Remediation:       f.Remediation,
+				Severity:          model.SeverityError,
+				Posture:           f.Posture,
 			})
 		}
 	}
@@ -393,18 +415,24 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 	if len(regressions) > 0 {
 		status = model.GateFail
 	}
+	policy.AssignOccurrenceIDs(headSHA, regressions)
+	policy.AssignOccurrenceIDs(headSHA, compatIssues)
 
-	return &model.DiffResult{
+	res := &model.DiffResult{
 		Repo:         absRoot,
 		Policy:       string(pol.Profile),
 		Pack:         pack,
 		Range:        gitRange,
+		BaseSHA:      baseSHA,
+		HeadSHA:      headSHA,
 		ElapsedMS:    float64(time.Since(start).Microseconds()) / 1000.0,
 		GateStatus:   status,
 		Regressions:  regressions,
 		CompatIssues: compatIssues,
 		ChangedFiles: resultChanged,
-	}, nil
+	}
+	res.ComputeDecision(false)
+	return res, nil
 }
 
 type hardeningRemovedPillars struct {
@@ -662,14 +690,15 @@ func newHardeningFindingRegression(f model.Finding) model.Finding {
 		posture = model.PostureQuantumVulnerable
 	}
 	return model.Finding{
-		Fingerprint: policy.Fingerprint(policy.RuleGateHardeningRegression, f.File, string(f.Fingerprint)),
-		RuleID:      policy.RuleGateHardeningRegression,
-		File:        f.File,
-		Line:        f.Line,
-		Message:     fmt.Sprintf("New hardening violation introduced (%s): %s", f.RuleID, f.Message),
-		Remediation: f.Remediation,
-		Severity:    model.SeverityError,
-		Posture:     posture,
+		Fingerprint:       policy.Fingerprint(policy.RuleGateHardeningRegression, f.File, string(f.Fingerprint)),
+		SourceFingerprint: f.Fingerprint,
+		RuleID:            policy.RuleGateHardeningRegression,
+		File:              f.File,
+		Line:              f.Line,
+		Message:           fmt.Sprintf("New hardening violation introduced (%s): %s", f.RuleID, f.Message),
+		Remediation:       f.Remediation,
+		Severity:          model.SeverityError,
+		Posture:           posture,
 	}
 }
 
@@ -679,14 +708,15 @@ func newHardeningExemptionRegression(f model.Finding) model.Finding {
 		posture = model.PostureQuantumVulnerable
 	}
 	return model.Finding{
-		Fingerprint: policy.Fingerprint(policy.RuleGateHardeningRegression, f.File, "hardening-new-exemption:"+string(f.Fingerprint)),
-		RuleID:      policy.RuleGateHardeningRegression,
-		File:        f.File,
-		Line:        f.Line,
-		Message:     fmt.Sprintf("New inline hardening exemption added without base approval (%s): %s", f.RuleID, f.Message),
-		Remediation: "Remove the inline `# latis-exempt:` / `# pqc-exempt:` comment and remediate the hardening control, or commit a time-bounded waiver in `.latis/feedback.json` on the base branch.",
-		Severity:    model.SeverityError,
-		Posture:     posture,
+		Fingerprint:       policy.Fingerprint(policy.RuleGateHardeningRegression, f.File, "hardening-new-exemption:"+string(f.Fingerprint)),
+		SourceFingerprint: f.Fingerprint,
+		RuleID:            policy.RuleGateHardeningRegression,
+		File:              f.File,
+		Line:              f.Line,
+		Message:           fmt.Sprintf("New inline hardening exemption added without base approval (%s): %s", f.RuleID, f.Message),
+		Remediation:       "Remove the inline `# latis-exempt:` / `# pqc-exempt:` comment and remediate the hardening control (or remove the inline comment and commit a time-bounded waiver in `.latis/feedback.json` on the base branch).",
+		Severity:          model.SeverityError,
+		Posture:           posture,
 	}
 }
 
@@ -1334,6 +1364,19 @@ func splitRange(r string) (string, string, error) {
 		return parts[0], parts[1], nil
 	}
 	return "", "", fmt.Errorf("invalid git range %q (expected base..head or base...head)", r)
+}
+
+func resolveOptionalCommitSHA(ctx context.Context, repoRoot, ref string) string {
+	trimmed := strings.TrimSpace(ref)
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") {
+		return ""
+	}
+	cmd := gitutil.Command(ctx, repoRoot, "rev-parse", "--verify", "--quiet", trimmed+"^{commit}")
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func resolveImmutableTreeID(ctx context.Context, repoRoot, ref string) (string, error) {

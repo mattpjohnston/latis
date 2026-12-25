@@ -109,21 +109,24 @@ const (
 
 // Finding represents a single deterministic PQC issue or PR regression.
 type Finding struct {
-	Fingerprint    Fingerprint    `json:"fingerprint"`
-	RuleID         RuleID         `json:"rule_id"`
-	File           string         `json:"file"`
-	Line           int            `json:"line"`
-	Message        string         `json:"message"`
-	Remediation    string         `json:"remediation,omitempty"`
-	Severity       Severity       `json:"severity"`
-	Posture        Posture        `json:"posture"`
-	Exempted       bool           `json:"exempted"`
-	ExemptNote     string         `json:"exempt_note,omitempty"`
-	IsTest         bool           `json:"is_test"`
-	Feedback       FeedbackStatus `json:"feedback,omitempty"`
-	AuditStatus    AuditStatus    `json:"audit_status,omitempty"`
-	EvidenceSource EvidenceSource `json:"evidence_source,omitempty"`
-	Subkind        FindingSubkind `json:"-"`
+	Fingerprint       Fingerprint    `json:"fingerprint"`
+	OccurrenceID      string         `json:"occurrence_id,omitempty"`
+	SourceFingerprint Fingerprint    `json:"source_fingerprint,omitempty"`
+	PlanStepID        string         `json:"plan_step_id,omitempty"`
+	RuleID            RuleID         `json:"rule_id"`
+	File              string         `json:"file"`
+	Line              int            `json:"line"`
+	Message           string         `json:"message"`
+	Remediation       string         `json:"remediation,omitempty"`
+	Severity          Severity       `json:"severity"`
+	Posture           Posture        `json:"posture"`
+	Exempted          bool           `json:"exempted"`
+	ExemptNote        string         `json:"exempt_note,omitempty"`
+	IsTest            bool           `json:"is_test"`
+	Feedback          FeedbackStatus `json:"feedback,omitempty"`
+	AuditStatus       AuditStatus    `json:"audit_status,omitempty"`
+	EvidenceSource    EvidenceSource `json:"evidence_source,omitempty"`
+	Subkind           FindingSubkind `json:"-"`
 }
 
 // CertDetails holds X.509-specific asset fields when AssetType is "certificate".
@@ -299,17 +302,50 @@ type ScanResult struct {
 	HardeningControls map[string][]string `json:"-"`
 }
 
+// DiffEvalOptions records the gate options applied when computing DiffResult.Decision.
+type DiffEvalOptions struct {
+	FailOnCompat bool `json:"fail_on_compat"`
+}
+
 // DiffResult holds the deterministic PR downgrade gate result.
 type DiffResult struct {
-	Repo         string     `json:"repo"`
-	Policy       string     `json:"policy"`
-	Pack         PackID     `json:"pack,omitempty"`
-	Range        string     `json:"range"`
-	ElapsedMS    float64    `json:"elapsed_ms"`
-	GateStatus   GateStatus `json:"gate_status"`
-	Regressions  []Finding  `json:"regressions"`
-	CompatIssues []Finding  `json:"compat_issues"`
-	ChangedFiles []string   `json:"changed_files"`
+	Repo             string           `json:"repo"`
+	Policy           string           `json:"policy"`
+	Pack             PackID           `json:"pack,omitempty"`
+	Range            string           `json:"range"`
+	BaseSHA          string           `json:"base_sha,omitempty"`
+	HeadSHA          string           `json:"head_sha,omitempty"`
+	ElapsedMS        float64          `json:"elapsed_ms"`
+	GateStatus       GateStatus       `json:"gate_status"`
+	Decision         GateStatus       `json:"decision,omitempty"`
+	BlockingReasons  []string         `json:"blocking_reasons,omitempty"`
+	EvaluatedOptions *DiffEvalOptions `json:"evaluated_options,omitempty"`
+	Regressions      []Finding        `json:"regressions"`
+	CompatIssues     []Finding        `json:"compat_issues"`
+	ChangedFiles     []string         `json:"changed_files"`
+}
+
+// ComputeDecision populates the canonical effective Decision, BlockingReasons,
+// and EvaluatedOptions while preserving legacy regression-only GateStatus.
+func (d *DiffResult) ComputeDecision(failOnCompat bool) {
+	if d == nil {
+		return
+	}
+	var reasons []string
+	if len(d.Regressions) > 0 || d.GateStatus == GateFail {
+		reasons = append(reasons, "regressions")
+	}
+	if failOnCompat && len(d.CompatIssues) > 0 {
+		reasons = append(reasons, "compat_issues")
+	}
+	d.EvaluatedOptions = &DiffEvalOptions{FailOnCompat: failOnCompat}
+	if len(reasons) > 0 {
+		d.Decision = GateFail
+		d.BlockingReasons = reasons
+		return
+	}
+	d.Decision = GatePass
+	d.BlockingReasons = nil
 }
 
 // RuleMeta describes a canonical Latis rule for SARIF and docs.

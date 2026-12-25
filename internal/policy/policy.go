@@ -759,3 +759,47 @@ func Fingerprint(ruleID model.RuleID, relFile, key string) model.Fingerprint {
 	h := sha256.Sum256([]byte(string(ruleID) + "|" + filepath.ToSlash(relFile) + "|" + strings.TrimSpace(key)))
 	return model.Fingerprint("latis-" + hex.EncodeToString(h[:8]))
 }
+
+// OccurrenceID computes a deterministic revision-bound identifier for one finding
+// occurrence so multiple findings sharing a stable Fingerprint stay distinguishable.
+func OccurrenceID(revision, relFile string, line int, ruleID model.RuleID, fp model.Fingerprint, subkind model.FindingSubkind, ordinal int) string {
+	key := fmt.Sprintf("%s|%s|%d|%s|%s|%s|%d",
+		strings.TrimSpace(revision),
+		filepath.ToSlash(relFile),
+		line,
+		ruleID,
+		fp,
+		subkind,
+		ordinal,
+	)
+	h := sha256.Sum256([]byte(key))
+	return "occ-" + hex.EncodeToString(h[:8])
+}
+
+// AssignOccurrenceIDs populates deterministic, unique revision-bound OccurrenceID values
+// on findings, disambiguating identical tuples by ordinal.
+func AssignOccurrenceIDs(revision string, findings []model.Finding) {
+	if strings.TrimSpace(revision) == "" {
+		return
+	}
+	type occKey struct {
+		file    string
+		line    int
+		rule    model.RuleID
+		fp      model.Fingerprint
+		subkind model.FindingSubkind
+	}
+	seen := make(map[occKey]int, len(findings))
+	for i := range findings {
+		k := occKey{
+			file:    findings[i].File,
+			line:    findings[i].Line,
+			rule:    findings[i].RuleID,
+			fp:      findings[i].Fingerprint,
+			subkind: findings[i].Subkind,
+		}
+		ord := seen[k]
+		seen[k] = ord + 1
+		findings[i].OccurrenceID = OccurrenceID(revision, k.file, k.line, k.rule, k.fp, k.subkind, ord)
+	}
+}

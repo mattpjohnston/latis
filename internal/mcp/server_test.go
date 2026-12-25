@@ -368,3 +368,81 @@ func TestMCPVerifyStepRejectsUnknownRuleID(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPDiffDefaultsAndEffectiveDecisionParity(t *testing.T) {
+	repoDir := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Latis Test",
+			"GIT_AUTHOR_EMAIL=test@latis.invalid",
+			"GIT_COMMITTER_NAME=Latis Test",
+			"GIT_COMMITTER_EMAIL=test@latis.invalid",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	write := func(rel, body string) {
+		t.Helper()
+		full := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run("init", "-b", "main")
+	write("nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n")
+	write("deploy/Dockerfile.legacy", "FROM alpine:3.19\nRUN apk add openssl=3.0.13-r0\n")
+	run("add", ".")
+	run("commit", "-m", "base")
+	run("checkout", "-b", "feat")
+	write("nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+	run("commit", "-am", "upgrade without openssl bump")
+
+	srv, err := mcp.NewServer(mcp.Config{RepoRoot: repoDir, Pack: model.PackPQC})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replies := sendRPC(t, srv,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"latis_diff","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"latis_diff","arguments":{"fail_on_compat":true}}}`,
+	)
+	if len(replies) != 2 {
+		t.Fatalf("expected 2 replies, got %d", len(replies))
+	}
+
+	defPayload, isErr := toolJSON(t, replies[0])
+	if isErr {
+		t.Fatalf("default latis_diff failed: %+v", defPayload)
+	}
+	if defPayload["range"] != "main..HEAD" {
+		t.Fatalf("expected default range main..HEAD, got %v", defPayload["range"])
+	}
+	if defPayload["gate_status"] != "PASS" || defPayload["decision"] != "PASS" {
+		t.Fatalf("expected default compat-only gate_status=PASS decision=PASS, got %+v", defPayload)
+	}
+	if defPayload["base_sha"] == "" || defPayload["head_sha"] == "" {
+		t.Fatalf("expected resolved base_sha and head_sha, got %+v", defPayload)
+	}
+	evalOpts, _ := defPayload["evaluated_options"].(map[string]any)
+	if evalOpts["fail_on_compat"] != false {
+		t.Fatalf("expected default fail_on_compat=false, got %+v", evalOpts)
+	}
+
+	strictPayload, isErr := toolJSON(t, replies[1])
+	if isErr {
+		t.Fatalf("strict latis_diff failed: %+v", strictPayload)
+	}
+	if strictPayload["gate_status"] != "PASS" || strictPayload["decision"] != "FAIL" {
+		t.Fatalf("expected fail_on_compat=true gate_status=PASS decision=FAIL, got %+v", strictPayload)
+	}
+	reasons, _ := strictPayload["blocking_reasons"].([]any)
+	if len(reasons) != 1 || reasons[0] != "compat_issues" {
+		t.Fatalf("expected blocking_reasons=[compat_issues], got %+v", strictPayload["blocking_reasons"])
+	}
+}

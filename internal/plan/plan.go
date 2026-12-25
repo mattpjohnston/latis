@@ -145,6 +145,11 @@ func Build(res *model.ScanResult, baseBranch string) *Plan {
 		files := uniqueFiles(findings)
 		rules := uniqueRules(findings)
 		deps := computeDeps(def.id, wave1Present, hardenAccessPresent, sshKexPresent, liveTLSPresent, liveSSHPresent)
+		linkedFindings := make([]model.Finding, len(findings))
+		for i, f := range findings {
+			f.PlanStepID = def.id
+			linkedFindings[i] = f
+		}
 
 		stepBase := ""
 		if def.scope != ScopeLiveInfra {
@@ -167,8 +172,8 @@ func Build(res *model.ScanResult, baseBranch string) *Plan {
 			DependsOn:    deps,
 			Files:        files,
 			Rules:        rules,
-			FindingCount: len(findings),
-			Findings:     findings,
+			FindingCount: len(linkedFindings),
+			Findings:     linkedFindings,
 			VerifyCmds:   buildVerifyCmds(def.id, def.scope, stepBase, files, res.Pack),
 		}
 		out.Steps = append(out.Steps, step)

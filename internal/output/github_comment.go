@@ -16,9 +16,10 @@ func RenderPRMarkdown(res *model.DiffResult) string {
 		marker = "<!-- latis-hardening-gate -->"
 	}
 	title := gateTitleForPack(res.Pack)
+	decision := effectiveDiffDecision(res)
 	b.WriteString(marker + "\n")
 
-	if res.GateStatus == model.GatePass && len(res.CompatIssues) == 0 {
+	if decision == model.GatePass && len(res.CompatIssues) == 0 {
 		if res.Pack == model.PackHardening {
 			fmt.Fprintf(&b, "### %s: PASS (0 regressions)\n\n", title)
 		} else {
@@ -40,7 +41,7 @@ func RenderPRMarkdown(res *model.DiffResult) string {
 		return b.String()
 	}
 
-	if res.GateStatus == model.GateFail {
+	if decision == model.GateFail {
 		summary := fmt.Sprintf("%d %s", len(res.Regressions), pluralize(len(res.Regressions), "regression", "regressions"))
 		if len(res.CompatIssues) > 0 {
 			summary += fmt.Sprintf(", %d compatibility %s", len(res.CompatIssues), pluralize(len(res.CompatIssues), "warning", "warnings"))
@@ -92,6 +93,12 @@ func writeDiffMarkdownMeta(b *strings.Builder, res *model.DiffResult) {
 	if res.Range != "" {
 		fmt.Fprintf(b, "- Range: %s\n", mdCodeSpan(res.Range))
 	}
+	if res.BaseSHA != "" {
+		fmt.Fprintf(b, "- Base SHA: %s\n", mdCodeSpan(res.BaseSHA))
+	}
+	if res.HeadSHA != "" {
+		fmt.Fprintf(b, "- Head SHA: %s\n", mdCodeSpan(res.HeadSHA))
+	}
 	if res.Policy != "" {
 		fmt.Fprintf(b, "- Policy: %s\n", mdCodeSpan(res.Policy))
 	}
@@ -124,6 +131,13 @@ func writePRFindingDetail(b *strings.Builder, f model.Finding) {
 	}
 	if ev := formatEvidence(f.AuditStatus, f.EvidenceSource); ev != "" {
 		fmt.Fprintf(b, "  - Evidence: %s\n", normalizeMDLine(ev))
+	}
+	if f.SourceFingerprint != "" {
+		if strings.Contains(f.Message, "inline hardening exemption") {
+			fmt.Fprintf(b, "  - Source fingerprint (remove inline exemption before waiving): %s\n", mdCodeSpan(string(f.SourceFingerprint)))
+		} else {
+			fmt.Fprintf(b, "  - Waiver fingerprint: %s\n", mdCodeSpan(string(f.SourceFingerprint)))
+		}
 	}
 	fmt.Fprintf(b, "  - Finding: %s\n", normalizeMDLine(f.Message))
 	if f.Remediation != "" {

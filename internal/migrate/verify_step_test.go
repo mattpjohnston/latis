@@ -2490,3 +2490,53 @@ func TestRunVerifyStepLoop14NestedWildcardAliasBackupAndControl(t *testing.T) {
 		t.Fatalf("B13.1 positive active expected InvalidDirective failure, err=%v rep=%+v", err, posActive)
 	}
 }
+
+func TestVerifyStepApprovedVsEffectiveTargets(t *testing.T) {
+	t.Parallel()
+	dir := initTestGitRepo(t, map[string]string{
+		"a.conf": "http { server { listen 80; location / { proxy_pass http://127.0.0.1:8080; } } }\n",
+		"b.conf": "http { server { listen 80; location / { proxy_pass http://127.0.0.1:8080; } } }\n",
+	})
+	commitFile(t, dir, "fix", "a.conf", "http {\n  limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;\n  server {\n    listen 80;\n    location / {\n      limit_req zone=api burst=20 nodelay;\n      proxy_pass http://127.0.0.1:8080;\n    }\n  }\n}\n", "harden a")
+	planPath := filepath.Join(dir, "plan.json")
+	planBody := `{"base_branch":"main","pack":"hardening","steps":[{"id":"w1-hardening","wave":1,"scope":"repo-hardening","base_branch":"main","branch":"fix","files":["a.conf","b.conf"],"rules":["LATIS-HARD-001"]}]}`
+	if err := os.WriteFile(planPath, []byte(planBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol.Pack = model.PackHardening
+
+	sameRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: dir, Policy: pol, PlanPath: planPath, StepID: "w1-hardening", BaseRef: "main", HeadRef: "fix", NoExec: true,
+	})
+	if err != nil {
+		t.Fatalf("RunVerifyStep default targets: %v", err)
+	}
+	if sameRep.ScopeOverridden || strings.Join(sameRep.ApprovedTargets, ",") != "a.conf,b.conf" || strings.Join(sameRep.EffectiveTargets, ",") != "a.conf,b.conf" {
+		t.Fatalf("expected un-overridden approved/effective targets, got approved=%v effective=%v overridden=%v",
+			sameRep.ApprovedTargets, sameRep.EffectiveTargets, sameRep.ScopeOverridden)
+	}
+
+	overrideRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: dir, Policy: pol, PlanPath: planPath, StepID: "w1-hardening", BaseRef: "main", HeadRef: "fix", Targets: []string{"a.conf"}, NoExec: true,
+	})
+	if err != nil {
+		t.Fatalf("RunVerifyStep overridden targets: %v", err)
+	}
+	if !overrideRep.ScopeOverridden || strings.Join(overrideRep.ApprovedTargets, ",") != "a.conf,b.conf" || strings.Join(overrideRep.EffectiveTargets, ",") != "a.conf" {
+		t.Fatalf("expected ScopeOverridden=true with narrowed EffectiveTargets, got approved=%v effective=%v overridden=%v",
+			overrideRep.ApprovedTargets, overrideRep.EffectiveTargets, overrideRep.ScopeOverridden)
+	}
+	sameMD := migrate.RenderVerifyStepMarkdown(sameRep)
+	if strings.Contains(sameMD, "Scope overridden:") {
+		t.Fatalf("non-overridden verify-step markdown must omit Scope overridden line:\n%s", sameMD)
+	}
+	overrideMD := migrate.RenderVerifyStepMarkdown(overrideRep)
+	wantScopeLine := "- Scope overridden: approved `a.conf`, `b.conf`, effective `a.conf`"
+	if !strings.Contains(overrideMD, wantScopeLine) {
+		t.Fatalf("overridden verify-step markdown missing %q:\n%s", wantScopeLine, overrideMD)
+	}
+}

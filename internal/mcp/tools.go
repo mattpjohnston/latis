@@ -52,14 +52,14 @@ func (s *Server) toolDefinitions() []toolDef {
 		},
 		{
 			Name:        "latis_diff",
-			Description: "Evaluate a git range (base..head) for posture regressions and cross-file runtime compatibility issues.",
+			Description: "Evaluate a git range (base..head) for posture regressions and cross-file runtime compatibility issues. Read 'decision' for the effective gate result ('gate_status' remains regression-only PASS/FAIL for compatibility).",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"range":          map[string]any{"type": "string", "description": "Git range base..head (default HEAD~1..HEAD)."},
+					"range":          map[string]any{"type": "string", "description": "Git range base..head (default main..HEAD)."},
 					"policy":         map[string]any{"type": "string", "description": "Policy profile."},
 					"pack":           map[string]any{"type": "string", "description": "Rule pack: pqc, hardening, or all."},
-					"fail_on_compat": map[string]any{"type": "boolean", "description": "Include compatibility issues as gate failures (default true)."},
+					"fail_on_compat": map[string]any{"type": "boolean", "description": "Include compatibility issues as blocking decision reasons (default false)."},
 				},
 			},
 		},
@@ -402,7 +402,7 @@ func (s *Server) handleDiff(ctx context.Context, raw json.RawMessage) (any, erro
 	}
 	gitRange := strings.TrimSpace(args.Range)
 	if gitRange == "" {
-		gitRange = "HEAD~1..HEAD"
+		gitRange = "main..HEAD"
 	}
 	if err = validateSafeGitArg("range", gitRange); err != nil {
 		return nil, err
@@ -412,27 +412,30 @@ func (s *Server) handleDiff(ctx context.Context, raw json.RawMessage) (any, erro
 			return nil, fmt.Errorf("invalid range %q: leading '-' is not allowed", gitRange)
 		}
 	}
-	res, err := diffgate.EvaluateRange(ctx, s.cfg.RepoRoot, gitRange, pol)
-	if err != nil {
-		return nil, err
-	}
-	failCompat := true
+	failCompat := false
 	if args.FailOnCompat != nil {
 		failCompat = *args.FailOnCompat
 	}
-	effectiveGate := res.GateStatus
-	if failCompat && len(res.CompatIssues) > 0 {
-		effectiveGate = model.GateFail
+	res, err := diffgate.EvaluateRangeWithOptions(ctx, s.cfg.RepoRoot, gitRange, pol, model.DiffEvalOptions{
+		FailOnCompat: failCompat,
+	})
+	if err != nil {
+		return nil, err
 	}
 	return map[string]any{
-		"repo":          res.Repo,
-		"policy":        res.Policy,
-		"pack":          res.Pack,
-		"range":         res.Range,
-		"gate_status":   effectiveGate,
-		"changed_files": res.ChangedFiles,
-		"regressions":   res.Regressions,
-		"compat_issues": res.CompatIssues,
+		"repo":              res.Repo,
+		"policy":            res.Policy,
+		"pack":              res.Pack,
+		"range":             res.Range,
+		"base_sha":          res.BaseSHA,
+		"head_sha":          res.HeadSHA,
+		"gate_status":       res.GateStatus,
+		"decision":          res.Decision,
+		"blocking_reasons":  res.BlockingReasons,
+		"evaluated_options": res.EvaluatedOptions,
+		"changed_files":     res.ChangedFiles,
+		"regressions":       res.Regressions,
+		"compat_issues":     res.CompatIssues,
 	}, nil
 }
 

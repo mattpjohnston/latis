@@ -83,13 +83,39 @@ func TestDiffGateAllFourScenarios(t *testing.T) {
 	if err != nil || r3.GateStatus != model.GateFail || len(r3.Regressions) != 1 || r3.Regressions[0].RuleID != policy.RuleGateNewClassical {
 		t.Fatalf("pr-new-auth unexpected: err=%v res=%+v", err, r3)
 	}
+	if r3.BaseSHA == "" || r3.HeadSHA == "" || r3.Decision != model.GateFail {
+		t.Fatalf("expected resolved BaseSHA/HeadSHA and Decision=FAIL on r3, got %+v", r3)
+	}
+	if r3.Regressions[0].SourceFingerprint == "" || !strings.HasPrefix(r3.Regressions[0].OccurrenceID, "occ-") {
+		t.Fatalf("expected SourceFingerprint and OccurrenceID on RuleGateNewClassical, got %+v", r3.Regressions[0])
+	}
+	if invErr := r3.ValidateInvariants(); invErr != nil {
+		t.Fatalf("r3 ValidateInvariants: %v", invErr)
+	}
 
 	r4, err := diffgate.EvaluateRange(ctx, dir, "main..pr-upgrade-with-compat-risk", pol)
 	if err != nil || r4.GateStatus != model.GatePass || len(r4.Regressions) != 0 {
 		t.Fatalf("pr-upgrade-with-compat-risk should pass downgrade gate: err=%v res=%+v", err, r4)
 	}
+	if r4.Decision != model.GatePass || r4.EvaluatedOptions == nil || r4.EvaluatedOptions.FailOnCompat {
+		t.Fatalf("expected default r4 Decision=PASS with fail_on_compat=false, got %+v", r4)
+	}
 	if len(r4.CompatIssues) == 0 || r4.CompatIssues[0].RuleID != policy.RuleCompatMismatch {
 		t.Fatalf("expected cross-file LATIS-COMPAT-001 warning on pr-4, got %+v", r4.CompatIssues)
+	}
+	if !strings.HasPrefix(r4.CompatIssues[0].OccurrenceID, "occ-") {
+		t.Fatalf("expected OccurrenceID on compat issue, got %+v", r4.CompatIssues[0])
+	}
+
+	r4Strict, err := diffgate.EvaluateRangeWithOptions(ctx, dir, "main..pr-upgrade-with-compat-risk", pol, model.DiffEvalOptions{FailOnCompat: true})
+	if err != nil || r4Strict.GateStatus != model.GatePass || r4Strict.Decision != model.GateFail {
+		t.Fatalf("expected r4Strict GateStatus=PASS Decision=FAIL, err=%v res=%+v", err, r4Strict)
+	}
+	if len(r4Strict.BlockingReasons) != 1 || r4Strict.BlockingReasons[0] != "compat_issues" {
+		t.Fatalf("expected blocking_reasons=[compat_issues], got %+v", r4Strict.BlockingReasons)
+	}
+	if invErr := r4Strict.ValidateInvariants(); invErr != nil {
+		t.Fatalf("r4Strict ValidateInvariants: %v", invErr)
 	}
 
 	// TLS 1.3-only hybrid curve removal (keeps TLSv1.3 without reintroducing TLSv1.2) must still emit RuleGateTLSDowngrade.
@@ -101,6 +127,97 @@ func TestDiffGateAllFourScenarios(t *testing.T) {
 	r5, err := diffgate.EvaluateRange(ctx, dir, "main..pr-tls13-drop-hybrid-kex", pol)
 	if err != nil || r5.GateStatus != model.GateFail || len(r5.Regressions) != 1 || r5.Regressions[0].RuleID != policy.RuleGateTLSDowngrade {
 		t.Fatalf("pr-tls13-drop-hybrid-kex unexpected: err=%v res=%+v", err, r5)
+	}
+}
+
+func TestDiffGateInlineHardeningExemptionRequiresCommentRemovalForWaiver(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	ctx := t.Context()
+	mustGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@latis.sh",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@latis.sh",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	write := func(rel, content string) {
+		t.Helper()
+		p := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustGit("init", "-b", "main")
+	write("README.md", "# test\n")
+	mustGit("add", "README.md")
+	mustGit("commit", "-m", "init")
+
+	// Add an inline-exempted hardening violation on a feature branch to learn its source fingerprint.
+	mustGit("checkout", "-b", "exempt-head")
+	write("nginx.conf", "http {\n  server {\n    listen 80; # latis-exempt: temporary\n    location / { proxy_pass http://127.0.0.1:8080; }\n  }\n}\n")
+	mustGit("add", "nginx.conf")
+	mustGit("commit", "-m", "add inline exemption")
+
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol.Pack = model.PackHardening
+
+	resNoWaiver, err := diffgate.EvaluateRange(ctx, dir, "main..exempt-head", pol)
+	if err != nil || resNoWaiver.GateStatus != model.GateFail || len(resNoWaiver.Regressions) == 0 {
+		t.Fatalf("expected inline exemption regression, err=%v res=%+v", err, resNoWaiver)
+	}
+	srcFP := resNoWaiver.Regressions[0].SourceFingerprint
+	if srcFP == "" {
+		t.Fatalf("expected SourceFingerprint on inline exemption regression: %+v", resNoWaiver.Regressions[0])
+	}
+
+	// Commit a waiver for SourceFingerprint on main: while the inline comment remains in head, gate MUST still fail.
+	mustGit("checkout", "main")
+	ledger := &policy.FeedbackLedger{Version: "1"}
+	if uErr := ledger.Upsert(policy.FeedbackEntry{
+		Fingerprint: srcFP,
+		RuleID:      policy.RuleHardeningWAF,
+		File:        "nginx.conf",
+		Status:      model.FeedbackFalsePos,
+		ExpiresAt:   "2028-12-31",
+		Reason:      "base waiver test",
+	}); uErr != nil {
+		t.Fatal(uErr)
+	}
+	if sErr := ledger.Save(dir); sErr != nil {
+		t.Fatal(sErr)
+	}
+	mustGit("add", ".latis/feedback.json")
+	mustGit("commit", "-m", "add base waiver")
+
+	resWithInline, err := diffgate.EvaluateRange(ctx, dir, "main..exempt-head", pol)
+	if err != nil || resWithInline.GateStatus != model.GateFail {
+		t.Fatalf("expected base waiver NOT to suppress active inline exemption comment, err=%v res=%+v", err, resWithInline)
+	}
+
+	// Removing the inline comment while keeping the base waiver allows the gate to pass.
+	mustGit("checkout", "main")
+	mustGit("checkout", "-b", "comment-removed")
+	write("nginx.conf", "http {\n  server {\n    listen 80;\n    location / { proxy_pass http://127.0.0.1:8080; }\n  }\n}\n")
+	mustGit("add", "nginx.conf")
+	mustGit("commit", "-m", "remove inline exemption comment")
+
+	resCommentRemoved, err := diffgate.EvaluateRange(ctx, dir, "main..comment-removed", pol)
+	if err != nil || resCommentRemoved.GateStatus != model.GatePass {
+		t.Fatalf("expected gate to pass once inline comment removed with base waiver, err=%v res=%+v", err, resCommentRemoved)
 	}
 }
 

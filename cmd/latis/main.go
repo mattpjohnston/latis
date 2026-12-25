@@ -203,7 +203,9 @@ func runDiff(ctx context.Context, args []string) (int, error) {
 	}
 	pol.Pack = pack
 
-	res, err := diffgate.EvaluateRange(ctx, repo, *gitRange, pol)
+	res, err := diffgate.EvaluateRangeWithOptions(ctx, repo, *gitRange, pol, model.DiffEvalOptions{
+		FailOnCompat: *failOnCompat,
+	})
 	if err != nil {
 		return 1, err
 	}
@@ -215,15 +217,9 @@ func runDiff(ctx context.Context, args []string) (int, error) {
 			return 1, err
 		}
 	}
-	displayRes := res
-	if *failOnCompat && res.GateStatus == model.GatePass && len(res.CompatIssues) > 0 {
-		cp := *res
-		cp.GateStatus = model.GateFail
-		displayRes = &cp
-	}
 
 	if *prComment != "" {
-		md := output.RenderPRMarkdown(displayRes)
+		md := output.RenderPRMarkdown(res)
 		if err := os.WriteFile(*prComment, []byte(md), 0o600); err != nil {
 			return 1, err
 		}
@@ -232,10 +228,10 @@ func runDiff(ctx context.Context, args []string) (int, error) {
 	if *jsonOut {
 		writeJSON(res)
 	} else {
-		fmt.Print(output.RenderDiffText(displayRes))
+		fmt.Print(output.RenderDiffText(res))
 	}
 
-	if res.GateStatus == model.GateFail || (*failOnCompat && len(res.CompatIssues) > 0) {
+	if res.Decision == model.GateFail {
 		return 1, nil
 	}
 	return 0, nil
@@ -609,26 +605,62 @@ func loadScanInput(path string) (*model.ScanResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read plan input %s: %w", path, err)
 	}
-	var wrapped struct {
-		Scan *model.ScanResult `json:"scan"`
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return nil, fmt.Errorf("parse plan input %s: %w", path, err)
 	}
-	if err := json.Unmarshal(data, &wrapped); err == nil && wrapped.Scan != nil {
-		if wrapped.Scan.Pack != "" && !wrapped.Scan.Pack.IsValid() {
-			return nil, fmt.Errorf("plan input %s has invalid pack %q", path, wrapped.Scan.Pack)
+	if rawScan, hasScan := obj["scan"]; hasScan && len(bytes.TrimSpace(rawScan)) > 0 && string(bytes.TrimSpace(rawScan)) != "null" {
+		var wrappedObj map[string]json.RawMessage
+		if err := json.Unmarshal(rawScan, &wrappedObj); err != nil {
+			return nil, fmt.Errorf("parse wrapped scan report in %s: %w", path, err)
 		}
-		return wrapped.Scan, nil
+		return decodeValidatedScanObject(path, rawScan, wrappedObj)
+	}
+	return decodeValidatedScanObject(path, data, obj)
+}
+
+func decodeValidatedScanObject(path string, raw []byte, obj map[string]json.RawMessage) (*model.ScanResult, error) {
+	if hasAnyJSONKey(obj, "gate_status", "regressions", "compat_issues", "range") {
+		return nil, fmt.Errorf("plan input %s is a diff gate report, not a scan or probe report; re-run with output from 'latis scan' or 'latis probe'", path)
+	}
+	if hasAnyJSONKey(obj, "runner", "max_retries") && hasAnyJSONKey(obj, "steps") {
+		return nil, fmt.Errorf("plan input %s is a migration report, not a scan or probe report; re-run with output from 'latis scan' or 'latis probe'", path)
+	}
+	if hasAnyJSONKey(obj, "steps", "total_steps") {
+		return nil, fmt.Errorf("plan input %s is a remediation plan report, not a scan or probe report; re-run with output from 'latis scan' or 'latis probe'", path)
+	}
+	if rawSchema, hasSchema := obj["schema_version"]; hasSchema {
+		var schema string
+		if json.Unmarshal(rawSchema, &schema) == nil && strings.HasPrefix(schema, "latis-verify-step/") {
+			return nil, fmt.Errorf("plan input %s is a verify-step report, not a scan or probe report; re-run with output from 'latis scan' or 'latis probe'", path)
+		}
+	}
+	if hasAnyJSONKey(obj, "checks") && hasAnyJSONKey(obj, "verdict") {
+		return nil, fmt.Errorf("plan input %s is a verify-step report, not a scan or probe report; re-run with output from 'latis scan' or 'latis probe'", path)
+	}
+	if !hasAnyJSONKey(obj, "findings", "assets", "files_scanned", "certs_inspected") {
+		return nil, fmt.Errorf("plan input %s does not contain a Latis scan or probe report; re-run with output from 'latis scan' or 'latis probe'", path)
 	}
 	var direct model.ScanResult
-	if err := json.Unmarshal(data, &direct); err != nil {
+	if err := json.Unmarshal(raw, &direct); err != nil {
 		return nil, fmt.Errorf("parse plan input %s: %w", path, err)
 	}
 	if direct.Repo == "" && direct.Policy == "" && len(direct.ActiveFindings) == 0 && len(direct.Assets) == 0 {
-		return nil, fmt.Errorf("plan input %s does not contain a Latis scan or probe report", path)
+		return nil, fmt.Errorf("plan input %s does not contain a Latis scan or probe report; re-run with output from 'latis scan' or 'latis probe'", path)
 	}
 	if direct.Pack != "" && !direct.Pack.IsValid() {
 		return nil, fmt.Errorf("plan input %s has invalid pack %q", path, direct.Pack)
 	}
 	return &direct, nil
+}
+
+func hasAnyJSONKey(obj map[string]json.RawMessage, keys ...string) bool {
+	for _, k := range keys {
+		if _, ok := obj[k]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func runMigrate(ctx context.Context, args []string) (int, error) {
