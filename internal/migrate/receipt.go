@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -300,6 +301,120 @@ func disambiguateCheckNames(checks []CheckResult) []string {
 	return names
 }
 
+const (
+	agentPolicyObligationID    = "agent.policy.non_expansion"
+	agentPolicyObligationScope = "agent-policy/v1"
+)
+
+type agentPolicyObligationDigestInput struct {
+	ID               string `json:"id"`
+	Version          int    `json:"version"`
+	Scope            string `json:"scope"`
+	BasePolicyDigest string `json:"base_policy_digest"`
+	HeadPolicyDigest string `json:"head_policy_digest"`
+}
+
+type agentPolicyEvidenceDigestInput struct {
+	ObligationDigest     string             `json:"obligation_digest"`
+	Outcome              model.CheckOutcome `json:"outcome"`
+	ReasonCode           model.ReasonCode   `json:"reason_code,omitempty"`
+	CounterexampleDigest string             `json:"counterexample_digest,omitempty"`
+}
+
+func buildObligationsFromChecks(checks []CheckResult, policyDigest, latisVersion string) ([]receipt.ObligationEntry, error) {
+	var out []receipt.ObligationEntry
+	for _, chk := range checks {
+		if chk.Name != "agent-policy-diff" {
+			continue
+		}
+		outcome := chk.Outcome
+		if outcome == "" {
+			if chk.Passed {
+				outcome = model.OutcomeProven
+			} else {
+				outcome = model.OutcomeFailed
+			}
+		}
+		obDigest, err := receipt.CanonicalDigest(agentPolicyObligationDigestInput{
+			ID:               agentPolicyObligationID,
+			Version:          1,
+			Scope:            agentPolicyObligationScope,
+			BasePolicyDigest: chk.basePolicyDigest,
+			HeadPolicyDigest: chk.headPolicyDigest,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("compute obligation_digest for %s: %w", agentPolicyObligationID, err)
+		}
+		var ceDigest string
+		if chk.Counterexample != nil {
+			ceDigest, err = receipt.CanonicalDigest(chk.Counterexample)
+			if err != nil {
+				return nil, fmt.Errorf("compute counterexample_digest for %s: %w", agentPolicyObligationID, err)
+			}
+		}
+		evDigest, err := receipt.CanonicalDigest(agentPolicyEvidenceDigestInput{
+			ObligationDigest:     obDigest,
+			Outcome:              outcome,
+			ReasonCode:           chk.ReasonCode,
+			CounterexampleDigest: ceDigest,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("compute evidence digest for %s: %w", agentPolicyObligationID, err)
+		}
+		out = append(out, receipt.ObligationEntry{
+			ID:               agentPolicyObligationID,
+			Version:          1,
+			ProvenanceClass:  model.ProvenanceIndependentlyVerified,
+			Method:           model.MethodSymbolicContainment,
+			Outcome:          outcome,
+			ReasonCode:       chk.ReasonCode,
+			Scope:            agentPolicyObligationScope,
+			PolicyDigest:     policyDigest,
+			SemanticsDigest:  receipt.SHA256Digest([]byte(agentPolicyObligationScope)),
+			ObligationDigest: obDigest,
+			Engine: receipt.ObligationEngine{
+				Name:    "latis-native",
+				Version: latisVersion,
+			},
+			Coverage: receipt.ObligationCoverage{
+				CompleteForScope: outcome != model.OutcomeUnknown,
+			},
+			Evidence: receipt.ObligationEvidence{
+				Kind:   model.EvidenceReplayableObligation,
+				Digest: evDigest,
+			},
+			CounterexampleDigest: ceDigest,
+		})
+	}
+	return out, nil
+}
+
+func normalizeObligationsForCompare(items []receipt.ObligationEntry) []receipt.ObligationEntry {
+	if len(items) == 0 {
+		return []receipt.ObligationEntry{}
+	}
+	out := slices.Clone(items)
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+func compareReplayObligations(want, got []receipt.ObligationEntry) (bool, string) {
+	wantBytes, wantErr := receipt.CanonicalJSON(normalizeObligationsForCompare(want))
+	if wantErr != nil {
+		return false, fmt.Sprintf("canonicalize receipt obligations: %v", wantErr)
+	}
+	gotBytes, gotErr := receipt.CanonicalJSON(normalizeObligationsForCompare(got))
+	if gotErr != nil {
+		return false, fmt.Sprintf("canonicalize replayed obligations: %v", gotErr)
+	}
+	if !bytes.Equal(wantBytes, gotBytes) {
+		return false, "replay obligations did not match receipt obligations"
+	}
+	return true, ""
+}
+
 // BuildReceiptFromVerifyStep constructs, normalizes, and seals a canonical v1 receipt
 // from a VerifyStepReport and its governing policy and evaluation timestamp.
 func BuildReceiptFromVerifyStep(
@@ -416,6 +531,18 @@ func BuildReceiptFromVerifyStep(
 		}
 	}
 
+	policyDigest := polForDigest.CanonicalDigest()
+	obligations, obErr := buildObligationsFromChecks(rep.Checks, policyDigest, latisVersion)
+	if obErr != nil {
+		return nil, obErr
+	}
+
+	var agentActionsEntry *receipt.AgentActionsEntry
+	if rep.AgentActions != nil {
+		cp := *rep.AgentActions
+		agentActionsEntry = &cp
+	}
+
 	verdict := rep.Verdict
 	if verdict == "" {
 		verdict = computeVerifyVerdict(rep.Checks)
@@ -428,7 +555,7 @@ func BuildReceiptFromVerifyStep(
 		EvaluationTimestamp:    evalNow.Format(time.RFC3339Nano),
 		LatisVersion:           latisVersion,
 		Policy:                 policyName,
-		PolicyDigest:           polForDigest.CanonicalDigest(),
+		PolicyDigest:           policyDigest,
 		Pack:                   pack,
 		Repo:                   rep.Repo,
 		BaseRef:                rep.BaseRef,
@@ -452,10 +579,12 @@ func BuildReceiptFromVerifyStep(
 			SemanticsVersion:       receipt.SemanticsVersion,
 			HasEnvironmentalChecks: hasEnv,
 		},
-		Checks:      checks,
-		FindingRefs: findingRefs,
-		Challenger:  chalEntry,
-		Verdict:     verdict,
+		Checks:       checks,
+		Obligations:  obligations,
+		FindingRefs:  findingRefs,
+		Challenger:   chalEntry,
+		AgentActions: agentActionsEntry,
+		Verdict:      verdict,
 	}
 
 	if sealErr := receipt.NormalizeAndSeal(r); sealErr != nil {
@@ -703,9 +832,9 @@ func replayReceiptChecks(
 		} else if hasFeedback {
 			var warnings []string
 			verifyPol := verificationPolicyForStep(pol, replayStep)
-			hardeningOnly := isHardeningOnlyStep(replayStep, pol)
+			nonPQCOnly := isNonPQCOnlyStep(replayStep, pol)
 			var preExistingCompat map[model.Fingerprint]bool
-			if hardeningOnly {
+			if nonPQCOnly {
 				preExistingCompat = baseCompatFingerprints(ctx, wtDir, r.BaseSHA, verifyPol)
 			}
 
@@ -721,8 +850,8 @@ func replayReceiptChecks(
 					dgEval.Outcome, dgEval.Passed, evalTS.Format(time.RFC3339), dgNow.Outcome, dgNow.Passed, now.Format(time.RFC3339)))
 			}
 
-			tfEval := checkTargetFindingsResolvedAtCommit(ctx, wtDir, replayStep, pol, verifyPol, r.BaseSHA, r.HeadCommitSHA, hardeningOnly, preExistingCompat, evalTS)
-			tfNow := checkTargetFindingsResolvedAtCommit(ctx, wtDir, replayStep, pol, verifyPol, r.BaseSHA, r.HeadCommitSHA, hardeningOnly, preExistingCompat, now)
+			tfEval := checkTargetFindingsResolvedAtCommit(ctx, wtDir, replayStep, pol, verifyPol, r.BaseSHA, r.HeadCommitSHA, nonPQCOnly, preExistingCompat, evalTS)
+			tfNow := checkTargetFindingsResolvedAtCommit(ctx, wtDir, replayStep, pol, verifyPol, r.BaseSHA, r.HeadCommitSHA, nonPQCOnly, preExistingCompat, now)
 			switch {
 			case tfEval.Outcome == model.OutcomeError:
 				warnings = append(warnings, fmt.Sprintf("target-findings freshness check at evaluation_timestamp errored: %s", tfEval.Error))
@@ -783,7 +912,19 @@ func replayReceiptChecks(
 		reasons = append(reasons, "replay deterministic checks did not match receipt checks")
 	}
 
-	detOK := changedMatched && detChecksEqual && (receiptChecksEnv == r.ExecutionContext.HasEnvironmentalChecks) && (!replayChecksEnv || r.ExecutionContext.HasEnvironmentalChecks)
+	replayedObligations, obErr := buildObligationsFromChecks(replayedChecks, r.PolicyDigest, r.LatisVersion)
+	obligationsEqual := false
+	if obErr != nil {
+		reasons = append(reasons, fmt.Sprintf("build replay obligations: %v", obErr))
+	} else {
+		var obReason string
+		obligationsEqual, obReason = compareReplayObligations(r.Obligations, replayedObligations)
+		if !obligationsEqual {
+			reasons = append(reasons, obReason)
+		}
+	}
+
+	detOK := changedMatched && detChecksEqual && obligationsEqual && (receiptChecksEnv == r.ExecutionContext.HasEnvironmentalChecks) && (!replayChecksEnv || r.ExecutionContext.HasEnvironmentalChecks)
 
 	switch {
 	case !detOK:

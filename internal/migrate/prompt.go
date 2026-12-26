@@ -125,7 +125,7 @@ func BuildStepBrief(in BriefInput) string {
 	if in.PolicyName != "" {
 		fmt.Fprintf(&b, "- Policy: `%s`\n", sanitizePromptCodeSpan(in.PolicyName))
 	}
-	if in.Pack == model.PackHardening || in.Pack == model.PackAll {
+	if in.Pack == model.PackHardening || in.Pack == model.PackAgentSec || in.Pack == model.PackAll {
 		fmt.Fprintf(&b, "- Pack: `%s`\n", in.Pack)
 	}
 	if in.MaxAttempts > 0 {
@@ -180,6 +180,8 @@ func BuildStepBrief(in BriefInput) string {
 		switch in.Pack {
 		case model.PackHardening:
 			fmt.Fprintf(&b, "- `latis diff . --range %s..HEAD --pack hardening` must return `PASS` with 0 regressions.\n", safeBase)
+		case model.PackAgentSec:
+			fmt.Fprintf(&b, "- `latis diff . --range %s..HEAD --pack agent-sec` must return `PASS` with 0 regressions and no `.latis/agent-policy.json` permission expansion.\n", safeBase)
 		case model.PackAll:
 			fmt.Fprintf(&b, "- `latis diff . --range %s..HEAD --pack all --fail-on-compat` must return `PASS` with 0 regressions and 0 cross-file runtime compatibility issues.\n", safeBase)
 		default:
@@ -190,6 +192,8 @@ func BuildStepBrief(in BriefInput) string {
 	switch in.Pack {
 	case model.PackHardening:
 		b.WriteString("- Target files must remain present, regular, non-empty files with positive hardening posture; deleting, blanking, renaming, or symlinking targets is rejected.\n")
+	case model.PackAgentSec:
+		b.WriteString("- Target files must remain present, regular, non-empty files with least-privilege agent security posture; deleting, blanking, renaming, symlinking targets, or expanding `.latis/agent-policy.json` is rejected.\n")
 	case model.PackAll:
 		b.WriteString("- Target files must remain present, regular, non-empty files with positive post-quantum and hardening posture; deleting, blanking, renaming, or symlinking targets is rejected.\n")
 	default:
@@ -351,6 +355,8 @@ func extractControlCasesForPack(scan *model.ScanResult, stepFiles []string, pack
 	switch pack {
 	case model.PackHardening:
 		return collectHardening(), "Passing hardening control-case files already present in this repository for direct comparison:"
+	case model.PackAgentSec:
+		return nil, ""
 	case model.PackAll:
 		combined := append(collectPQC(), collectHardening()...)
 		sort.Strings(combined)

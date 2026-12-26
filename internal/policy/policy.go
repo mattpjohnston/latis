@@ -29,6 +29,7 @@ const (
 type Policy struct {
 	Profile                    ProfileName
 	Pack                       model.PackID
+	ExtraPacks                 []model.PackID `json:",omitempty"`
 	FlagTestFiles              bool
 	MinRSABits                 int
 	MinPQCSigLevel             int
@@ -127,10 +128,12 @@ func ParsePack(raw string) (model.PackID, error) {
 		return model.PackPQC, nil
 	case model.PackHardening:
 		return model.PackHardening, nil
+	case model.PackAgentSec:
+		return model.PackAgentSec, nil
 	case model.PackAll:
 		return model.PackAll, nil
 	default:
-		return "", fmt.Errorf("unknown rule pack %q (valid: %s, %s, %s)", raw, model.PackPQC, model.PackHardening, model.PackAll)
+		return "", fmt.Errorf("unknown rule pack %q (valid: %s, %s, %s, %s)", raw, model.PackPQC, model.PackHardening, model.PackAgentSec, model.PackAll)
 	}
 }
 
@@ -142,10 +145,43 @@ func (p Policy) EffectivePack() model.PackID {
 	return p.Pack
 }
 
+// IncludesPack reports whether target is enabled by p.EffectivePack() or p.ExtraPacks.
+func (p Policy) IncludesPack(target model.PackID) bool {
+	if !target.IsValid() {
+		return false
+	}
+	if p.EffectivePack().Includes(target) {
+		return true
+	}
+	return slices.Contains(p.ExtraPacks, target)
+}
+
+func (p Policy) normalizedExtraPacks() []model.PackID {
+	if len(p.ExtraPacks) == 0 {
+		return nil
+	}
+	eff := p.EffectivePack()
+	seen := make(map[model.PackID]bool, len(p.ExtraPacks))
+	out := make([]model.PackID, 0, len(p.ExtraPacks))
+	for _, extra := range p.ExtraPacks {
+		if !extra.IsValid() || eff.Includes(extra) || seen[extra] {
+			continue
+		}
+		seen[extra] = true
+		out = append(out, extra)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	return out
+}
+
 // CanonicalDigest returns the stable SHA-256 digest ("sha256:<hex>") of this Policy
-// with its effective pack normalized.
+// with its effective pack and optional extra packs normalized.
 func (p Policy) CanonicalDigest() string {
 	p.Pack = p.EffectivePack()
+	p.ExtraPacks = p.normalizedExtraPacks()
 	b, err := json.Marshal(p)
 	if err != nil {
 		b = []byte(fmt.Sprintf("%+v", p))
@@ -156,16 +192,25 @@ func (p Policy) CanonicalDigest() string {
 
 // AuditScopeKey returns the audit-state scope key for this policy and pack.
 // Default PQC scans use the bare profile name for backwards compatibility,
-// non-default packs qualify the key with "+<pack>", and non-default
-// hardening thresholds append a canonical config digest so clean-file skips
-// never collide across threshold overrides.
+// PackAll uses "+all-v2" so pre-agent-sec "+all" entries never mask new rules,
+// other non-default packs qualify with "+<pack>", any extra packs append
+// sorted "+<extra>" segments, and non-default hardening thresholds append a
+// canonical config digest so clean-file skips never collide across overrides.
 func (p Policy) AuditScopeKey() string {
 	pack := p.EffectivePack()
-	if pack == model.PackPQC {
+	extras := p.normalizedExtraPacks()
+	if pack == model.PackPQC && len(extras) == 0 {
 		return string(p.Profile)
 	}
-	base := string(p.Profile) + "+" + string(pack)
-	if pack.Includes(model.PackHardening) {
+	packLabel := string(pack)
+	if pack == model.PackAll {
+		packLabel = "all-v2"
+	}
+	base := string(p.Profile) + "+" + packLabel
+	for _, extra := range extras {
+		base += "+" + string(extra)
+	}
+	if p.IncludesPack(model.PackHardening) {
 		if cfgDigest := p.hardeningAuditConfigDigest(); cfgDigest != "" {
 			return base + "+cfg-" + cfgDigest
 		}

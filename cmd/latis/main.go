@@ -110,7 +110,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `latis: deterministic post-quantum cryptography and security hardening scanner, PR downgrade gate, wire verifier, planner, and migration runner
 
 Usage:
-  latis scan [path] [flags]      Inventory repo into CycloneDX 1.7 CBOM and SARIF 2.1.0 (--pack pqc|hardening|all)
+  latis scan [path] [flags]      Inventory repo into CycloneDX 1.7 CBOM and SARIF 2.1.0 (--pack pqc|hardening|agent-sec|all)
   latis diff [path] [flags]      PR posture-delta downgrade gate (base..head)
   latis verify [flags]           Live native Go TLS 1.3 ML-KEM probe, loopback test, and rootless sshd -T
   latis verify-step [path]       Verify an independently authored change (base..head) against immutable git objects
@@ -130,7 +130,7 @@ Usage:
 func runScan(ctx context.Context, args []string) (int, error) {
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
-	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | all)")
+	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | agent-sec | all)")
 	cbomPath := fs.String("cbom", "", "write CycloneDX 1.7 CBOM JSON to path")
 	sarifPath := fs.String("sarif", "", "write SARIF 2.1.0 JSON to path")
 	flagTests := fs.Bool("include-tests", false, "include findings in test files")
@@ -186,7 +186,7 @@ func runScan(ctx context.Context, args []string) (int, error) {
 func runDiff(ctx context.Context, args []string) (int, error) {
 	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
-	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | all)")
+	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | agent-sec | all)")
 	gitRange := fs.String("range", "main..HEAD", "git range (base..head or base...head)")
 	sarifPath := fs.String("sarif", "", "write SARIF 2.1.0 JSON to path")
 	prComment := fs.String("pr-comment", "", "write zero-GHAS Markdown PR comment to path")
@@ -332,7 +332,7 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 	discoverOnly := fs.Bool("discover-only", false, "print discovered endpoints without dialing the network and exit 0")
 	estateName := fs.String("name", "live-estate", "estate label written to CBOM metadata")
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
-	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | all)")
+	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | agent-sec | all)")
 	vantageName := fs.String("vantage", string(probe.VantageExternal), "probe network vantage (external | internal)")
 	insecure := fs.Bool("insecure", false, "skip TLS certificate chain verification for internal/self-signed targets")
 	timeout := fs.Duration("timeout", 5*time.Second, "per-endpoint dial and handshake timeout")
@@ -538,7 +538,7 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 func runPlan(ctx context.Context, args []string) (int, error) {
 	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
-	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | all)")
+	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | agent-sec | all)")
 	baseBranch := fs.String("base", "main", "base git branch for Wave 1 pull requests")
 	inputPath := fs.String("input", "", "optional JSON input from `latis scan` or `latis probe`")
 	flagTests := fs.Bool("include-tests", false, "include findings in test files when scanning a repo")
@@ -677,7 +677,7 @@ func hasAnyJSONKey(obj map[string]json.RawMessage, keys ...string) bool {
 func runMigrate(ctx context.Context, args []string) (int, error) {
 	fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
-	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | all)")
+	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | agent-sec | all)")
 	baseBranch := fs.String("base", "main", "base git branch for Wave 1 stacked branches")
 	planPath := fs.String("plan", "", "optional JSON plan from `latis plan`")
 	wave := fs.Int("wave", 0, "restrict execution to one wave (1, 2, or 3)")
@@ -687,7 +687,8 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 	maxRetries := fs.Int("max-retries", migrate.DefaultMaxRetries, "maximum retries per step before plateau stop")
 	agentTimeout := fs.Duration("agent-timeout", migrate.DefaultAgentTimeout, "per-attempt timeout for each agent invocation")
 	openPRs := fs.Bool("open-prs", false, "open pull requests with `gh pr create --base <step.BaseBranch>` only on verified steps")
-	installGate := fs.Bool("install-gate", false, "install the Latis PR downgrade gate via latis init on pack-aware branch (pqc/install-gate, harden/install-gate, or security/install-gate)")
+	installGate := fs.Bool("install-gate", false, "install the Latis PR downgrade gate via latis init on pack-aware branch (pqc/install-gate, harden/install-gate, agent-sec/install-gate, or security/install-gate)")
+	gateReleaseVersion := fs.String("gate-release-version", "", "optional Latis release version pinned in --install-gate CI workflows (required for --pack agent-sec or --pack all, minimum "+adapters.MinAgentSecReleaseVersion+")")
 	agent := fs.String("agent", "auto", "agent runner (auto | claude | codex | opencode | agy | pi | byok | openai | anthropic)")
 	agentCmd := fs.String("agent-cmd", "", "custom agent command template (placeholders: {prompt_file}, {prompt}, {repo}, {step}, {wave}, {branch}, {base}, {model})")
 	modelName := fs.String("model", "", "optional model override for the agent runner or BYOK API")
@@ -771,6 +772,9 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 	if *requiredManifest != "" && strings.TrimSpace(*requiredManifest) == "" {
 		return failValidation(errors.New("invalid --required-manifest path: must not be whitespace-only"))
 	}
+	if _, verErr := adapters.NormalizeReleaseVersion(*gateReleaseVersion); verErr != nil {
+		return failValidation(verErr)
+	}
 
 	pol, err := policy.Default(*polName)
 	if err != nil {
@@ -812,6 +816,7 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 		AgentTimeout:         *agentTimeout,
 		OpenPRs:              *openPRs,
 		InstallGate:          *installGate,
+		GateReleaseVersion:   *gateReleaseVersion,
 		Agent:                *agent,
 		AgentCmd:             *agentCmd,
 		Model:                *modelName,
@@ -848,7 +853,7 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 func runInit(args []string) (int, error) {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	target := fs.String("target", "all", "adapter target ("+strings.Join(adapters.ValidTargets, " | ")+")")
-	packName := fs.String("pack", string(model.PackPQC), "rule pack for generated CI gates (pqc | hardening | all)")
+	packName := fs.String("pack", string(model.PackPQC), "rule pack for generated CI gates (pqc | hardening | agent-sec | all)")
 	releaseVersion := fs.String("release-version", "", "optional Latis release version pinned in generated CI workflows (e.g. 0.3.0-rc.1)")
 	hooks := fs.Bool("hooks", false, "write opt-in passive verification hook (.latis/hooks/pre-commit-verify.sh) and MCP config snippet (never overwrites existing .mcp.json)")
 
@@ -1106,7 +1111,7 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		stateDir := fs.String("state-dir", fleet.DefaultStateDir, "directory for resumable checkpoint, CBOMs, SARIFs, and DuckDB estate SQL")
 		resume := fs.Bool("resume", false, "resume from existing checkpoint in --state-dir, skipping unchanged completed repos")
 		polName := fs.String("policy", "", "default policy profile (overrides manifest default; per-repo manifest policy takes precedence)")
-		packName := fs.String("pack", "", "default rule pack (pqc | hardening | all; overrides manifest default; per-repo manifest pack takes precedence)")
+		packName := fs.String("pack", "", "default rule pack (pqc | hardening | agent-sec | all; overrides manifest default; per-repo manifest pack takes precedence)")
 		baseBranch := fs.String("base", "", "default base git branch (defaults to manifest base_branch or \"main\")")
 		includeTests := fs.Bool("include-tests", false, "include findings in test files")
 		useAuditState := fs.Bool("use-audit-state", false, "skip unchanged clean non-asset files recorded in each repo's .latis/audit-state.json")
@@ -1126,7 +1131,8 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		maxRetries := fs.Int("max-retries", migrate.DefaultMaxRetries, "maximum retries per migration step before plateau stop")
 		agentTimeout := fs.Duration("agent-timeout", migrate.DefaultAgentTimeout, "per-attempt timeout for each agent invocation")
 		openPRs := fs.Bool("open-prs", false, "open pull requests with gh pr create on verified migration steps")
-		installGate := fs.Bool("install-gate", false, "install the Latis PR downgrade gate on pack-aware branch (pqc/install-gate, harden/install-gate, or security/install-gate) per migrated repo")
+		installGate := fs.Bool("install-gate", false, "install the Latis PR downgrade gate on pack-aware branch (pqc/install-gate, harden/install-gate, agent-sec/install-gate, or security/install-gate) per migrated repo")
+		gateReleaseVersion := fs.String("gate-release-version", "", "optional Latis release version pinned in --install-gate CI workflows (required for --pack agent-sec or --pack all, minimum "+adapters.MinAgentSecReleaseVersion+")")
 		agent := fs.String("agent", "auto", "agent runner (auto | claude | codex | opencode | agy | pi | byok | openai | anthropic)")
 		agentCmd := fs.String("agent-cmd", "", "custom agent command template (placeholders: {prompt_file}, {prompt}, {repo}, {step}, {wave}, {branch}, {base}, {model})")
 		modelName := fs.String("model", "", "optional model override for the agent runner or BYOK API")
@@ -1221,6 +1227,9 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		if (*openPRs || *installGate) && !*doMigrate {
 			return failValidation(fmt.Errorf("--open-prs and --install-gate require --migrate"))
 		}
+		if _, verErr := adapters.NormalizeReleaseVersion(*gateReleaseVersion); verErr != nil {
+			return failValidation(verErr)
+		}
 		if strings.TrimSpace(*polName) != "" {
 			if _, polErr := policy.Default(*polName); polErr != nil {
 				return failValidation(polErr)
@@ -1288,22 +1297,23 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 				MaxSteps:   *maxSteps,
 				MaxOpenPRs: *maxOpenPRs,
 			},
-			MaxRetries:      *maxRetries,
-			AgentTimeout:    *agentTimeout,
-			OpenPRs:         *openPRs,
-			InstallGate:     *installGate,
-			Agent:           *agent,
-			AgentCmd:        *agentCmd,
-			Model:           *modelName,
-			Challenger:      *challenger,
-			ChallengerCmd:   *challengerCmd,
-			ChallengerModel: *challengerModel,
-			PromptFile:      *promptFile,
-			ReportPath:      *reportPath,
-			FailFast:        *failFast,
-			Version:         version,
-			Progress:        progress,
-			Emitter:         emitter,
+			MaxRetries:         *maxRetries,
+			AgentTimeout:       *agentTimeout,
+			OpenPRs:            *openPRs,
+			InstallGate:        *installGate,
+			GateReleaseVersion: *gateReleaseVersion,
+			Agent:              *agent,
+			AgentCmd:           *agentCmd,
+			Model:              *modelName,
+			Challenger:         *challenger,
+			ChallengerCmd:      *challengerCmd,
+			ChallengerModel:    *challengerModel,
+			PromptFile:         *promptFile,
+			ReportPath:         *reportPath,
+			FailFast:           *failFast,
+			Version:            version,
+			Progress:           progress,
+			Emitter:            emitter,
 		})
 		if err != nil {
 			if ndjsonStderr {

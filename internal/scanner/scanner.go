@@ -6,12 +6,14 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/mattpjohnston/latis/internal/agentpolicy"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
 )
@@ -35,6 +37,16 @@ func IsIgnoredPath(rel string) bool {
 		}
 	}
 	return false
+}
+
+// IsIgnoredPathForPack reports whether rel lies in a skipped directory for pack.
+// When pack includes model.PackAgentSec, exact ".latis/agent-policy.json" is kept in scope.
+func IsIgnoredPathForPack(rel string, pack model.PackID) bool {
+	cleaned := path.Clean(strings.TrimPrefix(filepath.ToSlash(rel), "./"))
+	if pack.Includes(model.PackAgentSec) && cleaned == agentpolicy.DefaultRelPath {
+		return false
+	}
+	return IsIgnoredPath(rel)
 }
 
 // HasExemptionMarker reports whether line contains any inline Latis/PQC exemption marker,
@@ -67,7 +79,7 @@ func ScanRepo(ctx context.Context, repoRoot string, pol policy.Policy) (*model.S
 // optionally reusing and/or updating the .latis/audit-state.json coverage ledger.
 func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy, opts ScanOptions) (*model.ScanResult, error) {
 	if pol.Pack != "" && !pol.Pack.IsValid() {
-		return nil, fmt.Errorf("unknown rule pack %q (valid: %s, %s, %s)", pol.Pack, model.PackPQC, model.PackHardening, model.PackAll)
+		return nil, fmt.Errorf("unknown rule pack %q (valid: %s, %s, %s, %s)", pol.Pack, model.PackPQC, model.PackHardening, model.PackAgentSec, model.PackAll)
 	}
 	start := time.Now()
 	absRoot, err := filepath.Abs(repoRoot)
@@ -93,12 +105,12 @@ func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy
 
 	files := map[string][]byte{}
 	sizeSkipped := 0
-	walkErr := filepath.WalkDir(absRoot, func(path string, d fs.DirEntry, inErr error) error {
+	walkErr := filepath.WalkDir(absRoot, func(walkPath string, d fs.DirEntry, inErr error) error {
 		if inErr != nil {
 			return inErr
 		}
 		if d.IsDir() {
-			if path != absRoot && skipDirs[d.Name()] {
+			if walkPath != absRoot && skipDirs[d.Name()] {
 				return filepath.SkipDir
 			}
 			return nil
@@ -110,7 +122,7 @@ func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy
 		if infoErr != nil {
 			return infoErr
 		}
-		rel, relErr := filepath.Rel(absRoot, path)
+		rel, relErr := filepath.Rel(absRoot, walkPath)
 		if relErr != nil {
 			return relErr
 		}
@@ -131,6 +143,22 @@ func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy
 	})
 	if walkErr != nil {
 		return nil, walkErr
+	}
+
+	if pol.IncludesPack(model.PackAgentSec) {
+		if dirInfo, dirErr := root.Lstat(".latis"); dirErr == nil && dirInfo.Mode()&os.ModeSymlink == 0 && dirInfo.IsDir() {
+			if info, statErr := root.Lstat(agentpolicy.DefaultRelPath); statErr == nil && info.Mode().IsRegular() {
+				if info.Size() > 2*1024*1024 {
+					sizeSkipped++
+				} else {
+					data, readErr := root.ReadFile(agentpolicy.DefaultRelPath)
+					if readErr != nil {
+						return nil, readErr
+					}
+					files[agentpolicy.DefaultRelPath] = data
+				}
+			}
+		}
 	}
 
 	now := time.Now().UTC()
@@ -214,8 +242,9 @@ func evaluateFilesWithAuditState(
 	policyName := string(pol.Profile)
 	auditScope := pol.AuditScopeKey()
 	pack := pol.EffectivePack()
-	runPQC := pack.Includes(model.PackPQC)
-	runHardening := pack.Includes(model.PackHardening)
+	runPQC := pol.IncludesPack(model.PackPQC)
+	runHardening := pol.IncludesPack(model.PackHardening)
+	runAgentSec := pol.IncludesPack(model.PackAgentSec)
 
 	var wafIdx *hardeningWAFIndex
 	if runHardening {
@@ -268,12 +297,16 @@ func evaluateFilesWithAuditState(
 	activeByFile := map[string]int{}
 	activeHardeningByFile := map[string]int{}
 	hardeningRules := hardeningRuleIDSet()
+	agentSecRules := agentSecRuleIDSet()
 	var (
 		exemptedCount  int
 		testSuppressed int
 		feedbackMuted  int
 	)
 	for _, f := range allFindings {
+		if !runAgentSec && agentSecRules[f.RuleID] {
+			continue
+		}
 		fk := findingKey{rule: f.RuleID, file: f.File, line: f.Line, fp: f.Fingerprint}
 		if seenFinding[fk] {
 			continue
@@ -380,15 +413,23 @@ func evaluateFilesWithAuditState(
 	}, fileRecords
 }
 
-func hardeningRuleIDSet() map[model.RuleID]bool {
+func packRuleIDSet(pack model.PackID) map[model.RuleID]bool {
 	rules := policy.Rules()
 	set := make(map[model.RuleID]bool, len(rules))
 	for _, r := range rules {
-		if r.Pack == model.PackHardening {
+		if r.Pack == pack {
 			set[r.ID] = true
 		}
 	}
 	return set
+}
+
+func hardeningRuleIDSet() map[model.RuleID]bool {
+	return packRuleIDSet(model.PackHardening)
+}
+
+func agentSecRuleIDSet() map[model.RuleID]bool {
+	return packRuleIDSet(model.PackAgentSec)
 }
 
 func collectSortedHardeningControlKeys(hs model.HardeningState) []string {
@@ -426,7 +467,7 @@ func ScanFileBytesWithTree(relPath string, data []byte, pol policy.Policy, asset
 // Terraform WAF/throttling association index when hardening rules are active.
 func ScanFileBytesInModule(relPath string, moduleFiles map[string][]byte, pol policy.Policy, assets *[]model.Asset) (model.FilePosture, int) {
 	var wafIdx *hardeningWAFIndex
-	if pol.EffectivePack().Includes(model.PackHardening) && len(moduleFiles) > 0 {
+	if pol.IncludesPack(model.PackHardening) && len(moduleFiles) > 0 {
 		wafIdx = collectRepoWAFAssociations(moduleFiles)
 	}
 	data := moduleFiles[filepath.ToSlash(relPath)]
@@ -441,7 +482,7 @@ func ScanModuleFiles(moduleFiles map[string][]byte, pol policy.Policy) map[strin
 		return out
 	}
 	var wafIdx *hardeningWAFIndex
-	if pol.EffectivePack().Includes(model.PackHardening) {
+	if pol.IncludesPack(model.PackHardening) {
 		wafIdx = collectRepoWAFAssociations(moduleFiles)
 	}
 	paths := make([]string, 0, len(moduleFiles))
@@ -461,18 +502,17 @@ func scanFileBytesWithContext(relPath string, data []byte, pol policy.Policy, as
 	relPath = filepath.ToSlash(relPath)
 	fp := model.FilePosture{File: relPath}
 	ext := strings.ToLower(filepath.Ext(relPath))
-	pack := pol.EffectivePack()
-
 	if ext == ".pem" || ext == ".crt" || ext == ".cer" {
-		if pack.Includes(model.PackPQC) {
+		if pol.IncludesPack(model.PackPQC) {
 			return fp, scanCertFile(relPath, data, pol, &fp, assets)
 		}
 		return fp, 0
 	}
 
-	runPQC := pack.Includes(model.PackPQC)
-	runHardening := pack.Includes(model.PackHardening)
-	if !runPQC && !runHardening {
+	runPQC := pol.IncludesPack(model.PackPQC)
+	runHardening := pol.IncludesPack(model.PackHardening)
+	runAgentSec := pol.IncludesPack(model.PackAgentSec)
+	if !runPQC && !runHardening && !runAgentSec {
 		return fp, 0
 	}
 
@@ -514,6 +554,10 @@ func scanFileBytesWithContext(relPath string, data []byte, pol policy.Policy, as
 
 	if runHardening {
 		scanHardeningFile(relPath, data, lines, pol, &fp, wafIdx)
+	}
+
+	if runAgentSec {
+		scanAgentSecFile(relPath, data, lines, pol, &fp)
 	}
 
 	return fp, 0

@@ -86,6 +86,9 @@ var packageDAGRules = map[string]packageLayerRule{
 	"internal/adapters": {
 		allowedInternal: strSet("skills"),
 	},
+	"internal/agentpolicy": {
+		allowedInternal: strSet("internal/model"),
+	},
 	"internal/policy": {
 		allowedInternal: strSet("internal/model"),
 	},
@@ -99,14 +102,14 @@ var packageDAGRules = map[string]packageLayerRule{
 		allowedInternal: strSet("internal/model", "internal/policy"),
 	},
 	"internal/scanner": {
-		allowedInternal:           strSet("internal/model", "internal/policy"),
+		allowedInternal:           strSet("internal/agentpolicy", "internal/model", "internal/policy"),
 		allowPermissiveThirdParty: true,
 	},
 	"internal/verify": {
 		allowedInternal: strSet("internal/model", "internal/policy", "internal/scanner"),
 	},
 	"internal/diffgate": {
-		allowedInternal: strSet("internal/gitutil", "internal/model", "internal/policy", "internal/scanner"),
+		allowedInternal: strSet("internal/agentpolicy", "internal/gitutil", "internal/model", "internal/policy", "internal/scanner"),
 	},
 	"internal/probe": {
 		allowedInternal:           strSet("internal/model", "internal/policy", "internal/scanner", "internal/verify"),
@@ -115,6 +118,7 @@ var packageDAGRules = map[string]packageLayerRule{
 	"internal/migrate": {
 		allowedInternal: strSet(
 			"internal/adapters",
+			"internal/agentpolicy",
 			"internal/diffgate",
 			"internal/gitutil",
 			"internal/model",
@@ -160,6 +164,7 @@ var packageDAGRules = map[string]packageLayerRule{
 	"cmd/latis": {
 		allowedInternal: strSet(
 			"internal/adapters",
+			"internal/agentpolicy",
 			"internal/diffgate",
 			"internal/fleet",
 			"internal/gitutil",

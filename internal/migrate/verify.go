@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mattpjohnston/latis/internal/agentpolicy"
 	"github.com/mattpjohnston/latis/internal/diffgate"
 	"github.com/mattpjohnston/latis/internal/gitutil"
 	"github.com/mattpjohnston/latis/internal/model"
@@ -30,10 +31,12 @@ var canonicalRulePacks = func() map[model.RuleID]model.PackID {
 	return m
 }()
 
-func stepRequiredPacks(step plan.Step) (needPQC, needHardening bool) {
+func stepRequiredPacks(step plan.Step) (needPQC, needHardening, needAgentSec bool) {
 	switch step.Scope {
 	case plan.ScopeRepoHardening:
 		needHardening = true
+	case plan.ScopeRepoAgentSec:
+		needAgentSec = true
 	case plan.ScopeRepoRuntime, plan.ScopeRepoKEX, plan.ScopeCloudIaC, plan.ScopeRepoAuth:
 		needPQC = true
 	case plan.ScopeLiveInfra:
@@ -43,25 +46,31 @@ func stepRequiredPacks(step plan.Step) (needPQC, needHardening bool) {
 		switch canonicalRulePacks[r] {
 		case model.PackHardening:
 			needHardening = true
+		case model.PackAgentSec:
+			needAgentSec = true
 		case model.PackPQC:
 			needPQC = true
 		case model.PackAll:
 			needPQC = true
 			needHardening = true
+			needAgentSec = true
 		}
 	}
 	for _, f := range step.Findings {
 		switch canonicalRulePacks[f.RuleID] {
 		case model.PackHardening:
 			needHardening = true
+		case model.PackAgentSec:
+			needAgentSec = true
 		case model.PackPQC:
 			needPQC = true
 		case model.PackAll:
 			needPQC = true
 			needHardening = true
+			needAgentSec = true
 		}
 	}
-	return needPQC, needHardening
+	return needPQC, needHardening, needAgentSec
 }
 
 func validateCanonicalRuleIDs(rules []model.RuleID) ([]model.RuleID, error) {
@@ -111,9 +120,12 @@ func validateStepPackCompatibility(step plan.Step, pol policy.Policy) error {
 		return err
 	}
 	runPack := pol.EffectivePack()
-	needPQC, needHardening := stepRequiredPacks(step)
+	needPQC, needHardening, needAgentSec := stepRequiredPacks(step)
 	if needHardening && !runPack.Includes(model.PackHardening) {
 		return fmt.Errorf("step %q requires rule pack %q, which is excluded by run pack %q (pass --pack hardening or --pack all)", step.ID, model.PackHardening, runPack)
+	}
+	if needAgentSec && !runPack.Includes(model.PackAgentSec) {
+		return fmt.Errorf("step %q requires rule pack %q, which is excluded by run pack %q (pass --pack agent-sec or --pack all)", step.ID, model.PackAgentSec, runPack)
 	}
 	if needPQC && !runPack.Includes(model.PackPQC) {
 		return fmt.Errorf("step %q requires rule pack %q, which is excluded by run pack %q (pass --pack pqc or --pack all)", step.ID, model.PackPQC, runPack)
@@ -121,23 +133,36 @@ func validateStepPackCompatibility(step plan.Step, pol policy.Policy) error {
 	return nil
 }
 
-func isHardeningOnlyStep(step plan.Step, runPol policy.Policy) bool {
-	needPQC, needHardening := stepRequiredPacks(step)
+func isNonPQCOnlyStep(step plan.Step, runPol policy.Policy) bool {
+	needPQC, needHardening, needAgentSec := stepRequiredPacks(step)
 	if needPQC {
 		return false
 	}
-	return needHardening || runPol.EffectivePack() == model.PackHardening
+	eff := runPol.EffectivePack()
+	return needHardening || needAgentSec || eff == model.PackHardening || eff == model.PackAgentSec
 }
 
 func targetPackForStep(step plan.Step, runPol policy.Policy) model.PackID {
-	needPQC, needHardening := stepRequiredPacks(step)
+	needPQC, needHardening, needAgentSec := stepRequiredPacks(step)
+	count := 0
+	if needPQC {
+		count++
+	}
+	if needHardening {
+		count++
+	}
+	if needAgentSec {
+		count++
+	}
 	switch {
-	case needHardening && !needPQC:
-		return model.PackHardening
-	case needPQC && !needHardening:
-		return model.PackPQC
-	case needPQC && needHardening:
+	case count > 1:
 		return model.PackAll
+	case needAgentSec:
+		return model.PackAgentSec
+	case needHardening:
+		return model.PackHardening
+	case needPQC:
+		return model.PackPQC
 	default:
 		return runPol.EffectivePack()
 	}
@@ -163,17 +188,20 @@ func baseCompatFingerprints(ctx context.Context, repoRoot, baseSHA string, pol p
 	if err != nil {
 		return map[model.Fingerprint]bool{}
 	}
+	pqcPol := pol
+	pqcPol.Pack = model.PackPQC
+	pqcPol.ExtraPacks = nil
 	var postures []model.FilePosture
 	var dummyAssets []model.Asset
 	for _, f := range baseFiles {
-		if scanner.IsIgnoredPath(f) || !scanner.ShouldScanPath(f) {
+		if scanner.IsIgnoredPathForPack(f, model.PackPQC) || !scanner.ShouldScanPath(f) {
 			continue
 		}
 		b, isSymlink, _, readErr := baseTree.ReadEntry(f)
 		if readErr != nil || isSymlink {
 			continue
 		}
-		p, _ := scanner.ScanFileBytesWithTree(f, b, pol, &dummyAssets, baseTree)
+		p, _ := scanner.ScanFileBytesWithTree(f, b, pqcPol, &dummyAssets, baseTree)
 		postures = append(postures, p)
 	}
 	issues := scanner.CheckCrossFileCompat(postures)
@@ -184,16 +212,22 @@ func baseCompatFingerprints(ctx context.Context, repoRoot, baseSHA string, pol p
 	return fps
 }
 
-// verificationPolicyForStep returns a policy whose Pack is the union of pol.EffectivePack(),
-// model.PackPQC (always preserving PQC downgrade protection), and every pack implied by
-// step.Rules, step.Findings, or step.Scope.
+// verificationPolicyForStep preserves pol.EffectivePack() while adding model.PackPQC
+// (always preserving PQC downgrade protection) and any pack implied by step.Rules,
+// step.Findings, or step.Scope via ExtraPacks without enabling unrelated packs.
 func verificationPolicyForStep(pol policy.Policy, step plan.Step) policy.Policy {
 	verifyPol := pol
-	_, stepNeedsHardening := stepRequiredPacks(step)
-	if pol.EffectivePack().Includes(model.PackHardening) || stepNeedsHardening {
-		verifyPol.Pack = model.PackAll
-	} else {
-		verifyPol.Pack = model.PackPQC
+	verifyPol.Pack = pol.EffectivePack()
+	verifyPol.ExtraPacks = slices.Clone(pol.ExtraPacks)
+	_, stepNeedsHardening, stepNeedsAgentSec := stepRequiredPacks(step)
+	if !verifyPol.IncludesPack(model.PackPQC) {
+		verifyPol.ExtraPacks = append(verifyPol.ExtraPacks, model.PackPQC)
+	}
+	if stepNeedsHardening && !verifyPol.IncludesPack(model.PackHardening) {
+		verifyPol.ExtraPacks = append(verifyPol.ExtraPacks, model.PackHardening)
+	}
+	if stepNeedsAgentSec && !verifyPol.IncludesPack(model.PackAgentSec) {
+		verifyPol.ExtraPacks = append(verifyPol.ExtraPacks, model.PackAgentSec)
 	}
 	return verifyPol
 }
@@ -281,9 +315,9 @@ func verifyStepAtCommitWithOptions(ctx context.Context, repoRoot string, step pl
 	}
 
 	verifyPol := verificationPolicyForStep(pol, step)
-	hardeningOnly := isHardeningOnlyStep(step, pol)
+	nonPQCOnly := isNonPQCOnlyStep(step, pol)
 	var preExistingCompat map[model.Fingerprint]bool
-	if hardeningOnly {
+	if nonPQCOnly {
 		preExistingCompat = baseCompatFingerprints(ctx, repoRoot, baseSHA, verifyPol)
 	}
 	checks := []CheckResult{}
@@ -327,7 +361,7 @@ func verifyStepAtCommitWithOptions(ctx context.Context, repoRoot string, step pl
 		checkStepScope(step, changes),
 		checkTargetIntegrityAtTree(ctx, repoRoot, step, verifyPol, baseSHA, headTreeSHA),
 		checkMaskingExemptionsAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, changed),
-		checkTargetFindingsResolvedAtCommit(ctx, repoRoot, step, pol, verifyPol, baseSHA, headCommitSHA, hardeningOnly, preExistingCompat, evalNow),
+		checkTargetFindingsResolvedAtCommit(ctx, repoRoot, step, pol, verifyPol, baseSHA, headCommitSHA, nonPQCOnly, preExistingCompat, evalNow),
 		checkDiffGateAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, verifyPol, preExistingCompat, evalNow),
 		checkSpecAntiDriftAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, changed, vopts.requiredManifest),
 	}
@@ -335,6 +369,14 @@ func verifyStepAtCommitWithOptions(ctx context.Context, repoRoot string, step pl
 		checks = append(checks, chk)
 		if !chk.Passed {
 			allPassed = false
+		}
+	}
+	if verifyPol.IncludesPack(model.PackAgentSec) {
+		if polChk, hasPol := checkAgentPolicyDiffAtCommit(ctx, repoRoot, baseSHA, headCommitSHA); hasPol {
+			checks = append(checks, polChk)
+			if !polChk.Passed {
+				allPassed = false
+			}
 		}
 	}
 
@@ -1105,9 +1147,13 @@ func scanTreeAtEvalNow(ctx context.Context, repoRoot, headCommitSHA string, pol 
 	if err != nil {
 		return nil, err
 	}
+	ignorePack := pol.EffectivePack()
+	if pol.IncludesPack(model.PackAgentSec) {
+		ignorePack = model.PackAgentSec
+	}
 	files := make(map[string][]byte, len(treePaths))
 	for _, rel := range treePaths {
-		if scanner.IsIgnoredPath(rel) || !scanner.ShouldScanPath(rel) {
+		if scanner.IsIgnoredPathForPack(rel, ignorePack) || !scanner.ShouldScanPath(rel) {
 			continue
 		}
 		data, isSymlink, _, readErr := headTree.ReadEntry(rel)
@@ -1259,8 +1305,12 @@ func checkDiffGateAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA
 	pack := pol.EffectivePack()
 	var cmdLabel string
 	switch pack {
-	case model.PackHardening:
-		cmdLabel = fmt.Sprintf("latis diff . --range %s --pack %s", gitRange, pack)
+	case model.PackHardening, model.PackAgentSec:
+		if pol.IncludesPack(model.PackPQC) {
+			cmdLabel = fmt.Sprintf("latis diff . --range %s --pack %s --fail-on-compat", gitRange, pack)
+		} else {
+			cmdLabel = fmt.Sprintf("latis diff . --range %s --pack %s", gitRange, pack)
+		}
 	case model.PackAll:
 		cmdLabel = fmt.Sprintf("latis diff . --range %s --pack %s --fail-on-compat", gitRange, pack)
 	default:
@@ -1319,6 +1369,10 @@ func checkDiffGateAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA
 }
 
 func readGitRegularBlob(ctx context.Context, repoRoot, ref, relPath string) ([]byte, bool, error) {
+	return readGitBoundedRegularBlob(ctx, repoRoot, ref, relPath, receipt.MaxManifestBytes)
+}
+
+func readGitBoundedRegularBlob(ctx context.Context, repoRoot, ref, relPath string, maxBytes int64) ([]byte, bool, error) {
 	norm := filepath.ToSlash(relPath)
 	cmd := gitutil.Command(ctx, repoRoot, "ls-tree", "-z", ref, "--", norm)
 	var stdout, stderr bytes.Buffer
@@ -1348,10 +1402,174 @@ func readGitRegularBlob(ctx context.Context, repoRoot, ref, relPath string) ([]b
 	if !ok {
 		return nil, true, fmt.Errorf("unable to read %s from git object %s", norm, gitutil.ShortSHA(ref))
 	}
-	if int64(len(data)) > receipt.MaxManifestBytes {
-		return nil, true, fmt.Errorf("git blob %s at %s exceeds max size of %d bytes", norm, gitutil.ShortSHA(ref), receipt.MaxManifestBytes)
+	if int64(len(data)) > maxBytes {
+		return nil, true, fmt.Errorf("git blob %s at %s exceeds max size of %d bytes", norm, gitutil.ShortSHA(ref), maxBytes)
 	}
 	return data, true, nil
+}
+
+func checkAgentPolicyDiffAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA string) (CheckResult, bool) {
+	baseRaw, basePresent, baseReadErr := readGitBoundedRegularBlob(ctx, repoRoot, baseSHA, agentpolicy.DefaultRelPath, agentpolicy.MaxPolicyBytes)
+	if !basePresent && baseReadErr != nil {
+		return CheckResult{
+			Name:           "agent-policy-diff",
+			Passed:         false,
+			Outcome:        model.OutcomeError,
+			EvidenceMethod: model.MethodSymbolicContainment,
+			Error:          baseReadErr.Error(),
+		}, true
+	}
+	headRaw, headPresent, headReadErr := readGitBoundedRegularBlob(ctx, repoRoot, headCommitSHA, agentpolicy.DefaultRelPath, agentpolicy.MaxPolicyBytes)
+	if !headPresent && headReadErr != nil {
+		return CheckResult{
+			Name:           "agent-policy-diff",
+			Passed:         false,
+			Outcome:        model.OutcomeError,
+			EvidenceMethod: model.MethodSymbolicContainment,
+			Error:          headReadErr.Error(),
+		}, true
+	}
+	if !basePresent && !headPresent {
+		return CheckResult{}, false
+	}
+
+	baseDigest := "absent"
+	if basePresent {
+		if len(baseRaw) > 0 {
+			baseDigest = receipt.SHA256Digest(baseRaw)
+		} else {
+			baseDigest = "invalid"
+		}
+	}
+	headDigest := "absent"
+	if headPresent {
+		if len(headRaw) > 0 {
+			headDigest = receipt.SHA256Digest(headRaw)
+		} else {
+			headDigest = "invalid"
+		}
+	}
+
+	if basePresent && !headPresent {
+		if baseReadErr == nil {
+			if bp, err := agentpolicy.ParseStrict(baseRaw); err == nil {
+				baseDigest = bp.CanonicalDigest()
+			}
+		}
+		return CheckResult{
+			Name:             "agent-policy-diff",
+			Passed:           false,
+			Outcome:          model.OutcomeFailed,
+			FailureCode:      model.FailureFindingUnresolved,
+			EvidenceMethod:   model.MethodSymbolicContainment,
+			Error:            fmt.Sprintf("%s was deleted in head", agentpolicy.DefaultRelPath),
+			basePolicyDigest: baseDigest,
+			headPolicyDigest: headDigest,
+		}, true
+	}
+
+	var headPol agentpolicy.Policy
+	headErr := headReadErr
+	if headErr == nil {
+		headPol, headErr = agentpolicy.ParseStrict(headRaw)
+	}
+	if headErr != nil {
+		if basePresent && baseReadErr == nil {
+			if bp, err := agentpolicy.ParseStrict(baseRaw); err == nil {
+				baseDigest = bp.CanonicalDigest()
+			}
+		}
+		return CheckResult{
+			Name:             "agent-policy-diff",
+			Passed:           false,
+			Outcome:          model.OutcomeFailed,
+			FailureCode:      model.FailureFindingUnresolved,
+			EvidenceMethod:   model.MethodSymbolicContainment,
+			Error:            fmt.Sprintf("head %s is invalid: %v", agentpolicy.DefaultRelPath, headErr),
+			basePolicyDigest: baseDigest,
+			headPolicyDigest: headDigest,
+		}, true
+	}
+	headDigest = headPol.CanonicalDigest()
+
+	if !basePresent {
+		return CheckResult{
+			Name:             "agent-policy-diff",
+			Passed:           true,
+			Outcome:          model.OutcomeProven,
+			EvidenceMethod:   model.MethodSymbolicContainment,
+			Output:           fmt.Sprintf("new valid agent policy introduced (%s)", headDigest),
+			basePolicyDigest: baseDigest,
+			headPolicyDigest: headDigest,
+		}, true
+	}
+
+	var basePol agentpolicy.Policy
+	baseErr := baseReadErr
+	if baseErr == nil {
+		basePol, baseErr = agentpolicy.ParseStrict(baseRaw)
+	}
+	if baseErr != nil {
+		return CheckResult{
+			Name:             "agent-policy-diff",
+			Passed:           false,
+			Outcome:          model.OutcomeUnknown,
+			ReasonCode:       model.ReasonIncompleteInputs,
+			EvidenceMethod:   model.MethodSymbolicContainment,
+			Error:            fmt.Sprintf("base %s is invalid (fail closed): %v", agentpolicy.DefaultRelPath, baseErr),
+			basePolicyDigest: baseDigest,
+			headPolicyDigest: headDigest,
+		}, true
+	}
+	baseDigest = basePol.CanonicalDigest()
+
+	diffRes := agentpolicy.ComparePolicies(basePol, headPol)
+	switch diffRes.Outcome {
+	case model.OutcomeProven:
+		return CheckResult{
+			Name:             "agent-policy-diff",
+			Passed:           true,
+			Outcome:          model.OutcomeProven,
+			EvidenceMethod:   model.MethodSymbolicContainment,
+			Output:           diffRes.Summary,
+			basePolicyDigest: baseDigest,
+			headPolicyDigest: headDigest,
+		}, true
+	case model.OutcomeDisproven:
+		return CheckResult{
+			Name:             "agent-policy-diff",
+			Passed:           false,
+			Outcome:          model.OutcomeDisproven,
+			FailureCode:      model.FailureDiffRegression,
+			ReasonCode:       model.ReasonCounterexampleFound,
+			EvidenceMethod:   model.MethodSymbolicContainment,
+			Counterexample:   diffRes.Counterexample,
+			Error:            diffRes.Summary,
+			basePolicyDigest: baseDigest,
+			headPolicyDigest: headDigest,
+		}, true
+	case model.OutcomeUnknown:
+		return CheckResult{
+			Name:             "agent-policy-diff",
+			Passed:           false,
+			Outcome:          model.OutcomeUnknown,
+			ReasonCode:       diffRes.ReasonCode,
+			EvidenceMethod:   model.MethodSymbolicContainment,
+			Error:            diffRes.Summary,
+			basePolicyDigest: baseDigest,
+			headPolicyDigest: headDigest,
+		}, true
+	default:
+		return CheckResult{
+			Name:             "agent-policy-diff",
+			Passed:           false,
+			Outcome:          model.OutcomeError,
+			EvidenceMethod:   model.MethodSymbolicContainment,
+			Error:            diffRes.Summary,
+			basePolicyDigest: baseDigest,
+			headPolicyDigest: headDigest,
+		}, true
+	}
 }
 
 func dedupeSpecDriftViolations(in []receipt.SpecDriftViolation) []receipt.SpecDriftViolation {

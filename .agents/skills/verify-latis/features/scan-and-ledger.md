@@ -13,7 +13,7 @@
 ## How to get to it (user POV)
 
 - Run `latis scan <repo> --use-audit-state --save-audit-state --cbom <file> --sarif <file> --fail-on-error`.
-- Select packs and policy profiles with `--pack pqc|hardening|all` and `--policy nsa-hybrid-2026|quantum-leap-2027|cnsa-2.0`.
+- Select packs and policy profiles with `--pack pqc|hardening|agent-sec|all` and `--policy nsa-hybrid-2026|quantum-leap-2027|cnsa-2.0`.
 - Run `latis audit status <repo>` and `latis audit set --repo <repo> --fingerprint <fp> --status confirmed --evidence runtime --reason "..."`.
 - Run `latis feedback set --repo <repo> --fingerprint <fp> --status false_positive --expires YYYY-MM-DD --reason "..."`.
 

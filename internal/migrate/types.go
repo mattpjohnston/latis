@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mattpjohnston/latis/internal/agentpolicy"
 	"github.com/mattpjohnston/latis/internal/gitutil"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
@@ -63,11 +64,15 @@ type ChallengerResult struct {
 
 // AgentRequest carries the factual-tier step brief and execution bounds to an AgentRunner.
 type AgentRequest struct {
-	RepoRoot string
-	Step     plan.Step
-	Attempt  int
-	Prompt   string
-	Model    string
+	RepoRoot                string
+	Step                    plan.Step
+	Attempt                 int
+	Prompt                  string
+	Model                   string
+	BaseAgentPolicyResolved bool
+	BaseAgentPolicyPresent  bool
+	BaseAgentPolicy         *agentpolicy.Policy
+	BaseAgentPolicyErr      error
 }
 
 // AgentResponse captures the output text returned by an AgentRunner attempt.
@@ -77,6 +82,7 @@ type AgentResponse struct {
 	StdoutSeparated bool
 	Truncated       bool
 	Model           string
+	AgentActions    *agentpolicy.ActionSummary
 }
 
 // AgentRunner executes one bounded remediation attempt inside a repository checkout.
@@ -124,6 +130,7 @@ type Options struct {
 	BeforePRCreate       func(ctx context.Context, info PendingPRInfo) error
 	InstallGate          bool
 	InstallGateOnly      bool
+	GateReleaseVersion   string
 	Agent                string
 	AgentCmd             string
 	Model                string
@@ -150,31 +157,34 @@ type Options struct {
 
 // CheckResult records one deterministic verification gate result for an attempt.
 type CheckResult struct {
-	Name           string                `json:"name"`
-	Command        string                `json:"command,omitempty"`
-	Passed         bool                  `json:"passed"`
-	Outcome        model.CheckOutcome    `json:"outcome,omitempty"`
-	FailureCode    model.FailureCode     `json:"failure_code,omitempty"`
-	ReasonCode     model.ReasonCode      `json:"reason_code,omitempty"`
-	EvidenceMethod model.EvidenceMethod  `json:"evidence_method,omitempty"`
-	Counterexample *model.Counterexample `json:"counterexample,omitempty"`
-	Findings       []model.Finding       `json:"findings,omitempty"`
-	Output         string                `json:"output,omitempty"`
-	Error          string                `json:"error,omitempty"`
-	rawOutput      string
+	Name             string                `json:"name"`
+	Command          string                `json:"command,omitempty"`
+	Passed           bool                  `json:"passed"`
+	Outcome          model.CheckOutcome    `json:"outcome,omitempty"`
+	FailureCode      model.FailureCode     `json:"failure_code,omitempty"`
+	ReasonCode       model.ReasonCode      `json:"reason_code,omitempty"`
+	EvidenceMethod   model.EvidenceMethod  `json:"evidence_method,omitempty"`
+	Counterexample   *model.Counterexample `json:"counterexample,omitempty"`
+	Findings         []model.Finding       `json:"findings,omitempty"`
+	Output           string                `json:"output,omitempty"`
+	Error            string                `json:"error,omitempty"`
+	rawOutput        string
+	basePolicyDigest string
+	headPolicyDigest string
 }
 
 // AttemptTrace preserves the full factual evidence trace of a single remediation attempt.
 type AttemptTrace struct {
-	Attempt            int               `json:"attempt"`
-	AgentOutput        string            `json:"agent_output,omitempty"`
-	AgentError         string            `json:"agent_error,omitempty"`
-	ChangedFiles       []string          `json:"changed_files,omitempty"`
-	Checks             []CheckResult     `json:"checks"`
-	Challenger         *ChallengerResult `json:"challenger,omitempty"`
-	FailureFingerprint string            `json:"failure_fingerprint,omitempty"`
-	FailureSummary     string            `json:"failure_summary,omitempty"`
-	Passed             bool              `json:"passed"`
+	Attempt            int                        `json:"attempt"`
+	AgentOutput        string                     `json:"agent_output,omitempty"`
+	AgentError         string                     `json:"agent_error,omitempty"`
+	ChangedFiles       []string                   `json:"changed_files,omitempty"`
+	Checks             []CheckResult              `json:"checks"`
+	Challenger         *ChallengerResult          `json:"challenger,omitempty"`
+	AgentActions       *agentpolicy.ActionSummary `json:"agent_actions,omitempty"`
+	FailureFingerprint string                     `json:"failure_fingerprint,omitempty"`
+	FailureSummary     string                     `json:"failure_summary,omitempty"`
+	Passed             bool                       `json:"passed"`
 }
 
 // StepReport captures the deterministic outcome and evidence trace for one plan step.
@@ -259,6 +269,8 @@ func RenderMarkdown(r *Report) string {
 	switch r.Pack {
 	case model.PackHardening:
 		title = "Latis Security Hardening Migration Report"
+	case model.PackAgentSec:
+		title = "Latis Agent Security Migration Report"
 	case model.PackAll:
 		title = "Latis PQC & Hardening Migration Report"
 	default:
@@ -268,7 +280,7 @@ func RenderMarkdown(r *Report) string {
 		r.Summary.Verified, r.Summary.Failed, r.Summary.Plateau, r.Summary.DryRun, r.Summary.Skipped, r.Summary.Total)
 	fmt.Fprintf(&b, "- Repository: %s\n", mdCodeSpan(r.Repo))
 	fmt.Fprintf(&b, "- Policy: %s\n", mdCodeSpan(r.Policy))
-	if r.Pack == model.PackHardening || r.Pack == model.PackAll {
+	if r.Pack == model.PackHardening || r.Pack == model.PackAgentSec || r.Pack == model.PackAll {
 		fmt.Fprintf(&b, "- Pack: %s\n", mdCodeSpan(string(r.Pack)))
 	}
 	fmt.Fprintf(&b, "- Base branch: %s\n", mdCodeSpan(r.BaseBranch))

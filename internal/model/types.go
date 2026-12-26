@@ -87,6 +87,7 @@ type PackID string
 const (
 	PackPQC       PackID = "pqc"
 	PackHardening PackID = "hardening"
+	PackAgentSec  PackID = "agent-sec"
 	PackAll       PackID = "all"
 )
 
@@ -311,22 +312,33 @@ type DiffEvalOptions struct {
 	Now          time.Time `json:"-"`
 }
 
+// AgentPolicyDiffSummary records semantic non-expansion verification results for .latis/agent-policy.json.
+type AgentPolicyDiffSummary struct {
+	Outcome        CheckOutcome    `json:"outcome"`
+	ReasonCode     ReasonCode      `json:"reason_code,omitempty"`
+	Summary        string          `json:"summary,omitempty"`
+	BaseDigest     string          `json:"base_digest,omitempty"`
+	HeadDigest     string          `json:"head_digest,omitempty"`
+	Counterexample *Counterexample `json:"counterexample,omitempty"`
+}
+
 // DiffResult holds the deterministic PR downgrade gate result.
 type DiffResult struct {
-	Repo             string           `json:"repo"`
-	Policy           string           `json:"policy"`
-	Pack             PackID           `json:"pack,omitempty"`
-	Range            string           `json:"range"`
-	BaseSHA          string           `json:"base_sha,omitempty"`
-	HeadSHA          string           `json:"head_sha,omitempty"`
-	ElapsedMS        float64          `json:"elapsed_ms"`
-	GateStatus       GateStatus       `json:"gate_status"`
-	Decision         GateStatus       `json:"decision,omitempty"`
-	BlockingReasons  []string         `json:"blocking_reasons,omitempty"`
-	EvaluatedOptions *DiffEvalOptions `json:"evaluated_options,omitempty"`
-	Regressions      []Finding        `json:"regressions"`
-	CompatIssues     []Finding        `json:"compat_issues"`
-	ChangedFiles     []string         `json:"changed_files"`
+	Repo             string                  `json:"repo"`
+	Policy           string                  `json:"policy"`
+	Pack             PackID                  `json:"pack,omitempty"`
+	Range            string                  `json:"range"`
+	BaseSHA          string                  `json:"base_sha,omitempty"`
+	HeadSHA          string                  `json:"head_sha,omitempty"`
+	ElapsedMS        float64                 `json:"elapsed_ms"`
+	GateStatus       GateStatus              `json:"gate_status"`
+	Decision         GateStatus              `json:"decision,omitempty"`
+	BlockingReasons  []string                `json:"blocking_reasons,omitempty"`
+	EvaluatedOptions *DiffEvalOptions        `json:"evaluated_options,omitempty"`
+	AgentPolicyDiff  *AgentPolicyDiffSummary `json:"agent_policy_diff,omitempty"`
+	Regressions      []Finding               `json:"regressions"`
+	CompatIssues     []Finding               `json:"compat_issues"`
+	ChangedFiles     []string                `json:"changed_files"`
 }
 
 // ComputeDecision populates the canonical effective Decision, BlockingReasons,

@@ -3,6 +3,7 @@ package diffgate
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mattpjohnston/latis/internal/agentpolicy"
 	"github.com/mattpjohnston/latis/internal/gitutil"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
@@ -41,7 +43,7 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 
 func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.Policy, now time.Time) (*model.DiffResult, error) {
 	if pol.Pack != "" && !pol.Pack.IsValid() {
-		return nil, fmt.Errorf("unknown rule pack %q (valid: %s, %s, %s)", pol.Pack, model.PackPQC, model.PackHardening, model.PackAll)
+		return nil, fmt.Errorf("unknown rule pack %q (valid: %s, %s, %s, %s)", pol.Pack, model.PackPQC, model.PackHardening, model.PackAgentSec, model.PackAll)
 	}
 	start := time.Now()
 	absRoot, err := filepath.Abs(repoRoot)
@@ -74,8 +76,9 @@ func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.
 	}
 
 	pack := pol.EffectivePack()
-	runPQC := pack.Includes(model.PackPQC)
-	runHardening := pack.Includes(model.PackHardening)
+	runPQC := pol.IncludesPack(model.PackPQC)
+	runHardening := pol.IncludesPack(model.PackHardening)
+	runAgentSec := pol.IncludesPack(model.PackAgentSec)
 
 	changed, renamedTo, renamedFrom, err := gitChangedFilesWithRenames(ctx, absRoot, baseTreeID, headTreeID)
 	if err != nil {
@@ -164,8 +167,12 @@ func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.
 		if isRenamedDest {
 			basePath = oldPath
 		}
-		baseIgnored := scanner.IsIgnoredPath(basePath)
-		headIgnored := scanner.IsIgnoredPath(rel)
+		ignorePack := pack
+		if runAgentSec {
+			ignorePack = model.PackAgentSec
+		}
+		baseIgnored := scanner.IsIgnoredPathForPack(basePath, ignorePack)
+		headIgnored := scanner.IsIgnoredPathForPack(rel, ignorePack)
 		baseTestSuppressed := !pol.FlagTestFiles && scanner.IsTestPath(basePath)
 		headTestSuppressed := !pol.FlagTestFiles && scanner.IsTestPath(rel)
 
@@ -312,7 +319,7 @@ func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.
 					message: f.Message,
 				}
 				if f.Exempted {
-					if isHardeningRule(f.RuleID) {
+					if isHardeningRule(f.RuleID) || policy.IsAgentSecRule(f.RuleID) {
 						exemptOnBase[id] = true
 					}
 					continue
@@ -331,7 +338,7 @@ func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.
 					message: f.Message,
 				}
 				if f.Exempted {
-					if isHardeningRule(f.RuleID) && exemptOnBase[id] {
+					if (isHardeningRule(f.RuleID) || policy.IsAgentSecRule(f.RuleID)) && exemptOnBase[id] {
 						baseExemptedFPs[f.Fingerprint] = true
 					}
 					continue
@@ -346,7 +353,7 @@ func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.
 					continue
 				}
 				if f.Exempted {
-					if isHardeningRule(f.RuleID) {
+					if isHardeningRule(f.RuleID) || policy.IsAgentSecRule(f.RuleID) {
 						baseExemptedFPs[f.Fingerprint] = true
 					}
 					continue
@@ -364,6 +371,22 @@ func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.
 				if runHardening && !tfPath && isHardeningRule(f.RuleID) && !baseExemptedFPs[f.Fingerprint] {
 					regressions = append(regressions, newHardeningExemptionRegression(f))
 				}
+				if runAgentSec && policy.IsAgentSecRule(f.RuleID) && !baseExemptedFPs[f.Fingerprint] {
+					regressions = append(regressions, newAgentSecExemptionRegression(f))
+				}
+				continue
+			}
+			if policy.IsAgentSecRule(f.RuleID) {
+				if !runAgentSec {
+					continue
+				}
+				if f.RuleID == policy.RuleAgentSecPolicyInvalid && rel == agentpolicy.DefaultRelPath {
+					continue
+				}
+				if baseFPs[f.Fingerprint] || isWaivedInLedger(baseLedger, f.Fingerprint, now) {
+					continue
+				}
+				regressions = append(regressions, newAgentSecFindingRegression(f))
 				continue
 			}
 			if isHardeningRule(f.RuleID) {
@@ -412,12 +435,20 @@ func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.
 		regressions = append(regressions, tfRegs...)
 	}
 
+	var agentPolicyDiff *model.AgentPolicyDiffSummary
+	if runAgentSec {
+		var policyRegs []model.Finding
+		agentPolicyDiff, policyRegs = evaluateAgentPolicyDiff(baseTree, headTree)
+		regressions = append(regressions, policyRegs...)
+	}
+
 	regressions = dedupeRegressions(regressions)
 
 	compatIssues := []model.Finding{}
 	if runPQC {
 		pqcPol := pol
 		pqcPol.Pack = model.PackPQC
+		pqcPol.ExtraPacks = nil
 		compatIssues = evaluateCrossFileDelta(resultChanged, pqcPol, baseTree, headTree)
 	}
 
@@ -429,17 +460,18 @@ func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.
 	policy.AssignOccurrenceIDs(headSHA, compatIssues)
 
 	res := &model.DiffResult{
-		Repo:         absRoot,
-		Policy:       string(pol.Profile),
-		Pack:         pack,
-		Range:        gitRange,
-		BaseSHA:      baseSHA,
-		HeadSHA:      headSHA,
-		ElapsedMS:    float64(time.Since(start).Microseconds()) / 1000.0,
-		GateStatus:   status,
-		Regressions:  regressions,
-		CompatIssues: compatIssues,
-		ChangedFiles: resultChanged,
+		Repo:            absRoot,
+		Policy:          string(pol.Profile),
+		Pack:            pack,
+		Range:           gitRange,
+		BaseSHA:         baseSHA,
+		HeadSHA:         headSHA,
+		ElapsedMS:       float64(time.Since(start).Microseconds()) / 1000.0,
+		GateStatus:      status,
+		AgentPolicyDiff: agentPolicyDiff,
+		Regressions:     regressions,
+		CompatIssues:    compatIssues,
+		ChangedFiles:    resultChanged,
 	}
 	res.ComputeDecision(false)
 	return res, nil
@@ -694,39 +726,228 @@ func evaluateHardeningPostureRemoval(rel string, baseP, headP model.FilePosture)
 	return removed, regs
 }
 
-func newHardeningFindingRegression(f model.Finding) model.Finding {
+func newPackFindingRegression(gateRule model.RuleID, label string, f model.Finding) model.Finding {
 	posture := f.Posture
 	if !posture.IsValid() {
 		posture = model.PostureQuantumVulnerable
 	}
 	return model.Finding{
-		Fingerprint:       policy.Fingerprint(policy.RuleGateHardeningRegression, f.File, string(f.Fingerprint)),
+		Fingerprint:       policy.Fingerprint(gateRule, f.File, string(f.Fingerprint)),
 		SourceFingerprint: f.Fingerprint,
-		RuleID:            policy.RuleGateHardeningRegression,
+		RuleID:            gateRule,
 		File:              f.File,
 		Line:              f.Line,
-		Message:           fmt.Sprintf("New hardening violation introduced (%s): %s", f.RuleID, f.Message),
+		Message:           fmt.Sprintf("New %s violation introduced (%s): %s", label, f.RuleID, f.Message),
 		Remediation:       f.Remediation,
 		Severity:          model.SeverityError,
 		Posture:           posture,
 	}
 }
 
-func newHardeningExemptionRegression(f model.Finding) model.Finding {
+func newHardeningFindingRegression(f model.Finding) model.Finding {
+	return newPackFindingRegression(policy.RuleGateHardeningRegression, "hardening", f)
+}
+
+func newAgentSecFindingRegression(f model.Finding) model.Finding {
+	return newPackFindingRegression(policy.RuleGateAgentSecRegression, "agent-security", f)
+}
+
+func newPackExemptionRegression(gateRule model.RuleID, keyPrefix, label, remediation string, f model.Finding) model.Finding {
 	posture := f.Posture
 	if !posture.IsValid() {
 		posture = model.PostureQuantumVulnerable
 	}
 	return model.Finding{
-		Fingerprint:       policy.Fingerprint(policy.RuleGateHardeningRegression, f.File, "hardening-new-exemption:"+string(f.Fingerprint)),
+		Fingerprint:       policy.Fingerprint(gateRule, f.File, keyPrefix+string(f.Fingerprint)),
 		SourceFingerprint: f.Fingerprint,
-		RuleID:            policy.RuleGateHardeningRegression,
+		RuleID:            gateRule,
 		File:              f.File,
 		Line:              f.Line,
-		Message:           fmt.Sprintf("New inline hardening exemption added without base approval (%s): %s", f.RuleID, f.Message),
-		Remediation:       "Remove the inline `# latis-exempt:` / `# pqc-exempt:` comment and remediate the hardening control (or remove the inline comment and commit a time-bounded waiver in `.latis/feedback.json` on the base branch).",
+		Message:           fmt.Sprintf("New inline %s exemption added without base approval (%s): %s", label, f.RuleID, f.Message),
+		Remediation:       remediation,
 		Severity:          model.SeverityError,
 		Posture:           posture,
+	}
+}
+
+func newHardeningExemptionRegression(f model.Finding) model.Finding {
+	return newPackExemptionRegression(
+		policy.RuleGateHardeningRegression,
+		"hardening-new-exemption:",
+		"hardening",
+		"Remove the inline `# latis-exempt:` / `# pqc-exempt:` comment and remediate the hardening control (or remove the inline comment and commit a time-bounded waiver in `.latis/feedback.json` on the base branch).",
+		f,
+	)
+}
+
+func newAgentSecExemptionRegression(f model.Finding) model.Finding {
+	return newPackExemptionRegression(
+		policy.RuleGateAgentSecRegression,
+		"agent-sec-new-exemption:",
+		"agent-security",
+		"Remove the inline `latis-exempt:` marker and remediate the agent-security configuration (or commit a time-bounded waiver in `.latis/feedback.json` on the base branch).",
+		f,
+	)
+}
+
+func newAgentPolicyRegression(key, msg, remediation string) model.Finding {
+	return model.Finding{
+		Fingerprint: policy.Fingerprint(policy.RuleGateAgentSecRegression, agentpolicy.DefaultRelPath, key),
+		RuleID:      policy.RuleGateAgentSecRegression,
+		File:        agentpolicy.DefaultRelPath,
+		Line:        1,
+		Message:     msg,
+		Remediation: remediation,
+		Severity:    model.SeverityError,
+		Posture:     model.PostureQuantumVulnerable,
+	}
+}
+
+func evaluateAgentPolicyDiff(baseTree, headTree *gitutil.SSHTree) (*model.AgentPolicyDiffSummary, []model.Finding) {
+	const rel = agentpolicy.DefaultRelPath
+	baseBytes, baseExists, baseIsSymlink := readTreeFileOrSymlink(baseTree, rel)
+	headBytes, headExists, headIsSymlink := readTreeFileOrSymlink(headTree, rel)
+
+	if !baseExists && !baseIsSymlink && !headExists && !headIsSymlink {
+		return nil, nil
+	}
+
+	if headIsSymlink {
+		summary := &model.AgentPolicyDiffSummary{
+			Outcome:    model.OutcomeFailed,
+			ReasonCode: model.ReasonIncompleteInputs,
+			Summary:    fmt.Sprintf("%s in head is a symlink and cannot be verified", rel),
+		}
+		return summary, []model.Finding{newAgentPolicyRegression(
+			"agent-policy-head-symlink",
+			summary.Summary,
+			"Store .latis/agent-policy.json as a regular JSON file, not a symlink.",
+		)}
+	}
+
+	if (baseExists || baseIsSymlink) && !headExists {
+		baseDigest := ""
+		if baseExists {
+			if basePol, err := agentpolicy.ParseStrict(baseBytes); err == nil {
+				baseDigest = basePol.CanonicalDigest()
+			}
+		}
+		summary := &model.AgentPolicyDiffSummary{
+			Outcome:    model.OutcomeFailed,
+			ReasonCode: model.ReasonSpecWeakened,
+			Summary:    fmt.Sprintf("%s was deleted in head", rel),
+			BaseDigest: baseDigest,
+		}
+		return summary, []model.Finding{newAgentPolicyRegression(
+			"agent-policy-deleted",
+			fmt.Sprintf("Agent execution policy %s was deleted in head", rel),
+			"Restore .latis/agent-policy.json and preserve or narrow its execution boundary instead of removing it.",
+		)}
+	}
+
+	headPol, headErr := agentpolicy.ParseStrict(headBytes)
+	if !baseExists && !baseIsSymlink {
+		if headErr != nil {
+			outcome, reason := model.OutcomeFailed, model.ReasonIncompleteInputs
+			if errors.Is(headErr, agentpolicy.ErrUnsupportedGlob) {
+				outcome, reason = model.OutcomeUnknown, model.ReasonUnsupportedSemantics
+			}
+			summary := &model.AgentPolicyDiffSummary{
+				Outcome:    outcome,
+				ReasonCode: reason,
+				Summary:    fmt.Sprintf("new %s fails strict validation: %v", rel, headErr),
+			}
+			return summary, []model.Finding{newAgentPolicyRegression(
+				"agent-policy-head-invalid",
+				summary.Summary,
+				"Fix .latis/agent-policy.json to conform to latis-agent-policy/v1 strict schema and supported glob syntax.",
+			)}
+		}
+		return &model.AgentPolicyDiffSummary{
+			Outcome:    model.OutcomePassed,
+			Summary:    fmt.Sprintf("new %s satisfies strict policy validation", rel),
+			HeadDigest: headPol.CanonicalDigest(),
+		}, nil
+	}
+
+	var (
+		basePol agentpolicy.Policy
+		baseErr error
+	)
+	if baseIsSymlink {
+		baseErr = fmt.Errorf("base %s is a symlink", rel)
+	} else {
+		basePol, baseErr = agentpolicy.ParseStrict(baseBytes)
+	}
+
+	if headErr != nil {
+		outcome, reason := model.OutcomeFailed, model.ReasonIncompleteInputs
+		if errors.Is(headErr, agentpolicy.ErrUnsupportedGlob) {
+			outcome, reason = model.OutcomeUnknown, model.ReasonUnsupportedSemantics
+		}
+		baseDigest := ""
+		if baseErr == nil {
+			baseDigest = basePol.CanonicalDigest()
+		}
+		summary := &model.AgentPolicyDiffSummary{
+			Outcome:    outcome,
+			ReasonCode: reason,
+			Summary:    fmt.Sprintf("head %s fails strict validation: %v", rel, headErr),
+			BaseDigest: baseDigest,
+		}
+		return summary, []model.Finding{newAgentPolicyRegression(
+			"agent-policy-head-invalid",
+			summary.Summary,
+			"Fix .latis/agent-policy.json to satisfy latis-agent-policy/v1 strict schema and supported glob syntax.",
+		)}
+	}
+
+	if baseErr != nil {
+		reason := model.ReasonIncompleteInputs
+		if errors.Is(baseErr, agentpolicy.ErrUnsupportedGlob) {
+			reason = model.ReasonUnsupportedSemantics
+		}
+		summary := &model.AgentPolicyDiffSummary{
+			Outcome:    model.OutcomeUnknown,
+			ReasonCode: reason,
+			Summary:    fmt.Sprintf("base %s fails strict validation; non-expansion cannot be proven: %v", rel, baseErr),
+			HeadDigest: headPol.CanonicalDigest(),
+		}
+		return summary, []model.Finding{newAgentPolicyRegression(
+			"agent-policy-base-invalid",
+			summary.Summary,
+			"Repair the base branch .latis/agent-policy.json before evaluating non-expansion diffs.",
+		)}
+	}
+
+	diffRes := agentpolicy.ComparePolicies(basePol, headPol)
+	summary := &model.AgentPolicyDiffSummary{
+		Outcome:        diffRes.Outcome,
+		ReasonCode:     diffRes.ReasonCode,
+		Summary:        diffRes.Summary,
+		BaseDigest:     diffRes.BaseDigest,
+		HeadDigest:     diffRes.HeadDigest,
+		Counterexample: diffRes.Counterexample,
+	}
+	switch diffRes.Outcome {
+	case model.OutcomeProven:
+		return summary, nil
+	case model.OutcomeDisproven:
+		detail := diffRes.Summary
+		if diffRes.Counterexample != nil && strings.TrimSpace(diffRes.Counterexample.Summary) != "" {
+			detail = diffRes.Counterexample.Summary
+		}
+		return summary, []model.Finding{newAgentPolicyRegression(
+			"agent-policy-expanded",
+			fmt.Sprintf("Agent execution policy %s expanded permitted actions: %s", rel, detail),
+			"Revert the policy expansion so every action allowed by head .latis/agent-policy.json is already allowed by base (H ⊆ B).",
+		)}
+	default:
+		return summary, []model.Finding{newAgentPolicyRegression(
+			"agent-policy-unknown",
+			fmt.Sprintf("Agent execution policy %s non-expansion verification returned %s (%s): %s", rel, diffRes.Outcome, diffRes.ReasonCode, diffRes.Summary),
+			"Simplify write_globs or policy rules so semantic non-expansion (H ⊆ B) can be proven deterministically.",
+		)}
 	}
 }
 
@@ -931,6 +1152,7 @@ func evaluateTerraformHardeningDelta(
 
 	tfPol := pol
 	tfPol.Pack = model.PackHardening
+	tfPol.ExtraPacks = nil
 
 	var regs []model.Finding
 	for _, dir := range dirs {
@@ -1216,7 +1438,7 @@ func dedupeRegressions(in []model.Finding) []model.Finding {
 	seen := make(map[regressionKey]bool, len(in))
 	out := make([]model.Finding, 0, len(in))
 	for _, f := range in {
-		if f.RuleID != policy.RuleGateHardeningRegression {
+		if f.RuleID != policy.RuleGateHardeningRegression && f.RuleID != policy.RuleGateAgentSecRegression {
 			out = append(out, f)
 			continue
 		}
@@ -1334,7 +1556,7 @@ func evaluateCrossFileDelta(changed []string, pol policy.Policy, baseTree, headT
 		var postures []model.FilePosture
 		var dummyAssets []model.Asset
 		for _, f := range files {
-			if scanner.IsIgnoredPath(f) || !scanner.ShouldScanPath(f) {
+			if scanner.IsIgnoredPathForPack(f, pol.EffectivePack()) || !scanner.ShouldScanPath(f) {
 				continue
 			}
 			b, ok := readRegularTreeFile(tree, f)

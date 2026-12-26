@@ -183,6 +183,8 @@ func prCopyForStep(step plan.Step) (titlePrefix, remediationLabel string) {
 	switch pack {
 	case model.PackHardening:
 		return "harden", "security hardening remediation"
+	case model.PackAgentSec:
+		return "agent-sec", "agent security remediation"
 	case model.PackAll:
 		return "security", "post-quantum and security hardening remediation"
 	default:
@@ -191,16 +193,30 @@ func prCopyForStep(step plan.Step) (titlePrefix, remediationLabel string) {
 }
 
 func prPackForStep(step plan.Step) model.PackID {
-	needPQC, needHardening := stepRequiredPacks(step)
+	needPQC, needHardening, needAgentSec := stepRequiredPacks(step)
+	count := 0
+	if needPQC {
+		count++
+	}
+	if needHardening {
+		count++
+	}
+	if needAgentSec {
+		count++
+	}
 	switch {
-	case needHardening && needPQC:
+	case count > 1:
 		return model.PackAll
+	case needAgentSec:
+		return model.PackAgentSec
 	case needHardening:
 		return model.PackHardening
 	case needPQC:
 		return model.PackPQC
 	}
 	switch {
+	case strings.HasPrefix(step.Branch, "agent-sec/"):
+		return model.PackAgentSec
 	case strings.HasPrefix(step.Branch, "harden/"):
 		return model.PackHardening
 	case strings.HasPrefix(step.Branch, "security/"):

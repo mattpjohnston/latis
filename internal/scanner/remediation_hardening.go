@@ -74,7 +74,7 @@ func verifyHardeningRemediation(
 		}
 	}
 
-	if len(baseBytes) > 0 && pol.EffectivePack().Includes(model.PackHardening) {
+	if len(baseBytes) > 0 && pol.IncludesPack(model.PackHardening) {
 		if !ruleSet[policy.RuleHardeningWAF] {
 			if basePosture.Hardening.HasWAFOrRateLimit && !headPosture.Hardening.HasWAFOrRateLimit {
 				return fmt.Sprintf("%s stripped previously verified WAF or rate-limiting posture", rel)

@@ -1038,15 +1038,16 @@ func TestFleetResumeLiveFreshnessAndPackBoundPRReceipts(t *testing.T) {
 		// Because prior TrackedPR receipts were verified ONLY under PackHardening,
 		// NEITHER w1-harden-access NOR install-gate may be trusted under PackAll!
 		rep3, err := fleet.Run(t.Context(), fleet.Options{
-			RepoPaths:   []string{repo},
-			StateDir:    stateDir,
-			Resume:      true,
-			Pack:        model.PackAll,
-			Migrate:     true,
-			InstallGate: true,
-			MaxRetries:  1,
-			Runner:      runner,
-			Now:         clk,
+			RepoPaths:          []string{repo},
+			StateDir:           stateDir,
+			Resume:             true,
+			Pack:               model.PackAll,
+			Migrate:            true,
+			InstallGate:        true,
+			GateReleaseVersion: "0.3.0-rc.3",
+			MaxRetries:         1,
+			Runner:             runner,
+			Now:                clk,
 		})
 		if err != nil || rep3.HasFailures() {
 			t.Fatalf("Pass 3 (resume migrate PackAll) failed: err=%v rep=%+v", err, rep3)
@@ -1076,21 +1077,54 @@ func TestFleetResumeLiveFreshnessAndPackBoundPRReceipts(t *testing.T) {
 
 		// Pass 4: Resume migrate + install-gate under PackAll again on the same HEAD -> now cleanly skips from cache.
 		rep4, err := fleet.Run(t.Context(), fleet.Options{
-			RepoPaths:   []string{repo},
-			StateDir:    stateDir,
-			Resume:      true,
-			Pack:        model.PackAll,
-			Migrate:     true,
-			InstallGate: true,
-			MaxRetries:  1,
-			Runner:      runner,
-			Now:         clk,
+			RepoPaths:          []string{repo},
+			StateDir:           stateDir,
+			Resume:             true,
+			Pack:               model.PackAll,
+			Migrate:            true,
+			InstallGate:        true,
+			GateReleaseVersion: "0.3.0-rc.3",
+			MaxRetries:         1,
+			Runner:             runner,
+			Now:                clk,
 		})
 		if err != nil || rep4.HasFailures() {
 			t.Fatalf("Pass 4 (cached PackAll) failed: err=%v rep=%+v", err, rep4)
 		}
 		if !findRepoCheckpoint(t, rep4.Repos, "receipt-svc").ResumedFromCache || len(stepCalls) != 2 {
 			t.Fatalf("Pass 4 expected cache hit with 0 new runner calls, got calls=%d repos=%+v", len(stepCalls), rep4.Repos)
+		}
+
+		// Pass 5: Resume with a newer --gate-release-version -> reinstalls ONLY the gate PR
+		// without invalidating verified remediation steps (stepCalls stays 2).
+		rep5, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:          []string{repo},
+			StateDir:           stateDir,
+			Resume:             true,
+			Pack:               model.PackAll,
+			Migrate:            true,
+			InstallGate:        true,
+			GateReleaseVersion: "0.3.0-rc.4",
+			MaxRetries:         1,
+			Runner:             runner,
+			Now:                clk,
+		})
+		if err != nil || rep5.HasFailures() {
+			t.Fatalf("Pass 5 (updated GateReleaseVersion) failed: err=%v rep=%+v", err, rep5)
+		}
+		if findRepoCheckpoint(t, rep5.Repos, "receipt-svc").ResumedFromCache || len(stepCalls) != 2 {
+			t.Fatalf("Pass 5 expected gate refresh with 0 new step runner calls, got calls=%d repos=%+v", len(stepCalls), rep5.Repos)
+		}
+		ckpt5, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatalf("LoadCheckpoint Pass 5: %v", err)
+		}
+		if got := ckpt5.PRs[fleet.PRKey("receipt-svc", "install-gate:all")].GateReleaseVersion; got != "0.3.0-rc.4" {
+			t.Fatalf("Pass 5 GateReleaseVersion = %q, want 0.3.0-rc.4", got)
+		}
+		allWF5 := mustGit(t, repo, "show", "security/install-gate:.github/workflows/latis-pqc-gate.yml")
+		if !strings.Contains(allWF5, `LATIS_VERSION: "0.3.0-rc.4"`) {
+			t.Fatalf("Pass 5 expected LATIS_VERSION 0.3.0-rc.4 in security/install-gate workflow:\n%s", allWF5)
 		}
 	})
 
@@ -1241,16 +1275,17 @@ func TestFleetGatePRPackIsolationAndBudgetAccounting(t *testing.T) {
 		// Must create security/install-gate at distinct key edge-gate/install-gate:all with status=local_branch
 		// and empty PRURL (MUST NOT falsely inherit /pull/1 or opened status from hardening gate!).
 		rep2, err := fleet.Run(t.Context(), fleet.Options{
-			RepoPaths:   []string{repo},
-			StateDir:    stateDir,
-			Resume:      true,
-			Pack:        model.PackAll,
-			Migrate:     true,
-			InstallGate: true,
-			OpenPRs:     false,
-			MaxRetries:  1,
-			Runner:      runner,
-			Now:         clk,
+			RepoPaths:          []string{repo},
+			StateDir:           stateDir,
+			Resume:             true,
+			Pack:               model.PackAll,
+			Migrate:            true,
+			InstallGate:        true,
+			GateReleaseVersion: "0.3.0-rc.3",
+			OpenPRs:            false,
+			MaxRetries:         1,
+			Runner:             runner,
+			Now:                clk,
 		})
 		if err != nil || rep2.HasFailures() {
 			t.Fatalf("Pass 2 (resume pack=all install-gate local) failed: err=%v rep=%+v", err, rep2)
@@ -1277,17 +1312,18 @@ func TestFleetGatePRPackIsolationAndBudgetAccounting(t *testing.T) {
 		// Pass 3: --resume --pack all --migrate --install-gate --open-prs --max-open-prs 1.
 		// Because /pull/1 is already open (CountOpenedPRs == 1 == MaxOpenPRs), PackAll gate MUST defer!
 		rep3, err := fleet.Run(t.Context(), fleet.Options{
-			RepoPaths:   []string{repo},
-			StateDir:    stateDir,
-			Resume:      true,
-			Pack:        model.PackAll,
-			Migrate:     true,
-			InstallGate: true,
-			OpenPRs:     true,
-			Budget:      fleet.Budget{MaxOpenPRs: 1},
-			MaxRetries:  1,
-			Runner:      runner,
-			Now:         clk,
+			RepoPaths:          []string{repo},
+			StateDir:           stateDir,
+			Resume:             true,
+			Pack:               model.PackAll,
+			Migrate:            true,
+			InstallGate:        true,
+			GateReleaseVersion: "0.3.0-rc.3",
+			OpenPRs:            true,
+			Budget:             fleet.Budget{MaxOpenPRs: 1},
+			MaxRetries:         1,
+			Runner:             runner,
+			Now:                clk,
 		})
 		if err != nil || rep3.HasFailures() {
 			t.Fatalf("Pass 3 (budget-capped open-prs) failed: err=%v rep=%+v", err, rep3)
@@ -1302,17 +1338,18 @@ func TestFleetGatePRPackIsolationAndBudgetAccounting(t *testing.T) {
 		// Pass 4: --resume --pack all --migrate --install-gate --open-prs --max-open-prs 2.
 		// Now has budget for 1 more PR: opens /pull/2 for security/install-gate and accurately increments Usage.PRsOpened & CountOpenedPRs!
 		rep4, err := fleet.Run(t.Context(), fleet.Options{
-			RepoPaths:   []string{repo},
-			StateDir:    stateDir,
-			Resume:      true,
-			Pack:        model.PackAll,
-			Migrate:     true,
-			InstallGate: true,
-			OpenPRs:     true,
-			Budget:      fleet.Budget{MaxOpenPRs: 2},
-			MaxRetries:  1,
-			Runner:      runner,
-			Now:         clk,
+			RepoPaths:          []string{repo},
+			StateDir:           stateDir,
+			Resume:             true,
+			Pack:               model.PackAll,
+			Migrate:            true,
+			InstallGate:        true,
+			GateReleaseVersion: "0.3.0-rc.3",
+			OpenPRs:            true,
+			Budget:             fleet.Budget{MaxOpenPRs: 2},
+			MaxRetries:         1,
+			Runner:             runner,
+			Now:                clk,
 		})
 		if err != nil || rep4.HasFailures() {
 			t.Fatalf("Pass 4 (MaxOpenPRs=2 open-prs) failed: err=%v rep=%+v", err, rep4)
@@ -1394,17 +1431,18 @@ func TestFleetGatePRPackIsolationAndBudgetAccounting(t *testing.T) {
 		// Must push distinct security/install-gate cleanly to bare origin (zero non-FF push failure!),
 		// keep pqc/install-gate intact, and accurately track CountOpenedPRs() == 2!
 		rep2, err := fleet.Run(t.Context(), fleet.Options{
-			RepoPaths:   []string{repo},
-			StateDir:    stateDir,
-			Resume:      true,
-			Pack:        model.PackAll,
-			Migrate:     true,
-			InstallGate: true,
-			OpenPRs:     true,
-			Budget:      fleet.Budget{MaxOpenPRs: 2},
-			MaxRetries:  1,
-			Runner:      runner,
-			Now:         clk,
+			RepoPaths:          []string{repo},
+			StateDir:           stateDir,
+			Resume:             true,
+			Pack:               model.PackAll,
+			Migrate:            true,
+			InstallGate:        true,
+			GateReleaseVersion: "0.3.0-rc.3",
+			OpenPRs:            true,
+			Budget:             fleet.Budget{MaxOpenPRs: 2},
+			MaxRetries:         1,
+			Runner:             runner,
+			Now:                clk,
 		})
 		if err != nil || rep2.HasFailures() {
 			t.Fatalf("Pass 2 (resume pack=all install-gate with origin remote) failed: err=%v rep=%+v", err, rep2)

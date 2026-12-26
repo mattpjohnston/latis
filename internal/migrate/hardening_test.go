@@ -245,8 +245,8 @@ func TestMigrateHardeningLiveHermeticRemediation(t *testing.T) {
 		if !hasFailedCheck(w1.Attempts[0].Checks, "masking-exemption-guard") {
 			t.Fatalf("expected masking-exemption-guard failure on w1 attempt 1, got %+v", w1.Attempts[0].Checks)
 		}
-		if diffCmd := findCheckCommand(w1.Attempts[1].Checks, "latis-diff"); !strings.Contains(diffCmd, "--pack all --fail-on-compat") {
-			t.Fatalf("expected PQC-preserving hardening latis-diff command label (--pack all --fail-on-compat), got: %q", diffCmd)
+		if diffCmd := findCheckCommand(w1.Attempts[1].Checks, "latis-diff"); !strings.Contains(diffCmd, "--pack hardening --fail-on-compat") {
+			t.Fatalf("expected PQC-preserving hardening latis-diff command label (--pack hardening --fail-on-compat), got: %q", diffCmd)
 		}
 
 		w2 := rep.Steps[1]
@@ -505,11 +505,12 @@ func TestMigrateInstallGatePackAware(t *testing.T) {
 		})
 
 		rep, err := migrate.Run(t.Context(), migrate.Options{
-			RepoRoot:        repo,
-			Policy:          hardeningPolicy(t, model.PackAll),
-			BaseBranch:      "main",
-			InstallGate:     true,
-			InstallGateOnly: true,
+			RepoRoot:           repo,
+			Policy:             hardeningPolicy(t, model.PackAll),
+			BaseBranch:         "main",
+			InstallGate:        true,
+			InstallGateOnly:    true,
+			GateReleaseVersion: "0.3.0-rc.3",
 		})
 		if err != nil {
 			t.Fatalf("migrate.Run(--install-gate --pack all): %v", err)
@@ -1396,12 +1397,13 @@ spec:
 	})
 
 	_, err := migrate.Run(t.Context(), migrate.Options{
-		RepoRoot:        repo,
-		Policy:          hardeningPolicy(t, model.PackAll),
-		BaseBranch:      "main",
-		OpenPRs:         false,
-		InstallGate:     true,
-		InstallGateOnly: true,
+		RepoRoot:           repo,
+		Policy:             hardeningPolicy(t, model.PackAll),
+		BaseBranch:         "main",
+		OpenPRs:            false,
+		InstallGate:        true,
+		InstallGateOnly:    true,
+		GateReleaseVersion: "0.3.0-rc.3",
 	})
 	if err == nil || !strings.Contains(err.Error(), "installed gate failed diff check") {
 		t.Fatalf("expected runInstallGate with OpenPRs=false to enforce checkDiffGateAtCommit, got err=%v", err)

@@ -79,7 +79,7 @@ func (k FindingSubkind) IsValid() bool {
 // IsValid reports whether p is a defined PackID enum value.
 func (p PackID) IsValid() bool {
 	switch p {
-	case PackPQC, PackHardening, PackAll:
+	case PackPQC, PackHardening, PackAgentSec, PackAll:
 		return true
 	default:
 		return false
@@ -195,6 +195,22 @@ func (r *ScanResult) ValidateInvariants() error {
 	return nil
 }
 
+// ValidateInvariants checks runtime domain invariants on an AgentPolicyDiffSummary.
+func (s AgentPolicyDiffSummary) ValidateInvariants() error {
+	if !s.Outcome.IsValid() {
+		return fmt.Errorf("agent policy diff invariant violated: invalid outcome %q", s.Outcome)
+	}
+	if !s.ReasonCode.IsValid() {
+		return fmt.Errorf("agent policy diff invariant violated: invalid reason_code %q", s.ReasonCode)
+	}
+	if s.Counterexample != nil {
+		if err := s.Counterexample.ValidateInvariants(); err != nil {
+			return fmt.Errorf("agent policy diff counterexample: %w", err)
+		}
+	}
+	return nil
+}
+
 // ValidateInvariants checks runtime domain invariants on a DiffResult.
 func (d *DiffResult) ValidateInvariants() error {
 	if d == nil {
@@ -202,6 +218,11 @@ func (d *DiffResult) ValidateInvariants() error {
 	}
 	if d.Pack != "" && !d.Pack.IsValid() {
 		return fmt.Errorf("diff result invariant violated: invalid pack %q", d.Pack)
+	}
+	if d.AgentPolicyDiff != nil {
+		if err := d.AgentPolicyDiff.ValidateInvariants(); err != nil {
+			return err
+		}
 	}
 	if !d.GateStatus.IsValid() {
 		return fmt.Errorf("diff result invariant violated: invalid gate_status %q", d.GateStatus)

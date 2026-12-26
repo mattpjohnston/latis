@@ -14,4 +14,6 @@ go test ./internal/fleet -run='^$' -fuzz='^FuzzLoadCheckpoint$' -fuzztime="$FUZZ
 go test ./internal/fleet -run='^$' -fuzz='^FuzzLoadManifest$' -fuzztime="$FUZZTIME"
 go test ./internal/mcp -run='^$' -fuzz='^FuzzMCPJSONRPCRequest$' -fuzztime="$FUZZTIME"
 go test ./internal/receipt -run='^$' -fuzz='^FuzzParseReceipt$' -fuzztime="$FUZZTIME"
+go test ./internal/agentpolicy -run='^$' -fuzz='^FuzzParseAgentPolicy$' -fuzztime="$FUZZTIME"
+go test ./internal/agentpolicy -run='^$' -fuzz='^FuzzAgentPolicyDiff$' -fuzztime="$FUZZTIME"
 echo "==> PASS: all fuzz targets clean"

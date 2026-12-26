@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/mattpjohnston/latis/skills"
@@ -17,9 +18,14 @@ const (
 	// DefaultReleaseVersion pins default PQC workflows and setup steps to the latest
 	// published GitHub release so default `latis init` never fails on an unpublished tag.
 	DefaultReleaseVersion = "0.2.0-rc.1"
-	// DefaultPackReleaseVersion pins --pack hardening and --pack all CI gate workflows to the
-	// first release supporting --pack flags (override via InitOptions.ReleaseVersion).
+	// DefaultPackReleaseVersion pins --pack hardening CI gate workflows to the first
+	// published release supporting --pack flags (override via InitOptions.ReleaseVersion).
 	DefaultPackReleaseVersion = "0.3.0-rc.1"
+	// MinAgentSecReleaseVersion is the minimum Latis release version required for
+	// --pack agent-sec and --pack all CI gate workflows.
+	MinAgentSecReleaseVersion = "0.3.0-rc.3"
+
+	minSHA256SumsReleaseVersion = "0.3.0-rc.2"
 )
 
 // InitOptions configures adapter and CI workflow generation.
@@ -88,8 +94,8 @@ func Init(repoRoot string, target string) ([]string, error) {
 	return InitWithOptions(repoRoot, target, InitOptions{Pack: "pqc"})
 }
 
-// InitForPack generates thin, zero-duplication adapter files for target tailored to pack ("pqc", "hardening", or "all").
-// Hardening-only CI gates are written to dedicated workflow files so an existing PQC downgrade gate is never overwritten.
+// InitForPack generates thin, zero-duplication adapter files for target tailored to pack ("pqc", "hardening", "agent-sec", or "all").
+// Hardening-only and agent-sec-only CI gates are written to dedicated workflow files so an existing PQC downgrade gate is never overwritten.
 func InitForPack(repoRoot string, target string, pack string) ([]string, error) {
 	return InitWithOptions(repoRoot, target, InitOptions{Pack: pack})
 }
@@ -122,8 +128,8 @@ func NormalizeReleaseVersion(raw string) (string, error) {
 
 // InitWithOptions generates thin, zero-duplication adapter files for target with pack and release-version controls.
 // Default PQC workflows and copilot-setup-steps.yml stay pinned to DefaultReleaseVersion (the latest published
-// GitHub release) unless ReleaseVersion is explicitly overridden, while --pack hardening and --pack all CI gates
-// use DefaultPackReleaseVersion so they target a --pack-capable release.
+// GitHub release) unless ReleaseVersion is explicitly overridden, --pack hardening CI gates default to
+// DefaultPackReleaseVersion, and --pack agent-sec / --pack all CI gates require an explicit ReleaseVersion >= MinAgentSecReleaseVersion.
 func InitWithOptions(repoRoot string, target string, opts InitOptions) ([]string, error) {
 	normPack, diffFlags, err := diffFlagsForPack(opts.Pack)
 	if err != nil {
@@ -166,11 +172,24 @@ func InitWithOptions(repoRoot string, target string, opts InitOptions) ([]string
 	}
 
 	for _, cur := range targets {
-		prefix, hasSkills := targetSkillPrefix[cur]
-		files, hasFiles := targetFilesForPack(cur, normPack)
+		_, hasSkills := targetSkillPrefix[cur]
+		_, hasFiles := targetFilesForPack(cur, normPack)
 		if !hasSkills && !hasFiles {
 			return written, fmt.Errorf("unknown adapter target %q (valid: %s)", cur, strings.Join(ValidTargets, ", "))
 		}
+		if (cur == "github-actions" || cur == "gitlab") && (normPack == "agent-sec" || normPack == "all") {
+			if explicitVersion == "" {
+				return nil, fmt.Errorf("CI workflow generation for --pack %s requires --release-version (minimum %s; no published release includes agent-sec yet)", normPack, MinAgentSecReleaseVersion)
+			}
+			if !releaseAtLeast(explicitVersion, MinAgentSecReleaseVersion) {
+				return nil, fmt.Errorf("release version %q predates --pack %s support (minimum %s)", explicitVersion, normPack, MinAgentSecReleaseVersion)
+			}
+		}
+	}
+
+	for _, cur := range targets {
+		prefix, hasSkills := targetSkillPrefix[cur]
+		files, _ := targetFilesForPack(cur, normPack)
 		if hasSkills {
 			err := fs.WalkDir(skills.FS, ".", func(path string, d fs.DirEntry, inErr error) error {
 				if inErr != nil || d.IsDir() || !strings.HasSuffix(path, "SKILL.md") {
@@ -191,6 +210,7 @@ func InitWithOptions(repoRoot string, target string, opts InitOptions) ([]string
 		replacer := strings.NewReplacer(
 			"__LATIS_REPO__", DefaultReleaseRepo,
 			"__LATIS_VERSION__", releaseVersion,
+			"__LATIS_CHECKSUMS_FILE__", checksumFileForReleaseVersion(releaseVersion),
 			"__LATIS_DIFF_FLAGS__", diffFlags,
 			"__LATIS_PACK__", normPack,
 			"__LATIS_SCAN_FLAGS__", packCopy.scanFlags,
@@ -211,6 +231,9 @@ func InitWithOptions(repoRoot string, target string, opts InitOptions) ([]string
 				return written, err
 			}
 			rendered := replacer.Replace(string(raw))
+			if normPack == "agent-sec" && (cur == "github-actions" || cur == "gitlab") {
+				rendered = agentSecWorkflowReplacer.Replace(rendered)
+			}
 			if err := write(fm.dest, []byte(rendered)); err != nil {
 				return written, err
 			}
@@ -248,18 +271,125 @@ func InitWithOptions(repoRoot string, target string, opts InitOptions) ([]string
 	return written, nil
 }
 
+var agentSecWorkflowReplacer = strings.NewReplacer(
+	"name: Latis Hardening PR Gate", "name: Latis Agent-Sec PR Gate",
+	"Run deterministic hardening posture-delta gate", "Run deterministic agent-sec posture-delta gate",
+	"latis-hardening", "latis-agent-sec",
+)
+
+type releaseSemver struct {
+	major, minor, patch int
+	prerelease          string
+}
+
+func parseReleaseSemver(raw string) (releaseSemver, bool) {
+	v := strings.TrimPrefix(strings.TrimSpace(raw), "v")
+	core, pre, hasDash := strings.Cut(v, "-")
+	if hasDash && pre == "" {
+		return releaseSemver{}, false
+	}
+	parts := strings.Split(core, ".")
+	if len(parts) != 3 {
+		return releaseSemver{}, false
+	}
+	var nums [3]int
+	for i, part := range parts {
+		if part == "" {
+			return releaseSemver{}, false
+		}
+		n, err := strconv.Atoi(part)
+		if err != nil || n < 0 {
+			return releaseSemver{}, false
+		}
+		nums[i] = n
+	}
+	return releaseSemver{major: nums[0], minor: nums[1], patch: nums[2], prerelease: pre}, true
+}
+
+func compareReleasePrerelease(a, b string) int {
+	if a == b {
+		return 0
+	}
+	if a == "" {
+		return 1
+	}
+	if b == "" {
+		return -1
+	}
+	aSegs := strings.Split(a, ".")
+	bSegs := strings.Split(b, ".")
+	for i := 0; i < len(aSegs) && i < len(bSegs); i++ {
+		if aSegs[i] == bSegs[i] {
+			continue
+		}
+		an, aErr := strconv.Atoi(aSegs[i])
+		bn, bErr := strconv.Atoi(bSegs[i])
+		aNum := aErr == nil && an >= 0
+		bNum := bErr == nil && bn >= 0
+		if aNum && bNum {
+			if an < bn {
+				return -1
+			}
+			return 1
+		}
+		if aNum {
+			return -1
+		}
+		if bNum {
+			return 1
+		}
+		if aSegs[i] < bSegs[i] {
+			return -1
+		}
+		return 1
+	}
+	if len(aSegs) < len(bSegs) {
+		return -1
+	}
+	return 1
+}
+
+func releaseAtLeast(ver, minVer string) bool {
+	got, ok := parseReleaseSemver(ver)
+	if !ok {
+		return false
+	}
+	want, ok := parseReleaseSemver(minVer)
+	if !ok {
+		return false
+	}
+	if got.major != want.major {
+		return got.major > want.major
+	}
+	if got.minor != want.minor {
+		return got.minor > want.minor
+	}
+	if got.patch != want.patch {
+		return got.patch > want.patch
+	}
+	return compareReleasePrerelease(got.prerelease, want.prerelease) >= 0
+}
+
+func checksumFileForReleaseVersion(ver string) string {
+	if releaseAtLeast(ver, minSHA256SumsReleaseVersion) {
+		return "SHA256SUMS.txt"
+	}
+	return "checksums.txt"
+}
+
 func releaseVersionForTarget(curTarget, normPack, explicitVersion string) string {
 	if explicitVersion != "" {
 		return explicitVersion
 	}
-	if (curTarget == "github-actions" || curTarget == "gitlab") && (normPack == "hardening" || normPack == "all") {
+	if (curTarget == "github-actions" || curTarget == "gitlab") && normPack == "hardening" {
 		return DefaultPackReleaseVersion
 	}
 	return DefaultReleaseVersion
 }
 
 func targetFilesForPack(target, normPack string) ([]fileMapping, bool) {
-	if normPack == "hardening" {
+	switch normPack {
+	case "hardening":
 		switch target {
 		case "github-actions":
 			return []fileMapping{
@@ -268,6 +398,17 @@ func targetFilesForPack(target, normPack string) ([]fileMapping, bool) {
 		case "gitlab":
 			return []fileMapping{
 				{tmpl: "templates/gitlab-hardening-gate.yml", dest: ".gitlab/latis-hardening-gate.yml"},
+			}, true
+		}
+	case "agent-sec":
+		switch target {
+		case "github-actions":
+			return []fileMapping{
+				{tmpl: "templates/github-actions-hardening-gate.yml", dest: ".github/workflows/latis-agent-sec-gate.yml"},
+			}, true
+		case "gitlab":
+			return []fileMapping{
+				{tmpl: "templates/gitlab-hardening-gate.yml", dest: ".gitlab/latis-agent-sec-gate.yml"},
 			}, true
 		}
 	}
@@ -321,6 +462,20 @@ func packTemplateValues(curTarget, normPack string) packTemplateCopy {
 			verifyCmd:                "latis scan . --pack hardening --fail-on-error",
 			deployedVerifyNote:       " For deployed endpoints, run `latis probe --discover . --pack hardening --fail-on-error`.",
 		}
+	case "agent-sec":
+		return packTemplateCopy{
+			scanFlags:                " --pack agent-sec",
+			planFlags:                " --pack agent-sec",
+			scopeLabel:               "agent security",
+			focus:                    "MCP and coding-agent remote transport TLS, hardcoded secrets in agent configs, sandbox and auto-approval boundaries, confined repository path scopes, CI workflow triggers and permissions, and strict .latis/agent-policy.json non-expansion",
+			guardrails:               "Do not enable unencrypted remote MCP transports, commit inline credentials in agent configs, weaken sandbox or approval boundaries, widen filesystem scopes or .latis/agent-policy.json permissions, expose privileged CI triggers to untrusted inputs, or add inline exemptions to bypass a failing gate.",
+			reviewSkills:             formatSkillRefs(skillDir, "hardening-remediate"),
+			remediateSkills:          formatSkillRefs(skillDir, "hardening-remediate"),
+			auditSkills:              formatSkillRefs(skillDir, "hardening-remediate"),
+			remediateAndReviewSkills: formatSkillRefs(skillDir, "hardening-remediate"),
+			verifyCmd:                "latis scan . --pack agent-sec --fail-on-error",
+			deployedVerifyNote:       "",
+		}
 	case "all":
 		return packTemplateCopy{
 			scanFlags:                " --pack all",
@@ -358,9 +513,11 @@ func diffFlagsForPack(pack string) (string, string, error) {
 		return "pqc", "--fail-on-compat", nil
 	case "hardening":
 		return "hardening", "--pack hardening", nil
+	case "agent-sec":
+		return "agent-sec", "--pack agent-sec", nil
 	case "all":
 		return "all", "--pack all --fail-on-compat", nil
 	default:
-		return "", "", fmt.Errorf("unknown adapter pack %q (valid: pqc, hardening, all)", pack)
+		return "", "", fmt.Errorf("unknown adapter pack %q (valid: pqc, hardening, agent-sec, all)", pack)
 	}
 }

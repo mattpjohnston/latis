@@ -7,10 +7,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
+	"path"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/mattpjohnston/latis/internal/agentpolicy"
+	"github.com/mattpjohnston/latis/internal/gitutil"
+	"github.com/mattpjohnston/latis/internal/plan"
 )
 
 const (
@@ -147,15 +154,214 @@ func (r *BYOKRunner) Run(ctx context.Context, req AgentRequest) (AgentResponse, 
 	}
 	defer func() { _ = root.Close() }()
 
+	compiled, err := compileBYOKPolicyForRequest(root, req, r.cfg.ReadOnly)
+	if err != nil {
+		return AgentResponse{}, err
+	}
+	actionLog := agentpolicy.NewActionLog()
+
 	modelName := r.cfg.Model
 	if strings.TrimSpace(req.Model) != "" {
 		modelName = strings.TrimSpace(req.Model)
 	}
 
 	if r.cfg.Provider == "anthropic" {
-		return r.runAnthropic(ctx, root, modelName, req.Prompt)
+		return r.runAnthropic(ctx, root, modelName, req.Prompt, compiled, actionLog)
 	}
-	return r.runOpenAI(ctx, root, modelName, req.Prompt)
+	return r.runOpenAI(ctx, root, modelName, req.Prompt, compiled, actionLog)
+}
+
+type baseAgentPolicySnapshot struct {
+	resolved bool
+	present  bool
+	policy   *agentpolicy.Policy
+	err      error
+}
+
+func loadBaseAgentPolicyAtCommit(ctx context.Context, repoRoot, baseSHA string) baseAgentPolicySnapshot {
+	tree := gitutil.NewSSHTree(ctx, repoRoot, baseSHA)
+	if _, dirIsSymlink, _, dirErr := tree.ReadEntry(".latis"); dirErr == nil && dirIsSymlink {
+		return baseAgentPolicySnapshot{
+			resolved: true,
+			present:  true,
+			err:      fmt.Errorf("load %s at %s: .latis symlink is not allowed", agentpolicy.DefaultRelPath, gitutil.ShortSHA(baseSHA)),
+		}
+	}
+	data, isSymlink, _, err := tree.ReadEntry(agentpolicy.DefaultRelPath)
+	if err != nil {
+		if errors.Is(err, gitutil.ErrNotFound) {
+			return baseAgentPolicySnapshot{resolved: true}
+		}
+		return baseAgentPolicySnapshot{
+			resolved: true,
+			err:      fmt.Errorf("load %s at %s: %w", agentpolicy.DefaultRelPath, gitutil.ShortSHA(baseSHA), err),
+		}
+	}
+	if isSymlink {
+		return baseAgentPolicySnapshot{
+			resolved: true,
+			present:  true,
+			err:      fmt.Errorf("load %s at %s: symlink is not allowed", agentpolicy.DefaultRelPath, gitutil.ShortSHA(baseSHA)),
+		}
+	}
+	if len(data) > agentpolicy.MaxPolicyBytes {
+		return baseAgentPolicySnapshot{
+			resolved: true,
+			present:  true,
+			err:      fmt.Errorf("load %s at %s: exceeds max size of %d bytes", agentpolicy.DefaultRelPath, gitutil.ShortSHA(baseSHA), agentpolicy.MaxPolicyBytes),
+		}
+	}
+	pol, parseErr := agentpolicy.ParseStrict(data)
+	if parseErr != nil {
+		return baseAgentPolicySnapshot{
+			resolved: true,
+			present:  true,
+			err:      fmt.Errorf("parse %s at %s: %w", agentpolicy.DefaultRelPath, gitutil.ShortSHA(baseSHA), parseErr),
+		}
+	}
+	return baseAgentPolicySnapshot{
+		resolved: true,
+		present:  true,
+		policy:   &pol,
+	}
+}
+
+func compileBYOKPolicyForRequest(root *os.Root, req AgentRequest, readOnly bool) (*agentpolicy.CompiledPolicy, error) {
+	if req.BaseAgentPolicyResolved {
+		if req.BaseAgentPolicyErr != nil {
+			return nil, req.BaseAgentPolicyErr
+		}
+		if !req.BaseAgentPolicyPresent {
+			return synthesizeDefaultBYOKPolicy(req.Step, readOnly)
+		}
+		if req.BaseAgentPolicy == nil {
+			return nil, fmt.Errorf("load %s: resolved base policy is nil", agentpolicy.DefaultRelPath)
+		}
+		pol := *req.BaseAgentPolicy
+		if readOnly {
+			pol.ReadOnly = true
+		}
+		return agentpolicy.Compile(pol)
+	}
+	return loadOrSynthesizeBYOKPolicy(root, req.Step, readOnly)
+}
+
+func loadOrSynthesizeBYOKPolicy(root *os.Root, step plan.Step, readOnly bool) (*agentpolicy.CompiledPolicy, error) {
+	dirInfo, dirErr := root.Lstat(".latis")
+	if dirErr != nil {
+		if errors.Is(dirErr, fs.ErrNotExist) {
+			return synthesizeDefaultBYOKPolicy(step, readOnly)
+		}
+		return nil, fmt.Errorf("stat .latis for %s: %w", agentpolicy.DefaultRelPath, dirErr)
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("load %s: .latis symlink is not allowed", agentpolicy.DefaultRelPath)
+	}
+	if !dirInfo.IsDir() {
+		return nil, fmt.Errorf("load %s: .latis is not a directory", agentpolicy.DefaultRelPath)
+	}
+
+	info, statErr := root.Lstat(agentpolicy.DefaultRelPath)
+	if statErr != nil {
+		if errors.Is(statErr, fs.ErrNotExist) {
+			return synthesizeDefaultBYOKPolicy(step, readOnly)
+		}
+		return nil, fmt.Errorf("stat %s: %w", agentpolicy.DefaultRelPath, statErr)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("load %s: symlink is not allowed", agentpolicy.DefaultRelPath)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("load %s: must be a regular file", agentpolicy.DefaultRelPath)
+	}
+	if info.Size() > agentpolicy.MaxPolicyBytes {
+		return nil, fmt.Errorf("load %s: exceeds max size of %d bytes", agentpolicy.DefaultRelPath, agentpolicy.MaxPolicyBytes)
+	}
+
+	data, readErr := root.ReadFile(agentpolicy.DefaultRelPath)
+	if readErr != nil {
+		return nil, fmt.Errorf("read %s: %w", agentpolicy.DefaultRelPath, readErr)
+	}
+	if len(data) > agentpolicy.MaxPolicyBytes {
+		return nil, fmt.Errorf("load %s: exceeds max size of %d bytes", agentpolicy.DefaultRelPath, agentpolicy.MaxPolicyBytes)
+	}
+
+	pol, parseErr := agentpolicy.ParseStrict(data)
+	if parseErr != nil {
+		return nil, fmt.Errorf("parse %s: %w", agentpolicy.DefaultRelPath, parseErr)
+	}
+	if readOnly {
+		pol.ReadOnly = true
+	}
+	return agentpolicy.Compile(pol)
+}
+
+func synthesizeDefaultBYOKPolicy(step plan.Step, readOnly bool) (*agentpolicy.CompiledPolicy, error) {
+	allowed := []string{"read_file", "list_files"}
+	var writeGlobs []string
+	if !readOnly {
+		allowed = append(allowed, "edit_file", "write_file")
+		writeGlobs = normalizeStepWriteGlobs(step.Files)
+		if len(writeGlobs) == 0 {
+			writeGlobs = []string{"**"}
+		}
+	}
+	pol := agentpolicy.Policy{
+		Schema:       agentpolicy.SchemaVersion,
+		ReadOnly:     readOnly,
+		AllowedTools: allowed,
+		MaxFileBytes: maxToolFileBytes,
+		MaxToolCalls: agentpolicy.DefaultMaxToolCalls,
+		WriteGlobs:   writeGlobs,
+	}
+	return agentpolicy.Compile(pol)
+}
+
+func normalizeStepWriteGlobs(files []string) []string {
+	if len(files) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(files))
+	for _, f := range files {
+		trimmed := strings.TrimSpace(f)
+		if trimmed == "" {
+			continue
+		}
+		cleaned := path.Clean(strings.ReplaceAll(trimmed, "\\", "/"))
+		cleaned = strings.TrimPrefix(cleaned, "./")
+		if cleaned == "" || cleaned == "." {
+			continue
+		}
+		out = append(out, sanitizeStepWriteGlob(cleaned))
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func sanitizeStepWriteGlob(cleaned string) string {
+	segs := strings.Split(cleaned, "/")
+	for i, seg := range segs {
+		var b strings.Builder
+		b.Grow(len(seg))
+		prevStar := false
+		for _, r := range seg {
+			switch r {
+			case '*', '?', '[', ']', '{', '}':
+				if !prevStar {
+					b.WriteByte('*')
+					prevStar = true
+				}
+			default:
+				b.WriteRune(r)
+				prevStar = false
+			}
+		}
+		segs[i] = b.String()
+	}
+	return strings.Join(segs, "/")
 }
 
 type openAIMessage struct {
@@ -199,12 +405,20 @@ func (r *BYOKRunner) systemPrompt() string {
 	return byokSystemPrompt
 }
 
-func (r *BYOKRunner) runOpenAI(ctx context.Context, root *os.Root, modelName, prompt string) (AgentResponse, error) {
+func (r *BYOKRunner) runOpenAI(
+	ctx context.Context,
+	root *os.Root,
+	modelName, prompt string,
+	compiled *agentpolicy.CompiledPolicy,
+	actionLog *agentpolicy.ActionLog,
+) (AgentResponse, error) {
 	messages := []openAIMessage{
 		{Role: "system", Content: r.systemPrompt()},
 		{Role: "user", Content: prompt},
 	}
-	tools := openAIToolDefinitions(r.cfg.ReadOnly)
+	effectiveReadOnly := r.cfg.ReadOnly || compiled.Policy().ReadOnly
+	tools := openAIToolDefinitions(effectiveReadOnly)
+	callIndex := 0
 
 	for range r.cfg.MaxTurns {
 		payload := openAIChatRequest{
@@ -232,16 +446,19 @@ func (r *BYOKRunner) runOpenAI(ctx context.Context, root *os.Root, modelName, pr
 		messages = append(messages, msg)
 
 		if len(msg.ToolCalls) == 0 {
+			summary := actionLog.Summary(agentpolicy.EnforcementActivelyEnforced)
 			return AgentResponse{
 				Output:          truncateText(msg.Content, 8192),
 				Stdout:          msg.Content,
 				StdoutSeparated: true,
 				Model:           modelName,
+				AgentActions:    &summary,
 			}, nil
 		}
 
 		for _, tc := range msg.ToolCalls {
-			result := executeRepoTool(root, tc.Function.Name, json.RawMessage(tc.Function.Arguments), r.cfg.ReadOnly)
+			callIndex++
+			result := executeRepoToolWithPolicy(root, tc.Function.Name, json.RawMessage(tc.Function.Arguments), compiled, actionLog, callIndex)
 			messages = append(messages, openAIMessage{
 				Role:       "tool",
 				ToolCallID: tc.ID,
@@ -284,14 +501,22 @@ type anthropicResponse struct {
 	} `json:"error,omitempty"`
 }
 
-func (r *BYOKRunner) runAnthropic(ctx context.Context, root *os.Root, modelName, prompt string) (AgentResponse, error) {
+func (r *BYOKRunner) runAnthropic(
+	ctx context.Context,
+	root *os.Root,
+	modelName, prompt string,
+	compiled *agentpolicy.CompiledPolicy,
+	actionLog *agentpolicy.ActionLog,
+) (AgentResponse, error) {
 	messages := []anthropicMessage{
 		{
 			Role:    "user",
 			Content: []anthropicBlock{{Type: "text", Text: prompt}},
 		},
 	}
-	tools := anthropicToolDefinitions(r.cfg.ReadOnly)
+	effectiveReadOnly := r.cfg.ReadOnly || compiled.Policy().ReadOnly
+	tools := anthropicToolDefinitions(effectiveReadOnly)
+	callIndex := 0
 
 	for range r.cfg.MaxTurns {
 		payload := anthropicRequest{
@@ -330,7 +555,8 @@ func (r *BYOKRunner) runAnthropic(ctx context.Context, root *os.Root, modelName,
 					texts = append(texts, blk.Text)
 				}
 			case "tool_use":
-				result := executeRepoTool(root, blk.Name, blk.Input, r.cfg.ReadOnly)
+				callIndex++
+				result := executeRepoToolWithPolicy(root, blk.Name, blk.Input, compiled, actionLog, callIndex)
 				toolResults = append(toolResults, anthropicBlock{
 					Type:      "tool_result",
 					ToolUseID: blk.ID,
@@ -341,11 +567,13 @@ func (r *BYOKRunner) runAnthropic(ctx context.Context, root *os.Root, modelName,
 
 		if len(toolResults) == 0 {
 			joined := strings.Join(texts, "\n")
+			summary := actionLog.Summary(agentpolicy.EnforcementActivelyEnforced)
 			return AgentResponse{
 				Output:          truncateText(joined, 8192),
 				Stdout:          joined,
 				StdoutSeparated: true,
 				Model:           modelName,
+				AgentActions:    &summary,
 			}, nil
 		}
 		messages = append(messages, anthropicMessage{

@@ -85,55 +85,72 @@ func TestFormalObligationInventoryMatchesSpec(t *testing.T) {
 	specPath := filepath.Join(root, "formal", "policy_invariants.smt2")
 
 	obligations := loadFormalInventory(t, inventoryPath)
-	if len(obligations) < 33 {
-		t.Fatalf("expected at least 33 named formal obligations, got %d", len(obligations))
+	if len(obligations) < 38 {
+		t.Fatalf("expected at least 38 named formal obligations, got %d", len(obligations))
 	}
 
 	requiredKinds := map[string]string{
-		"ctx_1_profile_witnesses":         "context",
-		"proof_1a":                        "property",
-		"proof_1a_strict_rsa_exclusion":   "exclusion",
-		"proof_1a_strict_ecdsa_exclusion": "exclusion",
-		"proof_1b":                        "property",
-		"proof_1c":                        "property",
-		"proof_1d":                        "property",
-		"ctx_2_compat_witnesses":          "context",
-		"proof_2a":                        "property",
-		"proof_2b":                        "property",
-		"ctx_3_audit_witnesses":           "context",
-		"proof_3a":                        "property",
-		"proof_3b":                        "property",
-		"proof_3c":                        "property",
-		"ctx_4_skip_witness":              "context",
-		"proof_4":                         "property",
-		"ctx_5_challenger_witness":        "context",
-		"proof_5":                         "property",
-		"ctx_6_fleet_witnesses":           "context",
-		"proof_6a":                        "property",
-		"proof_6b":                        "property",
-		"proof_6c":                        "property",
-		"proof_6f":                        "property",
-		"proof_6g":                        "property",
-		"proof_6d":                        "property",
-		"proof_6e":                        "property",
-		"ctx_7_pack_hardening_witnesses":  "context",
-		"proof_7a":                        "property",
-		"proof_7b":                        "property",
-		"proof_7c":                        "property",
-		"ctx_8b_receipt_witness":          "context",
-		"proof_8b_receipt_acceptance":     "property",
-		"proof_8b_antidrift_monotonicity": "property",
+		"ctx_1_profile_witnesses":           "context",
+		"proof_1a":                          "property",
+		"proof_1a_strict_rsa_exclusion":     "exclusion",
+		"proof_1a_strict_ecdsa_exclusion":   "exclusion",
+		"proof_1b":                          "property",
+		"proof_1c":                          "property",
+		"proof_1d":                          "property",
+		"ctx_2_compat_witnesses":            "context",
+		"proof_2a":                          "property",
+		"proof_2b":                          "property",
+		"ctx_3_audit_witnesses":             "context",
+		"proof_3a":                          "property",
+		"proof_3b":                          "property",
+		"proof_3c":                          "property",
+		"ctx_4_skip_witness":                "context",
+		"proof_4":                           "property",
+		"ctx_5_challenger_witness":          "context",
+		"proof_5":                           "property",
+		"ctx_6_fleet_witnesses":             "context",
+		"proof_6a":                          "property",
+		"proof_6b":                          "property",
+		"proof_6c":                          "property",
+		"proof_6f":                          "property",
+		"proof_6g":                          "property",
+		"proof_6d":                          "property",
+		"proof_6e":                          "property",
+		"ctx_7_pack_hardening_witnesses":    "context",
+		"proof_7a":                          "property",
+		"proof_7b":                          "property",
+		"proof_7c":                          "property",
+		"ctx_8b_receipt_witness":            "context",
+		"proof_8b_receipt_acceptance":       "property",
+		"proof_8b_antidrift_monotonicity":   "property",
+		"ctx_8a_pack_agentsec_witness":      "context",
+		"proof_8a_pack_semilattice":         "property",
+		"ctx_8c_agent_policy_witness":       "context",
+		"proof_8c_agent_policy_fail_closed": "property",
+		"proof_8c_non_expansion_soundness":  "property",
 	}
+	var propCount, exclCount, ctxCount int
 	gotIDs := make([]string, len(obligations))
 	gotKinds := make(map[string]string, len(obligations))
 	for i, o := range obligations {
 		gotIDs[i] = o.id
 		gotKinds[o.id] = o.kind
+		switch o.kind {
+		case "property":
+			propCount++
+		case "exclusion":
+			exclCount++
+		case "context":
+			ctxCount++
+		}
 		for _, rel := range []string{o.ownerSource, o.ownerTest} {
 			if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel))); err != nil {
 				t.Errorf("obligation %q references missing file %q: %v", o.id, rel, err)
 			}
 		}
+	}
+	if propCount < 26 || exclCount < 2 || ctxCount < 10 {
+		t.Fatalf("expected at least 26 property, 2 exclusion, 10 context obligations; got property=%d exclusion=%d context=%d", propCount, exclCount, ctxCount)
 	}
 	for req, wantKind := range requiredKinds {
 		gotKind, ok := gotKinds[req]

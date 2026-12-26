@@ -618,6 +618,38 @@ run_mutant \
   "./internal/receipt" \
   "-run" "TestCompareFormalObligationsTSV"
 
+run_mutant \
+  "agentpolicy-readonly-write-guard" \
+  "internal/agentpolicy/decision.go" \
+  "return c.readOnly && IsMutatingTool(req.Tool)" \
+  "return false && c.readOnly && IsMutatingTool(req.Tool)" \
+  "./internal/agentpolicy" \
+  "-run" "TestCompiledPolicyEvaluatePrecedence"
+
+run_mutant \
+  "agentpolicy-denied-overrides-allowed-guard" \
+  "internal/agentpolicy/decision.go" \
+  "return c.deniedTools[req.Tool]" \
+  "return false && c.deniedTools[req.Tool]" \
+  "./internal/agentpolicy" \
+  "-run" "TestCompiledPolicyEvaluatePrecedence"
+
+run_mutant \
+  "agentpolicy-max-file-bytes-guard" \
+  "internal/agentpolicy/decision.go" \
+  "return req.FileBytes < 0 || req.FileBytes > c.effectiveMaxFileBytes" \
+  "return false && (req.FileBytes < 0 || req.FileBytes > c.effectiveMaxFileBytes)" \
+  "./internal/agentpolicy" \
+  "-run" "TestCompiledPolicyEvaluatePrecedence"
+
+run_mutant \
+  "agentsec-pack-isolation-guard" \
+  "internal/scanner/rules_agent_sec.go" \
+  "if !pol.IncludesPack(model.PackAgentSec) {" \
+  "if false && !pol.IncludesPack(model.PackAgentSec) {" \
+  "./internal/scanner" \
+  "-run" "TestAgentSecPackIsolation"
+
 run_registered_mutants
 
 elapsed_str="${SECONDS}s"
