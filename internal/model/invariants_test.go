@@ -436,6 +436,10 @@ func TestScanResultValidateInvariants(t *testing.T) {
 			mutate: func(r *model.ScanResult) { r.AuditSkipped = -1 },
 		},
 		{
+			name:   "negative SizeSkipped",
+			mutate: func(r *model.ScanResult) { r.SizeSkipped = -1 },
+		},
+		{
 			name: "exempted finding in ActiveFindings",
 			mutate: func(r *model.ScanResult) {
 				f := validFinding()

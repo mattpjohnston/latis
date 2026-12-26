@@ -1650,12 +1650,12 @@ func TestRenderVerifyText(t *testing.T) {
 	}
 	gotAccepted := receipt.RenderVerifyText(accepted)
 	wantAccepted := strings.Join([]string{
+		"Change accepted:    yes",
 		"Integrity:          valid",
 		"Git binding:        valid",
 		"Replay:             matched",
 		"Scope completeness: complete",
 		"Trusted producer:   not_established",
-		"Change accepted:    yes",
 	}, "\n") + "\n"
 	if gotAccepted != wantAccepted {
 		t.Fatalf("RenderVerifyText(accepted):\n%s\nwant:\n%s", gotAccepted, wantAccepted)
@@ -1675,13 +1675,17 @@ func TestRenderVerifyText(t *testing.T) {
 		Reasons: []string{"receipt_id mismatch"},
 	}
 	gotRejected := receipt.RenderVerifyText(rejected)
+	if !strings.HasPrefix(gotRejected, "Change accepted:    no\nLimiting reason:    receipt_id mismatch\n") {
+		t.Errorf("RenderVerifyText(rejected) must lead with Change accepted and Limiting reason, got:\n%s", gotRejected)
+	}
 	for _, want := range []string{
+		"Change accepted:    no\n",
+		"Limiting reason:    receipt_id mismatch\n",
 		"Integrity:          invalid\n",
 		"Git binding:        invalid\n",
 		"Replay:             not_performed\n",
 		"Scope completeness: narrowed\n",
 		"Trusted producer:   not_established\n",
-		"Change accepted:    no\n",
 		"Freshness warning:  receipt older than 30 days\n",
 		"Spec drift:\n",
 		"obligation_deleted [formal/obligations.tsv proof_1a]: formal obligation removed\n",
@@ -1693,8 +1697,47 @@ func TestRenderVerifyText(t *testing.T) {
 		}
 	}
 
-	if gotNil := receipt.RenderVerifyText(nil); !strings.Contains(gotNil, "Change accepted:    no\n") {
+	passiveUnreplayed := &receipt.VerifyResult{
+		Integrity:         receipt.IntegrityValid,
+		GitBinding:        receipt.GitBindingValid,
+		Replay:            receipt.ReplayNotPerformed,
+		ScopeCompleteness: receipt.ScopeComplete,
+		TrustedProducer:   receipt.ProducerNotEstablished,
+		ChangeAccepted:    false,
+	}
+	gotPassive := receipt.RenderVerifyText(passiveUnreplayed)
+	if !strings.HasPrefix(gotPassive, "Change accepted:    no\nLimiting reason:    replay not_performed\n") {
+		t.Errorf("RenderVerifyText(passiveUnreplayed) should derive limiting reason from failing axis, got:\n%s", gotPassive)
+	}
+
+	if gotNil := receipt.RenderVerifyText(nil); !strings.HasPrefix(gotNil, "Change accepted:    no\n") {
 		t.Errorf("RenderVerifyText(nil) unexpected output:\n%s", gotNil)
+	}
+
+	// Regression: an informational replay skip note in Reasons[0] must NOT mask the
+	// actual acceptance-blocking failure (e.g. rejected challenger verdict).
+	chRec := makeValidSealedReceipt(t)
+	chRec.Challenger = &receipt.ChallengerEntry{
+		Verdict: "rejected",
+	}
+	chEval := receipt.EvaluateAcceptance(receipt.AcceptanceInput{
+		Receipt:                    chRec,
+		Integrity:                  receipt.IntegrityValid,
+		GitBinding:                 receipt.GitBindingValid,
+		Replay:                     receipt.ReplayEnvironmentalSkipped,
+		DeterministicReplayMatched: true,
+		AllowEnvironmentalSkip:     true,
+		ScopeCompleteness:          receipt.ScopeComplete,
+		TrustedProducer:            receipt.ProducerNotEstablished,
+		Reasons:                    []string{"challenger review check is not re-executed during replay"},
+	})
+	if chEval.ChangeAccepted {
+		t.Fatalf("expected rejected challenger to fail acceptance")
+	}
+	gotCh := receipt.RenderVerifyText(&chEval)
+	wantChPrefix := "Change accepted:    no\nLimiting reason:    challenger verdict is \"rejected\", not confirmed\n"
+	if !strings.HasPrefix(gotCh, wantChPrefix) {
+		t.Fatalf("RenderVerifyText promoted informational skip over acceptance failure:\ngot:\n%s\nwant prefix:\n%s", gotCh, wantChPrefix)
 	}
 }
 

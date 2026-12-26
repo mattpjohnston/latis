@@ -12,8 +12,13 @@ import (
 // or column alignment dependencies.
 func RenderScanText(res *model.ScanResult) string {
 	var b strings.Builder
+	exclusions := scanExclusionParts(res)
 	if len(res.ActiveFindings) == 0 {
-		b.WriteString("Clean: 0 active findings\n")
+		if len(exclusions) > 0 {
+			fmt.Fprintf(&b, "Clean: 0 active findings (%s)\n", strings.Join(exclusions, ", "))
+		} else {
+			b.WriteString("Clean: 0 active findings\n")
+		}
 	} else {
 		var errCount, warnCount, noteCount int
 		for _, f := range res.ActiveFindings {
@@ -61,8 +66,8 @@ func RenderScanText(res *model.ScanResult) string {
 	}
 
 	scope := fmt.Sprintf("%d %s", res.FilesScanned, pluralize(res.FilesScanned, "file", "files"))
-	if res.AuditSkipped > 0 {
-		scope += fmt.Sprintf(", %d audit-skipped", res.AuditSkipped)
+	if len(exclusions) > 0 {
+		scope += ", " + strings.Join(exclusions, ", ")
 	}
 	if res.Pack != model.PackHardening || res.CertsInspected > 0 || len(res.Assets) > 0 {
 		scope += fmt.Sprintf(", %d %s, %d CBOM %s",
@@ -87,6 +92,26 @@ func RenderScanText(res *model.ScanResult) string {
 		fmt.Fprintf(&b, "\nNext: %s\n", planCommandForContext(res.Repo, res.Policy, res.Pack, "", includeTests))
 	}
 	return b.String()
+}
+
+func scanExclusionParts(res *model.ScanResult) []string {
+	var parts []string
+	if res.ExemptedCount > 0 {
+		parts = append(parts, fmt.Sprintf("%d exempted", res.ExemptedCount))
+	}
+	if res.TestSuppressed > 0 {
+		parts = append(parts, fmt.Sprintf("%d test-suppressed", res.TestSuppressed))
+	}
+	if res.FeedbackMuted > 0 {
+		parts = append(parts, fmt.Sprintf("%d feedback-muted", res.FeedbackMuted))
+	}
+	if res.AuditSkipped > 0 {
+		parts = append(parts, fmt.Sprintf("%d audit-skipped", res.AuditSkipped))
+	}
+	if res.SizeSkipped > 0 {
+		parts = append(parts, fmt.Sprintf("%d skipped >2 MiB", res.SizeSkipped))
+	}
+	return parts
 }
 
 // RenderDiffText formats a DiffResult as plain native terminal text without ANSI colour

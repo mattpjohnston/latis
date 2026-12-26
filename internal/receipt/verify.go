@@ -71,6 +71,7 @@ type VerifyResult struct {
 	FreshnessWarning  string                `json:"freshness_warning,omitempty"`
 	SpecDrift         []SpecDriftViolation  `json:"spec_drift,omitempty"`
 	Reasons           []string              `json:"reasons,omitempty"`
+	limitingReason    string
 }
 
 // VerifyIntegrity validates receipt invariants and recomputes ChecksDigest and ReceiptID
@@ -232,6 +233,7 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 	}
 
 	if in.Receipt == nil {
+		res.limitingReason = "receipt is nil"
 		res.Reasons = append(res.Reasons, "receipt is nil")
 		res.ChangeAccepted = false
 		return res
@@ -242,29 +244,31 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 	res.Verdict = in.Receipt.Verdict
 
 	accepted := true
+	reject := func(reason string) {
+		accepted = false
+		if res.limitingReason == "" {
+			res.limitingReason = reason
+		}
+		res.Reasons = append(res.Reasons, reason)
+	}
 
 	if in.Integrity != IntegrityValid {
-		accepted = false
-		res.Reasons = append(res.Reasons, fmt.Sprintf("receipt integrity is %q", in.Integrity))
+		reject(fmt.Sprintf("receipt integrity is %q", in.Integrity))
 	}
 	if in.Receipt.ProvenanceClass != model.ProvenanceIndependentlyVerified {
-		accepted = false
-		res.Reasons = append(res.Reasons, fmt.Sprintf("provenance_class %q is not independently_verified", in.Receipt.ProvenanceClass))
+		reject(fmt.Sprintf("provenance_class %q is not independently_verified", in.Receipt.ProvenanceClass))
 	}
 	if in.Receipt.Verdict != model.VerifyVerdictPassed {
-		accepted = false
-		res.Reasons = append(res.Reasons, fmt.Sprintf("receipt verdict is %q", in.Receipt.Verdict))
+		reject(fmt.Sprintf("receipt verdict is %q", in.Receipt.Verdict))
 	}
 	for _, chk := range in.Receipt.Checks {
 		if !chk.Passed || !chk.Outcome.IsSatisfied() {
-			accepted = false
-			res.Reasons = append(res.Reasons, fmt.Sprintf("check %q is not satisfied (passed=%t, outcome=%q)", chk.Name, chk.Passed, chk.Outcome))
+			reject(fmt.Sprintf("check %q is not satisfied (passed=%t, outcome=%q)", chk.Name, chk.Passed, chk.Outcome))
 		}
 	}
 	for _, ob := range in.Receipt.Obligations {
 		if !obligationSatisfied(ob) {
-			accepted = false
-			res.Reasons = append(res.Reasons, fmt.Sprintf(
+			reject(fmt.Sprintf(
 				"obligation %q is not satisfied (outcome=%q, provenance=%q, complete_for_scope=%t)",
 				ob.ID, ob.Outcome, ob.ProvenanceClass, ob.Coverage.CompleteForScope,
 			))
@@ -272,45 +276,39 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 	}
 	if in.Receipt.Challenger != nil {
 		if in.Receipt.Challenger.Authoritative {
-			accepted = false
-			res.Reasons = append(res.Reasons, "challenger entry must not be authoritative")
+			reject("challenger entry must not be authoritative")
 		}
 		if in.Receipt.Challenger.Verdict != "confirmed" {
-			accepted = false
-			res.Reasons = append(res.Reasons, fmt.Sprintf("challenger verdict is %q, not confirmed", in.Receipt.Challenger.Verdict))
+			reject(fmt.Sprintf("challenger verdict is %q, not confirmed", in.Receipt.Challenger.Verdict))
 		}
 	}
 	if in.GitBinding == GitBindingInvalid {
-		accepted = false
-		res.Reasons = append(res.Reasons, "git binding is invalid")
+		reject("git binding is invalid")
 	}
 	if in.ScopeCompleteness != ScopeComplete {
-		accepted = false
-		res.Reasons = append(res.Reasons, fmt.Sprintf("scope completeness is %q", in.ScopeCompleteness))
+		reject(fmt.Sprintf("scope completeness is %q", in.ScopeCompleteness))
 	}
 	if len(in.SpecDrift) > 0 {
-		accepted = false
-		res.Reasons = append(res.Reasons, fmt.Sprintf("spec anti-drift failed with %d violation(s)", len(in.SpecDrift)))
+		reject(fmt.Sprintf("spec anti-drift failed with %d violation(s)", len(in.SpecDrift)))
 	}
 
 	if in.Replay == ReplayMismatch {
-		accepted = false
-		res.Reasons = append(res.Reasons, "independent replay mismatched receipt")
+		reject("independent replay mismatched receipt")
 	}
 
 	replaySatisfied := in.Replay == ReplayMatched ||
 		(in.Replay == ReplayEnvironmentalSkipped && in.AllowEnvironmentalSkip && in.DeterministicReplayMatched)
 	if !replaySatisfied && in.TrustedProducer != ProducerVerified {
-		accepted = false
-		res.Reasons = append(res.Reasons, "independent replay or verified trusted producer is required for acceptance")
+		reject("independent replay or verified trusted producer is required for acceptance")
 	}
 
 	res.ChangeAccepted = accepted
 	return res
 }
 
-// RenderVerifyText formats res into the canonical 6-line human-readable verification summary
-// followed by optional freshness warning, spec drift violations, and rejection reasons.
+// RenderVerifyText formats res leading with change acceptance and its limiting reason
+// when rejected, followed by the five underlying verification axes, optional freshness
+// warning, spec drift violations, and full rejection reasons.
 func RenderVerifyText(res *VerifyResult) string {
 	if res == nil {
 		res = &VerifyResult{}
@@ -321,12 +319,17 @@ func RenderVerifyText(res *VerifyResult) string {
 	}
 
 	var b strings.Builder
+	fmt.Fprintf(&b, "Change accepted:    %s\n", acceptedText)
+	if !res.ChangeAccepted {
+		if limiting := primaryLimitingReason(res); limiting != "" {
+			fmt.Fprintf(&b, "Limiting reason:    %s\n", limiting)
+		}
+	}
 	fmt.Fprintf(&b, "Integrity:          %s\n", res.Integrity)
 	fmt.Fprintf(&b, "Git binding:        %s\n", res.GitBinding)
 	fmt.Fprintf(&b, "Replay:             %s\n", res.Replay)
 	fmt.Fprintf(&b, "Scope completeness: %s\n", res.ScopeCompleteness)
 	fmt.Fprintf(&b, "Trusted producer:   %s\n", res.TrustedProducer)
-	fmt.Fprintf(&b, "Change accepted:    %s\n", acceptedText)
 
 	if res.FreshnessWarning != "" {
 		fmt.Fprintf(&b, "Freshness warning:  %s\n", res.FreshnessWarning)
@@ -353,4 +356,30 @@ func RenderVerifyText(res *VerifyResult) string {
 		}
 	}
 	return b.String()
+}
+
+func primaryLimitingReason(res *VerifyResult) string {
+	if res == nil {
+		return ""
+	}
+	if trimmed := strings.TrimSpace(res.limitingReason); trimmed != "" {
+		return trimmed
+	}
+	if len(res.Reasons) > 0 && strings.TrimSpace(res.Reasons[0]) != "" {
+		return strings.TrimSpace(res.Reasons[0])
+	}
+	switch {
+	case res.Integrity != "" && res.Integrity != IntegrityValid:
+		return fmt.Sprintf("integrity %s", res.Integrity)
+	case res.GitBinding != "" && res.GitBinding != GitBindingValid:
+		return fmt.Sprintf("git binding %s", res.GitBinding)
+	case res.Replay != "" && res.Replay != ReplayMatched:
+		return fmt.Sprintf("replay %s", res.Replay)
+	case res.ScopeCompleteness != "" && res.ScopeCompleteness != ScopeComplete:
+		return fmt.Sprintf("scope completeness %s", res.ScopeCompleteness)
+	case res.TrustedProducer != "" && res.TrustedProducer != ProducerVerified:
+		return fmt.Sprintf("trusted producer %s", res.TrustedProducer)
+	default:
+		return ""
+	}
 }

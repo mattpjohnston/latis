@@ -300,6 +300,7 @@ type ScanResult struct {
 	TestSuppressed    int                 `json:"test_suppressed"`
 	FeedbackMuted     int                 `json:"feedback_muted"`
 	AuditSkipped      int                 `json:"audit_skipped,omitempty"`
+	SizeSkipped       int                 `json:"size_skipped,omitempty"`
 	Assets            []Asset             `json:"assets"`
 	HardeningControls map[string][]string `json:"-"`
 }

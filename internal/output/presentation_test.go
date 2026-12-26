@@ -410,6 +410,28 @@ func TestPresentationPacksCleanCompatAndEmptyFingerprint(t *testing.T) {
 		t.Fatalf("hardening scan with zero certs/assets should omit cert/CBOM counts:\n%s", hardText)
 	}
 
+	// Clean scan with exclusions surfaces every excluded count beside the verdict and in Scope.
+	excludedScan := &model.ScanResult{
+		Repo:           "acme/edge",
+		Policy:         string(policy.ProfileNSAHybrid2026),
+		Pack:           model.PackPQC,
+		FilesScanned:   10,
+		ExemptedCount:  2,
+		TestSuppressed: 3,
+		FeedbackMuted:  1,
+		AuditSkipped:   4,
+		SizeSkipped:    1,
+		ElapsedMS:      2.5,
+	}
+	excludedText := output.RenderScanText(excludedScan)
+	wantLead := "Clean: 0 active findings (2 exempted, 3 test-suppressed, 1 feedback-muted, 4 audit-skipped, 1 skipped >2 MiB)\n"
+	if !strings.HasPrefix(excludedText, wantLead) {
+		t.Fatalf("RenderScanText excluded summary mismatch:\ngot:\n%s\nwant prefix:\n%s", excludedText, wantLead)
+	}
+	if !strings.Contains(excludedText, "Scope: 10 files, 2 exempted, 3 test-suppressed, 1 feedback-muted, 4 audit-skipped, 1 skipped >2 MiB") {
+		t.Fatalf("RenderScanText scope missing exclusion counts:\n%s", excludedText)
+	}
+
 	// Hardening clean PR comment uses hardening marker and avoids PQC wording.
 	hardCleanDiff := &model.DiffResult{
 		Repo:         "acme/edge",
