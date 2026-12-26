@@ -55,6 +55,10 @@ func run(args []string) int {
 		verifyStepCtx, verifyStepCancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer verifyStepCancel()
 		exitCode, err = runVerifyStep(verifyStepCtx, args[1:])
+	case "receipt":
+		receiptCtx, receiptCancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer receiptCancel()
+		exitCode, err = runReceipt(receiptCtx, args[1:])
 	case "mcp":
 		exitCode, err = runMCP(args[1:])
 	case "probe":
@@ -110,6 +114,7 @@ Usage:
   latis diff [path] [flags]      PR posture-delta downgrade gate (base..head)
   latis verify [flags]           Live native Go TLS 1.3 ML-KEM probe, loopback test, and rootless sshd -T
   latis verify-step [path]       Verify an independently authored change (base..head) against immutable git objects
+  latis receipt verify <path> [flags]  Verify a latis-receipt/v1 verification receipt (integrity, git binding, anti-drift, optional replay)
   latis mcp [flags]              Run thin read-only pure-Go stdio JSON-RPC 2.0 MCP server (--allow-exec=false by default)
   latis probe [targets...]       Probe live TLS, SSH, and JWKS/OIDC endpoints (or --discover <path>) into CycloneDX 1.7 CBOM and SARIF 2.1.0
   latis plan [path] [flags]      Build dependency-ordered stacked-PR and infra remediation plan
@@ -620,6 +625,12 @@ func loadScanInput(path string) (*model.ScanResult, error) {
 }
 
 func decodeValidatedScanObject(path string, raw []byte, obj map[string]json.RawMessage) (*model.ScanResult, error) {
+	if rawSchema, hasSchema := obj["schema"]; hasSchema {
+		var schema string
+		if json.Unmarshal(rawSchema, &schema) == nil && (schema == "latis-receipt/v1" || strings.HasPrefix(schema, "latis-receipt/")) {
+			return nil, fmt.Errorf("plan input %s is a receipt bundle, not a scan or probe report; re-run with output from 'latis scan' or 'latis probe'", path)
+		}
+	}
 	if hasAnyJSONKey(obj, "gate_status", "regressions", "compat_issues", "range") {
 		return nil, fmt.Errorf("plan input %s is a diff gate report, not a scan or probe report; re-run with output from 'latis scan' or 'latis probe'", path)
 	}
@@ -685,6 +696,8 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 	challengerModel := fs.String("challenger-model", "", "optional model override for the adversarial challenger agent")
 	promptFile := fs.String("prompt-file", "", "optional Markdown prompt override layered after .latis/prompts/remediate.md")
 	reportPath := fs.String("report", "", "write full structured JSON migration report to path")
+	receiptDir := fs.String("receipt-dir", "", "optional directory to write canonical latis-receipt/v1 verification receipts per verified step")
+	requiredManifest := fs.String("required-manifest", "", "optional path to a latis-required-checks/v1 required-checks manifest")
 	eventsFmt := fs.String("events", "", "optional structured event stream format (ndjson)")
 	eventsFile := fs.String("events-file", "", "optional path to write structured NDJSON events")
 	jsonOut := fs.Bool("json", true, "print structured JSON report to stdout (false prints Markdown)")
@@ -752,6 +765,12 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 	if strings.TrimSpace(*challengerModel) != "" && strings.TrimSpace(*challenger) == "" && strings.TrimSpace(*challengerCmd) == "" {
 		return failValidation(fmt.Errorf("--challenger-model requires --challenger or --challenger-cmd"))
 	}
+	if *receiptDir != "" && strings.TrimSpace(*receiptDir) == "" {
+		return failValidation(errors.New("invalid --receipt-dir path: must not be whitespace-only"))
+	}
+	if *requiredManifest != "" && strings.TrimSpace(*requiredManifest) == "" {
+		return failValidation(errors.New("invalid --required-manifest path: must not be whitespace-only"))
+	}
 
 	pol, err := policy.Default(*polName)
 	if err != nil {
@@ -781,28 +800,31 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 	}
 
 	rep, err := migrate.Run(ctx, migrate.Options{
-		RepoRoot:        repo,
-		Policy:          pol,
-		BaseBranch:      *baseBranch,
-		PlanPath:        *planPath,
-		Wave:            *wave,
-		StepID:          *stepID,
-		Targets:         targets,
-		DryRun:          *dryRun,
-		MaxRetries:      *maxRetries,
-		AgentTimeout:    *agentTimeout,
-		OpenPRs:         *openPRs,
-		InstallGate:     *installGate,
-		Agent:           *agent,
-		AgentCmd:        *agentCmd,
-		Model:           *modelName,
-		Challenger:      *challenger,
-		ChallengerCmd:   *challengerCmd,
-		ChallengerModel: *challengerModel,
-		PromptFile:      *promptFile,
-		ReportPath:      *reportPath,
-		Progress:        progress,
-		Emitter:         emitter,
+		RepoRoot:             repo,
+		Policy:               pol,
+		BaseBranch:           *baseBranch,
+		PlanPath:             *planPath,
+		Wave:                 *wave,
+		StepID:               *stepID,
+		Targets:              targets,
+		DryRun:               *dryRun,
+		MaxRetries:           *maxRetries,
+		AgentTimeout:         *agentTimeout,
+		OpenPRs:              *openPRs,
+		InstallGate:          *installGate,
+		Agent:                *agent,
+		AgentCmd:             *agentCmd,
+		Model:                *modelName,
+		Challenger:           *challenger,
+		ChallengerCmd:        *challengerCmd,
+		ChallengerModel:      *challengerModel,
+		PromptFile:           *promptFile,
+		ReportPath:           *reportPath,
+		ReceiptDir:           *receiptDir,
+		RequiredManifestPath: *requiredManifest,
+		LatisVersion:         version,
+		Progress:             progress,
+		Emitter:              emitter,
 	})
 	if err != nil {
 		if ndjsonStderr {

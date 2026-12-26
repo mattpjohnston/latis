@@ -85,8 +85,8 @@ func TestFormalObligationInventoryMatchesSpec(t *testing.T) {
 	specPath := filepath.Join(root, "formal", "policy_invariants.smt2")
 
 	obligations := loadFormalInventory(t, inventoryPath)
-	if len(obligations) < 30 {
-		t.Fatalf("expected at least 30 named formal obligations, got %d", len(obligations))
+	if len(obligations) < 33 {
+		t.Fatalf("expected at least 33 named formal obligations, got %d", len(obligations))
 	}
 
 	requiredKinds := map[string]string{
@@ -120,6 +120,9 @@ func TestFormalObligationInventoryMatchesSpec(t *testing.T) {
 		"proof_7a":                        "property",
 		"proof_7b":                        "property",
 		"proof_7c":                        "property",
+		"ctx_8b_receipt_witness":          "context",
+		"proof_8b_receipt_acceptance":     "property",
+		"proof_8b_antidrift_monotonicity": "property",
 	}
 	gotIDs := make([]string, len(obligations))
 	gotKinds := make(map[string]string, len(obligations))

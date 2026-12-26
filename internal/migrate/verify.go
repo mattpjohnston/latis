@@ -10,12 +10,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/mattpjohnston/latis/internal/diffgate"
 	"github.com/mattpjohnston/latis/internal/gitutil"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/receipt"
 	"github.com/mattpjohnston/latis/internal/scanner"
 )
 
@@ -233,6 +235,12 @@ func VerifyStep(ctx context.Context, repoRoot string, step plan.Step, pol policy
 	return verifyStepAtCommit(ctx, repoRoot, step, pol, baseSHA, headCommitSHA, headTreeSHA)
 }
 
+type verifyStepOptions struct {
+	noExec           bool
+	evalNow          time.Time
+	requiredManifest *receipt.RequiredManifest
+}
+
 // verifyStepAtCommit binds every deterministic verification check to exact immutable
 // baseSHA, headCommitSHA, and headTreeSHA objects captured before any check runs.
 func verifyStepAtCommit(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy, baseSHA, headCommitSHA, headTreeSHA string) ([]CheckResult, []string, bool) {
@@ -240,6 +248,10 @@ func verifyStepAtCommit(ctx context.Context, repoRoot string, step plan.Step, po
 }
 
 func verifyStepAtCommitWithMode(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy, baseSHA, headCommitSHA, headTreeSHA string, noExec bool) ([]CheckResult, []string, bool) {
+	return verifyStepAtCommitWithOptions(ctx, repoRoot, step, pol, baseSHA, headCommitSHA, headTreeSHA, verifyStepOptions{noExec: noExec})
+}
+
+func verifyStepAtCommitWithOptions(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy, baseSHA, headCommitSHA, headTreeSHA string, vopts verifyStepOptions) ([]CheckResult, []string, bool) {
 	if ruleErr := normalizeAndValidateStepRules(&step); ruleErr != nil {
 		return []CheckResult{{
 			Name:           "step-rules",
@@ -259,6 +271,13 @@ func verifyStepAtCommitWithMode(ctx context.Context, repoRoot string, step plan.
 			EvidenceMethod: model.MethodDeterministicGitTree,
 			Error:          packErr.Error(),
 		}}, nil, false
+	}
+
+	evalNow := vopts.evalNow
+	if evalNow.IsZero() {
+		evalNow = time.Now().UTC()
+	} else {
+		evalNow = evalNow.UTC()
 	}
 
 	verifyPol := verificationPolicyForStep(pol, step)
@@ -308,8 +327,9 @@ func verifyStepAtCommitWithMode(ctx context.Context, repoRoot string, step plan.
 		checkStepScope(step, changes),
 		checkTargetIntegrityAtTree(ctx, repoRoot, step, verifyPol, baseSHA, headTreeSHA),
 		checkMaskingExemptionsAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, changed),
-		checkTargetFindingsResolvedAtCommit(ctx, repoRoot, step, pol, verifyPol, headCommitSHA, hardeningOnly, preExistingCompat),
-		checkDiffGateAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, verifyPol, preExistingCompat),
+		checkTargetFindingsResolvedAtCommit(ctx, repoRoot, step, pol, verifyPol, baseSHA, headCommitSHA, hardeningOnly, preExistingCompat, evalNow),
+		checkDiffGateAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, verifyPol, preExistingCompat, evalNow),
+		checkSpecAntiDriftAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, changed, vopts.requiredManifest),
 	}
 	for _, chk := range coreChecks {
 		checks = append(checks, chk)
@@ -331,7 +351,7 @@ func verifyStepAtCommitWithMode(ctx context.Context, repoRoot string, step plan.
 	}
 	var cmdChecks []CheckResult
 	var cmdPassed bool
-	if noExec {
+	if vopts.noExec {
 		cmdChecks = collectPendingVerifyCommands(step, sshParents)
 		cmdPassed = len(cmdChecks) == 0
 	} else {
@@ -1074,7 +1094,35 @@ func checkMaskingExemptionsAtCommit(ctx context.Context, repoRoot, baseSHA, head
 	}
 }
 
-func checkTargetFindingsResolvedAtCommit(ctx context.Context, repoRoot string, step plan.Step, runPol, verifyPol policy.Policy, headCommitSHA string, hardeningOnly bool, preExistingCompat map[model.Fingerprint]bool) CheckResult {
+func isFeedbackWaivedAt(ledger *policy.FeedbackLedger, fp model.Fingerprint, at time.Time) bool {
+	fb, ok := ledger.Lookup(fp, at)
+	return ok && (fb.Status == model.FeedbackFalsePos || fb.Status == model.FeedbackUnimportant)
+}
+
+func scanTreeAtEvalNow(ctx context.Context, repoRoot, headCommitSHA string, pol policy.Policy, ledger *policy.FeedbackLedger, evalNow time.Time) (*model.ScanResult, error) {
+	headTree := gitutil.NewSSHTree(ctx, repoRoot, headCommitSHA)
+	treePaths, err := headTree.ListPaths()
+	if err != nil {
+		return nil, err
+	}
+	files := make(map[string][]byte, len(treePaths))
+	for _, rel := range treePaths {
+		if scanner.IsIgnoredPath(rel) || !scanner.ShouldScanPath(rel) {
+			continue
+		}
+		data, isSymlink, _, readErr := headTree.ReadEntry(rel)
+		if readErr != nil || isSymlink || len(data) > 2*1024*1024 {
+			continue
+		}
+		files[rel] = data
+	}
+	res := scanner.EvaluateFiles(repoRoot, files, pol, ledger, evalNow)
+	res.CommitSHA = headCommitSHA
+	policy.AssignOccurrenceIDs(headCommitSHA, res.ActiveFindings)
+	return res, nil
+}
+
+func checkTargetFindingsResolvedAtCommit(ctx context.Context, repoRoot string, step plan.Step, runPol, verifyPol policy.Policy, baseSHA, headCommitSHA string, hardeningOnly bool, preExistingCompat map[model.Fingerprint]bool, evalNow time.Time) CheckResult {
 	if !gitWorkingTreeMatchesCommit(ctx, repoRoot, headCommitSHA) {
 		return CheckResult{
 			Name:           "target-findings",
@@ -1084,7 +1132,36 @@ func checkTargetFindingsResolvedAtCommit(ctx context.Context, repoRoot string, s
 			Error:          fmt.Sprintf("working tree drifted from bound commit %s before scan", gitutil.ShortSHA(headCommitSHA)),
 		}
 	}
-	scanRes, err := scanner.ScanRepo(ctx, repoRoot, verifyPol)
+
+	var baseLedger *policy.FeedbackLedger
+	needEvalAtCustomNow := false
+	if !evalNow.IsZero() {
+		wallNow := time.Now().UTC()
+		if raw, ok, readErr := readGitRegularBlob(ctx, repoRoot, baseSHA, ".latis/feedback.json"); readErr == nil && ok {
+			if parsed, parseErr := policy.ParseFeedback(raw); parseErr == nil {
+				baseLedger = parsed
+			}
+		}
+		if headLedger, lErr := policy.LoadFeedback(repoRoot); lErr == nil && headLedger != nil {
+			for _, entry := range headLedger.Entries {
+				if isFeedbackWaivedAt(headLedger, entry.Fingerprint, wallNow) &&
+					!isFeedbackWaivedAt(baseLedger, entry.Fingerprint, evalNow) {
+					needEvalAtCustomNow = true
+					break
+				}
+			}
+		}
+	}
+
+	var (
+		scanRes *model.ScanResult
+		err     error
+	)
+	if needEvalAtCustomNow {
+		scanRes, err = scanTreeAtEvalNow(ctx, repoRoot, headCommitSHA, verifyPol, baseLedger, evalNow)
+	} else {
+		scanRes, err = scanner.ScanRepo(ctx, repoRoot, verifyPol)
+	}
 	if err != nil {
 		return CheckResult{
 			Name:           "target-findings",
@@ -1125,6 +1202,9 @@ func checkTargetFindingsResolvedAtCommit(ctx context.Context, repoRoot string, s
 	remaining := []model.Finding{}
 	for _, f := range scanRes.ActiveFindings {
 		if f.Severity == model.SeverityNote {
+			continue
+		}
+		if !needEvalAtCustomNow && baseLedger != nil && !evalNow.IsZero() && isFeedbackWaivedAt(baseLedger, f.Fingerprint, evalNow) {
 			continue
 		}
 		rel := filepath.ToSlash(f.File)
@@ -1174,7 +1254,7 @@ func checkTargetFindingsResolvedAtCommit(ctx context.Context, repoRoot string, s
 	}
 }
 
-func checkDiffGateAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA string, pol policy.Policy, preExistingCompat map[model.Fingerprint]bool) CheckResult {
+func checkDiffGateAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA string, pol policy.Policy, preExistingCompat map[model.Fingerprint]bool, evalNow time.Time) CheckResult {
 	gitRange := baseSHA + ".." + headCommitSHA
 	pack := pol.EffectivePack()
 	var cmdLabel string
@@ -1186,7 +1266,10 @@ func checkDiffGateAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA
 	default:
 		cmdLabel = fmt.Sprintf("latis diff . --range %s --fail-on-compat", gitRange)
 	}
-	res, err := diffgate.EvaluateRange(ctx, repoRoot, gitRange, pol)
+	res, err := diffgate.EvaluateRangeWithOptions(ctx, repoRoot, gitRange, pol, model.DiffEvalOptions{
+		FailOnCompat: true,
+		Now:          evalNow,
+	})
 	if err != nil {
 		return CheckResult{
 			Name:           "latis-diff",
@@ -1232,5 +1315,195 @@ func checkDiffGateAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA
 		Outcome:        model.OutcomePassed,
 		EvidenceMethod: model.MethodDeterministicGitTree,
 		Output:         fmt.Sprintf("gate=%s changed=%d", res.GateStatus, len(res.ChangedFiles)),
+	}
+}
+
+func readGitRegularBlob(ctx context.Context, repoRoot, ref, relPath string) ([]byte, bool, error) {
+	norm := filepath.ToSlash(relPath)
+	cmd := gitutil.Command(ctx, repoRoot, "ls-tree", "-z", ref, "--", norm)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, false, fmt.Errorf("git ls-tree %s %s: %w (%s)", gitutil.ShortSHA(ref), norm, err, strings.TrimSpace(stderr.String()))
+	}
+	out := stdout.Bytes()
+	if len(out) == 0 {
+		return nil, false, nil
+	}
+	entry := bytes.SplitN(out, []byte{0}, 2)[0]
+	tabIdx := bytes.IndexByte(entry, '\t')
+	if tabIdx <= 0 {
+		return nil, true, fmt.Errorf("malformed git ls-tree entry for %s at %s", norm, gitutil.ShortSHA(ref))
+	}
+	meta := strings.Fields(string(entry[:tabIdx]))
+	if len(meta) < 2 || meta[1] != "blob" || (meta[0] != "100644" && meta[0] != "100755") {
+		mode := ""
+		if len(meta) > 0 {
+			mode = meta[0]
+		}
+		return nil, true, fmt.Errorf("git entry %s at %s is not a regular file blob (mode=%q)", norm, gitutil.ShortSHA(ref), mode)
+	}
+	data, ok := gitutil.ShowFile(ctx, repoRoot, ref, norm)
+	if !ok {
+		return nil, true, fmt.Errorf("unable to read %s from git object %s", norm, gitutil.ShortSHA(ref))
+	}
+	if int64(len(data)) > receipt.MaxManifestBytes {
+		return nil, true, fmt.Errorf("git blob %s at %s exceeds max size of %d bytes", norm, gitutil.ShortSHA(ref), receipt.MaxManifestBytes)
+	}
+	return data, true, nil
+}
+
+func dedupeSpecDriftViolations(in []receipt.SpecDriftViolation) []receipt.SpecDriftViolation {
+	if len(in) == 0 {
+		return nil
+	}
+	type violationKey struct {
+		kind   string
+		path   string
+		id     string
+		detail string
+	}
+	seen := make(map[violationKey]bool, len(in))
+	out := make([]receipt.SpecDriftViolation, 0, len(in))
+	for _, v := range in {
+		key := violationKey{kind: v.Kind, path: v.Path, id: v.ID, detail: v.Detail}
+		if v.Kind == "protected_spec_modified" {
+			key.detail = ""
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, v)
+	}
+	return out
+}
+
+func evaluateSpecAntiDriftAtCommit(
+	ctx context.Context,
+	repoRoot, baseSHA, headCommitSHA string,
+	changed []string,
+	explicitManifest *receipt.RequiredManifest,
+) (violations []receipt.SpecDriftViolation, baseManifest *receipt.RequiredManifest, baseManifestPresent bool, err error) {
+	baseRaw, basePresent, baseReadErr := readGitRegularBlob(ctx, repoRoot, baseSHA, receipt.DefaultManifestRelPath)
+	if !basePresent && baseReadErr != nil {
+		return nil, nil, false, baseReadErr
+	}
+	if basePresent {
+		if baseReadErr != nil {
+			violations = append(violations, receipt.SpecDriftViolation{
+				Kind:   "base_manifest_invalid",
+				Path:   receipt.DefaultManifestRelPath,
+				Detail: fmt.Sprintf("base required-checks manifest invalid: %v", baseReadErr),
+			})
+		} else {
+			parsed, parseErr := receipt.ParseRequiredManifest(baseRaw)
+			if parseErr != nil {
+				violations = append(violations, receipt.SpecDriftViolation{
+					Kind:   "base_manifest_invalid",
+					Path:   receipt.DefaultManifestRelPath,
+					Detail: fmt.Sprintf("base required-checks manifest failed to parse: %v", parseErr),
+				})
+			} else {
+				baseManifest = parsed
+			}
+		}
+	}
+
+	headRaw, headPresent, headReadErr := readGitRegularBlob(ctx, repoRoot, headCommitSHA, receipt.DefaultManifestRelPath)
+	if !headPresent && headReadErr != nil {
+		return nil, baseManifest, basePresent, headReadErr
+	}
+	var headManifest *receipt.RequiredManifest
+	headParseErr := headReadErr
+	if headPresent && headParseErr == nil {
+		headManifest, headParseErr = receipt.ParseRequiredManifest(headRaw)
+	}
+	violations = append(violations, receipt.CompareRequiredManifests(baseManifest, headManifest, basePresent, headPresent, headParseErr)...)
+
+	baseTSV, baseTSVPresent, baseTSVErr := readGitRegularBlob(ctx, repoRoot, baseSHA, receipt.DefaultFormalObligationsRelPath)
+	if !baseTSVPresent && baseTSVErr != nil {
+		return nil, baseManifest, basePresent, baseTSVErr
+	}
+	if baseTSVPresent && baseTSVErr != nil {
+		violations = append(violations, receipt.SpecDriftViolation{
+			Kind:   "base_formal_obligations_invalid",
+			Path:   receipt.DefaultFormalObligationsRelPath,
+			Detail: fmt.Sprintf("base formal obligations inventory invalid: %v", baseTSVErr),
+		})
+	}
+	headTSV, headTSVPresent, headTSVErr := readGitRegularBlob(ctx, repoRoot, headCommitSHA, receipt.DefaultFormalObligationsRelPath)
+	if !headTSVPresent && headTSVErr != nil {
+		return nil, baseManifest, basePresent, headTSVErr
+	}
+	if headTSVPresent && headTSVErr != nil {
+		violations = append(violations, receipt.SpecDriftViolation{
+			Kind:   "formal_obligations_invalid",
+			Path:   receipt.DefaultFormalObligationsRelPath,
+			Detail: fmt.Sprintf("head formal obligations inventory invalid: %v", headTSVErr),
+		})
+	} else {
+		violations = append(violations, receipt.CompareFormalObligationsTSV(baseTSV, headTSV, baseTSVPresent, headTSVPresent)...)
+	}
+
+	if explicitManifest != nil {
+		violations = append(violations, receipt.CheckProtectedSpecPaths(explicitManifest, changed)...)
+	}
+	if baseManifest != nil {
+		violations = append(violations, receipt.CheckProtectedSpecPaths(baseManifest, changed)...)
+	}
+
+	return dedupeSpecDriftViolations(violations), baseManifest, basePresent, nil
+}
+
+func checkSpecAntiDriftAtCommit(
+	ctx context.Context,
+	repoRoot, baseSHA, headCommitSHA string,
+	changed []string,
+	explicitManifest *receipt.RequiredManifest,
+) CheckResult {
+	violations, _, basePresent, err := evaluateSpecAntiDriftAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, changed, explicitManifest)
+	if err != nil {
+		return CheckResult{
+			Name:           "spec-anti-drift",
+			Passed:         false,
+			Outcome:        model.OutcomeError,
+			EvidenceMethod: model.MethodDeterministicGitTree,
+			Error:          err.Error(),
+		}
+	}
+	if len(violations) > 0 {
+		details := make([]string, 0, len(violations))
+		for _, v := range violations {
+			details = append(details, v.Detail)
+		}
+		summary := fmt.Sprintf("spec anti-drift detected %d violation(s): %s", len(violations), strings.Join(details, "; "))
+		return CheckResult{
+			Name:           "spec-anti-drift",
+			Passed:         false,
+			Outcome:        model.OutcomeDisproven,
+			FailureCode:    model.FailureSpecDrift,
+			ReasonCode:     model.ReasonSpecWeakened,
+			EvidenceMethod: model.MethodDeterministicGitTree,
+			Counterexample: &model.Counterexample{
+				ObligationID:            "spec.anti_drift",
+				Summary:                 summary,
+				Input:                   map[string]any{"violations": violations},
+				ReproducibleInEvaluator: true,
+			},
+			Error: summary,
+		}
+	}
+	out := "no spec drift detected"
+	if basePresent {
+		out = "no spec drift detected (base required-checks manifest verified)"
+	}
+	return CheckResult{
+		Name:           "spec-anti-drift",
+		Passed:         true,
+		Outcome:        model.OutcomePassed,
+		EvidenceMethod: model.MethodDeterministicGitTree,
+		Output:         out,
 	}
 }

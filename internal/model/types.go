@@ -1,5 +1,7 @@
 package model
 
+import "time"
+
 // RuleID brands canonical Latis rule identifiers so arbitrary strings cannot be mixed with rule IDs.
 type RuleID string
 
@@ -304,7 +306,8 @@ type ScanResult struct {
 
 // DiffEvalOptions records the gate options applied when computing DiffResult.Decision.
 type DiffEvalOptions struct {
-	FailOnCompat bool `json:"fail_on_compat"`
+	FailOnCompat bool      `json:"fail_on_compat"`
+	Now          time.Time `json:"-"`
 }
 
 // DiffResult holds the deterministic PR downgrade gate result.

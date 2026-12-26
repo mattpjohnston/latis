@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/receipt"
 	"github.com/mattpjohnston/latis/internal/scanner"
 )
 
@@ -75,6 +77,23 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	}
 	if opts.ReportPath != "" && strings.TrimSpace(opts.ReportPath) == "" {
 		return nil, errors.New("invalid --report path: must not be whitespace-only")
+	}
+	if opts.ReceiptDir != "" && strings.TrimSpace(opts.ReceiptDir) == "" {
+		return nil, errors.New("invalid --receipt-dir path: must not be whitespace-only")
+	}
+	if opts.RequiredManifestPath != "" && strings.TrimSpace(opts.RequiredManifestPath) == "" {
+		return nil, errors.New("invalid --required-manifest path: must not be whitespace-only")
+	}
+	var (
+		explicitManifest       *receipt.RequiredManifest
+		requiredManifestDigest string
+	)
+	if opts.RequiredManifestPath != "" {
+		var manifestErr error
+		explicitManifest, requiredManifestDigest, manifestErr = loadRequiredManifestFile(opts.RequiredManifestPath)
+		if manifestErr != nil {
+			return nil, manifestErr
+		}
 	}
 	if opts.MaxRetries < 0 {
 		opts.MaxRetries = DefaultMaxRetries
@@ -288,6 +307,23 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 		return nil, fmt.Errorf("snapshot pre-run untracked files: %w", untrackedErr)
 	}
 
+	if opts.ReceiptDir != "" {
+		for _, step := range steps {
+			if step.Scope == plan.ScopeLiveInfra || step.Branch == "" {
+				continue
+			}
+			destPath, nameErr := safeReceiptDestPath(opts.ReceiptDir, step.ID)
+			if nameErr != nil {
+				return nil, nameErr
+			}
+			if rel, inside := relativePathInsideRepo(opts.RepoRoot, destPath); inside {
+				if _, trackedErr := runGit(ctx, opts.RepoRoot, "ls-files", "--error-unmatch", "--", rel); trackedErr == nil {
+					return nil, fmt.Errorf("--receipt-dir target %q is tracked in git; write receipts outside tracked files (e.g. a gitignored directory or outside the repository)", rel)
+				}
+			}
+		}
+	}
+
 	var runner AgentRunner
 	if hasExecutableRepoSteps(steps) {
 		runner, err = ResolveRunner(opts)
@@ -406,7 +442,45 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 		}
 
 		emitter.Emit(EventStepStarted, opts.RepoRoot, step.ID, 0, map[string]any{"wave": step.Wave, "scope": step.Scope, "branch": step.Branch, "base_branch": step.BaseBranch})
-		executed := executeStep(ctx, opts, emitter, runner, challengerRunner, step, scanRes, prompts, maxAttempts, primaryHead, protectedBaseBranches, initialPrimaryUntracked)
+		executed, pendingRcpt := executeStep(ctx, opts, emitter, runner, challengerRunner, step, scanRes, prompts, maxAttempts, primaryHead, protectedBaseBranches, initialPrimaryUntracked, explicitManifest, requiredManifestDigest)
+		if pendingRcpt != nil {
+			if writeErr := WriteReceiptAtomic(pendingRcpt.destPath, pendingRcpt.rcpt); writeErr != nil {
+				gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, step.Branch, pendingRcpt.priorStepSHA)
+				executed.Status = StatusFailed
+				executed.Verified = false
+				executed.CommitSHA = ""
+				executed.VerifiedTreeSHA = ""
+				errChk := CheckResult{
+					Name:           "receipt-write",
+					Passed:         false,
+					Outcome:        model.OutcomeError,
+					EvidenceMethod: model.MethodDeterministicGitTree,
+					Error:          writeErr.Error(),
+				}
+				if len(executed.Attempts) > 0 {
+					last := &executed.Attempts[len(executed.Attempts)-1]
+					last.Passed = false
+					last.Checks = append(last.Checks, errChk)
+					last.FailureSummary = writeErr.Error()
+				} else {
+					executed.Attempts = append(executed.Attempts, AttemptTrace{
+						Attempt:        1,
+						Checks:         []CheckResult{errChk},
+						FailureSummary: writeErr.Error(),
+					})
+				}
+			} else {
+				if rel, inside := relativePathInsideRepo(opts.RepoRoot, pendingRcpt.destPath); inside {
+					initialPrimaryUntracked[rel] = true
+				}
+				emitter.Emit(EventReceiptWritten, opts.RepoRoot, step.ID, pendingRcpt.attempt, map[string]any{
+					"receipt_id": pendingRcpt.rcpt.ReceiptID,
+					"path":       pendingRcpt.destPath,
+					"verdict":    pendingRcpt.rcpt.Verdict,
+					"step_id":    step.ID,
+				})
+			}
+		}
 		emitter.Emit(EventStepCompleted, opts.RepoRoot, step.ID, len(executed.Attempts), map[string]any{
 			"status":         executed.Status,
 			"verified":       executed.Verified,
@@ -469,6 +543,13 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	return report, nil
 }
 
+type pendingStepReceipt struct {
+	destPath     string
+	attempt      int
+	priorStepSHA string
+	rcpt         *receipt.Receipt
+}
+
 func executeStep(
 	ctx context.Context,
 	opts Options,
@@ -482,7 +563,9 @@ func executeStep(
 	primaryHead primaryHeadState,
 	protectedBaseBranches map[string]bool,
 	initialPrimaryUntracked map[string]bool,
-) StepReport {
+	explicitManifest *receipt.RequiredManifest,
+	requiredManifestDigest string,
+) (StepReport, *pendingStepReceipt) {
 	sRep := StepReport{
 		ID:         step.ID,
 		Wave:       step.Wave,
@@ -496,14 +579,14 @@ func executeStep(
 		Attempts:   []AttemptTrace{},
 	}
 
-	failStepSetup := func(checkName, errMsg string) StepReport {
+	failStepSetup := func(checkName, errMsg string) (StepReport, *pendingStepReceipt) {
 		sRep.Status = StatusFailed
 		sRep.Attempts = append(sRep.Attempts, AttemptTrace{
 			Attempt:        1,
 			Checks:         []CheckResult{{Name: checkName, Passed: false, Error: errMsg}},
 			FailureSummary: errMsg,
 		})
-		return sRep
+		return sRep, nil
 	}
 
 	origBranch := primaryHead.symbolicBranch
@@ -585,7 +668,7 @@ func executeStep(
 		return restoreErr
 	}
 
-	failStepAttempt := func(trace AttemptTrace, checkName, errMsg string, appendCheck, includeRestoreWarning bool, errForFP error) StepReport {
+	failStepAttempt := func(trace AttemptTrace, checkName, errMsg string, appendCheck, includeRestoreWarning bool, errForFP error) (StepReport, *pendingStepReceipt) {
 		if includeRestoreWarning {
 			if restoreErr := cleanupFailedStep(); restoreErr != "" {
 				errMsg += "; restore warning: " + restoreErr
@@ -610,7 +693,7 @@ func executeStep(
 		if !includeRestoreWarning {
 			cleanupFailedStep()
 		}
-		return sRep
+		return sRep, nil
 	}
 
 	var prevFP string
@@ -684,7 +767,11 @@ func executeStep(
 			return failStepAttempt(trace, "git-branch-integrity", errMsg, false, true, agentErr)
 		}
 
-		checks, changed, allPassed := verifyStepAtCommit(ctx, wtDir, step, opts.Policy, baseSHA, attemptCommitSHA, attemptTreeSHA)
+		evalNow := time.Now().UTC()
+		checks, changed, allPassed := verifyStepAtCommitWithOptions(ctx, wtDir, step, opts.Policy, baseSHA, attemptCommitSHA, attemptTreeSHA, verifyStepOptions{
+			evalNow:          evalNow,
+			requiredManifest: explicitManifest,
+		})
 		for _, chk := range checks {
 			emitter.Emit(EventCheckResult, opts.RepoRoot, step.ID, attempt, chk)
 		}
@@ -737,13 +824,62 @@ func executeStep(
 				return failStepAttempt(trace, "git-branch-integrity", errMsg, true, false, nil)
 			}
 
+			var pending *pendingStepReceipt
+			if opts.ReceiptDir != "" {
+				destPath, nameErr := safeReceiptDestPath(opts.ReceiptDir, step.ID)
+				if nameErr != nil {
+					return failStepAttempt(trace, "receipt-write", nameErr.Error(), true, false, nil)
+				}
+				manifestDigest := requiredManifestDigest
+				if manifestDigest == "" {
+					if baseRaw, present, readErr := readGitRegularBlob(ctx, opts.RepoRoot, baseSHA, receipt.DefaultManifestRelPath); readErr == nil && present {
+						if _, parseErr := receipt.ParseRequiredManifest(baseRaw); parseErr == nil {
+							manifestDigest = receipt.SHA256Digest(baseRaw)
+						}
+					}
+				}
+				stepReportForReceipt := &VerifyStepReport{
+					SchemaVersion:    VerifyStepSchemaVersion,
+					Verdict:          computeVerifyVerdict(trace.Checks),
+					ExecutionMode:    "exec_enabled",
+					Policy:           string(opts.Policy.Profile),
+					Pack:             opts.Policy.EffectivePack(),
+					Repo:             opts.RepoRoot,
+					BaseRef:          step.BaseBranch,
+					HeadRef:          step.Branch,
+					BaseSHA:          baseSHA,
+					HeadCommitSHA:    sha,
+					HeadTreeSHA:      attemptTreeSHA,
+					StepID:           step.ID,
+					Scope:            step.Scope,
+					Rules:            slices.Clone(step.Rules),
+					VerifyCmds:       slices.Clone(step.VerifyCmds),
+					StepFindings:     toFindingRefs(step.Findings),
+					ApprovedTargets:  slices.Clone(step.Files),
+					EffectiveTargets: slices.Clone(step.Files),
+					ChangedFiles:     slices.Clone(trace.ChangedFiles),
+					Checks:           trace.Checks,
+					Challenger:       trace.Challenger,
+				}
+				rcpt, buildErr := BuildReceiptFromVerifyStep(stepReportForReceipt, opts.Policy, opts.LatisVersion, evalNow, manifestDigest)
+				if buildErr != nil {
+					return failStepAttempt(trace, "receipt-write", buildErr.Error(), true, false, nil)
+				}
+				pending = &pendingStepReceipt{
+					destPath:     destPath,
+					attempt:      attempt,
+					priorStepSHA: snap.priorStepSHA,
+					rcpt:         rcpt,
+				}
+			}
+
 			logProgress(opts.Progress, "latis migrate: step %s attempt %d/%d -> verified (%s)", step.ID, attempt, maxAttempts, gitutil.ShortSHA(sha))
 			sRep.Attempts = append(sRep.Attempts, trace)
 			sRep.Status = StatusVerified
 			sRep.Verified = true
 			sRep.CommitSHA = sha
 			sRep.VerifiedTreeSHA = attemptTreeSHA
-			return sRep
+			return sRep, pending
 		}
 
 		fp := ComputeFailureFingerprint(wtDir, checks, agentErr)
@@ -759,7 +895,7 @@ func executeStep(
 			sRep.PlateauReason = fmt.Sprintf("repeated identical failure fingerprint %s across attempts %d and %d", fp, attempt-1, attempt)
 			logProgress(opts.Progress, "latis migrate: step %s attempt %d/%d -> plateau (%s)", step.ID, attempt, maxAttempts, sRep.PlateauReason)
 			cleanupFailedStep()
-			return sRep
+			return sRep, nil
 		}
 		prevFP = fp
 
@@ -769,7 +905,7 @@ func executeStep(
 			sRep.PlateauReason = fmt.Sprintf("exhausted max retries (%d) after %d attempt(s); last failure fingerprint %s", opts.MaxRetries, attempt, fp)
 			logProgress(opts.Progress, "latis migrate: step %s attempt %d/%d -> plateau (%s)", step.ID, attempt, maxAttempts, sRep.PlateauReason)
 			cleanupFailedStep()
-			return sRep
+			return sRep, nil
 		}
 
 		logProgress(opts.Progress, "latis migrate: step %s attempt %d/%d -> failed: %s", step.ID, attempt, maxAttempts, compactEvidenceLine(trace.FailureSummary, 160))
@@ -780,7 +916,7 @@ func executeStep(
 
 	sRep.Status = StatusFailed
 	cleanupFailedStep()
-	return sRep
+	return sRep, nil
 }
 
 func installGateBranchForPack(pack model.PackID) string {
@@ -890,7 +1026,7 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 	if pack == model.PackHardening {
 		gatePreCompat = baseCompatFingerprints(ctx, wtDir, gateBaseSHA, gateDiffPol)
 	}
-	diffChk := checkDiffGateAtCommit(ctx, wtDir, gateBaseSHA, gateCommitSHA, gateDiffPol, gatePreCompat)
+	diffChk := checkDiffGateAtCommit(ctx, wtDir, gateBaseSHA, gateCommitSHA, gateDiffPol, gatePreCompat, time.Now().UTC())
 	if !diffChk.Passed {
 		gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
 		gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, gateBranch, priorSHA)
@@ -989,7 +1125,7 @@ func logProgress(w io.Writer, format string, args ...any) {
 
 func shouldResetWorktreeForRetry(checks []CheckResult) bool {
 	for _, chk := range checks {
-		if !chk.Passed && (chk.Name == "step-scope" || chk.Name == "masking-exemption-guard") {
+		if !chk.Passed && (chk.Name == "step-scope" || chk.Name == "masking-exemption-guard" || chk.Name == "spec-anti-drift") {
 			return true
 		}
 	}

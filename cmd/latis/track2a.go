@@ -208,6 +208,8 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 	challengerCmd := fs.String("challenger-cmd", "", "optional custom adversarial challenger command template")
 	challengerModel := fs.String("challenger-model", "", "optional model override for the adversarial challenger agent")
 	agentTimeout := fs.Duration("agent-timeout", migrate.DefaultAgentTimeout, "timeout for optional challenger execution")
+	receiptPath := fs.String("receipt", "", "optional path to write a canonical latis-receipt/v1 verification receipt")
+	requiredManifest := fs.String("required-manifest", "", "optional path to a latis-required-checks/v1 required-checks manifest")
 	jsonOut := fs.Bool("json", true, "print structured latis-verify-step/v1 JSON to stdout (false prints Markdown)")
 
 	repo, err := parseRepoFlags(fs, args)
@@ -259,19 +261,22 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 	}
 
 	rep, err := migrate.RunVerifyStep(ctx, migrate.VerifyStepOptions{
-		RepoRoot:        repo,
-		Policy:          pol,
-		PlanPath:        *planPath,
-		StepID:          *stepID,
-		BaseRef:         *baseRef,
-		HeadRef:         *headRef,
-		Targets:         targets,
-		Rules:           rules,
-		NoExec:          *noExec,
-		Challenger:      *challenger,
-		ChallengerCmd:   *challengerCmd,
-		ChallengerModel: *challengerModel,
-		AgentTimeout:    *agentTimeout,
+		RepoRoot:             repo,
+		Policy:               pol,
+		PlanPath:             *planPath,
+		StepID:               *stepID,
+		BaseRef:              *baseRef,
+		HeadRef:              *headRef,
+		Targets:              targets,
+		Rules:                rules,
+		NoExec:               *noExec,
+		Challenger:           *challenger,
+		ChallengerCmd:        *challengerCmd,
+		ChallengerModel:      *challengerModel,
+		AgentTimeout:         *agentTimeout,
+		RequiredManifestPath: *requiredManifest,
+		ReceiptPath:          *receiptPath,
+		LatisVersion:         version,
 	})
 	if err != nil {
 		return 2, err

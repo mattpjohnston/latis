@@ -81,15 +81,16 @@ func (s *Server) toolDefinitions() []toolDef {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"plan_path":  map[string]any{"type": "string", "description": "Optional repo-relative path to a wave plan JSON file."},
-					"step_id":    map[string]any{"type": "string", "description": "Optional step ID within the plan."},
-					"base":       map[string]any{"type": "string", "description": "Base ref or commit SHA (default main)."},
-					"head":       map[string]any{"type": "string", "description": "Head ref or commit SHA (default HEAD)."},
-					"policy":     map[string]any{"type": "string", "description": "Policy profile."},
-					"pack":       map[string]any{"type": "string", "description": "Rule pack: pqc, hardening, or all."},
-					"targets":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional target file paths or globs."},
-					"rules":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional expected rule IDs."},
-					"allow_exec": map[string]any{"type": "boolean", "description": execDesc},
+					"plan_path":              map[string]any{"type": "string", "description": "Optional repo-relative path to a wave plan JSON file."},
+					"step_id":                map[string]any{"type": "string", "description": "Optional step ID within the plan."},
+					"base":                   map[string]any{"type": "string", "description": "Base ref or commit SHA (default main)."},
+					"head":                   map[string]any{"type": "string", "description": "Head ref or commit SHA (default HEAD)."},
+					"policy":                 map[string]any{"type": "string", "description": "Policy profile."},
+					"pack":                   map[string]any{"type": "string", "description": "Rule pack: pqc, hardening, or all."},
+					"targets":                map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional target file paths or globs."},
+					"rules":                  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional expected rule IDs."},
+					"required_manifest_path": map[string]any{"type": "string", "description": "Optional repo-relative path to a latis-required-checks/v1 required-checks manifest."},
+					"allow_exec":             map[string]any{"type": "boolean", "description": execDesc},
 				},
 			},
 		},
@@ -118,6 +119,20 @@ func (s *Server) toolDefinitions() []toolDef {
 				},
 			},
 		},
+		{
+			Name:        "latis_receipt_verify",
+			Description: "Verify a canonical latis-receipt/v1 verification receipt (integrity, git binding, anti-drift, scope completeness, and optional passive deterministic replay). Strictly passive (never executes repository commands).",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"receipt_path"},
+				"properties": map[string]any{
+					"receipt_path":           map[string]any{"type": "string", "description": "Repo-relative path to a latis-receipt/v1 JSON receipt file."},
+					"required_manifest_path": map[string]any{"type": "string", "description": "Optional repo-relative path to a latis-required-checks/v1 required-checks manifest."},
+					"replay":                 map[string]any{"type": "boolean", "description": "Independently replay deterministic checks against immutable git objects (default false; passive only)."},
+					"require_verified":       map[string]any{"type": "boolean", "description": "Set satisfied=true only when change_accepted is true (default false)."},
+				},
+			},
+		},
 	}
 }
 
@@ -139,6 +154,8 @@ func (s *Server) callTool(ctx context.Context, params toolCallParams) toolCallRe
 		payload, err = s.handleProbe(ctx, params.Arguments)
 	case "latis_audit_status":
 		payload, err = s.handleAuditStatus(params.Arguments)
+	case "latis_receipt_verify":
+		payload, err = s.handleReceiptVerify(ctx, params.Arguments)
 	default:
 		return s.errorToolResult(fmt.Sprintf("unknown tool %q", params.Name))
 	}
@@ -468,15 +485,16 @@ func (s *Server) handlePlan(ctx context.Context, raw json.RawMessage) (any, erro
 
 func (s *Server) handleVerifyStep(ctx context.Context, raw json.RawMessage) (any, error) {
 	var args struct {
-		PlanPath  string   `json:"plan_path"`
-		StepID    string   `json:"step_id"`
-		Base      string   `json:"base"`
-		Head      string   `json:"head"`
-		Policy    string   `json:"policy"`
-		Pack      string   `json:"pack"`
-		Targets   []string `json:"targets"`
-		Rules     []string `json:"rules"`
-		AllowExec bool     `json:"allow_exec"`
+		PlanPath             string   `json:"plan_path"`
+		StepID               string   `json:"step_id"`
+		Base                 string   `json:"base"`
+		Head                 string   `json:"head"`
+		Policy               string   `json:"policy"`
+		Pack                 string   `json:"pack"`
+		Targets              []string `json:"targets"`
+		Rules                []string `json:"rules"`
+		RequiredManifestPath string   `json:"required_manifest_path"`
+		AllowExec            bool     `json:"allow_exec"`
 	}
 	if err := decodeToolArgs(raw, &args); err != nil {
 		return nil, err
@@ -496,6 +514,17 @@ func (s *Server) handleVerifyStep(ctx context.Context, raw json.RawMessage) (any
 			return nil, pathErr
 		}
 	}
+	manifestAbs := ""
+	if args.RequiredManifestPath != "" {
+		if strings.TrimSpace(args.RequiredManifestPath) == "" {
+			return nil, errors.New("required_manifest_path must not be whitespace-only")
+		}
+		var pathErr error
+		manifestAbs, _, pathErr = resolveConfinedRepoPath(s.cfg.RepoRoot, args.RequiredManifestPath, true)
+		if pathErr != nil {
+			return nil, pathErr
+		}
+	}
 	var rules []model.RuleID
 	if len(args.Rules) > 0 {
 		rules = make([]model.RuleID, 0, len(args.Rules))
@@ -505,16 +534,81 @@ func (s *Server) handleVerifyStep(ctx context.Context, raw json.RawMessage) (any
 	}
 	noExec := !s.cfg.AllowExec || !args.AllowExec
 	return migrate.RunVerifyStep(ctx, migrate.VerifyStepOptions{
-		RepoRoot: s.cfg.RepoRoot,
-		Policy:   pol,
-		PlanPath: planAbs,
-		StepID:   strings.TrimSpace(args.StepID),
-		BaseRef:  strings.TrimSpace(args.Base),
-		HeadRef:  strings.TrimSpace(args.Head),
-		Targets:  args.Targets,
-		Rules:    rules,
-		NoExec:   noExec,
+		RepoRoot:             s.cfg.RepoRoot,
+		Policy:               pol,
+		PlanPath:             planAbs,
+		StepID:               strings.TrimSpace(args.StepID),
+		BaseRef:              strings.TrimSpace(args.Base),
+		HeadRef:              strings.TrimSpace(args.Head),
+		Targets:              args.Targets,
+		Rules:                rules,
+		NoExec:               noExec,
+		RequiredManifestPath: manifestAbs,
+		LatisVersion:         s.cfg.Version,
 	})
+}
+
+func (s *Server) handleReceiptVerify(ctx context.Context, raw json.RawMessage) (any, error) {
+	var args struct {
+		ReceiptPath          string `json:"receipt_path"`
+		RequiredManifestPath string `json:"required_manifest_path"`
+		Replay               bool   `json:"replay"`
+		RequireVerified      bool   `json:"require_verified"`
+	}
+	if err := decodeToolArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(args.ReceiptPath) == "" {
+		return nil, errors.New("receipt_path is required")
+	}
+	receiptAbs, _, err := resolveConfinedRepoPath(s.cfg.RepoRoot, args.ReceiptPath, true)
+	if err != nil {
+		return nil, err
+	}
+	manifestAbs := ""
+	if args.RequiredManifestPath != "" {
+		if strings.TrimSpace(args.RequiredManifestPath) == "" {
+			return nil, errors.New("required_manifest_path must not be whitespace-only")
+		}
+		var pathErr error
+		manifestAbs, _, pathErr = resolveConfinedRepoPath(s.cfg.RepoRoot, args.RequiredManifestPath, true)
+		if pathErr != nil {
+			return nil, pathErr
+		}
+	}
+	res, err := migrate.VerifyReceipt(ctx, migrate.ReceiptVerifyOptions{
+		ReceiptPath:          receiptAbs,
+		RepoRoot:             s.cfg.RepoRoot,
+		RequiredManifestPath: manifestAbs,
+		Replay:               args.Replay,
+		AllowExec:            false,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{
+		"receipt_id":         res.ReceiptID,
+		"provenance_class":   res.ProvenanceClass,
+		"verdict":            res.Verdict,
+		"integrity":          res.Integrity,
+		"git_binding":        res.GitBinding,
+		"replay":             res.Replay,
+		"scope_completeness": res.ScopeCompleteness,
+		"trusted_producer":   res.TrustedProducer,
+		"change_accepted":    res.ChangeAccepted,
+		"require_verified":   args.RequireVerified,
+		"satisfied":          !args.RequireVerified || res.ChangeAccepted,
+	}
+	if res.FreshnessWarning != "" {
+		out["freshness_warning"] = res.FreshnessWarning
+	}
+	if len(res.SpecDrift) > 0 {
+		out["spec_drift"] = res.SpecDrift
+	}
+	if len(res.Reasons) > 0 {
+		out["reasons"] = res.Reasons
+	}
+	return out, nil
 }
 
 func (s *Server) handleProbe(ctx context.Context, raw json.RawMessage) (any, error) {

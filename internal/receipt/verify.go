@@ -1,0 +1,356 @@
+package receipt
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/mattpjohnston/latis/internal/model"
+)
+
+// IntegrityStatus reports whether a receipt passes invariant validation and canonical digest verification.
+type IntegrityStatus string
+
+// IntegrityStatus values.
+const (
+	IntegrityValid   IntegrityStatus = "valid"
+	IntegrityInvalid IntegrityStatus = "invalid"
+)
+
+// GitBindingStatus reports whether a receipt's commit and tree SHAs match verified git objects.
+type GitBindingStatus string
+
+// GitBindingStatus values.
+const (
+	GitBindingValid      GitBindingStatus = "valid"
+	GitBindingInvalid    GitBindingStatus = "invalid"
+	GitBindingNotChecked GitBindingStatus = "not_checked"
+)
+
+// ReplayStatus reports the outcome of independently replaying deterministic verification checks.
+type ReplayStatus string
+
+// ReplayStatus values.
+const (
+	ReplayMatched              ReplayStatus = "matched"
+	ReplayMismatch             ReplayStatus = "mismatch"
+	ReplayNotPerformed         ReplayStatus = "not_performed"
+	ReplayEnvironmentalSkipped ReplayStatus = "environmental_skipped"
+)
+
+// ScopeStatus reports whether a receipt covers all required core checks, manifest rules, and targets.
+type ScopeStatus string
+
+// ScopeStatus values.
+const (
+	ScopeComplete   ScopeStatus = "complete"
+	ScopeNarrowed   ScopeStatus = "narrowed"
+	ScopeNotChecked ScopeStatus = "not_checked"
+)
+
+// TrustedProducerStatus reports whether a receipt carries a verified signature from a trusted producer.
+type TrustedProducerStatus string
+
+// TrustedProducerStatus values.
+const (
+	ProducerVerified       TrustedProducerStatus = "verified"
+	ProducerNotEstablished TrustedProducerStatus = "not_established"
+)
+
+// VerifyResult aggregates all receipt verification dimensions and the final acceptance decision.
+type VerifyResult struct {
+	ReceiptID         string                `json:"receipt_id"`
+	ProvenanceClass   model.ProvenanceClass `json:"provenance_class"`
+	Verdict           model.VerifyVerdict   `json:"verdict"`
+	Integrity         IntegrityStatus       `json:"integrity"`
+	GitBinding        GitBindingStatus      `json:"git_binding"`
+	Replay            ReplayStatus          `json:"replay"`
+	ScopeCompleteness ScopeStatus           `json:"scope_completeness"`
+	TrustedProducer   TrustedProducerStatus `json:"trusted_producer"`
+	ChangeAccepted    bool                  `json:"change_accepted"`
+	FreshnessWarning  string                `json:"freshness_warning,omitempty"`
+	SpecDrift         []SpecDriftViolation  `json:"spec_drift,omitempty"`
+	Reasons           []string              `json:"reasons,omitempty"`
+}
+
+// VerifyIntegrity validates receipt invariants and recomputes ChecksDigest and ReceiptID
+// over the unsigned canonical receipt (excluding ReceiptID and Signature).
+func VerifyIntegrity(r *Receipt) (IntegrityStatus, []string) {
+	if err := r.ValidateInvariants(); err != nil {
+		return IntegrityInvalid, []string{err.Error()}
+	}
+
+	var reasons []string
+
+	wantChecksDigest, err := CanonicalDigest(r.Checks)
+	if err != nil {
+		reasons = append(reasons, fmt.Sprintf("compute checks_digest: %v", err))
+	} else if r.ChecksDigest != wantChecksDigest {
+		reasons = append(reasons, fmt.Sprintf("checks_digest mismatch: got %q, want %q", r.ChecksDigest, wantChecksDigest))
+	}
+
+	unsigned := *r
+	unsigned.ReceiptID = ""
+	unsigned.Signature = nil
+	wantReceiptID, err := CanonicalDigest(unsigned)
+	if err != nil {
+		reasons = append(reasons, fmt.Sprintf("compute receipt_id: %v", err))
+	} else if r.ReceiptID != wantReceiptID {
+		reasons = append(reasons, fmt.Sprintf("receipt_id mismatch: got %q, want %q", r.ReceiptID, wantReceiptID))
+	}
+
+	if len(reasons) > 0 {
+		return IntegrityInvalid, reasons
+	}
+	return IntegrityValid, nil
+}
+
+func obligationSatisfied(ob ObligationEntry) bool {
+	return ob.Outcome.IsSatisfied() &&
+		ob.ProvenanceClass == model.ProvenanceIndependentlyVerified &&
+		ob.Coverage.CompleteForScope
+}
+
+// EvaluateScopeCompleteness verifies that r includes all default core checks, satisfies
+// manifest-declared checks, obligations, policy, and pack constraints, and did not narrow
+// approved targets without explicit manifest allowance.
+func EvaluateScopeCompleteness(r *Receipt, manifest *RequiredManifest) (ScopeStatus, []string) {
+	if r == nil {
+		return ScopeNotChecked, []string{"receipt is nil"}
+	}
+
+	checkPresent := make(map[string]bool, len(r.Checks))
+	for _, chk := range r.Checks {
+		checkPresent[chk.Name] = true
+	}
+
+	obPresent := make(map[string]bool, len(r.Obligations))
+	obUnsatisfied := make(map[string]bool)
+	for _, ob := range r.Obligations {
+		obPresent[ob.ID] = true
+		if !obligationSatisfied(ob) {
+			obUnsatisfied[ob.ID] = true
+		}
+	}
+
+	var reasons []string
+
+	for _, coreName := range DefaultCoreChecks() {
+		if !checkPresent[coreName] {
+			reasons = append(reasons, fmt.Sprintf("missing required core check %q", coreName))
+		}
+	}
+
+	if manifest != nil {
+		for _, reqCheck := range manifest.RequiredChecks {
+			allowPrefix := !strings.Contains(reqCheck, ":")
+			prefix := reqCheck + ":"
+			matched := 0
+			unsatisfied := false
+			for _, chk := range r.Checks {
+				if chk.Name == reqCheck || (allowPrefix && strings.HasPrefix(chk.Name, prefix)) {
+					matched++
+					if !chk.Passed || !chk.Outcome.IsSatisfied() {
+						unsatisfied = true
+					}
+				}
+			}
+			if matched == 0 {
+				reasons = append(reasons, fmt.Sprintf("missing manifest required check %q", reqCheck))
+			} else if unsatisfied {
+				reasons = append(reasons, fmt.Sprintf("manifest required check %q is not satisfied", reqCheck))
+			}
+		}
+		for _, reqOb := range manifest.RequiredObligations {
+			if !obPresent[reqOb] {
+				reasons = append(reasons, fmt.Sprintf("missing manifest required obligation %q", reqOb))
+			} else if obUnsatisfied[reqOb] {
+				reasons = append(reasons, fmt.Sprintf("manifest required obligation %q is not satisfied", reqOb))
+			}
+		}
+		if manifest.Policy != "" && r.Policy != manifest.Policy {
+			reasons = append(reasons, fmt.Sprintf("receipt policy %q does not match manifest policy %q", r.Policy, manifest.Policy))
+		}
+		// RequiredManifest.Pack == "" means unconstrained everywhere (matching CompareRequiredManifests).
+		if manifest.Pack != "" && (!r.Pack.IsValid() || !r.Pack.Includes(manifest.Pack)) {
+			reasons = append(reasons, fmt.Sprintf("receipt pack %q does not cover manifest pack %q", r.Pack, manifest.Pack))
+		}
+	}
+
+	allowScopeOverride := manifest != nil && manifest.AllowScopeOverride
+	if !allowScopeOverride {
+		if r.ScopeOverridden {
+			reasons = append(reasons, "receipt scope was overridden without allow_scope_override")
+		}
+		if len(r.ApprovedTargets) > 0 {
+			targetSet := make(map[string]bool, len(r.TargetFiles))
+			for _, target := range r.TargetFiles {
+				targetSet[target] = true
+			}
+			for _, approved := range r.ApprovedTargets {
+				if !targetSet[approved] {
+					reasons = append(reasons, fmt.Sprintf("approved target %q missing from target_files", approved))
+				}
+			}
+		}
+	}
+
+	if len(reasons) > 0 {
+		return ScopeNarrowed, reasons
+	}
+	return ScopeComplete, nil
+}
+
+// AcceptanceInput holds the independent verification signals combined by EvaluateAcceptance.
+type AcceptanceInput struct {
+	Receipt                    *Receipt
+	Integrity                  IntegrityStatus
+	GitBinding                 GitBindingStatus
+	Replay                     ReplayStatus
+	DeterministicReplayMatched bool
+	ScopeCompleteness          ScopeStatus
+	TrustedProducer            TrustedProducerStatus
+	AllowEnvironmentalSkip     bool
+	SpecDrift                  []SpecDriftViolation
+	FreshnessWarning           string
+	Reasons                    []string
+}
+
+// EvaluateAcceptance computes the final VerifyResult and sets ChangeAccepted = true
+// only when integrity, provenance, verdict, checks, obligations, challenger, git binding,
+// scope completeness, anti-drift, and independent replay or trusted-producer guards all pass.
+func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
+	res := VerifyResult{
+		Integrity:         in.Integrity,
+		GitBinding:        in.GitBinding,
+		Replay:            in.Replay,
+		ScopeCompleteness: in.ScopeCompleteness,
+		TrustedProducer:   in.TrustedProducer,
+		FreshnessWarning:  in.FreshnessWarning,
+		SpecDrift:         slices.Clone(in.SpecDrift),
+		Reasons:           slices.Clone(in.Reasons),
+	}
+
+	if in.Receipt == nil {
+		res.Reasons = append(res.Reasons, "receipt is nil")
+		res.ChangeAccepted = false
+		return res
+	}
+
+	res.ReceiptID = in.Receipt.ReceiptID
+	res.ProvenanceClass = in.Receipt.ProvenanceClass
+	res.Verdict = in.Receipt.Verdict
+
+	accepted := true
+
+	if in.Integrity != IntegrityValid {
+		accepted = false
+		res.Reasons = append(res.Reasons, fmt.Sprintf("receipt integrity is %q", in.Integrity))
+	}
+	if in.Receipt.ProvenanceClass != model.ProvenanceIndependentlyVerified {
+		accepted = false
+		res.Reasons = append(res.Reasons, fmt.Sprintf("provenance_class %q is not independently_verified", in.Receipt.ProvenanceClass))
+	}
+	if in.Receipt.Verdict != model.VerifyVerdictPassed {
+		accepted = false
+		res.Reasons = append(res.Reasons, fmt.Sprintf("receipt verdict is %q", in.Receipt.Verdict))
+	}
+	for _, chk := range in.Receipt.Checks {
+		if !chk.Passed || !chk.Outcome.IsSatisfied() {
+			accepted = false
+			res.Reasons = append(res.Reasons, fmt.Sprintf("check %q is not satisfied (passed=%t, outcome=%q)", chk.Name, chk.Passed, chk.Outcome))
+		}
+	}
+	for _, ob := range in.Receipt.Obligations {
+		if !obligationSatisfied(ob) {
+			accepted = false
+			res.Reasons = append(res.Reasons, fmt.Sprintf(
+				"obligation %q is not satisfied (outcome=%q, provenance=%q, complete_for_scope=%t)",
+				ob.ID, ob.Outcome, ob.ProvenanceClass, ob.Coverage.CompleteForScope,
+			))
+		}
+	}
+	if in.Receipt.Challenger != nil {
+		if in.Receipt.Challenger.Authoritative {
+			accepted = false
+			res.Reasons = append(res.Reasons, "challenger entry must not be authoritative")
+		}
+		if in.Receipt.Challenger.Verdict != "confirmed" {
+			accepted = false
+			res.Reasons = append(res.Reasons, fmt.Sprintf("challenger verdict is %q, not confirmed", in.Receipt.Challenger.Verdict))
+		}
+	}
+	if in.GitBinding == GitBindingInvalid {
+		accepted = false
+		res.Reasons = append(res.Reasons, "git binding is invalid")
+	}
+	if in.ScopeCompleteness != ScopeComplete {
+		accepted = false
+		res.Reasons = append(res.Reasons, fmt.Sprintf("scope completeness is %q", in.ScopeCompleteness))
+	}
+	if len(in.SpecDrift) > 0 {
+		accepted = false
+		res.Reasons = append(res.Reasons, fmt.Sprintf("spec anti-drift failed with %d violation(s)", len(in.SpecDrift)))
+	}
+
+	if in.Replay == ReplayMismatch {
+		accepted = false
+		res.Reasons = append(res.Reasons, "independent replay mismatched receipt")
+	}
+
+	replaySatisfied := in.Replay == ReplayMatched ||
+		(in.Replay == ReplayEnvironmentalSkipped && in.AllowEnvironmentalSkip && in.DeterministicReplayMatched)
+	if !replaySatisfied && in.TrustedProducer != ProducerVerified {
+		accepted = false
+		res.Reasons = append(res.Reasons, "independent replay or verified trusted producer is required for acceptance")
+	}
+
+	res.ChangeAccepted = accepted
+	return res
+}
+
+// RenderVerifyText formats res into the canonical 6-line human-readable verification summary
+// followed by optional freshness warning, spec drift violations, and rejection reasons.
+func RenderVerifyText(res *VerifyResult) string {
+	if res == nil {
+		res = &VerifyResult{}
+	}
+	acceptedText := "no"
+	if res.ChangeAccepted {
+		acceptedText = "yes"
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Integrity:          %s\n", res.Integrity)
+	fmt.Fprintf(&b, "Git binding:        %s\n", res.GitBinding)
+	fmt.Fprintf(&b, "Replay:             %s\n", res.Replay)
+	fmt.Fprintf(&b, "Scope completeness: %s\n", res.ScopeCompleteness)
+	fmt.Fprintf(&b, "Trusted producer:   %s\n", res.TrustedProducer)
+	fmt.Fprintf(&b, "Change accepted:    %s\n", acceptedText)
+
+	if res.FreshnessWarning != "" {
+		fmt.Fprintf(&b, "Freshness warning:  %s\n", res.FreshnessWarning)
+	}
+	if len(res.SpecDrift) > 0 {
+		b.WriteString("Spec drift:\n")
+		for _, v := range res.SpecDrift {
+			switch {
+			case v.Path != "" && v.ID != "":
+				fmt.Fprintf(&b, "  - %s [%s %s]: %s\n", v.Kind, v.Path, v.ID, v.Detail)
+			case v.Path != "":
+				fmt.Fprintf(&b, "  - %s [%s]: %s\n", v.Kind, v.Path, v.Detail)
+			case v.ID != "":
+				fmt.Fprintf(&b, "  - %s [%s]: %s\n", v.Kind, v.ID, v.Detail)
+			default:
+				fmt.Fprintf(&b, "  - %s: %s\n", v.Kind, v.Detail)
+			}
+		}
+	}
+	if len(res.Reasons) > 0 {
+		b.WriteString("Reasons:\n")
+		for _, reason := range res.Reasons {
+			fmt.Fprintf(&b, "  - %s\n", reason)
+		}
+	}
+	return b.String()
+}

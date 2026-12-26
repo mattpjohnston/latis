@@ -266,6 +266,7 @@ type TrackedPR struct {
 	VerifiedTreeSHA       string             `json:"verified_tree_sha,omitempty"`
 	StepScopeDigest       string             `json:"step_scope_digest,omitempty"`
 	VerifiedInputs        *MigrationInputKey `json:"verified_inputs,omitempty"`
+	ReceiptSHA256         string             `json:"receipt_sha256,omitempty"`
 	PRURL                 string             `json:"pr_url,omitempty"`
 	Status                PRStatus           `json:"status"`
 	UpdatedAt             string             `json:"updated_at"`
