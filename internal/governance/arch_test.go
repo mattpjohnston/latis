@@ -142,6 +142,9 @@ var packageDAGRules = map[string]packageLayerRule{
 	"internal/bench": {
 		allowedInternal: strSet(),
 	},
+	"internal/testutil": {
+		allowedInternal: strSet(),
+	},
 	"internal/mcp": {
 		allowedInternal: strSet(
 			"internal/diffgate",

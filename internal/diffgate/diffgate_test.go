@@ -12,6 +12,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
 	"github.com/mattpjohnston/latis/internal/scanner"
+	"github.com/mattpjohnston/latis/internal/testutil"
 )
 
 func TestDiffGateAllFourScenarios(t *testing.T) {
@@ -453,7 +454,7 @@ func TestDiffGateImmutableTreeIDsAgainstMovingBaseRef(t *testing.T) {
 		"fi\n" +
 		"exec " + realGit + " \"$@\"\n"
 	wrapPath := filepath.Join(wrapDir, "git")
-	if writeErr := os.WriteFile(wrapPath, []byte(wrapper), 0o700); writeErr != nil {
+	if writeErr := testutil.WriteExecutableFile(wrapPath, []byte(wrapper), 0o700); writeErr != nil {
 		t.Fatal(writeErr)
 	}
 	t.Setenv("PATH", wrapDir+string(os.PathListSeparator)+os.Getenv("PATH"))

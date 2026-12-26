@@ -12,6 +12,7 @@ import (
 
 	"github.com/mattpjohnston/latis/internal/migrate"
 	"github.com/mattpjohnston/latis/internal/plan"
+	"github.com/mattpjohnston/latis/internal/testutil"
 )
 
 func TestBYOKOpenAIToolLoopEditsRepo(t *testing.T) {
@@ -314,14 +315,14 @@ func TestBYOKPreservesExecutableModeAndDefaultsTo0644(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(scriptPath), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\necho old\n"), 0o755); err != nil {
+	if err := testutil.WriteExecutableFile(scriptPath, []byte("#!/bin/sh\necho old\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(scriptPath, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	overwritePath := filepath.Join(repoDir, "scripts", "run.sh")
-	if err := os.WriteFile(overwritePath, []byte("#!/bin/sh\necho oldrun\n"), 0o755); err != nil {
+	if err := testutil.WriteExecutableFile(overwritePath, []byte("#!/bin/sh\necho oldrun\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(overwritePath, 0o755); err != nil {

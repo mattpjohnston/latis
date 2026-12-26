@@ -15,6 +15,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/testutil"
 )
 
 func initTestGitRepo(t *testing.T, files map[string]string) string {
@@ -929,7 +930,7 @@ func TestRunVerifyStepSSHParentDiscoveryErrorFailsClosed(t *testing.T) {
 				"fi\n" +
 				"exec " + realGit + " \"$@\"\n"
 			wrapPath := filepath.Join(wrapDir, "git")
-			if wErr := os.WriteFile(wrapPath, []byte(wrapper), 0o700); wErr != nil {
+			if wErr := testutil.WriteExecutableFile(wrapPath, []byte(wrapper), 0o700); wErr != nil {
 				t.Fatal(wErr)
 			}
 			t.Setenv("PATH", wrapDir+string(os.PathListSeparator)+os.Getenv("PATH"))

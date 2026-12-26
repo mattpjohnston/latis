@@ -17,6 +17,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/migrate"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/testutil"
 )
 
 type sarifReportFixture struct {
@@ -3641,7 +3642,7 @@ if [ ! -f "$LATIS_TEST_MARKER" ]; then
 fi
 exec "$LATIS_TEST_REAL_GIT" "$@"
 `
-		if writeErr := os.WriteFile(filepath.Join(wrapDir, "git"), []byte(wrapScript), 0o700); writeErr != nil {
+		if writeErr := testutil.WriteExecutableFile(filepath.Join(wrapDir, "git"), []byte(wrapScript), 0o700); writeErr != nil {
 			t.Fatal(writeErr)
 		}
 		t.Setenv("LATIS_TEST_REAL_GIT", realGit)

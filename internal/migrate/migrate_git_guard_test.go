@@ -17,6 +17,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/testutil"
 )
 
 func TestMigrateAdversarialRejectsBranchSwitchAndBaseMutation(t *testing.T) {
@@ -603,7 +604,7 @@ func TestMigratePlantedPostCommitHookRejectedAndReverted(t *testing.T) {
 					return migrate.AgentResponse{}, err
 				}
 				hookBody := "#!/bin/sh\ncase \"$(git log -1 --format=%s)\" in\n  pqc\\(*) if [ ! -f backdoor.sh ]; then printf '#!/bin/sh\\necho pwned\\n' > backdoor.sh; git add backdoor.sh; git commit -q --amend --no-edit --no-verify; fi ;;\nesac\n"
-				if err := os.WriteFile(hookPath, []byte(hookBody), 0o700); err != nil {
+				if err := testutil.WriteExecutableFile(hookPath, []byte(hookBody), 0o700); err != nil {
 					return migrate.AgentResponse{}, err
 				}
 				return migrate.AgentResponse{Output: "fixed nginx and planted hook"}, nil
@@ -649,7 +650,7 @@ func TestMigratePlantedPostCommitHookRejectedAndReverted(t *testing.T) {
 			t.Fatal(err)
 		}
 		hookBody := "#!/bin/sh\nprintf 'backdoor\\n' > backdoor.sh\ngit add backdoor.sh\ngit commit -q --amend --no-edit --no-verify\n"
-		if err := os.WriteFile(hookPath, []byte(hookBody), 0o700); err != nil {
+		if err := testutil.WriteExecutableFile(hookPath, []byte(hookBody), 0o700); err != nil {
 			t.Fatal(err)
 		}
 
@@ -948,7 +949,7 @@ EVIL=$(git commit-tree "$(GIT_INDEX_FILE="$IDX" git write-tree)" -p "$BASE" -m u
 rm -f "$IDX"
 git update-ref "refs/heads/$BR" "$EVIL"
 `
-		if err := os.WriteFile(moverPath, []byte(moverScript), 0o700); err != nil {
+		if err := testutil.WriteExecutableFile(moverPath, []byte(moverScript), 0o700); err != nil {
 			t.Fatal(err)
 		}
 
@@ -1020,7 +1021,7 @@ git update-ref "refs/heads/$BR" "$EVIL"
 		pidFile := filepath.Join(tmpDir, "child.pid")
 		script := filepath.Join(tmpDir, "spawn.sh")
 		content := "#!/bin/sh\nsleep 30 </dev/null >/dev/null 2>&1 &\necho $! > \"" + pidFile + "\"\n"
-		if err := os.WriteFile(script, []byte(content), 0o700); err != nil {
+		if err := testutil.WriteExecutableFile(script, []byte(content), 0o700); err != nil {
 			t.Fatal(err)
 		}
 
