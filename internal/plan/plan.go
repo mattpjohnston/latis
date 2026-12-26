@@ -20,6 +20,7 @@ const (
 	ScopeCloudIaC      Scope = "cloud-iac"
 	ScopeRepoAuth      Scope = "repo-auth"
 	ScopeRepoHardening Scope = "repo-hardening"
+	ScopeRepoAgentSec  Scope = "repo-agent-sec"
 	ScopeLiveInfra     Scope = "live-infra"
 )
 
@@ -62,6 +63,7 @@ type bucketDef struct {
 var canonicalBuckets = []bucketDef{
 	{id: "w1-runtime-floors", wave: 1, scope: ScopeRepoRuntime, title: "Upgrade runtime, container, and dependency PQC floors", branch: "pqc/w1-runtime-floors"},
 	{id: "w1-harden-access", wave: 1, scope: ScopeRepoHardening, title: "Harden permissive ingress, wildcard IAM, and mTLS/auth controls", branch: "harden/w1-access-controls"},
+	{id: "w1-agent-sec", wave: 1, scope: ScopeRepoAgentSec, title: "Harden coding-agent, MCP, and CI workflow security boundaries", branch: "agent-sec/w1-agent-boundaries"},
 	{id: "w2-tls-go", wave: 2, scope: ScopeRepoKEX, title: "Upgrade Go TLS 1.3 and hybrid ML-KEM key exchange", branch: "pqc/w2-tls-go"},
 	{id: "w2-tls-proxy", wave: 2, scope: ScopeRepoKEX, title: "Upgrade proxy and server TLS 1.3 ML-KEM key exchange", branch: "pqc/w2-tls-proxy"},
 	{id: "w2-ssh-kex", wave: 2, scope: ScopeRepoKEX, title: "Upgrade OpenSSH KexAlgorithms to ML-KEM hybrid", branch: "pqc/w2-ssh-kex"},
@@ -193,6 +195,8 @@ func RenderMarkdown(p *Plan) string {
 		title = "PQC Remediation Plan"
 	case model.PackHardening:
 		title = "Security Hardening Remediation Plan"
+	case model.PackAgentSec:
+		title = "Agent Security Remediation Plan"
 	case model.PackAll:
 		title = "PQC & Hardening Remediation Plan"
 	default:
@@ -207,7 +211,7 @@ func RenderMarkdown(p *Plan) string {
 	}
 	fmt.Fprintf(&b, "- Target: %s\n", mdCodeSpan(p.Repo))
 	fmt.Fprintf(&b, "- Policy: %s\n", mdCodeSpan(p.Policy))
-	if p.Pack == model.PackHardening || p.Pack == model.PackAll {
+	if p.Pack == model.PackHardening || p.Pack == model.PackAgentSec || p.Pack == model.PackAll {
 		fmt.Fprintf(&b, "- Pack: %s\n", mdCodeSpan(string(p.Pack)))
 	}
 	fmt.Fprintf(&b, "- Base branch: %s\n", mdCodeSpan(p.BaseBranch))
@@ -395,6 +399,14 @@ func classifyFinding(f model.Finding, hasRuntimeWave bool) string {
 		return "w2-harden-api-schema"
 	case policy.RuleHardeningExposureDrift:
 		return "w3-live-exposure-drift"
+	case policy.RuleAgentSecRemoteTransport,
+		policy.RuleAgentSecSecretInConfig,
+		policy.RuleAgentSecUnsafeSandbox,
+		policy.RuleAgentSecPathScope,
+		policy.RuleAgentSecCITrigger,
+		policy.RuleAgentSecPolicyInvalid,
+		policy.RuleGateAgentSecRegression:
+		return "w1-agent-sec"
 	default:
 		return "w3-app-asym"
 	}
@@ -473,11 +485,29 @@ func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string, 
 			"latis scan . --pack hardening --fail-on-error",
 		}
 	}
+	if scope == ScopeRepoAgentSec {
+		if pack == model.PackAll {
+			return []string{
+				fmt.Sprintf("latis diff . --range %s --pack all --fail-on-compat", rangeArg),
+				"latis scan . --pack all --fail-on-error",
+			}
+		}
+		return []string{
+			fmt.Sprintf("latis diff . --range %s --pack agent-sec", rangeArg),
+			"latis scan . --pack agent-sec --fail-on-error",
+		}
+	}
 	diffCmd := fmt.Sprintf("latis diff . --range %s --fail-on-compat", rangeArg)
 	scanCmd := "latis scan . --fail-on-error"
-	if pack == model.PackAll {
+	switch pack {
+	case model.PackAgentSec:
+		diffCmd = fmt.Sprintf("latis diff . --range %s --pack agent-sec", rangeArg)
+		scanCmd = "latis scan . --pack agent-sec --fail-on-error"
+	case model.PackAll:
 		diffCmd = fmt.Sprintf("latis diff . --range %s --pack all --fail-on-compat", rangeArg)
 		scanCmd = "latis scan . --pack all --fail-on-error"
+	case model.PackPQC, model.PackHardening:
+	default:
 	}
 	switch id {
 	case "w1-runtime-floors":

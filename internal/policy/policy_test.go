@@ -463,8 +463,8 @@ func TestParsePackAndScopeKeys(t *testing.T) {
 
 	pol.Profile = policy.ProfileCNSA20
 	pol.Pack = model.PackAll
-	if got := pol.AuditScopeKey(); got != "cnsa-2.0+all" {
-		t.Fatalf("all AuditScopeKey() = %q, want %q", got, "cnsa-2.0+all")
+	if got := pol.AuditScopeKey(); got != "cnsa-2.0+all-v2" {
+		t.Fatalf("all AuditScopeKey() = %q, want %q", got, "cnsa-2.0+all-v2")
 	}
 }
 
@@ -473,6 +473,7 @@ func TestRuleCatalogPackAssignments(t *testing.T) {
 	catalog := policy.Rules()
 	pqcCount := 0
 	hardeningRules := map[model.RuleID]model.RuleMeta{}
+	agentSecRules := map[model.RuleID]model.RuleMeta{}
 	for _, r := range catalog {
 		if !r.Pack.IsValid() {
 			t.Errorf("rule %s has invalid Pack %q", r.ID, r.Pack)
@@ -482,12 +483,19 @@ func TestRuleCatalogPackAssignments(t *testing.T) {
 			pqcCount++
 		case model.PackHardening:
 			hardeningRules[r.ID] = r
+		case model.PackAgentSec:
+			agentSecRules[r.ID] = r
+		case model.PackAll:
+			t.Errorf("rule %s must belong to a concrete pack, not %q", r.ID, r.Pack)
 		default:
 			t.Errorf("rule %s has unexpected Pack %q", r.ID, r.Pack)
 		}
 	}
 	if pqcCount != 12 {
 		t.Fatalf("expected 12 PQC rules, got %d", pqcCount)
+	}
+	if len(agentSecRules) != 7 {
+		t.Fatalf("expected 7 agent-sec rules, got %d", len(agentSecRules))
 	}
 	wantHardening := []model.RuleID{
 		policy.RuleHardeningWAF,

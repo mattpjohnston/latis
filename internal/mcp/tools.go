@@ -43,7 +43,7 @@ func (s *Server) toolDefinitions() []toolDef {
 				"properties": map[string]any{
 					"subpath":       map[string]any{"type": "string", "description": "Optional repo-relative directory or file filter."},
 					"policy":        map[string]any{"type": "string", "description": "Policy profile (default from server config)."},
-					"pack":          map[string]any{"type": "string", "description": "Rule pack: pqc, hardening, or all."},
+					"pack":          map[string]any{"type": "string", "description": "Rule pack: pqc, hardening, agent-sec, or all."},
 					"include_tests": map[string]any{"type": "boolean", "description": "Include findings in test files."},
 					"limit":         map[string]any{"type": "integer", "description": "Maximum findings returned (default 50, max 200)."},
 					"offset":        map[string]any{"type": "integer", "description": "Finding pagination offset."},
@@ -58,7 +58,7 @@ func (s *Server) toolDefinitions() []toolDef {
 				"properties": map[string]any{
 					"range":          map[string]any{"type": "string", "description": "Git range base..head (default main..HEAD)."},
 					"policy":         map[string]any{"type": "string", "description": "Policy profile."},
-					"pack":           map[string]any{"type": "string", "description": "Rule pack: pqc, hardening, or all."},
+					"pack":           map[string]any{"type": "string", "description": "Rule pack: pqc, hardening, agent-sec, or all."},
 					"fail_on_compat": map[string]any{"type": "boolean", "description": "Include compatibility issues as blocking decision reasons (default false)."},
 				},
 			},
@@ -71,7 +71,7 @@ func (s *Server) toolDefinitions() []toolDef {
 				"properties": map[string]any{
 					"base":   map[string]any{"type": "string", "description": "Base branch or ref (default main)."},
 					"policy": map[string]any{"type": "string", "description": "Policy profile."},
-					"pack":   map[string]any{"type": "string", "description": "Rule pack: pqc, hardening, or all."},
+					"pack":   map[string]any{"type": "string", "description": "Rule pack: pqc, hardening, agent-sec, or all."},
 				},
 			},
 		},
@@ -86,7 +86,7 @@ func (s *Server) toolDefinitions() []toolDef {
 					"base":                   map[string]any{"type": "string", "description": "Base ref or commit SHA (default main)."},
 					"head":                   map[string]any{"type": "string", "description": "Head ref or commit SHA (default HEAD)."},
 					"policy":                 map[string]any{"type": "string", "description": "Policy profile."},
-					"pack":                   map[string]any{"type": "string", "description": "Rule pack: pqc, hardening, or all."},
+					"pack":                   map[string]any{"type": "string", "description": "Rule pack: pqc, hardening, agent-sec, or all."},
 					"targets":                map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional target file paths or globs."},
 					"rules":                  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional expected rule IDs."},
 					"required_manifest_path": map[string]any{"type": "string", "description": "Optional repo-relative path to a latis-required-checks/v1 required-checks manifest."},
@@ -103,7 +103,7 @@ func (s *Server) toolDefinitions() []toolDef {
 					"targets":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional explicit probe targets (tls://, ssh://, jwks://, oidc://)."},
 					"discover_only": map[string]any{"type": "boolean", "description": "Only discover endpoints without dialing network (default true)."},
 					"policy":        map[string]any{"type": "string", "description": "Policy profile."},
-					"pack":          map[string]any{"type": "string", "description": "Rule pack: pqc, hardening, or all."},
+					"pack":          map[string]any{"type": "string", "description": "Rule pack: pqc, hardening, agent-sec, or all."},
 					"vantage":       map[string]any{"type": "string", "description": "Network vantage: external or internal."},
 				},
 			},
@@ -439,7 +439,7 @@ func (s *Server) handleDiff(ctx context.Context, raw json.RawMessage) (any, erro
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{
+	out := map[string]any{
 		"repo":              res.Repo,
 		"policy":            res.Policy,
 		"pack":              res.Pack,
@@ -453,7 +453,11 @@ func (s *Server) handleDiff(ctx context.Context, raw json.RawMessage) (any, erro
 		"changed_files":     res.ChangedFiles,
 		"regressions":       res.Regressions,
 		"compat_issues":     res.CompatIssues,
-	}, nil
+	}
+	if res.AgentPolicyDiff != nil {
+		out["agent_policy_diff"] = res.AgentPolicyDiff
+	}
+	return out, nil
 }
 
 func (s *Server) handlePlan(ctx context.Context, raw json.RawMessage) (any, error) {

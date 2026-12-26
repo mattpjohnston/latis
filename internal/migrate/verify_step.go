@@ -51,30 +51,31 @@ type VerifyStepOptions struct {
 
 // VerifyStepReport is the structured result emitted by RunVerifyStep and latis verify-step.
 type VerifyStepReport struct {
-	SchemaVersion    string               `json:"schema_version"`
-	Verdict          model.VerifyVerdict  `json:"verdict"`
-	ExecutionMode    string               `json:"execution_mode"`
-	Policy           string               `json:"policy"`
-	Pack             model.PackID         `json:"pack"`
-	Repo             string               `json:"repo"`
-	BaseRef          string               `json:"base_ref"`
-	HeadRef          string               `json:"head_ref"`
-	BaseSHA          string               `json:"base_sha"`
-	HeadCommitSHA    string               `json:"head_commit_sha"`
-	HeadTreeSHA      string               `json:"head_tree_sha"`
-	StepID           string               `json:"step_id,omitempty"`
-	ReceiptID        string               `json:"receipt_id,omitempty"`
-	Scope            plan.Scope           `json:"scope,omitempty"`
-	Rules            []model.RuleID       `json:"rules,omitempty"`
-	VerifyCmds       []string             `json:"verify_cmds,omitempty"`
-	StepFindings     []receipt.FindingRef `json:"step_findings,omitempty"`
-	ApprovedTargets  []string             `json:"approved_targets,omitempty"`
-	EffectiveTargets []string             `json:"effective_targets,omitempty"`
-	ScopeOverridden  bool                 `json:"scope_overridden,omitempty"`
-	ChangedFiles     []string             `json:"changed_files"`
-	Checks           []CheckResult        `json:"checks"`
-	Challenger       *ChallengerResult    `json:"challenger,omitempty"`
-	ElapsedMS        float64              `json:"elapsed_ms"`
+	SchemaVersion    string                     `json:"schema_version"`
+	Verdict          model.VerifyVerdict        `json:"verdict"`
+	ExecutionMode    string                     `json:"execution_mode"`
+	Policy           string                     `json:"policy"`
+	Pack             model.PackID               `json:"pack"`
+	Repo             string                     `json:"repo"`
+	BaseRef          string                     `json:"base_ref"`
+	HeadRef          string                     `json:"head_ref"`
+	BaseSHA          string                     `json:"base_sha"`
+	HeadCommitSHA    string                     `json:"head_commit_sha"`
+	HeadTreeSHA      string                     `json:"head_tree_sha"`
+	StepID           string                     `json:"step_id,omitempty"`
+	ReceiptID        string                     `json:"receipt_id,omitempty"`
+	Scope            plan.Scope                 `json:"scope,omitempty"`
+	Rules            []model.RuleID             `json:"rules,omitempty"`
+	VerifyCmds       []string                   `json:"verify_cmds,omitempty"`
+	StepFindings     []receipt.FindingRef       `json:"step_findings,omitempty"`
+	ApprovedTargets  []string                   `json:"approved_targets,omitempty"`
+	EffectiveTargets []string                   `json:"effective_targets,omitempty"`
+	ScopeOverridden  bool                       `json:"scope_overridden,omitempty"`
+	ChangedFiles     []string                   `json:"changed_files"`
+	Checks           []CheckResult              `json:"checks"`
+	Challenger       *ChallengerResult          `json:"challenger,omitempty"`
+	AgentActions     *receipt.AgentActionsEntry `json:"agent_actions,omitempty"`
+	ElapsedMS        float64                    `json:"elapsed_ms"`
 }
 
 // RunVerifyStep verifies base..head inside repoRoot using the exact immutable-object
@@ -285,10 +286,20 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 	if step.BaseBranch == "" {
 		step.BaseBranch = baseRef
 	}
-	if step.Scope == "" && loadedPlan == nil && opts.Policy.EffectivePack() == model.PackHardening {
-		step.Scope = plan.ScopeRepoHardening
-	} else if step.Scope == "" && opts.Policy.EffectivePack() == model.PackPQC {
-		step.Scope = plan.ScopeRepoRuntime
+	if step.Scope == "" {
+		switch opts.Policy.EffectivePack() {
+		case model.PackHardening:
+			if loadedPlan == nil {
+				step.Scope = plan.ScopeRepoHardening
+			}
+		case model.PackAgentSec:
+			if loadedPlan == nil {
+				step.Scope = plan.ScopeRepoAgentSec
+			}
+		case model.PackPQC:
+			step.Scope = plan.ScopeRepoRuntime
+		default:
+		}
 	}
 
 	var challengerRunner AgentRunner
@@ -351,7 +362,8 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 			ChallengerModel: opts.ChallengerModel,
 			AgentTimeout:    opts.AgentTimeout,
 		}
-		cr, chalCheck := runChallengerAtCommit(ctx, migOpts, challengerRunner, step, 1, baseSHA, headCommitSHA, checks)
+		basePol := loadBaseAgentPolicyAtCommit(ctx, opts.RepoRoot, baseSHA)
+		cr, chalCheck := runChallengerAtCommit(ctx, migOpts, challengerRunner, step, 1, baseSHA, headCommitSHA, checks, basePol)
 		chalRes = &cr
 		checks = append(checks, chalCheck)
 	}

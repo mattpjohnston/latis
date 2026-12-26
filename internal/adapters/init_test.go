@@ -73,6 +73,12 @@ func TestInitForPackWorkflowDiffFlags(t *testing.T) {
 			forbidFlags: "--fail-on-compat",
 		},
 		{
+			pack:        "agent-sec",
+			wantFiles:   []string{".github/workflows/latis-agent-sec-gate.yml", ".gitlab/latis-agent-sec-gate.yml"},
+			wantFlags:   "--pack agent-sec",
+			forbidFlags: "--fail-on-compat",
+		},
+		{
 			pack:      "all",
 			wantFiles: []string{".github/workflows/latis-pqc-gate.yml", ".gitlab/latis-pqc-gate.yml"},
 			wantFlags: "--pack all --fail-on-compat",
@@ -82,11 +88,15 @@ func TestInitForPackWorkflowDiffFlags(t *testing.T) {
 	for _, tc := range cases {
 		t.Run("pack_"+tc.pack, func(t *testing.T) {
 			dir := t.TempDir()
-			if _, err := adapters.InitForPack(dir, "github-actions", tc.pack); err != nil {
-				t.Fatalf("InitForPack(github-actions, %q): %v", tc.pack, err)
+			opts := adapters.InitOptions{Pack: tc.pack}
+			if tc.pack == "agent-sec" || tc.pack == "all" {
+				opts.ReleaseVersion = adapters.MinAgentSecReleaseVersion
 			}
-			if _, err := adapters.InitForPack(dir, "gitlab", tc.pack); err != nil {
-				t.Fatalf("InitForPack(gitlab, %q): %v", tc.pack, err)
+			if _, err := adapters.InitWithOptions(dir, "github-actions", opts); err != nil {
+				t.Fatalf("InitWithOptions(github-actions, %q): %v", tc.pack, err)
+			}
+			if _, err := adapters.InitWithOptions(dir, "gitlab", opts); err != nil {
+				t.Fatalf("InitWithOptions(gitlab, %q): %v", tc.pack, err)
 			}
 
 			for _, rel := range tc.wantFiles {
@@ -282,14 +292,17 @@ func TestDefaultReleaseVersionSupportsPackFlags(t *testing.T) {
 		t.Fatalf("DefaultReleaseVersion=%q, want published release %q", adapters.DefaultReleaseVersion, "0.2.0-rc.1")
 	}
 
-	// DefaultPackReleaseVersion must satisfy semver >= 0.3.0-rc.1 for --pack hardening and --pack all gates.
+	// DefaultPackReleaseVersion must satisfy semver >= 0.3.0-rc.1 for --pack hardening gates.
 	gotPackVer := parseSemverForTest(t, adapters.DefaultPackReleaseVersion)
 	minPackVer := parseSemverForTest(t, "0.3.0-rc.1")
 	if compareSemverForTest(gotPackVer, minPackVer) < 0 {
 		t.Fatalf("DefaultPackReleaseVersion=%q must be >= 0.3.0-rc.1", adapters.DefaultPackReleaseVersion)
 	}
+	if adapters.MinAgentSecReleaseVersion != "0.3.0-rc.3" {
+		t.Fatalf("MinAgentSecReleaseVersion=%q, want %q", adapters.MinAgentSecReleaseVersion, "0.3.0-rc.3")
+	}
 
-	// Default Init (pqc) pins DefaultReleaseVersion on both PQC workflow and copilot-setup-steps.yml.
+	// Default Init (pqc) pins DefaultReleaseVersion and checksums.txt on both PQC workflow and copilot-setup-steps.yml.
 	pqcDir := t.TempDir()
 	if _, err := adapters.Init(pqcDir, "all"); err != nil {
 		t.Fatalf("Init(all): %v", err)
@@ -306,38 +319,110 @@ func TestDefaultReleaseVersionSupportsPackFlags(t *testing.T) {
 		if !strings.Contains(string(raw), `LATIS_VERSION: "`+adapters.DefaultReleaseVersion+`"`) {
 			t.Fatalf("%s missing quoted published DefaultReleaseVersion %s:\n%s", rel, adapters.DefaultReleaseVersion, string(raw))
 		}
+		if !strings.Contains(string(raw), "checksums.txt") || strings.Contains(string(raw), "SHA256SUMS.txt") {
+			t.Fatalf("%s for %s should use checksums.txt:\n%s", rel, adapters.DefaultReleaseVersion, string(raw))
+		}
 	}
 
-	// Pack workflows (--pack hardening and --pack all) pin DefaultPackReleaseVersion while
+	// Hardening CI workflows pin DefaultPackReleaseVersion + checksums.txt zero-config while
 	// copilot-setup-steps.yml keeps DefaultReleaseVersion unless explicitly overridden.
+	hardDir := t.TempDir()
+	if _, err := adapters.InitForPack(hardDir, "all", "hardening"); err != nil {
+		t.Fatalf("InitForPack(all, hardening): %v", err)
+	}
+	hardRaw, hardErr := os.ReadFile(filepath.Join(hardDir, ".github", "workflows", "latis-hardening-gate.yml"))
+	if hardErr != nil {
+		t.Fatalf("read latis-hardening-gate.yml: %v", hardErr)
+	}
+	hardBody := string(hardRaw)
+	if !strings.Contains(hardBody, "--pack hardening") ||
+		!strings.Contains(hardBody, `LATIS_VERSION: "`+adapters.DefaultPackReleaseVersion+`"`) ||
+		!strings.Contains(hardBody, "checksums.txt") ||
+		strings.Contains(hardBody, "SHA256SUMS.txt") {
+		t.Fatalf("unexpected hardening workflow contents:\n%s", hardBody)
+	}
+	copilotRaw, copilotErr := os.ReadFile(filepath.Join(hardDir, ".github", "workflows", "copilot-setup-steps.yml"))
+	if copilotErr != nil {
+		t.Fatalf("read copilot-setup-steps.yml: %v", copilotErr)
+	}
+	if !strings.Contains(string(copilotRaw), `LATIS_VERSION: "`+adapters.DefaultReleaseVersion+`"`) ||
+		!strings.Contains(string(copilotRaw), "checksums.txt") {
+		t.Fatalf("copilot-setup-steps.yml should stay pinned to DefaultReleaseVersion + checksums.txt:\n%s", string(copilotRaw))
+	}
+
+	// --pack agent-sec and --pack all CI workflow generation must reject missing or too-old release versions
+	// and emit SHA256SUMS.txt when given >= MinAgentSecReleaseVersion.
 	for _, tc := range []struct {
 		pack string
 		rel  string
 	}{
-		{pack: "hardening", rel: ".github/workflows/latis-hardening-gate.yml"},
+		{pack: "agent-sec", rel: ".github/workflows/latis-agent-sec-gate.yml"},
 		{pack: "all", rel: ".github/workflows/latis-pqc-gate.yml"},
 	} {
+		for _, target := range []string{"github-actions", "gitlab", "all"} {
+			if _, initErr := adapters.InitForPack(t.TempDir(), target, tc.pack); initErr == nil || !strings.Contains(initErr.Error(), "--release-version") {
+				t.Fatalf("InitForPack(%s, %s): expected --release-version error, got %v", target, tc.pack, initErr)
+			}
+			for _, oldVer := range []string{"0.2.0-rc.1", "0.3.0-rc.1", "0.3.0-rc.2"} {
+				if _, oldErr := adapters.InitWithOptions(t.TempDir(), target, adapters.InitOptions{
+					Pack:           tc.pack,
+					ReleaseVersion: oldVer,
+				}); oldErr == nil || !strings.Contains(oldErr.Error(), "predates") {
+					t.Fatalf("InitWithOptions(%s, %s, %s): expected predates error, got %v", target, tc.pack, oldVer, oldErr)
+				}
+			}
+		}
+
 		dir := t.TempDir()
-		if _, err := adapters.InitForPack(dir, "all", tc.pack); err != nil {
-			t.Fatalf("InitForPack(all, %s): %v", tc.pack, err)
+		if _, initErr := adapters.InitWithOptions(dir, "all", adapters.InitOptions{
+			Pack:           tc.pack,
+			ReleaseVersion: adapters.MinAgentSecReleaseVersion,
+		}); initErr != nil {
+			t.Fatalf("InitWithOptions(all, %s, %s): %v", tc.pack, adapters.MinAgentSecReleaseVersion, initErr)
 		}
 		raw, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(tc.rel)))
 		if err != nil {
 			t.Fatalf("read %s: %v", tc.rel, err)
 		}
 		body := string(raw)
-		if !strings.Contains(body, "--pack "+tc.pack) {
-			t.Fatalf("%s missing --pack %s", tc.rel, tc.pack)
+		if !strings.Contains(body, "--pack "+tc.pack) ||
+			!strings.Contains(body, `LATIS_VERSION: "`+adapters.MinAgentSecReleaseVersion+`"`) ||
+			!strings.Contains(body, "SHA256SUMS.txt") ||
+			strings.Contains(body, "checksums.txt") {
+			t.Fatalf("%s missing expected pack/version/SHA256SUMS.txt:\n%s", tc.rel, body)
 		}
-		if !strings.Contains(body, `LATIS_VERSION: "`+adapters.DefaultPackReleaseVersion+`"`) {
-			t.Fatalf("%s missing quoted DefaultPackReleaseVersion %s:\n%s", tc.rel, adapters.DefaultPackReleaseVersion, body)
+	}
+
+	// Explicit ReleaseVersion selects checksums.txt for <= 0.3.0-rc.1 and SHA256SUMS.txt for >= 0.3.0-rc.2.
+	for _, tc := range []struct {
+		ver      string
+		wantSums string
+	}{
+		{ver: "0.2.0-rc.1", wantSums: "checksums.txt"},
+		{ver: "0.3.0-rc.1", wantSums: "checksums.txt"},
+		{ver: "0.3.0-rc.2", wantSums: "SHA256SUMS.txt"},
+		{ver: "0.3.0-rc.3", wantSums: "SHA256SUMS.txt"},
+		{ver: "v0.4.0", wantSums: "SHA256SUMS.txt"},
+	} {
+		dir := t.TempDir()
+		if _, err := adapters.InitWithOptions(dir, "all", adapters.InitOptions{
+			Pack:           "pqc",
+			ReleaseVersion: tc.ver,
+		}); err != nil {
+			t.Fatalf("InitWithOptions(all, pqc, %s): %v", tc.ver, err)
 		}
-		copilotRaw, err := os.ReadFile(filepath.Join(dir, ".github", "workflows", "copilot-setup-steps.yml"))
-		if err != nil {
-			t.Fatalf("read copilot-setup-steps.yml: %v", err)
-		}
-		if !strings.Contains(string(copilotRaw), `LATIS_VERSION: "`+adapters.DefaultReleaseVersion+`"`) {
-			t.Fatalf("copilot-setup-steps.yml should stay pinned to quoted DefaultReleaseVersion %s:\n%s", adapters.DefaultReleaseVersion, string(copilotRaw))
+		for _, rel := range []string{
+			".github/workflows/latis-pqc-gate.yml",
+			".gitlab/latis-pqc-gate.yml",
+			".github/workflows/copilot-setup-steps.yml",
+		} {
+			raw, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(rel)))
+			if err != nil {
+				t.Fatalf("read %s: %v", rel, err)
+			}
+			if !strings.Contains(string(raw), tc.wantSums) {
+				t.Fatalf("%s for %s missing %s:\n%s", rel, tc.ver, tc.wantSums, string(raw))
+			}
 		}
 	}
 
@@ -353,8 +438,8 @@ func TestDefaultReleaseVersionSupportsPackFlags(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read overridden workflow: %v", err)
 	}
-	if !strings.Contains(string(overrideWF), `LATIS_VERSION: "0.4.0"`) {
-		t.Fatalf("expected overridden quoted LATIS_VERSION: \"0.4.0\":\n%s", string(overrideWF))
+	if !strings.Contains(string(overrideWF), `LATIS_VERSION: "0.4.0"`) || !strings.Contains(string(overrideWF), "SHA256SUMS.txt") {
+		t.Fatalf("expected overridden quoted LATIS_VERSION: \"0.4.0\" and SHA256SUMS.txt:\n%s", string(overrideWF))
 	}
 	for _, badVer := range []string{"v", "   ", "-1.0.0", ".1.0.0", "_1.0.0", "v-1.0.0", "v.1.0.0", "..", "0.3.0; rm -rf /", "0.3.0\nfoo"} {
 		if _, err := adapters.InitWithOptions(t.TempDir(), "github-actions", adapters.InitOptions{
@@ -618,6 +703,11 @@ func TestInitPackAwareTemplatesAcrossPacks(t *testing.T) {
 			forbid:     []string{"--fail-on-compat", "computed OIDs", "__LATIS_", "  --json=false"},
 		},
 		{
+			pack:       "agent-sec",
+			wantSubstr: []string{"agent security", "hardening-remediate/SKILL.md", "agent-policy.json"},
+			forbid:     []string{"--fail-on-compat", "computed OIDs", "__LATIS_", "  --json=false"},
+		},
+		{
 			pack:       "all",
 			wantSubstr: []string{"PQC and security hardening", "hardening-remediate/SKILL.md", "computed OIDs"},
 			forbid:     []string{"__LATIS_", "  --json=false"},
@@ -656,6 +746,10 @@ func TestInitPackAwareTemplatesAcrossPacks(t *testing.T) {
 							!strings.Contains(text, "latis probe --discover . --pack hardening --fail-on-error") {
 							t.Errorf("hardening remediator missing fail-closed verify/probe commands:\n%s", text)
 						}
+					case "agent-sec":
+						if !strings.Contains(text, "`latis scan . --pack agent-sec --fail-on-error`") {
+							t.Errorf("agent-sec remediator missing fail-closed verify command:\n%s", text)
+						}
 					case "all":
 						if !strings.Contains(text, "`latis scan . --pack all --fail-on-error && latis verify`") {
 							t.Errorf("all remediator missing combined verify command:\n%s", text)
@@ -679,5 +773,120 @@ func TestInitPackAwareTemplatesAcrossPacks(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestInitAgentSecPreservesPQCAndHardeningGates(t *testing.T) {
+	dir := t.TempDir()
+
+	if _, err := adapters.InitForPack(dir, "github-actions", "pqc"); err != nil {
+		t.Fatalf("InitForPack(github-actions, pqc): %v", err)
+	}
+	if _, err := adapters.InitForPack(dir, "gitlab", "pqc"); err != nil {
+		t.Fatalf("InitForPack(gitlab, pqc): %v", err)
+	}
+	if _, err := adapters.InitForPack(dir, "github-actions", "hardening"); err != nil {
+		t.Fatalf("InitForPack(github-actions, hardening): %v", err)
+	}
+	if _, err := adapters.InitForPack(dir, "gitlab", "hardening"); err != nil {
+		t.Fatalf("InitForPack(gitlab, hardening): %v", err)
+	}
+
+	pqcGHBefore, err := os.ReadFile(filepath.Join(dir, ".github", "workflows", "latis-pqc-gate.yml"))
+	if err != nil {
+		t.Fatalf("read PQC github workflow: %v", err)
+	}
+	hardGHBefore, err := os.ReadFile(filepath.Join(dir, ".github", "workflows", "latis-hardening-gate.yml"))
+	if err != nil {
+		t.Fatalf("read hardening github workflow: %v", err)
+	}
+
+	agentGHFiles, err := adapters.InitWithOptions(dir, "github-actions", adapters.InitOptions{
+		Pack:           "agent-sec",
+		ReleaseVersion: adapters.MinAgentSecReleaseVersion,
+		Hooks:          true,
+	})
+	if err != nil {
+		t.Fatalf("InitWithOptions(github-actions, agent-sec): %v", err)
+	}
+	agentGLFiles, err := adapters.InitWithOptions(dir, "gitlab", adapters.InitOptions{
+		Pack:           "agent-sec",
+		ReleaseVersion: adapters.MinAgentSecReleaseVersion,
+	})
+	if err != nil {
+		t.Fatalf("InitWithOptions(gitlab, agent-sec): %v", err)
+	}
+	if agentGHFiles[0] != ".github/workflows/latis-agent-sec-gate.yml" {
+		t.Fatalf("unexpected agent-sec github-actions workflow path: %v", agentGHFiles)
+	}
+	if len(agentGLFiles) != 1 || agentGLFiles[0] != ".gitlab/latis-agent-sec-gate.yml" {
+		t.Fatalf("unexpected agent-sec gitlab workflow path: %v", agentGLFiles)
+	}
+
+	pqcGHAfter, _ := os.ReadFile(filepath.Join(dir, ".github", "workflows", "latis-pqc-gate.yml"))
+	hardGHAfter, _ := os.ReadFile(filepath.Join(dir, ".github", "workflows", "latis-hardening-gate.yml"))
+	if string(pqcGHAfter) != string(pqcGHBefore) || string(hardGHAfter) != string(hardGHBefore) {
+		t.Fatal("agent-sec init modified existing PQC or hardening GitHub workflow")
+	}
+
+	agentGH, err := os.ReadFile(filepath.Join(dir, ".github", "workflows", "latis-agent-sec-gate.yml"))
+	if err != nil {
+		t.Fatalf("read agent-sec github workflow: %v", err)
+	}
+	agentGHText := string(agentGH)
+	for _, want := range []string{
+		"name: Latis Agent-Sec PR Gate",
+		"latis-agent-sec-gate:",
+		"category: latis-agent-sec",
+		"<!-- latis-agent-sec-gate -->",
+		"--pack agent-sec",
+		"SHA256SUMS.txt",
+		"BASE_REF: ${{ github.base_ref }}",
+	} {
+		if !strings.Contains(agentGHText, want) {
+			t.Fatalf("latis-agent-sec-gate.yml missing %q:\n%s", want, agentGHText)
+		}
+	}
+	if strings.Contains(agentGHText, "hardening") || strings.Contains(agentGHText, "--fail-on-compat") {
+		t.Fatalf("latis-agent-sec-gate.yml leaked hardening or --fail-on-compat:\n%s", agentGHText)
+	}
+	var parsedGH map[string]any
+	if unmarshalErr := yaml.Unmarshal(agentGH, &parsedGH); unmarshalErr != nil {
+		t.Fatalf("yaml.Unmarshal(latis-agent-sec-gate.yml): %v", unmarshalErr)
+	}
+
+	agentGL, err := os.ReadFile(filepath.Join(dir, ".gitlab", "latis-agent-sec-gate.yml"))
+	if err != nil {
+		t.Fatalf("read agent-sec gitlab workflow: %v", err)
+	}
+	agentGLText := string(agentGL)
+	for _, want := range []string{
+		"local: '.gitlab/latis-agent-sec-gate.yml'",
+		"latis-agent-sec-gate:",
+		"latis-agent-sec-mr.sarif",
+		"SHA256SUMS.txt",
+		"--pack agent-sec",
+	} {
+		if !strings.Contains(agentGLText, want) {
+			t.Fatalf(".gitlab/latis-agent-sec-gate.yml missing %q:\n%s", want, agentGLText)
+		}
+	}
+	if strings.Contains(agentGLText, "hardening") {
+		t.Fatalf(".gitlab/latis-agent-sec-gate.yml leaked hardening:\n%s", agentGLText)
+	}
+
+	hookRaw, err := os.ReadFile(filepath.Join(dir, ".latis", "hooks", "pre-commit-verify.sh"))
+	if err != nil {
+		t.Fatalf("read pre-commit hook: %v", err)
+	}
+	if !strings.Contains(string(hookRaw), "--pack agent-sec") {
+		t.Fatalf("expected --pack agent-sec in hook:\n%s", string(hookRaw))
+	}
+	mcpRaw, err := os.ReadFile(filepath.Join(dir, ".mcp.json"))
+	if err != nil {
+		t.Fatalf("read .mcp.json: %v", err)
+	}
+	if !strings.Contains(string(mcpRaw), `"agent-sec"`) {
+		t.Fatalf("expected agent-sec pack in .mcp.json:\n%s", string(mcpRaw))
 	}
 }

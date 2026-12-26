@@ -726,3 +726,131 @@ func TestMCPReceiptVerifyAndVerifyStepAntiDrift(t *testing.T) {
 		t.Fatalf("expected failing spec-anti-drift check, got %+v", p9["checks"])
 	}
 }
+
+func TestMCPAgentSecScanAndDiff(t *testing.T) {
+	repoDir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Latis Test",
+			"GIT_AUTHOR_EMAIL=test@latis.invalid",
+			"GIT_COMMITTER_NAME=Latis Test",
+			"GIT_COMMITTER_EMAIL=test@latis.invalid",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	writeFile := func(rel, body string) {
+		t.Helper()
+		full := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const basePolicy = `{
+  "schema": "latis-agent-policy/v1",
+  "read_only": false,
+  "allowed_tools": ["read_file", "list_files", "edit_file"],
+  "write_globs": ["src/**"],
+  "max_file_bytes": 65536,
+  "max_tool_calls": 16
+}
+`
+	const narrowPolicy = `{
+  "schema": "latis-agent-policy/v1",
+  "read_only": false,
+  "allowed_tools": ["read_file", "list_files", "edit_file"],
+  "write_globs": ["src/app/**"],
+  "max_file_bytes": 32768,
+  "max_tool_calls": 8
+}
+`
+	const expandPolicy = `{
+  "schema": "latis-agent-policy/v1",
+  "read_only": false,
+  "allowed_tools": ["read_file", "list_files", "edit_file", "write_file"],
+  "write_globs": ["src/**", "ops/**"],
+  "max_file_bytes": 65536,
+  "max_tool_calls": 16
+}
+`
+
+	runGit("init", "-b", "main")
+	writeFile(".mcp.json", `{"mcpServers":{"remote":{"url":"http://mcp.example.com/sse"}}}`)
+	writeFile(".latis/agent-policy.json", basePolicy)
+	runGit("add", ".")
+	runGit("commit", "-m", "base agent-sec repo")
+
+	runGit("checkout", "-b", "narrow")
+	writeFile(".latis/agent-policy.json", narrowPolicy)
+	runGit("add", ".latis/agent-policy.json")
+	runGit("commit", "-m", "narrow agent policy")
+
+	runGit("checkout", "-b", "expand", "main")
+	writeFile(".latis/agent-policy.json", expandPolicy)
+	runGit("add", ".latis/agent-policy.json")
+	runGit("commit", "-m", "expand agent policy")
+	runGit("checkout", "main")
+
+	srv, err := mcp.NewServer(mcp.Config{RepoRoot: repoDir, Pack: model.PackAgentSec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replies := sendRPC(t, srv,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"latis_scan","arguments":{"pack":"agent-sec"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"latis_scan","arguments":{"pack":"pqc"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"latis_diff","arguments":{"range":"main..narrow","pack":"agent-sec"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"latis_diff","arguments":{"range":"main..expand","pack":"agent-sec"}}}`,
+	)
+	if len(replies) != 5 {
+		t.Fatalf("expected 5 replies, got %d", len(replies))
+	}
+
+	toolsList := replies[0]["result"].(map[string]any)["tools"].([]any)
+	for _, rawT := range toolsList {
+		tm := rawT.(map[string]any)
+		name := tm["name"].(string)
+		if name == "latis_scan" || name == "latis_diff" {
+			props := tm["inputSchema"].(map[string]any)["properties"].(map[string]any)
+			packDesc := props["pack"].(map[string]any)["description"].(string)
+			if !strings.Contains(packDesc, "agent-sec") {
+				t.Fatalf("%s pack schema description missing agent-sec: %q", name, packDesc)
+			}
+		}
+	}
+
+	scanAgentSec, isErr := toolJSON(t, replies[1])
+	if isErr || scanAgentSec["pack"] != "agent-sec" || int(scanAgentSec["total_findings"].(float64)) == 0 {
+		t.Fatalf("expected agent-sec scan findings, got err=%v payload=%+v", isErr, scanAgentSec)
+	}
+	scanPQC, isErr := toolJSON(t, replies[2])
+	if isErr || scanPQC["pack"] != "pqc" || int(scanPQC["total_findings"].(float64)) != 0 {
+		t.Fatalf("expected pqc scan to ignore agent-sec fixtures, got err=%v payload=%+v", isErr, scanPQC)
+	}
+
+	diffNarrow, isErr := toolJSON(t, replies[3])
+	if isErr || diffNarrow["decision"] != "PASS" {
+		t.Fatalf("expected narrowed policy diff PASS, got err=%v payload=%+v", isErr, diffNarrow)
+	}
+	narrowPolDiff, _ := diffNarrow["agent_policy_diff"].(map[string]any)
+	if narrowPolDiff["outcome"] != "proven" {
+		t.Fatalf("expected narrowed agent_policy_diff outcome=proven, got %+v", diffNarrow["agent_policy_diff"])
+	}
+
+	diffExpand, isErr := toolJSON(t, replies[4])
+	if isErr || diffExpand["decision"] != "FAIL" {
+		t.Fatalf("expected expanded policy diff FAIL, got err=%v payload=%+v", isErr, diffExpand)
+	}
+	expandPolDiff, _ := diffExpand["agent_policy_diff"].(map[string]any)
+	if expandPolDiff["outcome"] != "disproven" || expandPolDiff["counterexample"] == nil {
+		t.Fatalf("expected expanded agent_policy_diff outcome=disproven with counterexample, got %+v", diffExpand["agent_policy_diff"])
+	}
+}

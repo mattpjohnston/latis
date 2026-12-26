@@ -573,3 +573,104 @@ func TestPresentationDiffSHAsDecisionAndSourceFingerprint(t *testing.T) {
 		t.Errorf("inline exemption regression must not label SourceFingerprint as Waiver fingerprint")
 	}
 }
+
+func TestPresentationAgentSecPackScanAndDiff(t *testing.T) {
+	cleanScan := &model.ScanResult{
+		Repo:         "acme/agent-repo",
+		Policy:       string(policy.ProfileNSAHybrid2026),
+		Pack:         model.PackAgentSec,
+		FilesScanned: 3,
+		ElapsedMS:    1.4,
+	}
+	scanText := output.RenderScanText(cleanScan)
+	assertNoEmptyCodeSpan(t, "agent-sec clean scan", scanText)
+	if !strings.Contains(scanText, "Clean: 0 active findings") || !strings.Contains(scanText, "pack: agent-sec") {
+		t.Fatalf("unexpected agent-sec clean scan text:\n%s", scanText)
+	}
+	if strings.Contains(scanText, "certs") || strings.Contains(scanText, "CBOM") {
+		t.Fatalf("agent-sec clean scan with zero certs/assets should omit cert/CBOM counts:\n%s", scanText)
+	}
+
+	cleanDiff := &model.DiffResult{
+		Repo:         "acme/agent-repo",
+		Policy:       string(policy.ProfileNSAHybrid2026),
+		Pack:         model.PackAgentSec,
+		Range:        "main..HEAD",
+		GateStatus:   model.GatePass,
+		ChangedFiles: []string{".mcp.json"},
+		ElapsedMS:    1.8,
+	}
+	cleanDiffText := output.RenderDiffText(cleanDiff)
+	cleanPR := output.RenderPRMarkdown(cleanDiff)
+	assertNoEmptyCodeSpan(t, "agent-sec clean PR", cleanPR)
+	if !strings.Contains(cleanDiffText, "Latis agent-sec gate: PASS (0 regressions)") {
+		t.Fatalf("unexpected agent-sec clean diff text:\n%s", cleanDiffText)
+	}
+	for _, want := range []string{
+		"<!-- latis-agent-sec-gate -->",
+		"### Latis agent-sec gate: PASS (0 regressions)",
+		"- Pack: `agent-sec`",
+		"No agent security regressions found across 1 changed file",
+	} {
+		if !strings.Contains(cleanPR, want) {
+			t.Fatalf("agent-sec clean PR missing %q:\n%s", want, cleanPR)
+		}
+	}
+
+	failDiff := &model.DiffResult{
+		Repo:       "acme/agent-repo",
+		Policy:     string(policy.ProfileNSAHybrid2026),
+		Pack:       model.PackAgentSec,
+		Range:      "main..HEAD",
+		GateStatus: model.GateFail,
+		Regressions: []model.Finding{
+			{
+				Fingerprint: "latis-1234567890abcdef",
+				RuleID:      policy.RuleGateAgentSecRegression,
+				File:        ".latis/agent-policy.json",
+				Line:        1,
+				Message:     "Agent policy expanded write_globs",
+				Severity:    model.SeverityError,
+			},
+		},
+	}
+	failDiffText := output.RenderDiffText(failDiff)
+	failPR := output.RenderPRMarkdown(failDiff)
+	if !strings.Contains(failDiffText, "--pack agent-sec --markdown plan.md") {
+		t.Fatalf("agent-sec fail diff missing --pack agent-sec plan cmd:\n%s", failDiffText)
+	}
+	if !strings.Contains(failPR, "`latis plan . --pack agent-sec --markdown plan.md`") {
+		t.Fatalf("agent-sec fail PR missing --pack agent-sec plan cmd:\n%s", failPR)
+	}
+
+	exemptAgentDiff := &model.DiffResult{
+		Repo:       "acme/agent-repo",
+		Policy:     string(policy.ProfileNSAHybrid2026),
+		Pack:       model.PackAgentSec,
+		Range:      "main..HEAD",
+		GateStatus: model.GateFail,
+		Regressions: []model.Finding{
+			{
+				Fingerprint:       "latis-gate-agent-1",
+				SourceFingerprint: "latis-agent-src-7777",
+				RuleID:            policy.RuleGateAgentSecRegression,
+				File:              ".codex/config.toml",
+				Line:              1,
+				Message:           "New inline agent-security exemption added without base approval (LATIS-AGENT-003): unsafe sandbox",
+				Severity:          model.SeverityError,
+			},
+		},
+	}
+	exemptAgentText := output.RenderDiffText(exemptAgentDiff)
+	exemptAgentPR := output.RenderPRMarkdown(exemptAgentDiff)
+	const wantAgentExemptLabel = "Source fingerprint (remove inline exemption before waiving): latis-agent-src-7777"
+	if !strings.Contains(exemptAgentText, wantAgentExemptLabel) {
+		t.Errorf("RenderDiffText missing agent-security inline exemption label %q:\n%s", wantAgentExemptLabel, exemptAgentText)
+	}
+	if !strings.Contains(strings.ReplaceAll(exemptAgentPR, "`", ""), wantAgentExemptLabel) {
+		t.Errorf("RenderPRMarkdown missing agent-security inline exemption label %q:\n%s", wantAgentExemptLabel, exemptAgentPR)
+	}
+	if strings.Contains(exemptAgentText, "Waiver fingerprint: latis-agent-src-7777") || strings.Contains(exemptAgentPR, "Waiver fingerprint:") {
+		t.Errorf("agent-security inline exemption regression must not label SourceFingerprint as Waiver fingerprint")
+	}
+}

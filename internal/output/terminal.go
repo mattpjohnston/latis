@@ -69,7 +69,7 @@ func RenderScanText(res *model.ScanResult) string {
 	if len(exclusions) > 0 {
 		scope += ", " + strings.Join(exclusions, ", ")
 	}
-	if res.Pack != model.PackHardening || res.CertsInspected > 0 || len(res.Assets) > 0 {
+	if (res.Pack != model.PackHardening && res.Pack != model.PackAgentSec) || res.CertsInspected > 0 || len(res.Assets) > 0 {
 		scope += fmt.Sprintf(", %d %s, %d CBOM %s",
 			res.CertsInspected, pluralize(res.CertsInspected, "cert", "certs"),
 			len(res.Assets), pluralize(len(res.Assets), "asset", "assets"))
@@ -122,7 +122,7 @@ func RenderDiffText(res *model.DiffResult) string {
 	decision := effectiveDiffDecision(res)
 	switch {
 	case decision == model.GatePass && len(res.CompatIssues) == 0:
-		if res.Pack == model.PackHardening {
+		if res.Pack == model.PackHardening || res.Pack == model.PackAgentSec {
 			fmt.Fprintf(&b, "%s: PASS (0 regressions)\n", title)
 		} else {
 			fmt.Fprintf(&b, "%s: PASS (0 regressions, 0 compatibility warnings)\n", title)
@@ -196,7 +196,7 @@ func writeTextFinding(b *strings.Builder, f model.Finding) {
 		fmt.Fprintf(b, "  Evidence: %s\n", ev)
 	}
 	if f.SourceFingerprint != "" {
-		if strings.Contains(f.Message, "inline hardening exemption") {
+		if strings.Contains(f.Message, "inline hardening exemption") || strings.Contains(f.Message, "inline agent-security exemption") {
 			fmt.Fprintf(b, "  Source fingerprint (remove inline exemption before waiving): %s\n", f.SourceFingerprint)
 		} else {
 			fmt.Fprintf(b, "  Waiver fingerprint: %s\n", f.SourceFingerprint)
@@ -217,8 +217,12 @@ func effectiveDiffDecision(res *model.DiffResult) model.GateStatus {
 
 func gateTitleForPack(pack model.PackID) string {
 	switch pack {
+	case model.PackPQC:
+		return "Latis PQC gate"
 	case model.PackHardening:
 		return "Latis hardening gate"
+	case model.PackAgentSec:
+		return "Latis agent-sec gate"
 	case model.PackAll:
 		return "Latis PQC & hardening gate"
 	default:
@@ -238,7 +242,7 @@ func planCommandForContext(repo, pol string, pack model.PackID, gitRange string,
 	if pol != "" && pol != string(policy.ProfileNSAHybrid2026) {
 		parts = append(parts, "--policy", shellQuoteIfNeeded(pol))
 	}
-	if pack == model.PackHardening || pack == model.PackAll {
+	if pack == model.PackHardening || pack == model.PackAgentSec || pack == model.PackAll {
 		parts = append(parts, "--pack", string(pack))
 	}
 	if includeTests {

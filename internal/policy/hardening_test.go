@@ -167,8 +167,8 @@ func TestHardeningPolicyAuditScopeKey(t *testing.T) {
 
 	allDef := hardDef
 	allDef.Pack = model.PackAll
-	if got := allDef.AuditScopeKey(); got != "nsa-hybrid-2026+all" {
-		t.Fatalf("default all AuditScopeKey = %q, want %q", got, "nsa-hybrid-2026+all")
+	if got := allDef.AuditScopeKey(); got != "nsa-hybrid-2026+all-v2" {
+		t.Fatalf("default all AuditScopeKey = %q, want %q", got, "nsa-hybrid-2026+all-v2")
 	}
 
 	zeroHard := policy.Policy{Profile: policy.ProfileNSAHybrid2026, Pack: model.PackHardening}
@@ -213,8 +213,8 @@ func TestHardeningPolicyAuditScopeKey(t *testing.T) {
 		allVariant := cp
 		allVariant.Pack = model.PackAll
 		allKey := allVariant.AuditScopeKey()
-		if !strings.HasPrefix(allKey, "nsa-hybrid-2026+all+cfg-") {
-			t.Fatalf("variant %s (all): AuditScopeKey = %q, want +all+cfg- suffix", v.name, allKey)
+		if !strings.HasPrefix(allKey, "nsa-hybrid-2026+all-v2+cfg-") {
+			t.Fatalf("variant %s (all): AuditScopeKey = %q, want +all-v2+cfg- suffix", v.name, allKey)
 		}
 	}
 }

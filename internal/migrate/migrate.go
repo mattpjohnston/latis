@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mattpjohnston/latis/internal/adapters"
+	"github.com/mattpjohnston/latis/internal/agentpolicy"
 	"github.com/mattpjohnston/latis/internal/gitutil"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
@@ -696,6 +697,8 @@ func executeStep(
 		return sRep, nil
 	}
 
+	baseAgentPol := loadBaseAgentPolicyAtCommit(ctx, opts.RepoRoot, baseSHA)
+
 	var prevFP string
 	var priorTrace *AttemptTrace
 
@@ -718,11 +721,15 @@ func executeStep(
 
 		attemptCtx, attemptCancel := context.WithTimeout(ctx, opts.AgentTimeout)
 		resp, agentErr := runner.Run(attemptCtx, AgentRequest{
-			RepoRoot: wtDir,
-			Step:     step,
-			Attempt:  attempt,
-			Prompt:   brief,
-			Model:    opts.Model,
+			RepoRoot:                wtDir,
+			Step:                    step,
+			Attempt:                 attempt,
+			Prompt:                  brief,
+			Model:                   opts.Model,
+			BaseAgentPolicyResolved: baseAgentPol.resolved,
+			BaseAgentPolicyPresent:  baseAgentPol.present,
+			BaseAgentPolicy:         baseAgentPol.policy,
+			BaseAgentPolicyErr:      baseAgentPol.err,
 		})
 		timedOut := errors.Is(attemptCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 		attemptCancel()
@@ -777,6 +784,7 @@ func executeStep(
 		}
 		trace.ChangedFiles = changed
 		trace.Checks = checks
+		trace.AgentActions = resolveAttemptAgentActions(runner, resp, wtDir, checks)
 		trace.Passed = agentErr == nil && allPassed
 
 		// Re-check branch binding (including that refs/heads/<step.Branch> and worktree HEAD/tree
@@ -787,7 +795,7 @@ func executeStep(
 
 		if trace.Passed && challengerRunner != nil {
 			logProgress(opts.Progress, "latis migrate: step %s attempt %d/%d -> challenger review (%s)...", step.ID, attempt, maxAttempts, challengerRunner.Name())
-			chalRes, chalCheck := runChallengerAtCommit(ctx, opts, challengerRunner, step, attempt, baseSHA, attemptCommitSHA, checks)
+			chalRes, chalCheck := runChallengerAtCommit(ctx, opts, challengerRunner, step, attempt, baseSHA, attemptCommitSHA, checks, baseAgentPol)
 			emitter.Emit(EventChallengerResult, opts.RepoRoot, step.ID, attempt, map[string]any{
 				"runner":  chalRes.Runner,
 				"model":   chalRes.Model,
@@ -809,8 +817,12 @@ func executeStep(
 
 		if trace.Passed {
 			commitMsg := fmt.Sprintf("pqc(%s): %s", step.ID, step.Title)
-			if step.Scope == plan.ScopeRepoHardening {
+			switch step.Scope {
+			case plan.ScopeRepoHardening:
 				commitMsg = fmt.Sprintf("harden(%s): %s", step.ID, step.Title)
+			case plan.ScopeRepoAgentSec:
+				commitMsg = fmt.Sprintf("agent-sec(%s): %s", step.ID, step.Title)
+			default:
 			}
 			sha, squashErr := gitSquashOntoBasePlumbing(ctx, opts.RepoRoot, wtDir, step.Branch, baseSHA, attemptCommitSHA, attemptTreeSHA, commitMsg, opts.Getenv)
 			if squashErr != nil {
@@ -860,6 +872,7 @@ func executeStep(
 					ChangedFiles:     slices.Clone(trace.ChangedFiles),
 					Checks:           trace.Checks,
 					Challenger:       trace.Challenger,
+					AgentActions:     toReceiptAgentActions(trace.AgentActions),
 				}
 				rcpt, buildErr := BuildReceiptFromVerifyStep(stepReportForReceipt, opts.Policy, opts.LatisVersion, evalNow, manifestDigest)
 				if buildErr != nil {
@@ -919,10 +932,55 @@ func executeStep(
 	return sRep, nil
 }
 
+func resolveAttemptAgentActions(runner AgentRunner, resp AgentResponse, wtDir string, checks []CheckResult) *agentpolicy.ActionSummary {
+	if _, isBYOK := runner.(*BYOKRunner); isBYOK && resp.AgentActions != nil {
+		cp := *resp.AgentActions
+		cp.EnforcementLevel = agentpolicy.EnforcementActivelyEnforced
+		return &cp
+	}
+	if !hasRepoAgentPolicyFile(wtDir) {
+		return nil
+	}
+	level := agentpolicy.EnforcementDeclared
+	for _, chk := range checks {
+		if chk.Name == "agent-policy-diff" {
+			level = agentpolicy.EnforcementEvaluated
+			break
+		}
+	}
+	return &agentpolicy.ActionSummary{
+		EnforcementLevel: level,
+		Count:            0,
+		DeniedCount:      0,
+	}
+}
+
+func hasRepoAgentPolicyFile(repoDir string) bool {
+	if strings.TrimSpace(repoDir) == "" {
+		return false
+	}
+	info, err := os.Lstat(filepath.Join(repoDir, filepath.FromSlash(agentpolicy.DefaultRelPath)))
+	return err == nil && info != nil
+}
+
+func toReceiptAgentActions(summary *agentpolicy.ActionSummary) *receipt.AgentActionsEntry {
+	if summary == nil {
+		return nil
+	}
+	return &receipt.AgentActionsEntry{
+		EnforcementLevel: string(summary.EnforcementLevel),
+		Digest:           summary.Digest,
+		Count:            summary.Count,
+		DeniedCount:      summary.DeniedCount,
+	}
+}
+
 func installGateBranchForPack(pack model.PackID) string {
 	switch pack {
 	case model.PackHardening:
 		return "harden/install-gate"
+	case model.PackAgentSec:
+		return "agent-sec/install-gate"
 	case model.PackAll:
 		return "security/install-gate"
 	default:
@@ -934,6 +992,8 @@ func installGateCommitTitle(pack model.PackID) string {
 	switch pack {
 	case model.PackHardening:
 		return "ci: install Latis hardening downgrade gate"
+	case model.PackAgentSec:
+		return "ci: install Latis agent security downgrade gate"
 	case model.PackAll:
 		return "ci: install Latis PQC & hardening downgrade gate"
 	default:
@@ -977,7 +1037,10 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 		return fmt.Errorf("create worktree for %s: %w", gateBranch, addErr)
 	}
 
-	written, err := adapters.InitForPack(wtDir, "github-actions", string(pack))
+	written, err := adapters.InitWithOptions(wtDir, "github-actions", adapters.InitOptions{
+		Pack:           string(pack),
+		ReleaseVersion: opts.GateReleaseVersion,
+	})
 	if err != nil {
 		gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
 		gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, gateBranch, priorSHA)
@@ -1017,13 +1080,13 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 		return fmt.Errorf("resolve installed gate commit SHA: %w", revErr)
 	}
 	gateDiffPol := opts.Policy
-	if gateDiffPol.EffectivePack().Includes(model.PackHardening) {
-		gateDiffPol.Pack = model.PackAll
-	} else {
-		gateDiffPol.Pack = model.PackPQC
+	gateDiffPol.Pack = opts.Policy.EffectivePack()
+	gateDiffPol.ExtraPacks = slices.Clone(opts.Policy.ExtraPacks)
+	if !gateDiffPol.IncludesPack(model.PackPQC) {
+		gateDiffPol.ExtraPacks = append(gateDiffPol.ExtraPacks, model.PackPQC)
 	}
 	var gatePreCompat map[model.Fingerprint]bool
-	if pack == model.PackHardening {
+	if pack == model.PackHardening || pack == model.PackAgentSec {
 		gatePreCompat = baseCompatFingerprints(ctx, wtDir, gateBaseSHA, gateDiffPol)
 	}
 	diffChk := checkDiffGateAtCommit(ctx, wtDir, gateBaseSHA, gateCommitSHA, gateDiffPol, gatePreCompat, time.Now().UTC())
@@ -1034,7 +1097,7 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 	}
 	if opts.OpenPRs {
 		gateStepID := "install-gate"
-		if pack == model.PackHardening || pack == model.PackAll {
+		if pack == model.PackHardening || pack == model.PackAgentSec || pack == model.PackAll {
 			gateStepID = "install-gate:" + string(pack)
 		}
 		var existingGatePR ExistingPR
@@ -1081,15 +1144,28 @@ func inferPlanPack(p *plan.Plan) model.PackID {
 	if p.Pack != "" {
 		return p.Pack
 	}
-	var needPQC, needHardening bool
+	var needPQC, needHardening, needAgentSec bool
 	for _, s := range p.Steps {
-		sPQC, sHard := stepRequiredPacks(s)
+		sPQC, sHard, sAgent := stepRequiredPacks(s)
 		needPQC = needPQC || sPQC
 		needHardening = needHardening || sHard
+		needAgentSec = needAgentSec || sAgent
+	}
+	count := 0
+	if needPQC {
+		count++
+	}
+	if needHardening {
+		count++
+	}
+	if needAgentSec {
+		count++
 	}
 	switch {
-	case needPQC && needHardening:
+	case count > 1:
 		return model.PackAll
+	case needAgentSec:
+		return model.PackAgentSec
 	case needHardening:
 		return model.PackHardening
 	case needPQC:
@@ -1125,7 +1201,7 @@ func logProgress(w io.Writer, format string, args ...any) {
 
 func shouldResetWorktreeForRetry(checks []CheckResult) bool {
 	for _, chk := range checks {
-		if !chk.Passed && (chk.Name == "step-scope" || chk.Name == "masking-exemption-guard" || chk.Name == "spec-anti-drift") {
+		if !chk.Passed && (chk.Name == "step-scope" || chk.Name == "masking-exemption-guard" || chk.Name == "spec-anti-drift" || chk.Name == "agent-policy-diff") {
 			return true
 		}
 	}

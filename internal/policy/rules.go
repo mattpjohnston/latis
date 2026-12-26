@@ -21,6 +21,13 @@ const (
 	RuleHardeningAPISchema      model.RuleID = "LATIS-HARD-003"
 	RuleHardeningExposureDrift  model.RuleID = "LATIS-HARD-004"
 	RuleGateHardeningRegression model.RuleID = "LATIS-GATE-004"
+	RuleAgentSecRemoteTransport model.RuleID = "LATIS-AGENT-001"
+	RuleAgentSecSecretInConfig  model.RuleID = "LATIS-AGENT-002" //nolint:gosec // 2026-12-26: G101 false positive on canonical rule ID constant name, not a credential
+	RuleAgentSecUnsafeSandbox   model.RuleID = "LATIS-AGENT-003"
+	RuleAgentSecPathScope       model.RuleID = "LATIS-AGENT-004"
+	RuleAgentSecCITrigger       model.RuleID = "LATIS-AGENT-005"
+	RuleAgentSecPolicyInvalid   model.RuleID = "LATIS-AGENT-006"
+	RuleGateAgentSecRegression  model.RuleID = "LATIS-GATE-005"
 )
 
 var canonicalRules = []model.RuleMeta{
@@ -160,6 +167,62 @@ var canonicalRules = []model.RuleMeta{
 		FullDescription:  "Comparing base vs head posture shows WAF/rate-limiting, strict mTLS/identity auth, or API schema enforcement was removed or a new hardening violation was introduced.",
 		DefaultSeverity:  model.SeverityError,
 	},
+	{
+		ID:               RuleAgentSecRemoteTransport,
+		Pack:             model.PackAgentSec,
+		Name:             "InsecureAgentRemoteTransport",
+		ShortDescription: "MCP or coding-agent remote server uses unencrypted or untrusted transport",
+		FullDescription:  "Remote MCP and coding-agent tool endpoints must enforce HTTPS/TLS transport and avoid plaintext HTTP, ws://, or disabled TLS certificate verification.",
+		DefaultSeverity:  model.SeverityError,
+	},
+	{
+		ID:               RuleAgentSecSecretInConfig,
+		Pack:             model.PackAgentSec,
+		Name:             "PlaintextSecretInAgentConfig",
+		ShortDescription: "Coding-agent or MCP configuration embeds hardcoded credentials or inline tokens",
+		FullDescription:  "Agent and MCP configuration files committed to repositories must reference secret-store or environment bindings rather than embedding literal API keys, bearer tokens, or passwords.",
+		DefaultSeverity:  model.SeverityError,
+	},
+	{
+		ID:               RuleAgentSecUnsafeSandbox,
+		Pack:             model.PackAgentSec,
+		Name:             "UnsafeAgentSandboxOrAutoApprove",
+		ShortDescription: "Coding-agent configuration disables sandboxing or enables unrestricted shell/tool execution",
+		FullDescription:  "Coding-agent and MCP configurations must keep filesystem/process sandboxing enabled and avoid bypass flags, wildcard command auto-approval, or privileged host mounts.",
+		DefaultSeverity:  model.SeverityError,
+	},
+	{
+		ID:               RuleAgentSecPathScope,
+		Pack:             model.PackAgentSec,
+		Name:             "ExcessiveAgentPathOrWorkspaceScope",
+		ShortDescription: "Coding-agent or MCP filesystem tool is granted traversal, root, or sensitive host path access",
+		FullDescription:  "Filesystem and workspace roots exposed to coding agents or MCP servers must remain confined to explicit repository scopes without parent traversal, home-directory secrets, or host root paths.",
+		DefaultSeverity:  model.SeverityError,
+	},
+	{
+		ID:               RuleAgentSecCITrigger,
+		Pack:             model.PackAgentSec,
+		Name:             "UntrustedAgentCITriggerOrPermissions",
+		ShortDescription: "CI workflow runs coding-agent or privileged automation on untrusted triggers or excessive permissions",
+		FullDescription:  "CI workflows invoking coding agents or repository mutations must restrict untrusted pull_request_target/comment triggers, pin actions, and scope GITHUB_TOKEN permissions to least privilege.",
+		DefaultSeverity:  model.SeverityError,
+	},
+	{
+		ID:               RuleAgentSecPolicyInvalid,
+		Pack:             model.PackAgentSec,
+		Name:             "InvalidOrOverbroadAgentPolicy",
+		ShortDescription: "Repository .latis/agent-policy.json fails strict schema validation or grants unrestricted write scope",
+		FullDescription:  "Declared .latis/agent-policy.json specifications must parse under strict duplicate-key and schema validation with bounded tool allowlists and confined repository-relative write globs.",
+		DefaultSeverity:  model.SeverityError,
+	},
+	{
+		ID:               RuleGateAgentSecRegression,
+		Pack:             model.PackAgentSec,
+		Name:             "AgentSecurityPostureRegression",
+		ShortDescription: "Pull request introduces an agent-security violation or expands .latis/agent-policy.json authority",
+		FullDescription:  "Comparing base vs head posture shows a new coding-agent, MCP, or CI security violation was introduced, an inline exemption was added without base approval, or .latis/agent-policy.json expanded permitted agent actions.",
+		DefaultSeverity:  model.SeverityError,
+	},
 }
 
 // Rules returns a copy of the canonical rule registry used by SARIF output and docs.
@@ -167,4 +230,20 @@ func Rules() []model.RuleMeta {
 	out := make([]model.RuleMeta, len(canonicalRules))
 	copy(out, canonicalRules)
 	return out
+}
+
+// IsAgentSecRule reports whether id belongs to the agent-sec rule pack.
+func IsAgentSecRule(id model.RuleID) bool {
+	switch id {
+	case RuleAgentSecRemoteTransport,
+		RuleAgentSecSecretInConfig,
+		RuleAgentSecUnsafeSandbox,
+		RuleAgentSecPathScope,
+		RuleAgentSecCITrigger,
+		RuleAgentSecPolicyInvalid,
+		RuleGateAgentSecRegression:
+		return true
+	default:
+		return false
+	}
 }

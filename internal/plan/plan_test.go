@@ -389,3 +389,81 @@ func TestBuildPQCBackwardCompatibilityMarkdownAndJSON(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildAgentSecWave1ClassificationAndMarkdown(t *testing.T) {
+	scan := &model.ScanResult{
+		Repo:   "acme-agent",
+		Policy: string(policy.ProfileNSAHybrid2026),
+		Pack:   model.PackAgentSec,
+		ActiveFindings: []model.Finding{
+			{RuleID: policy.RuleAgentSecRemoteTransport, File: ".mcp.json", Line: 4, Severity: model.SeverityError, Message: "http:// remote MCP transport"},
+			{RuleID: policy.RuleAgentSecSecretInConfig, File: ".mcp.json", Line: 8, Severity: model.SeverityError, Message: "inline bearer token"},
+			{RuleID: policy.RuleAgentSecUnsafeSandbox, File: ".claude/settings.json", Line: 3, Severity: model.SeverityError, Message: "sandbox disabled"},
+			{RuleID: policy.RuleAgentSecPathScope, File: ".mcp.json", Line: 12, Severity: model.SeverityError, Message: "root path / granted"},
+			{RuleID: policy.RuleAgentSecCITrigger, File: ".github/workflows/agent.yml", Line: 6, Severity: model.SeverityError, Message: "pull_request_target checkout"},
+			{RuleID: policy.RuleAgentSecPolicyInvalid, File: ".latis/agent-policy.json", Line: 1, Severity: model.SeverityError, Message: "invalid write_globs"},
+			{RuleID: policy.RuleGateAgentSecRegression, File: ".latis/agent-policy.json", Line: 2, Severity: model.SeverityError, Message: "policy authority expanded"},
+		},
+	}
+
+	p := plan.Build(scan, "main")
+	if p.Pack != model.PackAgentSec || p.TotalSteps != 1 || p.TotalFindings != 7 {
+		t.Fatalf("unexpected agent-sec plan summary: pack=%q steps=%d findings=%d", p.Pack, p.TotalSteps, p.TotalFindings)
+	}
+
+	step := p.Steps[0]
+	if step.ID != "w1-agent-sec" || step.Wave != 1 || step.Scope != plan.ScopeRepoAgentSec {
+		t.Fatalf("unexpected agent-sec step metadata: %+v", step)
+	}
+	if step.Branch != "agent-sec/w1-agent-boundaries" || step.BaseBranch != "main" || len(step.DependsOn) != 0 {
+		t.Fatalf("unexpected agent-sec branch/deps: %+v", step)
+	}
+	wantVerify := []string{
+		"latis diff . --range main..HEAD --pack agent-sec",
+		"latis scan . --pack agent-sec --fail-on-error",
+	}
+	if !slices.Equal(step.VerifyCmds, wantVerify) {
+		t.Fatalf("unexpected agent-sec verify cmds: got %v, want %v", step.VerifyCmds, wantVerify)
+	}
+
+	md := plan.RenderMarkdown(p)
+	for _, want := range []string{
+		"# Latis Agent Security Remediation Plan",
+		"- Policy: `nsa-hybrid-2026`\n- Pack: `agent-sec`\n- Base branch: `main`",
+		"## Wave 1: Harden coding-agent, MCP, and CI workflow security boundaries (`w1-agent-sec`)",
+		"- Scope: `repo-agent-sec`",
+		"- Branch: `agent-sec/w1-agent-boundaries` (base: `main`)",
+		"`latis diff . --range main..HEAD --pack agent-sec`",
+		"`latis scan . --pack agent-sec --fail-on-error`",
+	} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("agent-sec markdown missing %q:\n%s", want, md)
+		}
+	}
+
+	// Under PackAll, w1-agent-sec verifies with --pack all --fail-on-compat and preserves PackAll title.
+	allScan := &model.ScanResult{
+		Repo:   "acme-all",
+		Policy: string(policy.ProfileNSAHybrid2026),
+		Pack:   model.PackAll,
+		ActiveFindings: []model.Finding{
+			{RuleID: policy.RuleAgentSecRemoteTransport, File: ".mcp.json", Line: 4, Severity: model.SeverityError, Message: "http:// remote MCP"},
+			{RuleID: policy.RuleTLSKEX, File: "nginx/site.conf", Line: 5, Severity: model.SeverityError, Message: "prime256v1"},
+		},
+	}
+	allPlan := plan.Build(allScan, "main")
+	if allPlan.TotalSteps != 2 || allPlan.Steps[0].ID != "w1-agent-sec" {
+		t.Fatalf("expected w1-agent-sec in Wave 1 under PackAll, got %+v", allPlan.Steps)
+	}
+	wantAllVerify := []string{
+		"latis diff . --range main..HEAD --pack all --fail-on-compat",
+		"latis scan . --pack all --fail-on-error",
+	}
+	if !slices.Equal(allPlan.Steps[0].VerifyCmds, wantAllVerify) {
+		t.Fatalf("unexpected w1-agent-sec verify cmds under PackAll: %v", allPlan.Steps[0].VerifyCmds)
+	}
+	allMD := plan.RenderMarkdown(allPlan)
+	if !strings.Contains(allMD, "# Latis PQC & Hardening Remediation Plan") {
+		t.Fatalf("expected existing PackAll title preserved:\n%s", allMD)
+	}
+}

@@ -196,7 +196,7 @@ func emitCLIErrorEvent(emitter *migrate.EventEmitter, scope string, err error) {
 func runVerifyStep(ctx context.Context, args []string) (int, error) {
 	fs := flag.NewFlagSet("verify-step", flag.ContinueOnError)
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
-	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | all)")
+	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | agent-sec | all)")
 	planPath := fs.String("plan", "", "optional JSON plan from `latis plan`")
 	stepID := fs.String("step", "", "step ID in --plan (or live plan)")
 	baseRef := fs.String("base", "", "base git ref or commit SHA (default: step.BaseBranch or main)")
@@ -297,7 +297,7 @@ func runMCP(args []string) (int, error) {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	repo := fs.String("repo", ".", "repository root to confine MCP tool calls")
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "default policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
-	packName := fs.String("pack", string(model.PackPQC), "default rule pack (pqc | hardening | all)")
+	packName := fs.String("pack", string(model.PackPQC), "default rule pack (pqc | hardening | agent-sec | all)")
 	allowExec := fs.Bool("allow-exec", false, "permit callers to opt into executing repository verify commands in latis_verify_step")
 	maxReqBytes := fs.Int("max-request-bytes", mcp.DefaultMaxRequestBytes, "maximum incoming JSON-RPC request line size in bytes")
 

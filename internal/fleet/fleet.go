@@ -59,7 +59,9 @@ var (
 
 func installGateStepIDForPack(pack model.PackID) string {
 	switch effectivePack(pack) {
-	case model.PackHardening, model.PackAll:
+	case model.PackPQC:
+		return installGateStepID
+	case model.PackHardening, model.PackAgentSec, model.PackAll:
 		return installGateStepID + ":" + string(effectivePack(pack))
 	default:
 		return installGateStepID
@@ -72,8 +74,12 @@ func installGatePRKey(repoID string, pack model.PackID) string {
 
 func installGateBranchForPack(pack model.PackID) string {
 	switch effectivePack(pack) {
+	case model.PackPQC:
+		return "pqc/install-gate"
 	case model.PackHardening:
 		return "harden/install-gate"
+	case model.PackAgentSec:
+		return "agent-sec/install-gate"
 	case model.PackAll:
 		return "security/install-gate"
 	default:
@@ -946,7 +952,7 @@ func canSkipRepoForRun(ctx context.Context, ckpt *Checkpoint, tgt RepoTarget, cu
 			wantGateBranch := installGateBranchForPack(wantPack)
 			prevGate, ok := ckpt.PRs[gateKey]
 			if !ok ||
-				!trackedGateSatisfied(ctx, tgt.Path, tgt.BaseBranch, tgt.Policy, wantPack, wantGateBranch, curKey.HeadSHA, opts.OpenPRs, hasOrigin, prevGate) ||
+				!trackedGateSatisfied(ctx, tgt.Path, tgt.BaseBranch, tgt.Policy, wantPack, wantGateBranch, opts.GateReleaseVersion, curKey.HeadSHA, opts.OpenPRs, hasOrigin, prevGate) ||
 				!trackedPRMatchesInputs(ctx, tgt.Path, prevGate, tgt.BaseBranch, curMigKey) {
 				return false
 			}
@@ -1006,6 +1012,10 @@ func trackedPRMatchesInputs(ctx context.Context, repoRoot string, pr TrackedPR, 
 	return true
 }
 
+func normalizeGateReleaseVersion(raw string) string {
+	return strings.TrimPrefix(strings.TrimSpace(raw), "v")
+}
+
 func trackedGateSatisfied(
 	ctx context.Context,
 	repoRoot string,
@@ -1013,6 +1023,7 @@ func trackedGateSatisfied(
 	policyName string,
 	wantPack model.PackID,
 	wantGateBranch string,
+	wantGateReleaseVersion string,
 	headSHA string,
 	openPRs bool,
 	hasOrigin bool,
@@ -1021,6 +1032,7 @@ func trackedGateSatisfied(
 	if (prevGate.RepoPath != "" && prevGate.RepoPath != repoRoot) ||
 		prevGate.Branch != wantGateBranch ||
 		prevGate.BaseBranch != baseBranch ||
+		normalizeGateReleaseVersion(prevGate.GateReleaseVersion) != normalizeGateReleaseVersion(wantGateReleaseVersion) ||
 		!trackedPRMatchesContext(prevGate, policyName, wantPack, headSHA) ||
 		prevGate.Status == PRStatusClosed ||
 		(openPRs && (prevGate.Status == PRStatusLocalBranch || strings.TrimSpace(prevGate.PendingUpdateSHA) != "")) ||
@@ -2011,7 +2023,7 @@ func executeBudgetedRepoMigration(
 		if prevGate, ok := ckpt.PRs[gateKey]; ok {
 			gateEligible := resumed || (prevGate.Status == PRStatusOpened && strings.TrimSpace(prevGate.PRURL) != "")
 			if gateEligible &&
-				trackedGateSatisfied(ctx, tgt.Path, tgt.BaseBranch, tgt.Policy, wantPack, wantGateBranch, headSHA, opts.OpenPRs, hasOrigin, prevGate) &&
+				trackedGateSatisfied(ctx, tgt.Path, tgt.BaseBranch, tgt.Policy, wantPack, wantGateBranch, opts.GateReleaseVersion, headSHA, opts.OpenPRs, hasOrigin, prevGate) &&
 				trackedPRMatchesInputs(ctx, tgt.Path, prevGate, tgt.BaseBranch, curMigKey) {
 				gateHandled = true
 			}
@@ -2078,7 +2090,7 @@ func executeBudgetedRepoMigration(
 				}
 				gateInputs := curMigKey
 				reserved, perr := persistPendingPushedPR(
-					hookCtx, ckpt, absStateDir, tgt, wantPack, headSHA,
+					hookCtx, ckpt, absStateDir, tgt, wantPack, normalizeGateReleaseVersion(opts.GateReleaseVersion), headSHA,
 					installGateStepIDForPack(wantPack), 0,
 					info.Branch, info.BaseBranch, info.CommitSHA, info.PushedCommitSHA,
 					info.VerifiedTreeSHA, "", info.OriginRemoteURL, &gateInputs, nowFn,
@@ -2096,20 +2108,21 @@ func executeBudgetedRepoMigration(
 		}
 		logFleetProgress(opts.Progress, "latis fleet: [%s] installing downgrade gate (%s, pack=%s)", tgt.ID, wantGateBranch, wantPack)
 		gateRep, gateErr := migrate.Run(ctx, migrate.Options{
-			RepoRoot:        tgt.Path,
-			Policy:          pol,
-			BaseBranch:      tgt.BaseBranch,
-			OpenPRs:         opts.OpenPRs && !gateUpdateInPlace,
-			ExistingOpenPRs: existingGatePRs,
-			BeforePRCreate:  gateBeforePRCreate,
-			InstallGate:     true,
-			InstallGateOnly: true,
-			Progress:        opts.Progress,
-			Emitter:         emitter,
-			Nested:          true,
-			RunID:           opts.RunID,
-			LookPath:        opts.LookPath,
-			Getenv:          opts.Getenv,
+			RepoRoot:           tgt.Path,
+			Policy:             pol,
+			BaseBranch:         tgt.BaseBranch,
+			OpenPRs:            opts.OpenPRs && !gateUpdateInPlace,
+			ExistingOpenPRs:    existingGatePRs,
+			BeforePRCreate:     gateBeforePRCreate,
+			InstallGate:        true,
+			InstallGateOnly:    true,
+			GateReleaseVersion: opts.GateReleaseVersion,
+			Progress:           opts.Progress,
+			Emitter:            emitter,
+			Nested:             true,
+			RunID:              opts.RunID,
+			LookPath:           opts.LookPath,
+			Getenv:             opts.Getenv,
 		})
 		if !touchedRepo {
 			ckpt.Usage.ReposMigrated++
@@ -2267,6 +2280,7 @@ func executeBudgetedRepoMigration(
 				RepoPath:              tgt.Path,
 				Policy:                tgt.Policy,
 				Pack:                  wantPack,
+				GateReleaseVersion:    normalizeGateReleaseVersion(opts.GateReleaseVersion),
 				BaseCommitSHA:         headSHA,
 				StepID:                installGateStepIDForPack(wantPack),
 				Wave:                  0,
@@ -2402,7 +2416,7 @@ func executeBudgetedRepoMigration(
 				}
 				stepInputs := curMigKey
 				reserved, perr := persistPendingPushedPR(
-					hookCtx, ckpt, absStateDir, tgt, wantPack, headSHA,
+					hookCtx, ckpt, absStateDir, tgt, wantPack, "", headSHA,
 					info.StepID, info.Wave,
 					info.Branch, info.BaseBranch, info.CommitSHA, info.PushedCommitSHA,
 					info.VerifiedTreeSHA, stepDigests[info.StepID], info.OriginRemoteURL, &stepInputs, nowFn,
@@ -3610,6 +3624,7 @@ func persistPendingPushedPR(
 	absStateDir string,
 	tgt RepoTarget,
 	wantPack model.PackID,
+	gateReleaseVersion string,
 	headSHA string,
 	stepID string,
 	wave int,
@@ -3709,6 +3724,7 @@ func persistPendingPushedPR(
 		RepoPath:              tgt.Path,
 		Policy:                tgt.Policy,
 		Pack:                  wantPack,
+		GateReleaseVersion:    gateReleaseVersion,
 		BaseCommitSHA:         headSHA,
 		StepID:                stepID,
 		Wave:                  wave,

@@ -32,3 +32,8 @@ proof_7c	property	unsat	internal/probe/exposure.go	internal/probe/exposure_test.
 ctx_8b_receipt_witness	context	sat	internal/receipt/verify.go	internal/receipt/receipt_test.go
 proof_8b_receipt_acceptance	property	unsat	internal/receipt/verify.go	internal/receipt/receipt_test.go
 proof_8b_antidrift_monotonicity	property	unsat	internal/receipt/antidrift.go	internal/receipt/receipt_test.go
+ctx_8a_pack_agentsec_witness	context	sat	internal/model/types.go	internal/policy/agent_sec_test.go
+proof_8a_pack_semilattice	property	unsat	internal/model/types.go	internal/policy/agent_sec_test.go
+ctx_8c_agent_policy_witness	context	sat	internal/agentpolicy/decision.go	internal/agentpolicy/differential_test.go
+proof_8c_agent_policy_fail_closed	property	unsat	internal/agentpolicy/decision.go	internal/agentpolicy/differential_test.go
+proof_8c_non_expansion_soundness	property	unsat	internal/agentpolicy/diff.go	internal/agentpolicy/agentpolicy_test.go

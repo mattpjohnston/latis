@@ -3080,3 +3080,404 @@
 (echo "OBLIGATION:proof_8b_antidrift_monotonicity")
 (check-sat)
 (pop)
+
+; =============================================================================
+; THEOREM 8a: 4-Pack Semilattice & Agent-Sec Pack Isolation
+; Source: internal/model/types.go (PackID, PackAgentSec, Includes),
+;         internal/policy/policy.go (ParsePack, EffectivePack, AuditScopeKey)
+; =============================================================================
+
+(declare-datatype PackID4 (
+  (pack4_unset)
+  (pack4_pqc)
+  (pack4_hardening)
+  (pack4_agent_sec)
+  (pack4_all)
+))
+
+(define-fun pack4_effective ((p PackID4)) PackID4
+  (ite (= p pack4_unset) pack4_pqc p))
+
+(define-fun pack4_is_atomic ((t PackID4)) Bool
+  (or (= t pack4_pqc)
+      (= t pack4_hardening)
+      (= t pack4_agent_sec)))
+
+(define-fun pack4_includes ((p PackID4) (target PackID4)) Bool
+  (let ((ep (pack4_effective p)))
+    (and (not (= target pack4_unset))
+         (or (= ep pack4_all)
+             (= ep target)))))
+
+(define-fun pack4_union ((a PackID4) (b PackID4)) PackID4
+  (let ((ea (pack4_effective a))
+        (eb (pack4_effective b)))
+    (ite (or (= ea pack4_all) (= eb pack4_all) (not (= ea eb)))
+         pack4_all
+         ea)))
+
+(define-fun pack4_leq ((x PackID4) (y PackID4)) Bool
+  (and (=> (pack4_includes x pack4_pqc) (pack4_includes y pack4_pqc))
+       (=> (pack4_includes x pack4_hardening) (pack4_includes y pack4_hardening))
+       (=> (pack4_includes x pack4_agent_sec) (pack4_includes y pack4_agent_sec))))
+
+; Context 8a: Reachability witness where pack4_all includes all 3 atomic packs
+;             and pack4_agent_sec strictly excludes pack4_pqc and pack4_hardening.
+(push)
+(assert (and
+  (pack4_includes pack4_all pack4_pqc)
+  (pack4_includes pack4_all pack4_hardening)
+  (pack4_includes pack4_all pack4_agent_sec)
+  (pack4_includes pack4_agent_sec pack4_agent_sec)
+  (not (pack4_includes pack4_agent_sec pack4_pqc))
+  (not (pack4_includes pack4_agent_sec pack4_hardening))
+  (not (pack4_includes pack4_agent_sec pack4_all))
+  (not (pack4_includes pack4_pqc pack4_agent_sec))
+  (not (pack4_includes pack4_hardening pack4_agent_sec))))
+(echo "OBLIGATION:ctx_8a_pack_agentsec_witness")
+(check-sat)
+(pop)
+
+; Proof 8a: 4-Pack Resolution (pack4_unset -> pack4_pqc), Join-Semilattice Laws,
+;           Atomic Least-Upper-Bound Homomorphism, and Strict Agent-Sec Pack Isolation.
+(push)
+(declare-const p8a_a PackID4)
+(declare-const p8a_b PackID4)
+(declare-const p8a_c PackID4)
+(declare-const p8a_u PackID4)
+(declare-const p8a_target PackID4)
+(declare-const p8a_pqc_fires Bool)
+(declare-const p8a_hard_fires Bool)
+(declare-const p8a_agent_fires Bool)
+
+(define-fun p8a_pqc_enabled ((p PackID4)) Bool
+  (and (pack4_includes p pack4_pqc) p8a_pqc_fires))
+
+(define-fun p8a_hard_enabled ((p PackID4)) Bool
+  (and (pack4_includes p pack4_hardening) p8a_hard_fires))
+
+(define-fun p8a_agent_enabled ((p PackID4)) Bool
+  (and (pack4_includes p pack4_agent_sec) p8a_agent_fires))
+
+(assert (not
+  (and
+    ; 1. pack4_unset resolves identically to pack4_pqc across effective, includes, and union.
+    (= (pack4_effective pack4_unset) pack4_pqc)
+    (= (pack4_includes pack4_unset p8a_target) (pack4_includes pack4_pqc p8a_target))
+    (= (pack4_union pack4_unset p8a_a) (pack4_union pack4_pqc p8a_a))
+    (not (pack4_includes p8a_a pack4_unset))
+    ; 2. Join-semilattice laws: commutativity, associativity, idempotence on effective packs,
+    ;    and pack4_all absorbing top element.
+    (= (pack4_union p8a_a p8a_b) (pack4_union p8a_b p8a_a))
+    (= (pack4_union (pack4_union p8a_a p8a_b) p8a_c)
+       (pack4_union p8a_a (pack4_union p8a_b p8a_c)))
+    (= (pack4_union p8a_a p8a_a) (pack4_effective p8a_a))
+    (= (pack4_union pack4_all p8a_a) pack4_all)
+    (= (pack4_union p8a_a pack4_all) pack4_all)
+    ; 3. Atomic homomorphism & universal least-upper-bound law under atomic pack inclusion:
+    ;    every atomic pack included by either operand is preserved by pack4_union, same-pack
+    ;    joins are exact, and pack4_union(a, b) <= u iff a <= u and b <= u.
+    (=> (pack4_is_atomic p8a_target)
+        (=> (or (pack4_includes p8a_a p8a_target) (pack4_includes p8a_b p8a_target))
+            (pack4_includes (pack4_union p8a_a p8a_b) p8a_target)))
+    (=> (and (pack4_is_atomic p8a_target) (= (pack4_effective p8a_a) (pack4_effective p8a_b)))
+        (= (pack4_includes (pack4_union p8a_a p8a_b) p8a_target)
+           (or (pack4_includes p8a_a p8a_target) (pack4_includes p8a_b p8a_target))))
+    (= (pack4_leq (pack4_union p8a_a p8a_b) p8a_u)
+       (and (pack4_leq p8a_a p8a_u) (pack4_leq p8a_b p8a_u)))
+    (= (pack4_includes p8a_a pack4_all)
+       (and (pack4_includes p8a_a pack4_pqc)
+            (pack4_includes p8a_a pack4_hardening)
+            (pack4_includes p8a_a pack4_agent_sec)))
+    ; 4. 3-way partition completeness under pack4_all and strict isolation of pack4_agent_sec
+    ;    from pack4_pqc, pack4_unset, and pack4_hardening.
+    (= (p8a_pqc_enabled pack4_all)
+       (or (p8a_pqc_enabled pack4_pqc)
+           (p8a_pqc_enabled pack4_hardening)
+           (p8a_pqc_enabled pack4_agent_sec)))
+    (= (p8a_hard_enabled pack4_all)
+       (or (p8a_hard_enabled pack4_pqc)
+           (p8a_hard_enabled pack4_hardening)
+           (p8a_hard_enabled pack4_agent_sec)))
+    (= (p8a_agent_enabled pack4_all)
+       (or (p8a_agent_enabled pack4_pqc)
+           (p8a_agent_enabled pack4_hardening)
+           (p8a_agent_enabled pack4_agent_sec)))
+    (not (p8a_agent_enabled pack4_unset))
+    (not (p8a_agent_enabled pack4_pqc))
+    (not (p8a_agent_enabled pack4_hardening))
+    (not (p8a_pqc_enabled pack4_agent_sec))
+    (not (p8a_hard_enabled pack4_agent_sec))
+    (not (p8a_hard_enabled pack4_unset))
+    (not (p8a_hard_enabled pack4_pqc))
+    (not (p8a_pqc_enabled pack4_hardening)))))
+(echo "OBLIGATION:proof_8a_pack_semilattice")
+(check-sat)
+(pop)
+
+; BEGIN GENERATED: proof_8c
+; =============================================================================
+; THEOREM 8c: Agent Policy Fail-Closed Evaluation & Semantic Non-Expansion
+; Source: internal/agentpolicy/decision.go (decisionRuleTable, Evaluate),
+;         internal/agentpolicy/diff.go (ComparePolicies)
+; =============================================================================
+
+(declare-datatype APTool (
+  (ap_tool_read_file)
+  (ap_tool_list_files)
+  (ap_tool_edit_file)
+  (ap_tool_write_file)
+  (ap_tool_delete_file)
+  (ap_tool_shell_exec)
+  (ap_tool_unknown)
+))
+
+(declare-datatype APReason (
+  (ap_r_invalid_policy)
+  (ap_r_unknown_tool)
+  (ap_r_max_tool_calls_exceeded)
+  (ap_r_read_only)
+  (ap_r_tool_denied)
+  (ap_r_tool_not_allowed)
+  (ap_r_invalid_path)
+  (ap_r_outside_write_scope)
+  (ap_r_max_file_bytes_exceeded)
+  (ap_r_approval_required)
+  (ap_r_allowed)
+))
+
+(define-fun ap_is_known_tool ((t APTool)) Bool
+  (not (= t ap_tool_unknown)))
+
+(define-fun ap_is_mutating_tool ((t APTool)) Bool
+  (or
+      (= t ap_tool_edit_file)
+      (= t ap_tool_write_file)
+      (= t ap_tool_delete_file)
+      (= t ap_tool_shell_exec)))
+
+(define-fun ap_is_file_mutating_tool ((t APTool)) Bool
+  (or
+      (= t ap_tool_edit_file)
+      (= t ap_tool_write_file)
+      (= t ap_tool_delete_file)))
+
+(define-fun ap_is_path_bearing ((t APTool) (has_target_path Bool)) Bool
+  (or
+      (= t ap_tool_read_file)
+      (= t ap_tool_edit_file)
+      (= t ap_tool_write_file)
+      (= t ap_tool_delete_file)
+      (and (= t ap_tool_list_files) has_target_path)))
+
+(define-fun ap_effective_max_bytes ((raw Int)) Int
+  (ite (= raw 0) 262144 raw))
+
+(define-fun ap_effective_max_calls ((raw Int)) Int
+  (ite (= raw 0) 64 raw))
+
+(define-fun ap_eval_reason
+  ((policy_valid Bool)
+   (read_only Bool)
+   (has_allowlist Bool)
+   (tool_allowed Bool)
+   (tool_denied Bool)
+   (in_write_scope Bool)
+   (approval_required Bool)
+   (max_file_bytes Int)
+   (max_tool_calls Int)
+   (tool APTool)
+   (has_target_path Bool)
+   (path_valid Bool)
+   (file_bytes Int)
+   (call_index Int)
+   (approved Bool)) APReason
+  (let ((eff_max_bytes (ap_effective_max_bytes max_file_bytes))
+        (eff_max_calls (ap_effective_max_calls max_tool_calls)))
+    (ite (not policy_valid) ap_r_invalid_policy
+    (ite (not (ap_is_known_tool tool)) ap_r_unknown_tool
+    (ite (or (<= call_index 0) (> call_index eff_max_calls)) ap_r_max_tool_calls_exceeded
+    (ite (and read_only (ap_is_mutating_tool tool)) ap_r_read_only
+    (ite tool_denied ap_r_tool_denied
+    (ite (and has_allowlist (not tool_allowed)) ap_r_tool_not_allowed
+    (ite (and (ap_is_path_bearing tool has_target_path) (not path_valid)) ap_r_invalid_path
+    (ite (and (ap_is_file_mutating_tool tool) (not in_write_scope)) ap_r_outside_write_scope
+    (ite (or (< file_bytes 0) (> file_bytes eff_max_bytes)) ap_r_max_file_bytes_exceeded
+    (ite (and approval_required (not approved)) ap_r_approval_required
+    ap_r_allowed))))))))))))
+
+(define-fun ap_allows
+  ((policy_valid Bool)
+   (read_only Bool)
+   (has_allowlist Bool)
+   (tool_allowed Bool)
+   (tool_denied Bool)
+   (in_write_scope Bool)
+   (approval_required Bool)
+   (max_file_bytes Int)
+   (max_tool_calls Int)
+   (tool APTool)
+   (has_target_path Bool)
+   (path_valid Bool)
+   (file_bytes Int)
+   (call_index Int)
+   (approved Bool)) Bool
+  (= (ap_eval_reason policy_valid read_only has_allowlist tool_allowed tool_denied
+                     in_write_scope approval_required max_file_bytes max_tool_calls
+                     tool has_target_path path_valid file_bytes call_index approved)
+     ap_r_allowed))
+
+(define-fun ap_tool_enabled
+  ((read_only Bool)
+   (has_allowlist Bool)
+   (tool_allowed Bool)
+   (tool_denied Bool)
+   (tool APTool)) Bool
+  (and (ap_is_known_tool tool)
+       (not (and read_only (ap_is_mutating_tool tool)))
+       (not tool_denied)
+       (or (not has_allowlist) tool_allowed)))
+
+; Context 8c: Reachability witness confirming allowed and denied paths are non-vacuous.
+(push)
+(assert (and
+  (ap_allows true true false false false false false 0 0 ap_tool_read_file true true 1024 1 false)
+  (ap_allows true false true true false true true 0 0 ap_tool_write_file true true 1024 1 true)
+  (ap_allows true true false false false false false 0 0 ap_tool_list_files false false 0 1 false)
+  (= (ap_eval_reason true false true true true true false 0 0 ap_tool_write_file true true 10 1 true)
+     ap_r_tool_denied)
+  (= (ap_eval_reason true true false false false false false 0 0 ap_tool_shell_exec false false 0 1 true)
+     ap_r_read_only)))
+(echo "OBLIGATION:ctx_8c_agent_policy_witness")
+(check-sat)
+(pop)
+
+; Proof 8c-1: Every fail-closed rule in decisionRuleTable always denies, and allow implies all guards pass.
+(push)
+(declare-const policy_valid Bool)
+(declare-const read_only Bool)
+(declare-const has_allowlist Bool)
+(declare-const tool_allowed Bool)
+(declare-const tool_denied Bool)
+(declare-const in_write_scope Bool)
+(declare-const approval_required Bool)
+(declare-const max_file_bytes Int)
+(declare-const max_tool_calls Int)
+(declare-const tool APTool)
+(declare-const has_target_path Bool)
+(declare-const path_valid Bool)
+(declare-const file_bytes Int)
+(declare-const call_index Int)
+(declare-const approved Bool)
+
+(define-fun eff_max_bytes () Int (ap_effective_max_bytes max_file_bytes))
+(define-fun eff_max_calls () Int (ap_effective_max_calls max_tool_calls))
+(define-fun allows () Bool
+  (ap_allows policy_valid read_only has_allowlist tool_allowed tool_denied
+             in_write_scope approval_required max_file_bytes max_tool_calls
+             tool has_target_path path_valid file_bytes call_index approved))
+
+(assert (not
+  (and
+    (=> (not policy_valid) (not allows))
+    (=> (not (ap_is_known_tool tool)) (not allows))
+    (=> (or (<= call_index 0) (> call_index eff_max_calls)) (not allows))
+    (=> (and read_only (ap_is_mutating_tool tool)) (not allows))
+    (=> tool_denied (not allows))
+    (=> (and has_allowlist (not tool_allowed)) (not allows))
+    (=> (and (ap_is_path_bearing tool has_target_path) (not path_valid)) (not allows))
+    (=> (and (ap_is_file_mutating_tool tool) (not in_write_scope)) (not allows))
+    (=> (or (< file_bytes 0) (> file_bytes eff_max_bytes)) (not allows))
+    (=> (and approval_required (not approved)) (not allows))
+    (=> allows
+        (and
+          (not (not policy_valid))
+          (not (not (ap_is_known_tool tool)))
+          (not (or (<= call_index 0) (> call_index eff_max_calls)))
+          (not (and read_only (ap_is_mutating_tool tool)))
+          (not tool_denied)
+          (not (and has_allowlist (not tool_allowed)))
+          (not (and (ap_is_path_bearing tool has_target_path) (not path_valid)))
+          (not (and (ap_is_file_mutating_tool tool) (not in_write_scope)))
+          (not (or (< file_bytes 0) (> file_bytes eff_max_bytes)))
+          (not (and approval_required (not approved))))))))
+(echo "OBLIGATION:proof_8c_agent_policy_fail_closed")
+(check-sat)
+(pop)
+
+; Proof 8c-2: Non-expansion predicates guarantee (head_allows => base_allows) for all concrete requests.
+(push)
+(declare-const base_valid Bool)
+(declare-const base_read_only Bool)
+(declare-const base_has_allowlist Bool)
+(declare-const base_tool_allowed Bool)
+(declare-const base_tool_denied Bool)
+(declare-const base_in_write_scope Bool)
+(declare-const base_approval_required Bool)
+(declare-const base_max_file_bytes Int)
+(declare-const base_max_tool_calls Int)
+(declare-const head_valid Bool)
+(declare-const head_read_only Bool)
+(declare-const head_has_allowlist Bool)
+(declare-const head_tool_allowed Bool)
+(declare-const head_tool_denied Bool)
+(declare-const head_in_write_scope Bool)
+(declare-const head_approval_required Bool)
+(declare-const head_max_file_bytes Int)
+(declare-const head_max_tool_calls Int)
+(declare-const tool APTool)
+(declare-const has_target_path Bool)
+(declare-const path_valid Bool)
+(declare-const file_bytes Int)
+(declare-const call_index Int)
+(declare-const approved Bool)
+
+(define-fun base_enabled () Bool
+  (ap_tool_enabled base_read_only base_has_allowlist base_tool_allowed base_tool_denied tool))
+(define-fun head_enabled () Bool
+  (ap_tool_enabled head_read_only head_has_allowlist head_tool_allowed head_tool_denied tool))
+(define-fun base_allows () Bool
+  (ap_allows base_valid base_read_only base_has_allowlist base_tool_allowed base_tool_denied
+             base_in_write_scope base_approval_required base_max_file_bytes base_max_tool_calls
+             tool has_target_path path_valid file_bytes call_index approved))
+(define-fun head_allows () Bool
+  (ap_allows head_valid head_read_only head_has_allowlist head_tool_allowed head_tool_denied
+             head_in_write_scope head_approval_required head_max_file_bytes head_max_tool_calls
+             tool has_target_path path_valid file_bytes call_index approved))
+(define-fun per_tool_non_expansion () Bool
+  (and base_valid
+       head_valid
+       (>= base_max_file_bytes 0)
+       (>= head_max_file_bytes 0)
+       (>= base_max_tool_calls 0)
+       (>= head_max_tool_calls 0)
+       (=> head_enabled base_enabled)
+       (=> head_enabled (=> (ap_is_file_mutating_tool tool) (=> head_in_write_scope base_in_write_scope)))
+       (=> head_enabled (=> base_approval_required head_approval_required))
+       (=> head_enabled (<= (ap_effective_max_bytes head_max_file_bytes) (ap_effective_max_bytes base_max_file_bytes)))
+       (=> head_enabled (<= (ap_effective_max_calls head_max_tool_calls) (ap_effective_max_calls base_max_tool_calls)))))
+(define-fun global_monotonic_refinement () Bool
+  (and base_valid
+       head_valid
+       (>= base_max_file_bytes 0)
+       (>= head_max_file_bytes 0)
+       (>= base_max_tool_calls 0)
+       (>= head_max_tool_calls 0)
+       (=> base_read_only head_read_only)
+       (=> base_tool_denied head_tool_denied)
+       (=> (or (not head_has_allowlist) head_tool_allowed)
+           (or (not base_has_allowlist) base_tool_allowed))
+       (=> head_in_write_scope base_in_write_scope)
+       (=> base_approval_required head_approval_required)
+       (<= (ap_effective_max_bytes head_max_file_bytes) (ap_effective_max_bytes base_max_file_bytes))
+       (<= (ap_effective_max_calls head_max_tool_calls) (ap_effective_max_calls base_max_tool_calls))))
+
+(assert (not
+  (and
+    (=> per_tool_non_expansion (=> head_allows base_allows))
+    (=> global_monotonic_refinement per_tool_non_expansion)
+    (=> global_monotonic_refinement (=> head_allows base_allows)))))
+(echo "OBLIGATION:proof_8c_non_expansion_soundness")
+(check-sat)
+(pop)
+; END GENERATED: proof_8c

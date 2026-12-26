@@ -12,15 +12,20 @@ import (
 func RenderPRMarkdown(res *model.DiffResult) string {
 	var b strings.Builder
 	marker := "<!-- latis-pqc-gate -->"
-	if res.Pack == model.PackHardening {
+	switch res.Pack {
+	case model.PackHardening:
 		marker = "<!-- latis-hardening-gate -->"
+	case model.PackAgentSec:
+		marker = "<!-- latis-agent-sec-gate -->"
+	case model.PackPQC, model.PackAll:
+	default:
 	}
 	title := gateTitleForPack(res.Pack)
 	decision := effectiveDiffDecision(res)
 	b.WriteString(marker + "\n")
 
 	if decision == model.GatePass && len(res.CompatIssues) == 0 {
-		if res.Pack == model.PackHardening {
+		if res.Pack == model.PackHardening || res.Pack == model.PackAgentSec {
 			fmt.Fprintf(&b, "### %s: PASS (0 regressions)\n\n", title)
 		} else {
 			fmt.Fprintf(&b, "### %s: PASS (0 regressions, 0 compatibility warnings)\n\n", title)
@@ -28,8 +33,14 @@ func RenderPRMarkdown(res *model.DiffResult) string {
 		writeDiffMarkdownMeta(&b, res)
 		b.WriteString("\n")
 		switch res.Pack {
+		case model.PackPQC:
+			fmt.Fprintf(&b, "No post-quantum cryptography downgrades or runtime compatibility regressions found across %d changed %s (%.1f ms).\n",
+				len(res.ChangedFiles), pluralize(len(res.ChangedFiles), "file", "files"), res.ElapsedMS)
 		case model.PackHardening:
 			fmt.Fprintf(&b, "No security hardening regressions found across %d changed %s (%.1f ms).\n",
+				len(res.ChangedFiles), pluralize(len(res.ChangedFiles), "file", "files"), res.ElapsedMS)
+		case model.PackAgentSec:
+			fmt.Fprintf(&b, "No agent security regressions found across %d changed %s (%.1f ms).\n",
 				len(res.ChangedFiles), pluralize(len(res.ChangedFiles), "file", "files"), res.ElapsedMS)
 		case model.PackAll:
 			fmt.Fprintf(&b, "No PQC or security hardening regressions or runtime compatibility warnings found across %d changed %s (%.1f ms).\n",
@@ -102,7 +113,7 @@ func writeDiffMarkdownMeta(b *strings.Builder, res *model.DiffResult) {
 	if res.Policy != "" {
 		fmt.Fprintf(b, "- Policy: %s\n", mdCodeSpan(res.Policy))
 	}
-	if res.Pack == model.PackHardening || res.Pack == model.PackAll {
+	if res.Pack == model.PackHardening || res.Pack == model.PackAgentSec || res.Pack == model.PackAll {
 		fmt.Fprintf(b, "- Pack: %s\n", mdCodeSpan(string(res.Pack)))
 	}
 	if len(res.ChangedFiles) > 0 {
@@ -133,7 +144,7 @@ func writePRFindingDetail(b *strings.Builder, f model.Finding) {
 		fmt.Fprintf(b, "  - Evidence: %s\n", normalizeMDLine(ev))
 	}
 	if f.SourceFingerprint != "" {
-		if strings.Contains(f.Message, "inline hardening exemption") {
+		if strings.Contains(f.Message, "inline hardening exemption") || strings.Contains(f.Message, "inline agent-security exemption") {
 			fmt.Fprintf(b, "  - Source fingerprint (remove inline exemption before waiving): %s\n", mdCodeSpan(string(f.SourceFingerprint)))
 		} else {
 			fmt.Fprintf(b, "  - Waiver fingerprint: %s\n", mdCodeSpan(string(f.SourceFingerprint)))

@@ -1,24 +1,26 @@
 # Latis design principles
 
-Latis serves humans reading CLI/PR/Markdown reports and software agents consuming JSON, SARIF 2.1.0, CycloneDX 1.7 CBOM, and stdio MCP responses.
+Latis serves humans reading CLI/PR/Markdown reports and software agents consuming JSON, SARIF 2.1.0, CycloneDX 1.7 CBOM, `latis-receipt/v1` receipts, and stdio MCP responses.
 
 ## Reporting and output rules
 
 - Lead human reports with the decision and count. Keep rule IDs, file locations, and next actions together.
 - Use native Markdown tables and code spans; let the terminal or review host choose the font.
 - Keep narrow reports legible without relying on color, padding, ligatures, or alternate spacing (compare in Paper Mono and host default fonts).
-- Keep machine output (`--json`, CBOM, SARIF, NDJSON, DuckDB SQL) independent of presentation formatting.
+- Keep machine output (`--json`, CBOM, SARIF, NDJSON, DuckDB SQL, `latis-receipt/v1`) independent of presentation formatting.
 - Distinguish `latis diff` (evaluates committed git objects for `base..head`) from `latis plan` (scans the working checkout) so readers never confuse revisions.
+- Emit concrete, evaluator-reproducible counterexamples whenever `.latis/agent-policy.json` semantic non-expansion (`H ⊆ B`) is `disproven`, and explicit `unknown` + `reason_code` on solver-budget or unsupported-glob boundaries.
 
 ## CLI and MCP ergonomics
 
-- Use explicit, deterministic exit codes in `latis verify-step`: `0` passed, `1` failed or review required, `2` invalid flags, plans, or refs. (`latis scan` exits `0` with error-severity findings unless `--fail-on-error` is set; `latis diff` exits `1` on a bad ref.)
-- Keep `latis mcp` passive by default (`--allow-exec=false`) and expose a minimal tool surface (`latis_scan`, `latis_diff`, `latis_plan`, `latis_verify_step`, `latis_receipt_verify`, `latis_probe`, `latis_audit_status`) with no ambient file-write tools.
+- Use explicit, deterministic exit codes in `latis verify-step` and `latis receipt verify`: `0` passed or verified/accepted, `1` failed verification, review required, or `--require-verified` not satisfied, `2` invalid flags, plans, receipts, or refs. (`latis scan` exits `0` with error-severity findings unless `--fail-on-error` is set; `latis diff` exits `1` on a bad ref.)
+- Keep `latis mcp` passive by default (`--allow-exec=false`) and expose a minimal 7-tool surface (`latis_scan`, `latis_diff`, `latis_plan`, `latis_verify_step`, `latis_probe`, `latis_audit_status`, `latis_receipt_verify`) with no ambient file-write tools (`latis_receipt_verify` is strictly passive even when `--allow-exec=true`).
+- Report agent-policy enforcement strength explicitly across four levels (`declared`, `evaluated`, `actively_enforced`, `externally_verified`) so passive evaluation and external CLI runs are never conflated with active BYOK tool mediation.
 - Print actionable diagnostics to stderr and clean parseable payloads to stdout when machine output is enabled.
 - Stop retries on repeated failure fingerprints or retry-budget exhaustion instead of looping silently.
 
 ## Unacceptable friction
 
-- Dropping revision SHAs, rule IDs, or finding provenance between plan, diff, PR comment, and audit ledger.
+- Dropping revision SHAs, rule IDs, receipt digests, or finding provenance between plan, diff, PR comment, receipt, and audit ledger.
 - Silent widening of scope, hidden command execution under `--no-exec` or passive MCP mode, or fallback to weaker policy defaults.
 - Copying threshold tables or rule lists into `skills/*.md` where they drift from `internal/policy`.

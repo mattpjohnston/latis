@@ -249,6 +249,7 @@ type TrackedPR struct {
 	RepoPath              string             `json:"repo_path"`
 	Policy                string             `json:"policy,omitempty"`
 	Pack                  model.PackID       `json:"pack,omitempty"`
+	GateReleaseVersion    string             `json:"gate_release_version,omitempty"`
 	BaseCommitSHA         string             `json:"base_commit_sha,omitempty"`
 	StepID                string             `json:"step_id"`
 	Wave                  int                `json:"wave"`
@@ -301,46 +302,47 @@ type Checkpoint struct {
 
 // Options configures a `latis fleet run` orchestration pass.
 type Options struct {
-	ManifestPath      string
-	ReposDir          string
-	RepoPaths         []string
-	Tags              []string
-	FleetName         string
-	StateDir          string
-	Resume            bool
-	PolicyName        string
-	Pack              model.PackID
-	BaseBranch        string
-	IncludeTests      bool
-	UseAuditState     bool
-	SaveAuditState    bool
-	DiscoverEndpoints bool
-	ProbeLive         bool
-	ProbeInsecure     bool
-	ProbeVantage      probe.Vantage
-	ProbeTimeout      time.Duration
-	ProbeConcurrency  int
-	Migrate           bool
-	DryRun            bool
-	Budget            Budget
-	MaxRetries        int
-	AgentTimeout      time.Duration
-	OpenPRs           bool
-	InstallGate       bool
-	Agent             string
-	AgentCmd          string
-	Model             string
-	Challenger        string
-	ChallengerCmd     string
-	ChallengerModel   string
-	PromptFile        string
-	ReportPath        string
-	FailFast          bool
-	Version           string
-	Progress          io.Writer
-	EventWriter       io.Writer
-	Emitter           *migrate.EventEmitter
-	RunID             string
+	ManifestPath       string
+	ReposDir           string
+	RepoPaths          []string
+	Tags               []string
+	FleetName          string
+	StateDir           string
+	Resume             bool
+	PolicyName         string
+	Pack               model.PackID
+	BaseBranch         string
+	IncludeTests       bool
+	UseAuditState      bool
+	SaveAuditState     bool
+	DiscoverEndpoints  bool
+	ProbeLive          bool
+	ProbeInsecure      bool
+	ProbeVantage       probe.Vantage
+	ProbeTimeout       time.Duration
+	ProbeConcurrency   int
+	Migrate            bool
+	DryRun             bool
+	Budget             Budget
+	MaxRetries         int
+	AgentTimeout       time.Duration
+	OpenPRs            bool
+	InstallGate        bool
+	GateReleaseVersion string
+	Agent              string
+	AgentCmd           string
+	Model              string
+	Challenger         string
+	ChallengerCmd      string
+	ChallengerModel    string
+	PromptFile         string
+	ReportPath         string
+	FailFast           bool
+	Version            string
+	Progress           io.Writer
+	EventWriter        io.Writer
+	Emitter            *migrate.EventEmitter
+	RunID              string
 
 	// Optional dependency hooks for hermetic testing. Nil uses standard OS defaults.
 	Runner           migrate.AgentRunner

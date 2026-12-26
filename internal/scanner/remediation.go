@@ -9,8 +9,10 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
+	"github.com/mattpjohnston/latis/internal/agentpolicy"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
 )
@@ -66,16 +68,17 @@ func VerifyFileRemediationWithTrees(
 	}
 
 	scanPol := pol
-	if hasHardeningTargetRule(targetRules) && !scanPol.EffectivePack().Includes(model.PackHardening) {
-		if scanPol.EffectivePack().Includes(model.PackPQC) {
-			scanPol.Pack = model.PackAll
-		} else {
-			scanPol.Pack = model.PackHardening
-		}
+	scanPol.Pack = pol.EffectivePack()
+	scanPol.ExtraPacks = slices.Clone(pol.ExtraPacks)
+	if hasHardeningTargetRule(targetRules) && !scanPol.IncludesPack(model.PackHardening) {
+		scanPol.ExtraPacks = append(scanPol.ExtraPacks, model.PackHardening)
+	}
+	if hasAgentSecTargetRule(targetRules) && !scanPol.IncludesPack(model.PackAgentSec) {
+		scanPol.ExtraPacks = append(scanPol.ExtraPacks, model.PackAgentSec)
 	}
 
 	var baseWAFIdx, headWAFIdx *hardeningWAFIndex
-	if strings.EqualFold(filepath.Ext(rel), ".tf") && scanPol.EffectivePack().Includes(model.PackHardening) {
+	if strings.EqualFold(filepath.Ext(rel), ".tf") && scanPol.IncludesPack(model.PackHardening) {
 		if len(baseBytes) > 0 && baseTree != nil {
 			baseSiblings := collectTFModuleSiblingsFromTree(rel, baseTree)
 			if len(baseSiblings) > 0 {
@@ -221,6 +224,10 @@ func VerifyFileRemediationWithTrees(
 	}
 
 	if msg := verifyHardeningRemediation(rel, baseBytes, headBytes, basePosture, headPosture, ruleSet, scanPol, baseWAFIdx, headWAFIdx); msg != "" {
+		return msg
+	}
+
+	if msg := verifyAgentSecRemediation(rel, headBytes, headPosture, ruleSet); msg != "" {
 		return msg
 	}
 
@@ -770,6 +777,45 @@ func verifyManifestStructure(rel string, data []byte) string {
 	case base == "cargo.toml":
 		if !bytes.Contains(data, []byte("[")) {
 			return fmt.Sprintf("%s is missing TOML sections", rel)
+		}
+	}
+	return ""
+}
+
+func hasAgentSecTargetRule(targetRules []model.RuleID) bool {
+	for _, r := range targetRules {
+		if policy.IsAgentSecRule(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func verifyAgentSecRemediation(rel string, headBytes []byte, headPosture model.FilePosture, ruleSet map[model.RuleID]bool) string {
+	hasTargeted := false
+	for r := range ruleSet {
+		if policy.IsAgentSecRule(r) {
+			hasTargeted = true
+			break
+		}
+	}
+	if !hasTargeted {
+		return ""
+	}
+	norm := normalizeAgentSecRelPath(rel)
+	if norm == agentpolicy.DefaultRelPath {
+		if _, err := agentpolicy.ParseStrict(headBytes); err != nil {
+			return fmt.Sprintf("%s still fails strict agent policy validation after remediation: %v", rel, err)
+		}
+	}
+	if isCodexConfigPath(norm) {
+		if _, ok := parseSimpleTOML(headBytes); !ok {
+			return fmt.Sprintf("%s has TOML syntax errors and cannot be positively verified", rel)
+		}
+	}
+	for _, f := range headPosture.Findings {
+		if policy.IsAgentSecRule(f.RuleID) && ruleSet[f.RuleID] && !f.Exempted {
+			return fmt.Sprintf("%s still has active agent-security finding (%s) after remediation: %s", rel, f.RuleID, f.Message)
 		}
 	}
 	return ""

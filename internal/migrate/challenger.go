@@ -454,6 +454,7 @@ func runChallengerAtCommit(
 	attempt int,
 	baseSHA, attemptCommitSHA string,
 	checks []CheckResult,
+	basePol baseAgentPolicySnapshot,
 ) (ChallengerResult, CheckResult) {
 	runnerName := challenger.Name()
 	failInconclusive := func(errMsg, rawOut string) (ChallengerResult, CheckResult) {
@@ -503,11 +504,15 @@ func runChallengerAtCommit(
 	}
 	challengerCtx, cancel := context.WithTimeout(ctx, timeout)
 	resp, runErr := challenger.Run(challengerCtx, AgentRequest{
-		RepoRoot: wtDir,
-		Step:     step,
-		Attempt:  attempt,
-		Prompt:   brief,
-		Model:    opts.ChallengerModel,
+		RepoRoot:                wtDir,
+		Step:                    step,
+		Attempt:                 attempt,
+		Prompt:                  brief,
+		Model:                   opts.ChallengerModel,
+		BaseAgentPolicyResolved: basePol.resolved,
+		BaseAgentPolicyPresent:  basePol.present,
+		BaseAgentPolicy:         basePol.policy,
+		BaseAgentPolicyErr:      basePol.err,
 	})
 	timedOut := errors.Is(challengerCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 	cancel()

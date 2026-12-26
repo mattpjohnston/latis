@@ -26,11 +26,11 @@ jobs:
         run: |
           set -euo pipefail
           ARCHIVE="latis_${LATIS_VERSION}_linux_amd64.tar.gz"
-          gh release download "v${LATIS_VERSION}" -R "${LATIS_REPO}" -p "${ARCHIVE}" -p "checksums.txt" --clobber
-          grep "  ${ARCHIVE}$" checksums.txt | sha256sum -c -
+          gh release download "v${LATIS_VERSION}" -R "${LATIS_REPO}" -p "${ARCHIVE}" -p "__LATIS_CHECKSUMS_FILE__" --clobber
+          grep "  ${ARCHIVE}$" __LATIS_CHECKSUMS_FILE__ | sha256sum -c -
           tar -xzf "${ARCHIVE}" latis
           sudo install -m 0755 latis /usr/local/bin/latis
-          rm -f "${ARCHIVE}" checksums.txt latis
+          rm -f "${ARCHIVE}" __LATIS_CHECKSUMS_FILE__ latis
           latis version
 
       - name: Run deterministic hardening posture-delta gate
