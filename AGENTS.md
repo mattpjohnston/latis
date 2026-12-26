@@ -31,3 +31,4 @@ Run `./scripts/install-hooks` once per clone to wire `.githooks/pre-commit` (`./
 - Never add a third-party Go dependency unless pure-Go, permissively licensed (MIT, Apache-2.0, BSD), and strictly required for real parsing or protocol work; update the allowlists in `internal/governance/arch_test.go` and `.golangci.yml` only with explicit rationale.
 - When changing policy thresholds, trust-lattice transitions, challenger resolution, or fleet budget/checkpoint/PR invariants, update both the Go implementation and `formal/policy_invariants.smt2` in the same change.
 - Run `./scripts/verify` before opening or updating a pull request.
+- Read [docs/PRODUCT.md](docs/PRODUCT.md), [docs/DESIGN.md](docs/DESIGN.md), and [docs/SECURITY.md](docs/SECURITY.md) for product scope, reporting rules, and threat model.

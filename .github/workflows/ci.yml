@@ -12,6 +12,21 @@ env:
   GRAMMAR_TAGS: "grammar_subset,grammar_subset_python,grammar_subset_java,grammar_subset_kotlin,grammar_subset_rust,grammar_subset_javascript,grammar_subset_typescript,grammar_subset_tsx,grammar_subset_hcl"
 
 jobs:
+  hygiene:
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run pinned gitleaks secret scan
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o /tmp/gitleaks.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks dir . --no-banner --redact
+
   lint:
     runs-on: ubuntu-latest
     steps:
@@ -35,6 +50,8 @@ jobs:
         uses: golangci/golangci-lint-action@v9
         with:
           version: v2.16.0
+      - name: Run govulncheck vulnerability scan
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -tags="$GRAMMAR_TAGS" ./...
       - name: Run Z3 formal invariant proofs
         run: ./scripts/verify-formal
 
@@ -96,6 +113,9 @@ jobs:
         run: |
           trap 'rm -f ./latis-1' EXIT
           CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -tags="$GRAMMAR_TAGS" -o ./latis-1 ./cmd/latis
+          SIZE=$(wc -c < ./latis-1)
+          echo "latis static binary size: ${SIZE} bytes (ceiling: 26800000)"
+          test "$SIZE" -le 26800000
           ./latis-1 verify --loopback
           ./latis-1 scan . --json=false --fail-on-error
       - name: Build reproducible static binary, run loopback self-test, and self-scan (main)
@@ -106,11 +126,14 @@ jobs:
           GOCACHE="$CACHE_DIR/c1" CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -tags="$GRAMMAR_TAGS" -o ./latis-1 ./cmd/latis
           GOCACHE="$CACHE_DIR/c2" CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -tags="$GRAMMAR_TAGS" -o ./latis-2 ./cmd/latis
           test "$(sha256sum ./latis-1 | awk '{print $1}')" = "$(sha256sum ./latis-2 | awk '{print $1}')"
+          SIZE=$(wc -c < ./latis-1)
+          echo "latis static binary size: ${SIZE} bytes (ceiling: 26800000)"
+          test "$SIZE" -le 26800000
           ./latis-1 verify --loopback
           ./latis-1 scan . --json=false --fail-on-error
 
   verify:
-    needs: [lint, tests, resilience, build]
+    needs: [hygiene, lint, tests, resilience, build]
     if: always()
     runs-on: ubuntu-slim
     steps:
@@ -118,13 +141,15 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
+          HYGIENE: ${{ needs.hygiene.result }}
           LINT: ${{ needs.lint.result }}
           TESTS: ${{ needs.tests.result }}
           RESILIENCE: ${{ needs.resilience.result }}
           BUILD: ${{ needs.build.result }}
         run: |
           set -euo pipefail
-          echo "event=$EVENT ref=$REF lint=$LINT tests=$TESTS resilience=$RESILIENCE build=$BUILD"
+          echo "event=$EVENT ref=$REF hygiene=$HYGIENE lint=$LINT tests=$TESTS resilience=$RESILIENCE build=$BUILD"
+          test "$HYGIENE" = success
           test "$LINT" = success
           test "$TESTS" = success
           test "$BUILD" = success

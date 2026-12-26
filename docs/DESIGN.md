@@ -1,0 +1,24 @@
+# Latis design principles
+
+Latis serves humans reading CLI/PR/Markdown reports and software agents consuming JSON, SARIF 2.1.0, CycloneDX 1.7 CBOM, and stdio MCP responses.
+
+## Reporting and output rules
+
+- Lead human reports with the decision and count. Keep rule IDs, file locations, and next actions together.
+- Use native Markdown tables and code spans; let the terminal or review host choose the font.
+- Keep narrow reports legible without relying on color, padding, ligatures, or alternate spacing (compare in Paper Mono and host default fonts).
+- Keep machine output (`--json`, CBOM, SARIF, NDJSON, DuckDB SQL) independent of presentation formatting.
+- Distinguish `latis diff` (evaluates committed git objects for `base..head`) from `latis plan` (scans the working checkout) so readers never confuse revisions.
+
+## CLI and MCP ergonomics
+
+- Use explicit, deterministic exit codes in `latis verify-step`: `0` passed, `1` failed or review required, `2` invalid flags, plans, or refs. (`latis scan` exits `0` with error-severity findings unless `--fail-on-error` is set; `latis diff` exits `1` on a bad ref.)
+- Keep `latis mcp` passive by default (`--allow-exec=false`) and expose a minimal tool surface (`latis_scan`, `latis_diff`, `latis_plan`, `latis_verify_step`, `latis_probe`, `latis_audit_status`) with no ambient file-write tools.
+- Print actionable diagnostics to stderr and clean parseable payloads to stdout when machine output is enabled.
+- Stop retries on repeated failure fingerprints or retry-budget exhaustion instead of looping silently.
+
+## Unacceptable friction
+
+- Dropping revision SHAs, rule IDs, or finding provenance between plan, diff, PR comment, and audit ledger.
+- Silent widening of scope, hidden command execution under `--no-exec` or passive MCP mode, or fallback to weaker policy defaults.
+- Copying threshold tables or rule lists into `skills/*.md` where they drift from `internal/policy`.
