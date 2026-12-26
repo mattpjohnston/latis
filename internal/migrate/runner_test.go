@@ -9,6 +9,7 @@ import (
 
 	"github.com/mattpjohnston/latis/internal/migrate"
 	"github.com/mattpjohnston/latis/internal/plan"
+	"github.com/mattpjohnston/latis/internal/testutil"
 )
 
 func TestResolveRunnerAutoDetectCLIAdapters(t *testing.T) {
@@ -371,7 +372,7 @@ func shellQuoteForTest(s string) string {
 func writeFakeExecutable(t *testing.T, dir, name, content string) string {
 	t.Helper()
 	p := filepath.Join(dir, name)
-	if err := os.WriteFile(p, []byte(content), 0o700); err != nil {
+	if err := testutil.WriteExecutableFile(p, []byte(content), 0o700); err != nil {
 		t.Fatalf("write executable %s: %v", p, err)
 	}
 	return p

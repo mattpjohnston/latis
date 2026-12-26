@@ -19,6 +19,7 @@ import (
 
 	"github.com/mattpjohnston/latis/internal/migrate"
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/testutil"
 )
 
 type funcRunner struct {
@@ -99,7 +100,7 @@ done
 echo "latis test gh shim: no registered fake gh hook for $cur" >&2
 exit 127
 `, escapedHooksDir)
-	if err := os.WriteFile(filepath.Join(shimDir, "gh"), []byte(shimScript), 0o700); err != nil {
+	if err := testutil.WriteExecutableFile(filepath.Join(shimDir, "gh"), []byte(shimScript), 0o700); err != nil {
 		_ = os.RemoveAll(root)
 		fmt.Fprintf(os.Stderr, "write gh shim: %v\n", err)
 		os.Exit(1)
@@ -303,7 +304,7 @@ func installFakeGH(t *testing.T, repo string) string {
 	hookScript := filepath.Join(ghHooksDir, fmt.Sprintf("%d.sh", id))
 	rootTmp := filepath.Join(ghHooksDir, fmt.Sprintf("%d.root.tmp", id))
 	rootFile := filepath.Join(ghHooksDir, fmt.Sprintf("%d.root", id))
-	if err := os.WriteFile(hookScript, []byte(script), 0o700); err != nil {
+	if err := testutil.WriteExecutableFile(hookScript, []byte(script), 0o700); err != nil {
 		t.Fatalf("write fake gh hook: %v", err)
 	}
 	if err := os.WriteFile(rootTmp, []byte(realRoot), 0o600); err != nil {

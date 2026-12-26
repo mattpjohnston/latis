@@ -3,6 +3,7 @@ package policy
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -139,6 +140,18 @@ func (p Policy) EffectivePack() model.PackID {
 		return model.PackPQC
 	}
 	return p.Pack
+}
+
+// CanonicalDigest returns the stable SHA-256 digest ("sha256:<hex>") of this Policy
+// with its effective pack normalized.
+func (p Policy) CanonicalDigest() string {
+	p.Pack = p.EffectivePack()
+	b, err := json.Marshal(p)
+	if err != nil {
+		b = []byte(fmt.Sprintf("%+v", p))
+	}
+	sum := sha256.Sum256(b)
+	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 // AuditScopeKey returns the audit-state scope key for this policy and pack.

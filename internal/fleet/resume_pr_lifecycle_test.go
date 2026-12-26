@@ -19,6 +19,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
 	"github.com/mattpjohnston/latis/internal/scanner"
+	"github.com/mattpjohnston/latis/internal/testutil"
 )
 
 // installStatefulGH installs a fake `gh` CLI that tracks PR lifecycle state (OPEN, MERGED, CLOSED),
@@ -5083,7 +5084,7 @@ n=$(( $(wc -l < %q | tr -d ' ') + 1 ))
 echo "$n|$(pwd)|$head|$base|OPEN" >> %q
 echo "https://github.com/example/fleet/pull/$n"
 `, prsFile, prsFile, prsFile, prsFile)
-		if err := os.WriteFile(filepath.Join(ghBinDir, "gh"), []byte(ghScript), 0o700); err != nil {
+		if err := testutil.WriteExecutableFile(filepath.Join(ghBinDir, "gh"), []byte(ghScript), 0o700); err != nil {
 			t.Fatal(err)
 		}
 
@@ -5093,7 +5094,7 @@ sleep 0.15
 cat <<'EOF' > nginx/site.conf
 %sEOF
 `, rsFixedNginx)
-		if err := os.WriteFile(agentScript, []byte(agentBody), 0o700); err != nil {
+		if err := testutil.WriteExecutableFile(agentScript, []byte(agentBody), 0o700); err != nil {
 			t.Fatal(err)
 		}
 

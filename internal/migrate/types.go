@@ -109,34 +109,37 @@ type PendingPRInfo struct {
 
 // Options configures a latis migrate run.
 type Options struct {
-	RepoRoot        string
-	Policy          policy.Policy
-	BaseBranch      string
-	PlanPath        string
-	Wave            int
-	StepID          string
-	Targets         []string
-	DryRun          bool
-	MaxRetries      int
-	AgentTimeout    time.Duration
-	OpenPRs         bool
-	ExistingOpenPRs map[string]ExistingPR
-	BeforePRCreate  func(ctx context.Context, info PendingPRInfo) error
-	InstallGate     bool
-	InstallGateOnly bool
-	Agent           string
-	AgentCmd        string
-	Model           string
-	Challenger      string
-	ChallengerCmd   string
-	ChallengerModel string
-	PromptFile      string
-	ReportPath      string
-	Progress        io.Writer
-	EventWriter     io.Writer
-	Emitter         *EventEmitter
-	RunID           string
-	Nested          bool
+	RepoRoot             string
+	Policy               policy.Policy
+	BaseBranch           string
+	PlanPath             string
+	Wave                 int
+	StepID               string
+	Targets              []string
+	DryRun               bool
+	MaxRetries           int
+	AgentTimeout         time.Duration
+	OpenPRs              bool
+	ExistingOpenPRs      map[string]ExistingPR
+	BeforePRCreate       func(ctx context.Context, info PendingPRInfo) error
+	InstallGate          bool
+	InstallGateOnly      bool
+	Agent                string
+	AgentCmd             string
+	Model                string
+	Challenger           string
+	ChallengerCmd        string
+	ChallengerModel      string
+	PromptFile           string
+	ReportPath           string
+	ReceiptDir           string
+	LatisVersion         string
+	RequiredManifestPath string
+	Progress             io.Writer
+	EventWriter          io.Writer
+	Emitter              *EventEmitter
+	RunID                string
+	Nested               bool
 
 	// Optional dependency hooks for hermetic testing. Nil uses standard OS defaults.
 	Runner           AgentRunner

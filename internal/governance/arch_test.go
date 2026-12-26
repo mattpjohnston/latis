@@ -89,6 +89,9 @@ var packageDAGRules = map[string]packageLayerRule{
 	"internal/policy": {
 		allowedInternal: strSet("internal/model"),
 	},
+	"internal/receipt": {
+		allowedInternal: strSet("internal/model"),
+	},
 	"internal/output": {
 		allowedInternal: strSet("internal/model", "internal/policy"),
 	},
@@ -117,6 +120,7 @@ var packageDAGRules = map[string]packageLayerRule{
 			"internal/model",
 			"internal/plan",
 			"internal/policy",
+			"internal/receipt",
 			"internal/scanner",
 			"internal/verify",
 			"skills",
@@ -138,6 +142,9 @@ var packageDAGRules = map[string]packageLayerRule{
 	"internal/bench": {
 		allowedInternal: strSet(),
 	},
+	"internal/testutil": {
+		allowedInternal: strSet(),
+	},
 	"internal/mcp": {
 		allowedInternal: strSet(
 			"internal/diffgate",
@@ -146,6 +153,7 @@ var packageDAGRules = map[string]packageLayerRule{
 			"internal/plan",
 			"internal/policy",
 			"internal/probe",
+			"internal/receipt",
 			"internal/scanner",
 		),
 	},
@@ -162,6 +170,7 @@ var packageDAGRules = map[string]packageLayerRule{
 			"internal/plan",
 			"internal/policy",
 			"internal/probe",
+			"internal/receipt",
 			"internal/rollup",
 			"internal/scanner",
 			"internal/verify",

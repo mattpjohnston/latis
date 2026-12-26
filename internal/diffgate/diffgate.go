@@ -20,7 +20,13 @@ import (
 // EvaluateRangeWithOptions runs deterministic posture-delta PR downgrade gating across
 // base..head and computes the effective Decision using opts.
 func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, pol policy.Policy, opts model.DiffEvalOptions) (*model.DiffResult, error) {
-	res, err := EvaluateRange(ctx, repoRoot, gitRange, pol)
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	res, err := evaluateRangeAt(ctx, repoRoot, gitRange, pol, now)
 	if err != nil {
 		return nil, err
 	}
@@ -30,6 +36,10 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 
 // EvaluateRange runs deterministic posture-delta PR downgrade gating across base..head.
 func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Policy) (*model.DiffResult, error) {
+	return evaluateRangeAt(ctx, repoRoot, gitRange, pol, time.Now().UTC())
+}
+
+func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.Policy, now time.Time) (*model.DiffResult, error) {
 	if pol.Pack != "" && !pol.Pack.IsValid() {
 		return nil, fmt.Errorf("unknown rule pack %q (valid: %s, %s, %s)", pol.Pack, model.PackPQC, model.PackHardening, model.PackAll)
 	}
@@ -109,7 +119,7 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 	}
 
 	regressions := []model.Finding{}
-	now := time.Now().UTC()
+	now = now.UTC()
 
 	evalTargets := slices.Clone(changed)
 	if runPQC {

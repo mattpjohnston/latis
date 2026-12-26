@@ -586,6 +586,38 @@ run_mutant \
   "./internal/mcp" \
   "-run" "TestMCPHandshakeToolsConfinementAndPassiveExec"
 
+run_mutant \
+  "receipt-canonical-id-tamper-guard" \
+  "internal/receipt/verify.go" \
+  "} else if r.ReceiptID != wantReceiptID {" \
+  "} else if false && r.ReceiptID != wantReceiptID {" \
+  "./internal/receipt" \
+  "-run" "TestReceiptSealIntegrityAndTamperRejection"
+
+run_mutant \
+  "receipt-require-verified-selfhash-guard" \
+  "internal/receipt/verify.go" \
+  "if !replaySatisfied && in.TrustedProducer != ProducerVerified {" \
+  "if false && !replaySatisfied && in.TrustedProducer != ProducerVerified {" \
+  "./internal/receipt" \
+  "-run" "TestEvaluateAcceptance"
+
+run_mutant \
+  "receipt-scope-narrowed-guard" \
+  "internal/receipt/verify.go" \
+  "if in.ScopeCompleteness != ScopeComplete {" \
+  "if false && in.ScopeCompleteness != ScopeComplete {" \
+  "./internal/receipt" \
+  "-run" "TestEvaluateAcceptance"
+
+run_mutant \
+  "receipt-antidrift-obligation-removal-guard" \
+  "internal/receipt/antidrift.go" \
+  "if !exists {" \
+  "if !exists { continue } else if false {" \
+  "./internal/receipt" \
+  "-run" "TestCompareFormalObligationsTSV"
+
 run_registered_mutants
 
 elapsed_str="${SECONDS}s"
