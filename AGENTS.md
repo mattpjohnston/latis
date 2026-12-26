@@ -1,6 +1,6 @@
 # Latis repository guide
 
-Latis is a deterministic post-quantum cryptography and security hardening scanner (`--pack pqc|hardening|all`), pull request downgrade gate, live wire verifier, callable step verifier (`latis verify-step`), stdio MCP server (`latis mcp`), autonomous migration runner, multi-repo fleet orchestrator (`latis fleet`), and portable skill pack.
+Latis is a deterministic post-quantum cryptography and security hardening scanner (`--pack pqc|hardening|all`), pull request downgrade gate, live wire verifier, callable step verifier (`latis verify-step`), receipt verifier (`latis receipt verify`), stdio MCP server (`latis mcp`), autonomous migration runner, multi-repo fleet orchestrator (`latis fleet`), and portable skill pack.
 
 This repository pushes invariants into deterministic tooling first, reserving prose rules only for judgment calls no tool can decide.
 
@@ -14,9 +14,9 @@ Run `./scripts/install-hooks` once per clone to wire `.githooks/pre-commit` (`./
    - Integration & E2E: `cmd/latis/main_test.go`, `internal/bench/` (`./scripts/bench`).
    - Golden snapshots & open-format contracts: `internal/output/{golden,contract}_test.go` (CycloneDX 1.7 CBOM, SARIF 2.1.0, PR Markdown, plan Markdown).
    - Property-based (`testing/quick`), model-based state machine, and differential tests: `internal/policy/{property,model}_test.go`, `internal/scanner/differential_test.go`.
-   - Native fuzzing: `./scripts/fuzz` (`FuzzLoadAuditState`, `FuzzScanFileBytes`, `FuzzParseChallengerVerdict`, `FuzzLoadCheckpoint`, `FuzzLoadManifest`, `FuzzMCPJSONRPCRequest`).
+   - Native fuzzing: `./scripts/fuzz` (`FuzzLoadAuditState`, `FuzzScanFileBytes`, `FuzzParseChallengerVerdict`, `FuzzLoadCheckpoint`, `FuzzLoadManifest`, `FuzzMCPJSONRPCRequest`, `FuzzParseReceipt`).
    - Mutation testing: `./scripts/mutate` (kills 100% of security-invariant mutants).
-4. **Formal methods**: `formal/policy_invariants.smt2` verifies properties of the encoded model via Z3 (`./scripts/verify-formal`, 30 named obligations listed in `formal/obligations.tsv`: 21 property `unsat`, 2 Proof 1a exclusion `unsat`, and 7 context `sat` reachability checks covering policy monotonicity, cross-file compatibility soundness, audit-state trust-lattice monotonicity, clean-file skip losslessness, challenger fail-closed soundness, fleet budget/checkpoint/PR/resume soundness in Proofs 6a to 6g, and pluggable rule pack isolation, hardening PR gate monotonicity, and live exposure drift soundness in Proofs 7a to 7c).
+4. **Formal methods**: `formal/policy_invariants.smt2` verifies properties of the encoded model via Z3 (`./scripts/verify-formal`, 33 named obligations listed in `formal/obligations.tsv`: 23 property `unsat`, 2 Proof 1a exclusion `unsat`, and 8 context `sat` reachability checks covering policy monotonicity, cross-file compatibility soundness, audit-state trust-lattice monotonicity, clean-file skip losslessness, challenger fail-closed soundness, fleet budget/checkpoint/PR/resume soundness in Proofs 6a to 6g, pluggable rule pack isolation, hardening PR gate monotonicity, and live exposure drift soundness in Proofs 7a to 7c, and receipt acceptance and anti-drift specification monotonicity in Proof 8b).
 5. **Runtime invariants & deterministic simulation**: `model.*.ValidateInvariants()`, `fleet.Checkpoint.ValidateInvariants()`, `latis verify --loopback`, and seeded simulation tests in `internal/migrate/sim_test.go`.
 6. **Feedback loop**: `./scripts/verify --fast` for sub-10s inner iteration; `./scripts/verify` for the full hermetic gate including reproducible `CGO_ENABLED=0` static build SHA-256 verification and `latis scan . --fail-on-error`.
 7. **Agent judgment & skill evals**: `skills/` contains portable agent guidance only for judgment calls tools cannot decide, verified by `evals/skills_eval_test.go` and `./scripts/eval-skills` (supports `--live --agent <cli>` A/B evaluation).

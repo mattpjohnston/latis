@@ -17,6 +17,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/receipt"
 )
 
 // VerifyStepSchemaVersion identifies the versioned JSON contract of latis verify-step.
@@ -24,19 +25,23 @@ const VerifyStepSchemaVersion = "latis-verify-step/v1"
 
 // VerifyStepOptions configures standalone verification of an independently authored change.
 type VerifyStepOptions struct {
-	RepoRoot        string
-	Policy          policy.Policy
-	PlanPath        string
-	StepID          string
-	BaseRef         string
-	HeadRef         string
-	Targets         []string
-	Rules           []model.RuleID
-	NoExec          bool
-	Challenger      string
-	ChallengerCmd   string
-	ChallengerModel string
-	AgentTimeout    time.Duration
+	RepoRoot             string
+	Policy               policy.Policy
+	PlanPath             string
+	StepID               string
+	BaseRef              string
+	HeadRef              string
+	Targets              []string
+	Rules                []model.RuleID
+	NoExec               bool
+	Challenger           string
+	ChallengerCmd        string
+	ChallengerModel      string
+	AgentTimeout         time.Duration
+	RequiredManifestPath string
+	ReceiptPath          string
+	LatisVersion         string
+	EvalNow              time.Time
 
 	// Optional dependency hooks for hermetic testing. Nil uses standard OS defaults.
 	ChallengerRunner AgentRunner
@@ -46,25 +51,30 @@ type VerifyStepOptions struct {
 
 // VerifyStepReport is the structured result emitted by RunVerifyStep and latis verify-step.
 type VerifyStepReport struct {
-	SchemaVersion    string              `json:"schema_version"`
-	Verdict          model.VerifyVerdict `json:"verdict"`
-	ExecutionMode    string              `json:"execution_mode"`
-	Policy           string              `json:"policy"`
-	Pack             model.PackID        `json:"pack"`
-	Repo             string              `json:"repo"`
-	BaseRef          string              `json:"base_ref"`
-	HeadRef          string              `json:"head_ref"`
-	BaseSHA          string              `json:"base_sha"`
-	HeadCommitSHA    string              `json:"head_commit_sha"`
-	HeadTreeSHA      string              `json:"head_tree_sha"`
-	StepID           string              `json:"step_id,omitempty"`
-	ApprovedTargets  []string            `json:"approved_targets,omitempty"`
-	EffectiveTargets []string            `json:"effective_targets,omitempty"`
-	ScopeOverridden  bool                `json:"scope_overridden,omitempty"`
-	ChangedFiles     []string            `json:"changed_files"`
-	Checks           []CheckResult       `json:"checks"`
-	Challenger       *ChallengerResult   `json:"challenger,omitempty"`
-	ElapsedMS        float64             `json:"elapsed_ms"`
+	SchemaVersion    string               `json:"schema_version"`
+	Verdict          model.VerifyVerdict  `json:"verdict"`
+	ExecutionMode    string               `json:"execution_mode"`
+	Policy           string               `json:"policy"`
+	Pack             model.PackID         `json:"pack"`
+	Repo             string               `json:"repo"`
+	BaseRef          string               `json:"base_ref"`
+	HeadRef          string               `json:"head_ref"`
+	BaseSHA          string               `json:"base_sha"`
+	HeadCommitSHA    string               `json:"head_commit_sha"`
+	HeadTreeSHA      string               `json:"head_tree_sha"`
+	StepID           string               `json:"step_id,omitempty"`
+	ReceiptID        string               `json:"receipt_id,omitempty"`
+	Scope            plan.Scope           `json:"scope,omitempty"`
+	Rules            []model.RuleID       `json:"rules,omitempty"`
+	VerifyCmds       []string             `json:"verify_cmds,omitempty"`
+	StepFindings     []receipt.FindingRef `json:"step_findings,omitempty"`
+	ApprovedTargets  []string             `json:"approved_targets,omitempty"`
+	EffectiveTargets []string             `json:"effective_targets,omitempty"`
+	ScopeOverridden  bool                 `json:"scope_overridden,omitempty"`
+	ChangedFiles     []string             `json:"changed_files"`
+	Checks           []CheckResult        `json:"checks"`
+	Challenger       *ChallengerResult    `json:"challenger,omitempty"`
+	ElapsedMS        float64              `json:"elapsed_ms"`
 }
 
 // RunVerifyStep verifies base..head inside repoRoot using the exact immutable-object
@@ -83,6 +93,23 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 	}
 	if strings.TrimSpace(opts.ChallengerModel) != "" && !hasChallenger {
 		return nil, errors.New("--challenger-model requires --challenger or --challenger-cmd")
+	}
+	if opts.ReceiptPath != "" && strings.TrimSpace(opts.ReceiptPath) == "" {
+		return nil, errors.New("invalid --receipt path: must not be whitespace-only")
+	}
+	if opts.RequiredManifestPath != "" && strings.TrimSpace(opts.RequiredManifestPath) == "" {
+		return nil, errors.New("invalid --required-manifest path: must not be whitespace-only")
+	}
+	var (
+		explicitManifest       *receipt.RequiredManifest
+		requiredManifestDigest string
+	)
+	if opts.RequiredManifestPath != "" {
+		var manifestErr error
+		explicitManifest, requiredManifestDigest, manifestErr = loadRequiredManifestFile(opts.RequiredManifestPath)
+		if manifestErr != nil {
+			return nil, manifestErr
+		}
 	}
 	if len(opts.Rules) > 0 {
 		validRules, ruleErr := validateCanonicalRuleIDs(opts.Rules)
@@ -303,7 +330,18 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 		verifyDir = wtDir
 	}
 
-	checks, changed, allPassed := verifyStepAtCommitWithMode(ctx, verifyDir, step, opts.Policy, baseSHA, headCommitSHA, headTreeSHA, opts.NoExec)
+	evalNow := opts.EvalNow
+	if evalNow.IsZero() {
+		evalNow = time.Now().UTC()
+	} else {
+		evalNow = evalNow.UTC()
+	}
+
+	checks, changed, allPassed := verifyStepAtCommitWithOptions(ctx, verifyDir, step, opts.Policy, baseSHA, headCommitSHA, headTreeSHA, verifyStepOptions{
+		noExec:           opts.NoExec,
+		evalNow:          evalNow,
+		requiredManifest: explicitManifest,
+	})
 
 	var chalRes *ChallengerResult
 	if !opts.NoExec && allPassed && challengerRunner != nil {
@@ -326,7 +364,7 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 		changed = []string{}
 	}
 
-	return &VerifyStepReport{
+	rep := &VerifyStepReport{
 		SchemaVersion:    VerifyStepSchemaVersion,
 		Verdict:          computeVerifyVerdict(checks),
 		ExecutionMode:    mode,
@@ -339,6 +377,10 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 		HeadCommitSHA:    headCommitSHA,
 		HeadTreeSHA:      headTreeSHA,
 		StepID:           step.ID,
+		Scope:            step.Scope,
+		Rules:            slices.Clone(step.Rules),
+		VerifyCmds:       slices.Clone(step.VerifyCmds),
+		StepFindings:     toFindingRefs(step.Findings),
 		ApprovedTargets:  approvedTargets,
 		EffectiveTargets: effectiveTargets,
 		ScopeOverridden:  scopeOverridden,
@@ -346,7 +388,28 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 		Checks:           checks,
 		Challenger:       chalRes,
 		ElapsedMS:        elapsedMS(start),
-	}, nil
+	}
+
+	if opts.ReceiptPath != "" {
+		manifestDigest := requiredManifestDigest
+		if manifestDigest == "" {
+			if baseRaw, present, readErr := readGitRegularBlob(ctx, opts.RepoRoot, baseSHA, receipt.DefaultManifestRelPath); readErr == nil && present {
+				if _, parseErr := receipt.ParseRequiredManifest(baseRaw); parseErr == nil {
+					manifestDigest = receipt.SHA256Digest(baseRaw)
+				}
+			}
+		}
+		rcpt, buildErr := BuildReceiptFromVerifyStep(rep, opts.Policy, opts.LatisVersion, evalNow, manifestDigest)
+		if buildErr != nil {
+			return nil, fmt.Errorf("build verification receipt: %w", buildErr)
+		}
+		if writeErr := WriteReceiptAtomic(opts.ReceiptPath, rcpt); writeErr != nil {
+			return nil, fmt.Errorf("write verification receipt: %w", writeErr)
+		}
+		rep.ReceiptID = rcpt.ReceiptID
+	}
+
+	return rep, nil
 }
 
 func parseVerifyTargetTokens(raw []string) []string {

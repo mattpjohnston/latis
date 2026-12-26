@@ -29,3 +29,6 @@ ctx_7_pack_hardening_witnesses	context	sat	internal/model/types.go	internal/poli
 proof_7a	property	unsat	internal/model/types.go	internal/policy/hardening_test.go
 proof_7b	property	unsat	internal/diffgate/diffgate.go	internal/diffgate/hardening_test.go
 proof_7c	property	unsat	internal/probe/exposure.go	internal/probe/exposure_test.go
+ctx_8b_receipt_witness	context	sat	internal/receipt/verify.go	internal/receipt/receipt_test.go
+proof_8b_receipt_acceptance	property	unsat	internal/receipt/verify.go	internal/receipt/receipt_test.go
+proof_8b_antidrift_monotonicity	property	unsat	internal/receipt/antidrift.go	internal/receipt/receipt_test.go

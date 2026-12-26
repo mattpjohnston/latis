@@ -1,0 +1,435 @@
+package receipt
+
+import (
+	"errors"
+	"fmt"
+	"path"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/mattpjohnston/latis/internal/model"
+)
+
+const (
+	// SchemaVersion identifies the versioned JSON schema for verification receipts.
+	SchemaVersion = "latis-receipt/v1"
+	// ManifestSchemaVersion identifies the versioned JSON schema for required-checks manifests.
+	ManifestSchemaVersion = "latis-required-checks/v1"
+	// SemanticsVersion identifies the receipt evaluation semantics version.
+	SemanticsVersion = "1"
+	// DefaultManifestRelPath is the default repository-relative path for the required-checks manifest.
+	DefaultManifestRelPath = ".latis/required-checks.json"
+	// DefaultFormalObligationsRelPath is the default repository-relative path for the formal obligations TSV.
+	DefaultFormalObligationsRelPath = "formal/obligations.tsv"
+	// MaxReceiptBytes caps the maximum size of a receipt file read from disk.
+	MaxReceiptBytes = 8 * 1024 * 1024
+	// MaxManifestBytes caps the maximum size of a required-checks manifest read from disk.
+	MaxManifestBytes = 1 * 1024 * 1024
+)
+
+// DefaultCoreChecks returns the baseline core verification checks required in every receipt.
+func DefaultCoreChecks() []string {
+	return []string{
+		"changes-present",
+		"step-scope",
+		"target-integrity",
+		"masking-exemption-guard",
+		"target-findings",
+		"latis-diff",
+		"spec-anti-drift",
+	}
+}
+
+// ExecutionContext captures the execution mode, semantics version, and assumptions under which a receipt was produced.
+type ExecutionContext struct {
+	Mode                   string   `json:"mode"`
+	SemanticsVersion       string   `json:"semantics_version"`
+	HasEnvironmentalChecks bool     `json:"has_environmental_checks"`
+	Assumptions            []string `json:"assumptions,omitempty"`
+}
+
+// CheckEntry records one verification check result inside a receipt.
+type CheckEntry struct {
+	Name           string               `json:"name"`
+	Passed         bool                 `json:"passed"`
+	Outcome        model.CheckOutcome   `json:"outcome"`
+	FailureCode    model.FailureCode    `json:"failure_code,omitempty"`
+	ReasonCode     model.ReasonCode     `json:"reason_code,omitempty"`
+	EvidenceMethod model.EvidenceMethod `json:"evidence_method"`
+	Environmental  bool                 `json:"environmental,omitempty"`
+	OutputSHA256   string               `json:"output_sha256,omitempty"`
+}
+
+// ObligationEngine identifies the solver or checker engine that evaluated an obligation.
+type ObligationEngine struct {
+	Name    string `json:"name"`
+	Version string `json:"version,omitempty"`
+}
+
+// ObligationCoverage records whether an obligation's evaluation covered the full declared scope.
+type ObligationCoverage struct {
+	CompleteForScope bool     `json:"complete_for_scope"`
+	Unsupported      []string `json:"unsupported,omitempty"`
+}
+
+// ObligationEvidence records the evidence tier and artifact digest supporting an obligation result.
+type ObligationEvidence struct {
+	Kind   model.EvidenceKind `json:"kind"`
+	Digest string             `json:"digest,omitempty"`
+}
+
+// ObligationEntry captures the outcome, provenance, and evidence for a single verification obligation.
+type ObligationEntry struct {
+	ID                   string                `json:"id"`
+	Version              int                   `json:"version,omitempty"`
+	ProvenanceClass      model.ProvenanceClass `json:"provenance_class"`
+	Method               model.EvidenceMethod  `json:"method"`
+	Outcome              model.CheckOutcome    `json:"outcome"`
+	ReasonCode           model.ReasonCode      `json:"reason_code,omitempty"`
+	Scope                string                `json:"scope,omitempty"`
+	PolicyDigest         string                `json:"policy_digest,omitempty"`
+	SemanticsDigest      string                `json:"semantics_digest,omitempty"`
+	ObligationDigest     string                `json:"obligation_digest,omitempty"`
+	Engine               ObligationEngine      `json:"engine"`
+	Coverage             ObligationCoverage    `json:"coverage"`
+	Assumptions          []string              `json:"assumptions,omitempty"`
+	Evidence             ObligationEvidence    `json:"evidence"`
+	CounterexampleDigest string                `json:"counterexample_digest,omitempty"`
+}
+
+// FindingRef binds a receipt to a specific finding identity and source location.
+type FindingRef struct {
+	OccurrenceID string            `json:"occurrence_id,omitempty"`
+	Fingerprint  model.Fingerprint `json:"fingerprint"`
+	RuleID       model.RuleID      `json:"rule_id"`
+	Severity     model.Severity    `json:"severity,omitempty"`
+	Message      string            `json:"message,omitempty"`
+	File         string            `json:"file"`
+	Line         int               `json:"line,omitempty"`
+}
+
+// ChallengerEntry records non-authoritative adversarial challenger review metadata.
+type ChallengerEntry struct {
+	Authoritative bool   `json:"authoritative"`
+	Runner        string `json:"runner,omitempty"`
+	Model         string `json:"model,omitempty"`
+	Verdict       string `json:"verdict"`
+	SummarySHA256 string `json:"summary_sha256,omitempty"`
+}
+
+// AgentActionsEntry summarizes audited agent actions recorded alongside a change.
+type AgentActionsEntry struct {
+	EnforcementLevel string `json:"enforcement_level"`
+	Digest           string `json:"digest,omitempty"`
+	Count            int    `json:"count"`
+	DeniedCount      int    `json:"denied_count"`
+}
+
+// SignatureEntry holds a detached cryptographic signature over the unsigned canonical receipt.
+type SignatureEntry struct {
+	Algorithm string `json:"algorithm"`
+	KeyID     string `json:"key_id,omitempty"`
+	Value     string `json:"value"`
+}
+
+// Receipt is the canonical, content-addressed verification artifact emitted by Latis.
+type Receipt struct {
+	Schema                 string                `json:"schema"`
+	ReceiptID              string                `json:"receipt_id,omitempty"`
+	ProvenanceClass        model.ProvenanceClass `json:"provenance_class"`
+	CreatedAt              string                `json:"created_at,omitempty"`
+	EvaluationTimestamp    string                `json:"evaluation_timestamp"`
+	LatisVersion           string                `json:"latis_version,omitempty"`
+	Policy                 string                `json:"policy"`
+	PolicyDigest           string                `json:"policy_digest"`
+	Pack                   model.PackID          `json:"pack"`
+	Repo                   string                `json:"repo,omitempty"`
+	BaseRef                string                `json:"base_ref,omitempty"`
+	HeadRef                string                `json:"head_ref,omitempty"`
+	BaseSHA                string                `json:"base_sha"`
+	HeadCommitSHA          string                `json:"head_commit_sha"`
+	HeadTreeSHA            string                `json:"head_tree_sha"`
+	StepID                 string                `json:"step_id,omitempty"`
+	StepDigest             string                `json:"step_digest,omitempty"`
+	Scope                  string                `json:"scope,omitempty"`
+	ApprovedTargets        []string              `json:"approved_targets,omitempty"`
+	TargetFiles            []string              `json:"target_files,omitempty"`
+	ScopeOverridden        bool                  `json:"scope_overridden,omitempty"`
+	Rules                  []string              `json:"rules,omitempty"`
+	VerifyCmds             []string              `json:"verify_cmds,omitempty"`
+	StepFindings           []FindingRef          `json:"step_findings,omitempty"`
+	ChangedFiles           []string              `json:"changed_files,omitempty"`
+	ExecutionContext       ExecutionContext      `json:"execution_context"`
+	RequiredManifestDigest string                `json:"required_manifest_digest,omitempty"`
+	Checks                 []CheckEntry          `json:"checks"`
+	ChecksDigest           string                `json:"checks_digest"`
+	Obligations            []ObligationEntry     `json:"obligations,omitempty"`
+	FindingRefs            []FindingRef          `json:"finding_refs,omitempty"`
+	Challenger             *ChallengerEntry      `json:"challenger,omitempty"`
+	AgentActions           *AgentActionsEntry    `json:"agent_actions,omitempty"`
+	Verdict                model.VerifyVerdict   `json:"verdict"`
+	Signature              *SignatureEntry       `json:"signature,omitempty"`
+}
+
+// RequiredManifest declares repository-enforced required checks, obligations, and protected spec paths.
+type RequiredManifest struct {
+	Schema                 string       `json:"schema"`
+	Policy                 string       `json:"policy,omitempty"`
+	Pack                   model.PackID `json:"pack,omitempty"`
+	RequiredChecks         []string     `json:"required_checks,omitempty"`
+	RequiredObligations    []string     `json:"required_obligations,omitempty"`
+	ProtectedSpecPaths     []string     `json:"protected_spec_paths,omitempty"`
+	AllowScopeOverride     bool         `json:"allow_scope_override,omitempty"`
+	AllowEnvironmentalSkip bool         `json:"allow_environmental_skip,omitempty"`
+}
+
+// ValidateInvariants enforces schema, enum, required-field, timestamp, and non-authoritative challenger invariants on r.
+func (r *Receipt) ValidateInvariants() error {
+	if r == nil {
+		return errors.New("receipt invariant violated: nil receipt")
+	}
+	if r.Schema != SchemaVersion {
+		return fmt.Errorf("receipt invariant violated: unsupported schema %q (want %q)", r.Schema, SchemaVersion)
+	}
+	if !r.ProvenanceClass.IsValid() {
+		return fmt.Errorf("receipt invariant violated: invalid provenance_class %q", r.ProvenanceClass)
+	}
+	if !r.Pack.IsValid() {
+		return fmt.Errorf("receipt invariant violated: invalid pack %q", r.Pack)
+	}
+	if !r.Verdict.IsValid() {
+		return fmt.Errorf("receipt invariant violated: invalid verdict %q", r.Verdict)
+	}
+	if !isValidGitHexSHA(r.BaseSHA) {
+		return fmt.Errorf("receipt invariant violated: invalid base_sha %q (want 40- or 64-char lowercase hex)", r.BaseSHA)
+	}
+	if !isValidGitHexSHA(r.HeadCommitSHA) {
+		return fmt.Errorf("receipt invariant violated: invalid head_commit_sha %q (want 40- or 64-char lowercase hex)", r.HeadCommitSHA)
+	}
+	if !isValidGitHexSHA(r.HeadTreeSHA) {
+		return fmt.Errorf("receipt invariant violated: invalid head_tree_sha %q (want 40- or 64-char lowercase hex)", r.HeadTreeSHA)
+	}
+	if strings.TrimSpace(r.Policy) == "" {
+		return errors.New("receipt invariant violated: empty policy")
+	}
+	if strings.TrimSpace(r.PolicyDigest) == "" {
+		return errors.New("receipt invariant violated: empty policy_digest")
+	}
+	if strings.TrimSpace(r.EvaluationTimestamp) == "" {
+		return errors.New("receipt invariant violated: empty evaluation_timestamp")
+	}
+	if _, err := time.Parse(time.RFC3339Nano, r.EvaluationTimestamp); err != nil {
+		return fmt.Errorf("receipt invariant violated: invalid evaluation_timestamp %q: %w", r.EvaluationTimestamp, err)
+	}
+	if r.CreatedAt != "" {
+		if _, err := time.Parse(time.RFC3339Nano, r.CreatedAt); err != nil {
+			return fmt.Errorf("receipt invariant violated: invalid created_at %q: %w", r.CreatedAt, err)
+		}
+	}
+	if r.Checks == nil {
+		return errors.New("receipt invariant violated: checks must not be nil")
+	}
+	seenChecks := make(map[string]struct{}, len(r.Checks))
+	for i, chk := range r.Checks {
+		if strings.TrimSpace(chk.Name) == "" {
+			return fmt.Errorf("receipt invariant violated: check %d has empty name", i)
+		}
+		if _, dup := seenChecks[chk.Name]; dup {
+			return fmt.Errorf("receipt invariant violated: duplicate check name %q", chk.Name)
+		}
+		seenChecks[chk.Name] = struct{}{}
+		if !chk.Outcome.IsValid() {
+			return fmt.Errorf("receipt invariant violated: check %q has invalid outcome %q", chk.Name, chk.Outcome)
+		}
+		if !chk.FailureCode.IsValid() {
+			return fmt.Errorf("receipt invariant violated: check %q has invalid failure_code %q", chk.Name, chk.FailureCode)
+		}
+		if !chk.ReasonCode.IsValid() {
+			return fmt.Errorf("receipt invariant violated: check %q has invalid reason_code %q", chk.Name, chk.ReasonCode)
+		}
+		if !chk.EvidenceMethod.IsValid() {
+			return fmt.Errorf("receipt invariant violated: check %q has invalid evidence_method %q", chk.Name, chk.EvidenceMethod)
+		}
+		if chk.Passed {
+			if !chk.Outcome.IsSatisfied() {
+				return fmt.Errorf("receipt invariant violated: check %q passed=true contradicts outcome %q", chk.Name, chk.Outcome)
+			}
+			if chk.FailureCode != model.FailureNone {
+				return fmt.Errorf("receipt invariant violated: check %q passed=true contradicts failure_code %q", chk.Name, chk.FailureCode)
+			}
+		} else if chk.Outcome.IsSatisfied() {
+			return fmt.Errorf("receipt invariant violated: check %q passed=false contradicts outcome %q", chk.Name, chk.Outcome)
+		}
+	}
+	seenObligations := make(map[string]struct{}, len(r.Obligations))
+	for i, ob := range r.Obligations {
+		if strings.TrimSpace(ob.ID) == "" {
+			return fmt.Errorf("receipt invariant violated: obligation %d has empty id", i)
+		}
+		if _, dup := seenObligations[ob.ID]; dup {
+			return fmt.Errorf("receipt invariant violated: duplicate obligation id %q", ob.ID)
+		}
+		seenObligations[ob.ID] = struct{}{}
+		if !ob.ProvenanceClass.IsValid() {
+			return fmt.Errorf("receipt invariant violated: obligation %q has invalid provenance_class %q", ob.ID, ob.ProvenanceClass)
+		}
+		if !ob.Method.IsValid() {
+			return fmt.Errorf("receipt invariant violated: obligation %q has invalid method %q", ob.ID, ob.Method)
+		}
+		if !ob.Outcome.IsValid() {
+			return fmt.Errorf("receipt invariant violated: obligation %q has invalid outcome %q", ob.ID, ob.Outcome)
+		}
+		if !ob.ReasonCode.IsValid() {
+			return fmt.Errorf("receipt invariant violated: obligation %q has invalid reason_code %q", ob.ID, ob.ReasonCode)
+		}
+		if !ob.Evidence.Kind.IsValid() {
+			return fmt.Errorf("receipt invariant violated: obligation %q has invalid evidence.kind %q", ob.ID, ob.Evidence.Kind)
+		}
+	}
+	for i, ref := range r.StepFindings {
+		if ref.Line < 0 {
+			return fmt.Errorf("receipt invariant violated: step_finding %d has negative line %d", i, ref.Line)
+		}
+		if ref.Severity != "" && !ref.Severity.IsValid() {
+			return fmt.Errorf("receipt invariant violated: step_finding %d has invalid severity %q", i, ref.Severity)
+		}
+	}
+	for i, ref := range r.FindingRefs {
+		if ref.Line < 0 {
+			return fmt.Errorf("receipt invariant violated: finding_ref %d has negative line %d", i, ref.Line)
+		}
+		if ref.Severity != "" && !ref.Severity.IsValid() {
+			return fmt.Errorf("receipt invariant violated: finding_ref %d has invalid severity %q", i, ref.Severity)
+		}
+	}
+	if r.Challenger != nil && r.Challenger.Authoritative {
+		return errors.New("receipt invariant violated: challenger entry must not be authoritative")
+	}
+	if r.AgentActions != nil && (r.AgentActions.Count < 0 || r.AgentActions.DeniedCount < 0) {
+		return errors.New("receipt invariant violated: agent_actions counts must be non-negative")
+	}
+	return nil
+}
+
+// ValidateInvariants enforces schema, pack, and protected-spec-path invariants on m.
+func (m *RequiredManifest) ValidateInvariants() error {
+	if m == nil {
+		return errors.New("required manifest invariant violated: nil manifest")
+	}
+	if m.Schema != ManifestSchemaVersion {
+		return fmt.Errorf("required manifest invariant violated: unsupported schema %q (want %q)", m.Schema, ManifestSchemaVersion)
+	}
+	if m.Policy != "" && strings.TrimSpace(m.Policy) == "" {
+		return errors.New("required manifest invariant violated: policy must not be whitespace-only")
+	}
+	if m.Pack != "" && !m.Pack.IsValid() {
+		return fmt.Errorf("required manifest invariant violated: invalid pack %q", m.Pack)
+	}
+	for i, chk := range m.RequiredChecks {
+		if strings.TrimSpace(chk) == "" {
+			return fmt.Errorf("required manifest invariant violated: required_checks[%d] is empty", i)
+		}
+	}
+	for i, ob := range m.RequiredObligations {
+		if strings.TrimSpace(ob) == "" {
+			return fmt.Errorf("required manifest invariant violated: required_obligations[%d] is empty", i)
+		}
+	}
+	for i, specPath := range m.ProtectedSpecPaths {
+		if strings.Contains(specPath, "**") {
+			return fmt.Errorf("required manifest invariant violated: protected_spec_paths[%d] %q must not contain unsupported ** glob syntax", i, specPath)
+		}
+		clean, err := validateConfinedRelPath(specPath)
+		if err != nil {
+			return fmt.Errorf("required manifest invariant violated: protected_spec_paths[%d] %w", i, err)
+		}
+		if _, matchErr := path.Match(clean, ""); matchErr != nil {
+			return fmt.Errorf("required manifest invariant violated: protected_spec_paths[%d] %q invalid pattern: %w", i, specPath, matchErr)
+		}
+	}
+	return nil
+}
+
+func isValidGitHexSHA(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// NormalizeAndSeal deterministically sorts and deduplicates set-semantic slices,
+// validates invariants, and computes ChecksDigest and ReceiptID (excluding ReceiptID and Signature).
+func NormalizeAndSeal(r *Receipt) error {
+	if r == nil {
+		return errors.New("cannot seal nil receipt")
+	}
+	r.ApprovedTargets = normalizeSortedSet(r.ApprovedTargets)
+	r.TargetFiles = normalizeSortedSet(r.TargetFiles)
+	r.Rules = normalizeSortedSet(r.Rules)
+	r.ChangedFiles = normalizeSortedSet(r.ChangedFiles)
+	r.ExecutionContext.Assumptions = normalizeSortedSet(r.ExecutionContext.Assumptions)
+	if r.Checks == nil {
+		r.Checks = []CheckEntry{}
+	}
+
+	if err := r.ValidateInvariants(); err != nil {
+		return err
+	}
+
+	checksDigest, err := CanonicalDigest(r.Checks)
+	if err != nil {
+		return fmt.Errorf("compute checks_digest: %w", err)
+	}
+	r.ChecksDigest = checksDigest
+
+	unsigned := *r
+	unsigned.ReceiptID = ""
+	unsigned.Signature = nil
+	receiptID, err := CanonicalDigest(unsigned)
+	if err != nil {
+		return fmt.Errorf("compute receipt_id: %w", err)
+	}
+	r.ReceiptID = receiptID
+	return nil
+}
+
+func normalizeSortedSet(items []string) []string {
+	if len(items) == 0 {
+		return items
+	}
+	out := slices.Clone(items)
+	sort.Strings(out)
+	return slices.Compact(out)
+}
+
+// ParseReceipt strictly decodes a JSON receipt and validates its domain invariants.
+func ParseReceipt(data []byte) (*Receipt, error) {
+	var r Receipt
+	if err := DecodeStrictJSON(data, &r); err != nil {
+		return nil, fmt.Errorf("parse receipt: %w", err)
+	}
+	if err := r.ValidateInvariants(); err != nil {
+		return nil, fmt.Errorf("validate receipt: %w", err)
+	}
+	return &r, nil
+}
+
+// ParseRequiredManifest strictly decodes a JSON required-checks manifest and validates its invariants.
+func ParseRequiredManifest(data []byte) (*RequiredManifest, error) {
+	var m RequiredManifest
+	if err := DecodeStrictJSON(data, &m); err != nil {
+		return nil, fmt.Errorf("parse required manifest: %w", err)
+	}
+	if err := m.ValidateInvariants(); err != nil {
+		return nil, fmt.Errorf("validate required manifest: %w", err)
+	}
+	return &m, nil
+}

@@ -49,6 +49,7 @@ const (
 	FailureDiffRegression    FailureCode = "diff_regression"
 	FailureVerifyCmdFailed   FailureCode = "verify_cmd_failed"
 	FailureChallengerReject  FailureCode = "challenger_rejected"
+	FailureSpecDrift         FailureCode = "spec_drift"
 )
 
 // IsValid reports whether c is a defined FailureCode enum value.
@@ -63,7 +64,8 @@ func (c FailureCode) IsValid() bool {
 		FailureFindingUnresolved,
 		FailureDiffRegression,
 		FailureVerifyCmdFailed,
-		FailureChallengerReject:
+		FailureChallengerReject,
+		FailureSpecDrift:
 		return true
 	default:
 		return false
@@ -84,6 +86,8 @@ const (
 	ReasonModelMismatch         ReasonCode = "model_mismatch"
 	ReasonCertificateInvalid    ReasonCode = "certificate_invalid"
 	ReasonExecDisabled          ReasonCode = "exec_disabled"
+	ReasonSpecWeakened          ReasonCode = "spec_weakened"
+	ReasonScopeNarrowed         ReasonCode = "scope_narrowed"
 )
 
 // IsValid reports whether c is a defined ReasonCode enum value.
@@ -97,7 +101,55 @@ func (c ReasonCode) IsValid() bool {
 		ReasonCheckerUnavailable,
 		ReasonModelMismatch,
 		ReasonCertificateInvalid,
-		ReasonExecDisabled:
+		ReasonExecDisabled,
+		ReasonSpecWeakened,
+		ReasonScopeNarrowed:
+		return true
+	default:
+		return false
+	}
+}
+
+// ProvenanceClass separates where a verification claim originated from how strong its evidence is.
+type ProvenanceClass string
+
+// ProvenanceClass values.
+const (
+	ProvenanceIndependentlyVerified ProvenanceClass = "independently_verified"
+	ProvenanceObserved              ProvenanceClass = "observed"
+	ProvenanceAsserted              ProvenanceClass = "asserted"
+)
+
+// IsValid reports whether p is a defined ProvenanceClass enum value.
+func (p ProvenanceClass) IsValid() bool {
+	switch p {
+	case ProvenanceIndependentlyVerified, ProvenanceObserved, ProvenanceAsserted:
+		return true
+	default:
+		return false
+	}
+}
+
+// EvidenceKind classifies the 5-tier strength hierarchy of verification evidence.
+type EvidenceKind string
+
+// EvidenceKind values.
+const (
+	EvidencePassedTest                EvidenceKind = "passed_test"
+	EvidenceSolverResult              EvidenceKind = "solver_result"
+	EvidenceReplayableObligation      EvidenceKind = "replayable_obligation"
+	EvidenceCheckedProofCertificate   EvidenceKind = "checked_proof_certificate"
+	EvidenceImplementationLinkedProof EvidenceKind = "implementation_linked_proof"
+)
+
+// IsValid reports whether k is a defined EvidenceKind enum value.
+func (k EvidenceKind) IsValid() bool {
+	switch k {
+	case EvidencePassedTest,
+		EvidenceSolverResult,
+		EvidenceReplayableObligation,
+		EvidenceCheckedProofCertificate,
+		EvidenceImplementationLinkedProof:
 		return true
 	default:
 		return false

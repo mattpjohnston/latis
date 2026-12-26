@@ -13,7 +13,7 @@ Latis serves humans reading CLI/PR/Markdown reports and software agents consumin
 ## CLI and MCP ergonomics
 
 - Use explicit, deterministic exit codes in `latis verify-step`: `0` passed, `1` failed or review required, `2` invalid flags, plans, or refs. (`latis scan` exits `0` with error-severity findings unless `--fail-on-error` is set; `latis diff` exits `1` on a bad ref.)
-- Keep `latis mcp` passive by default (`--allow-exec=false`) and expose a minimal tool surface (`latis_scan`, `latis_diff`, `latis_plan`, `latis_verify_step`, `latis_probe`, `latis_audit_status`) with no ambient file-write tools.
+- Keep `latis mcp` passive by default (`--allow-exec=false`) and expose a minimal tool surface (`latis_scan`, `latis_diff`, `latis_plan`, `latis_verify_step`, `latis_receipt_verify`, `latis_probe`, `latis_audit_status`) with no ambient file-write tools.
 - Print actionable diagnostics to stderr and clean parseable payloads to stdout when machine output is enabled.
 - Stop retries on repeated failure fingerprints or retry-budget exhaustion instead of looping silently.
 

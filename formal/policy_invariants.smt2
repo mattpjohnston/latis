@@ -2629,3 +2629,454 @@
 (echo "OBLIGATION:proof_7c")
 (check-sat)
 (pop)
+
+; =============================================================================
+; THEOREM 8b: Receipt Epistemic Separation, Acceptance Rule, and
+;             Anti-Drift Specification Monotonicity
+; Source: internal/receipt/verify.go (EvaluateAcceptance, EvaluateScopeCompleteness,
+;                                     VerifyIntegrity),
+;         internal/receipt/antidrift.go (CompareRequiredManifests,
+;                                        CompareFormalObligationsTSV,
+;                                        CheckProtectedSpecPaths)
+; =============================================================================
+
+; Receipt integrity verification status from internal/receipt/verify.go
+(declare-datatype ReceiptIntegrity (
+  (ri_valid)
+  (ri_invalid)
+))
+
+; Receipt epistemic provenance class from internal/model/types.go
+(declare-datatype ReceiptProvenance (
+  (rp_verified)
+  (rp_observed)
+  (rp_asserted)
+))
+
+; Receipt git revision binding status from internal/receipt/verify.go
+(declare-datatype ReceiptGitBinding (
+  (rgb_valid)
+  (rgb_invalid)
+  (rgb_not_checked)
+))
+
+; Receipt deterministic/environmental replay status from internal/receipt/verify.go
+(declare-datatype ReceiptReplay (
+  (rr_matched)
+  (rr_mismatch)
+  (rr_not_performed)
+  (rr_env_skipped)
+))
+
+; Receipt required check/obligation/target scope status from internal/receipt/verify.go
+(declare-datatype ReceiptScope (
+  (rs_complete)
+  (rs_narrowed)
+  (rs_not_checked)
+))
+
+; Receipt trusted producer status from internal/receipt/verify.go
+(declare-datatype ReceiptProducer (
+  (rprod_verified)
+  (rprod_not_established)
+))
+
+; Receipt verification verdict from internal/model/types.go
+(declare-datatype ReceiptVerdict (
+  (rv_passed)
+  (rv_failed)
+  (rv_review_required)
+))
+
+; Receipt manifest policy classification from internal/receipt/antidrift.go
+(declare-datatype ReceiptPolicy (
+  (rpol_unset)
+  (rpol_nsa_hybrid_2026)
+  (rpol_quantum_leap_2027)
+  (rpol_cnsa_2_0)
+  (rpol_custom_a)
+  (rpol_custom_b)
+))
+
+(define-fun receipt_policy_rank ((p ReceiptPolicy)) Int
+  (ite (= p rpol_nsa_hybrid_2026) 1
+  (ite (= p rpol_quantum_leap_2027) 2
+  (ite (= p rpol_cnsa_2_0) 3
+       0))))
+
+(define-fun receipt_policy_not_weakened ((base_pol ReceiptPolicy) (head_pol ReceiptPolicy)) Bool
+  (=> (not (= base_pol rpol_unset))
+      (and (not (= head_pol rpol_unset))
+           (ite (> (receipt_policy_rank base_pol) 0)
+                (and (> (receipt_policy_rank head_pol) 0)
+                     (>= (receipt_policy_rank head_pol) (receipt_policy_rank base_pol)))
+                (= head_pol base_pol)))))
+
+; Models internal/receipt/verify.go:EvaluateAcceptance
+(define-fun receipt_change_accepted
+  ((integrity ReceiptIntegrity)
+   (provenance ReceiptProvenance)
+   (verdict ReceiptVerdict)
+   (all_checks_satisfied Bool)
+   (git_binding ReceiptGitBinding)
+   (scope ReceiptScope)
+   (no_spec_drift Bool)
+   (challenger_ok Bool)
+   (replay ReceiptReplay)
+   (det_replay_matched Bool)
+   (allow_env_skip Bool)
+   (producer ReceiptProducer)) Bool
+  (and
+    (= integrity ri_valid)
+    (= provenance rp_verified)
+    (= verdict rv_passed)
+    all_checks_satisfied
+    (not (= git_binding rgb_invalid))
+    (not (= replay rr_mismatch))
+    (= scope rs_complete)
+    no_spec_drift
+    challenger_ok
+    (or (= replay rr_matched)
+        (and (= replay rr_env_skipped) allow_env_skip det_replay_matched)
+        (= producer rprod_verified))))
+
+; Models internal/receipt/antidrift.go:CompareRequiredManifests + CompareFormalObligationsTSV
+(define-fun spec_antidrift_ok
+  ((base_manifest_exists Bool)
+   (base_manifest_valid Bool)
+   (head_manifest_present Bool)
+   (head_manifest_valid Bool)
+   (checks_retained Bool)
+   (obligations_retained Bool)
+   (protected_paths_retained Bool)
+   (base_policy ReceiptPolicy)
+   (head_policy ReceiptPolicy)
+   (base_pack PackID)
+   (head_pack PackID)
+   (base_allow_scope_override Bool)
+   (head_allow_scope_override Bool)
+   (base_allow_env_skip Bool)
+   (head_allow_env_skip Bool)
+   (base_tsv_exists Bool)
+   (base_tsv_valid Bool)
+   (head_tsv_present Bool)
+   (head_tsv_valid Bool)
+   (tsv_ids_retained Bool)
+   (tsv_kinds_not_weakened Bool)
+   (tsv_expected_not_weakened Bool)) Bool
+  (and
+    (=> (and (not base_manifest_exists) head_manifest_present)
+        head_manifest_valid)
+    (=> base_manifest_exists
+        (and base_manifest_valid
+             head_manifest_present
+             head_manifest_valid
+             checks_retained
+             obligations_retained
+             protected_paths_retained
+             (receipt_policy_not_weakened base_policy head_policy)
+             (=> (not (= base_pack pack_unset))
+                 (and (not (= head_pack pack_unset))
+                      (pack_includes head_pack base_pack)))
+             (=> (not base_allow_scope_override)
+                 (not head_allow_scope_override))
+             (=> (not base_allow_env_skip)
+                 (not head_allow_env_skip))))
+    (=> (and (not base_tsv_exists) head_tsv_present)
+        head_tsv_valid)
+    (=> base_tsv_exists
+        (and base_tsv_valid
+             head_tsv_present
+             head_tsv_valid
+             tsv_ids_retained
+             tsv_kinds_not_weakened
+             tsv_expected_not_weakened))))
+
+; Context 8b: Reachability witness confirming receipt acceptance and anti-drift
+;             monotonicity are simultaneously satisfiable (and that weakening/mismatch fails).
+(push)
+(assert (and
+  (receipt_change_accepted
+    ri_valid rp_verified rv_passed true rgb_valid rs_complete true true
+    rr_matched true false rprod_not_established)
+  (receipt_change_accepted
+    ri_valid rp_verified rv_passed true rgb_not_checked rs_complete true true
+    rr_env_skipped true true rprod_not_established)
+  (receipt_change_accepted
+    ri_valid rp_verified rv_passed true rgb_valid rs_complete true true
+    rr_not_performed false false rprod_verified)
+  (not (receipt_change_accepted
+    ri_valid rp_verified rv_passed true rgb_valid rs_complete true true
+    rr_mismatch false false rprod_verified))
+  (spec_antidrift_ok
+    true true true true true true true
+    rpol_nsa_hybrid_2026 rpol_cnsa_2_0
+    pack_pqc pack_all true false true false
+    true true true true true true true)
+  (not (spec_antidrift_ok
+    true true true true true true true
+    rpol_cnsa_2_0 rpol_nsa_hybrid_2026
+    pack_pqc pack_pqc false false false false
+    true true true true true true true))
+  (not (spec_antidrift_ok
+    true true true true true true true
+    rpol_cnsa_2_0 rpol_cnsa_2_0
+    pack_pqc pack_unset false false false false
+    true true true true true true true))))
+(echo "OBLIGATION:ctx_8b_receipt_witness")
+(check-sat)
+(pop)
+
+; Proof 8b-1: Receipt Epistemic Separation & Acceptance Soundness.
+; Proves over all inputs that acceptance implies every required precondition,
+; and that asserted/observed provenance, non-passing verdicts, incomplete scope,
+; invalid integrity/git-binding, spec drift, bad challenger, unsatisfied checks,
+; active replay mismatch (even with a verified trusted producer), self-hashed
+; un-replayed unsigned receipts, and disallowed or deterministically unmatched
+; environmental skips (without trusted producer) are NEVER accepted.
+(push)
+(declare-const integrity ReceiptIntegrity)
+(declare-const provenance ReceiptProvenance)
+(declare-const verdict ReceiptVerdict)
+(declare-const all_checks_satisfied Bool)
+(declare-const git_binding ReceiptGitBinding)
+(declare-const scope ReceiptScope)
+(declare-const no_spec_drift Bool)
+(declare-const challenger_ok Bool)
+(declare-const replay ReceiptReplay)
+(declare-const det_replay_matched Bool)
+(declare-const allow_env_skip Bool)
+(declare-const producer ReceiptProducer)
+
+(define-fun accepted () Bool
+  (receipt_change_accepted integrity provenance verdict all_checks_satisfied
+                           git_binding scope no_spec_drift challenger_ok
+                           replay det_replay_matched allow_env_skip producer))
+
+(assert (not
+  (and
+    ; 1. Acceptance implies EVERY required precondition holds.
+    (=> accepted
+        (and (= integrity ri_valid)
+             (= provenance rp_verified)
+             (= verdict rv_passed)
+             all_checks_satisfied
+             (not (= git_binding rgb_invalid))
+             (not (= replay rr_mismatch))
+             (= scope rs_complete)
+             no_spec_drift
+             challenger_ok
+             (or (= replay rr_matched)
+                 (and (= replay rr_env_skipped) allow_env_skip det_replay_matched)
+                 (= producer rprod_verified))))
+    ; 2. Epistemic separation: asserted or observed provenance NEVER yields acceptance.
+    (=> (or (= provenance rp_asserted) (= provenance rp_observed))
+        (not accepted))
+    ; 3. Non-passing verdicts NEVER yield acceptance.
+    (=> (or (= verdict rv_failed) (= verdict rv_review_required))
+        (not accepted))
+    ; 4. Narrowed or unchecked scope NEVER yields acceptance.
+    (=> (or (= scope rs_narrowed) (= scope rs_not_checked))
+        (not accepted))
+    ; 5. Invalid integrity, invalid git binding, spec drift, bad challenger,
+    ;    or unsatisfied checks/obligations NEVER yield acceptance.
+    (=> (= integrity ri_invalid) (not accepted))
+    (=> (= git_binding rgb_invalid) (not accepted))
+    (=> (not no_spec_drift) (not accepted))
+    (=> (not challenger_ok) (not accepted))
+    (=> (not all_checks_satisfied) (not accepted))
+    ; 6. Active replay mismatch NEVER yields acceptance (even with trusted producer);
+    ;    self-hashed un-replayed unsigned receipts and disallowed or deterministically
+    ;    unmatched environmental skips (without trusted producer) NEVER yield acceptance.
+    (=> (= replay rr_mismatch) (not accepted))
+    (=> (and (= replay rr_not_performed) (= producer rprod_not_established))
+        (not accepted))
+    (=> (and (= replay rr_env_skipped) (not allow_env_skip) (= producer rprod_not_established))
+        (not accepted))
+    (=> (and (= replay rr_env_skipped) allow_env_skip (not det_replay_matched) (= producer rprod_not_established))
+        (not accepted)))))
+(echo "OBLIGATION:proof_8b_receipt_acceptance")
+(check-sat)
+(pop)
+
+; Proof 8b-2: Anti-Drift Specification Monotonicity & Transitivity.
+; Proves over all inputs that spec_antidrift_ok rejects base manifest or TSV
+; corruption/deletion/invalidation, newly introduced invalid manifests/TSVs,
+; removal or weakening of checks/obligations/protected paths/TSV rows, policy
+; deletion or downgrade, pack deletion or weakening (including pqc -> unset),
+; and false -> true relaxation of escape-hatch flags, while monotonic
+; strengthening always passes and spec_antidrift_ok itself is transitive across
+; stacked revisions (base -> mid -> head).
+(push)
+(declare-const base_manifest_exists Bool)
+(declare-const base_manifest_valid Bool)
+(declare-const mid_manifest_exists Bool)
+(declare-const mid_manifest_valid Bool)
+(declare-const head_manifest_present Bool)
+(declare-const head_manifest_valid Bool)
+(declare-const checks_retained_bm Bool)
+(declare-const checks_retained_mh Bool)
+(declare-const checks_retained_bh Bool)
+(declare-const obligations_retained_bm Bool)
+(declare-const obligations_retained_mh Bool)
+(declare-const obligations_retained_bh Bool)
+(declare-const protected_paths_retained_bm Bool)
+(declare-const protected_paths_retained_mh Bool)
+(declare-const protected_paths_retained_bh Bool)
+(declare-const base_policy ReceiptPolicy)
+(declare-const mid_policy ReceiptPolicy)
+(declare-const head_policy ReceiptPolicy)
+(declare-const base_pack PackID)
+(declare-const mid_pack PackID)
+(declare-const head_pack PackID)
+(declare-const base_allow_scope_override Bool)
+(declare-const mid_allow_scope_override Bool)
+(declare-const head_allow_scope_override Bool)
+(declare-const base_allow_env_skip Bool)
+(declare-const mid_allow_env_skip Bool)
+(declare-const head_allow_env_skip Bool)
+(declare-const base_tsv_exists Bool)
+(declare-const base_tsv_valid Bool)
+(declare-const mid_tsv_exists Bool)
+(declare-const mid_tsv_valid Bool)
+(declare-const head_tsv_present Bool)
+(declare-const head_tsv_valid Bool)
+(declare-const tsv_ids_retained_bm Bool)
+(declare-const tsv_ids_retained_mh Bool)
+(declare-const tsv_ids_retained_bh Bool)
+(declare-const tsv_kinds_not_weakened_bm Bool)
+(declare-const tsv_kinds_not_weakened_mh Bool)
+(declare-const tsv_kinds_not_weakened_bh Bool)
+(declare-const tsv_expected_not_weakened_bm Bool)
+(declare-const tsv_expected_not_weakened_mh Bool)
+(declare-const tsv_expected_not_weakened_bh Bool)
+
+(define-fun antidrift () Bool
+  (spec_antidrift_ok
+    base_manifest_exists base_manifest_valid
+    head_manifest_present head_manifest_valid
+    checks_retained_bh obligations_retained_bh protected_paths_retained_bh
+    base_policy head_policy
+    base_pack head_pack
+    base_allow_scope_override head_allow_scope_override
+    base_allow_env_skip head_allow_env_skip
+    base_tsv_exists base_tsv_valid
+    head_tsv_present head_tsv_valid
+    tsv_ids_retained_bh tsv_kinds_not_weakened_bh tsv_expected_not_weakened_bh))
+
+(define-fun antidrift_bm () Bool
+  (spec_antidrift_ok
+    base_manifest_exists base_manifest_valid
+    mid_manifest_exists mid_manifest_valid
+    checks_retained_bm obligations_retained_bm protected_paths_retained_bm
+    base_policy mid_policy
+    base_pack mid_pack
+    base_allow_scope_override mid_allow_scope_override
+    base_allow_env_skip mid_allow_env_skip
+    base_tsv_exists base_tsv_valid
+    mid_tsv_exists mid_tsv_valid
+    tsv_ids_retained_bm tsv_kinds_not_weakened_bm tsv_expected_not_weakened_bm))
+
+(define-fun antidrift_mh () Bool
+  (spec_antidrift_ok
+    mid_manifest_exists mid_manifest_valid
+    head_manifest_present head_manifest_valid
+    checks_retained_mh obligations_retained_mh protected_paths_retained_mh
+    mid_policy head_policy
+    mid_pack head_pack
+    mid_allow_scope_override head_allow_scope_override
+    mid_allow_env_skip head_allow_env_skip
+    mid_tsv_exists mid_tsv_valid
+    head_tsv_present head_tsv_valid
+    tsv_ids_retained_mh tsv_kinds_not_weakened_mh tsv_expected_not_weakened_mh))
+
+(assert (not
+  (and
+    ; 1. spec_antidrift_ok = true implies no manifest corruption/deletion/weakening
+    ;    when base manifest exists, and newly introduced manifests must be valid.
+    (=> (and antidrift (not base_manifest_exists) head_manifest_present)
+        head_manifest_valid)
+    (=> (and antidrift base_manifest_exists)
+        (and base_manifest_valid
+             head_manifest_present
+             head_manifest_valid
+             checks_retained_bh
+             obligations_retained_bh
+             protected_paths_retained_bh
+             (receipt_policy_not_weakened base_policy head_policy)
+             (=> (not (= base_pack pack_unset))
+                 (and (not (= head_pack pack_unset))
+                      (pack_includes head_pack base_pack)))
+             (not (and (not base_allow_scope_override) head_allow_scope_override))
+             (not (and (not base_allow_env_skip) head_allow_env_skip))))
+    ; 2. spec_antidrift_ok = true implies no TSV corruption/deletion/weakening
+    ;    when base TSV exists, and newly introduced TSVs must be valid.
+    (=> (and antidrift (not base_tsv_exists) head_tsv_present)
+        head_tsv_valid)
+    (=> (and antidrift base_tsv_exists)
+        (and base_tsv_valid
+             head_tsv_present
+             head_tsv_valid
+             tsv_ids_retained_bh
+             tsv_kinds_not_weakened_bh
+             tsv_expected_not_weakened_bh))
+    ; 3. Explicit pack weakening rejection (including pqc -> unset single-commit bypass).
+    (=> (and base_manifest_exists (= base_pack pack_all) (not (= head_pack pack_all)))
+        (not antidrift))
+    (=> (and base_manifest_exists (= base_pack pack_hardening)
+             (or (= head_pack pack_pqc) (= head_pack pack_unset)))
+        (not antidrift))
+    (=> (and base_manifest_exists (= base_pack pack_pqc)
+             (or (= head_pack pack_hardening) (= head_pack pack_unset)))
+        (not antidrift))
+    ; 4. Explicit policy deletion and downgrade rejection.
+    (=> (and base_manifest_exists (not (= base_policy rpol_unset)) (= head_policy rpol_unset))
+        (not antidrift))
+    (=> (and base_manifest_exists (= base_policy rpol_cnsa_2_0) (not (= head_policy rpol_cnsa_2_0)))
+        (not antidrift))
+    (=> (and base_manifest_exists (= base_policy rpol_quantum_leap_2027)
+             (not (or (= head_policy rpol_quantum_leap_2027) (= head_policy rpol_cnsa_2_0))))
+        (not antidrift))
+    (=> (and base_manifest_exists (= base_policy rpol_custom_a) (not (= head_policy rpol_custom_a)))
+        (not antidrift))
+    ; 5. Explicit fail-closed rejection on corrupt base or newly introduced invalid head.
+    (=> (and base_manifest_exists (not base_manifest_valid)) (not antidrift))
+    (=> (and (not base_manifest_exists) head_manifest_present (not head_manifest_valid)) (not antidrift))
+    (=> (and base_tsv_exists (not base_tsv_valid)) (not antidrift))
+    (=> (and (not base_tsv_exists) head_tsv_present (not head_tsv_valid)) (not antidrift))
+    ; 6. Explicit escape-hatch relaxation rejection (false -> true).
+    (=> (and base_manifest_exists (not base_allow_scope_override) head_allow_scope_override)
+        (not antidrift))
+    (=> (and base_manifest_exists (not base_allow_env_skip) head_allow_env_skip)
+        (not antidrift))
+    ; 7. Monotonic strengthening always passes.
+    (=> (and (=> base_manifest_exists (and base_manifest_valid head_manifest_present))
+             (=> head_manifest_present head_manifest_valid)
+             checks_retained_bh
+             obligations_retained_bh
+             protected_paths_retained_bh
+             (receipt_policy_not_weakened base_policy head_policy)
+             (=> (not (= base_pack pack_unset))
+                 (or (= head_pack pack_all) (= head_pack base_pack)))
+             (=> head_allow_scope_override base_allow_scope_override)
+             (=> head_allow_env_skip base_allow_env_skip)
+             (=> base_tsv_exists (and base_tsv_valid head_tsv_present))
+             (=> head_tsv_present head_tsv_valid)
+             tsv_ids_retained_bh
+             tsv_kinds_not_weakened_bh
+             tsv_expected_not_weakened_bh)
+        antidrift)
+    ; 8. Transitivity of spec_antidrift_ok across stacked revisions (base -> mid -> head)
+    ;    under subset/order transitivity of set-retention predicates.
+    (=> (and antidrift_bm
+             antidrift_mh
+             (=> (and checks_retained_bm checks_retained_mh) checks_retained_bh)
+             (=> (and obligations_retained_bm obligations_retained_mh) obligations_retained_bh)
+             (=> (and protected_paths_retained_bm protected_paths_retained_mh) protected_paths_retained_bh)
+             (=> (and tsv_ids_retained_bm tsv_ids_retained_mh) tsv_ids_retained_bh)
+             (=> (and tsv_kinds_not_weakened_bm tsv_kinds_not_weakened_mh) tsv_kinds_not_weakened_bh)
+             (=> (and tsv_expected_not_weakened_bm tsv_expected_not_weakened_mh) tsv_expected_not_weakened_bh))
+        antidrift))))
+(echo "OBLIGATION:proof_8b_antidrift_monotonicity")
+(check-sat)
+(pop)

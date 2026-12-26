@@ -43,6 +43,7 @@ type AuditFindingRecord struct {
 	EvidenceSource model.EvidenceSource `json:"evidence_source"`
 	Reason         string               `json:"reason,omitempty"`
 	CommitSHA      string               `json:"commit_sha,omitempty"`
+	ReceiptSHA256  string               `json:"receipt_sha256,omitempty"`
 	UpdatedAt      string               `json:"updated_at"`
 }
 

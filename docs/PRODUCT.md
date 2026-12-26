@@ -1,6 +1,6 @@
 # Latis product principles
 
-Latis is a deterministic security and post-quantum cryptography (PQC) scanner, pull request downgrade gate, live wire verifier, callable step verifier (`latis verify-step`), stdio MCP server (`latis mcp`), autonomous migration runner (`latis migrate`), multi-repo fleet orchestrator (`latis fleet`), and portable skill pack.
+Latis is a deterministic security and post-quantum cryptography (PQC) scanner, pull request downgrade gate, live wire verifier, callable step verifier (`latis verify-step`), receipt verifier (`latis receipt verify`), stdio MCP server (`latis mcp`), autonomous migration runner (`latis migrate`), multi-repo fleet orchestrator (`latis fleet`), and portable skill pack.
 
 ## Core promise
 
@@ -20,5 +20,5 @@ Latis is a deterministic security and post-quantum cryptography (PQC) scanner, p
 
 - Carry evaluated revision, rule ID, finding reference, evidence provenance, and applicable plan step across human and machine reports.
 - Label assertions, observations, checks, and pending work explicitly; manual `audit set` entries record caller-supplied bookkeeping, not independently replayed checks.
-- Encode policy invariants in `internal/policy` and `formal/policy_invariants.smt2` (30 named Z3 obligations listed in `formal/obligations.tsv`: 21 property `unsat`, 2 Proof 1a exclusion `unsat`, and 7 context `sat` reachability checks) and verify with property, model, differential, golden, contract, fuzz, and mutation tests (`./scripts/mutate`).
+- Encode policy invariants in `internal/policy` and `formal/policy_invariants.smt2` (33 named Z3 obligations listed in `formal/obligations.tsv`: 23 property `unsat`, 2 Proof 1a exclusion `unsat`, and 8 context `sat` reachability checks) and verify with property, model, differential, golden, contract, fuzz, and mutation tests (`./scripts/mutate`).
 - Disclose known gaps explicitly rather than inventing passing numbers.

@@ -1,0 +1,1752 @@
+package receipt_test
+
+import (
+	"encoding/json"
+	"errors"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/receipt"
+)
+
+func makePassingCoreChecks() []receipt.CheckEntry {
+	core := receipt.DefaultCoreChecks()
+	checks := make([]receipt.CheckEntry, 0, len(core))
+	for _, name := range core {
+		checks = append(checks, receipt.CheckEntry{
+			Name:           name,
+			Passed:         true,
+			Outcome:        model.OutcomePassed,
+			EvidenceMethod: model.MethodDeterministicGitTree,
+		})
+	}
+	return checks
+}
+
+func makeValidSealedReceipt(t *testing.T) *receipt.Receipt {
+	t.Helper()
+	r := &receipt.Receipt{
+		Schema:              receipt.SchemaVersion,
+		ProvenanceClass:     model.ProvenanceIndependentlyVerified,
+		CreatedAt:           "2026-04-01T12:00:00Z",
+		EvaluationTimestamp: "2026-04-01T12:00:01.123456Z",
+		LatisVersion:        "0.4.0",
+		Policy:              "nist-2030",
+		PolicyDigest:        "sha256:" + strings.Repeat("a", 64),
+		Pack:                model.PackPQC,
+		Repo:                "example/repo",
+		BaseRef:             "main",
+		HeadRef:             "feature/pqc",
+		BaseSHA:             strings.Repeat("1", 40),
+		HeadCommitSHA:       strings.Repeat("2", 40),
+		HeadTreeSHA:         strings.Repeat("3", 40),
+		StepID:              "step-1",
+		ApprovedTargets:     []string{"tls/server.go", "cmd/app.go"},
+		TargetFiles:         []string{"cmd/app.go", "tls/server.go"},
+		Rules:               []string{"LATIS-TLS-002", "LATIS-TLS-001"},
+		ChangedFiles:        []string{"tls/server.go", "cmd/app.go"},
+		ExecutionContext: receipt.ExecutionContext{
+			Mode:             "passive",
+			SemanticsVersion: receipt.SemanticsVersion,
+			Assumptions:      []string{"git-objects-immutable", "clock-utc"},
+		},
+		Checks: makePassingCoreChecks(),
+		Obligations: []receipt.ObligationEntry{
+			{
+				ID:              "proof_1a",
+				Version:         1,
+				ProvenanceClass: model.ProvenanceIndependentlyVerified,
+				Method:          model.MethodSATSMT,
+				Outcome:         model.OutcomeProven,
+				Engine:          receipt.ObligationEngine{Name: "z3", Version: "4.13.0"},
+				Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+				Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceSolverResult, Digest: "sha256:" + strings.Repeat("b", 64)},
+			},
+		},
+		Verdict: model.VerifyVerdictPassed,
+	}
+	if err := receipt.NormalizeAndSeal(r); err != nil {
+		t.Fatalf("NormalizeAndSeal: %v", err)
+	}
+	return r
+}
+
+func makePassingAcceptanceInput(t *testing.T) receipt.AcceptanceInput {
+	t.Helper()
+	r := makeValidSealedReceipt(t)
+	return receipt.AcceptanceInput{
+		Receipt:                    r,
+		Integrity:                  receipt.IntegrityValid,
+		GitBinding:                 receipt.GitBindingValid,
+		Replay:                     receipt.ReplayMatched,
+		DeterministicReplayMatched: true,
+		ScopeCompleteness:          receipt.ScopeComplete,
+		TrustedProducer:            receipt.ProducerNotEstablished,
+	}
+}
+
+func TestCanonicalJSONDeterminismAndValidation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("sorts map keys in UTF-8 byte order without whitespace", func(t *testing.T) {
+		t.Parallel()
+		first := map[string]any{
+			"é": 1,
+			"a": map[string]any{"z": true, "A": false},
+			"Z": []any{map[string]any{"b": 2, "a": 1}, "x<y&z"},
+		}
+		second := json.RawMessage(`{
+			"Z": [ { "a": 1, "b": 2 }, "x<y&z" ],
+			"a": { "A": false, "z": true },
+			"é": 1
+		}`)
+
+		b1, err := receipt.CanonicalJSON(first)
+		if err != nil {
+			t.Fatalf("CanonicalJSON(first): %v", err)
+		}
+		b2, err := receipt.CanonicalJSON(second)
+		if err != nil {
+			t.Fatalf("CanonicalJSON(second): %v", err)
+		}
+		want := `{"Z":[{"a":1,"b":2},"x<y&z"],"a":{"A":false,"z":true},"é":1}`
+		if string(b1) != want {
+			t.Fatalf("CanonicalJSON(first) = %s, want %s", b1, want)
+		}
+		if string(b2) != want {
+			t.Fatalf("CanonicalJSON(second) = %s, want %s", b2, want)
+		}
+
+		d1, err := receipt.CanonicalDigest(first)
+		if err != nil {
+			t.Fatalf("CanonicalDigest(first): %v", err)
+		}
+		d2 := receipt.SHA256Digest(b1)
+		if d1 != d2 {
+			t.Fatalf("CanonicalDigest %q != SHA256Digest %q", d1, d2)
+		}
+		if !strings.HasPrefix(d1, "sha256:") || len(d1) != len("sha256:")+64 {
+			t.Fatalf("unexpected digest format %q", d1)
+		}
+	})
+
+	t.Run("normalizes equivalent JSON numbers and preserves exact large integers", func(t *testing.T) {
+		t.Parallel()
+		zeroForms := []any{
+			json.RawMessage(`{"n":0}`),
+			json.RawMessage(`{"n":-0}`),
+			json.RawMessage(`{"n":-0.0}`),
+			json.RawMessage(`{"n":-0e0}`),
+			json.RawMessage(`{"n":0.00}`),
+			map[string]any{"n": math.Copysign(0, -1)},
+		}
+		for i, val := range zeroForms {
+			got, err := receipt.CanonicalJSON(val)
+			if err != nil {
+				t.Fatalf("zero form %d: %v", i, err)
+			}
+			if string(got) != `{"n":0}` {
+				t.Fatalf("zero form %d = %s, want {\"n\":0}", i, got)
+			}
+		}
+
+		hundredForms := []any{
+			json.RawMessage(`{"n":100}`),
+			json.RawMessage(`{"n":1e2}`),
+			json.RawMessage(`{"n":1.00e2}`),
+			json.RawMessage(`{"n":100.00}`),
+			json.RawMessage(`{"n":1000e-1}`),
+		}
+		for i, val := range hundredForms {
+			got, err := receipt.CanonicalJSON(val)
+			if err != nil {
+				t.Fatalf("hundred form %d: %v", i, err)
+			}
+			if string(got) != `{"n":100}` {
+				t.Fatalf("hundred form %d = %s, want {\"n\":100}", i, got)
+			}
+		}
+
+		exactCases := []struct {
+			raw  string
+			want string
+		}{
+			{raw: `{"n":1.00}`, want: `{"n":1}`},
+			{raw: `{"n":1.50}`, want: `{"n":1.5}`},
+			{raw: `{"n":15e-1}`, want: `{"n":1.5}`},
+			{raw: `{"n":-0.0050}`, want: `{"n":-0.005}`},
+			{raw: `{"n":0.0000001}`, want: `{"n":1e-7}`},
+			{raw: `{"n":1e-7}`, want: `{"n":1e-7}`},
+			{raw: `{"n":9223372036854775807}`, want: `{"n":9223372036854775807}`},
+			{raw: `{"n":-9223372036854775808}`, want: `{"n":-9223372036854775808}`},
+			{raw: `{"n":1234567890123456789012345}`, want: `{"n":1234567890123456789012345}`},
+		}
+		for _, tc := range exactCases {
+			got, err := receipt.CanonicalJSON(json.RawMessage(tc.raw))
+			if err != nil {
+				t.Fatalf("CanonicalJSON(%s): %v", tc.raw, err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("CanonicalJSON(%s) = %s, want %s", tc.raw, got, tc.want)
+			}
+		}
+
+		b, err := receipt.CanonicalJSON(map[string]any{"max": int64(math.MaxInt64)})
+		if err != nil {
+			t.Fatalf("CanonicalJSON(MaxInt64): %v", err)
+		}
+		if string(b) != `{"max":9223372036854775807}` {
+			t.Fatalf("got %s, want %s", b, `{"max":9223372036854775807}`)
+		}
+	})
+
+	t.Run("rejects NaN Inf overflow duplicates and trailing tokens", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name string
+			val  any
+		}{
+			{name: "nan_float", val: map[string]any{"x": math.NaN()}},
+			{name: "pos_inf_float", val: map[string]any{"x": math.Inf(1)}},
+			{name: "neg_inf_float", val: map[string]any{"x": math.Inf(-1)}},
+			{name: "overflow_json_number", val: json.Number("1e999")},
+			{name: "nan_json_number", val: json.Number("NaN")},
+			{name: "raw_trailing_token", val: json.RawMessage(`{"a":1} {"b":2}`)},
+			{name: "raw_duplicate_key", val: json.RawMessage(`{"a":1,"a":2}`)},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				if _, err := receipt.CanonicalJSON(tc.val); err == nil {
+					t.Errorf("CanonicalJSON(%s) unexpectedly succeeded", tc.name)
+				}
+			})
+		}
+	})
+}
+
+func TestDecodeStrictJSON(t *testing.T) {
+	t.Parallel()
+
+	type inner struct {
+		Value int `json:"value"`
+	}
+	type sample struct {
+		Name  string  `json:"name"`
+		Inner *inner  `json:"inner,omitempty"`
+		Items []inner `json:"items,omitempty"`
+	}
+
+	t.Run("accepts valid nested object with trailing whitespace and reused key names across objects", func(t *testing.T) {
+		t.Parallel()
+		var dst sample
+		data := []byte("{\"name\":\"ok\",\"inner\":{\"value\":1},\"items\":[{\"value\":2},{\"value\":3}]} \n\t ")
+		if err := receipt.DecodeStrictJSON(data, &dst); err != nil {
+			t.Fatalf("DecodeStrictJSON valid input failed: %v", err)
+		}
+		if dst.Name != "ok" || dst.Inner == nil || dst.Inner.Value != 1 || len(dst.Items) != 2 {
+			t.Fatalf("unexpected decoded value: %+v", dst)
+		}
+	})
+
+	rejectCases := []struct {
+		name string
+		data []byte
+	}{
+		{name: "empty", data: []byte("")},
+		{name: "whitespace_only", data: []byte("   \n\t  ")},
+		{name: "nul_byte_trailing", data: []byte("{\"name\":\"ok\"}\x00")},
+		{name: "nul_byte_inside_string", data: []byte("{\"name\":\"o\x00k\"}")},
+		{name: "duplicate_top_level_key", data: []byte(`{"name":"a","name":"b"}`)},
+		{name: "case_insensitive_duplicate_key", data: []byte(`{"name":"a","Name":"b"}`)},
+		{name: "miscased_single_struct_field", data: []byte(`{"Name":"a"}`)},
+		{name: "duplicate_nested_object_key", data: []byte(`{"name":"a","inner":{"value":1,"value":2}}`)},
+		{name: "case_insensitive_duplicate_nested_key", data: []byte(`{"name":"a","inner":{"value":1,"Value":2}}`)},
+		{name: "duplicate_key_inside_array_object", data: []byte(`{"name":"a","items":[{"value":1},{"value":2,"value":3}]}`)},
+		{name: "unknown_field", data: []byte(`{"name":"a","extra":true}`)},
+		{name: "unknown_nested_field", data: []byte(`{"name":"a","inner":{"value":1,"extra":2}}`)},
+		{name: "trailing_object", data: []byte(`{"name":"a"}{"name":"b"}`)},
+		{name: "trailing_number", data: []byte(`{"name":"a"} 123`)},
+		{name: "trailing_garbage", data: []byte(`{"name":"a"} junk`)},
+		{name: "trailing_comma", data: []byte(`{"name":"a"},`)},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var dst sample
+			if err := receipt.DecodeStrictJSON(tc.data, &dst); err == nil {
+				t.Errorf("DecodeStrictJSON(%s) unexpectedly succeeded with %+v", tc.name, dst)
+			}
+		})
+	}
+
+	t.Run("rejects folded receipt and manifest keys while supporting map targets", func(t *testing.T) {
+		t.Parallel()
+		r := makeValidSealedReceipt(t)
+		rawReceipt, err := json.Marshal(r)
+		if err != nil {
+			t.Fatalf("json.Marshal receipt: %v", err)
+		}
+
+		// Duplicate case-folded verdict key.
+		dupVerdict := strings.Replace(string(rawReceipt), `"verdict":"passed"`, `"verdict":"failed","Verdict":"passed"`, 1)
+		if _, err := receipt.ParseReceipt([]byte(dupVerdict)); err == nil {
+			t.Error("ParseReceipt accepted case-insensitive duplicate verdict key")
+		}
+
+		// Duplicate case-folded nested challenger.authoritative key.
+		dupChallenger := strings.Replace(string(rawReceipt), `"verdict":"passed"`, `"verdict":"passed","challenger":{"authoritative":true,"Authoritative":false,"verdict":"confirmed"}`, 1)
+		if _, err := receipt.ParseReceipt([]byte(dupChallenger)); err == nil {
+			t.Error("ParseReceipt accepted case-insensitive duplicate challenger.authoritative key")
+		}
+
+		// Unicode simple-fold spoof of schema key (long s U+017F folds to 's').
+		unicodeFoldSchema := strings.Replace(string(rawReceipt), `"schema":`, "\"\u017fchema\":", 1)
+		if _, err := receipt.ParseReceipt([]byte(unicodeFoldSchema)); err == nil {
+			t.Error("ParseReceipt accepted Unicode case-folded schema key")
+		}
+
+		// Manifest case-folded duplicate key.
+		if _, err := receipt.ParseRequiredManifest([]byte(`{"schema":"latis-required-checks/v1","allow_scope_override":false,"Allow_Scope_Override":true}`)); err == nil {
+			t.Error("ParseRequiredManifest accepted case-insensitive duplicate allow_scope_override key")
+		}
+
+		// Map targets allow distinct mixed-case keys but reject case-insensitive duplicates.
+		var mapDst map[string]int
+		if err := receipt.DecodeStrictJSON([]byte(`{"Alpha":1,"beta":2}`), &mapDst); err != nil {
+			t.Fatalf("DecodeStrictJSON distinct mixed-case map keys failed: %v", err)
+		}
+		if mapDst["Alpha"] != 1 || mapDst["beta"] != 2 {
+			t.Fatalf("unexpected map result: %+v", mapDst)
+		}
+		var dupMap map[string]int
+		if err := receipt.DecodeStrictJSON([]byte(`{"alpha":1,"Alpha":2}`), &dupMap); err == nil {
+			t.Error("DecodeStrictJSON accepted case-insensitive duplicate map key")
+		}
+	})
+}
+
+func TestReadConfinedFile(t *testing.T) {
+	t.Parallel()
+
+	outsideDir := t.TempDir()
+	outsideSecret := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideSecret, []byte("outside-secret"), 0o600); err != nil {
+		t.Fatalf("write outside secret: %v", err)
+	}
+
+	rootDir := t.TempDir()
+	subDir := filepath.Join(rootDir, ".latis")
+	if err := os.MkdirAll(subDir, 0o700); err != nil {
+		t.Fatalf("mkdir .latis: %v", err)
+	}
+	validFile := filepath.Join(subDir, "required-checks.json")
+	payload := []byte(`{"schema":"latis-required-checks/v1"}`)
+	if err := os.WriteFile(validFile, payload, 0o600); err != nil {
+		t.Fatalf("write valid file: %v", err)
+	}
+
+	nestedDir := filepath.Join(rootDir, "a", "b")
+	if err := os.MkdirAll(nestedDir, 0o700); err != nil {
+		t.Fatalf("mkdir a/b: %v", err)
+	}
+	nestedFile := filepath.Join(nestedDir, "c.json")
+	if err := os.WriteFile(nestedFile, payload, 0o600); err != nil {
+		t.Fatalf("write nested file: %v", err)
+	}
+
+	if err := os.Symlink(outsideSecret, filepath.Join(rootDir, "escape-link.json")); err != nil {
+		t.Fatalf("symlink outside: %v", err)
+	}
+	if err := os.Symlink(validFile, filepath.Join(rootDir, "internal-link.json")); err != nil {
+		t.Fatalf("symlink inside: %v", err)
+	}
+	if err := os.Symlink(subDir, filepath.Join(rootDir, "linked-dir")); err != nil {
+		t.Fatalf("symlink dir: %v", err)
+	}
+	if err := os.Symlink(nestedDir, filepath.Join(rootDir, "a", "linked-b")); err != nil {
+		t.Fatalf("symlink nested dir: %v", err)
+	}
+	symlinkRootParent := t.TempDir()
+	symlinkRoot := filepath.Join(symlinkRootParent, "linked-root")
+	if err := os.Symlink(rootDir, symlinkRoot); err != nil {
+		t.Fatalf("symlink root: %v", err)
+	}
+
+	t.Run("reads regular confined files across single and multi-segment paths", func(t *testing.T) {
+		t.Parallel()
+		got, err := receipt.ReadConfinedFile(rootDir, ".latis/required-checks.json", int64(len(payload)))
+		if err != nil {
+			t.Fatalf("ReadConfinedFile valid file: %v", err)
+		}
+		if string(got) != string(payload) {
+			t.Fatalf("got %q, want %q", got, payload)
+		}
+		gotNested, err := receipt.ReadConfinedFile(rootDir, "a/b/c.json", int64(len(payload)))
+		if err != nil {
+			t.Fatalf("ReadConfinedFile nested file: %v", err)
+		}
+		if string(gotNested) != string(payload) {
+			t.Fatalf("got nested %q, want %q", gotNested, payload)
+		}
+	})
+
+	t.Run("preserves os.ErrNotExist for missing files", func(t *testing.T) {
+		t.Parallel()
+		_, err := receipt.ReadConfinedFile(rootDir, ".latis/missing.json", 1024)
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected os.ErrNotExist, got %v", err)
+		}
+	})
+
+	rejectCases := []struct {
+		name     string
+		root     string
+		rel      string
+		maxBytes int64
+	}{
+		{name: "oversize_by_one_byte", root: rootDir, rel: ".latis/required-checks.json", maxBytes: int64(len(payload) - 1)},
+		{name: "zero_max_bytes", root: rootDir, rel: ".latis/required-checks.json", maxBytes: 0},
+		{name: "empty_root", root: "", rel: ".latis/required-checks.json", maxBytes: 1024},
+		{name: "nul_in_root", root: rootDir + "\x00", rel: ".latis/required-checks.json", maxBytes: 1024},
+		{name: "empty_rel", root: rootDir, rel: "", maxBytes: 1024},
+		{name: "dot_rel", root: rootDir, rel: ".", maxBytes: 1024},
+		{name: "nul_in_rel", root: rootDir, rel: ".latis/required\x00.json", maxBytes: 1024},
+		{name: "absolute_path", root: rootDir, rel: validFile, maxBytes: 1024},
+		{name: "windows_drive_relative_upper", root: rootDir, rel: "C:required-checks.json", maxBytes: 1024},
+		{name: "windows_drive_relative_lower", root: rootDir, rel: "c:.latis/required-checks.json", maxBytes: 1024},
+		{name: "backslash_path", root: rootDir, rel: `.latis\required-checks.json`, maxBytes: 1024},
+		{name: "parent_traversal", root: rootDir, rel: "../secret.txt", maxBytes: 1024},
+		{name: "mid_path_traversal", root: rootDir, rel: ".latis/../.latis/required-checks.json", maxBytes: 1024},
+		{name: "symlink_root", root: symlinkRoot, rel: ".latis/required-checks.json", maxBytes: 1024},
+		{name: "symlink_root_trailing_slash", root: symlinkRoot + "/", rel: ".latis/required-checks.json", maxBytes: 1024},
+		{name: "symlink_outside_root", root: rootDir, rel: "escape-link.json", maxBytes: 1024},
+		{name: "symlink_inside_root", root: rootDir, rel: "internal-link.json", maxBytes: 1024},
+		{name: "symlinked_parent_dir", root: rootDir, rel: "linked-dir/required-checks.json", maxBytes: 1024},
+		{name: "symlinked_nested_dir", root: rootDir, rel: "a/linked-b/c.json", maxBytes: 1024},
+		{name: "directory_not_regular_file", root: rootDir, rel: ".latis", maxBytes: 1024},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if data, err := receipt.ReadConfinedFile(tc.root, tc.rel, tc.maxBytes); err == nil {
+				t.Errorf("ReadConfinedFile(%s) unexpectedly succeeded with %d bytes", tc.name, len(data))
+			}
+		})
+	}
+}
+
+func TestReceiptSealIntegrityAndTamperRejection(t *testing.T) {
+	t.Parallel()
+
+	t.Run("normalizes set slices deterministically and preserves integrity across JSON and signature", func(t *testing.T) {
+		t.Parallel()
+		r1 := makeValidSealedReceipt(t)
+
+		r2 := makeValidSealedReceipt(t)
+		r2.ApprovedTargets = []string{"cmd/app.go", "tls/server.go", "cmd/app.go"}
+		r2.TargetFiles = []string{"tls/server.go", "cmd/app.go"}
+		r2.Rules = []string{"LATIS-TLS-001", "LATIS-TLS-002", "LATIS-TLS-001"}
+		r2.ChangedFiles = []string{"cmd/app.go", "tls/server.go"}
+		r2.ExecutionContext.Assumptions = []string{"clock-utc", "git-objects-immutable", "clock-utc"}
+		if err := receipt.NormalizeAndSeal(r2); err != nil {
+			t.Fatalf("NormalizeAndSeal r2: %v", err)
+		}
+
+		if r1.ReceiptID != r2.ReceiptID {
+			t.Fatalf("expected deterministic ReceiptID: %q != %q", r1.ReceiptID, r2.ReceiptID)
+		}
+		if r1.ChecksDigest != r2.ChecksDigest {
+			t.Fatalf("expected deterministic ChecksDigest: %q != %q", r1.ChecksDigest, r2.ChecksDigest)
+		}
+		if !slices.Equal(r2.ApprovedTargets, []string{"cmd/app.go", "tls/server.go"}) {
+			t.Fatalf("ApprovedTargets not sorted/deduped: %v", r2.ApprovedTargets)
+		}
+
+		// Attaching a detached signature must not invalidate v1 integrity.
+		r1.Signature = &receipt.SignatureEntry{
+			Algorithm: "ed25519",
+			KeyID:     "ci-signer-2026",
+			Value:     "base64sigvalue",
+		}
+		if status, reasons := receipt.VerifyIntegrity(r1); status != receipt.IntegrityValid {
+			t.Fatalf("signed receipt integrity = %q (reasons=%v), want valid", status, reasons)
+		}
+
+		encoded, err := json.Marshal(r1)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		parsed, err := receipt.ParseReceipt(encoded)
+		if err != nil {
+			t.Fatalf("ParseReceipt: %v", err)
+		}
+		if status, reasons := receipt.VerifyIntegrity(parsed); status != receipt.IntegrityValid {
+			t.Fatalf("parsed receipt integrity = %q (reasons=%v), want valid", status, reasons)
+		}
+	})
+
+	t.Run("rejects tampered fields checks_digest and receipt_id independently", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name   string
+			mutate func(r *receipt.Receipt)
+		}{
+			{
+				name:   "tampered_policy",
+				mutate: func(r *receipt.Receipt) { r.Policy = "strict" },
+			},
+			{
+				name:   "tampered_head_tree_sha",
+				mutate: func(r *receipt.Receipt) { r.HeadTreeSHA = strings.Repeat("9", 40) },
+			},
+			{
+				name:   "tampered_receipt_id_only",
+				mutate: func(r *receipt.Receipt) { r.ReceiptID = "sha256:" + strings.Repeat("0", 64) },
+			},
+			{
+				name:   "empty_receipt_id",
+				mutate: func(r *receipt.Receipt) { r.ReceiptID = "" },
+			},
+			{
+				name: "tampered_checks_digest_with_recomputed_receipt_id",
+				mutate: func(r *receipt.Receipt) {
+					r.ChecksDigest = "sha256:" + strings.Repeat("f", 64)
+					unsigned := *r
+					unsigned.ReceiptID = ""
+					unsigned.Signature = nil
+					id, err := receipt.CanonicalDigest(unsigned)
+					if err != nil {
+						t.Fatalf("recompute receipt_id: %v", err)
+					}
+					r.ReceiptID = id
+				},
+			},
+			{
+				name: "tampered_check_with_recomputed_checks_digest_only",
+				mutate: func(r *receipt.Receipt) {
+					r.Checks[0].Passed = false
+					cd, err := receipt.CanonicalDigest(r.Checks)
+					if err != nil {
+						t.Fatalf("recompute checks_digest: %v", err)
+					}
+					r.ChecksDigest = cd
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				r := makeValidSealedReceipt(t)
+				tc.mutate(r)
+				status, reasons := receipt.VerifyIntegrity(r)
+				if status != receipt.IntegrityInvalid || len(reasons) == 0 {
+					t.Errorf("VerifyIntegrity(%s) = (%q, %v), want invalid with reason", tc.name, status, reasons)
+				}
+			})
+		}
+	})
+}
+
+func TestReceiptAndManifestInvariants(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rejects authoritative challenger in both ValidateInvariants and ParseReceipt", func(t *testing.T) {
+		t.Parallel()
+		r := makeValidSealedReceipt(t)
+		r.Challenger = &receipt.ChallengerEntry{
+			Authoritative: true,
+			Runner:        "claude",
+			Model:         "opus",
+			Verdict:       "confirmed",
+		}
+		if err := r.ValidateInvariants(); err == nil {
+			t.Fatal("ValidateInvariants unexpectedly accepted authoritative challenger")
+		}
+		raw, err := json.Marshal(r)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		if _, err := receipt.ParseReceipt(raw); err == nil {
+			t.Fatal("ParseReceipt unexpectedly accepted authoritative challenger")
+		}
+	})
+
+	t.Run("rejects invalid receipt fields", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name   string
+			mutate func(r *receipt.Receipt)
+		}{
+			{name: "bad_schema", mutate: func(r *receipt.Receipt) { r.Schema = "latis-receipt/v99" }},
+			{name: "bad_provenance", mutate: func(r *receipt.Receipt) { r.ProvenanceClass = "guessed" }},
+			{name: "bad_pack", mutate: func(r *receipt.Receipt) { r.Pack = "invalid" }},
+			{name: "bad_verdict", mutate: func(r *receipt.Receipt) { r.Verdict = "maybe" }},
+			{name: "empty_base_sha", mutate: func(r *receipt.Receipt) { r.BaseSHA = "" }},
+			{name: "mutable_ref_base_sha", mutate: func(r *receipt.Receipt) { r.BaseSHA = "HEAD" }},
+			{name: "flag_injection_base_sha", mutate: func(r *receipt.Receipt) { r.BaseSHA = "--upload-pack=evil" }},
+			{name: "uppercase_hex_base_sha", mutate: func(r *receipt.Receipt) { r.BaseSHA = strings.Repeat("A", 40) }},
+			{name: "short_hex_base_sha", mutate: func(r *receipt.Receipt) { r.BaseSHA = strings.Repeat("a", 39) }},
+			{name: "empty_head_commit", mutate: func(r *receipt.Receipt) { r.HeadCommitSHA = "" }},
+			{name: "non_hex_head_commit", mutate: func(r *receipt.Receipt) { r.HeadCommitSHA = strings.Repeat("g", 40) }},
+			{name: "empty_head_tree", mutate: func(r *receipt.Receipt) { r.HeadTreeSHA = "" }},
+			{name: "bad_length_head_tree", mutate: func(r *receipt.Receipt) { r.HeadTreeSHA = strings.Repeat("3", 48) }},
+			{name: "empty_policy", mutate: func(r *receipt.Receipt) { r.Policy = "" }},
+			{name: "empty_policy_digest", mutate: func(r *receipt.Receipt) { r.PolicyDigest = "" }},
+			{name: "empty_eval_timestamp", mutate: func(r *receipt.Receipt) { r.EvaluationTimestamp = "" }},
+			{name: "bad_eval_timestamp", mutate: func(r *receipt.Receipt) { r.EvaluationTimestamp = "not-a-time" }},
+			{name: "bad_created_at", mutate: func(r *receipt.Receipt) { r.CreatedAt = "2026-99-99" }},
+			{name: "nil_checks", mutate: func(r *receipt.Receipt) { r.Checks = nil }},
+			{name: "duplicate_check_name", mutate: func(r *receipt.Receipt) { r.Checks = append(r.Checks, r.Checks[0]) }},
+			{name: "passed_true_with_failed_outcome", mutate: func(r *receipt.Receipt) { r.Checks[0].Passed = true; r.Checks[0].Outcome = model.OutcomeFailed }},
+			{name: "passed_true_with_failure_code", mutate: func(r *receipt.Receipt) {
+				r.Checks[0].Passed = true
+				r.Checks[0].FailureCode = model.FailureDiffRegression
+			}},
+			{name: "passed_false_with_passed_outcome", mutate: func(r *receipt.Receipt) { r.Checks[0].Passed = false; r.Checks[0].Outcome = model.OutcomePassed }},
+			{name: "empty_check_name", mutate: func(r *receipt.Receipt) { r.Checks[0].Name = "" }},
+			{name: "bad_check_outcome", mutate: func(r *receipt.Receipt) { r.Checks[0].Outcome = "bogus" }},
+			{name: "bad_check_failure_code", mutate: func(r *receipt.Receipt) { r.Checks[0].FailureCode = "bogus" }},
+			{name: "bad_check_reason_code", mutate: func(r *receipt.Receipt) { r.Checks[0].ReasonCode = "bogus" }},
+			{name: "bad_check_method", mutate: func(r *receipt.Receipt) { r.Checks[0].EvidenceMethod = "bogus" }},
+			{name: "empty_obligation_id", mutate: func(r *receipt.Receipt) { r.Obligations[0].ID = "" }},
+			{name: "duplicate_obligation_id", mutate: func(r *receipt.Receipt) { r.Obligations = append(r.Obligations, r.Obligations[0]) }},
+			{name: "bad_obligation_provenance", mutate: func(r *receipt.Receipt) { r.Obligations[0].ProvenanceClass = "bogus" }},
+			{name: "bad_obligation_method", mutate: func(r *receipt.Receipt) { r.Obligations[0].Method = "bogus" }},
+			{name: "bad_obligation_outcome", mutate: func(r *receipt.Receipt) { r.Obligations[0].Outcome = "bogus" }},
+			{name: "bad_obligation_reason", mutate: func(r *receipt.Receipt) { r.Obligations[0].ReasonCode = "bogus" }},
+			{name: "bad_obligation_evidence_kind", mutate: func(r *receipt.Receipt) { r.Obligations[0].Evidence.Kind = "bogus" }},
+			{name: "negative_finding_line", mutate: func(r *receipt.Receipt) { r.FindingRefs = []receipt.FindingRef{{Line: -1}} }},
+			{name: "negative_agent_actions", mutate: func(r *receipt.Receipt) { r.AgentActions = &receipt.AgentActionsEntry{Count: -1} }},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				r := makeValidSealedReceipt(t)
+				tc.mutate(r)
+				if err := r.ValidateInvariants(); err == nil {
+					t.Errorf("ValidateInvariants(%s) unexpectedly succeeded", tc.name)
+				}
+			})
+		}
+
+		// Accept valid 64-char SHA-256 git object hashes and reject null/missing checks in JSON.
+		rSHA256 := makeValidSealedReceipt(t)
+		rSHA256.BaseSHA = strings.Repeat("a", 64)
+		rSHA256.HeadCommitSHA = strings.Repeat("b", 64)
+		rSHA256.HeadTreeSHA = strings.Repeat("c", 64)
+		if err := rSHA256.ValidateInvariants(); err != nil {
+			t.Errorf("ValidateInvariants rejected valid 64-char SHA-256 hashes: %v", err)
+		}
+
+		rawNullChecks := []byte(`{
+			"schema":"latis-receipt/v1",
+			"provenance_class":"independently_verified",
+			"evaluation_timestamp":"2026-04-01T12:00:00Z",
+			"policy":"cnsa-2.0",
+			"policy_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			"pack":"pqc",
+			"base_sha":"1111111111111111111111111111111111111111",
+			"head_commit_sha":"2222222222222222222222222222222222222222",
+			"head_tree_sha":"3333333333333333333333333333333333333333",
+			"execution_context":{"mode":"passive","semantics_version":"1","has_environmental_checks":false},
+			"checks":null,
+			"checks_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			"verdict":"passed"
+		}`)
+		if _, err := receipt.ParseReceipt(rawNullChecks); err == nil {
+			t.Error("ParseReceipt unexpectedly accepted checks: null")
+		}
+	})
+
+	t.Run("validates required manifest schema pack and protected spec paths", func(t *testing.T) {
+		t.Parallel()
+		validJSON := []byte(`{
+			"schema": "latis-required-checks/v1",
+			"policy": "nist-2030",
+			"pack": "pqc",
+			"required_checks": ["diff-gate"],
+			"required_obligations": ["proof_1a"],
+			"protected_spec_paths": ["formal", "formal/", "formal/*.smt2", "formal/obligations.tsv"]
+		}`)
+		m, err := receipt.ParseRequiredManifest(validJSON)
+		if err != nil {
+			t.Fatalf("ParseRequiredManifest valid: %v", err)
+		}
+		if m.Pack != model.PackPQC {
+			t.Fatalf("got pack %q, want pqc", m.Pack)
+		}
+
+		badManifests := []struct {
+			name string
+			raw  string
+		}{
+			{name: "wrong_schema", raw: `{"schema":"other/v1"}`},
+			{name: "whitespace_policy", raw: `{"schema":"latis-required-checks/v1","policy":"   "}`},
+			{name: "invalid_pack", raw: `{"schema":"latis-required-checks/v1","pack":"unknown"}`},
+			{name: "empty_protected_path", raw: `{"schema":"latis-required-checks/v1","protected_spec_paths":[""]}`},
+			{name: "traversal_protected_path", raw: `{"schema":"latis-required-checks/v1","protected_spec_paths":["../outside.smt2"]}`},
+			{name: "absolute_protected_path", raw: `{"schema":"latis-required-checks/v1","protected_spec_paths":["/etc/passwd"]}`},
+			{name: "drive_relative_protected_path", raw: `{"schema":"latis-required-checks/v1","protected_spec_paths":["C:formal/policy.smt2"]}`},
+			{name: "double_star_glob_dir", raw: `{"schema":"latis-required-checks/v1","protected_spec_paths":["formal/**"]}`},
+			{name: "double_star_glob_nested", raw: `{"schema":"latis-required-checks/v1","protected_spec_paths":["formal/**/*.smt2"]}`},
+			{name: "invalid_glob_protected_path", raw: `{"schema":"latis-required-checks/v1","protected_spec_paths":["formal/[broken"]}`},
+			{name: "unknown_field", raw: `{"schema":"latis-required-checks/v1","rogue":true}`},
+			{name: "duplicate_key", raw: `{"schema":"latis-required-checks/v1","pack":"pqc","pack":"all"}`},
+		}
+		for _, tc := range badManifests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				if _, err := receipt.ParseRequiredManifest([]byte(tc.raw)); err == nil {
+					t.Errorf("ParseRequiredManifest(%s) unexpectedly succeeded", tc.name)
+				}
+			})
+		}
+	})
+}
+
+func TestCompareRequiredManifests(t *testing.T) {
+	t.Parallel()
+
+	base := &receipt.RequiredManifest{
+		Schema:                 receipt.ManifestSchemaVersion,
+		Policy:                 "nist-2030",
+		Pack:                   model.PackPQC,
+		RequiredChecks:         []string{"diff-gate", "build-test"},
+		RequiredObligations:    []string{"proof_1a"},
+		ProtectedSpecPaths:     []string{"formal/policy_invariants.smt2"},
+		AllowScopeOverride:     false,
+		AllowEnvironmentalSkip: false,
+	}
+
+	t.Run("allows monotonic strengthening and newly introduced manifests", func(t *testing.T) {
+		t.Parallel()
+		strengthened := &receipt.RequiredManifest{
+			Schema:                 receipt.ManifestSchemaVersion,
+			Policy:                 "nist-2030",
+			Pack:                   model.PackAll,
+			RequiredChecks:         []string{"diff-gate", "build-test", "spec-anti-drift"},
+			RequiredObligations:    []string{"proof_1a", "proof_8b_receipt_acceptance"},
+			ProtectedSpecPaths:     []string{"formal/policy_invariants.smt2", "scripts/verify-formal"},
+			AllowScopeOverride:     false,
+			AllowEnvironmentalSkip: false,
+		}
+		if v := receipt.CompareRequiredManifests(base, strengthened, true, true, nil); len(v) != 0 {
+			t.Errorf("strengthened manifest flagged unexpected violations: %+v", v)
+		}
+
+		// Tightening flags from true -> false is allowed.
+		relaxedBase := *base
+		relaxedBase.AllowScopeOverride = true
+		relaxedBase.AllowEnvironmentalSkip = true
+		if v := receipt.CompareRequiredManifests(&relaxedBase, base, true, true, nil); len(v) != 0 {
+			t.Errorf("tightening flags flagged unexpected violations: %+v", v)
+		}
+
+		// Adding a manifest when base had none is allowed.
+		if v := receipt.CompareRequiredManifests(nil, base, false, true, nil); len(v) != 0 {
+			t.Errorf("new manifest flagged unexpected violations: %+v", v)
+		}
+
+		// Neither base nor head present is allowed.
+		if v := receipt.CompareRequiredManifests(nil, nil, false, false, nil); len(v) != 0 {
+			t.Errorf("absent manifests flagged unexpected violations: %+v", v)
+		}
+
+		// Unconstrained base pack ("") allows setting any pack at head.
+		unconstrainedBase := *base
+		unconstrainedBase.Pack = ""
+		unconstrainedBase.Policy = ""
+		for _, targetPack := range []model.PackID{"", model.PackPQC, model.PackHardening, model.PackAll} {
+			headPackCandidate := unconstrainedBase
+			headPackCandidate.Pack = targetPack
+			headPackCandidate.Policy = "nsa-hybrid-2026"
+			if v := receipt.CompareRequiredManifests(&unconstrainedBase, &headPackCandidate, true, true, nil); len(v) != 0 {
+				t.Errorf("unconstrained -> pack=%q flagged unexpected violations: %+v", targetPack, v)
+			}
+		}
+
+		// Known policy strengthening nsa-hybrid-2026 -> quantum-leap-2027 -> cnsa-2.0 is allowed.
+		nsaBase := *base
+		nsaBase.Policy = "nsa-hybrid-2026"
+		qlMid := *base
+		qlMid.Policy = "quantum-leap-2027"
+		cnsaHead := *base
+		cnsaHead.Policy = "cnsa-2.0"
+		if v := receipt.CompareRequiredManifests(&nsaBase, &qlMid, true, true, nil); len(v) != 0 {
+			t.Errorf("nsa-hybrid-2026 -> quantum-leap-2027 flagged unexpected violations: %+v", v)
+		}
+		if v := receipt.CompareRequiredManifests(&qlMid, &cnsaHead, true, true, nil); len(v) != 0 {
+			t.Errorf("quantum-leap-2027 -> cnsa-2.0 flagged unexpected violations: %+v", v)
+		}
+		if v := receipt.CompareRequiredManifests(&nsaBase, &cnsaHead, true, true, nil); len(v) != 0 {
+			t.Errorf("nsa-hybrid-2026 -> cnsa-2.0 flagged unexpected violations: %+v", v)
+		}
+	})
+
+	t.Run("flags deletion parse errors removals policy or pack weakening and relaxed flags", func(t *testing.T) {
+		t.Parallel()
+
+		hardeningBase := *base
+		hardeningBase.Pack = model.PackHardening
+		allBase := *base
+		allBase.Pack = model.PackAll
+		cnsaBase := *base
+		cnsaBase.Policy = "cnsa-2.0"
+		qlBase := *base
+		qlBase.Policy = "quantum-leap-2027"
+
+		cases := []struct {
+			name        string
+			base        *receipt.RequiredManifest
+			head        *receipt.RequiredManifest
+			basePresent bool
+			headPresent bool
+			parseErr    error
+			wantKind    string
+		}{
+			{
+				name:        "manifest_deleted",
+				base:        base,
+				head:        nil,
+				basePresent: true,
+				headPresent: false,
+				wantKind:    "manifest_deleted",
+			},
+			{
+				name:        "head_parse_error_with_base",
+				base:        base,
+				head:        nil,
+				basePresent: true,
+				headPresent: true,
+				parseErr:    errors.New("invalid JSON"),
+				wantKind:    "manifest_invalid",
+			},
+			{
+				name:        "head_parse_error_without_base",
+				base:        nil,
+				head:        nil,
+				basePresent: false,
+				headPresent: true,
+				parseErr:    errors.New("invalid JSON"),
+				wantKind:    "manifest_invalid",
+			},
+			{
+				name:        "head_nil_without_base",
+				base:        nil,
+				head:        nil,
+				basePresent: false,
+				headPresent: true,
+				wantKind:    "manifest_invalid",
+			},
+			{
+				name:        "corrupt_nil_base_fails_closed",
+				base:        nil,
+				head:        base,
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "manifest_invalid",
+			},
+			{
+				name:        "required_check_removed",
+				base:        base,
+				head:        &receipt.RequiredManifest{Schema: receipt.ManifestSchemaVersion, Policy: base.Policy, Pack: model.PackPQC, RequiredChecks: []string{"diff-gate"}, RequiredObligations: []string{"proof_1a"}, ProtectedSpecPaths: []string{"formal/policy_invariants.smt2"}},
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "required_check_removed",
+			},
+			{
+				name:        "required_obligation_removed",
+				base:        base,
+				head:        &receipt.RequiredManifest{Schema: receipt.ManifestSchemaVersion, Policy: base.Policy, Pack: model.PackPQC, RequiredChecks: []string{"diff-gate", "build-test"}, ProtectedSpecPaths: []string{"formal/policy_invariants.smt2"}},
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "required_obligation_removed",
+			},
+			{
+				name:        "protected_spec_path_removed",
+				base:        base,
+				head:        &receipt.RequiredManifest{Schema: receipt.ManifestSchemaVersion, Policy: base.Policy, Pack: model.PackPQC, RequiredChecks: []string{"diff-gate", "build-test"}, RequiredObligations: []string{"proof_1a"}},
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "protected_spec_path_removed",
+			},
+			{
+				name:        "policy_removed_from_cnsa",
+				base:        &cnsaBase,
+				head:        &receipt.RequiredManifest{Schema: receipt.ManifestSchemaVersion, Policy: "", Pack: model.PackPQC, RequiredChecks: base.RequiredChecks, RequiredObligations: base.RequiredObligations, ProtectedSpecPaths: base.ProtectedSpecPaths},
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "policy_removed",
+			},
+			{
+				name:        "policy_removed_from_custom",
+				base:        base,
+				head:        &receipt.RequiredManifest{Schema: receipt.ManifestSchemaVersion, Policy: "", Pack: model.PackPQC, RequiredChecks: base.RequiredChecks, RequiredObligations: base.RequiredObligations, ProtectedSpecPaths: base.ProtectedSpecPaths},
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "policy_removed",
+			},
+			{
+				name:        "policy_downgraded_cnsa_to_quantum_leap",
+				base:        &cnsaBase,
+				head:        &qlBase,
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "policy_weakened",
+			},
+			{
+				name:        "policy_downgraded_quantum_leap_to_nsa_hybrid",
+				base:        &qlBase,
+				head:        &receipt.RequiredManifest{Schema: receipt.ManifestSchemaVersion, Policy: "nsa-hybrid-2026", Pack: model.PackPQC, RequiredChecks: base.RequiredChecks, RequiredObligations: base.RequiredObligations, ProtectedSpecPaths: base.ProtectedSpecPaths},
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "policy_weakened",
+			},
+			{
+				name:        "policy_downgraded_cnsa_to_custom",
+				base:        &cnsaBase,
+				head:        base,
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "policy_weakened",
+			},
+			{
+				name:        "custom_policy_changed_to_known",
+				base:        base,
+				head:        &cnsaBase,
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "policy_weakened",
+			},
+			{
+				name:        "custom_policy_changed_to_other_custom",
+				base:        base,
+				head:        &receipt.RequiredManifest{Schema: receipt.ManifestSchemaVersion, Policy: "custom-relaxed", Pack: model.PackPQC, RequiredChecks: base.RequiredChecks, RequiredObligations: base.RequiredObligations, ProtectedSpecPaths: base.ProtectedSpecPaths},
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "policy_weakened",
+			},
+			{
+				name:        "pack_all_weakened_to_pqc",
+				base:        &allBase,
+				head:        base,
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "pack_weakened",
+			},
+			{
+				name:        "pack_pqc_dropped_to_unconstrained",
+				base:        base,
+				head:        &receipt.RequiredManifest{Schema: receipt.ManifestSchemaVersion, Policy: base.Policy, Pack: "", RequiredChecks: base.RequiredChecks, RequiredObligations: base.RequiredObligations, ProtectedSpecPaths: base.ProtectedSpecPaths},
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "pack_weakened",
+			},
+			{
+				name:        "pack_pqc_switched_to_hardening",
+				base:        base,
+				head:        &hardeningBase,
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "pack_weakened",
+			},
+			{
+				name:        "pack_hardening_dropped_to_unconstrained",
+				base:        &hardeningBase,
+				head:        &receipt.RequiredManifest{Schema: receipt.ManifestSchemaVersion, Policy: base.Policy, Pack: "", RequiredChecks: base.RequiredChecks, RequiredObligations: base.RequiredObligations, ProtectedSpecPaths: base.ProtectedSpecPaths},
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "pack_weakened",
+			},
+			{
+				name:        "pack_all_dropped_to_unconstrained",
+				base:        &allBase,
+				head:        &receipt.RequiredManifest{Schema: receipt.ManifestSchemaVersion, Policy: base.Policy, Pack: "", RequiredChecks: base.RequiredChecks, RequiredObligations: base.RequiredObligations, ProtectedSpecPaths: base.ProtectedSpecPaths},
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "pack_weakened",
+			},
+			{
+				name:        "allow_scope_override_relaxed",
+				base:        base,
+				head:        &receipt.RequiredManifest{Schema: receipt.ManifestSchemaVersion, Policy: base.Policy, Pack: model.PackPQC, RequiredChecks: base.RequiredChecks, RequiredObligations: base.RequiredObligations, ProtectedSpecPaths: base.ProtectedSpecPaths, AllowScopeOverride: true},
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "allow_scope_override_relaxed",
+			},
+			{
+				name:        "allow_environmental_skip_relaxed",
+				base:        base,
+				head:        &receipt.RequiredManifest{Schema: receipt.ManifestSchemaVersion, Policy: base.Policy, Pack: model.PackPQC, RequiredChecks: base.RequiredChecks, RequiredObligations: base.RequiredObligations, ProtectedSpecPaths: base.ProtectedSpecPaths, AllowEnvironmentalSkip: true},
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "allow_environmental_skip_relaxed",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				v := receipt.CompareRequiredManifests(tc.base, tc.head, tc.basePresent, tc.headPresent, tc.parseErr)
+				if len(v) == 0 {
+					t.Fatalf("expected violation %q, got none", tc.wantKind)
+				}
+				found := false
+				for _, item := range v {
+					if item.Kind == tc.wantKind {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Errorf("violations %+v missing kind %q", v, tc.wantKind)
+				}
+			})
+		}
+	})
+}
+
+func TestCompareFormalObligationsTSV(t *testing.T) {
+	t.Parallel()
+
+	baseTSV := strings.Join([]string{
+		"id\tkind\texpected\towner_source\towner_test",
+		"ctx_1\tcontext\tsat\tinternal/policy/policy.go\tinternal/policy/policy_test.go",
+		"proof_1a\tproperty\tunsat\tinternal/policy/policy.go\tinternal/policy/policy_test.go",
+		"proof_1a_excl\texclusion\tunsat\tinternal/policy/policy.go\tinternal/policy/policy_test.go",
+	}, "\n") + "\n"
+
+	t.Run("allows unchanged additions and monotonic strengthening", func(t *testing.T) {
+		t.Parallel()
+		headAdded := baseTSV + "proof_8b\tproperty\tunsat\tinternal/receipt/verify.go\tinternal/receipt/receipt_test.go\n"
+		if v := receipt.CompareFormalObligationsTSV([]byte(baseTSV), []byte(headAdded), true, true); len(v) != 0 {
+			t.Errorf("adding new obligation flagged unexpected violations: %+v", v)
+		}
+
+		// Strengthening context/sat -> property/unsat and property -> exclusion is allowed.
+		headStrengthened := strings.Replace(baseTSV, "ctx_1\tcontext\tsat", "ctx_1\tproperty\tunsat", 1)
+		headStrengthened = strings.Replace(headStrengthened, "proof_1a\tproperty\tunsat", "proof_1a\texclusion\tunsat", 1)
+		if v := receipt.CompareFormalObligationsTSV([]byte(baseTSV), []byte(headStrengthened), true, true); len(v) != 0 {
+			t.Errorf("strengthening obligations flagged unexpected violations: %+v", v)
+		}
+
+		// Clean CRLF line endings are allowed.
+		crlfHead := strings.ReplaceAll(baseTSV, "\n", "\r\n")
+		if v := receipt.CompareFormalObligationsTSV([]byte(baseTSV), []byte(crlfHead), true, true); len(v) != 0 {
+			t.Errorf("CRLF obligations TSV flagged unexpected violations: %+v", v)
+		}
+
+		// Adding inventory from scratch when base had none is allowed.
+		if v := receipt.CompareFormalObligationsTSV(nil, []byte(baseTSV), false, true); len(v) != 0 {
+			t.Errorf("introducing valid TSV flagged unexpected violations: %+v", v)
+		}
+	})
+
+	t.Run("flags deletion malformed rows obligation removal and weakening", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name        string
+			base        string
+			head        string
+			basePresent bool
+			headPresent bool
+			wantKind    string
+		}{
+			{
+				name:        "tsv_deleted",
+				base:        baseTSV,
+				basePresent: true,
+				headPresent: false,
+				wantKind:    "formal_obligations_deleted",
+			},
+			{
+				name:        "obligation_deleted",
+				base:        baseTSV,
+				head:        "id\tkind\texpected\towner_source\towner_test\nctx_1\tcontext\tsat\ta.go\ta_test.go\nproof_1a_excl\texclusion\tunsat\ta.go\ta_test.go\n",
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "obligation_deleted",
+			},
+			{
+				name:        "property_weakened_to_context",
+				base:        baseTSV,
+				head:        strings.Replace(baseTSV, "proof_1a\tproperty\tunsat", "proof_1a\tcontext\tsat", 1),
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "obligation_kind_weakened",
+			},
+			{
+				name:        "exclusion_weakened_to_context",
+				base:        baseTSV,
+				head:        strings.Replace(baseTSV, "proof_1a_excl\texclusion\tunsat", "proof_1a_excl\tcontext\tsat", 1),
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "obligation_kind_weakened",
+			},
+			{
+				name:        "exclusion_weakened_to_property",
+				base:        baseTSV,
+				head:        strings.Replace(baseTSV, "proof_1a_excl\texclusion\tunsat", "proof_1a_excl\tproperty\tunsat", 1),
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "obligation_kind_weakened",
+			},
+			{
+				name:        "bare_cr_inside_head_field",
+				base:        baseTSV,
+				head:        strings.Replace(baseTSV, "policy_test.go", "policy\r_test.go", 1),
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "formal_obligations_invalid",
+			},
+			{
+				name:        "corrupt_base_nul_byte_fails_closed",
+				base:        baseTSV + "\x00",
+				head:        "id\tkind\texpected\towner_source\towner_test\n",
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "obligations_base_invalid",
+			},
+			{
+				name:        "corrupt_base_malformed_row_fails_closed",
+				base:        "id\tkind\texpected\towner_source\towner_test\nbroken_row\n",
+				head:        "id\tkind\texpected\towner_source\towner_test\n",
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "obligations_base_invalid",
+			},
+			{
+				name:        "corrupt_base_bare_cr_fails_closed",
+				base:        strings.Replace(baseTSV, "policy.go", "policy\r.go", 1),
+				head:        baseTSV,
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "obligations_base_invalid",
+			},
+			{
+				name:        "expected_weakened_unsat_to_sat",
+				base:        baseTSV,
+				head:        strings.Replace(baseTSV, "proof_1a\tproperty\tunsat", "proof_1a\tproperty\tsat", 1),
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "obligation_expected_weakened",
+			},
+			{
+				name:        "malformed_column_count",
+				base:        baseTSV,
+				head:        "id\tkind\texpected\towner_source\towner_test\nproof_1a\tproperty\tunsat\ta.go\n",
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "formal_obligations_invalid",
+			},
+			{
+				name:        "empty_field",
+				base:        baseTSV,
+				head:        "id\tkind\texpected\towner_source\towner_test\nproof_1a\tproperty\tunsat\t\ta_test.go\n",
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "formal_obligations_invalid",
+			},
+			{
+				name:        "duplicate_id",
+				base:        baseTSV,
+				head:        baseTSV + "proof_1a\tproperty\tunsat\ta.go\ta_test.go\n",
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "formal_obligations_invalid",
+			},
+			{
+				name:        "bad_kind",
+				base:        baseTSV,
+				head:        strings.Replace(baseTSV, "proof_1a\tproperty\tunsat", "proof_1a\taxiom\tunsat", 1),
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "formal_obligations_invalid",
+			},
+			{
+				name:        "bad_expected",
+				base:        baseTSV,
+				head:        strings.Replace(baseTSV, "proof_1a\tproperty\tunsat", "proof_1a\tproperty\tunknown", 1),
+				basePresent: true,
+				headPresent: true,
+				wantKind:    "formal_obligations_invalid",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				v := receipt.CompareFormalObligationsTSV([]byte(tc.base), []byte(tc.head), tc.basePresent, tc.headPresent)
+				if len(v) == 0 {
+					t.Fatalf("expected violation %q, got none", tc.wantKind)
+				}
+				found := false
+				for _, item := range v {
+					if item.Kind == tc.wantKind {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Errorf("violations %+v missing kind %q", v, tc.wantKind)
+				}
+			})
+		}
+	})
+}
+
+func TestCheckProtectedSpecPaths(t *testing.T) {
+	t.Parallel()
+
+	manifest := &receipt.RequiredManifest{
+		Schema: receipt.ManifestSchemaVersion,
+		ProtectedSpecPaths: []string{
+			"formal/*.smt2",
+			"formal/obligations.tsv",
+			".latis/*.json",
+			"scripts/verify-formal",
+		},
+	}
+
+	changed := []string{
+		"./formal/policy_invariants.smt2",
+		"/formal/extra_invariants.smt2",
+		`scripts\verify-formal`,
+		".latis/required-checks.json",
+		"formal/obligations.tsv",
+		"internal/policy/policy.go",
+	}
+
+	violations := receipt.CheckProtectedSpecPaths(manifest, changed)
+	if len(violations) != 3 {
+		t.Fatalf("expected 3 protected spec violations, got %d: %+v", len(violations), violations)
+	}
+	gotPaths := []string{violations[0].Path, violations[1].Path, violations[2].Path}
+	wantPaths := []string{"formal/policy_invariants.smt2", "formal/extra_invariants.smt2", "scripts/verify-formal"}
+	if !slices.Equal(gotPaths, wantPaths) {
+		t.Fatalf("violation paths = %v, want %v", gotPaths, wantPaths)
+	}
+
+	// Directory entries ("formal" and "formal/") match nested files without false-matching sibling prefixes.
+	dirManifest := &receipt.RequiredManifest{
+		Schema:             receipt.ManifestSchemaVersion,
+		ProtectedSpecPaths: []string{"formal/", "specs"},
+	}
+	dirChanged := []string{
+		"formal/policy_invariants.smt2",
+		"formal/sub/nested.smt2",
+		"formal/obligations.tsv",
+		"formal_other/policy.smt2",
+		"specs/rules.json",
+		"specs_backup/rules.json",
+	}
+	dirViolations := receipt.CheckProtectedSpecPaths(dirManifest, dirChanged)
+	gotDirPaths := make([]string, 0, len(dirViolations))
+	for _, v := range dirViolations {
+		gotDirPaths = append(gotDirPaths, v.Path)
+	}
+	wantDirPaths := []string{"formal/policy_invariants.smt2", "formal/sub/nested.smt2", "specs/rules.json"}
+	if !slices.Equal(gotDirPaths, wantDirPaths) {
+		t.Fatalf("directory prefix violation paths = %v, want %v", gotDirPaths, wantDirPaths)
+	}
+
+	if v := receipt.CheckProtectedSpecPaths(nil, changed); len(v) != 0 {
+		t.Errorf("nil manifest unexpectedly returned violations: %+v", v)
+	}
+}
+
+func TestEvaluateScopeCompleteness(t *testing.T) {
+	t.Parallel()
+
+	t.Run("accepts complete core checks and satisfied manifest constraints", func(t *testing.T) {
+		t.Parallel()
+		r := makeValidSealedReceipt(t)
+		manifest := &receipt.RequiredManifest{
+			Schema:              receipt.ManifestSchemaVersion,
+			Policy:              "nist-2030",
+			Pack:                model.PackPQC,
+			RequiredChecks:      []string{"latis-diff"},
+			RequiredObligations: []string{"proof_1a"},
+		}
+		status, reasons := receipt.EvaluateScopeCompleteness(r, manifest)
+		if status != receipt.ScopeComplete || len(reasons) != 0 {
+			t.Fatalf("EvaluateScopeCompleteness = (%q, %v), want complete", status, reasons)
+		}
+	})
+
+	t.Run("detects missing core check for every default core check", func(t *testing.T) {
+		t.Parallel()
+		for _, missing := range receipt.DefaultCoreChecks() {
+			t.Run("missing_"+missing, func(t *testing.T) {
+				t.Parallel()
+				r := makeValidSealedReceipt(t)
+				filtered := make([]receipt.CheckEntry, 0, len(r.Checks)-1)
+				for _, chk := range r.Checks {
+					if chk.Name != missing {
+						filtered = append(filtered, chk)
+					}
+				}
+				r.Checks = filtered
+				status, reasons := receipt.EvaluateScopeCompleteness(r, nil)
+				if status != receipt.ScopeNarrowed || len(reasons) == 0 {
+					t.Errorf("missing core check %q: got (%q, %v), want narrowed", missing, status, reasons)
+				}
+			})
+		}
+	})
+
+	t.Run("flags narrowed scope missing manifest requirements and respects allow_scope_override", func(t *testing.T) {
+		t.Parallel()
+
+		baseManifest := &receipt.RequiredManifest{
+			Schema:              receipt.ManifestSchemaVersion,
+			Policy:              "nist-2030",
+			Pack:                model.PackPQC,
+			RequiredChecks:      []string{"latis-diff", "build-test"},
+			RequiredObligations: []string{"proof_1a"},
+		}
+
+		// Missing manifest required check.
+		rMissingCheck := makeValidSealedReceipt(t)
+		if status, _ := receipt.EvaluateScopeCompleteness(rMissingCheck, baseManifest); status != receipt.ScopeNarrowed {
+			t.Errorf("missing manifest required check: got %q, want narrowed", status)
+		}
+
+		// Unsatisfied manifest required check.
+		rFailedCheck := makeValidSealedReceipt(t)
+		rFailedCheck.Checks = append(rFailedCheck.Checks, receipt.CheckEntry{
+			Name:           "build-test",
+			Passed:         false,
+			Outcome:        model.OutcomeUnknown,
+			ReasonCode:     model.ReasonExecDisabled,
+			EvidenceMethod: model.MethodWorkingDirCommand,
+		})
+		if status, _ := receipt.EvaluateScopeCompleteness(rFailedCheck, baseManifest); status != receipt.ScopeNarrowed {
+			t.Errorf("unsatisfied manifest required check: got %q, want narrowed", status)
+		}
+
+		// Missing manifest required obligation.
+		rMissingOb := makeValidSealedReceipt(t)
+		rMissingOb.Obligations = nil
+		obManifest := &receipt.RequiredManifest{
+			Schema:              receipt.ManifestSchemaVersion,
+			RequiredObligations: []string{"proof_1a"},
+		}
+		if status, _ := receipt.EvaluateScopeCompleteness(rMissingOb, obManifest); status != receipt.ScopeNarrowed {
+			t.Errorf("missing required obligation: got %q, want narrowed", status)
+		}
+
+		// Unsatisfied manifest required obligation (outcome, provenance, or incomplete coverage).
+		rFailedOb := makeValidSealedReceipt(t)
+		rFailedOb.Obligations[0].Outcome = model.OutcomeUnknown
+		if status, _ := receipt.EvaluateScopeCompleteness(rFailedOb, obManifest); status != receipt.ScopeNarrowed {
+			t.Errorf("unsatisfied required obligation: got %q, want narrowed", status)
+		}
+
+		rAssertedOb := makeValidSealedReceipt(t)
+		rAssertedOb.Obligations[0].ProvenanceClass = model.ProvenanceAsserted
+		if status, _ := receipt.EvaluateScopeCompleteness(rAssertedOb, obManifest); status != receipt.ScopeNarrowed {
+			t.Errorf("asserted provenance required obligation: got %q, want narrowed", status)
+		}
+
+		rObservedOb := makeValidSealedReceipt(t)
+		rObservedOb.Obligations[0].ProvenanceClass = model.ProvenanceObserved
+		if status, _ := receipt.EvaluateScopeCompleteness(rObservedOb, obManifest); status != receipt.ScopeNarrowed {
+			t.Errorf("observed provenance required obligation: got %q, want narrowed", status)
+		}
+
+		rIncompleteCovOb := makeValidSealedReceipt(t)
+		rIncompleteCovOb.Obligations[0].Coverage.CompleteForScope = false
+		if status, _ := receipt.EvaluateScopeCompleteness(rIncompleteCovOb, obManifest); status != receipt.ScopeNarrowed {
+			t.Errorf("incomplete coverage required obligation: got %q, want narrowed", status)
+		}
+
+		// Empty manifest.Pack is unconstrained; non-empty manifest.Pack rejects empty/invalid receipt pack.
+		rHardening := makeValidSealedReceipt(t)
+		rHardening.Pack = model.PackHardening
+		if status, reasons := receipt.EvaluateScopeCompleteness(rHardening, &receipt.RequiredManifest{Schema: receipt.ManifestSchemaVersion, Pack: ""}); status != receipt.ScopeComplete {
+			t.Errorf("unconstrained manifest pack with hardening receipt: got (%q, %v), want complete", status, reasons)
+		}
+		rEmptyPack := makeValidSealedReceipt(t)
+		rEmptyPack.Pack = ""
+		if status, _ := receipt.EvaluateScopeCompleteness(rEmptyPack, &receipt.RequiredManifest{Schema: receipt.ManifestSchemaVersion, Pack: model.PackPQC}); status != receipt.ScopeNarrowed {
+			t.Errorf("empty receipt pack against pqc manifest: got %q, want narrowed", status)
+		}
+
+		// Policy mismatch and pack mismatch.
+		rWrongPolicy := makeValidSealedReceipt(t)
+		rWrongPolicy.Policy = "strict"
+		if status, _ := receipt.EvaluateScopeCompleteness(rWrongPolicy, &receipt.RequiredManifest{Schema: receipt.ManifestSchemaVersion, Policy: "nist-2030"}); status != receipt.ScopeNarrowed {
+			t.Errorf("policy mismatch: got %q, want narrowed", status)
+		}
+		rWrongPack := makeValidSealedReceipt(t)
+		rWrongPack.Pack = model.PackPQC
+		if status, _ := receipt.EvaluateScopeCompleteness(rWrongPack, &receipt.RequiredManifest{Schema: receipt.ManifestSchemaVersion, Pack: model.PackAll}); status != receipt.ScopeNarrowed {
+			t.Errorf("pack mismatch: got %q, want narrowed", status)
+		}
+
+		// ScopeOverridden alone (with targets intact) is rejected unless AllowScopeOverride is true.
+		rOverriddenFlag := makeValidSealedReceipt(t)
+		rOverriddenFlag.ScopeOverridden = true
+		if status, _ := receipt.EvaluateScopeCompleteness(rOverriddenFlag, nil); status != receipt.ScopeNarrowed {
+			t.Errorf("scope_overridden flag without allowance: got %q, want narrowed", status)
+		}
+
+		// Missing ApprovedTarget alone (even with ScopeOverridden=false) is rejected unless AllowScopeOverride is true.
+		rMissingTarget := makeValidSealedReceipt(t)
+		rMissingTarget.ScopeOverridden = false
+		rMissingTarget.TargetFiles = []string{"cmd/app.go"}
+		if status, _ := receipt.EvaluateScopeCompleteness(rMissingTarget, nil); status != receipt.ScopeNarrowed {
+			t.Errorf("missing approved target without allowance: got %q, want narrowed", status)
+		}
+
+		allowManifest := &receipt.RequiredManifest{
+			Schema:             receipt.ManifestSchemaVersion,
+			AllowScopeOverride: true,
+		}
+		if status, reasons := receipt.EvaluateScopeCompleteness(rOverriddenFlag, allowManifest); status != receipt.ScopeComplete {
+			t.Errorf("scope_overridden with allow_scope_override: got (%q, %v), want complete", status, reasons)
+		}
+		if status, reasons := receipt.EvaluateScopeCompleteness(rMissingTarget, allowManifest); status != receipt.ScopeComplete {
+			t.Errorf("missing approved target with allow_scope_override: got (%q, %v), want complete", status, reasons)
+		}
+
+		// Nil receipt returns ScopeNotChecked.
+		if status, _ := receipt.EvaluateScopeCompleteness(nil, nil); status != receipt.ScopeNotChecked {
+			t.Errorf("nil receipt: got %q, want not_checked", status)
+		}
+	})
+}
+
+func TestEvaluateAcceptance(t *testing.T) {
+	t.Parallel()
+
+	t.Run("accepts only when all independent verification guards pass", func(t *testing.T) {
+		t.Parallel()
+		acceptCases := []struct {
+			name   string
+			adjust func(in *receipt.AcceptanceInput)
+		}{
+			{
+				name:   "matched_replay",
+				adjust: func(*receipt.AcceptanceInput) {},
+			},
+			{
+				name: "git_binding_not_checked_with_matched_replay",
+				adjust: func(in *receipt.AcceptanceInput) {
+					in.GitBinding = receipt.GitBindingNotChecked
+				},
+			},
+			{
+				name: "trusted_producer_without_replay",
+				adjust: func(in *receipt.AcceptanceInput) {
+					in.Replay = receipt.ReplayNotPerformed
+					in.DeterministicReplayMatched = false
+					in.TrustedProducer = receipt.ProducerVerified
+				},
+			},
+			{
+				name: "environmental_skip_allowed_with_deterministic_replay",
+				adjust: func(in *receipt.AcceptanceInput) {
+					in.Replay = receipt.ReplayEnvironmentalSkipped
+					in.AllowEnvironmentalSkip = true
+					in.DeterministicReplayMatched = true
+					in.TrustedProducer = receipt.ProducerNotEstablished
+				},
+			},
+			{
+				name: "non_authoritative_confirmed_challenger",
+				adjust: func(in *receipt.AcceptanceInput) {
+					in.Receipt.Challenger = &receipt.ChallengerEntry{
+						Authoritative: false,
+						Runner:        "claude",
+						Verdict:       "confirmed",
+					}
+				},
+			},
+		}
+
+		for _, tc := range acceptCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				in := makePassingAcceptanceInput(t)
+				tc.adjust(&in)
+				res := receipt.EvaluateAcceptance(in)
+				if !res.ChangeAccepted {
+					t.Errorf("EvaluateAcceptance(%s) rejected with reasons: %v", tc.name, res.Reasons)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects when any single acceptance guard fails", func(t *testing.T) {
+		t.Parallel()
+		rejectCases := []struct {
+			name   string
+			adjust func(in *receipt.AcceptanceInput)
+		}{
+			{
+				name:   "nil_receipt",
+				adjust: func(in *receipt.AcceptanceInput) { in.Receipt = nil },
+			},
+			{
+				name:   "integrity_invalid",
+				adjust: func(in *receipt.AcceptanceInput) { in.Integrity = receipt.IntegrityInvalid },
+			},
+			{
+				name:   "provenance_asserted",
+				adjust: func(in *receipt.AcceptanceInput) { in.Receipt.ProvenanceClass = model.ProvenanceAsserted },
+			},
+			{
+				name:   "provenance_observed",
+				adjust: func(in *receipt.AcceptanceInput) { in.Receipt.ProvenanceClass = model.ProvenanceObserved },
+			},
+			{
+				name:   "verdict_failed",
+				adjust: func(in *receipt.AcceptanceInput) { in.Receipt.Verdict = model.VerifyVerdictFailed },
+			},
+			{
+				name:   "verdict_review_required",
+				adjust: func(in *receipt.AcceptanceInput) { in.Receipt.Verdict = model.VerifyVerdictReviewRequired },
+			},
+			{
+				name:   "check_not_passed",
+				adjust: func(in *receipt.AcceptanceInput) { in.Receipt.Checks[0].Passed = false },
+			},
+			{
+				name:   "check_outcome_unknown",
+				adjust: func(in *receipt.AcceptanceInput) { in.Receipt.Checks[0].Outcome = model.OutcomeUnknown },
+			},
+			{
+				name:   "obligation_outcome_unknown",
+				adjust: func(in *receipt.AcceptanceInput) { in.Receipt.Obligations[0].Outcome = model.OutcomeUnknown },
+			},
+			{
+				name: "obligation_provenance_asserted",
+				adjust: func(in *receipt.AcceptanceInput) {
+					in.Receipt.Obligations[0].ProvenanceClass = model.ProvenanceAsserted
+				},
+			},
+			{
+				name: "obligation_provenance_observed",
+				adjust: func(in *receipt.AcceptanceInput) {
+					in.Receipt.Obligations[0].ProvenanceClass = model.ProvenanceObserved
+				},
+			},
+			{
+				name:   "obligation_coverage_incomplete",
+				adjust: func(in *receipt.AcceptanceInput) { in.Receipt.Obligations[0].Coverage.CompleteForScope = false },
+			},
+			{
+				name: "challenger_authoritative",
+				adjust: func(in *receipt.AcceptanceInput) {
+					in.Receipt.Challenger = &receipt.ChallengerEntry{Authoritative: true, Verdict: "confirmed"}
+				},
+			},
+			{
+				name: "challenger_rejected",
+				adjust: func(in *receipt.AcceptanceInput) {
+					in.Receipt.Challenger = &receipt.ChallengerEntry{Authoritative: false, Verdict: "rejected"}
+				},
+			},
+			{
+				name:   "git_binding_invalid",
+				adjust: func(in *receipt.AcceptanceInput) { in.GitBinding = receipt.GitBindingInvalid },
+			},
+			{
+				name:   "scope_narrowed",
+				adjust: func(in *receipt.AcceptanceInput) { in.ScopeCompleteness = receipt.ScopeNarrowed },
+			},
+			{
+				name:   "scope_not_checked",
+				adjust: func(in *receipt.AcceptanceInput) { in.ScopeCompleteness = receipt.ScopeNotChecked },
+			},
+			{
+				name: "spec_drift_present",
+				adjust: func(in *receipt.AcceptanceInput) {
+					in.SpecDrift = []receipt.SpecDriftViolation{{Kind: "obligation_deleted", ID: "proof_1a", Detail: "deleted"}}
+				},
+			},
+			{
+				name: "self_hashed_unreplayed_unsigned",
+				adjust: func(in *receipt.AcceptanceInput) {
+					in.Replay = receipt.ReplayNotPerformed
+					in.DeterministicReplayMatched = false
+					in.TrustedProducer = receipt.ProducerNotEstablished
+				},
+			},
+			{
+				name: "replay_mismatch_unsigned",
+				adjust: func(in *receipt.AcceptanceInput) {
+					in.Replay = receipt.ReplayMismatch
+					in.DeterministicReplayMatched = false
+					in.TrustedProducer = receipt.ProducerNotEstablished
+				},
+			},
+			{
+				name: "replay_mismatch_even_with_verified_producer",
+				adjust: func(in *receipt.AcceptanceInput) {
+					in.Replay = receipt.ReplayMismatch
+					in.DeterministicReplayMatched = false
+					in.TrustedProducer = receipt.ProducerVerified
+				},
+			},
+			{
+				name: "environmental_skip_disallowed",
+				adjust: func(in *receipt.AcceptanceInput) {
+					in.Replay = receipt.ReplayEnvironmentalSkipped
+					in.AllowEnvironmentalSkip = false
+					in.DeterministicReplayMatched = true
+					in.TrustedProducer = receipt.ProducerNotEstablished
+				},
+			},
+			{
+				name: "environmental_skip_without_deterministic_replay",
+				adjust: func(in *receipt.AcceptanceInput) {
+					in.Replay = receipt.ReplayEnvironmentalSkipped
+					in.AllowEnvironmentalSkip = true
+					in.DeterministicReplayMatched = false
+					in.TrustedProducer = receipt.ProducerNotEstablished
+				},
+			},
+		}
+
+		for _, tc := range rejectCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				in := makePassingAcceptanceInput(t)
+				tc.adjust(&in)
+				res := receipt.EvaluateAcceptance(in)
+				if res.ChangeAccepted {
+					t.Errorf("EvaluateAcceptance(%s) unexpectedly accepted change", tc.name)
+				}
+				if len(res.Reasons) == 0 {
+					t.Errorf("EvaluateAcceptance(%s) rejected without reasons", tc.name)
+				}
+			})
+		}
+	})
+}
+
+func TestRenderVerifyText(t *testing.T) {
+	t.Parallel()
+
+	accepted := &receipt.VerifyResult{
+		Integrity:         receipt.IntegrityValid,
+		GitBinding:        receipt.GitBindingValid,
+		Replay:            receipt.ReplayMatched,
+		ScopeCompleteness: receipt.ScopeComplete,
+		TrustedProducer:   receipt.ProducerNotEstablished,
+		ChangeAccepted:    true,
+	}
+	gotAccepted := receipt.RenderVerifyText(accepted)
+	wantAccepted := strings.Join([]string{
+		"Integrity:          valid",
+		"Git binding:        valid",
+		"Replay:             matched",
+		"Scope completeness: complete",
+		"Trusted producer:   not_established",
+		"Change accepted:    yes",
+	}, "\n") + "\n"
+	if gotAccepted != wantAccepted {
+		t.Fatalf("RenderVerifyText(accepted):\n%s\nwant:\n%s", gotAccepted, wantAccepted)
+	}
+
+	rejected := &receipt.VerifyResult{
+		Integrity:         receipt.IntegrityInvalid,
+		GitBinding:        receipt.GitBindingInvalid,
+		Replay:            receipt.ReplayNotPerformed,
+		ScopeCompleteness: receipt.ScopeNarrowed,
+		TrustedProducer:   receipt.ProducerNotEstablished,
+		ChangeAccepted:    false,
+		FreshnessWarning:  "receipt older than 30 days",
+		SpecDrift: []receipt.SpecDriftViolation{
+			{Kind: "obligation_deleted", Path: receipt.DefaultFormalObligationsRelPath, ID: "proof_1a", Detail: "formal obligation removed"},
+		},
+		Reasons: []string{"receipt_id mismatch"},
+	}
+	gotRejected := receipt.RenderVerifyText(rejected)
+	for _, want := range []string{
+		"Integrity:          invalid\n",
+		"Git binding:        invalid\n",
+		"Replay:             not_performed\n",
+		"Scope completeness: narrowed\n",
+		"Trusted producer:   not_established\n",
+		"Change accepted:    no\n",
+		"Freshness warning:  receipt older than 30 days\n",
+		"Spec drift:\n",
+		"obligation_deleted [formal/obligations.tsv proof_1a]: formal obligation removed\n",
+		"Reasons:\n",
+		"  - receipt_id mismatch\n",
+	} {
+		if !strings.Contains(gotRejected, want) {
+			t.Errorf("RenderVerifyText(rejected) missing %q in:\n%s", want, gotRejected)
+		}
+	}
+
+	if gotNil := receipt.RenderVerifyText(nil); !strings.Contains(gotNil, "Change accepted:    no\n") {
+		t.Errorf("RenderVerifyText(nil) unexpected output:\n%s", gotNil)
+	}
+}
+
+func TestEvaluateScopeCompletenessDisambiguatedMultiCommandChecks(t *testing.T) {
+	t.Parallel()
+
+	manifest := &receipt.RequiredManifest{
+		Schema:         receipt.ManifestSchemaVersion,
+		RequiredChecks: []string{"build-test"},
+	}
+
+	rPass := makeValidSealedReceipt(t)
+	rPass.Checks = append(rPass.Checks,
+		receipt.CheckEntry{
+			Name:           "build-test:go build ./...",
+			Passed:         true,
+			Outcome:        model.OutcomePassed,
+			EvidenceMethod: model.MethodWorkingDirCommand,
+		},
+		receipt.CheckEntry{
+			Name:           "build-test:go test ./...",
+			Passed:         true,
+			Outcome:        model.OutcomePassed,
+			EvidenceMethod: model.MethodWorkingDirCommand,
+		},
+	)
+	if st, reasons := receipt.EvaluateScopeCompleteness(rPass, manifest); st != receipt.ScopeComplete || len(reasons) != 0 {
+		t.Fatalf("expected ScopeComplete for satisfied disambiguated checks, got (%q, %v)", st, reasons)
+	}
+
+	rOneFailed := makeValidSealedReceipt(t)
+	rOneFailed.Checks = append(rOneFailed.Checks,
+		receipt.CheckEntry{
+			Name:           "build-test:go build ./...",
+			Passed:         true,
+			Outcome:        model.OutcomePassed,
+			EvidenceMethod: model.MethodWorkingDirCommand,
+		},
+		receipt.CheckEntry{
+			Name:           "build-test:go test ./...",
+			Passed:         false,
+			Outcome:        model.OutcomeFailed,
+			FailureCode:    model.FailureVerifyCmdFailed,
+			EvidenceMethod: model.MethodWorkingDirCommand,
+		},
+	)
+	if st, _ := receipt.EvaluateScopeCompleteness(rOneFailed, manifest); st != receipt.ScopeNarrowed {
+		t.Fatalf("expected ScopeNarrowed when one disambiguated check fails, got %q", st)
+	}
+
+	rMissing := makeValidSealedReceipt(t)
+	if st, _ := receipt.EvaluateScopeCompleteness(rMissing, manifest); st != receipt.ScopeNarrowed {
+		t.Fatalf("expected ScopeNarrowed when no build-test check exists, got %q", st)
+	}
+}
