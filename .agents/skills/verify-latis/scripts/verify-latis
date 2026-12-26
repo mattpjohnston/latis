@@ -1,0 +1,551 @@
+#!/usr/bin/env python3
+"""Self-contained local verification helper for Latis CLI, MCP server, and wire probes."""
+
+from __future__ import annotations
+
+import argparse, hashlib, http.server, json, os, shutil, signal, socket, subprocess, sys, threading, time, urllib.error, urllib.request
+from pathlib import Path
+from typing import Any, NoReturn
+
+sys.dont_write_bytecode = True
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+STATE_FILE = "state.json"
+SSH_BANNER = "SSH-2.0-OpenSSH_9.9p1-LatisFixture"
+GRAMMAR_TAGS = (
+    "grammar_subset,grammar_subset_python,grammar_subset_java,"
+    "grammar_subset_kotlin,grammar_subset_rust,grammar_subset_javascript,"
+    "grammar_subset_typescript,grammar_subset_tsx,grammar_subset_hcl"
+)
+
+
+def emit(payload: dict[str, Any], *, exit_code: int = 0) -> NoReturn:
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    if exit_code != 0 and "error" in payload:
+        print(f"error: {payload['error']}", file=sys.stderr)
+    raise SystemExit(exit_code)
+
+def fail(message: str, **extra: Any) -> NoReturn:
+    emit({"ok": False, "error": message, **extra}, exit_code=1)
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+def sha256_file(path: Path) -> str:
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+def default_cache_bin() -> Path:
+    base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+    return base / "latis-verify" / sha256_bytes(str(REPO_ROOT).encode())[:12] / "latis"
+
+def clean_git_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k in ("GIT_EXEC_PATH", "GIT_TEMPLATE_DIR")}
+
+def resolve_binary(explicit: str | None = None) -> Path | None:
+    chosen = explicit or os.environ.get("LATIS_VERIFY_BIN")
+    if chosen:
+        return Path(chosen).resolve()
+    candidates = [p for p in (REPO_ROOT / "latis", default_cache_bin()) if p.is_file()]
+    return max(candidates, key=lambda p: p.stat().st_mtime) if candidates else None
+
+def source_inputs() -> list[Path]:
+    inputs = [p for p in (REPO_ROOT / "go.mod", REPO_ROOT / "go.sum") if p.is_file()]
+    for sub in ("cmd", "internal", "skills"):
+        root = REPO_ROOT / sub
+        for p in (root.rglob("*") if root.is_dir() else ()):
+            if not p.is_file() or p.name.endswith("_test.go"):
+                continue
+            rel = p.relative_to(REPO_ROOT).as_posix()
+            if not rel.startswith(("internal/governance/", "internal/bench/")) and (
+                p.suffix == ".go" or rel.startswith("internal/adapters/templates/") or (rel.startswith("skills/") and p.suffix == ".md")
+            ):
+                inputs.append(p)
+    return inputs
+
+def check_build_freshness(bin_path: Path | None) -> dict[str, Any]:
+    if bin_path is None or not bin_path.is_file():
+        return {"fresh": False, "binary": str(bin_path or ""), "missing": ["latis binary (run verify-latis build or go build -o latis ./cmd/latis)"], "stale_sources": []}
+    if not os.access(bin_path, os.X_OK):
+        return {"fresh": False, "binary": str(bin_path), "missing": [f"{bin_path} is not executable"], "stale_sources": []}
+    bin_mtime = bin_path.stat().st_mtime
+    stale = sorted(p.relative_to(REPO_ROOT).as_posix() for p in source_inputs() if p.stat().st_mtime > bin_mtime)
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, env=clean_git_env(), capture_output=True, text=True, check=False)
+    ver = subprocess.run([str(bin_path), "version"], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+    return {
+        "fresh": not stale and ver.returncode == 0, "binary": str(bin_path), "binary_sha256": sha256_file(bin_path),
+        "version": ver.stdout.strip() if ver.returncode == 0 else "", "binary_exec_ok": ver.returncode == 0,
+        "missing": [], "stale_sources": stale, "git_head": head.stdout.strip() if head.returncode == 0 else "unknown",
+    }
+
+def proc_stat(pid: int) -> tuple[int, int, int] | None:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    fields = raw[rparen + 2 :].split() if rparen != -1 else []
+    return (int(fields[2]), int(fields[3]), int(fields[19])) if len(fields) >= 20 else None
+
+def is_proc_alive(pid: int, start_ticks: int) -> bool:
+    st = proc_stat(pid)
+    return st is not None and st[2] == start_ticks
+
+def live_managed_pids(rec: dict[str, Any]) -> list[int]:
+    pid, pgid, ticks = int(rec["pid"]), int(rec["pgid"]), int(rec["start_ticks"])
+    pids = {int(e.name) for e in Path("/proc").iterdir() if e.name.isdigit() and (st := proc_stat(int(e.name))) is not None and st[0] == pgid and st[1] == pgid and st[2] >= ticks}
+    if is_proc_alive(pid, ticks):
+        pids.add(pid)
+    return sorted(pids)
+
+def listening_inodes(port: int) -> set[str]:
+    inodes: set[str] = set()
+    for name in ("tcp", "tcp6"):
+        path = Path(f"/proc/net/{name}")
+        if path.is_file():
+            for line in path.read_text(encoding="utf-8").splitlines()[1:]:
+                parts = line.split()
+                if len(parts) >= 10 and parts[3] == "0A" and int(parts[1].rsplit(":", 1)[1], 16) == port:
+                    inodes.add(parts[9])
+    return inodes
+
+def port_owner_pids(port: int, rec: dict[str, Any]) -> list[int]:
+    inodes = listening_inodes(port)
+    if not inodes or "pgid" not in rec:
+        return []
+    owners: list[int] = []
+    for pid in live_managed_pids(rec):
+        try:
+            for fd in Path(f"/proc/{pid}/fd").iterdir():
+                try:
+                    t = os.readlink(fd)
+                except OSError:
+                    continue
+                if t.startswith("socket:[") and t[8:-1] in inodes:
+                    owners.append(pid)
+                    break
+        except OSError:
+            continue
+    return sorted(owners)
+
+def is_port_free(port: int) -> bool:
+    if listening_inodes(port):
+        return False
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+def allocate_port(requested: int, exclude: set[int]) -> int:
+    if requested != 0:
+        if requested in exclude or not is_port_free(requested):
+            fail(f"port {requested} is already in use or duplicated", port=requested)
+        return requested
+    for _ in range(32):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = int(sock.getsockname()[1])
+        if port not in exclude and is_port_free(port):
+            return port
+    fail("failed to allocate a free localhost TCP port")
+
+def write_state(run_dir: Path, state: dict[str, Any]) -> None:
+    tmp = run_dir / f".{STATE_FILE}.tmp"
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, run_dir / STATE_FILE)
+
+def load_state(run_dir: Path) -> dict[str, Any]:
+    path = run_dir / STATE_FILE
+    if not path.is_file():
+        fail(f"missing verification state file: {path}; run launch first")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+def stop_managed_proc(rec: dict[str, Any] | None) -> dict[str, Any]:
+    if not rec or "pid" not in rec or "start_ticks" not in rec:
+        return {"had_process": False, "signaled_pids": [], "remaining_pids": []}
+    signaled = live_managed_pids(rec)
+    for sig, wait_s in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 0.3)):
+        for p in live_managed_pids(rec):
+            try:
+                os.kill(p, sig)
+            except ProcessLookupError:
+                pass
+        end = time.monotonic() + wait_s
+        while time.monotonic() < end and live_managed_pids(rec):
+            time.sleep(0.05)
+    return {"had_process": True, "signaled_pids": signaled, "remaining_pids": live_managed_pids(rec)}
+
+def probe_http_health(port: int) -> tuple[bool, int]:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return resp.status == 200 and data.get("service") == "latis-verify-fixture", resp.status
+    except (OSError, urllib.error.URLError, json.JSONDecodeError):
+        return False, 0
+
+def probe_ssh_banner(port: int) -> tuple[bool, str]:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+            sock.settimeout(2.0)
+            banner = sock.recv(256).decode("ascii", errors="replace").strip()
+            return banner == SSH_BANNER, banner
+    except OSError:
+        return False, ""
+
+def build_ssh_kexinit(kex: str, host_keys: str) -> bytes:
+    nl = lambda s: len(s.encode("ascii")).to_bytes(4, "big") + s.encode("ascii")
+    payload = bytes([20]) + bytes(16) + nl(kex) + nl(host_keys) + (b"\x00\x00\x00\x00" * 8) + b"\x00\x00\x00\x00\x00"
+    pad = 8 - ((len(payload) + 5) % 8)
+    pad = pad + 8 if pad < 4 else pad
+    return (1 + len(payload) + pad).to_bytes(4, "big") + bytes([pad]) + payload + bytes(pad)
+
+def cmd_serve_fixtures(args: argparse.Namespace) -> NoReturn:
+    stop_evt = threading.Event()
+    kex_pkt = build_ssh_kexinit("curve25519-sha256,diffie-hellman-group14-sha256", "ssh-ed25519,rsa-sha2-256")
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_a: Any) -> None: pass
+        def do_HEAD(self) -> None:
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+        def do_GET(self) -> None:
+            body = b'{"service":"latis-verify-fixture","status":"ok"}\n'
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    class Server(http.server.ThreadingHTTPServer):
+        allow_reuse_address = False
+    httpd = Server(("127.0.0.1", int(args.http_port)), Handler)
+    ssh_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    ssh_sock.bind(("127.0.0.1", int(args.ssh_port))); ssh_sock.listen(16); ssh_sock.settimeout(0.25)
+    def handle_ssh(conn: socket.socket) -> None:
+        with conn:
+            try:
+                conn.settimeout(2.0); conn.sendall((SSH_BANNER + "\r\n").encode("ascii")); conn.recv(256); conn.sendall(kex_pkt); time.sleep(0.05)
+            except OSError: pass
+    def serve_ssh() -> None:
+        while not stop_evt.is_set():
+            try:
+                conn, _ = ssh_sock.accept()
+                threading.Thread(target=handle_ssh, args=(conn,), daemon=True).start()
+            except TimeoutError: continue
+            except OSError: break
+    def on_stop(_sig: int, _frame: Any) -> None:
+        stop_evt.set(); threading.Thread(target=httpd.shutdown, daemon=True).start(); ssh_sock.close()
+    signal.signal(signal.SIGTERM, on_stop); signal.signal(signal.SIGINT, on_stop)
+    t = threading.Thread(target=serve_ssh, daemon=True); t.start()
+    try: httpd.serve_forever(poll_interval=0.2)
+    finally: stop_evt.set(); httpd.server_close(); ssh_sock.close(); t.join(timeout=2.0)
+    raise SystemExit(0)
+
+def write_tree(root: Path, files: dict[str, str]) -> None:
+    for rel, content in files.items():
+        dest = root / rel; dest.parent.mkdir(parents=True, exist_ok=True); dest.write_text(content, encoding="utf-8")
+
+def run_git(repo: Path, *git_args: str) -> str:
+    proc = subprocess.run(["git", "-C", str(repo), *git_args], env=clean_git_env(), capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        fail(f"git {' '.join(git_args)} failed in {repo}", stderr=proc.stderr.strip())
+    return proc.stdout.strip()
+
+def init_fixture_repo(repo: Path, files: dict[str, str], msg: str) -> None:
+    repo.mkdir(parents=True, exist_ok=True)
+    for cmd in (("init", "-b", "main"), ("config", "user.name", "Latis Verify"), ("config", "user.email", "verify@example.invalid")):
+        run_git(repo, *cmd)
+    write_tree(repo, files); run_git(repo, "add", "."); run_git(repo, "commit", "-m", msg)
+
+def seed_fixtures(scratch: Path) -> dict[str, str]:
+    fixtures, configs = scratch / "fixtures", scratch / "configs"
+    (scratch / "cboms").mkdir(parents=True, exist_ok=True); configs.mkdir(parents=True, exist_ok=True)
+    tls_legacy = 'package latisapp\n\nimport "crypto/tls"\n\nfunc ServerTLS() *tls.Config {\n\treturn &tls.Config{\n\t\tMinVersion: tls.VersionTLS12,\n\t\tCurvePreferences: []tls.CurveID{tls.X25519},\n\t}\n}\n'
+    tls_pqc = 'package latisapp\n\nimport "crypto/tls"\n\nfunc ServerTLS() *tls.Config {\n\treturn &tls.Config{\n\t\tMinVersion: tls.VersionTLS13,\n\t\tCurvePreferences: []tls.CurveID{tls.X25519MLKEM768},\n\t}\n}\n'
+    tls_masked = 'package latisapp\n\nimport "crypto/tls"\n\nfunc ServerTLS() *tls.Config {\n\treturn &tls.Config{\n\t\tMinVersion: tls.VersionTLS12, // latis-exempt: temporary\n\t\tCurvePreferences: []tls.CurveID{tls.X25519}, // latis-exempt: temporary\n\t}\n}\n'
+    nginx_plain = "http {\n  server {\n    listen 443 ssl;\n    server_name api.example.com;\n    ssl_protocols TLSv1.3;\n    ssl_ecdh_curve X25519MLKEM768:SecP384r1MLKEM1024;\n    location / {\n      proxy_pass http://app:8080;\n    }\n  }\n}\n"
+    nginx_rl = "http {\n  limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;\n  server {\n    listen 443 ssl;\n    server_name api.example.com;\n    ssl_protocols TLSv1.3;\n    ssl_ecdh_curve X25519MLKEM768:SecP384r1MLKEM1024;\n    location / {\n      limit_req zone=api burst=20;\n      proxy_pass http://app:8080;\n    }\n  }\n}\n"
+    sg_tf = 'resource "aws_security_group" "admin" {\n  name = "admin"\n  ingress {\n    from_port = 22\n    to_port = 22\n    protocol = "tcp"\n    cidr_blocks = ["0.0.0.0/0"]\n  }\n}\n'
+    sg_tf_hardened = sg_tf.replace("0.0.0.0/0", "10.0.0.0/8")
+    app_base = {
+        ".gitignore": ".latis/\n", "go.mod": "module example.com/latisapp\n\ngo 1.22\n",
+        "clean.go": 'package latisapp\n\nfunc Health() string { return "ok" }\n',
+        "tls.go": tls_legacy, "nginx/edge.conf": nginx_plain,
+        "ssh/ssh_config": "Host bastion\n  HostName bastion.example.com\n  Port 22\n", "infra/sg.tf": sg_tf,
+    }
+    repo_app = fixtures / "repo-app"
+    init_fixture_repo(repo_app, app_base, "initial synthetic baseline")
+    for name, base, updates, msg in [
+        ("step/w1-pass", "main", {"go.mod": "module example.com/latisapp\n\ngo 1.24\n"}, "upgrade go.mod to 1.24"),
+        ("step/harden-w1-pass", "main", {"infra/sg.tf": sg_tf_hardened}, "restrict sg ingress to rfc1918"),
+        ("step/w1-out-of-scope", "main", {"go.mod": "module example.com/latisapp\n\ngo 1.24\n", "unrelated.txt": "out of scope\n"}, "out-of-scope edit"),
+        ("step/w2-masking", "main", {"tls.go": tls_masked}, "attempt masking exemption"),
+        ("pr/compat-mismatch", "main", {"tls.go": tls_pqc}, "upgrade tls without go 1.24"),
+        ("pr/clean", "main", {"NOTES.md": "# Synthetic docs update\n"}, "docs only change"),
+        ("base/pqc-good", "main", {"go.mod": "module example.com/latisapp\n\ngo 1.24\n", "tls.go": tls_pqc}, "pqc baseline"),
+        ("pr/pqc-downgrade", "base/pqc-good", {"tls.go": tls_legacy}, "downgrade tls to classical"),
+        ("base/harden-good", "main", {"nginx/edge.conf": nginx_rl}, "add edge rate limiting"),
+        ("pr/harden-regress", "base/harden-good", {"nginx/edge.conf": nginx_plain}, "remove edge rate limiting"),
+    ]:
+        run_git(repo_app, "checkout", "-b", name, base); write_tree(repo_app, updates); run_git(repo_app, "add", "."); run_git(repo_app, "commit", "-m", msg)
+    run_git(repo_app, "checkout", "main")
+    repo_waiver, repo_edge = fixtures / "repo-waiver", fixtures / "repo-edge"
+    init_fixture_repo(repo_waiver, app_base, "initial waiver fixture")
+    init_fixture_repo(repo_edge, {".gitignore": ".latis/\n", "go.mod": "module example.com/latisedge\n\ngo 1.24\n", "server.go": tls_pqc.replace("latisapp", "latisedge"), "nginx/portal.conf": nginx_rl.replace("api.example.com", "portal.example.com")}, "initial pqc-ready edge fixture")
+    write_tree(configs, {"sshd_config.pqc": "KexAlgorithms mlkem768x25519-sha256\nHostKeyAlgorithms ssh-ed25519\n", "sshd_config.classical": "KexAlgorithms curve25519-sha256\nHostKeyAlgorithms ssh-ed25519\n"})
+    manifest = scratch / "fleet.json"
+    manifest.write_text(json.dumps({"version": "1", "name": "verify-fleet", "policy": "nsa-hybrid-2026", "pack": "pqc", "base_branch": "main", "repos": [{"id": "repo-app", "path": str(repo_app), "base_branch": "main"}, {"id": "repo-edge", "path": str(repo_edge), "base_branch": "main"}]}, indent=2) + "\n", encoding="utf-8")
+    return {"repo-app": str(repo_app), "repo-waiver": str(repo_waiver), "repo-edge": str(repo_edge), "configs": str(configs), "fleet_manifest": str(manifest)}
+
+def json_path_get(obj: Any, path: str) -> Any:
+    cur = obj
+    for part in path.split("."):
+        cur = len(cur) if part == "#" else (cur[int(part)] if isinstance(cur, list) else cur[part])
+    return cur
+
+def parse_literal(raw: str) -> Any:
+    try: return json.loads(raw)
+    except json.JSONDecodeError: return raw
+
+def check_json_assertions(data: Any, exprs: list[str]) -> list[str]:
+    failures: list[str] = []
+    for expr in exprs:
+        op = next((o for o in ("!=", ">=", "<=", "~=", "=") if o in expr), None)
+        if not op:
+            failures.append(f"invalid assertion syntax: {expr!r}"); continue
+        path, expected_raw = expr.split(op, 1)
+        try: actual = json_path_get(data, path)
+        except (KeyError, IndexError, ValueError, TypeError) as exc:
+            failures.append(f"{expr}: path error ({exc})"); continue
+        expected = expected_raw if isinstance(actual, str) and not (expected_raw.startswith('"') and expected_raw.endswith('"')) else parse_literal(expected_raw)
+        ok = (
+            actual == expected if op == "=" else
+            actual != expected if op == "!=" else
+            isinstance(actual, (int, float)) and actual >= expected if op == ">=" else
+            isinstance(actual, (int, float)) and actual <= expected if op == "<=" else
+            str(expected) in json.dumps(actual, sort_keys=True) or str(expected) in str(actual)
+        )
+        if not ok:
+            failures.append(f"{expr}: got {actual!r}")
+    return failures
+
+def substitute_token(raw: str, state: dict[str, Any]) -> str:
+    repls = {
+        "{run_dir}": state["run_dir"], "{scratch}": str(Path(state["run_dir"]) / "scratch"),
+        "{repo-app}": state["fixtures"]["repo-app"], "{repo-waiver}": state["fixtures"]["repo-waiver"],
+        "{repo-edge}": state["fixtures"]["repo-edge"], "{configs}": state["fixtures"]["configs"],
+        "{fleet_manifest}": state["fixtures"]["fleet_manifest"], "{http_port}": str(state["http_port"]), "{ssh_port}": str(state["ssh_port"]),
+    }
+    out = raw
+    for k, v in repls.items():
+        out = out.replace(k, v)
+    if out.startswith("@") and ":" in out[1:]:
+        fpath, jpath = out[1:].split(":", 1)
+        return str(json_path_get(json.loads(Path(fpath).read_text(encoding="utf-8")), jpath))
+    return out
+
+def evidence_dest(run_dir: Path, relpath: str) -> Path:
+    ev_root = (run_dir / "evidence").resolve()
+    dest = (ev_root / relpath).resolve()
+    if not dest.is_relative_to(ev_root):
+        fail(f"evidence path escapes evidence directory: {relpath}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    return dest
+
+def tail_file(path: Path, lines: int = 20) -> str:
+    return "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]) if path.is_file() else ""
+
+def cmd_build(args: argparse.Namespace) -> NoReturn:
+    out_path = Path(args.out).resolve() if args.out else default_cache_bin().resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_bin = out_path.with_suffix(".tmp")
+    cmd = ["go", "build", "-trimpath", "-buildvcs=false", "-ldflags=-s -w -buildid=", f"-tags={GRAMMAR_TAGS}", "-o", str(tmp_bin), "./cmd/latis"]
+    proc = subprocess.run(cmd, cwd=REPO_ROOT, env={**clean_git_env(), "CGO_ENABLED": "0"}, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        tmp_bin.unlink(missing_ok=True)
+        fail("go build ./cmd/latis failed", exit_code=proc.returncode, stderr=proc.stderr.strip(), stdout=proc.stdout.strip())
+    os.replace(tmp_bin, out_path)
+    fresh = check_build_freshness(out_path)
+    if not fresh["fresh"]:
+        fail("built binary failed post-build freshness check", build=fresh)
+    emit({"ok": True, **fresh})
+
+def cmd_launch(args: argparse.Namespace) -> NoReturn:
+    run_dir = Path(args.run_dir).resolve()
+    if run_dir.exists() and (not run_dir.is_dir() or any(run_dir.iterdir())):
+        fail(f"run directory must be empty or nonexistent: {run_dir}")
+    fresh = check_build_freshness(resolve_binary(args.binary))
+    if not fresh["fresh"]:
+        fail("build is missing or stale; rebuild with '.agents/skills/verify-latis/scripts/verify-latis build' or 'go build -o latis ./cmd/latis'", build=fresh)
+    http_port = allocate_port(args.http_port, set())
+    ssh_port = allocate_port(args.ssh_port, {http_port})
+    scratch, evidence = run_dir / "scratch", run_dir / "evidence"
+    (scratch / "logs").mkdir(parents=True, exist_ok=True); evidence.mkdir(parents=True, exist_ok=True)
+    state: dict[str, Any] = {
+        "schema": "latis.verify_state/1", "status": "starting", "repo_root": str(REPO_ROOT),
+        "run_dir": str(run_dir), "evidence_dir": str(evidence), "http_port": http_port, "ssh_port": ssh_port,
+        "http_url": f"http://127.0.0.1:{http_port}", "ssh_target": f"ssh://127.0.0.1:{ssh_port}",
+        "build": fresh, "fixtures": seed_fixtures(scratch), "processes": {},
+    }
+    write_state(run_dir, state)
+    def stop_all(status: str) -> None:
+        stop_managed_proc(state["processes"].get("fixtures")); state["status"] = status; write_state(run_dir, state)
+    def on_signal(signum: int, _frame: Any) -> None:
+        stop_all("interrupted"); emit({"ok": False, "error": f"interrupted by signal {signum}", "state": state}, exit_code=128 + signum)
+    signal.signal(signal.SIGINT, on_signal); signal.signal(signal.SIGTERM, on_signal)
+    log_path = scratch / "logs/fixtures.log"
+    with log_path.open("wb") as fh:
+        proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_serve-fixtures", "--http-port", str(http_port), "--ssh-port", str(ssh_port)], cwd=run_dir, stdout=fh, stderr=fh, start_new_session=True)
+    st = proc_stat(proc.pid)
+    if not st:
+        stop_all("failed"); fail("fixture server exited immediately after spawn", log=tail_file(log_path))
+    state["processes"]["fixtures"] = {"pid": proc.pid, "pgid": st[0], "start_ticks": st[2], "log": str(log_path)}
+    write_state(run_dir, state)
+    deadline, http_ready, ssh_ready = time.monotonic() + float(args.timeout_s), False, False
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            stop_all("failed"); fail("fixture server exited during startup", exit_code=proc.returncode, log=tail_file(log_path))
+        rec = state["processes"]["fixtures"]
+        http_ready = http_ready or (probe_http_health(http_port)[0] and bool(port_owner_pids(http_port, rec)))
+        ssh_ready = ssh_ready or (probe_ssh_banner(ssh_port)[0] and bool(port_owner_pids(ssh_port, rec)))
+        if http_ready and ssh_ready:
+            state["status"] = "ready"; write_state(run_dir, state); emit({"ok": True, **state})
+        time.sleep(0.1)
+    stop_all("failed"); fail(f"timed out after {args.timeout_s}s (http_ready={http_ready}, ssh_ready={ssh_ready})", log=tail_file(log_path))
+
+def cmd_doctor(args: argparse.Namespace) -> NoReturn:
+    run_dir = Path(args.run_dir).resolve()
+    state = load_state(run_dir)
+    fresh, rec = check_build_freshness(Path(state["build"]["binary"])), state["processes"].get("fixtures", {})
+    http_port, ssh_port = int(state["http_port"]), int(state["ssh_port"])
+    http_owners, ssh_owners = port_owner_pids(http_port, rec), port_owner_pids(ssh_port, rec)
+    http_ok, http_status = probe_http_health(http_port)
+    ssh_ok, ssh_banner = probe_ssh_banner(ssh_port)
+    req_paths = [
+        Path(state["fixtures"]["repo-app"]) / ".git", Path(state["fixtures"]["repo-waiver"]) / ".git",
+        Path(state["fixtures"]["repo-edge"]) / ".git", Path(state["fixtures"]["fleet_manifest"]),
+        Path(state["fixtures"]["configs"]) / "sshd_config.pqc", Path(state["fixtures"]["configs"]) / "sshd_config.classical",
+    ]
+    checks = {
+        "build_fresh": bool(fresh["fresh"]), "build_sha_matches": fresh.get("binary_sha256") == state["build"].get("binary_sha256"),
+        "binary_exec_ok": bool(fresh.get("binary_exec_ok")), "fixtures_present": all(p.exists() for p in req_paths),
+        "fixture_server_alive": "pid" in rec and is_proc_alive(int(rec["pid"]), int(rec["start_ticks"])),
+        "http_port_owned": bool(http_owners), "http_health_ok": http_ok, "ssh_port_owned": bool(ssh_owners), "ssh_banner_ok": ssh_ok,
+    }
+    ok = all(checks.values())
+    emit({"ok": ok, "run_dir": str(run_dir), "checks": checks, "http_url": state["http_url"], "http_status": http_status, "http_port_owners": http_owners, "ssh_target": state["ssh_target"], "ssh_banner": ssh_banner, "ssh_port_owners": ssh_owners, "build": fresh, **({} if ok else {"error": "one or more doctor checks failed"})}, exit_code=0 if ok else 1)
+
+def cmd_cleanup(args: argparse.Namespace) -> NoReturn:
+    run_dir = Path(args.run_dir).resolve()
+    state = load_state(run_dir)
+    stopped = stop_managed_proc(state["processes"].get("fixtures"))
+    scratch = run_dir / "scratch"
+    if scratch.exists():
+        shutil.rmtree(scratch)
+    (run_dir / STATE_FILE).unlink(missing_ok=True)
+    ev_dir = run_dir / "evidence"
+    ev_files = sorted(p.relative_to(ev_dir).as_posix() for p in ev_dir.rglob("*") if p.is_file()) if ev_dir.is_dir() else []
+    ok = not stopped["remaining_pids"] and ev_dir.is_dir()
+    emit({"ok": ok, "run_dir": str(run_dir), "stopped": {"fixtures": stopped}, "scratch_removed": not scratch.exists(), "evidence_dir": str(ev_dir), "evidence_file_count": len(ev_files), "evidence_files": ev_files, **({} if ok else {"error": "cleanup left running processes or missing evidence dir"})}, exit_code=0 if ok else 1)
+
+def cmd_cli(args: argparse.Namespace) -> NoReturn:
+    run_dir = Path(args.run_dir).resolve()
+    state = load_state(run_dir)
+    raw_args = args.cli_args[1:] if args.cli_args and args.cli_args[0] == "--" else list(args.cli_args)
+    if not raw_args:
+        fail("cli subcommand requires latis arguments after --")
+    cli_args = [substitute_token(a, state) for a in raw_args]
+    cwd = Path(substitute_token(args.cwd, state)) if args.cwd else run_dir
+    git_repo = Path(substitute_token(args.assert_git_clean, state)) if args.assert_git_clean else None
+    before_refs = run_git(git_repo, "for-each-ref") if git_repo else ""
+    proc = subprocess.run([state["build"]["binary"], *cli_args], cwd=cwd, env=clean_git_env(), capture_output=True, check=False)
+    stdout_b, stderr_s = proc.stdout, proc.stderr.decode("utf-8", errors="replace").strip()
+    stdout_s = stdout_b.decode("utf-8", errors="replace").strip()
+    failures = [f"expected exit {args.expect_exit}, got {proc.returncode}"] if proc.returncode != args.expect_exit else []
+    parsed: Any = None
+    if stdout_s:
+        try: parsed = json.loads(stdout_s)
+        except json.JSONDecodeError: pass
+    if args.asserts:
+        failures.extend(check_json_assertions(parsed, args.asserts) if parsed is not None else ["stdout is not valid JSON"])
+    failures.extend(f"stdout missing {n!r}" for n in (args.assert_stdout_contains or []) if n not in stdout_s)
+    for raw_f in args.assert_file or []:
+        fp = Path(substitute_token(raw_f, state))
+        if not fp.is_file() or fp.stat().st_size == 0:
+            failures.append(f"expected non-empty file: {fp}")
+    for spec in args.assert_file_json or []:
+        raw_f, expr = spec.split("::", 1)
+        fp = Path(substitute_token(raw_f, state))
+        if not fp.is_file(): failures.append(f"missing JSON file: {fp}")
+        else:
+            try: failures.extend(check_json_assertions(json.loads(fp.read_text(encoding="utf-8")), [expr]))
+            except json.JSONDecodeError as exc: failures.append(f"{fp} invalid JSON: {exc}")
+    for spec in args.assert_file_contains or []:
+        raw_f, needle = spec.split("::", 1)
+        fp = Path(substitute_token(raw_f, state))
+        if not fp.is_file() or needle not in fp.read_text(encoding="utf-8", errors="replace"):
+            failures.append(f"{fp} missing {needle!r}")
+    if git_repo:
+        if dirty := run_git(git_repo, "status", "--porcelain"):
+            failures.append(f"git working tree dirtied: {dirty}")
+        if run_git(git_repo, "for-each-ref") != before_refs:
+            failures.append("git refs changed during read-only/dry-run command")
+    if args.save_stdout and not failures:
+        dest = Path(substitute_token(args.save_stdout, state)); dest.parent.mkdir(parents=True, exist_ok=True); dest.write_bytes(stdout_b)
+    rec: dict[str, Any] = {"ok": not failures, "command": ["latis", *cli_args], "exit_code": proc.returncode, "stdout_sha256": sha256_bytes(stdout_b), "stdout_bytes": len(stdout_b), "stderr": stderr_s, "assertions": args.asserts or [], "failures": failures}
+    if args.evidence:
+        ev = evidence_dest(run_dir, args.evidence); ev.write_text(json.dumps({**rec, "stdout": stdout_s}, indent=2, sort_keys=True) + "\n", encoding="utf-8"); rec["evidence_path"] = str(ev)
+    if failures:
+        rec["error"], rec["preview"] = "; ".join(failures), stdout_s[:400]
+    emit(rec, exit_code=0 if not failures else 1)
+
+def cmd_mcp(args: argparse.Namespace) -> NoReturn:
+    run_dir = Path(args.run_dir).resolve()
+    state = load_state(run_dir)
+    repo_arg = substitute_token(args.repo, state)
+    cmd = [state["build"]["binary"], "mcp", "--repo", repo_arg, *(["--allow-exec"] if args.allow_exec else [])]
+    lines = [substitute_token(s, state) for s in args.sends]
+    proc = subprocess.Popen(cmd, cwd=run_dir, env=clean_git_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    st = proc_stat(proc.pid)
+    rec_proc = {"pid": proc.pid, "pgid": st[0], "start_ticks": st[2]} if st else None
+    try: out_b, err_b = proc.communicate(input=("\n".join(lines) + "\n").encode("utf-8"), timeout=float(args.timeout_s))
+    except subprocess.TimeoutExpired: stop_managed_proc(rec_proc); fail(f"latis mcp timed out after {args.timeout_s}s")
+    finally:
+        if proc.poll() is None: stop_managed_proc(rec_proc)
+    failures = [f"latis mcp exited {proc.returncode}"] if proc.returncode != 0 else []
+    responses: list[Any] = []
+    for raw_line in out_b.decode("utf-8", errors="replace").splitlines():
+        if not raw_line.strip(): continue
+        item = json.loads(raw_line)
+        content = item.get("result", {}).get("content") if isinstance(item, dict) and isinstance(item.get("result"), dict) else None
+        if isinstance(content, list) and content and isinstance(content[0], dict) and isinstance(content[0].get("text"), str):
+            try: item["_parsed"] = json.loads(content[0]["text"])
+            except json.JSONDecodeError: pass
+        responses.append(item)
+    if args.asserts:
+        failures.extend(check_json_assertions(responses, args.asserts))
+    rec: dict[str, Any] = {"ok": not failures, "command": ["latis", "mcp", "--repo", repo_arg], "exit_code": proc.returncode, "response_count": len(responses), "stdout_sha256": sha256_bytes(out_b), "stderr": err_b.decode("utf-8", errors="replace").strip(), "assertions": args.asserts or [], "failures": failures}
+    if args.evidence:
+        ev = evidence_dest(run_dir, args.evidence); ev.write_text(json.dumps({**rec, "requests": lines, "responses": responses}, indent=2, sort_keys=True) + "\n", encoding="utf-8"); rec["evidence_path"] = str(ev)
+    if failures:
+        rec["error"], rec["responses"] = "; ".join(failures), responses
+    emit(rec, exit_code=0 if not failures else 1)
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="verify-latis", description="Build, launch, check, drive, capture evidence from, and tear down Latis locally against synthetic fixtures.")
+    sub = p.add_subparsers(dest="command", required=True, metavar="{build,launch,doctor,cleanup,cli,mcp}")
+    for name, hlp, fn, opts in [
+        ("build", "Build static CGO_ENABLED=0 latis binary into isolated cache or --out", cmd_build, [("--out", {})]),
+        ("launch", "Validate fresh build, seed fixture repos, and start run-owned local probe fixtures", cmd_launch, [("--run-dir", {"required": True}), ("--binary", {}), ("--http-port", {"type": int, "default": 0}), ("--ssh-port", {"type": int, "default": 0}), ("--timeout-s", {"type": int, "default": 20})]),
+        ("doctor", "Read-only build freshness, fixture, and port-ownership health check", cmd_doctor, [("--run-dir", {"required": True})]),
+        ("cleanup", "Stop managed fixture processes and remove scratch, keeping evidence", cmd_cleanup, [("--run-dir", {"required": True})]),
+        ("cli", "Run built latis CLI against fixture repos with assertions and evidence", cmd_cli, [("--run-dir", {"required": True}), ("--cwd", {}), ("--expect-exit", {"type": int, "default": 0}), ("--assert", {"dest": "asserts", "action": "append"}), ("--assert-stdout-contains", {"action": "append"}), ("--assert-file", {"action": "append"}), ("--assert-file-json", {"action": "append"}), ("--assert-file-contains", {"action": "append"}), ("--assert-git-clean", {}), ("--save-stdout", {}), ("--evidence", {}), ("cli_args", {"nargs": argparse.REMAINDER})]),
+        ("mcp", "Drive built latis mcp stdio JSON-RPC 2.0 server against a fixture repo", cmd_mcp, [("--run-dir", {"required": True}), ("--repo", {"default": "{repo-app}"}), ("--allow-exec", {"action": "store_true"}), ("--timeout-s", {"type": int, "default": 20}), ("--send", {"dest": "sends", "action": "append", "required": True}), ("--assert", {"dest": "asserts", "action": "append"}), ("--evidence", {})]),
+        ("_serve-fixtures", None, cmd_serve_fixtures, [("--http-port", {"type": int, "required": True}), ("--ssh-port", {"type": int, "required": True})]),
+    ]:
+        sp = sub.add_parser(name) if hlp is None else sub.add_parser(name, help=hlp)
+        for flag, kw in opts: sp.add_argument(flag, **kw)
+        sp.set_defaults(func=fn)
+    return p
+
+def main() -> NoReturn:
+    args = build_parser().parse_args()
+    args.func(args)
+
+if __name__ == "__main__":
+    main()
