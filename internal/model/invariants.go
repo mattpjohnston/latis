@@ -171,7 +171,7 @@ func (r *ScanResult) ValidateInvariants() error {
 	if r.Pack != "" && !r.Pack.IsValid() {
 		return fmt.Errorf("scan result invariant violated: invalid pack %q", r.Pack)
 	}
-	if r.FilesScanned < 0 || r.CertsInspected < 0 || r.ExemptedCount < 0 || r.TestSuppressed < 0 || r.FeedbackMuted < 0 || r.AuditSkipped < 0 {
+	if r.FilesScanned < 0 || r.CertsInspected < 0 || r.ExemptedCount < 0 || r.TestSuppressed < 0 || r.FeedbackMuted < 0 || r.AuditSkipped < 0 || r.SizeSkipped < 0 {
 		return errors.New("scan result invariant violated: negative counter")
 	}
 	for i, f := range r.ActiveFindings {

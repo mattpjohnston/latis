@@ -92,6 +92,7 @@ func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy
 	defer func() { _ = root.Close() }()
 
 	files := map[string][]byte{}
+	sizeSkipped := 0
 	walkErr := filepath.WalkDir(absRoot, func(path string, d fs.DirEntry, inErr error) error {
 		if inErr != nil {
 			return inErr
@@ -109,15 +110,16 @@ func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy
 		if infoErr != nil {
 			return infoErr
 		}
-		if info.Size() > 2*1024*1024 {
-			return nil
-		}
 		rel, relErr := filepath.Rel(absRoot, path)
 		if relErr != nil {
 			return relErr
 		}
 		relSlash := filepath.ToSlash(rel)
 		if !ShouldScanPath(relSlash) {
+			return nil
+		}
+		if info.Size() > 2*1024*1024 {
+			sizeSkipped++
 			return nil
 		}
 		data, readErr := root.ReadFile(rel)
@@ -133,6 +135,7 @@ func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy
 
 	now := time.Now().UTC()
 	res, fileRecords := evaluateFilesWithAuditState(absRoot, files, pol, ledger, auditLedger, opts, now, NewRootSSHTree(absRoot))
+	res.SizeSkipped = sizeSkipped
 	res.CommitSHA = gitHeadSHA(ctx, absRoot)
 	policy.AssignOccurrenceIDs(res.CommitSHA, res.ActiveFindings)
 

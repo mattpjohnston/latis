@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -479,5 +480,39 @@ func TestPackHardeningIsolationAndAuditScope(t *testing.T) {
 	}
 	if len(allRes.ActiveFindings) != len(pqcRes.ActiveFindings) {
 		t.Fatalf("expected PackAll to emit all PQC findings (%d), got %d", len(pqcRes.ActiveFindings), len(allRes.ActiveFindings))
+	}
+}
+
+func TestScanRepoCountsOversizedScannableFiles(t *testing.T) {
+	dir := t.TempDir()
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	write("pkg/small.go", "package pkg\nfunc Ok() {}\n")
+	// Over 2 MiB scannable Go file -> must be counted in SizeSkipped.
+	write("pkg/huge.go", "package pkg\n// "+strings.Repeat("a", 2*1024*1024+16)+"\n")
+	// Over 2 MiB non-scannable binary blob -> must NOT be counted in SizeSkipped.
+	write("assets/blob.bin", strings.Repeat("b", 2*1024*1024+16))
+
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := scanner.ScanRepoWithOptions(t.Context(), dir, pol, scanner.ScanOptions{})
+	if err != nil {
+		t.Fatalf("ScanRepoWithOptions: %v", err)
+	}
+	if res.FilesScanned != 1 {
+		t.Fatalf("FilesScanned = %d, want 1", res.FilesScanned)
+	}
+	if res.SizeSkipped != 1 {
+		t.Fatalf("SizeSkipped = %d, want 1 (only scannable >2 MiB files)", res.SizeSkipped)
 	}
 }
