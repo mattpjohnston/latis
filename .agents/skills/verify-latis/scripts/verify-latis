@@ -166,6 +166,13 @@ def provenance(state: dict[str, Any]) -> dict[str, Any]:
     """Cleanup deletes state.json, so each saved transcript names the build that produced it."""
     return {k: state["build"].get(k) for k in ("git_head", "binary_sha256")}
 
+def launched_binary(state: dict[str, Any]) -> str:
+    """The binary path, refusing one replaced since launch so evidence never names the wrong build."""
+    binary = str(state["build"]["binary"])
+    if not Path(binary).is_file() or sha256_file(Path(binary)) != state["build"]["binary_sha256"]:
+        fail(f"{binary} changed since launch; run cleanup and launch again")
+    return binary
+
 def stop_managed_proc(rec: dict[str, Any] | None) -> dict[str, Any]:
     if not rec or "pid" not in rec or "start_ticks" not in rec:
         return {"had_process": False, "signaled_pids": [], "remaining_pids": []}
@@ -459,7 +466,7 @@ def cmd_cli(args: argparse.Namespace) -> NoReturn:
     cwd = Path(substitute_token(args.cwd, state)) if args.cwd else run_dir
     git_repo = Path(substitute_token(args.assert_git_clean, state)) if args.assert_git_clean else None
     before_refs = run_git(git_repo, "for-each-ref") if git_repo else ""
-    proc = subprocess.run([state["build"]["binary"], *cli_args], cwd=cwd, env=clean_git_env(), capture_output=True, check=False)
+    proc = subprocess.run([launched_binary(state), *cli_args], cwd=cwd, env=clean_git_env(), capture_output=True, check=False)
     stdout_b, stderr_s = proc.stdout, proc.stderr.decode("utf-8", errors="replace").strip()
     stdout_s = stdout_b.decode("utf-8", errors="replace").strip()
     failures = [f"expected exit {args.expect_exit}, got {proc.returncode}"] if proc.returncode != args.expect_exit else []
@@ -504,7 +511,7 @@ def cmd_mcp(args: argparse.Namespace) -> NoReturn:
     run_dir = Path(args.run_dir).resolve()
     state = load_state(run_dir)
     repo_arg = substitute_token(args.repo, state)
-    cmd = [state["build"]["binary"], "mcp", "--repo", repo_arg, *(["--allow-exec"] if args.allow_exec else [])]
+    cmd = [launched_binary(state), "mcp", "--repo", repo_arg, *(["--allow-exec"] if args.allow_exec else [])]
     lines = [substitute_token(s, state) for s in args.sends]
     proc = subprocess.Popen(cmd, cwd=run_dir, env=clean_git_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     st = proc_stat(proc.pid)
