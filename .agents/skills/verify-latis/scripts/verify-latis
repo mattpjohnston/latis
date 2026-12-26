@@ -85,7 +85,7 @@ def proc_stat(pid: int) -> tuple[int, int, int] | None:
         return None
     rparen = raw.rfind(")")
     fields = raw[rparen + 2 :].split() if rparen != -1 else []
-    return (int(fields[2]), int(fields[3]), int(fields[19])) if len(fields) >= 20 else None
+    return (int(fields[2]), int(fields[3]), int(fields[19])) if len(fields) >= 20 and fields[0] not in ("Z", "X") else None
 
 def is_proc_alive(pid: int, start_ticks: int) -> bool:
     st = proc_stat(pid)
@@ -161,6 +161,10 @@ def load_state(run_dir: Path) -> dict[str, Any]:
     if not path.is_file():
         fail(f"missing verification state file: {path}; run launch first")
     return json.loads(path.read_text(encoding="utf-8"))
+
+def provenance(state: dict[str, Any]) -> dict[str, Any]:
+    """Cleanup deletes state.json, so each saved transcript names the build that produced it."""
+    return {k: state["build"].get(k) for k in ("git_head", "binary_sha256")}
 
 def stop_managed_proc(rec: dict[str, Any] | None) -> dict[str, Any]:
     if not rec or "pid" not in rec or "start_ticks" not in rec:
@@ -434,14 +438,16 @@ def cmd_cleanup(args: argparse.Namespace) -> NoReturn:
     run_dir = Path(args.run_dir).resolve()
     state = load_state(run_dir)
     stopped = stop_managed_proc(state["processes"].get("fixtures"))
+    if stopped["remaining_pids"]:
+        fail("the fixture server did not stop; state and scratch files are kept so cleanup can run again", stopped=stopped)
     scratch = run_dir / "scratch"
     if scratch.exists():
         shutil.rmtree(scratch)
     (run_dir / STATE_FILE).unlink(missing_ok=True)
     ev_dir = run_dir / "evidence"
     ev_files = sorted(p.relative_to(ev_dir).as_posix() for p in ev_dir.rglob("*") if p.is_file()) if ev_dir.is_dir() else []
-    ok = not stopped["remaining_pids"] and ev_dir.is_dir()
-    emit({"ok": ok, "run_dir": str(run_dir), "stopped": {"fixtures": stopped}, "scratch_removed": not scratch.exists(), "evidence_dir": str(ev_dir), "evidence_file_count": len(ev_files), "evidence_files": ev_files, **({} if ok else {"error": "cleanup left running processes or missing evidence dir"})}, exit_code=0 if ok else 1)
+    ok = ev_dir.is_dir()
+    emit({"ok": ok, "run_dir": str(run_dir), "stopped": {"fixtures": stopped}, "scratch_removed": not scratch.exists(), "evidence_dir": str(ev_dir), "evidence_file_count": len(ev_files), "evidence_files": ev_files, **({} if ok else {"error": "the evidence directory is missing"})}, exit_code=0 if ok else 1)
 
 def cmd_cli(args: argparse.Namespace) -> NoReturn:
     run_dir = Path(args.run_dir).resolve()
@@ -489,7 +495,7 @@ def cmd_cli(args: argparse.Namespace) -> NoReturn:
         dest = Path(substitute_token(args.save_stdout, state)); dest.parent.mkdir(parents=True, exist_ok=True); dest.write_bytes(stdout_b)
     rec: dict[str, Any] = {"ok": not failures, "command": ["latis", *cli_args], "exit_code": proc.returncode, "stdout_sha256": sha256_bytes(stdout_b), "stdout_bytes": len(stdout_b), "stderr": stderr_s, "assertions": args.asserts or [], "failures": failures}
     if args.evidence:
-        ev = evidence_dest(run_dir, args.evidence); ev.write_text(json.dumps({**rec, "stdout": stdout_s}, indent=2, sort_keys=True) + "\n", encoding="utf-8"); rec["evidence_path"] = str(ev)
+        ev = evidence_dest(run_dir, args.evidence); ev.write_text(json.dumps({**rec, "build": provenance(state), "stdout": stdout_s}, indent=2, sort_keys=True) + "\n", encoding="utf-8"); rec["evidence_path"] = str(ev)
     if failures:
         rec["error"], rec["preview"] = "; ".join(failures), stdout_s[:400]
     emit(rec, exit_code=0 if not failures else 1)
@@ -521,7 +527,7 @@ def cmd_mcp(args: argparse.Namespace) -> NoReturn:
         failures.extend(check_json_assertions(responses, args.asserts))
     rec: dict[str, Any] = {"ok": not failures, "command": ["latis", "mcp", "--repo", repo_arg], "exit_code": proc.returncode, "response_count": len(responses), "stdout_sha256": sha256_bytes(out_b), "stderr": err_b.decode("utf-8", errors="replace").strip(), "assertions": args.asserts or [], "failures": failures}
     if args.evidence:
-        ev = evidence_dest(run_dir, args.evidence); ev.write_text(json.dumps({**rec, "requests": lines, "responses": responses}, indent=2, sort_keys=True) + "\n", encoding="utf-8"); rec["evidence_path"] = str(ev)
+        ev = evidence_dest(run_dir, args.evidence); ev.write_text(json.dumps({**rec, "build": provenance(state), "requests": lines, "responses": responses}, indent=2, sort_keys=True) + "\n", encoding="utf-8"); rec["evidence_path"] = str(ev)
     if failures:
         rec["error"], rec["responses"] = "; ".join(failures), responses
     emit(rec, exit_code=0 if not failures else 1)
