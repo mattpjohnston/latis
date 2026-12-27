@@ -2,6 +2,7 @@ package output
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/mattpjohnston/latis/internal/model"
@@ -32,6 +33,10 @@ func RenderPRMarkdown(res *model.DiffResult) string {
 		}
 		writeDiffMarkdownMeta(&b, res)
 		b.WriteString("\n")
+		if res.AgentPolicyDiff != nil {
+			writePRAgentPolicyVerification(&b, res.AgentPolicyDiff)
+			b.WriteString("\n")
+		}
 		switch res.Pack {
 		case model.PackPQC:
 			fmt.Fprintf(&b, "No post-quantum cryptography downgrades or runtime compatibility regressions found across %d changed %s (%.1f ms).\n",
@@ -43,7 +48,7 @@ func RenderPRMarkdown(res *model.DiffResult) string {
 			fmt.Fprintf(&b, "No agent security regressions found across %d changed %s (%.1f ms).\n",
 				len(res.ChangedFiles), pluralize(len(res.ChangedFiles), "file", "files"), res.ElapsedMS)
 		case model.PackAll:
-			fmt.Fprintf(&b, "No PQC or security hardening regressions or runtime compatibility warnings found across %d changed %s (%.1f ms).\n",
+			fmt.Fprintf(&b, "No PQC, security hardening, or agent security regressions or runtime compatibility warnings found across %d changed %s (%.1f ms).\n",
 				len(res.ChangedFiles), pluralize(len(res.ChangedFiles), "file", "files"), res.ElapsedMS)
 		default:
 			fmt.Fprintf(&b, "No post-quantum cryptography downgrades or runtime compatibility regressions found across %d changed %s (%.1f ms).\n",
@@ -72,11 +77,21 @@ func RenderPRMarkdown(res *model.DiffResult) string {
 		}
 	}
 
+	if res.AgentPolicyDiff != nil {
+		writePRAgentPolicyVerification(&b, res.AgentPolicyDiff)
+		b.WriteString("\n")
+	}
+
+	unknownOnly := isUnknownAgentPolicyOnlyDiff(res)
 	if len(res.Regressions) > 0 || len(res.CompatIssues) > 0 {
 		b.WriteString("|Kind|Rule|Location|Finding|\n")
 		b.WriteString("|:---|:---|:---|:---|\n")
+		regKind := "regression"
+		if unknownOnly {
+			regKind = "unknown"
+		}
 		for _, r := range res.Regressions {
-			writePRIndexRow(&b, "regression", r)
+			writePRIndexRow(&b, regKind, r)
 		}
 		for _, c := range res.CompatIssues {
 			writePRIndexRow(&b, "compat", c)
@@ -85,7 +100,11 @@ func RenderPRMarkdown(res *model.DiffResult) string {
 	}
 
 	if len(res.Regressions) > 0 {
-		b.WriteString("#### Regressions\n\n")
+		if unknownOnly {
+			b.WriteString("#### Manual review required (fail-closed)\n\n")
+		} else {
+			b.WriteString("#### Regressions\n\n")
+		}
 		for _, r := range res.Regressions {
 			writePRFindingDetail(&b, r)
 		}
@@ -100,11 +119,68 @@ func RenderPRMarkdown(res *model.DiffResult) string {
 		b.WriteString("\n")
 	}
 
-	if len(res.Regressions) > 0 || len(res.CompatIssues) > 0 {
+	switch {
+	case unknownOnly:
+		if isMalformedBaseAgentPolicyRepair(res.AgentPolicyDiff) {
+			b.WriteString("_Human review required: head `.latis/agent-policy.json` is valid, but semantic non-expansion (H ⊆ B) cannot be proven automatically against the malformed base policy. Review `.latis/agent-policy.json` manually and use manual merge approval once verified._\n")
+		} else {
+			fmt.Fprintf(&b, "_Human review required: semantic non-expansion (H ⊆ B) returned `unknown` and fails closed. Simplify `.latis/agent-policy.json` globs or rules and re-run %s, or perform human review and manual merge._\n",
+				safePRSpan(diffCommandForContext(".", res.Policy, res.Pack, res.Range)))
+		}
+	case isPureAgentPolicyExpansionDiff(res):
+		fmt.Fprintf(&b, "_Remediate policy expansion: narrow `write_globs`, `allowed_tools`, or resource caps, or restore/extend `require_approval_for` in `.latis/agent-policy.json` so every head action is permitted by base (H ⊆ B), then re-run %s._\n",
+			safePRSpan(diffCommandForContext(".", res.Policy, res.Pack, res.Range)))
+	case len(res.Regressions) > 0 || len(res.CompatIssues) > 0:
 		fmt.Fprintf(&b, "_Plan remediation (run from a checkout of the compared head revision): %s._\n", safePRSpan(planCommandForContext(".", res.Policy, res.Pack, res.Range, false)))
 		b.WriteString("_Eligible waivers require the underlying scan finding fingerprint (not a `LATIS-GATE-*` regression fingerprint) in the base-branch `.latis/feedback.json` ledger via `latis feedback set --fingerprint <scan-fingerprint> --status false_positive --reason \"...\"`._\n")
 	}
 	return b.String()
+}
+
+func writePRAgentPolicyVerification(b *strings.Builder, apd *model.AgentPolicyDiffSummary) {
+	if apd == nil {
+		return
+	}
+	b.WriteString("#### Agent policy verification\n\n")
+	if apd.Outcome != "" {
+		fmt.Fprintf(b, "- outcome: %s\n", safePRSpan(string(apd.Outcome)))
+	}
+	if apd.ReasonCode != "" {
+		fmt.Fprintf(b, "- reason_code: %s\n", safePRSpan(string(apd.ReasonCode)))
+	}
+	if agentPolicyStaticComparisonCompleted(apd) {
+		b.WriteString("- enforcement: `evaluated`\n")
+	}
+	if apd.BaseDigest != "" {
+		fmt.Fprintf(b, "- base_digest: %s\n", safePRSpan(apd.BaseDigest))
+	}
+	if apd.HeadDigest != "" {
+		fmt.Fprintf(b, "- head_digest: %s\n", safePRSpan(apd.HeadDigest))
+	}
+	if apd.Summary != "" {
+		fmt.Fprintf(b, "- summary: %s\n", safePRLine(apd.Summary))
+	}
+	if ce := apd.Counterexample; ce != nil {
+		if ce.ObligationID != "" {
+			fmt.Fprintf(b, "- counterexample (%s):\n", safePRSpan(ce.ObligationID))
+		} else {
+			b.WriteString("- counterexample:\n")
+		}
+		if tool, ok := counterexampleFieldString(ce.Input, "tool"); ok && tool != "" {
+			fmt.Fprintf(b, "  - tool: %s\n", safePRSpan(tool))
+		}
+		if p, ok := counterexampleFieldString(ce.Input, "path"); ok {
+			if p == "" {
+				b.WriteString("  - path: (none)\n")
+			} else {
+				fmt.Fprintf(b, "  - path: %s\n", safePRSpan(p))
+			}
+		}
+		if ce.BaseResult != "" || ce.HeadResult != "" {
+			fmt.Fprintf(b, "  - result: %s\n", safePRSpan(ce.BaseResult+" -> "+ce.HeadResult))
+		}
+		fmt.Fprintf(b, "  - reproducible: %s\n", safePRSpan(strconv.FormatBool(ce.ReproducibleInEvaluator)))
+	}
 }
 
 func writeDiffMarkdownMeta(b *strings.Builder, res *model.DiffResult) {
@@ -188,8 +264,11 @@ func writePRFindingDetail(b *strings.Builder, f model.Finding) {
 	} else {
 		fmt.Fprintf(b, "- **%s** %s\n", safePRSpan(string(f.RuleID)), safePRSpan(loc))
 	}
-	if ev := formatEvidence(f.AuditStatus, f.EvidenceSource); ev != "" {
+	if ev := formatFindingEvidence(f); ev != "" {
 		fmt.Fprintf(b, "  - Evidence: %s\n", safePRLine(ev))
+	}
+	if f.ExpiredWaiverDate != "" {
+		fmt.Fprintf(b, "  - Waiver expired: %s\n", safePRLine(f.ExpiredWaiverDate))
 	}
 	if f.SourceFingerprint != "" {
 		if strings.Contains(f.Message, "inline hardening exemption") || strings.Contains(f.Message, "inline agent-security exemption") {

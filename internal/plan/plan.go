@@ -47,6 +47,7 @@ type Plan struct {
 	Policy           string       `json:"policy"`
 	Pack             model.PackID `json:"pack,omitempty"`
 	CommitSHA        string       `json:"commit_sha,omitempty"`
+	WorkingTreeDirty bool         `json:"working_tree_dirty,omitempty"`
 	BaseBranch       string       `json:"base_branch"`
 	SizeSkipped      int          `json:"size_skipped,omitempty"`
 	SizeSkippedFiles []string     `json:"size_skipped_files,omitempty"`
@@ -99,6 +100,7 @@ func Build(res *model.ScanResult, baseBranch string) *Plan {
 		Policy:           res.Policy,
 		Pack:             res.Pack,
 		CommitSHA:        res.CommitSHA,
+		WorkingTreeDirty: res.WorkingTreeDirty,
 		BaseBranch:       baseBranch,
 		SizeSkipped:      sizeSkipped,
 		SizeSkippedFiles: sizeSkippedFiles,
@@ -232,7 +234,7 @@ func RenderMarkdown(p *Plan) string {
 	case model.PackAgentSec:
 		title = "Agent Security Remediation Plan"
 	case model.PackAll:
-		title = "PQC & Hardening Remediation Plan"
+		title = "Security Remediation Plan"
 	default:
 	}
 	fmt.Fprintf(&b, "# Latis %s\n\n", title)
@@ -253,8 +255,13 @@ func RenderMarkdown(p *Plan) string {
 		fmt.Fprintf(&b, "- Pack: %s\n", safePlanSpan(string(p.Pack)))
 	}
 	fmt.Fprintf(&b, "- Base branch: %s\n", safePlanSpan(p.BaseBranch))
-	if p.CommitSHA != "" {
+	switch {
+	case p.CommitSHA != "" && p.WorkingTreeDirty:
+		fmt.Fprintf(&b, "- Revision: %s (working tree dirty)\n", safePlanSpan(p.CommitSHA))
+	case p.CommitSHA != "":
 		fmt.Fprintf(&b, "- Revision: %s\n", safePlanSpan(p.CommitSHA))
+	case p.WorkingTreeDirty:
+		b.WriteString("- Revision: uncommitted (working tree dirty)\n")
 	}
 	if p.SizeSkipped > 0 {
 		fmt.Fprintf(&b, "- Skipped (>2 MiB): %s\n", formatPlanSkippedFiles(p.SizeSkippedFiles, p.SizeSkipped))
@@ -305,7 +312,18 @@ func RenderMarkdown(p *Plan) string {
 			} else {
 				fmt.Fprintf(&b, "  - **%s** (%s) %s\n", safePlanSpan(string(f.RuleID)), safePlanLine(string(f.Severity)), safePlanSpan(loc))
 			}
-			if ev := formatPlanEvidence(f.AuditStatus, f.EvidenceSource); ev != "" {
+			ev := formatPlanEvidence(f.AuditStatus, f.EvidenceSource)
+			if f.ManualAssertion || strings.EqualFold(strings.TrimSpace(f.Origin), "manual") {
+				if ev != "" {
+					ev += " (manual assertion)"
+				} else {
+					ev = "(manual assertion)"
+				}
+				if f.EvidenceCommitSHA != "" {
+					ev += " @ " + f.EvidenceCommitSHA
+				}
+			}
+			if ev != "" {
 				fmt.Fprintf(&b, "    - Evidence: %s\n", safePlanLine(ev))
 			}
 			fmt.Fprintf(&b, "    - Finding: %s\n", safePlanLine(f.Message))

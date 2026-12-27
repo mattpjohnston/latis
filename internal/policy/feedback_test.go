@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
@@ -284,4 +285,74 @@ func TestFeedbackLedgerConcurrentUpdatesAndSaves(t *testing.T) {
 			t.Fatalf("expected 1 valid entry after concurrent Save, got %d", len(reloaded.Entries))
 		}
 	})
+}
+
+func TestFeedbackLedgerLookupExpiredWaiver(t *testing.T) {
+	t.Parallel()
+
+	var nilLedger *policy.FeedbackLedger
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	if date, ok := nilLedger.LookupExpiredWaiver("latis-any", now); ok || date != "" {
+		t.Fatalf("expected nil ledger LookupExpiredWaiver=false, got (%q, %v)", date, ok)
+	}
+
+	ledger, err := policy.ParseFeedback([]byte(`{
+  "version": "1",
+  "entries": [
+    {
+      "fingerprint": "latis-expired-fp",
+      "rule_id": "LATIS-TLS-001",
+      "file": "nginx.conf",
+      "status": "false_positive",
+      "expires_at": "2026-12-01",
+      "updated_at": "2026-11-01T00:00:00Z"
+    },
+    {
+      "fingerprint": "latis-expired-unimp",
+      "rule_id": "LATIS-SSH-002",
+      "file": "sshd_config",
+      "status": "technically_correct_but_unimportant",
+      "expires_at": "2026-12-27T01:00:00Z",
+      "updated_at": "2026-11-01T00:00:00Z"
+    },
+    {
+      "fingerprint": "latis-active-fp",
+      "rule_id": "LATIS-TLS-002",
+      "file": "nginx.conf",
+      "status": "false_positive",
+      "expires_at": "2027-01-15",
+      "updated_at": "2026-11-01T00:00:00Z"
+    },
+    {
+      "fingerprint": "latis-expired-useful",
+      "rule_id": "LATIS-CERT-001",
+      "file": "leaf.pem",
+      "status": "useful",
+      "expires_at": "2026-06-01",
+      "updated_at": "2026-05-01T00:00:00Z"
+    }
+  ]
+}`))
+	if err != nil {
+		t.Fatalf("ParseFeedback: %v", err)
+	}
+
+	if _, active := ledger.Lookup("latis-expired-fp", now); active {
+		t.Fatal("expected expired false_positive waiver not to be active in Lookup")
+	}
+	if gotDate, expired := ledger.LookupExpiredWaiver("latis-expired-fp", now); !expired || gotDate != "2026-12-01" {
+		t.Fatalf("LookupExpiredWaiver(latis-expired-fp) = (%q, %v), want (\"2026-12-01\", true)", gotDate, expired)
+	}
+	if gotDate, expired := ledger.LookupExpiredWaiver("latis-expired-unimp", now); !expired || gotDate != "2026-12-27T01:00:00Z" {
+		t.Fatalf("LookupExpiredWaiver(latis-expired-unimp) = (%q, %v), want (\"2026-12-27T01:00:00Z\", true)", gotDate, expired)
+	}
+	if _, active := ledger.Lookup("latis-active-fp", now); !active {
+		t.Fatal("expected future waiver to remain active in Lookup")
+	}
+	if gotDate, expired := ledger.LookupExpiredWaiver("latis-active-fp", now); expired || gotDate != "" {
+		t.Fatalf("expected active waiver not to report as expired, got (%q, %v)", gotDate, expired)
+	}
+	if gotDate, expired := ledger.LookupExpiredWaiver("latis-expired-useful", now); expired || gotDate != "" {
+		t.Fatalf("expected non-waiver status 'useful' not to report as expired waiver, got (%q, %v)", gotDate, expired)
+	}
 }

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -72,6 +73,7 @@ type VerifyStepReport struct {
 	HeadTreeSHA      string                     `json:"head_tree_sha"`
 	StepID           string                     `json:"step_id,omitempty"`
 	ReceiptID        string                     `json:"receipt_id,omitempty"`
+	ReceiptPath      string                     `json:"receipt_path,omitempty"`
 	Scope            plan.Scope                 `json:"scope,omitempty"`
 	Rules            []model.RuleID             `json:"rules,omitempty"`
 	VerifyCmds       []string                   `json:"verify_cmds,omitempty"`
@@ -244,7 +246,7 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 			gitRemoveWorktree(context.Background(), opts.RepoRoot, baseDir)
 			_ = os.RemoveAll(baseWT)
 		}()
-		if _, wtErr := runGit(ctx, opts.RepoRoot, "worktree", "add", "--detach", baseDir, baseSHA); wtErr != nil {
+		if wtErr := gitAddDetachedWorktreeWithRetry(ctx, opts.RepoRoot, baseDir, baseSHA); wtErr != nil {
 			return nil, fmt.Errorf("checkout detached base worktree at %s: %w", gitutil.ShortSHA(baseSHA), wtErr)
 		}
 		remPlan, _, planErr := loadOrBuildPlan(ctx, Options{
@@ -293,6 +295,19 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 	effectiveTargets := slices.Clone(step.Files)
 	sort.Strings(effectiveTargets)
 	scopeOverridden := hasStep && len(opts.Targets) > 0 && !slices.Equal(approvedTargets, effectiveTargets)
+	if scopeOverridden && len(step.Findings) > 0 {
+		effectiveSet := make(map[string]bool, len(effectiveTargets))
+		for _, target := range effectiveTargets {
+			effectiveSet[filepath.ToSlash(target)] = true
+		}
+		filtered := make([]model.Finding, 0, len(step.Findings))
+		for _, f := range step.Findings {
+			if effectiveSet[filepath.ToSlash(f.File)] {
+				filtered = append(filtered, f)
+			}
+		}
+		step.Findings = filtered
+	}
 	if len(opts.Rules) > 0 && hasStep {
 		step.Rules = opts.Rules
 	}
@@ -348,7 +363,7 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 			gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
 			_ = os.RemoveAll(wtParent)
 		}()
-		if _, wtErr := runGit(ctx, opts.RepoRoot, "worktree", "add", "--detach", wtDir, headCommitSHA); wtErr != nil {
+		if wtErr := gitAddDetachedWorktreeWithRetry(ctx, opts.RepoRoot, wtDir, headCommitSHA); wtErr != nil {
 			return nil, fmt.Errorf("checkout detached verify worktree at %s: %w", gitutil.ShortSHA(headCommitSHA), wtErr)
 		}
 		verifyDir = wtDir
@@ -438,6 +453,7 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 			return nil, fmt.Errorf("write verification receipt: %w", writeErr)
 		}
 		rep.ReceiptID = rcpt.ReceiptID
+		rep.ReceiptPath = opts.ReceiptPath
 	}
 
 	return rep, nil
@@ -620,6 +636,12 @@ func RenderVerifyStepMarkdown(r *VerifyStepReport) string {
 	if r.StepID != "" {
 		fmt.Fprintf(&b, "- Step: %s\n", safeVerifySpan(r.StepID))
 	}
+	switch {
+	case r.ReceiptPath != "" && r.ReceiptID != "":
+		fmt.Fprintf(&b, "- Receipt: %s (%s)\n", safeVerifySpan(r.ReceiptPath), safeVerifySpan(r.ReceiptID))
+	case r.ReceiptID != "":
+		fmt.Fprintf(&b, "- Receipt: %s\n", safeVerifySpan(r.ReceiptID))
+	}
 	fmt.Fprintf(&b, "- Schema: %s\n", safeVerifySpan(r.SchemaVersion))
 	fmt.Fprintf(&b, "- Execution mode: %s\n", safeVerifySpan(r.ExecutionMode))
 	fmt.Fprintf(&b, "- Policy / Pack: %s / %s\n", safeVerifySpan(r.Policy), safeVerifySpan(string(r.Pack)))
@@ -660,7 +682,7 @@ func RenderVerifyStepMarkdown(r *VerifyStepReport) string {
 
 	var detailChecks []CheckResult
 	for _, chk := range r.Checks {
-		if !chk.Passed || chk.Outcome == model.OutcomeUnknown || chk.Command != "" || len(chk.Findings) > 0 || chk.Error != "" || chk.Output != "" {
+		if !chk.Passed || chk.Outcome == model.OutcomeUnknown || chk.Command != "" || chk.Enforcement != "" || chk.Counterexample != nil || len(chk.Findings) > 0 || chk.Error != "" || chk.Output != "" {
 			detailChecks = append(detailChecks, chk)
 		}
 	}
@@ -681,6 +703,9 @@ func RenderVerifyStepMarkdown(r *VerifyStepReport) string {
 				meta = append(meta, "method "+safeVerifySpan(string(chk.EvidenceMethod)))
 			}
 			fmt.Fprintf(&b, "- **%s** (%s)\n", safeVerifySpan(chk.Name), strings.Join(meta, ", "))
+			if chk.Enforcement != "" {
+				fmt.Fprintf(&b, "  - Enforcement: %s\n", safeVerifySpan(chk.Enforcement))
+			}
 			if chk.Command != "" {
 				fmt.Fprintf(&b, "  - Command: %s\n", safeVerifySpan(chk.Command))
 			}
@@ -691,6 +716,12 @@ func RenderVerifyStepMarkdown(r *VerifyStepReport) string {
 			if detail != "" {
 				fmt.Fprintf(&b, "  - Detail: %s\n", detail)
 			}
+			if chk.Counterexample != nil {
+				renderCounterexampleMarkdown(&b, chk.Counterexample)
+			}
+			if chk.Name == "agent-policy-diff" && chk.Outcome == model.OutcomeUnknown {
+				b.WriteString("  - Guidance: Semantic non-expansion (H ⊆ B) cannot be proven automatically against a malformed or incomplete base `.latis/agent-policy.json`; perform human review and manual merge.\n")
+			}
 			for i := range min(len(chk.Findings), maxFindings) {
 				f := chk.Findings[i]
 				loc := formatFindingLocation(f.File, f.Line)
@@ -699,6 +730,12 @@ func RenderVerifyStepMarkdown(r *VerifyStepReport) string {
 				} else {
 					fmt.Fprintf(&b, "  - Finding: %s %s: %s\n", safeVerifySpan(string(f.RuleID)), safeVerifySpan(loc), safeVerifyCompact(f.Message, 180))
 				}
+				if f.SourceFingerprint != "" {
+					fmt.Fprintf(&b, "    - Source finding: %s\n", safeVerifySpan(string(f.SourceFingerprint)))
+				}
+				if auditLine := formatAuditProvenance(f.AuditStatus, f.EvidenceSource); auditLine != "" {
+					fmt.Fprintf(&b, "    - Audit: %s\n", auditLine)
+				}
 				if f.Remediation != "" {
 					fmt.Fprintf(&b, "    - Next: %s\n", safeVerifyCompact(f.Remediation, 180))
 				}
@@ -706,6 +743,37 @@ func RenderVerifyStepMarkdown(r *VerifyStepReport) string {
 			if len(chk.Findings) > maxFindings {
 				fmt.Fprintf(&b, "  - ... and %d more finding(s)\n", len(chk.Findings)-maxFindings)
 			}
+		}
+	}
+
+	if resolved := resolvedStepFindings(r.StepFindings, r.Checks, r.Verdict); len(resolved) > 0 {
+		b.WriteString("\n## Resolved findings\n\n")
+		const maxResolved = 10
+		for i := range min(len(resolved), maxResolved) {
+			ref := resolved[i]
+			loc := formatFindingLocation(ref.File, ref.Line)
+			var refs []string
+			if ref.Fingerprint != "" {
+				refs = append(refs, safeVerifySpan(string(ref.Fingerprint)))
+			}
+			if ref.OccurrenceID != "" {
+				refs = append(refs, "occurrence "+safeVerifySpan(ref.OccurrenceID))
+			}
+			msgPart := ""
+			if ref.Message != "" {
+				msgPart = ": " + safeVerifyCompact(ref.Message, 180)
+			}
+			if len(refs) > 0 {
+				fmt.Fprintf(&b, "- %s %s (%s)%s\n", safeVerifySpan(string(ref.RuleID)), safeVerifySpan(loc), strings.Join(refs, ", "), msgPart)
+			} else {
+				fmt.Fprintf(&b, "- %s %s%s\n", safeVerifySpan(string(ref.RuleID)), safeVerifySpan(loc), msgPart)
+			}
+			if auditLine := formatAuditProvenance(ref.AuditStatus, ref.EvidenceSource); auditLine != "" {
+				fmt.Fprintf(&b, "  - Audit: %s\n", auditLine)
+			}
+		}
+		if len(resolved) > maxResolved {
+			fmt.Fprintf(&b, "- ... and %d more resolved finding(s)\n", len(resolved)-maxResolved)
 		}
 	}
 
@@ -737,10 +805,149 @@ func RenderVerifyStepMarkdown(r *VerifyStepReport) string {
 		}
 	}
 
-	if r.Verdict == model.VerifyVerdictReviewRequired && r.ExecutionMode == "passive" {
-		b.WriteString("\nNext: review the pending checks above or re-run `latis verify-step` without `--no-exec` in an authorized environment to execute them.\n")
+	if r.Verdict == model.VerifyVerdictReviewRequired {
+		if hasUnknownAgentPolicyDiff(r.Checks) {
+			b.WriteString("\nNext: review the repaired `.latis/agent-policy.json` with a human reviewer and merge manually (automatic non-expansion proof requires a valid base policy).\n")
+		}
+		if r.ExecutionMode == "passive" && hasCheckWithReason(r.Checks, model.ReasonExecDisabled) {
+			b.WriteString("\nNext: review the pending checks above or re-run `latis verify-step` without `--no-exec` in an authorized environment to execute them.\n")
+		}
+	}
+	if r.ReceiptPath != "" && r.ReceiptID != "" {
+		repoArg := strings.TrimSpace(r.Repo)
+		if repoArg == "" {
+			repoArg = "."
+		}
+		execFlag := ""
+		if hasEnvironmentalCheckResults(r.Checks) {
+			execFlag = " --allow-exec"
+		}
+		nextCmd := fmt.Sprintf("latis receipt verify %s --repo %s --replay%s --require-verified",
+			shellQuoteWorktreeArg(r.ReceiptPath), shellQuoteWorktreeArg(repoArg), execFlag)
+		fmt.Fprintf(&b, "\nNext: %s\n", safeVerifySpan(nextCmd))
 	}
 	return b.String()
+}
+
+func renderCounterexampleMarkdown(b *strings.Builder, ce *model.Counterexample) {
+	if ce == nil {
+		return
+	}
+	if ce.ObligationID != "" {
+		fmt.Fprintf(b, "  - Counterexample (%s):\n", safeVerifySpan(ce.ObligationID))
+	} else {
+		b.WriteString("  - Counterexample:\n")
+	}
+	if tool, ok := counterexampleStringInput(ce.Input, "tool"); ok {
+		fmt.Fprintf(b, "    - Tool: %s\n", safeVerifySpan(tool))
+	}
+	if targetPath, ok := counterexampleStringInput(ce.Input, "path"); ok {
+		fmt.Fprintf(b, "    - Path: %s\n", safeVerifySpan(targetPath))
+	}
+	if ce.BaseResult != "" || ce.HeadResult != "" {
+		fmt.Fprintf(b, "    - Result: %s\n", safeVerifySpan(ce.BaseResult+" -> "+ce.HeadResult))
+	}
+	fmt.Fprintf(b, "    - Reproducible: %s\n", safeVerifySpan(strconv.FormatBool(ce.ReproducibleInEvaluator)))
+}
+
+func counterexampleStringInput(input map[string]any, key string) (string, bool) {
+	if len(input) == 0 {
+		return "", false
+	}
+	raw, exists := input[key]
+	if !exists {
+		return "", false
+	}
+	val, ok := raw.(string)
+	if !ok || strings.TrimSpace(val) == "" {
+		return "", false
+	}
+	return val, true
+}
+
+func formatAuditProvenance(status model.AuditStatus, source model.EvidenceSource) string {
+	switch {
+	case status != "" && source != "":
+		return fmt.Sprintf("%s (%s)", safeVerifySpan(string(status)), safeVerifySpan(string(source)))
+	case status != "":
+		return safeVerifySpan(string(status))
+	case source != "":
+		return safeVerifySpan(string(source))
+	default:
+		return ""
+	}
+}
+
+func resolvedStepFindings(stepFindings []receipt.FindingRef, checks []CheckResult, verdict model.VerifyVerdict) []receipt.FindingRef {
+	if len(stepFindings) == 0 {
+		return nil
+	}
+	var tfCheck *CheckResult
+	for i := range checks {
+		if checks[i].Name == "target-findings" {
+			tfCheck = &checks[i]
+			break
+		}
+	}
+	if tfCheck == nil {
+		if verdict != model.VerifyVerdictPassed {
+			return nil
+		}
+		return stepFindings
+	}
+	if tfCheck.Outcome == model.OutcomeError {
+		return nil
+	}
+	type fileRule struct {
+		file string
+		rule model.RuleID
+	}
+	unresolvedFPs := make(map[model.Fingerprint]bool, len(tfCheck.Findings))
+	unresolvedPairs := make(map[fileRule]bool, len(tfCheck.Findings))
+	for _, f := range tfCheck.Findings {
+		if f.Fingerprint != "" {
+			unresolvedFPs[f.Fingerprint] = true
+		}
+		unresolvedPairs[fileRule{file: filepath.ToSlash(f.File), rule: f.RuleID}] = true
+	}
+	resolved := make([]receipt.FindingRef, 0, len(stepFindings))
+	for _, ref := range stepFindings {
+		if ref.Fingerprint != "" && unresolvedFPs[ref.Fingerprint] {
+			continue
+		}
+		if unresolvedPairs[fileRule{file: filepath.ToSlash(ref.File), rule: ref.RuleID}] {
+			continue
+		}
+		resolved = append(resolved, ref)
+	}
+	return resolved
+}
+
+func hasCheckWithReason(checks []CheckResult, reason model.ReasonCode) bool {
+	for _, chk := range checks {
+		if chk.ReasonCode == reason {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnknownAgentPolicyDiff(checks []CheckResult) bool {
+	for _, chk := range checks {
+		if chk.Name == "agent-policy-diff" && chk.Outcome == model.OutcomeUnknown {
+			return true
+		}
+	}
+	return false
+}
+
+func hasEnvironmentalCheckResults(checks []CheckResult) bool {
+	for _, chk := range checks {
+		if isEnvironmentalEvidenceMethod(chk.EvidenceMethod) {
+			return true
+		}
+	}
+	return false
 }
 
 func safeVerifySpan(s string) string {

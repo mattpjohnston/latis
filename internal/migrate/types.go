@@ -165,6 +165,7 @@ type CheckResult struct {
 	FailureCode      model.FailureCode     `json:"failure_code,omitempty"`
 	ReasonCode       model.ReasonCode      `json:"reason_code,omitempty"`
 	EvidenceMethod   model.EvidenceMethod  `json:"evidence_method,omitempty"`
+	Enforcement      string                `json:"enforcement,omitempty"`
 	Counterexample   *model.Counterexample `json:"counterexample,omitempty"`
 	Findings         []model.Finding       `json:"findings,omitempty"`
 	Output           string                `json:"output,omitempty"`
@@ -232,6 +233,7 @@ type Report struct {
 	BaseBranch           string        `json:"base_branch"`
 	Runner               string        `json:"runner"`
 	Challenger           string        `json:"challenger,omitempty"`
+	PolicyEnforcement    string        `json:"policy_enforcement,omitempty"`
 	DryRun               bool          `json:"dry_run"`
 	MaxRetries           int           `json:"max_retries"`
 	InstallGateBranch    string        `json:"install_gate_branch,omitempty"`
@@ -289,6 +291,9 @@ func RenderMarkdown(r *Report) string {
 	fmt.Fprintf(&b, "- Runner: %s\n", mdCodeSpan(r.Runner))
 	if r.Challenger != "" {
 		fmt.Fprintf(&b, "- Challenger: %s\n", mdCodeSpan(r.Challenger))
+	}
+	if r.PolicyEnforcement != "" {
+		fmt.Fprintf(&b, "- Policy enforcement: %s\n", mdCodeSpan(r.PolicyEnforcement))
 	}
 	fmt.Fprintf(&b, "- Max retries: %d\n", r.MaxRetries)
 	fmt.Fprintf(&b, "- Steps: %d total (%d verified, %d dry-run, %d plateau, %d failed, %d skipped)\n",

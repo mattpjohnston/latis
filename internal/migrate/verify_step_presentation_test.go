@@ -13,6 +13,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/receipt"
 )
 
 func TestRenderVerifyStepMarkdownPassiveAndFailed(t *testing.T) {
@@ -462,5 +463,330 @@ func TestMigrateRenderMarkdownEscapesANSIAndNewlines(t *testing.T) {
 		if !strings.Contains(md, want) {
 			t.Errorf("RenderMarkdown missing escaped sequence %q:\n%s", want, md)
 		}
+	}
+}
+
+func TestRenderVerifyStepMarkdownReceiptContinuityResolvedAndAuditProvenance(t *testing.T) {
+	t.Parallel()
+	rep := &migrate.VerifyStepReport{
+		SchemaVersion: migrate.VerifyStepSchemaVersion,
+		Verdict:       model.VerifyVerdictPassed,
+		ExecutionMode: "exec_enabled",
+		Policy:        string(policy.ProfileNSAHybrid2026),
+		Pack:          model.PackHardening,
+		Repo:          "/repo/edge",
+		StepID:        "w1-harden-waf",
+		ReceiptID:     "sha256:" + strings.Repeat("a", 64),
+		ReceiptPath:   "/tmp/out/w1.receipt.json",
+		BaseRef:       "main",
+		HeadRef:       "fix",
+		BaseSHA:       strings.Repeat("1", 40),
+		HeadCommitSHA: strings.Repeat("2", 40),
+		HeadTreeSHA:   strings.Repeat("3", 40),
+		ChangedFiles:  []string{"nginx.conf"},
+		StepFindings: []receipt.FindingRef{
+			{
+				OccurrenceID:   "occ-abc123",
+				Fingerprint:    "latis-1111222233334444",
+				RuleID:         policy.RuleHardeningWAF,
+				Severity:       model.SeverityError,
+				Message:        "Missing limit_req on server block",
+				File:           "nginx.conf",
+				Line:           3,
+				AuditStatus:    model.AuditConfirmed,
+				EvidenceSource: model.EvidenceRuntime,
+			},
+		},
+		Checks: []migrate.CheckResult{
+			{
+				Name:           "target-findings",
+				Passed:         true,
+				Outcome:        model.OutcomePassed,
+				EvidenceMethod: model.MethodDeterministicGitTree,
+			},
+			{
+				Name:           "latis-diff",
+				Passed:         false,
+				Outcome:        model.OutcomeFailed,
+				FailureCode:    model.FailureDiffRegression,
+				EvidenceMethod: model.MethodDeterministicGitTree,
+				Findings: []model.Finding{
+					{
+						Fingerprint:       "latis-gate-9999",
+						SourceFingerprint: "latis-src-5555",
+						RuleID:            policy.RuleGateHardeningRegression,
+						File:              "nginx.conf",
+						Line:              7,
+						Message:           "Rate limit removed",
+						AuditStatus:       model.AuditNeedsValidation,
+						EvidenceSource:    model.EvidenceStatic,
+					},
+				},
+			},
+		},
+	}
+
+	md := migrate.RenderVerifyStepMarkdown(rep)
+	for _, want := range []string{
+		"- Receipt: `/tmp/out/w1.receipt.json` (`sha256:" + strings.Repeat("a", 64) + "`)",
+		"## Resolved findings",
+		"- `LATIS-HARD-001` `nginx.conf:3` (`latis-1111222233334444`, occurrence `occ-abc123`): Missing limit_req on server block",
+		"  - Audit: `confirmed` (`runtime`)",
+		"    - Source finding: `latis-src-5555`",
+		"    - Audit: `needs_validation` (`static`)",
+		"Next: `latis receipt verify /tmp/out/w1.receipt.json --repo /repo/edge --replay --require-verified`",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("verify-step markdown missing %q:\n%s", want, md)
+		}
+	}
+
+	// Environmental checks include --allow-exec in the receipt verify Next hint.
+	rep.Checks = append(rep.Checks, migrate.CheckResult{
+		Name:           "latis-verify-sshd",
+		Passed:         true,
+		Outcome:        model.OutcomePassed,
+		EvidenceMethod: model.MethodWorkingDirCommand,
+	})
+	envMD := migrate.RenderVerifyStepMarkdown(rep)
+	wantEnvNext := "Next: `latis receipt verify /tmp/out/w1.receipt.json --repo /repo/edge --replay --allow-exec --require-verified`"
+	if !strings.Contains(envMD, wantEnvNext) {
+		t.Errorf("verify-step markdown with environmental check missing %q:\n%s", wantEnvNext, envMD)
+	}
+}
+
+func TestVerifyStepAgentPolicyCounterexampleAndMalformedBaseGuidance(t *testing.T) {
+	t.Parallel()
+	initRepo := func(t *testing.T, basePolicy, headPolicy string) string {
+		t.Helper()
+		dir := t.TempDir()
+		runGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...)
+			cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		runGit("init", "-b", "main")
+		runGit("config", "user.name", "Test")
+		runGit("config", "user.email", "test@latis.sh")
+		runGit("config", "commit.gpgsign", "false")
+		polDir := filepath.Join(dir, ".latis")
+		if err := os.MkdirAll(polDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(polDir, "agent-policy.json"), []byte(basePolicy), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", ".latis/agent-policy.json")
+		runGit("commit", "-m", "base policy")
+		runGit("checkout", "-b", "head-branch")
+		if err := os.WriteFile(filepath.Join(polDir, "agent-policy.json"), []byte(headPolicy), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", ".latis/agent-policy.json")
+		runGit("commit", "-m", "head policy")
+		runGit("checkout", "main")
+		return dir
+	}
+
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol.Pack = model.PackAgentSec
+
+	t.Run("disproven_policy_renders_enforcement_and_structured_counterexample", func(t *testing.T) {
+		t.Parallel()
+		basePol := `{"schema":"latis-agent-policy/v1","read_only":false,"allowed_tools":["read_file","write_file"],"write_globs":["internal/**"],"max_file_bytes":4096,"max_tool_calls":16}`
+		headPol := `{"schema":"latis-agent-policy/v1","read_only":false,"allowed_tools":["read_file","write_file"],"write_globs":["internal/**","secrets/**"],"max_file_bytes":4096,"max_tool_calls":16}`
+		dir := initRepo(t, basePol, headPol)
+		rcptPath := filepath.Join(t.TempDir(), "disproven.receipt.json")
+
+		rep, runErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot:    dir,
+			Policy:      pol,
+			BaseRef:     "main",
+			HeadRef:     "head-branch",
+			NoExec:      true,
+			ReceiptPath: rcptPath,
+		})
+		if runErr != nil {
+			t.Fatalf("RunVerifyStep: %v", runErr)
+		}
+		if rep.Verdict != model.VerifyVerdictFailed {
+			t.Fatalf("verdict = %q, want failed", rep.Verdict)
+		}
+
+		sawEval := false
+		for _, chk := range rep.Checks {
+			if chk.Name == "agent-policy-diff" {
+				if chk.Enforcement != "evaluated" {
+					t.Fatalf("agent-policy-diff Enforcement = %q, want evaluated", chk.Enforcement)
+				}
+				sawEval = true
+			}
+		}
+		if !sawEval {
+			t.Fatal("missing agent-policy-diff check")
+		}
+
+		rawRcpt, readErr := os.ReadFile(rcptPath)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		rcpt, parseErr := receipt.ParseReceipt(rawRcpt)
+		if parseErr != nil {
+			t.Fatal(parseErr)
+		}
+		if len(rcpt.Obligations) != 1 || rcpt.Obligations[0].Enforcement != "evaluated" {
+			t.Fatalf("expected obligation enforcement=evaluated, got %+v", rcpt.Obligations)
+		}
+
+		md := migrate.RenderVerifyStepMarkdown(rep)
+		for _, want := range []string{
+			"  - Enforcement: `evaluated`",
+			"  - Counterexample (`agent.policy.non_expansion`):",
+			"    - Tool: `write_file`",
+			"    - Path: `",
+			"    - Result: `deny -> allow`",
+			"    - Reproducible: `true`",
+		} {
+			if !strings.Contains(md, want) {
+				t.Errorf("disproven agent-policy-diff markdown missing %q:\n%s", want, md)
+			}
+		}
+	})
+
+	t.Run("malformed_base_policy_repair_stays_review_required_with_manual_merge_guidance", func(t *testing.T) {
+		t.Parallel()
+		badBase := `{"schema":"latis-agent-policy/v1","bogus":1}`
+		goodHead := `{"schema":"latis-agent-policy/v1","read_only":true,"allowed_tools":["read_file"],"max_file_bytes":4096,"max_tool_calls":16}`
+		dir := initRepo(t, badBase, goodHead)
+
+		rep, runErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: dir,
+			Policy:   pol,
+			BaseRef:  "main",
+			HeadRef:  "head-branch",
+			NoExec:   true,
+		})
+		if runErr != nil {
+			t.Fatalf("RunVerifyStep malformed base: %v", runErr)
+		}
+		if rep.Verdict != model.VerifyVerdictReviewRequired {
+			t.Fatalf("expected Verdict=review_required for malformed base repair, got %q (checks=%+v)", rep.Verdict, rep.Checks)
+		}
+		for _, chk := range rep.Checks {
+			if chk.Name == "latis-diff" || chk.Name == "agent-policy-diff" {
+				if chk.Outcome != model.OutcomeUnknown || chk.ReasonCode != model.ReasonIncompleteInputs {
+					t.Fatalf("expected %s to be unknown/incomplete_inputs, got %+v", chk.Name, chk)
+				}
+			}
+		}
+
+		md := migrate.RenderVerifyStepMarkdown(rep)
+		for _, want := range []string{
+			"# Latis Step Verification: review_required",
+			"human review and manual merge",
+			"merge manually",
+		} {
+			if !strings.Contains(md, want) {
+				t.Errorf("malformed-base markdown missing %q:\n%s", want, md)
+			}
+		}
+		if strings.Contains(md, "Enforcement: `evaluated`") {
+			t.Errorf("malformed-base review_required must not claim Enforcement: evaluated:\n%s", md)
+		}
+		if strings.Contains(md, "without `--no-exec`") {
+			t.Errorf("malformed-base review_required should not mislead with --no-exec hint:\n%s", md)
+		}
+	})
+}
+
+func TestBuildStepBriefOmitsQuantumVulnerableOnNonPQCRulesAndNotesEnforcement(t *testing.T) {
+	t.Parallel()
+	step := plan.Step{
+		ID:         "w1-agent-sec",
+		Wave:       1,
+		Scope:      plan.ScopeRepoAgentSec,
+		Title:      "Harden coding-agent boundaries",
+		Branch:     "agent-sec/w1",
+		BaseBranch: "main",
+		Files:      []string{".mcp.json", "nginx.conf"},
+		Findings: []model.Finding{
+			{
+				Fingerprint: "latis-agent-1",
+				RuleID:      policy.RuleAgentSecRemoteTransport,
+				File:        ".mcp.json",
+				Line:        2,
+				Severity:    model.SeverityError,
+				Posture:     model.PostureQuantumVulnerable,
+				Message:     "Unpinned npx server",
+			},
+			{
+				Fingerprint: "latis-hard-1",
+				RuleID:      policy.RuleHardeningWAF,
+				File:        "nginx.conf",
+				Line:        3,
+				Severity:    model.SeverityError,
+				Posture:     model.PostureQuantumVulnerable,
+				Message:     "Missing limit_req",
+			},
+		},
+	}
+
+	brief := migrate.BuildStepBrief(migrate.BriefInput{
+		Step:              step,
+		PolicyName:        string(policy.ProfileNSAHybrid2026),
+		Pack:              model.PackAgentSec,
+		PolicyEnforcement: "absent",
+		Attempt:           1,
+		MaxAttempts:       2,
+	})
+	if strings.Contains(brief, "quantum-vulnerable") {
+		t.Fatalf("non-PQC brief must not mention quantum-vulnerable:\n%s", brief)
+	}
+	for _, want := range []string{
+		"- Policy enforcement: `absent`",
+		"- `.mcp.json:2` [LATIS-AGENT-001 / error] `latis-agent-1`: Unpinned npx server",
+		"- `nginx.conf:3` [LATIS-HARD-001 / error] `latis-hard-1`: Missing limit_req",
+	} {
+		if !strings.Contains(brief, want) {
+			t.Errorf("non-PQC brief missing %q:\n%s", want, brief)
+		}
+	}
+
+	// PQC findings still retain quantum-vulnerable posture in PQC briefs.
+	pqcStep := plan.Step{
+		ID:         "w2-tls",
+		Wave:       2,
+		Scope:      plan.ScopeRepoKEX,
+		Title:      "Upgrade TLS KEX",
+		BaseBranch: "main",
+		Branch:     "pqc/w2-tls",
+		Files:      []string{"nginx.conf"},
+		Findings: []model.Finding{{
+			Fingerprint: "latis-pqc-1",
+			RuleID:      policy.RuleTLSKEX,
+			File:        "nginx.conf",
+			Line:        5,
+			Severity:    model.SeverityError,
+			Posture:     model.PostureQuantumVulnerable,
+			Message:     "Classical TLS curve only",
+		}},
+	}
+	pqcBrief := migrate.BuildStepBrief(migrate.BriefInput{
+		Step:              pqcStep,
+		PolicyName:        string(policy.ProfileNSAHybrid2026),
+		Pack:              model.PackPQC,
+		PolicyEnforcement: "declared",
+	})
+	if !strings.Contains(pqcBrief, "[LATIS-TLS-002 / error / quantum-vulnerable]") {
+		t.Fatalf("PQC brief should preserve quantum-vulnerable posture:\n%s", pqcBrief)
+	}
+	if !strings.Contains(pqcBrief, "- Policy enforcement: `declared`") {
+		t.Fatalf("PQC brief missing Policy enforcement header:\n%s", pqcBrief)
 	}
 }

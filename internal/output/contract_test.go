@@ -648,3 +648,114 @@ func TestSARIF210RenderForPackEmptyFindings(t *testing.T) {
 		}
 	})
 }
+
+func TestCBOMIsTestPropertyAndSARIFRevisionMetadata(t *testing.T) {
+	t.Parallel()
+
+	scan := &model.ScanResult{
+		Repo:      "acme/test-assets",
+		Policy:    string(policy.ProfileNSAHybrid2026),
+		CommitSHA: "deadbeef0123456789abcdef0123456789abcdef",
+		Assets: []model.Asset{
+			{
+				BomRef:           "alg:prod:server.go:10",
+				Name:             "X25519MLKEM768",
+				AssetType:        "algorithm",
+				Primitive:        "kem",
+				File:             "server.go",
+				Line:             10,
+				Posture:          model.PosturePQCReady,
+				NISTQuantumLevel: 3,
+				IsTest:           false,
+			},
+			{
+				BomRef:           "alg:test:server_test.go:20",
+				Name:             "RSA-2048",
+				AssetType:        "algorithm",
+				Primitive:        "signature",
+				File:             "server_test.go",
+				Line:             20,
+				Posture:          model.PostureQuantumVulnerable,
+				NISTQuantumLevel: 0,
+				IsTest:           true,
+			},
+		},
+	}
+
+	rawCBOM, err := output.RenderCBOM(scan, "1.2.3")
+	if err != nil {
+		t.Fatalf("RenderCBOM: %v", err)
+	}
+	var cbom contractCBOMDoc
+	if unmarshalErr := json.Unmarshal(rawCBOM, &cbom); unmarshalErr != nil {
+		t.Fatalf("unmarshal CBOM: %v", unmarshalErr)
+	}
+	if len(cbom.Components) != 2 {
+		t.Fatalf("expected 2 CBOM components, got %d", len(cbom.Components))
+	}
+	for _, c := range cbom.Components {
+		hasIsTest := false
+		var isTestVal string
+		for _, p := range c.Properties {
+			if p.Name == "latis:is_test" {
+				hasIsTest = true
+				isTestVal = p.Value
+			}
+		}
+		switch c.BOMRef {
+		case "alg:prod:server.go:10":
+			if hasIsTest {
+				t.Errorf("non-test asset %q must omit latis:is_test property, got %q", c.BOMRef, isTestVal)
+			}
+		case "alg:test:server_test.go:20":
+			if !hasIsTest || isTestVal != "true" {
+				t.Errorf("test asset %q expected latis:is_test=true, got present=%v val=%q", c.BOMRef, hasIsTest, isTestVal)
+			}
+		}
+	}
+
+	// Verify rollup reads latis:is_test=true cleanly.
+	cbomFile := filepath.Join(t.TempDir(), "test-assets.cbom.json")
+	if writeErr := os.WriteFile(cbomFile, rawCBOM, 0o600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	rolled, err := rollup.AggregateFiles([]string{cbomFile})
+	if err != nil {
+		t.Fatalf("rollup.AggregateFiles: %v", err)
+	}
+	if rolled.TotalAssets != 1 || rolled.TestAssets != 1 {
+		t.Fatalf("expected rollup to count 1 prod asset and 1 test asset, got %+v", rolled)
+	}
+
+	// SARIF omits properties when CommitSHA is empty, and includes commit_sha when present.
+	rawNoSHA, err := output.RenderSARIFWithOptions(nil, "1.2.3", output.SARIFOptions{Pack: model.PackPQC})
+	if err != nil {
+		t.Fatalf("RenderSARIFWithOptions(no sha): %v", err)
+	}
+	if strings.Contains(string(rawNoSHA), `"properties"`) || strings.Contains(string(rawNoSHA), `"commit_sha"`) {
+		t.Fatalf("SARIF without CommitSHA must omit run.properties:\n%s", string(rawNoSHA))
+	}
+
+	rawWithSHA, err := output.RenderSARIFWithOptions(nil, "1.2.3", output.SARIFOptions{
+		Pack:             model.PackAll,
+		CommitSHA:        scan.CommitSHA,
+		WorkingTreeDirty: true,
+	})
+	if err != nil {
+		t.Fatalf("RenderSARIFWithOptions(with sha): %v", err)
+	}
+	var sarifMap struct {
+		Runs []struct {
+			Properties struct {
+				CommitSHA        string `json:"commit_sha"`
+				WorkingTreeDirty bool   `json:"working_tree_dirty"`
+			} `json:"properties"`
+		} `json:"runs"`
+	}
+	if unmarshalErr := json.Unmarshal(rawWithSHA, &sarifMap); unmarshalErr != nil {
+		t.Fatalf("unmarshal SARIF with revision: %v", unmarshalErr)
+	}
+	if len(sarifMap.Runs) != 1 || sarifMap.Runs[0].Properties.CommitSHA != scan.CommitSHA || !sarifMap.Runs[0].Properties.WorkingTreeDirty {
+		t.Fatalf("unexpected SARIF revision properties: %+v", sarifMap.Runs)
+	}
+}

@@ -1041,16 +1041,48 @@ func TestCLIAuditStateAndChallengerWorkflow(t *testing.T) {
 
 	statusRes := runLatis(t, repo, "audit", "status", ".")
 	assertExitCode(t, statusRes, 0)
-	if !strings.Contains(statusRes.stdout, `"confirmed": 1`) || !strings.Contains(statusRes.stdout, `"skippable_files": 1`) {
+	if !strings.Contains(statusRes.stdout, `"confirmed": 1`) ||
+		!strings.Contains(statusRes.stdout, `"skippable_files": 1`) ||
+		!strings.Contains(statusRes.stdout, `"manual_assertions": 1`) ||
+		!strings.Contains(statusRes.stdout, `"epistemic_note":`) ||
+		!strings.Contains(statusRes.stdout, `"findings":`) {
 		t.Fatalf("unexpected audit status JSON:\n%s", statusRes.stdout)
 	}
 
-	// Positional path from outside directory must read the specified repo, not CWD.
+	// Positional path from outside directory must read the specified repo, not CWD, and disclose manual assertion + origin SHA.
 	outsideDir := t.TempDir()
 	posStatusRes := runLatis(t, outsideDir, "audit", "status", repo, "--json=false")
 	assertExitCode(t, posStatusRes, 0)
-	if !strings.Contains(posStatusRes.stdout, "1 confirmed") {
-		t.Fatalf("expected positional repo path to be respected in audit status, got:\n%s", posStatusRes.stdout)
+	if !strings.Contains(posStatusRes.stdout, "1 confirmed") ||
+		!strings.Contains(posStatusRes.stdout, "1 manual assertion") ||
+		!strings.Contains(posStatusRes.stdout, "(manual assertion) @ ") {
+		t.Fatalf("expected positional repo path and manual assertion provenance in audit status, got:\n%s", posStatusRes.stdout)
+	}
+
+	// Follow-up human scan renders (manual assertion) + origin SHA and dirty working tree label when a real edit exists
+	// (untracked .latis/audit-state.json and .latis/.ledger.lock alone do not mark the checkout dirty).
+	cleanLedgerOnlyScan := runLatis(t, repo, "scan", ".", "--json=false")
+	assertExitCode(t, cleanLedgerOnlyScan, 0)
+	if strings.Contains(cleanLedgerOnlyScan.stdout, "(working tree dirty)") {
+		t.Fatalf("expected .latis/ ledger files alone not to mark working tree dirty, got:\n%s", cleanLedgerOnlyScan.stdout)
+	}
+	writeTestFile(t, repo, "untracked.txt", "dirty\n")
+	humanScanAfterAudit := runLatis(t, repo, "scan", ".", "--json=false")
+	assertExitCode(t, humanScanAfterAudit, 0)
+	if !strings.Contains(humanScanAfterAudit.stdout, "(manual assertion) @ ") ||
+		!strings.Contains(humanScanAfterAudit.stdout, "(working tree dirty)") {
+		t.Fatalf("expected manual assertion provenance and dirty working tree label in scan --json=false, got:\n%s", humanScanAfterAudit.stdout)
+	}
+
+	// SARIF artifact written by scan includes properties.commit_sha and working_tree_dirty.
+	sarifPath := filepath.Join(outsideDir, "scan.sarif.json")
+	assertExitCode(t, runLatis(t, repo, "scan", ".", "--sarif", sarifPath), 0)
+	sarifRaw, sarifErr := os.ReadFile(sarifPath)
+	if sarifErr != nil {
+		t.Fatalf("read scan SARIF: %v", sarifErr)
+	}
+	if !strings.Contains(string(sarifRaw), `"commit_sha":`) || !strings.Contains(string(sarifRaw), `"working_tree_dirty": true`) {
+		t.Fatalf("expected revision metadata in scan SARIF:\n%s", string(sarifRaw))
 	}
 
 	// --challenger-model without --challenger or --challenger-cmd fails at boundary (exit 2).

@@ -43,10 +43,20 @@ type ScopeStatus string
 
 // ScopeStatus values.
 const (
-	ScopeComplete   ScopeStatus = "complete"
-	ScopeNarrowed   ScopeStatus = "narrowed"
-	ScopeNotChecked ScopeStatus = "not_checked"
+	ScopeComplete      ScopeStatus = "complete"
+	ScopeNarrowed      ScopeStatus = "narrowed"
+	ScopeOverridden    ScopeStatus = "overridden"
+	ScopeManifestUnmet ScopeStatus = "manifest_unmet"
+	ScopeNotChecked    ScopeStatus = "not_checked"
 )
+
+// ObligationSummary records concise obligation status for verification result continuity.
+type ObligationSummary struct {
+	ID           string             `json:"id"`
+	Outcome      model.CheckOutcome `json:"outcome"`
+	EvidenceKind model.EvidenceKind `json:"evidence_kind,omitempty"`
+	Enforcement  string             `json:"enforcement,omitempty"`
+}
 
 // TrustedProducerStatus reports whether a receipt carries a verified signature from a trusted producer.
 type TrustedProducerStatus string
@@ -62,15 +72,25 @@ type VerifyResult struct {
 	ReceiptID         string                `json:"receipt_id"`
 	ProvenanceClass   model.ProvenanceClass `json:"provenance_class"`
 	Verdict           model.VerifyVerdict   `json:"verdict"`
+	StepID            string                `json:"step_id,omitempty"`
+	Policy            string                `json:"policy,omitempty"`
+	Pack              model.PackID          `json:"pack,omitempty"`
+	BaseSHA           string                `json:"base_sha,omitempty"`
+	HeadCommitSHA     string                `json:"head_commit_sha,omitempty"`
+	HeadTreeSHA       string                `json:"head_tree_sha,omitempty"`
+	CurrentHeadSHA    string                `json:"current_head_sha,omitempty"`
 	Integrity         IntegrityStatus       `json:"integrity"`
 	GitBinding        GitBindingStatus      `json:"git_binding"`
 	Replay            ReplayStatus          `json:"replay"`
 	ScopeCompleteness ScopeStatus           `json:"scope_completeness"`
 	TrustedProducer   TrustedProducerStatus `json:"trusted_producer"`
 	ChangeAccepted    bool                  `json:"change_accepted"`
+	SkippedChecks     []string              `json:"skipped_checks,omitempty"`
+	Obligations       []ObligationSummary   `json:"obligations,omitempty"`
 	FreshnessWarning  string                `json:"freshness_warning,omitempty"`
 	SpecDrift         []SpecDriftViolation  `json:"spec_drift,omitempty"`
 	Reasons           []string              `json:"reasons,omitempty"`
+	ParseError        string                `json:"parse_error,omitempty"`
 	limitingReason    string
 }
 
@@ -156,9 +176,11 @@ func EvaluateScopeCompleteness(r *Receipt, manifest *RequiredManifest) (ScopeSta
 	}
 
 	var reasons []string
+	var hasNarrowed, hasOverridden, hasManifestUnmet bool
 
 	for _, coreName := range DefaultCoreChecks() {
 		if !checkPresent[coreName] {
+			hasNarrowed = true
 			reasons = append(reasons, fmt.Sprintf("missing required core check %q", coreName))
 		}
 	}
@@ -178,23 +200,29 @@ func EvaluateScopeCompleteness(r *Receipt, manifest *RequiredManifest) (ScopeSta
 				}
 			}
 			if matched == 0 {
+				hasManifestUnmet = true
 				reasons = append(reasons, fmt.Sprintf("missing manifest required check %q", reqCheck))
 			} else if unsatisfied {
+				hasManifestUnmet = true
 				reasons = append(reasons, fmt.Sprintf("manifest required check %q is not satisfied", reqCheck))
 			}
 		}
 		for _, reqOb := range manifest.RequiredObligations {
 			if !obPresent[reqOb] {
+				hasManifestUnmet = true
 				reasons = append(reasons, fmt.Sprintf("missing manifest required obligation %q", reqOb))
 			} else if obUnsatisfied[reqOb] {
+				hasManifestUnmet = true
 				reasons = append(reasons, fmt.Sprintf("manifest required obligation %q is not satisfied", reqOb))
 			}
 		}
 		if manifest.Policy != "" && r.Policy != manifest.Policy {
+			hasManifestUnmet = true
 			reasons = append(reasons, fmt.Sprintf("receipt policy %q does not match manifest policy %q", r.Policy, manifest.Policy))
 		}
 		// RequiredManifest.Pack == "" means unconstrained everywhere (matching CompareRequiredManifests).
 		if manifest.Pack != "" && (!r.Pack.IsValid() || !r.Pack.Includes(manifest.Pack)) {
+			hasManifestUnmet = true
 			reasons = append(reasons, fmt.Sprintf("receipt pack %q does not cover manifest pack %q", r.Pack, manifest.Pack))
 		}
 	}
@@ -202,6 +230,7 @@ func EvaluateScopeCompleteness(r *Receipt, manifest *RequiredManifest) (ScopeSta
 	allowScopeOverride := manifest != nil && manifest.AllowScopeOverride
 	if !allowScopeOverride {
 		if r.ScopeOverridden {
+			hasOverridden = true
 			reasons = append(reasons, "receipt scope was overridden without allow_scope_override")
 		}
 		if len(r.ApprovedTargets) > 0 {
@@ -211,16 +240,23 @@ func EvaluateScopeCompleteness(r *Receipt, manifest *RequiredManifest) (ScopeSta
 			}
 			for _, approved := range r.ApprovedTargets {
 				if !targetSet[approved] {
+					hasNarrowed = true
 					reasons = append(reasons, fmt.Sprintf("approved target %q missing from target_files", approved))
 				}
 			}
 		}
 	}
 
-	if len(reasons) > 0 {
+	switch {
+	case hasNarrowed:
 		return ScopeNarrowed, reasons
+	case hasOverridden:
+		return ScopeOverridden, reasons
+	case hasManifestUnmet:
+		return ScopeManifestUnmet, reasons
+	default:
+		return ScopeComplete, nil
 	}
-	return ScopeComplete, nil
 }
 
 // AcceptanceInput holds the independent verification signals combined by EvaluateAcceptance.
@@ -233,6 +269,8 @@ type AcceptanceInput struct {
 	ScopeCompleteness          ScopeStatus
 	TrustedProducer            TrustedProducerStatus
 	AllowEnvironmentalSkip     bool
+	CurrentHeadSHA             string
+	SkippedChecks              []string
 	SpecDrift                  []SpecDriftViolation
 	FreshnessWarning           string
 	Reasons                    []string
@@ -243,11 +281,13 @@ type AcceptanceInput struct {
 // scope completeness, anti-drift, and independent replay or trusted-producer guards all pass.
 func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 	res := VerifyResult{
+		CurrentHeadSHA:    in.CurrentHeadSHA,
 		Integrity:         in.Integrity,
 		GitBinding:        in.GitBinding,
 		Replay:            in.Replay,
 		ScopeCompleteness: in.ScopeCompleteness,
 		TrustedProducer:   in.TrustedProducer,
+		SkippedChecks:     slices.Clone(in.SkippedChecks),
 		FreshnessWarning:  in.FreshnessWarning,
 		SpecDrift:         slices.Clone(in.SpecDrift),
 		Reasons:           slices.Clone(in.Reasons),
@@ -263,6 +303,23 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 	res.ReceiptID = in.Receipt.ReceiptID
 	res.ProvenanceClass = in.Receipt.ProvenanceClass
 	res.Verdict = in.Receipt.Verdict
+	res.StepID = in.Receipt.StepID
+	res.Policy = in.Receipt.Policy
+	res.Pack = in.Receipt.Pack
+	res.BaseSHA = in.Receipt.BaseSHA
+	res.HeadCommitSHA = in.Receipt.HeadCommitSHA
+	res.HeadTreeSHA = in.Receipt.HeadTreeSHA
+	if len(in.Receipt.Obligations) > 0 {
+		res.Obligations = make([]ObligationSummary, 0, len(in.Receipt.Obligations))
+		for _, ob := range in.Receipt.Obligations {
+			res.Obligations = append(res.Obligations, ObligationSummary{
+				ID:           ob.ID,
+				Outcome:      ob.Outcome,
+				EvidenceKind: ob.Evidence.Kind,
+				Enforcement:  ob.Enforcement,
+			})
+		}
+	}
 
 	accepted := true
 	reject := func(reason string) {
@@ -331,8 +388,9 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 }
 
 // RenderVerifyText formats res leading with change acceptance and its limiting reason
-// when rejected, followed by the five underlying verification axes, optional freshness
-// warning, spec drift violations, and full rejection reasons.
+// when rejected, followed by continuity metadata, the five underlying verification axes,
+// obligations, skipped checks, optional freshness warning, spec drift violations,
+// deduplicated rejection reasons, and an actionable next-step hint.
 func RenderVerifyText(res *VerifyResult) string {
 	if res == nil {
 		res = &VerifyResult{}
@@ -344,16 +402,83 @@ func RenderVerifyText(res *VerifyResult) string {
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "Change accepted:    %s\n", acceptedText)
+	var limiting string
 	if !res.ChangeAccepted {
-		if limiting := primaryLimitingReason(res); limiting != "" {
+		limiting = primaryLimitingReason(res)
+		if limiting != "" {
 			fmt.Fprintf(&b, "Limiting reason:    %s\n", model.SanitizeDisplayText(limiting))
 		}
 	}
+	if res.ReceiptID != "" {
+		fmt.Fprintf(&b, "Receipt ID:         %s\n", model.SanitizeDisplayText(res.ReceiptID))
+	}
+	if res.StepID != "" {
+		fmt.Fprintf(&b, "Step:               %s\n", model.SanitizeDisplayText(res.StepID))
+	}
+	switch {
+	case res.Policy != "" && res.Pack != "":
+		fmt.Fprintf(&b, "Policy / Pack:      %s / %s\n", model.SanitizeDisplayText(res.Policy), model.SanitizeDisplayText(string(res.Pack)))
+	case res.Policy != "":
+		fmt.Fprintf(&b, "Policy:             %s\n", model.SanitizeDisplayText(res.Policy))
+	case res.Pack != "":
+		fmt.Fprintf(&b, "Pack:               %s\n", model.SanitizeDisplayText(string(res.Pack)))
+	}
+	if res.BaseSHA != "" {
+		fmt.Fprintf(&b, "Base SHA:           %s\n", model.SanitizeDisplayText(res.BaseSHA))
+	}
+	if res.HeadCommitSHA != "" {
+		fmt.Fprintf(&b, "Head commit SHA:    %s\n", model.SanitizeDisplayText(res.HeadCommitSHA))
+	}
+	if res.HeadTreeSHA != "" {
+		fmt.Fprintf(&b, "Head tree SHA:      %s\n", model.SanitizeDisplayText(res.HeadTreeSHA))
+	}
+	if res.CurrentHeadSHA != "" {
+		curDisplay := model.SanitizeDisplayText(res.CurrentHeadSHA)
+		switch {
+		case res.HeadCommitSHA != "" && res.CurrentHeadSHA != res.HeadCommitSHA:
+			shortReceiptHead := res.HeadCommitSHA
+			if len(shortReceiptHead) > 12 {
+				shortReceiptHead = shortReceiptHead[:12]
+			}
+			fmt.Fprintf(&b, "Current HEAD SHA:   %s (differs from receipt commit %s; verification covers the receipt commit, not current checkout)\n",
+				curDisplay, model.SanitizeDisplayText(shortReceiptHead))
+		case res.HeadCommitSHA != "":
+			fmt.Fprintf(&b, "Current HEAD SHA:   %s (matches receipt commit)\n", curDisplay)
+		default:
+			fmt.Fprintf(&b, "Current HEAD SHA:   %s\n", curDisplay)
+		}
+	}
+
 	fmt.Fprintf(&b, "Integrity:          %s\n", model.SanitizeDisplayText(string(res.Integrity)))
 	fmt.Fprintf(&b, "Git binding:        %s\n", model.SanitizeDisplayText(string(res.GitBinding)))
 	fmt.Fprintf(&b, "Replay:             %s\n", model.SanitizeDisplayText(string(res.Replay)))
 	fmt.Fprintf(&b, "Scope completeness: %s\n", model.SanitizeDisplayText(string(res.ScopeCompleteness)))
 	fmt.Fprintf(&b, "Trusted producer:   %s\n", model.SanitizeDisplayText(string(res.TrustedProducer)))
+
+	if len(res.Obligations) > 0 {
+		b.WriteString("Obligations:\n")
+		for _, ob := range res.Obligations {
+			line := fmt.Sprintf("  - %s: %s", model.SanitizeDisplayText(ob.ID), model.SanitizeDisplayText(string(ob.Outcome)))
+			if ob.EvidenceKind != "" {
+				line += fmt.Sprintf(" (%s)", model.SanitizeDisplayText(string(ob.EvidenceKind)))
+			}
+			if ob.Enforcement != "" {
+				line += fmt.Sprintf(" [enforcement: %s]", model.SanitizeDisplayText(ob.Enforcement))
+			}
+			b.WriteString(line + "\n")
+		}
+	}
+	if len(res.SkippedChecks) > 0 {
+		cleanSkipped := make([]string, 0, len(res.SkippedChecks))
+		for _, name := range res.SkippedChecks {
+			if trimmed := strings.TrimSpace(name); trimmed != "" {
+				cleanSkipped = append(cleanSkipped, model.SanitizeDisplayText(trimmed))
+			}
+		}
+		if len(cleanSkipped) > 0 {
+			fmt.Fprintf(&b, "Skipped checks:     %s\n", strings.Join(cleanSkipped, ", "))
+		}
+	}
 
 	if res.FreshnessWarning != "" {
 		fmt.Fprintf(&b, "Freshness warning:  %s\n", model.SanitizeDisplayText(res.FreshnessWarning))
@@ -362,14 +487,14 @@ func RenderVerifyText(res *VerifyResult) string {
 		b.WriteString("Spec drift:\n")
 		for _, v := range res.SpecDrift {
 			kind := model.SanitizeDisplayText(v.Kind)
-			path := model.SanitizeDisplayText(v.Path)
+			vPath := model.SanitizeDisplayText(v.Path)
 			id := model.SanitizeDisplayText(v.ID)
 			detail := model.SanitizeDisplayText(v.Detail)
 			switch {
 			case v.Path != "" && v.ID != "":
-				fmt.Fprintf(&b, "  - %s [%s %s]: %s\n", kind, path, id, detail)
+				fmt.Fprintf(&b, "  - %s [%s %s]: %s\n", kind, vPath, id, detail)
 			case v.Path != "":
-				fmt.Fprintf(&b, "  - %s [%s]: %s\n", kind, path, detail)
+				fmt.Fprintf(&b, "  - %s [%s]: %s\n", kind, vPath, detail)
 			case v.ID != "":
 				fmt.Fprintf(&b, "  - %s [%s]: %s\n", kind, id, detail)
 			default:
@@ -377,13 +502,79 @@ func RenderVerifyText(res *VerifyResult) string {
 			}
 		}
 	}
-	if len(res.Reasons) > 0 {
+
+	uniqueReasons := dedupeTrimmedStrings(res.Reasons)
+	suppressSingleReason := !res.ChangeAccepted && limiting != "" && len(uniqueReasons) == 1 && uniqueReasons[0] == limiting
+	if len(uniqueReasons) > 0 && !suppressSingleReason {
 		b.WriteString("Reasons:\n")
-		for _, reason := range res.Reasons {
+		for _, reason := range uniqueReasons {
 			fmt.Fprintf(&b, "  - %s\n", model.SanitizeDisplayText(reason))
 		}
 	}
+
+	if nextHint := verifyNextHint(res); nextHint != "" {
+		fmt.Fprintf(&b, "Next:               %s\n", nextHint)
+	}
 	return b.String()
+}
+
+func dedupeTrimmedStrings(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(items))
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" || seen[trimmed] {
+			continue
+		}
+		seen[trimmed] = true
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+func verifyNextHint(res *VerifyResult) string {
+	if res == nil || res.ChangeAccepted || res.Integrity != IntegrityValid {
+		return ""
+	}
+	switch res.Replay {
+	case ReplayEnvironmentalSkipped:
+		cleanSkipped := make([]string, 0, len(res.SkippedChecks))
+		onlyChallenger := len(res.SkippedChecks) > 0
+		for _, name := range res.SkippedChecks {
+			trimmed := strings.TrimSpace(name)
+			if trimmed == "" {
+				continue
+			}
+			cleanSkipped = append(cleanSkipped, model.SanitizeDisplayText(trimmed))
+			if trimmed != "adversarial-challenger" {
+				onlyChallenger = false
+			}
+		}
+		challengerNotReexecuted := false
+		for _, reason := range res.Reasons {
+			if strings.Contains(reason, "challenger review check is not re-executed") {
+				challengerNotReexecuted = true
+				break
+			}
+		}
+		if onlyChallenger && challengerNotReexecuted {
+			return fmt.Sprintf("challenger check (%s) is not re-executed during replay; allow environmental skips in the required-checks manifest or use a verified trusted producer", strings.Join(cleanSkipped, ", "))
+		}
+		if len(cleanSkipped) > 0 {
+			return fmt.Sprintf("re-run with --allow-exec in an authorized environment to replay skipped environmental check(s): %s", strings.Join(cleanSkipped, ", "))
+		}
+		return "re-run with --allow-exec in an authorized environment to replay skipped environmental checks"
+	case ReplayNotPerformed:
+		if res.GitBinding == GitBindingInvalid {
+			return ""
+		}
+		return "re-run with --repo <dir> --replay --require-verified to independently verify this receipt"
+	default:
+		return ""
+	}
 }
 
 func primaryLimitingReason(res *VerifyResult) string {

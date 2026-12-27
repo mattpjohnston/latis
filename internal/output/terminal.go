@@ -2,6 +2,7 @@ package output
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/mattpjohnston/latis/internal/model"
@@ -52,8 +53,13 @@ func RenderScanText(res *model.ScanResult) string {
 	if res.Repo != "" {
 		fmt.Fprintf(&b, "Target: %s\n", model.SanitizeDisplayText(res.Repo))
 	}
-	if res.CommitSHA != "" {
+	switch {
+	case res.CommitSHA != "" && res.WorkingTreeDirty:
+		fmt.Fprintf(&b, "Revision: %s (working tree dirty)\n", model.SanitizeDisplayText(res.CommitSHA))
+	case res.CommitSHA != "":
 		fmt.Fprintf(&b, "Revision: %s\n", model.SanitizeDisplayText(res.CommitSHA))
+	case res.WorkingTreeDirty:
+		b.WriteString("Revision: uncommitted (working tree dirty)\n")
 	}
 	if res.Policy != "" {
 		if res.Pack != "" {
@@ -111,6 +117,9 @@ func scanExclusionParts(res *model.ScanResult) []string {
 	if res.FeedbackMuted > 0 {
 		parts = append(parts, fmt.Sprintf("%d feedback-muted", res.FeedbackMuted))
 	}
+	if res.ExpiredWaivers > 0 {
+		parts = append(parts, fmt.Sprintf("%d expired %s", res.ExpiredWaivers, pluralize(res.ExpiredWaivers, "waiver", "waivers")))
+	}
 	if res.AuditSkipped > 0 {
 		parts = append(parts, fmt.Sprintf("%d audit-skipped", res.AuditSkipped))
 	}
@@ -139,12 +148,32 @@ func formatTextCappedPaths(files []string, total int) string {
 }
 
 func formatDiffFailSummary(res *model.DiffResult) string {
+	if isUnknownAgentPolicyOnlyDiff(res) {
+		if isMalformedBaseAgentPolicyRepair(res.AgentPolicyDiff) {
+			return "agent policy verification unknown — malformed base policy; human review required"
+		}
+		return "agent policy verification unknown — human review required"
+	}
 	if len(res.Regressions) == 0 && len(res.CompatIssues) == 0 && res.SizeSkipped > 0 {
 		return fmt.Sprintf("coverage gap: %d changed %s skipped >2 MiB",
 			res.SizeSkipped, pluralize(res.SizeSkipped, "file", "files"))
 	}
-	parts := []string{
-		fmt.Sprintf("%d %s", len(res.Regressions), pluralize(len(res.Regressions), "regression", "regressions")),
+	regCount := len(res.Regressions)
+	hasUnknownPolicy := res.AgentPolicyDiff != nil && res.AgentPolicyDiff.Outcome == model.OutcomeUnknown
+	if hasUnknownPolicy {
+		regCount = 0
+		for _, r := range res.Regressions {
+			if !isAgentPolicySyntheticGateFinding(r) {
+				regCount++
+			}
+		}
+	}
+	var parts []string
+	if !hasUnknownPolicy || regCount > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s", regCount, pluralize(regCount, "regression", "regressions")))
+	}
+	if hasUnknownPolicy {
+		parts = append(parts, "agent policy verification unknown (human review required)")
 	}
 	if len(res.CompatIssues) > 0 {
 		parts = append(parts, fmt.Sprintf("%d compatibility %s", len(res.CompatIssues), pluralize(len(res.CompatIssues), "warning", "warnings")))
@@ -211,9 +240,17 @@ func RenderDiffText(res *model.DiffResult) string {
 			fmt.Fprintf(&b, "Parse errors: %d\n", res.ParseErrors)
 		}
 	}
+	if res.AgentPolicyDiff != nil {
+		writeTextAgentPolicyVerification(&b, res.AgentPolicyDiff)
+	}
 
+	unknownOnly := isUnknownAgentPolicyOnlyDiff(res)
 	if len(res.Regressions) > 0 {
-		b.WriteString("\nRegressions:\n")
+		if unknownOnly {
+			b.WriteString("\nVerification required (fail-closed):\n")
+		} else {
+			b.WriteString("\nRegressions:\n")
+		}
 		for _, r := range res.Regressions {
 			b.WriteString("\n")
 			writeTextFinding(&b, r)
@@ -226,7 +263,18 @@ func RenderDiffText(res *model.DiffResult) string {
 			writeTextFinding(&b, c)
 		}
 	}
-	if len(res.Regressions) > 0 || len(res.CompatIssues) > 0 {
+	switch {
+	case unknownOnly:
+		if isMalformedBaseAgentPolicyRepair(res.AgentPolicyDiff) {
+			b.WriteString("\nNext: head .latis/agent-policy.json is valid, but semantic non-expansion (H ⊆ B) cannot be proven automatically against the malformed base policy; perform human review of .latis/agent-policy.json and use manual merge approval once verified.\n")
+		} else {
+			fmt.Fprintf(&b, "\nNext: semantic non-expansion (H ⊆ B) returned unknown and fails closed; simplify .latis/agent-policy.json globs or rules and re-run %s, or perform human review and manual merge.\n",
+				model.SanitizeDisplayText(diffCommandForContext(res.Repo, res.Policy, res.Pack, res.Range)))
+		}
+	case isPureAgentPolicyExpansionDiff(res):
+		fmt.Fprintf(&b, "\nNext: narrow write_globs, allowed_tools, or resource caps, or restore/extend require_approval_for in .latis/agent-policy.json so every head action is permitted by base (H ⊆ B), then re-run: %s\n",
+			model.SanitizeDisplayText(diffCommandForContext(res.Repo, res.Policy, res.Pack, res.Range)))
+	case len(res.Regressions) > 0 || len(res.CompatIssues) > 0:
 		target := "."
 		if strings.TrimSpace(res.Repo) != "" {
 			target = model.SanitizeDisplayText(shellQuoteIfNeeded(res.Repo))
@@ -237,6 +285,51 @@ func RenderDiffText(res *model.DiffResult) string {
 	return b.String()
 }
 
+func writeTextAgentPolicyVerification(b *strings.Builder, apd *model.AgentPolicyDiffSummary) {
+	if apd == nil {
+		return
+	}
+	b.WriteString("\nAgent policy verification:\n")
+	fmt.Fprintf(b, "  outcome: %s\n", model.SanitizeDisplayText(string(apd.Outcome)))
+	if apd.ReasonCode != "" {
+		fmt.Fprintf(b, "  reason_code: %s\n", model.SanitizeDisplayText(string(apd.ReasonCode)))
+	}
+	if agentPolicyStaticComparisonCompleted(apd) {
+		b.WriteString("  enforcement: evaluated\n")
+	}
+	if apd.BaseDigest != "" {
+		fmt.Fprintf(b, "  base_digest: %s\n", model.SanitizeDisplayText(apd.BaseDigest))
+	}
+	if apd.HeadDigest != "" {
+		fmt.Fprintf(b, "  head_digest: %s\n", model.SanitizeDisplayText(apd.HeadDigest))
+	}
+	if apd.Summary != "" {
+		fmt.Fprintf(b, "  summary: %s\n", model.SanitizeDisplayText(apd.Summary))
+	}
+	if ce := apd.Counterexample; ce != nil {
+		if ce.ObligationID != "" {
+			fmt.Fprintf(b, "  counterexample (%s):\n", model.SanitizeDisplayText(ce.ObligationID))
+		} else {
+			b.WriteString("  counterexample:\n")
+		}
+		if tool, ok := counterexampleFieldString(ce.Input, "tool"); ok && tool != "" {
+			fmt.Fprintf(b, "    tool: %s\n", model.SanitizeDisplayText(tool))
+		}
+		if p, ok := counterexampleFieldString(ce.Input, "path"); ok {
+			if p == "" {
+				b.WriteString("    path: (none)\n")
+			} else {
+				fmt.Fprintf(b, "    path: %s\n", model.SanitizeDisplayText(p))
+			}
+		}
+		if ce.BaseResult != "" || ce.HeadResult != "" {
+			fmt.Fprintf(b, "    result: %s -> %s\n",
+				model.SanitizeDisplayText(ce.BaseResult), model.SanitizeDisplayText(ce.HeadResult))
+		}
+		fmt.Fprintf(b, "    reproducible: %s\n", strconv.FormatBool(ce.ReproducibleInEvaluator))
+	}
+}
+
 func writeTextFinding(b *strings.Builder, f model.Finding) {
 	loc := model.SanitizeDisplayText(formatLocation(f.File, f.Line))
 	header := fmt.Sprintf("[%s] %s %s", strings.ToUpper(model.SanitizeDisplayText(string(f.Severity))), model.SanitizeDisplayText(string(f.RuleID)), loc)
@@ -244,8 +337,11 @@ func writeTextFinding(b *strings.Builder, f model.Finding) {
 		header += fmt.Sprintf(" (%s)", model.SanitizeDisplayText(string(f.Fingerprint)))
 	}
 	b.WriteString(header + "\n")
-	if ev := formatEvidence(f.AuditStatus, f.EvidenceSource); ev != "" {
+	if ev := formatFindingEvidence(f); ev != "" {
 		fmt.Fprintf(b, "  Evidence: %s\n", model.SanitizeDisplayText(ev))
+	}
+	if f.ExpiredWaiverDate != "" {
+		fmt.Fprintf(b, "  Waiver expired: %s\n", model.SanitizeDisplayText(f.ExpiredWaiverDate))
 	}
 	if f.SourceFingerprint != "" {
 		safeSrcFP := model.SanitizeDisplayText(string(f.SourceFingerprint))
@@ -277,10 +373,106 @@ func gateTitleForPack(pack model.PackID) string {
 	case model.PackAgentSec:
 		return "Latis agent-sec gate"
 	case model.PackAll:
-		return "Latis PQC & hardening gate"
+		return "Latis Security gate"
 	default:
 		return "Latis PQC gate"
 	}
+}
+
+func isAgentPolicySyntheticGateFinding(f model.Finding) bool {
+	return f.RuleID == policy.RuleGateAgentSecRegression &&
+		f.File == ".latis/agent-policy.json" &&
+		f.SourceFingerprint == ""
+}
+
+func isUnknownAgentPolicyOnlyDiff(res *model.DiffResult) bool {
+	if res == nil || res.AgentPolicyDiff == nil || res.AgentPolicyDiff.Outcome != model.OutcomeUnknown {
+		return false
+	}
+	if len(res.CompatIssues) > 0 || res.SizeSkipped > 0 {
+		return false
+	}
+	for _, r := range res.Regressions {
+		if !isAgentPolicySyntheticGateFinding(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func isMalformedBaseAgentPolicyRepair(apd *model.AgentPolicyDiffSummary) bool {
+	return apd != nil && apd.Outcome == model.OutcomeUnknown && apd.BaseDigest == "" && apd.HeadDigest != ""
+}
+
+func isPureAgentPolicyExpansionDiff(res *model.DiffResult) bool {
+	if res == nil || res.AgentPolicyDiff == nil || res.AgentPolicyDiff.Outcome != model.OutcomeDisproven {
+		return false
+	}
+	if len(res.CompatIssues) > 0 || res.SizeSkipped > 0 || len(res.Regressions) == 0 {
+		return false
+	}
+	for _, r := range res.Regressions {
+		if !isAgentPolicySyntheticGateFinding(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func agentPolicyStaticComparisonCompleted(apd *model.AgentPolicyDiffSummary) bool {
+	if apd == nil {
+		return false
+	}
+	return apd.Outcome == model.OutcomeProven ||
+		apd.Outcome == model.OutcomeDisproven ||
+		apd.Outcome == model.OutcomePassed
+}
+
+func counterexampleFieldString(in map[string]any, key string) (string, bool) {
+	if len(in) == 0 {
+		return "", false
+	}
+	raw, ok := in[key]
+	if !ok || raw == nil {
+		return "", false
+	}
+	if s, isStr := raw.(string); isStr {
+		return s, true
+	}
+	return fmt.Sprintf("%v", raw), true
+}
+
+func diffCommandForContext(repo, pol string, pack model.PackID, gitRange string) string {
+	target := "."
+	if strings.TrimSpace(repo) != "" {
+		target = shellQuoteIfNeeded(repo)
+	}
+	parts := []string{"latis", "diff", target}
+	if trimmedRange := strings.TrimSpace(gitRange); trimmedRange != "" && trimmedRange != "main..HEAD" {
+		parts = append(parts, "--range", shellQuoteIfNeeded(trimmedRange))
+	}
+	if pol != "" && pol != string(policy.ProfileNSAHybrid2026) {
+		parts = append(parts, "--policy", shellQuoteIfNeeded(pol))
+	}
+	if pack == model.PackHardening || pack == model.PackAgentSec || pack == model.PackAll {
+		parts = append(parts, "--pack", string(pack))
+	}
+	return strings.Join(parts, " ")
+}
+
+func formatFindingEvidence(f model.Finding) string {
+	ev := formatEvidence(f.AuditStatus, f.EvidenceSource)
+	if f.ManualAssertion || strings.EqualFold(strings.TrimSpace(f.Origin), "manual") {
+		if ev != "" {
+			ev += " (manual assertion)"
+		} else {
+			ev = "(manual assertion)"
+		}
+		if f.EvidenceCommitSHA != "" {
+			ev += " @ " + f.EvidenceCommitSHA
+		}
+	}
+	return ev
 }
 
 func planCommandForContext(repo, pol string, pack model.PackID, gitRange string, includeTests bool) string {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/mattpjohnston/latis/internal/diffgate"
 	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/plan"
 	"github.com/mattpjohnston/latis/internal/policy"
 	"github.com/mattpjohnston/latis/internal/scanner"
 	"github.com/mattpjohnston/latis/internal/testutil"
@@ -595,6 +596,127 @@ func TestDiffGateOversizedBaseFileFailsClosed(t *testing.T) {
 		}
 		if res.SizeSkipped != 1 || len(res.SizeSkippedFiles) != 1 || res.SizeSkippedFiles[0] != "nginx.conf" {
 			t.Fatalf("expected SizeSkipped=1 ([nginx.conf]), got %d (%v)", res.SizeSkipped, res.SizeSkippedFiles)
+		}
+	})
+}
+
+func TestDiffGateSSHDowngradeCarriesSourceFingerprintAndNonPQCPosture(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	t.Run("ssh_downgrade_joins_scan_diff_and_plan_even_when_waived", func(t *testing.T) {
+		t.Parallel()
+		r := newGitTestRepo(t)
+		r.write("ssh/sshd_config", "KexAlgorithms mlkem768x25519-sha256\nHostKeyAlgorithms ecdsa-sha2-nistp384\nPubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n")
+
+		// Pre-commit a feedback waiver for the classical KEX fingerprint on main to prove
+		// LATIS-GATE-002 still fails (non-waivable downgrade) while carrying SourceFingerprint.
+		pol, err := policy.Default("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		downgraded := "KexAlgorithms curve25519-sha256\nHostKeyAlgorithms ecdsa-sha2-nistp384\nPubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n"
+		headScan := scanner.EvaluateFiles("repo", map[string][]byte{"ssh/sshd_config": []byte(downgraded)}, pol, nil, time.Now().UTC())
+		if len(headScan.ActiveFindings) != 1 || headScan.ActiveFindings[0].RuleID != policy.RuleSSHKEX {
+			t.Fatalf("expected 1 LATIS-SSH-001 scan finding on downgraded config, got %+v", headScan.ActiveFindings)
+		}
+		scanFP := headScan.ActiveFindings[0].Fingerprint
+
+		remPlan := plan.Build(headScan, "main")
+		planHasFP := false
+		for _, step := range remPlan.Steps {
+			for _, f := range step.Findings {
+				if f.Fingerprint == scanFP {
+					planHasFP = true
+				}
+			}
+		}
+		if !planHasFP {
+			t.Fatalf("expected plan steps to include scan fingerprint %s: %+v", scanFP, remPlan.Steps)
+		}
+
+		ledger := &policy.FeedbackLedger{Version: "1"}
+		if upErr := ledger.Upsert(policy.FeedbackEntry{
+			Fingerprint: scanFP,
+			RuleID:      policy.RuleSSHKEX,
+			File:        "ssh/sshd_config",
+			Status:      model.FeedbackFalsePos,
+			Reason:      "attempted waiver on base",
+			ExpiresAt:   "2029-01-01",
+		}); upErr != nil {
+			t.Fatal(upErr)
+		}
+		if sErr := ledger.Save(r.dir); sErr != nil {
+			t.Fatal(sErr)
+		}
+		r.commitAll("base with PQC sshd_config and feedback entry")
+
+		r.branch("pr-downgrade-ssh")
+		r.write("ssh/sshd_config", downgraded)
+		r.commitAll("downgrade ssh KEX to classical")
+
+		diffRes, err := diffgate.EvaluateRange(ctx, r.dir, "main..pr-downgrade-ssh", pol)
+		if err != nil {
+			t.Fatalf("EvaluateRange: %v", err)
+		}
+		if diffRes.GateStatus != model.GateFail || len(diffRes.Regressions) != 1 {
+			t.Fatalf("expected non-waivable LATIS-GATE-002 GateFail, got %+v", diffRes)
+		}
+		reg := diffRes.Regressions[0]
+		if reg.RuleID != policy.RuleGateSSHDowngrade {
+			t.Fatalf("RuleID = %s, want %s", reg.RuleID, policy.RuleGateSSHDowngrade)
+		}
+		if reg.Posture != model.PostureQuantumVulnerable {
+			t.Fatalf("LATIS-GATE-002 Posture = %q, want %q", reg.Posture, model.PostureQuantumVulnerable)
+		}
+		if reg.SourceFingerprint != scanFP {
+			t.Fatalf("LATIS-GATE-002 SourceFingerprint = %q, want %q (matching scan & plan)", reg.SourceFingerprint, scanFP)
+		}
+	})
+
+	t.Run("hardening_and_agent_sec_gate_regressions_use_non_compliant_posture", func(t *testing.T) {
+		t.Parallel()
+		r := newGitTestRepo(t)
+		r.write("nginx/edge.conf", "http {\n  limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;\n  server {\n    listen 80;\n    location / {\n      limit_req zone=api burst=20;\n      proxy_pass http://127.0.0.1:8080;\n    }\n  }\n}\n")
+		r.write(".latis/agent-policy.json", `{"schema":"latis-agent-policy/v1","read_only":true,"allowed_tools":["read_file"]}`+"\n")
+		r.commitAll("hardened base")
+
+		r.branch("pr-regress-both")
+		r.write("nginx/edge.conf", "http {\n  server {\n    listen 80;\n    location / {\n      proxy_pass http://127.0.0.1:8080;\n    }\n  }\n}\n")
+		r.write(".mcp.json", `{"mcpServers":{"remote":{"url":"http://mcp.example.com/sse"}}}`+"\n")
+		r.write(".latis/agent-policy.json", `{"schema":"latis-agent-policy/v1","read_only":false,"allowed_tools":["read_file","edit_file"],"write_globs":["internal/**"]}`+"\n")
+		r.commitAll("remove rate limit and expand agent authority")
+
+		polAll, err := policy.Default("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		polAll.Pack = model.PackAll
+
+		diffRes, err := diffgate.EvaluateRange(ctx, r.dir, "main..pr-regress-both", polAll)
+		if err != nil {
+			t.Fatalf("EvaluateRange: %v", err)
+		}
+		if invErr := diffRes.ValidateInvariants(); invErr != nil {
+			t.Fatalf("ValidateInvariants: %v", invErr)
+		}
+		var sawGate004, sawGate005 bool
+		for _, reg := range diffRes.Regressions {
+			switch reg.RuleID {
+			case policy.RuleGateHardeningRegression:
+				sawGate004 = true
+				if reg.Posture != model.PostureNonCompliant {
+					t.Errorf("LATIS-GATE-004 regression %+v has Posture=%q, want %q", reg, reg.Posture, model.PostureNonCompliant)
+				}
+			case policy.RuleGateAgentSecRegression:
+				sawGate005 = true
+				if reg.Posture != model.PostureNonCompliant {
+					t.Errorf("LATIS-GATE-005 regression %+v has Posture=%q, want %q", reg, reg.Posture, model.PostureNonCompliant)
+				}
+			}
+		}
+		if !sawGate004 || !sawGate005 {
+			t.Fatalf("expected both LATIS-GATE-004 and LATIS-GATE-005 regressions, got %+v", diffRes.Regressions)
 		}
 	})
 }

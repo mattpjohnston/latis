@@ -261,14 +261,15 @@ func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.
 
 			if baseP.SSH.HasMLKEMKEX && !headP.SSH.HasMLKEMKEX {
 				regressions = append(regressions, model.Finding{
-					Fingerprint: policy.Fingerprint(policy.RuleGateSSHDowngrade, rel, "ssh-pqc-removed"),
-					RuleID:      policy.RuleGateSSHDowngrade,
-					File:        rel,
-					Line:        firstFindingLine(headP.Findings, 1),
-					Message:     fmt.Sprintf("OpenSSH PQC KexAlgorithms removed/downgraded to classical-only in %s", rel),
-					Remediation: "Keep `mlkem768x25519-sha256` first in `KexAlgorithms` (append classical compatibility only if strictly required and waived).",
-					Severity:    model.SeverityError,
-					Posture:     model.PostureQuantumVulnerable,
+					Fingerprint:       policy.Fingerprint(policy.RuleGateSSHDowngrade, rel, "ssh-pqc-removed"),
+					SourceFingerprint: sshDowngradeSourceFingerprint(rel, headP.Findings, pol.FlagTestFiles),
+					RuleID:            policy.RuleGateSSHDowngrade,
+					File:              rel,
+					Line:              firstFindingLine(headP.Findings, 1),
+					Message:           fmt.Sprintf("OpenSSH PQC KexAlgorithms removed/downgraded to classical-only in %s", rel),
+					Remediation:       "Keep `mlkem768x25519-sha256` first in `KexAlgorithms` (append classical compatibility only if strictly required and waived).",
+					Severity:          model.SeverityError,
+					Posture:           model.PostureQuantumVulnerable,
 				})
 			}
 		}
@@ -752,10 +753,6 @@ func evaluateHardeningPostureRemoval(rel string, baseP, headP model.FilePosture)
 }
 
 func newPackFindingRegression(gateRule model.RuleID, label string, f model.Finding) model.Finding {
-	posture := f.Posture
-	if !posture.IsValid() {
-		posture = model.PostureQuantumVulnerable
-	}
 	return model.Finding{
 		Fingerprint:       policy.Fingerprint(gateRule, f.File, string(f.Fingerprint)),
 		SourceFingerprint: f.Fingerprint,
@@ -765,7 +762,7 @@ func newPackFindingRegression(gateRule model.RuleID, label string, f model.Findi
 		Message:           fmt.Sprintf("New %s violation introduced (%s): %s", label, f.RuleID, f.Message),
 		Remediation:       f.Remediation,
 		Severity:          model.SeverityError,
-		Posture:           posture,
+		Posture:           model.PostureNonCompliant,
 	}
 }
 
@@ -778,10 +775,6 @@ func newAgentSecFindingRegression(f model.Finding) model.Finding {
 }
 
 func newPackExemptionRegression(gateRule model.RuleID, keyPrefix, label, remediation string, f model.Finding) model.Finding {
-	posture := f.Posture
-	if !posture.IsValid() {
-		posture = model.PostureQuantumVulnerable
-	}
 	return model.Finding{
 		Fingerprint:       policy.Fingerprint(gateRule, f.File, keyPrefix+string(f.Fingerprint)),
 		SourceFingerprint: f.Fingerprint,
@@ -791,7 +784,7 @@ func newPackExemptionRegression(gateRule model.RuleID, keyPrefix, label, remedia
 		Message:           fmt.Sprintf("New inline %s exemption added without base approval (%s): %s", label, f.RuleID, f.Message),
 		Remediation:       remediation,
 		Severity:          model.SeverityError,
-		Posture:           posture,
+		Posture:           model.PostureNonCompliant,
 	}
 }
 
@@ -824,7 +817,7 @@ func newAgentPolicyRegression(key, msg, remediation string) model.Finding {
 		Message:     msg,
 		Remediation: remediation,
 		Severity:    model.SeverityError,
-		Posture:     model.PostureQuantumVulnerable,
+		Posture:     model.PostureNonCompliant,
 	}
 }
 
@@ -985,7 +978,7 @@ func newHardeningPostureRemovalFinding(file, key string, line int, msg, remediat
 		Message:     msg,
 		Remediation: remediation,
 		Severity:    model.SeverityError,
-		Posture:     model.PostureQuantumVulnerable,
+		Posture:     model.PostureNonCompliant,
 	}
 }
 
@@ -1494,6 +1487,34 @@ func firstRuleFindingLine(findings []model.Finding, rule model.RuleID) int {
 		}
 	}
 	return 1
+}
+
+func sshDowngradeSourceFingerprint(rel string, findings []model.Finding, flagTestFiles bool) model.Fingerprint {
+	var fallback, exemptFallback model.Fingerprint
+	for _, f := range findings {
+		if f.RuleID != policy.RuleSSHKEX || f.Subkind == model.SubkindSSHWarnWeakCrypto {
+			continue
+		}
+		if f.IsTest && !flagTestFiles {
+			continue
+		}
+		if f.Exempted {
+			if exemptFallback == "" {
+				exemptFallback = f.Fingerprint
+			}
+			continue
+		}
+		if f.File == rel {
+			return f.Fingerprint
+		}
+		if fallback == "" {
+			fallback = f.Fingerprint
+		}
+	}
+	if fallback != "" {
+		return fallback
+	}
+	return exemptFallback
 }
 
 func isSSHParentConfigName(rel string) bool {

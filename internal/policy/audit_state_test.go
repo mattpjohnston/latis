@@ -808,3 +808,157 @@ func TestAuditStateConcurrentUpdatesAndSaves(t *testing.T) {
 		}
 	})
 }
+
+func TestAuditStateManualAssertionsAndMultiPackCleanliness(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	ledger := policy.NewAuditStateLedger()
+
+	cleanSHA := policy.ContentSHA256([]byte("package clean\n"))
+	mcpSHA := policy.ContentSHA256([]byte(`{"mcpServers":{"r":{"url":"http://mcp.example.com"}}}`))
+
+	// 1. Multi-pack per-file cleanliness:
+	// pkg/clean.go is clean under both PQC and agent-sec scopes.
+	// .mcp.json has an active agent-sec finding, then is later scanned as clean under PQC.
+	if err := ledger.RecordFile(policy.AuditedFileRecord{
+		File:          "pkg/clean.go",
+		ContentSHA256: cleanSHA,
+		Policy:        "nsa-hybrid-2026+agent-sec",
+		Clean:         true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.RecordFile(policy.AuditedFileRecord{
+		File:          "pkg/clean.go",
+		ContentSHA256: cleanSHA,
+		Policy:        "nsa-hybrid-2026",
+		Clean:         true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !ledger.CanSkipCleanFile("pkg/clean.go", cleanSHA, "nsa-hybrid-2026+agent-sec") {
+		t.Fatal("expected pkg/clean.go to remain skippable under agent-sec after PQC scan")
+	}
+	if !ledger.CanSkipCleanFile("pkg/clean.go", cleanSHA, "nsa-hybrid-2026") {
+		t.Fatal("expected pkg/clean.go to be skippable under PQC")
+	}
+
+	if err := ledger.RecordFile(policy.AuditedFileRecord{
+		File:          ".mcp.json",
+		ContentSHA256: mcpSHA,
+		Policy:        "nsa-hybrid-2026+agent-sec",
+		Clean:         false,
+		FindingCount:  1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.RecordFile(policy.AuditedFileRecord{
+		File:          ".mcp.json",
+		ContentSHA256: mcpSHA,
+		Policy:        "nsa-hybrid-2026",
+		Clean:         true,
+		FindingCount:  0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ledger.CanSkipCleanFile(".mcp.json", mcpSHA, "nsa-hybrid-2026+agent-sec") {
+		t.Fatal("expected .mcp.json NOT to be skippable under agent-sec after clean PQC scan")
+	}
+	if !ledger.CanSkipCleanFile(".mcp.json", mcpSHA, "nsa-hybrid-2026") {
+		t.Fatal("expected .mcp.json to be skippable under PQC scope where it had 0 findings/assets")
+	}
+
+	// Legacy-style single-scope clean file record that still has an active finding in ledger.Findings
+	// must also be excluded from CleanFiles and SkippableFiles.
+	legacySHA := policy.ContentSHA256([]byte("legacy\n"))
+	if err := ledger.RecordFile(policy.AuditedFileRecord{
+		File:          "infra/sg.tf",
+		ContentSHA256: legacySHA,
+		Policy:        "nsa-hybrid-2026",
+		Clean:         true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ledger.RecordFindings([]model.Finding{
+		{
+			Fingerprint: "latis-agent-mcp-1",
+			RuleID:      policy.RuleAgentSecRemoteTransport,
+			File:        ".mcp.json",
+		},
+		{
+			Fingerprint: "latis-hard-sg-1",
+			RuleID:      policy.RuleHardeningAccess,
+			File:        "infra/sg.tf",
+		},
+	}, "nsa-hybrid-2026", "1111aaaa", time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC))
+
+	// 2. Manual assertion metadata & persistence:
+	if err := ledger.UpsertFinding(policy.AuditFindingRecord{
+		Fingerprint:       "latis-manual-1",
+		RuleID:            policy.RuleTLSKEX,
+		File:              "nginx/edge.conf",
+		Status:            model.AuditConfirmed,
+		EvidenceSource:    model.EvidenceRuntime,
+		ManualAssertion:   true,
+		Reason:            "operator manually asserted runtime config",
+		EvidenceCommitSHA: "deadbeef1234",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if gotManual := ledger.ManualAssertions(); gotManual != 1 {
+		t.Fatalf("ManualAssertions() = %d, want 1", gotManual)
+	}
+	sum := ledger.Summarize(dir)
+	if sum.TotalFiles != 3 || sum.CleanFiles != 1 || sum.SkippableFiles != 1 {
+		t.Fatalf("expected only pkg/clean.go counted as clean/skippable (excluding .mcp.json and infra/sg.tf), got %+v", sum)
+	}
+	if sum.ManualAssertions != 1 {
+		t.Fatalf("Summarize ManualAssertions = %d, want 1", sum.ManualAssertions)
+	}
+
+	if err := ledger.Save(dir); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	reloaded, err := policy.LoadAuditState(dir)
+	if err != nil {
+		t.Fatalf("LoadAuditState: %v", err)
+	}
+	rec, ok := reloaded.LookupFinding("latis-manual-1")
+	if !ok || !rec.ManualAssertion || rec.Origin != "manual" || rec.EvidenceCommitSHA != "deadbeef1234" {
+		t.Fatalf("unexpected reloaded manual finding record: %+v (ok=%v)", rec, ok)
+	}
+
+	f := model.Finding{Fingerprint: "latis-manual-1", File: "nginx/edge.conf"}
+	reloaded.ApplyFindingState(&f)
+	if !f.ManualAssertion || f.Origin != "manual" || f.EvidenceCommitSHA != "deadbeef1234" ||
+		f.AuditStatus != model.AuditConfirmed || f.EvidenceSource != model.EvidenceRuntime {
+		t.Fatalf("ApplyFindingState did not propagate manual assertion provenance: %+v", f)
+	}
+
+	// Static rescan must preserve ManualAssertion/Origin/EvidenceCommitSHA even on needs_validation/static entries.
+	if err := reloaded.UpsertFinding(policy.AuditFindingRecord{
+		Fingerprint:       "latis-manual-static-1",
+		RuleID:            policy.RuleTLSKEX,
+		File:              "nginx/edge.conf",
+		Status:            model.AuditNeedsValidation,
+		EvidenceSource:    model.EvidenceStatic,
+		ManualAssertion:   true,
+		Origin:            "manual",
+		EvidenceCommitSHA: "cafebabe9999",
+		Reason:            "manual review pending",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reloaded.RecordFindings([]model.Finding{{
+		Fingerprint:    "latis-manual-static-1",
+		RuleID:         policy.RuleTLSKEX,
+		File:           "nginx/edge.conf",
+		AuditStatus:    model.AuditNeedsValidation,
+		EvidenceSource: model.EvidenceStatic,
+	}}, "nsa-hybrid-2026+pqc", "newcommit0000", time.Now().UTC())
+	ms, ok := reloaded.LookupFinding("latis-manual-static-1")
+	if !ok || !ms.ManualAssertion || ms.Origin != "manual" || ms.EvidenceCommitSHA != "cafebabe9999" || ms.Reason != "manual review pending" {
+		t.Fatalf("static RecordFindings clobbered manual needs_validation/static entry: ok=%v rec=%+v", ok, ms)
+	}
+}

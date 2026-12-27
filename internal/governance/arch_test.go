@@ -108,7 +108,7 @@ var packageDAGRules = map[string]packageLayerRule{
 		allowedInternal: strSet("internal/model", "internal/policy"),
 	},
 	"internal/scanner": {
-		allowedInternal:           strSet("internal/agentpolicy", "internal/model", "internal/policy"),
+		allowedInternal:           strSet("internal/agentpolicy", "internal/gitutil", "internal/model", "internal/policy"),
 		allowPermissiveThirdParty: true,
 	},
 	"internal/verify": {

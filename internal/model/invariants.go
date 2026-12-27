@@ -46,14 +46,22 @@ func (s EvidenceSource) IsValid() bool {
 	}
 }
 
-// IsValid reports whether p is a defined Posture enum value.
-func (p Posture) IsValid() bool {
+// IsCryptoPosture reports whether p is one of the four cryptographic PQC readiness postures
+// valid on inventoried CBOM Asset records.
+func (p Posture) IsCryptoPosture() bool {
 	switch p {
 	case PosturePQCReady, PostureStopgap, PostureQuantumSafe, PostureQuantumVulnerable:
 		return true
+	case PostureNonCompliant:
+		return false
 	default:
 		return false
 	}
+}
+
+// IsValid reports whether p is a defined Posture enum value.
+func (p Posture) IsValid() bool {
+	return p.IsCryptoPosture() || p == PostureNonCompliant
 }
 
 // IsValid reports whether s is a defined Severity enum value.
@@ -154,7 +162,7 @@ func (a Asset) ValidateInvariants() error {
 	if a.Line < 0 {
 		return fmt.Errorf("asset invariant violated (%s): negative line %d", a.BomRef, a.Line)
 	}
-	if !a.Posture.IsValid() {
+	if !a.Posture.IsCryptoPosture() {
 		return fmt.Errorf("asset invariant violated (%s): invalid posture %q", a.BomRef, a.Posture)
 	}
 	if a.NISTQuantumLevel < 0 || a.NISTQuantumLevel > 5 {
@@ -171,7 +179,7 @@ func (r *ScanResult) ValidateInvariants() error {
 	if r.Pack != "" && !r.Pack.IsValid() {
 		return fmt.Errorf("scan result invariant violated: invalid pack %q", r.Pack)
 	}
-	if r.FilesScanned < 0 || r.CertsInspected < 0 || r.ExemptedCount < 0 || r.TestSuppressed < 0 || r.FeedbackMuted < 0 || r.AuditSkipped < 0 || r.SizeSkipped < 0 || r.NonRegularSkipped < 0 || r.ParseErrors < 0 {
+	if r.FilesScanned < 0 || r.CertsInspected < 0 || r.ExemptedCount < 0 || r.TestSuppressed < 0 || r.FeedbackMuted < 0 || r.ExpiredWaivers < 0 || r.AuditSkipped < 0 || r.SizeSkipped < 0 || r.NonRegularSkipped < 0 || r.ParseErrors < 0 {
 		return errors.New("scan result invariant violated: negative counter")
 	}
 	if (r.SizeSkipped == 0 && len(r.SizeSkippedFiles) > 0) || len(r.SizeSkippedFiles) > r.SizeSkipped || len(r.SizeSkippedFiles) > MaxDisclosedPaths {

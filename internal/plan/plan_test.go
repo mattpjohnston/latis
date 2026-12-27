@@ -471,8 +471,8 @@ func TestBuildAgentSecWave1ClassificationAndMarkdown(t *testing.T) {
 		t.Fatalf("unexpected w1-agent-sec verify cmds under PackAll: %v", allPlan.Steps[0].VerifyCmds)
 	}
 	allMD := plan.RenderMarkdown(allPlan)
-	if !strings.Contains(allMD, "# Latis PQC & Hardening Remediation Plan") {
-		t.Fatalf("expected existing PackAll title preserved:\n%s", allMD)
+	if !strings.Contains(allMD, "# Latis Security Remediation Plan") {
+		t.Fatalf("expected Latis Security PackAll title:\n%s", allMD)
 	}
 }
 

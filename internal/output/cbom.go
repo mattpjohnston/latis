@@ -130,6 +130,9 @@ func RenderCBOM(res *model.ScanResult, toolVersion string) ([]byte, error) {
 		if a.Line > 0 {
 			props = append(props, cbomProperty{Name: "latis:line", Value: fmt.Sprintf("%d", a.Line)})
 		}
+		if a.IsTest {
+			props = append(props, cbomProperty{Name: "latis:is_test", Value: "true"})
+		}
 
 		comps = append(comps, cbomComponent{
 			Type:             "cryptographic-asset",

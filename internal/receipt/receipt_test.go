@@ -1319,8 +1319,8 @@ func TestEvaluateScopeCompleteness(t *testing.T) {
 
 		// Missing manifest required check.
 		rMissingCheck := makeValidSealedReceipt(t)
-		if status, _ := receipt.EvaluateScopeCompleteness(rMissingCheck, baseManifest); status != receipt.ScopeNarrowed {
-			t.Errorf("missing manifest required check: got %q, want narrowed", status)
+		if status, _ := receipt.EvaluateScopeCompleteness(rMissingCheck, baseManifest); status != receipt.ScopeManifestUnmet {
+			t.Errorf("missing manifest required check: got %q, want manifest_unmet", status)
 		}
 
 		// Unsatisfied manifest required check.
@@ -1332,8 +1332,8 @@ func TestEvaluateScopeCompleteness(t *testing.T) {
 			ReasonCode:     model.ReasonExecDisabled,
 			EvidenceMethod: model.MethodWorkingDirCommand,
 		})
-		if status, _ := receipt.EvaluateScopeCompleteness(rFailedCheck, baseManifest); status != receipt.ScopeNarrowed {
-			t.Errorf("unsatisfied manifest required check: got %q, want narrowed", status)
+		if status, _ := receipt.EvaluateScopeCompleteness(rFailedCheck, baseManifest); status != receipt.ScopeManifestUnmet {
+			t.Errorf("unsatisfied manifest required check: got %q, want manifest_unmet", status)
 		}
 
 		// Missing manifest required obligation.
@@ -1343,33 +1343,33 @@ func TestEvaluateScopeCompleteness(t *testing.T) {
 			Schema:              receipt.ManifestSchemaVersion,
 			RequiredObligations: []string{"proof_1a"},
 		}
-		if status, _ := receipt.EvaluateScopeCompleteness(rMissingOb, obManifest); status != receipt.ScopeNarrowed {
-			t.Errorf("missing required obligation: got %q, want narrowed", status)
+		if status, _ := receipt.EvaluateScopeCompleteness(rMissingOb, obManifest); status != receipt.ScopeManifestUnmet {
+			t.Errorf("missing required obligation: got %q, want manifest_unmet", status)
 		}
 
 		// Unsatisfied manifest required obligation (outcome, provenance, or incomplete coverage).
 		rFailedOb := makeValidSealedReceipt(t)
 		rFailedOb.Obligations[0].Outcome = model.OutcomeUnknown
-		if status, _ := receipt.EvaluateScopeCompleteness(rFailedOb, obManifest); status != receipt.ScopeNarrowed {
-			t.Errorf("unsatisfied required obligation: got %q, want narrowed", status)
+		if status, _ := receipt.EvaluateScopeCompleteness(rFailedOb, obManifest); status != receipt.ScopeManifestUnmet {
+			t.Errorf("unsatisfied required obligation: got %q, want manifest_unmet", status)
 		}
 
 		rAssertedOb := makeValidSealedReceipt(t)
 		rAssertedOb.Obligations[0].ProvenanceClass = model.ProvenanceAsserted
-		if status, _ := receipt.EvaluateScopeCompleteness(rAssertedOb, obManifest); status != receipt.ScopeNarrowed {
-			t.Errorf("asserted provenance required obligation: got %q, want narrowed", status)
+		if status, _ := receipt.EvaluateScopeCompleteness(rAssertedOb, obManifest); status != receipt.ScopeManifestUnmet {
+			t.Errorf("asserted provenance required obligation: got %q, want manifest_unmet", status)
 		}
 
 		rObservedOb := makeValidSealedReceipt(t)
 		rObservedOb.Obligations[0].ProvenanceClass = model.ProvenanceObserved
-		if status, _ := receipt.EvaluateScopeCompleteness(rObservedOb, obManifest); status != receipt.ScopeNarrowed {
-			t.Errorf("observed provenance required obligation: got %q, want narrowed", status)
+		if status, _ := receipt.EvaluateScopeCompleteness(rObservedOb, obManifest); status != receipt.ScopeManifestUnmet {
+			t.Errorf("observed provenance required obligation: got %q, want manifest_unmet", status)
 		}
 
 		rIncompleteCovOb := makeValidSealedReceipt(t)
 		rIncompleteCovOb.Obligations[0].Coverage.CompleteForScope = false
-		if status, _ := receipt.EvaluateScopeCompleteness(rIncompleteCovOb, obManifest); status != receipt.ScopeNarrowed {
-			t.Errorf("incomplete coverage required obligation: got %q, want narrowed", status)
+		if status, _ := receipt.EvaluateScopeCompleteness(rIncompleteCovOb, obManifest); status != receipt.ScopeManifestUnmet {
+			t.Errorf("incomplete coverage required obligation: got %q, want manifest_unmet", status)
 		}
 
 		// Empty manifest.Pack is unconstrained; non-empty manifest.Pack rejects empty/invalid receipt pack.
@@ -1380,27 +1380,27 @@ func TestEvaluateScopeCompleteness(t *testing.T) {
 		}
 		rEmptyPack := makeValidSealedReceipt(t)
 		rEmptyPack.Pack = ""
-		if status, _ := receipt.EvaluateScopeCompleteness(rEmptyPack, &receipt.RequiredManifest{Schema: receipt.ManifestSchemaVersion, Pack: model.PackPQC}); status != receipt.ScopeNarrowed {
-			t.Errorf("empty receipt pack against pqc manifest: got %q, want narrowed", status)
+		if status, _ := receipt.EvaluateScopeCompleteness(rEmptyPack, &receipt.RequiredManifest{Schema: receipt.ManifestSchemaVersion, Pack: model.PackPQC}); status != receipt.ScopeManifestUnmet {
+			t.Errorf("empty receipt pack against pqc manifest: got %q, want manifest_unmet", status)
 		}
 
 		// Policy mismatch and pack mismatch.
 		rWrongPolicy := makeValidSealedReceipt(t)
 		rWrongPolicy.Policy = "strict"
-		if status, _ := receipt.EvaluateScopeCompleteness(rWrongPolicy, &receipt.RequiredManifest{Schema: receipt.ManifestSchemaVersion, Policy: "nist-2030"}); status != receipt.ScopeNarrowed {
-			t.Errorf("policy mismatch: got %q, want narrowed", status)
+		if status, _ := receipt.EvaluateScopeCompleteness(rWrongPolicy, &receipt.RequiredManifest{Schema: receipt.ManifestSchemaVersion, Policy: "nist-2030"}); status != receipt.ScopeManifestUnmet {
+			t.Errorf("policy mismatch: got %q, want manifest_unmet", status)
 		}
 		rWrongPack := makeValidSealedReceipt(t)
 		rWrongPack.Pack = model.PackPQC
-		if status, _ := receipt.EvaluateScopeCompleteness(rWrongPack, &receipt.RequiredManifest{Schema: receipt.ManifestSchemaVersion, Pack: model.PackAll}); status != receipt.ScopeNarrowed {
-			t.Errorf("pack mismatch: got %q, want narrowed", status)
+		if status, _ := receipt.EvaluateScopeCompleteness(rWrongPack, &receipt.RequiredManifest{Schema: receipt.ManifestSchemaVersion, Pack: model.PackAll}); status != receipt.ScopeManifestUnmet {
+			t.Errorf("pack mismatch: got %q, want manifest_unmet", status)
 		}
 
-		// ScopeOverridden alone (with targets intact) is rejected unless AllowScopeOverride is true.
+		// ScopeOverridden alone (with targets intact) returns ScopeOverridden unless AllowScopeOverride is true.
 		rOverriddenFlag := makeValidSealedReceipt(t)
 		rOverriddenFlag.ScopeOverridden = true
-		if status, _ := receipt.EvaluateScopeCompleteness(rOverriddenFlag, nil); status != receipt.ScopeNarrowed {
-			t.Errorf("scope_overridden flag without allowance: got %q, want narrowed", status)
+		if status, _ := receipt.EvaluateScopeCompleteness(rOverriddenFlag, nil); status != receipt.ScopeOverridden {
+			t.Errorf("scope_overridden flag without allowance: got %q, want overridden", status)
 		}
 
 		// Missing ApprovedTarget alone (even with ScopeOverridden=false) is rejected unless AllowScopeOverride is true.
@@ -1569,6 +1569,14 @@ func TestEvaluateAcceptance(t *testing.T) {
 				adjust: func(in *receipt.AcceptanceInput) { in.ScopeCompleteness = receipt.ScopeNarrowed },
 			},
 			{
+				name:   "scope_overridden",
+				adjust: func(in *receipt.AcceptanceInput) { in.ScopeCompleteness = receipt.ScopeOverridden },
+			},
+			{
+				name:   "scope_manifest_unmet",
+				adjust: func(in *receipt.AcceptanceInput) { in.ScopeCompleteness = receipt.ScopeManifestUnmet },
+			},
+			{
 				name:   "scope_not_checked",
 				adjust: func(in *receipt.AcceptanceInput) { in.ScopeCompleteness = receipt.ScopeNotChecked },
 			},
@@ -1691,12 +1699,63 @@ func TestRenderVerifyText(t *testing.T) {
 		"Freshness warning:  receipt older than 30 days\n",
 		"Spec drift:\n",
 		"obligation_deleted [formal/obligations.tsv proof_1a]: formal obligation removed\n",
-		"Reasons:\n",
-		"  - receipt_id mismatch\n",
 	} {
 		if !strings.Contains(gotRejected, want) {
 			t.Errorf("RenderVerifyText(rejected) missing %q in:\n%s", want, gotRejected)
 		}
+	}
+	if strings.Contains(gotRejected, "Reasons:\n") {
+		t.Errorf("RenderVerifyText(rejected) should not duplicate single-entry Limiting reason in Reasons:\n%s", gotRejected)
+	}
+
+	multiReason := &receipt.VerifyResult{
+		ReceiptID:         "sha256:" + strings.Repeat("1", 64),
+		StepID:            "w1-agent-sec",
+		Policy:            "nsa-hybrid-2026",
+		Pack:              model.PackAgentSec,
+		BaseSHA:           strings.Repeat("a", 40),
+		HeadCommitSHA:     strings.Repeat("b", 40),
+		HeadTreeSHA:       strings.Repeat("c", 40),
+		CurrentHeadSHA:    strings.Repeat("d", 40),
+		Integrity:         receipt.IntegrityValid,
+		GitBinding:        receipt.GitBindingValid,
+		Replay:            receipt.ReplayEnvironmentalSkipped,
+		ScopeCompleteness: receipt.ScopeComplete,
+		TrustedProducer:   receipt.ProducerNotEstablished,
+		ChangeAccepted:    false,
+		SkippedChecks:     []string{"latis-verify-sshd"},
+		Obligations: []receipt.ObligationSummary{
+			{
+				ID:           "agent.policy.non_expansion",
+				Outcome:      model.OutcomeProven,
+				EvidenceKind: model.EvidenceReplayableObligation,
+				Enforcement:  "evaluated",
+			},
+		},
+		Reasons: []string{"independent replay or verified trusted producer is required for acceptance", "environmental checks skipped", "environmental checks skipped"},
+	}
+	gotMulti := receipt.RenderVerifyText(multiReason)
+	for _, want := range []string{
+		"Receipt ID:         sha256:" + strings.Repeat("1", 64) + "\n",
+		"Step:               w1-agent-sec\n",
+		"Policy / Pack:      nsa-hybrid-2026 / agent-sec\n",
+		"Base SHA:           " + strings.Repeat("a", 40) + "\n",
+		"Head commit SHA:    " + strings.Repeat("b", 40) + "\n",
+		"Head tree SHA:      " + strings.Repeat("c", 40) + "\n",
+		"Current HEAD SHA:   " + strings.Repeat("d", 40) + " (differs from receipt commit " + strings.Repeat("b", 12) + "; verification covers the receipt commit, not current checkout)\n",
+		"Obligations:\n",
+		"  - agent.policy.non_expansion: proven (replayable_obligation) [enforcement: evaluated]\n",
+		"Skipped checks:     latis-verify-sshd\n",
+		"Reasons:\n",
+		"  - environmental checks skipped\n",
+		"Next:               re-run with --allow-exec in an authorized environment to replay skipped environmental check(s): latis-verify-sshd\n",
+	} {
+		if !strings.Contains(gotMulti, want) {
+			t.Errorf("RenderVerifyText(multiReason) missing %q in:\n%s", want, gotMulti)
+		}
+	}
+	if strings.Count(gotMulti, "  - environmental checks skipped\n") != 1 {
+		t.Errorf("RenderVerifyText(multiReason) did not deduplicate repeated reasons:\n%s", gotMulti)
 	}
 
 	passiveUnreplayed := &receipt.VerifyResult{
@@ -1710,6 +1769,9 @@ func TestRenderVerifyText(t *testing.T) {
 	gotPassive := receipt.RenderVerifyText(passiveUnreplayed)
 	if !strings.HasPrefix(gotPassive, "Change accepted:    no\nLimiting reason:    replay not_performed\n") {
 		t.Errorf("RenderVerifyText(passiveUnreplayed) should derive limiting reason from failing axis, got:\n%s", gotPassive)
+	}
+	if !strings.Contains(gotPassive, "Next:               re-run with --repo <dir> --replay --require-verified to independently verify this receipt\n") {
+		t.Errorf("RenderVerifyText(passiveUnreplayed) missing replay Next hint:\n%s", gotPassive)
 	}
 
 	if gotNil := receipt.RenderVerifyText(nil); !strings.HasPrefix(gotNil, "Change accepted:    no\n") {
@@ -1826,13 +1888,13 @@ func TestEvaluateScopeCompletenessDisambiguatedMultiCommandChecks(t *testing.T) 
 			EvidenceMethod: model.MethodWorkingDirCommand,
 		},
 	)
-	if st, _ := receipt.EvaluateScopeCompleteness(rOneFailed, manifest); st != receipt.ScopeNarrowed {
-		t.Fatalf("expected ScopeNarrowed when one disambiguated check fails, got %q", st)
+	if st, _ := receipt.EvaluateScopeCompleteness(rOneFailed, manifest); st != receipt.ScopeManifestUnmet {
+		t.Fatalf("expected ScopeManifestUnmet when one disambiguated check fails, got %q", st)
 	}
 
 	rMissing := makeValidSealedReceipt(t)
-	if st, _ := receipt.EvaluateScopeCompleteness(rMissing, manifest); st != receipt.ScopeNarrowed {
-		t.Fatalf("expected ScopeNarrowed when no build-test check exists, got %q", st)
+	if st, _ := receipt.EvaluateScopeCompleteness(rMissing, manifest); st != receipt.ScopeManifestUnmet {
+		t.Fatalf("expected ScopeManifestUnmet when no build-test check exists, got %q", st)
 	}
 }
 
@@ -2046,8 +2108,8 @@ func TestProofObligationEvidenceKindsAcceptanceAndScope(t *testing.T) {
 			if err := receipt.NormalizeAndSeal(in.Receipt); err != nil {
 				t.Fatalf("NormalizeAndSeal incomplete: %v", err)
 			}
-			if st, _ := receipt.EvaluateScopeCompleteness(in.Receipt, manifest); st != receipt.ScopeNarrowed {
-				t.Fatalf("expected ScopeNarrowed for incomplete %s obligation, got %q", kind, st)
+			if st, _ := receipt.EvaluateScopeCompleteness(in.Receipt, manifest); st != receipt.ScopeManifestUnmet {
+				t.Fatalf("expected ScopeManifestUnmet for incomplete %s obligation, got %q", kind, st)
 			}
 			if resInc := receipt.EvaluateAcceptance(in); resInc.ChangeAccepted {
 				t.Fatalf("expected rejection for incomplete %s obligation", kind)
@@ -2126,8 +2188,8 @@ func TestProofObligationEvidenceKindsAcceptanceAndScope(t *testing.T) {
 					Schema:              receipt.ManifestSchemaVersion,
 					RequiredObligations: []string{tc.ob.ID},
 				}
-				if st, _ := receipt.EvaluateScopeCompleteness(in.Receipt, manifest); st != receipt.ScopeNarrowed {
-					t.Fatalf("expected ScopeNarrowed for spoofed obligation %s, got %q", tc.name, st)
+				if st, _ := receipt.EvaluateScopeCompleteness(in.Receipt, manifest); st != receipt.ScopeManifestUnmet {
+					t.Fatalf("expected ScopeManifestUnmet for spoofed obligation %s, got %q", tc.name, st)
 				}
 				if res := receipt.EvaluateAcceptance(in); res.ChangeAccepted {
 					t.Fatalf("expected EvaluateAcceptance to reject spoofed obligation %s", tc.name)
@@ -2154,4 +2216,71 @@ func TestProofObligationEvidenceKindsAcceptanceAndScope(t *testing.T) {
 			t.Fatalf("expected EvaluateAcceptance to reject LRATExternal=true, got %+v", res)
 		}
 	})
+}
+
+func TestParseReceiptDistinguishesWrongKindJSONDocuments(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		payload  string
+		wantHint string
+	}{
+		{
+			name:     "plan_report",
+			payload:  `{"base_branch":"main","total_steps":1,"steps":[]}`,
+			wantHint: "remediation plan report",
+		},
+		{
+			name:     "scan_report",
+			payload:  `{"repo":".","files_scanned":3,"findings":[],"assets":[]}`,
+			wantHint: "scan or probe report",
+		},
+		{
+			name:     "diff_gate_report",
+			payload:  `{"gate_status":"PASS","regressions":[],"compat_issues":[]}`,
+			wantHint: "diff gate report",
+		},
+		{
+			name:     "verify_step_report",
+			payload:  `{"schema_version":"latis-verify-step/v1","verdict":"passed","checks":[]}`,
+			wantHint: "verify-step report",
+		},
+		{
+			name:     "migration_report",
+			payload:  `{"runner":"dry-run","max_retries":2,"steps":[]}`,
+			wantHint: "migration report",
+		},
+		{
+			name:     "required_manifest",
+			payload:  `{"schema":"latis-required-checks/v1","required_checks":["latis-diff"]}`,
+			wantHint: "required-checks manifest",
+		},
+		{
+			name:     "agent_policy",
+			payload:  `{"schema":"latis-agent-policy/v1","read_only":true}`,
+			wantHint: "agent policy document",
+		},
+		{
+			name:     "cyclonedx_cbom",
+			payload:  `{"bomFormat":"CycloneDX","specVersion":"1.7"}`,
+			wantHint: "CycloneDX CBOM report",
+		},
+		{
+			name:     "sarif_report",
+			payload:  `{"version":"2.1.0","runs":[]}`,
+			wantHint: "SARIF report",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := receipt.ParseReceipt([]byte(tc.payload))
+			if err == nil {
+				t.Fatalf("ParseReceipt(%s) unexpectedly succeeded", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantHint) {
+				t.Fatalf("ParseReceipt(%s) error = %q, want hint %q", tc.name, err.Error(), tc.wantHint)
+			}
+		})
+	}
 }

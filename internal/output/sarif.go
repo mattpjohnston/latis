@@ -14,8 +14,23 @@ type sarifLog struct {
 }
 
 type sarifRun struct {
-	Tool    sarifTool     `json:"tool"`
-	Results []sarifResult `json:"results"`
+	Tool       sarifTool           `json:"tool"`
+	Results    []sarifResult       `json:"results"`
+	Properties *sarifRunProperties `json:"properties,omitempty"`
+}
+
+type sarifRunProperties struct {
+	CommitSHA        string `json:"commit_sha,omitempty"`
+	BaseSHA          string `json:"base_sha,omitempty"`
+	WorkingTreeDirty bool   `json:"working_tree_dirty,omitempty"`
+}
+
+// SARIFOptions configures rule-pack selection and optional revision metadata for SARIF 2.1.0 output.
+type SARIFOptions struct {
+	Pack             model.PackID
+	CommitSHA        string
+	BaseSHA          string
+	WorkingTreeDirty bool
 }
 
 type sarifTool struct {
@@ -79,6 +94,14 @@ func RenderSARIF(findings []model.Finding, toolVersion string) ([]byte, error) {
 // RenderSARIFForPack emits valid SARIF 2.1.0 JSON declaring all rules in pack
 // (defaulting empty pack to PackPQC) plus any rules explicitly referenced by findings.
 func RenderSARIFForPack(findings []model.Finding, toolVersion string, pack model.PackID) ([]byte, error) {
+	return RenderSARIFWithOptions(findings, toolVersion, SARIFOptions{Pack: pack})
+}
+
+// RenderSARIFWithOptions emits valid SARIF 2.1.0 JSON declaring all rules in opts.Pack
+// plus any rules referenced by findings, attaching run.properties revision metadata
+// only when opts.CommitSHA is non-empty.
+func RenderSARIFWithOptions(findings []model.Finding, toolVersion string, opts SARIFOptions) ([]byte, error) {
+	pack := opts.Pack
 	if pack == "" {
 		pack = model.PackPQC
 	}
@@ -136,20 +159,29 @@ func RenderSARIFForPack(findings []model.Finding, toolVersion string, pack model
 		})
 	}
 
+	run := sarifRun{
+		Tool: sarifTool{
+			Driver: sarifDriver{
+				Name:           "latis",
+				Version:        toolVersion,
+				InformationURI: "https://github.com/mattpjohnston/latis",
+				Rules:          rules,
+			},
+		},
+		Results: results,
+	}
+	if opts.CommitSHA != "" {
+		run.Properties = &sarifRunProperties{
+			CommitSHA:        opts.CommitSHA,
+			BaseSHA:          opts.BaseSHA,
+			WorkingTreeDirty: opts.WorkingTreeDirty,
+		}
+	}
+
 	doc := sarifLog{
 		Schema:  "https://json.schemastore.org/sarif-2.1.0.json",
 		Version: "2.1.0",
-		Runs: []sarifRun{{
-			Tool: sarifTool{
-				Driver: sarifDriver{
-					Name:           "latis",
-					Version:        toolVersion,
-					InformationURI: "https://github.com/mattpjohnston/latis",
-					Rules:          rules,
-				},
-			},
-			Results: results,
-		}},
+		Runs:    []sarifRun{run},
 	}
 
 	b, err := json.MarshalIndent(doc, "", "  ")

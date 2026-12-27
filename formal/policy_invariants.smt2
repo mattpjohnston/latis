@@ -2672,6 +2672,8 @@
 (declare-datatype ReceiptScope (
   (rs_complete)
   (rs_narrowed)
+  (rs_overridden)
+  (rs_manifest_unmet)
   (rs_not_checked)
 ))
 
@@ -2808,6 +2810,12 @@
   (not (receipt_change_accepted
     ri_valid rp_verified rv_passed true rgb_valid rs_complete true true
     rr_mismatch false false rprod_verified))
+  (not (receipt_change_accepted
+    ri_valid rp_verified rv_passed true rgb_valid rs_overridden true true
+    rr_matched true false rprod_verified))
+  (not (receipt_change_accepted
+    ri_valid rp_verified rv_passed true rgb_valid rs_manifest_unmet true true
+    rr_matched true false rprod_verified))
   (spec_antidrift_ok
     true true true true true true true
     rpol_nsa_hybrid_2026 rpol_cnsa_2_0
@@ -2875,8 +2883,11 @@
     ; 3. Non-passing verdicts NEVER yield acceptance.
     (=> (or (= verdict rv_failed) (= verdict rv_review_required))
         (not accepted))
-    ; 4. Narrowed or unchecked scope NEVER yields acceptance.
-    (=> (or (= scope rs_narrowed) (= scope rs_not_checked))
+    ; 4. Incomplete scope (narrowed, overridden, manifest_unmet, or unchecked) NEVER yields acceptance.
+    (=> (or (= scope rs_narrowed)
+            (= scope rs_overridden)
+            (= scope rs_manifest_unmet)
+            (= scope rs_not_checked))
         (not accepted))
     ; 5. Invalid integrity, invalid git binding, spec drift, bad challenger,
     ;    or unsatisfied checks/obligations NEVER yield acceptance.

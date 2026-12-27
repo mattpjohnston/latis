@@ -244,7 +244,7 @@ func TestPresentationContinuityAndNarrowWidths(t *testing.T) {
 	}
 	longText := output.RenderDiffText(longDiff)
 	wrappedLong := wrapToWidth(longText, 60)
-	if !utf8.ValidString(wrappedLong) || !strings.Contains(wrappedLong, "Latis PQC & hardening gate: FAIL (1 regression)") {
+	if !utf8.ValidString(wrappedLong) || !strings.Contains(wrappedLong, "Latis Security gate: FAIL (1 regression)") {
 		t.Fatalf("long/multibyte diff failed 60-col wrap check:\n%s", wrappedLong)
 	}
 }
@@ -464,7 +464,7 @@ func TestPresentationPacksCleanCompatAndEmptyFingerprint(t *testing.T) {
 	}
 	allPR := output.RenderPRMarkdown(allDiff)
 	assertNoEmptyCodeSpan(t, "pack all PR", allPR)
-	if !strings.Contains(allPR, "<!-- latis-pqc-gate -->") || !strings.Contains(allPR, "### Latis PQC & hardening gate: FAIL (1 regression)") {
+	if !strings.Contains(allPR, "<!-- latis-pqc-gate -->") || !strings.Contains(allPR, "### Latis Security gate: FAIL (1 regression)") {
 		t.Fatalf("unexpected pack-all PR header:\n%s", allPR)
 	}
 	if !strings.Contains(allPR, "`latis plan . --pack all --markdown plan.md`") {
@@ -782,5 +782,267 @@ func TestPresentationEscapesANSIControlCodesAndDisclosesCoverageGaps(t *testing.
 	}
 	if strings.Contains(sizePRMD, "|Kind|Rule|Location|Finding|") {
 		t.Fatalf("oversized-only RenderPRMarkdown should omit empty findings table:\n%s", sizePRMD)
+	}
+}
+
+func TestPresentationAgentPolicyVerificationOutcomesAndGuidance(t *testing.T) {
+	t.Parallel()
+
+	t.Run("proven_policy_comparison_renders_evaluated_enforcement_and_digests", func(t *testing.T) {
+		provenDiff := &model.DiffResult{
+			Repo:         "acme/agent-repo",
+			Policy:       string(policy.ProfileNSAHybrid2026),
+			Pack:         model.PackAgentSec,
+			Range:        "main..narrow",
+			GateStatus:   model.GatePass,
+			Decision:     model.GatePass,
+			ChangedFiles: []string{".latis/agent-policy.json"},
+			ElapsedMS:    1.5,
+			AgentPolicyDiff: &model.AgentPolicyDiffSummary{
+				Outcome:    model.OutcomeProven,
+				Summary:    "head policy satisfies non-expansion relative to base policy (H ⊆ B)",
+				BaseDigest: "sha256:base1111",
+				HeadDigest: "sha256:head2222",
+			},
+		}
+		text := output.RenderDiffText(provenDiff)
+		pr := output.RenderPRMarkdown(provenDiff)
+		assertNoEmptyCodeSpan(t, "proven diff text", text)
+		assertNoEmptyCodeSpan(t, "proven PR markdown", pr)
+
+		for _, want := range []string{
+			"Agent policy verification",
+			"outcome: proven",
+			"enforcement: evaluated",
+			"base_digest: sha256:base1111",
+			"head_digest: sha256:head2222",
+			"head policy satisfies non-expansion",
+		} {
+			if !strings.Contains(text, want) {
+				t.Errorf("RenderDiffText(proven) missing %q:\n%s", want, text)
+			}
+			if !strings.Contains(strings.ReplaceAll(pr, "`", ""), want) {
+				t.Errorf("RenderPRMarkdown(proven) missing %q:\n%s", want, pr)
+			}
+		}
+	})
+
+	t.Run("pure_policy_expansion_leads_with_counterexample_and_suppresses_plan_and_waiver_footers", func(t *testing.T) {
+		expandDiff := &model.DiffResult{
+			Repo:         "acme/agent-repo",
+			Policy:       string(policy.ProfileNSAHybrid2026),
+			Pack:         model.PackAgentSec,
+			Range:        "main..expand",
+			GateStatus:   model.GateFail,
+			Decision:     model.GateFail,
+			ChangedFiles: []string{".latis/agent-policy.json"},
+			ElapsedMS:    2.0,
+			AgentPolicyDiff: &model.AgentPolicyDiffSummary{
+				Outcome:    model.OutcomeDisproven,
+				ReasonCode: model.ReasonCounterexampleFound,
+				Summary:    `head write_globs expands write scope for "edit_file" to path "ops/deploy.sh" outside base write_globs`,
+				BaseDigest: "sha256:base1111",
+				HeadDigest: "sha256:head3333",
+				Counterexample: &model.Counterexample{
+					ObligationID: "agent.policy.non_expansion",
+					Summary:      `head write_globs expands write scope for "edit_file" to path "ops/deploy.sh"`,
+					Input: map[string]any{
+						"tool": "edit_file",
+						"path": "ops/deploy.sh",
+					},
+					BaseResult:              "deny",
+					HeadResult:              "allow",
+					ReproducibleInEvaluator: true,
+				},
+			},
+			Regressions: []model.Finding{
+				{
+					Fingerprint: "latis-gate-expanded",
+					RuleID:      policy.RuleGateAgentSecRegression,
+					File:        ".latis/agent-policy.json",
+					Line:        1,
+					Message:     `Agent execution policy .latis/agent-policy.json expanded permitted actions: head write_globs expands write scope for "edit_file" to path "ops/deploy.sh"`,
+					Remediation: "Revert the policy expansion so every action allowed by head .latis/agent-policy.json is already allowed by base (H ⊆ B).",
+					Severity:    model.SeverityError,
+				},
+			},
+		}
+		text := output.RenderDiffText(expandDiff)
+		pr := output.RenderPRMarkdown(expandDiff)
+		assertNoEmptyCodeSpan(t, "disproven diff text", text)
+		assertNoEmptyCodeSpan(t, "disproven PR markdown", pr)
+		assertTableRowsMaxWidth(t, "disproven PR markdown", pr, 80)
+
+		for _, want := range []string{
+			"Agent policy verification",
+			"outcome: disproven",
+			"reason_code: counterexample_found",
+			"enforcement: evaluated",
+			"tool: edit_file",
+			"path: ops/deploy.sh",
+			"deny -> allow",
+			"reproducible: true",
+			"narrow write_globs",
+			"latis diff",
+			"--range main..expand --pack agent-sec",
+		} {
+			if !strings.Contains(text, want) {
+				t.Errorf("RenderDiffText(disproven) missing %q:\n%s", want, text)
+			}
+			if !strings.Contains(strings.ReplaceAll(pr, "`", ""), want) {
+				t.Errorf("RenderPRMarkdown(disproven) missing %q:\n%s", want, pr)
+			}
+		}
+
+		// Counterexample section must appear BEFORE the regressions listing.
+		if strings.Index(text, "Agent policy verification:") > strings.Index(text, "Regressions:") {
+			t.Errorf("RenderDiffText should lead with Agent policy verification before Regressions:\n%s", text)
+		}
+		if strings.Index(pr, "#### Agent policy verification") > strings.Index(pr, "#### Regressions") {
+			t.Errorf("RenderPRMarkdown should lead with Agent policy verification before Regressions:\n%s", pr)
+		}
+
+		// Pure policy expansion has zero static scan findings to plan or waive.
+		for _, unwanted := range []string{"latis plan", "Waivers:", "Eligible waivers"} {
+			if strings.Contains(text, unwanted) {
+				t.Errorf("RenderDiffText(pure expansion) must suppress %q:\n%s", unwanted, text)
+			}
+			if strings.Contains(pr, unwanted) {
+				t.Errorf("RenderPRMarkdown(pure expansion) must suppress %q:\n%s", unwanted, pr)
+			}
+		}
+
+		// Non-path counterexample (path == "") must never emit empty Markdown code spans.
+		noPathDiff := *expandDiff
+		ceCopy := *expandDiff.AgentPolicyDiff.Counterexample
+		ceCopy.Input = map[string]any{"tool": "shell_exec", "path": ""}
+		apdCopy := *expandDiff.AgentPolicyDiff
+		apdCopy.Counterexample = &ceCopy
+		noPathDiff.AgentPolicyDiff = &apdCopy
+		assertNoEmptyCodeSpan(t, "disproven empty-path PR markdown", output.RenderPRMarkdown(&noPathDiff))
+	})
+
+	t.Run("unknown_malformed_base_repair_distinguished_from_regression_with_manual_merge_guidance", func(t *testing.T) {
+		unknownDiff := &model.DiffResult{
+			Repo:         "acme/agent-repo",
+			Policy:       string(policy.ProfileNSAHybrid2026),
+			Pack:         model.PackAgentSec,
+			Range:        "main..repair-policy",
+			GateStatus:   model.GateFail,
+			Decision:     model.GateFail,
+			ChangedFiles: []string{".latis/agent-policy.json"},
+			ElapsedMS:    1.1,
+			AgentPolicyDiff: &model.AgentPolicyDiffSummary{
+				Outcome:    model.OutcomeUnknown,
+				ReasonCode: model.ReasonIncompleteInputs,
+				Summary:    "base .latis/agent-policy.json fails strict validation; non-expansion cannot be proven: unsupported schema",
+				HeadDigest: "sha256:validhead9999",
+			},
+			Regressions: []model.Finding{
+				{
+					Fingerprint: "latis-0123456789abcdef",
+					RuleID:      policy.RuleGateAgentSecRegression,
+					File:        ".latis/agent-policy.json",
+					Line:        1,
+					Message:     "base .latis/agent-policy.json fails strict validation; non-expansion cannot be proven: unsupported schema",
+					Remediation: "Repair the base branch .latis/agent-policy.json before evaluating non-expansion diffs.",
+					Severity:    model.SeverityError,
+				},
+			},
+		}
+		text := output.RenderDiffText(unknownDiff)
+		pr := output.RenderPRMarkdown(unknownDiff)
+		assertNoEmptyCodeSpan(t, "unknown diff text", text)
+		assertNoEmptyCodeSpan(t, "unknown PR markdown", pr)
+		assertTableRowsMaxWidth(t, "unknown PR markdown", pr, 80)
+
+		if strings.Contains(text, "FAIL (1 regression)") || strings.Contains(pr, "FAIL (1 regression)") {
+			t.Fatalf("unknown malformed-base repair must not collapse into FAIL (1 regression):\ntext:\n%s\npr:\n%s", text, pr)
+		}
+		if strings.Contains(text, "enforcement: evaluated") || strings.Contains(pr, "enforcement:") {
+			t.Fatalf("incomplete unknown comparison must not claim completed static enforcement: evaluated:\ntext:\n%s\npr:\n%s", text, pr)
+		}
+		for _, want := range []string{
+			"agent policy verification unknown",
+			"human review required",
+			"outcome: unknown",
+			"reason_code: incomplete_inputs",
+			"head_digest: sha256:validhead9999",
+			"manual merge",
+		} {
+			if !strings.Contains(strings.ToLower(text), strings.ToLower(want)) {
+				t.Errorf("RenderDiffText(unknown) missing %q:\n%s", want, text)
+			}
+			if !strings.Contains(strings.ToLower(strings.ReplaceAll(pr, "`", "")), strings.ToLower(want)) {
+				t.Errorf("RenderPRMarkdown(unknown) missing %q:\n%s", want, pr)
+			}
+		}
+		for _, unwanted := range []string{"latis plan", "Waivers:", "Eligible waivers"} {
+			if strings.Contains(text, unwanted) || strings.Contains(pr, unwanted) {
+				t.Errorf("unknown-only diff must suppress %q", unwanted)
+			}
+		}
+	})
+}
+
+func TestPresentationManualAssertionsExpiredWaiversAndDirtyCheckout(t *testing.T) {
+	t.Parallel()
+
+	commitSHA := "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+	originSHA := "1111222233334444555566667777888899990000"
+	scan := &model.ScanResult{
+		Repo:             "acme/edge",
+		Policy:           string(policy.ProfileNSAHybrid2026),
+		Pack:             model.PackAll,
+		CommitSHA:        commitSHA,
+		WorkingTreeDirty: true,
+		FilesScanned:     6,
+		ExpiredWaivers:   1,
+		ElapsedMS:        3.2,
+		ActiveFindings: []model.Finding{
+			{
+				Fingerprint:       "latis-manual-1111",
+				RuleID:            policy.RuleSSHKEX,
+				File:              "etc/ssh/sshd_config",
+				Line:              4,
+				Message:           "Classical-only SSH KEX",
+				Severity:          model.SeverityError,
+				AuditStatus:       model.AuditConfirmed,
+				EvidenceSource:    model.EvidenceHuman,
+				ManualAssertion:   true,
+				Origin:            "manual",
+				EvidenceCommitSHA: originSHA,
+				ExpiredWaiverDate: "2026-01-15",
+			},
+		},
+	}
+
+	scanText := output.RenderScanText(scan)
+	assertNoEmptyCodeSpan(t, "dirty manual expired scanText", scanText)
+	for _, want := range []string{
+		"Revision: " + commitSHA + " (working tree dirty)",
+		"1 expired waiver",
+		"Evidence: confirmed (human) (manual assertion) @ " + originSHA,
+		"Waiver expired: 2026-01-15",
+	} {
+		if !strings.Contains(scanText, want) {
+			t.Errorf("RenderScanText missing %q:\n%s", want, scanText)
+		}
+	}
+
+	builtPlan := plan.Build(scan, "main")
+	if !builtPlan.WorkingTreeDirty {
+		t.Fatal("expected plan.Build to propagate WorkingTreeDirty=true")
+	}
+	planMD := plan.RenderMarkdown(builtPlan)
+	assertNoEmptyCodeSpan(t, "dirty manual planMD", planMD)
+	for _, want := range []string{
+		"# Latis Security Remediation Plan",
+		"- Revision: `" + commitSHA + "` (working tree dirty)",
+		"Evidence: confirmed (human) (manual assertion) @ " + originSHA,
+	} {
+		if !strings.Contains(planMD, want) {
+			t.Errorf("plan.RenderMarkdown missing %q:\n%s", want, planMD)
+		}
 	}
 }

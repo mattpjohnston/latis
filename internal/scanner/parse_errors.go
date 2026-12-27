@@ -12,6 +12,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	"github.com/mattpjohnston/latis/internal/agentpolicy"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
 )
@@ -170,11 +171,33 @@ func emitOpenAPIParseErrorFinding(relPath string, parseErr error, exempts *fileE
 		Message:     fmt.Sprintf("OpenAPI specification %s failed strict JSON/YAML parsing and could not be statically verified: %s", relPath, detail),
 		Remediation: "Fix syntax errors in the OpenAPI JSON/YAML specification so authentication, transport, and schema constraints can be statically verified.",
 		Severity:    model.SeverityError,
-		Posture:     model.PostureQuantumVulnerable,
+		Posture:     model.PostureNonCompliant,
 		Exempted:    exempt,
 		ExemptNote:  exemptNote,
 		IsTest:      isTest,
 	})
+}
+
+func agentSecPolicyInvalidRemediation(relPath string) string {
+	norm := normalizeAgentSecRelPath(relPath)
+	safePath := sanitizeFindingText(norm)
+	lower := strings.ToLower(norm)
+	switch {
+	case norm == agentpolicy.DefaultRelPath:
+		return "Fix .latis/agent-policy.json to satisfy latis-agent-policy/v1 strict schema validation (no duplicate/unknown keys, known tools, valid write_globs)."
+	case isMCPConfigPath(norm):
+		return fmt.Sprintf("Fix JSON/JSONC syntax in MCP configuration %s so server transport, credentials, and sandbox scopes can be statically verified.", safePath)
+	case isClaudeSettingsPath(norm):
+		return fmt.Sprintf("Fix JSON/JSONC syntax in Claude settings %s so permissions, sandbox settings, and MCP servers can be statically verified.", safePath)
+	case isCodexConfigPath(norm):
+		return fmt.Sprintf("Fix TOML syntax in Codex configuration %s so approval policy, sandbox mode, and MCP server definitions can be statically verified.", safePath)
+	case lower == ".gitlab-ci.yml" || lower == ".gitlab-ci.yaml":
+		return fmt.Sprintf("Fix YAML syntax in GitLab CI configuration %s so coding-agent job triggers, permissions, and secret exposures can be statically verified.", safePath)
+	case isCIWorkflowPath(norm):
+		return fmt.Sprintf("Fix YAML syntax in GitHub Actions workflow %s so trigger events, GITHUB_TOKEN permissions, and secret references can be statically verified.", safePath)
+	default:
+		return fmt.Sprintf("Fix syntax or schema errors in agent configuration %s so security boundaries can be statically verified.", safePath)
+	}
 }
 
 func (e *agentSecEmitter) scanCIWorkflowFile(norm string, data []byte) {

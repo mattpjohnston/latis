@@ -46,34 +46,40 @@ func sortAndDedupFindingRefs(refs []receipt.FindingRef) []receipt.FindingRef {
 		return nil
 	}
 	type findingRefKey struct {
-		occ  string
-		fp   model.Fingerprint
-		rule model.RuleID
-		sev  model.Severity
-		msg  string
-		file string
-		line int
+		occ    string
+		fp     model.Fingerprint
+		rule   model.RuleID
+		sev    model.Severity
+		msg    string
+		file   string
+		line   int
+		audit  model.AuditStatus
+		source model.EvidenceSource
 	}
 	seen := make(map[findingRefKey]bool, len(refs))
 	out := make([]receipt.FindingRef, 0, len(refs))
 	for _, ref := range refs {
 		norm := receipt.FindingRef{
-			OccurrenceID: ref.OccurrenceID,
-			Fingerprint:  ref.Fingerprint,
-			RuleID:       ref.RuleID,
-			Severity:     ref.Severity,
-			Message:      ref.Message,
-			File:         filepath.ToSlash(ref.File),
-			Line:         ref.Line,
+			OccurrenceID:   ref.OccurrenceID,
+			Fingerprint:    ref.Fingerprint,
+			RuleID:         ref.RuleID,
+			Severity:       ref.Severity,
+			Message:        ref.Message,
+			File:           filepath.ToSlash(ref.File),
+			Line:           ref.Line,
+			AuditStatus:    ref.AuditStatus,
+			EvidenceSource: ref.EvidenceSource,
 		}
 		key := findingRefKey{
-			occ:  norm.OccurrenceID,
-			fp:   norm.Fingerprint,
-			rule: norm.RuleID,
-			sev:  norm.Severity,
-			msg:  norm.Message,
-			file: norm.File,
-			line: norm.Line,
+			occ:    norm.OccurrenceID,
+			fp:     norm.Fingerprint,
+			rule:   norm.RuleID,
+			sev:    norm.Severity,
+			msg:    norm.Message,
+			file:   norm.File,
+			line:   norm.Line,
+			audit:  norm.AuditStatus,
+			source: norm.EvidenceSource,
 		}
 		if seen[key] {
 			continue
@@ -100,6 +106,12 @@ func sortAndDedupFindingRefs(refs []receipt.FindingRef) []receipt.FindingRef {
 		if out[i].Message != out[j].Message {
 			return out[i].Message < out[j].Message
 		}
+		if out[i].AuditStatus != out[j].AuditStatus {
+			return out[i].AuditStatus < out[j].AuditStatus
+		}
+		if out[i].EvidenceSource != out[j].EvidenceSource {
+			return out[i].EvidenceSource < out[j].EvidenceSource
+		}
 		return out[i].OccurrenceID < out[j].OccurrenceID
 	})
 	return out
@@ -112,13 +124,15 @@ func toFindingRefs(findings []model.Finding) []receipt.FindingRef {
 	refs := make([]receipt.FindingRef, len(findings))
 	for i, f := range findings {
 		refs[i] = receipt.FindingRef{
-			OccurrenceID: f.OccurrenceID,
-			Fingerprint:  f.Fingerprint,
-			RuleID:       f.RuleID,
-			Severity:     f.Severity,
-			Message:      f.Message,
-			File:         filepath.ToSlash(f.File),
-			Line:         f.Line,
+			OccurrenceID:   f.OccurrenceID,
+			Fingerprint:    f.Fingerprint,
+			RuleID:         f.RuleID,
+			Severity:       f.Severity,
+			Message:        f.Message,
+			File:           filepath.ToSlash(f.File),
+			Line:           f.Line,
+			AuditStatus:    f.AuditStatus,
+			EvidenceSource: f.EvidenceSource,
 		}
 	}
 	return sortAndDedupFindingRefs(refs)
@@ -131,13 +145,15 @@ func fromFindingRefs(refs []receipt.FindingRef) []model.Finding {
 	out := make([]model.Finding, len(refs))
 	for i, ref := range refs {
 		out[i] = model.Finding{
-			OccurrenceID: ref.OccurrenceID,
-			Fingerprint:  ref.Fingerprint,
-			RuleID:       ref.RuleID,
-			Severity:     ref.Severity,
-			Message:      ref.Message,
-			File:         filepath.ToSlash(ref.File),
-			Line:         ref.Line,
+			OccurrenceID:   ref.OccurrenceID,
+			Fingerprint:    ref.Fingerprint,
+			RuleID:         ref.RuleID,
+			Severity:       ref.Severity,
+			Message:        ref.Message,
+			File:           filepath.ToSlash(ref.File),
+			Line:           ref.Line,
+			AuditStatus:    ref.AuditStatus,
+			EvidenceSource: ref.EvidenceSource,
 		}
 	}
 	return out
@@ -221,7 +237,10 @@ func readBoundedRegularFile(rawPath string, maxBytes int64) ([]byte, error) {
 func loadRequiredManifestFile(path string) (*receipt.RequiredManifest, string, error) {
 	data, err := readBoundedRegularFile(path, receipt.MaxManifestBytes)
 	if err != nil {
-		return nil, "", fmt.Errorf("read required manifest %q: %w", path, err)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, "", fmt.Errorf("read required manifest %s: %w", path, os.ErrNotExist)
+		}
+		return nil, "", fmt.Errorf("read required manifest %s: %w", path, err)
 	}
 	manifest, err := receipt.ParseRequiredManifest(data)
 	if err != nil {
@@ -393,6 +412,7 @@ func buildObligationsFromChecks(checks []CheckResult, policyDigest, latisVersion
 			Method:           model.MethodSymbolicContainment,
 			Outcome:          outcome,
 			ReasonCode:       chk.ReasonCode,
+			Enforcement:      chk.Enforcement,
 			Scope:            agentPolicyObligationScope,
 			PolicyDigest:     policyDigest,
 			SemanticsDigest:  receipt.SHA256Digest([]byte(agentPolicyObligationScope)),
@@ -426,11 +446,22 @@ func normalizeObligationsForCompare(items []receipt.ObligationEntry) []receipt.O
 }
 
 func compareReplayObligations(want, got []receipt.ObligationEntry) (bool, string) {
-	wantBytes, wantErr := receipt.CanonicalJSON(normalizeObligationsForCompare(want))
+	normWant := normalizeObligationsForCompare(want)
+	normGot := normalizeObligationsForCompare(got)
+	// Legacy latis-receipt/v1 receipts written before enforcement was recorded omit
+	// the field; tolerate empty want.Enforcement while rejecting any non-empty mismatch.
+	if len(normWant) == len(normGot) {
+		for i := range normWant {
+			if normWant[i].ID == normGot[i].ID && normWant[i].Enforcement == "" {
+				normGot[i].Enforcement = ""
+			}
+		}
+	}
+	wantBytes, wantErr := receipt.CanonicalJSON(normWant)
 	if wantErr != nil {
 		return false, fmt.Sprintf("canonicalize receipt obligations: %v", wantErr)
 	}
-	gotBytes, gotErr := receipt.CanonicalJSON(normalizeObligationsForCompare(got))
+	gotBytes, gotErr := receipt.CanonicalJSON(normGot)
 	if gotErr != nil {
 		return false, fmt.Sprintf("canonicalize replayed obligations: %v", gotErr)
 	}
@@ -790,6 +821,67 @@ func verifyGitBindings(ctx context.Context, absRepo string, r *receipt.Receipt) 
 	return receipt.GitBindingValid, nil
 }
 
+const worktreeAddRetryBackoff = 50 * time.Millisecond
+
+func isTransientWorktreeCommonDirError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "worktrees") && strings.Contains(msg, "commondir")
+}
+
+func retryTransientWorktreeAdd(ctx context.Context, backoff time.Duration, addFn func() error, cleanupFn func()) error {
+	err := addFn()
+	if err == nil || !isTransientWorktreeCommonDirError(err) {
+		return err
+	}
+	if cleanupFn != nil {
+		cleanupFn()
+	}
+	if backoff > 0 {
+		timer := time.NewTimer(backoff)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		}
+	}
+	return addFn()
+}
+
+func gitAddDetachedWorktreeWithRetry(ctx context.Context, absRepo, wtDir, commitSHA string) error {
+	return retryTransientWorktreeAdd(
+		ctx,
+		worktreeAddRetryBackoff,
+		func() error {
+			_, wtErr := runGit(ctx, absRepo, "worktree", "add", "--detach", wtDir, commitSHA)
+			return wtErr
+		},
+		func() {
+			gitRemoveWorktree(context.Background(), absRepo, wtDir)
+			_ = os.RemoveAll(wtDir)
+		},
+	)
+}
+
+func collectEnvironmentalCheckNames(entries []receipt.CheckEntry, challengerOnly bool) []string {
+	var names []string
+	for _, c := range entries {
+		if challengerOnly {
+			if c.EvidenceMethod == model.MethodAdversarialChallenger {
+				names = append(names, c.Name)
+			}
+			continue
+		}
+		if c.Environmental || isEnvironmentalEvidenceMethod(c.EvidenceMethod) {
+			names = append(names, c.Name)
+		}
+	}
+	return sortedUniqueStrings(names)
+}
+
 func replayReceiptChecks(
 	ctx context.Context,
 	absRepo string,
@@ -797,33 +889,33 @@ func replayReceiptChecks(
 	explicitManifest *receipt.RequiredManifest,
 	allowExec bool,
 	now time.Time,
-) (replayStatus receipt.ReplayStatus, detMatched bool, freshnessWarning string, reasons []string, err error) {
+) (replayStatus receipt.ReplayStatus, detMatched bool, freshnessWarning string, skippedChecks, reasons []string, err error) {
 	pol, polErr := policy.Default(r.Policy)
 	if polErr != nil {
-		return receipt.ReplayMismatch, false, "", []string{fmt.Sprintf("replay policy %q invalid: %v", r.Policy, polErr)}, nil
+		return receipt.ReplayMismatch, false, "", nil, []string{fmt.Sprintf("replay policy %q invalid: %v", r.Policy, polErr)}, nil
 	}
 	pol.Pack = r.Pack
 	if localDigest := pol.CanonicalDigest(); localDigest != r.PolicyDigest {
-		return receipt.ReplayMismatch, false, "", []string{fmt.Sprintf("replay policy_digest mismatch: local %s != receipt %s", localDigest, r.PolicyDigest)}, nil
+		return receipt.ReplayMismatch, false, "", nil, []string{fmt.Sprintf("replay policy_digest mismatch: local %s != receipt %s", localDigest, r.PolicyDigest)}, nil
 	}
 
 	evalTS, tsErr := time.Parse(time.RFC3339Nano, r.EvaluationTimestamp)
 	if tsErr != nil {
-		return receipt.ReplayMismatch, false, "", []string{fmt.Sprintf("parse evaluation_timestamp %q: %v", r.EvaluationTimestamp, tsErr)}, nil
+		return receipt.ReplayMismatch, false, "", nil, []string{fmt.Sprintf("parse evaluation_timestamp %q: %v", r.EvaluationTimestamp, tsErr)}, nil
 	}
 	evalTS = evalTS.UTC()
 
 	wtParent, mkErr := os.MkdirTemp("", "latis-receipt-replay-*")
 	if mkErr != nil {
-		return receipt.ReplayNotPerformed, false, "", nil, fmt.Errorf("create replay temp worktree dir: %w", mkErr)
+		return receipt.ReplayNotPerformed, false, "", nil, nil, fmt.Errorf("create replay temp worktree dir: %w", mkErr)
 	}
 	wtDir := filepath.Join(wtParent, "checkout")
 	defer func() {
 		gitRemoveWorktree(context.Background(), absRepo, wtDir)
 		_ = os.RemoveAll(wtParent)
 	}()
-	if _, wtErr := runGit(ctx, absRepo, "worktree", "add", "--detach", wtDir, r.HeadCommitSHA); wtErr != nil {
-		return receipt.ReplayNotPerformed, false, "", nil, fmt.Errorf("checkout replay worktree at %s: %w", gitutil.ShortSHA(r.HeadCommitSHA), wtErr)
+	if wtErr := gitAddDetachedWorktreeWithRetry(ctx, absRepo, wtDir, r.HeadCommitSHA); wtErr != nil {
+		return receipt.ReplayNotPerformed, false, "", nil, nil, fmt.Errorf("checkout replay worktree at %s: %w", gitutil.ShortSHA(r.HeadCommitSHA), wtErr)
 	}
 
 	wantStepDigest, stepDigestErr := computeStepDigest(
@@ -836,10 +928,10 @@ func replayReceiptChecks(
 		r.StepFindings,
 	)
 	if stepDigestErr != nil {
-		return receipt.ReplayMismatch, false, "", []string{fmt.Sprintf("compute replay step_digest: %v", stepDigestErr)}, nil
+		return receipt.ReplayMismatch, false, "", nil, []string{fmt.Sprintf("compute replay step_digest: %v", stepDigestErr)}, nil
 	}
 	if r.StepDigest == "" || r.StepDigest != wantStepDigest {
-		return receipt.ReplayMismatch, false, "", []string{fmt.Sprintf("replay step_digest mismatch: computed %s != receipt %s", wantStepDigest, r.StepDigest)}, nil
+		return receipt.ReplayMismatch, false, "", nil, []string{fmt.Sprintf("replay step_digest mismatch: computed %s != receipt %s", wantStepDigest, r.StepDigest)}, nil
 	}
 
 	stepID := r.StepID
@@ -901,7 +993,7 @@ func replayReceiptChecks(
 
 	if r.ProofConfig != nil {
 		if allowExec && r.ProofConfig.LRATExternal {
-			return receipt.ReplayMismatch, false, "", []string{"external LRAT files cannot satisfy git-bound receipt replay"}, nil
+			return receipt.ReplayMismatch, false, "", nil, []string{"external LRAT files cannot satisfy git-bound receipt replay"}, nil
 		}
 		if len(r.ProofConfig.LeanApprovedAxioms) > 0 {
 			defaultAxioms := make(map[string]bool)
@@ -910,7 +1002,7 @@ func replayReceiptChecks(
 			}
 			for _, ax := range r.ProofConfig.LeanApprovedAxioms {
 				if !defaultAxioms[ax] {
-					return receipt.ReplayMismatch, false, "", []string{
+					return receipt.ReplayMismatch, false, "", nil, []string{
 						fmt.Sprintf("receipt proof_config.lean_approved_axioms includes non-default axiom %q which is not authorized for replay", ax),
 					}, nil
 				}
@@ -1022,10 +1114,12 @@ func replayReceiptChecks(
 	case r.ExecutionContext.HasEnvironmentalChecks && !allowExec:
 		replayStatus = receipt.ReplayEnvironmentalSkipped
 		detMatched = true
+		skippedChecks = collectEnvironmentalCheckNames(r.Checks, false)
 	case allowExec && hasChallengerCheck:
 		if slices.Equal(wantNonChallenger, gotAll) && allObligationsEqual {
 			replayStatus = receipt.ReplayEnvironmentalSkipped
 			detMatched = true
+			skippedChecks = collectEnvironmentalCheckNames(r.Checks, true)
 			reasons = append(reasons, "challenger review check is not re-executed during replay")
 		} else {
 			replayStatus = receipt.ReplayMismatch
@@ -1056,7 +1150,7 @@ func replayReceiptChecks(
 		detMatched = true
 	}
 
-	return replayStatus, detMatched, freshnessWarning, reasons, nil
+	return replayStatus, detMatched, freshnessWarning, skippedChecks, reasons, nil
 }
 
 func splitReplayObligations(items []receipt.ObligationEntry) (det, nonChallenger []receipt.ObligationEntry, anyEnv bool) {
@@ -1086,7 +1180,32 @@ func invalidParseVerifyResult(reason string) *receipt.VerifyResult {
 		TrustedProducer:   receipt.ProducerNotEstablished,
 		ChangeAccepted:    false,
 		Reasons:           []string{reason},
+		ParseError:        reason,
 	}
+}
+
+func scopeStatusSeverity(s receipt.ScopeStatus) int {
+	switch s {
+	case receipt.ScopeComplete:
+		return 0
+	case receipt.ScopeNotChecked:
+		return 1
+	case receipt.ScopeManifestUnmet:
+		return 2
+	case receipt.ScopeOverridden:
+		return 3
+	case receipt.ScopeNarrowed:
+		return 4
+	default:
+		return 4
+	}
+}
+
+func worstScopeStatus(a, b receipt.ScopeStatus) receipt.ScopeStatus {
+	if scopeStatusSeverity(b) > scopeStatusSeverity(a) {
+		return b
+	}
+	return a
 }
 
 // VerifyReceipt validates a receipt's canonical integrity, optional git commit/tree binding,
@@ -1119,12 +1238,21 @@ func VerifyReceipt(ctx context.Context, opts ReceiptVerifyOptions) (*receipt.Ver
 
 	raw, readErr := readBoundedRegularFile(opts.ReceiptPath, receipt.MaxReceiptBytes)
 	if readErr != nil {
-		return nil, fmt.Errorf("read receipt %q: %w", opts.ReceiptPath, readErr)
+		if errors.Is(readErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("read receipt %s: %w", opts.ReceiptPath, os.ErrNotExist)
+		}
+		return nil, fmt.Errorf("read receipt %s: %w", opts.ReceiptPath, readErr)
 	}
 
 	r, parseErr := receipt.ParseReceipt(raw)
 	if parseErr != nil {
-		return invalidParseVerifyResult(parseErr.Error()), nil
+		msg := parseErr.Error()
+		if trimmed, ok := strings.CutPrefix(msg, "parse receipt: "); ok {
+			msg = fmt.Sprintf("parse receipt %s: %s", opts.ReceiptPath, trimmed)
+		} else if trimmed, ok := strings.CutPrefix(msg, "validate receipt: "); ok {
+			msg = fmt.Sprintf("validate receipt %s: %s", opts.ReceiptPath, trimmed)
+		}
+		return invalidParseVerifyResult(msg), nil
 	}
 
 	integrityStatus, integrityReasons := receipt.VerifyIntegrity(r)
@@ -1139,6 +1267,8 @@ func VerifyReceipt(ctx context.Context, opts ReceiptVerifyOptions) (*receipt.Ver
 	var baseManifestDigest string
 	var specDrift []receipt.SpecDriftViolation
 	var freshnessWarning string
+	var currentHeadSHA string
+	var skippedChecks []string
 
 	nowFn := opts.Now
 	if nowFn == nil {
@@ -1151,9 +1281,7 @@ func VerifyReceipt(ctx context.Context, opts ReceiptVerifyOptions) (*receipt.Ver
 		var scopeReasons []string
 		checkOne := func(label string, m *receipt.RequiredManifest) {
 			st, rs := receipt.EvaluateScopeCompleteness(r, m)
-			if st != receipt.ScopeComplete {
-				status = st
-			}
+			status = worstScopeStatus(status, st)
 			for _, reason := range rs {
 				if label != "" {
 					scopeReasons = append(scopeReasons, fmt.Sprintf("%s: %s", label, reason))
@@ -1174,10 +1302,10 @@ func VerifyReceipt(ctx context.Context, opts ReceiptVerifyOptions) (*receipt.Ver
 		}
 		if r.RequiredManifestDigest != "" {
 			if strings.TrimSpace(opts.RepoRoot) == "" && explicitManifest == nil {
-				status = receipt.ScopeNotChecked
+				status = worstScopeStatus(status, receipt.ScopeNotChecked)
 				scopeReasons = append(scopeReasons, "cannot verify receipt required_manifest_digest without --repo or --required-manifest")
 			} else if r.RequiredManifestDigest != baseManifestDigest && r.RequiredManifestDigest != explicitManifestDigest {
-				status = receipt.ScopeNarrowed
+				status = worstScopeStatus(status, receipt.ScopeManifestUnmet)
 				scopeReasons = append(scopeReasons, fmt.Sprintf("receipt required_manifest_digest %s does not match base or explicit manifest digest", r.RequiredManifestDigest))
 			}
 		}
@@ -1188,6 +1316,9 @@ func VerifyReceipt(ctx context.Context, opts ReceiptVerifyOptions) (*receipt.Ver
 		absRepo, absErr := filepath.Abs(opts.RepoRoot)
 		if absErr != nil {
 			return nil, fmt.Errorf("resolve repo root %q: %w", opts.RepoRoot, absErr)
+		}
+		if headSHA, headErr := gitRevParse(ctx, absRepo, "HEAD^{commit}"); headErr == nil {
+			currentHeadSHA = headSHA
 		}
 
 		var gitReasons []string
@@ -1209,7 +1340,7 @@ func VerifyReceipt(ctx context.Context, opts ReceiptVerifyOptions) (*receipt.Ver
 			if driftErr != nil {
 				return nil, fmt.Errorf("evaluate spec anti-drift: %w", driftErr)
 			}
-			if baseRaw, present, readErr := readGitRegularBlob(ctx, absRepo, r.BaseSHA, receipt.DefaultManifestRelPath); readErr == nil && present {
+			if baseRaw, present, blobErr := readGitRegularBlob(ctx, absRepo, r.BaseSHA, receipt.DefaultManifestRelPath); blobErr == nil && present {
 				baseManifestDigest = receipt.SHA256Digest(baseRaw)
 			}
 
@@ -1220,7 +1351,7 @@ func VerifyReceipt(ctx context.Context, opts ReceiptVerifyOptions) (*receipt.Ver
 			if opts.Replay {
 				var replayReasons []string
 				var replayErr error
-				replayStatus, detReplayMatched, freshnessWarning, replayReasons, replayErr = replayReceiptChecks(ctx, absRepo, r, explicitManifest, opts.AllowExec, now)
+				replayStatus, detReplayMatched, freshnessWarning, skippedChecks, replayReasons, replayErr = replayReceiptChecks(ctx, absRepo, r, explicitManifest, opts.AllowExec, now)
 				if replayErr != nil {
 					return nil, replayErr
 				}
@@ -1250,6 +1381,8 @@ func VerifyReceipt(ctx context.Context, opts ReceiptVerifyOptions) (*receipt.Ver
 		ScopeCompleteness:          scopeStatus,
 		TrustedProducer:            producer,
 		AllowEnvironmentalSkip:     allowEnvSkip,
+		CurrentHeadSHA:             currentHeadSHA,
+		SkippedChecks:              skippedChecks,
 		SpecDrift:                  specDrift,
 		FreshnessWarning:           freshnessWarning,
 		Reasons:                    reasons,

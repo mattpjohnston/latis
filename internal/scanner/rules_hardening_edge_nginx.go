@@ -557,7 +557,7 @@ func scanNginxEdgeHardening(relPath string, rootDirs crossplane.Directives, pars
 					Message:     fmt.Sprintf("Public Nginx %s lacks effective rate-limiting or WAF enforcement (`limit_req` / `limit_conn` / `modsecurity on`)", label),
 					Remediation: "Define a `limit_req_zone` in `http {}` and enforce active `limit_req zone=<name> burst=<n> nodelay;` (without `limit_req_dry_run on;`) across all reachable public `server`/`location` blocks (or configure `modsecurity on;` with `modsecurity_rules_file` / enforcing `SecRuleEngine On` rules).",
 					Severity:    model.SeverityError,
-					Posture:     model.PostureQuantumVulnerable,
+					Posture:     model.PostureNonCompliant,
 					Exempted:    exempt,
 					ExemptNote:  exemptNote,
 					IsTest:      isTest,

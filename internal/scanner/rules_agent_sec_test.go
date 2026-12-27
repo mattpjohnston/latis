@@ -912,3 +912,80 @@ func TestAgentSecPackAllAuditScopeInvalidatesLegacyPlusAll(t *testing.T) {
 		t.Fatalf("expected LATIS-AGENT-001 finding on .mcp.json despite legacy +all audit-state, got %+v", res.ActiveFindings)
 	}
 }
+
+func TestAgentSecParseErrorRemediationMatchesFailingFile(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name           string
+		path           string
+		content        string
+		wantSubstrings []string
+		forbid         string
+	}{
+		{
+			name:           "agent_policy_json",
+			path:           agentpolicy.DefaultRelPath,
+			content:        `{"schema":"wrong"}`,
+			wantSubstrings: []string{".latis/agent-policy.json", "latis-agent-policy/v1"},
+		},
+		{
+			name:           "mcp_json",
+			path:           ".mcp.json",
+			content:        `{"mcpServers": {`,
+			wantSubstrings: []string{"MCP configuration", ".mcp.json", "JSON/JSONC"},
+			forbid:         "agent-policy.json",
+		},
+		{
+			name:           "claude_settings_json",
+			path:           ".claude/settings.json",
+			content:        `{"permissions": [}`,
+			wantSubstrings: []string{"Claude settings", ".claude/settings.json", "JSON/JSONC"},
+			forbid:         "agent-policy.json",
+		},
+		{
+			name:           "codex_config_toml",
+			path:           ".codex/config.toml",
+			content:        "[unclosed\n",
+			wantSubstrings: []string{"Codex configuration", ".codex/config.toml", "TOML"},
+			forbid:         "agent-policy.json",
+		},
+		{
+			name:           "github_actions_workflow",
+			path:           ".github/workflows/ci-agent.yml",
+			content:        "on: pull_request_target\njobs: [unclosed\n",
+			wantSubstrings: []string{"GitHub Actions workflow", ".github/workflows/ci-agent.yml", "YAML"},
+			forbid:         "agent-policy.json",
+		},
+		{
+			name:           "gitlab_ci_workflow",
+			path:           ".gitlab-ci.yml",
+			content:        "agent_job:\n  script: [unclosed\n",
+			wantSubstrings: []string{"GitLab CI configuration", ".gitlab-ci.yml", "YAML"},
+			forbid:         "agent-policy.json",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, res := scanAgentSecSingle(t, tc.path, tc.content)
+			got := matchingAgentSecFindings(res.ActiveFindings, policy.RuleAgentSecPolicyInvalid)
+			if len(got) != 1 {
+				t.Fatalf("expected 1 LATIS-AGENT-006 finding for %s, got %+v", tc.path, res.ActiveFindings)
+			}
+			f := got[0]
+			if f.Posture != model.PostureNonCompliant {
+				t.Fatalf("Posture = %q, want %q", f.Posture, model.PostureNonCompliant)
+			}
+			for _, sub := range tc.wantSubstrings {
+				if !strings.Contains(f.Remediation, sub) {
+					t.Errorf("Remediation %q missing expected %q", f.Remediation, sub)
+				}
+			}
+			if tc.forbid != "" && strings.Contains(f.Remediation, tc.forbid) {
+				t.Errorf("Remediation %q unexpectedly referenced %q for %s", f.Remediation, tc.forbid, tc.path)
+			}
+		})
+	}
+}
