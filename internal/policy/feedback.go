@@ -252,6 +252,26 @@ func (l *FeedbackLedger) Lookup(fingerprint model.Fingerprint, now time.Time) (F
 	return FeedbackEntry{}, false
 }
 
+// LookupExpiredWaiver reports whether fingerprint had a muting waiver
+// (false_positive or technically_correct_but_unimportant) whose expires_at
+// timestamp is strictly before now, returning its recorded ExpiresAt value.
+func (l *FeedbackLedger) LookupExpiredWaiver(fingerprint model.Fingerprint, now time.Time) (string, bool) {
+	if l == nil {
+		return "", false
+	}
+	for _, e := range l.Entries {
+		if e.Fingerprint != fingerprint {
+			continue
+		}
+		if (e.Status == model.FeedbackFalsePos || e.Status == model.FeedbackUnimportant) &&
+			e.hasExpiry && now.After(e.parsedExpiry) {
+			return e.ExpiresAt, true
+		}
+		return "", false
+	}
+	return "", false
+}
+
 func validateAndParseEntry(e *FeedbackEntry) error {
 	if strings.TrimSpace(string(e.Fingerprint)) == "" {
 		return errors.New("fingerprint is required")

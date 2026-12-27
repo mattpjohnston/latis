@@ -37,6 +37,8 @@ const (
 	errCodeInternalError   = "internal_error"
 
 	maxToolArgJSONDepth = 64
+
+	auditEpistemicNote = "audit-state records combine static observations and caller-supplied assertions; they are not independently replayable verification receipts"
 )
 
 type toolError struct {
@@ -99,6 +101,8 @@ func (s *Server) toolDefinitions() []toolDef {
 					"policy":         map[string]any{"type": "string", "description": "Policy profile."},
 					"pack":           map[string]any{"type": "string", "description": "Rule pack: pqc, hardening, agent-sec, or all."},
 					"fail_on_compat": map[string]any{"type": "boolean", "description": "Include compatibility issues as blocking decision reasons (default false)."},
+					"limit":          map[string]any{"type": "integer", "description": "Maximum regressions and compatibility issues returned per page (default 50, max 200)."},
+					"offset":         map[string]any{"type": "integer", "description": "Pagination offset for regressions and compatibility issues."},
 				},
 			},
 		},
@@ -109,9 +113,13 @@ func (s *Server) toolDefinitions() []toolDef {
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"base":   map[string]any{"type": "string", "description": "Base branch or ref (default main)."},
-					"policy": map[string]any{"type": "string", "description": "Policy profile."},
-					"pack":   map[string]any{"type": "string", "description": "Rule pack: pqc, hardening, agent-sec, or all."},
+					"base":             map[string]any{"type": "string", "description": "Base branch or ref (default main)."},
+					"policy":           map[string]any{"type": "string", "description": "Policy profile."},
+					"pack":             map[string]any{"type": "string", "description": "Rule pack: pqc, hardening, agent-sec, or all."},
+					"include_findings": map[string]any{"type": "boolean", "description": "Include per-step finding arrays in steps (default false to keep step summaries compact)."},
+					"step_id":          map[string]any{"type": "string", "description": "Optional step ID filter."},
+					"limit":            map[string]any{"type": "integer", "description": "Maximum remediation steps returned (default 50, max 200)."},
+					"offset":           map[string]any{"type": "integer", "description": "Step pagination offset."},
 				},
 			},
 		},
@@ -720,11 +728,19 @@ func (s *Server) handleScan(ctx context.Context, raw json.RawMessage) (any, erro
 		"files_scanned":   res.FilesScanned,
 		"certs_inspected": res.CertsInspected,
 		"asset_count":     len(res.Assets),
+		"exempted_count":  res.ExemptedCount,
+		"test_suppressed": res.TestSuppressed,
+		"feedback_muted":  res.FeedbackMuted,
+		"audit_skipped":   res.AuditSkipped,
+		"expired_waivers": res.ExpiredWaivers,
 		"total_findings":  total,
 		"offset":          offset,
 		"limit":           limit,
 		"truncated":       end < total,
 		"findings":        findings[offset:end],
+	}
+	if res.WorkingTreeDirty {
+		out["working_tree_dirty"] = true
 	}
 	if res.SizeSkipped > 0 {
 		out["size_skipped"] = res.SizeSkipped
@@ -746,6 +762,8 @@ func (s *Server) handleDiff(ctx context.Context, raw json.RawMessage) (any, erro
 		Policy       string `json:"policy"`
 		Pack         string `json:"pack"`
 		FailOnCompat *bool  `json:"fail_on_compat"`
+		Limit        int    `json:"limit"`
+		Offset       int    `json:"offset"`
 	}
 	if err := decodeToolArgs(raw, &args); err != nil {
 		return nil, err
@@ -776,20 +794,34 @@ func (s *Server) handleDiff(ctx context.Context, raw json.RawMessage) (any, erro
 	if err != nil {
 		return nil, err
 	}
+	offset, limit := paginateBounds(args.Offset, args.Limit)
+	totalReg := len(res.Regressions)
+	totalCompat := len(res.CompatIssues)
+	regStart := min(offset, totalReg)
+	regEnd := min(regStart+limit, totalReg)
+	compatStart := min(offset, totalCompat)
+	compatEnd := min(compatStart+limit, totalCompat)
+	effectiveOffset := min(offset, max(totalReg, totalCompat))
+
 	out := map[string]any{
-		"repo":              res.Repo,
-		"policy":            res.Policy,
-		"pack":              res.Pack,
-		"range":             res.Range,
-		"base_sha":          res.BaseSHA,
-		"head_sha":          res.HeadSHA,
-		"gate_status":       res.GateStatus,
-		"decision":          res.Decision,
-		"blocking_reasons":  res.BlockingReasons,
-		"evaluated_options": res.EvaluatedOptions,
-		"changed_files":     res.ChangedFiles,
-		"regressions":       res.Regressions,
-		"compat_issues":     res.CompatIssues,
+		"repo":                res.Repo,
+		"policy":              res.Policy,
+		"pack":                res.Pack,
+		"range":               res.Range,
+		"base_sha":            res.BaseSHA,
+		"head_sha":            res.HeadSHA,
+		"gate_status":         res.GateStatus,
+		"decision":            res.Decision,
+		"blocking_reasons":    res.BlockingReasons,
+		"evaluated_options":   res.EvaluatedOptions,
+		"changed_files":       res.ChangedFiles,
+		"total_regressions":   totalReg,
+		"total_compat_issues": totalCompat,
+		"offset":              effectiveOffset,
+		"limit":               limit,
+		"truncated":           regEnd < totalReg || compatEnd < totalCompat,
+		"regressions":         res.Regressions[regStart:regEnd],
+		"compat_issues":       res.CompatIssues[compatStart:compatEnd],
 	}
 	if res.SizeSkipped > 0 {
 		out["size_skipped"] = res.SizeSkipped
@@ -805,14 +837,36 @@ func (s *Server) handleDiff(ctx context.Context, raw json.RawMessage) (any, erro
 	return out, nil
 }
 
+type mcpPlanStep struct {
+	ID           string           `json:"id"`
+	Wave         int              `json:"wave"`
+	Scope        plan.Scope       `json:"scope"`
+	Title        string           `json:"title"`
+	Branch       string           `json:"branch,omitempty"`
+	BaseBranch   string           `json:"base_branch,omitempty"`
+	DependsOn    []string         `json:"depends_on"`
+	Files        []string         `json:"files"`
+	Rules        []model.RuleID   `json:"rules"`
+	FindingCount int              `json:"finding_count"`
+	Findings     *[]model.Finding `json:"findings,omitempty"`
+	VerifyCmds   []string         `json:"verify_cmds"`
+}
+
 func (s *Server) handlePlan(ctx context.Context, raw json.RawMessage) (any, error) {
 	var args struct {
-		Base   string `json:"base"`
-		Policy string `json:"policy"`
-		Pack   string `json:"pack"`
+		Base            string `json:"base"`
+		Policy          string `json:"policy"`
+		Pack            string `json:"pack"`
+		IncludeFindings bool   `json:"include_findings"`
+		StepID          string `json:"step_id"`
+		Limit           int    `json:"limit"`
+		Offset          int    `json:"offset"`
 	}
 	if err := decodeToolArgs(raw, &args); err != nil {
 		return nil, err
+	}
+	if args.StepID != "" && strings.TrimSpace(args.StepID) == "" {
+		return nil, newToolError(errCodeInvalidArgument, "step_id must not be whitespace-only")
 	}
 	pol, err := s.resolvePolicy(args.Policy, args.Pack)
 	if err != nil {
@@ -829,7 +883,80 @@ func (s *Server) handlePlan(ctx context.Context, raw json.RawMessage) (any, erro
 	if err != nil {
 		return nil, err
 	}
-	return plan.Build(scanRes, base), nil
+	built := plan.Build(scanRes, base)
+	filteredSteps := built.Steps
+	stepIDFilter := strings.TrimSpace(args.StepID)
+	if stepIDFilter != "" {
+		matched := make([]plan.Step, 0, 1)
+		for _, st := range built.Steps {
+			if st.ID == stepIDFilter {
+				matched = append(matched, st)
+			}
+		}
+		if len(matched) == 0 {
+			return nil, newToolErrorf(errCodeStepNotFound, "step %q not found in remediation plan", stepIDFilter)
+		}
+		filteredSteps = matched
+	}
+	offset, limit := paginateBounds(args.Offset, args.Limit)
+	totalFiltered := len(filteredSteps)
+	if offset > totalFiltered {
+		offset = totalFiltered
+	}
+	end := min(offset+limit, totalFiltered)
+	projected := make([]mcpPlanStep, 0, end-offset)
+	for _, st := range filteredSteps[offset:end] {
+		item := mcpPlanStep{
+			ID:           st.ID,
+			Wave:         st.Wave,
+			Scope:        st.Scope,
+			Title:        st.Title,
+			Branch:       st.Branch,
+			BaseBranch:   st.BaseBranch,
+			DependsOn:    st.DependsOn,
+			Files:        st.Files,
+			Rules:        st.Rules,
+			FindingCount: st.FindingCount,
+			VerifyCmds:   st.VerifyCmds,
+		}
+		if args.IncludeFindings {
+			findingsCopy := st.Findings
+			if findingsCopy == nil {
+				findingsCopy = []model.Finding{}
+			}
+			item.Findings = &findingsCopy
+		}
+		projected = append(projected, item)
+	}
+	out := map[string]any{
+		"repo":             built.Repo,
+		"policy":           built.Policy,
+		"base_branch":      built.BaseBranch,
+		"total_findings":   built.TotalFindings,
+		"total_steps":      built.TotalSteps,
+		"include_findings": args.IncludeFindings,
+		"offset":           offset,
+		"limit":            limit,
+		"truncated":        end < totalFiltered,
+		"steps":            projected,
+	}
+	if built.Pack != "" {
+		out["pack"] = built.Pack
+	}
+	if built.CommitSHA != "" {
+		out["commit_sha"] = built.CommitSHA
+	}
+	if built.WorkingTreeDirty {
+		out["working_tree_dirty"] = true
+	}
+	if built.SizeSkipped > 0 {
+		out["size_skipped"] = built.SizeSkipped
+		out["size_skipped_files"] = built.SizeSkippedFiles
+	}
+	if stepIDFilter != "" {
+		out["step_id"] = stepIDFilter
+	}
+	return out, nil
 }
 
 func (s *Server) handleVerifyStep(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -949,7 +1076,8 @@ func (s *Server) handleReceiptVerify(ctx context.Context, raw json.RawMessage) (
 	}
 	// Canonical receipt status values compared directly to honor the .golangci.yml
 	// mcp-boundary depguard allowlist without importing internal/receipt.
-	baselineValid := res.Integrity == "valid" &&
+	baselineValid := res.ParseError == "" &&
+		res.Integrity == "valid" &&
 		res.GitBinding != "invalid" &&
 		res.Replay != "mismatch" &&
 		len(res.SpecDrift) == 0
@@ -966,6 +1094,36 @@ func (s *Server) handleReceiptVerify(ctx context.Context, raw json.RawMessage) (
 		"valid":              baselineValid,
 		"require_verified":   args.RequireVerified,
 		"satisfied":          baselineValid && (!args.RequireVerified || res.ChangeAccepted),
+	}
+	if res.StepID != "" {
+		out["step_id"] = res.StepID
+	}
+	if res.Policy != "" {
+		out["policy"] = res.Policy
+	}
+	if res.Pack != "" {
+		out["pack"] = res.Pack
+	}
+	if res.BaseSHA != "" {
+		out["base_sha"] = res.BaseSHA
+	}
+	if res.HeadCommitSHA != "" {
+		out["head_commit_sha"] = res.HeadCommitSHA
+	}
+	if res.HeadTreeSHA != "" {
+		out["head_tree_sha"] = res.HeadTreeSHA
+	}
+	if res.CurrentHeadSHA != "" {
+		out["current_head_sha"] = res.CurrentHeadSHA
+	}
+	if len(res.SkippedChecks) > 0 {
+		out["skipped_checks"] = res.SkippedChecks
+	}
+	if len(res.Obligations) > 0 {
+		out["obligations"] = res.Obligations
+	}
+	if res.ParseError != "" {
+		out["parse_error"] = res.ParseError
 	}
 	if res.FreshnessWarning != "" {
 		out["freshness_warning"] = res.FreshnessWarning
@@ -1061,6 +1219,7 @@ func (s *Server) handleAuditStatus(raw json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	sum := ledger.Summarize(s.cfg.RepoRoot)
 	findings := make([]policy.AuditFindingRecord, 0, len(ledger.Findings))
 	for _, rec := range ledger.Findings {
 		findings = append(findings, rec)
@@ -1074,13 +1233,27 @@ func (s *Server) handleAuditStatus(raw json.RawMessage) (any, error) {
 		offset = total
 	}
 	end := min(offset+limit, total)
-	return map[string]any{
-		"epistemic_note": "audit-state records combine static observations and caller-supplied assertions; they are not independently replayable verification receipts",
-		"file_count":     len(ledger.Files),
-		"total_findings": total,
-		"offset":         offset,
-		"limit":          limit,
-		"truncated":      end < total,
-		"findings":       findings[offset:end],
-	}, nil
+	out := map[string]any{
+		"ledger_path":       ".latis/audit-state.json",
+		"policy":            sum.Policy,
+		"commit_sha":        sum.CommitSHA,
+		"total_files":       sum.TotalFiles,
+		"file_count":        sum.TotalFiles,
+		"clean_files":       sum.CleanFiles,
+		"skippable_files":   sum.SkippableFiles,
+		"total_findings":    sum.TotalFindings,
+		"confirmed":         sum.Confirmed,
+		"needs_validation":  sum.NeedsValidation,
+		"rejected":          sum.Rejected,
+		"manual_assertions": sum.ManualAssertions,
+		"epistemic_note":    auditEpistemicNote,
+		"offset":            offset,
+		"limit":             limit,
+		"truncated":         end < total,
+		"findings":          findings[offset:end],
+	}
+	if sum.UpdatedAt != "" {
+		out["updated_at"] = sum.UpdatedAt
+	}
+	return out, nil
 }

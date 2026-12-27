@@ -1708,6 +1708,23 @@ func checkDiffGateAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA
 	combined = append(combined, res.Regressions...)
 	combined = append(combined, compatIssues...)
 
+	if isMalformedBaseAgentPolicyOnlyFailure(res, compatIssues) {
+		detail := fmt.Sprintf("agent policy non-expansion returned unknown (%s); human review required", res.AgentPolicyDiff.ReasonCode)
+		if res.AgentPolicyDiff.ReasonCode == model.ReasonIncompleteInputs && res.AgentPolicyDiff.BaseDigest == "" {
+			detail = fmt.Sprintf("malformed base %s requires human review", agentpolicy.DefaultRelPath)
+		}
+		return CheckResult{
+			Name:           "latis-diff",
+			Command:        cmdLabel,
+			Passed:         false,
+			Outcome:        model.OutcomeUnknown,
+			ReasonCode:     res.AgentPolicyDiff.ReasonCode,
+			EvidenceMethod: model.MethodDeterministicGitTree,
+			Findings:       combined,
+			Error:          fmt.Sprintf("gate=%s regressions=%d compat_issues=%d (%s)", res.GateStatus, len(res.Regressions), len(compatIssues), detail),
+		}
+	}
+
 	if res.GateStatus == model.GateFail || len(compatIssues) > 0 || res.SizeSkipped > 0 {
 		errMsg := fmt.Sprintf("gate=%s regressions=%d compat_issues=%d", res.GateStatus, len(res.Regressions), len(compatIssues))
 		if res.SizeSkipped > 0 {
@@ -1732,6 +1749,19 @@ func checkDiffGateAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA
 		EvidenceMethod: model.MethodDeterministicGitTree,
 		Output:         fmt.Sprintf("gate=%s changed=%d", res.GateStatus, len(res.ChangedFiles)),
 	}
+}
+
+func isMalformedBaseAgentPolicyOnlyFailure(res *model.DiffResult, compatIssues []model.Finding) bool {
+	if res == nil || res.AgentPolicyDiff == nil || len(compatIssues) > 0 || res.SizeSkipped > 0 {
+		return false
+	}
+	if res.AgentPolicyDiff.Outcome != model.OutcomeUnknown || res.AgentPolicyDiff.HeadDigest == "" {
+		return false
+	}
+	if len(res.Regressions) != 1 {
+		return false
+	}
+	return res.Regressions[0].RuleID == policy.RuleGateAgentSecRegression
 }
 
 func readGitRegularBlob(ctx context.Context, repoRoot, ref, relPath string) ([]byte, bool, error) {
@@ -1775,6 +1805,7 @@ func readGitBoundedRegularBlob(ctx context.Context, repoRoot, ref, relPath strin
 }
 
 func checkAgentPolicyDiffAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA string) (CheckResult, bool) {
+	const evaluated = string(agentpolicy.EnforcementEvaluated)
 	baseRaw, basePresent, baseReadErr := readGitBoundedRegularBlob(ctx, repoRoot, baseSHA, agentpolicy.DefaultRelPath, agentpolicy.MaxPolicyBytes)
 	if !basePresent && baseReadErr != nil {
 		return CheckResult{
@@ -1864,6 +1895,7 @@ func checkAgentPolicyDiffAtCommit(ctx context.Context, repoRoot, baseSHA, headCo
 			Passed:           true,
 			Outcome:          model.OutcomeProven,
 			EvidenceMethod:   model.MethodSymbolicContainment,
+			Enforcement:      evaluated,
 			Output:           fmt.Sprintf("new valid agent policy introduced (%s)", headDigest),
 			basePolicyDigest: baseDigest,
 			headPolicyDigest: headDigest,
@@ -1897,6 +1929,7 @@ func checkAgentPolicyDiffAtCommit(ctx context.Context, repoRoot, baseSHA, headCo
 			Passed:           true,
 			Outcome:          model.OutcomeProven,
 			EvidenceMethod:   model.MethodSymbolicContainment,
+			Enforcement:      evaluated,
 			Output:           diffRes.Summary,
 			basePolicyDigest: baseDigest,
 			headPolicyDigest: headDigest,
@@ -1909,6 +1942,7 @@ func checkAgentPolicyDiffAtCommit(ctx context.Context, repoRoot, baseSHA, headCo
 			FailureCode:      model.FailureDiffRegression,
 			ReasonCode:       model.ReasonCounterexampleFound,
 			EvidenceMethod:   model.MethodSymbolicContainment,
+			Enforcement:      evaluated,
 			Counterexample:   diffRes.Counterexample,
 			Error:            diffRes.Summary,
 			basePolicyDigest: baseDigest,
@@ -1921,6 +1955,7 @@ func checkAgentPolicyDiffAtCommit(ctx context.Context, repoRoot, baseSHA, headCo
 			Outcome:          model.OutcomeUnknown,
 			ReasonCode:       diffRes.ReasonCode,
 			EvidenceMethod:   model.MethodSymbolicContainment,
+			Enforcement:      evaluated,
 			Error:            diffRes.Summary,
 			basePolicyDigest: baseDigest,
 			headPolicyDigest: headDigest,

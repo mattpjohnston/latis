@@ -86,14 +86,15 @@ func loadPromptOverrides(repoRoot, promptFile string, layers PromptLayers) (Prom
 
 // BriefInput provides deterministic factual-tier inputs for rendering a step brief.
 type BriefInput struct {
-	Step        plan.Step
-	Scan        *model.ScanResult
-	PolicyName  string
-	Pack        model.PackID
-	Attempt     int
-	MaxAttempts int
-	PriorTrace  *AttemptTrace
-	Prompts     PromptLayers
+	Step              plan.Step
+	Scan              *model.ScanResult
+	PolicyName        string
+	Pack              model.PackID
+	PolicyEnforcement string
+	Attempt           int
+	MaxAttempts       int
+	PriorTrace        *AttemptTrace
+	Prompts           PromptLayers
 }
 
 // BuildStepBrief renders the factual-tier step brief with observed facts first,
@@ -128,6 +129,9 @@ func BuildStepBrief(in BriefInput) string {
 	if in.Pack == model.PackHardening || in.Pack == model.PackAgentSec || in.Pack == model.PackAll {
 		fmt.Fprintf(&b, "- Pack: `%s`\n", in.Pack)
 	}
+	if in.PolicyEnforcement != "" {
+		fmt.Fprintf(&b, "- Policy enforcement: `%s`\n", sanitizePromptCodeSpan(in.PolicyEnforcement))
+	}
 	if in.MaxAttempts > 0 {
 		fmt.Fprintf(&b, "- Attempt: %d of %d\n", in.Attempt, in.MaxAttempts)
 	}
@@ -142,8 +146,14 @@ func BuildStepBrief(in BriefInput) string {
 			if f.Line > 0 {
 				loc = fmt.Sprintf("%s:%d", safeFile, f.Line)
 			}
-			fmt.Fprintf(&b, "- `%s` [%s / %s / %s] `%s`: %s\n",
-				loc, sanitizePromptText(string(f.RuleID)), sanitizePromptText(string(f.Severity)), sanitizePromptText(string(f.Posture)), sanitizePromptCodeSpan(string(f.Fingerprint)), sanitizePromptText(f.Message))
+			posture := formatBriefFindingPosture(f, in.Pack)
+			if posture != "" {
+				fmt.Fprintf(&b, "- `%s` [%s / %s / %s] `%s`: %s\n",
+					loc, sanitizePromptText(string(f.RuleID)), sanitizePromptText(string(f.Severity)), sanitizePromptText(posture), sanitizePromptCodeSpan(string(f.Fingerprint)), sanitizePromptText(f.Message))
+			} else {
+				fmt.Fprintf(&b, "- `%s` [%s / %s] `%s`: %s\n",
+					loc, sanitizePromptText(string(f.RuleID)), sanitizePromptText(string(f.Severity)), sanitizePromptCodeSpan(string(f.Fingerprint)), sanitizePromptText(f.Message))
+			}
 			if f.Remediation != "" {
 				fmt.Fprintf(&b, "  - Required direction: %s\n", sanitizePromptText(f.Remediation))
 			}
@@ -425,6 +435,28 @@ func sanitizePromptMultiline(s string) string {
 		}
 	}
 	return b.String()
+}
+
+func isNonPQCRuleID(id model.RuleID) bool {
+	if pack, ok := canonicalRulePacks[id]; ok {
+		return pack == model.PackHardening || pack == model.PackAgentSec
+	}
+	s := string(id)
+	return strings.HasPrefix(s, "LATIS-HARD-") ||
+		strings.HasPrefix(s, "LATIS-AGENT-") ||
+		id == policy.RuleGateHardeningRegression ||
+		id == policy.RuleGateAgentSecRegression
+}
+
+func formatBriefFindingPosture(f model.Finding, pack model.PackID) string {
+	if f.Posture == "" {
+		return ""
+	}
+	if f.Posture == model.PostureQuantumVulnerable &&
+		(isNonPQCRuleID(f.RuleID) || pack == model.PackHardening || pack == model.PackAgentSec) {
+		return ""
+	}
+	return string(f.Posture)
 }
 
 func uniqueStrings(items []string) []string {

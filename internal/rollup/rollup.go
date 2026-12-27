@@ -32,6 +32,7 @@ type RepoSummary struct {
 	Repo               string  `json:"repo"`
 	CommitSHA          string  `json:"commit_sha,omitempty"`
 	TotalAssets        int     `json:"total_assets"`
+	TestAssets         int     `json:"test_assets,omitempty"`
 	PQCReady           int     `json:"pqc_ready"`
 	Stopgap            int     `json:"stopgap"`
 	QuantumSafe        int     `json:"quantum_safe"`
@@ -50,6 +51,7 @@ type VulnerableAlgoCount struct {
 type Summary struct {
 	TotalRepos         int                   `json:"total_repos"`
 	TotalAssets        int                   `json:"total_assets"`
+	TestAssets         int                   `json:"test_assets,omitempty"`
 	PQCReady           int                   `json:"pqc_ready"`
 	Stopgap            int                   `json:"stopgap"`
 	QuantumSafe        int                   `json:"quantum_safe"`
@@ -169,6 +171,7 @@ func AggregateDocuments(docs []Document) (*Summary, error) {
 				row.Primitive = c.CryptoProperties.AlgorithmProperties.Primitive
 				row.NISTQuantumLevel = c.CryptoProperties.AlgorithmProperties.NISTQuantumSecurityLevel
 			}
+			isTest := false
 			for _, prop := range c.Properties {
 				switch prop.Name {
 				case "latis:posture":
@@ -179,7 +182,14 @@ func AggregateDocuments(docs []Document) (*Summary, error) {
 					row.Policy = prop.Value
 				case "latis:line":
 					_, _ = fmt.Sscanf(prop.Value, "%d", &row.Line)
+				case "latis:is_test":
+					isTest = strings.EqualFold(strings.TrimSpace(prop.Value), "true")
 				}
+			}
+			if isTest {
+				rs.TestAssets++
+				summary.TestAssets++
+				continue
 			}
 
 			rs.TotalAssets++

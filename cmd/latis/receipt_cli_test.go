@@ -199,7 +199,7 @@ func TestCLIReceiptTamperGitBindingProvenanceManifestAndAntiDrift(t *testing.T) 
 		}
 	})
 
-	t.Run("narrowed_manifest_fails_scope_completeness", func(t *testing.T) {
+	t.Run("unmet_manifest_fails_scope_completeness", func(t *testing.T) {
 		manifestPath := writeTestFile(t, tmp, "narrow-manifest.json", `{
   "schema": "latis-required-checks/v1",
   "required_checks": ["latis-diff", "custom-security-audit"]
@@ -209,10 +209,10 @@ func TestCLIReceiptTamperGitBindingProvenanceManifestAndAntiDrift(t *testing.T) 
 		assertExitCode(t, res, 1)
 		var vr receipt.VerifyResult
 		if err := json.Unmarshal([]byte(res.stdout), &vr); err != nil {
-			t.Fatalf("parse narrowed manifest JSON: %v\n%s", err, res.stdout)
+			t.Fatalf("parse unmet manifest JSON: %v\n%s", err, res.stdout)
 		}
-		if vr.ScopeCompleteness != receipt.ScopeNarrowed || vr.ChangeAccepted {
-			t.Fatalf("expected ScopeNarrowed and rejected change, got %+v", vr)
+		if vr.ScopeCompleteness != receipt.ScopeManifestUnmet || vr.ChangeAccepted {
+			t.Fatalf("expected ScopeManifestUnmet and rejected change, got %+v", vr)
 		}
 	})
 
@@ -351,6 +351,57 @@ func TestCLIReceiptFlagValidationAndPlanInputRejection(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			res := runLatis(t, tmp, tc.args...)
 			assertExitCode(t, res, 2)
+		})
+	}
+
+	// Missing receipt file exits 2 with a clean path-first error (no raw os.Root statat text).
+	missingPath := filepath.Join(tmp, "missing-clean.receipt.json")
+	missingRes := runLatis(t, tmp, "receipt", "verify", missingPath)
+	assertExitCode(t, missingRes, 2)
+	wantMissing := "read receipt " + missingPath + ": file does not exist"
+	if !strings.Contains(missingRes.stderr, wantMissing) || strings.Contains(missingRes.stderr, "statat") {
+		t.Fatalf("expected clean missing-file error %q without statat, got stderr:\n%s", wantMissing, missingRes.stderr)
+	}
+
+	// Malformed JSON, strict-decode errors, schema errors, and wrong-kind reports exit 2
+	// (distinct from exit 1 for well-formed tampered receipts).
+	planReportPath := writeTestFile(t, tmp, "plan.json", `{"base_branch":"main","total_steps":1,"steps":[]}`)
+	scanReportPath := writeTestFile(t, tmp, "scan.json", `{"repo":".","files_scanned":1,"findings":[],"assets":[]}`)
+	verifyStepReportPath := writeTestFile(t, tmp, "verify-step.json", `{"schema_version":"latis-verify-step/v1","verdict":"passed","checks":[]}`)
+	badJSONPath := writeTestFile(t, tmp, "broken.receipt.json", `{"schema":`)
+	dupKeyPath := writeTestFile(t, tmp, "dupkey.receipt.json", `{"schema":"latis-receipt/v1","schema":"latis-receipt/v1"}`)
+	badSchemaPath := writeTestFile(t, tmp, "wrong-schema.receipt.json", `{"schema":"latis-receipt/v99"}`)
+
+	parseErrorCases := []struct {
+		name         string
+		path         string
+		wantContains string
+	}{
+		{"plan_report", planReportPath, "remediation plan report"},
+		{"scan_report", scanReportPath, "scan or probe report"},
+		{"verify_step_report", verifyStepReportPath, "verify-step report"},
+		{"malformed_json", badJSONPath, "parse receipt"},
+		{"strict_duplicate_key", dupKeyPath, "duplicate key"},
+		{"unsupported_schema", badSchemaPath, "unsupported schema"},
+	}
+	for _, tc := range parseErrorCases {
+		t.Run("exit2_text_"+tc.name, func(t *testing.T) {
+			res := runLatis(t, tmp, "receipt", "verify", tc.path)
+			assertExitCode(t, res, 2)
+			if !strings.Contains(res.stderr, tc.wantContains) {
+				t.Fatalf("expected stderr containing %q, got:\n%s", tc.wantContains, res.stderr)
+			}
+		})
+		t.Run("exit2_json_"+tc.name, func(t *testing.T) {
+			res := runLatis(t, tmp, "receipt", "verify", tc.path, "--json")
+			assertExitCode(t, res, 2)
+			var vr receipt.VerifyResult
+			if err := json.Unmarshal([]byte(res.stdout), &vr); err != nil {
+				t.Fatalf("expected valid VerifyResult JSON on parse error, got err=%v stdout:\n%s", err, res.stdout)
+			}
+			if vr.Integrity != receipt.IntegrityInvalid || vr.ChangeAccepted || !strings.Contains(vr.ParseError, tc.wantContains) {
+				t.Fatalf("unexpected parse error JSON result: %+v", vr)
+			}
 		})
 	}
 

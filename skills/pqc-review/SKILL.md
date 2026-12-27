@@ -24,7 +24,8 @@ Inspect every reported downgrade, new classical crypto finding, and cross-file r
 
 Weigh finding provenance explicitly using `latis scan . --use-audit-state` and `latis audit status .` alongside `latis diff` and `latis verify` (`latis diff` checks posture deltas and `latis verify` validates wire/SSH runtime without writing `.latis/audit-state.json`):
 
-- Treat `confirmed` findings backed by `wire` (`latis probe --save-audit-state .`) or `runtime` (`latis audit set --evidence runtime`) evidence as authoritative.
+- Treat `confirmed` findings backed by automated `wire` (`latis probe --save-audit-state .`) probes or verified receipts as authoritative runtime evidence.
+- Treat manual `latis audit set` entries (even when `--evidence runtime` is specified) as caller-supplied bookkeeping assertions (`manual_assertion: true`), not verified runtime evidence; corroborate them against `latis verify`, receipts, or the diff before trusting confirmations or rejections.
 - Treat `needs_validation` findings backed by `static` analysis as candidates to verify against call paths, runtime configs, or `latis verify` before waiving or escalating.
 
 ## Step 2. Compare changed paths against control cases and check bypasses

@@ -20,14 +20,89 @@ var ErrTreeIO = errors.New("git tree I/O error")
 // ErrNotFound indicates a requested path does not exist in the bound immutable git tree.
 var ErrNotFound = errors.New("path not found in git tree")
 
-// Command builds an exec.Cmd for git rooted at dir with repository hooks and replace objects disabled.
+// Command builds an exec.Cmd for git rooted at dir with repository hooks,
+// fsmonitor hooks, and replace objects disabled.
 func Command(ctx context.Context, dir string, args ...string) *exec.Cmd {
-	fullArgs := make([]string, 0, len(args)+5)
-	fullArgs = append(fullArgs, "--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-C", dir)
+	fullArgs := make([]string, 0, len(args)+7)
+	fullArgs = append(fullArgs, "--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", dir)
 	fullArgs = append(fullArgs, args...)
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
 	cmd.Env = append(os.Environ(), "GIT_NO_REPLACE_OBJECTS=1")
 	return cmd
+}
+
+// WorkingTreeDirtyChecked reports whether dir has tracked or untracked working-tree
+// changes (excluding excludeRelPaths) while disabling hooks, fsmonitor,
+// attribute filters (including names containing '=' and required=true filters),
+// textconv commands, and nested submodule dirty checks.
+// Returns (false, false) when git status cannot run or fails (e.g. non-git dir).
+func WorkingTreeDirtyChecked(ctx context.Context, dir string, excludeRelPaths ...string) (dirty bool, ok bool) {
+	type cfgPair struct{ key, val string }
+	pairs := []cfgPair{
+		{"core.hooksPath", "/dev/null"},
+		{"core.fsmonitor", "false"},
+		{"core.untrackedCache", "false"},
+		{"core.attributesFile", "/dev/null"},
+	}
+	cfgCmd := Command(ctx, dir, "config", "--null", "--list")
+	cfgOut, cfgErr := cfgCmd.Output()
+	if cfgErr != nil {
+		return false, false
+	}
+	for _, entry := range bytes.Split(cfgOut, []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		k, _, _ := bytes.Cut(entry, []byte{'\n'})
+		keyRaw := string(k)
+		if keyRaw == "" {
+			continue
+		}
+		key := strings.ToLower(keyRaw)
+		switch {
+		case strings.HasPrefix(key, "filter.") &&
+			(strings.HasSuffix(key, ".clean") || strings.HasSuffix(key, ".smudge") || strings.HasSuffix(key, ".process")):
+			pairs = append(pairs, cfgPair{key: keyRaw, val: ""})
+		case strings.HasPrefix(key, "filter.") && strings.HasSuffix(key, ".required"):
+			pairs = append(pairs, cfgPair{key: keyRaw, val: "false"})
+		case strings.HasPrefix(key, "diff.") && strings.HasSuffix(key, ".textconv"):
+			pairs = append(pairs, cfgPair{key: keyRaw, val: ""})
+		}
+	}
+	args := []string{"--no-optional-locks", "--no-replace-objects", "-C", dir, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=dirty", "--", "."}
+	for _, ex := range excludeRelPaths {
+		if norm := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(ex)), "./"); norm != "" {
+			args = append(args, ":(exclude)"+norm)
+		}
+	}
+	cmd := exec.CommandContext(ctx, "git", args...)
+	env := make([]string, 0, len(os.Environ())+2+len(pairs)*2)
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "GIT_CONFIG_COUNT=") ||
+			strings.HasPrefix(kv, "GIT_CONFIG_KEY_") ||
+			strings.HasPrefix(kv, "GIT_CONFIG_VALUE_") ||
+			strings.HasPrefix(kv, "GIT_CONFIG_PARAMETERS=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env, "GIT_NO_REPLACE_OBJECTS=1", fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(pairs)))
+	for i, p := range pairs {
+		env = append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, p.key), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, p.val))
+	}
+	cmd.Env = env
+	out, err := cmd.Output()
+	if err != nil {
+		return false, false
+	}
+	return strings.TrimSpace(string(out)) != "", true
+}
+
+// WorkingTreeDirty reports whether dir has tracked or untracked working-tree
+// changes (excluding excludeRelPaths) using hardened git configuration overrides.
+func WorkingTreeDirty(ctx context.Context, dir string, excludeRelPaths ...string) bool {
+	dirty, ok := WorkingTreeDirtyChecked(ctx, dir, excludeRelPaths...)
+	return ok && dirty
 }
 
 // ShowFile reads raw blob bytes at ref:relPath from repoRoot via git show.

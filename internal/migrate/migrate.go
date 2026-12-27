@@ -260,16 +260,18 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 
 	if opts.DryRun {
 		report.Runner = "dry-run"
+		report.PolicyEnforcement = dryRunPolicyEnforcement(opts.RepoRoot, opts.Policy.EffectivePack())
 		maxAttempts := 1 + opts.MaxRetries
 		for _, step := range steps {
 			brief := BuildStepBrief(BriefInput{
-				Step:        step,
-				Scan:        scanRes,
-				PolicyName:  string(opts.Policy.Profile),
-				Pack:        opts.Policy.EffectivePack(),
-				Attempt:     1,
-				MaxAttempts: maxAttempts,
-				Prompts:     prompts,
+				Step:              step,
+				Scan:              scanRes,
+				PolicyName:        string(opts.Policy.Profile),
+				Pack:              opts.Policy.EffectivePack(),
+				PolicyEnforcement: report.PolicyEnforcement,
+				Attempt:           1,
+				MaxAttempts:       maxAttempts,
+				Prompts:           prompts,
 			})
 			report.Steps = append(report.Steps, StepReport{
 				ID:            step.ID,
@@ -1019,6 +1021,19 @@ func hasRepoAgentPolicyFile(repoDir string) bool {
 	}
 	info, err := os.Lstat(filepath.Join(repoDir, filepath.FromSlash(agentpolicy.DefaultRelPath)))
 	return err == nil && info != nil
+}
+
+func dryRunPolicyEnforcement(repoRoot string, pack model.PackID) string {
+	if hasRepoAgentPolicyFile(repoRoot) {
+		if pack.Includes(model.PackAgentSec) {
+			return string(agentpolicy.EnforcementEvaluated)
+		}
+		return string(agentpolicy.EnforcementDeclared)
+	}
+	if pack.Includes(model.PackAgentSec) {
+		return "absent"
+	}
+	return ""
 }
 
 func toReceiptAgentActions(summary *agentpolicy.ActionSummary) *receipt.AgentActionsEntry {

@@ -398,6 +398,19 @@ func TestOpenSSH106PolicyEvaluators(t *testing.T) {
 			t.Fatalf("%s EvaluateSSHPubkey(%q) = %+v, want non-compliant level 2 (< required %d)", strict.Profile, mixedLevels, d, strict.MinPQCSigLevel)
 		}
 	}
+
+	const wantCNSAMLDSAReason = "SSH-ML-DSA (NIST level 2 < cnsa-2.0 level 5)"
+	if d := cnsa.EvaluateSSHHostKey("ssh-mldsa44-ed25519"); d.Reason != wantCNSAMLDSAReason {
+		t.Fatalf("cnsa EvaluateSSHHostKey(ssh-mldsa44-ed25519) reason = %q, want %q", d.Reason, wantCNSAMLDSAReason)
+	}
+	if d := cnsa.EvaluateSSHPubkey("ssh-mldsa44-ed25519"); d.Reason != wantCNSAMLDSAReason {
+		t.Fatalf("cnsa EvaluateSSHPubkey(ssh-mldsa44-ed25519) reason = %q, want %q", d.Reason, wantCNSAMLDSAReason)
+	}
+	for _, pol := range []policy.Policy{hybrid, ql, cnsa} {
+		if pol.IsCompliantPosture(model.PostureNonCompliant) {
+			t.Fatalf("%s IsCompliantPosture(PostureNonCompliant) = true, want false", pol.Profile)
+		}
+	}
 }
 
 func TestParsePackAndScopeKeys(t *testing.T) {

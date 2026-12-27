@@ -784,3 +784,466 @@ func TestScanRepoSaveAuditStatePreservesConcurrentHumanTriage(t *testing.T) {
 		t.Fatalf("expected nginx/legacy.conf file coverage record preserved in final audit-state.json")
 	}
 }
+
+func TestScannerNonCompliantPostureForHardeningAndAgentSec(t *testing.T) {
+	t.Parallel()
+
+	polAll, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	polAll.Pack = model.PackAll
+
+	files := map[string][]byte{
+		"nginx/legacy.conf": []byte("http {\n  server {\n    listen 443 ssl;\n    ssl_protocols TLSv1.2;\n    ssl_ecdh_curve prime256v1;\n    location / {\n      proxy_pass http://127.0.0.1:8080;\n    }\n  }\n}\n"),
+		"infra/sg.tf":       []byte("resource \"aws_security_group\" \"open\" {\n  ingress {\n    from_port = 22\n    to_port = 22\n    protocol = \"tcp\"\n    cidr_blocks = [\"0.0.0.0/0\"]\n  }\n}\n"),
+		"api/openapi.yaml":  []byte("openapi: 3.0.3\ninfo:\n  title: Demo\n  version: \"1.0\"\nservers:\n  - url: http://api.example.com\npaths:\n  /items:\n    post:\n      responses:\n        '200':\n          description: ok\n"),
+		".mcp.json":         []byte(`{"mcpServers":{"remote":{"url":"http://mcp.example.com/sse"}}}` + "\n"),
+	}
+
+	res := scanner.EvaluateFiles("repo", files, polAll, nil, time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC))
+	if err := res.ValidateInvariants(); err != nil {
+		t.Fatalf("ValidateInvariants: %v", err)
+	}
+
+	rulePack := map[model.RuleID]model.PackID{}
+	for _, r := range policy.Rules() {
+		rulePack[r.ID] = r.Pack
+	}
+
+	var sawPQC, sawHardening, sawAgentSec bool
+	for _, f := range res.ActiveFindings {
+		switch rulePack[f.RuleID] {
+		case model.PackPQC:
+			sawPQC = true
+			if !f.Posture.IsCryptoPosture() {
+				t.Errorf("PQC finding %s (%s) has non-crypto posture %q", f.RuleID, f.File, f.Posture)
+			}
+		case model.PackHardening:
+			sawHardening = true
+			if f.Posture != model.PostureNonCompliant {
+				t.Errorf("hardening finding %s (%s) has Posture=%q, want %q", f.RuleID, f.File, f.Posture, model.PostureNonCompliant)
+			}
+		case model.PackAgentSec:
+			sawAgentSec = true
+			if f.Posture != model.PostureNonCompliant {
+				t.Errorf("agent-sec finding %s (%s) has Posture=%q, want %q", f.RuleID, f.File, f.Posture, model.PostureNonCompliant)
+			}
+		default:
+			t.Errorf("unexpected rule pack %q for %s", rulePack[f.RuleID], f.RuleID)
+		}
+	}
+	if !sawPQC || !sawHardening || !sawAgentSec {
+		t.Fatalf("expected findings across all three packs (pqc=%v hardening=%v agent-sec=%v), got %+v",
+			sawPQC, sawHardening, sawAgentSec, res.ActiveFindings)
+	}
+}
+
+func TestSSHRemediationAndGrammarUnderStrictCNSAPolicy(t *testing.T) {
+	t.Parallel()
+
+	cnsa, err := policy.Default(string(policy.ProfileCNSA20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hybrid, err := policy.Default(string(policy.ProfileNSAHybrid2026))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sshCfg := strings.Join([]string{
+		"KexAlgorithms curve25519-sha256",
+		"HostKeyAlgorithms ssh-mldsa44-ed25519",
+		"PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519",
+		"",
+	}, "\n")
+
+	resCNSA := scanner.EvaluateFiles("repo", map[string][]byte{"ssh/sshd_config": []byte(sshCfg)}, cnsa, nil, time.Now().UTC())
+	if len(resCNSA.ActiveFindings) != 3 {
+		t.Fatalf("expected 3 SSH findings under cnsa-2.0, got %+v", resCNSA.ActiveFindings)
+	}
+
+	for _, f := range resCNSA.ActiveFindings {
+		for _, forbidden := range []string{"stopgap", "ecdsa-sha2-nistp384", "3072-bit RSA", "sntrup761", "ssh-mldsa44-ed25519", "permits SSH-ML-DSA is NIST level"} {
+			if strings.Contains(f.Remediation, forbidden) || strings.Contains(f.Message, forbidden) {
+				t.Errorf("cnsa-2.0 SSH finding %s contained forbidden text %q:\nmsg=%q\nrem=%q", f.RuleID, forbidden, f.Message, f.Remediation)
+			}
+		}
+		switch f.RuleID {
+		case policy.RuleSSHKEX:
+			if !strings.Contains(f.Remediation, "mlkem768x25519-sha256") {
+				t.Errorf("cnsa-2.0 LATIS-SSH-001 remediation %q missing mlkem768x25519-sha256", f.Remediation)
+			}
+		case policy.RuleSSHAuth:
+			if !strings.Contains(f.Message, "uses SSH-ML-DSA (NIST level 2 < cnsa-2.0 level 5)") {
+				t.Errorf("cnsa-2.0 LATIS-SSH-002 message = %q, want 'uses SSH-ML-DSA (NIST level 2 < cnsa-2.0 level 5)'", f.Message)
+			}
+			if !strings.Contains(f.Remediation, "ssh-mldsa87-p384") {
+				t.Errorf("cnsa-2.0 LATIS-SSH-002 remediation %q missing ssh-mldsa87-p384", f.Remediation)
+			}
+		}
+	}
+
+	// Default nsa-hybrid-2026 preserves classical stopgap / sntrup transition guidance.
+	legacySSH := "KexAlgorithms curve25519-sha256\nHostKeyAlgorithms ssh-rsa\nPubkeyAcceptedAlgorithms ssh-rsa\n"
+	resHybrid := scanner.EvaluateFiles("repo", map[string][]byte{"ssh/sshd_config": []byte(legacySSH)}, hybrid, nil, time.Now().UTC())
+	if len(resHybrid.ActiveFindings) != 3 {
+		t.Fatalf("expected 3 SSH findings under nsa-hybrid-2026, got %+v", resHybrid.ActiveFindings)
+	}
+	if !strings.Contains(resHybrid.ActiveFindings[0].Remediation, "sntrup761x25519-sha512") {
+		t.Errorf("expected nsa-hybrid-2026 LATIS-SSH-001 remediation to preserve transition hint, got %q", resHybrid.ActiveFindings[0].Remediation)
+	}
+}
+
+func TestScannerExcludesTestFileAssetsUnlessFlagged(t *testing.T) {
+	t.Parallel()
+
+	files := map[string][]byte{
+		"nginx/prod.conf":          []byte("server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n"),
+		"tests/legacy_test.py":     []byte("def test_jwt():\n    jwt.encode({}, key, algorithm=\"ES256\")\n"),
+		"pkg/auth/fixture_test.go": []byte("package auth\nimport \"crypto/tls\"\nfunc f() *tls.Config { return &tls.Config{MinVersion: tls.VersionTLS12} }\n"),
+	}
+
+	polDefault, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resDefault := scanner.EvaluateFiles("repo", files, polDefault, nil, time.Now().UTC())
+	if err := resDefault.ValidateInvariants(); err != nil {
+		t.Fatalf("ValidateInvariants(default): %v", err)
+	}
+	for _, a := range resDefault.Assets {
+		if scanner.IsTestPath(a.File) || a.IsTest {
+			t.Fatalf("expected test-file asset excluded when FlagTestFiles=false, got %+v", a)
+		}
+	}
+	if len(resDefault.Assets) == 0 {
+		t.Fatal("expected production nginx assets to remain present")
+	}
+
+	polWithTests := polDefault
+	polWithTests.FlagTestFiles = true
+	resWithTests := scanner.EvaluateFiles("repo", files, polWithTests, nil, time.Now().UTC())
+	if err := resWithTests.ValidateInvariants(); err != nil {
+		t.Fatalf("ValidateInvariants(with tests): %v", err)
+	}
+	var sawProdAsset, sawTestAsset bool
+	for _, a := range resWithTests.Assets {
+		if scanner.IsTestPath(a.File) {
+			sawTestAsset = true
+			if !a.IsTest {
+				t.Errorf("expected test-file asset %+v to have IsTest=true", a)
+			}
+		} else {
+			sawProdAsset = true
+			if a.IsTest {
+				t.Errorf("expected production asset %+v to have IsTest=false", a)
+			}
+		}
+	}
+	if !sawProdAsset || !sawTestAsset {
+		t.Fatalf("expected both prod and test assets when FlagTestFiles=true (prod=%v test=%v), got %+v",
+			sawProdAsset, sawTestAsset, resWithTests.Assets)
+	}
+}
+
+func TestScannerExpiredWaiversDirtyCheckoutAndAuditProvenance(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	ctx := t.Context()
+
+	mustGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@latis.sh",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@latis.sh",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+
+	mustGit("init", "-b", "main")
+	writeFile(t, dir, ".gitignore", ".latis/\n")
+	writeFile(t, dir, "pkg/clean.go", "package clean\n\nfunc Ready() bool { return true }\n")
+	writeFile(t, dir, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n")
+	writeFile(t, dir, ".mcp.json", `{"mcpServers":{"remote":{"url":"http://mcp.example.com/sse"}}}`+"\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "initial commit")
+
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Clean working tree scan.
+	cleanScan, err := scanner.ScanRepo(ctx, dir, pol)
+	if err != nil {
+		t.Fatalf("ScanRepo(clean): %v", err)
+	}
+	if cleanScan.CommitSHA == "" || cleanScan.WorkingTreeDirty {
+		t.Fatalf("expected non-empty CommitSHA and WorkingTreeDirty=false on clean checkout, got sha=%q dirty=%v",
+			cleanScan.CommitSHA, cleanScan.WorkingTreeDirty)
+	}
+	if len(cleanScan.ActiveFindings) < 2 {
+		t.Fatalf("expected >= 2 PQC findings on nginx/legacy.conf, got %+v", cleanScan.ActiveFindings)
+	}
+
+	expiredTarget := cleanScan.ActiveFindings[0].Fingerprint
+	manualTarget := cleanScan.ActiveFindings[1].Fingerprint
+
+	// Configure an expired waiver on expiredTarget and a manual assertion on manualTarget.
+	if _, fbErr := policy.UpdateFeedback(dir, func(l *policy.FeedbackLedger) error {
+		return l.Upsert(policy.FeedbackEntry{
+			Fingerprint: expiredTarget,
+			RuleID:      cleanScan.ActiveFindings[0].RuleID,
+			File:        cleanScan.ActiveFindings[0].File,
+			Status:      model.FeedbackFalsePos,
+			Reason:      "temporary legacy waiver",
+			ExpiresAt:   "2025-01-15",
+		})
+	}); fbErr != nil {
+		t.Fatal(fbErr)
+	}
+	if _, audErr := policy.UpdateAuditState(dir, func(l *policy.AuditStateLedger) error {
+		return l.UpsertFinding(policy.AuditFindingRecord{
+			Fingerprint:       manualTarget,
+			RuleID:            cleanScan.ActiveFindings[1].RuleID,
+			File:              cleanScan.ActiveFindings[1].File,
+			Status:            model.AuditConfirmed,
+			EvidenceSource:    model.EvidenceRuntime,
+			ManualAssertion:   true,
+			EvidenceCommitSHA: cleanScan.CommitSHA,
+			Reason:            "operator verified config",
+		})
+	}); audErr != nil {
+		t.Fatal(audErr)
+	}
+
+	// Multi-pack audit cleanliness: scan agent-sec first, then PQC, with SaveAuditState=true.
+	polAgent := pol
+	polAgent.Pack = model.PackAgentSec
+	if _, agentErr := scanner.ScanRepoWithOptions(ctx, dir, polAgent, scanner.ScanOptions{SaveAuditState: true}); agentErr != nil {
+		t.Fatalf("ScanRepoWithOptions(agent-sec): %v", agentErr)
+	}
+
+	// Dirty the working tree with an uncommitted change before running PQC scan.
+	writeFile(t, dir, "pkg/uncommitted.go", "package clean\n")
+
+	dirtyScan, err := scanner.ScanRepoWithOptions(ctx, dir, pol, scanner.ScanOptions{
+		UseAuditState:  true,
+		SaveAuditState: true,
+	})
+	if err != nil {
+		t.Fatalf("ScanRepoWithOptions(pqc): %v", err)
+	}
+	if invErr := dirtyScan.ValidateInvariants(); invErr != nil {
+		t.Fatalf("ValidateInvariants: %v", invErr)
+	}
+	if !dirtyScan.WorkingTreeDirty {
+		t.Fatal("expected WorkingTreeDirty=true after adding uncommitted file")
+	}
+	if dirtyScan.ExpiredWaivers != 1 {
+		t.Fatalf("ExpiredWaivers = %d, want 1", dirtyScan.ExpiredWaivers)
+	}
+
+	byFP := map[model.Fingerprint]model.Finding{}
+	for _, f := range dirtyScan.ActiveFindings {
+		byFP[f.Fingerprint] = f
+	}
+	if gotExp := byFP[expiredTarget]; gotExp.ExpiredWaiverDate != "2025-01-15" {
+		t.Fatalf("expected reactivated finding %s to carry ExpiredWaiverDate=\"2025-01-15\", got %+v", expiredTarget, gotExp)
+	}
+	gotManual := byFP[manualTarget]
+	if !gotManual.ManualAssertion || gotManual.Origin != "manual" || gotManual.EvidenceCommitSHA != cleanScan.CommitSHA {
+		t.Fatalf("expected manual assertion provenance carried onto Finding, got %+v", gotManual)
+	}
+
+	// Verify .mcp.json is NOT reported in clean_files even after a clean PQC scan, because its agent-sec finding remains active.
+	savedLedger, err := policy.LoadAuditState(dir)
+	if err != nil {
+		t.Fatalf("LoadAuditState: %v", err)
+	}
+	sum := savedLedger.Summarize(dir)
+	if recMCP, ok := savedLedger.Files[".mcp.json"]; !ok || recMCP.IsCleanAcrossScopes() {
+		t.Fatalf("expected .mcp.json to remain non-clean across scopes after PQC scan, got ok=%v rec=%+v", ok, recMCP)
+	}
+	if sum.ManualAssertions != 1 {
+		t.Fatalf("expected Summarize ManualAssertions=1, got %+v", sum)
+	}
+	// Only pkg/clean.go and pkg/uncommitted.go are clean across all audited scopes (nginx/legacy.conf and .mcp.json have active findings).
+	if sum.CleanFiles != 2 {
+		t.Fatalf("expected CleanFiles=2 (pkg/clean.go, pkg/uncommitted.go), got %+v", sum)
+	}
+}
+
+func TestScanRepoGitConfigSafetyAndOversizedLedgerPreservation(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	ctx := t.Context()
+
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.name", "Test")
+	runGit("config", "user.email", "test@latis.sh")
+	runGit("config", "commit.gpgsign", "false")
+
+	nginxPath := filepath.Join(dir, "nginx", "legacy.conf")
+	if err := os.MkdirAll(filepath.Dir(nginxPath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nginxPath, []byte("server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".gitattributes"), []byte("*.conf filter=evil\n*.bin filter=a=b\n*.req filter=req\n*.proc filter=proc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sample.bin"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sample.req"), []byte("y"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sample.proc"), []byte("z"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "base")
+
+	// First scan populates .latis/audit-state.json and .latis/.ledger.lock; neither alone must mark tree dirty.
+	pol, err := policy.Default(string(policy.ProfileNSAHybrid2026))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol.Pack = model.PackPQC
+	first, err := scanner.ScanRepoWithOptions(ctx, dir, pol, scanner.ScanOptions{SaveAuditState: true})
+	if err != nil {
+		t.Fatalf("first scan: %v", err)
+	}
+	if len(first.ActiveFindings) == 0 {
+		t.Fatal("expected findings in initial scan")
+	}
+
+	// Plant hostile core.fsmonitor, filter.evil.clean, filter."a=b".clean, filter.req.required=true, and filter.proc.process.
+	sentinel := filepath.Join(dir, "pwned-sentinel")
+	runGit("config", "core.fsmonitor", "touch "+sentinel+" && false")
+	runGit("config", "filter.evil.clean", "sh -c 'touch "+sentinel+"; cat'")
+	runGit("config", "filter.a=b.clean", "sh -c 'touch "+sentinel+"; cat'")
+	runGit("config", "filter.req.required", "true")
+	runGit("config", "filter.req.clean", "sh -c 'touch "+sentinel+"; cat'")
+	runGit("config", "filter.proc.process", "sh -c 'touch "+sentinel+"; exit 1'")
+	// Touch sample files so git status re-evaluates index entries instead of short-circuiting on stat cache.
+	now := time.Now().Add(2 * time.Second)
+	for _, f := range []string{"nginx/legacy.conf", "sample.bin", "sample.req", "sample.proc"} {
+		if chErr := os.Chtimes(filepath.Join(dir, f), now, now); chErr != nil {
+			t.Fatal(chErr)
+		}
+	}
+
+	cleanScan, err := scanner.ScanRepoWithOptions(ctx, dir, pol, scanner.ScanOptions{SaveAuditState: false})
+	if err != nil {
+		t.Fatalf("scan with hostile git config: %v", err)
+	}
+	if _, statErr := os.Stat(sentinel); !os.IsNotExist(statErr) {
+		t.Fatalf("passive scan executed hostile git config hook/filter (sentinel exists: %v)", statErr)
+	}
+	if cleanScan.WorkingTreeDirty {
+		t.Fatal("expected untracked .latis/audit-state.json and .latis/.ledger.lock alone not to mark WorkingTreeDirty=true")
+	}
+
+	// Required filter must not mask an actual dirty edit as clean.
+	if wErr := os.WriteFile(filepath.Join(dir, "sample.req"), []byte("y-edited"), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+	dirtyScan, err := scanner.ScanRepoWithOptions(ctx, dir, pol, scanner.ScanOptions{SaveAuditState: false})
+	if err != nil {
+		t.Fatalf("dirty scan with required filter: %v", err)
+	}
+	if !dirtyScan.WorkingTreeDirty {
+		t.Fatal("expected edited sample.req to report WorkingTreeDirty=true even when filter.req.required=true")
+	}
+
+	// status.showUntrackedFiles=no must not hide untracked files, and valueless
+	// `required` under [filter "bare"] must not mask edits as clean.
+	if wErr := os.WriteFile(filepath.Join(dir, ".gitattributes"), []byte("*.bare filter=bare\n"), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+	if wErr := os.WriteFile(filepath.Join(dir, "sample.bare"), []byte("b"), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+	runGit("-c", "core.fsmonitor=false", "-c", "filter.req.clean=", "-c", "filter.req.required=false", "add", ".gitattributes", "sample.bare", "sample.req")
+	runGit("-c", "core.fsmonitor=false", "-c", "filter.req.clean=", "-c", "filter.req.required=false", "commit", "-m", "add bare filter fixture")
+	gitCfgPath := filepath.Join(dir, ".git", "config")
+	gitCfgRaw, rErr := os.ReadFile(gitCfgPath)
+	if rErr != nil {
+		t.Fatal(rErr)
+	}
+	gitCfgRaw = append(gitCfgRaw, []byte("\n[filter \"bare\"]\n\trequired\n\tclean = sh -c 'touch "+sentinel+"; cat'\n[status]\n\tshowUntrackedFiles = no\n")...)
+	if wErr := os.WriteFile(gitCfgPath, gitCfgRaw, 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+	if _, statErr := os.Stat(sentinel); !os.IsNotExist(statErr) {
+		t.Fatalf("test setup triggered sentinel before scan: %v", statErr)
+	}
+	// Untracked file must still set WorkingTreeDirty=true despite showUntrackedFiles=no.
+	if wErr := os.WriteFile(filepath.Join(dir, "untracked.conf"), []byte("x"), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+	untrackedScan, err := scanner.ScanRepoWithOptions(ctx, dir, pol, scanner.ScanOptions{SaveAuditState: false})
+	if err != nil {
+		t.Fatalf("untracked scan: %v", err)
+	}
+	if !untrackedScan.WorkingTreeDirty {
+		t.Fatal("expected untracked file to report WorkingTreeDirty=true despite status.showUntrackedFiles=no")
+	}
+	if rmErr := os.Remove(filepath.Join(dir, "untracked.conf")); rmErr != nil {
+		t.Fatal(rmErr)
+	}
+	// Editing sample.bare must still report WorkingTreeDirty=true without running bare filter command.
+	if wErr := os.WriteFile(filepath.Join(dir, "sample.bare"), []byte("b-edited"), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+	bareScan, err := scanner.ScanRepoWithOptions(ctx, dir, pol, scanner.ScanOptions{SaveAuditState: false})
+	if err != nil {
+		t.Fatalf("bare required filter scan: %v", err)
+	}
+	if _, statErr := os.Stat(sentinel); !os.IsNotExist(statErr) {
+		t.Fatalf("passive scan executed valueless required filter (sentinel exists: %v)", statErr)
+	}
+	if !bareScan.WorkingTreeDirty {
+		t.Fatal("expected edited sample.bare to report WorkingTreeDirty=true with valueless filter.bare.required")
+	}
+
+	// Grow nginx/legacy.conf past MaxFileBytes; SaveAuditState must not prune its prior ledger entry.
+	big := []byte("server { ssl_protocols TLSv1.2; }\n# " + strings.Repeat("a", scanner.MaxFileBytes+1024))
+	if wErr := os.WriteFile(nginxPath, big, 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+	bigScan, err := scanner.ScanRepoWithOptions(ctx, dir, pol, scanner.ScanOptions{SaveAuditState: true})
+	if err != nil {
+		t.Fatalf("oversized scan: %v", err)
+	}
+	if bigScan.SizeSkipped != 1 {
+		t.Fatalf("SizeSkipped = %d, want 1", bigScan.SizeSkipped)
+	}
+	ledger, err := policy.LoadAuditState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ledger.Files["nginx/legacy.conf"]; !ok {
+		t.Fatalf("expected oversized nginx/legacy.conf preserved in audit-state.json Files")
+	}
+	if _, ok := ledger.LookupFinding(first.ActiveFindings[0].Fingerprint); !ok {
+		t.Fatalf("expected finding from oversized nginx/legacy.conf preserved in audit-state.json Findings")
+	}
+}

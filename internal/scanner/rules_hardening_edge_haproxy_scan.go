@@ -1583,7 +1583,7 @@ func scanHAProxyEdgeHardening(relPath string, data []byte, exempts *fileExemptio
 			Message:     fmt.Sprintf("Public HAProxy %s %q (%s) lacks stick-table rate-limiting enforcement", blk.Kind, safeName, safeBind),
 			Remediation: "Add `stick-table type ip size 100k expire 30s store http_req_rate(10s)`, `http-request track-sc0 src`, and `http-request deny deny_status 429 if { sc_http_req_rate(0) gt <limit> }` (or `tarpit`).",
 			Severity:    model.SeverityError,
-			Posture:     model.PostureQuantumVulnerable,
+			Posture:     model.PostureNonCompliant,
 			Exempted:    exempt,
 			ExemptNote:  exemptNote,
 			IsTest:      isTest,

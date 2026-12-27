@@ -49,7 +49,7 @@ const (
 	EvidenceHuman      EvidenceSource = "human"
 )
 
-// Posture describes the quantum-readiness classification of a cryptographic asset.
+// Posture describes the quantum-readiness or policy-compliance classification of an asset or finding.
 type Posture string
 
 // Posture values.
@@ -58,6 +58,7 @@ const (
 	PostureStopgap           Posture = "stopgap"
 	PostureQuantumSafe       Posture = "quantum-safe"
 	PostureQuantumVulnerable Posture = "quantum-vulnerable"
+	PostureNonCompliant      Posture = "non-compliant"
 )
 
 // Severity maps directly to SARIF 2.1.0 levels.
@@ -127,8 +128,12 @@ type Finding struct {
 	ExemptNote        string         `json:"exempt_note,omitempty"`
 	IsTest            bool           `json:"is_test"`
 	Feedback          FeedbackStatus `json:"feedback,omitempty"`
+	ExpiredWaiverDate string         `json:"expired_waiver_date,omitempty"`
 	AuditStatus       AuditStatus    `json:"audit_status,omitempty"`
 	EvidenceSource    EvidenceSource `json:"evidence_source,omitempty"`
+	ManualAssertion   bool           `json:"manual_assertion,omitempty"`
+	Origin            string         `json:"origin,omitempty"`
+	EvidenceCommitSHA string         `json:"evidence_commit_sha,omitempty"`
 	Subkind           FindingSubkind `json:"-"`
 }
 
@@ -159,6 +164,7 @@ type Asset struct {
 	Line             int              `json:"line,omitempty"`
 	Posture          Posture          `json:"posture"`
 	NISTQuantumLevel int              `json:"nist_quantum_level"`
+	IsTest           bool             `json:"is_test,omitempty"`
 	Cert             *CertDetails     `json:"cert,omitempty"`
 	Protocol         *ProtocolDetails `json:"protocol,omitempty"`
 }
@@ -294,6 +300,7 @@ type ScanResult struct {
 	Policy            string              `json:"policy"`
 	Pack              PackID              `json:"pack,omitempty"`
 	CommitSHA         string              `json:"commit_sha,omitempty"`
+	WorkingTreeDirty  bool                `json:"working_tree_dirty,omitempty"`
 	ElapsedMS         float64             `json:"elapsed_ms"`
 	FilesScanned      int                 `json:"files_scanned"`
 	CertsInspected    int                 `json:"certs_inspected"`
@@ -301,6 +308,7 @@ type ScanResult struct {
 	ExemptedCount     int                 `json:"exempted_count"`
 	TestSuppressed    int                 `json:"test_suppressed"`
 	FeedbackMuted     int                 `json:"feedback_muted"`
+	ExpiredWaivers    int                 `json:"expired_waivers,omitempty"`
 	AuditSkipped      int                 `json:"audit_skipped,omitempty"`
 	SizeSkipped       int                 `json:"size_skipped,omitempty"`
 	SizeSkippedFiles  []string            `json:"size_skipped_files,omitempty"`

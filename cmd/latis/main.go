@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/adapters"
 	"github.com/mattpjohnston/latis/internal/diffgate"
 	"github.com/mattpjohnston/latis/internal/fleet"
+	"github.com/mattpjohnston/latis/internal/gitutil"
 	"github.com/mattpjohnston/latis/internal/migrate"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/output"
@@ -84,7 +86,7 @@ func run(args []string) int {
 	case "feedback":
 		exitCode, err = runFeedback(args[1:])
 	case "audit":
-		exitCode, err = runAudit(args[1:])
+		exitCode, err = runAudit(ctx, args[1:])
 	case "rollup":
 		exitCode, err = runRollup(args[1:])
 	case "version", "-v", "--version":
@@ -231,7 +233,11 @@ func runDiff(ctx context.Context, args []string) (int, error) {
 	if *sarifPath != "" {
 		combined := append([]model.Finding{}, res.Regressions...)
 		combined = append(combined, res.CompatIssues...)
-		if err := writeSARIFArtifact(combined, *sarifPath, res.Pack); err != nil {
+		if err := writeSARIFArtifactWithOptions(combined, *sarifPath, output.SARIFOptions{
+			Pack:      res.Pack,
+			CommitSHA: res.HeadSHA,
+			BaseSHA:   res.BaseSHA,
+		}); err != nil {
 			return 1, err
 		}
 	}
@@ -972,7 +978,71 @@ func runFeedback(args []string) (int, error) {
 	return 0, nil
 }
 
-func runAudit(args []string) (int, error) {
+const auditEpistemicNote = "audit-state records combine static observations and caller-supplied assertions; they are not independently replayable verification receipts"
+
+type auditStatusResponse struct {
+	LedgerPath       string                      `json:"ledger_path"`
+	Policy           string                      `json:"policy"`
+	CommitSHA        string                      `json:"commit_sha"`
+	UpdatedAt        string                      `json:"updated_at,omitempty"`
+	TotalFiles       int                         `json:"total_files"`
+	CleanFiles       int                         `json:"clean_files"`
+	SkippableFiles   int                         `json:"skippable_files"`
+	TotalFindings    int                         `json:"total_findings"`
+	Confirmed        int                         `json:"confirmed"`
+	NeedsValidation  int                         `json:"needs_validation"`
+	Rejected         int                         `json:"rejected"`
+	ManualAssertions int                         `json:"manual_assertions"`
+	EpistemicNote    string                      `json:"epistemic_note"`
+	Offset           int                         `json:"offset"`
+	Limit            int                         `json:"limit"`
+	Truncated        bool                        `json:"truncated"`
+	Findings         []policy.AuditFindingRecord `json:"findings"`
+}
+
+func repoHeadSHA(ctx context.Context, repoRoot string) string {
+	out, err := gitutil.Command(ctx, repoRoot, "rev-parse", "HEAD").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func formatAuditStatusFindingLine(rec policy.AuditFindingRecord) string {
+	var parts []string
+	parts = append(parts, model.SanitizeDisplayText(string(rec.Fingerprint)))
+	var locParts []string
+	if rec.RuleID != "" {
+		locParts = append(locParts, model.SanitizeDisplayText(string(rec.RuleID)))
+	}
+	if rec.File != "" {
+		locParts = append(locParts, model.SanitizeDisplayText(rec.File))
+	}
+	if len(locParts) > 0 {
+		parts = append(parts, "["+strings.Join(locParts, " ")+"]")
+	}
+	head := strings.Join(parts, " ")
+	ev := fmt.Sprintf("%s (%s)", model.SanitizeDisplayText(string(rec.Status)), model.SanitizeDisplayText(string(rec.EvidenceSource)))
+	if rec.IsManualAssertion() {
+		ev += " (manual assertion)"
+		sha := rec.EvidenceCommitSHA
+		if sha == "" {
+			sha = rec.CommitSHA
+		}
+		if sha != "" {
+			ev += " @ " + model.SanitizeDisplayText(sha)
+		}
+	} else if rec.EvidenceCommitSHA != "" {
+		ev += " @ " + model.SanitizeDisplayText(rec.EvidenceCommitSHA)
+	}
+	line := fmt.Sprintf("  - %s: %s", head, ev)
+	if rec.Reason != "" {
+		line += " — " + model.SanitizeDisplayText(rec.Reason)
+	}
+	return line
+}
+
+func runAudit(ctx context.Context, args []string) (int, error) {
 	if len(args) == 0 {
 		return 2, fmt.Errorf("usage: latis audit <status|set> [flags]")
 	}
@@ -980,6 +1050,8 @@ func runAudit(args []string) (int, error) {
 	case "status":
 		fs := flag.NewFlagSet("audit status", flag.ContinueOnError)
 		repoFlag := fs.String("repo", "", "repository root (default \".\")")
+		limit := fs.Int("limit", 50, "maximum finding records returned (1..200)")
+		offset := fs.Int("offset", 0, "finding record pagination offset (>= 0)")
 		jsonOut := fs.Bool("json", true, "print JSON summary to stdout")
 		posArgs, err := parseInterleavedFlags(fs, args[1:])
 		if err != nil {
@@ -987,6 +1059,12 @@ func runAudit(args []string) (int, error) {
 		}
 		if len(posArgs) > 1 {
 			return 2, fmt.Errorf("unexpected positional arguments to audit status: %v", posArgs[1:])
+		}
+		if *limit <= 0 || *limit > 200 {
+			return 2, fmt.Errorf("invalid --limit %d (valid: 1..200)", *limit)
+		}
+		if *offset < 0 {
+			return 2, fmt.Errorf("invalid --offset %d (must be >= 0)", *offset)
 		}
 		repo := strings.TrimSpace(*repoFlag)
 		if repo != "" && len(posArgs) > 0 {
@@ -1008,15 +1086,65 @@ func runAudit(args []string) (int, error) {
 			return 1, err
 		}
 		sum := ledger.Summarize(repo)
+		findings := make([]policy.AuditFindingRecord, 0, len(ledger.Findings))
+		for _, rec := range ledger.Findings {
+			findings = append(findings, rec)
+		}
+		sort.Slice(findings, func(i, j int) bool {
+			return findings[i].Fingerprint < findings[j].Fingerprint
+		})
+		startIdx := min(*offset, len(findings))
+		endIdx := min(startIdx+*limit, len(findings))
+		pageFindings := findings[startIdx:endIdx]
+
 		if *jsonOut {
-			writeJSON(sum)
+			writeJSON(auditStatusResponse{
+				LedgerPath:       sum.LedgerPath,
+				Policy:           sum.Policy,
+				CommitSHA:        sum.CommitSHA,
+				UpdatedAt:        sum.UpdatedAt,
+				TotalFiles:       sum.TotalFiles,
+				CleanFiles:       sum.CleanFiles,
+				SkippableFiles:   sum.SkippableFiles,
+				TotalFindings:    sum.TotalFindings,
+				Confirmed:        sum.Confirmed,
+				NeedsValidation:  sum.NeedsValidation,
+				Rejected:         sum.Rejected,
+				ManualAssertions: sum.ManualAssertions,
+				EpistemicNote:    auditEpistemicNote,
+				Offset:           startIdx,
+				Limit:            *limit,
+				Truncated:        endIdx < len(findings),
+				Findings:         pageFindings,
+			})
 		} else {
-			polLabel := sum.Policy
+			polLabel := model.SanitizeDisplayText(sum.Policy)
 			if polLabel == "" {
 				polLabel = "no ledger"
 			}
-			fmt.Printf("latis audit (%s): %d files (%d clean, %d skippable), %d findings (%d confirmed, %d needs_validation, %d rejected)\n",
-				polLabel, sum.TotalFiles, sum.CleanFiles, sum.SkippableFiles, sum.TotalFindings, sum.Confirmed, sum.NeedsValidation, sum.Rejected)
+			findingSummary := fmt.Sprintf("%d confirmed, %d needs_validation, %d rejected",
+				sum.Confirmed, sum.NeedsValidation, sum.Rejected)
+			if sum.ManualAssertions > 0 {
+				noun := "manual assertions"
+				if sum.ManualAssertions == 1 {
+					noun = "manual assertion"
+				}
+				findingSummary += fmt.Sprintf(", %d %s", sum.ManualAssertions, noun)
+			}
+			fmt.Printf("latis audit (%s): %d files (%d clean, %d skippable), %d findings (%s)\n",
+				polLabel, sum.TotalFiles, sum.CleanFiles, sum.SkippableFiles, sum.TotalFindings, findingSummary)
+			if sum.CommitSHA != "" {
+				fmt.Printf("Revision: %s\n", model.SanitizeDisplayText(sum.CommitSHA))
+			}
+			for _, rec := range pageFindings {
+				fmt.Println(formatAuditStatusFindingLine(rec))
+			}
+			if endIdx < len(findings) {
+				fmt.Printf("  ... (%d of %d shown; pass --offset %d for more)\n", len(pageFindings), len(findings), endIdx)
+			}
+			if sum.TotalFindings > 0 {
+				fmt.Printf("Note: %s\n", auditEpistemicNote)
+			}
 		}
 		return 0, nil
 
@@ -1044,13 +1172,17 @@ func runAudit(args []string) (int, error) {
 		if statErr != nil || !info.IsDir() {
 			return 2, fmt.Errorf("--repo path %q must be an existing directory", *repo)
 		}
+		headSHA := repoHeadSHA(ctx, *repo)
 		rec := policy.AuditFindingRecord{
-			Fingerprint:    model.Fingerprint(trimmedFP),
-			RuleID:         model.RuleID(strings.TrimSpace(*rule)),
-			File:           strings.TrimSpace(*file),
-			Status:         model.AuditStatus(strings.TrimSpace(*status)),
-			EvidenceSource: model.EvidenceSource(strings.TrimSpace(*evidence)),
-			Reason:         strings.TrimSpace(*reason),
+			Fingerprint:       model.Fingerprint(trimmedFP),
+			RuleID:            model.RuleID(strings.TrimSpace(*rule)),
+			File:              strings.TrimSpace(*file),
+			Status:            model.AuditStatus(strings.TrimSpace(*status)),
+			EvidenceSource:    model.EvidenceSource(strings.TrimSpace(*evidence)),
+			ManualAssertion:   true,
+			Origin:            "manual",
+			EvidenceCommitSHA: headSHA,
+			Reason:            strings.TrimSpace(*reason),
 		}
 		if valErr := policy.NewAuditStateLedger().UpsertFinding(rec); valErr != nil {
 			return 2, valErr
@@ -1440,15 +1572,19 @@ func writeScanArtifacts(res *model.ScanResult, cbomPath, sarifPath string) error
 		}
 	}
 	if sarifPath != "" {
-		if err := writeSARIFArtifact(res.ActiveFindings, sarifPath, res.Pack); err != nil {
+		if err := writeSARIFArtifactWithOptions(res.ActiveFindings, sarifPath, output.SARIFOptions{
+			Pack:             res.Pack,
+			CommitSHA:        res.CommitSHA,
+			WorkingTreeDirty: res.WorkingTreeDirty,
+		}); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func writeSARIFArtifact(findings []model.Finding, sarifPath string, pack model.PackID) error {
-	b, err := output.RenderSARIFForPack(findings, version, pack)
+func writeSARIFArtifactWithOptions(findings []model.Finding, sarifPath string, opts output.SARIFOptions) error {
+	b, err := output.RenderSARIFWithOptions(findings, version, opts)
 	if err != nil {
 		return err
 	}

@@ -81,19 +81,32 @@ func TestEnumIsValid(t *testing.T) {
 
 	t.Run("Posture", func(t *testing.T) {
 		t.Parallel()
-		for _, v := range []model.Posture{
+		cryptoPostures := []model.Posture{
 			model.PosturePQCReady,
 			model.PostureStopgap,
 			model.PostureQuantumSafe,
 			model.PostureQuantumVulnerable,
-		} {
+		}
+		for _, v := range cryptoPostures {
 			if !v.IsValid() {
 				t.Errorf("Posture(%q).IsValid() = false, want true", v)
 			}
+			if !v.IsCryptoPosture() {
+				t.Errorf("Posture(%q).IsCryptoPosture() = false, want true", v)
+			}
 		}
-		for _, v := range []model.Posture{"", "safe", "PQC-READY", "vulnerable"} {
+		if !model.PostureNonCompliant.IsValid() {
+			t.Errorf("Posture(%q).IsValid() = false, want true", model.PostureNonCompliant)
+		}
+		if model.PostureNonCompliant.IsCryptoPosture() {
+			t.Errorf("Posture(%q).IsCryptoPosture() = true, want false", model.PostureNonCompliant)
+		}
+		for _, v := range []model.Posture{"", "safe", "PQC-READY", "NON-COMPLIANT", "vulnerable"} {
 			if v.IsValid() {
 				t.Errorf("Posture(%q).IsValid() = true, want false", v)
+			}
+			if v.IsCryptoPosture() {
+				t.Errorf("Posture(%q).IsCryptoPosture() = true, want false", v)
 			}
 		}
 	})
@@ -155,6 +168,16 @@ func TestEnumIsValid(t *testing.T) {
 
 func TestPackIDIncludes(t *testing.T) {
 	t.Parallel()
+
+	t.Run("valid non-compliant posture for non-PQC finding", func(t *testing.T) {
+		t.Parallel()
+		f := validFinding()
+		f.RuleID = "LATIS-HARD-001"
+		f.Posture = model.PostureNonCompliant
+		if err := f.ValidateInvariants(); err != nil {
+			t.Fatalf("unexpected error for PostureNonCompliant on Finding: %v", err)
+		}
+	})
 
 	cases := []struct {
 		pack   model.PackID
@@ -233,6 +256,16 @@ func TestFindingValidateInvariants(t *testing.T) {
 		f.EvidenceSource = ""
 		if err := f.ValidateInvariants(); err != nil {
 			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("valid non-compliant posture for non-PQC finding", func(t *testing.T) {
+		t.Parallel()
+		f := validFinding()
+		f.RuleID = "LATIS-HARD-001"
+		f.Posture = model.PostureNonCompliant
+		if err := f.ValidateInvariants(); err != nil {
+			t.Fatalf("unexpected error for PostureNonCompliant on Finding: %v", err)
 		}
 	})
 
@@ -346,6 +379,10 @@ func TestAssetValidateInvariants(t *testing.T) {
 			mutate: func(a *model.Asset) { a.Posture = model.Posture("unknown") },
 		},
 		{
+			name:   "non-crypto posture rejected on asset",
+			mutate: func(a *model.Asset) { a.Posture = model.PostureNonCompliant },
+		},
+		{
 			name:   "negative NIST quantum level",
 			mutate: func(a *model.Asset) { a.NISTQuantumLevel = -1 },
 		},
@@ -430,6 +467,10 @@ func TestScanResultValidateInvariants(t *testing.T) {
 		{
 			name:   "negative FeedbackMuted",
 			mutate: func(r *model.ScanResult) { r.FeedbackMuted = -1 },
+		},
+		{
+			name:   "negative ExpiredWaivers",
+			mutate: func(r *model.ScanResult) { r.ExpiredWaivers = -1 },
 		},
 		{
 			name:   "negative AuditSkipped",

@@ -193,6 +193,64 @@ func sshAuthFindingSeverity(pol policy.Policy, d policy.Decision) model.Severity
 	return sev
 }
 
+func formatSSHAuthMessage(directive, reason string) string {
+	if strings.HasPrefix(reason, "SSH-ML-DSA ") {
+		return fmt.Sprintf("OpenSSH %s uses %s", directive, reason)
+	}
+	return fmt.Sprintf("OpenSSH %s permits %s", directive, reason)
+}
+
+func sshKexRemediation(pol policy.Policy) string {
+	if !pol.AllowSntrupFallback || !pol.AllowClassicalStopgap {
+		return "Set `KexAlgorithms mlkem768x25519-sha256` (OpenSSH >= 9.9)."
+	}
+	return "Set `KexAlgorithms mlkem768x25519-sha256` (OpenSSH >= 9.9; optionally keep `sntrup761x25519-sha512` only for OpenSSH 9.0-9.8 transition peers)."
+}
+
+func sshHostKeyRemediation(pol policy.Policy) string {
+	switch {
+	case pol.MinPQCSigLevel > 2 && !pol.AllowClassicalStopgap:
+		return "Migrate `HostKeyAlgorithms` to composite `ssh-mldsa87-p384`."
+	case !pol.AllowClassicalStopgap:
+		return "Migrate to OpenSSH 10.6+ composite `ssh-mldsa44-ed25519` / `ssh-mldsa87-p384`."
+	case pol.MinPQCSigLevel > 2:
+		return "Migrate to composite `ssh-mldsa87-p384`, or use `ecdsa-sha2-nistp384` / verified 3072-bit RSA stopgap where peers lag."
+	default:
+		return "Migrate to OpenSSH 10.6+ composite `ssh-mldsa44-ed25519` / `ssh-mldsa87-p384`, or use `ecdsa-sha2-nistp384` / verified 3072-bit RSA stopgap where peers lag."
+	}
+}
+
+func sshPubkeyRemediation(pol policy.Policy) string {
+	switch {
+	case pol.MinPQCSigLevel > 2 && !pol.AllowClassicalStopgap:
+		return "Pin `PubkeyAcceptedAlgorithms` to composite `ssh-mldsa87-p384`."
+	case !pol.AllowClassicalStopgap:
+		return "Pin `PubkeyAcceptedAlgorithms` to OpenSSH 10.6+ composite `ssh-mldsa44-ed25519` / `ssh-mldsa87-p384`."
+	case pol.MinPQCSigLevel > 2:
+		return "Pin `PubkeyAcceptedAlgorithms` to composite `ssh-mldsa87-p384` or `ecdsa-sha2-nistp384` interim stopgap."
+	default:
+		return "Pin `PubkeyAcceptedAlgorithms` to composite ML-DSA (OpenSSH 10.6+) or `ecdsa-sha2-nistp384` interim stopgap."
+	}
+}
+
+func sshCASigRemediation(pol policy.Policy) string {
+	if pol.MinPQCSigLevel > 2 {
+		return "Remove obsolete `@openssh.com` ML-DSA names from `CASignatureAlgorithms` and use `ssh-mldsa87-p384`."
+	}
+	return "Remove obsolete `@openssh.com` ML-DSA names from `CASignatureAlgorithms` and use OpenSSH 10.6 `ssh-mldsa44-ed25519`."
+}
+
+func sshPubkeyOmittedRemediation(pol policy.Policy) string {
+	switch {
+	case pol.MinPQCSigLevel > 2 && !pol.AllowClassicalStopgap:
+		return "Add explicit `PubkeyAcceptedAlgorithms ssh-mldsa87-p384`."
+	case !pol.AllowClassicalStopgap:
+		return "Add explicit `PubkeyAcceptedAlgorithms` pinned to OpenSSH 10.6+ composite `ssh-mldsa44-ed25519` / `ssh-mldsa87-p384`."
+	default:
+		return "Add explicit `PubkeyAcceptedAlgorithms` once client fleet supports composite ML-DSA or P-384 user keys."
+	}
+}
+
 type sshEvalState struct {
 	hasAnySSHDirective       bool
 	hasGlobalPubkeyDirective bool
@@ -398,7 +456,7 @@ func evalSSHDirectives(
 					File:        relPath,
 					Line:        lineNo,
 					Message:     fmt.Sprintf("OpenSSH KexAlgorithms uses classical-only KEX: %s", val),
-					Remediation: "Set `KexAlgorithms mlkem768x25519-sha256` (OpenSSH >= 9.9; optionally keep `sntrup761x25519-sha512` only for OpenSSH 9.0-9.8 transition peers).",
+					Remediation: sshKexRemediation(pol),
 					Severity:    model.SeverityError,
 					Posture:     model.PostureQuantumVulnerable,
 					Exempted:    exempt,
@@ -427,8 +485,8 @@ func evalSSHDirectives(
 						RuleID:      policy.RuleSSHAuth,
 						File:        relPath,
 						Line:        lineNo,
-						Message:     fmt.Sprintf("OpenSSH HostKeyAlgorithms permits %s", obs.Reason),
-						Remediation: "Migrate to OpenSSH 10.6+ composite `ssh-mldsa44-ed25519` / `ssh-mldsa87-p384`, or use `ecdsa-sha2-nistp384` / verified 3072-bit RSA stopgap where peers lag.",
+						Message:     formatSSHAuthMessage("HostKeyAlgorithms", obs.Reason),
+						Remediation: sshHostKeyRemediation(pol),
 						Severity:    sshAuthFindingSeverity(pol, obs),
 						Posture:     obs.Posture,
 						Exempted:    exempt,
@@ -457,8 +515,8 @@ func evalSSHDirectives(
 					RuleID:      policy.RuleSSHAuth,
 					File:        relPath,
 					Line:        lineNo,
-					Message:     fmt.Sprintf("OpenSSH HostKeyAlgorithms permits %s", d.Reason),
-					Remediation: "Migrate to OpenSSH 10.6+ composite `ssh-mldsa44-ed25519` / `ssh-mldsa87-p384`, or use `ecdsa-sha2-nistp384` / verified 3072-bit RSA stopgap where peers lag.",
+					Message:     formatSSHAuthMessage("HostKeyAlgorithms", d.Reason),
+					Remediation: sshHostKeyRemediation(pol),
 					Severity:    sshAuthFindingSeverity(pol, d),
 					Posture:     d.Posture,
 					Exempted:    exempt,
@@ -488,8 +546,8 @@ func evalSSHDirectives(
 						RuleID:      policy.RuleSSHAuth,
 						File:        relPath,
 						Line:        lineNo,
-						Message:     fmt.Sprintf("OpenSSH PubkeyAcceptedAlgorithms permits %s", obs.Reason),
-						Remediation: "Pin `PubkeyAcceptedAlgorithms` to composite ML-DSA (OpenSSH 10.6+) or `ecdsa-sha2-nistp384` interim stopgap.",
+						Message:     formatSSHAuthMessage("PubkeyAcceptedAlgorithms", obs.Reason),
+						Remediation: sshPubkeyRemediation(pol),
 						Severity:    sshAuthFindingSeverity(pol, obs),
 						Posture:     obs.Posture,
 						Exempted:    exempt,
@@ -518,8 +576,8 @@ func evalSSHDirectives(
 					RuleID:      policy.RuleSSHAuth,
 					File:        relPath,
 					Line:        lineNo,
-					Message:     fmt.Sprintf("OpenSSH PubkeyAcceptedAlgorithms permits %s", d.Reason),
-					Remediation: "Pin `PubkeyAcceptedAlgorithms` to composite ML-DSA (OpenSSH 10.6+) or `ecdsa-sha2-nistp384` interim stopgap.",
+					Message:     formatSSHAuthMessage("PubkeyAcceptedAlgorithms", d.Reason),
+					Remediation: sshPubkeyRemediation(pol),
 					Severity:    sshAuthFindingSeverity(pol, d),
 					Posture:     d.Posture,
 					Exempted:    exempt,
@@ -549,7 +607,7 @@ func evalSSHDirectives(
 						File:        relPath,
 						Line:        lineNo,
 						Message:     fmt.Sprintf("OpenSSH CASignatureAlgorithms permits %s", d.Reason),
-						Remediation: "Remove obsolete `@openssh.com` ML-DSA names from `CASignatureAlgorithms` and use OpenSSH 10.6 `ssh-mldsa44-ed25519`.",
+						Remediation: sshCASigRemediation(pol),
 						Severity:    d.Severity,
 						Posture:     d.Posture,
 						Exempted:    exempt,
@@ -579,7 +637,7 @@ func evalSSHDirectives(
 					File:        relPath,
 					Line:        lineNo,
 					Message:     fmt.Sprintf("OpenSSH CASignatureAlgorithms permits %s", d.Reason),
-					Remediation: "Remove obsolete `@openssh.com` ML-DSA names from `CASignatureAlgorithms` and use OpenSSH 10.6 `ssh-mldsa44-ed25519`.",
+					Remediation: sshCASigRemediation(pol),
 					Severity:    d.Severity,
 					Posture:     d.Posture,
 					Exempted:    exempt,
@@ -633,7 +691,7 @@ func finalizeSSHPubkeyOmitted(relPath string, pol policy.Policy, state *sshEvalS
 			File:        relPath,
 			Line:        1,
 			Message:     "OpenSSH sshd_config omits PubkeyAcceptedAlgorithms (user-key authentication defaults to classical algorithms)",
-			Remediation: "Add explicit `PubkeyAcceptedAlgorithms` once client fleet supports composite ML-DSA or P-384 user keys.",
+			Remediation: sshPubkeyOmittedRemediation(pol),
 			Severity:    pol.AuthFindingSeverity(model.SeverityNote),
 			Posture:     model.PostureStopgap,
 			IsTest:      isTestPath(relPath),

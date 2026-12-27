@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -420,8 +422,8 @@ func TestReceiptScopeNarrowingAndEnvironmentalSkip(t *testing.T) {
 		if err != nil {
 			t.Fatalf("VerifyReceipt missing manifest check: %v", err)
 		}
-		if manRes.ScopeCompleteness != receipt.ScopeNarrowed || manRes.ChangeAccepted {
-			t.Fatalf("expected ScopeNarrowed when manifest check missing, got %+v", manRes)
+		if manRes.ScopeCompleteness != receipt.ScopeManifestUnmet || manRes.ChangeAccepted {
+			t.Fatalf("expected ScopeManifestUnmet when manifest check missing, got %+v", manRes)
 		}
 	})
 
@@ -1475,11 +1477,11 @@ func TestVerifyReceiptEnforcesBaseManifestAlongsideExplicitManifest(t *testing.T
 	if err != nil {
 		t.Fatalf("VerifyReceipt explicit vs base: %v", err)
 	}
-	if res.ScopeCompleteness != receipt.ScopeNarrowed || res.ChangeAccepted {
-		t.Fatalf("expected base manifest required check enforced (ScopeNarrowed, rejected), got %+v", res)
+	if res.ScopeCompleteness != receipt.ScopeManifestUnmet || res.ChangeAccepted {
+		t.Fatalf("expected base manifest required check enforced (ScopeManifestUnmet, rejected), got %+v", res)
 	}
 
-	// Unbound required_manifest_digest matching neither base nor explicit manifest fails ScopeNarrowed.
+	// Unbound required_manifest_digest matching neither base nor explicit manifest fails ScopeManifestUnmet.
 	rcpt := loadReceiptFromDisk(t, rcptPath)
 	mismatched := *rcpt
 	mismatched.RequiredManifestDigest = "sha256:" + strings.Repeat("a", 64)
@@ -1499,8 +1501,8 @@ func TestVerifyReceiptEnforcesBaseManifestAlongsideExplicitManifest(t *testing.T
 	if err != nil {
 		t.Fatalf("VerifyReceipt mismatched manifest digest: %v", err)
 	}
-	if digestRes.ScopeCompleteness != receipt.ScopeNarrowed || digestRes.ChangeAccepted {
-		t.Fatalf("expected mismatched required_manifest_digest rejected with ScopeNarrowed, got %+v", digestRes)
+	if digestRes.ScopeCompleteness != receipt.ScopeManifestUnmet || digestRes.ChangeAccepted {
+		t.Fatalf("expected mismatched required_manifest_digest rejected with ScopeManifestUnmet, got %+v", digestRes)
 	}
 
 	// Verify base allow_environmental_skip=false cannot be relaxed by explicit allow_environmental_skip=true.
@@ -2212,5 +2214,298 @@ func TestMigrateReceiptWriteFailureRestoresPriorStepBranch(t *testing.T) {
 	branches := mustGit(t, dir, "branch", "--list", "harden/restore-check")
 	if strings.TrimSpace(branches) != "" {
 		t.Fatalf("expected branch harden/restore-check removed after receipt write failure, got %q", branches)
+	}
+}
+
+func TestVerifyReceiptMissingFileReturnsCleanError(t *testing.T) {
+	t.Parallel()
+	missingPath := filepath.Join(t.TempDir(), "does-not-exist.receipt.json")
+	_, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath: missingPath,
+	})
+	if err == nil {
+		t.Fatal("expected error for missing receipt file")
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected errors.Is(err, os.ErrNotExist), got %v", err)
+	}
+	want := "read receipt " + missingPath + ": file does not exist"
+	if err.Error() != want {
+		t.Fatalf("missing receipt error = %q, want %q", err.Error(), want)
+	}
+}
+
+func TestVerifyReceiptContinuityMetadataCurrentHeadAndSkippedChecks(t *testing.T) {
+	t.Parallel()
+	dir := initGitRepo(t, map[string]string{
+		"nginx.conf": receiptBadNginx,
+	})
+	commitFile(t, dir, "fix-waf", "nginx.conf", receiptGoodNginx, "harden nginx")
+	// Leave primary checkout on main (distinct from accepted commit fix-waf).
+	mustGit(t, dir, "checkout", "main")
+	mainSHA := strings.TrimSpace(mustGit(t, dir, "rev-parse", "main"))
+	fixSHA := strings.TrimSpace(mustGit(t, dir, "rev-parse", "fix-waf"))
+
+	pol := hardeningPolicy(t, model.PackHardening)
+	planPath := filepath.Join(t.TempDir(), "env-plan.json")
+	rawPlan, err := json.Marshal(plan.Plan{
+		BaseBranch: "main",
+		Pack:       model.PackHardening,
+		Steps: []plan.Step{{
+			ID:         "harden-nginx-env",
+			Wave:       1,
+			Scope:      plan.ScopeRepoHardening,
+			BaseBranch: "main",
+			Branch:     "fix-waf",
+			Files:      []string{"nginx.conf"},
+			Rules:      []model.RuleID{policy.RuleHardeningWAF},
+			VerifyCmds: []string{"true"},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wErr := os.WriteFile(planPath, rawPlan, 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+
+	rcptPath := filepath.Join(t.TempDir(), "env.receipt.json")
+	rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:    dir,
+		Policy:      pol,
+		PlanPath:    planPath,
+		StepID:      "harden-nginx-env",
+		BaseRef:     "main",
+		HeadRef:     "fix-waf",
+		NoExec:      false,
+		ReceiptPath: rcptPath,
+	})
+	if err != nil {
+		t.Fatalf("RunVerifyStep: %v", err)
+	}
+	if rep.Verdict != model.VerifyVerdictPassed || rep.ReceiptPath != rcptPath {
+		t.Fatalf("expected passed verdict and populated ReceiptPath, got verdict=%q path=%q", rep.Verdict, rep.ReceiptPath)
+	}
+
+	// Replay without --allow-exec reports environmental_skipped, names SkippedChecks, and labels different CurrentHeadSHA.
+	envSkipRes, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath: rcptPath,
+		RepoRoot:    dir,
+		Replay:      true,
+		AllowExec:   false,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceipt without allow-exec: %v", err)
+	}
+	if envSkipRes.Replay != receipt.ReplayEnvironmentalSkipped ||
+		envSkipRes.ChangeAccepted ||
+		envSkipRes.StepID != "harden-nginx-env" ||
+		envSkipRes.Policy != string(policy.ProfileNSAHybrid2026) ||
+		envSkipRes.Pack != model.PackHardening ||
+		envSkipRes.BaseSHA != mainSHA ||
+		envSkipRes.HeadCommitSHA != fixSHA ||
+		envSkipRes.CurrentHeadSHA != mainSHA ||
+		!slices.Contains(envSkipRes.SkippedChecks, "build-test") {
+		t.Fatalf("unexpected environmental_skipped continuity result: %+v", envSkipRes)
+	}
+	skipText := receipt.RenderVerifyText(envSkipRes)
+	for _, want := range []string{
+		"Step:               harden-nginx-env",
+		"Policy / Pack:      nsa-hybrid-2026 / hardening",
+		"Current HEAD SHA:   " + mainSHA + " (differs from receipt commit " + fixSHA[:12],
+		"Skipped checks:     build-test",
+		"Next:               re-run with --allow-exec in an authorized environment to replay skipped environmental check(s): build-test",
+	} {
+		if !strings.Contains(skipText, want) {
+			t.Errorf("RenderVerifyText missing %q:\n%s", want, skipText)
+		}
+	}
+}
+
+func TestVerifyStepScopeOverrideFiltersTargetFindingsAndBlocksPartialAcceptance(t *testing.T) {
+	t.Parallel()
+	dir := initGitRepo(t, map[string]string{
+		"edge/a.conf": receiptBadNginx,
+		"edge/b.conf": receiptBadNginx,
+	})
+	commitFile(t, dir, "fix-a-only", "edge/a.conf", receiptGoodNginx, "harden edge/a.conf only")
+	mustGit(t, dir, "checkout", "main")
+
+	pol := hardeningPolicy(t, model.PackHardening)
+	scanRes, err := scanner.ScanRepo(t.Context(), dir, pol)
+	if err != nil {
+		t.Fatalf("ScanRepo: %v", err)
+	}
+	builtPlan := plan.Build(scanRes, "main")
+	if len(builtPlan.Steps) == 0 || len(builtPlan.Steps[0].Findings) < 2 {
+		t.Fatalf("expected plan step with findings on both a.conf and b.conf, got %+v", builtPlan.Steps)
+	}
+	stepID := builtPlan.Steps[0].ID
+	planPath := filepath.Join(t.TempDir(), "real-plan.json")
+	rawPlan, err := json.Marshal(builtPlan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wErr := os.WriteFile(planPath, rawPlan, 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+
+	rcptPath := filepath.Join(t.TempDir(), "partial.receipt.json")
+	rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:    dir,
+		Policy:      pol,
+		PlanPath:    planPath,
+		StepID:      stepID,
+		BaseRef:     "main",
+		HeadRef:     "fix-a-only",
+		Targets:     []string{"edge/a.conf"},
+		NoExec:      true,
+		ReceiptPath: rcptPath,
+	})
+	if err != nil {
+		t.Fatalf("RunVerifyStep partial override: %v", err)
+	}
+	if !rep.ScopeOverridden || rep.Verdict != model.VerifyVerdictPassed {
+		t.Fatalf("expected ScopeOverridden=true and Verdict=passed when target-findings filtered to effective_targets, got overridden=%t verdict=%q checks=%+v",
+			rep.ScopeOverridden, rep.Verdict, rep.Checks)
+	}
+	if len(rep.StepFindings) != 1 || rep.StepFindings[0].File != "edge/a.conf" {
+		t.Fatalf("expected filtered StepFindings for edge/a.conf only, got %+v", rep.StepFindings)
+	}
+
+	// Receipt verification still blocks partial acceptance unless allow_scope_override=true.
+	blockedRes, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath: rcptPath,
+		RepoRoot:    dir,
+		Replay:      true,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceipt partial override: %v", err)
+	}
+	if blockedRes.Replay != receipt.ReplayMatched || blockedRes.ScopeCompleteness != receipt.ScopeNarrowed || blockedRes.ChangeAccepted {
+		t.Fatalf("expected matched replay + ScopeNarrowed + rejected partial acceptance, got %+v", blockedRes)
+	}
+
+	allowManifest := writeManifestFile(t, t.TempDir(), "allow.json", receipt.RequiredManifest{
+		Schema:             receipt.ManifestSchemaVersion,
+		AllowScopeOverride: true,
+	})
+	allowedRes, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath:          rcptPath,
+		RepoRoot:             dir,
+		RequiredManifestPath: allowManifest,
+		Replay:               true,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceipt with allow_scope_override: %v", err)
+	}
+	if allowedRes.ScopeCompleteness != receipt.ScopeComplete || !allowedRes.ChangeAccepted {
+		t.Fatalf("expected ScopeComplete and accepted with allow_scope_override=true, got %+v", allowedRes)
+	}
+}
+
+func TestVerifyReceiptRetriesTransientWorktreeCommonDirError(t *testing.T) {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not found in PATH")
+	}
+
+	dir := initGitRepo(t, map[string]string{
+		"nginx.conf": receiptBadNginx,
+	})
+	commitFile(t, dir, "fix-waf", "nginx.conf", receiptGoodNginx, "harden nginx")
+	mustGit(t, dir, "checkout", "main")
+
+	pol := hardeningPolicy(t, model.PackHardening)
+	rcptPath := filepath.Join(t.TempDir(), "retry.receipt.json")
+	rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:    dir,
+		Policy:      pol,
+		BaseRef:     "main",
+		HeadRef:     "fix-waf",
+		Targets:     []string{"nginx.conf"},
+		Rules:       []model.RuleID{policy.RuleHardeningWAF},
+		NoExec:      true,
+		ReceiptPath: rcptPath,
+	})
+	if err != nil || rep.Verdict != model.VerifyVerdictPassed {
+		t.Fatalf("RunVerifyStep: err=%v verdict=%q", err, rep.Verdict)
+	}
+
+	binDir := t.TempDir()
+	countFile := filepath.Join(binDir, "worktree-add-count")
+	modeFile := filepath.Join(binDir, "fail-mode")
+	if wErr := os.WriteFile(modeFile, []byte("transient"), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+	shimPath := filepath.Join(binDir, "git")
+	shimScript := "#!/bin/sh\n" +
+		"is_wt_add=0\n" +
+		"prev=\"\"\n" +
+		"for arg in \"$@\"; do\n" +
+		"  if [ \"$prev\" = \"worktree\" ] && [ \"$arg\" = \"add\" ]; then is_wt_add=1; break; fi\n" +
+		"  prev=\"$arg\"\n" +
+		"done\n" +
+		"if [ \"$is_wt_add\" -eq 1 ]; then\n" +
+		"  n=0\n" +
+		"  if [ -f \"" + countFile + "\" ]; then n=$(cat \"" + countFile + "\"); fi\n" +
+		"  n=$((n + 1))\n" +
+		"  printf '%s' \"$n\" > \"" + countFile + "\"\n" +
+		"  mode=$(cat \"" + modeFile + "\")\n" +
+		"  if [ \"$n\" -eq 1 ] && [ \"$mode\" = \"transient\" ]; then\n" +
+		"    echo \"fatal: failed to read '/repo/.git/worktrees/other/commondir': No such file or directory\" >&2\n" +
+		"    exit 128\n" +
+		"  fi\n" +
+		"  if [ \"$mode\" = \"permanent\" ]; then\n" +
+		"    echo \"fatal: invalid reference: nonexistent\" >&2\n" +
+		"    exit 128\n" +
+		"  fi\n" +
+		"fi\n" +
+		"exec \"" + realGit + "\" \"$@\"\n"
+	if wErr := os.WriteFile(shimPath, []byte(shimScript), 0o700); wErr != nil {
+		t.Fatal(wErr)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// Transient commondir failure on first worktree add retries once and succeeds.
+	res, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath: rcptPath,
+		RepoRoot:    dir,
+		Replay:      true,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceipt expected transient worktree add retry to succeed, got err: %v", err)
+	}
+	if res.Replay != receipt.ReplayMatched || !res.ChangeAccepted {
+		t.Fatalf("expected ReplayMatched and ChangeAccepted after transient retry, got %+v", res)
+	}
+	countBytes, rErr := os.ReadFile(countFile)
+	if rErr != nil {
+		t.Fatalf("read worktree add counter: %v", rErr)
+	}
+	if strings.TrimSpace(string(countBytes)) != "2" {
+		t.Fatalf("expected exactly 2 worktree add attempts (1 failure + 1 retry), got %q", strings.TrimSpace(string(countBytes)))
+	}
+
+	// Non-transient worktree add error is NOT retried.
+	if wErr := os.Remove(countFile); wErr != nil {
+		t.Fatal(wErr)
+	}
+	if wErr := os.WriteFile(modeFile, []byte("permanent"), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+	if _, permErr := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath: rcptPath,
+		RepoRoot:    dir,
+		Replay:      true,
+	}); permErr == nil {
+		t.Fatal("expected error for permanent worktree add failure")
+	}
+	permCount, rErr := os.ReadFile(countFile)
+	if rErr != nil {
+		t.Fatalf("read permanent failure counter: %v", rErr)
+	}
+	if strings.TrimSpace(string(permCount)) != "1" {
+		t.Fatalf("expected non-transient worktree error not to retry (1 attempt), got %q", strings.TrimSpace(string(permCount)))
 	}
 }

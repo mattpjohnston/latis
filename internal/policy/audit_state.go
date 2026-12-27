@@ -43,43 +43,85 @@ var (
 		"asset_count":            true,
 		"has_cross_file_signals": true,
 		"audited_at":             true,
+		"scopes":                 true,
+	}
+	auditedScopeStateKeys = map[string]bool{
+		"clean":                  true,
+		"finding_count":          true,
+		"asset_count":            true,
+		"has_cross_file_signals": true,
+		"audited_at":             true,
 	}
 	auditFindingRecordKeys = map[string]bool{
-		"fingerprint":     true,
-		"rule_id":         true,
-		"file":            true,
-		"status":          true,
-		"evidence_source": true,
-		"reason":          true,
-		"commit_sha":      true,
-		"receipt_sha256":  true,
-		"updated_at":      true,
+		"fingerprint":         true,
+		"rule_id":             true,
+		"file":                true,
+		"status":              true,
+		"evidence_source":     true,
+		"manual_assertion":    true,
+		"origin":              true,
+		"reason":              true,
+		"commit_sha":          true,
+		"evidence_commit_sha": true,
+		"receipt_sha256":      true,
+		"updated_at":          true,
 	}
 )
 
-// AuditedFileRecord tracks one repository file's coverage state at a specific content hash and policy.
-type AuditedFileRecord struct {
-	File                string `json:"file"`
-	ContentSHA256       string `json:"content_sha256"`
-	Policy              string `json:"policy"`
+// AuditedScopeState captures per-scope audit coverage for one file at AuditedFileRecord.ContentSHA256.
+type AuditedScopeState struct {
 	Clean               bool   `json:"clean"`
 	FindingCount        int    `json:"finding_count"`
 	AssetCount          int    `json:"asset_count"`
 	HasCrossFileSignals bool   `json:"has_cross_file_signals,omitempty"`
-	AuditedAt           string `json:"audited_at"`
+	AuditedAt           string `json:"audited_at,omitempty"`
+}
+
+// AuditedFileRecord tracks one repository file's coverage state at a specific content hash and policy.
+type AuditedFileRecord struct {
+	File                string                       `json:"file"`
+	ContentSHA256       string                       `json:"content_sha256"`
+	Policy              string                       `json:"policy"`
+	Clean               bool                         `json:"clean"`
+	FindingCount        int                          `json:"finding_count"`
+	AssetCount          int                          `json:"asset_count"`
+	HasCrossFileSignals bool                         `json:"has_cross_file_signals,omitempty"`
+	AuditedAt           string                       `json:"audited_at"`
+	Scopes              map[string]AuditedScopeState `json:"scopes,omitempty"`
+}
+
+// IsCleanAcrossScopes reports whether the file record is clean across all recorded scopes.
+func (r AuditedFileRecord) IsCleanAcrossScopes() bool {
+	if !r.Clean || r.FindingCount > 0 {
+		return false
+	}
+	for _, sc := range r.Scopes {
+		if !sc.Clean || sc.FindingCount > 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // AuditFindingRecord tracks the verification state and evidence provenance of a finding fingerprint.
 type AuditFindingRecord struct {
-	Fingerprint    model.Fingerprint    `json:"fingerprint"`
-	RuleID         model.RuleID         `json:"rule_id,omitempty"`
-	File           string               `json:"file,omitempty"`
-	Status         model.AuditStatus    `json:"status"`
-	EvidenceSource model.EvidenceSource `json:"evidence_source"`
-	Reason         string               `json:"reason,omitempty"`
-	CommitSHA      string               `json:"commit_sha,omitempty"`
-	ReceiptSHA256  string               `json:"receipt_sha256,omitempty"`
-	UpdatedAt      string               `json:"updated_at"`
+	Fingerprint       model.Fingerprint    `json:"fingerprint"`
+	RuleID            model.RuleID         `json:"rule_id,omitempty"`
+	File              string               `json:"file,omitempty"`
+	Status            model.AuditStatus    `json:"status"`
+	EvidenceSource    model.EvidenceSource `json:"evidence_source"`
+	ManualAssertion   bool                 `json:"manual_assertion,omitempty"`
+	Origin            string               `json:"origin,omitempty"`
+	Reason            string               `json:"reason,omitempty"`
+	CommitSHA         string               `json:"commit_sha,omitempty"`
+	EvidenceCommitSHA string               `json:"evidence_commit_sha,omitempty"`
+	ReceiptSHA256     string               `json:"receipt_sha256,omitempty"`
+	UpdatedAt         string               `json:"updated_at"`
+}
+
+// IsManualAssertion reports whether r was recorded as a manual caller-supplied assertion.
+func (r AuditFindingRecord) IsManualAssertion() bool {
+	return r.ManualAssertion || strings.EqualFold(strings.TrimSpace(r.Origin), "manual")
 }
 
 // AuditStateLedger persists file coverage and finding verification states in .latis/audit-state.json.
@@ -319,8 +361,26 @@ func parseAuditState(data []byte) (*AuditStateLedger, error) {
 				return nil, fmt.Errorf("audit state files: %w", fErr)
 			}
 			for rel, rawRec := range fileMap {
-				if _, recErr := decodeStrictObjectKeys(rawRec, auditedFileRecordKeys); recErr != nil {
+				recFields, recErr := decodeStrictObjectKeys(rawRec, auditedFileRecordKeys)
+				if recErr != nil {
 					return nil, fmt.Errorf("audit state file entry %q: %w", rel, recErr)
+				}
+				if rawScopes, hasScopes := recFields["scopes"]; hasScopes {
+					trimmedScopes := bytes.TrimSpace(rawScopes)
+					if !bytes.Equal(trimmedScopes, []byte("null")) {
+						scopeMap, sErr := decodeStrictObjectKeys(trimmedScopes, nil)
+						if sErr != nil {
+							return nil, fmt.Errorf("audit state file entry %q scopes: %w", rel, sErr)
+						}
+						for scopeKey, rawScope := range scopeMap {
+							if strings.TrimSpace(scopeKey) == "" || strings.TrimSpace(scopeKey) != scopeKey {
+								return nil, fmt.Errorf("audit state file entry %q has empty or untrimmed scope key %q", rel, scopeKey)
+							}
+							if _, scErr := decodeStrictObjectKeys(rawScope, auditedScopeStateKeys); scErr != nil {
+								return nil, fmt.Errorf("audit state file entry %q scope %q: %w", rel, scopeKey, scErr)
+							}
+						}
+					}
 				}
 			}
 		}
@@ -524,7 +584,7 @@ func UpdateAuditState(repoRoot string, fn func(*AuditStateLedger) error) (*Audit
 }
 
 // CanSkipCleanFile reports whether relFile can be safely skipped during a follow-up scan.
-// Only files proven clean under the exact same policy and content SHA-256, with zero findings,
+// Only files proven clean under the exact same policy scope and content SHA-256, with zero findings,
 // zero CBOM assets, and zero cross-file runtime/SSH signals, are eligible so CBOM and compat checks
 // remain 100% lossless.
 func (l *AuditStateLedger) CanSkipCleanFile(relFile, contentSHA256, policyName string) bool {
@@ -533,19 +593,39 @@ func (l *AuditStateLedger) CanSkipCleanFile(relFile, contentSHA256, policyName s
 	}
 	norm := normalizeLedgerRelPath(relFile)
 	rec, ok := l.Files[norm]
-	if !ok {
+	if !ok || rec.ContentSHA256 == "" || !strings.EqualFold(rec.ContentSHA256, contentSHA256) {
 		return false
+	}
+	if len(rec.Scopes) > 0 {
+		sc, hasScope := rec.Scopes[policyName]
+		if !hasScope {
+			return false
+		}
+		return sc.Clean &&
+			sc.FindingCount == 0 &&
+			!sc.HasCrossFileSignals &&
+			sc.AssetCount == 0
 	}
 	return rec.Clean &&
 		rec.FindingCount == 0 &&
 		!rec.HasCrossFileSignals &&
 		rec.AssetCount == 0 &&
-		rec.Policy == policyName &&
-		rec.ContentSHA256 != "" &&
-		strings.EqualFold(rec.ContentSHA256, contentSHA256)
+		rec.Policy == policyName
 }
 
-// RecordFile validates and upserts one audited file coverage record.
+func auditScopePackFamily(scope string) string {
+	_, packPart, hasPlus := strings.Cut(strings.TrimSpace(scope), "+")
+	if !hasPlus {
+		return "pqc"
+	}
+	if base, _, hasCfg := strings.Cut(packPart, "+cfg-"); hasCfg {
+		return base
+	}
+	return packPart
+}
+
+// RecordFile validates and upserts one audited file coverage record, preserving
+// distinct pack-scope results when the file's ContentSHA256 has not changed.
 func (l *AuditStateLedger) RecordFile(rec AuditedFileRecord) error {
 	if l == nil {
 		return errors.New("cannot record file on nil audit state ledger")
@@ -562,6 +642,60 @@ func (l *AuditStateLedger) RecordFile(rec AuditedFileRecord) error {
 	if l.Files == nil {
 		l.Files = map[string]AuditedFileRecord{}
 	}
+	if existing, ok := l.Files[norm]; ok && len(rec.Scopes) == 0 && strings.EqualFold(existing.ContentSHA256, rec.ContentSHA256) {
+		merged := make(map[string]AuditedScopeState, len(existing.Scopes)+2)
+		if len(existing.Scopes) > 0 {
+			for k, v := range existing.Scopes {
+				merged[k] = v
+			}
+		} else if existing.Policy != "" {
+			merged[existing.Policy] = AuditedScopeState{
+				Clean:               existing.Clean,
+				FindingCount:        existing.FindingCount,
+				AssetCount:          existing.AssetCount,
+				HasCrossFileSignals: existing.HasCrossFileSignals,
+				AuditedAt:           existing.AuditedAt,
+			}
+		}
+		targetFamily := auditScopePackFamily(rec.Policy)
+		for k := range merged {
+			if k != rec.Policy && auditScopePackFamily(k) == targetFamily {
+				delete(merged, k)
+			}
+		}
+		merged[rec.Policy] = AuditedScopeState{
+			Clean:               rec.Clean,
+			FindingCount:        rec.FindingCount,
+			AssetCount:          rec.AssetCount,
+			HasCrossFileSignals: rec.HasCrossFileSignals,
+			AuditedAt:           rec.AuditedAt,
+		}
+		if len(merged) > 1 {
+			rec.Scopes = merged
+			allClean := true
+			maxFindings := 0
+			maxAssets := 0
+			anyCross := false
+			for _, sc := range merged {
+				if !sc.Clean || sc.FindingCount > 0 {
+					allClean = false
+				}
+				if sc.FindingCount > maxFindings {
+					maxFindings = sc.FindingCount
+				}
+				if sc.AssetCount > maxAssets {
+					maxAssets = sc.AssetCount
+				}
+				if sc.HasCrossFileSignals {
+					anyCross = true
+				}
+			}
+			rec.Clean = allClean
+			rec.FindingCount = maxFindings
+			rec.AssetCount = maxAssets
+			rec.HasCrossFileSignals = anyCross
+		}
+	}
 	l.Files[norm] = rec
 	return nil
 }
@@ -573,6 +707,14 @@ func (l *AuditStateLedger) UpsertFinding(rec AuditFindingRecord) error {
 		return errors.New("cannot upsert finding on nil audit state ledger")
 	}
 	rec.Fingerprint = model.Fingerprint(strings.TrimSpace(string(rec.Fingerprint)))
+	rec.Origin = strings.TrimSpace(rec.Origin)
+	rec.EvidenceCommitSHA = strings.TrimSpace(rec.EvidenceCommitSHA)
+	if strings.EqualFold(rec.Origin, "manual") {
+		rec.Origin = "manual"
+		rec.ManualAssertion = true
+	} else if rec.ManualAssertion && rec.Origin == "" {
+		rec.Origin = "manual"
+	}
 	if err := validateAuditFindingRecord(rec); err != nil {
 		return err
 	}
@@ -598,6 +740,20 @@ func (l *AuditStateLedger) UpsertFinding(rec AuditFindingRecord) error {
 	return nil
 }
 
+// ManualAssertions returns the number of finding records marked as caller-supplied manual assertions.
+func (l *AuditStateLedger) ManualAssertions() int {
+	if l == nil {
+		return 0
+	}
+	count := 0
+	for _, rec := range l.Findings {
+		if rec.IsManualAssertion() {
+			count++
+		}
+	}
+	return count
+}
+
 // LookupFinding returns a stored finding verification record if present.
 func (l *AuditStateLedger) LookupFinding(fp model.Fingerprint) (AuditFindingRecord, bool) {
 	if l == nil || len(l.Findings) == 0 {
@@ -617,12 +773,22 @@ func (l *AuditStateLedger) ApplyFindingState(f *model.Finding) {
 	if rec, ok := l.LookupFinding(f.Fingerprint); ok {
 		f.AuditStatus = rec.Status
 		f.EvidenceSource = rec.EvidenceSource
+		f.ManualAssertion = rec.IsManualAssertion()
+		f.Origin = rec.Origin
+		if f.ManualAssertion && f.Origin == "" {
+			f.Origin = "manual"
+		}
+		if rec.EvidenceCommitSHA != "" {
+			f.EvidenceCommitSHA = rec.EvidenceCommitSHA
+		} else if f.ManualAssertion && rec.CommitSHA != "" {
+			f.EvidenceCommitSHA = rec.CommitSHA
+		}
 		return
 	}
 	if f.AuditStatus != "" && f.EvidenceSource != "" {
 		return
 	}
-	if isLiveWireFileRef(f.File) {
+	if IsLiveWireFileRef(f.File) {
 		f.AuditStatus = model.AuditConfirmed
 		f.EvidenceSource = model.EvidenceWire
 		return
@@ -659,7 +825,7 @@ func (l *AuditStateLedger) RecordFindings(findings []model.Finding, policyName, 
 		status := f.AuditStatus
 		source := f.EvidenceSource
 		if status == "" || source == "" {
-			if isLiveWireFileRef(f.File) {
+			if IsLiveWireFileRef(f.File) {
 				status = model.AuditConfirmed
 				source = model.EvidenceWire
 			} else {
@@ -670,9 +836,10 @@ func (l *AuditStateLedger) RecordFindings(findings []model.Finding, policyName, 
 
 		reason := ""
 		if existing, ok := l.Findings[f.Fingerprint]; ok {
-			// Never downgrade explicit confirmed/rejected or non-static provenance on a static rescan.
+			// Never downgrade explicit confirmed/rejected, non-static provenance, or manual
+			// assertions on a static rescan.
 			if source == model.EvidenceStatic &&
-				(existing.EvidenceSource != model.EvidenceStatic || existing.Status != model.AuditNeedsValidation) {
+				(existing.EvidenceSource != model.EvidenceStatic || existing.Status != model.AuditNeedsValidation || existing.IsManualAssertion()) {
 				continue
 			}
 			// Never overwrite an explicit human or challenger rejection during automated wire recording.
@@ -702,17 +869,18 @@ func (l *AuditStateLedger) RecordFindings(findings []model.Finding, policyName, 
 
 // AuditStateSummary aggregates counts from AuditStateLedger for CLI reporting.
 type AuditStateSummary struct {
-	LedgerPath      string `json:"ledger_path"`
-	Policy          string `json:"policy,omitempty"`
-	CommitSHA       string `json:"commit_sha,omitempty"`
-	UpdatedAt       string `json:"updated_at,omitempty"`
-	TotalFiles      int    `json:"total_files"`
-	CleanFiles      int    `json:"clean_files"`
-	SkippableFiles  int    `json:"skippable_files"`
-	TotalFindings   int    `json:"total_findings"`
-	Confirmed       int    `json:"confirmed"`
-	NeedsValidation int    `json:"needs_validation"`
-	Rejected        int    `json:"rejected"`
+	LedgerPath       string `json:"ledger_path"`
+	Policy           string `json:"policy,omitempty"`
+	CommitSHA        string `json:"commit_sha,omitempty"`
+	UpdatedAt        string `json:"updated_at,omitempty"`
+	TotalFiles       int    `json:"total_files"`
+	CleanFiles       int    `json:"clean_files"`
+	SkippableFiles   int    `json:"skippable_files"`
+	TotalFindings    int    `json:"total_findings"`
+	Confirmed        int    `json:"confirmed"`
+	NeedsValidation  int    `json:"needs_validation"`
+	Rejected         int    `json:"rejected"`
+	ManualAssertions int    `json:"manual_assertions,omitempty"`
 }
 
 // Summarize computes aggregate coverage and finding-state counts.
@@ -726,15 +894,8 @@ func (l *AuditStateLedger) Summarize(repoRoot string) AuditStateSummary {
 	s.Policy = l.Policy
 	s.CommitSHA = l.CommitSHA
 	s.UpdatedAt = l.UpdatedAt
-	s.TotalFiles = len(l.Files)
-	for _, rec := range l.Files {
-		if rec.Clean {
-			s.CleanFiles++
-			if !rec.HasCrossFileSignals && rec.AssetCount == 0 && (l.Policy == "" || rec.Policy == l.Policy) {
-				s.SkippableFiles++
-			}
-		}
-	}
+
+	activeFindingFiles := make(map[string]bool, len(l.Findings))
 	s.TotalFindings = len(l.Findings)
 	for _, rec := range l.Findings {
 		switch rec.Status {
@@ -745,11 +906,38 @@ func (l *AuditStateLedger) Summarize(repoRoot string) AuditStateSummary {
 		case model.AuditRejected:
 			s.Rejected++
 		}
+		if rec.IsManualAssertion() {
+			s.ManualAssertions++
+		}
+		if rec.File != "" && !IsLiveWireFileRef(rec.File) && rec.Status != model.AuditRejected {
+			if norm := normalizeLedgerRelPath(rec.File); norm != "" {
+				activeFindingFiles[norm] = true
+			}
+		}
+	}
+
+	s.TotalFiles = len(l.Files)
+	for rel, rec := range l.Files {
+		norm := normalizeLedgerRelPath(rel)
+		if activeFindingFiles[norm] {
+			continue
+		}
+		if rec.IsCleanAcrossScopes() {
+			s.CleanFiles++
+		}
+		if l.Policy != "" {
+			if l.CanSkipCleanFile(norm, rec.ContentSHA256, l.Policy) {
+				s.SkippableFiles++
+			}
+		} else if rec.IsCleanAcrossScopes() && !rec.HasCrossFileSignals && rec.AssetCount == 0 {
+			s.SkippableFiles++
+		}
 	}
 	return s
 }
 
-func isLiveWireFileRef(fileRef string) bool {
+// IsLiveWireFileRef reports whether fileRef denotes a live wire probe endpoint rather than a repository path.
+func IsLiveWireFileRef(fileRef string) bool {
 	return strings.HasPrefix(fileRef, "tls://") ||
 		strings.HasPrefix(fileRef, "ssh://") ||
 		strings.HasPrefix(fileRef, "jwks://") ||
@@ -802,12 +990,32 @@ func validateAuditedFileRecord(key string, rec AuditedFileRecord) error {
 	if strings.TrimSpace(rec.Policy) == "" {
 		return errors.New("policy is required")
 	}
+	for scopeKey, sc := range rec.Scopes {
+		if strings.TrimSpace(scopeKey) == "" || strings.TrimSpace(scopeKey) != scopeKey {
+			return fmt.Errorf("scope key %q must be non-empty and trimmed", scopeKey)
+		}
+		if sc.FindingCount < 0 {
+			return fmt.Errorf("scope %q finding_count must be >= 0, got %d", scopeKey, sc.FindingCount)
+		}
+		if sc.AssetCount < 0 {
+			return fmt.Errorf("scope %q asset_count must be >= 0, got %d", scopeKey, sc.AssetCount)
+		}
+		if sc.Clean && sc.FindingCount > 0 {
+			return fmt.Errorf("inconsistent scope %q: clean=true with finding_count=%d", scopeKey, sc.FindingCount)
+		}
+		if rec.Clean && (!sc.Clean || sc.FindingCount > 0) {
+			return fmt.Errorf("inconsistent record: clean=true while scope %q has clean=%v finding_count=%d", scopeKey, sc.Clean, sc.FindingCount)
+		}
+	}
 	return nil
 }
 
 func validateAuditFindingRecord(rec AuditFindingRecord) error {
 	if strings.TrimSpace(string(rec.Fingerprint)) == "" {
 		return errors.New("fingerprint is required")
+	}
+	if strings.ContainsRune(rec.Origin, '\x00') || strings.ContainsRune(rec.EvidenceCommitSHA, '\x00') {
+		return errors.New("audit finding metadata must not contain NUL bytes")
 	}
 	switch rec.Status {
 	case model.AuditConfirmed, model.AuditNeedsValidation, model.AuditRejected:

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mattpjohnston/latis/internal/agentpolicy"
+	"github.com/mattpjohnston/latis/internal/gitutil"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
 )
@@ -177,12 +177,41 @@ func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy
 	res.SizeSkipped, res.SizeSkippedFiles = model.CapDisclosedPaths(sizeSkippedPaths)
 	res.NonRegularSkipped = nonRegularSkipped
 	res.CommitSHA = gitHeadSHA(ctx, absRoot)
+	res.WorkingTreeDirty = gitWorkingTreeDirty(ctx, absRoot)
 	policy.AssignOccurrenceIDs(res.CommitSHA, res.ActiveFindings)
 
 	if opts.SaveAuditState {
+		agentPolicyStillOnDisk := false
+		if !pol.IncludesPack(model.PackAgentSec) {
+			if dirInfo, dirErr := root.Lstat(".latis"); dirErr == nil && dirInfo.Mode()&os.ModeSymlink == 0 && dirInfo.IsDir() {
+				if info, statErr := root.Lstat(agentpolicy.DefaultRelPath); statErr == nil && info.Mode().IsRegular() {
+					agentPolicyStillOnDisk = true
+				}
+			}
+		}
+		scannedFiles := make(map[string]bool, len(fileRecords))
+		for _, rec := range fileRecords {
+			scannedFiles[rec.File] = true
+		}
+		activeFPs := make(map[model.Fingerprint]bool, len(res.ActiveFindings))
+		for _, f := range res.ActiveFindings {
+			activeFPs[f.Fingerprint] = true
+		}
+		enabledRules := enabledRuleIDSet(pol)
+		skippedSet := make(map[string]bool, len(sizeSkippedPaths))
+		for _, sp := range sizeSkippedPaths {
+			skippedSet[path.Clean(strings.TrimPrefix(filepath.ToSlash(sp), "./"))] = true
+		}
+
 		if _, updateErr := policy.UpdateAuditState(absRoot, func(latest *policy.AuditStateLedger) error {
 			for rel := range latest.Files {
 				if _, ok := files[rel]; !ok {
+					if rel == agentpolicy.DefaultRelPath && agentPolicyStillOnDisk {
+						continue
+					}
+					if skippedSet[rel] {
+						continue
+					}
 					delete(latest.Files, rel)
 				}
 			}
@@ -191,10 +220,34 @@ func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy
 					return recErr
 				}
 			}
+			for fp, existing := range latest.Findings {
+				if policy.IsLiveWireFileRef(existing.File) || activeFPs[fp] {
+					continue
+				}
+				if existing.EvidenceSource != model.EvidenceStatic || existing.Status != model.AuditNeedsValidation || existing.IsManualAssertion() {
+					continue
+				}
+				normFile := path.Clean(strings.TrimPrefix(filepath.ToSlash(existing.File), "./"))
+				if _, ok := files[normFile]; !ok {
+					if normFile == agentpolicy.DefaultRelPath && agentPolicyStillOnDisk {
+						continue
+					}
+					if skippedSet[normFile] {
+						continue
+					}
+					if normFile != "" && normFile != "." {
+						delete(latest.Findings, fp)
+					}
+					continue
+				}
+				if scannedFiles[normFile] && enabledRules[existing.RuleID] {
+					delete(latest.Findings, fp)
+				}
+			}
 			staticFindings := make([]model.Finding, 0, len(res.ActiveFindings))
 			for _, f := range res.ActiveFindings {
 				if existing, ok := latest.LookupFinding(f.Fingerprint); ok &&
-					(existing.EvidenceSource != model.EvidenceStatic || existing.Status != model.AuditNeedsValidation) {
+					(existing.EvidenceSource != model.EvidenceStatic || existing.Status != model.AuditNeedsValidation || existing.IsManualAssertion()) {
 					continue
 				}
 				f.AuditStatus = ""
@@ -284,7 +337,16 @@ func evaluateFilesWithAuditState(
 		fp, cCount := scanFileBytesWithContext(rel, data, pol, &fileAssets, sshTree, wafIdx)
 		certsInspected += cCount
 		postures = append(postures, fp)
-		assets = append(assets, fileAssets...)
+		relIsTest := isTestPath(rel)
+		for _, a := range fileAssets {
+			if relIsTest || isTestPath(a.File) {
+				if !pol.FlagTestFiles {
+					continue
+				}
+				a.IsTest = true
+			}
+			assets = append(assets, a)
+		}
 		allFindings = append(allFindings, fp.Findings...)
 		if fp.HasParseError && (!isTestPath(rel) || pol.FlagTestFiles) {
 			parseErrorPaths = append(parseErrorPaths, rel)
@@ -322,6 +384,7 @@ func evaluateFilesWithAuditState(
 		exemptedCount  int
 		testSuppressed int
 		feedbackMuted  int
+		expiredWaivers int
 	)
 	for _, f := range allFindings {
 		if !runAgentSec && agentSecRules[f.RuleID] {
@@ -346,6 +409,9 @@ func evaluateFilesWithAuditState(
 				feedbackMuted++
 				continue
 			}
+		} else if expDate, expired := ledger.LookupExpiredWaiver(f.Fingerprint, now); expired {
+			f.ExpiredWaiverDate = expDate
+			expiredWaivers++
 		}
 		auditLedger.ApplyFindingState(&f)
 		activeByFile[f.File]++
@@ -428,6 +494,7 @@ func evaluateFilesWithAuditState(
 		ExemptedCount:     exemptedCount,
 		TestSuppressed:    testSuppressed,
 		FeedbackMuted:     feedbackMuted,
+		ExpiredWaivers:    expiredWaivers,
 		AuditSkipped:      auditSkipped,
 		ParseErrors:       parseErrors,
 		ParseErrorFiles:   parseErrorFiles,
@@ -453,6 +520,17 @@ func hardeningRuleIDSet() map[model.RuleID]bool {
 
 func agentSecRuleIDSet() map[model.RuleID]bool {
 	return packRuleIDSet(model.PackAgentSec)
+}
+
+func enabledRuleIDSet(pol policy.Policy) map[model.RuleID]bool {
+	rules := policy.Rules()
+	set := make(map[model.RuleID]bool, len(rules))
+	for _, r := range rules {
+		if pol.IncludesPack(r.Pack) {
+			set[r.ID] = true
+		}
+	}
+	return set
 }
 
 func collectSortedHardeningControlKeys(hs model.HardeningState) []string {
@@ -680,11 +758,14 @@ func assetPostureSeverityRank(p model.Posture) int {
 }
 
 func gitHeadSHA(ctx context.Context, repoRoot string) string {
-	cmd := exec.CommandContext(ctx, "git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-C", repoRoot, "rev-parse", "HEAD")
-	cmd.Env = append(os.Environ(), "GIT_NO_REPLACE_OBJECTS=1")
+	cmd := gitutil.Command(ctx, repoRoot, "rev-parse", "HEAD")
 	out, err := cmd.Output()
 	if err != nil {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
+}
+
+func gitWorkingTreeDirty(ctx context.Context, repoRoot string) bool {
+	return gitutil.WorkingTreeDirty(ctx, repoRoot, ".latis/audit-state.json", ".latis/.ledger.lock")
 }

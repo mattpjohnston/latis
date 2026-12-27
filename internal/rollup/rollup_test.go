@@ -90,3 +90,111 @@ func TestEstateRollupZeroAssetsDoesNotClaimFullReadiness(t *testing.T) {
 		t.Fatalf("expected 0-asset repo summary to report ReadinessAvailable=false ReadinessPct=0, got %+v", sum.Repos)
 	}
 }
+
+func TestEstateRollupExcludesTestAssetsFromProductionReadiness(t *testing.T) {
+	t.Parallel()
+
+	mixedCBOM := []byte(`{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.7",
+  "metadata": {
+    "component": {
+      "name": "org/mixed-service",
+      "version": "deadbeef"
+    }
+  },
+  "components": [
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "alg:prod:1",
+      "name": "X25519MLKEM768",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "kem",
+          "nistQuantumSecurityLevel": 3
+        }
+      },
+      "properties": [
+        {"name": "latis:posture", "value": "pqc-ready"},
+        {"name": "latis:file", "value": "nginx.conf"},
+        {"name": "latis:line", "value": "10"}
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "alg:test:1",
+      "name": "RSA-2048",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "pke",
+          "nistQuantumSecurityLevel": 0
+        }
+      },
+      "properties": [
+        {"name": "latis:posture", "value": "quantum-vulnerable"},
+        {"name": "latis:file", "value": "tests/fixture_test.go"},
+        {"name": "latis:line", "value": "22"},
+        {"name": "latis:is_test", "value": "true"}
+      ]
+    }
+  ]
+}`)
+
+	testOnlyCBOM := []byte(`{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.7",
+  "metadata": {
+    "component": {
+      "name": "org/tests-only",
+      "version": "cafebabe"
+    }
+  },
+  "components": [
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "alg:test:only",
+      "name": "ES256",
+      "cryptoProperties": {
+        "assetType": "algorithm"
+      },
+      "properties": [
+        {"name": "latis:posture", "value": "quantum-vulnerable"},
+        {"name": "latis:file", "value": "testdata/jwt.py"},
+        {"name": "latis:is_test", "value": "true"}
+      ]
+    }
+  ]
+}`)
+
+	sum, err := rollup.AggregateDocuments([]rollup.Document{
+		{Name: "a-mixed.cbom.json", Data: mixedCBOM},
+		{Name: "b-test-only.cbom.json", Data: testOnlyCBOM},
+	})
+	if err != nil {
+		t.Fatalf("AggregateDocuments: %v", err)
+	}
+
+	if sum.TotalAssets != 1 || sum.TestAssets != 2 || sum.PQCReady != 1 || sum.QuantumVulnerable != 0 {
+		t.Fatalf("expected 1 production asset (pqc-ready) and 2 excluded test assets, got %+v", sum)
+	}
+	if !sum.ReadinessAvailable || sum.ReadinessPct != 100.0 {
+		t.Fatalf("expected 100%% production readiness after excluding test assets, got available=%v pct=%.1f", sum.ReadinessAvailable, sum.ReadinessPct)
+	}
+	if len(sum.TopVulnerable) != 0 {
+		t.Fatalf("expected test-only vulnerable algorithms excluded from TopVulnerable, got %+v", sum.TopVulnerable)
+	}
+	if len(sum.Assets) != 1 || sum.Assets[0].BomRef != "alg:prod:1" {
+		t.Fatalf("expected NDJSON estate rows to exclude test assets, got %+v", sum.Assets)
+	}
+	if len(sum.Repos) != 2 {
+		t.Fatalf("expected 2 repo summaries, got %d", len(sum.Repos))
+	}
+	if r0 := sum.Repos[0]; r0.TotalAssets != 1 || r0.TestAssets != 1 || !r0.ReadinessAvailable || r0.ReadinessPct != 100.0 {
+		t.Fatalf("unexpected mixed-service repo summary: %+v", r0)
+	}
+	if r1 := sum.Repos[1]; r1.TotalAssets != 0 || r1.TestAssets != 1 || r1.ReadinessAvailable || r1.ReadinessPct != 0.0 {
+		t.Fatalf("unexpected tests-only repo summary: %+v", r1)
+	}
+}

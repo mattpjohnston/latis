@@ -64,10 +64,12 @@ var agentSecRemediations = map[model.RuleID]string{
 	policy.RuleAgentSecUnsafeSandbox:   "Keep sandboxing enabled, remove bypass flags, and replace wildcard tool approvals with narrowly scoped explicit allowlists.",
 	policy.RuleAgentSecPathScope:       "Confine agent filesystem and network scopes to explicit repository directories without '/', '..', home secret paths, or standalone '**' globs.",
 	policy.RuleAgentSecCITrigger:       "Restrict untrusted pull_request_target/issue_comment/MR coding-agent workflows to read-only permissions or gated maintainer approval without exposing secrets.",
-	policy.RuleAgentSecPolicyInvalid:   "Fix .latis/agent-policy.json to satisfy latis-agent-policy/v1 strict schema validation (no duplicate/unknown keys, known tools, valid write_globs).",
 }
 
-func agentSecRemediation(ruleID model.RuleID) string {
+func agentSecRemediation(ruleID model.RuleID, relPath string) string {
+	if ruleID == policy.RuleAgentSecPolicyInvalid {
+		return agentSecPolicyInvalidRemediation(relPath)
+	}
 	if msg, ok := agentSecRemediations[ruleID]; ok {
 		return msg
 	}
@@ -85,9 +87,9 @@ func (e *agentSecEmitter) emit(ruleID model.RuleID, key string, line int, msg st
 		File:        e.relPath,
 		Line:        line,
 		Message:     sanitizeFindingText(msg),
-		Remediation: agentSecRemediation(ruleID),
+		Remediation: agentSecRemediation(ruleID, e.relPath),
 		Severity:    model.SeverityError,
-		Posture:     model.PostureQuantumVulnerable,
+		Posture:     model.PostureNonCompliant,
 		Exempted:    exempt,
 		ExemptNote:  exemptNote,
 		IsTest:      isTestPath(e.relPath),

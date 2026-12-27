@@ -301,8 +301,8 @@ func gitCheckoutMatchesCommit(ctx context.Context, repoRoot, commitSHA string) b
 	if err != nil || strings.TrimSpace(string(headOut)) != commitSHA {
 		return false
 	}
-	statusOut, err := gitutil.Command(ctx, repoRoot, "status", "--porcelain").Output()
-	return err == nil && len(bytes.TrimSpace(statusOut)) == 0
+	dirty, ok := gitutil.WorkingTreeDirtyChecked(ctx, repoRoot)
+	return ok && !dirty
 }
 
 func runProofLean(ctx context.Context, args []string) (int, error) {

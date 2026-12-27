@@ -24,7 +24,7 @@ func emitWeakAPISchemaFinding(relPath, opLabel, mediaKey string, lineNo, opLine 
 		Message:     msg,
 		Remediation: "Define an explicit request body schema with `type: object`, explicit `properties`, and `additionalProperties: false`.",
 		Severity:    model.SeverityError,
-		Posture:     model.PostureQuantumVulnerable,
+		Posture:     model.PostureNonCompliant,
 		Exempted:    exempt,
 		ExemptNote:  exemptNote,
 		IsTest:      isTest,

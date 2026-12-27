@@ -81,6 +81,13 @@ func runReceiptVerify(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
+	if res.ParseError != "" {
+		if *jsonOut {
+			writeJSON(res)
+			return 2, nil
+		}
+		return 2, errors.New(res.ParseError)
+	}
 
 	if *jsonOut {
 		writeJSON(res)

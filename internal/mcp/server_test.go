@@ -1352,3 +1352,252 @@ func TestMCPProbeNetworkGuardAndExternalSSRF(t *testing.T) {
 		t.Fatalf("expected IMDS targets to remain blocked under internal vantage, got %+v", intProbe)
 	}
 }
+
+func TestMCPPaginationExclusionCountsAndUnifiedAuditStatus(t *testing.T) {
+	t.Parallel()
+	repoDir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Latis Test",
+			"GIT_AUTHOR_EMAIL=test@latis.invalid",
+			"GIT_COMMITTER_NAME=Latis Test",
+			"GIT_COMMITTER_EMAIL=test@latis.invalid",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	writeFile := func(rel, body string) {
+		t.Helper()
+		full := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runGit("init", "-b", "main")
+	writeFile("clean.go", "package demo\nfunc OK() {}\n")
+	writeFile("go.mod", "module example.com/demo\n\ngo 1.22\n")
+	writeFile("nginx/pqc.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+	writeFile("nginx/exempt.conf", "server {\n  ssl_protocols TLSv1.2; # latis-exempt: legacy partner\n}\n")
+	writeFile("pkg/tls_test.go", "package pkg\nimport \"crypto/tls\"\nfunc f() *tls.Config { return &tls.Config{MinVersion: tls.VersionTLS12} }\n")
+	writeFile("ssh/sshd_config", "KexAlgorithms curve25519-sha256\nHostKeyAlgorithms rsa-sha2-256\n")
+	runGit("add", ".")
+	runGit("commit", "-m", "base")
+
+	// Downgrade branch with multiple regressions and compat warning for latis_diff pagination.
+	runGit("checkout", "-b", "downgrade")
+	writeFile("nginx/pqc.conf", "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n")
+	writeFile("deploy/Dockerfile", "FROM alpine:3.19\nRUN apk add openssl=3.0.13-r0\n")
+	writeFile("app/jwt.py", "import jwt\ntoken = jwt.encode({}, 'k', algorithm='RS256')\n")
+	runGit("add", ".")
+	runGit("commit", "-m", "downgrades")
+	runGit("checkout", "main")
+
+	// Populate feedback ledger (1 active waiver, 1 expired waiver) and audit-state ledger (1 clean file + 1 manual assertion).
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Discover exact fingerprints from a live scan before adding waivers.
+	srvInit, err := mcp.NewServer(mcp.Config{RepoRoot: repoDir, Policy: pol, Pack: model.PackPQC})
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialScanReplies := sendRPC(t, srvInit, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"latis_scan","arguments":{"pack":"pqc"}}}`)
+	initScanPayload, initErr := toolJSON(t, initialScanReplies[0])
+	if initErr {
+		t.Fatalf("initial latis_scan failed: %+v", initScanPayload)
+	}
+	rawFindings := initScanPayload["findings"].([]any)
+	if len(rawFindings) < 2 {
+		t.Fatalf("expected >=2 findings in initial scan, got %+v", rawFindings)
+	}
+	var baseFpKex, baseFpDep model.Fingerprint
+	for _, rf := range rawFindings {
+		fm := rf.(map[string]any)
+		switch model.RuleID(fm["rule_id"].(string)) {
+		case policy.RuleSSHKEX:
+			baseFpKex = model.Fingerprint(fm["fingerprint"].(string))
+		case policy.RuleDepFloor:
+			baseFpDep = model.Fingerprint(fm["fingerprint"].(string))
+		}
+	}
+	if baseFpKex == "" || baseFpDep == "" {
+		t.Fatalf("expected both LATIS-SSH-001 and LATIS-DEP-001 findings in initial scan, got %+v", rawFindings)
+	}
+
+	if _, fbErr := policy.UpdateFeedback(repoDir, func(l *policy.FeedbackLedger) error {
+		if upErr := l.Upsert(policy.FeedbackEntry{
+			Fingerprint: baseFpKex,
+			Status:      model.FeedbackFalsePos,
+			ExpiresAt:   "2099-01-01",
+			Reason:      "active waiver",
+		}); upErr != nil {
+			return upErr
+		}
+		return l.Upsert(policy.FeedbackEntry{
+			Fingerprint: baseFpDep,
+			Status:      model.FeedbackUnimportant,
+			ExpiresAt:   "2020-01-01",
+			Reason:      "expired waiver",
+		})
+	}); fbErr != nil {
+		t.Fatal(fbErr)
+	}
+
+	commitSHA := initScanPayload["commit_sha"].(string)
+	if _, audErr := policy.UpdateAuditState(repoDir, func(l *policy.AuditStateLedger) error {
+		l.Policy = pol.AuditScopeKey()
+		l.CommitSHA = commitSHA
+		if recErr := l.RecordFile(policy.AuditedFileRecord{
+			File:          "clean.go",
+			ContentSHA256: policy.ContentSHA256([]byte("package demo\nfunc OK() {}\n")),
+			Policy:        pol.AuditScopeKey(),
+			Clean:         true,
+		}); recErr != nil {
+			return recErr
+		}
+		return l.UpsertFinding(policy.AuditFindingRecord{
+			Fingerprint:       baseFpDep,
+			RuleID:            policy.RuleDepFloor,
+			File:              "go.mod",
+			Status:            model.AuditConfirmed,
+			EvidenceSource:    model.EvidenceHuman,
+			ManualAssertion:   true,
+			Origin:            "manual",
+			EvidenceCommitSHA: commitSHA,
+			Reason:            "manual review",
+		})
+	}); audErr != nil {
+		t.Fatal(audErr)
+	}
+
+	replies := sendRPC(t, srvInit,
+		// 0: latis_scan exclusion counts
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"latis_scan","arguments":{"pack":"pqc"}}}`,
+		// 1: latis_plan default include_findings=false omits steps[*].findings
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"latis_plan","arguments":{"base":"main","pack":"pqc","limit":1,"offset":0}}}`,
+		// 2: latis_plan include_findings=true + step_id filter
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"latis_plan","arguments":{"base":"main","pack":"pqc","include_findings":true,"step_id":"w1-runtime-floors"}}}`,
+		// 3: latis_plan missing step_id -> step_not_found
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"latis_plan","arguments":{"base":"main","step_id":"no-such-step"}}}`,
+		// 4: latis_plan unknown argument rejected (additionalProperties: false)
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"latis_plan","arguments":{"base":"main","extra_key":true}}}`,
+		// 5: latis_diff paginated limit=1 offset=0
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"latis_diff","arguments":{"range":"main..downgrade","pack":"pqc","limit":1,"offset":0}}}`,
+		// 6: latis_diff paginated limit=1 offset=1
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"latis_diff","arguments":{"range":"main..downgrade","pack":"pqc","limit":1,"offset":1}}}`,
+		// 7: latis_audit_status unified summary + findings
+		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"latis_audit_status","arguments":{"limit":10,"offset":0}}}`,
+	)
+	if len(replies) != 8 {
+		t.Fatalf("expected 8 replies, got %d", len(replies))
+	}
+
+	// 0: latis_scan exposes exempted_count, test_suppressed, feedback_muted, audit_skipped, expired_waivers.
+	scanOut, isErr := toolJSON(t, replies[0])
+	if isErr {
+		t.Fatalf("latis_scan failed: %+v", scanOut)
+	}
+	if int(scanOut["exempted_count"].(float64)) < 1 ||
+		int(scanOut["test_suppressed"].(float64)) < 1 ||
+		int(scanOut["feedback_muted"].(float64)) != 1 ||
+		int(scanOut["expired_waivers"].(float64)) != 1 {
+		t.Fatalf("expected populated exclusion counts in latis_scan, got %+v", scanOut)
+	}
+	if _, hasAuditSkipped := scanOut["audit_skipped"]; !hasAuditSkipped {
+		t.Fatalf("expected audit_skipped key in latis_scan output, got %+v", scanOut)
+	}
+
+	// 1: latis_plan default omits steps[*].findings and paginates steps.
+	planCompact, isErr := toolJSON(t, replies[1])
+	if isErr {
+		t.Fatalf("compact latis_plan failed: %+v", planCompact)
+	}
+	if planCompact["include_findings"] != false || planCompact["truncated"] != true {
+		t.Fatalf("expected include_findings=false and truncated=true for limit=1, got %+v", planCompact)
+	}
+	compactSteps := planCompact["steps"].([]any)
+	if len(compactSteps) != 1 {
+		t.Fatalf("expected 1 paginated step, got %d", len(compactSteps))
+	}
+	firstStep := compactSteps[0].(map[string]any)
+	if _, hasFindings := firstStep["findings"]; hasFindings {
+		t.Fatalf("default latis_plan must omit steps[*].findings, got %+v", firstStep)
+	}
+	for _, reqKey := range []string{"id", "wave", "branch", "base_branch", "depends_on", "files", "rules", "finding_count", "verify_cmds"} {
+		if _, ok := firstStep[reqKey]; !ok {
+			t.Errorf("compact latis_plan step missing required key %q: %+v", reqKey, firstStep)
+		}
+	}
+
+	// 2: latis_plan include_findings=true + step_id filter includes findings.
+	planFull, isErr := toolJSON(t, replies[2])
+	if isErr {
+		t.Fatalf("filtered latis_plan failed: %+v", planFull)
+	}
+	fullSteps := planFull["steps"].([]any)
+	if len(fullSteps) != 1 || fullSteps[0].(map[string]any)["id"] != "w1-runtime-floors" {
+		t.Fatalf("unexpected step_id filtered steps: %+v", fullSteps)
+	}
+	stepFindings, hasStepFindings := fullSteps[0].(map[string]any)["findings"].([]any)
+	if !hasStepFindings || len(stepFindings) == 0 {
+		t.Fatalf("expected non-empty steps[0].findings when include_findings=true, got %+v", fullSteps[0])
+	}
+
+	// 3 & 4: step_not_found and strict argument validation.
+	if errOut, errFlag := toolJSON(t, replies[3]); !errFlag || errOut["error_code"] != "step_not_found" {
+		t.Fatalf("expected step_not_found for missing step_id, got err=%v payload=%+v", errFlag, errOut)
+	}
+	if errOut, errFlag := toolJSON(t, replies[4]); !errFlag || errOut["error_code"] != "invalid_argument" {
+		t.Fatalf("expected invalid_argument for unknown latis_plan key, got err=%v payload=%+v", errFlag, errOut)
+	}
+
+	// 5 & 6: latis_diff pagination over regressions.
+	diffPage0, isErr := toolJSON(t, replies[5])
+	if isErr {
+		t.Fatalf("latis_diff page 0 failed: %+v", diffPage0)
+	}
+	totalRegs := int(diffPage0["total_regressions"].(float64))
+	if totalRegs < 2 || diffPage0["truncated"] != true || len(diffPage0["regressions"].([]any)) != 1 {
+		t.Fatalf("expected total_regressions>=2, truncated=true, len(regressions)=1 on page 0, got %+v", diffPage0)
+	}
+	diffPage1, isErr := toolJSON(t, replies[6])
+	if isErr || len(diffPage1["regressions"].([]any)) != 1 || int(diffPage1["offset"].(float64)) != 1 {
+		t.Fatalf("unexpected latis_diff page 1: err=%v payload=%+v", isErr, diffPage1)
+	}
+	fp0 := diffPage0["regressions"].([]any)[0].(map[string]any)["fingerprint"]
+	fp1 := diffPage1["regressions"].([]any)[0].(map[string]any)["fingerprint"]
+	if fp0 == fp1 {
+		t.Fatalf("expected distinct paginated regressions across offset 0 and 1, got %v", fp0)
+	}
+
+	// 7: unified latis_audit_status summary counts + findings.
+	auditOut, isErr := toolJSON(t, replies[7])
+	if isErr {
+		t.Fatalf("latis_audit_status failed: %+v", auditOut)
+	}
+	if auditOut["policy"] != pol.AuditScopeKey() ||
+		auditOut["commit_sha"] != commitSHA ||
+		int(auditOut["total_files"].(float64)) != 1 ||
+		int(auditOut["file_count"].(float64)) != 1 ||
+		int(auditOut["clean_files"].(float64)) != 1 ||
+		int(auditOut["skippable_files"].(float64)) != 1 ||
+		int(auditOut["total_findings"].(float64)) != 1 ||
+		int(auditOut["confirmed"].(float64)) != 1 ||
+		int(auditOut["manual_assertions"].(float64)) != 1 ||
+		!strings.Contains(auditOut["epistemic_note"].(string), "not independently replayable") {
+		t.Fatalf("unexpected unified latis_audit_status payload: %+v", auditOut)
+	}
+	auditFindings := auditOut["findings"].([]any)
+	if len(auditFindings) != 1 || auditFindings[0].(map[string]any)["manual_assertion"] != true {
+		t.Fatalf("expected manual_assertion=true in audit findings, got %+v", auditFindings)
+	}
+}

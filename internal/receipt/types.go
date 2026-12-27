@@ -1,6 +1,8 @@
 package receipt
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path"
@@ -88,6 +90,7 @@ type ObligationEntry struct {
 	Method               model.EvidenceMethod  `json:"method"`
 	Outcome              model.CheckOutcome    `json:"outcome"`
 	ReasonCode           model.ReasonCode      `json:"reason_code,omitempty"`
+	Enforcement          string                `json:"enforcement,omitempty"`
 	Scope                string                `json:"scope,omitempty"`
 	PolicyDigest         string                `json:"policy_digest,omitempty"`
 	SemanticsDigest      string                `json:"semantics_digest,omitempty"`
@@ -101,13 +104,15 @@ type ObligationEntry struct {
 
 // FindingRef binds a receipt to a specific finding identity and source location.
 type FindingRef struct {
-	OccurrenceID string            `json:"occurrence_id,omitempty"`
-	Fingerprint  model.Fingerprint `json:"fingerprint"`
-	RuleID       model.RuleID      `json:"rule_id"`
-	Severity     model.Severity    `json:"severity,omitempty"`
-	Message      string            `json:"message,omitempty"`
-	File         string            `json:"file"`
-	Line         int               `json:"line,omitempty"`
+	OccurrenceID   string               `json:"occurrence_id,omitempty"`
+	Fingerprint    model.Fingerprint    `json:"fingerprint"`
+	RuleID         model.RuleID         `json:"rule_id"`
+	Severity       model.Severity       `json:"severity,omitempty"`
+	Message        string               `json:"message,omitempty"`
+	File           string               `json:"file"`
+	Line           int                  `json:"line,omitempty"`
+	AuditStatus    model.AuditStatus    `json:"audit_status,omitempty"`
+	EvidenceSource model.EvidenceSource `json:"evidence_source,omitempty"`
 }
 
 // ChallengerEntry records non-authoritative adversarial challenger review metadata.
@@ -303,6 +308,9 @@ func (r *Receipt) ValidateInvariants() error {
 		if !ob.Evidence.Kind.IsValid() {
 			return fmt.Errorf("receipt invariant violated: obligation %q has invalid evidence.kind %q", ob.ID, ob.Evidence.Kind)
 		}
+		if ob.Enforcement != "" && !isValidObligationEnforcement(ob.Enforcement) {
+			return fmt.Errorf("receipt invariant violated: obligation %q has invalid enforcement %q", ob.ID, ob.Enforcement)
+		}
 	}
 	for i, ref := range r.StepFindings {
 		if ref.Line < 0 {
@@ -311,6 +319,12 @@ func (r *Receipt) ValidateInvariants() error {
 		if ref.Severity != "" && !ref.Severity.IsValid() {
 			return fmt.Errorf("receipt invariant violated: step_finding %d has invalid severity %q", i, ref.Severity)
 		}
+		if ref.AuditStatus != "" && !ref.AuditStatus.IsValid() {
+			return fmt.Errorf("receipt invariant violated: step_finding %d has invalid audit_status %q", i, ref.AuditStatus)
+		}
+		if ref.EvidenceSource != "" && !ref.EvidenceSource.IsValid() {
+			return fmt.Errorf("receipt invariant violated: step_finding %d has invalid evidence_source %q", i, ref.EvidenceSource)
+		}
 	}
 	for i, ref := range r.FindingRefs {
 		if ref.Line < 0 {
@@ -318,6 +332,12 @@ func (r *Receipt) ValidateInvariants() error {
 		}
 		if ref.Severity != "" && !ref.Severity.IsValid() {
 			return fmt.Errorf("receipt invariant violated: finding_ref %d has invalid severity %q", i, ref.Severity)
+		}
+		if ref.AuditStatus != "" && !ref.AuditStatus.IsValid() {
+			return fmt.Errorf("receipt invariant violated: finding_ref %d has invalid audit_status %q", i, ref.AuditStatus)
+		}
+		if ref.EvidenceSource != "" && !ref.EvidenceSource.IsValid() {
+			return fmt.Errorf("receipt invariant violated: finding_ref %d has invalid evidence_source %q", i, ref.EvidenceSource)
 		}
 	}
 	if r.Challenger != nil && r.Challenger.Authoritative {
@@ -510,13 +530,96 @@ func normalizeSortedSet(items []string) []string {
 	return slices.Compact(out)
 }
 
+func isValidObligationEnforcement(level string) bool {
+	switch level {
+	case "declared", "evaluated", "actively_enforced", "externally_verified":
+		return true
+	default:
+		return false
+	}
+}
+
+func classifyWrongKindReceiptJSON(data []byte) string {
+	if bytes.IndexByte(data, 0) >= 0 {
+		return ""
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(data, &obj); err != nil || len(obj) == 0 {
+		return ""
+	}
+	if rawSchema, ok := obj["schema"]; ok {
+		var schema string
+		if json.Unmarshal(rawSchema, &schema) == nil {
+			if schema == SchemaVersion {
+				return ""
+			}
+			switch {
+			case schema == ManifestSchemaVersion:
+				return "input is a required-checks manifest, not a latis-receipt/v1 receipt; pass it via --required-manifest <path>"
+			case schema == "latis-agent-policy/v1" || strings.HasPrefix(schema, "latis-agent-policy/"):
+				return "input is an agent policy document, not a latis-receipt/v1 receipt; generate a receipt with 'latis verify-step --receipt <path>'"
+			}
+		}
+	}
+	if rawSV, ok := obj["schema_version"]; ok {
+		var sv string
+		if json.Unmarshal(rawSV, &sv) == nil && strings.HasPrefix(sv, "latis-verify-step/") {
+			return "input is a verify-step report, not a latis-receipt/v1 receipt; pass --receipt <path> to 'latis verify-step' to write a receipt"
+		}
+	}
+	if rawBom, ok := obj["bomFormat"]; ok {
+		var bom string
+		if json.Unmarshal(rawBom, &bom) == nil && bom == "CycloneDX" {
+			return "input is a CycloneDX CBOM report, not a latis-receipt/v1 receipt; generate a receipt with 'latis verify-step --receipt <path>'"
+		}
+	}
+	if _, hasRuns := obj["runs"]; hasRuns {
+		if rawVer, ok := obj["version"]; ok {
+			var ver string
+			if json.Unmarshal(rawVer, &ver) == nil && ver == "2.1.0" {
+				return "input is a SARIF report, not a latis-receipt/v1 receipt; generate a receipt with 'latis verify-step --receipt <path>'"
+			}
+		}
+	}
+	hasAny := func(keys ...string) bool {
+		for _, k := range keys {
+			if _, ok := obj[k]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	if hasAny("gate_status", "regressions", "compat_issues") {
+		return "input is a diff gate report, not a latis-receipt/v1 receipt; generate a receipt with 'latis verify-step --receipt <path>'"
+	}
+	if hasAny("runner", "max_retries") && hasAny("steps") {
+		return "input is a migration report, not a latis-receipt/v1 receipt; pass --receipt-dir <dir> to 'latis migrate' to write receipts"
+	}
+	if hasAny("steps") && hasAny("total_steps", "base_branch", "repo") {
+		return "input is a remediation plan report, not a latis-receipt/v1 receipt; generate a receipt with 'latis verify-step --receipt <path>' or 'latis migrate --receipt-dir <dir>'"
+	}
+	if hasAny("scan") || hasAny("findings", "assets", "files_scanned", "certs_inspected") {
+		return "input is a scan or probe report, not a latis-receipt/v1 receipt; generate a receipt with 'latis verify-step --receipt <path>'"
+	}
+	if hasAny("checks") && hasAny("verdict") && hasAny("execution_mode") && !hasAny("schema") {
+		return "input is a verify-step report, not a latis-receipt/v1 receipt; pass --receipt <path> to 'latis verify-step' to write a receipt"
+	}
+	return ""
+}
+
 // ParseReceipt strictly decodes a JSON receipt and validates its domain invariants.
 func ParseReceipt(data []byte) (*Receipt, error) {
 	var r Receipt
 	if err := DecodeStrictJSON(data, &r); err != nil {
+		if hint := classifyWrongKindReceiptJSON(data); hint != "" {
+			return nil, fmt.Errorf("parse receipt: %s", hint)
+		}
 		return nil, fmt.Errorf("parse receipt: %w", err)
 	}
 	if err := r.ValidateInvariants(); err != nil {
+		if hint := classifyWrongKindReceiptJSON(data); hint != "" {
+			return nil, fmt.Errorf("validate receipt: %s", hint)
+		}
 		return nil, fmt.Errorf("validate receipt: %w", err)
 	}
 	return &r, nil

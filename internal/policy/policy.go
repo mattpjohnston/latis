@@ -744,7 +744,11 @@ func (p Policy) EvaluateSSHHostKey(algList string) Decision {
 		}
 	}
 	if s.hasMLDSA {
-		return p.EvaluatePQCSig("SSH-ML-DSA", s.mldsaLevel)
+		d := p.EvaluatePQCSig("SSH-ML-DSA", s.mldsaLevel)
+		if d.Reason != "" {
+			d.Reason = fmt.Sprintf("SSH-ML-DSA (NIST level %d < %s level %d)", s.mldsaLevel, p.Profile, p.MinPQCSigLevel)
+		}
+		return d
 	}
 	if s.hasNISTP384Plus {
 		return p.EvaluateECDSACurve("P-384")
@@ -801,7 +805,11 @@ func (p Policy) EvaluateSSHPubkey(algList string) Decision {
 		}
 	}
 	if s.hasMLDSA {
-		return p.EvaluatePQCSig("SSH-ML-DSA", s.mldsaLevel)
+		d := p.EvaluatePQCSig("SSH-ML-DSA", s.mldsaLevel)
+		if d.Reason != "" {
+			d.Reason = fmt.Sprintf("SSH-ML-DSA (NIST level %d < %s level %d)", s.mldsaLevel, p.Profile, p.MinPQCSigLevel)
+		}
+		return d
 	}
 	if s.hasNISTP384Plus {
 		return p.EvaluateECDSACurve("P-384")
