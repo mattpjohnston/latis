@@ -1,11 +1,15 @@
 package adapters
 
 import (
+	"bytes"
 	"embed"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -15,24 +19,41 @@ import (
 // Default release coordinates interpolated into generated CI workflows.
 const (
 	DefaultReleaseRepo = "mattpjohnston/latis"
-	// DefaultReleaseVersion pins default PQC workflows and setup steps to the latest
+	// DefaultReleaseVersion pins PQC and hardening workflows and setup steps to the latest
 	// published GitHub release so default `latis init` never fails on an unpublished tag.
-	DefaultReleaseVersion = "0.2.0-rc.1"
-	// DefaultPackReleaseVersion pins --pack hardening CI gate workflows to the first
-	// published release supporting --pack flags (override via InitOptions.ReleaseVersion).
-	DefaultPackReleaseVersion = "0.3.0-rc.1"
+	DefaultReleaseVersion = "0.3.0-rc.2"
 	// MinAgentSecReleaseVersion is the minimum Latis release version required for
 	// --pack agent-sec and --pack all CI gate workflows.
 	MinAgentSecReleaseVersion = "0.3.0-rc.3"
 
 	minSHA256SumsReleaseVersion = "0.3.0-rc.2"
+	defaultReleaseVersionFlag   = "--release-version"
+	hookScriptPath              = ".latis/hooks/pre-commit-verify.sh"
+	hookActivationHint          = "ln -sf ../../" + hookScriptPath + " .git/hooks/pre-commit"
 )
+
+var reReleaseVersion = regexp.MustCompile(`^v?([0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$`)
 
 // InitOptions configures adapter and CI workflow generation.
 type InitOptions struct {
 	Pack           string
 	ReleaseVersion string
-	Hooks          bool
+	// ReleaseVersionFlag names the caller's CLI flag for ReleaseVersion in error messages
+	// (default "--release-version").
+	ReleaseVersionFlag string
+	Hooks              bool
+	// Force overwrites existing files that differ from the generated content, except .mcp.json.
+	Force bool
+}
+
+// InitResult lists repository-relative paths by what InitWithResult did with them.
+type InitResult struct {
+	WrittenFiles   []string
+	UnchangedFiles []string
+	// SkippedFiles already exist with different content and were left untouched.
+	SkippedFiles []string
+	// HookActivationHint is the command that activates the generated hook, set when Hooks is true.
+	HookActivationHint string
 }
 
 //go:embed templates/*
@@ -95,49 +116,53 @@ func Init(repoRoot string, target string) ([]string, error) {
 }
 
 // InitForPack generates thin, zero-duplication adapter files for target tailored to pack ("pqc", "hardening", "agent-sec", or "all").
-// Hardening-only and agent-sec-only CI gates are written to dedicated workflow files so an existing PQC downgrade gate is never overwritten.
+// Every pack other than pqc writes its CI gate to a dedicated workflow file so an existing PQC downgrade gate is never replaced.
 func InitForPack(repoRoot string, target string, pack string) ([]string, error) {
 	return InitWithOptions(repoRoot, target, InitOptions{Pack: pack})
 }
 
-// NormalizeReleaseVersion trims whitespace and an optional leading "v" prefix, validating that a
-// non-empty release version starts with [0-9A-Za-z] and contains only safe release-tag characters ([0-9A-Za-z._-]).
+// NormalizeReleaseVersion validates a vX.Y.Z[-prerelease] release version and strips the optional
+// leading "v". An empty string means "not set" and is returned unchanged.
 func NormalizeReleaseVersion(raw string) (string, error) {
 	if raw == "" {
 		return "", nil
 	}
-	v := strings.TrimSpace(raw)
-	v = strings.TrimPrefix(v, "v")
-	if v == "" {
-		return "", fmt.Errorf("invalid release version %q (must be non-empty)", raw)
+	m := reReleaseVersion.FindStringSubmatch(raw)
+	if m == nil {
+		return "", fmt.Errorf("invalid release version %q (want X.Y.Z or X.Y.Z-prerelease, e.g. %s)", raw, DefaultReleaseVersion)
 	}
-	first := v[0]
-	isFirstAlnum := (first >= '0' && first <= '9') || (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')
-	if !isFirstAlnum {
-		return "", fmt.Errorf("invalid release version %q (must start with [0-9A-Za-z])", raw)
-	}
-	for i := 0; i < len(v); i++ {
-		c := v[i]
-		isAllowed := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-' || c == '_'
-		if !isAllowed {
-			return "", fmt.Errorf("invalid release version %q (allowed characters: [0-9A-Za-z._-])", raw)
-		}
-	}
-	return v, nil
+	return m[1], nil
 }
 
-// InitWithOptions generates thin, zero-duplication adapter files for target with pack and release-version controls.
-// Default PQC workflows and copilot-setup-steps.yml stay pinned to DefaultReleaseVersion (the latest published
-// GitHub release) unless ReleaseVersion is explicitly overridden, --pack hardening CI gates default to
-// DefaultPackReleaseVersion, and --pack agent-sec / --pack all CI gates require an explicit ReleaseVersion >= MinAgentSecReleaseVersion.
+// InitWithOptions is InitWithResult for callers that only need the written paths.
 func InitWithOptions(repoRoot string, target string, opts InitOptions) ([]string, error) {
+	res, err := InitWithResult(repoRoot, target, opts)
+	return res.WrittenFiles, err
+}
+
+// InitWithResult generates thin, zero-duplication adapter files for target inside the existing directory repoRoot.
+// Workflows pin DefaultReleaseVersion unless ReleaseVersion is set; --pack agent-sec and --pack all CI gates
+// require an explicit ReleaseVersion >= MinAgentSecReleaseVersion. Existing files that differ are skipped unless Force is set.
+func InitWithResult(repoRoot string, target string, opts InitOptions) (InitResult, error) {
+	res := InitResult{WrittenFiles: []string{}}
 	normPack, diffFlags, err := diffFlagsForPack(opts.Pack)
 	if err != nil {
-		return nil, err
+		return res, err
 	}
 	explicitVersion, err := NormalizeReleaseVersion(opts.ReleaseVersion)
 	if err != nil {
-		return nil, err
+		return res, err
+	}
+	versionFlag := opts.ReleaseVersionFlag
+	if versionFlag == "" {
+		versionFlag = defaultReleaseVersionFlag
+	}
+	rootInfo, err := os.Stat(repoRoot)
+	if err != nil {
+		return res, fmt.Errorf("target directory %q must exist: %w", repoRoot, err)
+	}
+	if !rootInfo.IsDir() {
+		return res, fmt.Errorf("target path %q is not a directory", repoRoot)
 	}
 
 	t := strings.ToLower(strings.TrimSpace(target))
@@ -145,25 +170,28 @@ func InitWithOptions(repoRoot string, target string, opts InitOptions) ([]string
 		t = "all"
 	}
 
-	written := []string{}
 	seen := map[string]bool{}
-	writeWithMode := func(rel string, data []byte, mode os.FileMode) error {
+	emit := func(rel string, data []byte, mode os.FileMode, force bool) error {
 		if seen[rel] {
 			return nil
 		}
 		seen[rel] = true
-		dst := filepath.Join(repoRoot, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
-			return err
+		outcome, writeErr := writeGenerated(filepath.Join(repoRoot, filepath.FromSlash(rel)), data, mode, force)
+		if writeErr != nil {
+			return writeErr
 		}
-		if err := os.WriteFile(dst, data, mode); err != nil {
-			return err
+		switch outcome {
+		case fileWritten:
+			res.WrittenFiles = append(res.WrittenFiles, rel)
+		case fileUnchanged:
+			res.UnchangedFiles = append(res.UnchangedFiles, rel)
+		case fileSkipped:
+			res.SkippedFiles = append(res.SkippedFiles, rel)
 		}
-		written = append(written, rel)
 		return nil
 	}
 	write := func(rel string, data []byte) error {
-		return writeWithMode(rel, data, 0o600)
+		return emit(rel, data, 0o600, opts.Force)
 	}
 
 	targets := []string{t}
@@ -175,14 +203,14 @@ func InitWithOptions(repoRoot string, target string, opts InitOptions) ([]string
 		_, hasSkills := targetSkillPrefix[cur]
 		_, hasFiles := targetFilesForPack(cur, normPack)
 		if !hasSkills && !hasFiles {
-			return written, fmt.Errorf("unknown adapter target %q (valid: %s)", cur, strings.Join(ValidTargets, ", "))
+			return res, fmt.Errorf("unknown adapter target %q (valid: %s)", cur, strings.Join(ValidTargets, ", "))
 		}
-		if (cur == "github-actions" || cur == "gitlab") && (normPack == "agent-sec" || normPack == "all") {
+		if (cur == "github-actions" || cur == "gitlab" || cur == "copilot") && (normPack == "agent-sec" || normPack == "all") {
 			if explicitVersion == "" {
-				return nil, fmt.Errorf("CI workflow generation for --pack %s requires --release-version (minimum %s; no published release includes agent-sec yet)", normPack, MinAgentSecReleaseVersion)
+				return res, fmt.Errorf("CI workflow generation for --pack %s requires %s (minimum %s; no published release includes agent-sec yet)", normPack, versionFlag, MinAgentSecReleaseVersion)
 			}
 			if !releaseAtLeast(explicitVersion, MinAgentSecReleaseVersion) {
-				return nil, fmt.Errorf("release version %q predates --pack %s support (minimum %s)", explicitVersion, normPack, MinAgentSecReleaseVersion)
+				return res, fmt.Errorf("%s %q predates --pack %s support (minimum %s)", versionFlag, explicitVersion, normPack, MinAgentSecReleaseVersion)
 			}
 		}
 	}
@@ -202,10 +230,13 @@ func InitWithOptions(repoRoot string, target string, opts InitOptions) ([]string
 				return write(prefix+"/"+path, b)
 			})
 			if err != nil {
-				return written, err
+				return res, err
 			}
 		}
-		releaseVersion := releaseVersionForTarget(cur, normPack, explicitVersion)
+		releaseVersion := explicitVersion
+		if releaseVersion == "" {
+			releaseVersion = DefaultReleaseVersion
+		}
 		packCopy := packTemplateValues(cur, normPack)
 		replacer := strings.NewReplacer(
 			"__LATIS_REPO__", DefaultReleaseRepo,
@@ -228,14 +259,14 @@ func InitWithOptions(repoRoot string, target string, opts InitOptions) ([]string
 		for _, fm := range files {
 			raw, err := templateFS.ReadFile(fm.tmpl)
 			if err != nil {
-				return written, err
+				return res, err
 			}
 			rendered := replacer.Replace(string(raw))
-			if normPack == "agent-sec" && (cur == "github-actions" || cur == "gitlab") {
-				rendered = agentSecWorkflowReplacer.Replace(rendered)
+			if wf, ok := workflowReplacers[normPack]; ok && (cur == "github-actions" || cur == "gitlab") {
+				rendered = wf.Replace(rendered)
 			}
 			if err := write(fm.dest, []byte(rendered)); err != nil {
-				return written, err
+				return res, err
 			}
 		}
 	}
@@ -247,35 +278,100 @@ func InitWithOptions(repoRoot string, target string, opts InitOptions) ([]string
 		)
 		hookRaw, hookReadErr := templateFS.ReadFile("templates/hook-pre-commit-verify.sh")
 		if hookReadErr != nil {
-			return written, hookReadErr
+			return res, hookReadErr
 		}
-		if writeErr := writeWithMode(".latis/hooks/pre-commit-verify.sh", []byte(hookReplacer.Replace(string(hookRaw))), 0o750); writeErr != nil {
-			return written, writeErr
+		hookDst := filepath.Join(repoRoot, filepath.FromSlash(hookScriptPath))
+		if writeErr := emit(hookScriptPath, []byte(hookReplacer.Replace(string(hookRaw))), 0o750, opts.Force); writeErr != nil {
+			return res, writeErr
+		}
+		if !slices.Contains(res.SkippedFiles, hookScriptPath) {
+			if info, statErr := os.Lstat(hookDst); statErr == nil && info.Mode().IsRegular() && info.Mode()&0o100 != 0 {
+				res.HookActivationHint = hookActivationHint
+			}
 		}
 		mcpRaw, mcpReadErr := templateFS.ReadFile("templates/mcp-config.json")
 		if mcpReadErr != nil {
-			return written, mcpReadErr
+			return res, mcpReadErr
 		}
 		mcpRendered := []byte(hookReplacer.Replace(string(mcpRaw)))
 		if writeErr := write(".latis/mcp.example.json", mcpRendered); writeErr != nil {
-			return written, writeErr
+			return res, writeErr
 		}
-		// Never clobber a pre-existing user .mcp.json configuration.
-		if _, statErr := os.Lstat(filepath.Join(repoRoot, ".mcp.json")); os.IsNotExist(statErr) {
-			if writeErr := write(".mcp.json", mcpRendered); writeErr != nil {
-				return written, writeErr
-			}
+		// .mcp.json holds the user's other MCP servers, so Force never applies to it.
+		if writeErr := emit(".mcp.json", mcpRendered, 0o600, false); writeErr != nil {
+			return res, writeErr
 		}
 	}
 
-	return written, nil
+	return res, nil
 }
 
-var agentSecWorkflowReplacer = strings.NewReplacer(
-	"name: Latis Hardening PR Gate", "name: Latis Agent-Sec PR Gate",
-	"Run deterministic hardening posture-delta gate", "Run deterministic agent-sec posture-delta gate",
-	"latis-hardening", "latis-agent-sec",
+type fileOutcome int
+
+const (
+	fileWritten fileOutcome = iota
+	fileUnchanged
+	fileSkipped
 )
+
+func writeGenerated(dst string, data []byte, mode os.FileMode, force bool) (fileOutcome, error) {
+	info, err := os.Lstat(dst)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		if mkErr := os.MkdirAll(filepath.Dir(dst), 0o750); mkErr != nil {
+			return fileSkipped, mkErr
+		}
+	case err != nil:
+		return fileSkipped, err
+	case !info.Mode().IsRegular():
+		// Writing through a symlink could modify a file outside the repository.
+		if force {
+			return fileSkipped, fmt.Errorf("refusing to overwrite %s: not a regular file", dst)
+		}
+		return fileSkipped, nil
+	default:
+		existing, readErr := os.ReadFile(dst)
+		if readErr != nil {
+			return fileSkipped, readErr
+		}
+		if bytes.Equal(existing, data) {
+			if mode&0o100 != 0 && info.Mode()&0o100 == 0 {
+				if !force {
+					return fileSkipped, nil
+				}
+				if chmodErr := os.Chmod(dst, mode); chmodErr != nil {
+					return fileSkipped, chmodErr
+				}
+				return fileWritten, nil
+			}
+			return fileUnchanged, nil
+		}
+		if !force {
+			return fileSkipped, nil
+		}
+	}
+	if err := os.WriteFile(dst, data, mode); err != nil {
+		return fileSkipped, err
+	}
+	if err := os.Chmod(dst, mode); err != nil {
+		return fileSkipped, err
+	}
+	return fileWritten, nil
+}
+
+// workflowReplacers rename the hardening CI templates for the packs that share their structure.
+var workflowReplacers = map[string]*strings.Replacer{
+	"agent-sec": strings.NewReplacer(
+		"name: Latis Hardening PR Gate", "name: Latis Agent-Sec PR Gate",
+		"Run deterministic hardening posture-delta gate", "Run deterministic agent-sec posture-delta gate",
+		"latis-hardening", "latis-agent-sec",
+	),
+	"all": strings.NewReplacer(
+		"name: Latis Hardening PR Gate", "name: Latis Security PR Gate",
+		"Run deterministic hardening posture-delta gate", "Run deterministic security posture-delta gate",
+		"latis-hardening", "latis-security",
+	),
+}
 
 type releaseSemver struct {
 	major, minor, patch int
@@ -377,39 +473,14 @@ func checksumFileForReleaseVersion(ver string) string {
 	return "checksums.txt"
 }
 
-func releaseVersionForTarget(curTarget, normPack, explicitVersion string) string {
-	if explicitVersion != "" {
-		return explicitVersion
-	}
-	if (curTarget == "github-actions" || curTarget == "gitlab") && normPack == "hardening" {
-		return DefaultPackReleaseVersion
-	}
-	return DefaultReleaseVersion
-}
-
 func targetFilesForPack(target, normPack string) ([]fileMapping, bool) {
-	switch normPack {
-	case "hardening":
+	gate := map[string]string{"hardening": "hardening", "agent-sec": "agent-sec", "all": "security"}[normPack]
+	if gate != "" {
 		switch target {
 		case "github-actions":
-			return []fileMapping{
-				{tmpl: "templates/github-actions-hardening-gate.yml", dest: ".github/workflows/latis-hardening-gate.yml"},
-			}, true
+			return []fileMapping{{tmpl: "templates/github-actions-hardening-gate.yml", dest: ".github/workflows/latis-" + gate + "-gate.yml"}}, true
 		case "gitlab":
-			return []fileMapping{
-				{tmpl: "templates/gitlab-hardening-gate.yml", dest: ".gitlab/latis-hardening-gate.yml"},
-			}, true
-		}
-	case "agent-sec":
-		switch target {
-		case "github-actions":
-			return []fileMapping{
-				{tmpl: "templates/github-actions-hardening-gate.yml", dest: ".github/workflows/latis-agent-sec-gate.yml"},
-			}, true
-		case "gitlab":
-			return []fileMapping{
-				{tmpl: "templates/gitlab-hardening-gate.yml", dest: ".gitlab/latis-agent-sec-gate.yml"},
-			}, true
+			return []fileMapping{{tmpl: "templates/gitlab-hardening-gate.yml", dest: ".gitlab/latis-" + gate + "-gate.yml"}}, true
 		}
 	}
 	files, ok := targetFiles[target]
@@ -445,6 +516,11 @@ func formatSkillRefs(prefix string, names ...string) string {
 	return strings.Join(parts, " and ")
 }
 
+const (
+	agentSecFocus      = "MCP and coding-agent remote transport TLS, hardcoded secrets in agent configs, sandbox and auto-approval boundaries, confined repository path scopes, CI workflow triggers and permissions, and strict .latis/agent-policy.json non-expansion"
+	agentSecGuardrails = "Do not enable unencrypted remote MCP transports, commit inline credentials in agent configs, weaken sandbox or approval boundaries, widen filesystem scopes or .latis/agent-policy.json permissions, expose privileged CI triggers to untrusted inputs, or add inline exemptions to bypass a failing gate."
+)
+
 func packTemplateValues(curTarget, normPack string) packTemplateCopy {
 	skillDir := targetSkillDir(curTarget)
 	switch normPack {
@@ -467,12 +543,12 @@ func packTemplateValues(curTarget, normPack string) packTemplateCopy {
 			scanFlags:                " --pack agent-sec",
 			planFlags:                " --pack agent-sec",
 			scopeLabel:               "agent security",
-			focus:                    "MCP and coding-agent remote transport TLS, hardcoded secrets in agent configs, sandbox and auto-approval boundaries, confined repository path scopes, CI workflow triggers and permissions, and strict .latis/agent-policy.json non-expansion",
-			guardrails:               "Do not enable unencrypted remote MCP transports, commit inline credentials in agent configs, weaken sandbox or approval boundaries, widen filesystem scopes or .latis/agent-policy.json permissions, expose privileged CI triggers to untrusted inputs, or add inline exemptions to bypass a failing gate.",
-			reviewSkills:             formatSkillRefs(skillDir, "hardening-remediate"),
-			remediateSkills:          formatSkillRefs(skillDir, "hardening-remediate"),
-			auditSkills:              formatSkillRefs(skillDir, "hardening-remediate"),
-			remediateAndReviewSkills: formatSkillRefs(skillDir, "hardening-remediate"),
+			focus:                    agentSecFocus,
+			guardrails:               agentSecGuardrails,
+			reviewSkills:             formatSkillRefs(skillDir, "agent-sec-remediate"),
+			remediateSkills:          formatSkillRefs(skillDir, "agent-sec-remediate"),
+			auditSkills:              formatSkillRefs(skillDir, "agent-sec-remediate"),
+			remediateAndReviewSkills: formatSkillRefs(skillDir, "agent-sec-remediate"),
 			verifyCmd:                "latis scan . --pack agent-sec --fail-on-error",
 			deployedVerifyNote:       "",
 		}
@@ -480,13 +556,13 @@ func packTemplateValues(curTarget, normPack string) packTemplateCopy {
 		return packTemplateCopy{
 			scanFlags:                " --pack all",
 			planFlags:                " --pack all",
-			scopeLabel:               "PQC and security hardening",
-			focus:                    "hybrid PQC downgrades, indirect TLS/group constants, computed OIDs, cross-file runtime mismatches, WAF and rate-limiting, mTLS/IAM/ingress controls, strict OpenAPI schemas and HTTPS, live exposure drift, and masking exemptions",
-			guardrails:               "Do not downgrade existing hybrid post-quantum key exchange, introduce new quantum-vulnerable signing or key exchange on production paths, remove WAF or rate-limiting controls, weaken mTLS/IAM/ingress restrictions, relax OpenAPI schemas or HTTPS transport, or add masking exemptions to bypass a failing gate. Do not dismiss newly added quantum-vulnerable signing helpers or permissive policies because no route exposes them yet.",
-			reviewSkills:             formatSkillRefs(skillDir, "pqc-review", "hardening-remediate"),
-			remediateSkills:          formatSkillRefs(skillDir, "pqc-remediate", "hardening-remediate"),
-			auditSkills:              formatSkillRefs(skillDir, "pqc-audit", "hardening-remediate"),
-			remediateAndReviewSkills: formatSkillRefs(skillDir, "pqc-remediate", "pqc-review", "hardening-remediate"),
+			scopeLabel:               "PQC, security hardening, and agent security",
+			focus:                    "hybrid PQC downgrades, indirect TLS/group constants, computed OIDs, cross-file runtime mismatches, WAF and rate-limiting, mTLS/IAM/ingress controls, strict OpenAPI schemas and HTTPS, live exposure drift, masking exemptions, " + agentSecFocus,
+			guardrails:               "Do not downgrade existing hybrid post-quantum key exchange, introduce new quantum-vulnerable signing or key exchange on production paths, remove WAF or rate-limiting controls, weaken mTLS/IAM/ingress restrictions, relax OpenAPI schemas or HTTPS transport, or add masking exemptions to bypass a failing gate. Do not dismiss newly added quantum-vulnerable signing helpers or permissive policies because no route exposes them yet. " + agentSecGuardrails,
+			reviewSkills:             formatSkillRefs(skillDir, "pqc-review", "hardening-remediate", "agent-sec-remediate"),
+			remediateSkills:          formatSkillRefs(skillDir, "pqc-remediate", "hardening-remediate", "agent-sec-remediate"),
+			auditSkills:              formatSkillRefs(skillDir, "pqc-audit", "hardening-remediate", "agent-sec-remediate"),
+			remediateAndReviewSkills: formatSkillRefs(skillDir, "pqc-remediate", "pqc-review", "hardening-remediate", "agent-sec-remediate"),
 			verifyCmd:                "latis scan . --pack all --fail-on-error && latis verify",
 			deployedVerifyNote:       " For deployed endpoints, run `latis probe --discover . --pack all --fail-on-error`.",
 		}

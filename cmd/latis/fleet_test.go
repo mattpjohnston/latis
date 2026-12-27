@@ -16,8 +16,8 @@ func TestCLIFleet(t *testing.T) {
 		res := runLatis(t, workDir, "fleet", "--help")
 		assertExitCode(t, res, 0)
 		for _, want := range []string{"latis fleet run", "latis fleet status", "latis fleet prs"} {
-			if !strings.Contains(res.stderr, want) {
-				t.Fatalf("expected fleet --help output on stderr to contain %q, got:\n%s", want, res.stderr)
+			if !strings.Contains(res.stdout, want) {
+				t.Fatalf("expected fleet --help output on stdout to contain %q, got:\n%s", want, res.stdout)
 			}
 		}
 	})

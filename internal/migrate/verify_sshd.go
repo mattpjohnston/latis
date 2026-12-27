@@ -13,6 +13,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/receipt"
 	"github.com/mattpjohnston/latis/internal/scanner"
 	"github.com/mattpjohnston/latis/internal/verify"
 )
@@ -32,6 +33,35 @@ type latisVerifyAction struct {
 	rawPath  string
 	normPath string
 	errMsg   string
+}
+
+// sshdVerifyCommand returns a copy-pasteable command for one sshd_config. A bare
+// `sshd -T -f` needs host keys and root, so it usually fails when a reader tries it.
+func sshdVerifyCommand(rel string) string {
+	return "latis verify --sshd-config " + shellQuoteWorktreeArg(rel)
+}
+
+// sshdSemanticDiffCommand renders a copy-pasteable `latis proof sshd-diff` command matching
+// the evaluated git range and semantic comparison options.
+func sshdSemanticDiffCommand(rel, baseSHA, headCommitSHA string, pol policy.ProfileName, cfg *receipt.ProofConfig) string {
+	args := []string{
+		"latis", "proof", "sshd-diff", ".",
+		"--config", shellQuoteWorktreeArg(rel),
+		"--base", gitutil.ShortSHA(baseSHA),
+		"--head", gitutil.ShortSHA(headCommitSHA),
+	}
+	if pol != "" && pol != policy.ProfileNSAHybrid2026 {
+		args = append(args, "--policy", shellQuoteWorktreeArg(string(pol)))
+	}
+	if cfg != nil {
+		if cfg.SSHDMatchContext != "" {
+			args = append(args, "--match-context", shellQuoteWorktreeArg(cfg.SSHDMatchContext))
+		}
+		if cfg.SSHDStrictAlgSubset {
+			args = append(args, "--strict-alg-subset")
+		}
+	}
+	return strings.Join(args, " ")
 }
 
 func normalizeSSHDCheckKey(rel string) string {
@@ -120,7 +150,7 @@ func parseLatisVerifyCmd(cmdStr string) []latisVerifyAction {
 				actions = append(actions, latisVerifyAction{
 					kind:     latisVerifyActionSSHD,
 					name:     "latis-verify-sshd",
-					cmdLabel: "sshd -T -f " + norm,
+					cmdLabel: sshdVerifyCommand(norm),
 					rawPath:  rel,
 					normPath: norm,
 				})

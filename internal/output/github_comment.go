@@ -113,6 +113,9 @@ func RenderPRMarkdown(res *model.DiffResult) string {
 
 	if len(res.CompatIssues) > 0 {
 		b.WriteString("#### Runtime compatibility warnings\n\n")
+		if compatWarningsNonBlocking(res) {
+			b.WriteString("Non-blocking; pass `--fail-on-compat` to enforce.\n\n")
+		}
 		for _, c := range res.CompatIssues {
 			writePRFindingDetail(&b, c)
 		}
@@ -131,10 +134,25 @@ func RenderPRMarkdown(res *model.DiffResult) string {
 		fmt.Fprintf(&b, "_Remediate policy expansion: narrow `write_globs`, `allowed_tools`, or resource caps, or restore/extend `require_approval_for` in `.latis/agent-policy.json` so every head action is permitted by base (H ⊆ B), then re-run %s._\n",
 			safePRSpan(diffCommandForContext(".", res.Policy, res.Pack, res.Range)))
 	case len(res.Regressions) > 0 || len(res.CompatIssues) > 0:
-		fmt.Fprintf(&b, "_Plan remediation (run from a checkout of the compared head revision): %s._\n", safePRSpan(planCommandForContext(".", res.Policy, res.Pack, res.Range, false)))
-		b.WriteString("_Eligible waivers require the underlying scan finding fingerprint (not a `LATIS-GATE-*` regression fingerprint) in the base-branch `.latis/feedback.json` ledger via `latis feedback set --fingerprint <scan-fingerprint> --status false_positive --reason \"...\"`._\n")
+		writePRRemediationFooter(&b, res)
 	}
 	return b.String()
+}
+
+func writePRRemediationFooter(b *strings.Builder, res *model.DiffResult) {
+	planCmd := planCommandForContext(".", res.Policy, res.Pack, res.Range, false)
+	if res.EvaluatedOptions == nil {
+		// Results without evaluated_options predate recorded gate decisions. The gate always
+		// sets them today; this form is kept byte-stable by testdata/golden/pr_comment.golden.
+		fmt.Fprintf(b, "_Plan remediation (run from a checkout of the compared head revision): %s._\n", safePRSpan(strings.TrimSuffix(planCmd, " --json=false")))
+		b.WriteString("_Eligible waivers require the underlying scan finding fingerprint (not a `LATIS-GATE-*` regression fingerprint) in the base-branch `.latis/feedback.json` ledger via `latis feedback set --fingerprint <scan-fingerprint> --status false_positive --reason \"...\"`._\n")
+		return
+	}
+	fmt.Fprintf(b, "_Plan remediation (run from a checkout of the compared head revision): %s._\n", safePRSpan(planCmd))
+	if fp := waivableFingerprint(res); fp != "" {
+		fmt.Fprintf(b, "_Eligible waivers require the underlying scan finding fingerprint (not a `LATIS-GATE-*` regression fingerprint) in the base-branch `.latis/feedback.json` ledger, for example %s._\n",
+			safePRSpan(waiverCommand(".", fp)))
+	}
 }
 
 func writePRAgentPolicyVerification(b *strings.Builder, apd *model.AgentPolicyDiffSummary) {
@@ -264,6 +282,12 @@ func writePRFindingDetail(b *strings.Builder, f model.Finding) {
 	} else {
 		fmt.Fprintf(b, "- **%s** %s\n", safePRSpan(string(f.RuleID)), safePRSpan(loc))
 	}
+	if f.OccurrenceID != "" {
+		fmt.Fprintf(b, "  - Occurrence: %s\n", safePRSpan(f.OccurrenceID))
+	}
+	if f.PlanStepID != "" {
+		fmt.Fprintf(b, "  - Plan step: %s\n", safePRSpan(f.PlanStepID))
+	}
 	if ev := formatFindingEvidence(f); ev != "" {
 		fmt.Fprintf(b, "  - Evidence: %s\n", safePRLine(ev))
 	}
@@ -271,7 +295,7 @@ func writePRFindingDetail(b *strings.Builder, f model.Finding) {
 		fmt.Fprintf(b, "  - Waiver expired: %s\n", safePRLine(f.ExpiredWaiverDate))
 	}
 	if f.SourceFingerprint != "" {
-		if strings.Contains(f.Message, "inline hardening exemption") || strings.Contains(f.Message, "inline agent-security exemption") {
+		if isInlineExemptionFinding(f) {
 			fmt.Fprintf(b, "  - Source fingerprint (remove inline exemption before waiving): %s\n", safePRSpan(string(f.SourceFingerprint)))
 		} else {
 			fmt.Fprintf(b, "  - Waiver fingerprint: %s\n", safePRSpan(string(f.SourceFingerprint)))

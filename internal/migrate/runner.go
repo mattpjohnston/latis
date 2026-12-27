@@ -3,6 +3,7 @@ package migrate
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -16,6 +17,9 @@ import (
 
 // CanonicalCLIAdapters lists supported local coding-agent CLIs in auto-detection priority order.
 var CanonicalCLIAdapters = []string{"claude", "codex", "opencode", "agy", "pi"}
+
+// ErrInvalidOption marks a rejected option value so the CLI can exit 2 (usage) instead of 1.
+var ErrInvalidOption = errors.New("invalid option")
 
 // ResolveRunner selects an AgentRunner according to explicit flags, PATH auto-detection,
 // and stdlib HTTP BYOK fallback.
@@ -37,6 +41,9 @@ func ResolveRunner(opts Options) (AgentRunner, error) {
 		return NewCommandRunner(opts.AgentCmd), nil
 	}
 
+	if err := validateAgentName(opts.Agent); err != nil {
+		return nil, err
+	}
 	agent := strings.ToLower(strings.TrimSpace(opts.Agent))
 	switch agent {
 	case "", "auto":
@@ -53,12 +60,6 @@ func ResolveRunner(opts Options) (AgentRunner, error) {
 			"no agent runner available: none of [%s] found on PATH, --agent-cmd not set, and neither OPENAI_API_KEY nor ANTHROPIC_API_KEY is configured",
 			strings.Join(CanonicalCLIAdapters, ", "),
 		)
-	case "claude", "codex", "opencode", "agy", "pi":
-		bin, err := lookPath(agent)
-		if err != nil {
-			return nil, fmt.Errorf("agent CLI %q not found on PATH: %w", agent, err)
-		}
-		return NewCLIRunner(agent, bin), nil
 	case "byok":
 		return ResolveBYOKRunner(opts.Model, getenv, nil)
 	case "openai":
@@ -66,9 +67,23 @@ func ResolveRunner(opts Options) (AgentRunner, error) {
 	case "anthropic":
 		return NewAnthropicBYOKRunnerFromEnv(opts.Model, getenv, nil)
 	default:
-		valid := append(slices.Clone(CanonicalCLIAdapters), "auto", "byok", "openai", "anthropic")
-		return nil, fmt.Errorf("unknown --agent %q (valid: %s)", opts.Agent, strings.Join(valid, ", "))
+		bin, err := lookPath(agent)
+		if err != nil {
+			return nil, fmt.Errorf("agent CLI %q not found on PATH: %w", agent, err)
+		}
+		return NewCLIRunner(agent, bin), nil
 	}
+}
+
+// validateAgentName rejects unknown --agent values without probing PATH or credentials, so a
+// dry run reports a mistyped name on machines that have no agent installed.
+func validateAgentName(raw string) error {
+	valid := append(slices.Clone(CanonicalCLIAdapters), "auto", "byok", "openai", "anthropic")
+	name := strings.ToLower(strings.TrimSpace(raw))
+	if name == "" || slices.Contains(valid, name) {
+		return nil
+	}
+	return fmt.Errorf("%w: unknown --agent %q (valid: %s)", ErrInvalidOption, raw, strings.Join(valid, ", "))
 }
 
 // ResolveChallengerRunner selects an optional fresh-context adversarial challenger runner.

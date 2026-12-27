@@ -2,7 +2,9 @@ package adapters_test
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -18,8 +20,8 @@ func TestInitAllTargetsAndTemplateSubstitution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Init(all) failed: %v", err)
 	}
-	if len(written) != 22 {
-		t.Fatalf("expected 22 deduplicated adapter files, got %d: %v", len(written), written)
+	if len(written) != 25 {
+		t.Fatalf("expected 25 deduplicated adapter files, got %d: %v", len(written), written)
 	}
 
 	seen := map[string]bool{}
@@ -38,8 +40,10 @@ func TestInitAllTargetsAndTemplateSubstitution(t *testing.T) {
 		}
 	}
 
-	if !seen[".agents/skills/hardening-remediate/SKILL.md"] {
-		t.Fatalf("expected .agents/skills/hardening-remediate/SKILL.md in generated files, got %v", written)
+	for _, want := range []string{".agents/skills/hardening-remediate/SKILL.md", ".agents/skills/agent-sec-remediate/SKILL.md"} {
+		if !seen[want] {
+			t.Fatalf("expected %s in generated files, got %v", want, written)
+		}
 	}
 
 	if _, err := adapters.Init(dir, "nonexistent"); err == nil {
@@ -80,7 +84,7 @@ func TestInitForPackWorkflowDiffFlags(t *testing.T) {
 		},
 		{
 			pack:      "all",
-			wantFiles: []string{".github/workflows/latis-pqc-gate.yml", ".gitlab/latis-pqc-gate.yml"},
+			wantFiles: []string{".github/workflows/latis-security-gate.yml", ".gitlab/latis-security-gate.yml"},
 			wantFlags: "--pack all --fail-on-compat",
 		},
 	}
@@ -286,23 +290,18 @@ func compareSemverForTest(a, b parsedSemver) int {
 }
 
 func TestDefaultReleaseVersionSupportsPackFlags(t *testing.T) {
-	// DefaultReleaseVersion stays pinned to the latest published PQC GitHub release so default
-	// --pack pqc and copilot-setup-steps.yml never fail on an unpublished tag.
-	if adapters.DefaultReleaseVersion != "0.2.0-rc.1" {
-		t.Fatalf("DefaultReleaseVersion=%q, want published release %q", adapters.DefaultReleaseVersion, "0.2.0-rc.1")
+	// DefaultReleaseVersion stays pinned to the latest published GitHub release, which must also support --pack.
+	if adapters.DefaultReleaseVersion != "0.3.0-rc.2" {
+		t.Fatalf("DefaultReleaseVersion=%q, want published release %q", adapters.DefaultReleaseVersion, "0.3.0-rc.2")
 	}
-
-	// DefaultPackReleaseVersion must satisfy semver >= 0.3.0-rc.1 for --pack hardening gates.
-	gotPackVer := parseSemverForTest(t, adapters.DefaultPackReleaseVersion)
-	minPackVer := parseSemverForTest(t, "0.3.0-rc.1")
-	if compareSemverForTest(gotPackVer, minPackVer) < 0 {
-		t.Fatalf("DefaultPackReleaseVersion=%q must be >= 0.3.0-rc.1", adapters.DefaultPackReleaseVersion)
+	if compareSemverForTest(parseSemverForTest(t, adapters.DefaultReleaseVersion), parseSemverForTest(t, "0.3.0-rc.1")) < 0 {
+		t.Fatalf("DefaultReleaseVersion=%q must be >= 0.3.0-rc.1 to support --pack", adapters.DefaultReleaseVersion)
 	}
 	if adapters.MinAgentSecReleaseVersion != "0.3.0-rc.3" {
 		t.Fatalf("MinAgentSecReleaseVersion=%q, want %q", adapters.MinAgentSecReleaseVersion, "0.3.0-rc.3")
 	}
 
-	// Default Init (pqc) pins DefaultReleaseVersion and checksums.txt on both PQC workflow and copilot-setup-steps.yml.
+	// Default Init (pqc) pins DefaultReleaseVersion and SHA256SUMS.txt on both PQC workflow and copilot-setup-steps.yml.
 	pqcDir := t.TempDir()
 	if _, err := adapters.Init(pqcDir, "all"); err != nil {
 		t.Fatalf("Init(all): %v", err)
@@ -319,13 +318,12 @@ func TestDefaultReleaseVersionSupportsPackFlags(t *testing.T) {
 		if !strings.Contains(string(raw), `LATIS_VERSION: "`+adapters.DefaultReleaseVersion+`"`) {
 			t.Fatalf("%s missing quoted published DefaultReleaseVersion %s:\n%s", rel, adapters.DefaultReleaseVersion, string(raw))
 		}
-		if !strings.Contains(string(raw), "checksums.txt") || strings.Contains(string(raw), "SHA256SUMS.txt") {
-			t.Fatalf("%s for %s should use checksums.txt:\n%s", rel, adapters.DefaultReleaseVersion, string(raw))
+		if !strings.Contains(string(raw), "SHA256SUMS.txt") || strings.Contains(string(raw), "checksums.txt") {
+			t.Fatalf("%s for %s should use SHA256SUMS.txt:\n%s", rel, adapters.DefaultReleaseVersion, string(raw))
 		}
 	}
 
-	// Hardening CI workflows pin DefaultPackReleaseVersion + checksums.txt zero-config while
-	// copilot-setup-steps.yml keeps DefaultReleaseVersion unless explicitly overridden.
+	// Hardening CI workflows and copilot-setup-steps.yml share the same zero-config release pin.
 	hardDir := t.TempDir()
 	if _, err := adapters.InitForPack(hardDir, "all", "hardening"); err != nil {
 		t.Fatalf("InitForPack(all, hardening): %v", err)
@@ -336,9 +334,9 @@ func TestDefaultReleaseVersionSupportsPackFlags(t *testing.T) {
 	}
 	hardBody := string(hardRaw)
 	if !strings.Contains(hardBody, "--pack hardening") ||
-		!strings.Contains(hardBody, `LATIS_VERSION: "`+adapters.DefaultPackReleaseVersion+`"`) ||
-		!strings.Contains(hardBody, "checksums.txt") ||
-		strings.Contains(hardBody, "SHA256SUMS.txt") {
+		!strings.Contains(hardBody, `LATIS_VERSION: "`+adapters.DefaultReleaseVersion+`"`) ||
+		!strings.Contains(hardBody, "SHA256SUMS.txt") ||
+		strings.Contains(hardBody, "checksums.txt") {
 		t.Fatalf("unexpected hardening workflow contents:\n%s", hardBody)
 	}
 	copilotRaw, copilotErr := os.ReadFile(filepath.Join(hardDir, ".github", "workflows", "copilot-setup-steps.yml"))
@@ -346,8 +344,8 @@ func TestDefaultReleaseVersionSupportsPackFlags(t *testing.T) {
 		t.Fatalf("read copilot-setup-steps.yml: %v", copilotErr)
 	}
 	if !strings.Contains(string(copilotRaw), `LATIS_VERSION: "`+adapters.DefaultReleaseVersion+`"`) ||
-		!strings.Contains(string(copilotRaw), "checksums.txt") {
-		t.Fatalf("copilot-setup-steps.yml should stay pinned to DefaultReleaseVersion + checksums.txt:\n%s", string(copilotRaw))
+		!strings.Contains(string(copilotRaw), "SHA256SUMS.txt") {
+		t.Fatalf("copilot-setup-steps.yml should stay pinned to DefaultReleaseVersion + SHA256SUMS.txt:\n%s", string(copilotRaw))
 	}
 
 	// --pack agent-sec and --pack all CI workflow generation must reject missing or too-old release versions
@@ -357,7 +355,7 @@ func TestDefaultReleaseVersionSupportsPackFlags(t *testing.T) {
 		rel  string
 	}{
 		{pack: "agent-sec", rel: ".github/workflows/latis-agent-sec-gate.yml"},
-		{pack: "all", rel: ".github/workflows/latis-pqc-gate.yml"},
+		{pack: "all", rel: ".github/workflows/latis-security-gate.yml"},
 	} {
 		for _, target := range []string{"github-actions", "gitlab", "all"} {
 			if _, initErr := adapters.InitForPack(t.TempDir(), target, tc.pack); initErr == nil || !strings.Contains(initErr.Error(), "--release-version") {
@@ -441,7 +439,7 @@ func TestDefaultReleaseVersionSupportsPackFlags(t *testing.T) {
 	if !strings.Contains(string(overrideWF), `LATIS_VERSION: "0.4.0"`) || !strings.Contains(string(overrideWF), "SHA256SUMS.txt") {
 		t.Fatalf("expected overridden quoted LATIS_VERSION: \"0.4.0\" and SHA256SUMS.txt:\n%s", string(overrideWF))
 	}
-	for _, badVer := range []string{"v", "   ", "-1.0.0", ".1.0.0", "_1.0.0", "v-1.0.0", "v.1.0.0", "..", "0.3.0; rm -rf /", "0.3.0\nfoo"} {
+	for _, badVer := range []string{"v", "   ", "-1.0.0", ".1.0.0", "_1.0.0", "v-1.0.0", "v.1.0.0", "..", "0.3.0; rm -rf /", "0.3.0\nfoo", "0.3.0\n", "banana", "true", "1.20", "0.3.0-", "0.3.0-rc..1", "0.3.0-$(id)", " 0.3.0"} {
 		if _, err := adapters.InitWithOptions(t.TempDir(), "github-actions", adapters.InitOptions{
 			Pack:           "pqc",
 			ReleaseVersion: badVer,
@@ -499,9 +497,8 @@ func TestInitWorkflowSARIFCategoriesAndSafeBaseRefEnv(t *testing.T) {
 }
 
 func TestInitQuotesLatisVersionAndValidatesLeadingChar(t *testing.T) {
-	// Confirm YAML-coercion-prone versions (float-like "1.20", bool-like "true") stay string scalars
-	// across all 5 generated CI/setup workflow templates.
-	for _, ver := range []string{"1.20", "true", "0.3.0-rc.1"} {
+	// Versions must stay YAML string scalars across all 5 generated CI/setup workflow templates.
+	for _, ver := range []string{"1.20.0", "0.3.0-rc.1"} {
 		t.Run("quoted_yaml_version_"+ver, func(t *testing.T) {
 			dir := t.TempDir()
 			if _, err := adapters.InitWithOptions(dir, "all", adapters.InitOptions{
@@ -562,7 +559,7 @@ func TestInitQuotesLatisVersionAndValidatesLeadingChar(t *testing.T) {
 		})
 	}
 
-	// NormalizeReleaseVersion must reject leading punctuation / YAML-special characters and accept alphanumeric starts.
+	// NormalizeReleaseVersion accepts only [v]X.Y.Z[-prerelease].
 	for _, bad := range []string{
 		"-1.0.0",
 		".1.0.0",
@@ -590,8 +587,7 @@ func TestInitQuotesLatisVersionAndValidatesLeadingChar(t *testing.T) {
 		{raw: "", want: ""},
 		{raw: "0.3.0-rc.1", want: "0.3.0-rc.1"},
 		{raw: "v0.3.0-rc.1", want: "0.3.0-rc.1"},
-		{raw: " 1.20 ", want: "1.20"},
-		{raw: "A1_2.3-beta.1", want: "A1_2.3-beta.1"},
+		{raw: "1.20.0-beta-2.x", want: "1.20.0-beta-2.x"},
 	} {
 		got, err := adapters.NormalizeReleaseVersion(tc.raw)
 		if err != nil || got != tc.want {
@@ -704,12 +700,12 @@ func TestInitPackAwareTemplatesAcrossPacks(t *testing.T) {
 		},
 		{
 			pack:       "agent-sec",
-			wantSubstr: []string{"agent security", "hardening-remediate/SKILL.md", "agent-policy.json"},
-			forbid:     []string{"--fail-on-compat", "computed OIDs", "__LATIS_", "  --json=false"},
+			wantSubstr: []string{"agent security", "agent-sec-remediate/SKILL.md", "agent-policy.json"},
+			forbid:     []string{"hardening-remediate", "--fail-on-compat", "computed OIDs", "__LATIS_", "  --json=false"},
 		},
 		{
 			pack:       "all",
-			wantSubstr: []string{"PQC and security hardening", "hardening-remediate/SKILL.md", "computed OIDs"},
+			wantSubstr: []string{"PQC, security hardening, and agent security", "hardening-remediate/SKILL.md", "agent-sec-remediate/SKILL.md", "computed OIDs", "agent-policy.json"},
 			forbid:     []string{"__LATIS_", "  --json=false"},
 		},
 	}
@@ -718,8 +714,12 @@ func TestInitPackAwareTemplatesAcrossPacks(t *testing.T) {
 		for _, tc := range files {
 			t.Run(p.pack+"_"+tc.target+"_"+filepath.Base(tc.file), func(t *testing.T) {
 				tmp := t.TempDir()
-				if _, err := adapters.InitForPack(tmp, tc.target, p.pack); err != nil {
-					t.Fatalf("InitForPack(%s, %s): %v", tc.target, p.pack, err)
+				opts := adapters.InitOptions{Pack: p.pack}
+				if tc.target == "copilot" && (p.pack == "agent-sec" || p.pack == "all") {
+					opts.ReleaseVersion = adapters.MinAgentSecReleaseVersion
+				}
+				if _, err := adapters.InitWithResult(tmp, tc.target, opts); err != nil {
+					t.Fatalf("InitWithResult(%s, %s): %v", tc.target, p.pack, err)
 				}
 				raw, err := os.ReadFile(filepath.Join(tmp, filepath.FromSlash(tc.file)))
 				if err != nil {
@@ -888,5 +888,393 @@ func TestInitAgentSecPreservesPQCAndHardeningGates(t *testing.T) {
 	}
 	if !strings.Contains(string(mcpRaw), `"agent-sec"`) {
 		t.Fatalf("expected agent-sec pack in .mcp.json:\n%s", string(mcpRaw))
+	}
+}
+
+func readGenerated(t *testing.T, dir, rel string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(rel)))
+	if err != nil {
+		t.Fatalf("read %s: %v", rel, err)
+	}
+	return string(raw)
+}
+
+func TestInitReleaseVersionErrorsNameCallerFlag(t *testing.T) {
+	for _, tc := range []struct{ flag, want string }{
+		{flag: "", want: "--release-version"},
+		{flag: "--gate-release-version", want: "--gate-release-version"},
+	} {
+		for _, ver := range []string{"", "0.3.0-rc.2"} {
+			_, err := adapters.InitWithResult(t.TempDir(), "github-actions", adapters.InitOptions{
+				Pack: "all", ReleaseVersion: ver, ReleaseVersionFlag: tc.flag,
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), adapters.MinAgentSecReleaseVersion) {
+				t.Errorf("flag %q version %q: error = %v, want %s and the minimum version", tc.flag, ver, err, tc.want)
+			}
+			if tc.flag != "" && err != nil && strings.Contains(err.Error(), " --release-version") {
+				t.Errorf("error names a flag the caller does not have: %v", err)
+			}
+		}
+	}
+}
+
+func TestInitAllPackUsesSecurityGateNaming(t *testing.T) {
+	dir := t.TempDir()
+	opts := adapters.InitOptions{Pack: "all", ReleaseVersion: adapters.MinAgentSecReleaseVersion}
+	for _, target := range []string{"github-actions", "gitlab"} {
+		if _, err := adapters.InitWithResult(dir, target, opts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gh := readGenerated(t, dir, ".github/workflows/latis-security-gate.yml")
+	for _, want := range []string{"name: Latis Security PR Gate", "latis-security-gate:", "category: latis-security\n", "const marker = '<!-- latis-security-gate -->'"} {
+		if !strings.Contains(gh, want) {
+			t.Errorf("security workflow missing %q:\n%s", want, gh)
+		}
+	}
+	gl := readGenerated(t, dir, ".gitlab/latis-security-gate.yml")
+	if !strings.Contains(gl, "local: '.gitlab/latis-security-gate.yml'") {
+		t.Errorf("GitLab include hint does not name the generated file:\n%s", gl)
+	}
+	for name, body := range map[string]string{"github": gh, "gitlab": gl} {
+		if strings.Contains(strings.ToLower(body), "hardening") {
+			t.Errorf("%s security gate leaked hardening naming:\n%s", name, body)
+		}
+		var parsed map[string]any
+		if err := yaml.Unmarshal([]byte(body), &parsed); err != nil {
+			t.Errorf("%s security gate is not valid YAML: %v", name, err)
+		}
+	}
+	for _, rel := range []string{".github/workflows/latis-pqc-gate.yml", ".gitlab/latis-pqc-gate.yml"} {
+		if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(rel))); !os.IsNotExist(err) {
+			t.Errorf("--pack all wrote %s (stat err %v)", rel, err)
+		}
+	}
+}
+
+func TestInitPreservesCustomizedFilesUnlessForced(t *testing.T) {
+	dir := t.TempDir()
+	opts := adapters.InitOptions{Pack: "pqc", Hooks: true}
+	first, err := adapters.InitWithResult(dir, "codex", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.SkippedFiles) != 0 || len(first.UnchangedFiles) != 0 {
+		t.Fatalf("fresh init skipped or reused files: %+v", first)
+	}
+
+	again, err := adapters.InitWithResult(dir, "codex", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(again.WrittenFiles) != 0 || len(again.SkippedFiles) != 0 || !slices.Equal(again.UnchangedFiles, first.WrittenFiles) {
+		t.Fatalf("identical re-run should only report unchanged files: %+v", again)
+	}
+
+	const review, mcp = ".codex/pqc-review.md", ".mcp.json"
+	generated := readGenerated(t, dir, review)
+	for _, rel := range []string{review, mcp} {
+		if writeErr := os.WriteFile(filepath.Join(dir, filepath.FromSlash(rel)), []byte("custom\n"), 0o600); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+	}
+	kept, err := adapters.InitWithResult(dir, "codex", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(kept.SkippedFiles, []string{review, mcp}) || len(kept.WrittenFiles) != 0 {
+		t.Fatalf("customized files must be skipped: %+v", kept)
+	}
+	if got := readGenerated(t, dir, review); got != "custom\n" {
+		t.Fatalf("customized review file was overwritten: %q", got)
+	}
+
+	opts.Force = true
+	forced, err := adapters.InitWithResult(dir, "codex", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(forced.WrittenFiles, []string{review}) || !slices.Equal(forced.SkippedFiles, []string{mcp}) {
+		t.Fatalf("Force must rewrite the review file and still skip .mcp.json: %+v", forced)
+	}
+	if got := readGenerated(t, dir, review); got != generated {
+		t.Fatalf("Force did not restore generated content: %q", got)
+	}
+	if got := readGenerated(t, dir, mcp); got != "custom\n" {
+		t.Fatalf("Force overwrote .mcp.json: %q", got)
+	}
+}
+
+func TestInitNeverWritesThroughSymlink(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "outside.md")
+	if err := os.Mkdir(filepath.Join(dir, ".codex"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, ".codex", "pqc-review.md")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	res, err := adapters.InitWithResult(dir, "codex", adapters.InitOptions{})
+	if err != nil || !slices.Contains(res.SkippedFiles, ".codex/pqc-review.md") {
+		t.Fatalf("symlinked destination should be skipped: res=%+v err=%v", res, err)
+	}
+	if _, err := adapters.InitWithResult(dir, "codex", adapters.InitOptions{Force: true}); err == nil {
+		t.Fatal("Force must refuse a symlinked destination")
+	}
+	if _, err := os.Lstat(outside); !os.IsNotExist(err) {
+		t.Fatalf("init wrote through the symlink (lstat err %v)", err)
+	}
+}
+
+func TestInitRequiresExistingTargetDirectory(t *testing.T) {
+	parent := t.TempDir()
+	missing := filepath.Join(parent, "help")
+	if _, err := adapters.InitWithResult(missing, "codex", adapters.InitOptions{}); err == nil || !strings.Contains(err.Error(), "must exist") {
+		t.Fatalf("missing directory: error = %v", err)
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Fatalf("init created the missing directory (stat err %v)", err)
+	}
+	file := filepath.Join(parent, "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adapters.InitWithResult(file, "codex", adapters.InitOptions{}); err == nil || !strings.Contains(err.Error(), "not a directory") {
+		t.Fatalf("file target: error = %v", err)
+	}
+}
+
+// TestInitHookRunsFromActivationHint runs the generated hook through real git commits, with a stub
+// latis that records its arguments and exits with $STUB_EXIT.
+func TestInitHookRunsFromActivationHint(t *testing.T) {
+	for _, tool := range []string{"git", "bash", "sh"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s unavailable: %v", tool, err)
+		}
+	}
+	dir, binDir := t.TempDir(), t.TempDir()
+	argsFile := filepath.Join(binDir, "args")
+	stub := "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$STUB_ARGS\"\necho 'stub gate report'\nexit \"$STUB_EXIT\"\n"
+	if err := os.WriteFile(filepath.Join(binDir, "latis"), []byte(stub), 0o700); err != nil { //nolint:gosec // 2026-12-27: test stub must be executable
+		t.Fatal(err)
+	}
+	run := func(stubExit string, name string, args ...string) (stdout, stderr string, err error) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), name, args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"STUB_ARGS="+argsFile, "STUB_EXIT="+stubExit,
+			"GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1",
+			"GIT_AUTHOR_NAME=T", "GIT_AUTHOR_EMAIL=t@example.invalid",
+			"GIT_COMMITTER_NAME=T", "GIT_COMMITTER_EMAIL=t@example.invalid",
+		)
+		var outBuf, errBuf strings.Builder
+		cmd.Stdout, cmd.Stderr = &outBuf, &errBuf
+		err = cmd.Run()
+		return outBuf.String(), errBuf.String(), err
+	}
+	mustRun := func(name string, args ...string) {
+		t.Helper()
+		if out, errOut, err := run("0", name, args...); err != nil {
+			t.Fatalf("%s %v: %v\n%s%s", name, args, err, out, errOut)
+		}
+	}
+
+	mustRun("git", "init", "-q")
+	mustRun("git", "commit", "-q", "--allow-empty", "-m", "base")
+	res, err := adapters.InitWithResult(dir, "codex", adapters.InitOptions{Pack: "hardening", Hooks: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "ln -sf ../../.latis/hooks/pre-commit-verify.sh .git/hooks/pre-commit"; res.HookActivationHint != want {
+		t.Fatalf("HookActivationHint = %q, want %q", res.HookActivationHint, want)
+	}
+	noHooks, err := adapters.InitWithResult(t.TempDir(), "codex", adapters.InitOptions{})
+	if err != nil || noHooks.HookActivationHint != "" {
+		t.Fatalf("hint without Hooks = %q, err %v", noHooks.HookActivationHint, err)
+	}
+
+	hook := filepath.Join(dir, ".latis", "hooks", "pre-commit-verify.sh")
+	stdout, stderr, err := run("1", hook)
+	if err != nil || stdout != "" || stderr != "latis hook: nothing staged; skipping\n" {
+		t.Fatalf("empty index: stdout=%q stderr=%q err=%v", stdout, stderr, err)
+	}
+
+	mustRun("sh", "-c", "mkdir -p .git/hooks && "+res.HookActivationHint)
+	mustRun("git", "add", ".codex")
+	stdout, stderr, err = run("1", "git", "commit", "-q", "-m", "blocked")
+	if err == nil || stdout != "" || stderr != "stub gate report\n" {
+		t.Fatalf("failing gate must block the commit and report on stderr: stdout=%q stderr=%q err=%v", stdout, stderr, err)
+	}
+	stdout, stderr, err = run("0", "git", "commit", "-q", "-m", "allowed")
+	if err != nil || stdout != "" || stderr != "" {
+		t.Fatalf("passing gate must be silent: stdout=%q stderr=%q err=%v", stdout, stderr, err)
+	}
+	args, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"diff . --range HEAD..", "--json=false", "--pack hardening"} {
+		if !strings.Contains(string(args), want) {
+			t.Errorf("hook ran latis %q, missing %q", string(args), want)
+		}
+	}
+}
+
+func TestInitCopilotHardeningKeepsGuardrails(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := adapters.InitForPack(dir, "copilot", "hardening"); err != nil {
+		t.Fatal(err)
+	}
+	const (
+		diffGate = "latis diff . --range origin/main..HEAD --pack hardening"
+		skillRef = ".github/skills/hardening-remediate/SKILL.md"
+	)
+	for rel, wants := range map[string][]string{
+		".github/instructions/pqc-crypto.instructions.md": {
+			"Do not remove WAF or rate-limiting controls",
+			"weaken mTLS/IAM/ingress restrictions",
+			"relax OpenAPI schemas or HTTPS transport",
+			"add inline exemptions to bypass a failing gate",
+			"Do not dismiss newly added permissive handlers or policies",
+			diffGate, skillRef, "latis scan . --pack hardening --fail-on-error",
+		},
+		".github/agents/pqc-auditor.agent.md":    {"tools: ['read', 'search']", "without editing files", "latis plan . --pack hardening", skillRef},
+		".github/agents/pqc-reviewer.agent.md":   {"tools: ['read', 'search']", diffGate, skillRef, "masking exemptions"},
+		".github/agents/pqc-remediator.agent.md": {diffGate, "latis scan . --pack hardening --fail-on-error", "before declaring done", skillRef},
+	} {
+		body := readGenerated(t, dir, rel)
+		for _, want := range wants {
+			if !strings.Contains(body, want) {
+				t.Errorf("%s missing %q:\n%s", rel, want, body)
+			}
+		}
+	}
+
+	_, rest, _ := strings.Cut(readGenerated(t, dir, ".github/instructions/pqc-crypto.instructions.md"), "{")
+	globs, _, _ := strings.Cut(rest, "}")
+	exts := strings.Split(globs, ",")
+	for _, ext := range []string{"conf", "tf", "yaml", "yml", "json", "jsonc", "toml"} {
+		if !slices.Contains(exts, ext) {
+			t.Errorf("applyTo extensions %v missing %q", exts, ext)
+		}
+	}
+	if skill := readGenerated(t, dir, skillRef); !strings.Contains(skill, "Never fix a finding by deleting the resource") {
+		t.Errorf("hardening skill lost its deletion guard:\n%s", skill)
+	}
+}
+
+func TestInitCopilotRequiresAgentSecReleaseVersion(t *testing.T) {
+	for _, pack := range []string{"agent-sec", "all"} {
+		t.Run(pack, func(t *testing.T) {
+			dir := t.TempDir()
+			if _, err := adapters.InitForPack(dir, "copilot", pack); err == nil || !strings.Contains(err.Error(), adapters.MinAgentSecReleaseVersion) {
+				t.Fatalf("InitForPack(copilot, %s) without version = %v, want min version error", pack, err)
+			}
+			if _, err := adapters.InitWithResult(dir, "copilot", adapters.InitOptions{
+				Pack:           pack,
+				ReleaseVersion: "0.3.0-rc.2",
+			}); err == nil || !strings.Contains(err.Error(), adapters.MinAgentSecReleaseVersion) {
+				t.Fatalf("InitForPack(copilot, %s, 0.3.0-rc.2) = %v, want min version error", pack, err)
+			}
+			res, err := adapters.InitWithResult(dir, "copilot", adapters.InitOptions{
+				Pack:           pack,
+				ReleaseVersion: adapters.MinAgentSecReleaseVersion,
+			})
+			if err != nil {
+				t.Fatalf("InitForPack(copilot, %s, %s): %v", pack, adapters.MinAgentSecReleaseVersion, err)
+			}
+			if len(res.WrittenFiles) == 0 {
+				t.Fatalf("expected files written for copilot/%s", pack)
+			}
+		})
+	}
+}
+
+func TestInitHookActivationAndModeRestoration(t *testing.T) {
+	dir := t.TempDir()
+	hookPath := filepath.Join(dir, ".latis", "hooks", "pre-commit-verify.sh")
+	if err := os.MkdirAll(filepath.Dir(hookPath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hookPath, []byte("#!/bin/sh\necho custom\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	skipRes, err := adapters.InitWithResult(dir, "github-actions", adapters.InitOptions{Pack: "pqc", Hooks: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if skipRes.HookActivationHint != "" {
+		t.Fatalf("skipped hook must not emit activation hint, got %q", skipRes.HookActivationHint)
+	}
+
+	forceRes, err := adapters.InitWithResult(dir, "github-actions", adapters.InitOptions{Pack: "pqc", Hooks: true, Force: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if forceRes.HookActivationHint == "" {
+		t.Fatal("forced hook rewrite should emit activation hint")
+	}
+	info, err := os.Lstat(hookPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&0o111 == 0 {
+		t.Fatalf("forced hook rewrite left hook non-executable: mode=%v", info.Mode())
+	}
+
+	// Same content with non-executable mode must skip without --force and chmod with --force.
+	if chmodErr := os.Chmod(hookPath, 0o600); chmodErr != nil {
+		t.Fatal(chmodErr)
+	}
+	noExecSkip, err := adapters.InitWithResult(dir, "github-actions", adapters.InitOptions{Pack: "pqc", Hooks: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if noExecSkip.HookActivationHint != "" || !slices.Contains(noExecSkip.SkippedFiles, ".latis/hooks/pre-commit-verify.sh") {
+		t.Fatalf("non-executable identical hook must be skipped with no hint, got %+v", noExecSkip)
+	}
+	chmodRes, err := adapters.InitWithResult(dir, "github-actions", adapters.InitOptions{Pack: "pqc", Hooks: true, Force: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chmodRes.HookActivationHint == "" {
+		t.Fatal("forced repair of non-executable identical hook should emit activation hint")
+	}
+	infoAfter, err := os.Lstat(hookPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if infoAfter.Mode()&0o100 == 0 {
+		t.Fatalf("forced repair left identical hook non-executable for owner: mode=%v", infoAfter.Mode())
+	}
+
+	// Group-executable only (0650) is not executable by owner, so it must skip without --force and chmod with --force.
+	if chmodErr := os.Chmod(hookPath, 0o650); chmodErr != nil {
+		t.Fatal(chmodErr)
+	}
+	groupOnlySkip, err := adapters.InitWithResult(dir, "github-actions", adapters.InitOptions{Pack: "pqc", Hooks: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if groupOnlySkip.HookActivationHint != "" || !slices.Contains(groupOnlySkip.SkippedFiles, ".latis/hooks/pre-commit-verify.sh") {
+		t.Fatalf("0650 identical hook must be skipped with no hint, got %+v", groupOnlySkip)
+	}
+	groupOnlyFix, err := adapters.InitWithResult(dir, "github-actions", adapters.InitOptions{Pack: "pqc", Hooks: true, Force: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if groupOnlyFix.HookActivationHint == "" {
+		t.Fatal("forced repair of 0650 identical hook should emit activation hint")
+	}
+	infoGroupFix, err := os.Lstat(hookPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if infoGroupFix.Mode()&0o100 == 0 {
+		t.Fatalf("forced repair of 0650 left hook non-executable for owner: mode=%v", infoGroupFix.Mode())
 	}
 }

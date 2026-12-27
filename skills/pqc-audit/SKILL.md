@@ -23,8 +23,8 @@ When live endpoints or SSH configs are in scope, run wire and effective-config c
 
 ```bash
 latis verify --loopback
-latis verify --sshd-config <path>
-latis probe <targets...> --save-audit-state . --cbom live-cbom.json --sarif live.sarif
+latis verify --sshd-config "${SSHD_CONFIG:?set SSHD_CONFIG}"
+latis probe "${TARGET:?set TARGET}" --save-audit-state . --cbom live-cbom.json --sarif live.sarif
 ```
 
 Read the active findings, cross-file runtime compatibility constraints, CBOM assets, audit-state summary, and wave plan before inspecting code.
@@ -40,8 +40,8 @@ Use PQC-ready assets already inventoried in the repository or live probes as pas
 Record corroborated status updates with `latis audit set`:
 
 ```bash
-latis audit set --fingerprint <fp> --status confirmed --evidence runtime --reason "<observed evidence>"
-latis audit set --fingerprint <fp> --status rejected --evidence challenger --reason "<disproof>"
+latis audit set --fingerprint "${FINGERPRINT:?set FINGERPRINT}" --status confirmed --evidence runtime --reason "${REASON:?set REASON to the observed evidence}"
+latis audit set --fingerprint "${FINGERPRINT:?set FINGERPRINT}" --status rejected --evidence challenger --reason "${REASON:?set REASON to the disproof}"
 ```
 
 Trace only the indirect cryptography that static scanning cannot resolve directly:

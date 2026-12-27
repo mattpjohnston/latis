@@ -14,6 +14,7 @@ if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
   exit 0
 fi
 if git diff --cached --quiet; then
+  echo "latis hook: nothing staged; skipping" >&2
   exit 0
 fi
 
@@ -21,4 +22,9 @@ fi
 # Waiver trust policy: only waivers already committed in HEAD:.latis/feedback.json
 # are trusted; unstaged local edits and unreviewed self-staged waivers are ignored.
 STAGED_TREE="$(git write-tree)"
-latis diff . --range "HEAD..${STAGED_TREE}" __LATIS_DIFF_FLAGS__
+status=0
+report="$(latis diff . --range "HEAD..${STAGED_TREE}" --json=false __LATIS_DIFF_FLAGS__ 2>&1)" || status=$?
+if [ "${status}" -ne 0 ]; then
+  printf '%s\n' "${report}" >&2
+  exit "${status}"
+fi

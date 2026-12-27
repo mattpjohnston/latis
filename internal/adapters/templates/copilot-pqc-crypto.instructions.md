@@ -1,5 +1,5 @@
 ---
-applyTo: "**/*.{conf,go,py,js,ts,java,kt,rs,tf,pem,crt,yaml,yml,json}"
+applyTo: "**/*.{conf,go,py,js,ts,java,kt,rs,tf,pem,crt,yaml,yml,json,jsonc,toml}"
 ---
 
 # Latis __LATIS_PACK_SCOPE__ rules

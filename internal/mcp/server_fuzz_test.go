@@ -15,6 +15,7 @@ func FuzzMCPJSONRPCRequest(f *testing.F) {
 	f.Add([]byte(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`))
 	f.Add([]byte(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"latis_scan","arguments":{"subpath":"../x"}}}`))
 	f.Add([]byte(`{bad json`))
+	f.Add([]byte(`[0]`))
 	f.Add([]byte(strings.Repeat("x", 1024)))
 
 	srv, err := mcp.NewServer(mcp.Config{
@@ -34,11 +35,20 @@ func FuzzMCPJSONRPCRequest(f *testing.F) {
 				continue
 			}
 			var obj map[string]any
-			if err := json.Unmarshal([]byte(line), &obj); err != nil {
-				t.Fatalf("MCP emitted invalid JSON %q: %v", line, err)
+			if err := json.Unmarshal([]byte(line), &obj); err == nil {
+				if obj["jsonrpc"] != "2.0" {
+					t.Fatalf("MCP emitted non-2.0 envelope: %+v", obj)
+				}
+				continue
 			}
-			if obj["jsonrpc"] != "2.0" {
-				t.Fatalf("MCP emitted non-2.0 envelope: %+v", obj)
+			var batch []map[string]any
+			if err := json.Unmarshal([]byte(line), &batch); err != nil || len(batch) == 0 {
+				t.Fatalf("MCP emitted invalid JSON-RPC payload %q: %v", line, err)
+			}
+			for _, item := range batch {
+				if item["jsonrpc"] != "2.0" {
+					t.Fatalf("MCP emitted non-2.0 batch envelope: %+v", item)
+				}
 			}
 		}
 	})

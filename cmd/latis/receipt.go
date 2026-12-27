@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"os"
 	"strings"
@@ -14,12 +13,11 @@ import (
 
 func runReceipt(ctx context.Context, args []string) (int, error) {
 	if len(args) == 0 {
-		return 2, errors.New("usage: latis receipt verify <path> [--repo <dir>] [--required-manifest <file>] [--replay] [--require-verified] [--allow-exec] [--json]")
+		return 2, errors.New("receipt subcommand is required (valid: verify; run 'latis receipt verify --help')")
 	}
 	switch args[0] {
 	case "-h", "--help", "help":
-		fmt.Fprintln(os.Stderr, `Usage:
-  latis receipt verify <path> [flags]   Verify a latis-receipt/v1 verification receipt (integrity, git binding, anti-drift, optional replay)`)
+		printCommands(os.Stdout, receiptCommands)
 		return 0, nil
 	case "verify":
 		return runReceiptVerify(ctx, args[1:])
@@ -29,7 +27,7 @@ func runReceipt(ctx context.Context, args []string) (int, error) {
 }
 
 func runReceiptVerify(ctx context.Context, args []string) (int, error) {
-	fs := flag.NewFlagSet("receipt verify", flag.ContinueOnError)
+	fs := newFlagSet("receipt verify", "latis receipt verify <path> [flags]")
 	repo := fs.String("repo", "", "optional repository root for git binding, anti-drift, and replay verification")
 	requiredManifest := fs.String("required-manifest", "", "optional path to a latis-required-checks/v1 required-checks manifest")
 	replay := fs.Bool("replay", false, "independently replay deterministic checks against immutable git objects (requires --repo)")
@@ -42,7 +40,7 @@ func runReceiptVerify(ctx context.Context, args []string) (int, error) {
 		return 2, err
 	}
 	if len(posArgs) == 0 {
-		return 2, errors.New("receipt path is required (usage: latis receipt verify <path> [flags])")
+		return 2, errors.New("receipt path is required (for example 'latis receipt verify receipt.json')")
 	}
 	if len(posArgs) > 1 {
 		return 2, fmt.Errorf("unexpected positional arguments to receipt verify: %v", posArgs[1:])
@@ -59,7 +57,7 @@ func runReceiptVerify(ctx context.Context, args []string) (int, error) {
 		return 2, errors.New("invalid --required-manifest path: must not be whitespace-only")
 	}
 	if *replay && *repo == "" {
-		return 2, errors.New("--replay requires --repo <dir>")
+		return 2, errors.New("--replay requires --repo (for example --repo .)")
 	}
 	if *allowExec && !*replay {
 		return 2, errors.New("--allow-exec requires --replay")

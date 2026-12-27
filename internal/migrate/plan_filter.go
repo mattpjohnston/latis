@@ -2,9 +2,8 @@ package migrate
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
-	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -23,20 +22,14 @@ func loadOrBuildPlan(ctx context.Context, opts Options) (*plan.Plan, *model.Scan
 		return plan.Build(scanRes, opts.BaseBranch), scanRes, nil
 	}
 
-	raw, err := os.ReadFile(opts.PlanPath)
-	if err != nil {
-		return nil, nil, fmt.Errorf("read --plan %s: %w", opts.PlanPath, err)
+	loadedPtr, loadErr := plan.LoadFile(opts.PlanPath)
+	if loadErr != nil {
+		if errors.Is(loadErr, plan.ErrInvalidPlan) {
+			return nil, nil, fmt.Errorf("%w: %w", ErrInvalidOption, loadErr)
+		}
+		return nil, nil, loadErr
 	}
-	var loaded plan.Plan
-	if err := json.Unmarshal(raw, &loaded); err != nil {
-		return nil, nil, fmt.Errorf("parse --plan %s: %w", opts.PlanPath, err)
-	}
-	if loaded.Steps == nil {
-		return nil, nil, fmt.Errorf("plan file %s is missing a steps array", opts.PlanPath)
-	}
-	if loaded.Pack != "" && !loaded.Pack.IsValid() {
-		return nil, nil, fmt.Errorf("plan file %s has invalid pack %q", opts.PlanPath, loaded.Pack)
-	}
+	loaded := *loadedPtr
 	if strings.TrimSpace(loaded.BaseBranch) == "" {
 		loaded.BaseBranch = opts.BaseBranch
 	}
@@ -178,7 +171,7 @@ func summarizeSteps(steps []StepReport) ReportSummary {
 		case StatusSkipped:
 			sum.Skipped++
 		}
-		if s.PRURL != "" {
+		if s.PRURL != "" && !s.PRReused {
 			sum.PRsOpened++
 		}
 	}

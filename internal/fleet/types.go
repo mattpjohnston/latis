@@ -489,7 +489,10 @@ func RenderMarkdown(r *Report) string {
 				migCol = fmt.Sprintf("%d dry-run", repo.Migrate.StepsDryRun)
 			}
 		}
-		detail := repo.Error
+		detail := ""
+		if repo.Error != "" {
+			detail = "error (see provenance)"
+		}
 		if detail == "" && repo.ResumedFromCache {
 			detail = "resumed from checkpoint"
 		}
@@ -510,7 +513,7 @@ func RenderMarkdown(r *Report) string {
 
 	var provRepos []RepoCheckpoint
 	for _, repo := range r.Repos {
-		if repo.HeadSHA != "" || repo.UpdatedAt != "" || repo.StalledHeadSHA != "" || (repo.Probe != nil && repo.Probe.TargetsProbed > 0) {
+		if repo.Error != "" || repo.HeadSHA != "" || repo.UpdatedAt != "" || repo.StalledHeadSHA != "" || (repo.Probe != nil && repo.Probe.TargetsProbed > 0) {
 			provRepos = append(provRepos, repo)
 		}
 	}
@@ -518,6 +521,9 @@ func RenderMarkdown(r *Report) string {
 		b.WriteString("\n## Repository Provenance\n\n")
 		for _, repo := range provRepos {
 			fmt.Fprintf(&b, "- **%s** (%s)\n", safeFleetSpan(repo.RepoID), safeFleetSpan(string(repo.Status)))
+			if repo.Error != "" {
+				fmt.Fprintf(&b, "  - Error: %s\n", model.SanitizeDisplayText(repo.Error))
+			}
 			if repo.BaseBranch != "" {
 				fmt.Fprintf(&b, "  - Base branch: %s\n", safeFleetSpan(repo.BaseBranch))
 			}

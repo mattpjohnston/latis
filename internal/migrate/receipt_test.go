@@ -1843,7 +1843,7 @@ func TestVerifyReceiptPreservesStepFindingSeverityAndMessageForSSHAuth(t *testin
 			}
 		}
 		if !sawSSHDCheck {
-			t.Skip("verify_sshd did not emit latis-verify-sshd check on this host")
+			t.Fatalf("w3-ssh-auth must always emit a latis-verify-sshd check, got %+v", sshRep.Checks)
 		}
 		if sshRep.Verdict != model.VerifyVerdictPassed {
 			t.Fatalf("expected passed verdict on host-key-only sshd_config fix, got %q (checks=%+v)", sshRep.Verdict, sshRep.Checks)
@@ -2156,9 +2156,6 @@ func TestVerifyReceiptFreshnessUsesPreExistingCompatFiltering(t *testing.T) {
 func TestMigrateReceiptWriteFailureRestoresPriorStepBranch(t *testing.T) {
 	t.Parallel()
 
-	dir := initGitRepo(t, map[string]string{
-		"nginx.conf": receiptBadNginx,
-	})
 	pol := hardeningPolicy(t, model.PackHardening)
 	planPath := filepath.Join(t.TempDir(), "restore-plan.json")
 	rawPlan, err := json.Marshal(plan.Plan{
@@ -2197,23 +2194,56 @@ func TestMigrateReceiptWriteFailureRestoresPriorStepBranch(t *testing.T) {
 		},
 	}
 
-	rep, err := migrate.Run(t.Context(), migrate.Options{
-		RepoRoot:   dir,
-		Policy:     pol,
-		BaseBranch: "main",
-		PlanPath:   planPath,
-		Runner:     runner,
-		ReceiptDir: fileAsDir,
+	runFailing := func(t *testing.T, dir string, resume bool) {
+		t.Helper()
+		rep, runErr := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   dir,
+			Policy:     pol,
+			BaseBranch: "main",
+			PlanPath:   planPath,
+			Runner:     runner,
+			Resume:     resume,
+			ReceiptDir: fileAsDir,
+		})
+		if runErr != nil {
+			t.Fatalf("migrate.Run receipt write failure: %v", runErr)
+		}
+		if len(rep.Steps) != 1 || rep.Steps[0].Status != migrate.StatusFailed || rep.Steps[0].CommitSHA != "" || rep.Steps[0].VerifiedTreeSHA != "" {
+			t.Fatalf("expected failed step with cleared CommitSHA/VerifiedTreeSHA, got %+v", rep.Steps)
+		}
+		last := rep.Steps[0].Attempts[len(rep.Steps[0].Attempts)-1]
+		if !hasFailedCheck(last.Checks, "receipt-write") {
+			t.Fatalf("expected receipt-write failure, got %+v", last.Checks)
+		}
+	}
+
+	t.Run("new_branch_is_removed", func(t *testing.T) {
+		t.Parallel()
+		dir := initGitRepo(t, map[string]string{"nginx.conf": receiptBadNginx})
+		runFailing(t, dir, false)
+		if branches := mustGit(t, dir, "branch", "--list", "harden/restore-check"); branches != "" {
+			t.Fatalf("expected branch harden/restore-check removed after receipt write failure, got %q", branches)
+		}
 	})
-	if err != nil {
-		t.Fatalf("migrate.Run receipt write failure: %v", err)
-	}
-	if len(rep.Steps) != 1 || rep.Steps[0].Status != migrate.StatusFailed || rep.Steps[0].CommitSHA != "" || rep.Steps[0].VerifiedTreeSHA != "" {
-		t.Fatalf("expected failed step with cleared CommitSHA/VerifiedTreeSHA, got %+v", rep.Steps)
-	}
-	branches := mustGit(t, dir, "branch", "--list", "harden/restore-check")
-	if strings.TrimSpace(branches) != "" {
-		t.Fatalf("expected branch harden/restore-check removed after receipt write failure, got %q", branches)
+
+	for name, tc := range map[string]struct {
+		content string
+		resume  bool
+	}{
+		"existing_branch_tip_is_restored":     {content: "# prior user work\n" + receiptBadNginx},
+		"resumed_branch_tip_is_left_in_place": {content: receiptGoodNginx, resume: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dir := initGitRepo(t, map[string]string{"nginx.conf": receiptBadNginx})
+			commitFile(t, dir, "harden/restore-check", "nginx.conf", tc.content, "prior work")
+			priorSHA := mustGit(t, dir, "rev-parse", "HEAD")
+			mustGit(t, dir, "checkout", "main")
+			runFailing(t, dir, tc.resume)
+			if got := mustGit(t, dir, "rev-parse", "refs/heads/harden/restore-check"); got != priorSHA {
+				t.Fatalf("branch tip = %s after receipt write failure, want prior commit %s", got, priorSHA)
+			}
+		})
 	}
 }
 

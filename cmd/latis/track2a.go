@@ -115,17 +115,7 @@ func validateReportAndEventsPaths(reportPath, eventsFile string) error {
 	if eventsFile != "" && strings.TrimSpace(eventsFile) == "" {
 		return errors.New("invalid --events-file path: must not be whitespace-only")
 	}
-	if reportPath != "" && eventsFile != "" {
-		rInfo, rErr := os.Stat(reportPath)
-		eInfo, eErr := os.Stat(eventsFile)
-		if rErr == nil && eErr == nil && os.SameFile(rInfo, eInfo) {
-			return errors.New("--report and --events-file must not point to the same file")
-		}
-		if resolveProspectivePath(reportPath, 40) == resolveProspectivePath(eventsFile, 40) {
-			return errors.New("--report and --events-file must not point to the same path")
-		}
-	}
-	return nil
+	return rejectCollidingOutputs(outputPath{"--report", reportPath}, outputPath{"--events-file", eventsFile})
 }
 
 // resolveProspectivePath resolves existing symlink components strictly left-to-right
@@ -194,10 +184,10 @@ func emitCLIErrorEvent(emitter *migrate.EventEmitter, scope string, err error) {
 }
 
 func runVerifyStep(ctx context.Context, args []string) (int, error) {
-	fs := flag.NewFlagSet("verify-step", flag.ContinueOnError)
+	fs := newFlagSet("verify-step", "latis verify-step [path] [flags]")
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
 	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | agent-sec | all)")
-	planPath := fs.String("plan", "", "optional JSON plan from `latis plan`")
+	planPath := fs.String("plan", "", "optional JSON plan from 'latis plan'")
 	stepID := fs.String("step", "", "step ID in --plan (or live plan)")
 	baseRef := fs.String("base", "", "base git ref or commit SHA (default: step.BaseBranch or main)")
 	headRef := fs.String("head", "HEAD", "head git ref or commit SHA")
@@ -282,6 +272,17 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 		}
 	}
 
+	if dirErr := requireDirectory("verify-step path", repo); dirErr != nil {
+		return 2, dirErr
+	}
+	planWarning, planErr := checkPlanFile(ctx, repo, *planPath)
+	if planErr != nil {
+		return 2, planErr
+	}
+	if planWarning != "" {
+		fmt.Fprintln(os.Stderr, planWarning)
+	}
+
 	rep, err := migrate.RunVerifyStep(ctx, migrate.VerifyStepOptions{
 		RepoRoot:             repo,
 		Policy:               pol,
@@ -309,6 +310,9 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 		SSHDStrictAlgSubset:  *sshdStrictAlgSubset,
 	})
 	if err != nil {
+		if isGitRefError(err) {
+			return 2, fmt.Errorf("%w (pass --base and --head refs that exist in %q)", err, repo)
+		}
 		return 2, err
 	}
 
@@ -324,7 +328,7 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 }
 
 func runMCP(args []string) (int, error) {
-	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	fs := newFlagSet("mcp", "latis mcp [flags]")
 	repo := fs.String("repo", ".", "repository root to confine MCP tool calls")
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "default policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
 	packName := fs.String("pack", string(model.PackPQC), "default rule pack (pqc | hardening | agent-sec | all)")

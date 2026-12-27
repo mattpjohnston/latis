@@ -707,7 +707,7 @@ func checkSSHDSemanticDiffAtCommit(
 	checks := make([]CheckResult, 0, len(targets))
 	for _, rel := range targets {
 		name := "sshd-semantic-diff:" + rel
-		cmdLabel := "sshd -T -f " + rel
+		cmdLabel := sshdSemanticDiffCommand(rel, baseSHA, headCommitSHA, verifyPol.Profile, cfg)
 		if noExec {
 			checks = append(checks, CheckResult{
 				Name:           name,
@@ -1076,13 +1076,13 @@ func collectPendingVerifyCommands(step plan.Step, extraSSHParents []string) []Ch
 			norm := normalizeGitTreePath(f)
 			if strings.Contains(strings.ToLower(path.Base(norm)), "sshd_config") && !checkedSSHD[norm] {
 				checkedSSHD[norm] = true
-				pending("sshd-effective-config", "sshd -T -f "+norm)
+				pending("sshd-effective-config", sshdVerifyCommand(norm))
 			}
 		}
 		for _, norm := range extraSSHParents {
 			if !checkedSSHD[norm] {
 				checkedSSHD[norm] = true
-				pending("sshd-effective-config", "sshd -T -f "+norm)
+				pending("sshd-effective-config", sshdVerifyCommand(norm))
 			}
 		}
 	}

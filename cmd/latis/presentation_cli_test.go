@@ -42,12 +42,37 @@ func TestCLIPresentationAndUnchangedJSON(t *testing.T) {
 			"LATIS-GATE-",
 			"nginx/pqc.conf",
 			"run from a checkout of the compared head revision",
-			"not a LATIS-GATE-* regression fingerprint",
-			"latis feedback set --repo " + repo + " --fingerprint <scan-fingerprint>",
+			"  Occurrence: occ-",
+			"  Plan step: w2-tls-proxy",
 		} {
 			if !strings.Contains(textRes.stdout, want) {
 				t.Errorf("diff --json=false missing %q:\n%s", want, textRes.stdout)
 			}
+		}
+		if strings.Contains(textRes.stdout, "Waivers:") {
+			t.Errorf("diff offered a waiver for a downgrade that has no scan fingerprint:\n%s", textRes.stdout)
+		}
+	})
+
+	t.Run("diff_waiver_command_uses_the_scan_fingerprint", func(t *testing.T) {
+		waiverRepo := filepath.Join(workDir, "waiver-repo")
+		wGit := initTestGitRepo(t, waiverRepo)
+		wGit("commit", "--allow-empty", "-m", "base")
+		wGit("checkout", "-b", "pr-new-classical")
+		writeTestFile(t, waiverRepo, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n")
+		wGit("add", ".")
+		wGit("commit", "-m", "add classical listener")
+
+		res := runLatis(t, workDir, "diff", waiverRepo, "--range", "main..pr-new-classical", "--json=false")
+		assertExitCode(t, res, 1)
+		_, after, ok := strings.Cut(res.stdout, "  latis feedback set --repo "+waiverRepo+" --fingerprint ")
+		if !ok {
+			t.Fatalf("missing waiver command:\n%s", res.stdout)
+		}
+		fp, _, _ := strings.Cut(after, " ")
+		scanRes := runLatis(t, workDir, "scan", waiverRepo)
+		if !strings.Contains(scanRes.stdout, `"fingerprint": "`+fp+`"`) {
+			t.Fatalf("waiver fingerprint %q is not a scan fingerprint:\n%s", fp, scanRes.stdout)
 		}
 	})
 
@@ -110,7 +135,7 @@ func TestCLIPresentationAndUnchangedJSON(t *testing.T) {
 			"Revision:",
 			"Scope:",
 			"LATIS-",
-			"Next: latis plan " + repo + " --markdown plan.md",
+			"Next: latis plan " + repo + " --markdown plan.md --json=false",
 		} {
 			if !strings.Contains(res.stdout, want) {
 				t.Errorf("scan --json=false missing %q:\n%s", want, res.stdout)
@@ -121,7 +146,7 @@ func TestCLIPresentationAndUnchangedJSON(t *testing.T) {
 	t.Run("scan_human_text_preserves_target_and_non_default_policy", func(t *testing.T) {
 		res := runLatis(t, workDir, "scan", repo, "--policy", "cnsa-2.0", "--json=false")
 		assertExitCode(t, res, 0)
-		wantNext := "Next: latis plan " + repo + " --policy cnsa-2.0 --markdown plan.md"
+		wantNext := "Next: latis plan " + repo + " --policy cnsa-2.0 --markdown plan.md --json=false"
 		if !strings.Contains(res.stdout, wantNext) {
 			t.Errorf("scan --policy cnsa-2.0 --json=false missing %q:\n%s", wantNext, res.stdout)
 		}
@@ -136,7 +161,7 @@ func TestCLIPresentationAndUnchangedJSON(t *testing.T) {
 
 		scanRes := runLatis(t, workDir, "scan", testOnlyRepo, "--include-tests", "--json=false")
 		assertExitCode(t, scanRes, 0)
-		wantScanNext := "Next: latis plan " + testOnlyRepo + " --include-tests --markdown plan.md"
+		wantScanNext := "Next: latis plan " + testOnlyRepo + " --include-tests --markdown plan.md --json=false"
 		if !strings.Contains(scanRes.stdout, wantScanNext) {
 			t.Errorf("scan --include-tests missing %q:\n%s", wantScanNext, scanRes.stdout)
 		}
@@ -154,14 +179,14 @@ func TestCLIPresentationAndUnchangedJSON(t *testing.T) {
 		mdPath := filepath.Join(workDir, "rel-pr.md")
 		diffRes := runLatis(t, workDir, "diff", relRepo, "--range", "release..feat", "--json=false", "--pr-comment", mdPath)
 		assertExitCode(t, diffRes, 1)
-		if !strings.Contains(diffRes.stdout, "latis plan "+relRepo+" --base release --markdown plan.md") {
+		if !strings.Contains(diffRes.stdout, "latis plan "+relRepo+" --base release --markdown plan.md --json=false") {
 			t.Errorf("diff --range release..feat missing --base release:\n%s", diffRes.stdout)
 		}
 		mdBytes, err := os.ReadFile(mdPath)
 		if err != nil {
 			t.Fatalf("read rel PR comment: %v", err)
 		}
-		if !strings.Contains(string(mdBytes), "`latis plan . --base release --markdown plan.md`") {
+		if !strings.Contains(string(mdBytes), "`latis plan . --base release --markdown plan.md --json=false`") {
 			t.Errorf("PR comment missing --base release:\n%s", string(mdBytes))
 		}
 	})

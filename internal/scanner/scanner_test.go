@@ -1247,3 +1247,67 @@ func TestScanRepoGitConfigSafetyAndOversizedLedgerPreservation(t *testing.T) {
 		t.Fatalf("expected finding from oversized nginx/legacy.conf preserved in audit-state.json Findings")
 	}
 }
+
+func TestScanRepoDirtyEditBindsOccurrenceIDToHeadCommit(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir, "-c", "user.name=Test", "-c", "user.email=test@latis.sh", "-c", "commit.gpgsign=false"}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	scan := func() *model.ScanResult {
+		t.Helper()
+		pol, err := policy.Default("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := scanner.ScanRepo(t.Context(), dir, pol)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.ActiveFindings) == 0 {
+			t.Fatal("expected active findings")
+		}
+		return res
+	}
+	assertBound := func(res *model.ScanResult, headSHA string, wantDirty bool) {
+		t.Helper()
+		if res.CommitSHA != headSHA || res.WorkingTreeDirty != wantDirty {
+			t.Fatalf("commit=%s dirty=%v, want commit=%s dirty=%v", res.CommitSHA, res.WorkingTreeDirty, headSHA, wantDirty)
+		}
+		ordinals := map[string]int{}
+		for _, f := range res.ActiveFindings {
+			key := fmt.Sprint(f.File, f.Line, f.RuleID, f.Fingerprint, f.Subkind)
+			want := policy.OccurrenceID(headSHA, f.File, f.Line, f.RuleID, f.Fingerprint, f.Subkind, ordinals[key])
+			ordinals[key]++
+			if f.OccurrenceID != want {
+				t.Errorf("%s:%d %s occurrence_id = %q, want %q bound to HEAD", f.File, f.Line, f.RuleID, f.OccurrenceID, want)
+			}
+		}
+	}
+
+	const conf = "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n"
+	runGit("init", "-b", "main")
+	writeFile(t, dir, "nginx/legacy.conf", conf)
+	runGit("add", ".")
+	runGit("commit", "-m", "base")
+	headSHA := runGit("rev-parse", "HEAD")
+	assertBound(scan(), headSHA, false)
+
+	// The edit moves every finding down a line without changing HEAD.
+	writeFile(t, dir, "nginx/legacy.conf", "# edited\n"+conf)
+	assertBound(scan(), headSHA, true)
+
+	runGit("commit", "-am", "commit edit")
+	newHead := runGit("rev-parse", "HEAD")
+	if newHead == headSHA {
+		t.Fatal("expected a new HEAD commit")
+	}
+	assertBound(scan(), newHead, false)
+}

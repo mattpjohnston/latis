@@ -124,6 +124,7 @@ type Options struct {
 	StepID               string
 	Targets              []string
 	DryRun               bool
+	Resume               bool // verify an existing step branch ahead of its base; skip the agent if it passes
 	MaxRetries           int
 	AgentTimeout         time.Duration
 	OpenPRs              bool
@@ -203,6 +204,7 @@ type StepReport struct {
 	VerifyCmds      []string       `json:"verify_cmds,omitempty"`
 	Status          StepStatus     `json:"status"`
 	Verified        bool           `json:"verified"`
+	Resumed         bool           `json:"resumed,omitempty"`
 	Plateaued       bool           `json:"plateaued,omitempty"`
 	PlateauReason   string         `json:"plateau_reason,omitempty"`
 	SkipReason      string         `json:"skip_reason,omitempty"`
@@ -210,6 +212,7 @@ type StepReport struct {
 	PushedCommitSHA string         `json:"pushed_commit_sha,omitempty"`
 	VerifiedTreeSHA string         `json:"verified_tree_sha,omitempty"`
 	PRURL           string         `json:"pr_url,omitempty"`
+	PRReused        bool           `json:"pr_reused,omitempty"`
 	PromptPreview   string         `json:"prompt_preview,omitempty"`
 	Attempts        []AttemptTrace `json:"attempts,omitempty"`
 }
@@ -241,6 +244,7 @@ type Report struct {
 	InstallGatePushedSHA string        `json:"install_gate_pushed_sha,omitempty"`
 	InstallGateFiles     []string      `json:"install_gate_files,omitempty"`
 	InstallGatePRURL     string        `json:"install_gate_pr_url,omitempty"`
+	InstallGatePRReused  bool          `json:"install_gate_pr_reused,omitempty"`
 	Steps                []StepReport  `json:"steps"`
 	Summary              ReportSummary `json:"summary"`
 	ElapsedMS            float64       `json:"elapsed_ms"`
@@ -339,6 +343,9 @@ func RenderMarkdown(r *Report) string {
 		if s.CommitSHA != "" {
 			fmt.Fprintf(&b, "- Commit: %s\n", mdCodeSpan(s.CommitSHA))
 		}
+		if s.Resumed {
+			b.WriteString("- Resumed: existing branch verified; agent not invoked\n")
+		}
 		if s.VerifiedTreeSHA != "" {
 			fmt.Fprintf(&b, "- Verified tree: %s\n", mdCodeSpan(s.VerifiedTreeSHA))
 		}
@@ -389,6 +396,15 @@ func RenderMarkdown(r *Report) string {
 						detail = "failed"
 					}
 					fmt.Fprintf(&b, "  - %s: %s\n", mdCodeSpan(chk.Name), detail)
+					if chk.Command != "" {
+						fmt.Fprintf(&b, "    - Command: %s\n", mdCodeSpan(compactEvidenceLine(chk.Command, 240)))
+					}
+					if tail := lastOutputLines(chk.Output, maxEvidenceOutputLines); len(tail) > 0 {
+						b.WriteString("    - Output (last lines):\n")
+						for _, line := range tail {
+							fmt.Fprintf(&b, "      - %s\n", mdCodeSpan(line))
+						}
+					}
 					limit := min(len(chk.Findings), 5)
 					for i := range limit {
 						f := chk.Findings[i]
@@ -413,6 +429,19 @@ func RenderMarkdown(r *Report) string {
 		}
 	}
 	return b.String()
+}
+
+const maxEvidenceOutputLines = 5
+
+// lastOutputLines returns up to limit trailing non-blank lines, each sanitized and length-capped.
+func lastOutputLines(output string, limit int) []string {
+	var tail []string
+	for line := range strings.Lines(output) {
+		if clean := compactEvidenceLine(line, 200); clean != "" {
+			tail = append(tail, clean)
+		}
+	}
+	return tail[max(0, len(tail)-limit):]
 }
 
 func formatFindingLocation(file string, line int) string {

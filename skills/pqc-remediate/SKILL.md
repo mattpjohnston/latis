@@ -15,7 +15,9 @@ Work inside one wave step from Latis output, verify every edit against determini
 4. Do not hand-roll cryptography, and never add masking exemptions (`pqc-exempt`, `latis-exempt`, or silent `.latis/feedback.json` waivers) to hide an unresolved finding or failing gate.
 5. Verify every edit adversarially before claiming success or opening a pull request. Never trust an agent self-report:
    - Run the repository build and test suite and every command in the step's `verify_cmds`.
-   - Run `latis diff . --range <base>..HEAD --fail-on-compat` and confirm exit code 0 with zero regressions and zero cross-file compatibility issues.
+   - Save the JSON plan before editing with `latis plan . --base "${BASE:?set BASE}" > "${PLAN:?set PLAN}"`, keeping it outside the checkout. After committing, run `latis verify-step . --plan "${PLAN:?set PLAN}" --step "${STEP:?set STEP}" --base "${BASE:?set BASE}" --head HEAD`. Only a `passed` verdict completes the step; `review_required` needs a human.
+   - On Latis 0.3.0-rc.3+, add `--receipt "${RECEIPT:?set RECEIPT}"` to `latis verify-step` and have the reviewer run `latis receipt verify "${RECEIPT:?set RECEIPT}"` with `--repo .`, `--replay`, and `--require-verified` (add `--allow-exec` in an authorized environment when the step runs build or test checks). A receipt that was not replayed is a claim, not proof.
+   - Run `latis diff . --range "${BASE:?set BASE}..HEAD" --fail-on-compat` and confirm exit code 0 with zero regressions and zero cross-file compatibility issues.
    - Run `latis verify` (native loopback TLS 1.3 handshake or rootless `sshd -T` for SSH changes) or `latis probe` for live endpoints.
    - Re-run `latis scan` to confirm the step's target findings are resolved.
 6. Enforce plateau stop. If a retry repeats the same verification failure or exhausts the retry budget without resolving new constraints, stop immediately, preserve the full failure trace, never mark the step green, and escalate for human review.

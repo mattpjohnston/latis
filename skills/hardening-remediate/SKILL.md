@@ -18,7 +18,9 @@ Work inside one wave step from Latis hardening plan output, replace weak or miss
    - Enforce HTTPS server URLs, explicit API authentication schemes, and strict request body schemas without weakening or dropping endpoint contracts.
 5. Verify every edit adversarially before claiming success or opening a pull request. Never trust an agent self-report:
    - Run every command in the step's `verify_cmds` and any relevant repository validation suite.
-   - Run `latis diff . --range <base>..HEAD --pack hardening` and confirm exit code 0 with zero hardening regressions.
+   - Save the JSON plan before editing with `latis plan . --pack hardening --base "${BASE:?set BASE}" > "${PLAN:?set PLAN}"`, keeping it outside the checkout. After committing, run `latis verify-step . --pack hardening --plan "${PLAN:?set PLAN}" --step "${STEP:?set STEP}" --base "${BASE:?set BASE}" --head HEAD`. Only a `passed` verdict completes the step; `review_required` needs a human.
+   - On Latis 0.3.0-rc.3+, add `--receipt "${RECEIPT:?set RECEIPT}"` to `latis verify-step` and have the reviewer run `latis receipt verify "${RECEIPT:?set RECEIPT}"` with `--repo .`, `--replay`, and `--require-verified` (add `--allow-exec` in an authorized environment when the step runs build or test checks). A receipt that was not replayed is a claim, not proof.
+   - Run `latis diff . --range "${BASE:?set BASE}..HEAD" --pack hardening` and confirm exit code 0 with zero hardening regressions.
    - Run `latis scan . --pack hardening --fail-on-error` to confirm all target findings are resolved with positive controls preserved.
    - For Wave 3 live exposure drift steps, run `latis probe --discover . --pack hardening --fail-on-error` against deployed endpoints.
 6. Enforce plateau stop. If a retry repeats the same verification failure or exhausts the retry budget without resolving new constraints, stop immediately, preserve the full failure trace, never mark the step green, and escalate for human review.

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -1017,6 +1018,9 @@ git update-ref "refs/heads/$BR" "$EVIL"
 	})
 
 	t.Run("agent_process_group_killed_before_verification", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX process groups and signal 0 probes are unavailable on Windows")
+		}
 		tmpDir := t.TempDir()
 		pidFile := filepath.Join(tmpDir, "child.pid")
 		script := filepath.Join(tmpDir, "spawn.sh")
@@ -1045,14 +1049,18 @@ git update-ref "refs/heads/$BR" "$EVIL"
 			t.Fatalf("invalid child pid %q", string(pidRaw))
 		}
 		// Ensure background child in the agent's process group was terminated (allow brief reap window for init).
+		child, err := os.FindProcess(pid)
+		if err != nil {
+			t.Fatalf("find child pid %d: %v", pid, err)
+		}
 		deadline := time.Now().Add(1 * time.Second)
 		for time.Now().Before(deadline) {
-			if killErr := syscall.Kill(pid, 0); killErr != nil {
+			if signalErr := child.Signal(syscall.Signal(0)); signalErr != nil {
 				return
 			}
 			time.Sleep(15 * time.Millisecond)
 		}
-		_ = syscall.Kill(pid, syscall.SIGKILL)
+		_ = child.Kill()
 		t.Fatalf("expected background child pid %d to be killed with agent process group", pid)
 	})
 }

@@ -31,6 +31,11 @@ func wrapToWidth(s string, width int) string {
 	return out.String()
 }
 
+// unwrapProse undoes soft wrapping and drops code-span delimiters so assertions can match phrases.
+func unwrapProse(s string) string {
+	return strings.Join(strings.Fields(strings.ReplaceAll(s, "`", "")), " ")
+}
+
 func assertNoANSIOrEmptyCode(t *testing.T, label, s string) {
 	t.Helper()
 	if strings.Contains(s, "\x1b[") {
@@ -62,7 +67,7 @@ func assertTableRowsMaxWidth(t *testing.T, label, md string, maxWidth int) {
 }
 
 func sampleDiffResult() *model.DiffResult {
-	return &model.DiffResult{
+	res := &model.DiffResult{
 		Repo:         "acme/edge-gateway",
 		Policy:       string(policy.ProfileNSAHybrid2026),
 		Range:        "main..HEAD",
@@ -71,16 +76,18 @@ func sampleDiffResult() *model.DiffResult {
 		ChangedFiles: []string{"deploy/nginx.conf", "deploy/Dockerfile"},
 		Regressions: []model.Finding{
 			{
-				Fingerprint:    "latis-aaaa1111bbbb2222",
-				RuleID:         policy.RuleGateTLSDowngrade,
-				File:           "deploy/nginx.conf",
-				Line:           9,
-				Message:        "PQC TLS key exchange (X25519MLKEM768 | SecP384r1MLKEM1024) removed in deploy/nginx.conf",
-				Remediation:    "Preserve `X25519MLKEM768` | `SecP384r1MLKEM1024` as the preferred group.",
-				Severity:       model.SeverityError,
-				Posture:        model.PostureQuantumVulnerable,
-				AuditStatus:    model.AuditConfirmed,
-				EvidenceSource: model.EvidenceStatic,
+				Fingerprint:       "latis-aaaa1111bbbb2222",
+				SourceFingerprint: "latis-eeee5555ffff6666",
+				OccurrenceID:      "occ-1234567890abcdef",
+				RuleID:            policy.RuleGateTLSDowngrade,
+				File:              "deploy/nginx.conf",
+				Line:              9,
+				Message:           "PQC TLS key exchange (X25519MLKEM768 | SecP384r1MLKEM1024) removed in deploy/nginx.conf",
+				Remediation:       "Preserve `X25519MLKEM768` | `SecP384r1MLKEM1024` as the preferred group.",
+				Severity:          model.SeverityError,
+				Posture:           model.PostureQuantumVulnerable,
+				AuditStatus:       model.AuditConfirmed,
+				EvidenceSource:    model.EvidenceStatic,
 			},
 		},
 		CompatIssues: []model.Finding{
@@ -96,6 +103,8 @@ func sampleDiffResult() *model.DiffResult {
 			},
 		},
 	}
+	res.ComputeDecision(true)
+	return res
 }
 
 func TestPresentationContinuityAndNarrowWidths(t *testing.T) {
@@ -164,10 +173,11 @@ func TestPresentationContinuityAndNarrowWidths(t *testing.T) {
 		"latis-cccc3333dddd4444",
 		"not a LATIS-GATE-* regression fingerprint",
 		"underlying scan finding fingerprint",
-		"--fingerprint <scan-fingerprint> --status false_positive --reason",
+		"--fingerprint latis-eeee5555ffff6666 --status false_positive --reason",
+		"Occurrence: occ-1234567890abcdef",
 	} {
 		// PR comment wraps LATIS-GATE-* in backticks; match normalized text for shared assertions.
-		normDiff := strings.ReplaceAll(diffText, "`", "")
+		normDiff := unwrapProse(diffText)
 		normPR := strings.ReplaceAll(prMD, "`", "")
 		if !strings.Contains(normDiff, token) {
 			t.Errorf("RenderDiffText missing %q:\n%s", token, diffText)
@@ -176,7 +186,7 @@ func TestPresentationContinuityAndNarrowWidths(t *testing.T) {
 			t.Errorf("RenderPRMarkdown missing %q:\n%s", token, prMD)
 		}
 	}
-	if !strings.Contains(diffText, "latis feedback set --repo acme/edge-gateway --fingerprint <scan-fingerprint>") {
+	if !strings.Contains(diffText, "latis feedback set --repo acme/edge-gateway --fingerprint latis-eeee5555ffff6666") {
 		t.Errorf("RenderDiffText missing --repo on waiver command:\n%s", diffText)
 	}
 
@@ -267,7 +277,7 @@ func TestPresentationPreservesScanContextAndEscapesMarkdown(t *testing.T) {
 		},
 	}
 	scanText := output.RenderScanText(scan)
-	wantScanCmd := "Next: latis plan '/tmp/my edge repo' --policy cnsa-2.0 --pack hardening --markdown plan.md"
+	wantScanCmd := "Next: latis plan '/tmp/my edge repo' --policy cnsa-2.0 --pack hardening --markdown plan.md --json=false"
 	if !strings.Contains(scanText, wantScanCmd) {
 		t.Errorf("RenderScanText lost context; want %q in:\n%s", wantScanCmd, scanText)
 	}
@@ -280,22 +290,24 @@ func TestPresentationPreservesScanContextAndEscapesMarkdown(t *testing.T) {
 		GateStatus: model.GateFail,
 		Regressions: []model.Finding{
 			{
-				Fingerprint: "latis-fp`1|a\nb",
-				RuleID:      policy.RuleGateTLSDowngrade,
-				File:        "dir/a`b|c\nd.conf",
-				Line:        7,
-				Message:     "Line one\nLine two with `code`",
-				Remediation: "Fix line one\nFix line two",
-				Severity:    model.SeverityError,
+				Fingerprint:       "latis-fp`1|a\nb",
+				SourceFingerprint: "latis-0123456789abcdef",
+				RuleID:            policy.RuleGateTLSDowngrade,
+				File:              "dir/a`b|c\nd.conf",
+				Line:              7,
+				Message:           "Line one\nLine two with `code`",
+				Remediation:       "Fix line one\nFix line two",
+				Severity:          model.SeverityError,
 			},
 		},
 	}
+	diffRes.ComputeDecision(false)
 	diffText := output.RenderDiffText(diffRes)
-	wantDiffCmd := "Next (run from a checkout of the compared head revision): latis plan '/tmp/my edge repo' --base 'base`ref\\nnext' --policy cnsa-2.0 --pack all --markdown plan.md"
+	wantDiffCmd := "Next (run from a checkout of the compared head revision):\n  latis plan '/tmp/my edge repo' --base 'base`ref\\nnext' --policy cnsa-2.0 --pack all --markdown plan.md --json=false"
 	if !strings.Contains(diffText, wantDiffCmd) {
 		t.Errorf("RenderDiffText lost context; want %q in:\n%s", wantDiffCmd, diffText)
 	}
-	wantWaiver := "latis feedback set --repo '/tmp/my edge repo' --fingerprint <scan-fingerprint>"
+	wantWaiver := "latis feedback set --repo '/tmp/my edge repo' --fingerprint latis-0123456789abcdef"
 	if !strings.Contains(diffText, wantWaiver) {
 		t.Errorf("RenderDiffText missing --repo on waiver command; want %q in:\n%s", wantWaiver, diffText)
 	}
@@ -303,7 +315,7 @@ func TestPresentationPreservesScanContextAndEscapesMarkdown(t *testing.T) {
 	prMD := output.RenderPRMarkdown(diffRes)
 	assertNoANSIOrEmptyCode(t, "escaped prMD", prMD)
 	// PR comments run inside the checked-out PR (`.`), while preserving non-default policy and pack.
-	wantPRCmd := "_Plan remediation (run from a checkout of the compared head revision): ``latis plan . --base 'base`ref\\nnext' --policy cnsa-2.0 --pack all --markdown plan.md``._"
+	wantPRCmd := "_Plan remediation (run from a checkout of the compared head revision): ``latis plan . --base 'base`ref\\nnext' --policy cnsa-2.0 --pack all --markdown plan.md --json=false``._"
 	if !strings.Contains(prMD, wantPRCmd) {
 		t.Errorf("RenderPRMarkdown lost policy/pack context; want %q in:\n%s", wantPRCmd, prMD)
 	}
@@ -357,12 +369,13 @@ func TestPresentationPreservesScanContextAndEscapesMarkdown(t *testing.T) {
 			{Fingerprint: "latis-rel", RuleID: policy.RuleGateTLSDowngrade, File: "nginx.conf", Line: 1, Message: "downgraded"},
 		},
 	}
+	relDiff.ComputeDecision(false)
 	relText := output.RenderDiffText(relDiff)
 	relPR := output.RenderPRMarkdown(relDiff)
-	if !strings.Contains(relText, "latis plan /tmp/edge --base release --markdown plan.md") {
+	if !strings.Contains(relText, "latis plan /tmp/edge --base release --markdown plan.md --json=false") {
 		t.Errorf("RenderDiffText missing --base release:\n%s", relText)
 	}
-	if !strings.Contains(relPR, "`latis plan . --base release --markdown plan.md`") {
+	if !strings.Contains(relPR, "`latis plan . --base release --markdown plan.md --json=false`") {
 		t.Errorf("RenderPRMarkdown missing --base release:\n%s", relPR)
 	}
 
@@ -374,7 +387,7 @@ func TestPresentationPreservesScanContextAndEscapesMarkdown(t *testing.T) {
 		},
 	}
 	testScanText := output.RenderScanText(testScan)
-	if !strings.Contains(testScanText, "Next: latis plan /tmp/edge --include-tests --markdown plan.md") {
+	if !strings.Contains(testScanText, "Next: latis plan /tmp/edge --include-tests --markdown plan.md --json=false") {
 		t.Errorf("RenderScanText missing --include-tests:\n%s", testScanText)
 	}
 }
@@ -462,12 +475,13 @@ func TestPresentationPacksCleanCompatAndEmptyFingerprint(t *testing.T) {
 			{RuleID: policy.RuleGateHardeningRegression, File: "infra/sg.tf", Line: 0, Message: "Ingress opened", Severity: model.SeverityError},
 		},
 	}
+	allDiff.ComputeDecision(false)
 	allPR := output.RenderPRMarkdown(allDiff)
 	assertNoEmptyCodeSpan(t, "pack all PR", allPR)
 	if !strings.Contains(allPR, "<!-- latis-pqc-gate -->") || !strings.Contains(allPR, "### Latis Security gate: FAIL (1 regression)") {
 		t.Fatalf("unexpected pack-all PR header:\n%s", allPR)
 	}
-	if !strings.Contains(allPR, "`latis plan . --pack all --markdown plan.md`") {
+	if !strings.Contains(allPR, "`latis plan . --pack all --markdown plan.md --json=false`") {
 		t.Fatalf("pack-all PR missing --pack all plan command:\n%s", allPR)
 	}
 	if !strings.Contains(allPR, "|regression|`"+string(policy.RuleGateHardeningRegression)+"`|`infra/sg.tf`|-|") {
@@ -634,12 +648,13 @@ func TestPresentationAgentSecPackScanAndDiff(t *testing.T) {
 			},
 		},
 	}
+	failDiff.ComputeDecision(false)
 	failDiffText := output.RenderDiffText(failDiff)
 	failPR := output.RenderPRMarkdown(failDiff)
-	if !strings.Contains(failDiffText, "--pack agent-sec --markdown plan.md") {
+	if !strings.Contains(failDiffText, "--pack agent-sec --markdown plan.md --json=false") {
 		t.Fatalf("agent-sec fail diff missing --pack agent-sec plan cmd:\n%s", failDiffText)
 	}
-	if !strings.Contains(failPR, "`latis plan . --pack agent-sec --markdown plan.md`") {
+	if !strings.Contains(failPR, "`latis plan . --pack agent-sec --markdown plan.md --json=false`") {
 		t.Fatalf("agent-sec fail PR missing --pack agent-sec plan cmd:\n%s", failPR)
 	}
 
@@ -970,7 +985,7 @@ func TestPresentationAgentPolicyVerificationOutcomesAndGuidance(t *testing.T) {
 			"head_digest: sha256:validhead9999",
 			"manual merge",
 		} {
-			if !strings.Contains(strings.ToLower(text), strings.ToLower(want)) {
+			if !strings.Contains(strings.ToLower(unwrapProse(text)), strings.ToLower(want)) {
 				t.Errorf("RenderDiffText(unknown) missing %q:\n%s", want, text)
 			}
 			if !strings.Contains(strings.ToLower(strings.ReplaceAll(pr, "`", "")), strings.ToLower(want)) {

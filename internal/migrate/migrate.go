@@ -89,6 +89,11 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	if opts.RequiredManifestPath != "" && strings.TrimSpace(opts.RequiredManifestPath) == "" {
 		return nil, errors.New("invalid --required-manifest path: must not be whitespace-only")
 	}
+	if opts.Runner == nil && strings.TrimSpace(opts.AgentCmd) == "" {
+		if agentErr := validateAgentName(opts.Agent); agentErr != nil {
+			return nil, agentErr
+		}
+	}
 	var (
 		explicitManifest       *receipt.RequiredManifest
 		requiredManifestDigest string
@@ -167,6 +172,9 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			"step_count":        0,
 		})
 		if opts.DryRun {
+			if baseErr := validateDryRunBase(ctx, opts); baseErr != nil {
+				return nil, baseErr
+			}
 			report.Runner = "dry-run"
 			report.ElapsedMS = elapsedMS(start)
 			return report, nil
@@ -177,8 +185,8 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 		if cleanErr := gitVerifyRepoClean(ctx, opts.RepoRoot); cleanErr != nil {
 			return nil, cleanErr
 		}
-		if !gitRefExists(ctx, opts.RepoRoot, opts.BaseBranch) {
-			return nil, fmt.Errorf("base branch %q does not exist in %s (pass --base <branch>)", opts.BaseBranch, opts.RepoRoot)
+		if baseErr := requireBaseBranch(ctx, opts); baseErr != nil {
+			return nil, baseErr
 		}
 		primaryHead := gitCapturePrimaryHead(ctx, opts.RepoRoot)
 		defer func() {
@@ -187,7 +195,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 		if gateErr := runInstallGate(ctx, opts, report); gateErr != nil {
 			return report, gateErr
 		}
-		if report.InstallGatePRURL != "" {
+		if report.InstallGatePRURL != "" && !report.InstallGatePRReused {
 			report.Summary.PRsOpened++
 		}
 		report.ElapsedMS = elapsedMS(start)
@@ -234,6 +242,11 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	challengerRunner, err := ResolveChallengerRunner(opts)
 	if err != nil {
 		return nil, err
+	}
+	if opts.DryRun {
+		if baseErr := validateDryRunBase(ctx, opts); baseErr != nil {
+			return nil, baseErr
+		}
 	}
 
 	report = &Report{
@@ -300,8 +313,8 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	if cleanErr := gitVerifyRepoClean(ctx, opts.RepoRoot); cleanErr != nil {
 		return nil, cleanErr
 	}
-	if !gitRefExists(ctx, opts.RepoRoot, opts.BaseBranch) {
-		return nil, fmt.Errorf("base branch %q does not exist in %s (pass --base <branch>)", opts.BaseBranch, opts.RepoRoot)
+	if baseErr := requireBaseBranch(ctx, opts); baseErr != nil {
+		return nil, baseErr
 	}
 
 	primaryHead := gitCapturePrimaryHead(ctx, opts.RepoRoot)
@@ -332,12 +345,35 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	}
 
 	var runner AgentRunner
+	var resolveRunner func() (AgentRunner, error)
 	if hasExecutableRepoSteps(steps) {
-		runner, err = ResolveRunner(opts)
-		if err != nil {
-			return nil, err
+		if opts.Runner == nil && strings.TrimSpace(opts.AgentCmd) == "" {
+			if err = validateAgentName(opts.Agent); err != nil {
+				return nil, err
+			}
 		}
-		report.Runner = runner.Name()
+		if opts.Resume {
+			// Resolve lazily so a fully verified stack can resume without a coding agent installed.
+			report.Runner = "none"
+			resolveRunner = func() (AgentRunner, error) {
+				if runner != nil {
+					return runner, nil
+				}
+				r, rErr := ResolveRunner(opts)
+				if rErr != nil {
+					return nil, rErr
+				}
+				runner = r
+				report.Runner = r.Name()
+				return r, nil
+			}
+		} else {
+			runner, err = ResolveRunner(opts)
+			if err != nil {
+				return nil, err
+			}
+			report.Runner = runner.Name()
+		}
 	} else {
 		report.Runner = "none"
 	}
@@ -372,7 +408,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	for _, step := range steps {
 		if ctx.Err() != nil {
 			report.Summary = summarizeSteps(report.Steps)
-			if report.InstallGatePRURL != "" {
+			if report.InstallGatePRURL != "" && !report.InstallGatePRReused {
 				report.Summary.PRsOpened++
 			}
 			report.ElapsedMS = elapsedMS(start)
@@ -458,7 +494,15 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 		}
 
 		emitter.Emit(EventStepStarted, opts.RepoRoot, step.ID, 0, map[string]any{"wave": step.Wave, "scope": step.Scope, "branch": step.Branch, "base_branch": step.BaseBranch})
-		executed, pendingRcpt := executeStep(ctx, opts, emitter, runner, challengerRunner, step, scanRes, prompts, maxAttempts, primaryHead, protectedBaseBranches, initialPrimaryUntracked, explicitManifest, requiredManifestDigest)
+		executed, pendingRcpt, runnerErr := executeStep(ctx, opts, emitter, runner, resolveRunner, challengerRunner, step, scanRes, prompts, maxAttempts, primaryHead, protectedBaseBranches, initialPrimaryUntracked, explicitManifest, requiredManifestDigest)
+		if runnerErr != nil {
+			report.Summary = summarizeSteps(report.Steps)
+			if report.InstallGatePRURL != "" && !report.InstallGatePRReused {
+				report.Summary.PRsOpened++
+			}
+			report.ElapsedMS = elapsedMS(start)
+			return report, runnerErr
+		}
 		if ctx.Err() != nil {
 			emitter.Emit(EventStepCompleted, opts.RepoRoot, step.ID, len(executed.Attempts), map[string]any{
 				"status":         executed.Status,
@@ -468,7 +512,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			})
 			report.Steps = append(report.Steps, executed)
 			report.Summary = summarizeSteps(report.Steps)
-			if report.InstallGatePRURL != "" {
+			if report.InstallGatePRURL != "" && !report.InstallGatePRReused {
 				report.Summary.PRsOpened++
 			}
 			report.ElapsedMS = elapsedMS(start)
@@ -539,8 +583,9 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			if opts.ExistingOpenPRs != nil {
 				existingPR = opts.ExistingOpenPRs[step.ID]
 			}
-			prURL, pushedSHA, prErr := openPullRequest(ctx, opts.RepoRoot, step, executed, verifiedBaseSHA, existingPR, opts.BeforePRCreate)
+			prURL, pushedSHA, prReused, prErr := openPullRequest(ctx, opts.RepoRoot, step, executed, verifiedBaseSHA, existingPR, opts.Resume, opts.BeforePRCreate)
 			executed.PushedCommitSHA = pushedSHA
+			executed.PRReused = prReused
 			if prErr != nil {
 				executed.Status = StatusFailed
 				executed.Verified = false
@@ -567,11 +612,27 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	}
 
 	report.Summary = summarizeSteps(report.Steps)
-	if report.InstallGatePRURL != "" {
+	if report.InstallGatePRURL != "" && !report.InstallGatePRReused {
 		report.Summary.PRsOpened++
 	}
 	report.ElapsedMS = elapsedMS(start)
 	return report, nil
+}
+
+func requireBaseBranch(ctx context.Context, opts Options) error {
+	if gitRefExists(ctx, opts.RepoRoot, opts.BaseBranch) {
+		return nil
+	}
+	return fmt.Errorf("base branch %q does not exist in %s (pass --base <branch>)", opts.BaseBranch, opts.RepoRoot)
+}
+
+// validateDryRunBase rejects a missing base branch so a dry run cannot preview steps that a
+// real run would refuse. Directories outside git have no branches to check and still get briefs.
+func validateDryRunBase(ctx context.Context, opts Options) error {
+	if commonDir, _ := gitCommonDir(ctx, opts.RepoRoot); commonDir == "" {
+		return nil
+	}
+	return requireBaseBranch(ctx, opts)
 }
 
 type pendingStepReceipt struct {
@@ -586,6 +647,7 @@ func executeStep(
 	opts Options,
 	emitter *EventEmitter,
 	runner AgentRunner,
+	resolveRunner func() (AgentRunner, error),
 	challengerRunner AgentRunner,
 	step plan.Step,
 	initialScan *model.ScanResult,
@@ -596,7 +658,7 @@ func executeStep(
 	initialPrimaryUntracked map[string]bool,
 	explicitManifest *receipt.RequiredManifest,
 	requiredManifestDigest string,
-) (StepReport, *pendingStepReceipt) {
+) (StepReport, *pendingStepReceipt, error) {
 	sRep := StepReport{
 		ID:         step.ID,
 		Wave:       step.Wave,
@@ -610,7 +672,7 @@ func executeStep(
 		Attempts:   []AttemptTrace{},
 	}
 
-	failStepSetup := func(checkName, errMsg string) (StepReport, *pendingStepReceipt) {
+	failStepSetup := func(checkName, errMsg string) (StepReport, *pendingStepReceipt, error) {
 		logProgress(opts.Progress, "latis migrate: step %s -> failed (%s): %s", step.ID, checkName, errMsg)
 		sRep.Status = StatusFailed
 		sRep.Attempts = append(sRep.Attempts, AttemptTrace{
@@ -618,7 +680,7 @@ func executeStep(
 			Checks:         []CheckResult{{Name: checkName, Passed: false, Error: errMsg}},
 			FailureSummary: errMsg,
 		})
-		return sRep, nil
+		return sRep, nil, nil
 	}
 
 	origBranch := primaryHead.symbolicBranch
@@ -672,24 +734,6 @@ func executeStep(
 		_ = os.RemoveAll(wtParent)
 	}()
 
-	if snap.priorStepSHA != "" && snap.priorStepSHA != baseSHA && !gitIsAncestor(ctx, opts.RepoRoot, snap.priorStepSHA, baseSHA) {
-		preservedRef, presErr := gitSavePreservedRefChecked(ctx, opts.RepoRoot, step.Branch, snap.priorStepSHA)
-		if presErr != nil {
-			return failStepSetup("git-worktree", fmt.Sprintf("preserve existing branch %s (%s): %v", step.Branch, gitutil.ShortSHA(snap.priorStepSHA), presErr))
-		}
-		logProgress(opts.Progress, "latis migrate: preserved prior %s commit %s at %s", step.Branch, gitutil.ShortSHA(snap.priorStepSHA), preservedRef)
-	}
-
-	if err := gitAddWorktree(ctx, opts.RepoRoot, wtDir, step.Branch, step.BaseBranch); err != nil {
-		return failStepSetup("git-worktree", formatWorktreeAddError(opts.RepoRoot, step.Branch, err))
-	}
-
-	// Refresh factual-tier scan on the actual base branch so stacked steps see Wave 1 upgrades.
-	stepScan := initialScan
-	if refreshed, scanErr := scanner.ScanRepo(ctx, wtDir, opts.Policy); scanErr == nil {
-		stepScan = refreshed
-	}
-
 	cleanupFailedStep := func() string {
 		if h, hErr := gitRevParse(context.Background(), wtDir, "HEAD"); hErr == nil && h != "" {
 			lastWtHeadSHA = h
@@ -700,7 +744,7 @@ func executeStep(
 		return restoreErr
 	}
 
-	failStepAttempt := func(trace AttemptTrace, checkName, errMsg string, appendCheck, includeRestoreWarning bool, errForFP error) (StepReport, *pendingStepReceipt) {
+	failStepAttempt := func(trace AttemptTrace, checkName, errMsg string, appendCheck, includeRestoreWarning bool, errForFP error) (StepReport, *pendingStepReceipt, error) {
 		if includeRestoreWarning {
 			if restoreErr := cleanupFailedStep(); restoreErr != "" {
 				errMsg += "; restore warning: " + restoreErr
@@ -725,10 +769,183 @@ func executeStep(
 		if !includeRestoreWarning {
 			cleanupFailedStep()
 		}
-		return sRep, nil
+		return sRep, nil, nil
 	}
 
 	baseAgentPol := loadBaseAgentPolicyAtCommit(ctx, opts.RepoRoot, baseSHA)
+
+	cancelStep := func(trace AttemptTrace) (StepReport, *pendingStepReceipt, error) {
+		trace.Passed = false
+		trace.FailureSummary = fmt.Sprintf("migration canceled: %v", ctx.Err())
+		sRep.Attempts = append(sRep.Attempts, trace)
+		sRep.Status = StatusFailed
+		cleanupFailedStep()
+		return sRep, nil, nil
+	}
+
+	type commitVerification struct {
+		evalNow         time.Time
+		branchViolation string
+	}
+	// verifyCommit runs every deterministic check plus the optional challenger against an
+	// immutable commit and records the outcome on trace. Agent attempts and resumed branches
+	// share it so --resume can never accept less evidence than a fresh attempt.
+	verifyCommit := func(trace *AttemptTrace, commitSHA, treeSHA string, resp AgentResponse, agentErr error) commitVerification {
+		res := commitVerification{evalNow: time.Now().UTC()}
+		checks, changed, allPassed := verifyStepAtCommitWithOptions(ctx, wtDir, step, opts.Policy, baseSHA, commitSHA, treeSHA, verifyStepOptions{
+			evalNow:          res.evalNow,
+			requiredManifest: explicitManifest,
+		})
+		for _, chk := range checks {
+			emitter.Emit(EventCheckResult, opts.RepoRoot, step.ID, trace.Attempt, chk)
+		}
+		trace.ChangedFiles = changed
+		trace.Checks = checks
+		trace.AgentActions = resolveAttemptAgentActions(runner, resp, wtDir, checks)
+		trace.Passed = agentErr == nil && allPassed
+
+		// Re-check branch binding (including that refs/heads/<step.Branch> and worktree HEAD/tree
+		// did not move off commitSHA/treeSHA during verification) unconditionally.
+		if res.branchViolation = checkBranchBinding(ctx, opts.RepoRoot, wtDir, snap, commitSHA, treeSHA); res.branchViolation != "" {
+			return res
+		}
+		if !trace.Passed || challengerRunner == nil {
+			return res
+		}
+
+		logProgress(opts.Progress, "latis migrate: step %s attempt %d/%d -> challenger review (%s)...", step.ID, trace.Attempt, maxAttempts, challengerRunner.Name())
+		chalRes, chalCheck := runChallengerAtCommit(ctx, opts, challengerRunner, step, trace.Attempt, baseSHA, commitSHA, checks, baseAgentPol)
+		emitter.Emit(EventChallengerResult, opts.RepoRoot, step.ID, trace.Attempt, map[string]any{
+			"runner":  chalRes.Runner,
+			"model":   chalRes.Model,
+			"verdict": chalRes.Verdict,
+			"summary": chalRes.Summary,
+			"error":   chalRes.Error,
+		})
+		emitter.Emit(EventCheckResult, opts.RepoRoot, step.ID, trace.Attempt, chalCheck)
+		trace.Challenger = &chalRes
+		trace.Checks = append(trace.Checks, chalCheck)
+		trace.Passed = chalCheck.Passed
+		if ctx.Err() == nil {
+			// Re-verify branch binding unconditionally after challenger execution.
+			res.branchViolation = checkBranchBinding(ctx, opts.RepoRoot, wtDir, snap, commitSHA, treeSHA)
+		}
+		return res
+	}
+
+	buildPendingReceipt := func(trace AttemptTrace, commitSHA, treeSHA string, evalNow time.Time) (*pendingStepReceipt, error) {
+		if opts.ReceiptDir == "" {
+			return nil, nil
+		}
+		destPath, nameErr := safeReceiptDestPath(opts.ReceiptDir, step.ID)
+		if nameErr != nil {
+			return nil, nameErr
+		}
+		manifestDigest := requiredManifestDigest
+		if manifestDigest == "" {
+			if baseRaw, present, readErr := readGitRegularBlob(ctx, opts.RepoRoot, baseSHA, receipt.DefaultManifestRelPath); readErr == nil && present {
+				if _, parseErr := receipt.ParseRequiredManifest(baseRaw); parseErr == nil {
+					manifestDigest = receipt.SHA256Digest(baseRaw)
+				}
+			}
+		}
+		rcpt, buildErr := BuildReceiptFromVerifyStep(&VerifyStepReport{
+			SchemaVersion:    VerifyStepSchemaVersion,
+			Verdict:          computeVerifyVerdict(trace.Checks),
+			ExecutionMode:    "exec_enabled",
+			Policy:           string(opts.Policy.Profile),
+			Pack:             opts.Policy.EffectivePack(),
+			Repo:             opts.RepoRoot,
+			BaseRef:          step.BaseBranch,
+			HeadRef:          step.Branch,
+			BaseSHA:          baseSHA,
+			HeadCommitSHA:    commitSHA,
+			HeadTreeSHA:      treeSHA,
+			StepID:           step.ID,
+			Scope:            step.Scope,
+			Rules:            slices.Clone(step.Rules),
+			VerifyCmds:       slices.Clone(step.VerifyCmds),
+			StepFindings:     toFindingRefs(step.Findings),
+			ApprovedTargets:  slices.Clone(step.Files),
+			EffectiveTargets: slices.Clone(step.Files),
+			ChangedFiles:     slices.Clone(trace.ChangedFiles),
+			Checks:           trace.Checks,
+			Challenger:       trace.Challenger,
+			AgentActions:     toReceiptAgentActions(trace.AgentActions),
+		}, opts.Policy, opts.LatisVersion, evalNow, manifestDigest)
+		if buildErr != nil {
+			return nil, buildErr
+		}
+		return &pendingStepReceipt{
+			destPath:     destPath,
+			attempt:      trace.Attempt,
+			priorStepSHA: snap.priorStepSHA,
+			rcpt:         rcpt,
+		}, nil
+	}
+
+	// A resumable branch must already contain the current base tip; a diverged branch would be
+	// verified against a base it was never built on, so it takes the normal preserve-and-rerun path.
+	if opts.Resume && snap.priorStepSHA != "" && snap.priorStepSHA != baseSHA && gitIsAncestor(ctx, opts.RepoRoot, baseSHA, snap.priorStepSHA) {
+		logProgress(opts.Progress, "latis migrate: step %s -> resuming existing branch %s (%s)...", step.ID, step.Branch, gitutil.ShortSHA(snap.priorStepSHA))
+		if err := gitAddWorktree(ctx, opts.RepoRoot, wtDir, step.Branch, snap.priorStepSHA); err != nil {
+			return failStepSetup("git-worktree", formatWorktreeAddError(opts.RepoRoot, step.Branch, err))
+		}
+		treeSHA, treeErr := gitRevParse(ctx, wtDir, snap.priorStepSHA+"^{tree}")
+		if treeErr != nil {
+			return failStepSetup("git-worktree", treeErr.Error())
+		}
+		trace := AttemptTrace{Attempt: 1}
+		verified := verifyCommit(&trace, snap.priorStepSHA, treeSHA, AgentResponse{}, nil)
+		if verified.branchViolation != "" {
+			return failStepAttempt(trace, "git-branch-integrity", verified.branchViolation, true, true, nil)
+		}
+		if ctx.Err() != nil {
+			return cancelStep(trace)
+		}
+		if trace.Passed {
+			pending, rcptErr := buildPendingReceipt(trace, snap.priorStepSHA, treeSHA, verified.evalNow)
+			if rcptErr != nil {
+				return failStepAttempt(trace, "receipt-write", rcptErr.Error(), true, false, nil)
+			}
+			logProgress(opts.Progress, "latis migrate: step %s -> verified existing branch (%s); agent not invoked", step.ID, gitutil.ShortSHA(snap.priorStepSHA))
+			sRep.Attempts = append(sRep.Attempts, trace)
+			sRep.Status = StatusVerified
+			sRep.Verified = true
+			sRep.Resumed = true
+			sRep.CommitSHA = snap.priorStepSHA
+			sRep.VerifiedTreeSHA = treeSHA
+			return sRep, pending, nil
+		}
+		logProgress(opts.Progress, "latis migrate: step %s -> existing branch %s did not verify (%s); invoking agent", step.ID, step.Branch, compactEvidenceLine(SummarizeFailure(trace.Checks, nil), 160))
+		gitRemoveWorktree(ctx, opts.RepoRoot, wtDir)
+	}
+
+	if runner == nil && resolveRunner != nil {
+		var rErr error
+		runner, rErr = resolveRunner()
+		if rErr != nil {
+			return sRep, nil, rErr
+		}
+	}
+
+	if snap.priorStepSHA != "" && snap.priorStepSHA != baseSHA && !gitIsAncestor(ctx, opts.RepoRoot, snap.priorStepSHA, baseSHA) {
+		preservedRef, presErr := gitSavePreservedRefChecked(ctx, opts.RepoRoot, step.Branch, snap.priorStepSHA)
+		if presErr != nil {
+			return failStepSetup("git-worktree", fmt.Sprintf("preserve existing branch %s (%s): %v", step.Branch, gitutil.ShortSHA(snap.priorStepSHA), presErr))
+		}
+		logProgress(opts.Progress, "latis migrate: preserved prior %s commit %s at %s", step.Branch, gitutil.ShortSHA(snap.priorStepSHA), preservedRef)
+	}
+
+	if err := gitAddWorktree(ctx, opts.RepoRoot, wtDir, step.Branch, step.BaseBranch); err != nil {
+		return failStepSetup("git-worktree", formatWorktreeAddError(opts.RepoRoot, step.Branch, err))
+	}
+
+	// Refresh factual-tier scan on the actual base branch so stacked steps see Wave 1 upgrades.
+	stepScan := initialScan
+	if refreshed, scanErr := scanner.ScanRepo(ctx, wtDir, opts.Policy); scanErr == nil {
+		stepScan = refreshed
+	}
 
 	var prevFP string
 	var priorTrace *AttemptTrace
@@ -737,7 +954,7 @@ func executeStep(
 		if ctx.Err() != nil {
 			sRep.Status = StatusFailed
 			cleanupFailedStep()
-			return sRep, nil
+			return sRep, nil, nil
 		}
 
 		preAttemptSHA, _ := gitRevParse(ctx, wtDir, "HEAD")
@@ -783,7 +1000,7 @@ func executeStep(
 			sRep.Attempts = append(sRep.Attempts, trace)
 			sRep.Status = StatusFailed
 			cleanupFailedStep()
-			return sRep, nil
+			return sRep, nil, nil
 		}
 		if timedOut {
 			if agentErr != nil {
@@ -826,54 +1043,14 @@ func executeStep(
 			return failStepAttempt(trace, "git-branch-integrity", errMsg, false, true, agentErr)
 		}
 
-		evalNow := time.Now().UTC()
-		checks, changed, allPassed := verifyStepAtCommitWithOptions(ctx, wtDir, step, opts.Policy, baseSHA, attemptCommitSHA, attemptTreeSHA, verifyStepOptions{
-			evalNow:          evalNow,
-			requiredManifest: explicitManifest,
-		})
-		for _, chk := range checks {
-			emitter.Emit(EventCheckResult, opts.RepoRoot, step.ID, attempt, chk)
+		verified := verifyCommit(&trace, attemptCommitSHA, attemptTreeSHA, resp, agentErr)
+		if verified.branchViolation != "" {
+			return failStepAttempt(trace, "git-branch-integrity", verified.branchViolation, true, true, agentErr)
 		}
-		trace.ChangedFiles = changed
-		trace.Checks = checks
-		trace.AgentActions = resolveAttemptAgentActions(runner, resp, wtDir, checks)
-		trace.Passed = agentErr == nil && allPassed
-
-		// Re-check branch binding (including that refs/heads/<step.Branch> and worktree HEAD/tree
-		// did not move off attemptCommitSHA/attemptTreeSHA during verification) unconditionally.
-		if branchViolation := checkBranchBinding(ctx, opts.RepoRoot, wtDir, snap, attemptCommitSHA, attemptTreeSHA); branchViolation != "" {
-			return failStepAttempt(trace, "git-branch-integrity", branchViolation, true, true, agentErr)
+		if ctx.Err() != nil {
+			return cancelStep(trace)
 		}
-
-		if trace.Passed && challengerRunner != nil {
-			logProgress(opts.Progress, "latis migrate: step %s attempt %d/%d -> challenger review (%s)...", step.ID, attempt, maxAttempts, challengerRunner.Name())
-			chalRes, chalCheck := runChallengerAtCommit(ctx, opts, challengerRunner, step, attempt, baseSHA, attemptCommitSHA, checks, baseAgentPol)
-			emitter.Emit(EventChallengerResult, opts.RepoRoot, step.ID, attempt, map[string]any{
-				"runner":  chalRes.Runner,
-				"model":   chalRes.Model,
-				"verdict": chalRes.Verdict,
-				"summary": chalRes.Summary,
-				"error":   chalRes.Error,
-			})
-			emitter.Emit(EventCheckResult, opts.RepoRoot, step.ID, attempt, chalCheck)
-			trace.Challenger = &chalRes
-			trace.Checks = append(trace.Checks, chalCheck)
-			checks = trace.Checks
-			trace.Passed = trace.Passed && chalCheck.Passed
-			if ctx.Err() != nil {
-				trace.Passed = false
-				trace.FailureSummary = fmt.Sprintf("migration canceled: %v", ctx.Err())
-				sRep.Attempts = append(sRep.Attempts, trace)
-				sRep.Status = StatusFailed
-				cleanupFailedStep()
-				return sRep, nil
-			}
-
-			// Re-verify branch binding unconditionally after challenger execution.
-			if branchViolation := checkBranchBinding(ctx, opts.RepoRoot, wtDir, snap, attemptCommitSHA, attemptTreeSHA); branchViolation != "" {
-				return failStepAttempt(trace, "git-branch-integrity", branchViolation, true, true, agentErr)
-			}
-		}
+		checks := trace.Checks
 
 		if trace.Passed {
 			commitMsg := fmt.Sprintf("pqc(%s): %s", step.ID, step.Title)
@@ -896,54 +1073,9 @@ func executeStep(
 				return failStepAttempt(trace, "git-branch-integrity", errMsg, true, false, nil)
 			}
 
-			var pending *pendingStepReceipt
-			if opts.ReceiptDir != "" {
-				destPath, nameErr := safeReceiptDestPath(opts.ReceiptDir, step.ID)
-				if nameErr != nil {
-					return failStepAttempt(trace, "receipt-write", nameErr.Error(), true, false, nil)
-				}
-				manifestDigest := requiredManifestDigest
-				if manifestDigest == "" {
-					if baseRaw, present, readErr := readGitRegularBlob(ctx, opts.RepoRoot, baseSHA, receipt.DefaultManifestRelPath); readErr == nil && present {
-						if _, parseErr := receipt.ParseRequiredManifest(baseRaw); parseErr == nil {
-							manifestDigest = receipt.SHA256Digest(baseRaw)
-						}
-					}
-				}
-				stepReportForReceipt := &VerifyStepReport{
-					SchemaVersion:    VerifyStepSchemaVersion,
-					Verdict:          computeVerifyVerdict(trace.Checks),
-					ExecutionMode:    "exec_enabled",
-					Policy:           string(opts.Policy.Profile),
-					Pack:             opts.Policy.EffectivePack(),
-					Repo:             opts.RepoRoot,
-					BaseRef:          step.BaseBranch,
-					HeadRef:          step.Branch,
-					BaseSHA:          baseSHA,
-					HeadCommitSHA:    sha,
-					HeadTreeSHA:      attemptTreeSHA,
-					StepID:           step.ID,
-					Scope:            step.Scope,
-					Rules:            slices.Clone(step.Rules),
-					VerifyCmds:       slices.Clone(step.VerifyCmds),
-					StepFindings:     toFindingRefs(step.Findings),
-					ApprovedTargets:  slices.Clone(step.Files),
-					EffectiveTargets: slices.Clone(step.Files),
-					ChangedFiles:     slices.Clone(trace.ChangedFiles),
-					Checks:           trace.Checks,
-					Challenger:       trace.Challenger,
-					AgentActions:     toReceiptAgentActions(trace.AgentActions),
-				}
-				rcpt, buildErr := BuildReceiptFromVerifyStep(stepReportForReceipt, opts.Policy, opts.LatisVersion, evalNow, manifestDigest)
-				if buildErr != nil {
-					return failStepAttempt(trace, "receipt-write", buildErr.Error(), true, false, nil)
-				}
-				pending = &pendingStepReceipt{
-					destPath:     destPath,
-					attempt:      attempt,
-					priorStepSHA: snap.priorStepSHA,
-					rcpt:         rcpt,
-				}
+			pending, rcptErr := buildPendingReceipt(trace, sha, attemptTreeSHA, verified.evalNow)
+			if rcptErr != nil {
+				return failStepAttempt(trace, "receipt-write", rcptErr.Error(), true, false, nil)
 			}
 
 			logProgress(opts.Progress, "latis migrate: step %s attempt %d/%d -> verified (%s)", step.ID, attempt, maxAttempts, gitutil.ShortSHA(sha))
@@ -952,7 +1084,7 @@ func executeStep(
 			sRep.Verified = true
 			sRep.CommitSHA = sha
 			sRep.VerifiedTreeSHA = attemptTreeSHA
-			return sRep, pending
+			return sRep, pending, nil
 		}
 
 		fp := ComputeFailureFingerprint(wtDir, checks, agentErr)
@@ -968,7 +1100,7 @@ func executeStep(
 			sRep.PlateauReason = fmt.Sprintf("repeated identical failure fingerprint %s across attempts %d and %d", fp, attempt-1, attempt)
 			logProgress(opts.Progress, "latis migrate: step %s attempt %d/%d -> plateau (%s)", step.ID, attempt, maxAttempts, sRep.PlateauReason)
 			cleanupFailedStep()
-			return sRep, nil
+			return sRep, nil, nil
 		}
 		prevFP = fp
 
@@ -978,7 +1110,7 @@ func executeStep(
 			sRep.PlateauReason = fmt.Sprintf("exhausted max retries (%d) after %d attempt(s); last failure fingerprint %s", opts.MaxRetries, attempt, fp)
 			logProgress(opts.Progress, "latis migrate: step %s attempt %d/%d -> plateau (%s)", step.ID, attempt, maxAttempts, sRep.PlateauReason)
 			cleanupFailedStep()
-			return sRep, nil
+			return sRep, nil, nil
 		}
 
 		logProgress(opts.Progress, "latis migrate: step %s attempt %d/%d -> failed: %s", step.ID, attempt, maxAttempts, compactEvidenceLine(trace.FailureSummary, 160))
@@ -989,7 +1121,7 @@ func executeStep(
 
 	sRep.Status = StatusFailed
 	cleanupFailedStep()
-	return sRep, nil
+	return sRep, nil, nil
 }
 
 func resolveAttemptAgentActions(runner AgentRunner, resp AgentResponse, wtDir string, checks []CheckResult) *agentpolicy.ActionSummary {
@@ -1110,9 +1242,11 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 		return fmt.Errorf("create worktree for %s: %s", gateBranch, formatWorktreeAddError(opts.RepoRoot, gateBranch, addErr))
 	}
 
-	written, err := adapters.InitWithOptions(wtDir, "github-actions", adapters.InitOptions{
-		Pack:           string(pack),
-		ReleaseVersion: opts.GateReleaseVersion,
+	initRes, err := adapters.InitWithResult(wtDir, "github-actions", adapters.InitOptions{
+		Pack:               string(pack),
+		ReleaseVersion:     opts.GateReleaseVersion,
+		ReleaseVersionFlag: "--gate-release-version",
+		Force:              true,
 	})
 	if err != nil {
 		gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
@@ -1129,7 +1263,7 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 	}
 
 	report.InstallGateBranch = gateBranch
-	report.InstallGateFiles = written
+	report.InstallGateFiles = initRes.WrittenFiles
 	if gateSHA, revErr := gitRevParse(ctx, wtDir, "HEAD"); revErr == nil {
 		report.InstallGateCommitSHA = gateSHA
 	}
@@ -1168,6 +1302,25 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 		gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, gateBranch, priorSHA)
 		return fmt.Errorf("installed gate failed diff check: %s", diffChk.Error)
 	}
+	if opts.Resume && priorExists && priorSHA != "" && priorSHA != gateBaseSHA && gitIsAncestor(ctx, opts.RepoRoot, gateBaseSHA, priorSHA) {
+		priorTreeSHA, priorTreeErr := gitRevParse(ctx, opts.RepoRoot, priorSHA+"^{tree}")
+		gateTreeSHA, gateTreeErr := gitRevParse(ctx, opts.RepoRoot, gateCommitSHA+"^{tree}")
+		if priorTreeErr == nil && gateTreeErr == nil && priorTreeSHA == gateTreeSHA {
+			if _, resetErr := runGit(ctx, wtDir, "checkout", "-B", gateBranch, priorSHA); resetErr != nil {
+				gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
+				gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, gateBranch, priorSHA)
+				return fmt.Errorf("restore prior gate branch %s (%s): %w", gateBranch, gitutil.ShortSHA(priorSHA), resetErr)
+			}
+			gotSHA, tipErr := gitRevParse(ctx, opts.RepoRoot, "refs/heads/"+gateBranch)
+			if tipErr != nil || gotSHA != priorSHA {
+				gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
+				gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, gateBranch, priorSHA)
+				return fmt.Errorf("verify restored gate branch %s tip: got %s, want %s", gateBranch, gitutil.ShortSHA(gotSHA), gitutil.ShortSHA(priorSHA))
+			}
+			gateCommitSHA = priorSHA
+			report.InstallGateCommitSHA = priorSHA
+		}
+	}
 	if opts.OpenPRs {
 		gateStepID := "install-gate"
 		if pack == model.PackHardening || pack == model.PackAgentSec || pack == model.PackAll {
@@ -1181,8 +1334,9 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 				existingGatePR = opts.ExistingOpenPRs["install-gate"]
 			}
 		}
-		prURL, pushedSHA, prErr := openGatePullRequest(ctx, opts.RepoRoot, opts.BaseBranch, gateBranch, gateStepID, gateCommitSHA, commitTitle, written, existingGatePR, opts.BeforePRCreate)
+		prURL, pushedSHA, prReused, prErr := openGatePullRequest(ctx, opts.RepoRoot, opts.BaseBranch, gateBranch, gateStepID, gateCommitSHA, commitTitle, initRes.WrittenFiles, existingGatePR, opts.Resume, opts.BeforePRCreate)
 		report.InstallGatePushedSHA = pushedSHA
+		report.InstallGatePRReused = prReused
 		if prErr != nil {
 			return prErr
 		}
@@ -1193,21 +1347,14 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 }
 
 func loadPlanMetadata(planPath string) (*plan.Plan, error) {
-	raw, err := os.ReadFile(planPath)
+	loaded, err := plan.LoadFile(planPath)
 	if err != nil {
-		return nil, fmt.Errorf("read --plan %s: %w", planPath, err)
+		if errors.Is(err, plan.ErrInvalidPlan) {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidOption, err)
+		}
+		return nil, err
 	}
-	var loaded plan.Plan
-	if err := json.Unmarshal(raw, &loaded); err != nil {
-		return nil, fmt.Errorf("parse --plan %s: %w", planPath, err)
-	}
-	if loaded.Steps == nil {
-		return nil, fmt.Errorf("plan file %s is missing a steps array", planPath)
-	}
-	if loaded.Pack != "" && !loaded.Pack.IsValid() {
-		return nil, fmt.Errorf("plan file %s has invalid pack %q", planPath, loaded.Pack)
-	}
-	return &loaded, nil
+	return loaded, nil
 }
 
 func inferPlanPack(p *plan.Plan) model.PackID {

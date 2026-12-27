@@ -21,6 +21,7 @@ const repoPromptRelPath = ".latis/prompts/remediate.md"
 type PromptLayers struct {
 	EmbeddedSkill  string
 	HardeningSkill string
+	AgentSecSkill  string
 	RepoOverride   string
 	RepoPath       string
 	FileOverride   string
@@ -59,6 +60,13 @@ func loadPromptLayersForPack(repoRoot, promptFile string, pack model.PackID) (Pr
 			return PromptLayers{}, fmt.Errorf("read embedded hardening-remediate skill: %w", err)
 		}
 		layers.HardeningSkill = strings.TrimSpace(string(skillBytes))
+	}
+	if pack.Includes(model.PackAgentSec) {
+		skillBytes, err := skills.FS.ReadFile("agent-sec-remediate/SKILL.md")
+		if err != nil {
+			return PromptLayers{}, fmt.Errorf("read embedded agent-sec-remediate skill: %w", err)
+		}
+		layers.AgentSecSkill = strings.TrimSpace(string(skillBytes))
 	}
 	return loadPromptOverrides(repoRoot, promptFile, layers)
 }
@@ -264,6 +272,12 @@ func BuildStepBrief(in BriefInput) string {
 	if in.Prompts.HardeningSkill != "" {
 		writeSection("Embedded hardening remediation skill (`skills/hardening-remediate/SKILL.md`)")
 		b.WriteString(in.Prompts.HardeningSkill)
+		b.WriteString("\n")
+	}
+
+	if in.Prompts.AgentSecSkill != "" {
+		writeSection("Embedded agent-security remediation skill (`skills/agent-sec-remediate/SKILL.md`)")
+		b.WriteString(in.Prompts.AgentSecSkill)
 		b.WriteString("\n")
 	}
 

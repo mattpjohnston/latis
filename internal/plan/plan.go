@@ -312,6 +312,9 @@ func RenderMarkdown(p *Plan) string {
 			} else {
 				fmt.Fprintf(&b, "  - **%s** (%s) %s\n", safePlanSpan(string(f.RuleID)), safePlanLine(string(f.Severity)), safePlanSpan(loc))
 			}
+			if f.OccurrenceID != "" {
+				fmt.Fprintf(&b, "    - Occurrence: %s\n", safePlanSpan(f.OccurrenceID))
+			}
 			ev := formatPlanEvidence(f.AuditStatus, f.EvidenceSource)
 			if f.ManualAssertion || strings.EqualFold(strings.TrimSpace(f.Origin), "manual") {
 				if ev != "" {
@@ -536,10 +539,7 @@ func allLiveProbeURIs(files []string) bool {
 		return false
 	}
 	for _, f := range files {
-		if !strings.HasPrefix(f, "tls://") &&
-			!strings.HasPrefix(f, "ssh://") &&
-			!strings.HasPrefix(f, "jwks://") &&
-			!strings.HasPrefix(f, "oidc://") {
+		if !policy.IsLiveWireFileRef(f) {
 			return false
 		}
 	}

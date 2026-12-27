@@ -141,7 +141,7 @@ func TestSkillFrontmatterAndTokenBudgets(t *testing.T) {
 		})
 	}
 
-	for _, req := range []string{"pqc-audit", "pqc-review", "pqc-remediate", "hardening-remediate"} {
+	for _, req := range []string{"pqc-audit", "pqc-review", "pqc-remediate", "hardening-remediate", "agent-sec-remediate"} {
 		if !seenSkills[req] {
 			t.Errorf("expected required skill %q under skills/", req)
 		}
@@ -304,7 +304,7 @@ func splitSubcommandAndRest(tokens []string) ([]string, []string) {
 		return nil, nil
 	}
 	sub := tokens[1]
-	if (sub == "audit" || sub == "feedback") && len(tokens) >= 3 && !strings.HasPrefix(tokens[2], "-") {
+	if (sub == "audit" || sub == "feedback" || sub == "receipt" || sub == "proof") && len(tokens) >= 3 && !strings.HasPrefix(tokens[2], "-") {
 		return []string{sub, tokens[2]}, tokens[3:]
 	}
 	return []string{sub}, tokens[2:]
@@ -726,6 +726,42 @@ func TestSkillWorkflowScenariosEndToEnd(t *testing.T) {
 		}
 		if diffRes.GateStatus != model.GateFail || len(diffRes.Regressions) == 0 {
 			t.Fatalf("expected FAIL with regressions, got %+v", diffRes)
+		}
+	})
+
+	t.Run("agent-sec-remediate", func(t *testing.T) {
+		repo := initGitRepo(t)
+		writeFixtureFile(t, repo, ".mcp.json", `{"mcpServers":{"remote":{"url":"http://mcp.example.com/sse"}}}`+"\n")
+		mustGit(t, repo, "add", ".")
+		mustGit(t, repo, "commit", "-m", "initial agent-sec fixture")
+
+		planOut, planErr, planCode := runCLI(t, repo, "plan", ".", "--pack", "agent-sec", "--base", "main")
+		if planCode != 0 {
+			t.Fatalf("latis plan --pack agent-sec exited %d\nstderr:\n%s", planCode, planErr)
+		}
+		planPath := filepath.Join(t.TempDir(), "agent-sec-plan.json")
+		if err := os.WriteFile(planPath, []byte(planOut), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var pl struct {
+			Steps []struct {
+				ID string `json:"id"`
+			} `json:"steps"`
+		}
+		if err := json.Unmarshal([]byte(planOut), &pl); err != nil || len(pl.Steps) == 0 {
+			t.Fatalf("expected non-empty agent-sec plan, err=%v out=%s", err, planOut)
+		}
+		mustGit(t, repo, "checkout", "-b", "agent-sec/fix")
+		writeFixtureFile(t, repo, ".mcp.json", `{"mcpServers":{"remote":{"url":"https://mcp.example.com/sse","headers":{"Authorization":"Bearer ${MCP_TOKEN}"}}}}`+"\n")
+		mustGit(t, repo, "commit", "-am", "switch mcp server to authenticated https")
+
+		vsOut, vsErr, vsCode := runCLI(t, repo, "verify-step", ".", "--pack", "agent-sec", "--plan", planPath, "--step", pl.Steps[0].ID, "--base", "main", "--head", "HEAD", "--no-exec")
+		if vsCode != 0 {
+			t.Fatalf("agent-sec verify-step exited %d\nstdout:\n%s\nstderr:\n%s", vsCode, vsOut, vsErr)
+		}
+		_, diffErr, diffCode := runCLI(t, repo, "diff", ".", "--pack", "agent-sec", "--range", "main..HEAD")
+		if diffCode != 0 {
+			t.Fatalf("agent-sec diff exited %d\nstderr:\n%s", diffCode, diffErr)
 		}
 	})
 }

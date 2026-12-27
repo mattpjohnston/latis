@@ -17,7 +17,7 @@ When the pull request modifies TLS code or OpenSSH configuration, run runtime ve
 
 ```bash
 latis verify --loopback
-latis verify --sshd-config <changed-sshd-config>
+latis verify --sshd-config "${SSHD_CONFIG:?set SSHD_CONFIG}"
 ```
 
 Inspect every reported downgrade, new classical crypto finding, and cross-file runtime compatibility mismatch before reading PR descriptions or commit messages. Discard any PR claim that contradicts gate output.
