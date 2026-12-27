@@ -419,8 +419,9 @@ func TestMigratePackAllAndPlanPackPropagation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LoadPromptLayers: %v", err)
 		}
-		if layers.EmbeddedSkill == "" || layers.HardeningSkill != "" {
-			t.Fatalf("expected PQC-only embedded skill from LoadPromptLayers, got pqc=%d hardening=%d", len(layers.EmbeddedSkill), len(layers.HardeningSkill))
+		if layers.EmbeddedSkill == "" || layers.HardeningSkill != "" || layers.AgentSecSkill != "" {
+			t.Fatalf("expected PQC-only embedded skill from LoadPromptLayers, got pqc=%d hardening=%d agent-sec=%d",
+				len(layers.EmbeddedSkill), len(layers.HardeningSkill), len(layers.AgentSecSkill))
 		}
 
 		rep, err := migrate.Run(t.Context(), migrate.Options{
@@ -438,6 +439,44 @@ func TestMigratePackAllAndPlanPackPropagation(t *testing.T) {
 		md := migrate.RenderMarkdown(rep)
 		if strings.Contains(md, "- Pack:") {
 			t.Fatalf("default PQC RenderMarkdown must remain unchanged and omit Pack line:\n%s", md)
+		}
+	})
+
+	t.Run("agent_sec_and_all_include_agent_sec_skill", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			".mcp.json": agentSecBadMCPJSON,
+		})
+		for _, tc := range []struct {
+			pack          model.PackID
+			wantPQC       bool
+			wantHardening bool
+		}{
+			{pack: model.PackAgentSec, wantPQC: false, wantHardening: false},
+			{pack: model.PackAll, wantPQC: true, wantHardening: true},
+		} {
+			pol := hardeningPolicy(t, tc.pack)
+			rep, err := migrate.Run(t.Context(), migrate.Options{
+				RepoRoot:   repo,
+				Policy:     pol,
+				BaseBranch: "main",
+				DryRun:     true,
+			})
+			if err != nil {
+				t.Fatalf("migrate.Run(%s dry-run): %v", tc.pack, err)
+			}
+			if len(rep.Steps) == 0 {
+				t.Fatalf("expected at least 1 step for pack %s", tc.pack)
+			}
+			brief := rep.Steps[0].PromptPreview
+			if !strings.Contains(brief, "skills/agent-sec-remediate/SKILL.md") {
+				t.Fatalf("pack %s brief missing agent-sec-remediate skill:\n%s", tc.pack, brief)
+			}
+			if got := strings.Contains(brief, "skills/pqc-remediate/SKILL.md"); got != tc.wantPQC {
+				t.Fatalf("pack %s pqc-remediate present=%v, want %v", tc.pack, got, tc.wantPQC)
+			}
+			if got := strings.Contains(brief, "skills/hardening-remediate/SKILL.md"); got != tc.wantHardening {
+				t.Fatalf("pack %s hardening-remediate present=%v, want %v", tc.pack, got, tc.wantHardening)
+			}
 		}
 	})
 }
@@ -518,7 +557,7 @@ func TestMigrateInstallGatePackAware(t *testing.T) {
 		if rep.InstallGateBranch != "security/install-gate" {
 			t.Fatalf("InstallGateBranch = %q, want %q", rep.InstallGateBranch, "security/install-gate")
 		}
-		wf := mustGit(t, repo, "show", "security/install-gate:.github/workflows/latis-pqc-gate.yml")
+		wf := mustGit(t, repo, "show", "security/install-gate:.github/workflows/latis-security-gate.yml")
 		if !strings.Contains(wf, "--pack all --fail-on-compat") {
 			t.Fatalf("expected --pack all --fail-on-compat in PackAll workflow:\n%s", wf)
 		}
@@ -1382,10 +1421,10 @@ func TestMigrateOpenPRsPackAppropriateTitleAndBody(t *testing.T) {
 
 func TestInstallGateDiffGateEnforcedWhenOpenPRsFalse(t *testing.T) {
 	t.Parallel()
-	// Seed .github/workflows/latis-pqc-gate.yml with strict Istio mTLS posture so overwriting it
+	// Seed .github/workflows/latis-security-gate.yml with strict Istio mTLS posture so overwriting it
 	// via --install-gate without --open-prs triggers a LATIS-GATE-004 regression.
 	repo := initGitRepo(t, map[string]string{
-		".github/workflows/latis-pqc-gate.yml": `apiVersion: security.istio.io/v1beta1
+		".github/workflows/latis-security-gate.yml": `apiVersion: security.istio.io/v1beta1
 kind: PeerAuthentication
 metadata:
   name: default

@@ -38,6 +38,9 @@ const (
 
 	maxToolArgJSONDepth = 64
 
+	defaultPageLimit = 50
+	maxPageLimit     = 200
+
 	auditEpistemicNote = "audit-state records combine static observations and caller-supplied assertions; they are not independently replayable verification receipts"
 )
 
@@ -59,9 +62,50 @@ func newToolErrorf(code, format string, args ...any) error {
 }
 
 type toolDef struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"inputSchema"`
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	InputSchema map[string]any  `json:"inputSchema"`
+	Annotations toolAnnotations `json:"annotations"`
+}
+
+// toolAnnotations carries the MCP 2025-03-26 behaviour hints. Every hint is explicit because
+// the protocol defaults assume a destructive, open-world tool.
+type toolAnnotations struct {
+	ReadOnlyHint    bool `json:"readOnlyHint"`
+	DestructiveHint bool `json:"destructiveHint"`
+	OpenWorldHint   bool `json:"openWorldHint"`
+}
+
+var packEnum = []string{string(model.PackPQC), string(model.PackHardening), string(model.PackAgentSec), string(model.PackAll)}
+
+func (s *Server) policyProperty() map[string]any {
+	return map[string]any{
+		"type":        "string",
+		"description": "Policy profile (default from server config).",
+		"enum":        []string{string(policy.ProfileNSAHybrid2026), string(policy.ProfileQuantumLeap2027), string(policy.ProfileCNSA20)},
+		"default":     string(s.cfg.Policy.Profile),
+	}
+}
+
+func (s *Server) packProperty() map[string]any {
+	return map[string]any{
+		"type":        "string",
+		"description": "Rule pack: pqc, hardening, agent-sec, or all (default from server config).",
+		"enum":        packEnum,
+		"default":     string(s.cfg.Policy.EffectivePack()),
+	}
+}
+
+func limitProperty(desc string) map[string]any {
+	return map[string]any{"type": "integer", "description": desc, "default": defaultPageLimit}
+}
+
+func offsetProperty(desc string) map[string]any {
+	return map[string]any{"type": "integer", "description": desc, "default": 0}
+}
+
+func boolProperty(desc string, def bool) map[string]any {
+	return map[string]any{"type": "boolean", "description": desc, "default": def}
 }
 
 func (s *Server) toolDefinitions() []toolDef {
@@ -70,61 +114,66 @@ func (s *Server) toolDefinitions() []toolDef {
 		execDesc = "Request command execution during verification (defaults to false / passive mode)."
 	}
 	probeDesc := "Discover live endpoints from repository configs (default discover_only=true) or probe explicit targets with SSRF/IMDS dial guards. Live probing (discover_only=false) requires starting the server with --allow-probe or --allow-exec."
-	if s.cfg.AllowProbe || s.cfg.AllowExec {
+	liveProbe := s.cfg.AllowProbe || s.cfg.AllowExec
+	if liveProbe {
 		probeDesc = "Discover live endpoints from repository configs (default discover_only=true) or probe explicit targets with SSRF/IMDS dial guards (live probing enabled)."
 	}
 	return []toolDef{
 		{
 			Name:        "latis_scan",
+			Annotations: toolAnnotations{ReadOnlyHint: true},
 			Description: "Scan the confined repository (or optional subpath filter) deterministically under policy and pack, returning paginated findings.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
 					"subpath":       map[string]any{"type": "string", "description": "Optional repo-relative directory or file filter."},
-					"policy":        map[string]any{"type": "string", "description": "Policy profile (default from server config)."},
-					"pack":          map[string]any{"type": "string", "description": "Rule pack: pqc, hardening, agent-sec, or all."},
-					"include_tests": map[string]any{"type": "boolean", "description": "Include findings in test files."},
-					"limit":         map[string]any{"type": "integer", "description": "Maximum findings returned (default 50, max 200)."},
-					"offset":        map[string]any{"type": "integer", "description": "Finding pagination offset."},
+					"policy":        s.policyProperty(),
+					"pack":          s.packProperty(),
+					"include_tests": boolProperty("Include findings in test files.", false),
+					"limit":         limitProperty("Maximum findings returned (default 50, max 200)."),
+					"offset":        offsetProperty("Finding pagination offset."),
 				},
 			},
 		},
 		{
 			Name:        "latis_diff",
+			Annotations: toolAnnotations{ReadOnlyHint: true},
 			Description: "Evaluate a git range (base..head) for posture regressions and cross-file runtime compatibility issues. Read 'decision' for the effective gate result ('gate_status' remains regression-only PASS/FAIL for compatibility).",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"range":          map[string]any{"type": "string", "description": "Git range base..head (default main..HEAD)."},
-					"policy":         map[string]any{"type": "string", "description": "Policy profile."},
-					"pack":           map[string]any{"type": "string", "description": "Rule pack: pqc, hardening, agent-sec, or all."},
-					"fail_on_compat": map[string]any{"type": "boolean", "description": "Include compatibility issues as blocking decision reasons (default false)."},
-					"limit":          map[string]any{"type": "integer", "description": "Maximum regressions and compatibility issues returned per page (default 50, max 200)."},
-					"offset":         map[string]any{"type": "integer", "description": "Pagination offset for regressions and compatibility issues."},
+					"range":          map[string]any{"type": "string", "description": "Git range base..head (default main..HEAD).", "default": "main..HEAD"},
+					"policy":         s.policyProperty(),
+					"pack":           s.packProperty(),
+					"fail_on_compat": boolProperty("Include compatibility issues as blocking decision reasons (default false).", false),
+					"limit":          limitProperty("Maximum regressions and compatibility issues returned per page (default 50, max 200)."),
+					"offset":         offsetProperty("Pagination offset for regressions and compatibility issues."),
 				},
 			},
 		},
 		{
 			Name:        "latis_plan",
+			Annotations: toolAnnotations{ReadOnlyHint: true},
 			Description: "Build a dependency-ordered remediation wave plan for the confined repository.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"base":             map[string]any{"type": "string", "description": "Base branch or ref (default main)."},
-					"policy":           map[string]any{"type": "string", "description": "Policy profile."},
-					"pack":             map[string]any{"type": "string", "description": "Rule pack: pqc, hardening, agent-sec, or all."},
-					"include_findings": map[string]any{"type": "boolean", "description": "Include per-step finding arrays in steps (default false to keep step summaries compact)."},
+					"base":             map[string]any{"type": "string", "description": "Base branch or ref (default main).", "default": "main"},
+					"policy":           s.policyProperty(),
+					"pack":             s.packProperty(),
+					"include_findings": boolProperty("Include per-step finding arrays in steps (default false to keep step summaries compact).", false),
 					"step_id":          map[string]any{"type": "string", "description": "Optional step ID filter."},
-					"limit":            map[string]any{"type": "integer", "description": "Maximum remediation steps returned (default 50, max 200)."},
-					"offset":           map[string]any{"type": "integer", "description": "Step pagination offset."},
+					"limit":            limitProperty("Maximum remediation steps returned (default 50, max 200)."),
+					"offset":           offsetProperty("Step pagination offset."),
 				},
 			},
 		},
 		{
 			Name:        "latis_verify_step",
+			Annotations: toolAnnotations{ReadOnlyHint: !s.cfg.AllowExec, DestructiveHint: s.cfg.AllowExec, OpenWorldHint: s.cfg.AllowExec},
 			Description: "Verify base..head against immutable git objects and return latis-verify-step/v1 results. Passive (no arbitrary command execution) by default.",
 			InputSchema: map[string]any{
 				"type":                 "object",
@@ -133,45 +182,48 @@ func (s *Server) toolDefinitions() []toolDef {
 					"plan_path":              map[string]any{"type": "string", "description": "Optional repo-relative path to a wave plan JSON file."},
 					"step_id":                map[string]any{"type": "string", "description": "Optional step ID within the plan."},
 					"base":                   map[string]any{"type": "string", "description": "Base ref or commit SHA (default main)."},
-					"head":                   map[string]any{"type": "string", "description": "Head ref or commit SHA (default HEAD)."},
-					"policy":                 map[string]any{"type": "string", "description": "Policy profile."},
-					"pack":                   map[string]any{"type": "string", "description": "Rule pack: pqc, hardening, agent-sec, or all."},
+					"head":                   map[string]any{"type": "string", "description": "Head ref or commit SHA (default HEAD).", "default": "HEAD"},
+					"policy":                 s.policyProperty(),
+					"pack":                   s.packProperty(),
 					"targets":                map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional target file paths or globs."},
 					"rules":                  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional expected rule IDs."},
 					"required_manifest_path": map[string]any{"type": "string", "description": "Optional repo-relative path to a latis-required-checks/v1 required-checks manifest."},
-					"allow_exec":             map[string]any{"type": "boolean", "description": execDesc},
+					"allow_exec":             boolProperty(execDesc, false),
 				},
 			},
 		},
 		{
 			Name:        "latis_probe",
+			Annotations: toolAnnotations{ReadOnlyHint: !liveProbe, OpenWorldHint: liveProbe},
 			Description: probeDesc,
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
 					"targets":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional explicit probe targets (tls://, ssh://, jwks://, oidc://)."},
-					"discover_only": map[string]any{"type": "boolean", "description": "Only discover endpoints without dialing network (default true; live probing with false requires --allow-probe or --allow-exec)."},
-					"policy":        map[string]any{"type": "string", "description": "Policy profile."},
-					"pack":          map[string]any{"type": "string", "description": "Rule pack: pqc, hardening, agent-sec, or all."},
-					"vantage":       map[string]any{"type": "string", "description": "Network vantage: external or internal."},
+					"discover_only": boolProperty("Only discover endpoints without dialing network (default true; live probing with false requires --allow-probe or --allow-exec).", true),
+					"policy":        s.policyProperty(),
+					"pack":          s.packProperty(),
+					"vantage":       map[string]any{"type": "string", "description": "Network vantage: external or internal (default external).", "enum": []string{string(probe.VantageExternal), string(probe.VantageInternal)}, "default": string(probe.VantageExternal)},
 				},
 			},
 		},
 		{
 			Name:        "latis_audit_status",
+			Annotations: toolAnnotations{ReadOnlyHint: true},
 			Description: "Read .latis/audit-state.json coverage ledger records with explicit epistemic provenance labels.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"limit":  map[string]any{"type": "integer", "description": "Maximum finding records returned (default 50, max 200)."},
-					"offset": map[string]any{"type": "integer", "description": "Pagination offset."},
+					"limit":  limitProperty("Maximum finding records returned (default 50, max 200)."),
+					"offset": offsetProperty("Pagination offset."),
 				},
 			},
 		},
 		{
 			Name:        "latis_receipt_verify",
+			Annotations: toolAnnotations{ReadOnlyHint: true},
 			Description: "Verify a canonical latis-receipt/v1 verification receipt (integrity, git binding, anti-drift, scope completeness, and optional passive deterministic replay). Strictly passive (never executes repository commands).",
 			InputSchema: map[string]any{
 				"type":                 "object",
@@ -180,8 +232,8 @@ func (s *Server) toolDefinitions() []toolDef {
 				"properties": map[string]any{
 					"receipt_path":           map[string]any{"type": "string", "description": "Repo-relative path to a latis-receipt/v1 JSON receipt file."},
 					"required_manifest_path": map[string]any{"type": "string", "description": "Optional repo-relative path to a latis-required-checks/v1 required-checks manifest."},
-					"replay":                 map[string]any{"type": "boolean", "description": "Independently replay deterministic checks against immutable git objects (default false; passive only)."},
-					"require_verified":       map[string]any{"type": "boolean", "description": "Require change_accepted=true for satisfied=true (default false still requires valid=true)."},
+					"replay":                 boolProperty("Independently replay deterministic checks against immutable git objects (default false; passive only).", false),
+					"require_verified":       boolProperty("Require change_accepted=true for satisfied=true (default false still requires valid=true).", false),
 				},
 			},
 		},
@@ -667,10 +719,10 @@ func paginateBounds(offset, limit int) (int, int) {
 		offset = 0
 	}
 	if limit <= 0 {
-		limit = 50
+		limit = defaultPageLimit
 	}
-	if limit > 200 {
-		limit = 200
+	if limit > maxPageLimit {
+		limit = maxPageLimit
 	}
 	return offset, limit
 }

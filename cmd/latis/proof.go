@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,8 +21,8 @@ import (
 	"github.com/mattpjohnston/latis/internal/sshdiff"
 )
 
-func printProofUsage() {
-	fmt.Fprintln(os.Stderr, `Usage:
+func printProofUsage(w io.Writer) {
+	_, _ = fmt.Fprintln(w, `Usage:
   latis proof lrat --cnf <file> --proof <file> [--obligation-id <id>] [--max-steps <n>] [--receipt-obligation <out.json>] [--json]
   latis proof lean [path] [--base <ref>] [--head <ref>] [--repo <dir>] [--axioms <csv>] [--obligation-id <id>] [--no-exec] [--json]
   latis proof sshd-diff [repo] --config <rel-path> [--base <ref>] [--head <ref>] [--policy <name>] [--strict-alg-subset] [--match-context <ctx>] [--obligation-id <id>] [--json]`)
@@ -29,12 +30,12 @@ func printProofUsage() {
 
 func runProof(ctx context.Context, args []string) (int, error) {
 	if len(args) == 0 {
-		printProofUsage()
+		printProofUsage(os.Stderr)
 		return 2, errors.New("proof subcommand is required (valid: lrat, lean, sshd-diff)")
 	}
 	switch args[0] {
 	case "-h", "--help", "help":
-		printProofUsage()
+		printProofUsage(os.Stdout)
 		return 0, nil
 	case "lrat":
 		return runProofLRAT(ctx, args[1:])
@@ -75,6 +76,7 @@ func parseCommaListStrict(flagName, raw string) ([]string, error) {
 
 func parseSingleOptionalPositional(fs *flag.FlagSet, args []string, subcmd string) (pos string, explicit bool, err error) {
 	if len(args) > 0 && args[0] == "help" {
+		fs.SetOutput(os.Stdout)
 		fs.Usage()
 		return "", false, flag.ErrHelp
 	}
@@ -178,11 +180,7 @@ func resolveProofGitCommit(ctx context.Context, repoRoot, flagName, rawRef strin
 }
 
 func runProofLRAT(ctx context.Context, args []string) (int, error) {
-	fs := flag.NewFlagSet("proof lrat", flag.ContinueOnError)
-	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "Usage: latis proof lrat --cnf <file> --proof <file> [--obligation-id <id>] [--max-steps <n>] [--receipt-obligation <out.json>] [--json]")
-		fs.PrintDefaults()
-	}
+	fs := newFlagSet("proof lrat", "latis proof lrat --cnf <file> --proof <file> [--obligation-id <id>] [--max-steps <n>] [--receipt-obligation <out.json>] [--json]")
 	cnfPath := fs.String("cnf", "", "path to DIMACS CNF formula file (required)")
 	proofPath := fs.String("proof", "", "path to ASCII LRAT proof file (required)")
 	obligationID := fs.String("obligation-id", "", "optional obligation ID (default: "+lrat.DefaultObligationID+")")
@@ -191,6 +189,7 @@ func runProofLRAT(ctx context.Context, args []string) (int, error) {
 	jsonOut := fs.Bool("json", false, "print structured JSON result to stdout")
 
 	if len(args) > 0 && args[0] == "help" {
+		fs.SetOutput(os.Stdout)
 		fs.Usage()
 		return 0, nil
 	}
@@ -202,10 +201,10 @@ func runProofLRAT(ctx context.Context, args []string) (int, error) {
 		return 2, fmt.Errorf("unexpected positional arguments to proof lrat: %v", posArgs)
 	}
 	if strings.TrimSpace(*cnfPath) == "" {
-		return 2, errors.New("--cnf <file> is required")
+		return 2, errors.New("--cnf is required (path to a DIMACS CNF file)")
 	}
 	if strings.TrimSpace(*proofPath) == "" {
-		return 2, errors.New("--proof <file> is required")
+		return 2, errors.New("--proof is required (path to an ASCII LRAT proof)")
 	}
 	if *obligationID != "" && strings.TrimSpace(*obligationID) == "" {
 		return 2, errors.New("invalid --obligation-id: must not be whitespace-only")
@@ -306,11 +305,7 @@ func gitCheckoutMatchesCommit(ctx context.Context, repoRoot, commitSHA string) b
 }
 
 func runProofLean(ctx context.Context, args []string) (int, error) {
-	fs := flag.NewFlagSet("proof lean", flag.ContinueOnError)
-	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "Usage: latis proof lean [path] [--base <ref>] [--head <ref>] [--repo <dir>] [--axioms <csv>] [--obligation-id <id>] [--no-exec] [--json]")
-		fs.PrintDefaults()
-	}
+	fs := newFlagSet("proof lean", "latis proof lean [path] [--base <ref>] [--head <ref>] [--repo <dir>] [--axioms <csv>] [--obligation-id <id>] [--no-exec] [--json]")
 	baseRef := fs.String("base", "", "optional base git ref for theorem-signature anti-drift")
 	headRef := fs.String("head", "", "optional head git ref for theorem-signature anti-drift (default: HEAD when git anti-drift is enabled)")
 	repoDir := fs.String("repo", "", "optional git repository root for theorem-signature anti-drift")
@@ -483,11 +478,7 @@ func runProofLean(ctx context.Context, args []string) (int, error) {
 }
 
 func runProofSSHDDiff(ctx context.Context, args []string) (int, error) {
-	fs := flag.NewFlagSet("proof sshd-diff", flag.ContinueOnError)
-	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "Usage: latis proof sshd-diff [repo] --config <rel-path> [--base <ref>] [--head <ref>] [--policy <name>] [--strict-alg-subset] [--match-context <ctx>] [--obligation-id <id>] [--json]")
-		fs.PrintDefaults()
-	}
+	fs := newFlagSet("proof sshd-diff", "latis proof sshd-diff [repo] --config <rel-path> [--base <ref>] [--head <ref>] [--policy <name>] [--strict-alg-subset] [--match-context <ctx>] [--obligation-id <id>] [--json]")
 	configRel := fs.String("config", "", "repository-relative path to sshd_config (required)")
 	baseRef := fs.String("base", "main", "base git ref or commit SHA")
 	headRef := fs.String("head", "HEAD", "head git ref or commit SHA")
@@ -509,7 +500,7 @@ func runProofSSHDDiff(ctx context.Context, args []string) (int, error) {
 		repo = pos
 	}
 	if strings.TrimSpace(*configRel) == "" {
-		return 2, errors.New("--config <rel-path> is required")
+		return 2, errors.New("--config is required (for example --config etc/ssh/sshd_config)")
 	}
 	if strings.TrimSpace(*baseRef) == "" {
 		return 2, errors.New("invalid --base: must not be empty")

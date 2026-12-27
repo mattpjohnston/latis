@@ -80,10 +80,11 @@ latis init . --target all --hooks
 
 # Inspect or update coverage state in .latis/audit-state.json
 latis audit status . --json=false
-latis audit set --repo . --fingerprint latis-xxxxxxxx --status confirmed --evidence runtime --reason "Verified via sshd -T"
+# (copy FINGERPRINT from `latis scan . --json=false`, for example latis-0123456789abcdef)
+latis audit set --repo . --fingerprint "$FINGERPRINT" --status confirmed --evidence runtime --reason "Verified via sshd -T"
 
 # Record a dated triage decision or waiver in .latis/feedback.json (use the underlying scan fingerprint, not LATIS-GATE-*)
-latis feedback set --fingerprint latis-xxxxxxxx --status false_positive --expires 2027-06-30 --reason "External OIDC IdP requires ES256"
+latis feedback set --fingerprint "$FINGERPRINT" --status false_positive --expires 2027-06-30 --reason "External OIDC IdP requires ES256"
 ```
 
 Note that `latis diff` evaluates committed git objects for the specified range, whereas `latis plan` scans the current working checkout. Run `latis plan` from a checkout of the compared head revision when following a diff report.
@@ -98,6 +99,18 @@ Note that `latis diff` evaluates committed git objects for the specified range, 
 
 `latis mcp` serves newline-delimited JSON-RPC 2.0 over stdin and stdout with `os.OpenRoot` confinement to `--repo`. It exposes seven passive tools (`latis_scan`, `latis_diff`, `latis_plan`, `latis_verify_step`, `latis_probe`, `latis_audit_status`, `latis_receipt_verify`) and no ambient file-write tools. Both command execution and live network probing stay off by default (`--allow-exec=false`, `--allow-probe=false`, passive mode), so passive MCP refuses live `latis_probe` (`discover_only: false`) with `error_code: "network_disabled"`. Pass `--allow-probe=true` (or `--allow-exec=true`, which also authorizes executing repository verify commands) only when live probing is authorized; note that enabling live probing lets callers request `vantage: "internal"` for loopback/RFC 1918 targets, while default `vantage: "external"` blocks loopback/RFC 1918/CGNAT/DNS64 and cloud IMDS/link-local/multicast/unspecified remain unconditionally blocked (`latis_receipt_verify` remains strictly passive in all modes).
 
+### Required-checks manifest (`.latis/required-checks.json`)
+
+`--required-manifest` takes a strict JSON file. Unknown keys are rejected.
+
+```json
+{
+  "schema": "latis-required-checks/v1",
+  "pack": "pqc",
+  "required_checks": ["latis-diff", "spec-anti-drift"]
+}
+```
+
 ## Autonomous migration (`latis migrate`) and `.latis/agent-policy.json`
 
 `latis migrate` executes bounded remediation steps from a wave plan on stacked git branches and verifies each edit before advancing or opening pull requests.
@@ -105,12 +118,45 @@ Note that `latis diff` evaluates committed git objects for the specified range, 
 - Agent runners. By default (`--agent auto`), Latis detects local coding-agent CLIs on `PATH` in order (`claude`, `codex`, `opencode`, `agy`, `pi`). Pass `--agent <name>` to pin one CLI, or pass `--agent-cmd "<template>"` with placeholders such as `{prompt_file}`, `{repo}`, `{step}`, `{branch}`, `{base}`, and `{model}` for a custom runner.
 - Adversarial challenger. Pass `--challenger <name>` (or `--challenger-cmd "<template>"` and optional `--challenger-model`) to run a fresh-context read-only review in a detached git worktree after deterministic checks pass.
 - Stdlib HTTP BYOK fallback and active policy enforcement. When no CLI is installed or `--agent byok|openai|anthropic` is selected, Latis runs a Go `net/http` file-edit loop using `OPENAI_API_KEY` (checked first) or `ANTHROPIC_API_KEY`. Override the endpoint or model with `LATIS_LLM_BASE_URL` and `LATIS_LLM_MODEL` (or `--model`). When `.latis/agent-policy.json` (`latis-agent-policy/v1`) is present—or synthesized from step defaults—the BYOK tool dispatcher actively enforces `read_only`, `allowed_tools`, `denied_tools`, confined `write_globs`, `require_approval_for`, `max_file_bytes`, and `max_tool_calls`, recording a secret-redacted action log and `actively_enforced` receipt summary. External CLI runners report `declared` or `evaluated` without claiming runtime sandboxing by Latis.
-- Prompt customization. Each step brief layers the embedded pack skill (`skills/pqc-remediate/SKILL.md` and/or `skills/hardening-remediate/SKILL.md`), an optional `.latis/prompts/remediate.md` in the repository root, and an explicit `--prompt-file <path>`.
-- Events and flags. Scope runs with `--plan <file>`, `--wave <1|2|3>`, `--step <id>`, or `--targets <paths-or-globs>`. Use `--dry-run` to preview briefs, `--max-retries` (default `2`), `--agent-timeout` (default `5m`), `--report <path>`, `--events ndjson` (plus optional `--events-file <path>`), `--open-prs` (runs `gh pr create` for verified steps only), and `--install-gate` (installs the PR gate workflow on `pqc/install-gate`, `harden/install-gate`, `agent-sec/install-gate`, or `security/install-gate`).
+- Prompt customization. Each step brief layers the embedded pack skill (`skills/pqc-remediate/SKILL.md`, `skills/hardening-remediate/SKILL.md`, and/or `skills/agent-sec-remediate/SKILL.md`), an optional `.latis/prompts/remediate.md` in the repository root, and an explicit `--prompt-file <path>`.
+- Events and flags. Scope runs with `--plan <file>`, `--wave <1|2|3>`, `--step <id>`, or `--targets <paths-or-globs>`. Use `--dry-run` to preview briefs, `--resume` to verify and reuse existing stacked step branches ahead of `--base` before invoking the agent, `--max-retries` (default `2`), `--agent-timeout` (default `5m`), `--report <path>`, `--events ndjson` (plus optional `--events-file <path>`), `--open-prs` (runs `gh pr create` for verified steps only), and `--install-gate` (installs the PR gate workflow on `pqc/install-gate`, `harden/install-gate`, `agent-sec/install-gate`, or `security/install-gate`).
+
+### Agent policy file (`.latis/agent-policy.json`)
+
+The version key is `schema`, not `version` or `schema_version`. Unknown keys are rejected.
+
+```json
+{
+  "schema": "latis-agent-policy/v1",
+  "read_only": false,
+  "allowed_tools": ["read_file", "list_files", "edit_file"],
+  "denied_tools": ["shell_exec"],
+  "write_globs": ["nginx/**"],
+  "require_approval_for": [],
+  "max_file_bytes": 1048576,
+  "max_tool_calls": 50
+}
+```
 
 ## Fleet orchestration and coverage ledger
 
 `latis fleet run` scans, discovers or probes endpoints, builds DuckDB estate rollup SQL, and optionally runs wave-budgeted remediation (`--max-wave`, `--max-repos`, `--max-steps`, `--max-open-prs`) across multiple repositories. Checkpoints live under `--state-dir` (default `.latis-fleet`) and record assessed `head_sha`, `stalled_head_sha`, and `updated_at` timestamps so `latis fleet status` and `latis fleet prs` preserve provenance when resuming (`--resume`) or switching checkouts.
+
+A minimal `fleet.json`. Each repo needs a `path`, resolved from the manifest's directory when relative. `id` defaults to the directory name.
+
+```json
+{
+  "version": "1",
+  "name": "edge-fleet",
+  "policy": "nsa-hybrid-2026",
+  "pack": "pqc",
+  "base_branch": "main",
+  "repos": [
+    { "id": "edge-gateway", "path": "../edge-gateway", "tags": ["edge"] },
+    { "id": "payments-api", "path": "../payments-api" }
+  ]
+}
+```
 
 `.latis/audit-state.json` records per-finding verification states (`confirmed`, `needs_validation`, `rejected`) and provenance (`static`, `wire`, `runtime`, `challenger`, `human`). Use `latis scan --use-audit-state --save-audit-state`, `latis probe --save-audit-state <repo>`, and `latis audit status|set` to maintain coverage and skip unchanged clean non-asset files. Note that manual `audit set` entries record caller-supplied bookkeeping, not independently replayed checks.
 

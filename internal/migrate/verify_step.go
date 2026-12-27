@@ -24,6 +24,9 @@ import (
 // VerifyStepSchemaVersion identifies the versioned JSON contract of latis verify-step.
 const VerifyStepSchemaVersion = "latis-verify-step/v1"
 
+// adHocStepID labels a verification that was not bound to any plan step.
+const adHocStepID = "verify-step"
+
 // VerifyStepOptions configures standalone verification of an independently authored change.
 type VerifyStepOptions struct {
 	RepoRoot             string
@@ -86,6 +89,7 @@ type VerifyStepReport struct {
 	Checks           []CheckResult              `json:"checks"`
 	Challenger       *ChallengerResult          `json:"challenger,omitempty"`
 	AgentActions     *receipt.AgentActionsEntry `json:"agent_actions,omitempty"`
+	RetryCommand     string                     `json:"retry_command,omitempty"`
 	ElapsedMS        float64                    `json:"elapsed_ms"`
 }
 
@@ -276,7 +280,7 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 	}
 	if !hasStep {
 		step = plan.Step{
-			ID:         "verify-step",
+			ID:         adHocStepID,
 			BaseBranch: baseRef,
 			Rules:      opts.Rules,
 		}
@@ -434,6 +438,15 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 		Checks:           checks,
 		Challenger:       chalRes,
 		ElapsedMS:        elapsedMS(start),
+	}
+
+	if opts.NoExec && hasCheckWithReason(checks, model.ReasonExecDisabled) {
+		retry := opts
+		retry.BaseRef, retry.HeadRef = baseRef, headRef
+		if hasStep {
+			retry.StepID = step.ID
+		}
+		rep.RetryCommand = verifyStepRetryCommand(retry, hasStep)
 	}
 
 	if opts.ReceiptPath != "" {
@@ -646,7 +659,8 @@ func RenderVerifyStepMarkdown(r *VerifyStepReport) string {
 	fmt.Fprintf(&b, "- Execution mode: %s\n", safeVerifySpan(r.ExecutionMode))
 	fmt.Fprintf(&b, "- Policy / Pack: %s / %s\n", safeVerifySpan(r.Policy), safeVerifySpan(string(r.Pack)))
 	fmt.Fprintf(&b, "- Base: %s (%s)\n", safeVerifySpan(r.BaseRef), safeVerifySpan(r.BaseSHA))
-	fmt.Fprintf(&b, "- Head: %s (%s, tree %s)\n", safeVerifySpan(r.HeadRef), safeVerifySpan(r.HeadCommitSHA), safeVerifySpan(r.HeadTreeSHA))
+	fmt.Fprintf(&b, "- Head: %s (%s)\n", safeVerifySpan(r.HeadRef), safeVerifySpan(r.HeadCommitSHA))
+	fmt.Fprintf(&b, "- Head tree: %s\n", safeVerifySpan(r.HeadTreeSHA))
 	if r.ScopeOverridden {
 		fmt.Fprintf(&b, "- Scope overridden: approved %s, effective %s\n",
 			formatMDCodeList(r.ApprovedTargets), formatMDCodeList(r.EffectiveTargets))
@@ -810,7 +824,18 @@ func RenderVerifyStepMarkdown(r *VerifyStepReport) string {
 			b.WriteString("\nNext: review the repaired `.latis/agent-policy.json` with a human reviewer and merge manually (automatic non-expansion proof requires a valid base policy).\n")
 		}
 		if r.ExecutionMode == "passive" && hasCheckWithReason(r.Checks, model.ReasonExecDisabled) {
-			b.WriteString("\nNext: review the pending checks above or re-run `latis verify-step` without `--no-exec` in an authorized environment to execute them.\n")
+			retryCmd := r.RetryCommand
+			if retryCmd == "" {
+				retryCmd = verifyStepRetryCommand(VerifyStepOptions{
+					RepoRoot:    r.Repo,
+					Policy:      policy.Policy{Profile: policy.ProfileName(r.Policy), Pack: r.Pack},
+					StepID:      r.StepID,
+					BaseRef:     r.BaseRef,
+					HeadRef:     r.HeadRef,
+					ReceiptPath: r.ReceiptPath,
+				}, r.StepID != "" && r.StepID != adHocStepID)
+			}
+			fmt.Fprintf(&b, "\nNext: review the pending checks above or re-run without `--no-exec` in an authorized environment to execute them: %s\n", safeVerifySpan(retryCmd))
 		}
 	}
 	if r.ReceiptPath != "" && r.ReceiptID != "" {
@@ -827,6 +852,50 @@ func RenderVerifyStepMarkdown(r *VerifyStepReport) string {
 		fmt.Fprintf(&b, "\nNext: %s\n", safeVerifySpan(nextCmd))
 	}
 	return b.String()
+}
+
+// verifyStepRetryCommand renders the exec-enabled equivalent of a passive run. Every option that
+// changes what is verified is kept, so the retry cannot silently check something else.
+func verifyStepRetryCommand(opts VerifyStepOptions, hasStep bool) string {
+	repo := opts.RepoRoot
+	if repo == "" {
+		repo = "."
+	}
+	args := []string{"latis", "verify-step", shellQuoteWorktreeArg(repo)}
+	add := func(flag, value string) {
+		if value != "" {
+			args = append(args, flag, shellQuoteWorktreeArg(value))
+		}
+	}
+	add("--plan", opts.PlanPath)
+	if hasStep {
+		add("--step", opts.StepID)
+	}
+	add("--base", opts.BaseRef)
+	add("--head", opts.HeadRef)
+	if opts.Policy.Profile != policy.ProfileNSAHybrid2026 {
+		add("--policy", string(opts.Policy.Profile))
+	}
+	if pack := opts.Policy.EffectivePack(); pack != model.PackPQC {
+		add("--pack", string(pack))
+	}
+	add("--targets", strings.Join(opts.Targets, ","))
+	add("--rules", strings.Join(stringsFromRules(opts.Rules), ","))
+	add("--required-manifest", opts.RequiredManifestPath)
+	add("--lrat-cnf", opts.LRATCNFPath)
+	add("--lrat-proof", opts.LRATProofPath)
+	add("--lrat-obligation-id", opts.LRATObligationID)
+	add("--lean-dir", opts.LeanDir)
+	add("--lean-axioms", strings.Join(opts.LeanApprovedAxioms, ","))
+	if opts.SSHDSemanticDiff {
+		args = append(args, "--sshd-semantic-diff")
+	}
+	add("--sshd-match-context", opts.SSHDMatchContext)
+	if opts.SSHDStrictAlgSubset {
+		args = append(args, "--sshd-strict-alg-subset")
+	}
+	add("--receipt", opts.ReceiptPath)
+	return strings.Join(args, " ")
 }
 
 func renderCounterexampleMarkdown(b *strings.Builder, ce *model.Counterexample) {

@@ -1601,3 +1601,95 @@ func TestMCPPaginationExclusionCountsAndUnifiedAuditStatus(t *testing.T) {
 		t.Fatalf("expected manual_assertion=true in audit findings, got %+v", auditFindings)
 	}
 }
+
+func TestToolsListConstraintsAndAnnotationsFollowServerConfig(t *testing.T) {
+	t.Parallel()
+	type tool struct {
+		Name        string `json:"name"`
+		InputSchema struct {
+			Properties map[string]struct {
+				Enum    []string `json:"enum"`
+				Default any      `json:"default"`
+			} `json:"properties"`
+		} `json:"inputSchema"`
+		Annotations map[string]bool `json:"annotations"`
+	}
+	list := func(cfg mcp.Config) map[string]tool {
+		t.Helper()
+		cfg.RepoRoot = t.TempDir()
+		srv, err := mcp.NewServer(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(sendRPC(t, srv, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)[0]["result"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result struct {
+			Tools []tool `json:"tools"`
+		}
+		if err := json.Unmarshal(raw, &result); err != nil {
+			t.Fatal(err)
+		}
+		byName := map[string]tool{}
+		for _, tl := range result.Tools {
+			byName[tl.Name] = tl
+		}
+		return byName
+	}
+
+	passive := list(mcp.Config{Pack: model.PackHardening})
+	for name, tl := range passive {
+		if !tl.Annotations["readOnlyHint"] || tl.Annotations["destructiveHint"] {
+			t.Errorf("passive %s annotations = %v, want read-only", name, tl.Annotations)
+		}
+		if pack, ok := tl.InputSchema.Properties["pack"]; ok && (len(pack.Enum) != 4 || pack.Default != "hardening") {
+			t.Errorf("%s pack schema = %+v, want 4 values defaulting to the server pack", name, pack)
+		}
+		if pol, ok := tl.InputSchema.Properties["policy"]; ok && (len(pol.Enum) != 3 || pol.Default != "nsa-hybrid-2026") {
+			t.Errorf("%s policy schema = %+v", name, pol)
+		}
+	}
+	if v := passive["latis_probe"].InputSchema.Properties["vantage"]; len(v.Enum) != 2 || v.Default != "external" {
+		t.Errorf("vantage schema = %+v", v)
+	}
+
+	probing := list(mcp.Config{AllowProbe: true})
+	if probing["latis_probe"].Annotations["readOnlyHint"] || !probing["latis_verify_step"].Annotations["readOnlyHint"] {
+		t.Error("--allow-probe must only change latis_probe hints")
+	}
+	exec := list(mcp.Config{AllowExec: true})
+	if a := exec["latis_verify_step"].Annotations; a["readOnlyHint"] || !a["destructiveHint"] {
+		t.Errorf("--allow-exec latis_verify_step annotations = %v", a)
+	}
+}
+
+func TestMCPVerifyStepRejectsDuplicatePlanStepIDs(t *testing.T) {
+	repo, _ := initMCPRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "dup-plan.json"), []byte(`{"steps":[{"id":"dup","files":["nginx.conf"]},{"id":"dup","files":["nginx.conf"]}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	req := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"latis_verify_step","arguments":{"plan_path":"dup-plan.json","step_id":"dup","base":"main","head":"main"}}}` + "\n"
+	srv, err := mcp.NewServer(mcp.Config{RepoRoot: repo})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	var out bytes.Buffer
+	if err := srv.Serve(t.Context(), strings.NewReader(req), &out); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	var resp struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response %q: %v", out.String(), err)
+	}
+	if !resp.Result.IsError || len(resp.Result.Content) == 0 || !strings.Contains(resp.Result.Content[0].Text, "duplicate step ID") {
+		t.Fatalf("expected duplicate step ID error from MCP latis_verify_step, got %s", out.String())
+	}
+}

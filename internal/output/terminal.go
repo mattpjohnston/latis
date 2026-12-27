@@ -257,7 +257,11 @@ func RenderDiffText(res *model.DiffResult) string {
 		}
 	}
 	if len(res.CompatIssues) > 0 {
-		b.WriteString("\nRuntime compatibility warnings:\n")
+		if compatWarningsNonBlocking(res) {
+			b.WriteString("\nRuntime compatibility warnings (non-blocking; pass --fail-on-compat to enforce):\n")
+		} else {
+			b.WriteString("\nRuntime compatibility warnings:\n")
+		}
 		for _, c := range res.CompatIssues {
 			b.WriteString("\n")
 			writeTextFinding(&b, c)
@@ -266,23 +270,71 @@ func RenderDiffText(res *model.DiffResult) string {
 	switch {
 	case unknownOnly:
 		if isMalformedBaseAgentPolicyRepair(res.AgentPolicyDiff) {
-			b.WriteString("\nNext: head .latis/agent-policy.json is valid, but semantic non-expansion (H ⊆ B) cannot be proven automatically against the malformed base policy; perform human review of .latis/agent-policy.json and use manual merge approval once verified.\n")
+			writeWrappedText(&b, "\nNext: ", "head .latis/agent-policy.json is valid, but semantic non-expansion (H ⊆ B) cannot be proven automatically against the malformed base policy; perform human review of .latis/agent-policy.json and use manual merge approval once verified.")
 		} else {
-			fmt.Fprintf(&b, "\nNext: semantic non-expansion (H ⊆ B) returned unknown and fails closed; simplify .latis/agent-policy.json globs or rules and re-run %s, or perform human review and manual merge.\n",
-				model.SanitizeDisplayText(diffCommandForContext(res.Repo, res.Policy, res.Pack, res.Range)))
+			writeWrappedText(&b, "\nNext: ", "semantic non-expansion (H ⊆ B) returned unknown and fails closed; perform human review and manual merge, or simplify .latis/agent-policy.json globs or rules and re-run:")
+			writeTextCommand(&b, diffCommandForContext(res.Repo, res.Policy, res.Pack, res.Range))
 		}
 	case isPureAgentPolicyExpansionDiff(res):
-		fmt.Fprintf(&b, "\nNext: narrow write_globs, allowed_tools, or resource caps, or restore/extend require_approval_for in .latis/agent-policy.json so every head action is permitted by base (H ⊆ B), then re-run: %s\n",
-			model.SanitizeDisplayText(diffCommandForContext(res.Repo, res.Policy, res.Pack, res.Range)))
+		writeWrappedText(&b, "\nNext: ", "narrow write_globs, allowed_tools, or resource caps, or restore/extend require_approval_for in .latis/agent-policy.json so every head action is permitted by base (H ⊆ B), then re-run:")
+		writeTextCommand(&b, diffCommandForContext(res.Repo, res.Policy, res.Pack, res.Range))
 	case len(res.Regressions) > 0 || len(res.CompatIssues) > 0:
-		target := "."
-		if strings.TrimSpace(res.Repo) != "" {
-			target = model.SanitizeDisplayText(shellQuoteIfNeeded(res.Repo))
+		b.WriteString("\nNext (run from a checkout of the compared head revision):\n")
+		writeTextCommand(&b, planCommandForContext(res.Repo, res.Policy, res.Pack, res.Range, false))
+		if fp := waivableFingerprint(res); fp != "" {
+			writeWrappedText(&b, "Waivers: ", "eligible waivers require the underlying scan finding fingerprint (not a LATIS-GATE-* regression fingerprint) in base .latis/feedback.json, for example:")
+			writeTextCommand(&b, waiverCommand(res.Repo, fp))
 		}
-		fmt.Fprintf(&b, "\nNext (run from a checkout of the compared head revision): %s\n", model.SanitizeDisplayText(planCommandForContext(res.Repo, res.Policy, res.Pack, res.Range, false)))
-		fmt.Fprintf(&b, "Waivers: eligible waivers require the underlying scan finding fingerprint (not a LATIS-GATE-* regression fingerprint) in base .latis/feedback.json via latis feedback set --repo %s --fingerprint <scan-fingerprint> --status false_positive --reason \"...\"\n", target)
 	}
 	return b.String()
+}
+
+// writeWrappedText writes label followed by prose soft-wrapped to TextWidth.
+func writeWrappedText(b *strings.Builder, label, prose string) {
+	lead := strings.TrimLeft(label, "\n")
+	b.WriteString(label[:len(label)-len(lead)])
+	b.WriteString(WrapText(prose, TextWidth, lead, "  ") + "\n")
+}
+
+// writeTextCommand writes a copyable command unbroken on its own line.
+func writeTextCommand(b *strings.Builder, cmd string) {
+	fmt.Fprintf(b, "  %s\n", model.SanitizeDisplayText(cmd))
+}
+
+func compatWarningsNonBlocking(res *model.DiffResult) bool {
+	return res.EvaluatedOptions != nil && !res.EvaluatedOptions.FailOnCompat
+}
+
+func isInlineExemptionFinding(f model.Finding) bool {
+	return strings.Contains(f.Message, "inline hardening exemption") || strings.Contains(f.Message, "inline agent-security exemption")
+}
+
+// waivableFingerprint returns the scan fingerprint to show in the waiver example, preferring
+// regressions that can be waived without first removing an inline exemption. It returns ""
+// when no regression has an underlying scan finding.
+func waivableFingerprint(res *model.DiffResult) model.Fingerprint {
+	var fallback model.Fingerprint
+	for _, r := range res.Regressions {
+		if r.SourceFingerprint == "" {
+			continue
+		}
+		if !isInlineExemptionFinding(r) {
+			return r.SourceFingerprint
+		}
+		if fallback == "" {
+			fallback = r.SourceFingerprint
+		}
+	}
+	return fallback
+}
+
+func waiverCommand(repo string, fp model.Fingerprint) string {
+	target := "."
+	if strings.TrimSpace(repo) != "" {
+		target = shellQuoteIfNeeded(repo)
+	}
+	return fmt.Sprintf("latis feedback set --repo %s --fingerprint %s --status false_positive --reason \"...\"",
+		target, shellQuoteIfNeeded(string(fp)))
 }
 
 func writeTextAgentPolicyVerification(b *strings.Builder, apd *model.AgentPolicyDiffSummary) {
@@ -337,6 +389,12 @@ func writeTextFinding(b *strings.Builder, f model.Finding) {
 		header += fmt.Sprintf(" (%s)", model.SanitizeDisplayText(string(f.Fingerprint)))
 	}
 	b.WriteString(header + "\n")
+	if f.OccurrenceID != "" {
+		fmt.Fprintf(b, "  Occurrence: %s\n", model.SanitizeDisplayText(f.OccurrenceID))
+	}
+	if f.PlanStepID != "" {
+		fmt.Fprintf(b, "  Plan step: %s\n", model.SanitizeDisplayText(f.PlanStepID))
+	}
 	if ev := formatFindingEvidence(f); ev != "" {
 		fmt.Fprintf(b, "  Evidence: %s\n", model.SanitizeDisplayText(ev))
 	}
@@ -345,7 +403,7 @@ func writeTextFinding(b *strings.Builder, f model.Finding) {
 	}
 	if f.SourceFingerprint != "" {
 		safeSrcFP := model.SanitizeDisplayText(string(f.SourceFingerprint))
-		if strings.Contains(f.Message, "inline hardening exemption") || strings.Contains(f.Message, "inline agent-security exemption") {
+		if isInlineExemptionFinding(f) {
 			fmt.Fprintf(b, "  Source fingerprint (remove inline exemption before waiving): %s\n", safeSrcFP)
 		} else {
 			fmt.Fprintf(b, "  Waiver fingerprint: %s\n", safeSrcFP)
@@ -353,7 +411,7 @@ func writeTextFinding(b *strings.Builder, f model.Finding) {
 	}
 	fmt.Fprintf(b, "  Finding: %s\n", model.SanitizeDisplayText(f.Message))
 	if f.Remediation != "" {
-		fmt.Fprintf(b, "  Next: %s\n", model.SanitizeDisplayText(f.Remediation))
+		b.WriteString(WrapText(model.SanitizeDisplayText(f.Remediation), TextWidth, "  Next: ", "    ") + "\n")
 	}
 }
 
@@ -493,7 +551,7 @@ func planCommandForContext(repo, pol string, pack model.PackID, gitRange string,
 	if includeTests {
 		parts = append(parts, "--include-tests")
 	}
-	parts = append(parts, "--markdown", "plan.md")
+	parts = append(parts, "--markdown", "plan.md", "--json=false")
 	return strings.Join(parts, " ")
 }
 

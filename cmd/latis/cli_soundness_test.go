@@ -55,7 +55,7 @@ func TestCLIExtraPositionalsAndInterleavedFlags(t *testing.T) {
 		{name: "verify_step_two_paths", args: []string{"verify-step", vulnRepo, otherDir}},
 		{name: "init_two_paths", args: []string{"init", vulnRepo, otherDir}},
 		{name: "migrate_two_paths", args: []string{"migrate", vulnRepo, otherDir, "--dry-run"}},
-		{name: "feedback_set_positional", args: []string{"feedback", "set", otherDir, "--repo", vulnRepo, "--fingerprint", "latis-1", "--status", "useful"}},
+		{name: "feedback_set_positional", args: []string{"feedback", "set", otherDir, "--repo", vulnRepo, "--fingerprint", "latis-0000000000000001", "--status", "useful"}},
 	}
 
 	for _, tc := range extraPositionalCases {
@@ -148,7 +148,7 @@ func TestCLIConcurrentLedgersAndFeedbackConfinement(t *testing.T) {
 				results[idx] = runLatis(t, repo,
 					"audit", "set",
 					"--repo", repo,
-					"--fingerprint", fmt.Sprintf("latis-cli-audit-%02d", idx),
+					"--fingerprint", fmt.Sprintf("latis-%016x", idx),
 					"--status", "confirmed",
 					"--evidence", "human",
 					"--reason", fmt.Sprintf("proc-%d", idx),
@@ -196,7 +196,7 @@ func TestCLIConcurrentLedgersAndFeedbackConfinement(t *testing.T) {
 				results[idx] = runLatis(t, repo,
 					"feedback", "set",
 					"--repo", repo,
-					"--fingerprint", fmt.Sprintf("latis-cli-fb-%02d", idx),
+					"--fingerprint", fmt.Sprintf("latis-%016x", idx),
 					"--status", "useful",
 					"--reason", fmt.Sprintf("proc-%d", idx),
 				)
@@ -234,7 +234,7 @@ func TestCLIConcurrentLedgersAndFeedbackConfinement(t *testing.T) {
 		res := runLatis(t, repo,
 			"feedback", "set",
 			"--repo", repo,
-			"--fingerprint", "latis-sym-1",
+			"--fingerprint", "latis-0000000000000001",
 			"--status", "useful",
 		)
 		assertExitCode(t, res, 1)

@@ -704,6 +704,23 @@ func splitTOMLDottedKey(raw string) ([]string, bool) {
 	return out, len(out) > 0
 }
 
+// cutTOMLKeyValue splits a key/value pair at the first '=' outside quotes, because quoted
+// TOML keys such as "a=b" may contain one.
+func cutTOMLKeyValue(raw string) (key []string, val string, ok bool) {
+	eqIdx := -1
+	walkTOMLOutsideQuotes(raw, func(pos int, ch byte) bool {
+		if ch == '=' {
+			eqIdx = pos
+		}
+		return ch == '#' || ch == '='
+	})
+	if eqIdx <= 0 {
+		return nil, "", false
+	}
+	key, ok = splitTOMLDottedKey(raw[:eqIdx])
+	return key, raw[eqIdx+1:], ok
+}
+
 func joinTOMLSection(base string, segs []string) string {
 	if len(segs) == 0 {
 		return base
@@ -780,22 +797,12 @@ func parseSimpleTOML(data []byte) ([]tomlEntry, bool) {
 			}
 			continue
 		}
-		eqIdx := -1
-		walkTOMLOutsideQuotes(rawLine, func(pos int, ch byte) bool {
-			if ch == '=' {
-				eqIdx = pos
-			}
-			return ch == '#' || ch == '='
-		})
-		if eqIdx <= 0 {
-			return nil, false
-		}
-		keyParts, keyOK := splitTOMLDottedKey(rawLine[:eqIdx])
+		keyParts, valRaw, keyOK := cutTOMLKeyValue(rawLine)
 		if !keyOK {
 			return nil, false
 		}
 		entrySec, key := joinTOMLSection(section, keyParts[:len(keyParts)-1]), keyParts[len(keyParts)-1]
-		valRaw := strings.TrimLeft(rawLine[eqIdx+1:], " \t")
+		valRaw = strings.TrimLeft(valRaw, " \t")
 		if strings.HasPrefix(valRaw, `"""`) || strings.HasPrefix(valRaw, `'''`) {
 			mlVal, nextI, mlOK := consumeTOMLMultilineString(valRaw, rawLines, i)
 			if !mlOK {
@@ -869,9 +876,8 @@ func appendTOMLValue(entries []tomlEntry, sec, key, raw string, lineNo, depth in
 			if pt == "" {
 				continue
 			}
-			ik, iv, ok := strings.Cut(pt, "=")
-			ikParts, ikOK := splitTOMLDottedKey(ik)
-			if !ok || !ikOK {
+			ikParts, iv, ok := cutTOMLKeyValue(pt)
+			if !ok {
 				return nil, false
 			}
 			if entries, ok = appendTOMLValue(entries, joinTOMLSection(subSec, ikParts[:len(ikParts)-1]), ikParts[len(ikParts)-1], iv, lineNo, depth+1); !ok {

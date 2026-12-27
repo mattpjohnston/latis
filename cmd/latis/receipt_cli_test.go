@@ -10,6 +10,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
 	"github.com/mattpjohnston/latis/internal/receipt"
+	"github.com/mattpjohnston/latis/internal/testutil"
 )
 
 const (
@@ -324,8 +325,8 @@ func TestCLIReceiptFlagValidationAndPlanInputRejection(t *testing.T) {
 	// Help output advertises latis receipt verify.
 	helpRes := runLatis(t, tmp, "--help")
 	assertExitCode(t, helpRes, 0)
-	if !strings.Contains(helpRes.stderr, "latis receipt verify <path> [flags]") {
-		t.Fatalf("expected receipt verify in top-level usage, got:\n%s", helpRes.stderr)
+	if !strings.Contains(helpRes.stdout, "latis receipt verify <path> [flags]") {
+		t.Fatalf("expected receipt verify in top-level usage, got:\n%s", helpRes.stdout)
 	}
 	assertExitCode(t, runLatis(t, tmp, "receipt", "--help"), 0)
 	assertExitCode(t, runLatis(t, tmp, "receipt", "verify", "--help"), 0)
@@ -437,8 +438,8 @@ func TestCLIMigrateReceiptDirWritesAndEmitsEvent(t *testing.T) {
 	mustGit("add", "nginx.conf")
 	mustGit("commit", "-m", "initial unhardened nginx")
 
-	agentScript := writeTestFile(t, tmp, "fix-hardening.sh", "#!/bin/sh\ncat <<'EOF' > nginx.conf\n"+cliReceiptGoodNginx+"EOF\n")
-	if err := os.Chmod(agentScript, 0o700); err != nil {
+	agentScript := filepath.Join(tmp, "fix-hardening.sh")
+	if err := testutil.WriteExecutableFile(agentScript, []byte("#!/bin/sh\ncat <<'EOF' > nginx.conf\n"+cliReceiptGoodNginx+"EOF\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 

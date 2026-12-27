@@ -1,6 +1,7 @@
 package migrate_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -41,7 +42,7 @@ func TestRenderVerifyStepMarkdownPassiveAndFailed(t *testing.T) {
 			},
 			{
 				Name:           "sshd-effective-config",
-				Command:        "sshd -T -f ssh/sshd_config",
+				Command:        "latis verify --sshd-config ssh/sshd_config",
 				Passed:         false,
 				Outcome:        model.OutcomeUnknown,
 				ReasonCode:     model.ReasonExecDisabled,
@@ -50,7 +51,7 @@ func TestRenderVerifyStepMarkdownPassiveAndFailed(t *testing.T) {
 			},
 			{
 				Name:           "sshd-effective-config",
-				Command:        "sshd -T -f ssh/sshd_config.pqc",
+				Command:        "latis verify --sshd-config ssh/sshd_config.pqc",
 				Passed:         false,
 				Outcome:        model.OutcomeUnknown,
 				ReasonCode:     model.ReasonExecDisabled,
@@ -72,14 +73,14 @@ func TestRenderVerifyStepMarkdownPassiveAndFailed(t *testing.T) {
 		"- Target: `/repo/acme-edge`",
 		"- Step: `w2-ssh-kex`",
 		"- Base: `main` (`f6a6037000000000000000000000000000000001`)",
-		"- Head: `HEAD` (`4c8def9a00000000000000000000000000000002`, tree `9f8e7d6c00000000000000000000000000000003`)",
+		"- Head: `HEAD` (`4c8def9a00000000000000000000000000000002`)\n- Head tree: `9f8e7d6c00000000000000000000000000000003`\n",
 		"`ssh/sshd_config`",
 		"`ssh/sshd_config.pqc`",
 		"| `scope-check` | `passed` | - | `deterministic_git_tree` |",
 		"## Check details",
-		"Command: `sshd -T -f ssh/sshd_config`",
-		"Command: `sshd -T -f ssh/sshd_config.pqc`",
-		"re-run `latis verify-step` without `--no-exec`",
+		"Command: `latis verify --sshd-config ssh/sshd_config`",
+		"Command: `latis verify --sshd-config ssh/sshd_config.pqc`",
+		"re-run without `--no-exec` in an authorized environment to execute them: `latis verify-step /repo/acme-edge --step w2-ssh-kex --base main --head HEAD`",
 	} {
 		if !strings.Contains(md, want) {
 			t.Errorf("passive verify-step markdown missing %q:\n%s", want, md)
@@ -788,5 +789,124 @@ func TestBuildStepBriefOmitsQuantumVulnerableOnNonPQCRulesAndNotesEnforcement(t 
 	}
 	if !strings.Contains(pqcBrief, "- Policy enforcement: `declared`") {
 		t.Fatalf("PQC brief missing Policy enforcement header:\n%s", pqcBrief)
+	}
+}
+
+func TestVerifyStepPassiveSSHDCommandsAndRetryHintPreserveOptions(t *testing.T) {
+	t.Parallel()
+	pol := defaultPolicy(t)
+	pol.Pack = model.PackPQC
+	dir := initGitRepo(t, map[string]string{
+		"ssh/sshd_config":     "KexAlgorithms curve25519-sha256\n",
+		"ssh/alt sshd_config": "KexAlgorithms curve25519-sha256\n",
+	})
+	commitFile(t, dir, "fix", "ssh/sshd_config", "KexAlgorithms mlkem768x25519-sha256\n", "upgrade kex")
+	commitFile(t, dir, "fix", "ssh/alt sshd_config", "KexAlgorithms mlkem768x25519-sha256\n", "upgrade alt kex")
+	mustGit(t, dir, "checkout", "main")
+
+	planPath := filepath.Join(t.TempDir(), "plan.json")
+	raw, err := json.Marshal(plan.Plan{
+		BaseBranch: "main",
+		Pack:       model.PackPQC,
+		Steps: []plan.Step{{
+			ID: "w2-ssh-kex", Wave: 2, Scope: plan.ScopeRepoKEX, BaseBranch: "main", Branch: "fix",
+			Files:      []string{"ssh/sshd_config", "ssh/alt sshd_config"},
+			Rules:      []model.RuleID{policy.RuleSSHKEX},
+			VerifyCmds: []string{"latis verify --sshd-config ssh/sshd_config"},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wErr := os.WriteFile(planPath, raw, 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+
+	t.Run("plan_bound_step", func(t *testing.T) {
+		t.Parallel()
+		rcptPath := filepath.Join(t.TempDir(), "step.receipt.json")
+		// StepID is omitted: a single-step plan selects its step, and the hint must name it.
+		rep, runErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: dir, Policy: pol, PlanPath: planPath, HeadRef: "fix",
+			NoExec: true, SSHDSemanticDiff: true, ReceiptPath: rcptPath,
+		})
+		if runErr != nil {
+			t.Fatal(runErr)
+		}
+		commands := map[string]bool{}
+		for _, chk := range rep.Checks {
+			if strings.Contains(chk.Command, "sshd -T") {
+				t.Errorf("passive check %s advertises bare sshd -T: %q", chk.Name, chk.Command)
+			}
+			commands[chk.Command] = true
+		}
+		for _, want := range []string{
+			"latis verify --sshd-config ssh/sshd_config",
+			"latis verify --sshd-config 'ssh/alt sshd_config'",
+		} {
+			if !commands[want] {
+				t.Errorf("missing passive command %q in %+v", want, rep.Checks)
+			}
+		}
+		want := "latis verify-step " + dir + " --plan " + planPath +
+			" --step w2-ssh-kex --base main --head fix --sshd-semantic-diff --receipt " + rcptPath
+		if rep.RetryCommand != want {
+			t.Errorf("RetryCommand = %q, want %q", rep.RetryCommand, want)
+		}
+		if md := migrate.RenderVerifyStepMarkdown(rep); !strings.Contains(md, "`"+want+"`") {
+			t.Errorf("markdown missing retry command %q:\n%s", want, md)
+		}
+	})
+
+	t.Run("ad_hoc_change_keeps_policy_pack_and_scope", func(t *testing.T) {
+		t.Parallel()
+		cnsa, polErr := policy.Default(string(policy.ProfileCNSA20))
+		if polErr != nil {
+			t.Fatal(polErr)
+		}
+		cnsa.Pack = model.PackAll
+		rep, runErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: dir, Policy: cnsa, BaseRef: "main", HeadRef: "fix", NoExec: true,
+			Targets: []string{"ssh/"}, Rules: []model.RuleID{policy.RuleSSHKEX},
+		})
+		if runErr != nil {
+			t.Fatal(runErr)
+		}
+		want := "latis verify-step " + dir + " --base main --head fix --policy cnsa-2.0 --pack all --targets ssh/ --rules " + string(policy.RuleSSHKEX)
+		if rep.RetryCommand != want {
+			t.Errorf("RetryCommand = %q, want %q", rep.RetryCommand, want)
+		}
+	})
+}
+
+func TestMigrateRenderMarkdownShowsFailedCommandAndOutputTail(t *testing.T) {
+	t.Parallel()
+	md := migrate.RenderMarkdown(&migrate.Report{
+		Steps: []migrate.StepReport{{
+			ID: "w2-tls-go", Status: migrate.StatusPlateau,
+			Attempts: []migrate.AttemptTrace{{
+				Attempt: 1,
+				Checks: []migrate.CheckResult{
+					{Name: "passing", Command: "go vet ./...", Passed: true, Output: "quiet"},
+					{
+						Name: "build-test", Command: "go test ./...", Error: "exit status 1",
+						Output: "line-1\nline-2\nline-3\n\nline-4\n\x1b[31mline-5\x1b[0m\nline-6 " + strings.Repeat("x", 400) + "\nFAIL\n",
+					},
+				},
+			}},
+		}},
+	})
+	for _, want := range []string{
+		"  - `build-test`: exit status 1\n    - Command: `go test ./...`\n    - Output (last lines):\n      - `line-3`\n      - `line-4`\n",
+		"      - `FAIL`\n",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("migrate markdown missing %q:\n%s", want, md)
+		}
+	}
+	for _, reject := range []string{"line-2", "\x1b", strings.Repeat("x", 201), "go vet"} {
+		if strings.Contains(md, reject) {
+			t.Errorf("migrate markdown must not contain %q:\n%s", reject, md)
+		}
 	}
 }

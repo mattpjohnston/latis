@@ -1070,7 +1070,7 @@ func TestFleetResumeLiveFreshnessAndPackBoundPRReceipts(t *testing.T) {
 		if priorHardGate, stillTracked := ckpt3.PRs[fleet.PRKey("receipt-svc", "install-gate:hardening")]; !stillTracked || priorHardGate.Branch != "harden/install-gate" {
 			t.Fatalf("Pass 3 should preserve distinct hardening gate record alongside PackAll gate: %+v", ckpt3.PRs)
 		}
-		allWF := mustGit(t, repo, "show", "security/install-gate:.github/workflows/latis-pqc-gate.yml")
+		allWF := mustGit(t, repo, "show", "security/install-gate:.github/workflows/latis-security-gate.yml")
 		if !strings.Contains(allWF, "--pack all --fail-on-compat") {
 			t.Fatalf("expected --pack all --fail-on-compat in security/install-gate workflow:\n%s", allWF)
 		}
@@ -1122,7 +1122,7 @@ func TestFleetResumeLiveFreshnessAndPackBoundPRReceipts(t *testing.T) {
 		if got := ckpt5.PRs[fleet.PRKey("receipt-svc", "install-gate:all")].GateReleaseVersion; got != "0.3.0-rc.4" {
 			t.Fatalf("Pass 5 GateReleaseVersion = %q, want 0.3.0-rc.4", got)
 		}
-		allWF5 := mustGit(t, repo, "show", "security/install-gate:.github/workflows/latis-pqc-gate.yml")
+		allWF5 := mustGit(t, repo, "show", "security/install-gate:.github/workflows/latis-security-gate.yml")
 		if !strings.Contains(allWF5, `LATIS_VERSION: "0.3.0-rc.4"`) {
 			t.Fatalf("Pass 5 expected LATIS_VERSION 0.3.0-rc.4 in security/install-gate workflow:\n%s", allWF5)
 		}
@@ -1475,7 +1475,7 @@ func TestFleetGatePRPackIsolationAndBudgetAccounting(t *testing.T) {
 		if pqcOrigin := mustGit(t, bareOrigin, "show", "pqc/install-gate:.github/workflows/latis-pqc-gate.yml"); strings.Contains(pqcOrigin, "--pack all") {
 			t.Fatalf("Pass 2 clobbered pqc/install-gate on origin:\n%s", pqcOrigin)
 		}
-		if allOrigin := mustGit(t, bareOrigin, "show", "security/install-gate:.github/workflows/latis-pqc-gate.yml"); !strings.Contains(allOrigin, "--pack all --fail-on-compat") {
+		if allOrigin := mustGit(t, bareOrigin, "show", "security/install-gate:.github/workflows/latis-security-gate.yml"); !strings.Contains(allOrigin, "--pack all --fail-on-compat") {
 			t.Fatalf("Pass 2 security/install-gate on origin missing --pack all:\n%s", allOrigin)
 		}
 	})

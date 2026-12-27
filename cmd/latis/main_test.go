@@ -22,6 +22,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mattpjohnston/latis/internal/testutil"
 )
 
 var (
@@ -240,8 +242,8 @@ func TestCLITopLevelExitCodes(t *testing.T) {
 	t.Run("help_exit_0", func(t *testing.T) {
 		res := runLatis(t, workDir, "help")
 		assertExitCode(t, res, 0)
-		if !strings.Contains(res.stderr, "planner") || !strings.Contains(res.stderr, "migration") {
-			t.Fatalf("expected usage banner to mention planner and migration, got:\n%s", res.stderr)
+		if !strings.Contains(res.stdout, "planner") || !strings.Contains(res.stdout, "migration") {
+			t.Fatalf("expected usage banner to mention planner and migration, got:\n%s", res.stdout)
 		}
 	})
 	t.Run("subcommand_help_exit_0_clean", func(t *testing.T) {
@@ -351,8 +353,20 @@ func TestCLIDiffExitCodes(t *testing.T) {
 		assertExitCode(t, runLatis(t, workDir, "diff", repo, "--range", "main..pr-compat", "--fail-on-compat"), 1)
 	})
 
-	t.Run("invalid_range_exit_1", func(t *testing.T) {
-		assertExitCode(t, runLatis(t, workDir, "diff", repo, "--range", "main..nonexistent-ref"), 1)
+	t.Run("invalid_range_exit_2", func(t *testing.T) {
+		res := runLatis(t, workDir, "diff", repo, "--range", "main..nonexistent-ref")
+		assertExitCode(t, res, 2)
+		if !strings.Contains(res.stderr, "--range base..head") {
+			t.Fatalf("expected bad ref error to suggest --range, got:\n%s", res.stderr)
+		}
+	})
+
+	t.Run("missing_repo_exit_2_reports_path_before_git", func(t *testing.T) {
+		res := runLatis(t, workDir, "diff", filepath.Join(workDir, "does-not-exist"))
+		assertExitCode(t, res, 2)
+		if !strings.Contains(res.stderr, "does not exist") || strings.Contains(res.stderr, "rev-parse") {
+			t.Fatalf("expected path-first error, got:\n%s", res.stderr)
+		}
 	})
 
 	t.Run("invalid_policy_exit_2", func(t *testing.T) {
@@ -538,7 +552,7 @@ func TestCLIFeedbackExitCodes(t *testing.T) {
 		res := runLatis(t, workDir,
 			"feedback", "set",
 			"--repo", repoDir,
-			"--fingerprint", "latis-abc12345",
+			"--fingerprint", "latis-abc1234500000000",
 			"--status", "false_positive",
 			"--rule", "LATIS-TLS-001",
 			"--file", "nginx/legacy.conf",
@@ -558,7 +572,7 @@ func TestCLIFeedbackExitCodes(t *testing.T) {
 		res := runLatis(t, workDir,
 			"feedback", "set",
 			"--repo", brokenRepo,
-			"--fingerprint", "latis-abc12345",
+			"--fingerprint", "latis-abc1234500000000",
 			"--status", "useful",
 		)
 		assertExitCode(t, res, 1)
@@ -576,7 +590,7 @@ func TestCLIFeedbackExitCodes(t *testing.T) {
 		res := runLatis(t, workDir,
 			"feedback", "set",
 			"--repo", repoDir,
-			"--fingerprint", "latis-abc12345",
+			"--fingerprint", "latis-abc1234500000000",
 			"--status", "not-a-valid-status",
 		)
 		assertExitCode(t, res, 2)
@@ -679,9 +693,9 @@ func TestCLIMigrateExitCodes(t *testing.T) {
 
 	t.Run("custom_agent_cmd_verified_exit_0", func(t *testing.T) {
 		repo := initRepo(t, "agent-cmd-repo")
-		agentScript := writeTestFile(t, workDir, "fix-nginx.sh",
-			"#!/bin/sh\ncat <<'EOF' > nginx/legacy.conf\nserver {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\nEOF\n")
-		if err := os.Chmod(agentScript, 0o700); err != nil {
+		agentScript := filepath.Join(workDir, "fix-nginx.sh")
+		if err := testutil.WriteExecutableFile(agentScript,
+			[]byte("#!/bin/sh\ncat <<'EOF' > nginx/legacy.conf\nserver {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\nEOF\n"), 0o700); err != nil {
 			t.Fatal(err)
 		}
 

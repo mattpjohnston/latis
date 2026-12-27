@@ -155,3 +155,22 @@ func TestFleetPresentationZeroAssetReadinessPluralizationAndANSIEscaping(t *test
 		}
 	}
 }
+
+func TestFleetPresentationMovesErrorsOutOfTable(t *testing.T) {
+	t.Parallel()
+	const failure = "scan repository: a long failure | with a pipe that would stretch the table"
+	md := fleet.RenderMarkdown(&fleet.Report{
+		FleetName: "edge",
+		Repos:     []fleet.RepoCheckpoint{{RepoID: "edge-a", Status: fleet.RepoFailed, Error: failure}},
+	})
+	for _, line := range strings.Split(md, "\n") {
+		if strings.HasPrefix(line, "|") && strings.Contains(line, "long failure") {
+			t.Errorf("error text still in table row: %s", line)
+		}
+	}
+	for _, want := range []string{"| error (see provenance) |", "- **`edge-a`** (`failed`)\n  - Error: " + failure + "\n"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("fleet markdown missing %q:\n%s", want, md)
+		}
+	}
+}

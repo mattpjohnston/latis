@@ -867,6 +867,32 @@ func TestAgentSecParserResilienceAndFailClosed(t *testing.T) {
 		if len(matchingAgentSecFindings(res.ActiveFindings, policy.RuleAgentSecUnsafeSandbox)) != 1 {
 			t.Fatalf("expected 1 LATIS-AGENT-003 for approval_policy=\"never\", got %+v", res.ActiveFindings)
 		}
+
+		_, nested := scanAgentSecSingle(t, ".codex/config.toml", "[sandbox_workspace_write]\nwritable_roots = [[\"/\"]]\n")
+		if len(matchingAgentSecFindings(nested.ActiveFindings, policy.RuleAgentSecPolicyInvalid)) != 0 ||
+			len(matchingAgentSecFindings(nested.ActiveFindings, policy.RuleAgentSecPathScope)) != 1 {
+			t.Fatalf("expected 1 path-scope finding for the root path inside a nested array, got %+v", nested.ActiveFindings)
+		}
+	})
+
+	t.Run("codex_quoted_keys_containing_equals", func(t *testing.T) {
+		for _, line := range []string{
+			`"foo=bar" = "x"`,
+			`a."b=c" = "x"`,
+			`env = { "foo=bar" = "x", a."b=c" = 'y', 'd=e' = "p=q" }`,
+		} {
+			_, res := scanAgentSecSingle(t, ".codex/config.toml", "approval_policy = \"never\"\n"+line+"\n")
+			if len(matchingAgentSecFindings(res.ActiveFindings, policy.RuleAgentSecPolicyInvalid)) != 0 {
+				t.Errorf("valid TOML %s reported as invalid: %+v", line, res.ActiveFindings)
+			}
+			if len(matchingAgentSecFindings(res.ActiveFindings, policy.RuleAgentSecUnsafeSandbox)) != 1 {
+				t.Errorf("approval_policy finding lost next to %s: %+v", line, res.ActiveFindings)
+			}
+		}
+		_, bad := scanAgentSecSingle(t, ".codex/config.toml", "env = { \"foo=bar\" }\n")
+		if len(matchingAgentSecFindings(bad.ActiveFindings, policy.RuleAgentSecPolicyInvalid)) != 1 {
+			t.Errorf("inline key without a value must stay invalid, got %+v", bad.ActiveFindings)
+		}
 	})
 }
 

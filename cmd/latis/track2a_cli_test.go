@@ -476,13 +476,17 @@ func TestCLINDJSONStderrErrorPaths(t *testing.T) {
 	// --help still exits 0 and emits usage text cleanly even with --events ndjson.
 	t.Run("migrate_help_still_works", func(t *testing.T) {
 		cmd := exec.CommandContext(t.Context(), bin, "migrate", "--events", "ndjson", "--help")
-		var stderr bytes.Buffer
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
 		if err := cmd.Run(); err != nil {
 			t.Fatalf("expected --help exit 0, got %v stderr=%s", err, stderr.String())
 		}
-		if !strings.Contains(stderr.String(), "Usage of migrate") {
-			t.Fatalf("expected flag usage text on --help, got %q", stderr.String())
+		if !strings.Contains(stdout.String(), "Usage: latis migrate [path] [flags]") {
+			t.Fatalf("expected flag usage text on --help stdout, got %q", stdout.String())
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("expected empty stderr on --help, got %q", stderr.String())
 		}
 	})
 }
