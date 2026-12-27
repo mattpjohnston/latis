@@ -995,7 +995,8 @@ func collectPendingVerifyCommands(step plan.Step, extraSSHParents []string) []Ch
 		cmdStr := strings.TrimSpace(rawCmd)
 		if cmdStr == "" ||
 			strings.HasPrefix(cmdStr, "latis diff ") ||
-			strings.HasPrefix(cmdStr, "latis scan ") {
+			strings.HasPrefix(cmdStr, "latis scan ") ||
+			strings.HasPrefix(cmdStr, "latis verify-step ") {
 			continue
 		}
 		if cmdStr == "latis probe" || strings.HasPrefix(cmdStr, "latis probe ") {
@@ -1108,7 +1109,8 @@ func runStepVerifyCommands(ctx context.Context, repoRoot string, step plan.Step,
 		cmdStr := strings.TrimSpace(rawCmd)
 		if cmdStr == "" ||
 			strings.HasPrefix(cmdStr, "latis diff ") ||
-			strings.HasPrefix(cmdStr, "latis scan ") {
+			strings.HasPrefix(cmdStr, "latis scan ") ||
+			strings.HasPrefix(cmdStr, "latis verify-step ") {
 			continue
 		}
 		if cmdStr == "latis probe" || strings.HasPrefix(cmdStr, "latis probe ") {
@@ -1659,18 +1661,22 @@ func checkTargetFindingsResolvedAtCommit(ctx context.Context, repoRoot string, s
 func checkDiffGateAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA string, pol policy.Policy, preExistingCompat map[model.Fingerprint]bool, evalNow time.Time) CheckResult {
 	gitRange := baseSHA + ".." + headCommitSHA
 	pack := pol.EffectivePack()
+	policyArg := ""
+	if pol.Profile != "" && pol.Profile != policy.ProfileNSAHybrid2026 {
+		policyArg = " --policy " + string(pol.Profile)
+	}
 	var cmdLabel string
 	switch pack {
 	case model.PackHardening, model.PackAgentSec:
 		if pol.IncludesPack(model.PackPQC) {
-			cmdLabel = fmt.Sprintf("latis diff . --range %s --pack %s --fail-on-compat", gitRange, pack)
+			cmdLabel = fmt.Sprintf("latis diff . --range %s%s --pack %s --fail-on-compat", gitRange, policyArg, pack)
 		} else {
-			cmdLabel = fmt.Sprintf("latis diff . --range %s --pack %s", gitRange, pack)
+			cmdLabel = fmt.Sprintf("latis diff . --range %s%s --pack %s", gitRange, policyArg, pack)
 		}
 	case model.PackAll:
-		cmdLabel = fmt.Sprintf("latis diff . --range %s --pack %s --fail-on-compat", gitRange, pack)
+		cmdLabel = fmt.Sprintf("latis diff . --range %s%s --pack %s --fail-on-compat", gitRange, policyArg, pack)
 	default:
-		cmdLabel = fmt.Sprintf("latis diff . --range %s --fail-on-compat", gitRange)
+		cmdLabel = fmt.Sprintf("latis diff . --range %s%s --fail-on-compat", gitRange, policyArg)
 	}
 	res, err := diffgate.EvaluateRangeWithOptions(ctx, repoRoot, gitRange, pol, model.DiffEvalOptions{
 		FailOnCompat: true,
@@ -1702,7 +1708,11 @@ func checkDiffGateAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA
 	combined = append(combined, res.Regressions...)
 	combined = append(combined, compatIssues...)
 
-	if res.GateStatus == model.GateFail || len(compatIssues) > 0 {
+	if res.GateStatus == model.GateFail || len(compatIssues) > 0 || res.SizeSkipped > 0 {
+		errMsg := fmt.Sprintf("gate=%s regressions=%d compat_issues=%d", res.GateStatus, len(res.Regressions), len(compatIssues))
+		if res.SizeSkipped > 0 {
+			errMsg = fmt.Sprintf("%s size_skipped=%d", errMsg, res.SizeSkipped)
+		}
 		return CheckResult{
 			Name:           "latis-diff",
 			Command:        cmdLabel,
@@ -1711,7 +1721,7 @@ func checkDiffGateAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA
 			FailureCode:    model.FailureDiffRegression,
 			EvidenceMethod: model.MethodDeterministicGitTree,
 			Findings:       combined,
-			Error:          fmt.Sprintf("gate=%s regressions=%d compat_issues=%d", res.GateStatus, len(res.Regressions), len(compatIssues)),
+			Error:          errMsg,
 		}
 	}
 	return CheckResult{

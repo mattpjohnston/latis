@@ -37,27 +37,15 @@ func runReceiptVerify(ctx context.Context, args []string) (int, error) {
 	allowExec := fs.Bool("allow-exec", false, "permit executing environmental verify commands during --replay (requires --replay)")
 	jsonOut := fs.Bool("json", false, "print structured JSON verification result to stdout")
 
-	hasLeadingPos := false
-	leadingPos := ""
-	parseArgs := args
-	if len(parseArgs) > 0 && !strings.HasPrefix(parseArgs[0], "-") {
-		hasLeadingPos = true
-		leadingPos = parseArgs[0]
-		parseArgs = parseArgs[1:]
-	}
-	if err := fs.Parse(parseArgs); err != nil {
+	posArgs, err := parseInterleavedFlags(fs, args)
+	if err != nil {
 		return 2, err
 	}
-	var posArgs []string
-	if hasLeadingPos {
-		posArgs = append(posArgs, leadingPos)
-	}
-	posArgs = append(posArgs, fs.Args()...)
 	if len(posArgs) == 0 {
 		return 2, errors.New("receipt path is required (usage: latis receipt verify <path> [flags])")
 	}
 	if len(posArgs) > 1 {
-		return 2, fmt.Errorf("unexpected extra arguments to receipt verify: %v", posArgs[1:])
+		return 2, fmt.Errorf("unexpected positional arguments to receipt verify: %v", posArgs[1:])
 	}
 	receiptPath := posArgs[0]
 	if strings.TrimSpace(receiptPath) == "" {

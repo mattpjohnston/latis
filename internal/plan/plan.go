@@ -3,6 +3,7 @@ package plan
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -42,14 +43,16 @@ type Step struct {
 
 // Plan holds a deterministic wave-ordered remediation stack derived from a ScanResult.
 type Plan struct {
-	Repo          string       `json:"repo"`
-	Policy        string       `json:"policy"`
-	Pack          model.PackID `json:"pack,omitempty"`
-	CommitSHA     string       `json:"commit_sha,omitempty"`
-	BaseBranch    string       `json:"base_branch"`
-	TotalFindings int          `json:"total_findings"`
-	TotalSteps    int          `json:"total_steps"`
-	Steps         []Step       `json:"steps"`
+	Repo             string       `json:"repo"`
+	Policy           string       `json:"policy"`
+	Pack             model.PackID `json:"pack,omitempty"`
+	CommitSHA        string       `json:"commit_sha,omitempty"`
+	BaseBranch       string       `json:"base_branch"`
+	SizeSkipped      int          `json:"size_skipped,omitempty"`
+	SizeSkippedFiles []string     `json:"size_skipped_files,omitempty"`
+	TotalFindings    int          `json:"total_findings"`
+	TotalSteps       int          `json:"total_steps"`
+	Steps            []Step       `json:"steps"`
 }
 
 type bucketDef struct {
@@ -86,13 +89,20 @@ func Build(res *model.ScanResult, baseBranch string) *Plan {
 	if strings.TrimSpace(baseBranch) == "" {
 		baseBranch = "main"
 	}
+	sizeSkipped := res.SizeSkipped
+	sizeSkippedFiles := slices.Clone(res.SizeSkippedFiles)
+	if len(sizeSkippedFiles) > model.MaxDisclosedPaths {
+		sizeSkippedFiles = sizeSkippedFiles[:model.MaxDisclosedPaths:model.MaxDisclosedPaths]
+	}
 	out := &Plan{
-		Repo:       res.Repo,
-		Policy:     res.Policy,
-		Pack:       res.Pack,
-		CommitSHA:  res.CommitSHA,
-		BaseBranch: baseBranch,
-		Steps:      []Step{},
+		Repo:             res.Repo,
+		Policy:           res.Policy,
+		Pack:             res.Pack,
+		CommitSHA:        res.CommitSHA,
+		BaseBranch:       baseBranch,
+		SizeSkipped:      sizeSkipped,
+		SizeSkippedFiles: sizeSkippedFiles,
+		Steps:            []Step{},
 	}
 
 	grouped := map[string][]model.Finding{}
@@ -122,10 +132,33 @@ func Build(res *model.ScanResult, baseBranch string) *Plan {
 	liveSSHPresent := len(grouped["w2-live-ssh"]) > 0
 
 	branchByID := map[string]string{}
+	totalRepoSteps := 0
+	repoDepsByID := map[string][]string{}
 	for _, def := range canonicalBuckets {
 		if def.branch != "" {
 			branchByID[def.id] = def.branch
 		}
+		if len(grouped[def.id]) > 0 && def.scope != ScopeLiveInfra {
+			totalRepoSteps++
+			repoDepsByID[def.id] = computeDeps(def.id, wave1Present, hardenAccessPresent, sshKexPresent, liveTLSPresent, liveSSHPresent)
+		}
+	}
+	repoChainCount := func(id string) int {
+		seen := map[string]bool{id: true}
+		queue := slices.Clone(repoDepsByID[id])
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			if seen[cur] {
+				continue
+			}
+			if _, isRepoStep := repoDepsByID[cur]; !isRepoStep {
+				continue
+			}
+			seen[cur] = true
+			queue = append(queue, repoDepsByID[cur]...)
+		}
+		return len(seen)
 	}
 
 	for _, def := range canonicalBuckets {
@@ -164,6 +197,7 @@ func Build(res *model.ScanResult, baseBranch string) *Plan {
 			}
 		}
 
+		isFinalRepoStep := def.scope != ScopeLiveInfra && repoChainCount(def.id) == totalRepoSteps
 		step := Step{
 			ID:           def.id,
 			Wave:         def.wave,
@@ -176,7 +210,7 @@ func Build(res *model.ScanResult, baseBranch string) *Plan {
 			Rules:        rules,
 			FindingCount: len(linkedFindings),
 			Findings:     linkedFindings,
-			VerifyCmds:   buildVerifyCmds(def.id, def.scope, stepBase, files, res.Pack),
+			VerifyCmds:   buildVerifyCmds(def.id, def.scope, stepBase, files, res.Policy, res.Pack, isFinalRepoStep),
 		}
 		out.Steps = append(out.Steps, step)
 		out.TotalFindings += len(findings)
@@ -202,26 +236,38 @@ func RenderMarkdown(p *Plan) string {
 	default:
 	}
 	fmt.Fprintf(&b, "# Latis %s\n\n", title)
-	if len(p.Steps) == 0 {
+	switch {
+	case len(p.Steps) == 0 && p.SizeSkipped > 0:
+		fmt.Fprintf(&b, "Incomplete coverage: 0 steps (0 actionable findings; %d %s skipped >2 MiB)\n\n",
+			p.SizeSkipped, pluralize(p.SizeSkipped, "file", "files"))
+	case len(p.Steps) == 0:
 		b.WriteString("Clean: 0 steps (0 actionable findings)\n\n")
-	} else {
+	default:
 		fmt.Fprintf(&b, "Action required: %d %s (%d actionable %s)\n\n",
 			p.TotalSteps, pluralize(p.TotalSteps, "step", "steps"),
 			p.TotalFindings, pluralize(p.TotalFindings, "finding", "findings"))
 	}
-	fmt.Fprintf(&b, "- Target: %s\n", mdCodeSpan(p.Repo))
-	fmt.Fprintf(&b, "- Policy: %s\n", mdCodeSpan(p.Policy))
+	fmt.Fprintf(&b, "- Target: %s\n", safePlanSpan(p.Repo))
+	fmt.Fprintf(&b, "- Policy: %s\n", safePlanSpan(p.Policy))
 	if p.Pack == model.PackHardening || p.Pack == model.PackAgentSec || p.Pack == model.PackAll {
-		fmt.Fprintf(&b, "- Pack: %s\n", mdCodeSpan(string(p.Pack)))
+		fmt.Fprintf(&b, "- Pack: %s\n", safePlanSpan(string(p.Pack)))
 	}
-	fmt.Fprintf(&b, "- Base branch: %s\n", mdCodeSpan(p.BaseBranch))
+	fmt.Fprintf(&b, "- Base branch: %s\n", safePlanSpan(p.BaseBranch))
 	if p.CommitSHA != "" {
-		fmt.Fprintf(&b, "- Revision: %s\n", mdCodeSpan(p.CommitSHA))
+		fmt.Fprintf(&b, "- Revision: %s\n", safePlanSpan(p.CommitSHA))
+	}
+	if p.SizeSkipped > 0 {
+		fmt.Fprintf(&b, "- Skipped (>2 MiB): %s\n", formatPlanSkippedFiles(p.SizeSkippedFiles, p.SizeSkipped))
 	}
 	fmt.Fprintf(&b, "- Planned steps: %d (%d actionable findings)\n\n", p.TotalSteps, p.TotalFindings)
 
 	if len(p.Steps) == 0 {
-		b.WriteString("No actionable remediation steps required.\n")
+		if p.SizeSkipped > 0 {
+			fmt.Fprintf(&b, "Warning: %d %s exceeded the 2 MiB static scan limit and could not be verified.\n",
+				p.SizeSkipped, pluralize(p.SizeSkipped, "file", "files"))
+		} else {
+			b.WriteString("No actionable remediation steps required.\n")
+		}
 		return b.String()
 	}
 
@@ -230,51 +276,79 @@ func RenderMarkdown(p *Plan) string {
 	for _, s := range p.Steps {
 		depsCol := "none"
 		if len(s.DependsOn) > 0 {
-			depsCol = strings.Join(formatTableCodeList(s.DependsOn), ", ")
+			depsCol = strings.Join(formatTableCodeList(sanitizePlanItems(s.DependsOn)), ", ")
 		}
 		fmt.Fprintf(&b, "| %d | %s | %s | %d |\n",
-			s.Wave, mdTableCodeSpan(s.ID), depsCol, s.FindingCount)
+			s.Wave, mdTableCodeSpan(model.SanitizeDisplayText(s.ID)), depsCol, s.FindingCount)
 	}
 
 	for _, s := range p.Steps {
-		fmt.Fprintf(&b, "\n## Wave %d: %s (%s)\n\n", s.Wave, normalizeMDLine(s.Title), mdCodeSpan(s.ID))
-		fmt.Fprintf(&b, "- Scope: %s\n", mdCodeSpan(string(s.Scope)))
+		fmt.Fprintf(&b, "\n## Wave %d: %s (%s)\n\n", s.Wave, safePlanLine(s.Title), safePlanSpan(s.ID))
+		fmt.Fprintf(&b, "- Scope: %s\n", safePlanSpan(string(s.Scope)))
 		switch {
 		case s.Branch != "":
-			fmt.Fprintf(&b, "- Branch: %s (base: %s)\n", mdCodeSpan(s.Branch), mdCodeSpan(s.BaseBranch))
+			fmt.Fprintf(&b, "- Branch: %s (base: %s)\n", safePlanSpan(s.Branch), safePlanSpan(s.BaseBranch))
 		case s.Scope == ScopeLiveInfra:
 			b.WriteString("- Rollout: live infrastructure\n")
 		}
 		if len(s.DependsOn) > 0 {
-			fmt.Fprintf(&b, "- Depends on: %s\n", strings.Join(formatCodeList(s.DependsOn), ", "))
+			fmt.Fprintf(&b, "- Depends on: %s\n", strings.Join(formatCodeList(sanitizePlanItems(s.DependsOn)), ", "))
 		} else {
 			b.WriteString("- Depends on: none\n")
 		}
-		fmt.Fprintf(&b, "- Targets: %s\n", strings.Join(formatCodeList(s.Files), ", "))
+		fmt.Fprintf(&b, "- Targets: %s\n", strings.Join(formatCodeList(sanitizePlanItems(s.Files)), ", "))
 		b.WriteString("- Findings:\n")
 		for _, f := range s.Findings {
 			loc := formatPlanLocation(f.File, f.Line)
 			if f.Fingerprint != "" {
-				fmt.Fprintf(&b, "  - **%s** (%s) %s (%s)\n", mdCodeSpan(string(f.RuleID)), normalizeMDLine(string(f.Severity)), mdCodeSpan(loc), mdCodeSpan(string(f.Fingerprint)))
+				fmt.Fprintf(&b, "  - **%s** (%s) %s (%s)\n", safePlanSpan(string(f.RuleID)), safePlanLine(string(f.Severity)), safePlanSpan(loc), safePlanSpan(string(f.Fingerprint)))
 			} else {
-				fmt.Fprintf(&b, "  - **%s** (%s) %s\n", mdCodeSpan(string(f.RuleID)), normalizeMDLine(string(f.Severity)), mdCodeSpan(loc))
+				fmt.Fprintf(&b, "  - **%s** (%s) %s\n", safePlanSpan(string(f.RuleID)), safePlanLine(string(f.Severity)), safePlanSpan(loc))
 			}
 			if ev := formatPlanEvidence(f.AuditStatus, f.EvidenceSource); ev != "" {
-				fmt.Fprintf(&b, "    - Evidence: %s\n", normalizeMDLine(ev))
+				fmt.Fprintf(&b, "    - Evidence: %s\n", safePlanLine(ev))
 			}
-			fmt.Fprintf(&b, "    - Finding: %s\n", normalizeMDLine(f.Message))
+			fmt.Fprintf(&b, "    - Finding: %s\n", safePlanLine(f.Message))
 			if f.Remediation != "" {
-				fmt.Fprintf(&b, "    - Next: %s\n", normalizeMDLine(f.Remediation))
+				fmt.Fprintf(&b, "    - Next: %s\n", safePlanLine(f.Remediation))
 			}
 		}
 		if len(s.VerifyCmds) > 0 {
 			b.WriteString("- Verify:\n")
 			for _, cmd := range s.VerifyCmds {
-				fmt.Fprintf(&b, "  - %s\n", mdCodeSpan(cmd))
+				fmt.Fprintf(&b, "  - %s\n", safePlanSpan(cmd))
 			}
 		}
 	}
 	return b.String()
+}
+
+func safePlanLine(s string) string {
+	return normalizeMDLine(model.SanitizeDisplayText(s))
+}
+
+func safePlanSpan(s string) string {
+	return mdCodeSpan(model.SanitizeDisplayText(s))
+}
+
+func sanitizePlanItems(items []string) []string {
+	out := make([]string, len(items))
+	for i, s := range items {
+		out[i] = model.SanitizeDisplayText(s)
+	}
+	return out
+}
+
+func formatPlanSkippedFiles(files []string, total int) string {
+	if len(files) == 0 {
+		return fmt.Sprintf("%d", total)
+	}
+	spans := formatCodeList(sanitizePlanItems(files))
+	summary := fmt.Sprintf("%d (%s", total, strings.Join(spans, ", "))
+	if total > len(files) {
+		summary += fmt.Sprintf(", +%d more", total-len(files))
+	}
+	return summary + ")"
 }
 
 func normalizeMDLine(s string) string {
@@ -454,7 +528,11 @@ func allLiveProbeURIs(files []string) bool {
 	return true
 }
 
-func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string, pack model.PackID) []string {
+func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string, pol string, pack model.PackID, isFinalRepoStep bool) []string {
+	policyFlag := ""
+	if pol != "" && pol != string(policy.ProfileNSAHybrid2026) {
+		policyFlag = " --policy " + shellQuoteIfNeeded(pol)
+	}
 	if scope == ScopeLiveInfra {
 		if id == "w3-live-exposure-drift" {
 			if allLiveProbeURIs(files) {
@@ -462,50 +540,58 @@ func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string, 
 				for _, f := range files {
 					quoted = append(quoted, shellQuoteIfNeeded(f))
 				}
-				return []string{fmt.Sprintf("latis probe %s --pack hardening --fail-on-error", strings.Join(quoted, " "))}
+				return []string{fmt.Sprintf("latis probe %s%s --pack hardening --fail-on-error", strings.Join(quoted, " "), policyFlag)}
 			}
-			return []string{"latis probe --discover . --pack hardening --fail-on-error"}
+			return []string{fmt.Sprintf("latis probe --discover .%s --pack hardening --fail-on-error", policyFlag)}
 		}
 		quoted := make([]string, 0, len(files))
 		for _, f := range files {
 			quoted = append(quoted, shellQuoteIfNeeded(f))
 		}
-		return []string{fmt.Sprintf("latis probe %s --fail-on-error", strings.Join(quoted, " "))}
+		return []string{fmt.Sprintf("latis probe %s%s --fail-on-error", strings.Join(quoted, " "), policyFlag)}
 	}
 	rangeArg := shellQuoteIfNeeded(baseBranch + "..HEAD")
+	stepArg := shellQuoteIfNeeded(id)
+	baseArg := shellQuoteIfNeeded(baseBranch)
+	stepPostCmd := func(packFlag string) string {
+		if isFinalRepoStep {
+			return fmt.Sprintf("latis scan .%s%s --fail-on-error", policyFlag, packFlag)
+		}
+		return fmt.Sprintf("latis verify-step . --step %s --base %s --head HEAD%s%s", stepArg, baseArg, policyFlag, packFlag)
+	}
 	if scope == ScopeRepoHardening {
 		if pack == model.PackAll {
 			return []string{
-				fmt.Sprintf("latis diff . --range %s --pack all --fail-on-compat", rangeArg),
-				"latis scan . --pack all --fail-on-error",
+				fmt.Sprintf("latis diff . --range %s%s --pack all --fail-on-compat", rangeArg, policyFlag),
+				stepPostCmd(" --pack all"),
 			}
 		}
 		return []string{
-			fmt.Sprintf("latis diff . --range %s --pack hardening", rangeArg),
-			"latis scan . --pack hardening --fail-on-error",
+			fmt.Sprintf("latis diff . --range %s%s --pack hardening", rangeArg, policyFlag),
+			stepPostCmd(" --pack hardening"),
 		}
 	}
 	if scope == ScopeRepoAgentSec {
 		if pack == model.PackAll {
 			return []string{
-				fmt.Sprintf("latis diff . --range %s --pack all --fail-on-compat", rangeArg),
-				"latis scan . --pack all --fail-on-error",
+				fmt.Sprintf("latis diff . --range %s%s --pack all --fail-on-compat", rangeArg, policyFlag),
+				stepPostCmd(" --pack all"),
 			}
 		}
 		return []string{
-			fmt.Sprintf("latis diff . --range %s --pack agent-sec", rangeArg),
-			"latis scan . --pack agent-sec --fail-on-error",
+			fmt.Sprintf("latis diff . --range %s%s --pack agent-sec", rangeArg, policyFlag),
+			stepPostCmd(" --pack agent-sec"),
 		}
 	}
-	diffCmd := fmt.Sprintf("latis diff . --range %s --fail-on-compat", rangeArg)
-	scanCmd := "latis scan . --fail-on-error"
+	diffCmd := fmt.Sprintf("latis diff . --range %s%s --fail-on-compat", rangeArg, policyFlag)
+	postCmd := stepPostCmd("")
 	switch pack {
 	case model.PackAgentSec:
-		diffCmd = fmt.Sprintf("latis diff . --range %s --pack agent-sec", rangeArg)
-		scanCmd = "latis scan . --pack agent-sec --fail-on-error"
+		diffCmd = fmt.Sprintf("latis diff . --range %s%s --pack agent-sec", rangeArg, policyFlag)
+		postCmd = stepPostCmd(" --pack agent-sec")
 	case model.PackAll:
-		diffCmd = fmt.Sprintf("latis diff . --range %s --pack all --fail-on-compat", rangeArg)
-		scanCmd = "latis scan . --pack all --fail-on-error"
+		diffCmd = fmt.Sprintf("latis diff . --range %s%s --pack all --fail-on-compat", rangeArg, policyFlag)
+		postCmd = stepPostCmd(" --pack all")
 	case model.PackPQC, model.PackHardening:
 	default:
 	}
@@ -549,10 +635,10 @@ func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string, 
 				cmds = append(cmds, fmt.Sprintf("latis verify --sshd-config %s", shellQuoteIfNeeded(f)))
 			}
 		}
-		cmds = append(cmds, diffCmd, scanCmd)
+		cmds = append(cmds, diffCmd, postCmd)
 		return cmds
 	default:
-		return []string{diffCmd, scanCmd}
+		return []string{diffCmd, postCmd}
 	}
 }
 

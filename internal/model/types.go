@@ -277,14 +277,15 @@ func appendUniqueControlKey(keys []string, key string) []string {
 // FilePosture captures parsed cryptographic and hardening posture for one file to support
 // posture-delta PR downgrade gating and cross-file runtime compatibility checks.
 type FilePosture struct {
-	File      string
-	TLS       TLSState
-	SSH       SSHState
-	IaC       IaCState
-	Hardening HardeningState
-	Needs     RuntimeNeed
-	Pins      RuntimePin
-	Findings  []Finding
+	File          string
+	TLS           TLSState
+	SSH           SSHState
+	IaC           IaCState
+	Hardening     HardeningState
+	Needs         RuntimeNeed
+	Pins          RuntimePin
+	HasParseError bool
+	Findings      []Finding
 }
 
 // ScanResult holds the full deterministic repository scan output.
@@ -302,6 +303,10 @@ type ScanResult struct {
 	FeedbackMuted     int                 `json:"feedback_muted"`
 	AuditSkipped      int                 `json:"audit_skipped,omitempty"`
 	SizeSkipped       int                 `json:"size_skipped,omitempty"`
+	SizeSkippedFiles  []string            `json:"size_skipped_files,omitempty"`
+	NonRegularSkipped int                 `json:"non_regular_skipped,omitempty"`
+	ParseErrors       int                 `json:"parse_errors,omitempty"`
+	ParseErrorFiles   []string            `json:"parse_error_files,omitempty"`
 	Assets            []Asset             `json:"assets"`
 	HardeningControls map[string][]string `json:"-"`
 }
@@ -336,6 +341,10 @@ type DiffResult struct {
 	BlockingReasons  []string                `json:"blocking_reasons,omitempty"`
 	EvaluatedOptions *DiffEvalOptions        `json:"evaluated_options,omitempty"`
 	AgentPolicyDiff  *AgentPolicyDiffSummary `json:"agent_policy_diff,omitempty"`
+	SizeSkipped      int                     `json:"size_skipped,omitempty"`
+	SizeSkippedFiles []string                `json:"size_skipped_files,omitempty"`
+	ParseErrors      int                     `json:"parse_errors,omitempty"`
+	ParseErrorFiles  []string                `json:"parse_error_files,omitempty"`
 	Regressions      []Finding               `json:"regressions"`
 	CompatIssues     []Finding               `json:"compat_issues"`
 	ChangedFiles     []string                `json:"changed_files"`
@@ -353,6 +362,9 @@ func (d *DiffResult) ComputeDecision(failOnCompat bool) {
 	}
 	if failOnCompat && len(d.CompatIssues) > 0 {
 		reasons = append(reasons, "compat_issues")
+	}
+	if d.SizeSkipped > 0 {
+		reasons = append(reasons, "size_skipped")
 	}
 	d.EvaluatedOptions = &DiffEvalOptions{FailOnCompat: failOnCompat}
 	if len(reasons) > 0 {

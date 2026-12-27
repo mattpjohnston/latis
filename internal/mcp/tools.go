@@ -1,13 +1,16 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -23,6 +26,36 @@ import (
 	"github.com/mattpjohnston/latis/internal/scanner"
 )
 
+const (
+	errCodeExecDisabled    = "exec_disabled"
+	errCodeNetworkDisabled = "network_disabled"
+	errCodePathEscape      = "path_escape"
+	errCodeInvalidArgument = "invalid_argument"
+	errCodeUnknownTool     = "unknown_tool"
+	errCodeBadGitRef       = "bad_git_ref"
+	errCodeStepNotFound    = "step_not_found"
+	errCodeInternalError   = "internal_error"
+
+	maxToolArgJSONDepth = 64
+)
+
+type toolError struct {
+	code string
+	msg  string
+}
+
+func (e *toolError) Error() string {
+	return e.msg
+}
+
+func newToolError(code, msg string) error {
+	return &toolError{code: code, msg: msg}
+}
+
+func newToolErrorf(code, format string, args ...any) error {
+	return &toolError{code: code, msg: fmt.Sprintf(format, args...)}
+}
+
 type toolDef struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
@@ -34,12 +67,17 @@ func (s *Server) toolDefinitions() []toolDef {
 	if s.cfg.AllowExec {
 		execDesc = "Request command execution during verification (defaults to false / passive mode)."
 	}
+	probeDesc := "Discover live endpoints from repository configs (default discover_only=true) or probe explicit targets with SSRF/IMDS dial guards. Live probing (discover_only=false) requires starting the server with --allow-probe or --allow-exec."
+	if s.cfg.AllowProbe || s.cfg.AllowExec {
+		probeDesc = "Discover live endpoints from repository configs (default discover_only=true) or probe explicit targets with SSRF/IMDS dial guards (live probing enabled)."
+	}
 	return []toolDef{
 		{
 			Name:        "latis_scan",
 			Description: "Scan the confined repository (or optional subpath filter) deterministically under policy and pack, returning paginated findings.",
 			InputSchema: map[string]any{
-				"type": "object",
+				"type":                 "object",
+				"additionalProperties": false,
 				"properties": map[string]any{
 					"subpath":       map[string]any{"type": "string", "description": "Optional repo-relative directory or file filter."},
 					"policy":        map[string]any{"type": "string", "description": "Policy profile (default from server config)."},
@@ -54,7 +92,8 @@ func (s *Server) toolDefinitions() []toolDef {
 			Name:        "latis_diff",
 			Description: "Evaluate a git range (base..head) for posture regressions and cross-file runtime compatibility issues. Read 'decision' for the effective gate result ('gate_status' remains regression-only PASS/FAIL for compatibility).",
 			InputSchema: map[string]any{
-				"type": "object",
+				"type":                 "object",
+				"additionalProperties": false,
 				"properties": map[string]any{
 					"range":          map[string]any{"type": "string", "description": "Git range base..head (default main..HEAD)."},
 					"policy":         map[string]any{"type": "string", "description": "Policy profile."},
@@ -67,7 +106,8 @@ func (s *Server) toolDefinitions() []toolDef {
 			Name:        "latis_plan",
 			Description: "Build a dependency-ordered remediation wave plan for the confined repository.",
 			InputSchema: map[string]any{
-				"type": "object",
+				"type":                 "object",
+				"additionalProperties": false,
 				"properties": map[string]any{
 					"base":   map[string]any{"type": "string", "description": "Base branch or ref (default main)."},
 					"policy": map[string]any{"type": "string", "description": "Policy profile."},
@@ -79,7 +119,8 @@ func (s *Server) toolDefinitions() []toolDef {
 			Name:        "latis_verify_step",
 			Description: "Verify base..head against immutable git objects and return latis-verify-step/v1 results. Passive (no arbitrary command execution) by default.",
 			InputSchema: map[string]any{
-				"type": "object",
+				"type":                 "object",
+				"additionalProperties": false,
 				"properties": map[string]any{
 					"plan_path":              map[string]any{"type": "string", "description": "Optional repo-relative path to a wave plan JSON file."},
 					"step_id":                map[string]any{"type": "string", "description": "Optional step ID within the plan."},
@@ -96,12 +137,13 @@ func (s *Server) toolDefinitions() []toolDef {
 		},
 		{
 			Name:        "latis_probe",
-			Description: "Discover live endpoints from repository configs (default discover_only=true) or probe explicit targets with SSRF/IMDS dial guards.",
+			Description: probeDesc,
 			InputSchema: map[string]any{
-				"type": "object",
+				"type":                 "object",
+				"additionalProperties": false,
 				"properties": map[string]any{
 					"targets":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional explicit probe targets (tls://, ssh://, jwks://, oidc://)."},
-					"discover_only": map[string]any{"type": "boolean", "description": "Only discover endpoints without dialing network (default true)."},
+					"discover_only": map[string]any{"type": "boolean", "description": "Only discover endpoints without dialing network (default true; live probing with false requires --allow-probe or --allow-exec)."},
 					"policy":        map[string]any{"type": "string", "description": "Policy profile."},
 					"pack":          map[string]any{"type": "string", "description": "Rule pack: pqc, hardening, agent-sec, or all."},
 					"vantage":       map[string]any{"type": "string", "description": "Network vantage: external or internal."},
@@ -112,7 +154,8 @@ func (s *Server) toolDefinitions() []toolDef {
 			Name:        "latis_audit_status",
 			Description: "Read .latis/audit-state.json coverage ledger records with explicit epistemic provenance labels.",
 			InputSchema: map[string]any{
-				"type": "object",
+				"type":                 "object",
+				"additionalProperties": false,
 				"properties": map[string]any{
 					"limit":  map[string]any{"type": "integer", "description": "Maximum finding records returned (default 50, max 200)."},
 					"offset": map[string]any{"type": "integer", "description": "Pagination offset."},
@@ -123,13 +166,14 @@ func (s *Server) toolDefinitions() []toolDef {
 			Name:        "latis_receipt_verify",
 			Description: "Verify a canonical latis-receipt/v1 verification receipt (integrity, git binding, anti-drift, scope completeness, and optional passive deterministic replay). Strictly passive (never executes repository commands).",
 			InputSchema: map[string]any{
-				"type":     "object",
-				"required": []string{"receipt_path"},
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"receipt_path"},
 				"properties": map[string]any{
 					"receipt_path":           map[string]any{"type": "string", "description": "Repo-relative path to a latis-receipt/v1 JSON receipt file."},
 					"required_manifest_path": map[string]any{"type": "string", "description": "Optional repo-relative path to a latis-required-checks/v1 required-checks manifest."},
 					"replay":                 map[string]any{"type": "boolean", "description": "Independently replay deterministic checks against immutable git objects (default false; passive only)."},
-					"require_verified":       map[string]any{"type": "boolean", "description": "Set satisfied=true only when change_accepted is true (default false)."},
+					"require_verified":       map[string]any{"type": "boolean", "description": "Require change_accepted=true for satisfied=true (default false still requires valid=true)."},
 				},
 			},
 		},
@@ -157,12 +201,58 @@ func (s *Server) callTool(ctx context.Context, params toolCallParams) toolCallRe
 	case "latis_receipt_verify":
 		payload, err = s.handleReceiptVerify(ctx, params.Arguments)
 	default:
-		return s.errorToolResult(fmt.Sprintf("unknown tool %q", params.Name))
+		return s.errorToolResult(errCodeUnknownTool, fmt.Sprintf("unknown tool %q", params.Name))
 	}
 	if err != nil {
-		return s.errorToolResult(err.Error())
+		code, msg := classifyToolError(err)
+		return s.errorToolResult(code, msg)
 	}
 	return s.jsonToolResult(payload)
+}
+
+func classifyToolError(err error) (code, msg string) {
+	if err == nil {
+		return "", ""
+	}
+	var te *toolError
+	if errors.As(err, &te) {
+		return te.code, te.msg
+	}
+	msg = err.Error()
+	lower := strings.ToLower(msg)
+	switch {
+	case strings.Contains(lower, "not found in remediation plan"):
+		return errCodeStepNotFound, msg
+	case strings.Contains(lower, "resolve base ref "),
+		strings.Contains(lower, "resolve head ref "),
+		strings.Contains(lower, "resolve base tree "),
+		strings.Contains(lower, "resolve head tree "),
+		strings.Contains(lower, "invalid git range "),
+		strings.Contains(lower, "invalid git ref "),
+		strings.Contains(lower, "invalid base ref "),
+		strings.Contains(lower, "invalid head ref "),
+		strings.Contains(lower, "invalid range "):
+		return errCodeBadGitRef, msg
+	case strings.Contains(lower, "escapes repository root"),
+		strings.Contains(lower, "escapes from parent"):
+		return errCodePathEscape, msg
+	case strings.Contains(lower, "unknown rule id"),
+		strings.Contains(lower, "unknown rule pack"),
+		strings.Contains(lower, "invalid policy"),
+		strings.Contains(lower, "invalid pack"),
+		strings.Contains(lower, "invalid probe"),
+		strings.Contains(lower, "unsupported probe"),
+		strings.Contains(lower, "empty probe target"),
+		strings.Contains(lower, "at least one probe target"),
+		strings.Contains(lower, "parse --plan "),
+		strings.Contains(lower, "missing a steps array"),
+		strings.Contains(lower, "pass --step "),
+		strings.Contains(lower, "must not be whitespace-only"),
+		strings.Contains(lower, "receipt path is required"):
+		return errCodeInvalidArgument, msg
+	default:
+		return errCodeInternalError, msg
+	}
 }
 
 func utf8SafeTruncate(s string, maxBytes int) string {
@@ -179,22 +269,43 @@ func utf8SafeTruncate(s string, maxBytes int) string {
 	return s[:cut]
 }
 
-func (s *Server) errorToolResult(msg string) toolCallResult {
-	b, _ := json.Marshal(map[string]any{"error": msg})
+func (s *Server) errorToolResult(code, msg string) toolCallResult {
+	if strings.TrimSpace(code) == "" {
+		code = errCodeInternalError
+	}
+	b, _ := json.Marshal(map[string]any{
+		"error_code": code,
+		"error":      msg,
+	})
 	if len(b) <= s.cfg.MaxResponseBytes {
 		return toolCallResult{
 			Content: []toolTextContent{{Type: "text", Text: string(b)}},
 			IsError: true,
 		}
 	}
-	minimal, _ := json.Marshal(map[string]any{"error": "truncated", "truncated": true})
+	minimal, _ := json.Marshal(map[string]any{
+		"error_code": code,
+		"error":      "truncated",
+		"truncated":  true,
+	})
+	if len(minimal) > s.cfg.MaxResponseBytes {
+		minimal, _ = json.Marshal(map[string]any{
+			"error_code": code,
+			"error":      "",
+			"truncated":  true,
+		})
+	}
+	if len(minimal) > s.cfg.MaxResponseBytes {
+		minimal, _ = json.Marshal(map[string]any{"error": "truncated", "truncated": true})
+	}
 	fallback := minimal
 	capBytes := min(s.cfg.MaxResponseBytes, len(msg))
 	for capBytes > 0 {
 		trimmed := utf8SafeTruncate(msg, capBytes)
 		candidate, mErr := json.Marshal(map[string]any{
-			"error":     trimmed,
-			"truncated": true,
+			"error_code": code,
+			"error":      trimmed,
+			"truncated":  true,
 		})
 		if mErr == nil && len(candidate) <= s.cfg.MaxResponseBytes {
 			fallback = candidate
@@ -214,7 +325,7 @@ func (s *Server) errorToolResult(msg string) toolCallResult {
 func (s *Server) jsonToolResult(payload any) toolCallResult {
 	b, err := json.Marshal(payload)
 	if err != nil {
-		return s.errorToolResult("marshal tool output: " + err.Error())
+		return s.errorToolResult(errCodeInternalError, "marshal tool output: "+err.Error())
 	}
 	if len(b) > s.cfg.MaxResponseBytes {
 		minimal, _ := json.Marshal(map[string]any{"truncated": true})
@@ -255,7 +366,7 @@ func (s *Server) resolvePolicy(polName, packName string) (policy.Policy, error) 
 	if strings.TrimSpace(polName) != "" {
 		resolved, err := policy.Default(polName)
 		if err != nil {
-			return policy.Policy{}, err
+			return policy.Policy{}, newToolError(errCodeInvalidArgument, err.Error())
 		}
 		resolved.Pack = pol.Pack
 		pol = resolved
@@ -263,7 +374,7 @@ func (s *Server) resolvePolicy(polName, packName string) (policy.Policy, error) 
 	if strings.TrimSpace(packName) != "" {
 		pack, err := policy.ParsePack(packName)
 		if err != nil {
-			return policy.Policy{}, err
+			return policy.Policy{}, newToolError(errCodeInvalidArgument, err.Error())
 		}
 		pol.Pack = pack
 	}
@@ -274,23 +385,23 @@ func resolveConfinedRepoPath(repoRoot, rawRel string, requireRegular bool) (stri
 	trimmed := strings.TrimSpace(rawRel)
 	if trimmed == "" || trimmed == "." {
 		if requireRegular {
-			return "", "", errors.New("path must reference a regular file inside the repository")
+			return "", "", newToolError(errCodeInvalidArgument, "path must reference a regular file inside the repository")
 		}
 		return repoRoot, ".", nil
 	}
 	if strings.ContainsRune(trimmed, 0) {
-		return "", "", errors.New("path contains NUL byte")
+		return "", "", newToolError(errCodePathEscape, "path contains NUL byte")
 	}
 	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
-		return "", "", fmt.Errorf("absolute path %q is not allowed", rawRel)
+		return "", "", newToolErrorf(errCodePathEscape, "absolute path %q is not allowed", rawRel)
 	}
 	slashed := filepath.ToSlash(trimmed)
 	if strings.Contains(slashed, `\`) {
-		return "", "", fmt.Errorf("backslash path %q is not allowed", rawRel)
+		return "", "", newToolErrorf(errCodePathEscape, "backslash path %q is not allowed", rawRel)
 	}
 	clean := path.Clean(slashed)
 	if clean == ".." || strings.HasPrefix(clean, "../") {
-		return "", "", fmt.Errorf("path %q escapes repository root", rawRel)
+		return "", "", newToolErrorf(errCodePathEscape, "path %q escapes repository root", rawRel)
 	}
 
 	root, err := os.OpenRoot(repoRoot)
@@ -301,29 +412,243 @@ func resolveConfinedRepoPath(repoRoot, rawRel string, requireRegular bool) (stri
 
 	info, err := root.Stat(clean)
 	if err != nil {
-		return "", "", fmt.Errorf("path %q is inaccessible inside repository root: %w", rawRel, err)
+		if strings.Contains(strings.ToLower(err.Error()), "escape") {
+			return "", "", newToolErrorf(errCodePathEscape, "path %q escapes repository root", rawRel)
+		}
+		if linfo, lErr := root.Lstat(clean); lErr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+			return "", "", newToolErrorf(errCodePathEscape, "path %q escapes repository root via symlink", rawRel)
+		}
+		return "", "", newToolErrorf(errCodeInvalidArgument, "path %q is inaccessible inside repository root: %v", rawRel, err)
 	}
 	if requireRegular && !info.Mode().IsRegular() {
-		return "", "", fmt.Errorf("path %q must be a regular file", rawRel)
+		return "", "", newToolErrorf(errCodeInvalidArgument, "path %q must be a regular file", rawRel)
 	}
 	return filepath.Join(repoRoot, filepath.FromSlash(clean)), clean, nil
 }
 
-func decodeToolArgs(raw json.RawMessage, dst any) error {
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" || trimmed == "null" {
+func toolArgFieldTypes(dst any) (map[string]reflect.Type, []string) {
+	t := reflect.TypeOf(dst)
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == nil || t.Kind() != reflect.Struct {
+		return nil, nil
+	}
+	fields := make(map[string]reflect.Type, t.NumField())
+	names := make([]string, 0, t.NumField())
+	for i := range t.NumField() {
+		f := t.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		tag := f.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		name, _, _ := strings.Cut(tag, ",")
+		if name == "" {
+			name = f.Name
+		}
+		fields[name] = f.Type
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return fields, names
+}
+
+func validateStrictToolArgsJSON(data []byte, validFields map[string]reflect.Type, validNames []string) error {
+	if bytes.IndexByte(data, 0) >= 0 {
+		return newToolError(errCodeInvalidArgument, "invalid arguments: contains NUL byte")
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+
+	tok, err := dec.Token()
+	if err != nil {
+		return newToolErrorf(errCodeInvalidArgument, "invalid arguments JSON: %v", err)
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return newToolError(errCodeInvalidArgument, "invalid arguments: expected JSON object")
+	}
+
+	seenExact := make(map[string]bool)
+	seenLower := make(map[string]bool)
+	for dec.More() {
+		keyTok, keyErr := dec.Token()
+		if keyErr != nil {
+			return newToolErrorf(errCodeInvalidArgument, "invalid arguments JSON: %v", keyErr)
+		}
+		key, isStr := keyTok.(string)
+		if !isStr {
+			return newToolError(errCodeInvalidArgument, "invalid arguments: object keys must be strings")
+		}
+		if seenExact[key] {
+			return newToolErrorf(errCodeInvalidArgument, "duplicate argument %q", key)
+		}
+		lowerKey := strings.ToLower(key)
+		if seenLower[lowerKey] {
+			return newToolErrorf(errCodeInvalidArgument, "duplicate argument %q", key)
+		}
+		seenExact[key] = true
+		seenLower[lowerKey] = true
+
+		if _, known := validFields[key]; !known {
+			return newToolErrorf(errCodeInvalidArgument, "unknown argument %q (valid fields: %s)", key, strings.Join(validNames, ", "))
+		}
+		if skipErr := skipStrictJSONValue(dec, 1); skipErr != nil {
+			return skipErr
+		}
+	}
+
+	endTok, endErr := dec.Token()
+	if endErr != nil {
+		return newToolErrorf(errCodeInvalidArgument, "invalid arguments JSON: %v", endErr)
+	}
+	if endTok != json.Delim('}') {
+		return newToolError(errCodeInvalidArgument, "invalid arguments JSON: expected closing brace")
+	}
+	if _, trailErr := dec.Token(); !errors.Is(trailErr, io.EOF) {
+		return newToolError(errCodeInvalidArgument, "invalid arguments: unexpected trailing JSON data")
+	}
+	return nil
+}
+
+func skipStrictJSONValue(dec *json.Decoder, depth int) error {
+	if depth > maxToolArgJSONDepth {
+		return newToolError(errCodeInvalidArgument, "invalid arguments: JSON nesting depth exceeded")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return newToolErrorf(errCodeInvalidArgument, "invalid arguments JSON: %v", err)
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
 		return nil
 	}
-	return json.Unmarshal(raw, dst)
+	switch delim {
+	case '{':
+		seen := make(map[string]bool)
+		for dec.More() {
+			kTok, kErr := dec.Token()
+			if kErr != nil {
+				return newToolErrorf(errCodeInvalidArgument, "invalid arguments JSON: %v", kErr)
+			}
+			k, isStr := kTok.(string)
+			if !isStr {
+				return newToolError(errCodeInvalidArgument, "invalid arguments: object keys must be strings")
+			}
+			if seen[k] {
+				return newToolErrorf(errCodeInvalidArgument, "duplicate key %q in arguments", k)
+			}
+			seen[k] = true
+			if vErr := skipStrictJSONValue(dec, depth+1); vErr != nil {
+				return vErr
+			}
+		}
+		endTok, endErr := dec.Token()
+		if endErr != nil || endTok != json.Delim('}') {
+			return newToolError(errCodeInvalidArgument, "invalid arguments JSON: expected closing brace")
+		}
+		return nil
+	case '[':
+		for dec.More() {
+			if eErr := skipStrictJSONValue(dec, depth+1); eErr != nil {
+				return eErr
+			}
+		}
+		endTok, endErr := dec.Token()
+		if endErr != nil || endTok != json.Delim(']') {
+			return newToolError(errCodeInvalidArgument, "invalid arguments JSON: expected closing bracket")
+		}
+		return nil
+	default:
+		return newToolErrorf(errCodeInvalidArgument, "invalid arguments JSON: unexpected delimiter %q", delim)
+	}
+}
+
+func expectedJSONTypeName(t reflect.Type) string {
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == nil {
+		return "valid value"
+	}
+	switch t.Kind() {
+	case reflect.String:
+		return "string"
+	case reflect.Bool:
+		return "boolean"
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return "integer"
+	case reflect.Float32, reflect.Float64:
+		return "number"
+	case reflect.Slice, reflect.Array:
+		if t.Elem().Kind() == reflect.String {
+			return "array of strings"
+		}
+		return "array"
+	case reflect.Struct, reflect.Map:
+		return "object"
+	default:
+		return "valid value"
+	}
+}
+
+func formatDecodeArgError(err error, validFields map[string]reflect.Type, validNames []string) error {
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &typeErr) {
+		field := strings.TrimPrefix(strings.TrimSpace(typeErr.Field), ".")
+		if field == "" {
+			return newToolError(errCodeInvalidArgument, "invalid arguments: expected JSON object")
+		}
+		wantType := expectedJSONTypeName(typeErr.Type)
+		if fieldType, ok := validFields[field]; ok && fieldType.Kind() == reflect.Slice && typeErr.Type != fieldType {
+			wantType = expectedJSONTypeName(fieldType)
+		}
+		return newToolErrorf(errCodeInvalidArgument, "invalid argument %q: expected %s", field, wantType)
+	}
+	var syntaxErr *json.SyntaxError
+	if errors.As(err, &syntaxErr) {
+		return newToolErrorf(errCodeInvalidArgument, "invalid arguments JSON: %v", syntaxErr)
+	}
+	msg := err.Error()
+	if strings.HasPrefix(msg, "json: unknown field ") {
+		unknown := strings.TrimPrefix(msg, "json: unknown field ")
+		return newToolErrorf(errCodeInvalidArgument, "unknown argument %s (valid fields: %s)", unknown, strings.Join(validNames, ", "))
+	}
+	return newToolErrorf(errCodeInvalidArgument, "invalid arguments: %s", msg)
+}
+
+func decodeToolArgs(raw json.RawMessage, dst any) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	validFields, validNames := toolArgFieldTypes(dst)
+	if err := validateStrictToolArgsJSON(trimmed, validFields, validNames); err != nil {
+		return err
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return formatDecodeArgError(err, validFields, validNames)
+	}
+	if _, trailErr := dec.Token(); !errors.Is(trailErr, io.EOF) {
+		return newToolError(errCodeInvalidArgument, "invalid arguments: unexpected trailing JSON data")
+	}
+	return nil
 }
 
 func validateSafeGitArg(label, val string) error {
 	if strings.HasPrefix(val, "-") {
-		return fmt.Errorf("invalid %s %q: leading '-' is not allowed", label, val)
+		return newToolErrorf(errCodeBadGitRef, "invalid %s %q: leading '-' is not allowed", label, val)
 	}
 	for _, r := range val {
 		if r == 0 || r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
-			return fmt.Errorf("invalid %s %q: contains control or whitespace character", label, val)
+			return newToolErrorf(errCodeBadGitRef, "invalid %s %q: contains control or whitespace character", label, val)
 		}
 	}
 	return nil
@@ -386,7 +711,7 @@ func (s *Server) handleScan(ctx context.Context, raw json.RawMessage) (any, erro
 		offset = total
 	}
 	end := min(offset+limit, total)
-	return map[string]any{
+	out := map[string]any{
 		"repo":            res.Repo,
 		"policy":          res.Policy,
 		"pack":            res.Pack,
@@ -400,7 +725,19 @@ func (s *Server) handleScan(ctx context.Context, raw json.RawMessage) (any, erro
 		"limit":           limit,
 		"truncated":       end < total,
 		"findings":        findings[offset:end],
-	}, nil
+	}
+	if res.SizeSkipped > 0 {
+		out["size_skipped"] = res.SizeSkipped
+		out["size_skipped_files"] = res.SizeSkippedFiles
+	}
+	if res.NonRegularSkipped > 0 {
+		out["non_regular_skipped"] = res.NonRegularSkipped
+	}
+	if res.ParseErrors > 0 {
+		out["parse_errors"] = res.ParseErrors
+		out["parse_error_files"] = res.ParseErrorFiles
+	}
+	return out, nil
 }
 
 func (s *Server) handleDiff(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -426,7 +763,7 @@ func (s *Server) handleDiff(ctx context.Context, raw json.RawMessage) (any, erro
 	}
 	if left, right, ok := strings.Cut(gitRange, ".."); ok {
 		if strings.HasPrefix(left, "-") || strings.HasPrefix(strings.TrimPrefix(right, "."), "-") {
-			return nil, fmt.Errorf("invalid range %q: leading '-' is not allowed", gitRange)
+			return nil, newToolErrorf(errCodeBadGitRef, "invalid range %q: leading '-' is not allowed", gitRange)
 		}
 	}
 	failCompat := false
@@ -453,6 +790,14 @@ func (s *Server) handleDiff(ctx context.Context, raw json.RawMessage) (any, erro
 		"changed_files":     res.ChangedFiles,
 		"regressions":       res.Regressions,
 		"compat_issues":     res.CompatIssues,
+	}
+	if res.SizeSkipped > 0 {
+		out["size_skipped"] = res.SizeSkipped
+		out["size_skipped_files"] = res.SizeSkippedFiles
+	}
+	if res.ParseErrors > 0 {
+		out["parse_errors"] = res.ParseErrors
+		out["parse_error_files"] = res.ParseErrorFiles
 	}
 	if res.AgentPolicyDiff != nil {
 		out["agent_policy_diff"] = res.AgentPolicyDiff
@@ -504,11 +849,23 @@ func (s *Server) handleVerifyStep(ctx context.Context, raw json.RawMessage) (any
 		return nil, err
 	}
 	if !s.cfg.AllowExec && args.AllowExec {
-		return nil, errors.New("command execution is disabled on this MCP server (start with --allow-exec to permit)")
+		return nil, newToolError(errCodeExecDisabled, "command execution is disabled on this MCP server (start with --allow-exec to permit)")
 	}
 	pol, err := s.resolvePolicy(args.Policy, args.Pack)
 	if err != nil {
 		return nil, err
+	}
+	baseRef := strings.TrimSpace(args.Base)
+	if baseRef != "" {
+		if refErr := validateSafeGitArg("base", baseRef); refErr != nil {
+			return nil, refErr
+		}
+	}
+	headRef := strings.TrimSpace(args.Head)
+	if headRef != "" {
+		if refErr := validateSafeGitArg("head", headRef); refErr != nil {
+			return nil, refErr
+		}
 	}
 	planAbs := ""
 	if strings.TrimSpace(args.PlanPath) != "" {
@@ -521,7 +878,7 @@ func (s *Server) handleVerifyStep(ctx context.Context, raw json.RawMessage) (any
 	manifestAbs := ""
 	if args.RequiredManifestPath != "" {
 		if strings.TrimSpace(args.RequiredManifestPath) == "" {
-			return nil, errors.New("required_manifest_path must not be whitespace-only")
+			return nil, newToolError(errCodeInvalidArgument, "required_manifest_path must not be whitespace-only")
 		}
 		var pathErr error
 		manifestAbs, _, pathErr = resolveConfinedRepoPath(s.cfg.RepoRoot, args.RequiredManifestPath, true)
@@ -542,8 +899,8 @@ func (s *Server) handleVerifyStep(ctx context.Context, raw json.RawMessage) (any
 		Policy:               pol,
 		PlanPath:             planAbs,
 		StepID:               strings.TrimSpace(args.StepID),
-		BaseRef:              strings.TrimSpace(args.Base),
-		HeadRef:              strings.TrimSpace(args.Head),
+		BaseRef:              baseRef,
+		HeadRef:              headRef,
 		Targets:              args.Targets,
 		Rules:                rules,
 		NoExec:               noExec,
@@ -563,7 +920,7 @@ func (s *Server) handleReceiptVerify(ctx context.Context, raw json.RawMessage) (
 		return nil, err
 	}
 	if strings.TrimSpace(args.ReceiptPath) == "" {
-		return nil, errors.New("receipt_path is required")
+		return nil, newToolError(errCodeInvalidArgument, "receipt_path is required")
 	}
 	receiptAbs, _, err := resolveConfinedRepoPath(s.cfg.RepoRoot, args.ReceiptPath, true)
 	if err != nil {
@@ -572,7 +929,7 @@ func (s *Server) handleReceiptVerify(ctx context.Context, raw json.RawMessage) (
 	manifestAbs := ""
 	if args.RequiredManifestPath != "" {
 		if strings.TrimSpace(args.RequiredManifestPath) == "" {
-			return nil, errors.New("required_manifest_path must not be whitespace-only")
+			return nil, newToolError(errCodeInvalidArgument, "required_manifest_path must not be whitespace-only")
 		}
 		var pathErr error
 		manifestAbs, _, pathErr = resolveConfinedRepoPath(s.cfg.RepoRoot, args.RequiredManifestPath, true)
@@ -590,6 +947,12 @@ func (s *Server) handleReceiptVerify(ctx context.Context, raw json.RawMessage) (
 	if err != nil {
 		return nil, err
 	}
+	// Canonical receipt status values compared directly to honor the .golangci.yml
+	// mcp-boundary depguard allowlist without importing internal/receipt.
+	baselineValid := res.Integrity == "valid" &&
+		res.GitBinding != "invalid" &&
+		res.Replay != "mismatch" &&
+		len(res.SpecDrift) == 0
 	out := map[string]any{
 		"receipt_id":         res.ReceiptID,
 		"provenance_class":   res.ProvenanceClass,
@@ -600,8 +963,9 @@ func (s *Server) handleReceiptVerify(ctx context.Context, raw json.RawMessage) (
 		"scope_completeness": res.ScopeCompleteness,
 		"trusted_producer":   res.TrustedProducer,
 		"change_accepted":    res.ChangeAccepted,
+		"valid":              baselineValid,
 		"require_verified":   args.RequireVerified,
-		"satisfied":          !args.RequireVerified || res.ChangeAccepted,
+		"satisfied":          baselineValid && (!args.RequireVerified || res.ChangeAccepted),
 	}
 	if res.FreshnessWarning != "" {
 		out["freshness_warning"] = res.FreshnessWarning
@@ -638,7 +1002,7 @@ func (s *Server) handleProbe(ctx context.Context, raw json.RawMessage) (any, err
 	if strings.TrimSpace(args.Vantage) != "" {
 		vantage = probe.Vantage(strings.ToLower(strings.TrimSpace(args.Vantage)))
 		if !vantage.IsValid() {
-			return nil, fmt.Errorf("invalid vantage %q (valid: external, internal)", args.Vantage)
+			return nil, newToolErrorf(errCodeInvalidArgument, "invalid vantage %q (valid: external, internal)", args.Vantage)
 		}
 	}
 	if discoverOnly {
@@ -652,13 +1016,16 @@ func (s *Server) handleProbe(ctx context.Context, raw json.RawMessage) (any, err
 			"discovered":    discovered,
 		}, nil
 	}
+	if !s.cfg.AllowExec && !s.cfg.AllowProbe {
+		return nil, newToolError(errCodeNetworkDisabled, "live network probing is disabled in passive MCP mode; pass --allow-probe or --allow-exec")
+	}
 	var targets []probe.Target
 	var discovered []probe.DiscoveredTarget
 	if len(args.Targets) > 0 {
 		for _, rawT := range args.Targets {
 			t, tErr := probe.ParseTarget(rawT)
 			if tErr != nil {
-				return nil, tErr
+				return nil, newToolError(errCodeInvalidArgument, tErr.Error())
 			}
 			targets = append(targets, t)
 		}
@@ -673,11 +1040,12 @@ func (s *Server) handleProbe(ctx context.Context, raw json.RawMessage) (any, err
 		}
 	}
 	return probe.Run(ctx, targets, probe.Options{
-		Name:        filepath.Base(s.cfg.RepoRoot),
-		Timeout:     5 * time.Second,
-		Concurrency: 4,
-		Vantage:     vantage,
-		Discovered:  discovered,
+		Name:                filepath.Base(s.cfg.RepoRoot),
+		Timeout:             5 * time.Second,
+		Concurrency:         4,
+		Vantage:             vantage,
+		Discovered:          discovered,
+		EnforceExternalSSRF: true,
 	}, pol)
 }
 

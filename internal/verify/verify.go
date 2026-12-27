@@ -99,6 +99,12 @@ type ProbeTLSOptions struct {
 	// CheckCleartextFallback enables bounded HTTP cleartext detection after a TLS
 	// handshake failure. Defaults to false so PQC-only probes preserve wire behavior.
 	CheckCleartextFallback bool
+	// SSRFPolicy optionally tightens DNS-resolved dial restrictions (e.g. blocking
+	// loopback, RFC 1918/ULA private IPs, CGNAT, and well-known NAT64 (64:ff9b::/96)
+	// for external/MCP probes). Cloud IMDS (including 100.100.100.200 and NAT64-embedded
+	// IMDS), link-local, multicast, unspecified, 64:ff9b:1::/48, and reserved SSRF
+	// prefixes are always blocked regardless of zero-value SSRFPolicy.
+	SSRFPolicy SSRFPolicy
 }
 
 // ProbeTLS performs a native Go TLS 1.3 handshake against host:port using hybrid ML-KEM,
@@ -156,7 +162,7 @@ func ProbeTLSWithOptions(ctx context.Context, target string, opts ProbeTLSOption
 	// Pass the parent ctx to net.Dialer so per-target SYN timeouts surface as net i/o timeouts
 	// rather than context.DeadlineExceeded while still honoring parent context cancellation/deadlines.
 	dialDeadlineFromParent := deadlineFromParentCtx(ctx, opts.Timeout)
-	tcpConn, err := (&net.Dialer{Timeout: opts.Timeout}).DialContext(ctx, "tcp", target)
+	tcpConn, err := DialGuarded(ctx, &net.Dialer{Timeout: opts.Timeout}, "tcp", target, opts.SSRFPolicy)
 	if err != nil {
 		interrupted, _ := parentCtxInterrupted(ctx, err, dialDeadlineFromParent)
 		return TLSProbeResult{
@@ -182,7 +188,7 @@ func ProbeTLSWithOptions(ctx context.Context, target string, opts ProbeTLSOption
 				cleartextDialAddr = remoteAddr
 			}
 			var cleartextInterrupted bool
-			cleartext, cleartextInterrupted = detectCleartextAfterTLSFailure(ctx, cleartextDialAddr, host, opts.Timeout, hsErr, flight.ServerFlightBytes)
+			cleartext, cleartextInterrupted = detectCleartextAfterTLSFailure(ctx, cleartextDialAddr, host, opts.Timeout, opts.SSRFPolicy, hsErr, flight.ServerFlightBytes)
 			if cleartextInterrupted && !cleartext {
 				probeIncomplete = true
 			}
@@ -266,17 +272,19 @@ func ProbeTLSWithOptions(ctx context.Context, target string, opts ProbeTLSOption
 		}
 	}
 
-	classicDeadlineFromParent := deadlineFromParentCtx(ctx, opts.Timeout)
-	classicDialer := &tls.Dialer{
-		NetDialer: &net.Dialer{Timeout: opts.Timeout},
-		Config: &tls.Config{
-			ServerName:         host,
-			InsecureSkipVerify: opts.InsecureSkipVerify,                  //nolint:gosec // probe mode for internal or self-signed staging endpoints
-			MinVersion:         tls.VersionTLS12,                         // latis-exempt: probe must connect to legacy TLS 1.2 endpoints to diagnose them
-			CurvePreferences:   []tls.CurveID{tls.X25519, tls.CurveP256}, // latis-exempt: intentional classical-only fallback probe
-		},
+	secondaryAddr := target
+	if remoteAddr != "" {
+		secondaryAddr = remoteAddr
 	}
-	if c2, err2 := classicDialer.DialContext(ctx, "tcp", target); err2 == nil {
+
+	classicDeadlineFromParent := deadlineFromParentCtx(ctx, opts.Timeout)
+	classicCfg := &tls.Config{
+		ServerName:         host,
+		InsecureSkipVerify: opts.InsecureSkipVerify,                  //nolint:gosec // probe mode for internal or self-signed staging endpoints
+		MinVersion:         tls.VersionTLS12,                         // latis-exempt: probe must connect to legacy TLS 1.2 endpoints to diagnose them
+		CurvePreferences:   []tls.CurveID{tls.X25519, tls.CurveP256}, // latis-exempt: intentional classical-only fallback probe
+	}
+	if c2, err2 := dialGuardedTLS(ctx, secondaryAddr, opts.Timeout, opts.SSRFPolicy, classicCfg); err2 == nil {
 		res.ClassicalFallback = true
 		_ = c2.Close()
 	} else if interrupted, errMsg := parentCtxInterrupted(ctx, err2, classicDeadlineFromParent); interrupted {
@@ -286,17 +294,14 @@ func ProbeTLSWithOptions(ctx context.Context, target string, opts ProbeTLSOption
 	}
 
 	tls12DeadlineFromParent := deadlineFromParentCtx(ctx, opts.Timeout)
-	tls12Dialer := &tls.Dialer{
-		NetDialer: &net.Dialer{Timeout: opts.Timeout},
-		Config: &tls.Config{
-			ServerName:         host,
-			InsecureSkipVerify: opts.InsecureSkipVerify, //nolint:gosec // probe mode for internal or self-signed staging endpoints
-			MinVersion:         tls.VersionTLS12,        // latis-exempt: intentional TLS 1.2 downgrade probe
-			MaxVersion:         tls.VersionTLS12,        // latis-exempt: intentional TLS 1.2 downgrade probe
-		},
+	tls12Cfg := &tls.Config{
+		ServerName:         host,
+		InsecureSkipVerify: opts.InsecureSkipVerify, //nolint:gosec // probe mode for internal or self-signed staging endpoints
+		MinVersion:         tls.VersionTLS12,        // latis-exempt: intentional TLS 1.2 downgrade probe
+		MaxVersion:         tls.VersionTLS12,        // latis-exempt: intentional TLS 1.2 downgrade probe
 	}
-	if c3, err3 := tls12Dialer.DialContext(ctx, "tcp", target); err3 == nil {
-		if tc, ok := c3.(*tls.Conn); ok && tc.ConnectionState().Version == tls.VersionTLS12 {
+	if c3, err3 := dialGuardedTLS(ctx, secondaryAddr, opts.Timeout, opts.SSRFPolicy, tls12Cfg); err3 == nil {
+		if c3.ConnectionState().Version == tls.VersionTLS12 {
 			res.TLS12DowngradeAllowed = true
 		}
 		_ = c3.Close()
@@ -307,6 +312,25 @@ func ProbeTLSWithOptions(ctx context.Context, target string, opts ProbeTLSOption
 	}
 
 	return res
+}
+
+func dialGuardedTLS(ctx context.Context, dialAddr string, timeout time.Duration, ssrfPolicy SSRFPolicy, cfg *tls.Config) (*tls.Conn, error) {
+	hsCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		hsCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	tcpConn, err := DialGuarded(ctx, &net.Dialer{Timeout: timeout}, "tcp", dialAddr, ssrfPolicy)
+	if err != nil {
+		return nil, err
+	}
+	tlsConn := tls.Client(tcpConn, cfg)
+	if hsErr := tlsConn.HandshakeContext(hsCtx); hsErr != nil {
+		_ = tlsConn.Close()
+		return nil, hsErr
+	}
+	return tlsConn, nil
 }
 
 // LoopbackSelfTest spins up ephemeral native Go TLS 1.3 listeners and proves both
@@ -525,13 +549,13 @@ func parentCtxInterrupted(ctx context.Context, err error, fromParentDeadline boo
 	return false, ""
 }
 
-func detectCleartextAfterTLSFailure(ctx context.Context, target, host string, timeout time.Duration, hsErr error, serverBytes int) (cleartext bool, ctxInterrupted bool) {
+func detectCleartextAfterTLSFailure(ctx context.Context, target, host string, timeout time.Duration, ssrfPolicy SSRFPolicy, hsErr error, serverBytes int) (cleartext bool, ctxInterrupted bool) {
 	var recErr tls.RecordHeaderError
 	if errors.As(hsErr, &recErr) {
 		if hasCleartextHTTPPrefix(recErr.RecordHeader[:]) {
 			return true, false
 		}
-		return probeCleartextHTTP(ctx, target, host, timeout)
+		return probeCleartextHTTP(ctx, target, host, timeout, ssrfPolicy)
 	}
 
 	// If the peer already sent bytes and crypto/tls did not report a RecordHeaderError,
@@ -552,7 +576,7 @@ func detectCleartextAfterTLSFailure(ctx context.Context, target, host string, ti
 		if ctx.Err() != nil {
 			return false, true
 		}
-		return probeCleartextHTTP(ctx, target, host, timeout)
+		return probeCleartextHTTP(ctx, target, host, timeout, ssrfPolicy)
 	}
 	return false, false
 }
@@ -588,7 +612,7 @@ func normalizeTLSTarget(raw string) (string, string) {
 	return target, ""
 }
 
-func probeCleartextHTTP(ctx context.Context, target, host string, timeout time.Duration) (cleartext bool, ctxInterrupted bool) {
+func probeCleartextHTTP(ctx context.Context, target, host string, timeout time.Duration, ssrfPolicy SSRFPolicy) (cleartext bool, ctxInterrupted bool) {
 	if ctx.Err() != nil {
 		return false, true
 	}
@@ -598,7 +622,7 @@ func probeCleartextHTTP(ctx context.Context, target, host string, timeout time.D
 	// dial timeouts surface as net i/o timeouts while parent ctx cancellation/deadlines
 	// surface directly as context errors.
 	dialDeadlineFromParent := deadlineFromParentCtx(ctx, probeTimeout)
-	conn, err := (&net.Dialer{Timeout: probeTimeout}).DialContext(ctx, "tcp", target)
+	conn, err := DialGuarded(ctx, &net.Dialer{Timeout: probeTimeout}, "tcp", target, ssrfPolicy)
 	if err != nil {
 		interrupted, _ := parentCtxInterrupted(ctx, err, dialDeadlineFromParent)
 		return false, interrupted

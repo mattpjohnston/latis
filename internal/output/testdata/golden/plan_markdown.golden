@@ -73,7 +73,7 @@ Action required: 5 steps (6 actionable findings)
     - Finding: X.509 certificate uses RSA-2048 (< 3072-bit stopgap minimum)
 - Verify:
   - `latis diff . --range pqc/w1-runtime-floors..HEAD --fail-on-compat`
-  - `latis scan . --fail-on-error`
+  - `latis verify-step . --step w3-repo-certs --base pqc/w1-runtime-floors --head HEAD`
 
 ## Wave 3: Migrate classical asymmetric application cryptography (`w3-app-asym`)
 
@@ -87,4 +87,4 @@ Action required: 5 steps (6 actionable findings)
     - Next: Migrate to ML-DSA-65 or an approved P-384/RSA-3072 stopgap.
 - Verify:
   - `latis diff . --range pqc/w1-runtime-floors..HEAD --fail-on-compat`
-  - `latis scan . --fail-on-error`
+  - `latis verify-step . --step w3-app-asym --base pqc/w1-runtime-floors --head HEAD`

@@ -613,18 +613,18 @@ func RenderVerifyStepMarkdown(r *VerifyStepReport) string {
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Latis Step Verification: %s (%d passed, %d failed, %d pending)\n\n",
-		r.Verdict, passed, failed, pending)
+		model.SanitizeDisplayText(string(r.Verdict)), passed, failed, pending)
 	if r.Repo != "" {
-		fmt.Fprintf(&b, "- Target: %s\n", mdCodeSpan(r.Repo))
+		fmt.Fprintf(&b, "- Target: %s\n", safeVerifySpan(r.Repo))
 	}
 	if r.StepID != "" {
-		fmt.Fprintf(&b, "- Step: %s\n", mdCodeSpan(r.StepID))
+		fmt.Fprintf(&b, "- Step: %s\n", safeVerifySpan(r.StepID))
 	}
-	fmt.Fprintf(&b, "- Schema: %s\n", mdCodeSpan(r.SchemaVersion))
-	fmt.Fprintf(&b, "- Execution mode: %s\n", mdCodeSpan(r.ExecutionMode))
-	fmt.Fprintf(&b, "- Policy / Pack: %s / %s\n", mdCodeSpan(r.Policy), mdCodeSpan(string(r.Pack)))
-	fmt.Fprintf(&b, "- Base: %s (%s)\n", mdCodeSpan(r.BaseRef), mdCodeSpan(r.BaseSHA))
-	fmt.Fprintf(&b, "- Head: %s (%s, tree %s)\n", mdCodeSpan(r.HeadRef), mdCodeSpan(r.HeadCommitSHA), mdCodeSpan(r.HeadTreeSHA))
+	fmt.Fprintf(&b, "- Schema: %s\n", safeVerifySpan(r.SchemaVersion))
+	fmt.Fprintf(&b, "- Execution mode: %s\n", safeVerifySpan(r.ExecutionMode))
+	fmt.Fprintf(&b, "- Policy / Pack: %s / %s\n", safeVerifySpan(r.Policy), safeVerifySpan(string(r.Pack)))
+	fmt.Fprintf(&b, "- Base: %s (%s)\n", safeVerifySpan(r.BaseRef), safeVerifySpan(r.BaseSHA))
+	fmt.Fprintf(&b, "- Head: %s (%s, tree %s)\n", safeVerifySpan(r.HeadRef), safeVerifySpan(r.HeadCommitSHA), safeVerifySpan(r.HeadTreeSHA))
 	if r.ScopeOverridden {
 		fmt.Fprintf(&b, "- Scope overridden: approved %s, effective %s\n",
 			formatMDCodeList(r.ApprovedTargets), formatMDCodeList(r.EffectiveTargets))
@@ -632,7 +632,7 @@ func RenderVerifyStepMarkdown(r *VerifyStepReport) string {
 	fmt.Fprintf(&b, "- Changed files: %d\n", len(r.ChangedFiles))
 	const maxChangedFiles = 10
 	for i := range min(len(r.ChangedFiles), maxChangedFiles) {
-		fmt.Fprintf(&b, "  - %s\n", mdCodeSpan(r.ChangedFiles[i]))
+		fmt.Fprintf(&b, "  - %s\n", safeVerifySpan(r.ChangedFiles[i]))
 	}
 	if len(r.ChangedFiles) > maxChangedFiles {
 		fmt.Fprintf(&b, "  - ... and %d more file(s)\n", len(r.ChangedFiles)-maxChangedFiles)
@@ -648,14 +648,14 @@ func RenderVerifyStepMarkdown(r *VerifyStepReport) string {
 		}
 		codeCell := "-"
 		if code != "" {
-			codeCell = mdTableCodeSpan(code)
+			codeCell = mdTableCodeSpan(model.SanitizeDisplayText(code))
 		}
 		methodCell := "-"
 		if chk.EvidenceMethod != "" {
-			methodCell = mdTableCodeSpan(string(chk.EvidenceMethod))
+			methodCell = mdTableCodeSpan(model.SanitizeDisplayText(string(chk.EvidenceMethod)))
 		}
 		fmt.Fprintf(&b, "| %s | %s | %s | %s |\n",
-			mdTableCodeSpan(chk.Name), mdTableCodeSpan(string(chk.Outcome)), codeCell, methodCell)
+			mdTableCodeSpan(model.SanitizeDisplayText(chk.Name)), mdTableCodeSpan(model.SanitizeDisplayText(string(chk.Outcome))), codeCell, methodCell)
 	}
 
 	var detailChecks []CheckResult
@@ -673,20 +673,20 @@ func RenderVerifyStepMarkdown(r *VerifyStepReport) string {
 				code = string(chk.ReasonCode)
 			}
 			var meta []string
-			meta = append(meta, mdCodeSpan(string(chk.Outcome)))
+			meta = append(meta, safeVerifySpan(string(chk.Outcome)))
 			if code != "" {
-				meta = append(meta, "code "+mdCodeSpan(code))
+				meta = append(meta, "code "+safeVerifySpan(code))
 			}
 			if chk.EvidenceMethod != "" {
-				meta = append(meta, "method "+mdCodeSpan(string(chk.EvidenceMethod)))
+				meta = append(meta, "method "+safeVerifySpan(string(chk.EvidenceMethod)))
 			}
-			fmt.Fprintf(&b, "- **%s** (%s)\n", mdCodeSpan(chk.Name), strings.Join(meta, ", "))
+			fmt.Fprintf(&b, "- **%s** (%s)\n", safeVerifySpan(chk.Name), strings.Join(meta, ", "))
 			if chk.Command != "" {
-				fmt.Fprintf(&b, "  - Command: %s\n", mdCodeSpan(chk.Command))
+				fmt.Fprintf(&b, "  - Command: %s\n", safeVerifySpan(chk.Command))
 			}
-			detail := compactEvidenceLine(chk.Error, 240)
+			detail := safeVerifyCompact(chk.Error, 240)
 			if detail == "" {
-				detail = compactEvidenceLine(chk.Output, 240)
+				detail = safeVerifyCompact(chk.Output, 240)
 			}
 			if detail != "" {
 				fmt.Fprintf(&b, "  - Detail: %s\n", detail)
@@ -695,12 +695,12 @@ func RenderVerifyStepMarkdown(r *VerifyStepReport) string {
 				f := chk.Findings[i]
 				loc := formatFindingLocation(f.File, f.Line)
 				if f.Fingerprint != "" {
-					fmt.Fprintf(&b, "  - Finding: %s %s (%s): %s\n", mdCodeSpan(string(f.RuleID)), mdCodeSpan(loc), mdCodeSpan(string(f.Fingerprint)), compactEvidenceLine(f.Message, 180))
+					fmt.Fprintf(&b, "  - Finding: %s %s (%s): %s\n", safeVerifySpan(string(f.RuleID)), safeVerifySpan(loc), safeVerifySpan(string(f.Fingerprint)), safeVerifyCompact(f.Message, 180))
 				} else {
-					fmt.Fprintf(&b, "  - Finding: %s %s: %s\n", mdCodeSpan(string(f.RuleID)), mdCodeSpan(loc), compactEvidenceLine(f.Message, 180))
+					fmt.Fprintf(&b, "  - Finding: %s %s: %s\n", safeVerifySpan(string(f.RuleID)), safeVerifySpan(loc), safeVerifyCompact(f.Message, 180))
 				}
 				if f.Remediation != "" {
-					fmt.Fprintf(&b, "    - Next: %s\n", compactEvidenceLine(f.Remediation, 180))
+					fmt.Fprintf(&b, "    - Next: %s\n", safeVerifyCompact(f.Remediation, 180))
 				}
 			}
 			if len(chk.Findings) > maxFindings {
@@ -712,27 +712,27 @@ func RenderVerifyStepMarkdown(r *VerifyStepReport) string {
 	if r.Challenger != nil {
 		b.WriteString("\n## Challenger review\n\n")
 		if r.Challenger.Runner != "" {
-			fmt.Fprintf(&b, "- Runner: %s\n", mdCodeSpan(r.Challenger.Runner))
+			fmt.Fprintf(&b, "- Runner: %s\n", safeVerifySpan(r.Challenger.Runner))
 		}
 		if r.Challenger.Model != "" {
-			fmt.Fprintf(&b, "- Model: %s\n", mdCodeSpan(r.Challenger.Model))
+			fmt.Fprintf(&b, "- Model: %s\n", safeVerifySpan(r.Challenger.Model))
 		}
-		fmt.Fprintf(&b, "- Verdict: %s\n", mdCodeSpan(string(r.Challenger.Verdict)))
+		fmt.Fprintf(&b, "- Verdict: %s\n", safeVerifySpan(string(r.Challenger.Verdict)))
 		if r.Challenger.Summary != "" {
-			fmt.Fprintf(&b, "- Summary: %s\n", compactEvidenceLine(r.Challenger.Summary, 240))
+			fmt.Fprintf(&b, "- Summary: %s\n", safeVerifyCompact(r.Challenger.Summary, 240))
 		}
 		if r.Challenger.Error != "" {
-			fmt.Fprintf(&b, "- Error: %s\n", compactEvidenceLine(r.Challenger.Error, 240))
+			fmt.Fprintf(&b, "- Error: %s\n", safeVerifyCompact(r.Challenger.Error, 240))
 		}
 		for _, issue := range r.Challenger.Issues {
 			loc := formatFindingLocation(issue.File, issue.Line)
 			if loc != "" {
-				fmt.Fprintf(&b, "- %s: %s\n", mdCodeSpan(loc), compactEvidenceLine(issue.Issue, 200))
+				fmt.Fprintf(&b, "- %s: %s\n", safeVerifySpan(loc), safeVerifyCompact(issue.Issue, 200))
 			} else {
-				fmt.Fprintf(&b, "- %s\n", compactEvidenceLine(issue.Issue, 200))
+				fmt.Fprintf(&b, "- %s\n", safeVerifyCompact(issue.Issue, 200))
 			}
 			if issue.Evidence != "" {
-				fmt.Fprintf(&b, "  - Evidence: %s\n", compactEvidenceLine(issue.Evidence, 200))
+				fmt.Fprintf(&b, "  - Evidence: %s\n", safeVerifyCompact(issue.Evidence, 200))
 			}
 		}
 	}
@@ -743,13 +743,21 @@ func RenderVerifyStepMarkdown(r *VerifyStepReport) string {
 	return b.String()
 }
 
+func safeVerifySpan(s string) string {
+	return mdCodeSpan(model.SanitizeDisplayText(s))
+}
+
+func safeVerifyCompact(s string, maxLen int) string {
+	return compactEvidenceLine(s, maxLen)
+}
+
 func formatMDCodeList(items []string) string {
 	if len(items) == 0 {
 		return "none"
 	}
 	parts := make([]string, len(items))
 	for i, item := range items {
-		parts[i] = mdCodeSpan(item)
+		parts[i] = safeVerifySpan(item)
 	}
 	return strings.Join(parts, ", ")
 }

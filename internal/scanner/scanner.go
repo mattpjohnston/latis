@@ -18,6 +18,9 @@ import (
 	"github.com/mattpjohnston/latis/internal/policy"
 )
 
+// MaxFileBytes is the maximum regular file size read by static repository and diff scans.
+const MaxFileBytes = 2 * 1024 * 1024
+
 var (
 	skipDirs = map[string]bool{
 		".git": true, "node_modules": true, "vendor": true, ".venv": true,
@@ -104,7 +107,8 @@ func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy
 	defer func() { _ = root.Close() }()
 
 	files := map[string][]byte{}
-	sizeSkipped := 0
+	var sizeSkippedPaths []string
+	nonRegularSkipped := 0
 	walkErr := filepath.WalkDir(absRoot, func(walkPath string, d fs.DirEntry, inErr error) error {
 		if inErr != nil {
 			return inErr
@@ -116,6 +120,10 @@ func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy
 			return nil
 		}
 		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			nonRegularSkipped++
 			return nil
 		}
 		info, infoErr := d.Info()
@@ -130,8 +138,8 @@ func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy
 		if !ShouldScanPath(relSlash) {
 			return nil
 		}
-		if info.Size() > 2*1024*1024 {
-			sizeSkipped++
+		if info.Size() > MaxFileBytes {
+			sizeSkippedPaths = append(sizeSkippedPaths, relSlash)
 			return nil
 		}
 		data, readErr := root.ReadFile(rel)
@@ -147,10 +155,13 @@ func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy
 
 	if pol.IncludesPack(model.PackAgentSec) {
 		if dirInfo, dirErr := root.Lstat(".latis"); dirErr == nil && dirInfo.Mode()&os.ModeSymlink == 0 && dirInfo.IsDir() {
-			if info, statErr := root.Lstat(agentpolicy.DefaultRelPath); statErr == nil && info.Mode().IsRegular() {
-				if info.Size() > 2*1024*1024 {
-					sizeSkipped++
-				} else {
+			if info, statErr := root.Lstat(agentpolicy.DefaultRelPath); statErr == nil && info.Mode()&os.ModeSymlink == 0 {
+				switch {
+				case !info.Mode().IsRegular():
+					nonRegularSkipped++
+				case info.Size() > MaxFileBytes:
+					sizeSkippedPaths = append(sizeSkippedPaths, agentpolicy.DefaultRelPath)
+				default:
 					data, readErr := root.ReadFile(agentpolicy.DefaultRelPath)
 					if readErr != nil {
 						return nil, readErr
@@ -163,34 +174,37 @@ func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy
 
 	now := time.Now().UTC()
 	res, fileRecords := evaluateFilesWithAuditState(absRoot, files, pol, ledger, auditLedger, opts, now, NewRootSSHTree(absRoot))
-	res.SizeSkipped = sizeSkipped
+	res.SizeSkipped, res.SizeSkippedFiles = model.CapDisclosedPaths(sizeSkippedPaths)
+	res.NonRegularSkipped = nonRegularSkipped
 	res.CommitSHA = gitHeadSHA(ctx, absRoot)
 	policy.AssignOccurrenceIDs(res.CommitSHA, res.ActiveFindings)
 
 	if opts.SaveAuditState {
-		for rel := range auditLedger.Files {
-			if _, ok := files[rel]; !ok {
-				delete(auditLedger.Files, rel)
+		if _, updateErr := policy.UpdateAuditState(absRoot, func(latest *policy.AuditStateLedger) error {
+			for rel := range latest.Files {
+				if _, ok := files[rel]; !ok {
+					delete(latest.Files, rel)
+				}
 			}
-		}
-		for _, rec := range fileRecords {
-			if recErr := auditLedger.RecordFile(rec); recErr != nil {
-				return nil, recErr
+			for _, rec := range fileRecords {
+				if recErr := latest.RecordFile(rec); recErr != nil {
+					return recErr
+				}
 			}
-		}
-		staticFindings := make([]model.Finding, 0, len(res.ActiveFindings))
-		for _, f := range res.ActiveFindings {
-			if existing, ok := auditLedger.LookupFinding(f.Fingerprint); ok &&
-				(existing.EvidenceSource != model.EvidenceStatic || existing.Status != model.AuditNeedsValidation) {
-				continue
+			staticFindings := make([]model.Finding, 0, len(res.ActiveFindings))
+			for _, f := range res.ActiveFindings {
+				if existing, ok := latest.LookupFinding(f.Fingerprint); ok &&
+					(existing.EvidenceSource != model.EvidenceStatic || existing.Status != model.AuditNeedsValidation) {
+					continue
+				}
+				f.AuditStatus = ""
+				f.EvidenceSource = ""
+				staticFindings = append(staticFindings, f)
 			}
-			f.AuditStatus = ""
-			f.EvidenceSource = ""
-			staticFindings = append(staticFindings, f)
-		}
-		auditLedger.RecordFindings(staticFindings, pol.AuditScopeKey(), res.CommitSHA, now)
-		if saveErr := auditLedger.Save(absRoot); saveErr != nil {
-			return nil, saveErr
+			latest.RecordFindings(staticFindings, pol.AuditScopeKey(), res.CommitSHA, now)
+			return nil
+		}); updateErr != nil {
+			return nil, updateErr
 		}
 	}
 
@@ -210,6 +224,7 @@ type scannedFileMeta struct {
 	rawFindingCount     int
 	assetCount          int
 	hasCrossFileSignals bool
+	hasParseError       bool
 }
 
 func evaluateFilesWithAuditState(
@@ -229,12 +244,13 @@ func evaluateFilesWithAuditState(
 	sort.Strings(paths)
 
 	var (
-		certsInspected int
-		auditSkipped   int
-		postures       = make([]model.FilePosture, 0, len(paths))
-		assets         = []model.Asset{}
-		allFindings    = []model.Finding{}
-		scannedMeta    []scannedFileMeta
+		certsInspected  int
+		auditSkipped    int
+		postures        = make([]model.FilePosture, 0, len(paths))
+		assets          = []model.Asset{}
+		allFindings     = []model.Finding{}
+		parseErrorPaths []string
+		scannedMeta     []scannedFileMeta
 	)
 	if opts.SaveAuditState {
 		scannedMeta = make([]scannedFileMeta, 0, len(paths))
@@ -270,6 +286,9 @@ func evaluateFilesWithAuditState(
 		postures = append(postures, fp)
 		assets = append(assets, fileAssets...)
 		allFindings = append(allFindings, fp.Findings...)
+		if fp.HasParseError && (!isTestPath(rel) || pol.FlagTestFiles) {
+			parseErrorPaths = append(parseErrorPaths, rel)
+		}
 
 		if opts.SaveAuditState {
 			scannedMeta = append(scannedMeta, scannedFileMeta{
@@ -278,6 +297,7 @@ func evaluateFilesWithAuditState(
 				rawFindingCount:     len(fp.Findings),
 				assetCount:          len(fileAssets),
 				hasCrossFileSignals: fp.Needs != 0 || fp.Pins != 0 || fp.SSH.HasInclude || sshPath || hasHardeningCross,
+				hasParseError:       fp.HasParseError,
 			})
 		}
 	}
@@ -371,7 +391,7 @@ func evaluateFilesWithAuditState(
 				File:                m.rel,
 				ContentSHA256:       m.sha256,
 				Policy:              auditScope,
-				Clean:               m.rawFindingCount == 0 && activeCount == 0,
+				Clean:               m.rawFindingCount == 0 && activeCount == 0 && !m.hasParseError,
 				FindingCount:        activeCount,
 				AssetCount:          m.assetCount,
 				HasCrossFileSignals: m.hasCrossFileSignals,
@@ -397,6 +417,7 @@ func evaluateFilesWithAuditState(
 		}
 	}
 
+	parseErrors, parseErrorFiles := model.CapDisclosedPaths(parseErrorPaths)
 	return &model.ScanResult{
 		Repo:              repoLabel,
 		Policy:            policyName,
@@ -408,6 +429,8 @@ func evaluateFilesWithAuditState(
 		TestSuppressed:    testSuppressed,
 		FeedbackMuted:     feedbackMuted,
 		AuditSkipped:      auditSkipped,
+		ParseErrors:       parseErrors,
+		ParseErrorFiles:   parseErrorFiles,
 		Assets:            assets,
 		HardeningControls: hardeningControls,
 	}, fileRecords

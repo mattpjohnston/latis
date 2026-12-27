@@ -2,6 +2,9 @@ package migrate_test
 
 import (
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -277,6 +280,14 @@ func TestVerifyStepTruncationAndEscapingAndUTF8(t *testing.T) {
 				Error:          strings.Repeat("日", 250),
 				Findings:       findings,
 			},
+			{
+				Name:           "check-multiline",
+				Passed:         false,
+				Outcome:        model.OutcomeFailed,
+				FailureCode:    model.FailureFindingUnresolved,
+				EvidenceMethod: model.MethodDeterministicGitTree,
+				Output:         "FAIL a\n\tb\x1b[31m\n",
+			},
 		},
 	}
 
@@ -285,15 +296,171 @@ func TestVerifyStepTruncationAndEscapingAndUTF8(t *testing.T) {
 		t.Fatalf("verify-step markdown produced invalid UTF-8 after truncation")
 	}
 	for _, want := range []string{
-		"- Target: ``/repo/a`b c``",
-		"- ``dir/a`b|c d.conf``",
+		"- Target: ``/repo/a`b\\nc``",
+		"- ``dir/a`b|c\\nd.conf``",
 		"- ... and 2 more file(s)",
-		"| ``check`1\\|x y`` | `failed` | `finding_unresolved` | `deterministic_git_tree` |",
-		"- Command: ``cmd `arg` next``",
+		"| ``check`1\\|x\\ny`` | `failed` | `finding_unresolved` | `deterministic_git_tree` |",
+		"- Command: ``cmd `arg`\\nnext``",
+		`- Detail: FAIL a b\x1b[31m`,
 		"- ... and 2 more finding(s)",
 	} {
 		if !strings.Contains(md, want) {
 			t.Errorf("verify-step markdown missing %q:\n%s", want, md)
+		}
+	}
+}
+
+func TestVerifyStepNonDefaultPolicyDiffLabelAndANSIEscaping(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.name", "Test")
+	runGit("config", "user.email", "test@latis.sh")
+	runGit("config", "commit.gpgsign", "false")
+
+	sgPath := filepath.Join(dir, "sg.tf")
+	if err := os.WriteFile(sgPath, []byte(`resource "aws_security_group" "api" {
+  name = "api-sg"
+  ingress {
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "sg.tf")
+	runGit("commit", "-m", "base")
+
+	runGit("checkout", "-b", "fix")
+	if err := os.WriteFile(sgPath, []byte(`resource "aws_security_group" "api" {
+  name = "api-sg"
+  ingress {
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["10.0.0.0/8"]
+  }
+}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "sg.tf")
+	runGit("commit", "-m", "restrict ingress")
+
+	pol, err := policy.Default(string(policy.ProfileCNSA20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol.Pack = model.PackHardening
+
+	rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: dir,
+		Policy:   pol,
+		StepID:   "w1-harden-access",
+		BaseRef:  "main",
+		HeadRef:  "fix",
+		NoExec:   true,
+	})
+	if err != nil {
+		t.Fatalf("RunVerifyStep: %v", err)
+	}
+	if rep.Verdict != model.VerifyVerdictPassed {
+		t.Fatalf("expected Verdict=passed (step-scoped verify-step cmd skipped natively), got %s: %+v", rep.Verdict, rep.Checks)
+	}
+	sawDiff := false
+	for _, chk := range rep.Checks {
+		if chk.Name == "latis-diff" {
+			sawDiff = true
+			if !strings.Contains(chk.Command, "--policy cnsa-2.0") {
+				t.Fatalf("expected latis-diff command label to include --policy cnsa-2.0, got %q", chk.Command)
+			}
+		}
+	}
+	if !sawDiff {
+		t.Fatalf("expected latis-diff check in report: %+v", rep.Checks)
+	}
+
+	rep.Repo = "/repo/\x1b[2Jspoof"
+	md := migrate.RenderVerifyStepMarkdown(rep)
+	if strings.ContainsRune(md, '\x1b') || !strings.Contains(md, `/repo/\x1b[2Jspoof`) {
+		t.Fatalf("expected RenderVerifyStepMarkdown to visibly escape ESC, got:\n%s", md)
+	}
+}
+
+func TestMigrateRenderMarkdownEscapesANSIAndNewlines(t *testing.T) {
+	t.Parallel()
+	rep := &migrate.Report{
+		Repo:       "/repo/\x1b[2Jrepo\ninject",
+		Policy:     string(policy.ProfileNSAHybrid2026),
+		Pack:       model.PackPQC,
+		BaseBranch: "main\x1b[31m",
+		Runner:     "custom\x1b[0m",
+		Summary:    migrate.ReportSummary{Total: 1, Failed: 1},
+		Steps: []migrate.StepReport{
+			{
+				ID:            "w1-step\x1b[31m",
+				Wave:          1,
+				Branch:        "pqc/w1\x1b[31m",
+				BaseBranch:    "main",
+				Files:         []string{"nginx/\x1b[2Jsite.conf"},
+				Status:        migrate.StatusFailed,
+				PRURL:         "https://example.invalid/pr/1\x1b[32m\nFAKE",
+				SkipReason:    "skip\x1b[33m\nline",
+				PlateauReason: "plateau\x1b[35m\nline",
+				Attempts: []migrate.AttemptTrace{
+					{
+						Attempt:            1,
+						FailureFingerprint: "fp-\x1b[31m1",
+						AgentError:         "agent stderr\x1b[2J\x1b[H\nStatus: 1 verified",
+						FailureSummary:     "summary\x1b[31m\nfake",
+						Checks: []migrate.CheckResult{
+							{
+								Name:   "diff-\x1b[31mcheck",
+								Passed: false,
+								Error:  "check err\x1b[31m\nspoof",
+								Findings: []model.Finding{
+									{
+										Fingerprint: "latis-\x1b[31m1",
+										RuleID:      policy.RuleTLSKEX,
+										File:        "nginx/\x1b[31msite.conf",
+										Line:        3,
+										Message:     "weak curve\x1b[31m\nspoof",
+										Remediation: "fix\x1b[32m\nnow",
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	md := migrate.RenderMarkdown(rep)
+	if strings.ContainsRune(md, '\x1b') {
+		t.Fatalf("RenderMarkdown emitted raw ESC byte:\n%s", md)
+	}
+	for _, want := range []string{
+		`/repo/\x1b[2Jrepo\ninject`,
+		`agent stderr\x1b[2J\x1b[H Status: 1 verified`,
+		`check err\x1b[31m spoof`,
+		`plateau\x1b[35m\nline`,
+		`https://example.invalid/pr/1\x1b[32m\nFAKE`,
+		`weak curve\x1b[31m spoof`,
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("RenderMarkdown missing escaped sequence %q:\n%s", want, md)
 		}
 	}
 }

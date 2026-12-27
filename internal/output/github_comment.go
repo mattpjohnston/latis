@@ -53,11 +53,7 @@ func RenderPRMarkdown(res *model.DiffResult) string {
 	}
 
 	if decision == model.GateFail {
-		summary := fmt.Sprintf("%d %s", len(res.Regressions), pluralize(len(res.Regressions), "regression", "regressions"))
-		if len(res.CompatIssues) > 0 {
-			summary += fmt.Sprintf(", %d compatibility %s", len(res.CompatIssues), pluralize(len(res.CompatIssues), "warning", "warnings"))
-		}
-		fmt.Fprintf(&b, "### %s: FAIL (%s)\n\n", title, summary)
+		fmt.Fprintf(&b, "### %s: FAIL (%s)\n\n", title, formatDiffFailSummary(res))
 	} else {
 		fmt.Fprintf(&b, "### %s: PASS with %d runtime compatibility %s\n\n",
 			title, len(res.CompatIssues), pluralize(len(res.CompatIssues), "warning", "warnings"))
@@ -66,15 +62,27 @@ func RenderPRMarkdown(res *model.DiffResult) string {
 	writeDiffMarkdownMeta(&b, res)
 	b.WriteString("\n")
 
-	b.WriteString("|Kind|Rule|Location|Finding|\n")
-	b.WriteString("|:---|:---|:---|:---|\n")
-	for _, r := range res.Regressions {
-		writePRIndexRow(&b, "regression", r)
+	if res.SizeSkipped > 0 {
+		if len(res.SizeSkippedFiles) > 0 {
+			fmt.Fprintf(&b, "Coverage gap: %d changed %s exceeded the 2 MiB static scan limit (%s) and could not be verified.\n\n",
+				res.SizeSkipped, pluralize(res.SizeSkipped, "file", "files"), formatMDCappedPaths(res.SizeSkippedFiles, res.SizeSkipped))
+		} else {
+			fmt.Fprintf(&b, "Coverage gap: %d changed %s exceeded the 2 MiB static scan limit and could not be verified.\n\n",
+				res.SizeSkipped, pluralize(res.SizeSkipped, "file", "files"))
+		}
 	}
-	for _, c := range res.CompatIssues {
-		writePRIndexRow(&b, "compat", c)
+
+	if len(res.Regressions) > 0 || len(res.CompatIssues) > 0 {
+		b.WriteString("|Kind|Rule|Location|Finding|\n")
+		b.WriteString("|:---|:---|:---|:---|\n")
+		for _, r := range res.Regressions {
+			writePRIndexRow(&b, "regression", r)
+		}
+		for _, c := range res.CompatIssues {
+			writePRIndexRow(&b, "compat", c)
+		}
+		b.WriteString("\n")
 	}
-	b.WriteString("\n")
 
 	if len(res.Regressions) > 0 {
 		b.WriteString("#### Regressions\n\n")
@@ -92,67 +100,107 @@ func RenderPRMarkdown(res *model.DiffResult) string {
 		b.WriteString("\n")
 	}
 
-	fmt.Fprintf(&b, "_Plan remediation (run from a checkout of the compared head revision): %s._\n", mdCodeSpan(planCommandForContext(".", res.Policy, res.Pack, res.Range, false)))
-	b.WriteString("_Eligible waivers require the underlying scan finding fingerprint (not a `LATIS-GATE-*` regression fingerprint) in the base-branch `.latis/feedback.json` ledger via `latis feedback set --fingerprint <scan-fingerprint> --status false_positive --reason \"...\"`._\n")
+	if len(res.Regressions) > 0 || len(res.CompatIssues) > 0 {
+		fmt.Fprintf(&b, "_Plan remediation (run from a checkout of the compared head revision): %s._\n", safePRSpan(planCommandForContext(".", res.Policy, res.Pack, res.Range, false)))
+		b.WriteString("_Eligible waivers require the underlying scan finding fingerprint (not a `LATIS-GATE-*` regression fingerprint) in the base-branch `.latis/feedback.json` ledger via `latis feedback set --fingerprint <scan-fingerprint> --status false_positive --reason \"...\"`._\n")
+	}
 	return b.String()
 }
 
 func writeDiffMarkdownMeta(b *strings.Builder, res *model.DiffResult) {
 	if res.Repo != "" {
-		fmt.Fprintf(b, "- Target: %s\n", mdCodeSpan(res.Repo))
+		fmt.Fprintf(b, "- Target: %s\n", safePRSpan(res.Repo))
 	}
 	if res.Range != "" {
-		fmt.Fprintf(b, "- Range: %s\n", mdCodeSpan(res.Range))
+		fmt.Fprintf(b, "- Range: %s\n", safePRSpan(res.Range))
 	}
 	if res.BaseSHA != "" {
-		fmt.Fprintf(b, "- Base SHA: %s\n", mdCodeSpan(res.BaseSHA))
+		fmt.Fprintf(b, "- Base SHA: %s\n", safePRSpan(res.BaseSHA))
 	}
 	if res.HeadSHA != "" {
-		fmt.Fprintf(b, "- Head SHA: %s\n", mdCodeSpan(res.HeadSHA))
+		fmt.Fprintf(b, "- Head SHA: %s\n", safePRSpan(res.HeadSHA))
 	}
 	if res.Policy != "" {
-		fmt.Fprintf(b, "- Policy: %s\n", mdCodeSpan(res.Policy))
+		fmt.Fprintf(b, "- Policy: %s\n", safePRSpan(res.Policy))
 	}
 	if res.Pack == model.PackHardening || res.Pack == model.PackAgentSec || res.Pack == model.PackAll {
-		fmt.Fprintf(b, "- Pack: %s\n", mdCodeSpan(string(res.Pack)))
+		fmt.Fprintf(b, "- Pack: %s\n", safePRSpan(string(res.Pack)))
 	}
 	if len(res.ChangedFiles) > 0 {
 		fmt.Fprintf(b, "- Changed files: %d (%.1f ms)\n", len(res.ChangedFiles), res.ElapsedMS)
 	}
+	if res.SizeSkipped > 0 {
+		if len(res.SizeSkippedFiles) > 0 {
+			fmt.Fprintf(b, "- Skipped (>2 MiB): %d (%s)\n", res.SizeSkipped, formatMDCappedPaths(res.SizeSkippedFiles, res.SizeSkipped))
+		} else {
+			fmt.Fprintf(b, "- Skipped (>2 MiB): %d\n", res.SizeSkipped)
+		}
+	}
+	if res.ParseErrors > 0 {
+		if len(res.ParseErrorFiles) > 0 {
+			fmt.Fprintf(b, "- Parse errors: %d (%s)\n", res.ParseErrors, formatMDCappedPaths(res.ParseErrorFiles, res.ParseErrors))
+		} else {
+			fmt.Fprintf(b, "- Parse errors: %d\n", res.ParseErrors)
+		}
+	}
+}
+
+func formatMDCappedPaths(files []string, total int) string {
+	spans := make([]string, len(files))
+	for i, f := range files {
+		spans[i] = safePRSpan(f)
+	}
+	out := strings.Join(spans, ", ")
+	if total > len(files) {
+		out += fmt.Sprintf(", +%d more", total-len(files))
+	}
+	return out
+}
+
+func safePRLine(s string) string {
+	return normalizeMDLine(model.SanitizeDisplayText(s))
+}
+
+func safePRSpan(s string) string {
+	return mdCodeSpan(model.SanitizeDisplayText(s))
+}
+
+func safePRTableSpan(s string) string {
+	return mdTableCodeSpan(model.SanitizeDisplayText(s))
 }
 
 func writePRIndexRow(b *strings.Builder, kind string, f model.Finding) {
 	fpCell := "-"
 	if f.Fingerprint != "" {
-		fpCell = mdTableCodeSpan(string(f.Fingerprint))
+		fpCell = safePRTableSpan(string(f.Fingerprint))
 	}
 	fmt.Fprintf(b, "|%s|%s|%s|%s|\n",
 		kind,
-		mdTableCodeSpan(string(f.RuleID)),
-		mdTableCodeSpan(formatLocation(f.File, f.Line)),
+		safePRTableSpan(string(f.RuleID)),
+		safePRTableSpan(formatLocation(f.File, f.Line)),
 		fpCell)
 }
 
 func writePRFindingDetail(b *strings.Builder, f model.Finding) {
 	loc := formatLocation(f.File, f.Line)
 	if f.Fingerprint != "" {
-		fmt.Fprintf(b, "- **%s** %s (%s)\n", mdCodeSpan(string(f.RuleID)), mdCodeSpan(loc), mdCodeSpan(string(f.Fingerprint)))
+		fmt.Fprintf(b, "- **%s** %s (%s)\n", safePRSpan(string(f.RuleID)), safePRSpan(loc), safePRSpan(string(f.Fingerprint)))
 	} else {
-		fmt.Fprintf(b, "- **%s** %s\n", mdCodeSpan(string(f.RuleID)), mdCodeSpan(loc))
+		fmt.Fprintf(b, "- **%s** %s\n", safePRSpan(string(f.RuleID)), safePRSpan(loc))
 	}
 	if ev := formatEvidence(f.AuditStatus, f.EvidenceSource); ev != "" {
-		fmt.Fprintf(b, "  - Evidence: %s\n", normalizeMDLine(ev))
+		fmt.Fprintf(b, "  - Evidence: %s\n", safePRLine(ev))
 	}
 	if f.SourceFingerprint != "" {
 		if strings.Contains(f.Message, "inline hardening exemption") || strings.Contains(f.Message, "inline agent-security exemption") {
-			fmt.Fprintf(b, "  - Source fingerprint (remove inline exemption before waiving): %s\n", mdCodeSpan(string(f.SourceFingerprint)))
+			fmt.Fprintf(b, "  - Source fingerprint (remove inline exemption before waiving): %s\n", safePRSpan(string(f.SourceFingerprint)))
 		} else {
-			fmt.Fprintf(b, "  - Waiver fingerprint: %s\n", mdCodeSpan(string(f.SourceFingerprint)))
+			fmt.Fprintf(b, "  - Waiver fingerprint: %s\n", safePRSpan(string(f.SourceFingerprint)))
 		}
 	}
-	fmt.Fprintf(b, "  - Finding: %s\n", normalizeMDLine(f.Message))
+	fmt.Fprintf(b, "  - Finding: %s\n", safePRLine(f.Message))
 	if f.Remediation != "" {
-		fmt.Fprintf(b, "  - Next: %s\n", normalizeMDLine(f.Remediation))
+		fmt.Fprintf(b, "  - Next: %s\n", safePRLine(f.Remediation))
 	}
 }
 

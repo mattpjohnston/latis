@@ -10,12 +10,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
 	"github.com/mattpjohnston/latis/internal/probe"
+	"github.com/mattpjohnston/latis/internal/verify"
 )
 
 func TestParseJWKSAndOIDCTargets(t *testing.T) {
@@ -249,6 +251,51 @@ spec:
 	for i := range want {
 		if got[i] != want[i] {
 			t.Fatalf("discovered[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
+		}
+	}
+}
+
+func TestJWKSWithOptionsBlocksLoopbackAndIMDS(t *testing.T) {
+	t.Parallel()
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var hits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"keys":[{"kty":"AKP","kid":"pq-1","use":"sig","alg":"ML-DSA-65"}]}`))
+	}))
+	defer srv.Close()
+
+	loopTarget, err := probe.ParseTarget("jwks://" + strings.TrimPrefix(srv.URL, "https://") + "/jwks.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := probe.JWKSWithOptions(t.Context(), loopTarget, true, time.Second, pol, verify.SSRFPolicy{
+		BlockLoopback: true,
+		BlockPrivate:  true,
+	})
+	if res.TCPConnected || !strings.Contains(res.Error, "refusing connection to disallowed IP") {
+		t.Fatalf("expected BlockLoopback to refuse loopback JWKS target, got %+v", res)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 HTTP hits to loopback JWKS server, got %d", hits.Load())
+	}
+
+	for _, raw := range []string{
+		"jwks://169.254.169.254/keys",
+		"jwks://metadata.google.internal/keys",
+	} {
+		target, pErr := probe.ParseTarget(raw)
+		if pErr != nil {
+			t.Fatalf("ParseTarget(%q): %v", raw, pErr)
+		}
+		imdsRes := probe.JWKS(t.Context(), target, true, time.Second, pol)
+		if imdsRes.TCPConnected || !strings.Contains(imdsRes.Error, "refusing connection") {
+			t.Fatalf("expected IMDS JWKS target %q to be refused, got %+v", raw, imdsRes)
 		}
 	}
 }

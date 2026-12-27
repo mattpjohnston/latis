@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,141 @@ import (
 )
 
 const maxManifestBytes = 8 * 1024 * 1024
+
+var (
+	manifestTopKeys = map[string]bool{
+		"version":     true,
+		"name":        true,
+		"policy":      true,
+		"pack":        true,
+		"base_branch": true,
+		"repos":       true,
+	}
+	manifestRepoKeys = map[string]bool{
+		"id":          true,
+		"path":        true,
+		"base_branch": true,
+		"policy":      true,
+		"pack":        true,
+		"priority":    true,
+		"tags":        true,
+		"wave":        true,
+		"targets":     true,
+	}
+)
+
+func decodeManifestStrict(data []byte) (Manifest, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return Manifest{}, errors.New("fleet manifest must be a JSON object")
+	}
+
+	if err := validateManifestExactKeys(trimmed); err != nil {
+		return Manifest{}, err
+	}
+
+	var m Manifest
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&m); err != nil {
+		return Manifest{}, err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return Manifest{}, fmt.Errorf("trailing JSON data: %w", err)
+		}
+		return Manifest{}, errors.New("unexpected trailing JSON token")
+	}
+	return m, nil
+}
+
+func validateManifestExactKeys(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return errors.New("fleet manifest must be a JSON object")
+	}
+	seenTop := make(map[string]bool, len(manifestTopKeys))
+	for dec.More() {
+		keyTok, kErr := dec.Token()
+		if kErr != nil {
+			return kErr
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return fmt.Errorf("invalid manifest key type %T", keyTok)
+		}
+		if seenTop[key] {
+			return fmt.Errorf("duplicate manifest key %q", key)
+		}
+		if !manifestTopKeys[key] {
+			return fmt.Errorf("unknown manifest key %q", key)
+		}
+		seenTop[key] = true
+		var raw json.RawMessage
+		if vErr := dec.Decode(&raw); vErr != nil {
+			return vErr
+		}
+		if key == "repos" {
+			if rErr := validateManifestReposKeys(raw); rErr != nil {
+				return rErr
+			}
+		}
+	}
+	_, err = dec.Token()
+	return err
+}
+
+func validateManifestReposKeys(raw json.RawMessage) error {
+	trimmed := bytes.TrimSpace(raw)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(trimmed, &items); err != nil {
+		return err
+	}
+	for idx, item := range items {
+		dec := json.NewDecoder(bytes.NewReader(item))
+		tok, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("repos[%d]: %w", idx, err)
+		}
+		if d, ok := tok.(json.Delim); !ok || d != '{' {
+			return fmt.Errorf("repos[%d]: expected JSON object", idx)
+		}
+		seen := make(map[string]bool, len(manifestRepoKeys))
+		for dec.More() {
+			keyTok, kErr := dec.Token()
+			if kErr != nil {
+				return fmt.Errorf("repos[%d]: %w", idx, kErr)
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return fmt.Errorf("repos[%d]: invalid key type %T", idx, keyTok)
+			}
+			if seen[key] {
+				return fmt.Errorf("repos[%d]: duplicate key %q", idx, key)
+			}
+			if !manifestRepoKeys[key] {
+				return fmt.Errorf("repos[%d]: unknown key %q", idx, key)
+			}
+			seen[key] = true
+			var skip json.RawMessage
+			if vErr := dec.Decode(&skip); vErr != nil {
+				return fmt.Errorf("repos[%d].%s: %w", idx, key, vErr)
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return fmt.Errorf("repos[%d]: %w", idx, err)
+		}
+	}
+	return nil
+}
 
 // LoadManifest reads and validates a JSON fleet manifest from path.
 // It checks regular-file mode before opening (avoiding FIFO hangs) and verifies os.SameFile.
@@ -51,8 +187,8 @@ func LoadManifest(manifestPath string) (*Manifest, error) {
 		return nil, fmt.Errorf("fleet manifest %s exceeds maximum allowed size (%d bytes)", manifestPath, maxManifestBytes)
 	}
 
-	var m Manifest
-	if err := json.Unmarshal(data, &m); err != nil {
+	m, err := decodeManifestStrict(data)
+	if err != nil {
 		return nil, fmt.Errorf("parse fleet manifest %s: %w", manifestPath, err)
 	}
 	if m.Version == "" {
@@ -61,11 +197,17 @@ func LoadManifest(manifestPath string) (*Manifest, error) {
 		return nil, fmt.Errorf("unsupported fleet manifest version %q (supported: %q)", m.Version, ManifestVersion)
 	}
 	if m.Policy != "" {
+		if strings.TrimSpace(m.Policy) == "" {
+			return nil, fmt.Errorf("manifest policy %q must not be whitespace-only", m.Policy)
+		}
 		if _, err := policy.Default(m.Policy); err != nil {
 			return nil, fmt.Errorf("manifest policy: %w", err)
 		}
 	}
 	if m.Pack != "" {
+		if strings.TrimSpace(string(m.Pack)) == "" {
+			return nil, fmt.Errorf("manifest pack %q must not be whitespace-only", m.Pack)
+		}
 		parsedPack, err := policy.ParsePack(string(m.Pack))
 		if err != nil {
 			return nil, fmt.Errorf("manifest pack: %w", err)
@@ -104,11 +246,17 @@ func LoadManifest(manifestPath string) (*Manifest, error) {
 			return nil, fmt.Errorf("manifest repo %q: invalid wave %d (valid: 0..3)", rt.ID, rt.Wave)
 		}
 		if rt.Policy != "" {
+			if strings.TrimSpace(rt.Policy) == "" {
+				return nil, fmt.Errorf("manifest repo %q policy %q must not be whitespace-only", rt.ID, rt.Policy)
+			}
 			if _, err := policy.Default(rt.Policy); err != nil {
 				return nil, fmt.Errorf("manifest repo %q policy: %w", rt.ID, err)
 			}
 		}
 		if rt.Pack != "" {
+			if strings.TrimSpace(string(rt.Pack)) == "" {
+				return nil, fmt.Errorf("manifest repo %q pack %q must not be whitespace-only", rt.ID, rt.Pack)
+			}
 			parsedPack, err := policy.ParsePack(string(rt.Pack))
 			if err != nil {
 				return nil, fmt.Errorf("manifest repo %q pack: %w", rt.ID, err)

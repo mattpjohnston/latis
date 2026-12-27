@@ -346,37 +346,41 @@ func RenderVerifyText(res *VerifyResult) string {
 	fmt.Fprintf(&b, "Change accepted:    %s\n", acceptedText)
 	if !res.ChangeAccepted {
 		if limiting := primaryLimitingReason(res); limiting != "" {
-			fmt.Fprintf(&b, "Limiting reason:    %s\n", limiting)
+			fmt.Fprintf(&b, "Limiting reason:    %s\n", model.SanitizeDisplayText(limiting))
 		}
 	}
-	fmt.Fprintf(&b, "Integrity:          %s\n", res.Integrity)
-	fmt.Fprintf(&b, "Git binding:        %s\n", res.GitBinding)
-	fmt.Fprintf(&b, "Replay:             %s\n", res.Replay)
-	fmt.Fprintf(&b, "Scope completeness: %s\n", res.ScopeCompleteness)
-	fmt.Fprintf(&b, "Trusted producer:   %s\n", res.TrustedProducer)
+	fmt.Fprintf(&b, "Integrity:          %s\n", model.SanitizeDisplayText(string(res.Integrity)))
+	fmt.Fprintf(&b, "Git binding:        %s\n", model.SanitizeDisplayText(string(res.GitBinding)))
+	fmt.Fprintf(&b, "Replay:             %s\n", model.SanitizeDisplayText(string(res.Replay)))
+	fmt.Fprintf(&b, "Scope completeness: %s\n", model.SanitizeDisplayText(string(res.ScopeCompleteness)))
+	fmt.Fprintf(&b, "Trusted producer:   %s\n", model.SanitizeDisplayText(string(res.TrustedProducer)))
 
 	if res.FreshnessWarning != "" {
-		fmt.Fprintf(&b, "Freshness warning:  %s\n", res.FreshnessWarning)
+		fmt.Fprintf(&b, "Freshness warning:  %s\n", model.SanitizeDisplayText(res.FreshnessWarning))
 	}
 	if len(res.SpecDrift) > 0 {
 		b.WriteString("Spec drift:\n")
 		for _, v := range res.SpecDrift {
+			kind := model.SanitizeDisplayText(v.Kind)
+			path := model.SanitizeDisplayText(v.Path)
+			id := model.SanitizeDisplayText(v.ID)
+			detail := model.SanitizeDisplayText(v.Detail)
 			switch {
 			case v.Path != "" && v.ID != "":
-				fmt.Fprintf(&b, "  - %s [%s %s]: %s\n", v.Kind, v.Path, v.ID, v.Detail)
+				fmt.Fprintf(&b, "  - %s [%s %s]: %s\n", kind, path, id, detail)
 			case v.Path != "":
-				fmt.Fprintf(&b, "  - %s [%s]: %s\n", v.Kind, v.Path, v.Detail)
+				fmt.Fprintf(&b, "  - %s [%s]: %s\n", kind, path, detail)
 			case v.ID != "":
-				fmt.Fprintf(&b, "  - %s [%s]: %s\n", v.Kind, v.ID, v.Detail)
+				fmt.Fprintf(&b, "  - %s [%s]: %s\n", kind, id, detail)
 			default:
-				fmt.Fprintf(&b, "  - %s: %s\n", v.Kind, v.Detail)
+				fmt.Fprintf(&b, "  - %s: %s\n", kind, detail)
 			}
 		}
 	}
 	if len(res.Reasons) > 0 {
 		b.WriteString("Reasons:\n")
 		for _, reason := range res.Reasons {
-			fmt.Fprintf(&b, "  - %s\n", reason)
+			fmt.Fprintf(&b, "  - %s\n", model.SanitizeDisplayText(reason))
 		}
 	}
 	return b.String()

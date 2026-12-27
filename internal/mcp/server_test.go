@@ -3,10 +3,14 @@ package mcp_test
 import (
 	"bytes"
 	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/mattpjohnston/latis/internal/mcp"
@@ -852,5 +856,499 @@ func TestMCPAgentSecScanAndDiff(t *testing.T) {
 	expandPolDiff, _ := diffExpand["agent_policy_diff"].(map[string]any)
 	if expandPolDiff["outcome"] != "disproven" || expandPolDiff["counterexample"] == nil {
 		t.Fatalf("expected expanded agent_policy_diff outcome=disproven with counterexample, got %+v", diffExpand["agent_policy_diff"])
+	}
+}
+
+func TestMCPReceiptVerifyValidAndSatisfiedSemantics(t *testing.T) {
+	repoDir, _ := initMCPRepo(t)
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Latis Test",
+			"GIT_AUTHOR_EMAIL=test@latis.invalid",
+			"GIT_COMMITTER_NAME=Latis Test",
+			"GIT_COMMITTER_EMAIL=test@latis.invalid",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	writeRepo := func(rel, body string) {
+		t.Helper()
+		full := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol.Pack = model.PackHardening
+
+	// 1. Valid canonical receipt for main..fix.
+	validPath := filepath.Join(repoDir, ".latis", "valid.receipt.json")
+	if _, vErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:     repoDir,
+		Policy:       pol,
+		BaseRef:      "main",
+		HeadRef:      "fix",
+		Targets:      []string{"nginx.conf"},
+		Rules:        []model.RuleID{policy.RuleHardeningWAF},
+		NoExec:       true,
+		ReceiptPath:  validPath,
+		LatisVersion: "0.4.0-test",
+	}); vErr != nil {
+		t.Fatalf("RunVerifyStep valid receipt: %v", vErr)
+	}
+
+	rawValid, err := os.ReadFile(validPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Tampered receipt (mutated policy without recomputing receipt_id).
+	tampered, err := receipt.ParseReceipt(rawValid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered.Policy = string(policy.ProfileCNSA20)
+	tamperedBytes, err := json.MarshalIndent(tampered, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRepo(".latis/tampered.receipt.json", string(tamperedBytes)+"\n")
+
+	// 3. Intact receipt with invalid git binding (forged commit SHA, recomputed receipt_id).
+	badGit, err := receipt.ParseReceipt(rawValid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badGit.HeadCommitSHA = strings.Repeat("a", 40)
+	badGit.ReceiptID = ""
+	badGit.Signature = nil
+	recomputedID, err := receipt.CanonicalDigest(badGit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badGit.ReceiptID = recomputedID
+	badGitBytes, err := json.MarshalIndent(badGit, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRepo(".latis/bad-git.receipt.json", string(badGitBytes)+"\n")
+
+	// 4. Intact receipt on a branch with spec drift when verified against protect-spec manifest.
+	runGit("checkout", "main")
+	writeRepo("formal/spec.smt2", "; baseline\n")
+	runGit("add", "formal/spec.smt2")
+	runGit("commit", "-m", "add formal spec")
+	runGit("checkout", "-b", "drift-branch")
+	writeRepo("nginx.conf", `http {
+  limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
+  server {
+    listen 80;
+    location / {
+      limit_req zone=api burst=20 nodelay;
+      proxy_pass http://127.0.0.1:8080;
+    }
+  }
+}
+`)
+	writeRepo("formal/spec.smt2", "; weakened\n")
+	runGit("add", "nginx.conf", "formal/spec.smt2")
+	runGit("commit", "-m", "weaken formal spec")
+	runGit("checkout", "fix")
+
+	driftReceiptPath := filepath.Join(repoDir, ".latis", "drift.receipt.json")
+	if _, dErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:     repoDir,
+		Policy:       pol,
+		BaseRef:      "main",
+		HeadRef:      "drift-branch",
+		Targets:      []string{"nginx.conf", "formal/spec.smt2"},
+		Rules:        []model.RuleID{policy.RuleHardeningWAF},
+		NoExec:       true,
+		ReceiptPath:  driftReceiptPath,
+		LatisVersion: "0.4.0-test",
+	}); dErr != nil {
+		t.Fatalf("RunVerifyStep drift receipt: %v", dErr)
+	}
+	writeRepo(".latis/protect-spec.json", `{
+  "schema": "latis-required-checks/v1",
+  "pack": "hardening",
+  "required_checks": ["latis-diff", "spec-anti-drift"],
+  "protected_spec_paths": ["formal/spec.smt2"]
+}
+`)
+
+	srv, err := mcp.NewServer(mcp.Config{RepoRoot: repoDir, Pack: model.PackHardening})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	replies := sendRPC(t, srv,
+		// 0: tampered + require_verified=false -> valid:false, satisfied:false
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"latis_receipt_verify","arguments":{"receipt_path":".latis/tampered.receipt.json","require_verified":false}}}`,
+		// 1: spec-drift + require_verified=false -> valid:false, satisfied:false
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"latis_receipt_verify","arguments":{"receipt_path":".latis/drift.receipt.json","required_manifest_path":".latis/protect-spec.json","require_verified":false}}}`,
+		// 2: invalid git binding + require_verified=false -> valid:false, satisfied:false
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"latis_receipt_verify","arguments":{"receipt_path":".latis/bad-git.receipt.json","require_verified":false}}}`,
+		// 3: valid un-replayed + require_verified=false -> valid:true, satisfied:true
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"latis_receipt_verify","arguments":{"receipt_path":".latis/valid.receipt.json","require_verified":false}}}`,
+		// 4: valid un-replayed + require_verified=true -> valid:true, satisfied:false
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"latis_receipt_verify","arguments":{"receipt_path":".latis/valid.receipt.json","require_verified":true}}}`,
+	)
+	if len(replies) != 5 {
+		t.Fatalf("expected 5 replies, got %d", len(replies))
+	}
+
+	check := func(idx int, label string, wantValid, wantSatisfied bool) map[string]any {
+		t.Helper()
+		payload, isErr := toolJSON(t, replies[idx])
+		if isErr {
+			t.Fatalf("%s: unexpected isError=true: %+v", label, payload)
+		}
+		if payload["valid"] != wantValid || payload["satisfied"] != wantSatisfied {
+			t.Fatalf("%s: got valid=%v satisfied=%v, want valid=%v satisfied=%v (payload=%+v)",
+				label, payload["valid"], payload["satisfied"], wantValid, wantSatisfied, payload)
+		}
+		return payload
+	}
+
+	pTampered := check(0, "tampered", false, false)
+	if pTampered["integrity"] != string(receipt.IntegrityInvalid) {
+		t.Fatalf("expected integrity=invalid on tampered receipt, got %+v", pTampered)
+	}
+	pDrift := check(1, "spec-drift", false, false)
+	if pDrift["integrity"] != string(receipt.IntegrityValid) || pDrift["spec_drift"] == nil {
+		t.Fatalf("expected intact receipt with spec_drift populated, got %+v", pDrift)
+	}
+	pBadGit := check(2, "bad-git-binding", false, false)
+	if pBadGit["integrity"] != string(receipt.IntegrityValid) || pBadGit["git_binding"] != string(receipt.GitBindingInvalid) {
+		t.Fatalf("expected integrity=valid git_binding=invalid, got %+v", pBadGit)
+	}
+	check(3, "valid-unreplayed-lenient", true, true)
+	pStrict := check(4, "valid-unreplayed-strict", true, false)
+	if pStrict["change_accepted"] != false {
+		t.Fatalf("expected change_accepted=false without replay, got %+v", pStrict)
+	}
+}
+
+func TestMCPStrictArgumentsSchemaAndErrorCodes(t *testing.T) {
+	repoDir, _ := initMCPRepo(t)
+	planObj := plan.Plan{
+		BaseBranch: "main",
+		Pack:       model.PackHardening,
+		Steps: []plan.Step{{
+			ID:         "w1-nginx",
+			Wave:       1,
+			Scope:      plan.ScopeRepoHardening,
+			BaseBranch: "main",
+			Branch:     "fix",
+			Files:      []string{"nginx.conf"},
+			Rules:      []model.RuleID{policy.RuleHardeningWAF},
+		}},
+	}
+	planBytes, _ := json.Marshal(planObj)
+	if err := os.WriteFile(filepath.Join(repoDir, "plan.json"), planBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := mcp.NewServer(mcp.Config{
+		RepoRoot:   repoDir,
+		Pack:       model.PackHardening,
+		AllowExec:  false,
+		AllowProbe: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify all 7 tool schemas declare additionalProperties: false and latis_probe documents --allow-probe/--allow-exec.
+	listReplies := sendRPC(t, srv, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	tools := listReplies[0]["result"].(map[string]any)["tools"].([]any)
+	if len(tools) != 7 {
+		t.Fatalf("expected 7 tools, got %d", len(tools))
+	}
+	for _, rawT := range tools {
+		tm := rawT.(map[string]any)
+		name := tm["name"].(string)
+		schema := tm["inputSchema"].(map[string]any)
+		addl, hasAddl := schema["additionalProperties"]
+		if !hasAddl || addl != false {
+			t.Fatalf("tool %q inputSchema must set additionalProperties: false, got %+v", name, schema)
+		}
+		if name == "latis_probe" {
+			desc := tm["description"].(string)
+			if !strings.Contains(desc, "--allow-probe") || !strings.Contains(desc, "--allow-exec") {
+				t.Fatalf("latis_probe description must document --allow-probe and --allow-exec, got %q", desc)
+			}
+		}
+	}
+
+	// Strict unknown-field rejections, type sanitization, and error_code coverage.
+	cases := []struct {
+		name           string
+		req            string
+		wantCode       string
+		wantContains   []string
+		wantNotContain []string
+	}{
+		{
+			name:         "verify_step_rejects_step_alias",
+			req:          `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"latis_verify_step","arguments":{"step":"w1-nginx"}}}`,
+			wantCode:     "invalid_argument",
+			wantContains: []string{`unknown argument "step"`, "step_id", "plan_path"},
+		},
+		{
+			name:         "verify_step_rejects_plan_alias",
+			req:          `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"latis_verify_step","arguments":{"plan":"plan.json"}}}`,
+			wantCode:     "invalid_argument",
+			wantContains: []string{`unknown argument "plan"`, "plan_path"},
+		},
+		{
+			name:         "verify_step_rejects_required_manifest_alias",
+			req:          `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"latis_verify_step","arguments":{"required_manifest":"m.json"}}}`,
+			wantCode:     "invalid_argument",
+			wantContains: []string{`unknown argument "required_manifest"`, "required_manifest_path"},
+		},
+		{
+			name:         "diff_rejects_base_and_head",
+			req:          `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"latis_diff","arguments":{"base":"main","head":"fix"}}}`,
+			wantCode:     "invalid_argument",
+			wantContains: []string{`unknown argument "base"`, "range"},
+		},
+		{
+			name:         "scan_rejects_path",
+			req:          `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"latis_scan","arguments":{"path":"nginx.conf"}}}`,
+			wantCode:     "invalid_argument",
+			wantContains: []string{`unknown argument "path"`, "subpath"},
+		},
+		{
+			name:         "scan_rejects_sub_path",
+			req:          `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"latis_scan","arguments":{"sub_path":"nginx.conf"}}}`,
+			wantCode:     "invalid_argument",
+			wantContains: []string{`unknown argument "sub_path"`, "subpath"},
+		},
+		{
+			name:         "receipt_verify_rejects_allow_exec",
+			req:          `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"latis_receipt_verify","arguments":{"receipt_path":"plan.json","allow_exec":true}}}`,
+			wantCode:     "invalid_argument",
+			wantContains: []string{`unknown argument "allow_exec"`, "receipt_path"},
+		},
+		{
+			name:         "scan_rejects_duplicate_key",
+			req:          `{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"latis_scan","arguments":{"limit":5,"limit":10}}}`,
+			wantCode:     "invalid_argument",
+			wantContains: []string{`duplicate argument "limit"`},
+		},
+		{
+			name:           "scan_sanitizes_limit_type_error",
+			req:            `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"latis_scan","arguments":{"limit":"5"}}}`,
+			wantCode:       "invalid_argument",
+			wantContains:   []string{`invalid argument "limit": expected integer`},
+			wantNotContain: []string{"Go struct field", "cannot unmarshal"},
+		},
+		{
+			name:           "probe_sanitizes_bool_type_error",
+			req:            `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"latis_probe","arguments":{"discover_only":"false"}}}`,
+			wantCode:       "invalid_argument",
+			wantContains:   []string{`invalid argument "discover_only": expected boolean`},
+			wantNotContain: []string{"Go struct field", "cannot unmarshal"},
+		},
+		{
+			name:           "verify_step_sanitizes_slice_type_error",
+			req:            `{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"latis_verify_step","arguments":{"targets":"nginx.conf"}}}`,
+			wantCode:       "invalid_argument",
+			wantContains:   []string{`invalid argument "targets": expected array of strings`},
+			wantNotContain: []string{"Go struct field", "cannot unmarshal"},
+		},
+		{
+			name:         "non_object_arguments_rejected",
+			req:          `{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"latis_scan","arguments":[1,2,3]}}`,
+			wantCode:     "invalid_argument",
+			wantContains: []string{"expected JSON object"},
+		},
+		{
+			name:         "exec_disabled_error_code",
+			req:          `{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"latis_verify_step","arguments":{"base":"main","head":"fix","allow_exec":true}}}`,
+			wantCode:     "exec_disabled",
+			wantContains: []string{"--allow-exec"},
+		},
+		{
+			name:         "network_disabled_error_code",
+			req:          `{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"latis_probe","arguments":{"discover_only":false,"targets":["tls://example.com:443"]}}}`,
+			wantCode:     "network_disabled",
+			wantContains: []string{"--allow-probe", "--allow-exec"},
+		},
+		{
+			name:         "path_escape_traversal_error_code",
+			req:          `{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"latis_scan","arguments":{"subpath":"../outside"}}}`,
+			wantCode:     "path_escape",
+			wantContains: []string{"escapes repository root"},
+		},
+		{
+			name:         "path_escape_symlink_error_code",
+			req:          `{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"latis_scan","arguments":{"subpath":"escape.conf"}}}`,
+			wantCode:     "path_escape",
+			wantContains: []string{"escapes repository root"},
+		},
+		{
+			name:         "unknown_tool_error_code",
+			req:          `{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"latis_does_not_exist","arguments":{}}}`,
+			wantCode:     "unknown_tool",
+			wantContains: []string{"unknown tool"},
+		},
+		{
+			name:         "bad_git_ref_option_injection_error_code",
+			req:          `{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"latis_diff","arguments":{"range":"--all..HEAD"}}}`,
+			wantCode:     "bad_git_ref",
+			wantContains: []string{"leading '-'"},
+		},
+		{
+			name:         "bad_git_ref_missing_branch_error_code",
+			req:          `{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"latis_diff","arguments":{"range":"no-such-branch..HEAD"}}}`,
+			wantCode:     "bad_git_ref",
+			wantContains: []string{"no-such-branch"},
+		},
+		{
+			name:         "step_not_found_error_code",
+			req:          `{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"latis_verify_step","arguments":{"plan_path":"plan.json","step_id":"missing-step","base":"main","head":"fix"}}}`,
+			wantCode:     "step_not_found",
+			wantContains: []string{"not found in remediation plan"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			replies := sendRPC(t, srv, tc.req)
+			if len(replies) != 1 {
+				t.Fatalf("expected 1 reply, got %d", len(replies))
+			}
+			payload, isErr := toolJSON(t, replies[0])
+			if !isErr {
+				t.Fatalf("expected isError=true, got %+v", payload)
+			}
+			if payload["error_code"] != tc.wantCode {
+				t.Fatalf("error_code = %v, want %q (payload=%+v)", payload["error_code"], tc.wantCode, payload)
+			}
+			errMsg, _ := payload["error"].(string)
+			for _, sub := range tc.wantContains {
+				if !strings.Contains(errMsg, sub) {
+					t.Errorf("error %q missing expected substring %q", errMsg, sub)
+				}
+			}
+			for _, bad := range tc.wantNotContain {
+				if strings.Contains(errMsg, bad) {
+					t.Errorf("error %q unexpectedly contains raw Go detail %q", errMsg, bad)
+				}
+			}
+		})
+	}
+}
+
+func TestMCPProbeNetworkGuardAndExternalSSRF(t *testing.T) {
+	repoDir, _ := initMCPRepo(t)
+
+	var httpHits atomic.Int32
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		httpHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer httpSrv.Close()
+
+	var sshHits atomic.Int32
+	sshLn, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sshLn.Close() }()
+	go func() {
+		for {
+			c, aErr := sshLn.Accept()
+			if aErr != nil {
+				return
+			}
+			sshHits.Add(1)
+			_ = c.Close()
+		}
+	}()
+
+	// 1. Passive MCP server rejects discover_only=false without dialing.
+	passiveSrv, err := mcp.NewServer(mcp.Config{
+		RepoRoot:   repoDir,
+		Pack:       model.PackHardening,
+		AllowExec:  false,
+		AllowProbe: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	passiveReplies := sendRPC(t, passiveSrv,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"latis_probe","arguments":{"discover_only":false,"targets":["tls://`+httpSrv.Listener.Addr().String()+`"]}}}`,
+	)
+	pPassive, isErr := toolJSON(t, passiveReplies[0])
+	if !isErr || pPassive["error_code"] != "network_disabled" {
+		t.Fatalf("expected passive network_disabled error, got isErr=%v payload=%+v", isErr, pPassive)
+	}
+	if httpHits.Load() != 0 {
+		t.Fatalf("passive MCP server dialed live target (%d hits)", httpHits.Load())
+	}
+
+	// 2. AllowProbe=true enables live probing (without enabling AllowExec) and enforces
+	// external SSRF blocking on loopback/private + unconditional IMDS blocking.
+	probeSrv, err := mcp.NewServer(mcp.Config{
+		RepoRoot:   repoDir,
+		Pack:       model.PackAll,
+		AllowExec:  false,
+		AllowProbe: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeReplies := sendRPC(t, probeSrv,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"latis_verify_step","arguments":{"base":"main","head":"fix","allow_exec":true}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"latis_probe","arguments":{"discover_only":false,"vantage":"external","targets":["tls://`+httpSrv.Listener.Addr().String()+`","ssh://`+sshLn.Addr().String()+`","tls://169.254.169.254:80","ssh://169.254.169.254:22","tls://metadata.google.internal:443","jwks://169.254.169.254/keys"]}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"latis_probe","arguments":{"discover_only":false,"vantage":"internal","targets":["tls://169.254.169.254:80","ssh://169.254.169.254:22"]}}}`,
+	)
+	if len(probeReplies) != 4 {
+		t.Fatalf("expected 4 replies, got %d", len(probeReplies))
+	}
+
+	info := probeReplies[0]["result"].(map[string]any)["serverInfo"].(map[string]any)
+	if info["execution_mode"] != "passive" || info["probe_enabled"] != true {
+		t.Fatalf("unexpected serverInfo for AllowProbe server: %+v", info)
+	}
+
+	execDenied, execErr := toolJSON(t, probeReplies[1])
+	if !execErr || execDenied["error_code"] != "exec_disabled" {
+		t.Fatalf("AllowProbe must not enable AllowExec, got isErr=%v payload=%+v", execErr, execDenied)
+	}
+
+	extProbe, extErr := toolJSON(t, probeReplies[2])
+	if extErr {
+		t.Fatalf("expected structured probe report with refused targets, got isError=true: %+v", extProbe)
+	}
+	if int(extProbe["reachable"].(float64)) != 0 || int(extProbe["unreachable"].(float64)) != 6 {
+		t.Fatalf("expected 0 reachable / 6 refused under MCP external vantage, got %+v", extProbe)
+	}
+	if httpHits.Load() != 0 || sshHits.Load() != 0 {
+		t.Fatalf("MCP external vantage dialed loopback listeners: http=%d ssh=%d", httpHits.Load(), sshHits.Load())
+	}
+
+	intProbe, intErr := toolJSON(t, probeReplies[3])
+	if intErr {
+		t.Fatalf("expected structured probe report for internal IMDS check, got isError=true: %+v", intProbe)
+	}
+	if int(intProbe["reachable"].(float64)) != 0 || int(intProbe["unreachable"].(float64)) != 2 {
+		t.Fatalf("expected IMDS targets to remain blocked under internal vantage, got %+v", intProbe)
 	}
 }

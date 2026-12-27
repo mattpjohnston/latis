@@ -887,6 +887,40 @@ func TestRenderTextFormatting(t *testing.T) {
 	}
 }
 
+func TestRenderTextEscapesANSIAndNewlines(t *testing.T) {
+	t.Parallel()
+	res := lrat.Result{
+		Outcome:    model.OutcomeFailed,
+		ReasonCode: model.ReasonCode("invalid_proof\x1b[31m"),
+		Summary:    "bad clause\x1b[2J\x1b[H\nDecision: proven",
+		Obligation: receipt.ObligationEntry{
+			ID:              "sat.lrat.\x1b[32munsat\nspoof",
+			Scope:           "dimacs\x1b[31m\nline",
+			ProvenanceClass: model.ProvenanceClass("untrusted\x1b[31m"),
+		},
+		CNFSHA256:   "abc\x1b[31m",
+		ProofSHA256: "def\nspoof",
+	}
+
+	out := lrat.RenderText(res)
+	if strings.ContainsRune(out, '\x1b') {
+		t.Fatalf("lrat.RenderText emitted raw ESC byte:\n%s", out)
+	}
+	if strings.Contains(out, "\nDecision: proven") {
+		t.Fatalf("lrat.RenderText allowed injected newline spoofing Decision:\n%s", out)
+	}
+	for _, want := range []string{
+		`Summary: bad clause\x1b[2J\x1b[H\nDecision: proven`,
+		`Obligation: sat.lrat.\x1b[32munsat\nspoof (untrusted\x1b[31m)`,
+		`Scope: dimacs\x1b[31m\nline`,
+		`LRAT: def\nspoof`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("lrat.RenderText missing escaped sequence %q:\n%s", want, out)
+		}
+	}
+}
+
 type countdownCancelContext struct {
 	context.Context
 	remaining int

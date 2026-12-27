@@ -78,24 +78,12 @@ func parseSingleOptionalPositional(fs *flag.FlagSet, args []string, subcmd strin
 		fs.Usage()
 		return "", false, flag.ErrHelp
 	}
-	parseArgs := args
-	hasLeading := false
-	leading := ""
-	if len(parseArgs) > 0 && !strings.HasPrefix(parseArgs[0], "-") {
-		hasLeading = true
-		leading = parseArgs[0]
-		parseArgs = parseArgs[1:]
-	}
-	if parseErr := fs.Parse(parseArgs); parseErr != nil {
+	all, parseErr := parseInterleavedFlags(fs, args)
+	if parseErr != nil {
 		return "", false, parseErr
 	}
-	var all []string
-	if hasLeading {
-		all = append(all, leading)
-	}
-	all = append(all, fs.Args()...)
 	if len(all) > 1 {
-		return "", false, fmt.Errorf("unexpected extra arguments to proof %s: %v", subcmd, all[1:])
+		return "", false, fmt.Errorf("unexpected positional arguments to proof %s: %v", subcmd, all[1:])
 	}
 	if len(all) == 1 {
 		if strings.TrimSpace(all[0]) == "" {
@@ -206,11 +194,12 @@ func runProofLRAT(ctx context.Context, args []string) (int, error) {
 		fs.Usage()
 		return 0, nil
 	}
-	if err := fs.Parse(args); err != nil {
+	posArgs, err := parseInterleavedFlags(fs, args)
+	if err != nil {
 		return 2, err
 	}
-	if fs.NArg() > 0 {
-		return 2, fmt.Errorf("unexpected positional arguments to proof lrat: %v", fs.Args())
+	if len(posArgs) > 0 {
+		return 2, fmt.Errorf("unexpected positional arguments to proof lrat: %v", posArgs)
 	}
 	if strings.TrimSpace(*cnfPath) == "" {
 		return 2, errors.New("--cnf <file> is required")
@@ -510,6 +499,9 @@ func runProofSSHDDiff(ctx context.Context, args []string) (int, error) {
 
 	pos, posExplicit, err := parseSingleOptionalPositional(fs, args, "sshd-diff")
 	if err != nil {
+		return 2, err
+	}
+	if err := validateExplicitPolicyAndPackFlags(fs); err != nil {
 		return 2, err
 	}
 	repo := "."

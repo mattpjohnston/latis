@@ -333,4 +333,27 @@ func TestDiffGateAgentPolicySemanticDiff(t *testing.T) {
 			t.Fatalf("expected GateFail + OutcomeFailed on invalid new policy, got status=%s diff=%+v regs=%+v", resBad.GateStatus, resBad.AgentPolicyDiff, resBad.Regressions)
 		}
 	})
+
+	t.Run("broken_github_workflow_yaml_fails_closed_and_discloses_parse_error", func(t *testing.T) {
+		r := newGitTestRepo(t)
+		r.write("README.md", "# base\n")
+		r.commitAll("base")
+
+		r.write(".github/workflows/agent.yml", "name: Broken Agent\non: pull_request_target\njobs:\n  bot: [unclosed\n")
+		r.commitAll("add broken workflow")
+
+		res, err := diffgate.EvaluateRange(context.Background(), r.dir, "HEAD~1..HEAD", policyWithPack(t, model.PackAgentSec))
+		if err != nil {
+			t.Fatalf("EvaluateRange(broken workflow): %v", err)
+		}
+		if invErr := res.ValidateInvariants(); invErr != nil {
+			t.Fatalf("ValidateInvariants: %v", invErr)
+		}
+		if res.GateStatus != model.GateFail || res.Decision != model.GateFail || len(res.Regressions) != 1 {
+			t.Fatalf("expected GateFail with 1 LATIS-GATE-005 regression, got %+v", res)
+		}
+		if res.ParseErrors != 1 || len(res.ParseErrorFiles) != 1 || res.ParseErrorFiles[0] != ".github/workflows/agent.yml" {
+			t.Fatalf("expected ParseErrors=1 ([.github/workflows/agent.yml]), got %d (%v)", res.ParseErrors, res.ParseErrorFiles)
+		}
+	})
 }

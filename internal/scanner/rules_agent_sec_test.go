@@ -819,6 +819,8 @@ func TestAgentSecParserResilienceAndFailClosed(t *testing.T) {
 			{name: "double_comma_claude", path: ".claude/settings.json", content: `{"permissions":{"allow":["Bash(*)",,]}}`},
 			{name: "invalid_codex_toml", path: ".codex/config.toml", content: "[unclosed_section\napproval_policy = \"never\"\n"},
 			{name: "unterminated_codex_multiline", path: ".codex/config.toml", content: "prompt = \"\"\"\nunterminated\napproval_policy = \"never\"\n"},
+			{name: "broken_github_actions_workflow", path: ".github/workflows/agent.yml", content: "name: Agent\non: pull_request_target\njobs:\n  run: [unclosed\n"},
+			{name: "broken_gitlab_ci_workflow", path: ".gitlab-ci.yml", content: "ai_job:\n  script: [unclosed\n"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -826,6 +828,11 @@ func TestAgentSecParserResilienceAndFailClosed(t *testing.T) {
 				got := matchingAgentSecFindings(res.ActiveFindings, policy.RuleAgentSecPolicyInvalid)
 				if len(got) != 1 || got[0].Severity != model.SeverityError {
 					t.Fatalf("expected 1 SeverityError LATIS-AGENT-006 for %s, got %+v", tc.name, res.ActiveFindings)
+				}
+				if strings.Contains(tc.path, "workflows/") || strings.HasSuffix(tc.path, "gitlab-ci.yml") {
+					if res.ParseErrors != 1 || len(res.ParseErrorFiles) != 1 || res.ParseErrorFiles[0] != tc.path {
+						t.Fatalf("expected ParseErrors=1 ([%s]), got %d (%v)", tc.path, res.ParseErrors, res.ParseErrorFiles)
+					}
 				}
 			})
 		}

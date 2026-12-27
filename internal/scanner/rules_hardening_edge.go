@@ -1704,6 +1704,11 @@ func scanHardeningFile(relPath string, data []byte, lines []string, pol policy.P
 		if err != nil {
 			if payload, ok := extractValidJSONPayload(stripped); ok {
 				emitUnverifiableJSONHardeningFindings(relPath, payload, exempts, fp, isTest)
+				if jsonHasTopLevelOpenAPIKey(payload) || isMatchedOpenAPISpec(relPath, stripped) {
+					fp.HasParseError = true
+				}
+			} else if isMatchedOpenAPISpec(relPath, stripped) {
+				emitOpenAPIParseErrorFinding(relPath, err, exempts, fp, isTest)
 			}
 			return
 		}
@@ -1720,11 +1725,18 @@ func scanHardeningFile(relPath string, data []byte, lines []string, pol policy.P
 
 	case ext == ".json":
 		if !json.Valid(stripped) {
+			if isMatchedOpenAPISpec(relPath, stripped) {
+				_, parseErr := parseJSONToYAMLNode(stripped)
+				emitOpenAPIParseErrorFinding(relPath, parseErr, exempts, fp, isTest)
+			}
 			return
 		}
 		docs, err := parseHardeningStructuredDocs(relPath, stripped)
 		if err != nil {
 			emitUnverifiableJSONHardeningFindings(relPath, stripped, exempts, fp, isTest)
+			if jsonHasTopLevelOpenAPIKey(stripped) || isMatchedOpenAPISpec(relPath, stripped) {
+				fp.HasParseError = true
+			}
 			return
 		}
 		isCFN, isEnvoy, isOpenAPI := classifyHardeningJSONDocs(docs)

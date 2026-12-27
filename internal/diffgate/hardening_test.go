@@ -942,3 +942,73 @@ resource "aws_security_group" "legacy" {
 		}
 	})
 }
+
+func TestDiffGateBrokenOpenAPIFailsClosedAndDisclosesParseError(t *testing.T) {
+	t.Parallel()
+	polHard := policyWithPack(t, model.PackHardening)
+
+	r := newGitTestRepo(t)
+	r.write("README.md", "# base\n")
+	r.commitAll("base")
+
+	r.branch("pr-broken-openapi")
+	r.write("openapi.json", `{"openapi":"3.0.3","paths":{broken`)
+	r.commitAll("add broken openapi.json")
+
+	res := evalAndValidate(t, r.dir, "main..pr-broken-openapi", polHard)
+	if res.GateStatus != model.GateFail || res.Decision != model.GateFail || countRegRule(res.Regressions, policy.RuleGateHardeningRegression) != 1 {
+		t.Fatalf("expected broken openapi.json to fail hardening diff gate, got %+v", res)
+	}
+	if res.ParseErrors != 1 || len(res.ParseErrorFiles) != 1 || res.ParseErrorFiles[0] != "openapi.json" {
+		t.Fatalf("expected ParseErrors=1 ([openapi.json]), got %d (%v)", res.ParseErrors, res.ParseErrorFiles)
+	}
+}
+
+func TestDiffGateOversizedBaseTerraformFileFailsClosed(t *testing.T) {
+	t.Parallel()
+	polHard := policyWithPack(t, model.PackHardening)
+
+	oversizedBaseWAF := `resource "aws_wafv2_web_acl_association" "edge" {
+  resource_arn = aws_lb.edge.arn
+  web_acl_arn  = "arn:aws:wafv2:us-east-1:123456789012:regional/webacl/prod/abc"
+}
+# ` + strings.Repeat("a", scanner.MaxFileBytes+64*1024) + "\n"
+
+	albTF := `resource "aws_lb" "edge" {
+  name               = "edge-alb"
+  load_balancer_type = "application"
+  internal           = false
+}
+`
+
+	r := newGitTestRepo(t)
+	r.write("infra/waf.tf", oversizedBaseWAF)
+	r.write("infra/alb.tf", albTF)
+	r.commitAll("base with >2 MiB waf.tf in terraform dir")
+
+	// Shrink >2 MiB base waf.tf below 2 MiB while touching sibling alb.tf so
+	// headSkipped is empty and baseSkipped in evaluateTerraformHardeningDelta
+	// (plus evaluateRangeAt) must fail closed on the unread base .tf file.
+	r.branch("pr-shrink-base-tf")
+	r.write("infra/waf.tf", "# emptied waf.tf\n")
+	r.write("infra/alb.tf", albTF+"# sibling edit\n")
+	r.commitAll("shrink >2 MiB base waf.tf and edit sibling alb.tf")
+
+	res := evalAndValidate(t, r.dir, "main..pr-shrink-base-tf", polHard)
+	if res.Decision != model.GateFail {
+		t.Fatalf("expected Decision=FAIL when >2 MiB base .tf file exists in changed dir, got Decision=%s GateStatus=%s", res.Decision, res.GateStatus)
+	}
+	if res.SizeSkipped < 1 {
+		t.Fatalf("expected SizeSkipped >= 1 for >2 MiB base .tf file, got %d (%v)", res.SizeSkipped, res.SizeSkippedFiles)
+	}
+	foundWAF := false
+	for _, p := range res.SizeSkippedFiles {
+		if p == "infra/waf.tf" {
+			foundWAF = true
+			break
+		}
+	}
+	if !foundWAF {
+		t.Fatalf("expected infra/waf.tf in SizeSkippedFiles, got %v", res.SizeSkippedFiles)
+	}
+}

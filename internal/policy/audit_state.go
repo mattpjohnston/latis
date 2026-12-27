@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -20,6 +21,40 @@ import (
 const (
 	auditStateVersion  = "1"
 	maxAuditStateBytes = 16 * 1024 * 1024
+	auditStateRelPath  = ".latis/audit-state.json"
+	ledgerLockRelPath  = ".latis/.ledger.lock"
+)
+
+var (
+	auditStateTopKeys = map[string]bool{
+		"version":    true,
+		"policy":     true,
+		"commit_sha": true,
+		"updated_at": true,
+		"files":      true,
+		"findings":   true,
+	}
+	auditedFileRecordKeys = map[string]bool{
+		"file":                   true,
+		"content_sha256":         true,
+		"policy":                 true,
+		"clean":                  true,
+		"finding_count":          true,
+		"asset_count":            true,
+		"has_cross_file_signals": true,
+		"audited_at":             true,
+	}
+	auditFindingRecordKeys = map[string]bool{
+		"fingerprint":     true,
+		"rule_id":         true,
+		"file":            true,
+		"status":          true,
+		"evidence_source": true,
+		"reason":          true,
+		"commit_sha":      true,
+		"receipt_sha256":  true,
+		"updated_at":      true,
+	}
 )
 
 // AuditedFileRecord tracks one repository file's coverage state at a specific content hash and policy.
@@ -77,67 +112,239 @@ func NewAuditStateLedger() *AuditStateLedger {
 	}
 }
 
-// LoadAuditState reads and validates .latis/audit-state.json confined within repoRoot.
-// Missing files return an empty initialized ledger. Symlinks and oversized files are rejected.
-func LoadAuditState(repoRoot string) (*AuditStateLedger, error) {
+// decodeStrictObjectKeys parses a single JSON object from data, rejecting non-objects,
+// duplicate keys, unknown or mis-cased keys outside allowedKeys (when non-nil), and
+// any trailing JSON tokens.
+func decodeStrictObjectKeys(data []byte, allowedKeys map[string]bool) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, fmt.Errorf("expected JSON object, got %v", tok)
+	}
+	fields := make(map[string]json.RawMessage)
+	for dec.More() {
+		keyTok, keyErr := dec.Token()
+		if keyErr != nil {
+			return nil, keyErr
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, fmt.Errorf("expected JSON object key string, got %T", keyTok)
+		}
+		if _, exists := fields[key]; exists {
+			return nil, fmt.Errorf("duplicate JSON key %q", key)
+		}
+		if allowedKeys != nil && !allowedKeys[key] {
+			return nil, fmt.Errorf("unknown JSON key %q", key)
+		}
+		var raw json.RawMessage
+		if valErr := dec.Decode(&raw); valErr != nil {
+			return nil, valErr
+		}
+		fields[key] = raw
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return nil, fmt.Errorf("expected closing '}', got %v", endTok)
+	}
+	if extra, extraErr := dec.Token(); !errors.Is(extraErr, io.EOF) {
+		if extraErr != nil {
+			return nil, fmt.Errorf("trailing JSON data: %w", extraErr)
+		}
+		return nil, fmt.Errorf("unexpected trailing JSON token %v", extra)
+	}
+	return fields, nil
+}
+
+func openConfinedLatisRoot(repoRoot string, createDir bool) (*os.Root, bool, error) {
 	root, err := os.OpenRoot(repoRoot)
 	if err != nil {
-		return nil, fmt.Errorf("open repo root for audit state: %w", err)
+		return nil, false, fmt.Errorf("open repo root %s: %w", repoRoot, err)
 	}
-	defer func() { _ = root.Close() }()
-
-	dirInfo, err := root.Lstat(".latis")
-	if errors.Is(err, os.ErrNotExist) {
-		return NewAuditStateLedger(), nil
+	dirInfo, statErr := root.Lstat(".latis")
+	if errors.Is(statErr, os.ErrNotExist) {
+		if !createDir {
+			return root, false, nil
+		}
+		if mkErr := root.Mkdir(".latis", 0o750); mkErr != nil {
+			if !errors.Is(mkErr, os.ErrExist) {
+				_ = root.Close()
+				return nil, false, fmt.Errorf("create .latis dir: %w", mkErr)
+			}
+			dirInfo, statErr = root.Lstat(".latis")
+		} else {
+			return root, true, nil
+		}
 	}
-	if err != nil {
-		return nil, fmt.Errorf("stat .latis dir: %w", err)
+	if statErr != nil {
+		_ = root.Close()
+		return nil, false, fmt.Errorf("stat .latis dir: %w", statErr)
 	}
 	if !dirInfo.IsDir() {
-		return nil, errors.New(".latis must be a regular directory (symlinks are not allowed)")
+		_ = root.Close()
+		return nil, false, errors.New(".latis must be a regular directory (symlinks are not allowed)")
 	}
+	return root, true, nil
+}
 
-	const relPath = ".latis/audit-state.json"
+func readConfinedLatisFileFromRoot(root *os.Root, relPath string, maxBytes int64) ([]byte, bool, error) {
 	fileInfo, err := root.Lstat(relPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return NewAuditStateLedger(), nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("stat audit state ledger: %w", err)
+		return nil, false, fmt.Errorf("stat %s: %w", relPath, err)
 	}
 	if !fileInfo.Mode().IsRegular() {
-		return nil, errors.New(".latis/audit-state.json must be a regular file (symlinks and special files are not allowed)")
+		return nil, false, fmt.Errorf("%s must be a regular file (symlinks and special files are not allowed)", relPath)
 	}
 
 	f, err := root.Open(relPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return NewAuditStateLedger(), nil
+			return nil, false, nil
 		}
-		return nil, fmt.Errorf("open audit state ledger: %w", err)
+		return nil, false, fmt.Errorf("open %s: %w", relPath, err)
 	}
 	defer func() { _ = f.Close() }()
 
 	openedInfo, err := f.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("stat opened audit state ledger: %w", err)
+		return nil, false, fmt.Errorf("stat opened %s: %w", relPath, err)
 	}
 	if !openedInfo.Mode().IsRegular() {
-		return nil, errors.New(".latis/audit-state.json must be a regular file (symlinks and special files are not allowed)")
+		return nil, false, fmt.Errorf("%s must be a regular file (symlinks and special files are not allowed)", relPath)
 	}
 
-	data, err := io.ReadAll(io.LimitReader(f, maxAuditStateBytes+1))
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read audit state ledger: %w", err)
+		return nil, false, fmt.Errorf("read %s: %w", relPath, err)
 	}
-	if len(data) > maxAuditStateBytes {
-		return nil, fmt.Errorf("audit state ledger exceeds maximum allowed size (%d bytes)", maxAuditStateBytes)
+	if int64(len(data)) > maxBytes {
+		return nil, false, fmt.Errorf("%s exceeds maximum allowed size (%d bytes)", relPath, maxBytes)
+	}
+	return data, true, nil
+}
+
+func readConfinedLatisFile(repoRoot, relPath string, maxBytes int64) ([]byte, bool, error) {
+	root, hasLatisDir, err := openConfinedLatisRoot(repoRoot, false)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = root.Close() }()
+	if !hasLatisDir {
+		return nil, false, nil
+	}
+	return readConfinedLatisFileFromRoot(root, relPath, maxBytes)
+}
+
+func writeConfinedLatisFileAtomic(root *os.Root, relPath, tmpPrefix string, data []byte) error {
+	if fileInfo, statErr := root.Lstat(relPath); statErr == nil {
+		if !fileInfo.Mode().IsRegular() {
+			return fmt.Errorf("%s must be a regular file (symlinks are not allowed)", relPath)
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("stat %s: %w", relPath, statErr)
 	}
 
-	p := AuditStatePath(repoRoot)
+	var randBytes [8]byte
+	if _, randErr := rand.Read(randBytes[:]); randErr != nil {
+		return fmt.Errorf("generate temp filename: %w", randErr)
+	}
+	tmpRel := ".latis/" + tmpPrefix + hex.EncodeToString(randBytes[:]) + ".tmp"
+	tmpFile, err := root.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	success := false
+	defer func() {
+		if !success {
+			_ = root.Remove(tmpRel)
+		}
+	}()
+	if _, writeErr := tmpFile.Write(data); writeErr != nil {
+		_ = tmpFile.Close()
+		return writeErr
+	}
+	if chmodErr := tmpFile.Chmod(0o600); chmodErr != nil {
+		_ = tmpFile.Close()
+		return chmodErr
+	}
+	if syncErr := tmpFile.Sync(); syncErr != nil {
+		_ = tmpFile.Close()
+		return syncErr
+	}
+	if closeErr := tmpFile.Close(); closeErr != nil {
+		return closeErr
+	}
+	if renameErr := root.Rename(tmpRel, relPath); renameErr != nil {
+		return renameErr
+	}
+	success = true
+	return nil
+}
+
+func withLedgerLock(repoRoot string, fn func(root *os.Root) error) error {
+	root, _, err := openConfinedLatisRoot(repoRoot, true)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+
+	unlock, err := acquireLedgerLock(root, ledgerLockRelPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	return fn(root)
+}
+
+func parseAuditState(data []byte) (*AuditStateLedger, error) {
+	topFields, err := decodeStrictObjectKeys(data, auditStateTopKeys)
+	if err != nil {
+		return nil, err
+	}
+	if rawFiles, ok := topFields["files"]; ok {
+		trimmed := bytes.TrimSpace(rawFiles)
+		if !bytes.Equal(trimmed, []byte("null")) {
+			fileMap, fErr := decodeStrictObjectKeys(trimmed, nil)
+			if fErr != nil {
+				return nil, fmt.Errorf("audit state files: %w", fErr)
+			}
+			for rel, rawRec := range fileMap {
+				if _, recErr := decodeStrictObjectKeys(rawRec, auditedFileRecordKeys); recErr != nil {
+					return nil, fmt.Errorf("audit state file entry %q: %w", rel, recErr)
+				}
+			}
+		}
+	}
+	if rawFindings, ok := topFields["findings"]; ok {
+		trimmed := bytes.TrimSpace(rawFindings)
+		if !bytes.Equal(trimmed, []byte("null")) {
+			findingMap, fErr := decodeStrictObjectKeys(trimmed, nil)
+			if fErr != nil {
+				return nil, fmt.Errorf("audit state findings: %w", fErr)
+			}
+			for fp, rawRec := range findingMap {
+				if _, recErr := decodeStrictObjectKeys(rawRec, auditFindingRecordKeys); recErr != nil {
+					return nil, fmt.Errorf("audit state finding entry %q: %w", fp, recErr)
+				}
+			}
+		}
+	}
+
 	var ledger AuditStateLedger
-	if err := json.Unmarshal(data, &ledger); err != nil {
-		return nil, fmt.Errorf("parse audit state ledger %s: %w", p, err)
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&ledger); err != nil {
+		return nil, err
 	}
 	if ledger.Version == "" {
 		ledger.Version = auditStateVersion
@@ -177,6 +384,38 @@ func LoadAuditState(repoRoot string) (*AuditStateLedger, error) {
 	return &ledger, nil
 }
 
+func loadAuditStateFromRoot(root *os.Root, repoRoot string) (*AuditStateLedger, error) {
+	data, exists, err := readConfinedLatisFileFromRoot(root, auditStateRelPath, maxAuditStateBytes)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return NewAuditStateLedger(), nil
+	}
+	ledger, err := parseAuditState(data)
+	if err != nil {
+		return nil, fmt.Errorf("parse audit state ledger %s: %w", AuditStatePath(repoRoot), err)
+	}
+	return ledger, nil
+}
+
+// LoadAuditState reads and validates .latis/audit-state.json confined within repoRoot.
+// Missing files return an empty initialized ledger. Symlinks and oversized files are rejected.
+func LoadAuditState(repoRoot string) (*AuditStateLedger, error) {
+	data, exists, err := readConfinedLatisFile(repoRoot, auditStateRelPath, maxAuditStateBytes)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return NewAuditStateLedger(), nil
+	}
+	ledger, err := parseAuditState(data)
+	if err != nil {
+		return nil, fmt.Errorf("parse audit state ledger %s: %w", AuditStatePath(repoRoot), err)
+	}
+	return ledger, nil
+}
+
 func marshalAuditStateLedger(l *AuditStateLedger) ([]byte, error) {
 	b, err := json.MarshalIndent(l, "", "  ")
 	if err != nil {
@@ -199,43 +438,16 @@ func marshalAuditStateLedger(l *AuditStateLedger) ([]byte, error) {
 	return nil, fmt.Errorf("audit state ledger exceeds maximum allowed size (%d bytes)", maxAuditStateBytes)
 }
 
-// Save writes the coverage ledger atomically to .latis/audit-state.json confined within repoRoot.
-func (l *AuditStateLedger) Save(repoRoot string) error {
+func prepareAuditStateSave(l *AuditStateLedger) ([]byte, string, AuditStateLedger, error) {
 	if l == nil {
-		return errors.New("cannot save nil audit state ledger")
+		return nil, "", AuditStateLedger{}, errors.New("cannot save nil audit state ledger")
 	}
 	targetVersion := l.Version
 	if targetVersion == "" {
 		targetVersion = auditStateVersion
 	} else if targetVersion != auditStateVersion {
-		return fmt.Errorf("unsupported audit state ledger version %q (supported: %q)", targetVersion, auditStateVersion)
+		return nil, "", AuditStateLedger{}, fmt.Errorf("unsupported audit state ledger version %q (supported: %q)", targetVersion, auditStateVersion)
 	}
-	root, err := os.OpenRoot(repoRoot)
-	if err != nil {
-		return fmt.Errorf("open repo root for audit state save: %w", err)
-	}
-	defer func() { _ = root.Close() }()
-
-	needMkdir := false
-	if dirInfo, statErr := root.Lstat(".latis"); errors.Is(statErr, os.ErrNotExist) {
-		needMkdir = true
-	} else if statErr != nil {
-		return fmt.Errorf("stat .latis dir: %w", statErr)
-	} else if !dirInfo.IsDir() {
-		return errors.New(".latis must be a regular directory (symlinks are not allowed)")
-	}
-
-	const relPath = ".latis/audit-state.json"
-	if !needMkdir {
-		if fileInfo, statErr := root.Lstat(relPath); statErr == nil {
-			if !fileInfo.Mode().IsRegular() {
-				return errors.New(".latis/audit-state.json must be a regular file (symlinks are not allowed)")
-			}
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return fmt.Errorf("stat audit state ledger: %w", statErr)
-		}
-	}
-
 	toMarshal := *l
 	toMarshal.Version = targetVersion
 	if toMarshal.Files == nil {
@@ -246,62 +458,22 @@ func (l *AuditStateLedger) Save(repoRoot string) error {
 	}
 	b, err := marshalAuditStateLedger(&toMarshal)
 	if err != nil {
-		return err
+		return nil, "", AuditStateLedger{}, err
 	}
-	if needMkdir {
-		if mkErr := root.Mkdir(".latis", 0o750); mkErr != nil {
-			if !errors.Is(mkErr, os.ErrExist) {
-				return fmt.Errorf("create .latis dir: %w", mkErr)
-			}
-			raceDirInfo, raceStatErr := root.Lstat(".latis")
-			if raceStatErr != nil {
-				return fmt.Errorf("stat .latis dir: %w", raceStatErr)
-			}
-			if !raceDirInfo.IsDir() {
-				return errors.New(".latis must be a regular directory (symlinks are not allowed)")
-			}
-			if raceFileInfo, raceFileErr := root.Lstat(relPath); raceFileErr == nil {
-				if !raceFileInfo.Mode().IsRegular() {
-					return errors.New(".latis/audit-state.json must be a regular file (symlinks are not allowed)")
-				}
-			} else if !errors.Is(raceFileErr, os.ErrNotExist) {
-				return fmt.Errorf("stat audit state ledger: %w", raceFileErr)
-			}
-		}
-	}
+	return b, targetVersion, toMarshal, nil
+}
 
-	var randBytes [8]byte
-	if _, randErr := rand.Read(randBytes[:]); randErr != nil {
-		return fmt.Errorf("generate temp filename: %w", randErr)
-	}
-	tmpRel := ".latis/.audit-state-" + hex.EncodeToString(randBytes[:]) + ".tmp"
-	tmpFile, err := root.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+// Save writes the coverage ledger atomically under an exclusive lock to
+// .latis/audit-state.json confined within repoRoot.
+func (l *AuditStateLedger) Save(repoRoot string) error {
+	b, targetVersion, toMarshal, err := prepareAuditStateSave(l)
 	if err != nil {
 		return err
 	}
-	success := false
-	defer func() {
-		if !success {
-			_ = root.Remove(tmpRel)
-		}
-	}()
-	if _, writeErr := tmpFile.Write(b); writeErr != nil {
-		_ = tmpFile.Close()
-		return writeErr
-	}
-	if chmodErr := tmpFile.Chmod(0o600); chmodErr != nil {
-		_ = tmpFile.Close()
-		return chmodErr
-	}
-	if syncErr := tmpFile.Sync(); syncErr != nil {
-		_ = tmpFile.Close()
-		return syncErr
-	}
-	if closeErr := tmpFile.Close(); closeErr != nil {
-		return closeErr
-	}
-	if renameErr := root.Rename(tmpRel, relPath); renameErr != nil {
-		return renameErr
+	if err := withLedgerLock(repoRoot, func(root *os.Root) error {
+		return writeConfinedLatisFileAtomic(root, auditStateRelPath, ".audit-state-", b)
+	}); err != nil {
+		return err
 	}
 	l.Version = targetVersion
 	if l.Files == nil {
@@ -310,8 +482,45 @@ func (l *AuditStateLedger) Save(repoRoot string) error {
 	if l.Findings == nil {
 		l.Findings = toMarshal.Findings
 	}
-	success = true
 	return nil
+}
+
+// UpdateAuditState acquires an exclusive ledger lock on .latis inside repoRoot,
+// loads .latis/audit-state.json, applies fn, and atomically writes the result.
+func UpdateAuditState(repoRoot string, fn func(*AuditStateLedger) error) (*AuditStateLedger, error) {
+	if fn == nil {
+		return nil, errors.New("audit state update function is required")
+	}
+	var updated *AuditStateLedger
+	err := withLedgerLock(repoRoot, func(root *os.Root) error {
+		ledger, loadErr := loadAuditStateFromRoot(root, repoRoot)
+		if loadErr != nil {
+			return loadErr
+		}
+		if fnErr := fn(ledger); fnErr != nil {
+			return fnErr
+		}
+		b, targetVersion, toMarshal, prepErr := prepareAuditStateSave(ledger)
+		if prepErr != nil {
+			return prepErr
+		}
+		if writeErr := writeConfinedLatisFileAtomic(root, auditStateRelPath, ".audit-state-", b); writeErr != nil {
+			return writeErr
+		}
+		ledger.Version = targetVersion
+		if ledger.Files == nil {
+			ledger.Files = toMarshal.Files
+		}
+		if ledger.Findings == nil {
+			ledger.Findings = toMarshal.Findings
+		}
+		updated = ledger
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
 }
 
 // CanSkipCleanFile reports whether relFile can be safely skipped during a follow-up scan.

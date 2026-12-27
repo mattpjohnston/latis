@@ -194,7 +194,7 @@ func TestBuildHardeningAllFourBucketsAndStacking(t *testing.T) {
 	}
 	wantW1Verify := []string{
 		"latis diff . --range main..HEAD --pack hardening",
-		"latis scan . --pack hardening --fail-on-error",
+		"latis verify-step . --step w1-harden-access --base main --head HEAD --pack hardening",
 	}
 	if !slices.Equal(w1.VerifyCmds, wantW1Verify) {
 		t.Fatalf("unexpected w1 verify cmds: got %v, want %v", w1.VerifyCmds, wantW1Verify)
@@ -205,12 +205,12 @@ func TestBuildHardeningAllFourBucketsAndStacking(t *testing.T) {
 		w2Edge.BaseBranch != "harden/w1-access-controls" || !slices.Equal(w2Edge.DependsOn, []string{"w1-harden-access"}) {
 		t.Fatalf("expected w2-harden-edge stacked on w1-harden-access, got %+v", w2Edge)
 	}
-	wantW2Verify := []string{
+	wantW2EdgeVerify := []string{
 		"latis diff . --range harden/w1-access-controls..HEAD --pack hardening",
-		"latis scan . --pack hardening --fail-on-error",
+		"latis verify-step . --step w2-harden-edge --base harden/w1-access-controls --head HEAD --pack hardening",
 	}
-	if !slices.Equal(w2Edge.VerifyCmds, wantW2Verify) {
-		t.Fatalf("unexpected w2-harden-edge verify cmds: got %v, want %v", w2Edge.VerifyCmds, wantW2Verify)
+	if !slices.Equal(w2Edge.VerifyCmds, wantW2EdgeVerify) {
+		t.Fatalf("unexpected w2-harden-edge verify cmds: got %v, want %v", w2Edge.VerifyCmds, wantW2EdgeVerify)
 	}
 
 	w2API := byID["w2-harden-api-schema"]
@@ -218,8 +218,12 @@ func TestBuildHardeningAllFourBucketsAndStacking(t *testing.T) {
 		w2API.BaseBranch != "harden/w1-access-controls" || !slices.Equal(w2API.DependsOn, []string{"w1-harden-access"}) {
 		t.Fatalf("expected w2-harden-api-schema stacked on w1-harden-access, got %+v", w2API)
 	}
-	if !slices.Equal(w2API.VerifyCmds, wantW2Verify) {
-		t.Fatalf("unexpected w2-harden-api-schema verify cmds: got %v, want %v", w2API.VerifyCmds, wantW2Verify)
+	wantW2APIVerify := []string{
+		"latis diff . --range harden/w1-access-controls..HEAD --pack hardening",
+		"latis verify-step . --step w2-harden-api-schema --base harden/w1-access-controls --head HEAD --pack hardening",
+	}
+	if !slices.Equal(w2API.VerifyCmds, wantW2APIVerify) {
+		t.Fatalf("unexpected w2-harden-api-schema verify cmds: got %v, want %v", w2API.VerifyCmds, wantW2APIVerify)
 	}
 
 	w3Drift := byID["w3-live-exposure-drift"]
@@ -325,22 +329,26 @@ func TestBuildPackAllCombinedPQCAndHardening(t *testing.T) {
 		byID[s.ID] = s
 	}
 
-	// Hardening repo steps under PackAll must pass --pack all --fail-on-compat.
+	// Hardening repo steps under PackAll must pass --pack all --fail-on-compat and step-scoped verify-step.
 	wantW1Harden := []string{
 		"latis diff . --range main..HEAD --pack all --fail-on-compat",
-		"latis scan . --pack all --fail-on-error",
+		"latis verify-step . --step w1-harden-access --base main --head HEAD --pack all",
 	}
 	if !slices.Equal(byID["w1-harden-access"].VerifyCmds, wantW1Harden) {
 		t.Fatalf("unexpected w1-harden-access verify cmds under PackAll: %v", byID["w1-harden-access"].VerifyCmds)
 	}
-	wantW2Harden := []string{
+	wantW2EdgeHarden := []string{
 		"latis diff . --range harden/w1-access-controls..HEAD --pack all --fail-on-compat",
-		"latis scan . --pack all --fail-on-error",
+		"latis verify-step . --step w2-harden-edge --base harden/w1-access-controls --head HEAD --pack all",
 	}
-	if !slices.Equal(byID["w2-harden-edge"].VerifyCmds, wantW2Harden) {
+	if !slices.Equal(byID["w2-harden-edge"].VerifyCmds, wantW2EdgeHarden) {
 		t.Fatalf("unexpected w2-harden-edge verify cmds under PackAll: %v", byID["w2-harden-edge"].VerifyCmds)
 	}
-	if !slices.Equal(byID["w2-harden-api-schema"].VerifyCmds, wantW2Harden) {
+	wantW2APIHarden := []string{
+		"latis diff . --range harden/w1-access-controls..HEAD --pack all --fail-on-compat",
+		"latis verify-step . --step w2-harden-api-schema --base harden/w1-access-controls --head HEAD --pack all",
+	}
+	if !slices.Equal(byID["w2-harden-api-schema"].VerifyCmds, wantW2APIHarden) {
 		t.Fatalf("unexpected w2-harden-api-schema verify cmds under PackAll: %v", byID["w2-harden-api-schema"].VerifyCmds)
 	}
 
@@ -457,7 +465,7 @@ func TestBuildAgentSecWave1ClassificationAndMarkdown(t *testing.T) {
 	}
 	wantAllVerify := []string{
 		"latis diff . --range main..HEAD --pack all --fail-on-compat",
-		"latis scan . --pack all --fail-on-error",
+		"latis verify-step . --step w1-agent-sec --base main --head HEAD --pack all",
 	}
 	if !slices.Equal(allPlan.Steps[0].VerifyCmds, wantAllVerify) {
 		t.Fatalf("unexpected w1-agent-sec verify cmds under PackAll: %v", allPlan.Steps[0].VerifyCmds)
@@ -465,5 +473,69 @@ func TestBuildAgentSecWave1ClassificationAndMarkdown(t *testing.T) {
 	allMD := plan.RenderMarkdown(allPlan)
 	if !strings.Contains(allMD, "# Latis PQC & Hardening Remediation Plan") {
 		t.Fatalf("expected existing PackAll title preserved:\n%s", allMD)
+	}
+}
+
+func TestBuildPreservesNonDefaultPolicyAndDisclosesSkippedFiles(t *testing.T) {
+	t.Parallel()
+
+	// 2-step linear hardening chain under cnsa-2.0: Wave 1 uses step-scoped verify-step with --policy,
+	// while terminal Wave 2 step (covering all repo findings) uses latis scan with --policy.
+	scan := &model.ScanResult{
+		Repo:             "acme-cnsa",
+		Policy:           string(policy.ProfileCNSA20),
+		Pack:             model.PackHardening,
+		SizeSkipped:      1,
+		SizeSkippedFiles: []string{"huge/nginx.conf"},
+		ActiveFindings: []model.Finding{
+			{RuleID: policy.RuleHardeningAccess, File: "infra/sg.tf", Line: 4, Severity: model.SeverityError, Message: "0.0.0.0/0"},
+			{RuleID: policy.RuleHardeningWAF, File: "nginx/site.conf", Line: 5, Severity: model.SeverityError, Message: "no rate limit"},
+		},
+	}
+	p := plan.Build(scan, "main")
+	if p.SizeSkipped != 1 || !slices.Equal(p.SizeSkippedFiles, []string{"huge/nginx.conf"}) {
+		t.Fatalf("expected SizeSkipped propagated to Plan, got %d (%v)", p.SizeSkipped, p.SizeSkippedFiles)
+	}
+	if len(p.Steps) != 2 {
+		t.Fatalf("expected 2 linear steps, got %+v", p.Steps)
+	}
+	wantStep0 := []string{
+		"latis diff . --range main..HEAD --policy cnsa-2.0 --pack hardening",
+		"latis verify-step . --step w1-harden-access --base main --head HEAD --policy cnsa-2.0 --pack hardening",
+	}
+	if !slices.Equal(p.Steps[0].VerifyCmds, wantStep0) {
+		t.Fatalf("step 0 verify cmds = %v, want %v", p.Steps[0].VerifyCmds, wantStep0)
+	}
+	wantStep1 := []string{
+		"latis diff . --range harden/w1-access-controls..HEAD --policy cnsa-2.0 --pack hardening",
+		"latis scan . --policy cnsa-2.0 --pack hardening --fail-on-error",
+	}
+	if !slices.Equal(p.Steps[1].VerifyCmds, wantStep1) {
+		t.Fatalf("step 1 verify cmds = %v, want %v", p.Steps[1].VerifyCmds, wantStep1)
+	}
+	md := plan.RenderMarkdown(p)
+	if !strings.Contains(md, "- Skipped (>2 MiB): 1 (`huge/nginx.conf`)") {
+		t.Fatalf("expected skipped file disclosure in plan markdown:\n%s", md)
+	}
+
+	// Zero-step plan with skipped >2 MiB files must NEVER claim "Clean: 0 steps".
+	emptySkipped := plan.Build(&model.ScanResult{
+		Repo:             "acme-oversized",
+		Policy:           string(policy.ProfileQuantumLeap2027),
+		SizeSkipped:      2,
+		SizeSkippedFiles: []string{"a.conf", "b.conf"},
+	}, "main")
+	emptyMD := plan.RenderMarkdown(emptySkipped)
+	if strings.Contains(emptyMD, "Clean: 0 steps") {
+		t.Fatalf("plan with skipped >2 MiB files must not claim Clean:\n%s", emptyMD)
+	}
+	for _, want := range []string{
+		"Incomplete coverage: 0 steps (0 actionable findings; 2 files skipped >2 MiB)",
+		"- Skipped (>2 MiB): 2 (`a.conf`, `b.conf`)",
+		"Warning: 2 files exceeded the 2 MiB static scan limit and could not be verified.",
+	} {
+		if !strings.Contains(emptyMD, want) {
+			t.Fatalf("empty skipped plan markdown missing %q:\n%s", want, emptyMD)
+		}
 	}
 }

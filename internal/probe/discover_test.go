@@ -1,10 +1,14 @@
 package probe_test
 
 import (
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/mattpjohnston/latis/internal/probe"
 )
@@ -623,5 +627,62 @@ rule = "Host(`+"`ignored-pyproject.example.com`"+`)"
 	}
 	if got[0].Line != 5 {
 		t.Fatalf("expected line 5 after multiline escaped newlines, got %d", got[0].Line)
+	}
+}
+
+func TestDiscoverSkipsNonRegularFilesFIFOAndSocket(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX named pipes (mkfifo) are not applicable on Windows")
+	}
+
+	root := t.TempDir()
+	writeDiscoverFixture(t, root, "nginx/good.conf", `
+http {
+  server {
+    listen 443 ssl;
+    server_name good-regular.example.com;
+  }
+}
+`)
+
+	fifoPath := filepath.Join(root, "nginx", "hang.conf")
+	if out, err := exec.CommandContext(t.Context(), "mkfifo", fifoPath).CombinedOutput(); err != nil {
+		t.Fatalf("mkfifo %s: %v (%s)", fifoPath, err, string(out))
+	}
+
+	sockDir := filepath.Join(root, "envoy")
+	if err := os.MkdirAll(sockDir, 0o750); err != nil {
+		t.Fatalf("mkdir %s: %v", sockDir, err)
+	}
+	sockPath := filepath.Join(sockDir, "s.yaml")
+	if len(sockPath) < 100 {
+		ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", sockPath)
+		if err != nil {
+			t.Fatalf("listen unix %s: %v", sockPath, err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+	}
+
+	type discRes struct {
+		targets []probe.DiscoveredTarget
+		err     error
+	}
+	done := make(chan discRes, 1)
+	go func() {
+		targets, err := probe.Discover(root)
+		done <- discRes{targets: targets, err: err}
+	}()
+
+	select {
+	case res := <-done:
+		if res.err != nil {
+			t.Fatalf("Discover failed on directory containing FIFO/socket: %v", res.err)
+		}
+		if len(res.targets) != 1 || res.targets[0].Target.String() != "tls://good-regular.example.com:443" {
+			t.Fatalf("unexpected discovered targets: %+v", res.targets)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Discover hung on non-regular FIFO file instead of skipping it before open")
 	}
 }

@@ -8,10 +8,15 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"fmt"
 	"math/big"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -512,7 +517,270 @@ func TestScanRepoCountsOversizedScannableFiles(t *testing.T) {
 	if res.FilesScanned != 1 {
 		t.Fatalf("FilesScanned = %d, want 1", res.FilesScanned)
 	}
-	if res.SizeSkipped != 1 {
-		t.Fatalf("SizeSkipped = %d, want 1 (only scannable >2 MiB files)", res.SizeSkipped)
+	if res.SizeSkipped != 1 || !slices.Equal(res.SizeSkippedFiles, []string{"pkg/huge.go"}) {
+		t.Fatalf("SizeSkipped = %d (%v), want 1 ([pkg/huge.go])", res.SizeSkipped, res.SizeSkippedFiles)
+	}
+
+	// Over 10 oversized scannable files -> SizeSkipped counts all while SizeSkippedFiles caps at 10 sorted paths.
+	for i := 1; i <= 11; i++ {
+		write(fmt.Sprintf("pkg/extra_%02d.go", i), "package pkg\n// "+strings.Repeat("x", scanner.MaxFileBytes+8)+"\n")
+	}
+	resMany, err := scanner.ScanRepoWithOptions(t.Context(), dir, pol, scanner.ScanOptions{})
+	if err != nil {
+		t.Fatalf("ScanRepoWithOptions(many oversized): %v", err)
+	}
+	if invErr := resMany.ValidateInvariants(); invErr != nil {
+		t.Fatalf("ValidateInvariants(many oversized): %v", invErr)
+	}
+	if resMany.SizeSkipped != 12 || len(resMany.SizeSkippedFiles) != model.MaxDisclosedPaths {
+		t.Fatalf("expected SizeSkipped=12 and 10 capped paths, got %d (%v)", resMany.SizeSkipped, resMany.SizeSkippedFiles)
+	}
+}
+
+func TestScanRepoSkipsNamedPipeFIFOImmediately(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX mkfifo not applicable on Windows")
+	}
+	mkfifoBin, err := exec.LookPath("mkfifo")
+	if err != nil {
+		t.Fatalf("mkfifo utility required on Unix test host: %v", err)
+	}
+
+	dir := t.TempDir()
+	writeFile(t, dir, "nginx/site.conf", "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+	fifoPath := filepath.Join(dir, "hanging.conf")
+	if out, mkErr := exec.CommandContext(t.Context(), mkfifoBin, fifoPath).CombinedOutput(); mkErr != nil {
+		t.Fatalf("mkfifo %s: %v (%s)", fifoPath, mkErr, out)
+	}
+	info, err := os.Lstat(fifoPath)
+	if err != nil || info.Mode()&os.ModeNamedPipe == 0 {
+		t.Fatalf("expected named pipe at %s, got info=%v err=%v", fifoPath, info, err)
+	}
+
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type scanOutcome struct {
+		res *model.ScanResult
+		err error
+	}
+	done := make(chan scanOutcome, 1)
+	go func() {
+		r, sErr := scanner.ScanRepo(t.Context(), dir, pol)
+		done <- scanOutcome{res: r, err: sErr}
+	}()
+
+	select {
+	case out := <-done:
+		if out.err != nil {
+			t.Fatalf("ScanRepo with FIFO: %v", out.err)
+		}
+		if invErr := out.res.ValidateInvariants(); invErr != nil {
+			t.Fatalf("ValidateInvariants: %v", invErr)
+		}
+		if out.res.NonRegularSkipped != 1 {
+			t.Fatalf("NonRegularSkipped = %d, want 1", out.res.NonRegularSkipped)
+		}
+		if out.res.FilesScanned != 1 {
+			t.Fatalf("FilesScanned = %d, want 1", out.res.FilesScanned)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ScanRepo blocked opening a writerless named pipe FIFO")
+	}
+}
+
+func TestScanRepoDisclosesUnparseableOpenAPISpecs(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	writeFile(t, dir, "openapi.json", `{"openapi": "3.0.3", "paths": { broken`)
+	writeFile(t, dir, "api/service.yaml", "openapi: \"3.0.3\"\npaths:\n  /orders: [unclosed\n")
+	// Unrelated broken package.json must not be misclassified as an OpenAPI parse error.
+	writeFile(t, dir, "package.json", `{"name": "demo", "dependencies": {"openapi": "3.0.0"}, broken`)
+
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol.Pack = model.PackHardening
+
+	res, err := scanner.ScanRepo(t.Context(), dir, pol)
+	if err != nil {
+		t.Fatalf("ScanRepo(hardening): %v", err)
+	}
+	if invErr := res.ValidateInvariants(); invErr != nil {
+		t.Fatalf("ValidateInvariants: %v", invErr)
+	}
+	if res.ParseErrors != 2 || !slices.Equal(res.ParseErrorFiles, []string{"api/service.yaml", "openapi.json"}) {
+		t.Fatalf("expected ParseErrors=2 ([api/service.yaml openapi.json]), got %d (%v)", res.ParseErrors, res.ParseErrorFiles)
+	}
+	if len(res.ActiveFindings) != 2 {
+		t.Fatalf("expected 2 LATIS-HARD-003 findings for broken OpenAPI specs, got %+v", res.ActiveFindings)
+	}
+	for _, f := range res.ActiveFindings {
+		if f.RuleID != policy.RuleHardeningAPISchema || f.Severity != model.SeverityError {
+			t.Fatalf("unexpected OpenAPI parse-error finding: %+v", f)
+		}
+	}
+}
+
+func TestScanRepoSaveAuditStatePreservesConcurrentHumanTriage(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	writeFile(t, dir, "nginx/legacy.conf", "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n")
+	for i := range 30 {
+		writeFile(t, dir, fmt.Sprintf("pkg/clean_%02d.go", i), fmt.Sprintf("package pkg\nfunc Clean%02d() int { return %d }\n", i, i))
+	}
+
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial, err := scanner.ScanRepoWithOptions(t.Context(), dir, pol, scanner.ScanOptions{
+		SaveAuditState: true,
+	})
+	if err != nil {
+		t.Fatalf("initial scan: %v", err)
+	}
+	if len(initial.ActiveFindings) == 0 {
+		t.Fatal("expected at least one finding in nginx/legacy.conf")
+	}
+	targetFP := initial.ActiveFindings[0].Fingerprint
+
+	// Interleave concurrent ScanRepoWithOptions(SaveAuditState=true) scans and
+	// policy.UpdateAuditState human triage writes (simulating `latis audit set
+	// --status rejected --evidence human`) to ensure no lost updates or corrupt JSON.
+	const (
+		scanWorkers   = 3
+		scansPerGroup = 6
+		humanUpdates  = 20
+	)
+	start := make(chan struct{})
+	errCh := make(chan error, scanWorkers+1)
+	var scanWG sync.WaitGroup
+	for range scanWorkers {
+		scanWG.Add(1)
+		go func() {
+			defer scanWG.Done()
+			<-start
+			for range scansPerGroup {
+				if _, sErr := scanner.ScanRepoWithOptions(t.Context(), dir, pol, scanner.ScanOptions{
+					UseAuditState:  true,
+					SaveAuditState: true,
+				}); sErr != nil {
+					errCh <- fmt.Errorf("concurrent ScanRepoWithOptions: %w", sErr)
+					return
+				}
+			}
+		}()
+	}
+
+	var triageWG sync.WaitGroup
+	triageWG.Add(1)
+	go func() {
+		defer triageWG.Done()
+		<-start
+		for i := range humanUpdates {
+			idx := i
+			if _, uErr := policy.UpdateAuditState(dir, func(l *policy.AuditStateLedger) error {
+				if upErr := l.UpsertFinding(policy.AuditFindingRecord{
+					Fingerprint:    targetFP,
+					Status:         model.AuditRejected,
+					EvidenceSource: model.EvidenceHuman,
+					Reason:         "human triage rejected fixture",
+				}); upErr != nil {
+					return upErr
+				}
+				return l.UpsertFinding(policy.AuditFindingRecord{
+					Fingerprint:    model.Fingerprint(fmt.Sprintf("latis-human-triage-%02d", idx)),
+					RuleID:         policy.RuleTLSKEX,
+					File:           "nginx/legacy.conf",
+					Status:         model.AuditRejected,
+					EvidenceSource: model.EvidenceHuman,
+					Reason:         fmt.Sprintf("human triage record %02d", idx),
+				})
+			}); uErr != nil {
+				errCh <- fmt.Errorf("concurrent UpdateAuditState #%d: %w", idx, uErr)
+				return
+			}
+		}
+	}()
+
+	close(start)
+	scanWG.Wait()
+	triageWG.Wait()
+	close(errCh)
+	for runErr := range errCh {
+		t.Fatal(runErr)
+	}
+
+	// Best-effort mid-scan interleaving (alongside the concurrent loop above): hold
+	// the ledger lock inside UpdateAuditState while a fresh ScanRepoWithOptions starts.
+	inLock := make(chan struct{})
+	releaseLock := make(chan struct{})
+	var lockErr error
+	var lockWG sync.WaitGroup
+	lockWG.Add(1)
+	go func() {
+		defer lockWG.Done()
+		_, lockErr = policy.UpdateAuditState(dir, func(l *policy.AuditStateLedger) error {
+			close(inLock)
+			<-releaseLock
+			return l.UpsertFinding(policy.AuditFindingRecord{
+				Fingerprint:    "latis-midscan-human-rejection",
+				RuleID:         policy.RuleTLSKEX,
+				File:           "nginx/legacy.conf",
+				Status:         model.AuditRejected,
+				EvidenceSource: model.EvidenceHuman,
+				Reason:         "mid-scan human triage",
+			})
+		})
+	}()
+	<-inLock
+
+	scanDone := make(chan error, 1)
+	go func() {
+		_, sErr := scanner.ScanRepoWithOptions(t.Context(), dir, pol, scanner.ScanOptions{
+			UseAuditState:  true,
+			SaveAuditState: true,
+		})
+		scanDone <- sErr
+	}()
+	// Release the lock after giving the scan goroutine a moment to enter LoadAuditState + walk.
+	time.Sleep(15 * time.Millisecond)
+	close(releaseLock)
+	lockWG.Wait()
+	if lockErr != nil {
+		t.Fatalf("mid-scan UpdateAuditState: %v", lockErr)
+	}
+	if sErr := <-scanDone; sErr != nil {
+		t.Fatalf("mid-scan ScanRepoWithOptions: %v", sErr)
+	}
+
+	finalLedger, err := policy.LoadAuditState(dir)
+	if err != nil {
+		t.Fatalf("LoadAuditState after concurrent updates: %v", err)
+	}
+	rec, ok := finalLedger.LookupFinding(targetFP)
+	if !ok {
+		t.Fatalf("expected target fingerprint %s in final audit-state.json", targetFP)
+	}
+	if rec.Status != model.AuditRejected || rec.EvidenceSource != model.EvidenceHuman || rec.Reason != "human triage rejected fixture" {
+		t.Fatalf("human triage record was overwritten or lost: %+v", rec)
+	}
+	for i := range humanUpdates {
+		fp := model.Fingerprint(fmt.Sprintf("latis-human-triage-%02d", i))
+		if _, exists := finalLedger.LookupFinding(fp); !exists {
+			t.Fatalf("lost concurrent human triage update %s in final audit-state.json", fp)
+		}
+	}
+	midRec, ok := finalLedger.LookupFinding("latis-midscan-human-rejection")
+	if !ok || midRec.Status != model.AuditRejected || midRec.EvidenceSource != model.EvidenceHuman {
+		t.Fatalf("lost mid-scan human rejection record: ok=%v rec=%+v", ok, midRec)
+	}
+	if _, ok := finalLedger.Files["nginx/legacy.conf"]; !ok {
+		t.Fatalf("expected nginx/legacy.conf file coverage record preserved in final audit-state.json")
 	}
 }

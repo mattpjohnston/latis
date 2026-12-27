@@ -616,3 +616,195 @@ func TestAuditStateSaveCompactFallbackAndSizeLimitPreservesExistingLedger(t *tes
 		}
 	})
 }
+
+func TestAuditStateStrictJSONValidation(t *testing.T) {
+	t.Parallel()
+	validSHA := policy.ContentSHA256([]byte("package main\n"))
+
+	invalidCases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "unknown_entries_key",
+			raw:  `{"entries":"x"}`,
+		},
+		{
+			name: "unknown_schema_version_key",
+			raw:  `{"schema_version":"nope"}`,
+		},
+		{
+			name: "miscased_version_key",
+			raw:  `{"Version":"1","files":{},"findings":{}}`,
+		},
+		{
+			name: "miscased_files_key",
+			raw:  `{"version":"1","Files":{},"findings":{}}`,
+		},
+		{
+			name: "miscased_finding_field_key",
+			raw:  `{"version":"1","findings":{"latis-1":{"Fingerprint":"latis-1","status":"confirmed","evidence_source":"human"}}}`,
+		},
+		{
+			name: "unknown_file_record_key",
+			raw:  `{"version":"1","files":{"a.go":{"file":"a.go","content_sha256":"` + validSHA + `","policy":"nsa-hybrid-2026","clean":true,"extra":1}}}`,
+		},
+		{
+			name: "duplicate_top_level_key",
+			raw:  `{"version":"1","version":"1","files":{},"findings":{}}`,
+		},
+		{
+			name: "duplicate_finding_key",
+			raw:  `{"version":"1","findings":{"latis-1":{"fingerprint":"latis-1","status":"confirmed","evidence_source":"human"},"latis-1":{"fingerprint":"latis-1","status":"rejected","evidence_source":"human"}}}`,
+		},
+		{
+			name: "files_wrong_type_string",
+			raw:  `{"version":"1","files":"x"}`,
+		},
+		{
+			name: "findings_wrong_type_array",
+			raw:  `{"version":"1","findings":[]}`,
+		},
+		{
+			name: "null_file_record_value",
+			raw:  `{"version":"1","files":{"a.go":null}}`,
+		},
+		{
+			name: "null_finding_record_value",
+			raw:  `{"version":"1","findings":{"latis-1":null}}`,
+		},
+		{
+			name: "null_root",
+			raw:  `null`,
+		},
+		{
+			name: "array_root",
+			raw:  `[]`,
+		},
+		{
+			name: "trailing_json_token",
+			raw:  `{"version":"1","files":{},"findings":{}} {}`,
+		},
+		{
+			name: "unsupported_version_99",
+			raw:  `{"version":"99","files":{},"findings":{}}`,
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(repo, ".latis"), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(repo, ".latis", "audit-state.json"), []byte(tc.raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := policy.LoadAuditState(repo); err == nil {
+				t.Fatalf("LoadAuditState(%s) succeeded with %+v, want error", tc.raw, got)
+			}
+		})
+	}
+}
+
+func TestAuditStateConcurrentUpdatesAndSaves(t *testing.T) {
+	t.Parallel()
+
+	t.Run("twelve_parallel_updates_preserve_all_findings", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		const workers = 12
+		errs := make([]error, workers)
+		start := make(chan struct{})
+		var ready, wg sync.WaitGroup
+		ready.Add(workers)
+		wg.Add(workers)
+
+		for i := range workers {
+			go func(idx int) {
+				defer wg.Done()
+				ready.Done()
+				<-start
+				_, errs[idx] = policy.UpdateAuditState(repo, func(l *policy.AuditStateLedger) error {
+					return l.UpsertFinding(policy.AuditFindingRecord{
+						Fingerprint:    model.Fingerprint(fmt.Sprintf("latis-audit-%02d", idx)),
+						RuleID:         policy.RuleTLSKEX,
+						File:           fmt.Sprintf("nginx/edge-%02d.conf", idx),
+						Status:         model.AuditConfirmed,
+						EvidenceSource: model.EvidenceHuman,
+						Reason:         fmt.Sprintf("worker %d", idx),
+					})
+				})
+			}(i)
+		}
+		ready.Wait()
+		close(start)
+		wg.Wait()
+
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("worker %d UpdateAuditState failed: %v", i, err)
+			}
+		}
+
+		reloaded, err := policy.LoadAuditState(repo)
+		if err != nil {
+			t.Fatalf("LoadAuditState after concurrent updates: %v", err)
+		}
+		if len(reloaded.Findings) != workers {
+			t.Fatalf("got %d findings, want %d", len(reloaded.Findings), workers)
+		}
+		for i := range workers {
+			want := model.Fingerprint(fmt.Sprintf("latis-audit-%02d", i))
+			if _, ok := reloaded.LookupFinding(want); !ok {
+				t.Fatalf("missing finding %q after concurrent UpdateAuditState", want)
+			}
+		}
+	})
+
+	t.Run("twelve_parallel_saves_leave_valid_json", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		const workers = 12
+		errs := make([]error, workers)
+		start := make(chan struct{})
+		var ready, wg sync.WaitGroup
+		ready.Add(workers)
+		wg.Add(workers)
+
+		for i := range workers {
+			go func(idx int) {
+				defer wg.Done()
+				ready.Done()
+				<-start
+				l := policy.NewAuditStateLedger()
+				if upErr := l.UpsertFinding(policy.AuditFindingRecord{
+					Fingerprint:    model.Fingerprint(fmt.Sprintf("latis-save-%02d", idx)),
+					Status:         model.AuditConfirmed,
+					EvidenceSource: model.EvidenceHuman,
+				}); upErr != nil {
+					errs[idx] = upErr
+					return
+				}
+				errs[idx] = l.Save(repo)
+			}(i)
+		}
+		ready.Wait()
+		close(start)
+		wg.Wait()
+
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("worker %d Save failed: %v", i, err)
+			}
+		}
+		reloaded, err := policy.LoadAuditState(repo)
+		if err != nil {
+			t.Fatalf("LoadAuditState after concurrent Save: %v", err)
+		}
+		if len(reloaded.Findings) != 1 {
+			t.Fatalf("expected 1 valid finding after concurrent Save, got %d", len(reloaded.Findings))
+		}
+	})
+}

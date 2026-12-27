@@ -54,6 +54,12 @@ func FuzzLoadAuditState(f *testing.F) {
 		[]byte(`{"version":"1","findings":{"latis-0123456789abcdef":{"fingerprint":"latis-0123456789abcdef","status":"confirmed","evidence_source":"invalid"}}}`),
 		// Invalid content_sha256.
 		[]byte(`{"version":"1","files":{"pkg/a.go":{"file":"pkg/a.go","content_sha256":"not-hex","policy":"nsa-hybrid-2026","clean":true}}}`),
+		// Unknown, mis-cased, duplicate keys and trailing tokens.
+		[]byte(`{"entries":"x"}`),
+		[]byte(`{"schema_version":"nope"}`),
+		[]byte(`{"Version":"1","files":{},"findings":{}}`),
+		[]byte(`{"version":"1","version":"1","files":{},"findings":{}}`),
+		[]byte(`{"version":"1","files":{},"findings":{}} {}`),
 	}
 
 	for _, s := range seeds {

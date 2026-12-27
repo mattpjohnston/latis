@@ -354,22 +354,23 @@ type Options struct {
 
 // Summary aggregates portfolio counts across all fleet repositories and tracked PRs.
 type Summary struct {
-	TotalRepos          int     `json:"total_repos"`
-	Completed           int     `json:"completed"`
-	Resumed             int     `json:"resumed"`
-	BudgetDeferred      int     `json:"budget_deferred"`
-	Plateau             int     `json:"plateau"`
-	Failed              int     `json:"failed"`
-	Pending             int     `json:"pending"`
-	TotalFindings       int     `json:"total_findings"`
-	ErrorFindings       int     `json:"error_findings"`
-	EndpointsDiscovered int     `json:"endpoints_discovered"`
-	TotalTrackedPRs     int     `json:"total_tracked_prs"`
-	OpenedPRs           int     `json:"opened_prs"`
-	LocalBranches       int     `json:"local_branches"`
-	MergedPRs           int     `json:"merged_prs"`
-	ClosedPRs           int     `json:"closed_prs"`
-	EstateReadinessPct  float64 `json:"estate_readiness_pct"`
+	TotalRepos               int     `json:"total_repos"`
+	Completed                int     `json:"completed"`
+	Resumed                  int     `json:"resumed"`
+	BudgetDeferred           int     `json:"budget_deferred"`
+	Plateau                  int     `json:"plateau"`
+	Failed                   int     `json:"failed"`
+	Pending                  int     `json:"pending"`
+	TotalFindings            int     `json:"total_findings"`
+	ErrorFindings            int     `json:"error_findings"`
+	EndpointsDiscovered      int     `json:"endpoints_discovered"`
+	TotalTrackedPRs          int     `json:"total_tracked_prs"`
+	OpenedPRs                int     `json:"opened_prs"`
+	LocalBranches            int     `json:"local_branches"`
+	MergedPRs                int     `json:"merged_prs"`
+	ClosedPRs                int     `json:"closed_prs"`
+	EstateReadinessAvailable bool    `json:"estate_readiness_available"`
+	EstateReadinessPct       float64 `json:"estate_readiness_pct"`
 }
 
 // Report is the structured JSON output of `latis fleet run` and `latis fleet status`.
@@ -414,30 +415,47 @@ func RenderMarkdown(r *Report) string {
 	packOverrides := []string{}
 	for _, repo := range r.Repos {
 		if repo.Pack != "" && effectivePack(repo.Pack) != fleetPack {
-			packOverrides = append(packOverrides, fmt.Sprintf("`%s=%s`", repo.RepoID, effectivePack(repo.Pack)))
+			packOverrides = append(packOverrides, safeFleetSpan(fmt.Sprintf("%s=%s", repo.RepoID, effectivePack(repo.Pack))))
 		}
 	}
 	fmt.Fprintf(&b, "# Latis Fleet Report (%s)\n\n", mode)
 	fmt.Fprintf(&b, "Summary: %d/%d completed, %d failed, %d plateau, %d budget-deferred\n\n",
 		r.Summary.Completed, r.Summary.TotalRepos, r.Summary.Failed, r.Summary.Plateau, r.Summary.BudgetDeferred)
-	fmt.Fprintf(&b, "- Fleet: `%s`\n", r.FleetName)
-	fmt.Fprintf(&b, "- Policy: `%s`\n", r.Policy)
+	fmt.Fprintf(&b, "- Fleet: %s\n", safeFleetSpan(r.FleetName))
+	fmt.Fprintf(&b, "- Policy: %s\n", safeFleetSpan(r.Policy))
 	if r.Pack != "" && r.Pack != model.PackPQC {
-		fmt.Fprintf(&b, "- Pack: `%s`\n", r.Pack)
+		fmt.Fprintf(&b, "- Pack: %s\n", safeFleetSpan(string(r.Pack)))
 	}
 	if len(packOverrides) > 0 {
 		fmt.Fprintf(&b, "- Pack overrides: %s\n", strings.Join(packOverrides, ", "))
 	}
-	fmt.Fprintf(&b, "- State directory: `%s`\n", r.StateDir)
+	fmt.Fprintf(&b, "- State directory: %s\n", safeFleetSpan(r.StateDir))
 	fmt.Fprintf(&b, "- Repositories: %d total (%d completed, %d resumed, %d budget-deferred, %d plateau, %d failed)\n",
 		r.Summary.TotalRepos, r.Summary.Completed, r.Summary.Resumed, r.Summary.BudgetDeferred, r.Summary.Plateau, r.Summary.Failed)
-	fmt.Fprintf(&b, "- Findings: %d active (%d error), %d discovered endpoints\n",
-		r.Summary.TotalFindings, r.Summary.ErrorFindings, r.Summary.EndpointsDiscovered)
+	endpointWord := "endpoints"
+	if r.Summary.EndpointsDiscovered == 1 {
+		endpointWord = "endpoint"
+	}
+	fmt.Fprintf(&b, "- Findings: %d active (%d error), %d discovered %s\n",
+		r.Summary.TotalFindings, r.Summary.ErrorFindings, r.Summary.EndpointsDiscovered, endpointWord)
 	if r.Rollup != nil && r.Rollup.Summary != nil {
-		fmt.Fprintf(&b, "- Estate readiness: %.1f%% (%d assets across %d CBOMs)\n",
-			r.Rollup.Summary.ReadinessPct, r.Rollup.Summary.TotalAssets, r.Rollup.Summary.TotalRepos)
+		cbomWord := "CBOMs"
+		if r.Rollup.Summary.TotalRepos == 1 {
+			cbomWord = "CBOM"
+		}
+		if r.Rollup.Summary.TotalAssets == 0 {
+			fmt.Fprintf(&b, "- PQC CBOM readiness: n/a (0 cryptographic assets across %d %s)\n",
+				r.Rollup.Summary.TotalRepos, cbomWord)
+		} else {
+			assetWord := "assets"
+			if r.Rollup.Summary.TotalAssets == 1 {
+				assetWord = "asset"
+			}
+			fmt.Fprintf(&b, "- Estate readiness: %.1f%% (%d %s across %d %s)\n",
+				r.Rollup.Summary.ReadinessPct, r.Rollup.Summary.TotalAssets, assetWord, r.Rollup.Summary.TotalRepos, cbomWord)
+		}
 		if r.Rollup.SQLPath != "" {
-			fmt.Fprintf(&b, "- DuckDB estate SQL: `%s` (NDJSON: `%s`)\n", r.Rollup.SQLPath, r.Rollup.NDJSONPath)
+			fmt.Fprintf(&b, "- DuckDB estate SQL: %s (NDJSON: %s)\n", safeFleetSpan(r.Rollup.SQLPath), safeFleetSpan(r.Rollup.NDJSONPath))
 		}
 	}
 	if r.MigrateEnabled || r.Summary.TotalTrackedPRs > 0 {
@@ -486,8 +504,8 @@ func RenderMarkdown(r *Report) string {
 				detail = overrideNote + "; " + detail
 			}
 		}
-		fmt.Fprintf(&b, "| `%s` | `%s` | %s | %d | %d | %s | %s |\n",
-			repo.RepoID, repo.Status, findingsCol, endpoints, repo.PlanSteps, migCol, detail)
+		fmt.Fprintf(&b, "| %s | %s | %s | %d | %d | %s | %s |\n",
+			safeFleetTableSpan(repo.RepoID), safeFleetTableSpan(string(repo.Status)), findingsCol, endpoints, repo.PlanSteps, migCol, safeFleetTableText(detail))
 	}
 
 	var provRepos []RepoCheckpoint
@@ -499,18 +517,18 @@ func RenderMarkdown(r *Report) string {
 	if len(provRepos) > 0 {
 		b.WriteString("\n## Repository Provenance\n\n")
 		for _, repo := range provRepos {
-			fmt.Fprintf(&b, "- **%s** (%s)\n", mdCodeSpan(repo.RepoID), mdCodeSpan(string(repo.Status)))
+			fmt.Fprintf(&b, "- **%s** (%s)\n", safeFleetSpan(repo.RepoID), safeFleetSpan(string(repo.Status)))
 			if repo.BaseBranch != "" {
-				fmt.Fprintf(&b, "  - Base branch: %s\n", mdCodeSpan(repo.BaseBranch))
+				fmt.Fprintf(&b, "  - Base branch: %s\n", safeFleetSpan(repo.BaseBranch))
 			}
 			if repo.HeadSHA != "" {
-				fmt.Fprintf(&b, "  - Head: %s\n", mdCodeSpan(repo.HeadSHA))
+				fmt.Fprintf(&b, "  - Head: %s\n", safeFleetSpan(repo.HeadSHA))
 			}
 			if repo.StalledHeadSHA != "" {
-				fmt.Fprintf(&b, "  - Stalled head: %s\n", mdCodeSpan(repo.StalledHeadSHA))
+				fmt.Fprintf(&b, "  - Stalled head: %s\n", safeFleetSpan(repo.StalledHeadSHA))
 			}
 			if repo.UpdatedAt != "" {
-				fmt.Fprintf(&b, "  - Updated: %s\n", mdCodeSpan(repo.UpdatedAt))
+				fmt.Fprintf(&b, "  - Updated: %s\n", safeFleetSpan(repo.UpdatedAt))
 			}
 			if repo.Probe != nil && repo.Probe.TargetsProbed > 0 {
 				fmt.Fprintf(&b, "  - Live probe: %d probed (%d reachable, %d unreachable)\n",
@@ -552,6 +570,21 @@ func mdCodeSpan(s string) string {
 	return delim + s + delim
 }
 
+func safeFleetSpan(s string) string {
+	if s == "" {
+		return "``"
+	}
+	return mdCodeSpan(model.SanitizeDisplayText(s))
+}
+
+func safeFleetTableSpan(s string) string {
+	return mdCodeSpan(strings.ReplaceAll(model.SanitizeDisplayText(s), "|", "\\|"))
+}
+
+func safeFleetTableText(s string) string {
+	return strings.ReplaceAll(model.SanitizeDisplayText(s), "|", "\\|")
+}
+
 // RenderPRsMarkdown renders the centralized fleet PR table.
 func RenderPRsMarkdown(prs []TrackedPR) string {
 	if len(prs) == 0 {
@@ -572,16 +605,16 @@ func RenderPRsMarkdown(prs []TrackedPR) string {
 	b.WriteString("| Repo | Wave | Step | Branch -> Base | Status | PR / Commit |\n")
 	b.WriteString("| --- | --- | --- | --- | --- | --- |\n")
 	for _, pr := range sorted {
-		ref := pr.PRURL
-		if ref == "" && pr.CommitSHA != "" {
+		ref := safeFleetTableText(pr.PRURL)
+		if pr.PRURL == "" && pr.CommitSHA != "" {
 			sha := pr.CommitSHA
 			if len(sha) > 8 {
 				sha = sha[:8]
 			}
-			ref = "`" + sha + "`"
+			ref = safeFleetTableSpan(sha)
 		}
-		fmt.Fprintf(&b, "| `%s` | %d | `%s` | `%s` -> `%s` | `%s` | %s |\n",
-			pr.RepoID, pr.Wave, pr.StepID, pr.Branch, pr.BaseBranch, pr.Status, ref)
+		fmt.Fprintf(&b, "| %s | %d | %s | %s -> %s | %s | %s |\n",
+			safeFleetTableSpan(pr.RepoID), pr.Wave, safeFleetTableSpan(pr.StepID), safeFleetTableSpan(pr.Branch), safeFleetTableSpan(pr.BaseBranch), safeFleetTableSpan(string(pr.Status)), ref)
 	}
 	return b.String()
 }

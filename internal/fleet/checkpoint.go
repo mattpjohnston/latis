@@ -1010,10 +1010,12 @@ func (c *Checkpoint) buildReportForRepos(resumed, migrateEnabled, dryRun bool, e
 			sum.ClosedPRs++
 		}
 	}
-	if c.Rollup != nil && c.Rollup.Summary != nil {
+	if c.Rollup != nil && c.Rollup.Summary != nil && c.Rollup.Summary.TotalAssets > 0 {
+		sum.EstateReadinessAvailable = true
 		sum.EstateReadinessPct = c.Rollup.Summary.ReadinessPct
 	} else {
-		sum.EstateReadinessPct = 100.0
+		sum.EstateReadinessAvailable = false
+		sum.EstateReadinessPct = 0.0
 	}
 
 	return &Report{

@@ -21,6 +21,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/verify"
 )
 
 const (
@@ -142,12 +143,15 @@ func (opts DiscoverOptions) Discover(rootDir string) ([]DiscoveredTarget, error)
 			}
 			return nil
 		}
-		if d.Type()&os.ModeSymlink != 0 {
+		if !d.Type().IsRegular() {
 			return nil
 		}
 		info, infoErr := d.Info()
 		if infoErr != nil {
 			return infoErr
+		}
+		if !info.Mode().IsRegular() {
+			return nil
 		}
 		if info.Size() > maxDiscoverFileBytes {
 			return nil
@@ -432,7 +436,7 @@ func isDeniedDiscoveredIP(addr netip.Addr) bool {
 }
 
 func isDeniedMetadataHost(host string) bool {
-	return isBlockedIMDSHostname(host)
+	return verify.IsBlockedIMDSHostname(host)
 }
 
 func isNonCanonicalNumericIPv4(s string) bool {
