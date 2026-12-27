@@ -40,6 +40,7 @@ type Config struct {
 	Pack             model.PackID
 	Version          string
 	AllowExec        bool
+	AllowProbe       bool
 	MaxRequestBytes  int
 	MaxResponseBytes int
 }
@@ -342,6 +343,7 @@ func (s *Server) handleSingleValue(ctx context.Context, raw []byte) (rpcResponse
 					"name":           "latis",
 					"version":        s.cfg.Version,
 					"execution_mode": execMode,
+					"probe_enabled":  s.cfg.AllowProbe || s.cfg.AllowExec,
 				},
 			},
 		}, true

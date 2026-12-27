@@ -52,7 +52,11 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 		status := "ok"
 		errMsg := ""
 		if runErr != nil {
-			status = "error"
+			if errors.Is(runErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+				status = "canceled"
+			} else {
+				status = "error"
+			}
 			errMsg = runErr.Error()
 		} else if report != nil && report.HasFailures() {
 			status = "failed"
@@ -364,6 +368,15 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	maxAttempts := 1 + opts.MaxRetries
 
 	for _, step := range steps {
+		if ctx.Err() != nil {
+			report.Summary = summarizeSteps(report.Steps)
+			if report.InstallGatePRURL != "" {
+				report.Summary.PRsOpened++
+			}
+			report.ElapsedMS = elapsedMS(start)
+			return report, fmt.Errorf("migration canceled: %w", ctx.Err())
+		}
+
 		sRep := StepReport{
 			ID:         step.ID,
 			Wave:       step.Wave,
@@ -444,6 +457,21 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 
 		emitter.Emit(EventStepStarted, opts.RepoRoot, step.ID, 0, map[string]any{"wave": step.Wave, "scope": step.Scope, "branch": step.Branch, "base_branch": step.BaseBranch})
 		executed, pendingRcpt := executeStep(ctx, opts, emitter, runner, challengerRunner, step, scanRes, prompts, maxAttempts, primaryHead, protectedBaseBranches, initialPrimaryUntracked, explicitManifest, requiredManifestDigest)
+		if ctx.Err() != nil {
+			emitter.Emit(EventStepCompleted, opts.RepoRoot, step.ID, len(executed.Attempts), map[string]any{
+				"status":         executed.Status,
+				"verified":       false,
+				"commit_sha":     "",
+				"plateau_reason": executed.PlateauReason,
+			})
+			report.Steps = append(report.Steps, executed)
+			report.Summary = summarizeSteps(report.Steps)
+			if report.InstallGatePRURL != "" {
+				report.Summary.PRsOpened++
+			}
+			report.ElapsedMS = elapsedMS(start)
+			return report, fmt.Errorf("migration canceled: %w", ctx.Err())
+		}
 		if pendingRcpt != nil {
 			if writeErr := WriteReceiptAtomic(pendingRcpt.destPath, pendingRcpt.rcpt); writeErr != nil {
 				gitRestoreOrDeleteBranch(context.Background(), opts.RepoRoot, step.Branch, pendingRcpt.priorStepSHA)
@@ -581,6 +609,7 @@ func executeStep(
 	}
 
 	failStepSetup := func(checkName, errMsg string) (StepReport, *pendingStepReceipt) {
+		logProgress(opts.Progress, "latis migrate: step %s -> failed (%s): %s", step.ID, checkName, errMsg)
 		sRep.Status = StatusFailed
 		sRep.Attempts = append(sRep.Attempts, AttemptTrace{
 			Attempt:        1,
@@ -650,7 +679,7 @@ func executeStep(
 	}
 
 	if err := gitAddWorktree(ctx, opts.RepoRoot, wtDir, step.Branch, step.BaseBranch); err != nil {
-		return failStepSetup("git-worktree", err.Error())
+		return failStepSetup("git-worktree", formatWorktreeAddError(opts.RepoRoot, step.Branch, err))
 	}
 
 	// Refresh factual-tier scan on the actual base branch so stacked steps see Wave 1 upgrades.
@@ -703,6 +732,12 @@ func executeStep(
 	var priorTrace *AttemptTrace
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			sRep.Status = StatusFailed
+			cleanupFailedStep()
+			return sRep, nil
+		}
+
 		preAttemptSHA, _ := gitRevParse(ctx, wtDir, "HEAD")
 
 		brief := BuildStepBrief(BriefInput{
@@ -733,6 +768,21 @@ func executeStep(
 		})
 		timedOut := errors.Is(attemptCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 		attemptCancel()
+		if ctx.Err() != nil {
+			cancelErr := fmt.Errorf("migration canceled: %w", ctx.Err())
+			trace := AttemptTrace{
+				Attempt:        attempt,
+				AgentOutput:    truncateText(resp.Output, 4096),
+				AgentError:     cancelErr.Error(),
+				Checks:         []CheckResult{{Name: "signal-cancel", Passed: false, Error: cancelErr.Error()}},
+				FailureSummary: cancelErr.Error(),
+			}
+			logProgress(opts.Progress, "latis migrate: step %s attempt %d/%d -> canceled: %s", step.ID, attempt, maxAttempts, cancelErr.Error())
+			sRep.Attempts = append(sRep.Attempts, trace)
+			sRep.Status = StatusFailed
+			cleanupFailedStep()
+			return sRep, nil
+		}
 		if timedOut {
 			if agentErr != nil {
 				agentErr = fmt.Errorf("agent attempt timed out after %s: %w", opts.AgentTimeout, agentErr)
@@ -808,6 +858,14 @@ func executeStep(
 			trace.Checks = append(trace.Checks, chalCheck)
 			checks = trace.Checks
 			trace.Passed = trace.Passed && chalCheck.Passed
+			if ctx.Err() != nil {
+				trace.Passed = false
+				trace.FailureSummary = fmt.Sprintf("migration canceled: %v", ctx.Err())
+				sRep.Attempts = append(sRep.Attempts, trace)
+				sRep.Status = StatusFailed
+				cleanupFailedStep()
+				return sRep, nil
+			}
 
 			// Re-verify branch binding unconditionally after challenger execution.
 			if branchViolation := checkBranchBinding(ctx, opts.RepoRoot, wtDir, snap, attemptCommitSHA, attemptTreeSHA); branchViolation != "" {
@@ -1034,7 +1092,7 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 	}
 
 	if addErr := gitAddWorktree(ctx, opts.RepoRoot, wtDir, gateBranch, opts.BaseBranch); addErr != nil {
-		return fmt.Errorf("create worktree for %s: %w", gateBranch, addErr)
+		return fmt.Errorf("create worktree for %s: %s", gateBranch, formatWorktreeAddError(opts.RepoRoot, gateBranch, addErr))
 	}
 
 	written, err := adapters.InitWithOptions(wtDir, "github-actions", adapters.InitOptions{
@@ -1210,4 +1268,79 @@ func shouldResetWorktreeForRetry(checks []CheckResult) bool {
 
 func elapsedMS(start time.Time) float64 {
 	return float64(time.Since(start).Microseconds()) / 1000.0
+}
+
+func formatWorktreeAddError(repoRoot, branch string, addErr error) string {
+	if addErr == nil {
+		return ""
+	}
+	raw := addErr.Error()
+	if branch != "" {
+		if wtPath, prunable, found := findRegisteredBranchWorktree(repoRoot, branch); found {
+			quotedPath := shellQuoteWorktreeArg(wtPath)
+			if prunable {
+				return fmt.Sprintf("stale worktree for branch %s registered at %s; recover with: git worktree remove --force %s (or git worktree prune) — %s", branch, wtPath, quotedPath, raw)
+			}
+			return fmt.Sprintf("branch %s is already checked out in live worktree %s; recover by switching branches there or running: git worktree remove %s — %s", branch, wtPath, quotedPath, raw)
+		}
+	}
+	lower := strings.ToLower(raw)
+	if strings.Contains(lower, "worktree") || strings.Contains(lower, "already checked out") || strings.Contains(lower, "already used") {
+		return fmt.Sprintf("git worktree conflict for branch %s; recover with: git worktree prune (or switch branches / run git worktree remove <path>) — %s", branch, raw)
+	}
+	return raw
+}
+
+func findRegisteredBranchWorktree(repoRoot, branch string) (wtPath string, prunable, found bool) {
+	out, err := runGit(context.Background(), repoRoot, "worktree", "list", "--porcelain")
+	if err != nil || out == "" {
+		return "", false, false
+	}
+	wantBranch := "refs/heads/" + branch
+	var curPath, curBranch string
+	var curPrunable bool
+	flush := func() bool {
+		if curPath != "" && curBranch == wantBranch {
+			wtPath = curPath
+			prunable = curPrunable
+			found = true
+			return true
+		}
+		curPath = ""
+		curBranch = ""
+		curPrunable = false
+		return false
+	}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			if flush() {
+				return wtPath, prunable, true
+			}
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "worktree "):
+			if curPath != "" && flush() {
+				return wtPath, prunable, true
+			}
+			curPath = strings.TrimSpace(strings.TrimPrefix(line, "worktree "))
+		case strings.HasPrefix(line, "branch "):
+			curBranch = strings.TrimSpace(strings.TrimPrefix(line, "branch "))
+		case line == "prunable" || strings.HasPrefix(line, "prunable "):
+			curPrunable = true
+		}
+	}
+	flush()
+	return wtPath, prunable, found
+}
+
+func shellQuoteWorktreeArg(p string) string {
+	if p == "" {
+		return "''"
+	}
+	if !strings.ContainsAny(p, " \t\n\r'\"\\$`!&;|<>()*?[]{}~#") {
+		return p
+	}
+	return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
 }

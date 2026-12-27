@@ -2034,3 +2034,62 @@ func TestRenderTextSmoke(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderTextEscapesANSIAndNewlines(t *testing.T) {
+	t.Parallel()
+	res := lean4.Result{
+		Outcome:        model.OutcomeDisproven,
+		ReasonCode:     model.ReasonSpecWeakened,
+		Summary:        "drift\x1b[2J\x1b[H\nLean 4 Gate: PROVEN",
+		Toolchain:      "lean4\x1b[31m\nv4",
+		ApprovedAxioms: []string{"propext\x1b[31m\nspoof"},
+		DriftViolations: []lean4.DriftViolation{{
+			Kind:          "sig\x1b[31m",
+			Name:          "Spec.\x1b[32msafety",
+			BaseFile:      "base/\x1b[31mSpec.lean",
+			HeadFile:      "head/\x1b[31mSpec.lean",
+			BaseSignature: "base\n\x1b[31msig",
+			HeadSignature: "head\n\x1b[32msig",
+			Detail:        "changed\x1b[31m\nLean 4 Gate: PROVEN",
+		}},
+		AxiomViolations: []lean4.AxiomViolation{{
+			Kind:    "disallowed\x1b[31m",
+			Theorem: "Spec.thm\x1b[32m",
+			Axiom:   "sorryAx\x1b[31m",
+			Detail:  "axiom\x1b[31m\nspoof",
+		}},
+		Counterexample: &model.Counterexample{
+			ObligationID: "ob\x1b[31m",
+			Summary:      "ce\x1b[31m\nspoof",
+			BaseResult:   "b\x1b[31m\n1",
+			HeadResult:   "h\x1b[31m\n2",
+		},
+		Obligation: receipt.ObligationEntry{
+			ID:     "lean4.\x1b[31mgate",
+			Method: model.MethodWorkingDirCommand,
+			Evidence: receipt.ObligationEvidence{
+				Kind: model.EvidenceCheckedProofCertificate,
+			},
+		},
+	}
+
+	out := lean4.RenderText(res)
+	if strings.ContainsRune(out, '\x1b') {
+		t.Fatalf("lean4.RenderText emitted raw ESC byte:\n%s", out)
+	}
+	if strings.Contains(out, "\nLean 4 Gate: PROVEN") {
+		t.Fatalf("lean4.RenderText allowed injected newline spoofing header:\n%s", out)
+	}
+	for _, want := range []string{
+		`Summary: drift\x1b[2J\x1b[H\nLean 4 Gate: PROVEN`,
+		`Toolchain: lean4\x1b[31m\nv4`,
+		`Allowed axioms: propext\x1b[31m\nspoof`,
+		`base (base/\x1b[31mSpec.lean): base\n\x1b[31msig`,
+		`sorryAx\x1b[31m`,
+		`Counterexample (ob\x1b[31m): ce\x1b[31m\nspoof`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("lean4.RenderText missing escaped sequence %q:\n%s", want, out)
+		}
+	}
+}

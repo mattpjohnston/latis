@@ -2,6 +2,7 @@ package verify_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -18,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -612,4 +614,199 @@ func TestRenderSSHDConfigAndSSHConfig(t *testing.T) {
 	if !strings.Contains(badRes.Error, "sshd -T failed:") {
 		t.Fatalf("expected SSHConfig error on broken config, got %+v", badRes)
 	}
+}
+
+func TestSSRFGuardBlocksIMDSUnconditionallyAndLoopbackPrivateWhenEnabled(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	t.Run("imds_and_disallowed_ip_helpers", func(t *testing.T) {
+		for _, host := range []string{
+			"metadata.google.internal",
+			"metadata.goog",
+			"sub.metadata.google.internal.",
+			"169.254.169.254",
+			"instance-data.ec2.internal",
+			"metadata.azure.internal",
+			"[fd00:ec2::254]",
+		} {
+			if !verify.IsBlockedIMDSHostname(host) {
+				t.Errorf("IsBlockedIMDSHostname(%q) = false, want true", host)
+			}
+		}
+		if verify.IsBlockedIMDSHostname("api.example.com") {
+			t.Errorf("IsBlockedIMDSHostname(api.example.com) = true, want false")
+		}
+
+		// Always blocked even with zero-value SSRFPolicy.
+		for _, ipStr := range []string{
+			"169.254.169.254",
+			"169.254.0.1",
+			"fe80::1",
+			"fd00:ec2::254",
+			"fd00:ec2::253",
+			"100.100.100.200",
+			"0.0.0.0",
+			"0.1.2.3",
+			"::",
+			"::127.0.0.1",
+			"::ffff:169.254.169.254",
+			"224.0.0.1",
+			"ff02::1",
+			"64:ff9b::169.254.169.254",
+			"64:ff9b::100.100.100.200",
+			"64:ff9b:1::a9fe:a9fe",
+			"64:ff9b:1::1",
+			"2001::1",
+		} {
+			ip := net.ParseIP(ipStr)
+			if !verify.IsDisallowedSSRFIP(ip, verify.SSRFPolicy{}) {
+				t.Errorf("IsDisallowedSSRFIP(%s, zero) = false, want true", ipStr)
+			}
+		}
+
+		// Loopback allowed by default, blocked when BlockLoopback=true.
+		for _, loopStr := range []string{"127.0.0.1", "::1"} {
+			ip := net.ParseIP(loopStr)
+			if verify.IsDisallowedSSRFIP(ip, verify.SSRFPolicy{}) {
+				t.Errorf("IsDisallowedSSRFIP(%s, zero) = true, want false", loopStr)
+			}
+			if !verify.IsDisallowedSSRFIP(ip, verify.SSRFPolicy{BlockLoopback: true}) {
+				t.Errorf("IsDisallowedSSRFIP(%s, BlockLoopback) = false, want true", loopStr)
+			}
+		}
+
+		// Private RFC1918/ULA, CGNAT/Tailscale (except 100.100.100.200 IMDS), and
+		// DNS64/NAT64 public translations allowed when BlockPrivate=false, blocked when BlockPrivate=true.
+		for _, privStr := range []string{
+			"10.0.0.1",
+			"172.16.0.1",
+			"192.168.1.1",
+			"fc00::1",
+			"100.64.1.2",
+			"64:ff9b::1.2.3.4",
+		} {
+			ip := net.ParseIP(privStr)
+			if verify.IsDisallowedSSRFIP(ip, verify.SSRFPolicy{}) {
+				t.Errorf("IsDisallowedSSRFIP(%s, zero) = true, want false", privStr)
+			}
+			if !verify.IsDisallowedSSRFIP(ip, verify.SSRFPolicy{BlockPrivate: true}) {
+				t.Errorf("IsDisallowedSSRFIP(%s, BlockPrivate) = false, want true", privStr)
+			}
+		}
+	})
+
+	t.Run("unconditional_imds_blocking_on_probe_tls", func(t *testing.T) {
+		for _, target := range []string{
+			"169.254.169.254:80",
+			"metadata.google.internal:443",
+			"metadata.goog:443",
+			"[fe80::1]:443",
+			"[fd00:ec2::254]:443",
+			"100.100.100.200:443",
+			"0.0.0.0:443",
+			"224.0.0.1:443",
+		} {
+			res := verify.ProbeTLSWithOptions(ctx, target, verify.ProbeTLSOptions{
+				Timeout:                500 * time.Millisecond,
+				CheckCleartextFallback: true,
+			})
+			if res.TCPConnected || res.ProbeIncomplete {
+				t.Fatalf("ProbeTLSWithOptions(%q) expected no TCP connection and ProbeIncomplete=false, got %+v", target, res)
+			}
+			if !strings.Contains(res.Error, "refusing connection") {
+				t.Fatalf("ProbeTLSWithOptions(%q) expected SSRF refusal error, got %+v", target, res)
+			}
+		}
+	})
+
+	t.Run("external_ssrf_policy_blocks_loopback_tls_and_cleartext_http_without_dialing", func(t *testing.T) {
+		var tlsHits atomic.Int32
+		tlsLn, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tlsLn.Close() }()
+		go func() {
+			for {
+				c, acceptErr := tlsLn.Accept()
+				if acceptErr != nil {
+					return
+				}
+				tlsHits.Add(1)
+				_ = c.Close()
+			}
+		}()
+
+		var httpHits atomic.Int32
+		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			httpHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer httpSrv.Close()
+
+		extPolicy := verify.SSRFPolicy{BlockLoopback: true, BlockPrivate: true}
+		for _, addr := range []string{
+			tlsLn.Addr().String(),
+			httpSrv.Listener.Addr().String(),
+			"localhost:443",
+			"[::1]:443",
+			"10.0.0.1:443",
+			"172.16.0.1:443",
+			"192.168.1.1:443",
+			"[fc00::1]:443",
+			"100.64.1.2:443",
+			"[64:ff9b::1.2.3.4]:443",
+			"[64:ff9b:1::1]:443",
+		} {
+			res := verify.ProbeTLSWithOptions(ctx, addr, verify.ProbeTLSOptions{
+				InsecureSkipVerify:     true,
+				Timeout:                500 * time.Millisecond,
+				CheckCleartextFallback: true,
+				SSRFPolicy:             extPolicy,
+			})
+			if res.TCPConnected || res.CleartextObserved {
+				t.Fatalf("ProbeTLSWithOptions(%q, external SSRF) unexpectedly connected: %+v", addr, res)
+			}
+			if !strings.Contains(res.Error, "refusing connection") {
+				t.Fatalf("ProbeTLSWithOptions(%q, external SSRF) expected refusal error, got %+v", addr, res)
+			}
+		}
+		if tlsHits.Load() != 0 || httpHits.Load() != 0 {
+			t.Fatalf("expected 0 connections to loopback listeners under BlockLoopback, got tls=%d http=%d", tlsHits.Load(), httpHits.Load())
+		}
+	})
+
+	t.Run("dial_guarded_shared_deadline_and_cancel", func(t *testing.T) {
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		if conn, err := verify.DialGuarded(canceledCtx, &net.Dialer{Timeout: 250 * time.Millisecond}, "tcp", "localhost:1", verify.SSRFPolicy{}); err == nil {
+			_ = conn.Close()
+			t.Fatal("expected DialGuarded to fail immediately on canceled context")
+		}
+
+		// Successful loopback dial through DialGuarded with positive timeout still returns usable connection after defer cancel().
+		ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ln.Close() }()
+		go func() {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			_, _ = io.WriteString(c, "pong")
+			_ = c.Close()
+		}()
+		conn, err := verify.DialGuarded(ctx, &net.Dialer{Timeout: time.Second}, "tcp", ln.Addr().String(), verify.SSRFPolicy{})
+		if err != nil {
+			t.Fatalf("DialGuarded loopback failed: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+		got, err := io.ReadAll(conn)
+		if err != nil || string(got) != "pong" {
+			t.Fatalf("expected connection to remain open after DialGuarded returns, got %q err=%v", string(got), err)
+		}
+	})
 }

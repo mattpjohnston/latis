@@ -7,6 +7,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/fleet"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/rollup"
 )
 
 func TestFleetRenderMarkdownProvenance(t *testing.T) {
@@ -97,11 +98,60 @@ func TestFleetRenderMarkdownProvenance(t *testing.T) {
 	}
 	escMD := fleet.RenderMarkdown(escRep)
 	for _, want := range []string{
-		"- **``repo`1 name``** (`completed`)",
-		"- Base branch: ``main`x y``",
+		"- **``repo`1\\nname``** (`completed`)",
+		"- Base branch: ``main`x\\ny``",
 	} {
 		if !strings.Contains(escMD, want) {
 			t.Errorf("fleet provenance markdown missing %q:\n%s", want, escMD)
+		}
+	}
+}
+
+func TestFleetPresentationZeroAssetReadinessPluralizationAndANSIEscaping(t *testing.T) {
+	t.Parallel()
+	rep := &fleet.Report{
+		FleetName: "agent-fleet\x1b[2J",
+		StateDir:  "/tmp/state",
+		Policy:    string(policy.ProfileNSAHybrid2026),
+		Pack:      model.PackAgentSec,
+		Summary: fleet.Summary{
+			TotalRepos:               1,
+			Completed:                1,
+			EndpointsDiscovered:      1,
+			EstateReadinessAvailable: false,
+			EstateReadinessPct:       0,
+		},
+		Repos: []fleet.RepoCheckpoint{
+			{
+				RepoID: "agent-repo",
+				Status: fleet.RepoCompleted,
+				Pack:   model.PackAgentSec,
+			},
+		},
+		Rollup: &fleet.RollupArtifacts{
+			Summary: &rollup.Summary{
+				TotalRepos:         1,
+				TotalAssets:        0,
+				ReadinessAvailable: false,
+				ReadinessPct:       0,
+			},
+		},
+	}
+
+	md := fleet.RenderMarkdown(rep)
+	if strings.ContainsRune(md, '\x1b') {
+		t.Fatalf("fleet markdown leaked raw ESC byte:\n%q", md)
+	}
+	if strings.Contains(md, "100.0%") {
+		t.Fatalf("fleet markdown with 0 CBOM assets must never report 100.0%% readiness:\n%s", md)
+	}
+	for _, want := range []string{
+		`- Fleet: ` + "`agent-fleet\\x1b[2J`",
+		"- Findings: 0 active (0 error), 1 discovered endpoint\n",
+		"- PQC CBOM readiness: n/a (0 cryptographic assets across 1 CBOM)\n",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("fleet markdown missing %q:\n%s", want, md)
 		}
 	}
 }

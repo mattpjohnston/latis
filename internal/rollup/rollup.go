@@ -29,14 +29,15 @@ type EstateAsset struct {
 
 // RepoSummary aggregates posture counts for one repository inside an estate.
 type RepoSummary struct {
-	Repo              string  `json:"repo"`
-	CommitSHA         string  `json:"commit_sha,omitempty"`
-	TotalAssets       int     `json:"total_assets"`
-	PQCReady          int     `json:"pqc_ready"`
-	Stopgap           int     `json:"stopgap"`
-	QuantumSafe       int     `json:"quantum_safe"`
-	QuantumVulnerable int     `json:"quantum_vulnerable"`
-	ReadinessPct      float64 `json:"readiness_pct"`
+	Repo               string  `json:"repo"`
+	CommitSHA          string  `json:"commit_sha,omitempty"`
+	TotalAssets        int     `json:"total_assets"`
+	PQCReady           int     `json:"pqc_ready"`
+	Stopgap            int     `json:"stopgap"`
+	QuantumSafe        int     `json:"quantum_safe"`
+	QuantumVulnerable  int     `json:"quantum_vulnerable"`
+	ReadinessAvailable bool    `json:"readiness_available"`
+	ReadinessPct       float64 `json:"readiness_pct"`
 }
 
 // VulnerableAlgoCount ranks the most prevalent quantum-vulnerable algorithms across the estate.
@@ -47,16 +48,17 @@ type VulnerableAlgoCount struct {
 
 // Summary holds the multi-repo portfolio cryptographic rollup.
 type Summary struct {
-	TotalRepos        int                   `json:"total_repos"`
-	TotalAssets       int                   `json:"total_assets"`
-	PQCReady          int                   `json:"pqc_ready"`
-	Stopgap           int                   `json:"stopgap"`
-	QuantumSafe       int                   `json:"quantum_safe"`
-	QuantumVulnerable int                   `json:"quantum_vulnerable"`
-	ReadinessPct      float64               `json:"readiness_pct"`
-	Repos             []RepoSummary         `json:"repos"`
-	TopVulnerable     []VulnerableAlgoCount `json:"top_vulnerable"`
-	Assets            []EstateAsset         `json:"-"`
+	TotalRepos         int                   `json:"total_repos"`
+	TotalAssets        int                   `json:"total_assets"`
+	PQCReady           int                   `json:"pqc_ready"`
+	Stopgap            int                   `json:"stopgap"`
+	QuantumSafe        int                   `json:"quantum_safe"`
+	QuantumVulnerable  int                   `json:"quantum_vulnerable"`
+	ReadinessAvailable bool                  `json:"readiness_available"`
+	ReadinessPct       float64               `json:"readiness_pct"`
+	Repos              []RepoSummary         `json:"repos"`
+	TopVulnerable      []VulnerableAlgoCount `json:"top_vulnerable"`
+	Assets             []EstateAsset         `json:"-"`
 }
 
 type rawCBOM struct {
@@ -200,12 +202,12 @@ func AggregateDocuments(docs []Document) (*Summary, error) {
 			summary.Assets = append(summary.Assets, row)
 		}
 
-		rs.ReadinessPct = calcReadiness(rs.TotalAssets, rs.QuantumVulnerable)
+		rs.ReadinessPct, rs.ReadinessAvailable = calcReadiness(rs.TotalAssets, rs.QuantumVulnerable)
 		summary.Repos = append(summary.Repos, rs)
 	}
 
 	summary.TotalRepos = len(summary.Repos)
-	summary.ReadinessPct = calcReadiness(summary.TotalAssets, summary.QuantumVulnerable)
+	summary.ReadinessPct, summary.ReadinessAvailable = calcReadiness(summary.TotalAssets, summary.QuantumVulnerable)
 
 	for name, cnt := range vulnCounts {
 		summary.TopVulnerable = append(summary.TopVulnerable, VulnerableAlgoCount{Name: name, Count: cnt})
@@ -265,10 +267,10 @@ ORDER BY occurrences DESC, name ASC;
 `, escaped)
 }
 
-func calcReadiness(total, vulnerable int) float64 {
+func calcReadiness(total, vulnerable int) (float64, bool) {
 	if total == 0 {
-		return 100.0
+		return 0.0, false
 	}
 	safe := float64(total - vulnerable)
-	return float64(int((safe/float64(total))*1000+0.5)) / 10.0
+	return float64(int((safe/float64(total))*1000+0.5)) / 10.0, true
 }

@@ -291,7 +291,7 @@ func TestPresentationPreservesScanContextAndEscapesMarkdown(t *testing.T) {
 		},
 	}
 	diffText := output.RenderDiffText(diffRes)
-	wantDiffCmd := "Next (run from a checkout of the compared head revision): latis plan '/tmp/my edge repo' --base 'base`ref\nnext' --policy cnsa-2.0 --pack all --markdown plan.md"
+	wantDiffCmd := "Next (run from a checkout of the compared head revision): latis plan '/tmp/my edge repo' --base 'base`ref\\nnext' --policy cnsa-2.0 --pack all --markdown plan.md"
 	if !strings.Contains(diffText, wantDiffCmd) {
 		t.Errorf("RenderDiffText lost context; want %q in:\n%s", wantDiffCmd, diffText)
 	}
@@ -303,7 +303,7 @@ func TestPresentationPreservesScanContextAndEscapesMarkdown(t *testing.T) {
 	prMD := output.RenderPRMarkdown(diffRes)
 	assertNoANSIOrEmptyCode(t, "escaped prMD", prMD)
 	// PR comments run inside the checked-out PR (`.`), while preserving non-default policy and pack.
-	wantPRCmd := "_Plan remediation (run from a checkout of the compared head revision): ``latis plan . --base 'base`ref next' --policy cnsa-2.0 --pack all --markdown plan.md``._"
+	wantPRCmd := "_Plan remediation (run from a checkout of the compared head revision): ``latis plan . --base 'base`ref\\nnext' --policy cnsa-2.0 --pack all --markdown plan.md``._"
 	if !strings.Contains(prMD, wantPRCmd) {
 		t.Errorf("RenderPRMarkdown lost policy/pack context; want %q in:\n%s", wantPRCmd, prMD)
 	}
@@ -315,8 +315,8 @@ func TestPresentationPreservesScanContextAndEscapesMarkdown(t *testing.T) {
 			if !strings.HasSuffix(line, "|") {
 				t.Errorf("escaped table row missing closing pipe: %s", line)
 			}
-			if !strings.Contains(line, "``dir/a`b\\|c d.conf:7``") {
-				t.Errorf("expected variable-length backticks, escaped pipe, and normalized newline in row: %s", line)
+			if !strings.Contains(line, "``dir/a`b\\|c\\nd.conf:7``") {
+				t.Errorf("expected variable-length backticks, escaped pipe, and escaped newline in row: %s", line)
 			}
 		}
 	}
@@ -340,7 +340,7 @@ func TestPresentationPreservesScanContextAndEscapesMarkdown(t *testing.T) {
 		},
 	}, "main")
 	escPlanMD := plan.RenderMarkdown(escPlan)
-	if !strings.Contains(escPlanMD, "- Target: ``repo`1 name``") {
+	if !strings.Contains(escPlanMD, "- Target: ``repo`1\\nname``") {
 		t.Errorf("plan.RenderMarkdown did not escape Target backtick/newline:\n%s", escPlanMD)
 	}
 	if !strings.Contains(escPlanMD, "``nginx/a`b.conf:3``") {
@@ -672,5 +672,115 @@ func TestPresentationAgentSecPackScanAndDiff(t *testing.T) {
 	}
 	if strings.Contains(exemptAgentText, "Waiver fingerprint: latis-agent-src-7777") || strings.Contains(exemptAgentPR, "Waiver fingerprint:") {
 		t.Errorf("agent-security inline exemption regression must not label SourceFingerprint as Waiver fingerprint")
+	}
+}
+
+func TestPresentationEscapesANSIControlCodesAndDisclosesCoverageGaps(t *testing.T) {
+	t.Parallel()
+
+	spoofFile := "dir/\x1b[2J\x1b[HClean: 0 active findings\n\u009b31mnginx.conf"
+	spoofMsg := "Weak TLS\x1b]52;c;ZXY=\x07\nClean: 0 active findings"
+	scan := &model.ScanResult{
+		Repo:              "repo/\x1b[31mname",
+		Policy:            string(policy.ProfileNSAHybrid2026),
+		FilesScanned:      3,
+		NonRegularSkipped: 1,
+		SizeSkipped:       1,
+		SizeSkippedFiles:  []string{"big/nginx.conf"},
+		ParseErrors:       1,
+		ParseErrorFiles:   []string{"openapi.json"},
+		ActiveFindings: []model.Finding{
+			{
+				Fingerprint: "latis-spoof",
+				RuleID:      policy.RuleTLSVersion,
+				File:        spoofFile,
+				Line:        2,
+				Message:     spoofMsg,
+				Severity:    model.SeverityError,
+			},
+		},
+	}
+
+	scanText := output.RenderScanText(scan)
+	planMD := plan.RenderMarkdown(plan.Build(scan, "main\x1b[2J"))
+
+	diffRes := &model.DiffResult{
+		Repo:             "repo/\x1b[31mname",
+		Policy:           string(policy.ProfileNSAHybrid2026),
+		Range:            "main..head\x1b[2J",
+		GateStatus:       model.GateFail,
+		SizeSkipped:      1,
+		SizeSkippedFiles: []string{"nginx.conf"},
+		ParseErrors:      1,
+		ParseErrorFiles:  []string{"openapi.json"},
+		Regressions: []model.Finding{
+			{
+				Fingerprint: "latis-reg-spoof",
+				RuleID:      policy.RuleGateTLSDowngrade,
+				File:        spoofFile,
+				Line:        2,
+				Message:     spoofMsg,
+				Severity:    model.SeverityError,
+			},
+		},
+		ChangedFiles: []string{spoofFile, "nginx.conf", "openapi.json"},
+	}
+	diffRes.ComputeDecision(false)
+	diffText := output.RenderDiffText(diffRes)
+	prMD := output.RenderPRMarkdown(diffRes)
+
+	for label, rendered := range map[string]string{
+		"RenderScanText":   scanText,
+		"RenderDiffText":   diffText,
+		"RenderPRMarkdown": prMD,
+		"planMarkdown":     planMD,
+	} {
+		if strings.ContainsRune(rendered, '\x1b') || strings.ContainsRune(rendered, '\x07') || strings.ContainsRune(rendered, '\u009b') {
+			t.Fatalf("%s leaked raw terminal control code:\n%q", label, rendered)
+		}
+		if strings.Contains(rendered, "\nClean: 0 active findings") {
+			t.Fatalf("%s allowed newline spoofing of Clean verdict:\n%s", label, rendered)
+		}
+		if !strings.Contains(rendered, `\x1b[2J\x1b[HClean: 0 active findings\n\x9b31mnginx.conf`) {
+			t.Fatalf("%s did not visibly escape filename control codes:\n%s", label, rendered)
+		}
+	}
+
+	for _, want := range []string{
+		"1 skipped >2 MiB",
+		"1 non-regular skipped",
+		"1 parse error",
+		"Skipped >2 MiB: big/nginx.conf",
+		"Parse error files: openapi.json",
+	} {
+		if !strings.Contains(scanText, want) {
+			t.Errorf("RenderScanText missing %q:\n%s", want, scanText)
+		}
+	}
+
+	// Oversized-only diff result (0 scanned regressions, 1 skipped >2 MiB changed file) renders FAIL coverage gap.
+	sizeOnlyDiff := &model.DiffResult{
+		Repo:             "acme/edge",
+		Policy:           string(policy.ProfileNSAHybrid2026),
+		Range:            "main..HEAD",
+		GateStatus:       model.GatePass,
+		SizeSkipped:      1,
+		SizeSkippedFiles: []string{"nginx.conf"},
+		ChangedFiles:     []string{"nginx.conf"},
+	}
+	sizeOnlyDiff.ComputeDecision(false)
+	sizeDiffText := output.RenderDiffText(sizeOnlyDiff)
+	sizePRMD := output.RenderPRMarkdown(sizeOnlyDiff)
+	if !strings.Contains(sizeDiffText, "Latis PQC gate: FAIL (coverage gap: 1 changed file skipped >2 MiB)") ||
+		!strings.Contains(sizeDiffText, "Skipped >2 MiB: 1 (nginx.conf)") {
+		t.Fatalf("unexpected oversized-only RenderDiffText:\n%s", sizeDiffText)
+	}
+	if !strings.Contains(sizePRMD, "### Latis PQC gate: FAIL (coverage gap: 1 changed file skipped >2 MiB)") ||
+		!strings.Contains(sizePRMD, "- Skipped (>2 MiB): 1 (`nginx.conf`)") ||
+		!strings.Contains(sizePRMD, "Coverage gap: 1 changed file exceeded the 2 MiB static scan limit (`nginx.conf`)") {
+		t.Fatalf("unexpected oversized-only RenderPRMarkdown:\n%s", sizePRMD)
+	}
+	if strings.Contains(sizePRMD, "|Kind|Rule|Location|Finding|") {
+		t.Fatalf("oversized-only RenderPRMarkdown should omit empty findings table:\n%s", sizePRMD)
 	}
 }

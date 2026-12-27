@@ -988,26 +988,6 @@ func codexMCPServerParts(section string) (string, string) {
 
 // --- CI Workflow Scanner (.github/workflows/*.yml|*.yaml, .gitlab-ci.yml) ---
 
-func (e *agentSecEmitter) scanCIWorkflowFile(norm string, data []byte) {
-	docs, err := parseHardeningStructuredDocs(norm, stripUTF8BOM(data))
-	if err != nil {
-		return
-	}
-	lowerNorm := strings.ToLower(norm)
-	isGitLab := lowerNorm == ".gitlab-ci.yml" || lowerNorm == ".gitlab-ci.yaml"
-	for _, doc := range docs {
-		root := unwrapYAMLDocument(doc)
-		if root == nil || root.Kind != yaml.MappingNode {
-			continue
-		}
-		if isGitLab {
-			e.scanGitLabCIWorkflow(root)
-		} else {
-			e.scanGitHubActionsWorkflow(root)
-		}
-	}
-}
-
 type workflowPermSummary struct {
 	writeAll     bool
 	writeScopes  []string

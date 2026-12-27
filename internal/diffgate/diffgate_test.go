@@ -493,3 +493,108 @@ func TestDiffGateRootTestdataSuppressionMatchesNested(t *testing.T) {
 		})
 	}
 }
+
+func TestDiffGateOversizedChangedFileFailsClosedWithSizeSkipped(t *testing.T) {
+	t.Parallel()
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := newGitTestRepo(t)
+	r.write("README.md", "# base\n")
+	r.commitAll("initial base")
+
+	r.branch("pr-huge-nginx")
+	oversizedNginx := "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1;\n  # " +
+		strings.Repeat("a", 2300*1024) + "\n}\n"
+	r.write("nginx.conf", oversizedNginx)
+	// Non-scannable >2 MiB binary asset must not count as size-skipped.
+	r.write("assets/hero.bin", strings.Repeat("b", 2100*1024))
+	r.commitAll("add 2.3 MiB nginx.conf with TLSv1")
+
+	res, err := diffgate.EvaluateRangeWithOptions(t.Context(), r.dir, "main..pr-huge-nginx", pol, model.DiffEvalOptions{})
+	if err != nil {
+		t.Fatalf("EvaluateRangeWithOptions: %v", err)
+	}
+	if invErr := res.ValidateInvariants(); invErr != nil {
+		t.Fatalf("ValidateInvariants: %v", invErr)
+	}
+	if res.Decision != model.GateFail {
+		t.Fatalf("expected Decision=FAIL when 2.3 MiB nginx.conf skipped unread, got Decision=%s GateStatus=%s", res.Decision, res.GateStatus)
+	}
+	if res.SizeSkipped != 1 || len(res.SizeSkippedFiles) != 1 || res.SizeSkippedFiles[0] != "nginx.conf" {
+		t.Fatalf("expected SizeSkipped=1 ([nginx.conf]), got %d (%v)", res.SizeSkipped, res.SizeSkippedFiles)
+	}
+	if len(res.BlockingReasons) != 1 || res.BlockingReasons[0] != "size_skipped" {
+		t.Fatalf("expected BlockingReasons=[size_skipped], got %v", res.BlockingReasons)
+	}
+}
+
+func TestDiffGateOversizedBaseFileFailsClosed(t *testing.T) {
+	t.Parallel()
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oversizedPQC := "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n  # " +
+		strings.Repeat("a", scanner.MaxFileBytes+64*1024) + "\n}\n"
+
+	t.Run("symlink_replaces_oversized_base_pqc_nginx", func(t *testing.T) {
+		t.Parallel()
+		r := newGitTestRepo(t)
+		r.write("nginx.conf", oversizedPQC)
+		r.commitAll("base with >2 MiB PQC nginx.conf")
+
+		r.branch("pr-replace-with-symlink")
+		if rmErr := os.Remove(filepath.Join(r.dir, "nginx.conf")); rmErr != nil {
+			t.Fatal(rmErr)
+		}
+		if symErr := os.Symlink("other.conf", filepath.Join(r.dir, "nginx.conf")); symErr != nil {
+			t.Fatal(symErr)
+		}
+		r.commitAll("replace >2 MiB nginx.conf with symlink")
+
+		res, evalErr := diffgate.EvaluateRangeWithOptions(t.Context(), r.dir, "main..pr-replace-with-symlink", pol, model.DiffEvalOptions{})
+		if evalErr != nil {
+			t.Fatalf("EvaluateRangeWithOptions: %v", evalErr)
+		}
+		if invErr := res.ValidateInvariants(); invErr != nil {
+			t.Fatalf("ValidateInvariants: %v", invErr)
+		}
+		if res.Decision != model.GateFail {
+			t.Fatalf("expected Decision=FAIL when >2 MiB base nginx.conf replaced by symlink, got Decision=%s GateStatus=%s", res.Decision, res.GateStatus)
+		}
+		if res.SizeSkipped != 1 || len(res.SizeSkippedFiles) != 1 || res.SizeSkippedFiles[0] != "nginx.conf" {
+			t.Fatalf("expected SizeSkipped=1 ([nginx.conf]), got %d (%v)", res.SizeSkipped, res.SizeSkippedFiles)
+		}
+		if len(res.BlockingReasons) != 1 || res.BlockingReasons[0] != "size_skipped" {
+			t.Fatalf("expected BlockingReasons=[size_skipped], got %v", res.BlockingReasons)
+		}
+	})
+
+	t.Run("shrunk_oversized_base_pqc_nginx_drops_hybrid_kex", func(t *testing.T) {
+		t.Parallel()
+		r := newGitTestRepo(t)
+		r.write("nginx.conf", oversizedPQC)
+		r.commitAll("base with >2 MiB PQC nginx.conf")
+
+		r.branch("pr-shrink-drop-pqc")
+		r.write("nginx.conf", "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.3;\n}\n")
+		r.commitAll("shrink nginx.conf below 2 MiB and drop X25519MLKEM768")
+
+		res, evalErr := diffgate.EvaluateRangeWithOptions(t.Context(), r.dir, "main..pr-shrink-drop-pqc", pol, model.DiffEvalOptions{})
+		if evalErr != nil {
+			t.Fatalf("EvaluateRangeWithOptions: %v", evalErr)
+		}
+		if invErr := res.ValidateInvariants(); invErr != nil {
+			t.Fatalf("ValidateInvariants: %v", invErr)
+		}
+		if res.Decision != model.GateFail {
+			t.Fatalf("expected Decision=FAIL when >2 MiB base nginx.conf shrunk below 2 MiB, got Decision=%s GateStatus=%s", res.Decision, res.GateStatus)
+		}
+		if res.SizeSkipped != 1 || len(res.SizeSkippedFiles) != 1 || res.SizeSkippedFiles[0] != "nginx.conf" {
+			t.Fatalf("expected SizeSkipped=1 ([nginx.conf]), got %d (%v)", res.SizeSkipped, res.SizeSkippedFiles)
+		}
+	})
+}

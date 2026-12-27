@@ -8,8 +8,10 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/mattpjohnston/latis/internal/adapters"
@@ -120,7 +122,7 @@ Usage:
   latis verify-step [path]       Verify an independently authored change (base..head) against immutable git objects
   latis receipt verify <path> [flags]  Verify a latis-receipt/v1 verification receipt (integrity, git binding, anti-drift, optional replay)
   latis proof <lrat|lean|sshd-diff>    Verify SAT LRAT proofs, Lean 4 projects, or sshd -T semantic non-regression
-  latis mcp [flags]              Run thin read-only pure-Go stdio JSON-RPC 2.0 MCP server (--allow-exec=false by default)
+  latis mcp [flags]              Run thin read-only pure-Go stdio JSON-RPC 2.0 MCP server (--allow-exec=false, --allow-probe=false by default)
   latis probe [targets...]       Probe live TLS, SSH, and JWKS/OIDC endpoints (or --discover <path>) into CycloneDX 1.7 CBOM and SARIF 2.1.0
   latis plan [path] [flags]      Build dependency-ordered stacked-PR and infra remediation plan
   latis migrate [path] [flags]   Execute bounded, adversarially verified wave remediation steps
@@ -147,6 +149,9 @@ func runScan(ctx context.Context, args []string) (int, error) {
 	repo, err := parseRepoFlags(fs, args)
 	if err != nil {
 		return 2, err
+	}
+	if flagErr := validateExplicitPolicyAndPackFlags(fs); flagErr != nil {
+		return 2, flagErr
 	}
 
 	pol, err := policy.Default(*polName)
@@ -202,6 +207,9 @@ func runDiff(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
+	if flagErr := validateExplicitPolicyAndPackFlags(fs); flagErr != nil {
+		return 2, flagErr
+	}
 
 	pol, err := policy.Default(*polName)
 	if err != nil {
@@ -254,20 +262,42 @@ func runVerify(ctx context.Context, args []string) (int, error) {
 	sshConfigs := fs.String("sshd-config", "", "comma-separated sshd_config paths to verify offline with rootless sshd -T")
 	loopback := fs.Bool("loopback", true, "run native Go loopback X25519MLKEM768 + downgrade self-test when no targets passed")
 
-	if err := fs.Parse(args); err != nil {
+	posArgs, err := parseInterleavedFlags(fs, args)
+	if err != nil {
 		return 2, err
 	}
+	if len(posArgs) > 0 {
+		return 2, fmt.Errorf("unexpected positional arguments to verify: %v (pass targets via --tls <host:port> or --sshd-config <path>)", posArgs)
+	}
+
+	tlsExplicit := false
+	sshConfigsExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "tls":
+			tlsExplicit = true
+		case "sshd-config":
+			sshConfigsExplicit = true
+		}
+	})
 
 	start := time.Now()
 	rep := verify.Report{}
 	failed := false
 
-	if *tlsTargets != "" {
+	if tlsExplicit {
+		var tlsList []string
 		for _, t := range strings.Split(*tlsTargets, ",") {
 			t = strings.TrimSpace(t)
 			if t == "" {
 				continue
 			}
+			tlsList = append(tlsList, t)
+		}
+		if len(tlsList) == 0 {
+			return 2, errors.New("empty target argument for --tls (expected host:port)")
+		}
+		for _, t := range tlsList {
 			r := verify.ProbeTLSWithOptions(ctx, t, verify.ProbeTLSOptions{
 				InsecureSkipVerify:     *insecure,
 				Timeout:                5 * time.Second,
@@ -279,13 +309,6 @@ func runVerify(ctx context.Context, args []string) (int, error) {
 			}
 		}
 	}
-
-	sshConfigsExplicit := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "sshd-config" {
-			sshConfigsExplicit = true
-		}
-	})
 
 	if sshConfigsExplicit {
 		var sshPaths []string
@@ -308,7 +331,7 @@ func runVerify(ctx context.Context, args []string) (int, error) {
 		}
 	}
 
-	if *loopback && *tlsTargets == "" && !sshConfigsExplicit {
+	if *loopback && !tlsExplicit && !sshConfigsExplicit {
 		pqcRes, classicRes, err := verify.LoopbackSelfTest(ctx)
 		if err != nil {
 			return 1, err
@@ -318,6 +341,10 @@ func runVerify(ctx context.Context, args []string) (int, error) {
 		if !pqcRes.PQCKEXActive || classicRes.PQCKEXActive {
 			failed = true
 		}
+	}
+
+	if len(rep.TLSProbes) == 0 && len(rep.SSHChecks) == 0 && rep.LoopbackPQC == nil {
+		return 2, errors.New("no verification checks ran (pass --tls <host:port>, --sshd-config <path>, or --loopback=true)")
 	}
 
 	rep.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
@@ -348,14 +375,12 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 	failOnError := fs.Bool("fail-on-error", false, "exit 1 if any error-severity finding is active")
 	jsonOut := fs.Bool("json", true, "print JSON report to stdout")
 
-	var leadingTargets []string
-	i := 0
-	for i < len(args) && !strings.HasPrefix(args[i], "-") {
-		leadingTargets = append(leadingTargets, args[i])
-		i++
-	}
-	if err := fs.Parse(args[i:]); err != nil {
+	posTargets, err := parseInterleavedFlags(fs, args)
+	if err != nil {
 		return 2, err
+	}
+	if flagErr := validateExplicitPolicyAndPackFlags(fs); flagErr != nil {
+		return 2, flagErr
 	}
 	if *timeout <= 0 {
 		return 2, fmt.Errorf("invalid --timeout %s (must be > 0)", *timeout)
@@ -473,7 +498,7 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 			appendTarget(t)
 		}
 	}
-	for _, arg := range append(leadingTargets, fs.Args()...) {
+	for _, arg := range posTargets {
 		t, parseErr := probe.ParseTarget(arg)
 		if parseErr != nil {
 			return 2, parseErr
@@ -510,13 +535,11 @@ func runProbe(ctx context.Context, args []string) (int, error) {
 	}
 
 	if strings.TrimSpace(*saveAuditStateRepo) != "" {
-		auditLedger, loadErr := policy.LoadAuditState(*saveAuditStateRepo)
-		if loadErr != nil {
-			return 1, loadErr
-		}
-		auditLedger.RecordFindings(rep.Scan.ActiveFindings, "", "", time.Now().UTC())
-		if saveErr := auditLedger.Save(*saveAuditStateRepo); saveErr != nil {
-			return 1, saveErr
+		if _, updateErr := policy.UpdateAuditState(*saveAuditStateRepo, func(auditLedger *policy.AuditStateLedger) error {
+			auditLedger.RecordFindings(rep.Scan.ActiveFindings, "", "", time.Now().UTC())
+			return nil
+		}); updateErr != nil {
+			return 1, updateErr
 		}
 	}
 
@@ -553,6 +576,9 @@ func runPlan(ctx context.Context, args []string) (int, error) {
 	repo, err := parseRepoFlags(fs, args)
 	if err != nil {
 		return 2, err
+	}
+	if flagErr := validateExplicitPolicyAndPackFlags(fs); flagErr != nil {
+		return 2, flagErr
 	}
 	pack, err := policy.ParsePack(*packName)
 	if err != nil {
@@ -680,6 +706,9 @@ func hasAnyJSONKey(obj map[string]json.RawMessage, keys ...string) bool {
 }
 
 func runMigrate(ctx context.Context, args []string) (int, error) {
+	sigCtx, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
 	fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
 	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | agent-sec | all)")
@@ -780,6 +809,9 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 	if _, verErr := adapters.NormalizeReleaseVersion(*gateReleaseVersion); verErr != nil {
 		return failValidation(verErr)
 	}
+	if flagErr := validateExplicitPolicyAndPackFlags(fs); flagErr != nil {
+		return failValidation(flagErr)
+	}
 
 	pol, err := policy.Default(*polName)
 	if err != nil {
@@ -808,7 +840,7 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 		}
 	}
 
-	rep, err := migrate.Run(ctx, migrate.Options{
+	rep, err := migrate.Run(sigCtx, migrate.Options{
 		RepoRoot:             repo,
 		Policy:               pol,
 		BaseBranch:           *baseBranch,
@@ -866,6 +898,9 @@ func runInit(args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
+	if flagErr := validateExplicitPolicyAndPackFlags(fs); flagErr != nil {
+		return 2, flagErr
+	}
 	pack, err := policy.ParsePack(*packName)
 	if err != nil {
 		return 2, err
@@ -906,29 +941,31 @@ func runFeedback(args []string) (int, error) {
 	reason := fs.String("reason", "", "triage or waiver rationale")
 	expires := fs.String("expires", "", "optional expiry date (YYYY-MM-DD or RFC3339)")
 
-	if err := fs.Parse(args[1:]); err != nil {
+	posArgs, err := parseInterleavedFlags(fs, args[1:])
+	if err != nil {
 		return 2, err
+	}
+	if len(posArgs) > 0 {
+		return 2, fmt.Errorf("unexpected positional arguments to feedback set: %v", posArgs)
 	}
 	if *fp == "" || *status == "" {
 		return 2, fmt.Errorf("--fingerprint and --status are required")
 	}
 
-	ledger, err := policy.LoadFeedback(*repo)
-	if err != nil {
-		return 1, err
-	}
-	err = ledger.Upsert(policy.FeedbackEntry{
+	entry := policy.FeedbackEntry{
 		Fingerprint: model.Fingerprint(*fp),
 		RuleID:      model.RuleID(*rule),
 		File:        *file,
 		Status:      model.FeedbackStatus(*status),
 		Reason:      *reason,
 		ExpiresAt:   *expires,
-	})
-	if err != nil {
-		return 2, err
 	}
-	if err := ledger.Save(*repo); err != nil {
+	if valErr := (&policy.FeedbackLedger{}).Upsert(entry); valErr != nil {
+		return 2, valErr
+	}
+	if _, err := policy.UpdateFeedback(*repo, func(ledger *policy.FeedbackLedger) error {
+		return ledger.Upsert(entry)
+	}); err != nil {
 		return 1, err
 	}
 	fmt.Printf("saved feedback for %s (%s) in %s\n", *fp, *status, policy.LedgerPath(*repo))
@@ -944,24 +981,12 @@ func runAudit(args []string) (int, error) {
 		fs := flag.NewFlagSet("audit status", flag.ContinueOnError)
 		repoFlag := fs.String("repo", "", "repository root (default \".\")")
 		jsonOut := fs.Bool("json", true, "print JSON summary to stdout")
-		hasLeadingPos := false
-		leadingPos := ""
-		parseArgs := args[1:]
-		if len(parseArgs) > 0 && !strings.HasPrefix(parseArgs[0], "-") {
-			hasLeadingPos = true
-			leadingPos = parseArgs[0]
-			parseArgs = parseArgs[1:]
-		}
-		if err := fs.Parse(parseArgs); err != nil {
+		posArgs, err := parseInterleavedFlags(fs, args[1:])
+		if err != nil {
 			return 2, err
 		}
-		var posArgs []string
-		if hasLeadingPos {
-			posArgs = append(posArgs, leadingPos)
-		}
-		posArgs = append(posArgs, fs.Args()...)
 		if len(posArgs) > 1 {
-			return 2, fmt.Errorf("unexpected extra arguments to audit status: %v", posArgs[1:])
+			return 2, fmt.Errorf("unexpected positional arguments to audit status: %v", posArgs[1:])
 		}
 		repo := strings.TrimSpace(*repoFlag)
 		if repo != "" && len(posArgs) > 0 {
@@ -1004,11 +1029,12 @@ func runAudit(args []string) (int, error) {
 		rule := fs.String("rule", "", "rule ID")
 		file := fs.String("file", "", "relative file path or live target ref")
 		reason := fs.String("reason", "", "verification or rejection rationale")
-		if err := fs.Parse(args[1:]); err != nil {
+		posArgs, err := parseInterleavedFlags(fs, args[1:])
+		if err != nil {
 			return 2, err
 		}
-		if fs.NArg() > 0 {
-			return 2, fmt.Errorf("unexpected positional arguments to audit set: %v", fs.Args())
+		if len(posArgs) > 0 {
+			return 2, fmt.Errorf("unexpected positional arguments to audit set: %v", posArgs)
 		}
 		trimmedFP := strings.TrimSpace(*fp)
 		if trimmedFP == "" || strings.TrimSpace(*status) == "" {
@@ -1018,21 +1044,20 @@ func runAudit(args []string) (int, error) {
 		if statErr != nil || !info.IsDir() {
 			return 2, fmt.Errorf("--repo path %q must be an existing directory", *repo)
 		}
-		ledger, err := policy.LoadAuditState(*repo)
-		if err != nil {
-			return 1, err
-		}
-		if err := ledger.UpsertFinding(policy.AuditFindingRecord{
+		rec := policy.AuditFindingRecord{
 			Fingerprint:    model.Fingerprint(trimmedFP),
 			RuleID:         model.RuleID(strings.TrimSpace(*rule)),
 			File:           strings.TrimSpace(*file),
 			Status:         model.AuditStatus(strings.TrimSpace(*status)),
 			EvidenceSource: model.EvidenceSource(strings.TrimSpace(*evidence)),
 			Reason:         strings.TrimSpace(*reason),
-		}); err != nil {
-			return 2, err
 		}
-		if err := ledger.Save(*repo); err != nil {
+		if valErr := policy.NewAuditStateLedger().UpsertFinding(rec); valErr != nil {
+			return 2, valErr
+		}
+		if _, err := policy.UpdateAuditState(*repo, func(ledger *policy.AuditStateLedger) error {
+			return ledger.UpsertFinding(rec)
+		}); err != nil {
 			return 1, err
 		}
 		fmt.Printf("saved audit state for %s (%s/%s) in %s\n", trimmedFP, strings.TrimSpace(*status), strings.TrimSpace(*evidence), policy.AuditStatePath(*repo))
@@ -1049,15 +1074,16 @@ func runRollup(args []string) (int, error) {
 	ndjsonPath := fs.String("ndjson", "", "write flat estate NDJSON for DuckDB read_json_auto")
 	sqlPath := fs.String("sql", "", "write DuckDB SQL table and view definitions")
 
-	if err := fs.Parse(args); err != nil {
+	posArgs, err := parseInterleavedFlags(fs, args)
+	if err != nil {
 		return 2, err
 	}
 
-	paths := append([]string{}, fs.Args()...)
+	paths := append([]string{}, posArgs...)
 	if *dir != "" {
-		entries, err := os.ReadDir(*dir)
-		if err != nil {
-			return 1, err
+		entries, readErr := os.ReadDir(*dir)
+		if readErr != nil {
+			return 1, readErr
 		}
 		for _, e := range entries {
 			if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
@@ -1156,18 +1182,19 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		if earlyNDJSONStderr {
 			fs.SetOutput(&flagBuf)
 		}
-		if err := fs.Parse(args[1:]); err != nil {
-			if errors.Is(err, flag.ErrHelp) {
+		posArgs, parseErr := parseInterleavedFlags(fs, args[1:])
+		if parseErr != nil {
+			if errors.Is(parseErr, flag.ErrHelp) {
 				if earlyNDJSONStderr {
 					_, _ = os.Stderr.Write(flagBuf.Bytes())
 				}
 				return 0, flag.ErrHelp
 			}
 			if earlyNDJSONStderr {
-				emitCLIErrorEvent(nil, "fleet", err)
+				emitCLIErrorEvent(nil, "fleet", parseErr)
 				return 2, nil
 			}
-			return 2, err
+			return 2, parseErr
 		}
 
 		if valErr := validateReportAndEventsPaths(*reportPath, *eventsFile); valErr != nil {
@@ -1198,8 +1225,8 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 			return 2, valErr
 		}
 
-		if fs.NArg() > 0 {
-			return failValidation(fmt.Errorf("unexpected positional arguments to fleet run: %v", fs.Args()))
+		if len(posArgs) > 0 {
+			return failValidation(fmt.Errorf("unexpected positional arguments to fleet run: %v", posArgs))
 		}
 		if *maxWave < 0 || *maxWave > 3 {
 			return failValidation(fmt.Errorf("invalid --max-wave %d (valid: 0..3)", *maxWave))
@@ -1235,6 +1262,12 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		if _, verErr := adapters.NormalizeReleaseVersion(*gateReleaseVersion); verErr != nil {
 			return failValidation(verErr)
 		}
+		if flagErr := validateExplicitPolicyAndPackFlags(fs); flagErr != nil {
+			return failValidation(flagErr)
+		}
+		if *manifestPath != "" && strings.TrimSpace(*manifestPath) == "" {
+			return failValidation(errors.New("invalid --manifest path: must not be whitespace-only"))
+		}
 		if strings.TrimSpace(*polName) != "" {
 			if _, polErr := policy.Default(*polName); polErr != nil {
 				return failValidation(polErr)
@@ -1266,6 +1299,11 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		}
 		if strings.TrimSpace(*manifestPath) == "" && strings.TrimSpace(*reposDir) == "" && len(repoPaths) == 0 {
 			return failValidation(fmt.Errorf("fleet run requires at least one of --manifest, --repos-dir, or --repos"))
+		}
+		if strings.TrimSpace(*manifestPath) != "" {
+			if _, manifestErr := fleet.LoadManifest(*manifestPath); manifestErr != nil {
+				return failValidation(manifestErr)
+			}
 		}
 		var tags []string
 		for _, tok := range strings.Split(*tagsCSV, ",") {
@@ -1341,11 +1379,12 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		fs := flag.NewFlagSet("fleet status", flag.ContinueOnError)
 		stateDir := fs.String("state-dir", fleet.DefaultStateDir, "fleet state directory containing checkpoint.json")
 		jsonOut := fs.Bool("json", true, "print structured JSON status to stdout (false prints Markdown)")
-		if err := fs.Parse(args[1:]); err != nil {
+		posArgs, err := parseInterleavedFlags(fs, args[1:])
+		if err != nil {
 			return 2, err
 		}
-		if fs.NArg() > 0 {
-			return 2, fmt.Errorf("unexpected positional arguments to fleet status: %v", fs.Args())
+		if len(posArgs) > 0 {
+			return 2, fmt.Errorf("unexpected positional arguments to fleet status: %v", posArgs)
 		}
 		rep, err := fleet.Status(*stateDir)
 		if err != nil {
@@ -1363,11 +1402,12 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		stateDir := fs.String("state-dir", fleet.DefaultStateDir, "fleet state directory containing checkpoint.json")
 		statusFilter := fs.String("status", "all", "filter PRs by status (all | local_branch | opened | merged | closed)")
 		jsonOut := fs.Bool("json", true, "print JSON PR list to stdout (false prints Markdown table)")
-		if err := fs.Parse(args[1:]); err != nil {
+		posArgs, err := parseInterleavedFlags(fs, args[1:])
+		if err != nil {
 			return 2, err
 		}
-		if fs.NArg() > 0 {
-			return 2, fmt.Errorf("unexpected positional arguments to fleet prs: %v", fs.Args())
+		if len(posArgs) > 0 {
+			return 2, fmt.Errorf("unexpected positional arguments to fleet prs: %v", posArgs)
 		}
 		filter := strings.ToLower(strings.TrimSpace(*statusFilter))
 		if filter != "" && filter != "all" && !fleet.PRStatus(filter).IsValid() {
@@ -1415,26 +1455,93 @@ func writeSARIFArtifact(findings []model.Finding, sarifPath string, pack model.P
 	return os.WriteFile(sarifPath, b, 0o600)
 }
 
-func parseRepoFlags(fs *flag.FlagSet, args []string) (string, error) {
-	repo, rest := extractPositional(args)
-	if err := fs.Parse(rest); err != nil {
-		return "", err
+func parseInterleavedFlags(fs *flag.FlagSet, args []string) ([]string, error) {
+	type boolFlag interface {
+		IsBoolFlag() bool
+	}
+	flagArgs := make([]string, 0, len(args))
+	var posArgs []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			posArgs = append(posArgs, args[i+1:]...)
+			break
+		}
+		if len(arg) < 2 || arg[0] != '-' {
+			posArgs = append(posArgs, arg)
+			continue
+		}
+		numMinuses := 1
+		if arg[1] == '-' {
+			numMinuses = 2
+		}
+		name := arg[numMinuses:]
+		flagArgs = append(flagArgs, arg)
+		if len(name) == 0 || name[0] == '-' || name[0] == '=' || strings.ContainsRune(name, '=') {
+			continue
+		}
+		f := fs.Lookup(name)
+		if f == nil {
+			continue
+		}
+		if bf, ok := f.Value.(boolFlag); ok && bf.IsBoolFlag() {
+			continue
+		}
+		if i+1 < len(args) {
+			i++
+			flagArgs = append(flagArgs, args[i])
+		}
+	}
+	if err := fs.Parse(flagArgs); err != nil {
+		return nil, err
 	}
 	if fs.NArg() > 0 {
-		repo = fs.Arg(0)
+		posArgs = append(posArgs, fs.Args()...)
 	}
-	return repo, nil
+	return posArgs, nil
+}
+
+func validateExplicitPolicyAndPackFlags(fs *flag.FlagSet) error {
+	var err error
+	fs.Visit(func(f *flag.Flag) {
+		if err != nil {
+			return
+		}
+		switch f.Name {
+		case "policy":
+			if strings.TrimSpace(f.Value.String()) == "" {
+				err = fmt.Errorf("invalid --policy %q: must not be empty (valid: %s, %s, %s)",
+					f.Value.String(), policy.ProfileNSAHybrid2026, policy.ProfileQuantumLeap2027, policy.ProfileCNSA20)
+			}
+		case "pack":
+			if strings.TrimSpace(f.Value.String()) == "" {
+				err = fmt.Errorf("invalid --pack %q: must not be empty (valid: %s, %s, %s, %s)",
+					f.Value.String(), model.PackPQC, model.PackHardening, model.PackAgentSec, model.PackAll)
+			}
+		}
+	})
+	return err
+}
+
+func parseRepoFlags(fs *flag.FlagSet, args []string) (string, error) {
+	posArgs, err := parseInterleavedFlags(fs, args)
+	if err != nil {
+		return "", err
+	}
+	if len(posArgs) > 1 {
+		return "", fmt.Errorf("unexpected positional arguments: %v", posArgs[1:])
+	}
+	if len(posArgs) == 1 {
+		if strings.TrimSpace(posArgs[0]) == "" {
+			return "", errors.New("repository path argument must not be empty")
+		}
+		return posArgs[0], nil
+	}
+	return ".", nil
 }
 
 func writeJSON(v any) {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(v)
-}
-
-func extractPositional(args []string) (string, []string) {
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		return args[0], args[1:]
-	}
-	return ".", args
 }

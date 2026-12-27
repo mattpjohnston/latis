@@ -11,7 +11,6 @@ import (
 	"math/big"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -22,6 +21,7 @@ import (
 
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/verify"
 )
 
 const (
@@ -29,20 +29,6 @@ const (
 	maxJWKSRedirects     = 5
 	maxDiscoverYAMLNodes = 10000
 )
-
-var blockedSSRFPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),       // "this network" (routes to loopback on Linux)
-	netip.MustParsePrefix("100.64.0.0/10"),   // CGNAT / Alibaba IMDS 100.100.100.200
-	netip.MustParsePrefix("192.0.0.0/24"),    // IETF protocol assignments
-	netip.MustParsePrefix("198.18.0.0/15"),   // benchmarking
-	netip.MustParsePrefix("240.0.0.0/4"),     // reserved / broadcast
-	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 well-known prefix
-	netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 local-use prefix
-	netip.MustParsePrefix("::ffff:0:0:0/96"), // SIIT IPv4-translated addresses (RFC 2765)
-	netip.MustParsePrefix("::/96"),           // deprecated IPv4-compatible IPv6
-	netip.MustParsePrefix("2001::/32"),       // Teredo tunneling (RFC 4380)
-	netip.MustParsePrefix("2002::/16"),       // 6to4
-}
 
 // JWKSKeySummary captures one public signing key discovered from a live JWKS endpoint.
 type JWKSKeySummary struct {
@@ -154,82 +140,14 @@ func parseJWKSOrOIDCTarget(kind TargetKind, raw, rest string) (Target, error) {
 	}, nil
 }
 
-func isBlockedIMDSHostname(host string) bool {
-	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	switch h {
-	case "metadata", "metadata.google.internal", "metadata.goog",
-		"instance-data", "instance-data.ec2.internal", "metadata.ec2.internal",
-		"metadata.azure.internal", "metadata.azure.com", "metadata.nic.internal",
-		"169.254.169.254":
-		return true
-	}
-	if strings.HasSuffix(h, ".metadata.google.internal") ||
-		strings.HasSuffix(h, ".metadata.goog") ||
-		strings.HasSuffix(h, ".metadata.azure.com") ||
-		strings.HasSuffix(h, ".metadata.azure.internal") ||
-		strings.HasSuffix(h, ".instance-data.ec2.internal") ||
-		strings.HasSuffix(h, ".metadata.ec2.internal") {
-		return true
-	}
-	if (strings.HasPrefix(h, "instance-data.") || strings.HasPrefix(h, "metadata.")) &&
-		(strings.HasSuffix(h, ".ec2.internal") || strings.HasSuffix(h, ".compute.internal")) {
-		return true
-	}
-	return false
-}
-
-func isDisallowedSSRFIP(ip net.IP, allowLoopback bool) bool {
-	if ip == nil {
-		return true
-	}
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return true
-	}
-	addr = addr.Unmap()
-	if addr.IsLoopback() {
-		return !allowLoopback
-	}
-	if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
-		return true
-	}
-	for _, pfx := range blockedSSRFPrefixes {
-		if pfx.Contains(addr) {
-			return true
-		}
-	}
-	return false
-}
-
-func isExplicitLoopbackHost(host string) bool {
-	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	if h == "localhost" {
-		return true
-	}
-	if ip := net.ParseIP(h); ip != nil {
-		return ip.IsLoopback()
-	}
-	return false
-}
-
-func sameLoopbackHost(initialHost, candidateHost string) bool {
-	initNorm := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(initialHost), "."))
-	candNorm := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(candidateHost), "."))
-	if initNorm == "" || candNorm == "" {
-		return false
-	}
-	if initIP, err1 := netip.ParseAddr(initNorm); err1 == nil {
-		candIP, err2 := netip.ParseAddr(candNorm)
-		if err2 != nil {
-			return false
-		}
-		return initIP.WithZone("").Unmap() == candIP.WithZone("").Unmap()
-	}
-	return initNorm == candNorm
-}
-
 // JWKS fetches and evaluates a live JWKS or OIDC discovery endpoint over HTTPS.
-func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Duration, pol policy.Policy) (res JWKSProbeResult) {
+func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Duration, pol policy.Policy) JWKSProbeResult {
+	return JWKSWithOptions(ctx, target, insecure, timeout, pol, verify.SSRFPolicy{BlockPrivate: true})
+}
+
+// JWKSWithOptions fetches and evaluates a live JWKS or OIDC discovery endpoint
+// over HTTPS with explicit SSRF dial policy enforcement.
+func JWKSWithOptions(ctx context.Context, target Target, insecure bool, timeout time.Duration, pol policy.Policy, ssrfPolicy verify.SSRFPolicy) (res JWKSProbeResult) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -260,7 +178,17 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 		initialPort = "443"
 	}
 	initialHost := parsedEndpoint.Hostname()
-	allowLoopback := isExplicitLoopbackHost(initialHost)
+	dialPolicy := ssrfPolicy
+	dialPolicy.BlockPrivate = true
+	if !dialPolicy.BlockLoopback {
+		if verify.IsExplicitLoopbackHost(initialHost) {
+			// Lock loopback access strictly to the initial explicit target's host and port so redirects or jwks_uri cannot pivot.
+			dialPolicy.PinnedLoopbackHost = initialHost
+			dialPolicy.PinnedLoopbackPort = initialPort
+		} else {
+			dialPolicy.BlockLoopback = true
+		}
+	}
 	baseDialer := &net.Dialer{Timeout: timeout}
 
 	var (
@@ -291,50 +219,11 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 			InsecureSkipVerify: insecure,         //nolint:gosec // explicit opt-in for internal/self-signed staging endpoints
 		},
 		DialContext: func(dialCtx context.Context, network, address string) (net.Conn, error) {
-			host, port, splitErr := net.SplitHostPort(address)
-			if splitErr != nil {
-				return nil, splitErr
+			c, dialErr := verify.DialGuarded(dialCtx, baseDialer, network, address, dialPolicy)
+			if dialErr == nil {
+				recordDialedConn(c)
 			}
-			if isBlockedIMDSHostname(host) {
-				return nil, fmt.Errorf("refusing connection to blocked metadata host %q", host)
-			}
-			// Lock loopback access strictly to the initial explicit target's host and port so redirects or jwks_uri cannot pivot.
-			loopbackOK := allowLoopback && port == initialPort && sameLoopbackHost(initialHost, host)
-			if ip := net.ParseIP(host); ip != nil {
-				if isDisallowedSSRFIP(ip, loopbackOK) {
-					return nil, fmt.Errorf("refusing connection to disallowed IP %s", ip.String())
-				}
-				c, dialErr := baseDialer.DialContext(dialCtx, network, net.JoinHostPort(ip.String(), port))
-				if dialErr == nil {
-					recordDialedConn(c)
-				}
-				return c, dialErr
-			}
-			ips, lookupErr := net.DefaultResolver.LookupIPAddr(dialCtx, host)
-			if lookupErr != nil {
-				return nil, lookupErr
-			}
-			for _, ipAddr := range ips {
-				if isDisallowedSSRFIP(ipAddr.IP, loopbackOK) {
-					return nil, fmt.Errorf("refusing connection to host %q resolving to disallowed IP %s", host, ipAddr.IP.String())
-				}
-			}
-			if len(ips) == 0 {
-				return nil, fmt.Errorf("no IP addresses resolved for %q", host)
-			}
-			var lastErr error
-			for _, ipAddr := range ips {
-				c, dialErr := baseDialer.DialContext(dialCtx, network, net.JoinHostPort(ipAddr.IP.String(), port))
-				if dialErr == nil {
-					recordDialedConn(c)
-					return c, nil
-				}
-				lastErr = dialErr
-				if dialCtx.Err() != nil {
-					break
-				}
-			}
-			return nil, lastErr
+			return c, dialErr
 		},
 	}
 	defer func() {
@@ -359,7 +248,7 @@ func JWKS(ctx context.Context, target Target, insecure bool, timeout time.Durati
 			if !strings.EqualFold(req.URL.Scheme, "https") {
 				return fmt.Errorf("refusing redirect to non-HTTPS scheme %q", req.URL.Scheme)
 			}
-			if isBlockedIMDSHostname(req.URL.Hostname()) {
+			if verify.IsBlockedIMDSHostname(req.URL.Hostname()) {
 				return fmt.Errorf("refusing redirect to metadata host %q", req.URL.Hostname())
 			}
 			return nil
@@ -469,7 +358,7 @@ func validateJWKSFollowURL(raw string) (string, error) {
 	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Hostname() == "" {
 		return "", fmt.Errorf("invalid or non-HTTPS jwks_uri %q", raw)
 	}
-	if isBlockedIMDSHostname(u.Hostname()) {
+	if verify.IsBlockedIMDSHostname(u.Hostname()) {
 		return "", fmt.Errorf("refusing jwks_uri targeting metadata host %q", u.Hostname())
 	}
 	return u.String(), nil
@@ -801,10 +690,10 @@ func buildDiscoveredJWKSURL(kind TargetKind, rawURL, relPath string, line int) (
 	if !ok {
 		return DiscoveredTarget{}, false
 	}
-	if isBlockedIMDSHostname(host) {
+	if verify.IsBlockedIMDSHostname(host) {
 		return DiscoveredTarget{}, false
 	}
-	if ip := net.ParseIP(host); ip != nil && isDisallowedSSRFIP(ip, false) {
+	if ip := net.ParseIP(host); ip != nil && verify.IsDisallowedSSRFIP(ip, verify.SSRFPolicy{BlockLoopback: true, BlockPrivate: true}) {
 		return DiscoveredTarget{}, false
 	}
 	port := u.Port()

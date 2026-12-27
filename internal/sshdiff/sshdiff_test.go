@@ -1699,3 +1699,58 @@ func TestEvaluateGitRangeRealSSHDIntegration(t *testing.T) {
 		}
 	})
 }
+
+func TestRenderTextEscapesANSIAndNewlines(t *testing.T) {
+	t.Parallel()
+	res := sshdiff.Result{
+		Outcome:      model.OutcomeDisproven,
+		ReasonCode:   model.ReasonCounterexampleFound,
+		File:         "etc/ssh/\x1b[2Jsshd_config\nspoof",
+		BaseSHA:      "1111\x1b[31m",
+		HeadSHA:      "2222\x1b[31m",
+		Policy:       "nsa-hybrid\x1b[31m",
+		MatchContext: "user=bob\x1b[31m\nspoof",
+		SSHDVersion:  "OpenSSH_9.9\x1b[31m\nspoof",
+		Unsupported:  []string{"external_include:/etc/\x1b[31mhost\nline"},
+		Summary:      "reg\x1b[2J\x1b[H\nSSHD semantic diff: PROVEN (0 regressions)",
+		Error:        "err\x1b[31m\nspoof",
+		Counterexample: &model.Counterexample{
+			Summary:    "ce\x1b[31m\nspoof",
+			BaseResult: "no\x1b[31m",
+			HeadResult: "yes\x1b[32m\nspoof",
+		},
+		Regressions: []sshdiff.Regression{{
+			Directive: "permitrootlogin\x1b[31m",
+			Kind:      "weakened\x1b[31m",
+			Summary:   "root enabled\x1b[31m\nspoof",
+		}},
+		AuthorizedAdditions: []sshdiff.AuthorizedAddition{{
+			Directive:  "kexalgorithms\x1b[31m",
+			Algorithms: []string{"mlkem768\x1b[32m\nspoof"},
+		}},
+		Obligation: receipt.ObligationEntry{
+			ID: "ssh.sshd_config.\x1b[31mnon_regression",
+		},
+	}
+
+	out := sshdiff.RenderText(res)
+	if strings.ContainsRune(out, '\x1b') {
+		t.Fatalf("sshdiff.RenderText emitted raw ESC byte:\n%s", out)
+	}
+	if strings.Contains(out, "\nSSHD semantic diff: PROVEN (0 regressions)") {
+		t.Fatalf("sshdiff.RenderText allowed injected newline spoofing header:\n%s", out)
+	}
+	for _, want := range []string{
+		`File: etc/ssh/\x1b[2Jsshd_config\nspoof`,
+		`Match context: user=bob\x1b[31m\nspoof`,
+		`external_include:/etc/\x1b[31mhost\nline`,
+		`Summary: reg\x1b[2J\x1b[H\nSSHD semantic diff: PROVEN (0 regressions)`,
+		`Error: err\x1b[31m\nspoof`,
+		`root enabled\x1b[31m\nspoof`,
+		`mlkem768\x1b[32m\nspoof`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("sshdiff.RenderText missing escaped sequence %q:\n%s", want, out)
+		}
+	}
+}

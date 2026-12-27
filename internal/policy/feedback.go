@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,29 @@ import (
 	"time"
 
 	"github.com/mattpjohnston/latis/internal/model"
+)
+
+const (
+	feedbackLedgerVersion = "1"
+	maxFeedbackBytes      = 16 * 1024 * 1024
+	feedbackRelPath       = ".latis/feedback.json"
+)
+
+var (
+	feedbackTopKeys = map[string]bool{
+		"version": true,
+		"entries": true,
+	}
+	feedbackEntryKeys = map[string]bool{
+		"fingerprint": true,
+		"rule_id":     true,
+		"file":        true,
+		"status":      true,
+		"reason":      true,
+		"commit_sha":  true,
+		"expires_at":  true,
+		"updated_at":  true,
+	}
 )
 
 // FeedbackEntry records human triage or a time-bounded waiver in .latis/feedback.json.
@@ -40,12 +64,35 @@ func LedgerPath(repoRoot string) string {
 
 // ParseFeedback decodes and validates raw .latis/feedback.json bytes at the boundary.
 func ParseFeedback(data []byte) (*FeedbackLedger, error) {
+	topFields, err := decodeStrictObjectKeys(data, feedbackTopKeys)
+	if err != nil {
+		return nil, fmt.Errorf("parse feedback ledger: %w", err)
+	}
+	if rawEntries, ok := topFields["entries"]; ok {
+		trimmed := bytes.TrimSpace(rawEntries)
+		if !bytes.Equal(trimmed, []byte("null")) {
+			var rawList []json.RawMessage
+			if arrErr := json.Unmarshal(trimmed, &rawList); arrErr != nil {
+				return nil, fmt.Errorf("parse feedback ledger entries: %w", arrErr)
+			}
+			for i, item := range rawList {
+				if _, itemErr := decodeStrictObjectKeys(item, feedbackEntryKeys); itemErr != nil {
+					return nil, fmt.Errorf("feedback ledger entry %d: %w", i, itemErr)
+				}
+			}
+		}
+	}
+
 	var ledger FeedbackLedger
-	if err := json.Unmarshal(data, &ledger); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&ledger); err != nil {
 		return nil, fmt.Errorf("parse feedback ledger: %w", err)
 	}
 	if ledger.Version == "" {
-		ledger.Version = "1"
+		ledger.Version = feedbackLedgerVersion
+	} else if ledger.Version != feedbackLedgerVersion {
+		return nil, fmt.Errorf("unsupported feedback ledger version %q (supported: %q)", ledger.Version, feedbackLedgerVersion)
 	}
 	if ledger.Entries == nil {
 		ledger.Entries = []FeedbackEntry{}
@@ -58,41 +105,116 @@ func ParseFeedback(data []byte) (*FeedbackLedger, error) {
 	return &ledger, nil
 }
 
-// LoadFeedback reads and validates .latis/feedback.json at the boundary.
-// Missing files return an empty ledger.
-func LoadFeedback(repoRoot string) (*FeedbackLedger, error) {
-	p := LedgerPath(repoRoot)
-	data, err := os.ReadFile(p)
-	if errors.Is(err, os.ErrNotExist) {
-		return &FeedbackLedger{Version: "1", Entries: []FeedbackEntry{}}, nil
-	}
+func loadFeedbackFromRoot(root *os.Root, repoRoot string) (*FeedbackLedger, error) {
+	data, exists, err := readConfinedLatisFileFromRoot(root, feedbackRelPath, maxFeedbackBytes)
 	if err != nil {
-		return nil, fmt.Errorf("read feedback ledger: %w", err)
+		return nil, err
+	}
+	if !exists {
+		return &FeedbackLedger{Version: feedbackLedgerVersion, Entries: []FeedbackEntry{}}, nil
 	}
 	ledger, err := ParseFeedback(data)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", p, err)
+		return nil, fmt.Errorf("%s: %w", LedgerPath(repoRoot), err)
 	}
 	return ledger, nil
 }
 
-// Save writes the feedback ledger atomically to .latis/feedback.json.
-func (l *FeedbackLedger) Save(repoRoot string) error {
-	p := LedgerPath(repoRoot)
-	if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
-		return fmt.Errorf("create .latis dir: %w", err)
+// LoadFeedback reads and validates .latis/feedback.json confined within repoRoot.
+// Missing files return an empty ledger. Symlinks and oversized files are rejected.
+func LoadFeedback(repoRoot string) (*FeedbackLedger, error) {
+	data, exists, err := readConfinedLatisFile(repoRoot, feedbackRelPath, maxFeedbackBytes)
+	if err != nil {
+		return nil, err
 	}
-	l.Version = "1"
-	b, err := json.MarshalIndent(l, "", "  ")
+	if !exists {
+		return &FeedbackLedger{Version: feedbackLedgerVersion, Entries: []FeedbackEntry{}}, nil
+	}
+	ledger, err := ParseFeedback(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", LedgerPath(repoRoot), err)
+	}
+	return ledger, nil
+}
+
+func prepareFeedbackSave(l *FeedbackLedger) ([]byte, string, []FeedbackEntry, error) {
+	if l == nil {
+		return nil, "", nil, errors.New("cannot save nil feedback ledger")
+	}
+	targetVersion := l.Version
+	if targetVersion == "" {
+		targetVersion = feedbackLedgerVersion
+	} else if targetVersion != feedbackLedgerVersion {
+		return nil, "", nil, fmt.Errorf("unsupported feedback ledger version %q (supported: %q)", targetVersion, feedbackLedgerVersion)
+	}
+	toMarshal := *l
+	toMarshal.Version = targetVersion
+	if toMarshal.Entries == nil {
+		toMarshal.Entries = []FeedbackEntry{}
+	}
+	b, err := json.MarshalIndent(&toMarshal, "", "  ")
+	if err != nil {
+		return nil, "", nil, err
+	}
+	b = append(b, '\n')
+	if len(b) > maxFeedbackBytes {
+		return nil, "", nil, fmt.Errorf("feedback ledger exceeds maximum allowed size (%d bytes)", maxFeedbackBytes)
+	}
+	return b, targetVersion, toMarshal.Entries, nil
+}
+
+// Save writes the feedback ledger atomically under an exclusive lock to
+// .latis/feedback.json confined within repoRoot.
+func (l *FeedbackLedger) Save(repoRoot string) error {
+	b, targetVersion, entries, err := prepareFeedbackSave(l)
 	if err != nil {
 		return err
 	}
-	b = append(b, '\n')
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	if err := withLedgerLock(repoRoot, func(root *os.Root) error {
+		return writeConfinedLatisFileAtomic(root, feedbackRelPath, ".feedback-", b)
+	}); err != nil {
 		return err
 	}
-	return os.Rename(tmp, p)
+	l.Version = targetVersion
+	if l.Entries == nil {
+		l.Entries = entries
+	}
+	return nil
+}
+
+// UpdateFeedback acquires an exclusive ledger lock on .latis inside repoRoot,
+// loads .latis/feedback.json, applies fn, and atomically writes the result.
+func UpdateFeedback(repoRoot string, fn func(*FeedbackLedger) error) (*FeedbackLedger, error) {
+	if fn == nil {
+		return nil, errors.New("feedback update function is required")
+	}
+	var updated *FeedbackLedger
+	err := withLedgerLock(repoRoot, func(root *os.Root) error {
+		ledger, loadErr := loadFeedbackFromRoot(root, repoRoot)
+		if loadErr != nil {
+			return loadErr
+		}
+		if fnErr := fn(ledger); fnErr != nil {
+			return fnErr
+		}
+		b, targetVersion, entries, prepErr := prepareFeedbackSave(ledger)
+		if prepErr != nil {
+			return prepErr
+		}
+		if writeErr := writeConfinedLatisFileAtomic(root, feedbackRelPath, ".feedback-", b); writeErr != nil {
+			return writeErr
+		}
+		ledger.Version = targetVersion
+		if ledger.Entries == nil {
+			ledger.Entries = entries
+		}
+		updated = ledger
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
 }
 
 // Upsert validates at the boundary and inserts or updates an entry by fingerprint.

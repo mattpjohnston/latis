@@ -1,0 +1,81 @@
+package model
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"unicode/utf8"
+)
+
+// MaxDisclosedPaths caps per-result skipped and parse-error path lists in JSON and human summaries.
+const MaxDisclosedPaths = 10
+
+// SanitizeDisplayText escapes ANSI/ESC sequences, ASCII C0/DEL control bytes, Unicode C1 control
+// runes, raw newlines/tabs, and invalid UTF-8 bytes into visible escape sequences while preserving
+// printable UTF-8 text.
+func SanitizeDisplayText(s string) string {
+	cleanASCII := true
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] >= 0x7f {
+			cleanASCII = false
+			break
+		}
+	}
+	if cleanASCII {
+		return s
+	}
+
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	for i := 0; i < len(s); {
+		r, width := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && width == 1 {
+			fmt.Fprintf(&b, "\\x%02x", s[i])
+			i++
+			continue
+		}
+		switch {
+		case r == '\n':
+			b.WriteString(`\n`)
+		case r == '\r':
+			b.WriteString(`\r`)
+		case r == '\t':
+			b.WriteString(`\t`)
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+			fmt.Fprintf(&b, "\\x%02x", r)
+		default:
+			b.WriteRune(r)
+		}
+		i += width
+	}
+	return b.String()
+}
+
+// CapDisclosedPaths deduplicates, sorts, and caps non-empty relative paths to MaxDisclosedPaths,
+// returning the total unique path count alongside the capped slice.
+func CapDisclosedPaths(paths []string) (int, []string) {
+	if len(paths) == 0 {
+		return 0, nil
+	}
+	seen := make(map[string]struct{}, len(paths))
+	unique := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		unique = append(unique, p)
+	}
+	if len(unique) == 0 {
+		return 0, nil
+	}
+	sort.Strings(unique)
+	total := len(unique)
+	if len(unique) > MaxDisclosedPaths {
+		unique = unique[:MaxDisclosedPaths:MaxDisclosedPaths]
+	}
+	return total, unique
+}

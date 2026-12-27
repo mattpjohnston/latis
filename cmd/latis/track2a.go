@@ -224,6 +224,9 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
+	if flagErr := validateExplicitPolicyAndPackFlags(fs); flagErr != nil {
+		return 2, flagErr
+	}
 	if *agentTimeout <= 0 {
 		return 2, fmt.Errorf("invalid --agent-timeout %s (must be > 0)", *agentTimeout)
 	}
@@ -326,13 +329,18 @@ func runMCP(args []string) (int, error) {
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "default policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
 	packName := fs.String("pack", string(model.PackPQC), "default rule pack (pqc | hardening | agent-sec | all)")
 	allowExec := fs.Bool("allow-exec", false, "permit callers to opt into executing repository verify commands in latis_verify_step")
+	allowProbe := fs.Bool("allow-probe", false, "permit live network probing in latis_probe (default false refuses live probes with error_code network_disabled; enabled by --allow-probe=true or --allow-exec=true; lets callers request vantage=internal for loopback/RFC 1918 targets while default vantage=external blocks loopback/RFC 1918/CGNAT/DNS64 and cloud IMDS/link-local/multicast/unspecified stay unconditionally blocked)")
 	maxReqBytes := fs.Int("max-request-bytes", mcp.DefaultMaxRequestBytes, "maximum incoming JSON-RPC request line size in bytes")
 
-	if err := fs.Parse(args); err != nil {
+	posArgs, err := parseInterleavedFlags(fs, args)
+	if err != nil {
 		return 2, err
 	}
-	if fs.NArg() > 0 {
-		return 2, fmt.Errorf("unexpected positional arguments to mcp: %v", fs.Args())
+	if len(posArgs) > 0 {
+		return 2, fmt.Errorf("unexpected positional arguments to mcp: %v", posArgs)
+	}
+	if flagErr := validateExplicitPolicyAndPackFlags(fs); flagErr != nil {
+		return 2, flagErr
 	}
 	if *maxReqBytes <= 0 {
 		return 2, fmt.Errorf("invalid --max-request-bytes %d (must be > 0)", *maxReqBytes)
@@ -353,6 +361,7 @@ func runMCP(args []string) (int, error) {
 		Pack:            pack,
 		Version:         version,
 		AllowExec:       *allowExec,
+		AllowProbe:      *allowProbe,
 		MaxRequestBytes: *maxReqBytes,
 	})
 	if err != nil {

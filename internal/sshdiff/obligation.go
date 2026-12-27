@@ -132,7 +132,7 @@ func buildObligation(in obligationBuildInput) receipt.ObligationEntry {
 func RenderText(res Result) string {
 	var b strings.Builder
 
-	outcomeLabel := strings.ToUpper(string(res.Outcome))
+	outcomeLabel := model.SanitizeDisplayText(strings.ToUpper(string(res.Outcome)))
 	if outcomeLabel == "" {
 		outcomeLabel = "UNKNOWN"
 	}
@@ -148,7 +148,7 @@ func RenderText(res Result) string {
 		fmt.Fprintf(&b, "SSHD semantic diff: %s (%d %s)\n", outcomeLabel, len(res.Regressions), noun)
 	case model.OutcomePassed, model.OutcomeFailed, model.OutcomeUnknown, model.OutcomeError:
 		if res.ReasonCode != "" {
-			fmt.Fprintf(&b, "SSHD semantic diff: %s (reason=%s)\n", outcomeLabel, res.ReasonCode)
+			fmt.Fprintf(&b, "SSHD semantic diff: %s (reason=%s)\n", outcomeLabel, model.SanitizeDisplayText(string(res.ReasonCode)))
 		} else {
 			fmt.Fprintf(&b, "SSHD semantic diff: %s\n", outcomeLabel)
 		}
@@ -157,20 +157,20 @@ func RenderText(res Result) string {
 	}
 
 	if res.File != "" {
-		fmt.Fprintf(&b, "File: %s\n", res.File)
+		fmt.Fprintf(&b, "File: %s\n", model.SanitizeDisplayText(res.File))
 	}
 	if res.BaseSHA != "" {
-		fmt.Fprintf(&b, "Base SHA: %s\n", res.BaseSHA)
+		fmt.Fprintf(&b, "Base SHA: %s\n", model.SanitizeDisplayText(res.BaseSHA))
 	}
 	if res.HeadSHA != "" {
-		fmt.Fprintf(&b, "Head SHA: %s\n", res.HeadSHA)
+		fmt.Fprintf(&b, "Head SHA: %s\n", model.SanitizeDisplayText(res.HeadSHA))
 	}
 	if res.Policy != "" {
 		mode := "policy-aware"
 		if res.StrictAlgorithmSubset {
 			mode = "strict-subset"
 		}
-		fmt.Fprintf(&b, "Policy: %s (%s)\n", res.Policy, mode)
+		fmt.Fprintf(&b, "Policy: %s (%s)\n", model.SanitizeDisplayText(res.Policy), mode)
 	}
 	obID := res.Obligation.ID
 	if obID == "" {
@@ -184,13 +184,13 @@ func RenderText(res Result) string {
 	if method == "" {
 		method = model.MethodWorkingDirCommand
 	}
-	fmt.Fprintf(&b, "Obligation: %s\n", obID)
-	fmt.Fprintf(&b, "Provenance: %s (%s)\n", prov, method)
+	fmt.Fprintf(&b, "Obligation: %s\n", model.SanitizeDisplayText(obID))
+	fmt.Fprintf(&b, "Provenance: %s (%s)\n", model.SanitizeDisplayText(string(prov)), model.SanitizeDisplayText(string(method)))
 	if res.MatchContext != "" {
-		fmt.Fprintf(&b, "Match context: %s\n", res.MatchContext)
+		fmt.Fprintf(&b, "Match context: %s\n", model.SanitizeDisplayText(res.MatchContext))
 	}
 	if res.SSHDVersion != "" {
-		fmt.Fprintf(&b, "SSHD version: %s\n", res.SSHDVersion)
+		fmt.Fprintf(&b, "SSHD version: %s\n", model.SanitizeDisplayText(res.SSHDVersion))
 	}
 
 	switch {
@@ -199,7 +199,7 @@ func RenderText(res Result) string {
 	case len(res.Unsupported) > 0:
 		fmt.Fprintf(&b, "Coverage: incomplete (%d unsupported)\n", len(res.Unsupported))
 		for _, u := range res.Unsupported {
-			fmt.Fprintf(&b, "  - %s\n", u)
+			fmt.Fprintf(&b, "  - %s\n", model.SanitizeDisplayText(u))
 		}
 	default:
 		b.WriteString("Coverage: incomplete\n")
@@ -209,34 +209,41 @@ func RenderText(res Result) string {
 		res.RenderBaseMS, res.RenderHeadMS, res.CompareMS, res.ElapsedMS)
 
 	if res.Summary != "" && res.Outcome != model.OutcomeProven {
-		fmt.Fprintf(&b, "Summary: %s\n", res.Summary)
+		fmt.Fprintf(&b, "Summary: %s\n", model.SanitizeDisplayText(res.Summary))
 	}
 	if res.Error != "" {
-		fmt.Fprintf(&b, "Error: %s\n", res.Error)
+		fmt.Fprintf(&b, "Error: %s\n", model.SanitizeDisplayText(res.Error))
 	}
 
 	if res.Counterexample != nil {
 		b.WriteString("\nCounterexample:\n")
-		fmt.Fprintf(&b, "  Summary: %s\n", res.Counterexample.Summary)
+		fmt.Fprintf(&b, "  Summary: %s\n", model.SanitizeDisplayText(res.Counterexample.Summary))
 		if res.Counterexample.BaseResult != "" {
-			fmt.Fprintf(&b, "  Base: %s\n", res.Counterexample.BaseResult)
+			fmt.Fprintf(&b, "  Base: %s\n", model.SanitizeDisplayText(res.Counterexample.BaseResult))
 		}
 		if res.Counterexample.HeadResult != "" {
-			fmt.Fprintf(&b, "  Head: %s\n", res.Counterexample.HeadResult)
+			fmt.Fprintf(&b, "  Head: %s\n", model.SanitizeDisplayText(res.Counterexample.HeadResult))
 		}
 	}
 
 	if len(res.Regressions) > 0 {
 		b.WriteString("\nRegressions:\n")
 		for _, reg := range res.Regressions {
-			fmt.Fprintf(&b, "  - %s [%s]: %s\n", reg.Directive, reg.Kind, reg.Summary)
+			fmt.Fprintf(&b, "  - %s [%s]: %s\n",
+				model.SanitizeDisplayText(reg.Directive),
+				model.SanitizeDisplayText(reg.Kind),
+				model.SanitizeDisplayText(reg.Summary))
 		}
 	}
 
 	if len(res.AuthorizedAdditions) > 0 {
 		b.WriteString("\nAuthorized additions:\n")
 		for _, add := range res.AuthorizedAdditions {
-			fmt.Fprintf(&b, "  - %s: %s\n", add.Directive, strings.Join(add.Algorithms, ","))
+			algs := make([]string, len(add.Algorithms))
+			for i, alg := range add.Algorithms {
+				algs[i] = model.SanitizeDisplayText(alg)
+			}
+			fmt.Fprintf(&b, "  - %s: %s\n", model.SanitizeDisplayText(add.Directive), strings.Join(algs, ","))
 		}
 	}
 

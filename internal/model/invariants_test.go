@@ -440,6 +440,22 @@ func TestScanResultValidateInvariants(t *testing.T) {
 			mutate: func(r *model.ScanResult) { r.SizeSkipped = -1 },
 		},
 		{
+			name:   "negative NonRegularSkipped",
+			mutate: func(r *model.ScanResult) { r.NonRegularSkipped = -1 },
+		},
+		{
+			name:   "negative ParseErrors",
+			mutate: func(r *model.ScanResult) { r.ParseErrors = -1 },
+		},
+		{
+			name:   "SizeSkippedFiles without SizeSkipped",
+			mutate: func(r *model.ScanResult) { r.SizeSkippedFiles = []string{"big.conf"} },
+		},
+		{
+			name:   "ParseErrorFiles exceeding ParseErrors",
+			mutate: func(r *model.ScanResult) { r.ParseErrors = 1; r.ParseErrorFiles = []string{"a.yml", "b.yml"} },
+		},
+		{
 			name: "exempted finding in ActiveFindings",
 			mutate: func(r *model.ScanResult) {
 				f := validFinding()
@@ -575,6 +591,23 @@ func TestDiffResultValidateInvariants(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "GatePass decision when SizeSkipped is positive",
+			diff: model.DiffResult{
+				GateStatus:       model.GatePass,
+				Decision:         model.GatePass,
+				SizeSkipped:      1,
+				SizeSkippedFiles: []string{"nginx.conf"},
+				EvaluatedOptions: &model.DiffEvalOptions{},
+			},
+		},
+		{
+			name: "SizeSkippedFiles without SizeSkipped",
+			diff: model.DiffResult{
+				GateStatus:       model.GatePass,
+				SizeSkippedFiles: []string{"nginx.conf"},
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -585,5 +618,26 @@ func TestDiffResultValidateInvariants(t *testing.T) {
 				t.Fatalf("expected ValidateInvariants error for %s, got nil", tc.name)
 			}
 		})
+	}
+}
+
+func TestSanitizeDisplayTextAndCapDisclosedPaths(t *testing.T) {
+	t.Parallel()
+
+	got := model.SanitizeDisplayText("evil\x1b[2J\x1b[HClean: 0 active findings\nline2\r\t\x00\x7f\u009b日本語")
+	want := `evil\x1b[2J\x1b[HClean: 0 active findings\nline2\r\t\x00\x7f\x9b日本語`
+	if got != want {
+		t.Fatalf("SanitizeDisplayText = %q, want %q", got, want)
+	}
+
+	rawInvalidUTF8 := string([]byte{'a', 0x9b, 'b'})
+	if gotInvalid := model.SanitizeDisplayText(rawInvalidUTF8); gotInvalid != `a\x9bb` {
+		t.Fatalf("SanitizeDisplayText(invalid UTF-8) = %q, want %q", gotInvalid, `a\x9bb`)
+	}
+
+	inputs := []string{"f12", "f02", "f01", "f02", "f11", "f10", "f09", "f08", "f07", "f06", "f05", "f04", "f03"}
+	total, capped := model.CapDisclosedPaths(inputs)
+	if total != 12 || len(capped) != model.MaxDisclosedPaths || capped[0] != "f01" || capped[9] != "f10" {
+		t.Fatalf("CapDisclosedPaths = (%d, %v), want total=12 first 10 sorted", total, capped)
 	}
 }

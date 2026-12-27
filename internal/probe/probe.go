@@ -47,6 +47,13 @@ type Options struct {
 	Concurrency        int
 	Vantage            Vantage
 	Discovered         []DiscoveredTarget
+	// EnforceExternalSSRF, when true and effective Vantage is VantageExternal,
+	// blocks loopback, RFC 1918/ULA private IPs, CGNAT, and well-known NAT64
+	// (64:ff9b::/96) across tls:// and ssh:// (jwks:// and oidc:// always block
+	// private/CGNAT/NAT64). Cloud IMDS (including 100.100.100.200 and NAT64-embedded
+	// IMDS), link-local, multicast, unspecified, 64:ff9b:1::/48, and reserved SSRF
+	// prefixes are always blocked regardless of this setting or Vantage.
+	EnforceExternalSSRF bool
 }
 
 // Report bundles raw TLS/SSH/JWKS wire probes with a canonical ScanResult for CBOM, SARIF, and rollup.
@@ -198,6 +205,14 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 	runPQC := pack.Includes(model.PackPQC)
 	runHardening := pack.Includes(model.PackHardening)
 
+	var ssrfPolicy verify.SSRFPolicy
+	if opts.EnforceExternalSSRF && vantage == VantageExternal {
+		ssrfPolicy = verify.SSRFPolicy{
+			BlockLoopback: true,
+			BlockPrivate:  true,
+		}
+	}
+
 	start := time.Now()
 	outcomes := make([]probeOutcome, len(normTargets))
 
@@ -224,6 +239,7 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 						InsecureSkipVerify:     opts.InsecureSkipVerify,
 						Timeout:                opts.Timeout,
 						CheckCleartextFallback: runHardening,
+						SSRFPolicy:             ssrfPolicy,
 					})
 					out := probeOutcome{target: t, tlsRes: &r}
 					if r.ProbeIncomplete {
@@ -236,7 +252,7 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 					}
 					outcomes[idx] = out
 				case TargetSSH:
-					r := SSH(ctx, t.Addr, opts.Timeout)
+					r := SSHWithOptions(ctx, t.Addr, opts.Timeout, ssrfPolicy)
 					out := probeOutcome{target: t, sshRes: &r}
 					if r.ProbeIncomplete {
 						out.probeIncomplete = true
@@ -248,7 +264,9 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 					}
 					outcomes[idx] = out
 				case TargetJWKS, TargetOIDC:
-					r := JWKS(ctx, t, opts.InsecureSkipVerify, opts.Timeout, pol)
+					jwksPolicy := ssrfPolicy
+					jwksPolicy.BlockPrivate = true
+					r := JWKSWithOptions(ctx, t, opts.InsecureSkipVerify, opts.Timeout, pol, jwksPolicy)
 					out := probeOutcome{target: t, jwksRes: &r}
 					if r.ProbeIncomplete {
 						out.probeIncomplete = true

@@ -140,14 +140,14 @@ type Result struct {
 func RenderText(res Result) string {
 	var b strings.Builder
 
-	decision := strings.ToUpper(string(res.Outcome))
+	decision := model.SanitizeDisplayText(strings.ToUpper(string(res.Outcome)))
 	if decision == "" {
 		decision = "UNKNOWN"
 	}
 
 	var headlineParts []string
 	if res.ReasonCode != model.ReasonNone {
-		headlineParts = append(headlineParts, string(res.ReasonCode))
+		headlineParts = append(headlineParts, model.SanitizeDisplayText(string(res.ReasonCode)))
 	}
 	headlineParts = append(headlineParts,
 		formatLeanCount(res.TheoremsChecked, "theorem", "theorems"),
@@ -162,28 +162,38 @@ func RenderText(res Result) string {
 	fmt.Fprintf(&b, "Lean 4 Gate: %s (%s)\n", decision, strings.Join(headlineParts, ", "))
 
 	if res.Summary != "" {
-		fmt.Fprintf(&b, "Summary: %s\n", res.Summary)
+		fmt.Fprintf(&b, "Summary: %s\n", model.SanitizeDisplayText(res.Summary))
 	}
 	if res.Obligation.ID != "" {
-		fmt.Fprintf(&b, "Obligation: %s (%s, %s)\n", res.Obligation.ID, res.Obligation.Method, res.Obligation.Evidence.Kind)
+		fmt.Fprintf(&b, "Obligation: %s (%s, %s)\n",
+			model.SanitizeDisplayText(res.Obligation.ID),
+			model.SanitizeDisplayText(string(res.Obligation.Method)),
+			model.SanitizeDisplayText(string(res.Obligation.Evidence.Kind)))
 	}
 	if res.Toolchain != "" {
-		fmt.Fprintf(&b, "Toolchain: %s\n", res.Toolchain)
+		fmt.Fprintf(&b, "Toolchain: %s\n", model.SanitizeDisplayText(res.Toolchain))
 	}
 	if len(res.ApprovedAxioms) > 0 {
-		fmt.Fprintf(&b, "Allowed axioms: %s\n", strings.Join(res.ApprovedAxioms, ", "))
+		axioms := make([]string, len(res.ApprovedAxioms))
+		for i, ax := range res.ApprovedAxioms {
+			axioms[i] = model.SanitizeDisplayText(ax)
+		}
+		fmt.Fprintf(&b, "Allowed axioms: %s\n", strings.Join(axioms, ", "))
 	}
 	fmt.Fprintf(&b, "Elapsed: %.1f ms\n", res.ElapsedMS)
 
 	if len(res.DriftViolations) > 0 {
 		b.WriteString("\nDrift violations:\n")
 		for _, v := range res.DriftViolations {
-			fmt.Fprintf(&b, "- [%s] %s: %s\n", v.Kind, v.Name, v.Detail)
+			fmt.Fprintf(&b, "- [%s] %s: %s\n",
+				model.SanitizeDisplayText(v.Kind),
+				model.SanitizeDisplayText(v.Name),
+				model.SanitizeDisplayText(v.Detail))
 			if v.BaseSignature != "" {
-				fmt.Fprintf(&b, "  base (%s): %s\n", v.BaseFile, v.BaseSignature)
+				fmt.Fprintf(&b, "  base (%s): %s\n", model.SanitizeDisplayText(v.BaseFile), model.SanitizeDisplayText(v.BaseSignature))
 			}
 			if v.HeadSignature != "" {
-				fmt.Fprintf(&b, "  head (%s): %s\n", v.HeadFile, v.HeadSignature)
+				fmt.Fprintf(&b, "  head (%s): %s\n", model.SanitizeDisplayText(v.HeadFile), model.SanitizeDisplayText(v.HeadSignature))
 			}
 		}
 	}
@@ -192,20 +202,29 @@ func RenderText(res Result) string {
 		b.WriteString("\nAxiom violations:\n")
 		for _, v := range res.AxiomViolations {
 			if v.Axiom != "" {
-				fmt.Fprintf(&b, "- [%s] %s (%s): %s\n", v.Kind, v.Theorem, v.Axiom, v.Detail)
+				fmt.Fprintf(&b, "- [%s] %s (%s): %s\n",
+					model.SanitizeDisplayText(v.Kind),
+					model.SanitizeDisplayText(v.Theorem),
+					model.SanitizeDisplayText(v.Axiom),
+					model.SanitizeDisplayText(v.Detail))
 			} else {
-				fmt.Fprintf(&b, "- [%s] %s: %s\n", v.Kind, v.Theorem, v.Detail)
+				fmt.Fprintf(&b, "- [%s] %s: %s\n",
+					model.SanitizeDisplayText(v.Kind),
+					model.SanitizeDisplayText(v.Theorem),
+					model.SanitizeDisplayText(v.Detail))
 			}
 		}
 	}
 
 	if res.Counterexample != nil {
-		fmt.Fprintf(&b, "\nCounterexample (%s): %s\n", res.Counterexample.ObligationID, res.Counterexample.Summary)
+		fmt.Fprintf(&b, "\nCounterexample (%s): %s\n",
+			model.SanitizeDisplayText(res.Counterexample.ObligationID),
+			model.SanitizeDisplayText(res.Counterexample.Summary))
 		if res.Counterexample.BaseResult != "" {
-			fmt.Fprintf(&b, "  base: %s\n", res.Counterexample.BaseResult)
+			fmt.Fprintf(&b, "  base: %s\n", model.SanitizeDisplayText(res.Counterexample.BaseResult))
 		}
 		if res.Counterexample.HeadResult != "" {
-			fmt.Fprintf(&b, "  head: %s\n", res.Counterexample.HeadResult)
+			fmt.Fprintf(&b, "  head: %s\n", model.SanitizeDisplayText(res.Counterexample.HeadResult))
 		}
 	}
 

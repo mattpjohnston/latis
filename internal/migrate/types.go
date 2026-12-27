@@ -418,9 +418,7 @@ func formatFindingLocation(file string, line int) string {
 }
 
 func normalizeMDLine(s string) string {
-	s = strings.ReplaceAll(s, "\r\n", " ")
-	s = strings.ReplaceAll(s, "\r", " ")
-	return strings.ReplaceAll(s, "\n", " ")
+	return model.SanitizeDisplayText(s)
 }
 
 func mdCodeSpan(s string) string {
@@ -459,7 +457,7 @@ func wrapCodeSpans(items []string) []string {
 }
 
 func compactEvidenceLine(s string, maxLen int) string {
-	collapsed := strings.Join(strings.Fields(s), " ")
+	collapsed := model.SanitizeDisplayText(strings.Join(strings.Fields(s), " "))
 	runes := []rune(collapsed)
 	if len(runes) <= maxLen {
 		return collapsed

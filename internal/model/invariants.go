@@ -171,8 +171,14 @@ func (r *ScanResult) ValidateInvariants() error {
 	if r.Pack != "" && !r.Pack.IsValid() {
 		return fmt.Errorf("scan result invariant violated: invalid pack %q", r.Pack)
 	}
-	if r.FilesScanned < 0 || r.CertsInspected < 0 || r.ExemptedCount < 0 || r.TestSuppressed < 0 || r.FeedbackMuted < 0 || r.AuditSkipped < 0 || r.SizeSkipped < 0 {
+	if r.FilesScanned < 0 || r.CertsInspected < 0 || r.ExemptedCount < 0 || r.TestSuppressed < 0 || r.FeedbackMuted < 0 || r.AuditSkipped < 0 || r.SizeSkipped < 0 || r.NonRegularSkipped < 0 || r.ParseErrors < 0 {
 		return errors.New("scan result invariant violated: negative counter")
+	}
+	if (r.SizeSkipped == 0 && len(r.SizeSkippedFiles) > 0) || len(r.SizeSkippedFiles) > r.SizeSkipped || len(r.SizeSkippedFiles) > MaxDisclosedPaths {
+		return fmt.Errorf("scan result invariant violated: size_skipped=%d inconsistent with %d size_skipped_files", r.SizeSkipped, len(r.SizeSkippedFiles))
+	}
+	if (r.ParseErrors == 0 && len(r.ParseErrorFiles) > 0) || len(r.ParseErrorFiles) > r.ParseErrors || len(r.ParseErrorFiles) > MaxDisclosedPaths {
+		return fmt.Errorf("scan result invariant violated: parse_errors=%d inconsistent with %d parse_error_files", r.ParseErrors, len(r.ParseErrorFiles))
 	}
 	for i, f := range r.ActiveFindings {
 		if f.Exempted {
@@ -219,6 +225,15 @@ func (d *DiffResult) ValidateInvariants() error {
 	if d.Pack != "" && !d.Pack.IsValid() {
 		return fmt.Errorf("diff result invariant violated: invalid pack %q", d.Pack)
 	}
+	if d.SizeSkipped < 0 || d.ParseErrors < 0 {
+		return errors.New("diff result invariant violated: negative counter")
+	}
+	if (d.SizeSkipped == 0 && len(d.SizeSkippedFiles) > 0) || len(d.SizeSkippedFiles) > d.SizeSkipped || len(d.SizeSkippedFiles) > MaxDisclosedPaths {
+		return fmt.Errorf("diff result invariant violated: size_skipped=%d inconsistent with %d size_skipped_files", d.SizeSkipped, len(d.SizeSkippedFiles))
+	}
+	if (d.ParseErrors == 0 && len(d.ParseErrorFiles) > 0) || len(d.ParseErrorFiles) > d.ParseErrors || len(d.ParseErrorFiles) > MaxDisclosedPaths {
+		return fmt.Errorf("diff result invariant violated: parse_errors=%d inconsistent with %d parse_error_files", d.ParseErrors, len(d.ParseErrorFiles))
+	}
 	if d.AgentPolicyDiff != nil {
 		if err := d.AgentPolicyDiff.ValidateInvariants(); err != nil {
 			return err
@@ -238,7 +253,7 @@ func (d *DiffResult) ValidateInvariants() error {
 	}
 	if d.EvaluatedOptions != nil {
 		wantDecision := GatePass
-		if d.GateStatus == GateFail || (d.EvaluatedOptions.FailOnCompat && len(d.CompatIssues) > 0) {
+		if d.GateStatus == GateFail || (d.EvaluatedOptions.FailOnCompat && len(d.CompatIssues) > 0) || d.SizeSkipped > 0 {
 			wantDecision = GateFail
 		}
 		if d.Decision != wantDecision {
@@ -250,6 +265,8 @@ func (d *DiffResult) ValidateInvariants() error {
 		if d.Decision == GateFail && len(d.BlockingReasons) == 0 {
 			return errors.New("diff result invariant violated: GateFail decision with empty blocking reasons")
 		}
+	} else if d.SizeSkipped > 0 && d.Decision == GatePass {
+		return errors.New("diff result invariant violated: GatePass decision with non-zero size_skipped")
 	}
 	for i, f := range d.Regressions {
 		if err := f.ValidateInvariants(); err != nil {

@@ -1743,6 +1743,46 @@ func TestRenderVerifyText(t *testing.T) {
 	}
 }
 
+func TestRenderVerifyTextEscapesANSIAndNewlines(t *testing.T) {
+	t.Parallel()
+	res := &receipt.VerifyResult{
+		Integrity:         receipt.IntegrityInvalid,
+		GitBinding:        receipt.GitBindingInvalid,
+		Replay:            receipt.ReplayMismatch,
+		ScopeCompleteness: receipt.ScopeNarrowed,
+		TrustedProducer:   receipt.ProducerNotEstablished,
+		ChangeAccepted:    false,
+		FreshnessWarning:  "stale\x1b[2J\nChange accepted:    yes",
+		SpecDrift: []receipt.SpecDriftViolation{
+			{
+				Kind:   "obligation_deleted\x1b[31m",
+				Path:   "formal/\x1b[2Jobligations.tsv",
+				ID:     "proof_\x1b[32m1a",
+				Detail: "removed\x1b[31m\nChange accepted:    yes",
+			},
+		},
+		Reasons: []string{"bad digest\x1b[2J\x1b[H\nChange accepted:    yes"},
+	}
+
+	got := receipt.RenderVerifyText(res)
+	if strings.ContainsRune(got, '\x1b') {
+		t.Fatalf("RenderVerifyText emitted raw ESC byte:\n%s", got)
+	}
+	if strings.Contains(got, "\nChange accepted:    yes") {
+		t.Fatalf("RenderVerifyText allowed injected newline spoofing header:\n%s", got)
+	}
+	for _, want := range []string{
+		`Limiting reason:    bad digest\x1b[2J\x1b[H\nChange accepted:    yes`,
+		`Freshness warning:  stale\x1b[2J\nChange accepted:    yes`,
+		`formal/\x1b[2Jobligations.tsv`,
+		`removed\x1b[31m\nChange accepted:    yes`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("RenderVerifyText missing escaped sequence %q:\n%s", want, got)
+		}
+	}
+}
+
 func TestEvaluateScopeCompletenessDisambiguatedMultiCommandChecks(t *testing.T) {
 	t.Parallel()
 

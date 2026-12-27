@@ -746,6 +746,30 @@ run_mutant \
   "./internal/sshdiff" \
   "-run" "TestEvaluateGitRangeWithInjectableCheckerUnavailable"
 
+run_mutant \
+  "mcp-receipt-baseline-valid-guard" \
+  "internal/mcp/tools.go" \
+  "baselineValid := res.Integrity == \"valid\" &&" \
+  "baselineValid := true || res.Integrity == \"valid\" &&" \
+  "./internal/mcp" \
+  "-run" "TestMCPReceiptVerifyValidAndSatisfiedSemantics"
+
+run_mutant \
+  "mcp-strict-unknown-field-guard" \
+  "internal/mcp/tools.go" \
+  "if err := validateStrictToolArgsJSON(trimmed, validFields, validNames); err != nil {" \
+  "if err := validateStrictToolArgsJSON(trimmed, validFields, validNames); false && err != nil {" \
+  "./internal/mcp" \
+  "-run" "TestMCPStrictArgumentsSchemaAndErrorCodes"
+
+run_mutant \
+  "mcp-passive-probe-guard" \
+  "internal/mcp/tools.go" \
+  "if !s.cfg.AllowExec && !s.cfg.AllowProbe {" \
+  "if false && !s.cfg.AllowExec && !s.cfg.AllowProbe {" \
+  "./internal/mcp" \
+  "-run" "TestMCPProbeNetworkGuardAndExternalSSRF"
+
 run_registered_mutants
 
 elapsed_str="${SECONDS}s"

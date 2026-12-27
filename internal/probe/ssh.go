@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/verify"
 )
 
 // SSHProbeResult captures RFC 4253 SSH_MSG_KEXINIT wire negotiation offers.
@@ -31,7 +32,17 @@ type SSHProbeResult struct {
 
 // SSH connects directly over TCP, exchanges RFC 4253 version banners, and parses
 // the server's SSH_MSG_KEXINIT packet without shelling out to external ssh binaries.
+// Unconditional cloud IMDS (including 100.100.100.200 and NAT64-embedded IMDS),
+// link-local, multicast, unspecified, 64:ff9b:1::/48, and reserved SSRF targets are
+// refused before dialing. CGNAT and well-known NAT64 (64:ff9b::/96) are blocked when
+// ssrfPolicy.BlockPrivate is set.
 func SSH(ctx context.Context, target string, timeout time.Duration) SSHProbeResult {
+	return SSHWithOptions(ctx, target, timeout, verify.SSRFPolicy{})
+}
+
+// SSHWithOptions connects directly over TCP using ssrfPolicy dial guards, exchanges
+// RFC 4253 version banners, and parses the server's SSH_MSG_KEXINIT packet.
+func SSHWithOptions(ctx context.Context, target string, timeout time.Duration, ssrfPolicy verify.SSRFPolicy) SSHProbeResult {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -53,7 +64,7 @@ func SSH(ctx context.Context, target string, timeout time.Duration) SSHProbeResu
 	dialDeadlineFromParentCtx := deadlineFromParentCtx(ctx, timeout)
 
 	dialer := &net.Dialer{Timeout: timeout}
-	conn, err := dialer.DialContext(ctx, "tcp", target)
+	conn, err := verify.DialGuarded(ctx, dialer, "tcp", target, ssrfPolicy)
 	if err != nil {
 		incomplete := isParentContextError(ctx, err) ||
 			(isNetTimeoutError(err) && (dialDeadlineFromParentCtx || ctx.Err() != nil))

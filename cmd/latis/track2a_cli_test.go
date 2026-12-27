@@ -122,7 +122,8 @@ func TestCLITrack2AVerifyStepEventsMCPAndHooks(t *testing.T) {
 	cmdMCP.Stdin = strings.NewReader(
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}` + "\n" +
 			`{"jsonrpc":"2.0","id":2,"method":"tools/list"}` + "\n" +
-			`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"latis_scan","arguments":{"pack":"hardening"}}}` + "\n",
+			`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"latis_scan","arguments":{"pack":"hardening"}}}` + "\n" +
+			`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"latis_probe","arguments":{"discover_only":false,"targets":["tls://127.0.0.1:1"]}}}` + "\n",
 	)
 	var mcpOut bytes.Buffer
 	cmdMCP.Stdout = &mcpOut
@@ -130,8 +131,28 @@ func TestCLITrack2AVerifyStepEventsMCPAndHooks(t *testing.T) {
 		t.Fatalf("latis mcp failed: %v\n%s", err, mcpOut.String())
 	}
 	mcpLines := strings.Split(strings.TrimSpace(mcpOut.String()), "\n")
-	if len(mcpLines) != 3 {
-		t.Fatalf("expected 3 MCP replies, got %d:\n%s", len(mcpLines), mcpOut.String())
+	if len(mcpLines) != 4 {
+		t.Fatalf("expected 4 MCP replies, got %d:\n%s", len(mcpLines), mcpOut.String())
+	}
+	if !strings.Contains(mcpLines[3], "network_disabled") {
+		t.Fatalf("expected passive latis mcp to refuse live latis_probe with network_disabled, got:\n%s", mcpLines[3])
+	}
+
+	// 5b. latis mcp --allow-probe passes the passive gate (still blocks loopback under default external vantage).
+	cmdMCPProbe := exec.CommandContext(t.Context(), bin, "mcp", "--repo", repo, "--pack", "hardening", "--allow-probe")
+	cmdMCPProbe.Stdin = strings.NewReader(
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"latis_probe","arguments":{"discover_only":false,"targets":["tls://127.0.0.1:1"]}}}` + "\n",
+	)
+	var mcpProbeOut bytes.Buffer
+	cmdMCPProbe.Stdout = &mcpProbeOut
+	if err := cmdMCPProbe.Run(); err != nil {
+		t.Fatalf("latis mcp --allow-probe failed: %v\n%s", err, mcpProbeOut.String())
+	}
+	if strings.Contains(mcpProbeOut.String(), "network_disabled") {
+		t.Fatalf("expected --allow-probe to bypass passive network_disabled gate, got:\n%s", mcpProbeOut.String())
+	}
+	if !strings.Contains(mcpProbeOut.String(), "disallowed") {
+		t.Fatalf("expected --allow-probe external vantage to block loopback target, got:\n%s", mcpProbeOut.String())
 	}
 
 	// 6. latis init --hooks --pack hardening, then actually execute the generated hook.

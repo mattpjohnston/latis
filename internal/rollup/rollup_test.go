@@ -65,3 +65,28 @@ func TestEstateRollupNDJSONAndDuckDBSQL(t *testing.T) {
 		t.Fatalf("unexpected DuckDB SQL: %s", sql)
 	}
 }
+
+func TestEstateRollupZeroAssetsDoesNotClaimFullReadiness(t *testing.T) {
+	t.Parallel()
+
+	emptyCBOM, err := output.RenderCBOM(&model.ScanResult{
+		Repo:   "org/agent-only",
+		Policy: "nsa-hybrid-2026",
+		Pack:   model.PackAgentSec,
+	}, "0.1.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum, err := rollup.AggregateDocuments([]rollup.Document{
+		{Name: "agent-only.cbom.json", Data: emptyCBOM},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.TotalAssets != 0 || sum.ReadinessAvailable || sum.ReadinessPct != 0.0 {
+		t.Fatalf("expected 0-asset estate rollup to report ReadinessAvailable=false ReadinessPct=0, got %+v", sum)
+	}
+	if len(sum.Repos) != 1 || sum.Repos[0].ReadinessAvailable || sum.Repos[0].ReadinessPct != 0.0 {
+		t.Fatalf("expected 0-asset repo summary to report ReadinessAvailable=false ReadinessPct=0, got %+v", sum.Repos)
+	}
+}

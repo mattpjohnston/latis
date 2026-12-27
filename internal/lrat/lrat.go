@@ -193,19 +193,19 @@ func RenderText(res Result) string {
 	var b strings.Builder
 
 	if res.ReasonCode != model.ReasonNone {
-		fmt.Fprintf(&b, "Decision: %s (%s)\n", res.Outcome, res.ReasonCode)
+		fmt.Fprintf(&b, "Decision: %s (%s)\n", model.SanitizeDisplayText(string(res.Outcome)), model.SanitizeDisplayText(string(res.ReasonCode)))
 	} else {
-		fmt.Fprintf(&b, "Decision: %s\n", res.Outcome)
+		fmt.Fprintf(&b, "Decision: %s\n", model.SanitizeDisplayText(string(res.Outcome)))
 	}
 	if res.Obligation.ID != "" {
 		if res.Obligation.ProvenanceClass != "" {
-			fmt.Fprintf(&b, "Obligation: %s (%s)\n", res.Obligation.ID, res.Obligation.ProvenanceClass)
+			fmt.Fprintf(&b, "Obligation: %s (%s)\n", model.SanitizeDisplayText(res.Obligation.ID), model.SanitizeDisplayText(string(res.Obligation.ProvenanceClass)))
 		} else {
-			fmt.Fprintf(&b, "Obligation: %s\n", res.Obligation.ID)
+			fmt.Fprintf(&b, "Obligation: %s\n", model.SanitizeDisplayText(res.Obligation.ID))
 		}
 	}
 	if res.Summary != "" {
-		fmt.Fprintf(&b, "Summary: %s\n", res.Summary)
+		fmt.Fprintf(&b, "Summary: %s\n", model.SanitizeDisplayText(res.Summary))
 	}
 	fmt.Fprintf(&b, "Formula: %d variables, %d input clauses\n", res.Variables, res.InputClauses)
 	if res.DerivedEmptyClauseID > 0 {
@@ -216,13 +216,13 @@ func RenderText(res Result) string {
 			res.StepsChecked, res.AddedClauses, res.DeletedClauses, res.ElapsedMS)
 	}
 	if res.Obligation.Scope != "" {
-		fmt.Fprintf(&b, "Scope: %s\n", res.Obligation.Scope)
+		fmt.Fprintf(&b, "Scope: %s\n", model.SanitizeDisplayText(res.Obligation.Scope))
 	}
 	if res.CNFSHA256 != "" {
-		fmt.Fprintf(&b, "CNF: %s\n", res.CNFSHA256)
+		fmt.Fprintf(&b, "CNF: %s\n", model.SanitizeDisplayText(res.CNFSHA256))
 	}
 	if res.ProofSHA256 != "" {
-		fmt.Fprintf(&b, "LRAT: %s\n", res.ProofSHA256)
+		fmt.Fprintf(&b, "LRAT: %s\n", model.SanitizeDisplayText(res.ProofSHA256))
 	}
 	return b.String()
 }

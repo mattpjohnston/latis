@@ -15,9 +15,12 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -537,4 +540,199 @@ func TestProbeOpenSSH104ObsoleteMLDSACertFailsClosed(t *testing.T) {
 			t.Fatalf("obsolete -cert-v01@openssh.com host key asset must not be pqc-ready: %+v", a)
 		}
 	}
+}
+
+func TestProbeSSRFAndIMDSGuardsAcrossAllSchemes(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	allPol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	allPol.Pack = model.PackAll
+
+	t.Run("imds_and_link_local_blocked_unconditionally_across_all_schemes", func(t *testing.T) {
+		rawTargets := []string{
+			"tls://169.254.169.254:80",
+			"ssh://169.254.169.254:22",
+			"tls://metadata.google.internal:443",
+			"ssh://metadata.google.internal:22",
+			"jwks://169.254.169.254/keys",
+			"oidc://metadata.google.internal",
+			"tls://[fe80::1]:443",
+			"ssh://[fd00:ec2::254]:22",
+			"tls://100.100.100.200:443",
+		}
+		targets := make([]probe.Target, 0, len(rawTargets))
+		for _, raw := range rawTargets {
+			parsed, pErr := probe.ParseTarget(raw)
+			if pErr != nil {
+				t.Fatalf("ParseTarget(%q): %v", raw, pErr)
+			}
+			targets = append(targets, parsed)
+		}
+
+		for _, vantage := range []probe.Vantage{probe.VantageExternal, probe.VantageInternal} {
+			rep, runErr := probe.Run(ctx, targets, probe.Options{
+				Name:        "imds-unconditional-" + string(vantage),
+				Timeout:     500 * time.Millisecond,
+				Concurrency: 4,
+				Vantage:     vantage,
+			}, allPol)
+			if runErr != nil {
+				t.Fatalf("probe.Run(%s): %v", vantage, runErr)
+			}
+			if rep.Reachable != 0 || rep.Unreachable != len(targets) {
+				t.Fatalf("vantage=%s expected 0 reachable / %d unreachable, got %+v", vantage, len(targets), rep)
+			}
+			for _, tp := range rep.TLSProbes {
+				if tp.TCPConnected || !strings.Contains(tp.Error, "refusing connection") {
+					t.Fatalf("vantage=%s TLS target %s was not refused: %+v", vantage, tp.Target, tp)
+				}
+			}
+			for _, sp := range rep.SSHProbes {
+				if sp.TCPConnected || !strings.Contains(sp.Error, "refusing connection") {
+					t.Fatalf("vantage=%s SSH target %s was not refused: %+v", vantage, sp.Target, sp)
+				}
+			}
+			for _, jp := range rep.JWKSProbes {
+				if jp.TCPConnected || !strings.Contains(jp.Error, "refusing connection") {
+					t.Fatalf("vantage=%s JWKS target %s was not refused: %+v", vantage, jp.Target, jp)
+				}
+			}
+		}
+	})
+
+	t.Run("enforce_external_ssrf_blocks_loopback_and_private_across_tls_http_ssh_jwks", func(t *testing.T) {
+		p384Cert := generateTestCert(t, elliptic.P384(), "ext-ssrf-tls.local")
+		var tlsHits, httpHits, sshHits, jwksHits atomic.Int32
+
+		tlsRawLn, lErr := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+		if lErr != nil {
+			t.Fatal(lErr)
+		}
+		t.Cleanup(func() { _ = tlsRawLn.Close() })
+		go func() {
+			for {
+				c, aErr := tlsRawLn.Accept()
+				if aErr != nil {
+					return
+				}
+				tlsHits.Add(1)
+				srvConn := tls.Server(c, &tls.Config{
+					Certificates:     []tls.Certificate{p384Cert},
+					MinVersion:       tls.VersionTLS13,
+					CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
+				})
+				_ = srvConn.HandshakeContext(ctx)
+				_ = srvConn.Close()
+			}
+		}()
+
+		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			httpHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer httpSrv.Close()
+
+		sshLn, sErr := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		t.Cleanup(func() { _ = sshLn.Close() })
+		pkt := buildKexInitPacket([]string{"mlkem768x25519-sha256"}, []string{"ssh-mldsa44-ed25519"})
+		go func() {
+			for {
+				c, aErr := sshLn.Accept()
+				if aErr != nil {
+					return
+				}
+				sshHits.Add(1)
+				go func(conn net.Conn) {
+					defer func() { _ = conn.Close() }()
+					_, _ = io.WriteString(conn, "SSH-2.0-OpenSSH_10.6\r\n")
+					_, _ = bufio.NewReader(conn).ReadString('\n')
+					_, _ = conn.Write(pkt)
+				}(c)
+			}
+		}()
+
+		jwksSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			jwksHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"keys":[{"kty":"AKP","kid":"pq-1","use":"sig","alg":"ML-DSA-65"}]}`)
+		}))
+		defer jwksSrv.Close()
+		jwksHostPort := strings.TrimPrefix(jwksSrv.URL, "https://")
+		jwksTarget, jErr := probe.ParseTarget("jwks://" + jwksHostPort + "/jwks.json")
+		if jErr != nil {
+			t.Fatal(jErr)
+		}
+
+		extTargets := []probe.Target{
+			{Kind: probe.TargetTLS, Addr: tlsRawLn.Addr().String()},
+			{Kind: probe.TargetTLS, Addr: httpSrv.Listener.Addr().String()},
+			{Kind: probe.TargetSSH, Addr: sshLn.Addr().String()},
+			jwksTarget,
+			{Kind: probe.TargetTLS, Addr: "10.0.0.1:443"},
+			{Kind: probe.TargetSSH, Addr: "192.168.1.1:22"},
+			{Kind: probe.TargetTLS, Addr: "100.64.1.2:443"},
+			{Kind: probe.TargetTLS, Addr: "[64:ff9b::1.2.3.4]:443"},
+		}
+		repExt, runErr := probe.Run(ctx, extTargets, probe.Options{
+			Name:                "external-ssrf-enforced",
+			InsecureSkipVerify:  true,
+			Timeout:             500 * time.Millisecond,
+			Concurrency:         4,
+			Vantage:             probe.VantageExternal,
+			EnforceExternalSSRF: true,
+		}, allPol)
+		if runErr != nil {
+			t.Fatalf("probe.Run(external SSRF): %v", runErr)
+		}
+		if repExt.Reachable != 0 || repExt.Unreachable != len(extTargets) {
+			t.Fatalf("expected 0 reachable under EnforceExternalSSRF+VantageExternal, got %+v", repExt)
+		}
+		for _, tp := range repExt.TLSProbes {
+			if tp.TCPConnected || tp.CleartextObserved || !strings.Contains(tp.Error, "refusing connection") {
+				t.Fatalf("expected TLS target %s to be refused without connecting, got %+v", tp.Target, tp)
+			}
+		}
+		for _, sp := range repExt.SSHProbes {
+			if sp.TCPConnected || !strings.Contains(sp.Error, "refusing connection") {
+				t.Fatalf("expected SSH target %s to be refused without connecting, got %+v", sp.Target, sp)
+			}
+		}
+		for _, jp := range repExt.JWKSProbes {
+			if jp.TCPConnected || !strings.Contains(jp.Error, "refusing connection") {
+				t.Fatalf("expected JWKS target %s to be refused without connecting, got %+v", jp.Target, jp)
+			}
+		}
+		if tlsHits.Load() != 0 || httpHits.Load() != 0 || sshHits.Load() != 0 || jwksHits.Load() != 0 {
+			t.Fatalf("loopback listeners received connections under EnforceExternalSSRF+VantageExternal: tls=%d http=%d ssh=%d jwks=%d",
+				tlsHits.Load(), httpHits.Load(), sshHits.Load(), jwksHits.Load())
+		}
+
+		// Control: EnforceExternalSSRF with VantageInternal permits local loopback fixtures while still blocking IMDS.
+		intTargets := []probe.Target{
+			{Kind: probe.TargetTLS, Addr: tlsRawLn.Addr().String()},
+			{Kind: probe.TargetSSH, Addr: sshLn.Addr().String()},
+			{Kind: probe.TargetTLS, Addr: "169.254.169.254:80"},
+		}
+		repInt, intErr := probe.Run(ctx, intTargets, probe.Options{
+			Name:                "internal-vantage-control",
+			InsecureSkipVerify:  true,
+			Timeout:             2 * time.Second,
+			Concurrency:         3,
+			Vantage:             probe.VantageInternal,
+			EnforceExternalSSRF: true,
+		}, allPol)
+		if intErr != nil {
+			t.Fatalf("probe.Run(internal): %v", intErr)
+		}
+		if repInt.Reachable != 2 || repInt.Unreachable != 1 {
+			t.Fatalf("expected 2 reachable loopback + 1 refused IMDS under VantageInternal, got %+v", repInt)
+		}
+	})
 }

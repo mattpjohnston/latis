@@ -130,6 +130,8 @@ func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.
 	}
 
 	removedPillars := map[string]hardeningRemovedPillars{}
+	var sizeSkippedPaths []string
+	var parseErrorPaths []string
 
 	for _, rel := range evalTargets {
 		rel = strings.TrimPrefix(filepath.ToSlash(rel), "./")
@@ -176,9 +178,18 @@ func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.
 		baseTestSuppressed := !pol.FlagTestFiles && scanner.IsTestPath(basePath)
 		headTestSuppressed := !pol.FlagTestFiles && scanner.IsTestPath(rel)
 
+		headOversized := headExists && !headIgnored && !headTestSuppressed &&
+			isScannableDiffPath(rel, runAgentSec) && len(headBytes) > scanner.MaxFileBytes
+		baseOversized := baseExists && !baseIgnored && !baseTestSuppressed &&
+			isScannableDiffPath(basePath, runAgentSec) && len(baseBytes) > scanner.MaxFileBytes
+		if headOversized || baseOversized {
+			sizeSkippedPaths = append(sizeSkippedPaths, rel)
+			continue
+		}
+
 		var baseAssets, headAssets []model.Asset
 		var baseP, basePForFPs, headP model.FilePosture
-		if baseExists && !baseIgnored {
+		if baseExists && !baseIgnored && len(baseBytes) <= scanner.MaxFileBytes {
 			if isRenamedDest {
 				// Scan at oldPath for true base posture and at rel so finding fingerprints match 1:1.
 				baseP, _ = scanner.ScanFileBytesWithTree(oldPath, baseBytes, pol, &baseAssets, baseTree)
@@ -203,6 +214,8 @@ func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.
 				headP, _ = scanner.ScanFileBytesWithTree(rel, headBytes, pol, &headAssets, headTree)
 				if headTestSuppressed {
 					headP.Hardening = model.HardeningState{}
+				} else if headP.HasParseError {
+					parseErrorPaths = append(parseErrorPaths, rel)
 				}
 			}
 		}
@@ -428,11 +441,12 @@ func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.
 	}
 
 	if runHardening {
-		tfRegs, tfErr := evaluateTerraformHardeningDelta(absRoot, changed, renamedTo, renamedFrom, pol, baseLedger, now, baseTree, headTree)
+		tfRegs, tfSkipped, tfErr := evaluateTerraformHardeningDelta(absRoot, changed, renamedTo, renamedFrom, pol, baseLedger, now, baseTree, headTree)
 		if tfErr != nil {
 			return nil, tfErr
 		}
 		regressions = append(regressions, tfRegs...)
+		sizeSkippedPaths = append(sizeSkippedPaths, tfSkipped...)
 	}
 
 	var agentPolicyDiff *model.AgentPolicyDiffSummary
@@ -458,20 +472,26 @@ func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.
 	}
 	policy.AssignOccurrenceIDs(headSHA, regressions)
 	policy.AssignOccurrenceIDs(headSHA, compatIssues)
+	sizeSkipped, sizeSkippedFiles := model.CapDisclosedPaths(sizeSkippedPaths)
+	parseErrors, parseErrorFiles := model.CapDisclosedPaths(parseErrorPaths)
 
 	res := &model.DiffResult{
-		Repo:            absRoot,
-		Policy:          string(pol.Profile),
-		Pack:            pack,
-		Range:           gitRange,
-		BaseSHA:         baseSHA,
-		HeadSHA:         headSHA,
-		ElapsedMS:       float64(time.Since(start).Microseconds()) / 1000.0,
-		GateStatus:      status,
-		AgentPolicyDiff: agentPolicyDiff,
-		Regressions:     regressions,
-		CompatIssues:    compatIssues,
-		ChangedFiles:    resultChanged,
+		Repo:             absRoot,
+		Policy:           string(pol.Profile),
+		Pack:             pack,
+		Range:            gitRange,
+		BaseSHA:          baseSHA,
+		HeadSHA:          headSHA,
+		ElapsedMS:        float64(time.Since(start).Microseconds()) / 1000.0,
+		GateStatus:       status,
+		AgentPolicyDiff:  agentPolicyDiff,
+		SizeSkipped:      sizeSkipped,
+		SizeSkippedFiles: sizeSkippedFiles,
+		ParseErrors:      parseErrors,
+		ParseErrorFiles:  parseErrorFiles,
+		Regressions:      regressions,
+		CompatIssues:     compatIssues,
+		ChangedFiles:     resultChanged,
 	}
 	res.ComputeDecision(false)
 	return res, nil
@@ -592,6 +612,11 @@ func isHardeningRule(rule model.RuleID) bool {
 	default:
 		return false
 	}
+}
+
+func isScannableDiffPath(rel string, runAgentSec bool) bool {
+	cleaned := path.Clean(strings.TrimPrefix(filepath.ToSlash(rel), "./"))
+	return scanner.ShouldScanPath(cleaned) || (runAgentSec && cleaned == agentpolicy.DefaultRelPath)
 }
 
 func isTerraformHardeningPath(rel string) bool {
@@ -1121,7 +1146,7 @@ func evaluateTerraformHardeningDelta(
 	hardeningLedger *policy.FeedbackLedger,
 	now time.Time,
 	baseTree, headTree *gitutil.SSHTree,
-) ([]model.Finding, error) {
+) ([]model.Finding, []string, error) {
 	changedSet := make(map[string]bool, len(changed))
 	dirSet := map[string]bool{}
 	for _, c := range changed {
@@ -1132,16 +1157,16 @@ func evaluateTerraformHardeningDelta(
 		}
 	}
 	if len(dirSet) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	basePaths, err := baseTree.ListPaths()
 	if err != nil {
-		return nil, fmt.Errorf("list base git tree for terraform hardening delta: %w", err)
+		return nil, nil, fmt.Errorf("list base git tree for terraform hardening delta: %w", err)
 	}
 	headPaths, err := headTree.ListPaths()
 	if err != nil {
-		return nil, fmt.Errorf("list head git tree for terraform hardening delta: %w", err)
+		return nil, nil, fmt.Errorf("list head git tree for terraform hardening delta: %w", err)
 	}
 
 	dirs := make([]string, 0, len(dirSet))
@@ -1155,15 +1180,18 @@ func evaluateTerraformHardeningDelta(
 	tfPol.ExtraPacks = nil
 
 	var regs []model.Finding
+	var tfSizeSkipped []string
 	for _, dir := range dirs {
-		baseFiles, bErr := collectTerraformDirFiles(dir, basePaths, baseTree)
+		baseFiles, baseSkipped, bErr := collectTerraformDirFiles(dir, basePaths, baseTree, tfPol.FlagTestFiles)
 		if bErr != nil {
-			return nil, bErr
+			return nil, nil, bErr
 		}
-		headFiles, hErr := collectTerraformDirFiles(dir, headPaths, headTree)
+		headFiles, headSkipped, hErr := collectTerraformDirFiles(dir, headPaths, headTree, tfPol.FlagTestFiles)
 		if hErr != nil {
-			return nil, hErr
+			return nil, nil, hErr
 		}
+		tfSizeSkipped = append(tfSizeSkipped, baseSkipped...)
+		tfSizeSkipped = append(tfSizeSkipped, headSkipped...)
 
 		// Remap intra-directory renamed base files to their new path so pure `git mv` within
 		// a module aligns fingerprints and cross-file keys 1:1 with head.
@@ -1236,7 +1264,7 @@ func evaluateTerraformHardeningDelta(
 			if !isRenamed || !isTerraformHardeningPath(oldP) || path.Dir(oldP) == dir {
 				continue
 			}
-			oldDirFiles, oldErr := collectTerraformDirFiles(path.Dir(oldP), basePaths, baseTree)
+			oldDirFiles, _, oldErr := collectTerraformDirFiles(path.Dir(oldP), basePaths, baseTree, tfPol.FlagTestFiles)
 			if oldErr != nil || len(oldDirFiles) == 0 {
 				continue
 			}
@@ -1378,7 +1406,7 @@ func evaluateTerraformHardeningDelta(
 			}
 		}
 	}
-	return regs, nil
+	return regs, tfSizeSkipped, nil
 }
 
 func remapTerraformModuleFiles(oldDirFiles map[string][]byte, oldP, newP string) map[string][]byte {
@@ -1407,22 +1435,29 @@ func remapTerraformModuleFiles(oldDirFiles map[string][]byte, oldP, newP string)
 	return out
 }
 
-func collectTerraformDirFiles(dir string, paths []string, tree *gitutil.SSHTree) (map[string][]byte, error) {
+func collectTerraformDirFiles(dir string, paths []string, tree *gitutil.SSHTree, flagTestFiles bool) (map[string][]byte, []string, error) {
 	out := map[string][]byte{}
+	var skipped []string
 	for _, p := range paths {
 		if !isTerraformHardeningPath(p) || path.Dir(p) != dir || scanner.IsIgnoredPath(p) {
 			continue
 		}
 		data, isSymlink, _, err := tree.ReadEntry(p)
 		if err != nil {
-			return nil, fmt.Errorf("read terraform file %s from git tree: %w", p, err)
+			return nil, nil, fmt.Errorf("read terraform file %s from git tree: %w", p, err)
 		}
 		if isSymlink {
 			continue
 		}
+		if len(data) > scanner.MaxFileBytes {
+			if flagTestFiles || !scanner.IsTestPath(p) {
+				skipped = append(skipped, p)
+			}
+			continue
+		}
 		out[p] = data
 	}
-	return out, nil
+	return out, skipped, nil
 }
 
 type regressionKey struct {
@@ -1560,7 +1595,7 @@ func evaluateCrossFileDelta(changed []string, pol policy.Policy, baseTree, headT
 				continue
 			}
 			b, ok := readRegularTreeFile(tree, f)
-			if !ok {
+			if !ok || len(b) > scanner.MaxFileBytes {
 				continue
 			}
 			p, _ := scanner.ScanFileBytesWithTree(f, b, pol, &dummyAssets, tree)
