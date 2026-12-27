@@ -345,33 +345,120 @@ func LoopbackSelfTest(ctx context.Context) (TLSProbeResult, TLSProbeResult, erro
 	return pqcRes, classicRes, nil
 }
 
-// SSHConfig runs rootless `sshd -T -f <file> -h <ephemeral-key>` to validate effective KEX.
-func SSHConfig(ctx context.Context, cfgFile string) SSHConfigResult {
+// ErrSSHDUnavailable indicates that no sshd executable was found on the host.
+var ErrSSHDUnavailable = errors.New("sshd executable not found")
+
+// DefaultSSHDMatchContext is the canonical OpenSSH -C connection specification used
+// when rendering effective sshd -T output without an explicit caller Match context.
+const DefaultSSHDMatchContext = "user=latis,host=localhost,addr=127.0.0.1"
+
+// RenderSSHDConfig runs rootless `sshd -T -f <cfgFile> -h <ephemeral-key> -C <matchCtx>`
+// and returns pure stdout effective configuration lines alongside a best-effort `sshd -V`
+// version string. Empty or whitespace matchCtx defaults to DefaultSSHDMatchContext.
+func RenderSSHDConfig(ctx context.Context, cfgFile, matchCtx string) (rawOutput string, sshdVersion string, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	matchSpec := strings.TrimSpace(matchCtx)
+	if matchSpec == "" {
+		matchSpec = DefaultSSHDMatchContext
+	}
 	sshdBin, err := findSSHD()
 	if err != nil {
-		return SSHConfigResult{File: cfgFile, Error: err.Error()}
+		return "", "", fmt.Errorf("%w: %w", ErrSSHDUnavailable, err)
 	}
+
+	sshdVersion = probeSSHDVersion(ctx, sshdBin)
+
 	tmpDir, err := os.MkdirTemp("", "latis-sshd-*")
 	if err != nil {
-		return SSHConfigResult{File: cfgFile, Error: err.Error()}
+		return "", sshdVersion, err
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	keyPath := filepath.Join(tmpDir, "host_ed25519")
 	if keyErr := writeTempEd25519OpenSSHKey(ctx, keyPath); keyErr != nil {
-		return SSHConfigResult{File: cfgFile, Error: keyErr.Error()}
+		return "", sshdVersion, keyErr
 	}
 
 	sshdCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(sshdCtx, sshdBin, "-T", "-f", cfgFile, "-h", keyPath, "-C", "user=latis,host=localhost,addr=127.0.0.1")
-	out, err := cmd.CombinedOutput()
+	cmd := exec.CommandContext(sshdCtx, sshdBin, "-T", "-f", cfgFile, "-h", keyPath, "-C", matchSpec)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		combined := strings.TrimSpace(stderr.String())
+		if outTrim := strings.TrimSpace(stdout.String()); outTrim != "" {
+			if combined != "" {
+				combined += "\n" + outTrim
+			} else {
+				combined = outTrim
+			}
+		}
+		return "", sshdVersion, fmt.Errorf("sshd -T failed: %w (%s)", err, combined)
+	}
+	return stripInjectedEphemeralHostKey(stdout.String(), keyPath), sshdVersion, nil
+}
+
+// stripInjectedEphemeralHostKey removes only the synthetic `hostkey <keyPath>`
+// line produced by the temporary `-h <keyPath>` flag injected for rootless
+// `sshd -T` execution, preserving all user-configured HostKey directives.
+func stripInjectedEphemeralHostKey(raw, ephemeralKeyPath string) string {
+	if ephemeralKeyPath == "" || !strings.Contains(raw, ephemeralKeyPath) {
+		return raw
+	}
+	hasTrailingNewline := strings.HasSuffix(raw, "\n")
+	lines := strings.Split(strings.TrimSuffix(raw, "\n"), "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		if sep := strings.IndexAny(trimmed, " \t"); sep > 0 {
+			dir := strings.TrimSpace(trimmed[:sep])
+			val := strings.TrimSpace(trimmed[sep+1:])
+			if strings.EqualFold(dir, "hostkey") && val == ephemeralKeyPath {
+				continue
+			}
+		}
+		out = append(out, line)
+	}
+	joined := strings.Join(out, "\n")
+	if hasTrailingNewline && joined != "" {
+		return joined + "\n"
+	}
+	return joined
+}
+
+func probeSSHDVersion(ctx context.Context, sshdBin string) string {
+	verCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	// OpenSSH prints `sshd -V` version details to stderr.
+	out, _ := exec.CommandContext(verCtx, sshdBin, "-V").CombinedOutput()
+	firstNonEmpty := ""
+	for _, rawLine := range strings.Split(string(out), "\n") {
+		line := strings.TrimSpace(strings.ReplaceAll(rawLine, "\r", ""))
+		if line == "" {
+			continue
+		}
+		if firstNonEmpty == "" {
+			firstNonEmpty = line
+		}
+		if strings.Contains(line, "OpenSSH_") {
+			return line
+		}
+	}
+	return firstNonEmpty
+}
+
+// SSHConfig runs rootless `sshd -T -f <file> -h <ephemeral-key>` to validate effective KEX.
+func SSHConfig(ctx context.Context, cfgFile string) SSHConfigResult {
+	out, _, err := RenderSSHDConfig(ctx, cfgFile, "")
 	if err != nil {
-		return SSHConfigResult{File: cfgFile, Error: fmt.Sprintf("sshd -T failed: %v (%s)", err, strings.TrimSpace(string(out)))}
+		return SSHConfigResult{File: cfgFile, Error: err.Error()}
 	}
 	res := SSHConfigResult{File: cfgFile}
 	foundKEX := false
-	for _, line := range strings.Split(string(out), "\n") {
+	for _, line := range strings.Split(out, "\n") {
 		lower := strings.ToLower(strings.TrimSpace(line))
 		switch {
 		case strings.HasPrefix(lower, "kexalgorithms "):

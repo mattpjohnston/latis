@@ -299,9 +299,58 @@ def seed_fixtures(scratch: Path) -> dict[str, str]:
     init_fixture_repo(repo_waiver, app_base, "initial waiver fixture")
     init_fixture_repo(repo_edge, {".gitignore": ".latis/\n", "go.mod": "module example.com/latisedge\n\ngo 1.24\n", "server.go": tls_pqc.replace("latisapp", "latisedge"), "nginx/portal.conf": nginx_rl.replace("api.example.com", "portal.example.com")}, "initial pqc-ready edge fixture")
     write_tree(configs, {"sshd_config.pqc": "KexAlgorithms mlkem768x25519-sha256\nHostKeyAlgorithms ssh-ed25519\n", "sshd_config.classical": "KexAlgorithms curve25519-sha256\nHostKeyAlgorithms ssh-ed25519\n"})
+    proof_fixtures = scratch / "proof-fixtures"
+    unsat_cnf = "c Minimal unsatisfiable 2-variable formula\np cnf 2 4\n1 2 0\n-1 2 0\n1 -2 0\n-1 -2 0\n"
+    unsat_lrat = "5 2 0 1 2 0\n6 0 5 3 4 0\n"
+    forged_lrat = "5 0 0\n"
+    write_tree(proof_fixtures, {"unsat.cnf": unsat_cnf, "unsat.lrat": unsat_lrat, "forged.lrat": forged_lrat})
+    sshd_base = (
+        "HostKey /nonexistent/host_ed25519_key\n"
+        "PermitRootLogin no\n"
+        "PasswordAuthentication no\n"
+        "LoginGraceTime 60\n"
+        "KexAlgorithms curve25519-sha256\n"
+        "HostKeyAlgorithms ecdsa-sha2-nistp384\n"
+        "PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n"
+        "CASignatureAlgorithms ecdsa-sha2-nistp384\n"
+    )
+    sshd_pqc = sshd_base.replace("LoginGraceTime 60", "LoginGraceTime 30").replace("KexAlgorithms curve25519-sha256", "KexAlgorithms mlkem768x25519-sha256,curve25519-sha256")
+    sshd_root_regress = sshd_base.replace("PermitRootLogin no", "PermitRootLogin yes")
+    sshd_match_bob = sshd_base + "Match User bob\n  X11Forwarding yes\n"
+    repo_proof = fixtures / "repo-proof"
+    init_fixture_repo(repo_proof, {".gitignore": ".latis/\n", "etc/ssh/sshd_config": sshd_base}, "initial proof and sshd baseline")
+    for name, base, updates, msg in [
+        ("proof/lrat-valid", "main", {"proof/unsat.cnf": unsat_cnf, "proof/unsat.lrat": unsat_lrat}, "add valid committed lrat proof"),
+        ("sshd/pqc-upgrade", "main", {"etc/ssh/sshd_config": sshd_pqc}, "upgrade sshd kex to mlkem768"),
+        ("sshd/root-regress", "main", {"etc/ssh/sshd_config": sshd_root_regress}, "weaken permitrootlogin to yes"),
+        ("sshd/match-bob", "main", {"etc/ssh/sshd_config": sshd_match_bob}, "add conditional Match User bob"),
+    ]:
+        run_git(repo_proof, "checkout", "-b", name, base); write_tree(repo_proof, updates); run_git(repo_proof, "add", "."); run_git(repo_proof, "commit", "-m", msg)
+    run_git(repo_proof, "checkout", "main")
+    lean_repo = fixtures / "lean-repo"
+    init_fixture_repo(
+        lean_repo,
+        {
+            "lean-toolchain": "leanprover/lean4:v4.14.0\n",
+            "lakefile.lean": "import Lake\nopen Lake DSL\npackage demo\n",
+            "Spec.lean": "namespace Spec\ntheorem safety (n : Nat) : n + 0 = n := by\n  simp\nend Spec\n",
+        },
+        "initial lean4 spec baseline",
+    )
+    for name, base, updates, msg in [
+        ("lean/proof-edit", "main", {"Spec.lean": "namespace Spec\ntheorem safety (n : Nat) : n + 0 = n := by\n  omega\nend Spec\n"}, "edit proof body without changing signature"),
+        ("lean/weaken-sig", "main", {"Spec.lean": "namespace Spec\ntheorem safety (n : Nat) : True := trivial\nend Spec\n"}, "weaken theorem signature"),
+        ("lean/has-sorry", "main", {"Spec.lean": "namespace Spec\ntheorem safety (n : Nat) : n + 0 = n := by\n  sorry\nend Spec\n"}, "introduce forbidden sorry"),
+    ]:
+        run_git(lean_repo, "checkout", "-b", name, base); write_tree(lean_repo, updates); run_git(lean_repo, "add", "."); run_git(lean_repo, "commit", "-m", msg)
+    run_git(lean_repo, "checkout", "main")
     manifest = scratch / "fleet.json"
     manifest.write_text(json.dumps({"version": "1", "name": "verify-fleet", "policy": "nsa-hybrid-2026", "pack": "pqc", "base_branch": "main", "repos": [{"id": "repo-app", "path": str(repo_app), "base_branch": "main"}, {"id": "repo-edge", "path": str(repo_edge), "base_branch": "main"}]}, indent=2) + "\n", encoding="utf-8")
-    return {"repo-app": str(repo_app), "repo-waiver": str(repo_waiver), "repo-edge": str(repo_edge), "configs": str(configs), "fleet_manifest": str(manifest)}
+    return {
+        "repo-app": str(repo_app), "repo-waiver": str(repo_waiver), "repo-edge": str(repo_edge),
+        "repo-proof": str(repo_proof), "lean-repo": str(lean_repo), "proof-fixtures": str(proof_fixtures),
+        "configs": str(configs), "fleet_manifest": str(manifest),
+    }
 
 def json_path_get(obj: Any, path: str) -> Any:
     cur = obj
@@ -339,7 +388,9 @@ def substitute_token(raw: str, state: dict[str, Any]) -> str:
     repls = {
         "{run_dir}": state["run_dir"], "{scratch}": str(Path(state["run_dir"]) / "scratch"),
         "{repo-app}": state["fixtures"]["repo-app"], "{repo-waiver}": state["fixtures"]["repo-waiver"],
-        "{repo-edge}": state["fixtures"]["repo-edge"], "{configs}": state["fixtures"]["configs"],
+        "{repo-edge}": state["fixtures"]["repo-edge"], "{repo-proof}": state["fixtures"]["repo-proof"],
+        "{lean-repo}": state["fixtures"]["lean-repo"], "{proof-fixtures}": state["fixtures"]["proof-fixtures"],
+        "{configs}": state["fixtures"]["configs"],
         "{fleet_manifest}": state["fixtures"]["fleet_manifest"], "{http_port}": str(state["http_port"]), "{ssh_port}": str(state["ssh_port"]),
     }
     out = raw
@@ -429,7 +480,10 @@ def cmd_doctor(args: argparse.Namespace) -> NoReturn:
     ssh_ok, ssh_banner = probe_ssh_banner(ssh_port)
     req_paths = [
         Path(state["fixtures"]["repo-app"]) / ".git", Path(state["fixtures"]["repo-waiver"]) / ".git",
-        Path(state["fixtures"]["repo-edge"]) / ".git", Path(state["fixtures"]["fleet_manifest"]),
+        Path(state["fixtures"]["repo-edge"]) / ".git", Path(state["fixtures"]["repo-proof"]) / ".git",
+        Path(state["fixtures"]["lean-repo"]) / ".git", Path(state["fixtures"]["proof-fixtures"]) / "unsat.cnf",
+        Path(state["fixtures"]["proof-fixtures"]) / "unsat.lrat", Path(state["fixtures"]["proof-fixtures"]) / "forged.lrat",
+        Path(state["fixtures"]["fleet_manifest"]),
         Path(state["fixtures"]["configs"]) / "sshd_config.pqc", Path(state["fixtures"]["configs"]) / "sshd_config.classical",
     ]
     checks = {

@@ -15,11 +15,14 @@ import (
 	"github.com/mattpjohnston/latis/internal/agentpolicy"
 	"github.com/mattpjohnston/latis/internal/diffgate"
 	"github.com/mattpjohnston/latis/internal/gitutil"
+	"github.com/mattpjohnston/latis/internal/lean4"
+	"github.com/mattpjohnston/latis/internal/lrat"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
 	"github.com/mattpjohnston/latis/internal/policy"
 	"github.com/mattpjohnston/latis/internal/receipt"
 	"github.com/mattpjohnston/latis/internal/scanner"
+	"github.com/mattpjohnston/latis/internal/sshdiff"
 )
 
 var canonicalRulePacks = func() map[model.RuleID]model.PackID {
@@ -273,6 +276,8 @@ type verifyStepOptions struct {
 	noExec           bool
 	evalNow          time.Time
 	requiredManifest *receipt.RequiredManifest
+	proofConfig      *receipt.ProofConfig
+	latisVersion     string
 }
 
 // verifyStepAtCommit binds every deterministic verification check to exact immutable
@@ -407,7 +412,354 @@ func verifyStepAtCommitWithOptions(ctx context.Context, repoRoot string, step pl
 		allPassed = false
 	}
 
+	if vopts.proofConfig != nil {
+		proofChecks := runProofChecksAtCommit(ctx, repoRoot, step, verifyPol, baseSHA, headCommitSHA, headTreeSHA, changes, sshParents, vopts)
+		for _, chk := range proofChecks {
+			checks = append(checks, chk)
+			if !chk.Passed {
+				allPassed = false
+			}
+		}
+	}
+
 	return checks, changed, allPassed
+}
+
+func runProofChecksAtCommit(
+	ctx context.Context,
+	repoRoot string,
+	step plan.Step,
+	verifyPol policy.Policy,
+	baseSHA, headCommitSHA, headTreeSHA string,
+	changes []gitFileChange,
+	sshParents []string,
+	vopts verifyStepOptions,
+) []CheckResult {
+	cfg := vopts.proofConfig
+	if cfg == nil {
+		return nil
+	}
+	var checks []CheckResult
+
+	if cfg.LRATCNFPath != "" && cfg.LRATProofPath != "" {
+		checks = append(checks, checkLRATProofAtTree(ctx, repoRoot, headTreeSHA, cfg, verifyPol.CanonicalDigest(), vopts.latisVersion, vopts.noExec))
+	}
+
+	if cfg.LeanDir != "" {
+		checks = append(checks, checkLean4GateAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, cfg, vopts.latisVersion, vopts.noExec))
+	}
+
+	if cfg.SSHDSemanticDiff {
+		sshdChecks := checkSSHDSemanticDiffAtCommit(ctx, repoRoot, step, verifyPol, baseSHA, headCommitSHA, headTreeSHA, changes, sshParents, cfg, vopts.latisVersion, vopts.noExec)
+		checks = append(checks, sshdChecks...)
+	}
+
+	return checks
+}
+
+func checkLRATProofAtTree(
+	ctx context.Context,
+	repoRoot, headTreeSHA string,
+	cfg *receipt.ProofConfig,
+	policyDigest, latisVersion string,
+	noExec bool,
+) CheckResult {
+	if cfg.LRATExternal {
+		if noExec {
+			return CheckResult{
+				Name:           "lrat-proof",
+				Passed:         false,
+				Outcome:        model.OutcomeUnknown,
+				ReasonCode:     model.ReasonExecDisabled,
+				EvidenceMethod: model.MethodWorkingDirCommand,
+				Output:         "external LRAT proof verification disabled in passive mode (--no-exec)",
+			}
+		}
+		res, err := lrat.VerifyFiles(cfg.LRATCNFPath, cfg.LRATProofPath, lrat.VerifyOptions{
+			Context:      ctx,
+			ObligationID: cfg.LRATObligationID,
+			LatisVersion: latisVersion,
+		})
+		if err != nil {
+			return CheckResult{
+				Name:           "lrat-proof",
+				Passed:         false,
+				Outcome:        model.OutcomeFailed,
+				ReasonCode:     model.ReasonIncompleteInputs,
+				EvidenceMethod: model.MethodWorkingDirCommand,
+				Error:          err.Error(),
+			}
+		}
+		ob := res.Obligation
+		ob.Method = model.MethodWorkingDirCommand
+		ob.PolicyDigest = policyDigest
+		ob.Assumptions = sortedUniqueStrings(append(slices.Clone(ob.Assumptions), "external_lrat_files"))
+		return buildLRATCheckResult(res, ob, model.MethodWorkingDirCommand)
+	}
+
+	cnfBytes, cnfFail := readCommittedLRATBlob(ctx, repoRoot, headTreeSHA, cfg.LRATCNFPath, lrat.MaxCNFBytes, "CNF")
+	if cnfFail != nil {
+		return *cnfFail
+	}
+	proofBytes, proofFail := readCommittedLRATBlob(ctx, repoRoot, headTreeSHA, cfg.LRATProofPath, lrat.MaxProofBytes, "proof")
+	if proofFail != nil {
+		return *proofFail
+	}
+
+	res := lrat.VerifyBytes(cnfBytes, proofBytes, lrat.VerifyOptions{
+		Context:      ctx,
+		ObligationID: cfg.LRATObligationID,
+		LatisVersion: latisVersion,
+	})
+	ob := res.Obligation
+	ob.PolicyDigest = policyDigest
+	return buildLRATCheckResult(res, ob, model.MethodSATSMT)
+}
+
+func readCommittedLRATBlob(
+	ctx context.Context,
+	repoRoot, headTreeSHA, relPath string,
+	maxBytes int64,
+	label string,
+) ([]byte, *CheckResult) {
+	data, present, err := readGitBoundedRegularBlob(ctx, repoRoot, headTreeSHA, relPath, maxBytes)
+	if err != nil {
+		outcome := model.OutcomeFailed
+		reason := model.ReasonIncompleteInputs
+		if strings.Contains(err.Error(), "exceeds max size") {
+			outcome = model.OutcomeUnknown
+			reason = model.ReasonSolverBudgetExhausted
+		}
+		return nil, &CheckResult{
+			Name:           "lrat-proof",
+			Passed:         false,
+			Outcome:        outcome,
+			ReasonCode:     reason,
+			EvidenceMethod: model.MethodSATSMT,
+			Error:          fmt.Sprintf("read committed LRAT %s %s: %v", label, relPath, err),
+		}
+	}
+	if !present {
+		return nil, &CheckResult{
+			Name:           "lrat-proof",
+			Passed:         false,
+			Outcome:        model.OutcomeFailed,
+			ReasonCode:     model.ReasonIncompleteInputs,
+			EvidenceMethod: model.MethodSATSMT,
+			Error:          fmt.Sprintf("committed LRAT %s %s not found at tree %s", label, relPath, gitutil.ShortSHA(headTreeSHA)),
+		}
+	}
+	return data, nil
+}
+
+func buildLRATCheckResult(res lrat.Result, ob receipt.ObligationEntry, method model.EvidenceMethod) CheckResult {
+	chk := CheckResult{
+		Name:           "lrat-proof",
+		Passed:         res.Outcome == model.OutcomeProven,
+		Outcome:        res.Outcome,
+		ReasonCode:     res.ReasonCode,
+		EvidenceMethod: method,
+		obligation:     &ob,
+	}
+	if chk.Passed {
+		chk.Output = res.Summary
+	} else {
+		chk.Error = res.Summary
+	}
+	return chk
+}
+
+func checkLean4GateAtCommit(
+	ctx context.Context,
+	repoRoot, baseSHA, headCommitSHA string,
+	cfg *receipt.ProofConfig,
+	latisVersion string,
+	noExec bool,
+) CheckResult {
+	leanRelDir := cfg.LeanDir
+	if leanRelDir == "." {
+		leanRelDir = ""
+	}
+	projectDir := repoRoot
+	if leanRelDir != "" {
+		projectDir = filepath.Join(repoRoot, filepath.FromSlash(leanRelDir))
+	}
+	res := lean4.VerifyProject(ctx, lean4.Options{
+		ProjectDir:     projectDir,
+		RepoRoot:       repoRoot,
+		RelDir:         leanRelDir,
+		BaseSHA:        baseSHA,
+		HeadSHA:        headCommitSHA,
+		ApprovedAxioms: slices.Clone(cfg.LeanApprovedAxioms),
+		NoExec:         noExec,
+		LatisVersion:   latisVersion,
+	})
+	ob := res.Obligation
+	chk := CheckResult{
+		Name:           "lean4-gate",
+		Passed:         res.Outcome == model.OutcomeProven,
+		Outcome:        res.Outcome,
+		ReasonCode:     res.ReasonCode,
+		EvidenceMethod: model.MethodWorkingDirCommand,
+		Counterexample: res.Counterexample,
+		obligation:     &ob,
+	}
+	if res.Outcome == model.OutcomeDisproven && res.ReasonCode == model.ReasonSpecWeakened {
+		chk.FailureCode = model.FailureSpecDrift
+	}
+	if chk.Passed || res.Outcome == model.OutcomeUnknown {
+		chk.Output = res.Summary
+	} else {
+		chk.Error = res.Summary
+	}
+	return chk
+}
+
+func isSSHDSemanticDiffPath(p string) bool {
+	lower := strings.ToLower(p)
+	if strings.HasPrefix(lower, "sshd_config.d/") || strings.Contains(lower, "/sshd_config.d/") {
+		return false
+	}
+	return strings.Contains(path.Base(lower), "sshd_config")
+}
+
+func discoverSSHDSemanticDiffConfigs(
+	ctx context.Context,
+	repoRoot, baseSHA, headTreeSHA string,
+	step plan.Step,
+	changes []gitFileChange,
+	sshParents, configured []string,
+) ([]string, error) {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(raw string) {
+		norm := normalizeGitTreePath(raw)
+		if norm == "" || seen[norm] {
+			return
+		}
+		seen[norm] = true
+		out = append(out, norm)
+	}
+
+	for _, rel := range configured {
+		add(rel)
+	}
+	for _, ch := range changes {
+		norm := normalizeGitTreePath(ch.Path)
+		if isSSHDSemanticDiffPath(norm) {
+			add(norm)
+		}
+	}
+	for _, parent := range sshParents {
+		norm := normalizeGitTreePath(parent)
+		if isSSHDSemanticDiffPath(norm) {
+			add(norm)
+		}
+	}
+	if !requiresSSHVerification(step) {
+		extraParents, err := discoverSSHParents(ctx, repoRoot, baseSHA, headTreeSHA, step, changes)
+		if err != nil {
+			return nil, err
+		}
+		for _, parent := range extraParents {
+			norm := normalizeGitTreePath(parent)
+			if isSSHDSemanticDiffPath(norm) {
+				add(norm)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+func checkSSHDSemanticDiffAtCommit(
+	ctx context.Context,
+	repoRoot string,
+	step plan.Step,
+	verifyPol policy.Policy,
+	baseSHA, headCommitSHA, headTreeSHA string,
+	changes []gitFileChange,
+	sshParents []string,
+	cfg *receipt.ProofConfig,
+	latisVersion string,
+	noExec bool,
+) []CheckResult {
+	targets, err := discoverSSHDSemanticDiffConfigs(ctx, repoRoot, baseSHA, headTreeSHA, step, changes, sshParents, cfg.SSHDConfigs)
+	if err != nil {
+		return []CheckResult{{
+			Name:           "sshd-semantic-diff",
+			Passed:         false,
+			Outcome:        model.OutcomeError,
+			EvidenceMethod: model.MethodWorkingDirCommand,
+			Error:          err.Error(),
+		}}
+	}
+	if len(targets) == 0 {
+		return []CheckResult{{
+			Name:           "sshd-semantic-diff",
+			Passed:         false,
+			Outcome:        model.OutcomeUnknown,
+			ReasonCode:     model.ReasonIncompleteInputs,
+			EvidenceMethod: model.MethodDeterministicGitTree,
+			Output:         "sshd semantic diff enabled but no target sshd_config files were discovered",
+		}}
+	}
+	checks := make([]CheckResult, 0, len(targets))
+	for _, rel := range targets {
+		name := "sshd-semantic-diff:" + rel
+		cmdLabel := "sshd -T -f " + rel
+		if noExec {
+			checks = append(checks, CheckResult{
+				Name:           name,
+				Command:        cmdLabel,
+				Passed:         false,
+				Outcome:        model.OutcomeUnknown,
+				ReasonCode:     model.ReasonExecDisabled,
+				EvidenceMethod: model.MethodWorkingDirCommand,
+				Output:         "sshd -T semantic diff disabled in passive mode (--no-exec)",
+			})
+			continue
+		}
+		res := sshdiff.EvaluateGitRange(ctx, sshdiff.RangeOptions{
+			RepoRoot:              repoRoot,
+			RelPath:               rel,
+			BaseSHA:               baseSHA,
+			HeadSHA:               headCommitSHA,
+			Policy:                verifyPol,
+			MatchContext:          cfg.SSHDMatchContext,
+			StrictAlgorithmSubset: cfg.SSHDStrictAlgSubset,
+			ObligationID:          sshdiff.DefaultObligationID + ":" + rel,
+			LatisVersion:          latisVersion,
+		})
+		ob := res.Obligation
+		chk := CheckResult{
+			Name:           name,
+			Command:        cmdLabel,
+			Passed:         res.Outcome == model.OutcomeProven,
+			Outcome:        res.Outcome,
+			ReasonCode:     res.ReasonCode,
+			EvidenceMethod: model.MethodWorkingDirCommand,
+			Counterexample: res.Counterexample,
+			obligation:     &ob,
+		}
+		if res.Outcome == model.OutcomeDisproven {
+			chk.FailureCode = model.FailureDiffRegression
+		}
+		if chk.Passed || res.Outcome == model.OutcomeUnknown {
+			chk.Output = res.Summary
+		} else {
+			switch {
+			case res.Error != "" && res.Summary != "":
+				chk.Error = res.Summary + ": " + res.Error
+			case res.Error != "":
+				chk.Error = res.Error
+			default:
+				chk.Error = res.Summary
+			}
+		}
+		checks = append(checks, chk)
+	}
+	return checks
 }
 
 func classifyCommandCheck(chk CheckResult) CheckResult {
@@ -489,6 +841,10 @@ func discoverSSHParentsForStep(ctx context.Context, repoRoot, baseSHA, headTreeS
 	if !requiresSSHVerification(step) {
 		return nil, nil
 	}
+	return discoverSSHParents(ctx, repoRoot, baseSHA, headTreeSHA, step, changes)
+}
+
+func discoverSSHParents(ctx context.Context, repoRoot, baseSHA, headTreeSHA string, step plan.Step, changes []gitFileChange) ([]string, error) {
 	targetSet := make(map[string]bool, len(step.Files))
 	for _, f := range step.Files {
 		norm := normalizeGitTreePath(f)

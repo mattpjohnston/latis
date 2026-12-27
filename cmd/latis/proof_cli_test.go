@@ -1,0 +1,286 @@
+package main_test
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/mattpjohnston/latis/internal/lean4"
+	"github.com/mattpjohnston/latis/internal/lrat"
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/receipt"
+	"github.com/mattpjohnston/latis/internal/sshdiff"
+)
+
+const (
+	cliProofPHP32CNF = `p cnf 6 9
+1 2 0
+3 4 0
+5 6 0
+-1 -3 0
+-1 -5 0
+-3 -5 0
+-2 -4 0
+-2 -6 0
+-4 -6 0
+`
+	cliProofPHP32LRAT = `10 2 4 0 1 2 4 0
+11 2 6 0 1 3 5 0
+12 4 6 0 2 3 6 0
+12 d 1 2 3 4 5 6 0
+13 6 0 11 12 7 0
+14 0 13 8 9 10 0
+`
+	cliProofPHP32BadLRAT = `10 2 4 0 1 2 4 0
+14 0 10 0
+`
+)
+
+func TestCLIProofLRAT(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	cnfPath := writeTestFile(t, tmp, "php.cnf", cliProofPHP32CNF)
+	goodProofPath := writeTestFile(t, tmp, "php.lrat", cliProofPHP32LRAT)
+	badProofPath := writeTestFile(t, tmp, "bad.lrat", cliProofPHP32BadLRAT)
+	obPath := filepath.Join(tmp, "out", "lrat-ob.json")
+
+	// Help returns exit 0.
+	helpRes := runLatis(t, tmp, "proof", "--help")
+	assertExitCode(t, helpRes, 0)
+
+	// Valid proof (default text output + --receipt-obligation).
+	textRes := runLatis(t, tmp,
+		"proof", "lrat",
+		"--cnf", cnfPath,
+		"--proof", goodProofPath,
+		"--obligation-id", "sat.cli.php",
+		"--receipt-obligation", obPath,
+	)
+	assertExitCode(t, textRes, 0)
+	if !strings.Contains(textRes.stdout, "Decision: proven") || !strings.Contains(textRes.stdout, "sat.cli.php") {
+		t.Fatalf("unexpected proof lrat text output:\n%s", textRes.stdout)
+	}
+
+	obRaw, err := os.ReadFile(obPath)
+	if err != nil {
+		t.Fatalf("read --receipt-obligation file: %v", err)
+	}
+	var ob receipt.ObligationEntry
+	if err := json.Unmarshal(obRaw, &ob); err != nil {
+		t.Fatalf("unmarshal obligation JSON: %v\n%s", err, obRaw)
+	}
+	if ob.ID != "sat.cli.php" || ob.Outcome != model.OutcomeProven || ob.Evidence.Kind != model.EvidenceCheckedProofCertificate {
+		t.Fatalf("unexpected written obligation: %+v", ob)
+	}
+
+	// Valid proof with --json.
+	jsonRes := runLatis(t, tmp, "proof", "lrat", "--cnf", cnfPath, "--proof", goodProofPath, "--json")
+	assertExitCode(t, jsonRes, 0)
+	var parsed lrat.Result
+	if err := json.Unmarshal([]byte(jsonRes.stdout), &parsed); err != nil {
+		t.Fatalf("unmarshal proof lrat JSON: %v\n%s", err, jsonRes.stdout)
+	}
+	if parsed.Outcome != model.OutcomeProven || parsed.DerivedEmptyClauseID != 14 {
+		t.Fatalf("unexpected lrat JSON result: %+v", parsed)
+	}
+
+	// Forged proof exits 1 with certificate_invalid.
+	badRes := runLatis(t, tmp, "proof", "lrat", "--cnf", cnfPath, "--proof", badProofPath, "--json")
+	assertExitCode(t, badRes, 1)
+	var badParsed lrat.Result
+	if err := json.Unmarshal([]byte(badRes.stdout), &badParsed); err != nil {
+		t.Fatalf("unmarshal forged lrat JSON: %v\n%s", err, badRes.stdout)
+	}
+	if badParsed.Outcome != model.OutcomeFailed || badParsed.ReasonCode != model.ReasonCertificateInvalid {
+		t.Fatalf("unexpected forged lrat result: %+v", badParsed)
+	}
+
+	// Oversized CNF file exits 1 with structured JSON unknown/solver_budget_exhausted (not exit 2).
+	bigCNFPath := filepath.Join(tmp, "oversized.cnf")
+	if err := os.WriteFile(bigCNFPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(bigCNFPath, lrat.MaxCNFBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	overRes := runLatis(t, tmp, "proof", "lrat", "--cnf", bigCNFPath, "--proof", goodProofPath, "--json")
+	assertExitCode(t, overRes, 1)
+	var overParsed lrat.Result
+	if err := json.Unmarshal([]byte(overRes.stdout), &overParsed); err != nil {
+		t.Fatalf("unmarshal oversized lrat JSON: %v\n%s", err, overRes.stdout)
+	}
+	if overParsed.Outcome != model.OutcomeUnknown || overParsed.ReasonCode != model.ReasonSolverBudgetExhausted {
+		t.Fatalf("unexpected oversized lrat JSON result: %+v", overParsed)
+	}
+
+	// Missing required flag or missing file exits 2.
+	assertExitCode(t, runLatis(t, tmp, "proof", "lrat", "--cnf", cnfPath), 2)
+	assertExitCode(t, runLatis(t, tmp, "proof", "lrat", "--cnf", filepath.Join(tmp, "missing.cnf"), "--proof", goodProofPath), 2)
+}
+
+func TestCLIProofLean(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+
+	// Non-git standalone directory with --no-exec exits 1 (unknown/exec_disabled) without crashing on missing git.
+	standaloneDir := filepath.Join(tmp, "standalone-lean")
+	writeTestFile(t, standaloneDir, "Demo.lean", "theorem id_eq (x : Nat) : x = x := rfl\n")
+
+	noExecRes := runLatis(t, tmp, "proof", "lean", standaloneDir, "--no-exec", "--json")
+	assertExitCode(t, noExecRes, 1)
+	var noExecParsed lean4.Result
+	if err := json.Unmarshal([]byte(noExecRes.stdout), &noExecParsed); err != nil {
+		t.Fatalf("unmarshal lean no-exec JSON: %v\n%s", err, noExecRes.stdout)
+	}
+	if noExecParsed.Outcome != model.OutcomeUnknown || noExecParsed.ReasonCode != model.ReasonExecDisabled {
+		t.Fatalf("unexpected lean no-exec result: %+v", noExecParsed)
+	}
+
+	// Without lake on PATH, non-no-exec reports checker_unavailable (exit 1).
+	if _, lookErr := exec.LookPath("lake"); lookErr != nil {
+		unavailRes := runLatis(t, tmp, "proof", "lean", standaloneDir, "--json")
+		assertExitCode(t, unavailRes, 1)
+		var unavailParsed lean4.Result
+		if err := json.Unmarshal([]byte(unavailRes.stdout), &unavailParsed); err != nil {
+			t.Fatalf("unmarshal lean unavail JSON: %v\n%s", err, unavailRes.stdout)
+		}
+		if unavailParsed.Outcome != model.OutcomeUnknown || unavailParsed.ReasonCode != model.ReasonCheckerUnavailable {
+			t.Fatalf("unexpected lean unavailable result: %+v", unavailParsed)
+		}
+	}
+
+	// Git repo anti-drift catches weakened theorem signature even under --no-exec.
+	repo := filepath.Join(tmp, "lean-repo")
+	mustGit := initTestGitRepo(t, repo)
+	writeTestFile(t, repo, "formal/Main.lean", "theorem commut (a b : Nat) : a + b = b + a := by\n  omega\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "baseline theorem")
+	mustGit("checkout", "-b", "weaken")
+	writeTestFile(t, repo, "formal/Main.lean", "theorem commut (a b : Nat) : a + b = a + b := by\n  rfl\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "weaken theorem")
+	mustGit("checkout", "main")
+
+	driftRes := runLatis(t, tmp,
+		"proof", "lean", "formal",
+		"--repo", repo,
+		"--base", "main",
+		"--head", "weaken",
+		"--no-exec",
+		"--json",
+	)
+	assertExitCode(t, driftRes, 1)
+	var driftParsed lean4.Result
+	if err := json.Unmarshal([]byte(driftRes.stdout), &driftParsed); err != nil {
+		t.Fatalf("unmarshal lean drift JSON: %v\n%s", err, driftRes.stdout)
+	}
+	if driftParsed.Outcome != model.OutcomeDisproven ||
+		driftParsed.ReasonCode != model.ReasonSpecWeakened ||
+		driftParsed.Counterexample == nil {
+		t.Fatalf("expected disproven/spec_weakened with counterexample, got %+v", driftParsed)
+	}
+}
+
+func TestCLIProofSSHDDiff(t *testing.T) {
+	t.Parallel()
+	if _, lookErr := exec.LookPath("sshd"); lookErr != nil {
+		t.Skip("sshd binary not available on host")
+	}
+
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "ssh-repo")
+	mustGit := initTestGitRepo(t, repo)
+	writeTestFile(t, repo, "ssh/sshd_config", "KexAlgorithms curve25519-sha256\nPermitRootLogin no\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "baseline sshd")
+
+	mustGit("checkout", "-b", "pqc-good")
+	writeTestFile(t, repo, "ssh/sshd_config", "KexAlgorithms mlkem768x25519-sha256,curve25519-sha256\nPermitRootLogin no\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "add hybrid ML-KEM KEX")
+
+	mustGit("checkout", "main")
+	mustGit("checkout", "-b", "root-regress")
+	writeTestFile(t, repo, "ssh/sshd_config", "KexAlgorithms curve25519-sha256\nPermitRootLogin yes\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "allow root login")
+	mustGit("checkout", "main")
+
+	// Clean PQC strengthening exits 0 (text + JSON).
+	goodText := runLatis(t, tmp, "proof", "sshd-diff", repo, "--config", "ssh/sshd_config", "--base", "main", "--head", "pqc-good")
+	assertExitCode(t, goodText, 0)
+	if !strings.Contains(goodText.stdout, "PROVEN") {
+		t.Fatalf("expected PROVEN in sshd-diff text output, got:\n%s", goodText.stdout)
+	}
+
+	goodJSON := runLatis(t, tmp, "proof", "sshd-diff", repo, "--config", "ssh/sshd_config", "--base", "main", "--head", "pqc-good", "--json")
+	assertExitCode(t, goodJSON, 0)
+	var goodParsed sshdiff.Result
+	if err := json.Unmarshal([]byte(goodJSON.stdout), &goodParsed); err != nil {
+		t.Fatalf("unmarshal good sshd-diff JSON: %v\n%s", err, goodJSON.stdout)
+	}
+	if goodParsed.Outcome != model.OutcomeProven || goodParsed.Obligation.Evidence.Kind != model.EvidenceReplayableObligation {
+		t.Fatalf("unexpected good sshd-diff JSON: %+v", goodParsed)
+	}
+
+	// Regression exits 1 with disproven + counterexample.
+	badJSON := runLatis(t, tmp, "proof", "sshd-diff", repo, "--config", "ssh/sshd_config", "--base", "main", "--head", "root-regress", "--json")
+	assertExitCode(t, badJSON, 1)
+	var badParsed sshdiff.Result
+	if err := json.Unmarshal([]byte(badJSON.stdout), &badParsed); err != nil {
+		t.Fatalf("unmarshal bad sshd-diff JSON: %v\n%s", err, badJSON.stdout)
+	}
+	if badParsed.Outcome != model.OutcomeDisproven || badParsed.Counterexample == nil {
+		t.Fatalf("expected disproven with counterexample, got %+v", badParsed)
+	}
+
+	// Missing --config exits 2.
+	assertExitCode(t, runLatis(t, tmp, "proof", "sshd-diff", repo), 2)
+}
+
+func TestCLIVerifyStepLRATAndReceiptReplayAccepts(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	mustGit := initTestGitRepo(t, repo)
+	writeTestFile(t, repo, "nginx.conf", cliReceiptBadNginx)
+	mustGit("add", ".")
+	mustGit("commit", "-m", "baseline nginx")
+
+	mustGit("checkout", "-b", "fix")
+	writeTestFile(t, repo, "nginx.conf", cliReceiptGoodNginx)
+	writeTestFile(t, repo, "proofs/php.cnf", cliProofPHP32CNF)
+	writeTestFile(t, repo, "proofs/php.lrat", cliProofPHP32LRAT)
+	mustGit("add", ".")
+	mustGit("commit", "-m", "harden nginx and attach LRAT proof")
+	mustGit("checkout", "main")
+
+	rcptPath := filepath.Join(tmp, "step.receipt.json")
+	vsRes := runLatis(t, tmp,
+		"verify-step", repo,
+		"--pack", "hardening",
+		"--base", "main",
+		"--head", "fix",
+		"--no-exec",
+		"--lrat-cnf", "proofs/php.cnf",
+		"--lrat-proof", "proofs/php.lrat",
+		"--lrat-obligation-id", "sat.lrat.e2e.php",
+		"--receipt", rcptPath,
+	)
+	assertExitCode(t, vsRes, 0)
+
+	verRes := runLatis(t, tmp,
+		"receipt", "verify", rcptPath,
+		"--repo", repo,
+		"--replay",
+		"--require-verified",
+	)
+	assertExitCode(t, verRes, 0)
+	if !strings.Contains(verRes.stdout, "Change accepted:    yes") ||
+		!strings.Contains(verRes.stdout, "Replay:             matched") {
+		t.Fatalf("expected Change accepted: yes and Replay: matched, got:\n%s", verRes.stdout)
+	}
+}

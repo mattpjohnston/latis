@@ -42,6 +42,14 @@ type VerifyStepOptions struct {
 	ReceiptPath          string
 	LatisVersion         string
 	EvalNow              time.Time
+	LRATCNFPath          string
+	LRATProofPath        string
+	LRATObligationID     string
+	LeanDir              string
+	LeanApprovedAxioms   []string
+	SSHDSemanticDiff     bool
+	SSHDMatchContext     string
+	SSHDStrictAlgSubset  bool
 
 	// Optional dependency hooks for hermetic testing. Nil uses standard OS defaults.
 	ChallengerRunner AgentRunner
@@ -72,6 +80,7 @@ type VerifyStepReport struct {
 	EffectiveTargets []string                   `json:"effective_targets,omitempty"`
 	ScopeOverridden  bool                       `json:"scope_overridden,omitempty"`
 	ChangedFiles     []string                   `json:"changed_files"`
+	ProofConfig      *receipt.ProofConfig       `json:"proof_config,omitempty"`
 	Checks           []CheckResult              `json:"checks"`
 	Challenger       *ChallengerResult          `json:"challenger,omitempty"`
 	AgentActions     *receipt.AgentActionsEntry `json:"agent_actions,omitempty"`
@@ -100,6 +109,10 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 	}
 	if opts.RequiredManifestPath != "" && strings.TrimSpace(opts.RequiredManifestPath) == "" {
 		return nil, errors.New("invalid --required-manifest path: must not be whitespace-only")
+	}
+	proofCfg, proofCfgErr := buildProofConfigFromOptions(opts)
+	if proofCfgErr != nil {
+		return nil, proofCfgErr
 	}
 	var (
 		explicitManifest       *receipt.RequiredManifest
@@ -352,7 +365,12 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 		noExec:           opts.NoExec,
 		evalNow:          evalNow,
 		requiredManifest: explicitManifest,
+		proofConfig:      cloneProofConfig(proofCfg),
+		latisVersion:     opts.LatisVersion,
 	})
+	if proofCfg != nil && proofCfg.SSHDSemanticDiff {
+		proofCfg.SSHDConfigs = extractSSHDSemanticDiffConfigs(checks)
+	}
 
 	var chalRes *ChallengerResult
 	if !opts.NoExec && allPassed && challengerRunner != nil {
@@ -397,6 +415,7 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 		EffectiveTargets: effectiveTargets,
 		ScopeOverridden:  scopeOverridden,
 		ChangedFiles:     changed,
+		ProofConfig:      cloneProofConfig(proofCfg),
 		Checks:           checks,
 		Challenger:       chalRes,
 		ElapsedMS:        elapsedMS(start),
@@ -733,4 +752,163 @@ func formatMDCodeList(items []string) string {
 		parts[i] = mdCodeSpan(item)
 	}
 	return strings.Join(parts, ", ")
+}
+
+func cleanCommittedRepoRelPath(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsRune(raw, 0) || strings.ContainsRune(raw, '\\') {
+		return "", false
+	}
+	if len(trimmed) >= 2 && ((trimmed[0] >= 'a' && trimmed[0] <= 'z') || (trimmed[0] >= 'A' && trimmed[0] <= 'Z')) && trimmed[1] == ':' {
+		return "", false
+	}
+	if strings.HasPrefix(trimmed, "/") || filepath.IsAbs(trimmed) {
+		return "", false
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == ".." {
+			return "", false
+		}
+	}
+	cleaned := path.Clean(trimmed)
+	if cleaned == "." || cleaned == "" || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") || cleaned == ".git" || strings.HasPrefix(cleaned, ".git/") {
+		return "", false
+	}
+	return cleaned, true
+}
+
+func resolveExternalProofPath(raw string) (string, error) {
+	if strings.ContainsRune(raw, 0) {
+		return "", errors.New("proof path contains NUL byte")
+	}
+	if filepath.IsAbs(raw) {
+		return filepath.Clean(raw), nil
+	}
+	abs, err := filepath.Abs(raw)
+	if err != nil {
+		return "", fmt.Errorf("resolve external proof path %q: %w", raw, err)
+	}
+	return abs, nil
+}
+
+func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, error) {
+	if opts.LRATCNFPath != "" && strings.TrimSpace(opts.LRATCNFPath) == "" {
+		return nil, errors.New("invalid --lrat-cnf path: must not be whitespace-only")
+	}
+	if opts.LRATProofPath != "" && strings.TrimSpace(opts.LRATProofPath) == "" {
+		return nil, errors.New("invalid --lrat-proof path: must not be whitespace-only")
+	}
+	if opts.LRATObligationID != "" && strings.TrimSpace(opts.LRATObligationID) == "" {
+		return nil, errors.New("invalid --lrat-obligation-id: must not be whitespace-only")
+	}
+	if opts.LeanDir != "" && strings.TrimSpace(opts.LeanDir) == "" {
+		return nil, errors.New("invalid --lean-dir: must not be whitespace-only")
+	}
+	if opts.SSHDMatchContext != "" && strings.TrimSpace(opts.SSHDMatchContext) == "" {
+		return nil, errors.New("invalid --sshd-match-context: must not be whitespace-only")
+	}
+	if strings.ContainsRune(opts.LRATCNFPath, 0) ||
+		strings.ContainsRune(opts.LRATProofPath, 0) ||
+		strings.ContainsRune(opts.LRATObligationID, 0) ||
+		strings.ContainsRune(opts.LeanDir, 0) ||
+		strings.ContainsRune(opts.SSHDMatchContext, 0) {
+		return nil, errors.New("proof options must not contain NUL bytes")
+	}
+	if (opts.LRATCNFPath == "") != (opts.LRATProofPath == "") {
+		return nil, errors.New("--lrat-cnf and --lrat-proof must be specified together")
+	}
+	if opts.LRATObligationID != "" && opts.LRATCNFPath == "" {
+		return nil, errors.New("--lrat-obligation-id requires --lrat-cnf and --lrat-proof")
+	}
+	if len(opts.LeanApprovedAxioms) > 0 && opts.LeanDir == "" {
+		return nil, errors.New("--lean-axioms requires --lean-dir")
+	}
+	if (opts.SSHDMatchContext != "" || opts.SSHDStrictAlgSubset) && !opts.SSHDSemanticDiff {
+		return nil, errors.New("--sshd-match-context and --sshd-strict-alg-subset require --sshd-semantic-diff")
+	}
+
+	if opts.LRATCNFPath == "" && opts.LeanDir == "" && !opts.SSHDSemanticDiff {
+		return nil, nil
+	}
+
+	cfg := &receipt.ProofConfig{}
+
+	if opts.LRATCNFPath != "" {
+		cleanCNF, cnfRelOK := cleanCommittedRepoRelPath(opts.LRATCNFPath)
+		cleanProof, proofRelOK := cleanCommittedRepoRelPath(opts.LRATProofPath)
+		if cnfRelOK && proofRelOK {
+			cfg.LRATCNFPath = cleanCNF
+			cfg.LRATProofPath = cleanProof
+			cfg.LRATExternal = false
+		} else {
+			extCNF, cnfErr := resolveExternalProofPath(opts.LRATCNFPath)
+			if cnfErr != nil {
+				return nil, cnfErr
+			}
+			extProof, proofErr := resolveExternalProofPath(opts.LRATProofPath)
+			if proofErr != nil {
+				return nil, proofErr
+			}
+			cfg.LRATCNFPath = extCNF
+			cfg.LRATProofPath = extProof
+			cfg.LRATExternal = true
+		}
+		obID := strings.TrimSpace(opts.LRATObligationID)
+		if !receipt.IsValidLRATObligationID(obID) {
+			return nil, fmt.Errorf("invalid --lrat-obligation-id %q: must be \"sat.lrat.unsat\" or use prefix \"sat.lrat.\" with a non-empty suffix", opts.LRATObligationID)
+		}
+		cfg.LRATObligationID = obID
+	}
+
+	if opts.LeanDir != "" {
+		trimmed := strings.TrimSpace(opts.LeanDir)
+		if trimmed == "." {
+			cfg.LeanDir = "."
+		} else {
+			cleanDir, ok := cleanCommittedRepoRelPath(trimmed)
+			if !ok {
+				return nil, fmt.Errorf("invalid --lean-dir %q: must be '.' or a repository-relative path", opts.LeanDir)
+			}
+			cfg.LeanDir = cleanDir
+		}
+		if len(opts.LeanApprovedAxioms) > 0 {
+			var axioms []string
+			for _, rawAx := range opts.LeanApprovedAxioms {
+				if strings.ContainsRune(rawAx, 0) {
+					return nil, errors.New("invalid --lean-axioms: contains NUL byte")
+				}
+				ax := strings.TrimSpace(rawAx)
+				if ax == "" {
+					return nil, errors.New("invalid --lean-axioms: must not contain empty axiom names")
+				}
+				if strings.TrimPrefix(ax, "_root_.") == "sorryAx" {
+					return nil, fmt.Errorf("invalid --lean-axioms: forbidden axiom %q is never allowed", ax)
+				}
+				axioms = append(axioms, ax)
+			}
+			cfg.LeanApprovedAxioms = sortedUniqueStrings(axioms)
+		}
+	}
+
+	if opts.SSHDSemanticDiff {
+		cfg.SSHDSemanticDiff = true
+		cfg.SSHDMatchContext = strings.TrimSpace(opts.SSHDMatchContext)
+		cfg.SSHDStrictAlgSubset = opts.SSHDStrictAlgSubset
+	}
+
+	return cfg, nil
+}
+
+func extractSSHDSemanticDiffConfigs(checks []CheckResult) []string {
+	const prefix = "sshd-semantic-diff:"
+	var configs []string
+	for _, chk := range checks {
+		if strings.HasPrefix(chk.Name, prefix) {
+			rel := strings.TrimPrefix(chk.Name, prefix)
+			if rel != "" {
+				configs = append(configs, rel)
+			}
+		}
+	}
+	return sortedUniqueStrings(configs)
 }

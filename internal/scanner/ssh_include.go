@@ -147,13 +147,14 @@ func ResolveSSHConfig(mainRel string, mainData []byte, tree SSHFileTree) (*Resol
 	}
 
 	idx := buildSSHTreeIndex(allPaths)
-	return resolveSSHConfigWithRoot(normMain, mainData, sshRoot, tree, idx)
+	isClient := !isSSHServerConfigPath(normMain)
+	return resolveSSHConfigWithRoot(normMain, mainData, sshRoot, isClient, tree, idx)
 }
 
-func resolveSSHConfigWithRoot(entryRel string, entryData []byte, sshRoot string, tree SSHFileTree, idx sshTreeIndex) (*ResolvedSSHFile, error) {
+func resolveSSHConfigWithRoot(entryRel string, entryData []byte, sshRoot string, isClient bool, tree SSHFileTree, idx sshTreeIndex) (*ResolvedSSHFile, error) {
 	inStack := map[string]bool{entryRel: true}
 	visits := 0
-	return resolveSSHFile(entryRel, entryData, sshRoot, tree, idx, 0, inStack, &visits)
+	return resolveSSHFile(entryRel, entryData, sshRoot, isClient, tree, idx, 0, inStack, &visits)
 }
 
 // ResolveSSHConfigFromTree resolves mainRel (following confined in-root symlinks)
@@ -178,7 +179,8 @@ func ResolveSSHConfigFromTree(mainRel string, tree SSHFileTree) (*ResolvedSSHFil
 	if err != nil {
 		return nil, err
 	}
-	return resolveSSHConfigWithRoot(canonMain, mainData, sshRoot, tree, idx)
+	isClient := !isSSHServerConfigPath(normMain)
+	return resolveSSHConfigWithRoot(canonMain, mainData, sshRoot, isClient, tree, idx)
 }
 
 // SSHIncludeGraph records structured include membership and per-branch errors
@@ -232,7 +234,8 @@ func InspectSSHIncludeGraph(mainRel string, tree SSHFileTree) SSHIncludeGraph {
 	}
 	inStack := map[string]bool{canonMain: true}
 	visits := 0
-	inspectSSHIncludeBranches(canonMain, mainData, sshRoot, tree, treeIdx, 0, inStack, &visits, &graph)
+	isClient := !isSSHServerConfigPath(normMain)
+	inspectSSHIncludeBranches(canonMain, mainData, sshRoot, isClient, tree, treeIdx, 0, inStack, &visits, &graph)
 	return graph
 }
 
@@ -240,6 +243,7 @@ func inspectSSHIncludeBranches(
 	rel string,
 	data []byte,
 	sshRoot string,
+	isClient bool,
 	tree SSHFileTree,
 	treeIdx sshTreeIndex,
 	depth int,
@@ -260,7 +264,7 @@ func inspectSSHIncludeBranches(
 		if graph.Incomplete {
 			return
 		}
-		if !isSSHIncludeLine(line) {
+		if !isSSHIncludeLine(line, isClient) {
 			continue
 		}
 		if hasSSHControlChar(line) {
@@ -268,7 +272,7 @@ func inspectSSHIncludeBranches(
 			graph.BranchErrors = append(graph.BranchErrors, fmt.Errorf("SSH Include line %s:%d contains unsafe control character", rel, idx+1))
 			continue
 		}
-		patterns, patErr := parseSSHIncludePatterns(line)
+		patterns, patErr := parseSSHIncludePatterns(line, isClient)
 		if patErr != nil {
 			graph.Indeterminate = true
 			graph.BranchErrors = append(graph.BranchErrors, fmt.Errorf("invalid SSH Include directive at %s:%d: %w", rel, idx+1, patErr))
@@ -352,7 +356,7 @@ func inspectSSHIncludeBranches(
 					continue
 				}
 				inStack[canonPath] = true
-				inspectSSHIncludeBranches(canonPath, childData, sshRoot, tree, treeIdx, depth+1, inStack, visits, graph)
+				inspectSSHIncludeBranches(canonPath, childData, sshRoot, isClient, tree, treeIdx, depth+1, inStack, visits, graph)
 				delete(inStack, canonPath)
 				if graph.Incomplete {
 					return
@@ -388,6 +392,7 @@ func resolveSSHFile(
 	rel string,
 	data []byte,
 	sshRoot string,
+	isClient bool,
 	tree SSHFileTree,
 	treeIdx sshTreeIndex,
 	depth int,
@@ -406,13 +411,13 @@ func resolveSSHFile(
 	}
 
 	for idx, line := range lines {
-		if !isSSHIncludeLine(line) {
+		if !isSSHIncludeLine(line, isClient) {
 			continue
 		}
 		if hasSSHControlChar(line) {
 			return nil, fmt.Errorf("SSH Include line %s:%d contains unsafe control character", rel, idx+1)
 		}
-		patterns, patErr := parseSSHIncludePatterns(line)
+		patterns, patErr := parseSSHIncludePatterns(line, isClient)
 		if patErr != nil {
 			return nil, fmt.Errorf("invalid SSH Include directive at %s:%d: %w", rel, idx+1, patErr)
 		}
@@ -445,7 +450,7 @@ func resolveSSHFile(
 					return nil, fmt.Errorf("%s:%d: SSH Include cycle detected involving %s", rel, idx+1, canonPath)
 				}
 				inStack[canonPath] = true
-				child, childErr := resolveSSHFile(canonPath, childData, sshRoot, tree, treeIdx, depth+1, inStack, visits)
+				child, childErr := resolveSSHFile(canonPath, childData, sshRoot, isClient, tree, treeIdx, depth+1, inStack, visits)
 				delete(inStack, canonPath)
 				if childErr != nil {
 					return nil, childErr
@@ -460,18 +465,12 @@ func resolveSSHFile(
 
 // parseSSHIncludePatterns extracts all whitespace-separated (or double-quoted) pattern
 // arguments from an OpenSSH Include directive line.
-func parseSSHIncludePatterns(line string) ([]string, error) {
-	s := strings.TrimFunc(line, func(r rune) bool {
-		return r == ' ' || r == '\t' || r == '\r' || r == '\n'
-	})
-	i := 0
-	for i < len(s) && !isSSHWhitespace(s[i]) && s[i] != '=' {
-		i++
-	}
-	if i == 0 || !strings.EqualFold(s[:i], "include") {
+func parseSSHIncludePatterns(line string, isClient bool) ([]string, error) {
+	s := strings.TrimRightFunc(line, isSSHWhitespaceRune)
+	kw, rest, quoted, ok := splitSSHKeyword(s, isClient)
+	if !ok || !strings.EqualFold(kw, "include") {
 		return nil, fmt.Errorf("not an Include directive")
 	}
-	rest := s[i:]
 	j := 0
 	for j < len(rest) && isSSHWhitespace(rest[j]) {
 		j++
@@ -481,7 +480,7 @@ func parseSSHIncludePatterns(line string) ([]string, error) {
 		for j < len(rest) && isSSHWhitespace(rest[j]) {
 			j++
 		}
-	} else if j == 0 {
+	} else if j == 0 && !quoted {
 		return nil, fmt.Errorf("missing Include argument")
 	}
 	rest = rest[j:]

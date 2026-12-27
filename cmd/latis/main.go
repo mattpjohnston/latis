@@ -59,6 +59,10 @@ func run(args []string) int {
 		receiptCtx, receiptCancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer receiptCancel()
 		exitCode, err = runReceipt(receiptCtx, args[1:])
+	case "proof":
+		proofCtx, proofCancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer proofCancel()
+		exitCode, err = runProof(proofCtx, args[1:])
 	case "mcp":
 		exitCode, err = runMCP(args[1:])
 	case "probe":
@@ -115,6 +119,7 @@ Usage:
   latis verify [flags]           Live native Go TLS 1.3 ML-KEM probe, loopback test, and rootless sshd -T
   latis verify-step [path]       Verify an independently authored change (base..head) against immutable git objects
   latis receipt verify <path> [flags]  Verify a latis-receipt/v1 verification receipt (integrity, git binding, anti-drift, optional replay)
+  latis proof <lrat|lean|sshd-diff>    Verify SAT LRAT proofs, Lean 4 projects, or sshd -T semantic non-regression
   latis mcp [flags]              Run thin read-only pure-Go stdio JSON-RPC 2.0 MCP server (--allow-exec=false by default)
   latis probe [targets...]       Probe live TLS, SSH, and JWKS/OIDC endpoints (or --discover <path>) into CycloneDX 1.7 CBOM and SARIF 2.1.0
   latis plan [path] [flags]      Build dependency-ordered stacked-PR and infra remediation plan

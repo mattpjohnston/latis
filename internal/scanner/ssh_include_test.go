@@ -182,6 +182,16 @@ func TestSSHIncludeFailsClosed(t *testing.T) {
 			tree:     NewMapSSHTree(map[string][]byte{}),
 		},
 		{
+			name:     "double_quoted_include_external_host_file",
+			mainBody: "\"Include\" /etc/host/file.conf\nKexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n",
+			tree:     NewMapSSHTree(map[string][]byte{}),
+		},
+		{
+			name:     "double_quoted_match_hides_global_directive",
+			mainBody: "KexAlgorithms mlkem768x25519-sha256\n\"Match\" User root\n  PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n",
+			tree:     NewMapSSHTree(map[string][]byte{}),
+		},
+		{
 			name:     "escape_by_relative_symlink",
 			mainBody: "Include sshd_config.d/ext.conf\nKexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n",
 			tree: &MapSSHTree{
@@ -576,4 +586,254 @@ func TestSSHCRSeparatorControlCharAndInclude(t *testing.T) {
 			t.Fatalf("expected standard CRLF sshd_config to pass, got: %s", msg)
 		}
 	})
+}
+
+func TestSSHMidKeywordQuotesStrdelimSemantics(t *testing.T) {
+	t.Parallel()
+	hybrid, err := policy.Default("nsa-hybrid-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	splitCases := []struct {
+		line       string
+		wantKW     string
+		wantRest   string
+		wantQuoted bool
+		wantOK     bool
+	}{
+		{line: `M"atch" User root`, wantKW: "Match", wantRest: " User root", wantQuoted: true, wantOK: true},
+		{line: `M"atch" all`, wantKW: "Match", wantRest: " all", wantQuoted: true, wantOK: true},
+		{line: `M"atch"User root`, wantKW: "Match", wantRest: "User root", wantQuoted: true, wantOK: true},
+		{line: `I"nclude" /etc/shadow`, wantKW: "Include", wantRest: " /etc/shadow", wantQuoted: true, wantOK: true},
+		{line: `I"nclude"/etc/shadow`, wantKW: "Include", wantRest: "/etc/shadow", wantQuoted: true, wantOK: true},
+		{line: `""Match User root`, wantKW: "Match", wantRest: " User root", wantQuoted: false, wantOK: true},
+		{line: `""Include /etc/shadow`, wantKW: "Include", wantRest: " /etc/shadow", wantQuoted: false, wantOK: true},
+		{line: `Zzz"atch"`, wantKW: "Zzzatch", wantRest: "", wantQuoted: true, wantOK: true},
+		{line: `Zzz"atch" User root`, wantKW: "Zzzatch", wantRest: " User root", wantQuoted: true, wantOK: true},
+		{line: `M"atch`, wantKW: "", wantRest: "", wantQuoted: true, wantOK: false},
+	}
+	for _, tc := range splitCases {
+		kw, rest, quoted, ok := SplitSSHKeyword(tc.line)
+		if kw != tc.wantKW || rest != tc.wantRest || quoted != tc.wantQuoted || ok != tc.wantOK {
+			t.Errorf("SplitSSHKeyword(%q) = (%q, %q, %t, %t), want (%q, %q, %t, %t)",
+				tc.line, kw, rest, quoted, ok, tc.wantKW, tc.wantRest, tc.wantQuoted, tc.wantOK)
+		}
+	}
+
+	if !isSSHIncludeLine(`I"nclude" /etc/shadow`, false) {
+		t.Fatalf("expected isSSHIncludeLine to detect mid-keyword quoted Include with space")
+	}
+	if !isSSHIncludeLine(`I"nclude"/etc/shadow`, false) {
+		t.Fatalf("expected isSSHIncludeLine to detect mid-keyword quoted Include without space")
+	}
+	if isSSHIncludeLine(`Zzz"atch" /etc/shadow`, false) {
+		t.Fatalf("expected Zzz\"atch\" not to match Include")
+	}
+
+	base := []byte("KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ssh-rsa\n")
+	rules := []model.RuleID{policy.RuleSSHAuth}
+
+	failClosedCases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "mid_quoted_match_user_root_blocks_global_satisfaction",
+			body: "KexAlgorithms mlkem768x25519-sha256\nM\"atch\" User root\n  PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n",
+		},
+		{
+			name: "mid_quoted_match_all_blocks_global_satisfaction",
+			body: "KexAlgorithms mlkem768x25519-sha256\nM\"atch\" all\n  PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n",
+		},
+		{
+			name: "mid_quoted_include_with_space_external_path",
+			body: "I\"nclude\" /etc/shadow\nKexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n",
+		},
+		{
+			name: "mid_quoted_include_adjacent_external_path",
+			body: "I\"nclude\"/etc/shadow\nKexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n",
+		},
+	}
+	for _, tc := range failClosedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := NewMapSSHTree(map[string][]byte{
+				"ssh/sshd_config": []byte(tc.body),
+			})
+			if msg := VerifyFileRemediationWithTree("ssh/sshd_config", base, []byte(tc.body), rules, hybrid, tree); msg == "" {
+				t.Fatalf("expected %s to fail closed, but it verified", tc.name)
+			}
+		})
+	}
+
+	t.Run("non_match_non_include_mid_quoted_keyword_not_misclassified", func(t *testing.T) {
+		body := []byte("Zzz\"atch\" foo\nKexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n")
+		var assets []model.Asset
+		fp, _ := ScanFileBytes("ssh/sshd_config", body, hybrid, &assets)
+		if fp.SSH.HasInclude {
+			t.Fatalf("expected Zzz\"atch\" not to set HasInclude, got %+v", fp.SSH)
+		}
+		if !fp.SSH.HasCompliantPubkey {
+			t.Fatalf("expected Zzz\"atch\" not to open a Match block, got %+v", fp.SSH)
+		}
+	})
+}
+
+func TestSSHLeadingEqualsStrdelimSemantics(t *testing.T) {
+	t.Parallel()
+	hybrid, err := policy.Default("nsa-hybrid-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	splitCases := []struct {
+		line       string
+		wantKW     string
+		wantRest   string
+		wantQuoted bool
+		wantOK     bool
+	}{
+		{line: "=Match User alice", wantKW: "Match", wantRest: " User alice", wantQuoted: false, wantOK: true},
+		{line: " = Match User alice", wantKW: "Match", wantRest: " User alice", wantQuoted: false, wantOK: true},
+		{line: "=Include /etc/hostname", wantKW: "Include", wantRest: " /etc/hostname", wantQuoted: false, wantOK: true},
+		{line: " = Include /etc/hostname", wantKW: "Include", wantRest: " /etc/hostname", wantQuoted: false, wantOK: true},
+		{line: "=Include=/etc/hostname", wantKW: "Include", wantRest: "=/etc/hostname", wantQuoted: false, wantOK: true},
+		{line: "=PermitRootLogin yes", wantKW: "PermitRootLogin", wantRest: " yes", wantQuoted: false, wantOK: true},
+		{line: `="Match" User alice`, wantKW: "Match", wantRest: " User alice", wantQuoted: true, wantOK: true},
+		{line: `=M"atch" User alice`, wantKW: "Match", wantRest: " User alice", wantQuoted: true, wantOK: true},
+		// OpenSSH servconf.c retries an empty first token at most once; two empty
+		// leading tokens are ignored by sshd and must not spoof directives.
+		{line: "==Match User alice", wantKW: "", wantRest: "", wantQuoted: false, wantOK: false},
+		{line: `"" =Match User alice`, wantKW: "", wantRest: "", wantQuoted: false, wantOK: false},
+		{line: `=""Match User alice`, wantKW: "", wantRest: "", wantQuoted: false, wantOK: false},
+		{line: `"" ""Match User alice`, wantKW: "", wantRest: "", wantQuoted: false, wantOK: false},
+		{line: "=#comment", wantKW: "", wantRest: "", wantQuoted: false, wantOK: false},
+		{line: "=", wantKW: "", wantRest: "", wantQuoted: false, wantOK: false},
+	}
+	for _, tc := range splitCases {
+		kw, rest, quoted, ok := SplitSSHKeyword(tc.line)
+		if kw != tc.wantKW || rest != tc.wantRest || quoted != tc.wantQuoted || ok != tc.wantOK {
+			t.Errorf("SplitSSHKeyword(%q) = (%q, %q, %t, %t), want (%q, %q, %t, %t)",
+				tc.line, kw, rest, quoted, ok, tc.wantKW, tc.wantRest, tc.wantQuoted, tc.wantOK)
+		}
+	}
+
+	if kw, val, ok := parseSSHDirective("=PermitRootLogin yes", false); !ok || kw != "permitrootlogin" || val != "yes" {
+		t.Fatalf("parseSSHDirective(=PermitRootLogin yes) = (%q, %q, %t), want (permitrootlogin, yes, true)", kw, val, ok)
+	}
+	if pats, patErr := parseSSHIncludePatterns("=Include /etc/hostname", false); patErr != nil || len(pats) != 1 || pats[0] != "/etc/hostname" {
+		t.Fatalf("parseSSHIncludePatterns(=Include /etc/hostname) = (%v, %v), want ([/etc/hostname], nil)", pats, patErr)
+	}
+
+	base := []byte("KexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ssh-rsa\n")
+	rules := []model.RuleID{policy.RuleSSHAuth}
+
+	failClosedCases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "leading_equals_match_user_alice_blocks_global_satisfaction",
+			body: "KexAlgorithms mlkem768x25519-sha256\n=Match User alice\n  PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n",
+		},
+		{
+			name: "spaced_leading_equals_match_user_alice_blocks_global_satisfaction",
+			body: "KexAlgorithms mlkem768x25519-sha256\n = Match User alice\n  PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n",
+		},
+		{
+			name: "leading_equals_include_external_host_file",
+			body: "=Include /etc/hostname\nKexAlgorithms mlkem768x25519-sha256\nPubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n",
+		},
+		{
+			name: "double_leading_equals_cannot_spoof_compliant_pubkey",
+			body: "KexAlgorithms mlkem768x25519-sha256\n==PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384\n",
+		},
+	}
+	for _, tc := range failClosedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := NewMapSSHTree(map[string][]byte{
+				"ssh/sshd_config": []byte(tc.body),
+			})
+			if msg := VerifyFileRemediationWithTree("ssh/sshd_config", base, []byte(tc.body), rules, hybrid, tree); msg == "" {
+				t.Fatalf("expected %s to fail closed, but it verified", tc.name)
+			}
+		})
+	}
+}
+
+func TestSSHClientIndentedEmptyQuoteSemantics(t *testing.T) {
+	t.Parallel()
+	hybrid, err := policy.Default("nsa-hybrid-2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	splitCases := []struct {
+		line       string
+		isClient   bool
+		wantKW     string
+		wantRest   string
+		wantQuoted bool
+		wantOK     bool
+	}{
+		// Client ssh_config (readconf.c): leading whitespace uses up the single retry.
+		{line: ` ""KexAlgorithms mlkem768x25519-sha256`, isClient: true, wantOK: false},
+		{line: "\t\"\"KexAlgorithms mlkem768x25519-sha256", isClient: true, wantOK: false},
+		{line: ` "" KexAlgorithms mlkem768x25519-sha256`, isClient: true, wantOK: false},
+		{line: ` ""Include /etc/ssh/ssh_config.d/a.conf`, isClient: true, wantOK: false},
+		{line: ` =""KexAlgorithms mlkem768x25519-sha256`, isClient: true, wantOK: false},
+		{line: ` ==KexAlgorithms mlkem768x25519-sha256`, isClient: true, wantOK: false},
+		// Client ssh_config: unindented ""Keyword and indented =Keyword execute.
+		{line: `""KexAlgorithms mlkem768x25519-sha256`, isClient: true, wantKW: "KexAlgorithms", wantRest: " mlkem768x25519-sha256", wantOK: true},
+		{line: ` =KexAlgorithms mlkem768x25519-sha256`, isClient: true, wantKW: "KexAlgorithms", wantRest: " mlkem768x25519-sha256", wantOK: true},
+		{line: ` = KexAlgorithms mlkem768x25519-sha256`, isClient: true, wantKW: "KexAlgorithms", wantRest: " mlkem768x25519-sha256", wantOK: true},
+		{line: ` ="KexAlgorithms" mlkem768x25519-sha256`, isClient: true, wantKW: "KexAlgorithms", wantRest: " mlkem768x25519-sha256", wantQuoted: true, wantOK: true},
+		{line: ` KexAlgorithms mlkem768x25519-sha256`, isClient: true, wantKW: "KexAlgorithms", wantRest: " mlkem768x25519-sha256", wantOK: true},
+		// Server sshd_config (servconf.c): trims leading whitespace first, so indented ""Keyword executes.
+		{line: ` ""KexAlgorithms mlkem768x25519-sha256`, isClient: false, wantKW: "KexAlgorithms", wantRest: " mlkem768x25519-sha256", wantOK: true},
+		{line: "\t\"\"KexAlgorithms mlkem768x25519-sha256", isClient: false, wantKW: "KexAlgorithms", wantRest: " mlkem768x25519-sha256", wantOK: true},
+	}
+	for _, tc := range splitCases {
+		kw, rest, quoted, ok := splitSSHKeyword(tc.line, tc.isClient)
+		if kw != tc.wantKW || rest != tc.wantRest || quoted != tc.wantQuoted || ok != tc.wantOK {
+			t.Errorf("splitSSHKeyword(%q, isClient=%t) = (%q, %q, %t, %t), want (%q, %q, %t, %t)",
+				tc.line, tc.isClient, kw, rest, quoted, ok, tc.wantKW, tc.wantRest, tc.wantQuoted, tc.wantOK)
+		}
+	}
+
+	// Client ssh_config ignores indented `""KexAlgorithms`, so the following classical
+	// KexAlgorithms line MUST become the effective global value and trigger a finding.
+	for _, indent := range []string{" ", "\t"} {
+		body := []byte(indent + "\"\"KexAlgorithms mlkem768x25519-sha256\nKexAlgorithms diffie-hellman-group14-sha1\n")
+		var assets []model.Asset
+		fp, _ := ScanFileBytes("ssh/ssh_config", body, hybrid, &assets)
+		if fp.SSH.HasMLKEMKEX {
+			t.Fatalf("indent %q: client ssh_config must ignore indented \"\"KexAlgorithms, got HasMLKEMKEX=true (%+v)", indent, fp.SSH)
+		}
+		if !fp.SSH.HasClassicalOnlyKEX {
+			t.Fatalf("indent %q: client ssh_config must flag subsequent classical KexAlgorithms, got %+v", indent, fp.SSH)
+		}
+		foundKEX := false
+		for _, f := range fp.Findings {
+			if f.RuleID == policy.RuleSSHKEX {
+				foundKEX = true
+				break
+			}
+		}
+		if !foundKEX {
+			t.Fatalf("indent %q: expected LATIS-SSH-001 finding for classical KexAlgorithms, got %+v", indent, fp.Findings)
+		}
+		base := []byte("KexAlgorithms diffie-hellman-group14-sha1\n")
+		if msg := VerifyFileRemediation("ssh/ssh_config", base, body, []model.RuleID{policy.RuleSSHKEX}, hybrid); msg == "" {
+			t.Fatalf("indent %q: expected VerifyFileRemediation on ssh/ssh_config to fail closed", indent)
+		}
+	}
+
+	// Server sshd_config continues to honor indented `""KexAlgorithms` matching sshd -G.
+	srvBody := []byte(" \"\"KexAlgorithms mlkem768x25519-sha256\nKexAlgorithms diffie-hellman-group14-sha1\n")
+	var srvAssets []model.Asset
+	srvFP, _ := ScanFileBytes("ssh/sshd_config", srvBody, hybrid, &srvAssets)
+	if !srvFP.SSH.HasMLKEMKEX || srvFP.SSH.HasClassicalOnlyKEX {
+		t.Fatalf("server sshd_config should treat indented \"\"KexAlgorithms as winning global value, got %+v", srvFP.SSH)
+	}
 }

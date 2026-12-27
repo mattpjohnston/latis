@@ -3481,3 +3481,364 @@
 (check-sat)
 (pop)
 ; END GENERATED: proof_8c
+
+; =============================================================================
+; THEOREM 9: Proof-Gate Verdict Soundness & SSHD Non-Regression Lattice
+; Source: internal/lrat/verify.go (verifyProof, VerifyBytes),
+;         internal/lean4/verify.go (VerifyProject),
+;         internal/lean4/axioms.go (isSorryAxiom, validateAxioms),
+;         internal/sshdiff/compare.go (CompareEffectiveModels, permitRootLoginRank,
+;                                      allowTCPForwardingMask, gatewayPortsRank,
+;                                      effectiveNumericBound),
+;         internal/sshdiff/git.go (EvaluateGitRange)
+; =============================================================================
+
+(declare-datatype ProofGateOutcome (
+  (pg_proven)
+  (pg_disproven)
+  (pg_failed)
+  (pg_unknown)
+))
+
+(declare-datatype SSHDPermitRootLogin (
+  (sshd_prl_no)
+  (sshd_prl_forced_commands_only)
+  (sshd_prl_prohibit_password)
+  (sshd_prl_yes)
+))
+
+(declare-datatype SSHDAllowTcpForwarding (
+  (sshd_tcp_no)
+  (sshd_tcp_local)
+  (sshd_tcp_remote)
+  (sshd_tcp_yes)
+))
+
+(declare-datatype SSHDGatewayPorts (
+  (sshd_gp_no)
+  (sshd_gp_clientspecified)
+  (sshd_gp_yes)
+))
+
+; Models proof-certificate verdict evaluation across internal/lrat and internal/lean4:
+; 1. Base-ref theorem-signature anti-drift (spec_drifted) runs FIRST and emits pg_disproven
+;    even under --no-exec or when external checkers (lake) are unavailable.
+; 2. Forged steps or static sorry/admit tokens fail closed as pg_failed.
+; 3. Disabled execution (no_exec), missing external checker (not checker_available), or
+;    solver/timeout budget exhaustion (budget_exhausted) emit pg_unknown (never pg_proven,
+;    never pg_disproven).
+; 4. Otherwise pg_proven holds iff empty_clause_or_build_ok and axioms_approved.
+(define-fun proof_gate_eval
+  ((spec_drifted Bool)
+   (forged Bool)
+   (has_sorry_or_admit Bool)
+   (no_exec Bool)
+   (checker_available Bool)
+   (budget_exhausted Bool)
+   (empty_clause_or_build_ok Bool)
+   (axioms_approved Bool)) ProofGateOutcome
+  (ite spec_drifted
+       pg_disproven
+  (ite (or forged has_sorry_or_admit)
+       pg_failed
+  (ite (or no_exec (not checker_available) budget_exhausted)
+       pg_unknown
+  (ite (and empty_clause_or_build_ok axioms_approved)
+       pg_proven
+       pg_failed)))))
+
+; Models internal/receipt/verify.go:obligationSatisfied for checked_proof_certificate.
+(define-fun proof_cert_obligation_accepted
+  ((outcome ProofGateOutcome)
+   (provenance ReceiptProvenance)
+   (complete_for_scope Bool)) Bool
+  (and (= outcome pg_proven)
+       (= provenance rp_verified)
+       complete_for_scope))
+
+; PermitRootLogin capability rank: no (0) < forced-commands-only (1) < prohibit-password (2) < yes (3).
+(define-fun sshd_prl_rank ((v SSHDPermitRootLogin)) Int
+  (ite (= v sshd_prl_no) 0
+  (ite (= v sshd_prl_forced_commands_only) 1
+  (ite (= v sshd_prl_prohibit_password) 2
+       3))))
+
+; AllowTcpForwarding 2-bit subset lattice over {local, remote}.
+(define-fun sshd_tcp_allows_local ((v SSHDAllowTcpForwarding)) Bool
+  (or (= v sshd_tcp_local) (= v sshd_tcp_yes)))
+
+(define-fun sshd_tcp_allows_remote ((v SSHDAllowTcpForwarding)) Bool
+  (or (= v sshd_tcp_remote) (= v sshd_tcp_yes)))
+
+(define-fun sshd_tcp_subset ((head_tcp SSHDAllowTcpForwarding) (base_tcp SSHDAllowTcpForwarding)) Bool
+  (and (=> (sshd_tcp_allows_local head_tcp) (sshd_tcp_allows_local base_tcp))
+       (=> (sshd_tcp_allows_remote head_tcp) (sshd_tcp_allows_remote base_tcp))))
+
+; GatewayPorts capability rank: no (0) < clientspecified (1) < yes (2).
+(define-fun sshd_gp_rank ((v SSHDGatewayPorts)) Int
+  (ite (= v sshd_gp_no) 0
+  (ite (= v sshd_gp_clientspecified) 1
+       2)))
+
+; LoginGraceTime ordering: 0 maps to sentinel unlimited (math.MaxInt64 in Go), strictly
+; exceeding every finite positive bound.
+(define-fun sshd_grace_unlimited_sentinel () Int
+  9223372036854775807)
+
+(define-fun sshd_grace_effective_bound ((g Int)) Int
+  (ite (= g 0) sshd_grace_unlimited_sentinel g))
+
+(define-fun sshd_grace_leq ((head_g Int) (base_g Int)) Bool
+  (or (= base_g 0)
+      (and (> head_g 0) (<= head_g base_g))))
+
+(define-fun sshd_grace_expanded ((base_g Int) (head_g Int)) Bool
+  (not (sshd_grace_leq head_g base_g)))
+
+(define-fun sshd_has_regression
+  ((base_prl SSHDPermitRootLogin) (head_prl SSHDPermitRootLogin)
+   (base_tcp SSHDAllowTcpForwarding) (head_tcp SSHDAllowTcpForwarding)
+   (base_gp SSHDGatewayPorts) (head_gp SSHDGatewayPorts)
+   (base_grace Int) (head_grace Int)) Bool
+  (or (> (sshd_prl_rank head_prl) (sshd_prl_rank base_prl))
+      (not (sshd_tcp_subset head_tcp base_tcp))
+      (> (sshd_gp_rank head_gp) (sshd_gp_rank base_gp))
+      (sshd_grace_expanded base_grace head_grace)))
+
+; Models internal/sshdiff/git.go:EvaluateGitRange verdict lattice:
+; missing sshd -> pg_unknown; disproven beats unknown when a concrete regression witness
+; coexists with conditional Match or external Include blocks; unsupported without regression -> pg_unknown.
+(define-fun sshd_eval_outcome
+  ((sshd_available Bool)
+   (base_prl SSHDPermitRootLogin) (head_prl SSHDPermitRootLogin)
+   (base_tcp SSHDAllowTcpForwarding) (head_tcp SSHDAllowTcpForwarding)
+   (base_gp SSHDGatewayPorts) (head_gp SSHDGatewayPorts)
+   (base_grace Int) (head_grace Int)
+   (has_unsupported_match_or_include Bool)) ProofGateOutcome
+  (ite (not sshd_available)
+       pg_unknown
+  (ite (sshd_has_regression base_prl head_prl base_tcp head_tcp base_gp head_gp base_grace head_grace)
+       pg_disproven
+  (ite has_unsupported_match_or_include
+       pg_unknown
+       pg_proven))))
+
+; Context 9: Reachability witnesses for checked proof certificates and sshd non-regression.
+(push)
+(assert (and
+  ; Valid checked certificate with no drift, sorry, or unapproved axioms produces pg_proven and is accepted.
+  (= (proof_gate_eval false false false false true false true true) pg_proven)
+  (proof_cert_obligation_accepted
+    (proof_gate_eval false false false false true false true true)
+    rp_verified
+    true)
+  ; Drifted theorem specification produces pg_disproven even under --no-exec / missing checker.
+  (= (proof_gate_eval true false false true false false false false) pg_disproven)
+  ; Forged certificate and missing-checker cases produce pg_failed and pg_unknown respectively.
+  (= (proof_gate_eval false true false false true false true true) pg_failed)
+  (= (proof_gate_eval false false false false false false false false) pg_unknown)
+  ; SSHD tightening (prohibit-password -> forced-commands-only) passes as pg_proven,
+  ; while PermitRootLogin expansions (no -> forced-commands-only and no -> yes) are pg_disproven.
+  (= (sshd_eval_outcome true
+       sshd_prl_prohibit_password sshd_prl_forced_commands_only
+       sshd_tcp_yes sshd_tcp_local
+       sshd_gp_clientspecified sshd_gp_no
+       60 30 false)
+     pg_proven)
+  (= (sshd_eval_outcome true
+       sshd_prl_no sshd_prl_forced_commands_only
+       sshd_tcp_no sshd_tcp_no
+       sshd_gp_no sshd_gp_no
+       60 60 false)
+     pg_disproven)
+  (= (sshd_eval_outcome true
+       sshd_prl_no sshd_prl_yes
+       sshd_tcp_no sshd_tcp_no
+       sshd_gp_no sshd_gp_no
+       60 60 true)
+     pg_disproven)))
+(echo "OBLIGATION:ctx_9_proof_gate_witness")
+(check-sat)
+(pop)
+
+; Proof 9a: Proof-Certificate Verdict Soundness, Epistemic Guard, and Anti-Drift Priority.
+(push)
+(declare-const p9a_spec_drifted Bool)
+(declare-const p9a_forged Bool)
+(declare-const p9a_has_sorry_or_admit Bool)
+(declare-const p9a_no_exec Bool)
+(declare-const p9a_checker_available Bool)
+(declare-const p9a_budget_exhausted Bool)
+(declare-const p9a_empty_clause_or_build_ok Bool)
+(declare-const p9a_axioms_approved Bool)
+(declare-const p9a_provenance ReceiptProvenance)
+(declare-const p9a_complete_for_scope Bool)
+
+(define-fun p9a_outcome () ProofGateOutcome
+  (proof_gate_eval
+    p9a_spec_drifted
+    p9a_forged
+    p9a_has_sorry_or_admit
+    p9a_no_exec
+    p9a_checker_available
+    p9a_budget_exhausted
+    p9a_empty_clause_or_build_ok
+    p9a_axioms_approved))
+
+(define-fun p9a_accepted () Bool
+  (proof_cert_obligation_accepted
+    p9a_outcome
+    p9a_provenance
+    p9a_complete_for_scope))
+
+(assert (not
+  (and
+    ; 1. pg_proven (and checked_proof_certificate acceptance) holds ONLY IF every soundness guard holds.
+    (=> (= p9a_outcome pg_proven)
+        (and p9a_empty_clause_or_build_ok
+             (not p9a_spec_drifted)
+             (not p9a_forged)
+             (not p9a_has_sorry_or_admit)
+             p9a_axioms_approved
+             (not p9a_no_exec)
+             p9a_checker_available
+             (not p9a_budget_exhausted)))
+    (=> p9a_accepted
+        (and (= p9a_outcome pg_proven)
+             (= p9a_provenance rp_verified)
+             p9a_complete_for_scope
+             p9a_empty_clause_or_build_ok
+             (not p9a_spec_drifted)
+             (not p9a_forged)
+             (not p9a_has_sorry_or_admit)
+             p9a_axioms_approved
+             (not p9a_no_exec)
+             p9a_checker_available
+             (not p9a_budget_exhausted)))
+    (=> (not p9a_complete_for_scope)
+        (not p9a_accepted))
+    ; 2. Missing checker, budget exhaustion, or --no-exec without spec_drifted/forged/sorry
+    ;    yields pg_unknown, and without spec_drifted NEVER yields pg_proven or pg_disproven.
+    (=> (and (or (not p9a_checker_available) p9a_budget_exhausted p9a_no_exec)
+             (not p9a_spec_drifted)
+             (not p9a_forged)
+             (not p9a_has_sorry_or_admit))
+        (= p9a_outcome pg_unknown))
+    (=> (and (or (not p9a_checker_available) p9a_budget_exhausted p9a_no_exec)
+             (not p9a_spec_drifted))
+        (and (not (= p9a_outcome pg_proven))
+             (not (= p9a_outcome pg_disproven))
+             (not p9a_accepted)))
+    ; 3. Theorem-signature drift yields pg_disproven even when checker is unavailable or no_exec is set.
+    (=> p9a_spec_drifted
+        (and (= p9a_outcome pg_disproven)
+             (not p9a_accepted))))))
+(echo "OBLIGATION:proof_9a_cert_verdict_soundness")
+(check-sat)
+(pop)
+
+; Proof 9b: SSHD Effective-Configuration Capability Lattice Non-Regression & Disproof Precedence.
+(push)
+(declare-const p9b_sshd_available Bool)
+(declare-const p9b_base_prl SSHDPermitRootLogin)
+(declare-const p9b_mid_prl SSHDPermitRootLogin)
+(declare-const p9b_head_prl SSHDPermitRootLogin)
+(declare-const p9b_base_tcp SSHDAllowTcpForwarding)
+(declare-const p9b_mid_tcp SSHDAllowTcpForwarding)
+(declare-const p9b_head_tcp SSHDAllowTcpForwarding)
+(declare-const p9b_base_gp SSHDGatewayPorts)
+(declare-const p9b_mid_gp SSHDGatewayPorts)
+(declare-const p9b_head_gp SSHDGatewayPorts)
+(declare-const p9b_base_grace Int)
+(declare-const p9b_mid_grace Int)
+(declare-const p9b_head_grace Int)
+(declare-const p9b_has_unsupported_match_or_include Bool)
+
+(assert (>= p9b_base_grace 0))
+(assert (>= p9b_mid_grace 0))
+(assert (>= p9b_head_grace 0))
+
+(define-fun p9b_regressed () Bool
+  (sshd_has_regression
+    p9b_base_prl p9b_head_prl
+    p9b_base_tcp p9b_head_tcp
+    p9b_base_gp p9b_head_gp
+    p9b_base_grace p9b_head_grace))
+
+(define-fun p9b_outcome () ProofGateOutcome
+  (sshd_eval_outcome
+    p9b_sshd_available
+    p9b_base_prl p9b_head_prl
+    p9b_base_tcp p9b_head_tcp
+    p9b_base_gp p9b_head_gp
+    p9b_base_grace p9b_head_grace
+    p9b_has_unsupported_match_or_include))
+
+(assert (not
+  (and
+    ; 1. Strict PermitRootLogin, GatewayPorts, and LoginGraceTime (0 -> unlimited) orderings.
+    (< (sshd_prl_rank sshd_prl_no) (sshd_prl_rank sshd_prl_forced_commands_only))
+    (< (sshd_prl_rank sshd_prl_forced_commands_only) (sshd_prl_rank sshd_prl_prohibit_password))
+    (< (sshd_prl_rank sshd_prl_prohibit_password) (sshd_prl_rank sshd_prl_yes))
+    (< (sshd_gp_rank sshd_gp_no) (sshd_gp_rank sshd_gp_clientspecified))
+    (< (sshd_gp_rank sshd_gp_clientspecified) (sshd_gp_rank sshd_gp_yes))
+    (not (sshd_tcp_subset sshd_tcp_remote sshd_tcp_local))
+    (not (sshd_tcp_subset sshd_tcp_local sshd_tcp_remote))
+    (sshd_grace_expanded 60 0)
+    (=> (and (< p9b_base_grace sshd_grace_unlimited_sentinel)
+             (< p9b_head_grace sshd_grace_unlimited_sentinel))
+        (= (> (sshd_grace_effective_bound p9b_head_grace)
+              (sshd_grace_effective_bound p9b_base_grace))
+           (sshd_grace_expanded p9b_base_grace p9b_head_grace)))
+    ; 2. Any expansion in PermitRootLogin, AllowTcpForwarding (including local -> remote),
+    ;    GatewayPorts, or LoginGraceTime (including 60 -> 0) yields pg_disproven when sshd is
+    ;    available, EVEN when has_unsupported_match_or_include is true.
+    (=> (and p9b_sshd_available
+             (or (> (sshd_prl_rank p9b_head_prl) (sshd_prl_rank p9b_base_prl))
+                 (not (sshd_tcp_subset p9b_head_tcp p9b_base_tcp))
+                 (> (sshd_gp_rank p9b_head_gp) (sshd_gp_rank p9b_base_gp))
+                 (sshd_grace_expanded p9b_base_grace p9b_head_grace)))
+        (= p9b_outcome pg_disproven))
+    (= (sshd_eval_outcome true
+         p9b_base_prl p9b_head_prl
+         sshd_tcp_local sshd_tcp_remote
+         p9b_base_gp p9b_head_gp
+         p9b_base_grace p9b_head_grace
+         p9b_has_unsupported_match_or_include)
+       pg_disproven)
+    (= (sshd_eval_outcome true
+         p9b_base_prl p9b_head_prl
+         p9b_base_tcp p9b_head_tcp
+         p9b_base_gp p9b_head_gp
+         60 0
+         p9b_has_unsupported_match_or_include)
+       pg_disproven)
+    ; 3. Unsupported Match or external Include without a regression yields pg_unknown (never pg_proven).
+    (=> (and p9b_sshd_available
+             p9b_has_unsupported_match_or_include
+             (not p9b_regressed))
+        (and (= p9b_outcome pg_unknown)
+             (not (= p9b_outcome pg_proven))))
+    ; 4. Missing sshd binary yields pg_unknown (never pg_proven, never pg_disproven),
+    ;    and pg_proven requires sshd_available, zero regressions, and zero unsupported constructs.
+    (=> (not p9b_sshd_available)
+        (= p9b_outcome pg_unknown))
+    (= (= p9b_outcome pg_proven)
+       (and p9b_sshd_available
+            (not p9b_regressed)
+            (not p9b_has_unsupported_match_or_include)))
+    ; 5. Transitivity of SSHD effective non-regression across stacked commits (base -> mid -> head).
+    (=> (and (not (sshd_has_regression
+                    p9b_base_prl p9b_mid_prl
+                    p9b_base_tcp p9b_mid_tcp
+                    p9b_base_gp p9b_mid_gp
+                    p9b_base_grace p9b_mid_grace))
+             (not (sshd_has_regression
+                    p9b_mid_prl p9b_head_prl
+                    p9b_mid_tcp p9b_head_tcp
+                    p9b_mid_gp p9b_head_gp
+                    p9b_mid_grace p9b_head_grace)))
+        (not p9b_regressed)))))
+(echo "OBLIGATION:proof_9b_sshd_lattice_non_regression")
+(check-sat)
+(pop)

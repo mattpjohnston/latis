@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/mattpjohnston/latis/internal/gitutil"
+	"github.com/mattpjohnston/latis/internal/lean4"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
 	"github.com/mattpjohnston/latis/internal/policy"
@@ -321,9 +322,33 @@ type agentPolicyEvidenceDigestInput struct {
 	CounterexampleDigest string             `json:"counterexample_digest,omitempty"`
 }
 
+func cloneObligationEntry(ob receipt.ObligationEntry) receipt.ObligationEntry {
+	ob.Coverage.Unsupported = slices.Clone(ob.Coverage.Unsupported)
+	ob.Assumptions = slices.Clone(ob.Assumptions)
+	return ob
+}
+
+func cloneProofConfig(cfg *receipt.ProofConfig) *receipt.ProofConfig {
+	if cfg == nil {
+		return nil
+	}
+	cp := *cfg
+	cp.LeanApprovedAxioms = slices.Clone(cfg.LeanApprovedAxioms)
+	cp.SSHDConfigs = slices.Clone(cfg.SSHDConfigs)
+	return &cp
+}
+
 func buildObligationsFromChecks(checks []CheckResult, policyDigest, latisVersion string) ([]receipt.ObligationEntry, error) {
 	var out []receipt.ObligationEntry
 	for _, chk := range checks {
+		if chk.obligation != nil {
+			ob := cloneObligationEntry(*chk.obligation)
+			if ob.PolicyDigest == "" {
+				ob.PolicyDigest = policyDigest
+			}
+			out = append(out, ob)
+			continue
+		}
 		if chk.Name != "agent-policy-diff" {
 			continue
 		}
@@ -548,6 +573,11 @@ func BuildReceiptFromVerifyStep(
 		verdict = computeVerifyVerdict(rep.Checks)
 	}
 
+	var execAssumptions []string
+	if rep.ProofConfig != nil && rep.ProofConfig.LRATExternal {
+		execAssumptions = append(execAssumptions, "external_lrat_files")
+	}
+
 	r := &receipt.Receipt{
 		Schema:                 receipt.SchemaVersion,
 		ProvenanceClass:        model.ProvenanceIndependentlyVerified,
@@ -574,10 +604,12 @@ func BuildReceiptFromVerifyStep(
 		StepFindings:           stepFindings,
 		ChangedFiles:           slices.Clone(rep.ChangedFiles),
 		RequiredManifestDigest: requiredManifestDigest,
+		ProofConfig:            cloneProofConfig(rep.ProofConfig),
 		ExecutionContext: receipt.ExecutionContext{
 			Mode:                   execMode,
 			SemanticsVersion:       receipt.SemanticsVersion,
 			HasEnvironmentalChecks: hasEnv,
+			Assumptions:            execAssumptions,
 		},
 		Checks:       checks,
 		Obligations:  obligations,
@@ -867,10 +899,31 @@ func replayReceiptChecks(
 		}
 	}
 
+	if r.ProofConfig != nil {
+		if allowExec && r.ProofConfig.LRATExternal {
+			return receipt.ReplayMismatch, false, "", []string{"external LRAT files cannot satisfy git-bound receipt replay"}, nil
+		}
+		if len(r.ProofConfig.LeanApprovedAxioms) > 0 {
+			defaultAxioms := make(map[string]bool)
+			for _, ax := range lean4.DefaultApprovedAxioms() {
+				defaultAxioms[ax] = true
+			}
+			for _, ax := range r.ProofConfig.LeanApprovedAxioms {
+				if !defaultAxioms[ax] {
+					return receipt.ReplayMismatch, false, "", []string{
+						fmt.Sprintf("receipt proof_config.lean_approved_axioms includes non-default axiom %q which is not authorized for replay", ax),
+					}, nil
+				}
+			}
+		}
+	}
+
 	replayedChecks, replayedChanged, _ := verifyStepAtCommitWithOptions(ctx, wtDir, replayStep, pol, r.BaseSHA, r.HeadCommitSHA, r.HeadTreeSHA, verifyStepOptions{
 		noExec:           !allowExec,
 		evalNow:          evalTS,
 		requiredManifest: explicitManifest,
+		proofConfig:      cloneProofConfig(r.ProofConfig),
+		latisVersion:     r.LatisVersion,
 	})
 
 	wantChanged := sortedUniqueStrings(r.ChangedFiles)
@@ -912,19 +965,55 @@ func replayReceiptChecks(
 		reasons = append(reasons, "replay deterministic checks did not match receipt checks")
 	}
 
-	replayedObligations, obErr := buildObligationsFromChecks(replayedChecks, r.PolicyDigest, r.LatisVersion)
-	obligationsEqual := false
-	if obErr != nil {
-		reasons = append(reasons, fmt.Sprintf("build replay obligations: %v", obErr))
-	} else {
-		var obReason string
-		obligationsEqual, obReason = compareReplayObligations(r.Obligations, replayedObligations)
-		if !obligationsEqual {
-			reasons = append(reasons, obReason)
+	passiveEnvRefuted := false
+	if !allowExec {
+		receiptByName := make(map[string]comparableCheck, len(wantAll))
+		for _, c := range wantAll {
+			receiptByName[c.name] = c
+		}
+		for _, gc := range gotAll {
+			if gc.outcome == model.OutcomeDisproven || gc.outcome == model.OutcomeFailed || gc.outcome == model.OutcomeError {
+				if rc, ok := receiptByName[gc.name]; !ok || rc != gc {
+					reasons = append(reasons, fmt.Sprintf("passive replay refuted check %q (replayed %s/%s)", gc.name, gc.outcome, gc.reasonCode))
+					passiveEnvRefuted = true
+				}
+			}
 		}
 	}
 
-	detOK := changedMatched && detChecksEqual && obligationsEqual && (receiptChecksEnv == r.ExecutionContext.HasEnvironmentalChecks) && (!replayChecksEnv || r.ExecutionContext.HasEnvironmentalChecks)
+	replayedObligations, obErr := buildObligationsFromChecks(replayedChecks, r.PolicyDigest, r.LatisVersion)
+	wantDetObs, wantNonChallengerObs, receiptObsEnv := splitReplayObligations(r.Obligations)
+	gotDetObs, gotAllObs, _ := splitReplayObligations(replayedObligations)
+
+	if receiptObsEnv && !r.ExecutionContext.HasEnvironmentalChecks {
+		reasons = append(reasons, "receipt contains environmental obligations without has_environmental_checks")
+	}
+
+	detObligationsEqual := false
+	allObligationsEqual := false
+	var allObligationsReason string
+	if obErr != nil {
+		reasons = append(reasons, fmt.Sprintf("build replay obligations: %v", obErr))
+	} else {
+		var detObReason string
+		detObligationsEqual, detObReason = compareReplayObligations(wantDetObs, gotDetObs)
+		if !detObligationsEqual {
+			reasons = append(reasons, detObReason)
+		}
+		if allowExec {
+			allObligationsEqual, allObligationsReason = compareReplayObligations(wantNonChallengerObs, gotAllObs)
+		} else {
+			allObligationsEqual = detObligationsEqual
+		}
+	}
+
+	detOK := changedMatched &&
+		detChecksEqual &&
+		!passiveEnvRefuted &&
+		detObligationsEqual &&
+		(receiptChecksEnv == r.ExecutionContext.HasEnvironmentalChecks) &&
+		(!receiptObsEnv || r.ExecutionContext.HasEnvironmentalChecks) &&
+		(!replayChecksEnv || r.ExecutionContext.HasEnvironmentalChecks)
 
 	switch {
 	case !detOK:
@@ -934,23 +1023,33 @@ func replayReceiptChecks(
 		replayStatus = receipt.ReplayEnvironmentalSkipped
 		detMatched = true
 	case allowExec && hasChallengerCheck:
-		if slices.Equal(wantNonChallenger, gotAll) {
+		if slices.Equal(wantNonChallenger, gotAll) && allObligationsEqual {
 			replayStatus = receipt.ReplayEnvironmentalSkipped
 			detMatched = true
 			reasons = append(reasons, "challenger review check is not re-executed during replay")
 		} else {
 			replayStatus = receipt.ReplayMismatch
 			detMatched = false
-			reasons = append(reasons, "replay command/probe checks did not match receipt checks")
+			if !slices.Equal(wantNonChallenger, gotAll) {
+				reasons = append(reasons, "replay command/probe checks did not match receipt checks")
+			}
+			if !allObligationsEqual && allObligationsReason != "" {
+				reasons = append(reasons, allObligationsReason)
+			}
 		}
 	case allowExec:
-		if slices.Equal(wantAll, gotAll) {
+		if slices.Equal(wantAll, gotAll) && allObligationsEqual {
 			replayStatus = receipt.ReplayMatched
 			detMatched = true
 		} else {
 			replayStatus = receipt.ReplayMismatch
 			detMatched = false
-			reasons = append(reasons, "replay environmental checks did not match receipt checks")
+			if !slices.Equal(wantAll, gotAll) {
+				reasons = append(reasons, "replay environmental checks did not match receipt checks")
+			}
+			if !allObligationsEqual && allObligationsReason != "" {
+				reasons = append(reasons, allObligationsReason)
+			}
 		}
 	default:
 		replayStatus = receipt.ReplayMatched
@@ -958,6 +1057,24 @@ func replayReceiptChecks(
 	}
 
 	return replayStatus, detMatched, freshnessWarning, reasons, nil
+}
+
+func splitReplayObligations(items []receipt.ObligationEntry) (det, nonChallenger []receipt.ObligationEntry, anyEnv bool) {
+	det = make([]receipt.ObligationEntry, 0, len(items))
+	nonChallenger = make([]receipt.ObligationEntry, 0, len(items))
+	for _, ob := range items {
+		if ob.Method == model.MethodAdversarialChallenger {
+			anyEnv = true
+			continue
+		}
+		nonChallenger = append(nonChallenger, ob)
+		if isEnvironmentalEvidenceMethod(ob.Method) {
+			anyEnv = true
+			continue
+		}
+		det = append(det, ob)
+	}
+	return det, nonChallenger, anyEnv
 }
 
 func invalidParseVerifyResult(reason string) *receipt.VerifyResult {

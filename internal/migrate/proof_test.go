@@ -1,0 +1,831 @@
+package migrate_test
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/mattpjohnston/latis/internal/migrate"
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/receipt"
+)
+
+const (
+	proofPHP32CNF = `c Pigeonhole principle: 3 pigeons into 2 holes (UNSAT)
+p cnf 6 9
+1 2 0
+3 4 0
+5 6 0
+-1 -3 0
+-1 -5 0
+-3 -5 0
+-2 -4 0
+-2 -6 0
+-4 -6 0
+`
+	proofPHP32LRAT = `10 2 4 0 1 2 4 0
+11 2 6 0 1 3 5 0
+12 4 6 0 2 3 6 0
+12 d 1 2 3 4 5 6 0
+13 6 0 11 12 7 0
+14 0 13 8 9 10 0
+`
+	proofPHP32TamperedLRAT = `10 2 4 0 1 2 4 0
+11 2 6 0 1 3 5 0
+12 4 6 0 2 3 6 0
+13 6 0 11 12 7 0
+14 0 13 8 0
+`
+	proofBadNginx = `http {
+  server {
+    listen 80;
+    location / {
+      proxy_pass http://127.0.0.1:8080;
+    }
+  }
+}
+`
+	proofGoodNginx = `http {
+  limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
+  server {
+    listen 80;
+    location / {
+      limit_req zone=api burst=20 nodelay;
+      proxy_pass http://127.0.0.1:8080;
+    }
+  }
+}
+`
+)
+
+func TestProofCommittedLRATVerifyStepAndReplay(t *testing.T) {
+	t.Parallel()
+
+	dir := initGitRepo(t, map[string]string{
+		"nginx.conf": proofBadNginx,
+	})
+	mustGit(t, dir, "checkout", "-B", "fix-lrat")
+	writeRepoFile(t, dir, "nginx.conf", proofGoodNginx)
+	writeRepoFile(t, dir, "proofs/php.cnf", proofPHP32CNF)
+	writeRepoFile(t, dir, "proofs/php.lrat", proofPHP32LRAT)
+	mustGit(t, dir, "add", ".")
+	mustGit(t, dir, "commit", "-m", "harden nginx and commit LRAT proof")
+	mustGit(t, dir, "checkout", "main")
+
+	pol := hardeningPolicy(t, model.PackHardening)
+	rcptPath := filepath.Join(t.TempDir(), "lrat.receipt.json")
+
+	rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:         dir,
+		Policy:           pol,
+		BaseRef:          "main",
+		HeadRef:          "fix-lrat",
+		NoExec:           true,
+		ReceiptPath:      rcptPath,
+		LatisVersion:     "0.4.0-test",
+		LRATCNFPath:      "proofs/php.cnf",
+		LRATProofPath:    "proofs/php.lrat",
+		LRATObligationID: "sat.lrat.php32.unsat",
+	})
+	if err != nil {
+		t.Fatalf("RunVerifyStep: %v", err)
+	}
+	if rep.Verdict != model.VerifyVerdictPassed {
+		t.Fatalf("expected Verdict=passed, got %q (checks=%+v)", rep.Verdict, rep.Checks)
+	}
+	lratChk, ok := findCheckByName(rep.Checks, "lrat-proof")
+	if !ok || !lratChk.Passed || lratChk.Outcome != model.OutcomeProven || lratChk.EvidenceMethod != model.MethodSATSMT {
+		t.Fatalf("unexpected lrat-proof check: found=%t check=%+v", ok, lratChk)
+	}
+	if rep.ProofConfig == nil || rep.ProofConfig.LRATExternal || rep.ProofConfig.LRATCNFPath != "proofs/php.cnf" {
+		t.Fatalf("unexpected ProofConfig: %+v", rep.ProofConfig)
+	}
+
+	rcpt := loadReceiptFromDisk(t, rcptPath)
+	if rcpt.ExecutionContext.HasEnvironmentalChecks {
+		t.Fatalf("expected committed LRAT receipt to have HasEnvironmentalChecks=false, got %+v", rcpt.ExecutionContext)
+	}
+	if len(rcpt.Obligations) != 1 {
+		t.Fatalf("expected 1 obligation, got %+v", rcpt.Obligations)
+	}
+	ob := rcpt.Obligations[0]
+	if ob.ID != "sat.lrat.php32.unsat" ||
+		ob.Outcome != model.OutcomeProven ||
+		ob.Evidence.Kind != model.EvidenceCheckedProofCertificate ||
+		!ob.Coverage.CompleteForScope {
+		t.Fatalf("unexpected LRAT obligation: %+v", ob)
+	}
+
+	ver, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath: rcptPath,
+		RepoRoot:    dir,
+		Replay:      true,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceipt: %v", err)
+	}
+	if !ver.ChangeAccepted || ver.Replay != receipt.ReplayMatched || ver.Integrity != receipt.IntegrityValid {
+		t.Fatalf("expected ChangeAccepted=true and ReplayMatched, got %+v", ver)
+	}
+}
+
+func TestProofTamperedCommittedLRATAndForgedReceiptReplay(t *testing.T) {
+	t.Parallel()
+
+	dir := initGitRepo(t, map[string]string{
+		"nginx.conf": proofBadNginx,
+	})
+	mustGit(t, dir, "checkout", "-B", "bad-lrat")
+	writeRepoFile(t, dir, "nginx.conf", proofGoodNginx)
+	writeRepoFile(t, dir, "proofs/php.cnf", proofPHP32CNF)
+	writeRepoFile(t, dir, "proofs/php.lrat", proofPHP32TamperedLRAT)
+	mustGit(t, dir, "add", ".")
+	mustGit(t, dir, "commit", "-m", "commit tampered LRAT proof")
+	mustGit(t, dir, "checkout", "main")
+
+	pol := hardeningPolicy(t, model.PackHardening)
+	rcptPath := filepath.Join(t.TempDir(), "bad-lrat.receipt.json")
+
+	rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:      dir,
+		Policy:        pol,
+		BaseRef:       "main",
+		HeadRef:       "bad-lrat",
+		NoExec:        true,
+		ReceiptPath:   rcptPath,
+		LRATCNFPath:   "proofs/php.cnf",
+		LRATProofPath: "proofs/php.lrat",
+	})
+	if err != nil {
+		t.Fatalf("RunVerifyStep: %v", err)
+	}
+	if rep.Verdict != model.VerifyVerdictFailed {
+		t.Fatalf("expected Verdict=failed, got %q", rep.Verdict)
+	}
+	lratChk, ok := findCheckByName(rep.Checks, "lrat-proof")
+	if !ok || lratChk.Passed || lratChk.Outcome != model.OutcomeFailed || lratChk.ReasonCode != model.ReasonCertificateInvalid {
+		t.Fatalf("expected failed/certificate_invalid lrat-proof check, got %+v", lratChk)
+	}
+
+	// Forge the sealed receipt to claim lrat-proof and its obligation were proven, then replay.
+	forged := loadReceiptFromDisk(t, rcptPath)
+	for i := range forged.Checks {
+		if forged.Checks[i].Name == "lrat-proof" {
+			forged.Checks[i].Passed = true
+			forged.Checks[i].Outcome = model.OutcomeProven
+			forged.Checks[i].ReasonCode = model.ReasonNone
+		}
+	}
+	for i := range forged.Obligations {
+		forged.Obligations[i].Outcome = model.OutcomeProven
+		forged.Obligations[i].ReasonCode = model.ReasonNone
+		forged.Obligations[i].Coverage.CompleteForScope = true
+	}
+	forged.Verdict = model.VerifyVerdictPassed
+	if sealErr := receipt.NormalizeAndSeal(forged); sealErr != nil {
+		t.Fatalf("NormalizeAndSeal forged receipt: %v", sealErr)
+	}
+	forgedPath := filepath.Join(t.TempDir(), "forged-lrat.receipt.json")
+	if writeErr := migrate.WriteReceiptAtomic(forgedPath, forged); writeErr != nil {
+		t.Fatalf("WriteReceiptAtomic forged receipt: %v", writeErr)
+	}
+
+	ver, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath: forgedPath,
+		RepoRoot:    dir,
+		Replay:      true,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceipt forged: %v", err)
+	}
+	if ver.Replay != receipt.ReplayMismatch || ver.ChangeAccepted {
+		t.Fatalf("expected ReplayMismatch and ChangeAccepted=false on forged LRAT receipt, got %+v", ver)
+	}
+}
+
+func TestProofExternalLRATEnvironmentalAndPassiveReplaySkip(t *testing.T) {
+	t.Parallel()
+
+	dir := initGitRepo(t, map[string]string{
+		"nginx.conf": proofBadNginx,
+	})
+	commitFile(t, dir, "fix-nginx", "nginx.conf", proofGoodNginx, "harden nginx")
+	mustGit(t, dir, "checkout", "main")
+
+	extDir := t.TempDir()
+	extCNF := filepath.Join(extDir, "php.cnf")
+	extProof := filepath.Join(extDir, "php.lrat")
+	if err := os.WriteFile(extCNF, []byte(proofPHP32CNF), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(extProof, []byte(proofPHP32LRAT), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pol := hardeningPolicy(t, model.PackHardening)
+
+	// Under NoExec, external LRAT files are not read and emit unknown/exec_disabled.
+	passiveRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:      dir,
+		Policy:        pol,
+		BaseRef:       "main",
+		HeadRef:       "fix-nginx",
+		NoExec:        true,
+		LRATCNFPath:   extCNF,
+		LRATProofPath: extProof,
+	})
+	if err != nil {
+		t.Fatalf("RunVerifyStep passive external LRAT: %v", err)
+	}
+	if passiveRep.Verdict != model.VerifyVerdictReviewRequired {
+		t.Fatalf("expected review_required in passive mode, got %q", passiveRep.Verdict)
+	}
+	passiveChk, ok := findCheckByName(passiveRep.Checks, "lrat-proof")
+	if !ok || passiveChk.Outcome != model.OutcomeUnknown || passiveChk.ReasonCode != model.ReasonExecDisabled {
+		t.Fatalf("expected unknown/exec_disabled for passive external LRAT, got %+v", passiveChk)
+	}
+
+	// Under exec mode, external LRAT files verify and mark the receipt environmental.
+	rcptPath := filepath.Join(t.TempDir(), "ext-lrat.receipt.json")
+	execRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:      dir,
+		Policy:        pol,
+		BaseRef:       "main",
+		HeadRef:       "fix-nginx",
+		NoExec:        false,
+		ReceiptPath:   rcptPath,
+		LRATCNFPath:   extCNF,
+		LRATProofPath: extProof,
+	})
+	if err != nil {
+		t.Fatalf("RunVerifyStep exec external LRAT: %v", err)
+	}
+	if execRep.Verdict != model.VerifyVerdictPassed {
+		t.Fatalf("expected passed verdict for exec external LRAT, got %q (checks=%+v)", execRep.Verdict, execRep.Checks)
+	}
+	rcpt := loadReceiptFromDisk(t, rcptPath)
+	if !rcpt.ExecutionContext.HasEnvironmentalChecks ||
+		!slices.Contains(rcpt.ExecutionContext.Assumptions, "external_lrat_files") ||
+		rcpt.ProofConfig == nil || !rcpt.ProofConfig.LRATExternal {
+		t.Fatalf("expected environmental external LRAT metadata, got ctx=%+v cfg=%+v", rcpt.ExecutionContext, rcpt.ProofConfig)
+	}
+
+	// Passive replay skips external LRAT files honestly and rejects acceptance even if manifest allows environmental skip.
+	allowEnvManifestPath := filepath.Join(t.TempDir(), "required-checks.json")
+	if writeErr := os.WriteFile(allowEnvManifestPath, []byte(`{"schema":"latis-required-checks/v1","allow_environmental_skip":true}`), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	passiveVer, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath:          rcptPath,
+		RepoRoot:             dir,
+		RequiredManifestPath: allowEnvManifestPath,
+		Replay:               true,
+		AllowExec:            false,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceipt passive external LRAT: %v", err)
+	}
+	if passiveVer.Replay != receipt.ReplayEnvironmentalSkipped || passiveVer.ChangeAccepted {
+		t.Fatalf("expected ReplayEnvironmentalSkipped and ChangeAccepted=false even with allow_environmental_skip, got %+v", passiveVer)
+	}
+
+	// Exec-enabled replay refuses external LRAT files so untrusted receipts cannot trigger host file reads outside --repo.
+	execVer, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath: rcptPath,
+		RepoRoot:    dir,
+		Replay:      true,
+		AllowExec:   true,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceipt exec external LRAT: %v", err)
+	}
+	if execVer.Replay != receipt.ReplayMismatch || execVer.ChangeAccepted {
+		t.Fatalf("expected ReplayMismatch and ChangeAccepted=false on external LRAT replay, got %+v", execVer)
+	}
+	if !strings.Contains(strings.Join(execVer.Reasons, "\n"), "external LRAT files cannot satisfy git-bound receipt replay") {
+		t.Fatalf("expected explicit external LRAT replay rejection reason, got %v", execVer.Reasons)
+	}
+}
+
+func TestProofLean4AntiDriftCaughtUnderNoExecAndPassiveReplay(t *testing.T) {
+	t.Parallel()
+
+	baseLean := "theorem add_comm_demo (a b : Nat) : a + b = b + a := by\n  omega\n"
+	weakenedLean := "theorem add_comm_demo (a b : Nat) : a + b = a + b := by\n  rfl\n"
+
+	dir := initGitRepo(t, map[string]string{
+		"formal/Main.lean": baseLean,
+	})
+	commitFile(t, dir, "drift-lean", "formal/Main.lean", weakenedLean, "weaken theorem signature")
+	mustGit(t, dir, "checkout", "main")
+
+	pol := defaultPolicy(t)
+	rcptPath := filepath.Join(t.TempDir(), "lean-drift.receipt.json")
+
+	rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:    dir,
+		Policy:      pol,
+		BaseRef:     "main",
+		HeadRef:     "drift-lean",
+		NoExec:      true,
+		ReceiptPath: rcptPath,
+		LeanDir:     "formal",
+	})
+	if err != nil {
+		t.Fatalf("RunVerifyStep lean drift: %v", err)
+	}
+	if rep.Verdict != model.VerifyVerdictFailed {
+		t.Fatalf("expected Verdict=failed on Lean anti-drift, got %q (checks=%+v)", rep.Verdict, rep.Checks)
+	}
+	leanChk, ok := findCheckByName(rep.Checks, "lean4-gate")
+	if !ok || leanChk.Passed ||
+		leanChk.Outcome != model.OutcomeDisproven ||
+		leanChk.ReasonCode != model.ReasonSpecWeakened ||
+		leanChk.Counterexample == nil {
+		t.Fatalf("expected disproven/spec_weakened lean4-gate with counterexample, got %+v", leanChk)
+	}
+
+	// Forging the receipt to claim lean4-gate passed must still be caught under passive replay.
+	forged := loadReceiptFromDisk(t, rcptPath)
+	for i := range forged.Checks {
+		if forged.Checks[i].Name == "lean4-gate" {
+			forged.Checks[i].Passed = true
+			forged.Checks[i].Outcome = model.OutcomeProven
+			forged.Checks[i].FailureCode = model.FailureNone
+			forged.Checks[i].ReasonCode = model.ReasonNone
+		}
+	}
+	for i := range forged.Obligations {
+		forged.Obligations[i].Outcome = model.OutcomeProven
+		forged.Obligations[i].ReasonCode = model.ReasonNone
+		forged.Obligations[i].Coverage.CompleteForScope = true
+	}
+	forged.Verdict = model.VerifyVerdictPassed
+	if sealErr := receipt.NormalizeAndSeal(forged); sealErr != nil {
+		t.Fatalf("NormalizeAndSeal forged lean receipt: %v", sealErr)
+	}
+	forgedPath := filepath.Join(t.TempDir(), "forged-lean.receipt.json")
+	if writeErr := migrate.WriteReceiptAtomic(forgedPath, forged); writeErr != nil {
+		t.Fatalf("WriteReceiptAtomic forged lean receipt: %v", writeErr)
+	}
+
+	ver, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath: forgedPath,
+		RepoRoot:    dir,
+		Replay:      true,
+		AllowExec:   false,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceipt forged lean: %v", err)
+	}
+	if ver.Replay != receipt.ReplayMismatch || ver.ChangeAccepted {
+		t.Fatalf("expected passive replay to refute forged Lean anti-drift receipt, got %+v", ver)
+	}
+}
+
+func TestProofReceiptReplayRejectsNonDefaultLeanAxiomsAndPassiveOutcomeError(t *testing.T) {
+	t.Parallel()
+
+	t.Run("non_default_lean_approved_axioms_rejected_during_replay", func(t *testing.T) {
+		t.Parallel()
+		dir := initGitRepo(t, map[string]string{
+			"formal/Main.lean": "theorem id_eq (a : Nat) : a = a := rfl\n",
+		})
+		commitFile(t, dir, "edit-lean", "formal/Main.lean", "theorem id_eq (a : Nat) : a = a := by\n  rfl\n", "proof edit")
+		mustGit(t, dir, "checkout", "main")
+
+		rcptPath := filepath.Join(t.TempDir(), "lean-custom-ax.receipt.json")
+		_, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot:           dir,
+			Policy:             defaultPolicy(t),
+			BaseRef:            "main",
+			HeadRef:            "edit-lean",
+			NoExec:             true,
+			ReceiptPath:        rcptPath,
+			LeanDir:            "formal",
+			LeanApprovedAxioms: []string{"propext", "Lean.ofReduceBool", "Lean.trustCompiler"},
+		})
+		if err != nil {
+			t.Fatalf("RunVerifyStep: %v", err)
+		}
+
+		// Forging receipt to claim proven with self-approved Lean.ofReduceBool must fail replay.
+		forged := loadReceiptFromDisk(t, rcptPath)
+		for i := range forged.Checks {
+			if forged.Checks[i].Name == "lean4-gate" {
+				forged.Checks[i].Passed = true
+				forged.Checks[i].Outcome = model.OutcomeProven
+				forged.Checks[i].ReasonCode = model.ReasonNone
+			}
+		}
+		for i := range forged.Obligations {
+			forged.Obligations[i].Outcome = model.OutcomeProven
+			forged.Obligations[i].ReasonCode = model.ReasonNone
+			forged.Obligations[i].Coverage.CompleteForScope = true
+		}
+		forged.Verdict = model.VerifyVerdictPassed
+		if sealErr := receipt.NormalizeAndSeal(forged); sealErr != nil {
+			t.Fatalf("NormalizeAndSeal: %v", sealErr)
+		}
+		forgedPath := filepath.Join(t.TempDir(), "forged-custom-ax.receipt.json")
+		if writeErr := migrate.WriteReceiptAtomic(forgedPath, forged); writeErr != nil {
+			t.Fatalf("WriteReceiptAtomic: %v", writeErr)
+		}
+
+		allowEnvManifest := filepath.Join(t.TempDir(), "manifest.json")
+		if writeErr := os.WriteFile(allowEnvManifest, []byte(`{"schema":"latis-required-checks/v1","allow_environmental_skip":true}`), 0o600); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+		ver, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+			ReceiptPath:          forgedPath,
+			RepoRoot:             dir,
+			RequiredManifestPath: allowEnvManifest,
+			Replay:               true,
+			AllowExec:            false,
+		})
+		if err != nil {
+			t.Fatalf("VerifyReceipt: %v", err)
+		}
+		if ver.Replay != receipt.ReplayMismatch || ver.ChangeAccepted {
+			t.Fatalf("expected ReplayMismatch and ChangeAccepted=false for non-default LeanApprovedAxioms, got %+v", ver)
+		}
+	})
+
+	t.Run("passive_replay_outcome_error_refutes_forged_environmental_receipt", func(t *testing.T) {
+		t.Parallel()
+		// Corrupt base .lean file containing a NUL byte causes passive lean4 replay to emit OutcomeError.
+		dir := initGitRepo(t, map[string]string{
+			"formal/Main.lean": "theorem ok : True := trivial\x00\n",
+		})
+		commitFile(t, dir, "fix-lean", "formal/Main.lean", "theorem ok : True := trivial\n", "remove nul byte")
+		mustGit(t, dir, "checkout", "main")
+
+		rcptPath := filepath.Join(t.TempDir(), "lean-err.receipt.json")
+		rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot:    dir,
+			Policy:      defaultPolicy(t),
+			BaseRef:     "main",
+			HeadRef:     "fix-lean",
+			NoExec:      true,
+			ReceiptPath: rcptPath,
+			LeanDir:     "formal",
+		})
+		if err != nil {
+			t.Fatalf("RunVerifyStep: %v", err)
+		}
+		leanChk, ok := findCheckByName(rep.Checks, "lean4-gate")
+		if !ok || leanChk.Outcome != model.OutcomeError {
+			t.Fatalf("expected OutcomeError on corrupt base .lean file, got %+v", leanChk)
+		}
+
+		// Forge receipt to claim lean4-gate passed and replay passively with allow_environmental_skip=true.
+		forged := loadReceiptFromDisk(t, rcptPath)
+		for i := range forged.Checks {
+			if forged.Checks[i].Name == "lean4-gate" {
+				forged.Checks[i].Passed = true
+				forged.Checks[i].Outcome = model.OutcomeProven
+				forged.Checks[i].ReasonCode = model.ReasonNone
+			}
+		}
+		for i := range forged.Obligations {
+			forged.Obligations[i].Outcome = model.OutcomeProven
+			forged.Obligations[i].ReasonCode = model.ReasonNone
+			forged.Obligations[i].Coverage.CompleteForScope = true
+		}
+		forged.Verdict = model.VerifyVerdictPassed
+		if sealErr := receipt.NormalizeAndSeal(forged); sealErr != nil {
+			t.Fatalf("NormalizeAndSeal: %v", sealErr)
+		}
+		forgedPath := filepath.Join(t.TempDir(), "forged-err.receipt.json")
+		if writeErr := migrate.WriteReceiptAtomic(forgedPath, forged); writeErr != nil {
+			t.Fatalf("WriteReceiptAtomic: %v", writeErr)
+		}
+
+		allowEnvManifest := filepath.Join(t.TempDir(), "manifest.json")
+		if writeErr := os.WriteFile(allowEnvManifest, []byte(`{"schema":"latis-required-checks/v1","allow_environmental_skip":true}`), 0o600); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+		ver, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+			ReceiptPath:          forgedPath,
+			RepoRoot:             dir,
+			RequiredManifestPath: allowEnvManifest,
+			Replay:               true,
+			AllowExec:            false,
+		})
+		if err != nil {
+			t.Fatalf("VerifyReceipt: %v", err)
+		}
+		if ver.Replay != receipt.ReplayMismatch || ver.ChangeAccepted {
+			t.Fatalf("expected passive replay OutcomeError to refute forged receipt, got %+v", ver)
+		}
+	})
+}
+
+func TestProofSSHDSemanticDiffRealSSHD(t *testing.T) {
+	t.Parallel()
+	if _, lookErr := exec.LookPath("sshd"); lookErr != nil {
+		t.Skip("sshd binary not available on host")
+	}
+
+	pqcPol := defaultPolicy(t)
+	pqcPol.Pack = model.PackPQC
+
+	t.Run("permit_root_login_regression_disproven_with_counterexample", func(t *testing.T) {
+		t.Parallel()
+		dir := initGitRepo(t, map[string]string{
+			"ssh/sshd_config": "KexAlgorithms mlkem768x25519-sha256,curve25519-sha256\nPermitRootLogin no\n",
+		})
+		commitFile(t, dir, "regress-root", "ssh/sshd_config",
+			"KexAlgorithms mlkem768x25519-sha256,curve25519-sha256\nPermitRootLogin yes\n",
+			"enable root login",
+		)
+		mustGit(t, dir, "checkout", "main")
+
+		rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot:         dir,
+			Policy:           pqcPol,
+			BaseRef:          "main",
+			HeadRef:          "regress-root",
+			NoExec:           false,
+			SSHDSemanticDiff: true,
+		})
+		if err != nil {
+			t.Fatalf("RunVerifyStep sshd regression: %v", err)
+		}
+		if rep.Verdict != model.VerifyVerdictFailed {
+			t.Fatalf("expected Verdict=failed, got %q (checks=%+v)", rep.Verdict, rep.Checks)
+		}
+		chk, ok := findCheckByName(rep.Checks, "sshd-semantic-diff:ssh/sshd_config")
+		if !ok || chk.Passed || chk.Outcome != model.OutcomeDisproven ||
+			chk.ReasonCode != model.ReasonCounterexampleFound || chk.Counterexample == nil {
+			t.Fatalf("expected disproven sshd-semantic-diff check with counterexample, got %+v", chk)
+		}
+	})
+
+	t.Run("pqc_kex_strengthening_proven_and_replayed", func(t *testing.T) {
+		t.Parallel()
+		dir := initGitRepo(t, map[string]string{
+			"ssh/sshd_config": "KexAlgorithms curve25519-sha256\nPermitRootLogin no\n",
+		})
+		commitFile(t, dir, "strengthen-pqc", "ssh/sshd_config",
+			"KexAlgorithms mlkem768x25519-sha256,curve25519-sha256\nPermitRootLogin no\n",
+			"add hybrid ML-KEM KEX",
+		)
+		mustGit(t, dir, "checkout", "main")
+
+		rcptPath := filepath.Join(t.TempDir(), "sshd-pqc.receipt.json")
+		rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot:         dir,
+			Policy:           pqcPol,
+			BaseRef:          "main",
+			HeadRef:          "strengthen-pqc",
+			NoExec:           false,
+			ReceiptPath:      rcptPath,
+			SSHDSemanticDiff: true,
+		})
+		if err != nil {
+			t.Fatalf("RunVerifyStep sshd pqc: %v", err)
+		}
+		if rep.Verdict != model.VerifyVerdictPassed {
+			t.Fatalf("expected Verdict=passed, got %q (checks=%+v)", rep.Verdict, rep.Checks)
+		}
+		chk, ok := findCheckByName(rep.Checks, "sshd-semantic-diff:ssh/sshd_config")
+		if !ok || !chk.Passed || chk.Outcome != model.OutcomeProven {
+			t.Fatalf("expected proven sshd-semantic-diff check, got %+v", chk)
+		}
+
+		rcpt := loadReceiptFromDisk(t, rcptPath)
+		if rcpt.ProofConfig == nil || !rcpt.ProofConfig.SSHDSemanticDiff ||
+			!slices.Equal(rcpt.ProofConfig.SSHDConfigs, []string{"ssh/sshd_config"}) {
+			t.Fatalf("unexpected receipt ProofConfig: %+v", rcpt.ProofConfig)
+		}
+		if len(rcpt.Obligations) != 1 ||
+			rcpt.Obligations[0].ID != "sshd.effective_config.non_regression:ssh/sshd_config" ||
+			rcpt.Obligations[0].Evidence.Kind != model.EvidenceReplayableObligation {
+			t.Fatalf("unexpected sshd obligations: %+v", rcpt.Obligations)
+		}
+
+		// Passive replay skips environmental sshd -T honestly.
+		passiveVer, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+			ReceiptPath: rcptPath,
+			RepoRoot:    dir,
+			Replay:      true,
+			AllowExec:   false,
+		})
+		if err != nil {
+			t.Fatalf("VerifyReceipt passive sshd: %v", err)
+		}
+		if passiveVer.Replay != receipt.ReplayEnvironmentalSkipped || passiveVer.ChangeAccepted {
+			t.Fatalf("expected ReplayEnvironmentalSkipped, got %+v", passiveVer)
+		}
+
+		// Exec-enabled replay reproduces sshd -T and accepts.
+		execVer, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+			ReceiptPath: rcptPath,
+			RepoRoot:    dir,
+			Replay:      true,
+			AllowExec:   true,
+		})
+		if err != nil {
+			t.Fatalf("VerifyReceipt exec sshd: %v", err)
+		}
+		if execVer.Replay != receipt.ReplayMatched || !execVer.ChangeAccepted {
+			t.Fatalf("expected ReplayMatched and ChangeAccepted=true, got %+v", execVer)
+		}
+	})
+
+	t.Run("no_exec_emits_unknown_exec_disabled", func(t *testing.T) {
+		t.Parallel()
+		dir := initGitRepo(t, map[string]string{
+			"ssh/sshd_config": "KexAlgorithms curve25519-sha256\nPermitRootLogin no\n",
+		})
+		commitFile(t, dir, "strengthen-pqc", "ssh/sshd_config",
+			"KexAlgorithms mlkem768x25519-sha256,curve25519-sha256\nPermitRootLogin no\n",
+			"add hybrid ML-KEM KEX",
+		)
+		mustGit(t, dir, "checkout", "main")
+
+		rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot:         dir,
+			Policy:           pqcPol,
+			BaseRef:          "main",
+			HeadRef:          "strengthen-pqc",
+			NoExec:           true,
+			SSHDSemanticDiff: true,
+		})
+		if err != nil {
+			t.Fatalf("RunVerifyStep sshd no-exec: %v", err)
+		}
+		if rep.Verdict != model.VerifyVerdictReviewRequired {
+			t.Fatalf("expected Verdict=review_required, got %q", rep.Verdict)
+		}
+		chk, ok := findCheckByName(rep.Checks, "sshd-semantic-diff:ssh/sshd_config")
+		if !ok || chk.Passed || chk.Outcome != model.OutcomeUnknown || chk.ReasonCode != model.ReasonExecDisabled {
+			t.Fatalf("expected unknown/exec_disabled sshd-semantic-diff check, got %+v", chk)
+		}
+	})
+
+	t.Run("drop_in_regression_discovers_parent_sshd_config", func(t *testing.T) {
+		t.Parallel()
+		dir := initGitRepo(t, map[string]string{
+			"ssh/sshd_config":                  "Include /etc/ssh/sshd_config.d/*.conf\nKexAlgorithms mlkem768x25519-sha256,curve25519-sha256\n",
+			"ssh/sshd_config.d/10-policy.conf": "PermitRootLogin no\n",
+		})
+		commitFile(t, dir, "dropin-regress", "ssh/sshd_config.d/10-policy.conf",
+			"PermitRootLogin yes\n",
+			"weaken drop-in PermitRootLogin",
+		)
+		mustGit(t, dir, "checkout", "main")
+
+		rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot:         dir,
+			Policy:           pqcPol,
+			BaseRef:          "main",
+			HeadRef:          "dropin-regress",
+			NoExec:           false,
+			SSHDSemanticDiff: true,
+		})
+		if err != nil {
+			t.Fatalf("RunVerifyStep drop-in sshd regression: %v", err)
+		}
+		if rep.Verdict != model.VerifyVerdictFailed {
+			t.Fatalf("expected Verdict=failed on drop-in regression, got %q (checks=%+v)", rep.Verdict, rep.Checks)
+		}
+		chk, ok := findCheckByName(rep.Checks, "sshd-semantic-diff:ssh/sshd_config")
+		if !ok || chk.Passed || chk.Outcome != model.OutcomeDisproven || chk.Counterexample == nil {
+			t.Fatalf("expected disproven sshd-semantic-diff on parent config, got %+v", chk)
+		}
+	})
+
+	t.Run("included_non_dropin_file_in_hardening_step_discovers_parent_sshd_config", func(t *testing.T) {
+		t.Parallel()
+		dir := initGitRepo(t, map[string]string{
+			"etc/ssh/sshd_config":    "Include hardening.conf\nKexAlgorithms mlkem768x25519-sha256,curve25519-sha256\n",
+			"etc/ssh/hardening.conf": "PermitRootLogin no\n",
+		})
+		commitFile(t, dir, "hardening-regress", "etc/ssh/hardening.conf",
+			"PermitRootLogin yes\n",
+			"weaken included hardening.conf",
+		)
+		mustGit(t, dir, "checkout", "main")
+
+		rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot:         dir,
+			Policy:           hardeningPolicy(t, model.PackHardening),
+			BaseRef:          "main",
+			HeadRef:          "hardening-regress",
+			NoExec:           false,
+			SSHDSemanticDiff: true,
+		})
+		if err != nil {
+			t.Fatalf("RunVerifyStep included hardening.conf: %v", err)
+		}
+		if rep.Verdict != model.VerifyVerdictFailed {
+			t.Fatalf("expected Verdict=failed on included hardening.conf regression, got %q (checks=%+v)", rep.Verdict, rep.Checks)
+		}
+		chk, ok := findCheckByName(rep.Checks, "sshd-semantic-diff:etc/ssh/sshd_config")
+		if !ok || chk.Passed || chk.Outcome != model.OutcomeDisproven || chk.Counterexample == nil {
+			t.Fatalf("expected disproven sshd-semantic-diff:etc/ssh/sshd_config, got %+v", chk)
+		}
+	})
+
+	t.Run("sshd_semantic_diff_with_zero_targets_emits_unknown_incomplete_inputs", func(t *testing.T) {
+		t.Parallel()
+		dir := initGitRepo(t, map[string]string{
+			"nginx.conf": proofBadNginx,
+		})
+		commitFile(t, dir, "fix-nginx", "nginx.conf", proofGoodNginx, "harden nginx")
+		mustGit(t, dir, "checkout", "main")
+
+		rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot:         dir,
+			Policy:           hardeningPolicy(t, model.PackHardening),
+			BaseRef:          "main",
+			HeadRef:          "fix-nginx",
+			NoExec:           true,
+			SSHDSemanticDiff: true,
+		})
+		if err != nil {
+			t.Fatalf("RunVerifyStep zero sshd targets: %v", err)
+		}
+		if rep.Verdict != model.VerifyVerdictReviewRequired {
+			t.Fatalf("expected Verdict=review_required when --sshd-semantic-diff finds 0 targets, got %q (checks=%+v)", rep.Verdict, rep.Checks)
+		}
+		chk, ok := findCheckByName(rep.Checks, "sshd-semantic-diff")
+		if !ok || chk.Passed || chk.Outcome != model.OutcomeUnknown || chk.ReasonCode != model.ReasonIncompleteInputs {
+			t.Fatalf("expected unknown/incomplete_inputs sshd-semantic-diff check, got %+v", chk)
+		}
+	})
+}
+
+func TestProofStepOptionValidation(t *testing.T) {
+	t.Parallel()
+
+	dir := initGitRepo(t, map[string]string{"nginx.conf": proofBadNginx})
+	pol := defaultPolicy(t)
+
+	cases := []struct {
+		name string
+		opts migrate.VerifyStepOptions
+		want string
+	}{
+		{
+			name: "unpaired_lrat_cnf",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, LRATCNFPath: "a.cnf"},
+			want: "together",
+		},
+		{
+			name: "unpaired_lrat_proof",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, LRATProofPath: "a.lrat"},
+			want: "together",
+		},
+		{
+			name: "whitespace_lrat_cnf",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, LRATCNFPath: "   ", LRATProofPath: "a.lrat"},
+			want: "whitespace",
+		},
+		{
+			name: "escaping_lean_dir",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, LeanDir: "../outside"},
+			want: "repository-relative",
+		},
+		{
+			name: "lean_axioms_without_dir",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, LeanApprovedAxioms: []string{"propext"}},
+			want: "--lean-dir",
+		},
+		{
+			name: "sshd_strict_without_semantic_diff",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, SSHDStrictAlgSubset: true},
+			want: "--sshd-semantic-diff",
+		},
+		{
+			name: "lrat_obligation_id_spoofs_lean4",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, LRATCNFPath: "a.cnf", LRATProofPath: "a.lrat", LRATObligationID: "lean4.lake_build"},
+			want: "sat.lrat.",
+		},
+		{
+			name: "lrat_obligation_id_spoofs_agent_policy",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, LRATCNFPath: "a.cnf", LRATProofPath: "a.lrat", LRATObligationID: "agent.policy.non_expansion"},
+			want: "sat.lrat.",
+		},
+		{
+			name: "lean_axioms_forbids_sorry_ax",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, LeanDir: "formal", LeanApprovedAxioms: []string{"propext", "sorryAx"}},
+			want: "sorryAx",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := migrate.RunVerifyStep(t.Context(), tc.opts)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("RunVerifyStep(%s) err = %v, want substring %q", tc.name, err, tc.want)
+			}
+		})
+	}
+}

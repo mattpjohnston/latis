@@ -210,6 +210,14 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 	agentTimeout := fs.Duration("agent-timeout", migrate.DefaultAgentTimeout, "timeout for optional challenger execution")
 	receiptPath := fs.String("receipt", "", "optional path to write a canonical latis-receipt/v1 verification receipt")
 	requiredManifest := fs.String("required-manifest", "", "optional path to a latis-required-checks/v1 required-checks manifest")
+	lratCNF := fs.String("lrat-cnf", "", "optional path to DIMACS CNF formula paired with --lrat-proof")
+	lratProof := fs.String("lrat-proof", "", "optional path to ASCII LRAT proof paired with --lrat-cnf")
+	lratObligationID := fs.String("lrat-obligation-id", "", "optional receipt obligation ID for LRAT verification")
+	leanDir := fs.String("lean-dir", "", "optional repository-relative Lean 4 project directory (use '.' for repo root)")
+	leanAxiomsCSV := fs.String("lean-axioms", "", "optional comma-separated approved Lean 4 axioms")
+	sshdSemanticDiff := fs.Bool("sshd-semantic-diff", false, "evaluate sshd -T semantic non-regression (H ⊆ B) on changed sshd_config files")
+	sshdMatchContext := fs.String("sshd-match-context", "", "optional sshd -T -C match context for --sshd-semantic-diff")
+	sshdStrictAlgSubset := fs.Bool("sshd-strict-alg-subset", false, "require strict algorithm subset without policy-aware PQC additions in --sshd-semantic-diff")
 	jsonOut := fs.Bool("json", true, "print structured latis-verify-step/v1 JSON to stdout (false prints Markdown)")
 
 	repo, err := parseRepoFlags(fs, args)
@@ -233,12 +241,15 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 	}
 	packExplicit := false
 	rulesExplicit := false
+	leanAxiomsExplicit := false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "pack":
 			packExplicit = true
 		case "rules":
 			rulesExplicit = true
+		case "lean-axioms":
+			leanAxiomsExplicit = true
 		}
 	})
 	if *planPath != "" && !packExplicit {
@@ -259,6 +270,14 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 			rules = append(rules, model.RuleID(tok))
 		}
 	}
+	var leanAxioms []string
+	if leanAxiomsExplicit {
+		var axErr error
+		leanAxioms, axErr = parseCommaListStrict("--lean-axioms", *leanAxiomsCSV)
+		if axErr != nil {
+			return 2, axErr
+		}
+	}
 
 	rep, err := migrate.RunVerifyStep(ctx, migrate.VerifyStepOptions{
 		RepoRoot:             repo,
@@ -277,6 +296,14 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 		RequiredManifestPath: *requiredManifest,
 		ReceiptPath:          *receiptPath,
 		LatisVersion:         version,
+		LRATCNFPath:          *lratCNF,
+		LRATProofPath:        *lratProof,
+		LRATObligationID:     *lratObligationID,
+		LeanDir:              *leanDir,
+		LeanApprovedAxioms:   leanAxioms,
+		SSHDSemanticDiff:     *sshdSemanticDiff,
+		SSHDMatchContext:     *sshdMatchContext,
+		SSHDStrictAlgSubset:  *sshdStrictAlgSubset,
 	})
 	if err != nil {
 		return 2, err
