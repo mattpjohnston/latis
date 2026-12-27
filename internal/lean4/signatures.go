@@ -1,0 +1,2389 @@
+package lean4
+
+import (
+	"bytes"
+	"fmt"
+	"slices"
+	"sort"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/mattpjohnston/latis/internal/model"
+)
+
+type tokenKind int
+
+const (
+	tokIdent tokenKind = iota
+	tokNumber
+	tokString
+	tokChar
+	tokPunct
+)
+
+type lexToken struct {
+	kind        tokenKind
+	text        string
+	start       int
+	end         int
+	line        int
+	col         int
+	isGuillemet bool
+}
+
+const maxInterpDepth = 64
+
+var leanModifiers = map[string]bool{
+	"private":       true,
+	"protected":     true,
+	"noncomputable": true,
+	"unsafe":        true,
+	"partial":       true,
+	"local":         true,
+	"scoped":        true,
+}
+
+var leanCommandStarters = map[string]bool{
+	"axiom":                 true,
+	"theorem":               true,
+	"lemma":                 true,
+	"def":                   true,
+	"abbrev":                true,
+	"opaque":                true,
+	"constant":              true,
+	"inductive":             true,
+	"coinductive":           true,
+	"structure":             true,
+	"class":                 true,
+	"instance":              true,
+	"example":               true,
+	"mutual":                true,
+	"namespace":             true,
+	"section":               true,
+	"end":                   true,
+	"open":                  true,
+	"export":                true,
+	"import":                true,
+	"prelude":               true,
+	"universe":              true,
+	"universes":             true,
+	"variable":              true,
+	"variables":             true,
+	"set_option":            true,
+	"attribute":             true,
+	"deriving":              true,
+	"initialize":            true,
+	"builtin_initialize":    true,
+	"syntax":                true,
+	"macro":                 true,
+	"macro_rules":           true,
+	"elab":                  true,
+	"elab_rules":            true,
+	"notation":              true,
+	"infix":                 true,
+	"infixl":                true,
+	"infixr":                true,
+	"prefix":                true,
+	"postfix":               true,
+	"declare_syntax_cat":    true,
+	"simproc":               true,
+	"simproc_decl":          true,
+	"builtin_simproc":       true,
+	"builtin_simproc_decl":  true,
+	"dsimproc":              true,
+	"dsimproc_decl":         true,
+	"builtin_dsimproc":      true,
+	"builtin_dsimproc_decl": true,
+}
+
+var forbiddenTopLevelMetaCommands = map[string]bool{
+	"elab":                  true,
+	"elab_rules":            true,
+	"macro":                 true,
+	"macro_rules":           true,
+	"syntax":                true,
+	"declare_syntax_cat":    true,
+	"notation":              true,
+	"infix":                 true,
+	"infixl":                true,
+	"infixr":                true,
+	"prefix":                true,
+	"postfix":               true,
+	"initialize":            true,
+	"builtin_initialize":    true,
+	"implemented_by":        true,
+	"extern":                true,
+	"simproc":               true,
+	"simproc_decl":          true,
+	"builtin_simproc":       true,
+	"builtin_simproc_decl":  true,
+	"dsimproc":              true,
+	"dsimproc_decl":         true,
+	"builtin_dsimproc":      true,
+	"builtin_dsimproc_decl": true,
+	"prelude":               true,
+}
+
+var forbiddenLeanAttributes = map[string]bool{
+	"implemented_by":        true,
+	"extern":                true,
+	"init":                  true,
+	"builtin_init":          true,
+	"command_elab":          true,
+	"builtin_command_elab":  true,
+	"term_elab":             true,
+	"builtin_term_elab":     true,
+	"macro":                 true,
+	"builtin_macro":         true,
+	"tactic":                true,
+	"builtin_tactic":        true,
+	"simproc":               true,
+	"simproc_decl":          true,
+	"builtin_simproc":       true,
+	"builtin_simproc_decl":  true,
+	"dsimproc":              true,
+	"dsimproc_decl":         true,
+	"builtin_dsimproc":      true,
+	"builtin_dsimproc_decl": true,
+	"delab":                 true,
+	"builtin_delab":         true,
+	"app_delab":             true,
+	"app_unexpander":        true,
+	"unexpander":            true,
+	"parser":                true,
+	"term_parser":           true,
+	"tactic_parser":         true,
+	"command_parser":        true,
+}
+
+type scopeFrame struct {
+	kind     string // "namespace", "section", or "mutual"
+	segments []string
+}
+
+// ExtractDeclarations lexes a Lean 4 source file, extracts theorem/lemma/axiom
+// declarations with fully-qualified names and normalized signatures, and detects
+// sorry or admit tokens outside comments and string/character literals.
+func ExtractDeclarations(relPath string, src []byte) (ParsedFile, error) {
+	parsed := ParsedFile{RelPath: relPath}
+	if int64(len(src)) > MaxLeanFileBytes {
+		return parsed, fmt.Errorf("lean file %q exceeds max size of %d bytes", relPath, MaxLeanFileBytes)
+	}
+	if bytes.IndexByte(src, 0) >= 0 {
+		return parsed, fmt.Errorf("lean file %q contains NUL byte", relPath)
+	}
+	if !utf8.Valid(src) {
+		return parsed, fmt.Errorf("lean file %q contains invalid UTF-8", relPath)
+	}
+
+	tokens, bangStrings, err := lexLean(src)
+	if err != nil {
+		return parsed, fmt.Errorf("lex lean file %q: %w", relPath, err)
+	}
+
+	lines := splitSourceLines(src)
+	lineSnippet := func(lineNo int) string {
+		if lineNo >= 1 && lineNo <= len(lines) {
+			return strings.TrimSpace(lines[lineNo-1])
+		}
+		return ""
+	}
+	for _, tok := range tokens {
+		if tok.kind == tokIdent && !tok.isGuillemet && (tok.text == "sorry" || tok.text == "admit") {
+			parsed.HasSorryOrAdmit = true
+			parsed.SorryMatches = append(parsed.SorryMatches, SorryMatch{
+				File:    relPath,
+				Line:    tok.line,
+				Token:   tok.text,
+				Snippet: lineSnippet(tok.line),
+			})
+		}
+	}
+
+	var forbiddenMeta []ForbiddenConstruct
+	for _, bt := range bangStrings {
+		forbiddenMeta = append(forbiddenMeta, ForbiddenConstruct{
+			File:    relPath,
+			Line:    bt.line,
+			Token:   bt.text + ` "...{..."`,
+			Snippet: lineSnippet(bt.line),
+		})
+	}
+	forbiddenMeta = append(forbiddenMeta, scanForbiddenTokens(relPath, tokens, lines)...)
+
+	decls, topLevelForbidden, declErr := parseDeclarations(relPath, tokens, lines)
+	if declErr != nil {
+		return parsed, fmt.Errorf("parse lean declarations in %q: %w", relPath, declErr)
+	}
+	parsed.Declarations = decls
+	forbiddenMeta = append(forbiddenMeta, topLevelForbidden...)
+	parsed.ForbiddenConstructs = forbiddenMeta
+	return parsed, nil
+}
+
+func splitSourceLines(src []byte) []string {
+	text := strings.ReplaceAll(string(src), "\r\n", "\n")
+	return strings.Split(text, "\n")
+}
+
+type lexer struct {
+	src                  []byte
+	pos                  int
+	line                 int
+	col                  int
+	interpStack          []int
+	tokens               []lexToken
+	forbiddenBangStrings []lexToken
+}
+
+func lexLean(src []byte) ([]lexToken, []lexToken, error) {
+	l := &lexer{
+		src:  src,
+		line: 1,
+		col:  0,
+	}
+	for l.pos < len(l.src) {
+		if err := l.skipWhitespaceAndComments(); err != nil {
+			return nil, nil, err
+		}
+		if l.pos >= len(l.src) {
+			break
+		}
+
+		// Resume an interpolated string when a matching '}' closes an interpolation block.
+		if l.src[l.pos] == '}' && len(l.interpStack) > 0 {
+			top := len(l.interpStack) - 1
+			startPos, startLine, startCol := l.pos, l.line, l.col
+			l.advanceByte()
+			if l.interpStack[top] == 0 {
+				l.emit(tokPunct, "}", startPos, l.pos, startLine, startCol, false)
+				l.interpStack = l.interpStack[:top]
+				if err := l.scanStringBody(true, l.pos, l.line, l.col); err != nil {
+					return nil, nil, err
+				}
+				continue
+			}
+			l.interpStack[top]--
+			l.emit(tokPunct, "}", startPos, l.pos, startLine, startCol, false)
+			continue
+		}
+
+		if l.src[l.pos] == '{' && len(l.interpStack) > 0 {
+			startPos, startLine, startCol := l.pos, l.line, l.col
+			l.interpStack[len(l.interpStack)-1]++
+			l.advanceByte()
+			l.emit(tokPunct, "{", startPos, l.pos, startLine, startCol, false)
+			continue
+		}
+
+		if err := l.scanNextToken(); err != nil {
+			return nil, nil, err
+		}
+	}
+	if len(l.interpStack) > 0 {
+		return nil, nil, fmt.Errorf("unterminated interpolated string at line %d", l.line)
+	}
+	return l.tokens, l.forbiddenBangStrings, nil
+}
+
+func (l *lexer) emit(kind tokenKind, text string, start, end, line, col int, isGuillemet bool) {
+	l.tokens = append(l.tokens, lexToken{
+		kind:        kind,
+		text:        text,
+		start:       start,
+		end:         end,
+		line:        line,
+		col:         col,
+		isGuillemet: isGuillemet,
+	})
+}
+
+func (l *lexer) advanceByte() byte {
+	b := l.src[l.pos]
+	l.pos++
+	if b == '\n' {
+		l.line++
+		l.col = 0
+	} else {
+		l.col++
+	}
+	return b
+}
+
+func (l *lexer) advanceRune() rune {
+	r, size := utf8.DecodeRune(l.src[l.pos:])
+	l.pos += size
+	if r == '\n' {
+		l.line++
+		l.col = 0
+	} else {
+		l.col++
+	}
+	return r
+}
+
+func (l *lexer) skipWhitespaceAndComments() error {
+	for l.pos < len(l.src) {
+		b := l.src[l.pos]
+		if b == ' ' || b == '\t' || b == '\r' || b == '\v' || b == '\f' || b == '\n' {
+			l.advanceByte()
+			continue
+		}
+		// Unicode non-ASCII whitespace.
+		if b >= utf8.RuneSelf {
+			r, size := utf8.DecodeRune(l.src[l.pos:])
+			if unicode.IsSpace(r) {
+				l.pos += size
+				l.col++
+				continue
+			}
+		}
+		// Line comment: -- ... \n
+		if b == '-' && l.pos+1 < len(l.src) && l.src[l.pos+1] == '-' {
+			l.advanceByte()
+			l.advanceByte()
+			for l.pos < len(l.src) && l.src[l.pos] != '\n' {
+				l.advanceRune()
+			}
+			continue
+		}
+		// Nested block comment (including /-- doc comments and /-! module docs): /- ... -/
+		if b == '/' && l.pos+1 < len(l.src) && l.src[l.pos+1] == '-' {
+			startLine := l.line
+			l.advanceByte()
+			l.advanceByte()
+			// In Lean 4, /-- (docComment) and /-! (moduleDoc) are 3-byte openers,
+			// so the third byte must be consumed before scanning for '-/' so /--/
+			// cannot prematurely close the comment.
+			if l.pos < len(l.src) && (l.src[l.pos] == '-' || l.src[l.pos] == '!') {
+				l.advanceByte()
+			}
+			depth := 1
+			for l.pos < len(l.src) && depth > 0 {
+				if l.src[l.pos] == '/' && l.pos+1 < len(l.src) && l.src[l.pos+1] == '-' {
+					depth++
+					l.advanceByte()
+					l.advanceByte()
+					continue
+				}
+				if l.src[l.pos] == '-' && l.pos+1 < len(l.src) && l.src[l.pos+1] == '/' {
+					depth--
+					l.advanceByte()
+					l.advanceByte()
+					continue
+				}
+				l.advanceRune()
+			}
+			if depth > 0 {
+				return fmt.Errorf("unterminated block comment starting at line %d", startLine)
+			}
+			continue
+		}
+		break
+	}
+	return nil
+}
+
+func (l *lexer) scanNextToken() error {
+	startPos := l.pos
+	startLine := l.line
+	startCol := l.col
+	b := l.src[l.pos]
+
+	// Raw string literal: r"..." or r#"..."# (with >= 0 '#').
+	if b == 'r' {
+		if ok, err := l.tryScanRawString(startLine, startCol); err != nil {
+			return err
+		} else if ok {
+			return nil
+		}
+	}
+
+	// String literal (standard or interpolated when preceded by an exact,
+	// unqualified Lean 4 Init interpolatedStr prefix; `prelude` files are rejected).
+	// A string containing '{' immediately after any other '!' identifier,
+	// logging/error macro (logInfo, throwError, trace[...], etc.), or qualified
+	// *.prefix fails closed so user shadowing or macro interpolation can never
+	// desync the lexer.
+	if b == '"' {
+		interpolated := isInterpolatedStringPrefix(l.tokens)
+		var forbiddenPrefix string
+		hasForbiddenPrefix := false
+		if !interpolated {
+			forbiddenPrefix, hasForbiddenPrefix = precedingForbiddenInterpPrefix(l.tokens)
+		}
+		l.advanceByte()
+		if err := l.scanStringBody(interpolated, startPos, startLine, startCol); err != nil {
+			return err
+		}
+		if hasForbiddenPrefix && len(l.tokens) > 0 {
+			lastTok := l.tokens[len(l.tokens)-1]
+			if lastTok.kind == tokString && strings.ContainsRune(lastTok.text, '{') {
+				l.forbiddenBangStrings = append(l.forbiddenBangStrings, lexToken{
+					kind:  tokIdent,
+					text:  forbiddenPrefix,
+					start: startPos,
+					end:   l.pos,
+					line:  startLine,
+					col:   startCol,
+				})
+			}
+		}
+		return nil
+	}
+
+	// Character literal (only when matching a valid Lean single-char literal).
+	if b == '\'' {
+		if l.tryScanCharLiteral(startLine, startCol) {
+			return nil
+		}
+		l.advanceByte()
+		l.emit(tokPunct, "'", startPos, l.pos, startLine, startCol, false)
+		return nil
+	}
+
+	// Number literal.
+	if b >= '0' && b <= '9' {
+		l.scanNumber(startPos, startLine, startCol)
+		return nil
+	}
+
+	// Identifier (ASCII, Unicode, or guillemet-escaped «...», possibly dotted).
+	r, _ := utf8.DecodeRune(l.src[l.pos:])
+	if isIdentStart(r) || r == '«' {
+		return l.scanIdentifier(startLine, startCol)
+	}
+
+	// Multi-byte / multi-char punctuation & operators.
+	l.scanPunct(startLine, startCol)
+	return nil
+}
+
+var interpolatedStringPrefixes = map[string]bool{
+	"s!":        true,
+	"f!":        true,
+	"println!":  true,
+	"dbg_trace": true,
+}
+
+var forbiddenInterpPrefixes = map[string]bool{
+	"dbg_trace":  true,
+	"logInfo":    true,
+	"logWarning": true,
+	"logError":   true,
+	"throwError": true,
+	"trace":      true,
+}
+
+func isInterpolatedStringPrefix(tokens []lexToken) bool {
+	if len(tokens) == 0 {
+		return false
+	}
+	tok := tokens[len(tokens)-1]
+	if tok.kind != tokIdent || tok.isGuillemet {
+		return false
+	}
+	if len(tokens) >= 2 && tokens[len(tokens)-2].kind == tokPunct && tokens[len(tokens)-2].text == "." {
+		return false
+	}
+	return interpolatedStringPrefixes[tok.text]
+}
+
+func precedingForbiddenInterpPrefix(tokens []lexToken) (string, bool) {
+	if len(tokens) == 0 {
+		return "", false
+	}
+	last := tokens[len(tokens)-1]
+	if last.kind == tokPunct && last.text == "]" {
+		depth := 0
+		for j := len(tokens) - 1; j >= 0; j-- {
+			if tokens[j].kind == tokPunct && tokens[j].text == "]" {
+				depth++
+			} else if tokens[j].kind == tokPunct && tokens[j].text == "[" {
+				depth--
+				if depth == 0 {
+					if j > 0 && tokens[j-1].kind == tokIdent {
+						segs := splitCleanLeanSegments(tokens[j-1].text)
+						if len(segs) > 0 {
+							tail := segs[len(segs)-1]
+							if tail == "trace" || strings.HasSuffix(tail, "!") {
+								return tokens[j-1].text + "[...]", true
+							}
+						}
+					}
+					break
+				}
+			}
+		}
+		return "", false
+	}
+
+	if last.kind == tokIdent {
+		segs := splitCleanLeanSegments(last.text)
+		if len(segs) > 0 {
+			tail := segs[len(segs)-1]
+			if strings.HasSuffix(tail, "!") || forbiddenInterpPrefixes[tail] {
+				return last.text, true
+			}
+		}
+	}
+	return "", false
+}
+
+func (l *lexer) tryScanRawString(startLine, startCol int) (bool, error) {
+	hashes := 0
+	p := l.pos + 1
+	for p < len(l.src) && l.src[p] == '#' {
+		hashes++
+		p++
+	}
+	if p >= len(l.src) || l.src[p] != '"' {
+		return false, nil
+	}
+	rawStart := l.pos
+	// Advance past r###"
+	for l.pos <= p {
+		l.advanceByte()
+	}
+	for l.pos < len(l.src) {
+		if l.src[l.pos] == '"' {
+			l.advanceByte()
+			matched := 0
+			for matched < hashes && l.pos < len(l.src) && l.src[l.pos] == '#' {
+				l.advanceByte()
+				matched++
+			}
+			if matched == hashes {
+				l.emit(tokString, string(l.src[rawStart:l.pos]), rawStart, l.pos, startLine, startCol, false)
+				return true, nil
+			}
+			continue
+		}
+		l.advanceRune()
+	}
+	return false, fmt.Errorf("unterminated raw string literal starting at line %d", startLine)
+}
+
+func (l *lexer) scanStringBody(interpolated bool, startPos, startLine, startCol int) error {
+	var buf strings.Builder
+	buf.WriteByte('"')
+	for l.pos < len(l.src) {
+		c := l.src[l.pos]
+		if c == '\\' {
+			buf.WriteByte(l.advanceByte())
+			if l.pos >= len(l.src) {
+				return fmt.Errorf("unterminated string escape at line %d", startLine)
+			}
+			r := l.advanceRune()
+			buf.WriteRune(r)
+			continue
+		}
+		if c == '"' {
+			buf.WriteByte(l.advanceByte())
+			l.emit(tokString, buf.String(), startPos, l.pos, startLine, startCol, false)
+			return nil
+		}
+		if interpolated && c == '{' {
+			if len(l.interpStack) >= maxInterpDepth {
+				return fmt.Errorf("interpolated string nesting exceeds depth %d at line %d", maxInterpDepth, l.line)
+			}
+			bracePos, braceLine, braceCol := l.pos, l.line, l.col
+			buf.WriteByte('"')
+			l.emit(tokString, buf.String(), startPos, bracePos, startLine, startCol, false)
+			l.advanceByte()
+			l.emit(tokPunct, "{", bracePos, l.pos, braceLine, braceCol, false)
+			l.interpStack = append(l.interpStack, 0)
+			return nil
+		}
+		r := l.advanceRune()
+		buf.WriteRune(r)
+	}
+	return fmt.Errorf("unterminated string literal starting at line %d", startLine)
+}
+
+func matchLeanCharLiteral(src string, start int) (int, bool) {
+	if start < 0 || start >= len(src) || src[start] != '\'' {
+		return 0, false
+	}
+	p := start + 1
+	if p >= len(src) {
+		return 0, false
+	}
+	switch src[p] {
+	case '\'', '\n', '\r':
+		return 0, false
+	case '\\':
+		p++
+		if p >= len(src) {
+			return 0, false
+		}
+		switch src[p] {
+		case 'n', 't', 'r', '\\', '\'', '"', '0':
+			p++
+		case 'x':
+			p++
+			if p+2 > len(src) || !isHexDigit(src[p]) || !isHexDigit(src[p+1]) {
+				return 0, false
+			}
+			p += 2
+		case 'u':
+			p++
+			if p+4 > len(src) {
+				return 0, false
+			}
+			for k := range 4 {
+				if !isHexDigit(src[p+k]) {
+					return 0, false
+				}
+			}
+			p += 4
+		default:
+			return 0, false
+		}
+	default:
+		r, size := utf8.DecodeRuneInString(src[p:])
+		if r == utf8.RuneError && size == 1 {
+			return 0, false
+		}
+		p += size
+	}
+	if p >= len(src) || src[p] != '\'' {
+		return 0, false
+	}
+	return p + 1, true
+}
+
+func (l *lexer) tryScanCharLiteral(startLine, startCol int) bool {
+	windowEnd := min(l.pos+8, len(l.src))
+	endRel, ok := matchLeanCharLiteral(string(l.src[l.pos:windowEnd]), 0)
+	if !ok {
+		return false
+	}
+	startPos := l.pos
+	endPos := startPos + endRel
+	raw := string(l.src[startPos:endPos])
+	for l.pos < endPos {
+		l.advanceRune()
+	}
+	l.emit(tokChar, raw, startPos, l.pos, startLine, startCol, false)
+	return true
+}
+
+func isHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func (l *lexer) scanNumber(startPos, startLine, startCol int) {
+	l.advanceByte()
+	// Handle 0x..., 0b..., 0o...
+	if l.src[startPos] == '0' && l.pos < len(l.src) {
+		switch l.src[l.pos] {
+		case 'x', 'X':
+			l.advanceByte()
+			for l.pos < len(l.src) && (isHexDigit(l.src[l.pos]) || l.src[l.pos] == '_') {
+				l.advanceByte()
+			}
+			l.emit(tokNumber, string(l.src[startPos:l.pos]), startPos, l.pos, startLine, startCol, false)
+			return
+		case 'b', 'B', 'o', 'O':
+			l.advanceByte()
+			for l.pos < len(l.src) && ((l.src[l.pos] >= '0' && l.src[l.pos] <= '7') || l.src[l.pos] == '_') {
+				l.advanceByte()
+			}
+			l.emit(tokNumber, string(l.src[startPos:l.pos]), startPos, l.pos, startLine, startCol, false)
+			return
+		}
+	}
+	for l.pos < len(l.src) && ((l.src[l.pos] >= '0' && l.src[l.pos] <= '9') || l.src[l.pos] == '_') {
+		l.advanceByte()
+	}
+	if l.pos+1 < len(l.src) && l.src[l.pos] == '.' && l.src[l.pos+1] >= '0' && l.src[l.pos+1] <= '9' {
+		l.advanceByte()
+		for l.pos < len(l.src) && ((l.src[l.pos] >= '0' && l.src[l.pos] <= '9') || l.src[l.pos] == '_') {
+			l.advanceByte()
+		}
+	}
+	l.emit(tokNumber, string(l.src[startPos:l.pos]), startPos, l.pos, startLine, startCol, false)
+}
+
+func (l *lexer) scanIdentifier(startLine, startCol int) error {
+	startPos := l.pos
+	hasGuillemet := false
+	for {
+		r, _ := utf8.DecodeRune(l.src[l.pos:])
+		if r == '«' {
+			hasGuillemet = true
+			if err := l.scanGuillemetSegment(startLine); err != nil {
+				return err
+			}
+		} else {
+			l.advanceRune()
+			for l.pos < len(l.src) {
+				nr, _ := utf8.DecodeRune(l.src[l.pos:])
+				if !isIdentContinue(nr) {
+					break
+				}
+				l.advanceRune()
+			}
+		}
+		// Continue dotted identifier only if '.' is immediately followed by an ident-start or '«'.
+		if l.pos < len(l.src) && l.src[l.pos] == '.' && l.pos+1 < len(l.src) {
+			nextRune, _ := utf8.DecodeRune(l.src[l.pos+1:])
+			if isIdentStart(nextRune) || nextRune == '«' {
+				l.advanceByte()
+				continue
+			}
+		}
+		break
+	}
+	l.emit(tokIdent, string(l.src[startPos:l.pos]), startPos, l.pos, startLine, startCol, hasGuillemet)
+	return nil
+}
+
+func (l *lexer) scanGuillemetSegment(startLine int) error {
+	l.advanceRune() // consume '«'
+	for l.pos < len(l.src) {
+		r := l.advanceRune()
+		if r == '»' {
+			return nil
+		}
+		if r == '\n' {
+			return fmt.Errorf("unterminated guillemet identifier starting at line %d", startLine)
+		}
+	}
+	return fmt.Errorf("unterminated guillemet identifier starting at line %d", startLine)
+}
+
+func (l *lexer) scanPunct(startLine, startCol int) {
+	startPos := l.pos
+	rem := l.src[l.pos:]
+	// Check common 3-byte ASCII operators.
+	if len(rem) >= 3 {
+		s3 := string(rem[:3])
+		switch s3 {
+		case "<->", "...", "===", "=/=", "|||":
+			l.advanceByte()
+			l.advanceByte()
+			l.advanceByte()
+			l.emit(tokPunct, s3, startPos, l.pos, startLine, startCol, false)
+			return
+		}
+	}
+	// Check common 2-byte ASCII operators.
+	if len(rem) >= 2 {
+		s2 := string(rem[:2])
+		switch s2 {
+		case ":=", "=>", "->", "<-", "<=", ">=", "!=", "==", "&&", "||", "++", "::", "..", "//", "|>", "<|", "/\\", "\\/":
+			l.advanceByte()
+			l.advanceByte()
+			l.emit(tokPunct, s2, startPos, l.pos, startLine, startCol, false)
+			return
+		}
+	}
+	r := l.advanceRune()
+	l.emit(tokPunct, string(r), startPos, l.pos, startLine, startCol, false)
+}
+
+// isLeanLetterLike matches Lean 4's `Lean.isLetterLike` (src/Init/Meta/Defs.lean),
+// explicitly excluding λ (U+03BB), Π (U+03A0), Σ (U+03A3), × (U+00D7), and ÷ (U+00F7).
+func isLeanLetterLike(r rune) bool {
+	return (r >= 0x03b1 && r <= 0x03c9 && r != 0x03bb) || // Lower Greek except λ
+		(r >= 0x0391 && r <= 0x03a9 && r != 0x03a0 && r != 0x03a3) || // Upper Greek except Π and Σ
+		(r >= 0x03ca && r <= 0x03fb) || // Coptic / Greek extended letters
+		(r >= 0x1f00 && r <= 0x1ffe) || // Polytonic Greek Extended
+		(r >= 0x2100 && r <= 0x214f) || // Letterlike Symbols (ℕ, ℝ, ℤ, ...)
+		(r >= 0x1d49c && r <= 0x1d59f) || // Mathematical Script, Double-struck, Fraktur
+		(r >= 0x00c0 && r <= 0x00ff && r != 0x00d7 && r != 0x00f7) || // Latin-1 letters except × and ÷
+		(r >= 0x0100 && r <= 0x017f) // Latin Extended-A
+}
+
+// isLeanSubScriptAlnum matches Lean 4's `Lean.isSubScriptAlnum` (src/Init/Meta/Defs.lean).
+func isLeanSubScriptAlnum(r rune) bool {
+	return (r >= 0x2080 && r <= 0x2089) || // Subscript digits ₀..₉
+		(r >= 0x2090 && r <= 0x209c) || // Subscript Latin letters ₐ..ₜ
+		(r >= 0x1d62 && r <= 0x1d6a) || // Subscript letters ᵢ..ᵪ
+		r == 0x2c7c // Subscript j ⱼ
+}
+
+// isIdentStart matches Lean 4's `Lean.isIdFirst` (src/Init/Meta/Defs.lean).
+func isIdentStart(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' || isLeanLetterLike(r)
+}
+
+// isIdentContinue matches Lean 4's `Lean.isIdRest` (src/Init/Meta/Defs.lean).
+func isIdentContinue(r rune) bool {
+	return isIdentStart(r) || (r >= '0' && r <= '9') || r == '\'' || r == '!' || r == '?' || isLeanSubScriptAlnum(r)
+}
+
+func isPrecededByIdentRune(s string, i int) bool {
+	if i <= 0 {
+		return false
+	}
+	r, _ := utf8.DecodeLastRuneInString(s[:i])
+	return isIdentContinue(r)
+}
+
+func isPrecededByIdentContinue(s string, i int) bool {
+	if i <= 0 {
+		return false
+	}
+	r, size := utf8.DecodeLastRuneInString(s[:i])
+	if isIdentContinue(r) || r == '»' {
+		return true
+	}
+	if r == '.' && i-size > 0 {
+		prev, _ := utf8.DecodeLastRuneInString(s[:i-size])
+		return isIdentContinue(prev) || prev == '»'
+	}
+	return false
+}
+
+func isOpenDelim(tok lexToken) bool {
+	return tok.kind == tokPunct && (tok.text == "(" || tok.text == "[" || tok.text == "{" || tok.text == "⟨")
+}
+
+func isCloseDelim(tok lexToken) bool {
+	return tok.kind == tokPunct && (tok.text == ")" || tok.text == "]" || tok.text == "}" || tok.text == "⟩")
+}
+
+var leanHashCommands = map[string]bool{
+	"eval":          true,
+	"eval!":         true,
+	"exit":          true,
+	"check":         true,
+	"check_failure": true,
+	"print":         true,
+	"reduce":        true,
+	"synth":         true,
+	"guard":         true,
+	"guard_expr":    true,
+	"guard_msgs":    true,
+	"guard_hyp":     true,
+	"guard_target":  true,
+	"where":         true,
+	"help":          true,
+	"version":       true,
+	"lint":          true,
+	"loogle":        true,
+	"find":          true,
+	"time":          true,
+	"align":         true,
+}
+
+func isTopLevelCommandStart(tokens []lexToken, idx int) bool {
+	if idx < 0 || idx >= len(tokens) {
+		return false
+	}
+	tok := tokens[idx]
+	if tok.kind == tokPunct {
+		if tok.text == "#" {
+			// Only treat adjacent, known Lean # commands (zero intervening whitespace)
+			// as command boundaries so prefix term operators like Finset cardinality
+			// (#s, # s, #info, #derive) never truncate signatures.
+			return idx+1 < len(tokens) &&
+				tokens[idx+1].start == tok.end &&
+				tokens[idx+1].kind == tokIdent &&
+				!tokens[idx+1].isGuillemet &&
+				leanHashCommands[tokens[idx+1].text]
+		}
+		if tok.text == "@" && idx+1 < len(tokens) && tokens[idx+1].kind == tokPunct && tokens[idx+1].text == "[" {
+			return true
+		}
+		return false
+	}
+	if tok.kind == tokIdent && !tok.isGuillemet {
+		if leanCommandStarters[tok.text] || leanModifiers[tok.text] {
+			return true
+		}
+	}
+	return false
+}
+
+func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Declaration, []ForbiddenConstruct, error) {
+	var decls []Declaration
+	var forbidden []ForbiddenConstruct
+	var scopes []scopeFrame
+	parenDepth := 0
+	pendingPrivate := false
+
+	lineSnippet := func(lineNo int) string {
+		if lineNo >= 1 && lineNo <= len(lines) {
+			return strings.TrimSpace(lines[lineNo-1])
+		}
+		return ""
+	}
+	recordForbidden := func(lineNo int, tokText string) {
+		forbidden = append(forbidden, ForbiddenConstruct{
+			File:    relPath,
+			Line:    lineNo,
+			Token:   tokText,
+			Snippet: lineSnippet(lineNo),
+		})
+	}
+
+	for i := 0; i < len(tokens); {
+		tok := tokens[i]
+
+		if parenDepth > 0 {
+			if isOpenDelim(tok) {
+				parenDepth++
+			} else if isCloseDelim(tok) {
+				parenDepth--
+			}
+			i++
+			continue
+		}
+
+		// Attributes: @[ ... ] (balanced brackets).
+		if tok.kind == tokPunct && tok.text == "@" && i+1 < len(tokens) && tokens[i+1].kind == tokPunct && tokens[i+1].text == "[" {
+			nextIdx, attrForbidden, err := scanBalancedAttribute(tokens, i+1)
+			if err != nil {
+				return nil, nil, err
+			}
+			for _, ft := range attrForbidden {
+				recordForbidden(ft.line, "@["+ft.text+"]")
+			}
+			i = nextIdx
+			continue
+		}
+
+		if tok.kind == tokIdent && !tok.isGuillemet {
+			if leanModifiers[tok.text] {
+				if tok.text == "private" {
+					pendingPrivate = true
+				}
+				i++
+				continue
+			}
+
+			if tok.text == "attribute" && i+1 < len(tokens) && tokens[i+1].kind == tokPunct && tokens[i+1].text == "[" {
+				pendingPrivate = false
+				nextIdx, attrForbidden, err := scanBalancedAttribute(tokens, i+1)
+				if err != nil {
+					return nil, nil, err
+				}
+				for _, ft := range attrForbidden {
+					recordForbidden(ft.line, "attribute["+ft.text+"]")
+				}
+				i = nextIdx
+				continue
+			}
+
+			if forbiddenTopLevelMetaCommands[tok.text] {
+				pendingPrivate = false
+				recordForbidden(tok.line, tok.text)
+				i++
+				continue
+			}
+
+			switch tok.text {
+			case "namespace":
+				pendingPrivate = false
+				i++
+				if i < len(tokens) && tokens[i].kind == tokIdent && !leanCommandStarters[tokens[i].text] {
+					segs := splitLeanName(tokens[i].text)
+					if len(segs) > 0 {
+						scopes = append(scopes, scopeFrame{kind: "namespace", segments: segs})
+					}
+					i++
+				}
+				continue
+
+			case "section":
+				pendingPrivate = false
+				secLine := tok.line
+				i++
+				if i < len(tokens) && tokens[i].line == secLine && tokens[i].kind == tokIdent &&
+					!leanCommandStarters[tokens[i].text] && !leanModifiers[tokens[i].text] {
+					scopes = append(scopes, scopeFrame{kind: "section", segments: splitLeanName(tokens[i].text)})
+					i++
+				} else {
+					scopes = append(scopes, scopeFrame{kind: "section"})
+				}
+				continue
+
+			case "mutual":
+				pendingPrivate = false
+				scopes = append(scopes, scopeFrame{kind: "mutual"})
+				i++
+				continue
+
+			case "end":
+				pendingPrivate = false
+				endLine := tok.line
+				i++
+				if i < len(tokens) && tokens[i].line == endLine && tokens[i].kind == tokIdent &&
+					!leanCommandStarters[tokens[i].text] && !leanModifiers[tokens[i].text] {
+					scopes = popNamedScope(scopes, splitLeanName(tokens[i].text))
+					i++
+				} else if len(scopes) > 0 {
+					scopes = scopes[:len(scopes)-1]
+				}
+				continue
+
+			case "theorem", "lemma", "axiom":
+				declKind := DeclarationKind(tok.text)
+				declLine := tok.line
+				isPriv := pendingPrivate
+				pendingPrivate = false
+				i++
+				if i >= len(tokens) || tokens[i].kind != tokIdent {
+					return nil, nil, fmt.Errorf("expected declaration name after %s at line %d", declKind, declLine)
+				}
+				rawName := tokens[i].text
+				i++
+				fullName := qualifyName(scopes, rawName)
+
+				sig, nextIdx, sigErr := extractSignature(declKind, fullName, declLine, tokens, i)
+				if sigErr != nil {
+					return nil, nil, sigErr
+				}
+				decls = append(decls, Declaration{
+					File:                relPath,
+					Line:                declLine,
+					Kind:                declKind,
+					Name:                rawName,
+					FullName:            fullName,
+					Private:             isPriv,
+					SignatureNormalized: sig,
+				})
+				i = nextIdx
+				continue
+			}
+		}
+
+		pendingPrivate = false
+		if isOpenDelim(tok) {
+			parenDepth++
+		} else if isCloseDelim(tok) {
+			return nil, nil, fmt.Errorf("unmatched closing delimiter %q at line %d", tok.text, tok.line)
+		}
+		i++
+	}
+
+	if parenDepth != 0 {
+		return nil, nil, fmt.Errorf("unbalanced delimiter in lean file %q", relPath)
+	}
+
+	return decls, forbidden, nil
+}
+
+func isForbiddenLeanAttribute(ident string) bool {
+	segs := splitCleanLeanSegments(ident)
+	if len(segs) == 0 {
+		return false
+	}
+	return forbiddenLeanAttributes[segs[len(segs)-1]]
+}
+
+func scanBalancedAttribute(tokens []lexToken, openBracketIdx int) (int, []lexToken, error) {
+	depth := 0
+	startLine := tokens[openBracketIdx].line
+	var found []lexToken
+	for i := openBracketIdx; i < len(tokens); i++ {
+		tok := tokens[i]
+		switch {
+		case isOpenDelim(tok):
+			depth++
+		case isCloseDelim(tok):
+			depth--
+			if depth == 0 {
+				return i + 1, found, nil
+			}
+		case depth == 1 && tok.kind == tokIdent && isForbiddenLeanAttribute(tok.text):
+			found = append(found, tok)
+		}
+	}
+	return len(tokens), nil, fmt.Errorf("unterminated attribute @[...] starting at line %d", startLine)
+}
+
+func splitLeanName(name string) []string {
+	parts := strings.Split(name, ".")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func popNamedScope(scopes []scopeFrame, target []string) []scopeFrame {
+	if len(scopes) == 0 || len(target) == 0 {
+		return scopes
+	}
+	// Match segments from the end of target against the top of the scope stack.
+	rem := slices.Clone(target)
+	for len(rem) > 0 && len(scopes) > 0 {
+		top := scopes[len(scopes)-1]
+		if len(top.segments) == 0 {
+			scopes = scopes[:len(scopes)-1]
+			continue
+		}
+		if len(top.segments) <= len(rem) && slices.Equal(top.segments, rem[len(rem)-len(top.segments):]) {
+			rem = rem[:len(rem)-len(top.segments)]
+			scopes = scopes[:len(scopes)-1]
+			continue
+		}
+		// Partial pop of a multi-segment namespace (e.g. namespace A.B ... end B).
+		if top.kind == "namespace" && len(rem) < len(top.segments) &&
+			slices.Equal(top.segments[len(top.segments)-len(rem):], rem) {
+			scopes[len(scopes)-1].segments = slices.Clone(top.segments[:len(top.segments)-len(rem)])
+			return scopes
+		}
+		break
+	}
+	return scopes
+}
+
+func qualifyName(scopes []scopeFrame, rawName string) string {
+	if strings.HasPrefix(rawName, "_root_.") {
+		return strings.TrimPrefix(rawName, "_root_.")
+	}
+	var prefix []string
+	for _, sc := range scopes {
+		if sc.kind == "namespace" {
+			prefix = append(prefix, sc.segments...)
+		}
+	}
+	if len(prefix) == 0 {
+		return rawName
+	}
+	return strings.Join(prefix, ".") + "." + rawName
+}
+
+func extractSignature(kind DeclarationKind, fullName string, declLine int, tokens []lexToken, startIdx int) (string, int, error) {
+	depth := 0
+	var sigTokens []string
+
+	if kind == DeclAxiom {
+		i := startIdx
+		for i < len(tokens) {
+			tok := tokens[i]
+			if depth == 0 && isTopLevelCommandStart(tokens, i) {
+				break
+			}
+			if isOpenDelim(tok) {
+				depth++
+			} else if isCloseDelim(tok) && depth > 0 {
+				depth--
+			}
+			sigTokens = append(sigTokens, normalizeSigToken(tok.text))
+			i++
+		}
+		if depth != 0 {
+			return "", i, fmt.Errorf("unbalanced delimiters in axiom %q signature at line %d", fullName, declLine)
+		}
+		if len(sigTokens) == 0 {
+			return "", i, fmt.Errorf("empty signature for axiom %q at line %d", fullName, declLine)
+		}
+		return strings.Join(sigTokens, " "), i, nil
+	}
+
+	// theorem or lemma: collect until top-level ":=" or "where". If a depth-0
+	// "|", "let", "letI", "let_fun", "let_tmp", "let_delayed", "have", "haveI",
+	// "match", or "by" appears before ":="/"where", collect all normalized tokens
+	// up to the next top-level command boundary so expressions like `|x| <= 1`,
+	// `letI y := 1; y = 1`, `let y := 1; open Nat in succ y = 2`, `haveI ... := ...`,
+	// `match ... with | ...`, or `by obtain h := ...; exact P` never truncate the signature.
+	foundTerminator := false
+	fullDecl := false
+	i := startIdx
+	for i < len(tokens) {
+		tok := tokens[i]
+		if depth == 0 {
+			if fullDecl {
+				if inIdx, ok := matchScopedTermInPrefix(tokens, i); ok {
+					for j := i; j <= inIdx; j++ {
+						sigTokens = append(sigTokens, normalizeSigToken(tokens[j].text))
+					}
+					i = inIdx + 1
+					continue
+				}
+				if isTopLevelCommandStart(tokens, i) {
+					break
+				}
+			} else {
+				if (tok.kind == tokPunct && tok.text == ":=") ||
+					(tok.kind == tokIdent && !tok.isGuillemet && tok.text == "where") {
+					foundTerminator = true
+					i++ // consume terminator so outer loop scans proof body next
+					break
+				}
+				if isSignatureFallbackTrigger(tok) {
+					fullDecl = true
+					foundTerminator = true
+				}
+			}
+		}
+		if isOpenDelim(tok) {
+			depth++
+		} else if isCloseDelim(tok) {
+			if depth == 0 {
+				return "", i, fmt.Errorf("unmatched closing delimiter %q in %s %q signature at line %d", tok.text, kind, fullName, declLine)
+			}
+			depth--
+		}
+		sigTokens = append(sigTokens, normalizeSigToken(tok.text))
+		i++
+	}
+	if depth != 0 {
+		return "", i, fmt.Errorf("unbalanced delimiters in %s %q signature at line %d", kind, fullName, declLine)
+	}
+	if !foundTerminator {
+		return "", i, fmt.Errorf("unterminated %s %q signature starting at line %d", kind, fullName, declLine)
+	}
+	if len(sigTokens) == 0 {
+		return "", i, fmt.Errorf("empty signature for %s %q at line %d", kind, fullName, declLine)
+	}
+	return strings.Join(sigTokens, " "), i, nil
+}
+
+var signatureFallbackTriggerIdents = map[string]bool{
+	"let":         true,
+	"letI":        true,
+	"let_fun":     true,
+	"let_tmp":     true,
+	"let_delayed": true,
+	"have":        true,
+	"haveI":       true,
+	"match":       true,
+	"by":          true,
+}
+
+func isSignatureFallbackTrigger(tok lexToken) bool {
+	if tok.kind == tokPunct && tok.text == "|" {
+		return true
+	}
+	return tok.kind == tokIdent && !tok.isGuillemet && signatureFallbackTriggerIdents[tok.text]
+}
+
+// findScopedInToken checks whether tokens[idx] starts a depth-0 `open ... in`
+// or `set_option ... in` clause before any other top-level command boundary,
+// returning the index of the matching `in` token.
+func findScopedInToken(tokens []lexToken, idx int) (int, bool) {
+	if idx < 0 || idx >= len(tokens) {
+		return 0, false
+	}
+	head := tokens[idx]
+	if head.kind != tokIdent || head.isGuillemet || (head.text != "open" && head.text != "set_option") {
+		return 0, false
+	}
+	d := 0
+	for j := idx + 1; j < len(tokens); j++ {
+		t := tokens[j]
+		if d == 0 {
+			if t.kind == tokIdent && !t.isGuillemet && t.text == "in" {
+				return j, true
+			}
+			if j == idx+1 && head.text == "open" && t.kind == tokIdent && !t.isGuillemet && t.text == "scoped" {
+				continue
+			}
+			if isTopLevelCommandStart(tokens, j) {
+				return 0, false
+			}
+		}
+		if isOpenDelim(t) {
+			d++
+		} else if isCloseDelim(t) {
+			if d == 0 {
+				return 0, false
+			}
+			d--
+		}
+	}
+	return 0, false
+}
+
+// matchScopedTermInPrefix reports whether tokens[idx] begins a term-level
+// `open ... in` or `set_option ... in` prefix (not a top-level command prefix
+// before another declaration) and returns the index of the first `in` token.
+func matchScopedTermInPrefix(tokens []lexToken, idx int) (int, bool) {
+	firstIn, ok := findScopedInToken(tokens, idx)
+	if !ok {
+		return 0, false
+	}
+	curIn := firstIn
+	for {
+		next := curIn + 1
+		if next >= len(tokens) {
+			return 0, false
+		}
+		if !isTopLevelCommandStart(tokens, next) {
+			return firstIn, true
+		}
+		nextIn, chained := findScopedInToken(tokens, next)
+		if !chained {
+			return 0, false
+		}
+		curIn = nextIn
+	}
+}
+
+func normalizeSigToken(s string) string {
+	if !strings.ContainsAny(s, "\r\n\t") {
+		return s
+	}
+	r := strings.NewReplacer("\r\n", `\n`, "\n", `\n`, "\r", `\r`, "\t", `\t`)
+	return r.Replace(s)
+}
+
+// CompareSignatures compares base and head Lean 4 declarations for theorem-signature
+// anti-drift and unapproved axiom introduction. It flags deleted base theorems/lemmas,
+// modified theorem/lemma signatures, newly introduced axioms, and modified base axioms.
+// Adding new theorems/lemmas or editing proof bodies produces zero violations.
+func CompareSignatures(baseDecls, headDecls []Declaration) []DriftViolation {
+	baseTheorems := make(map[string][]Declaration)
+	headTheorems := make(map[string][]Declaration)
+	baseAxioms := make(map[string][]Declaration)
+	headAxioms := make(map[string][]Declaration)
+	nameSet := make(map[string]struct{})
+
+	for _, d := range baseDecls {
+		nameSet[d.FullName] = struct{}{}
+		if d.Kind == DeclAxiom {
+			baseAxioms[d.FullName] = append(baseAxioms[d.FullName], d)
+		} else {
+			baseTheorems[d.FullName] = append(baseTheorems[d.FullName], d)
+		}
+	}
+	for _, d := range headDecls {
+		nameSet[d.FullName] = struct{}{}
+		if d.Kind == DeclAxiom {
+			headAxioms[d.FullName] = append(headAxioms[d.FullName], d)
+		} else {
+			headTheorems[d.FullName] = append(headTheorems[d.FullName], d)
+		}
+	}
+
+	names := make([]string, 0, len(nameSet))
+	for name := range nameSet {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var violations []DriftViolation
+	for _, name := range names {
+		if len(baseTheorems[name]) > 0 {
+			violations = append(violations, compareTheoremGroup(name, baseTheorems[name], headTheorems[name])...)
+		}
+		if len(headAxioms[name]) > 0 {
+			violations = append(violations, compareAxiomGroup(name, baseAxioms[name], headAxioms[name])...)
+		}
+	}
+	return violations
+}
+
+func sortDeclSlice(in []Declaration) []Declaration {
+	out := slices.Clone(in)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].File != out[j].File {
+			return out[i].File < out[j].File
+		}
+		if out[i].Line != out[j].Line {
+			return out[i].Line < out[j].Line
+		}
+		if out[i].Kind != out[j].Kind {
+			return out[i].Kind < out[j].Kind
+		}
+		if out[i].Private != out[j].Private {
+			return !out[i].Private && out[j].Private
+		}
+		return out[i].SignatureNormalized < out[j].SignatureNormalized
+	})
+	return out
+}
+
+func matchExactSignatures(baseList, headList []Declaration) (unmatchedBase, unmatchedHead []Declaration) {
+	bSorted := sortDeclSlice(baseList)
+	hSorted := sortDeclSlice(headList)
+	bUsed := make([]bool, len(bSorted))
+	hUsed := make([]bool, len(hSorted))
+
+	// First pass: exact (File, Private, SignatureNormalized) match.
+	for bi, b := range bSorted {
+		for hi, h := range hSorted {
+			if hUsed[hi] {
+				continue
+			}
+			if b.File == h.File && b.Private == h.Private && b.SignatureNormalized == h.SignatureNormalized {
+				bUsed[bi] = true
+				hUsed[hi] = true
+				break
+			}
+		}
+	}
+	// Second pass: exact (Private, SignatureNormalized) match across files.
+	for bi, b := range bSorted {
+		if bUsed[bi] {
+			continue
+		}
+		for hi, h := range hSorted {
+			if hUsed[hi] {
+				continue
+			}
+			if b.Private == h.Private && b.SignatureNormalized == h.SignatureNormalized {
+				bUsed[bi] = true
+				hUsed[hi] = true
+				break
+			}
+		}
+	}
+
+	for bi, b := range bSorted {
+		if !bUsed[bi] {
+			unmatchedBase = append(unmatchedBase, b)
+		}
+	}
+	for hi, h := range hSorted {
+		if !hUsed[hi] {
+			unmatchedHead = append(unmatchedHead, h)
+		}
+	}
+	return unmatchedBase, unmatchedHead
+}
+
+func compareTheoremGroup(name string, baseList, headList []Declaration) []DriftViolation {
+	unmatchedBase, unmatchedHead := matchExactSignatures(baseList, headList)
+	if len(unmatchedBase) == 0 && len(unmatchedHead) == 0 {
+		return nil
+	}
+
+	hUsed := make([]bool, len(unmatchedHead))
+	var violations []DriftViolation
+	for _, b := range unmatchedBase {
+		pairIdx := -1
+		// Prefer pairing with an unmatched head declaration from the same file.
+		for hi, h := range unmatchedHead {
+			if !hUsed[hi] && h.File == b.File {
+				pairIdx = hi
+				break
+			}
+		}
+		if pairIdx < 0 {
+			for hi := range unmatchedHead {
+				if !hUsed[hi] {
+					pairIdx = hi
+					break
+				}
+			}
+		}
+		if pairIdx >= 0 {
+			h := unmatchedHead[pairIdx]
+			hUsed[pairIdx] = true
+			kind := "theorem_signature_changed"
+			detail := fmt.Sprintf("theorem %q signature changed from %q to %q", name, b.SignatureNormalized, h.SignatureNormalized)
+			if b.SignatureNormalized == h.SignatureNormalized && b.Private != h.Private {
+				kind = "theorem_visibility_changed"
+				detail = fmt.Sprintf("theorem %q visibility changed (private: %t -> %t)", name, b.Private, h.Private)
+			}
+			violations = append(violations, DriftViolation{
+				Kind:          kind,
+				Name:          name,
+				BaseFile:      b.File,
+				HeadFile:      h.File,
+				BaseSignature: b.SignatureNormalized,
+				HeadSignature: h.SignatureNormalized,
+				Detail:        detail,
+			})
+			continue
+		}
+		violations = append(violations, DriftViolation{
+			Kind:          "theorem_deleted",
+			Name:          name,
+			BaseFile:      b.File,
+			BaseSignature: b.SignatureNormalized,
+			Detail:        fmt.Sprintf("base theorem %q (%s) was deleted at head", name, b.File),
+		})
+	}
+	// Reject extra head declarations sharing a base theorem's qualified name so a
+	// decoy matching the base signature after a weakened copy can never pass.
+	baseSorted := sortDeclSlice(baseList)
+	for hi, h := range unmatchedHead {
+		if hUsed[hi] {
+			continue
+		}
+		var baseFile, baseSig string
+		if len(baseSorted) > 0 {
+			baseFile = baseSorted[0].File
+			baseSig = baseSorted[0].SignatureNormalized
+		}
+		violations = append(violations, DriftViolation{
+			Kind:          "duplicate_theorem_declaration",
+			Name:          name,
+			BaseFile:      baseFile,
+			HeadFile:      h.File,
+			BaseSignature: baseSig,
+			HeadSignature: h.SignatureNormalized,
+			Detail:        fmt.Sprintf("duplicate theorem %q declared in %s (%q) alongside base theorem", name, h.File, h.SignatureNormalized),
+		})
+	}
+	return violations
+}
+
+func compareAxiomGroup(name string, baseList, headList []Declaration) []DriftViolation {
+	unmatchedBase, unmatchedHead := matchExactSignatures(baseList, headList)
+	if len(unmatchedHead) == 0 {
+		return nil
+	}
+
+	bUsed := make([]bool, len(unmatchedBase))
+	var violations []DriftViolation
+	for _, h := range unmatchedHead {
+		pairIdx := -1
+		for bi, b := range unmatchedBase {
+			if !bUsed[bi] && b.File == h.File {
+				pairIdx = bi
+				break
+			}
+		}
+		if pairIdx < 0 {
+			for bi := range unmatchedBase {
+				if !bUsed[bi] {
+					pairIdx = bi
+					break
+				}
+			}
+		}
+		if pairIdx >= 0 {
+			b := unmatchedBase[pairIdx]
+			bUsed[pairIdx] = true
+			violations = append(violations, DriftViolation{
+				Kind:          "axiom_signature_changed",
+				Name:          name,
+				BaseFile:      b.File,
+				HeadFile:      h.File,
+				BaseSignature: b.SignatureNormalized,
+				HeadSignature: h.SignatureNormalized,
+				Detail:        fmt.Sprintf("axiom %q signature changed from %q to %q", name, b.SignatureNormalized, h.SignatureNormalized),
+			})
+			continue
+		}
+		violations = append(violations, DriftViolation{
+			Kind:          "unapproved_axiom_declared",
+			Name:          name,
+			HeadFile:      h.File,
+			HeadSignature: h.SignatureNormalized,
+			Detail:        fmt.Sprintf("new axiom %q declared in %s", name, h.File),
+		})
+	}
+	return violations
+}
+
+func buildDriftCounterexample(violations []DriftViolation) *model.Counterexample {
+	if len(violations) == 0 {
+		return nil
+	}
+	first := violations[0]
+	summary := first.Detail
+	if len(violations) > 1 {
+		summary = fmt.Sprintf("%s (+%d more drift violation(s))", first.Detail, len(violations)-1)
+	}
+	input := map[string]any{
+		"kind":            first.Kind,
+		"declaration":     first.Name,
+		"violation_count": len(violations),
+	}
+	if first.BaseFile != "" {
+		input["base_file"] = first.BaseFile
+	}
+	if first.HeadFile != "" {
+		input["head_file"] = first.HeadFile
+	}
+	baseRes := first.BaseSignature
+	if baseRes == "" {
+		baseRes = "<absent>"
+	}
+	headRes := first.HeadSignature
+	if headRes == "" {
+		headRes = "<deleted>"
+	}
+	return &model.Counterexample{
+		ObligationID:            AntiDriftObligationID,
+		Summary:                 summary,
+		Input:                   input,
+		BaseResult:              baseRes,
+		HeadResult:              headRes,
+		ReproducibleInEvaluator: true,
+	}
+}
+
+var forbiddenAnyDepthIdents = map[string]bool{
+	"run_cmd":      true,
+	"run_elab":     true,
+	"run_meta":     true,
+	"run_tac":      true,
+	"by_elab":      true,
+	"throwErrorAt": true,
+	"logInfoAt":    true,
+	"logWarningAt": true,
+	"logErrorAt":   true,
+}
+
+func splitCleanLeanSegments(name string) []string {
+	parts := strings.Split(name, ".")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p == "" {
+			continue
+		}
+		if strings.HasPrefix(p, "«") && strings.HasSuffix(p, "»") {
+			p = strings.TrimSuffix(strings.TrimPrefix(p, "«"), "»")
+		}
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func scanForbiddenTokens(relPath string, tokens []lexToken, lines []string) []ForbiddenConstruct {
+	var found []ForbiddenConstruct
+	record := func(lineNo int, tokText string) {
+		snippet := ""
+		if lineNo >= 1 && lineNo <= len(lines) {
+			snippet = strings.TrimSpace(lines[lineNo-1])
+		}
+		found = append(found, ForbiddenConstruct{
+			File:    relPath,
+			Line:    lineNo,
+			Token:   tokText,
+			Snippet: snippet,
+		})
+	}
+
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if tok.kind == tokPunct && tok.text == "#" {
+			if i+1 < len(tokens) && tokens[i+1].kind == tokIdent {
+				nextSegs := splitCleanLeanSegments(tokens[i+1].text)
+				if len(nextSegs) == 1 && (nextSegs[0] == "eval" || nextSegs[0] == "eval!" || nextSegs[0] == "exit") {
+					record(tok.line, "#"+nextSegs[0])
+					i++
+				}
+			}
+			continue
+		}
+		if tok.kind != tokIdent {
+			continue
+		}
+
+		// Flag `open` or `namespace` commands referencing Elab or Meta as any
+		// dot-split segment or standalone token (e.g. `open Lean Elab Tactic`,
+		// `open Lean Meta`, `open scoped Lean Elab`, `namespace Elab`).
+		precededByDot := i > 0 && tokens[i-1].kind == tokPunct && tokens[i-1].text == "."
+		if !tok.isGuillemet && !precededByDot && tok.text == "open" {
+			scanOpenForForbiddenNamespaces(tokens, i, record)
+		} else if !tok.isGuillemet && !precededByDot && tok.text == "namespace" {
+			scanNamespaceForForbidden(tokens, i, record)
+		}
+
+		segs := splitCleanLeanSegments(tok.text)
+		matchedSkipTC := false
+		for k := 0; k+1 < len(segs); k++ {
+			if segs[k] == "debug" && segs[k+1] == "skipKernelTC" {
+				record(tok.line, "debug.skipKernelTC")
+				matchedSkipTC = true
+			}
+			if segs[k] == "Lean" && (segs[k+1] == "Elab" || segs[k+1] == "Meta") {
+				record(tok.line, "Lean."+segs[k+1])
+			}
+		}
+		for _, seg := range segs {
+			if !matchedSkipTC && seg == "skipKernelTC" {
+				record(tok.line, "skipKernelTC")
+			}
+			if forbiddenAnyDepthIdents[seg] {
+				record(tok.line, seg)
+			}
+		}
+
+		// Handle dot-split identifiers with whitespace around '.' (e.g. `debug . skipKernelTC`,
+		// `Lean . Elab`, `Lean . Meta`).
+		if len(segs) > 0 && i+2 < len(tokens) &&
+			tokens[i+1].kind == tokPunct && tokens[i+1].text == "." &&
+			tokens[i+2].kind == tokIdent {
+			lastSeg := segs[len(segs)-1]
+			nextSegs := splitCleanLeanSegments(tokens[i+2].text)
+			if len(nextSegs) > 0 {
+				if lastSeg == "debug" && nextSegs[0] == "skipKernelTC" {
+					record(tok.line, "debug.skipKernelTC")
+					if len(nextSegs) == 1 {
+						i += 2
+					}
+					continue
+				}
+				if lastSeg == "Lean" && (nextSegs[0] == "Elab" || nextSegs[0] == "Meta") {
+					record(tok.line, "Lean."+nextSegs[0])
+					if len(nextSegs) == 1 {
+						i += 2
+					}
+				}
+			}
+		}
+	}
+	return found
+}
+
+func scanOpenForForbiddenNamespaces(tokens []lexToken, openIdx int, record func(lineNo int, tokText string)) {
+	d := 0
+	for j := openIdx + 1; j < len(tokens); j++ {
+		t := tokens[j]
+		if d == 0 {
+			if t.kind == tokIdent && !t.isGuillemet && t.text == "in" {
+				break
+			}
+			if j == openIdx+1 && t.kind == tokIdent && !t.isGuillemet && t.text == "scoped" {
+				continue
+			}
+			if isTopLevelCommandStart(tokens, j) {
+				break
+			}
+		}
+		if isOpenDelim(t) {
+			d++
+			continue
+		}
+		if isCloseDelim(t) {
+			if d == 0 {
+				break
+			}
+			d--
+			continue
+		}
+		if t.kind != tokIdent {
+			continue
+		}
+		for _, seg := range splitCleanLeanSegments(t.text) {
+			if seg == "Elab" || seg == "Meta" {
+				record(t.line, "open "+seg)
+			}
+		}
+	}
+}
+
+func scanNamespaceForForbidden(tokens []lexToken, nsIdx int, record func(lineNo int, tokText string)) {
+	j := nsIdx + 1
+	if j >= len(tokens) || tokens[j].kind != tokIdent || isTopLevelCommandStart(tokens, j) {
+		return
+	}
+	for j < len(tokens) && tokens[j].kind == tokIdent {
+		for _, seg := range splitCleanLeanSegments(tokens[j].text) {
+			if seg == "Elab" || seg == "Meta" {
+				record(tokens[j].line, "namespace "+seg)
+			}
+		}
+		if j+2 < len(tokens) && tokens[j+1].kind == tokPunct && tokens[j+1].text == "." && tokens[j+2].kind == tokIdent {
+			j += 2
+			continue
+		}
+		break
+	}
+}
+
+func validateLakefileBytes(relPath string, src []byte) error {
+	if int64(len(src)) > MaxLeanFileBytes {
+		return fmt.Errorf("lakefile %q exceeds max size of %d bytes", relPath, MaxLeanFileBytes)
+	}
+	if bytes.IndexByte(src, 0) >= 0 {
+		return fmt.Errorf("lakefile %q contains NUL byte", relPath)
+	}
+	if !utf8.Valid(src) {
+		return fmt.Errorf("lakefile %q contains invalid UTF-8", relPath)
+	}
+	return nil
+}
+
+func scanLakefileTOML(relPath string, src []byte) ([]ForbiddenConstruct, error) {
+	if err := validateLakefileBytes(relPath, src); err != nil {
+		return nil, err
+	}
+	origLines := splitSourceLines(src)
+	stripped, err := stripTOMLComments(relPath, strings.ReplaceAll(string(src), "\r\n", "\n"))
+	if err != nil {
+		return nil, err
+	}
+	found := scanLakefileEscapes(relPath, stripped, origLines, true)
+	found = append(found, scanLakefileLines(relPath, stripped, origLines)...)
+	return found, nil
+}
+
+func scanLakefileLean(relPath string, src []byte) ([]ForbiddenConstruct, error) {
+	if err := validateLakefileBytes(relPath, src); err != nil {
+		return nil, err
+	}
+	origLines := splitSourceLines(src)
+	stripped, err := stripLeanComments(relPath, strings.ReplaceAll(string(src), "\r\n", "\n"))
+	if err != nil {
+		return nil, err
+	}
+	found := scanLakefileEscapes(relPath, stripped, origLines, false)
+	found = append(found, scanLakefileLines(relPath, stripped, origLines)...)
+	return found, nil
+}
+
+// scanLakefileEscapes fails closed on any \u, \U, \x, or backslash line-continuation
+// escape inside quoted strings of a comment-stripped lakefile so denylisted flags
+// such as -Ddebug.skipKernelTC=true cannot be hidden via string escapes.
+func scanLakefileEscapes(relPath, stripped string, origLines []string, isTOML bool) []ForbiddenConstruct {
+	var found []ForbiddenConstruct
+	record := func(lineNo int, tok string) {
+		snippet := ""
+		if lineNo >= 1 && lineNo <= len(origLines) {
+			snippet = strings.TrimSpace(origLines[lineNo-1])
+		}
+		found = append(found, ForbiddenConstruct{
+			File:    relPath,
+			Line:    lineNo,
+			Token:   tok,
+			Snippet: snippet,
+		})
+	}
+
+	checkEscape := func(i, lineNo int) int {
+		if i+1 >= len(stripped) {
+			return i + 1
+		}
+		next := stripped[i+1]
+		switch next {
+		case '\\':
+			return i + 2
+		case 'u', 'U', 'x':
+			record(lineNo, `lakefile_escape:\`+string(next))
+			return i + 2
+		}
+		// Backslash followed by optional spaces/tabs and a newline is a line
+		// continuation in TOML multi-line basic strings and Lean strings.
+		k := i + 1
+		for k < len(stripped) && (stripped[k] == ' ' || stripped[k] == '\t') {
+			k++
+		}
+		if k < len(stripped) && stripped[k] == '\n' {
+			record(lineNo, "lakefile_line_continuation")
+			return i + 1
+		}
+		return i + 2
+	}
+
+	lineNo := 1
+	for i := 0; i < len(stripped); {
+		c := stripped[i]
+		if c == '\n' {
+			lineNo++
+			i++
+			continue
+		}
+		if isTOML {
+			// Skip TOML single-quoted literal strings (no backslash escape processing).
+			if c == '\'' && i+2 < len(stripped) && stripped[i+1] == '\'' && stripped[i+2] == '\'' {
+				i += 3
+				for i < len(stripped) {
+					if stripped[i] == '\'' {
+						qEnd, qCount := consumeTOMLMultilineQuoteRun(stripped, i, '\'')
+						if qCount > 5 {
+							record(lineNo, "lakefile_invalid_multiline_quotes")
+							i = qEnd
+							break
+						}
+						i = qEnd
+						if qCount >= 3 {
+							break
+						}
+						continue
+					}
+					if stripped[i] == '\n' {
+						lineNo++
+					}
+					i++
+				}
+				continue
+			}
+			if c == '\'' {
+				i++
+				for i < len(stripped) && stripped[i] != '\n' {
+					if stripped[i] == '\'' {
+						i++
+						break
+					}
+					i++
+				}
+				continue
+			}
+			// TOML multi-line basic string """...""".
+			if c == '"' && i+2 < len(stripped) && stripped[i+1] == '"' && stripped[i+2] == '"' {
+				i += 3
+				for i < len(stripped) {
+					if stripped[i] == '\\' {
+						i = checkEscape(i, lineNo)
+						continue
+					}
+					if stripped[i] == '"' {
+						qEnd, qCount := consumeTOMLMultilineQuoteRun(stripped, i, '"')
+						if qCount > 5 {
+							record(lineNo, "lakefile_invalid_multiline_quotes")
+							i = qEnd
+							break
+						}
+						i = qEnd
+						if qCount >= 3 {
+							break
+						}
+						continue
+					}
+					if stripped[i] == '\n' {
+						lineNo++
+					}
+					i++
+				}
+				continue
+			}
+			// TOML single-line basic string "...".
+			if c == '"' {
+				i++
+				for i < len(stripped) && stripped[i] != '\n' {
+					if stripped[i] == '\\' {
+						i = checkEscape(i, lineNo)
+						continue
+					}
+					if stripped[i] == '"' {
+						i++
+						break
+					}
+					i++
+				}
+				continue
+			}
+			i++
+			continue
+		}
+
+		// Lean raw string literal r"..." or r#"..."# (no backslash escape processing),
+		// recognized only at an identifier boundary so `bar"\"..."` stays a normal string.
+		if c == 'r' && !isPrecededByIdentContinue(stripped, i) {
+			hashes := 0
+			p := i + 1
+			for p < len(stripped) && stripped[p] == '#' {
+				hashes++
+				p++
+			}
+			if p < len(stripped) && stripped[p] == '"' {
+				i = p + 1
+				for i < len(stripped) {
+					if stripped[i] == '"' {
+						i++
+						matched := 0
+						for matched < hashes && i < len(stripped) && stripped[i] == '#' {
+							i++
+							matched++
+						}
+						if matched == hashes {
+							break
+						}
+						continue
+					}
+					if stripped[i] == '\n' {
+						lineNo++
+					}
+					i++
+				}
+				continue
+			}
+		}
+		// Lean string literal "..." (may span multiple lines).
+		if c == '"' {
+			i++
+			for i < len(stripped) {
+				if stripped[i] == '\\' {
+					i = checkEscape(i, lineNo)
+					continue
+				}
+				if stripped[i] == '"' {
+					i++
+					break
+				}
+				if stripped[i] == '\n' {
+					lineNo++
+				}
+				i++
+			}
+			continue
+		}
+		// Lean character literal '\x54' / '\u0054' or plain '"' / 'a' / '\'' / '\\'.
+		if c == '\'' && !isPrecededByIdentRune(stripped, i) {
+			if endIdx, ok := matchLeanCharLiteral(stripped, i); ok {
+				if stripped[i+1] == '\\' {
+					_ = checkEscape(i+1, lineNo)
+				}
+				i = endIdx
+				continue
+			}
+		}
+		i++
+	}
+	return found
+}
+
+func consumeTOMLMultilineQuoteRun(s string, i int, quote byte) (end int, count int) {
+	end = i
+	for end < len(s) && s[end] == quote {
+		end++
+	}
+	return end, end - i
+}
+
+func stripTOMLComments(relPath, src string) (string, error) {
+	var b strings.Builder
+	b.Grow(len(src))
+	line := 1
+	for i := 0; i < len(src); {
+		c := src[i]
+		if c == '#' {
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if c == '"' && i+2 < len(src) && src[i+1] == '"' && src[i+2] == '"' {
+			startLine := line
+			b.WriteString(`"""`)
+			i += 3
+			closed := false
+			for i < len(src) {
+				if src[i] == '\\' && i+1 < len(src) {
+					b.WriteByte(src[i])
+					b.WriteByte(src[i+1])
+					if src[i+1] == '\n' {
+						line++
+					}
+					i += 2
+					continue
+				}
+				if src[i] == '"' {
+					qEnd, qCount := consumeTOMLMultilineQuoteRun(src, i, '"')
+					if qCount > 5 {
+						return "", fmt.Errorf("too many consecutive quotes in multiline basic string in %q at line %d", relPath, line)
+					}
+					b.WriteString(src[i:qEnd])
+					i = qEnd
+					if qCount >= 3 {
+						closed = true
+						break
+					}
+					continue
+				}
+				if src[i] == '\n' {
+					line++
+				}
+				b.WriteByte(src[i])
+				i++
+			}
+			if !closed {
+				return "", fmt.Errorf("unterminated multiline basic string in %q starting at line %d", relPath, startLine)
+			}
+			continue
+		}
+		if c == '\'' && i+2 < len(src) && src[i+1] == '\'' && src[i+2] == '\'' {
+			startLine := line
+			b.WriteString(`'''`)
+			i += 3
+			closed := false
+			for i < len(src) {
+				if src[i] == '\'' {
+					qEnd, qCount := consumeTOMLMultilineQuoteRun(src, i, '\'')
+					if qCount > 5 {
+						return "", fmt.Errorf("too many consecutive quotes in multiline literal string in %q at line %d", relPath, line)
+					}
+					b.WriteString(src[i:qEnd])
+					i = qEnd
+					if qCount >= 3 {
+						closed = true
+						break
+					}
+					continue
+				}
+				if src[i] == '\n' {
+					line++
+				}
+				b.WriteByte(src[i])
+				i++
+			}
+			if !closed {
+				return "", fmt.Errorf("unterminated multiline literal string in %q starting at line %d", relPath, startLine)
+			}
+			continue
+		}
+		if c == '"' {
+			startLine := line
+			b.WriteByte(c)
+			i++
+			closed := false
+			for i < len(src) && src[i] != '\n' {
+				if src[i] == '\\' && i+1 < len(src) && src[i+1] != '\n' {
+					b.WriteByte(src[i])
+					b.WriteByte(src[i+1])
+					i += 2
+					continue
+				}
+				b.WriteByte(src[i])
+				if src[i] == '"' {
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return "", fmt.Errorf("unterminated basic string in %q at line %d", relPath, startLine)
+			}
+			continue
+		}
+		if c == '\'' {
+			startLine := line
+			b.WriteByte(c)
+			i++
+			closed := false
+			for i < len(src) && src[i] != '\n' {
+				b.WriteByte(src[i])
+				if src[i] == '\'' {
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return "", fmt.Errorf("unterminated literal string in %q at line %d", relPath, startLine)
+			}
+			continue
+		}
+		if c == '\n' {
+			line++
+		}
+		b.WriteByte(c)
+		i++
+	}
+	return b.String(), nil
+}
+
+func stripLeanComments(relPath, src string) (string, error) {
+	var b strings.Builder
+	b.Grow(len(src))
+	line := 1
+	for i := 0; i < len(src); {
+		c := src[i]
+		// Line comment: -- ... \n
+		if c == '-' && i+1 < len(src) && src[i+1] == '-' {
+			i += 2
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// Nested block comment: /- ... -/ (including 3-byte /-- and /-! openers).
+		if c == '/' && i+1 < len(src) && src[i+1] == '-' {
+			startLine := line
+			i += 2
+			if i < len(src) && (src[i] == '-' || src[i] == '!') {
+				i++
+			}
+			depth := 1
+			for i < len(src) && depth > 0 {
+				if src[i] == '/' && i+1 < len(src) && src[i+1] == '-' {
+					depth++
+					i += 2
+					continue
+				}
+				if src[i] == '-' && i+1 < len(src) && src[i+1] == '/' {
+					depth--
+					i += 2
+					continue
+				}
+				if src[i] == '\n' {
+					b.WriteByte('\n')
+					line++
+				}
+				i++
+			}
+			if depth > 0 {
+				return "", fmt.Errorf("unterminated block comment in %q starting at line %d", relPath, startLine)
+			}
+			// Preserve a token separator so `id/- -/'"'` does not fuse into `id'"'`.
+			b.WriteByte(' ')
+			continue
+		}
+		// Raw string literal: r"..." or r#"..."# (only at identifier boundary so
+		// `bar"\"..."` is scanned as an identifier followed by a normal string).
+		if c == 'r' && !isPrecededByIdentContinue(src, i) {
+			hashes := 0
+			p := i + 1
+			for p < len(src) && src[p] == '#' {
+				hashes++
+				p++
+			}
+			if p < len(src) && src[p] == '"' {
+				startLine := line
+				b.WriteString(src[i : p+1])
+				i = p + 1
+				closed := false
+				for i < len(src) {
+					if src[i] == '"' {
+						b.WriteByte('"')
+						i++
+						matched := 0
+						for matched < hashes && i < len(src) && src[i] == '#' {
+							b.WriteByte('#')
+							i++
+							matched++
+						}
+						if matched == hashes {
+							closed = true
+							break
+						}
+						continue
+					}
+					if src[i] == '\n' {
+						line++
+					}
+					b.WriteByte(src[i])
+					i++
+				}
+				if !closed {
+					return "", fmt.Errorf("unterminated raw string literal in %q starting at line %d", relPath, startLine)
+				}
+				continue
+			}
+		}
+		// Character literal (e.g. '"', '\\', '\'', '\n', '\x..', '\u....'),
+		// only when not preceded by an identifier character so suffixes like foo'
+		// are never treated as char literals.
+		if c == '\'' && !isPrecededByIdentRune(src, i) {
+			if endIdx, ok := matchLeanCharLiteral(src, i); ok {
+				b.WriteString(src[i:endIdx])
+				i = endIdx
+				continue
+			}
+		}
+		// Regular string literal (keep contents so "-Ddebug.skipKernelTC=true" is scanned).
+		if c == '"' {
+			startLine := line
+			b.WriteByte(c)
+			i++
+			closed := false
+			for i < len(src) {
+				if src[i] == '\\' && i+1 < len(src) {
+					b.WriteByte(src[i])
+					b.WriteByte(src[i+1])
+					if src[i+1] == '\n' {
+						line++
+					}
+					i += 2
+					continue
+				}
+				if src[i] == '\n' {
+					line++
+				}
+				b.WriteByte(src[i])
+				if src[i] == '"' {
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return "", fmt.Errorf("unterminated string literal in %q starting at line %d", relPath, startLine)
+			}
+			continue
+		}
+		if c == '\n' {
+			line++
+		}
+		b.WriteByte(c)
+		i++
+	}
+	return b.String(), nil
+}
+
+func scanLakefileLines(relPath, stripped string, origLines []string) []ForbiddenConstruct {
+	var found []ForbiddenConstruct
+	lines := strings.Split(stripped, "\n")
+	for idx, line := range lines {
+		lineNo := idx + 1
+		snippet := ""
+		if idx < len(origLines) {
+			snippet = strings.TrimSpace(origLines[idx])
+		}
+		record := func(tok string) {
+			found = append(found, ForbiddenConstruct{
+				File:    relPath,
+				Line:    lineNo,
+				Token:   tok,
+				Snippet: snippet,
+			})
+		}
+
+		if strings.Contains(line, "debug.skipKernelTC") {
+			record("debug.skipKernelTC")
+		} else if strings.Contains(line, "skipKernelTC") {
+			record("skipKernelTC")
+		}
+		if containsHashEval(line) {
+			record("#eval")
+		}
+		for _, kw := range []string{"run_cmd", "elab", "macro"} {
+			if containsASCIIWord(line, kw) {
+				record(kw)
+			}
+		}
+	}
+	return found
+}
+
+func containsHashEval(line string) bool {
+	for i := 0; i < len(line); i++ {
+		if line[i] != '#' {
+			continue
+		}
+		j := i + 1
+		for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
+			j++
+		}
+		if strings.HasPrefix(line[j:], "eval") {
+			after := j + len("eval")
+			if after < len(line) && line[after] == '!' {
+				after++
+			}
+			if after >= len(line) || !isASCIIWordByte(line[after]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func containsASCIIWord(line, word string) bool {
+	if word == "" {
+		return false
+	}
+	start := 0
+	for start <= len(line)-len(word) {
+		rel := strings.Index(line[start:], word)
+		if rel < 0 {
+			return false
+		}
+		idx := start + rel
+		end := idx + len(word)
+		leftOK := idx == 0 || !isASCIIWordByte(line[idx-1])
+		rightOK := end == len(line) || !isASCIIWordByte(line[end])
+		if leftOK && rightOK {
+			return true
+		}
+		start = idx + 1
+	}
+	return false
+}
+
+func isASCIIWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}

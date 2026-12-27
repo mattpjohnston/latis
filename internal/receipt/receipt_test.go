@@ -419,6 +419,8 @@ func TestReadConfinedFile(t *testing.T) {
 		{name: "dot_rel", root: rootDir, rel: ".", maxBytes: 1024},
 		{name: "nul_in_rel", root: rootDir, rel: ".latis/required\x00.json", maxBytes: 1024},
 		{name: "absolute_path", root: rootDir, rel: validFile, maxBytes: 1024},
+		{name: "leading_space_absolute_path", root: rootDir, rel: " /etc/passwd", maxBytes: 1024},
+		{name: "trailing_space_rel_path", root: rootDir, rel: ".latis/required-checks.json ", maxBytes: 1024},
 		{name: "windows_drive_relative_upper", root: rootDir, rel: "C:required-checks.json", maxBytes: 1024},
 		{name: "windows_drive_relative_lower", root: rootDir, rel: "c:.latis/required-checks.json", maxBytes: 1024},
 		{name: "backslash_path", root: rootDir, rel: `.latis\required-checks.json`, maxBytes: 1024},
@@ -1792,4 +1794,324 @@ func TestEvaluateScopeCompletenessDisambiguatedMultiCommandChecks(t *testing.T) 
 	if st, _ := receipt.EvaluateScopeCompleteness(rMissing, manifest); st != receipt.ScopeNarrowed {
 		t.Fatalf("expected ScopeNarrowed when no build-test check exists, got %q", st)
 	}
+}
+
+func TestProofConfigInvariantsAndBackwardsCompat(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil proof_config omits key and preserves v1 canonical JSON", func(t *testing.T) {
+		t.Parallel()
+		r := makeValidSealedReceipt(t)
+		canonical, err := receipt.CanonicalJSON(r)
+		if err != nil {
+			t.Fatalf("CanonicalJSON: %v", err)
+		}
+		if strings.Contains(string(canonical), "proof_config") {
+			t.Fatalf("expected proof_config omitted when nil, got %s", canonical)
+		}
+	})
+
+	t.Run("normalizes and seals valid proof_config deterministically", func(t *testing.T) {
+		t.Parallel()
+		r1 := makeValidSealedReceipt(t)
+		r1.ProofConfig = &receipt.ProofConfig{
+			LRATCNFPath:         "proofs/php.cnf",
+			LRATProofPath:       "proofs/php.lrat",
+			LRATObligationID:    "sat.lrat.php.unsat",
+			LeanDir:             ".",
+			LeanApprovedAxioms:  []string{"Quot.sound", "propext", "Classical.choice", "propext"},
+			SSHDSemanticDiff:    true,
+			SSHDConfigs:         []string{"ssh/b_sshd_config", "ssh/a_sshd_config", "ssh/a_sshd_config"},
+			SSHDMatchContext:    "user=root,host=localhost,addr=127.0.0.1",
+			SSHDStrictAlgSubset: true,
+		}
+		if err := receipt.NormalizeAndSeal(r1); err != nil {
+			t.Fatalf("NormalizeAndSeal r1: %v", err)
+		}
+		if !slices.Equal(r1.ProofConfig.LeanApprovedAxioms, []string{"Classical.choice", "Quot.sound", "propext"}) {
+			t.Fatalf("LeanApprovedAxioms not normalized: %v", r1.ProofConfig.LeanApprovedAxioms)
+		}
+		if !slices.Equal(r1.ProofConfig.SSHDConfigs, []string{"ssh/a_sshd_config", "ssh/b_sshd_config"}) {
+			t.Fatalf("SSHDConfigs not normalized: %v", r1.ProofConfig.SSHDConfigs)
+		}
+
+		encoded, err := json.Marshal(r1)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		parsed, err := receipt.ParseReceipt(encoded)
+		if err != nil {
+			t.Fatalf("ParseReceipt: %v", err)
+		}
+		if st, reasons := receipt.VerifyIntegrity(parsed); st != receipt.IntegrityValid {
+			t.Fatalf("VerifyIntegrity failed: %s (%v)", st, reasons)
+		}
+
+		// External LRAT paths are allowed when LRATExternal is true.
+		rExt := makeValidSealedReceipt(t)
+		rExt.ProofConfig = &receipt.ProofConfig{
+			LRATCNFPath:   "/tmp/external/php.cnf",
+			LRATProofPath: "/tmp/external/php.lrat",
+			LRATExternal:  true,
+		}
+		if err := receipt.NormalizeAndSeal(rExt); err != nil {
+			t.Fatalf("NormalizeAndSeal external LRAT: %v", err)
+		}
+	})
+
+	t.Run("rejects invalid proof_config paths and unpaired LRAT", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name string
+			cfg  receipt.ProofConfig
+		}{
+			{
+				name: "unpaired_cnf_only",
+				cfg:  receipt.ProofConfig{LRATCNFPath: "proofs/a.cnf"},
+			},
+			{
+				name: "unpaired_proof_only",
+				cfg:  receipt.ProofConfig{LRATProofPath: "proofs/a.lrat"},
+			},
+			{
+				name: "external_without_paths",
+				cfg:  receipt.ProofConfig{LRATExternal: true},
+			},
+			{
+				name: "committed_cnf_parent_traversal",
+				cfg:  receipt.ProofConfig{LRATCNFPath: "../a.cnf", LRATProofPath: "proofs/a.lrat"},
+			},
+			{
+				name: "committed_proof_absolute",
+				cfg:  receipt.ProofConfig{LRATCNFPath: "proofs/a.cnf", LRATProofPath: "/etc/passwd"},
+			},
+			{
+				name: "external_cnf_nul_byte",
+				cfg:  receipt.ProofConfig{LRATCNFPath: "/tmp/a\x00.cnf", LRATProofPath: "/tmp/a.lrat", LRATExternal: true},
+			},
+			{
+				name: "lrat_obligation_id_spoofs_lean4",
+				cfg:  receipt.ProofConfig{LRATCNFPath: "proofs/a.cnf", LRATProofPath: "proofs/a.lrat", LRATObligationID: "lean4.lake_build"},
+			},
+			{
+				name: "lrat_obligation_id_spoofs_sshd",
+				cfg:  receipt.ProofConfig{LRATCNFPath: "proofs/a.cnf", LRATProofPath: "proofs/a.lrat", LRATObligationID: "sshd.effective_config.non_regression"},
+			},
+			{
+				name: "lrat_obligation_id_spoofs_agent_policy",
+				cfg:  receipt.ProofConfig{LRATCNFPath: "proofs/a.cnf", LRATProofPath: "proofs/a.lrat", LRATObligationID: "agent.policy.non_expansion"},
+			},
+			{
+				name: "lrat_obligation_id_empty_suffix",
+				cfg:  receipt.ProofConfig{LRATCNFPath: "proofs/a.cnf", LRATProofPath: "proofs/a.lrat", LRATObligationID: "sat.lrat."},
+			},
+			{
+				name: "lrat_obligation_id_outside_sat_lrat_namespace",
+				cfg:  receipt.ProofConfig{LRATCNFPath: "proofs/a.cnf", LRATProofPath: "proofs/a.lrat", LRATObligationID: "sat.other.unsat"},
+			},
+			{
+				name: "lean_dir_parent_traversal",
+				cfg:  receipt.ProofConfig{LeanDir: "../formal"},
+			},
+			{
+				name: "lean_dir_absolute",
+				cfg:  receipt.ProofConfig{LeanDir: "/opt/lean"},
+			},
+			{
+				name: "lean_dir_whitespace",
+				cfg:  receipt.ProofConfig{LeanDir: "   "},
+			},
+			{
+				name: "lean_axiom_empty",
+				cfg:  receipt.ProofConfig{LeanDir: "formal", LeanApprovedAxioms: []string{"propext", "  "}},
+			},
+			{
+				name: "lean_axiom_sorry_ax_forbidden",
+				cfg:  receipt.ProofConfig{LeanDir: "formal", LeanApprovedAxioms: []string{"propext", "sorryAx"}},
+			},
+			{
+				name: "lean_axiom_root_sorry_ax_forbidden",
+				cfg:  receipt.ProofConfig{LeanDir: "formal", LeanApprovedAxioms: []string{"_root_.sorryAx"}},
+			},
+			{
+				name: "sshd_config_traversal",
+				cfg:  receipt.ProofConfig{SSHDSemanticDiff: true, SSHDConfigs: []string{"../sshd_config"}},
+			},
+			{
+				name: "sshd_config_absolute",
+				cfg:  receipt.ProofConfig{SSHDSemanticDiff: true, SSHDConfigs: []string{"/etc/ssh/sshd_config"}},
+			},
+			{
+				name: "sshd_match_context_nul",
+				cfg:  receipt.ProofConfig{SSHDSemanticDiff: true, SSHDMatchContext: "user=root\x00"},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				r := makeValidSealedReceipt(t)
+				cfgCopy := tc.cfg
+				r.ProofConfig = &cfgCopy
+				if err := r.ValidateInvariants(); err == nil {
+					t.Errorf("ValidateInvariants(%s) unexpectedly succeeded", tc.name)
+				}
+			})
+		}
+	})
+}
+
+func TestProofObligationEvidenceKindsAcceptanceAndScope(t *testing.T) {
+	t.Parallel()
+
+	for _, kind := range []model.EvidenceKind{
+		model.EvidenceCheckedProofCertificate,
+		model.EvidenceReplayableObligation,
+	} {
+		t.Run("accepts_"+string(kind), func(t *testing.T) {
+			t.Parallel()
+			in := makePassingAcceptanceInput(t)
+			in.Receipt.Obligations = []receipt.ObligationEntry{
+				{
+					ID:              "proof.obligation." + string(kind),
+					Version:         1,
+					ProvenanceClass: model.ProvenanceIndependentlyVerified,
+					Method:          model.MethodSATSMT,
+					Outcome:         model.OutcomeProven,
+					Engine:          receipt.ObligationEngine{Name: "latis-lrat", Version: "0.1.0"},
+					Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+					Evidence:        receipt.ObligationEvidence{Kind: kind, Digest: "sha256:" + strings.Repeat("c", 64)},
+				},
+			}
+			if err := receipt.NormalizeAndSeal(in.Receipt); err != nil {
+				t.Fatalf("NormalizeAndSeal: %v", err)
+			}
+
+			manifest := &receipt.RequiredManifest{
+				Schema:              receipt.ManifestSchemaVersion,
+				RequiredObligations: []string{"proof.obligation." + string(kind)},
+			}
+			scopeSt, scopeReasons := receipt.EvaluateScopeCompleteness(in.Receipt, manifest)
+			if scopeSt != receipt.ScopeComplete || len(scopeReasons) != 0 {
+				t.Fatalf("EvaluateScopeCompleteness = (%q, %v), want complete", scopeSt, scopeReasons)
+			}
+
+			res := receipt.EvaluateAcceptance(in)
+			if !res.ChangeAccepted {
+				t.Fatalf("EvaluateAcceptance rejected %s obligation: %+v", kind, res)
+			}
+
+			// Incomplete coverage must fail both scope completeness and acceptance.
+			in.Receipt.Obligations[0].Coverage.CompleteForScope = false
+			if err := receipt.NormalizeAndSeal(in.Receipt); err != nil {
+				t.Fatalf("NormalizeAndSeal incomplete: %v", err)
+			}
+			if st, _ := receipt.EvaluateScopeCompleteness(in.Receipt, manifest); st != receipt.ScopeNarrowed {
+				t.Fatalf("expected ScopeNarrowed for incomplete %s obligation, got %q", kind, st)
+			}
+			if resInc := receipt.EvaluateAcceptance(in); resInc.ChangeAccepted {
+				t.Fatalf("expected rejection for incomplete %s obligation", kind)
+			}
+		})
+	}
+
+	t.Run("rejects_spoofed_builtin_obligation_engine_or_scope", func(t *testing.T) {
+		t.Parallel()
+		spoofCases := []struct {
+			name string
+			ob   receipt.ObligationEntry
+		}{
+			{
+				name: "lrat_spoofing_lean4_lake_build",
+				ob: receipt.ObligationEntry{
+					ID:              "lean4.lake_build",
+					ProvenanceClass: model.ProvenanceIndependentlyVerified,
+					Method:          model.MethodSATSMT,
+					Outcome:         model.OutcomeProven,
+					Scope:           "dimacs-cnf+lrat/v1",
+					Engine:          receipt.ObligationEngine{Name: "latis-lrat"},
+					Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+					Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceCheckedProofCertificate},
+				},
+			},
+			{
+				name: "lrat_spoofing_agent_policy",
+				ob: receipt.ObligationEntry{
+					ID:              "agent.policy.non_expansion",
+					ProvenanceClass: model.ProvenanceIndependentlyVerified,
+					Method:          model.MethodSATSMT,
+					Outcome:         model.OutcomeProven,
+					Scope:           "dimacs-cnf+lrat/v1",
+					Engine:          receipt.ObligationEngine{Name: "latis-lrat"},
+					Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+					Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceCheckedProofCertificate},
+				},
+			},
+			{
+				name: "lrat_spoofing_sshd_diff",
+				ob: receipt.ObligationEntry{
+					ID:              "sshd.effective_config.non_regression:ssh/sshd_config",
+					ProvenanceClass: model.ProvenanceIndependentlyVerified,
+					Method:          model.MethodSATSMT,
+					Outcome:         model.OutcomeProven,
+					Scope:           "dimacs-cnf+lrat/v1",
+					Engine:          receipt.ObligationEngine{Name: "latis-lrat"},
+					Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+					Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceCheckedProofCertificate},
+				},
+			},
+			{
+				name: "sat_lrat_with_wrong_evidence_kind",
+				ob: receipt.ObligationEntry{
+					ID:              "sat.lrat.unsat",
+					ProvenanceClass: model.ProvenanceIndependentlyVerified,
+					Method:          model.MethodSATSMT,
+					Outcome:         model.OutcomeProven,
+					Scope:           "dimacs-cnf+lrat/v1",
+					Engine:          receipt.ObligationEngine{Name: "latis-lrat"},
+					Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+					Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceSolverResult},
+				},
+			},
+		}
+		for _, tc := range spoofCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				in := makePassingAcceptanceInput(t)
+				in.Receipt.Obligations = []receipt.ObligationEntry{tc.ob}
+				if err := receipt.NormalizeAndSeal(in.Receipt); err != nil {
+					t.Fatalf("NormalizeAndSeal: %v", err)
+				}
+				manifest := &receipt.RequiredManifest{
+					Schema:              receipt.ManifestSchemaVersion,
+					RequiredObligations: []string{tc.ob.ID},
+				}
+				if st, _ := receipt.EvaluateScopeCompleteness(in.Receipt, manifest); st != receipt.ScopeNarrowed {
+					t.Fatalf("expected ScopeNarrowed for spoofed obligation %s, got %q", tc.name, st)
+				}
+				if res := receipt.EvaluateAcceptance(in); res.ChangeAccepted {
+					t.Fatalf("expected EvaluateAcceptance to reject spoofed obligation %s", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects_external_lrat_in_evaluate_acceptance_even_with_allow_env_skip", func(t *testing.T) {
+		t.Parallel()
+		in := makePassingAcceptanceInput(t)
+		in.AllowEnvironmentalSkip = true
+		in.Replay = receipt.ReplayEnvironmentalSkipped
+		in.Receipt.ProofConfig = &receipt.ProofConfig{
+			LRATCNFPath:   "/tmp/external/php.cnf",
+			LRATProofPath: "/tmp/external/php.lrat",
+			LRATExternal:  true,
+		}
+		if err := receipt.NormalizeAndSeal(in.Receipt); err != nil {
+			t.Fatalf("NormalizeAndSeal: %v", err)
+		}
+		res := receipt.EvaluateAcceptance(in)
+		if res.ChangeAccepted {
+			t.Fatalf("expected EvaluateAcceptance to reject LRATExternal=true, got %+v", res)
+		}
+	})
 }

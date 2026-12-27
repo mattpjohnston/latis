@@ -23,26 +23,98 @@ func isSSHConfigPath(relPath string) bool {
 		strings.Contains(lower, "/ssh_config.d/")
 }
 
+// SplitSSHKeyword extracts the leading directive keyword from an OpenSSH
+// sshd_config line, matching OpenSSH's servconf.c/strdelim tokenizer: servconf.c
+// strips leading whitespace before calling strdelim, then scans unquoted text up
+// to whitespace, '=', or '"', joins an inline double-quoted segment
+// (`"Match" ...`, `M"atch" ...`, `I"nclude"/path`), stops at the closing quote,
+// retries at most once when the first token is empty (`""` or a leading `=`,
+// matching servconf.c's `if (*arg == '\0') arg = strdelim(&cp)`), and fails closed
+// on unclosed quotes.
+//
+// Client ssh_config (readconf.c) differs when a line has leading whitespace:
+// readconf.c does not trim leading whitespace first, so leading whitespace (plus
+// at most one following '=') consumes the single empty-token retry and causes
+// indented `""Keyword` lines to be ignored. Use splitSSHKeyword with isClient=true
+// for client configs.
+func SplitSSHKeyword(s string) (keyword, rest string, quoted bool, ok bool) {
+	return splitSSHKeyword(s, false)
+}
+
+func splitSSHKeyword(s string, isClient bool) (keyword, rest string, quoted bool, ok bool) {
+	retried := false
+	if isClient && len(s) > 0 && isSSHWhitespace(s[0]) {
+		// In OpenSSH readconf.c, the initial strdelim(&s) call sees leading
+		// whitespace, skips it plus at most one following '=' and trailing
+		// whitespace, and returns an empty token — consuming readconf.c's single
+		// empty-token retry before parsing the next token.
+		s = strings.TrimLeftFunc(s, isSSHWhitespaceRune)
+		if len(s) > 0 && s[0] == '=' {
+			s = strings.TrimLeftFunc(s[1:], isSSHWhitespaceRune)
+		}
+		retried = true
+	}
+	for {
+		s = strings.TrimLeftFunc(s, isSSHWhitespaceRune)
+		if s == "" || s[0] == '#' {
+			return "", "", false, false
+		}
+		if s[0] == '=' {
+			if retried {
+				return "", "", false, false
+			}
+			retried = true
+			s = s[1:]
+			continue
+		}
+		i := 0
+		for i < len(s) && !isSSHWhitespace(s[i]) && s[i] != '=' && s[i] != '"' {
+			i++
+		}
+		if i == len(s) || isSSHWhitespace(s[i]) || s[i] == '=' {
+			if i == 0 {
+				return "", "", false, false
+			}
+			return s[:i], s[i:], false, true
+		}
+		// Hit '"' at index i: OpenSSH strdelim strips the opening quote, consumes
+		// through the matching closing quote, and terminates the token there.
+		prefix := s[:i]
+		closeRel := strings.IndexByte(s[i+1:], '"')
+		if closeRel < 0 {
+			return "", "", true, false
+		}
+		kw := prefix + s[i+1:i+1+closeRel]
+		rest = s[i+1+closeRel+1:]
+		if kw == "" {
+			if retried {
+				return "", "", false, false
+			}
+			retried = true
+			s = rest
+			continue
+		}
+		return kw, rest, true, true
+	}
+}
+
 // isSSHIncludeLine reports whether line begins with the OpenSSH Include keyword
-// (case-insensitive) as a standalone directive token, BEFORE '#' comment stripping,
-// so malformed forms like `Include # /etc/...`, `Include =`, or bare `Include`
-// are never silently skipped or copied verbatim into materialized configs.
-func isSSHIncludeLine(line string) bool {
-	s := strings.TrimLeftFunc(line, func(r rune) bool {
-		return r == ' ' || r == '\t' || r == '\r' || r == '\n'
-	})
-	if len(s) < len("include") || !strings.EqualFold(s[:len("include")], "include") {
-		return false
-	}
-	if len(s) == len("include") {
-		return true
-	}
-	next := s[len("include")]
-	return isSSHWhitespace(next) || next == '='
+// (case-insensitive, unquoted or double-quoted) as a standalone directive token,
+// BEFORE '#' comment stripping, so malformed forms like `Include # /etc/...`,
+// `Include =`, or bare `Include` are never silently skipped or copied verbatim
+// into materialized configs.
+func isSSHIncludeLine(line string, isClient bool) bool {
+	s := strings.TrimRightFunc(line, isSSHWhitespaceRune)
+	kw, _, _, ok := splitSSHKeyword(s, isClient)
+	return ok && strings.EqualFold(kw, "include")
 }
 
 func isSSHWhitespace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+func isSSHWhitespaceRune(r rune) bool {
+	return r == ' ' || r == '\t' || r == '\r' || r == '\n'
 }
 
 // hasSSHControlChar reports whether line contains any ASCII control byte other than tab
@@ -58,26 +130,16 @@ func hasSSHControlChar(line string) bool {
 	return false
 }
 
-// parseSSHDirective parses an OpenSSH config line according to sshd_config(5) and
-// OpenSSH's WHITESPACE (" \t\r\n") tokenizer: keywords are case-insensitive and
+// parseSSHDirective parses an OpenSSH config line according to sshd_config(5)/ssh_config(5)
+// and OpenSSH's WHITESPACE (" \t\r\n") tokenizer: keywords are case-insensitive and
 // separated from arguments by whitespace (including CR) or optional whitespace around '='.
-func parseSSHDirective(line string) (keyword, value string, ok bool) {
-	s := strings.TrimFunc(line, func(r rune) bool {
-		return r == ' ' || r == '\t' || r == '\r' || r == '\n'
-	})
-	if s == "" || strings.HasPrefix(s, "#") {
+func parseSSHDirective(line string, isClient bool) (keyword, value string, ok bool) {
+	s := strings.TrimRightFunc(line, isSSHWhitespaceRune)
+	kw, rest, quoted, kwOK := splitSSHKeyword(s, isClient)
+	if !kwOK || rest == "" {
 		return "", "", false
 	}
-
-	i := 0
-	for i < len(s) && !isSSHWhitespace(s[i]) && s[i] != '=' {
-		i++
-	}
-	if i == 0 || i >= len(s) {
-		return "", "", false
-	}
-	keyword = strings.ToLower(s[:i])
-	rest := s[i:]
+	keyword = strings.ToLower(kw)
 
 	j := 0
 	for j < len(rest) && isSSHWhitespace(rest[j]) {
@@ -88,7 +150,7 @@ func parseSSHDirective(line string) (keyword, value string, ok bool) {
 		for j < len(rest) && isSSHWhitespace(rest[j]) {
 			j++
 		}
-	} else if j == 0 {
+	} else if j == 0 && !quoted {
 		return "", "", false
 	}
 	if j >= len(rest) {
@@ -145,15 +207,12 @@ type sshEvalState struct {
 // isUnconditionalHostWildcard reports whether an OpenSSH `Host ...` line matches
 // all hosts unconditionally (e.g. `Host *`). Any specific pattern or negation
 // (such as `Host * !legacy.example.com` or `Host bastion`) returns false.
-func isUnconditionalHostWildcard(line string) bool {
-	s := strings.TrimFunc(line, func(r rune) bool {
-		return r == ' ' || r == '\t' || r == '\r' || r == '\n'
-	})
-	i := 0
-	for i < len(s) && !isSSHWhitespace(s[i]) && s[i] != '=' {
-		i++
+func isUnconditionalHostWildcard(line string, isClient bool) bool {
+	s := strings.TrimRightFunc(line, isSSHWhitespaceRune)
+	_, rest, _, ok := splitSSHKeyword(s, isClient)
+	if !ok {
+		return false
 	}
-	rest := s[i:]
 	j := 0
 	for j < len(rest) && isSSHWhitespace(rest[j]) {
 		j++
@@ -224,13 +283,14 @@ func evalSSHDirectives(
 	onInclude func(lineIdx int, inMatchBlock, inScopedHostBlock bool),
 ) {
 	isTest := isTestPath(relPath)
+	isClient := !isServerConfig
 	inMatchBlock := parentInMatch
 	inScopedHostBlock := parentScopedHost
 
 	for idx, line := range lines {
 		lineNo := idx + 1
 		lineHasCtrl := hasSSHControlChar(line)
-		if isSSHIncludeLine(line) {
+		if isSSHIncludeLine(line, isClient) {
 			if lineHasCtrl {
 				fp.SSH.HasControlChar = true
 			}
@@ -239,7 +299,7 @@ func evalSSHDirectives(
 			}
 			continue
 		}
-		kw, val, ok := parseSSHDirective(line)
+		kw, val, ok := parseSSHDirective(line, isClient)
 		if !ok {
 			if lineHasCtrl && strings.TrimSpace(line) != "" && !strings.HasPrefix(strings.TrimSpace(line), "#") {
 				fp.SSH.HasControlChar = true
@@ -256,7 +316,7 @@ func evalSSHDirectives(
 		if kw == "host" {
 			// Per ssh_config(5), a conditional Include keeps its enclosing Host/Match predicate
 			// across the included file even if the included file contains `Host *`.
-			inScopedHostBlock = parentScopedHost || !isUnconditionalHostWildcard(line)
+			inScopedHostBlock = parentScopedHost || !isUnconditionalHostWildcard(line, isClient)
 			continue
 		}
 		exempt, exemptNote := hasInlineExemption(line)

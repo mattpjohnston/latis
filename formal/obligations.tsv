@@ -37,3 +37,6 @@ proof_8a_pack_semilattice	property	unsat	internal/model/types.go	internal/policy
 ctx_8c_agent_policy_witness	context	sat	internal/agentpolicy/decision.go	internal/agentpolicy/differential_test.go
 proof_8c_agent_policy_fail_closed	property	unsat	internal/agentpolicy/decision.go	internal/agentpolicy/differential_test.go
 proof_8c_non_expansion_soundness	property	unsat	internal/agentpolicy/diff.go	internal/agentpolicy/agentpolicy_test.go
+ctx_9_proof_gate_witness	context	sat	internal/lrat/verify.go	internal/lrat/lrat_test.go
+proof_9a_cert_verdict_soundness	property	unsat	internal/lean4/verify.go	internal/lean4/lean4_test.go
+proof_9b_sshd_lattice_non_regression	property	unsat	internal/sshdiff/compare.go	internal/sshdiff/sshdiff_test.go

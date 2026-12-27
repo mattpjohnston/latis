@@ -134,6 +134,21 @@ type SignatureEntry struct {
 	Value     string `json:"value"`
 }
 
+// ProofConfig records optional proof-checker parameters bound into a verification receipt
+// so independent replay can re-run LRAT, Lean 4, and sshd -T semantic non-regression checks.
+type ProofConfig struct {
+	LRATCNFPath         string   `json:"lrat_cnf_path,omitempty"`
+	LRATProofPath       string   `json:"lrat_proof_path,omitempty"`
+	LRATObligationID    string   `json:"lrat_obligation_id,omitempty"`
+	LRATExternal        bool     `json:"lrat_external,omitempty"`
+	LeanDir             string   `json:"lean_dir,omitempty"`
+	LeanApprovedAxioms  []string `json:"lean_approved_axioms,omitempty"`
+	SSHDSemanticDiff    bool     `json:"sshd_semantic_diff,omitempty"`
+	SSHDConfigs         []string `json:"sshd_configs,omitempty"`
+	SSHDMatchContext    string   `json:"sshd_match_context,omitempty"`
+	SSHDStrictAlgSubset bool     `json:"sshd_strict_alg_subset,omitempty"`
+}
+
 // Receipt is the canonical, content-addressed verification artifact emitted by Latis.
 type Receipt struct {
 	Schema                 string                `json:"schema"`
@@ -163,6 +178,7 @@ type Receipt struct {
 	ChangedFiles           []string              `json:"changed_files,omitempty"`
 	ExecutionContext       ExecutionContext      `json:"execution_context"`
 	RequiredManifestDigest string                `json:"required_manifest_digest,omitempty"`
+	ProofConfig            *ProofConfig          `json:"proof_config,omitempty"`
 	Checks                 []CheckEntry          `json:"checks"`
 	ChecksDigest           string                `json:"checks_digest"`
 	Obligations            []ObligationEntry     `json:"obligations,omitempty"`
@@ -310,6 +326,86 @@ func (r *Receipt) ValidateInvariants() error {
 	if r.AgentActions != nil && (r.AgentActions.Count < 0 || r.AgentActions.DeniedCount < 0) {
 		return errors.New("receipt invariant violated: agent_actions counts must be non-negative")
 	}
+	if r.ProofConfig != nil {
+		if err := r.ProofConfig.validateInvariants(); err != nil {
+			return fmt.Errorf("receipt invariant violated: proof_config: %w", err)
+		}
+	}
+	return nil
+}
+
+// IsValidLRATObligationID reports whether id is empty (defaulting to "sat.lrat.unsat")
+// or within the reserved "sat.lrat." namespace with a non-empty, whitespace-free suffix.
+func IsValidLRATObligationID(id string) bool {
+	if id == "" {
+		return true
+	}
+	if strings.ContainsRune(id, 0) || strings.TrimSpace(id) != id {
+		return false
+	}
+	if id == "sat.lrat.unsat" {
+		return true
+	}
+	suffix, ok := strings.CutPrefix(id, "sat.lrat.")
+	return ok && suffix != "" && !strings.ContainsAny(suffix, " \t\r\n")
+}
+
+func (p *ProofConfig) validateInvariants() error {
+	if (p.LRATCNFPath == "") != (p.LRATProofPath == "") {
+		return errors.New("lrat_cnf_path and lrat_proof_path must be specified together")
+	}
+	if p.LRATExternal && p.LRATCNFPath == "" {
+		return errors.New("lrat_external requires lrat_cnf_path and lrat_proof_path")
+	}
+	if p.LRATCNFPath != "" {
+		if strings.TrimSpace(p.LRATCNFPath) == "" || strings.ContainsRune(p.LRATCNFPath, 0) {
+			return errors.New("lrat_cnf_path must not be whitespace-only or contain NUL bytes")
+		}
+		if strings.TrimSpace(p.LRATProofPath) == "" || strings.ContainsRune(p.LRATProofPath, 0) {
+			return errors.New("lrat_proof_path must not be whitespace-only or contain NUL bytes")
+		}
+		if !p.LRATExternal {
+			if _, err := validateConfinedRelPath(p.LRATCNFPath); err != nil {
+				return fmt.Errorf("lrat_cnf_path %w", err)
+			}
+			if _, err := validateConfinedRelPath(p.LRATProofPath); err != nil {
+				return fmt.Errorf("lrat_proof_path %w", err)
+			}
+		}
+	}
+	if p.LRATObligationID != "" {
+		if !IsValidLRATObligationID(p.LRATObligationID) {
+			return fmt.Errorf("lrat_obligation_id %q must be \"sat.lrat.unsat\" or use prefix \"sat.lrat.\" with a non-empty suffix", p.LRATObligationID)
+		}
+	}
+	if p.LeanDir != "" {
+		if strings.TrimSpace(p.LeanDir) == "" || strings.ContainsRune(p.LeanDir, 0) {
+			return errors.New("lean_dir must not be whitespace-only or contain NUL bytes")
+		}
+		if p.LeanDir != "." {
+			if _, err := validateConfinedRelPath(p.LeanDir); err != nil {
+				return fmt.Errorf("lean_dir %w", err)
+			}
+		}
+	}
+	for i, ax := range p.LeanApprovedAxioms {
+		if strings.TrimSpace(ax) == "" || strings.ContainsRune(ax, 0) {
+			return fmt.Errorf("lean_approved_axioms[%d] must not be empty or contain NUL bytes", i)
+		}
+		if strings.TrimPrefix(strings.TrimSpace(ax), "_root_.") == "sorryAx" {
+			return fmt.Errorf("lean_approved_axioms[%d] must not approve forbidden axiom %q", i, ax)
+		}
+	}
+	for i, cfg := range p.SSHDConfigs {
+		if _, err := validateConfinedRelPath(cfg); err != nil {
+			return fmt.Errorf("sshd_configs[%d] %w", i, err)
+		}
+	}
+	if p.SSHDMatchContext != "" {
+		if strings.TrimSpace(p.SSHDMatchContext) == "" || strings.ContainsRune(p.SSHDMatchContext, 0) {
+			return errors.New("sshd_match_context must not be whitespace-only or contain NUL bytes")
+		}
+	}
 	return nil
 }
 
@@ -376,6 +472,10 @@ func NormalizeAndSeal(r *Receipt) error {
 	r.Rules = normalizeSortedSet(r.Rules)
 	r.ChangedFiles = normalizeSortedSet(r.ChangedFiles)
 	r.ExecutionContext.Assumptions = normalizeSortedSet(r.ExecutionContext.Assumptions)
+	if r.ProofConfig != nil {
+		r.ProofConfig.LeanApprovedAxioms = normalizeSortedSet(r.ProofConfig.LeanApprovedAxioms)
+		r.ProofConfig.SSHDConfigs = normalizeSortedSet(r.ProofConfig.SSHDConfigs)
+	}
 	if r.Checks == nil {
 		r.Checks = []CheckEntry{}
 	}

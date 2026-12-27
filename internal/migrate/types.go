@@ -13,6 +13,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/receipt"
 )
 
 // DefaultMaxRetries is the default retry budget per wave step before plateau escalation.
@@ -171,6 +172,7 @@ type CheckResult struct {
 	rawOutput        string
 	basePolicyDigest string
 	headPolicyDigest string
+	obligation       *receipt.ObligationEntry
 }
 
 // AttemptTrace preserves the full factual evidence trace of a single remediation attempt.

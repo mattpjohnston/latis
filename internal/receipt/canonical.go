@@ -617,14 +617,16 @@ func validateConfinedRelPath(relPath string) (string, error) {
 	if trimmed == "" {
 		return "", errors.New("confined relative path must not be empty")
 	}
+	if relPath != trimmed {
+		return "", fmt.Errorf("confined relative path %q must not have leading or trailing whitespace", relPath)
+	}
 	if strings.ContainsRune(relPath, 0) {
 		return "", errors.New("confined relative path contains NUL byte")
 	}
 	if strings.ContainsRune(relPath, '\\') {
 		return "", fmt.Errorf("confined relative path %q contains backslash", relPath)
 	}
-	if (len(relPath) >= 2 && isASCIIAlpha(relPath[0]) && relPath[1] == ':') ||
-		(len(trimmed) >= 2 && isASCIIAlpha(trimmed[0]) && trimmed[1] == ':') {
+	if len(relPath) >= 2 && isASCIIAlpha(relPath[0]) && relPath[1] == ':' {
 		return "", fmt.Errorf("confined relative path %q must not contain a drive prefix", relPath)
 	}
 	if strings.HasPrefix(relPath, "/") || filepath.IsAbs(relPath) {

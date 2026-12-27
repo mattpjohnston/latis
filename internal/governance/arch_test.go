@@ -95,6 +95,12 @@ var packageDAGRules = map[string]packageLayerRule{
 	"internal/receipt": {
 		allowedInternal: strSet("internal/model"),
 	},
+	"internal/lrat": {
+		allowedInternal: strSet("internal/model", "internal/receipt"),
+	},
+	"internal/lean4": {
+		allowedInternal: strSet("internal/gitutil", "internal/model", "internal/receipt"),
+	},
 	"internal/output": {
 		allowedInternal: strSet("internal/model", "internal/policy"),
 	},
@@ -107,6 +113,9 @@ var packageDAGRules = map[string]packageLayerRule{
 	},
 	"internal/verify": {
 		allowedInternal: strSet("internal/model", "internal/policy", "internal/scanner"),
+	},
+	"internal/sshdiff": {
+		allowedInternal: strSet("internal/gitutil", "internal/model", "internal/policy", "internal/receipt", "internal/scanner", "internal/verify"),
 	},
 	"internal/diffgate": {
 		allowedInternal: strSet("internal/agentpolicy", "internal/gitutil", "internal/model", "internal/policy", "internal/scanner"),
@@ -121,11 +130,14 @@ var packageDAGRules = map[string]packageLayerRule{
 			"internal/agentpolicy",
 			"internal/diffgate",
 			"internal/gitutil",
+			"internal/lean4",
+			"internal/lrat",
 			"internal/model",
 			"internal/plan",
 			"internal/policy",
 			"internal/receipt",
 			"internal/scanner",
+			"internal/sshdiff",
 			"internal/verify",
 			"skills",
 		),
@@ -168,6 +180,8 @@ var packageDAGRules = map[string]packageLayerRule{
 			"internal/diffgate",
 			"internal/fleet",
 			"internal/gitutil",
+			"internal/lean4",
+			"internal/lrat",
 			"internal/mcp",
 			"internal/migrate",
 			"internal/model",
@@ -178,6 +192,7 @@ var packageDAGRules = map[string]packageLayerRule{
 			"internal/receipt",
 			"internal/rollup",
 			"internal/scanner",
+			"internal/sshdiff",
 			"internal/verify",
 			"skills",
 		),

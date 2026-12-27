@@ -15,6 +15,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -541,4 +544,72 @@ func TestProbeTLSCleartextDetection(t *testing.T) {
 			t.Fatalf("expected TCPConnected=false, CleartextObserved=false for closed port, got %+v", res)
 		}
 	})
+}
+
+func TestRenderSSHDConfigAndSSHConfig(t *testing.T) {
+	if verify.ErrSSHDUnavailable == nil || verify.ErrSSHDUnavailable.Error() != "sshd executable not found" {
+		t.Fatalf("unexpected ErrSSHDUnavailable sentinel: %v", verify.ErrSSHDUnavailable)
+	}
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "sshd_config")
+	cfgBody := strings.Join([]string{
+		"HostKey /nonexistent/unreadable_host_ed25519_key",
+		"KexAlgorithms mlkem768x25519-sha256,curve25519-sha256",
+		"PermitRootLogin no",
+		"Match User deploy",
+		"  PermitRootLogin forced-commands-only",
+	}, "\n") + "\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+		t.Fatalf("write temp sshd_config: %v", err)
+	}
+
+	rawDefault, ver, err := verify.RenderSSHDConfig(t.Context(), cfgPath, "   ")
+	if errors.Is(err, verify.ErrSSHDUnavailable) {
+		t.Skipf("sshd unavailable on host: %v", err)
+	}
+	if err != nil {
+		t.Fatalf("RenderSSHDConfig default matchCtx failed: %v", err)
+	}
+	if !strings.Contains(ver, "OpenSSH_") {
+		t.Fatalf("expected OpenSSH_ version from sshd -V stderr, got %q", ver)
+	}
+	if strings.Contains(rawDefault, "Unable to load host key") {
+		t.Fatalf("expected stderr hostkey warnings excluded from rendered stdout, got:\n%s", rawDefault)
+	}
+	if !strings.Contains(strings.ToLower(rawDefault), "\npermitrootlogin no\n") &&
+		!strings.HasPrefix(strings.ToLower(rawDefault), "permitrootlogin no\n") {
+		t.Fatalf("expected default matchCtx (user=latis) to evaluate PermitRootLogin no, got:\n%s", rawDefault)
+	}
+
+	rawDeploy, verDeploy, err := verify.RenderSSHDConfig(t.Context(), cfgPath, "user=deploy,host=localhost,addr=127.0.0.1")
+	if err != nil {
+		t.Fatalf("RenderSSHDConfig deploy matchCtx failed: %v", err)
+	}
+	if verDeploy != ver {
+		t.Fatalf("expected stable sshd version %q, got %q", ver, verDeploy)
+	}
+	if !strings.Contains(strings.ToLower(rawDeploy), "permitrootlogin forced-commands-only") {
+		t.Fatalf("expected deploy matchCtx to evaluate Match User deploy override, got:\n%s", rawDeploy)
+	}
+
+	sshRes := verify.SSHConfig(t.Context(), cfgPath)
+	if sshRes.Error != "" {
+		t.Fatalf("SSHConfig unexpected error: %s", sshRes.Error)
+	}
+	if sshRes.File != cfgPath || !sshRes.PQCKEXActive || len(sshRes.EffectiveKEX) != 2 {
+		t.Fatalf("unexpected SSHConfigResult: %+v", sshRes)
+	}
+
+	brokenPath := filepath.Join(dir, "broken_sshd_config")
+	if err := os.WriteFile(brokenPath, []byte("NotARealSSHDDirective invalid\n"), 0o600); err != nil {
+		t.Fatalf("write broken sshd_config: %v", err)
+	}
+	if _, _, badErr := verify.RenderSSHDConfig(t.Context(), brokenPath, ""); badErr == nil || !strings.Contains(badErr.Error(), "sshd -T failed:") {
+		t.Fatalf("expected sshd -T failure error wrapping combined output, got %v", badErr)
+	}
+	badRes := verify.SSHConfig(t.Context(), brokenPath)
+	if !strings.Contains(badRes.Error, "sshd -T failed:") {
+		t.Fatalf("expected SSHConfig error on broken config, got %+v", badRes)
+	}
 }

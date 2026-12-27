@@ -650,6 +650,102 @@ run_mutant \
   "./internal/scanner" \
   "-run" "TestAgentSecPackIsolation"
 
+run_mutant \
+  "lrat-empty-clause-derivation-guard" \
+  "internal/lrat/verify.go" \
+  "return stats, fmt.Errorf(\"LRAT proof did not derive the empty clause\")" \
+  "return stats, nil" \
+  "./internal/lrat" \
+  "-run" "TestVerifyRejectsForgedAndInvalidProofs"
+
+run_mutant \
+  "lrat-rup-conflict-hint-guard" \
+  "internal/lrat/verify.go" \
+  "return fmt.Errorf(\"RUP hints did not derive a conflict\")" \
+  "return nil" \
+  "./internal/lrat" \
+  "-run" "TestVerifyRejectsForgedAndInvalidProofs"
+
+run_mutant \
+  "lrat-monotonic-clause-id-guard" \
+  "internal/lrat/verify.go" \
+  "if step.id <= s.maxClauseID {" \
+  "if false && step.id <= s.maxClauseID {" \
+  "./internal/lrat" \
+  "-run" "TestVerifyRejectsForgedAndInvalidProofs"
+
+run_mutant \
+  "lrat-rat-negative-pivot-coverage-guard" \
+  "internal/lrat/verify.go" \
+  "return fmt.Errorf(\"RAT step omits required active clause %d containing %d\", minUncovered, negPivot)" \
+  "return nil" \
+  "./internal/lrat" \
+  "-run" "TestVerifyRejectsForgedAndInvalidProofs"
+
+run_mutant \
+  "lean4-signature-antidrift-guard" \
+  "internal/lean4/verify.go" \
+  "if len(drift) > 0 {" \
+  "if false && len(drift) > 0 {" \
+  "./internal/lean4" \
+  "-run" "TestVerifyProjectGitAntiDriftPriority"
+
+run_mutant \
+  "lean4-unconditional-sorryax-guard" \
+  "internal/lean4/axioms.go" \
+  "return trimmed == sorryAxiomName" \
+  "return false && trimmed == sorryAxiomName" \
+  "./internal/lean4" \
+  "-run" "TestVerifyProjectFakeLakeFlows"
+
+run_mutant \
+  "lean4-approved-axiom-allowlist-guard" \
+  "internal/lean4/axioms.go" \
+  "if !approvedSet[ax] {" \
+  "if false && !approvedSet[ax] {" \
+  "./internal/lean4" \
+  "-run" "TestVerifyProjectFakeLakeFlows"
+
+run_mutant \
+  "lean4-missing-lake-unavailable-guard" \
+  "internal/lean4/verify.go" \
+  "model.OutcomeUnknown, model.ReasonCheckerUnavailable," \
+  "model.OutcomeProven, model.ReasonNone," \
+  "./internal/lean4" \
+  "-run" "TestVerifyProjectFakeLakeFlows"
+
+run_mutant \
+  "sshdiff-permit-root-login-lattice-guard" \
+  "internal/sshdiff/compare.go" \
+  "if permitRootLoginRank(h) > permitRootLoginRank(b) {" \
+  "if false && permitRootLoginRank(h) > permitRootLoginRank(b) {" \
+  "./internal/sshdiff" \
+  "-run" "TestCompareEffectiveModelsCapabilityLatticesAndAlgorithms"
+
+run_mutant \
+  "sshdiff-login-grace-time-unlimited-guard" \
+  "internal/sshdiff/compare.go" \
+  "return math.MaxInt" \
+  "if v < 0 { return math.MaxInt }; return 0" \
+  "./internal/sshdiff" \
+  "-run" "TestCompareEffectiveModelsCapabilityLatticesAndAlgorithms"
+
+run_mutant \
+  "sshdiff-conditional-match-include-unknown-guard" \
+  "internal/sshdiff/git.go" \
+  "if len(unsupported) > 0 {" \
+  "if false && len(unsupported) > 0 {" \
+  "./internal/sshdiff" \
+  "-run" "TestEvaluateGitRangeRealSSHDIntegration"
+
+run_mutant \
+  "sshdiff-unavailable-unknown-guard" \
+  "internal/sshdiff/git.go" \
+  "if errors.Is(headRenderErr, verify.ErrSSHDUnavailable) {" \
+  "if false && errors.Is(headRenderErr, verify.ErrSSHDUnavailable) {" \
+  "./internal/sshdiff" \
+  "-run" "TestEvaluateGitRangeWithInjectableCheckerUnavailable"
+
 run_registered_mutants
 
 elapsed_str="${SECONDS}s"

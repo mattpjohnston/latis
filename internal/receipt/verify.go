@@ -106,10 +106,31 @@ func VerifyIntegrity(r *Receipt) (IntegrityStatus, []string) {
 	return IntegrityValid, nil
 }
 
+func obligationMatchesBuiltinBinding(ob ObligationEntry) bool {
+	switch {
+	case ob.ID == "agent.policy.non_expansion":
+		return ob.Engine.Name == "latis-native" &&
+			ob.Scope == "agent-policy/v1"
+	case ob.ID == "sat.lrat.unsat" || strings.HasPrefix(ob.ID, "sat.lrat."):
+		return ob.Engine.Name == "latis-lrat" &&
+			ob.Scope == "dimacs-cnf+lrat/v1" &&
+			ob.Evidence.Kind == model.EvidenceCheckedProofCertificate
+	case ob.ID == "lean4.lake_build" || ob.ID == "lean4.theorem_signature.anti_drift":
+		return ob.Engine.Name == "lean4" &&
+			ob.Scope == "lean4-project/v1"
+	case ob.ID == "sshd.effective_config.non_regression" || strings.HasPrefix(ob.ID, "sshd.effective_config.non_regression:"):
+		return ob.Engine.Name == "latis-sshd-diff" &&
+			ob.Scope == "sshd-rendered/v1"
+	default:
+		return true
+	}
+}
+
 func obligationSatisfied(ob ObligationEntry) bool {
 	return ob.Outcome.IsSatisfied() &&
 		ob.ProvenanceClass == model.ProvenanceIndependentlyVerified &&
-		ob.Coverage.CompleteForScope
+		ob.Coverage.CompleteForScope &&
+		obligationMatchesBuiltinBinding(ob)
 }
 
 // EvaluateScopeCompleteness verifies that r includes all default core checks, satisfies
@@ -269,10 +290,13 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 	for _, ob := range in.Receipt.Obligations {
 		if !obligationSatisfied(ob) {
 			reject(fmt.Sprintf(
-				"obligation %q is not satisfied (outcome=%q, provenance=%q, complete_for_scope=%t)",
-				ob.ID, ob.Outcome, ob.ProvenanceClass, ob.Coverage.CompleteForScope,
+				"obligation %q is not satisfied (outcome=%q, provenance=%q, complete_for_scope=%t, engine=%q, scope=%q)",
+				ob.ID, ob.Outcome, ob.ProvenanceClass, ob.Coverage.CompleteForScope, ob.Engine.Name, ob.Scope,
 			))
 		}
+	}
+	if in.Receipt.ProofConfig != nil && in.Receipt.ProofConfig.LRATExternal {
+		reject("external LRAT files cannot satisfy git-bound receipt acceptance")
 	}
 	if in.Receipt.Challenger != nil {
 		if in.Receipt.Challenger.Authoritative {

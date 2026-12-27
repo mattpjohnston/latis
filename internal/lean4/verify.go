@@ -1,0 +1,985 @@
+package lean4
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/mattpjohnston/latis/internal/gitutil"
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/receipt"
+)
+
+const (
+	maxCapturedCmdBytes = 4 * 1024 * 1024
+	cmdWaitDelay        = 500 * time.Millisecond
+)
+
+type loadedLeanFile struct {
+	relPath string
+	digest  string
+	parsed  ParsedFile
+}
+
+type loadedFileDigest struct {
+	relPath string
+	digest  string
+}
+
+type loadedProject struct {
+	files         []loadedLeanFile
+	lakefiles     []loadedFileDigest
+	decls         []Declaration
+	sorries       []SorryMatch
+	forbiddenMeta []ForbiddenConstruct
+	toolchain     string
+}
+
+// VerifyProject runs the Lean 4 theorem-signature anti-drift gate, static sorry/admit
+// scan, optional lake build, and `#print axioms` verification, returning a structured
+// Result with a receipt-ready ObligationEntry.
+func VerifyProject(ctx context.Context, opts Options) Result {
+	start := time.Now()
+
+	obligationID := strings.TrimSpace(opts.ObligationID)
+	if obligationID == "" {
+		obligationID = DefaultObligationID
+	}
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+	lookPath := opts.LookPath
+	if lookPath == nil {
+		lookPath = exec.LookPath
+	}
+	approvedAxioms := normalizeApprovedAxioms(opts.ApprovedAxioms)
+
+	finalize := func(
+		outcome model.CheckOutcome,
+		reason model.ReasonCode,
+		summary string,
+		toolchain string,
+		filesChecked int,
+		theoremsChecked int,
+		drift []DriftViolation,
+		axiomViolations []AxiomViolation,
+		ce *model.Counterexample,
+		buildOut string,
+		complete bool,
+		unsupported []string,
+		evidenceDigest string,
+	) Result {
+		assumptions := buildAssumptions(approvedAxioms, toolchain)
+		ob := receipt.ObligationEntry{
+			ID:              obligationID,
+			ProvenanceClass: model.ProvenanceIndependentlyVerified,
+			Method:          model.MethodWorkingDirCommand,
+			Outcome:         outcome,
+			ReasonCode:      reason,
+			Scope:           "lean4-project/v1",
+			Engine: receipt.ObligationEngine{
+				Name:    "lean4",
+				Version: toolchain,
+			},
+			Coverage: receipt.ObligationCoverage{
+				CompleteForScope: complete,
+				Unsupported:      unsupported,
+			},
+			Assumptions: assumptions,
+			Evidence: receipt.ObligationEvidence{
+				Kind:   model.EvidenceCheckedProofCertificate,
+				Digest: evidenceDigest,
+			},
+		}
+		if ce != nil {
+			if digest, err := receipt.CanonicalDigest(ce); err == nil {
+				ob.CounterexampleDigest = digest
+			}
+		}
+		return Result{
+			Schema:          SchemaVersion,
+			Outcome:         outcome,
+			ReasonCode:      reason,
+			Summary:         summary,
+			Toolchain:       toolchain,
+			ApprovedAxioms:  approvedAxioms,
+			TheoremsChecked: theoremsChecked,
+			FilesChecked:    filesChecked,
+			DriftViolations: drift,
+			AxiomViolations: axiomViolations,
+			Counterexample:  ce,
+			BuildOutput:     truncateBuildOutput(buildOut),
+			ElapsedMS:       float64(time.Since(start).Microseconds()) / 1000.0,
+			Obligation:      ob,
+		}
+	}
+
+	hasRepo := strings.TrimSpace(opts.RepoRoot) != ""
+	hasBase := strings.TrimSpace(opts.BaseSHA) != ""
+	hasHead := strings.TrimSpace(opts.HeadSHA) != ""
+	gitMode := hasRepo && hasBase && hasHead
+
+	if (hasBase || hasHead) && !gitMode {
+		return finalize(
+			model.OutcomeError, model.ReasonIncompleteInputs,
+			"git anti-drift requires repo_root, base_sha, and head_sha together",
+			"", 0, 0, nil, nil, nil, "", false, nil, "",
+		)
+	}
+
+	var baseProj, headProj loadedProject
+	var err error
+	if gitMode {
+		relDir, relErr := normalizeOptionalRelDir(opts.RelDir)
+		if relErr != nil {
+			return finalize(
+				model.OutcomeError, model.ReasonIncompleteInputs,
+				fmt.Sprintf("invalid lean project rel_dir: %v", relErr),
+				"", 0, 0, nil, nil, nil, "", false, nil, "",
+			)
+		}
+		baseProj, err = loadProjectFromGitTree(ctx, opts.RepoRoot, opts.BaseSHA, relDir, false)
+		if err != nil {
+			return finalize(
+				model.OutcomeError, model.ReasonIncompleteInputs,
+				fmt.Sprintf("load base lean project at %s: %v", gitutil.ShortSHA(opts.BaseSHA), err),
+				"", 0, 0, nil, nil, nil, "", false, nil, "",
+			)
+		}
+		headProj, err = loadProjectFromGitTree(ctx, opts.RepoRoot, opts.HeadSHA, relDir, true)
+		if err != nil {
+			return finalize(
+				model.OutcomeFailed, model.ReasonCertificateInvalid,
+				fmt.Sprintf("load head lean project at %s: %v", gitutil.ShortSHA(opts.HeadSHA), err),
+				"", 0, 0, nil, nil, nil, "", false, nil, "",
+			)
+		}
+	} else {
+		if strings.TrimSpace(opts.ProjectDir) == "" {
+			return finalize(
+				model.OutcomeError, model.ReasonIncompleteInputs,
+				"lean4 project directory is empty",
+				"", 0, 0, nil, nil, nil, "", false, nil, "",
+			)
+		}
+		headProj, err = loadProjectFromDir(opts.ProjectDir)
+		if err != nil {
+			return finalize(
+				model.OutcomeFailed, model.ReasonCertificateInvalid,
+				fmt.Sprintf("load lean project %q: %v", opts.ProjectDir, err),
+				"", 0, 0, nil, nil, nil, "", false, nil, "",
+			)
+		}
+	}
+
+	// Step B: ALWAYS run base-ref theorem-signature anti-drift FIRST before NoExec or lake lookup.
+	if gitMode {
+		drift := CompareSignatures(baseProj.decls, headProj.decls)
+		if len(drift) > 0 {
+			ce := buildDriftCounterexample(drift)
+			return finalize(
+				model.OutcomeDisproven, model.ReasonSpecWeakened,
+				fmt.Sprintf("theorem-signature anti-drift failed (%d violation(s)): %s", len(drift), drift[0].Detail),
+				headProj.toolchain, len(headProj.files), 0, drift, nil, ce, "", false, nil,
+				computeEvidenceDigest(headProj, approvedAxioms, nil),
+			)
+		}
+	}
+
+	if len(headProj.sorries) > 0 {
+		first := headProj.sorries[0]
+		summary := fmt.Sprintf("forbidden %q found in %s:%d", first.Token, first.File, first.Line)
+		if first.Snippet != "" {
+			summary = fmt.Sprintf("%s (%s)", summary, first.Snippet)
+		}
+		if len(headProj.sorries) > 1 {
+			summary = fmt.Sprintf("%s (+%d more)", summary, len(headProj.sorries)-1)
+		}
+		return finalize(
+			model.OutcomeFailed, model.ReasonCertificateInvalid,
+			summary,
+			headProj.toolchain, len(headProj.files), 0, nil, nil, nil, "", false, nil,
+			computeEvidenceDigest(headProj, approvedAxioms, nil),
+		)
+	}
+	if len(headProj.forbiddenMeta) > 0 {
+		first := headProj.forbiddenMeta[0]
+		summary := fmt.Sprintf("forbidden metaprogramming/init construct %q found in %s:%d", first.Token, first.File, first.Line)
+		if first.Snippet != "" {
+			summary = fmt.Sprintf("%s (%s)", summary, first.Snippet)
+		}
+		if len(headProj.forbiddenMeta) > 1 {
+			summary = fmt.Sprintf("%s (+%d more)", summary, len(headProj.forbiddenMeta)-1)
+		}
+		return finalize(
+			model.OutcomeFailed, model.ReasonCertificateInvalid,
+			summary,
+			headProj.toolchain, len(headProj.files), 0, nil, nil, nil, "", false, nil,
+			computeEvidenceDigest(headProj, approvedAxioms, nil),
+		)
+	}
+
+	if len(headProj.files) == 0 {
+		return finalize(
+			model.OutcomeUnknown, model.ReasonIncompleteInputs,
+			"no .lean files found in project",
+			headProj.toolchain, 0, 0, nil, nil, nil, "", false, []string{"no_lean_files"}, "",
+		)
+	}
+
+	// Step D: Respect NoExec after static anti-drift and sorry/admit checks.
+	if opts.NoExec {
+		return finalize(
+			model.OutcomeUnknown, model.ReasonExecDisabled,
+			"execution disabled; static anti-drift and sorry/admit checks passed, lake build and #print axioms not run",
+			headProj.toolchain, len(headProj.files), 0, nil, nil, nil, "", false, []string{"exec_disabled"},
+			computeEvidenceDigest(headProj, approvedAxioms, nil),
+		)
+	}
+
+	// Step E: Locate lake binary via LookPath.
+	lakePath, lookErr := lookPath("lake")
+	if lookErr != nil || strings.TrimSpace(lakePath) == "" {
+		return finalize(
+			model.OutcomeUnknown, model.ReasonCheckerUnavailable,
+			"lake executable not found in PATH",
+			headProj.toolchain, len(headProj.files), 0, nil, nil, nil, "", false, []string{"lake_unavailable"},
+			computeEvidenceDigest(headProj, approvedAxioms, nil),
+		)
+	}
+
+	workDir := strings.TrimSpace(opts.ProjectDir)
+	if workDir == "" && gitMode {
+		relDir, _ := normalizeOptionalRelDir(opts.RelDir)
+		workDir = filepath.Join(opts.RepoRoot, filepath.FromSlash(relDir))
+	}
+	info, statErr := os.Stat(workDir)
+	if statErr != nil || !info.IsDir() {
+		return finalize(
+			model.OutcomeError, model.ReasonIncompleteInputs,
+			fmt.Sprintf("lean project build directory %q is unavailable", workDir),
+			headProj.toolchain, len(headProj.files), 0, nil, nil, nil, "", false, nil, "",
+		)
+	}
+
+	// Step F: Invoke `lake build` with bounded timeout and explicit arg slice.
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	buildOut, buildSawSorry, buildErr := runBoundedCombined(runCtx, workDir, lakePath, "build")
+	if buildErr != nil {
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			return finalize(
+				model.OutcomeUnknown, model.ReasonSolverBudgetExhausted,
+				fmt.Sprintf("lake build timed out after %s", timeout),
+				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, buildOut, false, []string{"lake_build_timeout"}, "",
+			)
+		}
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return finalize(
+				model.OutcomeError, model.ReasonIncompleteInputs,
+				"lean4 verification canceled",
+				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, buildOut, false, nil, "",
+			)
+		}
+		return finalize(
+			model.OutcomeFailed, model.ReasonCertificateInvalid,
+			fmt.Sprintf("lake build failed: %v", buildErr),
+			headProj.toolchain, len(headProj.files), 0, nil, nil, nil, buildOut, false, nil, "",
+		)
+	}
+
+	if buildSawSorry || containsDeclarationUsesSorry(buildOut) {
+		return finalize(
+			model.OutcomeFailed, model.ReasonCertificateInvalid,
+			"lake build output reported declaration uses 'sorry' or 'admit'",
+			headProj.toolchain, len(headProj.files), 0, nil, nil, nil, buildOut, false, nil, "",
+		)
+	}
+
+	// Step G: Verify `#print axioms` for every declared theorem/lemma via `lake env lean --stdin`.
+	script, publicCount, scriptErr := buildAxiomCheckScript(headProj.decls)
+	if scriptErr != nil {
+		return finalize(
+			model.OutcomeFailed, model.ReasonCertificateInvalid,
+			fmt.Sprintf("build #print axioms script: %v", scriptErr),
+			headProj.toolchain, len(headProj.files), 0, nil, nil, nil, buildOut, false, nil, "",
+		)
+	}
+
+	parsedAxioms := map[string][]string{}
+	if publicCount > 0 {
+		stdout, stderr, outTruncated, sawSorry, leanErr := runBoundedStdio(runCtx, workDir, script, lakePath, "env", "lean", "--stdin")
+		combinedAxiomOut := joinNonEmpty(buildOut, stdout, stderr)
+		if leanErr != nil {
+			if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+				return finalize(
+					model.OutcomeUnknown, model.ReasonSolverBudgetExhausted,
+					fmt.Sprintf("lake env lean axiom check timed out after %s", timeout),
+					headProj.toolchain, len(headProj.files), 0, nil, nil, nil, combinedAxiomOut, false, []string{"lean_axiom_timeout"}, "",
+				)
+			}
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return finalize(
+					model.OutcomeError, model.ReasonIncompleteInputs,
+					"lean4 verification canceled during axiom check",
+					headProj.toolchain, len(headProj.files), 0, nil, nil, nil, combinedAxiomOut, false, nil, "",
+				)
+			}
+			return finalize(
+				model.OutcomeFailed, model.ReasonCertificateInvalid,
+				fmt.Sprintf("lake env lean axiom check failed: %v", leanErr),
+				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, combinedAxiomOut, false, nil, "",
+			)
+		}
+		if sawSorry || containsDeclarationUsesSorry(stdout) || containsDeclarationUsesSorry(stderr) {
+			return finalize(
+				model.OutcomeFailed, model.ReasonCertificateInvalid,
+				"lean axiom check reported declaration uses 'sorry' or 'admit'",
+				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, combinedAxiomOut, false, nil, "",
+			)
+		}
+		if outTruncated {
+			return finalize(
+				model.OutcomeFailed, model.ReasonCertificateInvalid,
+				fmt.Sprintf("#print axioms stdout exceeded max capture size of %d bytes", maxCapturedCmdBytes),
+				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, combinedAxiomOut, false, nil, "",
+			)
+		}
+		if hasLeanErrorLine(stderr) {
+			return finalize(
+				model.OutcomeFailed, model.ReasonCertificateInvalid,
+				fmt.Sprintf("lean axiom check emitted error on stderr: %s", firstNonEmptyLine(stderr)),
+				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, combinedAxiomOut, false, nil, "",
+			)
+		}
+		var parseErr error
+		parsedAxioms, parseErr = ParsePrintAxiomsOutput(stdout)
+		if parseErr != nil {
+			return finalize(
+				model.OutcomeFailed, model.ReasonCertificateInvalid,
+				fmt.Sprintf("parse #print axioms output: %v", parseErr),
+				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, combinedAxiomOut, false, nil, "",
+			)
+		}
+	}
+
+	axiomViolations, hasHardAxiomFailure, unsupportedPrivate := validateAxioms(headProj.decls, parsedAxioms, approvedAxioms)
+	if hasHardAxiomFailure {
+		return finalize(
+			model.OutcomeFailed, model.ReasonCertificateInvalid,
+			fmt.Sprintf("axiom check failed (%d violation(s)): %s", len(axiomViolations), axiomViolations[0].Detail),
+			headProj.toolchain, len(headProj.files), publicCount, nil, axiomViolations, nil, buildOut, false, unsupportedPrivate,
+			computeEvidenceDigest(headProj, approvedAxioms, parsedAxioms),
+		)
+	}
+	if len(unsupportedPrivate) > 0 {
+		return finalize(
+			model.OutcomeUnknown, model.ReasonIncompleteInputs,
+			fmt.Sprintf("%d private theorem(s) cannot be checked externally via #print axioms", len(unsupportedPrivate)),
+			headProj.toolchain, len(headProj.files), publicCount, nil, axiomViolations, nil, buildOut, false, unsupportedPrivate,
+			computeEvidenceDigest(headProj, approvedAxioms, parsedAxioms),
+		)
+	}
+	if publicCount == 0 {
+		return finalize(
+			model.OutcomeUnknown, model.ReasonIncompleteInputs,
+			"no public theorems or lemmas found to verify via #print axioms",
+			headProj.toolchain, len(headProj.files), 0, nil, nil, nil, buildOut, false, []string{"no_public_theorems"},
+			computeEvidenceDigest(headProj, approvedAxioms, parsedAxioms),
+		)
+	}
+
+	// Step H: All checks passed.
+	return finalize(
+		model.OutcomeProven, model.ReasonNone,
+		fmt.Sprintf("lake build and #print axioms verified %s across %s",
+			formatLeanCount(publicCount, "theorem", "theorems"),
+			formatLeanCount(len(headProj.files), "file", "files")),
+		headProj.toolchain, len(headProj.files), publicCount, nil, nil, nil, buildOut, true, nil,
+		computeEvidenceDigest(headProj, approvedAxioms, parsedAxioms),
+	)
+}
+
+func buildAssumptions(approvedAxioms []string, toolchain string) []string {
+	assumptions := []string{
+		"lean-axioms:" + strings.Join(approvedAxioms, ","),
+	}
+	if toolchain != "" {
+		assumptions = append(assumptions, "lean-toolchain:"+toolchain)
+	}
+	sort.Strings(assumptions)
+	return assumptions
+}
+
+func normalizeOptionalRelDir(relDir string) (string, error) {
+	trimmed := strings.TrimSpace(relDir)
+	if trimmed == "" || trimmed == "." {
+		return "", nil
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return "", errors.New("rel_dir contains NUL byte")
+	}
+	if strings.ContainsRune(trimmed, '\\') {
+		return "", fmt.Errorf("rel_dir %q must not contain backslashes", relDir)
+	}
+	if len(trimmed) >= 2 && ((trimmed[0] >= 'a' && trimmed[0] <= 'z') || (trimmed[0] >= 'A' && trimmed[0] <= 'Z')) && trimmed[1] == ':' {
+		return "", fmt.Errorf("rel_dir %q must not contain a drive prefix", relDir)
+	}
+	if strings.HasPrefix(trimmed, "/") || filepath.IsAbs(trimmed) {
+		return "", fmt.Errorf("rel_dir %q must be relative", relDir)
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("rel_dir %q must not contain parent traversal", relDir)
+		}
+	}
+	clean := path.Clean(trimmed)
+	if clean == "." {
+		return "", nil
+	}
+	if clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
+		return "", fmt.Errorf("rel_dir %q is invalid", relDir)
+	}
+	return clean, nil
+}
+
+func hasPathSegment(relPath, target string) bool {
+	for _, seg := range strings.Split(relPath, "/") {
+		if seg == target {
+			return true
+		}
+	}
+	return false
+}
+
+func loadProjectFromGitTree(ctx context.Context, repoRoot, treeRef, relDir string, readToolchain bool) (loadedProject, error) {
+	tree := gitutil.NewSSHTree(ctx, repoRoot, treeRef)
+	paths, err := tree.ListPaths()
+	if err != nil {
+		return loadedProject{}, err
+	}
+
+	prefix := ""
+	if relDir != "" {
+		prefix = relDir + "/"
+	}
+
+	var proj loadedProject
+	toolchainPath := "lean-toolchain"
+	if prefix != "" {
+		toolchainPath = prefix + "lean-toolchain"
+	}
+
+	for _, p := range paths {
+		if prefix != "" && !strings.HasPrefix(p, prefix) {
+			continue
+		}
+		localRel := strings.TrimPrefix(p, prefix)
+		if hasPathSegment(localRel, ".lake") {
+			return loadedProject{}, fmt.Errorf("tracked .lake artifact %q is forbidden in git-verified lean project", localRel)
+		}
+		if hasPathSegment(localRel, ".git") {
+			continue
+		}
+		if readToolchain && p == toolchainPath {
+			data, isSym, _, readErr := tree.ReadEntry(p)
+			if readErr != nil {
+				return loadedProject{}, fmt.Errorf("read %s: %w", p, readErr)
+			}
+			if isSym {
+				return loadedProject{}, fmt.Errorf("%s must not be a symlink", p)
+			}
+			tc, tcErr := parseToolchainBytes(data)
+			if tcErr != nil {
+				return loadedProject{}, fmt.Errorf("invalid %s: %w", p, tcErr)
+			}
+			proj.toolchain = tc
+			continue
+		}
+		if readToolchain && path.Base(localRel) == "lakefile.toml" {
+			data, isSym, _, readErr := tree.ReadEntry(p)
+			if readErr != nil {
+				return loadedProject{}, fmt.Errorf("read %s: %w", p, readErr)
+			}
+			if isSym {
+				return loadedProject{}, fmt.Errorf("lakefile %q must not be a symlink", localRel)
+			}
+			lakeForbidden, lakeErr := scanLakefileTOML(localRel, data)
+			if lakeErr != nil {
+				return loadedProject{}, lakeErr
+			}
+			proj.lakefiles = append(proj.lakefiles, loadedFileDigest{
+				relPath: localRel,
+				digest:  receipt.SHA256Digest(data),
+			})
+			proj.forbiddenMeta = append(proj.forbiddenMeta, lakeForbidden...)
+			continue
+		}
+		if !strings.HasSuffix(localRel, ".lean") {
+			continue
+		}
+		if len(proj.files) >= MaxLeanFiles {
+			return loadedProject{}, fmt.Errorf("lean project exceeds max file count of %d", MaxLeanFiles)
+		}
+		data, isSym, _, readErr := tree.ReadEntry(p)
+		if readErr != nil {
+			return loadedProject{}, fmt.Errorf("read %s: %w", p, readErr)
+		}
+		if isSym {
+			return loadedProject{}, fmt.Errorf("lean file %q must not be a symlink", localRel)
+		}
+		parsed, parseErr := ExtractDeclarations(localRel, data)
+		if parseErr != nil {
+			return loadedProject{}, parseErr
+		}
+		proj.files = append(proj.files, loadedLeanFile{
+			relPath: localRel,
+			digest:  receipt.SHA256Digest(data),
+			parsed:  parsed,
+		})
+		proj.decls = append(proj.decls, parsed.Declarations...)
+		proj.sorries = append(proj.sorries, parsed.SorryMatches...)
+		proj.forbiddenMeta = append(proj.forbiddenMeta, parsed.ForbiddenConstructs...)
+		if readToolchain && path.Base(localRel) == "lakefile.lean" {
+			lakeForbidden, lakeErr := scanLakefileLean(localRel, data)
+			if lakeErr != nil {
+				return loadedProject{}, lakeErr
+			}
+			proj.forbiddenMeta = append(proj.forbiddenMeta, lakeForbidden...)
+		}
+	}
+
+	return proj, nil
+}
+
+func loadProjectFromDir(projectDir string) (loadedProject, error) {
+	if strings.ContainsRune(projectDir, 0) {
+		return loadedProject{}, errors.New("project directory contains NUL byte")
+	}
+	cleanRoot := filepath.Clean(projectDir)
+	rootInfo, err := os.Lstat(cleanRoot)
+	if err != nil {
+		return loadedProject{}, fmt.Errorf("stat project directory %q: %w", projectDir, err)
+	}
+	if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
+		return loadedProject{}, fmt.Errorf("project directory %q must be a real directory", projectDir)
+	}
+
+	root, err := os.OpenRoot(cleanRoot)
+	if err != nil {
+		return loadedProject{}, fmt.Errorf("open project root %q: %w", projectDir, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	openedInfo, err := root.Stat(".")
+	if err != nil {
+		return loadedProject{}, fmt.Errorf("stat opened project root %q: %w", projectDir, err)
+	}
+	if !openedInfo.IsDir() || !os.SameFile(rootInfo, openedInfo) {
+		return loadedProject{}, fmt.Errorf("project directory %q changed during open", projectDir)
+	}
+
+	var proj loadedProject
+	// Optional lean-toolchain at root (reject symlinks and oversize files).
+	if tcInfo, tcStatErr := root.Lstat("lean-toolchain"); tcStatErr == nil {
+		if tcInfo.Mode()&os.ModeSymlink != 0 || !tcInfo.Mode().IsRegular() {
+			return loadedProject{}, errors.New("lean-toolchain must be a regular file (symlinks rejected)")
+		}
+		data, readErr := readRegularFileFromRoot(root, "lean-toolchain", tcInfo, MaxToolchainBytes)
+		if readErr != nil {
+			return loadedProject{}, fmt.Errorf("read lean-toolchain: %w", readErr)
+		}
+		tc, tcErr := parseToolchainBytes(data)
+		if tcErr != nil {
+			return loadedProject{}, fmt.Errorf("invalid lean-toolchain: %w", tcErr)
+		}
+		proj.toolchain = tc
+	} else if !errors.Is(tcStatErr, os.ErrNotExist) {
+		return loadedProject{}, fmt.Errorf("stat lean-toolchain: %w", tcStatErr)
+	}
+
+	if walkErr := walkConfinedLeanRoot(root, "", &proj); walkErr != nil {
+		return loadedProject{}, walkErr
+	}
+	return proj, nil
+}
+
+func walkConfinedLeanRoot(cur *os.Root, relPrefix string, proj *loadedProject) error {
+	dirFile, err := cur.Open(".")
+	if err != nil {
+		return fmt.Errorf("open directory %q: %w", relPrefix, err)
+	}
+	entries, readDirErr := dirFile.ReadDir(-1)
+	closeErr := dirFile.Close()
+	if readDirErr != nil {
+		return fmt.Errorf("read directory %q: %w", relPrefix, readDirErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close directory %q: %w", relPrefix, closeErr)
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name() < entries[j].Name()
+	})
+
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == ".lake" || name == ".git" {
+			continue
+		}
+		rel := name
+		if relPrefix != "" {
+			rel = relPrefix + "/" + name
+		}
+
+		info, statErr := cur.Lstat(name)
+		if statErr != nil {
+			return fmt.Errorf("stat %q: %w", rel, statErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("symlink %q is rejected inside confined lean project root", rel)
+		}
+		if info.IsDir() {
+			if subErr := walkSubdir(cur, name, rel, info, proj); subErr != nil {
+				return subErr
+			}
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if name == "lakefile.toml" {
+			data, readErr := readRegularFileFromRoot(cur, name, info, MaxLeanFileBytes)
+			if readErr != nil {
+				return fmt.Errorf("read %q: %w", rel, readErr)
+			}
+			lakeForbidden, lakeErr := scanLakefileTOML(rel, data)
+			if lakeErr != nil {
+				return lakeErr
+			}
+			proj.lakefiles = append(proj.lakefiles, loadedFileDigest{
+				relPath: rel,
+				digest:  receipt.SHA256Digest(data),
+			})
+			proj.forbiddenMeta = append(proj.forbiddenMeta, lakeForbidden...)
+			continue
+		}
+		if !strings.HasSuffix(name, ".lean") {
+			continue
+		}
+		if len(proj.files) >= MaxLeanFiles {
+			return fmt.Errorf("lean project exceeds max file count of %d", MaxLeanFiles)
+		}
+		data, readErr := readRegularFileFromRoot(cur, name, info, MaxLeanFileBytes)
+		if readErr != nil {
+			return fmt.Errorf("read %q: %w", rel, readErr)
+		}
+		parsed, parseErr := ExtractDeclarations(rel, data)
+		if parseErr != nil {
+			return parseErr
+		}
+		proj.files = append(proj.files, loadedLeanFile{
+			relPath: rel,
+			digest:  receipt.SHA256Digest(data),
+			parsed:  parsed,
+		})
+		proj.decls = append(proj.decls, parsed.Declarations...)
+		proj.sorries = append(proj.sorries, parsed.SorryMatches...)
+		proj.forbiddenMeta = append(proj.forbiddenMeta, parsed.ForbiddenConstructs...)
+		if name == "lakefile.lean" {
+			lakeForbidden, lakeErr := scanLakefileLean(rel, data)
+			if lakeErr != nil {
+				return lakeErr
+			}
+			proj.forbiddenMeta = append(proj.forbiddenMeta, lakeForbidden...)
+		}
+	}
+	return nil
+}
+
+func walkSubdir(parent *os.Root, name, rel string, expectedInfo os.FileInfo, proj *loadedProject) error {
+	sub, err := parent.OpenRoot(name)
+	if err != nil {
+		return fmt.Errorf("open subdirectory %q: %w", rel, err)
+	}
+	defer func() { _ = sub.Close() }()
+
+	subInfo, err := sub.Stat(".")
+	if err != nil {
+		return fmt.Errorf("stat opened subdirectory %q: %w", rel, err)
+	}
+	if !subInfo.IsDir() || !os.SameFile(expectedInfo, subInfo) {
+		return fmt.Errorf("subdirectory %q changed during open", rel)
+	}
+	return walkConfinedLeanRoot(sub, rel, proj)
+}
+
+func readRegularFileFromRoot(root *os.Root, name string, expectedInfo os.FileInfo, maxBytes int64) ([]byte, error) {
+	f, err := root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	openedInfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !openedInfo.Mode().IsRegular() || !os.SameFile(expectedInfo, openedInfo) {
+		return nil, fmt.Errorf("%q changed or is not a regular file", name)
+	}
+	if openedInfo.Size() > maxBytes {
+		return nil, fmt.Errorf("%q exceeds max size of %d bytes", name, maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%q exceeds max size of %d bytes", name, maxBytes)
+	}
+	return data, nil
+}
+
+func parseToolchainBytes(data []byte) (string, error) {
+	if int64(len(data)) > MaxToolchainBytes {
+		return "", fmt.Errorf("exceeds max size of %d bytes", MaxToolchainBytes)
+	}
+	if bytes.IndexByte(data, 0) >= 0 {
+		return "", errors.New("contains NUL byte")
+	}
+	if !utf8.Valid(data) {
+		return "", errors.New("contains invalid UTF-8")
+	}
+	trimmed := strings.TrimSpace(string(data))
+	if strings.ContainsAny(trimmed, "\r\n") {
+		return "", errors.New("must be a single line")
+	}
+	return trimmed, nil
+}
+
+func buildAxiomCheckScript(decls []Declaration) (script string, publicCount int, err error) {
+	var modules []string
+	var theorems []string
+	seenMod := make(map[string]bool)
+	seenThm := make(map[string]bool)
+
+	for _, d := range decls {
+		if d.Kind != DeclTheorem && d.Kind != DeclLemma {
+			continue
+		}
+		if d.Private {
+			continue
+		}
+		if !isSafeLeanQualifiedName(d.FullName) {
+			return "", 0, fmt.Errorf("unsafe theorem name %q for #print axioms", d.FullName)
+		}
+		modName, modErr := moduleNameFromRelPath(d.File)
+		if modErr != nil {
+			return "", 0, fmt.Errorf("derive module name for %q: %w", d.File, modErr)
+		}
+		if !seenMod[modName] {
+			seenMod[modName] = true
+			modules = append(modules, modName)
+		}
+		if !seenThm[d.FullName] {
+			seenThm[d.FullName] = true
+			theorems = append(theorems, d.FullName)
+		}
+	}
+
+	sort.Strings(modules)
+	sort.Strings(theorems)
+
+	var b strings.Builder
+	for _, mod := range modules {
+		fmt.Fprintf(&b, "import %s\n", mod)
+	}
+	for _, thm := range theorems {
+		fmt.Fprintf(&b, "#print axioms %s\n", thm)
+	}
+	return b.String(), len(theorems), nil
+}
+
+func moduleNameFromRelPath(relPath string) (string, error) {
+	slashed := strings.TrimPrefix(filepath.ToSlash(relPath), "./")
+	if !strings.HasSuffix(slashed, ".lean") {
+		return "", fmt.Errorf("path %q does not end with .lean", relPath)
+	}
+	mod := strings.ReplaceAll(strings.TrimSuffix(slashed, ".lean"), "/", ".")
+	if !isSafeLeanQualifiedName(mod) {
+		return "", fmt.Errorf("derived module name %q is not a safe Lean identifier", mod)
+	}
+	return mod, nil
+}
+
+type boundedBuffer struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+	tail      string
+	sawSorry  bool
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	origLen := len(p)
+	if !b.sawSorry {
+		window := b.tail + string(p)
+		if containsDeclarationUsesSorry(window) {
+			b.sawSorry = true
+		}
+		const overlap = 64
+		if len(window) > overlap {
+			b.tail = window[len(window)-overlap:]
+		} else {
+			b.tail = window
+		}
+	}
+	remaining := b.limit - b.buf.Len()
+	if remaining <= 0 {
+		b.truncated = true
+		return origLen, nil
+	}
+	if len(p) > remaining {
+		_, _ = b.buf.Write(p[:remaining])
+		b.truncated = true
+		return origLen, nil
+	}
+	_, _ = b.buf.Write(p)
+	return origLen, nil
+}
+
+func (b *boundedBuffer) snapshot() (text string, truncated, sawSorry bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String(), b.truncated, b.sawSorry
+}
+
+func runBoundedCombined(ctx context.Context, workDir, exe string, args ...string) (outStr string, sawSorry bool, err error) {
+	cmd := exec.CommandContext(ctx, exe, args...)
+	cmd.Dir = workDir
+	cmd.WaitDelay = cmdWaitDelay
+	out := &boundedBuffer{limit: maxCapturedCmdBytes}
+	cmd.Stdout = out
+	cmd.Stderr = out
+	runErr := cmd.Run()
+	text, _, saw := out.snapshot()
+	return text, saw, runErr
+}
+
+func runBoundedStdio(ctx context.Context, workDir, stdin, exe string, args ...string) (stdout, stderr string, outTruncated, sawSorry bool, err error) {
+	cmd := exec.CommandContext(ctx, exe, args...)
+	cmd.Dir = workDir
+	cmd.WaitDelay = cmdWaitDelay
+	cmd.Stdin = strings.NewReader(stdin)
+	outBuf := &boundedBuffer{limit: maxCapturedCmdBytes}
+	errBuf := &boundedBuffer{limit: maxCapturedCmdBytes}
+	cmd.Stdout = outBuf
+	cmd.Stderr = errBuf
+	runErr := cmd.Run()
+	outText, outTrunc, outSorry := outBuf.snapshot()
+	errText, _, errSorry := errBuf.snapshot()
+	return outText, errText, outTrunc, outSorry || errSorry, runErr
+}
+
+func hasLeanErrorLine(stderr string) bool {
+	for _, line := range strings.Split(strings.ReplaceAll(stderr, "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" && isLeanDiagnosticErrorLine(trimmed) {
+			return true
+		}
+	}
+	return false
+}
+
+func firstNonEmptyLine(s string) string {
+	for _, line := range strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func joinNonEmpty(parts ...string) string {
+	var nonEmpty []string
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			nonEmpty = append(nonEmpty, trimmed)
+		}
+	}
+	return strings.Join(nonEmpty, "\n")
+}
+
+func truncateBuildOutput(raw string) string {
+	if len(raw) <= MaxBuildOutputBytes {
+		return raw
+	}
+	// Trim cleanly on a UTF-8 rune boundary.
+	cut := MaxBuildOutputBytes
+	for cut > 0 && !utf8.RuneStart(raw[cut]) {
+		cut--
+	}
+	return raw[:cut] + "\n... (output truncated)"
+}
+
+func computeEvidenceDigest(proj loadedProject, approvedAxioms []string, parsedAxioms map[string][]string) string {
+	type fileDigest struct {
+		Path   string `json:"path"`
+		Digest string `json:"digest"`
+	}
+	files := make([]fileDigest, 0, len(proj.files)+len(proj.lakefiles))
+	seen := make(map[string]bool, len(proj.files)+len(proj.lakefiles))
+	for _, f := range proj.files {
+		if seen[f.relPath] {
+			continue
+		}
+		seen[f.relPath] = true
+		files = append(files, fileDigest{Path: f.relPath, Digest: f.digest})
+	}
+	for _, lf := range proj.lakefiles {
+		if seen[lf.relPath] {
+			continue
+		}
+		seen[lf.relPath] = true
+		files = append(files, fileDigest{Path: lf.relPath, Digest: lf.digest})
+	}
+	sort.Slice(files, func(i, j int) bool {
+		return files[i].Path < files[j].Path
+	})
+
+	payload := struct {
+		Files          []fileDigest        `json:"files"`
+		Toolchain      string              `json:"toolchain,omitempty"`
+		ApprovedAxioms []string            `json:"approved_axioms,omitempty"`
+		TheoremAxioms  map[string][]string `json:"theorem_axioms,omitempty"`
+	}{
+		Files:          files,
+		Toolchain:      proj.toolchain,
+		ApprovedAxioms: slices.Clone(approvedAxioms),
+		TheoremAxioms:  parsedAxioms,
+	}
+	digest, err := receipt.CanonicalDigest(payload)
+	if err != nil {
+		return ""
+	}
+	return digest
+}

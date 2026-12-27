@@ -1,0 +1,575 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"unicode"
+
+	"github.com/mattpjohnston/latis/internal/gitutil"
+	"github.com/mattpjohnston/latis/internal/lean4"
+	"github.com/mattpjohnston/latis/internal/lrat"
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/sshdiff"
+)
+
+func printProofUsage() {
+	fmt.Fprintln(os.Stderr, `Usage:
+  latis proof lrat --cnf <file> --proof <file> [--obligation-id <id>] [--max-steps <n>] [--receipt-obligation <out.json>] [--json]
+  latis proof lean [path] [--base <ref>] [--head <ref>] [--repo <dir>] [--axioms <csv>] [--obligation-id <id>] [--no-exec] [--json]
+  latis proof sshd-diff [repo] --config <rel-path> [--base <ref>] [--head <ref>] [--policy <name>] [--strict-alg-subset] [--match-context <ctx>] [--obligation-id <id>] [--json]`)
+}
+
+func runProof(ctx context.Context, args []string) (int, error) {
+	if len(args) == 0 {
+		printProofUsage()
+		return 2, errors.New("proof subcommand is required (valid: lrat, lean, sshd-diff)")
+	}
+	switch args[0] {
+	case "-h", "--help", "help":
+		printProofUsage()
+		return 0, nil
+	case "lrat":
+		return runProofLRAT(ctx, args[1:])
+	case "lean":
+		return runProofLean(ctx, args[1:])
+	case "sshd-diff":
+		return runProofSSHDDiff(ctx, args[1:])
+	default:
+		return 2, fmt.Errorf("unknown proof subcommand %q (valid: lrat, lean, sshd-diff)", args[0])
+	}
+}
+
+func proofExitCode(outcome model.CheckOutcome) int {
+	if outcome == model.OutcomeProven {
+		return 0
+	}
+	return 1
+}
+
+func parseCommaListStrict(flagName, raw string) ([]string, error) {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if strings.ContainsRune(part, 0) {
+			return nil, fmt.Errorf("invalid %s: contains NUL byte", flagName)
+		}
+		tok := strings.TrimSpace(part)
+		if tok == "" {
+			return nil, fmt.Errorf("invalid %s: empty item in comma-separated list", flagName)
+		}
+		out = append(out, tok)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("invalid %s: must not be empty", flagName)
+	}
+	return out, nil
+}
+
+func parseSingleOptionalPositional(fs *flag.FlagSet, args []string, subcmd string) (pos string, explicit bool, err error) {
+	if len(args) > 0 && args[0] == "help" {
+		fs.Usage()
+		return "", false, flag.ErrHelp
+	}
+	parseArgs := args
+	hasLeading := false
+	leading := ""
+	if len(parseArgs) > 0 && !strings.HasPrefix(parseArgs[0], "-") {
+		hasLeading = true
+		leading = parseArgs[0]
+		parseArgs = parseArgs[1:]
+	}
+	if parseErr := fs.Parse(parseArgs); parseErr != nil {
+		return "", false, parseErr
+	}
+	var all []string
+	if hasLeading {
+		all = append(all, leading)
+	}
+	all = append(all, fs.Args()...)
+	if len(all) > 1 {
+		return "", false, fmt.Errorf("unexpected extra arguments to proof %s: %v", subcmd, all[1:])
+	}
+	if len(all) == 1 {
+		if strings.TrimSpace(all[0]) == "" {
+			return "", false, fmt.Errorf("positional argument to proof %s must not be empty", subcmd)
+		}
+		return all[0], true, nil
+	}
+	return "", false, nil
+}
+
+func writeJSONFileAtomic(destPath string, v any) error {
+	if strings.TrimSpace(destPath) == "" || strings.ContainsRune(destPath, 0) {
+		return errors.New("invalid output JSON file path")
+	}
+	payload, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode JSON for %q: %w", destPath, err)
+	}
+	payload = append(payload, '\n')
+
+	dir := filepath.Dir(destPath)
+	if mkErr := os.MkdirAll(dir, 0o750); mkErr != nil {
+		return fmt.Errorf("create output directory %q: %w", dir, mkErr)
+	}
+	tmp, tmpErr := os.CreateTemp(dir, ".latis-obligation-*.tmp")
+	if tmpErr != nil {
+		return fmt.Errorf("create temp output file: %w", tmpErr)
+	}
+	tmpPath := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp output file: %w", err)
+	}
+	if _, err := tmp.Write(payload); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp output file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp output file: %w", err)
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		return fmt.Errorf("move output file to %q: %w", destPath, err)
+	}
+	ok = true
+	return nil
+}
+
+func validateProofGitRef(flagName, raw string) (string, error) {
+	ref := strings.TrimSpace(raw)
+	if ref == "" {
+		return "", fmt.Errorf("%s must not be empty", flagName)
+	}
+	if strings.HasPrefix(ref, "-") {
+		return "", fmt.Errorf("invalid %s %q: leading '-' is not allowed", flagName, raw)
+	}
+	for _, r := range ref {
+		if r == 0 || r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return "", fmt.Errorf("invalid %s %q: contains control or whitespace character", flagName, raw)
+		}
+	}
+	return ref, nil
+}
+
+func resolveProofGitCommit(ctx context.Context, repoRoot, flagName, rawRef string) (string, error) {
+	ref, err := validateProofGitRef(flagName, rawRef)
+	if err != nil {
+		return "", err
+	}
+	cmd := gitutil.Command(ctx, repoRoot, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if runErr := cmd.Run(); runErr != nil {
+		detail := strings.TrimSpace(stderr.String())
+		if detail != "" {
+			return "", fmt.Errorf("resolve %s %q in %q: %w (%s)", flagName, ref, repoRoot, runErr, detail)
+		}
+		return "", fmt.Errorf("resolve %s %q in %q: %w", flagName, ref, repoRoot, runErr)
+	}
+	sha := strings.TrimSpace(stdout.String())
+	if sha == "" {
+		return "", fmt.Errorf("resolve %s %q: empty commit SHA", flagName, ref)
+	}
+	return sha, nil
+}
+
+func runProofLRAT(ctx context.Context, args []string) (int, error) {
+	fs := flag.NewFlagSet("proof lrat", flag.ContinueOnError)
+	fs.Usage = func() {
+		fmt.Fprintln(os.Stderr, "Usage: latis proof lrat --cnf <file> --proof <file> [--obligation-id <id>] [--max-steps <n>] [--receipt-obligation <out.json>] [--json]")
+		fs.PrintDefaults()
+	}
+	cnfPath := fs.String("cnf", "", "path to DIMACS CNF formula file (required)")
+	proofPath := fs.String("proof", "", "path to ASCII LRAT proof file (required)")
+	obligationID := fs.String("obligation-id", "", "optional obligation ID (default: "+lrat.DefaultObligationID+")")
+	maxSteps := fs.Int("max-steps", 0, "optional maximum LRAT proof steps to verify (0 uses default limit)")
+	receiptObPath := fs.String("receipt-obligation", "", "optional path to write receipt-compatible obligation JSON (0600)")
+	jsonOut := fs.Bool("json", false, "print structured JSON result to stdout")
+
+	if len(args) > 0 && args[0] == "help" {
+		fs.Usage()
+		return 0, nil
+	}
+	if err := fs.Parse(args); err != nil {
+		return 2, err
+	}
+	if fs.NArg() > 0 {
+		return 2, fmt.Errorf("unexpected positional arguments to proof lrat: %v", fs.Args())
+	}
+	if strings.TrimSpace(*cnfPath) == "" {
+		return 2, errors.New("--cnf <file> is required")
+	}
+	if strings.TrimSpace(*proofPath) == "" {
+		return 2, errors.New("--proof <file> is required")
+	}
+	if *obligationID != "" && strings.TrimSpace(*obligationID) == "" {
+		return 2, errors.New("invalid --obligation-id: must not be whitespace-only")
+	}
+	if *maxSteps < 0 {
+		return 2, fmt.Errorf("invalid --max-steps %d (must be >= 0)", *maxSteps)
+	}
+	if *receiptObPath != "" && strings.TrimSpace(*receiptObPath) == "" {
+		return 2, errors.New("invalid --receipt-obligation path: must not be whitespace-only")
+	}
+
+	res, err := lrat.VerifyFiles(*cnfPath, *proofPath, lrat.VerifyOptions{
+		Context:      ctx,
+		ObligationID: strings.TrimSpace(*obligationID),
+		LatisVersion: version,
+		MaxSteps:     *maxSteps,
+	})
+	if err != nil {
+		return 2, err
+	}
+
+	if *receiptObPath != "" {
+		if writeErr := writeJSONFileAtomic(*receiptObPath, res.Obligation); writeErr != nil {
+			return 2, writeErr
+		}
+	}
+
+	if *jsonOut {
+		writeJSON(res)
+	} else {
+		fmt.Print(lrat.RenderText(res))
+	}
+	return proofExitCode(res.Outcome), nil
+}
+
+func evalPathWithFallback(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	cur := filepath.Clean(p)
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(p)
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{resolved}, tail...)
+			return filepath.Join(parts...)
+		}
+	}
+}
+
+func resolveRelInsideRepo(repoRoot, candidate string) (string, bool) {
+	evalRepo := evalPathWithFallback(repoRoot)
+	evalCand := evalPathWithFallback(candidate)
+	rel, err := filepath.Rel(evalRepo, evalCand)
+	if err != nil {
+		return "", false
+	}
+	if rel == "." {
+		return "", true
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", false
+	}
+	return filepath.ToSlash(rel), true
+}
+
+func gitTopLevelDir(ctx context.Context, dir string) (string, error) {
+	cmd := gitutil.Command(ctx, dir, "rev-parse", "--show-toplevel")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		detail := strings.TrimSpace(stderr.String())
+		if detail != "" {
+			return "", fmt.Errorf("locate git repository for %q: %w (%s)", dir, err, detail)
+		}
+		return "", fmt.Errorf("locate git repository for %q: %w", dir, err)
+	}
+	top := strings.TrimSpace(stdout.String())
+	if top == "" {
+		return "", fmt.Errorf("locate git repository for %q: empty toplevel", dir)
+	}
+	return filepath.Abs(top)
+}
+
+func gitCheckoutMatchesCommit(ctx context.Context, repoRoot, commitSHA string) bool {
+	headOut, err := gitutil.Command(ctx, repoRoot, "rev-parse", "--verify", "--quiet", "HEAD^{commit}").Output()
+	if err != nil || strings.TrimSpace(string(headOut)) != commitSHA {
+		return false
+	}
+	statusOut, err := gitutil.Command(ctx, repoRoot, "status", "--porcelain").Output()
+	return err == nil && len(bytes.TrimSpace(statusOut)) == 0
+}
+
+func runProofLean(ctx context.Context, args []string) (int, error) {
+	fs := flag.NewFlagSet("proof lean", flag.ContinueOnError)
+	fs.Usage = func() {
+		fmt.Fprintln(os.Stderr, "Usage: latis proof lean [path] [--base <ref>] [--head <ref>] [--repo <dir>] [--axioms <csv>] [--obligation-id <id>] [--no-exec] [--json]")
+		fs.PrintDefaults()
+	}
+	baseRef := fs.String("base", "", "optional base git ref for theorem-signature anti-drift")
+	headRef := fs.String("head", "", "optional head git ref for theorem-signature anti-drift (default: HEAD when git anti-drift is enabled)")
+	repoDir := fs.String("repo", "", "optional git repository root for theorem-signature anti-drift")
+	axiomsCSV := fs.String("axioms", "", "optional comma-separated approved Lean 4 axioms")
+	obligationID := fs.String("obligation-id", "", "optional obligation ID (default: "+lean4.DefaultObligationID+")")
+	noExec := fs.Bool("no-exec", false, "skip lake build and #print axioms (still runs static anti-drift and sorry/admit scan)")
+	jsonOut := fs.Bool("json", false, "print structured JSON result to stdout")
+
+	pos, posExplicit, err := parseSingleOptionalPositional(fs, args, "lean")
+	if err != nil {
+		return 2, err
+	}
+	if *baseRef != "" && strings.TrimSpace(*baseRef) == "" {
+		return 2, errors.New("invalid --base: must not be whitespace-only")
+	}
+	if *headRef != "" && strings.TrimSpace(*headRef) == "" {
+		return 2, errors.New("invalid --head: must not be whitespace-only")
+	}
+	if *repoDir != "" && strings.TrimSpace(*repoDir) == "" {
+		return 2, errors.New("invalid --repo: must not be whitespace-only")
+	}
+	if *obligationID != "" && strings.TrimSpace(*obligationID) == "" {
+		return 2, errors.New("invalid --obligation-id: must not be whitespace-only")
+	}
+
+	axiomsExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "axioms" {
+			axiomsExplicit = true
+		}
+	})
+	var axioms []string
+	if axiomsExplicit {
+		var axErr error
+		axioms, axErr = parseCommaListStrict("--axioms", *axiomsCSV)
+		if axErr != nil {
+			return 2, axErr
+		}
+	}
+
+	opts := lean4.Options{
+		ApprovedAxioms: axioms,
+		NoExec:         *noExec,
+		ObligationID:   strings.TrimSpace(*obligationID),
+		LatisVersion:   version,
+	}
+
+	gitMode := *baseRef != "" || *headRef != "" || *repoDir != ""
+	if !gitMode {
+		target := "."
+		if posExplicit {
+			target = pos
+		}
+		absTarget, absErr := filepath.Abs(target)
+		if absErr != nil {
+			return 2, fmt.Errorf("resolve lean project path %q: %w", target, absErr)
+		}
+		info, statErr := os.Stat(absTarget)
+		if statErr != nil || !info.IsDir() {
+			return 2, fmt.Errorf("lean project path %q must be an existing directory", target)
+		}
+		opts.ProjectDir = absTarget
+	} else {
+		var absRepo, relDir string
+		if *repoDir != "" {
+			var absErr error
+			absRepo, absErr = filepath.Abs(*repoDir)
+			if absErr != nil {
+				return 2, fmt.Errorf("resolve --repo %q: %w", *repoDir, absErr)
+			}
+			info, statErr := os.Stat(absRepo)
+			if statErr != nil || !info.IsDir() {
+				return 2, fmt.Errorf("--repo path %q must be an existing directory", *repoDir)
+			}
+			if posExplicit && strings.TrimSpace(pos) != "." {
+				absPos, posAbsErr := filepath.Abs(pos)
+				if posAbsErr != nil {
+					return 2, fmt.Errorf("resolve lean path %q: %w", pos, posAbsErr)
+				}
+				if rel, ok := resolveRelInsideRepo(absRepo, absPos); ok {
+					relDir = rel
+				} else if !filepath.IsAbs(pos) {
+					joined := filepath.Join(absRepo, filepath.FromSlash(pos))
+					rel, ok := resolveRelInsideRepo(absRepo, joined)
+					if !ok {
+						return 2, fmt.Errorf("lean path %q escapes repository %q", pos, absRepo)
+					}
+					relDir = rel
+				} else {
+					return 2, fmt.Errorf("lean path %q is outside repository %q", pos, absRepo)
+				}
+			}
+		} else {
+			target := "."
+			if posExplicit {
+				target = pos
+			}
+			absTarget, absErr := filepath.Abs(target)
+			if absErr != nil {
+				return 2, fmt.Errorf("resolve lean project path %q: %w", target, absErr)
+			}
+			info, statErr := os.Stat(absTarget)
+			if statErr != nil || !info.IsDir() {
+				return 2, fmt.Errorf("lean project path %q must be an existing directory", target)
+			}
+			var topErr error
+			absRepo, topErr = gitTopLevelDir(ctx, absTarget)
+			if topErr != nil {
+				return 2, topErr
+			}
+			rel, ok := resolveRelInsideRepo(absRepo, absTarget)
+			if !ok {
+				return 2, fmt.Errorf("lean path %q is outside git repository %q", target, absRepo)
+			}
+			relDir = rel
+		}
+
+		base := strings.TrimSpace(*baseRef)
+		if base == "" {
+			base = "main"
+		}
+		head := strings.TrimSpace(*headRef)
+		if head == "" {
+			head = "HEAD"
+		}
+		baseSHA, baseErr := resolveProofGitCommit(ctx, absRepo, "--base", base)
+		if baseErr != nil {
+			return 2, baseErr
+		}
+		headSHA, headErr := resolveProofGitCommit(ctx, absRepo, "--head", head)
+		if headErr != nil {
+			return 2, headErr
+		}
+
+		workRoot := absRepo
+		if !*noExec && !gitCheckoutMatchesCommit(ctx, absRepo, headSHA) {
+			wtParent, mkErr := os.MkdirTemp("", "latis-proof-lean-wt-*")
+			if mkErr != nil {
+				return 2, fmt.Errorf("create temp worktree dir: %w", mkErr)
+			}
+			wtDir := filepath.Join(wtParent, "checkout")
+			defer func() {
+				_ = gitutil.Command(context.Background(), absRepo, "worktree", "remove", "--force", wtDir).Run()
+				_ = os.RemoveAll(wtParent)
+			}()
+			if out, wtErr := gitutil.Command(ctx, absRepo, "worktree", "add", "--detach", wtDir, headSHA).CombinedOutput(); wtErr != nil {
+				return 2, fmt.Errorf("checkout detached worktree at %s: %w (%s)", gitutil.ShortSHA(headSHA), wtErr, strings.TrimSpace(string(out)))
+			}
+			workRoot = wtDir
+		}
+
+		projectDir := workRoot
+		if relDir != "" {
+			projectDir = filepath.Join(workRoot, filepath.FromSlash(relDir))
+		}
+		opts.RepoRoot = absRepo
+		opts.RelDir = relDir
+		opts.BaseSHA = baseSHA
+		opts.HeadSHA = headSHA
+		opts.ProjectDir = projectDir
+	}
+
+	res := lean4.VerifyProject(ctx, opts)
+	if *jsonOut {
+		writeJSON(res)
+	} else {
+		fmt.Print(lean4.RenderText(res))
+	}
+	return proofExitCode(res.Outcome), nil
+}
+
+func runProofSSHDDiff(ctx context.Context, args []string) (int, error) {
+	fs := flag.NewFlagSet("proof sshd-diff", flag.ContinueOnError)
+	fs.Usage = func() {
+		fmt.Fprintln(os.Stderr, "Usage: latis proof sshd-diff [repo] --config <rel-path> [--base <ref>] [--head <ref>] [--policy <name>] [--strict-alg-subset] [--match-context <ctx>] [--obligation-id <id>] [--json]")
+		fs.PrintDefaults()
+	}
+	configRel := fs.String("config", "", "repository-relative path to sshd_config (required)")
+	baseRef := fs.String("base", "main", "base git ref or commit SHA")
+	headRef := fs.String("head", "HEAD", "head git ref or commit SHA")
+	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
+	strictAlgSubset := fs.Bool("strict-alg-subset", false, "require strict algorithm subset (H ⊆ B) without policy-aware PQC additions")
+	matchCtx := fs.String("match-context", "", "optional sshd -T -C match context")
+	obligationID := fs.String("obligation-id", "", "optional obligation ID (default: "+sshdiff.DefaultObligationID+")")
+	jsonOut := fs.Bool("json", false, "print structured JSON result to stdout")
+
+	pos, posExplicit, err := parseSingleOptionalPositional(fs, args, "sshd-diff")
+	if err != nil {
+		return 2, err
+	}
+	repo := "."
+	if posExplicit {
+		repo = pos
+	}
+	if strings.TrimSpace(*configRel) == "" {
+		return 2, errors.New("--config <rel-path> is required")
+	}
+	if strings.TrimSpace(*baseRef) == "" {
+		return 2, errors.New("invalid --base: must not be empty")
+	}
+	if strings.TrimSpace(*headRef) == "" {
+		return 2, errors.New("invalid --head: must not be empty")
+	}
+	if *matchCtx != "" && strings.TrimSpace(*matchCtx) == "" {
+		return 2, errors.New("invalid --match-context: must not be whitespace-only")
+	}
+	if *obligationID != "" && strings.TrimSpace(*obligationID) == "" {
+		return 2, errors.New("invalid --obligation-id: must not be whitespace-only")
+	}
+
+	pol, polErr := policy.Default(*polName)
+	if polErr != nil {
+		return 2, polErr
+	}
+
+	absRepo, absErr := filepath.Abs(repo)
+	if absErr != nil {
+		return 2, fmt.Errorf("resolve repository %q: %w", repo, absErr)
+	}
+	info, statErr := os.Stat(absRepo)
+	if statErr != nil || !info.IsDir() {
+		return 2, fmt.Errorf("repository path %q must be an existing directory", repo)
+	}
+
+	baseSHA, baseErr := resolveProofGitCommit(ctx, absRepo, "--base", *baseRef)
+	if baseErr != nil {
+		return 2, baseErr
+	}
+	headSHA, headErr := resolveProofGitCommit(ctx, absRepo, "--head", *headRef)
+	if headErr != nil {
+		return 2, headErr
+	}
+
+	res := sshdiff.EvaluateGitRange(ctx, sshdiff.RangeOptions{
+		RepoRoot:              absRepo,
+		RelPath:               *configRel,
+		BaseSHA:               baseSHA,
+		HeadSHA:               headSHA,
+		Policy:                pol,
+		MatchContext:          strings.TrimSpace(*matchCtx),
+		StrictAlgorithmSubset: *strictAlgSubset,
+		ObligationID:          strings.TrimSpace(*obligationID),
+		LatisVersion:          version,
+	})
+	if *jsonOut {
+		writeJSON(res)
+	} else {
+		fmt.Print(sshdiff.RenderText(res))
+	}
+	return proofExitCode(res.Outcome), nil
+}

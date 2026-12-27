@@ -1,0 +1,220 @@
+// Package lean4 implements a pure-Go Lean 4 theorem-signature anti-drift gate,
+// static sorry/admit detector, #print axioms verifier, and lake build runner.
+package lean4
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/receipt"
+)
+
+const (
+	// SchemaVersion identifies the versioned JSON schema for Lean 4 gate results.
+	SchemaVersion = "latis-lean4-gate/v1"
+	// DefaultObligationID is the default receipt obligation ID for Lean 4 verification.
+	DefaultObligationID = "lean4.lake_build"
+	// AntiDriftObligationID is the counterexample obligation ID for theorem-signature anti-drift.
+	AntiDriftObligationID = "lean4.theorem_signature.anti_drift"
+	// DefaultTimeout bounds lake build and axiom checking when Options.Timeout is zero.
+	DefaultTimeout = 5 * time.Minute
+	// MaxLeanFileBytes caps the maximum size of a single .lean source file parsed by Latis.
+	MaxLeanFileBytes int64 = 2 * 1024 * 1024
+	// MaxLeanFiles caps the maximum number of .lean files inspected in a single project.
+	MaxLeanFiles = 4096
+	// MaxToolchainBytes caps the maximum size of a lean-toolchain file.
+	MaxToolchainBytes int64 = 4096
+	// MaxBuildOutputBytes caps the build output retained in Result.BuildOutput.
+	MaxBuildOutputBytes = 64 * 1024
+)
+
+// DeclarationKind classifies a Lean 4 declaration tracked for anti-drift and axiom checks.
+type DeclarationKind string
+
+// DeclarationKind values.
+const (
+	DeclTheorem DeclarationKind = "theorem"
+	DeclLemma   DeclarationKind = "lemma"
+	DeclAxiom   DeclarationKind = "axiom"
+)
+
+// Declaration represents an extracted Lean 4 theorem, lemma, or axiom declaration.
+type Declaration struct {
+	File                string          `json:"file"`
+	Line                int             `json:"line"`
+	Kind                DeclarationKind `json:"kind"`
+	Name                string          `json:"name"`
+	FullName            string          `json:"full_name"`
+	Private             bool            `json:"private,omitempty"`
+	SignatureNormalized string          `json:"signature_normalized"`
+}
+
+// SorryMatch records an occurrence of sorry or admit outside comments and string literals.
+type SorryMatch struct {
+	File    string `json:"file"`
+	Line    int    `json:"line"`
+	Token   string `json:"token"`
+	Snippet string `json:"snippet"`
+}
+
+// ForbiddenConstruct records a disallowed Lean 4 metaprogramming, init-hook, or FFI override
+// construct outside comments and string literals that could spoof `#print axioms` or bypass proof checks.
+type ForbiddenConstruct struct {
+	File    string `json:"file"`
+	Line    int    `json:"line"`
+	Token   string `json:"token"`
+	Snippet string `json:"snippet"`
+}
+
+// ParsedFile holds extracted declarations, sorry/admit findings, and forbidden constructs for one Lean 4 source file.
+type ParsedFile struct {
+	RelPath             string               `json:"rel_path"`
+	Declarations        []Declaration        `json:"declarations,omitempty"`
+	HasSorryOrAdmit     bool                 `json:"has_sorry_or_admit"`
+	SorryMatches        []SorryMatch         `json:"sorry_matches,omitempty"`
+	ForbiddenConstructs []ForbiddenConstruct `json:"forbidden_constructs,omitempty"`
+}
+
+// DriftViolation describes a base-vs-head theorem signature drift or unapproved axiom introduction.
+type DriftViolation struct {
+	Kind          string `json:"kind"`
+	Name          string `json:"name"`
+	BaseFile      string `json:"base_file,omitempty"`
+	HeadFile      string `json:"head_file,omitempty"`
+	BaseSignature string `json:"base_signature,omitempty"`
+	HeadSignature string `json:"head_signature,omitempty"`
+	Detail        string `json:"detail"`
+}
+
+// AxiomViolation describes a forbidden, unapproved, missing, or uncheckable theorem axiom report.
+type AxiomViolation struct {
+	Theorem string `json:"theorem"`
+	Axiom   string `json:"axiom,omitempty"`
+	Kind    string `json:"kind"`
+	Detail  string `json:"detail"`
+}
+
+// Options configures Lean 4 proof and theorem-signature anti-drift verification.
+//
+// When RepoRoot, BaseSHA, and HeadSHA are all set, base-vs-head theorem-signature
+// anti-drift reads immutable git trees via gitutil and executes before any build step.
+// In execution mode (NoExec == false), ProjectDir must point to the checked-out
+// Lean project directory to build (callers verifying a HeadSHA different from the
+// working tree should check out a detached worktree and pass its path as ProjectDir).
+type Options struct {
+	ProjectDir     string
+	RepoRoot       string
+	RelDir         string
+	BaseSHA        string
+	HeadSHA        string
+	ApprovedAxioms []string
+	NoExec         bool
+	Timeout        time.Duration
+	ObligationID   string
+	LatisVersion   string
+	LookPath       func(string) (string, error)
+}
+
+// Result captures the full Lean 4 gate evaluation, violations, counterexample, and obligation entry.
+type Result struct {
+	Schema          string                  `json:"schema"`
+	Outcome         model.CheckOutcome      `json:"outcome"`
+	ReasonCode      model.ReasonCode        `json:"reason_code,omitempty"`
+	Summary         string                  `json:"summary"`
+	Toolchain       string                  `json:"toolchain,omitempty"`
+	ApprovedAxioms  []string                `json:"approved_axioms,omitempty"`
+	TheoremsChecked int                     `json:"theorems_checked"`
+	FilesChecked    int                     `json:"files_checked"`
+	DriftViolations []DriftViolation        `json:"drift_violations,omitempty"`
+	AxiomViolations []AxiomViolation        `json:"axiom_violations,omitempty"`
+	Counterexample  *model.Counterexample   `json:"counterexample,omitempty"`
+	BuildOutput     string                  `json:"build_output,omitempty"`
+	ElapsedMS       float64                 `json:"elapsed_ms"`
+	Obligation      receipt.ObligationEntry `json:"obligation"`
+}
+
+// RenderText formats a Lean 4 gate Result as concise, decision-first plain text
+// legible at 80 columns without relying on ANSI color or column padding.
+func RenderText(res Result) string {
+	var b strings.Builder
+
+	decision := strings.ToUpper(string(res.Outcome))
+	if decision == "" {
+		decision = "UNKNOWN"
+	}
+
+	var headlineParts []string
+	if res.ReasonCode != model.ReasonNone {
+		headlineParts = append(headlineParts, string(res.ReasonCode))
+	}
+	headlineParts = append(headlineParts,
+		formatLeanCount(res.TheoremsChecked, "theorem", "theorems"),
+		formatLeanCount(res.FilesChecked, "file", "files"),
+	)
+	if len(res.DriftViolations) > 0 {
+		headlineParts = append(headlineParts, fmt.Sprintf("%d drift", len(res.DriftViolations)))
+	}
+	if len(res.AxiomViolations) > 0 {
+		headlineParts = append(headlineParts, formatLeanCount(len(res.AxiomViolations), "axiom violation", "axiom violations"))
+	}
+	fmt.Fprintf(&b, "Lean 4 Gate: %s (%s)\n", decision, strings.Join(headlineParts, ", "))
+
+	if res.Summary != "" {
+		fmt.Fprintf(&b, "Summary: %s\n", res.Summary)
+	}
+	if res.Obligation.ID != "" {
+		fmt.Fprintf(&b, "Obligation: %s (%s, %s)\n", res.Obligation.ID, res.Obligation.Method, res.Obligation.Evidence.Kind)
+	}
+	if res.Toolchain != "" {
+		fmt.Fprintf(&b, "Toolchain: %s\n", res.Toolchain)
+	}
+	if len(res.ApprovedAxioms) > 0 {
+		fmt.Fprintf(&b, "Allowed axioms: %s\n", strings.Join(res.ApprovedAxioms, ", "))
+	}
+	fmt.Fprintf(&b, "Elapsed: %.1f ms\n", res.ElapsedMS)
+
+	if len(res.DriftViolations) > 0 {
+		b.WriteString("\nDrift violations:\n")
+		for _, v := range res.DriftViolations {
+			fmt.Fprintf(&b, "- [%s] %s: %s\n", v.Kind, v.Name, v.Detail)
+			if v.BaseSignature != "" {
+				fmt.Fprintf(&b, "  base (%s): %s\n", v.BaseFile, v.BaseSignature)
+			}
+			if v.HeadSignature != "" {
+				fmt.Fprintf(&b, "  head (%s): %s\n", v.HeadFile, v.HeadSignature)
+			}
+		}
+	}
+
+	if len(res.AxiomViolations) > 0 {
+		b.WriteString("\nAxiom violations:\n")
+		for _, v := range res.AxiomViolations {
+			if v.Axiom != "" {
+				fmt.Fprintf(&b, "- [%s] %s (%s): %s\n", v.Kind, v.Theorem, v.Axiom, v.Detail)
+			} else {
+				fmt.Fprintf(&b, "- [%s] %s: %s\n", v.Kind, v.Theorem, v.Detail)
+			}
+		}
+	}
+
+	if res.Counterexample != nil {
+		fmt.Fprintf(&b, "\nCounterexample (%s): %s\n", res.Counterexample.ObligationID, res.Counterexample.Summary)
+		if res.Counterexample.BaseResult != "" {
+			fmt.Fprintf(&b, "  base: %s\n", res.Counterexample.BaseResult)
+		}
+		if res.Counterexample.HeadResult != "" {
+			fmt.Fprintf(&b, "  head: %s\n", res.Counterexample.HeadResult)
+		}
+	}
+
+	return b.String()
+}
+
+func formatLeanCount(n int, singular, plural string) string {
+	if n == 1 {
+		return fmt.Sprintf("%d %s", n, singular)
+	}
+	return fmt.Sprintf("%d %s", n, plural)
+}
