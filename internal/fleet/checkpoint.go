@@ -985,6 +985,10 @@ func (c *Checkpoint) buildReportForRepos(resumed, migrateEnabled, dryRun bool, e
 			sum.Failed++
 		case RepoPending:
 			sum.Pending++
+		case RepoAwaitingRollout:
+			sum.AwaitingRollout++
+		case RepoRuntimeVerified:
+			sum.RuntimeVerified++
 		}
 		if r.ResumedFromCache {
 			sum.Resumed++

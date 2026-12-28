@@ -15,6 +15,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -344,16 +345,18 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 
 	// Stage 1: Factual tier (scan + CBOM/SARIF + probe --discover / optional live probe + plan).
 	type repoWork struct {
-		target       RepoTarget
-		pol          policy.Policy
-		headSHA      string
-		migKey       MigrationInputKey
-		scanRes      *model.ScanResult
-		remPlan      *plan.Plan
-		repoSteps    []plan.Step
-		skipped      bool
-		hasError     bool
-		priorStalled bool
+		target         RepoTarget
+		pol            policy.Policy
+		headSHA        string
+		migKey         MigrationInputKey
+		scanRes        *model.ScanResult
+		remPlan        *plan.Plan
+		repoSteps      []plan.Step
+		liveSteps      []plan.Step
+		rolloutPending bool
+		skipped        bool
+		hasError       bool
+		priorStalled   bool
 	}
 	works := make([]repoWork, 0, len(targets))
 	stage1Failed := false
@@ -494,6 +497,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			SARIFSHA256:    sha256HexBytes(sarifBytes),
 		}
 
+		var liveFindings []model.Finding
 		if opts.DiscoverEndpoints {
 			discovered, discErr := (probe.DiscoverOptions{Pack: pol.EffectivePack()}).Discover(tgt.Path)
 			if discErr != nil {
@@ -514,73 +518,174 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 				continue
 			}
 			ps := &ProbeSummary{EndpointsDiscovered: len(discovered)}
-			if opts.ProbeLive && len(discovered) > 0 {
-				probeTargets := make([]probe.Target, 0, len(discovered))
-				for _, d := range discovered {
-					probeTargets = append(probeTargets, d.Target)
-				}
-				pRep, pErr := probe.Run(ctx, probeTargets, probe.Options{
-					Name:               tgt.ID + "-live",
-					InsecureSkipVerify: opts.ProbeInsecure,
-					Timeout:            opts.ProbeTimeout,
-					Concurrency:        opts.ProbeConcurrency,
-					Discovered:         discovered,
-					Vantage:            opts.ProbeVantage,
-				}, pol)
-				if pErr != nil {
-					rc.Status = RepoFailed
-					rc.StalledHeadSHA = headSHA
-					rc.Error = fmt.Sprintf("live probe failed: %v", pErr)
-					rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
-					ckpt.Repos[tgt.ID] = rc
-					ckpt.UpdatedAt = rc.UpdatedAt
-					if saveErr := ckpt.Save(absStateDir); saveErr != nil {
-						return nil, saveErr
-					}
-					works = append(works, repoWork{target: tgt, pol: pol, headSHA: headSHA, hasError: true})
-					stage1Failed = true
-					if opts.FailFast {
-						break
-					}
-					continue
-				}
-				ps.TargetsProbed = pRep.TargetsProbed
-				ps.Reachable = pRep.Reachable
-				ps.Unreachable = pRep.Unreachable
-				if pRep.Scan != nil {
-					for _, f := range pRep.Scan.ActiveFindings {
-						if f.RuleID == policy.RuleHardeningExposureDrift {
-							ps.DriftFindings++
+			if opts.ProbeLive {
+				// Union persisted TargetSpecs with newly discovered targets BEFORE probing so
+				// removing an endpoint from working-tree config cannot silently skip re-probing it.
+				targetBySpec := make(map[string]probe.Target, len(discovered))
+				if hadPrior && priorSamePack && priorRC.Probe != nil {
+					var parseErr error
+					for _, spec := range priorRC.Probe.TargetSpecs {
+						t, tErr := probe.ParseTarget(spec)
+						if tErr != nil {
+							parseErr = tErr
+							break
 						}
+						targetBySpec[t.String()] = t
 					}
-					liveCBOMRel := path.Join("cboms", "live", tgt.ID+".cbom.json")
-					liveBytes, lErr := output.RenderCBOM(pRep.Scan, version)
-					if lErr != nil {
-						return nil, fmt.Errorf("render repo %s live CBOM: %w", tgt.ID, lErr)
+					if parseErr != nil {
+						rc.Status = RepoFailed
+						rc.StalledHeadSHA = headSHA
+						rc.Probe = priorRC.Probe
+						rc.RolloutVerification = priorRC.RolloutVerification
+						rc.LivePlanSteps = priorRC.LivePlanSteps
+						rc.AwaitingRolloutSteps = slices.Clone(priorRC.AwaitingRolloutSteps)
+						rc.RuntimeVerifiedSteps = slices.Clone(priorRC.RuntimeVerifiedSteps)
+						rc.Error = fmt.Sprintf("invalid recorded probe target spec: %v", parseErr)
+						rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
+						ckpt.Repos[tgt.ID] = rc
+						ckpt.UpdatedAt = rc.UpdatedAt
+						if saveErr := ckpt.Save(absStateDir); saveErr != nil {
+							return nil, saveErr
+						}
+						works = append(works, repoWork{target: tgt, pol: pol, headSHA: headSHA, hasError: true})
+						stage1Failed = true
+						if opts.FailFast {
+							break
+						}
+						continue
 					}
-					if err := writeConfinedArtifact(absStateDir, liveCBOMRel, liveBytes); err != nil {
-						return nil, fmt.Errorf("write repo %s live CBOM: %w", tgt.ID, err)
+				}
+				for _, d := range discovered {
+					targetBySpec[d.Target.String()] = d.Target
+				}
+				if len(targetBySpec) > 0 {
+					targetSpecs := make([]string, 0, len(targetBySpec))
+					for spec := range targetBySpec {
+						targetSpecs = append(targetSpecs, spec)
 					}
-					ps.CBOMPath = liveCBOMRel
-					ps.CBOMSHA256 = sha256HexBytes(liveBytes)
-
-					liveSARIFRel := path.Join("sarif", "live", tgt.ID+".sarif")
-					liveSARIFBytes, sErr := output.RenderSARIFForPack(pRep.Scan.ActiveFindings, version, pol.EffectivePack())
-					if sErr != nil {
-						return nil, fmt.Errorf("render repo %s live SARIF: %w", tgt.ID, sErr)
+					sort.Strings(targetSpecs)
+					probeTargets := make([]probe.Target, 0, len(targetSpecs))
+					for _, spec := range targetSpecs {
+						probeTargets = append(probeTargets, targetBySpec[spec])
 					}
-					if err := writeConfinedArtifact(absStateDir, liveSARIFRel, liveSARIFBytes); err != nil {
-						return nil, fmt.Errorf("write repo %s live SARIF: %w", tgt.ID, err)
+					observedAt := nowFn().UTC()
+					pRep, pErr := probe.Run(ctx, probeTargets, probe.Options{
+						Name:               tgt.ID + "-live",
+						InsecureSkipVerify: opts.ProbeInsecure,
+						Timeout:            opts.ProbeTimeout,
+						Concurrency:        opts.ProbeConcurrency,
+						Discovered:         discovered,
+						Vantage:            opts.ProbeVantage,
+					}, pol)
+					if pErr != nil {
+						rc.Status = RepoFailed
+						rc.StalledHeadSHA = headSHA
+						rc.Error = fmt.Sprintf("live probe failed: %v", pErr)
+						rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
+						ckpt.Repos[tgt.ID] = rc
+						ckpt.UpdatedAt = rc.UpdatedAt
+						if saveErr := ckpt.Save(absStateDir); saveErr != nil {
+							return nil, saveErr
+						}
+						works = append(works, repoWork{target: tgt, pol: pol, headSHA: headSHA, hasError: true})
+						stage1Failed = true
+						if opts.FailFast {
+							break
+						}
+						continue
 					}
-					ps.SARIFPath = liveSARIFRel
-					ps.SARIFSHA256 = sha256HexBytes(liveSARIFBytes)
+					ps.TargetsProbed = pRep.TargetsProbed
+					ps.Reachable = pRep.Reachable
+					ps.Unreachable = pRep.Unreachable
+					ps.ObservedAt = observedAt.Format(time.RFC3339Nano)
+					ps.ObservationMaxAgeSeconds = int64(DefaultObservationMaxAge / time.Second)
+					ps.Stale = false
+					ps.InsecureSkipVerify = opts.ProbeInsecure
+					ps.Vantage = string(opts.ProbeVantage.Effective())
+					ps.TargetSpecs = targetSpecs
+					if pRep.Scan != nil {
+						ps.ActiveFindings = len(pRep.Scan.ActiveFindings)
+						ruleSet := make(map[string]bool)
+						liveFindings = make([]model.Finding, 0, len(pRep.Scan.ActiveFindings))
+						for _, f := range pRep.Scan.ActiveFindings {
+							if f.RuleID == policy.RuleHardeningExposureDrift {
+								ps.DriftFindings++
+							}
+							if f.RuleID != "" {
+								ruleSet[string(f.RuleID)] = true
+							}
+							cf := f
+							cf.EvidenceSource = model.EvidenceWire
+							liveFindings = append(liveFindings, cf)
+						}
+						if len(ruleSet) > 0 {
+							ps.FindingRules = make([]string, 0, len(ruleSet))
+							for r := range ruleSet {
+								ps.FindingRules = append(ps.FindingRules, r)
+							}
+							sort.Strings(ps.FindingRules)
+						}
+						liveCBOMRel, liveCBOMSHA, liveSARIFRel, liveSARIFSHA, artErr := writeLiveArtifactPair(absStateDir, tgt.ID, pRep, pol, version)
+						if artErr != nil {
+							return nil, artErr
+						}
+						ps.CBOMPath = liveCBOMRel
+						ps.CBOMSHA256 = liveCBOMSHA
+						ps.SARIFPath = liveSARIFRel
+						ps.SARIFSHA256 = liveSARIFSHA
+					}
 				}
 			}
 			rc.Probe = ps
 		}
 
-		remPlan := plan.Build(scanRes, tgt.BaseBranch)
+		// Merge wire-evidenced live findings into a shallow copy of scanRes solely for planning
+		// so static scan CBOM/SARIF outputs and rc.Scan stay unpolluted.
+		planScan := scanRes
+		if len(liveFindings) > 0 {
+			merged := *scanRes
+			merged.ActiveFindings = make([]model.Finding, 0, len(scanRes.ActiveFindings)+len(liveFindings))
+			merged.ActiveFindings = append(merged.ActiveFindings, scanRes.ActiveFindings...)
+			merged.ActiveFindings = append(merged.ActiveFindings, liveFindings...)
+			planScan = &merged
+		}
+		remPlan := plan.Build(planScan, tgt.BaseBranch)
 		repoSteps := executableRepoSteps(remPlan.Steps, tgt.Targets)
+		liveSteps := liveInfraSteps(remPlan.Steps)
+		preservePriorRollout := resumed && !opts.ProbeLive && hadPrior && priorSamePack &&
+			(priorRC.Status == RepoAwaitingRollout || len(priorRC.AwaitingRolloutSteps) > 0)
+		if preservePriorRollout {
+			if priorRC.Probe != nil {
+				copiedProbe := *priorRC.Probe
+				copiedProbe.FindingRules = slices.Clone(priorRC.Probe.FindingRules)
+				copiedProbe.TargetSpecs = slices.Clone(priorRC.Probe.TargetSpecs)
+				if rc.Probe != nil && rc.Probe.EndpointsDiscovered > copiedProbe.EndpointsDiscovered {
+					copiedProbe.EndpointsDiscovered = rc.Probe.EndpointsDiscovered
+				}
+				rc.Probe = &copiedProbe
+			}
+			rc.LivePlanSteps = max(priorRC.LivePlanSteps, len(liveSteps))
+			mergedAwait := make(map[string]bool, len(priorRC.AwaitingRolloutSteps)+len(liveSteps))
+			for _, sid := range priorRC.AwaitingRolloutSteps {
+				mergedAwait[sid] = true
+			}
+			for _, s := range liveSteps {
+				mergedAwait[s.ID] = true
+			}
+			if len(mergedAwait) > 0 {
+				awaitIDs := make([]string, 0, len(mergedAwait))
+				for sid := range mergedAwait {
+					awaitIDs = append(awaitIDs, sid)
+				}
+				sort.Strings(awaitIDs)
+				rc.AwaitingRolloutSteps = awaitIDs
+			}
+			rc.RuntimeVerifiedSteps = nil
+			rc.RolloutVerification = nil
+		}
+		unreachableRollout := opts.ProbeLive && rc.Probe != nil && rc.Probe.TargetsProbed > 0 &&
+			(rc.Probe.Unreachable > 0 || rc.Probe.Reachable < rc.Probe.TargetsProbed)
+		rolloutPending := len(liveSteps) > 0 || unreachableRollout || preservePriorRollout
 		waveCounts := map[int]int{}
 		planBranches := make(map[string]string, len(repoSteps))
 		for _, s := range repoSteps {
@@ -588,6 +693,21 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			planBranches[s.ID] = s.Branch
 		}
 		rc.PlanSteps = len(repoSteps)
+		if !preservePriorRollout {
+			rc.LivePlanSteps = len(liveSteps)
+		}
+		if len(liveSteps) > 0 && !preservePriorRollout {
+			awaitIDs := make([]string, 0, len(liveSteps))
+			for _, s := range liveSteps {
+				awaitIDs = append(awaitIDs, s.ID)
+			}
+			rc.AwaitingRolloutSteps = awaitIDs
+			rc.RuntimeVerifiedSteps = nil
+			rc.RolloutVerification = nil
+		} else if unreachableRollout {
+			rc.RuntimeVerifiedSteps = nil
+			rc.RolloutVerification = nil
+		}
 		if len(planBranches) > 0 {
 			rc.PlanStepBranches = planBranches
 		}
@@ -596,9 +716,21 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 		}
 		switch {
 		case !opts.Migrate || len(repoSteps) == 0:
-			rc.Status = RepoCompleted
+			if rolloutPending {
+				rc.Status = RepoAwaitingRollout
+				switch {
+				case unreachableRollout && len(liveSteps) == 0:
+					rc.Error = fmt.Sprintf("%d of %d live endpoint(s) unreachable", rc.Probe.Unreachable, rc.Probe.TargetsProbed)
+				case preservePriorRollout:
+					rc.Error = priorRC.Error
+				default:
+					rc.Error = ""
+				}
+			} else {
+				rc.Status = RepoCompleted
+				rc.Error = ""
+			}
 			rc.StalledHeadSHA = ""
-			rc.Error = ""
 		case priorStalled:
 			// Preserve prior stalled status/error/migrate until Stage 3 actually retries this repo,
 			// preventing false-green exits or starvation oscillation across resumed passes.
@@ -628,14 +760,16 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 		}
 
 		works = append(works, repoWork{
-			target:       tgt,
-			pol:          pol,
-			headSHA:      headSHA,
-			migKey:       curKey.MigrationInputs(),
-			scanRes:      scanRes,
-			remPlan:      remPlan,
-			repoSteps:    repoSteps,
-			priorStalled: priorStalled,
+			target:         tgt,
+			pol:            pol,
+			headSHA:        headSHA,
+			migKey:         curKey.MigrationInputs(),
+			scanRes:        scanRes,
+			remPlan:        remPlan,
+			repoSteps:      repoSteps,
+			liveSteps:      liveSteps,
+			rolloutPending: rolloutPending,
+			priorStalled:   priorStalled,
 		})
 	}
 
@@ -674,7 +808,11 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			rc := ckpt.Repos[w.target.ID]
 			repoSteps := w.repoSteps
 			if len(repoSteps) == 0 {
-				rc.Status = RepoCompleted
+				if w.rolloutPending {
+					rc.Status = RepoAwaitingRollout
+				} else {
+					rc.Status = RepoCompleted
+				}
 				rc.StalledHeadSHA = ""
 				rc.Error = ""
 				rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
@@ -763,6 +901,9 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 				rc.Error = migErr.Error()
 				rc.StalledHeadSHA = w.headSHA
 			} else {
+				if finalStatus == RepoCompleted && w.rolloutPending {
+					finalStatus = RepoAwaitingRollout
+				}
 				rc.Status = finalStatus
 				switch finalStatus {
 				case RepoFailed, RepoPlateau:
@@ -1185,6 +1326,22 @@ func executableRepoSteps(steps []plan.Step, targetFilters []string) []plan.Step 
 	return out
 }
 
+func liveInfraSteps(steps []plan.Step) []plan.Step {
+	var out []plan.Step
+	for _, s := range steps {
+		if s.Scope == plan.ScopeLiveInfra {
+			out = append(out, s)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Wave != out[j].Wave {
+			return out[i].Wave < out[j].Wave
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
 func normalizeTargetFilters(raw []string) []string {
 	out := make([]string, 0, len(raw))
 	for _, item := range raw {
@@ -1260,6 +1417,7 @@ func finalizeMigrateSummary(
 			sum.StepsFailed++
 		case migrate.StatusSkipped:
 			sum.StepsSkipped++
+		case migrate.StatusAwaitingRollout, migrate.StatusRuntimeVerified:
 		}
 	}
 	if len(stepReports) > 0 {
@@ -2655,6 +2813,8 @@ func executeBudgetedRepoMigration(
 						stepFailureReason = fmt.Sprintf("step %s skipped: %s", sr.ID, reason)
 					}
 				}
+			case migrate.StatusAwaitingRollout, migrate.StatusRuntimeVerified:
+				stepReports = append(stepReports, sr)
 			default:
 				stepReports = append(stepReports, sr)
 			}

@@ -80,6 +80,9 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	if opts.Wave < 0 || opts.Wave > 3 {
 		return nil, fmt.Errorf("invalid --wave %d (valid: 1, 2, 3)", opts.Wave)
 	}
+	if opts.DryRun && opts.RequireRuntimeVerified {
+		return nil, fmt.Errorf("%w: --require-runtime-verified cannot be combined with --dry-run", ErrInvalidOption)
+	}
 	if opts.ReportPath != "" && strings.TrimSpace(opts.ReportPath) == "" {
 		return nil, errors.New("invalid --report path: must not be whitespace-only")
 	}
@@ -163,14 +166,15 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			opts.Policy.Pack = resolvedPack
 		}
 		report = &Report{
-			Repo:       opts.RepoRoot,
-			Policy:     string(opts.Policy.Profile),
-			Pack:       opts.Policy.EffectivePack(),
-			BaseBranch: opts.BaseBranch,
-			DryRun:     opts.DryRun,
-			MaxRetries: opts.MaxRetries,
-			Runner:     "none",
-			Steps:      []StepReport{},
+			Repo:                   opts.RepoRoot,
+			Policy:                 string(opts.Policy.Profile),
+			Pack:                   opts.Policy.EffectivePack(),
+			BaseBranch:             opts.BaseBranch,
+			DryRun:                 opts.DryRun,
+			RequireRuntimeVerified: opts.RequireRuntimeVerified,
+			MaxRetries:             opts.MaxRetries,
+			Runner:                 "none",
+			Steps:                  []StepReport{},
 		}
 		emitter.Emit(EventRunStarted, opts.RepoRoot, "", 0, map[string]any{
 			"scope":             "migrate",
@@ -261,13 +265,14 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	}
 
 	report = &Report{
-		Repo:       opts.RepoRoot,
-		Policy:     string(opts.Policy.Profile),
-		Pack:       opts.Policy.EffectivePack(),
-		BaseBranch: opts.BaseBranch,
-		DryRun:     opts.DryRun,
-		MaxRetries: opts.MaxRetries,
-		Steps:      make([]StepReport, 0, len(steps)),
+		Repo:                   opts.RepoRoot,
+		Policy:                 string(opts.Policy.Profile),
+		Pack:                   opts.Policy.EffectivePack(),
+		BaseBranch:             opts.BaseBranch,
+		DryRun:                 opts.DryRun,
+		RequireRuntimeVerified: opts.RequireRuntimeVerified,
+		MaxRetries:             opts.MaxRetries,
+		Steps:                  make([]StepReport, 0, len(steps)),
 	}
 	if challengerRunner != nil {
 		report.Challenger = challengerRunner.Name()
@@ -438,9 +443,18 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			VerifyCmds: step.VerifyCmds,
 		}
 
-		if step.Scope == plan.ScopeLiveInfra || step.Branch == "" {
+		if step.Scope == plan.ScopeLiveInfra {
+			sRep.Status = StatusAwaitingRollout
+			sRep.SkipReason = "live-infra steps require operator rollout and fresh latis probe / fleet verify-rollout verification"
+			statusByID[step.ID] = sRep.Status
+			logProgress(opts.Progress, "latis migrate: step %s -> awaiting_rollout (%s)", step.ID, sRep.SkipReason)
+			emitter.Emit(EventStepCompleted, opts.RepoRoot, step.ID, 0, map[string]any{"status": sRep.Status, "skip_reason": sRep.SkipReason})
+			report.Steps = append(report.Steps, sRep)
+			continue
+		}
+		if step.Branch == "" {
 			sRep.Status = StatusSkipped
-			sRep.SkipReason = "live-infra steps require operator rollout and latis probe verification"
+			sRep.SkipReason = "step has no target branch"
 			statusByID[step.ID] = sRep.Status
 			logProgress(opts.Progress, "latis migrate: step %s -> skipped (%s)", step.ID, sRep.SkipReason)
 			emitter.Emit(EventStepCompleted, opts.RepoRoot, step.ID, 0, map[string]any{"status": sRep.Status, "skip_reason": sRep.SkipReason})

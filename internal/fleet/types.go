@@ -30,17 +30,19 @@ type RepoStatus string
 
 // Supported RepoStatus values.
 const (
-	RepoPending        RepoStatus = "pending"
-	RepoCompleted      RepoStatus = "completed"
-	RepoBudgetDeferred RepoStatus = "budget_deferred"
-	RepoPlateau        RepoStatus = "plateau"
-	RepoFailed         RepoStatus = "failed"
+	RepoPending         RepoStatus = "pending"
+	RepoCompleted       RepoStatus = "completed"
+	RepoBudgetDeferred  RepoStatus = "budget_deferred"
+	RepoPlateau         RepoStatus = "plateau"
+	RepoFailed          RepoStatus = "failed"
+	RepoAwaitingRollout RepoStatus = "awaiting_rollout"
+	RepoRuntimeVerified RepoStatus = "runtime_verified"
 )
 
 // IsValid reports whether s is a defined RepoStatus value.
 func (s RepoStatus) IsValid() bool {
 	switch s {
-	case RepoPending, RepoCompleted, RepoBudgetDeferred, RepoPlateau, RepoFailed:
+	case RepoPending, RepoCompleted, RepoBudgetDeferred, RepoPlateau, RepoFailed, RepoAwaitingRollout, RepoRuntimeVerified:
 		return true
 	default:
 		return false
@@ -140,15 +142,38 @@ type ScanSummary struct {
 
 // ProbeSummary records endpoint discovery and optional live probe results for one repository.
 type ProbeSummary struct {
-	EndpointsDiscovered int    `json:"endpoints_discovered"`
-	TargetsProbed       int    `json:"targets_probed,omitempty"`
-	Reachable           int    `json:"reachable,omitempty"`
-	Unreachable         int    `json:"unreachable,omitempty"`
-	DriftFindings       int    `json:"drift_findings,omitempty"`
-	CBOMPath            string `json:"cbom_path,omitempty"`
-	CBOMSHA256          string `json:"cbom_sha256,omitempty"`
-	SARIFPath           string `json:"sarif_path,omitempty"`
-	SARIFSHA256         string `json:"sarif_sha256,omitempty"`
+	EndpointsDiscovered      int      `json:"endpoints_discovered"`
+	TargetsProbed            int      `json:"targets_probed,omitempty"`
+	Reachable                int      `json:"reachable,omitempty"`
+	Unreachable              int      `json:"unreachable,omitempty"`
+	DriftFindings            int      `json:"drift_findings,omitempty"`
+	ActiveFindings           int      `json:"active_findings,omitempty"`
+	FindingRules             []string `json:"finding_rules,omitempty"`
+	ObservedAt               string   `json:"observed_at,omitempty"`
+	ObservationMaxAgeSeconds int64    `json:"observation_max_age_seconds,omitempty"`
+	Stale                    bool     `json:"stale,omitempty"`
+	InsecureSkipVerify       bool     `json:"insecure_skip_verify,omitempty"`
+	Vantage                  string   `json:"vantage,omitempty"`
+	TargetSpecs              []string `json:"target_specs,omitempty"`
+	CBOMPath                 string   `json:"cbom_path,omitempty"`
+	CBOMSHA256               string   `json:"cbom_sha256,omitempty"`
+	SARIFPath                string   `json:"sarif_path,omitempty"`
+	SARIFSHA256              string   `json:"sarif_sha256,omitempty"`
+}
+
+// RolloutVerification records a fresh, reachable, zero-finding live probe verification
+// that promoted a repository from awaiting_rollout to runtime_verified.
+type RolloutVerification struct {
+	VerifiedAt                string   `json:"verified_at"`
+	ObservedAt                string   `json:"observed_at"`
+	VerifiedForHeadSHA        string   `json:"verified_for_head_sha,omitempty"`
+	RepoCommitTime            string   `json:"repo_commit_time,omitempty"`
+	Vantage                   string   `json:"vantage,omitempty"`
+	MaxAgeSeconds             int64    `json:"max_age_seconds"`
+	TargetsProbed             int      `json:"targets_probed"`
+	Reachable                 int      `json:"reachable"`
+	VerifiedSteps             []string `json:"verified_steps,omitempty"`
+	VerifiedObservationDigest string   `json:"verified_observation_digest"`
 }
 
 // MigrateSummary records bounded remediation metrics for one repository.
@@ -213,26 +238,30 @@ type RepoResumeKey struct {
 
 // RepoCheckpoint persists the resumable per-repository orchestration state.
 type RepoCheckpoint struct {
-	RepoID           string            `json:"repo_id"`
-	RepoPath         string            `json:"repo_path"`
-	BaseBranch       string            `json:"base_branch"`
-	Policy           string            `json:"policy"`
-	Pack             model.PackID      `json:"pack,omitempty"`
-	Priority         int               `json:"priority,omitempty"`
-	Tags             []string          `json:"tags,omitempty"`
-	HeadSHA          string            `json:"head_sha,omitempty"`
-	StalledHeadSHA   string            `json:"stalled_head_sha,omitempty"`
-	ResumeKey        *RepoResumeKey    `json:"resume_key,omitempty"`
-	Status           RepoStatus        `json:"status"`
-	ResumedFromCache bool              `json:"resumed_from_cache,omitempty"`
-	Scan             *ScanSummary      `json:"scan,omitempty"`
-	Probe            *ProbeSummary     `json:"probe,omitempty"`
-	PlanSteps        int               `json:"plan_steps"`
-	PlanStepBranches map[string]string `json:"plan_step_branches,omitempty"`
-	WaveCounts       map[int]int       `json:"wave_counts,omitempty"`
-	Migrate          *MigrateSummary   `json:"migrate,omitempty"`
-	Error            string            `json:"error,omitempty"`
-	UpdatedAt        string            `json:"updated_at"`
+	RepoID               string               `json:"repo_id"`
+	RepoPath             string               `json:"repo_path"`
+	BaseBranch           string               `json:"base_branch"`
+	Policy               string               `json:"policy"`
+	Pack                 model.PackID         `json:"pack,omitempty"`
+	Priority             int                  `json:"priority,omitempty"`
+	Tags                 []string             `json:"tags,omitempty"`
+	HeadSHA              string               `json:"head_sha,omitempty"`
+	StalledHeadSHA       string               `json:"stalled_head_sha,omitempty"`
+	ResumeKey            *RepoResumeKey       `json:"resume_key,omitempty"`
+	Status               RepoStatus           `json:"status"`
+	ResumedFromCache     bool                 `json:"resumed_from_cache,omitempty"`
+	Scan                 *ScanSummary         `json:"scan,omitempty"`
+	Probe                *ProbeSummary        `json:"probe,omitempty"`
+	PlanSteps            int                  `json:"plan_steps"`
+	LivePlanSteps        int                  `json:"live_plan_steps,omitempty"`
+	AwaitingRolloutSteps []string             `json:"awaiting_rollout_steps,omitempty"`
+	RuntimeVerifiedSteps []string             `json:"runtime_verified_steps,omitempty"`
+	RolloutVerification  *RolloutVerification `json:"rollout_verification,omitempty"`
+	PlanStepBranches     map[string]string    `json:"plan_step_branches,omitempty"`
+	WaveCounts           map[int]int          `json:"wave_counts,omitempty"`
+	Migrate              *MigrateSummary      `json:"migrate,omitempty"`
+	Error                string               `json:"error,omitempty"`
+	UpdatedAt            string               `json:"updated_at"`
 }
 
 // HistoricalPR retains the identity of a prior PR URL and base branch replaced on the
@@ -361,6 +390,8 @@ type Summary struct {
 	Plateau                  int     `json:"plateau"`
 	Failed                   int     `json:"failed"`
 	Pending                  int     `json:"pending"`
+	AwaitingRollout          int     `json:"awaiting_rollout"`
+	RuntimeVerified          int     `json:"runtime_verified"`
 	TotalFindings            int     `json:"total_findings"`
 	ErrorFindings            int     `json:"error_findings"`
 	EndpointsDiscovered      int     `json:"endpoints_discovered"`
@@ -391,6 +422,22 @@ type Report struct {
 	ElapsedMS      float64          `json:"elapsed_ms,omitempty"`
 }
 
+// HasPendingRollout reports whether any repository has unresolved live-infra rollout steps.
+func (r *Report) HasPendingRollout() bool {
+	if r == nil {
+		return false
+	}
+	if r.Summary.AwaitingRollout > 0 {
+		return true
+	}
+	for _, repo := range r.Repos {
+		if repo.Status == RepoAwaitingRollout || len(repo.AwaitingRolloutSteps) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // HasFailures reports whether any repository failed or hit a plateau stop.
 // Budget-deferred repositories are expected resumable outcomes, not failures.
 func (r *Report) HasFailures() bool {
@@ -418,9 +465,13 @@ func RenderMarkdown(r *Report) string {
 			packOverrides = append(packOverrides, safeFleetSpan(fmt.Sprintf("%s=%s", repo.RepoID, effectivePack(repo.Pack))))
 		}
 	}
+	rolloutNote := ""
+	if r.Summary.AwaitingRollout > 0 || r.Summary.RuntimeVerified > 0 {
+		rolloutNote = fmt.Sprintf(", %d awaiting rollout, %d runtime-verified", r.Summary.AwaitingRollout, r.Summary.RuntimeVerified)
+	}
 	fmt.Fprintf(&b, "# Latis Fleet Report (%s)\n\n", mode)
-	fmt.Fprintf(&b, "Summary: %d/%d completed, %d failed, %d plateau, %d budget-deferred\n\n",
-		r.Summary.Completed, r.Summary.TotalRepos, r.Summary.Failed, r.Summary.Plateau, r.Summary.BudgetDeferred)
+	fmt.Fprintf(&b, "Summary: %d/%d completed, %d failed, %d plateau, %d budget-deferred%s\n\n",
+		r.Summary.Completed, r.Summary.TotalRepos, r.Summary.Failed, r.Summary.Plateau, r.Summary.BudgetDeferred, rolloutNote)
 	fmt.Fprintf(&b, "- Fleet: %s\n", safeFleetSpan(r.FleetName))
 	fmt.Fprintf(&b, "- Policy: %s\n", safeFleetSpan(r.Policy))
 	if r.Pack != "" && r.Pack != model.PackPQC {
@@ -430,8 +481,8 @@ func RenderMarkdown(r *Report) string {
 		fmt.Fprintf(&b, "- Pack overrides: %s\n", strings.Join(packOverrides, ", "))
 	}
 	fmt.Fprintf(&b, "- State directory: %s\n", safeFleetSpan(r.StateDir))
-	fmt.Fprintf(&b, "- Repositories: %d total (%d completed, %d resumed, %d budget-deferred, %d plateau, %d failed)\n",
-		r.Summary.TotalRepos, r.Summary.Completed, r.Summary.Resumed, r.Summary.BudgetDeferred, r.Summary.Plateau, r.Summary.Failed)
+	fmt.Fprintf(&b, "- Repositories: %d total (%d completed, %d resumed, %d budget-deferred, %d plateau, %d failed%s)\n",
+		r.Summary.TotalRepos, r.Summary.Completed, r.Summary.Resumed, r.Summary.BudgetDeferred, r.Summary.Plateau, r.Summary.Failed, rolloutNote)
 	endpointWord := "endpoints"
 	if r.Summary.EndpointsDiscovered == 1 {
 		endpointWord = "endpoint"
@@ -499,6 +550,12 @@ func RenderMarkdown(r *Report) string {
 		if detail == "" && repo.Status == RepoBudgetDeferred {
 			detail = "deferred by wave/step/PR budget"
 		}
+		if detail == "" && repo.Status == RepoAwaitingRollout {
+			detail = "awaiting live rollout verification"
+		}
+		if detail == "" && repo.Status == RepoRuntimeVerified {
+			detail = "runtime verified"
+		}
 		if repo.Pack != "" && effectivePack(repo.Pack) != fleetPack {
 			overrideNote := fmt.Sprintf("pack=%s", effectivePack(repo.Pack))
 			if detail == "" {
@@ -513,7 +570,7 @@ func RenderMarkdown(r *Report) string {
 
 	var provRepos []RepoCheckpoint
 	for _, repo := range r.Repos {
-		if repo.Error != "" || repo.HeadSHA != "" || repo.UpdatedAt != "" || repo.StalledHeadSHA != "" || (repo.Probe != nil && repo.Probe.TargetsProbed > 0) {
+		if repo.Error != "" || repo.HeadSHA != "" || repo.UpdatedAt != "" || repo.StalledHeadSHA != "" || (repo.Probe != nil && repo.Probe.TargetsProbed > 0) || len(repo.AwaitingRolloutSteps) > 0 || repo.RolloutVerification != nil {
 			provRepos = append(provRepos, repo)
 		}
 	}
@@ -539,6 +596,25 @@ func RenderMarkdown(r *Report) string {
 			if repo.Probe != nil && repo.Probe.TargetsProbed > 0 {
 				fmt.Fprintf(&b, "  - Live probe: %d probed (%d reachable, %d unreachable)\n",
 					repo.Probe.TargetsProbed, repo.Probe.Reachable, repo.Probe.Unreachable)
+				if repo.Probe.ObservedAt != "" {
+					staleTag := ""
+					if repo.Probe.Stale {
+						staleTag = " [stale]"
+					}
+					fmt.Fprintf(&b, "  - Probe observed: %s%s\n", safeFleetSpan(repo.Probe.ObservedAt), staleTag)
+				}
+			}
+			if len(repo.AwaitingRolloutSteps) > 0 {
+				steps := make([]string, len(repo.AwaitingRolloutSteps))
+				for i, sid := range repo.AwaitingRolloutSteps {
+					steps[i] = safeFleetSpan(sid)
+				}
+				fmt.Fprintf(&b, "  - Awaiting rollout steps: %s\n", strings.Join(steps, ", "))
+			}
+			if repo.RolloutVerification != nil {
+				fmt.Fprintf(&b, "  - Rollout verified: %s (digest %s)\n",
+					safeFleetSpan(repo.RolloutVerification.VerifiedAt),
+					safeFleetSpan(repo.RolloutVerification.VerifiedObservationDigest))
 			}
 		}
 	}

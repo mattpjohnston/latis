@@ -21,6 +21,7 @@ const (
 	EventCheckResult      EventType = "check_result"
 	EventChallengerResult EventType = "challenger_result"
 	EventReceiptWritten   EventType = "receipt_written"
+	EventRolloutVerified  EventType = "rollout_verified"
 	EventStepCompleted    EventType = "step_completed"
 	EventRunCompleted     EventType = "run_completed"
 )
