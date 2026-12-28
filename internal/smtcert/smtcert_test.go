@@ -656,8 +656,8 @@ func TestVerifyCheckerFakeExecutableScripts(t *testing.T) {
 	}
 
 	holeyProofPath := filepath.Join(probDir, "holey.alethe")
-	if err := os.WriteFile(holeyProofPath, []byte("; HOLEY_MARKER\n"+validAletheProof), 0o600); err != nil {
-		t.Fatal(err)
+	if writeErr := os.WriteFile(holeyProofPath, []byte("; HOLEY_MARKER\n"+validAletheProof), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
 	}
 	holeyRes, err := smtcert.VerifyFiles(probPath, holeyProofPath, smtcert.VerifyOptions{Timeout: 5 * time.Second})
 	if err != nil {

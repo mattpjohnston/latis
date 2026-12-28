@@ -91,6 +91,10 @@ func runIndependentChecker(
 	case FormatCPC:
 		// Always bind CPC verification to the validated SMT-LIB2 problem snapshot.
 		args = []string{"--reference=" + problemFile, "--require-proof-of-false", proofFile}
+	case FormatAuto:
+		return model.OutcomeUnknown, model.ReasonUnsupportedSemantics,
+			fmt.Sprintf("unresolved SMT proof format %q for %s", format, checkerName),
+			"", "", []string{"unresolved_proof_format"}
 	}
 
 	execFn := opts.ExecCmd
@@ -154,6 +158,8 @@ func classifyCheckerOutput(format Format, checkerName, stdout, stderr string, ru
 		expected = "valid"
 	case FormatCPC:
 		expected = "correct"
+	case FormatAuto:
+		expected = ""
 	}
 	trimmedOut := strings.TrimSpace(stdout)
 	if expected == "" || trimmedOut != expected {

@@ -1170,12 +1170,12 @@ func TestVerifyStepSMTCertPassiveAntiDriftAndExternal(t *testing.T) {
 				forged.Obligations[i].Evidence.Kind = model.EvidenceCheckedProofCertificate
 			}
 		}
-		if err := receipt.NormalizeAndSeal(forged); err != nil {
-			t.Fatalf("seal forged receipt: %v", err)
+		if sealErr := receipt.NormalizeAndSeal(forged); sealErr != nil {
+			t.Fatalf("seal forged receipt: %v", sealErr)
 		}
 		forgedPath := filepath.Join(t.TempDir(), "forged-smt.receipt.json")
-		if err := migrate.WriteReceiptAtomic(forgedPath, forged); err != nil {
-			t.Fatalf("write forged receipt: %v", err)
+		if writeErr := migrate.WriteReceiptAtomic(forgedPath, forged); writeErr != nil {
+			t.Fatalf("write forged receipt: %v", writeErr)
 		}
 		forgedVer, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
 			ReceiptPath:          forgedPath,

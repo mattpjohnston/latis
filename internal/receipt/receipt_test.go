@@ -2604,7 +2604,6 @@ func TestProofObligationEvidenceKindsAcceptanceAndScope(t *testing.T) {
 			t.Fatalf("expected EvaluateAcceptance to accept valid ethos smt.cert.unsat obligation with ProofConfig+digests+ReplayMatched, got %+v", res)
 		}
 	})
-
 }
 
 func TestParseReceiptDistinguishesWrongKindJSONDocuments(t *testing.T) {

@@ -346,7 +346,7 @@ func resolveGitModeRepoPath(absRepo, raw, flagName string, resolveRelFromCWD boo
 	return cleanRel, nil
 }
 
-func smtBudgetExceededResult(opts smtcert.VerifyOptions, problemDigest, proofDigest, summary, unsupported string) smtcert.Result {
+func smtBudgetExceededResult(opts smtcert.VerifyOptions, problemDigest, summary, unsupported string) smtcert.Result {
 	id := strings.TrimSpace(opts.ObligationID)
 	if id == "" {
 		id = smtcert.DefaultObligationID
@@ -357,7 +357,6 @@ func smtBudgetExceededResult(opts smtcert.VerifyOptions, problemDigest, proofDig
 		ReasonCode:    model.ReasonSolverBudgetExhausted,
 		Summary:       summary,
 		ProblemSHA256: problemDigest,
-		ProofSHA256:   proofDigest,
 		Obligation: receipt.ObligationEntry{
 			ID:              id,
 			ProvenanceClass: model.ProvenanceIndependentlyVerified,
@@ -519,7 +518,7 @@ func runProofSMTCert(ctx context.Context, args []string) (int, error) {
 		baseBytes, basePresent, baseReadErr := readProofGitBlob(ctx, absRepo, baseSHA, probRel, smtcert.MaxProblemBytes, "base problem")
 		switch {
 		case errors.Is(baseReadErr, errProofBlobTooLarge):
-			res = smtBudgetExceededResult(opts, "", "", baseReadErr.Error(), "base_problem_size_limit")
+			res = smtBudgetExceededResult(opts, "", baseReadErr.Error(), "base_problem_size_limit")
 		case baseReadErr != nil:
 			return 2, baseReadErr
 		default:
@@ -534,7 +533,7 @@ func runProofSMTCert(ctx context.Context, args []string) (int, error) {
 				headProbBytes, probPresent, probReadErr := readProofGitBlob(ctx, absRepo, headSHA, probRel, smtcert.MaxProblemBytes, "problem")
 				switch {
 				case errors.Is(probReadErr, errProofBlobTooLarge):
-					res = smtBudgetExceededResult(opts, "", "", probReadErr.Error(), "problem_size_limit")
+					res = smtBudgetExceededResult(opts, "", probReadErr.Error(), "problem_size_limit")
 				case probReadErr != nil:
 					return 2, probReadErr
 				case !probPresent:
@@ -543,7 +542,7 @@ func runProofSMTCert(ctx context.Context, args []string) (int, error) {
 					headProofBytes, proofPresent, proofReadErr := readProofGitBlob(ctx, absRepo, headSHA, proofRel, smtcert.MaxProofBytes, "proof")
 					switch {
 					case errors.Is(proofReadErr, errProofBlobTooLarge):
-						res = smtBudgetExceededResult(opts, receipt.SHA256Digest(headProbBytes), "", proofReadErr.Error(), "proof_size_limit")
+						res = smtBudgetExceededResult(opts, receipt.SHA256Digest(headProbBytes), proofReadErr.Error(), "proof_size_limit")
 					case proofReadErr != nil:
 						return 2, proofReadErr
 					case !proofPresent:
@@ -556,14 +555,14 @@ func runProofSMTCert(ctx context.Context, args []string) (int, error) {
 				headProbBytes, probReadErr := receipt.ReadConfinedFile(absRepo, probRel, smtcert.MaxProblemBytes)
 				switch {
 				case probReadErr != nil && strings.Contains(probReadErr.Error(), "exceeds max size"):
-					res = smtBudgetExceededResult(opts, "", "", probReadErr.Error(), "problem_size_limit")
+					res = smtBudgetExceededResult(opts, "", probReadErr.Error(), "problem_size_limit")
 				case probReadErr != nil:
 					return 2, fmt.Errorf("read problem %q: %w", probRel, probReadErr)
 				default:
 					headProofBytes, proofReadErr := receipt.ReadConfinedFile(absRepo, proofRel, smtcert.MaxProofBytes)
 					switch {
 					case proofReadErr != nil && strings.Contains(proofReadErr.Error(), "exceeds max size"):
-						res = smtBudgetExceededResult(opts, receipt.SHA256Digest(headProbBytes), "", proofReadErr.Error(), "proof_size_limit")
+						res = smtBudgetExceededResult(opts, receipt.SHA256Digest(headProbBytes), proofReadErr.Error(), "proof_size_limit")
 					case proofReadErr != nil:
 						return 2, fmt.Errorf("read proof %q: %w", proofRel, proofReadErr)
 					default:
