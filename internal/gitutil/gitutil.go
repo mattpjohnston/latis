@@ -116,6 +116,31 @@ func ShowFile(ctx context.Context, repoRoot, ref, relPath string) ([]byte, bool)
 	return stdout.Bytes(), true
 }
 
+// ResolveCommitRef validates rawRef and resolves it to a commit SHA inside repoRoot.
+func ResolveCommitRef(ctx context.Context, repoRoot, rawRef string) (string, error) {
+	ref := strings.TrimSpace(rawRef)
+	if ref == "" {
+		return "", errors.New("git revision is empty")
+	}
+	if strings.HasPrefix(ref, "-") {
+		return "", fmt.Errorf("invalid git revision %q", rawRef)
+	}
+	for _, r := range ref {
+		if r <= 0x20 || r == 0x7f {
+			return "", fmt.Errorf("invalid git revision %q", rawRef)
+		}
+	}
+	out, err := Command(ctx, repoRoot, "rev-parse", "--verify", "--quiet", ref+"^{commit}").Output()
+	if err != nil {
+		return "", fmt.Errorf("resolve git commit %q: %w", ref, err)
+	}
+	sha := strings.TrimSpace(string(out))
+	if sha == "" {
+		return "", fmt.Errorf("git commit %q resolved to empty SHA", ref)
+	}
+	return sha, nil
+}
+
 // ShortSHA truncates a git SHA to at most 12 characters.
 func ShortSHA(sha string) string {
 	if len(sha) > 12 {

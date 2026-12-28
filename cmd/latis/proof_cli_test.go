@@ -13,6 +13,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/receipt"
 	"github.com/mattpjohnston/latis/internal/sshdiff"
+	"github.com/mattpjohnston/latis/internal/tofudiff"
 )
 
 const (
@@ -268,6 +269,101 @@ func TestCLIVerifyStepLRATAndReceiptReplayAccepts(t *testing.T) {
 		"--lrat-cnf", "proofs/php.cnf",
 		"--lrat-proof", "proofs/php.lrat",
 		"--lrat-obligation-id", "sat.lrat.e2e.php",
+		"--receipt", rcptPath,
+	)
+	assertExitCode(t, vsRes, 0)
+
+	verRes := runLatis(t, tmp,
+		"receipt", "verify", rcptPath,
+		"--repo", repo,
+		"--replay",
+		"--require-verified",
+	)
+	assertExitCode(t, verRes, 0)
+	if !strings.Contains(verRes.stdout, "Change accepted:    yes") ||
+		!strings.Contains(verRes.stdout, "Replay:             matched") {
+		t.Fatalf("expected Change accepted: yes and Replay: matched, got:\n%s", verRes.stdout)
+	}
+}
+
+func TestCLIProofTofuDiffAndVerifyStepReplay(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	narrowJSON := `{"format_version":"1.2","terraform_version":"1.13.13","resource_changes":[{"address":"aws_security_group.web","mode":"managed","type":"aws_security_group","name":"web","change":{"actions":["update"],"before":{"ingress":[{"protocol":"tcp","from_port":443,"to_port":443,"cidr_blocks":["0.0.0.0/0"]}]},"after":{"ingress":[{"protocol":"tcp","from_port":443,"to_port":443,"cidr_blocks":["10.0.0.0/8"]}]},"after_unknown":{}}}]}`
+	widenJSON := `{"format_version":"1.2","terraform_version":"1.13.13","resource_changes":[{"address":"aws_security_group.web","mode":"managed","type":"aws_security_group","name":"web","change":{"actions":["update"],"before":{"ingress":[{"protocol":"tcp","from_port":443,"to_port":443,"cidr_blocks":["10.0.0.0/8"]}]},"after":{"ingress":[{"protocol":"tcp","from_port":443,"to_port":443,"cidr_blocks":["0.0.0.0/0"]}]},"after_unknown":{}}}]}`
+	unknownJSON := `{"format_version":"1.2","terraform_version":"1.13.13","resource_changes":[{"address":"aws_security_group.web","mode":"managed","type":"aws_security_group","name":"web","change":{"actions":["update"],"before":{"ingress":[{"protocol":"tcp","from_port":443,"to_port":443,"cidr_blocks":["10.0.0.0/8"]}]},"after":{"ingress":[{"protocol":"tcp","from_port":443,"to_port":443}]},"after_unknown":{"ingress":[{"cidr_blocks":true}]}}}]}`
+
+	narrowPath := writeTestFile(t, tmp, "narrow.json", narrowJSON)
+	widenPath := writeTestFile(t, tmp, "widen.json", widenJSON)
+	unknownPath := writeTestFile(t, tmp, "unknown.json", unknownJSON)
+
+	// Help returns exit 0.
+	assertExitCode(t, runLatis(t, tmp, "help", "proof", "tofu-diff"), 0)
+
+	// Missing required flags exits 2.
+	assertExitCode(t, runLatis(t, tmp, "proof", "tofu-diff"), 2)
+	assertExitCode(t, runLatis(t, tmp, "proof", "tofu-diff", "--base-plan", narrowPath), 2)
+
+	// Narrow plan exits 0 (proven) in both text and JSON modes.
+	goodText := runLatis(t, tmp, "proof", "tofu-diff", "--plan", narrowPath)
+	assertExitCode(t, goodText, 0)
+	if !strings.Contains(goodText.stdout, "OpenTofu plan diff: PROVEN") {
+		t.Fatalf("unexpected tofu-diff text:\n%s", goodText.stdout)
+	}
+	goodJSON := runLatis(t, tmp, "proof", "tofu-diff", "--plan", narrowPath, "--json")
+	assertExitCode(t, goodJSON, 0)
+	var goodParsed tofudiff.Result
+	if err := json.Unmarshal([]byte(goodJSON.stdout), &goodParsed); err != nil {
+		t.Fatalf("unmarshal good tofu-diff JSON: %v\n%s", err, goodJSON.stdout)
+	}
+	if goodParsed.Outcome != model.OutcomeProven || goodParsed.Obligation.Evidence.Kind != model.EvidenceReplayableObligation {
+		t.Fatalf("unexpected good tofu-diff result: %+v", goodParsed)
+	}
+
+	// Widened plan exits 1 (disproven) with counterexample.
+	badJSON := runLatis(t, tmp, "proof", "tofu-diff", "--plan", widenPath, "--json")
+	assertExitCode(t, badJSON, 1)
+	var badParsed tofudiff.Result
+	if err := json.Unmarshal([]byte(badJSON.stdout), &badParsed); err != nil {
+		t.Fatalf("unmarshal bad tofu-diff JSON: %v\n%s", err, badJSON.stdout)
+	}
+	if badParsed.Outcome != model.OutcomeDisproven || badParsed.Counterexample == nil || !badParsed.Counterexample.ReproducibleInEvaluator {
+		t.Fatalf("unexpected bad tofu-diff result: %+v", badParsed)
+	}
+
+	// after_unknown exits 1 (unknown/incomplete_inputs).
+	unkJSON := runLatis(t, tmp, "proof", "tofu-diff", "--plan", unknownPath, "--json")
+	assertExitCode(t, unkJSON, 1)
+	var unkParsed tofudiff.Result
+	if err := json.Unmarshal([]byte(unkJSON.stdout), &unkParsed); err != nil {
+		t.Fatalf("unmarshal unknown tofu-diff JSON: %v\n%s", err, unkJSON.stdout)
+	}
+	if unkParsed.Outcome != model.OutcomeUnknown || unkParsed.ReasonCode != model.ReasonIncompleteInputs {
+		t.Fatalf("unexpected unknown tofu-diff result: %+v", unkParsed)
+	}
+
+	// Committed plan wired through verify-step --no-exec + receipt verify --replay --require-verified.
+	repo := filepath.Join(tmp, "repo")
+	mustGit := initTestGitRepo(t, repo)
+	writeTestFile(t, repo, "nginx.conf", cliReceiptBadNginx)
+	mustGit("add", ".")
+	mustGit("commit", "-m", "baseline nginx")
+	mustGit("checkout", "-b", "fix-tofu")
+	writeTestFile(t, repo, "nginx.conf", cliReceiptGoodNginx)
+	writeTestFile(t, repo, "infra/plan.json", narrowJSON)
+	mustGit("add", ".")
+	mustGit("commit", "-m", "harden nginx and attach tofu plan")
+	mustGit("checkout", "main")
+
+	rcptPath := filepath.Join(tmp, "tofu.receipt.json")
+	vsRes := runLatis(t, tmp,
+		"verify-step", repo,
+		"--pack", "hardening",
+		"--base", "main",
+		"--head", "fix-tofu",
+		"--no-exec",
+		"--tofu-plan", "infra/plan.json",
+		"--tofu-obligation-id", "tofu.e2e.web",
 		"--receipt", rcptPath,
 	)
 	assertExitCode(t, vsRes, 0)

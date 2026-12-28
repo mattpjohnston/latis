@@ -1,0 +1,396 @@
+package tofudiff
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/mattpjohnston/latis/internal/gitutil"
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/receipt"
+)
+
+// ComparePlanBytes evaluates semantic non-regression (H ⊆ B) for a single rendered
+// `tofu show -json` plan (or binary `.tfplan` when NoExec is false).
+func ComparePlanBytes(planBytes []byte, opts Options) Result {
+	return comparePlanSource("", planBytes, opts)
+}
+
+// ComparePlanFile reads planPath with bounded regular-file checks and evaluates semantic
+// non-regression (H ⊆ B). Binary `.tfplan` files invoke `tofu show -json` when NoExec is false.
+func ComparePlanFile(planPath string, opts Options) Result {
+	start := time.Now()
+	raw, err := readBoundedRegularFile(planPath, MaxPlanBytes)
+	if err != nil {
+		return errorResult(planPath, "", err, start, opts, false, "", "")
+	}
+	return comparePlanSource(planPath, raw, opts)
+}
+
+// CompareTwoPlanBytes evaluates semantic non-regression (H ⊆ B) comparing two rendered
+// `tofu show -json` plans or state snapshots.
+func CompareTwoPlanBytes(baseBytes, headBytes []byte, opts Options) Result {
+	return compareTwoPlanSources("", "", baseBytes, headBytes, opts)
+}
+
+// CompareTwoPlanFiles reads basePath and headPath with bounded regular-file checks and
+// evaluates semantic non-regression (H ⊆ B).
+func CompareTwoPlanFiles(basePath, headPath string, opts Options) Result {
+	start := time.Now()
+	baseRaw, err := readBoundedRegularFile(basePath, MaxPlanBytes)
+	if err != nil {
+		return errorResult(headPath, basePath, err, start, opts, false, "", "")
+	}
+	headRaw, err := readBoundedRegularFile(headPath, MaxPlanBytes)
+	if err != nil {
+		return errorResult(headPath, basePath, err, start, opts, false, receipt.SHA256Digest(baseRaw), "")
+	}
+	return compareTwoPlanSources(basePath, headPath, baseRaw, headRaw, opts)
+}
+
+// EvaluateGitRange compares a committed OpenTofu plan or state file at BaseSHA and HeadSHA
+// inside RepoRoot via hook-free git plumbing.
+func EvaluateGitRange(ctx context.Context, opts RangeOptions) Result {
+	start := time.Now()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cleanRel, relErr := validateRepoRelPlanPath(opts.RelPath)
+	cmpOpts := Options{
+		Context:      ctx,
+		ObligationID: opts.ObligationID,
+		LatisVersion: opts.LatisVersion,
+		NoExec:       opts.NoExec,
+		LookPath:     opts.LookPath,
+		ExecCmd:      opts.ExecCmd,
+	}
+	res := Result{
+		Schema:  SchemaVersion,
+		Repo:    strings.TrimSpace(opts.RepoRoot),
+		File:    cleanRel,
+		BaseSHA: strings.TrimSpace(opts.BaseSHA),
+		HeadSHA: strings.TrimSpace(opts.HeadSHA),
+	}
+	if relErr != nil {
+		res.File = strings.TrimSpace(opts.RelPath)
+		return finalizeResult(res, start, cmpOpts, model.OutcomeFailed, model.ReasonIncompleteInputs, "invalid OpenTofu plan path", relErr.Error(), false, nil)
+	}
+	repoRoot := strings.TrimSpace(opts.RepoRoot)
+	if repoRoot == "" {
+		return finalizeResult(res, start, cmpOpts, model.OutcomeFailed, model.ReasonIncompleteInputs, "repository root is required", "empty repo root", false, nil)
+	}
+	baseSHA, baseErr := gitutil.ResolveCommitRef(ctx, repoRoot, opts.BaseSHA)
+	if baseErr != nil {
+		return finalizeResult(res, start, cmpOpts, model.OutcomeUnknown, model.ReasonIncompleteInputs, "failed to resolve base git revision", baseErr.Error(), false, nil)
+	}
+	res.BaseSHA = baseSHA
+	headSHA, headErr := gitutil.ResolveCommitRef(ctx, repoRoot, opts.HeadSHA)
+	if headErr != nil {
+		return finalizeResult(res, start, cmpOpts, model.OutcomeFailed, model.ReasonIncompleteInputs, "failed to resolve head git revision", headErr.Error(), false, nil)
+	}
+	res.HeadSHA = headSHA
+
+	headTree := gitutil.NewSSHTree(ctx, repoRoot, headSHA)
+	headBytes, headIsLink, _, headReadErr := headTree.ReadEntry(cleanRel)
+	if headReadErr != nil {
+		return finalizeResult(res, start, cmpOpts, model.OutcomeFailed, model.ReasonIncompleteInputs, fmt.Sprintf("read head plan %s failed", cleanRel), headReadErr.Error(), false, nil)
+	}
+	if headIsLink {
+		return finalizeResult(res, start, cmpOpts, model.OutcomeFailed, model.ReasonIncompleteInputs, fmt.Sprintf("head plan %s must not be a symlink", cleanRel), "symlink rejected", false, nil)
+	}
+	if len(headBytes) > MaxPlanBytes {
+		return finalizeResult(res, start, cmpOpts, model.OutcomeUnknown, model.ReasonSolverBudgetExhausted, fmt.Sprintf("head plan %s exceeds max size of %d bytes", cleanRel, MaxPlanBytes), "", false, nil)
+	}
+
+	baseTree := gitutil.NewSSHTree(ctx, repoRoot, baseSHA)
+	baseBytes, baseIsLink, _, baseReadErr := baseTree.ReadEntry(cleanRel)
+	if baseReadErr != nil {
+		if !errors.Is(baseReadErr, gitutil.ErrNotFound) {
+			return finalizeResult(res, start, cmpOpts, model.OutcomeUnknown, model.ReasonIncompleteInputs, fmt.Sprintf("read base plan %s failed", cleanRel), baseReadErr.Error(), false, nil)
+		}
+		// New plan added at head: evaluate it as a single rendered plan.
+		r := comparePlanSource("", headBytes, cmpOpts)
+		r.Repo = repoRoot
+		r.File = cleanRel
+		r.BaseSHA = baseSHA
+		r.HeadSHA = headSHA
+		r.Obligation = buildObligation(cmpOpts, r.baseDigest, r.headDigest, r.Outcome, r.ReasonCode, r.Obligation.Coverage.CompleteForScope, r.Unsupported, r.Counterexample, r.UsedExec)
+		return r
+	}
+	if baseIsLink {
+		return finalizeResult(res, start, cmpOpts, model.OutcomeUnknown, model.ReasonIncompleteInputs, fmt.Sprintf("base plan %s must not be a symlink", cleanRel), "symlink rejected", false, nil)
+	}
+	if len(baseBytes) > MaxPlanBytes {
+		return finalizeResult(res, start, cmpOpts, model.OutcomeUnknown, model.ReasonSolverBudgetExhausted, fmt.Sprintf("base plan %s exceeds max size of %d bytes", cleanRel, MaxPlanBytes), "", false, nil)
+	}
+
+	r := compareTwoPlanSources("", "", baseBytes, headBytes, cmpOpts)
+	r.Repo = repoRoot
+	r.File = cleanRel
+	r.BaseSHA = baseSHA
+	r.HeadSHA = headSHA
+	r.Obligation = buildObligation(cmpOpts, r.baseDigest, r.headDigest, r.Outcome, r.ReasonCode, r.Obligation.Coverage.CompleteForScope, r.Unsupported, r.Counterexample, r.UsedExec)
+	return r
+}
+
+func comparePlanSource(filePath string, raw []byte, opts Options) Result {
+	start := time.Now()
+	ctx := opts.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(raw) > MaxPlanBytes {
+		return errorResult(filePath, "", fmt.Errorf("%w: plan input exceeds max size of %d bytes", errBudgetExceeded, MaxPlanBytes), start, opts, false, "", "")
+	}
+	rendered, usedExec, err := maybeRenderPlanBytes(ctx, filePath, raw, opts)
+	if err != nil {
+		return errorResult(filePath, "", err, start, opts, usedExec, "", receipt.SHA256Digest(raw))
+	}
+	headDigest := receipt.SHA256Digest(rendered)
+	doc, err := parsePlanDocument(rendered)
+	if err != nil {
+		return errorResult(filePath, "", err, start, opts, usedExec, "", headDigest)
+	}
+	pairs := extractSinglePlanPairs(doc)
+	return evaluatePairs(filePath, "", doc.TerraformVersion, "", headDigest, usedExec, pairs, start, opts)
+}
+
+func compareTwoPlanSources(basePath, headPath string, baseRaw, headRaw []byte, opts Options) Result {
+	start := time.Now()
+	ctx := opts.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(baseRaw) > MaxPlanBytes {
+		return errorResult(headPath, basePath, fmt.Errorf("%w: base plan exceeds max size of %d bytes", errBudgetExceeded, MaxPlanBytes), start, opts, false, "", "")
+	}
+	if len(headRaw) > MaxPlanBytes {
+		return errorResult(headPath, basePath, fmt.Errorf("%w: head plan exceeds max size of %d bytes", errBudgetExceeded, MaxPlanBytes), start, opts, false, receipt.SHA256Digest(baseRaw), "")
+	}
+	baseRendered, baseExec, err := maybeRenderPlanBytes(ctx, basePath, baseRaw, opts)
+	if err != nil {
+		return errorResult(headPath, basePath, err, start, opts, baseExec, receipt.SHA256Digest(baseRaw), "")
+	}
+	headRendered, headExec, err := maybeRenderPlanBytes(ctx, headPath, headRaw, opts)
+	usedExec := baseExec || headExec
+	baseDigest := receipt.SHA256Digest(baseRendered)
+	if err != nil {
+		return errorResult(headPath, basePath, err, start, opts, usedExec, baseDigest, receipt.SHA256Digest(headRaw))
+	}
+	headDigest := receipt.SHA256Digest(headRendered)
+
+	baseDoc, err := parsePlanDocument(baseRendered)
+	if err != nil {
+		return errorResult(headPath, basePath, fmt.Errorf("base plan: %w", err), start, opts, usedExec, baseDigest, headDigest)
+	}
+	headDoc, err := parsePlanDocument(headRendered)
+	if err != nil {
+		return errorResult(headPath, basePath, fmt.Errorf("head plan: %w", err), start, opts, usedExec, baseDigest, headDigest)
+	}
+
+	pairs := extractTwoPlanPairs(baseDoc, headDoc)
+	tfVer := headDoc.TerraformVersion
+	if tfVer == "" {
+		tfVer = baseDoc.TerraformVersion
+	}
+	return evaluatePairs(headPath, basePath, tfVer, baseDigest, headDigest, usedExec, pairs, start, opts)
+}
+
+func evaluatePairs(
+	filePath, baseFile, tfVersion, baseDigest, headDigest string,
+	usedExec bool,
+	pairs []resourcePair,
+	start time.Time,
+	opts Options,
+) Result {
+	st := newDiffState(strings.TrimSpace(opts.ObligationID))
+	for _, pair := range pairs {
+		switch pair.Type {
+		case "aws_security_group",
+			"aws_security_group_rule",
+			"aws_vpc_security_group_ingress_rule",
+			"google_compute_firewall",
+			"azurerm_network_security_rule":
+			compareNetworkResource(pair, st)
+		case "aws_iam_policy",
+			"aws_iam_role_policy",
+			"aws_iam_user_policy",
+			"aws_iam_group_policy",
+			"aws_s3_bucket_policy",
+			"aws_kms_key_policy":
+			compareIAMResource(pair, st)
+		case "aws_s3_bucket_public_access_block":
+			comparePublicAccessBlock(pair, st)
+		case "aws_s3_bucket_acl":
+			compareS3BucketACL(pair, st)
+		case "aws_db_instance", "aws_rds_cluster":
+			compareDBPosture(pair, st)
+		case "aws_lb_listener",
+			"aws_cloudfront_distribution",
+			"aws_apigatewayv2_domain_name",
+			"aws_api_gateway_domain_name",
+			"azurerm_storage_account":
+			compareTLSPolicy(pair, st)
+		default:
+			if isSecurityRelevantResourceType(pair.Type) && resourceChanged(pair) {
+				st.addUnsupported("unmodeled_security_resource:"+pair.Type, false)
+			}
+		}
+	}
+
+	var unsupported []string
+	if len(st.unsupported) > 0 {
+		unsupported = make([]string, 0, len(st.unsupported))
+		for k := range st.unsupported {
+			unsupported = append(unsupported, k)
+		}
+		sort.Strings(unsupported)
+	}
+
+	res := Result{
+		Schema:            SchemaVersion,
+		File:              filePath,
+		BaseFile:          baseFile,
+		TerraformVersion:  tfVersion,
+		ResourcesChecked:  len(pairs),
+		UsedExec:          usedExec,
+		Regressions:       st.regressions,
+		Counterexample:    st.counterexample,
+		Unsupported:       unsupported,
+		baseDigest:        baseDigest,
+		headDigest:        headDigest,
+		hasIncomplete:     st.hasIncomplete,
+		hasUnsupportedSem: st.hasUnsupportedSem,
+	}
+
+	switch {
+	case len(st.regressions) > 0:
+		// Disproven outranks unknown: a concrete regression witness refutes non-regression.
+		return finalizeResult(
+			res, start, opts,
+			model.OutcomeDisproven,
+			model.ReasonCounterexampleFound,
+			st.regressions[0].Summary,
+			"",
+			len(unsupported) == 0,
+			unsupported,
+		)
+	case st.hasIncomplete:
+		return finalizeResult(
+			res, start, opts,
+			model.OutcomeUnknown,
+			model.ReasonIncompleteInputs,
+			fmt.Sprintf("plan non-regression unproven: incomplete inputs (%s)", strings.Join(unsupported, ", ")),
+			"",
+			false,
+			unsupported,
+		)
+	case st.hasUnsupportedSem || len(unsupported) > 0:
+		return finalizeResult(
+			res, start, opts,
+			model.OutcomeUnknown,
+			model.ReasonUnsupportedSemantics,
+			fmt.Sprintf("plan non-regression unproven: unsupported security semantics (%s)", strings.Join(unsupported, ", ")),
+			"",
+			false,
+			unsupported,
+		)
+	default:
+		return finalizeResult(
+			res, start, opts,
+			model.OutcomeProven,
+			model.ReasonNone,
+			fmt.Sprintf("OpenTofu plan satisfies semantic non-regression (H ⊆ B) across %d managed resource(s)", len(pairs)),
+			"",
+			true,
+			nil,
+		)
+	}
+}
+
+func resourceChanged(pair resourcePair) bool {
+	if hasAnyTrueLeaf(pair.AfterUnknown) || hasAnyTrueLeaf(pair.BaseUnknown) {
+		return true
+	}
+	if len(pair.Actions) == 1 && (pair.Actions[0] == "no-op" || pair.Actions[0] == "read") {
+		return false
+	}
+	beforeCanon, bErr := receipt.CanonicalJSON(pair.Before)
+	afterCanon, aErr := receipt.CanonicalJSON(pair.After)
+	if bErr != nil || aErr != nil {
+		return true
+	}
+	return string(beforeCanon) != string(afterCanon)
+}
+
+func errorResult(filePath, baseFile string, err error, start time.Time, opts Options, usedExec bool, baseDigest, headDigest string) Result {
+	res := Result{
+		Schema:     SchemaVersion,
+		File:       filePath,
+		BaseFile:   baseFile,
+		UsedExec:   usedExec,
+		baseDigest: baseDigest,
+		headDigest: headDigest,
+	}
+	switch {
+	case errors.Is(err, errExecDisabled):
+		return finalizeResult(res, start, opts, model.OutcomeUnknown, model.ReasonExecDisabled, err.Error(), "", false, nil)
+	case errors.Is(err, errCheckerUnavailable):
+		return finalizeResult(res, start, opts, model.OutcomeUnknown, model.ReasonCheckerUnavailable, "tofu binary unavailable to render binary .tfplan", err.Error(), false, nil)
+	case errors.Is(err, errBudgetExceeded):
+		return finalizeResult(res, start, opts, model.OutcomeUnknown, model.ReasonSolverBudgetExhausted, err.Error(), "", false, nil)
+	default:
+		return finalizeResult(res, start, opts, model.OutcomeFailed, model.ReasonIncompleteInputs, err.Error(), err.Error(), false, nil)
+	}
+}
+
+func finalizeResult(
+	res Result,
+	start time.Time,
+	opts Options,
+	outcome model.CheckOutcome,
+	reason model.ReasonCode,
+	summary, errMsg string,
+	complete bool,
+	unsupported []string,
+) Result {
+	res.Outcome = outcome
+	res.ReasonCode = reason
+	res.Summary = summary
+	res.Error = errMsg
+	res.Unsupported = unsupported
+	res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
+	res.Obligation = buildObligation(opts, res.baseDigest, res.headDigest, outcome, reason, complete, unsupported, res.Counterexample, res.UsedExec)
+	return res
+}
+
+func validateRepoRelPlanPath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("plan relative path is empty")
+	}
+	if strings.ContainsRune(raw, 0) || strings.ContainsRune(raw, '\\') {
+		return "", fmt.Errorf("unsafe plan path %q", raw)
+	}
+	if strings.HasPrefix(trimmed, "/") || filepath.IsAbs(trimmed) {
+		return "", fmt.Errorf("plan path %q must be repository-relative", raw)
+	}
+	if len(trimmed) >= 2 && ((trimmed[0] >= 'a' && trimmed[0] <= 'z') || (trimmed[0] >= 'A' && trimmed[0] <= 'Z')) && trimmed[1] == ':' {
+		return "", fmt.Errorf("plan path %q must not contain a drive prefix", raw)
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("plan path %q escapes repository root", raw)
+		}
+	}
+	clean := path.Clean(trimmed)
+	if clean == "." || clean == "" || clean == ".." || strings.HasPrefix(clean, "../") || clean == ".git" || strings.HasPrefix(clean, ".git/") {
+		return "", fmt.Errorf("invalid plan path %q", raw)
+	}
+	return clean, nil
+}

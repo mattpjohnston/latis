@@ -23,6 +23,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/receipt"
 	"github.com/mattpjohnston/latis/internal/scanner"
 	"github.com/mattpjohnston/latis/internal/sshdiff"
+	"github.com/mattpjohnston/latis/internal/tofudiff"
 )
 
 var canonicalRulePacks = func() map[model.RuleID]model.PackID {
@@ -454,6 +455,10 @@ func runProofChecksAtCommit(
 		checks = append(checks, sshdChecks...)
 	}
 
+	if cfg.TofuPlanPath != "" {
+		checks = append(checks, checkTofuDiffAtCommit(ctx, repoRoot, baseSHA, headTreeSHA, cfg, verifyPol.CanonicalDigest(), vopts.latisVersion, vopts.noExec))
+	}
+
 	return checks
 }
 
@@ -611,6 +616,151 @@ func checkLean4GateAtCommit(
 		chk.Output = res.Summary
 	} else {
 		chk.Error = res.Summary
+	}
+	return chk
+}
+
+func checkTofuDiffAtCommit(
+	ctx context.Context,
+	repoRoot, baseSHA, headTreeSHA string,
+	cfg *receipt.ProofConfig,
+	policyDigest, latisVersion string,
+	noExec bool,
+) CheckResult {
+	opts := tofudiff.Options{
+		Context:      ctx,
+		ObligationID: cfg.TofuObligationID,
+		LatisVersion: latisVersion,
+		NoExec:       noExec,
+	}
+	if cfg.TofuExternal {
+		if noExec {
+			return CheckResult{
+				Name:           "tofu-diff",
+				Passed:         false,
+				Outcome:        model.OutcomeUnknown,
+				ReasonCode:     model.ReasonExecDisabled,
+				EvidenceMethod: model.MethodWorkingDirCommand,
+				Output:         "external OpenTofu plan verification disabled in passive mode (--no-exec)",
+			}
+		}
+		var res tofudiff.Result
+		if cfg.TofuBasePlanPath != "" {
+			res = tofudiff.CompareTwoPlanFiles(cfg.TofuBasePlanPath, cfg.TofuPlanPath, opts)
+		} else {
+			res = tofudiff.ComparePlanFile(cfg.TofuPlanPath, opts)
+		}
+		ob := res.Obligation
+		ob.Method = model.MethodWorkingDirCommand
+		ob.PolicyDigest = policyDigest
+		ob.Assumptions = sortedUniqueStrings(append(slices.Clone(ob.Assumptions), "external_tofu_plan_files"))
+		return buildTofuDiffCheckResult(res, ob, model.MethodWorkingDirCommand)
+	}
+
+	headBytes, headFail := readCommittedTofuBlob(ctx, repoRoot, headTreeSHA, cfg.TofuPlanPath, "plan")
+	if headFail != nil {
+		return *headFail
+	}
+	var res tofudiff.Result
+	if cfg.TofuBasePlanPath != "" {
+		baseBytes, baseFail := readCommittedTofuBlob(ctx, repoRoot, headTreeSHA, cfg.TofuBasePlanPath, "base plan")
+		if baseFail != nil {
+			return *baseFail
+		}
+		res = tofudiff.CompareTwoPlanBytes(baseBytes, headBytes, opts)
+	} else {
+		// If the committed file exists at baseSHA, compare baseSHA vs headTreeSHA;
+		// fail closed if baseSHA holds a symlink or oversized blob.
+		baseBytes, basePresent, baseErr := readGitBoundedRegularBlob(ctx, repoRoot, baseSHA, cfg.TofuPlanPath, tofudiff.MaxPlanBytes)
+		if baseErr != nil {
+			outcome := model.OutcomeUnknown
+			reason := model.ReasonIncompleteInputs
+			if strings.Contains(baseErr.Error(), "exceeds max size") {
+				reason = model.ReasonSolverBudgetExhausted
+			}
+			return CheckResult{
+				Name:           "tofu-diff",
+				Passed:         false,
+				Outcome:        outcome,
+				ReasonCode:     reason,
+				EvidenceMethod: model.MethodSymbolicContainment,
+				Error:          fmt.Sprintf("read base OpenTofu plan %s: %v", cfg.TofuPlanPath, baseErr),
+			}
+		}
+		if basePresent {
+			res = tofudiff.CompareTwoPlanBytes(baseBytes, headBytes, opts)
+		} else {
+			res = tofudiff.ComparePlanBytes(headBytes, opts)
+		}
+	}
+	method := model.MethodSymbolicContainment
+	if res.UsedExec || res.ReasonCode == model.ReasonExecDisabled || res.ReasonCode == model.ReasonCheckerUnavailable {
+		method = model.MethodWorkingDirCommand
+	}
+	ob := res.Obligation
+	ob.Method = method
+	ob.PolicyDigest = policyDigest
+	return buildTofuDiffCheckResult(res, ob, method)
+}
+
+func readCommittedTofuBlob(
+	ctx context.Context,
+	repoRoot, treeSHA, relPath, label string,
+) ([]byte, *CheckResult) {
+	data, present, err := readGitBoundedRegularBlob(ctx, repoRoot, treeSHA, relPath, tofudiff.MaxPlanBytes)
+	if err != nil {
+		outcome := model.OutcomeFailed
+		reason := model.ReasonIncompleteInputs
+		if strings.Contains(err.Error(), "exceeds max size") {
+			outcome = model.OutcomeUnknown
+			reason = model.ReasonSolverBudgetExhausted
+		}
+		return nil, &CheckResult{
+			Name:           "tofu-diff",
+			Passed:         false,
+			Outcome:        outcome,
+			ReasonCode:     reason,
+			EvidenceMethod: model.MethodSymbolicContainment,
+			Error:          fmt.Sprintf("read committed OpenTofu %s %s: %v", label, relPath, err),
+		}
+	}
+	if !present {
+		return nil, &CheckResult{
+			Name:           "tofu-diff",
+			Passed:         false,
+			Outcome:        model.OutcomeFailed,
+			ReasonCode:     model.ReasonIncompleteInputs,
+			EvidenceMethod: model.MethodSymbolicContainment,
+			Error:          fmt.Sprintf("committed OpenTofu %s %s not found at tree %s", label, relPath, gitutil.ShortSHA(treeSHA)),
+		}
+	}
+	return data, nil
+}
+
+func buildTofuDiffCheckResult(res tofudiff.Result, ob receipt.ObligationEntry, method model.EvidenceMethod) CheckResult {
+	chk := CheckResult{
+		Name:           "tofu-diff",
+		Passed:         res.Outcome == model.OutcomeProven,
+		Outcome:        res.Outcome,
+		ReasonCode:     res.ReasonCode,
+		EvidenceMethod: method,
+		Counterexample: res.Counterexample,
+		obligation:     &ob,
+	}
+	if res.Outcome == model.OutcomeDisproven {
+		chk.FailureCode = model.FailureDiffRegression
+	}
+	if chk.Passed || res.Outcome == model.OutcomeUnknown {
+		chk.Output = res.Summary
+	} else {
+		switch {
+		case res.Error != "" && res.Summary != "":
+			chk.Error = res.Summary + ": " + res.Error
+		case res.Error != "":
+			chk.Error = res.Error
+		default:
+			chk.Error = res.Summary
+		}
 	}
 	return chk
 }

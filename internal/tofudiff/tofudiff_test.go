@@ -1,0 +1,591 @@
+package tofudiff_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/tofudiff"
+)
+
+func mustPlanJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal plan fixture: %v", err)
+	}
+	return b
+}
+
+func makeSinglePlan(rc ...map[string]any) map[string]any {
+	return map[string]any{
+		"format_version":    "1.2",
+		"terraform_version": "1.13.13",
+		"resource_changes":  rc,
+	}
+}
+
+func makeResourceChange(addr, resType string, actions []string, before, after, afterUnknown map[string]any) map[string]any {
+	if afterUnknown == nil {
+		afterUnknown = map[string]any{}
+	}
+	return map[string]any{
+		"address": addr,
+		"mode":    "managed",
+		"type":    resType,
+		"name":    "target",
+		"change": map[string]any{
+			"actions":       actions,
+			"before":        before,
+			"after":         after,
+			"after_unknown": afterUnknown,
+		},
+	}
+}
+
+func makeState(resources ...map[string]any) map[string]any {
+	return map[string]any{
+		"format_version":    "1.0",
+		"terraform_version": "1.13.13",
+		"values": map[string]any{
+			"root_module": map[string]any{
+				"resources": resources,
+			},
+		},
+	}
+}
+
+func TestCompareTofuNetworkIngressContainment(t *testing.T) {
+	t.Parallel()
+
+	t.Run("aws_sg_narrowing_proven", func(t *testing.T) {
+		t.Parallel()
+		plan := makeSinglePlan(makeResourceChange(
+			"aws_security_group.web", "aws_security_group", []string{"update"},
+			map[string]any{"ingress": []any{map[string]any{"protocol": "tcp", "from_port": 443, "to_port": 443, "cidr_blocks": []any{"0.0.0.0/0"}}}},
+			map[string]any{"ingress": []any{map[string]any{"protocol": "tcp", "from_port": 443, "to_port": 443, "cidr_blocks": []any{"10.0.0.0/8"}}}},
+			nil,
+		))
+		res := tofudiff.ComparePlanBytes(mustPlanJSON(t, plan), tofudiff.Options{LatisVersion: "test"})
+		if res.Outcome != model.OutcomeProven || !res.Obligation.Coverage.CompleteForScope {
+			t.Fatalf("expected proven/complete, got %+v", res)
+		}
+		if res.Obligation.Evidence.Kind != model.EvidenceReplayableObligation || res.Obligation.Method != model.MethodSymbolicContainment {
+			t.Fatalf("unexpected obligation metadata: %+v", res.Obligation)
+		}
+	})
+
+	t.Run("aws_sg_multi_prefix_union_covers_supernet", func(t *testing.T) {
+		t.Parallel()
+		plan := makeSinglePlan(makeResourceChange(
+			"aws_security_group.union", "aws_security_group", []string{"update"},
+			map[string]any{"ingress": []any{
+				map[string]any{"protocol": "tcp", "from_port": 80, "to_port": 100, "cidr_blocks": []any{"10.0.0.0/24", "10.0.1.0/24"}},
+				map[string]any{"protocol": "tcp", "from_port": 101, "to_port": 443, "cidr_blocks": []any{"10.0.0.0/23"}},
+			}},
+			map[string]any{"ingress": []any{
+				map[string]any{"protocol": "tcp", "from_port": 80, "to_port": 443, "cidr_blocks": []any{"10.0.0.0/23"}},
+			}},
+			nil,
+		))
+		res := tofudiff.ComparePlanBytes(mustPlanJSON(t, plan), tofudiff.Options{})
+		if res.Outcome != model.OutcomeProven {
+			t.Fatalf("expected union coverage proven, got %+v", res)
+		}
+	})
+
+	t.Run("aws_sg_cidr_and_port_widening_disproven_with_reproducible_witness", func(t *testing.T) {
+		t.Parallel()
+		baseRules := []tofudiff.IngressRule{
+			{Protocol: "tcp", FromPort: 443, ToPort: 443, Prefix: netip.MustParsePrefix("10.0.0.0/8")},
+		}
+		headRules := []tofudiff.IngressRule{
+			{Protocol: "tcp", FromPort: 443, ToPort: 443, Prefix: netip.MustParsePrefix("0.0.0.0/0")},
+		}
+		plan := makeSinglePlan(makeResourceChange(
+			"aws_security_group.web", "aws_security_group", []string{"update"},
+			map[string]any{"ingress": []any{map[string]any{"protocol": "tcp", "from_port": 443, "to_port": 443, "cidr_blocks": []any{"10.0.0.0/8"}}}},
+			map[string]any{"ingress": []any{map[string]any{"protocol": "tcp", "from_port": 443, "to_port": 443, "cidr_blocks": []any{"0.0.0.0/0"}}}},
+			nil,
+		))
+		res := tofudiff.ComparePlanBytes(mustPlanJSON(t, plan), tofudiff.Options{})
+		if res.Outcome != model.OutcomeDisproven || res.ReasonCode != model.ReasonCounterexampleFound {
+			t.Fatalf("expected disproven/counterexample_found, got %+v", res)
+		}
+		ce := res.Counterexample
+		if ce == nil || !ce.ReproducibleInEvaluator {
+			t.Fatalf("expected reproducible counterexample, got %+v", ce)
+		}
+		if ce.Input["resource"] != "aws_security_group.web" || ce.Input["protocol"] != "tcp" || ce.Input["port"] != 443 {
+			t.Fatalf("unexpected counterexample input: %+v", ce.Input)
+		}
+		witnessCIDR, ok := ce.Input["cidr"].(string)
+		if !ok {
+			t.Fatalf("missing cidr in counterexample: %+v", ce.Input)
+		}
+		wp := netip.MustParsePrefix(witnessCIDR)
+		if tofudiff.AllowsIngress(baseRules, "tcp", 443, wp.Addr()) {
+			t.Fatalf("witness %s port 443 should NOT be allowed by base", wp)
+		}
+		if !tofudiff.AllowsIngress(headRules, "tcp", 443, wp.Addr()) {
+			t.Fatalf("witness %s port 443 MUST be allowed by head", wp)
+		}
+	})
+
+	t.Run("aws_vpc_sg_ingress_rule_protocol_all_widening", func(t *testing.T) {
+		t.Parallel()
+		plan := makeSinglePlan(makeResourceChange(
+			"aws_vpc_security_group_ingress_rule.all", "aws_vpc_security_group_ingress_rule", []string{"update"},
+			map[string]any{"ip_protocol": "tcp", "from_port": 443, "to_port": 443, "cidr_ipv4": "10.0.0.0/8"},
+			map[string]any{"ip_protocol": "-1", "from_port": 0, "to_port": 0, "cidr_ipv4": "10.0.0.0/8"},
+			nil,
+		))
+		res := tofudiff.ComparePlanBytes(mustPlanJSON(t, plan), tofudiff.Options{})
+		if res.Outcome != model.OutcomeDisproven || res.Counterexample == nil || res.Counterexample.Input["protocol"] != "all" {
+			t.Fatalf("expected disproven all-protocol widening, got %+v", res)
+		}
+	})
+
+	t.Run("google_compute_firewall_widened_ports_disproven", func(t *testing.T) {
+		t.Parallel()
+		plan := makeSinglePlan(makeResourceChange(
+			"google_compute_firewall.allow_app", "google_compute_firewall", []string{"update"},
+			map[string]any{"direction": "INGRESS", "source_ranges": []any{"10.0.0.0/8"}, "allow": []any{map[string]any{"protocol": "tcp", "ports": []any{"8080"}}}},
+			map[string]any{"direction": "INGRESS", "source_ranges": []any{"10.0.0.0/8"}, "allow": []any{map[string]any{"protocol": "tcp", "ports": []any{"8080-8090"}}}},
+			nil,
+		))
+		res := tofudiff.ComparePlanBytes(mustPlanJSON(t, plan), tofudiff.Options{})
+		if res.Outcome != model.OutcomeDisproven || res.Counterexample == nil || res.Counterexample.Input["port"] != 8081 {
+			t.Fatalf("expected disproven port 8081 witness, got %+v", res)
+		}
+	})
+
+	t.Run("azurerm_nsg_deny_removed_disproven", func(t *testing.T) {
+		t.Parallel()
+		plan := makeSinglePlan(makeResourceChange(
+			"azurerm_network_security_rule.deny_ssh", "azurerm_network_security_rule", []string{"delete"},
+			map[string]any{"direction": "Inbound", "access": "Deny", "protocol": "Tcp", "source_address_prefix": "*", "destination_port_range": "22"},
+			nil,
+			nil,
+		))
+		res := tofudiff.ComparePlanBytes(mustPlanJSON(t, plan), tofudiff.Options{})
+		if res.Outcome != model.OutcomeDisproven {
+			t.Fatalf("expected deleting Azure Deny rule to be disproven, got %+v", res)
+		}
+	})
+}
+
+func TestCompareTofuIAMPolicies(t *testing.T) {
+	t.Parallel()
+
+	t.Run("allow_narrowed_proven", func(t *testing.T) {
+		t.Parallel()
+		plan := makeSinglePlan(makeResourceChange(
+			"aws_iam_policy.app", "aws_iam_policy", []string{"update"},
+			map[string]any{"policy": `{"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::app/*"}]}`},
+			map[string]any{"policy": `{"Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::app/config.json"}]}`},
+			nil,
+		))
+		res := tofudiff.ComparePlanBytes(mustPlanJSON(t, plan), tofudiff.Options{})
+		if res.Outcome != model.OutcomeProven {
+			t.Fatalf("expected narrowed IAM Allow to be proven, got %+v", res)
+		}
+	})
+
+	t.Run("allow_widened_disproven", func(t *testing.T) {
+		t.Parallel()
+		plan := makeSinglePlan(makeResourceChange(
+			"aws_iam_role_policy.app", "aws_iam_role_policy", []string{"update"},
+			map[string]any{"policy": `{"Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::app/*"}]}`},
+			map[string]any{"policy": `{"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}`},
+			nil,
+		))
+		res := tofudiff.ComparePlanBytes(mustPlanJSON(t, plan), tofudiff.Options{})
+		if res.Outcome != model.OutcomeDisproven || res.ReasonCode != model.ReasonCounterexampleFound {
+			t.Fatalf("expected widened IAM Allow to be disproven, got %+v", res)
+		}
+	})
+
+	t.Run("dropped_condition_disproven", func(t *testing.T) {
+		t.Parallel()
+		plan := makeSinglePlan(makeResourceChange(
+			"aws_s3_bucket_policy.logs", "aws_s3_bucket_policy", []string{"update"},
+			map[string]any{"policy": `{"Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::logs/*","Condition":{"Bool":{"aws:SecureTransport":"true"}}}]}`},
+			map[string]any{"policy": `{"Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::logs/*"}]}`},
+			nil,
+		))
+		res := tofudiff.ComparePlanBytes(mustPlanJSON(t, plan), tofudiff.Options{})
+		if res.Outcome != model.OutcomeDisproven || !strings.Contains(res.Summary, "Condition") {
+			t.Fatalf("expected dropped Condition to be disproven, got %+v", res)
+		}
+	})
+
+	t.Run("removed_deny_disproven", func(t *testing.T) {
+		t.Parallel()
+		plan := makeSinglePlan(makeResourceChange(
+			"aws_kms_key_policy.main", "aws_kms_key_policy", []string{"update"},
+			map[string]any{"policy": `{"Statement":[{"Effect":"Deny","Principal":"*","Action":"kms:ScheduleKeyDeletion","Resource":"*"}]}`},
+			map[string]any{"policy": `{"Statement":[]}`},
+			nil,
+		))
+		res := tofudiff.ComparePlanBytes(mustPlanJSON(t, plan), tofudiff.Options{})
+		if res.Outcome != model.OutcomeDisproven || !strings.Contains(res.Summary, "Deny") {
+			t.Fatalf("expected removed Deny to be disproven, got %+v", res)
+		}
+	})
+
+	t.Run("notaction_and_complex_condition_unknown", func(t *testing.T) {
+		t.Parallel()
+		planNotAction := makeSinglePlan(makeResourceChange(
+			"aws_iam_user_policy.u", "aws_iam_user_policy", []string{"update"},
+			map[string]any{"policy": `{"Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}`},
+			map[string]any{"policy": `{"Statement":[{"Effect":"Allow","NotAction":"iam:*","Resource":"*"}]}`},
+			nil,
+		))
+		r1 := tofudiff.ComparePlanBytes(mustPlanJSON(t, planNotAction), tofudiff.Options{})
+		if r1.Outcome != model.OutcomeUnknown || r1.ReasonCode != model.ReasonUnsupportedSemantics {
+			t.Fatalf("expected NotAction to yield unknown/unsupported_semantics, got %+v", r1)
+		}
+
+		planCond := makeSinglePlan(makeResourceChange(
+			"aws_iam_group_policy.g", "aws_iam_group_policy", []string{"update"},
+			map[string]any{"policy": `{"Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*","Condition":{"StringEquals":{"aws:PrincipalOrgID":"o-111"}}}]}`},
+			map[string]any{"policy": `{"Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*","Condition":{"StringEquals":{"aws:PrincipalOrgID":"o-222"}}}]}`},
+			nil,
+		))
+		r2 := tofudiff.ComparePlanBytes(mustPlanJSON(t, planCond), tofudiff.Options{})
+		if r2.Outcome != model.OutcomeUnknown || r2.ReasonCode != model.ReasonUnsupportedSemantics {
+			t.Fatalf("expected changed Condition value to yield unknown/unsupported_semantics, got %+v", r2)
+		}
+	})
+}
+
+func TestCompareTofuPublicAccessEncryptionAndTLS(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		rc         map[string]any
+		wantOut    model.CheckOutcome
+		wantReason model.ReasonCode
+	}{
+		{
+			name: "s3_public_access_block_weakened",
+			rc: makeResourceChange(
+				"aws_s3_bucket_public_access_block.data", "aws_s3_bucket_public_access_block", []string{"update"},
+				map[string]any{"block_public_acls": true, "block_public_policy": true, "ignore_public_acls": true, "restrict_public_buckets": true},
+				map[string]any{"block_public_acls": true, "block_public_policy": false, "ignore_public_acls": true, "restrict_public_buckets": true},
+				nil,
+			),
+			wantOut:    model.OutcomeDisproven,
+			wantReason: model.ReasonCounterexampleFound,
+		},
+		{
+			name: "s3_public_acl_disproven",
+			rc: makeResourceChange(
+				"aws_s3_bucket_acl.assets", "aws_s3_bucket_acl", []string{"update"},
+				map[string]any{"acl": "private"},
+				map[string]any{"acl": "public-read"},
+				nil,
+			),
+			wantOut:    model.OutcomeDisproven,
+			wantReason: model.ReasonCounterexampleFound,
+		},
+		{
+			name: "db_publicly_accessible_disproven",
+			rc: makeResourceChange(
+				"aws_db_instance.main", "aws_db_instance", []string{"update"},
+				map[string]any{"publicly_accessible": false, "storage_encrypted": true},
+				map[string]any{"publicly_accessible": true, "storage_encrypted": true},
+				nil,
+			),
+			wantOut:    model.OutcomeDisproven,
+			wantReason: model.ReasonCounterexampleFound,
+		},
+		{
+			name: "rds_cluster_encryption_disabled_disproven",
+			rc: makeResourceChange(
+				"aws_rds_cluster.main", "aws_rds_cluster", []string{"update"},
+				map[string]any{"publicly_accessible": false, "storage_encrypted": true},
+				map[string]any{"publicly_accessible": false, "storage_encrypted": false},
+				nil,
+			),
+			wantOut:    model.OutcomeDisproven,
+			wantReason: model.ReasonCounterexampleFound,
+		},
+		{
+			name: "alb_tls_downgraded_disproven",
+			rc: makeResourceChange(
+				"aws_lb_listener.https", "aws_lb_listener", []string{"update"},
+				map[string]any{"ssl_policy": "ELBSecurityPolicy-TLS13-1-2-2021-06"},
+				map[string]any{"ssl_policy": "ELBSecurityPolicy-TLS-1-1-2017-01"},
+				nil,
+			),
+			wantOut:    model.OutcomeDisproven,
+			wantReason: model.ReasonCounterexampleFound,
+		},
+		{
+			name: "alb_tls_upgraded_pq_proven",
+			rc: makeResourceChange(
+				"aws_lb_listener.https", "aws_lb_listener", []string{"update"},
+				map[string]any{"ssl_policy": "ELBSecurityPolicy-TLS13-1-2-2021-06"},
+				map[string]any{"ssl_policy": "ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09"},
+				nil,
+			),
+			wantOut:    model.OutcomeProven,
+			wantReason: model.ReasonNone,
+		},
+		{
+			name: "cloudfront_tls_downgraded_disproven",
+			rc: makeResourceChange(
+				"aws_cloudfront_distribution.cdn", "aws_cloudfront_distribution", []string{"update"},
+				map[string]any{"viewer_certificate": []any{map[string]any{"minimum_protocol_version": "TLSv1.2_2021"}}},
+				map[string]any{"viewer_certificate": []any{map[string]any{"minimum_protocol_version": "TLSv1.1_2016"}}},
+				nil,
+			),
+			wantOut:    model.OutcomeDisproven,
+			wantReason: model.ReasonCounterexampleFound,
+		},
+		{
+			name: "apigw_v2_tls_downgraded_disproven",
+			rc: makeResourceChange(
+				"aws_apigatewayv2_domain_name.api", "aws_apigatewayv2_domain_name", []string{"update"},
+				map[string]any{"domain_name_configuration": []any{map[string]any{"security_policy": "TLS_1_2"}}},
+				map[string]any{"domain_name_configuration": []any{map[string]any{"security_policy": "TLS_1_0"}}},
+				nil,
+			),
+			wantOut:    model.OutcomeDisproven,
+			wantReason: model.ReasonCounterexampleFound,
+		},
+		{
+			name: "apigw_v1_unknown_tls_policy_unknown",
+			rc: makeResourceChange(
+				"aws_api_gateway_domain_name.api", "aws_api_gateway_domain_name", []string{"update"},
+				map[string]any{"security_policy": "TLS_1_2"},
+				map[string]any{"security_policy": "TLS_FUTURE_2099"},
+				nil,
+			),
+			wantOut:    model.OutcomeUnknown,
+			wantReason: model.ReasonUnsupportedSemantics,
+		},
+		{
+			name: "azure_storage_tls_downgraded_disproven",
+			rc: makeResourceChange(
+				"azurerm_storage_account.sa", "azurerm_storage_account", []string{"update"},
+				map[string]any{"min_tls_version": "TLS1_2"},
+				map[string]any{"min_tls_version": "TLS1_0"},
+				nil,
+			),
+			wantOut:    model.OutcomeDisproven,
+			wantReason: model.ReasonCounterexampleFound,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			res := tofudiff.ComparePlanBytes(mustPlanJSON(t, makeSinglePlan(tc.rc)), tofudiff.Options{})
+			if res.Outcome != tc.wantOut || res.ReasonCode != tc.wantReason {
+				t.Fatalf("%s: got (%s, %s), want (%s, %s) summary=%q", tc.name, res.Outcome, res.ReasonCode, tc.wantOut, tc.wantReason, res.Summary)
+			}
+		})
+	}
+}
+
+func TestCompareTofuAfterUnknownFailClosed(t *testing.T) {
+	t.Parallel()
+
+	plan := makeSinglePlan(makeResourceChange(
+		"aws_security_group.dyn", "aws_security_group", []string{"update"},
+		map[string]any{"ingress": []any{map[string]any{"protocol": "tcp", "from_port": 443, "to_port": 443, "cidr_blocks": []any{"10.0.0.0/8"}}}},
+		map[string]any{"ingress": []any{map[string]any{"protocol": "tcp", "from_port": 443, "to_port": 443}}},
+		map[string]any{"ingress": []any{map[string]any{"cidr_blocks": true}}},
+	))
+	res := tofudiff.ComparePlanBytes(mustPlanJSON(t, plan), tofudiff.Options{})
+	if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonIncompleteInputs {
+		t.Fatalf("expected unknown/incomplete_inputs for after_unknown security attr, got %+v", res)
+	}
+	if res.Obligation.Coverage.CompleteForScope || !slices.Contains(res.Unsupported, "after_unknown:aws_security_group.dyn.ingress") {
+		t.Fatalf("expected incomplete coverage and after_unknown entry, got %+v", res.Unsupported)
+	}
+
+	// Non-security after_unknown attributes (e.g. id, output) must not block proven outcome.
+	benign := makeSinglePlan(makeResourceChange(
+		"terraform_data.ok", "terraform_data", []string{"create"},
+		nil,
+		map[string]any{"input": "hello"},
+		map[string]any{"id": true, "output": true},
+	))
+	benignRes := tofudiff.ComparePlanBytes(mustPlanJSON(t, benign), tofudiff.Options{})
+	if benignRes.Outcome != model.OutcomeProven || !benignRes.Obligation.Coverage.CompleteForScope {
+		t.Fatalf("expected terraform_data create with unknown id/output to be proven, got %+v", benignRes)
+	}
+}
+
+func TestCompareTofuUnmodeledSecurityResourceUnknown(t *testing.T) {
+	t.Parallel()
+
+	plan := makeSinglePlan(makeResourceChange(
+		"aws_wafv2_web_acl.edge", "aws_wafv2_web_acl", []string{"update"},
+		map[string]any{"name": "edge", "default_action": "block"},
+		map[string]any{"name": "edge", "default_action": "allow"},
+		nil,
+	))
+	res := tofudiff.ComparePlanBytes(mustPlanJSON(t, plan), tofudiff.Options{})
+	if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonUnsupportedSemantics {
+		t.Fatalf("expected unknown/unsupported_semantics, got %+v", res)
+	}
+	if res.Obligation.Coverage.CompleteForScope || !slices.Contains(res.Unsupported, "unmodeled_security_resource:aws_wafv2_web_acl") {
+		t.Fatalf("expected incomplete coverage and unmodeled resource entry, got %+v", res)
+	}
+}
+
+func TestCompareTofuTwoPlansAndGitRange(t *testing.T) {
+	t.Parallel()
+
+	baseState := makeState(map[string]any{
+		"address": "aws_db_instance.app",
+		"mode":    "managed",
+		"type":    "aws_db_instance",
+		"name":    "app",
+		"values":  map[string]any{"publicly_accessible": false, "storage_encrypted": true},
+	})
+	headState := makeState(map[string]any{
+		"address": "aws_db_instance.app",
+		"mode":    "managed",
+		"type":    "aws_db_instance",
+		"name":    "app",
+		"values":  map[string]any{"publicly_accessible": true, "storage_encrypted": true},
+	})
+
+	res := tofudiff.CompareTwoPlanBytes(mustPlanJSON(t, baseState), mustPlanJSON(t, headState), tofudiff.Options{})
+	if res.Outcome != model.OutcomeDisproven || res.ReasonCode != model.ReasonCounterexampleFound {
+		t.Fatalf("expected two-plan disproven, got %+v", res)
+	}
+
+	repo := t.TempDir()
+	mustGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	mustGit("init", "-b", "main")
+	mustGit("config", "user.name", "Latis Test")
+	mustGit("config", "user.email", "test@example.invalid")
+	planPath := filepath.Join(repo, "infra", "state.json")
+	if err := os.MkdirAll(filepath.Dir(planPath), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(planPath, mustPlanJSON(t, baseState), 0o644); err != nil {
+		t.Fatalf("write base state: %v", err)
+	}
+	mustGit("add", ".")
+	mustGit("commit", "-m", "base")
+	mustGit("checkout", "-b", "regress")
+	if err := os.WriteFile(planPath, mustPlanJSON(t, headState), 0o644); err != nil {
+		t.Fatalf("write head state: %v", err)
+	}
+	mustGit("add", ".")
+	mustGit("commit", "-m", "regress")
+
+	gitRes := tofudiff.EvaluateGitRange(t.Context(), tofudiff.RangeOptions{
+		RepoRoot: repo,
+		RelPath:  "infra/state.json",
+		BaseSHA:  "main",
+		HeadSHA:  "regress",
+	})
+	if gitRes.Outcome != model.OutcomeDisproven || gitRes.File != "infra/state.json" {
+		t.Fatalf("expected git range disproven, got %+v", gitRes)
+	}
+}
+
+func TestCompareTofuBinaryPlanGuardsAndOfflineRealTofu(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	fakePlan := filepath.Join(tmp, "plan.tfplan")
+	// Minimal ZIP header magic simulating a binary .tfplan.
+	if err := os.WriteFile(fakePlan, []byte("PK\x03\x04dummy"), 0o600); err != nil {
+		t.Fatalf("write fake tfplan: %v", err)
+	}
+
+	noExecRes := tofudiff.ComparePlanFile(fakePlan, tofudiff.Options{NoExec: true})
+	if noExecRes.Outcome != model.OutcomeUnknown || noExecRes.ReasonCode != model.ReasonExecDisabled {
+		t.Fatalf("expected unknown/exec_disabled under NoExec, got %+v", noExecRes)
+	}
+
+	missingRes := tofudiff.ComparePlanFile(fakePlan, tofudiff.Options{
+		LookPath: func(string) (string, error) { return "", errors.New("not found") },
+	})
+	if missingRes.Outcome != model.OutcomeUnknown || missingRes.ReasonCode != model.ReasonCheckerUnavailable {
+		t.Fatalf("expected unknown/checker_unavailable when tofu missing, got %+v", missingRes)
+	}
+
+	injectedRes := tofudiff.ComparePlanFile(fakePlan, tofudiff.Options{
+		LookPath: func(string) (string, error) { return "/fake/tofu", nil },
+		ExecCmd: func(_ context.Context, binary, _ string, args ...string) ([]byte, error) {
+			if binary != "/fake/tofu" || len(args) != 3 || args[0] != "show" || args[1] != "-json" {
+				t.Fatalf("unexpected exec invocation: %s %v", binary, args)
+			}
+			return mustPlanJSON(t, makeSinglePlan(makeResourceChange(
+				"terraform_data.injected", "terraform_data", []string{"create"},
+				nil, map[string]any{"input": "ok"}, map[string]any{"id": true},
+			))), nil
+		},
+	})
+	if injectedRes.Outcome != model.OutcomeProven || !injectedRes.UsedExec || injectedRes.Obligation.Method != model.MethodWorkingDirCommand {
+		t.Fatalf("expected injected binary plan proven with UsedExec=true, got %+v", injectedRes)
+	}
+
+	tofuBin, err := exec.LookPath("tofu")
+	if err != nil {
+		t.Skip("tofu binary not installed")
+	}
+
+	tfDir := filepath.Join(t.TempDir(), "offline-tf")
+	if mkErr := os.MkdirAll(tfDir, 0o755); mkErr != nil {
+		t.Fatalf("mkdir tfDir: %v", mkErr)
+	}
+	mainTF := `locals {
+  greeting = "latis-offline"
+}
+
+resource "terraform_data" "example" {
+  input = local.greeting
+}
+`
+	if wErr := os.WriteFile(filepath.Join(tfDir, "main.tf"), []byte(mainTF), 0o600); wErr != nil {
+		t.Fatalf("write main.tf: %v", wErr)
+	}
+	runTofu := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), tofuBin, append([]string{"-chdir=" + tfDir}, args...)...)
+		if out, rErr := cmd.CombinedOutput(); rErr != nil {
+			t.Fatalf("tofu %v failed: %v\n%s", args, rErr, out)
+		}
+	}
+	runTofu("init", "-backend=false", "-no-color")
+	runTofu("plan", "-out=offline.tfplan", "-no-color")
+
+	realRes := tofudiff.ComparePlanFile(filepath.Join(tfDir, "offline.tfplan"), tofudiff.Options{
+		Context:      t.Context(),
+		LatisVersion: "test",
+	})
+	if realRes.Outcome != model.OutcomeProven || !realRes.UsedExec || realRes.ResourcesChecked != 1 {
+		t.Fatalf("expected real offline tofu plan proven, got %+v", realRes)
+	}
+	text := tofudiff.RenderText(realRes)
+	if !strings.Contains(text, "OpenTofu plan diff: PROVEN") {
+		t.Fatalf("unexpected RenderText output:\n%s", text)
+	}
+}

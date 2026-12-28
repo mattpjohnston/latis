@@ -141,6 +141,10 @@ func obligationMatchesBuiltinBinding(ob ObligationEntry) bool {
 	case ob.ID == "sshd.effective_config.non_regression" || strings.HasPrefix(ob.ID, "sshd.effective_config.non_regression:"):
 		return ob.Engine.Name == "latis-sshd-diff" &&
 			ob.Scope == "sshd-rendered/v1"
+	case ob.ID == "tofu.effective_plan.non_regression" || strings.HasPrefix(ob.ID, "tofu."):
+		return ob.Engine.Name == "latis-tofu-diff" &&
+			ob.Scope == "tofu-plan/v1" &&
+			ob.Evidence.Kind == model.EvidenceReplayableObligation
 	default:
 		return true
 	}
@@ -354,6 +358,9 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 	}
 	if in.Receipt.ProofConfig != nil && in.Receipt.ProofConfig.LRATExternal {
 		reject("external LRAT files cannot satisfy git-bound receipt acceptance")
+	}
+	if in.Receipt.ProofConfig != nil && in.Receipt.ProofConfig.TofuExternal {
+		reject("external OpenTofu plan files cannot satisfy git-bound receipt acceptance")
 	}
 	if in.Receipt.Challenger != nil {
 		if in.Receipt.Challenger.Authoritative {

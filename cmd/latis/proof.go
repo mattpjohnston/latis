@@ -19,19 +19,21 @@ import (
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
 	"github.com/mattpjohnston/latis/internal/sshdiff"
+	"github.com/mattpjohnston/latis/internal/tofudiff"
 )
 
 func printProofUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, `Usage:
   latis proof lrat --cnf <file> --proof <file> [--obligation-id <id>] [--max-steps <n>] [--receipt-obligation <out.json>] [--json]
   latis proof lean [path] [--base <ref>] [--head <ref>] [--repo <dir>] [--axioms <csv>] [--obligation-id <id>] [--no-exec] [--json]
-  latis proof sshd-diff [repo] --config <rel-path> [--base <ref>] [--head <ref>] [--policy <name>] [--strict-alg-subset] [--match-context <ctx>] [--obligation-id <id>] [--json]`)
+  latis proof sshd-diff [repo] --config <rel-path> [--base <ref>] [--head <ref>] [--policy <name>] [--strict-alg-subset] [--match-context <ctx>] [--obligation-id <id>] [--json]
+  latis proof tofu-diff [--plan <file> | --base-plan <file> --head-plan <file>] [--repo <dir>] [--base <ref>] [--head <ref>] [--obligation-id <id>] [--no-exec] [--json]`)
 }
 
 func runProof(ctx context.Context, args []string) (int, error) {
 	if len(args) == 0 {
 		printProofUsage(os.Stderr)
-		return 2, errors.New("proof subcommand is required (valid: lrat, lean, sshd-diff)")
+		return 2, errors.New("proof subcommand is required (valid: lrat, lean, sshd-diff, tofu-diff)")
 	}
 	switch args[0] {
 	case "-h", "--help", "help":
@@ -43,8 +45,10 @@ func runProof(ctx context.Context, args []string) (int, error) {
 		return runProofLean(ctx, args[1:])
 	case "sshd-diff":
 		return runProofSSHDDiff(ctx, args[1:])
+	case "tofu-diff":
+		return runProofTofuDiff(ctx, args[1:])
 	default:
-		return 2, fmt.Errorf("unknown proof subcommand %q (valid: lrat, lean, sshd-diff)", args[0])
+		return 2, fmt.Errorf("unknown proof subcommand %q (valid: lrat, lean, sshd-diff, tofu-diff)", args[0])
 	}
 }
 
@@ -553,6 +557,129 @@ func runProofSSHDDiff(ctx context.Context, args []string) (int, error) {
 		writeJSON(res)
 	} else {
 		fmt.Print(sshdiff.RenderText(res))
+	}
+	return proofExitCode(res.Outcome), nil
+}
+
+func runProofTofuDiff(ctx context.Context, args []string) (int, error) {
+	fs := newFlagSet("proof tofu-diff", "latis proof tofu-diff [--plan <file> | --base-plan <file> --head-plan <file>] [--repo <dir>] [--base <ref>] [--head <ref>] [--obligation-id <id>] [--no-exec] [--json]")
+	planPath := fs.String("plan", "", "path to rendered OpenTofu/Terraform JSON plan or binary .tfplan (or repo-relative path with --base/--head/--repo)")
+	basePlan := fs.String("base-plan", "", "path to baseline rendered OpenTofu/Terraform JSON plan or state (paired with --head-plan)")
+	headPlan := fs.String("head-plan", "", "path to head rendered OpenTofu/Terraform JSON plan or state (paired with --base-plan)")
+	repoDir := fs.String("repo", "", "optional git repository root for committed plan comparison")
+	baseRef := fs.String("base", "", "optional base git ref or commit SHA for committed plan comparison")
+	headRef := fs.String("head", "", "optional head git ref or commit SHA for committed plan comparison (default: HEAD in git mode)")
+	obligationID := fs.String("obligation-id", "", "optional obligation ID (default: "+tofudiff.DefaultObligationID+")")
+	noExec := fs.Bool("no-exec", false, "disable invoking `tofu show -json` on binary .tfplan inputs (fails closed as unknown/exec_disabled)")
+	jsonOut := fs.Bool("json", false, "print structured JSON result to stdout")
+
+	if len(args) > 0 && args[0] == "help" {
+		fs.SetOutput(os.Stdout)
+		fs.Usage()
+		return 0, nil
+	}
+	posArgs, err := parseInterleavedFlags(fs, args)
+	if err != nil {
+		return 2, err
+	}
+	if len(posArgs) > 0 {
+		return 2, fmt.Errorf("unexpected positional arguments to proof tofu-diff: %v", posArgs)
+	}
+	if *planPath != "" && strings.TrimSpace(*planPath) == "" {
+		return 2, errors.New("invalid --plan: must not be whitespace-only")
+	}
+	if *basePlan != "" && strings.TrimSpace(*basePlan) == "" {
+		return 2, errors.New("invalid --base-plan: must not be whitespace-only")
+	}
+	if *headPlan != "" && strings.TrimSpace(*headPlan) == "" {
+		return 2, errors.New("invalid --head-plan: must not be whitespace-only")
+	}
+	if *repoDir != "" && strings.TrimSpace(*repoDir) == "" {
+		return 2, errors.New("invalid --repo: must not be whitespace-only")
+	}
+	if *baseRef != "" && strings.TrimSpace(*baseRef) == "" {
+		return 2, errors.New("invalid --base: must not be whitespace-only")
+	}
+	if *headRef != "" && strings.TrimSpace(*headRef) == "" {
+		return 2, errors.New("invalid --head: must not be whitespace-only")
+	}
+	if *obligationID != "" && strings.TrimSpace(*obligationID) == "" {
+		return 2, errors.New("invalid --obligation-id: must not be whitespace-only")
+	}
+
+	twoPlanMode := *basePlan != "" || *headPlan != ""
+	gitMode := *repoDir != "" || *baseRef != "" || *headRef != ""
+
+	if twoPlanMode && *planPath != "" {
+		return 2, errors.New("--plan cannot be combined with --base-plan or --head-plan")
+	}
+	if twoPlanMode && gitMode {
+		return 2, errors.New("--base-plan/--head-plan cannot be combined with --repo/--base/--head")
+	}
+	if twoPlanMode && (*basePlan == "" || *headPlan == "") {
+		return 2, errors.New("--base-plan and --head-plan must be specified together")
+	}
+	if !twoPlanMode && *planPath == "" {
+		return 2, errors.New("either --plan <file> or --base-plan <file> --head-plan <file> is required")
+	}
+
+	opts := tofudiff.Options{
+		Context:      ctx,
+		ObligationID: strings.TrimSpace(*obligationID),
+		LatisVersion: version,
+		NoExec:       *noExec,
+	}
+
+	var res tofudiff.Result
+	switch {
+	case twoPlanMode:
+		res = tofudiff.CompareTwoPlanFiles(*basePlan, *headPlan, opts)
+	case gitMode:
+		repo := strings.TrimSpace(*repoDir)
+		if repo == "" {
+			repo = "."
+		}
+		absRepo, absErr := filepath.Abs(repo)
+		if absErr != nil {
+			return 2, fmt.Errorf("resolve repository %q: %w", repo, absErr)
+		}
+		info, statErr := os.Stat(absRepo)
+		if statErr != nil || !info.IsDir() {
+			return 2, fmt.Errorf("repository path %q must be an existing directory", repo)
+		}
+		base := strings.TrimSpace(*baseRef)
+		if base == "" {
+			base = "main"
+		}
+		head := strings.TrimSpace(*headRef)
+		if head == "" {
+			head = "HEAD"
+		}
+		baseSHA, baseErr := resolveProofGitCommit(ctx, absRepo, "--base", base)
+		if baseErr != nil {
+			return 2, baseErr
+		}
+		headSHA, headErr := resolveProofGitCommit(ctx, absRepo, "--head", head)
+		if headErr != nil {
+			return 2, headErr
+		}
+		res = tofudiff.EvaluateGitRange(ctx, tofudiff.RangeOptions{
+			RepoRoot:     absRepo,
+			RelPath:      *planPath,
+			BaseSHA:      baseSHA,
+			HeadSHA:      headSHA,
+			ObligationID: strings.TrimSpace(*obligationID),
+			LatisVersion: version,
+			NoExec:       *noExec,
+		})
+	default:
+		res = tofudiff.ComparePlanFile(*planPath, opts)
+	}
+
+	if *jsonOut {
+		writeJSON(res)
+	} else {
+		fmt.Print(tofudiff.RenderText(res))
 	}
 	return proofExitCode(res.Outcome), nil
 }

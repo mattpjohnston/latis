@@ -55,6 +55,9 @@ type VerifyStepOptions struct {
 	SSHDSemanticDiff     bool
 	SSHDMatchContext     string
 	SSHDStrictAlgSubset  bool
+	TofuPlanPath         string
+	TofuBasePlanPath     string
+	TofuObligationID     string
 
 	// Optional dependency hooks for hermetic testing. Nil uses standard OS defaults.
 	ChallengerRunner AgentRunner
@@ -905,6 +908,9 @@ func verifyStepRetryCommand(opts VerifyStepOptions, hasStep bool) string {
 	if opts.SSHDStrictAlgSubset {
 		args = append(args, "--sshd-strict-alg-subset")
 	}
+	add("--tofu-plan", opts.TofuPlanPath)
+	add("--tofu-base-plan", opts.TofuBasePlanPath)
+	add("--tofu-obligation-id", opts.TofuObligationID)
 	add("--receipt", opts.ReceiptPath)
 	return strings.Join(args, " ")
 }
@@ -1102,11 +1108,23 @@ func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, 
 	if opts.SSHDMatchContext != "" && strings.TrimSpace(opts.SSHDMatchContext) == "" {
 		return nil, errors.New("invalid --sshd-match-context: must not be whitespace-only")
 	}
+	if opts.TofuPlanPath != "" && strings.TrimSpace(opts.TofuPlanPath) == "" {
+		return nil, errors.New("invalid --tofu-plan path: must not be whitespace-only")
+	}
+	if opts.TofuBasePlanPath != "" && strings.TrimSpace(opts.TofuBasePlanPath) == "" {
+		return nil, errors.New("invalid --tofu-base-plan path: must not be whitespace-only")
+	}
+	if opts.TofuObligationID != "" && strings.TrimSpace(opts.TofuObligationID) == "" {
+		return nil, errors.New("invalid --tofu-obligation-id: must not be whitespace-only")
+	}
 	if strings.ContainsRune(opts.LRATCNFPath, 0) ||
 		strings.ContainsRune(opts.LRATProofPath, 0) ||
 		strings.ContainsRune(opts.LRATObligationID, 0) ||
 		strings.ContainsRune(opts.LeanDir, 0) ||
-		strings.ContainsRune(opts.SSHDMatchContext, 0) {
+		strings.ContainsRune(opts.SSHDMatchContext, 0) ||
+		strings.ContainsRune(opts.TofuPlanPath, 0) ||
+		strings.ContainsRune(opts.TofuBasePlanPath, 0) ||
+		strings.ContainsRune(opts.TofuObligationID, 0) {
 		return nil, errors.New("proof options must not contain NUL bytes")
 	}
 	if (opts.LRATCNFPath == "") != (opts.LRATProofPath == "") {
@@ -1121,8 +1139,14 @@ func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, 
 	if (opts.SSHDMatchContext != "" || opts.SSHDStrictAlgSubset) && !opts.SSHDSemanticDiff {
 		return nil, errors.New("--sshd-match-context and --sshd-strict-alg-subset require --sshd-semantic-diff")
 	}
+	if opts.TofuBasePlanPath != "" && opts.TofuPlanPath == "" {
+		return nil, errors.New("--tofu-base-plan requires --tofu-plan")
+	}
+	if opts.TofuObligationID != "" && opts.TofuPlanPath == "" {
+		return nil, errors.New("--tofu-obligation-id requires --tofu-plan")
+	}
 
-	if opts.LRATCNFPath == "" && opts.LeanDir == "" && !opts.SSHDSemanticDiff {
+	if opts.LRATCNFPath == "" && opts.LeanDir == "" && !opts.SSHDSemanticDiff && opts.TofuPlanPath == "" {
 		return nil, nil
 	}
 
@@ -1189,6 +1213,38 @@ func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, 
 		cfg.SSHDSemanticDiff = true
 		cfg.SSHDMatchContext = strings.TrimSpace(opts.SSHDMatchContext)
 		cfg.SSHDStrictAlgSubset = opts.SSHDStrictAlgSubset
+	}
+
+	if opts.TofuPlanPath != "" {
+		cleanPlan, planRelOK := cleanCommittedRepoRelPath(opts.TofuPlanPath)
+		baseSet := opts.TofuBasePlanPath != ""
+		cleanBase, baseRelOK := cleanCommittedRepoRelPath(opts.TofuBasePlanPath)
+		if planRelOK && (!baseSet || baseRelOK) {
+			cfg.TofuPlanPath = cleanPlan
+			if baseSet {
+				cfg.TofuBasePlanPath = cleanBase
+			}
+			cfg.TofuExternal = false
+		} else {
+			extPlan, planErr := resolveExternalProofPath(opts.TofuPlanPath)
+			if planErr != nil {
+				return nil, planErr
+			}
+			cfg.TofuPlanPath = extPlan
+			if baseSet {
+				extBase, baseErr := resolveExternalProofPath(opts.TofuBasePlanPath)
+				if baseErr != nil {
+					return nil, baseErr
+				}
+				cfg.TofuBasePlanPath = extBase
+			}
+			cfg.TofuExternal = true
+		}
+		obID := strings.TrimSpace(opts.TofuObligationID)
+		if !receipt.IsValidTofuObligationID(obID) {
+			return nil, fmt.Errorf("invalid --tofu-obligation-id %q: must be \"tofu.effective_plan.non_regression\" or use prefix \"tofu.\" with a non-empty suffix", opts.TofuObligationID)
+		}
+		cfg.TofuObligationID = obID
 	}
 
 	return cfg, nil

@@ -2047,6 +2047,34 @@ func TestProofConfigInvariantsAndBackwardsCompat(t *testing.T) {
 				name: "sshd_match_context_nul",
 				cfg:  receipt.ProofConfig{SSHDSemanticDiff: true, SSHDMatchContext: "user=root\x00"},
 			},
+			{
+				name: "tofu_external_without_plan",
+				cfg:  receipt.ProofConfig{TofuExternal: true},
+			},
+			{
+				name: "tofu_base_plan_without_plan",
+				cfg:  receipt.ProofConfig{TofuBasePlanPath: "infra/base.json"},
+			},
+			{
+				name: "tofu_obligation_id_without_plan",
+				cfg:  receipt.ProofConfig{TofuObligationID: "tofu.effective_plan.non_regression"},
+			},
+			{
+				name: "tofu_plan_traversal",
+				cfg:  receipt.ProofConfig{TofuPlanPath: "../infra/plan.json"},
+			},
+			{
+				name: "tofu_base_plan_absolute",
+				cfg:  receipt.ProofConfig{TofuPlanPath: "infra/head.json", TofuBasePlanPath: "/etc/plan.json"},
+			},
+			{
+				name: "tofu_obligation_id_invalid_prefix",
+				cfg:  receipt.ProofConfig{TofuPlanPath: "infra/plan.json", TofuObligationID: "sat.lrat.unsat"},
+			},
+			{
+				name: "tofu_obligation_id_empty_suffix",
+				cfg:  receipt.ProofConfig{TofuPlanPath: "infra/plan.json", TofuObligationID: "tofu."},
+			},
 		}
 
 		for _, tc := range cases {
@@ -2175,6 +2203,19 @@ func TestProofObligationEvidenceKindsAcceptanceAndScope(t *testing.T) {
 					Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceSolverResult},
 				},
 			},
+			{
+				name: "tofu_spoofed_engine_or_scope",
+				ob: receipt.ObligationEntry{
+					ID:              "tofu.effective_plan.non_regression",
+					ProvenanceClass: model.ProvenanceIndependentlyVerified,
+					Method:          model.MethodSymbolicContainment,
+					Outcome:         model.OutcomeProven,
+					Scope:           "dimacs-cnf+lrat/v1",
+					Engine:          receipt.ObligationEngine{Name: "latis-lrat"},
+					Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+					Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceReplayableObligation},
+				},
+			},
 		}
 		for _, tc := range spoofCases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -2214,6 +2255,24 @@ func TestProofObligationEvidenceKindsAcceptanceAndScope(t *testing.T) {
 		res := receipt.EvaluateAcceptance(in)
 		if res.ChangeAccepted {
 			t.Fatalf("expected EvaluateAcceptance to reject LRATExternal=true, got %+v", res)
+		}
+	})
+
+	t.Run("rejects_external_tofu_in_evaluate_acceptance_even_with_allow_env_skip", func(t *testing.T) {
+		t.Parallel()
+		in := makePassingAcceptanceInput(t)
+		in.AllowEnvironmentalSkip = true
+		in.Replay = receipt.ReplayEnvironmentalSkipped
+		in.Receipt.ProofConfig = &receipt.ProofConfig{
+			TofuPlanPath: "/tmp/external/plan.json",
+			TofuExternal: true,
+		}
+		if err := receipt.NormalizeAndSeal(in.Receipt); err != nil {
+			t.Fatalf("NormalizeAndSeal: %v", err)
+		}
+		res := receipt.EvaluateAcceptance(in)
+		if res.ChangeAccepted {
+			t.Fatalf("expected EvaluateAcceptance to reject TofuExternal=true, got %+v", res)
 		}
 	})
 }
