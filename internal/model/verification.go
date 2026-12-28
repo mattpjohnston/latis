@@ -233,8 +233,12 @@ func FormatCounterexampleInputJSON(input map[string]any, maxBytes int) string {
 		return ""
 	}
 	raw := SanitizeDisplayText(strings.TrimSuffix(buf.String(), "\n"))
-	if maxBytes > 0 {
-		raw = TruncateUTF8(raw, maxBytes, "...")
+	if maxBytes > 0 && len(raw) > maxBytes {
+		const ellipsis = "..."
+		if maxBytes <= len(ellipsis) {
+			return TruncateUTF8(raw, maxBytes, "")
+		}
+		return TruncateUTF8(raw, maxBytes-len(ellipsis), ellipsis)
 	}
 	return raw
 }

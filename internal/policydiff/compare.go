@@ -19,6 +19,18 @@ import (
 	"github.com/mattpjohnston/latis/internal/receipt"
 )
 
+type scopeMode int
+
+const (
+	scopeComplete scopeMode = iota
+	scopeStandaloneSingleFile
+	scopeIncompleteTree
+)
+
+const maxInspectedRegoSiblings = MaxPolicyFiles * 4
+
+var errTargetIsDir = errors.New("policy file target is a directory")
+
 // CompareBytes evaluates semantic containment (H ⊆ B) for single base and head policy contents.
 func CompareBytes(format Format, baseName string, baseBytes []byte, headName string, headBytes []byte, opts Options) Result {
 	start := time.Now()
@@ -35,7 +47,16 @@ func CompareBytes(format Format, baseName string, baseBytes []byte, headName str
 	if len(headBytes) > 0 || headName != "" {
 		headFiles[headName] = string(headBytes)
 	}
-	res := compareFileMaps(fmtSel, baseFiles, headFiles, opts, start, fmtSel == FormatCedar)
+	cedarScope := scopeComplete
+	regoScope := scopeComplete
+	switch fmtSel {
+	case FormatCedar:
+		cedarScope = scopeStandaloneSingleFile
+	case FormatRego:
+		regoScope = scopeStandaloneSingleFile
+	case FormatAuto:
+	}
+	res := compareFileMaps(fmtSel, baseFiles, headFiles, opts, start, cedarScope, regoScope)
 	res.BaseFile = baseName
 	res.HeadFile = headName
 	return res
@@ -117,33 +138,12 @@ func EvaluateGitRange(ctx context.Context, opts RangeOptions) Result {
 	}
 	res.HeadSHA = headSHA
 
-	targetFmt, isSinglePolicyFile := formatForPath(cleanRel)
-	var (
-		baseFiles       map[string]string
-		headFiles       map[string]string
-		incompleteScope bool
-	)
-	if isSinglePolicyFile && targetFmt == FormatRego && cmpOpts.Format != FormatCedar {
-		var side string
-		var readErr error
-		baseFiles, headFiles, incompleteScope, side, readErr = readGitRegoTargetPair(ctx, repoRoot, baseSHA, headSHA, cleanRel)
-		if readErr != nil {
-			return gitReadErrorResult(res, start, cmpOpts, side, readErr)
-		}
-	} else {
-		var baseHasExtCedar, headHasExtCedar bool
-		baseFiles, baseHasExtCedar, baseErr = readGitPolicyScope(ctx, repoRoot, baseSHA, cleanRel)
-		if baseErr != nil {
-			return gitReadErrorResult(res, start, cmpOpts, "base", baseErr)
-		}
-		headFiles, headHasExtCedar, headErr = readGitPolicyScope(ctx, repoRoot, headSHA, cleanRel)
-		if headErr != nil {
-			return gitReadErrorResult(res, start, cmpOpts, "head", headErr)
-		}
-		incompleteScope = baseHasExtCedar || headHasExtCedar
+	baseFiles, headFiles, cedarScope, regoScope, side, readErr := readGitPolicyScopePair(ctx, repoRoot, baseSHA, headSHA, cleanRel, cmpOpts.Format)
+	if readErr != nil {
+		return gitReadErrorResult(res, start, cmpOpts, side, readErr)
 	}
 
-	out := compareScopedFileMaps(cmpOpts.Format, baseFiles, headFiles, cmpOpts, start, incompleteScope)
+	out := compareScopedFileMaps(cmpOpts.Format, baseFiles, headFiles, cmpOpts, start, cedarScope, regoScope)
 	out.Repo = repoRoot
 	out.Path = cleanRel
 	out.BaseSHA = baseSHA
@@ -153,6 +153,9 @@ func EvaluateGitRange(ctx context.Context, opts RangeOptions) Result {
 }
 
 func gitReadErrorResult(res Result, start time.Time, opts Options, side string, err error) Result {
+	if errors.Is(err, errTargetIsDir) {
+		return finalizeResult(res, start, opts, model.OutcomeUnknown, model.ReasonIncompleteInputs, fmt.Sprintf("%s policy target %s is a directory, not a file", side, res.Path), err.Error(), false, []string{"policy_target_is_directory"})
+	}
 	if errors.Is(err, errBudgetExceeded) || errors.Is(err, gitutil.ErrTooLarge) {
 		return finalizeResult(res, start, opts, model.OutcomeUnknown, model.ReasonSolverBudgetExhausted, fmt.Sprintf("%s policy scope exceeded limit: %v", side, err), err.Error(), false, []string{"policy_budget_exceeded"})
 	}
@@ -163,12 +166,116 @@ func gitReadErrorResult(res Result, start time.Time, opts Options, side string, 
 	return finalizeResult(res, start, opts, model.OutcomeFailed, model.ReasonIncompleteInputs, fmt.Sprintf("read %s policy scope failed", side), err.Error(), false, nil)
 }
 
-func readGitPolicyScope(ctx context.Context, repoRoot, sha, cleanRel string) (map[string]string, bool, error) {
-	tree := gitutil.NewSSHTree(ctx, repoRoot, sha)
-	allPaths, err := tree.ListPaths()
-	if err != nil {
-		return nil, false, err
+func hasTreeDirPrefix(allPaths []string, cleanRel string) bool {
+	if cleanRel == "." {
+		return len(allPaths) > 0
 	}
+	prefix := cleanRel + "/"
+	for _, p := range allPaths {
+		if strings.HasPrefix(p, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func readGitPolicyScopePair(ctx context.Context, repoRoot, baseSHA, headSHA, cleanRel string, format Format) (baseOut, headOut map[string]string, cedarScope, regoScope scopeMode, side string, err error) {
+	baseTree := gitutil.NewSSHTree(ctx, repoRoot, baseSHA)
+	baseAll, err := baseTree.ListPaths()
+	if err != nil {
+		return nil, nil, scopeComplete, scopeComplete, "base", err
+	}
+	headTree := gitutil.NewSSHTree(ctx, repoRoot, headSHA)
+	headAll, err := headTree.ListPaths()
+	if err != nil {
+		return nil, nil, scopeComplete, scopeComplete, "head", err
+	}
+
+	targetFmt, isSinglePolicyFile := formatForPath(cleanRel)
+	if isSinglePolicyFile {
+		// Reject file-to-directory or directory-to-file transitions on policy-extension paths.
+		if hasTreeDirPrefix(baseAll, cleanRel) {
+			return nil, nil, scopeComplete, scopeComplete, "base", fmt.Errorf("%w: %s", errTargetIsDir, cleanRel)
+		}
+		if hasTreeDirPrefix(headAll, cleanRel) {
+			return nil, nil, scopeComplete, scopeComplete, "head", fmt.Errorf("%w: %s", errTargetIsDir, cleanRel)
+		}
+	}
+
+	if isSinglePolicyFile && targetFmt == FormatRego && format != FormatCedar {
+		var regoInc bool
+		baseOut, headOut, regoInc, side, err = readGitRegoTargetPairFromTrees(baseTree, baseAll, headTree, headAll, cleanRel)
+		if err != nil {
+			return nil, nil, scopeComplete, scopeComplete, side, err
+		}
+		if regoInc {
+			regoScope = scopeIncompleteTree
+		}
+		return baseOut, headOut, scopeComplete, regoScope, "", nil
+	}
+
+	baseOut, baseExtCedar, baseErr := readGitPolicyScopeFromTree(baseTree, baseAll, cleanRel)
+	if baseErr != nil {
+		return nil, nil, scopeComplete, scopeComplete, "base", baseErr
+	}
+	headOut, headExtCedar, headErr := readGitPolicyScopeFromTree(headTree, headAll, cleanRel)
+	if headErr != nil {
+		return nil, nil, scopeComplete, scopeComplete, "head", headErr
+	}
+	if baseExtCedar || headExtCedar {
+		cedarScope = scopeStandaloneSingleFile
+	}
+
+	if format != FormatCedar {
+		baseRegos, _ := collectRegoPaths(baseAll, cleanRel)
+		headRegos, _ := collectRegoPaths(headAll, cleanRel)
+		targetPkgs := make(map[string]bool)
+		targetExtractFailed := false
+		baseInScope := make(map[string]bool)
+		headInScope := make(map[string]bool)
+		var baseBytes, headBytes int64
+		for rel, content := range baseOut {
+			if f, ok := formatForPath(rel); ok && f == FormatRego {
+				baseInScope[rel] = true
+				baseBytes += int64(len(content))
+				if pkg, ok := extractRegoPackage(content); ok {
+					targetPkgs[pkg] = true
+				} else {
+					targetExtractFailed = true
+				}
+			}
+		}
+		for rel, content := range headOut {
+			if f, ok := formatForPath(rel); ok && f == FormatRego {
+				headInScope[rel] = true
+				headBytes += int64(len(content))
+				if pkg, ok := extractRegoPackage(content); ok {
+					targetPkgs[pkg] = true
+				} else {
+					targetExtractFailed = true
+				}
+			}
+		}
+		if len(baseInScope) > 0 || len(headInScope) > 0 {
+			regoInc := targetExtractFailed
+			if len(targetPkgs) > 0 {
+				if expandGitRegoSiblings(baseTree, baseRegos, baseInScope, targetPkgs, baseOut, baseBytes) {
+					regoInc = true
+				}
+				if expandGitRegoSiblings(headTree, headRegos, headInScope, targetPkgs, headOut, headBytes) {
+					regoInc = true
+				}
+			}
+			if regoInc {
+				regoScope = scopeIncompleteTree
+			}
+		}
+	}
+
+	return baseOut, headOut, cedarScope, regoScope, "", nil
+}
+
+func readGitPolicyScopeFromTree(tree *gitutil.SSHTree, allPaths []string, cleanRel string) (map[string]string, bool, error) {
 	targetFmt, isSinglePolicyFile := formatForPath(cleanRel)
 	singleCedar := isSinglePolicyFile && targetFmt == FormatCedar
 	scopeDir := cleanRel
@@ -214,7 +321,12 @@ func readGitPolicyScope(ctx context.Context, repoRoot, sha, cleanRel string) (ma
 	out := make(map[string]string, len(selected))
 	var totalBytes int64
 	for _, rel := range selected {
-		data, isLink, _, readErr := tree.ReadEntryBounded(rel, MaxPolicyBytes)
+		remaining := MaxTotalPolicyBytes - totalBytes
+		if remaining <= 0 {
+			return nil, hasExternalCedar, fmt.Errorf("%w: total policy size exceeds %d bytes", errBudgetExceeded, MaxTotalPolicyBytes)
+		}
+		perFileLimit := min(int64(MaxPolicyBytes), remaining)
+		data, isLink, _, readErr := tree.ReadEntryBounded(rel, perFileLimit)
 		if readErr != nil {
 			return nil, hasExternalCedar, readErr
 		}
@@ -222,34 +334,21 @@ func readGitPolicyScope(ctx context.Context, repoRoot, sha, cleanRel string) (ma
 			return nil, hasExternalCedar, fmt.Errorf("%w: %s", errSymlink, rel)
 		}
 		totalBytes += int64(len(data))
-		if totalBytes > MaxTotalPolicyBytes {
-			return nil, hasExternalCedar, fmt.Errorf("%w: total policy size exceeds %d bytes", errBudgetExceeded, MaxTotalPolicyBytes)
-		}
 		out[rel] = string(data)
 	}
 	return out, hasExternalCedar, nil
 }
 
-// readGitRegoTargetPair expands a single `.rego` target across base and head to all `.rego`
+// readGitRegoTargetPairFromTrees expands a single `.rego` target across base and head to all `.rego`
 // files in each revision's tree declaring the same package, matching OPA multi-file evaluation.
-func readGitRegoTargetPair(ctx context.Context, repoRoot, baseSHA, headSHA, cleanRel string) (baseOut, headOut map[string]string, incomplete bool, side string, err error) {
-	baseTree := gitutil.NewSSHTree(ctx, repoRoot, baseSHA)
-	baseAll, err := baseTree.ListPaths()
-	if err != nil {
-		return nil, nil, false, "base", err
-	}
-	headTree := gitutil.NewSSHTree(ctx, repoRoot, headSHA)
-	headAll, err := headTree.ListPaths()
-	if err != nil {
-		return nil, nil, false, "head", err
-	}
-
+func readGitRegoTargetPairFromTrees(baseTree *gitutil.SSHTree, baseAll []string, headTree *gitutil.SSHTree, headAll []string, cleanRel string) (baseOut, headOut map[string]string, incomplete bool, side string, err error) {
 	baseRegos, baseHasTarget := collectRegoPaths(baseAll, cleanRel)
 	headRegos, headHasTarget := collectRegoPaths(headAll, cleanRel)
 
 	baseOut = make(map[string]string)
 	headOut = make(map[string]string)
 	targetPkgs := make(map[string]bool)
+	targetExtractFailed := false
 	var baseTargetBytes, headTargetBytes int64
 
 	if baseHasTarget {
@@ -261,6 +360,8 @@ func readGitRegoTargetPair(ctx context.Context, repoRoot, baseSHA, headSHA, clea
 		baseTargetBytes = int64(len(content))
 		if pkg, ok := extractRegoPackage(content); ok {
 			targetPkgs[pkg] = true
+		} else {
+			targetExtractFailed = true
 		}
 	}
 	if headHasTarget {
@@ -272,15 +373,18 @@ func readGitRegoTargetPair(ctx context.Context, repoRoot, baseSHA, headSHA, clea
 		headTargetBytes = int64(len(content))
 		if pkg, ok := extractRegoPackage(content); ok {
 			targetPkgs[pkg] = true
+		} else {
+			targetExtractFailed = true
 		}
 	}
 	if len(targetPkgs) == 0 {
-		return baseOut, headOut, false, "", nil
+		return baseOut, headOut, targetExtractFailed, "", nil
 	}
 
-	baseInc := expandGitRegoSiblings(baseTree, baseRegos, cleanRel, targetPkgs, baseOut, baseTargetBytes)
-	headInc := expandGitRegoSiblings(headTree, headRegos, cleanRel, targetPkgs, headOut, headTargetBytes)
-	return baseOut, headOut, baseInc || headInc, "", nil
+	inScope := map[string]bool{cleanRel: true}
+	baseInc := expandGitRegoSiblings(baseTree, baseRegos, inScope, targetPkgs, baseOut, baseTargetBytes)
+	headInc := expandGitRegoSiblings(headTree, headRegos, inScope, targetPkgs, headOut, headTargetBytes)
+	return baseOut, headOut, targetExtractFailed || baseInc || headInc, "", nil
 }
 
 func collectRegoPaths(allPaths []string, cleanRel string) ([]string, bool) {
@@ -309,22 +413,36 @@ func readGitTargetFile(tree *gitutil.SSHTree, rel string) (string, error) {
 	return string(data), nil
 }
 
-func expandGitRegoSiblings(tree *gitutil.SSHTree, regoPaths []string, cleanRel string, targetPkgs map[string]bool, out map[string]string, initialBytes int64) bool {
-	incomplete := false
-	inspected := len(out)
+func isAncestorRegoPackage(candidatePkg string, targetPkgs map[string]bool) bool {
+	prefix := candidatePkg + "."
+	for tp := range targetPkgs {
+		if strings.HasPrefix(tp, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func expandGitRegoSiblings(tree *gitutil.SSHTree, regoPaths []string, inScope map[string]bool, targetPkgs map[string]bool, out map[string]string, initialBytes int64) bool {
 	totalBytes := initialBytes
+	samePkgCount := len(out)
+	inspected := 0
 	for _, rel := range regoPaths {
-		if rel == cleanRel {
+		if inScope[rel] {
 			continue
 		}
-		if inspected >= MaxPolicyFiles {
+		if inspected >= maxInspectedRegoSiblings {
 			return true
 		}
 		inspected++
-		data, isLink, _, readErr := tree.ReadEntryBounded(rel, MaxPolicyBytes)
+		remaining := MaxTotalPolicyBytes - totalBytes
+		if remaining <= 0 {
+			return true
+		}
+		perFileLimit := min(int64(MaxPolicyBytes), remaining)
+		data, isLink, _, readErr := tree.ReadEntryBounded(rel, perFileLimit)
 		if readErr != nil || isLink {
-			incomplete = true
-			continue
+			return true
 		}
 		totalBytes += int64(len(data))
 		if totalBytes > MaxTotalPolicyBytes {
@@ -332,14 +450,21 @@ func expandGitRegoSiblings(tree *gitutil.SSHTree, regoPaths []string, cleanRel s
 		}
 		pkg, ok := extractRegoPackage(string(data))
 		if !ok {
-			incomplete = true
-			continue
+			return true
+		}
+		if isAncestorRegoPackage(pkg, targetPkgs) {
+			// Parent-package files can contribute rules into child packages via ref heads.
+			return true
 		}
 		if targetPkgs[pkg] {
+			samePkgCount++
+			if samePkgCount > MaxPolicyFiles {
+				return true
+			}
 			out[rel] = string(data)
 		}
 	}
-	return incomplete
+	return false
 }
 
 // ReadConfinedPolicyDir reads all .cedar/.rego files under relDir inside rootDir
@@ -530,7 +655,7 @@ func readRootFileBounded(root *os.Root, name string, maxBytes int64) ([]byte, er
 	return data, nil
 }
 
-func compareScopedFileMaps(format Format, baseFiles, headFiles map[string]string, opts Options, start time.Time, incompleteScope bool) Result {
+func compareScopedFileMaps(format Format, baseFiles, headFiles map[string]string, opts Options, start time.Time, cedarScope, regoScope scopeMode) Result {
 	if format == "" {
 		format = FormatAuto
 	}
@@ -541,7 +666,7 @@ func compareScopedFileMaps(format Format, baseFiles, headFiles map[string]string
 			r := Result{Schema: SchemaVersion, Format: format}
 			return finalizeResult(r, start, opts, model.OutcomeUnknown, model.ReasonIncompleteInputs, "no matching policy files found", "", false, []string{"no_policy_files_found"})
 		}
-		return compareFileMaps(format, bFilt, hFilt, opts, start, incompleteScope)
+		return compareFileMaps(format, bFilt, hFilt, opts, start, cedarScope, regoScope)
 	}
 
 	bCedar := filterFilesByFormat(baseFiles, FormatCedar)
@@ -557,15 +682,15 @@ func compareScopedFileMaps(format Format, baseFiles, headFiles map[string]string
 		return finalizeResult(r, start, opts, model.OutcomeUnknown, model.ReasonIncompleteInputs, "no .cedar or .rego policy files found in scope", "", false, []string{"no_policy_files_found"})
 	}
 	if hasCedar && !hasRego {
-		return compareFileMaps(FormatCedar, bCedar, hCedar, opts, start, incompleteScope)
+		return compareFileMaps(FormatCedar, bCedar, hCedar, opts, start, cedarScope, scopeComplete)
 	}
 	if hasRego && !hasCedar {
-		return compareFileMaps(FormatRego, bRego, hRego, opts, start, incompleteScope)
+		return compareFileMaps(FormatRego, bRego, hRego, opts, start, scopeComplete, regoScope)
 	}
 
 	// Both Cedar and Rego policies exist: check each independently and merge fail-closed.
-	cedarRes := compareFileMaps(FormatCedar, bCedar, hCedar, opts, start, incompleteScope)
-	regoRes := compareFileMaps(FormatRego, bRego, hRego, opts, start, false)
+	cedarRes := compareFileMaps(FormatCedar, bCedar, hCedar, opts, start, cedarScope, scopeComplete)
+	regoRes := compareFileMaps(FormatRego, bRego, hRego, opts, start, scopeComplete, regoScope)
 
 	combinedBaseDigest := digestFileMap(baseFiles)
 	combinedHeadDigest := digestFileMap(headFiles)
@@ -608,7 +733,7 @@ func compareScopedFileMaps(format Format, baseFiles, headFiles map[string]string
 	}
 }
 
-func compareFileMaps(format Format, baseFiles, headFiles map[string]string, opts Options, start time.Time, incompleteScope bool) Result {
+func compareFileMaps(format Format, baseFiles, headFiles map[string]string, opts Options, start time.Time, cedarScope, regoScope scopeMode) Result {
 	baseDigest := digestFileMap(baseFiles)
 	headDigest := digestFileMap(headFiles)
 
@@ -648,7 +773,7 @@ func compareFileMaps(format Format, baseFiles, headFiles map[string]string, opts
 		summary := fmt.Sprintf("policy containment unproven: unsupported or incomplete semantics (%s)", strings.Join(unsupported, ", "))
 		return finalizeResult(res, start, opts, model.OutcomeUnknown, reason, summary, "", false, unsupported)
 	}
-	if format == FormatRego && incompleteScope {
+	if format == FormatRego && regoScope == scopeIncompleteTree {
 		return finalizeResult(
 			res, start, opts,
 			model.OutcomeUnknown,
@@ -714,7 +839,30 @@ func compareFileMaps(format Format, baseFiles, headFiles map[string]string, opts
 			[]string{"rego_deny_only_mode_mismatch"},
 		)
 	}
-	if format == FormatCedar && incompleteScope {
+	if format == FormatRego && regoScope == scopeStandaloneSingleFile {
+		_, denyWeakened, denyErr := checkRegoDenyNonWeakening(baseBundle, headBundle, obID)
+		if denyErr != nil {
+			reason := model.ReasonSolverBudgetExhausted
+			tag := "solver_budget_exceeded"
+			if errors.Is(denyErr, errModelMismatch) {
+				reason = model.ReasonModelMismatch
+				tag = "counterexample_reproduction_failed"
+			}
+			return finalizeResult(res, start, opts, model.OutcomeUnknown, reason, denyErr.Error(), "", false, []string{tag})
+		}
+		if denyWeakened {
+			return finalizeResult(
+				res, start, opts,
+				model.OutcomeUnknown,
+				model.ReasonIncompleteInputs,
+				"Rego diff removes or narrows a deny rule without full package-set allows in scope",
+				"",
+				false,
+				[]string{"single_file_rego_deny_removed_or_narrowed"},
+			)
+		}
+	}
+	if format == FormatCedar && cedarScope != scopeComplete {
 		dropped, fErr := hasRemovedOrNarrowedForbid(baseBundle, headBundle, obID)
 		if fErr != nil {
 			reason := model.ReasonSolverBudgetExhausted

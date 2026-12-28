@@ -1446,17 +1446,49 @@ func TestEvaluateGitRangeRegoSiblingExpansionAndBounds(t *testing.T) {
 		t.Run("max_files_bound", func(t *testing.T) {
 			t.Parallel()
 			dir, mustGit, write := initRepo(t)
-			mustGit("checkout", "-b", "many-siblings")
+			mustGit("checkout", "-b", "many-unrelated")
 			for i := range MaxPolicyFiles {
-				write(fmt.Sprintf("unrelated/p%03d.rego", i), fmt.Sprintf("package u%03d\nimport rego.v1\ndefault allow := false\n", i))
+				write(fmt.Sprintf("unrelated/u%03d.rego", i), fmt.Sprintf("package u%03d\nimport rego.v1\ndefault allow := false\n", i))
 			}
 			mustGit("add", ".")
-			mustGit("commit", "-m", "exceed max policy files")
+			mustGit("commit", "-m", "add max unrelated packages")
+			unrelatedRes := EvaluateGitRange(context.Background(), RangeOptions{
+				RepoRoot: dir, RelPath: "policies/authz.rego", Format: FormatRego, BaseSHA: "main", HeadSHA: "many-unrelated",
+			})
+			if unrelatedRes.Outcome != model.OutcomeProven {
+				t.Fatalf("expected proven when unrelated packages stay within inspection cap, got %+v", unrelatedRes)
+			}
+
+			mustGit("checkout", "main")
+			mustGit("checkout", "-b", "many-same-package")
+			for i := range MaxPolicyFiles {
+				write(fmt.Sprintf("same/p%03d.rego", i), "package authz\nimport rego.v1\n")
+			}
+			mustGit("add", ".")
+			mustGit("commit", "-m", "exceed max same-package policy files")
 			res := EvaluateGitRange(context.Background(), RangeOptions{
-				RepoRoot: dir, RelPath: "policies/authz.rego", Format: FormatRego, BaseSHA: "main", HeadSHA: "many-siblings",
+				RepoRoot: dir, RelPath: "policies/authz.rego", Format: FormatRego, BaseSHA: "main", HeadSHA: "many-same-package",
 			})
 			if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonIncompleteInputs || !slices.Contains(res.Unsupported, "rego_incomplete_package_scope") {
-				t.Fatalf("expected unknown/incomplete_inputs on sibling count bound, got %+v", res)
+				t.Fatalf("expected unknown/incomplete_inputs on same-package count bound, got %+v", res)
+			}
+		})
+
+		t.Run("aggregate_byte_budget_stops_siblings", func(t *testing.T) {
+			t.Parallel()
+			dir, mustGit, write := initRepo(t)
+			mustGit("checkout", "-b", "huge-aggregate")
+			chunk := "package other\n# " + strings.Repeat("y", MaxPolicyBytes-64) + "\n"
+			for i := range 5 {
+				write(fmt.Sprintf("other/big%d.rego", i), chunk)
+			}
+			mustGit("add", ".")
+			mustGit("commit", "-m", "exceed aggregate rego byte limit")
+			res := EvaluateGitRange(context.Background(), RangeOptions{
+				RepoRoot: dir, RelPath: "policies/authz.rego", Format: FormatRego, BaseSHA: "main", HeadSHA: "huge-aggregate",
+			})
+			if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonIncompleteInputs || !slices.Contains(res.Unsupported, "rego_incomplete_package_scope") {
+				t.Fatalf("expected unknown/incomplete_inputs on aggregate byte budget, got %+v", res)
 			}
 		})
 
@@ -1545,4 +1577,231 @@ func TestRenderTextIncludesDeterministicBoundedCounterexampleInput(t *testing.T)
 	if strings.Contains(longTxt, `\u003c`) {
 		t.Fatalf("expected unescaped angle brackets in counterexample JSON:\n%s", longTxt)
 	}
+	for _, line := range strings.Split(longTxt, "\n") {
+		if after, ok := strings.CutPrefix(line, "  Input: "); ok && len(after) > model.MaxCounterexampleInputJSONBytes {
+			t.Fatalf("Input JSON line length %d exceeds max %d: %s", len(after), model.MaxCounterexampleInputJSONBytes, after)
+		}
+	}
+
+	// Cedar counterexample input decodes length-prefixed attribute keys for display.
+	cedarRes := CompareBytes(
+		FormatCedar,
+		"authz.cedar",
+		[]byte(`permit(principal, action, resource) when { principal.role == "admin" && principal has "profile.name" };`),
+		"authz.cedar",
+		[]byte(`permit(principal, action, resource) when { principal.role == "viewer" && principal has "profile.name" };`),
+		Options{},
+	)
+	if cedarRes.Outcome != model.OutcomeDisproven || cedarRes.Counterexample == nil {
+		t.Fatalf("expected disproven cedar result, got %+v", cedarRes)
+	}
+	attrs, ok := cedarRes.Counterexample.Input["attrs"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected attrs map in cedar counterexample, got %+v", cedarRes.Counterexample.Input)
+	}
+	if _, raw := attrs[encodeAttrKey([]string{"principal", "role"})]; raw {
+		t.Fatalf("unexpected raw encoded attr key in cedar counterexample: %+v", attrs)
+	}
+	if attrs["principal.role"] != "viewer" {
+		t.Fatalf("expected decoded principal.role=viewer, got %+v", attrs)
+	}
+	if _, quotedOK := attrs[`principal["profile.name"]`]; !quotedOK {
+		t.Fatalf("expected decoded principal[\"profile.name\"] key, got %+v", attrs)
+	}
+}
+
+func TestPolicyDiffHeaderAgreementDirectoryScopeAndShadowing(t *testing.T) {
+	t.Parallel()
+
+	initRepo := func(t *testing.T) (string, func(...string), func(string, string)) {
+		t.Helper()
+		dir := t.TempDir()
+		mustGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.CommandContext(context.Background(), "git", args...)
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, string(out))
+			}
+		}
+		write := func(rel, content string) {
+			t.Helper()
+			full := filepath.Join(dir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mustGit("init", "-b", "main")
+		return dir, mustGit, write
+	}
+
+	t.Run("package_whitespace_around_dot_matches_full_parser", func(t *testing.T) {
+		t.Parallel()
+		dir, mustGit, write := initRepo(t)
+		write("policies/authz.rego", "package authz. api\nimport rego.v1\ndefault allow := false\nallow if {\n  input.role == \"eng\"\n}\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "base spaced package")
+		mustGit("checkout", "-b", "sibling-spaced")
+		write("other/allow.rego", "package authz.api\nimport rego.v1\nallow := true\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "add sibling in authz.api")
+		res := EvaluateGitRange(context.Background(), RangeOptions{
+			RepoRoot: dir, RelPath: "policies/authz.rego", Format: FormatRego, BaseSHA: "main", HeadSHA: "sibling-spaced",
+		})
+		if res.Outcome != model.OutcomeDisproven || res.Counterexample == nil || !res.Counterexample.ReproducibleInEvaluator {
+			t.Fatalf("expected disproven matching spaced package header, got %+v", res)
+		}
+
+		// Failed target header extraction marks incomplete rather than skipping expansion.
+		mustGit("checkout", "main")
+		mustGit("checkout", "-b", "bad-target-header")
+		write("policies/authz.rego", "package authz.\n")
+		write("other/x.rego", "package billing\ndefault allow := false\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "malformed target package")
+		badRes := EvaluateGitRange(context.Background(), RangeOptions{
+			RepoRoot: dir, RelPath: "policies/authz.rego", Format: FormatRego, BaseSHA: "main", HeadSHA: "bad-target-header",
+		})
+		if badRes.Outcome != model.OutcomeUnknown {
+			t.Fatalf("expected unknown on malformed target header, got %+v", badRes)
+		}
+	})
+
+	t.Run("file_to_directory_transition_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		dir, mustGit, write := initRepo(t)
+		write("policies/authz.rego", "package authz\nimport rego.v1\ndefault allow := false\n")
+		write("policies/authz.cedar", `permit(principal == User::"alice", action, resource);`+"\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "base files")
+
+		mustGit("checkout", "-b", "rego-to-dir")
+		if err := os.Remove(filepath.Join(dir, "policies", "authz.rego")); err != nil {
+			t.Fatal(err)
+		}
+		write("policies/authz.rego/other.rego", "package billing\nimport rego.v1\ndefault allow := true\n")
+		mustGit("add", "-A")
+		mustGit("commit", "-m", "replace rego file with directory")
+		regoRes := EvaluateGitRange(context.Background(), RangeOptions{
+			RepoRoot: dir, RelPath: "policies/authz.rego", Format: FormatAuto, BaseSHA: "main", HeadSHA: "rego-to-dir",
+		})
+		if regoRes.Outcome != model.OutcomeUnknown || regoRes.ReasonCode != model.ReasonIncompleteInputs || !slices.Contains(regoRes.Unsupported, "policy_target_is_directory") {
+			t.Fatalf("expected unknown/policy_target_is_directory for rego file->dir, got %+v", regoRes)
+		}
+
+		mustGit("checkout", "main")
+		mustGit("checkout", "-b", "cedar-to-dir")
+		if err := os.Remove(filepath.Join(dir, "policies", "authz.cedar")); err != nil {
+			t.Fatal(err)
+		}
+		write("policies/authz.cedar/other.cedar", `permit(principal, action, resource);`+"\n")
+		mustGit("add", "-A")
+		mustGit("commit", "-m", "replace cedar file with directory")
+		cedarRes := EvaluateGitRange(context.Background(), RangeOptions{
+			RepoRoot: dir, RelPath: "policies/authz.cedar", Format: FormatAuto, BaseSHA: "main", HeadSHA: "cedar-to-dir",
+		})
+		if cedarRes.Outcome != model.OutcomeUnknown || cedarRes.ReasonCode != model.ReasonIncompleteInputs || !slices.Contains(cedarRes.Unsupported, "policy_target_is_directory") {
+			t.Fatalf("expected unknown/policy_target_is_directory for cedar file->dir, got %+v", cedarRes)
+		}
+	})
+
+	t.Run("directory_rego_expands_external_same_package_and_ignores_unrelated_cedar", func(t *testing.T) {
+		t.Parallel()
+		dir, mustGit, write := initRepo(t)
+		write("policies/guard.rego", "package authz\nimport rego.v1\ndefault allow := false\ndeny if {\n  input.user == \"root\"\n}\n")
+		write("other/allow.rego", "package authz\nimport rego.v1\nallow if {\n  input.role == \"eng\"\n}\n")
+		write("infra/net.cedar", `permit(principal, action, resource);`+"\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "base dir rego with external same package and cedar")
+
+		mustGit("checkout", "-b", "drop-guard-deny")
+		write("policies/guard.rego", "package authz\nimport rego.v1\ndefault allow := false\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "drop deny in guard.rego")
+		res := EvaluateGitRange(context.Background(), RangeOptions{
+			RepoRoot: dir, RelPath: "policies", Format: FormatAuto, BaseSHA: "main", HeadSHA: "drop-guard-deny",
+		})
+		if res.Outcome != model.OutcomeDisproven || res.Counterexample == nil || !res.Counterexample.ReproducibleInEvaluator {
+			t.Fatalf("expected disproven via external same-package allow.rego, got %+v", res)
+		}
+
+		// Unrelated external .cedar must not fail a clean Rego directory comparison.
+		mustGit("checkout", "main")
+		mustGit("checkout", "-b", "clean-rego-dir")
+		write("policies/guard.rego", "package authz\nimport rego.v1\ndefault allow := false\ndeny if {\n  input.user == \"root\"\n}\ndeny if {\n  input.user == \"eve\"\n}\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "add extra deny in guard.rego")
+		cleanRes := EvaluateGitRange(context.Background(), RangeOptions{
+			RepoRoot: dir, RelPath: "policies", Format: FormatAuto, BaseSHA: "main", HeadSHA: "clean-rego-dir",
+		})
+		if cleanRes.Outcome != model.OutcomeProven {
+			t.Fatalf("expected proven despite unrelated infra/net.cedar, got %+v", cleanRes)
+		}
+	})
+
+	t.Run("standalone_rego_deny_removal_with_default_allow_false_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		base := "package authz\nimport rego.v1\ndefault allow := false\ndeny if {\n  input.user == \"root\"\n}\n"
+		head := "package authz\nimport rego.v1\ndefault allow := false\n"
+		res := CompareBytes(FormatRego, "guard.rego", []byte(base), "guard.rego", []byte(head), Options{})
+		if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonIncompleteInputs || !slices.Contains(res.Unsupported, "single_file_rego_deny_removed_or_narrowed") {
+			t.Fatalf("expected unknown/incomplete_inputs on standalone rego deny removal, got %+v", res)
+		}
+	})
+
+	t.Run("parent_package_sibling_marks_incomplete_scope", func(t *testing.T) {
+		t.Parallel()
+		dir, mustGit, write := initRepo(t)
+		write("policies/rules.rego", "package authz.rules\nimport rego.v1\ndefault allow := false\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "base child package")
+		mustGit("checkout", "-b", "parent-ref-head")
+		write("other/parent.rego", "package authz\nimport rego.v1\nrules.allow if { true }\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "add parent package ref head")
+		res := EvaluateGitRange(context.Background(), RangeOptions{
+			RepoRoot: dir, RelPath: "policies/rules.rego", Format: FormatRego, BaseSHA: "main", HeadSHA: "parent-ref-head",
+		})
+		if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonIncompleteInputs || !slices.Contains(res.Unsupported, "rego_incomplete_package_scope") {
+			t.Fatalf("expected unknown/incomplete_inputs on parent-package sibling, got %+v", res)
+		}
+	})
+
+	t.Run("deny_message_var_shadowing_helper_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		base := "package authz\nimport rego.v1\nadmins := {\"root\"}\ndefault allow := false\ndeny contains msg if {\n  msg := \"no\"\n  input.user in admins\n}\n"
+		cases := []struct {
+			name string
+			head string
+		}{
+			{
+				name: "helper_before_rule",
+				head: "package authz\nimport rego.v1\nadmins := {\"root\"}\ndefault allow := false\ndeny contains admins if {\n  admins := \"no\"\n  input.user in admins\n}\n",
+			},
+			{
+				name: "rule_before_helper",
+				head: "package authz\nimport rego.v1\ndefault allow := false\ndeny contains admins if {\n  admins := \"no\"\n  input.user == \"root\"\n}\nadmins := {\"root\"}\n",
+			},
+			{
+				name: "legacy_bracket_shadow",
+				head: "package authz\nadmins = {\"root\"}\ndefault allow = false\ndeny[admins] {\n  admins := \"no\"\n  input.user in admins\n}\n",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				res := CompareBytes(FormatRego, "authz.rego", []byte(base), "authz.rego", []byte(tc.head), Options{})
+				if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonUnsupportedSemantics || !slices.Contains(res.Unsupported, "rego_shadowed_helper:admins") {
+					t.Fatalf("expected unknown/rego_shadowed_helper:admins, got %+v", res)
+				}
+			})
+		}
+	})
 }
