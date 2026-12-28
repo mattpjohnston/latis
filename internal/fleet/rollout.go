@@ -401,6 +401,11 @@ func VerifyRollout(ctx context.Context, opts VerifyRolloutOptions) (report *Roll
 				probeChanged = !reflect.DeepEqual(priorProbe, diskRC.Probe)
 				diskCkpt.Repos[rc.RepoID] = diskRC
 				diskCkpt.UpdatedAt = diskRC.UpdatedAt
+				if probeChanged {
+					// Invalidate the prior rollup atomically with the repo update so a crash or
+					// failed rebuild never leaves stale estate readiness beside a changed probe.
+					diskCkpt.Rollup = nil
+				}
 				// Persist status transitions (including runtime_verified -> awaiting_rollout downgrades)
 				// BEFORE rebuilding the estate rollup so an unrelated CBOM error never leaves a failing repo promoted.
 				if saveErr := diskCkpt.Save(absStateDir); saveErr != nil {
@@ -419,6 +424,9 @@ func VerifyRollout(ctx context.Context, opts VerifyRolloutOptions) (report *Roll
 			}
 			// Build rollup artifacts outside the short checkpoint lock so large estates never stall lease renewals.
 			rollupArt, rollupErr := buildAndWriteEstateRollupArtifacts(absStateDir, snapshotCkpt, nil)
+			if rollupErr != nil {
+				return updatedStatus, rollupErr
+			}
 			publishErr := func() error {
 				releaseTxLock, txLockErr := acquireStateDirLock(ctx, absStateDir)
 				if txLockErr != nil {
@@ -429,17 +437,10 @@ func VerifyRollout(ctx context.Context, opts VerifyRolloutOptions) (report *Roll
 				if reloadErr != nil {
 					return reloadErr
 				}
-				if rollupErr != nil {
-					diskCkpt.Rollup = nil
-				} else {
-					diskCkpt.Rollup = rollupArt
-				}
+				diskCkpt.Rollup = rollupArt
 				diskCkpt.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 				return diskCkpt.Save(absStateDir)
 			}()
-			if rollupErr != nil {
-				return updatedStatus, rollupErr
-			}
 			if publishErr != nil {
 				return updatedStatus, publishErr
 			}
@@ -783,8 +784,9 @@ func VerifyRollout(ctx context.Context, opts VerifyRolloutOptions) (report *Roll
 
 		nextProbe.Stale = false
 		type lockFreshnessError struct {
-			reason    string
-			markStale bool
+			reason     string
+			markStale  bool
+			ageSeconds *int64
 		}
 		var (
 			verifiedAt      string
@@ -801,9 +803,11 @@ func VerifyRollout(ctx context.Context, opts VerifyRolloutOptions) (report *Roll
 				return errRolloutFreshnessChanged
 			}
 			if lockAge := saveNow.Sub(obsTime); lockAge > maxAge {
+				lockAgeSec := int64(lockAge / time.Second)
 				freshnessReject = &lockFreshnessError{
-					reason:    fmt.Sprintf("stale observation: age %s exceeds max-age %s", lockAge.Truncate(time.Second), maxAge),
-					markStale: true,
+					reason:     fmt.Sprintf("stale observation: age %s exceeds max-age %s", lockAge.Truncate(time.Second), maxAge),
+					markStale:  true,
+					ageSeconds: &lockAgeSec,
 				}
 				return errRolloutFreshnessChanged
 			}
@@ -848,6 +852,7 @@ func VerifyRollout(ctx context.Context, opts VerifyRolloutOptions) (report *Roll
 			return nil
 		}); saveErr != nil {
 			if errors.Is(saveErr, errRolloutFreshnessChanged) && freshnessReject != nil {
+				outcome.ObservationAgeSeconds = freshnessReject.ageSeconds
 				if failErr := failOutcome(freshnessReject.reason, freshnessReject.markStale, obsTime); failErr != nil {
 					return nil, failErr
 				}

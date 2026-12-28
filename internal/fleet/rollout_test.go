@@ -1044,6 +1044,9 @@ func TestVerifyRolloutFailClosedAndTransition(t *testing.T) {
 		if !rep.HasFailures() || rep.ReposVerified != 0 || !rep.Outcomes[0].ObservationStale || rep.Outcomes[0].Status != fleet.RepoAwaitingRollout {
 			t.Fatalf("expected stale rejection from lock clock recheck, got %+v", rep)
 		}
+		if rep.Outcomes[0].ObservationAgeSeconds == nil || *rep.Outcomes[0].ObservationAgeSeconds != 65 {
+			t.Fatalf("expected recomputed observation_age_seconds=65 from lock clock, got %+v", rep.Outcomes[0].ObservationAgeSeconds)
+		}
 		after, loadErr := fleet.LoadCheckpoint(stateDir)
 		if loadErr != nil {
 			t.Fatal(loadErr)
@@ -1237,6 +1240,7 @@ func TestFleetUnreachableProbeAndResumePreserveAwaitingRollout(t *testing.T) {
 	corruptRC := corruptCkpt.Repos["unreach-svc"]
 	corruptRC.Probe.TargetSpecs = []string{"tls://live.example.invalid:443", "://bad-spec"}
 	corruptRC.LivePlanSteps = 1
+	corruptRC.RolloutPending = true
 	corruptRC.AwaitingRolloutSteps = []string{"w2-live-tls"}
 	corruptRC.RuntimeVerifiedSteps = nil
 	corruptRC.RolloutVerification = nil
@@ -1267,7 +1271,7 @@ func TestFleetUnreachableProbeAndResumePreserveAwaitingRollout(t *testing.T) {
 		t.Fatalf("reload checkpoint after Pass 4: %v", loadErr)
 	}
 	diskRC4 := reloaded4.Repos["unreach-svc"]
-	if diskRC4.Status != fleet.RepoFailed || diskRC4.Probe == nil ||
+	if diskRC4.Status != fleet.RepoFailed || !diskRC4.RolloutPending || diskRC4.Probe == nil ||
 		!slices.Contains(diskRC4.Probe.TargetSpecs, "tls://live.example.invalid:443") ||
 		!slices.Contains(diskRC4.Probe.TargetSpecs, "://bad-spec") ||
 		diskRC4.LivePlanSteps != 1 ||

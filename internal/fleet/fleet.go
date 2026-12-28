@@ -386,7 +386,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	}
 	// When no tag subset filter is active, prune repositories removed from the fleet definition
 	// so stale CBOMs and historical failures never pollute estate rollups or HasFailures().
-	if resumed && len(opts.Tags) == 0 {
+	if len(opts.Tags) == 0 {
 		for id := range ckpt.Repos {
 			if !activeIDs[id] {
 				delete(ckpt.Repos, id)
@@ -582,6 +582,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 						rc.Status = RepoFailed
 						rc.StalledHeadSHA = headSHA
 						rc.Probe = priorRC.Probe
+						rc.RolloutPending = priorRC.hasPendingRollout()
 						rc.RolloutVerification = priorRC.RolloutVerification
 						rc.LivePlanSteps = priorRC.LivePlanSteps
 						rc.AwaitingRolloutSteps = slices.Clone(priorRC.AwaitingRolloutSteps)
@@ -2441,6 +2442,10 @@ func executeBudgetedRepoMigrationWithSync(
 				gatePRURL = prevGate.PRURL
 			}
 		}
+		var (
+			gatePRsToSync   []TrackedPR
+			gateNewlyOpened int
+		)
 		// Preserve any unreconciled remote gate receipt (opened, pending creation, or closed with URL)
 		// targeting a different repo/base/head during local-only or already-satisfied base runs,
 		// as well as legacy receipts whose PRURL identity could not be upgraded to OriginRemoteURL.
@@ -2477,22 +2482,22 @@ func executeBudgetedRepoMigrationWithSync(
 			}
 			if newlyOpened && !gateReservedBudget {
 				ckpt.Usage.PRsOpened++
+				gateNewlyOpened = 1
 			}
+			gatePRsToSync = []TrackedPR{ckpt.PRs[gateKey]}
 			ckpt.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 			if saveErr := ckpt.Save(absStateDir); saveErr != nil {
 				partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
 				return partialSum, RepoFailed, ranStep, "", saveErr
 			}
-			// Persist gate PR state (including opened -> merged transitions) and first repo touch
-			// to the shared checkpoint so freed MaxOpenPRs slots and usage survive crashes.
-			if sharedSync != nil {
-				gateNewlyOpened := 0
-				if newlyOpened && !gateReservedBudget {
-					gateNewlyOpened = 1
-				}
-				reposDelta := ckpt.Usage.ReposMigrated - syncedRepos
-				stepsDelta := ckpt.Usage.StepsExecuted - syncedSteps
-				if syncErr := sharedSync.persistStepProgressCtx(ctx, []TrackedPR{ckpt.PRs[gateKey]}, gateNewlyOpened, stepsDelta, reposDelta, nowFn); syncErr != nil {
+		}
+		// Persist gate PR state (when upserted) and any usage deltas (even when PR upsert was skipped)
+		// to the shared checkpoint so freed MaxOpenPRs slots and usage survive crashes.
+		if sharedSync != nil {
+			reposDelta := ckpt.Usage.ReposMigrated - syncedRepos
+			stepsDelta := ckpt.Usage.StepsExecuted - syncedSteps
+			if len(gatePRsToSync) > 0 || gateNewlyOpened > 0 || stepsDelta > 0 || reposDelta > 0 {
+				if syncErr := sharedSync.persistStepProgressCtx(ctx, gatePRsToSync, gateNewlyOpened, stepsDelta, reposDelta, nowFn); syncErr != nil {
 					partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
 					return partialSum, RepoFailed, ranStep, "", syncErr
 				}

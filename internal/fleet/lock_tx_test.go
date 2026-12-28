@@ -1026,6 +1026,26 @@ func TestNonResumePreservesSiblingPendingRolloutOnFailFast(t *testing.T) {
 	if rcB, ok := after.Repos["svc-b"]; !ok || rcB.Status != fleet.RepoAwaitingRollout || !rcB.RolloutPending {
 		t.Fatalf("expected sibling svc-b pending rollout preserved after fail-fast on svc-a, got %+v", rcB)
 	}
+
+	// Default non-resume run without --tags must prune a repo removed from the manifest.
+	if _, err := fleet.Run(t.Context(), fleet.Options{
+		RepoPaths:         []string{repoA},
+		StateDir:          stateDir,
+		Resume:            false,
+		Pack:              model.PackHardening,
+		DiscoverEndpoints: true,
+		ProbeLive:         false,
+		Now:               clockAt(ts.Add(10 * time.Second)),
+	}); err != nil {
+		t.Fatalf("non-resume prune run: %v", err)
+	}
+	afterPrune, pruneLoadErr := fleet.LoadCheckpoint(stateDir)
+	if pruneLoadErr != nil {
+		t.Fatal(pruneLoadErr)
+	}
+	if _, stillExists := afterPrune.Repos["svc-b"]; stillExists {
+		t.Fatalf("expected removed repo svc-b pruned on untagged non-resume run, got %+v", afterPrune.Repos)
+	}
 }
 
 func TestRolloutPendingFlagSurvivesReachableFindingsAndRepoFailure(t *testing.T) {
