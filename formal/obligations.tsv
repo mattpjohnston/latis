@@ -40,3 +40,5 @@ proof_8c_non_expansion_soundness	property	unsat	internal/agentpolicy/diff.go	int
 ctx_9_proof_gate_witness	context	sat	internal/lrat/verify.go	internal/lrat/lrat_test.go
 proof_9a_cert_verdict_soundness	property	unsat	internal/lean4/verify.go	internal/lean4/lean4_test.go
 proof_9b_sshd_lattice_non_regression	property	unsat	internal/sshdiff/compare.go	internal/sshdiff/sshdiff_test.go
+ctx_9c_tofu_binding_witness	context	sat	internal/receipt/verify.go	internal/receipt/receipt_test.go
+proof_9c_tofu_receipt_binding	property	unsat	internal/receipt/verify.go	internal/receipt/receipt_test.go
