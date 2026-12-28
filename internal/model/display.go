@@ -11,7 +11,8 @@ import (
 const MaxDisclosedPaths = 10
 
 // SanitizeDisplayText escapes ANSI/ESC sequences, ASCII C0/DEL control bytes, Unicode C1 control
-// runes, raw newlines/tabs, and invalid UTF-8 bytes into visible escape sequences while preserving
+// runes, Unicode bidi control runes (U+061C, U+200E, U+200F, U+202A–U+202E, U+2066–U+2069),
+// raw newlines/tabs, and invalid UTF-8 bytes into visible escape sequences while preserving
 // printable UTF-8 text.
 func SanitizeDisplayText(s string) string {
 	cleanASCII := true

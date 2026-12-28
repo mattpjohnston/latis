@@ -45,6 +45,18 @@ func lexRego(src string) ([]regoTok, string, bool) {
 	return lexRegoMode(src, false)
 }
 
+func isRegoSpaceAt(src string, i int) bool {
+	b := src[i]
+	if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+		return true
+	}
+	if b < utf8.RuneSelf {
+		return false
+	}
+	r, size := utf8.DecodeRuneInString(src[i:])
+	return (r != utf8.RuneError || size != 1) && unicode.IsSpace(r)
+}
+
 func lexRegoMode(src string, stopAfterPackage bool) ([]regoTok, string, bool) {
 	var toks []regoTok
 	pkgPhase := 0 // 0=expect package, 1=expect first ident, 2=saw ident (expect '.' or stop), 3=saw '.' (expect ident)
@@ -52,7 +64,7 @@ func lexRegoMode(src string, stopAfterPackage bool) ([]regoTok, string, bool) {
 	for i < len(src) {
 		b := src[i]
 		if stopAfterPackage && pkgPhase == 2 &&
-			b != '.' && b != ' ' && b != '\t' && b != '\r' && b != '\n' && b != '#' && b != ';' {
+			b != '.' && b != '#' && b != ';' && !isRegoSpaceAt(src, i) {
 			break
 		}
 		prevLen := len(toks)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"os/exec"
@@ -252,12 +253,13 @@ func VerifyWorktreeRoot(ctx context.Context, dir string) error {
 // SSHTree implements scanner.SSHFileTree over an immutable git tree or commit reference
 // without reading the mutable working tree or host filesystem.
 type SSHTree struct {
-	ctx      context.Context
-	repoRoot string
-	treeRef  string
-	loaded   bool
-	modes    map[string]string
-	paths    []string
+	ctx        context.Context
+	repoRoot   string
+	treeRef    string
+	loaded     bool
+	modes      map[string]string
+	submodules map[string]string
+	paths      []string
 }
 
 // NewSSHTree creates a read-only SSHTree bound to treeRef inside repoRoot.
@@ -279,6 +281,7 @@ func (g *SSHTree) load() error {
 		return fmt.Errorf("%w: git ls-tree %s: %w", ErrTreeIO, ShortSHA(g.treeRef), err)
 	}
 	g.modes = map[string]string{}
+	g.submodules = map[string]string{}
 	g.paths = nil
 	for _, entry := range bytes.Split(out, []byte{0}) {
 		if len(entry) == 0 {
@@ -289,6 +292,13 @@ func (g *SSHTree) load() error {
 			continue
 		}
 		meta := strings.Fields(string(entry[:tabIdx]))
+		if len(meta) >= 3 && meta[0] == "160000" && meta[1] == "commit" {
+			rel := strings.TrimPrefix(filepath.ToSlash(string(entry[tabIdx+1:])), "./")
+			if rel != "" {
+				g.submodules[rel] = meta[2]
+			}
+			continue
+		}
 		if len(meta) < 2 || meta[1] != "blob" {
 			continue
 		}
@@ -310,6 +320,14 @@ func (g *SSHTree) ListPaths() ([]string, error) {
 		return nil, err
 	}
 	return g.paths, nil
+}
+
+// SubmodulePaths returns a map of slash-normalized gitlink (mode 160000) paths to commit SHAs.
+func (g *SSHTree) SubmodulePaths() (map[string]string, error) {
+	if err := g.load(); err != nil {
+		return nil, err
+	}
+	return maps.Clone(g.submodules), nil
 }
 
 // ReadEntry inspects rel inside the bound git tree, preserving raw symlink target bytes for mode 120000.

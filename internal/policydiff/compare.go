@@ -29,7 +29,10 @@ const (
 
 const maxInspectedRegoSiblings = MaxPolicyFiles * 4
 
-var errTargetIsDir = errors.New("policy file target is a directory")
+var (
+	errTargetIsDir     = errors.New("policy file target is a directory")
+	errTargetSubmodule = errors.New("policy path overlaps git submodule")
+)
 
 // CompareBytes evaluates semantic containment (H ⊆ B) for single base and head policy contents.
 func CompareBytes(format Format, baseName string, baseBytes []byte, headName string, headBytes []byte, opts Options) Result {
@@ -153,6 +156,9 @@ func EvaluateGitRange(ctx context.Context, opts RangeOptions) Result {
 }
 
 func gitReadErrorResult(res Result, start time.Time, opts Options, side string, err error) Result {
+	if errors.Is(err, errTargetSubmodule) {
+		return finalizeResult(res, start, opts, model.OutcomeUnknown, model.ReasonIncompleteInputs, fmt.Sprintf("%s policy scope overlaps git submodule", side), err.Error(), false, []string{"policy_target_submodule"})
+	}
 	if errors.Is(err, errTargetIsDir) {
 		return finalizeResult(res, start, opts, model.OutcomeUnknown, model.ReasonIncompleteInputs, fmt.Sprintf("%s policy target %s is a directory, not a file", side, res.Path), err.Error(), false, []string{"policy_target_is_directory"})
 	}
@@ -179,9 +185,22 @@ func hasTreeDirPrefix(allPaths []string, cleanRel string) bool {
 	return false
 }
 
+func submoduleOverlapsTarget(submodules map[string]string, cleanRel string) (string, bool) {
+	for _, sm := range slices.Sorted(maps.Keys(submodules)) {
+		if cleanRel == "." || sm == cleanRel || strings.HasPrefix(sm, cleanRel+"/") || strings.HasPrefix(cleanRel, sm+"/") {
+			return sm, true
+		}
+	}
+	return "", false
+}
+
 func readGitPolicyScopePair(ctx context.Context, repoRoot, baseSHA, headSHA, cleanRel string, format Format) (baseOut, headOut map[string]string, cedarScope, regoScope scopeMode, side string, err error) {
 	baseTree := gitutil.NewSSHTree(ctx, repoRoot, baseSHA)
 	baseAll, err := baseTree.ListPaths()
+	if err != nil {
+		return nil, nil, scopeComplete, scopeComplete, "base", err
+	}
+	baseSubs, err := baseTree.SubmodulePaths()
 	if err != nil {
 		return nil, nil, scopeComplete, scopeComplete, "base", err
 	}
@@ -190,6 +209,18 @@ func readGitPolicyScopePair(ctx context.Context, repoRoot, baseSHA, headSHA, cle
 	if err != nil {
 		return nil, nil, scopeComplete, scopeComplete, "head", err
 	}
+	headSubs, err := headTree.SubmodulePaths()
+	if err != nil {
+		return nil, nil, scopeComplete, scopeComplete, "head", err
+	}
+
+	if sm, ok := submoduleOverlapsTarget(baseSubs, cleanRel); ok {
+		return nil, nil, scopeComplete, scopeComplete, "base", fmt.Errorf("%w: %s", errTargetSubmodule, sm)
+	}
+	if sm, ok := submoduleOverlapsTarget(headSubs, cleanRel); ok {
+		return nil, nil, scopeComplete, scopeComplete, "head", fmt.Errorf("%w: %s", errTargetSubmodule, sm)
+	}
+	submodulesChanged := !maps.Equal(baseSubs, headSubs)
 
 	targetFmt, isSinglePolicyFile := formatForPath(cleanRel)
 	if isSinglePolicyFile {
@@ -208,7 +239,7 @@ func readGitPolicyScopePair(ctx context.Context, repoRoot, baseSHA, headSHA, cle
 		if err != nil {
 			return nil, nil, scopeComplete, scopeComplete, side, err
 		}
-		if regoInc {
+		if regoInc || submodulesChanged {
 			regoScope = scopeIncompleteTree
 		}
 		return baseOut, headOut, scopeComplete, regoScope, "", nil
@@ -235,9 +266,9 @@ func readGitPolicyScopePair(ctx context.Context, repoRoot, baseSHA, headSHA, cle
 		headInScope := make(map[string]bool)
 		var baseBytes, headBytes int64
 		for rel, content := range baseOut {
+			baseBytes += int64(len(content))
 			if f, ok := formatForPath(rel); ok && f == FormatRego {
 				baseInScope[rel] = true
-				baseBytes += int64(len(content))
 				if pkg, ok := extractRegoPackage(content); ok {
 					targetPkgs[pkg] = true
 				} else {
@@ -246,9 +277,9 @@ func readGitPolicyScopePair(ctx context.Context, repoRoot, baseSHA, headSHA, cle
 			}
 		}
 		for rel, content := range headOut {
+			headBytes += int64(len(content))
 			if f, ok := formatForPath(rel); ok && f == FormatRego {
 				headInScope[rel] = true
-				headBytes += int64(len(content))
 				if pkg, ok := extractRegoPackage(content); ok {
 					targetPkgs[pkg] = true
 				} else {
@@ -257,7 +288,7 @@ func readGitPolicyScopePair(ctx context.Context, repoRoot, baseSHA, headSHA, cle
 			}
 		}
 		if len(baseInScope) > 0 || len(headInScope) > 0 {
-			regoInc := targetExtractFailed
+			regoInc := targetExtractFailed || submodulesChanged
 			if len(targetPkgs) > 0 {
 				if expandGitRegoSiblings(baseTree, baseRegos, baseInScope, targetPkgs, baseOut, baseBytes) {
 					regoInc = true

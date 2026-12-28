@@ -1804,4 +1804,136 @@ func TestPolicyDiffHeaderAgreementDirectoryScopeAndShadowing(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("package_unicode_whitespace_matches_full_parser", func(t *testing.T) {
+		t.Parallel()
+		dir, mustGit, write := initRepo(t)
+		write("policies/authz.rego", "package authz\u00a0.api\nimport rego.v1\ndefault allow := false\nallow if {\n  input.role == \"eng\"\n}\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "base nbsp package")
+		mustGit("checkout", "-b", "sibling-nbsp")
+		write("other/allow.rego", "package authz.api\nimport rego.v1\nallow := true\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "add sibling allow in authz.api")
+		res := EvaluateGitRange(context.Background(), RangeOptions{
+			RepoRoot: dir, RelPath: "policies/authz.rego", Format: FormatRego, BaseSHA: "main", HeadSHA: "sibling-nbsp",
+		})
+		if res.Outcome != model.OutcomeDisproven || res.Counterexample == nil || !res.Counterexample.ReproducibleInEvaluator {
+			t.Fatalf("expected disproven matching NBSP package header, got %+v", res)
+		}
+	})
+
+	t.Run("submodule_overlap_and_external_submodule_change_fail_closed", func(t *testing.T) {
+		t.Parallel()
+		dir, mustGit, write := initRepo(t)
+		write("policies/authz.rego", "package authz\nimport rego.v1\ndefault allow := false\nallow if {\n  input.role == \"eng\"\n}\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "base rego")
+		baseCommitCmd := exec.CommandContext(context.Background(), "git", "rev-parse", "HEAD")
+		baseCommitCmd.Dir = dir
+		shaBytes, err := baseCommitCmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		commitSHA := strings.TrimSpace(string(shaBytes))
+
+		// Replace single file with gitlink (mode 160000).
+		mustGit("checkout", "-b", "file-to-submodule")
+		mustGit("rm", "policies/authz.rego")
+		mustGit("update-index", "--add", "--cacheinfo", "160000,"+commitSHA+",policies/authz.rego")
+		mustGit("commit", "-m", "replace file with submodule")
+		fileSubRes := EvaluateGitRange(context.Background(), RangeOptions{
+			RepoRoot: dir, RelPath: "policies/authz.rego", Format: FormatAuto, BaseSHA: "main", HeadSHA: "file-to-submodule",
+		})
+		if fileSubRes.Outcome != model.OutcomeUnknown || fileSubRes.ReasonCode != model.ReasonIncompleteInputs || !slices.Contains(fileSubRes.Unsupported, "policy_target_submodule") {
+			t.Fatalf("expected unknown/policy_target_submodule on file->submodule, got %+v", fileSubRes)
+		}
+
+		// Replace enclosing directory with gitlink (mode 160000).
+		mustGit("checkout", "main")
+		mustGit("checkout", "-b", "dir-to-submodule")
+		mustGit("rm", "-r", "policies")
+		mustGit("update-index", "--add", "--cacheinfo", "160000,"+commitSHA+",policies")
+		mustGit("commit", "-m", "replace dir with submodule")
+		dirSubRes := EvaluateGitRange(context.Background(), RangeOptions{
+			RepoRoot: dir, RelPath: "policies", Format: FormatAuto, BaseSHA: "main", HeadSHA: "dir-to-submodule",
+		})
+		if dirSubRes.Outcome != model.OutcomeUnknown || dirSubRes.ReasonCode != model.ReasonIncompleteInputs || !slices.Contains(dirSubRes.Unsupported, "policy_target_submodule") {
+			t.Fatalf("expected unknown/policy_target_submodule on dir->submodule, got %+v", dirSubRes)
+		}
+		aboveSubRes := EvaluateGitRange(context.Background(), RangeOptions{
+			RepoRoot: dir, RelPath: "policies/authz.rego", Format: FormatAuto, BaseSHA: "main", HeadSHA: "dir-to-submodule",
+		})
+		if aboveSubRes.Outcome != model.OutcomeUnknown || aboveSubRes.ReasonCode != model.ReasonIncompleteInputs || !slices.Contains(aboveSubRes.Unsupported, "policy_target_submodule") {
+			t.Fatalf("expected unknown/policy_target_submodule on submodule above target, got %+v", aboveSubRes)
+		}
+
+		// Adding a submodule elsewhere invalidates complete Rego package scope.
+		mustGit("checkout", "main")
+		mustGit("checkout", "-b", "external-submodule")
+		mustGit("update-index", "--add", "--cacheinfo", "160000,"+commitSHA+",ext/sub")
+		mustGit("commit", "-m", "add external submodule")
+		extSubRes := EvaluateGitRange(context.Background(), RangeOptions{
+			RepoRoot: dir, RelPath: "policies/authz.rego", Format: FormatRego, BaseSHA: "main", HeadSHA: "external-submodule",
+		})
+		if extSubRes.Outcome != model.OutcomeUnknown || extSubRes.ReasonCode != model.ReasonIncompleteInputs || !slices.Contains(extSubRes.Unsupported, "rego_incomplete_package_scope") {
+			t.Fatalf("expected unknown/rego_incomplete_package_scope on external submodule add, got %+v", extSubRes)
+		}
+	})
+
+	t.Run("mixed_cedar_bytes_count_toward_rego_sibling_budget", func(t *testing.T) {
+		t.Parallel()
+		dir, mustGit, write := initRepo(t)
+		cedarChunk := "// " + strings.Repeat("a", MaxPolicyBytes-64) + "\n"
+		for i := range 4 {
+			write(fmt.Sprintf("policies/c%d.cedar", i), cedarChunk)
+		}
+		write("policies/authz.rego", "package authz\nimport rego.v1\ndefault allow := false\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "base mixed scope near byte cap")
+
+		mustGit("checkout", "-b", "add-external-rego-over-cap")
+		write("other/extra.rego", "package other\n# "+strings.Repeat("b", 1024)+"\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "push aggregate bytes past MaxTotalPolicyBytes")
+
+		res := EvaluateGitRange(context.Background(), RangeOptions{
+			RepoRoot: dir, RelPath: "policies", Format: FormatAuto, BaseSHA: "main", HeadSHA: "add-external-rego-over-cap",
+		})
+		if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonIncompleteInputs || !slices.Contains(res.Unsupported, "rego_incomplete_package_scope") {
+			t.Fatalf("expected unknown/rego_incomplete_package_scope when cedar+rego exceed MaxTotalPolicyBytes, got %+v", res)
+		}
+	})
+
+	t.Run("sibling_inspection_cap_at_512", func(t *testing.T) {
+		t.Parallel()
+		dir, mustGit, write := initRepo(t)
+		write("policies/authz.rego", "package authz\nimport rego.v1\ndefault allow := false\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "base rego")
+
+		mustGit("checkout", "-b", "at-inspection-cap")
+		for i := range maxInspectedRegoSiblings {
+			write(fmt.Sprintf("unrelated/u%03d.rego", i), fmt.Sprintf("package u%03d\n", i))
+		}
+		mustGit("add", ".")
+		mustGit("commit", "-m", "512 unrelated siblings")
+		atCapRes := EvaluateGitRange(context.Background(), RangeOptions{
+			RepoRoot: dir, RelPath: "policies/authz.rego", Format: FormatRego, BaseSHA: "main", HeadSHA: "at-inspection-cap",
+		})
+		if atCapRes.Outcome != model.OutcomeProven {
+			t.Fatalf("expected proven at exact 512-sibling cap, got %+v", atCapRes)
+		}
+
+		mustGit("checkout", "-b", "over-inspection-cap")
+		write(fmt.Sprintf("unrelated/u%03d.rego", maxInspectedRegoSiblings), fmt.Sprintf("package u%03d\n", maxInspectedRegoSiblings))
+		mustGit("add", ".")
+		mustGit("commit", "-m", "513 unrelated siblings")
+		overCapRes := EvaluateGitRange(context.Background(), RangeOptions{
+			RepoRoot: dir, RelPath: "policies/authz.rego", Format: FormatRego, BaseSHA: "main", HeadSHA: "over-inspection-cap",
+		})
+		if overCapRes.Outcome != model.OutcomeUnknown || overCapRes.ReasonCode != model.ReasonIncompleteInputs || !slices.Contains(overCapRes.Unsupported, "rego_incomplete_package_scope") {
+			t.Fatalf("expected unknown/rego_incomplete_package_scope at 513 siblings, got %+v", overCapRes)
+		}
+	})
 }
