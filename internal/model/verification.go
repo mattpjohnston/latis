@@ -1,6 +1,8 @@
 package model
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -213,6 +215,41 @@ type Counterexample struct {
 	BaseResult              string         `json:"base_result,omitempty"`
 	HeadResult              string         `json:"head_result,omitempty"`
 	ReproducibleInEvaluator bool           `json:"reproducible_in_evaluator"`
+}
+
+// MaxCounterexampleInputJSONBytes caps serialized counterexample input JSON in text and Markdown output.
+const MaxCounterexampleInputJSONBytes = 512
+
+// FormatCounterexampleInputJSON encodes structured counterexample input as deterministic,
+// bounded JSON when it contains keys beyond non-empty string-valued "tool" and "path".
+func FormatCounterexampleInputJSON(input map[string]any, maxBytes int) string {
+	if len(input) == 0 || hasOnlyToolPathStringInputs(input) {
+		return ""
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(input); err != nil {
+		return ""
+	}
+	raw := SanitizeDisplayText(strings.TrimSuffix(buf.String(), "\n"))
+	if maxBytes > 0 {
+		raw = TruncateUTF8(raw, maxBytes, "...")
+	}
+	return raw
+}
+
+func hasOnlyToolPathStringInputs(input map[string]any) bool {
+	for k, v := range input {
+		if k != "tool" && k != "path" {
+			return false
+		}
+		s, ok := v.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			return false
+		}
+	}
+	return true
 }
 
 // ValidateInvariants enforces required identity fields on a Counterexample.

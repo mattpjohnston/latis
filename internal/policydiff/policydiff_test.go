@@ -2,9 +2,11 @@ package policydiff
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1130,5 +1132,417 @@ func TestPolicyDiffExternalFilesWildcardsAndEncoding(t *testing.T) {
 	}, DefaultObligationID, "head", "conflict", false, false)
 	if ceOK || ceErr == nil || !strings.Contains(ceErr.Error(), "missing while child") {
 		t.Fatalf("expected buildVerifiedCE to reject parent-missing/child-present conflict, got ok=%t err=%v", ceOK, ceErr)
+	}
+}
+
+func TestPolicyDiffCedarCommentPrecedenceListAndEntityKeys(t *testing.T) {
+	t.Parallel()
+
+	t.Run("bare_cr_ends_line_comment", func(t *testing.T) {
+		t.Parallel()
+		base := `permit(principal == User::"alice", action == Action::"read", resource == Doc::"1");`
+		for _, sep := range []string{"\r", "\r\n"} {
+			head := base + "\n// note" + sep + `permit(principal, action, resource);`
+			res := CompareBytes(FormatCedar, "authz.cedar", []byte(base), "authz.cedar", []byte(head), Options{})
+			if res.Outcome != model.OutcomeDisproven || res.Counterexample == nil || !res.Counterexample.ReproducibleInEvaluator {
+				t.Fatalf("sep=%q: expected disproven on uncommented permit, got %+v", sep, res)
+			}
+			if slices.Contains(res.Obligation.Assumptions, "rego_deny_overrides_allow") {
+				t.Fatalf("cedar obligation must not include rego_deny_overrides_allow: %v", res.Obligation.Assumptions)
+			}
+		}
+	})
+
+	t.Run("unary_bang_precedence_fails_closed_on_unparenthesized_relations", func(t *testing.T) {
+		t.Parallel()
+		base := `permit(principal, action, resource); forbid(principal, action, resource) when { !(resource.class == "public") };`
+		for _, expr := range []string{
+			`!resource.class == "public"`,
+			`!resource.class != "public"`,
+			`!resource.level < 3`,
+			`!resource.level <= 3`,
+			`!resource.level > 3`,
+			`!resource.level >= 3`,
+			`!principal in Group::"eng"`,
+			`!principal has mfa`,
+			`!principal is User`,
+			`!principal.name like "admin*"`,
+			`!!resource.class == "public"`,
+			`!(resource.class) == "public"`,
+			`!["a"].contains(principal.role) == true`,
+		} {
+			head := `permit(principal, action, resource); forbid(principal, action, resource) when { ` + expr + ` };`
+			res := CompareBytes(FormatCedar, "authz.cedar", []byte(base), "authz.cedar", []byte(head), Options{})
+			if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonUnsupportedSemantics {
+				t.Fatalf("expr=%q: expected unknown/unsupported_semantics, got %+v", expr, res)
+			}
+			if !slices.Contains(res.Unsupported, "cedar_unary_bang_precedence") {
+				t.Fatalf("expr=%q: expected cedar_unary_bang_precedence, got %v", expr, res.Unsupported)
+			}
+		}
+
+		// Valid negated forms stay supported.
+		for _, tc := range []struct {
+			name string
+			base string
+			head string
+		}{
+			{
+				name: "parenthesized_relation",
+				base: `permit(principal, action, resource); forbid(principal, action, resource) when { !(resource.class == "public") };`,
+				head: `permit(principal, action, resource); forbid(principal, action, resource) when { !(resource.class == "public") };`,
+			},
+			{
+				name: "bare_bool_negation_with_and",
+				base: `permit(principal, action, resource) when { !principal.mfa };`,
+				head: `permit(principal, action, resource) when { !principal.mfa && principal.active };`,
+			},
+			{
+				name: "negated_contains_method",
+				base: `permit(principal, action, resource) when { !["guest"].contains(principal.role) };`,
+				head: `permit(principal, action, resource) when { !["guest", "anon"].contains(principal.role) };`,
+			},
+		} {
+			res := CompareBytes(FormatCedar, "authz.cedar", []byte(tc.base), "authz.cedar", []byte(tc.head), Options{})
+			if res.Outcome != model.OutcomeProven {
+				t.Fatalf("%s: expected proven, got %+v", tc.name, res)
+			}
+		}
+	})
+
+	t.Run("attr_in_literal_list_rejected_while_contains_works", func(t *testing.T) {
+		t.Parallel()
+		base := `permit(principal, action, resource); forbid(principal, action, resource) when { resource.class == "secret" };`
+		for _, expr := range []string{
+			`resource.class in ["secret"]`,
+			`resource.class in ["secret", "internal"]`,
+			`resource.class in []`,
+		} {
+			head := `permit(principal, action, resource); forbid(principal, action, resource) when { ` + expr + ` };`
+			res := CompareBytes(FormatCedar, "authz.cedar", []byte(base), "authz.cedar", []byte(head), Options{})
+			if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonUnsupportedSemantics {
+				t.Fatalf("expr=%q: expected unknown/unsupported_semantics, got %+v", expr, res)
+			}
+			if !slices.Contains(res.Unsupported, "cedar_attr_literal_list_in") {
+				t.Fatalf("expr=%q: expected cedar_attr_literal_list_in, got %v", expr, res.Unsupported)
+			}
+		}
+
+		okRes := CompareBytes(
+			FormatCedar,
+			"authz.cedar",
+			[]byte(`permit(principal, action, resource) when { ["secret", "internal"].contains(resource.class) };`),
+			"authz.cedar",
+			[]byte(`permit(principal, action, resource) when { resource.class == "secret" };`),
+			Options{},
+		)
+		if okRes.Outcome != model.OutcomeProven {
+			t.Fatalf("expected literal contains narrowing proven, got %+v", okRes)
+		}
+	})
+
+	t.Run("entity_value_keys_do_not_collide", func(t *testing.T) {
+		t.Parallel()
+		e1 := entityValue(Entity{Type: "A", ID: "B::x"})
+		e2 := entityValue(Entity{Type: "A::B", ID: "x"})
+		if e1.key() == e2.key() {
+			t.Fatalf("entity keys collided: %q", e1.key())
+		}
+		base := `permit(principal, action, resource); forbid(principal, action, resource) when { resource.owner == A::"B::x" };`
+		head := `permit(principal, action, resource); forbid(principal, action, resource) when { resource.owner == A::B::"x" };`
+		res := CompareBytes(FormatCedar, "authz.cedar", []byte(base), "authz.cedar", []byte(head), Options{})
+		if res.Outcome != model.OutcomeDisproven || res.Counterexample == nil || !res.Counterexample.ReproducibleInEvaluator {
+			t.Fatalf("expected disproven distinguishing A::\"B::x\" from A::B::\"x\", got %+v", res)
+		}
+	})
+}
+
+func TestPolicyDiffRegoModesKeywordsSetsAndAssumptions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("deny_only_to_allow_mode_checks_deny_non_weakening", func(t *testing.T) {
+		t.Parallel()
+		base := "package authz\nimport rego.v1\ndeny contains \"no root\" if {\n  input.user == \"root\"\n}\n"
+
+		dropped := CompareBytes(FormatRego, "authz.rego", []byte(base), "authz.rego", []byte("package authz\nimport rego.v1\ndefault allow := false\n"), Options{})
+		if dropped.Outcome != model.OutcomeDisproven || dropped.Counterexample == nil || !dropped.Counterexample.ReproducibleInEvaluator {
+			t.Fatalf("expected disproven on dropped deny with default allow := false, got %+v", dropped)
+		}
+		if dropped.Counterexample.BaseResult != "deny" || dropped.Counterexample.HeadResult != "not_denied" {
+			t.Fatalf("unexpected counterexample verdicts: %+v", dropped.Counterexample)
+		}
+		if !slices.Contains(dropped.Obligation.Assumptions, "rego_deny_overrides_allow") {
+			t.Fatalf("missing rego_deny_overrides_allow assumption: %v", dropped.Obligation.Assumptions)
+		}
+
+		narrowed := CompareBytes(
+			FormatRego,
+			"authz.rego",
+			[]byte(base),
+			"authz.rego",
+			[]byte("package authz\nimport rego.v1\ndefault allow := false\ndeny contains \"no root\" if {\n  input.user == \"root\"\n  input.env == \"prod\"\n}\n"),
+			Options{},
+		)
+		if narrowed.Outcome != model.OutcomeDisproven || narrowed.Counterexample == nil || !narrowed.Counterexample.ReproducibleInEvaluator {
+			t.Fatalf("expected disproven on narrowed deny with default allow := false, got %+v", narrowed)
+		}
+
+		preserved := CompareBytes(
+			FormatRego,
+			"authz.rego",
+			[]byte(base),
+			"authz.rego",
+			[]byte("package authz\nimport rego.v1\ndefault allow := false\ndeny contains \"no root\" if {\n  input.user == \"root\"\n}\n"),
+			Options{},
+		)
+		if preserved.Outcome != model.OutcomeUnknown || preserved.ReasonCode != model.ReasonUnsupportedSemantics {
+			t.Fatalf("expected unknown/unsupported_semantics across deny-only to allow mode switch, got %+v", preserved)
+		}
+		if !slices.Contains(preserved.Unsupported, "rego_deny_only_mode_mismatch") {
+			t.Fatalf("expected rego_deny_only_mode_mismatch, got %v", preserved.Unsupported)
+		}
+
+		allowTrue := CompareBytes(FormatRego, "authz.rego", []byte(base), "authz.rego", []byte("package authz\nimport rego.v1\ndefault allow := true\n"), Options{})
+		if allowTrue.Outcome != model.OutcomeDisproven || allowTrue.Counterexample == nil || allowTrue.Counterexample.HeadResult != "allow" {
+			t.Fatalf("expected disproven with head=allow on default allow := true, got %+v", allowTrue)
+		}
+	})
+
+	t.Run("else_after_newline_or_comment_and_reserved_keywords_fail_closed", func(t *testing.T) {
+		t.Parallel()
+		base := "package authz\nimport rego.v1\ndefault allow := false\nallow if {\n  input.role == \"eng\"\n}\n"
+		for _, head := range []string{
+			base + "\n# trailing comment\nelse := {\"granted\"}\n",
+			"package authz\nallow = true\n# comment\nelse := {\"granted\"}\n",
+			base + "; else := {\"granted\"}\n",
+		} {
+			res := CompareBytes(FormatRego, "authz.rego", []byte(base), "authz.rego", []byte(head), Options{})
+			if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonUnsupportedSemantics {
+				t.Fatalf("expected unknown/unsupported_semantics for else clause in %q, got %+v", head, res)
+			}
+			if !slices.Contains(res.Unsupported, "rego_else_clause") {
+				t.Fatalf("expected rego_else_clause, got %v", res.Unsupported)
+			}
+		}
+
+		keywords := []string{"else", "default", "import", "package", "if", "in", "not", "some", "with", "as", "every", "contains", "null", "true", "false"}
+		for _, kw := range keywords {
+			head := base + "\n" + kw + " := {\"granted\"}\n"
+			res := CompareBytes(FormatRego, "authz.rego", []byte(base), "authz.rego", []byte(head), Options{})
+			wantReason := model.ReasonUnsupportedSemantics
+			if kw == "default" || kw == "import" {
+				// Top-level `default`/`import` dispatch fails closed as syntax error (incomplete_inputs).
+				wantReason = model.ReasonIncompleteInputs
+			}
+			if res.Outcome != model.OutcomeUnknown || res.ReasonCode != wantReason {
+				t.Fatalf("keyword %q: expected unknown/%s, got %+v", kw, wantReason, res)
+			}
+		}
+		// Reserved keyword `else` before any allow/deny rule also hits parseRuleOrHelper directly.
+		leadingElse := "package authz\nimport rego.v1\nelse := {\"granted\"}\ndefault allow := false\n"
+		res := CompareBytes(FormatRego, "authz.rego", []byte(base), "authz.rego", []byte(leadingElse), Options{})
+		if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonUnsupportedSemantics || !slices.Contains(res.Unsupported, "rego_reserved_keyword:else") {
+			t.Fatalf("leading else: expected unknown/unsupported_semantics (rego_reserved_keyword:else), got %+v", res)
+		}
+	})
+
+	t.Run("indexed_set_lookup_with_false_or_null_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		base := "package authz\nimport rego.v1\ndefault allow := false\nallow if {\n  input.role == \"eng\"\n}\n"
+		for _, body := range []string{
+			"f := {false}\ndeny if {\n  f[input.mfa]\n}\n",
+			"f := {true, false}\ndeny if {\n  f[input.mfa]\n}\n",
+			"deny if {\n  {false}[input.mfa]\n}\n",
+			"f := {null}\ndeny if {\n  f[input.mfa]\n}\n",
+		} {
+			res := CompareBytes(FormatRego, "authz.rego", []byte(base), "authz.rego", []byte(base+body), Options{})
+			if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonUnsupportedSemantics {
+				t.Fatalf("body=%q: expected unknown/unsupported_semantics, got %+v", body, res)
+			}
+		}
+
+		// Membership test (`in`) remains valid even when the set contains `false`.
+		inFalse := base + "deny if {\n  input.mfa in {false}\n}\n"
+		res := CompareBytes(FormatRego, "authz.rego", []byte(inFalse), "authz.rego", []byte(inFalse), Options{})
+		if res.Outcome != model.OutcomeProven {
+			t.Fatalf("expected proven for `input.mfa in {false}`, got %+v", res)
+		}
+		if !slices.Contains(res.Obligation.Assumptions, "rego_deny_overrides_allow") {
+			t.Fatalf("expected rego_deny_overrides_allow assumption, got %v", res.Obligation.Assumptions)
+		}
+	})
+}
+
+func TestEvaluateGitRangeRegoSiblingExpansionAndBounds(t *testing.T) {
+	t.Parallel()
+
+	initRepo := func(t *testing.T) (string, func(...string), func(string, string)) {
+		t.Helper()
+		dir := t.TempDir()
+		mustGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.CommandContext(context.Background(), "git", args...)
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, string(out))
+			}
+		}
+		write := func(rel, content string) {
+			t.Helper()
+			full := filepath.Join(dir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mustGit("init", "-b", "main")
+		write("policies/authz.rego", "package authz\nimport rego.v1\ndefault allow := false\nallow if {\n  input.role == \"eng\"\n}\n")
+		write("other/billing.rego", "package billing\nimport rego.v1\ndefault allow := true\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "base rego")
+		return dir, mustGit, write
+	}
+
+	t.Run("catches_same_package_sibling_allow_and_ignores_other_package", func(t *testing.T) {
+		t.Parallel()
+		dir, mustGit, write := initRepo(t)
+
+		mustGit("checkout", "-b", "narrow-only")
+		write("policies/authz.rego", "package authz\nimport rego.v1\ndefault allow := false\nallow if {\n  input.role == \"eng\"\n  input.mfa == true\n}\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "narrow authz")
+		narrow := EvaluateGitRange(context.Background(), RangeOptions{
+			RepoRoot: dir, RelPath: "policies/authz.rego", Format: FormatAuto, BaseSHA: "main", HeadSHA: "narrow-only",
+		})
+		if narrow.Outcome != model.OutcomeProven {
+			t.Fatalf("expected proven ignoring billing package, got %+v", narrow)
+		}
+		if !slices.Contains(narrow.Obligation.Assumptions, "rego_deny_overrides_allow") {
+			t.Fatalf("expected rego_deny_overrides_allow preserved in Git mode, got %v", narrow.Obligation.Assumptions)
+		}
+
+		mustGit("checkout", "main")
+		mustGit("checkout", "-b", "sibling-allow")
+		write("other/override.rego", "package authz\nimport rego.v1\nallow := true\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "add sibling allow in same package")
+		widen := EvaluateGitRange(context.Background(), RangeOptions{
+			RepoRoot: dir, RelPath: "policies/authz.rego", Format: FormatAuto, BaseSHA: "main", HeadSHA: "sibling-allow",
+		})
+		if widen.Outcome != model.OutcomeDisproven || widen.Counterexample == nil || !widen.Counterexample.ReproducibleInEvaluator {
+			t.Fatalf("expected disproven from same-package sibling allow := true, got %+v", widen)
+		}
+	})
+
+	t.Run("marks_incomplete_when_sibling_count_size_or_symlink_exceeds_bounds", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("max_files_bound", func(t *testing.T) {
+			t.Parallel()
+			dir, mustGit, write := initRepo(t)
+			mustGit("checkout", "-b", "many-siblings")
+			for i := range MaxPolicyFiles {
+				write(fmt.Sprintf("unrelated/p%03d.rego", i), fmt.Sprintf("package u%03d\nimport rego.v1\ndefault allow := false\n", i))
+			}
+			mustGit("add", ".")
+			mustGit("commit", "-m", "exceed max policy files")
+			res := EvaluateGitRange(context.Background(), RangeOptions{
+				RepoRoot: dir, RelPath: "policies/authz.rego", Format: FormatRego, BaseSHA: "main", HeadSHA: "many-siblings",
+			})
+			if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonIncompleteInputs || !slices.Contains(res.Unsupported, "rego_incomplete_package_scope") {
+				t.Fatalf("expected unknown/incomplete_inputs on sibling count bound, got %+v", res)
+			}
+		})
+
+		t.Run("oversized_sibling", func(t *testing.T) {
+			t.Parallel()
+			dir, mustGit, write := initRepo(t)
+			mustGit("checkout", "-b", "huge-sibling")
+			write("other/huge.rego", "package other\n# "+strings.Repeat("x", MaxPolicyBytes+1)+"\n")
+			mustGit("add", ".")
+			mustGit("commit", "-m", "add oversized sibling")
+			res := EvaluateGitRange(context.Background(), RangeOptions{
+				RepoRoot: dir, RelPath: "policies/authz.rego", Format: FormatRego, BaseSHA: "main", HeadSHA: "huge-sibling",
+			})
+			if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonIncompleteInputs || !slices.Contains(res.Unsupported, "rego_incomplete_package_scope") {
+				t.Fatalf("expected unknown/incomplete_inputs on oversized sibling, got %+v", res)
+			}
+		})
+
+		t.Run("symlink_sibling", func(t *testing.T) {
+			t.Parallel()
+			dir, mustGit, _ := initRepo(t)
+			mustGit("checkout", "-b", "symlink-sibling")
+			if err := os.Symlink("/etc/passwd", filepath.Join(dir, "other", "link.rego")); err != nil {
+				t.Fatal(err)
+			}
+			mustGit("add", ".")
+			mustGit("commit", "-m", "add symlink sibling")
+			res := EvaluateGitRange(context.Background(), RangeOptions{
+				RepoRoot: dir, RelPath: "policies/authz.rego", Format: FormatRego, BaseSHA: "main", HeadSHA: "symlink-sibling",
+			})
+			if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonIncompleteInputs || !slices.Contains(res.Unsupported, "rego_incomplete_package_scope") {
+				t.Fatalf("expected unknown/incomplete_inputs on symlink sibling, got %+v", res)
+			}
+		})
+	})
+
+	t.Run("deleting_sibling_deny_file_caught_as_disproven", func(t *testing.T) {
+		t.Parallel()
+		dir, mustGit, write := initRepo(t)
+		write("policies/deny.rego", "package authz\nimport rego.v1\ndeny contains \"no root\" if {\n  input.user == \"root\"\n}\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "add deny sibling")
+		mustGit("checkout", "-b", "drop-deny")
+		if err := os.Remove(filepath.Join(dir, "policies", "deny.rego")); err != nil {
+			t.Fatal(err)
+		}
+		mustGit("add", "-A")
+		mustGit("commit", "-m", "remove deny sibling")
+		res := EvaluateGitRange(context.Background(), RangeOptions{
+			RepoRoot: dir, RelPath: "policies/deny.rego", Format: FormatRego, BaseSHA: "main", HeadSHA: "drop-deny",
+		})
+		if res.Outcome != model.OutcomeDisproven || res.Counterexample == nil || !res.Counterexample.ReproducibleInEvaluator {
+			t.Fatalf("expected disproven deleting sibling deny file, got %+v", res)
+		}
+	})
+}
+
+func TestRenderTextIncludesDeterministicBoundedCounterexampleInput(t *testing.T) {
+	t.Parallel()
+
+	regoRes := CompareBytes(
+		FormatRego,
+		"authz.rego",
+		[]byte("package authz\nimport rego.v1\ndefault allow := false\nallow if { input.user == \"alice\" }\n"),
+		"authz.rego",
+		[]byte("package authz\nimport rego.v1\ndefault allow := false\nallow if { input.user == \"root\" }\n"),
+		Options{},
+	)
+	txt := RenderText(regoRes)
+	if !strings.Contains(txt, `  Input: {"input":{"user":"root"}}`) {
+		t.Fatalf("expected deterministic JSON counterexample input in RenderText:\n%s", txt)
+	}
+
+	// Oversized structured inputs are truncated cleanly and preserve unescaped angle brackets.
+	longRes := regoRes
+	ceCopy := *regoRes.Counterexample
+	ceCopy.Input = map[string]any{
+		"a_key": "<missing>",
+		"z_key": strings.Repeat("v", model.MaxCounterexampleInputJSONBytes+100),
+	}
+	longRes.Counterexample = &ceCopy
+	longTxt := RenderText(longRes)
+	if !strings.Contains(longTxt, `  Input: {"a_key":"<missing>","z_key":"`) || !strings.Contains(longTxt, `...`) {
+		t.Fatalf("expected truncated deterministic JSON counterexample input:\n%s", longTxt)
+	}
+	if strings.Contains(longTxt, `\u003c`) {
+		t.Fatalf("expected unescaped angle brackets in counterexample JSON:\n%s", longTxt)
 	}
 }

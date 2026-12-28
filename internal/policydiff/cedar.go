@@ -53,7 +53,7 @@ func lexCedar(src string) ([]cedarTok, string, bool) {
 		if b == '/' && i+1 < len(src) {
 			if src[i+1] == '/' {
 				i += 2
-				for i < len(src) && src[i] != '\n' {
+				for i < len(src) && src[i] != '\n' && src[i] != '\r' {
 					i++
 				}
 				continue
@@ -648,16 +648,61 @@ func (p *cedarParser) parseUnary(depth int) (*expr, bool) {
 	}
 	if p.peek().kind == cTokBang {
 		p.next()
-		inner, ok := p.parseUnary(depth + 1)
+		// Cedar binds unary `!` tighter than relations (`==`, `!=`, `<`, `in`, `has`, `like`, `is`),
+		// so unparenthesized relations after `!` must fail closed instead of negating the relation.
+		inner, ok := p.parseNegatedOperand(depth + 1)
+		if !ok {
+			return nil, false
+		}
+		if isCedarRelationOrOther(p.peek()) {
+			p.fail("cedar_unary_bang_precedence", false)
+			return nil, false
+		}
+		return &expr{Kind: exprNot, Left: inner}, true
+	}
+	return p.parsePrimaryExpr(depth+1, true)
+}
+
+func (p *cedarParser) parseNegatedOperand(depth int) (*expr, bool) {
+	if depth > maxPolicyExprDepth {
+		p.fail("cedar_syntax_error:nesting_depth", true)
+		return nil, false
+	}
+	if p.peek().kind == cTokBang {
+		p.next()
+		inner, ok := p.parseNegatedOperand(depth + 1)
 		if !ok {
 			return nil, false
 		}
 		return &expr{Kind: exprNot, Left: inner}, true
 	}
-	return p.parsePrimaryExpr(depth + 1)
+	return p.parsePrimaryExpr(depth+1, false)
 }
 
-func (p *cedarParser) parsePrimaryExpr(depth int) (*expr, bool) {
+func isCedarRelationOrOther(tok cedarTok) bool {
+	switch tok.kind {
+	case cTokEqEq, cTokNeq, cTokOther:
+		return true
+	case cTokIdent:
+		return tok.text == "in" || tok.text == "has" || tok.text == "like" || tok.text == "is"
+	default:
+		return false
+	}
+}
+
+func cedarTermToBoolExpr(p *cedarParser, lhs cedarTerm) (*expr, bool) {
+	switch lhs.kind {
+	case cTermBool:
+		return &expr{Kind: exprBool, BoolVal: lhs.boolVal}, true
+	case cTermAttr:
+		return &expr{Kind: exprAttrBareBool, AttrKey: lhs.attrKey}, true
+	default:
+		p.fail("cedar_unsupported_expr", false)
+		return nil, false
+	}
+}
+
+func (p *cedarParser) parsePrimaryExpr(depth int, allowRelation bool) (*expr, bool) {
 	if p.peek().kind == cTokLParen {
 		p.next()
 		inner, ok := p.parseOr(depth + 1)
@@ -679,6 +724,36 @@ func (p *cedarParser) parsePrimaryExpr(depth int) (*expr, bool) {
 		return nil, false
 	}
 	tok := p.peek()
+	if tok.kind == cTokDot && lhs.kind == cTermLitList {
+		// Method calls bind tighter than unary `!`, so allow `![...].contains(attr)`.
+		p.next()
+		mTok := p.next()
+		if mTok.kind == cTokIdent && mTok.text == "contains" && p.peek().kind == cTokLParen {
+			p.next()
+			arg, ok := p.parseTerm()
+			if !ok {
+				return nil, false
+			}
+			if p.next().kind != cTokRParen {
+				p.fail("cedar_syntax_error:contains_rparen", true)
+				return nil, false
+			}
+			if arg.kind != cTermAttr {
+				p.fail("cedar_method:contains", false)
+				return nil, false
+			}
+			return &expr{Kind: exprAttrIn, AttrKey: arg.attrKey, Values: lhs.vals}, true
+		}
+		p.fail("cedar_method:"+mTok.text, false)
+		return nil, false
+	}
+	if !allowRelation {
+		if isCedarRelationOrOther(tok) {
+			p.fail("cedar_unary_bang_precedence", false)
+			return nil, false
+		}
+		return cedarTermToBoolExpr(p, lhs)
+	}
 	switch {
 	case tok.kind == cTokEqEq || tok.kind == cTokNeq:
 		op := p.next().kind
@@ -723,37 +798,8 @@ func (p *cedarParser) parsePrimaryExpr(depth int) (*expr, bool) {
 	case tok.kind == cTokOther:
 		p.fail("cedar_ordering_or_arithmetic:"+tok.text, false)
 		return nil, false
-	case tok.kind == cTokDot && lhs.kind == cTermLitList:
-		p.next()
-		mTok := p.next()
-		if mTok.kind == cTokIdent && mTok.text == "contains" && p.peek().kind == cTokLParen {
-			p.next()
-			arg, ok := p.parseTerm()
-			if !ok {
-				return nil, false
-			}
-			if p.next().kind != cTokRParen {
-				p.fail("cedar_syntax_error:contains_rparen", true)
-				return nil, false
-			}
-			if arg.kind != cTermAttr {
-				p.fail("cedar_method:contains", false)
-				return nil, false
-			}
-			return &expr{Kind: exprAttrIn, AttrKey: arg.attrKey, Values: lhs.vals}, true
-		}
-		p.fail("cedar_method:"+mTok.text, false)
-		return nil, false
 	default:
-		switch lhs.kind {
-		case cTermBool:
-			return &expr{Kind: exprBool, BoolVal: lhs.boolVal}, true
-		case cTermAttr:
-			return &expr{Kind: exprAttrBareBool, AttrKey: lhs.attrKey}, true
-		default:
-			p.fail("cedar_unsupported_expr", false)
-			return nil, false
-		}
+		return cedarTermToBoolExpr(p, lhs)
 	}
 }
 
@@ -912,13 +958,9 @@ func buildCedarInExpr(p *cedarParser, lhs, rhs cedarTerm) (*expr, bool) {
 		p.fail("cedar_attr_entity_hierarchy_in", false)
 		return nil, false
 	case lhs.kind == cTermAttr && rhs.kind == cTermLitList:
-		for _, v := range rhs.vals {
-			if v.Kind == ValueEntity {
-				p.fail("cedar_attr_entity_hierarchy_in", false)
-				return nil, false
-			}
-		}
-		return &expr{Kind: exprAttrIn, AttrKey: lhs.attrKey, Values: rhs.vals}, true
+		// Cedar's `in` operator requires an entity on the LHS; literal-list membership uses `.contains()`.
+		p.fail("cedar_attr_literal_list_in", false)
+		return nil, false
 	default:
 		p.fail("cedar_unsupported_in_expr", false)
 		return nil, false

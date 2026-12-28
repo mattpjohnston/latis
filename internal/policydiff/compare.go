@@ -117,21 +117,38 @@ func EvaluateGitRange(ctx context.Context, opts RangeOptions) Result {
 	}
 	res.HeadSHA = headSHA
 
-	baseFiles, baseHasExtCedar, baseErr := readGitPolicyScope(ctx, repoRoot, baseSHA, cleanRel)
-	if baseErr != nil {
-		return gitReadErrorResult(res, start, cmpOpts, "base", baseErr)
-	}
-	headFiles, headHasExtCedar, headErr := readGitPolicyScope(ctx, repoRoot, headSHA, cleanRel)
-	if headErr != nil {
-		return gitReadErrorResult(res, start, cmpOpts, "head", headErr)
+	targetFmt, isSinglePolicyFile := formatForPath(cleanRel)
+	var (
+		baseFiles       map[string]string
+		headFiles       map[string]string
+		incompleteScope bool
+	)
+	if isSinglePolicyFile && targetFmt == FormatRego && cmpOpts.Format != FormatCedar {
+		var side string
+		var readErr error
+		baseFiles, headFiles, incompleteScope, side, readErr = readGitRegoTargetPair(ctx, repoRoot, baseSHA, headSHA, cleanRel)
+		if readErr != nil {
+			return gitReadErrorResult(res, start, cmpOpts, side, readErr)
+		}
+	} else {
+		var baseHasExtCedar, headHasExtCedar bool
+		baseFiles, baseHasExtCedar, baseErr = readGitPolicyScope(ctx, repoRoot, baseSHA, cleanRel)
+		if baseErr != nil {
+			return gitReadErrorResult(res, start, cmpOpts, "base", baseErr)
+		}
+		headFiles, headHasExtCedar, headErr = readGitPolicyScope(ctx, repoRoot, headSHA, cleanRel)
+		if headErr != nil {
+			return gitReadErrorResult(res, start, cmpOpts, "head", headErr)
+		}
+		incompleteScope = baseHasExtCedar || headHasExtCedar
 	}
 
-	out := compareScopedFileMaps(cmpOpts.Format, baseFiles, headFiles, cmpOpts, start, baseHasExtCedar || headHasExtCedar)
+	out := compareScopedFileMaps(cmpOpts.Format, baseFiles, headFiles, cmpOpts, start, incompleteScope)
 	out.Repo = repoRoot
 	out.Path = cleanRel
 	out.BaseSHA = baseSHA
 	out.HeadSHA = headSHA
-	out.Obligation = buildObligation(cmpOpts, out.baseDigest, out.headDigest, out.Outcome, out.ReasonCode, out.Obligation.Coverage.CompleteForScope, out.Unsupported, out.Counterexample)
+	out.Obligation = buildObligation(cmpOpts, out.baseDigest, out.headDigest, out.Outcome, out.ReasonCode, out.Obligation.Coverage.CompleteForScope, out.Unsupported, assumptionsForResult(out), out.Counterexample)
 	return out
 }
 
@@ -211,6 +228,118 @@ func readGitPolicyScope(ctx context.Context, repoRoot, sha, cleanRel string) (ma
 		out[rel] = string(data)
 	}
 	return out, hasExternalCedar, nil
+}
+
+// readGitRegoTargetPair expands a single `.rego` target across base and head to all `.rego`
+// files in each revision's tree declaring the same package, matching OPA multi-file evaluation.
+func readGitRegoTargetPair(ctx context.Context, repoRoot, baseSHA, headSHA, cleanRel string) (baseOut, headOut map[string]string, incomplete bool, side string, err error) {
+	baseTree := gitutil.NewSSHTree(ctx, repoRoot, baseSHA)
+	baseAll, err := baseTree.ListPaths()
+	if err != nil {
+		return nil, nil, false, "base", err
+	}
+	headTree := gitutil.NewSSHTree(ctx, repoRoot, headSHA)
+	headAll, err := headTree.ListPaths()
+	if err != nil {
+		return nil, nil, false, "head", err
+	}
+
+	baseRegos, baseHasTarget := collectRegoPaths(baseAll, cleanRel)
+	headRegos, headHasTarget := collectRegoPaths(headAll, cleanRel)
+
+	baseOut = make(map[string]string)
+	headOut = make(map[string]string)
+	targetPkgs := make(map[string]bool)
+	var baseTargetBytes, headTargetBytes int64
+
+	if baseHasTarget {
+		content, readErr := readGitTargetFile(baseTree, cleanRel)
+		if readErr != nil {
+			return nil, nil, false, "base", readErr
+		}
+		baseOut[cleanRel] = content
+		baseTargetBytes = int64(len(content))
+		if pkg, ok := extractRegoPackage(content); ok {
+			targetPkgs[pkg] = true
+		}
+	}
+	if headHasTarget {
+		content, readErr := readGitTargetFile(headTree, cleanRel)
+		if readErr != nil {
+			return nil, nil, false, "head", readErr
+		}
+		headOut[cleanRel] = content
+		headTargetBytes = int64(len(content))
+		if pkg, ok := extractRegoPackage(content); ok {
+			targetPkgs[pkg] = true
+		}
+	}
+	if len(targetPkgs) == 0 {
+		return baseOut, headOut, false, "", nil
+	}
+
+	baseInc := expandGitRegoSiblings(baseTree, baseRegos, cleanRel, targetPkgs, baseOut, baseTargetBytes)
+	headInc := expandGitRegoSiblings(headTree, headRegos, cleanRel, targetPkgs, headOut, headTargetBytes)
+	return baseOut, headOut, baseInc || headInc, "", nil
+}
+
+func collectRegoPaths(allPaths []string, cleanRel string) ([]string, bool) {
+	var regos []string
+	hasTarget := false
+	for _, p := range allPaths {
+		if f, ok := formatForPath(p); ok && f == FormatRego {
+			regos = append(regos, p)
+			if p == cleanRel {
+				hasTarget = true
+			}
+		}
+	}
+	slices.Sort(regos)
+	return regos, hasTarget
+}
+
+func readGitTargetFile(tree *gitutil.SSHTree, rel string) (string, error) {
+	data, isLink, _, err := tree.ReadEntryBounded(rel, MaxPolicyBytes)
+	if err != nil {
+		return "", err
+	}
+	if isLink {
+		return "", fmt.Errorf("%w: %s", errSymlink, rel)
+	}
+	return string(data), nil
+}
+
+func expandGitRegoSiblings(tree *gitutil.SSHTree, regoPaths []string, cleanRel string, targetPkgs map[string]bool, out map[string]string, initialBytes int64) bool {
+	incomplete := false
+	inspected := len(out)
+	totalBytes := initialBytes
+	for _, rel := range regoPaths {
+		if rel == cleanRel {
+			continue
+		}
+		if inspected >= MaxPolicyFiles {
+			return true
+		}
+		inspected++
+		data, isLink, _, readErr := tree.ReadEntryBounded(rel, MaxPolicyBytes)
+		if readErr != nil || isLink {
+			incomplete = true
+			continue
+		}
+		totalBytes += int64(len(data))
+		if totalBytes > MaxTotalPolicyBytes {
+			return true
+		}
+		pkg, ok := extractRegoPackage(string(data))
+		if !ok {
+			incomplete = true
+			continue
+		}
+		if targetPkgs[pkg] {
+			out[rel] = string(data)
+		}
+	}
+	return incomplete
 }
 
 // ReadConfinedPolicyDir reads all .cedar/.rego files under relDir inside rootDir
@@ -401,7 +530,7 @@ func readRootFileBounded(root *os.Root, name string, maxBytes int64) ([]byte, er
 	return data, nil
 }
 
-func compareScopedFileMaps(format Format, baseFiles, headFiles map[string]string, opts Options, start time.Time, incompleteCedarScope bool) Result {
+func compareScopedFileMaps(format Format, baseFiles, headFiles map[string]string, opts Options, start time.Time, incompleteScope bool) Result {
 	if format == "" {
 		format = FormatAuto
 	}
@@ -412,7 +541,7 @@ func compareScopedFileMaps(format Format, baseFiles, headFiles map[string]string
 			r := Result{Schema: SchemaVersion, Format: format}
 			return finalizeResult(r, start, opts, model.OutcomeUnknown, model.ReasonIncompleteInputs, "no matching policy files found", "", false, []string{"no_policy_files_found"})
 		}
-		return compareFileMaps(format, bFilt, hFilt, opts, start, format == FormatCedar && incompleteCedarScope)
+		return compareFileMaps(format, bFilt, hFilt, opts, start, incompleteScope)
 	}
 
 	bCedar := filterFilesByFormat(baseFiles, FormatCedar)
@@ -428,14 +557,14 @@ func compareScopedFileMaps(format Format, baseFiles, headFiles map[string]string
 		return finalizeResult(r, start, opts, model.OutcomeUnknown, model.ReasonIncompleteInputs, "no .cedar or .rego policy files found in scope", "", false, []string{"no_policy_files_found"})
 	}
 	if hasCedar && !hasRego {
-		return compareFileMaps(FormatCedar, bCedar, hCedar, opts, start, incompleteCedarScope)
+		return compareFileMaps(FormatCedar, bCedar, hCedar, opts, start, incompleteScope)
 	}
 	if hasRego && !hasCedar {
-		return compareFileMaps(FormatRego, bRego, hRego, opts, start, false)
+		return compareFileMaps(FormatRego, bRego, hRego, opts, start, incompleteScope)
 	}
 
 	// Both Cedar and Rego policies exist: check each independently and merge fail-closed.
-	cedarRes := compareFileMaps(FormatCedar, bCedar, hCedar, opts, start, incompleteCedarScope)
+	cedarRes := compareFileMaps(FormatCedar, bCedar, hCedar, opts, start, incompleteScope)
 	regoRes := compareFileMaps(FormatRego, bRego, hRego, opts, start, false)
 
 	combinedBaseDigest := digestFileMap(baseFiles)
@@ -447,6 +576,7 @@ func compareScopedFileMaps(format Format, baseFiles, headFiles map[string]string
 		PoliciesHead: cedarRes.PoliciesHead + regoRes.PoliciesHead,
 		baseDigest:   combinedBaseDigest,
 		headDigest:   combinedHeadDigest,
+		hasRego:      true,
 	}
 	allUnsupported := make([]string, 0, len(cedarRes.Unsupported)+len(regoRes.Unsupported))
 	allUnsupported = append(allUnsupported, cedarRes.Unsupported...)
@@ -478,7 +608,7 @@ func compareScopedFileMaps(format Format, baseFiles, headFiles map[string]string
 	}
 }
 
-func compareFileMaps(format Format, baseFiles, headFiles map[string]string, opts Options, start time.Time, incompleteCedarScope bool) Result {
+func compareFileMaps(format Format, baseFiles, headFiles map[string]string, opts Options, start time.Time, incompleteScope bool) Result {
 	baseDigest := digestFileMap(baseFiles)
 	headDigest := digestFileMap(headFiles)
 
@@ -492,6 +622,7 @@ func compareFileMaps(format Format, baseFiles, headFiles map[string]string, opts
 		PoliciesHead: headBundle.ruleCount(),
 		baseDigest:   baseDigest,
 		headDigest:   headDigest,
+		hasRego:      format == FormatRego,
 	}
 
 	var unsupported []string
@@ -516,6 +647,17 @@ func compareFileMaps(format Format, baseFiles, headFiles map[string]string, opts
 		}
 		summary := fmt.Sprintf("policy containment unproven: unsupported or incomplete semantics (%s)", strings.Join(unsupported, ", "))
 		return finalizeResult(res, start, opts, model.OutcomeUnknown, reason, summary, "", false, unsupported)
+	}
+	if format == FormatRego && incompleteScope {
+		return finalizeResult(
+			res, start, opts,
+			model.OutcomeUnknown,
+			model.ReasonIncompleteInputs,
+			"Rego diff could not inspect all sibling .rego files within bounds",
+			"",
+			false,
+			[]string{"rego_incomplete_package_scope"},
+		)
 	}
 
 	obID := strings.TrimSpace(opts.ObligationID)
@@ -544,7 +686,35 @@ func compareFileMaps(format Format, baseFiles, headFiles map[string]string, opts
 		res.Counterexample = ce
 		return finalizeResult(res, start, opts, model.OutcomeDisproven, model.ReasonCounterexampleFound, ce.Summary, "", true, nil)
 	}
-	if format == FormatCedar && incompleteCedarScope {
+	if format == FormatRego && baseDenyOnly && !headBundle.isRegoDenyOnly() {
+		// Base is deny-only while head switched out of deny-only mode (e.g., dropped all deny rules
+		// and added `default allow := false`). Check deny non-weakening (B_deny <= H_deny) and never
+		// report proven across a deny-only to allow-mode transition.
+		denyCE, denyWeakened, denyErr := checkRegoDenyNonWeakening(baseBundle, headBundle, obID)
+		if denyErr != nil {
+			reason := model.ReasonSolverBudgetExhausted
+			tag := "solver_budget_exceeded"
+			if errors.Is(denyErr, errModelMismatch) {
+				reason = model.ReasonModelMismatch
+				tag = "counterexample_reproduction_failed"
+			}
+			return finalizeResult(res, start, opts, model.OutcomeUnknown, reason, denyErr.Error(), "", false, []string{tag})
+		}
+		if denyWeakened {
+			res.Counterexample = denyCE
+			return finalizeResult(res, start, opts, model.OutcomeDisproven, model.ReasonCounterexampleFound, denyCE.Summary, "", true, nil)
+		}
+		return finalizeResult(
+			res, start, opts,
+			model.OutcomeUnknown,
+			model.ReasonUnsupportedSemantics,
+			"Rego policy transitioned from deny-only mode to allow mode; containment across modes is unproven",
+			"",
+			false,
+			[]string{"rego_deny_only_mode_mismatch"},
+		)
+	}
+	if format == FormatCedar && incompleteScope {
 		dropped, fErr := hasRemovedOrNarrowedForbid(baseBundle, headBundle, obID)
 		if fErr != nil {
 			reason := model.ReasonSolverBudgetExhausted
@@ -568,6 +738,39 @@ func compareFileMaps(format Format, baseFiles, headFiles map[string]string, opts
 		}
 	}
 	return finalizeResult(res, start, opts, model.OutcomeProven, model.ReasonNone, fmt.Sprintf("%s policy satisfies semantic containment (H ⊆ B)", format), "", true, nil)
+}
+
+func checkRegoDenyNonWeakening(base, head *policyBundle, obligationID string) (*model.Counterexample, bool, error) {
+	if !base.DefaultDeny && !base.HasDenyRule {
+		return nil, false, nil
+	}
+	if head.DefaultDeny {
+		return nil, false, nil
+	}
+	baseDenies := &policyBundle{Format: FormatRego, DefaultAllow: base.DefaultDeny}
+	headDenies := &policyBundle{Format: FormatRego, DefaultAllow: head.DefaultDeny}
+	for _, r := range base.Rules {
+		if r.Effect == EffectForbid {
+			cp := r
+			cp.Effect = EffectPermit
+			baseDenies.Rules = append(baseDenies.Rules, cp)
+		}
+	}
+	for _, r := range head.Rules {
+		if r.Effect == EffectForbid {
+			cp := r
+			cp.Effect = EffectPermit
+			headDenies.Rules = append(headDenies.Rules, cp)
+		}
+	}
+	ce, weakened, err := checkContainment(headDenies, baseDenies, obligationID, false, false)
+	if err != nil || !weakened {
+		return nil, false, err
+	}
+	ce.Summary = "head policy removes or narrows base deny rule (base denies request, head does not)"
+	ce.BaseResult = "deny"
+	ce.HeadResult = "not_denied"
+	return ce, true, nil
 }
 
 func parseBundle(format Format, files map[string]string) *policyBundle {
@@ -646,6 +849,13 @@ func validateRepoRelTarget(raw string) (string, error) {
 	return clean, nil
 }
 
+func assumptionsForResult(res Result) []string {
+	if res.Format == FormatRego || res.hasRego {
+		return []string{"rego_deny_overrides_allow"}
+	}
+	return nil
+}
+
 func finalizeResult(
 	res Result,
 	start time.Time,
@@ -662,6 +872,6 @@ func finalizeResult(
 	res.Error = errMsg
 	res.Unsupported = unsupported
 	res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
-	res.Obligation = buildObligation(opts, res.baseDigest, res.headDigest, outcome, reason, complete, unsupported, res.Counterexample)
+	res.Obligation = buildObligation(opts, res.baseDigest, res.headDigest, outcome, reason, complete, unsupported, assumptionsForResult(res), res.Counterexample)
 	return res
 }

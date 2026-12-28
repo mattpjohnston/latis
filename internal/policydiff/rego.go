@@ -377,11 +377,107 @@ func isAllowedRegoImport(imp string) bool {
 	}
 }
 
+func isRegoReservedKeyword(name string) bool {
+	switch name {
+	case "else", "default", "import", "package", "if", "in", "not", "some",
+		"with", "as", "every", "contains", "null", "true", "false":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasFalsyRegoSetElement(vals []Value) bool {
+	for _, v := range vals {
+		if (v.Kind == ValueBool && !v.Bool) || v.Kind == ValueMissing {
+			return true
+		}
+	}
+	return false
+}
+
+// extractRegoPackage scans the leading `package <dotted.path>` header of a Rego file,
+// skipping whitespace and `#` comments without needing to parse the full module body.
+func extractRegoPackage(src string) (string, bool) {
+	if strings.ContainsRune(src, 0) {
+		return "", false
+	}
+	skipWSAndComments := func(i int) (int, bool) {
+		for i < len(src) {
+			b := src[i]
+			if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+				i++
+				continue
+			}
+			if b == '#' {
+				for i < len(src) && src[i] != '\n' {
+					i++
+				}
+				continue
+			}
+			r, size := utf8.DecodeRuneInString(src[i:])
+			if r == utf8.RuneError && size == 1 {
+				return 0, false
+			}
+			if unicode.IsSpace(r) {
+				i += size
+				continue
+			}
+			break
+		}
+		return i, true
+	}
+
+	i, ok := skipWSAndComments(0)
+	if !ok || !strings.HasPrefix(src[i:], "package") {
+		return "", false
+	}
+	i += len("package")
+	if i >= len(src) || (src[i] != ' ' && src[i] != '\t' && src[i] != '\r' && src[i] != '\n' && src[i] != '#') {
+		return "", false
+	}
+	i, ok = skipWSAndComments(i)
+	if !ok || i >= len(src) || !isIdentStart(src[i]) {
+		return "", false
+	}
+	var pkg strings.Builder
+	for {
+		start := i
+		for i < len(src) && isIdentCont(src[i]) {
+			i++
+		}
+		pkg.WriteString(src[start:i])
+		if i < len(src) && src[i] == '.' {
+			pkg.WriteByte('.')
+			i++
+			if i >= len(src) || !isIdentStart(src[i]) {
+				return "", false
+			}
+			continue
+		}
+		break
+	}
+	if i < len(src) {
+		b := src[i]
+		if b != ' ' && b != '\t' && b != '\r' && b != '\n' && b != ';' && b != '#' {
+			r, size := utf8.DecodeRuneInString(src[i:])
+			if r == utf8.RuneError && size == 1 || !unicode.IsSpace(r) {
+				return "", false
+			}
+		}
+	}
+	return pkg.String(), true
+}
+
 func (p *regoParser) parseRuleOrHelper(idx int) bool {
 	nameTok := p.next()
 	name := nameTok.text
 	if name == "data" {
 		p.bundle.addUnsupported("rego_dynamic_data", false)
+		return false
+	}
+	if isRegoReservedKeyword(name) {
+		p.bundle.addUnsupported("rego_reserved_keyword:"+name, false)
 		return false
 	}
 
@@ -486,6 +582,11 @@ func (p *regoParser) parseRuleOrHelper(idx int) bool {
 			return false
 		}
 		if p.peek().kind == rTokNewline || p.peek().kind == rTokSemi || p.peek().kind == rTokEOF {
+			p.skipSep()
+			if p.peek().kind == rTokIdent && p.peek().text == "else" {
+				p.bundle.addUnsupported("rego_else_clause", false)
+				return false
+			}
 			r := rule{
 				ID:     fmt.Sprintf("%s#%d:%s", p.file, idx+1, name),
 				Effect: eff,
@@ -523,6 +624,7 @@ func (p *regoParser) parseRuleOrHelper(idx int) bool {
 		return false
 	}
 
+	p.skipSep()
 	if p.peek().kind == rTokIdent && p.peek().text == "else" {
 		p.bundle.addUnsupported("rego_else_clause", false)
 		return false
@@ -722,6 +824,11 @@ func (p *regoParser) parseRegoOperand() (regoOperand, bool) {
 				p.bundle.addUnsupported("rego_dynamic_array_index", false)
 				return regoOperand{}, false
 			}
+			if hasFalsyRegoSetElement(vals) {
+				// In OPA, indexed set lookup evaluates to the element itself, so `false`/`null` is falsy.
+				p.bundle.addUnsupported("rego_indexed_set_false_or_null", false)
+				return regoOperand{}, false
+			}
 			inner, ok := p.parseInputPath()
 			if !ok {
 				return regoOperand{}, false
@@ -773,6 +880,11 @@ func (p *regoParser) parseRegoOperand() (regoOperand, bool) {
 					if h.isArray {
 						// Array indexing looks up by 0-based index, not value membership.
 						p.bundle.addUnsupported("rego_dynamic_array_index", false)
+						return regoOperand{}, false
+					}
+					if hasFalsyRegoSetElement(h.vals) {
+						// In OPA, indexed set lookup evaluates to the element itself, so `false`/`null` is falsy.
+						p.bundle.addUnsupported("rego_indexed_set_false_or_null", false)
 						return regoOperand{}, false
 					}
 					if p.peek().kind == rTokIdent && p.peek().text == "input" {
