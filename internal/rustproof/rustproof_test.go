@@ -657,6 +657,24 @@ func TestVerifyProjectMissingCheckerAndExec(t *testing.T) {
 			!slices.Equal(calls[1], []string{"b.rs", "--harness", "check_add"}) {
 			t.Fatalf("unexpected standalone kani calls: %v", calls)
 		}
+		ambRes := rustproof.VerifyProject(t.Context(), rustproof.Options{
+			Mode:       rustproof.ModeKani,
+			ProjectDir: multiDir,
+			Harnesses:  []string{"check_add"},
+			LookPath: func(bin string) (string, error) {
+				if bin == "kani" {
+					return "/bin/kani", nil
+				}
+				return "", exec.ErrNotFound
+			},
+			ExecCmd: func(_ context.Context, _ string, _ string, _ ...string) (string, error) {
+				t.Fatal("ambiguous explicit standalone harness must not invoke kani")
+				return "", nil
+			},
+		})
+		if ambRes.Outcome != model.OutcomeFailed || ambRes.ReasonCode != model.ReasonCertificateInvalid || !strings.Contains(ambRes.Summary, "ambiguous Kani harness name") {
+			t.Fatalf("expected fail-closed ambiguous error for explicit check_add across standalone files, got %+v", ambRes)
+		}
 	})
 
 	t.Run("verus_distinct_trait_impls_do_not_shadow", func(t *testing.T) {

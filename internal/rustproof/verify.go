@@ -459,11 +459,14 @@ func planInvocations(mode Mode, crate loadedCrate, entries, harnesses []string) 
 	}
 
 	// Kani mode: resolve requested or discovered #[kani::proof] harnesses by FullName.
-	harnessFiles := make(map[string]string)
+	standalone := !crate.hasCargoTOML()
+	harnessFiles := make(map[string][]string)
 	harnessShort := make(map[string][]KaniHarness)
 	for _, pf := range crate.parsed {
 		for _, h := range pf.KaniHarnesses {
-			harnessFiles[h.FullName] = h.File
+			if !slices.Contains(harnessFiles[h.FullName], h.File) {
+				harnessFiles[h.FullName] = append(harnessFiles[h.FullName], h.File)
+			}
 			harnessShort[h.Name] = append(harnessShort[h.Name], h)
 		}
 	}
@@ -472,10 +475,13 @@ func planInvocations(mode Mode, crate loadedCrate, entries, harnesses []string) 
 		out := make([]checkerInvocation, 0, len(harnesses))
 		seen := make(map[string]bool, len(harnesses))
 		for _, req := range harnesses {
-			if file, ok := harnessFiles[req]; ok {
+			if files, ok := harnessFiles[req]; ok {
+				if standalone && len(files) > 1 {
+					return nil, fmt.Errorf("ambiguous Kani harness name %q found in multiple standalone files: %s", req, strings.Join(files, ", "))
+				}
 				if !seen[req] {
 					seen[req] = true
-					out = append(out, checkerInvocation{target: req, relFile: file})
+					out = append(out, checkerInvocation{target: req, relFile: files[0]})
 				}
 				continue
 			}
@@ -499,7 +505,6 @@ func planInvocations(mode Mode, crate loadedCrate, entries, harnesses []string) 
 		file   string
 		target string
 	}
-	standalone := !crate.hasCargoTOML()
 	seen := make(map[invKey]bool)
 	var out []checkerInvocation
 	for _, pf := range crate.parsed {
