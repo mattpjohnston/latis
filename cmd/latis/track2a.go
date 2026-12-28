@@ -208,6 +208,9 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 	sshdSemanticDiff := fs.Bool("sshd-semantic-diff", false, "evaluate sshd -T semantic non-regression (H ⊆ B) on changed sshd_config files")
 	sshdMatchContext := fs.String("sshd-match-context", "", "optional sshd -T -C match context for --sshd-semantic-diff")
 	sshdStrictAlgSubset := fs.Bool("sshd-strict-alg-subset", false, "require strict algorithm subset without policy-aware PQC additions in --sshd-semantic-diff")
+	tofuPlan := fs.String("tofu-plan", "", "optional path to rendered OpenTofu/Terraform JSON plan or binary .tfplan")
+	tofuBasePlan := fs.String("tofu-base-plan", "", "optional path to baseline rendered OpenTofu/Terraform JSON plan or state paired with --tofu-plan")
+	tofuObligationID := fs.String("tofu-obligation-id", "", "optional receipt obligation ID for OpenTofu plan non-regression")
 	jsonOut := fs.Bool("json", true, "print structured latis-verify-step/v1 JSON to stdout (false prints Markdown)")
 
 	repo, err := parseRepoFlags(fs, args)
@@ -309,6 +312,9 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 		SSHDSemanticDiff:     *sshdSemanticDiff,
 		SSHDMatchContext:     *sshdMatchContext,
 		SSHDStrictAlgSubset:  *sshdStrictAlgSubset,
+		TofuPlanPath:         *tofuPlan,
+		TofuBasePlanPath:     *tofuBasePlan,
+		TofuObligationID:     *tofuObligationID,
 	})
 	if err != nil {
 		if isGitRefError(err) {

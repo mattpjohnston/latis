@@ -95,14 +95,14 @@ func EvaluateGitRange(ctx context.Context, opts RangeOptions) Result {
 		return finalize(model.OutcomeFailed, model.ReasonIncompleteInputs, "repository root is required", "empty repo root", false, nil)
 	}
 
-	headRef, headRefErr := resolveCommitRef(ctx, repoRoot, opts.HeadSHA)
+	headRef, headRefErr := gitutil.ResolveCommitRef(ctx, repoRoot, opts.HeadSHA)
 	if headRefErr != nil {
 		return finalize(model.OutcomeFailed, model.ReasonIncompleteInputs, "failed to resolve head git revision", headRefErr.Error(), false, nil)
 	}
 	res.HeadSHA = headRef
 
 	var baseRef string
-	baseRef, baseRefErr := resolveCommitRef(ctx, repoRoot, opts.BaseSHA)
+	baseRef, baseRefErr := gitutil.ResolveCommitRef(ctx, repoRoot, opts.BaseSHA)
 	if baseRefErr == nil {
 		res.BaseSHA = baseRef
 	}
@@ -310,30 +310,6 @@ func validateRepoRelSSHPath(raw string) (string, error) {
 		return "", fmt.Errorf("invalid sshd config path %q", raw)
 	}
 	return clean, nil
-}
-
-func resolveCommitRef(ctx context.Context, repoRoot, rawRef string) (string, error) {
-	ref := strings.TrimSpace(rawRef)
-	if ref == "" {
-		return "", errors.New("git revision is empty")
-	}
-	if strings.HasPrefix(ref, "-") {
-		return "", fmt.Errorf("invalid git revision %q", rawRef)
-	}
-	for _, r := range ref {
-		if r <= 0x20 || r == 0x7f {
-			return "", fmt.Errorf("invalid git revision %q", rawRef)
-		}
-	}
-	out, err := gitutil.Command(ctx, repoRoot, "rev-parse", "--verify", "--quiet", ref+"^{commit}").Output()
-	if err != nil {
-		return "", fmt.Errorf("resolve git commit %q: %w", ref, err)
-	}
-	sha := strings.TrimSpace(string(out))
-	if sha == "" {
-		return "", fmt.Errorf("git commit %q resolved to empty SHA", ref)
-	}
-	return sha, nil
 }
 
 func materializeAndRender(

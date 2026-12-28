@@ -3853,3 +3853,79 @@
 (echo "OBLIGATION:proof_9b_sshd_lattice_non_regression")
 (check-sat)
 (pop)
+
+; Models internal/receipt/verify.go:obligationMatchesBuiltinBinding for tofu.* obligations.
+(define-fun tofu_binding_ok
+  ((has_proof_cfg Bool)
+   (ob_id_matches Bool)
+   (engine_and_scope_ok Bool)
+   (evidence_replayable Bool)
+   (tofu_external Bool)
+   (tofu_binary_exec Bool)
+   (is_tfplan Bool)
+   (has_external_assumption Bool)
+   (has_exec_ctx_external_assumption Bool)
+   (method_symbolic Bool)
+   (method_working_dir Bool)
+   (has_env_checks Bool)) Bool
+  (and has_proof_cfg
+       ob_id_matches
+       engine_and_scope_ok
+       evidence_replayable
+       (=> (not tofu_external)
+           (and (not has_external_assumption)
+                (not has_exec_ctx_external_assumption)))
+       (ite method_symbolic
+            (and (not method_working_dir)
+                 (not tofu_external)
+                 (not tofu_binary_exec)
+                 (not is_tfplan))
+       (ite method_working_dir
+            (and has_env_checks
+                 (ite tofu_external
+                      has_external_assumption
+                      (or is_tfplan tofu_binary_exec)))
+            false))))
+
+; Context 9c: Reachability witnesses for committed JSON, committed binary, and rejected external Tofu obligations.
+(push)
+(assert (and
+  (tofu_binding_ok true true true true false false false false false true false false)
+  (tofu_binding_ok true true true true false true false false false false true true)
+  (not (tofu_binding_ok false true true true false false false false false true false false))
+  (not (tofu_binding_ok true true true true false false false true false true false false))))
+(echo "OBLIGATION:ctx_9c_tofu_binding_witness")
+(check-sat)
+(pop)
+
+; Proof 9c: tofu.* receipt acceptance requires ProofConfig, valid method/assumption pairing, and no contradictory external assumptions.
+(push)
+(declare-const p9c_has_cfg Bool)
+(declare-const p9c_id_match Bool)
+(declare-const p9c_eng_scope Bool)
+(declare-const p9c_ev_replay Bool)
+(declare-const p9c_ext Bool)
+(declare-const p9c_bin Bool)
+(declare-const p9c_tfplan Bool)
+(declare-const p9c_ob_ext_assump Bool)
+(declare-const p9c_ctx_ext_assump Bool)
+(declare-const p9c_m_sym Bool)
+(declare-const p9c_m_wd Bool)
+(declare-const p9c_has_env Bool)
+(define-fun p9c_ok () Bool
+  (tofu_binding_ok
+    p9c_has_cfg p9c_id_match p9c_eng_scope p9c_ev_replay
+    p9c_ext p9c_bin p9c_tfplan
+    p9c_ob_ext_assump p9c_ctx_ext_assump
+    p9c_m_sym p9c_m_wd p9c_has_env))
+(assert (not (and
+  (=> p9c_ok (and p9c_has_cfg p9c_id_match p9c_eng_scope p9c_ev_replay))
+  (=> (and p9c_ok (not p9c_ext))
+      (and (not p9c_ob_ext_assump) (not p9c_ctx_ext_assump)))
+  (=> (and p9c_ok (or p9c_bin p9c_tfplan))
+      (and (not p9c_m_sym) p9c_m_wd p9c_has_env))
+  (=> (and p9c_ok p9c_ext)
+      (and p9c_m_wd p9c_has_env p9c_ob_ext_assump)))))
+(echo "OBLIGATION:proof_9c_tofu_receipt_binding")
+(check-sat)
+(pop)

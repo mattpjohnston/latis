@@ -608,6 +608,9 @@ func BuildReceiptFromVerifyStep(
 	if rep.ProofConfig != nil && rep.ProofConfig.LRATExternal {
 		execAssumptions = append(execAssumptions, "external_lrat_files")
 	}
+	if rep.ProofConfig != nil && rep.ProofConfig.TofuExternal {
+		execAssumptions = append(execAssumptions, "external_tofu_plan_files")
+	}
 
 	r := &receipt.Receipt{
 		Schema:                 receipt.SchemaVersion,
@@ -994,6 +997,9 @@ func replayReceiptChecks(
 	if r.ProofConfig != nil {
 		if allowExec && r.ProofConfig.LRATExternal {
 			return receipt.ReplayMismatch, false, "", nil, []string{"external LRAT files cannot satisfy git-bound receipt replay"}, nil
+		}
+		if allowExec && r.ProofConfig.TofuExternal {
+			return receipt.ReplayMismatch, false, "", nil, []string{"external OpenTofu plan files cannot satisfy git-bound receipt replay"}, nil
 		}
 		if len(r.ProofConfig.LeanApprovedAxioms) > 0 {
 			defaultAxioms := make(map[string]bool)

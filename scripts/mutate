@@ -770,6 +770,22 @@ run_mutant \
   "./internal/mcp" \
   "-run" "TestMCPProbeNetworkGuardAndExternalSSRF"
 
+run_mutant \
+  "tofudiff-after-unknown-guard" \
+  "internal/tofudiff/parse.go" \
+  "if valueHasTrueLeaf(unknown[k]) {" \
+  "if false && valueHasTrueLeaf(unknown[k]) {" \
+  "./internal/tofudiff" \
+  "-run" "TestCompareTofuAfterUnknownFailClosed"
+
+run_mutant \
+  "tofudiff-cidr-port-widening-guard" \
+  "internal/tofudiff/net.go" \
+  "if rule, witnessCIDR, port, widened := findIngressWidening(base.allow, head.allow); widened {" \
+  "if rule, witnessCIDR, port, widened := findIngressWidening(base.allow, head.allow); false && widened {" \
+  "./internal/tofudiff" \
+  "-run" "TestCompareTofuNetworkIngressContainment"
+
 run_registered_mutants
 
 elapsed_str="${SECONDS}s"

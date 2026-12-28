@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -19,6 +20,9 @@ var ErrTreeIO = errors.New("git tree I/O error")
 
 // ErrNotFound indicates a requested path does not exist in the bound immutable git tree.
 var ErrNotFound = errors.New("path not found in git tree")
+
+// ErrTooLarge indicates a git blob exceeded the caller's streaming byte limit.
+var ErrTooLarge = errors.New("git blob exceeds max size")
 
 // Command builds an exec.Cmd for git rooted at dir with repository hooks,
 // fsmonitor hooks, and replace objects disabled.
@@ -114,6 +118,63 @@ func ShowFile(ctx context.Context, repoRoot, ref, relPath string) ([]byte, bool)
 		return nil, false
 	}
 	return stdout.Bytes(), true
+}
+
+// ShowFileBounded streams raw blob bytes at ref:relPath from repoRoot via git show,
+// aborting immediately if output exceeds maxBytes so unbounded blobs are never buffered.
+func ShowFileBounded(ctx context.Context, repoRoot, ref, relPath string, maxBytes int64) ([]byte, error) {
+	if maxBytes < 0 {
+		return nil, errors.New("maxBytes must be non-negative")
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := Command(runCtx, repoRoot, "show", ref+":"+filepath.ToSlash(relPath))
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("%w: pipe git show %s:%s: %w", ErrTreeIO, ShortSHA(ref), filepath.ToSlash(relPath), err)
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("%w: start git show %s:%s: %w", ErrTreeIO, ShortSHA(ref), filepath.ToSlash(relPath), err)
+	}
+	data, readErr := io.ReadAll(io.LimitReader(stdout, maxBytes+1))
+	if int64(len(data)) > maxBytes {
+		cancel()
+		_ = cmd.Wait()
+		return nil, fmt.Errorf("%w: git blob %s at %s exceeds max size of %d bytes", ErrTooLarge, filepath.ToSlash(relPath), ShortSHA(ref), maxBytes)
+	}
+	waitErr := cmd.Wait()
+	if readErr != nil {
+		return nil, fmt.Errorf("%w: read git show %s:%s: %w", ErrTreeIO, ShortSHA(ref), filepath.ToSlash(relPath), readErr)
+	}
+	if waitErr != nil {
+		return nil, fmt.Errorf("%w: unable to read %s from git ref %s: %w", ErrTreeIO, filepath.ToSlash(relPath), ShortSHA(ref), waitErr)
+	}
+	return data, nil
+}
+
+// ResolveCommitRef validates rawRef and resolves it to a commit SHA inside repoRoot.
+func ResolveCommitRef(ctx context.Context, repoRoot, rawRef string) (string, error) {
+	ref := strings.TrimSpace(rawRef)
+	if ref == "" {
+		return "", errors.New("git revision is empty")
+	}
+	if strings.HasPrefix(ref, "-") {
+		return "", fmt.Errorf("invalid git revision %q", rawRef)
+	}
+	for _, r := range ref {
+		if r <= 0x20 || r == 0x7f {
+			return "", fmt.Errorf("invalid git revision %q", rawRef)
+		}
+	}
+	out, err := Command(ctx, repoRoot, "rev-parse", "--verify", "--quiet", ref+"^{commit}").Output()
+	if err != nil {
+		return "", fmt.Errorf("resolve git commit %q: %w", ref, err)
+	}
+	sha := strings.TrimSpace(string(out))
+	if sha == "" {
+		return "", fmt.Errorf("git commit %q resolved to empty SHA", ref)
+	}
+	return sha, nil
 }
 
 // ShortSHA truncates a git SHA to at most 12 characters.
@@ -264,6 +325,29 @@ func (g *SSHTree) ReadEntry(rel string) ([]byte, bool, string, error) {
 	data, showOK := ShowFile(g.ctx, g.repoRoot, g.treeRef, norm)
 	if !showOK {
 		return nil, false, "", fmt.Errorf("%w: unable to read %s from git ref %s", ErrTreeIO, norm, ShortSHA(g.treeRef))
+	}
+	if mode == "120000" {
+		return nil, true, string(data), nil
+	}
+	if mode != "100644" && mode != "100755" {
+		return nil, false, "", fmt.Errorf("unsupported git mode %s for %s", mode, norm)
+	}
+	return data, false, "", nil
+}
+
+// ReadEntryBounded inspects rel inside the bound git tree using a streaming byte limit.
+func (g *SSHTree) ReadEntryBounded(rel string, maxBytes int64) ([]byte, bool, string, error) {
+	if err := g.load(); err != nil {
+		return nil, false, "", err
+	}
+	norm := strings.TrimPrefix(filepath.ToSlash(rel), "./")
+	mode, ok := g.modes[norm]
+	if !ok {
+		return nil, false, "", fmt.Errorf("%w: %s in git ref %s", ErrNotFound, norm, ShortSHA(g.treeRef))
+	}
+	data, showErr := ShowFileBounded(g.ctx, g.repoRoot, g.treeRef, norm, maxBytes)
+	if showErr != nil {
+		return nil, false, "", showErr
 	}
 	if mode == "120000" {
 		return nil, true, string(data), nil

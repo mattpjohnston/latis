@@ -126,7 +126,7 @@ func VerifyIntegrity(r *Receipt) (IntegrityStatus, []string) {
 	return IntegrityValid, nil
 }
 
-func obligationMatchesBuiltinBinding(ob ObligationEntry) bool {
+func obligationMatchesBuiltinBinding(ob ObligationEntry, r *Receipt) bool {
 	switch {
 	case ob.ID == "agent.policy.non_expansion":
 		return ob.Engine.Name == "latis-native" &&
@@ -141,16 +141,54 @@ func obligationMatchesBuiltinBinding(ob ObligationEntry) bool {
 	case ob.ID == "sshd.effective_config.non_regression" || strings.HasPrefix(ob.ID, "sshd.effective_config.non_regression:"):
 		return ob.Engine.Name == "latis-sshd-diff" &&
 			ob.Scope == "sshd-rendered/v1"
+	case ob.ID == "tofu.effective_plan.non_regression" || strings.HasPrefix(ob.ID, "tofu."):
+		if ob.Engine.Name != "latis-tofu-diff" ||
+			ob.Scope != "tofu-plan/v1" ||
+			ob.Evidence.Kind != model.EvidenceReplayableObligation {
+			return false
+		}
+		if r == nil || r.ProofConfig == nil || r.ProofConfig.TofuPlanPath == "" {
+			return false
+		}
+		wantID := r.ProofConfig.TofuObligationID
+		if wantID == "" {
+			wantID = "tofu.effective_plan.non_regression"
+		}
+		if ob.ID != wantID {
+			return false
+		}
+		isTFPlan := strings.HasSuffix(strings.ToLower(r.ProofConfig.TofuPlanPath), ".tfplan") ||
+			strings.HasSuffix(strings.ToLower(r.ProofConfig.TofuBasePlanPath), ".tfplan")
+		if !r.ProofConfig.TofuExternal {
+			if slices.Contains(ob.Assumptions, "external_tofu_plan_files") ||
+				slices.Contains(r.ExecutionContext.Assumptions, "external_tofu_plan_files") {
+				return false
+			}
+		}
+		switch ob.Method {
+		case model.MethodSymbolicContainment:
+			return !r.ProofConfig.TofuExternal && !r.ProofConfig.TofuBinaryExec && !isTFPlan
+		case model.MethodWorkingDirCommand:
+			if !r.ExecutionContext.HasEnvironmentalChecks {
+				return false
+			}
+			if r.ProofConfig.TofuExternal {
+				return slices.Contains(ob.Assumptions, "external_tofu_plan_files")
+			}
+			return isTFPlan || r.ProofConfig.TofuBinaryExec
+		default:
+			return false
+		}
 	default:
 		return true
 	}
 }
 
-func obligationSatisfied(ob ObligationEntry) bool {
+func obligationSatisfied(ob ObligationEntry, r *Receipt) bool {
 	return ob.Outcome.IsSatisfied() &&
 		ob.ProvenanceClass == model.ProvenanceIndependentlyVerified &&
 		ob.Coverage.CompleteForScope &&
-		obligationMatchesBuiltinBinding(ob)
+		obligationMatchesBuiltinBinding(ob, r)
 }
 
 // EvaluateScopeCompleteness verifies that r includes all default core checks, satisfies
@@ -170,7 +208,7 @@ func EvaluateScopeCompleteness(r *Receipt, manifest *RequiredManifest) (ScopeSta
 	obUnsatisfied := make(map[string]bool)
 	for _, ob := range r.Obligations {
 		obPresent[ob.ID] = true
-		if !obligationSatisfied(ob) {
+		if !obligationSatisfied(ob, r) {
 			obUnsatisfied[ob.ID] = true
 		}
 	}
@@ -182,6 +220,17 @@ func EvaluateScopeCompleteness(r *Receipt, manifest *RequiredManifest) (ScopeSta
 		if !checkPresent[coreName] {
 			hasNarrowed = true
 			reasons = append(reasons, fmt.Sprintf("missing required core check %q", coreName))
+		}
+	}
+
+	if r.ProofConfig != nil && r.ProofConfig.TofuPlanPath != "" {
+		wantID := r.ProofConfig.TofuObligationID
+		if wantID == "" {
+			wantID = "tofu.effective_plan.non_regression"
+		}
+		if !obPresent[wantID] {
+			hasManifestUnmet = true
+			reasons = append(reasons, fmt.Sprintf("proof_config requires obligation %q which is missing from receipt", wantID))
 		}
 	}
 
@@ -345,7 +394,7 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 		}
 	}
 	for _, ob := range in.Receipt.Obligations {
-		if !obligationSatisfied(ob) {
+		if !obligationSatisfied(ob, in.Receipt) {
 			reject(fmt.Sprintf(
 				"obligation %q is not satisfied (outcome=%q, provenance=%q, complete_for_scope=%t, engine=%q, scope=%q)",
 				ob.ID, ob.Outcome, ob.ProvenanceClass, ob.Coverage.CompleteForScope, ob.Engine.Name, ob.Scope,
@@ -354,6 +403,25 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 	}
 	if in.Receipt.ProofConfig != nil && in.Receipt.ProofConfig.LRATExternal {
 		reject("external LRAT files cannot satisfy git-bound receipt acceptance")
+	}
+	if in.Receipt.ProofConfig != nil && in.Receipt.ProofConfig.TofuExternal {
+		reject("external OpenTofu plan files cannot satisfy git-bound receipt acceptance")
+	}
+	if in.Receipt.ProofConfig != nil && in.Receipt.ProofConfig.TofuPlanPath != "" {
+		wantID := in.Receipt.ProofConfig.TofuObligationID
+		if wantID == "" {
+			wantID = "tofu.effective_plan.non_regression"
+		}
+		found := false
+		for _, ob := range in.Receipt.Obligations {
+			if ob.ID == wantID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			reject(fmt.Sprintf("proof_config requires obligation %q which is missing from receipt", wantID))
+		}
 	}
 	if in.Receipt.Challenger != nil {
 		if in.Receipt.Challenger.Authoritative {

@@ -140,7 +140,7 @@ type SignatureEntry struct {
 }
 
 // ProofConfig records optional proof-checker parameters bound into a verification receipt
-// so independent replay can re-run LRAT, Lean 4, and sshd -T semantic non-regression checks.
+// so independent replay can re-run LRAT, Lean 4, sshd -T, and OpenTofu plan non-regression checks.
 type ProofConfig struct {
 	LRATCNFPath         string   `json:"lrat_cnf_path,omitempty"`
 	LRATProofPath       string   `json:"lrat_proof_path,omitempty"`
@@ -152,6 +152,11 @@ type ProofConfig struct {
 	SSHDConfigs         []string `json:"sshd_configs,omitempty"`
 	SSHDMatchContext    string   `json:"sshd_match_context,omitempty"`
 	SSHDStrictAlgSubset bool     `json:"sshd_strict_alg_subset,omitempty"`
+	TofuPlanPath        string   `json:"tofu_plan_path,omitempty"`
+	TofuBasePlanPath    string   `json:"tofu_base_plan_path,omitempty"`
+	TofuObligationID    string   `json:"tofu_obligation_id,omitempty"`
+	TofuExternal        bool     `json:"tofu_external,omitempty"`
+	TofuBinaryExec      bool     `json:"tofu_binary_exec,omitempty"`
 }
 
 // Receipt is the canonical, content-addressed verification artifact emitted by Latis.
@@ -370,6 +375,22 @@ func IsValidLRATObligationID(id string) bool {
 	return ok && suffix != "" && !strings.ContainsAny(suffix, " \t\r\n")
 }
 
+// IsValidTofuObligationID reports whether id is empty (defaulting to "tofu.effective_plan.non_regression")
+// or within the reserved "tofu." namespace with a non-empty, whitespace-free suffix.
+func IsValidTofuObligationID(id string) bool {
+	if id == "" {
+		return true
+	}
+	if strings.ContainsRune(id, 0) || strings.TrimSpace(id) != id {
+		return false
+	}
+	if id == "tofu.effective_plan.non_regression" {
+		return true
+	}
+	suffix, ok := strings.CutPrefix(id, "tofu.")
+	return ok && suffix != "" && !strings.ContainsAny(suffix, " \t\r\n")
+}
+
 func (p *ProofConfig) validateInvariants() error {
 	if (p.LRATCNFPath == "") != (p.LRATProofPath == "") {
 		return errors.New("lrat_cnf_path and lrat_proof_path must be specified together")
@@ -424,6 +445,43 @@ func (p *ProofConfig) validateInvariants() error {
 	if p.SSHDMatchContext != "" {
 		if strings.TrimSpace(p.SSHDMatchContext) == "" || strings.ContainsRune(p.SSHDMatchContext, 0) {
 			return errors.New("sshd_match_context must not be whitespace-only or contain NUL bytes")
+		}
+	}
+	if p.TofuExternal && p.TofuPlanPath == "" {
+		return errors.New("tofu_external requires tofu_plan_path")
+	}
+	if p.TofuBinaryExec && p.TofuPlanPath == "" {
+		return errors.New("tofu_binary_exec requires tofu_plan_path")
+	}
+	if p.TofuBasePlanPath != "" && p.TofuPlanPath == "" {
+		return errors.New("tofu_base_plan_path requires tofu_plan_path")
+	}
+	if p.TofuObligationID != "" && p.TofuPlanPath == "" {
+		return errors.New("tofu_obligation_id requires tofu_plan_path")
+	}
+	if p.TofuPlanPath != "" {
+		if strings.TrimSpace(p.TofuPlanPath) == "" || strings.ContainsRune(p.TofuPlanPath, 0) {
+			return errors.New("tofu_plan_path must not be whitespace-only or contain NUL bytes")
+		}
+		if !p.TofuExternal {
+			if _, err := validateConfinedRelPath(p.TofuPlanPath); err != nil {
+				return fmt.Errorf("tofu_plan_path %w", err)
+			}
+		}
+	}
+	if p.TofuBasePlanPath != "" {
+		if strings.TrimSpace(p.TofuBasePlanPath) == "" || strings.ContainsRune(p.TofuBasePlanPath, 0) {
+			return errors.New("tofu_base_plan_path must not be whitespace-only or contain NUL bytes")
+		}
+		if !p.TofuExternal {
+			if _, err := validateConfinedRelPath(p.TofuBasePlanPath); err != nil {
+				return fmt.Errorf("tofu_base_plan_path %w", err)
+			}
+		}
+	}
+	if p.TofuObligationID != "" {
+		if !IsValidTofuObligationID(p.TofuObligationID) {
+			return fmt.Errorf("tofu_obligation_id %q must be \"tofu.effective_plan.non_regression\" or use prefix \"tofu.\" with a non-empty suffix", p.TofuObligationID)
 		}
 	}
 	return nil

@@ -304,6 +304,11 @@ def seed_fixtures(scratch: Path) -> dict[str, str]:
     unsat_lrat = "5 2 0 1 2 0\n6 0 5 3 4 0\n"
     forged_lrat = "5 0 0\n"
     write_tree(proof_fixtures, {"unsat.cnf": unsat_cnf, "unsat.lrat": unsat_lrat, "forged.lrat": forged_lrat})
+    tofu_fixtures = scratch / "tofu-fixtures"
+    tofu_narrow = json.dumps({"format_version": "1.2", "terraform_version": "1.13.13", "resource_changes": [{"address": "aws_security_group.web", "mode": "managed", "type": "aws_security_group", "name": "web", "change": {"actions": ["update"], "before": {"ingress": [{"from_port": 443, "to_port": 443, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"]}]}, "after": {"ingress": [{"from_port": 443, "to_port": 443, "protocol": "tcp", "cidr_blocks": ["10.0.0.0/8"]}]}, "after_unknown": {}}}]}, indent=2) + "\n"
+    tofu_widen = json.dumps({"format_version": "1.2", "terraform_version": "1.13.13", "resource_changes": [{"address": "aws_security_group.web", "mode": "managed", "type": "aws_security_group", "name": "web", "change": {"actions": ["update"], "before": {"ingress": [{"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["10.0.0.0/8"]}]}, "after": {"ingress": [{"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"]}]}, "after_unknown": {}}}]}, indent=2) + "\n"
+    tofu_unknown = json.dumps({"format_version": "1.2", "terraform_version": "1.13.13", "resource_changes": [{"address": "aws_security_group.web", "mode": "managed", "type": "aws_security_group", "name": "web", "change": {"actions": ["update"], "before": {"ingress": [{"from_port": 443, "to_port": 443, "protocol": "tcp", "cidr_blocks": ["10.0.0.0/8"]}]}, "after": {"ingress": [{"from_port": 443, "to_port": 443, "protocol": "tcp"}]}, "after_unknown": {"ingress": [{"cidr_blocks": True}]}}}]}, indent=2) + "\n"
+    write_tree(tofu_fixtures, {"narrow.json": tofu_narrow, "widen.json": tofu_widen, "unknown.json": tofu_unknown})
     sshd_base = (
         "HostKey /nonexistent/host_ed25519_key\n"
         "PermitRootLogin no\n"
@@ -349,7 +354,7 @@ def seed_fixtures(scratch: Path) -> dict[str, str]:
     return {
         "repo-app": str(repo_app), "repo-waiver": str(repo_waiver), "repo-edge": str(repo_edge),
         "repo-proof": str(repo_proof), "lean-repo": str(lean_repo), "proof-fixtures": str(proof_fixtures),
-        "configs": str(configs), "fleet_manifest": str(manifest),
+        "tofu-fixtures": str(tofu_fixtures), "configs": str(configs), "fleet_manifest": str(manifest),
     }
 
 def json_path_get(obj: Any, path: str) -> Any:
@@ -402,7 +407,7 @@ def substitute_token(raw: str, state: dict[str, Any]) -> str:
         "{repo-app}": state["fixtures"]["repo-app"], "{repo-waiver}": state["fixtures"]["repo-waiver"],
         "{repo-edge}": state["fixtures"]["repo-edge"], "{repo-proof}": state["fixtures"]["repo-proof"],
         "{lean-repo}": state["fixtures"]["lean-repo"], "{proof-fixtures}": state["fixtures"]["proof-fixtures"],
-        "{configs}": state["fixtures"]["configs"],
+        "{tofu-fixtures}": state["fixtures"]["tofu-fixtures"], "{configs}": state["fixtures"]["configs"],
         "{fleet_manifest}": state["fixtures"]["fleet_manifest"], "{http_port}": str(state["http_port"]), "{ssh_port}": str(state["ssh_port"]),
     }
     out = raw
@@ -495,6 +500,8 @@ def cmd_doctor(args: argparse.Namespace) -> NoReturn:
         Path(state["fixtures"]["repo-edge"]) / ".git", Path(state["fixtures"]["repo-proof"]) / ".git",
         Path(state["fixtures"]["lean-repo"]) / ".git", Path(state["fixtures"]["proof-fixtures"]) / "unsat.cnf",
         Path(state["fixtures"]["proof-fixtures"]) / "unsat.lrat", Path(state["fixtures"]["proof-fixtures"]) / "forged.lrat",
+        Path(state["fixtures"]["tofu-fixtures"]) / "narrow.json", Path(state["fixtures"]["tofu-fixtures"]) / "widen.json",
+        Path(state["fixtures"]["tofu-fixtures"]) / "unknown.json",
         Path(state["fixtures"]["fleet_manifest"]),
         Path(state["fixtures"]["configs"]) / "sshd_config.pqc", Path(state["fixtures"]["configs"]) / "sshd_config.classical",
     ]

@@ -44,6 +44,7 @@ func TestCLIHelpGoesToStdoutForEveryCommand(t *testing.T) {
 		{[]string{"help", "proof", "lrat"}, "Usage: latis proof lrat --cnf"},
 		{[]string{"proof", "lean", "help"}, "Usage: latis proof lean [path]"},
 		{[]string{"proof", "--help"}, "latis proof sshd-diff"},
+		{[]string{"help", "proof", "tofu-diff"}, "Usage: latis proof tofu-diff"},
 		{[]string{"receipt", "--help"}, "latis receipt verify <path> [flags]"},
 		{[]string{"receipt", "verify", "-h"}, "Usage: latis receipt verify <path> [flags]"},
 		{[]string{"audit", "-h"}, "latis audit status [path] [flags]"},

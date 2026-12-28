@@ -817,6 +817,21 @@ func TestProofStepOptionValidation(t *testing.T) {
 			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, LeanDir: "formal", LeanApprovedAxioms: []string{"propext", "sorryAx"}},
 			want: "sorryAx",
 		},
+		{
+			name: "tofu_base_plan_without_plan",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, TofuBasePlanPath: "infra/base.json"},
+			want: "--tofu-plan",
+		},
+		{
+			name: "tofu_obligation_id_without_plan",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, TofuObligationID: "tofu.effective_plan.non_regression"},
+			want: "--tofu-plan",
+		},
+		{
+			name: "tofu_obligation_id_spoofs_lrat",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, TofuPlanPath: "infra/plan.json", TofuObligationID: "sat.lrat.unsat"},
+			want: "tofu.",
+		},
 	}
 
 	for _, tc := range cases {
@@ -827,5 +842,203 @@ func TestProofStepOptionValidation(t *testing.T) {
 				t.Fatalf("RunVerifyStep(%s) err = %v, want substring %q", tc.name, err, tc.want)
 			}
 		})
+	}
+}
+
+func TestProofCommittedTofuPlanVerifyStepReplayAndExternalGuards(t *testing.T) {
+	t.Parallel()
+
+	narrowPlan := `{"format_version":"1.2","terraform_version":"1.13.13","resource_changes":[{"address":"aws_security_group.web","mode":"managed","type":"aws_security_group","name":"web","change":{"actions":["update"],"before":{"ingress":[{"protocol":"tcp","from_port":443,"to_port":443,"cidr_blocks":["0.0.0.0/0"]}]},"after":{"ingress":[{"protocol":"tcp","from_port":443,"to_port":443,"cidr_blocks":["10.0.0.0/8"]}]},"after_unknown":{}}}]}`
+	widenPlan := `{"format_version":"1.2","terraform_version":"1.13.13","resource_changes":[{"address":"aws_security_group.web","mode":"managed","type":"aws_security_group","name":"web","change":{"actions":["update"],"before":{"ingress":[{"protocol":"tcp","from_port":443,"to_port":443,"cidr_blocks":["10.0.0.0/8"]}]},"after":{"ingress":[{"protocol":"tcp","from_port":443,"to_port":443,"cidr_blocks":["0.0.0.0/0"]}]},"after_unknown":{}}}]}`
+
+	dir := initGitRepo(t, map[string]string{
+		"nginx.conf": proofBadNginx,
+	})
+	mustGit(t, dir, "checkout", "-B", "fix-tofu")
+	writeRepoFile(t, dir, "nginx.conf", proofGoodNginx)
+	writeRepoFile(t, dir, "infra/plan.json", narrowPlan)
+	mustGit(t, dir, "add", ".")
+	mustGit(t, dir, "commit", "-m", "harden nginx and commit tofu plan")
+	mustGit(t, dir, "checkout", "main")
+
+	pol := hardeningPolicy(t, model.PackHardening)
+	rcptPath := filepath.Join(t.TempDir(), "tofu.receipt.json")
+
+	rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:         dir,
+		Policy:           pol,
+		BaseRef:          "main",
+		HeadRef:          "fix-tofu",
+		NoExec:           true,
+		ReceiptPath:      rcptPath,
+		LatisVersion:     "0.4.0-test",
+		TofuPlanPath:     "infra/plan.json",
+		TofuObligationID: "tofu.sg.web",
+	})
+	if err != nil {
+		t.Fatalf("RunVerifyStep committed tofu plan: %v", err)
+	}
+	if rep.Verdict != model.VerifyVerdictPassed {
+		t.Fatalf("expected Verdict=passed, got %q (checks=%+v)", rep.Verdict, rep.Checks)
+	}
+	chk, ok := findCheckByName(rep.Checks, "tofu-diff")
+	if !ok || !chk.Passed || chk.Outcome != model.OutcomeProven || chk.EvidenceMethod != model.MethodSymbolicContainment {
+		t.Fatalf("unexpected tofu-diff check: found=%t check=%+v", ok, chk)
+	}
+	if rep.ProofConfig == nil || rep.ProofConfig.TofuExternal || rep.ProofConfig.TofuPlanPath != "infra/plan.json" {
+		t.Fatalf("unexpected ProofConfig: %+v", rep.ProofConfig)
+	}
+
+	rcpt := loadReceiptFromDisk(t, rcptPath)
+	if rcpt.ExecutionContext.HasEnvironmentalChecks {
+		t.Fatalf("expected committed JSON tofu plan receipt to have HasEnvironmentalChecks=false, got %+v", rcpt.ExecutionContext)
+	}
+	verRes, verErr := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath: rcptPath,
+		RepoRoot:    dir,
+		Replay:      true,
+	})
+	if verErr != nil {
+		t.Fatalf("VerifyReceipt: %v", verErr)
+	}
+	if !verRes.ChangeAccepted || verRes.Replay != receipt.ReplayMatched {
+		t.Fatalf("expected ChangeAccepted=true and Replay=matched, got %+v", verRes)
+	}
+
+	// External tofu plan file: passive mode reports exec_disabled and HasEnvironmentalChecks=true;
+	// exec-enabled receipt is rejected for git-bound replay acceptance.
+	extPlan := filepath.Join(t.TempDir(), "ext-plan.json")
+	if wErr := os.WriteFile(extPlan, []byte(widenPlan), 0o600); wErr != nil {
+		t.Fatalf("write ext plan: %v", wErr)
+	}
+	extNoExecRep, extErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:     dir,
+		Policy:       pol,
+		BaseRef:      "main",
+		HeadRef:      "fix-tofu",
+		NoExec:       true,
+		TofuPlanPath: extPlan,
+	})
+	if extErr != nil {
+		t.Fatalf("RunVerifyStep external tofu no-exec: %v", extErr)
+	}
+	extChk, ok := findCheckByName(extNoExecRep.Checks, "tofu-diff")
+	if !ok || extChk.Outcome != model.OutcomeUnknown || extChk.ReasonCode != model.ReasonExecDisabled || extChk.EvidenceMethod != model.MethodWorkingDirCommand {
+		t.Fatalf("expected unknown/exec_disabled/working_dir_command for external tofu under --no-exec, got %+v", extChk)
+	}
+	if extNoExecRep.ProofConfig == nil || !extNoExecRep.ProofConfig.TofuExternal {
+		t.Fatalf("expected TofuExternal=true, got %+v", extNoExecRep.ProofConfig)
+	}
+
+	extNarrow := filepath.Join(t.TempDir(), "ext-narrow.json")
+	if wErr := os.WriteFile(extNarrow, []byte(narrowPlan), 0o600); wErr != nil {
+		t.Fatalf("write ext narrow: %v", wErr)
+	}
+	extRcptPath := filepath.Join(t.TempDir(), "ext-tofu.receipt.json")
+	extExecRep, extExecErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:     dir,
+		Policy:       pol,
+		BaseRef:      "main",
+		HeadRef:      "fix-tofu",
+		NoExec:       false,
+		ReceiptPath:  extRcptPath,
+		TofuPlanPath: extNarrow,
+	})
+	if extExecErr != nil {
+		t.Fatalf("RunVerifyStep external tofu exec: %v", extExecErr)
+	}
+	if extExecRep.Verdict != model.VerifyVerdictPassed {
+		t.Fatalf("expected external narrow plan pass, got %+v", extExecRep.Checks)
+	}
+	extVer, extVerErr := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath: extRcptPath,
+		RepoRoot:    dir,
+		Replay:      true,
+		AllowExec:   true,
+	})
+	if extVerErr != nil {
+		t.Fatalf("VerifyReceipt external tofu: %v", extVerErr)
+	}
+	if extVer.ChangeAccepted || extVer.Replay != receipt.ReplayMismatch {
+		t.Fatalf("expected external tofu receipt rejected during allowExec replay, got %+v", extVer)
+	}
+
+	// Regression test: explicit --tofu-base-plan must be read from baseSHA, not headTreeSHA.
+	baseState10 := `{"format_version":"1.0","values":{"root_module":{"resources":[{"address":"aws_security_group.web","mode":"managed","type":"aws_security_group","name":"web","values":{"ingress":[{"protocol":"tcp","from_port":443,"to_port":443,"cidr_blocks":["10.0.0.0/8"]}]}}]}}}`
+	headBaseWrong := `{"format_version":"1.0","values":{"root_module":{"resources":[{"address":"aws_security_group.web","mode":"managed","type":"aws_security_group","name":"web","values":{"ingress":[{"protocol":"tcp","from_port":443,"to_port":443,"cidr_blocks":["192.168.0.0/16"]}]}}]}}}`
+	headStateSub := `{"format_version":"1.0","values":{"root_module":{"resources":[{"address":"aws_security_group.web","mode":"managed","type":"aws_security_group","name":"web","values":{"ingress":[{"protocol":"tcp","from_port":443,"to_port":443,"cidr_blocks":["10.1.0.0/16"]}]}}]}}}`
+	baseRepo := initGitRepo(t, map[string]string{
+		"nginx.conf":      proofBadNginx,
+		"infra/base.json": baseState10,
+	})
+	mustGit(t, baseRepo, "checkout", "-B", "explicit-base")
+	writeRepoFile(t, baseRepo, "nginx.conf", proofGoodNginx)
+	writeRepoFile(t, baseRepo, "infra/base.json", headBaseWrong)
+	writeRepoFile(t, baseRepo, "infra/head.json", headStateSub)
+	mustGit(t, baseRepo, "add", ".")
+	mustGit(t, baseRepo, "commit", "-m", "update explicit base and head plans")
+	mustGit(t, baseRepo, "checkout", "main")
+
+	expRep, expErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:         baseRepo,
+		Policy:           pol,
+		BaseRef:          "main",
+		HeadRef:          "explicit-base",
+		NoExec:           true,
+		TofuBasePlanPath: "infra/base.json",
+		TofuPlanPath:     "infra/head.json",
+	})
+	if expErr != nil {
+		t.Fatalf("RunVerifyStep explicit base plan: %v", expErr)
+	}
+	if expRep.Verdict != model.VerifyVerdictPassed {
+		t.Fatalf("expected explicit base plan read from baseSHA to pass, got %q (checks=%+v)", expRep.Verdict, expRep.Checks)
+	}
+
+	// Regression test: modifying infra/sg.tf (RFC1918 edit so static hardening checks pass)
+	// alongside an empty committed plan.json must still fail closed as review_required.
+	emptyPlan := `{"format_version":"1.2","terraform_version":"1.13.13","resource_changes":[]}`
+	iacRepo := initGitRepo(t, map[string]string{
+		"nginx.conf":  proofBadNginx,
+		"infra/sg.tf": "resource \"aws_security_group\" \"web\" {\n  ingress {\n    from_port = 443\n    to_port = 443\n    protocol = \"tcp\"\n    cidr_blocks = [\"10.0.0.0/8\"]\n  }\n}\n",
+	})
+	mustGit(t, iacRepo, "checkout", "-B", "iac-stale-plan")
+	writeRepoFile(t, iacRepo, "nginx.conf", proofGoodNginx)
+	writeRepoFile(t, iacRepo, "infra/sg.tf", "resource \"aws_security_group\" \"web\" {\n  ingress {\n    from_port = 443\n    to_port = 443\n    protocol = \"tcp\"\n    cidr_blocks = [\"10.0.0.0/8\", \"172.16.0.0/12\"]\n  }\n}\n")
+	writeRepoFile(t, iacRepo, "infra/plan.json", emptyPlan)
+	mustGit(t, iacRepo, "add", ".")
+	mustGit(t, iacRepo, "commit", "-m", "widen sg.tf with empty committed plan.json")
+	mustGit(t, iacRepo, "checkout", "main")
+
+	iacRcptPath := filepath.Join(t.TempDir(), "iac.receipt.json")
+	iacRep, iacErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:     iacRepo,
+		Policy:       pol,
+		BaseRef:      "main",
+		HeadRef:      "iac-stale-plan",
+		NoExec:       true,
+		ReceiptPath:  iacRcptPath,
+		TofuPlanPath: "infra/plan.json",
+	})
+	if iacErr != nil {
+		t.Fatalf("RunVerifyStep stale plan with changed sg.tf: %v", iacErr)
+	}
+	if iacRep.Verdict != model.VerifyVerdictReviewRequired {
+		t.Fatalf("expected Verdict=review_required when .tf changed with committed plan, got %q (checks=%+v)", iacRep.Verdict, iacRep.Checks)
+	}
+	iacChk, ok := findCheckByName(iacRep.Checks, "tofu-diff")
+	if !ok || iacChk.Outcome != model.OutcomeUnknown || iacChk.ReasonCode != model.ReasonIncompleteInputs {
+		t.Fatalf("expected unknown/incomplete_inputs tofu-diff check, got found=%t chk=%+v", ok, iacChk)
+	}
+	iacVer, iacVerErr := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath: iacRcptPath,
+		RepoRoot:    iacRepo,
+		Replay:      true,
+	})
+	if iacVerErr != nil {
+		t.Fatalf("VerifyReceipt stale plan: %v", iacVerErr)
+	}
+	if iacVer.ChangeAccepted {
+		t.Fatalf("expected ChangeAccepted=false when .tf changed alongside committed plan, got %+v", iacVer)
 	}
 }
