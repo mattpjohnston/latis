@@ -497,6 +497,335 @@ func TestFactfinding1Query(t *testing.T) {}
 		}
 	})
 
+	t.Run("rejects standalone unnumbered markers with rename guidance", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		writeFixtureTree(t, dir, map[string]string{
+			"internal/example/sessions_review_fixes_test.go": "package example_test\n",
+			"internal/example/foo_review_test.go":            "package example_test\n",
+			"internal/example/bar_fixes_test.go":             "package example_test\n",
+			"internal/example/session_review2_test.go":       "package example_test\n",
+			"internal/example/edge_fixes3_test.go":           "package example_test\n",
+			"internal/example/behaviour_test.go": `package example_test
+
+import "testing"
+
+func TestReviewFixesSession(t *testing.T) {}
+func TestAdversarialReviewRegression(t *testing.T) {}
+func TestFixesEdgeCase(t *testing.T) {}
+func TestHTTP2Review(t *testing.T) {}
+func TestPRFixes(t *testing.T) {}
+func TestReview2Session(t *testing.T) {}
+func TestFixes2EdgeCase(t *testing.T) {}
+func TestSubtestStandaloneCases(t *testing.T) {
+	t.Run("session_review_fixes", func(t *testing.T) {})
+	t.Run("adversarial_review", func(t *testing.T) {})
+	t.Run("pr_fixes", func(t *testing.T) {})
+}
+`,
+			"baseline.txt": "",
+		})
+		baseline := filepath.Join(dir, "baseline.txt")
+
+		violations, stale, err := checkReviewRoundNames(dir, baseline)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(stale) != 0 {
+			t.Fatalf("expected no stale entries, got %v", stale)
+		}
+
+		expected := []string{
+			"internal/example/sessions_review_fixes_test.go:",
+			"internal/example/foo_review_test.go:",
+			"internal/example/bar_fixes_test.go:",
+			"internal/example/session_review2_test.go:",
+			"internal/example/edge_fixes3_test.go:",
+			"TestReviewFixesSession",
+			"TestAdversarialReviewRegression",
+			"TestFixesEdgeCase",
+			"TestHTTP2Review",
+			"TestPRFixes",
+			"TestReview2Session",
+			"TestFixes2EdgeCase",
+			"session_review_fixes",
+			"adversarial_review",
+			"pr_fixes",
+		}
+		joined := strings.Join(violations, "\n")
+		for _, want := range expected {
+			if !strings.Contains(joined, want) {
+				t.Errorf("expected violation mentioning %q, got:\n%s", want, joined)
+			}
+		}
+		if len(violations) != len(expected) {
+			t.Fatalf("expected %d violations, got %d:\n%s", len(expected), len(violations), joined)
+		}
+		for _, msg := range violations {
+			if !strings.Contains(msg, "add the case as a table row in <topic>_test.go and name the test after the behaviour") {
+				t.Errorf("violation missing rename guidance: %s", msg)
+			}
+		}
+	})
+
+	t.Run("accepts compound superstring words containing marker substrings", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		writeFixtureTree(t, dir, map[string]string{
+			"internal/example/preview_test.go":   "package example_test\n",
+			"internal/example/overview_test.go":  "package example_test\n",
+			"internal/example/interview_test.go": "package example_test\n",
+			"internal/example/prefixes_test.go":  "package example_test\n",
+			"internal/example/suffixes_test.go":  "package example_test\n",
+			"internal/example/fixtures_test.go":  "package example_test\n",
+			"internal/example/superstrings_test.go": `package example_test
+
+import "testing"
+
+func TestPrefixMatching(t *testing.T) {}
+func TestPreviewRender(t *testing.T) {}
+func TestFixtureLoader(t *testing.T) {}
+func TestPrefixesAndSuffixes(t *testing.T) {}
+func TestOverviewSummary(t *testing.T) {}
+func TestInterviewPrompt(t *testing.T) {}
+func TestPreview2Render(t *testing.T) {}
+func TestPrefixes2Match(t *testing.T) {}
+func TestRoundtripLoopbackBackgroundWorkaroundSurround(t *testing.T) {
+	t.Run("preview_render", func(t *testing.T) {})
+	t.Run("prefixes_and_suffixes", func(t *testing.T) {})
+	t.Run("fixtures_roundtrip_loopback", func(t *testing.T) {})
+}
+`,
+			"baseline.txt": "",
+		})
+		baseline := filepath.Join(dir, "baseline.txt")
+
+		violations, stale, err := checkReviewRoundNames(dir, baseline)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(violations) != 0 {
+			t.Fatalf("expected no violations, got:\n%s", strings.Join(violations, "\n"))
+		}
+		if len(stale) != 0 {
+			t.Fatalf("expected no stale entries, got %v", stale)
+		}
+	})
+
+	t.Run("accepts documented domain bigrams and behavioural migration assertions", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		writeFixtureTree(t, dir, map[string]string{
+			"internal/example/review_required_test.go": "package example_test\n",
+			"internal/example/pqc_review_test.go":      "package example_test\n",
+			"internal/example/domain_bigrams_test.go": `package example_test
+
+import "testing"
+
+func TestStepReviewRequired(t *testing.T) {
+	t.Run("malformed_base_policy_repair_stays_review_required_with_manual_merge_guidance", func(t *testing.T) {})
+}
+func TestPQCReviewSkill(t *testing.T) {
+	t.Run("pqc-review", func(t *testing.T) {})
+}
+func TestMigrateLegitimateFixesPassAcrossRuleClasses(t *testing.T) {}
+func TestMigratePolicyAllowedSSHHostKeyFixes(t *testing.T) {}
+func TestVerifyRemediationFixesRSAKey(t *testing.T) {
+	t.Run("legitimate_fixes_pass", func(t *testing.T) {})
+}
+`,
+			"internal/example/pqc_review_fixes_test.go": "package example_test\n",
+			"internal/example/bar_fixes_test.go":        "package example_test\n",
+			"internal/example/process_cases_test.go": `package example_test
+
+import "testing"
+
+func TestFixesBar(t *testing.T) {}
+func TestPostReviewCleanup(t *testing.T) {}
+func TestPRReviewGate(t *testing.T) {}
+func TestReview1Sweep(t *testing.T) {}
+func TestMigrateFixes2Sweep(t *testing.T) {}
+func TestProcessSubtests(t *testing.T) {
+	t.Run("review_fixes", func(t *testing.T) {})
+	t.Run("review_fix", func(t *testing.T) {})
+	t.Run("review_loop", func(t *testing.T) {})
+	t.Run("review_round", func(t *testing.T) {})
+	t.Run("review_finding", func(t *testing.T) {})
+	t.Run("post_review", func(t *testing.T) {})
+	t.Run("pr_review", func(t *testing.T) {})
+	t.Run("pr_fixes", func(t *testing.T) {})
+	t.Run("fixes_edge_case", func(t *testing.T) {})
+}
+`,
+			"baseline.txt": "",
+		})
+		baseline := filepath.Join(dir, "baseline.txt")
+
+		violations, stale, err := checkReviewRoundNames(dir, baseline)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(stale) != 0 {
+			t.Fatalf("expected no stale entries, got %v", stale)
+		}
+
+		expected := []string{
+			"internal/example/pqc_review_fixes_test.go:",
+			"internal/example/bar_fixes_test.go:",
+			"TestFixesBar",
+			"TestPostReviewCleanup",
+			"TestPRReviewGate",
+			"TestReview1Sweep",
+			"TestMigrateFixes2Sweep",
+			`"review_fixes"`,
+			`"review_fix"`,
+			`"review_loop"`,
+			`"review_round"`,
+			`"review_finding"`,
+			`"post_review"`,
+			`"pr_review"`,
+			`"pr_fixes"`,
+			`"fixes_edge_case"`,
+		}
+		joined := strings.Join(violations, "\n")
+		for _, want := range expected {
+			if !strings.Contains(joined, want) {
+				t.Errorf("expected violation mentioning %q, got:\n%s", want, joined)
+			}
+		}
+		if len(violations) != len(expected) {
+			t.Fatalf("expected %d violations, got %d:\n%s", len(expected), len(violations), joined)
+		}
+	})
+
+	t.Run("rejects concatenated and uppercase suffix evasions while accepting safe prefixes", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		writeFixtureTree(t, dir, map[string]string{
+			"internal/example/reviewfixes_test.go":         "package example_test\n",
+			"internal/example/sessionsreviewfixes_test.go": "package example_test\n",
+			"internal/example/hardeningreview2_test.go":    "package example_test\n",
+			"internal/example/edgefixes3_test.go":          "package example_test\n",
+			"internal/example/preview2_test.go":            "package example_test\n",
+			"internal/example/prefixes2_test.go":           "package example_test\n",
+			"internal/example/suffixes2_test.go":           "package example_test\n",
+			"internal/example/evasions_test.go": `package example_test
+
+import "testing"
+
+func TestPRREVIEW(t *testing.T) {}
+func TestPRREVIEW_2(t *testing.T) {}
+func TestPRFIXES(t *testing.T) {}
+func TestPRFIXES2(t *testing.T) {}
+func TestPreview2Render(t *testing.T) {}
+func TestPrefixes2Match(t *testing.T) {}
+func TestSuffixes2Trim(t *testing.T) {}
+func TestInfixesAndAffixes(t *testing.T) {}
+func TestPostfixesParse(t *testing.T) {}
+func TestConcatSubtests(t *testing.T) {
+	t.Run("reviewfixes", func(t *testing.T) {})
+	t.Run("preview2", func(t *testing.T) {})
+	t.Run("prefixes2", func(t *testing.T) {})
+	t.Run("suffixes2", func(t *testing.T) {})
+}
+`,
+			"baseline.txt": "",
+		})
+		baseline := filepath.Join(dir, "baseline.txt")
+
+		violations, stale, err := checkReviewRoundNames(dir, baseline)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(stale) != 0 {
+			t.Fatalf("expected no stale entries, got %v", stale)
+		}
+
+		expected := []string{
+			"internal/example/reviewfixes_test.go:",
+			"internal/example/sessionsreviewfixes_test.go:",
+			"internal/example/hardeningreview2_test.go:",
+			"internal/example/edgefixes3_test.go:",
+			"TestPRREVIEW ",
+			"TestPRREVIEW_2 ",
+			"TestPRFIXES ",
+			"TestPRFIXES2 ",
+			`"reviewfixes"`,
+		}
+		joined := strings.Join(violations, "\n")
+		for _, want := range expected {
+			if !strings.Contains(joined, want) {
+				t.Errorf("expected violation mentioning %q, got:\n%s", want, joined)
+			}
+		}
+		if len(violations) != len(expected) {
+			t.Fatalf("expected %d violations, got %d:\n%s", len(expected), len(violations), joined)
+		}
+	})
+
+	t.Run("checks constant string concatenation in subtests and benchmark fuzz example declarations", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		writeFixtureTree(t, dir, map[string]string{
+			"internal/example/decls_and_concat_test.go": `package example_test
+
+import "testing"
+
+func BenchmarkReviewFixes(b *testing.B) {}
+func BenchmarkFixesEdgeCase(b *testing.B) {}
+func BenchmarkPreviewRender(b *testing.B) {}
+func FuzzReviewFixes(f *testing.F) {}
+func FuzzRound2(f *testing.F) {}
+func FuzzPrefixParsing(f *testing.F) {}
+func ExampleReviewFixes() {}
+func ExampleLoop4() {}
+func ExamplePQCReview() {}
+func TestConstConcatSubtests(t *testing.T) {
+	dynamicName := "case"
+	t.Run("review"+"_fixes", func(t *testing.T) {})
+	t.Run(("re"+"view")+"_loop", func(t *testing.T) {})
+	t.Run("review"+"_required", func(t *testing.T) {})
+	t.Run("valid_"+dynamicName, func(t *testing.T) {})
+}
+`,
+			"baseline.txt": "",
+		})
+		baseline := filepath.Join(dir, "baseline.txt")
+
+		violations, stale, err := checkReviewRoundNames(dir, baseline)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(stale) != 0 {
+			t.Fatalf("expected no stale entries, got %v", stale)
+		}
+
+		expected := []string{
+			"BenchmarkReviewFixes",
+			"BenchmarkFixesEdgeCase",
+			"FuzzReviewFixes",
+			"FuzzRound2",
+			"ExampleReviewFixes",
+			"ExampleLoop4",
+			`"review_fixes"`,
+			`"review_loop"`,
+		}
+		joined := strings.Join(violations, "\n")
+		for _, want := range expected {
+			if !strings.Contains(joined, want) {
+				t.Errorf("expected violation mentioning %q, got:\n%s", want, joined)
+			}
+		}
+		if len(violations) != len(expected) {
+			t.Fatalf("expected %d violations, got %d:\n%s", len(expected), len(violations), joined)
+		}
+	})
+
 	t.Run("baseline headers and AGENTS.md do not claim tooling-enforced shrink-only", func(t *testing.T) {
 		t.Parallel()
 
@@ -554,12 +883,8 @@ func checkReviewRoundNames(root, baselinePath string) ([]string, []string, error
 				if !ok || sel.Sel.Name != "Run" {
 					return true
 				}
-				lit, ok := call.Args[0].(*ast.BasicLit)
-				if !ok || lit.Kind != token.STRING {
-					return true
-				}
-				subName, unquoteErr := strconv.Unquote(lit.Value)
-				if unquoteErr != nil {
+				subName, ok := evalConstStringExpr(call.Args[0])
+				if !ok {
 					return true
 				}
 				marker, bad := reviewRoundMarker(subName, false)
@@ -582,7 +907,7 @@ func checkReviewRoundNames(root, baselinePath string) ([]string, []string, error
 		for _, decl := range f.Decls {
 			switch d := decl.(type) {
 			case *ast.FuncDecl:
-				if d.Recv == nil && strings.HasPrefix(d.Name.Name, "Test") {
+				if d.Recv == nil && isGoTestDeclName(d.Name.Name) {
 					if marker, bad := reviewRoundMarker(d.Name.Name, false); bad {
 						key := "func:" + relPath + ":" + d.Name.Name
 						observed[key] = true
@@ -663,7 +988,7 @@ func loadReviewRoundBaseline(path string) (map[string]bool, error) {
 			}
 		case "func":
 			relPath, funcName, ok := strings.Cut(rest, ":")
-			if !ok || !isValidBaselineRelPath(relPath, true) || !strings.HasPrefix(funcName, "Test") || !token.IsIdentifier(funcName) {
+			if !ok || !isValidBaselineRelPath(relPath, true) || !isGoTestDeclName(funcName) || !token.IsIdentifier(funcName) {
 				return nil, fmt.Errorf("%s:%d: malformed func baseline entry %q", path, lineNo, line)
 			}
 		case "subtest":
@@ -700,6 +1025,9 @@ func reviewRoundMarker(name string, isFile bool) (string, bool) {
 	tokens := splitNameTokens(stem)
 	for i, tok := range tokens {
 		low := strings.ToLower(tok.text)
+		if marker, ok := standaloneReviewMarker(tokens, i, isFile); ok {
+			return marker, true
+		}
 		if kw, ok := reviewKeywordWithDigitsPrefix(low); ok {
 			if !tok.joinedPrev || i == 0 || !isSafeCamelCasePrefix(kw, strings.ToLower(tokens[i-1].text)) {
 				return tok.text, true
@@ -708,12 +1036,18 @@ func reviewRoundMarker(name string, isFile bool) (string, bool) {
 		if marker, ok := embeddedReviewMarker(tok.text); ok {
 			return marker, true
 		}
-		if kw, prefixEmpty, ok := trailingReviewKeyword(tok.text); ok && i+1 < len(tokens) {
-			nextRunes := []rune(tokens[i+1].text)
-			if len(nextRunes) > 0 && isASCIIDigitRune(nextRunes[0]) {
-				if !prefixEmpty || !tok.joinedPrev || i == 0 || !isSafeCamelCasePrefix(strings.ToLower(kw), strings.ToLower(tokens[i-1].text)) {
-					return kw + "_" + tokens[i+1].text, true
+		if kw, prefixEmpty, ok := trailingReviewKeyword(tok.text); ok {
+			lowKW := strings.ToLower(kw)
+			if i+1 < len(tokens) {
+				nextRunes := []rune(tokens[i+1].text)
+				if len(nextRunes) > 0 && isASCIIDigitRune(nextRunes[0]) {
+					if !prefixEmpty || !tok.joinedPrev || i == 0 || !isSafeCamelCasePrefix(lowKW, strings.ToLower(tokens[i-1].text)) {
+						return kw + "_" + tokens[i+1].text, true
+					}
 				}
+			}
+			if !prefixEmpty && standaloneReviewKeywords[lowKW] {
+				return kw, true
 			}
 		}
 		if marker, ok := findingIDMarker(tok.text); ok {
@@ -723,6 +1057,134 @@ func reviewRoundMarker(name string, isFile bool) (string, bool) {
 	return "", false
 }
 
+var standaloneReviewKeywords = map[string]bool{
+	"review": true,
+	"fixes":  true,
+}
+
+var reviewProcessFollowers = map[string]bool{
+	"blocking": true,
+	"finding":  true,
+	"findings": true,
+	"fix":      true,
+	"fixes":    true,
+	"loop":     true,
+	"nit":      true,
+	"nits":     true,
+	"round":    true,
+}
+
+var reviewFixesQualifiers = map[string]bool{
+	"adversarial": true,
+	"audit":       true,
+	"blocking":    true,
+	"finding":     true,
+	"findings":    true,
+	"followup":    true,
+	"loop":        true,
+	"nit":         true,
+	"nits":        true,
+	"post":        true,
+	"pr":          true,
+	"review":      true,
+	"round":       true,
+}
+
+func standaloneReviewMarker(tokens []nameToken, i int, isFile bool) (string, bool) {
+	switch strings.ToLower(tokens[i].text) {
+	case "review":
+		if isAllowedReviewDomainBigram(tokens, i) {
+			return "", false
+		}
+		return tokens[i].text, true
+	case "fixes":
+		if isReviewProcessFixesToken(tokens, i, isFile) {
+			return tokens[i].text, true
+		}
+		return "", false
+	default:
+		return "", false
+	}
+}
+
+func isAllowedReviewDomainBigram(tokens []nameToken, i int) bool {
+	if i+1 < len(tokens) && strings.ToLower(tokens[i+1].text) == "required" {
+		return true
+	}
+	if i > 0 && strings.ToLower(tokens[i-1].text) == "pqc" {
+		if i+1 < len(tokens) && reviewProcessFollowers[strings.ToLower(tokens[i+1].text)] {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+func isReviewProcessFixesToken(tokens []nameToken, i int, isFile bool) bool {
+	if isFile {
+		return true
+	}
+	if i == 0 || (i == 1 && isGoTestDeclToken(tokens[0].text)) {
+		return true
+	}
+	if i > 0 && reviewFixesQualifiers[strings.ToLower(tokens[i-1].text)] {
+		return true
+	}
+	if i+1 < len(tokens) && reviewFixesQualifiers[strings.ToLower(tokens[i+1].text)] {
+		return true
+	}
+	return false
+}
+
+func isGoTestDeclName(name string) bool {
+	for _, prefix := range []string{"Test", "Benchmark", "Fuzz", "Example"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isGoTestDeclToken(tok string) bool {
+	switch tok {
+	case "Test", "Benchmark", "Fuzz", "Example":
+		return true
+	default:
+		return false
+	}
+}
+
+func evalConstStringExpr(expr ast.Expr) (string, bool) {
+	switch e := expr.(type) {
+	case *ast.BasicLit:
+		if e.Kind != token.STRING {
+			return "", false
+		}
+		s, err := strconv.Unquote(e.Value)
+		if err != nil {
+			return "", false
+		}
+		return s, true
+	case *ast.ParenExpr:
+		return evalConstStringExpr(e.X)
+	case *ast.BinaryExpr:
+		if e.Op != token.ADD {
+			return "", false
+		}
+		left, ok := evalConstStringExpr(e.X)
+		if !ok {
+			return "", false
+		}
+		right, ok := evalConstStringExpr(e.Y)
+		if !ok {
+			return "", false
+		}
+		return left + right, true
+	default:
+		return "", false
+	}
+}
+
 var reviewKeywords = [][]rune{
 	[]rune("loop"),
 	[]rune("round"),
@@ -730,6 +1192,8 @@ var reviewKeywords = [][]rune{
 	[]rune("nit"),
 	[]rune("blocking"),
 	[]rune("finding"),
+	[]rune("review"),
+	[]rune("fixes"),
 }
 
 func trailingReviewKeyword(tok string) (string, bool, bool) {
@@ -840,6 +1304,13 @@ func isSafeKeywordPrefix(kw, prefix string) bool {
 		}
 	case "blocking", "finding":
 		return isSafeCamelCasePrefix(kw, prefix)
+	case "review":
+		return prefix == "p"
+	case "fixes":
+		switch prefix {
+		case "pre", "suf", "in", "post", "af":
+			return true
+		}
 	}
 	return false
 }
@@ -894,7 +1365,7 @@ func splitNameTokens(s string) []nameToken {
 }
 
 func reviewKeywordWithDigitsPrefix(low string) (string, bool) {
-	for _, prefix := range []string{"loop", "round", "nits", "nit", "blocking", "finding"} {
+	for _, prefix := range []string{"loop", "round", "nits", "nit", "blocking", "finding", "review", "fixes"} {
 		if strings.HasPrefix(low, prefix) && len(low) > len(prefix) && isASCIIDigitRune(rune(low[len(prefix)])) {
 			return prefix, true
 		}
