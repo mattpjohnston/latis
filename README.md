@@ -189,7 +189,7 @@ Run `./scripts/verify --fast` during iteration or `./scripts/verify` for the ful
 ./scripts/verify
 ```
 
-`./scripts/verify` checks `gofmt`, `go mod verify`, `go mod tidy -diff`, `go vet`, `golangci-lint` (v2.16.0, configured in `.golangci.yml`), `go test -race -count=1 ./...`, Z3 formal proofs (`./scripts/verify-formal`, 45 named obligations; optional locally unless `LATIS_REQUIRE_Z3=1` and required in CI), security-invariant mutation testing (`./scripts/mutate`, 65 mutants), reproducible `CGO_ENABLED=0` static binary SHA-256 verification, `latis verify --loopback`, and `latis scan . --json=false --fail-on-error`. Bounded fuzzing (`./scripts/fuzz`, 15 fuzz targets) runs in CI on `main` and in scheduled sweeps.
+`./scripts/verify` checks `gofmt`, `go mod verify`, `go mod tidy -diff`, `go vet`, `golangci-lint` (v2.16.0, configured in `.golangci.yml`), `go test -race -count=1 ./...`, Z3 formal proofs (`./scripts/verify-formal`, 47 named obligations; optional locally unless `LATIS_REQUIRE_Z3=1` and required in CI), security-invariant mutation testing (`./scripts/mutate`, 68 mutants), reproducible `CGO_ENABLED=0` static binary SHA-256 verification, `latis verify --loopback`, and `latis scan . --json=false --fail-on-error`. Bounded fuzzing (`./scripts/fuzz`, 16 fuzz targets) runs on demand via `.github/workflows/deep-verify.yml` (`workflow_dispatch`).
 
 ### Gate 3
 

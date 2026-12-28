@@ -1013,7 +1013,7 @@ func runProofRust(ctx context.Context, mode rustproof.Mode, args []string) (int,
 	defaultObID := rustproof.DefaultVerusObligationID
 	listFlag := "entries"
 	listUsage := "[--entries <csv>]"
-	listDesc := "optional comma-separated repository-relative .rs entry files"
+	listDesc := "optional comma-separated .rs entry files relative to the Verus crate directory"
 	if mode == rustproof.ModeKani {
 		defaultObID = rustproof.DefaultKaniObligationID
 		listFlag = "harnesses"

@@ -4044,10 +4044,11 @@
 (pop)
 
 ; ---------------------------------------------------------------------------
-; Proof 9e: Verus and Kani (rustproof) receipt obligation binding soundness
+; Proof 9e: Verus and Kani (rustproof) receipt obligation binding (model-level)
 ; ---------------------------------------------------------------------------
-; Models internal/receipt/verify.go:obligationMatchesBuiltinBinding and
-; EvaluateAcceptance for verus.*, kani.*, and rustproof.* obligations:
+; Model-level receipt-binding invariant (consistent with Proofs 9c and 9d; not
+; an equivalence proof derived directly from the Go replay implementation) for
+; verus.*, kani.*, and rustproof.* obligations:
 ;   - rustproof.* cannot be accepted as a proven obligation (anti-drift only),
 ;   - verus.* / kani.* require matching ProofConfig dir (has_dir), matching
 ;     engine/scope (engine_ok, scope_ok), method working_dir_command (method_ok),

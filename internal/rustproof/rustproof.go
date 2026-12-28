@@ -115,6 +115,7 @@ type TrustHole struct {
 // ParsedFile holds extracted Verus declarations, Kani harnesses, and static trust holes for one .rs file.
 type ParsedFile struct {
 	RelPath       string        `json:"rel_path"`
+	HasMainFn     bool          `json:"has_main_fn,omitempty"`
 	HasVerusMacro bool          `json:"has_verus_macro,omitempty"`
 	HasKaniItems  bool          `json:"has_kani_items,omitempty"`
 	VerusDecls    []VerusDecl   `json:"verus_decls,omitempty"`

@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -481,19 +482,143 @@ func TestVerifyProjectMissingCheckerAndExec(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
+				var gotArgs []string
 				res := rustproof.VerifyProject(t.Context(), rustproof.Options{
-					Mode:       rustproof.ModeVerus,
-					ProjectDir: verusDir,
-					LookPath:   func(string) (string, error) { return "/bin/verus", nil },
-					ExecCmd: func(context.Context, string, string, ...string) (string, error) {
+					Mode:         rustproof.ModeVerus,
+					ProjectDir:   verusDir,
+					LatisVersion: "0.4.0-rc.1",
+					LookPath:     func(string) (string, error) { return "/bin/verus", nil },
+					ExecCmd: func(_ context.Context, _ string, _ string, args ...string) (string, error) {
+						gotArgs = slices.Clone(args)
 						return tc.out, tc.runErr
 					},
 				})
+				if !slices.Equal(gotArgs, []string{"--crate-type=lib", "src/lib.rs"}) {
+					t.Fatalf("verus case %s: got args %v, want [--crate-type=lib src/lib.rs]", tc.name, gotArgs)
+				}
+				if res.Obligation.Engine.Version != "" {
+					t.Fatalf("verus case %s: expected empty Engine.Version, got %q", tc.name, res.Obligation.Engine.Version)
+				}
 				if res.Outcome != tc.wantOutcome || res.ReasonCode != tc.wantReason || res.Obligation.Evidence.Kind != tc.wantEv || res.VerifiedCount != tc.wantCount {
 					t.Fatalf("verus case %s: got outcome=%s reason=%s ev=%s count=%d summary=%s",
 						tc.name, res.Outcome, res.ReasonCode, res.Obligation.Evidence.Kind, res.VerifiedCount, res.Summary)
 				}
 			})
+		}
+	})
+
+	t.Run("verus_main_fn_omits_crate_type_lib", func(t *testing.T) {
+		t.Parallel()
+		mainDir := t.TempDir()
+		writeRustFile(t, mainDir, "src/main.rs", "verus! { pub exec fn main() {} pub proof fn ok(x: int) requires x >= 0 ensures x >= 0 {} }\n")
+		var gotArgs []string
+		res := rustproof.VerifyProject(t.Context(), rustproof.Options{
+			Mode:       rustproof.ModeVerus,
+			ProjectDir: mainDir,
+			LookPath:   func(string) (string, error) { return "/bin/verus", nil },
+			ExecCmd: func(_ context.Context, _ string, _ string, args ...string) (string, error) {
+				gotArgs = slices.Clone(args)
+				return "verification results:: 2 verified, 0 errors\n", nil
+			},
+		})
+		if res.Outcome != model.OutcomeProven {
+			t.Fatalf("expected proven, got %+v", res)
+		}
+		if !slices.Equal(gotArgs, []string{"src/main.rs"}) {
+			t.Fatalf("expected [src/main.rs] when fn main() exists, got %v", gotArgs)
+		}
+	})
+
+	t.Run("kani_binary_selection_and_exact_qualified_harnesses", func(t *testing.T) {
+		t.Parallel()
+		// With Cargo.toml: must select cargo-kani (and fail closed if only kani is available).
+		onlyKani := func(bin string) (string, error) {
+			if bin == "kani" {
+				return "/bin/kani", nil
+			}
+			return "", exec.ErrNotFound
+		}
+		missingCargoKani := rustproof.VerifyProject(t.Context(), rustproof.Options{
+			Mode:       rustproof.ModeKani,
+			ProjectDir: kaniDir,
+			LookPath:   onlyKani,
+		})
+		if missingCargoKani.Outcome != model.OutcomeUnknown || missingCargoKani.ReasonCode != model.ReasonCheckerUnavailable {
+			t.Fatalf("expected checker_unavailable when Cargo.toml lacks cargo-kani, got %+v", missingCargoKani)
+		}
+
+		// Without Cargo.toml: must select standalone kani even when cargo-kani exists on PATH, and pass the source file.
+		standaloneDir := t.TempDir()
+		writeRustFile(t, standaloneDir, "src/lib.rs", "#[kani::proof]\nfn check_ok() { kani::assert(1 == 1, \"ok\"); }\n")
+		var standaloneExe string
+		var standaloneArgs []string
+		bothBins := func(bin string) (string, error) {
+			switch bin {
+			case "cargo-kani":
+				return "/bin/cargo-kani", nil
+			case "kani":
+				return "/bin/kani", nil
+			default:
+				return "", exec.ErrNotFound
+			}
+		}
+		standaloneRes := rustproof.VerifyProject(t.Context(), rustproof.Options{
+			Mode:         rustproof.ModeKani,
+			ProjectDir:   standaloneDir,
+			LatisVersion: "0.4.0-rc.1",
+			LookPath:     bothBins,
+			ExecCmd: func(_ context.Context, _ string, exe string, args ...string) (string, error) {
+				standaloneExe = exe
+				standaloneArgs = slices.Clone(args)
+				return "VERIFICATION:- SUCCESSFUL\n", nil
+			},
+		})
+		if standaloneRes.Outcome != model.OutcomeProven || standaloneExe != "/bin/kani" ||
+			!slices.Equal(standaloneArgs, []string{"src/lib.rs", "--harness", "check_ok"}) ||
+			standaloneRes.Obligation.Engine.Version != "" {
+			t.Fatalf("unexpected standalone kani run: exe=%q args=%v res=%+v", standaloneExe, standaloneArgs, standaloneRes)
+		}
+
+		// Two modules both defining check_add: invoke qualified FullName with --exact once each, VerifiedCount == 2.
+		dupDir := t.TempDir()
+		writeRustFile(t, dupDir, "Cargo.toml", "[package]\nname = \"dup\"\nversion = \"0.1.0\"\n")
+		writeRustFile(t, dupDir, "src/lib.rs", "mod mod_a { #[kani::proof] fn check_add() { assert!(1 + 1 == 2); } }\nmod mod_b { #[kani::proof] fn check_add() { assert!(2 + 2 == 4); } }\n")
+		var calls [][]string
+		dupRes := rustproof.VerifyProject(t.Context(), rustproof.Options{
+			Mode:       rustproof.ModeKani,
+			ProjectDir: dupDir,
+			LookPath:   bothBins,
+			ExecCmd: func(_ context.Context, _ string, exe string, args ...string) (string, error) {
+				if exe != "/bin/cargo-kani" {
+					t.Fatalf("expected cargo-kani for Cargo.toml crate, got %q", exe)
+				}
+				calls = append(calls, slices.Clone(args))
+				return "VERIFICATION:- SUCCESSFUL\nComplete - 1 successfully verified harnesses, 0 failures, 1 total.\n", nil
+			},
+		})
+		if dupRes.Outcome != model.OutcomeProven || dupRes.VerifiedCount != 2 || len(calls) != 2 {
+			t.Fatalf("expected 2 verified qualified harnesses, got count=%d calls=%v res=%+v", dupRes.VerifiedCount, calls, dupRes)
+		}
+		if !slices.Equal(calls[0], []string{"--harness", "mod_a::check_add", "--exact"}) ||
+			!slices.Equal(calls[1], []string{"--harness", "mod_b::check_add", "--exact"}) {
+			t.Fatalf("unexpected qualified kani args: %v", calls)
+		}
+	})
+
+	t.Run("verus_distinct_trait_impls_do_not_shadow", func(t *testing.T) {
+		t.Parallel()
+		baseSrc := "verus! {\nstruct Foo {}\nimpl TraitA for Foo {\n    proof fn lemma(&self) ensures 1 == 1 {}\n}\n}\n"
+		headSrc := baseSrc + "verus! {\nimpl TraitB for Foo {\n    proof fn lemma(&self) ensures 2 == 2 {}\n}\n}\n"
+		baseParsed, err := rustproof.ParseFile("src/lib.rs", []byte(baseSrc))
+		if err != nil {
+			t.Fatalf("ParseFile base: %v", err)
+		}
+		headParsed, err := rustproof.ParseFile("src/lib.rs", []byte(headSrc))
+		if err != nil {
+			t.Fatalf("ParseFile head: %v", err)
+		}
+		if drift := rustproof.CompareSpecs(rustproof.ModeVerus, []rustproof.ParsedFile{baseParsed}, []rustproof.ParsedFile{headParsed}); len(drift) != 0 {
+			t.Fatalf("expected distinct trait impls not to cause duplicate_shadow, got %+v", drift)
 		}
 	})
 
@@ -560,10 +685,14 @@ func TestVerifyProjectMissingCheckerAndExec(t *testing.T) {
 	t.Run("render_text_and_digest", func(t *testing.T) {
 		t.Parallel()
 		res := rustproof.VerifyProject(t.Context(), rustproof.Options{
-			Mode:       rustproof.ModeVerus,
-			ProjectDir: verusDir,
-			NoExec:     true,
+			Mode:         rustproof.ModeVerus,
+			ProjectDir:   verusDir,
+			LatisVersion: "0.4.0-rc.1",
+			NoExec:       true,
 		})
+		if res.Obligation.Engine.Version != "" {
+			t.Fatalf("expected empty Engine.Version, got %q", res.Obligation.Engine.Version)
+		}
 		txt := rustproof.RenderText(res)
 		if !strings.Contains(txt, "Verus Gate: UNKNOWN") || !strings.Contains(txt, string(model.ReasonExecDisabled)) {
 			t.Fatalf("unexpected RenderText output:\n%s", txt)

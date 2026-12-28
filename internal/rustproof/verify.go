@@ -148,8 +148,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 			ReasonCode:      reason,
 			Scope:           scope,
 			Engine: receipt.ObligationEngine{
-				Name:    engineName,
-				Version: strings.TrimSpace(opts.LatisVersion),
+				Name: engineName,
 			},
 			Coverage: receipt.ObligationCoverage{
 				CompleteForScope: complete,
@@ -296,8 +295,9 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 			len(headCrate.files), itemsChecked, 0, nil, nil, nil, "", false, []string{"exec_disabled"}, digest)
 	}
 
-	// Step 5: Locate external verifier binary.
-	exePath, useStandaloneKani, lookErr := resolveCheckerBinary(mode, lookPath)
+	// Step 5: Locate external verifier binary matching project layout (Cargo.toml vs standalone).
+	hasCargo := headCrate.hasCargoTOML()
+	exePath, useStandaloneKani, lookErr := resolveCheckerBinary(mode, hasCargo, lookPath)
 	if lookErr != nil {
 		return buildResult(model.OutcomeUnknown, model.ReasonCheckerUnavailable, model.MethodWorkingDirCommand, model.EvidenceReplayableObligation,
 			lookErr.Error(), len(headCrate.files), itemsChecked, 0, nil, nil, nil, "", false, []string{engineName + "_unavailable"}, digest)
@@ -324,7 +324,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 	var combined strings.Builder
 	totalVerified := 0
 	for _, inv := range invocations {
-		args := inv.args(mode, headCrate.hasCargoTOML(), useStandaloneKani)
+		args := inv.args(mode, useStandaloneKani)
 		out, runErr := execCmd(runCtx, snapDir, exePath, args...)
 		if strings.TrimSpace(out) != "" {
 			if combined.Len() > 0 {
@@ -385,21 +385,30 @@ func pluralizeItem(mode Mode, n int) string {
 }
 
 type checkerInvocation struct {
-	target  string
-	relFile string
+	target    string
+	relFile   string
+	hasMainFn bool
 }
 
-func (iv checkerInvocation) args(mode Mode, hasCargoTOML, standaloneKani bool) []string {
+func (iv checkerInvocation) args(mode Mode, standaloneKani bool) []string {
 	if mode == ModeVerus {
+		if !iv.hasMainFn {
+			return []string{"--crate-type=lib", filepath.FromSlash(iv.relFile)}
+		}
 		return []string{filepath.FromSlash(iv.relFile)}
 	}
-	if standaloneKani && !hasCargoTOML && iv.relFile != "" {
-		return []string{filepath.FromSlash(iv.relFile), "--harness", iv.target}
+	args := make([]string, 0, 4)
+	if standaloneKani && iv.relFile != "" {
+		args = append(args, filepath.FromSlash(iv.relFile))
 	}
-	return []string{"--harness", iv.target}
+	args = append(args, "--harness", iv.target)
+	if strings.Contains(iv.target, "::") {
+		args = append(args, "--exact")
+	}
+	return args
 }
 
-func resolveCheckerBinary(mode Mode, lookPath func(string) (string, error)) (exePath string, standaloneKani bool, err error) {
+func resolveCheckerBinary(mode Mode, hasCargoTOML bool, lookPath func(string) (string, error)) (exePath string, standaloneKani bool, err error) {
 	if mode == ModeVerus {
 		p, lErr := lookPath("verus")
 		if lErr != nil || strings.TrimSpace(p) == "" {
@@ -407,45 +416,49 @@ func resolveCheckerBinary(mode Mode, lookPath func(string) (string, error)) (exe
 		}
 		return p, false, nil
 	}
-	if p, lErr := lookPath("cargo-kani"); lErr == nil && strings.TrimSpace(p) != "" {
-		return p, false, nil
+	if hasCargoTOML {
+		if p, lErr := lookPath("cargo-kani"); lErr == nil && strings.TrimSpace(p) != "" {
+			return p, false, nil
+		}
+		return "", false, errors.New("cargo-kani executable not found in PATH for Cargo.toml project")
 	}
 	if p, lErr := lookPath("kani"); lErr == nil && strings.TrimSpace(p) != "" {
 		return p, true, nil
 	}
-	return "", false, errors.New("cargo-kani or kani executable not found in PATH")
+	return "", false, errors.New("standalone kani executable not found in PATH")
 }
 
 func planInvocations(mode Mode, crate loadedCrate, entries, harnesses []string) ([]checkerInvocation, error) {
-	presentFiles := make(map[string]bool, len(crate.files))
+	presentFiles := make(map[string]ParsedFile, len(crate.files))
 	for _, f := range crate.files {
-		presentFiles[f.relPath] = true
+		presentFiles[f.relPath] = f.parsed
 	}
 
 	if mode == ModeVerus {
 		if len(entries) > 0 {
 			out := make([]checkerInvocation, 0, len(entries))
 			for _, e := range entries {
-				if !presentFiles[e] {
+				pf, ok := presentFiles[e]
+				if !ok {
 					return nil, fmt.Errorf("requested verus entry %q not found in project", e)
 				}
-				out = append(out, checkerInvocation{target: e, relFile: e})
+				out = append(out, checkerInvocation{target: e, relFile: e, hasMainFn: pf.HasMainFn})
 			}
 			return out, nil
 		}
 		if len(crate.files) == 1 {
-			rel := crate.files[0].relPath
-			return []checkerInvocation{{target: rel, relFile: rel}}, nil
+			f := crate.files[0]
+			return []checkerInvocation{{target: f.relPath, relFile: f.relPath, hasMainFn: f.parsed.HasMainFn}}, nil
 		}
 		for _, candidate := range []string{"src/lib.rs", "src/main.rs", "lib.rs", "main.rs"} {
-			if presentFiles[candidate] {
-				return []checkerInvocation{{target: candidate, relFile: candidate}}, nil
+			if pf, ok := presentFiles[candidate]; ok {
+				return []checkerInvocation{{target: candidate, relFile: candidate, hasMainFn: pf.HasMainFn}}, nil
 			}
 		}
 		return nil, errors.New("multiple .rs files found; specify --verus-entries explicitly")
 	}
 
-	// Kani mode: resolve requested or discovered #[kani::proof] harnesses.
+	// Kani mode: resolve requested or discovered #[kani::proof] harnesses by FullName.
 	harnessFiles := make(map[string]string)
 	harnessShort := make(map[string][]KaniHarness)
 	for _, pf := range crate.parsed {
@@ -457,13 +470,21 @@ func planInvocations(mode Mode, crate loadedCrate, entries, harnesses []string) 
 
 	if len(harnesses) > 0 {
 		out := make([]checkerInvocation, 0, len(harnesses))
+		seen := make(map[string]bool, len(harnesses))
 		for _, req := range harnesses {
 			if file, ok := harnessFiles[req]; ok {
-				out = append(out, checkerInvocation{target: req, relFile: file})
+				if !seen[req] {
+					seen[req] = true
+					out = append(out, checkerInvocation{target: req, relFile: file})
+				}
 				continue
 			}
 			if !strings.Contains(req, "::") && len(harnessShort[req]) == 1 {
-				out = append(out, checkerInvocation{target: harnessShort[req][0].Name, relFile: harnessShort[req][0].File})
+				full := harnessShort[req][0].FullName
+				if !seen[full] {
+					seen[full] = true
+					out = append(out, checkerInvocation{target: full, relFile: harnessShort[req][0].File})
+				}
 				continue
 			}
 			if !strings.Contains(req, "::") && len(harnessShort[req]) > 1 {
@@ -474,10 +495,15 @@ func planInvocations(mode Mode, crate loadedCrate, entries, harnesses []string) 
 		return out, nil
 	}
 
+	seen := make(map[string]bool)
 	var out []checkerInvocation
 	for _, pf := range crate.parsed {
 		for _, h := range pf.KaniHarnesses {
-			out = append(out, checkerInvocation{target: h.Name, relFile: h.File})
+			if seen[h.FullName] {
+				continue
+			}
+			seen[h.FullName] = true
+			out = append(out, checkerInvocation{target: h.FullName, relFile: h.File})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {

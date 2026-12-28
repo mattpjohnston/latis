@@ -1384,7 +1384,7 @@ func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, 
 				}
 				cleanEntry, ok := cleanCommittedRepoRelPath(strings.TrimSpace(rawEntry))
 				if !ok || !strings.HasSuffix(cleanEntry, ".rs") {
-					return nil, fmt.Errorf("invalid --verus-entries item %q: must be a repository-relative .rs path", rawEntry)
+					return nil, fmt.Errorf("invalid --verus-entries item %q: must be a .rs path relative to --verus-dir", rawEntry)
 				}
 				entries = append(entries, cleanEntry)
 			}

@@ -898,6 +898,14 @@ func extractRustProofItems(relPath string, toks []rustTok) ParsedFile {
 				}
 			}
 
+			// Detect a root-level `fn main(...)` (ignoring mod/impl/trait/fn bodies) so Verus
+			// library files without a main entry point receive `--crate-type=lib`.
+			if t.kind == rtIdent && t.text == "fn" && currentScopeName() == "" &&
+				i+2 < len(toks) && toks[i+1].kind == rtIdent && toks[i+1].text == "main" &&
+				toks[i+2].kind == rtPunct && toks[i+2].text == "(" {
+				pf.HasMainFn = true
+			}
+
 			// Attempt to parse a function declaration (Verus spec/proof/exec fn or Kani harness).
 			if fnSpec, ok := tryParseFnDecl(toks, i, inVerus(), pendingAttrs); ok {
 				pendingAttrs = nil
@@ -940,6 +948,9 @@ func extractRustProofItems(relPath string, toks []rustTok) ParsedFile {
 					(inVerus() && (len(fnSpec.requires) > 0 || len(fnSpec.ensures) > 0 || len(fnSpec.invariants) > 0 || len(loopInvs) > 0 || len(fnSpec.recommends) > 0 || len(fnSpec.decreases) > 0))
 				if isTrackedVerus {
 					pf.HasVerusMacro = pf.HasVerusMacro || fnSpec.explicitVerus
+					if scopeName == "" && fnSpec.name == "main" {
+						pf.HasMainFn = true
+					}
 					vd := VerusDecl{
 						File:                relPath,
 						Line:                fnSpec.line,
@@ -1207,13 +1218,43 @@ func findScopeHeaderBrace(toks []rustTok, start int) (braceIdx int, label string
 }
 
 func extractScopeLabel(header []rustTok) string {
-	// Return the last identifier (e.g. Type in `impl Trait for Type`).
-	for i := len(header) - 1; i >= 0; i-- {
-		if header[i].kind == rtIdent && header[i].text != "for" {
-			return header[i].text
+	forIdx := -1
+	for i, t := range header {
+		if t.kind == rtIdent && t.text == "for" {
+			forIdx = i
+			break
 		}
 	}
-	return ""
+	if forIdx >= 0 {
+		traitName := compactPathLabel(header[:forIdx])
+		typeName := compactPathLabel(header[forIdx+1:])
+		if traitName != "" && typeName != "" {
+			return fmt.Sprintf("<%s for %s>", traitName, typeName)
+		}
+		if typeName != "" {
+			return typeName
+		}
+		return traitName
+	}
+	return compactPathLabel(header)
+}
+
+func compactPathLabel(toks []rustTok) string {
+	var parts []string
+	for i := 0; i < len(toks); i++ {
+		if toks[i].kind == rtIdent {
+			seg := toks[i].text
+			for i+2 < len(toks) && toks[i+1].kind == rtPunct && toks[i+1].text == "::" && toks[i+2].kind == rtIdent {
+				seg += "::" + toks[i+2].text
+				i += 2
+			}
+			parts = append(parts, seg)
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return parts[len(parts)-1]
 }
 
 type parsedFnSpec struct {

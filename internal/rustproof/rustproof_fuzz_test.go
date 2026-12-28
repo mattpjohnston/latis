@@ -2,6 +2,7 @@ package rustproof_test
 
 import (
 	"bytes"
+	"slices"
 	"testing"
 	"unicode/utf8"
 
@@ -35,10 +36,12 @@ func FuzzParseRustProofFile(f *testing.F) {
 		if drift := rustproof.CompareSpecs(rustproof.ModeKani, []rustproof.ParsedFile{parsed}, []rustproof.ParsedFile{parsed}); len(drift) != 0 {
 			t.Fatalf("Kani self-comparison drifted: %+v", drift)
 		}
-		h1 := rustproof.FilterTrustHoles([]rustproof.ParsedFile{parsed}, rustproof.ModeVerus)
-		h2 := rustproof.FilterTrustHoles([]rustproof.ParsedFile{parsed}, rustproof.ModeVerus)
-		if len(h1) != len(h2) {
-			t.Fatalf("non-deterministic FilterTrustHoles: %d vs %d", len(h1), len(h2))
+		for _, mode := range []rustproof.Mode{rustproof.ModeVerus, rustproof.ModeKani} {
+			h1 := rustproof.FilterTrustHoles([]rustproof.ParsedFile{parsed}, mode)
+			h2 := rustproof.FilterTrustHoles([]rustproof.ParsedFile{parsed}, mode)
+			if !slices.Equal(h1, h2) {
+				t.Fatalf("non-deterministic FilterTrustHoles(%s): %+v vs %+v", mode, h1, h2)
+			}
 		}
 	})
 }

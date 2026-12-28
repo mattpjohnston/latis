@@ -214,7 +214,7 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 	quintMaxSteps := fs.Int("quint-max-steps", 0, "optional maximum trace steps passed to quint verify (0 uses quint default)")
 	quintInductiveInv := fs.String("quint-inductive-invariant", "", "optional Quint inductive invariant name passed to quint verify")
 	verusDir := fs.String("verus-dir", "", "optional repository-relative Verus crate directory (use '.' for repo root)")
-	verusEntriesCSV := fs.String("verus-entries", "", "optional comma-separated repository-relative .rs entry files for Verus")
+	verusEntriesCSV := fs.String("verus-entries", "", "optional comma-separated .rs entry files relative to --verus-dir")
 	kaniDir := fs.String("kani-dir", "", "optional repository-relative Kani crate directory (use '.' for repo root)")
 	kaniHarnessesCSV := fs.String("kani-harnesses", "", "optional comma-separated Kani harness names to guard and verify")
 	sshdSemanticDiff := fs.Bool("sshd-semantic-diff", false, "evaluate sshd -T semantic non-regression (H ⊆ B) on changed sshd_config files")
