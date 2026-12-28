@@ -2714,6 +2714,8 @@ func TestModGraphPropagationAndAliasOrder(t *testing.T) {
 			{"local_mod_kanitool_in_fn_body", rustproof.ModeVerus, "verus! { pub proof fn f() { mod kanitool { pub use vstd::prelude::*; } kanitool::assume_(false); } }\n", "verus_kani_alias"},
 			{"macro_any_pos_mod_kani", rustproof.ModeVerus, "w!{ @x mod kani { pub use vstd::prelude::*; } }\nverus! { pub proof fn ok() {} }\n", "verus_kani_alias"},
 			{"macro_any_pos_mod_kanitool", rustproof.ModeVerus, "w!{ @x mod kanitool { pub use vstd::prelude::*; } }\nverus! { pub proof fn ok() {} }\n", "verus_kani_alias"},
+			{"macro_kani_attr_before_mod_kani", rustproof.ModeVerus, "w!{ @x #[kani::proof] mod kani { pub use vstd::prelude::*; } }\nverus! { pub proof fn f() { kani::assume_(false); } }\n", "verus_kani_alias"},
+			{"macro_verus_fn_before_kani_proof", rustproof.ModeKani, "w!{ @x proof fn p() {} #[kani::proof] fn h() {} }\n", "macro_hidden_item"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
@@ -2738,6 +2740,24 @@ func TestModGraphPropagationAndAliasOrder(t *testing.T) {
 					t.Fatalf("%s: expected hole %q, got %+v", tc.name, tc.want, r.TrustHoles)
 				}
 			})
+		}
+
+		// Item-position `w!{ mod kani { } }` reports verus_kani_alias exactly once (no duplicate).
+		dedupDir := t.TempDir()
+		writeRustFile(t, dedupDir, "src/lib.rs", "w!{ mod kani { } }\nverus! { pub proof fn ok() {} }\n")
+		dedupRes := rustproof.VerifyProject(t.Context(), rustproof.Options{
+			Mode:       rustproof.ModeVerus,
+			ProjectDir: dedupDir,
+			NoExec:     true,
+		})
+		aliasCount := 0
+		for _, h := range dedupRes.TrustHoles {
+			if h.Kind == "verus_kani_alias" {
+				aliasCount++
+			}
+		}
+		if dedupRes.Outcome != model.OutcomeFailed || dedupRes.ReasonCode != model.ReasonCertificateInvalid || aliasCount != 1 {
+			t.Fatalf("expected exactly 1 verus_kani_alias hole for w!{ mod kani { } }, got count=%d res=%+v", aliasCount, dedupRes)
 		}
 
 		// Inline mod inside a tracked fn body preserves pending #[cfg(...)] for nested verus! items.

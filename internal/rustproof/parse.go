@@ -2206,19 +2206,27 @@ func scanMacroBody(relPath, macroName string, line int, body []rustTok, macroDep
 		return
 	}
 	sub := extractRustProofItems(relPath, body, macroDepth+1)
+	seenVerusAlias := make(map[string]bool)
 	for _, h := range sub.TrustHoles {
+		if h.Kind == "verus_kani_alias" {
+			seenVerusAlias[fmt.Sprintf("%d:%s", h.Line, h.Token)] = true
+		}
 		recordHole(h.Line, h.Mode, h.Kind, h.Token, h.Detail)
 	}
-	if len(sub.ModDecls) > 0 {
+	recordedAnyMod := len(sub.ModDecls) > 0
+	if recordedAnyMod {
 		recordHole(line, "", "macro_hidden_item", macroName+"!",
 			fmt.Sprintf("non-verus macro %s! contains module link mod %s;", macroName, sub.ModDecls[0].Name))
 	}
-	if len(sub.KaniHarnesses) > 0 {
+	recordedKaniAttr := len(sub.KaniHarnesses) > 0
+	if recordedKaniAttr {
 		recordHole(line, ModeKani, "macro_hidden_item", macroName+"!",
 			fmt.Sprintf("non-verus macro %s! contains Kani harness %s", macroName, sub.KaniHarnesses[0].Name))
 	}
+	recordedVerusFn := false
 	for _, vd := range sub.VerusDecls {
 		if vd.Kind == VerusProofFn || vd.Kind == VerusSpecFn {
+			recordedVerusFn = true
 			recordHole(line, ModeVerus, "macro_hidden_item", macroName+"!",
 				fmt.Sprintf("non-verus macro %s! contains Verus %s %s", macroName, vd.Kind, vd.Name))
 			break
@@ -2231,36 +2239,41 @@ func scanMacroBody(relPath, macroName string, line int, body []rustTok, macroDep
 			i+2 < len(body) && body[i+1].kind == rtIdent &&
 			body[i+2].kind == rtPunct && (body[i+2].text == ";" || body[i+2].text == "{") {
 			if body[i+1].text == "kani" || body[i+1].text == "kanitool" {
-				recordHole(body[i].line, ModeVerus, "verus_kani_alias", "mod "+body[i+1].text,
-					fmt.Sprintf("non-verus macro %s! contains forbidden Verus module shadowing %s", macroName, body[i+1].text))
+				tok := "mod " + body[i+1].text
+				key := fmt.Sprintf("%d:%s", body[i].line, tok)
+				if !seenVerusAlias[key] {
+					seenVerusAlias[key] = true
+					recordHole(body[i].line, ModeVerus, "verus_kani_alias", tok,
+						fmt.Sprintf("non-verus macro %s! contains forbidden Verus module shadowing %s", macroName, body[i+1].text))
+				}
 			}
-			if body[i+2].text == ";" {
+			if !recordedAnyMod && body[i+2].text == ";" {
+				recordedAnyMod = true
 				recordHole(body[i].line, "", "macro_hidden_item", macroName+"!",
 					fmt.Sprintf("non-verus macro %s! contains module link mod %s;", macroName, body[i+1].text))
-				return
 			}
 		}
-		if body[i].kind == rtIdent && (body[i].text == "proof" || body[i].text == "spec") {
+		if !recordedVerusFn && body[i].kind == rtIdent && (body[i].text == "proof" || body[i].text == "spec") {
 			if i+1 < len(body) && body[i+1].kind == rtIdent && body[i+1].text == "fn" {
+				recordedVerusFn = true
 				recordHole(body[i].line, ModeVerus, "macro_hidden_item", macroName+"!",
 					fmt.Sprintf("non-verus macro %s! contains Verus %s fn", macroName, body[i].text))
-				return
-			}
-			if body[i].text == "spec" && i+4 < len(body) &&
+			} else if body[i].text == "spec" && i+4 < len(body) &&
 				body[i+1].text == "(" && body[i+2].text == "checked" && body[i+3].text == ")" && body[i+4].text == "fn" {
+				recordedVerusFn = true
 				recordHole(body[i].line, ModeVerus, "macro_hidden_item", macroName+"!",
 					fmt.Sprintf("non-verus macro %s! contains Verus spec(checked) fn", macroName))
-				return
 			}
 		}
-		if body[i].kind == rtPunct && body[i].text == "#" && i+1 < len(body) && body[i+1].kind == rtPunct && body[i+1].text == "[" {
+		if !recordedKaniAttr && body[i].kind == rtPunct && body[i].text == "#" && i+1 < len(body) && body[i+1].kind == rtPunct && body[i+1].text == "[" {
 			if closeIdx, ok := matchDelim(body, i+1, "[", "]"); ok {
 				for _, a := range parseAttributeItems(body[i+2:closeIdx], body[i].line, false, false) {
 					ap := normalizeKaniAttrPath(a.path)
 					if ap == "kani::proof" || ap == "kani::proof_for_contract" {
+						recordedKaniAttr = true
 						recordHole(a.line, ModeKani, "macro_hidden_item", macroName+"!",
 							fmt.Sprintf("non-verus macro %s! contains #[%s]", macroName, ap))
-						return
+						break
 					}
 				}
 			}
