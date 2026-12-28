@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -832,6 +833,31 @@ func TestProofStepOptionValidation(t *testing.T) {
 			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, TofuPlanPath: "infra/plan.json", TofuObligationID: "sat.lrat.unsat"},
 			want: "tofu.",
 		},
+		{
+			name: "unpaired_smt_problem",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, SMTProblemPath: "a.smt2"},
+			want: "together",
+		},
+		{
+			name: "unpaired_smt_proof",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, SMTProofPath: "a.alethe"},
+			want: "together",
+		},
+		{
+			name: "smt_format_without_paths",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, SMTFormat: "alethe"},
+			want: "--smt-problem",
+		},
+		{
+			name: "smt_invalid_format",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, SMTProblemPath: "a.smt2", SMTProofPath: "a.alethe", SMTFormat: "drat"},
+			want: "--smt-format",
+		},
+		{
+			name: "smt_obligation_id_outside_namespace",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, SMTProblemPath: "a.smt2", SMTProofPath: "a.alethe", SMTObligationID: "sat.lrat.unsat"},
+			want: "smt.cert.",
+		},
 	}
 
 	for _, tc := range cases {
@@ -1040,5 +1066,306 @@ func TestProofCommittedTofuPlanVerifyStepReplayAndExternalGuards(t *testing.T) {
 	}
 	if iacVer.ChangeAccepted {
 		t.Fatalf("expected ChangeAccepted=false when .tf changed alongside committed plan, got %+v", iacVer)
+	}
+}
+
+const (
+	proofSMTBaseProblem = `(declare-const p Bool)
+(assert p)
+(assert (not p))
+(check-sat)
+`
+	proofSMTAletheValid = `(assume a1 p)
+(assume a2 (not p))
+(step t1 (cl) :rule resolution :premises (a1 a2))
+`
+	proofSMTAletheHole = `(assume a1 p)
+(step t1 (cl) :rule hole :premises (a1))
+`
+)
+
+func TestVerifyStepSMTCertPassiveAntiDriftAndExternal(t *testing.T) {
+	t.Parallel()
+
+	t.Run("committed_valid_syntax_returns_exec_disabled_and_retry_command", func(t *testing.T) {
+		t.Parallel()
+		dir := initGitRepo(t, map[string]string{
+			"nginx.conf":          proofBadNginx,
+			"proofs/model.smt2":   proofSMTBaseProblem,
+			"proofs/model.alethe": proofSMTAletheValid,
+		})
+		pol := hardeningPolicy(t, model.PackHardening)
+		mustGit(t, dir, "checkout", "-B", "smt-ok")
+		writeRepoFile(t, dir, "nginx.conf", proofGoodNginx)
+		mustGit(t, dir, "add", ".")
+		mustGit(t, dir, "commit", "-m", "harden nginx with preserved smt proof")
+
+		rcptPath := filepath.Join(t.TempDir(), "smt.receipt.json")
+		rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot:        dir,
+			Policy:          pol,
+			BaseRef:         "main",
+			HeadRef:         "smt-ok",
+			NoExec:          true,
+			SMTProblemPath:  "proofs/model.smt2",
+			SMTProofPath:    "proofs/model.alethe",
+			SMTFormat:       "alethe",
+			SMTObligationID: "smt.cert.model",
+			ReceiptPath:     rcptPath,
+		})
+		if err != nil {
+			t.Fatalf("RunVerifyStep: %v", err)
+		}
+		chk, ok := findCheckByName(rep.Checks, "smt-cert")
+		if !ok || chk.Passed || chk.Outcome != model.OutcomeUnknown || chk.ReasonCode != model.ReasonExecDisabled {
+			t.Fatalf("expected unknown/exec_disabled smt-cert check, got found=%t chk=%+v", ok, chk)
+		}
+		for _, wantFlag := range []string{"--smt-problem", "--smt-proof", "--smt-format", "--smt-obligation-id"} {
+			if !strings.Contains(rep.RetryCommand, wantFlag) {
+				t.Fatalf("expected retry command %q to include %s", rep.RetryCommand, wantFlag)
+			}
+		}
+		if rep.ProofConfig == nil || rep.ProofConfig.SMTExternal || rep.ProofConfig.SMTFormat != "alethe" {
+			t.Fatalf("unexpected ProofConfig: %+v", rep.ProofConfig)
+		}
+		// Passive replay with allow_environmental_skip=true must still NOT accept unverified smt.cert.*.
+		manifestPath := filepath.Join(t.TempDir(), "required.json")
+		writeRepoFile(t, filepath.Dir(manifestPath), filepath.Base(manifestPath), `{"schema":"latis-required-checks/v1","allow_environmental_skip":true}`)
+		ver, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+			ReceiptPath:          rcptPath,
+			RepoRoot:             dir,
+			RequiredManifestPath: manifestPath,
+			Replay:               true,
+		})
+		if err != nil {
+			t.Fatalf("VerifyReceipt: %v", err)
+		}
+		if ver.ChangeAccepted || ver.Replay != receipt.ReplayEnvironmentalSkipped {
+			t.Fatalf("expected unaccepted environmental_skipped passive replay, got %+v", ver)
+		}
+
+		// Forging proven on smt-cert must mismatch under passive replay even with allow_environmental_skip=true.
+		raw, err := os.ReadFile(rcptPath)
+		if err != nil {
+			t.Fatalf("read receipt: %v", err)
+		}
+		forged, err := receipt.ParseReceipt(raw)
+		if err != nil {
+			t.Fatalf("parse receipt: %v", err)
+		}
+		forged.Verdict = model.VerifyVerdictPassed
+		for i := range forged.Checks {
+			if forged.Checks[i].Name == "smt-cert" {
+				forged.Checks[i].Passed = true
+				forged.Checks[i].Outcome = model.OutcomeProven
+				forged.Checks[i].ReasonCode = model.ReasonNone
+			}
+		}
+		for i := range forged.Obligations {
+			if forged.Obligations[i].ID == "smt.cert.model" {
+				forged.Obligations[i].Outcome = model.OutcomeProven
+				forged.Obligations[i].ReasonCode = model.ReasonNone
+				forged.Obligations[i].Engine.Name = "carcara"
+				forged.Obligations[i].Coverage.CompleteForScope = true
+				forged.Obligations[i].Evidence.Kind = model.EvidenceCheckedProofCertificate
+			}
+		}
+		if sealErr := receipt.NormalizeAndSeal(forged); sealErr != nil {
+			t.Fatalf("seal forged receipt: %v", sealErr)
+		}
+		forgedPath := filepath.Join(t.TempDir(), "forged-smt.receipt.json")
+		if writeErr := migrate.WriteReceiptAtomic(forgedPath, forged); writeErr != nil {
+			t.Fatalf("write forged receipt: %v", writeErr)
+		}
+		forgedVer, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+			ReceiptPath:          forgedPath,
+			RepoRoot:             dir,
+			RequiredManifestPath: manifestPath,
+			Replay:               true,
+		})
+		if err != nil {
+			t.Fatalf("VerifyReceipt forged: %v", err)
+		}
+		if forgedVer.ChangeAccepted || forgedVer.Replay != receipt.ReplayMismatch {
+			t.Fatalf("expected forged smt-cert passive replay mismatch/unaccepted, got %+v", forgedVer)
+		}
+	})
+
+	t.Run("trust_hole_and_base_antidrift_fail_even_under_no_exec", func(t *testing.T) {
+		t.Parallel()
+		dir := initGitRepo(t, map[string]string{
+			"nginx.conf":          proofBadNginx,
+			"proofs/model.smt2":   proofSMTBaseProblem,
+			"proofs/model.alethe": proofSMTAletheValid,
+		})
+		pol := hardeningPolicy(t, model.PackHardening)
+
+		mustGit(t, dir, "checkout", "-B", "smt-hole")
+		writeRepoFile(t, dir, "nginx.conf", proofGoodNginx)
+		writeRepoFile(t, dir, "proofs/model.alethe", proofSMTAletheHole)
+		mustGit(t, dir, "add", ".")
+		mustGit(t, dir, "commit", "-m", "introduce trust hole")
+
+		holeRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot:       dir,
+			Policy:         pol,
+			BaseRef:        "main",
+			HeadRef:        "smt-hole",
+			NoExec:         true,
+			SMTProblemPath: "proofs/model.smt2",
+			SMTProofPath:   "proofs/model.alethe",
+		})
+		if err != nil {
+			t.Fatalf("RunVerifyStep hole: %v", err)
+		}
+		holeChk, ok := findCheckByName(holeRep.Checks, "smt-cert")
+		if !ok || holeChk.Outcome != model.OutcomeFailed || holeChk.ReasonCode != model.ReasonCertificateInvalid {
+			t.Fatalf("expected failed/certificate_invalid for hole proof, got %+v", holeChk)
+		}
+
+		mustGit(t, dir, "checkout", "main")
+		mustGit(t, dir, "checkout", "-B", "smt-drift")
+		writeRepoFile(t, dir, "nginx.conf", proofGoodNginx)
+		writeRepoFile(t, dir, "proofs/model.smt2", "(declare-const p Bool)\n(assert p)\n(check-sat)\n")
+		mustGit(t, dir, "add", ".")
+		mustGit(t, dir, "commit", "-m", "delete base assertion")
+
+		driftRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot:       dir,
+			Policy:         pol,
+			BaseRef:        "main",
+			HeadRef:        "smt-drift",
+			NoExec:         true,
+			SMTProblemPath: "proofs/model.smt2",
+			SMTProofPath:   "proofs/model.alethe",
+		})
+		if err != nil {
+			t.Fatalf("RunVerifyStep drift: %v", err)
+		}
+		driftChk, ok := findCheckByName(driftRep.Checks, "smt-cert")
+		if !ok || driftChk.Outcome != model.OutcomeDisproven || driftChk.ReasonCode != model.ReasonSpecWeakened || driftChk.Counterexample == nil {
+			t.Fatalf("expected disproven/spec_weakened with counterexample, got %+v", driftChk)
+		}
+	})
+
+	t.Run("external_smt_files_rejected_for_receipt_acceptance_and_exec_replay", func(t *testing.T) {
+		t.Parallel()
+		dir := initGitRepo(t, map[string]string{"nginx.conf": proofBadNginx})
+		pol := hardeningPolicy(t, model.PackHardening)
+		mustGit(t, dir, "checkout", "-B", "ext-smt")
+		writeRepoFile(t, dir, "nginx.conf", proofGoodNginx)
+		mustGit(t, dir, "add", ".")
+		mustGit(t, dir, "commit", "-m", "harden nginx")
+
+		extDir := t.TempDir()
+		extProb := filepath.Join(extDir, "m.smt2")
+		extProof := filepath.Join(extDir, "m.alethe")
+		writeRepoFile(t, extDir, "m.smt2", proofSMTBaseProblem)
+		writeRepoFile(t, extDir, "m.alethe", proofSMTAletheValid)
+
+		rcptPath := filepath.Join(t.TempDir(), "ext-smt.receipt.json")
+		rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot:       dir,
+			Policy:         pol,
+			BaseRef:        "main",
+			HeadRef:        "ext-smt",
+			NoExec:         true,
+			SMTProblemPath: extProb,
+			SMTProofPath:   extProof,
+			ReceiptPath:    rcptPath,
+		})
+		if err != nil {
+			t.Fatalf("RunVerifyStep external: %v", err)
+		}
+		if rep.ProofConfig == nil || !rep.ProofConfig.SMTExternal {
+			t.Fatalf("expected SMTExternal=true, got %+v", rep.ProofConfig)
+		}
+		chk, ok := findCheckByName(rep.Checks, "smt-cert")
+		if !ok || chk.Outcome != model.OutcomeUnknown || chk.ReasonCode != model.ReasonExecDisabled || chk.EvidenceMethod != model.MethodWorkingDirCommand {
+			t.Fatalf("unexpected external passive smt-cert check: %+v", chk)
+		}
+		raw, err := os.ReadFile(rcptPath)
+		if err != nil {
+			t.Fatalf("read receipt: %v", err)
+		}
+		rcpt, err := receipt.ParseReceipt(raw)
+		if err != nil {
+			t.Fatalf("parse receipt: %v", err)
+		}
+		if !slices.Contains(rcpt.ExecutionContext.Assumptions, "external_smt_files") || !rcpt.ExecutionContext.HasEnvironmentalChecks {
+			t.Fatalf("expected external_smt_files assumption and HasEnvironmentalChecks=true, got %+v", rcpt.ExecutionContext)
+		}
+		ver, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+			ReceiptPath: rcptPath,
+			RepoRoot:    dir,
+			Replay:      true,
+			AllowExec:   true,
+		})
+		if err != nil {
+			t.Fatalf("VerifyReceipt exec replay: %v", err)
+		}
+		if ver.ChangeAccepted || ver.Replay != receipt.ReplayMismatch {
+			t.Fatalf("expected external SMT exec replay mismatch/unaccepted, got %+v", ver)
+		}
+	})
+}
+
+func TestVerifyStepSMTCertFakeCarcaraExecReplayAccepts(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture test requires POSIX shell")
+	}
+	binDir := t.TempDir()
+	carcaraScript := filepath.Join(binDir, "carcara")
+	scriptBody := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"--version\" ]; then echo \"carcara 1.1.0-fake\"; exit 0; fi\n" +
+		"if [ \"$1\" != \"check\" ] || [ ! -f \"$2\" ] || [ ! -f \"$3\" ]; then exit 2; fi\n" +
+		"echo \"valid\"\n"
+	if err := os.WriteFile(carcaraScript, []byte(scriptBody), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	dir := initGitRepo(t, map[string]string{
+		"nginx.conf":          proofBadNginx,
+		"proofs/model.smt2":   proofSMTBaseProblem,
+		"proofs/model.alethe": proofSMTAletheValid,
+	})
+	pol := hardeningPolicy(t, model.PackHardening)
+	mustGit(t, dir, "checkout", "-B", "smt-exec-ok")
+	writeRepoFile(t, dir, "nginx.conf", proofGoodNginx)
+	mustGit(t, dir, "add", ".")
+	mustGit(t, dir, "commit", "-m", "harden nginx with valid smt proof")
+
+	rcptPath := filepath.Join(t.TempDir(), "smt-exec.receipt.json")
+	rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:        dir,
+		Policy:          pol,
+		BaseRef:         "main",
+		HeadRef:         "smt-exec-ok",
+		SMTProblemPath:  "proofs/model.smt2",
+		SMTProofPath:    "proofs/model.alethe",
+		SMTFormat:       "alethe",
+		SMTObligationID: "smt.cert.model",
+		ReceiptPath:     rcptPath,
+	})
+	if err != nil {
+		t.Fatalf("RunVerifyStep: %v", err)
+	}
+	chk, ok := findCheckByName(rep.Checks, "smt-cert")
+	if !ok || !chk.Passed || chk.Outcome != model.OutcomeProven {
+		t.Fatalf("expected proven smt-cert check, got found=%t chk=%+v", ok, chk)
+	}
+
+	ver, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath: rcptPath,
+		RepoRoot:    dir,
+		Replay:      true,
+		AllowExec:   true,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceipt allowExec: %v", err)
+	}
+	if !ver.ChangeAccepted || ver.Replay != receipt.ReplayMatched {
+		t.Fatalf("expected ChangeAccepted=true and Replay=matched, got %+v", ver)
 	}
 }

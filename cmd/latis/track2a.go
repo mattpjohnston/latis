@@ -203,6 +203,10 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 	lratCNF := fs.String("lrat-cnf", "", "optional path to DIMACS CNF formula paired with --lrat-proof")
 	lratProof := fs.String("lrat-proof", "", "optional path to ASCII LRAT proof paired with --lrat-cnf")
 	lratObligationID := fs.String("lrat-obligation-id", "", "optional receipt obligation ID for LRAT verification")
+	smtProblem := fs.String("smt-problem", "", "optional path to SMT-LIB2 problem paired with --smt-proof")
+	smtProof := fs.String("smt-proof", "", "optional path to Alethe or CPC proof paired with --smt-problem")
+	smtFormat := fs.String("smt-format", "", "optional SMT proof format (auto | alethe | cpc)")
+	smtObligationID := fs.String("smt-obligation-id", "", "optional receipt obligation ID for SMT proof verification")
 	leanDir := fs.String("lean-dir", "", "optional repository-relative Lean 4 project directory (use '.' for repo root)")
 	leanAxiomsCSV := fs.String("lean-axioms", "", "optional comma-separated approved Lean 4 axioms")
 	sshdSemanticDiff := fs.Bool("sshd-semantic-diff", false, "evaluate sshd -T semantic non-regression (H ⊆ B) on changed sshd_config files")
@@ -307,6 +311,10 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 		LRATCNFPath:          *lratCNF,
 		LRATProofPath:        *lratProof,
 		LRATObligationID:     *lratObligationID,
+		SMTProblemPath:       *smtProblem,
+		SMTProofPath:         *smtProof,
+		SMTFormat:            *smtFormat,
+		SMTObligationID:      *smtObligationID,
 		LeanDir:              *leanDir,
 		LeanApprovedAxioms:   leanAxioms,
 		SSHDSemanticDiff:     *sshdSemanticDiff,

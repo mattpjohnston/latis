@@ -611,6 +611,9 @@ func BuildReceiptFromVerifyStep(
 	if rep.ProofConfig != nil && rep.ProofConfig.TofuExternal {
 		execAssumptions = append(execAssumptions, "external_tofu_plan_files")
 	}
+	if rep.ProofConfig != nil && rep.ProofConfig.SMTExternal {
+		execAssumptions = append(execAssumptions, "external_smt_files")
+	}
 
 	r := &receipt.Receipt{
 		Schema:                 receipt.SchemaVersion,
@@ -1000,6 +1003,9 @@ func replayReceiptChecks(
 		}
 		if allowExec && r.ProofConfig.TofuExternal {
 			return receipt.ReplayMismatch, false, "", nil, []string{"external OpenTofu plan files cannot satisfy git-bound receipt replay"}, nil
+		}
+		if allowExec && r.ProofConfig.SMTExternal {
+			return receipt.ReplayMismatch, false, "", nil, []string{"external SMT proof files cannot satisfy git-bound receipt replay"}, nil
 		}
 		if len(r.ProofConfig.LeanApprovedAxioms) > 0 {
 			defaultAxioms := make(map[string]bool)

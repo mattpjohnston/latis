@@ -12,6 +12,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/lrat"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/receipt"
+	"github.com/mattpjohnston/latis/internal/smtcert"
 	"github.com/mattpjohnston/latis/internal/sshdiff"
 	"github.com/mattpjohnston/latis/internal/tofudiff"
 )
@@ -383,4 +384,186 @@ func TestCLIProofTofuDiffAndVerifyStepReplay(t *testing.T) {
 
 	// Git-mode missing plan path exits 2 (IO/git read error).
 	assertExitCode(t, runLatis(t, tmp, "proof", "tofu-diff", "--repo", repo, "--base", "main", "--head", "fix-tofu", "--plan", "infra/does-not-exist.json"), 2)
+}
+
+func TestCLIProofSMTCert(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+
+	helpRes := runLatis(t, tmp, "help", "proof", "smt-cert")
+	assertExitCode(t, helpRes, 0)
+	if !strings.Contains(helpRes.stdout, "Usage: latis proof smt-cert --problem") {
+		t.Fatalf("unexpected help output:\n%s", helpRes.stdout)
+	}
+
+	prob := "(declare-const p Bool)\n(assert p)\n(assert (not p))\n(check-sat)\n"
+	validAlethe := "(assume a1 p)\n(assume a2 (not p))\n(step t1 (cl) :rule resolution :premises (a1 a2))\n"
+	holeAlethe := "(assume a1 p)\n(step t1 (cl) :rule hole :premises (a1))\n"
+
+	probPath := writeTestFile(t, tmp, "p.smt2", prob)
+	validPath := writeTestFile(t, tmp, "p.alethe", validAlethe)
+	holePath := writeTestFile(t, tmp, "hole.alethe", holeAlethe)
+	obPath := filepath.Join(tmp, "out", "smt-ob.json")
+
+	// Passive mode returns unknown/exec_disabled and writes receipt obligation.
+	noExecRes := runLatis(t, tmp,
+		"proof", "smt-cert",
+		"--problem", probPath,
+		"--proof", validPath,
+		"--obligation-id", "smt.cert.cli",
+		"--receipt-obligation", obPath,
+		"--no-exec",
+		"--json",
+	)
+	assertExitCode(t, noExecRes, 1)
+	var noExecParsed smtcert.Result
+	if err := json.Unmarshal([]byte(noExecRes.stdout), &noExecParsed); err != nil {
+		t.Fatalf("unmarshal smt-cert no-exec JSON: %v\n%s", err, noExecRes.stdout)
+	}
+	if noExecParsed.Outcome != model.OutcomeUnknown || noExecParsed.ReasonCode != model.ReasonExecDisabled || noExecParsed.Format != smtcert.FormatAlethe {
+		t.Fatalf("unexpected smt-cert no-exec result: %+v", noExecParsed)
+	}
+	obRaw, err := os.ReadFile(obPath)
+	if err != nil {
+		t.Fatalf("read written obligation: %v", err)
+	}
+	var ob receipt.ObligationEntry
+	if err := json.Unmarshal(obRaw, &ob); err != nil {
+		t.Fatalf("unmarshal obligation: %v", err)
+	}
+	if ob.ID != "smt.cert.cli" || ob.Evidence.Kind != model.EvidenceReplayableObligation {
+		t.Fatalf("unexpected written obligation: %+v", ob)
+	}
+
+	// Trust hole rejected with certificate_invalid even under --no-exec.
+	holeRes := runLatis(t, tmp, "proof", "smt-cert", "--problem", probPath, "--proof", holePath, "--no-exec", "--json")
+	assertExitCode(t, holeRes, 1)
+	var holeParsed smtcert.Result
+	if err := json.Unmarshal([]byte(holeRes.stdout), &holeParsed); err != nil {
+		t.Fatalf("unmarshal smt-cert hole JSON: %v\n%s", err, holeRes.stdout)
+	}
+	if holeParsed.Outcome != model.OutcomeFailed || holeParsed.ReasonCode != model.ReasonCertificateInvalid {
+		t.Fatalf("unexpected smt-cert hole result: %+v", holeParsed)
+	}
+
+	// Base-ref anti-drift catches deleted assertion even under --no-exec.
+	repo := filepath.Join(tmp, "smt-repo")
+	mustGit := initTestGitRepo(t, repo)
+	writeTestFile(t, repo, "proofs/m.smt2", prob)
+	writeTestFile(t, repo, "proofs/m.alethe", validAlethe)
+	mustGit("add", ".")
+	mustGit("commit", "-m", "baseline smt")
+	mustGit("checkout", "-b", "drift")
+	writeTestFile(t, repo, "proofs/m.smt2", "(declare-const p Bool)\n(assert p)\n(check-sat)\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "remove base assertion")
+	mustGit("checkout", "main")
+
+	driftRes := runLatis(t, tmp,
+		"proof", "smt-cert",
+		"--repo", repo,
+		"--base", "main",
+		"--head", "drift",
+		"--problem", "proofs/m.smt2",
+		"--proof", "proofs/m.alethe",
+		"--no-exec",
+		"--json",
+	)
+	assertExitCode(t, driftRes, 1)
+	var driftParsed smtcert.Result
+	if err := json.Unmarshal([]byte(driftRes.stdout), &driftParsed); err != nil {
+		t.Fatalf("unmarshal smt-cert drift JSON: %v\n%s", err, driftRes.stdout)
+	}
+	if driftParsed.Outcome != model.OutcomeDisproven || driftParsed.ReasonCode != model.ReasonSpecWeakened || driftParsed.Counterexample == nil {
+		t.Fatalf("unexpected smt-cert drift result: %+v", driftParsed)
+	}
+
+	// Working-tree symlink must not affect --head committed blob reads, and must be rejected when --head is omitted.
+	subDir := filepath.Join(repo, "sub")
+	if err := os.MkdirAll(subDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc/passwd", filepath.Join(repo, "proofs", "sym.smt2")); err != nil {
+		t.Fatal(err)
+	}
+	// Resolve relative paths from repo subdir when --repo is omitted.
+	subDriftRes := runLatis(t, subDir,
+		"proof", "smt-cert",
+		"--base", "main",
+		"--head", "drift",
+		"--problem", "../proofs/m.smt2",
+		"--proof", "../proofs/m.alethe",
+		"--no-exec",
+		"--json",
+	)
+	assertExitCode(t, subDriftRes, 1)
+	var subDriftParsed smtcert.Result
+	if err := json.Unmarshal([]byte(subDriftRes.stdout), &subDriftParsed); err != nil {
+		t.Fatalf("unmarshal subdir smt-cert drift JSON: %v\n%s", err, subDriftRes.stdout)
+	}
+	if subDriftParsed.Outcome != model.OutcomeDisproven || subDriftParsed.ReasonCode != model.ReasonSpecWeakened {
+		t.Fatalf("unexpected subdir smt-cert drift result: %+v", subDriftParsed)
+	}
+	// Symlinked working-tree parent dir with absolute --problem and --repo omitted must still resolve to repo root for --head reads.
+	outsideDir := filepath.Join(tmp, "outside-symlink-target")
+	if err := os.MkdirAll(outsideDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	symParent := filepath.Join(repo, "symdir")
+	if err := os.Symlink(outsideDir, symParent); err != nil {
+		t.Fatal(err)
+	}
+	mustGit("checkout", "drift")
+	// Replace committed proofs/m.smt2 with a working-tree symlink to /etc/passwd and confirm --head drift ignores it.
+	if err := os.Remove(filepath.Join(repo, "proofs", "m.smt2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc/passwd", filepath.Join(repo, "proofs", "m.smt2")); err != nil {
+		t.Fatal(err)
+	}
+	symHeadRes := runLatis(t, tmp,
+		"proof", "smt-cert",
+		"--base", "main",
+		"--head", "drift",
+		"--problem", filepath.Join(repo, "proofs", "m.smt2"),
+		"--proof", filepath.Join(repo, "proofs", "m.alethe"),
+		"--no-exec",
+		"--json",
+	)
+	assertExitCode(t, symHeadRes, 1)
+	var symHeadParsed smtcert.Result
+	if err := json.Unmarshal([]byte(symHeadRes.stdout), &symHeadParsed); err != nil {
+		t.Fatalf("unmarshal sym-head smt-cert drift JSON: %v\n%s", err, symHeadRes.stdout)
+	}
+	if symHeadParsed.Outcome != model.OutcomeDisproven || symHeadParsed.ReasonCode != model.ReasonSpecWeakened {
+		t.Fatalf("expected disproven/spec_weakened ignoring working-tree symlink under --head, got %+v", symHeadParsed)
+	}
+	// Symlinked working-tree parent dir with absolute path under --head finds repo without following symdir.
+	symParentRes := runLatis(t, tmp,
+		"proof", "smt-cert",
+		"--base", "main",
+		"--head", "drift",
+		"--problem", filepath.Join(symParent, "missing.smt2"),
+		"--proof", filepath.Join(repo, "proofs", "m.alethe"),
+		"--no-exec",
+	)
+	assertExitCode(t, symParentRes, 2)
+	if !strings.Contains(symParentRes.stderr, "committed problem symdir/missing.smt2 not found") {
+		t.Fatalf("expected repo-anchored missing blob error without following symdir, got stderr:\n%s", symParentRes.stderr)
+	}
+	mustGit("checkout", "-f", "main")
+	// Symlink in working tree rejected when --head is omitted (confined os.OpenRoot read).
+	assertExitCode(t, runLatis(t, tmp,
+		"proof", "smt-cert",
+		"--repo", repo,
+		"--base", "main",
+		"--problem", "proofs/sym.smt2",
+		"--proof", "proofs/m.alethe",
+		"--no-exec",
+	), 2)
+
+	// Invalid flags exit 2.
+	assertExitCode(t, runLatis(t, tmp, "proof", "smt-cert", "--problem", probPath), 2)
+	assertExitCode(t, runLatis(t, tmp, "proof", "smt-cert", "--problem", probPath, "--proof", validPath, "--format", "drat"), 2)
+	assertExitCode(t, runLatis(t, tmp, "proof", "smt-cert", "--problem", probPath, "--proof", validPath, "--obligation-id", "   "), 2)
 }

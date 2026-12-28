@@ -2727,7 +2727,8 @@
    (replay ReceiptReplay)
    (det_replay_matched Bool)
    (allow_env_skip Bool)
-   (producer ReceiptProducer)) Bool
+   (producer ReceiptProducer)
+   (has_smt_cert Bool)) Bool
   (and
     (= integrity ri_valid)
     (= provenance rp_verified)
@@ -2739,7 +2740,7 @@
     no_spec_drift
     challenger_ok
     (or (= replay rr_matched)
-        (and (= replay rr_env_skipped) allow_env_skip det_replay_matched)
+        (and (not has_smt_cert) (= replay rr_env_skipped) allow_env_skip det_replay_matched)
         (= producer rprod_verified))))
 
 ; Models internal/receipt/antidrift.go:CompareRequiredManifests + CompareFormalObligationsTSV
@@ -2800,22 +2801,25 @@
 (assert (and
   (receipt_change_accepted
     ri_valid rp_verified rv_passed true rgb_valid rs_complete true true
-    rr_matched true false rprod_not_established)
+    rr_matched true false rprod_not_established false)
   (receipt_change_accepted
     ri_valid rp_verified rv_passed true rgb_not_checked rs_complete true true
-    rr_env_skipped true true rprod_not_established)
+    rr_env_skipped true true rprod_not_established false)
+  (not (receipt_change_accepted
+    ri_valid rp_verified rv_passed true rgb_valid rs_complete true true
+    rr_env_skipped true true rprod_not_established true))
   (receipt_change_accepted
     ri_valid rp_verified rv_passed true rgb_valid rs_complete true true
-    rr_not_performed false false rprod_verified)
+    rr_not_performed false false rprod_verified false)
   (not (receipt_change_accepted
     ri_valid rp_verified rv_passed true rgb_valid rs_complete true true
-    rr_mismatch false false rprod_verified))
+    rr_mismatch false false rprod_verified false))
   (not (receipt_change_accepted
     ri_valid rp_verified rv_passed true rgb_valid rs_overridden true true
-    rr_matched true false rprod_verified))
+    rr_matched true false rprod_verified false))
   (not (receipt_change_accepted
     ri_valid rp_verified rv_passed true rgb_valid rs_manifest_unmet true true
-    rr_matched true false rprod_verified))
+    rr_matched true false rprod_verified false))
   (spec_antidrift_ok
     true true true true true true true
     rpol_nsa_hybrid_2026 rpol_cnsa_2_0
@@ -2855,11 +2859,12 @@
 (declare-const det_replay_matched Bool)
 (declare-const allow_env_skip Bool)
 (declare-const producer ReceiptProducer)
+(declare-const has_smt_cert Bool)
 
 (define-fun accepted () Bool
   (receipt_change_accepted integrity provenance verdict all_checks_satisfied
                            git_binding scope no_spec_drift challenger_ok
-                           replay det_replay_matched allow_env_skip producer))
+                           replay det_replay_matched allow_env_skip producer has_smt_cert))
 
 (assert (not
   (and
@@ -2875,7 +2880,7 @@
              no_spec_drift
              challenger_ok
              (or (= replay rr_matched)
-                 (and (= replay rr_env_skipped) allow_env_skip det_replay_matched)
+                 (and (not has_smt_cert) (= replay rr_env_skipped) allow_env_skip det_replay_matched)
                  (= producer rprod_verified))))
     ; 2. Epistemic separation: asserted or observed provenance NEVER yields acceptance.
     (=> (or (= provenance rp_asserted) (= provenance rp_observed))
@@ -2905,6 +2910,9 @@
     (=> (and (= replay rr_env_skipped) (not allow_env_skip) (= producer rprod_not_established))
         (not accepted))
     (=> (and (= replay rr_env_skipped) allow_env_skip (not det_replay_matched) (= producer rprod_not_established))
+        (not accepted))
+    ; 7. Environmental skips NEVER accept un-replayed smt.cert.* receipts (without trusted producer).
+    (=> (and has_smt_cert (= replay rr_env_skipped) (= producer rprod_not_established))
         (not accepted)))))
 (echo "OBLIGATION:proof_8b_receipt_acceptance")
 (check-sat)
@@ -3567,6 +3575,21 @@
        (= provenance rp_verified)
        complete_for_scope))
 
+; Models additional smt.cert.* ProofConfig/engine/digest bindings in internal/receipt/verify.go.
+(define-fun smt_cert_obligation_accepted
+  ((outcome ProofGateOutcome)
+   (provenance ReceiptProvenance)
+   (complete_for_scope Bool)
+   (has_proof_config Bool)
+   (non_external Bool)
+   (engine_matches_format Bool)
+   (has_digests Bool)) Bool
+  (and (proof_cert_obligation_accepted outcome provenance complete_for_scope)
+       has_proof_config
+       non_external
+       engine_matches_format
+       has_digests))
+
 ; PermitRootLogin capability rank: no (0) < forced-commands-only (1) < prohibit-password (2) < yes (3).
 (define-fun sshd_prl_rank ((v SSHDPermitRootLogin)) Int
   (ite (= v sshd_prl_no) 0
@@ -3648,6 +3671,11 @@
   ; Forged certificate and missing-checker cases produce pg_failed and pg_unknown respectively.
   (= (proof_gate_eval false true false false true false true true) pg_failed)
   (= (proof_gate_eval false false false false false false false false) pg_unknown)
+  ; smt.cert.* obligations require ProofConfig, non-external files, matching engine/format, and digests.
+  (smt_cert_obligation_accepted pg_proven rp_verified true true true true true)
+  (not (smt_cert_obligation_accepted pg_proven rp_verified true false true true true))
+  (not (smt_cert_obligation_accepted pg_proven rp_verified true true true false true))
+  (not (smt_cert_obligation_accepted pg_proven rp_verified true true true true false))
   ; SSHD tightening (prohibit-password -> forced-commands-only) passes as pg_proven,
   ; while PermitRootLogin expansions (no -> forced-commands-only and no -> yes) are pg_disproven.
   (= (sshd_eval_outcome true
@@ -3684,6 +3712,10 @@
 (declare-const p9a_axioms_approved Bool)
 (declare-const p9a_provenance ReceiptProvenance)
 (declare-const p9a_complete_for_scope Bool)
+(declare-const p9a_has_proof_config Bool)
+(declare-const p9a_non_external Bool)
+(declare-const p9a_engine_matches_format Bool)
+(declare-const p9a_has_digests Bool)
 
 (define-fun p9a_outcome () ProofGateOutcome
   (proof_gate_eval
@@ -3701,6 +3733,16 @@
     p9a_outcome
     p9a_provenance
     p9a_complete_for_scope))
+
+(define-fun p9a_smt_accepted () Bool
+  (smt_cert_obligation_accepted
+    p9a_outcome
+    p9a_provenance
+    p9a_complete_for_scope
+    p9a_has_proof_config
+    p9a_non_external
+    p9a_engine_matches_format
+    p9a_has_digests))
 
 (assert (not
   (and
@@ -3743,7 +3785,16 @@
     ; 3. Theorem-signature drift yields pg_disproven even when checker is unavailable or no_exec is set.
     (=> p9a_spec_drifted
         (and (= p9a_outcome pg_disproven)
-             (not p9a_accepted))))))
+             (not p9a_accepted)
+             (not p9a_smt_accepted)))
+    ; 4. smt.cert.* obligation acceptance additionally requires ProofConfig, non-external binding,
+    ;    format-consistent engine, and non-empty obligation/evidence digests.
+    (=> p9a_smt_accepted
+        (and p9a_accepted
+             p9a_has_proof_config
+             p9a_non_external
+             p9a_engine_matches_format
+             p9a_has_digests)))))
 (echo "OBLIGATION:proof_9a_cert_verdict_soundness")
 (check-sat)
 (pop)

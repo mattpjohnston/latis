@@ -101,6 +101,9 @@ var packageDAGRules = map[string]packageLayerRule{
 	"internal/lean4": {
 		allowedInternal: strSet("internal/gitutil", "internal/model", "internal/receipt"),
 	},
+	"internal/smtcert": {
+		allowedInternal: strSet("internal/gitutil", "internal/model", "internal/receipt"),
+	},
 	"internal/tofudiff": {
 		allowedInternal: strSet("internal/gitutil", "internal/model", "internal/receipt"),
 	},
@@ -140,6 +143,7 @@ var packageDAGRules = map[string]packageLayerRule{
 			"internal/policy",
 			"internal/receipt",
 			"internal/scanner",
+			"internal/smtcert",
 			"internal/sshdiff",
 			"internal/tofudiff",
 			"internal/verify",
@@ -196,6 +200,7 @@ var packageDAGRules = map[string]packageLayerRule{
 			"internal/receipt",
 			"internal/rollup",
 			"internal/scanner",
+			"internal/smtcert",
 			"internal/sshdiff",
 			"internal/tofudiff",
 			"internal/verify",
