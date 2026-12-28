@@ -276,7 +276,9 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 
 	// Step 1: Base-ref anti-drift runs FIRST before trust-hole checks, --no-exec, or binary lookup.
 	if gitMode {
-		drift := compareSpecsWithOptions(mode, baseCrate.parsed, headCrate.parsed, entries, mode == ModeKani && !headCrate.hasCargoTOML())
+		baseRoots := computeCargoTargetRootsFromMeta(baseCrate.metaFiles, baseCrate.parsed)
+		headRoots := computeCargoTargetRootsFromMeta(headCrate.metaFiles, headCrate.parsed)
+		drift := compareSpecsWithOptions(mode, baseCrate.parsed, headCrate.parsed, entries, mode == ModeKani && !headCrate.hasCargoTOML(), baseRoots, headRoots)
 		if mode == ModeKani {
 			drift = append(drift, compareKaniCargoMeta(baseCrate, headCrate)...)
 		}
@@ -486,7 +488,8 @@ func planInvocations(mode Mode, crate loadedCrate, entries, harnesses []string) 
 	standalone := !crate.hasCargoTOML()
 	logicalModPaths := map[string]string{}
 	if !standalone {
-		logicalModPaths = computeCargoKaniLogicalModPaths(crate.parsed)
+		cargoRoots := computeCargoTargetRootsFromMeta(crate.metaFiles, crate.parsed)
+		logicalModPaths = computeCargoKaniLogicalModPaths(crate.parsed, cargoRoots)
 	}
 	invokeTarget := func(h KaniHarness) string {
 		if standalone {
@@ -507,14 +510,15 @@ func planInvocations(mode Mode, crate loadedCrate, entries, harnesses []string) 
 		}
 		return h.FullName
 	}
-	harnessByLookup := make(map[string][]KaniHarness)
+	logicalLookup := make(map[string][]KaniHarness)
+	aliasLookup := make(map[string][]KaniHarness)
 	harnessShort := make(map[string][]KaniHarness)
 	for _, pf := range crate.parsed {
 		for _, h := range pf.KaniHarnesses {
 			tgt := invokeTarget(h)
-			harnessByLookup[tgt] = append(harnessByLookup[tgt], h)
+			logicalLookup[tgt] = append(logicalLookup[tgt], h)
 			if h.FullName != tgt {
-				harnessByLookup[h.FullName] = append(harnessByLookup[h.FullName], h)
+				aliasLookup[h.FullName] = append(aliasLookup[h.FullName], h)
 			}
 			harnessShort[h.Name] = append(harnessShort[h.Name], h)
 		}
@@ -524,15 +528,18 @@ func planInvocations(mode Mode, crate loadedCrate, entries, harnesses []string) 
 		out := make([]checkerInvocation, 0, len(harnesses))
 		seen := make(map[string]bool, len(harnesses))
 		for _, req := range harnesses {
-			if hs, ok := harnessByLookup[req]; ok {
+			if hs, ok := logicalLookup[req]; ok {
 				files := make([]string, 0, len(hs))
 				for _, h := range hs {
 					if !slices.Contains(files, h.File) {
 						files = append(files, h.File)
 					}
 				}
-				if standalone && len(files) > 1 {
-					return nil, fmt.Errorf("ambiguous Kani harness name %q found in multiple standalone files: %s", req, strings.Join(files, ", "))
+				if len(files) > 1 {
+					return nil, fmt.Errorf("ambiguous Kani harness name %q found in multiple files: %s", req, strings.Join(files, ", "))
+				}
+				if !standalone && len(hs) > 1 {
+					return nil, fmt.Errorf("ambiguous Kani harness name %q in %s", req, files[0])
 				}
 				tgt := invokeTarget(hs[0])
 				key := tgt
@@ -542,6 +549,22 @@ func planInvocations(mode Mode, crate loadedCrate, entries, harnesses []string) 
 				if !seen[key] {
 					seen[key] = true
 					out = append(out, checkerInvocation{target: tgt, relFile: files[0]})
+				}
+				continue
+			}
+			if hs, ok := aliasLookup[req]; ok {
+				if len(hs) > 1 {
+					return nil, fmt.Errorf("ambiguous Kani harness alias %q; qualify with logical target module path", req)
+				}
+				h := hs[0]
+				tgt := invokeTarget(h)
+				key := tgt
+				if standalone {
+					key = h.File + "::" + tgt
+				}
+				if !seen[key] {
+					seen[key] = true
+					out = append(out, checkerInvocation{target: tgt, relFile: h.File})
 				}
 				continue
 			}
@@ -571,10 +594,19 @@ func planInvocations(mode Mode, crate loadedCrate, entries, harnesses []string) 
 		target string
 	}
 	seen := make(map[invKey]bool)
+	cargoTargetFiles := make(map[string][]string)
 	var out []checkerInvocation
 	for _, pf := range crate.parsed {
 		for _, h := range pf.KaniHarnesses {
 			tgt := invokeTarget(h)
+			if !standalone {
+				if !slices.Contains(cargoTargetFiles[tgt], h.File) {
+					cargoTargetFiles[tgt] = append(cargoTargetFiles[tgt], h.File)
+				}
+				if len(cargoTargetFiles[tgt]) > 1 {
+					return nil, fmt.Errorf("ambiguous Kani harness target %q across multiple Cargo files: %s", tgt, strings.Join(cargoTargetFiles[tgt], ", "))
+				}
+			}
 			k := invKey{target: tgt}
 			if standalone {
 				k.file = h.File

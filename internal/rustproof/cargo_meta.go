@@ -51,8 +51,12 @@ type kaniMetaEntry struct {
 }
 
 type parsedCargoKaniMeta struct {
-	relPath string
-	entries map[string]kaniMetaEntry
+	relPath       string
+	entries       map[string]kaniMetaEntry
+	targetPaths   map[string]string // e.g. "lib.path", "bin[0].path", "test[0].path"
+	hasCustomLib  bool
+	binEntryCount int
+	testEntryCnt  int
 }
 
 func isCargoTOMLPath(rel string) bool {
@@ -80,12 +84,13 @@ func isKaniMetaSection(section string) bool {
 
 // parseCargoKaniMeta parses a Cargo.toml file strictly enough to extract all
 // [package.metadata.kani*], [workspace.metadata.kani*], and top-level [kani*] keys,
-// dotted keys, inline tables, booleans, integers, strings (including \u/\U escapes),
-// and arrays without external dependencies.
+// custom [lib]/[[bin]]/[[test]] target paths, dotted keys, inline tables, booleans,
+// integers, strings (including \u/\U escapes), and arrays without external dependencies.
 func parseCargoKaniMeta(relPath string, data []byte) (parsedCargoKaniMeta, error) {
 	out := parsedCargoKaniMeta{
-		relPath: relPath,
-		entries: make(map[string]kaniMetaEntry),
+		relPath:     relPath,
+		entries:     make(map[string]kaniMetaEntry),
+		targetPaths: make(map[string]string),
 	}
 	if bytes.IndexByte(data, 0) >= 0 {
 		return out, fmt.Errorf("%s contains NUL byte", relPath)
@@ -95,29 +100,39 @@ func parseCargoKaniMeta(relPath string, data []byte) (parsedCargoKaniMeta, error
 	}
 
 	p := tomlParser{
-		relPath: relPath,
-		src:     string(data),
-		line:    1,
-		entries: out.entries,
+		relPath:     relPath,
+		src:         string(data),
+		line:        1,
+		entries:     out.entries,
+		targetPaths: out.targetPaths,
+		binIdx:      -1,
+		testIdx:     -1,
 	}
 	if err := p.parseDocument(); err != nil {
 		return out, err
 	}
+	out.hasCustomLib = p.hasCustomLib
+	out.binEntryCount = p.binIdx + 1
+	out.testEntryCnt = p.testIdx + 1
 	return out, nil
 }
 
 type tomlParser struct {
-	relPath string
-	src     string
-	pos     int
-	line    int
-	section string
-	entries map[string]kaniMetaEntry
+	relPath      string
+	src          string
+	pos          int
+	line         int
+	section      string
+	entries      map[string]kaniMetaEntry
+	targetPaths  map[string]string
+	hasCustomLib bool
+	binIdx       int
+	testIdx      int
 }
 
 func (p *tomlParser) parseDocument() error {
 	for {
-		p.skipWSAndComments(true)
+		p.skipWSAndComments()
 		if p.pos >= len(p.src) {
 			return nil
 		}
@@ -144,8 +159,18 @@ func (p *tomlParser) parseDocument() error {
 				}
 				p.pos++
 			}
-			p.skipToLineEnd()
+			if err := p.skipToLineEnd(); err != nil {
+				return err
+			}
 			p.section = strings.Join(segs, ".")
+			if isArrayTable {
+				switch p.section {
+				case "bin":
+					p.binIdx++
+				case "test":
+					p.testIdx++
+				}
+			}
 			continue
 		}
 
@@ -168,7 +193,9 @@ func (p *tomlParser) parseDocument() error {
 		if err := p.parseValueAndRecord(fullKey, startLine, 0); err != nil {
 			return err
 		}
-		p.skipToLineEnd()
+		if err := p.skipToLineEnd(); err != nil {
+			return err
+		}
 	}
 }
 
@@ -205,24 +232,15 @@ func (p *tomlParser) parseValueAndRecord(fullKey string, line, depth int) error 
 		if err != nil {
 			return err
 		}
+		p.recordTargetPath(fullKey, s)
 		if track {
-			entry := kaniMetaEntry{
+			// Preserve TOML string type (do not coerce "true"/"false"/"8" into bool/num).
+			p.recordEntry(kaniMetaEntry{
 				key:     fullKey,
 				lastSeg: lastTOMLSeg(fullKey),
 				raw:     strconv.Quote(s),
 				line:    line,
-			}
-			switch strings.ToLower(strings.TrimSpace(s)) {
-			case "true":
-				entry.isBool, entry.boolVal = true, true
-			case "false":
-				entry.isBool, entry.boolVal = true, false
-			default:
-				if n, nErr := strconv.ParseInt(strings.ReplaceAll(strings.TrimSpace(s), "_", ""), 0, 64); nErr == nil {
-					entry.isNum, entry.numVal = true, n
-				}
-			}
-			p.recordEntry(entry)
+			})
 		}
 		return nil
 	default:
@@ -287,7 +305,7 @@ func (p *tomlParser) recordEntry(e kaniMetaEntry) {
 func (p *tomlParser) parseInlineTable(prefix string, depth int) error {
 	p.pos++ // skip '{'
 	for {
-		p.skipWSAndComments(true)
+		p.skipWSAndComments()
 		if p.pos >= len(p.src) {
 			return fmt.Errorf("%s:%d: unclosed inline TOML table", p.relPath, p.line)
 		}
@@ -309,7 +327,7 @@ func (p *tomlParser) parseInlineTable(prefix string, depth int) error {
 		if err := p.parseValueAndRecord(fullKey, startLine, depth); err != nil {
 			return err
 		}
-		p.skipWSAndComments(true)
+		p.skipWSAndComments()
 		if p.pos >= len(p.src) {
 			return fmt.Errorf("%s:%d: unclosed inline TOML table", p.relPath, startLine)
 		}
@@ -330,7 +348,7 @@ func (p *tomlParser) parseArray(depth int) ([]string, string, error) {
 	p.pos++ // skip '['
 	var elems []string
 	for {
-		p.skipWSAndComments(true)
+		p.skipWSAndComments()
 		if p.pos >= len(p.src) {
 			return nil, "", fmt.Errorf("%s:%d: unclosed TOML array", p.relPath, startLine)
 		}
@@ -370,7 +388,7 @@ func (p *tomlParser) parseArray(depth int) ([]string, string, error) {
 			}
 			elems = append(elems, tok)
 		}
-		p.skipWSAndComments(true)
+		p.skipWSAndComments()
 		if p.pos >= len(p.src) {
 			return nil, "", fmt.Errorf("%s:%d: unclosed TOML array", p.relPath, startLine)
 		}
@@ -431,12 +449,36 @@ func (p *tomlParser) parseString() (string, error) {
 	quote := p.src[p.pos]
 	if p.pos+2 < len(p.src) && p.src[p.pos+1] == quote && p.src[p.pos+2] == quote {
 		p.pos += 3
-		delim := string([]byte{quote, quote, quote})
+		// Per TOML spec, a single newline immediately after the opening delimiter is trimmed.
+		if p.pos < len(p.src) && p.src[p.pos] == '\r' && p.pos+1 < len(p.src) && p.src[p.pos+1] == '\n' {
+			p.pos += 2
+			p.line++
+		} else if p.pos < len(p.src) && p.src[p.pos] == '\n' {
+			p.pos++
+			p.line++
+		}
 		var b strings.Builder
 		for p.pos < len(p.src) {
-			if strings.HasPrefix(p.src[p.pos:], delim) {
-				p.pos += 3
-				return b.String(), nil
+			if p.src[p.pos] == quote {
+				run := 0
+				for p.pos+run < len(p.src) && p.src[p.pos+run] == quote {
+					run++
+				}
+				if run >= 3 {
+					if run > 5 {
+						return "", fmt.Errorf("%s:%d: too many closing quotes in multiline TOML string", p.relPath, p.line)
+					}
+					for range run - 3 {
+						b.WriteByte(quote)
+					}
+					p.pos += run
+					return b.String(), nil
+				}
+				for range run {
+					b.WriteByte(quote)
+				}
+				p.pos += run
+				continue
 			}
 			if quote == '"' && p.src[p.pos] == '\\' {
 				if p.pos+1 >= len(p.src) {
@@ -445,7 +487,7 @@ func (p *tomlParser) parseString() (string, error) {
 				next := p.src[p.pos+1]
 				if next == '\n' || next == '\r' {
 					p.pos++
-					p.skipWSAndComments(true)
+					p.skipWSAndComments()
 					continue
 				}
 				ch, consumed, err := decodeTOMLEscape(p.src[p.pos:])
@@ -552,14 +594,14 @@ func (p *tomlParser) skipHorizWS() {
 	}
 }
 
-func (p *tomlParser) skipWSAndComments(skipNewlines bool) {
+func (p *tomlParser) skipWSAndComments() {
 	for p.pos < len(p.src) {
 		ch := p.src[p.pos]
 		if ch == ' ' || ch == '\t' {
 			p.pos++
 			continue
 		}
-		if skipNewlines && (ch == '\n' || ch == '\r') {
+		if ch == '\n' || ch == '\r' {
 			if ch == '\r' && p.pos+1 < len(p.src) && p.src[p.pos+1] == '\n' {
 				p.pos += 2
 			} else {
@@ -578,15 +620,47 @@ func (p *tomlParser) skipWSAndComments(skipNewlines bool) {
 	}
 }
 
-func (p *tomlParser) skipToLineEnd() {
-	p.skipWSAndComments(false)
-	if p.pos < len(p.src) && p.src[p.pos] == '\r' {
-		p.pos++
+func (p *tomlParser) recordTargetPath(fullKey, val string) {
+	switch fullKey {
+	case "lib.path":
+		p.hasCustomLib = true
+		p.targetPaths["lib.path"] = val
+	case "bin.path":
+		if p.binIdx >= 0 {
+			p.targetPaths[fmt.Sprintf("bin[%d].path", p.binIdx)] = val
+		}
+	case "test.path":
+		if p.testIdx >= 0 {
+			p.targetPaths[fmt.Sprintf("test[%d].path", p.testIdx)] = val
+		}
 	}
-	if p.pos < len(p.src) && p.src[p.pos] == '\n' {
+}
+
+func (p *tomlParser) skipToLineEnd() error {
+	p.skipHorizWS()
+	if p.pos >= len(p.src) {
+		return nil
+	}
+	if p.src[p.pos] == '#' {
+		for p.pos < len(p.src) && p.src[p.pos] != '\n' {
+			p.pos++
+		}
+	}
+	if p.pos >= len(p.src) {
+		return nil
+	}
+	if p.src[p.pos] == '\r' {
+		p.pos++
+		if p.pos >= len(p.src) || p.src[p.pos] != '\n' {
+			return fmt.Errorf("%s:%d: bare CR after TOML statement", p.relPath, p.line)
+		}
+	}
+	if p.src[p.pos] == '\n' {
 		p.pos++
 		p.line++
+		return nil
 	}
+	return fmt.Errorf("%s:%d: unexpected trailing token %q after TOML statement", p.relPath, p.line, p.src[p.pos])
 }
 
 func lastTOMLSeg(fullKey string) string {
@@ -691,7 +765,7 @@ func compareKaniCargoMeta(baseCrate, headCrate loadedCrate) []DriftViolation {
 	for _, p := range paths {
 		bm, hasBase := baseMeta[p]
 		hm, hasHead := headMeta[p]
-		if hasBase && len(bm.entries) > 0 && !hasHead {
+		if hasBase && (len(bm.entries) > 0 || len(bm.targetPaths) > 0) && !hasHead {
 			if _, parseBad := headErrs[p]; parseBad {
 				violations = append(violations, DriftViolation{
 					Kind:     "kani_metadata_changed",
@@ -711,6 +785,44 @@ func compareKaniCargoMeta(baseCrate, headCrate loadedCrate) []DriftViolation {
 				Detail:   fmt.Sprintf("Cargo.toml %s containing Kani metadata was deleted", p),
 			})
 			continue
+		}
+
+		// Compare custom Cargo target paths ([lib] path, [[bin]] path, [[test]] path).
+		tKeySet := make(map[string]bool, len(bm.targetPaths)+len(hm.targetPaths))
+		for tk := range bm.targetPaths {
+			tKeySet[tk] = true
+		}
+		for tk := range hm.targetPaths {
+			tKeySet[tk] = true
+		}
+		tKeys := make([]string, 0, len(tKeySet))
+		for tk := range tKeySet {
+			tKeys = append(tKeys, tk)
+		}
+		sort.Strings(tKeys)
+		for _, tk := range tKeys {
+			bv, inBase := bm.targetPaths[tk]
+			hv, inHead := hm.targetPaths[tk]
+			if inBase && inHead && bv == hv {
+				continue
+			}
+			bSig, hSig := bv, hv
+			if !inBase {
+				bSig = "<none>"
+			}
+			if !inHead {
+				hSig = "<removed>"
+			}
+			violations = append(violations, DriftViolation{
+				Kind:          "cargo_target_changed",
+				Name:          p + "::" + tk,
+				DeclKind:      "cargo_toml",
+				BaseFile:      p,
+				HeadFile:      p,
+				BaseSignature: bSig,
+				HeadSignature: hSig,
+				Detail:        fmt.Sprintf("Cargo target path %s in %s changed", tk, p),
+			})
 		}
 
 		// Compare every key present in base.
@@ -803,4 +915,65 @@ func sortedEntryKeys(m map[string]kaniMetaEntry) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+func computeCargoTargetRootsFromMeta(metaFiles []loadedRustMeta, files []ParsedFile) map[string]bool {
+	fileSet := make(map[string]bool, len(files))
+	for _, f := range files {
+		fileSet[f.RelPath] = true
+	}
+	roots := make(map[string]bool)
+	for _, m := range metaFiles {
+		if !isCargoTOMLPath(m.relPath) {
+			continue
+		}
+		pkgDir := path.Dir(m.relPath)
+		joinPkg := func(rel string) (string, bool) {
+			if pkgDir == "." {
+				return cleanCrateJoin(".", rel)
+			}
+			return cleanCrateJoin(pkgDir, rel)
+		}
+		meta, err := parseCargoKaniMeta(m.relPath, m.raw)
+		hasCustomLib := false
+		if err == nil {
+			hasCustomLib = meta.hasCustomLib
+			for _, targetRel := range meta.targetPaths {
+				if full, ok := joinPkg(targetRel); ok && fileSet[full] {
+					roots[full] = true
+				}
+			}
+		}
+		if !hasCustomLib {
+			if libRel, ok := joinPkg("src/lib.rs"); ok && fileSet[libRel] {
+				roots[libRel] = true
+			}
+		}
+		if mainRel, ok := joinPkg("src/main.rs"); ok && fileSet[mainRel] {
+			roots[mainRel] = true
+		}
+		binPrefix := "src/bin/"
+		testPrefix := "tests/"
+		if pkgDir != "." {
+			binPrefix = pkgDir + "/src/bin/"
+			testPrefix = pkgDir + "/tests/"
+		}
+		for _, f := range files {
+			if strings.HasPrefix(f.RelPath, binPrefix) {
+				rest := strings.TrimPrefix(f.RelPath, binPrefix)
+				if (!strings.Contains(rest, "/") && strings.HasSuffix(rest, ".rs")) ||
+					(strings.Count(rest, "/") == 1 && strings.HasSuffix(rest, "/main.rs")) {
+					roots[f.RelPath] = true
+				}
+			}
+			if strings.HasPrefix(f.RelPath, testPrefix) {
+				rest := strings.TrimPrefix(f.RelPath, testPrefix)
+				if (!strings.Contains(rest, "/") && strings.HasSuffix(rest, ".rs")) ||
+					(strings.Count(rest, "/") == 1 && strings.HasSuffix(rest, "/main.rs")) {
+					roots[f.RelPath] = true
+				}
+			}
+		}
+	}
+	return roots
 }
