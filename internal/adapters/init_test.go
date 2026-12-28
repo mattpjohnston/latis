@@ -291,8 +291,8 @@ func compareSemverForTest(a, b parsedSemver) int {
 
 func TestDefaultReleaseVersionSupportsPackFlags(t *testing.T) {
 	// DefaultReleaseVersion stays pinned to the latest published GitHub release, which must also support --pack.
-	if adapters.DefaultReleaseVersion != "0.3.0-rc.2" {
-		t.Fatalf("DefaultReleaseVersion=%q, want published release %q", adapters.DefaultReleaseVersion, "0.3.0-rc.2")
+	if adapters.DefaultReleaseVersion != "0.3.0-rc.3" {
+		t.Fatalf("DefaultReleaseVersion=%q, want published release %q", adapters.DefaultReleaseVersion, "0.3.0-rc.3")
 	}
 	if compareSemverForTest(parseSemverForTest(t, adapters.DefaultReleaseVersion), parseSemverForTest(t, "0.3.0-rc.1")) < 0 {
 		t.Fatalf("DefaultReleaseVersion=%q must be >= 0.3.0-rc.1 to support --pack", adapters.DefaultReleaseVersion)
@@ -348,8 +348,8 @@ func TestDefaultReleaseVersionSupportsPackFlags(t *testing.T) {
 		t.Fatalf("copilot-setup-steps.yml should stay pinned to DefaultReleaseVersion + SHA256SUMS.txt:\n%s", string(copilotRaw))
 	}
 
-	// --pack agent-sec and --pack all CI workflow generation must reject missing or too-old release versions
-	// and emit SHA256SUMS.txt when given >= MinAgentSecReleaseVersion.
+	// --pack agent-sec and --pack all CI workflow generation succeed zero-config (pinning DefaultReleaseVersion)
+	// and still reject explicit release versions older than MinAgentSecReleaseVersion.
 	for _, tc := range []struct {
 		pack string
 		rel  string
@@ -358,8 +358,8 @@ func TestDefaultReleaseVersionSupportsPackFlags(t *testing.T) {
 		{pack: "all", rel: ".github/workflows/latis-security-gate.yml"},
 	} {
 		for _, target := range []string{"github-actions", "gitlab", "all"} {
-			if _, initErr := adapters.InitForPack(t.TempDir(), target, tc.pack); initErr == nil || !strings.Contains(initErr.Error(), "--release-version") {
-				t.Fatalf("InitForPack(%s, %s): expected --release-version error, got %v", target, tc.pack, initErr)
+			if _, initErr := adapters.InitForPack(t.TempDir(), target, tc.pack); initErr != nil {
+				t.Fatalf("InitForPack(%s, %s) zero-config: %v", target, tc.pack, initErr)
 			}
 			for _, oldVer := range []string{"0.2.0-rc.1", "0.3.0-rc.1", "0.3.0-rc.2"} {
 				if _, oldErr := adapters.InitWithOptions(t.TempDir(), target, adapters.InitOptions{
@@ -372,11 +372,8 @@ func TestDefaultReleaseVersionSupportsPackFlags(t *testing.T) {
 		}
 
 		dir := t.TempDir()
-		if _, initErr := adapters.InitWithOptions(dir, "all", adapters.InitOptions{
-			Pack:           tc.pack,
-			ReleaseVersion: adapters.MinAgentSecReleaseVersion,
-		}); initErr != nil {
-			t.Fatalf("InitWithOptions(all, %s, %s): %v", tc.pack, adapters.MinAgentSecReleaseVersion, initErr)
+		if _, initErr := adapters.InitForPack(dir, "all", tc.pack); initErr != nil {
+			t.Fatalf("InitForPack(all, %s): %v", tc.pack, initErr)
 		}
 		raw, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(tc.rel)))
 		if err != nil {
@@ -384,7 +381,7 @@ func TestDefaultReleaseVersionSupportsPackFlags(t *testing.T) {
 		}
 		body := string(raw)
 		if !strings.Contains(body, "--pack "+tc.pack) ||
-			!strings.Contains(body, `LATIS_VERSION: "`+adapters.MinAgentSecReleaseVersion+`"`) ||
+			!strings.Contains(body, `LATIS_VERSION: "`+adapters.DefaultReleaseVersion+`"`) ||
 			!strings.Contains(body, "SHA256SUMS.txt") ||
 			strings.Contains(body, "checksums.txt") {
 			t.Fatalf("%s missing expected pack/version/SHA256SUMS.txt:\n%s", tc.rel, body)
@@ -905,7 +902,17 @@ func TestInitReleaseVersionErrorsNameCallerFlag(t *testing.T) {
 		{flag: "", want: "--release-version"},
 		{flag: "--gate-release-version", want: "--gate-release-version"},
 	} {
-		for _, ver := range []string{"", "0.3.0-rc.2"} {
+		dir := t.TempDir()
+		if _, err := adapters.InitWithResult(dir, "github-actions", adapters.InitOptions{
+			Pack: "all", ReleaseVersion: "", ReleaseVersionFlag: tc.flag,
+		}); err != nil {
+			t.Fatalf("flag %q default version: unexpected error %v", tc.flag, err)
+		}
+		wf := readGenerated(t, dir, ".github/workflows/latis-security-gate.yml")
+		if !strings.Contains(wf, `LATIS_VERSION: "`+adapters.DefaultReleaseVersion+`"`) {
+			t.Fatalf("flag %q default version did not pin %s:\n%s", tc.flag, adapters.DefaultReleaseVersion, wf)
+		}
+		for _, ver := range []string{"0.3.0-rc.1", "0.3.0-rc.2"} {
 			_, err := adapters.InitWithResult(t.TempDir(), "github-actions", adapters.InitOptions{
 				Pack: "all", ReleaseVersion: ver, ReleaseVersionFlag: tc.flag,
 			})
@@ -1170,16 +1177,25 @@ func TestInitCopilotRequiresAgentSecReleaseVersion(t *testing.T) {
 	for _, pack := range []string{"agent-sec", "all"} {
 		t.Run(pack, func(t *testing.T) {
 			dir := t.TempDir()
-			if _, err := adapters.InitForPack(dir, "copilot", pack); err == nil || !strings.Contains(err.Error(), adapters.MinAgentSecReleaseVersion) {
-				t.Fatalf("InitForPack(copilot, %s) without version = %v, want min version error", pack, err)
+			resDefault, err := adapters.InitForPack(dir, "copilot", pack)
+			if err != nil {
+				t.Fatalf("InitForPack(copilot, %s) without version: %v", pack, err)
 			}
-			if _, err := adapters.InitWithResult(dir, "copilot", adapters.InitOptions{
+			if len(resDefault) == 0 {
+				t.Fatalf("expected files written for copilot/%s default version", pack)
+			}
+			copilotWF := readGenerated(t, dir, ".github/workflows/copilot-setup-steps.yml")
+			if !strings.Contains(copilotWF, `LATIS_VERSION: "`+adapters.DefaultReleaseVersion+`"`) ||
+				!strings.Contains(copilotWF, "SHA256SUMS.txt") {
+				t.Fatalf("copilot-setup-steps.yml should pin DefaultReleaseVersion + SHA256SUMS.txt:\n%s", copilotWF)
+			}
+			if _, oldErr := adapters.InitWithResult(t.TempDir(), "copilot", adapters.InitOptions{
 				Pack:           pack,
 				ReleaseVersion: "0.3.0-rc.2",
-			}); err == nil || !strings.Contains(err.Error(), adapters.MinAgentSecReleaseVersion) {
-				t.Fatalf("InitForPack(copilot, %s, 0.3.0-rc.2) = %v, want min version error", pack, err)
+			}); oldErr == nil || !strings.Contains(oldErr.Error(), adapters.MinAgentSecReleaseVersion) {
+				t.Fatalf("InitForPack(copilot, %s, 0.3.0-rc.2) = %v, want min version error", pack, oldErr)
 			}
-			res, err := adapters.InitWithResult(dir, "copilot", adapters.InitOptions{
+			res, err := adapters.InitWithResult(t.TempDir(), "copilot", adapters.InitOptions{
 				Pack:           pack,
 				ReleaseVersion: adapters.MinAgentSecReleaseVersion,
 			})

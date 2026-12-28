@@ -362,6 +362,18 @@ def parse_literal(raw: str) -> Any:
     try: return json.loads(raw)
     except json.JSONDecodeError: return raw
 
+def is_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+def json_values_equal(a: Any, b: Any) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a == b
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(json_values_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(json_values_equal(a[k], b[k]) for k in a)
+    return a == b
+
 def check_json_assertions(data: Any, exprs: list[str]) -> list[str]:
     failures: list[str] = []
     for expr in exprs:
@@ -374,10 +386,10 @@ def check_json_assertions(data: Any, exprs: list[str]) -> list[str]:
             failures.append(f"{expr}: path error ({exc})"); continue
         expected = expected_raw if isinstance(actual, str) and not (expected_raw.startswith('"') and expected_raw.endswith('"')) else parse_literal(expected_raw)
         ok = (
-            actual == expected if op == "=" else
-            actual != expected if op == "!=" else
-            isinstance(actual, (int, float)) and actual >= expected if op == ">=" else
-            isinstance(actual, (int, float)) and actual <= expected if op == "<=" else
+            json_values_equal(actual, expected) if op == "=" else
+            not json_values_equal(actual, expected) if op == "!=" else
+            is_number(actual) and is_number(expected) and actual >= expected if op == ">=" else
+            is_number(actual) and is_number(expected) and actual <= expected if op == "<=" else
             str(expected) in json.dumps(actual, sort_keys=True) or str(expected) in str(actual)
         )
         if not ok:

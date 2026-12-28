@@ -19,9 +19,9 @@ import (
 // Default release coordinates interpolated into generated CI workflows.
 const (
 	DefaultReleaseRepo = "mattpjohnston/latis"
-	// DefaultReleaseVersion pins PQC and hardening workflows and setup steps to the latest
+	// DefaultReleaseVersion pins generated CI workflows and setup steps to the latest
 	// published GitHub release so default `latis init` never fails on an unpublished tag.
-	DefaultReleaseVersion = "0.3.0-rc.2"
+	DefaultReleaseVersion = "0.3.0-rc.3"
 	// MinAgentSecReleaseVersion is the minimum Latis release version required for
 	// --pack agent-sec and --pack all CI gate workflows.
 	MinAgentSecReleaseVersion = "0.3.0-rc.3"
@@ -142,7 +142,7 @@ func InitWithOptions(repoRoot string, target string, opts InitOptions) ([]string
 
 // InitWithResult generates thin, zero-duplication adapter files for target inside the existing directory repoRoot.
 // Workflows pin DefaultReleaseVersion unless ReleaseVersion is set; --pack agent-sec and --pack all CI gates
-// require an explicit ReleaseVersion >= MinAgentSecReleaseVersion. Existing files that differ are skipped unless Force is set.
+// reject effective versions older than MinAgentSecReleaseVersion. Existing files that differ are skipped unless Force is set.
 func InitWithResult(repoRoot string, target string, opts InitOptions) (InitResult, error) {
 	res := InitResult{WrittenFiles: []string{}}
 	normPack, diffFlags, err := diffFlagsForPack(opts.Pack)
@@ -206,10 +206,14 @@ func InitWithResult(repoRoot string, target string, opts InitOptions) (InitResul
 			return res, fmt.Errorf("unknown adapter target %q (valid: %s)", cur, strings.Join(ValidTargets, ", "))
 		}
 		if (cur == "github-actions" || cur == "gitlab" || cur == "copilot") && (normPack == "agent-sec" || normPack == "all") {
-			if explicitVersion == "" {
-				return res, fmt.Errorf("CI workflow generation for --pack %s requires %s (minimum %s; no published release includes agent-sec yet)", normPack, versionFlag, MinAgentSecReleaseVersion)
+			effectiveVersion := explicitVersion
+			if effectiveVersion == "" {
+				effectiveVersion = DefaultReleaseVersion
 			}
-			if !releaseAtLeast(explicitVersion, MinAgentSecReleaseVersion) {
+			if !releaseAtLeast(effectiveVersion, MinAgentSecReleaseVersion) {
+				if explicitVersion == "" {
+					return res, fmt.Errorf("CI workflow generation for --pack %s requires %s (minimum %s; default %s predates agent-sec)", normPack, versionFlag, MinAgentSecReleaseVersion, DefaultReleaseVersion)
+				}
 				return res, fmt.Errorf("%s %q predates --pack %s support (minimum %s)", versionFlag, explicitVersion, normPack, MinAgentSecReleaseVersion)
 			}
 		}
