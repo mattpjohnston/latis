@@ -250,9 +250,10 @@ func icmpCandidateValues(headVal int, base []IngressRule, isType bool) []int {
 }
 
 type parsedNetRules struct {
-	allow     []IngressRule
-	deny      []IngressRule
-	unmodeled []string
+	allow          []IngressRule
+	deny           []IngressRule
+	unmodeled      []string
+	budgetExceeded bool
 }
 
 func parseNetworkResource(resType, addr string, obj map[string]any, st *diffState, side string) parsedNetRules {
@@ -485,8 +486,16 @@ func parseGoogleComputeFirewall(_ string, obj map[string]any) parsedNetRules {
 				for _, pfx := range prefixes {
 					rule := IngressRule{Protocol: proto, IgnorePorts: proto == "all", FromPort: pr[0], ToPort: pr[1], Prefix: pfx}
 					if isDeny {
+						if len(out.deny) >= MaxIngressRulesPerResource {
+							out.budgetExceeded = true
+							return
+						}
 						out.deny = append(out.deny, rule)
 					} else {
+						if len(out.allow) >= MaxIngressRulesPerResource {
+							out.budgetExceeded = true
+							return
+						}
 						out.allow = append(out.allow, rule)
 					}
 				}
@@ -561,8 +570,16 @@ func parseAzureNSGRule(_ string, obj map[string]any) parsedNetRules {
 		for _, pfx := range prefixes {
 			rule := IngressRule{Protocol: proto, FromPort: pr[0], ToPort: pr[1], Prefix: pfx}
 			if isDeny {
+				if len(out.deny) >= MaxIngressRulesPerResource {
+					out.budgetExceeded = true
+					return out
+				}
 				out.deny = append(out.deny, rule)
 			} else {
+				if len(out.allow) >= MaxIngressRulesPerResource {
+					out.budgetExceeded = true
+					return out
+				}
 				out.allow = append(out.allow, rule)
 			}
 		}
@@ -681,7 +698,9 @@ func compareNetworkResource(pair resourcePair, st *diffState) {
 	head := parseNetworkResource(pair.Type, pair.Address, pair.After, st, "head")
 
 	ruleCount := len(base.allow) + len(head.allow) + len(base.deny) + len(head.deny)
-	if len(base.allow) > MaxIngressRulesPerResource ||
+	if base.budgetExceeded ||
+		head.budgetExceeded ||
+		len(base.allow) > MaxIngressRulesPerResource ||
 		len(head.allow) > MaxIngressRulesPerResource ||
 		len(base.deny) > MaxIngressRulesPerResource ||
 		len(head.deny) > MaxIngressRulesPerResource ||

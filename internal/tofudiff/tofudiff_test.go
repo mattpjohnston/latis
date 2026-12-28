@@ -1141,3 +1141,147 @@ func TestCompareTofuGreptilePR51Regressions(t *testing.T) {
 		}
 	})
 }
+
+func TestCompareTofuR4Regressions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("evaluate_git_range_fails_closed_on_changed_tf_and_sets_workdir", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		mustGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		mustGit("init", "-b", "main")
+		mustGit("config", "user.name", "Latis Test")
+		mustGit("config", "user.email", "test@example.invalid")
+		infraDir := filepath.Join(repo, "infra")
+		if err := os.MkdirAll(infraDir, 0o755); err != nil {
+			t.Fatalf("mkdir infra: %v", err)
+		}
+		planFile := filepath.Join(infraDir, "plan.tfplan")
+		if err := os.WriteFile(planFile, []byte("PK\x03\x04base"), 0o600); err != nil {
+			t.Fatalf("write base tfplan: %v", err)
+		}
+		mustGit("add", ".")
+		mustGit("commit", "-m", "base binary plan")
+
+		mustGit("checkout", "-b", "bin-update")
+		if err := os.WriteFile(planFile, []byte("PK\x03\x04head"), 0o600); err != nil {
+			t.Fatalf("write head tfplan: %v", err)
+		}
+		mustGit("add", ".")
+		mustGit("commit", "-m", "head binary plan")
+
+		var gotWorkDirs []string
+		binRes := tofudiff.EvaluateGitRange(t.Context(), tofudiff.RangeOptions{
+			RepoRoot: repo,
+			RelPath:  "infra/plan.tfplan",
+			BaseSHA:  "main",
+			HeadSHA:  "bin-update",
+			LookPath: func(string) (string, error) { return "/fake/tofu", nil },
+			ExecCmd: func(_ context.Context, _ string, dir string, args ...string) ([]byte, error) {
+				gotWorkDirs = append(gotWorkDirs, dir)
+				return mustPlanJSON(t, makeState(map[string]any{
+					"address": "terraform_data.ok",
+					"mode":    "managed",
+					"type":    "terraform_data",
+					"name":    "ok",
+					"values":  map[string]any{"input": "ok"},
+				})), nil
+			},
+		})
+		if binRes.Outcome != model.OutcomeProven || len(gotWorkDirs) != 2 || gotWorkDirs[0] != infraDir || gotWorkDirs[1] != infraDir {
+			t.Fatalf("expected binary git range proven with WorkDir=%q, got outcome=%s dirs=%v err=%q", infraDir, binRes.Outcome, gotWorkDirs, binRes.Error)
+		}
+
+		mustGit("checkout", "-b", "tf-drift", "main")
+		if err := os.WriteFile(filepath.Join(infraDir, "sg.tf"), []byte("# modified\n"), 0o600); err != nil {
+			t.Fatalf("write sg.tf: %v", err)
+		}
+		mustGit("add", ".")
+		mustGit("commit", "-m", "modify sg.tf")
+
+		driftRes := tofudiff.EvaluateGitRange(t.Context(), tofudiff.RangeOptions{
+			RepoRoot: repo,
+			RelPath:  "infra/plan.tfplan",
+			BaseSHA:  "main",
+			HeadSHA:  "tf-drift",
+		})
+		if driftRes.Outcome != model.OutcomeUnknown || driftRes.ReasonCode != model.ReasonIncompleteInputs || !slices.Contains(driftRes.Unsupported, "committed_plan_unverified_against_iac_source_changes") {
+			t.Fatalf("expected git range IaC drift unknown/incomplete_inputs, got %+v", driftRes)
+		}
+	})
+
+	t.Run("cloudfront_removed_and_reordered_ordered_behaviors", func(t *testing.T) {
+		t.Parallel()
+		removed := makeSinglePlan(makeResourceChange(
+			"aws_cloudfront_distribution.rem", "aws_cloudfront_distribution", []string{"update"},
+			map[string]any{
+				"default_cache_behavior": []any{map[string]any{"viewer_protocol_policy": "allow-all"}},
+				"ordered_cache_behavior": []any{map[string]any{"path_pattern": "/api/*", "viewer_protocol_policy": "https-only"}},
+			},
+			map[string]any{
+				"default_cache_behavior": []any{map[string]any{"viewer_protocol_policy": "allow-all"}},
+				"ordered_cache_behavior": []any{},
+			},
+			nil,
+		))
+		r1 := tofudiff.ComparePlanBytes(mustPlanJSON(t, removed), tofudiff.Options{})
+		if r1.Outcome != model.OutcomeDisproven || r1.ReasonCode != model.ReasonCounterexampleFound {
+			t.Fatalf("expected removed https-only ordered behavior falling back to allow-all disproven, got %+v", r1)
+		}
+
+		reordered := makeSinglePlan(makeResourceChange(
+			"aws_cloudfront_distribution.reord", "aws_cloudfront_distribution", []string{"update"},
+			map[string]any{
+				"default_cache_behavior": []any{map[string]any{"viewer_protocol_policy": "https-only"}},
+				"ordered_cache_behavior": []any{
+					map[string]any{"path_pattern": "/a/*", "viewer_protocol_policy": "https-only"},
+					map[string]any{"path_pattern": "/b/*", "viewer_protocol_policy": "redirect-to-https"},
+				},
+			},
+			map[string]any{
+				"default_cache_behavior": []any{map[string]any{"viewer_protocol_policy": "https-only"}},
+				"ordered_cache_behavior": []any{
+					map[string]any{"path_pattern": "/b/*", "viewer_protocol_policy": "redirect-to-https"},
+					map[string]any{"path_pattern": "/a/*", "viewer_protocol_policy": "https-only"},
+				},
+			},
+			nil,
+		))
+		r2 := tofudiff.ComparePlanBytes(mustPlanJSON(t, reordered), tofudiff.Options{})
+		if r2.Outcome != model.OutcomeUnknown || r2.ReasonCode != model.ReasonUnsupportedSemantics || !slices.Contains(r2.Unsupported, "cloudfront_ordered_behavior_reordered:aws_cloudfront_distribution.reord") {
+			t.Fatalf("expected reordered ordered_cache_behavior unknown/unsupported_semantics, got %+v", r2)
+		}
+	})
+
+	t.Run("gcp_cartesian_rule_cap_trips_before_full_allocation", func(t *testing.T) {
+		t.Parallel()
+		ports := make([]any, 0, 100)
+		for i := range 100 {
+			ports = append(ports, string(rune('0'+i/100))+string(rune('0'+(i/10)%10))+string(rune('0'+i%10)))
+		}
+		prefixes := make([]any, 0, 100)
+		for i := range 100 {
+			prefixes = append(prefixes, netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, byte(i), 0}), 24).String())
+		}
+		plan := makeSinglePlan(makeResourceChange(
+			"google_compute_firewall.cartesian", "google_compute_firewall", []string{"create"},
+			nil,
+			map[string]any{
+				"direction":     "INGRESS",
+				"source_ranges": prefixes,
+				"allow":         []any{map[string]any{"protocol": "tcp", "ports": ports}},
+			},
+			nil,
+		))
+		res := tofudiff.ComparePlanBytes(mustPlanJSON(t, plan), tofudiff.Options{})
+		if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonSolverBudgetExhausted || res.Obligation.Coverage.CompleteForScope {
+			t.Fatalf("expected GCP 100x100 Cartesian product to trip solver_budget_exhausted, got %+v", res)
+		}
+	})
+}

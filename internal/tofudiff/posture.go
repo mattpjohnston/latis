@@ -2,6 +2,7 @@ package tofudiff
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/mattpjohnston/latis/internal/model"
@@ -302,7 +303,9 @@ func compareS3BucketACL(pair resourcePair, st *diffState) {
 	if baseUnkACL || baseUnkACP {
 		return
 	}
-	headGrants := append(headACLGrants, headACPGrants...)
+	headGrants := make([]s3GrantPerm, 0, len(headACLGrants)+len(headACPGrants))
+	headGrants = append(headGrants, headACLGrants...)
+	headGrants = append(headGrants, headACPGrants...)
 	for _, hg := range headGrants {
 		if hg.scope <= s3ScopeNone || hg.perms == 0 {
 			continue
@@ -691,13 +694,12 @@ func compareCloudFrontViewerProtocolPolicy(pair resourcePair, st *diffState) {
 		}
 	}
 
-	var baseDefPol string
-	if !hasUnknownAttr(pair.AfterUnknown, "default_cache_behavior") && !hasUnknownAttr(pair.BaseUnknown, "default_cache_behavior") {
-		baseDefPol = extractNestedString(pair.Before, "default_cache_behavior", "viewer_protocol_policy")
-		headDefPol := extractNestedString(pair.After, "default_cache_behavior", "viewer_protocol_policy")
+	var baseDefPol, headDefPol string
+	defKnown := !hasUnknownAttr(pair.AfterUnknown, "default_cache_behavior") && !hasUnknownAttr(pair.BaseUnknown, "default_cache_behavior")
+	baseDefPol = extractNestedString(pair.Before, "default_cache_behavior", "viewer_protocol_policy")
+	if defKnown {
+		headDefPol = extractNestedString(pair.After, "default_cache_behavior", "viewer_protocol_policy")
 		checkOne("default_cache_behavior.viewer_protocol_policy", baseDefPol, headDefPol)
-	} else {
-		baseDefPol = extractNestedString(pair.Before, "default_cache_behavior", "viewer_protocol_policy")
 	}
 
 	if hasUnknownAttr(pair.AfterUnknown, "ordered_cache_behavior") || hasUnknownAttr(pair.BaseUnknown, "ordered_cache_behavior") {
@@ -710,12 +712,40 @@ func compareCloudFrontViewerProtocolPolicy(pair resourcePair, st *diffState) {
 		return
 	}
 	baseByPattern := make(map[string]string, len(baseOrd))
+	var baseOrder []string
 	for _, b := range baseOrd {
 		pat, _ := asString(b["path_pattern"])
+		pat = strings.TrimSpace(pat)
 		pol, _ := asString(b["viewer_protocol_policy"])
-		if strings.TrimSpace(pat) != "" {
-			baseByPattern[strings.TrimSpace(pat)] = pol
+		if pat != "" {
+			baseByPattern[pat] = pol
+			baseOrder = append(baseOrder, pat)
 		}
+	}
+	headByPattern := make(map[string]bool, len(headOrd))
+	var headOrder []string
+	for _, h := range headOrd {
+		pat, _ := asString(h["path_pattern"])
+		pat = strings.TrimSpace(pat)
+		if pat != "" {
+			headByPattern[pat] = true
+			headOrder = append(headOrder, pat)
+		}
+	}
+	// CloudFront evaluates ordered_cache_behavior first-match; fail closed if remaining patterns reorder.
+	var commonBase, commonHead []string
+	for _, pat := range baseOrder {
+		if headByPattern[pat] {
+			commonBase = append(commonBase, pat)
+		}
+	}
+	for _, pat := range headOrder {
+		if _, ok := baseByPattern[pat]; ok {
+			commonHead = append(commonHead, pat)
+		}
+	}
+	if !slices.Equal(commonBase, commonHead) {
+		st.addUnsupported("cloudfront_ordered_behavior_reordered:"+pair.Address, false)
 	}
 	for i, h := range headOrd {
 		pat, _ := asString(h["path_pattern"])
@@ -723,19 +753,31 @@ func compareCloudFrontViewerProtocolPolicy(pair resourcePair, st *diffState) {
 		hPol, _ := asString(h["viewer_protocol_policy"])
 		bPol := ""
 		attr := fmt.Sprintf("ordered_cache_behavior[%d].viewer_protocol_policy", i)
-		if pat != "" {
+		switch {
+		case pat != "":
 			attr = fmt.Sprintf("ordered_cache_behavior[%s].viewer_protocol_policy", pat)
 			if matched, ok := baseByPattern[pat]; ok {
 				bPol = matched
 			} else {
 				bPol = baseDefPol
 			}
-		} else if i < len(baseOrd) {
+		case i < len(baseOrd):
 			bPol, _ = asString(baseOrd[i]["viewer_protocol_policy"])
-		} else {
+		default:
 			bPol = baseDefPol
 		}
 		checkOne(attr, bPol, hPol)
+	}
+	// Removed base ordered_cache_behavior entries fall back to head's default_cache_behavior.
+	if defKnown {
+		for _, b := range baseOrd {
+			pat, _ := asString(b["path_pattern"])
+			pat = strings.TrimSpace(pat)
+			if pat != "" && !headByPattern[pat] {
+				bPol, _ := asString(b["viewer_protocol_policy"])
+				checkOne(fmt.Sprintf("ordered_cache_behavior[%s].viewer_protocol_policy", pat), bPol, headDefPol)
+			}
+		}
 	}
 }
 

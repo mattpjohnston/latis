@@ -1,9 +1,11 @@
 package tofudiff
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"sort"
@@ -109,6 +111,44 @@ func EvaluateGitRange(ctx context.Context, opts RangeOptions) Result {
 	}
 	res.HeadSHA = headSHA
 
+	diffOut, diffErr := gitutil.Command(ctx, repoRoot, "diff", "--name-only", "-z", "--no-renames", baseSHA, headSHA).Output()
+	if diffErr != nil {
+		res.IOError = true
+		return finalizeResult(res, start, cmpOpts, model.OutcomeUnknown, model.ReasonIncompleteInputs, "failed to inspect changed files between base and head", diffErr.Error(), false, nil)
+	}
+	for _, entry := range bytes.Split(diffOut, []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		if IsIaCSourcePath(string(entry)) {
+			return finalizeResult(
+				res, start, cmpOpts,
+				model.OutcomeUnknown,
+				model.ReasonIncompleteInputs,
+				"committed OpenTofu plan cannot prove safety for modified .tf/.tofu/.tfvars source files in this commit range",
+				"",
+				false,
+				[]string{"committed_plan_unverified_against_iac_source_changes"},
+			)
+		}
+	}
+
+	if planDir := path.Dir(cleanRel); planDir != "" {
+		candDir := repoRoot
+		if planDir != "." {
+			candDir = filepath.Join(repoRoot, filepath.FromSlash(planDir))
+		}
+		if info, statErr := os.Stat(candDir); statErr == nil && info.IsDir() {
+			absRepo, rErr := filepath.Abs(repoRoot)
+			absCand, cErr := filepath.Abs(candDir)
+			if rErr == nil && cErr == nil {
+				if rel, relErr := filepath.Rel(absRepo, absCand); relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					cmpOpts.WorkDir = absCand
+				}
+			}
+		}
+	}
+
 	headTree := gitutil.NewSSHTree(ctx, repoRoot, headSHA)
 	headBytes, headIsLink, _, headReadErr := headTree.ReadEntryBounded(cleanRel, MaxPlanBytes)
 	if headReadErr != nil {
@@ -134,7 +174,7 @@ func EvaluateGitRange(ctx context.Context, opts RangeOptions) Result {
 			return finalizeResult(res, start, cmpOpts, model.OutcomeUnknown, model.ReasonIncompleteInputs, fmt.Sprintf("read base plan %s failed", cleanRel), baseReadErr.Error(), false, nil)
 		}
 		// New plan added at head: evaluate it as a single rendered plan.
-		r := comparePlanSource("", headBytes, cmpOpts)
+		r := comparePlanSource(cleanRel, headBytes, cmpOpts)
 		r.Repo = repoRoot
 		r.File = cleanRel
 		r.BaseSHA = baseSHA
@@ -147,13 +187,25 @@ func EvaluateGitRange(ctx context.Context, opts RangeOptions) Result {
 		return finalizeResult(res, start, cmpOpts, model.OutcomeUnknown, model.ReasonIncompleteInputs, fmt.Sprintf("base plan %s must not be a symlink", cleanRel), "symlink rejected", false, nil)
 	}
 
-	r := compareTwoPlanSources("", "", baseBytes, headBytes, cmpOpts)
+	r := compareTwoPlanSources(cleanRel, cleanRel, baseBytes, headBytes, cmpOpts)
 	r.Repo = repoRoot
 	r.File = cleanRel
 	r.BaseSHA = baseSHA
 	r.HeadSHA = headSHA
 	r.Obligation = buildObligation(cmpOpts, r.baseDigest, r.headDigest, r.Outcome, r.ReasonCode, r.Obligation.Coverage.CompleteForScope, r.Unsupported, r.Counterexample, r.UsedExec)
 	return r
+}
+
+// IsIaCSourcePath reports whether p is an OpenTofu/Terraform source or variable file
+// whose edits cannot be proven safe by a caller-supplied committed rendered plan alone.
+func IsIaCSourcePath(p string) bool {
+	lower := strings.ToLower(p)
+	for _, suf := range []string{".tf", ".tofu", ".tf.json", ".tofu.json", ".tfvars", ".tfvars.json"} {
+		if strings.HasSuffix(lower, suf) {
+			return true
+		}
+	}
+	return false
 }
 
 func comparePlanSource(filePath string, raw []byte, opts Options) Result {

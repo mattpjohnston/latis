@@ -620,19 +620,9 @@ func checkLean4GateAtCommit(
 	return chk
 }
 
-func isIaCSourcePath(p string) bool {
-	lower := strings.ToLower(p)
-	for _, suf := range []string{".tf", ".tofu", ".tf.json", ".tofu.json", ".tfvars", ".tfvars.json"} {
-		if strings.HasSuffix(lower, suf) {
-			return true
-		}
-	}
-	return false
-}
-
 func hasChangedIaCSource(changes []gitFileChange) bool {
 	for _, ch := range changes {
-		if isIaCSourcePath(ch.Path) {
+		if tofudiff.IsIaCSourcePath(ch.Path) {
 			return true
 		}
 	}
