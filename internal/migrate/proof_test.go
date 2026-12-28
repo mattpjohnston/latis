@@ -858,6 +858,26 @@ func TestProofStepOptionValidation(t *testing.T) {
 			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, SMTProblemPath: "a.smt2", SMTProofPath: "a.alethe", SMTObligationID: "sat.lrat.unsat"},
 			want: "smt.cert.",
 		},
+		{
+			name: "escaping_quint_dir",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, QuintDir: "../outside"},
+			want: "repository-relative",
+		},
+		{
+			name: "quint_invariants_without_dir",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, QuintInvariants: []string{"safetyInv"}},
+			want: "--quint-dir",
+		},
+		{
+			name: "quint_negative_max_steps",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, QuintDir: "specs", QuintMaxSteps: -1},
+			want: ">= 0",
+		},
+		{
+			name: "quint_inductive_without_dir",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, QuintInductiveInvariant: "indInv"},
+			want: "--quint-dir",
+		},
 	}
 
 	for _, tc := range cases {
@@ -1367,5 +1387,125 @@ func TestVerifyStepSMTCertFakeCarcaraExecReplayAccepts(t *testing.T) {
 	}
 	if !ver.ChangeAccepted || ver.Replay != receipt.ReplayMatched {
 		t.Fatalf("expected ChangeAccepted=true and Replay=matched, got %+v", ver)
+	}
+}
+
+func TestProofQuintAntiDriftAndVacuityUnderNoExecAndPassiveReplay(t *testing.T) {
+	t.Parallel()
+
+	baseQnt := "module Spec {\n  var count: int\n  val safetyInv = count >= 0\n  action step = count' = count + 1\n}\n"
+	weakQnt := "module Spec {\n  var count: int\n  val safetyInv = count >= -1\n  action step = count' = count + 1\n}\n"
+	vacQnt := "module Spec {\n  var count: int\n  val safetyInv = (true)\n  action step = count' = count + 1\n}\n"
+
+	dir := initGitRepo(t, map[string]string{
+		"specs/Spec.qnt": baseQnt,
+	})
+	commitFile(t, dir, "drift-quint", "specs/Spec.qnt", weakQnt, "weaken quint invariant")
+	mustGit(t, dir, "checkout", "main")
+	commitFile(t, dir, "vacuous-quint", "specs/Spec.qnt", vacQnt, "vacuous true quint invariant")
+	mustGit(t, dir, "checkout", "main")
+
+	pol := defaultPolicy(t)
+	for _, tc := range []struct {
+		branch string
+		name   string
+	}{
+		{"drift-quint", "anti_drift"},
+		{"vacuous-quint", "vacuous_true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rcptPath := filepath.Join(t.TempDir(), "quint.receipt.json")
+			rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+				RepoRoot:        dir,
+				Policy:          pol,
+				BaseRef:         "main",
+				HeadRef:         tc.branch,
+				NoExec:          true,
+				ReceiptPath:     rcptPath,
+				QuintDir:        "specs",
+				QuintInvariants: []string{"safetyInv"},
+				QuintMaxSteps:   10,
+			})
+			if err != nil {
+				t.Fatalf("RunVerifyStep quint %s: %v", tc.name, err)
+			}
+			if rep.Verdict != model.VerifyVerdictFailed {
+				t.Fatalf("expected Verdict=failed, got %q (checks=%+v)", rep.Verdict, rep.Checks)
+			}
+			qChk, ok := findCheckByName(rep.Checks, "quint-gate")
+			if !ok || qChk.Passed ||
+				qChk.Outcome != model.OutcomeDisproven ||
+				qChk.ReasonCode != model.ReasonSpecWeakened ||
+				qChk.EvidenceMethod != model.MethodDeterministicGitTree ||
+				qChk.Counterexample == nil {
+				t.Fatalf("expected deterministic disproven/spec_weakened quint-gate with counterexample, got %+v", qChk)
+			}
+
+			// Forging the receipt to claim quint-gate passed must still be caught under passive replay.
+			forged := loadReceiptFromDisk(t, rcptPath)
+			for i := range forged.Checks {
+				if forged.Checks[i].Name == "quint-gate" {
+					forged.Checks[i].Passed = true
+					forged.Checks[i].Outcome = model.OutcomeProven
+					forged.Checks[i].FailureCode = model.FailureNone
+					forged.Checks[i].ReasonCode = model.ReasonNone
+				}
+			}
+			for i := range forged.Obligations {
+				forged.Obligations[i].Outcome = model.OutcomeProven
+				forged.Obligations[i].ReasonCode = model.ReasonNone
+				forged.Obligations[i].Coverage.CompleteForScope = true
+			}
+			forged.Verdict = model.VerifyVerdictPassed
+			if sealErr := receipt.NormalizeAndSeal(forged); sealErr != nil {
+				t.Fatalf("NormalizeAndSeal forged quint receipt: %v", sealErr)
+			}
+			forgedPath := filepath.Join(t.TempDir(), "forged-quint.receipt.json")
+			if writeErr := migrate.WriteReceiptAtomic(forgedPath, forged); writeErr != nil {
+				t.Fatalf("WriteReceiptAtomic forged quint receipt: %v", writeErr)
+			}
+			ver, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+				ReceiptPath: forgedPath,
+				RepoRoot:    dir,
+				Replay:      true,
+				AllowExec:   false,
+			})
+			if err != nil {
+				t.Fatalf("VerifyReceipt forged quint: %v", err)
+			}
+			if ver.Replay != receipt.ReplayMismatch || ver.ChangeAccepted {
+				t.Fatalf("expected passive replay to refute forged Quint receipt, got %+v", ver)
+			}
+		})
+	}
+
+	// Clean action-only edit under --no-exec emits environmental MethodWorkingDirCommand and suggests --allow-exec.
+	actionQnt := "module Spec {\n  var count: int\n  val safetyInv = count >= 0\n  action step = count' = count + 2\n}\n"
+	commitFile(t, dir, "action-quint", "specs/Spec.qnt", actionQnt, "edit action body")
+	mustGit(t, dir, "checkout", "main")
+	cleanRcpt := filepath.Join(t.TempDir(), "quint-clean.receipt.json")
+	cleanRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:        dir,
+		Policy:          pol,
+		BaseRef:         "main",
+		HeadRef:         "action-quint",
+		NoExec:          true,
+		ReceiptPath:     cleanRcpt,
+		QuintDir:        "specs",
+		QuintInvariants: []string{"safetyInv"},
+		QuintMaxSteps:   10,
+	})
+	if err != nil {
+		t.Fatalf("RunVerifyStep quint clean action edit: %v", err)
+	}
+	cleanChk, ok := findCheckByName(cleanRep.Checks, "quint-gate")
+	if !ok || cleanChk.Outcome != model.OutcomeUnknown ||
+		cleanChk.ReasonCode != model.ReasonExecDisabled ||
+		cleanChk.EvidenceMethod != model.MethodWorkingDirCommand {
+		t.Fatalf("expected environmental unknown/exec_disabled quint-gate, got %+v", cleanChk)
+	}
+	md := migrate.RenderVerifyStepMarkdown(cleanRep)
+	if !strings.Contains(md, "--allow-exec") {
+		t.Fatalf("expected --allow-exec in verify-step markdown hint, got:\n%s", md)
 	}
 }

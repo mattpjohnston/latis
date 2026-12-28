@@ -168,6 +168,14 @@ func obligationMatchesBuiltinBinding(ob ObligationEntry, r *Receipt) bool {
 	case ob.ID == "lean4.lake_build" || ob.ID == "lean4.theorem_signature.anti_drift":
 		return ob.Engine.Name == "lean4" &&
 			ob.Scope == "lean4-project/v1"
+	case ob.ID == "quint.spec.verify" || ob.ID == "quint.spec.anti_drift":
+		return r != nil &&
+			r.ProofConfig != nil &&
+			r.ProofConfig.QuintDir != "" &&
+			ob.Outcome == model.OutcomeProven &&
+			ob.Engine.Name == "quint" &&
+			ob.Scope == "quint-spec/v1" &&
+			ob.Evidence.Kind == model.EvidenceSolverResult
 	case ob.ID == "sshd.effective_config.non_regression" || strings.HasPrefix(ob.ID, "sshd.effective_config.non_regression:"):
 		return ob.Engine.Name == "latis-sshd-diff" &&
 			ob.Scope == "sshd-rendered/v1"

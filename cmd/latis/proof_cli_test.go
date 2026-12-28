@@ -11,6 +11,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/lean4"
 	"github.com/mattpjohnston/latis/internal/lrat"
 	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/quintgate"
 	"github.com/mattpjohnston/latis/internal/receipt"
 	"github.com/mattpjohnston/latis/internal/smtcert"
 	"github.com/mattpjohnston/latis/internal/sshdiff"
@@ -184,6 +185,98 @@ func TestCLIProofLean(t *testing.T) {
 		driftParsed.Counterexample == nil {
 		t.Fatalf("expected disproven/spec_weakened with counterexample, got %+v", driftParsed)
 	}
+}
+
+func TestCLIProofQuint(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+
+	// Help returns exit 0.
+	assertExitCode(t, runLatis(t, tmp, "help", "proof", "quint"), 0)
+
+	// Non-git standalone directory with --no-exec exits 1 (unknown/exec_disabled).
+	standaloneDir := filepath.Join(tmp, "standalone-quint")
+	writeTestFile(t, standaloneDir, "Spec.qnt", "module Spec { var count: int val safetyInv = count >= 0 action step = count' = count + 1 }\n")
+
+	noExecRes := runLatis(t, tmp, "proof", "quint", standaloneDir, "--no-exec", "--json")
+	assertExitCode(t, noExecRes, 1)
+	var noExecParsed quintgate.Result
+	if err := json.Unmarshal([]byte(noExecRes.stdout), &noExecParsed); err != nil {
+		t.Fatalf("unmarshal quint no-exec JSON: %v\n%s", err, noExecRes.stdout)
+	}
+	if noExecParsed.Outcome != model.OutcomeUnknown || noExecParsed.ReasonCode != model.ReasonExecDisabled {
+		t.Fatalf("unexpected quint no-exec result: %+v", noExecParsed)
+	}
+
+	// Without quint on PATH, non-no-exec reports checker_unavailable (exit 1).
+	if _, lookErr := exec.LookPath("quint"); lookErr != nil {
+		unavailRes := runLatis(t, tmp, "proof", "quint", standaloneDir, "--json")
+		assertExitCode(t, unavailRes, 1)
+		var unavailParsed quintgate.Result
+		if err := json.Unmarshal([]byte(unavailRes.stdout), &unavailParsed); err != nil {
+			t.Fatalf("unmarshal quint unavail JSON: %v\n%s", err, unavailRes.stdout)
+		}
+		if unavailParsed.Outcome != model.OutcomeUnknown || unavailParsed.ReasonCode != model.ReasonCheckerUnavailable {
+			t.Fatalf("unexpected quint unavailable result: %+v", unavailParsed)
+		}
+	}
+
+	// Git repo anti-drift and vacuity catch weakened/vacuous invariants even under --no-exec.
+	repo := filepath.Join(tmp, "quint-repo")
+	mustGit := initTestGitRepo(t, repo)
+	writeTestFile(t, repo, "specs/Spec.qnt", "module Spec {\n  var count: int\n  val safetyInv = count >= 0\n  action step = count' = count + 1\n}\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "baseline spec")
+	mustGit("checkout", "-b", "weaken")
+	writeTestFile(t, repo, "specs/Spec.qnt", "module Spec {\n  var count: int\n  val safetyInv = count >= -1\n  action step = count' = count + 1\n}\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "weaken invariant")
+	mustGit("checkout", "main")
+	mustGit("checkout", "-b", "vacuous")
+	writeTestFile(t, repo, "specs/Spec.qnt", "module Spec {\n  var count: int\n  val safetyInv = (true)\n  action step = count' = count + 1\n}\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "vacuous true invariant")
+	mustGit("checkout", "main")
+
+	for _, branch := range []string{"weaken", "vacuous"} {
+		res := runLatis(t, tmp,
+			"proof", "quint", "specs",
+			"--repo", repo,
+			"--base", "main",
+			"--head", branch,
+			"--invariants", "safetyInv",
+			"--no-exec",
+			"--json",
+		)
+		assertExitCode(t, res, 1)
+		var parsed quintgate.Result
+		if err := json.Unmarshal([]byte(res.stdout), &parsed); err != nil {
+			t.Fatalf("unmarshal quint %s JSON: %v\n%s", branch, err, res.stdout)
+		}
+		if parsed.Outcome != model.OutcomeDisproven ||
+			parsed.ReasonCode != model.ReasonSpecWeakened ||
+			parsed.Counterexample == nil {
+			t.Fatalf("expected disproven/spec_weakened with counterexample for %s, got %+v", branch, parsed)
+		}
+	}
+
+	// verify-step wires --quint-dir / --quint-invariants / --quint-max-steps into ProofConfig and catches drift.
+	vsRes := runLatis(t, tmp,
+		"verify-step", repo,
+		"--base", "main",
+		"--head", "weaken",
+		"--no-exec",
+		"--quint-dir", "specs",
+		"--quint-invariants", "safetyInv",
+		"--quint-max-steps", "10",
+	)
+	assertExitCode(t, vsRes, 1)
+	if !strings.Contains(vsRes.stdout, `"quint-gate"`) || !strings.Contains(vsRes.stdout, `"spec_weakened"`) {
+		t.Fatalf("expected quint-gate spec_weakened in verify-step output:\n%s", vsRes.stdout)
+	}
+
+	// Negative --max-steps exits 2 (invalid argument).
+	assertExitCode(t, runLatis(t, tmp, "proof", "quint", standaloneDir, "--max-steps", "-1"), 2)
 }
 
 func TestCLIProofSSHDDiff(t *testing.T) {

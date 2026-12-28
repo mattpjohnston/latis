@@ -150,14 +150,14 @@ func RenderText(res Result) string {
 		headlineParts = append(headlineParts, model.SanitizeDisplayText(string(res.ReasonCode)))
 	}
 	headlineParts = append(headlineParts,
-		formatLeanCount(res.TheoremsChecked, "theorem", "theorems"),
-		formatLeanCount(res.FilesChecked, "file", "files"),
+		model.FormatCount(res.TheoremsChecked, "theorem", "theorems"),
+		model.FormatCount(res.FilesChecked, "file", "files"),
 	)
 	if len(res.DriftViolations) > 0 {
 		headlineParts = append(headlineParts, fmt.Sprintf("%d drift", len(res.DriftViolations)))
 	}
 	if len(res.AxiomViolations) > 0 {
-		headlineParts = append(headlineParts, formatLeanCount(len(res.AxiomViolations), "axiom violation", "axiom violations"))
+		headlineParts = append(headlineParts, model.FormatCount(len(res.AxiomViolations), "axiom violation", "axiom violations"))
 	}
 	fmt.Fprintf(&b, "Lean 4 Gate: %s (%s)\n", decision, strings.Join(headlineParts, ", "))
 
@@ -229,11 +229,4 @@ func RenderText(res Result) string {
 	}
 
 	return b.String()
-}
-
-func formatLeanCount(n int, singular, plural string) string {
-	if n == 1 {
-		return fmt.Sprintf("%d %s", n, singular)
-	}
-	return fmt.Sprintf("%d %s", n, plural)
 }

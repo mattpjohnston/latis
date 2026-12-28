@@ -209,6 +209,10 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 	smtObligationID := fs.String("smt-obligation-id", "", "optional receipt obligation ID for SMT proof verification")
 	leanDir := fs.String("lean-dir", "", "optional repository-relative Lean 4 project directory (use '.' for repo root)")
 	leanAxiomsCSV := fs.String("lean-axioms", "", "optional comma-separated approved Lean 4 axioms")
+	quintDir := fs.String("quint-dir", "", "optional repository-relative Quint spec directory (use '.' for repo root)")
+	quintInvariantsCSV := fs.String("quint-invariants", "", "optional comma-separated Quint invariant names to guard and verify")
+	quintMaxSteps := fs.Int("quint-max-steps", 0, "optional maximum trace steps passed to quint verify (0 uses quint default)")
+	quintInductiveInv := fs.String("quint-inductive-invariant", "", "optional Quint inductive invariant name passed to quint verify")
 	sshdSemanticDiff := fs.Bool("sshd-semantic-diff", false, "evaluate sshd -T semantic non-regression (H ⊆ B) on changed sshd_config files")
 	sshdMatchContext := fs.String("sshd-match-context", "", "optional sshd -T -C match context for --sshd-semantic-diff")
 	sshdStrictAlgSubset := fs.Bool("sshd-strict-alg-subset", false, "require strict algorithm subset without policy-aware PQC additions in --sshd-semantic-diff")
@@ -242,6 +246,7 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 	packExplicit := false
 	rulesExplicit := false
 	leanAxiomsExplicit := false
+	quintInvariantsExplicit := false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "pack":
@@ -250,6 +255,8 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 			rulesExplicit = true
 		case "lean-axioms":
 			leanAxiomsExplicit = true
+		case "quint-invariants":
+			quintInvariantsExplicit = true
 		}
 	})
 	if *planPath != "" && !packExplicit {
@@ -278,6 +285,14 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 			return 2, axErr
 		}
 	}
+	var quintInvariants []string
+	if quintInvariantsExplicit {
+		var invErr error
+		quintInvariants, invErr = parseCommaListStrict("--quint-invariants", *quintInvariantsCSV)
+		if invErr != nil {
+			return 2, invErr
+		}
+	}
 
 	if dirErr := requireDirectory("verify-step path", repo); dirErr != nil {
 		return 2, dirErr
@@ -291,38 +306,42 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 	}
 
 	rep, err := migrate.RunVerifyStep(ctx, migrate.VerifyStepOptions{
-		RepoRoot:             repo,
-		Policy:               pol,
-		PlanPath:             *planPath,
-		LoadedPlan:           loadedPlan,
-		StepID:               *stepID,
-		BaseRef:              *baseRef,
-		HeadRef:              *headRef,
-		Targets:              targets,
-		Rules:                rules,
-		NoExec:               *noExec,
-		Challenger:           *challenger,
-		ChallengerCmd:        *challengerCmd,
-		ChallengerModel:      *challengerModel,
-		AgentTimeout:         *agentTimeout,
-		RequiredManifestPath: *requiredManifest,
-		ReceiptPath:          *receiptPath,
-		LatisVersion:         version,
-		LRATCNFPath:          *lratCNF,
-		LRATProofPath:        *lratProof,
-		LRATObligationID:     *lratObligationID,
-		SMTProblemPath:       *smtProblem,
-		SMTProofPath:         *smtProof,
-		SMTFormat:            *smtFormat,
-		SMTObligationID:      *smtObligationID,
-		LeanDir:              *leanDir,
-		LeanApprovedAxioms:   leanAxioms,
-		SSHDSemanticDiff:     *sshdSemanticDiff,
-		SSHDMatchContext:     *sshdMatchContext,
-		SSHDStrictAlgSubset:  *sshdStrictAlgSubset,
-		TofuPlanPath:         *tofuPlan,
-		TofuBasePlanPath:     *tofuBasePlan,
-		TofuObligationID:     *tofuObligationID,
+		RepoRoot:                repo,
+		Policy:                  pol,
+		PlanPath:                *planPath,
+		LoadedPlan:              loadedPlan,
+		StepID:                  *stepID,
+		BaseRef:                 *baseRef,
+		HeadRef:                 *headRef,
+		Targets:                 targets,
+		Rules:                   rules,
+		NoExec:                  *noExec,
+		Challenger:              *challenger,
+		ChallengerCmd:           *challengerCmd,
+		ChallengerModel:         *challengerModel,
+		AgentTimeout:            *agentTimeout,
+		RequiredManifestPath:    *requiredManifest,
+		ReceiptPath:             *receiptPath,
+		LatisVersion:            version,
+		LRATCNFPath:             *lratCNF,
+		LRATProofPath:           *lratProof,
+		LRATObligationID:        *lratObligationID,
+		SMTProblemPath:          *smtProblem,
+		SMTProofPath:            *smtProof,
+		SMTFormat:               *smtFormat,
+		SMTObligationID:         *smtObligationID,
+		LeanDir:                 *leanDir,
+		LeanApprovedAxioms:      leanAxioms,
+		QuintDir:                *quintDir,
+		QuintInvariants:         quintInvariants,
+		QuintMaxSteps:           *quintMaxSteps,
+		QuintInductiveInvariant: *quintInductiveInv,
+		SSHDSemanticDiff:        *sshdSemanticDiff,
+		SSHDMatchContext:        *sshdMatchContext,
+		SSHDStrictAlgSubset:     *sshdStrictAlgSubset,
+		TofuPlanPath:            *tofuPlan,
+		TofuBasePlanPath:        *tofuBasePlan,
+		TofuObligationID:        *tofuObligationID,
 	})
 	if err != nil {
 		if isGitRefError(err) {
