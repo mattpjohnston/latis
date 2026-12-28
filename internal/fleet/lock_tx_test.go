@@ -956,7 +956,13 @@ func TestFleetRunReapsOnlyInternalLeasesOnRestart(t *testing.T) {
 		RepoPaths: []string{repo},
 		StateDir:  stateDir,
 		Migrate:   true,
-		Now:       clockAt(now.Add(10 * time.Second)),
+		Runner: funcRunner{
+			name: "fake-reap-runner",
+			fn: func(context.Context, migrate.AgentRequest) (migrate.AgentResponse, error) {
+				return migrate.AgentResponse{}, errors.New("unexpected runner invocation")
+			},
+		},
+		Now: clockAt(now.Add(10 * time.Second)),
 	}); err != nil {
 		t.Fatalf("fleet.Run should reap stale internal lease and succeed immediately: %v", err)
 	}
