@@ -4042,3 +4042,83 @@
 (echo "OBLIGATION:proof_9d_quint_receipt_binding")
 (check-sat)
 (pop)
+
+; ---------------------------------------------------------------------------
+; Proof 9e: Verus and Kani (rustproof) receipt obligation binding (model-level)
+; ---------------------------------------------------------------------------
+; Model-level receipt-binding invariant (consistent with Proofs 9c and 9d; not
+; an equivalence proof derived directly from the Go replay implementation) for
+; verus.*, kani.*, and rustproof.* obligations:
+;   - rustproof.* cannot be accepted as a proven obligation (anti-drift only),
+;   - verus.* / kani.* require matching ProofConfig dir (has_dir), matching
+;     engine/scope (engine_ok, scope_ok), method working_dir_command (method_ok),
+;     evidence.kind checked_proof_certificate (ev_checked_cert), and non-empty
+;     evidence.digest (has_digest),
+;   - allow_environmental_skip never bypasses replay for rustproof receipts
+;     (not env_skip_bypass).
+
+(define-fun rustproof_binding_ok
+  ((is_rustproof_prefix Bool)
+   (has_dir Bool)
+   (engine_ok Bool)
+   (scope_ok Bool)
+   (method_ok Bool)
+   (ev_checked_cert Bool)
+   (has_digest Bool)
+   (env_skip_bypass Bool)) Bool
+  (and (not is_rustproof_prefix)
+       has_dir
+       engine_ok
+       scope_ok
+       method_ok
+       ev_checked_cert
+       has_digest
+       (not env_skip_bypass)))
+
+(push)
+(declare-const c9e_rustproof_prefix Bool)
+(declare-const c9e_has_dir Bool)
+(declare-const c9e_engine_ok Bool)
+(declare-const c9e_scope_ok Bool)
+(declare-const c9e_method_ok Bool)
+(declare-const c9e_checked_cert Bool)
+(declare-const c9e_has_digest Bool)
+(declare-const c9e_env_skip Bool)
+(declare-const c9e_outcome ProofGateOutcome)
+(declare-const c9e_prov ReceiptProvenance)
+(declare-const c9e_complete Bool)
+(assert (rustproof_binding_ok c9e_rustproof_prefix c9e_has_dir c9e_engine_ok c9e_scope_ok c9e_method_ok c9e_checked_cert c9e_has_digest c9e_env_skip))
+(assert (proof_cert_obligation_accepted c9e_outcome c9e_prov c9e_complete))
+(echo "OBLIGATION:ctx_9e_rustproof_binding_witness")
+(check-sat)
+(pop)
+
+(push)
+(declare-const p9e_rustproof_prefix Bool)
+(declare-const p9e_has_dir Bool)
+(declare-const p9e_engine_ok Bool)
+(declare-const p9e_scope_ok Bool)
+(declare-const p9e_method_ok Bool)
+(declare-const p9e_checked_cert Bool)
+(declare-const p9e_has_digest Bool)
+(declare-const p9e_env_skip Bool)
+(declare-const p9e_outcome ProofGateOutcome)
+(declare-const p9e_prov ReceiptProvenance)
+(declare-const p9e_complete Bool)
+(assert (not
+  (=> (and (rustproof_binding_ok p9e_rustproof_prefix p9e_has_dir p9e_engine_ok p9e_scope_ok p9e_method_ok p9e_checked_cert p9e_has_digest p9e_env_skip)
+           (proof_cert_obligation_accepted p9e_outcome p9e_prov p9e_complete))
+      (and (not p9e_rustproof_prefix)
+           p9e_has_dir
+           p9e_engine_ok
+           p9e_scope_ok
+           p9e_method_ok
+           p9e_checked_cert
+           p9e_has_digest
+           (not p9e_env_skip)
+           (= p9e_outcome pg_proven)
+           (= p9e_prov rp_verified)
+           p9e_complete))))
+(echo "OBLIGATION:proof_9e_rustproof_receipt_binding")
+(check-sat)
+(pop)

@@ -354,6 +354,8 @@ func cloneProofConfig(cfg *receipt.ProofConfig) *receipt.ProofConfig {
 	cp := *cfg
 	cp.LeanApprovedAxioms = slices.Clone(cfg.LeanApprovedAxioms)
 	cp.QuintInvariants = slices.Clone(cfg.QuintInvariants)
+	cp.VerusEntries = slices.Clone(cfg.VerusEntries)
+	cp.KaniHarnesses = slices.Clone(cfg.KaniHarnesses)
 	cp.SSHDConfigs = slices.Clone(cfg.SSHDConfigs)
 	return &cp
 }

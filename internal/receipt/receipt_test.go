@@ -1926,6 +1926,10 @@ func TestProofConfigInvariantsAndBackwardsCompat(t *testing.T) {
 			QuintInvariants:         []string{"invB", "invA", "invB"},
 			QuintMaxSteps:           10,
 			QuintInductiveInvariant: "indInv",
+			VerusDir:                "verus",
+			VerusEntries:            []string{"src/main.rs", "src/lib.rs", "src/lib.rs"},
+			KaniDir:                 "kani",
+			KaniHarnesses:           []string{"check_b", "check_a", "check_a"},
 			SSHDSemanticDiff:        true,
 			SSHDConfigs:             []string{"ssh/b_sshd_config", "ssh/a_sshd_config", "ssh/a_sshd_config"},
 			SSHDMatchContext:        "user=root,host=localhost,addr=127.0.0.1",
@@ -1939,6 +1943,12 @@ func TestProofConfigInvariantsAndBackwardsCompat(t *testing.T) {
 		}
 		if !slices.Equal(r1.ProofConfig.QuintInvariants, []string{"invA", "invB"}) {
 			t.Fatalf("QuintInvariants not normalized: %v", r1.ProofConfig.QuintInvariants)
+		}
+		if !slices.Equal(r1.ProofConfig.VerusEntries, []string{"src/lib.rs", "src/main.rs"}) {
+			t.Fatalf("VerusEntries not normalized: %v", r1.ProofConfig.VerusEntries)
+		}
+		if !slices.Equal(r1.ProofConfig.KaniHarnesses, []string{"check_a", "check_b"}) {
+			t.Fatalf("KaniHarnesses not normalized: %v", r1.ProofConfig.KaniHarnesses)
 		}
 		if !slices.Equal(r1.ProofConfig.SSHDConfigs, []string{"ssh/a_sshd_config", "ssh/b_sshd_config"}) {
 			t.Fatalf("SSHDConfigs not normalized: %v", r1.ProofConfig.SSHDConfigs)
@@ -2085,6 +2095,30 @@ func TestProofConfigInvariantsAndBackwardsCompat(t *testing.T) {
 			{
 				name: "quint_inductive_vertical_tab",
 				cfg:  receipt.ProofConfig{QuintDir: "specs", QuintInductiveInvariant: "ind\vInv"},
+			},
+			{
+				name: "verus_dir_traversal",
+				cfg:  receipt.ProofConfig{VerusDir: "../verus"},
+			},
+			{
+				name: "verus_entries_without_dir",
+				cfg:  receipt.ProofConfig{VerusEntries: []string{"src/lib.rs"}},
+			},
+			{
+				name: "verus_entry_non_rs",
+				cfg:  receipt.ProofConfig{VerusDir: "verus", VerusEntries: []string{"Cargo.toml"}},
+			},
+			{
+				name: "kani_dir_traversal",
+				cfg:  receipt.ProofConfig{KaniDir: "../kani"},
+			},
+			{
+				name: "kani_harnesses_without_dir",
+				cfg:  receipt.ProofConfig{KaniHarnesses: []string{"check_a"}},
+			},
+			{
+				name: "kani_harness_flag_like",
+				cfg:  receipt.ProofConfig{KaniDir: "kani", KaniHarnesses: []string{"--all"}},
 			},
 			{
 				name: "sshd_config_traversal",
@@ -2764,4 +2798,154 @@ func TestParseReceiptDistinguishesWrongKindJSONDocuments(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRustProofReceiptObligationBindingAndNonSkippability(t *testing.T) {
+	t.Parallel()
+
+	spoofCases := []struct {
+		name string
+		cfg  *receipt.ProofConfig
+		ob   receipt.ObligationEntry
+	}{
+		{
+			name: "verus_missing_proof_config_dir",
+			ob: receipt.ObligationEntry{
+				ID:              "verus.spec.verify",
+				ProvenanceClass: model.ProvenanceIndependentlyVerified,
+				Method:          model.MethodWorkingDirCommand,
+				Outcome:         model.OutcomeProven,
+				Scope:           "verus-spec/v1",
+				Engine:          receipt.ObligationEngine{Name: "verus"},
+				Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+				Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceCheckedProofCertificate, Digest: "sha256:1111"},
+			},
+		},
+		{
+			name: "verus_wrong_evidence_kind",
+			cfg:  &receipt.ProofConfig{VerusDir: "verus"},
+			ob: receipt.ObligationEntry{
+				ID:              "verus.spec.verify",
+				ProvenanceClass: model.ProvenanceIndependentlyVerified,
+				Method:          model.MethodWorkingDirCommand,
+				Outcome:         model.OutcomeProven,
+				Scope:           "verus-spec/v1",
+				Engine:          receipt.ObligationEngine{Name: "verus"},
+				Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+				Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceSolverResult, Digest: "sha256:1111"},
+			},
+		},
+		{
+			name: "verus_missing_digest",
+			cfg:  &receipt.ProofConfig{VerusDir: "verus"},
+			ob: receipt.ObligationEntry{
+				ID:              "verus.spec.verify",
+				ProvenanceClass: model.ProvenanceIndependentlyVerified,
+				Method:          model.MethodWorkingDirCommand,
+				Outcome:         model.OutcomeProven,
+				Scope:           "verus-spec/v1",
+				Engine:          receipt.ObligationEngine{Name: "verus"},
+				Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+				Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceCheckedProofCertificate},
+			},
+		},
+		{
+			name: "kani_wrong_engine",
+			cfg:  &receipt.ProofConfig{KaniDir: "kani"},
+			ob: receipt.ObligationEntry{
+				ID:              "kani.harness.verify",
+				ProvenanceClass: model.ProvenanceIndependentlyVerified,
+				Method:          model.MethodWorkingDirCommand,
+				Outcome:         model.OutcomeProven,
+				Scope:           "kani-harness/v1",
+				Engine:          receipt.ObligationEngine{Name: "verus"},
+				Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+				Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceCheckedProofCertificate, Digest: "sha256:2222"},
+			},
+		},
+		{
+			name: "rustproof_prefix_cannot_satisfy_acceptance",
+			cfg:  &receipt.ProofConfig{VerusDir: "verus"},
+			ob: receipt.ObligationEntry{
+				ID:              "rustproof.spec.anti_drift",
+				ProvenanceClass: model.ProvenanceIndependentlyVerified,
+				Method:          model.MethodWorkingDirCommand,
+				Outcome:         model.OutcomeProven,
+				Scope:           "verus-spec/v1",
+				Engine:          receipt.ObligationEngine{Name: "verus"},
+				Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+				Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceCheckedProofCertificate, Digest: "sha256:3333"},
+			},
+		},
+	}
+
+	for _, tc := range spoofCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			in := makePassingAcceptanceInput(t)
+			in.Receipt.ProofConfig = tc.cfg
+			in.Receipt.Obligations = []receipt.ObligationEntry{tc.ob}
+			if err := receipt.NormalizeAndSeal(in.Receipt); err != nil {
+				t.Fatalf("NormalizeAndSeal: %v", err)
+			}
+			manifest := &receipt.RequiredManifest{
+				Schema:              receipt.ManifestSchemaVersion,
+				RequiredObligations: []string{tc.ob.ID},
+			}
+			if st, _ := receipt.EvaluateScopeCompleteness(in.Receipt, manifest); st != receipt.ScopeManifestUnmet {
+				t.Fatalf("expected ScopeManifestUnmet for %s, got %q", tc.name, st)
+			}
+			if res := receipt.EvaluateAcceptance(in); res.ChangeAccepted {
+				t.Fatalf("expected rejection for %s, got accepted: %+v", tc.name, res)
+			}
+		})
+	}
+
+	t.Run("missing_verus_and_kani_obligations_rejected", func(t *testing.T) {
+		t.Parallel()
+		for _, cfg := range []*receipt.ProofConfig{{VerusDir: "verus"}, {KaniDir: "kani"}} {
+			in := makePassingAcceptanceInput(t)
+			in.Receipt.ProofConfig = cfg
+			in.Receipt.Obligations = nil
+			if err := receipt.NormalizeAndSeal(in.Receipt); err != nil {
+				t.Fatalf("NormalizeAndSeal: %v", err)
+			}
+			if st, _ := receipt.EvaluateScopeCompleteness(in.Receipt, nil); st != receipt.ScopeManifestUnmet {
+				t.Fatalf("expected ScopeManifestUnmet for missing obligation with %+v, got %q", cfg, st)
+			}
+			if res := receipt.EvaluateAcceptance(in); res.ChangeAccepted {
+				t.Fatalf("expected acceptance rejected for missing obligation with %+v", cfg)
+			}
+		}
+	})
+
+	t.Run("allow_environmental_skip_never_bypasses_rustproof_and_valid_verus_accepted", func(t *testing.T) {
+		t.Parallel()
+		valid := makePassingAcceptanceInput(t)
+		valid.Receipt.ProofConfig = &receipt.ProofConfig{VerusDir: "verus"}
+		valid.Receipt.Obligations = []receipt.ObligationEntry{{
+			ID:              "verus.spec.verify",
+			ProvenanceClass: model.ProvenanceIndependentlyVerified,
+			Method:          model.MethodWorkingDirCommand,
+			Outcome:         model.OutcomeProven,
+			Scope:           "verus-spec/v1",
+			Engine:          receipt.ObligationEngine{Name: "verus"},
+			Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+			Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceCheckedProofCertificate, Digest: "sha256:4444"},
+		}}
+		if err := receipt.NormalizeAndSeal(valid.Receipt); err != nil {
+			t.Fatalf("NormalizeAndSeal valid: %v", err)
+		}
+		if res := receipt.EvaluateAcceptance(valid); !res.ChangeAccepted {
+			t.Fatalf("expected valid replayed verus obligation accepted, got %+v", res)
+		}
+
+		skipped := valid
+		skipped.Replay = receipt.ReplayEnvironmentalSkipped
+		skipped.AllowEnvironmentalSkip = true
+		skipped.DeterministicReplayMatched = true
+		if res := receipt.EvaluateAcceptance(skipped); res.ChangeAccepted {
+			t.Fatalf("expected AllowEnvironmentalSkip rejected for verus receipt, got %+v", res)
+		}
+	})
 }

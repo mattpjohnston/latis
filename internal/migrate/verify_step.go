@@ -60,6 +60,10 @@ type VerifyStepOptions struct {
 	QuintInvariants         []string
 	QuintMaxSteps           int
 	QuintInductiveInvariant string
+	VerusDir                string
+	VerusEntries            []string
+	KaniDir                 string
+	KaniHarnesses           []string
 	SSHDSemanticDiff        bool
 	SSHDMatchContext        string
 	SSHDStrictAlgSubset     bool
@@ -922,6 +926,10 @@ func verifyStepRetryCommand(opts VerifyStepOptions, hasStep bool) string {
 		add("--quint-max-steps", strconv.Itoa(opts.QuintMaxSteps))
 	}
 	add("--quint-inductive-invariant", opts.QuintInductiveInvariant)
+	add("--verus-dir", opts.VerusDir)
+	add("--verus-entries", strings.Join(opts.VerusEntries, ","))
+	add("--kani-dir", opts.KaniDir)
+	add("--kani-harnesses", strings.Join(opts.KaniHarnesses, ","))
 	if opts.SSHDSemanticDiff {
 		args = append(args, "--sshd-semantic-diff")
 	}
@@ -1147,6 +1155,12 @@ func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, 
 	if opts.QuintMaxSteps < 0 {
 		return nil, fmt.Errorf("invalid --quint-max-steps %d: must be >= 0", opts.QuintMaxSteps)
 	}
+	if opts.VerusDir != "" && strings.TrimSpace(opts.VerusDir) == "" {
+		return nil, errors.New("invalid --verus-dir: must not be whitespace-only")
+	}
+	if opts.KaniDir != "" && strings.TrimSpace(opts.KaniDir) == "" {
+		return nil, errors.New("invalid --kani-dir: must not be whitespace-only")
+	}
 	if opts.SSHDMatchContext != "" && strings.TrimSpace(opts.SSHDMatchContext) == "" {
 		return nil, errors.New("invalid --sshd-match-context: must not be whitespace-only")
 	}
@@ -1169,6 +1183,8 @@ func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, 
 		strings.ContainsRune(opts.LeanDir, 0) ||
 		strings.ContainsRune(opts.QuintDir, 0) ||
 		strings.ContainsRune(opts.QuintInductiveInvariant, 0) ||
+		strings.ContainsRune(opts.VerusDir, 0) ||
+		strings.ContainsRune(opts.KaniDir, 0) ||
 		strings.ContainsRune(opts.SSHDMatchContext, 0) ||
 		strings.ContainsRune(opts.TofuPlanPath, 0) ||
 		strings.ContainsRune(opts.TofuBasePlanPath, 0) ||
@@ -1196,6 +1212,12 @@ func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, 
 	if (len(opts.QuintInvariants) > 0 || opts.QuintMaxSteps > 0 || opts.QuintInductiveInvariant != "") && opts.QuintDir == "" {
 		return nil, errors.New("--quint-invariants, --quint-max-steps, and --quint-inductive-invariant require --quint-dir")
 	}
+	if len(opts.VerusEntries) > 0 && opts.VerusDir == "" {
+		return nil, errors.New("--verus-entries requires --verus-dir")
+	}
+	if len(opts.KaniHarnesses) > 0 && opts.KaniDir == "" {
+		return nil, errors.New("--kani-harnesses requires --kani-dir")
+	}
 	if (opts.SSHDMatchContext != "" || opts.SSHDStrictAlgSubset) && !opts.SSHDSemanticDiff {
 		return nil, errors.New("--sshd-match-context and --sshd-strict-alg-subset require --sshd-semantic-diff")
 	}
@@ -1206,7 +1228,7 @@ func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, 
 		return nil, errors.New("--tofu-obligation-id requires --tofu-plan")
 	}
 
-	if opts.LRATCNFPath == "" && opts.SMTProblemPath == "" && opts.LeanDir == "" && opts.QuintDir == "" && !opts.SSHDSemanticDiff && opts.TofuPlanPath == "" {
+	if opts.LRATCNFPath == "" && opts.SMTProblemPath == "" && opts.LeanDir == "" && opts.QuintDir == "" && opts.VerusDir == "" && opts.KaniDir == "" && !opts.SSHDSemanticDiff && opts.TofuPlanPath == "" {
 		return nil, nil
 	}
 
@@ -1340,6 +1362,60 @@ func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, 
 				return nil, fmt.Errorf("invalid --quint-inductive-invariant %q: must not contain whitespace", opts.QuintInductiveInvariant)
 			}
 			cfg.QuintInductiveInvariant = ind
+		}
+	}
+
+	if opts.VerusDir != "" {
+		trimmed := strings.TrimSpace(opts.VerusDir)
+		if trimmed == "." {
+			cfg.VerusDir = "."
+		} else {
+			cleanDir, ok := cleanCommittedRepoRelPath(trimmed)
+			if !ok {
+				return nil, fmt.Errorf("invalid --verus-dir %q: must be '.' or a repository-relative path", opts.VerusDir)
+			}
+			cfg.VerusDir = cleanDir
+		}
+		if len(opts.VerusEntries) > 0 {
+			var entries []string
+			for _, rawEntry := range opts.VerusEntries {
+				if strings.ContainsRune(rawEntry, 0) {
+					return nil, errors.New("invalid --verus-entries: contains NUL byte")
+				}
+				cleanEntry, ok := cleanCommittedRepoRelPath(strings.TrimSpace(rawEntry))
+				if !ok || !strings.HasSuffix(cleanEntry, ".rs") {
+					return nil, fmt.Errorf("invalid --verus-entries item %q: must be a .rs path relative to --verus-dir", rawEntry)
+				}
+				entries = append(entries, cleanEntry)
+			}
+			cfg.VerusEntries = sortedUniqueStrings(entries)
+		}
+	}
+
+	if opts.KaniDir != "" {
+		trimmed := strings.TrimSpace(opts.KaniDir)
+		if trimmed == "." {
+			cfg.KaniDir = "."
+		} else {
+			cleanDir, ok := cleanCommittedRepoRelPath(trimmed)
+			if !ok {
+				return nil, fmt.Errorf("invalid --kani-dir %q: must be '.' or a repository-relative path", opts.KaniDir)
+			}
+			cfg.KaniDir = cleanDir
+		}
+		if len(opts.KaniHarnesses) > 0 {
+			var harnesses []string
+			for _, rawH := range opts.KaniHarnesses {
+				if strings.ContainsRune(rawH, 0) {
+					return nil, errors.New("invalid --kani-harnesses: contains NUL byte")
+				}
+				h := strings.TrimSpace(rawH)
+				if h == "" || strings.HasPrefix(h, "-") || strings.IndexFunc(h, unicode.IsSpace) >= 0 {
+					return nil, fmt.Errorf("invalid --kani-harnesses item %q: must be a non-empty, whitespace-free harness name not starting with '-'", rawH)
+				}
+				harnesses = append(harnesses, h)
+			}
+			cfg.KaniHarnesses = sortedUniqueStrings(harnesses)
 		}
 	}
 

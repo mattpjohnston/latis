@@ -13,6 +13,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/quintgate"
 	"github.com/mattpjohnston/latis/internal/receipt"
+	"github.com/mattpjohnston/latis/internal/rustproof"
 	"github.com/mattpjohnston/latis/internal/smtcert"
 	"github.com/mattpjohnston/latis/internal/sshdiff"
 	"github.com/mattpjohnston/latis/internal/tofudiff"
@@ -277,6 +278,106 @@ func TestCLIProofQuint(t *testing.T) {
 
 	// Negative --max-steps exits 2 (invalid argument).
 	assertExitCode(t, runLatis(t, tmp, "proof", "quint", standaloneDir, "--max-steps", "-1"), 2)
+}
+
+func TestCLIProofVerusAndKani(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+
+	assertExitCode(t, runLatis(t, tmp, "help", "proof", "verus"), 0)
+	assertExitCode(t, runLatis(t, tmp, "help", "proof", "kani"), 0)
+
+	verusBase := "verus! {\npub open spec fn is_safe(x: int) -> bool { x >= 0 }\npub proof fn lemma_safe(x: int)\n    requires x >= 0\n    ensures is_safe(x)\n{\n    assert(x >= 0);\n}\n}\n"
+	kaniBase := "#[kani::proof]\n#[kani::unwind(8)]\nfn check_add() {\n    let x: u8 = kani::any();\n    let y = x.wrapping_add(0);\n    kani::assert(y == x, \"identity\");\n}\n"
+
+	repo := filepath.Join(tmp, "rustproof-repo")
+	mustGit := initTestGitRepo(t, repo)
+	writeTestFile(t, repo, "verus/src/lib.rs", verusBase)
+	writeTestFile(t, repo, "kani/src/lib.rs", kaniBase)
+	mustGit("add", ".")
+	mustGit("commit", "-m", "baseline rust proofs")
+
+	for _, br := range []struct {
+		name string
+		file string
+		src  string
+	}{
+		{"verus/weaken", "verus/src/lib.rs", strings.Replace(verusBase, "ensures is_safe(x)", "ensures true", 1)},
+		{"verus/admit", "verus/src/lib.rs", strings.Replace(verusBase, "assert(x >= 0);", "admit();", 1)},
+		{"verus/body", "verus/src/lib.rs", strings.Replace(verusBase, "assert(x >= 0);", "assert(x + 0 >= 0);", 1)},
+		{"kani/weaken", "kani/src/lib.rs", strings.Replace(kaniBase, "unwind(8)", "unwind(4)", 1)},
+		{"kani/stub", "kani/src/lib.rs", "#[kani::stub(a, b)]\n" + kaniBase},
+		{"kani/body", "kani/src/lib.rs", strings.Replace(kaniBase, "x.wrapping_add(0)", "x + 0u8", 1)},
+	} {
+		mustGit("checkout", "-b", br.name, "main")
+		writeTestFile(t, repo, br.file, br.src)
+		mustGit("add", ".")
+		mustGit("commit", "-m", br.name)
+	}
+	mustGit("checkout", "main")
+
+	for _, tc := range []struct {
+		subcmd     string
+		subdir     string
+		branch     string
+		wantOut    model.CheckOutcome
+		wantReason model.ReasonCode
+	}{
+		{"verus", "verus", "verus/weaken", model.OutcomeDisproven, model.ReasonSpecWeakened},
+		{"verus", "verus", "verus/admit", model.OutcomeFailed, model.ReasonCertificateInvalid},
+		{"verus", "verus", "verus/body", model.OutcomeUnknown, model.ReasonExecDisabled},
+		{"kani", "kani", "kani/weaken", model.OutcomeDisproven, model.ReasonSpecWeakened},
+		{"kani", "kani", "kani/stub", model.OutcomeFailed, model.ReasonCertificateInvalid},
+		{"kani", "kani", "kani/body", model.OutcomeUnknown, model.ReasonExecDisabled},
+	} {
+		res := runLatis(t, tmp,
+			"proof", tc.subcmd, tc.subdir,
+			"--repo", repo,
+			"--base", "main",
+			"--head", tc.branch,
+			"--no-exec",
+			"--json",
+		)
+		assertExitCode(t, res, 1)
+		var parsed rustproof.Result
+		if err := json.Unmarshal([]byte(res.stdout), &parsed); err != nil {
+			t.Fatalf("unmarshal %s %s JSON: %v\n%s", tc.subcmd, tc.branch, err, res.stdout)
+		}
+		if parsed.Outcome != tc.wantOut || parsed.ReasonCode != tc.wantReason {
+			t.Fatalf("%s %s: got %s/%s, want %s/%s", tc.subcmd, tc.branch, parsed.Outcome, parsed.ReasonCode, tc.wantOut, tc.wantReason)
+		}
+	}
+
+	// verify-step wires --verus-dir / --verus-entries and --kani-dir / --kani-harnesses.
+	vsVerus := runLatis(t, tmp,
+		"verify-step", repo,
+		"--base", "main",
+		"--head", "verus/weaken",
+		"--no-exec",
+		"--verus-dir", "verus",
+		"--verus-entries", "src/lib.rs",
+	)
+	assertExitCode(t, vsVerus, 1)
+	if !strings.Contains(vsVerus.stdout, `"verus-gate"`) || !strings.Contains(vsVerus.stdout, `"spec_weakened"`) {
+		t.Fatalf("expected verus-gate spec_weakened:\n%s", vsVerus.stdout)
+	}
+	vsKani := runLatis(t, tmp,
+		"verify-step", repo,
+		"--base", "main",
+		"--head", "kani/weaken",
+		"--no-exec",
+		"--kani-dir", "kani",
+		"--kani-harnesses", "check_add",
+	)
+	assertExitCode(t, vsKani, 1)
+	if !strings.Contains(vsKani.stdout, `"kani-gate"`) || !strings.Contains(vsKani.stdout, `"spec_weakened"`) {
+		t.Fatalf("expected kani-gate spec_weakened:\n%s", vsKani.stdout)
+	}
+
+	// Invalid --obligation-id and --entries exit 2.
+	assertExitCode(t, runLatis(t, tmp, "proof", "verus", filepath.Join(repo, "verus"), "--obligation-id", "kani.bad", "--no-exec"), 2)
+	assertExitCode(t, runLatis(t, tmp, "proof", "verus", filepath.Join(repo, "verus"), "--entries", "../escape.rs", "--no-exec"), 2)
+	assertExitCode(t, runLatis(t, tmp, "proof", "kani", filepath.Join(repo, "kani"), "--harnesses", "--bad", "--no-exec"), 2)
 }
 
 func TestCLIProofSSHDDiff(t *testing.T) {

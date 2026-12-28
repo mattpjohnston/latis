@@ -176,6 +176,30 @@ func obligationMatchesBuiltinBinding(ob ObligationEntry, r *Receipt) bool {
 			ob.Engine.Name == "quint" &&
 			ob.Scope == "quint-spec/v1" &&
 			ob.Evidence.Kind == model.EvidenceSolverResult
+	case strings.HasPrefix(ob.ID, "verus."):
+		return IsValidVerusObligationID(ob.ID) &&
+			r != nil &&
+			r.ProofConfig != nil &&
+			r.ProofConfig.VerusDir != "" &&
+			ob.Outcome == model.OutcomeProven &&
+			ob.Engine.Name == "verus" &&
+			ob.Scope == "verus-spec/v1" &&
+			ob.Method == model.MethodWorkingDirCommand &&
+			ob.Evidence.Kind == model.EvidenceCheckedProofCertificate &&
+			ob.Evidence.Digest != ""
+	case strings.HasPrefix(ob.ID, "kani."):
+		return IsValidKaniObligationID(ob.ID) &&
+			r != nil &&
+			r.ProofConfig != nil &&
+			r.ProofConfig.KaniDir != "" &&
+			ob.Outcome == model.OutcomeProven &&
+			ob.Engine.Name == "kani" &&
+			ob.Scope == "kani-harness/v1" &&
+			ob.Method == model.MethodWorkingDirCommand &&
+			ob.Evidence.Kind == model.EvidenceCheckedProofCertificate &&
+			ob.Evidence.Digest != ""
+	case strings.HasPrefix(ob.ID, "rustproof."):
+		return false
 	case ob.ID == "sshd.effective_config.non_regression" || strings.HasPrefix(ob.ID, "sshd.effective_config.non_regression:"):
 		return ob.Engine.Name == "latis-sshd-diff" &&
 			ob.Scope == "sshd-rendered/v1"
@@ -227,6 +251,27 @@ func obligationSatisfied(ob ObligationEntry, r *Receipt) bool {
 		ob.ProvenanceClass == model.ProvenanceIndependentlyVerified &&
 		ob.Coverage.CompleteForScope &&
 		obligationMatchesBuiltinBinding(ob, r)
+}
+
+func receiptHasRustProof(r *Receipt) bool {
+	if r == nil {
+		return false
+	}
+	if r.ProofConfig != nil && (r.ProofConfig.VerusDir != "" || r.ProofConfig.KaniDir != "") {
+		return true
+	}
+	for _, chk := range r.Checks {
+		if chk.Name == "verus-gate" || strings.HasPrefix(chk.Name, "verus-gate:") ||
+			chk.Name == "kani-gate" || strings.HasPrefix(chk.Name, "kani-gate:") {
+			return true
+		}
+	}
+	for _, ob := range r.Obligations {
+		if strings.HasPrefix(ob.ID, "verus.") || strings.HasPrefix(ob.ID, "kani.") || strings.HasPrefix(ob.ID, "rustproof.") {
+			return true
+		}
+	}
+	return false
 }
 
 func receiptHasSMTCert(r *Receipt) bool {
@@ -290,6 +335,14 @@ func EvaluateScopeCompleteness(r *Receipt, manifest *RequiredManifest) (ScopeSta
 			hasManifestUnmet = true
 			reasons = append(reasons, fmt.Sprintf("proof_config requires obligation %q which is missing from receipt", wantID))
 		}
+	}
+	if r.ProofConfig != nil && r.ProofConfig.VerusDir != "" && !hasObligationPrefix(r.Obligations, "verus.") {
+		hasManifestUnmet = true
+		reasons = append(reasons, "proof_config.verus_dir requires a verus.* obligation in receipt")
+	}
+	if r.ProofConfig != nil && r.ProofConfig.KaniDir != "" && !hasObligationPrefix(r.Obligations, "kani.") {
+		hasManifestUnmet = true
+		reasons = append(reasons, "proof_config.kani_dir requires a kani.* obligation in receipt")
 	}
 
 	if manifest != nil {
@@ -484,6 +537,12 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 	if in.Receipt.ProofConfig != nil && in.Receipt.ProofConfig.SMTExternal {
 		reject("external SMT proof files cannot satisfy git-bound receipt acceptance")
 	}
+	if in.Receipt.ProofConfig != nil && in.Receipt.ProofConfig.VerusDir != "" && !hasObligationPrefix(in.Receipt.Obligations, "verus.") {
+		reject("proof_config.verus_dir requires a verus.* obligation in receipt")
+	}
+	if in.Receipt.ProofConfig != nil && in.Receipt.ProofConfig.KaniDir != "" && !hasObligationPrefix(in.Receipt.Obligations, "kani.") {
+		reject("proof_config.kani_dir requires a kani.* obligation in receipt")
+	}
 	if in.Receipt.Challenger != nil {
 		if in.Receipt.Challenger.Authoritative {
 			reject("challenger entry must not be authoritative")
@@ -507,7 +566,7 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 	}
 
 	replaySatisfied := in.Replay == ReplayMatched ||
-		(!receiptHasSMTCert(in.Receipt) && in.Replay == ReplayEnvironmentalSkipped && in.AllowEnvironmentalSkip && in.DeterministicReplayMatched)
+		(!receiptHasSMTCert(in.Receipt) && !receiptHasRustProof(in.Receipt) && in.Replay == ReplayEnvironmentalSkipped && in.AllowEnvironmentalSkip && in.DeterministicReplayMatched)
 	if !replaySatisfied && in.TrustedProducer != ProducerVerified {
 		reject("independent replay or verified trusted producer is required for acceptance")
 	}
@@ -704,6 +763,15 @@ func verifyNextHint(res *VerifyResult) string {
 	default:
 		return ""
 	}
+}
+
+func hasObligationPrefix(obs []ObligationEntry, prefix string) bool {
+	for _, ob := range obs {
+		if strings.HasPrefix(ob.ID, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func primaryLimitingReason(res *VerifyResult) string {

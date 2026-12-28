@@ -44,3 +44,5 @@ ctx_9c_tofu_binding_witness	context	sat	internal/receipt/verify.go	internal/rece
 proof_9c_tofu_receipt_binding	property	unsat	internal/receipt/verify.go	internal/receipt/receipt_test.go
 ctx_9d_quint_binding_witness	context	sat	internal/receipt/verify.go	internal/receipt/receipt_test.go
 proof_9d_quint_receipt_binding	property	unsat	internal/receipt/verify.go	internal/receipt/receipt_test.go
+ctx_9e_rustproof_binding_witness	context	sat	internal/receipt/verify.go	internal/receipt/receipt_test.go
+proof_9e_rustproof_receipt_binding	property	unsat	internal/receipt/verify.go	internal/receipt/receipt_test.go

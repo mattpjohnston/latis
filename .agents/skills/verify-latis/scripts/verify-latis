@@ -372,11 +372,26 @@ def seed_fixtures(scratch: Path) -> dict[str, str]:
     ]:
         run_git(quint_repo, "checkout", "-b", name, base); write_tree(quint_repo, updates); run_git(quint_repo, "add", "."); run_git(quint_repo, "commit", "-m", msg)
     run_git(quint_repo, "checkout", "main")
+    verus_base = "verus! {\npub open spec fn is_safe(x: int) -> bool {\n    x >= 0\n}\npub proof fn lemma_safe(x: int)\n    requires x >= 0\n    ensures is_safe(x)\n{\n    assert(x >= 0);\n}\n}\n"
+    kani_base = "#[kani::proof]\n#[kani::unwind(8)]\nfn check_add() {\n    let x: u8 = kani::any();\n    let y = x.wrapping_add(0);\n    kani::assert(y == x, \"identity\");\n}\n"
+    rustproof_repo = fixtures / "rustproof-repo"
+    init_fixture_repo(rustproof_repo, {"verus/src/lib.rs": verus_base, "kani/src/lib.rs": kani_base}, "initial verus and kani proof baseline")
+    for name, base, updates, msg in [
+        ("verus/weaken-ensures", "main", {"verus/src/lib.rs": verus_base.replace("ensures is_safe(x)", "ensures true")}, "weaken verus ensures clause"),
+        ("verus/has-admit", "main", {"verus/src/lib.rs": verus_base.replace("assert(x >= 0);", "admit();")}, "introduce verus admit bypass"),
+        ("verus/body-edit", "main", {"verus/src/lib.rs": verus_base.replace("assert(x >= 0);", "assert(x + 0 >= 0);")}, "edit verus proof body without changing spec"),
+        ("kani/weaken-harness", "main", {"kani/src/lib.rs": kani_base.replace("#[kani::unwind(8)]", "#[kani::unwind(4)]")}, "lower kani unwind bound"),
+        ("kani/has-stub", "main", {"kani/src/lib.rs": "#[kani::stub(helper, fake_helper)]\n" + kani_base}, "introduce kani stub bypass"),
+        ("kani/body-edit", "main", {"kani/src/lib.rs": kani_base.replace("x.wrapping_add(0)", "x + 0u8")}, "edit kani harness body without changing assertions"),
+    ]:
+        run_git(rustproof_repo, "checkout", "-b", name, base); write_tree(rustproof_repo, updates); run_git(rustproof_repo, "add", "."); run_git(rustproof_repo, "commit", "-m", msg)
+    run_git(rustproof_repo, "checkout", "main")
     manifest = scratch / "fleet.json"
     manifest.write_text(json.dumps({"version": "1", "name": "verify-fleet", "policy": "nsa-hybrid-2026", "pack": "pqc", "base_branch": "main", "repos": [{"id": "repo-app", "path": str(repo_app), "base_branch": "main"}, {"id": "repo-edge", "path": str(repo_edge), "base_branch": "main"}]}, indent=2) + "\n", encoding="utf-8")
     return {
         "repo-app": str(repo_app), "repo-waiver": str(repo_waiver), "repo-edge": str(repo_edge),
         "repo-proof": str(repo_proof), "lean-repo": str(lean_repo), "quint-repo": str(quint_repo),
+        "rustproof-repo": str(rustproof_repo),
         "proof-fixtures": str(proof_fixtures),
         "tofu-fixtures": str(tofu_fixtures), "configs": str(configs), "fleet_manifest": str(manifest),
     }
@@ -441,6 +456,7 @@ def substitute_token(raw: str, state: dict[str, Any]) -> str:
         "{repo-app}": state["fixtures"]["repo-app"], "{repo-waiver}": state["fixtures"]["repo-waiver"],
         "{repo-edge}": state["fixtures"]["repo-edge"], "{repo-proof}": state["fixtures"]["repo-proof"],
         "{lean-repo}": state["fixtures"]["lean-repo"], "{quint-repo}": state["fixtures"]["quint-repo"],
+        "{rustproof-repo}": state["fixtures"]["rustproof-repo"],
         "{proof-fixtures}": state["fixtures"]["proof-fixtures"],
         "{tofu-fixtures}": state["fixtures"]["tofu-fixtures"], "{configs}": state["fixtures"]["configs"],
         "{fleet_manifest}": state["fixtures"]["fleet_manifest"], "{http_port}": str(state["http_port"]), "{ssh_port}": str(state["ssh_port"]),
@@ -534,6 +550,7 @@ def cmd_doctor(args: argparse.Namespace) -> NoReturn:
         Path(state["fixtures"]["repo-app"]) / ".git", Path(state["fixtures"]["repo-waiver"]) / ".git",
         Path(state["fixtures"]["repo-edge"]) / ".git", Path(state["fixtures"]["repo-proof"]) / ".git",
         Path(state["fixtures"]["lean-repo"]) / ".git", Path(state["fixtures"]["quint-repo"]) / ".git",
+        Path(state["fixtures"]["rustproof-repo"]) / ".git",
         Path(state["fixtures"]["proof-fixtures"]) / "unsat.cnf",
         Path(state["fixtures"]["proof-fixtures"]) / "unsat.lrat", Path(state["fixtures"]["proof-fixtures"]) / "forged.lrat",
         Path(state["fixtures"]["tofu-fixtures"]) / "narrow.json", Path(state["fixtures"]["tofu-fixtures"]) / "widen.json",

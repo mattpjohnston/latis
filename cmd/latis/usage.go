@@ -24,7 +24,7 @@ var topLevelCommands = []commandHelp{
 	{"latis migrate [path] [flags]", "Run bounded, verified migration steps"},
 	{"latis verify-step [path] [flags]", "Verify a base..head change against git objects"},
 	{"latis receipt verify <path> [flags]", "Verify a latis-receipt/v1 receipt"},
-	{"latis proof <lrat|lean|sshd-diff|tofu-diff|smt-cert|quint>", "Check SAT, SMT, Lean 4, Quint, sshd, and Tofu proofs"},
+	{"latis proof <subcommand>", "Check SAT, SMT, Lean 4, Quint, Verus, Kani, sshd, and Tofu proofs"},
 	{"latis verify [flags]", "Check live TLS, loopback, and sshd -T posture"},
 	{"latis probe [targets...] [flags]", "Discover or probe TLS, SSH, and JWKS endpoints"},
 	{"latis fleet <run|status|prs>", "Scan and migrate multiple repos"},
@@ -97,7 +97,7 @@ var (
 		"audit":    {"status": true, "set": true},
 		"feedback": {"set": true},
 		"receipt":  {"verify": true},
-		"proof":    {"lrat": true, "lean": true, "sshd-diff": true, "tofu-diff": true, "smt-cert": true, "quint": true},
+		"proof":    {"lrat": true, "lean": true, "sshd-diff": true, "tofu-diff": true, "smt-cert": true, "quint": true, "verus": true, "kani": true},
 	}
 )
 
