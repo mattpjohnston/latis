@@ -1397,20 +1397,33 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 			}
 		}
 
-		// Reject `extern crate kani as ...;` and `extern crate kanitool as ...;` aliases.
+		// Reject `extern crate kani|kanitool as ...;` (Kani mode) and `extern crate ... as kani|kanitool;` (Verus mode).
 		if stmtStart && t.kind == rtIdent && t.text == "extern" &&
 			i+4 < len(toks) && toks[i+1].kind == rtIdent && toks[i+1].text == "crate" &&
-			toks[i+2].kind == rtIdent && (toks[i+2].text == "kani" || toks[i+2].text == "kanitool") &&
+			toks[i+2].kind == rtIdent &&
 			toks[i+3].kind == rtIdent && toks[i+3].text == "as" &&
 			toks[i+4].kind == rtIdent {
-			recordHole(t.line, ModeKani, "forbidden_import",
-				"extern crate "+toks[i+2].text+" as "+toks[i+4].text,
-				fmt.Sprintf("forbidden Kani crate alias extern crate %s as %s", toks[i+2].text, toks[i+4].text))
-			clearPending()
-			atItemStart = false
-			stmtStart = false
-			i += 5
-			continue
+			srcCrate, dstAlias := toks[i+2].text, toks[i+4].text
+			matched := false
+			if srcCrate == "kani" || srcCrate == "kanitool" {
+				recordHole(t.line, ModeKani, "forbidden_import",
+					"extern crate "+srcCrate+" as "+dstAlias,
+					fmt.Sprintf("forbidden Kani crate alias extern crate %s as %s", srcCrate, dstAlias))
+				matched = true
+			}
+			if dstAlias == "kani" || dstAlias == "kanitool" {
+				recordHole(t.line, ModeVerus, "verus_kani_alias",
+					"extern crate "+srcCrate+" as "+dstAlias,
+					fmt.Sprintf("forbidden Verus alias shadowing %s via extern crate %s as %s", dstAlias, srcCrate, dstAlias))
+				matched = true
+			}
+			if matched {
+				clearPending()
+				atItemStart = false
+				stmtStart = false
+				i += 5
+				continue
+			}
 		}
 
 		// Reject `axiom fn ...` anywhere outside member/path access.
@@ -1498,9 +1511,9 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 			if atItemStart && t.kind == rtIdent && t.text == "mod" && i+1 < len(toks) && toks[i+1].kind == rtIdent {
 				modName := toks[i+1].text
 				if i+2 < len(toks) && toks[i+2].kind == rtPunct && toks[i+2].text == "{" {
-					if pendingPathCount > 1 || pendingPathInvalid {
+					if pendingPathCount > 1 || len(pendingCondPathAttrs) > 0 || pendingPathInvalid {
 						recordHole(t.line, "", "invalid_path_attr", "mod "+modName,
-							fmt.Sprintf("module %s has multiple or undecodable #[path] attribute(s)", modName))
+							fmt.Sprintf("module %s has multiple, conditional, or undecodable #[path] attribute(s)", modName))
 					}
 					scopeCfg := mergeSortedUnique(pendingCfgAttrs)
 					if closeIdx, ok := matchDelim(toks, i+2, "{", "}"); ok {
@@ -2370,6 +2383,10 @@ func inspectUseTree(toks []rustTok, prefix string, depth int, verusModAliases ma
 			if hasAlias && shadowedMacroNames[alias] {
 				recordHole(ident.line, "", "macro_shadow", "use "+fullPath+" as "+alias,
 					fmt.Sprintf("forbidden import alias shadowing %s!", alias))
+			}
+			if hasAlias && (alias == "kani" || alias == "kanitool") {
+				recordHole(ident.line, ModeVerus, "verus_kani_alias", "use "+fullPath+" as "+alias,
+					fmt.Sprintf("forbidden Verus import alias shadowing %s via use %s as %s", alias, fullPath, alias))
 			}
 			lastSeg := lastPathSegment(normFull)
 			if hasAlias && (lastSeg == "kani" || lastSeg == "kanitool") {
@@ -3357,18 +3374,33 @@ type modTarget struct {
 func resolveModDeclTargets(m ModDecl, fileSet map[string]ParsedFile, fileActsLikeModRS bool) []modTarget {
 	// Per rustc:
 	// - Files acting like mod.rs (crate roots, mod.rs, or loaded via #[path]) resolve children as siblings in path.Dir(m.File).
-	// - Non-mod.rs files resolve `#[path]` directly inside the file (Scope == ""), or when the
-	//   outermost inline `mod` carries `#[path]` (InlinePathRoot == true), relative to path.Dir(m.File).
-	//   Otherwise inline `mod inline { #[path = "other.rs"] mod inner; }` includes `<stem>/inline`.
-	baseDir := path.Dir(m.File)
-	if !fileActsLikeModRS && !m.InlinePathRoot && (m.PathAttr == "" || m.Scope != "") {
-		baseDir = strings.TrimSuffix(m.File, ".rs")
+	// - Non-mod.rs files resolve explicit/conditional `#[path]` directly inside the file (Scope == ""),
+	//   or when the outermost inline `mod` carries `#[path]` (InlinePathRoot == true), relative to
+	//   path.Dir(m.File). Inline `mod inline { #[path = "other.rs"] mod inner; }` and default
+	//   `mod <name>;` lookups resolve relative to `<stem>/`.
+	explicitBaseDir := path.Dir(m.File)
+	if !fileActsLikeModRS && !m.InlinePathRoot && m.Scope != "" {
+		explicitBaseDir = strings.TrimSuffix(m.File, ".rs")
+	}
+	defaultBaseDir := path.Dir(m.File)
+	if !fileActsLikeModRS && !m.InlinePathRoot {
+		defaultBaseDir = strings.TrimSuffix(m.File, ".rs")
 	}
 	if m.Scope != "" {
-		if joined, ok := cleanCrateJoin(baseDir, m.Scope); ok {
-			baseDir = joined
-		} else {
+		joinedExplicit, okE := cleanCrateJoin(explicitBaseDir, m.Scope)
+		joinedDefault, okD := cleanCrateJoin(defaultBaseDir, m.Scope)
+		if !okE && !okD {
 			return nil
+		}
+		if okE {
+			explicitBaseDir = joinedExplicit
+		} else {
+			explicitBaseDir = ""
+		}
+		if okD {
+			defaultBaseDir = joinedDefault
+		} else {
+			defaultBaseDir = ""
 		}
 	}
 	var out []modTarget
@@ -3377,30 +3409,32 @@ func resolveModDeclTargets(m ModDecl, fileSet map[string]ParsedFile, fileActsLik
 			return
 		}
 		for i := range out {
-			if out[i].file == target {
+			if out[i].file == target && out[i].loadedViaPath == viaPath {
 				return
 			}
 		}
 		out = append(out, modTarget{file: target, loadedViaPath: viaPath})
 	}
-	if m.PathAttr != "" {
-		if target, ok := cleanCrateJoin(baseDir, m.PathAttr); ok {
-			addIfExists(target, true)
+	if explicitBaseDir != "" {
+		if m.PathAttr != "" {
+			if target, ok := cleanCrateJoin(explicitBaseDir, m.PathAttr); ok {
+				addIfExists(target, true)
+			}
+		}
+		for _, cp := range m.CondPathAttrs {
+			if target, ok := cleanCrateJoin(explicitBaseDir, cp); ok {
+				addIfExists(target, true)
+			}
 		}
 	}
-	for _, cp := range m.CondPathAttrs {
-		if target, ok := cleanCrateJoin(baseDir, cp); ok {
-			addIfExists(target, true)
-		}
-	}
-	if m.PathAttr == "" {
-		if c1, ok := cleanCrateJoin(baseDir, m.Name+".rs"); ok {
+	if m.PathAttr == "" && defaultBaseDir != "" {
+		if c1, ok := cleanCrateJoin(defaultBaseDir, m.Name+".rs"); ok {
 			if _, exists := fileSet[c1]; exists {
 				addIfExists(c1, false)
 				return out
 			}
 		}
-		if c2, ok := cleanCrateJoin(baseDir, m.Name+"/mod.rs"); ok {
+		if c2, ok := cleanCrateJoin(defaultBaseDir, m.Name+"/mod.rs"); ok {
 			addIfExists(c2, false)
 		}
 	}
@@ -3486,7 +3520,9 @@ func crateEntryFiles(mode Mode, files []ParsedFile, entries []string, standalone
 	return out
 }
 
-func computeCargoKaniLogicalModPaths(files []ParsedFile, cargoRoots map[string]bool) map[string][]string {
+const maxModGraphNodes = 4096
+
+func computeCargoKaniLogicalModPaths(files []ParsedFile, cargoRoots map[string]bool) (map[string][]string, error) {
 	fileByPath := make(map[string]ParsedFile, len(files))
 	var roots []string
 	for _, f := range files {
@@ -3503,6 +3539,7 @@ func computeCargoKaniLogicalModPaths(files []ParsedFile, cargoRoots map[string]b
 
 	type travKey struct {
 		file      string
+		modPath   string
 		actsModRS bool
 	}
 	type travNode struct {
@@ -3520,8 +3557,11 @@ func computeCargoKaniLogicalModPaths(files []ParsedFile, cargoRoots map[string]b
 	}
 	queue := make([]travNode, 0, len(roots))
 	for _, r := range roots {
-		k := travKey{file: r, actsModRS: true}
+		k := travKey{file: r, modPath: "", actsModRS: true}
 		if !visited[k] {
+			if len(visited) >= maxModGraphNodes {
+				return nil, fmt.Errorf("module graph traversal exceeded %d nodes", maxModGraphNodes)
+			}
 			visited[k] = true
 			queue = append(queue, travNode{file: r, modPath: "", actsModRS: true, ancestors: []string{r}})
 		}
@@ -3550,9 +3590,12 @@ func computeCargoKaniLogicalModPaths(files []ParsedFile, cargoRoots map[string]b
 				childMod := strings.Join(parts, "::")
 				recordModPath(mt.file, childMod)
 				childActs := fileActsLikeModRS(mt.file, false, mt.loadedViaPath)
-				nextKey := travKey{file: mt.file, actsModRS: childActs}
+				nextKey := travKey{file: mt.file, modPath: childMod, actsModRS: childActs}
 				if visited[nextKey] {
 					continue
+				}
+				if len(visited) >= maxModGraphNodes {
+					return nil, fmt.Errorf("module graph traversal exceeded %d nodes", maxModGraphNodes)
 				}
 				visited[nextKey] = true
 				nextAnc := make([]string, len(cur.ancestors)+1)
@@ -3570,7 +3613,7 @@ func computeCargoKaniLogicalModPaths(files []ParsedFile, cargoRoots map[string]b
 	for f := range modPathsByFile {
 		sort.Strings(modPathsByFile[f])
 	}
-	return modPathsByFile
+	return modPathsByFile, nil
 }
 
 func computeReachability(mode Mode, files []ParsedFile, entries []string, standaloneKani bool, cargoRoots map[string]bool) (hasRoots bool, reachable map[string]bool, actsByFile map[string][]bool) {

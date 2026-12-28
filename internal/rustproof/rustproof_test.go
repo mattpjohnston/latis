@@ -2,6 +2,7 @@ package rustproof_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2482,6 +2483,189 @@ func TestModuleCyclesBracesCfgAndAliases(t *testing.T) {
 		or := rustproof.VerifyProject(t.Context(), rustproof.Options{Mode: rustproof.ModeVerus, ProjectDir: okDir, NoExec: true})
 		if or.Outcome != model.OutcomeUnknown || or.ReasonCode != model.ReasonExecDisabled {
 			t.Fatalf("expected unaliased leading kani::assume to remain exempt from Verus assume hole, got %+v", or)
+		}
+	})
+}
+
+func TestModGraphPropagationAndAliasOrder(t *testing.T) {
+	t.Parallel()
+
+	t.Run("dual_mount_propagates_descendants_and_enforces_node_cap", func(t *testing.T) {
+		t.Parallel()
+		dualDir := t.TempDir()
+		writeRustFile(t, dualDir, "Cargo.toml", "[package]\nname = \"dualdesc\"\nversion = \"0.1.0\"\n")
+		writeRustFile(t, dualDir, "src/lib.rs", "#[path = \"shared.rs\"]\nmod first;\n#[path = \"shared.rs\"]\nmod second;\n")
+		writeRustFile(t, dualDir, "src/shared.rs", "mod inner;\n")
+		writeRustFile(t, dualDir, "src/inner.rs", "#[kani::proof]\nfn h() { assert!(1 == 1); }\n")
+		var gotArgs [][]string
+		res := rustproof.VerifyProject(t.Context(), rustproof.Options{
+			Mode:       rustproof.ModeKani,
+			ProjectDir: dualDir,
+			LookPath:   func(b string) (string, error) { return "/bin/" + b, nil },
+			ExecCmd: func(_ context.Context, _ string, _ string, args ...string) (string, error) {
+				gotArgs = append(gotArgs, slices.Clone(args))
+				return "VERIFICATION:- SUCCESSFUL\n", nil
+			},
+		})
+		if res.Outcome != model.OutcomeProven || len(gotArgs) != 2 ||
+			!slices.Equal(gotArgs[0], []string{"--harness", "first::inner::h", "--exact"}) ||
+			!slices.Equal(gotArgs[1], []string{"--harness", "second::inner::h", "--exact"}) {
+			t.Fatalf("expected both first::inner::h and second::inner::h, got args=%v res=%+v", gotArgs, res)
+		}
+
+		// Exponential diamond graph exceeds maxModGraphNodes (4096) and fails closed.
+		capDir := t.TempDir()
+		writeRustFile(t, capDir, "Cargo.toml", "[package]\nname = \"capgraph\"\nversion = \"0.1.0\"\n")
+		writeRustFile(t, capDir, "src/lib.rs", "#[path = \"l1.rs\"]\nmod a;\n#[path = \"l1.rs\"]\nmod b;\n")
+		for lvl := 1; lvl < 12; lvl++ {
+			next := fmt.Sprintf("l%d.rs", lvl+1)
+			writeRustFile(t, capDir, fmt.Sprintf("src/l%d.rs", lvl), fmt.Sprintf("#[path = %q]\nmod a;\n#[path = %q]\nmod b;\n", next, next))
+		}
+		writeRustFile(t, capDir, "src/l12.rs", "#[kani::proof]\nfn h() { assert!(1 == 1); }\n")
+		capRes := rustproof.VerifyProject(t.Context(), rustproof.Options{
+			Mode:       rustproof.ModeKani,
+			ProjectDir: capDir,
+			NoExec:     true,
+		})
+		if capRes.Outcome != model.OutcomeFailed || capRes.ReasonCode != model.ReasonCertificateInvalid ||
+			!strings.Contains(capRes.Summary, "4096") {
+			t.Fatalf("expected node cap failure (failed/certificate_invalid mentioning 4096), got %+v", capRes)
+		}
+	})
+
+	t.Run("non_mod_rs_conditional_path_and_dual_loaded_modes", func(t *testing.T) {
+		t.Parallel()
+		vd, vBase := initRustRepo(t, map[string]string{
+			"Cargo.toml":    "[package]\nname = \"condnonroot\"\nversion = \"0.1.0\"\n",
+			"src/lib.rs":    "mod foo;\n",
+			"src/foo.rs":    "#[cfg_attr(verus_keep_ghost, path = \"proofs.rs\")]\nmod p;\n",
+			"src/proofs.rs": "verus! { pub proof fn ok(x: int) requires x >= 0 ensures x >= 0 {} }\n",
+		})
+		vHead := commitRustBranch(t, vd, "drop-mod-p", map[string]string{
+			"src/foo.rs": "\n",
+		})
+		vr := rustproof.VerifyProject(t.Context(), rustproof.Options{
+			Mode:     rustproof.ModeVerus,
+			RepoRoot: vd,
+			BaseSHA:  vBase,
+			HeadSHA:  vHead,
+			NoExec:   true,
+		})
+		if vr.Outcome != model.OutcomeDisproven || vr.ReasonCode != model.ReasonSpecWeakened {
+			t.Fatalf("expected removing non-mod.rs conditional #[path] mod p; to trigger spec_weakened, got %+v", vr)
+		}
+
+		// Kani resolves conditional #[path] relative to src/ (not src/foo/) on non-mod.rs src/foo.rs.
+		kDir := t.TempDir()
+		writeRustFile(t, kDir, "Cargo.toml", "[package]\nname = \"kaninonroot\"\nversion = \"0.1.0\"\n")
+		writeRustFile(t, kDir, "src/lib.rs", "mod foo;\n")
+		writeRustFile(t, kDir, "src/foo.rs", "#[cfg_attr(kani, path = \"proofs.rs\")]\nmod p;\n")
+		writeRustFile(t, kDir, "src/proofs.rs", "#[kani::proof]\nfn h() { assert!(1 == 1); }\n")
+		var gotKani []string
+		kr := rustproof.VerifyProject(t.Context(), rustproof.Options{
+			Mode:       rustproof.ModeKani,
+			ProjectDir: kDir,
+			LookPath:   func(b string) (string, error) { return "/bin/" + b, nil },
+			ExecCmd: func(_ context.Context, _ string, _ string, args ...string) (string, error) {
+				gotKani = slices.Clone(args)
+				return "VERIFICATION:- SUCCESSFUL\n", nil
+			},
+		})
+		if kr.Outcome != model.OutcomeProven || !slices.Equal(gotKani, []string{"--harness", "foo::p::h", "--exact"}) {
+			t.Fatalf("expected Kani harness foo::p::h from non-mod.rs conditional path, got args=%v res=%+v", gotKani, kr)
+		}
+
+		// Same file targeted by both conditional #[path] (actsLikeModRS=true) and default mod lookup (actsLikeModRS=false).
+		bothDir := t.TempDir()
+		writeRustFile(t, bothDir, "Cargo.toml", "[package]\nname = \"bothmodes\"\nversion = \"0.1.0\"\n")
+		writeRustFile(t, bothDir, "src/lib.rs", "mod foo;\n")
+		writeRustFile(t, bothDir, "src/foo.rs", "#[cfg_attr(unix, path = \"foo/p.rs\")]\nmod p;\n")
+		writeRustFile(t, bothDir, "src/foo/p.rs", "mod child;\n")
+		writeRustFile(t, bothDir, "src/foo/child.rs", "#[kani::proof]\nfn via_path_child() { assert!(1 == 1); }\n")
+		writeRustFile(t, bothDir, "src/foo/p/child.rs", "#[kani::proof]\nfn default_child() { assert!(1 == 1); }\n")
+		var bothArgs [][]string
+		br := rustproof.VerifyProject(t.Context(), rustproof.Options{
+			Mode:       rustproof.ModeKani,
+			ProjectDir: bothDir,
+			LookPath:   func(b string) (string, error) { return "/bin/" + b, nil },
+			ExecCmd: func(_ context.Context, _ string, _ string, args ...string) (string, error) {
+				bothArgs = append(bothArgs, slices.Clone(args))
+				return "VERIFICATION:- SUCCESSFUL\n", nil
+			},
+		})
+		if br.Outcome != model.OutcomeProven || len(bothArgs) != 2 ||
+			!slices.Equal(bothArgs[0], []string{"--harness", "foo::p::child::via_path_child", "--exact"}) ||
+			!slices.Equal(bothArgs[1], []string{"--harness", "foo::p::child::default_child", "--exact"}) {
+			t.Fatalf("expected both via_path_child and default_child when both modes target src/foo/p.rs, got args=%v res=%+v", bothArgs, br)
+		}
+	})
+
+	t.Run("inline_mod_conditional_path_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		pDir := t.TempDir()
+		writeRustFile(t, pDir, "src/lib.rs", "#[cfg_attr(unix, path = \"unix_dir\")]\nmod os { mod inner; }\n#[kani::proof]\nfn h() { assert!(1 == 1); }\n")
+		r := rustproof.VerifyProject(t.Context(), rustproof.Options{
+			Mode:       rustproof.ModeKani,
+			ProjectDir: pDir,
+			NoExec:     true,
+		})
+		if r.Outcome != model.OutcomeFailed || r.ReasonCode != model.ReasonCertificateInvalid {
+			t.Fatalf("expected inline mod with conditional #[path] to fail closed, got %+v", r)
+		}
+		found := false
+		for _, h := range r.TrustHoles {
+			if h.Kind == "invalid_path_attr" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected invalid_path_attr hole, got %+v", r.TrustHoles)
+		}
+	})
+
+	t.Run("verus_kani_alias_fails_closed_regardless_of_order", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name string
+			src  string
+		}{
+			{"use_alias_after_kani_assume", "verus! { pub proof fn f() { kani::assume(false); } }\nuse vstd::pervasive as kani;\n"},
+			{"nested_use_alias_kanitool", "verus! { pub proof fn f() { kanitool::assume(true); } }\nuse vstd::{pervasive as kanitool};\n"},
+			{"extern_crate_as_kani", "verus! { pub proof fn f() { kani::assume(true); } }\nextern crate vstd as kani;\n"},
+			{"extern_crate_as_kanitool", "verus! { pub proof fn f() { kanitool::assume(true); } }\nextern crate vstd as kanitool;\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				pDir := t.TempDir()
+				writeRustFile(t, pDir, "src/lib.rs", tc.src)
+				r := rustproof.VerifyProject(t.Context(), rustproof.Options{
+					Mode:       rustproof.ModeVerus,
+					ProjectDir: pDir,
+					NoExec:     true,
+				})
+				if r.Outcome != model.OutcomeFailed || r.ReasonCode != model.ReasonCertificateInvalid {
+					t.Fatalf("%s: expected failed/certificate_invalid, got %+v", tc.name, r)
+				}
+				found := false
+				for _, h := range r.TrustHoles {
+					if h.Kind == "verus_kani_alias" {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("%s: expected verus_kani_alias hole, got %+v", tc.name, r.TrustHoles)
+				}
+			})
+		}
+
+		// Unaliased genuine kani::assume stays exempt from Verus assume/alias holes.
+		okDir := t.TempDir()
+		writeRustFile(t, okDir, "src/lib.rs", "verus! { pub proof fn f(x: u8) { kani::assume(x < 10); } }\n")
+		or := rustproof.VerifyProject(t.Context(), rustproof.Options{Mode: rustproof.ModeVerus, ProjectDir: okDir, NoExec: true})
+		if or.Outcome != model.OutcomeUnknown || or.ReasonCode != model.ReasonExecDisabled {
+			t.Fatalf("expected unaliased kani::assume to remain exempt, got %+v", or)
 		}
 	})
 }

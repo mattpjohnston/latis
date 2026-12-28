@@ -489,7 +489,11 @@ func planInvocations(mode Mode, crate loadedCrate, entries, harnesses []string) 
 	logicalModPaths := map[string][]string{}
 	if !standalone {
 		cargoRoots := computeCargoTargetRootsFromMeta(crate.metaFiles, crate.parsed)
-		logicalModPaths = computeCargoKaniLogicalModPaths(crate.parsed, cargoRoots)
+		var modErr error
+		logicalModPaths, modErr = computeCargoKaniLogicalModPaths(crate.parsed, cargoRoots)
+		if modErr != nil {
+			return nil, modErr
+		}
 	}
 	invokeTargets := func(h KaniHarness) []string {
 		local := h.Name
