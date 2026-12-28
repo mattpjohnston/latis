@@ -23,4 +23,6 @@ go test ./internal/quintgate -run='^$' -fuzz='^FuzzParseQuintSpec$' -fuzztime="$
 go test ./internal/rustproof -run='^$' -fuzz='^FuzzParseRustProofFile$' -fuzztime="$FUZZTIME"
 go test ./internal/sshdiff -run='^$' -fuzz='^FuzzCompareSSHDEffective$' -fuzztime="$FUZZTIME"
 go test ./internal/tofudiff -run='^$' -fuzz='^FuzzCompareTofuPlan$' -fuzztime="$FUZZTIME"
+go test ./internal/policydiff -run='^$' -fuzz='^FuzzParseCedarPolicy$' -fuzztime="$FUZZTIME"
+go test ./internal/policydiff -run='^$' -fuzz='^FuzzParseRegoPolicy$' -fuzztime="$FUZZTIME"
 echo "==> PASS: all fuzz targets clean"

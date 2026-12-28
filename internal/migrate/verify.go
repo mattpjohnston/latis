@@ -20,6 +20,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/policydiff"
 	"github.com/mattpjohnston/latis/internal/quintgate"
 	"github.com/mattpjohnston/latis/internal/receipt"
 	"github.com/mattpjohnston/latis/internal/rustproof"
@@ -425,6 +426,11 @@ func verifyStepAtCommitWithOptions(ctx context.Context, repoRoot string, step pl
 			}
 		}
 	}
+	if (vopts.proofConfig == nil || vopts.proofConfig.PolicyDiffPath == "") && hasChangedPolicySource(changes) {
+		chk := missingPolicyDiffCheck(verifyPol.CanonicalDigest(), vopts.latisVersion)
+		checks = append(checks, chk)
+		allPassed = false
+	}
 
 	return checks, changed, allPassed
 }
@@ -476,6 +482,10 @@ func runProofChecksAtCommit(
 
 	if cfg.TofuPlanPath != "" {
 		checks = append(checks, checkTofuDiffAtCommit(ctx, repoRoot, baseSHA, headTreeSHA, changes, cfg, verifyPol.CanonicalDigest(), vopts.latisVersion, vopts.noExec))
+	}
+
+	if cfg.PolicyDiffPath != "" {
+		checks = append(checks, checkPolicyDiffAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, changes, cfg, verifyPol.CanonicalDigest(), vopts.latisVersion))
 	}
 
 	return checks
@@ -768,6 +778,153 @@ func checkLean4GateAtCommit(
 		chk.Output = res.Summary
 	} else {
 		chk.Error = res.Summary
+	}
+	return chk
+}
+
+func hasChangedPolicySource(changes []gitFileChange) bool {
+	for _, ch := range changes {
+		if policydiff.IsPolicySourcePath(ch.Path) {
+			return true
+		}
+	}
+	return false
+}
+
+func policyDiffCoversRelPath(diffPath, diffFormat, file string) bool {
+	if diffPath == "" {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(file))
+	if diffFormat == "cedar" && !strings.HasSuffix(lower, ".cedar") {
+		return false
+	}
+	if diffFormat == "rego" && !strings.HasSuffix(lower, ".rego") {
+		return false
+	}
+	if diffPath == "." {
+		return true
+	}
+	return file == diffPath || strings.HasPrefix(file, diffPath+"/")
+}
+
+func uncoveredPolicyChanges(changes []gitFileChange, diffPath, diffFormat string) []string {
+	var out []string
+	for _, ch := range changes {
+		if policydiff.IsPolicySourcePath(ch.Path) && !policyDiffCoversRelPath(diffPath, diffFormat, ch.Path) {
+			out = append(out, ch.Path)
+		}
+	}
+	return sortedUniqueStrings(out)
+}
+
+func buildUnknownPolicyDiffCheck(obID, policyDigest, latisVersion, summary string, unsupported []string) CheckResult {
+	if obID == "" {
+		obID = policydiff.DefaultObligationID
+	}
+	ob := receipt.ObligationEntry{
+		ID:              obID,
+		Version:         1,
+		ProvenanceClass: model.ProvenanceIndependentlyVerified,
+		Method:          model.MethodSymbolicContainment,
+		Outcome:         model.OutcomeUnknown,
+		ReasonCode:      model.ReasonIncompleteInputs,
+		Scope:           policydiff.ObligationScope,
+		PolicyDigest:    policyDigest,
+		SemanticsDigest: receipt.SHA256Digest([]byte(policydiff.ObligationScope)),
+		Engine: receipt.ObligationEngine{
+			Name:    policydiff.EngineName,
+			Version: strings.TrimSpace(latisVersion),
+		},
+		Coverage: receipt.ObligationCoverage{
+			CompleteForScope: false,
+			Unsupported:      unsupported,
+		},
+		Evidence: receipt.ObligationEvidence{
+			Kind: model.EvidenceReplayableObligation,
+		},
+	}
+	return CheckResult{
+		Name:           "policy-diff",
+		Passed:         false,
+		Outcome:        model.OutcomeUnknown,
+		ReasonCode:     model.ReasonIncompleteInputs,
+		EvidenceMethod: model.MethodSymbolicContainment,
+		Output:         summary,
+		obligation:     &ob,
+	}
+}
+
+func missingPolicyDiffCheck(policyDigest, latisVersion string) CheckResult {
+	return buildUnknownPolicyDiffCheck(
+		policydiff.DefaultObligationID,
+		policyDigest,
+		latisVersion,
+		"changed .cedar/.rego policy files require --policy-diff-path verification",
+		[]string{"uncovered_policy_source_changes"},
+	)
+}
+
+func checkPolicyDiffAtCommit(
+	ctx context.Context,
+	repoRoot, baseSHA, headCommitSHA string,
+	changes []gitFileChange,
+	cfg *receipt.ProofConfig,
+	policyDigest, latisVersion string,
+) CheckResult {
+	if uncovered := uncoveredPolicyChanges(changes, cfg.PolicyDiffPath, cfg.PolicyDiffFormat); len(uncovered) > 0 {
+		unsupported := make([]string, len(uncovered))
+		for i, rel := range uncovered {
+			unsupported[i] = "uncovered_policy_source_change:" + rel
+		}
+		return buildUnknownPolicyDiffCheck(
+			cfg.PolicyDiffObligationID,
+			policyDigest,
+			latisVersion,
+			fmt.Sprintf("changed .cedar/.rego policy file(s) not covered by --policy-diff-path %s: %s", cfg.PolicyDiffPath, strings.Join(uncovered, ", ")),
+			unsupported,
+		)
+	}
+
+	format, fmtErr := policydiff.ParseFormat(cfg.PolicyDiffFormat)
+	if fmtErr != nil {
+		return buildUnknownPolicyDiffCheck(cfg.PolicyDiffObligationID, policyDigest, latisVersion, fmtErr.Error(), []string{"invalid_policy_diff_format"})
+	}
+
+	res := policydiff.EvaluateGitRange(ctx, policydiff.RangeOptions{
+		RepoRoot:     repoRoot,
+		RelPath:      cfg.PolicyDiffPath,
+		Format:       format,
+		BaseSHA:      baseSHA,
+		HeadSHA:      headCommitSHA,
+		ObligationID: cfg.PolicyDiffObligationID,
+		LatisVersion: latisVersion,
+	})
+	ob := res.Obligation
+	ob.PolicyDigest = policyDigest
+	chk := CheckResult{
+		Name:           "policy-diff",
+		Passed:         res.Outcome == model.OutcomeProven,
+		Outcome:        res.Outcome,
+		ReasonCode:     res.ReasonCode,
+		EvidenceMethod: model.MethodSymbolicContainment,
+		Counterexample: res.Counterexample,
+		obligation:     &ob,
+	}
+	if res.Outcome == model.OutcomeDisproven {
+		chk.FailureCode = model.FailureDiffRegression
+	}
+	if chk.Passed || res.Outcome == model.OutcomeUnknown {
+		chk.Output = res.Summary
+	} else {
+		switch {
+		case res.Error != "" && res.Summary != "":
+			chk.Error = res.Summary + ": " + res.Error
+		case res.Error != "":
+			chk.Error = res.Error
+		default:
+			chk.Error = res.Summary
+		}
 	}
 	return chk
 }

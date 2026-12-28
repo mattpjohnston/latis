@@ -18,6 +18,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/lrat"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/policydiff"
 	"github.com/mattpjohnston/latis/internal/quintgate"
 	"github.com/mattpjohnston/latis/internal/receipt"
 	"github.com/mattpjohnston/latis/internal/rustproof"
@@ -35,13 +36,15 @@ func printProofUsage(w io.Writer) {
   latis proof verus [path] [--base <ref>] [--head <ref>] [--repo <dir>] [--entries <csv>] [--obligation-id <id>] [--no-exec] [--json]
   latis proof kani [path] [--base <ref>] [--head <ref>] [--repo <dir>] [--harnesses <csv>] [--obligation-id <id>] [--no-exec] [--json]
   latis proof sshd-diff [repo] --config <rel-path> [--base <ref>] [--head <ref>] [--policy <name>] [--strict-alg-subset] [--match-context <ctx>] [--obligation-id <id>] [--json]
-  latis proof tofu-diff [--plan <file> | --base-plan <file> --head-plan <file>] [--repo <dir>] [--base <ref>] [--head <ref>] [--obligation-id <id>] [--no-exec] [--json]`)
+  latis proof tofu-diff [--plan <file> | --base-plan <file> --head-plan <file>] [--repo <dir>] [--base <ref>] [--head <ref>] [--obligation-id <id>] [--no-exec] [--json]
+  latis proof policy-diff [repo] --path <rel> [--base <ref>] [--head <ref>] [--format auto|cedar|rego] [--obligation-id <id>] [--receipt-obligation <out.json>] [--json]
+  latis proof policy-diff --base-file <f> --head-file <f> [--format auto|cedar|rego] [--obligation-id <id>] [--receipt-obligation <out.json>] [--json]`)
 }
 
 func runProof(ctx context.Context, args []string) (int, error) {
 	if len(args) == 0 {
 		printProofUsage(os.Stderr)
-		return 2, errors.New("proof subcommand is required (valid: lrat, lean, sshd-diff, tofu-diff, smt-cert, quint, verus, kani)")
+		return 2, errors.New("proof subcommand is required (valid: lrat, lean, sshd-diff, tofu-diff, smt-cert, quint, verus, kani, policy-diff)")
 	}
 	switch args[0] {
 	case "-h", "--help", "help":
@@ -63,8 +66,10 @@ func runProof(ctx context.Context, args []string) (int, error) {
 		return runProofSSHDDiff(ctx, args[1:])
 	case "tofu-diff":
 		return runProofTofuDiff(ctx, args[1:])
+	case "policy-diff":
+		return runProofPolicyDiff(ctx, args[1:])
 	default:
-		return 2, fmt.Errorf("unknown proof subcommand %q (valid: lrat, lean, sshd-diff, tofu-diff, smt-cert, quint, verus, kani)", args[0])
+		return 2, fmt.Errorf("unknown proof subcommand %q (valid: lrat, lean, sshd-diff, tofu-diff, smt-cert, quint, verus, kani, policy-diff)", args[0])
 	}
 }
 
@@ -1399,6 +1404,124 @@ func runProofTofuDiff(ctx context.Context, args []string) (int, error) {
 		writeJSON(res)
 	} else {
 		fmt.Print(tofudiff.RenderText(res))
+	}
+	return proofExitCode(res.Outcome), nil
+}
+
+func runProofPolicyDiff(ctx context.Context, args []string) (int, error) {
+	fs := newFlagSet("proof policy-diff", "latis proof policy-diff ([repo] --path <rel> [--base <ref>] [--head <ref>] | --base-file <f> --head-file <f>) [--format auto|cedar|rego] [--obligation-id <id>] [--receipt-obligation <out.json>] [--json]")
+	relPath := fs.String("path", "", "repository-relative path to a .cedar/.rego file or directory")
+	formatFlag := fs.String("format", string(policydiff.FormatAuto), "policy format (auto | cedar | rego)")
+	baseRef := fs.String("base", "", "base git ref or commit SHA (default: main in git mode)")
+	headRef := fs.String("head", "", "head git ref or commit SHA (default: HEAD in git mode)")
+	baseFile := fs.String("base-file", "", "standalone baseline .cedar/.rego file (paired with --head-file)")
+	headFile := fs.String("head-file", "", "standalone head .cedar/.rego file (paired with --base-file)")
+	obligationID := fs.String("obligation-id", "", "optional obligation ID (default: "+policydiff.DefaultObligationID+")")
+	receiptObPath := fs.String("receipt-obligation", "", "optional path to write receipt-compatible obligation JSON (0600)")
+	jsonOut := fs.Bool("json", false, "print structured JSON result to stdout")
+
+	pos, posExplicit, err := parseSingleOptionalPositional(fs, args, "policy-diff")
+	if err != nil {
+		return 2, err
+	}
+	format, fmtErr := policydiff.ParseFormat(*formatFlag)
+	if fmtErr != nil {
+		return 2, fmtErr
+	}
+	if *relPath != "" && strings.TrimSpace(*relPath) == "" {
+		return 2, errors.New("invalid --path: must not be whitespace-only")
+	}
+	if *baseRef != "" && strings.TrimSpace(*baseRef) == "" {
+		return 2, errors.New("invalid --base: must not be whitespace-only")
+	}
+	if *headRef != "" && strings.TrimSpace(*headRef) == "" {
+		return 2, errors.New("invalid --head: must not be whitespace-only")
+	}
+	if *baseFile != "" && strings.TrimSpace(*baseFile) == "" {
+		return 2, errors.New("invalid --base-file: must not be whitespace-only")
+	}
+	if *headFile != "" && strings.TrimSpace(*headFile) == "" {
+		return 2, errors.New("invalid --head-file: must not be whitespace-only")
+	}
+	if *obligationID != "" && !receipt.IsValidPolicyDiffObligationID(strings.TrimSpace(*obligationID)) {
+		return 2, fmt.Errorf("invalid --obligation-id %q: must be \"policydiff.containment\" or use prefix \"policydiff.\" or \"policy-diff:\" with a non-empty suffix", *obligationID)
+	}
+	if *obligationID != "" && strings.TrimSpace(*obligationID) == "" {
+		return 2, errors.New("invalid --obligation-id: must not be whitespace-only")
+	}
+	if *receiptObPath != "" && strings.TrimSpace(*receiptObPath) == "" {
+		return 2, errors.New("invalid --receipt-obligation path: must not be whitespace-only")
+	}
+
+	fileMode := *baseFile != "" || *headFile != ""
+	var res policydiff.Result
+	if fileMode {
+		if *relPath != "" || *baseRef != "" || *headRef != "" || posExplicit {
+			return 2, errors.New("--base-file/--head-file cannot be combined with [repo], --path, --base, or --head")
+		}
+		if *baseFile == "" || *headFile == "" {
+			return 2, errors.New("--base-file and --head-file must be specified together")
+		}
+		res = policydiff.CompareFiles(*baseFile, *headFile, policydiff.Options{
+			Format:       format,
+			ObligationID: strings.TrimSpace(*obligationID),
+			LatisVersion: version,
+		})
+	} else {
+		if strings.TrimSpace(*relPath) == "" {
+			return 2, errors.New("--path <rel-path-or-dir> or --base-file <f> --head-file <f> is required")
+		}
+		repo := "."
+		if posExplicit {
+			repo = pos
+		}
+		absRepo, absErr := filepath.Abs(repo)
+		if absErr != nil {
+			return 2, fmt.Errorf("resolve repository %q: %w", repo, absErr)
+		}
+		info, statErr := os.Stat(absRepo)
+		if statErr != nil || !info.IsDir() {
+			return 2, fmt.Errorf("repository path %q must be an existing directory", repo)
+		}
+		base := strings.TrimSpace(*baseRef)
+		if base == "" {
+			base = "main"
+		}
+		head := strings.TrimSpace(*headRef)
+		if head == "" {
+			head = "HEAD"
+		}
+		baseSHA, baseErr := resolveProofGitCommit(ctx, absRepo, "--base", base)
+		if baseErr != nil {
+			return 2, baseErr
+		}
+		headSHA, headErr := resolveProofGitCommit(ctx, absRepo, "--head", head)
+		if headErr != nil {
+			return 2, headErr
+		}
+		res = policydiff.EvaluateGitRange(ctx, policydiff.RangeOptions{
+			RepoRoot:     absRepo,
+			RelPath:      *relPath,
+			Format:       format,
+			BaseSHA:      baseSHA,
+			HeadSHA:      headSHA,
+			ObligationID: strings.TrimSpace(*obligationID),
+			LatisVersion: version,
+		})
+	}
+
+	if res.IOError {
+		return 2, errors.New(res.Error)
+	}
+	if *receiptObPath != "" {
+		if writeErr := writeJSONFileAtomic(*receiptObPath, res.Obligation); writeErr != nil {
+			return 2, writeErr
+		}
+	}
+	if *jsonOut {
+		writeJSON(res)
+	} else {
+		fmt.Print(policydiff.RenderText(res))
 	}
 	return proofExitCode(res.Outcome), nil
 }

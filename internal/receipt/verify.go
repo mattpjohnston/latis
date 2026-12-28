@@ -241,9 +241,116 @@ func obligationMatchesBuiltinBinding(ob ObligationEntry, r *Receipt) bool {
 		default:
 			return false
 		}
+	case ob.ID == "policydiff.containment" || strings.HasPrefix(ob.ID, "policydiff.") || strings.HasPrefix(ob.ID, "policy-diff:"):
+		if r == nil || r.ProofConfig == nil || r.ProofConfig.PolicyDiffPath == "" {
+			return false
+		}
+		wantID := r.ProofConfig.PolicyDiffObligationID
+		if wantID == "" {
+			wantID = "policydiff.containment"
+		}
+		if ob.ID != wantID {
+			return false
+		}
+		for _, f := range r.ChangedFiles {
+			if isPolicyFileExt(f) && !policyDiffCoversFile(r.ProofConfig, f) {
+				return false
+			}
+		}
+		return ob.Outcome == model.OutcomeProven &&
+			len(ob.Coverage.Unsupported) == 0 &&
+			ob.CounterexampleDigest == "" &&
+			ob.Engine.Name == "latis-policy-diff" &&
+			ob.Scope == "policy-containment/v1" &&
+			ob.Method == model.MethodSymbolicContainment &&
+			ob.Evidence.Kind == model.EvidenceReplayableObligation &&
+			ob.ObligationDigest != "" &&
+			ob.Evidence.Digest != ""
 	default:
 		return true
 	}
+}
+
+func isPolicyFileExt(p string) bool {
+	lower := strings.ToLower(strings.TrimSpace(p))
+	return strings.HasSuffix(lower, ".cedar") || strings.HasSuffix(lower, ".rego")
+}
+
+func policyDiffCoversFile(cfg *ProofConfig, file string) bool {
+	if cfg == nil || cfg.PolicyDiffPath == "" {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(file))
+	if cfg.PolicyDiffFormat == "cedar" && !strings.HasSuffix(lower, ".cedar") {
+		return false
+	}
+	if cfg.PolicyDiffFormat == "rego" && !strings.HasSuffix(lower, ".rego") {
+		return false
+	}
+	if cfg.PolicyDiffPath == "." {
+		return true
+	}
+	return file == cfg.PolicyDiffPath || strings.HasPrefix(file, cfg.PolicyDiffPath+"/")
+}
+
+func receiptHasPolicyChanges(r *Receipt) bool {
+	if r == nil {
+		return false
+	}
+	for _, f := range r.ChangedFiles {
+		if isPolicyFileExt(f) {
+			return true
+		}
+	}
+	return false
+}
+
+func receiptHasPolicyDiff(r *Receipt) bool {
+	if r == nil {
+		return false
+	}
+	if r.ProofConfig != nil && r.ProofConfig.PolicyDiffPath != "" {
+		return true
+	}
+	for _, chk := range r.Checks {
+		if chk.Name == "policy-diff" || strings.HasPrefix(chk.Name, "policy-diff:") {
+			return true
+		}
+	}
+	for _, ob := range r.Obligations {
+		if ob.ID == "policydiff.containment" || strings.HasPrefix(ob.ID, "policydiff.") || strings.HasPrefix(ob.ID, "policy-diff:") {
+			return true
+		}
+	}
+	return receiptHasPolicyChanges(r)
+}
+
+func policyDiffBindingReasons(r *Receipt) []string {
+	if r == nil {
+		return nil
+	}
+	hasCfg := r.ProofConfig != nil && r.ProofConfig.PolicyDiffPath != ""
+	hasPolicyCheck := false
+	for _, chk := range r.Checks {
+		if chk.Name == "policy-diff" || strings.HasPrefix(chk.Name, "policy-diff:") {
+			hasPolicyCheck = true
+			break
+		}
+	}
+	var reasons []string
+	if receiptHasPolicyChanges(r) && !hasCfg {
+		reasons = append(reasons, "changed .cedar/.rego policy files require proof_config.policy_diff_path and policydiff obligation")
+	} else if hasPolicyCheck && !hasCfg {
+		reasons = append(reasons, "policy-diff check requires proof_config.policy_diff_path and policydiff obligation")
+	}
+	if hasCfg {
+		for _, f := range r.ChangedFiles {
+			if isPolicyFileExt(f) && !policyDiffCoversFile(r.ProofConfig, f) {
+				reasons = append(reasons, fmt.Sprintf("changed policy file %q is not covered by proof_config.policy_diff_path %q", f, r.ProofConfig.PolicyDiffPath))
+			}
+		}
+	}
+	return reasons
 }
 
 func obligationSatisfied(ob ObligationEntry, r *Receipt) bool {
@@ -343,6 +450,20 @@ func EvaluateScopeCompleteness(r *Receipt, manifest *RequiredManifest) (ScopeSta
 	if r.ProofConfig != nil && r.ProofConfig.KaniDir != "" && !hasObligationPrefix(r.Obligations, "kani.") {
 		hasManifestUnmet = true
 		reasons = append(reasons, "proof_config.kani_dir requires a kani.* obligation in receipt")
+	}
+	if r.ProofConfig != nil && r.ProofConfig.PolicyDiffPath != "" {
+		wantID := r.ProofConfig.PolicyDiffObligationID
+		if wantID == "" {
+			wantID = "policydiff.containment"
+		}
+		if !obPresent[wantID] {
+			hasManifestUnmet = true
+			reasons = append(reasons, fmt.Sprintf("proof_config requires obligation %q which is missing from receipt", wantID))
+		}
+	}
+	if pdReasons := policyDiffBindingReasons(r); len(pdReasons) > 0 {
+		hasManifestUnmet = true
+		reasons = append(reasons, pdReasons...)
 	}
 
 	if manifest != nil {
@@ -543,6 +664,25 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 	if in.Receipt.ProofConfig != nil && in.Receipt.ProofConfig.KaniDir != "" && !hasObligationPrefix(in.Receipt.Obligations, "kani.") {
 		reject("proof_config.kani_dir requires a kani.* obligation in receipt")
 	}
+	if in.Receipt.ProofConfig != nil && in.Receipt.ProofConfig.PolicyDiffPath != "" {
+		wantID := in.Receipt.ProofConfig.PolicyDiffObligationID
+		if wantID == "" {
+			wantID = "policydiff.containment"
+		}
+		found := false
+		for _, ob := range in.Receipt.Obligations {
+			if ob.ID == wantID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			reject(fmt.Sprintf("proof_config requires obligation %q which is missing from receipt", wantID))
+		}
+	}
+	for _, pdReason := range policyDiffBindingReasons(in.Receipt) {
+		reject(pdReason)
+	}
 	if in.Receipt.Challenger != nil {
 		if in.Receipt.Challenger.Authoritative {
 			reject("challenger entry must not be authoritative")
@@ -566,7 +706,7 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 	}
 
 	replaySatisfied := in.Replay == ReplayMatched ||
-		(!receiptHasSMTCert(in.Receipt) && !receiptHasRustProof(in.Receipt) && in.Replay == ReplayEnvironmentalSkipped && in.AllowEnvironmentalSkip && in.DeterministicReplayMatched)
+		(!receiptHasSMTCert(in.Receipt) && !receiptHasRustProof(in.Receipt) && !receiptHasPolicyDiff(in.Receipt) && in.Replay == ReplayEnvironmentalSkipped && in.AllowEnvironmentalSkip && in.DeterministicReplayMatched)
 	if !replaySatisfied && in.TrustedProducer != ProducerVerified {
 		reject("independent replay or verified trusted producer is required for acceptance")
 	}

@@ -70,6 +70,9 @@ type VerifyStepOptions struct {
 	TofuPlanPath            string
 	TofuBasePlanPath        string
 	TofuObligationID        string
+	PolicyDiffPath          string
+	PolicyDiffFormat        string
+	PolicyDiffObligationID  string
 
 	// Optional dependency hooks for hermetic testing. Nil uses standard OS defaults.
 	ChallengerRunner AgentRunner
@@ -940,6 +943,9 @@ func verifyStepRetryCommand(opts VerifyStepOptions, hasStep bool) string {
 	add("--tofu-plan", opts.TofuPlanPath)
 	add("--tofu-base-plan", opts.TofuBasePlanPath)
 	add("--tofu-obligation-id", opts.TofuObligationID)
+	add("--policy-diff-path", opts.PolicyDiffPath)
+	add("--policy-diff-format", opts.PolicyDiffFormat)
+	add("--policy-diff-obligation-id", opts.PolicyDiffObligationID)
 	add("--receipt", opts.ReceiptPath)
 	return strings.Join(args, " ")
 }
@@ -1173,6 +1179,15 @@ func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, 
 	if opts.TofuObligationID != "" && strings.TrimSpace(opts.TofuObligationID) == "" {
 		return nil, errors.New("invalid --tofu-obligation-id: must not be whitespace-only")
 	}
+	if opts.PolicyDiffPath != "" && strings.TrimSpace(opts.PolicyDiffPath) == "" {
+		return nil, errors.New("invalid --policy-diff-path: must not be whitespace-only")
+	}
+	if opts.PolicyDiffFormat != "" && strings.TrimSpace(opts.PolicyDiffFormat) == "" {
+		return nil, errors.New("invalid --policy-diff-format: must not be whitespace-only")
+	}
+	if opts.PolicyDiffObligationID != "" && strings.TrimSpace(opts.PolicyDiffObligationID) == "" {
+		return nil, errors.New("invalid --policy-diff-obligation-id: must not be whitespace-only")
+	}
 	if strings.ContainsRune(opts.LRATCNFPath, 0) ||
 		strings.ContainsRune(opts.LRATProofPath, 0) ||
 		strings.ContainsRune(opts.LRATObligationID, 0) ||
@@ -1188,7 +1203,10 @@ func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, 
 		strings.ContainsRune(opts.SSHDMatchContext, 0) ||
 		strings.ContainsRune(opts.TofuPlanPath, 0) ||
 		strings.ContainsRune(opts.TofuBasePlanPath, 0) ||
-		strings.ContainsRune(opts.TofuObligationID, 0) {
+		strings.ContainsRune(opts.TofuObligationID, 0) ||
+		strings.ContainsRune(opts.PolicyDiffPath, 0) ||
+		strings.ContainsRune(opts.PolicyDiffFormat, 0) ||
+		strings.ContainsRune(opts.PolicyDiffObligationID, 0) {
 		return nil, errors.New("proof options must not contain NUL bytes")
 	}
 	if (opts.LRATCNFPath == "") != (opts.LRATProofPath == "") {
@@ -1227,8 +1245,14 @@ func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, 
 	if opts.TofuObligationID != "" && opts.TofuPlanPath == "" {
 		return nil, errors.New("--tofu-obligation-id requires --tofu-plan")
 	}
+	if opts.PolicyDiffFormat != "" && opts.PolicyDiffPath == "" {
+		return nil, errors.New("--policy-diff-format requires --policy-diff-path")
+	}
+	if opts.PolicyDiffObligationID != "" && opts.PolicyDiffPath == "" {
+		return nil, errors.New("--policy-diff-obligation-id requires --policy-diff-path")
+	}
 
-	if opts.LRATCNFPath == "" && opts.SMTProblemPath == "" && opts.LeanDir == "" && opts.QuintDir == "" && opts.VerusDir == "" && opts.KaniDir == "" && !opts.SSHDSemanticDiff && opts.TofuPlanPath == "" {
+	if opts.LRATCNFPath == "" && opts.SMTProblemPath == "" && opts.LeanDir == "" && opts.QuintDir == "" && opts.VerusDir == "" && opts.KaniDir == "" && !opts.SSHDSemanticDiff && opts.TofuPlanPath == "" && opts.PolicyDiffPath == "" {
 		return nil, nil
 	}
 
@@ -1455,6 +1479,33 @@ func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, 
 			return nil, fmt.Errorf("invalid --tofu-obligation-id %q: must be \"tofu.effective_plan.non_regression\" or use prefix \"tofu.\" with a non-empty suffix", opts.TofuObligationID)
 		}
 		cfg.TofuObligationID = obID
+	}
+
+	if opts.PolicyDiffPath != "" {
+		trimmed := strings.TrimSpace(opts.PolicyDiffPath)
+		if trimmed == "." {
+			cfg.PolicyDiffPath = "."
+		} else {
+			cleanPath, ok := cleanCommittedRepoRelPath(trimmed)
+			if !ok {
+				return nil, fmt.Errorf("invalid --policy-diff-path %q: must be '.' or a repository-relative path", opts.PolicyDiffPath)
+			}
+			cfg.PolicyDiffPath = cleanPath
+		}
+		if opts.PolicyDiffFormat != "" {
+			normFmt := strings.ToLower(strings.TrimSpace(opts.PolicyDiffFormat))
+			switch normFmt {
+			case "auto", "cedar", "rego":
+				cfg.PolicyDiffFormat = normFmt
+			default:
+				return nil, fmt.Errorf("invalid --policy-diff-format %q (valid: auto, cedar, rego)", opts.PolicyDiffFormat)
+			}
+		}
+		obID := strings.TrimSpace(opts.PolicyDiffObligationID)
+		if !receipt.IsValidPolicyDiffObligationID(obID) {
+			return nil, fmt.Errorf("invalid --policy-diff-obligation-id %q: must be \"policydiff.containment\" or use prefix \"policydiff.\" or \"policy-diff:\" with a non-empty suffix", opts.PolicyDiffObligationID)
+		}
+		cfg.PolicyDiffObligationID = obID
 	}
 
 	return cfg, nil

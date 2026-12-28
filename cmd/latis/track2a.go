@@ -223,6 +223,9 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 	tofuPlan := fs.String("tofu-plan", "", "optional path to rendered OpenTofu/Terraform JSON plan or binary .tfplan")
 	tofuBasePlan := fs.String("tofu-base-plan", "", "optional path to baseline rendered OpenTofu/Terraform JSON plan or state paired with --tofu-plan")
 	tofuObligationID := fs.String("tofu-obligation-id", "", "optional receipt obligation ID for OpenTofu plan non-regression")
+	policyDiffPath := fs.String("policy-diff-path", "", "optional repository-relative .cedar/.rego file or directory for policy containment diff (H ⊆ B)")
+	policyDiffFormat := fs.String("policy-diff-format", "", "optional policy format for --policy-diff-path (auto | cedar | rego)")
+	policyDiffObligationID := fs.String("policy-diff-obligation-id", "", "optional receipt obligation ID for policy containment diff")
 	jsonOut := fs.Bool("json", true, "print structured latis-verify-step/v1 JSON to stdout (false prints Markdown)")
 
 	repo, err := parseRepoFlags(fs, args)
@@ -372,6 +375,9 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 		TofuPlanPath:            *tofuPlan,
 		TofuBasePlanPath:        *tofuBasePlan,
 		TofuObligationID:        *tofuObligationID,
+		PolicyDiffPath:          *policyDiffPath,
+		PolicyDiffFormat:        *policyDiffFormat,
+		PolicyDiffObligationID:  *policyDiffObligationID,
 	})
 	if err != nil {
 		if isGitRefError(err) {

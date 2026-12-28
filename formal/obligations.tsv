@@ -46,3 +46,5 @@ ctx_9d_quint_binding_witness	context	sat	internal/receipt/verify.go	internal/rec
 proof_9d_quint_receipt_binding	property	unsat	internal/receipt/verify.go	internal/receipt/receipt_test.go
 ctx_9e_rustproof_binding_witness	context	sat	internal/receipt/verify.go	internal/receipt/receipt_test.go
 proof_9e_rustproof_receipt_binding	property	unsat	internal/receipt/verify.go	internal/receipt/receipt_test.go
+ctx_9f_policydiff_binding_witness	context	sat	internal/receipt/verify.go	internal/receipt/receipt_test.go
+proof_9f_policydiff_receipt_binding	property	unsat	internal/receipt/verify.go	internal/receipt/receipt_test.go

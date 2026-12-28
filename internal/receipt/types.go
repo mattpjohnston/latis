@@ -141,7 +141,7 @@ type SignatureEntry struct {
 }
 
 // ProofConfig records optional proof-checker parameters bound into a verification receipt
-// so independent replay can re-run LRAT, SMT, Lean 4, Quint, Verus, Kani, sshd -T, and OpenTofu plan non-regression checks.
+// so independent replay can re-run LRAT, SMT, Lean 4, Quint, Verus, Kani, sshd -T, OpenTofu plan, and policy containment checks.
 type ProofConfig struct {
 	LRATCNFPath             string   `json:"lrat_cnf_path,omitempty"`
 	LRATProofPath           string   `json:"lrat_proof_path,omitempty"`
@@ -171,6 +171,9 @@ type ProofConfig struct {
 	TofuObligationID        string   `json:"tofu_obligation_id,omitempty"`
 	TofuExternal            bool     `json:"tofu_external,omitempty"`
 	TofuBinaryExec          bool     `json:"tofu_binary_exec,omitempty"`
+	PolicyDiffPath          string   `json:"policy_diff_path,omitempty"`
+	PolicyDiffFormat        string   `json:"policy_diff_format,omitempty"`
+	PolicyDiffObligationID  string   `json:"policy_diff_obligation_id,omitempty"`
 }
 
 // Receipt is the canonical, content-addressed verification artifact emitted by Latis.
@@ -444,6 +447,27 @@ func isValidPrefixedObligationID(id, prefix string) bool {
 	return ok && suffix != "" && strings.IndexFunc(suffix, unicode.IsSpace) < 0
 }
 
+// IsValidPolicyDiffObligationID reports whether id is empty (defaulting to "policydiff.containment")
+// or within the reserved "policydiff." or "policy-diff:" namespace with a non-empty, whitespace-free suffix.
+func IsValidPolicyDiffObligationID(id string) bool {
+	if id == "" {
+		return true
+	}
+	if strings.ContainsRune(id, 0) || strings.TrimSpace(id) != id {
+		return false
+	}
+	if id == "policydiff.containment" {
+		return true
+	}
+	if suffix, ok := strings.CutPrefix(id, "policydiff."); ok {
+		return suffix != "" && !strings.ContainsAny(suffix, " \t\r\n")
+	}
+	if suffix, ok := strings.CutPrefix(id, "policy-diff:"); ok {
+		return suffix != "" && !strings.ContainsAny(suffix, " \t\r\n")
+	}
+	return false
+}
+
 func (p *ProofConfig) validateInvariants() error {
 	if (p.LRATCNFPath == "") != (p.LRATProofPath == "") {
 		return errors.New("lrat_cnf_path and lrat_proof_path must be specified together")
@@ -639,6 +663,32 @@ func (p *ProofConfig) validateInvariants() error {
 	if p.TofuObligationID != "" {
 		if !IsValidTofuObligationID(p.TofuObligationID) {
 			return fmt.Errorf("tofu_obligation_id %q must be \"tofu.effective_plan.non_regression\" or use prefix \"tofu.\" with a non-empty suffix", p.TofuObligationID)
+		}
+	}
+	if p.PolicyDiffFormat != "" && p.PolicyDiffPath == "" {
+		return errors.New("policy_diff_format requires policy_diff_path")
+	}
+	if p.PolicyDiffObligationID != "" && p.PolicyDiffPath == "" {
+		return errors.New("policy_diff_obligation_id requires policy_diff_path")
+	}
+	if p.PolicyDiffPath != "" {
+		if strings.TrimSpace(p.PolicyDiffPath) == "" || strings.ContainsRune(p.PolicyDiffPath, 0) {
+			return errors.New("policy_diff_path must not be whitespace-only or contain NUL bytes")
+		}
+		if p.PolicyDiffPath != "." {
+			if _, err := ValidateConfinedRelPath(p.PolicyDiffPath); err != nil {
+				return fmt.Errorf("policy_diff_path %w", err)
+			}
+		}
+	}
+	switch p.PolicyDiffFormat {
+	case "", "auto", "cedar", "rego":
+	default:
+		return fmt.Errorf("policy_diff_format %q must be \"auto\", \"cedar\", or \"rego\"", p.PolicyDiffFormat)
+	}
+	if p.PolicyDiffObligationID != "" {
+		if !IsValidPolicyDiffObligationID(p.PolicyDiffObligationID) {
+			return fmt.Errorf("policy_diff_obligation_id %q must be \"policydiff.containment\" or use prefix \"policydiff.\" or \"policy-diff:\" with a non-empty suffix", p.PolicyDiffObligationID)
 		}
 	}
 	return nil
