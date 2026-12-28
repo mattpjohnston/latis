@@ -1350,7 +1350,12 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 							pendingAttrs = append(pendingAttrs, a)
 						}
 					}
-					if !isInner {
+					if isInner {
+						if _, pCnt, cVals, pBad := extractPathAttr(attrs); pCnt > 0 || len(cVals) > 0 || pBad {
+							recordHole(t.line, "", "invalid_path_attr", "#![path]",
+								"forbidden inner #![path] attribute")
+						}
+					} else {
 						if len(cfgConds) > 0 {
 							pendingCfgAttrs = append(pendingCfgAttrs, cfgConds...)
 						}
@@ -1506,11 +1511,40 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 			}
 		}
 
+		// Reject `mod kani` / `mod kanitool` (Verus mode) and invalid/conditional `#[path]` on `mod` inside non-item contexts.
+		if !inItemCtx() && (atItemStart || stmtStart) && t.kind == rtIdent && t.text == "mod" && i+1 < len(toks) && toks[i+1].kind == rtIdent &&
+			i+2 < len(toks) && toks[i+2].kind == rtPunct && (toks[i+2].text == "{" || toks[i+2].text == ";") {
+			modName := toks[i+1].text
+			if modName == "kani" || modName == "kanitool" {
+				recordHole(t.line, ModeVerus, "verus_kani_alias", "mod "+modName,
+					fmt.Sprintf("forbidden Verus module shadowing %s", modName))
+			}
+			if pendingPathCount > 1 || len(pendingCondPathAttrs) > 0 || pendingPathInvalid {
+				recordHole(t.line, "", "invalid_path_attr", "mod "+modName,
+					fmt.Sprintf("module %s has multiple, conditional, or undecodable #[path] attribute(s)", modName))
+			}
+			clearPending()
+			if toks[i+2].text == ";" {
+				atItemStart = inItemCtx()
+				stmtStart = true
+				i += 3
+				continue
+			}
+			atItemStart = false
+			stmtStart = false
+			i += 2
+			continue
+		}
+
 		// Track module, impl, and trait scopes when at item context.
 		if inItemCtx() {
 			if atItemStart && t.kind == rtIdent && t.text == "mod" && i+1 < len(toks) && toks[i+1].kind == rtIdent {
 				modName := toks[i+1].text
 				if i+2 < len(toks) && toks[i+2].kind == rtPunct && toks[i+2].text == "{" {
+					if modName == "kani" || modName == "kanitool" {
+						recordHole(t.line, ModeVerus, "verus_kani_alias", "mod "+modName,
+							fmt.Sprintf("forbidden Verus module shadowing %s", modName))
+					}
 					if pendingPathCount > 1 || len(pendingCondPathAttrs) > 0 || pendingPathInvalid {
 						recordHole(t.line, "", "invalid_path_attr", "mod "+modName,
 							fmt.Sprintf("module %s has multiple, conditional, or undecodable #[path] attribute(s)", modName))
@@ -1539,6 +1573,10 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 					continue
 				}
 				if i+2 < len(toks) && toks[i+2].kind == rtPunct && toks[i+2].text == ";" {
+					if modName == "kani" || modName == "kanitool" {
+						recordHole(t.line, ModeVerus, "verus_kani_alias", "mod "+modName,
+							fmt.Sprintf("forbidden Verus module shadowing %s", modName))
+					}
 					if pendingPathCount > 1 || pendingPathInvalid {
 						recordHole(t.line, "", "invalid_path_attr", "mod "+modName,
 							fmt.Sprintf("module %s has multiple or undecodable #[path] attribute(s)", modName))
@@ -2303,7 +2341,12 @@ func isExternalKaniCall(qPath string) bool {
 }
 
 func inspectUseTree(toks []rustTok, prefix string, depth int, verusModAliases map[string]string, recordHole func(line int, mode Mode, kind, token, detail string)) {
-	if depth > 64 || len(toks) == 0 {
+	if len(toks) == 0 {
+		return
+	}
+	if depth > 64 {
+		recordHole(toks[0].line, "", "use_tree_depth_exceeded", "use",
+			"use tree nesting exceeded maximum depth")
 		return
 	}
 	for _, seg := range splitTopLevelCommas(toks) {
@@ -3537,10 +3580,20 @@ func computeCargoKaniLogicalModPaths(files []ParsedFile, cargoRoots map[string]b
 	}
 	sort.Strings(roots)
 
+	encodeAncestors := func(anc []string) string {
+		cp := slices.Clone(anc)
+		sort.Strings(cp)
+		var b strings.Builder
+		for _, s := range cp {
+			fmt.Fprintf(&b, "%d:%s;", len(s), s)
+		}
+		return b.String()
+	}
 	type travKey struct {
-		file      string
-		modPath   string
-		actsModRS bool
+		file         string
+		modPath      string
+		actsModRS    bool
+		ancestorsKey string
 	}
 	type travNode struct {
 		file      string
@@ -3557,13 +3610,14 @@ func computeCargoKaniLogicalModPaths(files []ParsedFile, cargoRoots map[string]b
 	}
 	queue := make([]travNode, 0, len(roots))
 	for _, r := range roots {
-		k := travKey{file: r, modPath: "", actsModRS: true}
+		anc := []string{r}
+		k := travKey{file: r, modPath: "", actsModRS: true, ancestorsKey: encodeAncestors(anc)}
 		if !visited[k] {
 			if len(visited) >= maxModGraphNodes {
 				return nil, fmt.Errorf("module graph traversal exceeded %d nodes", maxModGraphNodes)
 			}
 			visited[k] = true
-			queue = append(queue, travNode{file: r, modPath: "", actsModRS: true, ancestors: []string{r}})
+			queue = append(queue, travNode{file: r, modPath: "", actsModRS: true, ancestors: anc})
 		}
 		recordModPath(r, "")
 	}
@@ -3590,7 +3644,15 @@ func computeCargoKaniLogicalModPaths(files []ParsedFile, cargoRoots map[string]b
 				childMod := strings.Join(parts, "::")
 				recordModPath(mt.file, childMod)
 				childActs := fileActsLikeModRS(mt.file, false, mt.loadedViaPath)
-				nextKey := travKey{file: mt.file, modPath: childMod, actsModRS: childActs}
+				nextAnc := make([]string, len(cur.ancestors)+1)
+				copy(nextAnc, cur.ancestors)
+				nextAnc[len(cur.ancestors)] = mt.file
+				nextKey := travKey{
+					file:         mt.file,
+					modPath:      childMod,
+					actsModRS:    childActs,
+					ancestorsKey: encodeAncestors(nextAnc),
+				}
 				if visited[nextKey] {
 					continue
 				}
@@ -3598,9 +3660,6 @@ func computeCargoKaniLogicalModPaths(files []ParsedFile, cargoRoots map[string]b
 					return nil, fmt.Errorf("module graph traversal exceeded %d nodes", maxModGraphNodes)
 				}
 				visited[nextKey] = true
-				nextAnc := make([]string, len(cur.ancestors)+1)
-				copy(nextAnc, cur.ancestors)
-				nextAnc[len(cur.ancestors)] = mt.file
 				queue = append(queue, travNode{
 					file:      mt.file,
 					modPath:   childMod,

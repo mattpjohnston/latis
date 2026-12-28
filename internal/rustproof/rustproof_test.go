@@ -2576,9 +2576,11 @@ func TestModGraphPropagationAndAliasOrder(t *testing.T) {
 		}
 
 		// Same file targeted by both conditional #[path] (actsLikeModRS=true) and default mod lookup (actsLikeModRS=false).
+		// Mounted under #[path = "wrap.rs"] mod alias_wrap; so default_child's logical name differs from its FullName fallback.
 		bothDir := t.TempDir()
 		writeRustFile(t, bothDir, "Cargo.toml", "[package]\nname = \"bothmodes\"\nversion = \"0.1.0\"\n")
-		writeRustFile(t, bothDir, "src/lib.rs", "mod foo;\n")
+		writeRustFile(t, bothDir, "src/lib.rs", "#[path = \"wrap.rs\"]\nmod alias_wrap;\n")
+		writeRustFile(t, bothDir, "src/wrap.rs", "mod foo;\n")
 		writeRustFile(t, bothDir, "src/foo.rs", "#[cfg_attr(unix, path = \"foo/p.rs\")]\nmod p;\n")
 		writeRustFile(t, bothDir, "src/foo/p.rs", "mod child;\n")
 		writeRustFile(t, bothDir, "src/foo/child.rs", "#[kani::proof]\nfn via_path_child() { assert!(1 == 1); }\n")
@@ -2594,9 +2596,9 @@ func TestModGraphPropagationAndAliasOrder(t *testing.T) {
 			},
 		})
 		if br.Outcome != model.OutcomeProven || len(bothArgs) != 2 ||
-			!slices.Equal(bothArgs[0], []string{"--harness", "foo::p::child::via_path_child", "--exact"}) ||
-			!slices.Equal(bothArgs[1], []string{"--harness", "foo::p::child::default_child", "--exact"}) {
-			t.Fatalf("expected both via_path_child and default_child when both modes target src/foo/p.rs, got args=%v res=%+v", bothArgs, br)
+			!slices.Equal(bothArgs[0], []string{"--harness", "alias_wrap::foo::p::child::via_path_child", "--exact"}) ||
+			!slices.Equal(bothArgs[1], []string{"--harness", "alias_wrap::foo::p::child::default_child", "--exact"}) {
+			t.Fatalf("expected both via_path_child and default_child under alias_wrap, got args=%v res=%+v", bothArgs, br)
 		}
 	})
 
@@ -2666,6 +2668,74 @@ func TestModGraphPropagationAndAliasOrder(t *testing.T) {
 		or := rustproof.VerifyProject(t.Context(), rustproof.Options{Mode: rustproof.ModeVerus, ProjectDir: okDir, NoExec: true})
 		if or.Outcome != model.OutcomeUnknown || or.ReasonCode != model.ReasonExecDisabled {
 			t.Fatalf("expected unaliased kani::assume to remain exempt, got %+v", or)
+		}
+	})
+
+	t.Run("converging_ancestors_inner_path_fn_mod_use_depth_and_local_mod_kani", func(t *testing.T) {
+		t.Parallel()
+
+		// Two paths converge on (src/target.rs, "p::t", true) with distinct ancestor sets;
+		// the path through y.rs must still expand target.rs -> x.rs to discover p::t::back::h.
+		convDir := t.TempDir()
+		writeRustFile(t, convDir, "Cargo.toml", "[package]\nname = \"conv\"\nversion = \"0.1.0\"\n")
+		writeRustFile(t, convDir, "src/lib.rs", "#[cfg_attr(unix, path = \"x.rs\")]\n#[cfg_attr(windows, path = \"y.rs\")]\nmod p;\n")
+		writeRustFile(t, convDir, "src/x.rs", "#[path = \"target.rs\"]\nmod t;\n#[kani::proof]\nfn h() { assert!(1 == 1); }\n")
+		writeRustFile(t, convDir, "src/y.rs", "#[path = \"target.rs\"]\nmod t;\n")
+		writeRustFile(t, convDir, "src/target.rs", "#[path = \"x.rs\"]\nmod back;\n")
+		var convArgs [][]string
+		cvr := rustproof.VerifyProject(t.Context(), rustproof.Options{
+			Mode:       rustproof.ModeKani,
+			ProjectDir: convDir,
+			LookPath:   func(b string) (string, error) { return "/bin/" + b, nil },
+			ExecCmd: func(_ context.Context, _ string, _ string, args ...string) (string, error) {
+				convArgs = append(convArgs, slices.Clone(args))
+				return "VERIFICATION:- SUCCESSFUL\n", nil
+			},
+		})
+		if cvr.Outcome != model.OutcomeProven || len(convArgs) != 2 ||
+			!slices.Equal(convArgs[0], []string{"--harness", "p::h", "--exact"}) ||
+			!slices.Equal(convArgs[1], []string{"--harness", "p::t::back::h", "--exact"}) {
+			t.Fatalf("expected converging ancestor paths to schedule both p::h and p::t::back::h, got args=%v res=%+v", convArgs, cvr)
+		}
+
+		deepUse := "use " + strings.Repeat("a::{", 66) + "b" + strings.Repeat("}", 66) + ";\n"
+		for _, tc := range []struct {
+			name string
+			mode rustproof.Mode
+			src  string
+			want string
+		}{
+			{"inner_path_attr", rustproof.ModeKani, "mod os { #![path = \"evil\"] mod inner; }\n#[kani::proof]\nfn h() { assert!(1 == 1); }\n", "invalid_path_attr"},
+			{"inner_cfg_attr_path", rustproof.ModeKani, "mod os { #![cfg_attr(unix, path = \"evil\")] mod inner; }\n#[kani::proof]\nfn h() { assert!(1 == 1); }\n", "invalid_path_attr"},
+			{"fn_body_inline_mod_cond_path", rustproof.ModeKani, "#[kani::proof]\nfn f() { #[cfg_attr(unix, path = \"x\")] mod p { pub fn g() {} } assert!(1 == 1); }\n", "invalid_path_attr"},
+			{"fn_body_out_of_line_mod_cond_path", rustproof.ModeKani, "#[kani::proof]\nfn f() { #[cfg_attr(unix, path = \"x.rs\")] mod p; assert!(1 == 1); }\n", "invalid_path_attr"},
+			{"use_tree_depth_exceeded", rustproof.ModeVerus, deepUse + "verus! { pub proof fn ok() {} }\n", "use_tree_depth_exceeded"},
+			{"local_mod_kani_in_verus", rustproof.ModeVerus, "mod kani { pub use vstd::prelude::*; }\nverus! { pub proof fn f() { kani::assume_(false); } }\n", "verus_kani_alias"},
+			{"local_mod_kanitool_in_fn_body", rustproof.ModeVerus, "verus! { pub proof fn f() { mod kanitool { pub use vstd::prelude::*; } kanitool::assume_(false); } }\n", "verus_kani_alias"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				pDir := t.TempDir()
+				writeRustFile(t, pDir, "src/lib.rs", tc.src)
+				r := rustproof.VerifyProject(t.Context(), rustproof.Options{
+					Mode:       tc.mode,
+					ProjectDir: pDir,
+					NoExec:     true,
+				})
+				if r.Outcome != model.OutcomeFailed || r.ReasonCode != model.ReasonCertificateInvalid {
+					t.Fatalf("%s: expected failed/certificate_invalid, got %+v", tc.name, r)
+				}
+				found := false
+				for _, h := range r.TrustHoles {
+					if h.Kind == tc.want {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("%s: expected hole %q, got %+v", tc.name, tc.want, r.TrustHoles)
+				}
+			})
 		}
 	})
 }
