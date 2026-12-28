@@ -130,13 +130,14 @@ type KaniContract struct {
 
 // ModDecl represents an out-of-line `mod <name>;` declaration used for module reachability and cfg anti-drift.
 type ModDecl struct {
-	File         string   `json:"file"`
-	Line         int      `json:"line"`
-	Scope        string   `json:"scope,omitempty"`
-	LogicalScope string   `json:"logical_scope,omitempty"`
-	Name         string   `json:"name"`
-	PathAttr     string   `json:"path_attr,omitempty"`
-	CfgAttrs     []string `json:"cfg_attrs,omitempty"`
+	File           string   `json:"file"`
+	Line           int      `json:"line"`
+	Scope          string   `json:"scope,omitempty"`
+	LogicalScope   string   `json:"logical_scope,omitempty"`
+	InlinePathRoot bool     `json:"inline_path_root,omitempty"`
+	Name           string   `json:"name"`
+	PathAttr       string   `json:"path_attr,omitempty"`
+	CfgAttrs       []string `json:"cfg_attrs,omitempty"`
 }
 
 // TrackedItem represents a const or type declaration guarded against drift in tracked spec/harness files.

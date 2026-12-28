@@ -212,7 +212,7 @@ func (p *tomlParser) parseValueAndRecord(fullKey string, line, depth int) error 
 	case '{':
 		return p.parseInlineTable(fullKey, depth+1)
 	case '[':
-		elems, raw, err := p.parseArray(depth + 1)
+		elems, raw, err := p.parseArray(fullKey, depth+1)
 		if err != nil {
 			return err
 		}
@@ -343,7 +343,7 @@ func (p *tomlParser) parseInlineTable(prefix string, depth int) error {
 	}
 }
 
-func (p *tomlParser) parseArray(depth int) ([]string, string, error) {
+func (p *tomlParser) parseArray(fullKey string, depth int) ([]string, string, error) {
 	startLine := p.line
 	p.pos++ // skip '['
 	var elems []string
@@ -367,7 +367,7 @@ func (p *tomlParser) parseArray(depth int) ([]string, string, error) {
 			if depth > 16 {
 				return nil, "", fmt.Errorf("%s:%d: TOML array nesting too deep", p.relPath, p.line)
 			}
-			_, raw, err := p.parseArray(depth + 1)
+			_, raw, err := p.parseArray("_nested", depth+1)
 			if err != nil {
 				return nil, "", err
 			}
@@ -377,7 +377,17 @@ func (p *tomlParser) parseArray(depth int) ([]string, string, error) {
 				return nil, "", fmt.Errorf("%s:%d: TOML inline table nesting too deep", p.relPath, p.line)
 			}
 			start := p.pos
-			if err := p.parseInlineTable("_array", depth+1); err != nil {
+			prefix := "_array"
+			if p.section == "" && (fullKey == "bin" || fullKey == "test" || fullKey == "lib") {
+				prefix = fullKey
+			}
+			switch prefix {
+			case "bin":
+				p.binIdx++
+			case "test":
+				p.testIdx++
+			}
+			if err := p.parseInlineTable(prefix, depth+1); err != nil {
 				return nil, "", err
 			}
 			elems = append(elems, strings.TrimSpace(p.src[start:p.pos]))
@@ -484,10 +494,32 @@ func (p *tomlParser) parseString() (string, error) {
 				if p.pos+1 >= len(p.src) {
 					return "", fmt.Errorf("%s:%d: unterminated TOML escape", p.relPath, p.line)
 				}
-				next := p.src[p.pos+1]
-				if next == '\n' || next == '\r' {
-					p.pos++
-					p.skipWSAndComments()
+				// TOML line-ending backslash trims optional spaces/tabs, then newline(s) and
+				// subsequent spaces/tabs/newlines — never '#' comments.
+				j := p.pos + 1
+				for j < len(p.src) && (p.src[j] == ' ' || p.src[j] == '\t') {
+					j++
+				}
+				if j < len(p.src) && (p.src[j] == '\n' || p.src[j] == '\r') {
+					p.pos = j
+					for p.pos < len(p.src) {
+						ch := p.src[p.pos]
+						if ch == ' ' || ch == '\t' {
+							p.pos++
+							continue
+						}
+						if ch == '\r' && p.pos+1 < len(p.src) && p.src[p.pos+1] == '\n' {
+							p.pos += 2
+							p.line++
+							continue
+						}
+						if ch == '\n' {
+							p.pos++
+							p.line++
+							continue
+						}
+						break
+					}
 					continue
 				}
 				ch, consumed, err := decodeTOMLEscape(p.src[p.pos:])

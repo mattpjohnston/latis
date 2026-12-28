@@ -558,6 +558,17 @@ func planInvocations(mode Mode, crate loadedCrate, entries, harnesses []string) 
 				}
 				h := hs[0]
 				tgt := invokeTarget(h)
+				if lMatches := logicalLookup[tgt]; len(lMatches) > 1 {
+					files := make([]string, 0, len(lMatches))
+					for _, lm := range lMatches {
+						if !slices.Contains(files, lm.File) {
+							files = append(files, lm.File)
+						}
+					}
+					if len(files) > 1 || !standalone {
+						return nil, fmt.Errorf("ambiguous Kani harness alias %q resolves to shared target %q across %s", req, tgt, strings.Join(files, ", "))
+					}
+				}
 				key := tgt
 				if standalone {
 					key = h.File + "::" + tgt

@@ -248,14 +248,16 @@ func stripRustShebang(src string) string {
 				continue
 			}
 		}
-		// Non-doc line comment (`//` not followed by `/` or `!`).
-		if c == '/' && i+1 < n && src[i+1] == '/' &&
-			(i+2 >= n || (src[i+2] != '/' && src[i+2] != '!')) {
-			i += 2
-			for i < n && src[i] != '\n' {
-				i++
+		// Non-doc line comment: `//` is doc only for `//!` or `///` NOT followed by a 4th `/`.
+		if c == '/' && i+1 < n && src[i+1] == '/' {
+			isDoc := i+2 < n && (src[i+2] == '!' || (src[i+2] == '/' && (i+3 >= n || src[i+3] != '/')))
+			if !isDoc {
+				i += 2
+				for i < n && src[i] != '\n' {
+					i++
+				}
+				continue
 			}
-			continue
 		}
 		// Non-doc block comment (`/* ... */`, allowing empty `/**/`).
 		if c == '/' && i+1 < n && src[i+1] == '*' {
@@ -298,6 +300,8 @@ func stripRustShebang(src string) string {
 }
 
 func tokenizeRust(relPath, src string) ([]rustTok, error) {
+	// Strip at most one leading UTF-8 BOM before checking for a Rust shebang (matching rustc).
+	src = strings.TrimPrefix(src, "\uFEFF")
 	src = stripRustShebang(src)
 	type openDelim struct {
 		ch   byte
@@ -691,11 +695,14 @@ func stripRustPathRoots(p string) string {
 
 func normalizeKaniAttrPath(p string) string {
 	stripped := stripRustPathRoots(p)
-	if strings.HasPrefix(stripped, "kanitool::") {
-		return "kani::" + strings.TrimPrefix(stripped, "kanitool::")
-	}
-	if strings.HasPrefix(stripped, "kani::") {
-		return stripped
+	segs := strings.Split(stripped, "::")
+	for i := len(segs) - 1; i >= 0; i-- {
+		if segs[i] == "kani" || segs[i] == "kanitool" {
+			if i+1 < len(segs) {
+				return "kani::" + strings.Join(segs[i+1:], "::")
+			}
+			return "kani"
+		}
 	}
 	return p
 }
@@ -839,25 +846,108 @@ func extractCfgAttrs(body []rustTok) []string {
 	return out
 }
 
-func extractPathAttr(attrs []parsedAttr) string {
-	for i := len(attrs) - 1; i >= 0; i-- {
-		a := attrs[i]
-		if a.path != "path" || len(a.fullRange) < 3 {
+func extractPathAttr(attrs []parsedAttr) (val string, count int, invalid bool) {
+	for _, a := range attrs {
+		if a.path != "path" {
 			continue
 		}
-		if a.fullRange[1].kind == rtPunct && a.fullRange[1].text == "=" && a.fullRange[2].kind == rtString {
-			if s, ok := unquoteRustString(a.fullRange[2].text); ok {
-				return s
-			}
+		count++
+		if len(a.fullRange) < 3 || a.fullRange[1].kind != rtPunct || a.fullRange[1].text != "=" || a.fullRange[2].kind != rtString {
+			invalid = true
+			continue
+		}
+		s, ok := unquoteRustString(a.fullRange[2].text)
+		if !ok {
+			invalid = true
+			continue
+		}
+		if val == "" {
+			val = s // rustc uses the first #[path] attribute
 		}
 	}
-	return ""
+	return val, count, invalid
 }
 
 func unquoteRustString(raw string) (string, bool) {
-	if strings.HasPrefix(raw, `"`) {
-		s, err := strconv.Unquote(raw)
-		return s, err == nil
+	if strings.HasPrefix(raw, `"`) && strings.HasSuffix(raw, `"`) && len(raw) >= 2 {
+		inner := raw[1 : len(raw)-1]
+		var b strings.Builder
+		for i := 0; i < len(inner); {
+			if inner[i] != '\\' {
+				b.WriteByte(inner[i])
+				i++
+				continue
+			}
+			if i+1 >= len(inner) {
+				return "", false
+			}
+			c := inner[i+1]
+			switch c {
+			case 'n':
+				b.WriteByte('\n')
+				i += 2
+			case 'r':
+				b.WriteByte('\r')
+				i += 2
+			case 't':
+				b.WriteByte('\t')
+				i += 2
+			case '\\':
+				b.WriteByte('\\')
+				i += 2
+			case '"':
+				b.WriteByte('"')
+				i += 2
+			case '\'':
+				b.WriteByte('\'')
+				i += 2
+			case '0':
+				b.WriteByte(0)
+				i += 2
+			case '\n', '\r':
+				i += 2
+				for i < len(inner) && (inner[i] == ' ' || inner[i] == '\t' || inner[i] == '\n' || inner[i] == '\r') {
+					i++
+				}
+			case 'x':
+				if i+3 >= len(inner) || !isHexDigit(inner[i+2]) || !isHexDigit(inner[i+3]) {
+					return "", false
+				}
+				val := (hexVal(inner[i+2]) << 4) | hexVal(inner[i+3])
+				b.WriteByte(val)
+				i += 4
+			case 'u':
+				if i+2 >= len(inner) || inner[i+2] != '{' {
+					return "", false
+				}
+				j := i + 3
+				digits := 0
+				var val uint64
+				for j < len(inner) && inner[j] != '}' {
+					if inner[j] == '_' {
+						j++
+						continue
+					}
+					if !isHexDigit(inner[j]) {
+						return "", false
+					}
+					digits++
+					if digits > 6 {
+						return "", false
+					}
+					val = (val << 4) | uint64(hexVal(inner[j]))
+					j++
+				}
+				if digits == 0 || j >= len(inner) || inner[j] != '}' || val > utf8.MaxRune || !utf8.ValidRune(rune(val)) {
+					return "", false
+				}
+				b.WriteRune(rune(val))
+				i = j + 1
+			default:
+				return "", false
+			}
+		}
+		return b.String(), true
 	}
 	if strings.HasPrefix(raw, "r") {
 		rest := raw[1:]
@@ -1058,8 +1148,11 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 	var pendingCfgAttrs []string
 	var pendingBlockCfg []string
 	var pendingPathAttr string
+	var pendingPathCount int
+	var pendingPathInvalid bool
 	verusModAliases := make(map[string]string)
 	depth := 0
+	hdrPBDepth := 0
 	atItemStart := true
 	stmtStart := true
 	pubParenClose := -1
@@ -1087,10 +1180,13 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 		}
 		return strings.Join(parts, "::")
 	}
-	currentModScope := func() string {
+	currentModScope := func() (scope string, outerInlineHasPath bool) {
 		var parts []string
 		for _, s := range scopes {
 			if s.isMod && s.name != "" {
+				if len(parts) == 0 && s.dirHint != "" {
+					outerInlineHasPath = true
+				}
 				if s.dirHint != "" {
 					parts = append(parts, s.dirHint)
 				} else {
@@ -1098,7 +1194,7 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 				}
 			}
 		}
-		return strings.Join(parts, "/")
+		return strings.Join(parts, "/"), outerInlineHasPath
 	}
 	currentLogicalModScope := func() string {
 		var parts []string
@@ -1122,6 +1218,8 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 		pendingAttrs = nil
 		pendingCfgAttrs = nil
 		pendingPathAttr = ""
+		pendingPathCount = 0
+		pendingPathInvalid = false
 	}
 	inProofFn := func() bool {
 		for _, s := range scopes {
@@ -1161,15 +1259,21 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 
 	for i := 0; i < len(toks); {
 		if len(scopes) > 0 && scopes[len(scopes)-1].closeTokIdx >= 0 && i == scopes[len(scopes)-1].closeTokIdx {
-			top := scopes[len(scopes)-1]
-			scopes = scopes[:len(scopes)-1]
-			if top.savedAlias != nil {
-				verusModAliases = top.savedAlias
+			popped := false
+			for len(scopes) > 0 && scopes[len(scopes)-1].closeTokIdx >= 0 && i == scopes[len(scopes)-1].closeTokIdx {
+				top := scopes[len(scopes)-1]
+				scopes = scopes[:len(scopes)-1]
+				if top.savedAlias != nil {
+					verusModAliases = top.savedAlias
+				}
+				popped = true
 			}
-			atItemStart = inItemCtx()
-			stmtStart = true
-			i++
-			continue
+			if popped {
+				atItemStart = inItemCtx()
+				stmtStart = true
+				i++
+				continue
+			}
 		}
 		t := toks[i]
 
@@ -1221,8 +1325,14 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 						if len(cfgConds) > 0 {
 							pendingCfgAttrs = append(pendingCfgAttrs, cfgConds...)
 						}
-						if pAttr := extractPathAttr(attrs); pAttr != "" {
-							pendingPathAttr = pAttr
+						if pVal, pCnt, pBad := extractPathAttr(attrs); pCnt > 0 {
+							pendingPathCount += pCnt
+							if pBad {
+								pendingPathInvalid = true
+							}
+							if pendingPathAttr == "" && pVal != "" {
+								pendingPathAttr = pVal
+							}
 						}
 					}
 					i = closeIdx + 1
@@ -1243,6 +1353,7 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 					fmt.Sprintf("forbidden macro_rules! definition shadowing %s!", macroName))
 			}
 			if closeIdx, ok := matchDelim(toks, i+3, toks[i+3].text, closingFor(toks[i+3].text)); ok {
+				scanMacroTrustHolesOnly(relPath, "macro_rules! "+macroName, toks[i+4:closeIdx], macroDepth, recordHole)
 				clearPending()
 				i = closeIdx + 1
 				if toks[i-1].text != "}" && i < len(toks) && toks[i].kind == rtPunct && toks[i].text == ";" {
@@ -1379,14 +1490,20 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 					continue
 				}
 				if i+2 < len(toks) && toks[i+2].kind == rtPunct && toks[i+2].text == ";" {
+					if pendingPathCount > 1 || pendingPathInvalid {
+						recordHole(t.line, "", "invalid_path_attr", "mod "+modName,
+							fmt.Sprintf("module %s has multiple or undecodable #[path] attribute(s)", modName))
+					}
+					modScope, outerHasPath := currentModScope()
 					pf.ModDecls = append(pf.ModDecls, ModDecl{
-						File:         relPath,
-						Line:         t.line,
-						Scope:        currentModScope(),
-						LogicalScope: currentLogicalModScope(),
-						Name:         modName,
-						PathAttr:     pendingPathAttr,
-						CfgAttrs:     currentCfgAttrs(pendingCfgAttrs),
+						File:           relPath,
+						Line:           t.line,
+						Scope:          modScope,
+						LogicalScope:   currentLogicalModScope(),
+						InlinePathRoot: outerHasPath,
+						Name:           modName,
+						PathAttr:       pendingPathAttr,
+						CfgAttrs:       currentCfgAttrs(pendingCfgAttrs),
 					})
 					clearPending()
 					atItemStart = true
@@ -1422,9 +1539,15 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 				}
 			}
 
-			// Detect a root-level `fn main(...)` (ignoring mod/impl/trait and ordinary/nested fn bodies)
-			// so Verus library files without a main entry point receive `--crate-type=lib`.
-			isCrateRoot := currentScopeName() == "" && depth == len(scopes)
+			// Detect a root-level `fn main(...)` (independent of verus! delimiter kind, while
+			// still ignoring `fn main()` nested inside ordinary/untracked functions).
+			braceScopes := 0
+			for _, s := range scopes {
+				if s.closeTokIdx < 0 {
+					braceScopes++
+				}
+			}
+			isCrateRoot := currentScopeName() == "" && currentLogicalModScope() == "" && depth == braceScopes
 			if isCrateRoot && atItemStart && t.kind == rtIdent && t.text == "fn" &&
 				i+2 < len(toks) && toks[i+1].kind == rtIdent && toks[i+1].text == "main" &&
 				toks[i+2].kind == rtPunct && toks[i+2].text == "(" {
@@ -1439,7 +1562,7 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 						bodyInnerCfg = extractLeadingInnerCfgAttrs(toks[fnSpec.bodyOpen+1 : fnSpec.bodyClose])
 					}
 					itemCfg := currentCfgAttrs(pendingCfgAttrs, bodyInnerCfg)
-					clearPending()
+					savedCfgForUntracked := mergeSortedUnique(pendingCfgAttrs)
 
 					scopeName := currentScopeName()
 					fullName := fnSpec.name
@@ -1448,6 +1571,7 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 					}
 
 					if fnSpec.isKaniProof {
+						clearPending()
 						pf.HasKaniItems = true
 						h := KaniHarness{
 							File:                relPath,
@@ -1477,6 +1601,7 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 						}
 						pf.KaniHarnesses = append(pf.KaniHarnesses, h)
 					} else if fnSpec.hasKaniContract {
+						clearPending()
 						pf.HasKaniItems = true
 						pf.KaniContracts = append(pf.KaniContracts, KaniContract{
 							File:                relPath,
@@ -1500,6 +1625,7 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 					isTrackedVerus := fnSpec.explicitVerus || fnSpec.hasVerusSpecAttr ||
 						(inVerus() && (len(fnSpec.requires) > 0 || len(fnSpec.ensures) > 0 || len(fnSpec.invariants) > 0 || len(fnSpec.returns) > 0 || len(fnSpec.recommends) > 0 || len(fnSpec.decreases) > 0 || len(loopInvs) > 0))
 					if isTrackedVerus {
+						clearPending()
 						pf.HasVerusMacro = pf.HasVerusMacro || fnSpec.explicitVerus || fnSpec.hasVerusSpecAttr
 						if isCrateRoot && fnSpec.name == "main" {
 							pf.HasMainFn = true
@@ -1572,11 +1698,30 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 						i = fnSpec.bodyOpen + 1
 						continue
 					}
+					// Untracked fn inside verus! with pending #[cfg(...)]: scope cfg over the entire body.
+					if len(savedCfgForUntracked) > 0 && fnSpec.bodyOpen >= 0 && fnSpec.bodyClose > fnSpec.bodyOpen {
+						clearPending()
+						scopes = append(scopes, scopeFrame{
+							closeTokIdx: fnSpec.bodyClose,
+							inVerus:     inVerus(),
+							isItemCtx:   true,
+							cfgAttrs:    mergeSortedUnique(savedCfgForUntracked, bodyInnerCfg),
+							savedAlias:  cloneStringMap(verusModAliases),
+						})
+						atItemStart = true
+						stmtStart = true
+						i = fnSpec.bodyOpen + 1
+						continue
+					}
+					if fnSpec.isKaniProof || fnSpec.hasKaniContract {
+						clearPending()
+					}
 				}
 
 				// Track `const` and `type` declarations ONLY at item start.
-				// For `const` items containing `=`, carry pending cfg into the initializer
-				// block and continue scanning so inner items in `const _: () = { ... };` are inspected.
+				// For `const` items containing `=`, push a cfg scope covering the entire
+				// initializer up to `;` so all blocks in `const _: ((), ()) = ({}, { ... });`
+				// inherit pending #[cfg(...)].
 				if item, semiIdx, eqIdx, ok := tryParseConstOrType(toks, i); ok {
 					scopeName := currentScopeName()
 					fullName := item.name
@@ -1595,7 +1740,15 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 						CfgAttrs:            itemCfg,
 					})
 					if item.kind == "const" && eqIdx >= 0 && eqIdx < semiIdx {
-						pendingBlockCfg = mergeSortedUnique(pendingBlockCfg, pendingCfgAttrs)
+						if len(pendingCfgAttrs) > 0 {
+							scopes = append(scopes, scopeFrame{
+								closeTokIdx: semiIdx,
+								inVerus:     inVerus(),
+								isItemCtx:   inItemCtx(),
+								cfgAttrs:    mergeSortedUnique(pendingCfgAttrs),
+								savedAlias:  cloneStringMap(verusModAliases),
+							})
+						}
 						clearPending()
 						atItemStart = false
 						stmtStart = false
@@ -1608,12 +1761,28 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 					i = semiIdx + 1
 					continue
 				}
+
+				// For `static` or plain untracked `fn` carrying pending #[cfg(...)], scope cfg
+				// across the entire item up to its top-level `;` or closing `}` (never clearing on `[u8; 1]`).
+				if len(pendingCfgAttrs) > 0 {
+					if endIdx, isItemBlock := findPendingCfgItemEnd(toks, i); isItemBlock {
+						scopes = append(scopes, scopeFrame{
+							closeTokIdx: endIdx,
+							inVerus:     inVerus(),
+							isItemCtx:   inItemCtx(),
+							cfgAttrs:    mergeSortedUnique(pendingCfgAttrs),
+							savedAlias:  cloneStringMap(verusModAliases),
+						})
+						clearPending()
+						pendingBlockCfg = nil
+					}
+				}
 			}
 		}
 
-		// Clear pending outer attributes on item-terminating punctuation if not consumed by a declaration.
-		// Preserve pendingCfgAttrs into `{` so `#[cfg(...)] fn/static/const { ... }` propagates cfg.
-		if t.kind == rtPunct && (t.text == ";" || t.text == "}") {
+		// Clear pending outer attributes only at top-level item-terminating punctuation
+		// (never on `;` inside `[u8; 1]` array types or parameter lists).
+		if hdrPBDepth == 0 && t.kind == rtPunct && (t.text == ";" || t.text == "}") {
 			clearPending()
 			pendingBlockCfg = nil
 		}
@@ -1669,8 +1838,15 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 			if pathEnd < len(toks) && toks[pathEnd].kind == rtPunct && toks[pathEnd].text == "(" {
 				if closeIdx, matched := matchDelim(toks, pathEnd, "(", ")"); matched {
 					callArgs := splitTopLevelCommas(toks[pathEnd+1 : closeIdx])
-					lastSeg := lastPathSegment(qPath)
-					normCall := normalizeKaniAttrPath(qPath)
+					resolvedCall := qPath
+					if first, rest, hasSep := strings.Cut(qPath, "::"); hasSep {
+						if target, aliased := verusModAliases[first]; aliased {
+							resolvedCall = target + "::" + rest
+						}
+					}
+					lastSeg := lastPathSegment(resolvedCall)
+					normCall := normalizeKaniAttrPath(resolvedCall)
+					resolvedIsKani := isKaniPrefix(resolvedCall)
 					switch {
 					case normCall == "kani::assert":
 						if len(callArgs) > 0 {
@@ -1686,10 +1862,10 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 									"vacuous assumption kani::assume(false) eliminates all executions")
 							}
 						}
-					case lastSeg == "admit" && (qPath == "admit" || strings.Contains(qPath, "::")):
+					case lastSeg == "admit" && (resolvedCall == "admit" || strings.Contains(resolvedCall, "::")):
 						recordHole(t.line, ModeVerus, "admit", qPath+"()",
 							fmt.Sprintf("forbidden Verus proof bypass %s()", qPath))
-					case (lastSeg == "assume" || lastSeg == "assume_") && !isKaniPrefixed && (qPath == "assume" || qPath == "assume_" || strings.Contains(qPath, "::")):
+					case (lastSeg == "assume" || lastSeg == "assume_") && !resolvedIsKani && (resolvedCall == "assume" || resolvedCall == "assume_" || strings.Contains(resolvedCall, "::")):
 						if len(callArgs) > 0 {
 							if val, ok := evalConstBool(callArgs[0]); ok && !val {
 								recordHole(t.line, ModeKani, "vacuous_kani_assume_false", qPath+"(false)",
@@ -1716,9 +1892,27 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 			continue
 		}
 
-		// Track brace depths and item/statement start boundaries.
+		// Track brace depths, paren/bracket header depth, and item/statement start boundaries.
 		if t.kind == rtPunct {
 			switch t.text {
+			case "(", "[":
+				hdrPBDepth++
+				if i > pubParenClose {
+					atItemStart = false
+					stmtStart = false
+				}
+			case ")", "]":
+				if hdrPBDepth > 0 {
+					hdrPBDepth--
+				}
+				if i <= pubParenClose {
+					if i == pubParenClose {
+						pubParenClose = -1
+					}
+				} else {
+					atItemStart = false
+					stmtStart = false
+				}
 			case "{":
 				depth++
 				if len(pendingCfgAttrs) > 0 || len(pendingBlockCfg) > 0 {
@@ -1753,8 +1947,10 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 				atItemStart = inItemCtx()
 				stmtStart = true
 			case ";":
-				atItemStart = inItemCtx()
-				stmtStart = true
+				if hdrPBDepth == 0 {
+					atItemStart = inItemCtx()
+					stmtStart = true
+				}
 			default:
 				if i <= pubParenClose {
 					if i == pubParenClose {
@@ -1800,8 +1996,78 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 	return pf
 }
 
+func findPendingCfgItemEnd(toks []rustTok, start int) (int, bool) {
+	i := start
+	for i < len(toks) && toks[i].kind == rtIdent && (toks[i].text == "pub" || toks[i].text == "unsafe" || toks[i].text == "async" || toks[i].text == "const") {
+		i++
+		if i < len(toks) && toks[i].kind == rtPunct && toks[i].text == "(" && toks[i-1].text == "pub" {
+			if closeIdx, ok := matchDelim(toks, i, "(", ")"); ok {
+				i = closeIdx + 1
+			} else {
+				return -1, false
+			}
+		}
+	}
+	if i >= len(toks) || toks[i].kind != rtIdent {
+		return -1, false
+	}
+	switch toks[i].text {
+	case "static":
+		if semiIdx, ok := findTopLevelSemi(toks, i+1); ok {
+			return semiIdx, true
+		}
+	case "fn":
+		d := 0
+		for j := i + 1; j < len(toks); j++ {
+			if toks[j].kind == rtPunct {
+				switch toks[j].text {
+				case "(", "[":
+					d++
+				case ")", "]":
+					if d > 0 {
+						d--
+					}
+				case ";":
+					if d == 0 {
+						return j, true
+					}
+				case "{":
+					if d == 0 {
+						if closeIdx, ok := matchDelim(toks, j, "{", "}"); ok {
+							return closeIdx, true
+						}
+						return -1, false
+					}
+				}
+			}
+		}
+	}
+	return -1, false
+}
+
+func scanMacroTrustHolesOnly(relPath, macroName string, body []rustTok, macroDepth int, recordHole func(line int, mode Mode, kind, token, detail string)) {
+	if len(body) == 0 {
+		return
+	}
+	if macroDepth >= 8 {
+		line := body[0].line
+		recordHole(line, "", "macro_depth_exceeded", macroName,
+			fmt.Sprintf("macro nesting depth exceeded maximum inspection limit inside %s", macroName))
+		return
+	}
+	sub := extractRustProofItems(relPath, body, macroDepth+1)
+	for _, h := range sub.TrustHoles {
+		recordHole(h.Line, h.Mode, h.Kind, h.Token, h.Detail)
+	}
+}
+
 func scanMacroBody(relPath, macroName string, line int, body []rustTok, macroDepth int, recordHole func(line int, mode Mode, kind, token, detail string)) {
-	if macroDepth >= 8 || len(body) == 0 {
+	if len(body) == 0 {
+		return
+	}
+	if macroDepth >= 8 {
+		recordHole(line, "", "macro_depth_exceeded", macroName+"!",
+			fmt.Sprintf("macro nesting depth exceeded maximum inspection limit inside %s!", macroName))
 		return
 	}
 	sub := extractRustProofItems(relPath, body, macroDepth+1)
@@ -1821,6 +2087,42 @@ func scanMacroBody(relPath, macroName string, line int, body []rustTok, macroDep
 			recordHole(line, ModeVerus, "macro_hidden_item", macroName+"!",
 				fmt.Sprintf("non-verus macro %s! contains Verus %s %s", macroName, vd.Kind, vd.Name))
 			break
+		}
+	}
+	// Also detect hidden items at ANY token position (e.g. `wrap!{ @x proof fn p()... }`
+	// or `wrap!{ (#[kani::proof] fn h(){}) }`).
+	for i := 0; i < len(body); i++ {
+		if body[i].kind == rtIdent && body[i].text == "mod" &&
+			i+2 < len(body) && body[i+1].kind == rtIdent &&
+			body[i+2].kind == rtPunct && body[i+2].text == ";" {
+			recordHole(body[i].line, "", "macro_hidden_item", macroName+"!",
+				fmt.Sprintf("non-verus macro %s! contains module link mod %s;", macroName, body[i+1].text))
+			return
+		}
+		if body[i].kind == rtIdent && (body[i].text == "proof" || body[i].text == "spec") {
+			if i+1 < len(body) && body[i+1].kind == rtIdent && body[i+1].text == "fn" {
+				recordHole(body[i].line, ModeVerus, "macro_hidden_item", macroName+"!",
+					fmt.Sprintf("non-verus macro %s! contains Verus %s fn", macroName, body[i].text))
+				return
+			}
+			if body[i].text == "spec" && i+4 < len(body) &&
+				body[i+1].text == "(" && body[i+2].text == "checked" && body[i+3].text == ")" && body[i+4].text == "fn" {
+				recordHole(body[i].line, ModeVerus, "macro_hidden_item", macroName+"!",
+					fmt.Sprintf("non-verus macro %s! contains Verus spec(checked) fn", macroName))
+				return
+			}
+		}
+		if body[i].kind == rtPunct && body[i].text == "#" && i+1 < len(body) && body[i+1].kind == rtPunct && body[i+1].text == "[" {
+			if closeIdx, ok := matchDelim(body, i+1, "[", "]"); ok {
+				for _, a := range parseAttributeItems(body[i+2:closeIdx], body[i].line, false) {
+					ap := normalizeKaniAttrPath(a.path)
+					if ap == "kani::proof" || ap == "kani::proof_for_contract" {
+						recordHole(a.line, ModeKani, "macro_hidden_item", macroName+"!",
+							fmt.Sprintf("non-verus macro %s! contains #[%s]", macroName, ap))
+						return
+					}
+				}
+			}
 		}
 	}
 }
@@ -1895,10 +2197,13 @@ func isVerusTrustedPrefix(p string) bool {
 }
 
 func isKaniPrefix(p string) bool {
-	p = stripRustPathRoots(p)
-	return p == "kani" || p == "kanitool" ||
-		strings.HasPrefix(p, "kani::") ||
-		strings.HasPrefix(p, "kanitool::")
+	stripped := stripRustPathRoots(p)
+	for _, seg := range strings.Split(stripped, "::") {
+		if seg == "kani" || seg == "kanitool" {
+			return true
+		}
+	}
+	return false
 }
 
 func inspectUseTree(toks []rustTok, prefix string, depth int, verusModAliases map[string]string, recordHole func(line int, mode Mode, kind, token, detail string)) {
@@ -1937,17 +2242,18 @@ func inspectUseTree(toks []rustTok, prefix string, depth int, verusModAliases ma
 			ident := seg[i]
 			i++
 			// Expand previously recorded Verus module alias prefixes (e.g. `use vstd::pervasive as p; use p::assume;`).
+			expandedAlias := ""
 			if len(pathParts) == 0 {
 				if expanded, ok := verusModAliases[ident.text]; ok {
-					pathParts = append(pathParts, expanded)
 					if i < len(seg) && seg[i].kind == rtPunct && seg[i].text == "::" {
+						pathParts = append(pathParts, expanded)
 						i++ // skip '::'
 						continue
 					}
-					break
+					expandedAlias = expanded
 				}
 			}
-			if i < len(seg) && seg[i].kind == rtPunct && seg[i].text == "::" {
+			if expandedAlias == "" && i < len(seg) && seg[i].kind == rtPunct && seg[i].text == "::" {
 				pathParts = append(pathParts, ident.text)
 				i++ // skip '::'
 				continue
@@ -1955,7 +2261,10 @@ func inspectUseTree(toks []rustTok, prefix string, depth int, verusModAliases ma
 			// Leaf imported item (possibly followed by `as <alias>`).
 			sym := ident.text
 			fullPath := ident.text
-			if len(pathParts) > 0 {
+			if expandedAlias != "" {
+				fullPath = expandedAlias
+				sym = lastPathSegment(expandedAlias)
+			} else if len(pathParts) > 0 {
 				fullPath = strings.Join(pathParts, "::") + "::" + ident.text
 			}
 			alias := sym
@@ -1979,7 +2288,8 @@ func inspectUseTree(toks []rustTok, prefix string, depth int, verusModAliases ma
 				recordHole(ident.line, "", "macro_shadow", "use "+fullPath+" as "+alias,
 					fmt.Sprintf("forbidden import alias shadowing %s!", alias))
 			}
-			if hasAlias && (normFull == "kani" || normFull == "kanitool") {
+			lastSeg := lastPathSegment(normFull)
+			if hasAlias && (lastSeg == "kani" || lastSeg == "kanitool") {
 				recordHole(ident.line, ModeKani, "forbidden_import", "use "+fullPath+" as "+alias,
 					fmt.Sprintf("forbidden Kani module alias %s as %s", fullPath, alias))
 			}
@@ -2110,6 +2420,13 @@ func matchCallPath(toks []rustTok, start int) (path string, nextIdx int, ok bool
 	for i+1 < len(toks) && toks[i].kind == rtPunct && toks[i].text == "::" && toks[i+1].kind == rtIdent {
 		parts = append(parts, toks[i+1].text)
 		i += 2
+	}
+	// Skip optional turbofish `::<...>` before checking for `(`.
+	if i+1 < len(toks) && toks[i].kind == rtPunct && toks[i].text == "::" &&
+		toks[i+1].kind == rtPunct && toks[i+1].text == "<" {
+		if closeAngle, matched := matchAngleDelim(toks, i+1); matched {
+			i = closeAngle + 1
+		}
 	}
 	if i < len(toks) && toks[i].kind == rtPunct && (toks[i].text == "(" || toks[i].text == "!") {
 		return strings.Join(parts, "::"), i, true
@@ -2412,10 +2729,19 @@ foundFn:
 				if bDepth > 0 {
 					bDepth--
 				}
+			case "{":
+				if pDepth == 0 && bDepth == 0 && aDepth > 0 {
+					if closeIdx, ok := matchDelim(toks, sigEnd, "{", "}"); ok {
+						sigEnd = closeIdx + 1
+						continue
+					}
+				}
 			case "<":
-				aDepth++
+				if pDepth == 0 && bDepth == 0 {
+					aDepth++
+				}
 			case ">":
-				if aDepth > 0 {
+				if pDepth == 0 && bDepth == 0 && aDepth > 0 {
 					aDepth--
 				}
 			}
@@ -2513,7 +2839,7 @@ foundFn:
 		if t.kind == rtIdent && verusClauseKeywords[t.text] {
 			kw := t.text
 			clauseStart := cur + 1
-			cEnd := scanVerusClauseEnd(toks, clauseStart)
+			cEnd := scanVerusClauseEnd(toks, clauseStart, kw)
 			conjuncts := splitTopLevelCommas(toks[clauseStart:cEnd])
 			for _, conj := range conjuncts {
 				norm := normToks(conj)
@@ -2573,14 +2899,26 @@ func isVerusClauseExprContToken(tok rustTok) bool {
 	return tok.kind == rtIdent && (verusClauseKeywords[tok.text] || tok.text == "else" || tok.text == "as")
 }
 
+func isVerusBinaryOpToken(tok rustTok) bool {
+	if tok.kind != rtPunct {
+		return false
+	}
+	switch tok.text {
+	case "==", "!=", "&&", "||", "&", "==>", "<==", "<==>", "+", "-", "*", "/", "%", "<", "<=", ">", ">=", ".", "?":
+		return true
+	default:
+		return false
+	}
+}
+
 // scanVerusClauseEnd scans a Verus contract clause starting at clauseStart, keeping
-// nested `match { ... }`, `if ... { ... } (else ... { ... })`, and `{ ... }` block
-// expressions (including `&&& { ... }`) inside the clause while stopping before the
-// enclosing function or loop body `{`.
-func scanVerusClauseEnd(toks []rustTok, clauseStart int) int {
+// nested `match { ... }`, `if ... { ... } (else ... { ... })` (including `if { cond } { body }`),
+// and `{ ... }` block expressions (including `&&& { ... }`) inside the clause while
+// stopping before the enclosing function or loop body `{` (and `no_unwind { body }`).
+func scanVerusClauseEnd(toks []rustTok, clauseStart int, kw string) int {
 	type blockKind int
 	const (
-		bkIfThen blockKind = iota
+		bkIfCond blockKind = iota
 		bkIfElse
 		bkMatch
 	)
@@ -2602,7 +2940,7 @@ func scanVerusClauseEnd(toks []rustTok, clauseStart int) int {
 				continue
 			}
 			if ct.kind == rtIdent && ct.text == "if" {
-				stack = append(stack, bkIfThen)
+				stack = append(stack, bkIfCond)
 				cEnd++
 				continue
 			}
@@ -2618,13 +2956,22 @@ func scanVerusClauseEnd(toks []rustTok, clauseStart int) int {
 			if ct.kind == rtPunct && ct.text == "{" {
 				if len(stack) > 0 {
 					if closeIdx, ok := matchDelim(toks, cEnd, "{", "}"); ok {
+						top := stack[len(stack)-1]
+						if top == bkIfCond && closeIdx+1 < len(toks) {
+							nxt := toks[closeIdx+1]
+							if (nxt.kind == rtPunct && nxt.text == "{") || isVerusBinaryOpToken(nxt) {
+								// Condition block expression (e.g. `if { cond } { then }`), not the then-branch.
+								cEnd = closeIdx + 1
+								continue
+							}
+						}
 						stack = stack[:len(stack)-1]
 						cEnd = closeIdx + 1
 						continue
 					}
 					break
 				}
-				isExprStart := cEnd == clauseStart
+				isExprStart := cEnd == clauseStart && kw != "no_unwind"
 				if !isExprStart {
 					prev := toks[cEnd-1]
 					if prev.kind == rtPunct {
@@ -2716,7 +3063,7 @@ func extractLoopInvariants(body []rustTok) []string {
 			}
 			if d == 0 && t.kind == rtIdent && t.text == "invariant" {
 				cStart := j + 1
-				cEnd := scanVerusClauseEnd(body, cStart)
+				cEnd := scanVerusClauseEnd(body, cStart, "invariant")
 				for _, conj := range splitTopLevelCommas(body[cStart:cEnd]) {
 					invs = append(invs, normToks(conj))
 				}
@@ -2919,13 +3266,14 @@ func isAlwaysFalseCfg(cfgAttrs []string) bool {
 	return false
 }
 
-func resolveModDeclTarget(m ModDecl, fileSet map[string]ParsedFile, actsLikeModRS map[string]bool) (string, bool) {
+func resolveModDeclTarget(m ModDecl, fileSet map[string]ParsedFile, fileActsLikeModRS bool) (string, bool) {
 	// Per rustc:
 	// - Files acting like mod.rs (crate roots, mod.rs, or loaded via #[path]) resolve children as siblings in path.Dir(m.File).
-	// - Non-mod.rs files resolve `#[path]` directly inside the file (Scope == "") in path.Dir(m.File),
-	//   while inline `mod inline { #[path = "other.rs"] mod inner; }` includes `<stem>/inline`.
+	// - Non-mod.rs files resolve `#[path]` directly inside the file (Scope == ""), or when the
+	//   outermost inline `mod` carries `#[path]` (InlinePathRoot == true), relative to path.Dir(m.File).
+	//   Otherwise inline `mod inline { #[path = "other.rs"] mod inner; }` includes `<stem>/inline`.
 	baseDir := path.Dir(m.File)
-	if !actsLikeModRS[m.File] && (m.PathAttr == "" || m.Scope != "") {
+	if !fileActsLikeModRS && !m.InlinePathRoot && (m.PathAttr == "" || m.Scope != "") {
 		baseDir = strings.TrimSuffix(m.File, ".rs")
 	}
 	if m.Scope != "" {
@@ -3039,7 +3387,6 @@ func crateEntryFiles(mode Mode, files []ParsedFile, entries []string, standalone
 
 func computeCargoKaniLogicalModPaths(files []ParsedFile, cargoRoots map[string]bool) map[string]string {
 	fileByPath := make(map[string]ParsedFile, len(files))
-	actsLikeModRS := make(map[string]bool)
 	var roots []string
 	for _, f := range files {
 		fileByPath[f.RelPath] = f
@@ -3048,23 +3395,24 @@ func computeCargoKaniLogicalModPaths(files []ParsedFile, cargoRoots map[string]b
 			isRoot = cargoRoots[f.RelPath]
 		}
 		if isRoot {
-			actsLikeModRS[f.RelPath] = true
 			roots = append(roots, f.RelPath)
-		} else if fileActsLikeModRS(f.RelPath, false, false) {
-			actsLikeModRS[f.RelPath] = true
 		}
 	}
 	sort.Strings(roots)
 
-	type node struct {
-		file    string
-		modPath string
+	type travNode struct {
+		file      string
+		modPath   string
+		actsModRS bool
 	}
+	visited := make(map[travNode]bool, len(roots))
 	modPaths := make(map[string]string, len(roots))
-	queue := make([]node, 0, len(roots))
+	queue := make([]travNode, 0, len(roots))
 	for _, r := range roots {
+		n := travNode{file: r, modPath: "", actsModRS: true}
+		visited[n] = true
 		modPaths[r] = ""
-		queue = append(queue, node{file: r, modPath: ""})
+		queue = append(queue, n)
 	}
 	for len(queue) > 0 {
 		cur := queue[0]
@@ -3074,14 +3422,8 @@ func computeCargoKaniLogicalModPaths(files []ParsedFile, cargoRoots map[string]b
 			if isAlwaysFalseCfg(md.CfgAttrs) {
 				continue
 			}
-			target, ok := resolveModDeclTarget(md, fileByPath, actsLikeModRS)
+			target, ok := resolveModDeclTarget(md, fileByPath, cur.actsModRS)
 			if !ok {
-				continue
-			}
-			if md.PathAttr != "" {
-				actsLikeModRS[target] = true
-			}
-			if _, seen := modPaths[target]; seen {
 				continue
 			}
 			var parts []string
@@ -3093,14 +3435,22 @@ func computeCargoKaniLogicalModPaths(files []ParsedFile, cargoRoots map[string]b
 			}
 			parts = append(parts, md.Name)
 			childMod := strings.Join(parts, "::")
-			modPaths[target] = childMod
-			queue = append(queue, node{file: target, modPath: childMod})
+			childActs := fileActsLikeModRS(target, false, md.PathAttr != "")
+			next := travNode{file: target, modPath: childMod, actsModRS: childActs}
+			if visited[next] {
+				continue
+			}
+			visited[next] = true
+			if _, seen := modPaths[target]; !seen {
+				modPaths[target] = childMod
+			}
+			queue = append(queue, next)
 		}
 	}
 	return modPaths
 }
 
-func computeReachability(mode Mode, files []ParsedFile, entries []string, standaloneKani bool, cargoRoots map[string]bool) (hasRoots bool, reachable map[string]bool, actsLikeModRS map[string]bool) {
+func computeReachability(mode Mode, files []ParsedFile, entries []string, standaloneKani bool, cargoRoots map[string]bool) (hasRoots bool, reachable map[string]bool, actsByFile map[string][]bool) {
 	fileByPath := make(map[string]ParsedFile, len(files))
 	for _, f := range files {
 		fileByPath[f.RelPath] = f
@@ -3109,38 +3459,60 @@ func computeReachability(mode Mode, files []ParsedFile, entries []string, standa
 	if len(roots) == 0 {
 		return false, nil, nil
 	}
-	actsLikeModRS = make(map[string]bool, len(files))
-	for _, f := range files {
-		if fileActsLikeModRS(f.RelPath, false, false) {
-			actsLikeModRS[f.RelPath] = true
+	type travKey struct {
+		file      string
+		actsModRS bool
+	}
+	visited := make(map[travKey]bool, len(files))
+	actsByFile = make(map[string][]bool, len(files))
+	reachable = make(map[string]bool, len(files))
+	queue := make([]travKey, 0, len(roots))
+	recordMode := func(file string, acts bool) {
+		if !slices.Contains(actsByFile[file], acts) {
+			actsByFile[file] = append(actsByFile[file], acts)
 		}
 	}
-	reachable = make(map[string]bool, len(files))
-	queue := slices.Clone(roots)
 	for _, r := range roots {
-		actsLikeModRS[r] = true
+		k := travKey{file: r, actsModRS: true}
+		visited[k] = true
 		reachable[r] = true
+		recordMode(r, true)
+		queue = append(queue, k)
 	}
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
-		pf := fileByPath[cur]
+		pf := fileByPath[cur.file]
 		for _, md := range pf.ModDecls {
 			if isAlwaysFalseCfg(md.CfgAttrs) {
 				continue
 			}
-			if target, ok := resolveModDeclTarget(md, fileByPath, actsLikeModRS); ok {
-				if md.PathAttr != "" {
-					actsLikeModRS[target] = true
-				}
-				if !reachable[target] {
-					reachable[target] = true
-					queue = append(queue, target)
+			if target, ok := resolveModDeclTarget(md, fileByPath, cur.actsModRS); ok {
+				childActs := fileActsLikeModRS(target, false, md.PathAttr != "")
+				recordMode(target, childActs)
+				reachable[target] = true
+				next := travKey{file: target, actsModRS: childActs}
+				if !visited[next] {
+					visited[next] = true
+					queue = append(queue, next)
 				}
 			}
 		}
 	}
-	return true, reachable, actsLikeModRS
+	return true, reachable, actsByFile
+}
+
+func resolveModDeclTargetAnyMode(md ModDecl, fileSet map[string]ParsedFile, actsByFile map[string][]bool) (string, bool) {
+	modes := actsByFile[md.File]
+	if len(modes) == 0 {
+		modes = []bool{fileActsLikeModRS(md.File, false, false)}
+	}
+	for _, acts := range modes {
+		if target, ok := resolveModDeclTarget(md, fileSet, acts); ok {
+			return target, true
+		}
+	}
+	return "", false
 }
 
 func compareModuleReachabilityAndCfg(mode Mode, baseFiles, headFiles []ParsedFile, entries []string, standaloneKani bool, baseCargoRoots, headCargoRoots map[string]bool) []DriftViolation {
@@ -3169,7 +3541,7 @@ func compareModuleReachabilityAndCfg(mode Mode, baseFiles, headFiles []ParsedFil
 			if isAlwaysFalseCfg(md.CfgAttrs) {
 				continue
 			}
-			if target, ok := resolveModDeclTarget(md, baseByPath, baseActs); ok {
+			if target, ok := resolveModDeclTargetAnyMode(md, baseByPath, baseActs); ok {
 				revEdges[target] = append(revEdges[target], bf.RelPath)
 			}
 		}
@@ -3247,7 +3619,7 @@ func compareModuleReachabilityAndCfg(mode Mode, baseFiles, headFiles []ParsedFil
 			if isAlwaysFalseCfg(bmd.CfgAttrs) {
 				continue
 			}
-			target, ok := resolveModDeclTarget(bmd, baseByPath, baseActs)
+			target, ok := resolveModDeclTargetAnyMode(bmd, baseByPath, baseActs)
 			if !ok || !relevantBase[target] {
 				continue
 			}
@@ -3272,7 +3644,7 @@ func compareModuleReachabilityAndCfg(mode Mode, baseFiles, headFiles []ParsedFil
 			bc := sortedCopy(bmd.CfgAttrs)
 			matched := false
 			for _, hmd := range hList {
-				hTarget, hOk := resolveModDeclTarget(hmd, headByPath, headActs)
+				hTarget, hOk := resolveModDeclTargetAnyMode(hmd, headByPath, headActs)
 				if hmd.PathAttr == bmd.PathAttr && (!hOk || hTarget == target) && slices.Equal(bc, sortedCopy(hmd.CfgAttrs)) {
 					matched = true
 					break
