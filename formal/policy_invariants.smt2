@@ -65,6 +65,8 @@
   (repo_budget_deferred)
   (repo_plateau)
   (repo_failed)
+  (repo_awaiting_rollout)
+  (repo_runtime_verified)
 ))
 
 ; =============================================================================
@@ -4215,5 +4217,154 @@
   (=> (and p9f_ok (= p9f_outcome pg_proven)) (and p9f_complete (not p9f_unsupported) (not p9f_verified_ce)))
   (=> (and p9f_ok (= p9f_outcome pg_disproven)) p9f_verified_ce))))
 (echo "OBLIGATION:proof_9f_policydiff_receipt_binding")
+(check-sat)
+(pop)
+
+; ---------------------------------------------------------------------------
+; Proof 10a: Rollout lifecycle separation & fail-closed runtime verification
+; ---------------------------------------------------------------------------
+; Models internal/fleet/fleet.go (repo finalization) and
+; internal/fleet/rollout.go (VerifyRollout fail-closed promotion).
+;   - Unresolved live-infra steps (live_steps > 0) never conflate into repo_completed.
+;   - Promoting awaiting_rollout -> runtime_verified requires a valid, non-future,
+;     fresh (now_ts - obs_ts <= max_age, max_age > 0), post-commit (obs_ts >= commit_ts),
+;     reachable (targets_probed > 0, unreachable == 0, reachable == targets_probed),
+;     zero-finding (remaining_findings == 0), digest-bound live probe observation.
+;   - Model-level scope: persisted-target unioning, HEAD binding before/after probing,
+;     vantage pinning, capture-before-probe timestamping, and atomic artifact persistence
+;     are enforced by Go invariants and tests in internal/fleet/{rollout,invariants}.go.
+
+(define-fun fleet_finalize_repo_status
+  ((has_failed Bool)
+   (has_plateau Bool)
+   (has_deferred Bool)
+   (live_steps Int)) FleetRepoStatus
+  (ite has_failed repo_failed
+  (ite has_plateau repo_plateau
+  (ite has_deferred repo_budget_deferred
+  (ite (> live_steps 0) repo_awaiting_rollout
+       repo_completed)))))
+
+(define-fun rollout_can_verify
+  ((prev_status FleetRepoStatus)
+   (ts_valid Bool)
+   (obs_ts Int)
+   (now_ts Int)
+   (commit_ts Int)
+   (max_age Int)
+   (targets_probed Int)
+   (reachable Int)
+   (unreachable Int)
+   (remaining_findings Int)
+   (has_digest Bool)) Bool
+  (and (or (= prev_status repo_awaiting_rollout)
+           (= prev_status repo_runtime_verified))
+       ts_valid
+       (> max_age 0)
+       (<= obs_ts now_ts)
+       (<= (- now_ts obs_ts) max_age)
+       (>= obs_ts commit_ts)
+       (> targets_probed 0)
+       (= unreachable 0)
+       (= reachable targets_probed)
+       (= remaining_findings 0)
+       has_digest))
+
+(define-fun rollout_next_status
+  ((prev_status FleetRepoStatus)
+   (ts_valid Bool)
+   (obs_ts Int)
+   (now_ts Int)
+   (commit_ts Int)
+   (max_age Int)
+   (targets_probed Int)
+   (reachable Int)
+   (unreachable Int)
+   (remaining_findings Int)
+   (has_digest Bool)) FleetRepoStatus
+  (ite (or (= prev_status repo_awaiting_rollout)
+           (= prev_status repo_runtime_verified))
+       (ite (rollout_can_verify prev_status ts_valid obs_ts now_ts commit_ts max_age
+                                targets_probed reachable unreachable remaining_findings has_digest)
+            repo_runtime_verified
+            repo_awaiting_rollout)
+       prev_status))
+
+; Context 10a: Reachability witness for awaiting_rollout, completed, stale rejection, and runtime_verified.
+(push)
+(assert (and
+  (= (fleet_finalize_repo_status false false false 1) repo_awaiting_rollout)
+  (= (fleet_finalize_repo_status false false false 0) repo_completed)
+  (= (rollout_next_status repo_awaiting_rollout true 120 150 100 900 2 2 0 0 true) repo_runtime_verified)
+  (= (rollout_next_status repo_awaiting_rollout true 100 1100 50 900 2 2 0 0 true) repo_awaiting_rollout)))
+(echo "OBLIGATION:ctx_10a_rollout_witness")
+(check-sat)
+(pop)
+
+; Proof 10a: Fail-closed rollout lifecycle soundness.
+(push)
+(declare-const p10a_failed Bool)
+(declare-const p10a_plateau Bool)
+(declare-const p10a_deferred Bool)
+(declare-const p10a_live_steps Int)
+(declare-const p10a_prev FleetRepoStatus)
+(declare-const p10a_ts_valid Bool)
+(declare-const p10a_obs_ts Int)
+(declare-const p10a_now_ts Int)
+(declare-const p10a_commit_ts Int)
+(declare-const p10a_max_age Int)
+(declare-const p10a_probed Int)
+(declare-const p10a_reachable Int)
+(declare-const p10a_unreachable Int)
+(declare-const p10a_findings Int)
+(declare-const p10a_has_digest Bool)
+
+(define-fun p10a_final () FleetRepoStatus
+  (fleet_finalize_repo_status p10a_failed p10a_plateau p10a_deferred p10a_live_steps))
+
+(define-fun p10a_next () FleetRepoStatus
+  (rollout_next_status p10a_prev p10a_ts_valid p10a_obs_ts p10a_now_ts p10a_commit_ts p10a_max_age
+                       p10a_probed p10a_reachable p10a_unreachable p10a_findings p10a_has_digest))
+
+(assert (not
+  (and
+    ; 1. Unresolved live-infra steps never conflate into repo_completed.
+    (=> (> p10a_live_steps 0)
+        (not (= p10a_final repo_completed)))
+    (=> (and (not p10a_failed) (not p10a_plateau) (not p10a_deferred) (> p10a_live_steps 0))
+        (= p10a_final repo_awaiting_rollout))
+    ; 2. Reaching runtime_verified implies every freshness, commit-order, reachability,
+    ;    zero-finding, digest, and lifecycle precondition holds.
+    (=> (= p10a_next repo_runtime_verified)
+        (and (or (= p10a_prev repo_awaiting_rollout) (= p10a_prev repo_runtime_verified))
+             p10a_ts_valid
+             (> p10a_max_age 0)
+             (<= p10a_obs_ts p10a_now_ts)
+             (<= (- p10a_now_ts p10a_obs_ts) p10a_max_age)
+             (>= p10a_obs_ts p10a_commit_ts)
+             (> p10a_probed 0)
+             (= p10a_unreachable 0)
+             (= p10a_reachable p10a_probed)
+             (= p10a_findings 0)
+             p10a_has_digest))
+    ; 3. Stale, pre-commit, future, missing-timestamp, unreachable, zero-target, or
+    ;    finding-bearing probes downgrade or hold awaiting_rollout (never runtime_verified).
+    (=> (and (or (= p10a_prev repo_awaiting_rollout) (= p10a_prev repo_runtime_verified))
+             (or (not p10a_ts_valid)
+                 (<= p10a_max_age 0)
+                 (> p10a_obs_ts p10a_now_ts)
+                 (> (- p10a_now_ts p10a_obs_ts) p10a_max_age)
+                 (< p10a_obs_ts p10a_commit_ts)
+                 (<= p10a_probed 0)
+                 (> p10a_unreachable 0)
+                 (< p10a_reachable p10a_probed)
+                 (> p10a_findings 0)
+                 (not p10a_has_digest)))
+        (= p10a_next repo_awaiting_rollout))
+    ; 4. Non-rollout statuses (failed, plateau, budget_deferred, pending, completed) are never promoted.
+    (=> (and (not (= p10a_prev repo_awaiting_rollout))
+             (not (= p10a_prev repo_runtime_verified)))
+        (= p10a_next p10a_prev)))))
+(echo "OBLIGATION:proof_10a_rollout_lifecycle_soundness")
 (check-sat)
 (pop)

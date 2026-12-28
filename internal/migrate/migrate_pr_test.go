@@ -145,11 +145,44 @@ func TestMigrateOpenPRsOnlyOnVerifiedSteps(t *testing.T) {
 		if err != nil {
 			t.Fatalf("migrate.Run live-skip: %v", err)
 		}
-		if rep.Summary.Skipped != 1 || rep.Summary.PRsOpened != 0 {
-			t.Fatalf("expected 1 skipped step and 0 PRs, got %+v", rep.Summary)
+		if rep.Summary.AwaitingRollout != 1 || rep.Summary.Skipped != 0 || rep.Summary.PRsOpened != 0 {
+			t.Fatalf("expected 1 awaiting_rollout step, 0 skipped, and 0 PRs, got %+v", rep.Summary)
+		}
+		if rep.Steps[0].Status != migrate.StatusAwaitingRollout || !rep.HasPendingRollout() || rep.HasFailures() {
+			t.Fatalf("expected awaiting_rollout without default failure, got step=%+v pending=%v failed=%v", rep.Steps[0], rep.HasPendingRollout(), rep.HasFailures())
 		}
 		if _, statErr := os.Stat(ghLog); !os.IsNotExist(statErr) {
-			t.Fatalf("gh must never be invoked on skipped steps, but %s exists", ghLog)
+			t.Fatalf("gh must never be invoked on awaiting_rollout steps, but %s exists", ghLog)
+		}
+
+		// With RequireRuntimeVerified=true, pending rollout must block success cleanly.
+		strictRep, strictErr := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:               repo,
+			Policy:                 defaultPolicy(t),
+			BaseBranch:             "main",
+			PlanPath:               planPath,
+			RequireRuntimeVerified: true,
+		})
+		if strictErr != nil {
+			t.Fatalf("migrate.Run strict live-rollout: %v", strictErr)
+		}
+		if !strictRep.HasPendingRollout() || !strictRep.HasFailures() {
+			t.Fatalf("expected RequireRuntimeVerified=true to fail on pending rollout, got %+v", strictRep)
+		}
+		if md := migrate.RenderMarkdown(strictRep); !strings.Contains(md, "1 awaiting rollout") || !strings.Contains(md, "`awaiting_rollout`") {
+			t.Fatalf("expected markdown to surface awaiting_rollout state, got:\n%s", md)
+		}
+
+		// Combining --dry-run with --require-runtime-verified must fail closed as an invalid option.
+		if _, dryStrictErr := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:               repo,
+			Policy:                 defaultPolicy(t),
+			BaseBranch:             "main",
+			PlanPath:               planPath,
+			DryRun:                 true,
+			RequireRuntimeVerified: true,
+		}); !errors.Is(dryStrictErr, migrate.ErrInvalidOption) {
+			t.Fatalf("expected ErrInvalidOption for DryRun+RequireRuntimeVerified, got %v", dryStrictErr)
 		}
 	})
 }

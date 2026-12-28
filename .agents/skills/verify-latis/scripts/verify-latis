@@ -420,15 +420,19 @@ def seed_fixtures(scratch: Path) -> dict[str, str]:
     ]:
         run_git(policy_repo, "checkout", "-b", name, base); write_tree(policy_repo, updates); run_git(policy_repo, "add", "."); run_git(policy_repo, "commit", "-m", msg)
     run_git(policy_repo, "checkout", "main")
+    repo_live = fixtures / "repo-live"
+    init_fixture_repo(repo_live, {".gitignore": ".latis/\n", "nginx/live.conf": "http {\n  server {\n    listen 443 ssl;\n    server_name live.example.invalid;\n    location / {\n      return 200 \"ok\";\n    }\n  }\n}\n"}, "initial live rollout fixture")
     manifest = scratch / "fleet.json"
     manifest.write_text(json.dumps({"version": "1", "name": "verify-fleet", "policy": "nsa-hybrid-2026", "pack": "pqc", "base_branch": "main", "repos": [{"id": "repo-app", "path": str(repo_app), "base_branch": "main"}, {"id": "repo-edge", "path": str(repo_edge), "base_branch": "main"}]}, indent=2) + "\n", encoding="utf-8")
+    live_manifest = scratch / "fleet-live.json"
+    live_manifest.write_text(json.dumps({"version": "1", "name": "verify-live-fleet", "policy": "nsa-hybrid-2026", "pack": "pqc", "base_branch": "main", "repos": [{"id": "repo-live", "path": str(repo_live), "base_branch": "main"}]}, indent=2) + "\n", encoding="utf-8")
     return {
-        "repo-app": str(repo_app), "repo-waiver": str(repo_waiver), "repo-edge": str(repo_edge),
+        "repo-app": str(repo_app), "repo-waiver": str(repo_waiver), "repo-edge": str(repo_edge), "repo-live": str(repo_live),
         "repo-proof": str(repo_proof), "lean-repo": str(lean_repo), "quint-repo": str(quint_repo),
         "rustproof-repo": str(rustproof_repo),
         "policy-repo": str(policy_repo),
         "proof-fixtures": str(proof_fixtures),
-        "tofu-fixtures": str(tofu_fixtures), "configs": str(configs), "fleet_manifest": str(manifest),
+        "tofu-fixtures": str(tofu_fixtures), "configs": str(configs), "fleet_manifest": str(manifest), "fleet_live_manifest": str(live_manifest),
     }
 
 def json_path_get(obj: Any, path: str) -> Any:
@@ -489,13 +493,14 @@ def substitute_token(raw: str, state: dict[str, Any]) -> str:
     repls = {
         "{run_dir}": state["run_dir"], "{scratch}": str(Path(state["run_dir"]) / "scratch"),
         "{repo-app}": state["fixtures"]["repo-app"], "{repo-waiver}": state["fixtures"]["repo-waiver"],
-        "{repo-edge}": state["fixtures"]["repo-edge"], "{repo-proof}": state["fixtures"]["repo-proof"],
+        "{repo-edge}": state["fixtures"]["repo-edge"], "{repo-live}": state["fixtures"]["repo-live"], "{repo-proof}": state["fixtures"]["repo-proof"],
         "{lean-repo}": state["fixtures"]["lean-repo"], "{quint-repo}": state["fixtures"]["quint-repo"],
         "{rustproof-repo}": state["fixtures"]["rustproof-repo"],
         "{policy-repo}": state["fixtures"]["policy-repo"],
         "{proof-fixtures}": state["fixtures"]["proof-fixtures"],
         "{tofu-fixtures}": state["fixtures"]["tofu-fixtures"], "{configs}": state["fixtures"]["configs"],
-        "{fleet_manifest}": state["fixtures"]["fleet_manifest"], "{http_port}": str(state["http_port"]), "{ssh_port}": str(state["ssh_port"]),
+        "{fleet_manifest}": state["fixtures"]["fleet_manifest"], "{fleet_live_manifest}": state["fixtures"]["fleet_live_manifest"],
+        "{http_port}": str(state["http_port"]), "{ssh_port}": str(state["ssh_port"]),
     }
     out = raw
     for k, v in repls.items():
@@ -595,6 +600,8 @@ def cmd_doctor(args: argparse.Namespace) -> NoReturn:
         Path(state["fixtures"]["proof-fixtures"]) / "unsat.smt2", Path(state["fixtures"]["proof-fixtures"]) / "unsat.alethe",
         Path(state["fixtures"]["proof-fixtures"]) / "hole.alethe",
         Path(state["fixtures"]["fleet_manifest"]),
+        Path(state["fixtures"]["fleet_live_manifest"]),
+        Path(state["fixtures"]["repo-live"]) / ".git",
         Path(state["fixtures"]["configs"]) / "sshd_config.pqc", Path(state["fixtures"]["configs"]) / "sshd_config.classical",
     ]
     checks = {

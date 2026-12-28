@@ -48,3 +48,5 @@ ctx_9e_rustproof_binding_witness	context	sat	internal/receipt/verify.go	internal
 proof_9e_rustproof_receipt_binding	property	unsat	internal/receipt/verify.go	internal/receipt/receipt_test.go
 ctx_9f_policydiff_binding_witness	context	sat	internal/receipt/verify.go	internal/receipt/receipt_test.go
 proof_9f_policydiff_receipt_binding	property	unsat	internal/receipt/verify.go	internal/receipt/receipt_test.go
+ctx_10a_rollout_witness	context	sat	internal/fleet/rollout.go	internal/fleet/rollout_test.go
+proof_10a_rollout_lifecycle_soundness	property	unsat	internal/fleet/rollout.go	internal/fleet/rollout_test.go

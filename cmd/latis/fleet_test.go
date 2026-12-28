@@ -2,6 +2,9 @@ package main_test
 
 import (
 	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,7 +18,7 @@ func TestCLIFleet(t *testing.T) {
 	t.Run("help_exit_0", func(t *testing.T) {
 		res := runLatis(t, workDir, "fleet", "--help")
 		assertExitCode(t, res, 0)
-		for _, want := range []string{"latis fleet run", "latis fleet status", "latis fleet prs"} {
+		for _, want := range []string{"latis fleet run", "latis fleet status", "latis fleet prs", "latis fleet verify-rollout"} {
 			if !strings.Contains(res.stdout, want) {
 				t.Fatalf("expected fleet --help output on stdout to contain %q, got:\n%s", want, res.stdout)
 			}
@@ -288,5 +291,161 @@ func TestCLIFleet(t *testing.T) {
 		assertExitCode(t, runLatis(t, workDir, "fleet", "status", "unexpected-positional"), 2)
 		assertExitCode(t, runLatis(t, workDir, "fleet", "prs", "--status", "bogus"), 2)
 		assertExitCode(t, runLatis(t, workDir, "fleet", "prs", "unexpected-positional"), 2)
+		assertExitCode(t, runLatis(t, workDir, "fleet", "verify-rollout", "--max-age", "500ms"), 2)
+		assertExitCode(t, runLatis(t, workDir, "fleet", "verify-rollout", "--timeout", "0s"), 2)
+		assertExitCode(t, runLatis(t, workDir, "fleet", "verify-rollout", "--concurrency", "0"), 2)
+		assertExitCode(t, runLatis(t, workDir, "fleet", "verify-rollout", "--vantage", "bogus"), 2)
+		assertExitCode(t, runLatis(t, workDir, "fleet", "verify-rollout", "unexpected-positional"), 2)
+		assertExitCode(t, runLatis(t, workDir, "help", "fleet", "verify-rollout"), 0)
+	})
+
+	t.Run("verify_rollout_fails_closed_and_migrate_require_runtime_verified", func(t *testing.T) {
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("cleartext"))
+		})
+		host := ""
+		var srv *httptest.Server
+		if ips, err := net.DefaultResolver.LookupIP(t.Context(), "ip4", "localhost4"); err == nil {
+			for _, ip := range ips {
+				if ip.Equal(net.IPv4(127, 0, 0, 1)) {
+					srv = httptest.NewServer(handler)
+					host = "localhost4"
+					break
+				}
+			}
+		}
+		if srv == nil {
+			if addrs, err := net.InterfaceAddrs(); err == nil {
+				lc := &net.ListenConfig{}
+				for _, addr := range addrs {
+					ipNet, ok := addr.(*net.IPNet)
+					if !ok || ipNet.IP == nil || ipNet.IP.IsLoopback() || ipNet.IP.IsUnspecified() || ipNet.IP.IsLinkLocalUnicast() || ipNet.IP.IsLinkLocalMulticast() || ipNet.IP.IsMulticast() {
+						continue
+					}
+					ln, lErr := lc.Listen(t.Context(), "tcp", net.JoinHostPort(ipNet.IP.String(), "0"))
+					if lErr != nil {
+						continue
+					}
+					srv = httptest.NewUnstartedServer(handler)
+					srv.Listener = ln
+					srv.Start()
+					host = ipNet.IP.String()
+					break
+				}
+			}
+		}
+		if srv == nil {
+			t.Skip("no discoverable local IP available for live probe CLI test")
+		}
+		defer srv.Close()
+		_, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		repoLive := filepath.Join(workDir, "cli-live-rollout")
+		mustLive := initTestGitRepo(t, repoLive)
+		writeTestFile(t, repoLive, "nginx/live.conf", "http {\n  server {\n    listen 127.0.0.1:"+port+" ssl;\n    server_name "+host+";\n    location / { return 200 \"ok\"; }\n  }\n}\n")
+		mustLive("add", ".")
+		mustLive("commit", "-m", "initial live fixture")
+
+		liveState := filepath.Join(workDir, "live-rollout-state")
+		runRes := runLatis(t, workDir, "fleet", "run",
+			"--repos", repoLive,
+			"--state-dir", liveState,
+			"--pack", "hardening",
+			"--discover=true",
+			"--probe-live=true",
+			"--probe-insecure=true",
+			"--probe-vantage", "internal",
+		)
+		assertExitCode(t, runRes, 0)
+		var runRep struct {
+			Summary struct {
+				AwaitingRollout int `json:"awaiting_rollout"`
+				Completed       int `json:"completed"`
+			} `json:"summary"`
+		}
+		if err := json.Unmarshal([]byte(runRes.stdout), &runRep); err != nil {
+			t.Fatalf("parse fleet run live JSON: %v\n%s", err, runRes.stdout)
+		}
+		if runRep.Summary.AwaitingRollout != 1 || runRep.Summary.Completed != 0 {
+			t.Fatalf("expected 1 awaiting_rollout and 0 completed, got %+v", runRep.Summary)
+		}
+
+		eventsFile := filepath.Join(workDir, "verify-rollout-events.ndjson")
+		vrRes := runLatis(t, workDir, "fleet", "verify-rollout",
+			"--state-dir", liveState,
+			"--repo", "cli-live-rollout",
+			"--vantage", "internal",
+			"--insecure",
+			"--events", "ndjson",
+			"--events-file", eventsFile,
+		)
+		assertExitCode(t, vrRes, 1)
+		var vrRep struct {
+			ReposVerified   int `json:"repos_verified"`
+			ReposUnverified int `json:"repos_unverified"`
+			Outcomes        []struct {
+				Status            string `json:"status"`
+				RemainingFindings int    `json:"remaining_findings"`
+			} `json:"outcomes"`
+		}
+		if err := json.Unmarshal([]byte(vrRes.stdout), &vrRep); err != nil {
+			t.Fatalf("parse verify-rollout JSON: %v\n%s", err, vrRes.stdout)
+		}
+		if vrRep.ReposVerified != 0 || vrRep.ReposUnverified != 1 || len(vrRep.Outcomes) != 1 ||
+			vrRep.Outcomes[0].Status != "awaiting_rollout" || vrRep.Outcomes[0].RemainingFindings < 1 {
+			t.Fatalf("unexpected verify-rollout JSON: %+v", vrRep)
+		}
+		evRaw, evErr := os.ReadFile(eventsFile)
+		if evErr != nil {
+			t.Fatalf("read verify-rollout events: %v", evErr)
+		}
+		if strings.Contains(string(evRaw), `"rollout_verified"`) {
+			t.Fatalf("rollout_verified must not be emitted on failing verify-rollout:\n%s", string(evRaw))
+		}
+
+		livePlan := filepath.Join(workDir, "live-plan.json")
+		writeTestFile(t, workDir, "live-plan.json", `{
+  "repo": "`+repoLive+`",
+  "policy": "nsa-hybrid-2026",
+  "pack": "pqc",
+  "base_branch": "main",
+  "steps": [
+    {
+      "id": "w2-live-tls",
+      "wave": 2,
+      "scope": "live-infra",
+      "title": "Live TLS rollout",
+      "depends_on": [],
+      "files": ["tls://api.example.com:443"],
+      "rules": ["LATIS-TLS-002"],
+      "finding_count": 1,
+      "findings": [],
+      "verify_cmds": []
+    }
+  ]
+}
+`)
+		migDefault := runLatis(t, workDir, "migrate", repoLive, "--plan", livePlan)
+		assertExitCode(t, migDefault, 0)
+		var migRep struct {
+			Summary struct {
+				AwaitingRollout int `json:"awaiting_rollout"`
+				Skipped         int `json:"skipped"`
+			} `json:"summary"`
+		}
+		if err := json.Unmarshal([]byte(migDefault.stdout), &migRep); err != nil {
+			t.Fatalf("parse migrate JSON: %v\n%s", err, migDefault.stdout)
+		}
+		if migRep.Summary.AwaitingRollout != 1 || migRep.Summary.Skipped != 0 {
+			t.Fatalf("expected 1 awaiting_rollout and 0 skipped, got %+v", migRep.Summary)
+		}
+		migStrict := runLatis(t, workDir, "migrate", repoLive, "--plan", livePlan, "--require-runtime-verified")
+		assertExitCode(t, migStrict, 1)
+		migDryStrict := runLatis(t, workDir, "migrate", repoLive, "--plan", livePlan, "--dry-run", "--require-runtime-verified")
+		assertExitCode(t, migDryStrict, 2)
 	})
 }

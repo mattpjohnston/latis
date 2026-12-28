@@ -1385,6 +1385,7 @@ func TestFleetCheckpointSymlinkConfinementAndInvariants(t *testing.T) {
 		// RepoStatus.IsValid
 		for _, st := range []fleet.RepoStatus{
 			fleet.RepoPending, fleet.RepoCompleted, fleet.RepoBudgetDeferred, fleet.RepoPlateau, fleet.RepoFailed,
+			fleet.RepoAwaitingRollout, fleet.RepoRuntimeVerified,
 		} {
 			if !st.IsValid() {
 				t.Fatalf("expected valid RepoStatus %q", st)

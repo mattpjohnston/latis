@@ -841,6 +841,7 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 	reportPath := fs.String("report", "", "write full structured JSON migration report to path")
 	receiptDir := fs.String("receipt-dir", "", "optional directory to write canonical latis-receipt/v1 verification receipts per verified step")
 	requiredManifest := fs.String("required-manifest", "", "optional path to a latis-required-checks/v1 required-checks manifest")
+	requireRuntimeVerified := fs.Bool("require-runtime-verified", false, "exit non-zero if any live-infra rollout step remains awaiting runtime verification")
 	eventsFmt := fs.String("events", "", "optional structured event stream format (ndjson)")
 	eventsFile := fs.String("events-file", "", "optional path to write structured NDJSON events")
 	jsonOut := fs.Bool("json", true, "print structured JSON report to stdout (false prints Markdown)")
@@ -891,6 +892,9 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 
 	if *wave < 0 || *wave > 3 {
 		return failValidation(fmt.Errorf("invalid --wave %d (valid: 1, 2, 3)", *wave))
+	}
+	if *dryRun && *requireRuntimeVerified {
+		return failValidation(errors.New("--require-runtime-verified cannot be combined with --dry-run"))
 	}
 	if *maxRetries < 0 {
 		return failValidation(fmt.Errorf("invalid --max-retries %d (must be >= 0)", *maxRetries))
@@ -968,34 +972,35 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 	}
 
 	rep, err := migrate.Run(sigCtx, migrate.Options{
-		RepoRoot:             repo,
-		Policy:               pol,
-		BaseBranch:           *baseBranch,
-		PlanPath:             *planPath,
-		LoadedPlan:           loadedPlan,
-		Wave:                 *wave,
-		StepID:               *stepID,
-		Targets:              targets,
-		DryRun:               *dryRun,
-		Resume:               *resume,
-		MaxRetries:           *maxRetries,
-		AgentTimeout:         *agentTimeout,
-		OpenPRs:              *openPRs,
-		InstallGate:          *installGate,
-		GateReleaseVersion:   *gateReleaseVersion,
-		Agent:                *agent,
-		AgentCmd:             *agentCmd,
-		Model:                *modelName,
-		Challenger:           *challenger,
-		ChallengerCmd:        *challengerCmd,
-		ChallengerModel:      *challengerModel,
-		PromptFile:           *promptFile,
-		ReportPath:           *reportPath,
-		ReceiptDir:           *receiptDir,
-		RequiredManifestPath: *requiredManifest,
-		LatisVersion:         version,
-		Progress:             progress,
-		Emitter:              emitter,
+		RepoRoot:               repo,
+		Policy:                 pol,
+		BaseBranch:             *baseBranch,
+		PlanPath:               *planPath,
+		LoadedPlan:             loadedPlan,
+		Wave:                   *wave,
+		StepID:                 *stepID,
+		Targets:                targets,
+		DryRun:                 *dryRun,
+		Resume:                 *resume,
+		MaxRetries:             *maxRetries,
+		AgentTimeout:           *agentTimeout,
+		OpenPRs:                *openPRs,
+		InstallGate:            *installGate,
+		GateReleaseVersion:     *gateReleaseVersion,
+		Agent:                  *agent,
+		AgentCmd:               *agentCmd,
+		Model:                  *modelName,
+		Challenger:             *challenger,
+		ChallengerCmd:          *challengerCmd,
+		ChallengerModel:        *challengerModel,
+		PromptFile:             *promptFile,
+		ReportPath:             *reportPath,
+		ReceiptDir:             *receiptDir,
+		RequiredManifestPath:   *requiredManifest,
+		RequireRuntimeVerified: *requireRuntimeVerified,
+		LatisVersion:           version,
+		Progress:               progress,
+		Emitter:                emitter,
 	})
 	if err != nil {
 		if errors.Is(err, migrate.ErrInvalidOption) {
@@ -1479,7 +1484,7 @@ func renderRollupText(sum *rollup.Summary) string {
 
 func runFleet(ctx context.Context, args []string) (int, error) {
 	if len(args) == 0 {
-		return 2, errors.New("fleet subcommand is required (valid: run, status, prs; run 'latis fleet --help')")
+		return 2, errors.New("fleet subcommand is required (valid: run, status, prs, verify-rollout; run 'latis fleet --help')")
 	}
 	switch args[0] {
 	case "-h", "--help", "help":
@@ -1774,8 +1779,113 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		}
 		return 0, nil
 
+	case "verify-rollout":
+		fs := newFlagSet("fleet verify-rollout", "latis fleet verify-rollout [flags]")
+		stateDir := fs.String("state-dir", fleet.DefaultStateDir, "fleet state directory containing checkpoint.json")
+		repoID := fs.String("repo", "", "optional repository ID to verify (defaults to all awaiting_rollout / runtime_verified repos)")
+		maxAge := fs.Duration("max-age", fleet.DefaultObservationMaxAge, "maximum allowed age for live probe observations (must be >= 1s)")
+		insecure := fs.Bool("insecure", false, "skip TLS cert verification during rollout probes")
+		timeout := fs.Duration("timeout", 5*time.Second, "per-endpoint dial timeout during rollout probes")
+		concurrency := fs.Int("concurrency", 8, "concurrent live probes per repo")
+		vantageName := fs.String("vantage", "", "optional probe network vantage override (external | internal)")
+		eventsFmt := fs.String("events", "", "optional structured event stream format (ndjson)")
+		eventsFile := fs.String("events-file", "", "optional path to write structured NDJSON events")
+		jsonOut := fs.Bool("json", true, "print structured JSON rollout report to stdout (false prints Markdown)")
+
+		earlyNDJSONStderr := detectNDJSONStderrMode(fs, args[1:])
+		if earlyNDJSONStderr {
+			fs.SetOutput(io.Discard)
+		}
+		posArgs, parseErr := parseInterleavedFlags(fs, args[1:])
+		if parseErr != nil {
+			if errors.Is(parseErr, flag.ErrHelp) {
+				return 0, flag.ErrHelp
+			}
+			if earlyNDJSONStderr {
+				emitCLIErrorEvent(nil, "fleet-verify-rollout", parseErr)
+				return 2, nil
+			}
+			return 2, parseErr
+		}
+
+		if valErr := validateReportAndEventsPaths("", *eventsFile); valErr != nil {
+			if earlyNDJSONStderr {
+				emitCLIErrorEvent(nil, "fleet-verify-rollout", valErr)
+				return 2, nil
+			}
+			return 2, valErr
+		}
+
+		progress, emitter, ndjsonStderr, closeEvents, err := configureEventOutput(*eventsFmt, *eventsFile, false)
+		if err != nil {
+			if earlyNDJSONStderr {
+				emitCLIErrorEvent(nil, "fleet-verify-rollout", err)
+				return 2, nil
+			}
+			return 2, err
+		}
+		defer closeEvents()
+
+		failValidation := func(valErr error) (int, error) {
+			if ndjsonStderr || emitter != nil {
+				emitCLIErrorEvent(emitter, "fleet-verify-rollout", valErr)
+			}
+			if ndjsonStderr {
+				return 2, nil
+			}
+			return 2, valErr
+		}
+
+		if len(posArgs) > 0 {
+			return failValidation(fmt.Errorf("unexpected positional arguments to fleet verify-rollout: %v", posArgs))
+		}
+		if *maxAge < time.Second {
+			return failValidation(fmt.Errorf("invalid --max-age %s (must be >= 1s)", *maxAge))
+		}
+		if *timeout <= 0 {
+			return failValidation(fmt.Errorf("invalid --timeout %s (must be > 0)", *timeout))
+		}
+		if *concurrency <= 0 {
+			return failValidation(fmt.Errorf("invalid --concurrency %d (must be > 0)", *concurrency))
+		}
+		var vantage probe.Vantage
+		if strings.TrimSpace(*vantageName) != "" {
+			vantage = probe.Vantage(strings.ToLower(strings.TrimSpace(*vantageName)))
+			if !vantage.IsValid() {
+				return failValidation(fmt.Errorf("invalid --vantage %q (valid: external, internal)", *vantageName))
+			}
+		}
+
+		rep, err := fleet.VerifyRollout(ctx, fleet.VerifyRolloutOptions{
+			StateDir:    *stateDir,
+			RepoID:      *repoID,
+			MaxAge:      *maxAge,
+			Insecure:    *insecure,
+			Timeout:     *timeout,
+			Concurrency: *concurrency,
+			Vantage:     vantage,
+			Version:     version,
+			Progress:    progress,
+			Emitter:     emitter,
+		})
+		if err != nil {
+			if ndjsonStderr {
+				return 1, nil
+			}
+			return 1, err
+		}
+		if *jsonOut {
+			writeJSON(rep)
+		} else {
+			fmt.Print(fleet.RenderRolloutMarkdown(rep))
+		}
+		if rep.HasFailures() {
+			return 1, nil
+		}
+		return 0, nil
+
 	default:
-		return 2, fmt.Errorf("unknown fleet subcommand %q (valid: run, status, prs)", args[0])
+		return 2, fmt.Errorf("unknown fleet subcommand %q (valid: run, status, prs, verify-rollout)", args[0])
 	}
 }
 

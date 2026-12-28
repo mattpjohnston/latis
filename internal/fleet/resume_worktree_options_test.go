@@ -971,23 +971,37 @@ func TestFleetResumeIsolatedGuardsAndOptions(t *testing.T) {
 		if !rk1.ProbeLive || rk1.ProbeInsecure || rk1.ProbeTimeoutNS != (2*time.Second).Nanoseconds() || rk1.ProbeVantage != probe.VantageExternal {
 			t.Fatalf("unexpected persisted probe resume key: %+v", rk1)
 		}
-		// Exact key matches CanSkipRepo at checkpoint layer; mutating any probe option must fail CanSkipRepo.
-		if !ckpt1.CanSkipRepo("r", stateDir, *rk1, false) {
+		// Live probe error leaves repo awaiting_rollout, which must never be skipped from cache.
+		if ckpt1.Repos["r"].Status != fleet.RepoAwaitingRollout {
+			t.Fatalf("expected failed live probe repo status=%s, got %+v", fleet.RepoAwaitingRollout, ckpt1.Repos["r"])
+		}
+		if ckpt1.CanSkipRepo("r", stateDir, *rk1, false) {
+			t.Fatal("awaiting_rollout repo must never satisfy Checkpoint.CanSkipRepo")
+		}
+		// Once a repo is completed, exact key matches CanSkipRepo at checkpoint layer; mutating any probe option must fail CanSkipRepo.
+		completedCkpt := *ckpt1
+		completedCkpt.Repos = map[string]fleet.RepoCheckpoint{}
+		rcDone := ckpt1.Repos["r"]
+		rcDone.Status = fleet.RepoCompleted
+		rcDone.AwaitingRolloutSteps = nil
+		rcDone.LivePlanSteps = 0
+		completedCkpt.Repos["r"] = rcDone
+		if !completedCkpt.CanSkipRepo("r", stateDir, *rk1, false) {
 			t.Fatal("exact persisted key should satisfy Checkpoint.CanSkipRepo")
 		}
 		insecKey := *rk1
 		insecKey.ProbeInsecure = true
-		if ckpt1.CanSkipRepo("r", stateDir, insecKey, false) {
+		if completedCkpt.CanSkipRepo("r", stateDir, insecKey, false) {
 			t.Fatal("flipping ProbeInsecure must fail Checkpoint.CanSkipRepo")
 		}
 		timeoutKey := *rk1
 		timeoutKey.ProbeTimeoutNS = (5 * time.Second).Nanoseconds()
-		if ckpt1.CanSkipRepo("r", stateDir, timeoutKey, false) {
+		if completedCkpt.CanSkipRepo("r", stateDir, timeoutKey, false) {
 			t.Fatal("changing ProbeTimeoutNS must fail Checkpoint.CanSkipRepo")
 		}
 		vantageKey := *rk1
 		vantageKey.ProbeVantage = probe.VantageInternal
-		if ckpt1.CanSkipRepo("r", stateDir, vantageKey, false) {
+		if completedCkpt.CanSkipRepo("r", stateDir, vantageKey, false) {
 			t.Fatal("changing ProbeVantage must fail Checkpoint.CanSkipRepo")
 		}
 

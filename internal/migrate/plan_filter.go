@@ -200,6 +200,10 @@ func summarizeSteps(steps []StepReport) ReportSummary {
 			sum.Failed++
 		case StatusSkipped:
 			sum.Skipped++
+		case StatusAwaitingRollout:
+			sum.AwaitingRollout++
+		case StatusRuntimeVerified:
+			sum.RuntimeVerified++
 		}
 		if s.PRURL != "" && !s.PRReused {
 			sum.PRsOpened++

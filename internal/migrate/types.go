@@ -27,12 +27,24 @@ type StepStatus string
 
 // Supported StepStatus values.
 const (
-	StatusVerified StepStatus = "verified"
-	StatusDryRun   StepStatus = "dry_run"
-	StatusPlateau  StepStatus = "plateau"
-	StatusFailed   StepStatus = "failed"
-	StatusSkipped  StepStatus = "skipped"
+	StatusVerified        StepStatus = "verified"
+	StatusDryRun          StepStatus = "dry_run"
+	StatusPlateau         StepStatus = "plateau"
+	StatusFailed          StepStatus = "failed"
+	StatusSkipped         StepStatus = "skipped"
+	StatusAwaitingRollout StepStatus = "awaiting_rollout"
+	StatusRuntimeVerified StepStatus = "runtime_verified"
 )
+
+// IsValid reports whether s is a defined StepStatus value.
+func (s StepStatus) IsValid() bool {
+	switch s {
+	case StatusVerified, StatusDryRun, StatusPlateau, StatusFailed, StatusSkipped, StatusAwaitingRollout, StatusRuntimeVerified:
+		return true
+	default:
+		return false
+	}
+}
 
 // ChallengerVerdict captures the structured decision from a fresh-context adversarial challenger.
 type ChallengerVerdict string
@@ -116,40 +128,41 @@ type PendingPRInfo struct {
 
 // Options configures a latis migrate run.
 type Options struct {
-	RepoRoot             string
-	Policy               policy.Policy
-	BaseBranch           string
-	PlanPath             string
-	LoadedPlan           *plan.Plan // optional pre-decoded plan; avoids re-reading PlanPath (e.g. /dev/stdin)
-	Wave                 int
-	StepID               string
-	Targets              []string
-	DryRun               bool
-	Resume               bool // verify an existing step branch ahead of its base; skip the agent if it passes
-	MaxRetries           int
-	AgentTimeout         time.Duration
-	OpenPRs              bool
-	ExistingOpenPRs      map[string]ExistingPR
-	BeforePRCreate       func(ctx context.Context, info PendingPRInfo) error
-	InstallGate          bool
-	InstallGateOnly      bool
-	GateReleaseVersion   string
-	Agent                string
-	AgentCmd             string
-	Model                string
-	Challenger           string
-	ChallengerCmd        string
-	ChallengerModel      string
-	PromptFile           string
-	ReportPath           string
-	ReceiptDir           string
-	LatisVersion         string
-	RequiredManifestPath string
-	Progress             io.Writer
-	EventWriter          io.Writer
-	Emitter              *EventEmitter
-	RunID                string
-	Nested               bool
+	RepoRoot               string
+	Policy                 policy.Policy
+	BaseBranch             string
+	PlanPath               string
+	LoadedPlan             *plan.Plan // optional pre-decoded plan; avoids re-reading PlanPath (e.g. /dev/stdin)
+	Wave                   int
+	StepID                 string
+	Targets                []string
+	DryRun                 bool
+	Resume                 bool // verify an existing step branch ahead of its base; skip the agent if it passes
+	MaxRetries             int
+	AgentTimeout           time.Duration
+	OpenPRs                bool
+	ExistingOpenPRs        map[string]ExistingPR
+	BeforePRCreate         func(ctx context.Context, info PendingPRInfo) error
+	InstallGate            bool
+	InstallGateOnly        bool
+	GateReleaseVersion     string
+	Agent                  string
+	AgentCmd               string
+	Model                  string
+	Challenger             string
+	ChallengerCmd          string
+	ChallengerModel        string
+	PromptFile             string
+	ReportPath             string
+	ReceiptDir             string
+	LatisVersion           string
+	RequiredManifestPath   string
+	RequireRuntimeVerified bool
+	Progress               io.Writer
+	EventWriter            io.Writer
+	Emitter                *EventEmitter
+	RunID                  string
+	Nested                 bool
 
 	// Optional dependency hooks for hermetic testing. Nil uses standard OS defaults.
 	Runner           AgentRunner
@@ -194,69 +207,98 @@ type AttemptTrace struct {
 
 // StepReport captures the deterministic outcome and evidence trace for one plan step.
 type StepReport struct {
-	ID              string         `json:"id"`
-	Wave            int            `json:"wave"`
-	Scope           plan.Scope     `json:"scope"`
-	Title           string         `json:"title"`
-	Branch          string         `json:"branch,omitempty"`
-	BaseBranch      string         `json:"base_branch,omitempty"`
-	DependsOn       []string       `json:"depends_on"`
-	Files           []string       `json:"files"`
-	VerifyCmds      []string       `json:"verify_cmds,omitempty"`
-	Status          StepStatus     `json:"status"`
-	Verified        bool           `json:"verified"`
-	Resumed         bool           `json:"resumed,omitempty"`
-	Plateaued       bool           `json:"plateaued,omitempty"`
-	PlateauReason   string         `json:"plateau_reason,omitempty"`
-	SkipReason      string         `json:"skip_reason,omitempty"`
-	CommitSHA       string         `json:"commit_sha,omitempty"`
-	PushedCommitSHA string         `json:"pushed_commit_sha,omitempty"`
-	VerifiedTreeSHA string         `json:"verified_tree_sha,omitempty"`
-	PRURL           string         `json:"pr_url,omitempty"`
-	PRReused        bool           `json:"pr_reused,omitempty"`
-	PromptPreview   string         `json:"prompt_preview,omitempty"`
-	Attempts        []AttemptTrace `json:"attempts,omitempty"`
+	ID                    string         `json:"id"`
+	Wave                  int            `json:"wave"`
+	Scope                 plan.Scope     `json:"scope"`
+	Title                 string         `json:"title"`
+	Branch                string         `json:"branch,omitempty"`
+	BaseBranch            string         `json:"base_branch,omitempty"`
+	DependsOn             []string       `json:"depends_on"`
+	Files                 []string       `json:"files"`
+	VerifyCmds            []string       `json:"verify_cmds,omitempty"`
+	Status                StepStatus     `json:"status"`
+	Verified              bool           `json:"verified"`
+	Resumed               bool           `json:"resumed,omitempty"`
+	Plateaued             bool           `json:"plateaued,omitempty"`
+	PlateauReason         string         `json:"plateau_reason,omitempty"`
+	SkipReason            string         `json:"skip_reason,omitempty"`
+	ObservedAt            string         `json:"observed_at,omitempty"`
+	ObservationAgeSeconds *int64         `json:"observation_age_seconds,omitempty"`
+	ObservationStale      bool           `json:"observation_stale,omitempty"`
+	CommitSHA             string         `json:"commit_sha,omitempty"`
+	PushedCommitSHA       string         `json:"pushed_commit_sha,omitempty"`
+	VerifiedTreeSHA       string         `json:"verified_tree_sha,omitempty"`
+	PRURL                 string         `json:"pr_url,omitempty"`
+	PRReused              bool           `json:"pr_reused,omitempty"`
+	PromptPreview         string         `json:"prompt_preview,omitempty"`
+	Attempts              []AttemptTrace `json:"attempts,omitempty"`
 }
 
 // ReportSummary aggregates step counts across a migration run.
 type ReportSummary struct {
-	Total     int `json:"total"`
-	Verified  int `json:"verified"`
-	DryRun    int `json:"dry_run"`
-	Plateau   int `json:"plateau"`
-	Failed    int `json:"failed"`
-	Skipped   int `json:"skipped"`
-	PRsOpened int `json:"prs_opened"`
+	Total           int `json:"total"`
+	Verified        int `json:"verified"`
+	DryRun          int `json:"dry_run"`
+	Plateau         int `json:"plateau"`
+	Failed          int `json:"failed"`
+	Skipped         int `json:"skipped"`
+	AwaitingRollout int `json:"awaiting_rollout"`
+	RuntimeVerified int `json:"runtime_verified"`
+	PRsOpened       int `json:"prs_opened"`
 }
 
 // Report is the structured JSON output of latis migrate.
 type Report struct {
-	Repo                 string        `json:"repo"`
-	Policy               string        `json:"policy"`
-	Pack                 model.PackID  `json:"pack,omitempty"`
-	BaseBranch           string        `json:"base_branch"`
-	Runner               string        `json:"runner"`
-	Challenger           string        `json:"challenger,omitempty"`
-	PolicyEnforcement    string        `json:"policy_enforcement,omitempty"`
-	DryRun               bool          `json:"dry_run"`
-	MaxRetries           int           `json:"max_retries"`
-	InstallGateBranch    string        `json:"install_gate_branch,omitempty"`
-	InstallGateCommitSHA string        `json:"install_gate_commit_sha,omitempty"`
-	InstallGatePushedSHA string        `json:"install_gate_pushed_sha,omitempty"`
-	InstallGateFiles     []string      `json:"install_gate_files,omitempty"`
-	InstallGatePRURL     string        `json:"install_gate_pr_url,omitempty"`
-	InstallGatePRReused  bool          `json:"install_gate_pr_reused,omitempty"`
-	Steps                []StepReport  `json:"steps"`
-	Summary              ReportSummary `json:"summary"`
-	ElapsedMS            float64       `json:"elapsed_ms"`
+	Repo                   string        `json:"repo"`
+	Policy                 string        `json:"policy"`
+	Pack                   model.PackID  `json:"pack,omitempty"`
+	BaseBranch             string        `json:"base_branch"`
+	Runner                 string        `json:"runner"`
+	Challenger             string        `json:"challenger,omitempty"`
+	PolicyEnforcement      string        `json:"policy_enforcement,omitempty"`
+	DryRun                 bool          `json:"dry_run"`
+	RequireRuntimeVerified bool          `json:"require_runtime_verified,omitempty"`
+	MaxRetries             int           `json:"max_retries"`
+	InstallGateBranch      string        `json:"install_gate_branch,omitempty"`
+	InstallGateCommitSHA   string        `json:"install_gate_commit_sha,omitempty"`
+	InstallGatePushedSHA   string        `json:"install_gate_pushed_sha,omitempty"`
+	InstallGateFiles       []string      `json:"install_gate_files,omitempty"`
+	InstallGatePRURL       string        `json:"install_gate_pr_url,omitempty"`
+	InstallGatePRReused    bool          `json:"install_gate_pr_reused,omitempty"`
+	Steps                  []StepReport  `json:"steps"`
+	Summary                ReportSummary `json:"summary"`
+	ElapsedMS              float64       `json:"elapsed_ms"`
 }
 
-// HasFailures reports whether any step failed, hit a plateau stop, or skipped a repository step.
+// HasPendingRollout reports whether any live-infrastructure step is awaiting runtime verification.
+func (r *Report) HasPendingRollout() bool {
+	if r == nil {
+		return false
+	}
+	if r.Summary.AwaitingRollout > 0 {
+		return true
+	}
+	for _, s := range r.Steps {
+		if s.Status == StatusAwaitingRollout {
+			return true
+		}
+		if !r.DryRun && s.Scope == plan.ScopeLiveInfra && (s.Status != StatusRuntimeVerified || s.ObservationStale) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasFailures reports whether any step failed, hit a plateau stop, skipped a repository step,
+// or left live-infra rollout steps unverified when RequireRuntimeVerified is enabled.
 func (r *Report) HasFailures() bool {
 	if r == nil {
 		return false
 	}
 	if r.Summary.Failed > 0 || r.Summary.Plateau > 0 {
+		return true
+	}
+	if r.RequireRuntimeVerified && r.HasPendingRollout() {
 		return true
 	}
 	for _, s := range r.Steps {
@@ -285,8 +327,12 @@ func RenderMarkdown(r *Report) string {
 	default:
 	}
 	fmt.Fprintf(&b, "# %s (%s)\n\n", title, mode)
-	fmt.Fprintf(&b, "Status: %d verified, %d failed, %d plateau, %d dry-run, %d skipped (%d total)\n\n",
-		r.Summary.Verified, r.Summary.Failed, r.Summary.Plateau, r.Summary.DryRun, r.Summary.Skipped, r.Summary.Total)
+	rolloutSummary := ""
+	if r.Summary.AwaitingRollout > 0 || r.Summary.RuntimeVerified > 0 {
+		rolloutSummary = fmt.Sprintf(", %d awaiting rollout, %d runtime-verified", r.Summary.AwaitingRollout, r.Summary.RuntimeVerified)
+	}
+	fmt.Fprintf(&b, "Status: %d verified, %d failed, %d plateau, %d dry-run, %d skipped%s (%d total)\n\n",
+		r.Summary.Verified, r.Summary.Failed, r.Summary.Plateau, r.Summary.DryRun, r.Summary.Skipped, rolloutSummary, r.Summary.Total)
 	fmt.Fprintf(&b, "- Repository: %s\n", mdCodeSpan(r.Repo))
 	fmt.Fprintf(&b, "- Policy: %s\n", mdCodeSpan(r.Policy))
 	if r.Pack == model.PackHardening || r.Pack == model.PackAgentSec || r.Pack == model.PackAll {
@@ -301,8 +347,8 @@ func RenderMarkdown(r *Report) string {
 		fmt.Fprintf(&b, "- Policy enforcement: %s\n", mdCodeSpan(r.PolicyEnforcement))
 	}
 	fmt.Fprintf(&b, "- Max retries: %d\n", r.MaxRetries)
-	fmt.Fprintf(&b, "- Steps: %d total (%d verified, %d dry-run, %d plateau, %d failed, %d skipped)\n",
-		r.Summary.Total, r.Summary.Verified, r.Summary.DryRun, r.Summary.Plateau, r.Summary.Failed, r.Summary.Skipped)
+	fmt.Fprintf(&b, "- Steps: %d total (%d verified, %d dry-run, %d plateau, %d failed, %d skipped%s)\n",
+		r.Summary.Total, r.Summary.Verified, r.Summary.DryRun, r.Summary.Plateau, r.Summary.Failed, r.Summary.Skipped, rolloutSummary)
 	if len(r.InstallGateFiles) > 0 {
 		fmt.Fprintf(&b, "- Gate installed on %s: %s\n", mdCodeSpan(r.InstallGateBranch), strings.Join(wrapCodeSpans(r.InstallGateFiles), ", "))
 	}
@@ -355,6 +401,16 @@ func RenderMarkdown(r *Report) string {
 		}
 		if s.SkipReason != "" {
 			fmt.Fprintf(&b, "- Skip reason: %s\n", normalizeMDLine(s.SkipReason))
+		}
+		if s.ObservedAt != "" {
+			obsDetail := mdCodeSpan(s.ObservedAt)
+			if s.ObservationAgeSeconds != nil {
+				obsDetail += fmt.Sprintf(" (age %ds)", *s.ObservationAgeSeconds)
+			}
+			if s.ObservationStale {
+				obsDetail += " [stale]"
+			}
+			fmt.Fprintf(&b, "- Observed at: %s\n", obsDetail)
 		}
 		if s.PlateauReason != "" {
 			fmt.Fprintf(&b, "- Plateau: %s\n", normalizeMDLine(s.PlateauReason))

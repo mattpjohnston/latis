@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 // ValidateRepoID checks that a fleet repository identifier is a canonical, traversal-free slug.
@@ -122,6 +123,35 @@ func (c *Checkpoint) ValidateInvariants() error {
 		if rc.PlanSteps < 0 {
 			return fmt.Errorf("fleet checkpoint repo %q: negative plan_steps %d", id, rc.PlanSteps)
 		}
+		if rc.LivePlanSteps < 0 {
+			return fmt.Errorf("fleet checkpoint repo %q: negative live_plan_steps %d", id, rc.LivePlanSteps)
+		}
+		awaitSet := make(map[string]bool, len(rc.AwaitingRolloutSteps))
+		for _, sid := range rc.AwaitingRolloutSteps {
+			if strings.TrimSpace(sid) == "" || strings.TrimSpace(sid) != sid {
+				return fmt.Errorf("fleet checkpoint repo %q: invalid awaiting_rollout_steps entry %q", id, sid)
+			}
+			if awaitSet[sid] {
+				return fmt.Errorf("fleet checkpoint repo %q: duplicate awaiting_rollout_steps entry %q", id, sid)
+			}
+			awaitSet[sid] = true
+		}
+		verifiedSet := make(map[string]bool, len(rc.RuntimeVerifiedSteps))
+		for _, sid := range rc.RuntimeVerifiedSteps {
+			if strings.TrimSpace(sid) == "" || strings.TrimSpace(sid) != sid {
+				return fmt.Errorf("fleet checkpoint repo %q: invalid runtime_verified_steps entry %q", id, sid)
+			}
+			if verifiedSet[sid] {
+				return fmt.Errorf("fleet checkpoint repo %q: duplicate runtime_verified_steps entry %q", id, sid)
+			}
+			if awaitSet[sid] {
+				return fmt.Errorf("fleet checkpoint repo %q: step %q cannot be both awaiting_rollout and runtime_verified", id, sid)
+			}
+			verifiedSet[sid] = true
+		}
+		if rc.Status == RepoCompleted && len(rc.AwaitingRolloutSteps) > 0 {
+			return fmt.Errorf("fleet checkpoint repo %q: status=completed conflicts with %d unresolved awaiting_rollout_steps", id, len(rc.AwaitingRolloutSteps))
+		}
 		if len(rc.PlanStepBranches) > rc.PlanSteps {
 			return fmt.Errorf("fleet checkpoint repo %q: plan_step_branches count (%d) exceeds plan_steps (%d)", id, len(rc.PlanStepBranches), rc.PlanSteps)
 		}
@@ -168,8 +198,16 @@ func (c *Checkpoint) ValidateInvariants() error {
 			}
 		}
 		if rc.Probe != nil {
-			if rc.Probe.EndpointsDiscovered < 0 || rc.Probe.TargetsProbed < 0 || rc.Probe.Reachable < 0 || rc.Probe.Unreachable < 0 || rc.Probe.DriftFindings < 0 {
+			if rc.Probe.EndpointsDiscovered < 0 || rc.Probe.TargetsProbed < 0 || rc.Probe.Reachable < 0 || rc.Probe.Unreachable < 0 || rc.Probe.DriftFindings < 0 || rc.Probe.ActiveFindings < 0 {
 				return fmt.Errorf("fleet checkpoint repo %q: negative probe summary counter", id)
+			}
+			if rc.Probe.ObservationMaxAgeSeconds < 0 {
+				return fmt.Errorf("fleet checkpoint repo %q: negative probe.observation_max_age_seconds %d", id, rc.Probe.ObservationMaxAgeSeconds)
+			}
+			if rc.Probe.ObservedAt != "" {
+				if _, err := time.Parse(time.RFC3339Nano, rc.Probe.ObservedAt); err != nil {
+					return fmt.Errorf("fleet checkpoint repo %q: invalid probe.observed_at %q: %w", id, rc.Probe.ObservedAt, err)
+				}
 			}
 			if rc.Probe.Reachable+rc.Probe.Unreachable > rc.Probe.TargetsProbed {
 				return fmt.Errorf("fleet checkpoint repo %q: reachable+unreachable (%d) exceeds targets_probed (%d)", id, rc.Probe.Reachable+rc.Probe.Unreachable, rc.Probe.TargetsProbed)
@@ -183,6 +221,70 @@ func (c *Checkpoint) ValidateInvariants() error {
 				if _, err := validateArtifactRelPath(rc.Probe.SARIFPath); err != nil {
 					return fmt.Errorf("fleet checkpoint repo %q probe.sarif_path: %w", id, err)
 				}
+			}
+		}
+		if rc.RolloutVerification != nil {
+			rv := rc.RolloutVerification
+			if !isSHA256Hex(rv.VerifiedObservationDigest) {
+				return fmt.Errorf("fleet checkpoint repo %q: rollout_verification.verified_observation_digest must be 64-char lowercase hex SHA-256", id)
+			}
+			if strings.TrimSpace(rv.VerifiedForHeadSHA) == "" {
+				return fmt.Errorf("fleet checkpoint repo %q: rollout_verification.verified_for_head_sha is required", id)
+			}
+			if rv.MaxAgeSeconds <= 0 {
+				return fmt.Errorf("fleet checkpoint repo %q: rollout_verification.max_age_seconds must be > 0", id)
+			}
+			if rv.TargetsProbed <= 0 || rv.Reachable != rv.TargetsProbed {
+				return fmt.Errorf("fleet checkpoint repo %q: rollout_verification requires targets_probed > 0 and reachable == targets_probed (got %d/%d)", id, rv.Reachable, rv.TargetsProbed)
+			}
+			obsTS, obsErr := time.Parse(time.RFC3339Nano, rv.ObservedAt)
+			if obsErr != nil {
+				return fmt.Errorf("fleet checkpoint repo %q: invalid rollout_verification.observed_at %q: %w", id, rv.ObservedAt, obsErr)
+			}
+			verTS, verErr := time.Parse(time.RFC3339Nano, rv.VerifiedAt)
+			if verErr != nil {
+				return fmt.Errorf("fleet checkpoint repo %q: invalid rollout_verification.verified_at %q: %w", id, rv.VerifiedAt, verErr)
+			}
+			if obsTS.After(verTS) || verTS.Sub(obsTS) > time.Duration(rv.MaxAgeSeconds)*time.Second {
+				return fmt.Errorf("fleet checkpoint repo %q: rollout_verification observation %s is stale or future relative to %s (max_age=%ds)", id, rv.ObservedAt, rv.VerifiedAt, rv.MaxAgeSeconds)
+			}
+			if rv.RepoCommitTime != "" {
+				commitTS, commitErr := time.Parse(time.RFC3339Nano, rv.RepoCommitTime)
+				if commitErr != nil {
+					return fmt.Errorf("fleet checkpoint repo %q: invalid rollout_verification.repo_commit_time %q: %w", id, rv.RepoCommitTime, commitErr)
+				}
+				if obsTS.Before(commitTS) {
+					return fmt.Errorf("fleet checkpoint repo %q: rollout_verification observation %s predates repo commit %s", id, rv.ObservedAt, rv.RepoCommitTime)
+				}
+			}
+			if rc.Probe == nil {
+				return fmt.Errorf("fleet checkpoint repo %q: rollout_verification requires matching probe summary", id)
+			}
+			if rv.ObservedAt != rc.Probe.ObservedAt ||
+				rv.TargetsProbed != rc.Probe.TargetsProbed ||
+				rv.Reachable != rc.Probe.Reachable ||
+				rv.MaxAgeSeconds != rc.Probe.ObservationMaxAgeSeconds {
+				return fmt.Errorf("fleet checkpoint repo %q: rollout_verification metadata mismatches probe summary", id)
+			}
+			if rv.Vantage != "" && rv.Vantage != rc.Probe.Vantage {
+				return fmt.Errorf("fleet checkpoint repo %q: rollout_verification.vantage %q mismatches probe.vantage %q", id, rv.Vantage, rc.Probe.Vantage)
+			}
+			if wantDigest := ObservationDigest(rc.Probe); wantDigest == "" || rv.VerifiedObservationDigest != wantDigest {
+				return fmt.Errorf("fleet checkpoint repo %q: rollout_verification.verified_observation_digest %q does not match probe observation digest %q", id, rv.VerifiedObservationDigest, wantDigest)
+			}
+		}
+		if rc.Status == RepoRuntimeVerified {
+			if len(rc.AwaitingRolloutSteps) > 0 {
+				return fmt.Errorf("fleet checkpoint repo %q: status=runtime_verified conflicts with %d unresolved awaiting_rollout_steps", id, len(rc.AwaitingRolloutSteps))
+			}
+			if rc.RolloutVerification == nil {
+				return fmt.Errorf("fleet checkpoint repo %q: status=runtime_verified requires rollout_verification", id)
+			}
+			if rc.Probe == nil || rc.Probe.Stale || rc.Probe.Unreachable > 0 || rc.Probe.ActiveFindings > 0 || rc.Probe.TargetsProbed <= 0 || rc.Probe.Reachable != rc.Probe.TargetsProbed {
+				return fmt.Errorf("fleet checkpoint repo %q: status=runtime_verified requires fresh, reachable, zero-finding probe summary", id)
+			}
+			if strings.TrimSpace(rc.HeadSHA) == "" || rc.RolloutVerification.VerifiedForHeadSHA != rc.HeadSHA {
+				return fmt.Errorf("fleet checkpoint repo %q: status=runtime_verified requires matching head_sha %q and rollout_verification.verified_for_head_sha %q", id, rc.HeadSHA, rc.RolloutVerification.VerifiedForHeadSHA)
 			}
 		}
 		if rc.Migrate != nil {
@@ -281,4 +383,18 @@ func (c *Checkpoint) ValidateInvariants() error {
 // PRKey returns the canonical centralized PR tracking key for (repoID, stepID).
 func PRKey(repoID, stepID string) string {
 	return repoID + "/" + strings.TrimSpace(stepID)
+}
+
+func isSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+		if !isHex {
+			return false
+		}
+	}
+	return true
 }

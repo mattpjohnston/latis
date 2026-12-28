@@ -890,6 +890,22 @@ run_mutant \
   "./internal/policydiff" \
   "-run" "TestBuildVerifiedCERejectsModelMismatch"
 
+run_mutant \
+  "fleet-rollout-stale-observation-guard" \
+  "internal/fleet/rollout.go" \
+  "if age > maxAge {" \
+  "if false && age > maxAge {" \
+  "./internal/fleet" \
+  "-run" "TestVerifyRolloutFailClosedAndTransition"
+
+run_mutant \
+  "fleet-rollout-unreachable-probe-guard" \
+  "internal/fleet/rollout.go" \
+  "if pRep.Unreachable > 0 || pRep.Reachable < pRep.TargetsProbed {" \
+  "if false && (pRep.Unreachable > 0 || pRep.Reachable < pRep.TargetsProbed) {" \
+  "./internal/fleet" \
+  "-run" "TestVerifyRolloutFailClosedAndTransition"
+
 run_registered_mutants
 
 elapsed_str="${SECONDS}s"
