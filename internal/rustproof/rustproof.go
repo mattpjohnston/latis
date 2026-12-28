@@ -137,6 +137,7 @@ type ModDecl struct {
 	InlinePathRoot bool     `json:"inline_path_root,omitempty"`
 	Name           string   `json:"name"`
 	PathAttr       string   `json:"path_attr,omitempty"`
+	CondPathAttrs  []string `json:"cond_path_attrs,omitempty"`
 	CfgAttrs       []string `json:"cfg_attrs,omitempty"`
 }
 
