@@ -26,10 +26,6 @@ jobs:
           persist-credentials: false
 
       - name: Secret scan
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           if ! command -v gitleaks >/dev/null 2>&1; then
@@ -41,11 +37,7 @@ jobs:
             install -m 0755 "$tmp/gitleaks" "$RUNNER_TEMP/gitleaks"
             export PATH="$RUNNER_TEMP:$PATH"
           fi
-          if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_SHA" ]]; then
-            gitleaks git --no-banner --redact --log-opts="${BASE_SHA}..${HEAD_SHA}" .
-          else
-            gitleaks dir --no-banner --redact .
-          fi
+          gitleaks dir . --no-banner --redact
 
       - uses: actions/setup-go@v7
         with:
@@ -66,10 +58,11 @@ jobs:
           go mod tidy -diff
           test -z "$(gofmt -l .)"
 
-      - name: Run golangci-lint (includes govet)
+      - name: Run golangci-lint (includes govet with grammar tags)
         uses: golangci/golangci-lint-action@v9
         with:
           version: v2.16.0
+          args: --build-tags="${{ env.GRAMMAR_TAGS }}"
 
       - name: Run govulncheck vulnerability scan
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -tags="$GRAMMAR_TAGS" ./...
