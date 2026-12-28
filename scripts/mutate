@@ -417,12 +417,12 @@ run_mutant \
   "./internal/diffgate" \
   "-run" "TestDiffGateAllFourScenarios"
 
-# Mutate both pre-repo and per-step MaxSteps guards so defense-in-depth cannot mask the mutant.
-run_mutant_all \
+# Mutate the fleet-wide MaxSteps reservation guard shared by sequential and concurrent runs.
+run_mutant \
   "fleet-max-steps-budget-guard" \
-  "internal/fleet/fleet.go" \
-  "if opts.Budget.MaxSteps > 0 && addSumExceeds(ckpt.Usage.StepsExecuted, resSteps, 1, opts.Budget.MaxSteps) {" \
-  "if false && opts.Budget.MaxSteps > 0 && addSumExceeds(ckpt.Usage.StepsExecuted, resSteps, 1, opts.Budget.MaxSteps) {" \
+  "internal/fleet/concurrent.go" \
+  "if opts.Budget.MaxSteps > 0 {" \
+  "if false && opts.Budget.MaxSteps > 0 {" \
   "./internal/fleet" \
   "-run" "TestFleetWaveBudgetDeferralAndResumableCheckpoints"
 
