@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/mattpjohnston/latis/internal/model"
@@ -36,6 +37,28 @@ func LoadFile(planPath string) (*Plan, error) {
 		return nil, fmt.Errorf("%w: %s: %w", ErrInvalidPlan, planPath, err)
 	}
 	return &loaded, nil
+}
+
+// Clone returns a deep copy of p, preserving nil vs empty slices so callers can safely
+// apply defaults without mutating the original plan.
+func (p *Plan) Clone() *Plan {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.SizeSkippedFiles = slices.Clone(p.SizeSkippedFiles)
+	if p.Steps != nil {
+		cp.Steps = make([]Step, len(p.Steps))
+		for i, s := range p.Steps {
+			s.DependsOn = slices.Clone(s.DependsOn)
+			s.Files = slices.Clone(s.Files)
+			s.Rules = slices.Clone(s.Rules)
+			s.Findings = slices.Clone(s.Findings)
+			s.VerifyCmds = slices.Clone(s.VerifyCmds)
+			cp.Steps[i] = s
+		}
+	}
+	return &cp
 }
 
 // ValidatePlan rejects structurally unsafe plans loaded from disk: duplicate step IDs,

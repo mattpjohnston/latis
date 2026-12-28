@@ -120,6 +120,7 @@ type Options struct {
 	Policy               policy.Policy
 	BaseBranch           string
 	PlanPath             string
+	LoadedPlan           *plan.Plan // optional pre-decoded plan; avoids re-reading PlanPath (e.g. /dev/stdin)
 	Wave                 int
 	StepID               string
 	Targets              []string

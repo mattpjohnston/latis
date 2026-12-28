@@ -14,7 +14,7 @@ import (
 )
 
 func loadOrBuildPlan(ctx context.Context, opts Options) (*plan.Plan, *model.ScanResult, error) {
-	if opts.PlanPath == "" {
+	if opts.LoadedPlan == nil && opts.PlanPath == "" {
 		scanRes, scanErr := scanner.ScanRepo(ctx, opts.RepoRoot, opts.Policy)
 		if scanErr != nil {
 			return nil, nil, fmt.Errorf("scan repository: %w", scanErr)
@@ -22,7 +22,15 @@ func loadOrBuildPlan(ctx context.Context, opts Options) (*plan.Plan, *model.Scan
 		return plan.Build(scanRes, opts.BaseBranch), scanRes, nil
 	}
 
-	loadedPtr, loadErr := plan.LoadFile(opts.PlanPath)
+	var (
+		loadedPtr *plan.Plan
+		loadErr   error
+	)
+	if opts.LoadedPlan != nil {
+		loadedPtr, loadErr = validateLoadedPlan(opts.LoadedPlan, opts.PlanPath)
+	} else {
+		loadedPtr, loadErr = plan.LoadFile(opts.PlanPath)
+	}
 	if loadErr != nil {
 		if errors.Is(loadErr, plan.ErrInvalidPlan) {
 			return nil, nil, fmt.Errorf("%w: %w", ErrInvalidOption, loadErr)
@@ -47,7 +55,7 @@ func loadOrBuildPlan(ctx context.Context, opts Options) (*plan.Plan, *model.Scan
 			s.DependsOn = []string{}
 		}
 		if ruleErr := normalizeAndValidateStepRules(s); ruleErr != nil {
-			return nil, nil, fmt.Errorf("plan file %s step %q: %w", opts.PlanPath, s.ID, ruleErr)
+			return nil, nil, fmt.Errorf("plan file %s step %q: %w", planSourceLabel(opts.PlanPath), s.ID, ruleErr)
 		}
 	}
 
@@ -57,6 +65,28 @@ func loadOrBuildPlan(ctx context.Context, opts Options) (*plan.Plan, *model.Scan
 	}
 	scanRes, _ := scanner.ScanRepo(ctx, opts.RepoRoot, scanPol)
 	return &loaded, scanRes, nil
+}
+
+func planSourceLabel(planPath string) string {
+	if planPath == "" {
+		return "<in-memory plan>"
+	}
+	return planPath
+}
+
+func validateLoadedPlan(src *plan.Plan, planPath string) (*plan.Plan, error) {
+	cloned := src.Clone()
+	label := planSourceLabel(planPath)
+	if cloned.Steps == nil {
+		return nil, fmt.Errorf("%w: plan file %s is missing a steps array", plan.ErrInvalidPlan, label)
+	}
+	if cloned.Pack != "" && !cloned.Pack.IsValid() {
+		return nil, fmt.Errorf("%w: plan file %s has invalid pack %q", plan.ErrInvalidPlan, label, cloned.Pack)
+	}
+	if err := plan.ValidatePlan(cloned); err != nil {
+		return nil, fmt.Errorf("%w: %s: %w", plan.ErrInvalidPlan, label, err)
+	}
+	return cloned, nil
 }
 
 func defaultStepBranch(wave int, id string, scope plan.Scope) string {

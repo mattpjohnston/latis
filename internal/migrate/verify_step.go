@@ -32,6 +32,7 @@ type VerifyStepOptions struct {
 	RepoRoot             string
 	Policy               policy.Policy
 	PlanPath             string
+	LoadedPlan           *plan.Plan // optional pre-decoded plan; avoids re-reading PlanPath (e.g. /dev/stdin)
 	StepID               string
 	BaseRef              string
 	HeadRef              string
@@ -90,7 +91,8 @@ type VerifyStepReport struct {
 	Challenger       *ChallengerResult          `json:"challenger,omitempty"`
 	AgentActions     *receipt.AgentActionsEntry `json:"agent_actions,omitempty"`
 	RetryCommand     string                     `json:"retry_command,omitempty"`
-	ElapsedMS        float64                    `json:"elapsed_ms"`
+	inMemoryPlan     bool
+	ElapsedMS        float64 `json:"elapsed_ms"`
 }
 
 // RunVerifyStep verifies base..head inside repoRoot using the exact immutable-object
@@ -171,12 +173,13 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 	hasStep := false
 	var loadedPlan *plan.Plan
 	var deferredLiveStepLookup bool
-	if opts.PlanPath != "" {
+	if opts.LoadedPlan != nil || opts.PlanPath != "" {
 		migOpts := Options{
 			RepoRoot:   opts.RepoRoot,
 			Policy:     opts.Policy,
 			BaseBranch: baseRef,
 			PlanPath:   opts.PlanPath,
+			LoadedPlan: opts.LoadedPlan,
 		}
 		if migOpts.BaseBranch == "" {
 			migOpts.BaseBranch = "main"
@@ -203,7 +206,7 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 			step = remPlan.Steps[0]
 			hasStep = true
 		default:
-			return nil, fmt.Errorf("--plan %s contains %d steps; pass --step <id>", opts.PlanPath, len(remPlan.Steps))
+			return nil, fmt.Errorf("--plan %s contains %d steps; pass --step <id>", planSourceLabel(opts.PlanPath), len(remPlan.Steps))
 		}
 		if baseRef == "" && strings.TrimSpace(step.BaseBranch) != "" {
 			baseRef = step.BaseBranch
@@ -441,12 +444,16 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 	}
 
 	if opts.NoExec && hasCheckWithReason(checks, model.ReasonExecDisabled) {
-		retry := opts
-		retry.BaseRef, retry.HeadRef = baseRef, headRef
-		if hasStep {
-			retry.StepID = step.ID
+		if opts.LoadedPlan != nil && opts.PlanPath == "" {
+			rep.inMemoryPlan = true
+		} else {
+			retry := opts
+			retry.BaseRef, retry.HeadRef = baseRef, headRef
+			if hasStep {
+				retry.StepID = step.ID
+			}
+			rep.RetryCommand = verifyStepRetryCommand(retry, hasStep)
 		}
-		rep.RetryCommand = verifyStepRetryCommand(retry, hasStep)
 	}
 
 	if opts.ReceiptPath != "" {
@@ -824,18 +831,22 @@ func RenderVerifyStepMarkdown(r *VerifyStepReport) string {
 			b.WriteString("\nNext: review the repaired `.latis/agent-policy.json` with a human reviewer and merge manually (automatic non-expansion proof requires a valid base policy).\n")
 		}
 		if r.ExecutionMode == "passive" && hasCheckWithReason(r.Checks, model.ReasonExecDisabled) {
-			retryCmd := r.RetryCommand
-			if retryCmd == "" {
-				retryCmd = verifyStepRetryCommand(VerifyStepOptions{
-					RepoRoot:    r.Repo,
-					Policy:      policy.Policy{Profile: policy.ProfileName(r.Policy), Pack: r.Pack},
-					StepID:      r.StepID,
-					BaseRef:     r.BaseRef,
-					HeadRef:     r.HeadRef,
-					ReceiptPath: r.ReceiptPath,
-				}, r.StepID != "" && r.StepID != adHocStepID)
+			if r.RetryCommand == "" && r.inMemoryPlan {
+				b.WriteString("\nNext: review the pending checks above or re-run without `--no-exec` in an authorized environment with the original plan file.\n")
+			} else {
+				retryCmd := r.RetryCommand
+				if retryCmd == "" {
+					retryCmd = verifyStepRetryCommand(VerifyStepOptions{
+						RepoRoot:    r.Repo,
+						Policy:      policy.Policy{Profile: policy.ProfileName(r.Policy), Pack: r.Pack},
+						StepID:      r.StepID,
+						BaseRef:     r.BaseRef,
+						HeadRef:     r.HeadRef,
+						ReceiptPath: r.ReceiptPath,
+					}, r.StepID != "" && r.StepID != adHocStepID)
+				}
+				fmt.Fprintf(&b, "\nNext: review the pending checks above or re-run without `--no-exec` in an authorized environment to execute them: %s\n", safeVerifySpan(retryCmd))
 			}
-			fmt.Fprintf(&b, "\nNext: review the pending checks above or re-run without `--no-exec` in an authorized environment to execute them: %s\n", safeVerifySpan(retryCmd))
 		}
 	}
 	if r.ReceiptPath != "" && r.ReceiptID != "" {

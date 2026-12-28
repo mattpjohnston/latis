@@ -117,23 +117,19 @@ func isGitRefError(err error) bool {
 	}, func(prefix string) bool { return strings.HasPrefix(msg, prefix) })
 }
 
-// checkPlanFile validates a --plan file before any step runs and returns a warning when the
-// plan was built from a different revision. Unreadable or malformed files are left to the
-// plan loader, which owns those errors.
-func checkPlanFile(ctx context.Context, repo, planPath string) (warning string, err error) {
+// loadCheckedPlanFile reads, decodes, and structurally validates a --plan file once so callers
+// can pass the decoded plan down without re-reading non-seekable paths such as /dev/stdin.
+func loadCheckedPlanFile(ctx context.Context, repo, planPath string) (loaded *plan.Plan, warning string, err error) {
 	if planPath == "" {
-		return "", nil
+		return nil, "", nil
 	}
-	loaded, loadErr := plan.LoadFile(planPath)
-	if loadErr != nil {
-		if errors.Is(loadErr, plan.ErrInvalidPlan) {
-			return "", loadErr
-		}
-		return "", nil //nolint:nilerr // 2026-12-27: the plan loader reports read/JSON errors with its own exit code
+	loaded, err = plan.LoadFile(planPath)
+	if err != nil {
+		return nil, "", err
 	}
 	head := repoHeadSHA(ctx, repo)
 	if loaded.CommitSHA != "" && head != "" && loaded.CommitSHA != head {
-		return fmt.Sprintf("warning: --plan %s was built at commit %s, but the repository HEAD is %s", planPath, model.SanitizeDisplayText(loaded.CommitSHA), head), nil
+		warning = fmt.Sprintf("warning: --plan %s was built at commit %s, but the repository HEAD is %s", planPath, model.SanitizeDisplayText(loaded.CommitSHA), head)
 	}
-	return "", nil
+	return loaded, warning, nil
 }

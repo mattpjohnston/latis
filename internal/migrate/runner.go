@@ -41,7 +41,7 @@ func ResolveRunner(opts Options) (AgentRunner, error) {
 		return NewCommandRunner(opts.AgentCmd), nil
 	}
 
-	if err := validateAgentName(opts.Agent); err != nil {
+	if err := ValidateAgentName(opts.Agent); err != nil {
 		return nil, err
 	}
 	agent := strings.ToLower(strings.TrimSpace(opts.Agent))
@@ -75,9 +75,9 @@ func ResolveRunner(opts Options) (AgentRunner, error) {
 	}
 }
 
-// validateAgentName rejects unknown --agent values without probing PATH or credentials, so a
-// dry run reports a mistyped name on machines that have no agent installed.
-func validateAgentName(raw string) error {
+// ValidateAgentName rejects unknown --agent values without probing PATH or credentials, so
+// dry runs and preflight checks report a mistyped name on machines with no agent installed.
+func ValidateAgentName(raw string) error {
 	valid := append(slices.Clone(CanonicalCLIAdapters), "auto", "byok", "openai", "anthropic")
 	name := strings.ToLower(strings.TrimSpace(raw))
 	if name == "" || slices.Contains(valid, name) {
