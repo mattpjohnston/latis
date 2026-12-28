@@ -35,6 +35,8 @@ var (
 	ErrLeaseConflict = errors.New("lease conflict")
 	// ErrBudgetExceeded indicates committed usage plus active lease reservations would exceed a fleet budget limit.
 	ErrBudgetExceeded = errors.New("budget exceeded")
+	// ErrInvalidLeaseRequest indicates malformed lease request arguments or identifiers.
+	ErrInvalidLeaseRequest = errors.New("invalid lease request")
 )
 
 // ClaimRequest configures claiming an exclusive fenced task lease in the fleet checkpoint.
@@ -95,15 +97,15 @@ type ReleaseRequest struct {
 
 func validateLeaseStepID(stepID string) error {
 	if strings.TrimSpace(stepID) != stepID || stepID == "" {
-		return fmt.Errorf("lease step_id %q must be non-empty and trimmed", stepID)
+		return fmt.Errorf("%w: lease step_id %q must be non-empty and trimmed", ErrInvalidLeaseRequest, stepID)
 	}
 	if strings.ContainsRune(stepID, '/') {
-		return fmt.Errorf("lease step_id %q must not contain '/'", stepID)
+		return fmt.Errorf("%w: lease step_id %q must not contain '/'", ErrInvalidLeaseRequest, stepID)
 	}
 	for i := 0; i < len(stepID); i++ {
 		c := stepID[i]
 		if c <= 0x20 || c == 0x7f {
-			return fmt.Errorf("lease step_id %q contains disallowed control or whitespace character", stepID)
+			return fmt.Errorf("%w: lease step_id %q contains disallowed control or whitespace character", ErrInvalidLeaseRequest, stepID)
 		}
 	}
 	return nil
@@ -111,12 +113,12 @@ func validateLeaseStepID(stepID string) error {
 
 func validateLeaseOwnerID(ownerID string) error {
 	if strings.TrimSpace(ownerID) != ownerID || ownerID == "" {
-		return fmt.Errorf("lease owner_id %q must be non-empty and trimmed", ownerID)
+		return fmt.Errorf("%w: lease owner_id %q must be non-empty and trimmed", ErrInvalidLeaseRequest, ownerID)
 	}
 	for i := 0; i < len(ownerID); i++ {
 		c := ownerID[i]
 		if c <= 0x20 || c == 0x7f {
-			return fmt.Errorf("lease owner_id %q contains disallowed control or whitespace character", ownerID)
+			return fmt.Errorf("%w: lease owner_id %q contains disallowed control or whitespace character", ErrInvalidLeaseRequest, ownerID)
 		}
 	}
 	return nil
@@ -124,20 +126,20 @@ func validateLeaseOwnerID(ownerID string) error {
 
 func validateLeaseWorktreePath(wt string) error {
 	if strings.ContainsRune(wt, '\x00') {
-		return fmt.Errorf("lease worktree_path contains NUL byte")
+		return fmt.Errorf("%w: lease worktree_path contains NUL byte", ErrInvalidLeaseRequest)
 	}
 	if strings.TrimSpace(wt) != wt {
-		return fmt.Errorf("lease worktree_path %q must be trimmed", wt)
+		return fmt.Errorf("%w: lease worktree_path %q must be trimmed", ErrInvalidLeaseRequest, wt)
 	}
 	return nil
 }
 
 func validateLeaseTTL(ttl time.Duration) error {
 	if ttl <= 0 {
-		return fmt.Errorf("invalid lease ttl %s (must be > 0)", ttl)
+		return fmt.Errorf("%w: invalid lease ttl %s (must be > 0)", ErrInvalidLeaseRequest, ttl)
 	}
 	if ttl > MaxLeaseTTL {
-		return fmt.Errorf("invalid lease ttl %s (must be <= %s)", ttl, MaxLeaseTTL)
+		return fmt.Errorf("%w: invalid lease ttl %s (must be <= %s)", ErrInvalidLeaseRequest, ttl, MaxLeaseTTL)
 	}
 	return nil
 }
@@ -145,20 +147,20 @@ func validateLeaseTTL(ttl time.Duration) error {
 func resolveLeaseTaskID(taskID, repoID, stepID string) (string, error) {
 	if repoID != "" || stepID != "" {
 		if err := ValidateRepoID(repoID); err != nil {
-			return "", err
+			return "", fmt.Errorf("%w: %w", ErrInvalidLeaseRequest, err)
 		}
 		if err := validateLeaseStepID(stepID); err != nil {
 			return "", err
 		}
 		want := PRKey(repoID, stepID)
 		if taskID != "" && taskID != want {
-			return "", fmt.Errorf("lease task_id %q must equal %q", taskID, want)
+			return "", fmt.Errorf("%w: lease task_id %q must equal %q", ErrInvalidLeaseRequest, taskID, want)
 		}
 		return want, nil
 	}
 	trimmed := strings.TrimSpace(taskID)
 	if trimmed == "" || trimmed != taskID {
-		return "", fmt.Errorf("lease task_id (or repo_id + step_id) is required")
+		return "", fmt.Errorf("%w: lease task_id (or repo_id + step_id) is required", ErrInvalidLeaseRequest)
 	}
 	return trimmed, nil
 }
@@ -325,6 +327,59 @@ func (c *Checkpoint) ActiveLeases(now time.Time) []TaskLease {
 	return out
 }
 
+func validateClaimRequest(req ClaimRequest) error {
+	if err := ValidateRepoID(req.RepoID); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidLeaseRequest, err)
+	}
+	if err := validateLeaseStepID(req.StepID); err != nil {
+		return err
+	}
+	if err := validateLeaseOwnerID(req.OwnerID); err != nil {
+		return err
+	}
+	if err := validateLeaseTTL(req.TTL); err != nil {
+		return err
+	}
+	if err := validateLeaseWorktreePath(req.WorktreePath); err != nil {
+		return err
+	}
+	if req.ReservedRepos < 0 || req.ReservedSteps < 0 || req.ReservedPRs < 0 {
+		return fmt.Errorf("%w: lease reservations must be >= 0", ErrInvalidLeaseRequest)
+	}
+	return nil
+}
+
+func validateRenewRequest(req RenewRequest) (string, error) {
+	if err := validateLeaseOwnerID(req.OwnerID); err != nil {
+		return "", err
+	}
+	if err := validateLeaseTTL(req.TTL); err != nil {
+		return "", err
+	}
+	return resolveLeaseTaskID(req.TaskID, req.RepoID, req.StepID)
+}
+
+func validateReconcileRequest(req ReconcileRequest) (string, error) {
+	if err := validateLeaseOwnerID(req.OwnerID); err != nil {
+		return "", err
+	}
+	taskID, err := resolveLeaseTaskID(req.TaskID, req.RepoID, req.StepID)
+	if err != nil {
+		return "", err
+	}
+	if !req.UseReserved && (req.ReposUsed < 0 || req.StepsUsed < 0 || req.PRsUsed < 0) {
+		return "", fmt.Errorf("%w: committed usage counters must be >= 0", ErrInvalidLeaseRequest)
+	}
+	return taskID, nil
+}
+
+func validateReleaseRequest(req ReleaseRequest) (string, error) {
+	if err := validateLeaseOwnerID(req.OwnerID); err != nil {
+		return "", err
+	}
+	return resolveLeaseTaskID(req.TaskID, req.RepoID, req.StepID)
+}
+
 // ClaimTask validates exclusivity (including repo-wide "repo" leases vs step leases)
 // and shared budget capacity (including CountActiveBudgetPRs and overflow checks even
 // on unlimited dimensions), allocates a strictly monotonic FencingToken, and stores
@@ -334,23 +389,8 @@ func (c *Checkpoint) ClaimTask(req ClaimRequest, now time.Time) (TaskLease, erro
 	if c == nil {
 		return TaskLease{}, errors.New("cannot claim task on nil fleet checkpoint")
 	}
-	if err := ValidateRepoID(req.RepoID); err != nil {
+	if err := validateClaimRequest(req); err != nil {
 		return TaskLease{}, err
-	}
-	if err := validateLeaseStepID(req.StepID); err != nil {
-		return TaskLease{}, err
-	}
-	if err := validateLeaseOwnerID(req.OwnerID); err != nil {
-		return TaskLease{}, err
-	}
-	if err := validateLeaseTTL(req.TTL); err != nil {
-		return TaskLease{}, err
-	}
-	if err := validateLeaseWorktreePath(req.WorktreePath); err != nil {
-		return TaskLease{}, err
-	}
-	if req.ReservedRepos < 0 || req.ReservedSteps < 0 || req.ReservedPRs < 0 {
-		return TaskLease{}, errors.New("lease reservations must be >= 0")
 	}
 	nowUTC := now.UTC()
 	taskID := PRKey(req.RepoID, req.StepID)
@@ -418,13 +458,7 @@ func (c *Checkpoint) RenewLease(req RenewRequest, now time.Time) (TaskLease, err
 	if c == nil {
 		return TaskLease{}, errors.New("cannot renew lease on nil fleet checkpoint")
 	}
-	if err := validateLeaseOwnerID(req.OwnerID); err != nil {
-		return TaskLease{}, err
-	}
-	if err := validateLeaseTTL(req.TTL); err != nil {
-		return TaskLease{}, err
-	}
-	taskID, err := resolveLeaseTaskID(req.TaskID, req.RepoID, req.StepID)
+	taskID, err := validateRenewRequest(req)
 	if err != nil {
 		return TaskLease{}, err
 	}
@@ -459,10 +493,7 @@ func (c *Checkpoint) ReconcileTaskResult(req ReconcileRequest, now time.Time) (T
 	if c == nil {
 		return TaskLease{}, errors.New("cannot reconcile task result on nil fleet checkpoint")
 	}
-	if err := validateLeaseOwnerID(req.OwnerID); err != nil {
-		return TaskLease{}, err
-	}
-	taskID, err := resolveLeaseTaskID(req.TaskID, req.RepoID, req.StepID)
+	taskID, err := validateReconcileRequest(req)
 	if err != nil {
 		return TaskLease{}, err
 	}
@@ -480,7 +511,7 @@ func (c *Checkpoint) ReconcileTaskResult(req ReconcileRequest, now time.Time) (T
 		usedPRs = cur.ReservedPRs
 	}
 	if usedRepos < 0 || usedSteps < 0 || usedPRs < 0 {
-		return TaskLease{}, errors.New("committed usage counters must be >= 0")
+		return TaskLease{}, fmt.Errorf("%w: committed usage counters must be >= 0", ErrInvalidLeaseRequest)
 	}
 	// Only active unexpired sibling reservations compete with reconciliation.
 	otherRepos, otherSteps, otherPRs, sumErr := c.sumLeaseReservations(taskID, nowUTC)
@@ -528,10 +559,7 @@ func (c *Checkpoint) ReleaseLease(req ReleaseRequest, now time.Time) (TaskLease,
 	if c == nil {
 		return TaskLease{}, errors.New("cannot release lease on nil fleet checkpoint")
 	}
-	if err := validateLeaseOwnerID(req.OwnerID); err != nil {
-		return TaskLease{}, err
-	}
-	taskID, err := resolveLeaseTaskID(req.TaskID, req.RepoID, req.StepID)
+	taskID, err := validateReleaseRequest(req)
 	if err != nil {
 		return TaskLease{}, err
 	}
@@ -543,6 +571,30 @@ func (c *Checkpoint) ReleaseLease(req ReleaseRequest, now time.Time) (TaskLease,
 	delete(c.Leases, taskID)
 	c.UpdatedAt = nowUTC.Format(time.RFC3339Nano)
 	return cur, nil
+}
+
+func validateBudgetAgainstReservations(ckpt *Checkpoint, now time.Time) error {
+	if ckpt == nil {
+		return nil
+	}
+	resRepos, resSteps, resPRs, err := ckpt.sumLeaseReservations("", now)
+	if err != nil {
+		return err
+	}
+	if err := checkBoundedSum("max_repos", ckpt.Budget.MaxRepos, ckpt.Usage.ReposMigrated, resRepos, 0); err != nil {
+		return fmt.Errorf("configured fleet budget below active lease reservations: %w", err)
+	}
+	if err := checkBoundedSum("max_steps", ckpt.Budget.MaxSteps, ckpt.Usage.StepsExecuted, resSteps, 0); err != nil {
+		return fmt.Errorf("configured fleet budget below active lease reservations: %w", err)
+	}
+	prBase := ckpt.Usage.PRsOpened
+	if resPRs > 0 {
+		prBase = ckpt.activePRBudgetUsed()
+	}
+	if err := checkBoundedSum("max_open_prs", ckpt.Budget.MaxOpenPRs, prBase, resPRs, 0); err != nil {
+		return fmt.Errorf("configured fleet budget below active lease reservations: %w", err)
+	}
+	return nil
 }
 
 // withLockedCheckpoint acquires the state-dir advisory lock first, then evaluates nowFn()
@@ -589,6 +641,9 @@ func withLockedCheckpoint(ctx context.Context, stateDir string, createIfMissing 
 // The clock function nowFn (default time.Now when nil) is sampled after acquiring the lock.
 // If checkpoint.json does not yet exist, it is initialized cleanly with req.DefaultBudget (if set).
 func ClaimTask(ctx context.Context, stateDir string, req ClaimRequest, nowFn func() time.Time) (TaskLease, error) {
+	if err := validateClaimRequest(req); err != nil {
+		return TaskLease{}, err
+	}
 	var lease TaskLease
 	err := withLockedCheckpoint(ctx, stateDir, true, req.DefaultBudget, nowFn, func(ckpt *Checkpoint, now time.Time) error {
 		var claimErr error
@@ -600,6 +655,9 @@ func ClaimTask(ctx context.Context, stateDir string, req ClaimRequest, nowFn fun
 
 // RenewLease extends an unexpired fenced task lease atomically under the fleet checkpoint lock.
 func RenewLease(ctx context.Context, stateDir string, req RenewRequest, nowFn func() time.Time) (TaskLease, error) {
+	if _, err := validateRenewRequest(req); err != nil {
+		return TaskLease{}, err
+	}
 	var lease TaskLease
 	err := withLockedCheckpoint(ctx, stateDir, false, nil, nowFn, func(ckpt *Checkpoint, now time.Time) error {
 		var renewErr error
@@ -611,6 +669,16 @@ func RenewLease(ctx context.Context, stateDir string, req RenewRequest, nowFn fu
 
 // CompleteTask completes an active fenced task lease atomically under the fleet checkpoint lock.
 func CompleteTask(ctx context.Context, stateDir string, req CompleteRequest, nowFn func() time.Time) (TaskLease, error) {
+	if _, err := validateReconcileRequest(ReconcileRequest{
+		TaskID:       req.TaskID,
+		RepoID:       req.RepoID,
+		StepID:       req.StepID,
+		OwnerID:      req.OwnerID,
+		FencingToken: req.FencingToken,
+		UseReserved:  true,
+	}); err != nil {
+		return TaskLease{}, err
+	}
 	var lease TaskLease
 	err := withLockedCheckpoint(ctx, stateDir, false, nil, nowFn, func(ckpt *Checkpoint, now time.Time) error {
 		var compErr error
@@ -623,6 +691,9 @@ func CompleteTask(ctx context.Context, stateDir string, req CompleteRequest, now
 // ReconcileTaskResult verifies the fencing token, releases reservations, and commits usage
 // atomically under the fleet checkpoint lock.
 func ReconcileTaskResult(ctx context.Context, stateDir string, req ReconcileRequest, nowFn func() time.Time) (TaskLease, error) {
+	if _, err := validateReconcileRequest(req); err != nil {
+		return TaskLease{}, err
+	}
 	var lease TaskLease
 	err := withLockedCheckpoint(ctx, stateDir, false, nil, nowFn, func(ckpt *Checkpoint, now time.Time) error {
 		var recErr error
@@ -634,6 +705,9 @@ func ReconcileTaskResult(ctx context.Context, stateDir string, req ReconcileRequ
 
 // ReleaseLease releases a matching unexpired fenced task lease atomically under the fleet checkpoint lock.
 func ReleaseLease(ctx context.Context, stateDir string, req ReleaseRequest, nowFn func() time.Time) (TaskLease, error) {
+	if _, err := validateReleaseRequest(req); err != nil {
+		return TaskLease{}, err
+	}
 	var lease TaskLease
 	err := withLockedCheckpoint(ctx, stateDir, false, nil, nowFn, func(ckpt *Checkpoint, now time.Time) error {
 		var relErr error

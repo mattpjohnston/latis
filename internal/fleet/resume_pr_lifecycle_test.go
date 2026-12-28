@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -3087,11 +3088,14 @@ echo "https://github.com/example/fleet/pull/1"
 			t.Fatalf("expected pre-push durable PendingCreateSHA=%s after SIGKILL, got %+v", pushedSHA, pr)
 		}
 
-		// Recovery run with a DIFFERENT git commit timestamp produces a new commit SHA and MUST
-		// reconcile origin/pqc/w2-tls-proxy == pushedSHA into OriginCommitSHA, force-with-lease push,
-		// and open PR #1 cleanly!
+		// Recovery runs after the SIGKILLed child worker's 5-minute lease expires so fleet.Run
+		// reaps the crashed lease while preserving PendingCreateSHA, reconciles
+		// origin/pqc/w2-tls-proxy == pushedSHA into OriginCommitSHA, force-with-lease pushes,
+		// and opens PR #1 cleanly.
 		prsFile2, _ := installStatefulGH(t, root)
 		calls := 0
+		recoveryBase := time.Date(2026, 12, 13, 12, 10, 0, 0, time.UTC)
+		var recoveryTick atomic.Int64
 		rep, err := fleet.Run(t.Context(), fleet.Options{
 			RepoPaths:  []string{repo},
 			StateDir:   stateDir,
@@ -3101,7 +3105,7 @@ echo "https://github.com/example/fleet/pull/1"
 			MaxRetries: 1,
 			Runner:     fixAllNginxRunner("post-push-kill-recovery-fixer", &calls, nil),
 			Getenv:     gitDateGetenv("2026-12-15T00:00:00Z"),
-			Now:        fixedClock(2),
+			Now:        func() time.Time { return recoveryBase.Add(time.Duration(recoveryTick.Add(2)) * time.Second) },
 		})
 		if err != nil || rep.HasFailures() || len(readStatefulPRLines(t, prsFile2)) != 1 {
 			t.Fatalf("recovery after push-then-SIGKILL failed: err=%v rep=%+v prs=%v", err, rep, readStatefulPRLines(t, prsFile2))
@@ -3189,7 +3193,11 @@ exit 1
 `, prsFile, prsFile)
 				registerFleetGHHook(t, root, hookScript)
 
+				// Advance clock past the SIGKILLed worker's 5-minute lease TTL so recovery reaps
+				// the crashed lease while keeping the durable PendingCreateSHA reservation.
 				calls := 0
+				recoveryBase := time.Date(2026, 12, 13, 12, 10, 0, 0, time.UTC)
+				var recoveryTick atomic.Int64
 				rep, err := fleet.Run(t.Context(), fleet.Options{
 					RepoPaths:   []string{repoA, repoB},
 					StateDir:    stateDir,
@@ -3200,7 +3208,7 @@ exit 1
 					Budget:      fleet.Budget{MaxOpenPRs: 1},
 					MaxRetries:  1,
 					Runner:      fixAllNginxRunner("recovery-fixer", &calls, nil),
-					Now:         fixedClock(2),
+					Now:         func() time.Time { return recoveryBase.Add(time.Duration(recoveryTick.Add(2)) * time.Second) },
 				})
 				if err != nil || rep.HasFailures() {
 					t.Fatalf("recovery run failed: err=%v rep=%+v", err, rep)

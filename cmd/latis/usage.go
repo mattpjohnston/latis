@@ -45,6 +45,7 @@ var (
 		{"latis fleet verify-rollout [flags]", "Re-probe awaiting-rollout repos with fail-closed freshness and finding checks"},
 		{"latis fleet claim [flags]", "Acquire a fenced task lease with budget reservation"},
 		{"latis fleet renew [flags]", "Extend an active fenced task lease"},
+		{"latis fleet complete [flags]", "Complete an active fenced task lease and commit usage"},
 		{"latis fleet release [flags]", "Release an active fenced task lease"},
 	}
 	auditCommands = []commandHelp{
@@ -97,7 +98,7 @@ var (
 		"mcp":         true,
 	}
 	twoLevelHelpCommands = map[string]map[string]bool{
-		"fleet":    {"run": true, "status": true, "prs": true, "verify-rollout": true, "claim": true, "renew": true, "release": true},
+		"fleet":    {"run": true, "status": true, "prs": true, "verify-rollout": true, "claim": true, "renew": true, "complete": true, "release": true},
 		"audit":    {"status": true, "set": true},
 		"feedback": {"set": true},
 		"receipt":  {"verify": true},

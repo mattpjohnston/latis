@@ -257,12 +257,16 @@ module FleetConcurrency {
     runtimeVerified' = runtimeVerified,
   }
 
-  // Deployment-observation ordering: a stale observation (obsTime < commitTime[t])
-  // never transitions task t to runtime_verified; only observations at or after commitTime do.
+  // Deployment-observation ordering: a stale observation (obsTime < commitTime[t]) or a
+  // future observation (obsTime > clock) never transitions task t to runtime_verified.
+  // Wall-clock maxAge expiration, sub-second duration granularity, vantage/HEAD bindings,
+  // and observation digest checks remain outside this logical-clock Quint abstraction
+  // (enforced in internal/fleet/rollout.go and formal/policy_invariants.smt2 Proof 10a).
   action observeDeployment(t: str, obsTime: int): bool = all {
     t.in(TASKS),
     commitTime.get(t) > 0,
     obsTime >= commitTime.get(t),
+    obsTime <= clock,
     observedAt' = observedAt.put(t, obsTime),
     runtimeVerified' = runtimeVerified.union(Set(t)),
     clock' = clock,
@@ -277,21 +281,24 @@ module FleetConcurrency {
     commitTime' = commitTime,
   }
 
+  def tokenChoices: Set[int] =
+    Set(0, 1, 2, 3, 4, nextFencingToken).union(leases.keys().map(k => leases.get(k).token))
+
   action step = any {
     nondet t = TASKS.oneOf()
     nondet w = WORKERS.oneOf()
     claim(t, w, DEFAULT_TTL, 1, 1, 1),
     nondet t = TASKS.oneOf()
     nondet w = WORKERS.oneOf()
-    nondet tok = Set(0, 1, 2, 3, 4).oneOf()
+    nondet tok = tokenChoices.oneOf()
     renew(t, w, tok, DEFAULT_TTL),
     nondet t = TASKS.oneOf()
     nondet w = WORKERS.oneOf()
-    nondet tok = Set(0, 1, 2, 3, 4).oneOf()
+    nondet tok = tokenChoices.oneOf()
     reconcile(t, w, tok, 1, 1, 1),
     nondet t = TASKS.oneOf()
     nondet w = WORKERS.oneOf()
-    nondet tok = Set(0, 1, 2, 3, 4).oneOf()
+    nondet tok = tokenChoices.oneOf()
     release(t, w, tok),
     nondet t = TASKS.oneOf()
     reap(t),
@@ -299,7 +306,7 @@ module FleetConcurrency {
     crashAndRecover(t),
     tick,
     nondet t = TASKS.oneOf()
-    nondet obsTime = Set(0, 1, 2, 3, 4, 5, 6).oneOf()
+    nondet obsTime = 0.to(clock).oneOf()
     observeDeployment(t, obsTime),
   }
 
@@ -342,10 +349,10 @@ module FleetConcurrency {
     usedPRs + reservedPRs <= MAX_PRS,
   }
 
-  // Deployment-observation ordering: stale observations never transition to runtime_verified.
+  // Deployment-observation ordering: stale or future observations never transition to runtime_verified.
   invariant deploymentObservationOrderingInv =
     runtimeVerified.forall(t =>
-      commitTime.get(t) > 0 and observedAt.get(t) >= commitTime.get(t)
+      commitTime.get(t) > 0 and observedAt.get(t) >= commitTime.get(t) and observedAt.get(t) <= clock
     )
 
   // Crash recovery soundness: active leases and high-water marks never regress behind committed tokens.

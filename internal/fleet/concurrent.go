@@ -2,7 +2,12 @@ package fleet
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,6 +22,156 @@ import (
 	"github.com/mattpjohnston/latis/internal/plan"
 	"github.com/mattpjohnston/latis/internal/policy"
 )
+
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
+}
+
+func wrapSyncWriter(w io.Writer) io.Writer {
+	if w == nil {
+		return nil
+	}
+	if _, ok := w.(*syncWriter); ok {
+		return w
+	}
+	return &syncWriter{w: w}
+}
+
+// fleetCheckpointTx coordinates in-process checkpoint access (mu) and short-lived
+// cross-process checkpoint transactions (stateDirLockRelPath), reloading and merging
+// external lease state and non-negative usage deltas before every write.
+// Lock order: stateDirRunLockRelPath -> tx.mu -> stateDirLockRelPath.
+type fleetCheckpointTx struct {
+	mu            sync.Mutex
+	absStateDir   string
+	ckpt          *Checkpoint
+	lastDiskUsage BudgetUsage
+	nowFn         func() time.Time
+}
+
+func addUsageDelta(cur, disk, last int, label string) (int, error) {
+	if disk <= last {
+		return cur, nil
+	}
+	delta := disk - last
+	if cur > math.MaxInt-delta {
+		return 0, fmt.Errorf("%w: %s usage overflow folding external delta", ErrBudgetExceeded, label)
+	}
+	return cur + delta, nil
+}
+
+func (tx *fleetCheckpointTx) syncExternalLeaseStateLocked(disk *Checkpoint) error {
+	if disk == nil {
+		return nil
+	}
+	if disk.Leases == nil {
+		tx.ckpt.Leases = map[string]TaskLease{}
+	} else {
+		leases := make(map[string]TaskLease, len(disk.Leases))
+		for k, v := range disk.Leases {
+			leases[k] = v
+		}
+		tx.ckpt.Leases = leases
+	}
+	if disk.NextFencingToken > tx.ckpt.NextFencingToken {
+		tx.ckpt.NextFencingToken = disk.NextFencingToken
+	}
+	if disk.StandalonePRsOpened > tx.ckpt.StandalonePRsOpened {
+		tx.ckpt.StandalonePRsOpened = disk.StandalonePRsOpened
+	}
+	var err error
+	if tx.ckpt.Usage.ReposMigrated, err = addUsageDelta(tx.ckpt.Usage.ReposMigrated, disk.Usage.ReposMigrated, tx.lastDiskUsage.ReposMigrated, "max_repos"); err != nil {
+		return err
+	}
+	if tx.ckpt.Usage.StepsExecuted, err = addUsageDelta(tx.ckpt.Usage.StepsExecuted, disk.Usage.StepsExecuted, tx.lastDiskUsage.StepsExecuted, "max_steps"); err != nil {
+		return err
+	}
+	if tx.ckpt.Usage.PRsOpened, err = addUsageDelta(tx.ckpt.Usage.PRsOpened, disk.Usage.PRsOpened, tx.lastDiskUsage.PRsOpened, "max_open_prs"); err != nil {
+		return err
+	}
+	if tx.ckpt.Usage.ReposDeferred, err = addUsageDelta(tx.ckpt.Usage.ReposDeferred, disk.Usage.ReposDeferred, tx.lastDiskUsage.ReposDeferred, "repos_deferred"); err != nil {
+		return err
+	}
+	// Advance baseline immediately so an aborted transaction never double-counts absorbed external deltas.
+	tx.lastDiskUsage = disk.Usage
+	return nil
+}
+
+func (tx *fleetCheckpointTx) reloadAndMergeExternalLocked() error {
+	disk, loadErr := LoadCheckpoint(tx.absStateDir)
+	if loadErr != nil {
+		if errors.Is(loadErr, os.ErrNotExist) {
+			return nil
+		}
+		return loadErr
+	}
+	return tx.syncExternalLeaseStateLocked(disk)
+}
+
+func (tx *fleetCheckpointTx) lockAndSync(ctx context.Context) (func(), *Checkpoint, error) {
+	tx.mu.Lock()
+	release, err := acquireStateDirLock(ctx, tx.absStateDir)
+	if err != nil {
+		tx.mu.Unlock()
+		return nil, nil, err
+	}
+	if err := tx.reloadAndMergeExternalLocked(); err != nil {
+		release()
+		tx.mu.Unlock()
+		return nil, nil, err
+	}
+	return func() {
+		release()
+		tx.mu.Unlock()
+	}, tx.ckpt, nil
+}
+
+func (tx *fleetCheckpointTx) saveLocked() error {
+	now := time.Now().UTC()
+	if tx.nowFn != nil {
+		now = tx.nowFn().UTC()
+	}
+	tx.ckpt.ReapExpiredLeases(now)
+	if err := validateBudgetAgainstReservations(tx.ckpt, now); err != nil {
+		return err
+	}
+	if err := tx.ckpt.Save(tx.absStateDir); err != nil {
+		return err
+	}
+	tx.lastDiskUsage = tx.ckpt.Usage
+	return nil
+}
+
+func (tx *fleetCheckpointTx) withLock(ctx context.Context, fn func(*Checkpoint) error) error {
+	unlock, ckpt, err := tx.lockAndSync(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if fn != nil {
+		if err := fn(ckpt); err != nil {
+			return err
+		}
+	}
+	return tx.saveLocked()
+}
+
+func cleanupLockContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+}
+
+func newFleetOwnerPrefix() string {
+	var nonce [4]byte
+	_, _ = rand.Read(nonce[:])
+	return fmt.Sprintf("fleet-pid%d-%s", os.Getpid(), hex.EncodeToString(nonce[:]))
+}
 
 type repoWork struct {
 	target         RepoTarget
@@ -33,9 +188,11 @@ type repoWork struct {
 	priorStalled   bool
 }
 
-// sharedCheckpointSync bridges a concurrent worker's isolated checkpoint back to the
-// shared locked checkpoint for crash-safe pre-create/pre-update PR persistence.
+// sharedCheckpointSync bridges a worker's isolated checkpoint back to the shared
+// fleet checkpoint transaction for crash-safe pre-create/pre-update PR persistence
+// and disk-backed lease validation.
 type sharedCheckpointSync struct {
+	tx            *fleetCheckpointTx
 	mu            *sync.Mutex
 	ckpt          *Checkpoint
 	absStateDir   string
@@ -47,8 +204,27 @@ type sharedCheckpointSync struct {
 	persistedPRs  int
 }
 
+func (s *sharedCheckpointSync) lockAndSync(ctx context.Context) (func(), *Checkpoint, error) {
+	if s.tx != nil {
+		return s.tx.lockAndSync(ctx)
+	}
+	s.mu.Lock()
+	return s.mu.Unlock, s.ckpt, nil
+}
+
+func (s *sharedCheckpointSync) saveLocked(ckpt *Checkpoint) error {
+	if s.tx != nil {
+		return s.tx.saveLocked()
+	}
+	return ckpt.Save(s.absStateDir)
+}
+
 func (s *sharedCheckpointSync) validateLeaseLocked(now time.Time) error {
-	cur, ok := s.ckpt.Leases[s.leaseTaskID]
+	ckpt := s.ckpt
+	if s.tx != nil {
+		ckpt = s.tx.ckpt
+	}
+	cur, ok := ckpt.Leases[s.leaseTaskID]
 	if !ok || cur.OwnerID != s.ownerID || cur.FencingToken != s.fencingToken || cur.isExpiredAt(now.UTC()) {
 		return fmt.Errorf("%w: lease %s is expired or no longer owned by %q (token=%d)",
 			ErrStaleFencingToken, s.leaseTaskID, s.ownerID, s.fencingToken)
@@ -60,27 +236,39 @@ func (s *sharedCheckpointSync) persistedCount() int {
 	if s == nil {
 		return 0
 	}
+	if s.tx != nil {
+		s.tx.mu.Lock()
+		defer s.tx.mu.Unlock()
+		return s.persistedPRs
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.persistedPRs
 }
 
 func (s *sharedCheckpointSync) persistPendingPR(key string, pr TrackedPR, hadPending bool, nowFn func() time.Time) error {
+	return s.persistPendingPRCtx(context.Background(), key, pr, hadPending, nowFn)
+}
+
+func (s *sharedCheckpointSync) persistPendingPRCtx(ctx context.Context, key string, pr TrackedPR, hadPending bool, nowFn func() time.Time) error {
 	if s == nil {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, ckpt, lockErr := s.lockAndSync(ctx)
+	if lockErr != nil {
+		return lockErr
+	}
+	defer unlock()
 
 	nowUTC := nowFn().UTC()
 	if err := s.validateLeaseLocked(nowUTC); err != nil {
 		return err
 	}
 
-	prev, existed := s.ckpt.PRs[key]
-	prevUpdatedAt := s.ckpt.UpdatedAt
-	prevPRsOpened := s.ckpt.Usage.PRsOpened
-	lease, hasLease := s.ckpt.Leases[s.leaseTaskID]
+	prev, existed := ckpt.PRs[key]
+	prevUpdatedAt := ckpt.UpdatedAt
+	prevPRsOpened := ckpt.Usage.PRsOpened
+	lease, hasLease := ckpt.Leases[s.leaseTaskID]
 	prevLease := lease
 	decrementedLeasePR := false
 	incrementedPRsOpened := false
@@ -89,35 +277,35 @@ func (s *sharedCheckpointSync) persistPendingPR(key string, pr TrackedPR, hadPen
 	if !hadPending {
 		if hasLease && lease.ReservedPRs > 0 {
 			lease.ReservedPRs--
-			s.ckpt.Leases[s.leaseTaskID] = lease
+			ckpt.Leases[s.leaseTaskID] = lease
 			decrementedLeasePR = true
-		} else if s.ckpt.Budget.MaxOpenPRs > 0 {
-			_, _, otherResPRs, sumErr := s.ckpt.sumLeaseReservations(s.leaseTaskID, nowUTC)
+		} else if ckpt.Budget.MaxOpenPRs > 0 {
+			_, _, otherResPRs, sumErr := ckpt.sumLeaseReservations(s.leaseTaskID, nowUTC)
 			if sumErr != nil {
 				return sumErr
 			}
-			if err := checkBoundedSum("max_open_prs", s.ckpt.Budget.MaxOpenPRs, s.ckpt.activePRBudgetUsed(), otherResPRs, 1); err != nil {
+			if err := checkBoundedSum("max_open_prs", ckpt.Budget.MaxOpenPRs, ckpt.activePRBudgetUsed(), otherResPRs, 1); err != nil {
 				return err
 			}
 		}
-		s.ckpt.Usage.PRsOpened++
+		ckpt.Usage.PRsOpened++
 		incrementedPRsOpened = true
 	}
-	s.ckpt.PRs[key] = sharedPR
-	s.ckpt.UpdatedAt = nowUTC.Format(time.RFC3339)
-	if err := s.ckpt.Save(s.absStateDir); err != nil {
+	ckpt.PRs[key] = sharedPR
+	ckpt.UpdatedAt = nowUTC.Format(time.RFC3339)
+	if err := s.saveLocked(ckpt); err != nil {
 		if existed {
-			s.ckpt.PRs[key] = prev
+			ckpt.PRs[key] = prev
 		} else {
-			delete(s.ckpt.PRs, key)
+			delete(ckpt.PRs, key)
 		}
 		if decrementedLeasePR {
-			s.ckpt.Leases[s.leaseTaskID] = prevLease
+			ckpt.Leases[s.leaseTaskID] = prevLease
 		}
 		if incrementedPRsOpened {
-			s.ckpt.Usage.PRsOpened = prevPRsOpened
+			ckpt.Usage.PRsOpened = prevPRsOpened
 		}
-		s.ckpt.UpdatedAt = prevUpdatedAt
+		ckpt.UpdatedAt = prevUpdatedAt
 		return err
 	}
 	if incrementedPRsOpened {
@@ -127,19 +315,26 @@ func (s *sharedCheckpointSync) persistPendingPR(key string, pr TrackedPR, hadPen
 }
 
 func (s *sharedCheckpointSync) persistPendingUpdate(key, targetSHA string, workerPR TrackedPR, hasWorkerPR bool, nowFn func() time.Time) error {
+	return s.persistPendingUpdateCtx(context.Background(), key, targetSHA, workerPR, hasWorkerPR, nowFn)
+}
+
+func (s *sharedCheckpointSync) persistPendingUpdateCtx(ctx context.Context, key, targetSHA string, workerPR TrackedPR, hasWorkerPR bool, nowFn func() time.Time) error {
 	if s == nil || strings.TrimSpace(targetSHA) == "" {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, ckpt, lockErr := s.lockAndSync(ctx)
+	if lockErr != nil {
+		return lockErr
+	}
+	defer unlock()
 
 	nowUTC := nowFn().UTC()
 	if err := s.validateLeaseLocked(nowUTC); err != nil {
 		return err
 	}
 
-	prev, existed := s.ckpt.PRs[key]
-	prevUpdatedAt := s.ckpt.UpdatedAt
+	prev, existed := ckpt.PRs[key]
+	prevUpdatedAt := ckpt.UpdatedAt
 	var next TrackedPR
 	switch {
 	case existed:
@@ -151,15 +346,15 @@ func (s *sharedCheckpointSync) persistPendingUpdate(key, targetSHA string, worke
 	}
 	next.PendingUpdateSHA = strings.TrimSpace(targetSHA)
 	next.UpdatedAt = nowUTC.Format(time.RFC3339)
-	s.ckpt.PRs[key] = next
-	s.ckpt.UpdatedAt = next.UpdatedAt
-	if err := s.ckpt.Save(s.absStateDir); err != nil {
+	ckpt.PRs[key] = next
+	ckpt.UpdatedAt = next.UpdatedAt
+	if err := s.saveLocked(ckpt); err != nil {
 		if existed {
-			s.ckpt.PRs[key] = prev
+			ckpt.PRs[key] = prev
 		} else {
-			delete(s.ckpt.PRs, key)
+			delete(ckpt.PRs, key)
 		}
-		s.ckpt.UpdatedAt = prevUpdatedAt
+		ckpt.UpdatedAt = prevUpdatedAt
 		return err
 	}
 	return nil
@@ -169,21 +364,56 @@ func (s *sharedCheckpointSync) recordPushedOriginSHA(key, pushedSHA string, nowF
 	if s == nil || strings.TrimSpace(pushedSHA) == "" {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	ctx, cancel := cleanupLockContext(context.Background())
+	defer cancel()
+	unlock, ckpt, lockErr := s.lockAndSync(ctx)
+	if lockErr != nil {
+		return
+	}
+	defer unlock()
 	nowUTC := nowFn().UTC()
 	if err := s.validateLeaseLocked(nowUTC); err != nil {
 		return
 	}
-	cur, ok := s.ckpt.PRs[key]
+	cur, ok := ckpt.PRs[key]
 	if !ok || cur.PendingCreateSHA == "" {
 		return
 	}
 	cur.OriginCommitSHA = strings.TrimSpace(pushedSHA)
 	cur.UpdatedAt = nowUTC.Format(time.RFC3339)
-	s.ckpt.PRs[key] = cur
-	s.ckpt.UpdatedAt = cur.UpdatedAt
-	_ = s.ckpt.Save(s.absStateDir)
+	ckpt.PRs[key] = cur
+	ckpt.UpdatedAt = cur.UpdatedAt
+	_ = s.saveLocked(ckpt)
+}
+
+func (s *sharedCheckpointSync) syncPRStatusCtx(ctx context.Context, key string, pr TrackedPR, nowFn func() time.Time) error {
+	if s == nil {
+		return nil
+	}
+	unlock, ckpt, lockErr := s.lockAndSync(ctx)
+	if lockErr != nil {
+		return lockErr
+	}
+	defer unlock()
+	nowUTC := nowFn().UTC()
+	if err := s.validateLeaseLocked(nowUTC); err != nil {
+		return err
+	}
+	prev, existed := ckpt.PRs[key]
+	prevUpdatedAt := ckpt.UpdatedAt
+	sharedPR := cloneTrackedPRWithPathMatch(pr, s.worktreePath, s.canonicalPath)
+	ckpt.PRs[key] = sharedPR
+	ckpt.UpdatedAt = nowUTC.Format(time.RFC3339)
+	if err := s.saveLocked(ckpt); err != nil {
+		if existed {
+			ckpt.PRs[key] = prev
+		} else {
+			delete(ckpt.PRs, key)
+		}
+		ckpt.UpdatedAt = prevUpdatedAt
+		return err
+	}
+	return nil
 }
 
 func cloneTrackedPRWithPathMatch(pr TrackedPR, matchPath, replacePath string) TrackedPR {
@@ -288,25 +518,25 @@ func removeOwnedWorktreeAdminEntry(ctx context.Context, repoRoot, wtDir string) 
 	}
 }
 
-func applyRepoMigrationOutcome(
+func applyRepoMigrationOutcomeLocked(
 	ckpt *Checkpoint,
-	absStateDir string,
 	w repoWork,
 	priorRepos map[string]RepoCheckpoint,
 	dryRun bool,
+	absStateDir string,
 	migSum *MigrateSummary,
 	finalStatus RepoStatus,
 	ranStep bool,
 	detailMsg string,
 	migErr error,
 	nowFn func() time.Time,
-) error {
+) {
 	rc := ckpt.Repos[w.target.ID]
 	if w.priorStalled && !ranStep && migErr == nil && finalStatus == RepoBudgetDeferred {
 		rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 		ckpt.Repos[w.target.ID] = rc
 		ckpt.UpdatedAt = rc.UpdatedAt
-		return ckpt.Save(absStateDir)
+		return
 	}
 	if migSum != nil {
 		rc.Migrate = migSum
@@ -362,6 +592,22 @@ func applyRepoMigrationOutcome(
 	rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 	ckpt.Repos[w.target.ID] = rc
 	ckpt.UpdatedAt = rc.UpdatedAt
+}
+
+func applyRepoMigrationOutcome(
+	ckpt *Checkpoint,
+	absStateDir string,
+	w repoWork,
+	priorRepos map[string]RepoCheckpoint,
+	dryRun bool,
+	migSum *MigrateSummary,
+	finalStatus RepoStatus,
+	ranStep bool,
+	detailMsg string,
+	migErr error,
+	nowFn func() time.Time,
+) error {
+	applyRepoMigrationOutcomeLocked(ckpt, w, priorRepos, dryRun, absStateDir, migSum, finalStatus, ranStep, detailMsg, migErr, nowFn)
 	return ckpt.Save(absStateDir)
 }
 
@@ -400,23 +646,24 @@ func runConcurrentMigrations(
 	ctx context.Context,
 	opts Options,
 	emitter *migrate.EventEmitter,
-	absStateDir string,
-	ckpt *Checkpoint,
+	tx *fleetCheckpointTx,
 	candidates []repoWork,
 	priorRepos map[string]RepoCheckpoint,
 	resumed bool,
 	concurrency int,
+	useWorktree bool,
 	nowFn func() time.Time,
 ) error {
+	opts.Progress = wrapSyncWriter(opts.Progress)
+	absStateDir := tx.absStateDir
 	var (
-		ckptMu      sync.Mutex
 		errMu       sync.Mutex
 		firstErr    error
 		pathMuMap   = map[string]*sync.Mutex{}
 		wg          sync.WaitGroup
 		sem         = make(chan struct{}, concurrency)
 		liveLeases  = map[string]TaskLease{}
-		ownerPrefix = fmt.Sprintf("fleet-pid%d", os.Getpid())
+		ownerPrefix = newFleetOwnerPrefix()
 	)
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
@@ -434,8 +681,15 @@ func runConcurrentMigrations(
 
 	defer func() {
 		// Safety net: release any lease that was claimed but neither reconciled nor released.
-		ckptMu.Lock()
-		if len(liveLeases) > 0 {
+		tx.mu.Lock()
+		hasLive := len(liveLeases) > 0
+		tx.mu.Unlock()
+		if !hasLive {
+			return
+		}
+		relCtx, cancelRel := cleanupLockContext(ctx)
+		defer cancelRel()
+		_ = tx.withLock(relCtx, func(ckpt *Checkpoint) error {
 			now := nowFn()
 			for id, lease := range liveLeases {
 				_, _ = ckpt.ReleaseLease(ReleaseRequest{
@@ -445,15 +699,14 @@ func runConcurrentMigrations(
 				}, now)
 				delete(liveLeases, id)
 			}
-			_ = ckpt.Save(absStateDir)
-		}
-		ckptMu.Unlock()
+			return nil
+		})
 	}()
 
 	getPathMu := func(repoPath string) *sync.Mutex {
 		clean := filepath.Clean(repoPath)
-		ckptMu.Lock()
-		defer ckptMu.Unlock()
+		tx.mu.Lock()
+		defer tx.mu.Unlock()
 		mu, ok := pathMuMap[clean]
 		if !ok {
 			mu = &sync.Mutex{}
@@ -470,20 +723,20 @@ dispatchLoop:
 			break dispatchLoop
 		}
 		if len(w.repoSteps) == 0 {
-			ckptMu.Lock()
-			rc := ckpt.Repos[w.target.ID]
-			if w.rolloutPending {
-				rc.Status = RepoAwaitingRollout
-			} else {
-				rc.Status = RepoCompleted
-				rc.Error = ""
-			}
-			rc.StalledHeadSHA = ""
-			rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
-			ckpt.Repos[w.target.ID] = rc
-			ckpt.UpdatedAt = rc.UpdatedAt
-			saveErr := ckpt.Save(absStateDir)
-			ckptMu.Unlock()
+			saveErr := tx.withLock(runCtx, func(ckpt *Checkpoint) error {
+				rc := ckpt.Repos[w.target.ID]
+				if w.rolloutPending {
+					rc.Status = RepoAwaitingRollout
+				} else {
+					rc.Status = RepoCompleted
+					rc.Error = ""
+				}
+				rc.StalledHeadSHA = ""
+				rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
+				ckpt.Repos[w.target.ID] = rc
+				ckpt.UpdatedAt = rc.UpdatedAt
+				return nil
+			})
 			if saveErr != nil {
 				recordErr(saveErr)
 				cancelRun()
@@ -503,14 +756,15 @@ dispatchLoop:
 		}
 
 		// Validate the original checkout before reserving a lease or creating a detached worktree.
-		if !opts.DryRun {
+		if useWorktree {
 			if rootErr := gitutil.VerifyWorktreeRoot(runCtx, w.target.Path); rootErr != nil {
-				ckptMu.Lock()
-				saveErr := applyRepoMigrationOutcome(
-					ckpt, absStateDir, w, priorRepos, opts.DryRun,
-					nil, RepoFailed, false, "", fmt.Errorf("cannot migrate %s: %w", w.target.ID, rootErr), nowFn,
-				)
-				ckptMu.Unlock()
+				saveErr := tx.withLock(runCtx, func(ckpt *Checkpoint) error {
+					applyRepoMigrationOutcomeLocked(
+						ckpt, w, priorRepos, opts.DryRun, absStateDir,
+						nil, RepoFailed, false, "", fmt.Errorf("cannot migrate %s: %w", w.target.ID, rootErr), nowFn,
+					)
+					return nil
+				})
 				<-sem
 				if saveErr != nil {
 					recordErr(saveErr)
@@ -529,12 +783,13 @@ dispatchLoop:
 				if !ok {
 					msg = "cannot verify clean working tree before concurrent migration"
 				}
-				ckptMu.Lock()
-				saveErr := applyRepoMigrationOutcome(
-					ckpt, absStateDir, w, priorRepos, opts.DryRun,
-					nil, RepoFailed, false, "", fmt.Errorf("cannot migrate %s: %s", w.target.ID, msg), nowFn,
-				)
-				ckptMu.Unlock()
+				saveErr := tx.withLock(runCtx, func(ckpt *Checkpoint) error {
+					applyRepoMigrationOutcomeLocked(
+						ckpt, w, priorRepos, opts.DryRun, absStateDir,
+						nil, RepoFailed, false, "", fmt.Errorf("cannot migrate %s: %s", w.target.ID, msg), nowFn,
+					)
+					return nil
+				})
 				<-sem
 				if saveErr != nil {
 					recordErr(saveErr)
@@ -558,12 +813,35 @@ dispatchLoop:
 		}
 		ownerID := fmt.Sprintf("%s-w%d-%s", ownerPrefix, i, w.target.ID)
 
-		ckptMu.Lock()
+		var (
+			deferredMsg string
+			deferred    bool
+			lease       TaskLease
+			snapshotPRs map[string]TrackedPR
+			baseRepo    RepoCheckpoint
+			ckptMeta    struct {
+				version        string
+				fleetName      string
+				policy         string
+				pack           model.PackID
+				migrateEnabled bool
+				dryRun         bool
+				createdAt      string
+				updatedAt      string
+			}
+		)
+		unlock, ckpt, lockErr := tx.lockAndSync(runCtx)
+		if lockErr != nil {
+			<-sem
+			recordErr(lockErr)
+			cancelRun()
+			break dispatchLoop
+		}
 		now := nowFn()
 		ckpt.ReapExpiredLeases(now)
 		// Reject executing a repo when another owner holds an active repo-wide or step lease.
 		if conflict, hasConflict := ckpt.repoHasConflictingLease(w.target.ID, conflictCheckSteps(w.repoSteps, w.pol.EffectivePack()), now); hasConflict {
-			ckptMu.Unlock()
+			unlock()
 			<-sem
 			recordErr(fmt.Errorf("%w: repo %s has active lease %s held by %q until %s (token=%d)",
 				ErrLeaseConflict, w.target.ID, conflict.TaskID, conflict.OwnerID, conflict.ExpiresAt, conflict.FencingToken))
@@ -572,7 +850,7 @@ dispatchLoop:
 		}
 		resRepos, resSteps, resPRs, sumErr := ckpt.sumLeaseReservations("", now)
 		if sumErr != nil {
-			ckptMu.Unlock()
+			unlock()
 			<-sem
 			recordErr(sumErr)
 			cancelRun()
@@ -583,11 +861,12 @@ dispatchLoop:
 		if opts.Budget.MaxRepos > 0 {
 			remRepos := opts.Budget.MaxRepos - (ckpt.Usage.ReposMigrated + resRepos)
 			if remRepos <= 0 {
-				saveErr := applyRepoMigrationOutcome(
-					ckpt, absStateDir, w, priorRepos, opts.DryRun,
+				applyRepoMigrationOutcomeLocked(
+					ckpt, w, priorRepos, opts.DryRun, absStateDir,
 					nil, RepoBudgetDeferred, false, "", nil, nowFn,
 				)
-				ckptMu.Unlock()
+				saveErr := tx.saveLocked()
+				unlock()
 				<-sem
 				logFleetProgress(opts.Progress, "latis fleet: [%s] deferred (max_repos=%d reached)", w.target.ID, opts.Budget.MaxRepos)
 				if saveErr != nil {
@@ -604,11 +883,12 @@ dispatchLoop:
 		if opts.Budget.MaxSteps > 0 {
 			remSteps := opts.Budget.MaxSteps - (ckpt.Usage.StepsExecuted + resSteps)
 			if remSteps <= 0 {
-				saveErr := applyRepoMigrationOutcome(
-					ckpt, absStateDir, w, priorRepos, opts.DryRun,
+				applyRepoMigrationOutcomeLocked(
+					ckpt, w, priorRepos, opts.DryRun, absStateDir,
 					nil, RepoBudgetDeferred, false, "", nil, nowFn,
 				)
-				ckptMu.Unlock()
+				saveErr := tx.saveLocked()
+				unlock()
 				<-sem
 				logFleetProgress(opts.Progress, "latis fleet: [%s] deferred (max_steps=%d reached)", w.target.ID, opts.Budget.MaxSteps)
 				if saveErr != nil {
@@ -639,13 +919,18 @@ dispatchLoop:
 							// Allow in-place updates for already-opened PRs even when max_open_prs is full.
 							wantPRs = 0
 						} else {
-							saveErr := applyRepoMigrationOutcome(
-								ckpt, absStateDir, w, priorRepos, opts.DryRun,
+							deferred = true
+							deferredMsg = fmt.Sprintf("latis fleet: [%s] deferred (max_open_prs=%d reached)", w.target.ID, opts.Budget.MaxOpenPRs)
+							applyRepoMigrationOutcomeLocked(
+								ckpt, w, priorRepos, opts.DryRun, absStateDir,
 								nil, RepoBudgetDeferred, false, "", nil, nowFn,
 							)
-							ckptMu.Unlock()
+							saveErr := tx.saveLocked()
+							unlock()
 							<-sem
-							logFleetProgress(opts.Progress, "latis fleet: [%s] deferred (max_open_prs=%d reached)", w.target.ID, opts.Budget.MaxOpenPRs)
+							if deferred {
+								logFleetProgress(opts.Progress, "%s", deferredMsg)
+							}
 							if saveErr != nil {
 								recordErr(saveErr)
 								cancelRun()
@@ -660,7 +945,8 @@ dispatchLoop:
 			}
 		}
 
-		lease, claimErr := ckpt.ClaimTask(ClaimRequest{
+		var claimErr error
+		lease, claimErr = ckpt.ClaimTask(ClaimRequest{
 			RepoID:        w.target.ID,
 			StepID:        repoWideLeaseStepID,
 			OwnerID:       ownerID,
@@ -671,19 +957,19 @@ dispatchLoop:
 			WorktreePath:  w.target.Path,
 		}, now)
 		if claimErr != nil {
-			ckptMu.Unlock()
+			unlock()
 			<-sem
 			recordErr(claimErr)
 			cancelRun()
 			break dispatchLoop
 		}
-		if saveErr := ckpt.Save(absStateDir); saveErr != nil {
+		if saveErr := tx.saveLocked(); saveErr != nil {
 			_, _ = ckpt.ReleaseLease(ReleaseRequest{
 				TaskID:       lease.TaskID,
 				OwnerID:      lease.OwnerID,
 				FencingToken: lease.FencingToken,
 			}, now)
-			ckptMu.Unlock()
+			unlock()
 			<-sem
 			recordErr(saveErr)
 			cancelRun()
@@ -692,33 +978,22 @@ dispatchLoop:
 		liveLeases[lease.TaskID] = lease
 
 		// Snapshot existing PRs belonging strictly to this repository.
-		snapshotPRs := map[string]TrackedPR{}
+		snapshotPRs = map[string]TrackedPR{}
 		for key, pr := range ckpt.PRs {
 			if pr.RepoID == w.target.ID {
 				snapshotPRs[key] = pr
 			}
 		}
-		baseRepoCkpt := ckpt.Repos[w.target.ID]
-		ckptMeta := struct {
-			version        string
-			fleetName      string
-			policy         string
-			pack           model.PackID
-			migrateEnabled bool
-			dryRun         bool
-			createdAt      string
-			updatedAt      string
-		}{
-			version:        ckpt.Version,
-			fleetName:      ckpt.FleetName,
-			policy:         ckpt.Policy,
-			pack:           ckpt.Pack,
-			migrateEnabled: ckpt.MigrateEnabled,
-			dryRun:         ckpt.DryRun,
-			createdAt:      ckpt.CreatedAt,
-			updatedAt:      ckpt.UpdatedAt,
-		}
-		ckptMu.Unlock()
+		baseRepo = ckpt.Repos[w.target.ID]
+		ckptMeta.version = ckpt.Version
+		ckptMeta.fleetName = ckpt.FleetName
+		ckptMeta.policy = ckpt.Policy
+		ckptMeta.pack = ckpt.Pack
+		ckptMeta.migrateEnabled = ckpt.MigrateEnabled
+		ckptMeta.dryRun = ckpt.DryRun
+		ckptMeta.createdAt = ckpt.CreatedAt
+		ckptMeta.updatedAt = ckpt.UpdatedAt
+		unlock()
 
 		work := w
 		wg.Add(1)
@@ -771,33 +1046,35 @@ dispatchLoop:
 					workerDone = true
 					workerDoneMu.Unlock()
 					stopHeartbeat()
-					ckptMu.Lock()
-					if _, stillHeld := liveLeases[lease.TaskID]; stillHeld {
-						_, _ = ckpt.ReleaseLease(ReleaseRequest{
-							TaskID:       lease.TaskID,
-							OwnerID:      lease.OwnerID,
-							FencingToken: lease.FencingToken,
-						}, nowFn())
-						delete(liveLeases, lease.TaskID)
-					}
-					if migErr != nil {
-						if saveErr := applyRepoMigrationOutcome(
-							ckpt, absStateDir, work, priorRepos, opts.DryRun,
-							nil, RepoFailed, false, "", migErr, nowFn,
-						); saveErr != nil {
-							recordErr(saveErr)
-							cancelRun()
-						} else if opts.FailFast {
-							cancelRun()
+					relCtx, cancelRel := cleanupLockContext(ctx)
+					defer cancelRel()
+					saveErr := tx.withLock(relCtx, func(ckpt *Checkpoint) error {
+						if _, stillHeld := liveLeases[lease.TaskID]; stillHeld {
+							_, _ = ckpt.ReleaseLease(ReleaseRequest{
+								TaskID:       lease.TaskID,
+								OwnerID:      lease.OwnerID,
+								FencingToken: lease.FencingToken,
+							}, nowFn())
+							delete(liveLeases, lease.TaskID)
 						}
-					} else {
-						_ = ckpt.Save(absStateDir)
+						if migErr != nil {
+							applyRepoMigrationOutcomeLocked(
+								ckpt, work, priorRepos, opts.DryRun, absStateDir,
+								nil, RepoFailed, false, "", migErr, nowFn,
+							)
+						}
+						return nil
+					})
+					if saveErr != nil {
+						recordErr(saveErr)
+						cancelRun()
+					} else if migErr != nil && opts.FailFast {
+						cancelRun()
 					}
-					ckptMu.Unlock()
 				} else {
 					stopHeartbeat()
 				}
-				if !opts.DryRun && work.headSHA != "" && tmpRoot != "" {
+				if useWorktree && work.headSHA != "" && tmpRoot != "" {
 					cleanupTempRepoWorktree(work.target.Path, tmpRoot, wtDir)
 				} else if tmpRoot != "" {
 					_ = os.RemoveAll(tmpRoot)
@@ -816,24 +1093,31 @@ dispatchLoop:
 					case <-workerCtx.Done():
 						return
 					case <-ticker.C:
-						ckptMu.Lock()
+						unlockHB, ckptHB, hbLockErr := tx.lockAndSync(workerCtx)
+						if hbLockErr != nil {
+							hbErrMu.Lock()
+							hbErr = hbLockErr
+							hbErrMu.Unlock()
+							cancelWorker()
+							return
+						}
 						workerDoneMu.Lock()
 						done := workerDone
 						workerDoneMu.Unlock()
 						if done {
-							ckptMu.Unlock()
+							unlockHB()
 							return
 						}
-						_, rErr := ckpt.RenewLease(RenewRequest{
+						_, rErr := ckptHB.RenewLease(RenewRequest{
 							TaskID:       lease.TaskID,
 							OwnerID:      lease.OwnerID,
 							FencingToken: lease.FencingToken,
 							TTL:          fleetWorkerLeaseTTL,
 						}, nowFn())
 						if rErr == nil {
-							rErr = ckpt.Save(absStateDir)
+							rErr = tx.saveLocked()
 						}
-						ckptMu.Unlock()
+						unlockHB()
 						if rErr != nil {
 							hbErrMu.Lock()
 							hbErr = rErr
@@ -845,8 +1129,8 @@ dispatchLoop:
 				}
 			}()
 
-			// Create isolated temp worktree and worker state dir.
-			if !opts.DryRun && work.headSHA != "" {
+			// Create isolated temp worktree (when concurrent non-dry-run) and private worker state dir.
+			if useWorktree && work.headSHA != "" {
 				var wtErr error
 				tmpRoot, wtDir, wtErr = createTempRepoWorktree(workerCtx, work.target.Path, work.headSHA)
 				if wtErr != nil {
@@ -856,18 +1140,21 @@ dispatchLoop:
 					workerDone = true
 					workerDoneMu.Unlock()
 					stopHeartbeat()
-					ckptMu.Lock()
-					_, _ = ckpt.ReleaseLease(ReleaseRequest{
-						TaskID:       lease.TaskID,
-						OwnerID:      lease.OwnerID,
-						FencingToken: lease.FencingToken,
-					}, nowFn())
-					delete(liveLeases, lease.TaskID)
-					saveErr := applyRepoMigrationOutcome(
-						ckpt, absStateDir, work, priorRepos, opts.DryRun,
-						nil, RepoFailed, false, "", wtErr, nowFn,
-					)
-					ckptMu.Unlock()
+					relCtx, cancelRel := cleanupLockContext(ctx)
+					saveErr := tx.withLock(relCtx, func(ckpt *Checkpoint) error {
+						_, _ = ckpt.ReleaseLease(ReleaseRequest{
+							TaskID:       lease.TaskID,
+							OwnerID:      lease.OwnerID,
+							FencingToken: lease.FencingToken,
+						}, nowFn())
+						delete(liveLeases, lease.TaskID)
+						applyRepoMigrationOutcomeLocked(
+							ckpt, work, priorRepos, opts.DryRun, absStateDir,
+							nil, RepoFailed, false, "", wtErr, nowFn,
+						)
+						return nil
+					})
+					cancelRel()
 					reconciled = true
 					if saveErr != nil {
 						recordErr(saveErr)
@@ -888,18 +1175,21 @@ dispatchLoop:
 					workerDone = true
 					workerDoneMu.Unlock()
 					stopHeartbeat()
-					ckptMu.Lock()
-					_, _ = ckpt.ReleaseLease(ReleaseRequest{
-						TaskID:       lease.TaskID,
-						OwnerID:      lease.OwnerID,
-						FencingToken: lease.FencingToken,
-					}, nowFn())
-					delete(liveLeases, lease.TaskID)
-					saveErr := applyRepoMigrationOutcome(
-						ckpt, absStateDir, work, priorRepos, opts.DryRun,
-						nil, RepoFailed, false, "", migErr, nowFn,
-					)
-					ckptMu.Unlock()
+					relCtx, cancelRel := cleanupLockContext(ctx)
+					saveErr := tx.withLock(relCtx, func(ckpt *Checkpoint) error {
+						_, _ = ckpt.ReleaseLease(ReleaseRequest{
+							TaskID:       lease.TaskID,
+							OwnerID:      lease.OwnerID,
+							FencingToken: lease.FencingToken,
+						}, nowFn())
+						delete(liveLeases, lease.TaskID)
+						applyRepoMigrationOutcomeLocked(
+							ckpt, work, priorRepos, opts.DryRun, absStateDir,
+							nil, RepoFailed, false, "", migErr, nowFn,
+						)
+						return nil
+					})
+					cancelRel()
 					reconciled = true
 					if saveErr != nil {
 						recordErr(saveErr)
@@ -923,7 +1213,7 @@ dispatchLoop:
 				DryRun:         ckptMeta.dryRun,
 				CreatedAt:      ckptMeta.createdAt,
 				UpdatedAt:      ckptMeta.updatedAt,
-				Repos:          map[string]RepoCheckpoint{work.target.ID: baseRepoCkpt},
+				Repos:          map[string]RepoCheckpoint{work.target.ID: baseRepo},
 				PRs:            map[string]TrackedPR{},
 				Leases:         map[string]TaskLease{},
 			}
@@ -945,8 +1235,9 @@ dispatchLoop:
 			workerCkpt.Budget = workerOpts.Budget
 
 			sharedSync := &sharedCheckpointSync{
-				mu:            &ckptMu,
-				ckpt:          ckpt,
+				tx:            tx,
+				mu:            &tx.mu,
+				ckpt:          tx.ckpt,
 				absStateDir:   absStateDir,
 				leaseTaskID:   lease.TaskID,
 				ownerID:       lease.OwnerID,
@@ -974,11 +1265,20 @@ dispatchLoop:
 				}
 			}
 
-			// Reconcile immediately under ckptMu while the heartbeat stays live until commit
-			// completes, eliminating any expiry window between execution completion and commit.
-			// Validate the fencing token before publishing reportBytes so a stale/expired worker
-			// cannot overwrite shared migration evidence.
-			ckptMu.Lock()
+			// Reconcile immediately under tx.mu + stateDirLockRelPath while the heartbeat stays
+			// live until commit completes, eliminating any expiry window between execution and commit.
+			// Validate the fencing token against freshly reloaded disk state before publishing
+			// reportBytes so a stale/expired/stolen worker cannot overwrite shared migration evidence.
+			recCtx, cancelRec := cleanupLockContext(ctx)
+			unlockRec, ckptRec, recLockErr := tx.lockAndSync(recCtx)
+			if recLockErr != nil {
+				cancelRec()
+				stopHeartbeat()
+				reconciled = true
+				recordErr(recLockErr)
+				cancelRun()
+				return
+			}
 			workerDoneMu.Lock()
 			workerDone = true
 			workerDoneMu.Unlock()
@@ -994,8 +1294,8 @@ dispatchLoop:
 			reconcileNow := nowFn()
 			if valErr := sharedSync.validateLeaseLocked(reconcileNow); valErr != nil {
 				delete(liveLeases, lease.TaskID)
-				_ = ckpt.Save(absStateDir)
-				ckptMu.Unlock()
+				unlockRec()
+				cancelRec()
 				stopHeartbeat()
 				reconciled = true
 				recordErr(fmt.Errorf("reconcile leased result for %s: %w", work.target.ID, valErr))
@@ -1005,14 +1305,15 @@ dispatchLoop:
 
 			if reportBytes != nil && migSum != nil && migSum.ReportPath != "" {
 				if writeErr := writeConfinedArtifact(absStateDir, migSum.ReportPath, reportBytes); writeErr != nil {
-					_, _ = ckpt.ReleaseLease(ReleaseRequest{
+					_, _ = ckptRec.ReleaseLease(ReleaseRequest{
 						TaskID:       lease.TaskID,
 						OwnerID:      lease.OwnerID,
 						FencingToken: lease.FencingToken,
 					}, reconcileNow)
 					delete(liveLeases, lease.TaskID)
-					_ = ckpt.Save(absStateDir)
-					ckptMu.Unlock()
+					_ = tx.saveLocked()
+					unlockRec()
+					cancelRec()
 					stopHeartbeat()
 					reconciled = true
 					recordErr(writeErr)
@@ -1022,7 +1323,7 @@ dispatchLoop:
 			}
 
 			prsToCommit := max(0, workerCkpt.Usage.PRsOpened-sharedSync.persistedPRs)
-			_, recErr := ckpt.ReconcileTaskResult(ReconcileRequest{
+			_, recErr := ckptRec.ReconcileTaskResult(ReconcileRequest{
 				TaskID:                lease.TaskID,
 				OwnerID:               lease.OwnerID,
 				FencingToken:          lease.FencingToken,
@@ -1033,8 +1334,8 @@ dispatchLoop:
 			}, reconcileNow)
 			delete(liveLeases, lease.TaskID)
 			if recErr != nil {
-				_ = ckpt.Save(absStateDir)
-				ckptMu.Unlock()
+				unlockRec()
+				cancelRec()
 				stopHeartbeat()
 				reconciled = true
 				recordErr(fmt.Errorf("reconcile leased result for %s: %w", work.target.ID, recErr))
@@ -1049,13 +1350,15 @@ dispatchLoop:
 			}
 			sort.Strings(prKeys)
 			for _, k := range prKeys {
-				ckpt.PRs[k] = cloneTrackedPRWithPathMatch(workerCkpt.PRs[k], wtDir, work.target.Path)
+				ckptRec.PRs[k] = cloneTrackedPRWithPathMatch(workerCkpt.PRs[k], wtDir, work.target.Path)
 			}
-			saveErr := applyRepoMigrationOutcome(
-				ckpt, absStateDir, work, priorRepos, opts.DryRun,
+			applyRepoMigrationOutcomeLocked(
+				ckptRec, work, priorRepos, opts.DryRun, absStateDir,
 				migSum, finalStatus, ranStep, detailMsg, migErr, nowFn,
 			)
-			ckptMu.Unlock()
+			saveErr := tx.saveLocked()
+			unlockRec()
+			cancelRec()
 			stopHeartbeat()
 			reconciled = true
 

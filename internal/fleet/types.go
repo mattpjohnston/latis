@@ -19,6 +19,13 @@ import (
 // DefaultStateDir is the default directory for resumable fleet checkpoints and artifacts.
 const DefaultStateDir = ".latis-fleet"
 
+const (
+	// stateDirLockRelPath serializes brief atomic checkpoint read-merge-write transactions.
+	stateDirLockRelPath = ".latis-fleet.lock"
+	// stateDirRunLockRelPath serializes long-running fleet orchestrator runs without blocking lease commands.
+	stateDirRunLockRelPath = ".latis-fleet.run.lock"
+)
+
 // CheckpointVersion is the canonical schema version for checkpoint.json.
 const CheckpointVersion = "1"
 
@@ -172,6 +179,7 @@ type RolloutVerification struct {
 	MaxAgeSeconds             int64    `json:"max_age_seconds"`
 	TargetsProbed             int      `json:"targets_probed"`
 	Reachable                 int      `json:"reachable"`
+	InsecureSkipVerify        bool     `json:"insecure_skip_verify,omitempty"`
 	VerifiedSteps             []string `json:"verified_steps,omitempty"`
 	VerifiedObservationDigest string   `json:"verified_observation_digest"`
 }

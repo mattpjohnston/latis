@@ -161,6 +161,7 @@ type Options struct {
 	Progress               io.Writer
 	EventWriter            io.Writer
 	Emitter                *EventEmitter
+	EventRepo              string // optional canonical repo identity emitted in NDJSON events (defaults to RepoRoot)
 	RunID                  string
 	Nested                 bool
 

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import io
+import json
 import sys
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -144,6 +147,36 @@ class JsonComparisonHelpersTest(unittest.TestCase):
         self.assertFalse(verify_latis.json_values_equal(list_a, list_num))
         self.assertTrue(verify_latis.json_values_equal(dict_a, dict_b))
         self.assertFalse(verify_latis.json_values_equal(dict_a, dict_num))
+
+    def test_validate_state_fixtures_rejects_legacy_state_with_relaunch_diagnostic(self) -> None:
+        legacy_state = {
+            "schema": "latis.verify_state/1",
+            "fixtures": {
+                "repo-app": "/tmp/run/scratch/fixtures/repo-app",
+                "repo-waiver": "/tmp/run/scratch/fixtures/repo-waiver",
+                "repo-edge": "/tmp/run/scratch/fixtures/repo-edge",
+                "configs": "/tmp/run/scratch/configs",
+                "fleet_manifest": "/tmp/run/scratch/fleet.json",
+            },
+        }
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+            with self.assertRaises(SystemExit) as ctx:
+                verify_latis.validate_state_fixtures(legacy_state, Path("/tmp/run"))
+        self.assertEqual(ctx.exception.code, 1)
+        payload = json.loads(stdout_buf.getvalue())
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["schema"], "latis.verify_state/1")
+        self.assertEqual(payload["action"], "cleanup_and_relaunch")
+        self.assertIn("repo-live", payload["missing_fixtures"])
+        self.assertIn("cleanup and launch again", payload["error"])
+
+        complete_state = {
+            "schema": "latis.verify_state/1",
+            "fixtures": {key: f"/tmp/run/{key}" for key in verify_latis.REQUIRED_FIXTURE_KEYS},
+        }
+        verify_latis.validate_state_fixtures(complete_state, Path("/tmp/run"))
 
 
 if __name__ == "__main__":

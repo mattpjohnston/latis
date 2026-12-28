@@ -11,35 +11,46 @@ import (
 	"time"
 )
 
-const stateDirLockRelPath = ".latis-fleet.lock"
-
-// acquireStateDirLock acquires an exclusive advisory lock on a confined lockfile
-// inside absStateDir, preventing overlapping fleet runs from racing on checkpoint
-// reads/writes or exceeding cumulative --max-open-prs budgets.
+// acquireStateDirLock acquires an exclusive advisory lock on the short-transaction
+// checkpoint lockfile inside absStateDir.
 func acquireStateDirLock(ctx context.Context, absStateDir string) (func(), error) {
+	return acquireNamedStateDirLock(ctx, absStateDir, stateDirLockRelPath)
+}
+
+// acquireStateDirRunLock acquires an exclusive advisory lock serializing full
+// fleet orchestrator runs (fleet.Run and fleet.VerifyRollout) without blocking
+// external lease commands on stateDirLockRelPath.
+func acquireStateDirRunLock(ctx context.Context, absStateDir string) (func(), error) {
+	return acquireNamedStateDirLock(ctx, absStateDir, stateDirRunLockRelPath)
+}
+
+// acquireNamedStateDirLock acquires an exclusive advisory lock on a confined lockfile
+// inside absStateDir. Callers holding both locks must always acquire stateDirRunLockRelPath
+// before stateDirLockRelPath.
+func acquireNamedStateDirLock(ctx context.Context, absStateDir, relPath string) (func(), error) {
 	root, err := openConfinedRootNoFollow(absStateDir, true)
 	if err != nil {
 		return nil, err
 	}
-	if info, statErr := root.Lstat(stateDirLockRelPath); statErr == nil {
+	if info, statErr := root.Lstat(relPath); statErr == nil {
 		if !info.Mode().IsRegular() {
 			_ = root.Close()
-			return nil, fmt.Errorf("fleet state lock %s must be a regular file (symlinks are not allowed)", stateDirLockRelPath)
+			return nil, fmt.Errorf("fleet state lock %s must be a regular file (symlinks are not allowed)", relPath)
 		}
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		_ = root.Close()
-		return nil, fmt.Errorf("stat fleet state lock: %w", statErr)
+		return nil, fmt.Errorf("stat fleet state lock %s: %w", relPath, statErr)
 	}
 
-	f, err := root.OpenFile(stateDirLockRelPath, os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := root.OpenFile(relPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		_ = root.Close()
-		return nil, fmt.Errorf("open fleet state lock: %w", err)
+		return nil, fmt.Errorf("open fleet state lock %s: %w", relPath, err)
 	}
 	if info, statErr := f.Stat(); statErr != nil || !info.Mode().IsRegular() {
 		_ = f.Close()
 		_ = root.Close()
-		return nil, fmt.Errorf("fleet state lock %s must be a regular file", stateDirLockRelPath)
+		return nil, fmt.Errorf("fleet state lock %s must be a regular file", relPath)
 	}
 
 	for {
@@ -57,7 +68,7 @@ func acquireStateDirLock(ctx context.Context, absStateDir string) (func(), error
 		if !errors.Is(flockErr, syscall.EWOULDBLOCK) && !errors.Is(flockErr, syscall.EAGAIN) {
 			_ = f.Close()
 			_ = root.Close()
-			return nil, fmt.Errorf("lock fleet state dir %s: %w", absStateDir, flockErr)
+			return nil, fmt.Errorf("lock fleet state dir %s (%s): %w", absStateDir, relPath, flockErr)
 		}
 		timer := time.NewTimer(15 * time.Millisecond)
 		select {

@@ -17,7 +17,10 @@
 - Run `latis probe --discover <repo> --discover-only`, `latis probe ssh://<host>:<port>`, and `latis probe tls://<host>:<port> --pack hardening --fail-on-error`.
 - Run `latis rollup --dir <cboms-dir> --ndjson <file> --sql <file>`.
 - Run `latis fleet run --manifest <fleet.json> --state-dir <dir>` followed by `latis fleet status`, `latis fleet prs`, `latis fleet run --resume`, and `latis fleet verify-rollout --state-dir <dir>`.
-- Run `latis fleet claim`, `latis fleet renew`, and `latis fleet release` with `--state-dir <dir>`, `--repo <id>`, `--step <id>`, `--owner <id>`, and `--token <n>`.
+- Run `latis fleet claim --state-dir <dir> --repo <id> --step <id> --owner <id> [--ttl <dur>]`.
+- Run `latis fleet renew --state-dir <dir> --repo <id> --step <id> --owner <id> --token <n> [--ttl <dur>]`.
+- Run `latis fleet complete --state-dir <dir> --repo <id> --step <id> --owner <id> --token <n> [--repos-used <n> --steps-used <n> --prs-used <n>]`.
+- Run `latis fleet release --state-dir <dir> --repo <id> --step <id> --owner <id> --token <n>`.
 
 ## Driving it with verify-latis
 

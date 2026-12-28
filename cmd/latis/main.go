@@ -681,9 +681,21 @@ func runPlan(ctx context.Context, args []string) (int, error) {
 	markdownPath := fs.String("markdown", "", "write Markdown remediation checklist to path")
 	jsonOut := fs.Bool("json", true, "print JSON remediation plan to stdout (false prints Markdown)")
 
-	repo, err := parseRepoFlags(fs, args)
+	posArgs, err := parseInterleavedFlags(fs, args)
 	if err != nil {
 		return 2, err
+	}
+	if len(posArgs) > 1 {
+		return 2, fmt.Errorf("unexpected positional arguments: %v", posArgs[1:])
+	}
+	explicitRepo := ""
+	repo := "."
+	if len(posArgs) == 1 {
+		if strings.TrimSpace(posArgs[0]) == "" {
+			return 2, errors.New("repository path argument must not be empty")
+		}
+		explicitRepo = posArgs[0]
+		repo = posArgs[0]
 	}
 	if flagErr := validateExplicitPolicyAndPackFlags(fs); flagErr != nil {
 		return 2, flagErr
@@ -763,12 +775,18 @@ func runPlan(ctx context.Context, args []string) (int, error) {
 			if ckpt != nil {
 				repoBase := ""
 				absPlanRepo := ""
-				if *inputPath == "" {
+				switch {
+				case *inputPath == "":
 					if absRepo, absErr := filepath.Abs(repo); absErr == nil {
 						absPlanRepo = filepath.Clean(absRepo)
 						repoBase = filepath.Base(absPlanRepo)
 					}
-				} else if remPlan.Repo != "" {
+				case explicitRepo != "":
+					if absRepo, absErr := filepath.Abs(explicitRepo); absErr == nil {
+						absPlanRepo = filepath.Clean(absRepo)
+						repoBase = filepath.Base(absPlanRepo)
+					}
+				case remPlan.Repo != "":
 					if filepath.IsAbs(remPlan.Repo) {
 						absPlanRepo = filepath.Clean(remPlan.Repo)
 					} else if absRepo, absErr := filepath.Abs(remPlan.Repo); absErr == nil {
@@ -820,27 +838,37 @@ func runPlan(ctx context.Context, args []string) (int, error) {
 
 		nextSteps := plan.NextClaimableSteps(remPlan, completedMap, activeLeaseMap, *includeLive)
 		nextOut := struct {
-			Repo         string       `json:"repo"`
-			Policy       string       `json:"policy"`
-			Pack         model.PackID `json:"pack,omitempty"`
-			BaseBranch   string       `json:"base_branch"`
-			Completed    []string     `json:"completed,omitempty"`
-			ActiveLeases []string     `json:"active_leases,omitempty"`
-			IncludeLive  bool         `json:"include_live,omitempty"`
-			TotalSteps   int          `json:"total_steps"`
-			Steps        []plan.Step  `json:"steps"`
+			SchemaVersion    string       `json:"schema_version"`
+			Repo             string       `json:"repo"`
+			Policy           string       `json:"policy"`
+			Pack             model.PackID `json:"pack,omitempty"`
+			CommitSHA        string       `json:"commit_sha,omitempty"`
+			WorkingTreeDirty bool         `json:"working_tree_dirty,omitempty"`
+			BaseBranch       string       `json:"base_branch"`
+			SizeSkipped      int          `json:"size_skipped,omitempty"`
+			SizeSkippedFiles []string     `json:"size_skipped_files,omitempty"`
+			Completed        []string     `json:"completed,omitempty"`
+			ActiveLeases     []string     `json:"active_leases,omitempty"`
+			IncludeLive      bool         `json:"include_live,omitempty"`
+			TotalSteps       int          `json:"total_steps"`
+			Steps            []plan.Step  `json:"steps"`
 		}{
-			Repo:         remPlan.Repo,
-			Policy:       remPlan.Policy,
-			Pack:         remPlan.Pack,
-			BaseBranch:   remPlan.BaseBranch,
-			Completed:    completedList,
-			ActiveLeases: activeLeaseList,
-			IncludeLive:  *includeLive,
-			TotalSteps:   len(nextSteps),
-			Steps:        nextSteps,
+			SchemaVersion:    "latis-plan-next/v1",
+			Repo:             remPlan.Repo,
+			Policy:           remPlan.Policy,
+			Pack:             remPlan.Pack,
+			CommitSHA:        remPlan.CommitSHA,
+			WorkingTreeDirty: remPlan.WorkingTreeDirty,
+			BaseBranch:       remPlan.BaseBranch,
+			SizeSkipped:      remPlan.SizeSkipped,
+			SizeSkippedFiles: remPlan.SizeSkippedFiles,
+			Completed:        completedList,
+			ActiveLeases:     activeLeaseList,
+			IncludeLive:      *includeLive,
+			TotalSteps:       len(nextSteps),
+			Steps:            nextSteps,
 		}
-		md := renderNextPlanMarkdown(remPlan.Repo, nextSteps)
+		md := renderNextPlanMarkdown(remPlan, nextSteps)
 		if *markdownPath != "" {
 			if err := os.WriteFile(*markdownPath, []byte(md), 0o600); err != nil {
 				return 1, err
@@ -868,14 +896,33 @@ func runPlan(ctx context.Context, args []string) (int, error) {
 	return 0, nil
 }
 
-func renderNextPlanMarkdown(repo string, steps []plan.Step) string {
+func renderNextPlanMarkdown(remPlan *plan.Plan, steps []plan.Step) string {
 	var b strings.Builder
 	noun := "steps"
 	if len(steps) == 1 {
 		noun = "step"
 	}
 	fmt.Fprintf(&b, "# Latis Next Claimable Steps\n\n")
-	fmt.Fprintf(&b, "Claimable: %d %s for `%s`\n\n", len(steps), noun, model.SanitizeDisplayText(repo))
+	fmt.Fprintf(&b, "Claimable: %d %s for `%s`\n", len(steps), noun, model.SanitizeDisplayText(remPlan.Repo))
+	if remPlan.CommitSHA != "" {
+		rev := model.SanitizeDisplayText(remPlan.CommitSHA)
+		if remPlan.WorkingTreeDirty {
+			rev += " (dirty working tree)"
+		}
+		fmt.Fprintf(&b, "Revision: `%s`\n", rev)
+	}
+	if remPlan.SizeSkipped > 0 {
+		fmt.Fprintf(&b, "Scan completeness: skipped %d oversized file(s)", remPlan.SizeSkipped)
+		if len(remPlan.SizeSkippedFiles) > 0 {
+			files := make([]string, len(remPlan.SizeSkippedFiles))
+			for i, f := range remPlan.SizeSkippedFiles {
+				files[i] = "`" + model.SanitizeDisplayText(f) + "`"
+			}
+			fmt.Fprintf(&b, " (%s)", strings.Join(files, ", "))
+		}
+		b.WriteByte('\n')
+	}
+	b.WriteString("\nSelection response (`latis-plan-next/v1`): execute steps using the original full plan from `latis plan`, not this filtered output.\n\n")
 	if len(steps) == 0 {
 		b.WriteString("No claimable steps are currently ready.\n")
 		return b.String()
@@ -1638,7 +1685,7 @@ func renderRollupText(sum *rollup.Summary) string {
 
 func runFleet(ctx context.Context, args []string) (int, error) {
 	if len(args) == 0 {
-		return 2, errors.New("fleet subcommand is required (valid: run, status, prs, verify-rollout, claim, renew, release; run 'latis fleet --help')")
+		return 2, errors.New("fleet subcommand is required (valid: run, status, prs, verify-rollout, claim, renew, complete, release; run 'latis fleet --help')")
 	}
 	switch args[0] {
 	case "-h", "--help", "help":
@@ -2001,6 +2048,9 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		if *maxAge < time.Second {
 			return failValidation(fmt.Errorf("invalid --max-age %s (must be >= 1s)", *maxAge))
 		}
+		if *maxAge%time.Second != 0 {
+			return failValidation(fmt.Errorf("invalid --max-age %s (must be a whole number of seconds)", *maxAge))
+		}
 		if *timeout <= 0 {
 			return failValidation(fmt.Errorf("invalid --timeout %s (must be > 0)", *timeout))
 		}
@@ -2082,6 +2132,9 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 			WorktreePath:  *worktree,
 		}, time.Now)
 		if err != nil {
+			if errors.Is(err, fleet.ErrInvalidLeaseRequest) {
+				return 2, err
+			}
 			return 1, err
 		}
 		if *jsonOut {
@@ -2121,12 +2174,78 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 			TTL:          *ttl,
 		}, time.Now)
 		if err != nil {
+			if errors.Is(err, fleet.ErrInvalidLeaseRequest) {
+				return 2, err
+			}
 			return 1, err
 		}
 		if *jsonOut {
 			writeJSON(lease)
 		} else {
 			fmt.Printf("renewed %s owner=%s token=%d expires_at=%s\n", lease.TaskID, lease.OwnerID, lease.FencingToken, lease.ExpiresAt)
+		}
+		return 0, nil
+
+	case "complete":
+		fs := newFlagSet("fleet complete", "latis fleet complete --repo <id> --step <id> --owner <id> --token <n> [flags]")
+		stateDir := fs.String("state-dir", fleet.DefaultStateDir, "fleet state directory containing checkpoint.json")
+		repoID := fs.String("repo", "", "repository ID (required)")
+		stepID := fs.String("step", "", "step ID (required)")
+		ownerID := fs.String("owner", "", "lease owner ID (required)")
+		token := fs.Uint64("token", 0, "current fencing token (required, > 0)")
+		reposUsed := fs.Int("repos-used", 0, "actual repos used (switches from reserved counters to explicit counters)")
+		stepsUsed := fs.Int("steps-used", 0, "actual steps used (switches from reserved counters to explicit counters)")
+		prsUsed := fs.Int("prs-used", 0, "actual open PRs used (switches from reserved counters to explicit counters)")
+		jsonOut := fs.Bool("json", true, "print completed TaskLease JSON to stdout")
+		posArgs, err := parseInterleavedFlags(fs, args[1:])
+		if err != nil {
+			return 2, err
+		}
+		if len(posArgs) > 0 {
+			return 2, fmt.Errorf("unexpected positional arguments to fleet complete: %v", posArgs)
+		}
+		if strings.TrimSpace(*repoID) == "" || strings.TrimSpace(*stepID) == "" || strings.TrimSpace(*ownerID) == "" || *token == 0 {
+			return 2, errors.New("--repo, --step, --owner, and --token (> 0) are required")
+		}
+		explicitUsage := false
+		fs.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "repos-used", "steps-used", "prs-used":
+				explicitUsage = true
+			}
+		})
+		if explicitUsage && (*reposUsed < 0 || *stepsUsed < 0 || *prsUsed < 0) {
+			return 2, errors.New("--repos-used, --steps-used, and --prs-used must be >= 0")
+		}
+		var lease fleet.TaskLease
+		if explicitUsage {
+			lease, err = fleet.ReconcileTaskResult(ctx, *stateDir, fleet.ReconcileRequest{
+				RepoID:       *repoID,
+				StepID:       *stepID,
+				OwnerID:      *ownerID,
+				FencingToken: *token,
+				ReposUsed:    *reposUsed,
+				StepsUsed:    *stepsUsed,
+				PRsUsed:      *prsUsed,
+			}, time.Now)
+		} else {
+			lease, err = fleet.CompleteTask(ctx, *stateDir, fleet.CompleteRequest{
+				RepoID:       *repoID,
+				StepID:       *stepID,
+				OwnerID:      *ownerID,
+				FencingToken: *token,
+			}, time.Now)
+		}
+		if err != nil {
+			if errors.Is(err, fleet.ErrInvalidLeaseRequest) {
+				return 2, err
+			}
+			return 1, err
+		}
+		if *jsonOut {
+			writeJSON(lease)
+		} else {
+			fmt.Printf("completed %s owner=%s token=%d\n", lease.TaskID, lease.OwnerID, lease.FencingToken)
 		}
 		return 0, nil
 
@@ -2155,6 +2274,9 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 			FencingToken: *token,
 		}, time.Now)
 		if err != nil {
+			if errors.Is(err, fleet.ErrInvalidLeaseRequest) {
+				return 2, err
+			}
 			return 1, err
 		}
 		if *jsonOut {
@@ -2165,7 +2287,7 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		return 0, nil
 
 	default:
-		return 2, fmt.Errorf("unknown fleet subcommand %q (valid: run, status, prs, verify-rollout, claim, renew, release)", args[0])
+		return 2, fmt.Errorf("unknown fleet subcommand %q (valid: run, status, prs, verify-rollout, claim, renew, complete, release)", args[0])
 	}
 }
 
