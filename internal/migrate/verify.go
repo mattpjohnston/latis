@@ -1019,6 +1019,7 @@ func checkQuintGateAtCommit(
 	}
 	return chk
 }
+
 func isSSHDSemanticDiffPath(p string) bool {
 	lower := strings.ToLower(p)
 	if strings.HasPrefix(lower, "sshd_config.d/") || strings.Contains(lower, "/sshd_config.d/") {

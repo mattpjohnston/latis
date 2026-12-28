@@ -18,7 +18,7 @@ import (
 
 func mustGit(t *testing.T, dir string, args ...string) {
 	t.Helper()
-	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...)
 	cmd.Env = append(os.Environ(),
 		"GIT_AUTHOR_NAME=Latis Test",
 		"GIT_AUTHOR_EMAIL=test@example.com",
@@ -32,7 +32,7 @@ func mustGit(t *testing.T, dir string, args ...string) {
 
 func gitRev(t *testing.T, dir, ref string) string {
 	t.Helper()
-	cmd := exec.Command("git", "-C", dir, "rev-parse", ref)
+	cmd := exec.CommandContext(t.Context(), "git", "-C", dir, "rev-parse", ref)
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("git rev-parse %s failed: %v", ref, err)

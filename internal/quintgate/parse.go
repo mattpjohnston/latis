@@ -398,7 +398,7 @@ func unquoteQuintString(lit string) (string, error) {
 					return "", fmt.Errorf("invalid unicode escape in %q", lit)
 				}
 				v, err := strconv.ParseUint(inner[i+3:i+3+end], 16, 32)
-				if err != nil || !utf8.ValidRune(rune(v)) {
+				if err != nil || v > utf8.MaxRune || !utf8.ValidRune(rune(v)) {
 					return "", fmt.Errorf("invalid unicode escape in %q", lit)
 				}
 				b.WriteRune(rune(v))
@@ -409,7 +409,7 @@ func unquoteQuintString(lit string) (string, error) {
 				return "", fmt.Errorf("truncated unicode escape in %q", lit)
 			}
 			v, err := strconv.ParseUint(inner[i+2:i+6], 16, 32)
-			if err != nil || !utf8.ValidRune(rune(v)) {
+			if err != nil || v > utf8.MaxRune || !utf8.ValidRune(rune(v)) {
 				return "", fmt.Errorf("invalid unicode escape in %q", lit)
 			}
 			b.WriteRune(rune(v))
