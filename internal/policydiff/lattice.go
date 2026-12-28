@@ -6,6 +6,8 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strconv"
+	"strings"
 
 	"github.com/mattpjohnston/latis/internal/model"
 )
@@ -688,7 +690,11 @@ func buildVerifiedCE(base, head *policyBundle, req request, obligationID, headRu
 		if len(req.Attrs) > 0 {
 			attrs := make(map[string]any, len(req.Attrs))
 			for _, k := range slices.Sorted(maps.Keys(req.Attrs)) {
-				attrs[k] = req.Attrs[k].display()
+				displayKey := k
+				if segs, ok := decodeAttrKey(k); ok {
+					displayKey = formatDisplayAttrKey(segs)
+				}
+				attrs[displayKey] = req.Attrs[k].display()
 			}
 			input["attrs"] = attrs
 		}
@@ -1276,4 +1282,33 @@ func setNestedInput(root map[string]any, segs []string, val any) error {
 	}
 	cur[leaf] = val
 	return nil
+}
+
+func formatDisplayAttrKey(segs []string) string {
+	var b strings.Builder
+	for i, seg := range segs {
+		if isPlainAttrIdent(seg) {
+			if i > 0 {
+				b.WriteByte('.')
+			}
+			b.WriteString(seg)
+			continue
+		}
+		b.WriteByte('[')
+		b.WriteString(strconv.Quote(seg))
+		b.WriteByte(']')
+	}
+	return b.String()
+}
+
+func isPlainAttrIdent(s string) bool {
+	if s == "" || !isIdentStart(s[0]) {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if !isIdentCont(s[i]) {
+			return false
+		}
+	}
+	return true
 }

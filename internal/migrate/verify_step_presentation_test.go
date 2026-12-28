@@ -651,6 +651,7 @@ func TestVerifyStepAgentPolicyCounterexampleAndMalformedBaseGuidance(t *testing.
 			"  - Counterexample (`agent.policy.non_expansion`):",
 			"    - Tool: `write_file`",
 			"    - Path: `",
+			"    - Input: `{\"approved\":true,\"bytes\":0,\"call_index\":1,\"path\":\"secrets/b\",\"tool\":\"write_file\"}`",
 			"    - Result: `deny -> allow`",
 			"    - Reproducible: `true`",
 		} {
@@ -908,5 +909,101 @@ func TestMigrateRenderMarkdownShowsFailedCommandAndOutputTail(t *testing.T) {
 		if strings.Contains(md, reject) {
 			t.Errorf("migrate markdown must not contain %q:\n%s", reject, md)
 		}
+	}
+}
+
+func TestRenderVerifyStepMarkdownStructuredCounterexampleInput(t *testing.T) {
+	t.Parallel()
+
+	rep := &migrate.VerifyStepReport{
+		Verdict: model.VerifyVerdictFailed,
+		Checks: []migrate.CheckResult{
+			{
+				Name:           "policy-diff",
+				Passed:         false,
+				Outcome:        model.OutcomeDisproven,
+				FailureCode:    model.FailureDiffRegression,
+				ReasonCode:     model.ReasonCounterexampleFound,
+				EvidenceMethod: model.MethodSymbolicContainment,
+				Counterexample: &model.Counterexample{
+					ObligationID:            "policydiff.containment",
+					Summary:                 "head allows root",
+					BaseResult:              "deny",
+					HeadResult:              "allow",
+					ReproducibleInEvaluator: true,
+					Input: map[string]any{
+						"input": map[string]any{
+							"user": "root",
+							"role": "guest",
+						},
+					},
+				},
+			},
+			{
+				Name:           "policy-diff-large",
+				Passed:         false,
+				Outcome:        model.OutcomeDisproven,
+				FailureCode:    model.FailureDiffRegression,
+				ReasonCode:     model.ReasonCounterexampleFound,
+				EvidenceMethod: model.MethodSymbolicContainment,
+				Counterexample: &model.Counterexample{
+					ObligationID:            "policydiff.containment",
+					Summary:                 "large input",
+					BaseResult:              "deny",
+					HeadResult:              "not_denied",
+					ReproducibleInEvaluator: true,
+					Input: map[string]any{
+						"a_val": "<missing>",
+						"z_val": strings.Repeat("v", model.MaxCounterexampleInputJSONBytes+64),
+					},
+				},
+			},
+		},
+	}
+
+	md := migrate.RenderVerifyStepMarkdown(rep)
+	for _, want := range []string{
+		"    - Input: `{\"input\":{\"role\":\"guest\",\"user\":\"root\"}}`",
+		"    - Input: `{\"a_val\":\"<missing>\",\"z_val\":\"",
+		"...`",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("verify-step markdown missing %q:\n%s", want, md)
+		}
+	}
+	if strings.Contains(md, `\u003c`) {
+		t.Errorf("verify-step markdown unexpectedly HTML-escaped JSON:\n%s", md)
+	}
+	if strings.Contains(md, strings.Repeat("v", model.MaxCounterexampleInputJSONBytes+1)) {
+		t.Errorf("verify-step markdown did not bound oversized counterexample JSON:\n%s", md)
+	}
+
+	toolPathOnly := &migrate.VerifyStepReport{
+		Verdict: model.VerifyVerdictFailed,
+		Checks: []migrate.CheckResult{
+			{
+				Name:           "agent-policy-diff",
+				Passed:         false,
+				Outcome:        model.OutcomeDisproven,
+				FailureCode:    model.FailureDiffRegression,
+				ReasonCode:     model.ReasonCounterexampleFound,
+				EvidenceMethod: model.MethodSymbolicContainment,
+				Counterexample: &model.Counterexample{
+					ObligationID:            "agent.policy.non_expansion",
+					Summary:                 "tool path only",
+					BaseResult:              "deny",
+					HeadResult:              "allow",
+					ReproducibleInEvaluator: true,
+					Input: map[string]any{
+						"tool": "write_file",
+						"path": "secrets/a",
+					},
+				},
+			},
+		},
+	}
+	tpMD := migrate.RenderVerifyStepMarkdown(toolPathOnly)
+	if strings.Contains(tpMD, "    - Input:") {
+		t.Errorf("tool/path-only counterexample must not emit Input JSON:\n%s", tpMD)
 	}
 }

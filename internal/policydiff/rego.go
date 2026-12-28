@@ -2,6 +2,8 @@ package policydiff
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -40,10 +42,25 @@ type regoTok struct {
 }
 
 func lexRego(src string) ([]regoTok, string, bool) {
+	return lexRegoMode(src, false)
+}
+
+func isRegoSpaceAt(src string, i int) bool {
+	r, size := utf8.DecodeRuneInString(src[i:])
+	return (r != utf8.RuneError || size != 1) && unicode.IsSpace(r)
+}
+
+func lexRegoMode(src string, stopAfterPackage bool) ([]regoTok, string, bool) {
 	var toks []regoTok
+	pkgPhase := 0 // 0=expect package, 1=expect first ident, 2=saw ident (expect '.' or stop), 3=saw '.' (expect ident)
 	i := 0
 	for i < len(src) {
 		b := src[i]
+		if stopAfterPackage && pkgPhase == 2 &&
+			b != '.' && b != '#' && b != ';' && !isRegoSpaceAt(src, i) {
+			break
+		}
+		prevLen := len(toks)
 		switch b {
 		case ' ', '\t', '\r':
 			i++
@@ -172,6 +189,42 @@ func lexRego(src string) ([]regoTok, string, bool) {
 				return nil, "rego_syntax_error:unexpected_char", true
 			}
 		}
+		if stopAfterPackage && len(toks) > prevLen {
+			tok := toks[len(toks)-1]
+			switch pkgPhase {
+			case 0:
+				if tok.kind == rTokNewline || tok.kind == rTokSemi {
+					continue
+				}
+				if tok.kind == rTokIdent && tok.text == "package" {
+					pkgPhase = 1
+					continue
+				}
+				toks = append(toks, regoTok{rTokEOF, "", i})
+				return toks, "", false
+			case 1:
+				if tok.kind == rTokIdent {
+					pkgPhase = 2
+					continue
+				}
+				toks = append(toks, regoTok{rTokEOF, "", i})
+				return toks, "", false
+			case 2:
+				if tok.kind == rTokDot {
+					pkgPhase = 3
+					continue
+				}
+				toks = append(toks, regoTok{rTokEOF, "", i})
+				return toks, "", false
+			case 3:
+				if tok.kind == rTokIdent {
+					pkgPhase = 2
+					continue
+				}
+				toks = append(toks, regoTok{rTokEOF, "", i})
+				return toks, "", false
+			}
+		}
 	}
 	toks = append(toks, regoTok{rTokEOF, "", len(src)})
 	return toks, "", false
@@ -188,6 +241,7 @@ type regoParser struct {
 	file       string
 	bundle     *policyBundle
 	helpers    map[string]regoHelper
+	msgVars    map[string]bool
 	usesRegoV1 bool
 }
 
@@ -195,6 +249,7 @@ func parseRegoFiles(files map[string]string, out *policyBundle, names []string) 
 	out.Format = FormatRego
 	out.Files = len(names)
 	helpers := make(map[string]regoHelper)
+	msgVars := make(map[string]bool)
 	allowSet := false
 	denySet := false
 
@@ -214,9 +269,16 @@ func parseRegoFiles(files map[string]string, out *policyBundle, names []string) 
 			file:    name,
 			bundle:  out,
 			helpers: helpers,
+			msgVars: msgVars,
 		}
 		p.parseFile(&allowSet, &denySet)
 		if len(out.Unsupported) > 0 {
+			return
+		}
+	}
+	for _, mv := range slices.Sorted(maps.Keys(msgVars)) {
+		if _, shadows := helpers[mv]; shadows {
+			out.addUnsupported("rego_shadowed_helper:"+mv, false)
 			return
 		}
 	}
@@ -264,14 +326,18 @@ func (p *regoParser) parseDottedPath() (string, bool) {
 	return b.String(), true
 }
 
-func (p *regoParser) parseFile(allowSet, denySet *bool) {
+func (p *regoParser) parsePackageHeader() (string, bool) {
 	p.skipSep()
 	if p.peek().kind != rTokIdent || p.peek().text != "package" {
 		p.bundle.addUnsupported("rego_syntax_error:missing_package", true)
-		return
+		return "", false
 	}
 	p.next()
-	pkg, ok := p.parseDottedPath()
+	return p.parseDottedPath()
+}
+
+func (p *regoParser) parseFile(allowSet, denySet *bool) {
+	pkg, ok := p.parsePackageHeader()
 	if !ok {
 		return
 	}
@@ -377,11 +443,51 @@ func isAllowedRegoImport(imp string) bool {
 	}
 }
 
+func isRegoReservedKeyword(name string) bool {
+	switch name {
+	case "else", "default", "import", "package", "if", "in", "not", "some",
+		"with", "as", "every", "contains", "null", "true", "false":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasFalsyRegoSetElement(vals []Value) bool {
+	for _, v := range vals {
+		if (v.Kind == ValueBool && !v.Bool) || v.Kind == ValueMissing {
+			return true
+		}
+	}
+	return false
+}
+
+// extractRegoPackage parses the leading `package <dotted.path>` header using the same
+// lexer and dotted-path rules as full Rego parsing, stopping immediately after the header.
+func extractRegoPackage(src string) (string, bool) {
+	if strings.ContainsRune(src, 0) {
+		return "", false
+	}
+	toks, lexErr, _ := lexRegoMode(src, true)
+	if lexErr != "" {
+		return "", false
+	}
+	tmp := &regoParser{
+		toks:   toks,
+		bundle: &policyBundle{Format: FormatRego},
+	}
+	return tmp.parsePackageHeader()
+}
+
 func (p *regoParser) parseRuleOrHelper(idx int) bool {
 	nameTok := p.next()
 	name := nameTok.text
 	if name == "data" {
 		p.bundle.addUnsupported("rego_dynamic_data", false)
+		return false
+	}
+	if isRegoReservedKeyword(name) {
+		p.bundle.addUnsupported("rego_reserved_keyword:"+name, false)
 		return false
 	}
 
@@ -439,7 +545,12 @@ func (p *regoParser) parseRuleOrHelper(idx int) bool {
 					p.bundle.addUnsupported("rego_call_or_ref_in_deny_message", false)
 					return false
 				}
+				if _, shadows := p.helpers[mTok.text]; shadows {
+					p.bundle.addUnsupported("rego_shadowed_helper:"+mTok.text, false)
+					return false
+				}
 				msgVar = mTok.text
+				p.msgVars[msgVar] = true
 			default:
 				p.bundle.addUnsupported("rego_unsupported_deny_message", false)
 				return false
@@ -469,7 +580,12 @@ func (p *regoParser) parseRuleOrHelper(idx int) bool {
 				p.bundle.addUnsupported("rego_unsupported_deny_message", false)
 				return false
 			}
+			if _, shadows := p.helpers[mTok.text]; shadows {
+				p.bundle.addUnsupported("rego_shadowed_helper:"+mTok.text, false)
+				return false
+			}
 			msgVar = mTok.text
+			p.msgVars[msgVar] = true
 		default:
 			p.bundle.addUnsupported("rego_unsupported_deny_message", false)
 			return false
@@ -486,6 +602,11 @@ func (p *regoParser) parseRuleOrHelper(idx int) bool {
 			return false
 		}
 		if p.peek().kind == rTokNewline || p.peek().kind == rTokSemi || p.peek().kind == rTokEOF {
+			p.skipSep()
+			if p.peek().kind == rTokIdent && p.peek().text == "else" {
+				p.bundle.addUnsupported("rego_else_clause", false)
+				return false
+			}
 			r := rule{
 				ID:     fmt.Sprintf("%s#%d:%s", p.file, idx+1, name),
 				Effect: eff,
@@ -523,6 +644,7 @@ func (p *regoParser) parseRuleOrHelper(idx int) bool {
 		return false
 	}
 
+	p.skipSep()
 	if p.peek().kind == rTokIdent && p.peek().text == "else" {
 		p.bundle.addUnsupported("rego_else_clause", false)
 		return false
@@ -722,6 +844,11 @@ func (p *regoParser) parseRegoOperand() (regoOperand, bool) {
 				p.bundle.addUnsupported("rego_dynamic_array_index", false)
 				return regoOperand{}, false
 			}
+			if hasFalsyRegoSetElement(vals) {
+				// In OPA, indexed set lookup evaluates to the element itself, so `false`/`null` is falsy.
+				p.bundle.addUnsupported("rego_indexed_set_false_or_null", false)
+				return regoOperand{}, false
+			}
 			inner, ok := p.parseInputPath()
 			if !ok {
 				return regoOperand{}, false
@@ -773,6 +900,11 @@ func (p *regoParser) parseRegoOperand() (regoOperand, bool) {
 					if h.isArray {
 						// Array indexing looks up by 0-based index, not value membership.
 						p.bundle.addUnsupported("rego_dynamic_array_index", false)
+						return regoOperand{}, false
+					}
+					if hasFalsyRegoSetElement(h.vals) {
+						// In OPA, indexed set lookup evaluates to the element itself, so `false`/`null` is falsy.
+						p.bundle.addUnsupported("rego_indexed_set_false_or_null", false)
 						return regoOperand{}, false
 					}
 					if p.peek().kind == rTokIdent && p.peek().text == "input" {

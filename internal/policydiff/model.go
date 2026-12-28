@@ -125,6 +125,7 @@ type Result struct {
 	IOError        bool                    `json:"-"`
 	baseDigest     string
 	headDigest     string
+	hasRego        bool
 }
 
 // Effect represents the authorization decision effect of a single policy rule.
@@ -287,7 +288,7 @@ func (v Value) key() string {
 	case ValueString:
 		return "S:" + v.Str
 	case ValueEntity:
-		return "E:" + v.Entity.Type + "::" + v.Entity.ID
+		return "E:" + encodeAttrKey([]string{v.Entity.Type, v.Entity.ID})
 	default:
 		return "?"
 	}
@@ -458,6 +459,7 @@ func buildObligation(
 	reason model.ReasonCode,
 	complete bool,
 	unsupported []string,
+	assumptions []string,
 	ce *model.Counterexample,
 ) receipt.ObligationEntry {
 	id := strings.TrimSpace(opts.ObligationID)
@@ -468,6 +470,13 @@ func buildObligation(
 	coverage := receipt.ObligationCoverage{
 		CompleteForScope: complete,
 		Unsupported:      unsupported,
+	}
+
+	var normAssumptions []string
+	if len(assumptions) > 0 {
+		normAssumptions = slices.Clone(assumptions)
+		slices.Sort(normAssumptions)
+		normAssumptions = slices.Compact(normAssumptions)
 	}
 
 	semanticsDigest := receipt.SHA256Digest([]byte(ObligationScope))
@@ -494,6 +503,7 @@ func buildObligation(
 		Outcome:              outcome,
 		ReasonCode:           reason,
 		Coverage:             coverage,
+		Assumptions:          normAssumptions,
 		CounterexampleDigest: ceDigest,
 	})
 	if err != nil {
@@ -514,7 +524,8 @@ func buildObligation(
 			Name:    EngineName,
 			Version: strings.TrimSpace(opts.LatisVersion),
 		},
-		Coverage: coverage,
+		Coverage:    coverage,
+		Assumptions: normAssumptions,
 		Evidence: receipt.ObligationEvidence{
 			Kind:   model.EvidenceReplayableObligation,
 			Digest: evDigest,
@@ -593,6 +604,9 @@ func RenderText(res Result) string {
 	if res.Counterexample != nil {
 		b.WriteString("\nCounterexample:\n")
 		fmt.Fprintf(&b, "  Summary: %s\n", model.SanitizeDisplayText(res.Counterexample.Summary))
+		if inputJSON := model.FormatCounterexampleInputJSON(res.Counterexample.Input, model.MaxCounterexampleInputJSONBytes); inputJSON != "" {
+			fmt.Fprintf(&b, "  Input: %s\n", model.SanitizeDisplayText(inputJSON))
+		}
 		if res.Counterexample.BaseResult != "" {
 			fmt.Fprintf(&b, "  Base: %s\n", model.SanitizeDisplayText(res.Counterexample.BaseResult))
 		}

@@ -1,6 +1,7 @@
 package model_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/mattpjohnston/latis/internal/model"
@@ -680,5 +681,33 @@ func TestSanitizeDisplayTextAndCapDisclosedPaths(t *testing.T) {
 	total, capped := model.CapDisclosedPaths(inputs)
 	if total != 12 || len(capped) != model.MaxDisclosedPaths || capped[0] != "f01" || capped[9] != "f10" {
 		t.Fatalf("CapDisclosedPaths = (%d, %v), want total=12 first 10 sorted", total, capped)
+	}
+
+	bidiGot := model.SanitizeDisplayText("a\u061cb\u200ec\u200fd\u202ae\u202ef\u2066g\u2069h")
+	bidiWant := `a\u061cb\u200ec\u200fd\u202ae\u202ef\u2066g\u2069h`
+	if bidiGot != bidiWant {
+		t.Fatalf("SanitizeDisplayText(bidi) = %q, want %q", bidiGot, bidiWant)
+	}
+}
+
+func TestFormatCounterexampleInputJSONReservesEllipsisBytes(t *testing.T) {
+	t.Parallel()
+
+	large := map[string]any{
+		"a_key": "<missing>",
+		"z_key": strings.Repeat("v", model.MaxCounterexampleInputJSONBytes+100),
+	}
+	out := model.FormatCounterexampleInputJSON(large, model.MaxCounterexampleInputJSONBytes)
+	if len(out) > model.MaxCounterexampleInputJSONBytes {
+		t.Fatalf("formatted JSON length %d exceeds max %d: %s", len(out), model.MaxCounterexampleInputJSONBytes, out)
+	}
+	if !strings.HasSuffix(out, "...") {
+		t.Fatalf("expected ellipsis suffix on truncated JSON, got %q", out)
+	}
+	if tiny := model.FormatCounterexampleInputJSON(large, 3); len(tiny) > 3 {
+		t.Fatalf("tiny maxBytes=3 returned length %d (%q)", len(tiny), tiny)
+	}
+	if onlyTP := model.FormatCounterexampleInputJSON(map[string]any{"tool": "read", "path": "a.go"}, model.MaxCounterexampleInputJSONBytes); onlyTP != "" {
+		t.Fatalf("expected empty JSON for tool/path-only input, got %q", onlyTP)
 	}
 }

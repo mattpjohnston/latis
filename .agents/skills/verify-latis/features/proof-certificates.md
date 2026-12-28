@@ -23,7 +23,7 @@
 - Run `latis proof verus [path] [--repo <dir>] [--base <ref>] [--head <ref>] [--entries <csv>] [--no-exec] [--json]` and `latis proof kani [path] [--repo <dir>] [--base <ref>] [--head <ref>] [--harnesses <csv>] [--no-exec] [--json]`.
 - Run `latis proof sshd-diff [repo] --config <rel-path> [--base <ref>] [--head <ref>] [--policy <name>] [--json]`.
 - Run `latis proof tofu-diff [--plan <file> | --base-plan <file> --head-plan <file>] [--repo <dir>] [--base <ref>] [--head <ref>] [--no-exec] [--json]`.
-- Run `latis proof policy-diff [repo] --path <rel-path-or-dir> [--format auto|cedar|rego] [--base <ref>] [--head <ref>] [--base-file <f> --head-file <f>] [--receipt-obligation <out.json>] [--json]`.
+- Run `latis proof policy-diff ([repo] --path <rel-path-or-dir> [--base <ref>] [--head <ref>] | --base-file <f> --head-file <f>) [--format auto|cedar|rego] [--obligation-id <id>] [--receipt-obligation <out.json>] [--json]` (Git mode and `--base-file`/`--head-file` standalone mode are mutually exclusive).
 - Run `latis verify-step <repo> --base <ref> --head <ref> --no-exec --lrat-cnf <rel> --lrat-proof <rel> --receipt <out.json>` followed by `latis receipt verify <out.json> --repo <repo> --replay --require-verified --json`.
 - Run `latis verify-step <repo> --base <ref> --head <ref> --no-exec --tofu-plan <rel> --receipt <out.json>` followed by `latis receipt verify <out.json> --repo <repo> --replay --require-verified --json`.
 - Run `latis verify-step <repo> --base <ref> --head <ref> --no-exec --policy-diff-path <rel-path-or-dir> --receipt <out.json>` followed by `latis receipt verify <out.json> --repo <repo> --replay --require-verified --json`.

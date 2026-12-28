@@ -965,6 +965,9 @@ func renderCounterexampleMarkdown(b *strings.Builder, ce *model.Counterexample) 
 	if targetPath, ok := counterexampleStringInput(ce.Input, "path"); ok {
 		fmt.Fprintf(b, "    - Path: %s\n", safeVerifySpan(targetPath))
 	}
+	if inputJSON := model.FormatCounterexampleInputJSON(ce.Input, model.MaxCounterexampleInputJSONBytes); inputJSON != "" {
+		fmt.Fprintf(b, "    - Input: %s\n", safeVerifySpan(inputJSON))
+	}
 	if ce.BaseResult != "" || ce.HeadResult != "" {
 		fmt.Fprintf(b, "    - Result: %s\n", safeVerifySpan(ce.BaseResult+" -> "+ce.HeadResult))
 	}
