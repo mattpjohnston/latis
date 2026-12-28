@@ -74,14 +74,18 @@ latis migrate . --dry-run --json=false
 latis migrate . --wave 1 --max-retries 2 --open-prs --install-gate --events ndjson
 latis migrate . --require-runtime-verified
 
-# Orchestrate multi-repo scan, probe, DuckDB rollup, bounded parallel migration, fenced task leases, and rollout verification
-latis fleet run --manifest fleet.json --state-dir .latis-fleet --concurrency 2 --resume
-latis fleet claim --state-dir .latis-fleet --repo edge-gateway --step w1-runtime-floors --owner worker-1 --ttl 5m
-latis fleet renew --state-dir .latis-fleet --repo edge-gateway --step w1-runtime-floors --owner worker-1 --token 1 --ttl 5m
-latis fleet release --state-dir .latis-fleet --repo edge-gateway --step w1-runtime-floors --owner worker-1 --token 1
+# Orchestrate multi-repo inventory, parallel migration, live rollout verification, and fenced task leases
+latis fleet run --manifest fleet.json --state-dir .latis-fleet --discover=true
+latis fleet run --manifest fleet.json --state-dir .latis-fleet --migrate --concurrency 2 --resume
+latis fleet run --manifest fleet.json --state-dir .latis-fleet --discover=true --probe-live
+latis fleet verify-rollout --state-dir .latis-fleet --max-age 15m
+TOKEN=$(latis fleet claim --state-dir .latis-fleet --repo edge-gateway --step w1-runtime-floors --owner worker-1 --ttl 5m | jq -r '.fencing_token')
+latis fleet renew --state-dir .latis-fleet --repo edge-gateway --step w1-runtime-floors --owner worker-1 --token "$TOKEN" --ttl 5m
+latis fleet complete --state-dir .latis-fleet --repo edge-gateway --step w1-runtime-floors --owner worker-1 --token "$TOKEN"
+# Or release without committing usage:
+latis fleet release --state-dir .latis-fleet --repo edge-gateway --step w1-runtime-floors --owner worker-1 --token "$TOKEN"
 latis fleet status --state-dir .latis-fleet --json=false
 latis fleet prs --state-dir .latis-fleet --json=false
-latis fleet verify-rollout --state-dir .latis-fleet --max-age 15m
 
 # Aggregate repo and live-endpoint CBOMs into an estate summary, NDJSON, and DuckDB SQL
 latis rollup --dir cboms/ --ndjson estate-assets.ndjson --sql estate-rollup.sql
@@ -151,7 +155,7 @@ The version key is `schema`, not `version` or `schema_version`. Unknown keys are
 
 ## Fleet orchestration and coverage ledger
 
-`latis fleet run` scans, discovers or probes endpoints, merges live wire-evidenced findings into remediation plans (keeping static CBOM/SARIF clean and marking repos with unresolved live-infra steps `awaiting_rollout` instead of `completed`), builds DuckDB estate rollup SQL, and optionally runs wave-budgeted remediation (`--max-wave`, `--max-repos`, `--max-steps`, `--max-open-prs`, `--concurrency`) across multiple repositories. When `--concurrency > 1`, distinct repositories are dispatched in deterministic priority order into isolated temporary git worktrees under a bounded semaphore with checkpoint-locked task leases, monotonic fencing tokens, shared budget reservations, and atomic reconciliation under the checkpoint mutex with deterministic sorted PR/repo key ordering (`latis fleet claim|renew|release` expose the same atomic lease operations directly, and `latis plan --next` excludes leased steps). `latis fleet verify-rollout` re-probes awaiting-rollout repos and promotes `awaiting_rollout -> runtime_verified` with a SHA-256 observation digest and `rollout_verified` NDJSON event only when the observation is valid, fresh (`<= --max-age`, default `15m`), post-commit, fully reachable, and finding-free. `latis migrate` emits `awaiting_rollout` for `live-infra` plan steps (use `--require-runtime-verified` to fail CI/runs when rollout steps remain unverified). Checkpoints live under `--state-dir` (default `.latis-fleet`), remain backwards-compatible with checkpoints omitting `leases` and `next_fencing_token`, and record assessed `head_sha`, `stalled_head_sha`, `awaiting_rollout_steps`, `rollout_verification`, and `updated_at` timestamps so `latis fleet status` and `latis fleet prs` preserve provenance when resuming (`--resume`) or switching checkouts.
+`latis fleet run` scans, discovers or probes endpoints, merges live wire-evidenced findings into remediation plans (keeping static CBOM/SARIF clean and marking repos with unresolved live-infra steps `awaiting_rollout` instead of `completed`), builds DuckDB estate rollup SQL, and optionally runs wave-budgeted remediation (`--max-wave`, `--max-repos`, `--max-steps`, `--max-open-prs`, `--concurrency`) across multiple repositories. Both sequential (`--concurrency 1`) and concurrent (`--concurrency > 1`, using isolated temporary git worktrees) `latis fleet run --migrate` passes dispatch repositories in deterministic priority order under a bounded semaphore with checkpoint-locked repo-wide internal task leases, monotonic fencing tokens, shared budget reservations, per-step progress persistence, and atomic reconciliation under the checkpoint lock with deterministic sorted PR/repo key ordering (`latis fleet claim|renew|complete|release` expose the same atomic lease operations directly, and `latis plan --next` excludes leased steps). `latis fleet verify-rollout` re-probes awaiting-rollout repos and promotes `awaiting_rollout -> runtime_verified` with a SHA-256 observation digest and `rollout_verified` NDJSON event only when the observation is valid, fresh (`<= --max-age`, default `15m`), post-commit, fully reachable, and finding-free. `latis migrate` emits `awaiting_rollout` for `live-infra` plan steps (use `--require-runtime-verified` to fail CI/runs when rollout steps remain unverified). Checkpoints live under `--state-dir` (default `.latis-fleet`), remain backwards-compatible with checkpoints omitting `leases` and `next_fencing_token`, and record assessed `head_sha`, `stalled_head_sha`, `awaiting_rollout_steps`, `rollout_verification`, and `updated_at` timestamps so `latis fleet status` and `latis fleet prs` preserve provenance when resuming (`--resume`) or switching checkouts.
 
 A minimal `fleet.json`. Each repo needs a `path`, resolved from the manifest's directory when relative. `id` defaults to the directory name.
 

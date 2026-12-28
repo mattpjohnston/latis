@@ -723,6 +723,339 @@ func TestVerifyRolloutFailClosedAndTransition(t *testing.T) {
 		}
 	})
 
+	// VerifyRollout must reject non-integral-second MaxAge so observation comparison and persisted max_age_seconds never disagree.
+	t.Run("rejects_fractional_max_age_and_accepts_integral_seconds", func(t *testing.T) {
+		stateDir := seedAwaiting(t)
+		for _, bad := range []time.Duration{1500 * time.Millisecond, 1001 * time.Millisecond, 2500 * time.Millisecond} {
+			if _, err := fleet.VerifyRollout(t.Context(), fleet.VerifyRolloutOptions{
+				StateDir:  stateDir,
+				MaxAge:    bad,
+				Now:       func() time.Time { return commitTime.Add(30 * time.Second) },
+				ProbeFunc: cleanProbe(commitTime.Add(28750 * time.Millisecond)),
+			}); err == nil || !strings.Contains(err.Error(), "whole number of seconds") {
+				t.Fatalf("expected fractional MaxAge %s rejection, got %v", bad, err)
+			}
+		}
+		rep, err := fleet.VerifyRollout(t.Context(), fleet.VerifyRolloutOptions{
+			StateDir:  stateDir,
+			MaxAge:    2 * time.Second,
+			Insecure:  true,
+			Now:       func() time.Time { return commitTime.Add(30 * time.Second) },
+			ProbeFunc: cleanProbe(commitTime.Add(28750 * time.Millisecond)),
+		})
+		if err != nil {
+			t.Fatalf("expected integral MaxAge 2s to succeed: %v", err)
+		}
+		if rep.HasFailures() || rep.ReposVerified != 1 || rep.MaxAgeSeconds != 2 {
+			t.Fatalf("unexpected report for 2s MaxAge: %+v", rep)
+		}
+		after, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rv := after.Repos["edge-rollout"].RolloutVerification
+		if rv == nil || !rv.InsecureSkipVerify || rv.MaxAgeSeconds != 2 {
+			t.Fatalf("expected RolloutVerification with InsecureSkipVerify=true and max_age_seconds=2, got %+v", rv)
+		}
+	})
+
+	// Rollout verification updating rc.Probe must rebuild estate rollup artifacts and readiness %,
+	// and replace obsolete unreachable diagnostics in rc.Error for rollout-owned statuses.
+	t.Run("rebuilds_estate_rollup_and_replaces_stale_rollout_error", func(t *testing.T) {
+		stateDir := t.TempDir()
+		headSHA := mustGit(t, repo, "rev-parse", "HEAD")
+		obs0 := commitTime.Add(5 * time.Second)
+		seedRep, runErr := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths: []string{repo},
+			StateDir:  stateDir,
+			Pack:      model.PackPQC,
+			Now:       func() time.Time { return obs0 },
+		})
+		if runErr != nil {
+			t.Fatalf("seed inventory run: %v", runErr)
+		}
+		if seedRep.Summary.TotalRepos != 1 {
+			t.Fatalf("unexpected seed report: %+v", seedRep.Summary)
+		}
+
+		// Attach a prior unreachable probe with a quantum-vulnerable live CBOM and obsolete error.
+		badLiveCBOM := `{"bomFormat":"CycloneDX","specVersion":"1.7","metadata":{"component":{"type":"application","name":"edge-rollout"}},"components":[{"type":"cryptographic-asset","name":"tls-legacy","bom-ref":"live-1","cryptoProperties":{"assetType":"protocol","protocolProperties":{"type":"tls","version":"1.2","cryptoRefArray":[]}}}]}`
+		badRel := "cboms/live/edge-rollout.initial.cbom.json"
+		badPath := filepath.Join(stateDir, filepath.FromSlash(badRel))
+		if err := os.MkdirAll(filepath.Dir(badPath), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(badPath, []byte(badLiveCBOM), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		badSum := sha256.Sum256([]byte(badLiveCBOM))
+		ckpt, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rc := ckpt.Repos["edge-rollout"]
+		rc.HeadSHA = headSHA
+		rc.Status = fleet.RepoAwaitingRollout
+		rc.Error = "1 of 1 live endpoint(s) unreachable"
+		rc.LivePlanSteps = 1
+		rc.AwaitingRolloutSteps = []string{"w2-live-tls"}
+		rc.Probe = &fleet.ProbeSummary{
+			EndpointsDiscovered:      1,
+			TargetsProbed:            1,
+			Reachable:                0,
+			Unreachable:              1,
+			ActiveFindings:           1,
+			ObservedAt:               obs0.Format(time.RFC3339Nano),
+			ObservationMaxAgeSeconds: 60,
+			Vantage:                  string(probe.VantageExternal),
+			TargetSpecs:              []string{"tls://api.example.com:443"},
+			CBOMPath:                 badRel,
+			CBOMSHA256:               hex.EncodeToString(badSum[:]),
+		}
+		ckpt.Repos["edge-rollout"] = rc
+		if saveErr := ckpt.Save(stateDir); saveErr != nil {
+			t.Fatal(saveErr)
+		}
+
+		// First re-probe reaches the endpoint but still has findings: rc.Error must replace the old unreachable error.
+		repStillBad, err := fleet.VerifyRollout(t.Context(), fleet.VerifyRolloutOptions{
+			StateDir: stateDir,
+			MaxAge:   60 * time.Second,
+			Now:      func() time.Time { return commitTime.Add(20 * time.Second) },
+			ProbeFunc: func(_ context.Context, _ []probe.Target, _ probe.Options, pol policy.Policy) (*fleet.ProbeObservation, error) {
+				return &fleet.ProbeObservation{
+					ObservedAt: commitTime.Add(15 * time.Second),
+					Report: &probe.Report{
+						TargetsProbed: 1,
+						Reachable:     1,
+						Scan: &model.ScanResult{
+							Repo:   "edge-rollout",
+							Policy: string(pol.Profile),
+							Pack:   pol.EffectivePack(),
+							ActiveFindings: []model.Finding{{
+								Fingerprint:    "fp-live-1",
+								RuleID:         policy.RuleTLSKEX,
+								File:           "tls://api.example.com:443",
+								Line:           1,
+								Message:        "classical kex remains",
+								Severity:       model.SeverityError,
+								Posture:        model.PostureQuantumVulnerable,
+								EvidenceSource: model.EvidenceWire,
+							}},
+						},
+					},
+				}, nil
+			},
+		})
+		if err != nil || !repStillBad.HasFailures() {
+			t.Fatalf("expected reachable finding-bearing failure, got err=%v rep=%+v", err, repStillBad)
+		}
+		midStatus, err := fleet.Status(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		midRC := findRepoCheckpoint(t, midStatus.Repos, "edge-rollout")
+		if strings.Contains(midRC.Error, "unreachable") || !strings.Contains(midRC.Error, "1 live finding(s) remain") {
+			t.Fatalf("expected stale unreachable diagnostic replaced by current finding reason, got %q", midRC.Error)
+		}
+
+		// Clean re-probe promotes and rebuilds estate rollup with the new live CBOM path & readiness %.
+		repOK, err := fleet.VerifyRollout(t.Context(), fleet.VerifyRolloutOptions{
+			StateDir: stateDir,
+			MaxAge:   60 * time.Second,
+			Now:      func() time.Time { return commitTime.Add(35 * time.Second) },
+			ProbeFunc: func(_ context.Context, _ []probe.Target, _ probe.Options, pol policy.Policy) (*fleet.ProbeObservation, error) {
+				return &fleet.ProbeObservation{
+					ObservedAt: commitTime.Add(30 * time.Second),
+					Report: &probe.Report{
+						TargetsProbed: 1,
+						Reachable:     1,
+						Scan: &model.ScanResult{
+							Repo:           "edge-rollout",
+							Policy:         string(pol.Profile),
+							Pack:           pol.EffectivePack(),
+							ActiveFindings: []model.Finding{},
+							Assets: []model.Asset{{
+								BomRef:    "tls-pqc-ready",
+								AssetType: "protocol",
+								Name:      "api.example.com:443",
+								File:      "tls://api.example.com:443",
+								Posture:   model.PostureQuantumSafe,
+							}},
+						},
+					},
+				}, nil
+			},
+		})
+		if err != nil || repOK.HasFailures() {
+			t.Fatalf("expected clean promotion, got err=%v rep=%+v", err, repOK)
+		}
+		finalStatus, err := fleet.Status(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		finalRC := findRepoCheckpoint(t, finalStatus.Repos, "edge-rollout")
+		if finalRC.Status != fleet.RepoRuntimeVerified || finalRC.Error != "" {
+			t.Fatalf("expected runtime_verified with empty Error, got %+v", finalRC)
+		}
+		if finalRC.RolloutVerification == nil || finalRC.RolloutVerification.InsecureSkipVerify {
+			t.Fatalf("expected InsecureSkipVerify=false on default VerifyRollout, got %+v", finalRC.RolloutVerification)
+		}
+		if finalStatus.Rollup == nil || !slices.Contains(finalStatus.Rollup.CBOMFiles, finalRC.Probe.CBOMPath) {
+			t.Fatalf("expected rebuilt rollup CBOMFiles to include %q, got %+v", finalRC.Probe.CBOMPath, finalStatus.Rollup)
+		}
+		if slices.Contains(finalStatus.Rollup.CBOMFiles, badRel) {
+			t.Fatalf("expected stale live CBOM %q replaced in rebuilt rollup, got %+v", badRel, finalStatus.Rollup.CBOMFiles)
+		}
+		if !finalStatus.Summary.EstateReadinessAvailable || finalStatus.Summary.EstateReadinessPct != 100.0 {
+			t.Fatalf("expected refreshed estate readiness 100.0%%, got %+v", finalStatus.Summary)
+		}
+		ndjsonBytes, err := os.ReadFile(filepath.Join(stateDir, filepath.FromSlash(finalStatus.Rollup.NDJSONPath)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(ndjsonBytes), "api.example.com:443") || strings.Contains(string(ndjsonBytes), "tls-legacy") {
+			t.Fatalf("expected estate NDJSON refreshed with new asset and without stale asset:\n%s", string(ndjsonBytes))
+		}
+	})
+
+	t.Run("persists_downgrade_and_invalidates_rollup_when_rebuild_fails", func(t *testing.T) {
+		stateDir := t.TempDir()
+		headSHA := mustGit(t, repo, "rev-parse", "HEAD")
+		obs0 := commitTime.Add(5 * time.Second)
+		badCBOMRel := "cboms/other-svc.cbom.json"
+		badCBOMFull := filepath.Join(stateDir, filepath.FromSlash(badCBOMRel))
+		if err := os.MkdirAll(filepath.Dir(badCBOMFull), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(badCBOMFull, []byte(`{"bomFormat":"CycloneDX"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		ckpt := fleet.NewCheckpoint("downgrade-fleet", string(policy.ProfileNSAHybrid2026), stateDir, fleet.Budget{}, obs0)
+		initProbe := &fleet.ProbeSummary{
+			EndpointsDiscovered:      1,
+			TargetsProbed:            1,
+			Reachable:                1,
+			ObservedAt:               obs0.Format(time.RFC3339Nano),
+			ObservationMaxAgeSeconds: 60,
+			Vantage:                  string(probe.VantageExternal),
+			TargetSpecs:              []string{"tls://api.example.com:443"},
+		}
+		ckpt.Repos["edge-rollout"] = fleet.RepoCheckpoint{
+			RepoID:               "edge-rollout",
+			RepoPath:             repo,
+			BaseBranch:           "main",
+			Policy:               string(policy.ProfileNSAHybrid2026),
+			Pack:                 model.PackPQC,
+			HeadSHA:              headSHA,
+			Status:               fleet.RepoRuntimeVerified,
+			RuntimeVerifiedSteps: []string{"w2-live-tls"},
+			Probe:                initProbe,
+			RolloutVerification: &fleet.RolloutVerification{
+				VerifiedAt:                obs0.Format(time.RFC3339Nano),
+				ObservedAt:                obs0.Format(time.RFC3339Nano),
+				VerifiedForHeadSHA:        headSHA,
+				Vantage:                   string(probe.VantageExternal),
+				MaxAgeSeconds:             60,
+				TargetsProbed:             1,
+				Reachable:                 1,
+				VerifiedSteps:             []string{"w2-live-tls"},
+				VerifiedObservationDigest: fleet.ObservationDigest(initProbe),
+			},
+			UpdatedAt: obs0.Format(time.RFC3339),
+		}
+		ckpt.Repos["other-svc"] = fleet.RepoCheckpoint{
+			RepoID:     "other-svc",
+			RepoPath:   repo,
+			BaseBranch: "main",
+			Policy:     string(policy.ProfileNSAHybrid2026),
+			Status:     fleet.RepoCompleted,
+			Scan: &fleet.ScanSummary{
+				CBOMPath:   badCBOMRel,
+				CBOMSHA256: strings.Repeat("0", 64),
+			},
+			UpdatedAt: obs0.Format(time.RFC3339),
+		}
+		ckpt.Rollup = &fleet.RollupArtifacts{NDJSONPath: "estate-assets.ndjson"}
+		if err := ckpt.Save(stateDir); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := fleet.VerifyRollout(t.Context(), fleet.VerifyRolloutOptions{
+			StateDir: stateDir,
+			RepoID:   "edge-rollout",
+			MaxAge:   60 * time.Second,
+			Now:      func() time.Time { return commitTime.Add(20 * time.Second) },
+			ProbeFunc: func(_ context.Context, _ []probe.Target, _ probe.Options, pol policy.Policy) (*fleet.ProbeObservation, error) {
+				return &fleet.ProbeObservation{
+					ObservedAt: commitTime.Add(15 * time.Second),
+					Report: &probe.Report{
+						TargetsProbed: 1,
+						Reachable:     1,
+						Scan: &model.ScanResult{
+							Repo:   "edge-rollout",
+							Policy: string(pol.Profile),
+							Pack:   pol.EffectivePack(),
+							ActiveFindings: []model.Finding{{
+								Fingerprint: "fp-reg", RuleID: policy.RuleTLSKEX, File: "tls://api.example.com:443", Line: 1,
+								Message: "regression", Severity: model.SeverityError, EvidenceSource: model.EvidenceWire,
+							}},
+						},
+					},
+				}, nil
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "digest mismatch") {
+			t.Fatalf("expected digest mismatch error from rollup rebuild, got %v", err)
+		}
+		after, loadErr := fleet.LoadCheckpoint(stateDir)
+		if loadErr != nil {
+			t.Fatal(loadErr)
+		}
+		gotRC := after.Repos["edge-rollout"]
+		if gotRC.Status != fleet.RepoAwaitingRollout || !gotRC.RolloutPending || gotRC.RolloutVerification != nil {
+			t.Fatalf("expected downgrade persisted despite rollup rebuild error, got %+v", gotRC)
+		}
+		if after.Rollup != nil {
+			t.Fatalf("expected stale rollup pointer invalidated, got %+v", after.Rollup)
+		}
+	})
+
+	t.Run("rechecks_freshness_against_commit_lock_clock_before_promotion", func(t *testing.T) {
+		stateDir := seedAwaiting(t)
+		obsAt := commitTime.Add(10 * time.Second)
+		var nowCalls atomic.Int32
+		rep, err := fleet.VerifyRollout(t.Context(), fleet.VerifyRolloutOptions{
+			StateDir: stateDir,
+			MaxAge:   60 * time.Second,
+			Now: func() time.Time {
+				// First call (Guard 3 outside lock) is fresh (+50s); commit lock call is stale (+65s).
+				if nowCalls.Add(1) == 1 {
+					return obsAt.Add(50 * time.Second)
+				}
+				return obsAt.Add(65 * time.Second)
+			},
+			ProbeFunc: cleanProbe(obsAt),
+		})
+		if err != nil {
+			t.Fatalf("VerifyRollout returned unexpected error: %v", err)
+		}
+		if !rep.HasFailures() || rep.ReposVerified != 0 || !rep.Outcomes[0].ObservationStale || rep.Outcomes[0].Status != fleet.RepoAwaitingRollout {
+			t.Fatalf("expected stale rejection from lock clock recheck, got %+v", rep)
+		}
+		if rep.Outcomes[0].ObservationAgeSeconds == nil || *rep.Outcomes[0].ObservationAgeSeconds != 65 {
+			t.Fatalf("expected recomputed observation_age_seconds=65 from lock clock, got %+v", rep.Outcomes[0].ObservationAgeSeconds)
+		}
+		after, loadErr := fleet.LoadCheckpoint(stateDir)
+		if loadErr != nil {
+			t.Fatal(loadErr)
+		}
+		if after.Repos["edge-rollout"].Status != fleet.RepoAwaitingRollout {
+			t.Fatalf("expected repo to remain awaiting_rollout, got %+v", after.Repos["edge-rollout"])
+		}
+	})
+
 	t.Run("artifact_write_failure_preserves_prior_checkpoint_and_failure_writes_matching_digests", func(t *testing.T) {
 		stateDir := seedAwaiting(t)
 		priorCBOMRel := "cboms/live/prior.cbom.json"
@@ -906,6 +1239,11 @@ func TestFleetUnreachableProbeAndResumePreserveAwaitingRollout(t *testing.T) {
 	}
 	corruptRC := corruptCkpt.Repos["unreach-svc"]
 	corruptRC.Probe.TargetSpecs = []string{"tls://live.example.invalid:443", "://bad-spec"}
+	corruptRC.LivePlanSteps = 1
+	corruptRC.RolloutPending = true
+	corruptRC.AwaitingRolloutSteps = []string{"w2-live-tls"}
+	corruptRC.RuntimeVerifiedSteps = nil
+	corruptRC.RolloutVerification = nil
 	corruptCkpt.Repos["unreach-svc"] = corruptRC
 	if saveErr := corruptCkpt.Save(stateDir); saveErr != nil {
 		t.Fatalf("save corrupted TargetSpecs checkpoint: %v", saveErr)
@@ -927,5 +1265,19 @@ func TestFleetUnreachableProbeAndResumePreserveAwaitingRollout(t *testing.T) {
 	rc4 := findRepoCheckpoint(t, rep4.Repos, "unreach-svc")
 	if rc4.Status != fleet.RepoFailed || rc4.Probe == nil || !slices.Contains(rc4.Probe.TargetSpecs, "tls://live.example.invalid:443") || !slices.Contains(rc4.Probe.TargetSpecs, "://bad-spec") {
 		t.Fatalf("expected Pass 4 to fail closed and preserve prior Probe.TargetSpecs, got %+v", rc4)
+	}
+	reloaded4, loadErr := fleet.LoadCheckpoint(stateDir)
+	if loadErr != nil {
+		t.Fatalf("reload checkpoint after Pass 4: %v", loadErr)
+	}
+	diskRC4 := reloaded4.Repos["unreach-svc"]
+	if diskRC4.Status != fleet.RepoFailed || !diskRC4.RolloutPending || diskRC4.Probe == nil ||
+		!slices.Contains(diskRC4.Probe.TargetSpecs, "tls://live.example.invalid:443") ||
+		!slices.Contains(diskRC4.Probe.TargetSpecs, "://bad-spec") ||
+		diskRC4.LivePlanSteps != 1 ||
+		!slices.Equal(diskRC4.AwaitingRolloutSteps, []string{"w2-live-tls"}) ||
+		len(diskRC4.RuntimeVerifiedSteps) != 0 ||
+		diskRC4.RolloutVerification != nil {
+		t.Fatalf("expected persisted Pass 4 checkpoint to retain Probe and rollout metadata, got %+v", diskRC4)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mattpjohnston/latis/internal/gitutil"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
 )
@@ -276,5 +277,78 @@ func TestRolloutDiagnosticPreservedWhenZeroStepAwaitingRollout(t *testing.T) {
 	got := ckpt.Repos["edge"]
 	if got.Status != RepoAwaitingRollout || got.Error != "1 of 1 live endpoint(s) unreachable" {
 		t.Fatalf("expected RepoAwaitingRollout with preserved diagnostic, got %+v", got)
+	}
+}
+
+func TestSetupErrorSkipsRepoFailedWhenLeaseReclaimed(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	repoDir := filepath.Join(root, "real-repo")
+	if err := os.MkdirAll(repoDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "clean.txt"), []byte("ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+
+	ckpt := NewCheckpoint("setup-race", "nsa-hybrid-2026", stateDir, Budget{}, t0)
+	ckpt.Repos["svc-race"] = RepoCheckpoint{
+		RepoID:     "svc-race",
+		RepoPath:   repoDir,
+		BaseBranch: "main",
+		Policy:     "nsa-hybrid-2026",
+		Status:     RepoAwaitingRollout,
+		UpdatedAt:  t0.Format(time.RFC3339),
+	}
+	if err := ckpt.Save(stateDir); err != nil {
+		t.Fatal(err)
+	}
+
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := gitutil.Command(t.Context(), repoDir, args...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.name", "Test")
+	runGit("config", "user.email", "test@example.invalid")
+	runGit("add", ".")
+	runGit("commit", "-m", "init")
+
+	var calls atomic.Int32
+	stolenClock := func() time.Time {
+		n := calls.Add(1)
+		// Dispatcher claim (1) and saveLocked (2) use t0; worker ReleaseLease after wtErr (>= 3)
+		// sees expired TTL and fails closed with ErrStaleFencingToken.
+		if n >= 3 {
+			return t0.Add(10 * time.Minute)
+		}
+		return t0
+	}
+	tx := &fleetCheckpointTx{
+		absStateDir: stateDir,
+		ckpt:        ckpt,
+		nowFn:       stolenClock,
+	}
+	work := repoWork{
+		target:    RepoTarget{ID: "svc-race", Path: repoDir, BaseBranch: "main"},
+		headSHA:   "000000000000000000000000000000000000dead",
+		repoSteps: []plan.Step{{ID: "w1-runtime-floors", Wave: 1}},
+	}
+	err := runConcurrentMigrations(t.Context(), Options{StateDir: stateDir}, nil, tx, []repoWork{work}, nil, false, 1, true, stolenClock)
+	if !errors.Is(err, ErrStaleFencingToken) {
+		t.Fatalf("expected ErrStaleFencingToken when lease expired before setup-error cleanup, got %v", err)
+	}
+	after, loadErr := LoadCheckpoint(stateDir)
+	if loadErr != nil {
+		t.Fatal(loadErr)
+	}
+	if got := after.Repos["svc-race"].Status; got != RepoAwaitingRollout {
+		t.Fatalf("stale worker must not overwrite repo status on failed ReleaseLease, got %q", got)
 	}
 }

@@ -3087,9 +3087,11 @@ echo "https://github.com/example/fleet/pull/1"
 			t.Fatalf("expected pre-push durable PendingCreateSHA=%s after SIGKILL, got %+v", pushedSHA, pr)
 		}
 
-		// Recovery run with a DIFFERENT git commit timestamp produces a new commit SHA and MUST
-		// reconcile origin/pqc/w2-tls-proxy == pushedSHA into OriginCommitSHA, force-with-lease push,
-		// and open PR #1 cleanly!
+		// Recovery runs immediately without waiting for the 5-minute TTL because holding
+		// .latis-fleet.run.lock proves the SIGKILLed child fleet.Run is dead and reaps its
+		// internal lease while preserving PendingCreateSHA, reconciling
+		// origin/pqc/w2-tls-proxy == pushedSHA into OriginCommitSHA, force-with-lease pushing,
+		// and opening PR #1 cleanly.
 		prsFile2, _ := installStatefulGH(t, root)
 		calls := 0
 		rep, err := fleet.Run(t.Context(), fleet.Options{
@@ -3189,6 +3191,8 @@ exit 1
 `, prsFile, prsFile)
 				registerFleetGHHook(t, root, hookScript)
 
+				// Recovery runs immediately without waiting for the 5-minute TTL because
+				// .latis-fleet.run.lock reaps the crashed run's internal lease while keeping PendingCreateSHA.
 				calls := 0
 				rep, err := fleet.Run(t.Context(), fleet.Options{
 					RepoPaths:   []string{repoA, repoB},

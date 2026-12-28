@@ -5,6 +5,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"sort"
 	"testing"
 	"time"
 
@@ -159,6 +160,7 @@ func pickTarget(rng *rand.Rand, ref *refModel, repos, steps, owners []string, kn
 		for id := range ref.leases {
 			ids = append(ids, id)
 		}
+		sort.Strings(ids)
 		l := ref.leases[ids[rng.IntN(len(ids))]]
 		return l.taskID, l.ownerID, l.token
 	}

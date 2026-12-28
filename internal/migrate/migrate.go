@@ -22,6 +22,13 @@ import (
 	"github.com/mattpjohnston/latis/internal/scanner"
 )
 
+func eventRepoIdentity(opts Options) string {
+	if strings.TrimSpace(opts.EventRepo) != "" {
+		return opts.EventRepo
+	}
+	return opts.RepoRoot
+}
+
 // Run executes the deterministic factual-tier planner, filters steps, and runs either
 // a zero-mutation dry-run or the closed-loop stacked-branch remediation engine.
 func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
@@ -74,7 +81,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 		if report != nil {
 			payload["summary"] = report.Summary
 		}
-		emitter.Emit(EventRunCompleted, opts.RepoRoot, "", 0, payload)
+		emitter.Emit(EventRunCompleted, eventRepoIdentity(opts), "", 0, payload)
 	}()
 
 	if opts.Wave < 0 || opts.Wave > 3 {
@@ -176,7 +183,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			Runner:                 "none",
 			Steps:                  []StepReport{},
 		}
-		emitter.Emit(EventRunStarted, opts.RepoRoot, "", 0, map[string]any{
+		emitter.Emit(EventRunStarted, eventRepoIdentity(opts), "", 0, map[string]any{
 			"scope":             "migrate",
 			"nested":            opts.Nested,
 			"policy":            report.Policy,
@@ -277,7 +284,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	if challengerRunner != nil {
 		report.Challenger = challengerRunner.Name()
 	}
-	emitter.Emit(EventRunStarted, opts.RepoRoot, "", 0, map[string]any{
+	emitter.Emit(EventRunStarted, eventRepoIdentity(opts), "", 0, map[string]any{
 		"scope":       "migrate",
 		"nested":      opts.Nested,
 		"policy":      report.Policy,
@@ -448,7 +455,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			sRep.SkipReason = "live-infra steps require operator rollout and fresh latis probe / fleet verify-rollout verification"
 			statusByID[step.ID] = sRep.Status
 			logProgress(opts.Progress, "latis migrate: step %s -> awaiting_rollout (%s)", step.ID, sRep.SkipReason)
-			emitter.Emit(EventStepCompleted, opts.RepoRoot, step.ID, 0, map[string]any{"status": sRep.Status, "skip_reason": sRep.SkipReason})
+			emitter.Emit(EventStepCompleted, eventRepoIdentity(opts), step.ID, 0, map[string]any{"status": sRep.Status, "skip_reason": sRep.SkipReason})
 			report.Steps = append(report.Steps, sRep)
 			continue
 		}
@@ -457,7 +464,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			sRep.SkipReason = "step has no target branch"
 			statusByID[step.ID] = sRep.Status
 			logProgress(opts.Progress, "latis migrate: step %s -> skipped (%s)", step.ID, sRep.SkipReason)
-			emitter.Emit(EventStepCompleted, opts.RepoRoot, step.ID, 0, map[string]any{"status": sRep.Status, "skip_reason": sRep.SkipReason})
+			emitter.Emit(EventStepCompleted, eventRepoIdentity(opts), step.ID, 0, map[string]any{"status": sRep.Status, "skip_reason": sRep.SkipReason})
 			report.Steps = append(report.Steps, sRep)
 			continue
 		}
@@ -467,7 +474,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			sRep.SkipReason = abortRunReason
 			statusByID[step.ID] = sRep.Status
 			logProgress(opts.Progress, "latis migrate: step %s -> skipped (%s)", step.ID, sRep.SkipReason)
-			emitter.Emit(EventStepCompleted, opts.RepoRoot, step.ID, 0, map[string]any{"status": sRep.Status, "skip_reason": sRep.SkipReason})
+			emitter.Emit(EventStepCompleted, eventRepoIdentity(opts), step.ID, 0, map[string]any{"status": sRep.Status, "skip_reason": sRep.SkipReason})
 			report.Steps = append(report.Steps, sRep)
 			continue
 		}
@@ -477,7 +484,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			sRep.SkipReason = fmt.Sprintf("wave %d aborted after %s", step.Wave, culprit)
 			statusByID[step.ID] = sRep.Status
 			logProgress(opts.Progress, "latis migrate: step %s -> skipped (%s)", step.ID, sRep.SkipReason)
-			emitter.Emit(EventStepCompleted, opts.RepoRoot, step.ID, 0, map[string]any{"status": sRep.Status, "skip_reason": sRep.SkipReason})
+			emitter.Emit(EventStepCompleted, eventRepoIdentity(opts), step.ID, 0, map[string]any{"status": sRep.Status, "skip_reason": sRep.SkipReason})
 			report.Steps = append(report.Steps, sRep)
 			continue
 		}
@@ -487,7 +494,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			sRep.SkipReason = fmt.Sprintf("dependency %s did not verify (%s)", unmetDep, statusByID[unmetDep])
 			statusByID[step.ID] = sRep.Status
 			logProgress(opts.Progress, "latis migrate: step %s -> skipped (%s)", step.ID, sRep.SkipReason)
-			emitter.Emit(EventStepCompleted, opts.RepoRoot, step.ID, 0, map[string]any{"status": sRep.Status, "skip_reason": sRep.SkipReason})
+			emitter.Emit(EventStepCompleted, eventRepoIdentity(opts), step.ID, 0, map[string]any{"status": sRep.Status, "skip_reason": sRep.SkipReason})
 			report.Steps = append(report.Steps, sRep)
 			continue
 		}
@@ -497,7 +504,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			sRep.SkipReason = fmt.Sprintf("base branch %s does not exist in git", step.BaseBranch)
 			statusByID[step.ID] = sRep.Status
 			logProgress(opts.Progress, "latis migrate: step %s -> skipped (%s)", step.ID, sRep.SkipReason)
-			emitter.Emit(EventStepCompleted, opts.RepoRoot, step.ID, 0, map[string]any{"status": sRep.Status, "skip_reason": sRep.SkipReason})
+			emitter.Emit(EventStepCompleted, eventRepoIdentity(opts), step.ID, 0, map[string]any{"status": sRep.Status, "skip_reason": sRep.SkipReason})
 			report.Steps = append(report.Steps, sRep)
 			continue
 		}
@@ -518,7 +525,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			}
 		}
 
-		emitter.Emit(EventStepStarted, opts.RepoRoot, step.ID, 0, map[string]any{"wave": step.Wave, "scope": step.Scope, "branch": step.Branch, "base_branch": step.BaseBranch})
+		emitter.Emit(EventStepStarted, eventRepoIdentity(opts), step.ID, 0, map[string]any{"wave": step.Wave, "scope": step.Scope, "branch": step.Branch, "base_branch": step.BaseBranch})
 		executed, pendingRcpt, runnerErr := executeStep(ctx, opts, emitter, runner, resolveRunner, challengerRunner, step, scanRes, prompts, maxAttempts, primaryHead, protectedBaseBranches, initialPrimaryUntracked, explicitManifest, requiredManifestDigest)
 		if runnerErr != nil {
 			report.Summary = summarizeSteps(report.Steps)
@@ -529,7 +536,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			return report, runnerErr
 		}
 		if ctx.Err() != nil {
-			emitter.Emit(EventStepCompleted, opts.RepoRoot, step.ID, len(executed.Attempts), map[string]any{
+			emitter.Emit(EventStepCompleted, eventRepoIdentity(opts), step.ID, len(executed.Attempts), map[string]any{
 				"status":         executed.Status,
 				"verified":       false,
 				"commit_sha":     "",
@@ -573,7 +580,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 				if rel, inside := relativePathInsideRepo(opts.RepoRoot, pendingRcpt.destPath); inside {
 					initialPrimaryUntracked[rel] = true
 				}
-				emitter.Emit(EventReceiptWritten, opts.RepoRoot, step.ID, pendingRcpt.attempt, map[string]any{
+				emitter.Emit(EventReceiptWritten, eventRepoIdentity(opts), step.ID, pendingRcpt.attempt, map[string]any{
 					"receipt_id": pendingRcpt.rcpt.ReceiptID,
 					"path":       pendingRcpt.destPath,
 					"verdict":    pendingRcpt.rcpt.Verdict,
@@ -581,7 +588,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 				})
 			}
 		}
-		emitter.Emit(EventStepCompleted, opts.RepoRoot, step.ID, len(executed.Attempts), map[string]any{
+		emitter.Emit(EventStepCompleted, eventRepoIdentity(opts), step.ID, len(executed.Attempts), map[string]any{
 			"status":         executed.Status,
 			"verified":       executed.Verified,
 			"commit_sha":     executed.CommitSHA,
@@ -822,7 +829,7 @@ func executeStep(
 			requiredManifest: explicitManifest,
 		})
 		for _, chk := range checks {
-			emitter.Emit(EventCheckResult, opts.RepoRoot, step.ID, trace.Attempt, chk)
+			emitter.Emit(EventCheckResult, eventRepoIdentity(opts), step.ID, trace.Attempt, chk)
 		}
 		trace.ChangedFiles = changed
 		trace.Checks = checks
@@ -840,14 +847,14 @@ func executeStep(
 
 		logProgress(opts.Progress, "latis migrate: step %s attempt %d/%d -> challenger review (%s)...", step.ID, trace.Attempt, maxAttempts, challengerRunner.Name())
 		chalRes, chalCheck := runChallengerAtCommit(ctx, opts, challengerRunner, step, trace.Attempt, baseSHA, commitSHA, checks, baseAgentPol)
-		emitter.Emit(EventChallengerResult, opts.RepoRoot, step.ID, trace.Attempt, map[string]any{
+		emitter.Emit(EventChallengerResult, eventRepoIdentity(opts), step.ID, trace.Attempt, map[string]any{
 			"runner":  chalRes.Runner,
 			"model":   chalRes.Model,
 			"verdict": chalRes.Verdict,
 			"summary": chalRes.Summary,
 			"error":   chalRes.Error,
 		})
-		emitter.Emit(EventCheckResult, opts.RepoRoot, step.ID, trace.Attempt, chalCheck)
+		emitter.Emit(EventCheckResult, eventRepoIdentity(opts), step.ID, trace.Attempt, chalCheck)
 		trace.Challenger = &chalRes
 		trace.Checks = append(trace.Checks, chalCheck)
 		trace.Passed = chalCheck.Passed
@@ -996,7 +1003,7 @@ func executeStep(
 		})
 
 		logProgress(opts.Progress, "latis migrate: step %s attempt %d/%d (%s)...", step.ID, attempt, maxAttempts, runner.Name())
-		emitter.Emit(EventAttemptStarted, opts.RepoRoot, step.ID, attempt, map[string]any{"runner": runner.Name(), "max_attempts": maxAttempts})
+		emitter.Emit(EventAttemptStarted, eventRepoIdentity(opts), step.ID, attempt, map[string]any{"runner": runner.Name(), "max_attempts": maxAttempts})
 
 		attemptCtx, attemptCancel := context.WithTimeout(ctx, opts.AgentTimeout)
 		resp, agentErr := runner.Run(attemptCtx, AgentRequest{

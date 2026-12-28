@@ -208,11 +208,11 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve state dir: %w", err)
 	}
-	releaseLock, lockErr := acquireStateDirLock(ctx, absStateDir)
+	releaseRunLock, lockErr := acquireStateDirRunLock(ctx, absStateDir)
 	if lockErr != nil {
 		return nil, lockErr
 	}
-	defer releaseLock()
+	defer releaseRunLock()
 
 	// Validate runner & challenger configuration up front before mutating checkpoints or repositories.
 	var resolvedChallenger migrate.AgentRunner
@@ -254,12 +254,29 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	// cumulative --max-open-prs bounds survive default (non-resume) runs.
 	// Fail closed if an existing checkpoint cannot be parsed or fails invariant checks.
 	var (
-		ckpt       *Checkpoint
-		priorRepos = map[string]RepoCheckpoint{}
-		resumed    bool
+		ckpt          *Checkpoint
+		lastDiskUsage BudgetUsage
+		priorRepos    = map[string]RepoCheckpoint{}
+		resumed       bool
 	)
+	releaseInitLock, initLockErr := acquireStateDirLock(ctx, absStateDir)
+	if initLockErr != nil {
+		return nil, initLockErr
+	}
 	loaded, loadErr := LoadCheckpoint(absStateDir)
 	if loadErr == nil {
+		// Holding stateDirRunLockRelPath proves no other fleet.Run process is alive,
+		// so reap stale fleet-internal worker leases immediately before resuming or validating budgets.
+		if reapedInternal := loaded.reapInternalLeases(nowFn()); len(reapedInternal) > 0 {
+			if saveErr := loaded.Save(absStateDir); saveErr != nil {
+				releaseInitLock()
+				return nil, saveErr
+			}
+		}
+	}
+	releaseInitLock()
+	if loadErr == nil {
+		lastDiskUsage = loaded.Usage
 		for id, rc := range loaded.Repos {
 			priorRepos[id] = rc
 		}
@@ -282,6 +299,13 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			for key, pr := range loaded.PRs {
 				ckpt.PRs[key] = pr
 			}
+			// Preserve unresolved pending-rollout records before the first Stage 1 save so
+			// --fail-fast, cancellation, crashes, or --tags subsets never drop sibling rollout obligations.
+			for id, rc := range loaded.Repos {
+				if rc.hasPendingRollout() {
+					ckpt.Repos[id] = rc
+				}
+			}
 			// Preserve monotonic fencing counter, cumulative standalone PRs, and unexpired active leases
 			// across non-resume runs so fencing tokens are never reissued, live workers cannot be
 			// double-claimed, and standalone PR reservations remain bounded.
@@ -301,14 +325,23 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	if ckpt == nil {
 		ckpt = NewCheckpoint(fleetName, defaultPolicyName, absStateDir, opts.Budget, nowFn())
 	}
+	if err := validateBudgetAgainstReservations(ckpt, nowFn().UTC()); err != nil {
+		return nil, err
+	}
 	ckpt.Pack = effectivePack(defaultPack)
 	ckpt.MigrateEnabled = opts.Migrate
 	ckpt.DryRun = opts.DryRun
+	tx := &fleetCheckpointTx{
+		absStateDir:   absStateDir,
+		ckpt:          ckpt,
+		lastDiskUsage: lastDiskUsage,
+		nowFn:         nowFn,
+	}
 
 	// Reconcile previously opened, closed (potentially reopened), and pending-create PRs
 	// against live GitHub PR state before calculating available --max-open-prs budget or trusting receipts.
 	if opts.OpenPRs && !opts.DryRun {
-		if recErr := reconcileRemotePRStates(ctx, absStateDir, ckpt, targets, nowFn); recErr != nil {
+		if recErr := reconcileRemotePRStates(ctx, absStateDir, ckpt, targets, nowFn, tx); recErr != nil {
 			return nil, recErr
 		}
 	}
@@ -353,7 +386,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	}
 	// When no tag subset filter is active, prune repositories removed from the fleet definition
 	// so stale CBOMs and historical failures never pollute estate rollups or HasFailures().
-	if resumed && len(opts.Tags) == 0 {
+	if len(opts.Tags) == 0 {
 		for id := range ckpt.Repos {
 			if !activeIDs[id] {
 				delete(ckpt.Repos, id)
@@ -426,11 +459,14 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 		if scanErr != nil {
 			rc.Status = RepoFailed
 			rc.StalledHeadSHA = headSHA
+			preservePriorRolloutMetadata(&rc, priorRC, hadPrior, priorSamePack)
 			rc.Error = fmt.Sprintf("scan failed: %v", scanErr)
 			rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
-			ckpt.Repos[tgt.ID] = rc
-			ckpt.UpdatedAt = rc.UpdatedAt
-			if saveErr := ckpt.Save(absStateDir); saveErr != nil {
+			if saveErr := tx.withLock(ctx, func(c *Checkpoint) error {
+				c.Repos[tgt.ID] = rc
+				c.UpdatedAt = rc.UpdatedAt
+				return nil
+			}); saveErr != nil {
 				return nil, saveErr
 			}
 			works = append(works, repoWork{target: tgt, pol: pol, headSHA: headSHA, hasError: true})
@@ -456,11 +492,14 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 		if cbomErr != nil {
 			rc.Status = RepoFailed
 			rc.StalledHeadSHA = headSHA
+			preservePriorRolloutMetadata(&rc, priorRC, hadPrior, priorSamePack)
 			rc.Error = fmt.Sprintf("render CBOM: %v", cbomErr)
 			rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
-			ckpt.Repos[tgt.ID] = rc
-			ckpt.UpdatedAt = rc.UpdatedAt
-			if saveErr := ckpt.Save(absStateDir); saveErr != nil {
+			if saveErr := tx.withLock(ctx, func(c *Checkpoint) error {
+				c.Repos[tgt.ID] = rc
+				c.UpdatedAt = rc.UpdatedAt
+				return nil
+			}); saveErr != nil {
 				return nil, saveErr
 			}
 			works = append(works, repoWork{target: tgt, pol: pol, headSHA: headSHA, hasError: true})
@@ -507,11 +546,14 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			if discErr != nil {
 				rc.Status = RepoFailed
 				rc.StalledHeadSHA = headSHA
+				preservePriorRolloutMetadata(&rc, priorRC, hadPrior, priorSamePack)
 				rc.Error = fmt.Sprintf("endpoint discovery failed: %v", discErr)
 				rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
-				ckpt.Repos[tgt.ID] = rc
-				ckpt.UpdatedAt = rc.UpdatedAt
-				if saveErr := ckpt.Save(absStateDir); saveErr != nil {
+				if saveErr := tx.withLock(ctx, func(c *Checkpoint) error {
+					c.Repos[tgt.ID] = rc
+					c.UpdatedAt = rc.UpdatedAt
+					return nil
+				}); saveErr != nil {
 					return nil, saveErr
 				}
 				works = append(works, repoWork{target: tgt, pol: pol, headSHA: headSHA, hasError: true})
@@ -540,6 +582,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 						rc.Status = RepoFailed
 						rc.StalledHeadSHA = headSHA
 						rc.Probe = priorRC.Probe
+						rc.RolloutPending = priorRC.hasPendingRollout()
 						rc.RolloutVerification = priorRC.RolloutVerification
 						rc.LivePlanSteps = priorRC.LivePlanSteps
 						rc.AwaitingRolloutSteps = slices.Clone(priorRC.AwaitingRolloutSteps)
@@ -548,7 +591,11 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 						rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 						ckpt.Repos[tgt.ID] = rc
 						ckpt.UpdatedAt = rc.UpdatedAt
-						if saveErr := ckpt.Save(absStateDir); saveErr != nil {
+						if saveErr := tx.withLock(ctx, func(c *Checkpoint) error {
+							c.Repos[tgt.ID] = rc
+							c.UpdatedAt = rc.UpdatedAt
+							return nil
+						}); saveErr != nil {
 							return nil, saveErr
 						}
 						works = append(works, repoWork{target: tgt, pol: pol, headSHA: headSHA, hasError: true})
@@ -584,11 +631,14 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 					if pErr != nil {
 						rc.Status = RepoFailed
 						rc.StalledHeadSHA = headSHA
+						preservePriorRolloutMetadata(&rc, priorRC, hadPrior, priorSamePack)
 						rc.Error = fmt.Sprintf("live probe failed: %v", pErr)
 						rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
-						ckpt.Repos[tgt.ID] = rc
-						ckpt.UpdatedAt = rc.UpdatedAt
-						if saveErr := ckpt.Save(absStateDir); saveErr != nil {
+						if saveErr := tx.withLock(ctx, func(c *Checkpoint) error {
+							c.Repos[tgt.ID] = rc
+							c.UpdatedAt = rc.UpdatedAt
+							return nil
+						}); saveErr != nil {
 							return nil, saveErr
 						}
 						works = append(works, repoWork{target: tgt, pol: pol, headSHA: headSHA, hasError: true})
@@ -656,28 +706,18 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 		remPlan := plan.Build(planScan, tgt.BaseBranch)
 		repoSteps := executableRepoSteps(remPlan.Steps, tgt.Targets)
 		liveSteps := liveInfraSteps(remPlan.Steps)
-		priorUnreachableRollout := priorRC.hasUnreachableProbe()
-		preservePriorRollout := resumed && !opts.ProbeLive && hadPrior && priorSamePack &&
-			(priorRC.Status == RepoAwaitingRollout || len(priorRC.AwaitingRolloutSteps) > 0 || priorUnreachableRollout)
+		preservePriorRollout := !opts.ProbeLive && hadPrior && priorSamePack && priorRC.hasPendingRollout()
 		if preservePriorRollout {
-			if priorRC.Probe != nil {
-				copiedProbe := *priorRC.Probe
-				copiedProbe.FindingRules = slices.Clone(priorRC.Probe.FindingRules)
-				copiedProbe.TargetSpecs = slices.Clone(priorRC.Probe.TargetSpecs)
-				if rc.Probe != nil && rc.Probe.EndpointsDiscovered > copiedProbe.EndpointsDiscovered {
-					copiedProbe.EndpointsDiscovered = rc.Probe.EndpointsDiscovered
+			preservePriorRolloutMetadata(&rc, priorRC, hadPrior, priorSamePack)
+			rc.LivePlanSteps = max(rc.LivePlanSteps, len(liveSteps))
+			if len(liveSteps) > 0 {
+				mergedAwait := make(map[string]bool, len(rc.AwaitingRolloutSteps)+len(liveSteps))
+				for _, sid := range rc.AwaitingRolloutSteps {
+					mergedAwait[sid] = true
 				}
-				rc.Probe = &copiedProbe
-			}
-			rc.LivePlanSteps = max(priorRC.LivePlanSteps, len(liveSteps))
-			mergedAwait := make(map[string]bool, len(priorRC.AwaitingRolloutSteps)+len(liveSteps))
-			for _, sid := range priorRC.AwaitingRolloutSteps {
-				mergedAwait[sid] = true
-			}
-			for _, s := range liveSteps {
-				mergedAwait[s.ID] = true
-			}
-			if len(mergedAwait) > 0 {
+				for _, s := range liveSteps {
+					mergedAwait[s.ID] = true
+				}
 				awaitIDs := make([]string, 0, len(mergedAwait))
 				for sid := range mergedAwait {
 					awaitIDs = append(awaitIDs, sid)
@@ -685,12 +725,11 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 				sort.Strings(awaitIDs)
 				rc.AwaitingRolloutSteps = awaitIDs
 			}
-			rc.RuntimeVerifiedSteps = nil
-			rc.RolloutVerification = nil
 		}
 		unreachableRollout := opts.ProbeLive && rc.Probe != nil && rc.Probe.TargetsProbed > 0 &&
 			(rc.Probe.Unreachable > 0 || rc.Probe.Reachable < rc.Probe.TargetsProbed)
 		rolloutPending := len(liveSteps) > 0 || unreachableRollout || preservePriorRollout
+		rc.RolloutPending = rolloutPending
 		waveCounts := map[int]int{}
 		planBranches := make(map[string]string, len(repoSteps))
 		for _, s := range repoSteps {
@@ -779,9 +818,11 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			}
 		}
 		rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
-		ckpt.Repos[tgt.ID] = rc
-		ckpt.UpdatedAt = rc.UpdatedAt
-		if saveErr := ckpt.Save(absStateDir); saveErr != nil {
+		if saveErr := tx.withLock(ctx, func(c *Checkpoint) error {
+			c.Repos[tgt.ID] = rc
+			c.UpdatedAt = rc.UpdatedAt
+			return nil
+		}); saveErr != nil {
 			return nil, saveErr
 		}
 
@@ -799,12 +840,17 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 		})
 	}
 
-	// Stage 2: Multi-repo estate CycloneDX CBOM rollup + DuckDB SQL generation.
-	if err := buildAndWriteEstateRollup(absStateDir, ckpt, activeIDs); err != nil {
-		return nil, err
+	// Stage 2: Build estate CycloneDX CBOM rollup + DuckDB SQL outside the short checkpoint lock,
+	// then reload and publish the rollup metadata atomically under lock.
+	rollupArt, rollupErr := buildAndWriteEstateRollupArtifacts(absStateDir, ckpt, activeIDs)
+	if rollupErr != nil {
+		return nil, rollupErr
 	}
-	ckpt.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
-	if err := ckpt.Save(absStateDir); err != nil {
+	if err := tx.withLock(ctx, func(c *Checkpoint) error {
+		c.Rollup = rollupArt
+		c.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 
@@ -827,92 +873,9 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			return compareRepoPriority(ckpt.Repos[candidates[i].target.ID], ckpt.Repos[candidates[j].target.ID])
 		})
 
-		if concurrency > 1 {
-			if concErr := runConcurrentMigrations(ctx, opts, emitter, absStateDir, ckpt, candidates, priorRepos, resumed, concurrency, nowFn); concErr != nil {
-				return nil, concErr
-			}
-		} else {
-			for _, w := range candidates {
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
-				rc := ckpt.Repos[w.target.ID]
-				repoSteps := w.repoSteps
-				if len(repoSteps) == 0 {
-					if w.rolloutPending {
-						rc.Status = RepoAwaitingRollout
-					} else {
-						rc.Status = RepoCompleted
-						rc.Error = ""
-					}
-					rc.StalledHeadSHA = ""
-					rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
-					ckpt.Repos[w.target.ID] = rc
-					ckpt.UpdatedAt = rc.UpdatedAt
-					if saveErr := ckpt.Save(absStateDir); saveErr != nil {
-						return nil, saveErr
-					}
-					continue
-				}
-
-				now := nowFn()
-				ckpt.ReapExpiredLeases(now)
-				resRepos, resSteps, _, sumErr := ckpt.sumLeaseReservations("", now)
-				if sumErr != nil {
-					return nil, sumErr
-				}
-
-				// Enforce fleet-wide MaxRepos budget before starting migration on this repo (including active lease reservations).
-				if opts.Budget.MaxRepos > 0 && addSumExceeds(ckpt.Usage.ReposMigrated, resRepos, 1, opts.Budget.MaxRepos) {
-					if !w.priorStalled {
-						rc.Status = RepoBudgetDeferred
-						ckpt.Usage.ReposDeferred++
-					}
-					rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
-					ckpt.Repos[w.target.ID] = rc
-					ckpt.UpdatedAt = rc.UpdatedAt
-					logFleetProgress(opts.Progress, "latis fleet: [%s] deferred (max_repos=%d reached)", w.target.ID, opts.Budget.MaxRepos)
-					if saveErr := ckpt.Save(absStateDir); saveErr != nil {
-						return nil, saveErr
-					}
-					continue
-				}
-
-				// Enforce fleet-wide MaxSteps before starting a repo (including active lease reservations).
-				if opts.Budget.MaxSteps > 0 && addSumExceeds(ckpt.Usage.StepsExecuted, resSteps, 1, opts.Budget.MaxSteps) {
-					if !w.priorStalled {
-						rc.Status = RepoBudgetDeferred
-						ckpt.Usage.ReposDeferred++
-					}
-					rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
-					ckpt.Repos[w.target.ID] = rc
-					ckpt.UpdatedAt = rc.UpdatedAt
-					logFleetProgress(opts.Progress, "latis fleet: [%s] deferred (max_steps=%d reached)", w.target.ID, opts.Budget.MaxSteps)
-					if saveErr := ckpt.Save(absStateDir); saveErr != nil {
-						return nil, saveErr
-					}
-					continue
-				}
-
-				effMaxWave := effectiveMaxWave(opts.Budget.MaxWave, w.target.Wave)
-				if conflict, hasConflict := ckpt.repoHasConflictingLease(w.target.ID, conflictCheckSteps(repoSteps, w.pol.EffectivePack()), nowFn()); hasConflict {
-					return nil, fmt.Errorf("%w: repo %s has active lease %s held by %q until %s (token=%d)",
-						ErrLeaseConflict, w.target.ID, conflict.TaskID, conflict.OwnerID, conflict.ExpiresAt, conflict.FencingToken)
-				}
-				migSum, finalStatus, ranStep, detailMsg, migErr := executeBudgetedRepoMigration(
-					ctx, opts, emitter, absStateDir, ckpt, w.target, w.pol, w.headSHA, w.scanRes, repoSteps, effMaxWave, w.migKey, resumed, nowFn,
-				)
-				if saveErr := applyRepoMigrationOutcome(
-					ckpt, absStateDir, w, priorRepos, opts.DryRun,
-					migSum, finalStatus, ranStep, detailMsg, migErr, nowFn,
-				); saveErr != nil {
-					return nil, saveErr
-				}
-				rc = ckpt.Repos[w.target.ID]
-				if opts.FailFast && (rc.Status == RepoFailed || rc.Status == RepoPlateau) {
-					break
-				}
-			}
+		useWorktree := concurrency > 1 && !opts.DryRun
+		if concErr := runConcurrentMigrations(ctx, opts, emitter, tx, candidates, priorRepos, resumed, concurrency, useWorktree, nowFn); concErr != nil {
+			return nil, concErr
 		}
 	}
 
@@ -1431,12 +1394,47 @@ type remotePRView struct {
 	IsCrossRepository bool   `json:"isCrossRepository"`
 }
 
+func preservePriorRolloutMetadata(rc *RepoCheckpoint, priorRC RepoCheckpoint, hadPrior, priorSamePack bool) {
+	if !hadPrior || !priorSamePack || !priorRC.hasPendingRollout() {
+		return
+	}
+	rc.RolloutPending = true
+	if priorRC.Probe != nil {
+		copiedProbe := *priorRC.Probe
+		copiedProbe.FindingRules = slices.Clone(priorRC.Probe.FindingRules)
+		copiedProbe.TargetSpecs = slices.Clone(priorRC.Probe.TargetSpecs)
+		if rc.Probe != nil && rc.Probe.EndpointsDiscovered > copiedProbe.EndpointsDiscovered {
+			copiedProbe.EndpointsDiscovered = rc.Probe.EndpointsDiscovered
+		}
+		rc.Probe = &copiedProbe
+	}
+	rc.LivePlanSteps = max(rc.LivePlanSteps, priorRC.LivePlanSteps)
+	if len(priorRC.AwaitingRolloutSteps) > 0 {
+		mergedAwait := make(map[string]bool, len(rc.AwaitingRolloutSteps)+len(priorRC.AwaitingRolloutSteps))
+		for _, sid := range rc.AwaitingRolloutSteps {
+			mergedAwait[sid] = true
+		}
+		for _, sid := range priorRC.AwaitingRolloutSteps {
+			mergedAwait[sid] = true
+		}
+		awaitIDs := make([]string, 0, len(mergedAwait))
+		for sid := range mergedAwait {
+			awaitIDs = append(awaitIDs, sid)
+		}
+		sort.Strings(awaitIDs)
+		rc.AwaitingRolloutSteps = awaitIDs
+	}
+	rc.RuntimeVerifiedSteps = nil
+	rc.RolloutVerification = nil
+}
+
 func reconcileRemotePRStates(
 	ctx context.Context,
 	absStateDir string,
 	ckpt *Checkpoint,
 	targets []RepoTarget,
 	nowFn func() time.Time,
+	tx *fleetCheckpointTx,
 ) error {
 	if ckpt == nil || len(ckpt.PRs) == 0 {
 		return nil
@@ -1855,9 +1853,18 @@ func reconcileRemotePRStates(
 		}
 	}
 	if changed {
-		ckpt.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
-		if saveErr := ckpt.Save(absStateDir); saveErr != nil {
-			return saveErr
+		if tx != nil {
+			if saveErr := tx.withLock(ctx, func(c *Checkpoint) error {
+				c.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
+				return nil
+			}); saveErr != nil {
+				return saveErr
+			}
+		} else {
+			ckpt.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
+			if saveErr := ckpt.Save(absStateDir); saveErr != nil {
+				return saveErr
+			}
 		}
 	}
 	return nil
@@ -2048,27 +2055,6 @@ func hasUnreconciledRemoteReceipt(pr TrackedPR) bool {
 		(pr.Status == PRStatusClosed && strings.TrimSpace(pr.PRURL) != "")
 }
 
-func executeBudgetedRepoMigration(
-	ctx context.Context,
-	opts Options,
-	emitter *migrate.EventEmitter,
-	absStateDir string,
-	ckpt *Checkpoint,
-	tgt RepoTarget,
-	pol policy.Policy,
-	headSHA string,
-	scanRes *model.ScanResult,
-	repoSteps []plan.Step,
-	effMaxWave int,
-	curMigKey MigrationInputKey,
-	resumed bool,
-	nowFn func() time.Time,
-) (*MigrateSummary, RepoStatus, bool, string, error) {
-	return executeBudgetedRepoMigrationWithSync(
-		ctx, opts, emitter, absStateDir, ckpt, nil, tgt, pol, headSHA, scanRes, repoSteps, effMaxWave, curMigKey, resumed, nowFn,
-	)
-}
-
 func executeBudgetedRepoMigrationWithSync(
 	ctx context.Context,
 	opts Options,
@@ -2095,6 +2081,8 @@ func executeBudgetedRepoMigrationWithSync(
 		sawFailed         bool
 		touchedRepo       bool
 		ranStep           bool
+		syncedSteps       int
+		syncedRepos       int
 		gateHandled       bool
 		stepFailureReason string
 		stepPlateauReason string
@@ -2103,6 +2091,10 @@ func executeBudgetedRepoMigrationWithSync(
 		verifiedIDs       = map[string]bool{}
 	)
 
+	eventRepo := tgt.Path
+	if sharedSync != nil && strings.TrimSpace(sharedSync.canonicalPath) != "" {
+		eventRepo = sharedSync.canonicalPath
+	}
 	wantPack := pol.EffectivePack()
 	wantGateBranch := installGateBranchForPack(wantPack)
 	if !opts.DryRun {
@@ -2298,6 +2290,7 @@ func executeBudgetedRepoMigrationWithSync(
 			GateReleaseVersion: opts.GateReleaseVersion,
 			Progress:           opts.Progress,
 			Emitter:            emitter,
+			EventRepo:          eventRepo,
 			Nested:             true,
 			RunID:              opts.RunID,
 			LookPath:           opts.LookPath,
@@ -2401,7 +2394,7 @@ func executeBudgetedRepoMigrationWithSync(
 			var beforeGatePush func(string) error
 			if opts.OpenPRs {
 				beforeGatePush = func(targetSHA string) error {
-					return persistPendingUpdateSHA(ckpt, sharedSync, absStateDir, gateKey, targetSHA, nowFn)
+					return persistPendingUpdateSHA(ctx, ckpt, sharedSync, absStateDir, gateKey, targetSHA, nowFn)
 				}
 			}
 			syncedSHA, syncedOriginSHA, syncErr := syncAlreadyOpenedBranchWithOrigin(ctx, tgt.Path, gateBranch, tgt.BaseBranch, prevGate, priorGateLocalSHA, headSHA, gateCommitSHA, "", opts.OpenPRs, beforeGatePush)
@@ -2449,6 +2442,10 @@ func executeBudgetedRepoMigrationWithSync(
 				gatePRURL = prevGate.PRURL
 			}
 		}
+		var (
+			gatePRsToSync   []TrackedPR
+			gateNewlyOpened int
+		)
 		// Preserve any unreconciled remote gate receipt (opened, pending creation, or closed with URL)
 		// targeting a different repo/base/head during local-only or already-satisfied base runs,
 		// as well as legacy receipts whose PRURL identity could not be upgraded to OriginRemoteURL.
@@ -2485,11 +2482,27 @@ func executeBudgetedRepoMigrationWithSync(
 			}
 			if newlyOpened && !gateReservedBudget {
 				ckpt.Usage.PRsOpened++
+				gateNewlyOpened = 1
 			}
+			gatePRsToSync = []TrackedPR{ckpt.PRs[gateKey]}
 			ckpt.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 			if saveErr := ckpt.Save(absStateDir); saveErr != nil {
 				partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
 				return partialSum, RepoFailed, ranStep, "", saveErr
+			}
+		}
+		// Persist gate PR state (when upserted) and any usage deltas (even when PR upsert was skipped)
+		// to the shared checkpoint so freed MaxOpenPRs slots and usage survive crashes.
+		if sharedSync != nil {
+			reposDelta := ckpt.Usage.ReposMigrated - syncedRepos
+			stepsDelta := ckpt.Usage.StepsExecuted - syncedSteps
+			if len(gatePRsToSync) > 0 || gateNewlyOpened > 0 || stepsDelta > 0 || reposDelta > 0 {
+				if syncErr := sharedSync.persistStepProgressCtx(ctx, gatePRsToSync, gateNewlyOpened, stepsDelta, reposDelta, nowFn); syncErr != nil {
+					partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
+					return partialSum, RepoFailed, ranStep, "", syncErr
+				}
+				syncedRepos = ckpt.Usage.ReposMigrated
+				syncedSteps = ckpt.Usage.StepsExecuted
 			}
 		}
 	}
@@ -2669,6 +2682,7 @@ func executeBudgetedRepoMigrationWithSync(
 			PromptFile:       opts.PromptFile,
 			Progress:         opts.Progress,
 			Emitter:          emitter,
+			EventRepo:        eventRepo,
 			Nested:           true,
 			RunID:            opts.RunID,
 			Runner:           opts.Runner,
@@ -2695,6 +2709,8 @@ func executeBudgetedRepoMigrationWithSync(
 			chalName = migRep.Challenger
 		}
 
+		var stepPRsToSync []TrackedPR
+		stepNewlyOpened := 0
 		for _, sr := range migRep.Steps {
 			switch sr.Status {
 			case migrate.StatusVerified:
@@ -2736,7 +2752,7 @@ func executeBudgetedRepoMigrationWithSync(
 					var beforeStepPush func(string) error
 					if opts.OpenPRs {
 						beforeStepPush = func(targetSHA string) error {
-							return persistPendingUpdateSHA(ckpt, sharedSync, absStateDir, key, targetSHA, nowFn)
+							return persistPendingUpdateSHA(ctx, ckpt, sharedSync, absStateDir, key, targetSHA, nowFn)
 						}
 					}
 					syncedSHA, syncedOriginSHA, syncErr := syncAlreadyOpenedBranchWithOrigin(ctx, tgt.Path, sr.Branch, sr.BaseBranch, prev, priorStepLocalSHA, headSHA, sr.CommitSHA, sr.VerifiedTreeSHA, opts.OpenPRs, beforeStepPush)
@@ -2830,7 +2846,9 @@ func executeBudgetedRepoMigrationWithSync(
 					}
 					if newlyOpened && !stepReservedBudget {
 						ckpt.Usage.PRsOpened++
+						stepNewlyOpened++
 					}
+					stepPRsToSync = append(stepPRsToSync, ckpt.PRs[key])
 				}
 			case migrate.StatusPlateau:
 				stepReports = append(stepReports, sr)
@@ -2883,6 +2901,18 @@ func executeBudgetedRepoMigrationWithSync(
 			partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
 			return partialSum, RepoFailed, ranStep, "", saveErr
 		}
+		if sharedSync != nil {
+			reposDelta := ckpt.Usage.ReposMigrated - syncedRepos
+			stepsDelta := ckpt.Usage.StepsExecuted - syncedSteps
+			if len(stepPRsToSync) > 0 || stepNewlyOpened > 0 || stepsDelta > 0 || reposDelta > 0 {
+				if syncErr := sharedSync.persistStepProgressCtx(ctx, stepPRsToSync, stepNewlyOpened, stepsDelta, reposDelta, nowFn); syncErr != nil {
+					partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
+					return partialSum, RepoFailed, ranStep, "", syncErr
+				}
+				syncedRepos = ckpt.Usage.ReposMigrated
+				syncedSteps = ckpt.Usage.StepsExecuted
+			}
+		}
 	}
 
 	sum, sumErr := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
@@ -2902,7 +2932,7 @@ func executeBudgetedRepoMigrationWithSync(
 	}
 }
 
-func buildAndWriteEstateRollup(absStateDir string, ckpt *Checkpoint, activeIDs map[string]bool) error {
+func buildAndWriteEstateRollupArtifacts(absStateDir string, ckpt *Checkpoint, activeIDs map[string]bool) (*RollupArtifacts, error) {
 	docs := make([]rollup.Document, 0, len(ckpt.Repos))
 	cbomRels := make([]string, 0, len(ckpt.Repos))
 	seenRel := map[string]bool{}
@@ -2943,28 +2973,27 @@ func buildAndWriteEstateRollup(absStateDir string, ckpt *Checkpoint, activeIDs m
 		}
 		if rc.Scan != nil {
 			if err := appendConfinedCBOM(rc.Scan.CBOMPath, rc.Scan.CBOMSHA256); err != nil {
-				return err
+				return nil, err
 			}
 		}
 		if rc.Probe != nil {
 			if err := appendConfinedCBOM(rc.Probe.CBOMPath, rc.Probe.CBOMSHA256); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
 
 	if len(docs) == 0 {
-		ckpt.Rollup = nil
-		return nil
+		return nil, nil
 	}
 
 	agg, err := rollup.AggregateDocuments(docs)
 	if err != nil {
-		return fmt.Errorf("aggregate fleet CBOM rollup: %w", err)
+		return nil, fmt.Errorf("aggregate fleet CBOM rollup: %w", err)
 	}
 	ndjsonBytes, err := rollup.RenderNDJSON(agg.Assets)
 	if err != nil {
-		return fmt.Errorf("render fleet estate NDJSON: %w", err)
+		return nil, fmt.Errorf("render fleet estate NDJSON: %w", err)
 	}
 	const (
 		ndjsonRel  = "estate-assets.ndjson"
@@ -2972,29 +3001,28 @@ func buildAndWriteEstateRollup(absStateDir string, ckpt *Checkpoint, activeIDs m
 		summaryRel = "estate-summary.json"
 	)
 	if writeErr := writeConfinedArtifact(absStateDir, ndjsonRel, ndjsonBytes); writeErr != nil {
-		return fmt.Errorf("write fleet estate NDJSON: %w", writeErr)
+		return nil, fmt.Errorf("write fleet estate NDJSON: %w", writeErr)
 	}
 	sqlText := rollup.RenderDuckDBSQL(ndjsonRel)
 	if writeErr := writeConfinedArtifact(absStateDir, sqlRel, []byte(sqlText)); writeErr != nil {
-		return fmt.Errorf("write fleet DuckDB SQL: %w", writeErr)
+		return nil, fmt.Errorf("write fleet DuckDB SQL: %w", writeErr)
 	}
 	summaryBytes, err := json.MarshalIndent(agg, "", "  ")
 	if err != nil {
-		return fmt.Errorf("marshal fleet estate summary: %w", err)
+		return nil, fmt.Errorf("marshal fleet estate summary: %w", err)
 	}
 	summaryBytes = append(summaryBytes, '\n')
 	if writeErr := writeConfinedArtifact(absStateDir, summaryRel, summaryBytes); writeErr != nil {
-		return fmt.Errorf("write fleet estate summary: %w", writeErr)
+		return nil, fmt.Errorf("write fleet estate summary: %w", writeErr)
 	}
 
-	ckpt.Rollup = &RollupArtifacts{
+	return &RollupArtifacts{
 		Summary:     agg,
 		NDJSONPath:  ndjsonRel,
 		SQLPath:     sqlRel,
 		SummaryPath: summaryRel,
 		CBOMFiles:   cbomRels,
-	}
-	return nil
+	}, nil
 }
 
 type repoWorktreeState struct {
@@ -4011,7 +4039,7 @@ func persistPendingPushedPR(
 		return false, saveErr
 	}
 	if sharedSync != nil {
-		if syncErr := sharedSync.persistPendingPR(key, ckpt.PRs[key], hadPending, nowFn); syncErr != nil {
+		if syncErr := sharedSync.persistPendingPRCtx(ctx, key, ckpt.PRs[key], hadPending, nowFn); syncErr != nil {
 			if existed {
 				ckpt.PRs[key] = prev
 			} else {
@@ -4026,7 +4054,7 @@ func persistPendingPushedPR(
 	return reservedBudget, nil
 }
 
-func persistPendingUpdateSHA(ckpt *Checkpoint, sharedSync *sharedCheckpointSync, absStateDir, key, targetSHA string, nowFn func() time.Time) error {
+func persistPendingUpdateSHA(ctx context.Context, ckpt *Checkpoint, sharedSync *sharedCheckpointSync, absStateDir, key, targetSHA string, nowFn func() time.Time) error {
 	if ckpt == nil || strings.TrimSpace(targetSHA) == "" {
 		return nil
 	}
@@ -4046,7 +4074,7 @@ func persistPendingUpdateSHA(ckpt *Checkpoint, sharedSync *sharedCheckpointSync,
 		return err
 	}
 	if sharedSync != nil {
-		if syncErr := sharedSync.persistPendingUpdate(key, targetSHA, next, true, nowFn); syncErr != nil {
+		if syncErr := sharedSync.persistPendingUpdateCtx(ctx, key, targetSHA, next, true, nowFn); syncErr != nil {
 			ckpt.PRs[key] = prev
 			ckpt.UpdatedAt = prevUpdatedAt
 			_ = ckpt.Save(absStateDir)

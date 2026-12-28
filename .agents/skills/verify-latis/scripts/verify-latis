@@ -11,6 +11,12 @@ sys.dont_write_bytecode = True
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 STATE_FILE = "state.json"
+REQUIRED_FIXTURE_KEYS = (
+    "repo-app", "repo-waiver", "repo-edge", "repo-live", "repo-proof",
+    "lean-repo", "quint-repo", "rustproof-repo", "policy-repo",
+    "proof-fixtures", "tofu-fixtures", "configs",
+    "fleet_manifest", "fleet_live_manifest",
+)
 SSH_BANNER = "SSH-2.0-OpenSSH_9.9p1-LatisFixture"
 GRAMMAR_TAGS = (
     "grammar_subset,grammar_subset_python,grammar_subset_java,"
@@ -161,6 +167,26 @@ def load_state(run_dir: Path) -> dict[str, Any]:
     if not path.is_file():
         fail(f"missing verification state file: {path}; run launch first")
     return json.loads(path.read_text(encoding="utf-8"))
+
+def validate_state_fixtures(state: dict[str, Any], run_dir: Path) -> None:
+    fixtures = state.get("fixtures")
+    if not isinstance(fixtures, dict):
+        fail(
+            "verification state is missing fixtures map; run cleanup and launch again",
+            schema=state.get("schema"),
+            run_dir=str(run_dir),
+            missing_fixtures=list(REQUIRED_FIXTURE_KEYS),
+            action="cleanup_and_relaunch",
+        )
+    missing = [key for key in REQUIRED_FIXTURE_KEYS if not fixtures.get(key)]
+    if missing:
+        fail(
+            "verification state is missing required fixtures from this verify-latis version; run cleanup and launch again",
+            schema=state.get("schema"),
+            run_dir=str(run_dir),
+            missing_fixtures=missing,
+            action="cleanup_and_relaunch",
+        )
 
 def provenance(state: dict[str, Any]) -> dict[str, Any]:
     """Cleanup deletes state.json, so each saved transcript names the build that produced it."""
@@ -582,6 +608,7 @@ def cmd_launch(args: argparse.Namespace) -> NoReturn:
 def cmd_doctor(args: argparse.Namespace) -> NoReturn:
     run_dir = Path(args.run_dir).resolve()
     state = load_state(run_dir)
+    validate_state_fixtures(state, run_dir)
     fresh, rec = check_build_freshness(Path(state["build"]["binary"])), state["processes"].get("fixtures", {})
     http_port, ssh_port = int(state["http_port"]), int(state["ssh_port"])
     http_owners, ssh_owners = port_owner_pids(http_port, rec), port_owner_pids(ssh_port, rec)
@@ -631,6 +658,7 @@ def cmd_cleanup(args: argparse.Namespace) -> NoReturn:
 def cmd_cli(args: argparse.Namespace) -> NoReturn:
     run_dir = Path(args.run_dir).resolve()
     state = load_state(run_dir)
+    validate_state_fixtures(state, run_dir)
     raw_args = args.cli_args[1:] if args.cli_args and args.cli_args[0] == "--" else list(args.cli_args)
     if not raw_args:
         fail("cli subcommand requires latis arguments after --")
@@ -682,6 +710,7 @@ def cmd_cli(args: argparse.Namespace) -> NoReturn:
 def cmd_mcp(args: argparse.Namespace) -> NoReturn:
     run_dir = Path(args.run_dir).resolve()
     state = load_state(run_dir)
+    validate_state_fixtures(state, run_dir)
     repo_arg = substitute_token(args.repo, state)
     cmd = [launched_binary(state), "mcp", "--repo", repo_arg, *(["--allow-exec"] if args.allow_exec else [])]
     lines = [substitute_token(s, state) for s in args.sends]

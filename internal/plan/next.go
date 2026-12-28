@@ -5,9 +5,11 @@ import (
 	"sort"
 )
 
-// NextClaimableSteps returns a deterministically ordered slice (Wave ASC, ID ASC) of
+// NextClaimableSteps returns a deterministically ordered selection slice (Wave ASC, ID ASC) of
 // steps from p whose dependencies are all present in completed, which are neither in
 // completed nor in activeLeases, and which exclude ScopeLiveInfra unless includeLive is true.
+// Because completed predecessor steps are omitted, depends_on entries may reference absent IDs;
+// execution commands such as verify-step --plan require the original full plan.
 func NextClaimableSteps(p *Plan, completed, activeLeases map[string]bool, includeLive bool) []Step {
 	if p == nil || len(p.Steps) == 0 {
 		return []Step{}

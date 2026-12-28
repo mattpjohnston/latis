@@ -19,6 +19,13 @@ import (
 // DefaultStateDir is the default directory for resumable fleet checkpoints and artifacts.
 const DefaultStateDir = ".latis-fleet"
 
+const (
+	// stateDirLockRelPath serializes brief atomic checkpoint read-merge-write transactions.
+	stateDirLockRelPath = ".latis-fleet.lock"
+	// stateDirRunLockRelPath serializes long-running fleet orchestrator runs without blocking lease commands.
+	stateDirRunLockRelPath = ".latis-fleet.run.lock"
+)
+
 // CheckpointVersion is the canonical schema version for checkpoint.json.
 const CheckpointVersion = "1"
 
@@ -172,6 +179,7 @@ type RolloutVerification struct {
 	MaxAgeSeconds             int64    `json:"max_age_seconds"`
 	TargetsProbed             int      `json:"targets_probed"`
 	Reachable                 int      `json:"reachable"`
+	InsecureSkipVerify        bool     `json:"insecure_skip_verify,omitempty"`
 	VerifiedSteps             []string `json:"verified_steps,omitempty"`
 	VerifiedObservationDigest string   `json:"verified_observation_digest"`
 }
@@ -254,6 +262,7 @@ type RepoCheckpoint struct {
 	Probe                *ProbeSummary        `json:"probe,omitempty"`
 	PlanSteps            int                  `json:"plan_steps"`
 	LivePlanSteps        int                  `json:"live_plan_steps,omitempty"`
+	RolloutPending       bool                 `json:"rollout_pending,omitempty"`
 	AwaitingRolloutSteps []string             `json:"awaiting_rollout_steps,omitempty"`
 	RuntimeVerifiedSteps []string             `json:"runtime_verified_steps,omitempty"`
 	RolloutVerification  *RolloutVerification `json:"rollout_verification,omitempty"`
@@ -325,6 +334,7 @@ type TaskLease struct {
 	ReservedSteps int    `json:"reserved_steps,omitempty"`
 	ReservedPRs   int    `json:"reserved_prs,omitempty"`
 	WorktreePath  string `json:"worktree_path,omitempty"`
+	Internal      bool   `json:"internal,omitempty"`
 }
 
 // Checkpoint is the atomic, resumable fleet state persisted at <state-dir>/checkpoint.json.
@@ -448,6 +458,11 @@ func (rc RepoCheckpoint) hasUnreachableProbe() bool {
 		(rc.Probe.Unreachable > 0 || rc.Probe.Reachable < rc.Probe.TargetsProbed)
 }
 
+// hasPendingRollout reports whether this repo carries an unresolved live-infra rollout obligation.
+func (rc RepoCheckpoint) hasPendingRollout() bool {
+	return rc.RolloutPending || rc.Status == RepoAwaitingRollout || len(rc.AwaitingRolloutSteps) > 0 || rc.hasUnreachableProbe()
+}
+
 // HasPendingRollout reports whether any repository has unresolved live-infra rollout steps.
 func (r *Report) HasPendingRollout() bool {
 	if r == nil {
@@ -457,7 +472,7 @@ func (r *Report) HasPendingRollout() bool {
 		return true
 	}
 	for _, repo := range r.Repos {
-		if repo.Status == RepoAwaitingRollout || len(repo.AwaitingRolloutSteps) > 0 || repo.hasUnreachableProbe() {
+		if repo.hasPendingRollout() {
 			return true
 		}
 	}
