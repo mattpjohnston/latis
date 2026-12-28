@@ -27,7 +27,7 @@ var topLevelCommands = []commandHelp{
 	{"latis proof <subcommand>", "Check SAT, SMT, Lean 4, Quint, Verus, Kani, sshd, Tofu, and policy proofs"},
 	{"latis verify [flags]", "Check live TLS, loopback, and sshd -T posture"},
 	{"latis probe [targets...] [flags]", "Discover or probe TLS, SSH, and JWKS endpoints"},
-	{"latis fleet <run|status|prs|verify-rollout>", "Scan, migrate, and verify rollouts across multiple repos"},
+	{"latis fleet <subcommand>", "Scan, migrate, verify rollouts, and lease tasks across repos"},
 	{"latis rollup [files...] [flags]", "Aggregate CBOMs into estate reports and SQL"},
 	{"latis init [path] [flags]", "Generate CI and coding-agent adapters"},
 	{"latis mcp [flags]", "Serve passive tools over MCP stdio"},
@@ -43,6 +43,9 @@ var (
 		{"latis fleet status [flags]", "Show checkpoint, repo states, and readiness"},
 		{"latis fleet prs [flags]", "List tracked branches and pull requests"},
 		{"latis fleet verify-rollout [flags]", "Re-probe awaiting-rollout repos with fail-closed freshness and finding checks"},
+		{"latis fleet claim [flags]", "Acquire a fenced task lease with budget reservation"},
+		{"latis fleet renew [flags]", "Extend an active fenced task lease"},
+		{"latis fleet release [flags]", "Release an active fenced task lease"},
 	}
 	auditCommands = []commandHelp{
 		{"latis audit status [path] [flags]", "Show .latis/audit-state.json coverage"},
@@ -94,7 +97,7 @@ var (
 		"mcp":         true,
 	}
 	twoLevelHelpCommands = map[string]map[string]bool{
-		"fleet":    {"run": true, "status": true, "prs": true, "verify-rollout": true},
+		"fleet":    {"run": true, "status": true, "prs": true, "verify-rollout": true, "claim": true, "renew": true, "release": true},
 		"audit":    {"status": true, "set": true},
 		"feedback": {"set": true},
 		"receipt":  {"verify": true},

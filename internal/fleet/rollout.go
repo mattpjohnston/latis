@@ -302,7 +302,7 @@ func VerifyRollout(ctx context.Context, opts VerifyRolloutOptions) (report *Roll
 		candidates = append(candidates, rc)
 	} else {
 		for _, rc := range ckpt.SortedRepos() {
-			if rc.Status == RepoAwaitingRollout || len(rc.AwaitingRolloutSteps) > 0 || rc.Status == RepoRuntimeVerified {
+			if rc.Status == RepoAwaitingRollout || len(rc.AwaitingRolloutSteps) > 0 || rc.Status == RepoRuntimeVerified || rc.hasUnreachableProbe() {
 				candidates = append(candidates, rc)
 			}
 		}
@@ -362,7 +362,7 @@ func VerifyRollout(ctx context.Context, opts VerifyRolloutOptions) (report *Roll
 			if !obsTime.IsZero() {
 				outcome.ObservedAt = obsTime.UTC().Format(time.RFC3339Nano)
 			}
-			// Never overwrite an unresolved repo-code failure/plateau/deferral status.
+			// Never overwrite an unresolved repo-code failure/plateau/deferral status or its probe metadata.
 			if rc.Status == RepoRuntimeVerified || rc.Status == RepoAwaitingRollout {
 				if rc.Status == RepoRuntimeVerified && len(rc.AwaitingRolloutSteps) == 0 && len(rc.RuntimeVerifiedSteps) > 0 {
 					rc.AwaitingRolloutSteps = slices.Clone(rc.RuntimeVerifiedSteps)
@@ -370,12 +370,12 @@ func VerifyRollout(ctx context.Context, opts VerifyRolloutOptions) (report *Roll
 				}
 				rc.Status = RepoAwaitingRollout
 				rc.RolloutVerification = nil
+				if rc.Probe != nil {
+					rc.Probe.Stale = markStale
+					rc.Probe.ObservationMaxAgeSeconds = maxAgeSeconds
+				}
 			}
 			outcome.Status = rc.Status
-			if rc.Probe != nil {
-				rc.Probe.Stale = markStale
-				rc.Probe.ObservationMaxAgeSeconds = maxAgeSeconds
-			}
 			rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 			ckpt.Repos[rc.RepoID] = rc
 			ckpt.UpdatedAt = rc.UpdatedAt
@@ -386,6 +386,15 @@ func VerifyRollout(ctx context.Context, opts VerifyRolloutOptions) (report *Roll
 			rep.Outcomes = append(rep.Outcomes, outcome)
 			logFleetProgress(opts.Progress, "latis fleet verify-rollout: [%s] unverified (%s)", rc.RepoID, reason)
 			return nil
+		}
+
+		// Never probe or overwrite rc.Probe for an unresolved repo-code failure/plateau/pending/deferred repo;
+		// doing so would erase unreachable-probe evidence before the repo finishes migrating.
+		if rc.Status != RepoAwaitingRollout && rc.Status != RepoRuntimeVerified {
+			if saveErr := failOutcome(fmt.Sprintf("repo status %q cannot transition to runtime_verified", rc.Status), false, time.Time{}); saveErr != nil {
+				return nil, saveErr
+			}
+			continue
 		}
 
 		polName := rc.Policy
@@ -668,14 +677,6 @@ func VerifyRollout(ctx context.Context, opts VerifyRolloutOptions) (report *Roll
 			continue
 		}
 
-		// Never promote an unresolved repo-code failure/plateau/pending/deferred repo.
-		if rc.Status != RepoAwaitingRollout && rc.Status != RepoRuntimeVerified {
-			if saveErr := failOutcome(fmt.Sprintf("repo status %q cannot transition to runtime_verified", rc.Status), false, obsTime); saveErr != nil {
-				return nil, saveErr
-			}
-			continue
-		}
-
 		rc.Probe.Stale = false
 		verifiedStepSet := map[string]bool{}
 		for _, sid := range rc.RuntimeVerifiedSteps {
@@ -693,6 +694,7 @@ func VerifyRollout(ctx context.Context, opts VerifyRolloutOptions) (report *Roll
 		digest := ObservationDigest(rc.Probe)
 		verifiedAt := now.Format(time.RFC3339Nano)
 		rc.Status = RepoRuntimeVerified
+		rc.Error = ""
 		rc.AwaitingRolloutSteps = nil
 		rc.RuntimeVerifiedSteps = verifiedSteps
 		rc.RolloutVerification = &RolloutVerification{

@@ -154,6 +154,13 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	if opts.ProbeConcurrency < 0 {
 		return nil, fmt.Errorf("invalid --probe-concurrency %d (must be >= 0)", opts.ProbeConcurrency)
 	}
+	if opts.Concurrency < 0 || opts.Concurrency > MaxConcurrency {
+		return nil, fmt.Errorf("invalid --concurrency %d (valid: 1..%d)", opts.Concurrency, MaxConcurrency)
+	}
+	concurrency := opts.Concurrency
+	if concurrency == 0 {
+		concurrency = 1
+	}
 	if opts.ProbeLive && !opts.DiscoverEndpoints {
 		return nil, errors.New("--probe-live requires --discover=true")
 	}
@@ -262,8 +269,10 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			ckpt.Policy = defaultPolicyName
 			ckpt.StateDir = absStateDir
 			ckpt.Budget = opts.Budget
-			// Reset per-run budget usage counters; cumulative opened PRs are tracked via ckpt.CountOpenedPRs().
+			// Reset per-run budget usage counters; cumulative opened PRs are tracked via ckpt.CountOpenedPRs()
+			// and cumulative standalone lease PRs via ckpt.StandalonePRsOpened.
 			ckpt.Usage = BudgetUsage{}
+			ckpt.ReapExpiredLeases(nowFn())
 			resumed = true
 		} else {
 			ckpt = NewCheckpoint(fleetName, defaultPolicyName, absStateDir, opts.Budget, nowFn())
@@ -273,6 +282,15 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			for key, pr := range loaded.PRs {
 				ckpt.PRs[key] = pr
 			}
+			// Preserve monotonic fencing counter, cumulative standalone PRs, and unexpired active leases
+			// across non-resume runs so fencing tokens are never reissued, live workers cannot be
+			// double-claimed, and standalone PR reservations remain bounded.
+			ckpt.StandalonePRsOpened = loaded.StandalonePRsOpened
+			ckpt.NextFencingToken = loaded.NextFencingToken
+			for key, lease := range loaded.Leases {
+				ckpt.Leases[key] = lease
+			}
+			ckpt.ReapExpiredLeases(nowFn())
 		}
 	} else if !errors.Is(loadErr, os.ErrNotExist) {
 		if opts.Resume {
@@ -344,20 +362,6 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	}
 
 	// Stage 1: Factual tier (scan + CBOM/SARIF + probe --discover / optional live probe + plan).
-	type repoWork struct {
-		target         RepoTarget
-		pol            policy.Policy
-		headSHA        string
-		migKey         MigrationInputKey
-		scanRes        *model.ScanResult
-		remPlan        *plan.Plan
-		repoSteps      []plan.Step
-		liveSteps      []plan.Step
-		rolloutPending bool
-		skipped        bool
-		hasError       bool
-		priorStalled   bool
-	}
 	works := make([]repoWork, 0, len(targets))
 	stage1Failed := false
 
@@ -652,8 +656,9 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 		remPlan := plan.Build(planScan, tgt.BaseBranch)
 		repoSteps := executableRepoSteps(remPlan.Steps, tgt.Targets)
 		liveSteps := liveInfraSteps(remPlan.Steps)
+		priorUnreachableRollout := priorRC.hasUnreachableProbe()
 		preservePriorRollout := resumed && !opts.ProbeLive && hadPrior && priorSamePack &&
-			(priorRC.Status == RepoAwaitingRollout || len(priorRC.AwaitingRolloutSteps) > 0)
+			(priorRC.Status == RepoAwaitingRollout || len(priorRC.AwaitingRolloutSteps) > 0 || priorUnreachableRollout)
 		if preservePriorRollout {
 			if priorRC.Probe != nil {
 				copiedProbe := *priorRC.Probe
@@ -743,14 +748,35 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			rc.Error = priorRC.Error
 			rc.Migrate = priorRC.Migrate
 		case priorMatchedContext:
-			if priorRC.Status == RepoBudgetDeferred || priorRC.Status == RepoPending {
+			switch priorRC.Status {
+			case RepoBudgetDeferred, RepoPending:
 				rc.Status = priorRC.Status
-			} else {
+			default:
 				rc.Status = RepoPending
+			}
+			if rolloutPending {
+				switch {
+				case unreachableRollout && len(liveSteps) == 0:
+					rc.Error = fmt.Sprintf("%d of %d live endpoint(s) unreachable", rc.Probe.Unreachable, rc.Probe.TargetsProbed)
+				case preservePriorRollout:
+					rc.Error = priorRC.Error
+				default:
+					rc.Error = ""
+				}
 			}
 			rc.Migrate = priorRC.Migrate
 		default:
 			rc.Status = RepoPending
+			if rolloutPending {
+				switch {
+				case unreachableRollout && len(liveSteps) == 0:
+					rc.Error = fmt.Sprintf("%d of %d live endpoint(s) unreachable", rc.Probe.Unreachable, rc.Probe.TargetsProbed)
+				case preservePriorRollout:
+					rc.Error = priorRC.Error
+				default:
+					rc.Error = ""
+				}
+			}
 		}
 		rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 		ckpt.Repos[tgt.ID] = rc
@@ -801,131 +827,91 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			return compareRepoPriority(ckpt.Repos[candidates[i].target.ID], ckpt.Repos[candidates[j].target.ID])
 		})
 
-		for _, w := range candidates {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
+		if concurrency > 1 {
+			if concErr := runConcurrentMigrations(ctx, opts, emitter, absStateDir, ckpt, candidates, priorRepos, resumed, concurrency, nowFn); concErr != nil {
+				return nil, concErr
 			}
-			rc := ckpt.Repos[w.target.ID]
-			repoSteps := w.repoSteps
-			if len(repoSteps) == 0 {
-				if w.rolloutPending {
-					rc.Status = RepoAwaitingRollout
-				} else {
-					rc.Status = RepoCompleted
+		} else {
+			for _, w := range candidates {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
 				}
-				rc.StalledHeadSHA = ""
-				rc.Error = ""
-				rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
-				ckpt.Repos[w.target.ID] = rc
-				ckpt.UpdatedAt = rc.UpdatedAt
-				if saveErr := ckpt.Save(absStateDir); saveErr != nil {
-					return nil, saveErr
-				}
-				continue
-			}
-
-			// Enforce fleet-wide MaxRepos budget before starting migration on this repo.
-			if opts.Budget.MaxRepos > 0 && ckpt.Usage.ReposMigrated >= opts.Budget.MaxRepos {
-				if !w.priorStalled {
-					rc.Status = RepoBudgetDeferred
-					ckpt.Usage.ReposDeferred++
-				}
-				rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
-				ckpt.Repos[w.target.ID] = rc
-				ckpt.UpdatedAt = rc.UpdatedAt
-				logFleetProgress(opts.Progress, "latis fleet: [%s] deferred (max_repos=%d reached)", w.target.ID, opts.Budget.MaxRepos)
-				if saveErr := ckpt.Save(absStateDir); saveErr != nil {
-					return nil, saveErr
-				}
-				continue
-			}
-
-			// Enforce fleet-wide MaxSteps before starting a repo.
-			if opts.Budget.MaxSteps > 0 && ckpt.Usage.StepsExecuted >= opts.Budget.MaxSteps {
-				if !w.priorStalled {
-					rc.Status = RepoBudgetDeferred
-					ckpt.Usage.ReposDeferred++
-				}
-				rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
-				ckpt.Repos[w.target.ID] = rc
-				ckpt.UpdatedAt = rc.UpdatedAt
-				logFleetProgress(opts.Progress, "latis fleet: [%s] deferred (max_steps=%d reached)", w.target.ID, opts.Budget.MaxSteps)
-				if saveErr := ckpt.Save(absStateDir); saveErr != nil {
-					return nil, saveErr
-				}
-				continue
-			}
-
-			effMaxWave := effectiveMaxWave(opts.Budget.MaxWave, w.target.Wave)
-			migSum, finalStatus, ranStep, detailMsg, migErr := executeBudgetedRepoMigration(
-				ctx, opts, emitter, absStateDir, ckpt, w.target, w.pol, w.headSHA, w.scanRes, repoSteps, effMaxWave, w.migKey, resumed, nowFn,
-			)
-			if w.priorStalled && !ranStep && migErr == nil && finalStatus == RepoBudgetDeferred {
-				// Budget ran out before any migration step on this stalled repo could be retried
-				// (e.g. MaxOpenPRs exhausted by a sibling or by installing the gate PR);
-				// keep its persisted RepoPlateau/RepoFailed status and StalledHeadSHA intact.
-				rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
-				ckpt.Repos[w.target.ID] = rc
-				ckpt.UpdatedAt = rc.UpdatedAt
-				if saveErr := ckpt.Save(absStateDir); saveErr != nil {
-					return nil, saveErr
-				}
-				continue
-			}
-			if migSum != nil {
-				rc.Migrate = migSum
-			} else if migErr == nil && finalStatus == RepoCompleted && !opts.DryRun && len(repoSteps) > 0 {
-				needRebuild := rc.Migrate == nil ||
-					rc.Migrate.DryRun ||
-					rc.Migrate.StepsFailed > 0 ||
-					rc.Migrate.StepsPlateau > 0 ||
-					rc.Migrate.StepsVerified < len(repoSteps) ||
-					(rc.Migrate.ReportPath != "" && !confinedArtifactMatchesDigest(absStateDir, rc.Migrate.ReportPath, rc.Migrate.ReportSHA256))
-				if needRebuild {
-					rebuilt := &MigrateSummary{
-						StepsTotal:    len(repoSteps),
-						StepsVerified: len(repoSteps),
+				rc := ckpt.Repos[w.target.ID]
+				repoSteps := w.repoSteps
+				if len(repoSteps) == 0 {
+					if w.rolloutPending {
+						rc.Status = RepoAwaitingRollout
+					} else {
+						rc.Status = RepoCompleted
+						rc.Error = ""
 					}
-					if rc.Migrate != nil {
-						rebuilt.Runner = rc.Migrate.Runner
-						rebuilt.Challenger = rc.Migrate.Challenger
-					} else if priorRC, hadPrior := priorRepos[w.target.ID]; hadPrior && priorRC.Migrate != nil {
-						rebuilt.Runner = priorRC.Migrate.Runner
-						rebuilt.Challenger = priorRC.Migrate.Challenger
+					rc.StalledHeadSHA = ""
+					rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
+					ckpt.Repos[w.target.ID] = rc
+					ckpt.UpdatedAt = rc.UpdatedAt
+					if saveErr := ckpt.Save(absStateDir); saveErr != nil {
+						return nil, saveErr
 					}
-					rc.Migrate = rebuilt
+					continue
 				}
-			}
-			if migErr != nil {
-				rc.Status = RepoFailed
-				rc.Error = migErr.Error()
-				rc.StalledHeadSHA = w.headSHA
-			} else {
-				if finalStatus == RepoCompleted && w.rolloutPending {
-					finalStatus = RepoAwaitingRollout
+
+				now := nowFn()
+				ckpt.ReapExpiredLeases(now)
+				resRepos, resSteps, _, sumErr := ckpt.sumLeaseReservations("", now)
+				if sumErr != nil {
+					return nil, sumErr
 				}
-				rc.Status = finalStatus
-				switch finalStatus {
-				case RepoFailed, RepoPlateau:
-					rc.StalledHeadSHA = w.headSHA
-					rc.Error = detailMsg
-				case RepoBudgetDeferred:
-					rc.StalledHeadSHA = ""
-					rc.Error = ""
-					ckpt.Usage.ReposDeferred++
-				default:
-					rc.StalledHeadSHA = ""
-					rc.Error = ""
+
+				// Enforce fleet-wide MaxRepos budget before starting migration on this repo (including active lease reservations).
+				if opts.Budget.MaxRepos > 0 && addSumExceeds(ckpt.Usage.ReposMigrated, resRepos, 1, opts.Budget.MaxRepos) {
+					if !w.priorStalled {
+						rc.Status = RepoBudgetDeferred
+						ckpt.Usage.ReposDeferred++
+					}
+					rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
+					ckpt.Repos[w.target.ID] = rc
+					ckpt.UpdatedAt = rc.UpdatedAt
+					logFleetProgress(opts.Progress, "latis fleet: [%s] deferred (max_repos=%d reached)", w.target.ID, opts.Budget.MaxRepos)
+					if saveErr := ckpt.Save(absStateDir); saveErr != nil {
+						return nil, saveErr
+					}
+					continue
 				}
-			}
-			rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
-			ckpt.Repos[w.target.ID] = rc
-			ckpt.UpdatedAt = rc.UpdatedAt
-			if saveErr := ckpt.Save(absStateDir); saveErr != nil {
-				return nil, saveErr
-			}
-			if opts.FailFast && (rc.Status == RepoFailed || rc.Status == RepoPlateau) {
-				break
+
+				// Enforce fleet-wide MaxSteps before starting a repo (including active lease reservations).
+				if opts.Budget.MaxSteps > 0 && addSumExceeds(ckpt.Usage.StepsExecuted, resSteps, 1, opts.Budget.MaxSteps) {
+					if !w.priorStalled {
+						rc.Status = RepoBudgetDeferred
+						ckpt.Usage.ReposDeferred++
+					}
+					rc.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
+					ckpt.Repos[w.target.ID] = rc
+					ckpt.UpdatedAt = rc.UpdatedAt
+					logFleetProgress(opts.Progress, "latis fleet: [%s] deferred (max_steps=%d reached)", w.target.ID, opts.Budget.MaxSteps)
+					if saveErr := ckpt.Save(absStateDir); saveErr != nil {
+						return nil, saveErr
+					}
+					continue
+				}
+
+				effMaxWave := effectiveMaxWave(opts.Budget.MaxWave, w.target.Wave)
+				if conflict, hasConflict := ckpt.repoHasConflictingLease(w.target.ID, conflictCheckSteps(repoSteps, w.pol.EffectivePack()), nowFn()); hasConflict {
+					return nil, fmt.Errorf("%w: repo %s has active lease %s held by %q until %s (token=%d)",
+						ErrLeaseConflict, w.target.ID, conflict.TaskID, conflict.OwnerID, conflict.ExpiresAt, conflict.FencingToken)
+				}
+				migSum, finalStatus, ranStep, detailMsg, migErr := executeBudgetedRepoMigration(
+					ctx, opts, emitter, absStateDir, ckpt, w.target, w.pol, w.headSHA, w.scanRes, repoSteps, effMaxWave, w.migKey, resumed, nowFn,
+				)
+				if saveErr := applyRepoMigrationOutcome(
+					ckpt, absStateDir, w, priorRepos, opts.DryRun,
+					migSum, finalStatus, ranStep, detailMsg, migErr, nowFn,
+				); saveErr != nil {
+					return nil, saveErr
+				}
+				rc = ckpt.Repos[w.target.ID]
+				if opts.FailFast && (rc.Status == RepoFailed || rc.Status == RepoPlateau) {
+					break
+				}
 			}
 		}
 	}
@@ -2078,6 +2064,28 @@ func executeBudgetedRepoMigration(
 	resumed bool,
 	nowFn func() time.Time,
 ) (*MigrateSummary, RepoStatus, bool, string, error) {
+	return executeBudgetedRepoMigrationWithSync(
+		ctx, opts, emitter, absStateDir, ckpt, nil, tgt, pol, headSHA, scanRes, repoSteps, effMaxWave, curMigKey, resumed, nowFn,
+	)
+}
+
+func executeBudgetedRepoMigrationWithSync(
+	ctx context.Context,
+	opts Options,
+	emitter *migrate.EventEmitter,
+	absStateDir string,
+	ckpt *Checkpoint,
+	sharedSync *sharedCheckpointSync,
+	tgt RepoTarget,
+	pol policy.Policy,
+	headSHA string,
+	scanRes *model.ScanResult,
+	repoSteps []plan.Step,
+	effMaxWave int,
+	curMigKey MigrationInputKey,
+	resumed bool,
+	nowFn func() time.Time,
+) (*MigrateSummary, RepoStatus, bool, string, error) {
 	var (
 		stepReports       []migrate.StepReport
 		runnerName        string
@@ -2091,6 +2099,7 @@ func executeBudgetedRepoMigration(
 		stepFailureReason string
 		stepPlateauReason string
 		failedStepIDs     = map[string]bool{}
+		deferredStepIDs   = map[string]bool{}
 		verifiedIDs       = map[string]bool{}
 	)
 
@@ -2213,7 +2222,19 @@ func executeBudgetedRepoMigration(
 			(prevGate.BaseBranch == "" || prevGate.BaseBranch == tgt.BaseBranch)
 		gateUpdateInPlace := gateSameRepoBranch && prevGate.Status == PRStatusOpened
 		if opts.OpenPRs && opts.Budget.MaxOpenPRs > 0 {
-			if !gateUpdateInPlace && (ckpt.CountActiveBudgetPRs() >= opts.Budget.MaxOpenPRs || ckpt.Usage.PRsOpened >= opts.Budget.MaxOpenPRs) {
+			var resPRs int
+			if sharedSync == nil {
+				now := nowFn()
+				ckpt.ReapExpiredLeases(now)
+				var sumErr error
+				_, _, resPRs, sumErr = ckpt.sumLeaseReservations("", now)
+				if sumErr != nil {
+					return nil, RepoFailed, ranStep, "", sumErr
+				}
+			}
+			if !gateUpdateInPlace &&
+				(addSumExceeds(ckpt.activePRBudgetUsed(), resPRs, 1, opts.Budget.MaxOpenPRs) ||
+					addSumExceeds(ckpt.Usage.PRsOpened, resPRs, 1, opts.Budget.MaxOpenPRs)) {
 				return nil, RepoBudgetDeferred, false, "", nil
 			}
 		}
@@ -2248,7 +2269,7 @@ func executeBudgetedRepoMigration(
 				}
 				gateInputs := curMigKey
 				reserved, perr := persistPendingPushedPR(
-					hookCtx, ckpt, absStateDir, tgt, wantPack, normalizeGateReleaseVersion(opts.GateReleaseVersion), headSHA,
+					hookCtx, ckpt, sharedSync, absStateDir, tgt, wantPack, normalizeGateReleaseVersion(opts.GateReleaseVersion), headSHA,
 					installGateStepIDForPack(wantPack), 0,
 					info.Branch, info.BaseBranch, info.CommitSHA, info.PushedCommitSHA,
 					info.VerifiedTreeSHA, "", info.OriginRemoteURL, &gateInputs, nowFn,
@@ -2293,6 +2314,7 @@ func executeBudgetedRepoMigration(
 					cur.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 					ckpt.PRs[gateKey] = cur
 				}
+				sharedSync.recordPushedOriginSHA(gateKey, gateRep.InstallGatePushedSHA, nowFn)
 			}
 			ckpt.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 			_ = ckpt.Save(absStateDir)
@@ -2379,7 +2401,7 @@ func executeBudgetedRepoMigration(
 			var beforeGatePush func(string) error
 			if opts.OpenPRs {
 				beforeGatePush = func(targetSHA string) error {
-					return persistPendingUpdateSHA(ckpt, absStateDir, gateKey, targetSHA, nowFn)
+					return persistPendingUpdateSHA(ckpt, sharedSync, absStateDir, gateKey, targetSHA, nowFn)
 				}
 			}
 			syncedSHA, syncedOriginSHA, syncErr := syncAlreadyOpenedBranchWithOrigin(ctx, tgt.Path, gateBranch, tgt.BaseBranch, prevGate, priorGateLocalSHA, headSHA, gateCommitSHA, "", opts.OpenPRs, beforeGatePush)
@@ -2507,9 +2529,38 @@ func executeBudgetedRepoMigration(
 			failedStepIDs[step.ID] = true
 			continue
 		}
+		depDeferred := false
+		for _, dep := range step.DependsOn {
+			if deferredStepIDs[dep] {
+				depDeferred = true
+				break
+			}
+		}
+		if !depDeferred {
+			if parentID, ok := planStepByBranch[step.BaseBranch]; ok && parentID != step.ID && deferredStepIDs[parentID] {
+				depDeferred = true
+			}
+		}
+		if depDeferred {
+			deferredStepIDs[step.ID] = true
+			deferredAny = true
+			continue
+		}
 
-		// Check step budget strictly before invoking migrate.Run.
-		if opts.Budget.MaxSteps > 0 && ckpt.Usage.StepsExecuted >= opts.Budget.MaxSteps {
+		var resSteps, resPRs int
+		if sharedSync == nil {
+			now := nowFn()
+			ckpt.ReapExpiredLeases(now)
+			var sumErr error
+			_, resSteps, resPRs, sumErr = ckpt.sumLeaseReservations("", now)
+			if sumErr != nil {
+				partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
+				return partialSum, RepoFailed, ranStep, "", sumErr
+			}
+		}
+
+		// Check step budget strictly before invoking migrate.Run (including active lease reservations).
+		if opts.Budget.MaxSteps > 0 && addSumExceeds(ckpt.Usage.StepsExecuted, resSteps, 1, opts.Budget.MaxSteps) {
 			deferredAny = true
 			break
 		}
@@ -2534,11 +2585,16 @@ func executeBudgetedRepoMigration(
 			(prevStepPR.BaseBranch == "" || prevStepPR.BaseBranch == step.BaseBranch)
 		stepUpdateInPlace := stepSameRepoBranch && prevStepPR.Status == PRStatusOpened
 
-		// Check cumulative and per-run open PR budgets strictly when --open-prs is active.
+		// Check cumulative and per-run open PR budgets strictly when --open-prs is active
+		// (including standalone lease PRs and active lease reservations).
+		// Defer only the new-PR step (and its dependents) so independent in-place PR updates continue.
 		if opts.OpenPRs && !opts.DryRun && opts.Budget.MaxOpenPRs > 0 {
-			if !stepUpdateInPlace && (ckpt.CountActiveBudgetPRs() >= opts.Budget.MaxOpenPRs || ckpt.Usage.PRsOpened >= opts.Budget.MaxOpenPRs) {
+			if !stepUpdateInPlace &&
+				(addSumExceeds(ckpt.activePRBudgetUsed(), resPRs, 1, opts.Budget.MaxOpenPRs) ||
+					addSumExceeds(ckpt.Usage.PRsOpened, resPRs, 1, opts.Budget.MaxOpenPRs)) {
 				deferredAny = true
-				break
+				deferredStepIDs[step.ID] = true
+				continue
 			}
 		}
 
@@ -2574,7 +2630,7 @@ func executeBudgetedRepoMigration(
 				}
 				stepInputs := curMigKey
 				reserved, perr := persistPendingPushedPR(
-					hookCtx, ckpt, absStateDir, tgt, wantPack, "", headSHA,
+					hookCtx, ckpt, sharedSync, absStateDir, tgt, wantPack, "", headSHA,
 					info.StepID, info.Wave,
 					info.Branch, info.BaseBranch, info.CommitSHA, info.PushedCommitSHA,
 					info.VerifiedTreeSHA, stepDigests[info.StepID], info.OriginRemoteURL, &stepInputs, nowFn,
@@ -2680,7 +2736,7 @@ func executeBudgetedRepoMigration(
 					var beforeStepPush func(string) error
 					if opts.OpenPRs {
 						beforeStepPush = func(targetSHA string) error {
-							return persistPendingUpdateSHA(ckpt, absStateDir, key, targetSHA, nowFn)
+							return persistPendingUpdateSHA(ckpt, sharedSync, absStateDir, key, targetSHA, nowFn)
 						}
 					}
 					syncedSHA, syncedOriginSHA, syncErr := syncAlreadyOpenedBranchWithOrigin(ctx, tgt.Path, sr.Branch, sr.BaseBranch, prev, priorStepLocalSHA, headSHA, sr.CommitSHA, sr.VerifiedTreeSHA, opts.OpenPRs, beforeStepPush)
@@ -2794,6 +2850,7 @@ func executeBudgetedRepoMigration(
 						cur.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 						ckpt.PRs[k] = cur
 					}
+					sharedSync.recordPushedOriginSHA(k, pushed, nowFn)
 				}
 				if stepFailureReason == "" {
 					stepFailureReason = stepReportFailureDetail(sr)
@@ -3781,6 +3838,7 @@ func hasHistoricalPRURL(historical []HistoricalPR, candURL string) bool {
 func persistPendingPushedPR(
 	ctx context.Context,
 	ckpt *Checkpoint,
+	sharedSync *sharedCheckpointSync,
 	absStateDir string,
 	tgt RepoTarget,
 	wantPack model.PackID,
@@ -3908,13 +3966,35 @@ func persistPendingPushedPR(
 	}
 	reservedBudget := false
 	if !hadPending {
-		if ckpt.Budget.MaxOpenPRs > 0 && ckpt.Usage.PRsOpened >= ckpt.Budget.MaxOpenPRs {
-			if existed {
-				ckpt.PRs[key] = prev
-			} else {
-				delete(ckpt.PRs, key)
+		if ckpt.Budget.MaxOpenPRs > 0 {
+			var resPRs int
+			if sharedSync == nil {
+				now := nowFn()
+				ckpt.ReapExpiredLeases(now)
+				var sumErr error
+				_, _, resPRs, sumErr = ckpt.sumLeaseReservations("", now)
+				if sumErr != nil {
+					if existed {
+						ckpt.PRs[key] = prev
+					} else {
+						delete(ckpt.PRs, key)
+					}
+					return false, sumErr
+				}
 			}
-			return false, fmt.Errorf("max_open_prs budget (%d) exhausted before creating PR %s", ckpt.Budget.MaxOpenPRs, stepID)
+			activeNeed := 1
+			if status == PRStatusOpened || strings.TrimSpace(pendingSHA) != "" {
+				activeNeed = 0
+			}
+			if addSumExceeds(ckpt.activePRBudgetUsed(), resPRs, activeNeed, ckpt.Budget.MaxOpenPRs) ||
+				addSumExceeds(ckpt.Usage.PRsOpened, resPRs, 1, ckpt.Budget.MaxOpenPRs) {
+				if existed {
+					ckpt.PRs[key] = prev
+				} else {
+					delete(ckpt.PRs, key)
+				}
+				return false, fmt.Errorf("max_open_prs budget (%d) exhausted before creating PR %s", ckpt.Budget.MaxOpenPRs, stepID)
+			}
 		}
 		ckpt.Usage.PRsOpened++
 		reservedBudget = true
@@ -3930,10 +4010,23 @@ func persistPendingPushedPR(
 		ckpt.UpdatedAt = prevUpdatedAt
 		return false, saveErr
 	}
+	if sharedSync != nil {
+		if syncErr := sharedSync.persistPendingPR(key, ckpt.PRs[key], hadPending, nowFn); syncErr != nil {
+			if existed {
+				ckpt.PRs[key] = prev
+			} else {
+				delete(ckpt.PRs, key)
+			}
+			ckpt.Usage.PRsOpened = prevPRsOpened
+			ckpt.UpdatedAt = prevUpdatedAt
+			_ = ckpt.Save(absStateDir)
+			return false, syncErr
+		}
+	}
 	return reservedBudget, nil
 }
 
-func persistPendingUpdateSHA(ckpt *Checkpoint, absStateDir, key, targetSHA string, nowFn func() time.Time) error {
+func persistPendingUpdateSHA(ckpt *Checkpoint, sharedSync *sharedCheckpointSync, absStateDir, key, targetSHA string, nowFn func() time.Time) error {
 	if ckpt == nil || strings.TrimSpace(targetSHA) == "" {
 		return nil
 	}
@@ -3951,6 +4044,14 @@ func persistPendingUpdateSHA(ckpt *Checkpoint, absStateDir, key, targetSHA strin
 		ckpt.PRs[key] = prev
 		ckpt.UpdatedAt = prevUpdatedAt
 		return err
+	}
+	if sharedSync != nil {
+		if syncErr := sharedSync.persistPendingUpdate(key, targetSHA, next, true, nowFn); syncErr != nil {
+			ckpt.PRs[key] = prev
+			ckpt.UpdatedAt = prevUpdatedAt
+			_ = ckpt.Save(absStateDir)
+			return syncErr
+		}
 	}
 	return nil
 }

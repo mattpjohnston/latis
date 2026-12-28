@@ -37,8 +37,9 @@ latis scan . --pack agent-sec --json=false
 latis diff . --range origin/main..HEAD --sarif latis-pr.sarif --pr-comment latis-pr.md --fail-on-compat --json=false
 latis diff . --pack agent-sec --range origin/main..HEAD --json=false
 
-# Build a dependency-ordered stacked-PR and infra remediation plan
+# Build a dependency-ordered stacked-PR and infra remediation plan (or only claimable next steps)
 latis plan . --base main --markdown remediation-plan.md --json=false
+latis plan . --base main --next --completed w1-runtime-floors --state-dir .latis-fleet
 
 # Verify an independently authored commit range, emit a receipt, and replay verification
 latis plan . --base main > plan.json
@@ -73,8 +74,11 @@ latis migrate . --dry-run --json=false
 latis migrate . --wave 1 --max-retries 2 --open-prs --install-gate --events ndjson
 latis migrate . --require-runtime-verified
 
-# Orchestrate multi-repo scan, probe, DuckDB rollup, budgeted migration, and rollout verification
-latis fleet run --manifest fleet.json --state-dir .latis-fleet --resume
+# Orchestrate multi-repo scan, probe, DuckDB rollup, bounded parallel migration, fenced task leases, and rollout verification
+latis fleet run --manifest fleet.json --state-dir .latis-fleet --concurrency 2 --resume
+latis fleet claim --state-dir .latis-fleet --repo edge-gateway --step w1-runtime-floors --owner worker-1 --ttl 5m
+latis fleet renew --state-dir .latis-fleet --repo edge-gateway --step w1-runtime-floors --owner worker-1 --token 1 --ttl 5m
+latis fleet release --state-dir .latis-fleet --repo edge-gateway --step w1-runtime-floors --owner worker-1 --token 1
 latis fleet status --state-dir .latis-fleet --json=false
 latis fleet prs --state-dir .latis-fleet --json=false
 latis fleet verify-rollout --state-dir .latis-fleet --max-age 15m
@@ -147,7 +151,7 @@ The version key is `schema`, not `version` or `schema_version`. Unknown keys are
 
 ## Fleet orchestration and coverage ledger
 
-`latis fleet run` scans, discovers or probes endpoints, merges live wire-evidenced findings into remediation plans (keeping static CBOM/SARIF clean and marking repos with unresolved live-infra steps `awaiting_rollout` instead of `completed`), builds DuckDB estate rollup SQL, and optionally runs wave-budgeted remediation (`--max-wave`, `--max-repos`, `--max-steps`, `--max-open-prs`) across multiple repositories. `latis fleet verify-rollout` re-probes awaiting-rollout repos and promotes `awaiting_rollout -> runtime_verified` with a SHA-256 observation digest and `rollout_verified` NDJSON event only when the observation is valid, fresh (`<= --max-age`, default `15m`), post-commit, fully reachable, and finding-free. `latis migrate` emits `awaiting_rollout` for `live-infra` plan steps (use `--require-runtime-verified` to fail CI/runs when rollout steps remain unverified). Checkpoints live under `--state-dir` (default `.latis-fleet`) and record assessed `head_sha`, `stalled_head_sha`, `awaiting_rollout_steps`, `rollout_verification`, and `updated_at` timestamps so `latis fleet status` and `latis fleet prs` preserve provenance when resuming (`--resume`) or switching checkouts.
+`latis fleet run` scans, discovers or probes endpoints, merges live wire-evidenced findings into remediation plans (keeping static CBOM/SARIF clean and marking repos with unresolved live-infra steps `awaiting_rollout` instead of `completed`), builds DuckDB estate rollup SQL, and optionally runs wave-budgeted remediation (`--max-wave`, `--max-repos`, `--max-steps`, `--max-open-prs`, `--concurrency`) across multiple repositories. When `--concurrency > 1`, distinct repositories are dispatched in deterministic priority order into isolated temporary git worktrees under a bounded semaphore with checkpoint-locked task leases, monotonic fencing tokens, shared budget reservations, and atomic reconciliation under the checkpoint mutex with deterministic sorted PR/repo key ordering (`latis fleet claim|renew|release` expose the same atomic lease operations directly, and `latis plan --next` excludes leased steps). `latis fleet verify-rollout` re-probes awaiting-rollout repos and promotes `awaiting_rollout -> runtime_verified` with a SHA-256 observation digest and `rollout_verified` NDJSON event only when the observation is valid, fresh (`<= --max-age`, default `15m`), post-commit, fully reachable, and finding-free. `latis migrate` emits `awaiting_rollout` for `live-infra` plan steps (use `--require-runtime-verified` to fail CI/runs when rollout steps remain unverified). Checkpoints live under `--state-dir` (default `.latis-fleet`), remain backwards-compatible with checkpoints omitting `leases` and `next_fencing_token`, and record assessed `head_sha`, `stalled_head_sha`, `awaiting_rollout_steps`, `rollout_verification`, and `updated_at` timestamps so `latis fleet status` and `latis fleet prs` preserve provenance when resuming (`--resume`) or switching checkouts.
 
 A minimal `fleet.json`. Each repo needs a `path`, resolved from the manifest's directory when relative. `id` defaults to the directory name.
 
@@ -191,7 +195,7 @@ Run `./scripts/verify --fast` during iteration or `./scripts/verify` for the ful
 ./scripts/verify
 ```
 
-`./scripts/verify` checks `gofmt`, `go mod verify`, `go mod tidy -diff`, `go vet`, `golangci-lint` (v2.16.0, configured in `.golangci.yml`), `go test -race -count=1 ./...`, Z3 formal proofs (`./scripts/verify-formal`, 51 named obligations; optional locally unless `LATIS_REQUIRE_Z3=1` and required in CI), security-invariant mutation testing (`./scripts/mutate`, 73 mutants), reproducible `CGO_ENABLED=0` static binary SHA-256 verification, `latis verify --loopback`, and `latis scan . --json=false --fail-on-error`. `.github/workflows/ci.yml` runs on pull requests and `workflow_dispatch`, and `.github/workflows/deep-verify.yml` (mutation testing and bounded fuzzing, `./scripts/fuzz`, 18 fuzz targets) runs on demand via `workflow_dispatch`.
+`./scripts/verify` checks `gofmt`, `go mod verify`, `go mod tidy -diff`, `go vet`, `golangci-lint` (v2.16.0, configured in `.golangci.yml`), `go test -race -count=1 ./...`, Z3 formal proofs (`./scripts/verify-formal`, 53 named obligations; optional locally unless `LATIS_REQUIRE_Z3=1` and required in CI), security-invariant mutation testing (`./scripts/mutate`, 76 mutants), reproducible `CGO_ENABLED=0` static binary SHA-256 verification, `latis verify --loopback`, and `latis scan . --json=false --fail-on-error`. `.github/workflows/ci.yml` runs on pull requests and `workflow_dispatch`, and `.github/workflows/deep-verify.yml` (mutation testing and bounded fuzzing, `./scripts/fuzz`, 19 fuzz targets) runs on demand via `workflow_dispatch`.
 
 ### Gate 3
 

@@ -3,6 +3,7 @@ package fleet
 import (
 	"errors"
 	"fmt"
+	"math"
 	"path"
 	"path/filepath"
 	"sort"
@@ -94,7 +95,7 @@ func (c *Checkpoint) ValidateInvariants() error {
 	if err := c.Budget.Validate(); err != nil {
 		return fmt.Errorf("fleet checkpoint invariant violated: %w", err)
 	}
-	if c.Usage.ReposMigrated < 0 || c.Usage.StepsExecuted < 0 || c.Usage.PRsOpened < 0 || c.Usage.ReposDeferred < 0 {
+	if c.Usage.ReposMigrated < 0 || c.Usage.StepsExecuted < 0 || c.Usage.PRsOpened < 0 || c.Usage.ReposDeferred < 0 || c.StandalonePRsOpened < 0 {
 		return errors.New("fleet checkpoint invariant violated: negative budget usage counter")
 	}
 	if c.Budget.MaxRepos > 0 && c.Usage.ReposMigrated > c.Budget.MaxRepos {
@@ -376,6 +377,81 @@ func (c *Checkpoint) ValidateInvariants() error {
 				}
 			}
 		}
+	}
+
+	leaseKeys := make([]string, 0, len(c.Leases))
+	for key := range c.Leases {
+		leaseKeys = append(leaseKeys, key)
+	}
+	sort.Strings(leaseKeys)
+	seenLeaseTokens := make(map[uint64]string, len(c.Leases))
+	var resRepos, resSteps, resPRs int
+	for _, key := range leaseKeys {
+		lease := c.Leases[key]
+		if strings.TrimSpace(key) == "" || strings.TrimSpace(key) != key {
+			return fmt.Errorf("fleet checkpoint lease key %q is empty or untrimmed", key)
+		}
+		if err := ValidateRepoID(lease.RepoID); err != nil {
+			return fmt.Errorf("fleet checkpoint lease %q: %w", key, err)
+		}
+		if err := validateLeaseStepID(lease.StepID); err != nil {
+			return fmt.Errorf("fleet checkpoint lease %q: %w", key, err)
+		}
+		wantTaskID := PRKey(lease.RepoID, lease.StepID)
+		if key != wantTaskID {
+			return fmt.Errorf("fleet checkpoint lease key %q must equal %q", key, wantTaskID)
+		}
+		if lease.TaskID != "" && lease.TaskID != key {
+			return fmt.Errorf("fleet checkpoint lease %q mismatches task_id %q", key, lease.TaskID)
+		}
+		if err := validateLeaseOwnerID(lease.OwnerID); err != nil {
+			return fmt.Errorf("fleet checkpoint lease %q: %w", key, err)
+		}
+		if lease.FencingToken == 0 || lease.FencingToken > c.NextFencingToken {
+			return fmt.Errorf("fleet checkpoint lease %q: fencing_token %d out of bounds (1..%d)", key, lease.FencingToken, c.NextFencingToken)
+		}
+		if otherKey, dup := seenLeaseTokens[lease.FencingToken]; dup {
+			return fmt.Errorf("fleet checkpoint lease %q shares fencing_token %d with lease %q", key, lease.FencingToken, otherKey)
+		}
+		seenLeaseTokens[lease.FencingToken] = key
+		acqTime, acqErr := time.Parse(time.RFC3339Nano, lease.AcquiredAt)
+		if acqErr != nil {
+			return fmt.Errorf("fleet checkpoint lease %q: invalid acquired_at %q: %w", key, lease.AcquiredAt, acqErr)
+		}
+		expTime, expErr := time.Parse(time.RFC3339Nano, lease.ExpiresAt)
+		if expErr != nil {
+			return fmt.Errorf("fleet checkpoint lease %q: invalid expires_at %q: %w", key, lease.ExpiresAt, expErr)
+		}
+		if !expTime.After(acqTime) {
+			return fmt.Errorf("fleet checkpoint lease %q: expires_at (%s) must be after acquired_at (%s)", key, lease.ExpiresAt, lease.AcquiredAt)
+		}
+		if lease.ReservedRepos < 0 || lease.ReservedSteps < 0 || lease.ReservedPRs < 0 {
+			return fmt.Errorf("fleet checkpoint lease %q: negative budget reservation", key)
+		}
+		if err := validateLeaseWorktreePath(lease.WorktreePath); err != nil {
+			return fmt.Errorf("fleet checkpoint lease %q: %w", key, err)
+		}
+		if err := checkBoundedSum("max_repos", c.Budget.MaxRepos, c.Usage.ReposMigrated, resRepos, lease.ReservedRepos); err != nil {
+			return fmt.Errorf("fleet checkpoint invariant violated: %w", err)
+		}
+		if err := checkBoundedSum("max_steps", c.Budget.MaxSteps, c.Usage.StepsExecuted, resSteps, lease.ReservedSteps); err != nil {
+			return fmt.Errorf("fleet checkpoint invariant violated: %w", err)
+		}
+		prBase := c.Usage.PRsOpened
+		if resPRs > 0 || lease.ReservedPRs > 0 {
+			prBase = c.activePRBudgetUsed()
+		}
+		if err := checkBoundedSum("max_open_prs", c.Budget.MaxOpenPRs, prBase, resPRs, lease.ReservedPRs); err != nil {
+			return fmt.Errorf("fleet checkpoint invariant violated: %w", err)
+		}
+		if addSumExceeds(0, resRepos, lease.ReservedRepos, math.MaxInt) ||
+			addSumExceeds(0, resSteps, lease.ReservedSteps, math.MaxInt) ||
+			addSumExceeds(0, resPRs, lease.ReservedPRs, math.MaxInt) {
+			return fmt.Errorf("fleet checkpoint invariant violated: lease reservation counter overflow")
+		}
+		resRepos += lease.ReservedRepos
+		resSteps += lease.ReservedSteps
+		resPRs += lease.ReservedPRs
 	}
 	return nil
 }

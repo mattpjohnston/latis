@@ -176,3 +176,66 @@ func FuzzLoadManifest(f *testing.F) {
 		}
 	})
 }
+
+func FuzzLoadCheckpointLeases(f *testing.F) {
+	seeds := [][]byte{
+		// 1. Valid checkpoint with active lease and monotonic fencing token.
+		[]byte(`{"version":"1","budget":{"max_repos":2,"max_steps":4,"max_open_prs":2},"usage":{"repos_migrated":1,"steps_executed":1,"prs_opened":1},"next_fencing_token":2,"repos":{},"prs":{},"leases":{"svc-a/w1-runtime-floors":{"task_id":"svc-a/w1-runtime-floors","repo_id":"svc-a","step_id":"w1-runtime-floors","owner_id":"worker-1","fencing_token":2,"acquired_at":"2026-12-28T00:00:00Z","expires_at":"2026-12-28T00:05:00Z","reserved_repos":1,"reserved_steps":2,"reserved_prs":1,"worktree_path":"/tmp/wt"}}}`),
+		// 2. Backwards-compatible checkpoint omitting leases and next_fencing_token.
+		[]byte(`{"version":"1","repos":{},"prs":{}}`),
+		// 3. Zero fencing token and fencing token exceeding next_fencing_token.
+		[]byte(`{"version":"1","next_fencing_token":1,"leases":{"svc-a/w1":{"task_id":"svc-a/w1","repo_id":"svc-a","step_id":"w1","owner_id":"w1","fencing_token":0,"acquired_at":"2026-12-28T00:00:00Z","expires_at":"2026-12-28T00:05:00Z"}}}`),
+		[]byte(`{"version":"1","next_fencing_token":1,"leases":{"svc-a/w1":{"task_id":"svc-a/w1","repo_id":"svc-a","step_id":"w1","owner_id":"w1","fencing_token":2,"acquired_at":"2026-12-28T00:00:00Z","expires_at":"2026-12-28T00:05:00Z"}}}`),
+		// 4. Duplicate fencing token across distinct tasks.
+		[]byte(`{"version":"1","next_fencing_token":3,"leases":{"svc-a/w1":{"task_id":"svc-a/w1","repo_id":"svc-a","step_id":"w1","owner_id":"w1","fencing_token":2,"acquired_at":"2026-12-28T00:00:00Z","expires_at":"2026-12-28T00:05:00Z"},"svc-b/w1":{"task_id":"svc-b/w1","repo_id":"svc-b","step_id":"w1","owner_id":"w2","fencing_token":2,"acquired_at":"2026-12-28T00:00:00Z","expires_at":"2026-12-28T00:05:00Z"}}}`),
+		// 5. Inverted and malformed timestamps.
+		[]byte(`{"version":"1","next_fencing_token":1,"leases":{"svc-a/w1":{"task_id":"svc-a/w1","repo_id":"svc-a","step_id":"w1","owner_id":"w1","fencing_token":1,"acquired_at":"2026-12-28T00:05:00Z","expires_at":"2026-12-28T00:00:00Z"}}}`),
+		[]byte(`{"version":"1","next_fencing_token":1,"leases":{"svc-a/w1":{"task_id":"svc-a/w1","repo_id":"svc-a","step_id":"w1","owner_id":"w1","fencing_token":1,"acquired_at":"not-a-time","expires_at":"2026-12-28T00:05:00Z"}}}`),
+		// 6. Negative and overflow budget reservations.
+		[]byte(`{"version":"1","next_fencing_token":1,"leases":{"svc-a/w1":{"task_id":"svc-a/w1","repo_id":"svc-a","step_id":"w1","owner_id":"w1","fencing_token":1,"acquired_at":"2026-12-28T00:00:00Z","expires_at":"2026-12-28T00:05:00Z","reserved_steps":-1}}}`),
+		[]byte(`{"version":"1","budget":{"max_steps":10},"usage":{"steps_executed":2},"next_fencing_token":2,"leases":{"svc-a/w1":{"task_id":"svc-a/w1","repo_id":"svc-a","step_id":"w1","owner_id":"w1","fencing_token":1,"acquired_at":"2026-12-28T00:00:00Z","expires_at":"2026-12-28T00:05:00Z","reserved_steps":9223372036854775807},"svc-b/w1":{"task_id":"svc-b/w1","repo_id":"svc-b","step_id":"w1","owner_id":"w2","fencing_token":2,"acquired_at":"2026-12-28T00:00:00Z","expires_at":"2026-12-28T00:05:00Z","reserved_steps":1}}}`),
+		// 7. Usage + reserved exceeding max_steps.
+		[]byte(`{"version":"1","budget":{"max_steps":2},"usage":{"steps_executed":1},"next_fencing_token":1,"leases":{"svc-a/w1":{"task_id":"svc-a/w1","repo_id":"svc-a","step_id":"w1","owner_id":"w1","fencing_token":1,"acquired_at":"2026-12-28T00:00:00Z","expires_at":"2026-12-28T00:05:00Z","reserved_steps":2}}}`),
+		// 8. Mismatched task_id, traversal repo_id, slash in step_id, NUL in worktree_path.
+		[]byte(`{"version":"1","next_fencing_token":1,"leases":{"wrong/w1":{"task_id":"wrong/w1","repo_id":"svc-a","step_id":"w1","owner_id":"w1","fencing_token":1,"acquired_at":"2026-12-28T00:00:00Z","expires_at":"2026-12-28T00:05:00Z"}}}`),
+		[]byte(`{"version":"1","next_fencing_token":1,"leases":{"../evil/w1":{"task_id":"../evil/w1","repo_id":"../evil","step_id":"w1","owner_id":"w1","fencing_token":1,"acquired_at":"2026-12-28T00:00:00Z","expires_at":"2026-12-28T00:05:00Z"}}}`),
+		[]byte(`{"version":"1","next_fencing_token":1,"leases":{"svc-a/a/b":{"task_id":"svc-a/a/b","repo_id":"svc-a","step_id":"a/b","owner_id":"w1","fencing_token":1,"acquired_at":"2026-12-28T00:00:00Z","expires_at":"2026-12-28T00:05:00Z"}}}`),
+		[]byte(`{"version":"1","next_fencing_token":1,"leases":{"svc-a/w1":{"task_id":"svc-a/w1","repo_id":"svc-a","step_id":"w1","owner_id":"w1","fencing_token":1,"acquired_at":"2026-12-28T00:00:00Z","expires_at":"2026-12-28T00:05:00Z","worktree_path":"/tmp/\u0000wt"}}}`),
+	}
+
+	for _, s := range seeds {
+		f.Add(s)
+	}
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		stateDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(stateDir, "checkpoint.json"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		ckpt, err := fleet.LoadCheckpoint(stateDir)
+		if err != nil {
+			return
+		}
+		if ckpt == nil || ckpt.Leases == nil {
+			t.Fatalf("LoadCheckpoint returned nil checkpoint or nil Leases map")
+		}
+		if invErr := ckpt.ValidateInvariants(); invErr != nil {
+			t.Fatalf("loaded lease checkpoint violates invariants: %v", invErr)
+		}
+		seenTokens := make(map[uint64]string, len(ckpt.Leases))
+		for key, lease := range ckpt.Leases {
+			want := fleet.PRKey(lease.RepoID, lease.StepID)
+			if key != want || lease.TaskID != key {
+				t.Fatalf("loaded lease key mismatch: map=%q task_id=%q want=%q", key, lease.TaskID, want)
+			}
+			if lease.FencingToken == 0 || lease.FencingToken > ckpt.NextFencingToken {
+				t.Fatalf("loaded lease %q has out-of-bounds token %d > %d", key, lease.FencingToken, ckpt.NextFencingToken)
+			}
+			if prevKey, dup := seenTokens[lease.FencingToken]; dup {
+				t.Fatalf("loaded duplicate fencing token %d on %q and %q", lease.FencingToken, prevKey, key)
+			}
+			seenTokens[lease.FencingToken] = key
+		}
+	})
+}

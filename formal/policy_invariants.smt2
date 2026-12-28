@@ -4368,3 +4368,201 @@
 (echo "OBLIGATION:proof_10a_rollout_lifecycle_soundness")
 (check-sat)
 (pop)
+
+; ---------------------------------------------------------------------------
+; Proof 10b: Distributed task lease exclusivity, fencing monotonicity, and
+; shared budget reservation conservation (model-level invariant)
+; ---------------------------------------------------------------------------
+; Note: Consistent with Proofs 9c and 9d, Proof 10b is a model-level invariant
+; verifying the encoded lease admission, fencing, and reconciliation predicates
+; (including ReleaseLease failing closed on expired leases and ReconcileTaskResult
+; allowing actual committed usage > reserved whenever remaining active budget fits),
+; rather than an automated equivalence proof extracted from Go source.
+; Source: internal/fleet/lease.go (ClaimTask, RenewLease, CompleteTask,
+;         ReconcileTaskResult, ReleaseLease, ReapExpiredLeases),
+;         internal/fleet/invariants.go (Checkpoint.ValidateInvariants),
+;         formal/fleet_concurrency.qnt
+
+(define-fun lease_max_budget_int () Int
+  9223372036854775807)
+
+(define-fun lease_dim_fits ((limit Int) (used Int) (reserved Int) (add Int)) Bool
+  (and (<= (+ used reserved add) lease_max_budget_int)
+       (or (= limit 0)
+           (<= (+ used reserved add) limit))))
+
+(define-fun can_claim_lease
+  ((has_active Bool)
+   (lease_expired Bool)
+   (used_repos Int) (res_repos Int) (req_repos Int) (max_repos Int)
+   (used_steps Int) (res_steps Int) (req_steps Int) (max_steps Int)
+   (used_prs Int)   (res_prs Int)   (req_prs Int)   (max_prs Int)) Bool
+  (and (or (not has_active) lease_expired)
+       (lease_dim_fits max_repos used_repos res_repos req_repos)
+       (lease_dim_fits max_steps used_steps res_steps req_steps)
+       (lease_dim_fits max_prs used_prs res_prs req_prs)))
+
+(define-fun lease_next_token ((prev_next Int)) Int
+  (+ prev_next 1))
+
+; Applies uniformly to RenewLease, CompleteTask, ReconcileTaskResult, and ReleaseLease:
+; expired, unowned, zero, or mismatched fencing tokens all fail closed.
+(define-fun fencing_accept
+  ((has_active Bool)
+   (lease_expired Bool)
+   (owner_matches Bool)
+   (supplied_token Int)
+   (current_token Int)) Bool
+  (and has_active
+       (not lease_expired)
+       owner_matches
+       (> supplied_token 0)
+       (= supplied_token current_token)))
+
+; ReconcileTaskResult permits committed usage to differ from (including exceed) the
+; lease's own reservation as long as used + other_unexpired_reserved + committed <= max.
+(define-fun can_reconcile_lease
+  ((has_active Bool)
+   (lease_expired Bool)
+   (owner_matches Bool)
+   (supplied_token Int)
+   (current_token Int)
+   (used_repos Int) (other_res_repos Int) (commit_repos Int) (max_repos Int)
+   (used_steps Int) (other_res_steps Int) (commit_steps Int) (max_steps Int)
+   (used_prs Int)   (other_res_prs Int)   (commit_prs Int)   (max_prs Int)) Bool
+  (and (fencing_accept has_active lease_expired owner_matches supplied_token current_token)
+       (lease_dim_fits max_repos used_repos other_res_repos commit_repos)
+       (lease_dim_fits max_steps used_steps other_res_steps commit_steps)
+       (lease_dim_fits max_prs used_prs other_res_prs commit_prs)))
+
+; Context 10b: Reachability witnesses for valid claim, conflict denial, budget denial,
+; reclaim, stale/expired rejection (including ReleaseLease), and over-reserved reconcile fitting budget.
+(push)
+(assert (and
+  (can_claim_lease false false 0 0 1 2 0 0 1 4 0 0 1 2)
+  (not (can_claim_lease true false 0 0 1 2 0 0 1 4 0 0 1 2))
+  (can_claim_lease true true 0 0 1 2 0 0 1 4 0 0 1 2)
+  (not (can_claim_lease false false 1 1 1 2 0 0 1 4 0 0 0 2))
+  (fencing_accept true false true (lease_next_token 0) 1)
+  (not (fencing_accept true false true 1 (lease_next_token 1)))
+  (not (fencing_accept true true true 2 2))
+  ; Committed steps = 2 > reserved = 1 succeeds when remaining active budget (max=4) allows it,
+  ; and fails when it would exceed max=4 alongside sibling reserved steps = 3.
+  (can_reconcile_lease true false true 2 2 0 0 1 2 0 1 2 4 0 0 1 2)
+  (not (can_reconcile_lease true false true 2 2 0 0 1 2 0 3 2 4 0 0 1 2))
+  ; Unlimited (limit=0) dimensions still reject 64-bit integer overflow.
+  (not (can_claim_lease false false 9223372036854775806 0 2 0 0 0 1 0 0 0 0 0))
+  (not (can_reconcile_lease true false true 2 2 0 0 1 0 9223372036854775806 0 2 0 0 0 0 0))))
+(echo "OBLIGATION:ctx_10b_lease_witness")
+(check-sat)
+(pop)
+
+; Proof 10b: Lease mutual exclusion, strictly monotonic fencing tokens, stale/expired rejection,
+; and budget conservation across claim and reconcile (allowing actual > reserved within budget).
+(push)
+(declare-const p10b_has_active Bool)
+(declare-const p10b_expired Bool)
+(declare-const p10b_owner_ok Bool)
+(declare-const p10b_prev_next Int)
+(declare-const p10b_supplied_tok Int)
+(declare-const p10b_cur_tok Int)
+(declare-const p10b_used_repos Int)
+(declare-const p10b_res_repos Int)
+(declare-const p10b_req_repos Int)
+(declare-const p10b_max_repos Int)
+(declare-const p10b_commit_repos Int)
+(declare-const p10b_used_steps Int)
+(declare-const p10b_res_steps Int)
+(declare-const p10b_req_steps Int)
+(declare-const p10b_max_steps Int)
+(declare-const p10b_commit_steps Int)
+(declare-const p10b_used_prs Int)
+(declare-const p10b_res_prs Int)
+(declare-const p10b_req_prs Int)
+(declare-const p10b_max_prs Int)
+(declare-const p10b_commit_prs Int)
+
+(assert (>= p10b_prev_next 0))
+(assert (>= p10b_supplied_tok 0))
+(assert (>= p10b_cur_tok 0))
+(assert (<= p10b_cur_tok p10b_prev_next))
+(assert (>= p10b_used_repos 0))
+(assert (>= p10b_res_repos 0))
+(assert (>= p10b_req_repos 0))
+(assert (>= p10b_max_repos 0))
+(assert (>= p10b_commit_repos 0))
+(assert (>= p10b_used_steps 0))
+(assert (>= p10b_res_steps 0))
+(assert (>= p10b_req_steps 0))
+(assert (>= p10b_max_steps 0))
+(assert (>= p10b_commit_steps 0))
+(assert (>= p10b_used_prs 0))
+(assert (>= p10b_res_prs 0))
+(assert (>= p10b_req_prs 0))
+(assert (>= p10b_max_prs 0))
+(assert (>= p10b_commit_prs 0))
+
+(define-fun p10b_can_claim () Bool
+  (can_claim_lease
+    p10b_has_active p10b_expired
+    p10b_used_repos p10b_res_repos p10b_req_repos p10b_max_repos
+    p10b_used_steps p10b_res_steps p10b_req_steps p10b_max_steps
+    p10b_used_prs p10b_res_prs p10b_req_prs p10b_max_prs))
+
+(define-fun p10b_can_reconcile () Bool
+  (can_reconcile_lease
+    p10b_has_active p10b_expired p10b_owner_ok p10b_supplied_tok p10b_cur_tok
+    p10b_used_repos p10b_res_repos p10b_commit_repos p10b_max_repos
+    p10b_used_steps p10b_res_steps p10b_commit_steps p10b_max_steps
+    p10b_used_prs p10b_res_prs p10b_commit_prs p10b_max_prs))
+
+(define-fun p10b_reclaim_tok () Int
+  (lease_next_token p10b_prev_next))
+
+(assert (not (and
+  ; 1. Unexpired active lease can never be double-claimed.
+  (=> (and p10b_has_active (not p10b_expired))
+      (not p10b_can_claim))
+  ; 2. Every accepted claim prevents 64-bit overflow (even when limit=0) and respects bounded limits.
+  (=> p10b_can_claim
+      (and (<= (+ p10b_used_repos p10b_res_repos p10b_req_repos) lease_max_budget_int)
+           (<= (+ p10b_used_steps p10b_res_steps p10b_req_steps) lease_max_budget_int)
+           (<= (+ p10b_used_prs p10b_res_prs p10b_req_prs) lease_max_budget_int)
+           (=> (> p10b_max_repos 0) (<= (+ p10b_used_repos p10b_res_repos p10b_req_repos) p10b_max_repos))
+           (=> (> p10b_max_steps 0) (<= (+ p10b_used_steps p10b_res_steps p10b_req_steps) p10b_max_steps))
+           (=> (> p10b_max_prs 0)   (<= (+ p10b_used_prs p10b_res_prs p10b_req_prs) p10b_max_prs))))
+  ; 3. Allocated token is strictly positive and strictly greater than prior high-water mark,
+  ;    and any previously issued token (<= p10b_prev_next) is rejected after reclaim.
+  (> p10b_reclaim_tok 0)
+  (> p10b_reclaim_tok p10b_prev_next)
+  (=> (<= p10b_supplied_tok p10b_prev_next)
+      (not (fencing_accept true false p10b_owner_ok p10b_supplied_tok p10b_reclaim_tok)))
+  ; 4. Expired, unowned, zero, or mismatched tokens are always rejected (including ReleaseLease).
+  (=> (fencing_accept p10b_has_active p10b_expired p10b_owner_ok p10b_supplied_tok p10b_cur_tok)
+      (and p10b_has_active
+           (not p10b_expired)
+           p10b_owner_ok
+           (> p10b_supplied_tok 0)
+           (= p10b_supplied_tok p10b_cur_tok)))
+  ; 5. Reconcile prevents 64-bit overflow (even when limit=0), preserves budget conservation
+  ;    even when actual committed usage exceeds the lease's own reservation, and fails closed
+  ;    whenever remaining active budget would overflow.
+  (=> p10b_can_reconcile
+      (and (fencing_accept p10b_has_active p10b_expired p10b_owner_ok p10b_supplied_tok p10b_cur_tok)
+           (<= (+ (+ p10b_used_repos p10b_commit_repos) p10b_res_repos) lease_max_budget_int)
+           (<= (+ (+ p10b_used_steps p10b_commit_steps) p10b_res_steps) lease_max_budget_int)
+           (<= (+ (+ p10b_used_prs p10b_commit_prs) p10b_res_prs) lease_max_budget_int)
+           (=> (> p10b_max_repos 0) (<= (+ (+ p10b_used_repos p10b_commit_repos) p10b_res_repos) p10b_max_repos))
+           (=> (> p10b_max_steps 0) (<= (+ (+ p10b_used_steps p10b_commit_steps) p10b_res_steps) p10b_max_steps))
+           (=> (> p10b_max_prs 0)   (<= (+ (+ p10b_used_prs p10b_commit_prs) p10b_res_prs) p10b_max_prs))))
+  ; 6. When committed usage <= reserved, a valid claim's budget guarantees reconciliation fits.
+  (=> (and p10b_can_claim
+           (<= p10b_commit_repos p10b_req_repos)
+           (<= p10b_commit_steps p10b_req_steps)
+           (<= p10b_commit_prs p10b_req_prs))
+      (and (=> (> p10b_max_repos 0) (<= (+ (+ p10b_used_repos p10b_commit_repos) p10b_res_repos) p10b_max_repos))
+           (=> (> p10b_max_steps 0) (<= (+ (+ p10b_used_steps p10b_commit_steps) p10b_res_steps) p10b_max_steps))
+           (=> (> p10b_max_prs 0)   (<= (+ (+ p10b_used_prs p10b_commit_prs) p10b_res_prs) p10b_max_prs)))))))
+(echo "OBLIGATION:proof_10b_lease_fencing_budget_soundness")
+(check-sat)
+(pop)
