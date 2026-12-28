@@ -878,6 +878,36 @@ func TestProofStepOptionValidation(t *testing.T) {
 			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, QuintInductiveInvariant: "indInv"},
 			want: "--quint-dir",
 		},
+		{
+			name: "escaping_verus_dir",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, VerusDir: "../outside"},
+			want: "repository-relative",
+		},
+		{
+			name: "verus_entries_without_dir",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, VerusEntries: []string{"src/lib.rs"}},
+			want: "--verus-dir",
+		},
+		{
+			name: "verus_entry_non_rs",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, VerusDir: "verus", VerusEntries: []string{"Cargo.toml"}},
+			want: ".rs",
+		},
+		{
+			name: "escaping_kani_dir",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, KaniDir: "../outside"},
+			want: "repository-relative",
+		},
+		{
+			name: "kani_harnesses_without_dir",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, KaniHarnesses: []string{"check_add"}},
+			want: "--kani-dir",
+		},
+		{
+			name: "kani_harness_flag_like",
+			opts: migrate.VerifyStepOptions{RepoRoot: dir, Policy: pol, KaniDir: "kani", KaniHarnesses: []string{"--bad"}},
+			want: "not starting with '-'",
+		},
 	}
 
 	for _, tc := range cases {
@@ -1507,5 +1537,153 @@ func TestProofQuintAntiDriftAndVacuityUnderNoExecAndPassiveReplay(t *testing.T) 
 	md := migrate.RenderVerifyStepMarkdown(cleanRep)
 	if !strings.Contains(md, "--allow-exec") {
 		t.Fatalf("expected --allow-exec in verify-step markdown hint, got:\n%s", md)
+	}
+}
+
+func TestProofRustVerusAndKaniVerifyStepAndPassiveReplay(t *testing.T) {
+	t.Parallel()
+
+	verusBase := "verus! {\npub open spec fn is_safe(x: int) -> bool { x >= 0 }\npub proof fn lemma_safe(x: int)\n    requires x >= 0\n    ensures is_safe(x)\n{\n    assert(x >= 0);\n}\n}\n"
+	kaniBase := "#[kani::proof]\n#[kani::unwind(8)]\nfn check_add() {\n    let x: u8 = kani::any();\n    let y = x.wrapping_add(0);\n    kani::assert(y == x, \"identity\");\n}\n"
+
+	dir := initGitRepo(t, map[string]string{
+		"verus/src/lib.rs": verusBase,
+		"kani/src/lib.rs":  kaniBase,
+	})
+	pol := defaultPolicy(t)
+
+	cases := []struct {
+		name      string
+		branch    string
+		file      string
+		src       string
+		verusDir  string
+		kaniDir   string
+		checkName string
+		wantOut   model.CheckOutcome
+		wantCode  model.ReasonCode
+	}{
+		{
+			name:      "verus_weaken_ensures",
+			branch:    "verus-weak",
+			file:      "verus/src/lib.rs",
+			src:       strings.Replace(verusBase, "ensures is_safe(x)", "ensures true", 1),
+			verusDir:  "verus",
+			checkName: "verus-gate",
+			wantOut:   model.OutcomeDisproven,
+			wantCode:  model.ReasonSpecWeakened,
+		},
+		{
+			name:      "verus_has_admit",
+			branch:    "verus-admit",
+			file:      "verus/src/lib.rs",
+			src:       strings.Replace(verusBase, "assert(x >= 0);", "admit();", 1),
+			verusDir:  "verus",
+			checkName: "verus-gate",
+			wantOut:   model.OutcomeFailed,
+			wantCode:  model.ReasonCertificateInvalid,
+		},
+		{
+			name:      "kani_weaken_unwind",
+			branch:    "kani-weak",
+			file:      "kani/src/lib.rs",
+			src:       strings.Replace(kaniBase, "unwind(8)", "unwind(4)", 1),
+			kaniDir:   "kani",
+			checkName: "kani-gate",
+			wantOut:   model.OutcomeDisproven,
+			wantCode:  model.ReasonSpecWeakened,
+		},
+		{
+			name:      "kani_has_stub",
+			branch:    "kani-stub",
+			file:      "kani/src/lib.rs",
+			src:       "#[kani::stub(a, b)]\n" + kaniBase,
+			kaniDir:   "kani",
+			checkName: "kani-gate",
+			wantOut:   model.OutcomeFailed,
+			wantCode:  model.ReasonCertificateInvalid,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			commitFile(t, dir, tc.branch, tc.file, tc.src, tc.name)
+			mustGit(t, dir, "checkout", "main")
+			rcptPath := filepath.Join(t.TempDir(), tc.name+".receipt.json")
+			rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+				RepoRoot:    dir,
+				Policy:      pol,
+				BaseRef:     "main",
+				HeadRef:     tc.branch,
+				NoExec:      true,
+				ReceiptPath: rcptPath,
+				VerusDir:    tc.verusDir,
+				KaniDir:     tc.kaniDir,
+			})
+			if err != nil {
+				t.Fatalf("RunVerifyStep %s: %v", tc.name, err)
+			}
+			chk, ok := findCheckByName(rep.Checks, tc.checkName)
+			if !ok || chk.Outcome != tc.wantOut || chk.ReasonCode != tc.wantCode {
+				t.Fatalf("expected %s %s/%s, got %+v", tc.checkName, tc.wantOut, tc.wantCode, chk)
+			}
+
+			// Forged passing receipt must be refuted under passive replay.
+			forged := loadReceiptFromDisk(t, rcptPath)
+			forged.Verdict = model.VerifyVerdictPassed
+			for i := range forged.Checks {
+				if forged.Checks[i].Name == tc.checkName {
+					forged.Checks[i].Passed = true
+					forged.Checks[i].Outcome = model.OutcomeProven
+					forged.Checks[i].FailureCode = model.FailureNone
+					forged.Checks[i].ReasonCode = model.ReasonNone
+				}
+			}
+			for i := range forged.Obligations {
+				forged.Obligations[i].Outcome = model.OutcomeProven
+				forged.Obligations[i].ReasonCode = model.ReasonNone
+				forged.Obligations[i].Coverage.CompleteForScope = true
+				forged.Obligations[i].Evidence.Kind = model.EvidenceCheckedProofCertificate
+			}
+			if sealErr := receipt.NormalizeAndSeal(forged); sealErr != nil {
+				t.Fatalf("NormalizeAndSeal forged %s: %v", tc.name, sealErr)
+			}
+			forgedPath := filepath.Join(t.TempDir(), "forged-"+tc.name+".receipt.json")
+			if wErr := migrate.WriteReceiptAtomic(forgedPath, forged); wErr != nil {
+				t.Fatalf("WriteReceiptAtomic forged %s: %v", tc.name, wErr)
+			}
+			ver, vErr := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+				ReceiptPath: forgedPath,
+				RepoRoot:    dir,
+				Replay:      true,
+				AllowExec:   false,
+			})
+			if vErr != nil {
+				t.Fatalf("VerifyReceipt forged %s: %v", tc.name, vErr)
+			}
+			if ver.Replay != receipt.ReplayMismatch || ver.ChangeAccepted {
+				t.Fatalf("expected passive replay to refute forged %s receipt, got %+v", tc.name, ver)
+			}
+		})
+	}
+
+	// Clean body edits under --no-exec emit environmental unknown/exec_disabled.
+	commitFile(t, dir, "verus-body", "verus/src/lib.rs", strings.Replace(verusBase, "assert(x >= 0);", "assert(x + 0 >= 0);", 1), "verus body edit")
+	mustGit(t, dir, "checkout", "main")
+	cleanRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: dir,
+		Policy:   pol,
+		BaseRef:  "main",
+		HeadRef:  "verus-body",
+		NoExec:   true,
+		VerusDir: "verus",
+	})
+	if err != nil {
+		t.Fatalf("RunVerifyStep verus body edit: %v", err)
+	}
+	cleanChk, ok := findCheckByName(cleanRep.Checks, "verus-gate")
+	if !ok || cleanChk.Outcome != model.OutcomeUnknown || cleanChk.ReasonCode != model.ReasonExecDisabled ||
+		cleanChk.EvidenceMethod != model.MethodWorkingDirCommand {
+		t.Fatalf("expected unknown/exec_disabled verus-gate, got %+v", cleanChk)
 	}
 }

@@ -141,7 +141,7 @@ type SignatureEntry struct {
 }
 
 // ProofConfig records optional proof-checker parameters bound into a verification receipt
-// so independent replay can re-run LRAT, SMT, Lean 4, Quint, sshd -T, and OpenTofu plan non-regression checks.
+// so independent replay can re-run LRAT, SMT, Lean 4, Quint, Verus, Kani, sshd -T, and OpenTofu plan non-regression checks.
 type ProofConfig struct {
 	LRATCNFPath             string   `json:"lrat_cnf_path,omitempty"`
 	LRATProofPath           string   `json:"lrat_proof_path,omitempty"`
@@ -158,6 +158,10 @@ type ProofConfig struct {
 	QuintInvariants         []string `json:"quint_invariants,omitempty"`
 	QuintMaxSteps           int      `json:"quint_max_steps,omitempty"`
 	QuintInductiveInvariant string   `json:"quint_inductive_invariant,omitempty"`
+	VerusDir                string   `json:"verus_dir,omitempty"`
+	VerusEntries            []string `json:"verus_entries,omitempty"`
+	KaniDir                 string   `json:"kani_dir,omitempty"`
+	KaniHarnesses           []string `json:"kani_harnesses,omitempty"`
 	SSHDSemanticDiff        bool     `json:"sshd_semantic_diff,omitempty"`
 	SSHDConfigs             []string `json:"sshd_configs,omitempty"`
 	SSHDMatchContext        string   `json:"sshd_match_context,omitempty"`
@@ -417,6 +421,29 @@ func IsValidSMTCertObligationID(id string) bool {
 	return ok && suffix != "" && !strings.ContainsAny(suffix, " \t\r\n")
 }
 
+// IsValidVerusObligationID reports whether id is empty (defaulting to "verus.spec.verify")
+// or within the reserved "verus." namespace with a non-empty, whitespace-free suffix.
+func IsValidVerusObligationID(id string) bool {
+	return isValidPrefixedObligationID(id, "verus.")
+}
+
+// IsValidKaniObligationID reports whether id is empty (defaulting to "kani.harness.verify")
+// or within the reserved "kani." namespace with a non-empty, whitespace-free suffix.
+func IsValidKaniObligationID(id string) bool {
+	return isValidPrefixedObligationID(id, "kani.")
+}
+
+func isValidPrefixedObligationID(id, prefix string) bool {
+	if id == "" {
+		return true
+	}
+	if strings.ContainsRune(id, 0) || strings.TrimSpace(id) != id {
+		return false
+	}
+	suffix, ok := strings.CutPrefix(id, prefix)
+	return ok && suffix != "" && strings.IndexFunc(suffix, unicode.IsSpace) < 0
+}
+
 func (p *ProofConfig) validateInvariants() error {
 	if (p.LRATCNFPath == "") != (p.LRATProofPath == "") {
 		return errors.New("lrat_cnf_path and lrat_proof_path must be specified together")
@@ -525,6 +552,46 @@ func (p *ProofConfig) validateInvariants() error {
 	if p.QuintInductiveInvariant != "" {
 		if strings.TrimSpace(p.QuintInductiveInvariant) == "" || strings.ContainsRune(p.QuintInductiveInvariant, 0) || strings.IndexFunc(p.QuintInductiveInvariant, unicode.IsSpace) >= 0 {
 			return errors.New("quint_inductive_invariant must not be empty or contain whitespace or NUL bytes")
+		}
+	}
+	if p.VerusDir != "" {
+		if strings.TrimSpace(p.VerusDir) == "" || strings.ContainsRune(p.VerusDir, 0) {
+			return errors.New("verus_dir must not be whitespace-only or contain NUL bytes")
+		}
+		if p.VerusDir != "." {
+			if _, err := ValidateConfinedRelPath(p.VerusDir); err != nil {
+				return fmt.Errorf("verus_dir %w", err)
+			}
+		}
+	}
+	if len(p.VerusEntries) > 0 && p.VerusDir == "" {
+		return errors.New("verus_entries requires verus_dir")
+	}
+	for i, entry := range p.VerusEntries {
+		clean, err := ValidateConfinedRelPath(entry)
+		if err != nil {
+			return fmt.Errorf("verus_entries[%d] %w", i, err)
+		}
+		if !strings.HasSuffix(clean, ".rs") {
+			return fmt.Errorf("verus_entries[%d] %q must end with .rs", i, entry)
+		}
+	}
+	if p.KaniDir != "" {
+		if strings.TrimSpace(p.KaniDir) == "" || strings.ContainsRune(p.KaniDir, 0) {
+			return errors.New("kani_dir must not be whitespace-only or contain NUL bytes")
+		}
+		if p.KaniDir != "." {
+			if _, err := ValidateConfinedRelPath(p.KaniDir); err != nil {
+				return fmt.Errorf("kani_dir %w", err)
+			}
+		}
+	}
+	if len(p.KaniHarnesses) > 0 && p.KaniDir == "" {
+		return errors.New("kani_harnesses requires kani_dir")
+	}
+	for i, h := range p.KaniHarnesses {
+		if strings.TrimSpace(h) == "" || strings.ContainsRune(h, 0) || strings.HasPrefix(strings.TrimSpace(h), "-") || strings.IndexFunc(h, unicode.IsSpace) >= 0 {
+			return fmt.Errorf("kani_harnesses[%d] must be a non-empty, whitespace-free harness name not starting with '-'", i)
 		}
 	}
 	for i, cfg := range p.SSHDConfigs {
@@ -643,6 +710,8 @@ func NormalizeAndSeal(r *Receipt) error {
 	if r.ProofConfig != nil {
 		r.ProofConfig.LeanApprovedAxioms = normalizeSortedSet(r.ProofConfig.LeanApprovedAxioms)
 		r.ProofConfig.QuintInvariants = normalizeSortedSet(r.ProofConfig.QuintInvariants)
+		r.ProofConfig.VerusEntries = normalizeSortedSet(r.ProofConfig.VerusEntries)
+		r.ProofConfig.KaniHarnesses = normalizeSortedSet(r.ProofConfig.KaniHarnesses)
 		r.ProofConfig.SSHDConfigs = normalizeSortedSet(r.ProofConfig.SSHDConfigs)
 	}
 	if r.Checks == nil {

@@ -213,6 +213,10 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 	quintInvariantsCSV := fs.String("quint-invariants", "", "optional comma-separated Quint invariant names to guard and verify")
 	quintMaxSteps := fs.Int("quint-max-steps", 0, "optional maximum trace steps passed to quint verify (0 uses quint default)")
 	quintInductiveInv := fs.String("quint-inductive-invariant", "", "optional Quint inductive invariant name passed to quint verify")
+	verusDir := fs.String("verus-dir", "", "optional repository-relative Verus crate directory (use '.' for repo root)")
+	verusEntriesCSV := fs.String("verus-entries", "", "optional comma-separated repository-relative .rs entry files for Verus")
+	kaniDir := fs.String("kani-dir", "", "optional repository-relative Kani crate directory (use '.' for repo root)")
+	kaniHarnessesCSV := fs.String("kani-harnesses", "", "optional comma-separated Kani harness names to guard and verify")
 	sshdSemanticDiff := fs.Bool("sshd-semantic-diff", false, "evaluate sshd -T semantic non-regression (H ⊆ B) on changed sshd_config files")
 	sshdMatchContext := fs.String("sshd-match-context", "", "optional sshd -T -C match context for --sshd-semantic-diff")
 	sshdStrictAlgSubset := fs.Bool("sshd-strict-alg-subset", false, "require strict algorithm subset without policy-aware PQC additions in --sshd-semantic-diff")
@@ -247,6 +251,8 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 	rulesExplicit := false
 	leanAxiomsExplicit := false
 	quintInvariantsExplicit := false
+	verusEntriesExplicit := false
+	kaniHarnessesExplicit := false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "pack":
@@ -257,6 +263,10 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 			leanAxiomsExplicit = true
 		case "quint-invariants":
 			quintInvariantsExplicit = true
+		case "verus-entries":
+			verusEntriesExplicit = true
+		case "kani-harnesses":
+			kaniHarnessesExplicit = true
 		}
 	})
 	if *planPath != "" && !packExplicit {
@@ -291,6 +301,22 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 		quintInvariants, invErr = parseCommaListStrict("--quint-invariants", *quintInvariantsCSV)
 		if invErr != nil {
 			return 2, invErr
+		}
+	}
+	var verusEntries []string
+	if verusEntriesExplicit {
+		var veErr error
+		verusEntries, veErr = parseCommaListStrict("--verus-entries", *verusEntriesCSV)
+		if veErr != nil {
+			return 2, veErr
+		}
+	}
+	var kaniHarnesses []string
+	if kaniHarnessesExplicit {
+		var khErr error
+		kaniHarnesses, khErr = parseCommaListStrict("--kani-harnesses", *kaniHarnessesCSV)
+		if khErr != nil {
+			return 2, khErr
 		}
 	}
 
@@ -336,6 +362,10 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 		QuintInvariants:         quintInvariants,
 		QuintMaxSteps:           *quintMaxSteps,
 		QuintInductiveInvariant: *quintInductiveInv,
+		VerusDir:                *verusDir,
+		VerusEntries:            verusEntries,
+		KaniDir:                 *kaniDir,
+		KaniHarnesses:           kaniHarnesses,
 		SSHDSemanticDiff:        *sshdSemanticDiff,
 		SSHDMatchContext:        *sshdMatchContext,
 		SSHDStrictAlgSubset:     *sshdStrictAlgSubset,

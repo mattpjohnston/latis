@@ -22,6 +22,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/policy"
 	"github.com/mattpjohnston/latis/internal/quintgate"
 	"github.com/mattpjohnston/latis/internal/receipt"
+	"github.com/mattpjohnston/latis/internal/rustproof"
 	"github.com/mattpjohnston/latis/internal/scanner"
 	"github.com/mattpjohnston/latis/internal/smtcert"
 	"github.com/mattpjohnston/latis/internal/sshdiff"
@@ -458,6 +459,14 @@ func runProofChecksAtCommit(
 
 	if cfg.QuintDir != "" {
 		checks = append(checks, checkQuintGateAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, cfg, vopts.latisVersion, vopts.noExec))
+	}
+
+	if cfg.VerusDir != "" {
+		checks = append(checks, checkRustProofGateAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, rustproof.ModeVerus, cfg.VerusDir, cfg.VerusEntries, nil, "verus-gate", vopts.latisVersion, vopts.noExec))
+	}
+
+	if cfg.KaniDir != "" {
+		checks = append(checks, checkRustProofGateAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, rustproof.ModeKani, cfg.KaniDir, nil, cfg.KaniHarnesses, "kani-gate", vopts.latisVersion, vopts.noExec))
 	}
 
 	if cfg.SSHDSemanticDiff {
@@ -1002,6 +1011,56 @@ func checkQuintGateAtCommit(
 	ob := res.Obligation
 	chk := CheckResult{
 		Name:           "quint-gate",
+		Passed:         res.Outcome == model.OutcomeProven,
+		Outcome:        res.Outcome,
+		ReasonCode:     res.ReasonCode,
+		EvidenceMethod: res.Obligation.Method,
+		Counterexample: res.Counterexample,
+		obligation:     &ob,
+	}
+	if res.Outcome == model.OutcomeDisproven && res.ReasonCode == model.ReasonSpecWeakened {
+		chk.FailureCode = model.FailureSpecDrift
+	}
+	if chk.Passed || res.Outcome == model.OutcomeUnknown {
+		chk.Output = res.Summary
+	} else {
+		chk.Error = res.Summary
+	}
+	return chk
+}
+
+func checkRustProofGateAtCommit(
+	ctx context.Context,
+	repoRoot, baseSHA, headCommitSHA string,
+	mode rustproof.Mode,
+	dirCfg string,
+	entries, harnesses []string,
+	checkName, latisVersion string,
+	noExec bool,
+) CheckResult {
+	relDir := dirCfg
+	if relDir == "." {
+		relDir = ""
+	}
+	projectDir := repoRoot
+	if relDir != "" {
+		projectDir = filepath.Join(repoRoot, filepath.FromSlash(relDir))
+	}
+	res := rustproof.VerifyProject(ctx, rustproof.Options{
+		Mode:         mode,
+		ProjectDir:   projectDir,
+		RepoRoot:     repoRoot,
+		RelDir:       relDir,
+		BaseSHA:      baseSHA,
+		HeadSHA:      headCommitSHA,
+		Entries:      slices.Clone(entries),
+		Harnesses:    slices.Clone(harnesses),
+		NoExec:       noExec,
+		LatisVersion: latisVersion,
+	})
+	ob := res.Obligation
+	chk := CheckResult{
+		Name:           checkName,
 		Passed:         res.Outcome == model.OutcomeProven,
 		Outcome:        res.Outcome,
 		ReasonCode:     res.ReasonCode,

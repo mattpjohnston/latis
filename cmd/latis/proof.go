@@ -20,6 +20,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/policy"
 	"github.com/mattpjohnston/latis/internal/quintgate"
 	"github.com/mattpjohnston/latis/internal/receipt"
+	"github.com/mattpjohnston/latis/internal/rustproof"
 	"github.com/mattpjohnston/latis/internal/smtcert"
 	"github.com/mattpjohnston/latis/internal/sshdiff"
 	"github.com/mattpjohnston/latis/internal/tofudiff"
@@ -31,6 +32,8 @@ func printProofUsage(w io.Writer) {
   latis proof smt-cert --problem <file> --proof <file> [--format auto|alethe|cpc] [--base <ref>] [--head <ref>] [--repo <dir>] [--obligation-id <id>] [--no-exec] [--receipt-obligation <out.json>] [--json]
   latis proof lean [path] [--base <ref>] [--head <ref>] [--repo <dir>] [--axioms <csv>] [--obligation-id <id>] [--no-exec] [--json]
   latis proof quint [path] [--base <ref>] [--head <ref>] [--repo <dir>] [--invariants <csv>] [--max-steps <n>] [--inductive-invariant <name>] [--obligation-id <id>] [--no-exec] [--json]
+  latis proof verus [path] [--base <ref>] [--head <ref>] [--repo <dir>] [--entries <csv>] [--obligation-id <id>] [--no-exec] [--json]
+  latis proof kani [path] [--base <ref>] [--head <ref>] [--repo <dir>] [--harnesses <csv>] [--obligation-id <id>] [--no-exec] [--json]
   latis proof sshd-diff [repo] --config <rel-path> [--base <ref>] [--head <ref>] [--policy <name>] [--strict-alg-subset] [--match-context <ctx>] [--obligation-id <id>] [--json]
   latis proof tofu-diff [--plan <file> | --base-plan <file> --head-plan <file>] [--repo <dir>] [--base <ref>] [--head <ref>] [--obligation-id <id>] [--no-exec] [--json]`)
 }
@@ -38,7 +41,7 @@ func printProofUsage(w io.Writer) {
 func runProof(ctx context.Context, args []string) (int, error) {
 	if len(args) == 0 {
 		printProofUsage(os.Stderr)
-		return 2, errors.New("proof subcommand is required (valid: lrat, lean, sshd-diff, tofu-diff, smt-cert, quint)")
+		return 2, errors.New("proof subcommand is required (valid: lrat, lean, sshd-diff, tofu-diff, smt-cert, quint, verus, kani)")
 	}
 	switch args[0] {
 	case "-h", "--help", "help":
@@ -52,12 +55,16 @@ func runProof(ctx context.Context, args []string) (int, error) {
 		return runProofLean(ctx, args[1:])
 	case "quint":
 		return runProofQuint(ctx, args[1:])
+	case "verus":
+		return runProofRust(ctx, rustproof.ModeVerus, args[1:])
+	case "kani":
+		return runProofRust(ctx, rustproof.ModeKani, args[1:])
 	case "sshd-diff":
 		return runProofSSHDDiff(ctx, args[1:])
 	case "tofu-diff":
 		return runProofTofuDiff(ctx, args[1:])
 	default:
-		return 2, fmt.Errorf("unknown proof subcommand %q (valid: lrat, lean, sshd-diff, tofu-diff, smt-cert, quint)", args[0])
+		return 2, fmt.Errorf("unknown proof subcommand %q (valid: lrat, lean, sshd-diff, tofu-diff, smt-cert, quint, verus, kani)", args[0])
 	}
 }
 
@@ -994,6 +1001,194 @@ func runProofQuint(ctx context.Context, args []string) (int, error) {
 		writeJSON(res)
 	} else {
 		fmt.Print(quintgate.RenderText(res))
+	}
+	if res.Outcome == model.OutcomeError {
+		return 2, nil
+	}
+	return proofExitCode(res.Outcome), nil
+}
+
+func runProofRust(ctx context.Context, mode rustproof.Mode, args []string) (int, error) {
+	subcmd := string(mode)
+	defaultObID := rustproof.DefaultVerusObligationID
+	listFlag := "entries"
+	listUsage := "[--entries <csv>]"
+	listDesc := "optional comma-separated repository-relative .rs entry files"
+	if mode == rustproof.ModeKani {
+		defaultObID = rustproof.DefaultKaniObligationID
+		listFlag = "harnesses"
+		listUsage = "[--harnesses <csv>]"
+		listDesc = "optional comma-separated Kani harness names"
+	}
+	fs := newFlagSet("proof "+subcmd, "latis proof "+subcmd+" [path] [--base <ref>] [--head <ref>] [--repo <dir>] "+listUsage+" [--obligation-id <id>] [--no-exec] [--json]")
+	baseRef := fs.String("base", "", "optional base git ref for "+subcmd+" spec anti-drift")
+	headRef := fs.String("head", "", "optional head git ref for "+subcmd+" spec anti-drift (default: HEAD when git anti-drift is enabled)")
+	repoDir := fs.String("repo", "", "optional git repository root for "+subcmd+" spec anti-drift")
+	listCSV := fs.String(listFlag, "", listDesc)
+	obligationID := fs.String("obligation-id", "", "optional obligation ID (default: "+defaultObID+")")
+	noExec := fs.Bool("no-exec", false, "skip external "+subcmd+" execution (still runs anti-drift and static trust-hole/vacuity checks)")
+	jsonOut := fs.Bool("json", false, "print structured JSON result to stdout")
+
+	pos, posExplicit, err := parseSingleOptionalPositional(fs, args, subcmd)
+	if err != nil {
+		return 2, err
+	}
+	if *baseRef != "" && strings.TrimSpace(*baseRef) == "" {
+		return 2, errors.New("invalid --base: must not be whitespace-only")
+	}
+	if *headRef != "" && strings.TrimSpace(*headRef) == "" {
+		return 2, errors.New("invalid --head: must not be whitespace-only")
+	}
+	if *repoDir != "" && strings.TrimSpace(*repoDir) == "" {
+		return 2, errors.New("invalid --repo: must not be whitespace-only")
+	}
+	if *obligationID != "" {
+		trimmed := strings.TrimSpace(*obligationID)
+		valid := false
+		if mode == rustproof.ModeVerus {
+			valid = trimmed != "" && receipt.IsValidVerusObligationID(trimmed)
+		} else {
+			valid = trimmed != "" && receipt.IsValidKaniObligationID(trimmed)
+		}
+		if !valid {
+			return 2, fmt.Errorf("invalid --obligation-id %q: must use prefix %q with a non-empty suffix", *obligationID, subcmd+".")
+		}
+	}
+
+	listExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == listFlag {
+			listExplicit = true
+		}
+	})
+	var items []string
+	if listExplicit {
+		var listErr error
+		items, listErr = parseCommaListStrict("--"+listFlag, *listCSV)
+		if listErr != nil {
+			return 2, listErr
+		}
+		for _, item := range items {
+			if mode == rustproof.ModeVerus {
+				clean, vErr := receipt.ValidateConfinedRelPath(item)
+				if vErr != nil || !strings.HasSuffix(clean, ".rs") {
+					return 2, fmt.Errorf("invalid --entries item %q: must be a confined relative .rs path", item)
+				}
+			} else if hErr := rustproof.ValidateHarnessName(item); hErr != nil {
+				return 2, fmt.Errorf("invalid --harnesses: %w", hErr)
+			}
+		}
+	}
+
+	opts := rustproof.Options{
+		Mode:         mode,
+		NoExec:       *noExec,
+		ObligationID: strings.TrimSpace(*obligationID),
+		LatisVersion: version,
+	}
+	if mode == rustproof.ModeVerus {
+		opts.Entries = items
+	} else {
+		opts.Harnesses = items
+	}
+
+	gitMode := *baseRef != "" || *headRef != "" || *repoDir != ""
+	if !gitMode {
+		target := "."
+		if posExplicit {
+			target = pos
+		}
+		absTarget, absErr := filepath.Abs(target)
+		if absErr != nil {
+			return 2, fmt.Errorf("resolve %s path %q: %w", subcmd, target, absErr)
+		}
+		info, statErr := os.Stat(absTarget)
+		if statErr != nil || !info.IsDir() {
+			return 2, fmt.Errorf("%s path %q must be an existing directory", subcmd, target)
+		}
+		opts.ProjectDir = absTarget
+	} else {
+		var absRepo, relDir string
+		if *repoDir != "" {
+			var absErr error
+			absRepo, absErr = filepath.Abs(*repoDir)
+			if absErr != nil {
+				return 2, fmt.Errorf("resolve --repo %q: %w", *repoDir, absErr)
+			}
+			info, statErr := os.Stat(absRepo)
+			if statErr != nil || !info.IsDir() {
+				return 2, fmt.Errorf("--repo path %q must be an existing directory", *repoDir)
+			}
+			if posExplicit && strings.TrimSpace(pos) != "." {
+				absPos, posAbsErr := filepath.Abs(pos)
+				if posAbsErr != nil {
+					return 2, fmt.Errorf("resolve %s path %q: %w", subcmd, pos, posAbsErr)
+				}
+				if rel, ok := resolveRelInsideRepo(absRepo, absPos); ok {
+					relDir = rel
+				} else if !filepath.IsAbs(pos) {
+					joined := filepath.Join(absRepo, filepath.FromSlash(pos))
+					rel, ok := resolveRelInsideRepo(absRepo, joined)
+					if !ok {
+						return 2, fmt.Errorf("%s path %q escapes repository %q", subcmd, pos, absRepo)
+					}
+					relDir = rel
+				} else {
+					return 2, fmt.Errorf("%s path %q is outside repository %q", subcmd, pos, absRepo)
+				}
+			}
+		} else {
+			target := "."
+			if posExplicit {
+				target = pos
+			}
+			absTarget, absErr := filepath.Abs(target)
+			if absErr != nil {
+				return 2, fmt.Errorf("resolve %s path %q: %w", subcmd, target, absErr)
+			}
+			info, statErr := os.Stat(absTarget)
+			if statErr != nil || !info.IsDir() {
+				return 2, fmt.Errorf("%s path %q must be an existing directory", subcmd, target)
+			}
+			var topErr error
+			absRepo, topErr = gitTopLevelDir(ctx, absTarget)
+			if topErr != nil {
+				return 2, topErr
+			}
+			rel, ok := resolveRelInsideRepo(absRepo, absTarget)
+			if !ok {
+				return 2, fmt.Errorf("%s path %q is outside git repository %q", subcmd, target, absRepo)
+			}
+			relDir = rel
+		}
+
+		base := strings.TrimSpace(*baseRef)
+		if base == "" {
+			base = "main"
+		}
+		head := strings.TrimSpace(*headRef)
+		if head == "" {
+			head = "HEAD"
+		}
+		baseSHA, baseErr := resolveProofGitCommit(ctx, absRepo, "--base", base)
+		if baseErr != nil {
+			return 2, baseErr
+		}
+		headSHA, headErr := resolveProofGitCommit(ctx, absRepo, "--head", head)
+		if headErr != nil {
+			return 2, headErr
+		}
+		opts.RepoRoot = absRepo
+		opts.RelDir = relDir
+		opts.BaseSHA = baseSHA
+		opts.HeadSHA = headSHA
+	}
+
+	res := rustproof.VerifyProject(ctx, opts)
+	if *jsonOut {
+		writeJSON(res)
+	} else {
+		fmt.Print(rustproof.RenderText(res))
 	}
 	if res.Outcome == model.OutcomeError {
 		return 2, nil
