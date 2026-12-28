@@ -962,4 +962,36 @@ func TestProofCommittedTofuPlanVerifyStepReplayAndExternalGuards(t *testing.T) {
 	if extVer.ChangeAccepted || extVer.Replay != receipt.ReplayMismatch {
 		t.Fatalf("expected external tofu receipt rejected during allowExec replay, got %+v", extVer)
 	}
+
+	// Regression test: explicit --tofu-base-plan must be read from baseSHA, not headTreeSHA.
+	baseState10 := `{"format_version":"1.0","values":{"root_module":{"resources":[{"address":"aws_security_group.web","mode":"managed","type":"aws_security_group","name":"web","values":{"ingress":[{"protocol":"tcp","from_port":443,"to_port":443,"cidr_blocks":["10.0.0.0/8"]}]}}]}}}`
+	headBaseWrong := `{"format_version":"1.0","values":{"root_module":{"resources":[{"address":"aws_security_group.web","mode":"managed","type":"aws_security_group","name":"web","values":{"ingress":[{"protocol":"tcp","from_port":443,"to_port":443,"cidr_blocks":["192.168.0.0/16"]}]}}]}}}`
+	headStateSub := `{"format_version":"1.0","values":{"root_module":{"resources":[{"address":"aws_security_group.web","mode":"managed","type":"aws_security_group","name":"web","values":{"ingress":[{"protocol":"tcp","from_port":443,"to_port":443,"cidr_blocks":["10.1.0.0/16"]}]}}]}}}`
+	baseRepo := initGitRepo(t, map[string]string{
+		"nginx.conf":      proofBadNginx,
+		"infra/base.json": baseState10,
+	})
+	mustGit(t, baseRepo, "checkout", "-B", "explicit-base")
+	writeRepoFile(t, baseRepo, "nginx.conf", proofGoodNginx)
+	writeRepoFile(t, baseRepo, "infra/base.json", headBaseWrong)
+	writeRepoFile(t, baseRepo, "infra/head.json", headStateSub)
+	mustGit(t, baseRepo, "add", ".")
+	mustGit(t, baseRepo, "commit", "-m", "update explicit base and head plans")
+	mustGit(t, baseRepo, "checkout", "main")
+
+	expRep, expErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:         baseRepo,
+		Policy:           pol,
+		BaseRef:          "main",
+		HeadRef:          "explicit-base",
+		NoExec:           true,
+		TofuBasePlanPath: "infra/base.json",
+		TofuPlanPath:     "infra/head.json",
+	})
+	if expErr != nil {
+		t.Fatalf("RunVerifyStep explicit base plan: %v", expErr)
+	}
+	if expRep.Verdict != model.VerifyVerdictPassed {
+		t.Fatalf("expected explicit base plan read from baseSHA to pass, got %q (checks=%+v)", expRep.Verdict, expRep.Checks)
+	}
 }

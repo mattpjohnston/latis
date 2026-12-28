@@ -27,7 +27,11 @@ func ComparePlanFile(planPath string, opts Options) Result {
 	start := time.Now()
 	raw, err := readBoundedRegularFile(planPath, MaxPlanBytes)
 	if err != nil {
-		return errorResult(planPath, "", err, start, opts, false, "", "")
+		r := errorResult(planPath, "", err, start, opts, false, "", "")
+		if !errors.Is(err, errBudgetExceeded) {
+			r.IOError = true
+		}
+		return r
 	}
 	return comparePlanSource(planPath, raw, opts)
 }
@@ -44,11 +48,19 @@ func CompareTwoPlanFiles(basePath, headPath string, opts Options) Result {
 	start := time.Now()
 	baseRaw, err := readBoundedRegularFile(basePath, MaxPlanBytes)
 	if err != nil {
-		return errorResult(headPath, basePath, err, start, opts, false, "", "")
+		r := errorResult(headPath, basePath, err, start, opts, false, "", "")
+		if !errors.Is(err, errBudgetExceeded) {
+			r.IOError = true
+		}
+		return r
 	}
 	headRaw, err := readBoundedRegularFile(headPath, MaxPlanBytes)
 	if err != nil {
-		return errorResult(headPath, basePath, err, start, opts, false, receipt.SHA256Digest(baseRaw), "")
+		r := errorResult(headPath, basePath, err, start, opts, false, receipt.SHA256Digest(baseRaw), "")
+		if !errors.Is(err, errBudgetExceeded) {
+			r.IOError = true
+		}
+		return r
 	}
 	return compareTwoPlanSources(basePath, headPath, baseRaw, headRaw, opts)
 }
@@ -96,20 +108,23 @@ func EvaluateGitRange(ctx context.Context, opts RangeOptions) Result {
 	res.HeadSHA = headSHA
 
 	headTree := gitutil.NewSSHTree(ctx, repoRoot, headSHA)
-	headBytes, headIsLink, _, headReadErr := headTree.ReadEntry(cleanRel)
+	headBytes, headIsLink, _, headReadErr := headTree.ReadEntryBounded(cleanRel, MaxPlanBytes)
 	if headReadErr != nil {
+		if errors.Is(headReadErr, gitutil.ErrTooLarge) {
+			return finalizeResult(res, start, cmpOpts, model.OutcomeUnknown, model.ReasonSolverBudgetExhausted, fmt.Sprintf("head plan %s exceeds max size of %d bytes", cleanRel, MaxPlanBytes), "", false, nil)
+		}
 		return finalizeResult(res, start, cmpOpts, model.OutcomeFailed, model.ReasonIncompleteInputs, fmt.Sprintf("read head plan %s failed", cleanRel), headReadErr.Error(), false, nil)
 	}
 	if headIsLink {
 		return finalizeResult(res, start, cmpOpts, model.OutcomeFailed, model.ReasonIncompleteInputs, fmt.Sprintf("head plan %s must not be a symlink", cleanRel), "symlink rejected", false, nil)
 	}
-	if len(headBytes) > MaxPlanBytes {
-		return finalizeResult(res, start, cmpOpts, model.OutcomeUnknown, model.ReasonSolverBudgetExhausted, fmt.Sprintf("head plan %s exceeds max size of %d bytes", cleanRel, MaxPlanBytes), "", false, nil)
-	}
 
 	baseTree := gitutil.NewSSHTree(ctx, repoRoot, baseSHA)
-	baseBytes, baseIsLink, _, baseReadErr := baseTree.ReadEntry(cleanRel)
+	baseBytes, baseIsLink, _, baseReadErr := baseTree.ReadEntryBounded(cleanRel, MaxPlanBytes)
 	if baseReadErr != nil {
+		if errors.Is(baseReadErr, gitutil.ErrTooLarge) {
+			return finalizeResult(res, start, cmpOpts, model.OutcomeUnknown, model.ReasonSolverBudgetExhausted, fmt.Sprintf("base plan %s exceeds max size of %d bytes", cleanRel, MaxPlanBytes), "", false, nil)
+		}
 		if !errors.Is(baseReadErr, gitutil.ErrNotFound) {
 			return finalizeResult(res, start, cmpOpts, model.OutcomeUnknown, model.ReasonIncompleteInputs, fmt.Sprintf("read base plan %s failed", cleanRel), baseReadErr.Error(), false, nil)
 		}
@@ -124,9 +139,6 @@ func EvaluateGitRange(ctx context.Context, opts RangeOptions) Result {
 	}
 	if baseIsLink {
 		return finalizeResult(res, start, cmpOpts, model.OutcomeUnknown, model.ReasonIncompleteInputs, fmt.Sprintf("base plan %s must not be a symlink", cleanRel), "symlink rejected", false, nil)
-	}
-	if len(baseBytes) > MaxPlanBytes {
-		return finalizeResult(res, start, cmpOpts, model.OutcomeUnknown, model.ReasonSolverBudgetExhausted, fmt.Sprintf("base plan %s exceeds max size of %d bytes", cleanRel, MaxPlanBytes), "", false, nil)
 	}
 
 	r := compareTwoPlanSources("", "", baseBytes, headBytes, cmpOpts)
@@ -156,7 +168,10 @@ func comparePlanSource(filePath string, raw []byte, opts Options) Result {
 	if err != nil {
 		return errorResult(filePath, "", err, start, opts, usedExec, "", headDigest)
 	}
-	pairs := extractSinglePlanPairs(doc)
+	pairs, err := extractSinglePlanPairs(doc)
+	if err != nil {
+		return errorResult(filePath, "", err, start, opts, usedExec, "", headDigest)
+	}
 	return evaluatePairs(filePath, "", doc.TerraformVersion, "", headDigest, usedExec, pairs, start, opts)
 }
 
@@ -210,33 +225,7 @@ func evaluatePairs(
 ) Result {
 	st := newDiffState(strings.TrimSpace(opts.ObligationID))
 	for _, pair := range pairs {
-		switch pair.Type {
-		case "aws_security_group",
-			"aws_security_group_rule",
-			"aws_vpc_security_group_ingress_rule",
-			"google_compute_firewall",
-			"azurerm_network_security_rule":
-			compareNetworkResource(pair, st)
-		case "aws_iam_policy",
-			"aws_iam_role_policy",
-			"aws_iam_user_policy",
-			"aws_iam_group_policy",
-			"aws_s3_bucket_policy",
-			"aws_kms_key_policy":
-			compareIAMResource(pair, st)
-		case "aws_s3_bucket_public_access_block":
-			comparePublicAccessBlock(pair, st)
-		case "aws_s3_bucket_acl":
-			compareS3BucketACL(pair, st)
-		case "aws_db_instance", "aws_rds_cluster":
-			compareDBPosture(pair, st)
-		case "aws_lb_listener",
-			"aws_cloudfront_distribution",
-			"aws_apigatewayv2_domain_name",
-			"aws_api_gateway_domain_name",
-			"azurerm_storage_account":
-			compareTLSPolicy(pair, st)
-		default:
+		if !compareModeledResource(pair, st) {
 			if isSecurityRelevantResourceType(pair.Type) && resourceChanged(pair) {
 				st.addUnsupported("unmodeled_security_resource:"+pair.Type, false)
 			}
@@ -253,19 +242,17 @@ func evaluatePairs(
 	}
 
 	res := Result{
-		Schema:            SchemaVersion,
-		File:              filePath,
-		BaseFile:          baseFile,
-		TerraformVersion:  tfVersion,
-		ResourcesChecked:  len(pairs),
-		UsedExec:          usedExec,
-		Regressions:       st.regressions,
-		Counterexample:    st.counterexample,
-		Unsupported:       unsupported,
-		baseDigest:        baseDigest,
-		headDigest:        headDigest,
-		hasIncomplete:     st.hasIncomplete,
-		hasUnsupportedSem: st.hasUnsupportedSem,
+		Schema:           SchemaVersion,
+		File:             filePath,
+		BaseFile:         baseFile,
+		TerraformVersion: tfVersion,
+		ResourcesChecked: len(pairs),
+		UsedExec:         usedExec,
+		Regressions:      st.regressions,
+		Counterexample:   st.counterexample,
+		Unsupported:      unsupported,
+		baseDigest:       baseDigest,
+		headDigest:       headDigest,
 	}
 
 	switch {
@@ -313,6 +300,15 @@ func evaluatePairs(
 	}
 }
 
+func jsonEqualCanonical(a, b any) bool {
+	ac, aErr := receipt.CanonicalJSON(a)
+	bc, bErr := receipt.CanonicalJSON(b)
+	if aErr != nil || bErr != nil {
+		return false
+	}
+	return string(ac) == string(bc)
+}
+
 func resourceChanged(pair resourcePair) bool {
 	if hasAnyTrueLeaf(pair.AfterUnknown) || hasAnyTrueLeaf(pair.BaseUnknown) {
 		return true
@@ -320,12 +316,7 @@ func resourceChanged(pair resourcePair) bool {
 	if len(pair.Actions) == 1 && (pair.Actions[0] == "no-op" || pair.Actions[0] == "read") {
 		return false
 	}
-	beforeCanon, bErr := receipt.CanonicalJSON(pair.Before)
-	afterCanon, aErr := receipt.CanonicalJSON(pair.After)
-	if bErr != nil || aErr != nil {
-		return true
-	}
-	return string(beforeCanon) != string(afterCanon)
+	return !jsonEqualCanonical(pair.Before, pair.After)
 }
 
 func errorResult(filePath, baseFile string, err error, start time.Time, opts Options, usedExec bool, baseDigest, headDigest string) Result {
@@ -344,6 +335,10 @@ func errorResult(filePath, baseFile string, err error, start time.Time, opts Opt
 		return finalizeResult(res, start, opts, model.OutcomeUnknown, model.ReasonCheckerUnavailable, "tofu binary unavailable to render binary .tfplan", err.Error(), false, nil)
 	case errors.Is(err, errBudgetExceeded):
 		return finalizeResult(res, start, opts, model.OutcomeUnknown, model.ReasonSolverBudgetExhausted, err.Error(), "", false, nil)
+	case errors.Is(err, errUnsupportedFormat):
+		return finalizeResult(res, start, opts, model.OutcomeUnknown, model.ReasonUnsupportedSemantics, err.Error(), err.Error(), false, nil)
+	case errors.Is(err, errIncompletePlan):
+		return finalizeResult(res, start, opts, model.OutcomeUnknown, model.ReasonIncompleteInputs, err.Error(), err.Error(), false, nil)
 	default:
 		return finalizeResult(res, start, opts, model.OutcomeFailed, model.ReasonIncompleteInputs, err.Error(), err.Error(), false, nil)
 	}

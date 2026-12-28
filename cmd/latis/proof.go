@@ -676,6 +676,10 @@ func runProofTofuDiff(ctx context.Context, args []string) (int, error) {
 		res = tofudiff.ComparePlanFile(*planPath, opts)
 	}
 
+	if res.IOError {
+		return 2, errors.New(res.Error)
+	}
+
 	if *jsonOut {
 		writeJSON(res)
 	} else {

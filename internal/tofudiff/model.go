@@ -65,34 +65,34 @@ type Regression struct {
 
 // Result is the complete `latis-tofu-diff/v1` evaluation report and receipt-compatible obligation.
 type Result struct {
-	Schema            string                  `json:"schema"`
-	Repo              string                  `json:"repo,omitempty"`
-	File              string                  `json:"file,omitempty"`
-	BaseFile          string                  `json:"base_file,omitempty"`
-	BaseSHA           string                  `json:"base_sha,omitempty"`
-	HeadSHA           string                  `json:"head_sha,omitempty"`
-	TerraformVersion  string                  `json:"terraform_version,omitempty"`
-	ResourcesChecked  int                     `json:"resources_checked"`
-	UsedExec          bool                    `json:"used_exec,omitempty"`
-	Outcome           model.CheckOutcome      `json:"outcome"`
-	ReasonCode        model.ReasonCode        `json:"reason_code,omitempty"`
-	Summary           string                  `json:"summary"`
-	Regressions       []Regression            `json:"regressions,omitempty"`
-	Counterexample    *model.Counterexample   `json:"counterexample,omitempty"`
-	Unsupported       []string                `json:"unsupported,omitempty"`
-	Obligation        receipt.ObligationEntry `json:"obligation"`
-	ElapsedMS         float64                 `json:"elapsed_ms"`
-	Error             string                  `json:"error,omitempty"`
-	baseDigest        string
-	headDigest        string
-	hasIncomplete     bool
-	hasUnsupportedSem bool
+	Schema           string                  `json:"schema"`
+	Repo             string                  `json:"repo,omitempty"`
+	File             string                  `json:"file,omitempty"`
+	BaseFile         string                  `json:"base_file,omitempty"`
+	BaseSHA          string                  `json:"base_sha,omitempty"`
+	HeadSHA          string                  `json:"head_sha,omitempty"`
+	TerraformVersion string                  `json:"terraform_version,omitempty"`
+	ResourcesChecked int                     `json:"resources_checked"`
+	UsedExec         bool                    `json:"used_exec,omitempty"`
+	Outcome          model.CheckOutcome      `json:"outcome"`
+	ReasonCode       model.ReasonCode        `json:"reason_code,omitempty"`
+	Summary          string                  `json:"summary"`
+	Regressions      []Regression            `json:"regressions,omitempty"`
+	Counterexample   *model.Counterexample   `json:"counterexample,omitempty"`
+	Unsupported      []string                `json:"unsupported,omitempty"`
+	Obligation       receipt.ObligationEntry `json:"obligation"`
+	ElapsedMS        float64                 `json:"elapsed_ms"`
+	Error            string                  `json:"error,omitempty"`
+	IOError          bool                    `json:"-"`
+	baseDigest       string
+	headDigest       string
 }
 
 // PlanDocument captures the subset of `tofu show -json` plan and state schemas modeled by tofudiff.
 type PlanDocument struct {
 	FormatVersion    string           `json:"format_version,omitempty"`
 	TerraformVersion string           `json:"terraform_version,omitempty"`
+	Errored          *bool            `json:"errored,omitempty"`
 	ResourceChanges  []ResourceChange `json:"resource_changes,omitempty"`
 	PlannedValues    *StateValues     `json:"planned_values,omitempty"`
 	Values           *StateValues     `json:"values,omitempty"`
@@ -118,11 +118,12 @@ type StateModule struct {
 
 // StateResource captures a single managed or data resource in rendered state values.
 type StateResource struct {
-	Address string         `json:"address"`
-	Mode    string         `json:"mode"`
-	Type    string         `json:"type"`
-	Name    string         `json:"name"`
-	Values  map[string]any `json:"values,omitempty"`
+	Address    string         `json:"address"`
+	Mode       string         `json:"mode"`
+	Type       string         `json:"type"`
+	Name       string         `json:"name"`
+	DeposedKey string         `json:"deposed_key,omitempty"`
+	Values     map[string]any `json:"values,omitempty"`
 }
 
 // ResourceChange captures a single entry in `resource_changes`.
@@ -131,6 +132,7 @@ type ResourceChange struct {
 	Mode    string `json:"mode"`
 	Type    string `json:"type"`
 	Name    string `json:"name"`
+	Deposed string `json:"deposed,omitempty"`
 	Change  Change `json:"change"`
 }
 

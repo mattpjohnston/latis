@@ -19,6 +19,8 @@ var (
 	errBudgetExceeded     = errors.New("tofu plan budget exceeded")
 	errExecDisabled       = errors.New("tofu binary plan rendering disabled under --no-exec")
 	errCheckerUnavailable = errors.New("tofu executable not found on PATH")
+	errUnsupportedFormat  = errors.New("unsupported OpenTofu/Terraform plan format")
+	errIncompletePlan     = errors.New("incomplete OpenTofu/Terraform plan")
 )
 
 func readBoundedRegularFile(filePath string, maxBytes int64) ([]byte, error) {
@@ -139,41 +141,34 @@ func maybeRenderPlanBytes(ctx context.Context, filePath string, data []byte, opt
 	}
 	binary, err := lookPath("tofu")
 	if err != nil {
-		return nil, false, fmt.Errorf("%w: %v", errCheckerUnavailable, err)
+		return nil, false, fmt.Errorf("%w: %w", errCheckerUnavailable, err)
 	}
 	execCmd := opts.ExecCmd
 	if execCmd == nil {
 		execCmd = defaultExecCmd
 	}
 
-	var (
-		targetPath string
-		workDir    string
-		cleanup    func()
-	)
+	// Always materialize the already-validated captured bytes into a private temp file
+	// so `tofu show -json` never re-opens a mutable caller pathname (TOCTOU).
+	// Run with workDir set to the original plan directory (when available) so offline
+	// `.terraform/` providers remain discoverable.
+	workDir := ""
 	if filePath != "" {
 		if abs, absErr := filepath.Abs(filePath); absErr == nil {
-			if _, statErr := os.Stat(abs); statErr == nil {
-				targetPath = abs
-				workDir = filepath.Dir(abs)
-			}
+			workDir = filepath.Dir(abs)
 		}
 	}
-	if targetPath == "" {
-		tmpDir, mkErr := os.MkdirTemp("", "latis-tofu-plan-*")
-		if mkErr != nil {
-			return nil, false, fmt.Errorf("create temp dir for binary tfplan: %w", mkErr)
-		}
-		cleanup = func() { _ = os.RemoveAll(tmpDir) }
-		targetPath = filepath.Join(tmpDir, "plan.tfplan")
-		if writeErr := os.WriteFile(targetPath, data, 0o600); writeErr != nil {
-			cleanup()
-			return nil, false, fmt.Errorf("write temp binary tfplan: %w", writeErr)
-		}
+	tmpDir, mkErr := os.MkdirTemp("", "latis-tofu-plan-*")
+	if mkErr != nil {
+		return nil, false, fmt.Errorf("create temp dir for binary tfplan: %w", mkErr)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	targetPath := filepath.Join(tmpDir, "plan.tfplan")
+	if writeErr := os.WriteFile(targetPath, data, 0o600); writeErr != nil {
+		return nil, false, fmt.Errorf("write temp binary tfplan: %w", writeErr)
+	}
+	if workDir == "" {
 		workDir = tmpDir
-	}
-	if cleanup != nil {
-		defer cleanup()
 	}
 
 	rendered, runErr := execCmd(ctx, binary, workDir, "show", "-json", targetPath)
@@ -207,15 +202,30 @@ func parsePlanDocument(data []byte) (PlanDocument, error) {
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return PlanDocument{}, errors.New("plan JSON contains trailing data")
 	}
-	if doc.FormatVersion == "" && doc.TerraformVersion == "" && doc.ResourceChanges == nil && doc.PlannedValues == nil && doc.Values == nil && doc.PriorState == nil {
-		return PlanDocument{}, errors.New("JSON document does not look like an OpenTofu/Terraform plan or state")
+	if doc.Errored != nil && *doc.Errored {
+		return PlanDocument{}, fmt.Errorf("%w: plan JSON reports errored=true", errIncompletePlan)
+	}
+	if doc.FormatVersion != "" {
+		major, _, _ := strings.Cut(strings.TrimSpace(doc.FormatVersion), ".")
+		if major != "1" {
+			return PlanDocument{}, fmt.Errorf("%w: format_version %q (expected 1.x)", errUnsupportedFormat, doc.FormatVersion)
+		}
+	}
+	if doc.ResourceChanges == nil && doc.PlannedValues == nil && doc.Values == nil {
+		return PlanDocument{}, fmt.Errorf("%w: JSON document lacks resource_changes, planned_values, and values", errIncompletePlan)
 	}
 	return doc, nil
 }
 
-func extractSinglePlanPairs(doc PlanDocument) []resourcePair {
+func extractSinglePlanPairs(doc PlanDocument) ([]resourcePair, error) {
+	if doc.ResourceChanges == nil {
+		return nil, fmt.Errorf("%w: single state snapshot has no resource_changes; pass --base-plan and --head-plan", errIncompletePlan)
+	}
 	pairs := make([]resourcePair, 0, len(doc.ResourceChanges))
 	for _, rc := range doc.ResourceChanges {
+		if rc.Deposed != "" {
+			continue
+		}
 		if rc.Mode != "" && rc.Mode != "managed" {
 			continue
 		}
@@ -240,7 +250,7 @@ func extractSinglePlanPairs(doc PlanDocument) []resourcePair {
 	sort.Slice(pairs, func(i, j int) bool {
 		return pairs[i].Address < pairs[j].Address
 	})
-	return pairs
+	return pairs, nil
 }
 
 type stateSnapshot struct {
@@ -254,6 +264,9 @@ func collectModuleResources(mod *StateModule, out map[string]stateSnapshot) {
 		return
 	}
 	for _, r := range mod.Resources {
+		if r.DeposedKey != "" {
+			continue
+		}
 		if r.Mode != "" && r.Mode != "managed" {
 			continue
 		}
@@ -280,6 +293,9 @@ func extractResultingState(doc PlanDocument) map[string]stateSnapshot {
 		collectModuleResources(doc.PlannedValues.RootModule, out)
 	}
 	for _, rc := range doc.ResourceChanges {
+		if rc.Deposed != "" {
+			continue
+		}
 		if rc.Mode != "" && rc.Mode != "managed" {
 			continue
 		}
@@ -380,7 +396,14 @@ func valueHasTrueLeaf(v any) bool {
 	return false
 }
 
-func collectSecurityUnknowns(resType, addr, label string, unknown map[string]any, attrs []string, st *diffState) {
+func hasUnknownAttr(unknown map[string]any, key string) bool {
+	if len(unknown) == 0 {
+		return false
+	}
+	return valueHasTrueLeaf(unknown[key])
+}
+
+func collectSecurityUnknowns(addr, label string, unknown map[string]any, attrs []string, st *diffState) {
 	if len(unknown) == 0 {
 		return
 	}
@@ -411,7 +434,6 @@ func collectSecurityUnknowns(resType, addr, label string, unknown map[string]any
 			}
 		}
 	}
-	_ = resType
 }
 
 func asString(v any) (string, bool) {

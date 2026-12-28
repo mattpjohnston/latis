@@ -266,6 +266,20 @@ func TestCompareTofuIAMPolicies(t *testing.T) {
 			t.Fatalf("expected changed Condition value to yield unknown/unsupported_semantics, got %+v", r2)
 		}
 	})
+
+	t.Run("deny_condition_replacement_unknown", func(t *testing.T) {
+		t.Parallel()
+		plan := makeSinglePlan(makeResourceChange(
+			"aws_iam_policy.deny_replace", "aws_iam_policy", []string{"update"},
+			map[string]any{"policy": `{"Statement":[{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*","Condition":{"Bool":{"aws:SecureTransport":"false"}}}]}`},
+			map[string]any{"policy": `{"Statement":[{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*","Condition":{"StringEquals":{"aws:PrincipalTag/env":"prod"}}}]}`},
+			nil,
+		))
+		res := tofudiff.ComparePlanBytes(mustPlanJSON(t, plan), tofudiff.Options{})
+		if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonUnsupportedSemantics {
+			t.Fatalf("expected Deny condition replacement to yield unknown/unsupported_semantics, got %+v", res)
+		}
+	})
 }
 
 func TestCompareTofuPublicAccessEncryptionAndTLS(t *testing.T) {
@@ -333,7 +347,7 @@ func TestCompareTofuPublicAccessEncryptionAndTLS(t *testing.T) {
 			wantReason: model.ReasonCounterexampleFound,
 		},
 		{
-			name: "alb_tls_upgraded_pq_proven",
+			name: "alb_tls_upgraded_pq_same_protocols_proven",
 			rc: makeResourceChange(
 				"aws_lb_listener.https", "aws_lb_listener", []string{"update"},
 				map[string]any{"ssl_policy": "ELBSecurityPolicy-TLS13-1-2-2021-06"},
@@ -342,6 +356,45 @@ func TestCompareTofuPublicAccessEncryptionAndTLS(t *testing.T) {
 			),
 			wantOut:    model.OutcomeProven,
 			wantReason: model.ReasonNone,
+		},
+		{
+			name: "alb_tls13_only_to_tls12_pq_disproven",
+			rc: makeResourceChange(
+				"aws_lb_listener.https", "aws_lb_listener", []string{"update"},
+				map[string]any{"ssl_policy": "ELBSecurityPolicy-TLS13-1-3-2021-06"},
+				map[string]any{"ssl_policy": "ELBSecurityPolicy-TLS13-1-2-PQ-2025-09"},
+				nil,
+			),
+			wantOut:    model.OutcomeDisproven,
+			wantReason: model.ReasonCounterexampleFound,
+		},
+		{
+			name: "alb_tls_incomparable_ext_unknown",
+			rc: makeResourceChange(
+				"aws_lb_listener.https", "aws_lb_listener", []string{"update"},
+				map[string]any{"ssl_policy": "ELBSecurityPolicy-TLS13-1-2-Ext1-2021-06"},
+				map[string]any{"ssl_policy": "ELBSecurityPolicy-TLS13-1-2-Ext2-2021-06"},
+				nil,
+			),
+			wantOut:    model.OutcomeUnknown,
+			wantReason: model.ReasonUnsupportedSemantics,
+		},
+		{
+			name: "s3_acl_list_grantee_allusers_disproven",
+			rc: makeResourceChange(
+				"aws_s3_bucket_acl.list", "aws_s3_bucket_acl", []string{"update"},
+				map[string]any{"acl": "private"},
+				map[string]any{"access_control_policy": []any{map[string]any{
+					"grant": []any{map[string]any{
+						"grantee": []any{map[string]any{
+							"uri": "http://acs.amazonaws.com/groups/global/AllUsers",
+						}},
+					}},
+				}}},
+				nil,
+			),
+			wantOut:    model.OutcomeDisproven,
+			wantReason: model.ReasonCounterexampleFound,
 		},
 		{
 			name: "cloudfront_tls_downgraded_disproven",
@@ -474,7 +527,7 @@ func TestCompareTofuTwoPlansAndGitRange(t *testing.T) {
 	repo := t.TempDir()
 	mustGit := func(args ...string) {
 		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v\n%s", args, err, out)
 		}
@@ -537,6 +590,9 @@ func TestCompareTofuBinaryPlanGuardsAndOfflineRealTofu(t *testing.T) {
 			if binary != "/fake/tofu" || len(args) != 3 || args[0] != "show" || args[1] != "-json" {
 				t.Fatalf("unexpected exec invocation: %s %v", binary, args)
 			}
+			if args[2] == fakePlan {
+				t.Fatalf("expected private snapshot temp path instead of original %q to avoid TOCTOU", fakePlan)
+			}
 			return mustPlanJSON(t, makeSinglePlan(makeResourceChange(
 				"terraform_data.injected", "terraform_data", []string{"create"},
 				nil, map[string]any{"input": "ok"}, map[string]any{"id": true},
@@ -588,4 +644,151 @@ resource "terraform_data" "example" {
 	if !strings.Contains(text, "OpenTofu plan diff: PROVEN") {
 		t.Fatalf("unexpected RenderText output:\n%s", text)
 	}
+}
+
+func TestCompareTofuR1Regressions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("icmp_type_wildcard_widening_disproven", func(t *testing.T) {
+		t.Parallel()
+		plan := makeSinglePlan(makeResourceChange(
+			"aws_security_group.icmp", "aws_security_group", []string{"update"},
+			map[string]any{"ingress": []any{map[string]any{"protocol": "icmp", "from_port": 8, "to_port": -1, "cidr_blocks": []any{"10.0.0.0/8"}}}},
+			map[string]any{"ingress": []any{map[string]any{"protocol": "icmp", "from_port": -1, "to_port": -1, "cidr_blocks": []any{"10.0.0.0/8"}}}},
+			nil,
+		))
+		res := tofudiff.ComparePlanBytes(mustPlanJSON(t, plan), tofudiff.Options{})
+		if res.Outcome != model.OutcomeDisproven || res.Counterexample == nil {
+			t.Fatalf("expected ICMP 8/-1 -> -1/-1 widening disproven, got %+v", res)
+		}
+		baseRules := []tofudiff.IngressRule{{Protocol: "icmp", IsICMP: true, ICMPType: 8, ICMPCode: -1, Prefix: netip.MustParsePrefix("10.0.0.0/8")}}
+		headRules := []tofudiff.IngressRule{{Protocol: "icmp", IsICMP: true, ICMPType: -1, ICMPCode: -1, Prefix: netip.MustParsePrefix("10.0.0.0/8")}}
+		wt := res.Counterexample.Input["icmp_type"].(int)
+		wc := res.Counterexample.Input["icmp_code"].(int)
+		wp := netip.MustParsePrefix(res.Counterexample.Input["cidr"].(string))
+		if tofudiff.AllowsICMP(baseRules, "icmp", wt, wc, wp.Addr()) || !tofudiff.AllowsICMP(headRules, "icmp", wt, wc, wp.Addr()) {
+			t.Fatalf("ICMP witness type=%d code=%d cidr=%s not reproducible", wt, wc, wp)
+		}
+	})
+
+	t.Run("protocol_all_ignores_ports", func(t *testing.T) {
+		t.Parallel()
+		plan := makeSinglePlan(makeResourceChange(
+			"aws_security_group.all", "aws_security_group", []string{"update"},
+			map[string]any{"ingress": []any{map[string]any{"protocol": "-1", "from_port": 80, "to_port": 80, "cidr_blocks": []any{"10.0.0.0/8"}}}},
+			map[string]any{"ingress": []any{map[string]any{"protocol": "tcp", "from_port": 443, "to_port": 443, "cidr_blocks": []any{"10.0.0.0/8"}}}},
+			nil,
+		))
+		res := tofudiff.ComparePlanBytes(mustPlanJSON(t, plan), tofudiff.Options{})
+		if res.Outcome != model.OutcomeProven {
+			t.Fatalf("expected protocol -1 to cover port 443 regardless of from/to_port, got %+v", res)
+		}
+	})
+
+	t.Run("invalid_and_incomplete_plan_documents_fail_closed", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name   string
+			raw    string
+			reason model.ReasonCode
+		}{
+			{"errored_true", `{"format_version":"1.2","errored":true,"resource_changes":[]}`, model.ReasonIncompleteInputs},
+			{"unsupported_major_version", `{"format_version":"2.0","resource_changes":[]}`, model.ReasonUnsupportedSemantics},
+			{"version_only", `{"format_version":"1.2","terraform_version":"1.13.13"}`, model.ReasonIncompleteInputs},
+			{"single_state_snapshot", `{"format_version":"1.0","values":{"root_module":{"resources":[]}}}`, model.ReasonIncompleteInputs},
+		} {
+			res := tofudiff.ComparePlanBytes([]byte(tc.raw), tofudiff.Options{})
+			if res.Outcome != model.OutcomeUnknown || res.ReasonCode != tc.reason || res.Obligation.Coverage.CompleteForScope {
+				t.Fatalf("%s: got (%s, %s, complete=%t), want (unknown, %s, false)", tc.name, res.Outcome, res.ReasonCode, res.Obligation.Coverage.CompleteForScope, tc.reason)
+			}
+		}
+	})
+
+	t.Run("unknown_attributes_do_not_fabricate_counterexamples", func(t *testing.T) {
+		t.Parallel()
+		pab := makeSinglePlan(makeResourceChange(
+			"aws_s3_bucket_public_access_block.b", "aws_s3_bucket_public_access_block", []string{"update"},
+			map[string]any{"block_public_policy": true},
+			map[string]any{},
+			map[string]any{"block_public_policy": true},
+		))
+		iam := makeSinglePlan(makeResourceChange(
+			"aws_iam_policy.p", "aws_iam_policy", []string{"update"},
+			map[string]any{"policy": `{"Statement":[{"Effect":"Deny","Action":"s3:*","Resource":"*"}]}`},
+			map[string]any{},
+			map[string]any{"policy": true},
+		))
+		for _, p := range []map[string]any{pab, iam} {
+			res := tofudiff.ComparePlanBytes(mustPlanJSON(t, p), tofudiff.Options{})
+			if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonIncompleteInputs || res.Counterexample != nil {
+				t.Fatalf("expected unknown/incomplete_inputs with nil counterexample, got %+v", res)
+			}
+		}
+	})
+
+	t.Run("unmodeled_aws_instance_and_firewall_selectors_unknown", func(t *testing.T) {
+		t.Parallel()
+		inst := makeSinglePlan(makeResourceChange(
+			"aws_instance.app", "aws_instance", []string{"update"},
+			map[string]any{"instance_type": "t3.micro"},
+			map[string]any{"instance_type": "t3.small"},
+			nil,
+		))
+		r1 := tofudiff.ComparePlanBytes(mustPlanJSON(t, inst), tofudiff.Options{})
+		if r1.Outcome != model.OutcomeUnknown || r1.ReasonCode != model.ReasonUnsupportedSemantics {
+			t.Fatalf("expected aws_instance change to yield unknown/unsupported_semantics, got %+v", r1)
+		}
+
+		fw := makeSinglePlan(makeResourceChange(
+			"google_compute_firewall.fw", "google_compute_firewall", []string{"update"},
+			map[string]any{"direction": "INGRESS", "target_tags": []any{"internal"}, "source_ranges": []any{"10.0.0.0/8"}, "allow": []any{map[string]any{"protocol": "tcp", "ports": []any{"443"}}}},
+			map[string]any{"direction": "INGRESS", "target_tags": []any{"public"}, "source_ranges": []any{"10.0.0.0/8"}, "allow": []any{map[string]any{"protocol": "tcp", "ports": []any{"443"}}}},
+			nil,
+		))
+		r2 := tofudiff.ComparePlanBytes(mustPlanJSON(t, fw), tofudiff.Options{})
+		if r2.Outcome != model.OutcomeUnknown || r2.ReasonCode != model.ReasonUnsupportedSemantics {
+			t.Fatalf("expected target_tags selector change to yield unknown/unsupported_semantics, got %+v", r2)
+		}
+	})
+
+	t.Run("deposed_delete_preserves_current_instance", func(t *testing.T) {
+		t.Parallel()
+		base := makeState(map[string]any{
+			"address": "aws_iam_policy.p",
+			"mode":    "managed",
+			"type":    "aws_iam_policy",
+			"name":    "p",
+			"values":  map[string]any{"policy": `{"Statement":[{"Effect":"Deny","Action":"s3:*","Resource":"*"}]}`},
+		})
+		head := map[string]any{
+			"format_version": "1.2",
+			"planned_values": map[string]any{
+				"root_module": map[string]any{
+					"resources": []any{map[string]any{
+						"address": "aws_iam_policy.p",
+						"mode":    "managed",
+						"type":    "aws_iam_policy",
+						"name":    "p",
+						"values":  map[string]any{"policy": `{"Statement":[{"Effect":"Deny","Action":"s3:*","Resource":"*"}]}`},
+					}},
+				},
+			},
+			"resource_changes": []any{map[string]any{
+				"address": "aws_iam_policy.p",
+				"mode":    "managed",
+				"type":    "aws_iam_policy",
+				"name":    "p",
+				"deposed": "deadbeef",
+				"change": map[string]any{
+					"actions": []any{"delete"},
+					"before":  map[string]any{"policy": `{"Statement":[{"Effect":"Deny","Action":"s3:*","Resource":"*"}]}`},
+					"after":   nil,
+				},
+			}},
+		}
+		res := tofudiff.CompareTwoPlanBytes(mustPlanJSON(t, base), mustPlanJSON(t, head), tofudiff.Options{})
+		if res.Outcome != model.OutcomeProven {
+			t.Fatalf("expected deposed delete not to erase current object, got %+v", res)
+		}
+	})
 }

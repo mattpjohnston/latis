@@ -16,7 +16,6 @@ type iamPolicy struct {
 }
 
 type iamStatement struct {
-	sid        string
 	effect     string
 	actions    []string
 	resources  []string
@@ -46,9 +45,6 @@ func parseIAMPolicyJSON(raw string) (iamPolicy, error) {
 	var out iamPolicy
 	for _, sm := range stmtMaps {
 		var s iamStatement
-		if sid, ok := asString(sm["Sid"]); ok {
-			s.sid = sid
-		}
 		effRaw, _ := asString(sm["Effect"])
 		switch strings.ToLower(strings.TrimSpace(effRaw)) {
 		case "allow":
@@ -163,24 +159,21 @@ func normalizeIAMPrincipals(raw any) ([]string, bool) {
 
 // globCovers reports whether every string accepted by inner (supporting '*' and '?')
 // is also accepted by outer. Returns ok=false if the product automaton exceeds bounds.
-func globCovers(outer, inner string, caseInsensitive bool) (covered bool, witness string, ok bool) {
+func globCovers(outer, inner string, caseInsensitive bool) (covered bool, ok bool) {
 	if caseInsensitive {
 		outer = strings.ToLower(outer)
 		inner = strings.ToLower(inner)
 	}
 	if outer == "*" {
-		return true, "", true
+		return true, true
 	}
 	if !strings.ContainsAny(outer, "*?") && !strings.ContainsAny(inner, "*?") {
-		if outer == inner {
-			return true, "", true
-		}
-		return false, inner, true
+		return outer == inner, true
 	}
 	const maxPatternLen = 256
 	const maxStates = 10_000
 	if len(outer) > maxPatternLen || len(inner) > maxPatternLen {
-		return false, "", false
+		return false, false
 	}
 
 	// Build minimal concrete alphabet covering every literal byte in outer and inner,
@@ -255,7 +248,6 @@ func globCovers(outer, inner string, caseInsensitive bool) (covered bool, witnes
 	type node struct {
 		inPos     int
 		outStates []bool
-		sample    string
 	}
 	startOut := make([]bool, len(outer)+1)
 	startOut[0] = true
@@ -268,12 +260,12 @@ func globCovers(outer, inner string, caseInsensitive bool) (covered bool, witnes
 		cur := queue[0]
 		queue = queue[1:]
 		if innerAccepts(cur.inPos) && !cur.outStates[len(outer)] {
-			return false, strings.ReplaceAll(cur.sample, "\x00", "x"), true
+			return false, true
 		}
 		if cur.inPos == len(inner) {
 			continue
 		}
-		enqueue := func(nextPos int, nextOut []bool, ch byte, consume bool) bool {
+		enqueue := func(nextPos int, nextOut []bool) bool {
 			key := encodeKey(nextPos, nextOut)
 			if visited[key] {
 				return true
@@ -282,66 +274,58 @@ func globCovers(outer, inner string, caseInsensitive bool) (covered bool, witnes
 				return false
 			}
 			visited[key] = true
-			sample := cur.sample
-			if consume {
-				sample += string([]byte{ch})
-			}
-			queue = append(queue, node{inPos: nextPos, outStates: nextOut, sample: sample})
+			queue = append(queue, node{inPos: nextPos, outStates: nextOut})
 			return true
 		}
 		switch inner[cur.inPos] {
 		case '*':
 			// Epsilon skip '*' or consume one alphabet byte staying at '*'.
-			if !enqueue(cur.inPos+1, cur.outStates, 0, false) {
-				return false, "", false
+			if !enqueue(cur.inPos+1, cur.outStates) {
+				return false, false
 			}
 			for _, ch := range alpha {
-				if !enqueue(cur.inPos, stepOuter(cur.outStates, ch), ch, true) {
-					return false, "", false
+				if !enqueue(cur.inPos, stepOuter(cur.outStates, ch)) {
+					return false, false
 				}
 			}
 		case '?':
 			for _, ch := range alpha {
-				if !enqueue(cur.inPos+1, stepOuter(cur.outStates, ch), ch, true) {
-					return false, "", false
+				if !enqueue(cur.inPos+1, stepOuter(cur.outStates, ch)) {
+					return false, false
 				}
 			}
 		default:
 			ch := inner[cur.inPos]
-			if !enqueue(cur.inPos+1, stepOuter(cur.outStates, ch), ch, true) {
-				return false, "", false
+			if !enqueue(cur.inPos+1, stepOuter(cur.outStates, ch)) {
+				return false, false
 			}
 		}
 	}
-	return true, "", true
+	return true, true
 }
 
 func principalCovers(outer, inner string) (covered bool, ok bool) {
 	if outer == "*" {
 		return true, true
 	}
-	if strings.HasPrefix(outer, "aws:") && outer == "aws:*" && strings.HasPrefix(inner, "aws:") {
-		return true, true
-	}
-	if strings.HasPrefix(inner, "aws:") && outer == "aws:*" {
+	if outer == "aws:*" && strings.HasPrefix(inner, "aws:") {
 		return true, true
 	}
 	if outer == inner {
 		return true, true
 	}
 	if strings.ContainsAny(outer, "*?") || strings.ContainsAny(inner, "*?") {
-		cov, _, gOK := globCovers(outer, inner, false)
-		return cov, gOK
+		return globCovers(outer, inner, false)
 	}
 	return false, true
 }
 
-// conditionRelation compares two IAM Condition maps for implication.
+// conditionRelation compares two IAM Condition maps for strict clause-set containment.
 // Returns:
 //   - "equal": identical canonical conditions
-//   - "stronger": head preserves every base clause and adds extra restrictions (head => base)
-//   - "weaker": head dropped one or more base condition clauses
-//   - "unknown": condition operators/values changed in an unmodeled way
+//   - "stronger": head preserves every base clause identically and adds extra clauses (head => base)
+//   - "weaker": head strictly drops one or more base clauses without adding replacements (base => head)
+//   - "unknown": any value changed, or a base operator/key was replaced with a different one
 func conditionRelation(base, head map[string]map[string]json.RawMessage) string {
 	if len(base) == 0 && len(head) == 0 {
 		return "equal"
@@ -352,43 +336,47 @@ func conditionRelation(base, head map[string]map[string]json.RawMessage) string 
 	if len(base) == 0 && len(head) > 0 {
 		return "stronger"
 	}
-	allBaseKept := true
-	anyChanged := false
+	dropped := false
+	added := false
 	for op, baseKVs := range base {
 		headKVs, ok := head[op]
 		if !ok {
-			return "weaker"
+			dropped = true
+			continue
 		}
 		for k, bVal := range baseKVs {
 			hVal, kOK := headKVs[k]
 			if !kOK {
-				return "weaker"
+				dropped = true
+				continue
 			}
 			if string(bVal) != string(hVal) {
-				allBaseKept = false
-				anyChanged = true
+				return "unknown"
 			}
 		}
 	}
-	if anyChanged {
+	for op, headKVs := range head {
+		baseKVs, ok := base[op]
+		if !ok {
+			added = true
+			continue
+		}
+		for k := range headKVs {
+			if _, kOK := baseKVs[k]; !kOK {
+				added = true
+			}
+		}
+	}
+	switch {
+	case dropped && added:
 		return "unknown"
-	}
-	// Check if head added any extra operator/key clauses beyond base.
-	if allBaseKept {
-		for op, headKVs := range head {
-			baseKVs, ok := base[op]
-			if !ok {
-				return "stronger"
-			}
-			for k := range headKVs {
-				if _, kOK := baseKVs[k]; !kOK {
-					return "stronger"
-				}
-			}
-		}
+	case dropped:
+		return "weaker"
+	case added:
+		return "stronger"
+	default:
 		return "equal"
 	}
-	return "unknown"
 }
 
 func effectivePrincipals(s iamStatement) []string {
@@ -406,8 +394,11 @@ func effectiveResources(s iamStatement) []string {
 }
 
 func compareIAMResource(pair resourcePair, st *diffState) {
-	collectSecurityUnknowns(pair.Type, pair.Address, "head", pair.AfterUnknown, []string{"policy"}, st)
-	collectSecurityUnknowns(pair.Type, pair.Address, "base", pair.BaseUnknown, []string{"policy"}, st)
+	collectSecurityUnknowns(pair.Address, "head", pair.AfterUnknown, []string{"policy"}, st)
+	collectSecurityUnknowns(pair.Address, "base", pair.BaseUnknown, []string{"policy"}, st)
+	if hasUnknownAttr(pair.AfterUnknown, "policy") || hasUnknownAttr(pair.BaseUnknown, "policy") {
+		return
+	}
 
 	baseRaw, _ := asString(pair.Before["policy"])
 	headRaw, _ := asString(pair.After["policy"])
@@ -571,7 +562,7 @@ func compareIAMResource(pair resourcePair, st *diffState) {
 func stmtCoversTuple(s iamStatement, act, res, prin string, uncertain *bool) bool {
 	actCovered := false
 	for _, sa := range s.actions {
-		cov, _, ok := globCovers(sa, act, true)
+		cov, ok := globCovers(sa, act, true)
 		if !ok {
 			*uncertain = true
 			continue
@@ -587,7 +578,7 @@ func stmtCoversTuple(s iamStatement, act, res, prin string, uncertain *bool) boo
 
 	resCovered := false
 	for _, sr := range effectiveResources(s) {
-		cov, _, ok := globCovers(sr, res, false)
+		cov, ok := globCovers(sr, res, false)
 		if !ok {
 			*uncertain = true
 			continue

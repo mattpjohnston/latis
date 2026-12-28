@@ -126,7 +126,7 @@ func VerifyIntegrity(r *Receipt) (IntegrityStatus, []string) {
 	return IntegrityValid, nil
 }
 
-func obligationMatchesBuiltinBinding(ob ObligationEntry) bool {
+func obligationMatchesBuiltinBinding(ob ObligationEntry, r *Receipt) bool {
 	switch {
 	case ob.ID == "agent.policy.non_expansion":
 		return ob.Engine.Name == "latis-native" &&
@@ -142,19 +142,47 @@ func obligationMatchesBuiltinBinding(ob ObligationEntry) bool {
 		return ob.Engine.Name == "latis-sshd-diff" &&
 			ob.Scope == "sshd-rendered/v1"
 	case ob.ID == "tofu.effective_plan.non_regression" || strings.HasPrefix(ob.ID, "tofu."):
-		return ob.Engine.Name == "latis-tofu-diff" &&
-			ob.Scope == "tofu-plan/v1" &&
-			ob.Evidence.Kind == model.EvidenceReplayableObligation
+		if ob.Engine.Name != "latis-tofu-diff" ||
+			ob.Scope != "tofu-plan/v1" ||
+			ob.Evidence.Kind != model.EvidenceReplayableObligation {
+			return false
+		}
+		if r == nil || r.ProofConfig == nil || r.ProofConfig.TofuPlanPath == "" {
+			return false
+		}
+		wantID := r.ProofConfig.TofuObligationID
+		if wantID == "" {
+			wantID = "tofu.effective_plan.non_regression"
+		}
+		if ob.ID != wantID {
+			return false
+		}
+		switch ob.Method {
+		case model.MethodSymbolicContainment:
+			return !r.ProofConfig.TofuExternal
+		case model.MethodWorkingDirCommand:
+			if !r.ExecutionContext.HasEnvironmentalChecks {
+				return false
+			}
+			isTFPlan := strings.HasSuffix(strings.ToLower(r.ProofConfig.TofuPlanPath), ".tfplan") ||
+				strings.HasSuffix(strings.ToLower(r.ProofConfig.TofuBasePlanPath), ".tfplan")
+			if r.ProofConfig.TofuExternal {
+				return slices.Contains(ob.Assumptions, "external_tofu_plan_files")
+			}
+			return isTFPlan
+		default:
+			return false
+		}
 	default:
 		return true
 	}
 }
 
-func obligationSatisfied(ob ObligationEntry) bool {
+func obligationSatisfied(ob ObligationEntry, r *Receipt) bool {
 	return ob.Outcome.IsSatisfied() &&
 		ob.ProvenanceClass == model.ProvenanceIndependentlyVerified &&
 		ob.Coverage.CompleteForScope &&
-		obligationMatchesBuiltinBinding(ob)
+		obligationMatchesBuiltinBinding(ob, r)
 }
 
 // EvaluateScopeCompleteness verifies that r includes all default core checks, satisfies
@@ -174,7 +202,7 @@ func EvaluateScopeCompleteness(r *Receipt, manifest *RequiredManifest) (ScopeSta
 	obUnsatisfied := make(map[string]bool)
 	for _, ob := range r.Obligations {
 		obPresent[ob.ID] = true
-		if !obligationSatisfied(ob) {
+		if !obligationSatisfied(ob, r) {
 			obUnsatisfied[ob.ID] = true
 		}
 	}
@@ -349,7 +377,7 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 		}
 	}
 	for _, ob := range in.Receipt.Obligations {
-		if !obligationSatisfied(ob) {
+		if !obligationSatisfied(ob, in.Receipt) {
 			reject(fmt.Sprintf(
 				"obligation %q is not satisfied (outcome=%q, provenance=%q, complete_for_scope=%t, engine=%q, scope=%q)",
 				ob.ID, ob.Outcome, ob.ProvenanceClass, ob.Coverage.CompleteForScope, ob.Engine.Name, ob.Scope,

@@ -7,6 +7,22 @@ import (
 	"github.com/mattpjohnston/latis/internal/model"
 )
 
+const (
+	tlsProtoSSLv3 uint8 = 1 << iota
+	tlsProto10
+	tlsProto11
+	tlsProto12
+	tlsProto13
+)
+
+type tlsPolicyProfile struct {
+	protocols uint8
+	pq        bool
+	fips      bool
+	strength  int
+	extTag    string
+}
+
 var (
 	awsS3PublicAccessFlags = []string{
 		"block_public_acls",
@@ -15,52 +31,51 @@ var (
 		"restrict_public_buckets",
 	}
 
-	// Higher rank means stricter minimum TLS protocol requirements.
-	awsLBTLSPolicyRank = map[string]int{
-		"ELBSecurityPolicy-2015-05":                  10,
-		"ELBSecurityPolicy-TLS-1-0-2015-04":          10,
-		"ELBSecurityPolicy-2016-08":                  10,
-		"ELBSecurityPolicy-FS-1-1-2019-08":           20,
-		"ELBSecurityPolicy-TLS-1-1-2017-01":          20,
-		"ELBSecurityPolicy-TLS-1-2-2017-01":          30,
-		"ELBSecurityPolicy-TLS-1-2-Ext-2018-06":      30,
-		"ELBSecurityPolicy-FS-2018-06":               35,
-		"ELBSecurityPolicy-FS-1-2-2019-08":           40,
-		"ELBSecurityPolicy-FS-1-2-Res-2019-08":       45,
-		"ELBSecurityPolicy-FS-1-2-Res-2020-10":       45,
-		"ELBSecurityPolicy-TLS13-1-2-2021-06":        60,
-		"ELBSecurityPolicy-TLS13-1-2-Ext1-2021-06":   60,
-		"ELBSecurityPolicy-TLS13-1-2-Ext2-2021-06":   60,
-		"ELBSecurityPolicy-TLS13-1-2-Res-2021-06":    65,
-		"ELBSecurityPolicy-TLS13-1-3-2021-06":        70,
-		"ELBSecurityPolicy-TLS13-1-3-FIPS-2023-04":   75,
-		"ELBSecurityPolicy-TLS13-1-2-PQ-2025-09":     85,
-		"ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09": 90,
-		"ELBSecurityPolicy-TLS13-1-3-PQ-2025-09":     95,
+	awsLBTLSPolicyProfiles = map[string]tlsPolicyProfile{
+		"ELBSecurityPolicy-2015-05":                  {protocols: tlsProto10 | tlsProto11 | tlsProto12, strength: 10},
+		"ELBSecurityPolicy-TLS-1-0-2015-04":          {protocols: tlsProto10 | tlsProto11 | tlsProto12, strength: 10},
+		"ELBSecurityPolicy-2016-08":                  {protocols: tlsProto10 | tlsProto11 | tlsProto12, strength: 15},
+		"ELBSecurityPolicy-FS-1-1-2019-08":           {protocols: tlsProto11 | tlsProto12, strength: 20},
+		"ELBSecurityPolicy-TLS-1-1-2017-01":          {protocols: tlsProto11 | tlsProto12, strength: 20},
+		"ELBSecurityPolicy-TLS-1-2-2017-01":          {protocols: tlsProto12, strength: 30},
+		"ELBSecurityPolicy-TLS-1-2-Ext-2018-06":      {protocols: tlsProto12, strength: 30, extTag: "ext-2018-06"},
+		"ELBSecurityPolicy-FS-2018-06":               {protocols: tlsProto12, strength: 35},
+		"ELBSecurityPolicy-FS-1-2-2019-08":           {protocols: tlsProto12, strength: 40},
+		"ELBSecurityPolicy-FS-1-2-Res-2019-08":       {protocols: tlsProto12, strength: 45},
+		"ELBSecurityPolicy-FS-1-2-Res-2020-10":       {protocols: tlsProto12, strength: 45},
+		"ELBSecurityPolicy-TLS13-1-2-2021-06":        {protocols: tlsProto12 | tlsProto13, strength: 60},
+		"ELBSecurityPolicy-TLS13-1-2-Ext1-2021-06":   {protocols: tlsProto12 | tlsProto13, strength: 60, extTag: "ext1"},
+		"ELBSecurityPolicy-TLS13-1-2-Ext2-2021-06":   {protocols: tlsProto12 | tlsProto13, strength: 60, extTag: "ext2"},
+		"ELBSecurityPolicy-TLS13-1-2-Res-2021-06":    {protocols: tlsProto12 | tlsProto13, strength: 65},
+		"ELBSecurityPolicy-TLS13-1-3-2021-06":        {protocols: tlsProto13, strength: 70},
+		"ELBSecurityPolicy-TLS13-1-3-FIPS-2023-04":   {protocols: tlsProto13, fips: true, strength: 75},
+		"ELBSecurityPolicy-TLS13-1-2-PQ-2025-09":     {protocols: tlsProto12 | tlsProto13, pq: true, strength: 60},
+		"ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09": {protocols: tlsProto12 | tlsProto13, pq: true, strength: 65},
+		"ELBSecurityPolicy-TLS13-1-3-PQ-2025-09":     {protocols: tlsProto13, pq: true, strength: 70},
 	}
 
-	cloudFrontTLSPolicyRank = map[string]int{
-		"SSLv3":        0,
-		"TLSv1":        10,
-		"TLSv1_2016":   10,
-		"TLSv1.1_2016": 20,
-		"TLSv1.2_2018": 30,
-		"TLSv1.2_2019": 35,
-		"TLSv1.2_2021": 45,
-		"TLSv1.2_2025": 55,
+	cloudFrontTLSPolicyProfiles = map[string]tlsPolicyProfile{
+		"SSLv3":        {protocols: tlsProtoSSLv3 | tlsProto10 | tlsProto11 | tlsProto12, strength: 0},
+		"TLSv1":        {protocols: tlsProto10 | tlsProto11 | tlsProto12, strength: 10},
+		"TLSv1_2016":   {protocols: tlsProto10 | tlsProto11 | tlsProto12, strength: 10},
+		"TLSv1.1_2016": {protocols: tlsProto11 | tlsProto12, strength: 20},
+		"TLSv1.2_2018": {protocols: tlsProto12 | tlsProto13, strength: 30},
+		"TLSv1.2_2019": {protocols: tlsProto12 | tlsProto13, strength: 35},
+		"TLSv1.2_2021": {protocols: tlsProto12 | tlsProto13, strength: 45},
+		"TLSv1.2_2025": {protocols: tlsProto12 | tlsProto13, strength: 55},
 	}
 
-	apiGatewayTLSPolicyRank = map[string]int{
-		"TLS_1_0": 10,
-		"TLS_1_2": 40,
-		"TLS_1_3": 70,
+	apiGatewayTLSPolicyProfiles = map[string]tlsPolicyProfile{
+		"TLS_1_0": {protocols: tlsProto10 | tlsProto11 | tlsProto12, strength: 10},
+		"TLS_1_2": {protocols: tlsProto12 | tlsProto13, strength: 40},
+		"TLS_1_3": {protocols: tlsProto13, strength: 70},
 	}
 
-	azureStorageTLSPolicyRank = map[string]int{
-		"TLS1_0": 10,
-		"TLS1_1": 20,
-		"TLS1_2": 40,
-		"TLS1_3": 70,
+	azureStorageTLSPolicyProfiles = map[string]tlsPolicyProfile{
+		"TLS1_0": {protocols: tlsProto10 | tlsProto11 | tlsProto12, strength: 10},
+		"TLS1_1": {protocols: tlsProto11 | tlsProto12, strength: 20},
+		"TLS1_2": {protocols: tlsProto12 | tlsProto13, strength: 40},
+		"TLS1_3": {protocols: tlsProto13, strength: 70},
 	}
 
 	knownS3ACLPublic = map[string]bool{
@@ -80,14 +95,16 @@ var (
 )
 
 func comparePublicAccessBlock(pair resourcePair, st *diffState) {
-	collectSecurityUnknowns(pair.Type, pair.Address, "head", pair.AfterUnknown, awsS3PublicAccessFlags, st)
-	collectSecurityUnknowns(pair.Type, pair.Address, "base", pair.BaseUnknown, awsS3PublicAccessFlags, st)
+	collectSecurityUnknowns(pair.Address, "head", pair.AfterUnknown, awsS3PublicAccessFlags, st)
+	collectSecurityUnknowns(pair.Address, "base", pair.BaseUnknown, awsS3PublicAccessFlags, st)
 
 	for _, flag := range awsS3PublicAccessFlags {
+		// Never treat an absent unknown attribute as false.
+		if hasUnknownAttr(pair.AfterUnknown, flag) || hasUnknownAttr(pair.BaseUnknown, flag) {
+			continue
+		}
 		baseVal, hasBase := asBool(pair.Before[flag])
 		headVal, _ := asBool(pair.After[flag])
-		// On create (pair.Before == nil), require all four blocks enabled.
-		// On update/delete, disallow any true -> false (or deleted true) change.
 		if (len(pair.Before) == 0 && !headVal) || (hasBase && baseVal && !headVal) {
 			summary := fmt.Sprintf("S3 public access block weakened on %s: %s became false", pair.Address, flag)
 			ce := &model.Counterexample{
@@ -115,37 +132,55 @@ func comparePublicAccessBlock(pair resourcePair, st *diffState) {
 	}
 }
 
-func isPublicS3ACL(obj map[string]any) (public bool, unknownVal string, label string) {
+func isPublicS3ACLField(obj map[string]any, checkACL, checkACP bool) (public bool, unknownVal string, label string) {
 	if obj == nil {
 		return false, "", ""
 	}
-	if aclRaw, ok := asString(obj["acl"]); ok && strings.TrimSpace(aclRaw) != "" {
-		acl := strings.ToLower(strings.TrimSpace(aclRaw))
-		switch {
-		case knownS3ACLPublic[acl]:
-			return true, "", acl
-		case knownS3ACLSafe[acl]:
-		default:
-			return false, aclRaw, ""
-		}
-	}
-	if acp, ok := obj["access_control_policy"].(map[string]any); ok {
-		grants, _ := asMapSlice(acp["grant"])
-		for _, g := range grants {
-			grantee, _ := g["grantee"].(map[string]any)
-			uri, _ := asString(grantee["uri"])
-			if strings.Contains(uri, "AllUsers") || strings.Contains(uri, "AuthenticatedUsers") {
-				return true, "", uri
+	if checkACL {
+		if aclRaw, ok := asString(obj["acl"]); ok && strings.TrimSpace(aclRaw) != "" {
+			acl := strings.ToLower(strings.TrimSpace(aclRaw))
+			switch {
+			case knownS3ACLPublic[acl]:
+				return true, "", acl
+			case knownS3ACLSafe[acl]:
+			default:
+				return false, aclRaw, ""
 			}
 		}
-	} else if acpList, ok := asMapSlice(obj["access_control_policy"]); ok {
-		for _, acp := range acpList {
-			grants, _ := asMapSlice(acp["grant"])
+	}
+	if checkACP {
+		rawACP, hasACP := obj["access_control_policy"]
+		if !hasACP || rawACP == nil {
+			return false, "", ""
+		}
+		acps, acpOK := asMapSlice(rawACP)
+		if !acpOK {
+			return false, "invalid_access_control_policy_shape", ""
+		}
+		for _, acp := range acps {
+			rawGrant, hasGrant := acp["grant"]
+			if !hasGrant || rawGrant == nil {
+				continue
+			}
+			grants, gOK := asMapSlice(rawGrant)
+			if !gOK {
+				return false, "invalid_grant_shape", ""
+			}
 			for _, g := range grants {
-				grantee, _ := g["grantee"].(map[string]any)
-				uri, _ := asString(grantee["uri"])
-				if strings.Contains(uri, "AllUsers") || strings.Contains(uri, "AuthenticatedUsers") {
-					return true, "", uri
+				rawGrantee, hasGrantee := g["grantee"]
+				if !hasGrantee || rawGrantee == nil {
+					continue
+				}
+				// AWS provider renders grantee as a list; also support single object shape.
+				grantees, gtOK := asMapSlice(rawGrantee)
+				if !gtOK {
+					return false, "invalid_grantee_shape", ""
+				}
+				for _, grantee := range grantees {
+					uri, _ := asString(grantee["uri"])
+					if strings.Contains(uri, "AllUsers") || strings.Contains(uri, "AuthenticatedUsers") {
+						return true, "", uri
+					}
 				}
 			}
 		}
@@ -155,11 +190,17 @@ func isPublicS3ACL(obj map[string]any) (public bool, unknownVal string, label st
 
 func compareS3BucketACL(pair resourcePair, st *diffState) {
 	attrs := []string{"acl", "access_control_policy"}
-	collectSecurityUnknowns(pair.Type, pair.Address, "head", pair.AfterUnknown, attrs, st)
-	collectSecurityUnknowns(pair.Type, pair.Address, "base", pair.BaseUnknown, attrs, st)
+	collectSecurityUnknowns(pair.Address, "head", pair.AfterUnknown, attrs, st)
+	collectSecurityUnknowns(pair.Address, "base", pair.BaseUnknown, attrs, st)
 
-	basePub, baseUnk, baseLabel := isPublicS3ACL(pair.Before)
-	headPub, headUnk, headLabel := isPublicS3ACL(pair.After)
+	checkACL := !hasUnknownAttr(pair.AfterUnknown, "acl") && !hasUnknownAttr(pair.BaseUnknown, "acl")
+	checkACP := !hasUnknownAttr(pair.AfterUnknown, "access_control_policy") && !hasUnknownAttr(pair.BaseUnknown, "access_control_policy")
+	if !checkACL && !checkACP {
+		return
+	}
+
+	basePub, baseUnk, baseLabel := isPublicS3ACLField(pair.Before, checkACL, checkACP)
+	headPub, headUnk, headLabel := isPublicS3ACLField(pair.After, checkACL, checkACP)
 	if baseUnk != "" {
 		st.addUnsupported("unknown_s3_acl:"+baseUnk, false)
 	}
@@ -196,64 +237,67 @@ func compareS3BucketACL(pair resourcePair, st *diffState) {
 
 func compareDBPosture(pair resourcePair, st *diffState) {
 	attrs := []string{"publicly_accessible", "storage_encrypted"}
-	collectSecurityUnknowns(pair.Type, pair.Address, "head", pair.AfterUnknown, attrs, st)
-	collectSecurityUnknowns(pair.Type, pair.Address, "base", pair.BaseUnknown, attrs, st)
+	collectSecurityUnknowns(pair.Address, "head", pair.AfterUnknown, attrs, st)
+	collectSecurityUnknowns(pair.Address, "base", pair.BaseUnknown, attrs, st)
 
 	if len(pair.After) == 0 {
-		// Resource deleted; not a widening of DB exposure or encryption settings.
 		return
 	}
 
-	basePub, _ := asBool(pair.Before["publicly_accessible"])
-	headPub, _ := asBool(pair.After["publicly_accessible"])
-	if !basePub && headPub {
-		summary := fmt.Sprintf("database %s became publicly_accessible (false -> true)", pair.Address)
-		ce := &model.Counterexample{
-			ObligationID: st.obligationID,
-			Summary:      summary,
-			Input: map[string]any{
-				"resource":  pair.Address,
-				"attribute": "publicly_accessible",
-			},
-			BaseResult:              "false",
-			HeadResult:              "true",
-			ReproducibleInEvaluator: true,
+	if !hasUnknownAttr(pair.AfterUnknown, "publicly_accessible") && !hasUnknownAttr(pair.BaseUnknown, "publicly_accessible") {
+		basePub, _ := asBool(pair.Before["publicly_accessible"])
+		headPub, _ := asBool(pair.After["publicly_accessible"])
+		if !basePub && headPub {
+			summary := fmt.Sprintf("database %s became publicly_accessible (false -> true)", pair.Address)
+			ce := &model.Counterexample{
+				ObligationID: st.obligationID,
+				Summary:      summary,
+				Input: map[string]any{
+					"resource":  pair.Address,
+					"attribute": "publicly_accessible",
+				},
+				BaseResult:              "false",
+				HeadResult:              "true",
+				ReproducibleInEvaluator: true,
+			}
+			st.addRegression(Regression{
+				Resource:  pair.Address,
+				Type:      pair.Type,
+				Category:  "public_access",
+				Attribute: "publicly_accessible",
+				BaseValue: "false",
+				HeadValue: "true",
+				Summary:   summary,
+			}, ce)
 		}
-		st.addRegression(Regression{
-			Resource:  pair.Address,
-			Type:      pair.Type,
-			Category:  "public_access",
-			Attribute: "publicly_accessible",
-			BaseValue: "false",
-			HeadValue: "true",
-			Summary:   summary,
-		}, ce)
 	}
 
-	baseEnc, hasBaseEnc := asBool(pair.Before["storage_encrypted"])
-	headEnc, hasHeadEnc := asBool(pair.After["storage_encrypted"])
-	if (hasBaseEnc && baseEnc && !headEnc) || (len(pair.Before) == 0 && hasHeadEnc && !headEnc) {
-		summary := fmt.Sprintf("database %s disabled storage_encrypted (true -> false)", pair.Address)
-		ce := &model.Counterexample{
-			ObligationID: st.obligationID,
-			Summary:      summary,
-			Input: map[string]any{
-				"resource":  pair.Address,
-				"attribute": "storage_encrypted",
-			},
-			BaseResult:              "true",
-			HeadResult:              "false",
-			ReproducibleInEvaluator: true,
+	if !hasUnknownAttr(pair.AfterUnknown, "storage_encrypted") && !hasUnknownAttr(pair.BaseUnknown, "storage_encrypted") {
+		baseEnc, hasBaseEnc := asBool(pair.Before["storage_encrypted"])
+		headEnc, hasHeadEnc := asBool(pair.After["storage_encrypted"])
+		if (hasBaseEnc && baseEnc && !headEnc) || (len(pair.Before) == 0 && hasHeadEnc && !headEnc) {
+			summary := fmt.Sprintf("database %s disabled storage_encrypted (true -> false)", pair.Address)
+			ce := &model.Counterexample{
+				ObligationID: st.obligationID,
+				Summary:      summary,
+				Input: map[string]any{
+					"resource":  pair.Address,
+					"attribute": "storage_encrypted",
+				},
+				BaseResult:              "true",
+				HeadResult:              "false",
+				ReproducibleInEvaluator: true,
+			}
+			st.addRegression(Regression{
+				Resource:  pair.Address,
+				Type:      pair.Type,
+				Category:  "encryption",
+				Attribute: "storage_encrypted",
+				BaseValue: "true",
+				HeadValue: "false",
+				Summary:   summary,
+			}, ce)
 		}
-		st.addRegression(Regression{
-			Resource:  pair.Address,
-			Type:      pair.Type,
-			Category:  "encryption",
-			Attribute: "storage_encrypted",
-			BaseValue: "true",
-			HeadValue: "false",
-			Summary:   summary,
-		}, ce)
 	}
 }
 
@@ -271,54 +315,54 @@ func extractNestedString(obj map[string]any, blockKey, fieldKey string) string {
 
 func compareTLSPolicy(pair resourcePair, st *diffState) {
 	var (
-		table     map[string]int
-		attrName  string
-		unkAttrs  []string
-		baseVal   string
-		headVal   string
-		minCreate int
+		table      map[string]tlsPolicyProfile
+		attrName   string
+		tlsUnkAttr string
+		unkAttrs   []string
+		baseVal    string
+		headVal    string
 	)
 
 	switch pair.Type {
 	case "aws_lb_listener":
-		table = awsLBTLSPolicyRank
+		table = awsLBTLSPolicyProfiles
 		attrName = "ssl_policy"
+		tlsUnkAttr = "ssl_policy"
 		unkAttrs = []string{"ssl_policy", "protocol"}
 		baseVal, _ = asString(pair.Before["ssl_policy"])
 		headVal, _ = asString(pair.After["ssl_policy"])
-		minCreate = 30
 	case "aws_cloudfront_distribution":
-		table = cloudFrontTLSPolicyRank
+		table = cloudFrontTLSPolicyProfiles
 		attrName = "viewer_certificate.minimum_protocol_version"
+		tlsUnkAttr = "viewer_certificate"
 		unkAttrs = []string{"viewer_certificate"}
 		baseVal = extractNestedString(pair.Before, "viewer_certificate", "minimum_protocol_version")
 		headVal = extractNestedString(pair.After, "viewer_certificate", "minimum_protocol_version")
-		minCreate = 30
 	case "aws_apigatewayv2_domain_name":
-		table = apiGatewayTLSPolicyRank
+		table = apiGatewayTLSPolicyProfiles
 		attrName = "domain_name_configuration.security_policy"
+		tlsUnkAttr = "domain_name_configuration"
 		unkAttrs = []string{"domain_name_configuration"}
 		baseVal = extractNestedString(pair.Before, "domain_name_configuration", "security_policy")
 		headVal = extractNestedString(pair.After, "domain_name_configuration", "security_policy")
-		minCreate = 40
 	case "aws_api_gateway_domain_name":
-		table = apiGatewayTLSPolicyRank
+		table = apiGatewayTLSPolicyProfiles
 		attrName = "security_policy"
+		tlsUnkAttr = "security_policy"
 		unkAttrs = []string{"security_policy"}
 		baseVal, _ = asString(pair.Before["security_policy"])
 		headVal, _ = asString(pair.After["security_policy"])
-		minCreate = 40
 	case "azurerm_storage_account":
-		table = azureStorageTLSPolicyRank
+		table = azureStorageTLSPolicyProfiles
 		attrName = "min_tls_version"
+		tlsUnkAttr = "min_tls_version"
 		unkAttrs = []string{"min_tls_version", "https_traffic_only_enabled", "enable_https_traffic_only", "allow_nested_items_to_be_public"}
 		baseVal, _ = asString(pair.Before["min_tls_version"])
 		headVal, _ = asString(pair.After["min_tls_version"])
-		minCreate = 40
 	}
 
-	collectSecurityUnknowns(pair.Type, pair.Address, "head", pair.AfterUnknown, unkAttrs, st)
-	collectSecurityUnknowns(pair.Type, pair.Address, "base", pair.BaseUnknown, unkAttrs, st)
+	collectSecurityUnknowns(pair.Address, "head", pair.AfterUnknown, unkAttrs, st)
+	collectSecurityUnknowns(pair.Address, "base", pair.BaseUnknown, unkAttrs, st)
 
 	if len(pair.After) == 0 {
 		return
@@ -326,6 +370,9 @@ func compareTLSPolicy(pair resourcePair, st *diffState) {
 
 	if pair.Type == "azurerm_storage_account" {
 		for _, httpsAttr := range []string{"https_traffic_only_enabled", "enable_https_traffic_only"} {
+			if hasUnknownAttr(pair.AfterUnknown, httpsAttr) || hasUnknownAttr(pair.BaseUnknown, httpsAttr) {
+				continue
+			}
 			bHTTPS, hasB := asBool(pair.Before[httpsAttr])
 			hHTTPS, hasH := asBool(pair.After[httpsAttr])
 			if (hasB && bHTTPS && !hHTTPS) || (len(pair.Before) == 0 && hasH && !hHTTPS) {
@@ -348,27 +395,33 @@ func compareTLSPolicy(pair resourcePair, st *diffState) {
 				})
 			}
 		}
-		bPub, _ := asBool(pair.Before["allow_nested_items_to_be_public"])
-		hPub, _ := asBool(pair.After["allow_nested_items_to_be_public"])
-		if !bPub && hPub {
-			summary := fmt.Sprintf("storage account %s enabled allow_nested_items_to_be_public (false -> true)", pair.Address)
-			st.addRegression(Regression{
-				Resource:  pair.Address,
-				Type:      pair.Type,
-				Category:  "public_access",
-				Attribute: "allow_nested_items_to_be_public",
-				BaseValue: "false",
-				HeadValue: "true",
-				Summary:   summary,
-			}, &model.Counterexample{
-				ObligationID:            st.obligationID,
-				Summary:                 summary,
-				Input:                   map[string]any{"resource": pair.Address, "attribute": "allow_nested_items_to_be_public"},
-				BaseResult:              "false",
-				HeadResult:              "true",
-				ReproducibleInEvaluator: true,
-			})
+		if !hasUnknownAttr(pair.AfterUnknown, "allow_nested_items_to_be_public") && !hasUnknownAttr(pair.BaseUnknown, "allow_nested_items_to_be_public") {
+			bPub, _ := asBool(pair.Before["allow_nested_items_to_be_public"])
+			hPub, _ := asBool(pair.After["allow_nested_items_to_be_public"])
+			if !bPub && hPub {
+				summary := fmt.Sprintf("storage account %s enabled allow_nested_items_to_be_public (false -> true)", pair.Address)
+				st.addRegression(Regression{
+					Resource:  pair.Address,
+					Type:      pair.Type,
+					Category:  "public_access",
+					Attribute: "allow_nested_items_to_be_public",
+					BaseValue: "false",
+					HeadValue: "true",
+					Summary:   summary,
+				}, &model.Counterexample{
+					ObligationID:            st.obligationID,
+					Summary:                 summary,
+					Input:                   map[string]any{"resource": pair.Address, "attribute": "allow_nested_items_to_be_public"},
+					BaseResult:              "false",
+					HeadResult:              "true",
+					ReproducibleInEvaluator: true,
+				})
+			}
 		}
+	}
+
+	if hasUnknownAttr(pair.AfterUnknown, tlsUnkAttr) || hasUnknownAttr(pair.BaseUnknown, tlsUnkAttr) {
+		return
 	}
 
 	baseVal = strings.TrimSpace(baseVal)
@@ -380,131 +433,128 @@ func compareTLSPolicy(pair resourcePair, st *diffState) {
 		return
 	}
 
-	headRank, headKnown := 0, false
+	headProf, headKnown := tlsPolicyProfile{}, false
 	if headVal != "" {
-		headRank, headKnown = table[headVal]
+		headProf, headKnown = table[headVal]
 		if !headKnown {
 			st.addUnsupported("unknown_tls_policy:"+pair.Type+":"+headVal, false)
 			return
 		}
 	}
-	baseRank, baseKnown := 0, false
+	baseProf, baseKnown := tlsPolicyProfile{}, false
 	if baseVal != "" {
-		baseRank, baseKnown = table[baseVal]
+		baseProf, baseKnown = table[baseVal]
 		if !baseKnown {
 			st.addUnsupported("unknown_tls_policy:"+pair.Type+":"+baseVal, false)
 			return
 		}
 	}
 
+	addTLSRegression := func(summary string) {
+		st.addRegression(Regression{
+			Resource:  pair.Address,
+			Type:      pair.Type,
+			Category:  "tls_policy",
+			Attribute: attrName,
+			BaseValue: baseVal,
+			HeadValue: headVal,
+			Summary:   summary,
+		}, &model.Counterexample{
+			ObligationID:            st.obligationID,
+			Summary:                 summary,
+			Input:                   map[string]any{"resource": pair.Address, "attribute": attrName},
+			BaseResult:              baseVal,
+			HeadResult:              headVal,
+			ReproducibleInEvaluator: true,
+		})
+	}
+
 	if baseKnown && !headKnown {
-		summary := fmt.Sprintf("TLS policy removed on %s: %s -> <empty>", pair.Address, baseVal)
-		st.addRegression(Regression{
-			Resource:  pair.Address,
-			Type:      pair.Type,
-			Category:  "tls_policy",
-			Attribute: attrName,
-			BaseValue: baseVal,
-			HeadValue: "",
-			Summary:   summary,
-		}, &model.Counterexample{
-			ObligationID:            st.obligationID,
-			Summary:                 summary,
-			Input:                   map[string]any{"resource": pair.Address, "attribute": attrName},
-			BaseResult:              baseVal,
-			HeadResult:              "",
-			ReproducibleInEvaluator: true,
-		})
+		addTLSRegression(fmt.Sprintf("TLS policy removed on %s: %s -> <empty>", pair.Address, baseVal))
 		return
 	}
 
-	if baseKnown && headKnown && headRank < baseRank {
-		summary := fmt.Sprintf("TLS policy downgraded on %s: %s -> %s", pair.Address, baseVal, headVal)
-		st.addRegression(Regression{
-			Resource:  pair.Address,
-			Type:      pair.Type,
-			Category:  "tls_policy",
-			Attribute: attrName,
-			BaseValue: baseVal,
-			HeadValue: headVal,
-			Summary:   summary,
-		}, &model.Counterexample{
-			ObligationID:            st.obligationID,
-			Summary:                 summary,
-			Input:                   map[string]any{"resource": pair.Address, "attribute": attrName},
-			BaseResult:              baseVal,
-			HeadResult:              headVal,
-			ReproducibleInEvaluator: true,
-		})
+	if baseKnown && headKnown {
+		// Re-enabling any protocol version disallowed by base (other than adding TLS 1.3
+		// alongside TLS 1.2) is a protocol downgrade.
+		reEnabledOlder := (headProf.protocols &^ baseProf.protocols) &^ tlsProto13
+		if reEnabledOlder != 0 {
+			addTLSRegression(fmt.Sprintf("TLS policy re-enabled older protocol(s) on %s: %s -> %s", pair.Address, baseVal, headVal))
+			return
+		}
+		if baseProf.pq && !headProf.pq {
+			addTLSRegression(fmt.Sprintf("TLS policy dropped post-quantum requirement on %s: %s -> %s", pair.Address, baseVal, headVal))
+			return
+		}
+		if baseProf.fips && !headProf.fips {
+			addTLSRegression(fmt.Sprintf("TLS policy dropped FIPS requirement on %s: %s -> %s", pair.Address, baseVal, headVal))
+			return
+		}
+		if baseProf.extTag != "" && headProf.extTag != "" && baseProf.extTag != headProf.extTag {
+			st.addUnsupported("incomparable_tls_policy:"+pair.Type+":"+baseVal+"->"+headVal, false)
+			return
+		}
+		if headProf.strength < baseProf.strength {
+			addTLSRegression(fmt.Sprintf("TLS policy downgraded on %s: %s -> %s", pair.Address, baseVal, headVal))
+			return
+		}
 		return
 	}
 
-	if !baseKnown && headKnown && headRank < minCreate {
-		summary := fmt.Sprintf("weak TLS policy introduced on %s: %s", pair.Address, headVal)
-		st.addRegression(Regression{
-			Resource:  pair.Address,
-			Type:      pair.Type,
-			Category:  "tls_policy",
-			Attribute: attrName,
-			BaseValue: "none",
-			HeadValue: headVal,
-			Summary:   summary,
-		}, &model.Counterexample{
-			ObligationID:            st.obligationID,
-			Summary:                 summary,
-			Input:                   map[string]any{"resource": pair.Address, "attribute": attrName},
-			BaseResult:              "none",
-			HeadResult:              headVal,
-			ReproducibleInEvaluator: true,
-		})
+	if !baseKnown && headKnown {
+		if headProf.protocols&(tlsProtoSSLv3|tlsProto10|tlsProto11) != 0 {
+			baseVal = "none"
+			addTLSRegression(fmt.Sprintf("weak TLS policy introduced on %s: %s", pair.Address, headVal))
+		}
 	}
 }
 
-func isModeledResourceType(resType string) bool {
-	switch resType {
+func compareModeledResource(pair resourcePair, st *diffState) bool {
+	switch pair.Type {
 	case "aws_security_group",
 		"aws_security_group_rule",
 		"aws_vpc_security_group_ingress_rule",
 		"google_compute_firewall",
-		"azurerm_network_security_rule",
-		"aws_iam_policy",
+		"azurerm_network_security_rule":
+		compareNetworkResource(pair, st)
+	case "aws_iam_policy",
 		"aws_iam_role_policy",
 		"aws_iam_user_policy",
 		"aws_iam_group_policy",
 		"aws_s3_bucket_policy",
-		"aws_kms_key_policy",
-		"aws_s3_bucket_public_access_block",
-		"aws_s3_bucket_acl",
-		"aws_db_instance",
-		"aws_rds_cluster",
-		"aws_lb_listener",
+		"aws_kms_key_policy":
+		compareIAMResource(pair, st)
+	case "aws_s3_bucket_public_access_block":
+		comparePublicAccessBlock(pair, st)
+	case "aws_s3_bucket_acl":
+		compareS3BucketACL(pair, st)
+	case "aws_db_instance", "aws_rds_cluster":
+		compareDBPosture(pair, st)
+	case "aws_lb_listener",
 		"aws_cloudfront_distribution",
 		"aws_apigatewayv2_domain_name",
 		"aws_api_gateway_domain_name",
 		"azurerm_storage_account":
-		return true
+		compareTLSPolicy(pair, st)
 	default:
 		return false
 	}
+	return true
 }
 
 var securityResourceSubstrings = []string{
-	"security_group",
-	"security_rule",
-	"security_policy",
+	"security",
 	"firewall",
-	"network_acl",
-	"network_policy",
+	"network",
 	"iam",
 	"policy",
 	"acl",
 	"kms",
 	"key_vault",
+	"key_pair",
 	"secret",
 	"waf",
-	"role_assignment",
-	"role_binding",
-	"cluster_role",
+	"role",
 	"permission",
 	"encrypt",
 	"tls",
@@ -514,32 +564,58 @@ var securityResourceSubstrings = []string{
 	"egress",
 	"public_access",
 	"rds",
-	"sql_",
-	"mssql",
-	"postgresql",
-	"mysql",
+	"sql",
+	"db_",
+	"database",
 	"cosmosdb",
 	"cloudfront",
-	"lb_listener",
-	"alb_listener",
+	"listener",
+	"load_balancer",
+	"lb_",
+	"target_group",
 	"api_gateway",
 	"apigateway",
 	"storage_account",
-	"s3_bucket",
-	"ebs_volume",
-	"ebs_encryption",
-	"efs_file_system",
+	"s3_",
+	"bucket",
+	"ebs_",
+	"efs_",
 	"opensearch",
 	"elasticsearch",
-	"eks_cluster",
+	"eks_",
+	"gke_",
+	"aks_",
+	"ecs_",
+	"lambda_function",
+	"cloud_run",
+	"instance",
+	"launch_template",
+	"launch_configuration",
+	"autoscaling",
+	"virtual_machine",
+	"subnet",
+	"route",
+	"vpc",
+	"nat_gateway",
+	"internet_gateway",
 	"cognito",
 	"auth",
+	"dns",
+	"route53",
+	"proxy",
+	"bastion",
+	"vpn",
+	"peering",
+	"endpoint",
+	"identity",
+	"service_account",
+	"ssh",
+	"cloudtrail",
+	"audit",
+	"logging",
 }
 
 func isSecurityRelevantResourceType(resType string) bool {
-	if isModeledResourceType(resType) {
-		return true
-	}
 	lower := strings.ToLower(resType)
 	// Explicit non-security utility resources.
 	switch lower {

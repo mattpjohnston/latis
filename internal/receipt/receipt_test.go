@@ -2216,6 +2216,19 @@ func TestProofObligationEvidenceKindsAcceptanceAndScope(t *testing.T) {
 					Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceReplayableObligation},
 				},
 			},
+			{
+				name: "tofu_missing_proof_config",
+				ob: receipt.ObligationEntry{
+					ID:              "tofu.effective_plan.non_regression",
+					ProvenanceClass: model.ProvenanceIndependentlyVerified,
+					Method:          model.MethodSymbolicContainment,
+					Outcome:         model.OutcomeProven,
+					Scope:           "tofu-plan/v1",
+					Engine:          receipt.ObligationEngine{Name: "latis-tofu-diff"},
+					Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+					Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceReplayableObligation},
+				},
+			},
 		}
 		for _, tc := range spoofCases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -2273,6 +2286,51 @@ func TestProofObligationEvidenceKindsAcceptanceAndScope(t *testing.T) {
 		res := receipt.EvaluateAcceptance(in)
 		if res.ChangeAccepted {
 			t.Fatalf("expected EvaluateAcceptance to reject TofuExternal=true, got %+v", res)
+		}
+	})
+
+	t.Run("rejects_tofu_obligation_mismatched_id_or_working_dir_for_json", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name   string
+			cfg    receipt.ProofConfig
+			method model.EvidenceMethod
+			hasEnv bool
+		}{
+			{
+				name:   "mismatched_obligation_id",
+				cfg:    receipt.ProofConfig{TofuPlanPath: "infra/plan.json", TofuObligationID: "tofu.other"},
+				method: model.MethodSymbolicContainment,
+			},
+			{
+				name:   "working_dir_method_for_json_plan",
+				cfg:    receipt.ProofConfig{TofuPlanPath: "infra/plan.json"},
+				method: model.MethodWorkingDirCommand,
+				hasEnv: true,
+			},
+		} {
+			in := makePassingAcceptanceInput(t)
+			cfgCopy := tc.cfg
+			in.Receipt.ProofConfig = &cfgCopy
+			in.Receipt.ExecutionContext.HasEnvironmentalChecks = tc.hasEnv
+			in.Receipt.Obligations = []receipt.ObligationEntry{
+				{
+					ID:              "tofu.effective_plan.non_regression",
+					ProvenanceClass: model.ProvenanceIndependentlyVerified,
+					Method:          tc.method,
+					Outcome:         model.OutcomeProven,
+					Scope:           "tofu-plan/v1",
+					Engine:          receipt.ObligationEngine{Name: "latis-tofu-diff"},
+					Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+					Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceReplayableObligation},
+				},
+			}
+			if err := receipt.NormalizeAndSeal(in.Receipt); err != nil {
+				t.Fatalf("NormalizeAndSeal(%s): %v", tc.name, err)
+			}
+			if res := receipt.EvaluateAcceptance(in); res.ChangeAccepted {
+				t.Fatalf("expected EvaluateAcceptance to reject %s, got %+v", tc.name, res)
+			}
 		}
 	})
 }

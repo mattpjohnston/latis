@@ -663,7 +663,7 @@ func checkTofuDiffAtCommit(
 	}
 	var res tofudiff.Result
 	if cfg.TofuBasePlanPath != "" {
-		baseBytes, baseFail := readCommittedTofuBlob(ctx, repoRoot, headTreeSHA, cfg.TofuBasePlanPath, "base plan")
+		baseBytes, baseFail := readCommittedTofuBlob(ctx, repoRoot, baseSHA, cfg.TofuBasePlanPath, "base plan")
 		if baseFail != nil {
 			return *baseFail
 		}
@@ -1944,12 +1944,9 @@ func readGitBoundedRegularBlob(ctx context.Context, repoRoot, ref, relPath strin
 		}
 		return nil, true, fmt.Errorf("git entry %s at %s is not a regular file blob (mode=%q)", norm, gitutil.ShortSHA(ref), mode)
 	}
-	data, ok := gitutil.ShowFile(ctx, repoRoot, ref, norm)
-	if !ok {
-		return nil, true, fmt.Errorf("unable to read %s from git object %s", norm, gitutil.ShortSHA(ref))
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, true, fmt.Errorf("git blob %s at %s exceeds max size of %d bytes", norm, gitutil.ShortSHA(ref), maxBytes)
+	data, showErr := gitutil.ShowFileBounded(ctx, repoRoot, ref, norm, maxBytes)
+	if showErr != nil {
+		return nil, true, showErr
 	}
 	return data, true, nil
 }

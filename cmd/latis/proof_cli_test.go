@@ -300,9 +300,10 @@ func TestCLIProofTofuDiffAndVerifyStepReplay(t *testing.T) {
 	// Help returns exit 0.
 	assertExitCode(t, runLatis(t, tmp, "help", "proof", "tofu-diff"), 0)
 
-	// Missing required flags exits 2.
+	// Missing required flags and missing file paths exit 2.
 	assertExitCode(t, runLatis(t, tmp, "proof", "tofu-diff"), 2)
 	assertExitCode(t, runLatis(t, tmp, "proof", "tofu-diff", "--base-plan", narrowPath), 2)
+	assertExitCode(t, runLatis(t, tmp, "proof", "tofu-diff", "--plan", filepath.Join(tmp, "does-not-exist.json")), 2)
 
 	// Narrow plan exits 0 (proven) in both text and JSON modes.
 	goodText := runLatis(t, tmp, "proof", "tofu-diff", "--plan", narrowPath)

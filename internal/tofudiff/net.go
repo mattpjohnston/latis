@@ -12,15 +12,19 @@ import (
 )
 
 // IngressRule represents a normalized network ingress allow rule over protocol,
-// inclusive port range, and masked IP prefix.
+// inclusive port range (or ICMP type/code when IsICMP is true), and masked IP prefix.
 type IngressRule struct {
 	Protocol string
 	FromPort int
 	ToPort   int
+	IsICMP   bool
+	ICMPType int
+	ICMPCode int
 	Prefix   netip.Prefix
 }
 
 // AllowsIngress evaluates whether rules permit traffic matching (proto, port, ip).
+// For ICMP/ICMPv6, port is matched against ICMPType (-1 matches any type).
 // It provides the executable evaluator backing ReproducibleInEvaluator counterexamples.
 func AllowsIngress(rules []IngressRule, proto string, port int, ip netip.Addr) bool {
 	normProto := normalizeProto(proto)
@@ -28,8 +32,34 @@ func AllowsIngress(rules []IngressRule, proto string, port int, ip netip.Addr) b
 		if r.Protocol != "all" && r.Protocol != normProto {
 			continue
 		}
-		if port < r.FromPort || port > r.ToPort {
+		if r.IsICMP && r.Protocol != "all" {
+			if r.ICMPType != -1 && r.ICMPType != port {
+				continue
+			}
+		} else if !r.IsICMP && (port < r.FromPort || port > r.ToPort) {
 			continue
+		}
+		if r.Prefix.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// AllowsICMP evaluates whether rules permit ICMP/ICMPv6 traffic matching (proto, icmpType, icmpCode, ip).
+func AllowsICMP(rules []IngressRule, proto string, icmpType, icmpCode int, ip netip.Addr) bool {
+	normProto := normalizeProto(proto)
+	for _, r := range rules {
+		if r.Protocol != "all" && r.Protocol != normProto {
+			continue
+		}
+		if r.IsICMP {
+			if r.ICMPType != -1 && r.ICMPType != icmpType {
+				continue
+			}
+			if r.ICMPCode != -1 && r.ICMPCode != icmpCode {
+				continue
+			}
 		}
 		if r.Prefix.Contains(ip) {
 			return true
@@ -110,8 +140,33 @@ func findIngressWidening(base, head []IngressRule) (IngressRule, netip.Prefix, i
 				matching = append(matching, br)
 			}
 		}
+		if hr.IsICMP {
+			types := icmpCandidateValues(hr.ICMPType, matching, true)
+			codes := icmpCandidateValues(hr.ICMPCode, matching, false)
+			for _, tVal := range types {
+				for _, cVal := range codes {
+					var prefixes []netip.Prefix
+					for _, br := range matching {
+						if br.Protocol == "all" ||
+							((br.ICMPType == -1 || br.ICMPType == tVal) && (br.ICMPCode == -1 || br.ICMPCode == cVal)) {
+							prefixes = append(prefixes, br.Prefix)
+						}
+					}
+					if witness, uncovered := firstUncoveredPrefix(hr.Prefix, prefixes); uncovered {
+						wRule := hr
+						wRule.ICMPType = tVal
+						wRule.ICMPCode = cVal
+						return wRule, witness, tVal, true
+					}
+				}
+			}
+			continue
+		}
 		pts := []int{hr.FromPort, hr.ToPort + 1}
 		for _, br := range matching {
+			if br.IsICMP && br.Protocol != "all" {
+				continue
+			}
 			if br.ToPort < hr.FromPort || br.FromPort > hr.ToPort {
 				continue
 			}
@@ -127,7 +182,7 @@ func findIngressWidening(base, head []IngressRule) (IngressRule, netip.Prefix, i
 			}
 			var prefixes []netip.Prefix
 			for _, br := range matching {
-				if br.FromPort <= pLo && br.ToPort >= pHi {
+				if br.Protocol == "all" || (!br.IsICMP && br.FromPort <= pLo && br.ToPort >= pHi) {
 					prefixes = append(prefixes, br.Prefix)
 				}
 			}
@@ -139,11 +194,44 @@ func findIngressWidening(base, head []IngressRule) (IngressRule, netip.Prefix, i
 	return IngressRule{}, netip.Prefix{}, 0, false
 }
 
+// icmpCandidateValues returns a minimal finite witness set covering an ICMP type or code
+// value (-1 = wildcard 0..255): if wild, include any specific base value plus the first
+// value in 0..255 not explicitly constrained by base.
+func icmpCandidateValues(headVal int, base []IngressRule, isType bool) []int {
+	if headVal != -1 {
+		return []int{headVal}
+	}
+	used := make(map[int]bool)
+	for _, br := range base {
+		if br.Protocol == "all" || !br.IsICMP {
+			continue
+		}
+		v := br.ICMPCode
+		if isType {
+			v = br.ICMPType
+		}
+		if v >= 0 && v <= 255 {
+			used[v] = true
+		}
+	}
+	out := make([]int, 0, len(used)+1)
+	for v := range used {
+		out = append(out, v)
+	}
+	for v := range 256 {
+		if !used[v] {
+			out = append(out, v)
+			break
+		}
+	}
+	sort.Ints(out)
+	return out
+}
+
 type parsedNetRules struct {
-	allow       []IngressRule
-	deny        []IngressRule
-	unmodeled   []string
-	hasNonEmpty bool
+	allow     []IngressRule
+	deny      []IngressRule
+	unmodeled []string
 }
 
 func parseNetworkResource(resType, addr string, obj map[string]any, st *diffState, side string) parsedNetRules {
@@ -180,7 +268,6 @@ func parseAWSSecurityGroup(addr string, obj map[string]any) parsedNetRules {
 		sub := parseAWSSGIngressBlock(addr, blk)
 		out.allow = append(out.allow, sub.allow...)
 		out.unmodeled = append(out.unmodeled, sub.unmodeled...)
-		out.hasNonEmpty = out.hasNonEmpty || sub.hasNonEmpty
 	}
 	return out
 }
@@ -200,6 +287,7 @@ func parseAWSSGIngressBlock(_ string, blk map[string]any) parsedNetRules {
 	var out parsedNetRules
 	protoRaw, _ := asString(blk["protocol"])
 	proto := normalizeProto(protoRaw)
+	isICMP := proto == "icmp" || proto == "icmpv6"
 	fromPort, toPort, portOK := extractAWSPorts(proto, blk["from_port"], blk["to_port"])
 	if !portOK {
 		out.unmodeled = append(out.unmodeled, "invalid_port_range")
@@ -218,13 +306,18 @@ func parseAWSSGIngressBlock(_ string, blk map[string]any) parsedNetRules {
 			out.unmodeled = append(out.unmodeled, "invalid_cidr:"+raw)
 			continue
 		}
-		out.allow = append(out.allow, IngressRule{
+		rule := IngressRule{
 			Protocol: proto,
 			FromPort: fromPort,
 			ToPort:   toPort,
 			Prefix:   p.Masked(),
-		})
-		out.hasNonEmpty = true
+		}
+		if isICMP {
+			rule.IsICMP = true
+			rule.ICMPType = fromPort
+			rule.ICMPCode = toPort
+		}
+		out.allow = append(out.allow, rule)
 	}
 
 	if selfVal, ok := asBool(blk["self"]); ok && selfVal {
@@ -246,6 +339,7 @@ func parseAWSVPCSecurityGroupIngressRule(_ string, obj map[string]any) parsedNet
 	var out parsedNetRules
 	protoRaw, _ := asString(obj["ip_protocol"])
 	proto := normalizeProto(protoRaw)
+	isICMP := proto == "icmp" || proto == "icmpv6"
 	fromPort, toPort, portOK := extractAWSPorts(proto, obj["from_port"], obj["to_port"])
 	if !portOK {
 		out.unmodeled = append(out.unmodeled, "invalid_port_range")
@@ -258,13 +352,18 @@ func parseAWSVPCSecurityGroupIngressRule(_ string, obj map[string]any) parsedNet
 				out.unmodeled = append(out.unmodeled, "invalid_cidr:"+raw)
 				continue
 			}
-			out.allow = append(out.allow, IngressRule{
+			rule := IngressRule{
 				Protocol: proto,
 				FromPort: fromPort,
 				ToPort:   toPort,
 				Prefix:   p.Masked(),
-			})
-			out.hasNonEmpty = true
+			}
+			if isICMP {
+				rule.IsICMP = true
+				rule.ICMPType = fromPort
+				rule.ICMPCode = toPort
+			}
+			out.allow = append(out.allow, rule)
 		}
 	}
 	if refSG, ok := asString(obj["referenced_security_group_id"]); ok && strings.TrimSpace(refSG) != "" {
@@ -278,32 +377,34 @@ func parseAWSVPCSecurityGroupIngressRule(_ string, obj map[string]any) parsedNet
 
 func extractAWSPorts(proto string, fromRaw, toRaw any) (int, int, bool) {
 	if proto == "all" {
-		if fromRaw == nil && toRaw == nil {
-			return 0, 65535, true
+		// Protocol -1 / all applies across all ports regardless of from_port/to_port.
+		return 0, 65535, true
+	}
+	if proto == "icmp" || proto == "icmpv6" {
+		icmpType := -1
+		icmpCode := -1
+		if fromRaw != nil {
+			f, fOK := asInt(fromRaw)
+			if !fOK || f < -1 || f > 255 {
+				return 0, 0, false
+			}
+			icmpType = f
 		}
-		f, fOK := asInt(fromRaw)
-		t, tOK := asInt(toRaw)
-		if !fOK || !tOK {
-			return 0, 0, false
+		if toRaw != nil {
+			t, tOK := asInt(toRaw)
+			if !tOK || t < -1 || t > 255 {
+				return 0, 0, false
+			}
+			icmpCode = t
 		}
-		if (f <= 0 && t <= 0) || (f == 0 && t == 65535) {
-			return 0, 65535, true
-		}
-		if f < 0 || t < f || t > 65535 {
-			return 0, 0, false
-		}
-		return f, t, true
+		return icmpType, icmpCode, true
 	}
 	f, fOK := asInt(fromRaw)
 	t, tOK := asInt(toRaw)
 	if !fOK || !tOK {
 		return 0, 0, false
 	}
-	if f < 0 || t < 0 {
-		// ICMP/ICMPv6 type/code wildcards use -1.
-		return 0, 65535, true
-	}
-	if f > t || t > 65535 {
+	if f < 0 || t < 0 || f > t || t > 65535 {
 		return 0, 0, false
 	}
 	return f, t, true
@@ -365,7 +466,6 @@ func parseGoogleComputeFirewall(_ string, obj map[string]any) parsedNetRules {
 					} else {
 						out.allow = append(out.allow, rule)
 					}
-					out.hasNonEmpty = true
 				}
 			}
 		}
@@ -435,7 +535,6 @@ func parseAzureNSGRule(_ string, obj map[string]any) parsedNetRules {
 			} else {
 				out.allow = append(out.allow, rule)
 			}
-			out.hasNonEmpty = true
 		}
 	}
 	return out
@@ -473,79 +572,140 @@ func parsePortTokenList(tokens []string) ([][2]int, bool) {
 func securityGroupUnknownAttrs(resType string) []string {
 	switch resType {
 	case "aws_security_group":
-		return []string{"ingress"}
+		return []string{"ingress", "vpc_id"}
 	case "aws_security_group_rule":
-		return []string{"type", "protocol", "from_port", "to_port", "cidr_blocks", "ipv6_cidr_blocks", "self", "security_groups", "prefix_list_ids", "source_security_group_id"}
+		return []string{"type", "protocol", "from_port", "to_port", "cidr_blocks", "ipv6_cidr_blocks", "self", "security_groups", "prefix_list_ids", "source_security_group_id", "security_group_id"}
 	case "aws_vpc_security_group_ingress_rule":
-		return []string{"ip_protocol", "from_port", "to_port", "cidr_ipv4", "cidr_ipv6", "referenced_security_group_id", "prefix_list_id"}
+		return []string{"ip_protocol", "from_port", "to_port", "cidr_ipv4", "cidr_ipv6", "referenced_security_group_id", "prefix_list_id", "security_group_id"}
 	case "google_compute_firewall":
-		return []string{"direction", "disabled", "source_ranges", "source_tags", "source_service_accounts", "allow", "deny", "priority"}
+		return []string{"direction", "disabled", "source_ranges", "source_tags", "source_service_accounts", "target_tags", "target_service_accounts", "network", "allow", "deny", "priority"}
 	case "azurerm_network_security_rule":
-		return []string{"direction", "access", "protocol", "source_address_prefix", "source_address_prefixes", "destination_port_range", "destination_port_ranges", "priority"}
+		return []string{"direction", "access", "protocol", "source_address_prefix", "source_address_prefixes", "destination_address_prefix", "destination_address_prefixes", "source_port_range", "source_port_ranges", "destination_port_range", "destination_port_ranges", "destination_application_security_group_ids", "source_application_security_group_ids", "network_security_group_name", "priority"}
 	default:
 		return nil
 	}
 }
 
+func checkChangedSelectors(pair resourcePair, attrs []string, prefix string, st *diffState) {
+	if len(pair.Before) == 0 || len(pair.After) == 0 {
+		return
+	}
+	for _, attr := range attrs {
+		bVal, hasB := pair.Before[attr]
+		hVal, hasH := pair.After[attr]
+		if !hasB && !hasH {
+			continue
+		}
+		if hasUnknownAttr(pair.AfterUnknown, attr) || hasUnknownAttr(pair.BaseUnknown, attr) {
+			continue
+		}
+		if !jsonEqualCanonical(bVal, hVal) {
+			st.addUnsupported(fmt.Sprintf("%s:%s:%s", prefix, attr, pair.Address), false)
+		}
+	}
+}
+
 func compareNetworkResource(pair resourcePair, st *diffState) {
 	attrs := securityGroupUnknownAttrs(pair.Type)
-	collectSecurityUnknowns(pair.Type, pair.Address, "head", pair.AfterUnknown, attrs, st)
-	collectSecurityUnknowns(pair.Type, pair.Address, "base", pair.BaseUnknown, attrs, st)
+	collectSecurityUnknowns(pair.Address, "head", pair.AfterUnknown, attrs, st)
+	collectSecurityUnknowns(pair.Address, "base", pair.BaseUnknown, attrs, st)
+
+	switch pair.Type {
+	case "aws_security_group":
+		checkChangedSelectors(pair, []string{"vpc_id"}, "sg_selector_changed", st)
+	case "aws_security_group_rule", "aws_vpc_security_group_ingress_rule":
+		checkChangedSelectors(pair, []string{"security_group_id"}, "sg_selector_changed", st)
+	case "google_compute_firewall":
+		checkChangedSelectors(pair, []string{"target_tags", "source_tags", "target_service_accounts", "source_service_accounts", "network", "direction", "priority"}, "firewall_selector_changed", st)
+	case "azurerm_network_security_rule":
+		checkChangedSelectors(pair, []string{"direction", "priority", "network_security_group_name", "destination_address_prefix", "destination_address_prefixes", "source_port_range", "source_port_ranges", "destination_application_security_group_ids", "source_application_security_group_ids"}, "nsg_selector_changed", st)
+	}
+
+	baseUnk := hasAnyMatchingUnknown(pair.BaseUnknown, attrs)
+	headUnk := hasAnyMatchingUnknown(pair.AfterUnknown, attrs)
 
 	base := parseNetworkResource(pair.Type, pair.Address, pair.Before, st, "base")
 	head := parseNetworkResource(pair.Type, pair.Address, pair.After, st, "head")
 
-	if rule, witnessCIDR, port, widened := findIngressWidening(base.allow, head.allow); widened {
-		summary := fmt.Sprintf("ingress widened on %s: %s port %d from %s is not covered by base", pair.Address, rule.Protocol, port, witnessCIDR)
-		ce := &model.Counterexample{
-			ObligationID: st.obligationID,
-			Summary:      summary,
-			Input: map[string]any{
+	// Do not fabricate widening or deny-removal counterexamples when the side whose
+	// missing rules would trigger the witness has security-relevant unknown attributes.
+	if !baseUnk && !headUnk {
+		if rule, witnessCIDR, port, widened := findIngressWidening(base.allow, head.allow); widened {
+			input := map[string]any{
 				"resource": pair.Address,
 				"protocol": rule.Protocol,
 				"port":     port,
 				"cidr":     witnessCIDR.String(),
-			},
-			BaseResult:              "denied",
-			HeadResult:              "allowed",
-			ReproducibleInEvaluator: true,
+			}
+			summary := fmt.Sprintf("ingress widened on %s: %s port %d from %s is not covered by base", pair.Address, rule.Protocol, port, witnessCIDR)
+			if rule.IsICMP {
+				input["icmp_type"] = rule.ICMPType
+				input["icmp_code"] = rule.ICMPCode
+				summary = fmt.Sprintf("ingress widened on %s: %s type %d code %d from %s is not covered by base", pair.Address, rule.Protocol, rule.ICMPType, rule.ICMPCode, witnessCIDR)
+			}
+			ce := &model.Counterexample{
+				ObligationID:            st.obligationID,
+				Summary:                 summary,
+				Input:                   input,
+				BaseResult:              "denied",
+				HeadResult:              "allowed",
+				ReproducibleInEvaluator: true,
+			}
+			st.addRegression(Regression{
+				Resource:  pair.Address,
+				Type:      pair.Type,
+				Category:  "network_ingress",
+				Attribute: "ingress",
+				BaseValue: "denied",
+				HeadValue: fmt.Sprintf("allow %s/%d from %s", rule.Protocol, port, witnessCIDR),
+				Summary:   summary,
+			}, ce)
+			return
 		}
-		st.addRegression(Regression{
-			Resource:  pair.Address,
-			Type:      pair.Type,
-			Category:  "network_ingress",
-			Attribute: "ingress",
-			BaseValue: "denied",
-			HeadValue: fmt.Sprintf("allow %s/%d from %s", rule.Protocol, port, witnessCIDR),
-			Summary:   summary,
-		}, ce)
-		return
-	}
 
-	// Removing or narrowing a firewall Deny rule widens effective access.
-	if rule, witnessCIDR, port, narrowed := findIngressWidening(head.deny, base.deny); narrowed {
-		summary := fmt.Sprintf("ingress deny removed or narrowed on %s: %s port %d from %s no longer denied", pair.Address, rule.Protocol, port, witnessCIDR)
-		ce := &model.Counterexample{
-			ObligationID: st.obligationID,
-			Summary:      summary,
-			Input: map[string]any{
+		// Removing or narrowing a firewall Deny rule widens effective access.
+		if rule, witnessCIDR, port, narrowed := findIngressWidening(head.deny, base.deny); narrowed {
+			input := map[string]any{
 				"resource": pair.Address,
 				"protocol": rule.Protocol,
 				"port":     port,
 				"cidr":     witnessCIDR.String(),
-			},
-			BaseResult:              "denied",
-			HeadResult:              "allowed",
-			ReproducibleInEvaluator: true,
+			}
+			summary := fmt.Sprintf("ingress deny removed or narrowed on %s: %s port %d from %s no longer denied", pair.Address, rule.Protocol, port, witnessCIDR)
+			if rule.IsICMP {
+				input["icmp_type"] = rule.ICMPType
+				input["icmp_code"] = rule.ICMPCode
+				summary = fmt.Sprintf("ingress deny removed or narrowed on %s: %s type %d code %d from %s no longer denied", pair.Address, rule.Protocol, rule.ICMPType, rule.ICMPCode, witnessCIDR)
+			}
+			ce := &model.Counterexample{
+				ObligationID:            st.obligationID,
+				Summary:                 summary,
+				Input:                   input,
+				BaseResult:              "denied",
+				HeadResult:              "allowed",
+				ReproducibleInEvaluator: true,
+			}
+			st.addRegression(Regression{
+				Resource:  pair.Address,
+				Type:      pair.Type,
+				Category:  "network_ingress",
+				Attribute: "deny",
+				BaseValue: fmt.Sprintf("deny %s/%d from %s", rule.Protocol, port, witnessCIDR),
+				HeadValue: "not denied",
+				Summary:   summary,
+			}, ce)
 		}
-		st.addRegression(Regression{
-			Resource:  pair.Address,
-			Type:      pair.Type,
-			Category:  "network_ingress",
-			Attribute: "deny",
-			BaseValue: fmt.Sprintf("deny %s/%d from %s", rule.Protocol, port, witnessCIDR),
-			HeadValue: "not denied",
-			Summary:   summary,
-		}, ce)
 	}
+}
+
+func hasAnyMatchingUnknown(unknown map[string]any, attrs []string) bool {
+	if len(unknown) == 0 {
+		return false
+	}
+	for _, a := range attrs {
+		if valueHasTrueLeaf(unknown[a]) {
+			return true
+		}
+	}
+	return false
 }
