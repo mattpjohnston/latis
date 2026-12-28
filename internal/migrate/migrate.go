@@ -90,7 +90,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 		return nil, errors.New("invalid --required-manifest path: must not be whitespace-only")
 	}
 	if opts.Runner == nil && strings.TrimSpace(opts.AgentCmd) == "" {
-		if agentErr := validateAgentName(opts.Agent); agentErr != nil {
+		if agentErr := ValidateAgentName(opts.Agent); agentErr != nil {
 			return nil, agentErr
 		}
 	}
@@ -137,8 +137,19 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	}
 
 	if opts.InstallGateOnly {
-		if opts.PlanPath != "" {
-			planMeta, planErr := loadPlanMetadata(opts.PlanPath)
+		if opts.LoadedPlan != nil || opts.PlanPath != "" {
+			var (
+				planMeta *plan.Plan
+				planErr  error
+			)
+			if opts.LoadedPlan != nil {
+				planMeta, planErr = validateLoadedPlan(opts.LoadedPlan, opts.PlanPath)
+				if errors.Is(planErr, plan.ErrInvalidPlan) {
+					planErr = fmt.Errorf("%w: %w", ErrInvalidOption, planErr)
+				}
+			} else {
+				planMeta, planErr = loadPlanMetadata(opts.PlanPath)
+			}
 			if planErr != nil {
 				return nil, planErr
 			}
@@ -209,7 +220,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	if remPlan.BaseBranch != "" {
 		opts.BaseBranch = remPlan.BaseBranch
 	}
-	if opts.PlanPath != "" {
+	if opts.LoadedPlan != nil || opts.PlanPath != "" {
 		resolvedPack, packErr := reconcilePolicyPackWithPlan(opts.Policy.Pack, remPlan)
 		if packErr != nil {
 			return nil, packErr
@@ -348,7 +359,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 	var resolveRunner func() (AgentRunner, error)
 	if hasExecutableRepoSteps(steps) {
 		if opts.Runner == nil && strings.TrimSpace(opts.AgentCmd) == "" {
-			if err = validateAgentName(opts.Agent); err != nil {
+			if err = ValidateAgentName(opts.Agent); err != nil {
 				return nil, err
 			}
 		}

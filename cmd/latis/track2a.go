@@ -275,7 +275,7 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 	if dirErr := requireDirectory("verify-step path", repo); dirErr != nil {
 		return 2, dirErr
 	}
-	planWarning, planErr := checkPlanFile(ctx, repo, *planPath)
+	loadedPlan, planWarning, planErr := loadCheckedPlanFile(ctx, repo, *planPath)
 	if planErr != nil {
 		return 2, planErr
 	}
@@ -287,6 +287,7 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 		RepoRoot:             repo,
 		Policy:               pol,
 		PlanPath:             *planPath,
+		LoadedPlan:           loadedPlan,
 		StepID:               *stepID,
 		BaseRef:              *baseRef,
 		HeadRef:              *headRef,

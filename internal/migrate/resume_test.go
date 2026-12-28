@@ -12,7 +12,9 @@ import (
 	"testing"
 
 	"github.com/mattpjohnston/latis/internal/migrate"
+	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
+	"github.com/mattpjohnston/latis/internal/policy"
 )
 
 const (
@@ -458,6 +460,128 @@ exit 1
 	}
 	if got := strings.Count(string(creates), "create"); got != 1 {
 		t.Fatalf("gh pr create called %d times, want 1", got)
+	}
+}
+
+func TestMigrateLoadedPlanClonesAndValidates(t *testing.T) {
+	t.Parallel()
+	repo := initGitRepo(t, map[string]string{"nginx/legacy.conf": resumeBadNginx})
+
+	// Valid in-memory plan must not have caller slices or defaults mutated.
+	caller := &plan.Plan{
+		Steps: []plan.Step{{
+			ID:    "w1-nginx",
+			Wave:  1,
+			Scope: plan.ScopeRepoKEX,
+			Title: "fix nginx",
+			Files: []string{"nginx/legacy.conf"},
+		}},
+	}
+	rep, err := migrate.Run(t.Context(), migrate.Options{
+		RepoRoot:   repo,
+		Policy:     defaultPolicy(t),
+		BaseBranch: "main",
+		DryRun:     true,
+		LoadedPlan: caller,
+	})
+	if err != nil {
+		t.Fatalf("migrate.Run with LoadedPlan: %v", err)
+	}
+	if len(rep.Steps) != 1 || rep.Steps[0].ID != "w1-nginx" {
+		t.Fatalf("unexpected steps from LoadedPlan: %+v", rep.Steps)
+	}
+	if caller.BaseBranch != "" || caller.Steps[0].BaseBranch != "" || caller.Steps[0].Branch != "" || caller.Steps[0].DependsOn != nil {
+		t.Fatalf("migrate.Run mutated caller LoadedPlan: %+v", caller)
+	}
+
+	// Structurally invalid hand-built LoadedPlan must be rejected with ErrInvalidOption.
+	bad := &plan.Plan{
+		Steps: []plan.Step{
+			{ID: "dup", Files: []string{"nginx/legacy.conf"}},
+			{ID: "dup", Files: []string{"nginx/legacy.conf"}},
+		},
+	}
+	if _, badErr := migrate.Run(t.Context(), migrate.Options{
+		RepoRoot:   repo,
+		Policy:     defaultPolicy(t),
+		BaseBranch: "main",
+		DryRun:     true,
+		LoadedPlan: bad,
+	}); !errors.Is(badErr, migrate.ErrInvalidOption) {
+		t.Fatalf("expected ErrInvalidOption for invalid LoadedPlan, got %v", badErr)
+	}
+
+	// InstallGateOnly must also validate LoadedPlan.
+	if _, gateErr := migrate.Run(t.Context(), migrate.Options{
+		RepoRoot:        repo,
+		Policy:          defaultPolicy(t),
+		BaseBranch:      "main",
+		DryRun:          true,
+		InstallGateOnly: true,
+		LoadedPlan:      bad,
+	}); !errors.Is(gateErr, migrate.ErrInvalidOption) {
+		t.Fatalf("expected ErrInvalidOption for invalid InstallGateOnly LoadedPlan, got %v", gateErr)
+	}
+
+	// Pack reconciliation must run for pathless LoadedPlan (infer hardening & reject conflicts).
+	hardPlan := &plan.Plan{
+		Pack: model.PackHardening,
+		Steps: []plan.Step{{
+			ID:         "w1-hard",
+			Wave:       1,
+			Scope:      plan.ScopeRepoHardening,
+			Title:      "harden",
+			Files:      []string{"nginx/legacy.conf"},
+			VerifyCmds: []string{"true"},
+		}},
+	}
+	unsetPol := defaultPolicy(t)
+	unsetPol.Pack = ""
+	hardRep, hardErr := migrate.Run(t.Context(), migrate.Options{
+		RepoRoot:   repo,
+		Policy:     unsetPol,
+		BaseBranch: "main",
+		DryRun:     true,
+		LoadedPlan: hardPlan,
+	})
+	if hardErr != nil || hardRep.Pack != model.PackHardening {
+		t.Fatalf("expected LoadedPlan to infer PackHardening, got pack=%q err=%v", hardRep.Pack, hardErr)
+	}
+	pqcPol := defaultPolicy(t)
+	pqcPol.Pack = model.PackPQC
+	if _, conflictErr := migrate.Run(t.Context(), migrate.Options{
+		RepoRoot:   repo,
+		Policy:     pqcPol,
+		BaseBranch: "main",
+		DryRun:     true,
+		LoadedPlan: hardPlan,
+	}); conflictErr == nil {
+		t.Fatal("expected explicit PackPQC vs hardening LoadedPlan conflict error")
+	}
+
+	// Pathless LoadedPlan in RunVerifyStep must not emit a --plan-less retry command.
+	mustGit(t, repo, "checkout", "-b", "fix")
+	writeRepoFile(t, repo, "nginx/legacy.conf", resumeGoodNginx)
+	mustGit(t, repo, "add", ".")
+	mustGit(t, repo, "commit", "-m", "fix")
+	mustGit(t, repo, "checkout", "main")
+	vsRep, vsErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:   repo,
+		Policy:     policy.Policy{Profile: policy.ProfileNSAHybrid2026, Pack: model.PackHardening},
+		LoadedPlan: hardPlan,
+		StepID:     "w1-hard",
+		BaseRef:    "main",
+		HeadRef:    "fix",
+		NoExec:     true,
+	})
+	if vsErr != nil {
+		t.Fatalf("RunVerifyStep with LoadedPlan: %v", vsErr)
+	}
+	if vsRep.RetryCommand != "" {
+		t.Fatalf("pathless LoadedPlan must not emit RetryCommand, got %q", vsRep.RetryCommand)
+	}
+	if md := migrate.RenderVerifyStepMarkdown(vsRep); !strings.Contains(md, "with the original plan file") {
+		t.Fatalf("expected original plan file guidance in Markdown:\n%s", md)
 	}
 }
 

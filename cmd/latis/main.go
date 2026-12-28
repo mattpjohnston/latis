@@ -944,9 +944,23 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 		}
 	}
 
-	planWarning, planErr := checkPlanFile(sigCtx, repo, *planPath)
+	if strings.TrimSpace(*agentCmd) == "" {
+		if agentErr := migrate.ValidateAgentName(*agent); agentErr != nil {
+			return failValidation(agentErr)
+		}
+	}
+	loadedPlan, planWarning, planErr := loadCheckedPlanFile(sigCtx, repo, *planPath)
 	if planErr != nil {
-		return failValidation(planErr)
+		if errors.Is(planErr, plan.ErrInvalidPlan) {
+			return failValidation(planErr)
+		}
+		if ndjsonStderr || emitter != nil {
+			emitCLIErrorEvent(emitter, "migrate", planErr)
+		}
+		if ndjsonStderr {
+			return 1, nil
+		}
+		return 1, planErr
 	}
 	// --events ndjson without --events-file reserves stderr for parseable events.
 	if planWarning != "" && !ndjsonStderr {
@@ -958,6 +972,7 @@ func runMigrate(ctx context.Context, args []string) (int, error) {
 		Policy:               pol,
 		BaseBranch:           *baseBranch,
 		PlanPath:             *planPath,
+		LoadedPlan:           loadedPlan,
 		Wave:                 *wave,
 		StepID:               *stepID,
 		Targets:              targets,

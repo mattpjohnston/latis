@@ -23,5 +23,4 @@
   - Finding: Cross-file runtime mismatch: PQC proxy config (deploy/nginx.conf) requires OpenSSL >= 3.5, but container manifest (deploy/Dockerfile) pins OpenSSL < 3.5.
   - Next: Upgrade deploy/Dockerfile to OpenSSL >= 3.5.
 
-_Plan remediation (run from a checkout of the compared head revision): `latis plan . --markdown plan.md`._
-_Eligible waivers require the underlying scan finding fingerprint (not a `LATIS-GATE-*` regression fingerprint) in the base-branch `.latis/feedback.json` ledger via `latis feedback set --fingerprint <scan-fingerprint> --status false_positive --reason "..."`._
+_Plan remediation (run from a checkout of the compared head revision): `latis plan . --markdown plan.md --json=false`._

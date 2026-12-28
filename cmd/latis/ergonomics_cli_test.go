@@ -1,8 +1,11 @@
 package main_test
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -451,6 +454,28 @@ func TestCLIInitProtectedMCPAndHookMessages(t *testing.T) {
 	}
 }
 
+func countStreamCompleteEvents(t *testing.T, data string) int {
+	t.Helper()
+	count := 0
+	for _, line := range strings.Split(strings.TrimSpace(data), "\n") {
+		if line == "" {
+			continue
+		}
+		var ev struct {
+			Payload struct {
+				StreamComplete bool `json:"stream_complete"`
+			} `json:"payload"`
+		}
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("non-JSON NDJSON line %q: %v", line, err)
+		}
+		if ev.Payload.StreamComplete {
+			count++
+		}
+	}
+	return count
+}
+
 func TestCLIMigrateInvalidAgentSingleTerminalNDJSONEvent(t *testing.T) {
 	t.Parallel()
 	workDir := t.TempDir()
@@ -460,31 +485,9 @@ func TestCLIMigrateInvalidAgentSingleTerminalNDJSONEvent(t *testing.T) {
 	mustGit("add", ".")
 	mustGit("commit", "-m", "base")
 
-	countTerminal := func(data string) int {
-		t.Helper()
-		count := 0
-		for _, line := range strings.Split(strings.TrimSpace(data), "\n") {
-			if line == "" {
-				continue
-			}
-			var ev struct {
-				Payload struct {
-					StreamComplete bool `json:"stream_complete"`
-				} `json:"payload"`
-			}
-			if err := json.Unmarshal([]byte(line), &ev); err != nil {
-				t.Fatalf("non-JSON NDJSON line %q: %v", line, err)
-			}
-			if ev.Payload.StreamComplete {
-				count++
-			}
-		}
-		return count
-	}
-
 	stderrRes := runLatis(t, workDir, "migrate", repo, "--dry-run", "--agent", "nope", "--events", "ndjson")
 	assertExitCode(t, stderrRes, 2)
-	if got := countTerminal(stderrRes.stderr); got != 1 {
+	if got := countStreamCompleteEvents(t, stderrRes.stderr); got != 1 {
 		t.Fatalf("stderr NDJSON stream_complete events = %d, want 1:\n%s", got, stderrRes.stderr)
 	}
 
@@ -495,7 +498,94 @@ func TestCLIMigrateInvalidAgentSingleTerminalNDJSONEvent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := countTerminal(string(raw)); got != 1 {
+	if got := countStreamCompleteEvents(t, string(raw)); got != 1 {
 		t.Fatalf("file NDJSON stream_complete events = %d, want 1:\n%s", got, string(raw))
 	}
+}
+
+func TestCLIPlanReadOnceSupportsStdinPipeAndSingleEvent(t *testing.T) {
+	t.Parallel()
+	workDir := t.TempDir()
+	repo := filepath.Join(workDir, "repo")
+	mustGit := initTestGitRepo(t, repo)
+	writeTestFile(t, repo, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "base")
+
+	badAgentMissingPlan := runLatis(t, workDir, "migrate", repo, "--dry-run", "--agent", "nope", "--plan", filepath.Join(workDir, "missing.json"))
+	assertExitCode(t, badAgentMissingPlan, 2)
+	assertStderrContains(t, badAgentMissingPlan, `unknown --agent "nope"`)
+
+	missingRes := runLatis(t, workDir, "migrate", repo, "--dry-run", "--plan", filepath.Join(workDir, "missing.json"), "--events", "ndjson")
+	assertExitCode(t, missingRes, 1)
+	if got := countStreamCompleteEvents(t, missingRes.stderr); got != 1 {
+		t.Fatalf("missing plan NDJSON stream_complete events = %d, want 1:\n%s", got, missingRes.stderr)
+	}
+
+	if _, err := os.Stat("/dev/stdin"); err != nil {
+		t.Skipf("/dev/stdin unavailable: %v", err)
+	}
+
+	planRes := runLatis(t, workDir, "plan", repo, "--base", "main")
+	assertExitCode(t, planRes, 0)
+	var pl struct {
+		Steps []struct {
+			ID string `json:"id"`
+		} `json:"steps"`
+	}
+	if err := json.Unmarshal([]byte(planRes.stdout), &pl); err != nil || len(pl.Steps) == 0 {
+		t.Fatalf("expected non-empty plan JSON, err=%v out=%s", err, planRes.stdout)
+	}
+
+	runWithStdin := func(input string, args ...string) cliResult {
+		t.Helper()
+		pr, pw, pipeErr := os.Pipe()
+		if pipeErr != nil {
+			t.Fatal(pipeErr)
+		}
+		go func() {
+			_, _ = pw.WriteString(input)
+			_ = pw.Close()
+		}()
+		cmd := exec.CommandContext(t.Context(), latisBin, args...)
+		cmd.Dir = workDir
+		cmd.Stdin = pr
+		var outBuf, errBuf bytes.Buffer
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &errBuf
+		runErr := cmd.Run()
+		_ = pr.Close()
+		code := 0
+		if runErr != nil {
+			var exitErr *exec.ExitError
+			if !errors.As(runErr, &exitErr) {
+				t.Fatalf("exec %v: %v", args, runErr)
+			}
+			code = exitErr.ExitCode()
+		}
+		return cliResult{stdout: outBuf.String(), stderr: errBuf.String(), exitCode: code}
+	}
+
+	migPipe := runWithStdin(planRes.stdout, "migrate", repo, "--dry-run", "--plan", "/dev/stdin")
+	assertExitCode(t, migPipe, 0)
+
+	vsPipe := runWithStdin(planRes.stdout, "verify-step", repo, "--plan", "/dev/stdin", "--step", pl.Steps[0].ID, "--base", "main", "--head", "HEAD", "--no-exec")
+	// Unchanged HEAD fails verification (exit 1), never EOF / parse error (exit 2).
+	assertExitCode(t, vsPipe, 1)
+	var vsRep struct {
+		StepID string `json:"step_id"`
+	}
+	if err := json.Unmarshal([]byte(vsPipe.stdout), &vsRep); err != nil || vsRep.StepID != pl.Steps[0].ID {
+		t.Fatalf("verify-step --plan /dev/stdin returned unexpected JSON: err=%v out=%s", err, vsPipe.stdout)
+	}
+
+	badJSON := runWithStdin("{bad", "migrate", repo, "--dry-run", "--plan", "/dev/stdin")
+	assertExitCode(t, badJSON, 1)
+	if strings.Contains(badJSON.stderr, "unexpected end of JSON input") || !strings.Contains(badJSON.stderr, "parse --plan /dev/stdin") {
+		t.Fatalf("expected real JSON parse error on /dev/stdin, got:\n%s", badJSON.stderr)
+	}
+
+	dupPipe := runWithStdin(`{"steps":[{"id":"a","files":["nginx/legacy.conf"]},{"id":"a","files":["nginx/legacy.conf"]}]}`, "migrate", repo, "--dry-run", "--plan", "/dev/stdin")
+	assertExitCode(t, dupPipe, 2)
+	assertStderrContains(t, dupPipe, "duplicate step ID")
 }
