@@ -1807,19 +1807,31 @@ func TestPolicyDiffHeaderAgreementDirectoryScopeAndShadowing(t *testing.T) {
 
 	t.Run("package_unicode_whitespace_matches_full_parser", func(t *testing.T) {
 		t.Parallel()
-		dir, mustGit, write := initRepo(t)
-		write("policies/authz.rego", "package authz\u00a0.api\nimport rego.v1\ndefault allow := false\nallow if {\n  input.role == \"eng\"\n}\n")
-		mustGit("add", ".")
-		mustGit("commit", "-m", "base nbsp package")
-		mustGit("checkout", "-b", "sibling-nbsp")
-		write("other/allow.rego", "package authz.api\nimport rego.v1\nallow := true\n")
-		mustGit("add", ".")
-		mustGit("commit", "-m", "add sibling allow in authz.api")
-		res := EvaluateGitRange(context.Background(), RangeOptions{
-			RepoRoot: dir, RelPath: "policies/authz.rego", Format: FormatRego, BaseSHA: "main", HeadSHA: "sibling-nbsp",
-		})
-		if res.Outcome != model.OutcomeDisproven || res.Counterexample == nil || !res.Counterexample.ReproducibleInEvaluator {
-			t.Fatalf("expected disproven matching NBSP package header, got %+v", res)
+		for _, tc := range []struct {
+			name string
+			ws   string
+		}{
+			{name: "nbsp", ws: "\u00a0"},
+			{name: "vertical_tab", ws: "\v"},
+			{name: "form_feed", ws: "\f"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				dir, mustGit, write := initRepo(t)
+				write("policies/authz.rego", "package authz"+tc.ws+".api\nimport rego.v1\ndefault allow := false\nallow if {\n  input.role == \"eng\"\n}\n")
+				mustGit("add", ".")
+				mustGit("commit", "-m", "base ws package")
+				mustGit("checkout", "-b", "sibling-ws")
+				write("other/allow.rego", "package authz.api\nimport rego.v1\nallow := true\n")
+				mustGit("add", ".")
+				mustGit("commit", "-m", "add sibling allow in authz.api")
+				res := EvaluateGitRange(context.Background(), RangeOptions{
+					RepoRoot: dir, RelPath: "policies/authz.rego", Format: FormatRego, BaseSHA: "main", HeadSHA: "sibling-ws",
+				})
+				if res.Outcome != model.OutcomeDisproven || res.Counterexample == nil || !res.Counterexample.ReproducibleInEvaluator {
+					t.Fatalf("ws=%q: expected disproven matching package header, got %+v", tc.ws, res)
+				}
+			})
 		}
 	})
 
@@ -1878,6 +1890,51 @@ func TestPolicyDiffHeaderAgreementDirectoryScopeAndShadowing(t *testing.T) {
 		})
 		if extSubRes.Outcome != model.OutcomeUnknown || extSubRes.ReasonCode != model.ReasonIncompleteInputs || !slices.Contains(extSubRes.Unsupported, "rego_incomplete_package_scope") {
 			t.Fatalf("expected unknown/rego_incomplete_package_scope on external submodule add, got %+v", extSubRes)
+		}
+
+		// Unchanged external submodule: dropped Cedar forbid or Rego deny fails closed,
+		// while a pure narrowing diff stays proven.
+		mustGit("checkout", "main")
+		mustGit("checkout", "-b", "unchanged-sub-base")
+		write("policies/guard.rego", "package guard\nimport rego.v1\ndefault allow := false\nallow if {\n  input.role == \"eng\"\n}\ndeny if {\n  input.user == \"root\"\n}\n")
+		write("policies/restrict.cedar", `forbid(principal == User::"bob", action == Action::"read", resource == Doc::"1");`+"\n")
+		mustGit("add", ".")
+		mustGit("update-index", "--add", "--cacheinfo", "160000,"+commitSHA+",ext/sub")
+		mustGit("commit", "-m", "base with unchanged external submodule")
+
+		mustGit("checkout", "-b", "unchanged-sub-drop-cedar-forbid")
+		write("policies/restrict.cedar", "")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "drop cedar forbid with unchanged submodule")
+		cedarDropSub := EvaluateGitRange(context.Background(), RangeOptions{
+			RepoRoot: dir, RelPath: "policies/restrict.cedar", Format: FormatCedar, BaseSHA: "unchanged-sub-base", HeadSHA: "unchanged-sub-drop-cedar-forbid",
+		})
+		if cedarDropSub.Outcome != model.OutcomeUnknown || cedarDropSub.ReasonCode != model.ReasonIncompleteInputs || !slices.Contains(cedarDropSub.Unsupported, "single_file_cedar_forbid_removed_or_narrowed") {
+			t.Fatalf("expected unknown/single_file_cedar_forbid_removed_or_narrowed with unchanged submodule, got %+v", cedarDropSub)
+		}
+
+		mustGit("checkout", "unchanged-sub-base")
+		mustGit("checkout", "-b", "unchanged-sub-drop-rego-deny")
+		write("policies/guard.rego", "package guard\nimport rego.v1\ndefault allow := false\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "drop rego deny with unchanged submodule")
+		regoDropSub := EvaluateGitRange(context.Background(), RangeOptions{
+			RepoRoot: dir, RelPath: "policies/guard.rego", Format: FormatRego, BaseSHA: "unchanged-sub-base", HeadSHA: "unchanged-sub-drop-rego-deny",
+		})
+		if regoDropSub.Outcome != model.OutcomeUnknown || regoDropSub.ReasonCode != model.ReasonIncompleteInputs || !slices.Contains(regoDropSub.Unsupported, "single_file_rego_deny_removed_or_narrowed") {
+			t.Fatalf("expected unknown/single_file_rego_deny_removed_or_narrowed with unchanged submodule, got %+v", regoDropSub)
+		}
+
+		mustGit("checkout", "unchanged-sub-base")
+		mustGit("checkout", "-b", "unchanged-sub-narrow-only")
+		write("policies/guard.rego", "package guard\nimport rego.v1\ndefault allow := false\nallow if {\n  input.role == \"eng\"\n  input.mfa == true\n}\ndeny if {\n  input.user == \"root\"\n}\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "narrow rego allow with unchanged submodule")
+		regoNarrowSub := EvaluateGitRange(context.Background(), RangeOptions{
+			RepoRoot: dir, RelPath: "policies/guard.rego", Format: FormatRego, BaseSHA: "unchanged-sub-base", HeadSHA: "unchanged-sub-narrow-only",
+		})
+		if regoNarrowSub.Outcome != model.OutcomeProven {
+			t.Fatalf("expected proven for pure narrowing with unchanged submodule, got %+v", regoNarrowSub)
 		}
 	})
 

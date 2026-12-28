@@ -220,6 +220,7 @@ func readGitPolicyScopePair(ctx context.Context, repoRoot, baseSHA, headSHA, cle
 	if sm, ok := submoduleOverlapsTarget(headSubs, cleanRel); ok {
 		return nil, nil, scopeComplete, scopeComplete, "head", fmt.Errorf("%w: %s", errTargetSubmodule, sm)
 	}
+	hasExternalSubmodules := len(baseSubs) > 0 || len(headSubs) > 0
 	submodulesChanged := !maps.Equal(baseSubs, headSubs)
 
 	targetFmt, isSinglePolicyFile := formatForPath(cleanRel)
@@ -239,8 +240,11 @@ func readGitPolicyScopePair(ctx context.Context, repoRoot, baseSHA, headSHA, cle
 		if err != nil {
 			return nil, nil, scopeComplete, scopeComplete, side, err
 		}
-		if regoInc || submodulesChanged {
+		switch {
+		case regoInc || submodulesChanged:
 			regoScope = scopeIncompleteTree
+		case hasExternalSubmodules:
+			regoScope = scopeStandaloneSingleFile
 		}
 		return baseOut, headOut, scopeComplete, regoScope, "", nil
 	}
@@ -253,7 +257,7 @@ func readGitPolicyScopePair(ctx context.Context, repoRoot, baseSHA, headSHA, cle
 	if headErr != nil {
 		return nil, nil, scopeComplete, scopeComplete, "head", headErr
 	}
-	if baseExtCedar || headExtCedar {
+	if baseExtCedar || headExtCedar || hasExternalSubmodules {
 		cedarScope = scopeStandaloneSingleFile
 	}
 
@@ -297,8 +301,11 @@ func readGitPolicyScopePair(ctx context.Context, repoRoot, baseSHA, headSHA, cle
 					regoInc = true
 				}
 			}
-			if regoInc {
+			switch {
+			case regoInc:
 				regoScope = scopeIncompleteTree
+			case hasExternalSubmodules:
+				regoScope = scopeStandaloneSingleFile
 			}
 		}
 	}

@@ -46,13 +46,6 @@ func lexRego(src string) ([]regoTok, string, bool) {
 }
 
 func isRegoSpaceAt(src string, i int) bool {
-	b := src[i]
-	if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
-		return true
-	}
-	if b < utf8.RuneSelf {
-		return false
-	}
 	r, size := utf8.DecodeRuneInString(src[i:])
 	return (r != utf8.RuneError || size != 1) && unicode.IsSpace(r)
 }
