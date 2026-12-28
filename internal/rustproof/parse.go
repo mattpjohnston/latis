@@ -1523,13 +1523,19 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 				recordHole(t.line, "", "invalid_path_attr", "mod "+modName,
 					fmt.Sprintf("module %s has multiple, conditional, or undecodable #[path] attribute(s)", modName))
 			}
-			clearPending()
 			if toks[i+2].text == ";" {
+				clearPending()
 				atItemStart = inItemCtx()
 				stmtStart = true
 				i += 3
 				continue
 			}
+			// Keep pendingCfgAttrs so the immediately following `{` attaches it to the module scope.
+			pendingAttrs = nil
+			pendingPathAttr = ""
+			pendingCondPathAttrs = nil
+			pendingPathCount = 0
+			pendingPathInvalid = false
 			atItemStart = false
 			stmtStart = false
 			i += 2
@@ -2223,10 +2229,16 @@ func scanMacroBody(relPath, macroName string, line int, body []rustTok, macroDep
 	for i := 0; i < len(body); i++ {
 		if body[i].kind == rtIdent && body[i].text == "mod" &&
 			i+2 < len(body) && body[i+1].kind == rtIdent &&
-			body[i+2].kind == rtPunct && body[i+2].text == ";" {
-			recordHole(body[i].line, "", "macro_hidden_item", macroName+"!",
-				fmt.Sprintf("non-verus macro %s! contains module link mod %s;", macroName, body[i+1].text))
-			return
+			body[i+2].kind == rtPunct && (body[i+2].text == ";" || body[i+2].text == "{") {
+			if body[i+1].text == "kani" || body[i+1].text == "kanitool" {
+				recordHole(body[i].line, ModeVerus, "verus_kani_alias", "mod "+body[i+1].text,
+					fmt.Sprintf("non-verus macro %s! contains forbidden Verus module shadowing %s", macroName, body[i+1].text))
+			}
+			if body[i+2].text == ";" {
+				recordHole(body[i].line, "", "macro_hidden_item", macroName+"!",
+					fmt.Sprintf("non-verus macro %s! contains module link mod %s;", macroName, body[i+1].text))
+				return
+			}
 		}
 		if body[i].kind == rtIdent && (body[i].text == "proof" || body[i].text == "spec") {
 			if i+1 < len(body) && body[i+1].kind == rtIdent && body[i+1].text == "fn" {

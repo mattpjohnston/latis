@@ -2712,6 +2712,8 @@ func TestModGraphPropagationAndAliasOrder(t *testing.T) {
 			{"use_tree_depth_exceeded", rustproof.ModeVerus, deepUse + "verus! { pub proof fn ok() {} }\n", "use_tree_depth_exceeded"},
 			{"local_mod_kani_in_verus", rustproof.ModeVerus, "mod kani { pub use vstd::prelude::*; }\nverus! { pub proof fn f() { kani::assume_(false); } }\n", "verus_kani_alias"},
 			{"local_mod_kanitool_in_fn_body", rustproof.ModeVerus, "verus! { pub proof fn f() { mod kanitool { pub use vstd::prelude::*; } kanitool::assume_(false); } }\n", "verus_kani_alias"},
+			{"macro_any_pos_mod_kani", rustproof.ModeVerus, "w!{ @x mod kani { pub use vstd::prelude::*; } }\nverus! { pub proof fn ok() {} }\n", "verus_kani_alias"},
+			{"macro_any_pos_mod_kanitool", rustproof.ModeVerus, "w!{ @x mod kanitool { pub use vstd::prelude::*; } }\nverus! { pub proof fn ok() {} }\n", "verus_kani_alias"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
@@ -2736,6 +2738,34 @@ func TestModGraphPropagationAndAliasOrder(t *testing.T) {
 					t.Fatalf("%s: expected hole %q, got %+v", tc.name, tc.want, r.TrustHoles)
 				}
 			})
+		}
+
+		// Inline mod inside a tracked fn body preserves pending #[cfg(...)] for nested verus! items.
+		cfgDir, cfgBase := initRustRepo(t, map[string]string{
+			"src/lib.rs": "#[cfg_attr(kani, kani::proof)]\nfn f() {\n#[cfg(any())]\nmod m {\nverus! { pub proof fn l() ensures true == true {} }\n}\n}\n",
+		})
+		cfgHead := commitRustBranch(t, cfgDir, "drop-cfg-on-fn-mod", map[string]string{
+			"src/lib.rs": "#[cfg_attr(kani, kani::proof)]\nfn f() {\nmod m {\nverus! { pub proof fn l() ensures true == true {} }\n}\n}\n",
+		})
+		cfgRes := rustproof.VerifyProject(t.Context(), rustproof.Options{
+			Mode:     rustproof.ModeVerus,
+			RepoRoot: cfgDir,
+			BaseSHA:  cfgBase,
+			HeadSHA:  cfgHead,
+			NoExec:   true,
+		})
+		if cfgRes.Outcome != model.OutcomeDisproven || cfgRes.ReasonCode != model.ReasonSpecWeakened {
+			t.Fatalf("expected cfg removal on inline mod inside tracked fn to trigger spec_weakened, got %+v", cfgRes)
+		}
+		foundCfgChanged := false
+		for _, v := range cfgRes.DriftViolations {
+			if v.Kind == "cfg_changed" {
+				foundCfgChanged = true
+				break
+			}
+		}
+		if !foundCfgChanged {
+			t.Fatalf("expected cfg_changed violation, got %+v", cfgRes.DriftViolations)
 		}
 	})
 }
