@@ -994,4 +994,51 @@ func TestProofCommittedTofuPlanVerifyStepReplayAndExternalGuards(t *testing.T) {
 	if expRep.Verdict != model.VerifyVerdictPassed {
 		t.Fatalf("expected explicit base plan read from baseSHA to pass, got %q (checks=%+v)", expRep.Verdict, expRep.Checks)
 	}
+
+	// Regression test: modifying infra/sg.tf (RFC1918 edit so static hardening checks pass)
+	// alongside an empty committed plan.json must still fail closed as review_required.
+	emptyPlan := `{"format_version":"1.2","terraform_version":"1.13.13","resource_changes":[]}`
+	iacRepo := initGitRepo(t, map[string]string{
+		"nginx.conf":  proofBadNginx,
+		"infra/sg.tf": "resource \"aws_security_group\" \"web\" {\n  ingress {\n    from_port = 443\n    to_port = 443\n    protocol = \"tcp\"\n    cidr_blocks = [\"10.0.0.0/8\"]\n  }\n}\n",
+	})
+	mustGit(t, iacRepo, "checkout", "-B", "iac-stale-plan")
+	writeRepoFile(t, iacRepo, "nginx.conf", proofGoodNginx)
+	writeRepoFile(t, iacRepo, "infra/sg.tf", "resource \"aws_security_group\" \"web\" {\n  ingress {\n    from_port = 443\n    to_port = 443\n    protocol = \"tcp\"\n    cidr_blocks = [\"10.0.0.0/8\", \"172.16.0.0/12\"]\n  }\n}\n")
+	writeRepoFile(t, iacRepo, "infra/plan.json", emptyPlan)
+	mustGit(t, iacRepo, "add", ".")
+	mustGit(t, iacRepo, "commit", "-m", "widen sg.tf with empty committed plan.json")
+	mustGit(t, iacRepo, "checkout", "main")
+
+	iacRcptPath := filepath.Join(t.TempDir(), "iac.receipt.json")
+	iacRep, iacErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:     iacRepo,
+		Policy:       pol,
+		BaseRef:      "main",
+		HeadRef:      "iac-stale-plan",
+		NoExec:       true,
+		ReceiptPath:  iacRcptPath,
+		TofuPlanPath: "infra/plan.json",
+	})
+	if iacErr != nil {
+		t.Fatalf("RunVerifyStep stale plan with changed sg.tf: %v", iacErr)
+	}
+	if iacRep.Verdict != model.VerifyVerdictReviewRequired {
+		t.Fatalf("expected Verdict=review_required when .tf changed with committed plan, got %q (checks=%+v)", iacRep.Verdict, iacRep.Checks)
+	}
+	iacChk, ok := findCheckByName(iacRep.Checks, "tofu-diff")
+	if !ok || iacChk.Outcome != model.OutcomeUnknown || iacChk.ReasonCode != model.ReasonIncompleteInputs {
+		t.Fatalf("expected unknown/incomplete_inputs tofu-diff check, got found=%t chk=%+v", ok, iacChk)
+	}
+	iacVer, iacVerErr := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath: iacRcptPath,
+		RepoRoot:    iacRepo,
+		Replay:      true,
+	})
+	if iacVerErr != nil {
+		t.Fatalf("VerifyReceipt stale plan: %v", iacVerErr)
+	}
+	if iacVer.ChangeAccepted {
+		t.Fatalf("expected ChangeAccepted=false when .tf changed alongside committed plan, got %+v", iacVer)
+	}
 }

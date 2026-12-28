@@ -456,7 +456,7 @@ func runProofChecksAtCommit(
 	}
 
 	if cfg.TofuPlanPath != "" {
-		checks = append(checks, checkTofuDiffAtCommit(ctx, repoRoot, baseSHA, headTreeSHA, cfg, verifyPol.CanonicalDigest(), vopts.latisVersion, vopts.noExec))
+		checks = append(checks, checkTofuDiffAtCommit(ctx, repoRoot, baseSHA, headTreeSHA, changes, cfg, verifyPol.CanonicalDigest(), vopts.latisVersion, vopts.noExec))
 	}
 
 	return checks
@@ -620,9 +620,29 @@ func checkLean4GateAtCommit(
 	return chk
 }
 
+func isIaCSourcePath(p string) bool {
+	lower := strings.ToLower(p)
+	for _, suf := range []string{".tf", ".tofu", ".tf.json", ".tofu.json", ".tfvars", ".tfvars.json"} {
+		if strings.HasSuffix(lower, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasChangedIaCSource(changes []gitFileChange) bool {
+	for _, ch := range changes {
+		if isIaCSourcePath(ch.Path) {
+			return true
+		}
+	}
+	return false
+}
+
 func checkTofuDiffAtCommit(
 	ctx context.Context,
 	repoRoot, baseSHA, headTreeSHA string,
+	changes []gitFileChange,
 	cfg *receipt.ProofConfig,
 	policyDigest, latisVersion string,
 	noExec bool,
@@ -655,6 +675,60 @@ func checkTofuDiffAtCommit(
 		ob.PolicyDigest = policyDigest
 		ob.Assumptions = sortedUniqueStrings(append(slices.Clone(ob.Assumptions), "external_tofu_plan_files"))
 		return buildTofuDiffCheckResult(res, ob, model.MethodWorkingDirCommand)
+	}
+
+	if hasChangedIaCSource(changes) {
+		obID := cfg.TofuObligationID
+		if obID == "" {
+			obID = tofudiff.DefaultObligationID
+		}
+		unsupported := []string{"committed_plan_unverified_against_iac_source_changes"}
+		ob := receipt.ObligationEntry{
+			ID:              obID,
+			Version:         1,
+			ProvenanceClass: model.ProvenanceIndependentlyVerified,
+			Method:          model.MethodSymbolicContainment,
+			Outcome:         model.OutcomeUnknown,
+			ReasonCode:      model.ReasonIncompleteInputs,
+			Scope:           tofudiff.ObligationScope,
+			PolicyDigest:    policyDigest,
+			SemanticsDigest: receipt.SHA256Digest([]byte(tofudiff.ObligationScope)),
+			Engine: receipt.ObligationEngine{
+				Name:    tofudiff.EngineName,
+				Version: strings.TrimSpace(latisVersion),
+			},
+			Coverage: receipt.ObligationCoverage{
+				CompleteForScope: false,
+				Unsupported:      unsupported,
+			},
+			Assumptions: []string{"caller_supplied_rendered_plan"},
+			Evidence: receipt.ObligationEvidence{
+				Kind: model.EvidenceReplayableObligation,
+			},
+		}
+		return CheckResult{
+			Name:           "tofu-diff",
+			Passed:         false,
+			Outcome:        model.OutcomeUnknown,
+			ReasonCode:     model.ReasonIncompleteInputs,
+			EvidenceMethod: model.MethodSymbolicContainment,
+			Output:         "committed OpenTofu plan cannot prove safety for modified .tf/.tofu/.tfvars source files in this commit range",
+			obligation:     &ob,
+		}
+	}
+
+	if planDir := path.Dir(cfg.TofuPlanPath); planDir != "" {
+		candDir := repoRoot
+		if planDir != "." {
+			candDir = filepath.Join(repoRoot, filepath.FromSlash(planDir))
+		}
+		if info, statErr := os.Stat(candDir); statErr == nil && info.IsDir() {
+			if candDir == repoRoot {
+				opts.WorkDir = candDir
+			} else if _, inside := relativePathInsideRepo(repoRoot, candDir); inside {
+				opts.WorkDir = candDir
+			}
+		}
 	}
 
 	headBytes, headFail := readCommittedTofuBlob(ctx, repoRoot, headTreeSHA, cfg.TofuPlanPath, "plan")

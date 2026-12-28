@@ -20,6 +20,10 @@ const (
 	EngineName = "latis-tofu-diff"
 	// MaxPlanBytes caps the maximum size of a rendered or binary OpenTofu plan input in bytes.
 	MaxPlanBytes = 16 * 1024 * 1024
+	// MaxIngressRulesPerResource caps normalized allow or deny ingress rules checked per resource.
+	MaxIngressRulesPerResource = 2048
+	// MaxTotalIngressRules caps total normalized ingress rules checked across a plan.
+	MaxTotalIngressRules = 8192
 )
 
 // LookPathFunc resolves an executable name on PATH (injectable for hermetic tests).
@@ -34,6 +38,7 @@ type Options struct {
 	Context      context.Context
 	ObligationID string
 	LatisVersion string
+	WorkDir      string
 	NoExec       bool
 	LookPath     LookPathFunc
 	ExecCmd      ExecCmdFunc
@@ -162,6 +167,8 @@ type diffState struct {
 	unsupported       map[string]bool
 	hasIncomplete     bool
 	hasUnsupportedSem bool
+	budgetExceeded    bool
+	totalIngressRules int
 }
 
 func newDiffState(obligationID string) *diffState {

@@ -11,6 +11,7 @@ import (
 )
 
 type iamPolicy struct {
+	version    string
 	statements []iamStatement
 	unmodeled  []string
 }
@@ -33,16 +34,28 @@ func parseIAMPolicyJSON(raw string) (iamPolicy, error) {
 	if err := json.Unmarshal([]byte(trimmed), &doc); err != nil {
 		return iamPolicy{}, fmt.Errorf("parse IAM policy JSON: %w", err)
 	}
+	var out iamPolicy
+	if rawVer, hasVer := doc["Version"]; hasVer && rawVer != nil {
+		ver, ok := asString(rawVer)
+		if !ok {
+			out.unmodeled = append(out.unmodeled, "iam_invalid_version")
+		} else {
+			ver = strings.TrimSpace(ver)
+			if ver != "" && ver != "2012-10-17" && ver != "2008-10-17" {
+				out.unmodeled = append(out.unmodeled, "iam_unmodeled_version:"+ver)
+			}
+			out.version = ver
+		}
+	}
 	rawStmts, ok := doc["Statement"]
 	if !ok {
-		return iamPolicy{}, nil
+		return out, nil
 	}
 	stmtMaps, ok := asMapSlice(rawStmts)
 	if !ok {
 		return iamPolicy{}, fmt.Errorf("IAM policy Statement must be an object or array")
 	}
 
-	var out iamPolicy
 	for _, sm := range stmtMaps {
 		var s iamStatement
 		effRaw, _ := asString(sm["Effect"])
@@ -393,9 +406,31 @@ func effectiveResources(s iamStatement) []string {
 	return s.resources
 }
 
+func iamTargetAttrs(resType string) []string {
+	switch resType {
+	case "aws_iam_policy":
+		return []string{"name", "path", "policy_arn"}
+	case "aws_iam_role_policy":
+		return []string{"role", "name"}
+	case "aws_iam_user_policy":
+		return []string{"user", "name"}
+	case "aws_iam_group_policy":
+		return []string{"group", "name"}
+	case "aws_s3_bucket_policy":
+		return []string{"bucket", "expected_bucket_owner"}
+	case "aws_kms_key_policy":
+		return []string{"key_id", "account_id"}
+	default:
+		return nil
+	}
+}
+
 func compareIAMResource(pair resourcePair, st *diffState) {
-	collectSecurityUnknowns(pair.Address, "head", pair.AfterUnknown, []string{"policy"}, st)
-	collectSecurityUnknowns(pair.Address, "base", pair.BaseUnknown, []string{"policy"}, st)
+	targetAttrs := iamTargetAttrs(pair.Type)
+	unkAttrs := append([]string{"policy"}, targetAttrs...)
+	collectSecurityUnknowns(pair.Address, "head", pair.AfterUnknown, unkAttrs, st)
+	collectSecurityUnknowns(pair.Address, "base", pair.BaseUnknown, unkAttrs, st)
+	checkChangedSelectors(pair, targetAttrs, "iam_target_changed", st)
 	if hasUnknownAttr(pair.AfterUnknown, "policy") || hasUnknownAttr(pair.BaseUnknown, "policy") {
 		return
 	}
@@ -422,6 +457,9 @@ func compareIAMResource(pair resourcePair, st *diffState) {
 	}
 	for _, u := range headPol.unmodeled {
 		st.addUnsupported(u+":head:"+pair.Address, false)
+	}
+	if baseRaw != "" && headRaw != "" && basePol.version != headPol.version {
+		st.addUnsupported("iam_policy_version_changed:"+pair.Address, false)
 	}
 
 	// 1. Every base Deny statement must remain covered by a head Deny with equal or looser condition.

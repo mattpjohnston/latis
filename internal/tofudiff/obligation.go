@@ -21,6 +21,7 @@ type evidenceDigestPayload struct {
 	Outcome              model.CheckOutcome         `json:"outcome"`
 	ReasonCode           model.ReasonCode           `json:"reason_code,omitempty"`
 	Coverage             receipt.ObligationCoverage `json:"coverage"`
+	Assumptions          []string                   `json:"assumptions,omitempty"`
 	CounterexampleDigest string                     `json:"counterexample_digest,omitempty"`
 }
 
@@ -67,11 +68,14 @@ func buildObligation(
 		}
 	}
 
+	assumptions := []string{"caller_supplied_rendered_plan"}
+
 	evDigest, err := receipt.CanonicalDigest(evidenceDigestPayload{
 		ObligationDigest:     obDigest,
 		Outcome:              outcome,
 		ReasonCode:           reason,
 		Coverage:             coverage,
+		Assumptions:          assumptions,
 		CounterexampleDigest: ceDigest,
 	})
 	if err != nil {
@@ -92,7 +96,8 @@ func buildObligation(
 			Name:    EngineName,
 			Version: strings.TrimSpace(opts.LatisVersion),
 		},
-		Coverage: coverage,
+		Coverage:    coverage,
+		Assumptions: assumptions,
 		Evidence: receipt.ObligationEvidence{
 			Kind:   model.EvidenceReplayableObligation,
 			Digest: evDigest,

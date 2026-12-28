@@ -78,25 +78,95 @@ var (
 		"TLS1_3": {protocols: tlsProto13, strength: 70},
 	}
 
-	knownS3ACLPublic = map[string]bool{
-		"public-read":        true,
-		"public-read-write":  true,
-		"authenticated-read": true,
-		"website":            true,
+	s3ScopeNone               = 0
+	s3ScopeAuthenticatedUsers = 1
+	s3ScopeAllUsers           = 2
+
+	s3PermRead    uint8 = 1 << 0
+	s3PermWrite   uint8 = 1 << 1
+	s3PermReadACP uint8 = 1 << 2
+	s3PermWrtACP  uint8 = 1 << 3
+	s3PermFull          = s3PermRead | s3PermWrite | s3PermReadACP | s3PermWrtACP
+
+	cannedS3ACLGrants = map[string][]s3GrantPerm{
+		"private":                   nil,
+		"bucket-owner-read":         nil,
+		"bucket-owner-full-control": nil,
+		"log-delivery-write":        nil,
+		"aws-exec-read":             nil,
+		"authenticated-read":        {{scope: s3ScopeAuthenticatedUsers, perms: s3PermRead, label: "authenticated-read"}},
+		"public-read":               {{scope: s3ScopeAllUsers, perms: s3PermRead, label: "public-read"}},
+		"website":                   {{scope: s3ScopeAllUsers, perms: s3PermRead, label: "website"}},
+		"public-read-write":         {{scope: s3ScopeAllUsers, perms: s3PermRead | s3PermWrite, label: "public-read-write"}},
 	}
 
-	knownS3ACLSafe = map[string]bool{
-		"private":                   true,
-		"bucket-owner-read":         true,
-		"bucket-owner-full-control": true,
-		"aws-exec-read":             true,
-		"log-delivery-write":        true,
+	cloudFrontViewerProtocolRank = map[string]int{
+		"allow-all":         0,
+		"redirect-to-https": 1,
+		"https-only":        2,
 	}
 )
 
+type s3GrantPerm struct {
+	scope int
+	perms uint8
+	label string
+}
+
+func s3ScopeName(scope int) string {
+	switch scope {
+	case s3ScopeAllUsers:
+		return "AllUsers"
+	case s3ScopeAuthenticatedUsers:
+		return "AuthenticatedUsers"
+	default:
+		return "private"
+	}
+}
+
+func s3PermLabel(perms uint8) string {
+	if perms&s3PermFull == s3PermFull {
+		return "FULL_CONTROL"
+	}
+	var parts []string
+	if perms&s3PermRead != 0 {
+		parts = append(parts, "READ")
+	}
+	if perms&s3PermWrite != 0 {
+		parts = append(parts, "WRITE")
+	}
+	if perms&s3PermReadACP != 0 {
+		parts = append(parts, "READ_ACP")
+	}
+	if perms&s3PermWrtACP != 0 {
+		parts = append(parts, "WRITE_ACP")
+	}
+	return strings.Join(parts, "|")
+}
+
+func parseS3PermissionBits(raw string) (uint8, bool) {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "READ":
+		return s3PermRead, true
+	case "WRITE":
+		return s3PermWrite, true
+	case "READ_ACP":
+		return s3PermReadACP, true
+	case "WRITE_ACP":
+		return s3PermWrtACP, true
+	case "FULL_CONTROL":
+		return s3PermFull, true
+	default:
+		return 0, false
+	}
+}
+
 func comparePublicAccessBlock(pair resourcePair, st *diffState) {
-	collectSecurityUnknowns(pair.Address, "head", pair.AfterUnknown, awsS3PublicAccessFlags, st)
-	collectSecurityUnknowns(pair.Address, "base", pair.BaseUnknown, awsS3PublicAccessFlags, st)
+	targetAttrs := []string{"bucket", "account_id", "expected_bucket_owner"}
+	unkAttrs := append(append([]string(nil), awsS3PublicAccessFlags...), targetAttrs...)
+	collectSecurityUnknowns(pair.Address, "head", pair.AfterUnknown, unkAttrs, st)
+	collectSecurityUnknowns(pair.Address, "base", pair.BaseUnknown, unkAttrs, st)
+	checkChangedSelectors(pair, targetAttrs, "public_access_target_changed", st)
 
 	for _, flag := range awsS3PublicAccessFlags {
 		// Never treat an absent unknown attribute as false.
@@ -132,41 +202,40 @@ func comparePublicAccessBlock(pair resourcePair, st *diffState) {
 	}
 }
 
-func isPublicS3ACLField(obj map[string]any, checkACL, checkACP bool) (public bool, unknownVal string, label string) {
+func parseS3ACLGrants(obj map[string]any, checkACL, checkACP bool) (grants []s3GrantPerm, unknownVals []string) {
 	if obj == nil {
-		return false, "", ""
+		return nil, nil
 	}
 	if checkACL {
 		if aclRaw, ok := asString(obj["acl"]); ok && strings.TrimSpace(aclRaw) != "" {
 			acl := strings.ToLower(strings.TrimSpace(aclRaw))
-			switch {
-			case knownS3ACLPublic[acl]:
-				return true, "", acl
-			case knownS3ACLSafe[acl]:
-			default:
-				return false, aclRaw, ""
+			if canned, known := cannedS3ACLGrants[acl]; known {
+				grants = append(grants, canned...)
+			} else {
+				unknownVals = append(unknownVals, aclRaw)
 			}
 		}
 	}
 	if checkACP {
 		rawACP, hasACP := obj["access_control_policy"]
 		if !hasACP || rawACP == nil {
-			return false, "", ""
+			return grants, unknownVals
 		}
 		acps, acpOK := asMapSlice(rawACP)
 		if !acpOK {
-			return false, "invalid_access_control_policy_shape", ""
+			return grants, append(unknownVals, "invalid_access_control_policy_shape")
 		}
 		for _, acp := range acps {
 			rawGrant, hasGrant := acp["grant"]
 			if !hasGrant || rawGrant == nil {
 				continue
 			}
-			grants, gOK := asMapSlice(rawGrant)
+			grantMaps, gOK := asMapSlice(rawGrant)
 			if !gOK {
-				return false, "invalid_grant_shape", ""
+				unknownVals = append(unknownVals, "invalid_grant_shape")
+				continue
 			}
-			for _, g := range grants {
+			for _, g := range grantMaps {
 				rawGrantee, hasGrantee := g["grantee"]
 				if !hasGrantee || rawGrantee == nil {
 					continue
@@ -174,90 +243,123 @@ func isPublicS3ACLField(obj map[string]any, checkACL, checkACP bool) (public boo
 				// AWS provider renders grantee as a list; also support single object shape.
 				grantees, gtOK := asMapSlice(rawGrantee)
 				if !gtOK {
-					return false, "invalid_grantee_shape", ""
+					unknownVals = append(unknownVals, "invalid_grantee_shape")
+					continue
+				}
+				permStr, _ := asString(g["permission"])
+				if strings.TrimSpace(permStr) == "" {
+					unknownVals = append(unknownVals, "missing_s3_permission")
+					continue
+				}
+				perms, pOK := parseS3PermissionBits(permStr)
+				if !pOK {
+					unknownVals = append(unknownVals, "unknown_s3_permission:"+permStr)
+					continue
 				}
 				for _, grantee := range grantees {
 					uri, _ := asString(grantee["uri"])
-					if strings.Contains(uri, "AllUsers") || strings.Contains(uri, "AuthenticatedUsers") {
-						return true, "", uri
+					trimmedURI := strings.TrimSpace(uri)
+					if trimmedURI == "" {
+						continue
+					}
+					switch {
+					case strings.Contains(trimmedURI, "AllUsers"):
+						grants = append(grants, s3GrantPerm{scope: s3ScopeAllUsers, perms: perms, label: s3ScopeName(s3ScopeAllUsers) + ":" + s3PermLabel(perms)})
+					case strings.Contains(trimmedURI, "AuthenticatedUsers"):
+						grants = append(grants, s3GrantPerm{scope: s3ScopeAuthenticatedUsers, perms: perms, label: s3ScopeName(s3ScopeAuthenticatedUsers) + ":" + s3PermLabel(perms)})
+					case strings.Contains(trimmedURI, "LogDelivery"):
+					default:
+						unknownVals = append(unknownVals, "unknown_s3_grantee_uri:"+trimmedURI)
 					}
 				}
 			}
 		}
 	}
-	return false, "", ""
+	return grants, unknownVals
 }
 
 func compareS3BucketACL(pair resourcePair, st *diffState) {
-	attrs := []string{"acl", "access_control_policy"}
+	targetAttrs := []string{"bucket", "expected_bucket_owner"}
+	attrs := append([]string{"acl", "access_control_policy"}, targetAttrs...)
 	collectSecurityUnknowns(pair.Address, "head", pair.AfterUnknown, attrs, st)
 	collectSecurityUnknowns(pair.Address, "base", pair.BaseUnknown, attrs, st)
+	checkChangedSelectors(pair, targetAttrs, "s3_acl_target_changed", st)
 
 	baseUnkACL := hasUnknownAttr(pair.BaseUnknown, "acl")
 	headUnkACL := hasUnknownAttr(pair.AfterUnknown, "acl")
 	baseUnkACP := hasUnknownAttr(pair.BaseUnknown, "access_control_policy")
 	headUnkACP := hasUnknownAttr(pair.AfterUnknown, "access_control_policy")
 
-	baseACLPub, baseACLUnk, baseACLLabel := isPublicS3ACLField(pair.Before, !baseUnkACL, false)
-	baseACPPub, baseACPUnk, baseACPLabel := isPublicS3ACLField(pair.Before, false, !baseUnkACP)
-	headACLPub, headACLUnk, headACLLabel := isPublicS3ACLField(pair.After, !headUnkACL, false)
-	headACPPub, headACPUnk, headACPLabel := isPublicS3ACLField(pair.After, false, !headUnkACP)
+	baseGrants, baseUnk := parseS3ACLGrants(pair.Before, !baseUnkACL, !baseUnkACP)
+	headACLGrants, headACLUnk := parseS3ACLGrants(pair.After, !headUnkACL, false)
+	headACPGrants, headACPUnk := parseS3ACLGrants(pair.After, false, !headUnkACP)
 
-	for _, u := range []string{baseACLUnk, baseACPUnk, headACLUnk, headACPUnk} {
-		if u != "" {
-			st.addUnsupported("unknown_s3_acl:"+u, false)
-		}
+	for _, u := range append(append(baseUnk, headACLUnk...), headACPUnk...) {
+		st.addUnsupported("unknown_s3_acl:"+u, false)
 	}
 
-	baseKnownPub := baseACLPub || baseACPPub
-	baseLabel := baseACLLabel
-	if baseLabel == "" {
-		baseLabel = baseACPLabel
-	}
-	if baseLabel == "" {
-		baseLabel = "private"
-	}
-
-	aclWidened := !headUnkACL && !baseUnkACL && headACLPub && !baseKnownPub && !baseUnkACP
-	acpWidened := !headUnkACP && !baseUnkACP && headACPPub && !baseKnownPub && !baseUnkACL
-
-	var headLabel string
-	switch {
-	case aclWidened:
-		headLabel = headACLLabel
-	case acpWidened:
-		headLabel = headACPLabel
-	default:
+	// Do not fabricate a widening counterexample when base grants may be missing due to unknownness.
+	if baseUnkACL || baseUnkACP {
 		return
 	}
-
-	summary := fmt.Sprintf("S3 bucket ACL became public on %s: %s -> %s", pair.Address, baseLabel, headLabel)
-	ce := &model.Counterexample{
-		ObligationID: st.obligationID,
-		Summary:      summary,
-		Input: map[string]any{
-			"resource":  pair.Address,
-			"attribute": "acl",
-		},
-		BaseResult:              baseLabel,
-		HeadResult:              headLabel,
-		ReproducibleInEvaluator: true,
+	headGrants := append(headACLGrants, headACPGrants...)
+	for _, hg := range headGrants {
+		if hg.scope <= s3ScopeNone || hg.perms == 0 {
+			continue
+		}
+		var covered uint8
+		var baseBest string
+		for _, bg := range baseGrants {
+			if bg.scope >= hg.scope {
+				covered |= bg.perms
+				if bg.label != "" {
+					baseBest = bg.label
+				}
+			}
+		}
+		if hg.perms&^covered == 0 {
+			continue
+		}
+		if baseBest == "" {
+			baseBest = "private"
+		}
+		headDesc := hg.label
+		if headDesc == "" {
+			headDesc = s3ScopeName(hg.scope) + ":" + s3PermLabel(hg.perms)
+		}
+		summary := fmt.Sprintf("S3 bucket ACL widened on %s: %s -> %s", pair.Address, baseBest, headDesc)
+		ce := &model.Counterexample{
+			ObligationID: st.obligationID,
+			Summary:      summary,
+			Input: map[string]any{
+				"resource":      pair.Address,
+				"attribute":     "acl",
+				"grantee_scope": s3ScopeName(hg.scope),
+				"permission":    s3PermLabel(hg.perms),
+			},
+			BaseResult:              baseBest,
+			HeadResult:              headDesc,
+			ReproducibleInEvaluator: true,
+		}
+		st.addRegression(Regression{
+			Resource:  pair.Address,
+			Type:      pair.Type,
+			Category:  "public_access",
+			Attribute: "acl",
+			BaseValue: baseBest,
+			HeadValue: headDesc,
+			Summary:   summary,
+		}, ce)
+		return
 	}
-	st.addRegression(Regression{
-		Resource:  pair.Address,
-		Type:      pair.Type,
-		Category:  "public_access",
-		Attribute: "acl",
-		BaseValue: baseLabel,
-		HeadValue: headLabel,
-		Summary:   summary,
-	}, ce)
 }
 
 func compareDBPosture(pair resourcePair, st *diffState) {
-	attrs := []string{"publicly_accessible", "storage_encrypted"}
+	targetAttrs := []string{"identifier", "cluster_identifier", "db_name", "vpc_security_group_ids", "db_subnet_group_name"}
+	attrs := append([]string{"publicly_accessible", "storage_encrypted"}, targetAttrs...)
 	collectSecurityUnknowns(pair.Address, "head", pair.AfterUnknown, attrs, st)
 	collectSecurityUnknowns(pair.Address, "base", pair.BaseUnknown, attrs, st)
+	checkChangedSelectors(pair, targetAttrs, "db_target_changed", st)
 
 	if len(pair.After) == 0 {
 		return
@@ -334,12 +436,13 @@ func extractNestedString(obj map[string]any, blockKey, fieldKey string) string {
 
 func compareTLSPolicy(pair resourcePair, st *diffState) {
 	var (
-		table      map[string]tlsPolicyProfile
-		attrName   string
-		tlsUnkAttr string
-		unkAttrs   []string
-		baseVal    string
-		headVal    string
+		table       map[string]tlsPolicyProfile
+		attrName    string
+		tlsUnkAttr  string
+		targetAttrs []string
+		unkAttrs    []string
+		baseVal     string
+		headVal     string
 	)
 
 	switch pair.Type {
@@ -347,44 +450,54 @@ func compareTLSPolicy(pair resourcePair, st *diffState) {
 		table = awsLBTLSPolicyProfiles
 		attrName = "ssl_policy"
 		tlsUnkAttr = "ssl_policy"
-		unkAttrs = []string{"ssl_policy", "protocol"}
+		targetAttrs = []string{"load_balancer_arn", "port", "protocol"}
+		unkAttrs = append([]string{"ssl_policy"}, targetAttrs...)
 		baseVal, _ = asString(pair.Before["ssl_policy"])
 		headVal, _ = asString(pair.After["ssl_policy"])
 	case "aws_cloudfront_distribution":
 		table = cloudFrontTLSPolicyProfiles
 		attrName = "viewer_certificate.minimum_protocol_version"
 		tlsUnkAttr = "viewer_certificate"
-		unkAttrs = []string{"viewer_certificate"}
+		targetAttrs = []string{"aliases", "domain_name", "enabled"}
+		unkAttrs = append([]string{"viewer_certificate", "default_cache_behavior", "ordered_cache_behavior"}, targetAttrs...)
 		baseVal = extractNestedString(pair.Before, "viewer_certificate", "minimum_protocol_version")
 		headVal = extractNestedString(pair.After, "viewer_certificate", "minimum_protocol_version")
 	case "aws_apigatewayv2_domain_name":
 		table = apiGatewayTLSPolicyProfiles
 		attrName = "domain_name_configuration.security_policy"
 		tlsUnkAttr = "domain_name_configuration"
-		unkAttrs = []string{"domain_name_configuration"}
+		targetAttrs = []string{"domain_name"}
+		unkAttrs = append([]string{"domain_name_configuration"}, targetAttrs...)
 		baseVal = extractNestedString(pair.Before, "domain_name_configuration", "security_policy")
 		headVal = extractNestedString(pair.After, "domain_name_configuration", "security_policy")
 	case "aws_api_gateway_domain_name":
 		table = apiGatewayTLSPolicyProfiles
 		attrName = "security_policy"
 		tlsUnkAttr = "security_policy"
-		unkAttrs = []string{"security_policy"}
+		targetAttrs = []string{"domain_name"}
+		unkAttrs = append([]string{"security_policy"}, targetAttrs...)
 		baseVal, _ = asString(pair.Before["security_policy"])
 		headVal, _ = asString(pair.After["security_policy"])
 	case "azurerm_storage_account":
 		table = azureStorageTLSPolicyProfiles
 		attrName = "min_tls_version"
 		tlsUnkAttr = "min_tls_version"
-		unkAttrs = []string{"min_tls_version", "https_traffic_only_enabled", "enable_https_traffic_only", "allow_nested_items_to_be_public"}
+		targetAttrs = []string{"name", "resource_group_name", "account_id"}
+		unkAttrs = append([]string{"min_tls_version", "https_traffic_only_enabled", "enable_https_traffic_only", "allow_nested_items_to_be_public"}, targetAttrs...)
 		baseVal, _ = asString(pair.Before["min_tls_version"])
 		headVal, _ = asString(pair.After["min_tls_version"])
 	}
 
 	collectSecurityUnknowns(pair.Address, "head", pair.AfterUnknown, unkAttrs, st)
 	collectSecurityUnknowns(pair.Address, "base", pair.BaseUnknown, unkAttrs, st)
+	checkChangedSelectors(pair, targetAttrs, "tls_target_changed", st)
 
 	if len(pair.After) == 0 {
 		return
+	}
+
+	if pair.Type == "aws_cloudfront_distribution" {
+		compareCloudFrontViewerProtocolPolicy(pair, st)
 	}
 
 	if pair.Type == "azurerm_storage_account" {
@@ -528,6 +641,104 @@ func compareTLSPolicy(pair resourcePair, st *diffState) {
 	}
 }
 
+func compareCloudFrontViewerProtocolPolicy(pair resourcePair, st *diffState) {
+	checkOne := func(attrLabel, basePolRaw, headPolRaw string) {
+		bPol := strings.TrimSpace(basePolRaw)
+		hPol := strings.TrimSpace(headPolRaw)
+		if bPol == "" && hPol == "" {
+			return
+		}
+		if bPol == hPol {
+			return
+		}
+		hRank, hOK := 0, false
+		if hPol != "" {
+			hRank, hOK = cloudFrontViewerProtocolRank[hPol]
+			if !hOK {
+				st.addUnsupported("unknown_viewer_protocol_policy:"+hPol, false)
+				return
+			}
+		}
+		bRank, bOK := 0, false
+		if bPol != "" {
+			bRank, bOK = cloudFrontViewerProtocolRank[bPol]
+			if !bOK {
+				st.addUnsupported("unknown_viewer_protocol_policy:"+bPol, false)
+				return
+			}
+		}
+		if (bOK && !hOK) || (bOK && hOK && hRank < bRank) || (!bOK && hOK && hPol == "allow-all") {
+			if bPol == "" {
+				bPol = "none"
+			}
+			summary := fmt.Sprintf("CloudFront %s weakened on %s: %s -> %s", attrLabel, pair.Address, bPol, hPol)
+			st.addRegression(Regression{
+				Resource:  pair.Address,
+				Type:      pair.Type,
+				Category:  "tls_policy",
+				Attribute: attrLabel,
+				BaseValue: bPol,
+				HeadValue: hPol,
+				Summary:   summary,
+			}, &model.Counterexample{
+				ObligationID:            st.obligationID,
+				Summary:                 summary,
+				Input:                   map[string]any{"resource": pair.Address, "attribute": attrLabel},
+				BaseResult:              bPol,
+				HeadResult:              hPol,
+				ReproducibleInEvaluator: true,
+			})
+		}
+	}
+
+	var baseDefPol string
+	if !hasUnknownAttr(pair.AfterUnknown, "default_cache_behavior") && !hasUnknownAttr(pair.BaseUnknown, "default_cache_behavior") {
+		baseDefPol = extractNestedString(pair.Before, "default_cache_behavior", "viewer_protocol_policy")
+		headDefPol := extractNestedString(pair.After, "default_cache_behavior", "viewer_protocol_policy")
+		checkOne("default_cache_behavior.viewer_protocol_policy", baseDefPol, headDefPol)
+	} else {
+		baseDefPol = extractNestedString(pair.Before, "default_cache_behavior", "viewer_protocol_policy")
+	}
+
+	if hasUnknownAttr(pair.AfterUnknown, "ordered_cache_behavior") || hasUnknownAttr(pair.BaseUnknown, "ordered_cache_behavior") {
+		return
+	}
+	baseOrd, bOK := asMapSlice(pair.Before["ordered_cache_behavior"])
+	headOrd, hOK := asMapSlice(pair.After["ordered_cache_behavior"])
+	if !bOK || !hOK {
+		st.addUnsupported("invalid_ordered_cache_behavior:"+pair.Address, false)
+		return
+	}
+	baseByPattern := make(map[string]string, len(baseOrd))
+	for _, b := range baseOrd {
+		pat, _ := asString(b["path_pattern"])
+		pol, _ := asString(b["viewer_protocol_policy"])
+		if strings.TrimSpace(pat) != "" {
+			baseByPattern[strings.TrimSpace(pat)] = pol
+		}
+	}
+	for i, h := range headOrd {
+		pat, _ := asString(h["path_pattern"])
+		pat = strings.TrimSpace(pat)
+		hPol, _ := asString(h["viewer_protocol_policy"])
+		bPol := ""
+		attr := fmt.Sprintf("ordered_cache_behavior[%d].viewer_protocol_policy", i)
+		if pat != "" {
+			attr = fmt.Sprintf("ordered_cache_behavior[%s].viewer_protocol_policy", pat)
+			if matched, ok := baseByPattern[pat]; ok {
+				bPol = matched
+			} else {
+				bPol = baseDefPol
+			}
+		} else if i < len(baseOrd) {
+			bPol, _ = asString(baseOrd[i]["viewer_protocol_policy"])
+		} else {
+			bPol = baseDefPol
+		}
+		checkOne(attr, bPol, hPol)
+	}
+}
+
 func compareModeledResource(pair resourcePair, st *diffState) bool {
 	switch pair.Type {
 	case "aws_security_group",
@@ -536,6 +747,10 @@ func compareModeledResource(pair resourcePair, st *diffState) bool {
 		"google_compute_firewall",
 		"azurerm_network_security_rule":
 		compareNetworkResource(pair, st)
+	case "aws_vpc_security_group_egress_rule":
+		if resourceChanged(pair) {
+			st.addUnsupported("egress_rules_unmodeled:"+pair.Address, false)
+		}
 	case "aws_iam_policy",
 		"aws_iam_role_policy",
 		"aws_iam_user_policy",

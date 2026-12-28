@@ -150,10 +150,15 @@ func maybeRenderPlanBytes(ctx context.Context, filePath string, data []byte, opt
 
 	// Always materialize the already-validated captured bytes into a private temp file
 	// so `tofu show -json` never re-opens a mutable caller pathname (TOCTOU).
-	// Run with workDir set to the original plan directory (when available) so offline
+	// Prefer opts.WorkDir (or the original plan directory) when it exists so offline
 	// `.terraform/` providers remain discoverable.
 	workDir := ""
-	if filePath != "" {
+	if opts.WorkDir != "" {
+		if info, statErr := os.Stat(opts.WorkDir); statErr == nil && info.IsDir() {
+			workDir = opts.WorkDir
+		}
+	}
+	if workDir == "" && filePath != "" {
 		if abs, absErr := filepath.Abs(filePath); absErr == nil {
 			workDir = filepath.Dir(abs)
 		}
@@ -247,7 +252,7 @@ func extractSinglePlanPairs(doc PlanDocument) ([]resourcePair, error) {
 			continue
 		}
 		if len(rc.Change.Actions) == 1 && (rc.Change.Actions[0] == "no-op" || rc.Change.Actions[0] == "read") {
-			if !hasAnyTrueLeaf(rc.Change.AfterUnknown) {
+			if !hasAnyTrueLeaf(rc.Change.AfterUnknown) && jsonEqualCanonical(rc.Change.Before, rc.Change.After) {
 				continue
 			}
 		}
@@ -276,38 +281,47 @@ type stateSnapshot struct {
 	Unknown map[string]any
 }
 
-func collectModuleResources(mod *StateModule, out map[string]stateSnapshot) {
+func collectModuleResources(mod *StateModule, out map[string]stateSnapshot) error {
 	if mod == nil {
-		return
+		return nil
 	}
-	for _, r := range mod.Resources {
+	for i, r := range mod.Resources {
 		if r.DeposedKey != "" {
 			continue
 		}
 		if r.Mode != "" && r.Mode != "managed" {
 			continue
 		}
-		addr := r.Address
-		if addr == "" {
-			addr = r.Type + "." + r.Name
+		if strings.TrimSpace(r.Address) == "" || strings.TrimSpace(r.Type) == "" {
+			return fmt.Errorf("%w: state resource[%d] missing address or type", errIncompletePlan, i)
 		}
-		out[addr] = stateSnapshot{
+		if r.Values == nil {
+			return fmt.Errorf("%w: state resource %q missing values object", errIncompletePlan, r.Address)
+		}
+		out[r.Address] = stateSnapshot{
 			Type:   r.Type,
 			Values: r.Values,
 		}
 	}
 	for i := range mod.ChildModules {
-		collectModuleResources(&mod.ChildModules[i], out)
+		if err := collectModuleResources(&mod.ChildModules[i], out); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
-func extractResultingState(doc PlanDocument) map[string]stateSnapshot {
+func extractResultingState(doc PlanDocument) (map[string]stateSnapshot, error) {
 	out := make(map[string]stateSnapshot)
 	if doc.Values != nil && doc.Values.RootModule != nil {
-		collectModuleResources(doc.Values.RootModule, out)
+		if err := collectModuleResources(doc.Values.RootModule, out); err != nil {
+			return nil, err
+		}
 	}
 	if doc.PlannedValues != nil && doc.PlannedValues.RootModule != nil {
-		collectModuleResources(doc.PlannedValues.RootModule, out)
+		if err := collectModuleResources(doc.PlannedValues.RootModule, out); err != nil {
+			return nil, err
+		}
 	}
 	for _, rc := range doc.ResourceChanges {
 		if rc.Deposed != "" {
@@ -334,12 +348,18 @@ func extractResultingState(doc PlanDocument) map[string]stateSnapshot {
 		}
 		out[addr] = snap
 	}
-	return out
+	return out, nil
 }
 
-func extractTwoPlanPairs(baseDoc, headDoc PlanDocument) []resourcePair {
-	baseState := extractResultingState(baseDoc)
-	headState := extractResultingState(headDoc)
+func extractTwoPlanPairs(baseDoc, headDoc PlanDocument) ([]resourcePair, error) {
+	baseState, err := extractResultingState(baseDoc)
+	if err != nil {
+		return nil, fmt.Errorf("base state: %w", err)
+	}
+	headState, err := extractResultingState(headDoc)
+	if err != nil {
+		return nil, fmt.Errorf("head state: %w", err)
+	}
 
 	addrSet := make(map[string]struct{}, len(baseState)+len(headState))
 	for addr := range baseState {
@@ -381,7 +401,7 @@ func extractTwoPlanPairs(baseDoc, headDoc PlanDocument) []resourcePair {
 			BaseUnknown:  b.Unknown,
 		})
 	}
-	return pairs
+	return pairs, nil
 }
 
 func hasAnyTrueLeaf(m map[string]any) bool {

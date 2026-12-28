@@ -214,7 +214,10 @@ func compareTwoPlanSources(basePath, headPath string, baseRaw, headRaw []byte, o
 		return errorResult(headPath, basePath, fmt.Errorf("head plan: %w", err), start, opts, usedExec, baseDigest, headDigest)
 	}
 
-	pairs := extractTwoPlanPairs(baseDoc, headDoc)
+	pairs, err := extractTwoPlanPairs(baseDoc, headDoc)
+	if err != nil {
+		return errorResult(headPath, basePath, err, start, opts, usedExec, baseDigest, headDigest)
+	}
 	tfVer := headDoc.TerraformVersion
 	if tfVer == "" {
 		tfVer = baseDoc.TerraformVersion
@@ -273,6 +276,16 @@ func evaluatePairs(
 			len(unsupported) == 0,
 			unsupported,
 		)
+	case st.budgetExceeded:
+		return finalizeResult(
+			res, start, opts,
+			model.OutcomeUnknown,
+			model.ReasonSolverBudgetExhausted,
+			fmt.Sprintf("plan non-regression unproven: solver rule budget exceeded (%s)", strings.Join(unsupported, ", ")),
+			"",
+			false,
+			unsupported,
+		)
 	case st.hasIncomplete:
 		return finalizeResult(
 			res, start, opts,
@@ -318,9 +331,6 @@ func jsonEqualCanonical(a, b any) bool {
 func resourceChanged(pair resourcePair) bool {
 	if hasAnyTrueLeaf(pair.AfterUnknown) || hasAnyTrueLeaf(pair.BaseUnknown) {
 		return true
-	}
-	if len(pair.Actions) == 1 && (pair.Actions[0] == "no-op" || pair.Actions[0] == "read") {
-		return false
 	}
 	return !jsonEqualCanonical(pair.Before, pair.After)
 }

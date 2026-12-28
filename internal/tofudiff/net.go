@@ -139,12 +139,24 @@ func firstUncoveredPrefix(target netip.Prefix, base []netip.Prefix) (netip.Prefi
 }
 
 func findIngressWidening(base, head []IngressRule) (IngressRule, netip.Prefix, int, bool) {
+	byProto := make(map[string][]IngressRule)
+	var allRules []IngressRule
+	for _, br := range base {
+		if br.Protocol == "all" {
+			allRules = append(allRules, br)
+			continue
+		}
+		byProto[br.Protocol] = append(byProto[br.Protocol], br)
+	}
 	for _, hr := range head {
 		var matching []IngressRule
-		for _, br := range base {
-			if br.Protocol == "all" || br.Protocol == hr.Protocol {
-				matching = append(matching, br)
-			}
+		if hr.Protocol == "all" {
+			matching = allRules
+		} else {
+			specific := byProto[hr.Protocol]
+			matching = make([]IngressRule, 0, len(allRules)+len(specific))
+			matching = append(matching, allRules...)
+			matching = append(matching, specific...)
 		}
 		if hr.IsICMP {
 			types := icmpCandidateValues(hr.ICMPType, matching, true)
@@ -628,14 +640,37 @@ func compareNetworkResource(pair resourcePair, st *diffState) {
 	collectSecurityUnknowns(pair.Address, "head", pair.AfterUnknown, attrs, st)
 	collectSecurityUnknowns(pair.Address, "base", pair.BaseUnknown, attrs, st)
 
+	// Fail closed when egress rules change or are unknown instead of ignoring them silently.
 	switch pair.Type {
 	case "aws_security_group":
+		if hasUnknownAttr(pair.AfterUnknown, "egress") || hasUnknownAttr(pair.BaseUnknown, "egress") {
+			st.addUnsupported("egress_rules_unmodeled:"+pair.Address, true)
+		} else if !jsonEqualCanonical(pair.Before["egress"], pair.After["egress"]) {
+			st.addUnsupported("egress_rules_unmodeled:"+pair.Address, false)
+		}
 		checkChangedSelectors(pair, []string{"vpc_id"}, "sg_selector_changed", st)
-	case "aws_security_group_rule", "aws_vpc_security_group_ingress_rule":
+	case "aws_security_group_rule":
+		bType, _ := asString(pair.Before["type"])
+		hType, _ := asString(pair.After["type"])
+		if (strings.EqualFold(strings.TrimSpace(bType), "egress") || strings.EqualFold(strings.TrimSpace(hType), "egress")) && resourceChanged(pair) {
+			st.addUnsupported("egress_rules_unmodeled:"+pair.Address, false)
+		}
+		checkChangedSelectors(pair, []string{"security_group_id"}, "sg_selector_changed", st)
+	case "aws_vpc_security_group_ingress_rule":
 		checkChangedSelectors(pair, []string{"security_group_id"}, "sg_selector_changed", st)
 	case "google_compute_firewall":
+		bDir, _ := asString(pair.Before["direction"])
+		hDir, _ := asString(pair.After["direction"])
+		if (strings.EqualFold(strings.TrimSpace(bDir), "EGRESS") || strings.EqualFold(strings.TrimSpace(hDir), "EGRESS")) && resourceChanged(pair) {
+			st.addUnsupported("egress_rules_unmodeled:"+pair.Address, false)
+		}
 		checkChangedSelectors(pair, []string{"target_tags", "source_tags", "target_service_accounts", "source_service_accounts", "network", "direction", "priority"}, "firewall_selector_changed", st)
 	case "azurerm_network_security_rule":
+		bDir, _ := asString(pair.Before["direction"])
+		hDir, _ := asString(pair.After["direction"])
+		if (strings.EqualFold(strings.TrimSpace(bDir), "Outbound") || strings.EqualFold(strings.TrimSpace(hDir), "Outbound")) && resourceChanged(pair) {
+			st.addUnsupported("egress_rules_unmodeled:"+pair.Address, false)
+		}
 		checkChangedSelectors(pair, []string{"direction", "priority", "network_security_group_name", "destination_address_prefix", "destination_address_prefixes", "source_port_range", "source_port_ranges", "destination_application_security_group_ids", "source_application_security_group_ids"}, "nsg_selector_changed", st)
 	}
 
@@ -644,6 +679,18 @@ func compareNetworkResource(pair resourcePair, st *diffState) {
 
 	base := parseNetworkResource(pair.Type, pair.Address, pair.Before, st, "base")
 	head := parseNetworkResource(pair.Type, pair.Address, pair.After, st, "head")
+
+	ruleCount := len(base.allow) + len(head.allow) + len(base.deny) + len(head.deny)
+	if len(base.allow) > MaxIngressRulesPerResource ||
+		len(head.allow) > MaxIngressRulesPerResource ||
+		len(base.deny) > MaxIngressRulesPerResource ||
+		len(head.deny) > MaxIngressRulesPerResource ||
+		st.totalIngressRules+ruleCount > MaxTotalIngressRules {
+		st.budgetExceeded = true
+		st.addUnsupported("ingress_rule_limit_exceeded:"+pair.Address, false)
+		return
+	}
+	st.totalIngressRules += ruleCount
 
 	// Do not fabricate widening or deny-removal counterexamples when the side whose
 	// missing rules would trigger the witness has security-relevant unknown attributes.
