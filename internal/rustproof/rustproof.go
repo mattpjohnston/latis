@@ -81,10 +81,38 @@ type VerusDecl struct {
 	Invariants          []string      `json:"invariants,omitempty"`
 	Recommends          []string      `json:"recommends,omitempty"`
 	Decreases           []string      `json:"decreases,omitempty"`
+	CfgAttrs            []string      `json:"cfg_attrs,omitempty"`
 }
 
-// KaniHarness represents a parsed #[kani::proof] harness and its contracts, unwind, and assertions.
+// KaniHarness represents a parsed #[kani::proof] or #[kani::proof_for_contract(...)] harness
+// and its contracts, unwind, assertions, cfg guards, and normalized body.
 type KaniHarness struct {
+	File                string   `json:"file"`
+	Line                int      `json:"line"`
+	Scope               string   `json:"scope,omitempty"`
+	Name                string   `json:"name"`
+	FullName            string   `json:"full_name"`
+	IsContractHarness   bool     `json:"is_contract_harness,omitempty"`
+	ContractTarget      string   `json:"contract_target,omitempty"`
+	SignatureNormalized string   `json:"signature_normalized"`
+	BodyNormalized      string   `json:"body_normalized,omitempty"`
+	Requires            []string `json:"requires,omitempty"`
+	Ensures             []string `json:"ensures,omitempty"`
+	Modifies            []string `json:"modifies,omitempty"`
+	HasRecursion        bool     `json:"has_recursion,omitempty"`
+	HasUnwind           bool     `json:"has_unwind,omitempty"`
+	UnwindValue         int      `json:"unwind_value,omitempty"`
+	UnwindNumeric       bool     `json:"unwind_numeric,omitempty"`
+	UnwindRaw           string   `json:"unwind_raw,omitempty"`
+	ShouldPanic         bool     `json:"should_panic,omitempty"`
+	ShouldPanicRaw      string   `json:"should_panic_raw,omitempty"`
+	Assertions          []string `json:"assertions,omitempty"`
+	CfgAttrs            []string `json:"cfg_attrs,omitempty"`
+}
+
+// KaniContract represents a non-harness function carrying Kani contract attributes
+// (#[kani::requires], #[kani::ensures], #[kani::modifies], or #[kani::recursion]).
+type KaniContract struct {
 	File                string   `json:"file"`
 	Line                int      `json:"line"`
 	Scope               string   `json:"scope,omitempty"`
@@ -93,13 +121,31 @@ type KaniHarness struct {
 	SignatureNormalized string   `json:"signature_normalized"`
 	Requires            []string `json:"requires,omitempty"`
 	Ensures             []string `json:"ensures,omitempty"`
-	HasUnwind           bool     `json:"has_unwind,omitempty"`
-	UnwindValue         int      `json:"unwind_value,omitempty"`
-	UnwindNumeric       bool     `json:"unwind_numeric,omitempty"`
-	UnwindRaw           string   `json:"unwind_raw,omitempty"`
-	ShouldPanic         bool     `json:"should_panic,omitempty"`
-	ShouldPanicRaw      string   `json:"should_panic_raw,omitempty"`
-	Assertions          []string `json:"assertions,omitempty"`
+	Modifies            []string `json:"modifies,omitempty"`
+	HasRecursion        bool     `json:"has_recursion,omitempty"`
+	CfgAttrs            []string `json:"cfg_attrs,omitempty"`
+}
+
+// ModDecl represents an out-of-line `mod <name>;` declaration used for module reachability and cfg anti-drift.
+type ModDecl struct {
+	File     string   `json:"file"`
+	Line     int      `json:"line"`
+	Scope    string   `json:"scope,omitempty"`
+	Name     string   `json:"name"`
+	PathAttr string   `json:"path_attr,omitempty"`
+	CfgAttrs []string `json:"cfg_attrs,omitempty"`
+}
+
+// TrackedItem represents a const or type declaration guarded against drift in tracked spec/harness files.
+type TrackedItem struct {
+	File                string   `json:"file"`
+	Line                int      `json:"line"`
+	Scope               string   `json:"scope,omitempty"`
+	Kind                string   `json:"kind"` // "const" or "type"
+	Name                string   `json:"name"`
+	FullName            string   `json:"full_name"`
+	SignatureNormalized string   `json:"signature_normalized"`
+	CfgAttrs            []string `json:"cfg_attrs,omitempty"`
 }
 
 // TrustHole describes a static proof bypass, stub, unsafe-in-proof, or vacuous clause/assertion.
@@ -112,15 +158,20 @@ type TrustHole struct {
 	Detail string `json:"detail"`
 }
 
-// ParsedFile holds extracted Verus declarations, Kani harnesses, and static trust holes for one .rs file.
+// ParsedFile holds extracted Verus declarations, Kani harnesses, contracts, module links,
+// tracked const/type items, and static trust holes for one .rs file.
 type ParsedFile struct {
-	RelPath       string        `json:"rel_path"`
-	HasMainFn     bool          `json:"has_main_fn,omitempty"`
-	HasVerusMacro bool          `json:"has_verus_macro,omitempty"`
-	HasKaniItems  bool          `json:"has_kani_items,omitempty"`
-	VerusDecls    []VerusDecl   `json:"verus_decls,omitempty"`
-	KaniHarnesses []KaniHarness `json:"kani_harnesses,omitempty"`
-	TrustHoles    []TrustHole   `json:"trust_holes,omitempty"`
+	RelPath       string         `json:"rel_path"`
+	HasMainFn     bool           `json:"has_main_fn,omitempty"`
+	HasVerusMacro bool           `json:"has_verus_macro,omitempty"`
+	HasKaniItems  bool           `json:"has_kani_items,omitempty"`
+	FileCfgAttrs  []string       `json:"file_cfg_attrs,omitempty"`
+	ModDecls      []ModDecl      `json:"mod_decls,omitempty"`
+	TrackedItems  []TrackedItem  `json:"tracked_items,omitempty"`
+	VerusDecls    []VerusDecl    `json:"verus_decls,omitempty"`
+	KaniHarnesses []KaniHarness  `json:"kani_harnesses,omitempty"`
+	KaniContracts []KaniContract `json:"kani_contracts,omitempty"`
+	TrustHoles    []TrustHole    `json:"trust_holes,omitempty"`
 }
 
 // DriftViolation describes a base-vs-head weakening or deletion of a tracked Rust proof spec.
@@ -163,6 +214,9 @@ type Options struct {
 type Result struct {
 	Schema          string                  `json:"schema"`
 	Mode            Mode                    `json:"mode"`
+	BaseSHA         string                  `json:"base_sha,omitempty"`
+	HeadSHA         string                  `json:"head_sha,omitempty"`
+	CratePath       string                  `json:"crate_path,omitempty"`
 	Outcome         model.CheckOutcome      `json:"outcome"`
 	ReasonCode      model.ReasonCode        `json:"reason_code,omitempty"`
 	Summary         string                  `json:"summary"`
@@ -234,6 +288,15 @@ func RenderText(res Result) string {
 
 	if res.Summary != "" {
 		fmt.Fprintf(&b, "Summary: %s\n", model.SanitizeDisplayText(res.Summary))
+	}
+	if res.CratePath != "" {
+		fmt.Fprintf(&b, "Crate path: %s\n", model.SanitizeDisplayText(res.CratePath))
+	}
+	if res.BaseSHA != "" {
+		fmt.Fprintf(&b, "Base SHA: %s\n", model.SanitizeDisplayText(res.BaseSHA))
+	}
+	if res.HeadSHA != "" {
+		fmt.Fprintf(&b, "Head SHA: %s\n", model.SanitizeDisplayText(res.HeadSHA))
 	}
 	if res.Obligation.ID != "" {
 		fmt.Fprintf(&b, "Obligation: %s (%s, %s)\n",

@@ -399,7 +399,7 @@ def seed_fixtures(scratch: Path) -> dict[str, str]:
         run_git(quint_repo, "checkout", "-b", name, base); write_tree(quint_repo, updates); run_git(quint_repo, "add", "."); run_git(quint_repo, "commit", "-m", msg)
     run_git(quint_repo, "checkout", "main")
     verus_base = "verus! {\npub open spec fn is_safe(x: int) -> bool {\n    x >= 0\n}\npub proof fn lemma_safe(x: int)\n    requires x >= 0\n    ensures is_safe(x)\n{\n    assert(x >= 0);\n}\n}\n"
-    kani_base = "#[kani::proof]\n#[kani::unwind(8)]\nfn check_add() {\n    let x: u8 = kani::any();\n    let y = x.wrapping_add(0);\n    kani::assert(y == x, \"identity\");\n}\n"
+    kani_base = "pub fn safe_id(x: u8) -> u8 { x.wrapping_add(0) }\n#[kani::proof]\n#[kani::unwind(8)]\nfn check_add() {\n    let x: u8 = kani::any();\n    let y = safe_id(x);\n    kani::assert(y == x, \"identity\");\n}\n"
     rustproof_repo = fixtures / "rustproof-repo"
     init_fixture_repo(rustproof_repo, {"verus/src/lib.rs": verus_base, "kani/src/lib.rs": kani_base}, "initial verus and kani proof baseline")
     for name, base, updates, msg in [
@@ -408,7 +408,7 @@ def seed_fixtures(scratch: Path) -> dict[str, str]:
         ("verus/body-edit", "main", {"verus/src/lib.rs": verus_base.replace("assert(x >= 0);", "assert(x + 0 >= 0);")}, "edit verus proof body without changing spec"),
         ("kani/weaken-harness", "main", {"kani/src/lib.rs": kani_base.replace("#[kani::unwind(8)]", "#[kani::unwind(4)]")}, "lower kani unwind bound"),
         ("kani/has-stub", "main", {"kani/src/lib.rs": "#[kani::stub(helper, fake_helper)]\n" + kani_base}, "introduce kani stub bypass"),
-        ("kani/body-edit", "main", {"kani/src/lib.rs": kani_base.replace("x.wrapping_add(0)", "x + 0u8")}, "edit kani harness body without changing assertions"),
+        ("kani/body-edit", "main", {"kani/src/lib.rs": kani_base.replace("x.wrapping_add(0)", "x + 0u8")}, "edit kani system-under-test body without changing harness"),
     ]:
         run_git(rustproof_repo, "checkout", "-b", name, base); write_tree(rustproof_repo, updates); run_git(rustproof_repo, "add", "."); run_git(rustproof_repo, "commit", "-m", msg)
     run_git(rustproof_repo, "checkout", "main")

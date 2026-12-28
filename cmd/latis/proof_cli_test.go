@@ -289,7 +289,7 @@ func TestCLIProofVerusAndKani(t *testing.T) {
 	assertExitCode(t, runLatis(t, tmp, "help", "proof", "kani"), 0)
 
 	verusBase := "verus! {\npub open spec fn is_safe(x: int) -> bool { x >= 0 }\npub proof fn lemma_safe(x: int)\n    requires x >= 0\n    ensures is_safe(x)\n{\n    assert(x >= 0);\n}\n}\n"
-	kaniBase := "#[kani::proof]\n#[kani::unwind(8)]\nfn check_add() {\n    let x: u8 = kani::any();\n    let y = x.wrapping_add(0);\n    kani::assert(y == x, \"identity\");\n}\n"
+	kaniBase := "pub fn safe_id(x: u8) -> u8 { x.wrapping_add(0) }\n#[kani::proof]\n#[kani::unwind(8)]\nfn check_add() {\n    let x: u8 = kani::any();\n    let y = safe_id(x);\n    kani::assert(y == x, \"identity\");\n}\n"
 
 	repo := filepath.Join(tmp, "rustproof-repo")
 	mustGit := initTestGitRepo(t, repo)
@@ -346,6 +346,10 @@ func TestCLIProofVerusAndKani(t *testing.T) {
 		}
 		if parsed.Outcome != tc.wantOut || parsed.ReasonCode != tc.wantReason {
 			t.Fatalf("%s %s: got %s/%s, want %s/%s", tc.subcmd, tc.branch, parsed.Outcome, parsed.ReasonCode, tc.wantOut, tc.wantReason)
+		}
+		if parsed.BaseSHA == "" || parsed.HeadSHA == "" || parsed.CratePath != tc.subdir {
+			t.Fatalf("%s %s: expected git metadata BaseSHA/HeadSHA/CratePath=%q, got base=%q head=%q crate=%q",
+				tc.subcmd, tc.branch, tc.subdir, parsed.BaseSHA, parsed.HeadSHA, parsed.CratePath)
 		}
 	}
 
