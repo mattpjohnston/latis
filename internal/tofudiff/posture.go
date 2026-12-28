@@ -39,7 +39,7 @@ var (
 		"ELBSecurityPolicy-TLS-1-1-2017-01":          {protocols: tlsProto11 | tlsProto12, strength: 20},
 		"ELBSecurityPolicy-TLS-1-2-2017-01":          {protocols: tlsProto12, strength: 30},
 		"ELBSecurityPolicy-TLS-1-2-Ext-2018-06":      {protocols: tlsProto12, strength: 30, extTag: "ext-2018-06"},
-		"ELBSecurityPolicy-FS-2018-06":               {protocols: tlsProto12, strength: 35},
+		"ELBSecurityPolicy-FS-2018-06":               {protocols: tlsProto10 | tlsProto11 | tlsProto12, strength: 18},
 		"ELBSecurityPolicy-FS-1-2-2019-08":           {protocols: tlsProto12, strength: 40},
 		"ELBSecurityPolicy-FS-1-2-Res-2019-08":       {protocols: tlsProto12, strength: 45},
 		"ELBSecurityPolicy-FS-1-2-Res-2020-10":       {protocols: tlsProto12, strength: 45},
@@ -193,46 +193,65 @@ func compareS3BucketACL(pair resourcePair, st *diffState) {
 	collectSecurityUnknowns(pair.Address, "head", pair.AfterUnknown, attrs, st)
 	collectSecurityUnknowns(pair.Address, "base", pair.BaseUnknown, attrs, st)
 
-	checkACL := !hasUnknownAttr(pair.AfterUnknown, "acl") && !hasUnknownAttr(pair.BaseUnknown, "acl")
-	checkACP := !hasUnknownAttr(pair.AfterUnknown, "access_control_policy") && !hasUnknownAttr(pair.BaseUnknown, "access_control_policy")
-	if !checkACL && !checkACP {
+	baseUnkACL := hasUnknownAttr(pair.BaseUnknown, "acl")
+	headUnkACL := hasUnknownAttr(pair.AfterUnknown, "acl")
+	baseUnkACP := hasUnknownAttr(pair.BaseUnknown, "access_control_policy")
+	headUnkACP := hasUnknownAttr(pair.AfterUnknown, "access_control_policy")
+
+	baseACLPub, baseACLUnk, baseACLLabel := isPublicS3ACLField(pair.Before, !baseUnkACL, false)
+	baseACPPub, baseACPUnk, baseACPLabel := isPublicS3ACLField(pair.Before, false, !baseUnkACP)
+	headACLPub, headACLUnk, headACLLabel := isPublicS3ACLField(pair.After, !headUnkACL, false)
+	headACPPub, headACPUnk, headACPLabel := isPublicS3ACLField(pair.After, false, !headUnkACP)
+
+	for _, u := range []string{baseACLUnk, baseACPUnk, headACLUnk, headACPUnk} {
+		if u != "" {
+			st.addUnsupported("unknown_s3_acl:"+u, false)
+		}
+	}
+
+	baseKnownPub := baseACLPub || baseACPPub
+	baseLabel := baseACLLabel
+	if baseLabel == "" {
+		baseLabel = baseACPLabel
+	}
+	if baseLabel == "" {
+		baseLabel = "private"
+	}
+
+	aclWidened := !headUnkACL && !baseUnkACL && headACLPub && !baseKnownPub && !baseUnkACP
+	acpWidened := !headUnkACP && !baseUnkACP && headACPPub && !baseKnownPub && !baseUnkACL
+
+	var headLabel string
+	switch {
+	case aclWidened:
+		headLabel = headACLLabel
+	case acpWidened:
+		headLabel = headACPLabel
+	default:
 		return
 	}
 
-	basePub, baseUnk, baseLabel := isPublicS3ACLField(pair.Before, checkACL, checkACP)
-	headPub, headUnk, headLabel := isPublicS3ACLField(pair.After, checkACL, checkACP)
-	if baseUnk != "" {
-		st.addUnsupported("unknown_s3_acl:"+baseUnk, false)
+	summary := fmt.Sprintf("S3 bucket ACL became public on %s: %s -> %s", pair.Address, baseLabel, headLabel)
+	ce := &model.Counterexample{
+		ObligationID: st.obligationID,
+		Summary:      summary,
+		Input: map[string]any{
+			"resource":  pair.Address,
+			"attribute": "acl",
+		},
+		BaseResult:              baseLabel,
+		HeadResult:              headLabel,
+		ReproducibleInEvaluator: true,
 	}
-	if headUnk != "" {
-		st.addUnsupported("unknown_s3_acl:"+headUnk, false)
-	}
-	if headPub && !basePub {
-		if baseLabel == "" {
-			baseLabel = "private"
-		}
-		summary := fmt.Sprintf("S3 bucket ACL became public on %s: %s -> %s", pair.Address, baseLabel, headLabel)
-		ce := &model.Counterexample{
-			ObligationID: st.obligationID,
-			Summary:      summary,
-			Input: map[string]any{
-				"resource":  pair.Address,
-				"attribute": "acl",
-			},
-			BaseResult:              baseLabel,
-			HeadResult:              headLabel,
-			ReproducibleInEvaluator: true,
-		}
-		st.addRegression(Regression{
-			Resource:  pair.Address,
-			Type:      pair.Type,
-			Category:  "public_access",
-			Attribute: "acl",
-			BaseValue: baseLabel,
-			HeadValue: headLabel,
-			Summary:   summary,
-		}, ce)
-	}
+	st.addRegression(Regression{
+		Resource:  pair.Address,
+		Type:      pair.Type,
+		Category:  "public_access",
+		Attribute: "acl",
+		BaseValue: baseLabel,
+		HeadValue: headLabel,
+		Summary:   summary,
+	}, ce)
 }
 
 func compareDBPosture(pair resourcePair, st *diffState) {
@@ -571,6 +590,9 @@ var securityResourceSubstrings = []string{
 	"cloudfront",
 	"listener",
 	"load_balancer",
+	"aws_lb",
+	"aws_alb",
+	"aws_elb",
 	"lb_",
 	"target_group",
 	"api_gateway",

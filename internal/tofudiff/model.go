@@ -93,6 +93,7 @@ type PlanDocument struct {
 	FormatVersion    string           `json:"format_version,omitempty"`
 	TerraformVersion string           `json:"terraform_version,omitempty"`
 	Errored          *bool            `json:"errored,omitempty"`
+	Complete         *bool            `json:"complete,omitempty"`
 	ResourceChanges  []ResourceChange `json:"resource_changes,omitempty"`
 	PlannedValues    *StateValues     `json:"planned_values,omitempty"`
 	Values           *StateValues     `json:"values,omitempty"`
@@ -128,12 +129,12 @@ type StateResource struct {
 
 // ResourceChange captures a single entry in `resource_changes`.
 type ResourceChange struct {
-	Address string `json:"address"`
-	Mode    string `json:"mode"`
-	Type    string `json:"type"`
-	Name    string `json:"name"`
-	Deposed string `json:"deposed,omitempty"`
-	Change  Change `json:"change"`
+	Address string  `json:"address"`
+	Mode    string  `json:"mode"`
+	Type    string  `json:"type"`
+	Name    string  `json:"name"`
+	Deposed string  `json:"deposed,omitempty"`
+	Change  *Change `json:"change"`
 }
 
 // Change captures the before, after, and after_unknown objects of a resource change.

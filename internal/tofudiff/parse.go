@@ -205,6 +205,9 @@ func parsePlanDocument(data []byte) (PlanDocument, error) {
 	if doc.Errored != nil && *doc.Errored {
 		return PlanDocument{}, fmt.Errorf("%w: plan JSON reports errored=true", errIncompletePlan)
 	}
+	if doc.Complete != nil && !*doc.Complete {
+		return PlanDocument{}, fmt.Errorf("%w: plan JSON reports complete=false", errIncompletePlan)
+	}
 	if doc.FormatVersion != "" {
 		major, _, _ := strings.Cut(strings.TrimSpace(doc.FormatVersion), ".")
 		if major != "1" {
@@ -213,6 +216,20 @@ func parsePlanDocument(data []byte) (PlanDocument, error) {
 	}
 	if doc.ResourceChanges == nil && doc.PlannedValues == nil && doc.Values == nil {
 		return PlanDocument{}, fmt.Errorf("%w: JSON document lacks resource_changes, planned_values, and values", errIncompletePlan)
+	}
+	for i, rc := range doc.ResourceChanges {
+		if strings.TrimSpace(rc.Address) == "" && (strings.TrimSpace(rc.Type) == "" || strings.TrimSpace(rc.Name) == "") {
+			return PlanDocument{}, fmt.Errorf("%w: resource_changes[%d] missing address/type", errIncompletePlan, i)
+		}
+		if strings.TrimSpace(rc.Type) == "" {
+			return PlanDocument{}, fmt.Errorf("%w: resource_changes[%d] missing resource type", errIncompletePlan, i)
+		}
+		if rc.Change == nil {
+			return PlanDocument{}, fmt.Errorf("%w: resource_changes[%d] (%s) missing change object", errIncompletePlan, i, rc.Address)
+		}
+		if rc.Change.Actions == nil && rc.Change.Before == nil && rc.Change.After == nil && rc.Change.AfterUnknown == nil {
+			return PlanDocument{}, fmt.Errorf("%w: resource_changes[%d] (%s) has empty change object", errIncompletePlan, i, rc.Address)
+		}
 	}
 	return doc, nil
 }

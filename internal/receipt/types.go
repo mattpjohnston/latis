@@ -156,6 +156,7 @@ type ProofConfig struct {
 	TofuBasePlanPath    string   `json:"tofu_base_plan_path,omitempty"`
 	TofuObligationID    string   `json:"tofu_obligation_id,omitempty"`
 	TofuExternal        bool     `json:"tofu_external,omitempty"`
+	TofuBinaryExec      bool     `json:"tofu_binary_exec,omitempty"`
 }
 
 // Receipt is the canonical, content-addressed verification artifact emitted by Latis.
@@ -448,6 +449,9 @@ func (p *ProofConfig) validateInvariants() error {
 	}
 	if p.TofuExternal && p.TofuPlanPath == "" {
 		return errors.New("tofu_external requires tofu_plan_path")
+	}
+	if p.TofuBinaryExec && p.TofuPlanPath == "" {
+		return errors.New("tofu_binary_exec requires tofu_plan_path")
 	}
 	if p.TofuBasePlanPath != "" && p.TofuPlanPath == "" {
 		return errors.New("tofu_base_plan_path requires tofu_plan_path")

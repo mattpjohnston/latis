@@ -98,11 +98,13 @@ func EvaluateGitRange(ctx context.Context, opts RangeOptions) Result {
 	}
 	baseSHA, baseErr := gitutil.ResolveCommitRef(ctx, repoRoot, opts.BaseSHA)
 	if baseErr != nil {
+		res.IOError = true
 		return finalizeResult(res, start, cmpOpts, model.OutcomeUnknown, model.ReasonIncompleteInputs, "failed to resolve base git revision", baseErr.Error(), false, nil)
 	}
 	res.BaseSHA = baseSHA
 	headSHA, headErr := gitutil.ResolveCommitRef(ctx, repoRoot, opts.HeadSHA)
 	if headErr != nil {
+		res.IOError = true
 		return finalizeResult(res, start, cmpOpts, model.OutcomeFailed, model.ReasonIncompleteInputs, "failed to resolve head git revision", headErr.Error(), false, nil)
 	}
 	res.HeadSHA = headSHA
@@ -113,9 +115,11 @@ func EvaluateGitRange(ctx context.Context, opts RangeOptions) Result {
 		if errors.Is(headReadErr, gitutil.ErrTooLarge) {
 			return finalizeResult(res, start, cmpOpts, model.OutcomeUnknown, model.ReasonSolverBudgetExhausted, fmt.Sprintf("head plan %s exceeds max size of %d bytes", cleanRel, MaxPlanBytes), "", false, nil)
 		}
+		res.IOError = true
 		return finalizeResult(res, start, cmpOpts, model.OutcomeFailed, model.ReasonIncompleteInputs, fmt.Sprintf("read head plan %s failed", cleanRel), headReadErr.Error(), false, nil)
 	}
 	if headIsLink {
+		res.IOError = true
 		return finalizeResult(res, start, cmpOpts, model.OutcomeFailed, model.ReasonIncompleteInputs, fmt.Sprintf("head plan %s must not be a symlink", cleanRel), "symlink rejected", false, nil)
 	}
 
@@ -126,6 +130,7 @@ func EvaluateGitRange(ctx context.Context, opts RangeOptions) Result {
 			return finalizeResult(res, start, cmpOpts, model.OutcomeUnknown, model.ReasonSolverBudgetExhausted, fmt.Sprintf("base plan %s exceeds max size of %d bytes", cleanRel, MaxPlanBytes), "", false, nil)
 		}
 		if !errors.Is(baseReadErr, gitutil.ErrNotFound) {
+			res.IOError = true
 			return finalizeResult(res, start, cmpOpts, model.OutcomeUnknown, model.ReasonIncompleteInputs, fmt.Sprintf("read base plan %s failed", cleanRel), baseReadErr.Error(), false, nil)
 		}
 		// New plan added at head: evaluate it as a single rendered plan.
@@ -138,6 +143,7 @@ func EvaluateGitRange(ctx context.Context, opts RangeOptions) Result {
 		return r
 	}
 	if baseIsLink {
+		res.IOError = true
 		return finalizeResult(res, start, cmpOpts, model.OutcomeUnknown, model.ReasonIncompleteInputs, fmt.Sprintf("base plan %s must not be a symlink", cleanRel), "symlink rejected", false, nil)
 	}
 

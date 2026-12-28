@@ -792,3 +792,104 @@ func TestCompareTofuR1Regressions(t *testing.T) {
 		}
 	})
 }
+
+func TestCompareTofuR2Regressions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("azure_wildcard_protocol_still_checks_ports", func(t *testing.T) {
+		t.Parallel()
+		plan := makeSinglePlan(makeResourceChange(
+			"azurerm_network_security_rule.star", "azurerm_network_security_rule", []string{"update"},
+			map[string]any{"direction": "Inbound", "access": "Allow", "protocol": "*", "source_address_prefix": "10.0.0.0/8", "destination_port_range": "443"},
+			map[string]any{"direction": "Inbound", "access": "Allow", "protocol": "*", "source_address_prefix": "10.0.0.0/8", "destination_port_range": "8443"},
+			nil,
+		))
+		res := tofudiff.ComparePlanBytes(mustPlanJSON(t, plan), tofudiff.Options{})
+		if res.Outcome != model.OutcomeDisproven || res.Counterexample == nil || res.Counterexample.Input["port"] != 8443 {
+			t.Fatalf("expected Azure * protocol port 443->8443 disproven with port 8443, got %+v", res)
+		}
+	})
+
+	t.Run("empty_resource_change_and_complete_false_rejected", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name string
+			raw  string
+		}{
+			{"empty_rc", `{"format_version":"1.2","resource_changes":[{}]}`},
+			{"missing_change", `{"format_version":"1.2","resource_changes":[{"address":"terraform_data.x","type":"terraform_data"}]}`},
+			{"complete_false", `{"format_version":"1.2","complete":false,"resource_changes":[]}`},
+		} {
+			res := tofudiff.ComparePlanBytes([]byte(tc.raw), tofudiff.Options{})
+			if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonIncompleteInputs || res.Obligation.Coverage.CompleteForScope {
+				t.Fatalf("%s: expected unknown/incomplete_inputs/incomplete, got %+v", tc.name, res)
+			}
+		}
+	})
+
+	t.Run("aws_lb_and_azure_asg_fail_closed_unknown", func(t *testing.T) {
+		t.Parallel()
+		lb := makeSinglePlan(makeResourceChange(
+			"aws_lb.edge", "aws_lb", []string{"update"},
+			map[string]any{"internal": true},
+			map[string]any{"internal": false},
+			nil,
+		))
+		r1 := tofudiff.ComparePlanBytes(mustPlanJSON(t, lb), tofudiff.Options{})
+		if r1.Outcome != model.OutcomeUnknown || r1.ReasonCode != model.ReasonUnsupportedSemantics {
+			t.Fatalf("expected aws_lb internal flip to yield unknown/unsupported_semantics, got %+v", r1)
+		}
+
+		asg := makeSinglePlan(makeResourceChange(
+			"azurerm_network_security_rule.asg", "azurerm_network_security_rule", []string{"update"},
+			map[string]any{"direction": "Inbound", "access": "Allow", "protocol": "Tcp", "destination_application_security_group_ids": []any{"/asg/app"}, "destination_port_range": "443"},
+			map[string]any{"direction": "Inbound", "access": "Allow", "protocol": "Tcp", "destination_application_security_group_ids": []any{"/asg/app"}, "destination_port_range": "80-443"},
+			nil,
+		))
+		r2 := tofudiff.ComparePlanBytes(mustPlanJSON(t, asg), tofudiff.Options{})
+		if r2.Outcome != model.OutcomeUnknown || r2.ReasonCode != model.ReasonUnsupportedSemantics {
+			t.Fatalf("expected Azure ASG-scoped rule widening to yield unknown/unsupported_semantics, got %+v", r2)
+		}
+	})
+
+	t.Run("elb_fs_2018_06_re_enables_legacy_tls_disproven", func(t *testing.T) {
+		t.Parallel()
+		plan := makeSinglePlan(makeResourceChange(
+			"aws_lb_listener.https", "aws_lb_listener", []string{"update"},
+			map[string]any{"ssl_policy": "ELBSecurityPolicy-TLS-1-2-2017-01"},
+			map[string]any{"ssl_policy": "ELBSecurityPolicy-FS-2018-06"},
+			nil,
+		))
+		res := tofudiff.ComparePlanBytes(mustPlanJSON(t, plan), tofudiff.Options{})
+		if res.Outcome != model.OutcomeDisproven || res.ReasonCode != model.ReasonCounterexampleFound {
+			t.Fatalf("expected TLS-1-2-2017-01 -> FS-2018-06 disproven, got %+v", res)
+		}
+	})
+
+	t.Run("s3_acl_per_side_unknown_handling", func(t *testing.T) {
+		t.Parallel()
+		// Base is known public (acl=public-read); head acl is unknown while ACP has AllUsers -> must NOT claim private -> AllUsers.
+		basePub := makeSinglePlan(makeResourceChange(
+			"aws_s3_bucket_acl.b1", "aws_s3_bucket_acl", []string{"update"},
+			map[string]any{"acl": "public-read"},
+			map[string]any{"access_control_policy": []any{map[string]any{"grant": []any{map[string]any{"grantee": []any{map[string]any{"uri": "http://acs.amazonaws.com/groups/global/AllUsers"}}}}}}},
+			map[string]any{"acl": true},
+		))
+		r1 := tofudiff.ComparePlanBytes(mustPlanJSON(t, basePub), tofudiff.Options{})
+		if r1.Outcome != model.OutcomeUnknown || r1.Counterexample != nil {
+			t.Fatalf("expected known public base ACL with unknown head ACL to yield unknown/nil CE, got %+v", r1)
+		}
+
+		// Base is known private; head acl becomes public-read while head ACP is unknown -> MUST still be disproven.
+		headPub := makeSinglePlan(makeResourceChange(
+			"aws_s3_bucket_acl.b2", "aws_s3_bucket_acl", []string{"update"},
+			map[string]any{"acl": "private"},
+			map[string]any{"acl": "public-read"},
+			map[string]any{"access_control_policy": true},
+		))
+		r2 := tofudiff.ComparePlanBytes(mustPlanJSON(t, headPub), tofudiff.Options{})
+		if r2.Outcome != model.OutcomeDisproven || r2.Counterexample == nil {
+			t.Fatalf("expected known private -> public-read with unknown head ACP to be disproven, got %+v", r2)
+		}
+	})
+}

@@ -396,6 +396,9 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 	if proofCfg != nil && proofCfg.SSHDSemanticDiff {
 		proofCfg.SSHDConfigs = extractSSHDSemanticDiffConfigs(checks)
 	}
+	if proofCfg != nil && proofCfg.TofuPlanPath != "" && !proofCfg.TofuExternal {
+		proofCfg.TofuBinaryExec = extractTofuBinaryExec(checks)
+	}
 
 	var chalRes *ChallengerResult
 	if !opts.NoExec && allPassed && challengerRunner != nil {
@@ -1262,4 +1265,13 @@ func extractSSHDSemanticDiffConfigs(checks []CheckResult) []string {
 		}
 	}
 	return sortedUniqueStrings(configs)
+}
+
+func extractTofuBinaryExec(checks []CheckResult) bool {
+	for _, chk := range checks {
+		if chk.Name == "tofu-diff" && chk.EvidenceMethod == model.MethodWorkingDirCommand {
+			return true
+		}
+	}
+	return false
 }

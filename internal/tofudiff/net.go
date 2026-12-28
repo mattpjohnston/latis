@@ -13,14 +13,16 @@ import (
 
 // IngressRule represents a normalized network ingress allow rule over protocol,
 // inclusive port range (or ICMP type/code when IsICMP is true), and masked IP prefix.
+// IgnorePorts is true only for providers/protocols where ports do not apply (e.g. AWS -1).
 type IngressRule struct {
-	Protocol string
-	FromPort int
-	ToPort   int
-	IsICMP   bool
-	ICMPType int
-	ICMPCode int
-	Prefix   netip.Prefix
+	Protocol    string
+	IgnorePorts bool
+	FromPort    int
+	ToPort      int
+	IsICMP      bool
+	ICMPType    int
+	ICMPCode    int
+	Prefix      netip.Prefix
 }
 
 // AllowsIngress evaluates whether rules permit traffic matching (proto, port, ip).
@@ -32,12 +34,16 @@ func AllowsIngress(rules []IngressRule, proto string, port int, ip netip.Addr) b
 		if r.Protocol != "all" && r.Protocol != normProto {
 			continue
 		}
-		if r.IsICMP && r.Protocol != "all" {
+		switch {
+		case r.IgnorePorts:
+		case r.IsICMP:
 			if r.ICMPType != -1 && r.ICMPType != port {
 				continue
 			}
-		} else if !r.IsICMP && (port < r.FromPort || port > r.ToPort) {
-			continue
+		default:
+			if port < r.FromPort || port > r.ToPort {
+				continue
+			}
 		}
 		if r.Prefix.Contains(ip) {
 			return true
@@ -147,8 +153,8 @@ func findIngressWidening(base, head []IngressRule) (IngressRule, netip.Prefix, i
 				for _, cVal := range codes {
 					var prefixes []netip.Prefix
 					for _, br := range matching {
-						if br.Protocol == "all" ||
-							((br.ICMPType == -1 || br.ICMPType == tVal) && (br.ICMPCode == -1 || br.ICMPCode == cVal)) {
+						if br.IgnorePorts ||
+							(br.IsICMP && (br.ICMPType == -1 || br.ICMPType == tVal) && (br.ICMPCode == -1 || br.ICMPCode == cVal)) {
 							prefixes = append(prefixes, br.Prefix)
 						}
 					}
@@ -164,7 +170,10 @@ func findIngressWidening(base, head []IngressRule) (IngressRule, netip.Prefix, i
 		}
 		pts := []int{hr.FromPort, hr.ToPort + 1}
 		for _, br := range matching {
-			if br.IsICMP && br.Protocol != "all" {
+			if br.IsICMP && !br.IgnorePorts {
+				continue
+			}
+			if br.IgnorePorts {
 				continue
 			}
 			if br.ToPort < hr.FromPort || br.FromPort > hr.ToPort {
@@ -182,7 +191,7 @@ func findIngressWidening(base, head []IngressRule) (IngressRule, netip.Prefix, i
 			}
 			var prefixes []netip.Prefix
 			for _, br := range matching {
-				if br.Protocol == "all" || (!br.IsICMP && br.FromPort <= pLo && br.ToPort >= pHi) {
+				if br.IgnorePorts || (!br.IsICMP && br.FromPort <= pLo && br.ToPort >= pHi) {
 					prefixes = append(prefixes, br.Prefix)
 				}
 			}
@@ -307,10 +316,11 @@ func parseAWSSGIngressBlock(_ string, blk map[string]any) parsedNetRules {
 			continue
 		}
 		rule := IngressRule{
-			Protocol: proto,
-			FromPort: fromPort,
-			ToPort:   toPort,
-			Prefix:   p.Masked(),
+			Protocol:    proto,
+			IgnorePorts: proto == "all",
+			FromPort:    fromPort,
+			ToPort:      toPort,
+			Prefix:      p.Masked(),
 		}
 		if isICMP {
 			rule.IsICMP = true
@@ -353,10 +363,11 @@ func parseAWSVPCSecurityGroupIngressRule(_ string, obj map[string]any) parsedNet
 				continue
 			}
 			rule := IngressRule{
-				Protocol: proto,
-				FromPort: fromPort,
-				ToPort:   toPort,
-				Prefix:   p.Masked(),
+				Protocol:    proto,
+				IgnorePorts: proto == "all",
+				FromPort:    fromPort,
+				ToPort:      toPort,
+				Prefix:      p.Masked(),
 			}
 			if isICMP {
 				rule.IsICMP = true
@@ -460,7 +471,7 @@ func parseGoogleComputeFirewall(_ string, obj map[string]any) parsedNetRules {
 			}
 			for _, pr := range portRanges {
 				for _, pfx := range prefixes {
-					rule := IngressRule{Protocol: proto, FromPort: pr[0], ToPort: pr[1], Prefix: pfx}
+					rule := IngressRule{Protocol: proto, IgnorePorts: proto == "all", FromPort: pr[0], ToPort: pr[1], Prefix: pfx}
 					if isDeny {
 						out.deny = append(out.deny, rule)
 					} else {
@@ -513,6 +524,13 @@ func parseAzureNSGRule(_ string, obj map[string]any) parsedNetRules {
 			continue
 		}
 		prefixes = append(prefixes, p.Masked())
+	}
+
+	if sasgs, ok := asStringSlice(obj["source_application_security_group_ids"]); ok && len(sasgs) > 0 {
+		out.unmodeled = append(out.unmodeled, "nsg_asg_scoped")
+	}
+	if dasgs, ok := asStringSlice(obj["destination_application_security_group_ids"]); ok && len(dasgs) > 0 {
+		out.unmodeled = append(out.unmodeled, "nsg_asg_scoped")
 	}
 
 	var rawPorts []string

@@ -380,4 +380,7 @@ func TestCLIProofTofuDiffAndVerifyStepReplay(t *testing.T) {
 		!strings.Contains(verRes.stdout, "Replay:             matched") {
 		t.Fatalf("expected Change accepted: yes and Replay: matched, got:\n%s", verRes.stdout)
 	}
+
+	// Git-mode missing plan path exits 2 (IO/git read error).
+	assertExitCode(t, runLatis(t, tmp, "proof", "tofu-diff", "--repo", repo, "--base", "main", "--head", "fix-tofu", "--plan", "infra/does-not-exist.json"), 2)
 }
