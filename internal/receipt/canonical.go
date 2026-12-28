@@ -508,7 +508,7 @@ func ReadConfinedFile(rootDir, relPath string, maxBytes int64) ([]byte, error) {
 	if maxBytes <= 0 {
 		return nil, fmt.Errorf("maxBytes must be positive, got %d", maxBytes)
 	}
-	cleanRel, err := validateConfinedRelPath(relPath)
+	cleanRel, err := ValidateConfinedRelPath(relPath)
 	if err != nil {
 		return nil, err
 	}
@@ -612,7 +612,10 @@ func isASCIIAlpha(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
-func validateConfinedRelPath(relPath string) (string, error) {
+// ValidateConfinedRelPath normalizes and validates a non-empty slash-relative path
+// rejecting whitespace padding, NUL bytes, backslashes, drive prefixes, absolute paths,
+// and parent traversal segments.
+func ValidateConfinedRelPath(relPath string) (string, error) {
 	trimmed := strings.TrimSpace(relPath)
 	if trimmed == "" {
 		return "", errors.New("confined relative path must not be empty")

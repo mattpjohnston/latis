@@ -18,6 +18,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/lrat"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/quintgate"
 	"github.com/mattpjohnston/latis/internal/receipt"
 	"github.com/mattpjohnston/latis/internal/smtcert"
 	"github.com/mattpjohnston/latis/internal/sshdiff"
@@ -29,6 +30,7 @@ func printProofUsage(w io.Writer) {
   latis proof lrat --cnf <file> --proof <file> [--obligation-id <id>] [--max-steps <n>] [--receipt-obligation <out.json>] [--json]
   latis proof smt-cert --problem <file> --proof <file> [--format auto|alethe|cpc] [--base <ref>] [--head <ref>] [--repo <dir>] [--obligation-id <id>] [--no-exec] [--receipt-obligation <out.json>] [--json]
   latis proof lean [path] [--base <ref>] [--head <ref>] [--repo <dir>] [--axioms <csv>] [--obligation-id <id>] [--no-exec] [--json]
+  latis proof quint [path] [--base <ref>] [--head <ref>] [--repo <dir>] [--invariants <csv>] [--max-steps <n>] [--inductive-invariant <name>] [--obligation-id <id>] [--no-exec] [--json]
   latis proof sshd-diff [repo] --config <rel-path> [--base <ref>] [--head <ref>] [--policy <name>] [--strict-alg-subset] [--match-context <ctx>] [--obligation-id <id>] [--json]
   latis proof tofu-diff [--plan <file> | --base-plan <file> --head-plan <file>] [--repo <dir>] [--base <ref>] [--head <ref>] [--obligation-id <id>] [--no-exec] [--json]`)
 }
@@ -36,7 +38,7 @@ func printProofUsage(w io.Writer) {
 func runProof(ctx context.Context, args []string) (int, error) {
 	if len(args) == 0 {
 		printProofUsage(os.Stderr)
-		return 2, errors.New("proof subcommand is required (valid: lrat, lean, sshd-diff, tofu-diff, smt-cert)")
+		return 2, errors.New("proof subcommand is required (valid: lrat, lean, sshd-diff, tofu-diff, smt-cert, quint)")
 	}
 	switch args[0] {
 	case "-h", "--help", "help":
@@ -48,12 +50,14 @@ func runProof(ctx context.Context, args []string) (int, error) {
 		return runProofSMTCert(ctx, args[1:])
 	case "lean":
 		return runProofLean(ctx, args[1:])
+	case "quint":
+		return runProofQuint(ctx, args[1:])
 	case "sshd-diff":
 		return runProofSSHDDiff(ctx, args[1:])
 	case "tofu-diff":
 		return runProofTofuDiff(ctx, args[1:])
 	default:
-		return 2, fmt.Errorf("unknown proof subcommand %q (valid: lrat, lean, sshd-diff, tofu-diff, smt-cert)", args[0])
+		return 2, fmt.Errorf("unknown proof subcommand %q (valid: lrat, lean, sshd-diff, tofu-diff, smt-cert, quint)", args[0])
 	}
 }
 
@@ -819,6 +823,180 @@ func runProofLean(ctx context.Context, args []string) (int, error) {
 		writeJSON(res)
 	} else {
 		fmt.Print(lean4.RenderText(res))
+	}
+	return proofExitCode(res.Outcome), nil
+}
+
+func runProofQuint(ctx context.Context, args []string) (int, error) {
+	fs := newFlagSet("proof quint", "latis proof quint [path] [--base <ref>] [--head <ref>] [--repo <dir>] [--invariants <csv>] [--max-steps <n>] [--inductive-invariant <name>] [--obligation-id <id>] [--no-exec] [--json]")
+	baseRef := fs.String("base", "", "optional base git ref for Quint spec anti-drift")
+	headRef := fs.String("head", "", "optional head git ref for Quint spec anti-drift (default: HEAD when git anti-drift is enabled)")
+	repoDir := fs.String("repo", "", "optional git repository root for Quint spec anti-drift")
+	invariantsCSV := fs.String("invariants", "", "optional comma-separated Quint invariant names to guard and verify")
+	maxSteps := fs.Int("max-steps", 0, "optional maximum trace steps passed to quint verify (0 uses quint default)")
+	inductiveInv := fs.String("inductive-invariant", "", "optional Quint inductive invariant name passed to quint verify")
+	obligationID := fs.String("obligation-id", "", "optional obligation ID (default: "+quintgate.DefaultObligationID+")")
+	noExec := fs.Bool("no-exec", false, "skip quint typecheck and verify (still runs static anti-drift and vacuity checks)")
+	jsonOut := fs.Bool("json", false, "print structured JSON result to stdout")
+
+	pos, posExplicit, err := parseSingleOptionalPositional(fs, args, "quint")
+	if err != nil {
+		return 2, err
+	}
+	if *baseRef != "" && strings.TrimSpace(*baseRef) == "" {
+		return 2, errors.New("invalid --base: must not be whitespace-only")
+	}
+	if *headRef != "" && strings.TrimSpace(*headRef) == "" {
+		return 2, errors.New("invalid --head: must not be whitespace-only")
+	}
+	if *repoDir != "" && strings.TrimSpace(*repoDir) == "" {
+		return 2, errors.New("invalid --repo: must not be whitespace-only")
+	}
+	if *maxSteps < 0 {
+		return 2, fmt.Errorf("invalid --max-steps %d (must be >= 0)", *maxSteps)
+	}
+	if *inductiveInv != "" && strings.TrimSpace(*inductiveInv) == "" {
+		return 2, errors.New("invalid --inductive-invariant: must not be whitespace-only")
+	}
+	if *obligationID != "" && strings.TrimSpace(*obligationID) == "" {
+		return 2, errors.New("invalid --obligation-id: must not be whitespace-only")
+	}
+
+	invariantsExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "invariants" {
+			invariantsExplicit = true
+		}
+	})
+	var invariants []string
+	if invariantsExplicit {
+		var invErr error
+		invariants, invErr = parseCommaListStrict("--invariants", *invariantsCSV)
+		if invErr != nil {
+			return 2, invErr
+		}
+		for _, inv := range invariants {
+			if nameErr := quintgate.ValidateInvariantName(inv); nameErr != nil {
+				return 2, fmt.Errorf("invalid --invariants: %w", nameErr)
+			}
+		}
+	}
+	if *inductiveInv != "" {
+		if nameErr := quintgate.ValidateInvariantName(*inductiveInv); nameErr != nil {
+			return 2, fmt.Errorf("invalid --inductive-invariant: %w", nameErr)
+		}
+	}
+
+	opts := quintgate.Options{
+		Invariants:         invariants,
+		MaxSteps:           *maxSteps,
+		InductiveInvariant: strings.TrimSpace(*inductiveInv),
+		NoExec:             *noExec,
+		ObligationID:       strings.TrimSpace(*obligationID),
+		LatisVersion:       version,
+	}
+
+	gitMode := *baseRef != "" || *headRef != "" || *repoDir != ""
+	if !gitMode {
+		target := "."
+		if posExplicit {
+			target = pos
+		}
+		absTarget, absErr := filepath.Abs(target)
+		if absErr != nil {
+			return 2, fmt.Errorf("resolve quint spec path %q: %w", target, absErr)
+		}
+		info, statErr := os.Stat(absTarget)
+		if statErr != nil || !info.IsDir() {
+			return 2, fmt.Errorf("quint spec path %q must be an existing directory", target)
+		}
+		opts.ProjectDir = absTarget
+	} else {
+		var absRepo, relDir string
+		if *repoDir != "" {
+			var absErr error
+			absRepo, absErr = filepath.Abs(*repoDir)
+			if absErr != nil {
+				return 2, fmt.Errorf("resolve --repo %q: %w", *repoDir, absErr)
+			}
+			info, statErr := os.Stat(absRepo)
+			if statErr != nil || !info.IsDir() {
+				return 2, fmt.Errorf("--repo path %q must be an existing directory", *repoDir)
+			}
+			if posExplicit && strings.TrimSpace(pos) != "." {
+				absPos, posAbsErr := filepath.Abs(pos)
+				if posAbsErr != nil {
+					return 2, fmt.Errorf("resolve quint path %q: %w", pos, posAbsErr)
+				}
+				if rel, ok := resolveRelInsideRepo(absRepo, absPos); ok {
+					relDir = rel
+				} else if !filepath.IsAbs(pos) {
+					joined := filepath.Join(absRepo, filepath.FromSlash(pos))
+					rel, ok := resolveRelInsideRepo(absRepo, joined)
+					if !ok {
+						return 2, fmt.Errorf("quint path %q escapes repository %q", pos, absRepo)
+					}
+					relDir = rel
+				} else {
+					return 2, fmt.Errorf("quint path %q is outside repository %q", pos, absRepo)
+				}
+			}
+		} else {
+			target := "."
+			if posExplicit {
+				target = pos
+			}
+			absTarget, absErr := filepath.Abs(target)
+			if absErr != nil {
+				return 2, fmt.Errorf("resolve quint spec path %q: %w", target, absErr)
+			}
+			info, statErr := os.Stat(absTarget)
+			if statErr != nil || !info.IsDir() {
+				return 2, fmt.Errorf("quint spec path %q must be an existing directory", target)
+			}
+			var topErr error
+			absRepo, topErr = gitTopLevelDir(ctx, absTarget)
+			if topErr != nil {
+				return 2, topErr
+			}
+			rel, ok := resolveRelInsideRepo(absRepo, absTarget)
+			if !ok {
+				return 2, fmt.Errorf("quint path %q is outside git repository %q", target, absRepo)
+			}
+			relDir = rel
+		}
+
+		base := strings.TrimSpace(*baseRef)
+		if base == "" {
+			base = "main"
+		}
+		head := strings.TrimSpace(*headRef)
+		if head == "" {
+			head = "HEAD"
+		}
+		baseSHA, baseErr := resolveProofGitCommit(ctx, absRepo, "--base", base)
+		if baseErr != nil {
+			return 2, baseErr
+		}
+		headSHA, headErr := resolveProofGitCommit(ctx, absRepo, "--head", head)
+		if headErr != nil {
+			return 2, headErr
+		}
+
+		opts.RepoRoot = absRepo
+		opts.RelDir = relDir
+		opts.BaseSHA = baseSHA
+		opts.HeadSHA = headSHA
+	}
+
+	res := quintgate.VerifyProject(ctx, opts)
+	if *jsonOut {
+		writeJSON(res)
+	} else {
+		fmt.Print(quintgate.RenderText(res))
+	}
+	if res.Outcome == model.OutcomeError {
+		return 2, nil
 	}
 	return proofExitCode(res.Outcome), nil
 }

@@ -121,7 +121,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 			DriftViolations: drift,
 			AxiomViolations: axiomViolations,
 			Counterexample:  ce,
-			BuildOutput:     truncateBuildOutput(buildOut),
+			BuildOutput:     model.TruncateUTF8(buildOut, MaxBuildOutputBytes, "\n... (output truncated)"),
 			ElapsedMS:       float64(time.Since(start).Microseconds()) / 1000.0,
 			Obligation:      ob,
 		}
@@ -407,8 +407,8 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 	return finalize(
 		model.OutcomeProven, model.ReasonNone,
 		fmt.Sprintf("lake build and #print axioms verified %s across %s",
-			formatLeanCount(publicCount, "theorem", "theorems"),
-			formatLeanCount(len(headProj.files), "file", "files")),
+			model.FormatCount(publicCount, "theorem", "theorems"),
+			model.FormatCount(len(headProj.files), "file", "files")),
 		headProj.toolchain, len(headProj.files), publicCount, nil, nil, nil, buildOut, true, nil,
 		computeEvidenceDigest(headProj, approvedAxioms, parsedAxioms),
 	)
@@ -927,18 +927,6 @@ func joinNonEmpty(parts ...string) string {
 		}
 	}
 	return strings.Join(nonEmpty, "\n")
-}
-
-func truncateBuildOutput(raw string) string {
-	if len(raw) <= MaxBuildOutputBytes {
-		return raw
-	}
-	// Trim cleanly on a UTF-8 rune boundary.
-	cut := MaxBuildOutputBytes
-	for cut > 0 && !utf8.RuneStart(raw[cut]) {
-		cut--
-	}
-	return raw[:cut] + "\n... (output truncated)"
 }
 
 func computeEvidenceDigest(proj loadedProject, approvedAxioms []string, parsedAxioms map[string][]string) string {

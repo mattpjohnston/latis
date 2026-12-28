@@ -19,6 +19,7 @@ go test ./internal/agentpolicy -run='^$' -fuzz='^FuzzAgentPolicyDiff$' -fuzztime
 go test ./internal/lrat -run='^$' -fuzz='^FuzzVerifyLRAT$' -fuzztime="$FUZZTIME"
 go test ./internal/smtcert -run='^$' -fuzz='^FuzzInspectSMTCert$' -fuzztime="$FUZZTIME"
 go test ./internal/lean4 -run='^$' -fuzz='^FuzzParseLeanSignaturesAndAxioms$' -fuzztime="$FUZZTIME"
+go test ./internal/quintgate -run='^$' -fuzz='^FuzzParseQuintSpec$' -fuzztime="$FUZZTIME"
 go test ./internal/sshdiff -run='^$' -fuzz='^FuzzCompareSSHDEffective$' -fuzztime="$FUZZTIME"
 go test ./internal/tofudiff -run='^$' -fuzz='^FuzzCompareTofuPlan$' -fuzztime="$FUZZTIME"
 echo "==> PASS: all fuzz targets clean"

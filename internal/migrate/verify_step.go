@@ -29,39 +29,43 @@ const adHocStepID = "verify-step"
 
 // VerifyStepOptions configures standalone verification of an independently authored change.
 type VerifyStepOptions struct {
-	RepoRoot             string
-	Policy               policy.Policy
-	PlanPath             string
-	LoadedPlan           *plan.Plan // optional pre-decoded plan; avoids re-reading PlanPath (e.g. /dev/stdin)
-	StepID               string
-	BaseRef              string
-	HeadRef              string
-	Targets              []string
-	Rules                []model.RuleID
-	NoExec               bool
-	Challenger           string
-	ChallengerCmd        string
-	ChallengerModel      string
-	AgentTimeout         time.Duration
-	RequiredManifestPath string
-	ReceiptPath          string
-	LatisVersion         string
-	EvalNow              time.Time
-	LRATCNFPath          string
-	LRATProofPath        string
-	LRATObligationID     string
-	SMTProblemPath       string
-	SMTProofPath         string
-	SMTFormat            string
-	SMTObligationID      string
-	LeanDir              string
-	LeanApprovedAxioms   []string
-	SSHDSemanticDiff     bool
-	SSHDMatchContext     string
-	SSHDStrictAlgSubset  bool
-	TofuPlanPath         string
-	TofuBasePlanPath     string
-	TofuObligationID     string
+	RepoRoot                string
+	Policy                  policy.Policy
+	PlanPath                string
+	LoadedPlan              *plan.Plan // optional pre-decoded plan; avoids re-reading PlanPath (e.g. /dev/stdin)
+	StepID                  string
+	BaseRef                 string
+	HeadRef                 string
+	Targets                 []string
+	Rules                   []model.RuleID
+	NoExec                  bool
+	Challenger              string
+	ChallengerCmd           string
+	ChallengerModel         string
+	AgentTimeout            time.Duration
+	RequiredManifestPath    string
+	ReceiptPath             string
+	LatisVersion            string
+	EvalNow                 time.Time
+	LRATCNFPath             string
+	LRATProofPath           string
+	LRATObligationID        string
+	SMTProblemPath          string
+	SMTProofPath            string
+	SMTFormat               string
+	SMTObligationID         string
+	LeanDir                 string
+	LeanApprovedAxioms      []string
+	QuintDir                string
+	QuintInvariants         []string
+	QuintMaxSteps           int
+	QuintInductiveInvariant string
+	SSHDSemanticDiff        bool
+	SSHDMatchContext        string
+	SSHDStrictAlgSubset     bool
+	TofuPlanPath            string
+	TofuBasePlanPath        string
+	TofuObligationID        string
 
 	// Optional dependency hooks for hermetic testing. Nil uses standard OS defaults.
 	ChallengerRunner AgentRunner
@@ -912,6 +916,12 @@ func verifyStepRetryCommand(opts VerifyStepOptions, hasStep bool) string {
 	add("--smt-obligation-id", opts.SMTObligationID)
 	add("--lean-dir", opts.LeanDir)
 	add("--lean-axioms", strings.Join(opts.LeanApprovedAxioms, ","))
+	add("--quint-dir", opts.QuintDir)
+	add("--quint-invariants", strings.Join(opts.QuintInvariants, ","))
+	if opts.QuintMaxSteps > 0 {
+		add("--quint-max-steps", strconv.Itoa(opts.QuintMaxSteps))
+	}
+	add("--quint-inductive-invariant", opts.QuintInductiveInvariant)
 	if opts.SSHDSemanticDiff {
 		args = append(args, "--sshd-semantic-diff")
 	}
@@ -1128,6 +1138,15 @@ func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, 
 	if opts.LeanDir != "" && strings.TrimSpace(opts.LeanDir) == "" {
 		return nil, errors.New("invalid --lean-dir: must not be whitespace-only")
 	}
+	if opts.QuintDir != "" && strings.TrimSpace(opts.QuintDir) == "" {
+		return nil, errors.New("invalid --quint-dir: must not be whitespace-only")
+	}
+	if opts.QuintInductiveInvariant != "" && strings.TrimSpace(opts.QuintInductiveInvariant) == "" {
+		return nil, errors.New("invalid --quint-inductive-invariant: must not be whitespace-only")
+	}
+	if opts.QuintMaxSteps < 0 {
+		return nil, fmt.Errorf("invalid --quint-max-steps %d: must be >= 0", opts.QuintMaxSteps)
+	}
 	if opts.SSHDMatchContext != "" && strings.TrimSpace(opts.SSHDMatchContext) == "" {
 		return nil, errors.New("invalid --sshd-match-context: must not be whitespace-only")
 	}
@@ -1148,6 +1167,8 @@ func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, 
 		strings.ContainsRune(opts.SMTFormat, 0) ||
 		strings.ContainsRune(opts.SMTObligationID, 0) ||
 		strings.ContainsRune(opts.LeanDir, 0) ||
+		strings.ContainsRune(opts.QuintDir, 0) ||
+		strings.ContainsRune(opts.QuintInductiveInvariant, 0) ||
 		strings.ContainsRune(opts.SSHDMatchContext, 0) ||
 		strings.ContainsRune(opts.TofuPlanPath, 0) ||
 		strings.ContainsRune(opts.TofuBasePlanPath, 0) ||
@@ -1172,6 +1193,9 @@ func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, 
 	if len(opts.LeanApprovedAxioms) > 0 && opts.LeanDir == "" {
 		return nil, errors.New("--lean-axioms requires --lean-dir")
 	}
+	if (len(opts.QuintInvariants) > 0 || opts.QuintMaxSteps > 0 || opts.QuintInductiveInvariant != "") && opts.QuintDir == "" {
+		return nil, errors.New("--quint-invariants, --quint-max-steps, and --quint-inductive-invariant require --quint-dir")
+	}
 	if (opts.SSHDMatchContext != "" || opts.SSHDStrictAlgSubset) && !opts.SSHDSemanticDiff {
 		return nil, errors.New("--sshd-match-context and --sshd-strict-alg-subset require --sshd-semantic-diff")
 	}
@@ -1182,7 +1206,7 @@ func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, 
 		return nil, errors.New("--tofu-obligation-id requires --tofu-plan")
 	}
 
-	if opts.LRATCNFPath == "" && opts.SMTProblemPath == "" && opts.LeanDir == "" && !opts.SSHDSemanticDiff && opts.TofuPlanPath == "" {
+	if opts.LRATCNFPath == "" && opts.SMTProblemPath == "" && opts.LeanDir == "" && opts.QuintDir == "" && !opts.SSHDSemanticDiff && opts.TofuPlanPath == "" {
 		return nil, nil
 	}
 
@@ -1278,6 +1302,44 @@ func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, 
 				axioms = append(axioms, ax)
 			}
 			cfg.LeanApprovedAxioms = sortedUniqueStrings(axioms)
+		}
+	}
+
+	if opts.QuintDir != "" {
+		trimmed := strings.TrimSpace(opts.QuintDir)
+		if trimmed == "." {
+			cfg.QuintDir = "."
+		} else {
+			cleanDir, ok := cleanCommittedRepoRelPath(trimmed)
+			if !ok {
+				return nil, fmt.Errorf("invalid --quint-dir %q: must be '.' or a repository-relative path", opts.QuintDir)
+			}
+			cfg.QuintDir = cleanDir
+		}
+		if len(opts.QuintInvariants) > 0 {
+			var invs []string
+			for _, rawInv := range opts.QuintInvariants {
+				if strings.ContainsRune(rawInv, 0) {
+					return nil, errors.New("invalid --quint-invariants: contains NUL byte")
+				}
+				inv := strings.TrimSpace(rawInv)
+				if inv == "" {
+					return nil, errors.New("invalid --quint-invariants: must not contain empty invariant names")
+				}
+				if strings.IndexFunc(inv, unicode.IsSpace) >= 0 {
+					return nil, fmt.Errorf("invalid --quint-invariants: invariant name %q must not contain whitespace", rawInv)
+				}
+				invs = append(invs, inv)
+			}
+			cfg.QuintInvariants = sortedUniqueStrings(invs)
+		}
+		cfg.QuintMaxSteps = opts.QuintMaxSteps
+		if opts.QuintInductiveInvariant != "" {
+			ind := strings.TrimSpace(opts.QuintInductiveInvariant)
+			if strings.IndexFunc(ind, unicode.IsSpace) >= 0 {
+				return nil, fmt.Errorf("invalid --quint-inductive-invariant %q: must not contain whitespace", opts.QuintInductiveInvariant)
+			}
+			cfg.QuintInductiveInvariant = ind
 		}
 	}
 

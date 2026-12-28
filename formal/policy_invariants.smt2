@@ -3980,3 +3980,65 @@
 (echo "OBLIGATION:proof_9c_tofu_receipt_binding")
 (check-sat)
 (pop)
+
+; ---------------------------------------------------------------------------
+; Proof 9d: Quint receipt obligation binding soundness
+; ---------------------------------------------------------------------------
+; Models internal/receipt/verify.go:obligationMatchesBuiltinBinding for
+; quint.spec.verify and quint.spec.anti_drift obligations:
+;   - ProofConfig.QuintDir must be set (has_quint_dir),
+;   - engine must be "quint" (engine_is_quint),
+;   - scope must be "quint-spec/v1" (scope_is_quint),
+;   - evidence.kind must be solver_result (ev_is_solver_result), never
+;     checked_proof_certificate (ev_is_checked_cert).
+
+(define-fun quint_binding_ok
+  ((has_quint_dir Bool)
+   (engine_is_quint Bool)
+   (scope_is_quint Bool)
+   (ev_is_solver_result Bool)
+   (ev_is_checked_cert Bool)) Bool
+  (and has_quint_dir
+       engine_is_quint
+       scope_is_quint
+       ev_is_solver_result
+       (not ev_is_checked_cert)))
+
+(push)
+(declare-const c9d_has_dir Bool)
+(declare-const c9d_engine Bool)
+(declare-const c9d_scope Bool)
+(declare-const c9d_solver Bool)
+(declare-const c9d_cert Bool)
+(declare-const c9d_outcome ProofGateOutcome)
+(declare-const c9d_prov ReceiptProvenance)
+(declare-const c9d_complete Bool)
+(assert (quint_binding_ok c9d_has_dir c9d_engine c9d_scope c9d_solver c9d_cert))
+(assert (proof_cert_obligation_accepted c9d_outcome c9d_prov c9d_complete))
+(echo "OBLIGATION:ctx_9d_quint_binding_witness")
+(check-sat)
+(pop)
+
+(push)
+(declare-const p9d_has_dir Bool)
+(declare-const p9d_engine Bool)
+(declare-const p9d_scope Bool)
+(declare-const p9d_solver Bool)
+(declare-const p9d_cert Bool)
+(declare-const p9d_outcome ProofGateOutcome)
+(declare-const p9d_prov ReceiptProvenance)
+(declare-const p9d_complete Bool)
+(assert (not
+  (=> (and (quint_binding_ok p9d_has_dir p9d_engine p9d_scope p9d_solver p9d_cert)
+           (proof_cert_obligation_accepted p9d_outcome p9d_prov p9d_complete))
+      (and p9d_has_dir
+           p9d_engine
+           p9d_scope
+           p9d_solver
+           (not p9d_cert)
+           (= p9d_outcome pg_proven)
+           (= p9d_prov rp_verified)
+           p9d_complete))))
+(echo "OBLIGATION:proof_9d_quint_receipt_binding")
+(check-sat)
+(pop)

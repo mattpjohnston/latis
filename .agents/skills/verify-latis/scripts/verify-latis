@@ -357,11 +357,27 @@ def seed_fixtures(scratch: Path) -> dict[str, str]:
     ]:
         run_git(lean_repo, "checkout", "-b", name, base); write_tree(lean_repo, updates); run_git(lean_repo, "add", "."); run_git(lean_repo, "commit", "-m", msg)
     run_git(lean_repo, "checkout", "main")
+    quint_repo = fixtures / "quint-repo"
+    init_fixture_repo(
+        quint_repo,
+        {
+            "Spec.qnt": "module Spec {\n  var count: int\n  val safetyInv = count >= 0\n  action step = count' = count + 1\n}\n",
+        },
+        "initial quint spec baseline",
+    )
+    for name, base, updates, msg in [
+        ("quint/action-edit", "main", {"Spec.qnt": "module Spec {\n  var count: int\n  val safetyInv = count >= 0\n  action step = count' = count + 2\n}\n"}, "edit action body without changing invariant"),
+        ("quint/weaken-inv", "main", {"Spec.qnt": "module Spec {\n  var count: int\n  val safetyInv = count >= -1\n  action step = count' = count + 1\n}\n"}, "weaken quint invariant"),
+        ("quint/vacuous-true", "main", {"Spec.qnt": "module Spec {\n  var count: int\n  val safetyInv = count >= 0\n  val extraInv = (true)\n  action step = count' = count + 1\n}\n"}, "add newly introduced vacuous true invariant"),
+    ]:
+        run_git(quint_repo, "checkout", "-b", name, base); write_tree(quint_repo, updates); run_git(quint_repo, "add", "."); run_git(quint_repo, "commit", "-m", msg)
+    run_git(quint_repo, "checkout", "main")
     manifest = scratch / "fleet.json"
     manifest.write_text(json.dumps({"version": "1", "name": "verify-fleet", "policy": "nsa-hybrid-2026", "pack": "pqc", "base_branch": "main", "repos": [{"id": "repo-app", "path": str(repo_app), "base_branch": "main"}, {"id": "repo-edge", "path": str(repo_edge), "base_branch": "main"}]}, indent=2) + "\n", encoding="utf-8")
     return {
         "repo-app": str(repo_app), "repo-waiver": str(repo_waiver), "repo-edge": str(repo_edge),
-        "repo-proof": str(repo_proof), "lean-repo": str(lean_repo), "proof-fixtures": str(proof_fixtures),
+        "repo-proof": str(repo_proof), "lean-repo": str(lean_repo), "quint-repo": str(quint_repo),
+        "proof-fixtures": str(proof_fixtures),
         "tofu-fixtures": str(tofu_fixtures), "configs": str(configs), "fleet_manifest": str(manifest),
     }
 
@@ -414,7 +430,8 @@ def substitute_token(raw: str, state: dict[str, Any]) -> str:
         "{run_dir}": state["run_dir"], "{scratch}": str(Path(state["run_dir"]) / "scratch"),
         "{repo-app}": state["fixtures"]["repo-app"], "{repo-waiver}": state["fixtures"]["repo-waiver"],
         "{repo-edge}": state["fixtures"]["repo-edge"], "{repo-proof}": state["fixtures"]["repo-proof"],
-        "{lean-repo}": state["fixtures"]["lean-repo"], "{proof-fixtures}": state["fixtures"]["proof-fixtures"],
+        "{lean-repo}": state["fixtures"]["lean-repo"], "{quint-repo}": state["fixtures"]["quint-repo"],
+        "{proof-fixtures}": state["fixtures"]["proof-fixtures"],
         "{tofu-fixtures}": state["fixtures"]["tofu-fixtures"], "{configs}": state["fixtures"]["configs"],
         "{fleet_manifest}": state["fixtures"]["fleet_manifest"], "{http_port}": str(state["http_port"]), "{ssh_port}": str(state["ssh_port"]),
     }
@@ -506,7 +523,8 @@ def cmd_doctor(args: argparse.Namespace) -> NoReturn:
     req_paths = [
         Path(state["fixtures"]["repo-app"]) / ".git", Path(state["fixtures"]["repo-waiver"]) / ".git",
         Path(state["fixtures"]["repo-edge"]) / ".git", Path(state["fixtures"]["repo-proof"]) / ".git",
-        Path(state["fixtures"]["lean-repo"]) / ".git", Path(state["fixtures"]["proof-fixtures"]) / "unsat.cnf",
+        Path(state["fixtures"]["lean-repo"]) / ".git", Path(state["fixtures"]["quint-repo"]) / ".git",
+        Path(state["fixtures"]["proof-fixtures"]) / "unsat.cnf",
         Path(state["fixtures"]["proof-fixtures"]) / "unsat.lrat", Path(state["fixtures"]["proof-fixtures"]) / "forged.lrat",
         Path(state["fixtures"]["tofu-fixtures"]) / "narrow.json", Path(state["fixtures"]["tofu-fixtures"]) / "widen.json",
         Path(state["fixtures"]["tofu-fixtures"]) / "unknown.json",

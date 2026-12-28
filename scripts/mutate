@@ -747,6 +747,30 @@ run_mutant \
   "-run" "TestVerifyProjectFakeLakeFlows"
 
 run_mutant \
+  "quintgate-invariant-antidrift-guard" \
+  "internal/quintgate/verify.go" \
+  "if len(drift) > 0 {" \
+  "if false && len(drift) > 0 {" \
+  "./internal/quintgate" \
+  "-run" "TestVerifyProjectGitAntiDriftPriority"
+
+run_mutant \
+  "quintgate-vacuous-true-invariant-guard" \
+  "internal/quintgate/parse.go" \
+  "if isVacuouslyTrueBody(d.BodyNormalized) {" \
+  "if false && isVacuouslyTrueBody(d.BodyNormalized) {" \
+  "./internal/quintgate" \
+  "-run" "TestVerifyProjectVacuityAndMissingInvariantGuards"
+
+run_mutant \
+  "quintgate-missing-quint-unavailable-guard" \
+  "internal/quintgate/verify.go" \
+  "model.OutcomeUnknown, model.ReasonCheckerUnavailable, model.MethodWorkingDirCommand," \
+  "model.OutcomeProven, model.ReasonNone, model.MethodWorkingDirCommand," \
+  "./internal/quintgate" \
+  "-run" "TestVerifyProjectInjectableQuintExec"
+
+run_mutant \
   "sshdiff-permit-root-login-lattice-guard" \
   "internal/sshdiff/compare.go" \
   "if permitRootLoginRank(h) > permitRootLoginRank(b) {" \

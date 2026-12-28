@@ -20,6 +20,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/quintgate"
 	"github.com/mattpjohnston/latis/internal/receipt"
 	"github.com/mattpjohnston/latis/internal/scanner"
 	"github.com/mattpjohnston/latis/internal/smtcert"
@@ -453,6 +454,10 @@ func runProofChecksAtCommit(
 
 	if cfg.LeanDir != "" {
 		checks = append(checks, checkLean4GateAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, cfg, vopts.latisVersion, vopts.noExec))
+	}
+
+	if cfg.QuintDir != "" {
+		checks = append(checks, checkQuintGateAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, cfg, vopts.latisVersion, vopts.noExec))
 	}
 
 	if cfg.SSHDSemanticDiff {
@@ -963,6 +968,54 @@ func buildTofuDiffCheckResult(res tofudiff.Result, ob receipt.ObligationEntry, m
 		default:
 			chk.Error = res.Summary
 		}
+	}
+	return chk
+}
+
+func checkQuintGateAtCommit(
+	ctx context.Context,
+	repoRoot, baseSHA, headCommitSHA string,
+	cfg *receipt.ProofConfig,
+	latisVersion string,
+	noExec bool,
+) CheckResult {
+	quintRelDir := cfg.QuintDir
+	if quintRelDir == "." {
+		quintRelDir = ""
+	}
+	projectDir := repoRoot
+	if quintRelDir != "" {
+		projectDir = filepath.Join(repoRoot, filepath.FromSlash(quintRelDir))
+	}
+	res := quintgate.VerifyProject(ctx, quintgate.Options{
+		ProjectDir:         projectDir,
+		RepoRoot:           repoRoot,
+		RelDir:             quintRelDir,
+		BaseSHA:            baseSHA,
+		HeadSHA:            headCommitSHA,
+		Invariants:         slices.Clone(cfg.QuintInvariants),
+		MaxSteps:           cfg.QuintMaxSteps,
+		InductiveInvariant: cfg.QuintInductiveInvariant,
+		NoExec:             noExec,
+		LatisVersion:       latisVersion,
+	})
+	ob := res.Obligation
+	chk := CheckResult{
+		Name:           "quint-gate",
+		Passed:         res.Outcome == model.OutcomeProven,
+		Outcome:        res.Outcome,
+		ReasonCode:     res.ReasonCode,
+		EvidenceMethod: res.Obligation.Method,
+		Counterexample: res.Counterexample,
+		obligation:     &ob,
+	}
+	if res.Outcome == model.OutcomeDisproven && res.ReasonCode == model.ReasonSpecWeakened {
+		chk.FailureCode = model.FailureSpecDrift
+	}
+	if chk.Passed || res.Outcome == model.OutcomeUnknown {
+		chk.Output = res.Summary
+	} else {
+		chk.Error = res.Summary
 	}
 	return chk
 }

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/mattpjohnston/latis/internal/model"
 )
@@ -140,28 +141,32 @@ type SignatureEntry struct {
 }
 
 // ProofConfig records optional proof-checker parameters bound into a verification receipt
-// so independent replay can re-run LRAT, Lean 4, sshd -T, and OpenTofu plan non-regression checks.
+// so independent replay can re-run LRAT, SMT, Lean 4, Quint, sshd -T, and OpenTofu plan non-regression checks.
 type ProofConfig struct {
-	LRATCNFPath         string   `json:"lrat_cnf_path,omitempty"`
-	LRATProofPath       string   `json:"lrat_proof_path,omitempty"`
-	LRATObligationID    string   `json:"lrat_obligation_id,omitempty"`
-	LRATExternal        bool     `json:"lrat_external,omitempty"`
-	SMTProblemPath      string   `json:"smt_problem_path,omitempty"`
-	SMTProofPath        string   `json:"smt_proof_path,omitempty"`
-	SMTFormat           string   `json:"smt_format,omitempty"`
-	SMTObligationID     string   `json:"smt_obligation_id,omitempty"`
-	SMTExternal         bool     `json:"smt_external,omitempty"`
-	LeanDir             string   `json:"lean_dir,omitempty"`
-	LeanApprovedAxioms  []string `json:"lean_approved_axioms,omitempty"`
-	SSHDSemanticDiff    bool     `json:"sshd_semantic_diff,omitempty"`
-	SSHDConfigs         []string `json:"sshd_configs,omitempty"`
-	SSHDMatchContext    string   `json:"sshd_match_context,omitempty"`
-	SSHDStrictAlgSubset bool     `json:"sshd_strict_alg_subset,omitempty"`
-	TofuPlanPath        string   `json:"tofu_plan_path,omitempty"`
-	TofuBasePlanPath    string   `json:"tofu_base_plan_path,omitempty"`
-	TofuObligationID    string   `json:"tofu_obligation_id,omitempty"`
-	TofuExternal        bool     `json:"tofu_external,omitempty"`
-	TofuBinaryExec      bool     `json:"tofu_binary_exec,omitempty"`
+	LRATCNFPath             string   `json:"lrat_cnf_path,omitempty"`
+	LRATProofPath           string   `json:"lrat_proof_path,omitempty"`
+	LRATObligationID        string   `json:"lrat_obligation_id,omitempty"`
+	LRATExternal            bool     `json:"lrat_external,omitempty"`
+	SMTProblemPath          string   `json:"smt_problem_path,omitempty"`
+	SMTProofPath            string   `json:"smt_proof_path,omitempty"`
+	SMTFormat               string   `json:"smt_format,omitempty"`
+	SMTObligationID         string   `json:"smt_obligation_id,omitempty"`
+	SMTExternal             bool     `json:"smt_external,omitempty"`
+	LeanDir                 string   `json:"lean_dir,omitempty"`
+	LeanApprovedAxioms      []string `json:"lean_approved_axioms,omitempty"`
+	QuintDir                string   `json:"quint_dir,omitempty"`
+	QuintInvariants         []string `json:"quint_invariants,omitempty"`
+	QuintMaxSteps           int      `json:"quint_max_steps,omitempty"`
+	QuintInductiveInvariant string   `json:"quint_inductive_invariant,omitempty"`
+	SSHDSemanticDiff        bool     `json:"sshd_semantic_diff,omitempty"`
+	SSHDConfigs             []string `json:"sshd_configs,omitempty"`
+	SSHDMatchContext        string   `json:"sshd_match_context,omitempty"`
+	SSHDStrictAlgSubset     bool     `json:"sshd_strict_alg_subset,omitempty"`
+	TofuPlanPath            string   `json:"tofu_plan_path,omitempty"`
+	TofuBasePlanPath        string   `json:"tofu_base_plan_path,omitempty"`
+	TofuObligationID        string   `json:"tofu_obligation_id,omitempty"`
+	TofuExternal            bool     `json:"tofu_external,omitempty"`
+	TofuBinaryExec          bool     `json:"tofu_binary_exec,omitempty"`
 }
 
 // Receipt is the canonical, content-addressed verification artifact emitted by Latis.
@@ -427,10 +432,10 @@ func (p *ProofConfig) validateInvariants() error {
 			return errors.New("lrat_proof_path must not be whitespace-only or contain NUL bytes")
 		}
 		if !p.LRATExternal {
-			if _, err := validateConfinedRelPath(p.LRATCNFPath); err != nil {
+			if _, err := ValidateConfinedRelPath(p.LRATCNFPath); err != nil {
 				return fmt.Errorf("lrat_cnf_path %w", err)
 			}
-			if _, err := validateConfinedRelPath(p.LRATProofPath); err != nil {
+			if _, err := ValidateConfinedRelPath(p.LRATProofPath); err != nil {
 				return fmt.Errorf("lrat_proof_path %w", err)
 			}
 		}
@@ -460,10 +465,10 @@ func (p *ProofConfig) validateInvariants() error {
 			return errors.New("smt_proof_path must not be whitespace-only or contain NUL bytes")
 		}
 		if !p.SMTExternal {
-			if _, err := validateConfinedRelPath(p.SMTProblemPath); err != nil {
+			if _, err := ValidateConfinedRelPath(p.SMTProblemPath); err != nil {
 				return fmt.Errorf("smt_problem_path %w", err)
 			}
-			if _, err := validateConfinedRelPath(p.SMTProofPath); err != nil {
+			if _, err := ValidateConfinedRelPath(p.SMTProofPath); err != nil {
 				return fmt.Errorf("smt_proof_path %w", err)
 			}
 		}
@@ -483,7 +488,7 @@ func (p *ProofConfig) validateInvariants() error {
 			return errors.New("lean_dir must not be whitespace-only or contain NUL bytes")
 		}
 		if p.LeanDir != "." {
-			if _, err := validateConfinedRelPath(p.LeanDir); err != nil {
+			if _, err := ValidateConfinedRelPath(p.LeanDir); err != nil {
 				return fmt.Errorf("lean_dir %w", err)
 			}
 		}
@@ -496,8 +501,34 @@ func (p *ProofConfig) validateInvariants() error {
 			return fmt.Errorf("lean_approved_axioms[%d] must not approve forbidden axiom %q", i, ax)
 		}
 	}
+	if p.QuintDir != "" {
+		if strings.TrimSpace(p.QuintDir) == "" || strings.ContainsRune(p.QuintDir, 0) {
+			return errors.New("quint_dir must not be whitespace-only or contain NUL bytes")
+		}
+		if p.QuintDir != "." {
+			if _, err := ValidateConfinedRelPath(p.QuintDir); err != nil {
+				return fmt.Errorf("quint_dir %w", err)
+			}
+		}
+	}
+	if p.QuintMaxSteps < 0 {
+		return fmt.Errorf("quint_max_steps %d must be >= 0", p.QuintMaxSteps)
+	}
+	if (len(p.QuintInvariants) > 0 || p.QuintMaxSteps > 0 || p.QuintInductiveInvariant != "") && p.QuintDir == "" {
+		return errors.New("quint_invariants, quint_max_steps, and quint_inductive_invariant require quint_dir")
+	}
+	for i, inv := range p.QuintInvariants {
+		if strings.TrimSpace(inv) == "" || strings.ContainsRune(inv, 0) || strings.IndexFunc(inv, unicode.IsSpace) >= 0 {
+			return fmt.Errorf("quint_invariants[%d] must not be empty or contain whitespace or NUL bytes", i)
+		}
+	}
+	if p.QuintInductiveInvariant != "" {
+		if strings.TrimSpace(p.QuintInductiveInvariant) == "" || strings.ContainsRune(p.QuintInductiveInvariant, 0) || strings.IndexFunc(p.QuintInductiveInvariant, unicode.IsSpace) >= 0 {
+			return errors.New("quint_inductive_invariant must not be empty or contain whitespace or NUL bytes")
+		}
+	}
 	for i, cfg := range p.SSHDConfigs {
-		if _, err := validateConfinedRelPath(cfg); err != nil {
+		if _, err := ValidateConfinedRelPath(cfg); err != nil {
 			return fmt.Errorf("sshd_configs[%d] %w", i, err)
 		}
 	}
@@ -523,7 +554,7 @@ func (p *ProofConfig) validateInvariants() error {
 			return errors.New("tofu_plan_path must not be whitespace-only or contain NUL bytes")
 		}
 		if !p.TofuExternal {
-			if _, err := validateConfinedRelPath(p.TofuPlanPath); err != nil {
+			if _, err := ValidateConfinedRelPath(p.TofuPlanPath); err != nil {
 				return fmt.Errorf("tofu_plan_path %w", err)
 			}
 		}
@@ -533,7 +564,7 @@ func (p *ProofConfig) validateInvariants() error {
 			return errors.New("tofu_base_plan_path must not be whitespace-only or contain NUL bytes")
 		}
 		if !p.TofuExternal {
-			if _, err := validateConfinedRelPath(p.TofuBasePlanPath); err != nil {
+			if _, err := ValidateConfinedRelPath(p.TofuBasePlanPath); err != nil {
 				return fmt.Errorf("tofu_base_plan_path %w", err)
 			}
 		}
@@ -574,7 +605,7 @@ func (m *RequiredManifest) ValidateInvariants() error {
 		if strings.Contains(specPath, "**") {
 			return fmt.Errorf("required manifest invariant violated: protected_spec_paths[%d] %q must not contain unsupported ** glob syntax", i, specPath)
 		}
-		clean, err := validateConfinedRelPath(specPath)
+		clean, err := ValidateConfinedRelPath(specPath)
 		if err != nil {
 			return fmt.Errorf("required manifest invariant violated: protected_spec_paths[%d] %w", i, err)
 		}
@@ -611,6 +642,7 @@ func NormalizeAndSeal(r *Receipt) error {
 	r.ExecutionContext.Assumptions = normalizeSortedSet(r.ExecutionContext.Assumptions)
 	if r.ProofConfig != nil {
 		r.ProofConfig.LeanApprovedAxioms = normalizeSortedSet(r.ProofConfig.LeanApprovedAxioms)
+		r.ProofConfig.QuintInvariants = normalizeSortedSet(r.ProofConfig.QuintInvariants)
 		r.ProofConfig.SSHDConfigs = normalizeSortedSet(r.ProofConfig.SSHDConfigs)
 	}
 	if r.Checks == nil {

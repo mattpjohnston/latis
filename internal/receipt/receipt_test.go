@@ -1917,21 +1917,28 @@ func TestProofConfigInvariantsAndBackwardsCompat(t *testing.T) {
 		t.Parallel()
 		r1 := makeValidSealedReceipt(t)
 		r1.ProofConfig = &receipt.ProofConfig{
-			LRATCNFPath:         "proofs/php.cnf",
-			LRATProofPath:       "proofs/php.lrat",
-			LRATObligationID:    "sat.lrat.php.unsat",
-			LeanDir:             ".",
-			LeanApprovedAxioms:  []string{"Quot.sound", "propext", "Classical.choice", "propext"},
-			SSHDSemanticDiff:    true,
-			SSHDConfigs:         []string{"ssh/b_sshd_config", "ssh/a_sshd_config", "ssh/a_sshd_config"},
-			SSHDMatchContext:    "user=root,host=localhost,addr=127.0.0.1",
-			SSHDStrictAlgSubset: true,
+			LRATCNFPath:             "proofs/php.cnf",
+			LRATProofPath:           "proofs/php.lrat",
+			LRATObligationID:        "sat.lrat.php.unsat",
+			LeanDir:                 ".",
+			LeanApprovedAxioms:      []string{"Quot.sound", "propext", "Classical.choice", "propext"},
+			QuintDir:                "specs",
+			QuintInvariants:         []string{"invB", "invA", "invB"},
+			QuintMaxSteps:           10,
+			QuintInductiveInvariant: "indInv",
+			SSHDSemanticDiff:        true,
+			SSHDConfigs:             []string{"ssh/b_sshd_config", "ssh/a_sshd_config", "ssh/a_sshd_config"},
+			SSHDMatchContext:        "user=root,host=localhost,addr=127.0.0.1",
+			SSHDStrictAlgSubset:     true,
 		}
 		if err := receipt.NormalizeAndSeal(r1); err != nil {
 			t.Fatalf("NormalizeAndSeal r1: %v", err)
 		}
 		if !slices.Equal(r1.ProofConfig.LeanApprovedAxioms, []string{"Classical.choice", "Quot.sound", "propext"}) {
 			t.Fatalf("LeanApprovedAxioms not normalized: %v", r1.ProofConfig.LeanApprovedAxioms)
+		}
+		if !slices.Equal(r1.ProofConfig.QuintInvariants, []string{"invA", "invB"}) {
+			t.Fatalf("QuintInvariants not normalized: %v", r1.ProofConfig.QuintInvariants)
 		}
 		if !slices.Equal(r1.ProofConfig.SSHDConfigs, []string{"ssh/a_sshd_config", "ssh/b_sshd_config"}) {
 			t.Fatalf("SSHDConfigs not normalized: %v", r1.ProofConfig.SSHDConfigs)
@@ -2033,7 +2040,51 @@ func TestProofConfigInvariantsAndBackwardsCompat(t *testing.T) {
 			},
 			{
 				name: "lean_axiom_root_sorry_ax_forbidden",
-				cfg:  receipt.ProofConfig{LeanDir: "formal", LeanApprovedAxioms: []string{"_root_.sorryAx"}},
+				cfg:  receipt.ProofConfig{LeanDir: "formal", LeanApprovedAxioms: []string{"propext", "_root_.sorryAx"}},
+			},
+			{
+				name: "quint_dir_parent_traversal",
+				cfg:  receipt.ProofConfig{QuintDir: "../specs"},
+			},
+			{
+				name: "quint_dir_whitespace",
+				cfg:  receipt.ProofConfig{QuintDir: "   "},
+			},
+			{
+				name: "quint_max_steps_negative",
+				cfg:  receipt.ProofConfig{QuintDir: "specs", QuintMaxSteps: -1},
+			},
+			{
+				name: "quint_invariants_without_dir",
+				cfg:  receipt.ProofConfig{QuintInvariants: []string{"safetyInv"}},
+			},
+			{
+				name: "quint_max_steps_without_dir",
+				cfg:  receipt.ProofConfig{QuintMaxSteps: 5},
+			},
+			{
+				name: "quint_inductive_without_dir",
+				cfg:  receipt.ProofConfig{QuintInductiveInvariant: "indInv"},
+			},
+			{
+				name: "quint_invariant_empty_entry",
+				cfg:  receipt.ProofConfig{QuintDir: "specs", QuintInvariants: []string{"safetyInv", "  "}},
+			},
+			{
+				name: "quint_invariant_embedded_whitespace",
+				cfg:  receipt.ProofConfig{QuintDir: "specs", QuintInvariants: []string{"safety Inv"}},
+			},
+			{
+				name: "quint_inductive_embedded_whitespace",
+				cfg:  receipt.ProofConfig{QuintDir: "specs", QuintInductiveInvariant: "ind Inv"},
+			},
+			{
+				name: "quint_invariant_unicode_whitespace",
+				cfg:  receipt.ProofConfig{QuintDir: "specs", QuintInvariants: []string{"safety\u00a0Inv"}},
+			},
+			{
+				name: "quint_inductive_vertical_tab",
+				cfg:  receipt.ProofConfig{QuintDir: "specs", QuintInductiveInvariant: "ind\vInv"},
 			},
 			{
 				name: "sshd_config_traversal",
@@ -2233,11 +2284,53 @@ func TestProofObligationEvidenceKindsAcceptanceAndScope(t *testing.T) {
 					Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceReplayableObligation},
 				},
 			},
+			{
+				name: "quint_spoofing_checked_proof_certificate",
+				ob: receipt.ObligationEntry{
+					ID:              "quint.spec.verify",
+					ProvenanceClass: model.ProvenanceIndependentlyVerified,
+					Method:          model.MethodWorkingDirCommand,
+					Outcome:         model.OutcomeProven,
+					Scope:           "quint-spec/v1",
+					Engine:          receipt.ObligationEngine{Name: "quint"},
+					Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+					Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceCheckedProofCertificate},
+				},
+			},
+			{
+				name: "quint_missing_proof_config_quint_dir",
+				ob: receipt.ObligationEntry{
+					ID:              "quint.spec.verify",
+					ProvenanceClass: model.ProvenanceIndependentlyVerified,
+					Method:          model.MethodWorkingDirCommand,
+					Outcome:         model.OutcomeProven,
+					Scope:           "quint-spec/v1",
+					Engine:          receipt.ObligationEngine{Name: "quint"},
+					Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+					Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceSolverResult},
+				},
+			},
+			{
+				name: "quint_rejects_outcome_passed",
+				ob: receipt.ObligationEntry{
+					ID:              "quint.spec.verify",
+					ProvenanceClass: model.ProvenanceIndependentlyVerified,
+					Method:          model.MethodWorkingDirCommand,
+					Outcome:         model.OutcomePassed,
+					Scope:           "quint-spec/v1",
+					Engine:          receipt.ObligationEngine{Name: "quint"},
+					Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+					Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceSolverResult},
+				},
+			},
 		}
 		for _, tc := range spoofCases {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
 				in := makePassingAcceptanceInput(t)
+				if tc.name == "quint_rejects_outcome_passed" {
+					in.Receipt.ProofConfig = &receipt.ProofConfig{QuintDir: "specs"}
+				}
 				in.Receipt.Obligations = []receipt.ObligationEntry{tc.ob}
 				if err := receipt.NormalizeAndSeal(in.Receipt); err != nil {
 					t.Fatalf("NormalizeAndSeal: %v", err)

@@ -79,3 +79,23 @@ func CapDisclosedPaths(paths []string) (int, []string) {
 	}
 	return total, unique
 }
+
+// FormatCount formats a count with its singular or plural label.
+func FormatCount(n int, singular, plural string) string {
+	if n == 1 {
+		return fmt.Sprintf("%d %s", n, singular)
+	}
+	return fmt.Sprintf("%d %s", n, plural)
+}
+
+// TruncateUTF8 caps raw at maxBytes on a UTF-8 rune boundary, appending suffix when truncated.
+func TruncateUTF8(raw string, maxBytes int, suffix string) string {
+	if maxBytes <= 0 || len(raw) <= maxBytes {
+		return raw
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(raw[cut]) {
+		cut--
+	}
+	return raw[:cut] + suffix
+}
