@@ -62,6 +62,7 @@ jobs:
         uses: golangci/golangci-lint-action@v9
         with:
           version: v2.16.0
+          skip-cache: true
           args: --build-tags="${{ env.GRAMMAR_TAGS }}"
 
       - name: Run govulncheck vulnerability scan
