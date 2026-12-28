@@ -495,14 +495,23 @@ func planInvocations(mode Mode, crate loadedCrate, entries, harnesses []string) 
 		return out, nil
 	}
 
-	seen := make(map[string]bool)
+	type invKey struct {
+		file   string
+		target string
+	}
+	standalone := !crate.hasCargoTOML()
+	seen := make(map[invKey]bool)
 	var out []checkerInvocation
 	for _, pf := range crate.parsed {
 		for _, h := range pf.KaniHarnesses {
-			if seen[h.FullName] {
+			k := invKey{target: h.FullName}
+			if standalone {
+				k.file = h.File
+			}
+			if seen[k] {
 				continue
 			}
-			seen[h.FullName] = true
+			seen[k] = true
 			out = append(out, checkerInvocation{target: h.FullName, relFile: h.File})
 		}
 	}

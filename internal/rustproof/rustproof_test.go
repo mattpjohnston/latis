@@ -605,10 +605,64 @@ func TestVerifyProjectMissingCheckerAndExec(t *testing.T) {
 		}
 	})
 
+	t.Run("verus_nested_fn_main_keeps_crate_type_lib", func(t *testing.T) {
+		t.Parallel()
+		nestedDir := t.TempDir()
+		writeRustFile(t, nestedDir, "src/lib.rs", "fn helper() { fn main() {} }\nverus! { pub proof fn ok(x: int) requires x >= 0 ensures x >= 0 {} }\n")
+		var gotArgs []string
+		res := rustproof.VerifyProject(t.Context(), rustproof.Options{
+			Mode:       rustproof.ModeVerus,
+			ProjectDir: nestedDir,
+			LookPath:   func(string) (string, error) { return "/bin/verus", nil },
+			ExecCmd: func(_ context.Context, _ string, _ string, args ...string) (string, error) {
+				gotArgs = slices.Clone(args)
+				return "verification results:: 1 verified, 0 errors\n", nil
+			},
+		})
+		if res.Outcome != model.OutcomeProven {
+			t.Fatalf("expected proven, got %+v", res)
+		}
+		if !slices.Equal(gotArgs, []string{"--crate-type=lib", "src/lib.rs"}) {
+			t.Fatalf("expected [--crate-type=lib src/lib.rs] when fn main() is nested inside helper(), got %v", gotArgs)
+		}
+	})
+
+	t.Run("kani_standalone_two_files_same_harness_name", func(t *testing.T) {
+		t.Parallel()
+		multiDir := t.TempDir()
+		writeRustFile(t, multiDir, "a.rs", "#[kani::proof]\nfn check_add() { assert!(1 + 1 == 2); }\n")
+		writeRustFile(t, multiDir, "b.rs", "#[kani::proof]\nfn check_add() { assert!(2 + 2 == 4); }\n")
+		var calls [][]string
+		res := rustproof.VerifyProject(t.Context(), rustproof.Options{
+			Mode:       rustproof.ModeKani,
+			ProjectDir: multiDir,
+			LookPath: func(bin string) (string, error) {
+				if bin == "kani" {
+					return "/bin/kani", nil
+				}
+				return "", exec.ErrNotFound
+			},
+			ExecCmd: func(_ context.Context, _ string, exe string, args ...string) (string, error) {
+				if exe != "/bin/kani" {
+					t.Fatalf("expected standalone /bin/kani, got %q", exe)
+				}
+				calls = append(calls, slices.Clone(args))
+				return "VERIFICATION:- SUCCESSFUL\n", nil
+			},
+		})
+		if res.Outcome != model.OutcomeProven || res.VerifiedCount != 2 || len(calls) != 2 {
+			t.Fatalf("expected both standalone files verified, got count=%d calls=%v res=%+v", res.VerifiedCount, calls, res)
+		}
+		if !slices.Equal(calls[0], []string{"a.rs", "--harness", "check_add"}) ||
+			!slices.Equal(calls[1], []string{"b.rs", "--harness", "check_add"}) {
+			t.Fatalf("unexpected standalone kani calls: %v", calls)
+		}
+	})
+
 	t.Run("verus_distinct_trait_impls_do_not_shadow", func(t *testing.T) {
 		t.Parallel()
-		baseSrc := "verus! {\nstruct Foo {}\nimpl TraitA for Foo {\n    proof fn lemma(&self) ensures 1 == 1 {}\n}\n}\n"
-		headSrc := baseSrc + "verus! {\nimpl TraitB for Foo {\n    proof fn lemma(&self) ensures 2 == 2 {}\n}\n}\n"
+		baseSrc := "verus! {\nstruct Foo {}\nimpl TraitA for Foo {\n    proof fn lemma(&self) ensures 1 == 1 {}\n}\nimpl Trait<u8> for Foo {\n    proof fn conv(&self) ensures 3 == 3 {}\n}\n}\n"
+		headSrc := baseSrc + "verus! {\nimpl TraitB for Foo {\n    proof fn lemma(&self) ensures 2 == 2 {}\n}\nimpl Trait<u16> for Foo {\n    proof fn conv(&self) ensures 4 == 4 {}\n}\n}\n"
 		baseParsed, err := rustproof.ParseFile("src/lib.rs", []byte(baseSrc))
 		if err != nil {
 			t.Fatalf("ParseFile base: %v", err)
@@ -618,7 +672,7 @@ func TestVerifyProjectMissingCheckerAndExec(t *testing.T) {
 			t.Fatalf("ParseFile head: %v", err)
 		}
 		if drift := rustproof.CompareSpecs(rustproof.ModeVerus, []rustproof.ParsedFile{baseParsed}, []rustproof.ParsedFile{headParsed}); len(drift) != 0 {
-			t.Fatalf("expected distinct trait impls not to cause duplicate_shadow, got %+v", drift)
+			t.Fatalf("expected distinct trait/generic impls not to cause duplicate_shadow, got %+v", drift)
 		}
 	})
 

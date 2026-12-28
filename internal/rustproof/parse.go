@@ -898,9 +898,10 @@ func extractRustProofItems(relPath string, toks []rustTok) ParsedFile {
 				}
 			}
 
-			// Detect a root-level `fn main(...)` (ignoring mod/impl/trait/fn bodies) so Verus
-			// library files without a main entry point receive `--crate-type=lib`.
-			if t.kind == rtIdent && t.text == "fn" && currentScopeName() == "" &&
+			// Detect a root-level `fn main(...)` (ignoring mod/impl/trait and ordinary/nested fn bodies)
+			// so Verus library files without a main entry point receive `--crate-type=lib`.
+			isCrateRoot := currentScopeName() == "" && depth == len(scopes)
+			if isCrateRoot && t.kind == rtIdent && t.text == "fn" &&
 				i+2 < len(toks) && toks[i+1].kind == rtIdent && toks[i+1].text == "main" &&
 				toks[i+2].kind == rtPunct && toks[i+2].text == "(" {
 				pf.HasMainFn = true
@@ -948,7 +949,7 @@ func extractRustProofItems(relPath string, toks []rustTok) ParsedFile {
 					(inVerus() && (len(fnSpec.requires) > 0 || len(fnSpec.ensures) > 0 || len(fnSpec.invariants) > 0 || len(loopInvs) > 0 || len(fnSpec.recommends) > 0 || len(fnSpec.decreases) > 0))
 				if isTrackedVerus {
 					pf.HasVerusMacro = pf.HasVerusMacro || fnSpec.explicitVerus
-					if scopeName == "" && fnSpec.name == "main" {
+					if isCrateRoot && fnSpec.name == "main" {
 						pf.HasMainFn = true
 					}
 					vd := VerusDecl{
@@ -1210,17 +1211,41 @@ func findScopeHeaderBrace(toks []rustTok, start int) (braceIdx int, label string
 			}
 			return -1, "", false
 		}
-		if depth == 0 {
-			header = append(header, t)
-		}
+		header = append(header, t)
 	}
 	return -1, "", false
 }
 
 func extractScopeLabel(header []rustTok) string {
+	// Drop leading `impl<...>` generic parameter list while preserving type/trait generics.
+	if len(header) > 0 && header[0].kind == rtPunct && header[0].text == "<" {
+		angleDepth := 0
+		for i, t := range header {
+			if t.kind == rtPunct && t.text == "<" {
+				angleDepth++
+			} else if t.kind == rtPunct && t.text == ">" {
+				angleDepth--
+				if angleDepth == 0 {
+					header = header[i+1:]
+					break
+				}
+			}
+		}
+	}
 	forIdx := -1
+	depth := 0
 	for i, t := range header {
-		if t.kind == rtIdent && t.text == "for" {
+		if t.kind == rtPunct {
+			switch t.text {
+			case "(", "[", "<":
+				depth++
+			case ")", "]", ">":
+				if depth > 0 {
+					depth--
+				}
+			}
+		}
+		if depth == 0 && t.kind == rtIdent && t.text == "for" {
 			forIdx = i
 			break
 		}
@@ -1240,21 +1265,23 @@ func extractScopeLabel(header []rustTok) string {
 }
 
 func compactPathLabel(toks []rustTok) string {
-	var parts []string
-	for i := 0; i < len(toks); i++ {
-		if toks[i].kind == rtIdent {
-			seg := toks[i].text
-			for i+2 < len(toks) && toks[i+1].kind == rtPunct && toks[i+1].text == "::" && toks[i+2].kind == rtIdent {
-				seg += "::" + toks[i+2].text
-				i += 2
-			}
-			parts = append(parts, seg)
-		}
-	}
-	if len(parts) == 0 {
+	if len(toks) == 0 {
 		return ""
 	}
-	return parts[len(parts)-1]
+	var b strings.Builder
+	for i, t := range toks {
+		if i > 0 {
+			prev := toks[i-1].text
+			if prev != "::" && t.text != "::" &&
+				prev != "<" && t.text != "<" && t.text != ">" &&
+				t.text != "," && prev != "&" &&
+				t.text != "(" && prev != "(" && t.text != ")" {
+				b.WriteByte(' ')
+			}
+		}
+		b.WriteString(t.text)
+	}
+	return b.String()
 }
 
 type parsedFnSpec struct {
