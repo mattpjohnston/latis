@@ -1,0 +1,287 @@
+package main_test
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mattpjohnston/latis/internal/fleet"
+)
+
+func TestCLIPlanNextAndFleetLeases(t *testing.T) {
+	t.Parallel()
+	workDir := t.TempDir()
+
+	t.Run("plan_next_filters_completed_live_and_active_leases", func(t *testing.T) {
+		repo := filepath.Join(workDir, "svc-plan")
+		must := initTestGitRepo(t, repo)
+		writeTestFile(t, repo, "go.mod", "module example.com/svcplan\n\ngo 1.22\n")
+		writeTestFile(t, repo, "tls.go", "package svcplan\n\nimport \"crypto/tls\"\n\nfunc cfg() *tls.Config {\n\treturn &tls.Config{MinVersion: tls.VersionTLS12, CurvePreferences: []tls.CurveID{tls.X25519}}\n}\n")
+		must("add", ".")
+		must("commit", "-m", "initial")
+
+		// Save a scan report containing a live-infra finding too.
+		scanRes := runLatis(t, workDir, "scan", repo)
+		assertExitCode(t, scanRes, 0)
+		var scanMap map[string]any
+		if err := json.Unmarshal([]byte(scanRes.stdout), &scanMap); err != nil {
+			t.Fatal(err)
+		}
+		findings, _ := scanMap["findings"].([]any)
+		findings = append(findings, map[string]any{
+			"rule_id":  "LATIS-TLS-002",
+			"severity": "error",
+			"file":     "tls://api.example.com:443",
+			"message":  "live classical TLS",
+		})
+		scanMap["findings"] = findings
+		scanMap["repo"] = "svc-plan"
+		scanPath := filepath.Join(workDir, "scan-with-live.json")
+		rawScan, err := json.Marshal(scanMap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(scanPath, rawScan, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Flags requiring --next fail closed with exit 2.
+		assertExitCode(t, runLatis(t, workDir, "plan", repo, "--completed", "w1-runtime-floors"), 2)
+		assertExitCode(t, runLatis(t, workDir, "plan", repo, "--state-dir", filepath.Join(workDir, "s")), 2)
+		assertExitCode(t, runLatis(t, workDir, "plan", repo, "--include-live"), 2)
+
+		stateDir := filepath.Join(workDir, "plan-lease-state")
+		// Claim a lease on svc-plan/w1-runtime-floors AND an unrelated sibling repo lease.
+		assertExitCode(t, runLatis(t, workDir, "fleet", "claim",
+			"--state-dir", stateDir, "--repo", "svc-plan", "--step", "w1-runtime-floors", "--owner", "w1", "--ttl", "5m"), 0)
+		assertExitCode(t, runLatis(t, workDir, "fleet", "claim",
+			"--state-dir", stateDir, "--repo", "other-svc", "--step", "w2-tls-go", "--owner", "w2", "--ttl", "5m"), 0)
+
+		type nextResp struct {
+			TotalSteps   int      `json:"total_steps"`
+			ActiveLeases []string `json:"active_leases"`
+			Steps        []struct {
+				ID string `json:"id"`
+			} `json:"steps"`
+		}
+
+		// Without --completed, w1-runtime-floors is leased so 0 claimable steps (live-infra excluded).
+		r1 := runLatis(t, workDir, "plan", "--input", scanPath, "--next", "--state-dir", stateDir)
+		assertExitCode(t, r1, 0)
+		var out1 nextResp
+		if err := json.Unmarshal([]byte(r1.stdout), &out1); err != nil {
+			t.Fatalf("parse nextResp: %v\n%s", err, r1.stdout)
+		}
+		if out1.TotalSteps != 0 || !slices.Equal(out1.ActiveLeases, []string{"w1-runtime-floors"}) {
+			t.Fatalf("unexpected leased nextResp: %+v", out1)
+		}
+
+		// With --include-live, w2-live-tls is claimable while w1-runtime-floors stays excluded.
+		rLive := runLatis(t, workDir, "plan", "--input", scanPath, "--next", "--state-dir", stateDir, "--include-live")
+		assertExitCode(t, rLive, 0)
+		var outLive nextResp
+		if err := json.Unmarshal([]byte(rLive.stdout), &outLive); err != nil {
+			t.Fatal(err)
+		}
+		if outLive.TotalSteps != 1 || outLive.Steps[0].ID != "w2-live-tls" {
+			t.Fatalf("expected only w2-live-tls with --include-live, got %+v", outLive)
+		}
+
+		// With --completed w1-runtime-floors, w2-tls-go is unblocked (other-svc lease must not hide it).
+		rComp := runLatis(t, workDir, "plan", "--input", scanPath, "--next", "--state-dir", stateDir, "--completed", "w1-runtime-floors")
+		assertExitCode(t, rComp, 0)
+		var outComp nextResp
+		if err := json.Unmarshal([]byte(rComp.stdout), &outComp); err != nil {
+			t.Fatal(err)
+		}
+		if outComp.TotalSteps != 1 || outComp.Steps[0].ID != "w2-tls-go" {
+			t.Fatalf("expected w2-tls-go unblocked after completion, got %+v", outComp)
+		}
+
+		// Markdown mode emits readable header and table.
+		rMD := runLatis(t, workDir, "plan", "--input", scanPath, "--next", "--completed", "w1-runtime-floors", "--json=false")
+		assertExitCode(t, rMD, 0)
+		if !strings.Contains(rMD.stdout, "# Latis Next Claimable Steps") || !strings.Contains(rMD.stdout, "`w2-tls-go`") {
+			t.Fatalf("unexpected plan --next Markdown:\n%s", rMD.stdout)
+		}
+
+		// Manifest-aliased repo ID matches via ckpt.Repos[id].RepoPath, and a repo-wide "repo"
+		// lease excludes all steps in that repo.
+		aliasState := filepath.Join(workDir, "alias-lease-state")
+		if err := os.MkdirAll(aliasState, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		ckpt := fleet.NewCheckpoint("alias", "nsa-hybrid-2026", aliasState, fleet.Budget{}, time.Now().UTC())
+		ckpt.Repos["edge-alias"] = fleet.RepoCheckpoint{
+			RepoID:   "edge-alias",
+			RepoPath: repo,
+			Status:   fleet.RepoPending,
+		}
+		if _, err := ckpt.ClaimTask(fleet.ClaimRequest{
+			RepoID:  "edge-alias",
+			StepID:  "repo",
+			OwnerID: "worker-alias",
+			TTL:     5 * time.Minute,
+		}, time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+		if err := ckpt.Save(aliasState); err != nil {
+			t.Fatal(err)
+		}
+		rAlias := runLatis(t, workDir, "plan", repo, "--next", "--state-dir", aliasState, "--completed", "w1-runtime-floors")
+		assertExitCode(t, rAlias, 0)
+		var outAlias nextResp
+		if err := json.Unmarshal([]byte(rAlias.stdout), &outAlias); err != nil {
+			t.Fatal(err)
+		}
+		if outAlias.TotalSteps != 0 || !slices.Equal(outAlias.ActiveLeases, []string{"repo"}) {
+			t.Fatalf("expected repo-wide manifest-aliased lease to block all steps, got %+v", outAlias)
+		}
+
+		// Two identically named checkouts (/a/app and /b/app): lease bound to /a/app must NOT
+		// exclude /b/app's steps by basename fallback.
+		repoA := filepath.Join(workDir, "dir-a", "app")
+		mustA := initTestGitRepo(t, repoA)
+		writeTestFile(t, repoA, "go.mod", "module example.com/app\n\ngo 1.22\n")
+		mustA("add", ".")
+		mustA("commit", "-m", "initial")
+
+		repoB := filepath.Join(workDir, "dir-b", "app")
+		mustB := initTestGitRepo(t, repoB)
+		writeTestFile(t, repoB, "go.mod", "module example.com/app\n\ngo 1.22\n")
+		mustB("add", ".")
+		mustB("commit", "-m", "initial")
+
+		sameBaseState := filepath.Join(workDir, "same-base-state")
+		if err := os.MkdirAll(sameBaseState, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		ckptBase := fleet.NewCheckpoint("same-base", "nsa-hybrid-2026", sameBaseState, fleet.Budget{}, time.Now().UTC())
+		ckptBase.Repos["app"] = fleet.RepoCheckpoint{
+			RepoID:   "app",
+			RepoPath: repoA,
+			Status:   fleet.RepoPending,
+		}
+		if _, err := ckptBase.ClaimTask(fleet.ClaimRequest{
+			RepoID: "app", StepID: "w1-runtime-floors", OwnerID: "worker-a", TTL: 5 * time.Minute,
+		}, time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+		if err := ckptBase.Save(sameBaseState); err != nil {
+			t.Fatal(err)
+		}
+		rB := runLatis(t, workDir, "plan", repoB, "--next", "--state-dir", sameBaseState)
+		assertExitCode(t, rB, 0)
+		var outB nextResp
+		if err := json.Unmarshal([]byte(rB.stdout), &outB); err != nil {
+			t.Fatal(err)
+		}
+		if outB.TotalSteps != 1 || outB.Steps[0].ID != "w1-runtime-floors" || len(outB.ActiveLeases) != 0 {
+			t.Fatalf("lease for /dir-a/app must not exclude /dir-b/app by basename, got %+v", outB)
+		}
+	})
+
+	t.Run("fleet_claim_renew_release_cli_and_help", func(t *testing.T) {
+		helpRes := runLatis(t, workDir, "fleet", "--help")
+		assertExitCode(t, helpRes, 0)
+		for _, want := range []string{"latis fleet claim", "latis fleet renew", "latis fleet release"} {
+			if !strings.Contains(helpRes.stdout, want) {
+				t.Fatalf("fleet --help missing %q:\n%s", want, helpRes.stdout)
+			}
+		}
+
+		stateDir := filepath.Join(workDir, "cli-lease-state")
+		assertExitCode(t, runLatis(t, workDir, "fleet", "claim", "--state-dir", stateDir), 2)
+		assertExitCode(t, runLatis(t, workDir, "fleet", "renew", "--state-dir", stateDir, "--repo", "a", "--step", "w1", "--owner", "o"), 2)
+		assertExitCode(t, runLatis(t, workDir, "fleet", "release", "--state-dir", stateDir, "--repo", "a", "--step", "w1", "--owner", "o"), 2)
+
+		claimRes := runLatis(t, workDir, "fleet", "claim",
+			"--state-dir", stateDir, "--repo", "svc-a", "--step", "w1-runtime-floors", "--owner", "worker-1", "--ttl", "2m")
+		assertExitCode(t, claimRes, 0)
+		var lease fleet.TaskLease
+		if err := json.Unmarshal([]byte(claimRes.stdout), &lease); err != nil {
+			t.Fatal(err)
+		}
+		if lease.FencingToken != 1 || lease.OwnerID != "worker-1" {
+			t.Fatalf("unexpected claimed lease: %+v", lease)
+		}
+
+		// Conflicting claim exits 1.
+		assertExitCode(t, runLatis(t, workDir, "fleet", "claim",
+			"--state-dir", stateDir, "--repo", "svc-a", "--step", "w1-runtime-floors", "--owner", "worker-2", "--ttl", "2m"), 1)
+
+		tokStr := strconv.FormatUint(lease.FencingToken, 10)
+		renewRes := runLatis(t, workDir, "fleet", "renew",
+			"--state-dir", stateDir, "--repo", "svc-a", "--step", "w1-runtime-floors", "--owner", "worker-1", "--token", tokStr, "--ttl", "5m")
+		assertExitCode(t, renewRes, 0)
+		var renewed fleet.TaskLease
+		if err := json.Unmarshal([]byte(renewRes.stdout), &renewed); err != nil {
+			t.Fatal(err)
+		}
+		expOld, _ := time.Parse(time.RFC3339Nano, lease.ExpiresAt)
+		expNew, _ := time.Parse(time.RFC3339Nano, renewed.ExpiresAt)
+		if !expNew.After(expOld) {
+			t.Fatalf("expected renewed expiry %s > %s", renewed.ExpiresAt, lease.ExpiresAt)
+		}
+
+		// Wrong token fails closed with exit 1.
+		assertExitCode(t, runLatis(t, workDir, "fleet", "renew",
+			"--state-dir", stateDir, "--repo", "svc-a", "--step", "w1-runtime-floors", "--owner", "worker-1", "--token", "99", "--ttl", "5m"), 1)
+		assertExitCode(t, runLatis(t, workDir, "fleet", "release",
+			"--state-dir", stateDir, "--repo", "svc-a", "--step", "w1-runtime-floors", "--owner", "worker-1", "--token", "99"), 1)
+
+		relRes := runLatis(t, workDir, "fleet", "release",
+			"--state-dir", stateDir, "--repo", "svc-a", "--step", "w1-runtime-floors", "--owner", "worker-1", "--token", tokStr, "--json=false")
+		assertExitCode(t, relRes, 0)
+		if !strings.Contains(relRes.stdout, "released svc-a/w1-runtime-floors") {
+			t.Fatalf("unexpected release stdout: %s", relRes.stdout)
+		}
+	})
+
+	t.Run("fleet_run_concurrency_cli", func(t *testing.T) {
+		assertExitCode(t, runLatis(t, workDir, "fleet", "run", "--repos", workDir, "--concurrency", "0"), 2)
+		assertExitCode(t, runLatis(t, workDir, "fleet", "run", "--repos", workDir, "--concurrency", "65"), 2)
+
+		repoA := filepath.Join(workDir, "cli-conc-a")
+		mustA := initTestGitRepo(t, repoA)
+		writeTestFile(t, repoA, "nginx/site.conf", "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n")
+		mustA("add", ".")
+		mustA("commit", "-m", "initial")
+
+		repoB := filepath.Join(workDir, "cli-conc-b")
+		mustB := initTestGitRepo(t, repoB)
+		writeTestFile(t, repoB, "nginx/site.conf", "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n")
+		mustB("add", ".")
+		mustB("commit", "-m", "initial")
+
+		stateDir := filepath.Join(workDir, "cli-conc-state")
+		fixCmd := `printf 'server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n' > nginx/site.conf`
+		res := runLatis(t, workDir, "fleet", "run",
+			"--repos", repoA+","+repoB,
+			"--state-dir", stateDir,
+			"--migrate",
+			"--concurrency", "2",
+			"--max-retries", "1",
+			"--agent-cmd", fixCmd,
+		)
+		assertExitCode(t, res, 0)
+		var rep struct {
+			Summary struct {
+				Completed     int `json:"completed"`
+				Failed        int `json:"failed"`
+				LocalBranches int `json:"local_branches"`
+			} `json:"summary"`
+		}
+		if err := json.Unmarshal([]byte(res.stdout), &rep); err != nil {
+			t.Fatalf("parse concurrent CLI report: %v\n%s", err, res.stdout)
+		}
+		if rep.Summary.Completed != 2 || rep.Summary.Failed != 0 || rep.Summary.LocalBranches != 2 {
+			t.Fatalf("unexpected concurrent CLI summary: %+v", rep.Summary)
+		}
+	})
+}

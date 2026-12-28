@@ -50,3 +50,5 @@ ctx_9f_policydiff_binding_witness	context	sat	internal/receipt/verify.go	interna
 proof_9f_policydiff_receipt_binding	property	unsat	internal/receipt/verify.go	internal/receipt/receipt_test.go
 ctx_10a_rollout_witness	context	sat	internal/fleet/rollout.go	internal/fleet/rollout_test.go
 proof_10a_rollout_lifecycle_soundness	property	unsat	internal/fleet/rollout.go	internal/fleet/rollout_test.go
+ctx_10b_lease_witness	context	sat	internal/fleet/lease.go	internal/fleet/concurrency_model_test.go
+proof_10b_lease_fencing_budget_soundness	property	unsat	internal/fleet/lease.go	internal/fleet/concurrency_model_test.go

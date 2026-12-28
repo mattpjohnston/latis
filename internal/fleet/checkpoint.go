@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -35,6 +36,7 @@ func NewCheckpoint(fleetName, policyName, stateDir string, budget Budget, now ti
 		Budget:    budget,
 		Repos:     map[string]RepoCheckpoint{},
 		PRs:       map[string]TrackedPR{},
+		Leases:    map[string]TaskLease{},
 	}
 }
 
@@ -58,8 +60,13 @@ func LoadCheckpoint(stateDir string) (*Checkpoint, error) {
 		return nil, fmt.Errorf("read fleet checkpoint %s: %w", ckptDisplayPath, err)
 	}
 
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, errors.New("parse fleet checkpoint: checkpoint must be a JSON object")
+	}
+
 	var ckpt Checkpoint
-	if err := json.Unmarshal(data, &ckpt); err != nil {
+	if err := json.Unmarshal(trimmed, &ckpt); err != nil {
 		return nil, fmt.Errorf("parse fleet checkpoint: %w", err)
 	}
 	if ckpt.Version == "" {
@@ -73,6 +80,9 @@ func LoadCheckpoint(stateDir string) (*Checkpoint, error) {
 	if ckpt.PRs == nil {
 		ckpt.PRs = map[string]TrackedPR{}
 	}
+	if ckpt.Leases == nil {
+		ckpt.Leases = map[string]TaskLease{}
+	}
 	for id, rc := range ckpt.Repos {
 		if rc.RepoID == "" {
 			rc.RepoID = id
@@ -83,6 +93,12 @@ func LoadCheckpoint(stateDir string) (*Checkpoint, error) {
 		if pr.Key == "" {
 			pr.Key = key
 			ckpt.PRs[key] = pr
+		}
+	}
+	for key, lease := range ckpt.Leases {
+		if lease.TaskID == "" {
+			lease.TaskID = key
+			ckpt.Leases[key] = lease
 		}
 	}
 	if err := ckpt.ValidateInvariants(); err != nil {
@@ -104,6 +120,9 @@ func (c *Checkpoint) Save(stateDir string) error {
 	}
 	if c.PRs == nil {
 		c.PRs = map[string]TrackedPR{}
+	}
+	if c.Leases == nil {
+		c.Leases = map[string]TaskLease{}
 	}
 	if err := c.ValidateInvariants(); err != nil {
 		return err
@@ -383,6 +402,16 @@ func writeConfinedArtifact(stateDir, relPath string, data []byte) error {
 			}
 			if info, statErr := root.Lstat(cur); errors.Is(statErr, os.ErrNotExist) {
 				if mkErr := root.Mkdir(cur, 0o750); mkErr != nil {
+					if errors.Is(mkErr, os.ErrExist) {
+						info2, statErr2 := root.Lstat(cur)
+						if statErr2 != nil {
+							return fmt.Errorf("stat state subdir %s: %w", cur, statErr2)
+						}
+						if info2.Mode()&os.ModeSymlink != 0 || !info2.IsDir() {
+							return fmt.Errorf("state subdir %s must be a regular directory (symlinks are not allowed)", cur)
+						}
+						continue
+					}
 					return fmt.Errorf("create state subdir %s: %w", cur, mkErr)
 				}
 			} else if statErr != nil {
@@ -703,6 +732,9 @@ func (c *Checkpoint) UpsertPR(pr TrackedPR) (newlyOpened bool, err error) {
 	pr.Key = PRKey(pr.RepoID, pr.StepID)
 	if c.PRs == nil {
 		c.PRs = map[string]TrackedPR{}
+	}
+	if c.Leases == nil {
+		c.Leases = map[string]TaskLease{}
 	}
 	prev, existed := c.PRs[pr.Key]
 	if existed && prev.RepoPath != "" && pr.RepoPath != "" && prev.RepoPath != pr.RepoPath {

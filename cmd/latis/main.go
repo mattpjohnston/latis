@@ -674,6 +674,10 @@ func runPlan(ctx context.Context, args []string) (int, error) {
 	baseBranch := fs.String("base", "main", "base git branch for Wave 1 pull requests")
 	inputPath := fs.String("input", "", "optional JSON input from 'latis scan' or 'latis probe'")
 	flagTests := fs.Bool("include-tests", false, "include findings in test files when scanning a repo")
+	nextOnly := fs.Bool("next", false, "emit only dependency-ready claimable steps")
+	completedCSV := fs.String("completed", "", "comma-separated completed step IDs (requires --next)")
+	stateDir := fs.String("state-dir", "", "fleet state directory to exclude active unexpired leases (requires --next)")
+	includeLive := fs.Bool("include-live", false, "include live-infra steps in --next output (requires --next)")
 	markdownPath := fs.String("markdown", "", "write Markdown remediation checklist to path")
 	jsonOut := fs.Bool("json", true, "print JSON remediation plan to stdout (false prints Markdown)")
 
@@ -689,11 +693,18 @@ func runPlan(ctx context.Context, args []string) (int, error) {
 		return 2, err
 	}
 	packExplicit := false
+	nextFlagUsed := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "pack" {
+		switch f.Name {
+		case "pack":
 			packExplicit = true
+		case "completed", "state-dir", "include-live":
+			nextFlagUsed = true
 		}
 	})
+	if !*nextOnly && nextFlagUsed {
+		return 2, errors.New("--completed, --state-dir, and --include-live require --next")
+	}
 
 	var scanRes *model.ScanResult
 	if *inputPath != "" {
@@ -729,6 +740,120 @@ func runPlan(ctx context.Context, args []string) (int, error) {
 	}
 
 	remPlan := plan.Build(scanRes, *baseBranch)
+	if *nextOnly {
+		completedMap := map[string]bool{}
+		var completedList []string
+		for _, tok := range strings.Split(*completedCSV, ",") {
+			id := strings.TrimSpace(tok)
+			if id == "" || completedMap[id] {
+				continue
+			}
+			completedMap[id] = true
+			completedList = append(completedList, id)
+		}
+		sort.Strings(completedList)
+
+		activeLeaseMap := map[string]bool{}
+		var activeLeaseList []string
+		if strings.TrimSpace(*stateDir) != "" {
+			ckpt, ckptErr := fleet.LoadCheckpoint(*stateDir)
+			if ckptErr != nil && !errors.Is(ckptErr, os.ErrNotExist) {
+				return 1, ckptErr
+			}
+			if ckpt != nil {
+				repoBase := ""
+				absPlanRepo := ""
+				if *inputPath == "" {
+					if absRepo, absErr := filepath.Abs(repo); absErr == nil {
+						absPlanRepo = filepath.Clean(absRepo)
+						repoBase = filepath.Base(absPlanRepo)
+					}
+				} else if remPlan.Repo != "" {
+					if filepath.IsAbs(remPlan.Repo) {
+						absPlanRepo = filepath.Clean(remPlan.Repo)
+					} else if absRepo, absErr := filepath.Abs(remPlan.Repo); absErr == nil {
+						if _, statErr := os.Stat(absRepo); statErr == nil {
+							absPlanRepo = filepath.Clean(absRepo)
+						}
+					}
+					base := filepath.Base(remPlan.Repo)
+					if base != "." && base != "/" && base != string(filepath.Separator) {
+						repoBase = base
+					}
+				}
+				activeLeaseSet := map[string]bool{}
+				for _, lease := range ckpt.ActiveLeases(time.Now().UTC()) {
+					matched := false
+					if rc, hasRC := ckpt.Repos[lease.RepoID]; hasRC && rc.RepoPath != "" {
+						// When the checkpoint binds repo_id to a concrete path, match strictly by
+						// canonical cleaned path so distinct checkouts sharing a basename never collide.
+						if absPlanRepo != "" {
+							cleanRCPath := filepath.Clean(rc.RepoPath)
+							if !filepath.IsAbs(cleanRCPath) {
+								if absRC, absErr := filepath.Abs(cleanRCPath); absErr == nil {
+									cleanRCPath = filepath.Clean(absRC)
+								}
+							}
+							matched = cleanRCPath == absPlanRepo
+						}
+					} else {
+						matched = lease.RepoID == remPlan.Repo || (repoBase != "" && lease.RepoID == repoBase)
+					}
+					if !matched {
+						continue
+					}
+					if !activeLeaseSet[lease.StepID] {
+						activeLeaseSet[lease.StepID] = true
+						activeLeaseList = append(activeLeaseList, lease.StepID)
+					}
+					if lease.StepID == "repo" {
+						for _, s := range remPlan.Steps {
+							activeLeaseMap[s.ID] = true
+						}
+					} else {
+						activeLeaseMap[lease.StepID] = true
+					}
+				}
+				sort.Strings(activeLeaseList)
+			}
+		}
+
+		nextSteps := plan.NextClaimableSteps(remPlan, completedMap, activeLeaseMap, *includeLive)
+		nextOut := struct {
+			Repo         string       `json:"repo"`
+			Policy       string       `json:"policy"`
+			Pack         model.PackID `json:"pack,omitempty"`
+			BaseBranch   string       `json:"base_branch"`
+			Completed    []string     `json:"completed,omitempty"`
+			ActiveLeases []string     `json:"active_leases,omitempty"`
+			IncludeLive  bool         `json:"include_live,omitempty"`
+			TotalSteps   int          `json:"total_steps"`
+			Steps        []plan.Step  `json:"steps"`
+		}{
+			Repo:         remPlan.Repo,
+			Policy:       remPlan.Policy,
+			Pack:         remPlan.Pack,
+			BaseBranch:   remPlan.BaseBranch,
+			Completed:    completedList,
+			ActiveLeases: activeLeaseList,
+			IncludeLive:  *includeLive,
+			TotalSteps:   len(nextSteps),
+			Steps:        nextSteps,
+		}
+		md := renderNextPlanMarkdown(remPlan.Repo, nextSteps)
+		if *markdownPath != "" {
+			if err := os.WriteFile(*markdownPath, []byte(md), 0o600); err != nil {
+				return 1, err
+			}
+		}
+		if *jsonOut {
+			writeJSON(nextOut)
+		} else {
+			fmt.Print(md)
+		}
+		return 0, nil
+	}
+
 	if *markdownPath != "" {
 		if err := os.WriteFile(*markdownPath, []byte(plan.RenderMarkdown(remPlan)), 0o600); err != nil {
 			return 1, err
@@ -741,6 +866,35 @@ func runPlan(ctx context.Context, args []string) (int, error) {
 		fmt.Print(plan.RenderMarkdown(remPlan))
 	}
 	return 0, nil
+}
+
+func renderNextPlanMarkdown(repo string, steps []plan.Step) string {
+	var b strings.Builder
+	noun := "steps"
+	if len(steps) == 1 {
+		noun = "step"
+	}
+	fmt.Fprintf(&b, "# Latis Next Claimable Steps\n\n")
+	fmt.Fprintf(&b, "Claimable: %d %s for `%s`\n\n", len(steps), noun, model.SanitizeDisplayText(repo))
+	if len(steps) == 0 {
+		b.WriteString("No claimable steps are currently ready.\n")
+		return b.String()
+	}
+	b.WriteString("| Wave | Step | Scope | Branch | Depends on | Findings |\n")
+	b.WriteString("| --- | --- | --- | --- | --- | --- |\n")
+	for _, s := range steps {
+		deps := "none"
+		if len(s.DependsOn) > 0 {
+			deps = strings.Join(s.DependsOn, ", ")
+		}
+		branch := "-"
+		if s.Branch != "" {
+			branch = "`" + model.SanitizeDisplayText(s.Branch) + "`"
+		}
+		fmt.Fprintf(&b, "| %d | `%s` | `%s` | %s | %s | %d |\n",
+			s.Wave, model.SanitizeDisplayText(s.ID), model.SanitizeDisplayText(string(s.Scope)), branch, model.SanitizeDisplayText(deps), s.FindingCount)
+	}
+	return b.String()
 }
 
 func loadScanInput(path string) (*model.ScanResult, error) {
@@ -1484,7 +1638,7 @@ func renderRollupText(sum *rollup.Summary) string {
 
 func runFleet(ctx context.Context, args []string) (int, error) {
 	if len(args) == 0 {
-		return 2, errors.New("fleet subcommand is required (valid: run, status, prs, verify-rollout; run 'latis fleet --help')")
+		return 2, errors.New("fleet subcommand is required (valid: run, status, prs, verify-rollout, claim, renew, release; run 'latis fleet --help')")
 	}
 	switch args[0] {
 	case "-h", "--help", "help":
@@ -1512,6 +1666,7 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		probeVantageName := fs.String("probe-vantage", string(probe.VantageExternal), "live probe network vantage (external | internal)")
 		probeTimeout := fs.Duration("probe-timeout", 5*time.Second, "per-endpoint dial timeout when --probe-live is set")
 		probeConcurrency := fs.Int("probe-concurrency", 8, "concurrent live probes per repo when --probe-live is set")
+		concurrency := fs.Int("concurrency", 1, fmt.Sprintf("bounded parallel repo workers for migration (1..%d)", fleet.MaxConcurrency))
 		doMigrate := fs.Bool("migrate", false, "execute wave-budgeted autonomous remediation across candidate repositories")
 		dryRun := fs.Bool("dry-run", false, "emit remediation plans and briefs without editing files or creating branches")
 		maxWave := fs.Int("max-wave", 0, "global wave ceiling (0 = all waves 1..3; 1..3 caps remediation wave)")
@@ -1601,6 +1756,9 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		if *probeConcurrency <= 0 {
 			return failValidation(fmt.Errorf("invalid --probe-concurrency %d (must be > 0)", *probeConcurrency))
 		}
+		if *concurrency < 1 || *concurrency > fleet.MaxConcurrency {
+			return failValidation(fmt.Errorf("invalid --concurrency %d (valid: 1..%d)", *concurrency, fleet.MaxConcurrency))
+		}
 		if *probeLive && !*discoverEndpoints {
 			return failValidation(fmt.Errorf("--probe-live requires --discover=true"))
 		}
@@ -1687,6 +1845,7 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 			ProbeVantage:      probeVantage,
 			ProbeTimeout:      *probeTimeout,
 			ProbeConcurrency:  *probeConcurrency,
+			Concurrency:       *concurrency,
 			Migrate:           *doMigrate,
 			DryRun:            *dryRun,
 			Budget: fleet.Budget{
@@ -1884,8 +2043,129 @@ func runFleet(ctx context.Context, args []string) (int, error) {
 		}
 		return 0, nil
 
+	case "claim":
+		fs := newFlagSet("fleet claim", "latis fleet claim --repo <id> --step <id> --owner <id> [flags]")
+		stateDir := fs.String("state-dir", fleet.DefaultStateDir, "fleet state directory containing checkpoint.json")
+		repoID := fs.String("repo", "", "repository ID (required)")
+		stepID := fs.String("step", "", "step ID (required)")
+		ownerID := fs.String("owner", "", "lease owner ID (required)")
+		ttl := fs.Duration("ttl", fleet.DefaultLeaseTTL, "lease duration (must be > 0)")
+		reserveRepos := fs.Int("reserve-repos", 1, "repos budget reservation (>= 0)")
+		reserveSteps := fs.Int("reserve-steps", 1, "steps budget reservation (>= 0)")
+		reservePRs := fs.Int("reserve-prs", 0, "open PRs budget reservation (>= 0)")
+		worktree := fs.String("worktree", "", "optional worktree path associated with the lease")
+		jsonOut := fs.Bool("json", true, "print claimed TaskLease JSON to stdout")
+		posArgs, err := parseInterleavedFlags(fs, args[1:])
+		if err != nil {
+			return 2, err
+		}
+		if len(posArgs) > 0 {
+			return 2, fmt.Errorf("unexpected positional arguments to fleet claim: %v", posArgs)
+		}
+		if strings.TrimSpace(*repoID) == "" || strings.TrimSpace(*stepID) == "" || strings.TrimSpace(*ownerID) == "" {
+			return 2, errors.New("--repo, --step, and --owner are required")
+		}
+		if *ttl <= 0 || *ttl > fleet.MaxLeaseTTL {
+			return 2, fmt.Errorf("invalid --ttl %s (must be > 0 and <= %s)", *ttl, fleet.MaxLeaseTTL)
+		}
+		if *reserveRepos < 0 || *reserveSteps < 0 || *reservePRs < 0 {
+			return 2, errors.New("--reserve-repos, --reserve-steps, and --reserve-prs must be >= 0")
+		}
+		lease, err := fleet.ClaimTask(ctx, *stateDir, fleet.ClaimRequest{
+			RepoID:        *repoID,
+			StepID:        *stepID,
+			OwnerID:       *ownerID,
+			TTL:           *ttl,
+			ReservedRepos: *reserveRepos,
+			ReservedSteps: *reserveSteps,
+			ReservedPRs:   *reservePRs,
+			WorktreePath:  *worktree,
+		}, time.Now)
+		if err != nil {
+			return 1, err
+		}
+		if *jsonOut {
+			writeJSON(lease)
+		} else {
+			fmt.Printf("claimed %s owner=%s token=%d expires_at=%s\n", lease.TaskID, lease.OwnerID, lease.FencingToken, lease.ExpiresAt)
+		}
+		return 0, nil
+
+	case "renew":
+		fs := newFlagSet("fleet renew", "latis fleet renew --repo <id> --step <id> --owner <id> --token <n> [flags]")
+		stateDir := fs.String("state-dir", fleet.DefaultStateDir, "fleet state directory containing checkpoint.json")
+		repoID := fs.String("repo", "", "repository ID (required)")
+		stepID := fs.String("step", "", "step ID (required)")
+		ownerID := fs.String("owner", "", "lease owner ID (required)")
+		token := fs.Uint64("token", 0, "current fencing token (required, > 0)")
+		ttl := fs.Duration("ttl", fleet.DefaultLeaseTTL, "extension duration from now (must be > 0)")
+		jsonOut := fs.Bool("json", true, "print renewed TaskLease JSON to stdout")
+		posArgs, err := parseInterleavedFlags(fs, args[1:])
+		if err != nil {
+			return 2, err
+		}
+		if len(posArgs) > 0 {
+			return 2, fmt.Errorf("unexpected positional arguments to fleet renew: %v", posArgs)
+		}
+		if strings.TrimSpace(*repoID) == "" || strings.TrimSpace(*stepID) == "" || strings.TrimSpace(*ownerID) == "" || *token == 0 {
+			return 2, errors.New("--repo, --step, --owner, and --token (> 0) are required")
+		}
+		if *ttl <= 0 || *ttl > fleet.MaxLeaseTTL {
+			return 2, fmt.Errorf("invalid --ttl %s (must be > 0 and <= %s)", *ttl, fleet.MaxLeaseTTL)
+		}
+		lease, err := fleet.RenewLease(ctx, *stateDir, fleet.RenewRequest{
+			RepoID:       *repoID,
+			StepID:       *stepID,
+			OwnerID:      *ownerID,
+			FencingToken: *token,
+			TTL:          *ttl,
+		}, time.Now)
+		if err != nil {
+			return 1, err
+		}
+		if *jsonOut {
+			writeJSON(lease)
+		} else {
+			fmt.Printf("renewed %s owner=%s token=%d expires_at=%s\n", lease.TaskID, lease.OwnerID, lease.FencingToken, lease.ExpiresAt)
+		}
+		return 0, nil
+
+	case "release":
+		fs := newFlagSet("fleet release", "latis fleet release --repo <id> --step <id> --owner <id> --token <n> [flags]")
+		stateDir := fs.String("state-dir", fleet.DefaultStateDir, "fleet state directory containing checkpoint.json")
+		repoID := fs.String("repo", "", "repository ID (required)")
+		stepID := fs.String("step", "", "step ID (required)")
+		ownerID := fs.String("owner", "", "lease owner ID (required)")
+		token := fs.Uint64("token", 0, "current fencing token (required, > 0)")
+		jsonOut := fs.Bool("json", true, "print released TaskLease JSON to stdout")
+		posArgs, err := parseInterleavedFlags(fs, args[1:])
+		if err != nil {
+			return 2, err
+		}
+		if len(posArgs) > 0 {
+			return 2, fmt.Errorf("unexpected positional arguments to fleet release: %v", posArgs)
+		}
+		if strings.TrimSpace(*repoID) == "" || strings.TrimSpace(*stepID) == "" || strings.TrimSpace(*ownerID) == "" || *token == 0 {
+			return 2, errors.New("--repo, --step, --owner, and --token (> 0) are required")
+		}
+		lease, err := fleet.ReleaseLease(ctx, *stateDir, fleet.ReleaseRequest{
+			RepoID:       *repoID,
+			StepID:       *stepID,
+			OwnerID:      *ownerID,
+			FencingToken: *token,
+		}, time.Now)
+		if err != nil {
+			return 1, err
+		}
+		if *jsonOut {
+			writeJSON(lease)
+		} else {
+			fmt.Printf("released %s owner=%s token=%d\n", lease.TaskID, lease.OwnerID, lease.FencingToken)
+		}
+		return 0, nil
+
 	default:
-		return 2, fmt.Errorf("unknown fleet subcommand %q (valid: run, status, prs, verify-rollout)", args[0])
+		return 2, fmt.Errorf("unknown fleet subcommand %q (valid: run, status, prs, verify-rollout, claim, renew, release)", args[0])
 	}
 }
 

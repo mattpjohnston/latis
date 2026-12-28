@@ -311,22 +311,41 @@ type RollupArtifacts struct {
 	CBOMFiles   []string        `json:"cbom_files,omitempty"`
 }
 
+// TaskLease records an exclusive, fenced, expiring lease over a fleet task (repo_id/step_id)
+// together with its reserved share of fleet budget counters.
+type TaskLease struct {
+	TaskID        string `json:"task_id"`
+	RepoID        string `json:"repo_id"`
+	StepID        string `json:"step_id"`
+	OwnerID       string `json:"owner_id"`
+	FencingToken  uint64 `json:"fencing_token"`
+	AcquiredAt    string `json:"acquired_at"`
+	ExpiresAt     string `json:"expires_at"`
+	ReservedRepos int    `json:"reserved_repos,omitempty"`
+	ReservedSteps int    `json:"reserved_steps,omitempty"`
+	ReservedPRs   int    `json:"reserved_prs,omitempty"`
+	WorktreePath  string `json:"worktree_path,omitempty"`
+}
+
 // Checkpoint is the atomic, resumable fleet state persisted at <state-dir>/checkpoint.json.
 type Checkpoint struct {
-	Version        string                    `json:"version"`
-	FleetName      string                    `json:"fleet_name,omitempty"`
-	Policy         string                    `json:"policy,omitempty"`
-	Pack           model.PackID              `json:"pack,omitempty"`
-	StateDir       string                    `json:"state_dir,omitempty"`
-	MigrateEnabled bool                      `json:"migrate_enabled,omitempty"`
-	DryRun         bool                      `json:"dry_run,omitempty"`
-	CreatedAt      string                    `json:"created_at,omitempty"`
-	UpdatedAt      string                    `json:"updated_at,omitempty"`
-	Budget         Budget                    `json:"budget"`
-	Usage          BudgetUsage               `json:"usage"`
-	Repos          map[string]RepoCheckpoint `json:"repos"`
-	PRs            map[string]TrackedPR      `json:"prs"`
-	Rollup         *RollupArtifacts          `json:"rollup,omitempty"`
+	Version             string                    `json:"version"`
+	FleetName           string                    `json:"fleet_name,omitempty"`
+	Policy              string                    `json:"policy,omitempty"`
+	Pack                model.PackID              `json:"pack,omitempty"`
+	StateDir            string                    `json:"state_dir,omitempty"`
+	MigrateEnabled      bool                      `json:"migrate_enabled,omitempty"`
+	DryRun              bool                      `json:"dry_run,omitempty"`
+	CreatedAt           string                    `json:"created_at,omitempty"`
+	UpdatedAt           string                    `json:"updated_at,omitempty"`
+	Budget              Budget                    `json:"budget"`
+	Usage               BudgetUsage               `json:"usage"`
+	Repos               map[string]RepoCheckpoint `json:"repos"`
+	PRs                 map[string]TrackedPR      `json:"prs"`
+	Leases              map[string]TaskLease      `json:"leases,omitempty"`
+	NextFencingToken    uint64                    `json:"next_fencing_token,omitempty"`
+	StandalonePRsOpened int                       `json:"standalone_prs_opened,omitempty"`
+	Rollup              *RollupArtifacts          `json:"rollup,omitempty"`
 }
 
 // Options configures a `latis fleet run` orchestration pass.
@@ -350,6 +369,7 @@ type Options struct {
 	ProbeVantage       probe.Vantage
 	ProbeTimeout       time.Duration
 	ProbeConcurrency   int
+	Concurrency        int
 	Migrate            bool
 	DryRun             bool
 	Budget             Budget
@@ -422,6 +442,12 @@ type Report struct {
 	ElapsedMS      float64          `json:"elapsed_ms,omitempty"`
 }
 
+// hasUnreachableProbe reports whether the latest recorded probe observation saw unreachable targets.
+func (rc RepoCheckpoint) hasUnreachableProbe() bool {
+	return rc.Probe != nil && rc.Probe.TargetsProbed > 0 &&
+		(rc.Probe.Unreachable > 0 || rc.Probe.Reachable < rc.Probe.TargetsProbed)
+}
+
 // HasPendingRollout reports whether any repository has unresolved live-infra rollout steps.
 func (r *Report) HasPendingRollout() bool {
 	if r == nil {
@@ -431,7 +457,7 @@ func (r *Report) HasPendingRollout() bool {
 		return true
 	}
 	for _, repo := range r.Repos {
-		if repo.Status == RepoAwaitingRollout || len(repo.AwaitingRolloutSteps) > 0 {
+		if repo.Status == RepoAwaitingRollout || len(repo.AwaitingRolloutSteps) > 0 || repo.hasUnreachableProbe() {
 			return true
 		}
 	}
