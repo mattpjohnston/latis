@@ -264,6 +264,16 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 		return nil, initLockErr
 	}
 	loaded, loadErr := LoadCheckpoint(absStateDir)
+	if loadErr == nil {
+		// Holding stateDirRunLockRelPath proves no other fleet.Run process is alive,
+		// so reap stale fleet-internal worker leases immediately before resuming or validating budgets.
+		if reapedInternal := loaded.reapInternalLeases(nowFn()); len(reapedInternal) > 0 {
+			if saveErr := loaded.Save(absStateDir); saveErr != nil {
+				releaseInitLock()
+				return nil, saveErr
+			}
+		}
+	}
 	releaseInitLock()
 	if loadErr == nil {
 		lastDiskUsage = loaded.Usage
@@ -288,6 +298,13 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 			}
 			for key, pr := range loaded.PRs {
 				ckpt.PRs[key] = pr
+			}
+			// Preserve unresolved pending-rollout records before the first Stage 1 save so
+			// --fail-fast, cancellation, crashes, or --tags subsets never drop sibling rollout obligations.
+			for id, rc := range loaded.Repos {
+				if rc.hasPendingRollout() {
+					ckpt.Repos[id] = rc
+				}
 			}
 			// Preserve monotonic fencing counter, cumulative standalone PRs, and unexpired active leases
 			// across non-resume runs so fencing tokens are never reissued, live workers cannot be
@@ -688,9 +705,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 		remPlan := plan.Build(planScan, tgt.BaseBranch)
 		repoSteps := executableRepoSteps(remPlan.Steps, tgt.Targets)
 		liveSteps := liveInfraSteps(remPlan.Steps)
-		priorUnreachableRollout := hadPrior && priorSamePack && priorRC.hasUnreachableProbe()
-		preservePriorRollout := !opts.ProbeLive && hadPrior && priorSamePack &&
-			(priorRC.Status == RepoAwaitingRollout || len(priorRC.AwaitingRolloutSteps) > 0 || priorUnreachableRollout)
+		preservePriorRollout := !opts.ProbeLive && hadPrior && priorSamePack && priorRC.hasPendingRollout()
 		if preservePriorRollout {
 			preservePriorRolloutMetadata(&rc, priorRC, hadPrior, priorSamePack)
 			rc.LivePlanSteps = max(rc.LivePlanSteps, len(liveSteps))
@@ -713,6 +728,7 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 		unreachableRollout := opts.ProbeLive && rc.Probe != nil && rc.Probe.TargetsProbed > 0 &&
 			(rc.Probe.Unreachable > 0 || rc.Probe.Reachable < rc.Probe.TargetsProbed)
 		rolloutPending := len(liveSteps) > 0 || unreachableRollout || preservePriorRollout
+		rc.RolloutPending = rolloutPending
 		waveCounts := map[int]int{}
 		planBranches := make(map[string]string, len(repoSteps))
 		for _, s := range repoSteps {
@@ -823,11 +839,14 @@ func Run(ctx context.Context, opts Options) (report *Report, runErr error) {
 		})
 	}
 
-	// Stage 2: Multi-repo estate CycloneDX CBOM rollup + DuckDB SQL generation.
+	// Stage 2: Build estate CycloneDX CBOM rollup + DuckDB SQL outside the short checkpoint lock,
+	// then reload and publish the rollup metadata atomically under lock.
+	rollupArt, rollupErr := buildAndWriteEstateRollupArtifacts(absStateDir, ckpt, activeIDs)
+	if rollupErr != nil {
+		return nil, rollupErr
+	}
 	if err := tx.withLock(ctx, func(c *Checkpoint) error {
-		if err := buildAndWriteEstateRollup(absStateDir, c, activeIDs); err != nil {
-			return err
-		}
+		c.Rollup = rollupArt
 		c.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
 		return nil
 	}); err != nil {
@@ -1375,12 +1394,10 @@ type remotePRView struct {
 }
 
 func preservePriorRolloutMetadata(rc *RepoCheckpoint, priorRC RepoCheckpoint, hadPrior, priorSamePack bool) {
-	if !hadPrior || !priorSamePack {
+	if !hadPrior || !priorSamePack || !priorRC.hasPendingRollout() {
 		return
 	}
-	if priorRC.Status != RepoAwaitingRollout && len(priorRC.AwaitingRolloutSteps) == 0 && !priorRC.hasUnreachableProbe() {
-		return
-	}
+	rc.RolloutPending = true
 	if priorRC.Probe != nil {
 		copiedProbe := *priorRC.Probe
 		copiedProbe.FindingRules = slices.Clone(priorRC.Probe.FindingRules)
@@ -2063,6 +2080,8 @@ func executeBudgetedRepoMigrationWithSync(
 		sawFailed         bool
 		touchedRepo       bool
 		ranStep           bool
+		syncedSteps       int
+		syncedRepos       int
 		gateHandled       bool
 		stepFailureReason string
 		stepPlateauReason string
@@ -2374,7 +2393,7 @@ func executeBudgetedRepoMigrationWithSync(
 			var beforeGatePush func(string) error
 			if opts.OpenPRs {
 				beforeGatePush = func(targetSHA string) error {
-					return persistPendingUpdateSHA(ckpt, sharedSync, absStateDir, gateKey, targetSHA, nowFn)
+					return persistPendingUpdateSHA(ctx, ckpt, sharedSync, absStateDir, gateKey, targetSHA, nowFn)
 				}
 			}
 			syncedSHA, syncedOriginSHA, syncErr := syncAlreadyOpenedBranchWithOrigin(ctx, tgt.Path, gateBranch, tgt.BaseBranch, prevGate, priorGateLocalSHA, headSHA, gateCommitSHA, "", opts.OpenPRs, beforeGatePush)
@@ -2464,13 +2483,21 @@ func executeBudgetedRepoMigrationWithSync(
 				partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
 				return partialSum, RepoFailed, ranStep, "", saveErr
 			}
-			// Propagate terminal gate status (e.g. opened -> merged) to the shared checkpoint so
-			// subsequent step PR reservations immediately observe the freed MaxOpenPRs slot.
-			if sharedSync != nil && gateMergedOnOrigin {
-				if syncErr := sharedSync.syncPRStatusCtx(ctx, gateKey, ckpt.PRs[gateKey], nowFn); syncErr != nil {
+			// Persist gate PR state (including opened -> merged transitions) and first repo touch
+			// to the shared checkpoint so freed MaxOpenPRs slots and usage survive crashes.
+			if sharedSync != nil {
+				gateNewlyOpened := 0
+				if newlyOpened && !gateReservedBudget {
+					gateNewlyOpened = 1
+				}
+				reposDelta := ckpt.Usage.ReposMigrated - syncedRepos
+				stepsDelta := ckpt.Usage.StepsExecuted - syncedSteps
+				if syncErr := sharedSync.persistStepProgressCtx(ctx, []TrackedPR{ckpt.PRs[gateKey]}, gateNewlyOpened, stepsDelta, reposDelta, nowFn); syncErr != nil {
 					partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
 					return partialSum, RepoFailed, ranStep, "", syncErr
 				}
+				syncedRepos = ckpt.Usage.ReposMigrated
+				syncedSteps = ckpt.Usage.StepsExecuted
 			}
 		}
 	}
@@ -2677,6 +2704,8 @@ func executeBudgetedRepoMigrationWithSync(
 			chalName = migRep.Challenger
 		}
 
+		var stepPRsToSync []TrackedPR
+		stepNewlyOpened := 0
 		for _, sr := range migRep.Steps {
 			switch sr.Status {
 			case migrate.StatusVerified:
@@ -2718,7 +2747,7 @@ func executeBudgetedRepoMigrationWithSync(
 					var beforeStepPush func(string) error
 					if opts.OpenPRs {
 						beforeStepPush = func(targetSHA string) error {
-							return persistPendingUpdateSHA(ckpt, sharedSync, absStateDir, key, targetSHA, nowFn)
+							return persistPendingUpdateSHA(ctx, ckpt, sharedSync, absStateDir, key, targetSHA, nowFn)
 						}
 					}
 					syncedSHA, syncedOriginSHA, syncErr := syncAlreadyOpenedBranchWithOrigin(ctx, tgt.Path, sr.Branch, sr.BaseBranch, prev, priorStepLocalSHA, headSHA, sr.CommitSHA, sr.VerifiedTreeSHA, opts.OpenPRs, beforeStepPush)
@@ -2812,7 +2841,9 @@ func executeBudgetedRepoMigrationWithSync(
 					}
 					if newlyOpened && !stepReservedBudget {
 						ckpt.Usage.PRsOpened++
+						stepNewlyOpened++
 					}
+					stepPRsToSync = append(stepPRsToSync, ckpt.PRs[key])
 				}
 			case migrate.StatusPlateau:
 				stepReports = append(stepReports, sr)
@@ -2865,6 +2896,18 @@ func executeBudgetedRepoMigrationWithSync(
 			partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
 			return partialSum, RepoFailed, ranStep, "", saveErr
 		}
+		if sharedSync != nil {
+			reposDelta := ckpt.Usage.ReposMigrated - syncedRepos
+			stepsDelta := ckpt.Usage.StepsExecuted - syncedSteps
+			if len(stepPRsToSync) > 0 || stepNewlyOpened > 0 || stepsDelta > 0 || reposDelta > 0 {
+				if syncErr := sharedSync.persistStepProgressCtx(ctx, stepPRsToSync, stepNewlyOpened, stepsDelta, reposDelta, nowFn); syncErr != nil {
+					partialSum, _ := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
+					return partialSum, RepoFailed, ranStep, "", syncErr
+				}
+				syncedRepos = ckpt.Usage.ReposMigrated
+				syncedSteps = ckpt.Usage.StepsExecuted
+			}
+		}
 	}
 
 	sum, sumErr := finalizeMigrateSummary(runnerName, chalName, opts.DryRun, stepReports, absStateDir, tgt.ID)
@@ -2884,7 +2927,7 @@ func executeBudgetedRepoMigrationWithSync(
 	}
 }
 
-func buildAndWriteEstateRollup(absStateDir string, ckpt *Checkpoint, activeIDs map[string]bool) error {
+func buildAndWriteEstateRollupArtifacts(absStateDir string, ckpt *Checkpoint, activeIDs map[string]bool) (*RollupArtifacts, error) {
 	docs := make([]rollup.Document, 0, len(ckpt.Repos))
 	cbomRels := make([]string, 0, len(ckpt.Repos))
 	seenRel := map[string]bool{}
@@ -2925,28 +2968,27 @@ func buildAndWriteEstateRollup(absStateDir string, ckpt *Checkpoint, activeIDs m
 		}
 		if rc.Scan != nil {
 			if err := appendConfinedCBOM(rc.Scan.CBOMPath, rc.Scan.CBOMSHA256); err != nil {
-				return err
+				return nil, err
 			}
 		}
 		if rc.Probe != nil {
 			if err := appendConfinedCBOM(rc.Probe.CBOMPath, rc.Probe.CBOMSHA256); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
 
 	if len(docs) == 0 {
-		ckpt.Rollup = nil
-		return nil
+		return nil, nil
 	}
 
 	agg, err := rollup.AggregateDocuments(docs)
 	if err != nil {
-		return fmt.Errorf("aggregate fleet CBOM rollup: %w", err)
+		return nil, fmt.Errorf("aggregate fleet CBOM rollup: %w", err)
 	}
 	ndjsonBytes, err := rollup.RenderNDJSON(agg.Assets)
 	if err != nil {
-		return fmt.Errorf("render fleet estate NDJSON: %w", err)
+		return nil, fmt.Errorf("render fleet estate NDJSON: %w", err)
 	}
 	const (
 		ndjsonRel  = "estate-assets.ndjson"
@@ -2954,29 +2996,28 @@ func buildAndWriteEstateRollup(absStateDir string, ckpt *Checkpoint, activeIDs m
 		summaryRel = "estate-summary.json"
 	)
 	if writeErr := writeConfinedArtifact(absStateDir, ndjsonRel, ndjsonBytes); writeErr != nil {
-		return fmt.Errorf("write fleet estate NDJSON: %w", writeErr)
+		return nil, fmt.Errorf("write fleet estate NDJSON: %w", writeErr)
 	}
 	sqlText := rollup.RenderDuckDBSQL(ndjsonRel)
 	if writeErr := writeConfinedArtifact(absStateDir, sqlRel, []byte(sqlText)); writeErr != nil {
-		return fmt.Errorf("write fleet DuckDB SQL: %w", writeErr)
+		return nil, fmt.Errorf("write fleet DuckDB SQL: %w", writeErr)
 	}
 	summaryBytes, err := json.MarshalIndent(agg, "", "  ")
 	if err != nil {
-		return fmt.Errorf("marshal fleet estate summary: %w", err)
+		return nil, fmt.Errorf("marshal fleet estate summary: %w", err)
 	}
 	summaryBytes = append(summaryBytes, '\n')
 	if writeErr := writeConfinedArtifact(absStateDir, summaryRel, summaryBytes); writeErr != nil {
-		return fmt.Errorf("write fleet estate summary: %w", writeErr)
+		return nil, fmt.Errorf("write fleet estate summary: %w", writeErr)
 	}
 
-	ckpt.Rollup = &RollupArtifacts{
+	return &RollupArtifacts{
 		Summary:     agg,
 		NDJSONPath:  ndjsonRel,
 		SQLPath:     sqlRel,
 		SummaryPath: summaryRel,
 		CBOMFiles:   cbomRels,
-	}
-	return nil
+	}, nil
 }
 
 type repoWorktreeState struct {
@@ -4008,7 +4049,7 @@ func persistPendingPushedPR(
 	return reservedBudget, nil
 }
 
-func persistPendingUpdateSHA(ckpt *Checkpoint, sharedSync *sharedCheckpointSync, absStateDir, key, targetSHA string, nowFn func() time.Time) error {
+func persistPendingUpdateSHA(ctx context.Context, ckpt *Checkpoint, sharedSync *sharedCheckpointSync, absStateDir, key, targetSHA string, nowFn func() time.Time) error {
 	if ckpt == nil || strings.TrimSpace(targetSHA) == "" {
 		return nil
 	}
@@ -4028,7 +4069,7 @@ func persistPendingUpdateSHA(ckpt *Checkpoint, sharedSync *sharedCheckpointSync,
 		return err
 	}
 	if sharedSync != nil {
-		if syncErr := sharedSync.persistPendingUpdate(key, targetSHA, next, true, nowFn); syncErr != nil {
+		if syncErr := sharedSync.persistPendingUpdateCtx(ctx, key, targetSHA, next, true, nowFn); syncErr != nil {
 			ckpt.PRs[key] = prev
 			ckpt.UpdatedAt = prevUpdatedAt
 			_ = ckpt.Save(absStateDir)

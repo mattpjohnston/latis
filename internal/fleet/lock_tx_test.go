@@ -718,3 +718,444 @@ func TestFleetRunPreservesPendingRolloutAcrossFreshRunsAndStage1Errors(t *testin
 		t.Fatalf("expected resume after Stage 1 error to stay awaiting_rollout, got %+v", rcResume)
 	}
 }
+
+func TestMidRunLeaseConflictLetsInFlightReposComplete(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	mkRepo := func(name string) string {
+		return initGitRepo(t, filepath.Join(root, name), map[string]string{
+			"nginx/site.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+	}
+	repoA := mkRepo("svc-a")
+	repoB := mkRepo("svc-b")
+	repoC := mkRepo("svc-c")
+
+	var bothInFlight sync.WaitGroup
+	bothInFlight.Add(2)
+	var enteredCount atomic.Int32
+	release := make(chan struct{})
+	customRunner := &multiBlockingRunner{
+		onEnter: func() {
+			if enteredCount.Add(1) <= 2 {
+				bothInFlight.Done()
+			}
+			<-release
+		},
+	}
+
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	runDone := make(chan error, 1)
+	go func() {
+		_, rErr := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths:   []string{repoA, repoB, repoC},
+			StateDir:    stateDir,
+			Migrate:     true,
+			Concurrency: 2,
+			MaxRetries:  1,
+			Runner:      customRunner,
+			Now:         clockAt(now),
+		})
+		runDone <- rErr
+	}()
+
+	waitDone := make(chan struct{})
+	go func() {
+		bothInFlight.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(10 * time.Second):
+		close(release)
+		t.Fatal("timed out waiting for two in-flight repos")
+	}
+
+	// Claim queued repo C externally while A and B are migrating.
+	extC, err := fleet.ClaimTask(t.Context(), stateDir, fleet.ClaimRequest{
+		RepoID:        "svc-c",
+		StepID:        "repo",
+		OwnerID:       "ext-worker-c",
+		TTL:           5 * time.Minute,
+		ReservedRepos: 1,
+		ReservedSteps: 1,
+	}, clockAt(now.Add(5*time.Second)))
+	if err != nil {
+		close(release)
+		t.Fatalf("external ClaimTask on svc-c: %v", err)
+	}
+	close(release)
+
+	runErr := <-runDone
+	if !errors.Is(runErr, fleet.ErrLeaseConflict) {
+		t.Fatalf("expected ErrLeaseConflict from queued svc-c, got %v", runErr)
+	}
+
+	ckpt, loadErr := fleet.LoadCheckpoint(stateDir)
+	if loadErr != nil {
+		t.Fatal(loadErr)
+	}
+	for _, id := range []string{"svc-a", "svc-b"} {
+		rc := ckpt.Repos[id]
+		if rc.Status != fleet.RepoCompleted {
+			t.Fatalf("expected in-flight %s to complete cleanly without cancellation, got %+v", id, rc)
+		}
+	}
+	if gotC, ok := ckpt.Leases["svc-c/repo"]; !ok || gotC.FencingToken != extC.FencingToken {
+		t.Fatalf("expected external lease on svc-c preserved, got %+v", ckpt.Leases)
+	}
+}
+
+type multiBlockingRunner struct {
+	onEnter func()
+}
+
+func (r *multiBlockingRunner) Name() string { return "multi-blocking-runner" }
+
+func (r *multiBlockingRunner) Run(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+	if r.onEnter != nil {
+		r.onEnter()
+	}
+	target := filepath.Join(req.RepoRoot, "nginx", "site.conf")
+	fixed := "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n"
+	if err := os.WriteFile(target, []byte(fixed), 0o600); err != nil {
+		return migrate.AgentResponse{}, err
+	}
+	return migrate.AgentResponse{Output: "fixed nginx config"}, nil
+}
+
+func TestSequentialMigrationPersistsEachStepBeforeRepoCompletion(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	repo := initGitRepo(t, filepath.Join(root, "svc-seq"), map[string]string{
+		"go.mod":          "module example.com/svcseq\n\ngo 1.22\n",
+		"nginx/site.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+	})
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+
+	var midDisk *fleet.Checkpoint
+	runner := &stepInspectRunner{
+		stateDir: stateDir,
+		onStep2: func(ckpt *fleet.Checkpoint) {
+			midDisk = ckpt
+		},
+	}
+	rep, err := fleet.Run(t.Context(), fleet.Options{
+		RepoPaths:   []string{repo},
+		StateDir:    stateDir,
+		Migrate:     true,
+		Concurrency: 1,
+		MaxRetries:  1,
+		Runner:      runner,
+		Now:         clockAt(now),
+	})
+	if err != nil {
+		t.Fatalf("sequential multi-step fleet.Run: %v", err)
+	}
+	if rep.HasFailures() || rep.Summary.Completed != 1 {
+		t.Fatalf("unexpected report: %+v", rep.Summary)
+	}
+	if midDisk == nil {
+		t.Fatal("expected step 2 to inspect checkpoint.json mid-repo")
+	}
+	if midDisk.Usage.StepsExecuted != 1 || midDisk.Usage.ReposMigrated != 1 {
+		t.Fatalf("expected step 1 usage persisted on disk before step 2 finished, got %+v", midDisk.Usage)
+	}
+	if pr, ok := midDisk.PRs["svc-seq/w1-runtime-floors"]; !ok || pr.Status != fleet.PRStatusLocalBranch {
+		t.Fatalf("expected step 1 local_branch PR persisted mid-repo, got %+v", midDisk.PRs)
+	}
+	final, loadErr := fleet.LoadCheckpoint(stateDir)
+	if loadErr != nil {
+		t.Fatal(loadErr)
+	}
+	if final.Usage.StepsExecuted != 2 || final.Usage.ReposMigrated != 1 {
+		t.Fatalf("expected exact final usage (steps=2 repos=1) without double-counting, got %+v", final.Usage)
+	}
+}
+
+type stepInspectRunner struct {
+	stateDir string
+	onStep2  func(*fleet.Checkpoint)
+}
+
+func (r *stepInspectRunner) Name() string { return "step-inspect-runner" }
+
+func (r *stepInspectRunner) Run(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+	switch req.Step.ID {
+	case "w1-runtime-floors":
+		if err := os.WriteFile(filepath.Join(req.RepoRoot, "go.mod"), []byte("module example.com/svcseq\n\ngo 1.24\n"), 0o600); err != nil {
+			return migrate.AgentResponse{}, err
+		}
+	case "w2-tls-proxy":
+		if r.onStep2 != nil {
+			if ckpt, err := fleet.LoadCheckpoint(r.stateDir); err == nil {
+				r.onStep2(ckpt)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(req.RepoRoot, "nginx", "site.conf"), []byte("server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n"), 0o600); err != nil {
+			return migrate.AgentResponse{}, err
+		}
+	}
+	return migrate.AgentResponse{Output: "updated " + req.Step.ID}, nil
+}
+
+func TestFleetRunReapsOnlyInternalLeasesOnRestart(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	repo := initGitRepo(t, filepath.Join(root, "svc-int"), map[string]string{
+		"nginx/site.conf": "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n",
+	})
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	if mkErr := os.MkdirAll(stateDir, 0o750); mkErr != nil {
+		t.Fatal(mkErr)
+	}
+	raw := `{
+  "version": "1",
+  "budget": {},
+  "usage": {},
+  "repos": {},
+  "prs": {},
+  "next_fencing_token": 2,
+  "leases": {
+    "svc-int/repo": {
+      "task_id": "svc-int/repo",
+      "repo_id": "svc-int",
+      "step_id": "repo",
+      "owner_id": "dead-fleet-run",
+      "fencing_token": 1,
+      "acquired_at": "2026-12-28T12:00:00Z",
+      "expires_at": "2026-12-28T12:05:00Z",
+      "reserved_repos": 1,
+      "reserved_steps": 1,
+      "internal": true
+    },
+    "svc-ext/w1-runtime-floors": {
+      "task_id": "svc-ext/w1-runtime-floors",
+      "repo_id": "svc-ext",
+      "step_id": "w1-runtime-floors",
+      "owner_id": "ext-worker",
+      "fencing_token": 2,
+      "acquired_at": "2026-12-28T12:00:00Z",
+      "expires_at": "2026-12-28T12:05:00Z",
+      "reserved_repos": 1,
+      "reserved_steps": 1
+    }
+  }
+}`
+	if wErr := os.WriteFile(filepath.Join(stateDir, "checkpoint.json"), []byte(raw), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+
+	if _, err := fleet.Run(t.Context(), fleet.Options{
+		RepoPaths: []string{repo},
+		StateDir:  stateDir,
+		Migrate:   true,
+		Now:       clockAt(now.Add(10 * time.Second)),
+	}); err != nil {
+		t.Fatalf("fleet.Run should reap stale internal lease and succeed immediately: %v", err)
+	}
+	after, loadErr := fleet.LoadCheckpoint(stateDir)
+	if loadErr != nil {
+		t.Fatal(loadErr)
+	}
+	if _, hasInternal := after.Leases["svc-int/repo"]; hasInternal {
+		t.Fatalf("expected internal lease reaped, got %+v", after.Leases)
+	}
+	if _, hasExternal := after.Leases["svc-ext/w1-runtime-floors"]; !hasExternal {
+		t.Fatalf("expected external lease preserved, got %+v", after.Leases)
+	}
+}
+
+func TestNonResumePreservesSiblingPendingRolloutOnFailFast(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0o000 does not fail for uid 0")
+	}
+
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	repoA := initGitRepo(t, filepath.Join(root, "svc-a"), map[string]string{
+		"nginx/live.conf": "http {\n  server {\n    listen 443 ssl;\n    server_name a.example.invalid;\n    location / { return 200 \"ok\"; }\n  }\n}\n",
+	})
+	repoB := initGitRepo(t, filepath.Join(root, "svc-b"), map[string]string{
+		"nginx/live.conf": "http {\n  server {\n    listen 443 ssl;\n    server_name b.example.invalid;\n    location / { return 200 \"ok\"; }\n  }\n}\n",
+	})
+	ts := repoCommitTimestamp(t, repoA).Add(10 * time.Second)
+	if _, err := fleet.Run(t.Context(), fleet.Options{
+		RepoPaths:         []string{repoA, repoB},
+		StateDir:          stateDir,
+		Pack:              model.PackHardening,
+		DiscoverEndpoints: true,
+		ProbeLive:         true,
+		ProbeTimeout:      200 * time.Millisecond,
+		ProbeConcurrency:  1,
+		Now:               clockAt(ts),
+	}); err != nil {
+		t.Fatalf("seed pending rollout: %v", err)
+	}
+
+	nginxA := filepath.Join(repoA, "nginx")
+	if err := os.Chmod(nginxA, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	_, runErr := fleet.Run(t.Context(), fleet.Options{
+		RepoPaths:         []string{repoA, repoB},
+		StateDir:          stateDir,
+		Resume:            false,
+		FailFast:          true,
+		Pack:              model.PackHardening,
+		DiscoverEndpoints: true,
+		ProbeLive:         false,
+		Now:               clockAt(ts.Add(5 * time.Second)),
+	})
+	_ = os.Chmod(nginxA, 0o755)
+	if runErr != nil {
+		t.Fatalf("unexpected fatal error: %v", runErr)
+	}
+
+	after, loadErr := fleet.LoadCheckpoint(stateDir)
+	if loadErr != nil {
+		t.Fatal(loadErr)
+	}
+	if rcB, ok := after.Repos["svc-b"]; !ok || rcB.Status != fleet.RepoAwaitingRollout || !rcB.RolloutPending {
+		t.Fatalf("expected sibling svc-b pending rollout preserved after fail-fast on svc-a, got %+v", rcB)
+	}
+}
+
+func TestRolloutPendingFlagSurvivesReachableFindingsAndRepoFailure(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	repo := initGitRepo(t, filepath.Join(root, "svc-flag"), map[string]string{
+		"nginx/edge.conf": "http {\n  server {\n    listen 443 ssl;\n    server_name api.example.com;\n    ssl_protocols TLSv1.3;\n    ssl_ecdh_curve X25519MLKEM768;\n  }\n}\n",
+	})
+	ct := repoCommitTimestamp(t, repo)
+	headSHA := mustGit(t, repo, "rev-parse", "HEAD")
+
+	ckpt := fleet.NewCheckpoint("flag-fleet", string(policy.ProfileNSAHybrid2026), stateDir, fleet.Budget{}, ct.Add(5*time.Second))
+	ckpt.Repos["svc-flag"] = fleet.RepoCheckpoint{
+		RepoID:     "svc-flag",
+		RepoPath:   repo,
+		BaseBranch: "main",
+		Policy:     string(policy.ProfileNSAHybrid2026),
+		Pack:       model.PackPQC,
+		HeadSHA:    headSHA,
+		Status:     fleet.RepoAwaitingRollout,
+		Probe: &fleet.ProbeSummary{
+			EndpointsDiscovered:      1,
+			TargetsProbed:            1,
+			Reachable:                1,
+			ActiveFindings:           1,
+			ObservedAt:               ct.Add(5 * time.Second).Format(time.RFC3339Nano),
+			ObservationMaxAgeSeconds: 60,
+			Vantage:                  string(probe.VantageExternal),
+			TargetSpecs:              []string{"tls://api.example.com:443"},
+		},
+		UpdatedAt: ct.Add(5 * time.Second).Format(time.RFC3339),
+	}
+	if err := ckpt.Save(stateDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// Finding-bearing reachable failure must set RolloutPending: true.
+	if _, err := fleet.VerifyRollout(t.Context(), fleet.VerifyRolloutOptions{
+		StateDir: stateDir,
+		MaxAge:   60 * time.Second,
+		Now:      clockAt(ct.Add(15 * time.Second)),
+		ProbeFunc: func(_ context.Context, _ []probe.Target, _ probe.Options, pol policy.Policy) (*fleet.ProbeObservation, error) {
+			return &fleet.ProbeObservation{
+				ObservedAt: ct.Add(10 * time.Second),
+				Report: &probe.Report{
+					TargetsProbed: 1,
+					Reachable:     1,
+					Scan: &model.ScanResult{
+						Repo:   "svc-flag",
+						Policy: string(pol.Profile),
+						Pack:   pol.EffectivePack(),
+						ActiveFindings: []model.Finding{{
+							Fingerprint: "fp-1", RuleID: policy.RuleTLSKEX, File: "tls://api.example.com:443", Line: 1,
+							Message: "classical kex", Severity: model.SeverityError, EvidenceSource: model.EvidenceWire,
+						}},
+					},
+				},
+			}, nil
+		},
+	}); err != nil {
+		t.Fatalf("VerifyRollout: %v", err)
+	}
+	mid, loadErr := fleet.LoadCheckpoint(stateDir)
+	if loadErr != nil {
+		t.Fatal(loadErr)
+	}
+	rc := mid.Repos["svc-flag"]
+	if !rc.RolloutPending {
+		t.Fatalf("expected RolloutPending=true after finding-bearing VerifyRollout, got %+v", rc)
+	}
+	// Simulate a subsequent RepoFailed while RolloutPending remains true and AwaitingRolloutSteps is empty.
+	rc.Status = fleet.RepoFailed
+	mid.Repos["svc-flag"] = rc
+	if saveErr := mid.Save(stateDir); saveErr != nil {
+		t.Fatal(saveErr)
+	}
+	st, stErr := fleet.Status(stateDir)
+	if stErr != nil {
+		t.Fatal(stErr)
+	}
+	if !st.HasPendingRollout() {
+		t.Fatalf("expected HasPendingRollout=true for RepoFailed with RolloutPending=true, got %+v", st.Repos)
+	}
+	// VerifyRollout auto-selection must include it (even without --repo).
+	vRep, vErr := fleet.VerifyRollout(t.Context(), fleet.VerifyRolloutOptions{
+		StateDir: stateDir,
+		MaxAge:   60 * time.Second,
+		Now:      clockAt(ct.Add(20 * time.Second)),
+	})
+	if vErr != nil || vRep.ReposChecked != 1 {
+		t.Fatalf("expected VerifyRollout to select RolloutPending repo, got err=%v rep=%+v", vErr, vRep)
+	}
+	// Non-live fleet.Run must preserve awaiting_rollout rather than falsely marking RepoCompleted.
+	runRep, runErr := fleet.Run(t.Context(), fleet.Options{
+		RepoPaths: []string{repo},
+		StateDir:  stateDir,
+		Resume:    true,
+		Pack:      model.PackPQC,
+		Now:       clockAt(ct.Add(25 * time.Second)),
+	})
+	if runErr != nil {
+		t.Fatalf("fleet.Run after RepoFailed+RolloutPending: %v", runErr)
+	}
+	afterRun := findRepoCheckpoint(t, runRep.Repos, "svc-flag")
+	if afterRun.Status != fleet.RepoAwaitingRollout || !afterRun.RolloutPending {
+		t.Fatalf("expected awaiting_rollout with RolloutPending=true, got %+v", afterRun)
+	}
+}
+
+func TestHardLinkedLockFilesRejected(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	if err := os.MkdirAll(stateDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	txLock := filepath.Join(stateDir, ".latis-fleet.lock")
+	runLock := filepath.Join(stateDir, ".latis-fleet.run.lock")
+	if err := os.WriteFile(txLock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(txLock, runLock); err != nil {
+		t.Skipf("hard links unsupported: %v", err)
+	}
+	if _, err := fleet.ClaimTask(t.Context(), stateDir, fleet.ClaimRequest{
+		RepoID: "svc-a", StepID: "w1", OwnerID: "w1", TTL: time.Minute,
+	}, clockAt(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))); err == nil || !strings.Contains(err.Error(), "hard-linked") {
+		t.Fatalf("expected hard-linked lock rejection, got %v", err)
+	}
+}

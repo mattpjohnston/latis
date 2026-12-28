@@ -97,15 +97,15 @@ type ReleaseRequest struct {
 
 func validateLeaseStepID(stepID string) error {
 	if strings.TrimSpace(stepID) != stepID || stepID == "" {
-		return fmt.Errorf("%w: lease step_id %q must be non-empty and trimmed", ErrInvalidLeaseRequest, stepID)
+		return fmt.Errorf("lease step_id %q must be non-empty and trimmed", stepID)
 	}
 	if strings.ContainsRune(stepID, '/') {
-		return fmt.Errorf("%w: lease step_id %q must not contain '/'", ErrInvalidLeaseRequest, stepID)
+		return fmt.Errorf("lease step_id %q must not contain '/'", stepID)
 	}
 	for i := 0; i < len(stepID); i++ {
 		c := stepID[i]
 		if c <= 0x20 || c == 0x7f {
-			return fmt.Errorf("%w: lease step_id %q contains disallowed control or whitespace character", ErrInvalidLeaseRequest, stepID)
+			return fmt.Errorf("lease step_id %q contains disallowed control or whitespace character", stepID)
 		}
 	}
 	return nil
@@ -113,12 +113,12 @@ func validateLeaseStepID(stepID string) error {
 
 func validateLeaseOwnerID(ownerID string) error {
 	if strings.TrimSpace(ownerID) != ownerID || ownerID == "" {
-		return fmt.Errorf("%w: lease owner_id %q must be non-empty and trimmed", ErrInvalidLeaseRequest, ownerID)
+		return fmt.Errorf("lease owner_id %q must be non-empty and trimmed", ownerID)
 	}
 	for i := 0; i < len(ownerID); i++ {
 		c := ownerID[i]
 		if c <= 0x20 || c == 0x7f {
-			return fmt.Errorf("%w: lease owner_id %q contains disallowed control or whitespace character", ErrInvalidLeaseRequest, ownerID)
+			return fmt.Errorf("lease owner_id %q contains disallowed control or whitespace character", ownerID)
 		}
 	}
 	return nil
@@ -126,20 +126,20 @@ func validateLeaseOwnerID(ownerID string) error {
 
 func validateLeaseWorktreePath(wt string) error {
 	if strings.ContainsRune(wt, '\x00') {
-		return fmt.Errorf("%w: lease worktree_path contains NUL byte", ErrInvalidLeaseRequest)
+		return fmt.Errorf("lease worktree_path contains NUL byte")
 	}
 	if strings.TrimSpace(wt) != wt {
-		return fmt.Errorf("%w: lease worktree_path %q must be trimmed", ErrInvalidLeaseRequest, wt)
+		return fmt.Errorf("lease worktree_path %q must be trimmed", wt)
 	}
 	return nil
 }
 
 func validateLeaseTTL(ttl time.Duration) error {
 	if ttl <= 0 {
-		return fmt.Errorf("%w: invalid lease ttl %s (must be > 0)", ErrInvalidLeaseRequest, ttl)
+		return fmt.Errorf("invalid lease ttl %s (must be > 0)", ttl)
 	}
 	if ttl > MaxLeaseTTL {
-		return fmt.Errorf("%w: invalid lease ttl %s (must be <= %s)", ErrInvalidLeaseRequest, ttl, MaxLeaseTTL)
+		return fmt.Errorf("invalid lease ttl %s (must be <= %s)", ttl, MaxLeaseTTL)
 	}
 	return nil
 }
@@ -150,7 +150,7 @@ func resolveLeaseTaskID(taskID, repoID, stepID string) (string, error) {
 			return "", fmt.Errorf("%w: %w", ErrInvalidLeaseRequest, err)
 		}
 		if err := validateLeaseStepID(stepID); err != nil {
-			return "", err
+			return "", fmt.Errorf("%w: %w", ErrInvalidLeaseRequest, err)
 		}
 		want := PRKey(repoID, stepID)
 		if taskID != "" && taskID != want {
@@ -284,6 +284,30 @@ func (c *Checkpoint) activePRBudgetUsed() int {
 	return max(c.Usage.PRsOpened, tracked+c.StandalonePRsOpened)
 }
 
+// reapInternalLeases removes fleet-internal worker leases after stateDirRunLockRelPath
+// proves no other fleet.Run process is alive, preserving all external leases and
+// NextFencingToken.
+func (c *Checkpoint) reapInternalLeases(now time.Time) []TaskLease {
+	if c == nil || len(c.Leases) == 0 {
+		return nil
+	}
+	var reaped []TaskLease
+	for id, lease := range c.Leases {
+		if lease.Internal {
+			reaped = append(reaped, lease)
+			delete(c.Leases, id)
+		}
+	}
+	if len(reaped) == 0 {
+		return nil
+	}
+	sort.Slice(reaped, func(i, j int) bool {
+		return reaped[i].TaskID < reaped[j].TaskID
+	})
+	c.UpdatedAt = now.UTC().Format(time.RFC3339Nano)
+	return reaped
+}
+
 // ReapExpiredLeases removes all leases expired at or before now, releasing their budget
 // reservations without modifying NextFencingToken. Returned leases are sorted by TaskID.
 func (c *Checkpoint) ReapExpiredLeases(now time.Time) []TaskLease {
@@ -332,16 +356,16 @@ func validateClaimRequest(req ClaimRequest) error {
 		return fmt.Errorf("%w: %w", ErrInvalidLeaseRequest, err)
 	}
 	if err := validateLeaseStepID(req.StepID); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrInvalidLeaseRequest, err)
 	}
 	if err := validateLeaseOwnerID(req.OwnerID); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrInvalidLeaseRequest, err)
 	}
 	if err := validateLeaseTTL(req.TTL); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrInvalidLeaseRequest, err)
 	}
 	if err := validateLeaseWorktreePath(req.WorktreePath); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrInvalidLeaseRequest, err)
 	}
 	if req.ReservedRepos < 0 || req.ReservedSteps < 0 || req.ReservedPRs < 0 {
 		return fmt.Errorf("%w: lease reservations must be >= 0", ErrInvalidLeaseRequest)
@@ -351,17 +375,17 @@ func validateClaimRequest(req ClaimRequest) error {
 
 func validateRenewRequest(req RenewRequest) (string, error) {
 	if err := validateLeaseOwnerID(req.OwnerID); err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %w", ErrInvalidLeaseRequest, err)
 	}
 	if err := validateLeaseTTL(req.TTL); err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %w", ErrInvalidLeaseRequest, err)
 	}
 	return resolveLeaseTaskID(req.TaskID, req.RepoID, req.StepID)
 }
 
 func validateReconcileRequest(req ReconcileRequest) (string, error) {
 	if err := validateLeaseOwnerID(req.OwnerID); err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %w", ErrInvalidLeaseRequest, err)
 	}
 	taskID, err := resolveLeaseTaskID(req.TaskID, req.RepoID, req.StepID)
 	if err != nil {
@@ -375,7 +399,7 @@ func validateReconcileRequest(req ReconcileRequest) (string, error) {
 
 func validateReleaseRequest(req ReleaseRequest) (string, error) {
 	if err := validateLeaseOwnerID(req.OwnerID); err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %w", ErrInvalidLeaseRequest, err)
 	}
 	return resolveLeaseTaskID(req.TaskID, req.RepoID, req.StepID)
 }
@@ -386,6 +410,10 @@ func validateReleaseRequest(req ReleaseRequest) (string, error) {
 // the lease. Expired leases are reaped only once all guards succeed; failed claims
 // leave the Checkpoint completely unchanged.
 func (c *Checkpoint) ClaimTask(req ClaimRequest, now time.Time) (TaskLease, error) {
+	return c.claimTaskWithOrigin(req, now, false)
+}
+
+func (c *Checkpoint) claimTaskWithOrigin(req ClaimRequest, now time.Time, internal bool) (TaskLease, error) {
 	if c == nil {
 		return TaskLease{}, errors.New("cannot claim task on nil fleet checkpoint")
 	}
@@ -447,6 +475,7 @@ func (c *Checkpoint) ClaimTask(req ClaimRequest, now time.Time) (TaskLease, erro
 		ReservedSteps: req.ReservedSteps,
 		ReservedPRs:   req.ReservedPRs,
 		WorktreePath:  req.WorktreePath,
+		Internal:      internal,
 	}
 	c.Leases[taskID] = lease
 	c.UpdatedAt = ts

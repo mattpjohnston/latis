@@ -178,6 +178,36 @@ func TestCLIPlanNextAndFleetLeases(t *testing.T) {
 			t.Fatalf("expected explicit path to match edge-gateway lease for live-estate probe input, got %+v", outProbe)
 		}
 
+		// Explicit nonexistent positional path with --input must fail directory check (exit 1).
+		assertExitCode(t, runLatis(t, workDir, "plan", filepath.Join(workDir, "does-not-exist"), "--input", probeReportPath, "--next", "--include-live", "--state-dir", probeState), 1)
+
+		// Unbound standalone lease on "live-estate" must NOT suppress claimable steps when an explicit
+		// positional repo path is supplied.
+		liveEstateState := filepath.Join(workDir, "live-estate-unbound-state")
+		assertExitCode(t, runLatis(t, workDir, "fleet", "claim",
+			"--state-dir", liveEstateState, "--repo", "live-estate", "--step", "w2-live-tls", "--owner", "ext-other", "--ttl", "5m"), 0)
+		rUnbound := runLatis(t, workDir, "plan", repo, "--input", probeReportPath, "--next", "--include-live", "--state-dir", liveEstateState)
+		assertExitCode(t, rUnbound, 0)
+		var outUnbound nextResp
+		if uErr := json.Unmarshal([]byte(rUnbound.stdout), &outUnbound); uErr != nil {
+			t.Fatal(uErr)
+		}
+		if outUnbound.TotalSteps != 1 || len(outUnbound.ActiveLeases) != 0 {
+			t.Fatalf("unrelated live-estate standalone lease must not suppress explicit repo path, got %+v", outUnbound)
+		}
+
+		// Corrupt lease owner persisted on disk must exit 1 (checkpoint error), not 2 (CLI usage error).
+		corruptState := filepath.Join(workDir, "corrupt-lease-state")
+		if mkErr := os.MkdirAll(corruptState, 0o750); mkErr != nil {
+			t.Fatal(mkErr)
+		}
+		corruptCkpt := `{"version":"1","budget":{},"usage":{},"repos":{},"prs":{},"next_fencing_token":1,"leases":{"svc-a/w1":{"task_id":"svc-a/w1","repo_id":"svc-a","step_id":"w1","owner_id":"bad owner","fencing_token":1,"acquired_at":"2026-12-28T12:00:00Z","expires_at":"2026-12-28T12:05:00Z"}}}`
+		if wErr := os.WriteFile(filepath.Join(corruptState, "checkpoint.json"), []byte(corruptCkpt), 0o600); wErr != nil {
+			t.Fatal(wErr)
+		}
+		assertExitCode(t, runLatis(t, workDir, "fleet", "renew",
+			"--state-dir", corruptState, "--repo", "svc-a", "--step", "w1", "--owner", "valid-owner", "--token", "1"), 1)
+
 		// Manifest-aliased repo ID matches via ckpt.Repos[id].RepoPath, and a repo-wide "repo"
 		// lease excludes all steps in that repo.
 		aliasState := filepath.Join(workDir, "alias-lease-state")

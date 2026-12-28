@@ -47,10 +47,20 @@ func acquireNamedStateDirLock(ctx context.Context, absStateDir, relPath string) 
 		_ = root.Close()
 		return nil, fmt.Errorf("open fleet state lock %s: %w", relPath, err)
 	}
-	if info, statErr := f.Stat(); statErr != nil || !info.Mode().IsRegular() {
+	info, statErr := f.Stat()
+	if statErr != nil || !info.Mode().IsRegular() {
 		_ = f.Close()
 		_ = root.Close()
 		return nil, fmt.Errorf("fleet state lock %s must be a regular file", relPath)
+	}
+	otherRel := stateDirRunLockRelPath
+	if relPath == stateDirRunLockRelPath {
+		otherRel = stateDirLockRelPath
+	}
+	if otherInfo, otherErr := root.Lstat(otherRel); otherErr == nil && os.SameFile(info, otherInfo) {
+		_ = f.Close()
+		_ = root.Close()
+		return nil, fmt.Errorf("fleet state locks %s and %s must not be hard-linked to the same file", relPath, otherRel)
 	}
 
 	for {

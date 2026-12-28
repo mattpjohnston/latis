@@ -919,6 +919,140 @@ func TestVerifyRolloutFailClosedAndTransition(t *testing.T) {
 		}
 	})
 
+	t.Run("persists_downgrade_and_invalidates_rollup_when_rebuild_fails", func(t *testing.T) {
+		stateDir := t.TempDir()
+		headSHA := mustGit(t, repo, "rev-parse", "HEAD")
+		obs0 := commitTime.Add(5 * time.Second)
+		badCBOMRel := "cboms/other-svc.cbom.json"
+		badCBOMFull := filepath.Join(stateDir, filepath.FromSlash(badCBOMRel))
+		if err := os.MkdirAll(filepath.Dir(badCBOMFull), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(badCBOMFull, []byte(`{"bomFormat":"CycloneDX"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		ckpt := fleet.NewCheckpoint("downgrade-fleet", string(policy.ProfileNSAHybrid2026), stateDir, fleet.Budget{}, obs0)
+		initProbe := &fleet.ProbeSummary{
+			EndpointsDiscovered:      1,
+			TargetsProbed:            1,
+			Reachable:                1,
+			ObservedAt:               obs0.Format(time.RFC3339Nano),
+			ObservationMaxAgeSeconds: 60,
+			Vantage:                  string(probe.VantageExternal),
+			TargetSpecs:              []string{"tls://api.example.com:443"},
+		}
+		ckpt.Repos["edge-rollout"] = fleet.RepoCheckpoint{
+			RepoID:               "edge-rollout",
+			RepoPath:             repo,
+			BaseBranch:           "main",
+			Policy:               string(policy.ProfileNSAHybrid2026),
+			Pack:                 model.PackPQC,
+			HeadSHA:              headSHA,
+			Status:               fleet.RepoRuntimeVerified,
+			RuntimeVerifiedSteps: []string{"w2-live-tls"},
+			Probe:                initProbe,
+			RolloutVerification: &fleet.RolloutVerification{
+				VerifiedAt:                obs0.Format(time.RFC3339Nano),
+				ObservedAt:                obs0.Format(time.RFC3339Nano),
+				VerifiedForHeadSHA:        headSHA,
+				Vantage:                   string(probe.VantageExternal),
+				MaxAgeSeconds:             60,
+				TargetsProbed:             1,
+				Reachable:                 1,
+				VerifiedSteps:             []string{"w2-live-tls"},
+				VerifiedObservationDigest: fleet.ObservationDigest(initProbe),
+			},
+			UpdatedAt: obs0.Format(time.RFC3339),
+		}
+		ckpt.Repos["other-svc"] = fleet.RepoCheckpoint{
+			RepoID:     "other-svc",
+			RepoPath:   repo,
+			BaseBranch: "main",
+			Policy:     string(policy.ProfileNSAHybrid2026),
+			Status:     fleet.RepoCompleted,
+			Scan: &fleet.ScanSummary{
+				CBOMPath:   badCBOMRel,
+				CBOMSHA256: strings.Repeat("0", 64),
+			},
+			UpdatedAt: obs0.Format(time.RFC3339),
+		}
+		ckpt.Rollup = &fleet.RollupArtifacts{NDJSONPath: "estate-assets.ndjson"}
+		if err := ckpt.Save(stateDir); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := fleet.VerifyRollout(t.Context(), fleet.VerifyRolloutOptions{
+			StateDir: stateDir,
+			RepoID:   "edge-rollout",
+			MaxAge:   60 * time.Second,
+			Now:      func() time.Time { return commitTime.Add(20 * time.Second) },
+			ProbeFunc: func(_ context.Context, _ []probe.Target, _ probe.Options, pol policy.Policy) (*fleet.ProbeObservation, error) {
+				return &fleet.ProbeObservation{
+					ObservedAt: commitTime.Add(15 * time.Second),
+					Report: &probe.Report{
+						TargetsProbed: 1,
+						Reachable:     1,
+						Scan: &model.ScanResult{
+							Repo:   "edge-rollout",
+							Policy: string(pol.Profile),
+							Pack:   pol.EffectivePack(),
+							ActiveFindings: []model.Finding{{
+								Fingerprint: "fp-reg", RuleID: policy.RuleTLSKEX, File: "tls://api.example.com:443", Line: 1,
+								Message: "regression", Severity: model.SeverityError, EvidenceSource: model.EvidenceWire,
+							}},
+						},
+					},
+				}, nil
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "digest mismatch") {
+			t.Fatalf("expected digest mismatch error from rollup rebuild, got %v", err)
+		}
+		after, loadErr := fleet.LoadCheckpoint(stateDir)
+		if loadErr != nil {
+			t.Fatal(loadErr)
+		}
+		gotRC := after.Repos["edge-rollout"]
+		if gotRC.Status != fleet.RepoAwaitingRollout || !gotRC.RolloutPending || gotRC.RolloutVerification != nil {
+			t.Fatalf("expected downgrade persisted despite rollup rebuild error, got %+v", gotRC)
+		}
+		if after.Rollup != nil {
+			t.Fatalf("expected stale rollup pointer invalidated, got %+v", after.Rollup)
+		}
+	})
+
+	t.Run("rechecks_freshness_against_commit_lock_clock_before_promotion", func(t *testing.T) {
+		stateDir := seedAwaiting(t)
+		obsAt := commitTime.Add(10 * time.Second)
+		var nowCalls atomic.Int32
+		rep, err := fleet.VerifyRollout(t.Context(), fleet.VerifyRolloutOptions{
+			StateDir: stateDir,
+			MaxAge:   60 * time.Second,
+			Now: func() time.Time {
+				// First call (Guard 3 outside lock) is fresh (+50s); commit lock call is stale (+65s).
+				if nowCalls.Add(1) == 1 {
+					return obsAt.Add(50 * time.Second)
+				}
+				return obsAt.Add(65 * time.Second)
+			},
+			ProbeFunc: cleanProbe(obsAt),
+		})
+		if err != nil {
+			t.Fatalf("VerifyRollout returned unexpected error: %v", err)
+		}
+		if !rep.HasFailures() || rep.ReposVerified != 0 || !rep.Outcomes[0].ObservationStale || rep.Outcomes[0].Status != fleet.RepoAwaitingRollout {
+			t.Fatalf("expected stale rejection from lock clock recheck, got %+v", rep)
+		}
+		after, loadErr := fleet.LoadCheckpoint(stateDir)
+		if loadErr != nil {
+			t.Fatal(loadErr)
+		}
+		if after.Repos["edge-rollout"].Status != fleet.RepoAwaitingRollout {
+			t.Fatalf("expected repo to remain awaiting_rollout, got %+v", after.Repos["edge-rollout"])
+		}
+	})
+
 	t.Run("artifact_write_failure_preserves_prior_checkpoint_and_failure_writes_matching_digests", func(t *testing.T) {
 		stateDir := seedAwaiting(t)
 		priorCBOMRel := "cboms/live/prior.cbom.json"

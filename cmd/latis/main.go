@@ -720,6 +720,11 @@ func runPlan(ctx context.Context, args []string) (int, error) {
 
 	var scanRes *model.ScanResult
 	if *inputPath != "" {
+		if explicitRepo != "" {
+			if dirErr := requireDirectory("plan path", explicitRepo); dirErr != nil {
+				return 1, dirErr
+			}
+		}
 		loaded, loadErr := loadScanInput(*inputPath)
 		if loadErr != nil {
 			return 1, loadErr
@@ -814,6 +819,8 @@ func runPlan(ctx context.Context, args []string) (int, error) {
 							}
 							matched = cleanRCPath == absPlanRepo
 						}
+					} else if explicitRepo != "" {
+						matched = repoBase != "" && lease.RepoID == repoBase
 					} else {
 						matched = lease.RepoID == remPlan.Repo || (repoBase != "" && lease.RepoID == repoBase)
 					}

@@ -3,6 +3,7 @@ package fleet
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -24,6 +25,8 @@ import (
 // DefaultObservationMaxAge is the default maximum allowed age for live probe observations
 // during rollout verification.
 const DefaultObservationMaxAge = 15 * time.Minute
+
+var errRolloutFreshnessChanged = errors.New("observation freshness changed before checkpoint commit")
 
 // ProbeObservation bundles a live probe report with the timestamp when the observation began.
 type ProbeObservation struct {
@@ -311,7 +314,7 @@ func VerifyRollout(ctx context.Context, opts VerifyRolloutOptions) (report *Roll
 		candidates = append(candidates, rc)
 	} else {
 		for _, rc := range ckpt.SortedRepos() {
-			if rc.Status == RepoAwaitingRollout || len(rc.AwaitingRolloutSteps) > 0 || rc.Status == RepoRuntimeVerified || rc.hasUnreachableProbe() {
+			if rc.hasPendingRollout() || rc.Status == RepoRuntimeVerified {
 				candidates = append(candidates, rc)
 			}
 		}
@@ -368,39 +371,79 @@ func VerifyRollout(ctx context.Context, opts VerifyRolloutOptions) (report *Roll
 		var nextProbe *ProbeSummary
 
 		commitRepoLocked := func(applyFn func(diskRC *RepoCheckpoint, now time.Time) error) (RepoStatus, error) {
-			releaseTxLock, txLockErr := acquireStateDirLock(ctx, absStateDir)
-			if txLockErr != nil {
-				return "", txLockErr
-			}
-			defer releaseTxLock()
-			diskCkpt, reloadErr := LoadCheckpoint(absStateDir)
-			if reloadErr != nil {
-				return "", reloadErr
-			}
-			diskRC, ok := diskCkpt.Repos[rc.RepoID]
-			if !ok {
-				return "", fmt.Errorf("repo %q was removed from fleet checkpoint during rollout verification", rc.RepoID)
-			}
-			if diskRC.HeadSHA != origHeadSHA || diskRC.Status != origStatus {
-				return "", fmt.Errorf("repo %q changed in fleet checkpoint during rollout verification (head %s -> %s, status %s -> %s)",
-					rc.RepoID, gitutil.ShortSHA(origHeadSHA), gitutil.ShortSHA(diskRC.HeadSHA), origStatus, diskRC.Status)
-			}
-			priorProbe := diskRC.Probe
-			if err := applyFn(&diskRC, nowFn().UTC()); err != nil {
+			var (
+				updatedStatus RepoStatus
+				probeChanged  bool
+				snapshotCkpt  *Checkpoint
+			)
+			if err := func() error {
+				releaseTxLock, txLockErr := acquireStateDirLock(ctx, absStateDir)
+				if txLockErr != nil {
+					return txLockErr
+				}
+				defer releaseTxLock()
+				diskCkpt, reloadErr := LoadCheckpoint(absStateDir)
+				if reloadErr != nil {
+					return reloadErr
+				}
+				diskRC, ok := diskCkpt.Repos[rc.RepoID]
+				if !ok {
+					return fmt.Errorf("repo %q was removed from fleet checkpoint during rollout verification", rc.RepoID)
+				}
+				if diskRC.HeadSHA != origHeadSHA || diskRC.Status != origStatus {
+					return fmt.Errorf("repo %q changed in fleet checkpoint during rollout verification (head %s -> %s, status %s -> %s)",
+						rc.RepoID, gitutil.ShortSHA(origHeadSHA), gitutil.ShortSHA(diskRC.HeadSHA), origStatus, diskRC.Status)
+				}
+				priorProbe := diskRC.Probe
+				if err := applyFn(&diskRC, nowFn().UTC()); err != nil {
+					return err
+				}
+				probeChanged = !reflect.DeepEqual(priorProbe, diskRC.Probe)
+				diskCkpt.Repos[rc.RepoID] = diskRC
+				diskCkpt.UpdatedAt = diskRC.UpdatedAt
+				// Persist status transitions (including runtime_verified -> awaiting_rollout downgrades)
+				// BEFORE rebuilding the estate rollup so an unrelated CBOM error never leaves a failing repo promoted.
+				if saveErr := diskCkpt.Save(absStateDir); saveErr != nil {
+					return saveErr
+				}
+				updatedStatus = diskRC.Status
+				if probeChanged {
+					snapshotCkpt = diskCkpt
+				}
+				return nil
+			}(); err != nil {
 				return "", err
 			}
-			probeChanged := !reflect.DeepEqual(priorProbe, diskRC.Probe)
-			diskCkpt.Repos[rc.RepoID] = diskRC
-			diskCkpt.UpdatedAt = diskRC.UpdatedAt
-			if probeChanged {
-				if rollupErr := buildAndWriteEstateRollup(absStateDir, diskCkpt, nil); rollupErr != nil {
-					return "", rollupErr
+			if !probeChanged || snapshotCkpt == nil {
+				return updatedStatus, nil
+			}
+			// Build rollup artifacts outside the short checkpoint lock so large estates never stall lease renewals.
+			rollupArt, rollupErr := buildAndWriteEstateRollupArtifacts(absStateDir, snapshotCkpt, nil)
+			publishErr := func() error {
+				releaseTxLock, txLockErr := acquireStateDirLock(ctx, absStateDir)
+				if txLockErr != nil {
+					return txLockErr
 				}
+				defer releaseTxLock()
+				diskCkpt, reloadErr := LoadCheckpoint(absStateDir)
+				if reloadErr != nil {
+					return reloadErr
+				}
+				if rollupErr != nil {
+					diskCkpt.Rollup = nil
+				} else {
+					diskCkpt.Rollup = rollupArt
+				}
+				diskCkpt.UpdatedAt = nowFn().UTC().Format(time.RFC3339)
+				return diskCkpt.Save(absStateDir)
+			}()
+			if rollupErr != nil {
+				return updatedStatus, rollupErr
 			}
-			if saveErr := diskCkpt.Save(absStateDir); saveErr != nil {
-				return "", saveErr
+			if publishErr != nil {
+				return updatedStatus, publishErr
 			}
-			return diskRC.Status, nil
+			return updatedStatus, nil
 		}
 
 		failOutcome := func(reason string, markStale bool, obsTime time.Time) error {
@@ -418,6 +461,7 @@ func VerifyRollout(ctx context.Context, opts VerifyRolloutOptions) (report *Roll
 						diskRC.RuntimeVerifiedSteps = nil
 					}
 					diskRC.Status = RepoAwaitingRollout
+					diskRC.RolloutPending = true
 					diskRC.Error = reason
 					diskRC.RolloutVerification = nil
 					if nextProbe != nil {
@@ -738,12 +782,31 @@ func VerifyRollout(ctx context.Context, opts VerifyRolloutOptions) (report *Roll
 		}
 
 		nextProbe.Stale = false
+		type lockFreshnessError struct {
+			reason    string
+			markStale bool
+		}
 		var (
-			verifiedAt    string
-			verifiedSteps []string
-			digest        string
+			verifiedAt      string
+			verifiedSteps   []string
+			digest          string
+			freshnessReject *lockFreshnessError
 		)
 		if _, saveErr := commitRepoLocked(func(diskRC *RepoCheckpoint, saveNow time.Time) error {
+			// Re-verify observation freshness against the clock sampled inside the checkpoint lock.
+			if obsTime.After(saveNow) {
+				freshnessReject = &lockFreshnessError{
+					reason: fmt.Sprintf("observation timestamp %s is in the future relative to %s", obsTime.Format(time.RFC3339Nano), saveNow.Format(time.RFC3339Nano)),
+				}
+				return errRolloutFreshnessChanged
+			}
+			if lockAge := saveNow.Sub(obsTime); lockAge > maxAge {
+				freshnessReject = &lockFreshnessError{
+					reason:    fmt.Sprintf("stale observation: age %s exceeds max-age %s", lockAge.Truncate(time.Second), maxAge),
+					markStale: true,
+				}
+				return errRolloutFreshnessChanged
+			}
 			copiedProbe := *nextProbe
 			copiedProbe.FindingRules = slices.Clone(nextProbe.FindingRules)
 			copiedProbe.TargetSpecs = slices.Clone(nextProbe.TargetSpecs)
@@ -762,8 +825,9 @@ func VerifyRollout(ctx context.Context, opts VerifyRolloutOptions) (report *Roll
 			sort.Strings(verifiedSteps)
 
 			digest = ObservationDigest(diskRC.Probe)
-			verifiedAt = now.Format(time.RFC3339Nano)
+			verifiedAt = saveNow.Format(time.RFC3339Nano)
 			diskRC.Status = RepoRuntimeVerified
+			diskRC.RolloutPending = false
 			diskRC.Error = ""
 			diskRC.AwaitingRolloutSteps = nil
 			diskRC.RuntimeVerifiedSteps = verifiedSteps
@@ -783,6 +847,12 @@ func VerifyRollout(ctx context.Context, opts VerifyRolloutOptions) (report *Roll
 			diskRC.UpdatedAt = saveNow.Format(time.RFC3339)
 			return nil
 		}); saveErr != nil {
+			if errors.Is(saveErr, errRolloutFreshnessChanged) && freshnessReject != nil {
+				if failErr := failOutcome(freshnessReject.reason, freshnessReject.markStale, obsTime); failErr != nil {
+					return nil, failErr
+				}
+				continue
+			}
 			return nil, saveErr
 		}
 
