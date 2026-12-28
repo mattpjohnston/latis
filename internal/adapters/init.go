@@ -21,7 +21,7 @@ const (
 	DefaultReleaseRepo = "mattpjohnston/latis"
 	// DefaultReleaseVersion pins generated CI workflows and setup steps to the latest
 	// published GitHub release so default `latis init` never fails on an unpublished tag.
-	DefaultReleaseVersion = "0.3.0-rc.3"
+	DefaultReleaseVersion = "0.4.0-rc.1"
 	// MinAgentSecReleaseVersion is the minimum Latis release version required for
 	// --pack agent-sec and --pack all CI gate workflows.
 	MinAgentSecReleaseVersion = "0.3.0-rc.3"
