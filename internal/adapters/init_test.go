@@ -291,8 +291,8 @@ func compareSemverForTest(a, b parsedSemver) int {
 
 func TestDefaultReleaseVersionSupportsPackFlags(t *testing.T) {
 	// DefaultReleaseVersion stays pinned to the latest published GitHub release, which must also support --pack.
-	if adapters.DefaultReleaseVersion != "0.3.0-rc.3" {
-		t.Fatalf("DefaultReleaseVersion=%q, want published release %q", adapters.DefaultReleaseVersion, "0.3.0-rc.3")
+	if adapters.DefaultReleaseVersion != "0.4.0-rc.1" {
+		t.Fatalf("DefaultReleaseVersion=%q, want published release %q", adapters.DefaultReleaseVersion, "0.4.0-rc.1")
 	}
 	if compareSemverForTest(parseSemverForTest(t, adapters.DefaultReleaseVersion), parseSemverForTest(t, "0.3.0-rc.1")) < 0 {
 		t.Fatalf("DefaultReleaseVersion=%q must be >= 0.3.0-rc.1 to support --pack", adapters.DefaultReleaseVersion)
