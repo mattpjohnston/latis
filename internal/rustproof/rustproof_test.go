@@ -2715,7 +2715,7 @@ func TestModGraphPropagationAndAliasOrder(t *testing.T) {
 			{"macro_any_pos_mod_kani", rustproof.ModeVerus, "w!{ @x mod kani { pub use vstd::prelude::*; } }\nverus! { pub proof fn ok() {} }\n", "verus_kani_alias"},
 			{"macro_any_pos_mod_kanitool", rustproof.ModeVerus, "w!{ @x mod kanitool { pub use vstd::prelude::*; } }\nverus! { pub proof fn ok() {} }\n", "verus_kani_alias"},
 			{"macro_kani_attr_before_mod_kani", rustproof.ModeVerus, "w!{ @x #[kani::proof] mod kani { pub use vstd::prelude::*; } }\nverus! { pub proof fn f() { kani::assume_(false); } }\n", "verus_kani_alias"},
-			{"macro_verus_fn_before_kani_proof", rustproof.ModeKani, "w!{ @x proof fn p() {} #[kani::proof] fn h() {} }\n", "macro_hidden_item"},
+			{"macro_verus_fn_before_kani_proof", rustproof.ModeKani, "w!{ @x proof fn p() {} (#[kani::proof] fn h() {}) }\n", "macro_hidden_item"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
