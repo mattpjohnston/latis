@@ -402,7 +402,7 @@ func tokenizeRust(relPath, src string) ([]rustTok, error) {
 				return nil, fmt.Errorf("%s:%d: unexpected closing delimiter %q", relPath, line, c)
 			}
 			top := delims[len(delims)-1]
-			if !((top.ch == '(' && c == ')') || (top.ch == '{' && c == '}') || (top.ch == '[' && c == ']')) {
+			if (top.ch != '(' || c != ')') && (top.ch != '{' || c != '}') && (top.ch != '[' || c != ']') {
 				return nil, fmt.Errorf("%s:%d: mismatched delimiter %q for %q opened at line %d", relPath, line, c, top.ch, top.line)
 			}
 			delims = delims[:len(delims)-1]
@@ -533,9 +533,10 @@ func matchDelim(toks []rustTok, openIdx int, open, close string) (int, bool) {
 		if toks[i].kind != rtPunct {
 			continue
 		}
-		if toks[i].text == open {
+		switch toks[i].text {
+		case open:
 			depth++
-		} else if toks[i].text == close {
+		case close:
 			depth--
 			if depth == 0 {
 				return i, true
@@ -1554,7 +1555,8 @@ foundFn:
 	if cur >= len(toks) {
 		return parsedFnSpec{}, false
 	}
-	if toks[cur].kind == rtPunct && toks[cur].text == "{" {
+	switch {
+	case toks[cur].kind == rtPunct && toks[cur].text == "{":
 		closeIdx, ok := matchDelim(toks, cur, "{", "}")
 		if !ok {
 			return parsedFnSpec{}, false
@@ -1562,9 +1564,9 @@ foundFn:
 		spec.bodyOpen = cur
 		spec.bodyClose = closeIdx
 		spec.nextIdx = closeIdx + 1
-	} else if toks[cur].kind == rtPunct && toks[cur].text == ";" {
+	case toks[cur].kind == rtPunct && toks[cur].text == ";":
 		spec.nextIdx = cur + 1
-	} else {
+	default:
 		return parsedFnSpec{}, false
 	}
 
