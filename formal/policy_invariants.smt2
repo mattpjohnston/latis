@@ -4122,3 +4122,98 @@
 (echo "OBLIGATION:proof_9e_rustproof_receipt_binding")
 (check-sat)
 (pop)
+
+; ---------------------------------------------------------------------------
+; Proof 9f: Cedar & OPA/Rego policy-diff receipt obligation binding soundness
+; ---------------------------------------------------------------------------
+; Note: Proof 9f is a model-level receipt-binding invariant (consistent with
+; Proofs 9c, 9d, and 9e), not an equivalence proof derived from Go replay logic.
+; Models internal/receipt/verify.go:obligationMatchesBuiltinBinding,
+; policyDiffBindingReasons, and non-skippable receiptHasPolicyDiff for
+; policydiff.* / policy-diff:* obligations:
+;   - ProofConfig.PolicyDiffPath must be set (has_policy_diff_cfg),
+;   - obligation ID matches bound config (ob_id_matches),
+;   - engine is "latis-policy-diff" and scope is "policy-containment/v1"
+;     (engine_and_scope_ok),
+;   - method is symbolic_containment (method_symbolic),
+;   - evidence.kind is replayable_obligation (ev_replayable),
+;   - obligation & evidence digests are non-empty (has_digests),
+;   - every changed .cedar/.rego file is covered by policy_diff_path/format,
+;   - environmental skip never satisfies a policy-diff receipt (not env_skipped),
+;   - any unsupported construct forces complete_for_scope=false and pg_unknown,
+;   - pg_proven requires complete_for_scope, zero unsupported constructs, and no counterexample,
+;   - pg_disproven requires a verified evaluator-reproducible counterexample.
+
+(define-fun policydiff_binding_ok
+  ((has_policy_diff_cfg Bool)
+   (ob_id_matches Bool)
+   (engine_and_scope_ok Bool)
+   (method_symbolic Bool)
+   (ev_replayable Bool)
+   (has_digests Bool)
+   (has_policy_changes Bool)
+   (all_policy_changes_covered Bool)
+   (env_skipped Bool)
+   (has_unsupported Bool)
+   (complete_for_scope Bool)
+   (outcome ProofGateOutcome)
+   (has_verified_ce Bool)) Bool
+  (and has_policy_diff_cfg
+       ob_id_matches
+       engine_and_scope_ok
+       method_symbolic
+       ev_replayable
+       has_digests
+       (=> has_policy_changes all_policy_changes_covered)
+       (not env_skipped)
+       (=> has_unsupported
+           (and (not complete_for_scope)
+                (= outcome pg_unknown)))
+       (=> (= outcome pg_disproven)
+           has_verified_ce)
+       (=> (= outcome pg_proven)
+           (and complete_for_scope
+                (not has_unsupported)
+                (not has_verified_ce)))))
+
+; Context 9f: Reachability witnesses for valid proven policy-diff binding and rejected bypasses.
+(push)
+(assert (and
+  (policydiff_binding_ok true true true true true true true true false false true pg_proven false)
+  (not (policydiff_binding_ok false true true true true true true true false false true pg_proven false))
+  (not (policydiff_binding_ok true true true true true true true false false false true pg_proven false))
+  (not (policydiff_binding_ok true true true true true true true true true false true pg_proven false))
+  (not (policydiff_binding_ok true true true true true true true true false true true pg_proven false))))
+(echo "OBLIGATION:ctx_9f_policydiff_binding_witness")
+(check-sat)
+(pop)
+
+; Proof 9f: policydiff.* / policy-diff:* acceptance enforces binding, coverage, non-skippability, and fail-closed outcomes.
+(push)
+(declare-const p9f_has_cfg Bool)
+(declare-const p9f_id_match Bool)
+(declare-const p9f_eng_scope Bool)
+(declare-const p9f_method_sym Bool)
+(declare-const p9f_ev_replay Bool)
+(declare-const p9f_digests Bool)
+(declare-const p9f_has_changes Bool)
+(declare-const p9f_covered Bool)
+(declare-const p9f_env_skip Bool)
+(declare-const p9f_unsupported Bool)
+(declare-const p9f_complete Bool)
+(declare-const p9f_outcome ProofGateOutcome)
+(declare-const p9f_verified_ce Bool)
+(define-fun p9f_ok () Bool
+  (policydiff_binding_ok
+    p9f_has_cfg p9f_id_match p9f_eng_scope p9f_method_sym p9f_ev_replay p9f_digests
+    p9f_has_changes p9f_covered p9f_env_skip
+    p9f_unsupported p9f_complete p9f_outcome p9f_verified_ce))
+(assert (not (and
+  (=> p9f_ok (and p9f_has_cfg p9f_id_match p9f_eng_scope p9f_method_sym p9f_ev_replay p9f_digests (not p9f_env_skip)))
+  (=> (and p9f_ok p9f_has_changes) p9f_covered)
+  (=> (and p9f_ok p9f_unsupported) (and (not p9f_complete) (= p9f_outcome pg_unknown)))
+  (=> (and p9f_ok (= p9f_outcome pg_proven)) (and p9f_complete (not p9f_unsupported) (not p9f_verified_ce)))
+  (=> (and p9f_ok (= p9f_outcome pg_disproven)) p9f_verified_ce))))
+(echo "OBLIGATION:proof_9f_policydiff_receipt_binding")
+(check-sat)
+(pop)

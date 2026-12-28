@@ -1687,3 +1687,109 @@ func TestProofRustVerusAndKaniVerifyStepAndPassiveReplay(t *testing.T) {
 		t.Fatalf("expected unknown/exec_disabled verus-gate, got %+v", cleanChk)
 	}
 }
+
+func TestProofPolicyDiffVerifyStepBindingAndReplay(t *testing.T) {
+	t.Parallel()
+
+	cedarBase := "@id(\"allow-eng\")\npermit(principal in Group::\"eng\", action == Action::\"read\", resource == Doc::\"1\");\n@id(\"forbid-bob\")\nforbid(principal == User::\"bob\", action == Action::\"read\", resource == Doc::\"1\");\n"
+	cedarNarrow := "@id(\"allow-eng\")\npermit(principal in Group::\"eng\", action == Action::\"read\", resource == Doc::\"1\") when { principal.mfa == true };\n@id(\"forbid-bob\")\nforbid(principal == User::\"bob\", action == Action::\"read\", resource == Doc::\"1\");\n"
+	cedarDropForbid := "@id(\"allow-eng\")\npermit(principal in Group::\"eng\", action == Action::\"read\", resource == Doc::\"1\");\n"
+	regoBase := "package authz\nimport rego.v1\ndefault allow := false\nallow if {\n  input.role == \"eng\"\n}\n"
+
+	dir := initGitRepo(t, map[string]string{
+		"policies/authz.cedar": cedarBase,
+		"policies/authz.rego":  regoBase,
+	})
+	pol := defaultPolicy(t)
+
+	commitFile(t, dir, "cedar-narrow", "policies/authz.cedar", cedarNarrow, "narrow cedar")
+	mustGit(t, dir, "checkout", "main")
+	commitFile(t, dir, "cedar-drop-forbid", "policies/authz.cedar", cedarDropForbid, "drop forbid")
+	mustGit(t, dir, "checkout", "main")
+
+	// Changed .cedar without --policy-diff-path fails closed.
+	missingRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: dir,
+		Policy:   pol,
+		BaseRef:  "main",
+		HeadRef:  "cedar-narrow",
+		NoExec:   true,
+	})
+	if err != nil {
+		t.Fatalf("RunVerifyStep missing policy-diff-path: %v", err)
+	}
+	missChk, ok := findCheckByName(missingRep.Checks, "policy-diff")
+	if !ok || missChk.Passed || missChk.Outcome != model.OutcomeUnknown || missChk.ReasonCode != model.ReasonIncompleteInputs {
+		t.Fatalf("expected fail-closed unknown/incomplete_inputs without --policy-diff-path, got found=%t chk=%+v", ok, missChk)
+	}
+
+	// Wrong --policy-diff-format (rego) does not cover changed .cedar file.
+	uncovRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:         dir,
+		Policy:           pol,
+		BaseRef:          "main",
+		HeadRef:          "cedar-narrow",
+		NoExec:           true,
+		PolicyDiffPath:   "policies",
+		PolicyDiffFormat: "rego",
+	})
+	if err != nil {
+		t.Fatalf("RunVerifyStep uncovered format: %v", err)
+	}
+	uncovChk, ok := findCheckByName(uncovRep.Checks, "policy-diff")
+	if !ok || uncovChk.Passed || uncovChk.Outcome != model.OutcomeUnknown || uncovChk.ReasonCode != model.ReasonIncompleteInputs {
+		t.Fatalf("expected unknown/incomplete_inputs for uncovered format, got found=%t chk=%+v", ok, uncovChk)
+	}
+
+	// Narrowed policy with --policy-diff-path passes and replays deterministically under --no-exec.
+	rcptPath := filepath.Join(t.TempDir(), "policydiff.receipt.json")
+	passRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:               dir,
+		Policy:                 pol,
+		BaseRef:                "main",
+		HeadRef:                "cedar-narrow",
+		NoExec:                 true,
+		ReceiptPath:            rcptPath,
+		PolicyDiffPath:         "policies/authz.cedar",
+		PolicyDiffFormat:       "cedar",
+		PolicyDiffObligationID: "policydiff.authz",
+	})
+	if err != nil {
+		t.Fatalf("RunVerifyStep cedar-narrow: %v", err)
+	}
+	passChk, ok := findCheckByName(passRep.Checks, "policy-diff")
+	if !ok || !passChk.Passed || passChk.Outcome != model.OutcomeProven {
+		t.Fatalf("expected proven policy-diff check, got found=%t chk=%+v", ok, passChk)
+	}
+	ver, verErr := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath: rcptPath,
+		RepoRoot:    dir,
+		Replay:      true,
+	})
+	if verErr != nil {
+		t.Fatalf("VerifyReceipt policy-diff: %v", verErr)
+	}
+	if !ver.ChangeAccepted || ver.Replay != receipt.ReplayMatched {
+		t.Fatalf("expected accepted replayed policy-diff receipt, got %+v", ver)
+	}
+
+	// Dropping forbid fails with disproven/counterexample_found.
+	badRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:       dir,
+		Policy:         pol,
+		BaseRef:        "main",
+		HeadRef:        "cedar-drop-forbid",
+		NoExec:         true,
+		PolicyDiffPath: "policies/authz.cedar",
+	})
+	if err != nil {
+		t.Fatalf("RunVerifyStep cedar-drop-forbid: %v", err)
+	}
+	badChk, ok := findCheckByName(badRep.Checks, "policy-diff")
+	if !ok || badChk.Passed || badChk.Outcome != model.OutcomeDisproven || badChk.ReasonCode != model.ReasonCounterexampleFound {
+		t.Fatalf("expected disproven/counterexample_found, got found=%t chk=%+v", ok, badChk)
+	}
+	if badChk.Counterexample == nil || !badChk.Counterexample.ReproducibleInEvaluator {
+		t.Fatalf("expected reproducible counterexample, got %+v", badChk.Counterexample)
+	}
+}

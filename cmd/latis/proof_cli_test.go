@@ -11,6 +11,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/lean4"
 	"github.com/mattpjohnston/latis/internal/lrat"
 	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/policydiff"
 	"github.com/mattpjohnston/latis/internal/quintgate"
 	"github.com/mattpjohnston/latis/internal/receipt"
 	"github.com/mattpjohnston/latis/internal/rustproof"
@@ -760,4 +761,115 @@ func TestCLIProofSMTCert(t *testing.T) {
 	assertExitCode(t, runLatis(t, tmp, "proof", "smt-cert", "--problem", probPath), 2)
 	assertExitCode(t, runLatis(t, tmp, "proof", "smt-cert", "--problem", probPath, "--proof", validPath, "--format", "drat"), 2)
 	assertExitCode(t, runLatis(t, tmp, "proof", "smt-cert", "--problem", probPath, "--proof", validPath, "--obligation-id", "   "), 2)
+}
+
+func TestCLIProofPolicyDiffAndVerifyStep(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+
+	assertExitCode(t, runLatis(t, tmp, "help", "proof", "policy-diff"), 0)
+	assertExitCode(t, runLatis(t, tmp, "proof", "policy-diff"), 2)
+	assertExitCode(t, runLatis(t, tmp, "proof", "policy-diff", "--base-file", "a.cedar"), 2)
+	assertExitCode(t, runLatis(t, tmp, "proof", "policy-diff", "--path", "policies", "--format", "yaml"), 2)
+	assertExitCode(t, runLatis(t, tmp, "proof", "policy-diff", "--path", "policies", "--obligation-id", "   "), 2)
+
+	// Standalone --base-file / --head-file mode with --receipt-obligation output.
+	baseCedar := filepath.Join(tmp, "base.cedar")
+	headNarrow := filepath.Join(tmp, "narrow.cedar")
+	headDrop := filepath.Join(tmp, "drop.cedar")
+	headLike := filepath.Join(tmp, "like.cedar")
+	obOut := filepath.Join(tmp, "policydiff-ob.json")
+	writeFile := func(p, content string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(baseCedar, `permit(principal in Group::"eng", action == Action::"read", resource == Doc::"1");`+"\n"+`forbid(principal == User::"bob", action == Action::"read", resource == Doc::"1");`+"\n")
+	writeFile(headNarrow, `permit(principal in Group::"eng", action == Action::"read", resource == Doc::"1") when { principal.mfa == true };`+"\n"+`forbid(principal == User::"bob", action == Action::"read", resource == Doc::"1");`+"\n")
+	writeFile(headDrop, `permit(principal in Group::"eng", action == Action::"read", resource == Doc::"1");`+"\n")
+	writeFile(headLike, `permit(principal, action == Action::"read", resource == Doc::"1") when { principal.name like "admin*" };`+"\n")
+
+	narrowRes := runLatis(t, tmp, "proof", "policy-diff", "--base-file", baseCedar, "--head-file", headNarrow, "--receipt-obligation", obOut, "--json")
+	assertExitCode(t, narrowRes, 0)
+	var narrowParsed policydiff.Result
+	if err := json.Unmarshal([]byte(narrowRes.stdout), &narrowParsed); err != nil {
+		t.Fatalf("unmarshal narrow JSON: %v\n%s", err, narrowRes.stdout)
+	}
+	if narrowParsed.Outcome != model.OutcomeProven || !narrowParsed.Obligation.Coverage.CompleteForScope {
+		t.Fatalf("unexpected narrow result: %+v", narrowParsed)
+	}
+	if rawOb, err := os.ReadFile(obOut); err != nil || !strings.Contains(string(rawOb), `"latis-policy-diff"`) {
+		t.Fatalf("expected receipt obligation written to %s, err=%v raw=%s", obOut, err, string(rawOb))
+	}
+
+	dropRes := runLatis(t, tmp, "proof", "policy-diff", "--base-file", baseCedar, "--head-file", headDrop, "--json")
+	assertExitCode(t, dropRes, 1)
+	var dropParsed policydiff.Result
+	if err := json.Unmarshal([]byte(dropRes.stdout), &dropParsed); err != nil {
+		t.Fatalf("unmarshal drop JSON: %v\n%s", err, dropRes.stdout)
+	}
+	if dropParsed.Outcome != model.OutcomeDisproven || dropParsed.Counterexample == nil || !dropParsed.Counterexample.ReproducibleInEvaluator {
+		t.Fatalf("unexpected drop result: %+v", dropParsed)
+	}
+
+	likeRes := runLatis(t, tmp, "proof", "policy-diff", "--base-file", baseCedar, "--head-file", headLike, "--json")
+	assertExitCode(t, likeRes, 1)
+	var likeParsed policydiff.Result
+	if err := json.Unmarshal([]byte(likeRes.stdout), &likeParsed); err != nil {
+		t.Fatalf("unmarshal like JSON: %v\n%s", err, likeRes.stdout)
+	}
+	if likeParsed.Outcome != model.OutcomeUnknown || likeParsed.ReasonCode != model.ReasonUnsupportedSemantics {
+		t.Fatalf("unexpected like result: %+v", likeParsed)
+	}
+
+	// Git-mode verify-step + receipt replay round-trip.
+	repo := filepath.Join(tmp, "policy-repo")
+	if err := os.MkdirAll(filepath.Join(repo, "policies"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	mustGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	mustGit("init", "-b", "main")
+	writeFile(filepath.Join(repo, "policies", "authz.rego"), "package authz\nimport rego.v1\ndefault allow := false\nallow if {\n  input.role == \"eng\"\n}\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "base rego")
+	mustGit("checkout", "-b", "narrow-rego")
+	writeFile(filepath.Join(repo, "policies", "authz.rego"), "package authz\nimport rego.v1\ndefault allow := false\nallow if {\n  input.role == \"eng\"\n  input.mfa == true\n}\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "narrow rego")
+
+	rcptPath := filepath.Join(tmp, "rego.receipt.json")
+	vsRes := runLatis(t, tmp,
+		"verify-step", repo,
+		"--base", "main",
+		"--head", "narrow-rego",
+		"--no-exec",
+		"--policy-diff-path", "policies/authz.rego",
+		"--policy-diff-format", "rego",
+		"--policy-diff-obligation-id", "policy-diff:authz-rego",
+		"--receipt", rcptPath,
+	)
+	assertExitCode(t, vsRes, 0)
+	rvRes := runLatis(t, tmp, "receipt", "verify", rcptPath, "--repo", repo, "--replay", "--require-verified", "--json")
+	assertExitCode(t, rvRes, 0)
+	if !strings.Contains(rvRes.stdout, `"change_accepted": true`) {
+		t.Fatalf("expected change_accepted=true in receipt verify output:\n%s", rvRes.stdout)
+	}
+	// Text mode sanity check on git range.
+	txtRes := runLatis(t, tmp, "proof", "policy-diff", repo, "--path", "policies", "--base", "main", "--head", "narrow-rego")
+	assertExitCode(t, txtRes, 0)
+	if !strings.Contains(txtRes.stdout, "PROVEN") {
+		t.Fatalf("expected PROVEN in text output:\n%s", txtRes.stdout)
+	}
 }

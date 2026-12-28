@@ -2949,3 +2949,168 @@ func TestRustProofReceiptObligationBindingAndNonSkippability(t *testing.T) {
 		}
 	})
 }
+
+func TestPolicyDiffReceiptBindingAndFailClosedGuards(t *testing.T) {
+	t.Parallel()
+
+	newBase := func(t *testing.T) *receipt.Receipt {
+		t.Helper()
+		r := makeValidSealedReceipt(t)
+		r.ChangedFiles = []string{"policies/authz.cedar"}
+		r.ProofConfig = &receipt.ProofConfig{
+			PolicyDiffPath:         "policies/authz.cedar",
+			PolicyDiffFormat:       "cedar",
+			PolicyDiffObligationID: "policydiff.authz",
+		}
+		r.Obligations = []receipt.ObligationEntry{{
+			ID:               "policydiff.authz",
+			Version:          1,
+			ProvenanceClass:  model.ProvenanceIndependentlyVerified,
+			Method:           model.MethodSymbolicContainment,
+			Outcome:          model.OutcomeProven,
+			Scope:            "policy-containment/v1",
+			SemanticsDigest:  receipt.SHA256Digest([]byte("policy-containment/v1")),
+			ObligationDigest: receipt.SHA256Digest([]byte("ob")),
+			Engine:           receipt.ObligationEngine{Name: "latis-policy-diff"},
+			Coverage:         receipt.ObligationCoverage{CompleteForScope: true},
+			Evidence: receipt.ObligationEvidence{
+				Kind:   model.EvidenceReplayableObligation,
+				Digest: receipt.SHA256Digest([]byte("ev")),
+			},
+		}}
+		if err := receipt.NormalizeAndSeal(r); err != nil {
+			t.Fatalf("seal receipt: %v", err)
+		}
+		return r
+	}
+
+	// Valid bound receipt passes scope and acceptance on matched replay.
+	valid := newBase(t)
+	if scope, reasons := receipt.EvaluateScopeCompleteness(valid, nil); scope != receipt.ScopeComplete {
+		t.Fatalf("expected complete scope, got %s (%v)", scope, reasons)
+	}
+	res := receipt.EvaluateAcceptance(receipt.AcceptanceInput{
+		Receipt:                    valid,
+		Integrity:                  receipt.IntegrityValid,
+		GitBinding:                 receipt.GitBindingValid,
+		Replay:                     receipt.ReplayMatched,
+		DeterministicReplayMatched: true,
+		ScopeCompleteness:          receipt.ScopeComplete,
+	})
+	if !res.ChangeAccepted {
+		t.Fatalf("expected valid policy-diff receipt accepted, got %+v", res)
+	}
+
+	// Environmental skip never satisfies policy-diff receipts.
+	skipped := receipt.EvaluateAcceptance(receipt.AcceptanceInput{
+		Receipt:                    valid,
+		Integrity:                  receipt.IntegrityValid,
+		GitBinding:                 receipt.GitBindingValid,
+		Replay:                     receipt.ReplayEnvironmentalSkipped,
+		DeterministicReplayMatched: true,
+		AllowEnvironmentalSkip:     true,
+		ScopeCompleteness:          receipt.ScopeComplete,
+	})
+	if skipped.ChangeAccepted {
+		t.Fatalf("expected environmental skip rejected for policy-diff receipt, got %+v", skipped)
+	}
+
+	// Changed .rego file without policy_diff_path fails closed.
+	missingCfg := makeValidSealedReceipt(t)
+	missingCfg.ChangedFiles = []string{"policies/authz.rego"}
+	if err := receipt.NormalizeAndSeal(missingCfg); err != nil {
+		t.Fatal(err)
+	}
+	if scope, _ := receipt.EvaluateScopeCompleteness(missingCfg, nil); scope == receipt.ScopeComplete {
+		t.Fatal("expected changed .rego without proof_config.policy_diff_path to fail scope completeness")
+	}
+
+	// Uncovered second file fails closed.
+	uncovered := newBase(t)
+	uncovered.ChangedFiles = []string{"policies/authz.cedar", "policies/extra.rego"}
+	if err := receipt.NormalizeAndSeal(uncovered); err != nil {
+		t.Fatal(err)
+	}
+	if scope, _ := receipt.EvaluateScopeCompleteness(uncovered, nil); scope == receipt.ScopeComplete {
+		t.Fatal("expected uncovered .rego change to fail scope completeness")
+	}
+
+	// Spoofed policy-diff:* obligation without proof_config fails closed.
+	spoofed := makeValidSealedReceipt(t)
+	spoofed.Obligations = []receipt.ObligationEntry{{
+		ID:               "policy-diff:spoof",
+		ProvenanceClass:  model.ProvenanceIndependentlyVerified,
+		Method:           model.MethodSymbolicContainment,
+		Outcome:          model.OutcomeProven,
+		Scope:            "policy-containment/v1",
+		ObligationDigest: receipt.SHA256Digest([]byte("ob")),
+		Engine:           receipt.ObligationEngine{Name: "latis-policy-diff"},
+		Coverage:         receipt.ObligationCoverage{CompleteForScope: true},
+		Evidence: receipt.ObligationEvidence{
+			Kind:   model.EvidenceReplayableObligation,
+			Digest: receipt.SHA256Digest([]byte("ev")),
+		},
+	}}
+	if err := receipt.NormalizeAndSeal(spoofed); err != nil {
+		t.Fatal(err)
+	}
+	spoofRes := receipt.EvaluateAcceptance(receipt.AcceptanceInput{
+		Receipt:                    spoofed,
+		Integrity:                  receipt.IntegrityValid,
+		GitBinding:                 receipt.GitBindingValid,
+		Replay:                     receipt.ReplayMatched,
+		DeterministicReplayMatched: true,
+		ScopeCompleteness:          receipt.ScopeComplete,
+	})
+	if spoofRes.ChangeAccepted {
+		t.Fatalf("expected spoofed policy-diff:* obligation rejected, got %+v", spoofRes)
+	}
+
+	// Invalid ProofConfig invariants rejected.
+	badCfg := &receipt.Receipt{}
+	*badCfg = *makeValidSealedReceipt(t)
+	badCfg.ProofConfig = &receipt.ProofConfig{PolicyDiffFormat: "cedar"}
+	if err := badCfg.ValidateInvariants(); err == nil {
+		t.Fatal("expected policy_diff_format without policy_diff_path rejected")
+	}
+	badCfg.ProofConfig = &receipt.ProofConfig{PolicyDiffPath: "../escape"}
+	if err := badCfg.ValidateInvariants(); err == nil {
+		t.Fatal("expected traversal policy_diff_path rejected")
+	}
+	badCfg.ProofConfig = &receipt.ProofConfig{PolicyDiffPath: "policies", PolicyDiffObligationID: "sat.lrat.unsat"}
+	if err := badCfg.ValidateInvariants(); err == nil {
+		t.Fatal("expected spoofed policy_diff_obligation_id rejected")
+	}
+	if !receipt.IsValidPolicyDiffObligationID("policy-diff:authz") {
+		t.Fatal("expected policy-diff:authz to be a valid policy-diff obligation ID")
+	}
+
+	// Proof 9f tightening: reject OutcomePassed, non-empty Coverage.Unsupported, and non-empty CounterexampleDigest.
+	for _, tc := range []struct {
+		name   string
+		mutate func(*receipt.ObligationEntry)
+	}{
+		{name: "outcome_passed", mutate: func(ob *receipt.ObligationEntry) { ob.Outcome = model.OutcomePassed }},
+		{name: "non_empty_unsupported", mutate: func(ob *receipt.ObligationEntry) { ob.Coverage.Unsupported = []string{"cedar_like_pattern"} }},
+		{name: "non_empty_counterexample_digest", mutate: func(ob *receipt.ObligationEntry) { ob.CounterexampleDigest = receipt.SHA256Digest([]byte("ce")) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newBase(t)
+			tc.mutate(&r.Obligations[0])
+			if err := receipt.NormalizeAndSeal(r); err != nil {
+				t.Fatal(err)
+			}
+			got := receipt.EvaluateAcceptance(receipt.AcceptanceInput{
+				Receipt:                    r,
+				Integrity:                  receipt.IntegrityValid,
+				GitBinding:                 receipt.GitBindingValid,
+				Replay:                     receipt.ReplayMatched,
+				DeterministicReplayMatched: true,
+				ScopeCompleteness:          receipt.ScopeComplete,
+			})
+			if got.ChangeAccepted {
+				t.Fatalf("expected %s to fail acceptance, got %+v", tc.name, got)
+			}
+		})
+	}
+}

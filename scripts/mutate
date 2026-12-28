@@ -866,6 +866,30 @@ run_mutant \
   "./internal/tofudiff" \
   "-run" "TestCompareTofuNetworkIngressContainment"
 
+run_mutant \
+  "policydiff-forbid-override-guard" \
+  "internal/policydiff/lattice.go" \
+  "for _, fB := range baseForbids {" \
+  "for _, fB := range []rule(nil) {" \
+  "./internal/policydiff" \
+  "-run" "TestCompareCedarContainment|TestCompareRegoContainment"
+
+run_mutant \
+  "policydiff-unsupported-fail-closed-guard" \
+  "internal/policydiff/compare.go" \
+  "if len(unsupported) > 0 {" \
+  "if false && len(unsupported) > 0 {" \
+  "./internal/policydiff" \
+  "-run" "TestCompareCedarContainment|TestCompareRegoContainment"
+
+run_mutant \
+  "policydiff-reproducible-counterexample-guard" \
+  "internal/policydiff/lattice.go" \
+  "if baseDec.Allowed || !headDec.Allowed {" \
+  "if false && (baseDec.Allowed || !headDec.Allowed) {" \
+  "./internal/policydiff" \
+  "-run" "TestBuildVerifiedCERejectsModelMismatch"
+
 run_registered_mutants
 
 elapsed_str="${SECONDS}s"
