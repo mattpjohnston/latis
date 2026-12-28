@@ -22,6 +22,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/policy"
 	"github.com/mattpjohnston/latis/internal/receipt"
 	"github.com/mattpjohnston/latis/internal/scanner"
+	"github.com/mattpjohnston/latis/internal/smtcert"
 	"github.com/mattpjohnston/latis/internal/sshdiff"
 	"github.com/mattpjohnston/latis/internal/tofudiff"
 )
@@ -446,6 +447,10 @@ func runProofChecksAtCommit(
 		checks = append(checks, checkLRATProofAtTree(ctx, repoRoot, headTreeSHA, cfg, verifyPol.CanonicalDigest(), vopts.latisVersion, vopts.noExec))
 	}
 
+	if cfg.SMTProblemPath != "" && cfg.SMTProofPath != "" {
+		checks = append(checks, checkSMTCertAtCommit(ctx, repoRoot, baseSHA, headTreeSHA, cfg, verifyPol.CanonicalDigest(), vopts.latisVersion, vopts.noExec))
+	}
+
 	if cfg.LeanDir != "" {
 		checks = append(checks, checkLean4GateAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, cfg, vopts.latisVersion, vopts.noExec))
 	}
@@ -567,6 +572,139 @@ func buildLRATCheckResult(res lrat.Result, ob receipt.ObligationEntry, method mo
 		obligation:     &ob,
 	}
 	if chk.Passed {
+		chk.Output = res.Summary
+	} else {
+		chk.Error = res.Summary
+	}
+	return chk
+}
+
+func checkSMTCertAtCommit(
+	ctx context.Context,
+	repoRoot, baseSHA, headTreeSHA string,
+	cfg *receipt.ProofConfig,
+	policyDigest, latisVersion string,
+	noExec bool,
+) CheckResult {
+	if cfg.SMTExternal {
+		if noExec {
+			return CheckResult{
+				Name:           "smt-cert",
+				Passed:         false,
+				Outcome:        model.OutcomeUnknown,
+				ReasonCode:     model.ReasonExecDisabled,
+				EvidenceMethod: model.MethodWorkingDirCommand,
+				Output:         "external SMT proof verification disabled in passive mode (--no-exec)",
+			}
+		}
+		res, err := smtcert.VerifyFiles(cfg.SMTProblemPath, cfg.SMTProofPath, smtcert.VerifyOptions{
+			Context:      ctx,
+			Format:       smtcert.Format(cfg.SMTFormat),
+			ObligationID: cfg.SMTObligationID,
+			ProblemPath:  cfg.SMTProblemPath,
+			LatisVersion: latisVersion,
+		})
+		if err != nil {
+			return CheckResult{
+				Name:           "smt-cert",
+				Passed:         false,
+				Outcome:        model.OutcomeFailed,
+				ReasonCode:     model.ReasonIncompleteInputs,
+				EvidenceMethod: model.MethodWorkingDirCommand,
+				Error:          err.Error(),
+			}
+		}
+		ob := res.Obligation
+		ob.Method = model.MethodWorkingDirCommand
+		ob.PolicyDigest = policyDigest
+		ob.Assumptions = sortedUniqueStrings(append(slices.Clone(ob.Assumptions), "external_smt_files"))
+		return buildSMTCertCheckResult(res, ob)
+	}
+
+	problemBytes, probFail := readCommittedSMTBlob(ctx, repoRoot, headTreeSHA, cfg.SMTProblemPath, smtcert.MaxProblemBytes, "problem", true)
+	if probFail != nil {
+		return *probFail
+	}
+	proofBytes, proofFail := readCommittedSMTBlob(ctx, repoRoot, headTreeSHA, cfg.SMTProofPath, smtcert.MaxProofBytes, "proof", true)
+	if proofFail != nil {
+		return *proofFail
+	}
+	baseProblemBytes, baseFail := readCommittedSMTBlob(ctx, repoRoot, baseSHA, cfg.SMTProblemPath, smtcert.MaxProblemBytes, "base problem", false)
+	if baseFail != nil {
+		return *baseFail
+	}
+
+	res := smtcert.VerifyBytes(problemBytes, proofBytes, smtcert.VerifyOptions{
+		Context:      ctx,
+		Format:       smtcert.Format(cfg.SMTFormat),
+		ObligationID: cfg.SMTObligationID,
+		ProblemPath:  cfg.SMTProblemPath,
+		BaseProblem:  baseProblemBytes,
+		NoExec:       noExec,
+		LatisVersion: latisVersion,
+	})
+	ob := res.Obligation
+	ob.PolicyDigest = policyDigest
+	return buildSMTCertCheckResult(res, ob)
+}
+
+func readCommittedSMTBlob(
+	ctx context.Context,
+	repoRoot, ref, relPath string,
+	maxBytes int64,
+	label string,
+	required bool,
+) ([]byte, *CheckResult) {
+	data, present, err := readGitBoundedRegularBlob(ctx, repoRoot, ref, relPath, maxBytes)
+	if err != nil {
+		outcome := model.OutcomeFailed
+		reason := model.ReasonIncompleteInputs
+		if !required {
+			outcome = model.OutcomeError
+		}
+		if strings.Contains(err.Error(), "exceeds max size") {
+			outcome = model.OutcomeUnknown
+			reason = model.ReasonSolverBudgetExhausted
+		}
+		return nil, &CheckResult{
+			Name:           "smt-cert",
+			Passed:         false,
+			Outcome:        outcome,
+			ReasonCode:     reason,
+			EvidenceMethod: model.MethodWorkingDirCommand,
+			Error:          fmt.Sprintf("read committed SMT %s %s: %v", label, relPath, err),
+		}
+	}
+	if !present {
+		if !required {
+			return nil, nil
+		}
+		return nil, &CheckResult{
+			Name:           "smt-cert",
+			Passed:         false,
+			Outcome:        model.OutcomeFailed,
+			ReasonCode:     model.ReasonIncompleteInputs,
+			EvidenceMethod: model.MethodWorkingDirCommand,
+			Error:          fmt.Sprintf("committed SMT %s %s not found at %s", label, relPath, gitutil.ShortSHA(ref)),
+		}
+	}
+	return data, nil
+}
+
+func buildSMTCertCheckResult(res smtcert.Result, ob receipt.ObligationEntry) CheckResult {
+	chk := CheckResult{
+		Name:           "smt-cert",
+		Passed:         res.Outcome == model.OutcomeProven,
+		Outcome:        res.Outcome,
+		ReasonCode:     res.ReasonCode,
+		EvidenceMethod: model.MethodWorkingDirCommand,
+		Counterexample: res.Counterexample,
+		obligation:     &ob,
+	}
+	if res.Outcome == model.OutcomeDisproven && res.ReasonCode == model.ReasonSpecWeakened {
+		chk.FailureCode = model.FailureSpecDrift
+	}
+	if chk.Passed || res.Outcome == model.OutcomeUnknown {
 		chk.Output = res.Summary
 	} else {
 		chk.Error = res.Summary

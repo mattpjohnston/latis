@@ -18,6 +18,8 @@ import (
 	"github.com/mattpjohnston/latis/internal/lrat"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/receipt"
+	"github.com/mattpjohnston/latis/internal/smtcert"
 	"github.com/mattpjohnston/latis/internal/sshdiff"
 	"github.com/mattpjohnston/latis/internal/tofudiff"
 )
@@ -25,6 +27,7 @@ import (
 func printProofUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, `Usage:
   latis proof lrat --cnf <file> --proof <file> [--obligation-id <id>] [--max-steps <n>] [--receipt-obligation <out.json>] [--json]
+  latis proof smt-cert --problem <file> --proof <file> [--format auto|alethe|cpc] [--base <ref>] [--head <ref>] [--repo <dir>] [--obligation-id <id>] [--no-exec] [--receipt-obligation <out.json>] [--json]
   latis proof lean [path] [--base <ref>] [--head <ref>] [--repo <dir>] [--axioms <csv>] [--obligation-id <id>] [--no-exec] [--json]
   latis proof sshd-diff [repo] --config <rel-path> [--base <ref>] [--head <ref>] [--policy <name>] [--strict-alg-subset] [--match-context <ctx>] [--obligation-id <id>] [--json]
   latis proof tofu-diff [--plan <file> | --base-plan <file> --head-plan <file>] [--repo <dir>] [--base <ref>] [--head <ref>] [--obligation-id <id>] [--no-exec] [--json]`)
@@ -33,7 +36,7 @@ func printProofUsage(w io.Writer) {
 func runProof(ctx context.Context, args []string) (int, error) {
 	if len(args) == 0 {
 		printProofUsage(os.Stderr)
-		return 2, errors.New("proof subcommand is required (valid: lrat, lean, sshd-diff, tofu-diff)")
+		return 2, errors.New("proof subcommand is required (valid: lrat, lean, sshd-diff, tofu-diff, smt-cert)")
 	}
 	switch args[0] {
 	case "-h", "--help", "help":
@@ -41,6 +44,8 @@ func runProof(ctx context.Context, args []string) (int, error) {
 		return 0, nil
 	case "lrat":
 		return runProofLRAT(ctx, args[1:])
+	case "smt-cert":
+		return runProofSMTCert(ctx, args[1:])
 	case "lean":
 		return runProofLean(ctx, args[1:])
 	case "sshd-diff":
@@ -48,7 +53,7 @@ func runProof(ctx context.Context, args []string) (int, error) {
 	case "tofu-diff":
 		return runProofTofuDiff(ctx, args[1:])
 	default:
-		return 2, fmt.Errorf("unknown proof subcommand %q (valid: lrat, lean, sshd-diff, tofu-diff)", args[0])
+		return 2, fmt.Errorf("unknown proof subcommand %q (valid: lrat, lean, sshd-diff, tofu-diff, smt-cert)", args[0])
 	}
 }
 
@@ -240,6 +245,344 @@ func runProofLRAT(ctx context.Context, args []string) (int, error) {
 		writeJSON(res)
 	} else {
 		fmt.Print(lrat.RenderText(res))
+	}
+	return proofExitCode(res.Outcome), nil
+}
+
+var errProofBlobTooLarge = errors.New("committed proof blob exceeds max size")
+
+func readProofGitBlob(ctx context.Context, repoRoot, ref, relPath string, maxBytes int64, label string) ([]byte, bool, error) {
+	norm := filepath.ToSlash(relPath)
+	cmd := gitutil.Command(ctx, repoRoot, "ls-tree", "-z", ref, "--", norm)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, false, fmt.Errorf("git ls-tree %s %s: %w (%s)", gitutil.ShortSHA(ref), norm, err, strings.TrimSpace(stderr.String()))
+	}
+	out := stdout.Bytes()
+	if len(out) == 0 {
+		return nil, false, nil
+	}
+	entry := bytes.SplitN(out, []byte{0}, 2)[0]
+	tabIdx := bytes.IndexByte(entry, '\t')
+	if tabIdx <= 0 {
+		return nil, true, fmt.Errorf("malformed git ls-tree entry for %s %s at %s", label, norm, gitutil.ShortSHA(ref))
+	}
+	meta := strings.Fields(string(entry[:tabIdx]))
+	if len(meta) < 2 || meta[1] != "blob" || (meta[0] != "100644" && meta[0] != "100755") {
+		return nil, true, fmt.Errorf("%s %s at %s is not a regular file blob", label, norm, gitutil.ShortSHA(ref))
+	}
+	data, showErr := gitutil.ShowFileBounded(ctx, repoRoot, ref, norm, maxBytes)
+	if errors.Is(showErr, gitutil.ErrTooLarge) {
+		return nil, true, fmt.Errorf("%w: %s %s at %s exceeds max size of %d bytes", errProofBlobTooLarge, label, norm, gitutil.ShortSHA(ref), maxBytes)
+	}
+	if showErr != nil {
+		return nil, true, fmt.Errorf("unable to read %s %s at %s: %w", label, norm, gitutil.ShortSHA(ref), showErr)
+	}
+	return data, true, nil
+}
+
+func cleanLexicalRepoRelPath(raw string) (string, bool) {
+	if strings.TrimSpace(raw) == "" || strings.TrimSpace(raw) != raw ||
+		strings.ContainsRune(raw, 0) || strings.ContainsRune(raw, '\\') {
+		return "", false
+	}
+	if len(raw) >= 2 && ((raw[0] >= 'a' && raw[0] <= 'z') || (raw[0] >= 'A' && raw[0] <= 'Z')) && raw[1] == ':' {
+		return "", false
+	}
+	if strings.HasPrefix(raw, "/") || filepath.IsAbs(raw) {
+		return "", false
+	}
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == ".." {
+			return "", false
+		}
+	}
+	cleaned := filepath.ToSlash(filepath.Clean(filepath.FromSlash(raw)))
+	if cleaned == "." || cleaned == "" || cleaned == ".." ||
+		strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") ||
+		cleaned == ".git" || strings.HasPrefix(cleaned, ".git/") {
+		return "", false
+	}
+	return cleaned, true
+}
+
+func resolveGitModeRepoPath(absRepo, raw, flagName string, resolveRelFromCWD bool) (string, error) {
+	if strings.ContainsRune(raw, 0) {
+		return "", fmt.Errorf("invalid %s: contains NUL byte", flagName)
+	}
+	if !filepath.IsAbs(raw) {
+		if !resolveRelFromCWD {
+			rel, ok := cleanLexicalRepoRelPath(filepath.ToSlash(raw))
+			if !ok {
+				return "", fmt.Errorf("%s %q must be a confined repository-relative path", flagName, raw)
+			}
+			return rel, nil
+		}
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("resolve working directory for %s: %w", flagName, err)
+		}
+		raw = filepath.Clean(filepath.Join(cwd, raw))
+	}
+
+	// Never follow symlinks inside absRepo; only allow canonicalizing absRepo itself if the raw prefix disagrees.
+	cleanRepo := filepath.Clean(absRepo)
+	cleanTarget := filepath.Clean(raw)
+	rel, err := filepath.Rel(cleanRepo, cleanTarget)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		if evalRepo, evalErr := filepath.EvalSymlinks(cleanRepo); evalErr == nil && evalRepo != cleanRepo {
+			rel, err = filepath.Rel(evalRepo, cleanTarget)
+		}
+	}
+	if err != nil {
+		return "", fmt.Errorf("%s %q must be inside repository %q", flagName, raw, absRepo)
+	}
+	cleanRel, ok := cleanLexicalRepoRelPath(filepath.ToSlash(rel))
+	if !ok {
+		return "", fmt.Errorf("%s %q must be inside repository %q", flagName, raw, absRepo)
+	}
+	return cleanRel, nil
+}
+
+func smtBudgetExceededResult(opts smtcert.VerifyOptions, problemDigest, proofDigest, summary, unsupported string) smtcert.Result {
+	id := strings.TrimSpace(opts.ObligationID)
+	if id == "" {
+		id = smtcert.DefaultObligationID
+	}
+	return smtcert.Result{
+		Schema:        smtcert.SchemaVersion,
+		Outcome:       model.OutcomeUnknown,
+		ReasonCode:    model.ReasonSolverBudgetExhausted,
+		Summary:       summary,
+		ProblemSHA256: problemDigest,
+		ProofSHA256:   proofDigest,
+		Obligation: receipt.ObligationEntry{
+			ID:              id,
+			ProvenanceClass: model.ProvenanceIndependentlyVerified,
+			Method:          model.MethodSATSMT,
+			Outcome:         model.OutcomeUnknown,
+			ReasonCode:      model.ReasonSolverBudgetExhausted,
+			Scope:           smtcert.ScopeID,
+			SemanticsDigest: receipt.SHA256Digest([]byte(smtcert.ScopeID)),
+			Engine: receipt.ObligationEngine{
+				Name:    smtcert.StaticEngineName,
+				Version: strings.TrimSpace(opts.LatisVersion),
+			},
+			Coverage: receipt.ObligationCoverage{
+				CompleteForScope: false,
+				Unsupported:      []string{unsupported},
+			},
+			Evidence: receipt.ObligationEvidence{
+				Kind: model.EvidenceReplayableObligation,
+			},
+		},
+	}
+}
+
+func findExistingNonSymlinkAncestor(rawDir string) string {
+	clean := filepath.Clean(rawDir)
+	vol := filepath.VolumeName(clean)
+	rest := strings.TrimPrefix(clean, vol)
+	cur := vol + string(os.PathSeparator)
+	if !filepath.IsAbs(clean) {
+		cur = "."
+	}
+	for _, seg := range strings.Split(rest, string(os.PathSeparator)) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		next := filepath.Join(cur, seg)
+		fi, err := os.Lstat(next)
+		if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			break
+		}
+		cur = next
+	}
+	return cur
+}
+
+func runProofSMTCert(ctx context.Context, args []string) (int, error) {
+	fs := newFlagSet("proof smt-cert", "latis proof smt-cert --problem <file> --proof <file> [--format auto|alethe|cpc] [--base <ref>] [--head <ref>] [--repo <dir>] [--obligation-id <id>] [--no-exec] [--receipt-obligation <out.json>] [--json]")
+	problemPath := fs.String("problem", "", "path to SMT-LIB2 problem file (required)")
+	proofPath := fs.String("proof", "", "path to Alethe or CPC proof file (required)")
+	formatFlag := fs.String("format", string(smtcert.FormatAuto), "proof format (auto | alethe | cpc)")
+	baseRef := fs.String("base", "", "optional base git ref for SMT-LIB2 assertion anti-drift")
+	headRef := fs.String("head", "", "optional head git ref to read committed problem and proof blobs")
+	repoDir := fs.String("repo", "", "optional git repository root for anti-drift or committed blob reads")
+	obligationID := fs.String("obligation-id", "", "optional obligation ID (default: "+smtcert.DefaultObligationID+")")
+	noExec := fs.Bool("no-exec", false, "skip external carcara/ethos execution (still runs static pre-checks and anti-drift)")
+	receiptObPath := fs.String("receipt-obligation", "", "optional path to write receipt-compatible obligation JSON (0600)")
+	jsonOut := fs.Bool("json", false, "print structured JSON result to stdout")
+
+	if len(args) > 0 && args[0] == "help" {
+		fs.SetOutput(os.Stdout)
+		fs.Usage()
+		return 0, nil
+	}
+	posArgs, err := parseInterleavedFlags(fs, args)
+	if err != nil {
+		return 2, err
+	}
+	if len(posArgs) > 0 {
+		return 2, fmt.Errorf("unexpected positional arguments to proof smt-cert: %v", posArgs)
+	}
+	if strings.TrimSpace(*problemPath) == "" {
+		return 2, errors.New("--problem is required (path to an SMT-LIB2 problem file)")
+	}
+	if strings.TrimSpace(*proofPath) == "" {
+		return 2, errors.New("--proof is required (path to an Alethe or CPC proof file)")
+	}
+	format, fmtErr := smtcert.ParseFormat(*formatFlag)
+	if fmtErr != nil {
+		return 2, fmtErr
+	}
+	if *baseRef != "" && strings.TrimSpace(*baseRef) == "" {
+		return 2, errors.New("invalid --base: must not be whitespace-only")
+	}
+	if *headRef != "" && strings.TrimSpace(*headRef) == "" {
+		return 2, errors.New("invalid --head: must not be whitespace-only")
+	}
+	if *repoDir != "" && strings.TrimSpace(*repoDir) == "" {
+		return 2, errors.New("invalid --repo: must not be whitespace-only")
+	}
+	if *obligationID != "" && (strings.TrimSpace(*obligationID) == "" || !receipt.IsValidSMTCertObligationID(*obligationID)) {
+		return 2, fmt.Errorf("invalid --obligation-id %q: must be \"smt.cert.unsat\" or use prefix \"smt.cert.\" with a non-empty suffix", *obligationID)
+	}
+	if *receiptObPath != "" && strings.TrimSpace(*receiptObPath) == "" {
+		return 2, errors.New("invalid --receipt-obligation path: must not be whitespace-only")
+	}
+
+	opts := smtcert.VerifyOptions{
+		Context:      ctx,
+		Format:       format,
+		ObligationID: strings.TrimSpace(*obligationID),
+		ProblemPath:  *problemPath,
+		NoExec:       *noExec,
+		LatisVersion: version,
+	}
+
+	gitMode := *baseRef != "" || *headRef != "" || *repoDir != ""
+	var res smtcert.Result
+	if !gitMode {
+		var verifyErr error
+		res, verifyErr = smtcert.VerifyFiles(*problemPath, *proofPath, opts)
+		if verifyErr != nil {
+			return 2, verifyErr
+		}
+	} else {
+		var absRepo string
+		resolveRelFromCWD := false
+		if *repoDir != "" {
+			var absErr error
+			absRepo, absErr = filepath.Abs(*repoDir)
+			if absErr != nil {
+				return 2, fmt.Errorf("resolve --repo %q: %w", *repoDir, absErr)
+			}
+			info, statErr := os.Stat(absRepo)
+			if statErr != nil || !info.IsDir() {
+				return 2, fmt.Errorf("--repo path %q must be an existing directory", *repoDir)
+			}
+		} else {
+			searchDir := "."
+			if filepath.IsAbs(*problemPath) {
+				searchDir = findExistingNonSymlinkAncestor(filepath.Dir(filepath.Clean(*problemPath)))
+			} else {
+				resolveRelFromCWD = true
+			}
+			var topErr error
+			absRepo, topErr = gitTopLevelDir(ctx, searchDir)
+			if topErr != nil {
+				return 2, topErr
+			}
+		}
+
+		probRel, probRelErr := resolveGitModeRepoPath(absRepo, *problemPath, "--problem", resolveRelFromCWD)
+		if probRelErr != nil {
+			return 2, probRelErr
+		}
+		proofRel, proofRelErr := resolveGitModeRepoPath(absRepo, *proofPath, "--proof", resolveRelFromCWD)
+		if proofRelErr != nil {
+			return 2, proofRelErr
+		}
+		opts.ProblemPath = probRel
+
+		base := strings.TrimSpace(*baseRef)
+		if base == "" {
+			base = "main"
+		}
+		baseSHA, baseErr := resolveProofGitCommit(ctx, absRepo, "--base", base)
+		if baseErr != nil {
+			return 2, baseErr
+		}
+		baseBytes, basePresent, baseReadErr := readProofGitBlob(ctx, absRepo, baseSHA, probRel, smtcert.MaxProblemBytes, "base problem")
+		switch {
+		case errors.Is(baseReadErr, errProofBlobTooLarge):
+			res = smtBudgetExceededResult(opts, "", "", baseReadErr.Error(), "base_problem_size_limit")
+		case baseReadErr != nil:
+			return 2, baseReadErr
+		default:
+			if basePresent {
+				opts.BaseProblem = baseBytes
+			}
+			if *headRef != "" {
+				headSHA, headErr := resolveProofGitCommit(ctx, absRepo, "--head", *headRef)
+				if headErr != nil {
+					return 2, headErr
+				}
+				headProbBytes, probPresent, probReadErr := readProofGitBlob(ctx, absRepo, headSHA, probRel, smtcert.MaxProblemBytes, "problem")
+				switch {
+				case errors.Is(probReadErr, errProofBlobTooLarge):
+					res = smtBudgetExceededResult(opts, "", "", probReadErr.Error(), "problem_size_limit")
+				case probReadErr != nil:
+					return 2, probReadErr
+				case !probPresent:
+					return 2, fmt.Errorf("committed problem %s not found at %s", probRel, gitutil.ShortSHA(headSHA))
+				default:
+					headProofBytes, proofPresent, proofReadErr := readProofGitBlob(ctx, absRepo, headSHA, proofRel, smtcert.MaxProofBytes, "proof")
+					switch {
+					case errors.Is(proofReadErr, errProofBlobTooLarge):
+						res = smtBudgetExceededResult(opts, receipt.SHA256Digest(headProbBytes), "", proofReadErr.Error(), "proof_size_limit")
+					case proofReadErr != nil:
+						return 2, proofReadErr
+					case !proofPresent:
+						return 2, fmt.Errorf("committed proof %s not found at %s", proofRel, gitutil.ShortSHA(headSHA))
+					default:
+						res = smtcert.VerifyBytes(headProbBytes, headProofBytes, opts)
+					}
+				}
+			} else {
+				headProbBytes, probReadErr := receipt.ReadConfinedFile(absRepo, probRel, smtcert.MaxProblemBytes)
+				switch {
+				case probReadErr != nil && strings.Contains(probReadErr.Error(), "exceeds max size"):
+					res = smtBudgetExceededResult(opts, "", "", probReadErr.Error(), "problem_size_limit")
+				case probReadErr != nil:
+					return 2, fmt.Errorf("read problem %q: %w", probRel, probReadErr)
+				default:
+					headProofBytes, proofReadErr := receipt.ReadConfinedFile(absRepo, proofRel, smtcert.MaxProofBytes)
+					switch {
+					case proofReadErr != nil && strings.Contains(proofReadErr.Error(), "exceeds max size"):
+						res = smtBudgetExceededResult(opts, receipt.SHA256Digest(headProbBytes), "", proofReadErr.Error(), "proof_size_limit")
+					case proofReadErr != nil:
+						return 2, fmt.Errorf("read proof %q: %w", proofRel, proofReadErr)
+					default:
+						res = smtcert.VerifyBytes(headProbBytes, headProofBytes, opts)
+					}
+				}
+			}
+		}
+	}
+
+	if *receiptObPath != "" {
+		if writeErr := writeJSONFileAtomic(*receiptObPath, res.Obligation); writeErr != nil {
+			return 2, writeErr
+		}
+	}
+	if *jsonOut {
+		writeJSON(res)
+	} else {
+		fmt.Print(smtcert.RenderText(res))
 	}
 	return proofExitCode(res.Outcome), nil
 }

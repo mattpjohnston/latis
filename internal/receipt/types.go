@@ -146,6 +146,11 @@ type ProofConfig struct {
 	LRATProofPath       string   `json:"lrat_proof_path,omitempty"`
 	LRATObligationID    string   `json:"lrat_obligation_id,omitempty"`
 	LRATExternal        bool     `json:"lrat_external,omitempty"`
+	SMTProblemPath      string   `json:"smt_problem_path,omitempty"`
+	SMTProofPath        string   `json:"smt_proof_path,omitempty"`
+	SMTFormat           string   `json:"smt_format,omitempty"`
+	SMTObligationID     string   `json:"smt_obligation_id,omitempty"`
+	SMTExternal         bool     `json:"smt_external,omitempty"`
 	LeanDir             string   `json:"lean_dir,omitempty"`
 	LeanApprovedAxioms  []string `json:"lean_approved_axioms,omitempty"`
 	SSHDSemanticDiff    bool     `json:"sshd_semantic_diff,omitempty"`
@@ -391,6 +396,22 @@ func IsValidTofuObligationID(id string) bool {
 	return ok && suffix != "" && !strings.ContainsAny(suffix, " \t\r\n")
 }
 
+// IsValidSMTCertObligationID reports whether id is empty (defaulting to "smt.cert.unsat")
+// or within the reserved "smt.cert." namespace with a non-empty, whitespace-free suffix.
+func IsValidSMTCertObligationID(id string) bool {
+	if id == "" {
+		return true
+	}
+	if strings.ContainsRune(id, 0) || strings.TrimSpace(id) != id {
+		return false
+	}
+	if id == "smt.cert.unsat" {
+		return true
+	}
+	suffix, ok := strings.CutPrefix(id, "smt.cert.")
+	return ok && suffix != "" && !strings.ContainsAny(suffix, " \t\r\n")
+}
+
 func (p *ProofConfig) validateInvariants() error {
 	if (p.LRATCNFPath == "") != (p.LRATProofPath == "") {
 		return errors.New("lrat_cnf_path and lrat_proof_path must be specified together")
@@ -417,6 +438,44 @@ func (p *ProofConfig) validateInvariants() error {
 	if p.LRATObligationID != "" {
 		if !IsValidLRATObligationID(p.LRATObligationID) {
 			return fmt.Errorf("lrat_obligation_id %q must be \"sat.lrat.unsat\" or use prefix \"sat.lrat.\" with a non-empty suffix", p.LRATObligationID)
+		}
+	}
+	if (p.SMTProblemPath == "") != (p.SMTProofPath == "") {
+		return errors.New("smt_problem_path and smt_proof_path must be specified together")
+	}
+	if p.SMTExternal && p.SMTProblemPath == "" {
+		return errors.New("smt_external requires smt_problem_path and smt_proof_path")
+	}
+	if p.SMTFormat != "" && p.SMTProblemPath == "" {
+		return errors.New("smt_format requires smt_problem_path and smt_proof_path")
+	}
+	if p.SMTObligationID != "" && p.SMTProblemPath == "" {
+		return errors.New("smt_obligation_id requires smt_problem_path and smt_proof_path")
+	}
+	if p.SMTProblemPath != "" {
+		if strings.TrimSpace(p.SMTProblemPath) == "" || strings.ContainsRune(p.SMTProblemPath, 0) {
+			return errors.New("smt_problem_path must not be whitespace-only or contain NUL bytes")
+		}
+		if strings.TrimSpace(p.SMTProofPath) == "" || strings.ContainsRune(p.SMTProofPath, 0) {
+			return errors.New("smt_proof_path must not be whitespace-only or contain NUL bytes")
+		}
+		if !p.SMTExternal {
+			if _, err := validateConfinedRelPath(p.SMTProblemPath); err != nil {
+				return fmt.Errorf("smt_problem_path %w", err)
+			}
+			if _, err := validateConfinedRelPath(p.SMTProofPath); err != nil {
+				return fmt.Errorf("smt_proof_path %w", err)
+			}
+		}
+	}
+	switch p.SMTFormat {
+	case "", "auto", "alethe", "cpc":
+	default:
+		return fmt.Errorf("smt_format %q must be \"auto\", \"alethe\", or \"cpc\"", p.SMTFormat)
+	}
+	if p.SMTObligationID != "" {
+		if !IsValidSMTCertObligationID(p.SMTObligationID) {
+			return fmt.Errorf("smt_obligation_id %q must be \"smt.cert.unsat\" or use prefix \"smt.cert.\" with a non-empty suffix", p.SMTObligationID)
 		}
 	}
 	if p.LeanDir != "" {

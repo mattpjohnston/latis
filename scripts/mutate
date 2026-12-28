@@ -683,6 +683,38 @@ run_mutant \
   "-run" "TestVerifyRejectsForgedAndInvalidProofs"
 
 run_mutant \
+  "smtcert-trust-hole-static-guard" \
+  "internal/smtcert/proof.go" \
+  "if isForbiddenRule(ruleName) {" \
+  "if false && isForbiddenRule(ruleName) {" \
+  "./internal/smtcert" \
+  "-run" "TestVerifyRejectsTrustHolesAndMalformedProofs"
+
+run_mutant \
+  "smtcert-antidrift-guard" \
+  "internal/smtcert/smtcert.go" \
+  "if drift := compareProblemAssertions(baseProblem, headProblem); len(drift) > 0 {" \
+  "if drift := compareProblemAssertions(baseProblem, headProblem); false && len(drift) > 0 {" \
+  "./internal/smtcert" \
+  "-run" "TestVerifyBaseRefAntiDrift"
+
+run_mutant \
+  "smtcert-holey-output-failclosed-guard" \
+  "internal/smtcert/checker.go" \
+  "if marker := findDisqualifyingMarker(combined); marker != \"\" {" \
+  "if marker := findDisqualifyingMarker(combined); false && marker != \"\" {" \
+  "./internal/smtcert" \
+  "-run" "TestVerifyCheckerExecutionAndFakeScripts"
+
+run_mutant \
+  "smtcert-missing-checker-failclosed-guard" \
+  "internal/smtcert/checker.go" \
+  "return model.OutcomeUnknown, model.ReasonCheckerUnavailable," \
+  "return model.OutcomeProven, model.ReasonNone," \
+  "./internal/smtcert" \
+  "-run" "TestVerifyCheckerExecutionAndFakeScripts"
+
+run_mutant \
   "lean4-signature-antidrift-guard" \
   "internal/lean4/verify.go" \
   "if len(drift) > 0 {" \

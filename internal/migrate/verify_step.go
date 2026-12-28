@@ -50,6 +50,10 @@ type VerifyStepOptions struct {
 	LRATCNFPath          string
 	LRATProofPath        string
 	LRATObligationID     string
+	SMTProblemPath       string
+	SMTProofPath         string
+	SMTFormat            string
+	SMTObligationID      string
 	LeanDir              string
 	LeanApprovedAxioms   []string
 	SSHDSemanticDiff     bool
@@ -902,6 +906,10 @@ func verifyStepRetryCommand(opts VerifyStepOptions, hasStep bool) string {
 	add("--lrat-cnf", opts.LRATCNFPath)
 	add("--lrat-proof", opts.LRATProofPath)
 	add("--lrat-obligation-id", opts.LRATObligationID)
+	add("--smt-problem", opts.SMTProblemPath)
+	add("--smt-proof", opts.SMTProofPath)
+	add("--smt-format", opts.SMTFormat)
+	add("--smt-obligation-id", opts.SMTObligationID)
 	add("--lean-dir", opts.LeanDir)
 	add("--lean-axioms", strings.Join(opts.LeanApprovedAxioms, ","))
 	if opts.SSHDSemanticDiff {
@@ -1105,6 +1113,18 @@ func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, 
 	if opts.LRATObligationID != "" && strings.TrimSpace(opts.LRATObligationID) == "" {
 		return nil, errors.New("invalid --lrat-obligation-id: must not be whitespace-only")
 	}
+	if opts.SMTProblemPath != "" && strings.TrimSpace(opts.SMTProblemPath) == "" {
+		return nil, errors.New("invalid --smt-problem path: must not be whitespace-only")
+	}
+	if opts.SMTProofPath != "" && strings.TrimSpace(opts.SMTProofPath) == "" {
+		return nil, errors.New("invalid --smt-proof path: must not be whitespace-only")
+	}
+	if opts.SMTFormat != "" && strings.TrimSpace(opts.SMTFormat) == "" {
+		return nil, errors.New("invalid --smt-format: must not be whitespace-only")
+	}
+	if opts.SMTObligationID != "" && strings.TrimSpace(opts.SMTObligationID) == "" {
+		return nil, errors.New("invalid --smt-obligation-id: must not be whitespace-only")
+	}
 	if opts.LeanDir != "" && strings.TrimSpace(opts.LeanDir) == "" {
 		return nil, errors.New("invalid --lean-dir: must not be whitespace-only")
 	}
@@ -1123,6 +1143,10 @@ func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, 
 	if strings.ContainsRune(opts.LRATCNFPath, 0) ||
 		strings.ContainsRune(opts.LRATProofPath, 0) ||
 		strings.ContainsRune(opts.LRATObligationID, 0) ||
+		strings.ContainsRune(opts.SMTProblemPath, 0) ||
+		strings.ContainsRune(opts.SMTProofPath, 0) ||
+		strings.ContainsRune(opts.SMTFormat, 0) ||
+		strings.ContainsRune(opts.SMTObligationID, 0) ||
 		strings.ContainsRune(opts.LeanDir, 0) ||
 		strings.ContainsRune(opts.SSHDMatchContext, 0) ||
 		strings.ContainsRune(opts.TofuPlanPath, 0) ||
@@ -1135,6 +1159,15 @@ func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, 
 	}
 	if opts.LRATObligationID != "" && opts.LRATCNFPath == "" {
 		return nil, errors.New("--lrat-obligation-id requires --lrat-cnf and --lrat-proof")
+	}
+	if (opts.SMTProblemPath == "") != (opts.SMTProofPath == "") {
+		return nil, errors.New("--smt-problem and --smt-proof must be specified together")
+	}
+	if opts.SMTFormat != "" && opts.SMTProblemPath == "" {
+		return nil, errors.New("--smt-format requires --smt-problem and --smt-proof")
+	}
+	if opts.SMTObligationID != "" && opts.SMTProblemPath == "" {
+		return nil, errors.New("--smt-obligation-id requires --smt-problem and --smt-proof")
 	}
 	if len(opts.LeanApprovedAxioms) > 0 && opts.LeanDir == "" {
 		return nil, errors.New("--lean-axioms requires --lean-dir")
@@ -1149,7 +1182,7 @@ func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, 
 		return nil, errors.New("--tofu-obligation-id requires --tofu-plan")
 	}
 
-	if opts.LRATCNFPath == "" && opts.LeanDir == "" && !opts.SSHDSemanticDiff && opts.TofuPlanPath == "" {
+	if opts.LRATCNFPath == "" && opts.SMTProblemPath == "" && opts.LeanDir == "" && !opts.SSHDSemanticDiff && opts.TofuPlanPath == "" {
 		return nil, nil
 	}
 
@@ -1180,6 +1213,42 @@ func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, 
 			return nil, fmt.Errorf("invalid --lrat-obligation-id %q: must be \"sat.lrat.unsat\" or use prefix \"sat.lrat.\" with a non-empty suffix", opts.LRATObligationID)
 		}
 		cfg.LRATObligationID = obID
+	}
+
+	if opts.SMTProblemPath != "" {
+		cleanProblem, probRelOK := cleanCommittedRepoRelPath(opts.SMTProblemPath)
+		cleanProof, proofRelOK := cleanCommittedRepoRelPath(opts.SMTProofPath)
+		if probRelOK && proofRelOK {
+			cfg.SMTProblemPath = cleanProblem
+			cfg.SMTProofPath = cleanProof
+			cfg.SMTExternal = false
+		} else {
+			extProb, probErr := resolveExternalProofPath(opts.SMTProblemPath)
+			if probErr != nil {
+				return nil, probErr
+			}
+			extProof, proofErr := resolveExternalProofPath(opts.SMTProofPath)
+			if proofErr != nil {
+				return nil, proofErr
+			}
+			cfg.SMTProblemPath = extProb
+			cfg.SMTProofPath = extProof
+			cfg.SMTExternal = true
+		}
+		if opts.SMTFormat != "" {
+			normFmt := strings.ToLower(strings.TrimSpace(opts.SMTFormat))
+			switch normFmt {
+			case "auto", "alethe", "cpc":
+				cfg.SMTFormat = normFmt
+			default:
+				return nil, fmt.Errorf("invalid --smt-format %q (valid: auto, alethe, cpc)", opts.SMTFormat)
+			}
+		}
+		obID := strings.TrimSpace(opts.SMTObligationID)
+		if !receipt.IsValidSMTCertObligationID(obID) {
+			return nil, fmt.Errorf("invalid --smt-obligation-id %q: must be \"smt.cert.unsat\" or use prefix \"smt.cert.\" with a non-empty suffix", opts.SMTObligationID)
+		}
+		cfg.SMTObligationID = obID
 	}
 
 	if opts.LeanDir != "" {

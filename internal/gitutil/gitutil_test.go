@@ -1,6 +1,7 @@
 package gitutil_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -213,5 +214,22 @@ func TestSanitizedOriginURLAndGHHelpers(t *testing.T) {
 	}
 	if err := gitutil.VerifyWorktreeRoot(t.Context(), nonRepo); err == nil {
 		t.Fatal("VerifyWorktreeRoot on non-git directory must fail closed")
+	}
+
+	// ShowFileBounded enforces streaming byte cap and reports genuine absence cleanly.
+	payload := strings.Repeat("a", 1024)
+	if err := os.WriteFile(filepath.Join(repo, "blob.txt"), []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "blob.txt")
+	runGit("commit", "-qm", "add blob")
+	if got, err := gitutil.ShowFileBounded(t.Context(), repo, "HEAD", "blob.txt", 1024); err != nil || string(got) != payload {
+		t.Fatalf("ShowFileBounded exact limit = (len=%d, err=%v), want (1024, nil)", len(got), err)
+	}
+	if got, err := gitutil.ShowFileBounded(t.Context(), repo, "HEAD", "blob.txt", 100); !errors.Is(err, gitutil.ErrTooLarge) || got != nil {
+		t.Fatalf("ShowFileBounded over limit = (got=%v, err=%v), want (nil, ErrTooLarge)", got, err)
+	}
+	if got, err := gitutil.ShowFileBounded(t.Context(), repo, "HEAD", "missing.txt", 100); err == nil || got != nil {
+		t.Fatalf("ShowFileBounded missing = (got=%v, err=%v), want (nil, non-nil err)", got, err)
 	}
 }

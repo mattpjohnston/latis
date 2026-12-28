@@ -303,7 +303,14 @@ def seed_fixtures(scratch: Path) -> dict[str, str]:
     unsat_cnf = "c Minimal unsatisfiable 2-variable formula\np cnf 2 4\n1 2 0\n-1 2 0\n1 -2 0\n-1 -2 0\n"
     unsat_lrat = "5 2 0 1 2 0\n6 0 5 3 4 0\n"
     forged_lrat = "5 0 0\n"
-    write_tree(proof_fixtures, {"unsat.cnf": unsat_cnf, "unsat.lrat": unsat_lrat, "forged.lrat": forged_lrat})
+    unsat_smt = "(declare-const p Bool)\n(assert p)\n(assert (not p))\n(check-sat)\n"
+    unsat_smt_drift = "(declare-const p Bool)\n(assert p)\n(check-sat)\n"
+    unsat_alethe = "(assume a1 p)\n(assume a2 (not p))\n(step t1 (cl) :rule resolution :premises (a1 a2))\n"
+    hole_alethe = "(assume a1 p)\n(step t1 (cl) :rule hole :premises (a1))\n"
+    write_tree(proof_fixtures, {
+        "unsat.cnf": unsat_cnf, "unsat.lrat": unsat_lrat, "forged.lrat": forged_lrat,
+        "unsat.smt2": unsat_smt, "unsat.alethe": unsat_alethe, "hole.alethe": hole_alethe,
+    })
     tofu_fixtures = scratch / "tofu-fixtures"
     tofu_narrow = json.dumps({"format_version": "1.2", "terraform_version": "1.13.13", "resource_changes": [{"address": "aws_security_group.web", "mode": "managed", "type": "aws_security_group", "name": "web", "change": {"actions": ["update"], "before": {"ingress": [{"from_port": 443, "to_port": 443, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"]}]}, "after": {"ingress": [{"from_port": 443, "to_port": 443, "protocol": "tcp", "cidr_blocks": ["10.0.0.0/8"]}]}, "after_unknown": {}}}]}, indent=2) + "\n"
     tofu_widen = json.dumps({"format_version": "1.2", "terraform_version": "1.13.13", "resource_changes": [{"address": "aws_security_group.web", "mode": "managed", "type": "aws_security_group", "name": "web", "change": {"actions": ["update"], "before": {"ingress": [{"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["10.0.0.0/8"]}]}, "after": {"ingress": [{"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"]}]}, "after_unknown": {}}}]}, indent=2) + "\n"
@@ -323,9 +330,10 @@ def seed_fixtures(scratch: Path) -> dict[str, str]:
     sshd_root_regress = sshd_base.replace("PermitRootLogin no", "PermitRootLogin yes")
     sshd_match_bob = sshd_base + "Match User bob\n  X11Forwarding yes\n"
     repo_proof = fixtures / "repo-proof"
-    init_fixture_repo(repo_proof, {".gitignore": ".latis/\n", "etc/ssh/sshd_config": sshd_base}, "initial proof and sshd baseline")
+    init_fixture_repo(repo_proof, {".gitignore": ".latis/\n", "etc/ssh/sshd_config": sshd_base, "proof/unsat.smt2": unsat_smt, "proof/unsat.alethe": unsat_alethe}, "initial proof and sshd baseline")
     for name, base, updates, msg in [
         ("proof/lrat-valid", "main", {"proof/unsat.cnf": unsat_cnf, "proof/unsat.lrat": unsat_lrat}, "add valid committed lrat proof"),
+        ("proof/smt-drift", "main", {"proof/unsat.smt2": unsat_smt_drift}, "weaken base smt assertion"),
         ("sshd/pqc-upgrade", "main", {"etc/ssh/sshd_config": sshd_pqc}, "upgrade sshd kex to mlkem768"),
         ("sshd/root-regress", "main", {"etc/ssh/sshd_config": sshd_root_regress}, "weaken permitrootlogin to yes"),
         ("sshd/match-bob", "main", {"etc/ssh/sshd_config": sshd_match_bob}, "add conditional Match User bob"),
@@ -502,6 +510,8 @@ def cmd_doctor(args: argparse.Namespace) -> NoReturn:
         Path(state["fixtures"]["proof-fixtures"]) / "unsat.lrat", Path(state["fixtures"]["proof-fixtures"]) / "forged.lrat",
         Path(state["fixtures"]["tofu-fixtures"]) / "narrow.json", Path(state["fixtures"]["tofu-fixtures"]) / "widen.json",
         Path(state["fixtures"]["tofu-fixtures"]) / "unknown.json",
+        Path(state["fixtures"]["proof-fixtures"]) / "unsat.smt2", Path(state["fixtures"]["proof-fixtures"]) / "unsat.alethe",
+        Path(state["fixtures"]["proof-fixtures"]) / "hole.alethe",
         Path(state["fixtures"]["fleet_manifest"]),
         Path(state["fixtures"]["configs"]) / "sshd_config.pqc", Path(state["fixtures"]["configs"]) / "sshd_config.classical",
     ]

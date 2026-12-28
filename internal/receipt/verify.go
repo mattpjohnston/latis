@@ -135,6 +135,36 @@ func obligationMatchesBuiltinBinding(ob ObligationEntry, r *Receipt) bool {
 		return ob.Engine.Name == "latis-lrat" &&
 			ob.Scope == "dimacs-cnf+lrat/v1" &&
 			ob.Evidence.Kind == model.EvidenceCheckedProofCertificate
+	case ob.ID == "smt.cert.unsat" || strings.HasPrefix(ob.ID, "smt.cert."):
+		if r == nil || r.ProofConfig == nil || r.ProofConfig.SMTProblemPath == "" || r.ProofConfig.SMTProofPath == "" || r.ProofConfig.SMTExternal {
+			return false
+		}
+		wantID := r.ProofConfig.SMTObligationID
+		if wantID == "" {
+			wantID = "smt.cert.unsat"
+		}
+		if ob.ID != wantID {
+			return false
+		}
+		switch r.ProofConfig.SMTFormat {
+		case "alethe":
+			if ob.Engine.Name != "carcara" {
+				return false
+			}
+		case "cpc":
+			if ob.Engine.Name != "ethos" {
+				return false
+			}
+		default:
+			if ob.Engine.Name != "carcara" && ob.Engine.Name != "ethos" {
+				return false
+			}
+		}
+		return ob.Scope == "smtlib2+cert/v1" &&
+			ob.Method == model.MethodSATSMT &&
+			ob.Evidence.Kind == model.EvidenceCheckedProofCertificate &&
+			ob.ObligationDigest != "" &&
+			ob.Evidence.Digest != ""
 	case ob.ID == "lean4.lake_build" || ob.ID == "lean4.theorem_signature.anti_drift":
 		return ob.Engine.Name == "lean4" &&
 			ob.Scope == "lean4-project/v1"
@@ -189,6 +219,26 @@ func obligationSatisfied(ob ObligationEntry, r *Receipt) bool {
 		ob.ProvenanceClass == model.ProvenanceIndependentlyVerified &&
 		ob.Coverage.CompleteForScope &&
 		obligationMatchesBuiltinBinding(ob, r)
+}
+
+func receiptHasSMTCert(r *Receipt) bool {
+	if r == nil {
+		return false
+	}
+	if r.ProofConfig != nil && r.ProofConfig.SMTProblemPath != "" {
+		return true
+	}
+	for _, chk := range r.Checks {
+		if chk.Name == "smt-cert" || strings.HasPrefix(chk.Name, "smt-cert:") {
+			return true
+		}
+	}
+	for _, ob := range r.Obligations {
+		if ob.ID == "smt.cert.unsat" || strings.HasPrefix(ob.ID, "smt.cert.") {
+			return true
+		}
+	}
+	return false
 }
 
 // EvaluateScopeCompleteness verifies that r includes all default core checks, satisfies
@@ -423,6 +473,9 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 			reject(fmt.Sprintf("proof_config requires obligation %q which is missing from receipt", wantID))
 		}
 	}
+	if in.Receipt.ProofConfig != nil && in.Receipt.ProofConfig.SMTExternal {
+		reject("external SMT proof files cannot satisfy git-bound receipt acceptance")
+	}
 	if in.Receipt.Challenger != nil {
 		if in.Receipt.Challenger.Authoritative {
 			reject("challenger entry must not be authoritative")
@@ -446,7 +499,7 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 	}
 
 	replaySatisfied := in.Replay == ReplayMatched ||
-		(in.Replay == ReplayEnvironmentalSkipped && in.AllowEnvironmentalSkip && in.DeterministicReplayMatched)
+		(!receiptHasSMTCert(in.Receipt) && in.Replay == ReplayEnvironmentalSkipped && in.AllowEnvironmentalSkip && in.DeterministicReplayMatched)
 	if !replaySatisfied && in.TrustedProducer != ProducerVerified {
 		reject("independent replay or verified trusted producer is required for acceptance")
 	}

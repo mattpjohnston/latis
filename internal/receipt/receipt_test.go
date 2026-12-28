@@ -2391,6 +2391,220 @@ func TestProofObligationEvidenceKindsAcceptanceAndScope(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("rejects_external_smt_and_spoofed_smt_obligations_in_evaluate_acceptance", func(t *testing.T) {
+		t.Parallel()
+		in := makePassingAcceptanceInput(t)
+		in.AllowEnvironmentalSkip = true
+		in.Replay = receipt.ReplayEnvironmentalSkipped
+		in.Receipt.ProofConfig = &receipt.ProofConfig{
+			SMTProblemPath: "/tmp/external/p.smt2",
+			SMTProofPath:   "/tmp/external/p.alethe",
+			SMTExternal:    true,
+		}
+		if err := receipt.NormalizeAndSeal(in.Receipt); err != nil {
+			t.Fatalf("NormalizeAndSeal: %v", err)
+		}
+		if res := receipt.EvaluateAcceptance(in); res.ChangeAccepted {
+			t.Fatalf("expected EvaluateAcceptance to reject SMTExternal=true, got %+v", res)
+		}
+
+		spoofed := makePassingAcceptanceInput(t)
+		spoofed.Receipt.Obligations = []receipt.ObligationEntry{{
+			ID:              "smt.cert.unsat",
+			ProvenanceClass: model.ProvenanceIndependentlyVerified,
+			Method:          model.MethodSATSMT,
+			Outcome:         model.OutcomeProven,
+			Scope:           "smtlib2+cert/v1",
+			Engine:          receipt.ObligationEngine{Name: "latis-smtcert"},
+			Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+			Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceCheckedProofCertificate},
+		}}
+		if err := receipt.NormalizeAndSeal(spoofed.Receipt); err != nil {
+			t.Fatalf("NormalizeAndSeal spoofed: %v", err)
+		}
+		if res := receipt.EvaluateAcceptance(spoofed); res.ChangeAccepted {
+			t.Fatalf("expected EvaluateAcceptance to reject static latis-smtcert engine on smt.cert.unsat, got %+v", res)
+		}
+
+		replayOnly := makePassingAcceptanceInput(t)
+		replayOnly.Receipt.Obligations = []receipt.ObligationEntry{{
+			ID:              "smt.cert.custom",
+			ProvenanceClass: model.ProvenanceIndependentlyVerified,
+			Method:          model.MethodSATSMT,
+			Outcome:         model.OutcomeProven,
+			Scope:           "smtlib2+cert/v1",
+			Engine:          receipt.ObligationEngine{Name: "carcara"},
+			Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+			Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceReplayableObligation},
+		}}
+		if err := receipt.NormalizeAndSeal(replayOnly.Receipt); err != nil {
+			t.Fatalf("NormalizeAndSeal replayOnly: %v", err)
+		}
+		if res := receipt.EvaluateAcceptance(replayOnly); res.ChangeAccepted {
+			t.Fatalf("expected EvaluateAcceptance to reject replayable_obligation on smt.cert.*, got %+v", res)
+		}
+
+		// Missing ProofConfig must be rejected even if engine/digests look valid.
+		missingCfg := makePassingAcceptanceInput(t)
+		missingCfg.Receipt.Obligations = []receipt.ObligationEntry{{
+			ID:               "smt.cert.unsat",
+			ProvenanceClass:  model.ProvenanceIndependentlyVerified,
+			Method:           model.MethodSATSMT,
+			Outcome:          model.OutcomeProven,
+			Scope:            "smtlib2+cert/v1",
+			ObligationDigest: "sha256:1111",
+			Engine:           receipt.ObligationEngine{Name: "ethos"},
+			Coverage:         receipt.ObligationCoverage{CompleteForScope: true},
+			Evidence:         receipt.ObligationEvidence{Kind: model.EvidenceCheckedProofCertificate, Digest: "sha256:2222"},
+		}}
+		if err := receipt.NormalizeAndSeal(missingCfg.Receipt); err != nil {
+			t.Fatalf("NormalizeAndSeal missingCfg: %v", err)
+		}
+		if res := receipt.EvaluateAcceptance(missingCfg); res.ChangeAccepted {
+			t.Fatalf("expected EvaluateAcceptance to reject smt.cert.unsat without ProofConfig, got %+v", res)
+		}
+
+		// Missing digests must be rejected.
+		missingDigests := makePassingAcceptanceInput(t)
+		missingDigests.Receipt.ProofConfig = &receipt.ProofConfig{
+			SMTProblemPath: "proofs/m.smt2",
+			SMTProofPath:   "proofs/m.cpc",
+			SMTFormat:      "cpc",
+		}
+		missingDigests.Receipt.Obligations = []receipt.ObligationEntry{{
+			ID:              "smt.cert.unsat",
+			ProvenanceClass: model.ProvenanceIndependentlyVerified,
+			Method:          model.MethodSATSMT,
+			Outcome:         model.OutcomeProven,
+			Scope:           "smtlib2+cert/v1",
+			Engine:          receipt.ObligationEngine{Name: "ethos"},
+			Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+			Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceCheckedProofCertificate},
+		}}
+		if err := receipt.NormalizeAndSeal(missingDigests.Receipt); err != nil {
+			t.Fatalf("NormalizeAndSeal missingDigests: %v", err)
+		}
+		if res := receipt.EvaluateAcceptance(missingDigests); res.ChangeAccepted {
+			t.Fatalf("expected EvaluateAcceptance to reject smt.cert.unsat without digests, got %+v", res)
+		}
+
+		// Format mismatch (alethe vs ethos) must be rejected.
+		fmtMismatch := makePassingAcceptanceInput(t)
+		fmtMismatch.Receipt.ProofConfig = &receipt.ProofConfig{
+			SMTProblemPath: "proofs/m.smt2",
+			SMTProofPath:   "proofs/m.alethe",
+			SMTFormat:      "alethe",
+		}
+		fmtMismatch.Receipt.Obligations = []receipt.ObligationEntry{{
+			ID:               "smt.cert.unsat",
+			ProvenanceClass:  model.ProvenanceIndependentlyVerified,
+			Method:           model.MethodSATSMT,
+			Outcome:          model.OutcomeProven,
+			Scope:            "smtlib2+cert/v1",
+			ObligationDigest: "sha256:1111",
+			Engine:           receipt.ObligationEngine{Name: "ethos"},
+			Coverage:         receipt.ObligationCoverage{CompleteForScope: true},
+			Evidence:         receipt.ObligationEvidence{Kind: model.EvidenceCheckedProofCertificate, Digest: "sha256:2222"},
+		}}
+		if err := receipt.NormalizeAndSeal(fmtMismatch.Receipt); err != nil {
+			t.Fatalf("NormalizeAndSeal fmtMismatch: %v", err)
+		}
+		if res := receipt.EvaluateAcceptance(fmtMismatch); res.ChangeAccepted {
+			t.Fatalf("expected EvaluateAcceptance to reject format/engine mismatch, got %+v", res)
+		}
+
+		// allow_environmental_skip must never accept an un-replayed smt.cert.* receipt.
+		envSkip := makePassingAcceptanceInput(t)
+		envSkip.AllowEnvironmentalSkip = true
+		envSkip.DeterministicReplayMatched = true
+		envSkip.Replay = receipt.ReplayEnvironmentalSkipped
+		envSkip.Receipt.ProofConfig = &receipt.ProofConfig{
+			SMTProblemPath: "proofs/m.smt2",
+			SMTProofPath:   "proofs/m.cpc",
+			SMTFormat:      "cpc",
+		}
+		envSkip.Receipt.Obligations = []receipt.ObligationEntry{{
+			ID:               "smt.cert.unsat",
+			ProvenanceClass:  model.ProvenanceIndependentlyVerified,
+			Method:           model.MethodSATSMT,
+			Outcome:          model.OutcomeProven,
+			Scope:            "smtlib2+cert/v1",
+			ObligationDigest: "sha256:1111",
+			Engine:           receipt.ObligationEngine{Name: "ethos"},
+			Coverage:         receipt.ObligationCoverage{CompleteForScope: true},
+			Evidence:         receipt.ObligationEvidence{Kind: model.EvidenceCheckedProofCertificate, Digest: "sha256:2222"},
+		}}
+		if err := receipt.NormalizeAndSeal(envSkip.Receipt); err != nil {
+			t.Fatalf("NormalizeAndSeal envSkip: %v", err)
+		}
+		if res := receipt.EvaluateAcceptance(envSkip); res.ChangeAccepted {
+			t.Fatalf("expected EvaluateAcceptance to reject ReplayEnvironmentalSkipped for smt.cert.unsat even with AllowEnvironmentalSkip=true, got %+v", res)
+		}
+
+		// Check-only smt-cert receipt without ProofConfig/Obligations must still ignore AllowEnvironmentalSkip.
+		checkOnly := makePassingAcceptanceInput(t)
+		checkOnly.AllowEnvironmentalSkip = true
+		checkOnly.DeterministicReplayMatched = true
+		checkOnly.Replay = receipt.ReplayEnvironmentalSkipped
+		checkOnly.Receipt.Checks = append(checkOnly.Receipt.Checks, receipt.CheckEntry{
+			Name:           "smt-cert",
+			Passed:         true,
+			Outcome:        model.OutcomeProven,
+			EvidenceMethod: model.MethodWorkingDirCommand,
+			Environmental:  true,
+		})
+		if err := receipt.NormalizeAndSeal(checkOnly.Receipt); err != nil {
+			t.Fatalf("NormalizeAndSeal checkOnly: %v", err)
+		}
+		if res := receipt.EvaluateAcceptance(checkOnly); res.ChangeAccepted {
+			t.Fatalf("expected EvaluateAcceptance to reject ReplayEnvironmentalSkipped for check-only smt-cert receipt, got %+v", res)
+		}
+
+		// Colon-qualified check-only smt-cert:foo receipt must also ignore AllowEnvironmentalSkip.
+		checkOnlyQualified := makePassingAcceptanceInput(t)
+		checkOnlyQualified.AllowEnvironmentalSkip = true
+		checkOnlyQualified.DeterministicReplayMatched = true
+		checkOnlyQualified.Replay = receipt.ReplayEnvironmentalSkipped
+		checkOnlyQualified.Receipt.Checks = append(checkOnlyQualified.Receipt.Checks, receipt.CheckEntry{
+			Name:           "smt-cert:foo",
+			Passed:         true,
+			Outcome:        model.OutcomeProven,
+			EvidenceMethod: model.MethodWorkingDirCommand,
+			Environmental:  true,
+		})
+		if err := receipt.NormalizeAndSeal(checkOnlyQualified.Receipt); err != nil {
+			t.Fatalf("NormalizeAndSeal checkOnlyQualified: %v", err)
+		}
+		if res := receipt.EvaluateAcceptance(checkOnlyQualified); res.ChangeAccepted {
+			t.Fatalf("expected EvaluateAcceptance to reject ReplayEnvironmentalSkipped for check-only smt-cert:foo receipt, got %+v", res)
+		}
+
+		valid := makePassingAcceptanceInput(t)
+		valid.Receipt.ProofConfig = &receipt.ProofConfig{
+			SMTProblemPath: "proofs/m.smt2",
+			SMTProofPath:   "proofs/m.cpc",
+			SMTFormat:      "cpc",
+		}
+		valid.Receipt.Obligations = []receipt.ObligationEntry{{
+			ID:               "smt.cert.unsat",
+			ProvenanceClass:  model.ProvenanceIndependentlyVerified,
+			Method:           model.MethodSATSMT,
+			Outcome:          model.OutcomeProven,
+			Scope:            "smtlib2+cert/v1",
+			ObligationDigest: "sha256:1111",
+			Engine:           receipt.ObligationEngine{Name: "ethos"},
+			Coverage:         receipt.ObligationCoverage{CompleteForScope: true},
+			Evidence:         receipt.ObligationEvidence{Kind: model.EvidenceCheckedProofCertificate, Digest: "sha256:2222"},
+		}}
+		if err := receipt.NormalizeAndSeal(valid.Receipt); err != nil {
+			t.Fatalf("NormalizeAndSeal valid: %v", err)
+		}
+		if res := receipt.EvaluateAcceptance(valid); !res.ChangeAccepted {
+			t.Fatalf("expected EvaluateAcceptance to accept valid ethos smt.cert.unsat obligation with ProofConfig+digests+ReplayMatched, got %+v", res)
+		}
+	})
+
 }
 
 func TestParseReceiptDistinguishesWrongKindJSONDocuments(t *testing.T) {
