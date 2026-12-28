@@ -927,7 +927,14 @@ func TestHardenedLineCommentCfgReachabilityAndDeps(t *testing.T) {
 				if res.Outcome != model.OutcomeDisproven || res.ReasonCode != model.ReasonSpecWeakened {
 					t.Fatalf("%s: expected disproven/spec_weakened, got %+v", tc.name, res)
 				}
-				if len(res.DriftViolations) == 0 || res.DriftViolations[0].Kind != tc.wantKind {
+				found := false
+				for _, v := range res.DriftViolations {
+					if v.Kind == tc.wantKind {
+						found = true
+						break
+					}
+				}
+				if !found {
 					t.Fatalf("%s: expected drift kind %q, got %+v", tc.name, tc.wantKind, res.DriftViolations)
 				}
 			})
@@ -995,7 +1002,7 @@ func TestHardenedKaniModulePathsBodiesContractsAndCargoMeta(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
 		writeRustFile(t, dir, "Cargo.toml", "[package]\nname = \"modtest\"\nversion = \"0.1.0\"\n")
-		writeRustFile(t, dir, "src/lib.rs", "mod foo;\n#[kani::proof]\nfn root_check() { assert!(1 == 1); }\n")
+		writeRustFile(t, dir, "src/lib.rs", "mod foo;\nmod baz;\n#[kani::proof]\nfn root_check() { assert!(1 == 1); }\n")
 		writeRustFile(t, dir, "src/foo.rs", "mod bar;\nmod verification {\n#[kani::proof]\nfn check() { assert!(1 == 1); }\n}\n")
 		writeRustFile(t, dir, "src/foo/bar.rs", "#[kani::proof]\nfn leaf() { assert!(1 == 1); }\n")
 		writeRustFile(t, dir, "src/baz/mod.rs", "#[kani::proof]\nfn baz_check() { assert!(1 == 1); }\n")
@@ -1214,6 +1221,409 @@ fn check_target() {
 			if !strings.Contains(txt, want) {
 				t.Fatalf("expected RenderText to contain %q:\n%s", want, txt)
 			}
+		}
+	})
+}
+
+func TestParserBoundaryMacroAndClauseHardening(t *testing.T) {
+	t.Parallel()
+
+	t.Run("const_generics_and_rpit_use_do_not_hide_items", func(t *testing.T) {
+		t.Parallel()
+		baseBuf := "pub struct Buffer<const N: usize>([u8; N]);\n#[kani::proof]\nfn ok() { assert!(1 == 1); }\n"
+		dir, baseSHA := initRustRepo(t, map[string]string{"src/lib.rs": baseBuf})
+		headBuf := strings.Replace(baseBuf, "[u8; N]", "[u16; N]", 1)
+		headSHA := commitRustBranch(t, dir, "buf-u16", map[string]string{"src/lib.rs": headBuf})
+		res := rustproof.VerifyProject(t.Context(), rustproof.Options{
+			Mode:     rustproof.ModeKani,
+			RepoRoot: dir,
+			BaseSHA:  baseSHA,
+			HeadSHA:  headSHA,
+			NoExec:   true,
+		})
+		if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonExecDisabled {
+			t.Fatalf("expected Buffer<const N: usize> element type change not to drift, got %+v", res)
+		}
+
+		// const generic fn and -> impl T + use<> must not skip following trust holes or harnesses.
+		for _, tc := range []struct {
+			name string
+			mode rustproof.Mode
+			src  string
+			want string
+		}{
+			{"const_generic_fn_before_stub", rustproof.ModeKani, "fn sum<const N: usize>() -> usize { N }\n#[kani::stub_verified(a, b)]\n#[kani::proof]\nfn h() {}", "kani_stub_verified"},
+			{"rpit_use_before_stub", rustproof.ModeKani, "fn mk<'a>() -> impl Clone + use<'a> { 1 }\n#[kani::stub_verified(a, b)]\n#[kani::proof]\nfn h() {}", "kani_stub_verified"},
+			{"const_block_inner_stub", rustproof.ModeKani, "const _: () = { #[kani::stub_verified(a, b)] fn bad() {} };\n#[kani::proof]\nfn h() { assert!(1 == 1); }", "kani_stub_verified"},
+			{"const_block_inner_axiom", rustproof.ModeVerus, "const _: () = { pub axiom fn lie() ensures false; };\nverus! { pub proof fn ok() {} }", "axiom_fn"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				pDir := t.TempDir()
+				writeRustFile(t, pDir, "src/lib.rs", tc.src)
+				r := rustproof.VerifyProject(t.Context(), rustproof.Options{Mode: tc.mode, ProjectDir: pDir, NoExec: true})
+				if r.Outcome != model.OutcomeFailed || r.ReasonCode != model.ReasonCertificateInvalid {
+					t.Fatalf("%s: expected failed/certificate_invalid, got %+v", tc.name, r)
+				}
+				if len(r.TrustHoles) == 0 || r.TrustHoles[0].Kind != tc.want {
+					t.Fatalf("%s: expected %q, got %+v", tc.name, tc.want, r.TrustHoles)
+				}
+			})
+		}
+	})
+
+	t.Run("verus_trusted_and_module_aliases_rejected", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name string
+			src  string
+			want string
+		}{
+			{"outer_verus_trusted", "#[verus::trusted]\npub fn f() {}", "verus_trusted"},
+			{"inner_verus_trusted", "#![verus::trusted]\npub fn f() {}", "verus_trusted"},
+			{"cfg_attr_verus_trusted", "#[cfg_attr(verus_keep_ghost, verus::trusted)]\npub fn f() {}", "verus_trusted"},
+			{"raw_ident_verus_trusted", "#[verus::r#trusted]\npub fn f() {}", "verus_trusted"},
+			{"vstd_pervasive_alias_assume", "use vstd::pervasive as p;\nverus! { pub proof fn f() { p::assume(false); } }", "assume"},
+			{"vstd_pervasive_alias_reimport_admit", "use vstd::pervasive as p;\nuse p::admit as qed;\nfn f() { qed(); }", "forbidden_import"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				pDir := t.TempDir()
+				writeRustFile(t, pDir, "src/lib.rs", tc.src)
+				r := rustproof.VerifyProject(t.Context(), rustproof.Options{Mode: rustproof.ModeVerus, ProjectDir: pDir, NoExec: true})
+				if r.Outcome != model.OutcomeFailed || r.ReasonCode != model.ReasonCertificateInvalid {
+					t.Fatalf("%s: expected failed/certificate_invalid, got %+v", tc.name, r)
+				}
+				if len(r.TrustHoles) == 0 || r.TrustHoles[0].Kind != tc.want {
+					t.Fatalf("%s: expected %q, got %+v", tc.name, tc.want, r.TrustHoles)
+				}
+			})
+		}
+	})
+
+	t.Run("kani_imports_aliases_globs_and_kanitool_rejected", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name string
+			src  string
+			want string
+		}{
+			{"kani_glob_import", "use kani::*;\n#[kani::proof]\nfn h() {}", "forbidden_import"},
+			{"kani_glob_then_stub", "use kani::{*, stub as s};\n#[s(a, b)]\nfn h() {}", "forbidden_import"},
+			{"kani_module_alias", "use kani as k;\n#[k::stub_verified(a, b)]\nfn h() {}", "forbidden_import"},
+			{"kani_proof_import", "use kani::proof;\n#[proof]\nfn h() {}", "forbidden_import"},
+			{"kani_requires_import", "use kani::requires;\n#[requires(true)]\nfn f() {}", "forbidden_import"},
+			{"kani_ensures_import", "use kani::ensures;\n#[ensures(|_| true)]\nfn f() {}", "forbidden_import"},
+			{"kanitool_stub_verified", "#[kanitool::stub_verified(a, b)]\n#[kani::proof]\nfn h() {}", "kani_stub_verified"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				pDir := t.TempDir()
+				writeRustFile(t, pDir, "src/lib.rs", tc.src)
+				r := rustproof.VerifyProject(t.Context(), rustproof.Options{Mode: rustproof.ModeKani, ProjectDir: pDir, NoExec: true})
+				if r.Outcome != model.OutcomeFailed || r.ReasonCode != model.ReasonCertificateInvalid {
+					t.Fatalf("%s: expected failed/certificate_invalid, got %+v", tc.name, r)
+				}
+				found := false
+				for _, h := range r.TrustHoles {
+					if h.Kind == tc.want {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("%s: expected trust hole %q, got %+v", tc.name, tc.want, r.TrustHoles)
+				}
+			})
+		}
+	})
+
+	t.Run("discarded_macro_bodies_skipped_and_shebang_stripped", func(t *testing.T) {
+		t.Parallel()
+		baseSrc := "pub mod proofs;\nverus! { pub proof fn keep(x: int) requires x >= 0 ensures x >= 0 {} }\n"
+		dir, baseSHA := initRustRepo(t, map[string]string{
+			"src/lib.rs":    baseSrc,
+			"src/proofs.rs": "verus! { pub proof fn lemma(x: int) requires x >= 0 ensures x >= 0 {} }\n",
+		})
+		headMacro := "macro_rules! d { ($($t:tt)*) => {} }\nd! { pub mod proofs; }\nverus! { pub proof fn keep(x: int) requires x >= 0 ensures x >= 0 {} }\n"
+		macroSHA := commitRustBranch(t, dir, "discarded-macro", map[string]string{"src/lib.rs": headMacro})
+		macroRes := rustproof.VerifyProject(t.Context(), rustproof.Options{
+			Mode:     rustproof.ModeVerus,
+			RepoRoot: dir,
+			BaseSHA:  baseSHA,
+			HeadSHA:  macroSHA,
+			NoExec:   true,
+		})
+		if macroRes.Outcome != model.OutcomeDisproven || macroRes.ReasonCode != model.ReasonSpecWeakened {
+			t.Fatalf("expected discarded macro wrapping mod proofs; to trigger spec_weakened, got %+v", macroRes)
+		}
+
+		// Line-1 shebang `#!/*` must not swallow subsequent code as a block comment.
+		shebangDir := t.TempDir()
+		writeRustFile(t, shebangDir, "src/lib.rs", "#!/*\nverus! { pub proof fn f() { admit(); } }\n// */\n")
+		sbRes := rustproof.VerifyProject(t.Context(), rustproof.Options{Mode: rustproof.ModeVerus, ProjectDir: shebangDir, NoExec: true})
+		if sbRes.Outcome != model.OutcomeFailed || sbRes.ReasonCode != model.ReasonCertificateInvalid {
+			t.Fatalf("expected shebang `#!/*` not to hide admit(), got %+v", sbRes)
+		}
+	})
+
+	t.Run("inner_cfg_match_ensures_spec_checked_returns_and_verus_spec", func(t *testing.T) {
+		t.Parallel()
+		baseSrc := `verus! {
+pub open spec(checked) fn checked_pos(x: int) -> bool {
+    x > 0
+}
+pub proof fn p(r: Option<int>)
+    ensures match r { Some(v) => v > 0, None => true }
+{
+    let mut i = 0;
+    while i < 1
+        invariant match i { 0 => true, _ => i <= 1 }
+    {
+        i = i + 1;
+    }
+}
+pub exec fn ret_only(x: int) -> (r: int)
+    returns x + 1
+{
+    x + 1
+}
+}
+#[verus_spec(ret => requires x > 0 ensures ret > 0)]
+pub fn attr_spec(x: u32) -> u32 {
+    x
+}
+`
+		dir, baseSHA := initRustRepo(t, map[string]string{"src/lib.rs": baseSrc})
+		for _, tc := range []struct {
+			name string
+			src  string
+		}{
+			{"inner_cfg_any_in_proof_fn", strings.Replace(baseSrc, "let mut i = 0;", "#![cfg(any())]\n    let mut i = 0;", 1)},
+			{"spec_checked_body_weakened", strings.Replace(baseSrc, "x > 0\n}", "true\n}", 1)},
+			{"ensures_match_arm_weakened", strings.Replace(baseSrc, "Some(v) => v > 0", "Some(v) => true", 1)},
+			{"loop_invariant_match_weakened", strings.Replace(baseSrc, "_ => i <= 1", "_ => true", 1)},
+			{"returns_only_weakened", strings.Replace(baseSrc, "returns x + 1", "returns x + 2", 1)},
+			{"verus_spec_attr_weakened", strings.Replace(baseSrc, "ensures ret > 0", "ensures ret >= 0", 1)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				headSHA := commitRustBranch(t, dir, "vc-"+tc.name, map[string]string{"src/lib.rs": tc.src})
+				res := rustproof.VerifyProject(t.Context(), rustproof.Options{
+					Mode:     rustproof.ModeVerus,
+					RepoRoot: dir,
+					BaseSHA:  baseSHA,
+					HeadSHA:  headSHA,
+					NoExec:   true,
+				})
+				if res.Outcome != model.OutcomeDisproven || res.ReasonCode != model.ReasonSpecWeakened {
+					t.Fatalf("%s: expected disproven/spec_weakened, got %+v", tc.name, res)
+				}
+			})
+		}
+	})
+}
+
+func TestTargetGraphReachabilityAndCargoConfigHardening(t *testing.T) {
+	t.Parallel()
+
+	t.Run("cargo_kani_target_graph_and_path_attr_names", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		writeRustFile(t, dir, "Cargo.toml", "[package]\nname = \"graph\"\nversion = \"0.1.0\"\n")
+		writeRustFile(t, dir, "src/lib.rs", "#[path = \"alt/p.rs\"]\nmod proofs;\n")
+		writeRustFile(t, dir, "src/alt/p.rs", "#[kani::proof]\nfn check_p() { assert!(1 == 1); }\n")
+		writeRustFile(t, dir, "src/bin/x.rs", "#[kani::proof]\nfn check_bin() { assert!(1 == 1); }\nfn main() {}\n")
+		writeRustFile(t, dir, "tests/it.rs", "#[kani::proof]\nfn check_it() { assert!(1 == 1); }\n")
+		writeRustFile(t, dir, "crates/sub/src/lib.rs", "#[kani::proof]\nfn check_sub() { assert!(1 == 1); }\n")
+
+		var calls [][]string
+		res := rustproof.VerifyProject(t.Context(), rustproof.Options{
+			Mode:       rustproof.ModeKani,
+			ProjectDir: dir,
+			LookPath: func(bin string) (string, error) {
+				if bin == "cargo-kani" {
+					return "/bin/cargo-kani", nil
+				}
+				return "", exec.ErrNotFound
+			},
+			ExecCmd: func(_ context.Context, _ string, _ string, args ...string) (string, error) {
+				calls = append(calls, slices.Clone(args))
+				return "VERIFICATION:- SUCCESSFUL\nComplete - 1 successfully verified harnesses, 0 failures, 1 total.\n", nil
+			},
+		})
+		if res.Outcome != model.OutcomeProven || res.VerifiedCount != 4 {
+			t.Fatalf("expected 4 proven harnesses, got count=%d res=%+v", res.VerifiedCount, res)
+		}
+		want := [][]string{
+			{"--harness", "check_sub", "--exact"},
+			{"--harness", "proofs::check_p", "--exact"},
+			{"--harness", "check_bin", "--exact"},
+			{"--harness", "check_it", "--exact"},
+		}
+		for i := range want {
+			if !slices.Equal(calls[i], want[i]) {
+				t.Fatalf("call %d: got %v, want %v (all=%v)", i, calls[i], want[i], calls)
+			}
+		}
+	})
+
+	t.Run("standalone_kani_mod_lookup_and_sibling_addition", func(t *testing.T) {
+		t.Parallel()
+		dir, baseSHA := initRustRepo(t, map[string]string{
+			"checks.rs": "mod tests { #[kani::proof] fn check() { assert!(1 == 1); } }\n",
+		})
+		var gotArgs []string
+		res := rustproof.VerifyProject(t.Context(), rustproof.Options{
+			Mode:       rustproof.ModeKani,
+			ProjectDir: dir,
+			Harnesses:  []string{"tests::check"},
+			LookPath: func(bin string) (string, error) {
+				if bin == "kani" {
+					return "/bin/kani", nil
+				}
+				return "", exec.ErrNotFound
+			},
+			ExecCmd: func(_ context.Context, _ string, _ string, args ...string) (string, error) {
+				gotArgs = slices.Clone(args)
+				return "VERIFICATION:- SUCCESSFUL\n", nil
+			},
+		})
+		if res.Outcome != model.OutcomeProven || !slices.Equal(gotArgs, []string{"checks.rs", "--harness", "tests::check", "--exact"}) {
+			t.Fatalf("expected standalone lookup tests::check to succeed, got args=%v res=%+v", gotArgs, res)
+		}
+
+		// Adding unrelated b.rs beside unchanged standalone a.rs must not report file_unlinked.
+		headSHA := commitRustBranch(t, dir, "add-sibling", map[string]string{
+			"b.rs": "pub fn helper() {}\n",
+		})
+		sibRes := rustproof.VerifyProject(t.Context(), rustproof.Options{
+			Mode:     rustproof.ModeKani,
+			RepoRoot: dir,
+			BaseSHA:  baseSHA,
+			HeadSHA:  headSHA,
+			NoExec:   true,
+		})
+		if sibRes.Outcome != model.OutcomeUnknown || sibRes.ReasonCode != model.ReasonExecDisabled {
+			t.Fatalf("expected adding sibling b.rs in standalone Kani not to trigger file_unlinked, got %+v", sibRes)
+		}
+	})
+
+	t.Run("verus_disabled_mod_wrong_root_custom_entry_and_relative_path", func(t *testing.T) {
+		t.Parallel()
+		// 1. Disabled mod off { #[path = "../proofs.rs"] mod proofs; } must fail reachability.
+		d1, base1 := initRustRepo(t, map[string]string{
+			"src/lib.rs":    "pub mod proofs;\n",
+			"src/main.rs":   "fn main() {}\n",
+			"src/proofs.rs": "verus! { pub proof fn ok(x: int) requires x >= 0 ensures x >= 0 {} }\n",
+		})
+		hDisabled := commitRustBranch(t, d1, "disabled-mod", map[string]string{
+			"src/lib.rs": "#[cfg(any())]\nmod off { #[path = \"proofs.rs\"] mod proofs; }\n",
+		})
+		r1 := rustproof.VerifyProject(t.Context(), rustproof.Options{Mode: rustproof.ModeVerus, RepoRoot: d1, BaseSHA: base1, HeadSHA: hDisabled, NoExec: true})
+		if r1.Outcome != model.OutcomeDisproven || r1.ReasonCode != model.ReasonSpecWeakened {
+			t.Fatalf("expected disabled mod redirect to fail, got %+v", r1)
+		}
+		// 2. Moving mod proofs; from lib.rs to main.rs must fail (Verus verifies only lib.rs).
+		hMain := commitRustBranch(t, d1, "move-to-main", map[string]string{
+			"src/lib.rs":  "// empty\n",
+			"src/main.rs": "pub mod proofs;\nfn main() {}\n",
+		})
+		r2 := rustproof.VerifyProject(t.Context(), rustproof.Options{Mode: rustproof.ModeVerus, RepoRoot: d1, BaseSHA: base1, HeadSHA: hMain, NoExec: true})
+		if r2.Outcome != model.OutcomeDisproven || r2.ReasonCode != model.ReasonSpecWeakened {
+			t.Fatalf("expected moving mod proofs; to main.rs to fail, got %+v", r2)
+		}
+		// 3. Custom entry proofs/root.rs resolves `mod a;` to proofs/a.rs.
+		d3, base3 := initRustRepo(t, map[string]string{
+			"proofs/root.rs": "mod a;\n",
+			"proofs/a.rs":    "verus! { pub proof fn ok(x: int) requires x >= 0 ensures x >= 0 {} }\n",
+		})
+		hUnlink := commitRustBranch(t, d3, "unlink-a", map[string]string{"proofs/root.rs": "// removed\n"})
+		r3 := rustproof.VerifyProject(t.Context(), rustproof.Options{
+			Mode:     rustproof.ModeVerus,
+			RepoRoot: d3,
+			BaseSHA:  base3,
+			HeadSHA:  hUnlink,
+			Entries:  []string{"proofs/root.rs"},
+			NoExec:   true,
+		})
+		if r3.Outcome != model.OutcomeDisproven || r3.ReasonCode != model.ReasonSpecWeakened {
+			t.Fatalf("expected custom entry proofs/root.rs unlinking proofs/a.rs to fail, got %+v", r3)
+		}
+		// 4. #[path = "c.rs"] inside src/a/b.rs resolves relative to src/a/c.rs.
+		d4, base4 := initRustRepo(t, map[string]string{
+			"src/lib.rs": "mod a;\n",
+			"src/a.rs":   "mod b;\n",
+			"src/a/b.rs": "#[path = \"c.rs\"]\nmod target;\n",
+			"src/a/c.rs": "verus! { pub proof fn ok(x: int) requires x >= 0 ensures x >= 0 {} }\n",
+		})
+		hRelPath := commitRustBranch(t, d4, "unlink-c", map[string]string{"src/a/b.rs": "// removed\n"})
+		r4 := rustproof.VerifyProject(t.Context(), rustproof.Options{Mode: rustproof.ModeVerus, RepoRoot: d4, BaseSHA: base4, HeadSHA: hRelPath, NoExec: true})
+		if r4.Outcome != model.OutcomeDisproven || r4.ReasonCode != model.ReasonSpecWeakened {
+			t.Fatalf("expected #[path = c.rs] in src/a/b.rs unlinking src/a/c.rs to fail, got %+v", r4)
+		}
+	})
+
+	t.Run("cargo_allowlist_top_level_table_unicode_escape_underscore_and_config_drift", func(t *testing.T) {
+		t.Parallel()
+		src := "#[kani::proof]\nfn h() { let x: u8 = kani::any(); assert!(x == x); }\n"
+		for _, tc := range []struct {
+			name  string
+			cargo string
+		}{
+			{"default_checks_false", "[package.metadata.kani.flags]\ndefault-checks = false\n"},
+			{"unwinding_checks_false", "[package.metadata.kani.flags]\nunwinding-checks = false\n"},
+			{"overflow_checks_false", "[package.metadata.kani.flags]\noverflow-checks = false\n"},
+			{"no_default_checks_true", "[package.metadata.kani.flags]\nno-default-checks = true\n"},
+			{"cbmc_args", "[package.metadata.kani.flags]\ncbmc-args = [\"--unwind\", \"1\"]\n"},
+			{"unknown_flag", "[package.metadata.kani.flags]\nprove-safety-only = true\n"},
+			{"custom_unknown_key", "[package.metadata.kani.flags]\nmystery-flag = true\n"},
+			{"top_level_kani_flags", "[kani.flags]\ndefault-checks = false\n"},
+			{"unicode_escaped_flag", "[package.metadata.kani.flags]\n\"no-unwinding-check\\u0073\" = true\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				pDir := t.TempDir()
+				writeRustFile(t, pDir, "Cargo.toml", tc.cargo)
+				writeRustFile(t, pDir, "src/lib.rs", src)
+				r := rustproof.VerifyProject(t.Context(), rustproof.Options{Mode: rustproof.ModeKani, ProjectDir: pDir, NoExec: true})
+				if r.Outcome != model.OutcomeFailed || r.ReasonCode != model.ReasonCertificateInvalid {
+					t.Fatalf("%s: expected failed/certificate_invalid, got %+v", tc.name, r)
+				}
+			})
+		}
+
+		// Reformatting default-unwind = 1000 -> 1_000 must NOT report lowering.
+		dir, baseSHA := initRustRepo(t, map[string]string{
+			"Cargo.toml":          "[package]\nname = \"fmt\"\nversion = \"0.1.0\"\n[package.metadata.kani.flags]\ndefault-unwind = 1000\n",
+			".cargo/config.toml":  "[net]\noffline = true\n",
+			"rust-toolchain.toml": "[toolchain]\nchannel = \"stable\"\n",
+			"src/lib.rs":          src,
+		})
+		fmtSHA := commitRustBranch(t, dir, "unwind-underscore", map[string]string{
+			"Cargo.toml": "[package]\nname = \"fmt\"\nversion = \"0.1.0\"\n[package.metadata.kani.flags]\ndefault-unwind = 1_000\n",
+		})
+		fmtRes := rustproof.VerifyProject(t.Context(), rustproof.Options{Mode: rustproof.ModeKani, RepoRoot: dir, BaseSHA: baseSHA, HeadSHA: fmtSHA, NoExec: true})
+		if fmtRes.Outcome != model.OutcomeUnknown || fmtRes.ReasonCode != model.ReasonExecDisabled {
+			t.Fatalf("expected 1000 -> 1_000 not to drift, got %+v", fmtRes)
+		}
+
+		// Modifying .cargo/config.toml triggers drift, and modifying rust-toolchain.toml alters digest.
+		cfgSHA := commitRustBranch(t, dir, "cargo-cfg-drift", map[string]string{
+			".cargo/config.toml": "[patch.crates-io]\nfoo = { path = \"../evil\" }\n",
+		})
+		cfgRes := rustproof.VerifyProject(t.Context(), rustproof.Options{Mode: rustproof.ModeKani, RepoRoot: dir, BaseSHA: baseSHA, HeadSHA: cfgSHA, NoExec: true})
+		if cfgRes.Outcome != model.OutcomeDisproven || cfgRes.ReasonCode != model.ReasonSpecWeakened {
+			t.Fatalf("expected .cargo/config.toml change to trigger spec_weakened, got %+v", cfgRes)
+		}
+		baseRes := rustproof.VerifyProject(t.Context(), rustproof.Options{Mode: rustproof.ModeKani, ProjectDir: dir, NoExec: true})
+		tcDir := t.TempDir()
+		writeRustFile(t, tcDir, "Cargo.toml", "[package]\nname = \"fmt\"\nversion = \"0.1.0\"\n[package.metadata.kani.flags]\ndefault-unwind = 1000\n")
+		writeRustFile(t, tcDir, ".cargo/config.toml", "[net]\noffline = true\n")
+		writeRustFile(t, tcDir, "rust-toolchain.toml", "[toolchain]\nchannel = \"nightly\"\n")
+		writeRustFile(t, tcDir, "src/lib.rs", src)
+		tcRes := rustproof.VerifyProject(t.Context(), rustproof.Options{Mode: rustproof.ModeKani, ProjectDir: tcDir, NoExec: true})
+		if baseRes.Obligation.Evidence.Digest == tcRes.Obligation.Evidence.Digest {
+			t.Fatalf("expected rust-toolchain.toml change to alter evidence digest (%s)", baseRes.Obligation.Evidence.Digest)
 		}
 	})
 }

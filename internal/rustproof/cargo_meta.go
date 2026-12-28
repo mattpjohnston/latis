@@ -10,18 +10,35 @@ import (
 	"unicode/utf8"
 )
 
+// soundTrueOnlyKaniFlags must be boolean true when present (Kani turns `X = false` into `--no-X`).
+var soundTrueOnlyKaniFlags = map[string]bool{
+	"default-checks":            true,
+	"unwinding-checks":          true,
+	"assertion-reach-checks":    true,
+	"memory-safety-checks":      true,
+	"overflow-checks":           true,
+	"undefined-function-checks": true,
+	"exact":                     true,
+}
+
+// unsoundKaniFlags must be boolean false when present (true or non-bool disables checks or enables unsound modes).
 var unsoundKaniFlags = map[string]bool{
 	"no-unwinding-checks":          true,
 	"no-assertion-reach-checks":    true,
 	"no-memory-safety-checks":      true,
 	"no-overflow-checks":           true,
 	"no-undefined-function-checks": true,
-	"stubbing":                     true,
+	"no-default-checks":            true,
 	"disable-unwind-checks":        true,
+	"stubbing":                     true,
+	"prove-safety-only":            true,
+	"ignore-global-asm":            true,
+	"unstable-options":             true,
+	"only-codegen":                 true,
 }
 
 type kaniMetaEntry struct {
-	key     string // normalized dotted path starting with package.metadata.kani or workspace.metadata.kani
+	key     string // normalized dotted path starting with package.metadata.kani, workspace.metadata.kani, or kani
 	lastSeg string // normalized final segment
 	raw     string // canonical representation
 	isBool  bool
@@ -48,19 +65,23 @@ func normTOMLKeySeg(s string) string {
 
 func isKaniMetaKeyPath(fullKey string) bool {
 	return strings.HasPrefix(fullKey, "package.metadata.kani.") ||
-		strings.HasPrefix(fullKey, "workspace.metadata.kani.")
+		strings.HasPrefix(fullKey, "workspace.metadata.kani.") ||
+		strings.HasPrefix(fullKey, "kani.")
 }
 
 func isKaniMetaSection(section string) bool {
 	return section == "package.metadata.kani" ||
 		strings.HasPrefix(section, "package.metadata.kani.") ||
 		section == "workspace.metadata.kani" ||
-		strings.HasPrefix(section, "workspace.metadata.kani.")
+		strings.HasPrefix(section, "workspace.metadata.kani.") ||
+		section == "kani" ||
+		strings.HasPrefix(section, "kani.")
 }
 
 // parseCargoKaniMeta parses a Cargo.toml file strictly enough to extract all
-// [package.metadata.kani*] and [workspace.metadata.kani*] keys, dotted keys,
-// inline tables, booleans, integers, strings, and arrays without external deps.
+// [package.metadata.kani*], [workspace.metadata.kani*], and top-level [kani*] keys,
+// dotted keys, inline tables, booleans, integers, strings (including \u/\U escapes),
+// and arrays without external dependencies.
 func parseCargoKaniMeta(relPath string, data []byte) (parsedCargoKaniMeta, error) {
 	out := parsedCargoKaniMeta{
 		relPath: relPath,
@@ -242,8 +263,13 @@ func (p *tomlParser) recordEntry(e kaniMetaEntry) {
 			}
 			return
 		}
-		if existing.isBool && existing.boolVal && e.isBool && !e.boolVal {
-			return
+		if existing.isBool && e.isBool {
+			if soundTrueOnlyKaniFlags[e.lastSeg] && !existing.boolVal && e.boolVal {
+				return
+			}
+			if unsoundKaniFlags[e.lastSeg] && existing.boolVal && !e.boolVal {
+				return
+			}
 		}
 		if existing.isArray || e.isArray {
 			merged := existing
@@ -422,7 +448,10 @@ func (p *tomlParser) parseString() (string, error) {
 					p.skipWSAndComments(true)
 					continue
 				}
-				ch, consumed := decodeTOMLEscape(p.src[p.pos:])
+				ch, consumed, err := decodeTOMLEscape(p.src[p.pos:])
+				if err != nil {
+					return "", fmt.Errorf("%s:%d: %w", p.relPath, p.line, err)
+				}
 				b.WriteString(ch)
 				p.pos += consumed
 				continue
@@ -447,7 +476,10 @@ func (p *tomlParser) parseString() (string, error) {
 			if p.pos+1 >= len(p.src) {
 				return "", fmt.Errorf("%s:%d: unterminated TOML escape", p.relPath, startLine)
 			}
-			esc, consumed := decodeTOMLEscape(p.src[p.pos:])
+			esc, consumed, err := decodeTOMLEscape(p.src[p.pos:])
+			if err != nil {
+				return "", fmt.Errorf("%s:%d: %w", p.relPath, startLine, err)
+			}
 			b.WriteString(esc)
 			p.pos += consumed
 			continue
@@ -462,28 +494,44 @@ func (p *tomlParser) parseString() (string, error) {
 	return "", fmt.Errorf("%s:%d: unclosed TOML string", p.relPath, startLine)
 }
 
-func decodeTOMLEscape(s string) (string, int) {
+func decodeTOMLEscape(s string) (string, int, error) {
 	if len(s) < 2 {
-		return s, len(s)
+		return "", 0, fmt.Errorf("unterminated TOML escape")
 	}
 	switch s[1] {
 	case 'b':
-		return "\b", 2
+		return "\b", 2, nil
 	case 't':
-		return "\t", 2
+		return "\t", 2, nil
 	case 'n':
-		return "\n", 2
+		return "\n", 2, nil
 	case 'f':
-		return "\f", 2
+		return "\f", 2, nil
 	case 'r':
-		return "\r", 2
+		return "\r", 2, nil
 	case '"':
-		return "\"", 2
+		return "\"", 2, nil
 	case '\\':
-		return "\\", 2
+		return "\\", 2, nil
+	case 'u':
+		return decodeTOMLUnicodeEscape(s, 4)
+	case 'U':
+		return decodeTOMLUnicodeEscape(s, 8)
 	default:
-		return string(s[1]), 2
+		return "", 0, fmt.Errorf("unsupported TOML escape \\%c", s[1])
 	}
+}
+
+func decodeTOMLUnicodeEscape(s string, digits int) (string, int, error) {
+	total := 2 + digits
+	if len(s) < total {
+		return "", 0, fmt.Errorf("truncated TOML \\%c escape", s[1])
+	}
+	val, err := strconv.ParseUint(s[2:total], 16, 32)
+	if err != nil || val > utf8.MaxRune || !utf8.ValidRune(rune(val)) {
+		return "", 0, fmt.Errorf("invalid TOML unicode scalar escape %q", s[:total])
+	}
+	return string(rune(val)), total, nil
 }
 
 func (p *tomlParser) parseBareValue() string {
@@ -548,37 +596,26 @@ func lastTOMLSeg(fullKey string) string {
 	return fullKey
 }
 
-func extractUnsoundFlagsFromTokens(tokens []string) (badFlags []string, hasDefaultUnwind bool, minDefaultUnwind int64) {
-	for i := 0; i < len(tokens); i++ {
-		tok := strings.TrimSpace(tokens[i])
-		for _, field := range strings.Fields(tok) {
-			trimmed := strings.TrimPrefix(strings.TrimPrefix(field, "--"), "-")
-			name, val, hasEq := strings.Cut(trimmed, "=")
-			norm := normTOMLKeySeg(name)
-			if unsoundKaniFlags[norm] {
-				if !hasEq || !strings.EqualFold(strings.TrimSpace(val), "false") {
-					badFlags = append(badFlags, norm)
-				}
-			}
-			if norm == "default-unwind" {
-				rawVal := ""
-				switch {
-				case hasEq:
-					rawVal = val
-				case i+1 < len(tokens):
-					rawVal = strings.TrimSpace(tokens[i+1])
-				}
-				if n, err := strconv.ParseInt(strings.ReplaceAll(rawVal, "_", ""), 0, 64); err == nil {
-					if !hasDefaultUnwind || n < minDefaultUnwind {
-						hasDefaultUnwind = true
-						minDefaultUnwind = n
-					}
-				}
-			}
+func isAllowedKaniMetaEntry(e kaniMetaEntry) (ok bool, holeKind string, detail string) {
+	switch {
+	case e.lastSeg == "default-unwind":
+		if e.isNum && e.numVal >= 1 {
+			return true, "", ""
 		}
+		return false, "kani_default_unwind_zero", fmt.Sprintf("unsound Kani default-unwind value %s in %s", e.raw, e.key)
+	case soundTrueOnlyKaniFlags[e.lastSeg]:
+		if e.isBool && e.boolVal {
+			return true, "", ""
+		}
+		return false, "kani_unsound_cargo_flag", fmt.Sprintf("unsound Kani Cargo.toml flag %s=%s (disables --%s)", e.key, e.raw, e.lastSeg)
+	case unsoundKaniFlags[e.lastSeg]:
+		if e.isBool && !e.boolVal {
+			return true, "", ""
+		}
+		return false, "kani_unsound_cargo_flag", fmt.Sprintf("unsound Kani Cargo.toml flag %s=%s", e.key, e.raw)
+	default:
+		return false, "kani_unknown_cargo_flag", fmt.Sprintf("unallowlisted Kani Cargo.toml metadata key %s=%s", e.key, e.raw)
 	}
-	sort.Strings(badFlags)
-	return badFlags, hasDefaultUnwind, minDefaultUnwind
 }
 
 func inspectKaniCargoMeta(crate loadedCrate) []TrustHole {
@@ -599,64 +636,17 @@ func inspectKaniCargoMeta(crate loadedCrate) []TrustHole {
 			})
 			continue
 		}
-		keys := sortedEntryKeys(meta.entries)
-		for _, k := range keys {
+		for _, k := range sortedEntryKeys(meta.entries) {
 			e := meta.entries[k]
-			if unsoundKaniFlags[e.lastSeg] {
-				if e.isBool && !e.boolVal {
-					continue
-				}
+			if ok, kind, detail := isAllowedKaniMetaEntry(e); !ok {
 				holes = append(holes, TrustHole{
 					File:   m.relPath,
 					Line:   e.line,
 					Mode:   ModeKani,
-					Kind:   "kani_unsound_cargo_flag",
+					Kind:   kind,
 					Token:  e.key,
-					Detail: fmt.Sprintf("unsound Kani Cargo.toml flag %s=%s", e.key, e.raw),
+					Detail: detail,
 				})
-				continue
-			}
-			if e.lastSeg == "default-unwind" && e.isNum && e.numVal <= 0 {
-				holes = append(holes, TrustHole{
-					File:   m.relPath,
-					Line:   e.line,
-					Mode:   ModeKani,
-					Kind:   "kani_default_unwind_zero",
-					Token:  e.key,
-					Detail: fmt.Sprintf("unsound Kani default-unwind value %d in %s", e.numVal, e.key),
-				})
-				continue
-			}
-			var scanToks []string
-			if e.isArray {
-				scanToks = e.elems
-			} else if strings.HasPrefix(e.raw, `"`) {
-				if unq, uErr := strconv.Unquote(e.raw); uErr == nil {
-					scanToks = []string{unq}
-				}
-			}
-			if len(scanToks) > 0 {
-				badFlags, hasUW, minUW := extractUnsoundFlagsFromTokens(scanToks)
-				for _, bf := range badFlags {
-					holes = append(holes, TrustHole{
-						File:   m.relPath,
-						Line:   e.line,
-						Mode:   ModeKani,
-						Kind:   "kani_unsound_cargo_flag",
-						Token:  bf,
-						Detail: fmt.Sprintf("unsound Kani flag %q in %s", bf, e.key),
-					})
-				}
-				if hasUW && minUW <= 0 {
-					holes = append(holes, TrustHole{
-						File:   m.relPath,
-						Line:   e.line,
-						Mode:   ModeKani,
-						Kind:   "kani_default_unwind_zero",
-						Token:  "default-unwind",
-						Detail: fmt.Sprintf("unsound Kani default-unwind value %d in %s", minUW, e.key),
-					})
-				}
 			}
 		}
 	}
@@ -740,12 +730,9 @@ func compareKaniCargoMeta(baseCrate, headCrate loadedCrate) []DriftViolation {
 				})
 				continue
 			}
-			if be.raw == he.raw {
-				continue
-			}
 			if be.lastSeg == "default-unwind" && be.isNum && he.isNum {
-				if he.numVal > be.numVal {
-					// Strictly raising default-unwind is strengthening.
+				if he.numVal >= be.numVal {
+					// Equal numeric values (e.g. 1000 vs 1_000) or raising default-unwind are allowed.
 					continue
 				}
 				violations = append(violations, DriftViolation{
@@ -760,6 +747,9 @@ func compareKaniCargoMeta(baseCrate, headCrate loadedCrate) []DriftViolation {
 				})
 				continue
 			}
+			if be.raw == he.raw {
+				continue
+			}
 			violations = append(violations, DriftViolation{
 				Kind:          "kani_metadata_changed",
 				Name:          k,
@@ -772,24 +762,12 @@ func compareKaniCargoMeta(baseCrate, headCrate loadedCrate) []DriftViolation {
 			})
 		}
 
-		// Reject newly added unsound flags or newly added default-unwind bounds in head.
+		// Reject newly added keys unless explicitly safe/strengthening (sound flag=true or unsound flag=false).
 		for _, k := range sortedEntryKeys(hm.entries) {
 			if _, existed := bm.entries[k]; existed {
 				continue
 			}
 			he := hm.entries[k]
-			if unsoundKaniFlags[he.lastSeg] && (!he.isBool || he.boolVal) {
-				violations = append(violations, DriftViolation{
-					Kind:          "kani_metadata_weakened",
-					Name:          k,
-					DeclKind:      "cargo_toml",
-					HeadFile:      p,
-					BaseSignature: "<none>",
-					HeadSignature: k + " = " + he.raw,
-					Detail:        fmt.Sprintf("head added unsound Kani Cargo.toml flag %s in %s", k, p),
-				})
-				continue
-			}
 			if he.lastSeg == "default-unwind" {
 				violations = append(violations, DriftViolation{
 					Kind:          "kani_metadata_weakened",
@@ -802,38 +780,16 @@ func compareKaniCargoMeta(baseCrate, headCrate loadedCrate) []DriftViolation {
 				})
 				continue
 			}
-			var scanToks []string
-			if he.isArray {
-				scanToks = he.elems
-			} else if strings.HasPrefix(he.raw, `"`) {
-				if unq, uErr := strconv.Unquote(he.raw); uErr == nil {
-					scanToks = []string{unq}
-				}
-			}
-			if len(scanToks) > 0 {
-				badFlags, hasUW, _ := extractUnsoundFlagsFromTokens(scanToks)
-				for _, bf := range badFlags {
-					violations = append(violations, DriftViolation{
-						Kind:          "kani_metadata_weakened",
-						Name:          k,
-						DeclKind:      "cargo_toml",
-						HeadFile:      p,
-						BaseSignature: "<none>",
-						HeadSignature: k + " = " + he.raw,
-						Detail:        fmt.Sprintf("head added unsound Kani flag %q in %s (%s)", bf, k, p),
-					})
-				}
-				if hasUW {
-					violations = append(violations, DriftViolation{
-						Kind:          "kani_metadata_weakened",
-						Name:          k,
-						DeclKind:      "cargo_toml",
-						HeadFile:      p,
-						BaseSignature: "<none>",
-						HeadSignature: k + " = " + he.raw,
-						Detail:        fmt.Sprintf("head added Kani default-unwind flag in %s (%s)", k, p),
-					})
-				}
+			if ok, _, detail := isAllowedKaniMetaEntry(he); !ok {
+				violations = append(violations, DriftViolation{
+					Kind:          "kani_metadata_weakened",
+					Name:          k,
+					DeclKind:      "cargo_toml",
+					HeadFile:      p,
+					BaseSignature: "<none>",
+					HeadSignature: k + " = " + he.raw,
+					Detail:        fmt.Sprintf("head added %s in %s", detail, p),
+				})
 			}
 		}
 	}

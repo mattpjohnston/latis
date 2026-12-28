@@ -81,6 +81,8 @@ type VerusDecl struct {
 	Invariants          []string      `json:"invariants,omitempty"`
 	Recommends          []string      `json:"recommends,omitempty"`
 	Decreases           []string      `json:"decreases,omitempty"`
+	Returns             []string      `json:"returns,omitempty"`
+	VerusSpecAttrs      []string      `json:"verus_spec_attrs,omitempty"`
 	CfgAttrs            []string      `json:"cfg_attrs,omitempty"`
 }
 
@@ -128,12 +130,13 @@ type KaniContract struct {
 
 // ModDecl represents an out-of-line `mod <name>;` declaration used for module reachability and cfg anti-drift.
 type ModDecl struct {
-	File     string   `json:"file"`
-	Line     int      `json:"line"`
-	Scope    string   `json:"scope,omitempty"`
-	Name     string   `json:"name"`
-	PathAttr string   `json:"path_attr,omitempty"`
-	CfgAttrs []string `json:"cfg_attrs,omitempty"`
+	File         string   `json:"file"`
+	Line         int      `json:"line"`
+	Scope        string   `json:"scope,omitempty"`
+	LogicalScope string   `json:"logical_scope,omitempty"`
+	Name         string   `json:"name"`
+	PathAttr     string   `json:"path_attr,omitempty"`
+	CfgAttrs     []string `json:"cfg_attrs,omitempty"`
 }
 
 // TrackedItem represents a const or type declaration guarded against drift in tracked spec/harness files.
