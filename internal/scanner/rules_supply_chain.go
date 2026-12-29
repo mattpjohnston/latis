@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -25,7 +26,7 @@ type supplyChainScan struct {
 
 func (s supplyChainScan) emit(rule model.RuleID, line int, key, msg, remedy string) {
 	exempt, note := s.exempts.lookup(line)
-	// Docker treats a trailing comment on FROM as part of the instruction.
+	// Docker treats trailing comments on FROM and COPY as arguments.
 	if !exempt && line > 1 && line == s.dockerLine && strings.HasPrefix(strings.TrimSpace(s.exempts.lines[line-2]), "#") {
 		exempt, note = s.exempts.lookup(line - 1)
 	}
@@ -93,11 +94,11 @@ func scanSupplyChain(data []byte, lines []string, fp *model.FilePosture) {
 		case yamlMappingValue(root, "services") != nil:
 			for _, pair := range agentMappingEntries(yamlMappingValue(root, "services")) {
 				// A service configured to build locally may name the output image.
-				pull := yamlScalarText(yamlMappingValue(pair[1], "pull_policy"))
-				if yamlMappingValue(pair[1], "build") != nil && (pull == "build" || pull == "never") {
+				pull := yamlScalarText(composeValue(pair[1], "pull_policy"))
+				if (pull == "build" || pull == "never") && composeValue(pair[1], "build") != nil {
 					continue
 				}
-				s.imageNode(pair[0].Value, yamlMappingValue(pair[1], "image"))
+				s.imageNode(pair[0].Value, composeValue(pair[1], "image"))
 			}
 		default:
 			s.podImages(root)
@@ -105,6 +106,30 @@ func scanSupplyChain(data []byte, lines []string, fp *model.FilePosture) {
 		}
 		s.configValues(root)
 	}
+}
+
+// Explicit keys override merges. Earlier maps in a merge sequence win.
+// The document budget above already bounds alias expansion and rejects cycles.
+func composeValue(n *yaml.Node, key string) *yaml.Node {
+	n = resolveYAMLAlias(n)
+	if v := yamlMappingValue(n, key); v != nil {
+		return v
+	}
+	for _, pair := range agentMappingEntries(n) {
+		if !isYAMLMergeKeyNode(pair[0]) {
+			continue
+		}
+		merged := pair[1]
+		if merged.Kind != yaml.SequenceNode {
+			return composeValue(merged, key)
+		}
+		for _, item := range merged.Content {
+			if v := composeValue(item, key); v != nil {
+				return v
+			}
+		}
+	}
+	return nil
 }
 
 // Limit both expansion count and expanded text. A single large script
@@ -191,7 +216,9 @@ func (s supplyChainScan) permissions(job string, line int, n *yaml.Node) bool {
 		if strings.EqualFold(yamlScalarText(p[1]), "write") {
 			scope.Writes[p[0].Value] = p[1].Line
 			if job == "" {
-				s.emit(policy.RuleSupplyChainExcessiveTokenScope, p[1].Line, ":"+p[0].Value, "Workflow grants write access to the default token.", "Set read-only defaults and grant write access only to jobs that need it.")
+				const remedy = "Set read-only defaults and limit writes to jobs that need them. For new job grants, commit a time-bounded waiver for the " +
+					string(policy.RuleGateSupplyChainRegression) + " regression fingerprint in .latis/feedback.json on the base branch."
+				s.emit(policy.RuleSupplyChainExcessiveTokenScope, p[1].Line, ":"+p[0].Value, "Workflow grants write access to the default token.", remedy)
 			}
 		}
 	}
@@ -311,22 +338,25 @@ func (s supplyChainScan) include(n *yaml.Node) {
 
 const (
 	// Quoted arguments and file descriptor redirections can contain shell separators.
-	scDownload    = `\b(?:curl|wget)\s+(?:[^;|&'"]|'[^']*'|"[^"]*"|[<>]&|&>)*?`
-	scShell       = `(?:/(?:usr/)?bin/)?(?:ba)?sh\b`
-	scShellPrefix = `(?:(?:sudo|env|-u\s+\S+|-[^\s;|&]+|[a-zA-Z_]\w*=[^\s;|&]*)\s+)*`
+	scDownload = `\b(?:curl|wget)\s+(?:[^;|&'"]|'[^']*'|"[^"]*"|[<>]&|&>)*?`
+	scShell    = `(?:/(?:usr/)?bin/)?(?:ba)?sh\b`
+	// The generic flag must not match a bare -u, which consumes the next word.
+	scShellPrefix = `(?:(?:sudo|env|-u\s*[^\s;|&]+|-[^u\s;|&][^\s;|&]*|[a-zA-Z_]\w*=[^\s;|&]*)\s+)*`
+	scCmdSub      = `(?:eval|` + scShell + `\s+-[a-zA-Z]*c[a-zA-Z]*)\s+"?\$`
+	scProcessSub  = `(?:source|` + scShell + `(?:\s+-[a-zA-Z]+)*)\s+(?:<\s+)?<`
 )
 
 var (
-	scToken      = regexp.MustCompile(`(?i)^(NPM_TOKEN|PYPI_API_TOKEN|CARGO_REGISTRY_TOKEN|DOCKER_PASSWORD|GH_TOKEN|GITHUB_TOKEN|_authToken|_auth)$`)
-	scAssignment = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_${])([a-z_][a-z0-9_]*)\s*[:=]\s*["']?([^\s"']+)`)
+	scToken      = regexp.MustCompile(`(?i)^(NPM_TOKEN|NODE_AUTH_TOKEN|PYPI_API_TOKEN|CARGO_REGISTRY_TOKEN|DOCKER_PASSWORD|GH_TOKEN|GITHUB_TOKEN|_authToken|_auth)$`)
+	scAssignment = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_${])([a-z_][a-z0-9_]*)\s*([:=])\s*["']?([^\s"']+)`)
 	scInsecure   = regexp.MustCompile(`(?i)\bstrict-ssl\s*[:=]\s*false\b|--(?:insecure-registry|trusted-host)\b`)
 	scPipe       = regexp.MustCompile(scDownload + `\|\s*` + scShellPrefix + scShell)
-	scShellSub   = regexp.MustCompile(`\b` + scShell + `\s+(?:-c\s+"?\$|<)\(\s*` + scDownload + `\)`)
+	scShellSub   = regexp.MustCompile(`\b(?:` + scCmdSub + `|` + scProcessSub + `)\(\s*` + scDownload + `\)`)
 	scInstall    = regexp.MustCompile(`\b(?:pip[0-9.]*|npm)\s+(?:install|i)\s+([^;&|\n]+)`)
 	scRemote     = regexp.MustCompile(`(?:git\+)?(?:https?|git|ssh)://[^\s'"]+`)
 	scURLPin     = regexp.MustCompile(`(?:[@#/][0-9a-f]{40}(?:$|[/#])|#sha256=[0-9a-fA-F]{64}$)`)
-	scHeredoc    = regexp.MustCompile(`<<-?\s*['"]?([a-zA-Z_][a-zA-Z_0-9]*)['"]?(?:\s|$)`)
-	scBuildArg   = regexp.MustCompile(`\$(?:[a-zA-Z_][a-zA-Z_0-9]*|\{[a-zA-Z_][a-zA-Z_0-9]*\})`)
+	scHeredoc    = regexp.MustCompile(`(?:^|[^<])<<-?\s*['"]?([a-zA-Z_][a-zA-Z_0-9]*)['"]?(?:\s|$)`)
+	scBuildArg   = regexp.MustCompile(`\$(?:[a-zA-Z_]\w*|\{[a-zA-Z_]\w*(?::-[^{}]*)?\})`)
 )
 
 func (s supplyChainScan) credential(key, value string, line int, pypi bool) {
@@ -340,7 +370,10 @@ func (s supplyChainScan) credentials(text string, line int, pypi bool) {
 		return
 	}
 	for _, m := range scAssignment.FindAllStringSubmatch(text, -1) {
-		s.credential(m[1], m[2], line, pypi)
+		// YAML keys are checked structurally. A colon in shell text can be a diagnostic.
+		if m[2] == "=" || isRegistryConfig(strings.ToLower(path.Base(s.fp.File))) {
+			s.credential(m[1], m[3], line, pypi)
+		}
 	}
 	for _, flag := range scInsecure.FindAllString(text, -1) {
 		s.emit(policy.RuleSupplyChainTokenExposure, line, flag, "Registry verification is disabled.", "Remove the insecure override and configure a trusted registry certificate.")
@@ -448,10 +481,31 @@ func (s supplyChainScan) command(cmd string, line int) {
 	}
 }
 
+func dockerCopyImage(value string, stageIndex int, stages map[string]bool) string {
+	for _, flag := range tokenizeShellWords(value) {
+		if !strings.HasPrefix(flag, "--") {
+			break
+		}
+		name, ref, _ := strings.Cut(flag, "=")
+		if !strings.EqualFold(name, "--from") {
+			continue
+		}
+		if index, err := strconv.Atoi(ref); err == nil && index >= 0 && index < stageIndex {
+			return ""
+		}
+		if stages[strings.ToLower(ref)] {
+			return ""
+		}
+		return ref
+	}
+	return ""
+}
+
 func (s supplyChainScan) dockerfile(lines []string) {
-	global := true
+	stageIndex := -1
 	args := map[string]string{}
-	stages := map[string]bool{}
+	stages := map[string]bool{"scratch": true}
+	var stage string
 	var buf strings.Builder
 	var heredocs []string
 	var bodyStart int
@@ -487,27 +541,41 @@ func (s supplyChainScan) dockerfile(lines []string) {
 			continue
 		}
 		value := strings.TrimSpace(instruction[len(fields[0]):])
-		switch strings.ToUpper(fields[0]) {
+		op := strings.ToUpper(fields[0])
+		switch op {
 		case "ARG", "ENV":
 			s.credentials(value, line, false)
-			key, def, ok := strings.Cut(value, "=")
-			if !ok && len(fields) > 2 {
+			if op == "ENV" && !strings.Contains(fields[1], "=") && len(fields) > 2 {
 				s.credential(fields[1], fields[2], line, false)
 			}
-			if global && strings.EqualFold(fields[0], "ARG") && ok {
-				args[key] = expandBuildArg(strings.Trim(def, "\"'"), args)
+			if stageIndex < 0 && op == "ARG" {
+				for _, arg := range tokenizeShellWords(value) {
+					if key, def, ok := strings.Cut(arg, "="); ok {
+						args[key] = expandBuildArg(def, args)
+					}
+				}
 			}
 		case "RUN", "COPY", "ADD":
-			runScript = strings.EqualFold(fields[0], "RUN")
-			for _, m := range scHeredoc.FindAllStringSubmatch(value, -1) {
-				heredocs = append(heredocs, m[1])
+			runScript = op == "RUN"
+			// Restart at the next word so adjacent markers can share a separator.
+			for rest := value; rest != ""; {
+				m := scHeredoc.FindStringSubmatchIndex(rest)
+				if m == nil {
+					break
+				}
+				heredocs = append(heredocs, rest[m[2]:m[3]])
+				rest = rest[m[1]:]
 			}
 			bodyStart = i + 1
 			if runScript {
 				s.command(value, line)
+			} else if op == "COPY" {
+				if ref := dockerCopyImage(value, stageIndex, stages); ref != "" {
+					s.image("copy:"+stage, ref, line)
+				}
 			}
 		case "FROM":
-			global = false
+			stageIndex++
 			fields = fields[1:]
 			for len(fields) > 0 && strings.HasPrefix(fields[0], "--") {
 				fields = fields[1:]
@@ -517,11 +585,11 @@ func (s supplyChainScan) dockerfile(lines []string) {
 				continue
 			}
 			image := expandBuildArg(fields[0], args)
-			stage := ""
+			stage = ""
 			if len(fields) >= 3 && strings.EqualFold(fields[1], "as") {
 				stage = strings.ToLower(fields[2])
 			}
-			if !strings.EqualFold(image, "scratch") && !stages[strings.ToLower(image)] {
+			if !stages[strings.ToLower(image)] {
 				s.image(stage, image, line)
 			}
 			if stage != "" {
@@ -539,7 +607,11 @@ func (s supplyChainScan) dockerfile(lines []string) {
 func expandBuildArg(value string, args map[string]string) string {
 	remaining := 4096
 	expanded := scBuildArg.ReplaceAllStringFunc(value, func(match string) string {
-		replacement, ok := args[strings.Trim(match, "${}")]
+		key, fallback, hasFallback := strings.Cut(strings.Trim(match, "${}"), ":-")
+		replacement, ok := args[key]
+		if hasFallback && replacement == "" {
+			replacement, ok = fallback, true
+		}
 		if !ok {
 			return match
 		}

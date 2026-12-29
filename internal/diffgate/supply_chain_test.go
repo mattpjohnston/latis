@@ -32,6 +32,8 @@ func TestDiffGateSupplyChainUnpinnedDependencies(t *testing.T) {
 		{"action_commit_replaced_with_tag", workflow, workflowStart + pinnedAction, workflowStart + mutableAction, 1},
 		{"image_digest_replaced_with_tag", "Dockerfile", "FROM alpine@sha256:" + digest + "\n", "FROM alpine:3\n", 1},
 		{"new_dockerfile_exemption", "Dockerfile", "FROM alpine:3\n", "# latis-exempt: mirror enforces immutable tags\nFROM alpine:3\n", 1},
+		{"new_copy_exemption", "Dockerfile", "FROM scratch\nCOPY --from=tool:1 /tool /\n", "FROM scratch\n# latis-exempt: mirror enforces immutable tags\nCOPY --from=tool:1 /tool /\n", 1},
+		{"renamed_job_with_mutable_action", workflow, workflowStart + mutableAction, strings.Replace(workflowStart, "ci:", "build:", 1) + mutableAction, 1},
 		{"second_mutable_action_added", workflow, workflowStart + mutableAction, workflowStart + mutableAction + mutableAction, 1},
 		{"existing_mutable_action_moved", workflow, workflowStart + mutableAction, workflowStart + "      # Fetch the repository\n" + mutableAction, 0},
 		{"mutable_action_pinned", workflow, workflowStart + mutableAction, workflowStart + pinnedAction, 0},
