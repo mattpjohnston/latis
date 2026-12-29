@@ -17,7 +17,7 @@ const (
 	flowLiteral                  // any other constant
 	flowMember                   // kids[0].name
 	flowIndex                    // kids[0][kids[1]]
-	flowSlice                    // part of kids[0]; name is a constant start, ":" if cut short, "@" if after its last "@"
+	flowSlice                    // part of kids[0]; name is a constant start, "full" for [:], "@" after its last "@", ":" for the rest
 	flowCall                     // kids[0](kids[1:]...)
 	flowKeyword                  // name: kids[0]
 	flowSplat                    // ...kids[0]
@@ -76,10 +76,7 @@ type flowParam struct {
 	receiver bool // self or cls of a Python method, or a TypeScript this parameter
 }
 
-type originUndo struct {
-	name, origin string
-	had          bool
-}
+type originUndo struct{ name, origin string }
 
 type flowFile struct {
 	root         *flowNode
@@ -91,7 +88,7 @@ type flowFile struct {
 	funcs        []*flowNode
 	registered   map[string]*flowNode // handler name to the marking registration
 	dispatched   map[string]*flowNode // callee given the decoded tool arguments, to its caller
-	origins      map[string]string    // visible variable to the import its value was built from, "" when unknown
+	origins      map[string]string    // visible variable to the import its value was built from, absent when unknown
 	originLog    []originUndo         // writes to origins that an enclosing function, class, or branch may revisit
 	branches     int                  // conditional branches entered so far
 	declared     map[string]int       // variables of the current JS/TS block to the branches entered before them
@@ -159,9 +156,12 @@ func (f *flowFile) importRef(local, ref string) {
 }
 
 func (f *flowFile) setOrigin(name, origin string) {
-	old, had := f.origins[name]
-	f.originLog = append(f.originLog, originUndo{name: name, origin: old, had: had})
-	f.origins[name] = origin
+	u := originUndo{name, f.origins[name]}
+	if u.origin == origin {
+		return // most variables hold nothing imported and never enter the log
+	}
+	f.originLog = append(f.originLog, u)
+	f.restore(originUndo{name, origin})
 }
 
 // originMark is the start of a branch in the origin log.
@@ -203,9 +203,11 @@ func (f *flowFile) changes(at int) []originUndo {
 	return kept
 }
 
-func (f *flowFile) undo(u originUndo) {
-	if f.origins[u.name] = u.origin; !u.had {
+func (f *flowFile) restore(u originUndo) {
+	if u.origin == "" {
 		delete(f.origins, u.name)
+	} else {
+		f.origins[u.name] = u.origin
 	}
 }
 
@@ -248,16 +250,18 @@ func (f *flowFile) endBranch(j *originJoin, m originMark, reaches bool) {
 			}
 			j.ends[u.name] = end
 		}
-		f.undo(u)
+		f.restore(u)
 	}
 	f.originLog = kept
 }
 
 func (f *flowFile) merge(j *originJoin) {
 	for _, name := range j.names {
-		end := j.ends[name]
+		end, before := j.ends[name], f.origins[name]
 		replaced := j.exhaustive && end.branches == j.reached
-		if replaced || isAgentOrigin(end.origin) || !isAgentOrigin(f.origins[name]) {
+		// An arm that assigns something unknown to a variable already unknown counts as leaving it alone.
+		stays := isAgentOrigin(before) || (j.exhaustive && before == "")
+		if replaced || isAgentOrigin(end.origin) || !stays {
 			f.setOrigin(name, end.origin)
 		}
 	}
@@ -275,7 +279,7 @@ func (f *flowFile) enclose(class bool, lower func() *flowNode) *flowNode {
 	out := lower()
 	f.steps += len(f.originLog) - mark
 	for _, u := range slices.Backward(f.originLog[mark:]) {
-		f.undo(u)
+		f.restore(u)
 	}
 	f.nested--
 	f.originLog, f.declared, f.inClass = f.originLog[:mark], declared, inClass
@@ -291,7 +295,7 @@ func (f *flowFile) block(lower func() *flowNode) *flowNode {
 	f.steps += len(log)
 	for _, u := range slices.Backward(log) {
 		if _, local := f.declared[u.name]; local {
-			f.undo(u)
+			f.restore(u)
 		}
 	}
 	for _, u := range log {

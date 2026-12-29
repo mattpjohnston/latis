@@ -373,10 +373,15 @@ func (e *flowEngine) evalNode(n *flowNode) *flowVal {
 		return e.eval(n.kids[0])
 	case flowSlice:
 		v := e.eval(n.kids[0])
-		if v.has(traitUserinfo) && n.name == ":" {
-			return e.netlocText(v)
-		} else if v.has(traitUserinfo) && n.name == "@" {
-			return v.with(hazardAll, 0, traitUserinfo)
+		if v.has(traitUserinfo) {
+			switch n.name {
+			case "@":
+				return v.with(hazardAll, 0, traitUserinfo)
+			case "full", "0":
+				return v
+			default:
+				return e.netlocText(v)
+			}
 		}
 		if from, err := strconv.Atoi(n.name); err == nil && v != nil && v.items != nil {
 			return v.tail(from)
