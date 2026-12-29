@@ -1,9 +1,11 @@
 package fleet
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,6 +14,8 @@ import (
 	"github.com/mattpjohnston/latis/internal/gitutil"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
+	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/probe"
 )
 
 func TestSharedCheckpointSyncAndPathProvenance(t *testing.T) {
@@ -350,5 +354,160 @@ func TestSetupErrorSkipsRepoFailedWhenLeaseReclaimed(t *testing.T) {
 	}
 	if got := after.Repos["svc-race"].Status; got != RepoAwaitingRollout {
 		t.Fatalf("stale worker must not overwrite repo status on failed ReleaseLease, got %q", got)
+	}
+}
+
+func TestVerifyRolloutInvalidatesRollupBeforeRebuildWindow(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	repo := filepath.Join(root, "edge-rollout")
+	if err := os.MkdirAll(repo, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "nginx.conf"), []byte("server { ssl_protocols TLSv1.3; }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	commitTime := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := gitutil.Command(t.Context(), repo, args...)
+		cmd.Env = append(cmd.Env,
+			"GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_AUTHOR_DATE="+commitTime.Format(time.RFC3339),
+			"GIT_COMMITTER_DATE="+commitTime.Format(time.RFC3339),
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.name", "Test")
+	runGit("config", "user.email", "test@latis.invalid")
+	runGit("config", "commit.gpgsign", "false")
+	runGit("add", ".")
+	runGit("commit", "-qm", "init")
+	headSHA := runGit("rev-parse", "HEAD")
+
+	obs0 := commitTime.Add(5 * time.Second)
+	badCBOMRel := "cboms/other-svc.cbom.json"
+	badCBOMFull := filepath.Join(stateDir, filepath.FromSlash(badCBOMRel))
+	if err := os.MkdirAll(filepath.Dir(badCBOMFull), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(badCBOMFull, []byte(`{"bomFormat":"CycloneDX"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ckpt := NewCheckpoint("crash-window-fleet", string(policy.ProfileNSAHybrid2026), stateDir, Budget{}, obs0)
+	initProbe := &ProbeSummary{
+		EndpointsDiscovered:      1,
+		TargetsProbed:            1,
+		Reachable:                1,
+		ObservedAt:               obs0.Format(time.RFC3339Nano),
+		ObservationMaxAgeSeconds: 60,
+		Vantage:                  string(probe.VantageExternal),
+		TargetSpecs:              []string{"tls://api.example.com:443"},
+	}
+	ckpt.Repos["edge-rollout"] = RepoCheckpoint{
+		RepoID:               "edge-rollout",
+		RepoPath:             repo,
+		BaseBranch:           "main",
+		Policy:               string(policy.ProfileNSAHybrid2026),
+		Pack:                 model.PackPQC,
+		HeadSHA:              headSHA,
+		Status:               RepoRuntimeVerified,
+		RuntimeVerifiedSteps: []string{"w2-live-tls"},
+		Probe:                initProbe,
+		RolloutVerification: &RolloutVerification{
+			VerifiedAt:                obs0.Format(time.RFC3339Nano),
+			ObservedAt:                obs0.Format(time.RFC3339Nano),
+			VerifiedForHeadSHA:        headSHA,
+			Vantage:                   string(probe.VantageExternal),
+			MaxAgeSeconds:             60,
+			TargetsProbed:             1,
+			Reachable:                 1,
+			VerifiedSteps:             []string{"w2-live-tls"},
+			VerifiedObservationDigest: ObservationDigest(initProbe),
+		},
+		UpdatedAt: obs0.Format(time.RFC3339),
+	}
+	ckpt.Repos["other-svc"] = RepoCheckpoint{
+		RepoID:     "other-svc",
+		RepoPath:   repo,
+		BaseBranch: "main",
+		Policy:     string(policy.ProfileNSAHybrid2026),
+		Status:     RepoCompleted,
+		Scan: &ScanSummary{
+			CBOMPath:   badCBOMRel,
+			CBOMSHA256: strings.Repeat("0", 64),
+		},
+		UpdatedAt: obs0.Format(time.RFC3339),
+	}
+	ckpt.Rollup = &RollupArtifacts{NDJSONPath: "estate-assets.ndjson"}
+	if err := ckpt.Save(stateDir); err != nil {
+		t.Fatal(err)
+	}
+
+	builderCalled := false
+	_, err := verifyRolloutWithRollupBuilder(
+		t.Context(),
+		VerifyRolloutOptions{
+			StateDir: stateDir,
+			RepoID:   "edge-rollout",
+			MaxAge:   60 * time.Second,
+			Now:      func() time.Time { return commitTime.Add(20 * time.Second) },
+			ProbeFunc: func(_ context.Context, _ []probe.Target, _ probe.Options, pol policy.Policy) (*ProbeObservation, error) {
+				return &ProbeObservation{
+					ObservedAt: commitTime.Add(15 * time.Second),
+					Report: &probe.Report{
+						TargetsProbed: 1,
+						Reachable:     1,
+						Scan: &model.ScanResult{
+							Repo:   "edge-rollout",
+							Policy: string(pol.Profile),
+							Pack:   pol.EffectivePack(),
+							ActiveFindings: []model.Finding{{
+								Fingerprint: "fp-reg", RuleID: policy.RuleTLSKEX, File: "tls://api.example.com:443", Line: 1,
+								Message: "regression", Severity: model.SeverityError, EvidenceSource: model.EvidenceWire,
+							}},
+						},
+					},
+				}, nil
+			},
+		},
+		func(dir string, snap *Checkpoint, activeIDs map[string]bool) (*RollupArtifacts, error) {
+			builderCalled = true
+			midCkpt, midErr := LoadCheckpoint(dir)
+			if midErr != nil {
+				t.Errorf("LoadCheckpoint before rebuild: %v", midErr)
+			} else {
+				midRC := midCkpt.Repos["edge-rollout"]
+				if midRC.Status != RepoAwaitingRollout || !midRC.RolloutPending || midRC.RolloutVerification != nil {
+					t.Errorf("expected downgrade persisted on disk before rebuild, got %+v", midRC)
+				}
+				if midCkpt.Rollup != nil {
+					t.Errorf("expected stale rollup cleared on disk before rebuild began, got %+v", midCkpt.Rollup)
+				}
+			}
+			return buildAndWriteEstateRollupArtifacts(dir, snap, activeIDs)
+		},
+	)
+	if !builderCalled {
+		t.Fatal("expected rollup builder hook to run")
+	}
+	if err == nil || !strings.Contains(err.Error(), "digest mismatch") {
+		t.Fatalf("expected digest mismatch error from real rollup rebuild, got %v", err)
+	}
+	after, loadErr := LoadCheckpoint(stateDir)
+	if loadErr != nil {
+		t.Fatal(loadErr)
+	}
+	if after.Rollup != nil {
+		t.Fatalf("expected stale rollup pointer to remain nil after failed rebuild, got %+v", after.Rollup)
 	}
 }

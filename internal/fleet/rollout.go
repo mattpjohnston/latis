@@ -213,6 +213,17 @@ func removeConfinedArtifactBestEffort(stateDir, relPath string) {
 // an unchanged HEAD and matching vantage, covers the union of persisted and newly discovered
 // targets, is fully reachable, and is finding-free.
 func VerifyRollout(ctx context.Context, opts VerifyRolloutOptions) (report *RolloutReport, runErr error) {
+	return verifyRolloutWithRollupBuilder(ctx, opts, buildAndWriteEstateRollupArtifacts)
+}
+
+func verifyRolloutWithRollupBuilder(
+	ctx context.Context,
+	opts VerifyRolloutOptions,
+	buildRollup func(string, *Checkpoint, map[string]bool) (*RollupArtifacts, error),
+) (report *RolloutReport, runErr error) {
+	if buildRollup == nil {
+		buildRollup = buildAndWriteEstateRollupArtifacts
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -423,7 +434,7 @@ func VerifyRollout(ctx context.Context, opts VerifyRolloutOptions) (report *Roll
 				return updatedStatus, nil
 			}
 			// Build rollup artifacts outside the short checkpoint lock so large estates never stall lease renewals.
-			rollupArt, rollupErr := buildAndWriteEstateRollupArtifacts(absStateDir, snapshotCkpt, nil)
+			rollupArt, rollupErr := buildRollup(absStateDir, snapshotCkpt, nil)
 			if rollupErr != nil {
 				return updatedStatus, rollupErr
 			}

@@ -2788,4 +2788,164 @@ func TestModGraphPropagationAndAliasOrder(t *testing.T) {
 			t.Fatalf("expected cfg_changed violation, got %+v", cfgRes.DriftViolations)
 		}
 	})
+
+	t.Run("macro_rules_metavar_synthesis", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name string
+			mode rustproof.Mode
+			src  string
+			want string
+		}{
+			{
+				name: "mod_metavar_inline",
+				mode: rustproof.ModeVerus,
+				src:  "macro_rules! w { ($n:ident) => { mod $n { pub use vstd::prelude::*; } } }\nw!{ kani }\nverus! { pub proof fn f() { kani::assume_(false); } }\n",
+				want: "macro_metavar_item",
+			},
+			{
+				name: "mod_metavar_out_of_line",
+				mode: rustproof.ModeKani,
+				src:  "macro_rules! w { ($n:ident) => { mod $n; } }\nw!{ hidden }\n#[kani::proof]\nfn h() { assert!(1 == 1); }\n",
+				want: "macro_metavar_item",
+			},
+			{
+				name: "metavar_keyword_mod_kani",
+				mode: rustproof.ModeVerus,
+				src:  "macro_rules! w { ($k:ident) => { $k kani { pub use vstd::prelude::*; } } }\nw!{ mod }\nverus! { pub proof fn f() { kani::assume_(false); } }\n",
+				want: "verus_kani_alias",
+			},
+			{
+				name: "repetition_keyword_mod_kani",
+				mode: rustproof.ModeVerus,
+				src:  "macro_rules! w { ($($k:ident)*) => { $($k)* kani { pub use vstd::prelude::*; } } }\nw!{ mod }\nverus! { pub proof fn f() { kani::assume_(false); } }\n",
+				want: "verus_kani_alias",
+			},
+			{
+				name: "two_metavar_item_block",
+				mode: rustproof.ModeVerus,
+				src:  "macro_rules! w { ($k:ident, $n:ident) => { $k $n { pub use vstd::prelude::*; } } }\nw!{ mod, kani }\nverus! { pub proof fn f() { kani::assume_(false); } }\n",
+				want: "macro_metavar_item",
+			},
+			{
+				name: "two_metavar_item_after_pub_crate",
+				mode: rustproof.ModeVerus,
+				src:  "macro_rules! w { ($k:ident, $n:ident) => { pub(crate) $k $n { pub use vstd::prelude::*; } } }\nw!{ mod, kani }\nverus! { pub proof fn f() { kani::assume_(false); } }\n",
+				want: "macro_metavar_item",
+			},
+			{
+				name: "two_metavar_item_after_attr",
+				mode: rustproof.ModeVerus,
+				src:  "macro_rules! w { ($k:ident, $n:ident) => { #[allow(dead_code)] $k $n { pub use vstd::prelude::*; } } }\nverus! { pub proof fn ok() {} }\n",
+				want: "macro_metavar_item",
+			},
+			{
+				name: "two_metavar_item_semi",
+				mode: rustproof.ModeKani,
+				src:  "macro_rules! w { ($k:ident, $n:ident) => { $k $n; } }\n#[kani::proof]\nfn h() { assert!(1 == 1); }\n",
+				want: "macro_metavar_item",
+			},
+			{
+				name: "use_as_metavar",
+				mode: rustproof.ModeVerus,
+				src:  "macro_rules! w { ($a:ident) => { use vstd::prelude as $a; } }\nverus! { pub proof fn ok() {} }\n",
+				want: "macro_metavar_item",
+			},
+			{
+				name: "nested_use_as_metavar",
+				mode: rustproof.ModeVerus,
+				src:  "macro_rules! w { ($a:ident) => { use vstd::{prelude as $a}; } }\nverus! { pub proof fn ok() {} }\n",
+				want: "macro_metavar_item",
+			},
+			{
+				name: "use_repetition_metavar",
+				mode: rustproof.ModeVerus,
+				src:  "macro_rules! w { ($($t:tt)*) => { use $($t)*; } }\nverus! { pub proof fn ok() {} }\n",
+				want: "macro_metavar_item",
+			},
+			{
+				name: "extern_crate_as_metavar",
+				mode: rustproof.ModeVerus,
+				src:  "macro_rules! w { ($a:ident) => { extern crate vstd as $a; } }\nverus! { pub proof fn ok() {} }\n",
+				want: "macro_metavar_item",
+			},
+			{
+				name: "extern_crate_src_metavar",
+				mode: rustproof.ModeKani,
+				src:  "macro_rules! w { ($c:ident) => { extern crate $c as k; } }\n#[kani::proof]\nfn h() { assert!(1 == 1); }\n",
+				want: "macro_metavar_item",
+			},
+			{
+				name: "macro_rules_metavar_name",
+				mode: rustproof.ModeVerus,
+				src:  "macro_rules! w { ($m:ident) => { macro_rules! $m { () => {} } } }\nverus! { pub proof fn ok() {} }\n",
+				want: "macro_metavar_item",
+			},
+			{
+				name: "wrapped_non_start_macro_rules_mod_metavar",
+				mode: rustproof.ModeVerus,
+				src:  "wrap! { @x macro_rules! w { ($n:ident) => { mod $n {} } } }\nverus! { pub proof fn ok() {} }\n",
+				want: "macro_metavar_item",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				pDir := t.TempDir()
+				writeRustFile(t, pDir, "src/lib.rs", tc.src)
+				r := rustproof.VerifyProject(t.Context(), rustproof.Options{
+					Mode:       tc.mode,
+					ProjectDir: pDir,
+					NoExec:     true,
+				})
+				if r.Outcome != model.OutcomeFailed || r.ReasonCode != model.ReasonCertificateInvalid {
+					t.Fatalf("%s: expected failed/certificate_invalid, got %+v", tc.name, r)
+				}
+				found := false
+				for _, h := range r.TrustHoles {
+					if h.Kind == tc.want {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("%s: expected hole %q, got %+v", tc.name, tc.want, r.TrustHoles)
+				}
+			})
+		}
+
+		// Legitimate macro_rules! patterns must not trigger false positives in either mode.
+		allowedSrc := strings.Join([]string{
+			"macro_rules! use_crate { () => { use $crate::helper; }; }",
+			"macro_rules! use_item { ($i:ident) => { use super::$i; }; }",
+			"macro_rules! match_only { (mod $n:ident) => {}; }",
+			"macro_rules! make_fn { ($f:ident, $v:expr) => { fn $f() -> u32 { $v } }; }",
+			"macro_rules! calc { ($op:tt, $rhs:expr) => {{ let n = 1 $op $rhs; n }}; }",
+			"macro_rules! calc_index { ($op:tt, $rhs:expr) => {{ let n = [1][0] $op $rhs; n }}; }",
+			"macro_rules! calc_index_ident { ($op:tt, $rhs:ident) => {{ let n = [1][0] $op $rhs; n }}; }",
+			"macro_rules! calc_block_ident { ($op:tt, $rhs:ident) => {{ let n = { 1 } $op $rhs; n }}; }",
+			"macro_rules! calc_match { ($op:tt, $rhs:ident) => {{ let n = match true { _ => 1 } $op $rhs; n }}; }",
+			"macro_rules! calc_gt_match { ($op:tt, $rhs:ident) => {{ fn a() {} let n = 2 > 1 && match true { _ => true } $op $rhs; n }}; }",
+			"macro_rules! calc_deref_match { ($op:tt, $rhs:ident) => {{ let mut n = false; let out = &mut n; fn a() {} *out = 2 > 1 && match true { _ => true } $op $rhs; n }}; }",
+			"macro_rules! calc_const_block { ($op:tt, $rhs:ident) => {{ const C: i32 = { 1 } $op $rhs; C }}; }",
+			"macro_rules! calc_unsafe_block { ($op:tt, $rhs:ident) => {{ let n = unsafe { 1 } $op $rhs; n }}; }",
+			"macro_rules! unary_expr { ($op:tt, $rhs:expr) => { $op $rhs; }; }",
+			"macro_rules! unary_ident { ($op:tt, $rhs:ident) => {{ $op $rhs; }}; }",
+			"macro_rules! define_cap { ($ty:ident) => { fn copied<$ty: Copy>(x: $ty) -> impl Copy + use<$ty> { x } }; }",
+			"verus! { pub proof fn ok() {} }",
+			"#[kani::proof]\nfn kani_ok() { assert!(1 == 1); }",
+			"",
+		}, "\n")
+		for _, mode := range []rustproof.Mode{rustproof.ModeVerus, rustproof.ModeKani} {
+			pDir := t.TempDir()
+			writeRustFile(t, pDir, "src/lib.rs", allowedSrc)
+			r := rustproof.VerifyProject(t.Context(), rustproof.Options{
+				Mode:       mode,
+				ProjectDir: pDir,
+				NoExec:     true,
+			})
+			if r.Outcome != model.OutcomeUnknown || r.ReasonCode != model.ReasonExecDisabled || len(r.TrustHoles) != 0 {
+				t.Fatalf("mode %s: expected unknown/exec_disabled with no trust holes for allowed macros, got %+v", mode, r)
+			}
+		}
+	})
 }

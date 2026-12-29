@@ -1893,7 +1893,7 @@ func TestPolicyDiffHeaderAgreementDirectoryScopeAndShadowing(t *testing.T) {
 		}
 
 		// Unchanged external submodule: dropped Cedar forbid or Rego deny fails closed,
-		// while a pure narrowing diff stays proven.
+		// while pure narrowing diffs stay proven for both file and directory targets.
 		mustGit("checkout", "main")
 		mustGit("checkout", "-b", "unchanged-sub-base")
 		write("policies/guard.rego", "package guard\nimport rego.v1\ndefault allow := false\nallow if {\n  input.role == \"eng\"\n}\ndeny if {\n  input.user == \"root\"\n}\n")
@@ -1911,6 +1911,29 @@ func TestPolicyDiffHeaderAgreementDirectoryScopeAndShadowing(t *testing.T) {
 		})
 		if cedarDropSub.Outcome != model.OutcomeUnknown || cedarDropSub.ReasonCode != model.ReasonIncompleteInputs || !slices.Contains(cedarDropSub.Unsupported, "single_file_cedar_forbid_removed_or_narrowed") {
 			t.Fatalf("expected unknown/single_file_cedar_forbid_removed_or_narrowed with unchanged submodule, got %+v", cedarDropSub)
+		}
+
+		mustGit("checkout", "unchanged-sub-base")
+		mustGit("checkout", "-b", "unchanged-sub-cedar-narrow-base")
+		write("policies/allow.cedar", `permit(principal, action == Action::"read", resource == Doc::"1");`+"\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "add cedar permit with unchanged submodule")
+
+		mustGit("checkout", "-b", "unchanged-sub-narrow-cedar-only")
+		write("policies/allow.cedar", `permit(principal == User::"alice", action == Action::"read", resource == Doc::"1");`+"\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "narrow cedar permit with unchanged submodule")
+		cedarNarrowFileSub := EvaluateGitRange(context.Background(), RangeOptions{
+			RepoRoot: dir, RelPath: "policies/allow.cedar", Format: FormatCedar, BaseSHA: "unchanged-sub-cedar-narrow-base", HeadSHA: "unchanged-sub-narrow-cedar-only",
+		})
+		if cedarNarrowFileSub.Outcome != model.OutcomeProven {
+			t.Fatalf("expected proven for pure Cedar file narrowing with unchanged submodule, got %+v", cedarNarrowFileSub)
+		}
+		cedarNarrowDirSub := EvaluateGitRange(context.Background(), RangeOptions{
+			RepoRoot: dir, RelPath: "policies", Format: FormatCedar, BaseSHA: "unchanged-sub-cedar-narrow-base", HeadSHA: "unchanged-sub-narrow-cedar-only",
+		})
+		if cedarNarrowDirSub.Outcome != model.OutcomeProven {
+			t.Fatalf("expected proven for pure Cedar directory narrowing with unchanged submodule, got %+v", cedarNarrowDirSub)
 		}
 
 		mustGit("checkout", "unchanged-sub-base")
@@ -1935,6 +1958,36 @@ func TestPolicyDiffHeaderAgreementDirectoryScopeAndShadowing(t *testing.T) {
 		})
 		if regoNarrowSub.Outcome != model.OutcomeProven {
 			t.Fatalf("expected proven for pure narrowing with unchanged submodule, got %+v", regoNarrowSub)
+		}
+
+		// Directory-target Rego under an unchanged external submodule uses a single-package directory.
+		mustGit("checkout", "unchanged-sub-base")
+		mustGit("checkout", "-b", "unchanged-sub-rego-dir-base")
+		write("rego_guard/guard.rego", "package guard_dir\nimport rego.v1\ndefault allow := false\nallow if {\n  input.role == \"eng\"\n}\ndeny if {\n  input.user == \"root\"\n}\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "single-package rego dir with unchanged submodule")
+
+		mustGit("checkout", "-b", "unchanged-sub-rego-dir-drop-deny")
+		write("rego_guard/guard.rego", "package guard_dir\nimport rego.v1\ndefault allow := false\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "drop rego deny in dir with unchanged submodule")
+		regoDropDirSub := EvaluateGitRange(context.Background(), RangeOptions{
+			RepoRoot: dir, RelPath: "rego_guard", Format: FormatRego, BaseSHA: "unchanged-sub-rego-dir-base", HeadSHA: "unchanged-sub-rego-dir-drop-deny",
+		})
+		if regoDropDirSub.Outcome != model.OutcomeUnknown || regoDropDirSub.ReasonCode != model.ReasonIncompleteInputs || !slices.Contains(regoDropDirSub.Unsupported, "single_file_rego_deny_removed_or_narrowed") {
+			t.Fatalf("expected unknown/single_file_rego_deny_removed_or_narrowed for Rego dir with unchanged submodule, got %+v", regoDropDirSub)
+		}
+
+		mustGit("checkout", "unchanged-sub-rego-dir-base")
+		mustGit("checkout", "-b", "unchanged-sub-rego-dir-narrow-only")
+		write("rego_guard/guard.rego", "package guard_dir\nimport rego.v1\ndefault allow := false\nallow if {\n  input.role == \"eng\"\n  input.mfa == true\n}\ndeny if {\n  input.user == \"root\"\n}\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "narrow rego allow in dir with unchanged submodule")
+		regoNarrowDirSub := EvaluateGitRange(context.Background(), RangeOptions{
+			RepoRoot: dir, RelPath: "rego_guard", Format: FormatRego, BaseSHA: "unchanged-sub-rego-dir-base", HeadSHA: "unchanged-sub-rego-dir-narrow-only",
+		})
+		if regoNarrowDirSub.Outcome != model.OutcomeProven {
+			t.Fatalf("expected proven for pure Rego directory narrowing with unchanged submodule, got %+v", regoNarrowDirSub)
 		}
 	})
 
@@ -1991,6 +2044,33 @@ func TestPolicyDiffHeaderAgreementDirectoryScopeAndShadowing(t *testing.T) {
 		})
 		if overCapRes.Outcome != model.OutcomeUnknown || overCapRes.ReasonCode != model.ReasonIncompleteInputs || !slices.Contains(overCapRes.Unsupported, "rego_incomplete_package_scope") {
 			t.Fatalf("expected unknown/rego_incomplete_package_scope at 513 siblings, got %+v", overCapRes)
+		}
+	})
+
+	t.Run("rejects_subdirectory_repo_root", func(t *testing.T) {
+		t.Parallel()
+		dir, mustGit, write := initRepo(t)
+		write("policies/x.rego", "package authz\nimport rego.v1\ndefault allow := false\nallow if {\n  input.role == \"eng\"\n}\n")
+		write("services/a/policies/x.rego", "package authz\nimport rego.v1\ndefault allow := false\nallow if {\n  input.role == \"eng\"\n}\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "base root and subdir policies")
+
+		mustGit("checkout", "-b", "subdir-widens-root-narrows")
+		// Root policy narrows safely while subdir policy widens access.
+		write("policies/x.rego", "package authz\nimport rego.v1\ndefault allow := false\nallow if {\n  input.role == \"eng\"\n  input.mfa == true\n}\n")
+		write("services/a/policies/x.rego", "package authz\nimport rego.v1\ndefault allow := false\nallow if {\n  input.role == \"eng\"\n}\nallow if {\n  input.role == \"guest\"\n}\n")
+		mustGit("add", ".")
+		mustGit("commit", "-m", "narrow root policy and widen subdir policy")
+
+		res := EvaluateGitRange(context.Background(), RangeOptions{
+			RepoRoot: filepath.Join(dir, "services", "a"),
+			RelPath:  "policies/x.rego",
+			Format:   FormatRego,
+			BaseSHA:  "main",
+			HeadSHA:  "subdir-widens-root-narrows",
+		})
+		if !res.IOError || res.Outcome != model.OutcomeFailed || res.ReasonCode != model.ReasonIncompleteInputs || !strings.Contains(res.Error, "subdirectory") {
+			t.Fatalf("expected IOError/failed/incomplete_inputs mentioning subdirectory for subdirectory RepoRoot, got %+v", res)
 		}
 	})
 }

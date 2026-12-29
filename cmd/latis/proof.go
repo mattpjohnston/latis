@@ -268,8 +268,11 @@ func runProofLRAT(ctx context.Context, args []string) (int, error) {
 var errProofBlobTooLarge = errors.New("committed proof blob exceeds max size")
 
 func readProofGitBlob(ctx context.Context, repoRoot, ref, relPath string, maxBytes int64, label string) ([]byte, bool, error) {
+	if err := gitutil.VerifyRepoRoot(ctx, repoRoot); err != nil {
+		return nil, false, err
+	}
 	norm := filepath.ToSlash(relPath)
-	cmd := gitutil.Command(ctx, repoRoot, "ls-tree", "-z", ref, "--", norm)
+	cmd := gitutil.Command(ctx, repoRoot, "ls-tree", "--full-tree", "-z", ref, "--", norm)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

@@ -1185,3 +1185,118 @@ func TestHardLinkedLockFilesRejected(t *testing.T) {
 		t.Fatalf("expected hard-linked lock rejection, got %v", err)
 	}
 }
+
+func TestGateSkippedUpsertPersistsRepoUsageToSharedCheckpoint(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name        string
+		concurrency int
+	}{
+		{name: "sequential", concurrency: 1},
+		{name: "concurrent", concurrency: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			stateDir := filepath.Join(root, "state")
+			repo := initGitRepo(t, filepath.Join(root, "svc-gate-sync"), map[string]string{
+				"nginx/site.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+			})
+			now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+
+			const gateKey = "svc-gate-sync/install-gate"
+			ckpt := fleet.NewCheckpoint("gate-usage-sync", string(policy.ProfileNSAHybrid2026), stateDir, fleet.Budget{}, now)
+			ckpt.Repos["svc-gate-sync"] = fleet.RepoCheckpoint{
+				RepoID:     "svc-gate-sync",
+				RepoPath:   repo,
+				BaseBranch: "main",
+				Policy:     string(policy.ProfileNSAHybrid2026),
+				Pack:       model.PackPQC,
+				Status:     fleet.RepoPending,
+				UpdatedAt:  now.Format(time.RFC3339),
+			}
+			ckpt.PRs[gateKey] = fleet.TrackedPR{
+				Key:        gateKey,
+				RepoID:     "svc-gate-sync",
+				RepoPath:   repo,
+				Policy:     string(policy.ProfileNSAHybrid2026),
+				Pack:       model.PackPQC,
+				StepID:     "install-gate",
+				Wave:       0,
+				Branch:     "pqc/ci-gate",
+				BaseBranch: "release",
+				CommitSHA:  strings.Repeat("a", 40),
+				PRURL:      "https://github.com/org/repo/pull/99",
+				Status:     fleet.PRStatusOpened,
+				UpdatedAt:  now.Format(time.RFC3339),
+			}
+			if err := ckpt.Save(stateDir); err != nil {
+				t.Fatalf("seed checkpoint: %v", err)
+			}
+
+			var midDisk *fleet.Checkpoint
+			runner := funcRunner{
+				name: "gate-sync-runner",
+				fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+					loaded, loadErr := fleet.LoadCheckpoint(stateDir)
+					if loadErr != nil {
+						return migrate.AgentResponse{}, loadErr
+					}
+					midDisk = loaded
+					target := filepath.Join(req.RepoRoot, "nginx", "site.conf")
+					fixed := "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n"
+					if err := os.WriteFile(target, []byte(fixed), 0o600); err != nil {
+						return migrate.AgentResponse{}, err
+					}
+					return migrate.AgentResponse{Output: "fixed nginx config"}, nil
+				},
+			}
+
+			rep, err := fleet.Run(t.Context(), fleet.Options{
+				RepoPaths:   []string{repo},
+				StateDir:    stateDir,
+				Migrate:     true,
+				Resume:      true,
+				InstallGate: true,
+				OpenPRs:     false,
+				Concurrency: tc.concurrency,
+				MaxRetries:  1,
+				Runner:      runner,
+				Now:         clockAt(now),
+			})
+			if err != nil {
+				t.Fatalf("fleet.Run: %v", err)
+			}
+			if rep.HasFailures() {
+				t.Fatalf("unexpected fleet failures: %+v", rep.Repos)
+			}
+			if midDisk == nil {
+				t.Fatal("expected runner to capture mid-run checkpoint on disk")
+			}
+			if midDisk.Usage.ReposMigrated != 1 {
+				t.Fatalf("expected ReposMigrated=1 persisted after skipped gate upsert, got %+v", midDisk.Usage)
+			}
+			midGate, ok := midDisk.PRs[gateKey]
+			if !ok || midGate.BaseBranch != "release" || midGate.Status != fleet.PRStatusOpened || midGate.PRURL != "https://github.com/org/repo/pull/99" {
+				t.Fatalf("expected conflicting gate receipt preserved mid-run, got %+v", midGate)
+			}
+			midLease, hasLease := midDisk.Leases["svc-gate-sync/repo"]
+			if !hasLease || midLease.ReservedRepos != 0 {
+				t.Fatalf("expected active internal lease with ReservedRepos=0 mid-run, got present=%v lease=%+v", hasLease, midLease)
+			}
+
+			final, loadErr := fleet.LoadCheckpoint(stateDir)
+			if loadErr != nil {
+				t.Fatal(loadErr)
+			}
+			if final.Usage.ReposMigrated != 1 || final.Usage.StepsExecuted != 1 {
+				t.Fatalf("expected exact final usage (repos=1 steps=1), got %+v", final.Usage)
+			}
+			finalGate, ok := final.PRs[gateKey]
+			if !ok || finalGate.BaseBranch != "release" || finalGate.Status != fleet.PRStatusOpened || finalGate.PRURL != "https://github.com/org/repo/pull/99" {
+				t.Fatalf("expected conflicting gate receipt preserved after completion, got %+v", finalGate)
+			}
+		})
+	}
+}

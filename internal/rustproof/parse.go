@@ -1378,9 +1378,11 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 			}
 		}
 
-		// Skip `macro_rules! name { ... }` / `( ... );` / `[ ... ];` definitions at item or
-		// statement boundaries, and reject definitions shadowing `verus`, `assert`, `assert_eq`, or `assert_ne`.
-		if stmtStart && t.kind == rtIdent && t.text == "macro_rules" &&
+		// Skip `macro_rules! name { ... }` / `( ... );` / `[ ... ];` definitions (including
+		// non-statement positions inside wrapper macros), reject definitions shadowing `verus`,
+		// `assert`, `assert_eq`, or `assert_ne`, and reject metavariable item/alias synthesis.
+		if (i == 0 || toks[i-1].kind != rtPunct || (toks[i-1].text != "." && toks[i-1].text != "::")) &&
+			t.kind == rtIdent && t.text == "macro_rules" &&
 			i+3 < len(toks) && toks[i+1].kind == rtPunct && toks[i+1].text == "!" &&
 			toks[i+2].kind == rtIdent &&
 			toks[i+3].kind == rtPunct && (toks[i+3].text == "{" || toks[i+3].text == "(" || toks[i+3].text == "[") {
@@ -1391,6 +1393,7 @@ func extractRustProofItems(relPath string, toks []rustTok, macroDepth int) Parse
 			}
 			if closeIdx, ok := matchDelim(toks, i+3, toks[i+3].text, closingFor(toks[i+3].text)); ok {
 				scanMacroTrustHolesOnly(relPath, "macro_rules! "+macroName, toks[i+4:closeIdx], macroDepth, recordHole)
+				scanMacroRulesMetavarSynthesis(macroName, toks[i+4:closeIdx], recordHole)
 				clearPending()
 				i = closeIdx + 1
 				if toks[i-1].text != "}" && i < len(toks) && toks[i].kind == rtPunct && toks[i].text == ";" {
@@ -2193,6 +2196,300 @@ func scanMacroTrustHolesOnly(relPath, macroName string, body []rustTok, macroDep
 	sub := extractRustProofItems(relPath, body, macroDepth+1)
 	for _, h := range sub.TrustHoles {
 		recordHole(h.Line, h.Mode, h.Kind, h.Token, h.Detail)
+	}
+}
+
+func isMacroDollar(tok rustTok) bool {
+	return tok.kind == rtPunct && tok.text == "$"
+}
+
+func isMacroPathPrefixed(toks []rustTok, idx int) bool {
+	return idx > 0 && toks[idx-1].kind == rtPunct && (toks[idx-1].text == "." || toks[idx-1].text == "::")
+}
+
+func macroItemPrefixCloses(toks []rustTok) []bool {
+	closes := make([]bool, len(toks))
+	var bracketStack []bool
+	var parenStack []bool
+	for i, t := range toks {
+		if t.kind != rtPunct {
+			continue
+		}
+		switch t.text {
+		case "[":
+			isAttr := (i > 0 && toks[i-1].kind == rtPunct && toks[i-1].text == "#") ||
+				(i > 1 && toks[i-1].kind == rtPunct && toks[i-1].text == "!" && toks[i-2].kind == rtPunct && toks[i-2].text == "#")
+			bracketStack = append(bracketStack, isAttr)
+		case "]":
+			if len(bracketStack) > 0 {
+				closes[i] = bracketStack[len(bracketStack)-1]
+				bracketStack = bracketStack[:len(bracketStack)-1]
+			}
+		case "(":
+			isPub := i > 0 && toks[i-1].kind == rtIdent && toks[i-1].text == "pub"
+			parenStack = append(parenStack, isPub)
+		case ")":
+			if len(parenStack) > 0 {
+				closes[i] = parenStack[len(parenStack)-1]
+				parenStack = parenStack[:len(parenStack)-1]
+			}
+		}
+	}
+	return closes
+}
+
+func isMacroItemStart(toks []rustTok, idx int, prefixCloses []bool) bool {
+	if idx == 0 {
+		return true
+	}
+	prev := toks[idx-1]
+	if prev.kind == rtPunct {
+		switch prev.text {
+		case ";", "{":
+			return true
+		case "]", ")":
+			return idx-1 < len(prefixCloses) && prefixCloses[idx-1]
+		}
+		// `}` is excluded because separating expression blocks from item blocks without a full Rust grammar
+		// causes false positives; Rules 1, 2, 4, 5, and 6 still match unconditionally after `}`, and runtime
+		// verus --no-cheating / cargo kani remain enforced.
+		return false
+	}
+	return prev.kind == rtIdent && (prev.text == "pub" || prev.text == "unsafe")
+}
+
+func parseMacroMatcherVarKinds(matcher []rustTok) map[string]string {
+	varKinds := make(map[string]string)
+	for i := 0; i+3 < len(matcher); i++ {
+		if !isMacroDollar(matcher[i]) || matcher[i+1].kind != rtIdent ||
+			matcher[i+2].kind != rtPunct || matcher[i+2].text != ":" ||
+			matcher[i+3].kind != rtIdent {
+			continue
+		}
+		name := matcher[i+1].text
+		frag := matcher[i+3].text
+		if prev, exists := varKinds[name]; exists {
+			if prev == "ident" || prev == "tt" {
+				continue
+			}
+		}
+		varKinds[name] = frag
+	}
+	return varKinds
+}
+
+func canBeMacroKeywordOrIdent(varKinds map[string]string, name string) bool {
+	frag, ok := varKinds[name]
+	if !ok {
+		return true
+	}
+	return frag == "ident" || frag == "tt"
+}
+
+func canBeMacroIdentOnly(varKinds map[string]string, name string) bool {
+	frag, ok := varKinds[name]
+	if !ok {
+		return true
+	}
+	return frag == "ident"
+}
+
+func scanMacroRulesMetavarSynthesis(macroName string, body []rustTok, recordHole func(line int, mode Mode, kind, token, detail string)) {
+	for i := 0; i < len(body); {
+		t := body[i]
+		if t.kind == rtPunct && (t.text == "(" || t.text == "[" || t.text == "{") {
+			if matchClose, ok := matchDelim(body, i, t.text, closingFor(t.text)); ok {
+				if matchClose+2 < len(body) && body[matchClose+1].kind == rtPunct && body[matchClose+1].text == "=>" &&
+					body[matchClose+2].kind == rtPunct && (body[matchClose+2].text == "(" || body[matchClose+2].text == "[" || body[matchClose+2].text == "{") {
+					openT := body[matchClose+2].text
+					if transClose, ok2 := matchDelim(body, matchClose+2, openT, closingFor(openT)); ok2 {
+						varKinds := parseMacroMatcherVarKinds(body[i+1 : matchClose])
+						scanMacroTranscriberMetavars(macroName, body[matchClose+3:transClose], varKinds, recordHole)
+						i = transClose + 1
+						if i < len(body) && body[i].kind == rtPunct && body[i].text == ";" {
+							i++
+						}
+						continue
+					}
+				}
+			}
+		}
+		// Malformed arm fallback: inspect everything after the next `=>` token.
+		arrowIdx := -1
+		for j := i; j < len(body); j++ {
+			if body[j].kind == rtPunct && body[j].text == "=>" {
+				arrowIdx = j
+				break
+			}
+		}
+		if arrowIdx < 0 {
+			return
+		}
+		scanMacroTranscriberMetavars(macroName, body[arrowIdx+1:], nil, recordHole)
+		return
+	}
+}
+
+func scanMacroTranscriberMetavars(macroName string, body []rustTok, varKinds map[string]string, recordHole func(line int, mode Mode, kind, token, detail string)) {
+	seen := make(map[string]bool)
+	recordOnce := func(line int, mode Mode, kind, tok, detail string) {
+		key := fmt.Sprintf("%d:%s:%s", line, kind, tok)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		recordHole(line, mode, kind, tok, detail)
+	}
+	prefixCloses := macroItemPrefixCloses(body)
+	var parenIsRep []bool
+	for i := 0; i < len(body); i++ {
+		t := body[i]
+		if t.kind == rtPunct && t.text == "(" {
+			parenIsRep = append(parenIsRep, i > 0 && isMacroDollar(body[i-1]))
+			continue
+		}
+		if t.kind == rtPunct && t.text == ")" {
+			isRepClose := false
+			if len(parenIsRep) > 0 {
+				isRepClose = parenIsRep[len(parenIsRep)-1]
+				parenIsRep = parenIsRep[:len(parenIsRep)-1]
+			}
+			// Rule 2b: repetition closing `)*`/`)+`/`)+` followed by kani|kanitool and `{` or `;`.
+			if isRepClose && i+3 < len(body) &&
+				body[i+1].kind == rtPunct && (body[i+1].text == "*" || body[i+1].text == "+" || body[i+1].text == "?") &&
+				body[i+2].kind == rtIdent && (body[i+2].text == "kani" || body[i+2].text == "kanitool") &&
+				body[i+3].kind == rtPunct && (body[i+3].text == "{" || body[i+3].text == ";") {
+				recordOnce(body[i+2].line, ModeVerus, "verus_kani_alias", ")$ "+body[i+2].text,
+					fmt.Sprintf("macro_rules! %s synthesizes %s module via metavariable", macroName, body[i+2].text))
+			}
+			continue
+		}
+
+		// Rule 1: `mod $...` (e.g. `mod $n { ... }`, `mod $n;`, `mod $(...)*`).
+		if !isMacroPathPrefixed(body, i) && t.kind == rtIdent && t.text == "mod" &&
+			i+1 < len(body) && isMacroDollar(body[i+1]) {
+			tok := "mod $"
+			if i+2 < len(body) && body[i+2].kind == rtIdent {
+				tok = "mod $" + body[i+2].text
+			}
+			recordOnce(t.line, "", "macro_metavar_item", tok,
+				fmt.Sprintf("macro_rules! %s synthesizes module declaration via metavariable", macroName))
+			continue
+		}
+
+		// Rule 2a: `$kw kani|kanitool { ... }` or `;` where kw != crate and kw can match ident/tt.
+		if isMacroDollar(t) && i+3 < len(body) &&
+			body[i+1].kind == rtIdent && body[i+1].text != "crate" &&
+			canBeMacroKeywordOrIdent(varKinds, body[i+1].text) &&
+			body[i+2].kind == rtIdent && (body[i+2].text == "kani" || body[i+2].text == "kanitool") &&
+			body[i+3].kind == rtPunct && (body[i+3].text == "{" || body[i+3].text == ";") {
+			recordOnce(body[i+2].line, ModeVerus, "verus_kani_alias", "$"+body[i+1].text+" "+body[i+2].text,
+				fmt.Sprintf("macro_rules! %s synthesizes %s module via metavariable", macroName, body[i+2].text))
+			continue
+		}
+
+		// Rule 3: two adjacent non-crate metavariables `$id1 $id2` followed by `{` or `;` at an unambiguous item boundary.
+		if isMacroDollar(t) && i+4 < len(body) &&
+			body[i+1].kind == rtIdent && body[i+1].text != "crate" &&
+			isMacroDollar(body[i+2]) &&
+			body[i+3].kind == rtIdent && body[i+3].text != "crate" &&
+			body[i+4].kind == rtPunct && (body[i+4].text == "{" || body[i+4].text == ";") &&
+			isMacroItemStart(body, i, prefixCloses) {
+			matched := false
+			if body[i+4].text == "{" {
+				matched = canBeMacroKeywordOrIdent(varKinds, body[i+1].text) && canBeMacroKeywordOrIdent(varKinds, body[i+3].text)
+			} else {
+				matched = canBeMacroIdentOnly(varKinds, body[i+1].text) && canBeMacroIdentOnly(varKinds, body[i+3].text)
+			}
+			if matched {
+				recordOnce(t.line, "", "macro_metavar_item", "$"+body[i+1].text+" $"+body[i+3].text,
+					fmt.Sprintf("macro_rules! %s synthesizes item declaration via adjacent metavariables", macroName))
+				continue
+			}
+		}
+
+		// Rule 4: `extern crate` with metavariable crate name or alias up to `;`.
+		if !isMacroPathPrefixed(body, i) && t.kind == rtIdent && t.text == "extern" &&
+			i+1 < len(body) && body[i+1].kind == rtIdent && body[i+1].text == "crate" {
+			semiIdx, hasSemi := findTopLevelSemi(body, i+2)
+			end := semiIdx
+			if !hasSemi {
+				end = len(body)
+			}
+			if i+2 < end && isMacroDollar(body[i+2]) {
+				recordOnce(t.line, "", "macro_metavar_item", "extern crate $",
+					fmt.Sprintf("macro_rules! %s synthesizes extern crate via metavariable", macroName))
+			}
+			for j := i + 2; j < end; j++ {
+				if body[j].kind == rtIdent && body[j].text == "as" && j+1 < end && isMacroDollar(body[j+1]) {
+					recordOnce(body[j].line, "", "macro_metavar_item", "extern crate as $",
+						fmt.Sprintf("macro_rules! %s synthesizes extern crate alias via metavariable", macroName))
+				}
+			}
+			if hasSemi {
+				i = end
+			} else {
+				i = end - 1
+			}
+			continue
+		}
+
+		// Rule 5: `use` tree metavariable synthesis (skips precise-capture `use<...>` bounds;
+		// allows `$crate::...` and `foo::$name` followed by `::`, `;`, `,`, or `}`).
+		if !isMacroPathPrefixed(body, i) && t.kind == rtIdent && t.text == "use" &&
+			(i+1 >= len(body) || body[i+1].kind != rtPunct || body[i+1].text != "<") {
+			semiIdx, hasSemi := findTopLevelSemi(body, i+1)
+			end := semiIdx
+			if !hasSemi {
+				end = len(body)
+			}
+			for j := i + 1; j < end; j++ {
+				if body[j].kind == rtIdent && body[j].text == "as" && j+1 < end && isMacroDollar(body[j+1]) {
+					recordOnce(body[j].line, "", "macro_metavar_item", "use as $",
+						fmt.Sprintf("macro_rules! %s synthesizes use alias via metavariable", macroName))
+					continue
+				}
+				if !isMacroDollar(body[j]) {
+					continue
+				}
+				if j+1 < end && body[j+1].kind == rtPunct && body[j+1].text == "(" {
+					recordOnce(body[j].line, "", "macro_metavar_item", "use $(",
+						fmt.Sprintf("macro_rules! %s synthesizes use tree via repetition", macroName))
+					continue
+				}
+				if j+1 < end && body[j+1].kind == rtIdent {
+					if body[j+1].text == "crate" {
+						continue
+					}
+					nextIdx := j + 2
+					if nextIdx == end && hasSemi {
+						continue
+					}
+					if nextIdx < end && body[nextIdx].kind == rtPunct {
+						nt := body[nextIdx].text
+						if nt == "::" || nt == ";" || nt == "," || nt == "}" {
+							continue
+						}
+					}
+					recordOnce(body[j].line, "", "macro_metavar_item", "use $"+body[j+1].text,
+						fmt.Sprintf("macro_rules! %s synthesizes use tree via metavariable", macroName))
+				}
+			}
+			if hasSemi {
+				i = end
+			} else {
+				i = end - 1
+			}
+			continue
+		}
+
+		// Rule 6: `macro_rules! $...`.
+		if !isMacroPathPrefixed(body, i) && t.kind == rtIdent && t.text == "macro_rules" &&
+			i+2 < len(body) && body[i+1].kind == rtPunct && body[i+1].text == "!" &&
+			isMacroDollar(body[i+2]) {
+			recordOnce(t.line, "", "macro_metavar_item", "macro_rules! $",
+				fmt.Sprintf("macro_rules! %s synthesizes macro_rules! definition via metavariable", macroName))
+		}
 	}
 }
 

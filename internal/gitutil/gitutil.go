@@ -111,6 +111,7 @@ func WorkingTreeDirty(ctx context.Context, dir string, excludeRelPaths ...string
 }
 
 // ShowFile reads raw blob bytes at ref:relPath from repoRoot via git show.
+// relPath is resolved relative to the repository root, and repoRoot must be a git repository root.
 func ShowFile(ctx context.Context, repoRoot, ref, relPath string) ([]byte, bool) {
 	cmd := Command(ctx, repoRoot, "show", ref+":"+filepath.ToSlash(relPath))
 	var stdout bytes.Buffer
@@ -123,6 +124,7 @@ func ShowFile(ctx context.Context, repoRoot, ref, relPath string) ([]byte, bool)
 
 // ShowFileBounded streams raw blob bytes at ref:relPath from repoRoot via git show,
 // aborting immediately if output exceeds maxBytes so unbounded blobs are never buffered.
+// relPath is resolved relative to the repository root, and repoRoot must be a git repository root.
 func ShowFileBounded(ctx context.Context, repoRoot, ref, relPath string, maxBytes int64) ([]byte, error) {
 	if maxBytes < 0 {
 		return nil, errors.New("maxBytes must be non-negative")
@@ -271,11 +273,76 @@ func NewSSHTree(ctx context.Context, repoRoot, treeRef string) *SSHTree {
 	}
 }
 
+// VerifyRepoRoot verifies that dir is an existing directory equal to either a git
+// worktree top-level directory or a bare git repository root. Worktree subdirectories,
+// bare repository subdirectories, .git metadata directories, and non-git directories fail closed.
+// The supplied dir path is preserved verbatim so legitimate trailing/leading whitespace in
+// directory names is not altered between validation and subsequent git invocations.
+func VerifyRepoRoot(ctx context.Context, dir string) error {
+	if dir == "" {
+		return errors.New("repository path is empty")
+	}
+	info, statErr := os.Stat(dir)
+	if statErr != nil || !info.IsDir() {
+		return fmt.Errorf("repository path %q is unavailable", dir)
+	}
+	cmd := Command(ctx, dir, "rev-parse", "--is-bare-repository", "--is-inside-work-tree", "--show-prefix", "--git-dir")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		detail := strings.TrimSpace(stderr.String())
+		if detail != "" {
+			return fmt.Errorf("repository path %q is not a git repository: %w (%s)", dir, err, detail)
+		}
+		return fmt.Errorf("repository path %q is not a git repository: %w", dir, err)
+	}
+	normOut := strings.ReplaceAll(stdout.String(), "\r\n", "\n")
+	normOut = strings.TrimSuffix(normOut, "\n")
+	lines := strings.Split(normOut, "\n")
+	if len(lines) != 4 {
+		return fmt.Errorf("repository path %q returned unexpected git rev-parse output (%d lines)", dir, len(lines))
+	}
+	isBare, isInsideWT, prefix, gitDir := lines[0], lines[1], lines[2], lines[3]
+	switch {
+	case isInsideWT == "true":
+		if prefix != "" {
+			return fmt.Errorf("repository path %q is a subdirectory (%q) of a git worktree; pass the repository root", dir, prefix)
+		}
+		return nil
+	case isBare == "true":
+		absGitDir := gitDir
+		if !filepath.IsAbs(absGitDir) {
+			absGitDir = filepath.Join(dir, absGitDir)
+		}
+		realDir, pErr := filepath.EvalSymlinks(dir)
+		if pErr != nil {
+			realDir, _ = filepath.Abs(dir)
+		}
+		realGitDir, gErr := filepath.EvalSymlinks(absGitDir)
+		if gErr != nil {
+			realGitDir, _ = filepath.Abs(absGitDir)
+		}
+		if realDir != realGitDir {
+			return fmt.Errorf("repository path %q is a subdirectory of bare git repository %q; pass the repository root", dir, absGitDir)
+		}
+		return nil
+	default:
+		return fmt.Errorf("repository path %q is inside a .git metadata directory; pass the repository root", dir)
+	}
+}
+
 func (g *SSHTree) load() error {
 	if g.loaded {
 		return nil
 	}
-	cmd := Command(g.ctx, g.repoRoot, "ls-tree", "-r", "-z", g.treeRef)
+	if err := VerifyRepoRoot(g.ctx, g.repoRoot); err != nil {
+		return fmt.Errorf("%w: %w", ErrTreeIO, err)
+	}
+	cmd := Command(g.ctx, g.repoRoot, "ls-tree", "-r", "--full-tree", "-z", g.treeRef)
 	out, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("%w: git ls-tree %s: %w", ErrTreeIO, ShortSHA(g.treeRef), err)
