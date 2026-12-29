@@ -3,6 +3,7 @@ package migrate
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +27,9 @@ type ReceiptVerifyOptions struct {
 	ReceiptPath          string
 	RepoRoot             string
 	RequiredManifestPath string
+	PublicKeyPath        string
+	PublicKeyRoot        *os.Root // If set, PublicKeyPath is resolved entirely inside this root.
+	RequireSignature     bool
 	Replay               bool
 	AllowExec            bool
 	Now                  func() time.Time
@@ -215,7 +219,8 @@ func isEnvironmentalEvidenceMethod(m model.EvidenceMethod) bool {
 	}
 }
 
-func readBoundedRegularFile(rawPath string, maxBytes int64) ([]byte, error) {
+// ReadBoundedRegularFile reads a regular file without following a final symlink outside its parent.
+func ReadBoundedRegularFile(rawPath string, maxBytes int64) ([]byte, error) {
 	if strings.TrimSpace(rawPath) == "" || strings.ContainsRune(rawPath, 0) {
 		return nil, errors.New("file path must not be empty or contain NUL bytes")
 	}
@@ -235,7 +240,7 @@ func readBoundedRegularFile(rawPath string, maxBytes int64) ([]byte, error) {
 }
 
 func loadRequiredManifestFile(path string) (*receipt.RequiredManifest, string, error) {
-	data, err := readBoundedRegularFile(path, receipt.MaxManifestBytes)
+	data, err := ReadBoundedRegularFile(path, receipt.MaxManifestBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, "", fmt.Errorf("read required manifest %s: %w", path, os.ErrNotExist)
@@ -683,6 +688,9 @@ func WriteReceiptAtomic(destPath string, r *receipt.Receipt) error {
 		return fmt.Errorf("marshal receipt: %w", err)
 	}
 	data = append(data, '\n')
+	if len(data) > receipt.MaxReceiptBytes {
+		return fmt.Errorf("receipt exceeds maximum size of %d bytes", receipt.MaxReceiptBytes)
+	}
 
 	tmp, err := os.CreateTemp(parent, ".latis-receipt-*.tmp")
 	if err != nil {
@@ -1224,8 +1232,8 @@ func worstScopeStatus(a, b receipt.ScopeStatus) receipt.ScopeStatus {
 }
 
 // VerifyReceipt validates a receipt's canonical integrity, optional git commit/tree binding,
-// base-ref anti-drift invariants, scope completeness, and optional independent replay.
-// Go errors are returned only for invalid options, manifest-loading failures, or local I/O errors;
+// base-ref anti-drift invariants, scope completeness, signatures, and optional independent replay.
+// Go errors are returned only for invalid options, configuration failures, or local I/O errors;
 // invalid or unaccepted receipts are returned as structured VerifyResult values with nil error.
 func VerifyReceipt(ctx context.Context, opts ReceiptVerifyOptions) (*receipt.VerifyResult, error) {
 	if strings.TrimSpace(opts.ReceiptPath) == "" {
@@ -1240,6 +1248,9 @@ func VerifyReceipt(ctx context.Context, opts ReceiptVerifyOptions) (*receipt.Ver
 	if opts.RequiredManifestPath != "" && strings.TrimSpace(opts.RequiredManifestPath) == "" {
 		return nil, errors.New("required manifest path must not be whitespace-only")
 	}
+	if opts.PublicKeyPath != "" && strings.TrimSpace(opts.PublicKeyPath) == "" {
+		return nil, errors.New("public key path must not be whitespace-only")
+	}
 
 	var explicitManifest *receipt.RequiredManifest
 	var explicitManifestDigest string
@@ -1251,7 +1262,20 @@ func VerifyReceipt(ctx context.Context, opts ReceiptVerifyOptions) (*receipt.Ver
 		}
 	}
 
-	raw, readErr := readBoundedRegularFile(opts.ReceiptPath, receipt.MaxReceiptBytes)
+	var trusted map[string]ed25519.PublicKey
+	if opts.PublicKeyPath != "" {
+		var keyErr error
+		if opts.PublicKeyRoot != nil {
+			trusted, keyErr = receipt.LoadTrustedPublicKeysInRoot(opts.PublicKeyRoot, opts.PublicKeyPath)
+		} else {
+			trusted, keyErr = receipt.LoadTrustedPublicKeys(opts.PublicKeyPath)
+		}
+		if keyErr != nil {
+			return nil, fmt.Errorf("load trusted public keys: %w", keyErr)
+		}
+	}
+
+	raw, readErr := ReadBoundedRegularFile(opts.ReceiptPath, receipt.MaxReceiptBytes)
 	if readErr != nil {
 		if errors.Is(readErr, os.ErrNotExist) {
 			return nil, fmt.Errorf("read receipt %s: %w", opts.ReceiptPath, os.ErrNotExist)
@@ -1272,12 +1296,17 @@ func VerifyReceipt(ctx context.Context, opts ReceiptVerifyOptions) (*receipt.Ver
 
 	integrityStatus, integrityReasons := receipt.VerifyIntegrity(r)
 	reasons := slices.Clone(integrityReasons)
+	producer := receipt.ProducerNotEstablished
+	if integrityStatus == receipt.IntegrityValid {
+		var signatureReasons []string
+		producer, signatureReasons = receipt.VerifySignature(r, trusted)
+		reasons = append(reasons, signatureReasons...)
+	}
 
 	gitBinding := receipt.GitBindingNotChecked
 	replayStatus := receipt.ReplayNotPerformed
 	detReplayMatched := false
 	var scopeStatus receipt.ScopeStatus
-	producer := receipt.ProducerNotEstablished
 	var baseManifest *receipt.RequiredManifest
 	var baseManifestDigest string
 	var specDrift []receipt.SpecDriftViolation
@@ -1395,6 +1424,7 @@ func VerifyReceipt(ctx context.Context, opts ReceiptVerifyOptions) (*receipt.Ver
 		DeterministicReplayMatched: detReplayMatched,
 		ScopeCompleteness:          scopeStatus,
 		TrustedProducer:            producer,
+		RequireSignature:           opts.RequireSignature,
 		AllowEnvironmentalSkip:     allowEnvSkip,
 		CurrentHeadSHA:             currentHeadSHA,
 		SkippedChecks:              skippedChecks,

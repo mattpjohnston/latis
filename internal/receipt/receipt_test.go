@@ -1453,6 +1453,7 @@ func TestEvaluateAcceptance(t *testing.T) {
 				adjust: func(in *receipt.AcceptanceInput) {
 					in.Replay = receipt.ReplayNotPerformed
 					in.DeterministicReplayMatched = false
+					in.Receipt.Signature = &receipt.SignatureEntry{}
 					in.TrustedProducer = receipt.ProducerVerified
 				},
 			},
@@ -1565,6 +1566,27 @@ func TestEvaluateAcceptance(t *testing.T) {
 				adjust: func(in *receipt.AcceptanceInput) { in.GitBinding = receipt.GitBindingInvalid },
 			},
 			{
+				name: "trusted_producer_without_git_binding",
+				adjust: func(in *receipt.AcceptanceInput) {
+					in.Receipt.Signature = &receipt.SignatureEntry{}
+					in.TrustedProducer = receipt.ProducerVerified
+					in.GitBinding = receipt.GitBindingNotChecked
+					in.Replay = receipt.ReplayNotPerformed
+				},
+			},
+			{
+				name: "matched_replay_with_rejected_signature",
+				adjust: func(in *receipt.AcceptanceInput) {
+					in.Receipt.Signature = &receipt.SignatureEntry{}
+				},
+			},
+			{
+				name: "matched_replay_without_required_signature",
+				adjust: func(in *receipt.AcceptanceInput) {
+					in.RequireSignature = true
+				},
+			},
+			{
 				name:   "scope_narrowed",
 				adjust: func(in *receipt.AcceptanceInput) { in.ScopeCompleteness = receipt.ScopeNarrowed },
 			},
@@ -1607,6 +1629,7 @@ func TestEvaluateAcceptance(t *testing.T) {
 				adjust: func(in *receipt.AcceptanceInput) {
 					in.Replay = receipt.ReplayMismatch
 					in.DeterministicReplayMatched = false
+					in.Receipt.Signature = &receipt.SignatureEntry{}
 					in.TrustedProducer = receipt.ProducerVerified
 				},
 			},

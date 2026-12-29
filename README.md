@@ -110,7 +110,24 @@ Note that `latis diff` evaluates committed git objects for the specified range, 
 
 `latis proof` runs the same proof-certificate and semantic effective-config verifiers directly (`latis proof lrat`, `latis proof lean`, `latis proof sshd-diff`, `latis proof tofu-diff`, `latis proof smt-cert`, `latis proof quint`, `latis proof verus`, `latis proof kani`, `latis proof policy-diff`), exiting `0` when `proven`, `1` when `failed`, `disproven`, `unknown`, or `error`, and `2` on invalid arguments or IO/git errors. `latis proof lrat`, SMT static pre-checks/anti-drift, Lean 4 base-ref theorem-signature anti-drift, Quint base-ref invariant anti-drift + vacuity guards, Verus/Kani base-ref anti-drift + static trust-hole/vacuity guards, rendered JSON `latis proof tofu-diff`, and `latis proof policy-diff` execute in pure Go; external `carcara`/`ethos` SMT checkers, Lean 4 `lake` builds, `quint` model checking, `verus` and `cargo-kani`/`kani` verification, `sshd -T` rendering, and binary `.tfplan` rendering via `tofu` are optional external tools that fail closed as `unknown` (`checker_unavailable`) when absent.
 
-`latis receipt verify <path>` checks canonical `latis-receipt/v1` digest integrity (content-addressed SHA-256 receipts, not cryptographically signed), git commit/tree binding (`--repo <dir>`), specification anti-drift against `formal/obligations.tsv` and any `--required-manifest`, scope completeness, and optional deterministic replay (`--replay`). Unsigned receipts separate `independently_verified`, `observed`, and `asserted` provenance and require deterministic replay (`--repo . --replay`) before `--require-verified` grants change acceptance.
+### Sign and verify a receipt
+
+`latis receipt verify <path>` checks the canonical SHA-256 digest. Add `--repo .` to check the commit, tree, scope, and specification drift against the base revision and any `--required-manifest`. Use `--require-verified` to gate on full change acceptance. Unsigned receipts need `--replay` for acceptance.
+
+Generate a producer key once in a trusted environment. Keep the unencrypted private key outside the repository. Sign only receipts whose contents you can attest to.
+
+```bash
+latis receipt keygen --out-private "$HOME/.latis/producer.key" --out-public "$HOME/.latis/producer.pem"
+latis receipt sign --receipt receipt.json --key "$HOME/.latis/producer.key" --out signed.json
+latis receipt verify signed.json --repo . --public-key "$HOME/.latis/producer.pem" --require-signature --require-verified
+latis receipt map --receipt signed.json --public-key "$HOME/.latis/producer.pem" --framework soc2,dora --json
+```
+
+Omit `--out` to sign in place. On the verifier, supply an independently trusted public PEM file or directory of `.pem` files. A verified producer can replace replay for an otherwise acceptable, Git-bound change. An untrusted or invalid signature and a replay mismatch each fail verification. Use `--require-signature` to reject unsigned receipts too.
+
+`receipt map` evaluates the change in `--repo` (default `.`) and supports passive `--replay` and optional `--audit-state <file>`. Omit `--framework` to include `cnsa-2.0`, `nist-ir-8547`, `soc2`, `iso-27001`, `dora`, and `eu-cra`. A successful report can contain unsatisfied checks. Rule-based checks need verified file and rule pairs from a plan step because selecting `--rules` alone can leave warnings unresolved. Each status describes technical evidence within the evaluated change. It cannot certify an organization or product.
+
+### Passive verification over MCP
 
 `latis mcp` serves newline-delimited JSON-RPC 2.0 over stdin and stdout with `os.OpenRoot` confinement to `--repo`. It exposes seven passive tools (`latis_scan`, `latis_diff`, `latis_plan`, `latis_verify_step`, `latis_probe`, `latis_audit_status`, `latis_receipt_verify`) and no ambient file-write tools. Both command execution and live network probing stay off by default (`--allow-exec=false`, `--allow-probe=false`, passive mode), so passive MCP refuses live `latis_probe` (`discover_only: false`) with `error_code: "network_disabled"`. Pass `--allow-probe=true` (or `--allow-exec=true`, which also authorizes executing repository verify commands) only when live probing is authorized; note that enabling live probing lets callers request `vantage: "internal"` for loopback/RFC 1918 targets, while default `vantage: "external"` blocks loopback/RFC 1918/CGNAT/DNS64 and cloud IMDS/link-local/multicast/unspecified remain unconditionally blocked (`latis_receipt_verify` remains strictly passive in all modes).
 
@@ -199,7 +216,7 @@ Run `./scripts/verify --fast` during iteration or `./scripts/verify` for the ful
 ./scripts/verify
 ```
 
-`./scripts/verify` checks `gofmt`, `go mod verify`, `go mod tidy -diff`, `go vet`, `golangci-lint` (v2.16.0, configured in `.golangci.yml`), `go test -race -count=1 ./...`, Z3 formal proofs (`./scripts/verify-formal`, 53 named obligations; optional locally unless `LATIS_REQUIRE_Z3=1` and required in CI), security-invariant mutation testing (`./scripts/mutate`, 76 mutants), reproducible `CGO_ENABLED=0` static binary SHA-256 verification, `latis verify --loopback`, and `latis scan . --json=false --fail-on-error`. `.github/workflows/ci.yml` runs on pull requests and `workflow_dispatch`, and `.github/workflows/deep-verify.yml` (mutation testing and bounded fuzzing, `./scripts/fuzz`, 19 fuzz targets) runs on demand via `workflow_dispatch`.
+`./scripts/verify` checks `gofmt`, `go mod verify`, `go mod tidy -diff`, `go vet`, `golangci-lint` (v2.16.0, configured in `.golangci.yml`), `go test -race -count=1 ./...`, Z3 formal proofs (`./scripts/verify-formal`, 54 named obligations; optional locally unless `LATIS_REQUIRE_Z3=1` and required in CI), security-invariant mutation testing (`./scripts/mutate`, 81 mutants), reproducible `CGO_ENABLED=0` static binary SHA-256 verification, `latis verify --loopback`, and `latis scan . --json=false --fail-on-error`. `.github/workflows/ci.yml` runs on pull requests and `workflow_dispatch`, and `.github/workflows/deep-verify.yml` (mutation testing and bounded fuzzing, `./scripts/fuzz`, 20 fuzz targets) runs on demand via `workflow_dispatch`.
 
 ### Gate 3
 

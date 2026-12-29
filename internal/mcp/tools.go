@@ -224,7 +224,7 @@ func (s *Server) toolDefinitions() []toolDef {
 		{
 			Name:        "latis_receipt_verify",
 			Annotations: toolAnnotations{ReadOnlyHint: true},
-			Description: "Verify a canonical latis-receipt/v1 verification receipt (integrity, git binding, anti-drift, scope completeness, and optional passive deterministic replay). Strictly passive (never executes repository commands).",
+			Description: "Verify a latis-receipt/v1 receipt for integrity, git binding, anti-drift, scope, and optional signature and deterministic replay. Never executes repository commands.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -232,6 +232,8 @@ func (s *Server) toolDefinitions() []toolDef {
 				"properties": map[string]any{
 					"receipt_path":           map[string]any{"type": "string", "description": "Repo-relative path to a latis-receipt/v1 JSON receipt file."},
 					"required_manifest_path": map[string]any{"type": "string", "description": "Optional repo-relative path to a latis-required-checks/v1 required-checks manifest."},
+					"public_key":             map[string]any{"type": "string", "description": "Repo-relative trusted Ed25519 public key PEM file or directory of PEM keys, selected by the caller."},
+					"require_signature":      boolProperty("Require a verified receipt signature (default false).", false),
 					"replay":                 boolProperty("Independently replay deterministic checks against immutable git objects (default false; passive only).", false),
 					"require_verified":       boolProperty("Require change_accepted=true for satisfied=true (default false still requires valid=true).", false),
 				},
@@ -1092,6 +1094,8 @@ func (s *Server) handleReceiptVerify(ctx context.Context, raw json.RawMessage) (
 	var args struct {
 		ReceiptPath          string `json:"receipt_path"`
 		RequiredManifestPath string `json:"required_manifest_path"`
+		PublicKey            string `json:"public_key"`
+		RequireSignature     bool   `json:"require_signature"`
 		Replay               bool   `json:"replay"`
 		RequireVerified      bool   `json:"require_verified"`
 	}
@@ -1116,10 +1120,29 @@ func (s *Server) handleReceiptVerify(ctx context.Context, raw json.RawMessage) (
 			return nil, pathErr
 		}
 	}
+	var keyRoot *os.Root
+	var keyPath string
+	if args.PublicKey != "" {
+		if strings.TrimSpace(args.PublicKey) == "" {
+			return nil, newToolError(errCodeInvalidArgument, "public_key must not be whitespace-only")
+		}
+		_, keyPath, err = resolveConfinedRepoPath(s.cfg.RepoRoot, args.PublicKey, false)
+		if err != nil {
+			return nil, err
+		}
+		keyRoot, err = os.OpenRoot(s.cfg.RepoRoot)
+		if err != nil {
+			return nil, fmt.Errorf("open confined repo root: %w", err)
+		}
+		defer func() { _ = keyRoot.Close() }()
+	}
 	res, err := migrate.VerifyReceipt(ctx, migrate.ReceiptVerifyOptions{
 		ReceiptPath:          receiptAbs,
 		RepoRoot:             s.cfg.RepoRoot,
 		RequiredManifestPath: manifestAbs,
+		PublicKeyPath:        keyPath,
+		PublicKeyRoot:        keyRoot,
+		RequireSignature:     args.RequireSignature,
 		Replay:               args.Replay,
 		AllowExec:            false,
 	})
@@ -1132,6 +1155,7 @@ func (s *Server) handleReceiptVerify(ctx context.Context, raw json.RawMessage) (
 		res.Integrity == "valid" &&
 		res.GitBinding != "invalid" &&
 		res.Replay != "mismatch" &&
+		!res.SignatureFailed() &&
 		len(res.SpecDrift) == 0
 	out := map[string]any{
 		"receipt_id":         res.ReceiptID,
@@ -1149,6 +1173,9 @@ func (s *Server) handleReceiptVerify(ctx context.Context, raw json.RawMessage) (
 	}
 	if res.StepID != "" {
 		out["step_id"] = res.StepID
+	}
+	if res.SignatureStatus != "" {
+		out["signature_status"] = res.SignatureStatus
 	}
 	if res.Policy != "" {
 		out["policy"] = res.Policy

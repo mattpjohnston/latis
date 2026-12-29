@@ -67,8 +67,19 @@ const (
 	ProducerNotEstablished TrustedProducerStatus = "not_established"
 )
 
+// SignatureStatus describes a supplied signature or an unmet signature requirement.
+type SignatureStatus string
+
+// SignatureStatus values.
+const (
+	SignatureVerified SignatureStatus = "verified"
+	SignatureRejected SignatureStatus = "rejected"
+	SignatureRequired SignatureStatus = "required"
+)
+
 // VerifyResult aggregates all receipt verification dimensions and the final acceptance decision.
 type VerifyResult struct {
+	Receipt           *Receipt              `json:"-"`
 	ReceiptID         string                `json:"receipt_id"`
 	ProvenanceClass   model.ProvenanceClass `json:"provenance_class"`
 	Verdict           model.VerifyVerdict   `json:"verdict"`
@@ -84,6 +95,7 @@ type VerifyResult struct {
 	Replay            ReplayStatus          `json:"replay"`
 	ScopeCompleteness ScopeStatus           `json:"scope_completeness"`
 	TrustedProducer   TrustedProducerStatus `json:"trusted_producer"`
+	SignatureStatus   SignatureStatus       `json:"signature_status,omitempty"`
 	ChangeAccepted    bool                  `json:"change_accepted"`
 	SkippedChecks     []string              `json:"skipped_checks,omitempty"`
 	Obligations       []ObligationSummary   `json:"obligations,omitempty"`
@@ -92,6 +104,12 @@ type VerifyResult struct {
 	Reasons           []string              `json:"reasons,omitempty"`
 	ParseError        string                `json:"parse_error,omitempty"`
 	limitingReason    string
+	verifiedSignature SignatureEntry
+}
+
+// SignatureFailed reports whether receipt verification rejected an invalid or missing signature.
+func (res *VerifyResult) SignatureFailed() bool {
+	return res.SignatureStatus == SignatureRejected || res.SignatureStatus == SignatureRequired
 }
 
 // VerifyIntegrity validates receipt invariants and recomputes ChecksDigest and ReceiptID
@@ -549,6 +567,7 @@ type AcceptanceInput struct {
 	DeterministicReplayMatched bool
 	ScopeCompleteness          ScopeStatus
 	TrustedProducer            TrustedProducerStatus
+	RequireSignature           bool
 	AllowEnvironmentalSkip     bool
 	CurrentHeadSHA             string
 	SkippedChecks              []string
@@ -562,6 +581,7 @@ type AcceptanceInput struct {
 // scope completeness, anti-drift, and independent replay or trusted-producer guards all pass.
 func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 	res := VerifyResult{
+		Receipt:           in.Receipt,
 		CurrentHeadSHA:    in.CurrentHeadSHA,
 		Integrity:         in.Integrity,
 		GitBinding:        in.GitBinding,
@@ -613,6 +633,24 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 
 	if in.Integrity != IntegrityValid {
 		reject(fmt.Sprintf("receipt integrity is %q", in.Integrity))
+	}
+	if in.Receipt.Signature != nil {
+		if in.TrustedProducer == ProducerVerified && in.Integrity == IntegrityValid {
+			res.SignatureStatus = SignatureVerified
+			res.verifiedSignature = *in.Receipt.Signature
+		} else {
+			res.SignatureStatus = SignatureRejected
+			reject("receipt signature could not be verified against a trusted public key")
+		}
+	}
+	if res.SignatureStatus != SignatureVerified {
+		res.TrustedProducer = ProducerNotEstablished
+		if in.RequireSignature {
+			if in.Receipt.Signature == nil {
+				res.SignatureStatus = SignatureRequired
+			}
+			reject("a verified receipt signature is required")
+		}
 	}
 	if in.Receipt.ProvenanceClass != model.ProvenanceIndependentlyVerified {
 		reject(fmt.Sprintf("provenance_class %q is not independently_verified", in.Receipt.ProvenanceClass))
@@ -693,6 +731,8 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 	}
 	if in.GitBinding == GitBindingInvalid {
 		reject("git binding is invalid")
+	} else if res.TrustedProducer == ProducerVerified && in.GitBinding != GitBindingValid {
+		reject("git binding must be verified for a signed receipt to be accepted")
 	}
 	if in.ScopeCompleteness != ScopeComplete {
 		reject(fmt.Sprintf("scope completeness is %q", in.ScopeCompleteness))
@@ -707,7 +747,7 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 
 	replaySatisfied := in.Replay == ReplayMatched ||
 		(!receiptHasSMTCert(in.Receipt) && !receiptHasRustProof(in.Receipt) && !receiptHasPolicyDiff(in.Receipt) && in.Replay == ReplayEnvironmentalSkipped && in.AllowEnvironmentalSkip && in.DeterministicReplayMatched)
-	if !replaySatisfied && in.TrustedProducer != ProducerVerified {
+	if !replaySatisfied && res.TrustedProducer != ProducerVerified {
 		reject("independent replay or verified trusted producer is required for acceptance")
 	}
 
@@ -782,6 +822,9 @@ func RenderVerifyText(res *VerifyResult) string {
 	fmt.Fprintf(&b, "Replay:             %s\n", model.SanitizeDisplayText(string(res.Replay)))
 	fmt.Fprintf(&b, "Scope completeness: %s\n", model.SanitizeDisplayText(string(res.ScopeCompleteness)))
 	fmt.Fprintf(&b, "Trusted producer:   %s\n", model.SanitizeDisplayText(string(res.TrustedProducer)))
+	if res.SignatureStatus != "" {
+		fmt.Fprintf(&b, "Signature:          %s\n", model.SanitizeDisplayText(string(res.SignatureStatus)))
+	}
 
 	if len(res.Obligations) > 0 {
 		b.WriteString("Obligations:\n")
@@ -866,6 +909,15 @@ func dedupeTrimmedStrings(items []string) []string {
 func verifyNextHint(res *VerifyResult) string {
 	if res == nil || res.ChangeAccepted || res.Integrity != IntegrityValid {
 		return ""
+	}
+	if res.SignatureStatus == SignatureRequired {
+		return "sign the receipt and re-run with --public-key <path> to verify the producer"
+	}
+	if res.SignatureStatus == SignatureRejected {
+		return "check the signing key and re-run with --public-key <path> from a trusted source"
+	}
+	if res.TrustedProducer == ProducerVerified && res.GitBinding == GitBindingNotChecked {
+		return "re-run with --repo <dir> to verify the receipt's commit and tree"
 	}
 	switch res.Replay {
 	case ReplayEnvironmentalSkipped:

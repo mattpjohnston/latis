@@ -58,7 +58,7 @@ Run this read-only check before driving features and whenever anything looks off
 
 Read the maintained feature map in [`features/README.md`](./features/README.md) first, then run the linked feature recipes in order:
 
-- **CLI workflows (`scan`, `audit`, `feedback`, `diff`, `plan`, `verify-step`, `migrate --dry-run`, `verify`, `probe`, `rollup`, `fleet`):** drive with `verify-latis cli --run-dir "$RUN_DIR" ... -- <latis-args>`. Placeholders `{repo-app}`, `{repo-waiver}`, `{repo-edge}`, `{configs}`, `{fleet_manifest}`, `{scratch}`, `{http_port}`, `{ssh_port}`, and `@<file>:<json.path>` resolve from `state.json` and scratch outputs without hardcoding synthetic hashes or paths.
+- **CLI workflows (`scan`, `audit`, `feedback`, `diff`, `plan`, `verify-step`, `receipt keygen|sign|verify|map`, `migrate --dry-run`, `verify`, `probe`, `rollup`, `fleet`):** drive with `verify-latis cli --run-dir "$RUN_DIR" ... -- <latis-args>`. Placeholders `{repo-app}`, `{repo-waiver}`, `{repo-edge}`, `{repo-proof}`, `{configs}`, `{fleet_manifest}`, `{scratch}`, `{http_port}`, `{ssh_port}`, and `@<file>:<json.path>` resolve from `state.json` and scratch outputs without hardcoding synthetic hashes or paths.
 - **Confined stdio MCP server (`latis mcp`):** drive with `verify-latis mcp --run-dir "$RUN_DIR" --repo {repo-app} --send '<jsonrpc>' ...`, which spawns the built `latis mcp` binary in its own process group, exchanges newline-delimited JSON-RPC 2.0 frames over stdin/stdout, parses tool text payloads for assertions, and reaps the child cleanly.
 
 ## Evidence

@@ -3,26 +3,37 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/mattpjohnston/latis/internal/migrate"
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/policy"
 	"github.com/mattpjohnston/latis/internal/receipt"
 )
 
 func runReceipt(ctx context.Context, args []string) (int, error) {
 	if len(args) == 0 {
-		return 2, errors.New("receipt subcommand is required (valid: verify; run 'latis receipt verify --help')")
+		return 2, errors.New("receipt subcommand is required (run 'latis receipt --help')")
 	}
 	switch args[0] {
 	case "-h", "--help", "help":
 		printCommands(os.Stdout, receiptCommands)
 		return 0, nil
+	case "keygen":
+		return runReceiptKeygen(args[1:])
+	case "sign":
+		return runReceiptSign(args[1:])
+	case "map":
+		return runReceiptMap(ctx, args[1:])
 	case "verify":
 		return runReceiptVerify(ctx, args[1:])
 	default:
-		return 2, fmt.Errorf("unknown receipt subcommand %q (valid: verify)", args[0])
+		return 2, fmt.Errorf("unknown receipt subcommand %q (valid: keygen, sign, verify, map)", args[0])
 	}
 }
 
@@ -31,6 +42,8 @@ func runReceiptVerify(ctx context.Context, args []string) (int, error) {
 	repo := fs.String("repo", "", "optional repository root for git binding, anti-drift, and replay verification")
 	requiredManifest := fs.String("required-manifest", "", "optional path to a latis-required-checks/v1 required-checks manifest")
 	replay := fs.Bool("replay", false, "independently replay deterministic checks against immutable git objects (requires --repo)")
+	publicKey := fs.String("public-key", "", "trusted Ed25519 public PEM file or directory of .pem files")
+	requireSignature := fs.Bool("require-signature", false, "reject receipts without a verified signature")
 	requireVerified := fs.Bool("require-verified", false, "exit 0 only when the receipt satisfies full change acceptance")
 	allowExec := fs.Bool("allow-exec", false, "permit executing environmental verify commands during --replay (requires --replay)")
 	jsonOut := fs.Bool("json", false, "print structured JSON verification result to stdout")
@@ -71,6 +84,8 @@ func runReceiptVerify(ctx context.Context, args []string) (int, error) {
 
 	res, err := migrate.VerifyReceipt(ctx, migrate.ReceiptVerifyOptions{
 		ReceiptPath:          receiptPath,
+		PublicKeyPath:        *publicKey,
+		RequireSignature:     *requireSignature,
 		RepoRoot:             *repo,
 		RequiredManifestPath: *requiredManifest,
 		Replay:               *replay,
@@ -99,11 +114,266 @@ func runReceiptVerify(ctx context.Context, args []string) (int, error) {
 		}
 		return 1, nil
 	}
-	if res.Integrity == receipt.IntegrityValid &&
+	if !res.SignatureFailed() && res.Integrity == receipt.IntegrityValid &&
 		res.GitBinding != receipt.GitBindingInvalid &&
 		res.Replay != receipt.ReplayMismatch &&
 		len(res.SpecDrift) == 0 {
 		return 0, nil
 	}
 	return 1, nil
+}
+
+func parseReceiptFlags(fs *flag.FlagSet, args []string, required ...string) error {
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments to %s: %v", fs.Name(), fs.Args())
+	}
+	for _, name := range required {
+		if strings.TrimSpace(fs.Lookup(name).Value.String()) == "" {
+			return fmt.Errorf("--%s is required", name)
+		}
+	}
+	return nil
+}
+
+func runReceiptKeygen(args []string) (int, error) {
+	fs := newFlagSet("receipt keygen", "latis receipt keygen --out-private <path> --out-public <path> [flags]")
+	private := fs.String("out-private", "", "PKCS#8 private PEM destination (0600)")
+	public := fs.String("out-public", "", "PKIX public PEM destination (0644)")
+	force := fs.Bool("force", false, "replace existing key files")
+	jsonOut := fs.Bool("json", false, "print key ID and paths as JSON")
+	if err := parseReceiptFlags(fs, args, "out-private", "out-public"); err != nil {
+		return 2, err
+	}
+	priv, pub, id, err := receipt.GenerateKeyPair()
+	if err != nil {
+		return 2, err
+	}
+	if err := writeKeyPair(*private, *public, priv, pub, *force); err != nil {
+		return 2, err
+	}
+	if *jsonOut {
+		writeJSON(map[string]string{"key_id": id, "private_key_path": *private, "public_key_path": *public})
+	} else {
+		fmt.Printf("Generated Ed25519 key %s\nPrivate key: %q\nPublic key: %q\n", id, *private, *public)
+	}
+	return 0, nil
+}
+
+// Stage both keys before publishing either. Link gives create-only semantics
+// even if another keygen wins a race after the existence check.
+func writeKeyPair(private, public string, priv, pub []byte, force bool) error {
+	paths := [2]string{private, public}
+	var staged [2]string
+	var existing [2]os.FileInfo
+	for i, path := range paths {
+		dir := filepath.Dir(path)
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return err
+		}
+		parent, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return err
+		}
+		paths[i], err = filepath.Abs(filepath.Join(parent, filepath.Base(path)))
+		if err != nil {
+			return err
+		}
+		info, err := os.Lstat(paths[i])
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+		case err != nil:
+			return err
+		case !info.Mode().IsRegular():
+			return fmt.Errorf("key destination %q must be a regular file", path)
+		case !force:
+			return fmt.Errorf("key destination %q exists, use --force to replace it", path)
+		default:
+			existing[i] = info
+		}
+		tmp, err := os.CreateTemp(parent, ".latis-key-*")
+		if err != nil {
+			return err
+		}
+		staged[i] = tmp.Name()
+		defer func() { _ = os.Remove(tmp.Name()) }()
+		data, mode := priv, os.FileMode(0o600)
+		if i == 1 {
+			data, mode = pub, 0o644
+		}
+		if err = tmp.Chmod(mode); err == nil {
+			_, err = tmp.Write(data)
+		}
+		if err = errors.Join(err, tmp.Close()); err != nil {
+			return err
+		}
+	}
+	if paths[0] == paths[1] || (existing[0] != nil && existing[1] != nil && os.SameFile(existing[0], existing[1])) {
+		return errors.New("private and public key destinations must be distinct")
+	}
+	publish := os.Link
+	if force {
+		publish = os.Rename
+	}
+	// Keep the original private key recoverable if installing the public key fails.
+	backup := staged[0] + ".old"
+	if existing[0] != nil {
+		if err := os.Link(paths[0], backup); err != nil {
+			return err
+		}
+	}
+	if err := publish(staged[0], paths[0]); err != nil {
+		if existing[0] != nil {
+			_ = os.Remove(backup)
+		}
+		return err
+	}
+	if err := publish(staged[1], paths[1]); err != nil {
+		if existing[0] != nil {
+			return errors.Join(err, os.Rename(backup, paths[0]))
+		}
+		return errors.Join(err, os.Remove(paths[0]))
+	}
+	if existing[0] != nil {
+		return os.Remove(backup)
+	}
+	return nil
+}
+
+func runReceiptSign(args []string) (int, error) {
+	fs := newFlagSet("receipt sign", "latis receipt sign --receipt <path> --key <private-pem> [flags]")
+	path := fs.String("receipt", "", "latis-receipt/v1 JSON input")
+	key := fs.String("key", "", "Ed25519 PKCS#8 private key PEM")
+	out := fs.String("out", "", "signed receipt destination (default in place)")
+	jsonOut := fs.Bool("json", false, "print receipt ID, key ID, and path as JSON")
+	if err := parseReceiptFlags(fs, args, "receipt", "key"); err != nil {
+		return 2, err
+	}
+	if *out == "" {
+		*out = *path
+	}
+	raw, err := migrate.ReadBoundedRegularFile(*path, receipt.MaxReceiptBytes)
+	if err != nil {
+		return 2, err
+	}
+	r, err := receipt.ParseReceipt(raw)
+	if err != nil {
+		return 2, err
+	}
+	pem, err := migrate.ReadBoundedRegularFile(*key, receipt.MaxKeyPEMBytes)
+	if err != nil {
+		return 2, err
+	}
+	priv, err := receipt.ParsePrivateKey(pem)
+	if err != nil {
+		return 2, err
+	}
+	if err := receipt.SignReceipt(r, priv); err != nil {
+		return 2, err
+	}
+	if dst, err := os.Stat(*out); err == nil {
+		src, err := os.Stat(*key)
+		if err != nil {
+			return 2, err
+		}
+		if os.SameFile(src, dst) {
+			return 2, errors.New("signed receipt would overwrite private key")
+		}
+	}
+	if err := migrate.WriteReceiptAtomic(*out, r); err != nil {
+		return 2, err
+	}
+	if *jsonOut {
+		writeJSON(map[string]string{"receipt_id": r.ReceiptID, "key_id": r.Signature.KeyID, "path": *out})
+	} else {
+		fmt.Printf("Signed %s with %s\nReceipt: %q\n", r.ReceiptID, r.Signature.KeyID, *out)
+	}
+	return 0, nil
+}
+
+func runReceiptMap(ctx context.Context, args []string) (int, error) {
+	fs := newFlagSet("receipt map", "latis receipt map --receipt <path> [flags]")
+	path := fs.String("receipt", "", "latis-receipt/v1 JSON input")
+	repo := fs.String("repo", ".", "repository for git binding and anti-drift checks")
+	replay := fs.Bool("replay", false, "passively replay deterministic checks against immutable git objects")
+	publicKey := fs.String("public-key", "", "trusted Ed25519 public PEM file or directory of .pem files")
+	auditPath := fs.String("audit-state", "", "optional audit-state.json ledger")
+	framework := fs.String("framework", "", "comma-separated frameworks (default all): cnsa-2.0, nist-ir-8547, soc2, iso-27001, dora, eu-cra")
+	jsonOut := fs.Bool("json", false, "print the evidence report as JSON")
+	if err := parseReceiptFlags(fs, args, "receipt", "repo"); err != nil {
+		return 2, err
+	}
+	if info, err := os.Stat(*repo); err != nil || !info.IsDir() {
+		return 2, fmt.Errorf("--repo path %q must be an existing directory", *repo)
+	}
+	res, err := migrate.VerifyReceipt(ctx, migrate.ReceiptVerifyOptions{ReceiptPath: *path, RepoRoot: *repo, PublicKeyPath: *publicKey, Replay: *replay})
+	if err != nil {
+		return 2, err
+	}
+	if res.ParseError != "" {
+		return 2, errors.New(res.ParseError)
+	}
+
+	var audit *receipt.AuditControlInput
+	if *auditPath != "" {
+		raw, readErr := migrate.ReadBoundedRegularFile(*auditPath, policy.MaxAuditStateBytes)
+		if readErr != nil {
+			return 2, fmt.Errorf("read audit state: %w", readErr)
+		}
+		ledger, parseErr := policy.ParseAuditState(raw)
+		if parseErr != nil {
+			return 2, fmt.Errorf("parse audit state: %w", parseErr)
+		}
+		audit = &receipt.AuditControlInput{Policy: ledger.Policy}
+		for _, rec := range ledger.Findings {
+			audit.Findings = append(audit.Findings, receipt.AuditControlFinding{RuleID: rec.RuleID, Status: rec.Status, CommitSHA: rec.CommitSHA})
+		}
+	}
+	report, err := receipt.MapCompliance(res.Receipt, *res, audit, *framework)
+	if err != nil {
+		return 2, err
+	}
+	if *jsonOut {
+		writeJSON(report)
+	} else {
+		printComplianceReport(report, res)
+	}
+	return 0, nil
+}
+
+func printComplianceReport(report receipt.ComplianceReport, res *receipt.VerifyResult) {
+	satisfied := 0
+	for _, control := range report.Controls {
+		if control.Status == receipt.ComplianceSatisfied {
+			satisfied++
+		}
+	}
+	safe := model.SanitizeDisplayText
+	fmt.Printf("Change accepted: %t | %d of %d mapped checks satisfied\n", report.ChangeAccepted, satisfied, len(report.Controls))
+	fmt.Printf("Receipt: %s\nCommit: %s  Step: %s\n", safe(report.ReceiptID), safe(res.HeadCommitSHA), safe(res.StepID))
+	fmt.Printf("Policy: %s  Pack: %s  Provenance: %s  Trusted producer: %s\n", safe(res.Policy), res.Pack, res.ProvenanceClass, res.TrustedProducer)
+	if res.TrustedProducer == receipt.ProducerVerified {
+		fmt.Printf("Signing key: %s\n", safe(res.Receipt.Signature.KeyID))
+	}
+	for _, reason := range report.Reasons {
+		fmt.Println(safe(reason))
+	}
+	fmt.Println("\n| Framework | Control | Status | Technical check | Mapped rules and matched obligations | Reason |")
+	fmt.Println("|---|---|---|---|---|---|")
+	for _, c := range report.Controls {
+		var ids []string
+		for _, rule := range c.EvidenceRefs.RuleIDs {
+			label := string(rule)
+			if slices.Contains(c.EvidenceRefs.ActiveRuleIDs, rule) {
+				label += " (active)"
+			}
+			ids = append(ids, label)
+		}
+		for _, id := range c.EvidenceRefs.ObligationIDs {
+			ids = append(ids, strings.ReplaceAll(safe(id), "|", "\\|"))
+		}
+		fmt.Printf("| %s | %s | %s | %s | %s | %s |\n", c.Framework, c.ID, c.Status, c.Title, strings.Join(ids, ", "), c.Reason)
+	}
 }

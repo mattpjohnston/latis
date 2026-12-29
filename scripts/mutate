@@ -597,10 +597,50 @@ run_mutant \
 run_mutant \
   "receipt-require-verified-selfhash-guard" \
   "internal/receipt/verify.go" \
-  "if !replaySatisfied && in.TrustedProducer != ProducerVerified {" \
-  "if false && !replaySatisfied && in.TrustedProducer != ProducerVerified {" \
+  "if !replaySatisfied && res.TrustedProducer != ProducerVerified {" \
+  "if false && !replaySatisfied && res.TrustedProducer != ProducerVerified {" \
   "./internal/receipt" \
   "-run" "TestEvaluateAcceptance"
+
+run_mutant \
+  "receipt-ed25519-verification" \
+  "internal/receipt/sign.go" \
+  "if !ed25519.Verify(pub, signaturePayload(r.ReceiptID), value) {" \
+  "if false && !ed25519.Verify(pub, signaturePayload(r.ReceiptID), value) {" \
+  "./internal/receipt" \
+  "-run" "TestVerifySignatureRejectsUntrustedAndModifiedReceipts"
+
+run_mutant \
+  "receipt-rejected-signature-with-replay" \
+  "internal/receipt/verify.go" \
+  "reject(\"receipt signature could not be verified against a trusted public key\")" \
+  "res.SignatureStatus = SignatureRejected" \
+  "./internal/receipt" \
+  "-run" "TestEvaluateAcceptance"
+
+run_mutant \
+  "receipt-required-signature-with-replay" \
+  "internal/receipt/verify.go" \
+  "if in.RequireSignature {" \
+  "if false && in.RequireSignature {" \
+  "./internal/receipt" \
+  "-run" "TestEvaluateAcceptance"
+
+run_mutant \
+  "receipt-unverified-compliance" \
+  "internal/receipt/compliance.go" \
+  "case !accepted:" \
+  "case false && !accepted:" \
+  "./internal/receipt" \
+  "-run" "TestMapComplianceRejectsUnverifiedEvidence"
+
+run_mutant \
+  "receipt-active-rule-compliance" \
+  "internal/receipt/compliance.go" \
+  "case len(refs.ActiveRuleIDs) > 0:" \
+  "case false && len(refs.ActiveRuleIDs) > 0:" \
+  "./internal/receipt" \
+  "-run" "TestMapComplianceUsesOnlyCurrentAuditObservations"
 
 run_mutant \
   "receipt-scope-narrowed-guard" \
