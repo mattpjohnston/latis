@@ -265,10 +265,20 @@ func complianceRuleEvidence(r *Receipt, audit *AuditControlInput) (covered, acti
 
 	// Rule-only target checks filter out warnings. Only explicit file/rule
 	// pairs are checked for remaining warnings as well as errors.
+	filesByRule := make(map[model.RuleID]map[string]bool)
 	for _, f := range r.StepFindings {
-		if f.File != "" && slices.Contains(r.TargetFiles, f.File) {
-			covered[f.RuleID] = true
+		if f.File == "" {
+			continue
 		}
+		if filesByRule[f.RuleID] == nil {
+			filesByRule[f.RuleID] = make(map[string]bool)
+		}
+		filesByRule[f.RuleID][f.File] = true
+	}
+	for rule, files := range filesByRule {
+		covered[rule] = len(r.TargetFiles) > 0 && !slices.ContainsFunc(r.TargetFiles, func(file string) bool {
+			return !files[file]
+		})
 	}
 	for _, f := range r.FindingRefs {
 		// A receipt's reported violation is still evidence of a gap when a
@@ -323,7 +333,7 @@ func classifyComplianceControl(mapping complianceMapping, refs ComplianceEvidenc
 	case check.needsSignature && refs.TrustedProducer != ProducerVerified:
 		return CompliancePartial, "the change was accepted without a verified producer signature"
 	case slices.ContainsFunc(check.rules, func(rule model.RuleID) bool { return !coveredRules[rule] }):
-		return CompliancePartial, "need verified step findings for each mapped rule"
+		return CompliancePartial, "need verified step findings for each mapped rule on every target file"
 	default:
 		return ComplianceSatisfied, "verified evidence covers this check within the evaluated change"
 	}

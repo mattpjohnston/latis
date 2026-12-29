@@ -652,6 +652,43 @@ func TestCLIReceiptSignatureAndMapping(t *testing.T) {
 	}
 }
 
+func TestCLIReceiptMapReportsPartialTargetCoverage(t *testing.T) {
+	t.Parallel()
+	repo, dir := t.TempDir(), t.TempDir()
+	git := initTestGitRepo(t, repo)
+	writeTestFile(t, repo, "Dockerfile", "FROM node:18\n")
+	writeTestFile(t, repo, "legacy/Dockerfile", "FROM node:18\n")
+	git("add", ".")
+	git("commit", "-m", "two old runtimes")
+	git("checkout", "-b", "update")
+	writeTestFile(t, repo, "Dockerfile", "FROM node:24\n")
+	git("commit", "-am", "upgrade one runtime")
+
+	scan := runLatis(t, repo, "scan", ".", "--json=false")
+	assertExitCode(t, scan, 0)
+	if !strings.Contains(scan.stdout, "[WARNING] LATIS-DEP-001") || !strings.Contains(scan.stdout, "legacy/Dockerfile") {
+		t.Fatalf("expected an active warning on the legacy runtime: %s", scan.stdout)
+	}
+
+	plan := writeTestFile(t, dir, "plan.json", `{
+  "steps": [{
+    "id": "runtime", "files": ["Dockerfile", "legacy/Dockerfile"], "rules": ["LATIS-COMPAT-001", "LATIS-DEP-001"],
+    "findings": [
+      {"file": "Dockerfile", "rule_id": "LATIS-COMPAT-001"},
+      {"file": "Dockerfile", "rule_id": "LATIS-DEP-001"}
+    ]
+  }]
+}`)
+	path := filepath.Join(dir, "change.json")
+	assertExitCode(t, runLatis(t, repo, "verify-step", ".", "--plan", plan, "--step", "runtime",
+		"--base", "main", "--head", "HEAD", "--no-exec", "--receipt", path), 0)
+	res := runLatis(t, repo, "receipt", "map", "--receipt", path, "--replay", "--framework", "nist-ir-8547")
+	assertExitCode(t, res, 0)
+	if !strings.Contains(res.stdout, "Change accepted: true") || !strings.Contains(res.stdout, "| transition-readiness | partial |") {
+		t.Fatalf("expected partial coverage with legacy/Dockerfile unchecked: %s", res.stdout)
+	}
+}
+
 func TestCLIReceiptMapRequiresEvidenceBeyondSelectedRules(t *testing.T) {
 	t.Parallel()
 	repo := t.TempDir()

@@ -204,6 +204,26 @@ func TestTrustedKeyDirectoryLoadsMultipleKeys(t *testing.T) {
 	}
 }
 
+func TestTrustedKeyDirectoryLimitsPEMFiles(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	_, pub, _, err := receipt.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestPEM(t, filepath.Join(dir, "notes.txt"), nil)
+	for i := range 64 {
+		writeTestPEM(t, filepath.Join(dir, fmt.Sprintf("%d.pem", i)), pub)
+	}
+	if _, err := receipt.LoadTrustedPublicKeys(dir); err != nil {
+		t.Fatalf("64 PEM files: %v", err)
+	}
+	writeTestPEM(t, filepath.Join(dir, "extra.pem"), pub)
+	if keys, err := receipt.LoadTrustedPublicKeys(dir); keys != nil || err == nil || !strings.Contains(err.Error(), "64") {
+		t.Fatalf("65 PEM files: got %d keys, error %v", len(keys), err)
+	}
+}
+
 func TestTrustedKeyDirectoryRejectsInvalidEntries(t *testing.T) {
 	t.Parallel()
 

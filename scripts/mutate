@@ -643,6 +643,14 @@ run_mutant \
   "-run" "TestMapComplianceUsesOnlyCurrentAuditObservations"
 
 run_mutant \
+  "receipt-every-target-compliance" \
+  "internal/receipt/compliance.go" \
+  "return !files[file]" \
+  "return false && !files[file]" \
+  "./internal/receipt" \
+  "-run" "TestMapComplianceRequiresEachRuleOnEveryTarget"
+
+run_mutant \
   "receipt-scope-narrowed-guard" \
   "internal/receipt/verify.go" \
   "if in.ScopeCompleteness != ScopeComplete {" \

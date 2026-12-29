@@ -35,10 +35,31 @@ func tlsStepEvidence(t *testing.T) receipt.AcceptanceInput {
 	t.Helper()
 	in := makePassingAcceptanceInput(t)
 	in.Receipt.StepFindings = []receipt.FindingRef{
+		{File: "cmd/app.go", RuleID: "LATIS-TLS-001"},
+		{File: "cmd/app.go", RuleID: "LATIS-TLS-002"},
 		{File: "tls/server.go", RuleID: "LATIS-TLS-001"},
 		{File: "tls/server.go", RuleID: "LATIS-TLS-002"},
 	}
 	return in
+}
+
+func TestMapComplianceRequiresEachRuleOnEveryTarget(t *testing.T) {
+	t.Parallel()
+	in := tlsStepEvidence(t)
+	for i, f := range in.Receipt.StepFindings {
+		if f.RuleID == "LATIS-TLS-002" {
+			in.Receipt.StepFindings[i].File = "tls/server.go"
+		}
+	}
+	result := resealComplianceReceipt(t, in)
+	report, err := receipt.MapCompliance(in.Receipt, result, nil, "nist-ir-8547")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := complianceControl(t, report, "nist-ir-8547", "key-establishment")
+	if !report.ChangeAccepted || c.Status != receipt.CompliancePartial {
+		t.Fatalf("missing LATIS-TLS-002 on cmd/app.go: accepted=%t, status=%s", report.ChangeAccepted, c.Status)
+	}
 }
 
 func TestMapComplianceLimitsSatisfactionToCoveredRules(t *testing.T) {

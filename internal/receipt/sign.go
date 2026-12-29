@@ -10,9 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -20,6 +20,7 @@ const (
 	signatureAlgorithm = "ed25519"
 	privateKeyPEMType  = "PRIVATE KEY"
 	publicKeyPEMType   = "PUBLIC KEY"
+	maxTrustedKeyFiles = 64
 
 	// MaxKeyPEMBytes caps the size of a key PEM file.
 	MaxKeyPEMBytes = 16 * 1024
@@ -147,16 +148,31 @@ func LoadTrustedPublicKeysInRoot(root *os.Root, path string) (map[string]ed25519
 			return nil, errors.New("trusted public key directory changed during open")
 		}
 		root = dir
-		entries, err := fs.ReadDir(root.FS(), ".")
+		listing, err := root.Open(".")
 		if err != nil {
 			return nil, fmt.Errorf("list trusted public keys: %w", err)
 		}
+		defer func() { _ = listing.Close() }()
 		names = nil
-		for _, entry := range entries {
-			if filepath.Ext(entry.Name()) == ".pem" {
-				names = append(names, entry.Name())
+		for {
+			entries, err := listing.Readdirnames(maxTrustedKeyFiles + 1)
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				return nil, fmt.Errorf("list trusted public keys: %w", err)
+			}
+			for _, name := range entries {
+				if filepath.Ext(name) != ".pem" {
+					continue
+				}
+				if len(names) == maxTrustedKeyFiles {
+					return nil, fmt.Errorf("trusted public key directory exceeds %d .pem files", maxTrustedKeyFiles)
+				}
+				names = append(names, name)
 			}
 		}
+		slices.Sort(names)
 	case !info.Mode().IsRegular():
 		return nil, errors.New("trusted public key path must be a regular PEM file or a real directory")
 	}
