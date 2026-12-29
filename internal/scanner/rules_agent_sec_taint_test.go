@@ -146,6 +146,12 @@ func TestToolOutboundRequestTaint(t *testing.T) {
 		{"py netloc sliced from at sign alone", "tool.py", pyTool("url: str", "authority = urlparse(url).netloc\nhost = authority[authority.find(\"@\"):]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
 		{"py netloc without first character", "tool.py", pyTool("url: str", "authority = urlparse(url).netloc\nhost = authority[1:]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
 		{"py netloc copied by slice", "tool.py", pyTool("url: str", "authority = urlparse(url).netloc\nhost = authority[:]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc copied by stepped slice", "tool.py", pyTool("url: str", "authority = urlparse(url).netloc\nif authority[::] not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc copied from zero", "tool.py", pyTool("url: str", "authority = urlparse(url).netloc\nif authority[0::] not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc copied by explicit slice", "tool.py", pyTool("url: str", "authority = urlparse(url).netloc\nif authority[None : None : 1] not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc reversed", "tool.py", pyTool("url: str", "authority = urlparse(url).netloc\nif authority[::-1] not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc every other character", "tool.py", pyTool("url: str", "authority = urlparse(url).netloc\nif authority[::2] not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc without first character stepped", "tool.py", pyTool("url: str", "authority = urlparse(url).netloc\nif authority[1::] not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
 		{"py netloc copied by slice before port", "tool.py", pyTool("url: str", "authority = urlparse(url).netloc\nhost = authority[0:].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
 		{"py netloc sliced after last at sign alone", "tool.py", pyTool("url: str", "authority = urlparse(url).netloc\nhost = authority[authority.rfind(\"@\") + 1:]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
 		{"py netloc sliced up to at sign", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority[:authority.find(\"@\")]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
@@ -402,6 +408,7 @@ func TestToolHandlerRecognition(t *testing.T) {
 func TestToolHandlersAfterConditionalReassignment(t *testing.T) {
 	t.Parallel()
 	const rule = policy.RuleAgentSecToolPathTraversal
+	const jsAlias = "alias.tool(\"read\", {}, async ({ file }) => fs.readFileSync(file));\n"
 	const jsRead = "notes.tool(\"read\", {}, async ({ file }) => fs.readFileSync(file));\n"
 	var cases []toolSourceCase
 	for _, tc := range []struct {
@@ -438,6 +445,12 @@ func TestToolHandlersAfterConditionalReassignment(t *testing.T) {
 		{"finally restoring server", "try { notes = new Workshop(); } finally { notes = new McpServer({ name: \"notes\" }); }\n" + jsRead, rule},
 		{"finally maybe restoring server", "try { notes = new Workshop(); } finally { if (bench) { notes = new McpServer({ name: \"notes\" }); } }\n" + jsRead, rule},
 		{"unknown server in one arm", "notes = undefined;\nif (bench) { notes = new Workshop(); } else { notes = connect(); }\n" + jsRead, rule},
+		{"alias handler in finally", "let alias;\ntry { bench.start(); notes = new Workshop(); } finally { alias = notes; " + jsAlias + "}\n", rule},
+		{"alias of unknown server after finally", "let alias, other = notes;\ntry { other = connect(); notes = new Workshop(); } finally { alias = other; }\n" + jsAlias, rule},
+		{"alias kept by one path of finally", "let alias = notes;\ntry { notes = new Workshop(); } finally { if (bench) { alias = notes; } }\n" + jsAlias, rule},
+		{"alias after finally", "let alias;\ntry { notes = new Workshop(); } finally { alias = notes; }\n" + jsAlias, ""},
+		{"alias of alias after finally", "let alias, other;\ntry { notes = new Workshop(); } finally { other = notes; alias = other; }\n" + jsAlias, ""},
+		{"alias after nested finally", "let alias;\ntry { notes = new Workshop(); } finally { try { bench.stop(); } finally { alias = notes; } }\n" + jsAlias, ""},
 		{"after finally maybe reassigning", "try { notes = new Workshop(); } finally { if (bench) { notes = new Workshop(); } }\n" + jsRead, ""},
 		{"after finally with shadowing", "try { notes = new Workshop(); } finally { const notes = bench; notes.stop(); }\n" + jsRead, ""},
 		{"handler in finally that reassigns", "try { bench.start(); } finally { notes = new Workshop(); " + jsRead + "}\n", ""},
@@ -470,6 +483,8 @@ func TestToolHandlersAfterConditionalReassignment(t *testing.T) {
 		{"handler in except", "try:\n    notes = Workshop()\nexcept OSError:\n" + pyRegister + "    raise\n", rule},
 		{"after try else", "try:\n    notes = Workshop()\nexcept OSError:\n    pass\nelse:\n    bench()\n" + pyRead, rule},
 		{"handler in finally", "try:\n    bench()\n    notes = Workshop()\nfinally:\n" + pyRegister, rule},
+		{"alias handler in finally", "try:\n    bench()\n    notes = Workshop()\nfinally:\n    alias = notes\n" + strings.ReplaceAll(pyRegister, "notes", "alias"), rule},
+		{"alias after finally", "try:\n    notes = Workshop()\nfinally:\n    alias = notes\n" + strings.ReplaceAll(pyRead, "notes", "alias"), ""},
 		{"finally restoring server", "try:\n    notes = Workshop()\nfinally:\n    notes = FastMCP(\"notes\")\n" + pyRead, rule},
 		{"exhaustive if", "if bench:\n    notes = Workshop()\nelse:\n    notes = Workshop()\n" + pyRead, ""},
 		{"exhaustive elif", "if bench:\n    notes = Workshop()\nelif saw:\n    notes = Workshop()\nelse:\n    raise ValueError(bench)\n" + pyRead, ""},

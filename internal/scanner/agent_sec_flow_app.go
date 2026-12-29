@@ -10,6 +10,7 @@ import (
 
 var (
 	rePythonOpenSlice = regexp.MustCompile(`^(\d+)\s*:$`)
+	rePythonFullSlice = regexp.MustCompile(`^(?:0|None)?:(?:None)?(?::(?:1|None)?)?$`)
 	rePythonAfterAt   = regexp.MustCompile(`^(.+)\.r(?:find|index)\(\s*["']@["']\s*\)\s*\+\s*1\s*:`)
 )
 
@@ -303,7 +304,7 @@ func (l *appFlowLowerer) sliceStart(base string, bounds *gotreesitter.Node) stri
 	if m := rePythonOpenSlice.FindStringSubmatch(text); m != nil {
 		return m[1]
 	}
-	if text == ":" {
+	if rePythonFullSlice.MatchString(strings.Join(strings.Fields(text), "")) {
 		return "full"
 	}
 	return ":"
@@ -766,21 +767,34 @@ func (l *appFlowLowerer) try(n *gotreesitter.Node, line int) *flowNode {
 // finally lowers a clause that also runs when an exception struck before the try statement replaced an
 // agent SDK object. Code after the statement only sees what the clause or the completed try assigned.
 func (l *appFlowLowerer) finally(c *gotreesitter.Node, try originMark) *flowNode {
-	type replacement struct{ name, held, after string }
+	type replacement struct{ name, held string }
 	var replaced []replacement
+	after := map[string]string{} // held origin to the one the completed try left behind
 	for _, u := range l.changes(try.at) {
-		if after := l.origins[u.name]; isAgentOrigin(u.origin) && !isAgentOrigin(after) {
+		if end := l.origins[u.name]; isAgentOrigin(u.origin) && !isAgentOrigin(end) {
 			// The suffix tells the old object from an equal one the clause assigns.
-			replaced = append(replaced, replacement{u.name, u.origin + "/before try", after})
+			r := replacement{u.name, u.origin + "/before try/" + u.name}
+			replaced, after[r.held] = append(replaced, r), end
 		}
 	}
 	for _, r := range replaced {
 		l.setOrigin(r.name, r.held)
 	}
+	clause := l.fork()
 	out := l.seq(c)
+	for _, u := range l.changes(clause.at) {
+		end, alias := after[l.origins[u.name]]
+		if !alias {
+			continue
+		}
+		if isAgentOrigin(u.origin) {
+			end = u.origin // some path may leave the variable's own agent SDK object in place
+		}
+		l.setOrigin(u.name, end)
+	}
 	for _, r := range replaced {
 		if l.origins[r.name] == r.held {
-			l.setOrigin(r.name, r.after)
+			l.setOrigin(r.name, after[r.held])
 		}
 	}
 	return out
