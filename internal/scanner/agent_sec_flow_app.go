@@ -12,8 +12,9 @@ var rePythonOpenSlice = regexp.MustCompile(`^\s*(\d+)\s*:\s*$`)
 
 type appFlowLowerer struct {
 	*flowFile
-	lang *gotreesitter.Language
-	src  []byte
+	lang          *gotreesitter.Language
+	src           []byte
+	inStaticBlock bool // directly inside a class static block, which scopes var like a function
 }
 
 // lowerAppFlow lowers Python, JavaScript, and TypeScript, whose tree-sitter node kinds rarely
@@ -218,14 +219,26 @@ func (l *appFlowLowerer) node(n *gotreesitter.Node) *flowNode {
 		return l.decorated(n)
 	case "function_definition", "function_declaration", "method_definition", "function_expression", "generator_function", "generator_function_declaration", "arrow_function", "lambda":
 		return l.funcNode(n, line, kind)
-	case "class_definition", "class_declaration", "class", "class_static_block":
-		out := l.enclose(l.isPython, func() *flowNode { return l.node(l.field(n, "body")) })
+	case "class_definition":
+		out := l.enclose(true, func() *flowNode { return l.node(l.field(n, "body")) })
 		if out != nil {
-			out.decl, out.scope = kind != "class", true
+			out.decl, out.scope = true, true
 			for _, k := range out.kids {
 				k.local = k.local || k.op == flowAssign
 			}
 		}
+		return out
+	case "class_declaration", "class":
+		out := l.block(func() *flowNode { return l.node(l.field(n, "body")) })
+		if out != nil {
+			out.decl, out.scope = kind == "class_declaration", true
+		}
+		return out
+	case "class_static_block":
+		outer := l.inStaticBlock
+		l.inStaticBlock = true
+		out := l.block(func() *flowNode { return l.node(l.field(n, "body")) })
+		l.inStaticBlock = outer
 		return out
 	case "if_statement", "elif_clause":
 		return l.ifNode(n, line)
@@ -394,7 +407,7 @@ func (l *appFlowLowerer) assignment(n *gotreesitter.Node, line int) *flowNode {
 	}
 	target, value := l.node(left), l.node(right)
 	parent := n.Parent()
-	local := parent != nil && parent.Type(l.lang) == "lexical_declaration"
+	local := parent != nil && (parent.Type(l.lang) == "lexical_declaration" || (l.inStaticBlock && parent.Type(l.lang) == "variable_declaration"))
 	if !l.noteRequire(target, value, local) {
 		l.noteOrigin(target, l.provenance(value), local)
 	}
@@ -482,6 +495,9 @@ func (l *appFlowLowerer) decorated(n *gotreesitter.Node) *flowNode {
 }
 
 func (l *appFlowLowerer) funcNode(n *gotreesitter.Node, line int, kind string) *flowNode {
+	inStaticBlock := l.inStaticBlock
+	l.inStaticBlock = false
+	defer func() { l.inStaticBlock = inStaticBlock }()
 	list := l.field(n, "parameters")
 	if list == nil {
 		list = l.field(n, "parameter")
@@ -563,7 +579,7 @@ func (l *appFlowLowerer) loop(n *gotreesitter.Node, line int) *flowNode {
 		iterated = l.field(n, "condition")
 	}
 	kind := l.text(l.field(n, "kind"))
-	local := kind == "const" || kind == "let"
+	local := kind == "const" || kind == "let" || (kind == "var" && l.inStaticBlock)
 	first, over, target := l.node(l.field(n, "initializer")), l.node(iterated), l.node(l.field(n, "left"))
 	l.noteOrigin(target, l.provenance(over), local)
 	loop := flowOf(flowLoop, line, over, l.node(l.field(n, "body")))
