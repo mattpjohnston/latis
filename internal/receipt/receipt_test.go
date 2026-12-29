@@ -1828,6 +1828,30 @@ func TestRenderVerifyText(t *testing.T) {
 	}
 }
 
+func TestRenderVerifyTextTrustedProducerWithoutReplay(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		verdict model.VerifyVerdict
+		scope   receipt.ScopeStatus
+		binding receipt.GitBindingStatus
+		want    string
+	}{
+		{model.VerifyVerdictFailed, receipt.ScopeComplete, receipt.GitBindingValid, `receipt verdict is "failed"`},
+		{model.VerifyVerdictPassed, receipt.ScopeManifestUnmet, receipt.GitBindingValid, `scope completeness is "manifest_unmet"`},
+		{model.VerifyVerdictPassed, receipt.ScopeComplete, receipt.GitBindingNotChecked, "re-run with --repo <dir>"},
+	} {
+		in := makePassingAcceptanceInput(t)
+		in.Receipt.Verdict = tc.verdict
+		in.ScopeCompleteness = tc.scope
+		in.GitBinding = tc.binding
+		result := signedComplianceResult(t, in)
+		got := receipt.RenderVerifyText(&result)
+		if !strings.Contains(got, tc.want) || strings.Contains(got, "--replay") {
+			t.Errorf("expected %q without a replay hint, got:\n%s", tc.want, got)
+		}
+	}
+}
+
 func TestRenderVerifyTextEscapesANSIAndNewlines(t *testing.T) {
 	t.Parallel()
 	res := &receipt.VerifyResult{

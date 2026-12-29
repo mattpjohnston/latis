@@ -297,6 +297,7 @@ func runReceiptMap(ctx context.Context, args []string) (int, error) {
 	fs := newFlagSet("receipt map", "latis receipt map --receipt <path> [flags]")
 	path := fs.String("receipt", "", "latis-receipt/v1 JSON input")
 	repo := fs.String("repo", ".", "repository for git binding and anti-drift checks")
+	requiredManifest := fs.String("required-manifest", "", "optional path to a latis-required-checks/v1 required-checks manifest")
 	replay := fs.Bool("replay", false, "passively replay deterministic checks against immutable git objects")
 	publicKey := fs.String("public-key", "", "trusted Ed25519 public PEM file or directory of .pem files")
 	auditPath := fs.String("audit-state", "", "optional audit-state.json ledger")
@@ -308,7 +309,13 @@ func runReceiptMap(ctx context.Context, args []string) (int, error) {
 	if info, err := os.Stat(*repo); err != nil || !info.IsDir() {
 		return 2, fmt.Errorf("--repo path %q must be an existing directory", *repo)
 	}
-	res, err := migrate.VerifyReceipt(ctx, migrate.ReceiptVerifyOptions{ReceiptPath: *path, RepoRoot: *repo, PublicKeyPath: *publicKey, Replay: *replay})
+	res, err := migrate.VerifyReceipt(ctx, migrate.ReceiptVerifyOptions{
+		ReceiptPath:          *path,
+		RepoRoot:             *repo,
+		PublicKeyPath:        *publicKey,
+		RequiredManifestPath: *requiredManifest,
+		Replay:               *replay,
+	})
 	if err != nil {
 		return 2, err
 	}
@@ -356,6 +363,9 @@ func printComplianceReport(report receipt.ComplianceReport, res *receipt.VerifyR
 	fmt.Printf("Policy: %s  Pack: %s  Provenance: %s  Trusted producer: %s\n", safe(res.Policy), res.Pack, res.ProvenanceClass, res.TrustedProducer)
 	if res.TrustedProducer == receipt.ProducerVerified {
 		fmt.Printf("Signing key: %s\n", safe(res.Receipt.Signature.KeyID))
+	}
+	if len(report.SkippedChecks) > 0 {
+		fmt.Printf("Skipped checks: %s\n", safe(strings.Join(report.SkippedChecks, ", ")))
 	}
 	for _, reason := range report.Reasons {
 		fmt.Println(safe(reason))

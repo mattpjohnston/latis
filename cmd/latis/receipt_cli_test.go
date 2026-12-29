@@ -217,6 +217,13 @@ func TestCLIReceiptTamperGitBindingProvenanceManifestAndAntiDrift(t *testing.T) 
 		if vr.ScopeCompleteness != receipt.ScopeManifestUnmet || vr.ChangeAccepted {
 			t.Fatalf("expected ScopeManifestUnmet and rejected change, got %+v", vr)
 		}
+		mapped := runLatis(t, tmp, "receipt", "map", "--receipt", baseReceiptPath, "--repo", repo, "--replay", "--required-manifest", manifestPath, "--json")
+		assertExitCode(t, mapped, 0)
+		var report receipt.ComplianceReport
+		if err := json.Unmarshal([]byte(mapped.stdout), &report); err != nil || report.ChangeAccepted != vr.ChangeAccepted ||
+			!strings.Contains(strings.Join(report.Reasons, "\n"), "custom-security-audit") {
+			t.Fatalf("expected map to explain the unmet manifest: %s", mapped.stdout)
+		}
 	})
 
 	t.Run("base_ref_anti_drift_violation_fails_verify_step_and_receipt_verify", func(t *testing.T) {
@@ -596,6 +603,9 @@ func TestCLIReceiptSignatureAndMapping(t *testing.T) {
 	}
 	mapArgs := []string{"map", "--receipt", path, "--framework", "soc2", "--public-key", public, "--json"}
 	report := run(0, mapArgs...)
+	if strings.Contains(report, `"skipped_checks"`) {
+		t.Fatal("expected empty skipped checks to be omitted")
+	}
 	if report != run(0, mapArgs...) || !strings.Contains(report, result.ReceiptID) || !strings.Contains(report, `"satisfied"`) || strings.Contains(report, `"dora"`) {
 		t.Fatalf("unexpected mapping: %s", report)
 	}
@@ -650,6 +660,34 @@ func TestCLIReceiptSignatureAndMapping(t *testing.T) {
 	run(1, "verify", copyPath, "--public-key", public)
 	if strings.Contains(run(0, "map", "--receipt", copyPath, "--public-key", public, "--json"), `"satisfied"`) {
 		t.Fatal("tampered receipt satisfied a control")
+	}
+}
+
+func TestCLIReceiptMapSkippedChecks(t *testing.T) {
+	t.Parallel()
+	repo, dir := initCLITestRepo(t), t.TempDir()
+	planPath := writeTestFile(t, dir, "plan.json", `{
+  "pack": "hardening",
+  "steps": [{"id":"waf","files":["nginx.conf"],"rules":["LATIS-HARD-001"],"verify_cmds":["true"]}]
+}`)
+	path := filepath.Join(dir, "receipt.json")
+	assertExitCode(t, runLatis(t, repo, "verify-step", ".", "--plan", planPath, "--base", "main", "--head", "fix", "--receipt", path), 0)
+	args := []string{"receipt", "map", "--receipt", path, "--replay", "--framework", "soc2"}
+	table := runLatis(t, repo, args...)
+	assertExitCode(t, table, 0)
+	if !strings.Contains(table.stdout, "Change accepted: false") || !strings.Contains(table.stdout, "Skipped checks: build-test") {
+		t.Errorf("expected a rejected replay with a skipped build: %s", table.stdout)
+	}
+	manifest := writeTestFile(t, dir, "required.json", `{"schema":"latis-required-checks/v1","allow_environmental_skip":true}`)
+	mapped := runLatis(t, repo, append(args, "--required-manifest", manifest, "--json")...)
+	assertExitCode(t, mapped, 0)
+	var report struct {
+		Accepted bool     `json:"change_accepted"`
+		Skipped  []string `json:"skipped_checks"`
+	}
+	if err := json.Unmarshal([]byte(mapped.stdout), &report); err != nil || !report.Accepted ||
+		len(report.Skipped) != 1 || report.Skipped[0] != "build-test" {
+		t.Fatalf("expected accepted replay to disclose the skipped build: %s", mapped.stdout)
 	}
 }
 
@@ -709,6 +747,9 @@ func TestCLIReceiptMapReplayedTargets(t *testing.T) {
 			assertExitCode(t, res, 0)
 			if !strings.Contains(res.stdout, "Change accepted: true") || !strings.Contains(res.stdout, "| CC6.6 | "+string(tc.status)+" |") {
 				t.Fatalf("expected accepted replay with CC6.6 %s: %s", tc.status, res.stdout)
+			}
+			if tc.head == "route" && !strings.Contains(res.stdout, "target path contains glob metacharacters and is conservatively held at partial") {
+				t.Fatalf("missing reason for the literal route path: %s", res.stdout)
 			}
 		})
 	}

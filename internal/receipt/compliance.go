@@ -63,6 +63,7 @@ type ComplianceReport struct {
 	StepID         string              `json:"step_id,omitempty"`
 	ChangeAccepted bool                `json:"change_accepted"`
 	Scope          string              `json:"scope"`
+	SkippedChecks  []string            `json:"skipped_checks,omitempty"`
 	Reasons        []string            `json:"reasons,omitempty"`
 	Controls       []ComplianceControl `json:"controls"`
 }
@@ -197,7 +198,9 @@ func MapCompliance(r *Receipt, verify VerifyResult, audit *AuditControlInput, fr
 		HeadCommitSHA: verify.HeadCommitSHA,
 		StepID:        verify.StepID,
 		Scope:         "technical evidence for the evaluated change",
+		SkippedChecks: slices.Clone(verify.SkippedChecks),
 	}
+	slices.Sort(report.SkippedChecks)
 	integrity, integrityReasons := VerifyIntegrity(r)
 	signatureMatches := integrity == IntegrityValid && complianceSignatureMatches(r.Signature, verify)
 	report.ChangeAccepted = signatureMatches && complianceReceiptAccepted(r, verify)
@@ -216,8 +219,9 @@ func MapCompliance(r *Receipt, verify VerifyResult, audit *AuditControlInput, fr
 		evidence.TrustedProducer = verify.TrustedProducer
 		evidence.KeyID = verify.verifiedSignature.KeyID
 	}
-	coveredRules, activeRules := complianceRuleEvidence(r, audit, verify.TargetFilesBound)
-	hasLiveProbe := report.ChangeAccepted && checkedComplianceProbe(r, verify.SkippedChecks)
+	coverage := complianceRuleCoverage(r, verify.TargetFilesBound)
+	activeRules := activeComplianceRules(r, audit)
+	hasLiveProbe := report.ChangeAccepted && checkedComplianceProbe(r, report.SkippedChecks)
 
 	for _, m := range complianceMappings {
 		if len(selected) != 0 && !selected[m.framework] {
@@ -231,7 +235,7 @@ func MapCompliance(r *Receipt, verify VerifyResult, audit *AuditControlInput, fr
 				c.EvidenceRefs.ActiveRuleIDs = append(c.EvidenceRefs.ActiveRuleIDs, rule)
 			}
 		}
-		c.Status, c.Reason = classifyComplianceControl(m, c.EvidenceRefs, report.ChangeAccepted, hasLiveProbe, coveredRules)
+		c.Status, c.Reason = classifyComplianceControl(m, c.EvidenceRefs, report.ChangeAccepted, hasLiveProbe, coverage)
 		report.Controls = append(report.Controls, c)
 	}
 	return report, nil
@@ -257,30 +261,51 @@ func complianceSignatureMatches(sig *SignatureEntry, verify VerifyResult) bool {
 		*sig == verify.verifiedSignature
 }
 
-func complianceRuleEvidence(r *Receipt, audit *AuditControlInput, targetsBound bool) (covered, active map[model.RuleID]bool) {
-	covered, active = make(map[model.RuleID]bool), make(map[model.RuleID]bool)
-	if r == nil {
-		return covered, active
+type ruleCoverage struct {
+	allTargets    map[model.RuleID]bool
+	hasGlobTarget bool
+}
+
+func complianceRuleCoverage(r *Receipt, targetsBound bool) ruleCoverage {
+	var coverage ruleCoverage
+	if r == nil || !targetsBound || len(r.TargetFiles) == 0 {
+		return coverage
+	}
+	for _, file := range r.TargetFiles {
+		clean, err := ValidateConfinedRelPath(file)
+		if err != nil || file != clean {
+			return coverage
+		}
+		// A bound file can have a literal glob character. Keep exact matches
+		// so we can distinguish these paths from missing step findings.
+		if strings.ContainsAny(file, "*?[") {
+			coverage.hasGlobTarget = true
+		}
 	}
 
-	// Rule-only target checks filter out warnings. Only explicit file/rule
-	// pairs are checked for remaining warnings as well as errors. Exact
-	// membership below requires every target to match a canonical path.
+	// Rule-only checks filter out warnings. Only explicit file/rule pairs
+	// are checked for remaining warnings as well as errors.
 	filesByRule := make(map[model.RuleID]map[string]bool)
 	for _, f := range r.StepFindings {
-		if !targetsBound || !IsCanonicalTargetPath(f.File) {
-			continue
-		}
 		if filesByRule[f.RuleID] == nil {
 			filesByRule[f.RuleID] = make(map[string]bool)
 		}
 		filesByRule[f.RuleID][f.File] = true
 	}
+	coverage.allTargets = make(map[model.RuleID]bool)
 	for rule, files := range filesByRule {
-		covered[rule] = len(r.TargetFiles) > 0 && !slices.ContainsFunc(r.TargetFiles, func(file string) bool {
+		coverage.allTargets[rule] = !slices.ContainsFunc(r.TargetFiles, func(file string) bool {
 			return !files[file]
 		})
 	}
+	return coverage
+}
+
+func activeComplianceRules(r *Receipt, audit *AuditControlInput) map[model.RuleID]bool {
+	if r == nil {
+		return nil
+	}
+	active := make(map[model.RuleID]bool)
 	for _, f := range r.FindingRefs {
 		// A receipt's reported violation is still evidence of a gap when a
 		// mutable ledger annotation claims it was a false positive.
@@ -295,7 +320,7 @@ func complianceRuleEvidence(r *Receipt, audit *AuditControlInput, targetsBound b
 			}
 		}
 	}
-	return covered, active
+	return active
 }
 
 func matchedComplianceObligations(r *Receipt, check complianceCheck) []string {
@@ -318,7 +343,7 @@ func checkedComplianceProbe(r *Receipt, skippedChecks []string) bool {
 	})
 }
 
-func classifyComplianceControl(mapping complianceMapping, refs ComplianceEvidenceRefs, accepted, hasLiveProbe bool, coveredRules map[model.RuleID]bool) (ComplianceStatus, string) {
+func classifyComplianceControl(mapping complianceMapping, refs ComplianceEvidenceRefs, accepted, hasLiveProbe bool, coverage ruleCoverage) (ComplianceStatus, string) {
 	check := mapping.check
 	switch {
 	case len(refs.ActiveRuleIDs) > 0:
@@ -333,8 +358,10 @@ func classifyComplianceControl(mapping complianceMapping, refs ComplianceEvidenc
 		return CompliancePartial, "the receipt lacks a verified live exposure check"
 	case check.needsSignature && refs.TrustedProducer != ProducerVerified:
 		return CompliancePartial, "the change was accepted without a verified producer signature"
-	case slices.ContainsFunc(check.rules, func(rule model.RuleID) bool { return !coveredRules[rule] }):
+	case slices.ContainsFunc(check.rules, func(rule model.RuleID) bool { return !coverage.allTargets[rule] }):
 		return CompliancePartial, "need verified step findings for each mapped rule on every target file"
+	case len(check.rules) > 0 && coverage.hasGlobTarget:
+		return CompliancePartial, "target path contains glob metacharacters and is conservatively held at partial"
 	default:
 		return ComplianceSatisfied, "verified evidence covers this check within the evaluated change"
 	}

@@ -10,7 +10,7 @@ Latis is a deterministic security, post-quantum cryptography (PQC), and coding-a
 - Constrain agentic migration (`latis migrate`) to one wave step's target files, actively enforce `.latis/agent-policy.json` tool boundaries inside the built-in HTTP BYOK dispatcher (`internal/agentpolicy`), and reject out-of-scope edits, file deletions, and masking exemptions.
 - Verify committed git objects, checked proof certificates, and content-addressed `latis-receipt/v1` verification receipts independently with `latis verify-step`, `latis proof`, `latis receipt verify`, and `latis mcp` (7 passive tools including `latis_receipt_verify`) without needing to run `latis migrate`.
 - Use `latis receipt keygen` and `sign` to attest to an intact receipt. A caller-selected producer authenticated by `receipt verify --public-key` can substitute for replay while Git binding, provenance, scope, and obligations still govern acceptance.
-- `latis receipt map` links technical controls to the verified change. An active mapped violation prevents satisfaction. Audit annotations alone cannot establish compliance.
+- `latis receipt map` links technical controls to the verified change and lists skipped checks. It honors `--required-manifest <path>` just like `receipt verify`. An active mapped violation prevents satisfaction. Audit annotations alone cannot establish compliance.
 - Track verification coverage and provenance (`static`, `wire`, `runtime`, `challenger`, `human`) in `.latis/audit-state.json` and waivers (with optional expiry and reason) in `.latis/feedback.json`.
 
 ## Explicit non-goals

@@ -64,6 +64,26 @@ func TestMapComplianceRequiresEachRuleOnEveryTarget(t *testing.T) {
 	}
 }
 
+func TestMapCompliancePreservesSkippedChecks(t *testing.T) {
+	t.Parallel()
+	in := makePassingAcceptanceInput(t)
+	in.Replay = receipt.ReplayEnvironmentalSkipped
+	in.AllowEnvironmentalSkip = true
+	in.SkippedChecks = []string{"latis-verify-sshd", "build-test"}
+	result := resealComplianceReceipt(t, in)
+	report, err := receipt.MapCompliance(in.Receipt, result, nil, "soc2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(result.SkippedChecks, in.SkippedChecks) {
+		t.Fatalf("mapping reordered verification checks: %v", result.SkippedChecks)
+	}
+	result.SkippedChecks[0] = "changed"
+	if !report.ChangeAccepted || !slices.Equal(report.SkippedChecks, []string{"build-test", "latis-verify-sshd"}) {
+		t.Fatalf("accepted=%t, skipped checks=%v", report.ChangeAccepted, report.SkippedChecks)
+	}
+}
+
 func TestMapComplianceLimitsSatisfactionToCoveredRules(t *testing.T) {
 	t.Parallel()
 	in := tlsStepEvidence(t)
@@ -304,26 +324,46 @@ func signedComplianceResult(t *testing.T, in receipt.AcceptanceInput) receipt.Ve
 
 func TestMapComplianceRequiresCanonicalGitTargets(t *testing.T) {
 	t.Parallel()
-	for _, path := range []string{"./legacy/Dockerfile", "legacy/*", "legacy/?", "legacy/[ab]", "nope"} {
-		t.Run(path, func(t *testing.T) {
+	const missing = "need verified step findings for each mapped rule on every target file"
+	const glob = "target path contains glob metacharacters and is conservatively held at partial"
+	for _, tc := range []struct {
+		path            string
+		bound, complete bool
+		reason          string
+	}{
+		{"./legacy/Dockerfile", true, true, missing},
+		{"legacy/*", true, true, glob},
+		{"legacy/?", true, true, glob},
+		{"app/[id]/route.ts", true, true, glob},
+		{"app/[id]/route.ts", true, false, missing},
+		{"app/[id]/route.ts", false, true, missing},
+		{"nope", false, true, missing},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
 			in := tlsStepEvidence(t)
 			r := in.Receipt
-			r.TargetFiles = []string{"cmd/app.go", path}
+			r.TargetFiles = []string{"cmd/app.go", tc.path}
+			if !tc.complete {
+				r.StepFindings = r.StepFindings[1:]
+			}
 			for i := range r.StepFindings {
 				if r.StepFindings[i].File == "tls/server.go" {
-					r.StepFindings[i].File = path
+					r.StepFindings[i].File = tc.path
 				}
 			}
 			result := signedComplianceResult(t, in)
 			// Even a positive Git lookup cannot make an alias or glob canonical.
-			result.TargetFilesBound = path != "nope"
-			report, err := receipt.MapCompliance(r, result, nil, "nist-ir-8547")
+			result.TargetFilesBound = tc.bound
+			report, err := receipt.MapCompliance(r, result, nil, "nist-ir-8547,soc2")
 			if err != nil {
 				t.Fatal(err)
 			}
 			c := complianceControl(t, report, "nist-ir-8547", "key-establishment")
-			if !report.ChangeAccepted || c.Status != receipt.CompliancePartial {
-				t.Fatalf("target %q: accepted=%t, status=%s", path, report.ChangeAccepted, c.Status)
+			if !report.ChangeAccepted || c.Status != receipt.CompliancePartial || c.Reason != tc.reason {
+				t.Fatalf("target %+v: accepted=%t, status=%s, reason=%q", tc, report.ChangeAccepted, c.Status, c.Reason)
+			}
+			if c := complianceControl(t, report, "soc2", "CC8.1"); c.Status != receipt.ComplianceSatisfied {
+				t.Fatalf("target changed a control without mapped rules: %+v", c)
 			}
 		})
 	}
