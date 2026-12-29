@@ -370,8 +370,8 @@ func (s supplyChainScan) credentials(text string, line int, pypi bool) {
 		return
 	}
 	for _, m := range scAssignment.FindAllStringSubmatch(text, -1) {
-		// YAML keys are checked structurally. A colon in shell text can be a diagnostic.
-		if m[2] == "=" || isRegistryConfig(strings.ToLower(path.Base(s.fp.File))) {
+		// Require a known secret prefix for colons in free text to avoid matching diagnostics.
+		if m[2] == "=" || isRegistryConfig(strings.ToLower(path.Base(s.fp.File))) || hasKnownSecretPrefix(strings.Trim(m[3], "\"'")) {
 			s.credential(m[1], m[3], line, pypi)
 		}
 	}
