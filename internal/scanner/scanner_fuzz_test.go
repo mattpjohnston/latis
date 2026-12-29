@@ -26,6 +26,8 @@ func FuzzScanFileBytes(f *testing.F) {
 	if err != nil {
 		f.Fatal(err)
 	}
+	agentPol := pol
+	agentPol.Pack = model.PackAgentSec
 
 	seeds := []struct {
 		extIdx uint8
@@ -41,6 +43,10 @@ func FuzzScanFileBytes(f *testing.F) {
 		{7, "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA\n-----END CERTIFICATE-----\n"},
 		{8, "Port 22\nKexAlgorithms curve25519-sha256,diffie-hellman-group14-sha256\nHostKeyAlgorithms ssh-rsa,ecdsa-sha2-nistp256\nPubkeyAcceptedAlgorithms ssh-ed25519\n"},
 		{9, "FROM alpine:3.19\nRUN apk add openssl=3.0.13-r0\n"},
+		// MCP tool handlers for the agent-sec source rules.
+		{0, "package app\nimport (\n\t\"os\"\n\t\"os/exec\"\n\t\"github.com/mark3labs/mcp-go/mcp\"\n)\nfunc h(req mcp.CallToolRequest) error {\n\tp := req.GetString(\"p\", \"\")\n\tif p == \"\" || p[0] == '/' { return nil }\n\t_, _ = os.ReadFile(p)\n\treturn exec.Command(\"sh\", \"-c\", \"cat \"+p).Run()\n}\n"},
+		{1, "import os, subprocess\nfrom mcp.server.fastmcp import FastMCP\nmcp = FastMCP('x')\n@mcp.tool()\ndef run(cmd: str, *rest, **kw):\n    try:\n        subprocess.run(f\"ls {cmd}\", shell=True)\n    except OSError as e:\n        return str(os.environ)\n    return [open(r) for r in rest if r not in kw]\n"},
+		{3, "import fs from 'node:fs';\nserver.tool('x', {}, async ({ path, n: [m] = [], ...rest }, extra) => {\n  if (!path.startsWith(root + '/') && path !== root) throw new Error(`${path}`);\n  return fetch(rest?.url ?? path, { headers: { a: process.env.X_TOKEN } });\n});\n"},
 		// Edge cases: empty and malformed bytes across extensions.
 		{0, ""},
 		{4, "server { {{{"},
@@ -65,6 +71,12 @@ func FuzzScanFileBytes(f *testing.F) {
 		for i, finding := range fp.Findings {
 			if invErr := finding.ValidateInvariants(); invErr != nil {
 				t.Fatalf("ScanFileBytes(%q) finding[%d] violated invariants: %v (finding=%+v)", rel, i, invErr, finding)
+			}
+		}
+		agentFP, _ := scanner.ScanFileBytes(rel, data, agentPol, &assets)
+		for i, finding := range agentFP.Findings {
+			if invErr := finding.ValidateInvariants(); invErr != nil || !policy.IsAgentSecRule(finding.RuleID) {
+				t.Fatalf("ScanFileBytes(%q) agent-sec finding[%d] invalid: %v (finding=%+v)", rel, i, invErr, finding)
 			}
 		}
 		for i, asset := range assets {

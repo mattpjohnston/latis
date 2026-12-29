@@ -59,11 +59,15 @@ type agentSecEmitter struct {
 }
 
 var agentSecRemediations = map[model.RuleID]string{
-	policy.RuleAgentSecRemoteTransport: "Use verified HTTPS/WSS transport with explicit authentication (headers/auth/oauth) for remote MCP servers, or confine local servers to loopback/stdio.",
-	policy.RuleAgentSecSecretInConfig:  "Remove hardcoded credentials from agent configs and reference runtime environment variables (such as ${ENV_VAR}) or a secret store.",
-	policy.RuleAgentSecUnsafeSandbox:   "Keep sandboxing enabled, remove bypass flags, and replace wildcard tool approvals with narrowly scoped explicit allowlists.",
-	policy.RuleAgentSecPathScope:       "Confine agent filesystem and network scopes to explicit repository directories without '/', '..', home secret paths, or standalone '**' globs.",
-	policy.RuleAgentSecCITrigger:       "Restrict untrusted pull_request_target/issue_comment/MR coding-agent workflows to read-only permissions or gated maintainer approval without exposing secrets.",
+	policy.RuleAgentSecRemoteTransport:   "Use verified HTTPS/WSS transport with explicit authentication (headers/auth/oauth) for remote MCP servers, or confine local servers to loopback/stdio.",
+	policy.RuleAgentSecSecretInConfig:    "Remove hardcoded credentials from agent configs and reference runtime environment variables (such as ${ENV_VAR}) or a secret store.",
+	policy.RuleAgentSecUnsafeSandbox:     "Keep sandboxing enabled, remove bypass flags, and replace wildcard tool approvals with narrowly scoped explicit allowlists.",
+	policy.RuleAgentSecPathScope:         "Confine agent filesystem and network scopes to explicit repository directories without '/', '..', home secret paths, or standalone '**' globs.",
+	policy.RuleAgentSecToolCommandTaint:  "Run a constant binary with an argument vector (no shell, sh -c, or eval) and pass tool arguments as separate argv entries.",
+	policy.RuleAgentSecToolSSRF:          "Pin the scheme and host, check the parsed host against an explicit allowlist, or reject private, loopback, and metadata addresses before sending the request.",
+	policy.RuleAgentSecToolPathTraversal: "Resolve the path and confine it to an explicit root before use (os.OpenRoot, filepath.Rel plus a '..' check, startsWith(root + sep), or Path.resolve().is_relative_to(root)).",
+	policy.RuleAgentSecCredentialLeak:    "Return, log, or send only the specific non-secret values the tool needs; never the whole environment or credential variables.",
+	policy.RuleAgentSecCITrigger:         "Restrict untrusted pull_request_target/issue_comment/MR coding-agent workflows to read-only permissions or gated maintainer approval without exposing secrets.",
 }
 
 func agentSecRemediation(ruleID model.RuleID, relPath string) string {

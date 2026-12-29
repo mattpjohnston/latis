@@ -27,6 +27,10 @@ const (
 	RuleAgentSecPathScope              model.RuleID = "LATIS-AGENT-004"
 	RuleAgentSecCITrigger              model.RuleID = "LATIS-AGENT-005"
 	RuleAgentSecPolicyInvalid          model.RuleID = "LATIS-AGENT-006"
+	RuleAgentSecToolCommandTaint       model.RuleID = "LATIS-AGENT-007"
+	RuleAgentSecToolSSRF               model.RuleID = "LATIS-AGENT-008"
+	RuleAgentSecToolPathTraversal      model.RuleID = "LATIS-AGENT-009"
+	RuleAgentSecCredentialLeak         model.RuleID = "LATIS-AGENT-010" //nolint:gosec // 2026-12-29: G101 false positive on canonical rule ID constant name, not a credential
 	RuleGateAgentSecRegression         model.RuleID = "LATIS-GATE-005"
 	RuleSupplyChainUnpinnedAction      model.RuleID = "LATIS-SC-001"
 	RuleSupplyChainUnpinnedImage       model.RuleID = "LATIS-SC-002"
@@ -222,6 +226,38 @@ var canonicalRules = []model.RuleMeta{
 		DefaultSeverity:  model.SeverityError,
 	},
 	{
+		ID:               RuleAgentSecToolCommandTaint,
+		Pack:             model.PackAgentSec,
+		Name:             "ToolArgumentCommandInjection",
+		ShortDescription: "MCP or agent tool handler passes caller-controlled arguments to a shell or code evaluator",
+		FullDescription:  "Tool handlers must run programs with a constant binary and argument vector. Interpolating tool arguments into shell strings, sh -c scripts, or eval lets a prompt-injected caller execute arbitrary commands.",
+		DefaultSeverity:  model.SeverityError,
+	},
+	{
+		ID:               RuleAgentSecToolSSRF,
+		Pack:             model.PackAgentSec,
+		Name:             "ToolArgumentServerSideRequestForgery",
+		ShortDescription: "MCP or agent tool handler requests a caller-controlled URL without a host guard",
+		FullDescription:  "Tool handlers that fetch URLs derived from tool arguments must pin the scheme and host, check an explicit host allowlist, or reject private, loopback, and cloud metadata addresses before connecting.",
+		DefaultSeverity:  model.SeverityError,
+	},
+	{
+		ID:               RuleAgentSecToolPathTraversal,
+		Pack:             model.PackAgentSec,
+		Name:             "ToolArgumentPathTraversal",
+		ShortDescription: "MCP or agent tool handler uses a caller-controlled path without root confinement",
+		FullDescription:  "Tool handlers that read or write paths derived from tool arguments must confine the resolved path to an explicit root before filesystem access, so parent traversal and absolute paths cannot escape it.",
+		DefaultSeverity:  model.SeverityError,
+	},
+	{
+		ID:               RuleAgentSecCredentialLeak,
+		Pack:             model.PackAgentSec,
+		Name:             "ToolEnvironmentCredentialExposure",
+		ShortDescription: "MCP or agent tool handler exposes environment credentials in results, logs, or requests",
+		FullDescription:  "Tool handlers must not return, log, or transmit the full process environment or secret environment variables, because tool results and logs enter model context and transcripts.",
+		DefaultSeverity:  model.SeverityError,
+	},
+	{
 		ID:               RuleGateAgentSecRegression,
 		Pack:             model.PackAgentSec,
 		Name:             "AgentSecurityPostureRegression",
@@ -295,6 +331,10 @@ func IsAgentSecRule(id model.RuleID) bool {
 		RuleAgentSecPathScope,
 		RuleAgentSecCITrigger,
 		RuleAgentSecPolicyInvalid,
+		RuleAgentSecToolCommandTaint,
+		RuleAgentSecToolSSRF,
+		RuleAgentSecToolPathTraversal,
+		RuleAgentSecCredentialLeak,
 		RuleGateAgentSecRegression:
 		return true
 	default:

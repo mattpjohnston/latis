@@ -509,8 +509,8 @@ func TestRuleCatalogPackAssignments(t *testing.T) {
 	if pqcCount != 12 {
 		t.Fatalf("expected 12 PQC rules, got %d", pqcCount)
 	}
-	if len(agentSecRules) != 7 {
-		t.Fatalf("expected 7 agent-sec rules, got %d", len(agentSecRules))
+	if len(agentSecRules) != 11 {
+		t.Fatalf("expected 11 agent-sec rules, got %d", len(agentSecRules))
 	}
 	wantHardening := []model.RuleID{
 		policy.RuleHardeningWAF,

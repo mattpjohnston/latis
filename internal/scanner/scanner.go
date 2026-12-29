@@ -666,6 +666,7 @@ func scanFileBytesWithContext(relPath string, data []byte, pol policy.Policy, as
 
 	if runAgentSec {
 		scanAgentSecFile(relPath, data, lines, pol, &fp)
+		scanAgentToolSource(relPath, data, lines, pol, &fp)
 	}
 	if runSupplyChain {
 		scanSupplyChain(data, lines, &fp)
