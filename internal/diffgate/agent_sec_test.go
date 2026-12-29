@@ -357,3 +357,58 @@ func TestDiffGateAgentPolicySemanticDiff(t *testing.T) {
 		}
 	})
 }
+
+func TestDiffGateToolHandlerRegressions(t *testing.T) {
+	t.Parallel()
+
+	const header = "import os\nimport requests\nfrom mcp.server.fastmcp import FastMCP\nmcp = FastMCP(\"demo\")\n\n@mcp.tool()\ndef run(value: str) -> str:\n"
+	const unsafeCommand = "    os.system(value)\n"
+	evaluate := func(t *testing.T, base, head string, pack model.PackID) *model.DiffResult {
+		t.Helper()
+		r := newGitTestRepo(t)
+		r.write("server.py", header+base)
+		r.commitAll("base")
+		r.write("server.py", header+head)
+		r.write("notes.md", "changed\n")
+		r.commitAll("head")
+		res, err := diffgate.EvaluateRange(context.Background(), r.dir, "HEAD~1..HEAD", policyWithPack(t, pack))
+		if err != nil {
+			t.Fatalf("EvaluateRange(%s): %v", pack, err)
+		}
+		return res
+	}
+
+	for _, tc := range []struct {
+		name, base, head string
+		want             int
+		mentions         string
+	}{
+		{"command injection", "    return value\n", unsafeCommand, 1, string(policy.RuleAgentSecToolCommandTaint)},
+		{"request forgery", "    return value\n", "    return requests.get(value).text\n", 1, string(policy.RuleAgentSecToolSSRF)},
+		{"path traversal", "    return value\n", "    return open(value).read()\n", 1, string(policy.RuleAgentSecToolPathTraversal)},
+		{"credential exposure", "    return value\n", "    return str(os.environ)\n", 1, string(policy.RuleAgentSecCredentialLeak)},
+		{"existing flow moved to another line", unsafeCommand, "    value = value.strip()\n" + unsafeCommand, 0, ""},
+		{"second identical flow", unsafeCommand, unsafeCommand + unsafeCommand, 1, string(policy.RuleAgentSecToolCommandTaint)},
+		{"new exemption on a new flow", "    return value\n", "    os.system(value)  # latis-exempt: trusted input\n", 1, "exemption"},
+		{"new exemption on an existing flow", unsafeCommand, "    os.system(value)  # latis-exempt: trusted input\n", 1, "exemption"},
+		{"flow removed", unsafeCommand, "    return value\n", 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			res := evaluate(t, tc.base, tc.head, model.PackAgentSec)
+			if len(res.Regressions) != tc.want || (res.GateStatus == model.GateFail) != (tc.want > 0) {
+				t.Fatalf("status=%s regressions=%+v, want %d", res.GateStatus, res.Regressions, tc.want)
+			}
+			for _, reg := range res.Regressions {
+				if reg.RuleID != policy.RuleGateAgentSecRegression || !strings.Contains(reg.Message, tc.mentions) {
+					t.Errorf("regression %s %q, want %s mentioning %q", reg.RuleID, reg.Message, policy.RuleGateAgentSecRegression, tc.mentions)
+				}
+			}
+			for _, pack := range []model.PackID{model.PackPQC, model.PackHardening, model.PackSupplyChain} {
+				if other := evaluate(t, tc.base, tc.head, pack); other.GateStatus != model.GatePass {
+					t.Errorf("pack %s reported tool handler regressions: %+v", pack, other.Regressions)
+				}
+			}
+		})
+	}
+}

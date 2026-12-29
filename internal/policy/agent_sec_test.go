@@ -190,6 +190,10 @@ func TestAgentSecRulesInCatalog(t *testing.T) {
 		policy.RuleAgentSecPathScope,
 		policy.RuleAgentSecCITrigger,
 		policy.RuleAgentSecPolicyInvalid,
+		policy.RuleAgentSecToolCommandTaint,
+		policy.RuleAgentSecToolSSRF,
+		policy.RuleAgentSecToolPathTraversal,
+		policy.RuleAgentSecCredentialLeak,
 		policy.RuleGateAgentSecRegression,
 	}
 

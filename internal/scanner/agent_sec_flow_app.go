@@ -1,0 +1,574 @@
+package scanner
+
+import (
+	"strings"
+
+	"github.com/odvcencio/gotreesitter"
+)
+
+type appFlowLowerer struct {
+	*flowFile
+	lang *gotreesitter.Language
+	src  []byte
+}
+
+// lowerAppFlow lowers Python, JavaScript, and TypeScript, whose tree-sitter node kinds rarely
+// overlap and mean the same thing where they do.
+func lowerAppFlow(ext string, data []byte) *flowFile {
+	tree, lang, src, _, _, ok := parseAppTree(ext, data, true)
+	if !ok {
+		return nil
+	}
+	l := &appFlowLowerer{flowFile: newFlowFile(), lang: lang, src: src}
+	return l.finish(l.seq(tree.RootNode()))
+}
+
+func (l *appFlowLowerer) field(n *gotreesitter.Node, name string) *gotreesitter.Node {
+	return n.ChildByFieldName(name, l.lang)
+}
+
+func (l *appFlowLowerer) named(n *gotreesitter.Node) []*gotreesitter.Node {
+	var out []*gotreesitter.Node
+	for i := 0; i < n.ChildCount(); i++ {
+		if c := n.Child(i); c.IsNamed() && c.Type(l.lang) != "comment" {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (l *appFlowLowerer) all(nodes []*gotreesitter.Node) []*flowNode {
+	out := make([]*flowNode, 0, len(nodes))
+	for _, c := range nodes {
+		if k := l.node(c); k != nil {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+func (l *appFlowLowerer) seq(n *gotreesitter.Node) *flowNode {
+	return flowOf(flowSeq, mappedLine(n, nil), l.all(l.named(n))...)
+}
+
+// first lowers the first named child, which may be missing in recovered syntax trees.
+func (l *appFlowLowerer) first(n *gotreesitter.Node) *flowNode {
+	if kids := l.named(n); len(kids) > 0 {
+		return l.node(kids[0])
+	}
+	return nil
+}
+
+// op returns the operator token of a binary, unary, or assignment node.
+func (l *appFlowLowerer) op(n *gotreesitter.Node, field string) string {
+	if o := l.field(n, field); o != nil {
+		return o.Type(l.lang)
+	}
+	return ""
+}
+
+func (l *appFlowLowerer) node(n *gotreesitter.Node) *flowNode {
+	if n == nil || l.depth > maxFlowDepth {
+		return nil
+	}
+	l.depth++
+	defer func() { l.depth-- }()
+	line, kind := mappedLine(n, nil), n.Type(l.lang)
+	switch kind {
+	case "identifier", "this", "shorthand_property_identifier_pattern":
+		return flowNamed(flowName, line, n.Text(l.src))
+	case "undefined", "null", "none", "true", "false", "integer", "float", "number":
+		return flowNamed(flowLiteral, line, n.Text(l.src))
+	case "shorthand_property_identifier":
+		return flowNamed(flowKeyword, line, n.Text(l.src), flowNamed(flowName, line, n.Text(l.src)))
+	case "regex":
+		return flowNamed(flowStr, line, l.text(l.field(n, "pattern")))
+	case "string", "template_string", "concatenated_string":
+		return l.str(n, line)
+	case "import_statement", "import_from_statement":
+		l.importStatement(n)
+		return nil
+	case "attribute", "member_expression":
+		key := l.field(n, "attribute")
+		if key == nil {
+			key = l.field(n, "property")
+		}
+		return flowNamed(flowMember, line, l.text(key), l.node(l.field(n, "object")))
+	case "subscript", "subscript_expression":
+		kids := l.named(n)
+		if len(kids) < 2 || kids[len(kids)-1].Type(l.lang) == "slice" {
+			return flowOf(flowSlice, line, l.first(n))
+		}
+		return flowOf(flowIndex, line, l.node(kids[0]), l.node(kids[len(kids)-1]))
+	case "call", "call_expression", "new_expression":
+		return l.callNode(n, line)
+	case "await", "await_expression", "parenthesized_expression", "as_expression", "satisfies_expression", "non_null_expression":
+		return flowOf(flowPass, line, l.first(n))
+	case "type_assertion":
+		if kids := l.all(l.named(n)); len(kids) > 0 { // type arguments lower to nothing
+			return flowOf(flowPass, line, kids[len(kids)-1])
+		}
+		return nil
+	case "list_splat", "dictionary_splat", "spread_element", "rest_pattern", "list_splat_pattern", "dictionary_splat_pattern":
+		out := l.seq(n)
+		out.op = flowSplat
+		return out
+	case "dictionary", "list", "tuple", "set", "expression_list", "object", "array":
+		out := l.seq(n)
+		out.op = flowList
+		return out
+	case "pattern_list", "tuple_pattern", "list_pattern", "object_pattern", "array_pattern":
+		return l.pattern(n, line)
+	case "assignment_pattern", "object_assignment_pattern":
+		return l.node(l.field(n, "left"))
+	case "pair", "keyword_argument", "pair_pattern":
+		key := l.field(n, "key")
+		if key == nil {
+			key = l.field(n, "name")
+		}
+		value := l.node(l.field(n, "value"))
+		if name := l.keyName(key); name != "" {
+			return flowNamed(flowKeyword, line, name, value)
+		}
+		return flowOf(flowList, line, l.node(key), value)
+	case "list_comprehension", "set_comprehension", "generator_expression", "dictionary_comprehension":
+		kids := l.named(n)
+		if len(kids) == 0 {
+			return nil
+		}
+		return flowOf(flowList, line, append(l.all(kids[1:]), l.node(kids[0]))...)
+	case "for_in_clause":
+		return flowOf(flowSeq, line, flowOf(flowAssign, line, l.node(l.field(n, "left")), l.node(l.field(n, "right"))))
+	case "binary_operator", "binary_expression", "boolean_operator":
+		return l.binary(n, line, l.op(n, "operator"), l.field(n, "left"), l.field(n, "right"))
+	case "comparison_operator":
+		if kids := l.named(n); len(kids) == 2 {
+			return l.binary(n, line, l.op(n, "operators"), kids[0], kids[1])
+		}
+		return l.seq(n)
+	case "not_operator":
+		return flowOf(flowNot, line, l.node(l.field(n, "argument")))
+	case "unary_expression":
+		arg := l.node(l.field(n, "argument"))
+		if l.op(n, "operator") == "!" {
+			return flowOf(flowNot, line, arg)
+		}
+		return flowOf(flowOther, line, arg)
+	case "conditional_expression", "ternary_expression":
+		kids := l.all(l.named(n))
+		if len(kids) != 3 {
+			return flowOf(flowSeq, line, kids...)
+		}
+		if kind == "conditional_expression" {
+			kids[0], kids[1] = kids[1], kids[0]
+		}
+		return flowOf(flowCond, line, kids...)
+	case "assignment", "assignment_expression", "variable_declarator", "named_expression", "augmented_assignment", "augmented_assignment_expression":
+		return l.assignment(n, line)
+	case "with_item":
+		return l.node(l.field(n, "value"))
+	case "as_pattern":
+		if alias := l.field(n, "alias"); alias != nil && alias.ChildCount() > 0 {
+			return flowOf(flowAssign, line, l.node(alias.Child(0)), l.first(n))
+		}
+		return l.first(n)
+	case "decorated_definition":
+		return l.decorated(n)
+	case "function_definition", "function_declaration", "method_definition", "function_expression", "generator_function_declaration", "arrow_function", "lambda":
+		return l.funcNode(n, line, kind)
+	case "class_definition", "class_declaration":
+		out := l.node(l.field(n, "body"))
+		if out != nil {
+			out.decl = true
+		}
+		return out
+	case "if_statement", "elif_clause":
+		return l.ifNode(n, line)
+	case "for_statement", "for_in_statement", "while_statement":
+		return l.loop(n, line)
+	case "try_statement":
+		return l.try(n, line)
+	case "switch_statement", "match_statement":
+		return l.switchNode(n, line)
+	case "return_statement":
+		out := l.seq(n)
+		out.op = flowReturn
+		return out
+	case "raise_statement", "throw_statement", "break_statement", "continue_statement":
+		out := l.seq(n)
+		out.op = flowExit
+		return out
+	case "assert_statement":
+		out := l.seq(n)
+		out.op = flowAssert
+		return out
+	case "comment", "type_annotation", "type_arguments", "type_parameters", "interface_declaration", "type_alias_declaration", "type":
+		return nil
+	case "export_statement", "expression_statement":
+		out := l.seq(n)
+		if len(out.kids) == 1 {
+			return out.kids[0] // keeps an exported function a deferrable declaration
+		}
+		return out
+	default:
+		return l.seq(n)
+	}
+}
+
+func (l *appFlowLowerer) text(n *gotreesitter.Node) string {
+	if n == nil {
+		return ""
+	}
+	return strings.TrimSpace(n.Text(l.src))
+}
+
+func (l *appFlowLowerer) keyName(key *gotreesitter.Node) string {
+	if key == nil {
+		return ""
+	}
+	switch key.Type(l.lang) {
+	case "property_identifier", "identifier":
+		if parent := key.Parent(); parent != nil && parent.Type(l.lang) == "pair" && key.Type(l.lang) == "identifier" {
+			return "" // a Python dict key that is a variable
+		}
+		return l.text(key)
+	case "string":
+		return l.str(key, 0).literal()
+	default:
+		return ""
+	}
+}
+
+func (l *appFlowLowerer) str(n *gotreesitter.Node, line int) *flowNode {
+	out := flowOf(flowJoin, line)
+	var lit strings.Builder
+	flush := func() {
+		if lit.Len() > 0 {
+			out.kids = append(out.kids, flowNamed(flowStr, line, lit.String()))
+			lit.Reset()
+		}
+	}
+	for _, c := range l.named(n) {
+		switch c.Type(l.lang) {
+		case "string_content", "string_fragment":
+			lit.WriteString(c.Text(l.src))
+		case "escape_sequence":
+			raw := c.Text(l.src)
+			if unescaped, ok := jsUnescapeSequence(raw); ok {
+				raw = unescaped
+			}
+			lit.WriteString(raw)
+		case "interpolation", "template_substitution":
+			flush()
+			if value := l.first(c); value != nil {
+				out.kids = append(out.kids, value)
+			}
+		case "string":
+			flush()
+			out.kids = append(out.kids, l.str(c, line))
+		}
+	}
+	if len(out.kids) == 0 {
+		return flowNamed(flowStr, line, lit.String())
+	}
+	flush()
+	return flowOf(flowJoin, line, out.kids...)
+}
+
+func (l *appFlowLowerer) callNode(n *gotreesitter.Node, line int) *flowNode {
+	callee := l.field(n, "function")
+	if callee == nil {
+		callee = l.field(n, "constructor")
+	}
+	var args []*flowNode
+	if a := l.field(n, "arguments"); a != nil {
+		if a.Type(l.lang) == "argument_list" || a.Type(l.lang) == "arguments" {
+			args = l.all(l.named(a))
+		} else {
+			args = l.all([]*gotreesitter.Node{a}) // print(x for x in y), tagged templates
+		}
+	}
+	return l.call(line, l.node(callee), args)
+}
+
+func (l *appFlowLowerer) binary(n *gotreesitter.Node, line int, op string, left, right *gotreesitter.Node) *flowNode {
+	a, b := l.node(left), l.node(right)
+	switch op {
+	case "+":
+		return l.join(line, a, b)
+	case "%":
+		if a != nil && b != nil && a.op == flowStr {
+			args := []*flowNode{b}
+			if b.op == flowList {
+				args = b.kids
+			}
+			return formatFlow(line, a.name, args)
+		}
+	case "/":
+		return flowOf(flowPathDivide, line, a, b)
+	case "and", "&&":
+		return flowOf(flowAnd, line, a, b)
+	case "or", "||", "??":
+		return flowOf(flowOr, line, a, b)
+	case "==", "===", "is":
+		return l.equal(line, a, b)
+	case "!=", "!==", "is not":
+		return flowOf(flowNot, line, l.equal(line, a, b))
+	case "in":
+		if n.Type(l.lang) == "comparison_operator" {
+			return flowOf(flowIn, line, a, b)
+		}
+	case "not in":
+		return flowOf(flowNot, line, flowOf(flowIn, line, a, b))
+	}
+	return flowOf(flowOther, line, a, b)
+}
+
+func (l *appFlowLowerer) pattern(n *gotreesitter.Node, line int) *flowNode {
+	out := l.seq(n)
+	out.op = flowPattern
+	if n.Type(l.lang) == "object_pattern" {
+		for i, k := range out.kids {
+			if k.op == flowName {
+				out.kids[i] = flowNamed(flowKeyword, line, k.name, k)
+			}
+		}
+	}
+	return out
+}
+
+func (l *appFlowLowerer) assignment(n *gotreesitter.Node, line int) *flowNode {
+	left, right := l.field(n, "left"), l.field(n, "right")
+	if left == nil {
+		left, right = l.field(n, "name"), l.field(n, "value")
+	}
+	target, value := l.node(left), l.node(right)
+	if strings.HasPrefix(n.Type(l.lang), "augmented") {
+		value = l.join(line, l.node(left), value)
+	}
+	if value != nil && value.op == flowFunc && value.name == "" && target != nil {
+		value.name = target.name // lets a registration refer to the function by its variable
+	}
+	if target != nil && value != nil && target.op == flowPattern && value.op == flowList && len(target.kids) > 0 && len(target.kids) == len(value.kids) && target.kids[0].op != flowKeyword {
+		out := flowOf(flowSeq, line)
+		for i, t := range target.kids {
+			out.kids = append(out.kids, flowOf(flowAssign, line, t, value.kids[i]))
+		}
+		return out
+	}
+	return flowOf(flowAssign, line, target, value)
+}
+
+func (l *appFlowLowerer) decorated(n *gotreesitter.Node) *flowNode {
+	def := l.node(l.field(n, "definition"))
+	if def == nil || def.op != flowFunc {
+		return def
+	}
+	for _, c := range l.named(n) {
+		if c.Type(l.lang) != "decorator" {
+			continue
+		}
+		deco := l.seq(c)
+		if len(deco.kids) == 0 {
+			continue
+		}
+		callee, args := deco.kids[0], []*flowNode(nil)
+		if callee.op == flowCall {
+			callee, args = callee.kids[0], callee.kids[1:]
+		}
+		if level := registrationLevel(callee, args); level > def.handler {
+			def.handler = level
+			def.tool = registeredToolName(args)
+		}
+	}
+	return def
+}
+
+func (l *appFlowLowerer) funcNode(n *gotreesitter.Node, line int, kind string) *flowNode {
+	list := l.field(n, "parameters")
+	if list == nil {
+		list = l.field(n, "parameter")
+	}
+	var params []flowParam
+	if list != nil {
+		nodes := l.named(list)
+		if list.Type(l.lang) == "identifier" {
+			nodes = []*gotreesitter.Node{list}
+		}
+		for _, p := range nodes {
+			if param, ok := l.param(p); ok {
+				params = append(params, param)
+			}
+		}
+	}
+	body := l.field(n, "body")
+	fn := l.function(line, l.text(l.field(n, "name")), params, func() *flowNode {
+		out := l.node(body)
+		if out != nil && body.Type(l.lang) != "block" && body.Type(l.lang) != "statement_block" {
+			return flowOf(flowReturn, out.line, out)
+		}
+		return out
+	})
+	fn.decl = kind != "function_expression" && kind != "arrow_function" && kind != "lambda"
+	return fn
+}
+
+func (l *appFlowLowerer) param(p *gotreesitter.Node) (flowParam, bool) {
+	target := l.field(p, "pattern")
+	if target == nil {
+		target = l.field(p, "name")
+	}
+	switch p.Type(l.lang) {
+	case "identifier", "object_pattern", "array_pattern", "assignment_pattern", "rest_pattern", "list_splat_pattern", "dictionary_splat_pattern":
+		target = p
+	case "typed_parameter":
+		if kids := l.named(p); len(kids) > 0 {
+			target = kids[0]
+		}
+	}
+	typ := strings.TrimSpace(strings.TrimPrefix(l.text(l.field(p, "type")), ":"))
+	node := l.node(target)
+	if node == nil {
+		return flowParam{}, false
+	}
+	if node.op == flowSplat && len(node.kids) == 1 {
+		node = node.kids[0]
+	}
+	return flowParam{target: node, typ: typ}, true
+}
+
+func (l *appFlowLowerer) ifNode(n *gotreesitter.Node, line int) *flowNode {
+	out := flowOf(flowIf, line, l.node(l.field(n, "condition")), l.node(l.field(n, "consequence")), nil)
+	at := out
+	for i := 0; i < n.ChildCount(); i++ {
+		if n.FieldNameForChild(i, l.lang) != "alternative" {
+			continue
+		}
+		next := l.node(n.Child(i))
+		if next == nil {
+			continue
+		}
+		at.kids[2] = next
+		if next.op == flowIf {
+			at = next // elif clauses are siblings in the Python grammar
+		}
+	}
+	return out
+}
+
+func (l *appFlowLowerer) loop(n *gotreesitter.Node, line int) *flowNode {
+	body := flowOf(flowSeq, line)
+	iterated := l.field(n, "right")
+	if left := l.field(n, "left"); left != nil {
+		body.kids = append(body.kids, flowOf(flowAssign, line, l.node(left), l.node(iterated)))
+	} else {
+		iterated = l.field(n, "condition")
+	}
+	if b := l.node(l.field(n, "body")); b != nil {
+		body.kids = append(body.kids, b)
+	}
+	return flowOf(flowSeq, line, l.node(l.field(n, "initializer")), flowOf(flowLoop, line, l.node(iterated), body))
+}
+
+func (l *appFlowLowerer) try(n *gotreesitter.Node, line int) *flowNode {
+	out := flowOf(flowTry, line, l.node(l.field(n, "body")))
+	var after *flowNode
+	for _, c := range l.named(n) {
+		switch c.Type(l.lang) {
+		case "except_clause", "catch_clause":
+			out.kids = append(out.kids, l.seq(c))
+		case "finally_clause", "else_clause":
+			after = flowOf(flowSeq, line, after, l.seq(c))
+		}
+	}
+	if after == nil {
+		return out
+	}
+	return flowOf(flowSeq, line, out, after)
+}
+
+func (l *appFlowLowerer) switchNode(n *gotreesitter.Node, line int) *flowNode {
+	subject := l.field(n, "value")
+	if subject == nil {
+		subject = l.field(n, "subject")
+	}
+	out := flowOf(flowSwitch, line, l.node(subject))
+	body := l.field(n, "body")
+	if body == nil {
+		return out
+	}
+	for _, c := range l.named(body) {
+		var stmts, conds []*flowNode
+		for i := 0; i < c.ChildCount(); i++ {
+			child := c.Child(i)
+			if !child.IsNamed() {
+				continue
+			}
+			k := l.node(child)
+			if k == nil {
+				continue
+			}
+			if c.FieldNameForChild(i, l.lang) == "value" || child.Type(l.lang) == "case_pattern" {
+				if child.Type(l.lang) == "case_pattern" && len(k.kids) == 1 {
+					k = k.kids[0]
+				}
+				l.noteMethod(k)
+				conds = append(conds, k)
+			} else {
+				stmts = append(stmts, k)
+			}
+		}
+		out.kids = append(out.kids, flowOf(flowCase, line, append([]*flowNode{flowOf(flowSeq, line, stmts...)}, conds...)...))
+	}
+	return out
+}
+
+func (l *appFlowLowerer) importStatement(n *gotreesitter.Node) {
+	if source := l.field(n, "source"); source != nil {
+		l.importClause(n, l.str(source, 0).literal())
+		return
+	}
+	module := l.text(l.field(n, "module_name"))
+	for _, c := range l.named(n) {
+		if req := l.field(c, "source"); c.Type(l.lang) == "import_require_clause" && req != nil && c.ChildCount() > 0 {
+			l.importRef(l.text(c.Child(0)), l.str(req, 0).literal())
+			continue
+		}
+		name, local := l.text(c), ""
+		if alias := l.field(c, "alias"); alias != nil {
+			name, local = l.text(l.field(c, "name")), l.text(alias)
+		}
+		switch {
+		case module != "" && name != module:
+			if local == "" {
+				local = name
+			}
+			l.importRef(local, module+"."+name)
+		case module == "" && local != "":
+			l.importRef(local, name)
+		case module == "":
+			root, _, _ := strings.Cut(name, ".")
+			l.importRef("", name)
+			l.importRef(root, root)
+		}
+	}
+}
+
+func (l *appFlowLowerer) importClause(n *gotreesitter.Node, module string) {
+	for _, c := range l.named(n) {
+		switch c.Type(l.lang) {
+		case "import_clause", "named_imports":
+			l.importClause(c, module)
+		case "identifier":
+			l.importRef(l.text(c), module)
+		case "namespace_import":
+			l.importRef(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(strings.TrimPrefix(l.text(c), "*")), "as")), module)
+		case "import_specifier":
+			name, local := l.text(l.field(c, "name")), l.text(l.field(c, "alias"))
+			if local == "" {
+				local = name
+			}
+			l.importRef(local, module+"."+name)
+		}
+	}
+}

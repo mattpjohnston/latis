@@ -699,6 +699,54 @@ run_mutant \
   "-run" "TestAgentSecPackIsolation"
 
 run_mutant \
+  "agentsec-tool-pack-isolation-guard" \
+  "internal/scanner/rules_agent_sec_taint.go" \
+  "if !pol.IncludesPack(model.PackAgentSec) {" \
+  "if false && !pol.IncludesPack(model.PackAgentSec) {" \
+  "./internal/scanner" \
+  "-run" "TestToolSourceExemptionsAndIsolation"
+
+run_mutant \
+  "agentsec-tool-shell-script-guard" \
+  "internal/scanner/rules_agent_sec_taint.go" \
+  "if len(argv) < 3 || !argv[0].namesShell() {" \
+  "if true || len(argv) < 3 || !argv[0].namesShell() {" \
+  "./internal/scanner" \
+  "-run" "TestToolCommandTaint"
+
+run_mutant \
+  "agentsec-tool-pinned-host-guard" \
+  "internal/scanner/rules_agent_sec_taint.go" \
+  "if reFlowPinnedURL.MatchString(lit) {" \
+  "if true || reFlowPinnedURL.MatchString(lit) {" \
+  "./internal/scanner" \
+  "-run" "TestToolOutboundRequestTaint"
+
+run_mutant \
+  "agentsec-tool-prefix-separator-guard" \
+  "internal/scanner/rules_agent_sec_taint.go" \
+  "prefix.val.has(traitSeparator) && " \
+  "" \
+  "./internal/scanner" \
+  "-run" "TestToolPathConfinement"
+
+run_mutant \
+  "agentsec-tool-guard-scope-guard" \
+  "internal/scanner/rules_agent_sec_taint.go" \
+  "e.leave(mark, !body.terminates())" \
+  "e.journal = e.journal[:mark]" \
+  "./internal/scanner" \
+  "-run" "TestToolOutboundRequestTaint|TestToolPathConfinement"
+
+run_mutant \
+  "agentsec-tool-credential-name-guard" \
+  "internal/scanner/rules_agent_sec_taint.go" \
+  "if isSecretKeyName(name) || (strings.HasPrefix(upper, \"AWS_\") && !awsConfig) {" \
+  "if awsConfig && isSecretKeyName(name) {" \
+  "./internal/scanner" \
+  "-run" "TestToolCredentialExposure"
+
+run_mutant \
   "lrat-empty-clause-derivation-guard" \
   "internal/lrat/verify.go" \
   "return stats, fmt.Errorf(\"LRAT proof did not derive the empty clause\")" \

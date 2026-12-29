@@ -12,7 +12,7 @@ sys.dont_write_bytecode = True
 REPO_ROOT = Path(__file__).resolve().parents[4]
 STATE_FILE = "state.json"
 REQUIRED_FIXTURE_KEYS = (
-    "repo-app", "repo-waiver", "repo-edge", "repo-live", "repo-proof",
+    "repo-app", "repo-waiver", "repo-edge", "repo-live", "repo-agent", "repo-proof",
     "lean-repo", "quint-repo", "rustproof-repo", "policy-repo",
     "proof-fixtures", "tofu-fixtures", "configs",
     "fleet_manifest", "fleet_live_manifest",
@@ -454,12 +454,30 @@ def seed_fixtures(scratch: Path) -> dict[str, str]:
     run_git(policy_repo, "checkout", "main")
     repo_live = fixtures / "repo-live"
     init_fixture_repo(repo_live, {".gitignore": ".latis/\n", "nginx/live.conf": "http {\n  server {\n    listen 443 ssl;\n    server_name live.example.invalid;\n    location / {\n      return 200 \"ok\";\n    }\n  }\n}\n"}, "initial live rollout fixture")
+    repo_agent = fixtures / "repo-agent"
+    go_head = 'package tools\n\nimport (\n\t"context"\n\t"os"\n\t"os/exec"\n\n\t"github.com/mark3labs/mcp-go/mcp"\n)\n\nfunc logTool(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {\n\tref := req.GetString("ref", "")\n'
+    py_head = 'import os\nfrom pathlib import Path\nfrom mcp.server.fastmcp import FastMCP\n\nmcp = FastMCP("notes")\nROOT = Path("/srv/notes").resolve()\n\n@mcp.tool()\ndef read_note(name: str) -> str:\n    target = (ROOT / name).resolve()\n'
+    ts_head = 'import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";\nconst ALLOWED = new Set(["api.example.com"]);\nconst server = new McpServer({ name: "web", version: "1.0.0" });\nserver.tool("fetch_page", {}, async ({ url }) => {\n  const target = new URL(url);\n'
+    init_fixture_repo(repo_agent, {
+        ".gitignore": ".latis/\n",
+        "tools/log.go": go_head + '\treturn nil, exec.CommandContext(ctx, "git", "log", "--", ref).Run()\n}\n',
+        "tools/notes.py": py_head + '    if not target.is_relative_to(ROOT):\n        raise ValueError(name)\n    return target.read_text()\n',
+        "tools/web.ts": ts_head + '  if (!ALLOWED.has(target.hostname)) throw new Error("host not allowed");\n  const res = await fetch(target);\n  return { content: [{ type: "text", text: await res.text() }] };\n});\n',
+    }, "confined MCP tool handlers")
+    run_git(repo_agent, "checkout", "-b", "pr/unsafe-tools", "main")
+    write_tree(repo_agent, {
+        "tools/log.go": go_head + '\t_ = os.Getenv("LOG_LEVEL")\n\treturn nil, exec.CommandContext(ctx, "sh", "-c", "git log -- "+ref).Run()\n}\n',
+        "tools/notes.py": py_head + '    print(os.environ)\n    return target.read_text()\n',
+        "tools/web.ts": ts_head + '  const res = await fetch(target);\n  return { content: [{ type: "text", text: await res.text() }] };\n});\n',
+    })
+    run_git(repo_agent, "add", "."); run_git(repo_agent, "commit", "-m", "drop tool argument guards")
+    run_git(repo_agent, "checkout", "main")
     manifest = scratch / "fleet.json"
     manifest.write_text(json.dumps({"version": "1", "name": "verify-fleet", "policy": "nsa-hybrid-2026", "pack": "pqc", "base_branch": "main", "repos": [{"id": "repo-app", "path": str(repo_app), "base_branch": "main"}, {"id": "repo-edge", "path": str(repo_edge), "base_branch": "main"}]}, indent=2) + "\n", encoding="utf-8")
     live_manifest = scratch / "fleet-live.json"
     live_manifest.write_text(json.dumps({"version": "1", "name": "verify-live-fleet", "policy": "nsa-hybrid-2026", "pack": "pqc", "base_branch": "main", "repos": [{"id": "repo-live", "path": str(repo_live), "base_branch": "main"}]}, indent=2) + "\n", encoding="utf-8")
     return {
-        "repo-app": str(repo_app), "repo-waiver": str(repo_waiver), "repo-edge": str(repo_edge), "repo-live": str(repo_live),
+        "repo-app": str(repo_app), "repo-waiver": str(repo_waiver), "repo-edge": str(repo_edge), "repo-live": str(repo_live), "repo-agent": str(repo_agent),
         "repo-proof": str(repo_proof), "lean-repo": str(lean_repo), "quint-repo": str(quint_repo),
         "rustproof-repo": str(rustproof_repo),
         "policy-repo": str(policy_repo),
@@ -525,7 +543,7 @@ def substitute_token(raw: str, state: dict[str, Any]) -> str:
     repls = {
         "{run_dir}": state["run_dir"], "{scratch}": str(Path(state["run_dir"]) / "scratch"),
         "{repo-app}": state["fixtures"]["repo-app"], "{repo-waiver}": state["fixtures"]["repo-waiver"],
-        "{repo-edge}": state["fixtures"]["repo-edge"], "{repo-live}": state["fixtures"]["repo-live"], "{repo-proof}": state["fixtures"]["repo-proof"],
+        "{repo-edge}": state["fixtures"]["repo-edge"], "{repo-live}": state["fixtures"]["repo-live"], "{repo-agent}": state["fixtures"]["repo-agent"], "{repo-proof}": state["fixtures"]["repo-proof"],
         "{lean-repo}": state["fixtures"]["lean-repo"], "{quint-repo}": state["fixtures"]["quint-repo"],
         "{rustproof-repo}": state["fixtures"]["rustproof-repo"],
         "{policy-repo}": state["fixtures"]["policy-repo"],
@@ -635,6 +653,7 @@ def cmd_doctor(args: argparse.Namespace) -> NoReturn:
         Path(state["fixtures"]["fleet_manifest"]),
         Path(state["fixtures"]["fleet_live_manifest"]),
         Path(state["fixtures"]["repo-live"]) / ".git",
+        Path(state["fixtures"]["repo-agent"]) / ".git",
         Path(state["fixtures"]["configs"]) / "sshd_config.pqc", Path(state["fixtures"]["configs"]) / "sshd_config.classical",
     ]
     checks = {
