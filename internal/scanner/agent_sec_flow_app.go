@@ -719,9 +719,7 @@ func (l *appFlowLowerer) try(n *gotreesitter.Node, line int) *flowNode {
 	// An exception may come before or after any assignment in the body.
 	var raised []originUndo
 	for _, u := range l.changes(success.at) {
-		if end := l.origins[u.name]; isAgentOrigin(end) || !isAgentOrigin(u.origin) {
-			raised = append(raised, originUndo{u.name, end})
-		}
+		raised = append(raised, originUndo{u.name, optionalOrigin(u.origin, l.origins[u.name])})
 	}
 	var handlers []*gotreesitter.Node
 	var orElse, finally *flowNode
@@ -771,9 +769,9 @@ func (l *appFlowLowerer) finally(c *gotreesitter.Node, try originMark) *flowNode
 	var replaced []replacement
 	after := map[string]string{} // held origin to the one the completed try left behind
 	for _, u := range l.changes(try.at) {
-		if end := l.origins[u.name]; isAgentOrigin(u.origin) && !isAgentOrigin(end) {
-			// The suffix tells the old object from an equal one the clause assigns.
-			r := replacement{u.name, u.origin + "/before try/" + u.name}
+		if end := l.origins[u.name]; originRank(u.origin) > originRank(end) {
+			// The tag tells the old object from an equal one the clause assigns.
+			r := replacement{u.name, u.origin + heldOriginTag + u.name}
 			replaced, after[r.held] = append(replaced, r), end
 		}
 	}
@@ -783,12 +781,15 @@ func (l *appFlowLowerer) finally(c *gotreesitter.Node, try originMark) *flowNode
 	clause := l.fork()
 	out := l.seq(c)
 	for _, u := range l.changes(clause.at) {
-		end, alias := after[l.origins[u.name]]
+		base, partial := strings.CutSuffix(l.origins[u.name], heldPartialTag)
+		end, alias := after[base]
 		if !alias {
 			continue
 		}
-		if isAgentOrigin(u.origin) {
-			end = u.origin // some path may leave the variable's own agent SDK object in place
+		if originRank(u.origin) == 2 {
+			end = u.origin // a loop that never ran leaves the variable's own agent SDK object in place
+		} else if partial {
+			end = ""
 		}
 		l.setOrigin(u.name, end)
 	}

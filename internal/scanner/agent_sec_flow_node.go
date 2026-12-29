@@ -219,8 +219,8 @@ func (f *flowFile) declaredSince(m originMark, name string) bool {
 // skippable ends code that may not have run, so agent SDK objects it replaced may still be there.
 func (f *flowFile) skippable(m originMark) {
 	for _, u := range f.changes(m.at) {
-		if !f.declaredSince(m, u.name) && isAgentOrigin(u.origin) && !isAgentOrigin(f.origins[u.name]) {
-			f.origins[u.name] = u.origin
+		if !f.declaredSince(m, u.name) {
+			f.restore(originUndo{u.name, optionalOrigin(u.origin, f.origins[u.name])})
 		}
 	}
 }
@@ -241,8 +241,10 @@ func (f *flowFile) endBranch(j *originJoin, m originMark, reaches bool) {
 			if !seen {
 				j.names = append(j.names, u.name)
 			}
-			if !isAgentOrigin(end.origin) {
-				end.origin = f.origins[u.name]
+			if cur := f.origins[u.name]; seen {
+				end.origin = joinOrigins(end.origin, cur)
+			} else {
+				end.origin = cur
 			}
 			end.branches++
 			if j.ends == nil {
@@ -257,17 +259,68 @@ func (f *flowFile) endBranch(j *originJoin, m originMark, reaches bool) {
 
 func (f *flowFile) merge(j *originJoin) {
 	for _, name := range j.names {
-		end, before := j.ends[name], f.origins[name]
-		replaced := j.exhaustive && end.branches == j.reached
-		// An arm that assigns something unknown to a variable already unknown counts as leaving it alone.
-		stays := isAgentOrigin(before) || (j.exhaustive && before == "")
-		if replaced || isAgentOrigin(end.origin) || !stays {
-			f.setOrigin(name, end.origin)
+		end := j.ends[name]
+		switch {
+		case !j.exhaustive:
+			end.origin = optionalOrigin(f.origins[name], end.origin)
+		case end.branches < j.reached:
+			// The other arms left it alone or assigned something unknown to a variable already unknown.
+			end.origin = joinOrigins(f.origins[name], end.origin)
 		}
+		f.setOrigin(name, end.origin)
 	}
 }
 
+const (
+	heldOriginTag  = "\x00before-try/" // marks an agent SDK object that a try statement may have replaced
+	heldPartialTag = "\x00partial"     // marks a held object that is something unknown on another path
+)
+
+func isHeldOrigin(ref string) bool { return strings.Contains(ref, heldOriginTag) }
+
+// originRank orders origins by how surely they hold an agent SDK object.
+func originRank(ref string) int {
+	switch {
+	case !isAgentOrigin(ref):
+		return 0
+	case isHeldOrigin(ref):
+		return 1
+	default:
+		return 2
+	}
+}
+
+// joinOrigins returns the origin of a variable that holds a on one path and b on another. The likelier
+// agent SDK object wins, and something unknown wins over an object of another package.
+func joinOrigins(a, b string) string {
+	if originRank(a) < originRank(b) {
+		a, b = b, a
+	}
+	switch originRank(a) {
+	case 0:
+		if a == "" {
+			return ""
+		}
+		return b
+	case 1:
+		if a != b && (b == "" || isHeldOrigin(b)) {
+			return strings.TrimSuffix(a, heldPartialTag) + heldPartialTag
+		}
+	}
+	return a
+}
+
+// optionalOrigin joins an assignment that may not run with the state before it. A variable that was
+// merely unset until then takes the assigned origin.
+func optionalOrigin(before, assigned string) string {
+	if before == "" && originRank(assigned) == 0 {
+		return assigned
+	}
+	return joinOrigins(before, assigned)
+}
+
 func isAgentOrigin(ref string) bool {
+	ref, _, _ = strings.Cut(ref, heldOriginTag)
 	return reFlowAgentModule.MatchString(ref) || reFlowServerName.MatchString(ref)
 }
 
@@ -445,7 +498,8 @@ func (f *flowFile) registrationLevel(callee *flowNode, args []*flowNode) uint8 {
 	if level == 0 {
 		return 0
 	}
-	ref, receiver := f.provenance(callee), ""
+	ref, _, _ := strings.Cut(f.provenance(callee), heldOriginTag)
+	receiver := ""
 	if callee.op == flowMember {
 		receiver = callee.kids[0].name
 	}
