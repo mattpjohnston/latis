@@ -62,7 +62,7 @@ func installGateStepIDForPack(pack model.PackID) string {
 	switch effectivePack(pack) {
 	case model.PackPQC:
 		return installGateStepID
-	case model.PackHardening, model.PackAgentSec, model.PackAll:
+	case model.PackHardening, model.PackAgentSec, model.PackSupplyChain, model.PackAll:
 		return installGateStepID + ":" + string(effectivePack(pack))
 	default:
 		return installGateStepID
@@ -81,6 +81,8 @@ func installGateBranchForPack(pack model.PackID) string {
 		return "harden/install-gate"
 	case model.PackAgentSec:
 		return "agent-sec/install-gate"
+	case model.PackSupplyChain:
+		return "supply-chain/install-gate"
 	case model.PackAll:
 		return "security/install-gate"
 	default:

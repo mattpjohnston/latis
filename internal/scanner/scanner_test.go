@@ -483,8 +483,17 @@ func TestPackHardeningIsolationAndAuditScope(t *testing.T) {
 	if allRes.AuditSkipped != 0 {
 		t.Fatalf("expected PQC audit-state entries not to cause skips under PackAll, got AuditSkipped=%d", allRes.AuditSkipped)
 	}
-	if len(allRes.ActiveFindings) != len(pqcRes.ActiveFindings) {
-		t.Fatalf("expected PackAll to emit all PQC findings (%d), got %d", len(pqcRes.ActiveFindings), len(allRes.ActiveFindings))
+	var pqcIDs []model.Fingerprint
+	images := 0
+	for _, f := range allRes.ActiveFindings {
+		if f.RuleID == policy.RuleSupplyChainUnpinnedImage && f.File == "deploy/Dockerfile" && f.Line == 1 {
+			images++
+			continue
+		}
+		pqcIDs = append(pqcIDs, f.Fingerprint)
+	}
+	if images != 1 || !slices.EqualFunc(pqcIDs, pqcRes.ActiveFindings, func(id model.Fingerprint, f model.Finding) bool { return id == f.Fingerprint }) {
+		t.Fatalf("expected the PQC scan plus one unpinned Dockerfile image, got %+v", allRes.ActiveFindings)
 	}
 }
 

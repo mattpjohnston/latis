@@ -82,7 +82,7 @@ func ScanRepo(ctx context.Context, repoRoot string, pol policy.Policy) (*model.S
 // optionally reusing and/or updating the .latis/audit-state.json coverage ledger.
 func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy, opts ScanOptions) (*model.ScanResult, error) {
 	if pol.Pack != "" && !pol.Pack.IsValid() {
-		return nil, fmt.Errorf("unknown rule pack %q (valid: %s, %s, %s, %s)", pol.Pack, model.PackPQC, model.PackHardening, model.PackAgentSec, model.PackAll)
+		return nil, fmt.Errorf("unknown rule pack %q (valid: %s, %s, %s, %s, %s)", pol.Pack, model.PackPQC, model.PackHardening, model.PackAgentSec, model.PackSupplyChain, model.PackAll)
 	}
 	start := time.Now()
 	absRoot, err := filepath.Abs(repoRoot)
@@ -135,7 +135,7 @@ func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy
 			return relErr
 		}
 		relSlash := filepath.ToSlash(rel)
-		if !ShouldScanPath(relSlash) {
+		if !ShouldScanPathForPolicy(relSlash, pol) {
 			return nil
 		}
 		if info.Size() > MaxFileBytes {
@@ -206,6 +206,9 @@ func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy
 		if _, updateErr := policy.UpdateAuditState(absRoot, func(latest *policy.AuditStateLedger) error {
 			for rel := range latest.Files {
 				if _, ok := files[rel]; !ok {
+					if !pol.IncludesPack(model.PackSupplyChain) && supplyChainOnlyPath(rel) {
+						continue
+					}
 					if rel == agentpolicy.DefaultRelPath && agentPolicyStillOnDisk {
 						continue
 					}
@@ -229,6 +232,9 @@ func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy
 				}
 				normFile := path.Clean(strings.TrimPrefix(filepath.ToSlash(existing.File), "./"))
 				if _, ok := files[normFile]; !ok {
+					if !pol.IncludesPack(model.PackSupplyChain) && supplyChainOnlyPath(normFile) {
+						continue
+					}
 					if normFile == agentpolicy.DefaultRelPath && agentPolicyStillOnDisk {
 						continue
 					}
@@ -613,7 +619,8 @@ func scanFileBytesWithContext(relPath string, data []byte, pol policy.Policy, as
 	runPQC := pol.IncludesPack(model.PackPQC)
 	runHardening := pol.IncludesPack(model.PackHardening)
 	runAgentSec := pol.IncludesPack(model.PackAgentSec)
-	if !runPQC && !runHardening && !runAgentSec {
+	runSupplyChain := pol.IncludesPack(model.PackSupplyChain)
+	if !runPQC && !runHardening && !runAgentSec && !runSupplyChain {
 		return fp, 0
 	}
 
@@ -660,8 +667,21 @@ func scanFileBytesWithContext(relPath string, data []byte, pol policy.Policy, as
 	if runAgentSec {
 		scanAgentSecFile(relPath, data, lines, pol, &fp)
 	}
+	if runSupplyChain {
+		scanSupplyChain(data, lines, &fp)
+	}
 
 	return fp, 0
+}
+
+// ShouldScanPathForPolicy adds build and registry files only for supply-chain scans.
+func ShouldScanPathForPolicy(rel string, pol policy.Policy) bool {
+	return ShouldScanPath(rel) || (pol.IncludesPack(model.PackSupplyChain) && supplyChainOnlyPath(rel))
+}
+
+func supplyChainOnlyPath(rel string) bool {
+	base := strings.ToLower(filepath.Base(rel))
+	return isRegistryConfig(base) || strings.HasSuffix(base, ".dockerfile")
 }
 
 // ShouldScanPath reports whether relPath is in scope for PQC static analysis.

@@ -1091,6 +1091,8 @@ func executeStep(
 				commitMsg = fmt.Sprintf("harden(%s): %s", step.ID, step.Title)
 			case plan.ScopeRepoAgentSec:
 				commitMsg = fmt.Sprintf("agent-sec(%s): %s", step.ID, step.Title)
+			case plan.ScopeRepoSupplyChain:
+				commitMsg = fmt.Sprintf("supply-chain(%s): %s", step.ID, step.Title)
 			default:
 			}
 			sha, squashErr := gitSquashOntoBasePlumbing(ctx, opts.RepoRoot, wtDir, step.Branch, baseSHA, attemptCommitSHA, attemptTreeSHA, commitMsg, opts.Getenv)
@@ -1218,6 +1220,8 @@ func installGateBranchForPack(pack model.PackID) string {
 		return "harden/install-gate"
 	case model.PackAgentSec:
 		return "agent-sec/install-gate"
+	case model.PackSupplyChain:
+		return "supply-chain/install-gate"
 	case model.PackAll:
 		return "security/install-gate"
 	default:
@@ -1231,6 +1235,8 @@ func installGateCommitTitle(pack model.PackID) string {
 		return "ci: install Latis hardening downgrade gate"
 	case model.PackAgentSec:
 		return "ci: install Latis agent security downgrade gate"
+	case model.PackSupplyChain:
+		return "ci: install Latis supply-chain gate"
 	case model.PackAll:
 		return "ci: install Latis PQC & hardening downgrade gate"
 	default:
@@ -1325,7 +1331,7 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 		gateDiffPol.ExtraPacks = append(gateDiffPol.ExtraPacks, model.PackPQC)
 	}
 	var gatePreCompat map[model.Fingerprint]bool
-	if pack == model.PackHardening || pack == model.PackAgentSec {
+	if isNonPQCAtomicPack(pack) {
 		gatePreCompat = baseCompatFingerprints(ctx, wtDir, gateBaseSHA, gateDiffPol)
 	}
 	diffChk := checkDiffGateAtCommit(ctx, wtDir, gateBaseSHA, gateCommitSHA, gateDiffPol, gatePreCompat, time.Now().UTC())
@@ -1355,7 +1361,7 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 	}
 	if opts.OpenPRs {
 		gateStepID := "install-gate"
-		if pack == model.PackHardening || pack == model.PackAgentSec || pack == model.PackAll {
+		if isNonPQCAtomicPack(pack) || pack == model.PackAll {
 			gateStepID = "install-gate:" + string(pack)
 		}
 		var existingGatePR ExistingPR
@@ -1396,35 +1402,13 @@ func inferPlanPack(p *plan.Plan) model.PackID {
 	if p.Pack != "" {
 		return p.Pack
 	}
-	var needPQC, needHardening, needAgentSec bool
-	for _, s := range p.Steps {
-		sPQC, sHard, sAgent := stepRequiredPacks(s)
-		needPQC = needPQC || sPQC
-		needHardening = needHardening || sHard
-		needAgentSec = needAgentSec || sAgent
+	required := make(map[model.PackID]bool)
+	for _, step := range p.Steps {
+		for pack := range stepRequiredPacks(step) {
+			required[pack] = true
+		}
 	}
-	count := 0
-	if needPQC {
-		count++
-	}
-	if needHardening {
-		count++
-	}
-	if needAgentSec {
-		count++
-	}
-	switch {
-	case count > 1:
-		return model.PackAll
-	case needAgentSec:
-		return model.PackAgentSec
-	case needHardening:
-		return model.PackHardening
-	case needPQC:
-		return model.PackPQC
-	default:
-		return ""
-	}
+	return joinRequiredPacks(required)
 }
 
 func reconcilePolicyPackWithPlan(policyPack model.PackID, p *plan.Plan) (model.PackID, error) {

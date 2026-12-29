@@ -2,7 +2,7 @@
 
 Latis checks security changes across a repository or fleet. It finds regressions, explains the affected requirement, builds dependency-ordered remediation plans, and verifies proposed steps against committed git objects and content-addressed receipts.
 
-The default rule pack (`pqc`) covers post-quantum cryptography migration. Select `--pack hardening` for WAF and rate-limiting, access/mTLS/IAM, OpenAPI schema, and live exposure drift controls, `--pack agent-sec` for coding-agent, MCP, and CI workflow security boundaries plus `.latis/agent-policy.json` non-expansion verification, or `--pack all` to run all three packs together.
+The default rule pack (`pqc`) covers post-quantum cryptography migration. Select `--pack hardening` for WAF and rate-limiting, access/mTLS/IAM, OpenAPI schema, and live exposure drift controls, `--pack agent-sec` for coding-agent, MCP, and CI workflow security boundaries plus `.latis/agent-policy.json` non-expansion verification, `--pack supply-chain` for CI and build dependencies, or `--pack all` to run all four packs together.
 
 Latis separates remediation and review into three tiers.
 
@@ -28,14 +28,16 @@ Or build from source or download a checksum-verified release archive (`SHA256SUM
 ```bash
 go build -o latis ./cmd/latis
 
-# Scan a repository (defaults to --pack pqc; also supports --pack hardening, --pack agent-sec, and --pack all)
+# Scan a repository (defaults to --pack pqc; also supports --pack hardening, --pack agent-sec, --pack supply-chain, and --pack all)
 latis scan . --cbom latis-cbom.json --sarif latis-scan.sarif
 latis scan . --pack hardening --json=false
 latis scan . --pack agent-sec --json=false
+latis scan . --pack supply-chain --json=false
 
 # Gate a pull request range for downgrades, cross-file runtime mismatches, or agent-policy expansion
 latis diff . --range origin/main..HEAD --sarif latis-pr.sarif --pr-comment latis-pr.md --fail-on-compat --json=false
 latis diff . --pack agent-sec --range origin/main..HEAD --json=false
+latis diff . --pack supply-chain --range origin/main..HEAD --json=false
 
 # Build a dependency-ordered stacked-PR and infra remediation plan (or only claimable next steps)
 latis plan . --base main --markdown remediation-plan.md --json=false
@@ -150,8 +152,8 @@ Omit `--out` to sign in place. On the verifier, supply an independently trusted 
 - Agent runners. By default (`--agent auto`), Latis detects local coding-agent CLIs on `PATH` in order (`claude`, `codex`, `opencode`, `agy`, `pi`). Pass `--agent <name>` to pin one CLI, or pass `--agent-cmd "<template>"` with placeholders such as `{prompt_file}`, `{repo}`, `{step}`, `{branch}`, `{base}`, and `{model}` for a custom runner.
 - Adversarial challenger. Pass `--challenger <name>` (or `--challenger-cmd "<template>"` and optional `--challenger-model`) to run a fresh-context read-only review in a detached git worktree after deterministic checks pass.
 - Stdlib HTTP BYOK fallback and active policy enforcement. When no CLI is installed or `--agent byok|openai|anthropic` is selected, Latis runs a Go `net/http` file-edit loop using `OPENAI_API_KEY` (checked first) or `ANTHROPIC_API_KEY`. Override the endpoint or model with `LATIS_LLM_BASE_URL` and `LATIS_LLM_MODEL` (or `--model`). When `.latis/agent-policy.json` (`latis-agent-policy/v1`) is present—or synthesized from step defaults—the BYOK tool dispatcher actively enforces `read_only`, `allowed_tools`, `denied_tools`, confined `write_globs`, `require_approval_for`, `max_file_bytes`, and `max_tool_calls`, recording a secret-redacted action log and `actively_enforced` receipt summary. External CLI runners report `declared` or `evaluated` without claiming runtime sandboxing by Latis.
-- Prompt customization. Each step brief layers the embedded pack skill (`skills/pqc-remediate/SKILL.md`, `skills/hardening-remediate/SKILL.md`, and/or `skills/agent-sec-remediate/SKILL.md`), an optional `.latis/prompts/remediate.md` in the repository root, and an explicit `--prompt-file <path>`.
-- Events and flags. Scope runs with `--plan <file>`, `--wave <1|2|3>`, `--step <id>`, or `--targets <paths-or-globs>`. Use `--dry-run` to preview briefs, `--resume` to verify and reuse existing stacked step branches ahead of `--base` before invoking the agent, `--max-retries` (default `2`), `--agent-timeout` (default `5m`), `--report <path>`, `--events ndjson` (plus optional `--events-file <path>`), `--open-prs` (runs `gh pr create` for verified steps only), and `--install-gate` (installs the PR gate workflow on `pqc/install-gate`, `harden/install-gate`, `agent-sec/install-gate`, or `security/install-gate`).
+- Prompt customization. Each step brief layers the embedded pack skill (`skills/pqc-remediate/SKILL.md`, `skills/hardening-remediate/SKILL.md`, `skills/agent-sec-remediate/SKILL.md`, or `skills/supply-chain-remediate/SKILL.md`), an optional `.latis/prompts/remediate.md` in the repository root, and an explicit `--prompt-file <path>`.
+- Events and flags. Scope runs with `--plan <file>`, `--wave <1|2|3>`, `--step <id>`, or `--targets <paths-or-globs>`. Use `--dry-run` to preview briefs, `--resume` to verify and reuse existing stacked step branches ahead of `--base` before invoking the agent, `--max-retries` (default `2`), `--agent-timeout` (default `5m`), `--report <path>`, `--events ndjson` (plus optional `--events-file <path>`), `--open-prs` (runs `gh pr create` for verified steps only), and `--install-gate` (installs the PR gate workflow on `pqc/install-gate`, `harden/install-gate`, `agent-sec/install-gate`, `supply-chain/install-gate`, or `security/install-gate`).
 
 ### Agent policy file (`.latis/agent-policy.json`)
 
@@ -199,7 +201,10 @@ Rule packs control which checks run.
 - `pqc` (default). Post-quantum cryptography inventory, downgrade gating, cross-file runtime checks, and remediation.
 - `hardening`. WAF and rate-limiting, identity-gated access/mTLS/IAM, OpenAPI/Swagger schema checks, and live exposure drift (`LATIS-HARD-004`).
 - `agent-sec`. Coding-agent, MCP, and CI workflow security checks (`LATIS-AGENT-001`..`006`), PR regression gating (`LATIS-GATE-005`), and `.latis/agent-policy.json` semantic non-expansion verification (`H ⊆ B` over tool permissions, DFA-checked `write_globs` containment, approval requirements, and byte/call caps, emitting reproducible counterexamples on expansion). Repairing a malformed base `.latis/agent-policy.json` (`LATIS-AGENT-006`) fails closed as `unknown` in semantic non-expansion diff and requires human review and manual merge rather than automatic verification.
-- `all`. Runs `pqc`, `hardening`, and `agent-sec` together.
+- `supply-chain`. Checks GitHub Actions and GitLab CI references for full commit SHAs, container images for SHA-256 digests, workflow token permissions, direct execution of downloads, embedded publish credentials and disabled registry verification. The diff gate (`LATIS-GATE-006`) flags new violations, lost pins, wider permissions and unapproved inline exemptions.
+- `all`. Runs all four packs. The new audit scope invalidates older clean records on the first rescan.
+
+Generated CI gates use the Latis version they install. The default `0.4.0-rc.2` still runs the older `all` checks. For supply-chain coverage with `latis init`, select a release containing the pack with `--release-version`. The minimum reserved version is `0.4.0-rc.3`.
 
 Policy profiles control cryptographic strictness thresholds.
 
@@ -216,7 +221,7 @@ Run `./scripts/verify --fast` during iteration or `./scripts/verify` for the ful
 ./scripts/verify
 ```
 
-`./scripts/verify` checks `gofmt`, `go mod verify`, `go mod tidy -diff`, `go vet`, `golangci-lint` (v2.16.0, configured in `.golangci.yml`), `go test -race -count=1 ./...`, Z3 formal proofs (`./scripts/verify-formal`, 54 named obligations; optional locally unless `LATIS_REQUIRE_Z3=1` and required in CI), security-invariant mutation testing (`./scripts/mutate`, 82 mutants), reproducible `CGO_ENABLED=0` static binary SHA-256 verification, `latis verify --loopback`, and `latis scan . --json=false --fail-on-error`. `.github/workflows/ci.yml` runs on pull requests and `workflow_dispatch`, and `.github/workflows/deep-verify.yml` (mutation testing and bounded fuzzing, `./scripts/fuzz`, 20 fuzz targets) runs on demand via `workflow_dispatch`.
+`./scripts/verify` checks `gofmt`, `go mod verify`, `go mod tidy -diff`, `go vet`, `golangci-lint` (v2.16.0, configured in `.golangci.yml`), `go test -race -count=1 ./...`, Z3 formal proofs (`./scripts/verify-formal`, 54 named obligations; optional locally unless `LATIS_REQUIRE_Z3=1` and required in CI), security-invariant mutation testing (`./scripts/mutate`, 86 mutants), reproducible `CGO_ENABLED=0` static binary SHA-256 verification, `latis verify --loopback`, and `latis scan . --json=false --fail-on-error`. `.github/workflows/ci.yml` runs on pull requests and `workflow_dispatch`, and `.github/workflows/deep-verify.yml` (mutation testing and bounded fuzzing, `./scripts/fuzz`, 20 fuzz targets) runs on demand via `workflow_dispatch`.
 
 ### Gate 3
 

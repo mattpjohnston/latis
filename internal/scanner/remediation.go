@@ -77,6 +77,11 @@ func VerifyFileRemediationWithTrees(
 		scanPol.ExtraPacks = append(scanPol.ExtraPacks, model.PackAgentSec)
 	}
 
+	supplyChain := slices.ContainsFunc(targetRules, policy.IsSupplyChainRule)
+	if supplyChain && !scanPol.IncludesPack(model.PackSupplyChain) {
+		scanPol.ExtraPacks = append(scanPol.ExtraPacks, model.PackSupplyChain)
+	}
+
 	var baseWAFIdx, headWAFIdx *hardeningWAFIndex
 	if strings.EqualFold(filepath.Ext(rel), ".tf") && scanPol.IncludesPack(model.PackHardening) {
 		if len(baseBytes) > 0 && baseTree != nil {
@@ -225,6 +230,20 @@ func VerifyFileRemediationWithTrees(
 
 	if msg := verifyHardeningRemediation(rel, baseBytes, headBytes, basePosture, headPosture, ruleSet, scanPol, baseWAFIdx, headWAFIdx); msg != "" {
 		return msg
+	}
+
+	if supplyChain {
+		if headPosture.HasParseError {
+			return fmt.Sprintf("%s cannot be parsed for supply-chain verification", rel)
+		}
+		if isSupplyDockerfile(strings.ToLower(path.Base(rel))) && !reDockerFromLine.Match(headBytes) {
+			return fmt.Sprintf("%s lacks a FROM instruction after remediation", rel)
+		}
+		for _, f := range headPosture.Findings {
+			if policy.IsSupplyChainRule(f.RuleID) && ruleSet[f.RuleID] && !f.Exempted {
+				return fmt.Sprintf("%s still violates %s after remediation: %s", rel, f.RuleID, f.Message)
+			}
+		}
 	}
 
 	if msg := verifyAgentSecRemediation(rel, headBytes, headPosture, ruleSet); msg != "" {

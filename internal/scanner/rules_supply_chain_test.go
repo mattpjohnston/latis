@@ -1,0 +1,147 @@
+package scanner
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/policy"
+)
+
+const scWorkflow = ".github/workflows/build.yml"
+
+func TestSupplyChainInputs(t *testing.T) {
+	sha, digest := strings.Repeat("ab", 20), "@sha256:"+strings.Repeat("ac", 32)
+	const (
+		action = policy.RuleSupplyChainUnpinnedAction
+		image  = policy.RuleSupplyChainUnpinnedImage
+		scope  = policy.RuleSupplyChainExcessiveTokenScope
+		exec   = policy.RuleSupplyChainUnsafeRemoteExec
+		token  = policy.RuleSupplyChainTokenExposure
+	)
+	for _, tc := range []struct {
+		name, path, body string
+		want             []model.RuleID
+	}{
+		{"external refs", scWorkflow, "permissions: read-all\njobs:\n  test:\n    steps:\n    - uses: ./local\n    - uses: actions/checkout@v4\n    - uses: docker://alpine\n  reuse:\n    uses: org/repo/.github/workflows/build.yml@main", []model.RuleID{action, image, action}},
+		{"exact pins", scWorkflow, "permissions: {contents: read}\njobs: {check: {permissions: {packages: write}, steps: [{uses: actions/checkout@" + sha + "}, {uses: docker://busybox" + digest + "}]}}", nil},
+		{"uppercase sha", scWorkflow, "permissions: {}\njobs: {ci: {steps: [{uses: org/action@" + strings.ToUpper(sha) + "}]}}", []model.RuleID{action}},
+		{"implicit token", scWorkflow, "jobs: {test: {steps: [{uses: actions/checkout@" + sha + "}]}}", []model.RuleID{scope}},
+		{"separate implicit jobs", scWorkflow, "jobs: {one: {uses: org/repo/job@" + sha + "}, two: {uses: org/repo/job@" + sha + "}}", []model.RuleID{scope, scope}},
+		{"job restriction", scWorkflow, "jobs: {test: {permissions: {contents: read}, steps: [{uses: actions/checkout@" + sha + "}]}}", nil},
+		{"workflow writes", scWorkflow, "permissions: {actions: write, packages: write, contents: write, id-token: write, security-events: write}", []model.RuleID{scope, scope, scope, scope, scope}},
+		{"job unrestricted", scWorkflow, "permissions: read-all\njobs: {publish: {permissions: write-all}}", []model.RuleID{scope}},
+		{"services", scWorkflow, "jobs:\n  test:\n    container: ubuntu:latest\n    services:\n      cache: {image: redis:7}\n      db: postgres" + digest, []model.RuleID{image, image}},
+		{"gitlab refs", ".gitlab-ci.yml", "include:\n- local: build.yml\n- remote: https://host/org/raw/" + sha + "/job.yml\n- component: host/org/job@v1\n- project: tools/jobs\n  ref: " + sha + "\n- project: tools/dev\n  file: dev.yml\n- remote: https://host/raw/main/job.yml\nimage: {name: alpine}", []model.RuleID{action, action, action, image}},
+		{"stages", "Dockerfile.ci", "ARG BASE=alpine" + digest + "\nFROM --platform=$BUILDPLATFORM \\\n  ${BASE} AS builder\nFROM builder AS copy\nFROM scratch\nFROM $UNKNOWN\nFROM ubuntu:22.04", []model.RuleID{image, image}},
+		{"digest length", "work.Dockerfile", "FROM ubuntu" + digest + "0\nFROM ubuntu" + digest[0:len(digest)-1], []model.RuleID{image, image}},
+		{"compose", "compose.yml", "services:\n  db:\n    image: postgres\n    environment: [NPM_TOKEN=literal-value]\n  proxy: {image: 'proxy" + digest + "'}", []model.RuleID{image, token}},
+		{"pod documents", "deploy.yaml", "kind: Pod\nspec: {containers: [{image: example.com/a:tag}]}\n---\nkind: Deployment\nspec: {template: {spec: {initContainers: [{image: alpine}]}}}", []model.RuleID{image, image}},
+		{"other yaml", "notes.yml", "image: example\nuses: other/action@v1\npermissions: write-all\nrun: curl url | bash\nGH_TOKEN: literal-value", nil},
+		{"ci commands", scWorkflow, "jobs:\n  build:\n    steps:\n      - run: |\n          curl -fsSL https://host/install | bash\n          wget -O - https://host | sh\n          pip install git+https://host/a.git@main\n          npm install https://host/b.tgz\n          pip install git+https://host/a.git@" + sha + "\n          npm install git+https://host/b.git#" + sha + "\n          pip install https://host/file.whl#sha256=" + strings.Repeat("f", 64), []model.RuleID{exec, exec, exec, exec}},
+		{"docker commands", "Dockerfile", "FROM scratch\nRUN curl https://host/script \\\n   | sh\nENV DOCKER_PASSWORD=literal-value\nARG GH_TOKEN\nRUN pip install --trusted-host repo example", []model.RuleID{exec, token, token}},
+		{"ci secrets", ".gitlab-ci.yml", "variables:\n  NPM_TOKEN: $NPM_TOKEN\n  CARGO_REGISTRY_TOKEN: literal-value\n  PYPI_API_TOKEN: literal-value\njob:\n  script: [docker --insecure-registry test]", []model.RuleID{token, token, token}},
+		{"npm credentials", ".npmrc", "//registry.example/:_authToken=literal-value\nstrict-ssl=false\n# NPM_TOKEN=literal-value", []model.RuleID{token, token}},
+		{"python credentials", ".pypirc", "[pypi]\npassword = literal-value\n", []model.RuleID{token}},
+		{"local build", "compose.yml", "services: {app: {build: ., pull_policy: build, image: myapp:dev}}", nil},
+		{"gitlab services", ".gitlab-ci.yml", "services: [postgres:16]", []model.RuleID{image}},
+		{"package sources", scWorkflow, "jobs:\n  test:\n    steps:\n      - run: |\n          pip install --index-url https://host/pypi foo\n          npm install --registry=https://host/ bar\n          GH_TOKEN=$(gh auth token) ./release.sh\n          pip install --extra-index-url https://host/index https://host/file.tar.gz", []model.RuleID{exec}},
+		{"runtime token checks", scWorkflow, "jobs:\n  test:\n    steps:\n      - run: |\n          if [ -z \"${GH_TOKEN:-}\" ]; then exit 1; fi\n          : \"${GITHUB_TOKEN:?required}\"\n          GH_TOKEN=`gh auth token`", nil},
+		{"forced install", "Dockerfile", "FROM scratch\nRUN npm install -f https://host/unpinned.tgz\nRUN pip install -f https://host/index bar", []model.RuleID{exec}},
+		{"multiple heredocs", "Dockerfile", "FROM scratch\nCOPY <<A <<B /app/\nfrom pathlib import Path\nA\nfrom pathlib import Path\nB\nRUN <<EOF\ncurl https://host/file \\\n  | sh\nEOF", []model.RuleID{exec}},
+		{"inline source", "Dockerfile", "FROM scratch\nRUN python3 - <<EOF\nfrom pathlib import Path\nEOF\nRUN <<'END'\ncurl https://host/install | sh\nEND\n", []model.RuleID{exec}},
+		{"bindings", scWorkflow, "env: {GH_TOKEN: '${{ secrets.GH_TOKEN }}', NPM_TOKEN: '${NPM_TOKEN}'}", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := EvaluateFiles("project", map[string][]byte{tc.path: []byte(tc.body)}, policy.Policy{Pack: model.PackSupplyChain}, nil, time.Time{})
+			if err := res.ValidateInvariants(); err != nil {
+				t.Fatal(err)
+			}
+			var ids []model.RuleID
+			for _, f := range res.ActiveFindings {
+				ids = append(ids, f.RuleID)
+			}
+			if !slices.Equal(ids, tc.want) || res.ParseErrors != 0 {
+				t.Fatalf("got %v, want %v, parse errors %d", ids, tc.want, res.ParseErrors)
+			}
+			b, err := json.Marshal(res)
+			if err != nil || strings.Contains(string(b), "literal-value") {
+				t.Fatal("report must serialize without credential values")
+			}
+		})
+	}
+}
+
+func TestSupplyChainCoverage(t *testing.T) {
+	root := t.TempDir()
+	for name, body := range map[string]string{".npmrc": "strict-ssl=false", "pypirc": "password=literal-value", "Dockerfile": "FROM alpine # latis-exempt: mirror enforces immutable tags", "deploy.yml": "kind: Pod\nspec: " + strings.Repeat("[", 100) + "x" + strings.Repeat("]", 100)} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, pack := range []model.PackID{model.PackSupplyChain, model.PackAll, model.PackPQC, model.PackHardening, model.PackAgentSec} {
+		res, err := ScanRepo(t.Context(), root, policy.Policy{Pack: pack})
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for _, f := range res.ActiveFindings {
+			if policy.IsSupplyChainRule(f.RuleID) {
+				count++
+			}
+		}
+		if pack == model.PackSupplyChain || pack == model.PackAll {
+			if count != 2 || res.ExemptedCount != 1 || res.ParseErrors != 1 {
+				t.Errorf("%s: %+v", pack, res)
+			}
+		} else if count != 0 || res.FilesScanned != 2 {
+			t.Errorf("%s included supply-chain files or rules", pack)
+		}
+	}
+}
+
+func TestSupplyChainRescansOlderCombinedScope(t *testing.T) {
+	root := t.TempDir()
+	const file = "Dockerfile"
+	data := []byte("FROM busybox:latest\n")
+	if err := os.WriteFile(filepath.Join(root, file), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ledger := policy.AuditStateLedger{Version: "1", Files: map[string]policy.AuditedFileRecord{
+		file: {File: file, ContentSHA256: policy.ContentSHA256(data), Policy: "nsa-hybrid-2026+all-v2", Clean: true, AuditedAt: "2026-01-01T00:00:00Z"},
+	}}
+	if err := ledger.Save(root); err != nil {
+		t.Fatal(err)
+	}
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol.Pack = model.PackAll
+	res, err := ScanRepoWithOptions(t.Context(), root, pol, ScanOptions{UseAuditState: true, SaveAuditState: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.AuditSkipped != 0 || len(res.ActiveFindings) != 1 || res.ActiveFindings[0].RuleID != policy.RuleSupplyChainUnpinnedImage {
+		t.Fatalf("expected a fresh scan of the unpinned image, got %+v", res)
+	}
+}
+
+func TestSupplyChainRemediationKeepsExistingExemption(t *testing.T) {
+	const reason = "build service pins the base image"
+	const base = "FROM alpine AS base # latis-exempt: " + reason + "\nFROM busybox"
+	pol := policy.Policy{Pack: model.PackSupplyChain}
+	fp, _ := ScanFileBytes("Dockerfile", []byte(base), pol, nil)
+	if len(fp.Findings) != 2 || !fp.Findings[0].Exempted || fp.Findings[0].ExemptNote != reason || fp.Findings[1].Exempted {
+		t.Fatalf("expected only the base stage to carry the exemption: %+v", fp.Findings)
+	}
+	head := base + "@sha256:" + strings.Repeat("a", 64)
+	if msg := VerifyFileRemediation("Dockerfile", []byte(base), []byte(head), []model.RuleID{policy.RuleSupplyChainUnpinnedImage}, pol); msg != "" {
+		t.Fatal(msg)
+	}
+}

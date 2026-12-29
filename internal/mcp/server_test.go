@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1730,8 +1731,8 @@ func TestToolsListConstraintsAndAnnotationsFollowServerConfig(t *testing.T) {
 		if !tl.Annotations["readOnlyHint"] || tl.Annotations["destructiveHint"] {
 			t.Errorf("passive %s annotations = %v, want read-only", name, tl.Annotations)
 		}
-		if pack, ok := tl.InputSchema.Properties["pack"]; ok && (len(pack.Enum) != 4 || pack.Default != "hardening") {
-			t.Errorf("%s pack schema = %+v, want 4 values defaulting to the server pack", name, pack)
+		if pack, ok := tl.InputSchema.Properties["pack"]; ok && (!slices.Equal(pack.Enum, []string{"pqc", "hardening", "agent-sec", "supply-chain", "all"}) || pack.Default != "hardening") {
+			t.Errorf("%s pack schema = %+v, want all five selections defaulting to the server pack", name, pack)
 		}
 		if pol, ok := tl.InputSchema.Properties["policy"]; ok && (len(pol.Enum) != 3 || pol.Default != "nsa-hybrid-2026") {
 			t.Errorf("%s policy schema = %+v", name, pol)

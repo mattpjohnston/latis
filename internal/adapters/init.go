@@ -25,6 +25,9 @@ const (
 	// MinAgentSecReleaseVersion is the minimum Latis release version required for
 	// --pack agent-sec and --pack all CI gate workflows.
 	MinAgentSecReleaseVersion = "0.3.0-rc.3"
+	// MinSupplyChainReleaseVersion is the first release reserved for supply-chain CI gates.
+	// The default installer stays on the published release for existing pack selections.
+	MinSupplyChainReleaseVersion = "0.4.0-rc.3"
 
 	minSHA256SumsReleaseVersion = "0.3.0-rc.2"
 	defaultReleaseVersionFlag   = "--release-version"
@@ -115,7 +118,7 @@ func Init(repoRoot string, target string) ([]string, error) {
 	return InitWithOptions(repoRoot, target, InitOptions{Pack: "pqc"})
 }
 
-// InitForPack generates thin, zero-duplication adapter files for target tailored to pack ("pqc", "hardening", "agent-sec", or "all").
+// InitForPack generates thin, zero-duplication adapter files for target tailored to pack ("pqc", "hardening", "agent-sec", "supply-chain", or "all").
 // Every pack other than pqc writes its CI gate to a dedicated workflow file so an existing PQC downgrade gate is never replaced.
 func InitForPack(repoRoot string, target string, pack string) ([]string, error) {
 	return InitWithOptions(repoRoot, target, InitOptions{Pack: pack})
@@ -141,8 +144,10 @@ func InitWithOptions(repoRoot string, target string, opts InitOptions) ([]string
 }
 
 // InitWithResult generates thin, zero-duplication adapter files for target inside the existing directory repoRoot.
-// Workflows pin DefaultReleaseVersion unless ReleaseVersion is set; --pack agent-sec and --pack all CI gates
-// reject effective versions older than MinAgentSecReleaseVersion. Existing files that differ are skipped unless Force is set.
+// Workflows pin DefaultReleaseVersion unless ReleaseVersion is set. Supply-chain
+// CI gates require MinSupplyChainReleaseVersion. Existing all-pack installers
+// retain their published default and need MinSupplyChainReleaseVersion to run the new checks.
+// Existing files that differ are skipped unless Force is set.
 func InitWithResult(repoRoot string, target string, opts InitOptions) (InitResult, error) {
 	res := InitResult{WrittenFiles: []string{}}
 	normPack, diffFlags, err := diffFlagsForPack(opts.Pack)
@@ -205,16 +210,23 @@ func InitWithResult(repoRoot string, target string, opts InitOptions) (InitResul
 		if !hasSkills && !hasFiles {
 			return res, fmt.Errorf("unknown adapter target %q (valid: %s)", cur, strings.Join(ValidTargets, ", "))
 		}
-		if (cur == "github-actions" || cur == "gitlab" || cur == "copilot") && (normPack == "agent-sec" || normPack == "all") {
+		if cur == "github-actions" || cur == "gitlab" || cur == "copilot" {
+			minVersion := ""
+			switch normPack {
+			case "agent-sec", "all":
+				minVersion = MinAgentSecReleaseVersion
+			case "supply-chain":
+				minVersion = MinSupplyChainReleaseVersion
+			}
 			effectiveVersion := explicitVersion
 			if effectiveVersion == "" {
 				effectiveVersion = DefaultReleaseVersion
 			}
-			if !releaseAtLeast(effectiveVersion, MinAgentSecReleaseVersion) {
+			if minVersion != "" && !releaseAtLeast(effectiveVersion, minVersion) {
 				if explicitVersion == "" {
-					return res, fmt.Errorf("CI workflow generation for --pack %s requires %s (minimum %s; default %s predates agent-sec)", normPack, versionFlag, MinAgentSecReleaseVersion, DefaultReleaseVersion)
+					return res, fmt.Errorf("CI workflow generation for --pack %s requires %s (minimum %s; default %s predates support)", normPack, versionFlag, minVersion, effectiveVersion)
 				}
-				return res, fmt.Errorf("%s %q predates --pack %s support (minimum %s)", versionFlag, explicitVersion, normPack, MinAgentSecReleaseVersion)
+				return res, fmt.Errorf("%s %q predates --pack %s support (minimum %s)", versionFlag, explicitVersion, normPack, minVersion)
 			}
 		}
 	}
@@ -226,6 +238,9 @@ func InitWithResult(repoRoot string, target string, opts InitOptions) (InitResul
 			err := fs.WalkDir(skills.FS, ".", func(path string, d fs.DirEntry, inErr error) error {
 				if inErr != nil || d.IsDir() || !strings.HasSuffix(path, "SKILL.md") {
 					return inErr
+				}
+				if path == "supply-chain-remediate/SKILL.md" && normPack != "supply-chain" && normPack != "all" {
+					return nil
 				}
 				b, readErr := skills.FS.ReadFile(path)
 				if readErr != nil {
@@ -268,6 +283,9 @@ func InitWithResult(repoRoot string, target string, opts InitOptions) (InitResul
 			rendered := replacer.Replace(string(raw))
 			if wf, ok := workflowReplacers[normPack]; ok && (cur == "github-actions" || cur == "gitlab") {
 				rendered = wf.Replace(rendered)
+			}
+			if (normPack == "supply-chain" || normPack == "all") && strings.HasSuffix(fm.tmpl, ".yml") {
+				rendered = supplyChainWorkflowPins.Replace(rendered)
 			}
 			if err := write(fm.dest, []byte(rendered)); err != nil {
 				return res, err
@@ -370,12 +388,28 @@ var workflowReplacers = map[string]*strings.Replacer{
 		"Run deterministic hardening posture-delta gate", "Run deterministic agent-sec posture-delta gate",
 		"latis-hardening", "latis-agent-sec",
 	),
+	"supply-chain": strings.NewReplacer(
+		"name: Latis Hardening PR Gate", "name: Latis Supply Chain PR Gate",
+		"Run deterministic hardening posture-delta gate", "Run deterministic supply-chain posture-delta gate",
+		"latis-hardening", "latis-supply-chain",
+	),
 	"all": strings.NewReplacer(
 		"name: Latis Hardening PR Gate", "name: Latis Security PR Gate",
 		"Run deterministic hardening posture-delta gate", "Run deterministic security posture-delta gate",
 		"latis-hardening", "latis-security",
 	),
 }
+
+// Pin workflow dependencies for the packs that enforce immutable references.
+var supplyChainWorkflowPins = strings.NewReplacer(
+	"actions/checkout@v7", "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+	"actions/github-script@v7", "actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0",
+	"github/codeql-action/upload-sarif@v4", "github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4",
+	"image: alpine:3.22", "image: alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f",
+	"permissions:\n  contents: read\n  pull-requests: write\n  security-events: write\n", "permissions:\n  contents: read\n",
+	"on:\n  workflow_dispatch:\n\nenv:", "on:\n  workflow_dispatch:\n\npermissions:\n  contents: read\n\nenv:",
+	"-gate:\n    runs-on:", "-gate:\n    permissions:\n      contents: read\n      pull-requests: write\n      security-events: write\n    runs-on:",
+)
 
 type releaseSemver struct {
 	major, minor, patch int
@@ -478,7 +512,7 @@ func checksumFileForReleaseVersion(ver string) string {
 }
 
 func targetFilesForPack(target, normPack string) ([]fileMapping, bool) {
-	gate := map[string]string{"hardening": "hardening", "agent-sec": "agent-sec", "all": "security"}[normPack]
+	gate := map[string]string{"hardening": "hardening", "agent-sec": "agent-sec", "supply-chain": "supply-chain", "all": "security"}[normPack]
 	if gate != "" {
 		switch target {
 		case "github-actions":
@@ -521,8 +555,10 @@ func formatSkillRefs(prefix string, names ...string) string {
 }
 
 const (
-	agentSecFocus      = "MCP and coding-agent remote transport TLS, hardcoded secrets in agent configs, sandbox and auto-approval boundaries, confined repository path scopes, CI workflow triggers and permissions, and strict .latis/agent-policy.json non-expansion"
-	agentSecGuardrails = "Do not enable unencrypted remote MCP transports, commit inline credentials in agent configs, weaken sandbox or approval boundaries, widen filesystem scopes or .latis/agent-policy.json permissions, expose privileged CI triggers to untrusted inputs, or add inline exemptions to bypass a failing gate."
+	agentSecFocus         = "MCP and coding-agent remote transport TLS, hardcoded secrets in agent configs, sandbox and auto-approval boundaries, confined repository path scopes, CI workflow triggers and permissions, and strict .latis/agent-policy.json non-expansion"
+	supplyChainFocus      = "immutable references for CI actions and container images, job-scoped token permissions, verified remote artifacts, managed credentials, and registry certificate validation"
+	supplyChainGuardrails = "Verify pins against the intended publisher. Keep writes scoped to the jobs that need them, preserve verification on downloaded artifacts, and avoid exposing credentials in source or reports."
+	agentSecGuardrails    = "Do not enable unencrypted remote MCP transports, commit inline credentials in agent configs, weaken sandbox or approval boundaries, widen filesystem scopes or .latis/agent-policy.json permissions, expose privileged CI triggers to untrusted inputs, or add inline exemptions to bypass a failing gate."
 )
 
 func packTemplateValues(curTarget, normPack string) packTemplateCopy {
@@ -556,17 +592,31 @@ func packTemplateValues(curTarget, normPack string) packTemplateCopy {
 			verifyCmd:                "latis scan . --pack agent-sec --fail-on-error",
 			deployedVerifyNote:       "",
 		}
+	case "supply-chain":
+		skill := formatSkillRefs(skillDir, "supply-chain-remediate")
+		return packTemplateCopy{
+			scanFlags:                " --pack supply-chain",
+			planFlags:                " --pack supply-chain",
+			scopeLabel:               "supply-chain security",
+			focus:                    supplyChainFocus,
+			guardrails:               supplyChainGuardrails,
+			reviewSkills:             skill,
+			remediateSkills:          skill,
+			auditSkills:              skill,
+			remediateAndReviewSkills: skill,
+			verifyCmd:                "latis scan . --pack supply-chain --fail-on-error",
+		}
 	case "all":
 		return packTemplateCopy{
 			scanFlags:                " --pack all",
 			planFlags:                " --pack all",
-			scopeLabel:               "PQC, security hardening, and agent security",
-			focus:                    "hybrid PQC downgrades, indirect TLS/group constants, computed OIDs, cross-file runtime mismatches, WAF and rate-limiting, mTLS/IAM/ingress controls, strict OpenAPI schemas and HTTPS, live exposure drift, masking exemptions, " + agentSecFocus,
-			guardrails:               "Do not downgrade existing hybrid post-quantum key exchange, introduce new quantum-vulnerable signing or key exchange on production paths, remove WAF or rate-limiting controls, weaken mTLS/IAM/ingress restrictions, relax OpenAPI schemas or HTTPS transport, or add masking exemptions to bypass a failing gate. Do not dismiss newly added quantum-vulnerable signing helpers or permissive policies because no route exposes them yet. " + agentSecGuardrails,
-			reviewSkills:             formatSkillRefs(skillDir, "pqc-review", "hardening-remediate", "agent-sec-remediate"),
-			remediateSkills:          formatSkillRefs(skillDir, "pqc-remediate", "hardening-remediate", "agent-sec-remediate"),
-			auditSkills:              formatSkillRefs(skillDir, "pqc-audit", "hardening-remediate", "agent-sec-remediate"),
-			remediateAndReviewSkills: formatSkillRefs(skillDir, "pqc-remediate", "pqc-review", "hardening-remediate", "agent-sec-remediate"),
+			scopeLabel:               "PQC, security hardening, and agent security plus supply-chain security",
+			focus:                    "hybrid PQC downgrades, indirect TLS/group constants, computed OIDs, cross-file runtime mismatches, WAF and rate-limiting, mTLS/IAM/ingress controls, strict OpenAPI schemas and HTTPS, live exposure drift, masking exemptions, " + agentSecFocus + ", and " + supplyChainFocus,
+			guardrails:               "Do not downgrade existing hybrid post-quantum key exchange, introduce new quantum-vulnerable signing or key exchange on production paths, remove WAF or rate-limiting controls, weaken mTLS/IAM/ingress restrictions, relax OpenAPI schemas or HTTPS transport, or add masking exemptions to bypass a failing gate. Do not dismiss newly added quantum-vulnerable signing helpers or permissive policies because no route exposes them yet. " + agentSecGuardrails + " " + supplyChainGuardrails,
+			reviewSkills:             formatSkillRefs(skillDir, "pqc-review", "hardening-remediate", "agent-sec-remediate", "supply-chain-remediate"),
+			remediateSkills:          formatSkillRefs(skillDir, "pqc-remediate", "hardening-remediate", "agent-sec-remediate", "supply-chain-remediate"),
+			auditSkills:              formatSkillRefs(skillDir, "pqc-audit", "hardening-remediate", "agent-sec-remediate", "supply-chain-remediate"),
+			remediateAndReviewSkills: formatSkillRefs(skillDir, "pqc-remediate", "pqc-review", "hardening-remediate", "agent-sec-remediate", "supply-chain-remediate"),
 			verifyCmd:                "latis scan . --pack all --fail-on-error && latis verify",
 			deployedVerifyNote:       " For deployed endpoints, run `latis probe --discover . --pack all --fail-on-error`.",
 		}
@@ -595,9 +645,11 @@ func diffFlagsForPack(pack string) (string, string, error) {
 		return "hardening", "--pack hardening", nil
 	case "agent-sec":
 		return "agent-sec", "--pack agent-sec", nil
+	case "supply-chain":
+		return "supply-chain", "--pack supply-chain", nil
 	case "all":
 		return "all", "--pack all --fail-on-compat", nil
 	default:
-		return "", "", fmt.Errorf("unknown adapter pack %q (valid: pqc, hardening, agent-sec, all)", pack)
+		return "", "", fmt.Errorf("unknown adapter pack %q (valid: pqc, hardening, agent-sec, supply-chain, all)", pack)
 	}
 }

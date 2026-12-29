@@ -95,8 +95,12 @@ func defaultStepBranch(wave int, id string, scope plan.Scope) string {
 		cleanID = "step"
 	}
 	ns := "pqc/"
-	if scope == plan.ScopeRepoHardening {
+	switch scope {
+	case plan.ScopeRepoHardening:
 		ns = "harden/"
+	case plan.ScopeRepoSupplyChain:
+		ns = "supply-chain/"
+	default:
 	}
 	if strings.HasPrefix(cleanID, ns) {
 		return cleanID

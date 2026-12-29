@@ -86,10 +86,11 @@ type PackID string
 
 // PackID values.
 const (
-	PackPQC       PackID = "pqc"
-	PackHardening PackID = "hardening"
-	PackAgentSec  PackID = "agent-sec"
-	PackAll       PackID = "all"
+	PackPQC         PackID = "pqc"
+	PackHardening   PackID = "hardening"
+	PackAgentSec    PackID = "agent-sec"
+	PackSupplyChain PackID = "supply-chain"
+	PackAll         PackID = "all"
 )
 
 // Includes reports whether p enables the target rule pack.
@@ -280,8 +281,16 @@ func appendUniqueControlKey(keys []string, key string) []string {
 	return append(keys, key)
 }
 
-// FilePosture captures parsed cryptographic and hardening posture for one file to support
-// posture-delta PR downgrade gating and cross-file runtime compatibility checks.
+// TokenPermissions records explicit CI permissions and the locations of grants.
+type TokenPermissions struct {
+	UnscopedAction bool // An external action already triggered the missing-permissions rule.
+	JobLine        int
+	Reads          map[string]int // The "*" key denotes read-all.
+	Writes         map[string]int // The "*" key denotes write-all.
+	Explicit       bool           // Whether this scope declares permissions instead of inheriting them.
+}
+
+// FilePosture captures parsed posture for PR downgrade gating and cross-file compatibility checks.
 type FilePosture struct {
 	File          string
 	TLS           TLSState
@@ -292,6 +301,8 @@ type FilePosture struct {
 	Pins          RuntimePin
 	HasParseError bool
 	Findings      []Finding
+
+	WorkflowPermissions map[string]TokenPermissions // Empty key is the workflow. Other keys identify jobs.
 }
 
 // ScanResult holds the full deterministic repository scan output.

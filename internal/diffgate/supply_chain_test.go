@@ -1,0 +1,227 @@
+package diffgate_test
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/policy"
+)
+
+func TestDiffGateSupplyChainUnpinnedDependencies(t *testing.T) {
+	t.Parallel()
+	const workflow = ".github/workflows/ci.yml"
+	const workflowStart = "on: push\npermissions: read-all\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps:\n"
+	const useAction = "      - uses: actions/checkout@"
+	const checkoutSHA = "0123456789abcdef0123456789abcdef01234567"
+	const mutableAction = useAction + "v4\n"
+	const exemptAction = useAction + "v4 # latis-exempt: checkout upgrade tracked in CI-42\n"
+	pinnedAction := useAction + checkoutSHA + "\n"
+	digest := strings.Repeat("ab", 32)
+
+	for _, tt := range []struct {
+		name string
+		file string
+		base string
+		head string
+		want int
+	}{
+		{"action_commit_replaced_with_tag", workflow, workflowStart + pinnedAction, workflowStart + mutableAction, 1},
+		{"image_digest_replaced_with_tag", "Dockerfile", "FROM alpine@sha256:" + digest + "\n", "FROM alpine:3\n", 1},
+		{"second_mutable_action_added", workflow, workflowStart + mutableAction, workflowStart + mutableAction + mutableAction, 1},
+		{"existing_mutable_action_moved", workflow, workflowStart + mutableAction, workflowStart + "      # Fetch the repository\n" + mutableAction, 0},
+		{"mutable_action_pinned", workflow, workflowStart + mutableAction, workflowStart + pinnedAction, 0},
+		{"new_inline_exemption", workflow, workflowStart + mutableAction, workflowStart + exemptAction, 1},
+		{"existing_inline_exemption", workflow, workflowStart + exemptAction, workflowStart + "# Checkout\n" + exemptAction, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			r := newGitTestRepo(t)
+			r.write(tt.file, tt.base)
+			r.commitAll("base")
+			r.write(tt.file, tt.head)
+			r.commitAll("head")
+
+			res := evalAndValidate(t, r.dir, "HEAD~1..HEAD", policyWithPack(t, model.PackSupplyChain))
+			if len(res.Regressions) != tt.want {
+				t.Fatalf("got %d regressions, want %d: %+v", len(res.Regressions), tt.want, res.Regressions)
+			}
+			for _, f := range res.Regressions {
+				if f.RuleID != policy.RuleGateSupplyChainRegression || f.SourceFingerprint == "" || f.File != tt.file {
+					t.Fatalf("unexpected regression: %+v", f)
+				}
+				if strings.Contains(tt.head, "# latis-exempt:") && !strings.Contains(f.Message, "exemption added") {
+					t.Fatalf("gate did not identify the new exemption: %s", f.Message)
+				}
+			}
+		})
+	}
+}
+
+func TestDiffGateSupplyChainPermissionWidening(t *testing.T) {
+	t.Parallel()
+	const jobStart = "jobs:\n  publish:\n    runs-on: ubuntu-latest\n"
+	const jobEnd = "    steps:\n      - run: echo done\n"
+	const implicit = "on: push\n"
+	const topNone = "on: push\npermissions: {}\n"
+	const topRead = "on: push\npermissions: {contents: read}\n"
+	const topAllRead = "on: push\npermissions: read-all\n"
+	const topAllWrite = "on: push\npermissions: write-all\n"
+	const topWrite = "on: push\npermissions: {contents: write}\n"
+	const jobNone = "    permissions: {}\n"
+	const jobRead = "    permissions: {contents: read}\n"
+	const jobWrite = "    permissions: {contents: write}\n"
+
+	for _, tt := range []struct {
+		name string
+		base string
+		head string
+		want int
+	}{
+		{"top_level_read_becomes_write", topRead + jobStart + jobEnd, topWrite + jobStart + jobEnd, 1},
+		{"job_read_becomes_write", topRead + jobStart + jobRead + jobEnd, topRead + jobStart + jobWrite + jobEnd, 1},
+		{"job_override_removed", topWrite + jobStart + jobRead + jobEnd, topWrite + jobStart + jobEnd, 1},
+		{"inherited_write_becomes_explicit", topWrite + jobStart + jobEnd, topWrite + jobStart + jobWrite + jobEnd, 0},
+		{"job_write_becomes_read", topRead + jobStart + jobWrite + jobEnd, topRead + jobStart + jobRead + jobEnd, 0},
+		{"workflow_read_added", topNone + jobStart + jobEnd, topRead + jobStart + jobEnd, 1},
+		{"job_read_added", topRead + jobStart + jobNone + jobEnd, topRead + jobStart + jobRead + jobEnd, 1},
+		{"job_inherits_workflow_read", topRead + jobStart + jobNone + jobEnd, topRead + jobStart + jobEnd, 1},
+		{"workflow_read_all_added", topRead + jobStart + jobEnd, topAllRead + jobStart + jobEnd, 1},
+		{"workflow_write_all_becomes_read_all", topAllWrite + jobStart + jobEnd, topAllRead + jobStart + jobEnd, 0},
+		{"job_write_specified", implicit + jobStart + jobEnd, implicit + jobStart + jobWrite + jobEnd, 0},
+		{"workflow_limit_removed", topRead + jobStart + jobEnd, implicit + jobStart + jobEnd, 1},
+		{"job_limit_removed", implicit + jobStart + jobRead + jobEnd, implicit + jobStart + jobEnd, 1},
+		{"workflow_read_specified", implicit + jobStart + jobEnd, topRead + jobStart + jobEnd, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			r := newGitTestRepo(t)
+			r.write(".github/workflows/ci.yml", tt.base)
+			r.commitAll("base")
+			r.write(".github/workflows/ci.yml", tt.head)
+			r.commitAll("head")
+
+			res := evalAndValidate(t, r.dir, "HEAD~1..HEAD", policyWithPack(t, model.PackSupplyChain))
+			if len(res.Regressions) != tt.want {
+				t.Fatalf("got %d regressions, want %d: %+v", len(res.Regressions), tt.want, res.Regressions)
+			}
+			for _, f := range res.Regressions {
+				if f.RuleID != policy.RuleGateSupplyChainRegression || !strings.Contains(f.Message, string(policy.RuleSupplyChainExcessiveTokenScope)) {
+					t.Fatalf("unexpected regression: %+v", f)
+				}
+			}
+		})
+	}
+}
+
+func TestDiffGateSupplyChainPackIsolationAndRedaction(t *testing.T) {
+	t.Parallel()
+	const fakeToken = "synthetic-token-for-redaction-test"
+	const file = ".npmrc"
+	r := newGitTestRepo(t)
+	r.write("README.md", "# demo\n")
+	r.commitAll("base")
+	r.write(file, "//registry.npmjs.org/:_authToken="+fakeToken+"\n")
+	r.commitAll("head")
+
+	for _, pack := range []model.PackID{model.PackPQC, model.PackHardening, model.PackAgentSec, model.PackSupplyChain, model.PackAll} {
+		t.Run(string(pack), func(t *testing.T) {
+			res := evalAndValidate(t, r.dir, "HEAD~1..HEAD", policyWithPack(t, pack))
+			want := model.GatePass
+			if pack.Includes(model.PackSupplyChain) {
+				want = model.GateFail
+				if len(res.Regressions) != 1 || res.Regressions[0].RuleID != policy.RuleGateSupplyChainRegression {
+					t.Fatalf("unexpected regression list: %+v", res.Regressions)
+				}
+			}
+			if res.GateStatus != want || res.Decision != want {
+				t.Fatalf("gate status=%s decision=%s, want %s", res.GateStatus, res.Decision, want)
+			}
+			encoded, err := json.Marshal(res)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(encoded), fakeToken) {
+				t.Fatal("gate JSON disclosed a plaintext token")
+			}
+		})
+	}
+}
+
+func TestDiffGateSupplyChainWorkflowRename(t *testing.T) {
+	t.Parallel()
+	const workflow = "on: push\npermissions: read-all\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n"
+	const destination = ".github/workflows/new.yml"
+
+	for _, tt := range []struct {
+		source string
+		want   model.GateStatus
+	}{
+		{".github/workflows/old.yml", model.GatePass},
+		{"ci-example.yml", model.GateFail},
+	} {
+		t.Run(tt.source, func(t *testing.T) {
+			t.Parallel()
+			r := newGitTestRepo(t)
+			r.write(tt.source, workflow)
+			r.write(".github/workflows/README.md", "# Workflows\n")
+			r.commitAll("base")
+			r.git("mv", tt.source, destination)
+			r.commitAll("rename workflow")
+
+			res := evalAndValidate(t, r.dir, "HEAD~1..HEAD", policyWithPack(t, model.PackSupplyChain))
+			if res.GateStatus != tt.want {
+				t.Fatalf("status=%s, want %s: %+v", res.GateStatus, tt.want, res.Regressions)
+			}
+		})
+	}
+}
+
+func TestDiffGateSupplyChainExemptionApproval(t *testing.T) {
+	t.Parallel()
+	const file = "Dockerfile"
+	const unsafeImage = "FROM alpine:latest # latis-exempt: mirror enforces immutable tags\n"
+	r := newGitTestRepo(t)
+	r.write("README.md", "# demo\n")
+	r.commitAll("base")
+	r.branch("add-image")
+	r.write(file, unsafeImage)
+	r.commitAll("add mutable image")
+
+	pol := policyWithPack(t, model.PackSupplyChain)
+	res := evalAndValidate(t, r.dir, "main..add-image", pol)
+	if len(res.Regressions) != 1 || res.Regressions[0].SourceFingerprint == "" {
+		t.Fatalf("expected one regression with source identity: %+v", res.Regressions)
+	}
+
+	ledger := &policy.FeedbackLedger{Version: "1"}
+	if err := ledger.Upsert(policy.FeedbackEntry{
+		Fingerprint: res.Regressions[0].SourceFingerprint,
+		RuleID:      policy.RuleSupplyChainUnpinnedImage,
+		File:        file,
+		Status:      model.FeedbackFalsePos,
+		Reason:      "Test fixture approval",
+		UpdatedAt:   "2026-01-01T00:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.Save(r.dir); err != nil {
+		t.Fatal(err)
+	}
+	r.commitAll("record head waiver")
+	selfApproved := evalAndValidate(t, r.dir, "main..add-image", pol)
+	if selfApproved.GateStatus != model.GateFail {
+		t.Fatalf("head-only approval passed: %+v", selfApproved)
+	}
+
+	r.git("checkout", "main")
+	if err := ledger.Save(r.dir); err != nil {
+		t.Fatal(err)
+	}
+	r.commitAll("record base waiver")
+	baseApproved := evalAndValidate(t, r.dir, "main..add-image", pol)
+	if baseApproved.GateStatus != model.GatePass {
+		t.Fatalf("base approval failed: %+v", baseApproved)
+	}
+}

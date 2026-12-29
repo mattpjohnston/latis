@@ -138,6 +138,8 @@ func StepIDForGateFinding(f model.Finding) string {
 		}
 		f.RuleID = policy.RuleSSHKEX
 		return classifyFinding(f, false)
+	case policy.RuleGateSupplyChainRegression:
+		return classifyFinding(f, false)
 	case policy.RuleGateNewClassical, policy.RuleGateHardeningRegression, policy.RuleGateAgentSecRegression:
 		m := newViolationRule.FindStringSubmatch(f.Message)
 		if m == nil {

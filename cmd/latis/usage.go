@@ -64,7 +64,7 @@ var (
 )
 
 func printTopLevelUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, output.WrapText("latis: deterministic post-quantum cryptography, security hardening, and agent-sec scanner with a PR downgrade gate, planner, migration runner, live verifier, proofs, and receipts",
+	_, _ = fmt.Fprintln(w, output.WrapText("latis: deterministic post-quantum cryptography, security hardening, agent-sec, and supply-chain scanner with a PR downgrade gate, planner, migration runner, live verifier, proofs, and receipts",
 		output.TextWidth, "", "  "))
 	_, _ = fmt.Fprintln(w)
 	printCommands(w, topLevelCommands)

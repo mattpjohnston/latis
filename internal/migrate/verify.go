@@ -39,46 +39,49 @@ var canonicalRulePacks = func() map[model.RuleID]model.PackID {
 	return m
 }()
 
-func stepRequiredPacks(step plan.Step) (needPQC, needHardening, needAgentSec bool) {
+// Order also determines which missing pack is reported first.
+var atomicStepPacks = [...]model.PackID{model.PackHardening, model.PackAgentSec, model.PackSupplyChain, model.PackPQC}
+
+func stepRequiredPacks(step plan.Step) map[model.PackID]bool {
+	required := make(map[model.PackID]bool)
+	add := func(pack model.PackID) {
+		if pack != "" {
+			for _, atomic := range atomicStepPacks {
+				if pack.Includes(atomic) {
+					required[atomic] = true
+				}
+			}
+		}
+	}
 	switch step.Scope {
 	case plan.ScopeRepoHardening:
-		needHardening = true
+		add(model.PackHardening)
 	case plan.ScopeRepoAgentSec:
-		needAgentSec = true
+		add(model.PackAgentSec)
+	case plan.ScopeRepoSupplyChain:
+		add(model.PackSupplyChain)
 	case plan.ScopeRepoRuntime, plan.ScopeRepoKEX, plan.ScopeCloudIaC, plan.ScopeRepoAuth:
-		needPQC = true
+		add(model.PackPQC)
 	case plan.ScopeLiveInfra:
-		// Live infra steps infer required packs from step.Rules and step.Findings below.
+		// Live infrastructure steps infer required packs from their rules.
 	}
-	for _, r := range step.Rules {
-		switch canonicalRulePacks[r] {
-		case model.PackHardening:
-			needHardening = true
-		case model.PackAgentSec:
-			needAgentSec = true
-		case model.PackPQC:
-			needPQC = true
-		case model.PackAll:
-			needPQC = true
-			needHardening = true
-			needAgentSec = true
-		}
+	for _, rule := range step.Rules {
+		add(canonicalRulePacks[rule])
 	}
 	for _, f := range step.Findings {
-		switch canonicalRulePacks[f.RuleID] {
-		case model.PackHardening:
-			needHardening = true
-		case model.PackAgentSec:
-			needAgentSec = true
-		case model.PackPQC:
-			needPQC = true
-		case model.PackAll:
-			needPQC = true
-			needHardening = true
-			needAgentSec = true
-		}
+		add(canonicalRulePacks[f.RuleID])
 	}
-	return needPQC, needHardening, needAgentSec
+	return required
+}
+
+func joinRequiredPacks(required map[model.PackID]bool) model.PackID {
+	if len(required) > 1 {
+		return model.PackAll
+	}
+	for pack := range required {
+		return pack
+	}
+	return ""
 }
 
 func validateCanonicalRuleIDs(rules []model.RuleID) ([]model.RuleID, error) {
@@ -128,52 +131,29 @@ func validateStepPackCompatibility(step plan.Step, pol policy.Policy) error {
 		return err
 	}
 	runPack := pol.EffectivePack()
-	needPQC, needHardening, needAgentSec := stepRequiredPacks(step)
-	if needHardening && !runPack.Includes(model.PackHardening) {
-		return fmt.Errorf("step %q requires rule pack %q, which is excluded by run pack %q (pass --pack hardening or --pack all)", step.ID, model.PackHardening, runPack)
-	}
-	if needAgentSec && !runPack.Includes(model.PackAgentSec) {
-		return fmt.Errorf("step %q requires rule pack %q, which is excluded by run pack %q (pass --pack agent-sec or --pack all)", step.ID, model.PackAgentSec, runPack)
-	}
-	if needPQC && !runPack.Includes(model.PackPQC) {
-		return fmt.Errorf("step %q requires rule pack %q, which is excluded by run pack %q (pass --pack pqc or --pack all)", step.ID, model.PackPQC, runPack)
+	required := stepRequiredPacks(step)
+	for _, pack := range atomicStepPacks {
+		if required[pack] && !runPack.Includes(pack) {
+			return fmt.Errorf("step %q requires rule pack %q, which is excluded by run pack %q (pass --pack %s or --pack all)", step.ID, pack, runPack, pack)
+		}
 	}
 	return nil
 }
 
 func isNonPQCOnlyStep(step plan.Step, runPol policy.Policy) bool {
-	needPQC, needHardening, needAgentSec := stepRequiredPacks(step)
-	if needPQC {
-		return false
-	}
-	eff := runPol.EffectivePack()
-	return needHardening || needAgentSec || eff == model.PackHardening || eff == model.PackAgentSec
+	required := stepRequiredPacks(step)
+	return !required[model.PackPQC] && (len(required) > 0 || isNonPQCAtomicPack(runPol.EffectivePack()))
+}
+
+func isNonPQCAtomicPack(pack model.PackID) bool {
+	return pack == model.PackHardening || pack == model.PackAgentSec || pack == model.PackSupplyChain
 }
 
 func targetPackForStep(step plan.Step, runPol policy.Policy) model.PackID {
-	needPQC, needHardening, needAgentSec := stepRequiredPacks(step)
-	count := 0
-	if needPQC {
-		count++
+	if pack := joinRequiredPacks(stepRequiredPacks(step)); pack != "" {
+		return pack
 	}
-	if needHardening {
-		count++
-	}
-	if needAgentSec {
-		count++
-	}
-	switch {
-	case count > 1:
-		return model.PackAll
-	case needAgentSec:
-		return model.PackAgentSec
-	case needHardening:
-		return model.PackHardening
-	case needPQC:
-		return model.PackPQC
-	default:
-		return runPol.EffectivePack()
-	}
+	return runPol.EffectivePack()
 }
 
 func ruleMatchesPack(ruleID model.RuleID, targetPack model.PackID) bool {
@@ -227,15 +207,11 @@ func verificationPolicyForStep(pol policy.Policy, step plan.Step) policy.Policy 
 	verifyPol := pol
 	verifyPol.Pack = pol.EffectivePack()
 	verifyPol.ExtraPacks = slices.Clone(pol.ExtraPacks)
-	_, stepNeedsHardening, stepNeedsAgentSec := stepRequiredPacks(step)
-	if !verifyPol.IncludesPack(model.PackPQC) {
-		verifyPol.ExtraPacks = append(verifyPol.ExtraPacks, model.PackPQC)
-	}
-	if stepNeedsHardening && !verifyPol.IncludesPack(model.PackHardening) {
-		verifyPol.ExtraPacks = append(verifyPol.ExtraPacks, model.PackHardening)
-	}
-	if stepNeedsAgentSec && !verifyPol.IncludesPack(model.PackAgentSec) {
-		verifyPol.ExtraPacks = append(verifyPol.ExtraPacks, model.PackAgentSec)
+	required := stepRequiredPacks(step)
+	for _, pack := range atomicStepPacks {
+		if (pack == model.PackPQC || required[pack]) && !verifyPol.IncludesPack(pack) {
+			verifyPol.ExtraPacks = append(verifyPol.ExtraPacks, pack)
+		}
 	}
 	return verifyPol
 }
@@ -2091,9 +2067,9 @@ func checkMaskingExemptionsAtCommit(ctx context.Context, repoRoot, baseSHA, head
 		if !strings.HasPrefix(line, "+") || strings.HasPrefix(line, "+++") {
 			continue
 		}
-		added := line[1:]
-		if scanner.HasExemptionMarker(added) {
-			violations = append(violations, fmt.Sprintf("%s added inline masking exemption: %s", curFile, strings.TrimSpace(added)))
+		if scanner.HasExemptionMarker(line[1:]) {
+			// A credential can share the line with an exemption comment.
+			violations = append(violations, fmt.Sprintf("%s added inline masking exemption", curFile))
 		}
 	}
 
@@ -2127,12 +2103,12 @@ func scanTreeAtEvalNow(ctx context.Context, repoRoot, headCommitSHA string, pol 
 		return nil, err
 	}
 	ignorePack := pol.EffectivePack()
-	if pol.IncludesPack(model.PackAgentSec) {
+	if !ignorePack.Includes(model.PackAgentSec) && pol.IncludesPack(model.PackAgentSec) {
 		ignorePack = model.PackAgentSec
 	}
 	files := make(map[string][]byte, len(treePaths))
 	for _, rel := range treePaths {
-		if scanner.IsIgnoredPathForPack(rel, ignorePack) || !scanner.ShouldScanPath(rel) {
+		if scanner.IsIgnoredPathForPack(rel, ignorePack) || !scanner.ShouldScanPathForPolicy(rel, pol) {
 			continue
 		}
 		data, isSymlink, _, readErr := headTree.ReadEntry(rel)
@@ -2314,7 +2290,7 @@ func checkDiffGateAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA
 	}
 	var cmdLabel string
 	switch pack {
-	case model.PackHardening, model.PackAgentSec:
+	case model.PackHardening, model.PackAgentSec, model.PackSupplyChain:
 		if pol.IncludesPack(model.PackPQC) {
 			cmdLabel = fmt.Sprintf("latis diff . --range %s%s --pack %s --fail-on-compat", gitRange, policyArg, pack)
 		} else {

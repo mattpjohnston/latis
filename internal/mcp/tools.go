@@ -76,7 +76,7 @@ type toolAnnotations struct {
 	OpenWorldHint   bool `json:"openWorldHint"`
 }
 
-var packEnum = []string{string(model.PackPQC), string(model.PackHardening), string(model.PackAgentSec), string(model.PackAll)}
+var packEnum = []string{string(model.PackPQC), string(model.PackHardening), string(model.PackAgentSec), string(model.PackSupplyChain), string(model.PackAll)}
 
 func (s *Server) policyProperty() map[string]any {
 	return map[string]any{
@@ -90,7 +90,7 @@ func (s *Server) policyProperty() map[string]any {
 func (s *Server) packProperty() map[string]any {
 	return map[string]any{
 		"type":        "string",
-		"description": "Rule pack: pqc, hardening, agent-sec, or all (default from server config).",
+		"description": "Rule pack: pqc, hardening, agent-sec, supply-chain, or all (default from server config).",
 		"enum":        packEnum,
 		"default":     string(s.cfg.Policy.EffectivePack()),
 	}

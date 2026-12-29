@@ -3158,135 +3158,115 @@
 (pop)
 
 ; =============================================================================
-; THEOREM 8a: 4-Pack Semilattice & Agent-Sec Pack Isolation
-; Source: internal/model/types.go (PackID, PackAgentSec, Includes),
-;         internal/policy/policy.go (ParsePack, EffectivePack, AuditScopeKey)
+; THEOREM 8a: 5-Pack Join-Semilattice & Atomic Pack Isolation
+; Source: internal/model/types.go (PackID, Includes),
+;         internal/policy/policy.go (ParsePack, EffectivePack)
 ; =============================================================================
 
-(declare-datatype PackID4 (
-  (pack4_unset)
-  (pack4_pqc)
-  (pack4_hardening)
-  (pack4_agent_sec)
-  (pack4_all)
+(declare-datatype PackID5 (
+  (pack5_unset)
+  (pack5_pqc)
+  (pack5_hardening)
+  (pack5_agent_sec)
+  (pack5_supply_chain)
+  (pack5_all)
 ))
 
-(define-fun pack4_effective ((p PackID4)) PackID4
-  (ite (= p pack4_unset) pack4_pqc p))
+(define-fun pack5_effective ((p PackID5)) PackID5
+  (ite (= p pack5_unset) pack5_pqc p))
 
-(define-fun pack4_is_atomic ((t PackID4)) Bool
-  (or (= t pack4_pqc)
-      (= t pack4_hardening)
-      (= t pack4_agent_sec)))
+(define-fun pack5_is_atomic ((t PackID5)) Bool
+  (and (not (= t pack5_unset))
+       (not (= t pack5_all))))
 
-(define-fun pack4_includes ((p PackID4) (target PackID4)) Bool
-  (let ((ep (pack4_effective p)))
-    (and (not (= target pack4_unset))
-         (or (= ep pack4_all)
+(define-fun pack5_includes ((p PackID5) (target PackID5)) Bool
+  (let ((ep (pack5_effective p)))
+    (and (not (= target pack5_unset))
+         (or (= ep pack5_all)
              (= ep target)))))
 
-(define-fun pack4_union ((a PackID4) (b PackID4)) PackID4
-  (let ((ea (pack4_effective a))
-        (eb (pack4_effective b)))
-    (ite (or (= ea pack4_all) (= eb pack4_all) (not (= ea eb)))
-         pack4_all
-         ea)))
+; Distinct atomic packs have only all as a common upper bound in PackID5.
+(define-fun pack5_join ((a PackID5) (b PackID5)) PackID5
+  (let ((ea (pack5_effective a))
+        (eb (pack5_effective b)))
+    (ite (= ea eb) ea pack5_all)))
 
-(define-fun pack4_leq ((x PackID4) (y PackID4)) Bool
-  (and (=> (pack4_includes x pack4_pqc) (pack4_includes y pack4_pqc))
-       (=> (pack4_includes x pack4_hardening) (pack4_includes y pack4_hardening))
-       (=> (pack4_includes x pack4_agent_sec) (pack4_includes y pack4_agent_sec))))
+(define-fun pack5_leq ((x PackID5) (y PackID5)) Bool
+  (and (=> (pack5_includes x pack5_pqc) (pack5_includes y pack5_pqc))
+       (=> (pack5_includes x pack5_hardening) (pack5_includes y pack5_hardening))
+       (=> (pack5_includes x pack5_agent_sec) (pack5_includes y pack5_agent_sec))
+       (=> (pack5_includes x pack5_supply_chain) (pack5_includes y pack5_supply_chain))))
 
-; Context 8a: Reachability witness where pack4_all includes all 3 atomic packs
-;             and pack4_agent_sec strictly excludes pack4_pqc and pack4_hardening.
+; Context 8a exercises the combined pack and distinct atomic packs.
 (push)
 (assert (and
-  (pack4_includes pack4_all pack4_pqc)
-  (pack4_includes pack4_all pack4_hardening)
-  (pack4_includes pack4_all pack4_agent_sec)
-  (pack4_includes pack4_agent_sec pack4_agent_sec)
-  (not (pack4_includes pack4_agent_sec pack4_pqc))
-  (not (pack4_includes pack4_agent_sec pack4_hardening))
-  (not (pack4_includes pack4_agent_sec pack4_all))
-  (not (pack4_includes pack4_pqc pack4_agent_sec))
-  (not (pack4_includes pack4_hardening pack4_agent_sec))))
+  (pack5_includes pack5_all pack5_pqc)
+  (pack5_includes pack5_all pack5_hardening)
+  (pack5_includes pack5_all pack5_agent_sec)
+  (pack5_includes pack5_all pack5_supply_chain)
+  (pack5_includes pack5_agent_sec pack5_agent_sec)
+  (pack5_includes pack5_supply_chain pack5_supply_chain)
+  (not (pack5_includes pack5_agent_sec pack5_pqc))
+  (not (pack5_includes pack5_agent_sec pack5_hardening))
+  (not (pack5_includes pack5_agent_sec pack5_all))
+  (not (pack5_includes pack5_pqc pack5_agent_sec))
+  (not (pack5_includes pack5_hardening pack5_agent_sec))
+  (not (pack5_includes pack5_agent_sec pack5_supply_chain))
+  (not (pack5_includes pack5_supply_chain pack5_agent_sec))))
 (echo "OBLIGATION:ctx_8a_pack_agentsec_witness")
 (check-sat)
 (pop)
 
-; Proof 8a: 4-Pack Resolution (pack4_unset -> pack4_pqc), Join-Semilattice Laws,
-;           Atomic Least-Upper-Bound Homomorphism, and Strict Agent-Sec Pack Isolation.
+; Proof 8a shows default resolution, join laws, atomic LUB preservation and
+; exactness for equal operands, partition completeness, and pack isolation.
 (push)
-(declare-const p8a_a PackID4)
-(declare-const p8a_b PackID4)
-(declare-const p8a_c PackID4)
-(declare-const p8a_u PackID4)
-(declare-const p8a_target PackID4)
-(declare-const p8a_pqc_fires Bool)
-(declare-const p8a_hard_fires Bool)
-(declare-const p8a_agent_fires Bool)
+(declare-const p8a_a PackID5)
+(declare-const p8a_b PackID5)
+(declare-const p8a_c PackID5)
+(declare-const p8a_u PackID5)
+(declare-const p8a_target PackID5)
+(declare-const p8a_rule_fires Bool)
 
-(define-fun p8a_pqc_enabled ((p PackID4)) Bool
-  (and (pack4_includes p pack4_pqc) p8a_pqc_fires))
-
-(define-fun p8a_hard_enabled ((p PackID4)) Bool
-  (and (pack4_includes p pack4_hardening) p8a_hard_fires))
-
-(define-fun p8a_agent_enabled ((p PackID4)) Bool
-  (and (pack4_includes p pack4_agent_sec) p8a_agent_fires))
+(define-fun p8a_enabled ((p PackID5)) Bool
+  (and (pack5_includes p p8a_target) p8a_rule_fires))
 
 (assert (not
   (and
-    ; 1. pack4_unset resolves identically to pack4_pqc across effective, includes, and union.
-    (= (pack4_effective pack4_unset) pack4_pqc)
-    (= (pack4_includes pack4_unset p8a_target) (pack4_includes pack4_pqc p8a_target))
-    (= (pack4_union pack4_unset p8a_a) (pack4_union pack4_pqc p8a_a))
-    (not (pack4_includes p8a_a pack4_unset))
-    ; 2. Join-semilattice laws: commutativity, associativity, idempotence on effective packs,
-    ;    and pack4_all absorbing top element.
-    (= (pack4_union p8a_a p8a_b) (pack4_union p8a_b p8a_a))
-    (= (pack4_union (pack4_union p8a_a p8a_b) p8a_c)
-       (pack4_union p8a_a (pack4_union p8a_b p8a_c)))
-    (= (pack4_union p8a_a p8a_a) (pack4_effective p8a_a))
-    (= (pack4_union pack4_all p8a_a) pack4_all)
-    (= (pack4_union p8a_a pack4_all) pack4_all)
-    ; 3. Atomic homomorphism & universal least-upper-bound law under atomic pack inclusion:
-    ;    every atomic pack included by either operand is preserved by pack4_union, same-pack
-    ;    joins are exact, and pack4_union(a, b) <= u iff a <= u and b <= u.
-    (=> (pack4_is_atomic p8a_target)
-        (=> (or (pack4_includes p8a_a p8a_target) (pack4_includes p8a_b p8a_target))
-            (pack4_includes (pack4_union p8a_a p8a_b) p8a_target)))
-    (=> (and (pack4_is_atomic p8a_target) (= (pack4_effective p8a_a) (pack4_effective p8a_b)))
-        (= (pack4_includes (pack4_union p8a_a p8a_b) p8a_target)
-           (or (pack4_includes p8a_a p8a_target) (pack4_includes p8a_b p8a_target))))
-    (= (pack4_leq (pack4_union p8a_a p8a_b) p8a_u)
-       (and (pack4_leq p8a_a p8a_u) (pack4_leq p8a_b p8a_u)))
-    (= (pack4_includes p8a_a pack4_all)
-       (and (pack4_includes p8a_a pack4_pqc)
-            (pack4_includes p8a_a pack4_hardening)
-            (pack4_includes p8a_a pack4_agent_sec)))
-    ; 4. 3-way partition completeness under pack4_all and strict isolation of pack4_agent_sec
-    ;    from pack4_pqc, pack4_unset, and pack4_hardening.
-    (= (p8a_pqc_enabled pack4_all)
-       (or (p8a_pqc_enabled pack4_pqc)
-           (p8a_pqc_enabled pack4_hardening)
-           (p8a_pqc_enabled pack4_agent_sec)))
-    (= (p8a_hard_enabled pack4_all)
-       (or (p8a_hard_enabled pack4_pqc)
-           (p8a_hard_enabled pack4_hardening)
-           (p8a_hard_enabled pack4_agent_sec)))
-    (= (p8a_agent_enabled pack4_all)
-       (or (p8a_agent_enabled pack4_pqc)
-           (p8a_agent_enabled pack4_hardening)
-           (p8a_agent_enabled pack4_agent_sec)))
-    (not (p8a_agent_enabled pack4_unset))
-    (not (p8a_agent_enabled pack4_pqc))
-    (not (p8a_agent_enabled pack4_hardening))
-    (not (p8a_pqc_enabled pack4_agent_sec))
-    (not (p8a_hard_enabled pack4_agent_sec))
-    (not (p8a_hard_enabled pack4_unset))
-    (not (p8a_hard_enabled pack4_pqc))
-    (not (p8a_pqc_enabled pack4_hardening)))))
+    (= (pack5_effective pack5_unset) pack5_pqc)
+    (= (pack5_includes pack5_unset p8a_target) (pack5_includes pack5_pqc p8a_target))
+    (= (pack5_join pack5_unset p8a_a) (pack5_join pack5_pqc p8a_a))
+    (not (pack5_includes p8a_a pack5_unset))
+    (= (pack5_join p8a_a p8a_b) (pack5_join p8a_b p8a_a))
+    (= (pack5_join (pack5_join p8a_a p8a_b) p8a_c)
+       (pack5_join p8a_a (pack5_join p8a_b p8a_c)))
+    (= (pack5_join p8a_a p8a_a) (pack5_effective p8a_a))
+    (= (pack5_join pack5_all p8a_a) pack5_all)
+    (= (pack5_join p8a_a pack5_all) pack5_all)
+    ; A join preserves each included atom and equals the union of atoms
+    ; when the effective operands coincide.
+    (=> (and (pack5_is_atomic p8a_target)
+             (or (pack5_includes p8a_a p8a_target) (pack5_includes p8a_b p8a_target)))
+        (pack5_includes (pack5_join p8a_a p8a_b) p8a_target))
+    (=> (and (pack5_is_atomic p8a_target) (= (pack5_effective p8a_a) (pack5_effective p8a_b)))
+        (= (pack5_includes (pack5_join p8a_a p8a_b) p8a_target)
+           (or (pack5_includes p8a_a p8a_target) (pack5_includes p8a_b p8a_target))))
+    (= (pack5_leq (pack5_join p8a_a p8a_b) p8a_u)
+       (and (pack5_leq p8a_a p8a_u) (pack5_leq p8a_b p8a_u)))
+    (= (pack5_includes p8a_a pack5_all)
+       (and (pack5_includes p8a_a pack5_pqc)
+            (pack5_includes p8a_a pack5_hardening)
+            (pack5_includes p8a_a pack5_agent_sec)
+            (pack5_includes p8a_a pack5_supply_chain)))
+    (=> (pack5_is_atomic p8a_target)
+        (= (p8a_enabled pack5_all)
+           (or (p8a_enabled pack5_pqc)
+               (p8a_enabled pack5_hardening)
+               (p8a_enabled pack5_agent_sec)
+               (p8a_enabled pack5_supply_chain))))
+    ; Every atomic pack includes exactly itself, in particular supply-chain
+    ; is isolated in both directions from pqc, hardening, and agent-sec.
+    (=> (pack5_is_atomic p8a_a)
+        (= (pack5_includes p8a_a p8a_target) (= p8a_a p8a_target))))))
 (echo "OBLIGATION:proof_8a_pack_semilattice")
 (check-sat)
 (pop)

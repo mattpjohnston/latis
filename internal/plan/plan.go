@@ -16,13 +16,14 @@ type Scope string
 
 // Supported Scope values.
 const (
-	ScopeRepoRuntime   Scope = "repo-runtime"
-	ScopeRepoKEX       Scope = "repo-kex"
-	ScopeCloudIaC      Scope = "cloud-iac"
-	ScopeRepoAuth      Scope = "repo-auth"
-	ScopeRepoHardening Scope = "repo-hardening"
-	ScopeRepoAgentSec  Scope = "repo-agent-sec"
-	ScopeLiveInfra     Scope = "live-infra"
+	ScopeRepoRuntime     Scope = "repo-runtime"
+	ScopeRepoKEX         Scope = "repo-kex"
+	ScopeCloudIaC        Scope = "cloud-iac"
+	ScopeRepoAuth        Scope = "repo-auth"
+	ScopeRepoHardening   Scope = "repo-hardening"
+	ScopeRepoAgentSec    Scope = "repo-agent-sec"
+	ScopeRepoSupplyChain Scope = "repo-supply-chain"
+	ScopeLiveInfra       Scope = "live-infra"
 )
 
 // Step describes one bounded, dependency-ordered remediation unit (a stacked PR or infra rollout step).
@@ -68,6 +69,7 @@ var canonicalBuckets = []bucketDef{
 	{id: "w1-runtime-floors", wave: 1, scope: ScopeRepoRuntime, title: "Upgrade runtime, container, and dependency PQC floors", branch: "pqc/w1-runtime-floors"},
 	{id: "w1-harden-access", wave: 1, scope: ScopeRepoHardening, title: "Harden permissive ingress, wildcard IAM, and mTLS/auth controls", branch: "harden/w1-access-controls"},
 	{id: "w1-agent-sec", wave: 1, scope: ScopeRepoAgentSec, title: "Harden coding-agent, MCP, and CI workflow security boundaries", branch: "agent-sec/w1-agent-boundaries"},
+	{id: "w1-supply-chain", wave: 1, scope: ScopeRepoSupplyChain, title: "Secure CI workflow and container supply chains", branch: "supply-chain/w1-ci-and-builds"},
 	{id: "w2-tls-go", wave: 2, scope: ScopeRepoKEX, title: "Upgrade Go TLS 1.3 and hybrid ML-KEM key exchange", branch: "pqc/w2-tls-go"},
 	{id: "w2-tls-proxy", wave: 2, scope: ScopeRepoKEX, title: "Upgrade proxy and server TLS 1.3 ML-KEM key exchange", branch: "pqc/w2-tls-proxy"},
 	{id: "w2-ssh-kex", wave: 2, scope: ScopeRepoKEX, title: "Upgrade OpenSSH KexAlgorithms to ML-KEM hybrid", branch: "pqc/w2-ssh-kex"},
@@ -233,6 +235,8 @@ func RenderMarkdown(p *Plan) string {
 		title = "Security Hardening Remediation Plan"
 	case model.PackAgentSec:
 		title = "Agent Security Remediation Plan"
+	case model.PackSupplyChain:
+		title = "Supply Chain Remediation Plan"
 	case model.PackAll:
 		title = "Security Remediation Plan"
 	default:
@@ -251,7 +255,7 @@ func RenderMarkdown(p *Plan) string {
 	}
 	fmt.Fprintf(&b, "- Target: %s\n", safePlanSpan(p.Repo))
 	fmt.Fprintf(&b, "- Policy: %s\n", safePlanSpan(p.Policy))
-	if p.Pack == model.PackHardening || p.Pack == model.PackAgentSec || p.Pack == model.PackAll {
+	if p.Pack == model.PackHardening || p.Pack == model.PackAgentSec || p.Pack == model.PackSupplyChain || p.Pack == model.PackAll {
 		fmt.Fprintf(&b, "- Pack: %s\n", safePlanSpan(string(p.Pack)))
 	}
 	fmt.Fprintf(&b, "- Base branch: %s\n", safePlanSpan(p.BaseBranch))
@@ -502,6 +506,13 @@ func classifyFinding(f model.Finding, hasRuntimeWave bool) string {
 		policy.RuleAgentSecPolicyInvalid,
 		policy.RuleGateAgentSecRegression:
 		return "w1-agent-sec"
+	case policy.RuleSupplyChainUnpinnedAction,
+		policy.RuleSupplyChainUnpinnedImage,
+		policy.RuleSupplyChainExcessiveTokenScope,
+		policy.RuleSupplyChainUnsafeRemoteExec,
+		policy.RuleSupplyChainTokenExposure,
+		policy.RuleGateSupplyChainRegression:
+		return "w1-supply-chain"
 	default:
 		return "w3-app-asym"
 	}
@@ -577,19 +588,17 @@ func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string, 
 		}
 		return fmt.Sprintf("latis verify-step . --step %s --base %s --head HEAD%s%s", stepArg, baseArg, policyFlag, packFlag)
 	}
-	if scope == ScopeRepoHardening {
-		if pack == model.PackAll {
-			return []string{
-				fmt.Sprintf("latis diff . --range %s%s --pack all --fail-on-compat", rangeArg, policyFlag),
-				stepPostCmd(" --pack all"),
-			}
-		}
-		return []string{
-			fmt.Sprintf("latis diff . --range %s%s --pack hardening", rangeArg, policyFlag),
-			stepPostCmd(" --pack hardening"),
-		}
+	var scopePack model.PackID
+	switch scope {
+	case ScopeRepoHardening:
+		scopePack = model.PackHardening
+	case ScopeRepoAgentSec:
+		scopePack = model.PackAgentSec
+	case ScopeRepoSupplyChain:
+		scopePack = model.PackSupplyChain
+	default:
 	}
-	if scope == ScopeRepoAgentSec {
+	if scopePack != "" {
 		if pack == model.PackAll {
 			return []string{
 				fmt.Sprintf("latis diff . --range %s%s --pack all --fail-on-compat", rangeArg, policyFlag),
@@ -597,16 +606,16 @@ func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string, 
 			}
 		}
 		return []string{
-			fmt.Sprintf("latis diff . --range %s%s --pack agent-sec", rangeArg, policyFlag),
-			stepPostCmd(" --pack agent-sec"),
+			fmt.Sprintf("latis diff . --range %s%s --pack %s", rangeArg, policyFlag, scopePack),
+			stepPostCmd(" --pack " + string(scopePack)),
 		}
 	}
 	diffCmd := fmt.Sprintf("latis diff . --range %s%s --fail-on-compat", rangeArg, policyFlag)
 	postCmd := stepPostCmd("")
 	switch pack {
-	case model.PackAgentSec:
-		diffCmd = fmt.Sprintf("latis diff . --range %s%s --pack agent-sec", rangeArg, policyFlag)
-		postCmd = stepPostCmd(" --pack agent-sec")
+	case model.PackAgentSec, model.PackSupplyChain:
+		diffCmd = fmt.Sprintf("latis diff . --range %s%s --pack %s", rangeArg, policyFlag, pack)
+		postCmd = stepPostCmd(" --pack " + string(pack))
 	case model.PackAll:
 		diffCmd = fmt.Sprintf("latis diff . --range %s%s --pack all --fail-on-compat", rangeArg, policyFlag)
 		postCmd = stepPostCmd(" --pack all")
