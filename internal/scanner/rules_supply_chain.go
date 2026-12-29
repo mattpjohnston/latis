@@ -348,7 +348,7 @@ const (
 
 var (
 	scToken      = regexp.MustCompile(`(?i)^(NPM_TOKEN|NODE_AUTH_TOKEN|PYPI_API_TOKEN|CARGO_REGISTRY_TOKEN|DOCKER_PASSWORD|GH_TOKEN|GITHUB_TOKEN|_authToken|_auth)$`)
-	scAssignment = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_${])([a-z_][a-z0-9_]*)\s*([:=])\s*["']?([^\s"']+)`)
+	scAssignment = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_${])([a-z_][a-z0-9_]*)\s*([:=])\s*(?:\\?["'])?([^\s"']+)`)
 	scInsecure   = regexp.MustCompile(`(?i)\bstrict-ssl\s*[:=]\s*false\b|--(?:insecure-registry|trusted-host)\b`)
 	scPipe       = regexp.MustCompile(scDownload + `\|\s*` + scShellPrefix + scShell)
 	scShellSub   = regexp.MustCompile(`\b(?:` + scCmdSub + `|` + scProcessSub + `)\(\s*` + scDownload + `\)`)
@@ -370,9 +370,10 @@ func (s supplyChainScan) credentials(text string, line int, pypi bool) {
 		return
 	}
 	for _, m := range scAssignment.FindAllStringSubmatch(text, -1) {
+		val := strings.TrimSuffix(m[3], "\\")
 		// Require a known secret prefix for colons in free text to avoid matching diagnostics.
-		if m[2] == "=" || isRegistryConfig(strings.ToLower(path.Base(s.fp.File))) || hasKnownSecretPrefix(strings.Trim(m[3], "\"'")) {
-			s.credential(m[1], m[3], line, pypi)
+		if m[2] == "=" || isRegistryConfig(strings.ToLower(path.Base(s.fp.File))) || hasKnownSecretPrefix(val) {
+			s.credential(m[1], val, line, pypi)
 		}
 	}
 	for _, flag := range scInsecure.FindAllString(text, -1) {
