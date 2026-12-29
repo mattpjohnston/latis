@@ -216,12 +216,12 @@ func (l *appFlowLowerer) node(n *gotreesitter.Node) *flowNode {
 		return l.first(n)
 	case "decorated_definition":
 		return l.decorated(n)
-	case "function_definition", "function_declaration", "method_definition", "function_expression", "generator_function_declaration", "arrow_function", "lambda":
+	case "function_definition", "function_declaration", "method_definition", "function_expression", "generator_function", "generator_function_declaration", "arrow_function", "lambda":
 		return l.funcNode(n, line, kind)
-	case "class_definition", "class_declaration":
+	case "class_definition", "class_declaration", "class", "class_static_block":
 		out := l.enclose(l.isPython, func() *flowNode { return l.node(l.field(n, "body")) })
 		if out != nil {
-			out.decl, out.scope = true, true
+			out.decl, out.scope = kind != "class", true
 			for _, k := range out.kids {
 				k.local = k.local || k.op == flowAssign
 			}
@@ -492,8 +492,8 @@ func (l *appFlowLowerer) funcNode(n *gotreesitter.Node, line int, kind string) *
 		if list.Type(l.lang) == "identifier" {
 			nodes = []*gotreesitter.Node{list}
 		}
-		for _, p := range nodes {
-			if param, ok := l.param(p); ok {
+		for i, p := range nodes {
+			if param, ok := l.param(p, i == 0); ok {
 				params = append(params, param)
 			}
 		}
@@ -506,11 +506,11 @@ func (l *appFlowLowerer) funcNode(n *gotreesitter.Node, line int, kind string) *
 		}
 		return out
 	})
-	fn.decl = kind != "function_expression" && kind != "arrow_function" && kind != "lambda"
+	fn.decl = kind != "function_expression" && kind != "generator_function" && kind != "arrow_function" && kind != "lambda"
 	return fn
 }
 
-func (l *appFlowLowerer) param(p *gotreesitter.Node) (flowParam, bool) {
+func (l *appFlowLowerer) param(p *gotreesitter.Node, first bool) (flowParam, bool) {
 	target := l.field(p, "pattern")
 	if target == nil {
 		target = l.field(p, "name")
@@ -531,8 +531,8 @@ func (l *appFlowLowerer) param(p *gotreesitter.Node) (flowParam, bool) {
 	if node.op == flowSplat && len(node.kids) == 1 {
 		node = node.kids[0]
 	}
-	receiver := node.name == "this" && !l.isPython
-	if l.inClass && (node.name == "self" || node.name == "cls") {
+	receiver := first && node.name == "this" && !l.isPython
+	if first && l.inClass && (node.name == "self" || node.name == "cls") {
 		receiver = typ != "str" // a static method can still use the name for an argument
 	}
 	return flowParam{target: node, typ: typ, receiver: receiver}, true
