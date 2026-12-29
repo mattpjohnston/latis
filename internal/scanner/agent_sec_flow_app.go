@@ -12,9 +12,8 @@ var rePythonOpenSlice = regexp.MustCompile(`^\s*(\d+)\s*:\s*$`)
 
 type appFlowLowerer struct {
 	*flowFile
-	lang          *gotreesitter.Language
-	src           []byte
-	inStaticBlock bool // directly inside a class static block, which scopes var like a function
+	lang *gotreesitter.Language
+	src  []byte
 }
 
 // lowerAppFlow lowers Python, JavaScript, and TypeScript, whose tree-sitter node kinds rarely
@@ -235,11 +234,18 @@ func (l *appFlowLowerer) node(n *gotreesitter.Node) *flowNode {
 		}
 		return out
 	case "class_static_block":
-		outer := l.inStaticBlock
-		l.inStaticBlock = true
-		out := l.block(func() *flowNode { return l.node(l.field(n, "body")) })
-		l.inStaticBlock = outer
-		return out
+		return l.block(func() *flowNode {
+			body := l.field(n, "body")
+			return scoped(flowOf(flowSeq, line, append(l.hoistBlockVars(body), l.node(body))...))
+		})
+	case "field_definition", "public_field_definition":
+		for i := 0; i < n.ChildCount(); i++ {
+			if n.Child(i).Type(l.lang) == "static" {
+				return l.seq(n)
+			}
+		}
+		// An instance initializer runs per object, like a method, so its assignments stay inside.
+		return l.function(line, "", nil, func() *flowNode { return l.seq(n) })
 	case "if_statement", "elif_clause":
 		return l.ifNode(n, line)
 	case "for_statement", "for_in_statement", "while_statement":
@@ -407,7 +413,7 @@ func (l *appFlowLowerer) assignment(n *gotreesitter.Node, line int) *flowNode {
 	}
 	target, value := l.node(left), l.node(right)
 	parent := n.Parent()
-	local := parent != nil && (parent.Type(l.lang) == "lexical_declaration" || (l.inStaticBlock && parent.Type(l.lang) == "variable_declaration"))
+	local := parent != nil && parent.Type(l.lang) == "lexical_declaration"
 	if !l.noteRequire(target, value, local) {
 		l.noteOrigin(target, l.provenance(value), local)
 	}
@@ -469,6 +475,42 @@ func (l *appFlowLowerer) noteRequire(target, value *flowNode, local bool) bool {
 	return true
 }
 
+// hoistBlockVars declares every var of a class static block up front, because the whole block is its
+// scope however deeply the declaration is nested.
+func (l *appFlowLowerer) hoistBlockVars(body *gotreesitter.Node) []*flowNode {
+	if body == nil {
+		return nil // recovered syntax tree
+	}
+	var out []*flowNode
+	declare := func(name *gotreesitter.Node) {
+		n := flowOf(flowAssign, mappedLine(name, nil), l.node(name), nil)
+		n.local = true
+		l.noteOrigin(n.kids[0], "", true)
+		out = append(out, n)
+	}
+	for stack := l.named(body); len(stack) > 0; {
+		n := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		switch n.Type(l.lang) {
+		case "function_declaration", "function_expression", "generator_function", "generator_function_declaration", "arrow_function",
+			"method_definition", "class", "class_declaration", "abstract_class_declaration", "class_static_block":
+			continue
+		case "variable_declaration":
+			for _, d := range l.named(n) {
+				if name := l.field(d, "name"); name != nil {
+					declare(name)
+				}
+			}
+		case "for_in_statement":
+			if left := l.field(n, "left"); left != nil && l.text(l.field(n, "kind")) == "var" {
+				declare(left)
+			}
+		}
+		stack = append(stack, l.named(n)...)
+	}
+	return out
+}
+
 func (l *appFlowLowerer) decorated(n *gotreesitter.Node) *flowNode {
 	def := l.node(l.field(n, "definition"))
 	if def == nil || def.op != flowFunc {
@@ -495,9 +537,6 @@ func (l *appFlowLowerer) decorated(n *gotreesitter.Node) *flowNode {
 }
 
 func (l *appFlowLowerer) funcNode(n *gotreesitter.Node, line int, kind string) *flowNode {
-	inStaticBlock := l.inStaticBlock
-	l.inStaticBlock = false
-	defer func() { l.inStaticBlock = inStaticBlock }()
 	list := l.field(n, "parameters")
 	if list == nil {
 		list = l.field(n, "parameter")
@@ -579,7 +618,7 @@ func (l *appFlowLowerer) loop(n *gotreesitter.Node, line int) *flowNode {
 		iterated = l.field(n, "condition")
 	}
 	kind := l.text(l.field(n, "kind"))
-	local := kind == "const" || kind == "let" || (kind == "var" && l.inStaticBlock)
+	local := kind == "const" || kind == "let"
 	first, over, target := l.node(l.field(n, "initializer")), l.node(iterated), l.node(l.field(n, "left"))
 	l.noteOrigin(target, l.provenance(over), local)
 	loop := flowOf(flowLoop, line, over, l.node(l.field(n, "body")))
