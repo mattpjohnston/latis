@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/mattpjohnston/latis/internal/diffgate"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
 )
@@ -119,6 +121,54 @@ func TestDiffGateSupplyChainPermissionWidening(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDiffGateSupplyChainNewJobWriteWaiver(t *testing.T) {
+	t.Parallel()
+	const file = ".github/workflows/ci.yml"
+	const base = "on: push\npermissions: {contents: read}\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo build\n"
+	const release = "  release:\n    runs-on: ubuntu-latest\n    permissions: {contents: write}\n    steps:\n      - run: echo release\n"
+	r := newGitTestRepo(t)
+	r.write(file, base)
+	r.commitAll("read-only workflow")
+	r.branch("add-release")
+	r.write(file, base+release)
+	r.commitAll("add release job")
+
+	pol := policyWithPack(t, model.PackSupplyChain)
+	const gitRange = "main..add-release"
+	res := evalAndValidate(t, r.dir, gitRange, pol)
+	if res.GateStatus != model.GateFail || len(res.Regressions) != 1 || res.Regressions[0].RuleID != policy.RuleGateSupplyChainRegression {
+		t.Fatalf("expected one blocked write grant, got %s: %+v", res.GateStatus, res.Regressions)
+	}
+	f := res.Regressions[0]
+	if strings.Contains(f.Remediation, "separate job") || !strings.Contains(f.Remediation, ".latis/feedback.json") {
+		t.Errorf("unexpected remediation: %s", f.Remediation)
+	}
+
+	r.git("checkout", "main")
+	ledger := &policy.FeedbackLedger{Entries: []policy.FeedbackEntry{{
+		Fingerprint: f.Fingerprint,
+		RuleID:      f.RuleID,
+		File:        file,
+		Status:      model.FeedbackUnimportant,
+		UpdatedAt:   "2026-01-01T00:00:00Z",
+		ExpiresAt:   "2026-01-02",
+	}}}
+	if err := ledger.Save(r.dir); err != nil {
+		t.Fatal(err)
+	}
+	r.commitAll("approve release grant on base")
+	for day, want := range map[int]model.GateStatus{2: model.GatePass, 3: model.GateFail} {
+		now := time.Date(2026, time.January, day, 12, 0, 0, 0, time.UTC)
+		got, err := diffgate.EvaluateRangeWithOptions(t.Context(), r.dir, gitRange, pol, model.DiffEvalOptions{Now: now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.GateStatus != want {
+			t.Errorf("at %s got %s, want %s: %+v", now, got.GateStatus, want, got.Regressions)
+		}
 	}
 }
 

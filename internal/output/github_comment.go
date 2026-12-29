@@ -148,7 +148,7 @@ func writePRRemediationFooter(b *strings.Builder, res *model.DiffResult) {
 	planCmd := planCommandForContext(".", res.Policy, res.Pack, res.Range, false)
 	fmt.Fprintf(b, "_Plan remediation (run from a checkout of the compared head revision): %s._\n", safePRSpan(planCmd))
 	if fp := waivableFingerprint(res); fp != "" {
-		fmt.Fprintf(b, "_Eligible waivers require the underlying scan finding fingerprint (not a `LATIS-GATE-*` regression fingerprint) in the base-branch `.latis/feedback.json` ledger, for example %s._\n",
+		fmt.Fprintf(b, "_Eligible waivers for scan findings require the underlying scan finding fingerprint (not a `LATIS-GATE-*` regression fingerprint) in the base-branch `.latis/feedback.json` ledger, for example %s._\n",
 			safePRSpan(waiverCommand(".", fp)))
 	}
 }

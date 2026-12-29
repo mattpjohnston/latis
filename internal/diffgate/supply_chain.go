@@ -97,7 +97,7 @@ func isSupplyChainViolation(f model.Finding, flagTests bool) bool {
 
 // A job-specific permissions block overrides the workflow grants. Compare
 // effective permissions so replacing inheritance with the same grant passes.
-func evaluateSupplyChainPermissionWidening(rel string, base, head map[string]model.TokenPermissions) []model.Finding {
+func evaluateSupplyChainPermissionWidening(rel string, base, head map[string]model.TokenPermissions, ledger *policy.FeedbackLedger, now time.Time) []model.Finding {
 	baseWorkflow, headWorkflow := base[""], head[""]
 	regressions := supplyChainReadWidening(rel, "", baseWorkflow, headWorkflow)
 	for _, job := range slices.Sorted(maps.Keys(head)) {
@@ -145,7 +145,9 @@ func evaluateSupplyChainPermissionWidening(rel string, base, head map[string]mod
 			regressions = append(regressions, supplyChainInheritanceWidening(rel, job, baseJob, headJob.JobLine, baseWorkflow, headWorkflow)...)
 		}
 	}
-	return regressions
+	return slices.DeleteFunc(regressions, func(f model.Finding) bool {
+		return isWaivedInLedger(ledger, f.Fingerprint, now)
+	})
 }
 
 func supplyChainReadWidening(rel, job string, base, head model.TokenPermissions) []model.Finding {
@@ -196,7 +198,7 @@ func newSupplyChainPermissionRegression(rel, key, access string, line int) model
 		File:        rel,
 		Line:        line,
 		Message:     "CI token permissions widened to grant " + access + " access (" + string(policy.RuleSupplyChainExcessiveTokenScope) + ")",
-		Remediation: "Restore the previous permissions, or move the new privilege into a separate job that needs it.",
+		Remediation: "Remove the added " + access + " permission or commit a time-bounded waiver for this fingerprint in .latis/feedback.json on the base branch.",
 		Severity:    model.SeverityError,
 		Posture:     model.PostureNonCompliant,
 	}

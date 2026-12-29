@@ -379,7 +379,7 @@ func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.
 		if runSupplyChain && !headTestSuppressed {
 			regressions = append(regressions, evaluateSupplyChainDelta(rel, baseP, basePForFPs, headP, baseLedger, now, pol.FlagTestFiles)...)
 			if !baseTestSuppressed {
-				regressions = append(regressions, evaluateSupplyChainPermissionWidening(rel, baseP.WorkflowPermissions, headP.WorkflowPermissions)...)
+				regressions = append(regressions, evaluateSupplyChainPermissionWidening(rel, baseP.WorkflowPermissions, headP.WorkflowPermissions, baseLedger, now)...)
 			}
 		}
 		alreadyGatedTLSOrSSH := runPQC && ((baseP.TLS.HasHybridKEX && !headP.TLS.HasHybridKEX) || (baseP.SSH.HasMLKEMKEX && !headP.SSH.HasMLKEMKEX))

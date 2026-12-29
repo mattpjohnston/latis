@@ -100,7 +100,7 @@ latis audit status . --json=false
 # (copy FINGERPRINT from `latis scan . --json=false`, for example latis-0123456789abcdef)
 latis audit set --repo . --fingerprint "$FINGERPRINT" --status confirmed --evidence runtime --reason "Verified via sshd -T"
 
-# Record a dated triage decision or waiver in .latis/feedback.json (use the underlying scan fingerprint, not LATIS-GATE-*)
+# Use the scan fingerprint for scan findings. For permission changes detected only by LATIS-GATE-006, use the regression fingerprint.
 latis feedback set --fingerprint "$FINGERPRINT" --status false_positive --expires 2027-06-30 --reason "External OIDC IdP requires ES256"
 ```
 

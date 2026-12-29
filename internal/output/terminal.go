@@ -282,7 +282,7 @@ func RenderDiffText(res *model.DiffResult) string {
 		b.WriteString("\nNext (run from a checkout of the compared head revision):\n")
 		writeTextCommand(&b, planCommandForContext(res.Repo, res.Policy, res.Pack, res.Range, false))
 		if fp := waivableFingerprint(res); fp != "" {
-			writeWrappedText(&b, "Waivers: ", "eligible waivers require the underlying scan finding fingerprint (not a LATIS-GATE-* regression fingerprint) in base .latis/feedback.json, for example:")
+			writeWrappedText(&b, "Waivers: ", "eligible waivers for scan findings require the underlying scan finding fingerprint (not a LATIS-GATE-* regression fingerprint) in base .latis/feedback.json, for example:")
 			writeTextCommand(&b, waiverCommand(res.Repo, fp))
 		}
 	}
