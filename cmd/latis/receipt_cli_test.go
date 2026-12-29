@@ -1,6 +1,7 @@
 package main_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -8,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/plan"
 	"github.com/mattpjohnston/latis/internal/policy"
 	"github.com/mattpjohnston/latis/internal/receipt"
 	"github.com/mattpjohnston/latis/internal/testutil"
@@ -336,7 +338,8 @@ func TestCLIReceiptFlagValidationAndPlanInputRejection(t *testing.T) {
 		args []string
 	}{
 		{"missing_subcommand", []string{"receipt"}},
-		{"unknown_subcommand", []string{"receipt", "sign", rcptPath}},
+		{"unknown_subcommand", []string{"receipt", "unknown", rcptPath}},
+		{"missing_key", []string{"receipt", "sign", "--receipt", rcptPath}},
 		{"missing_path", []string{"receipt", "verify"}},
 		{"missing_path_with_flags", []string{"receipt", "verify", "--repo", repo}},
 		{"extra_positional_arg", []string{"receipt", "verify", rcptPath, "extra.json"}},
@@ -524,5 +527,252 @@ func TestCLIMigrateReceiptDirWritesAndEmitsEvent(t *testing.T) {
 		badRes := runLatis(t, tmp, badArgs...)
 		assertExitCode(t, badRes, 2)
 		assertPureNDJSONError(t, badRes.stderr, "whitespace-only")
+	}
+}
+
+func TestCLIReceiptKeypairPublication(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	private, public := filepath.Join(dir, "producer.key"), filepath.Join(dir, "producer.pem")
+	keygen := []string{"receipt", "keygen", "--out-private", private, "--out-public", public, "--json"}
+	generate := func(args ...string) string {
+		t.Helper()
+		res := runLatis(t, dir, args...)
+		assertExitCode(t, res, 0)
+		var key struct {
+			ID string `json:"key_id"`
+		}
+		if err := json.Unmarshal([]byte(res.stdout), &key); err != nil || !strings.HasPrefix(key.ID, "sha256:") || strings.Contains(res.stdout, "PRIVATE KEY") {
+			t.Fatalf("unexpected key metadata: %s", res.stdout)
+		}
+		return key.ID
+	}
+	first := generate(keygen...)
+	for path, mode := range map[string]os.FileMode{private: 0o600, public: 0o644} {
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != mode {
+			t.Fatalf("want %s mode %o, got %v, %v", path, mode, info, err)
+		}
+	}
+	assertExitCode(t, runLatis(t, dir, keygen...), 2)
+	assertExitCode(t, runLatis(t, dir, "receipt", "keygen", "--out-private", private, "--out-public", private, "--force"), 2)
+	saved, err := os.ReadFile(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertExitCode(t, runLatis(t, dir, "receipt", "keygen", "--out-private", private, "--out-public", dir, "--force"), 2)
+	if got, err := os.ReadFile(private); err != nil || string(saved) != string(got) {
+		t.Fatal("failed key generation changed the private key")
+	}
+	if generate(append(keygen, "--force")...) == first {
+		t.Fatal("expected new key after --force")
+	}
+}
+
+func TestCLIReceiptSignatureAndMapping(t *testing.T) {
+	t.Parallel()
+	repo, dir := initCLITestRepo(t), t.TempDir()
+	path := filepath.Join(dir, "receipt.json")
+	assertExitCode(t, runLatis(t, dir, "verify-step", repo, "--pack", "hardening", "--base", "main", "--head", "fix", "--targets", "nginx.conf", "--rules", "LATIS-HARD-001", "--no-exec", "--receipt", path), 0)
+	run := func(code int, args ...string) string {
+		t.Helper()
+		res := runLatis(t, repo, append([]string{"receipt"}, args...)...)
+		assertExitCode(t, res, code)
+		return res.stdout
+	}
+	private, public := filepath.Join(dir, "sign.key"), filepath.Join(dir, "keys", "sign.pem")
+	run(0, "keygen", "--out-private", private, "--out-public", public)
+	run(1, "verify", path, "--repo", repo, "--replay", "--require-signature")
+	copyPath := filepath.Join(dir, "copy.json")
+	run(0, "sign", "--receipt", path, "--key", private, "--out", copyPath, "--json")
+	run(1, "verify", path, "--public-key", public, "--require-signature")
+	run(0, "sign", "--receipt", path, "--key", private)
+	run(1, "verify", path, "--repo", repo, "--replay")
+	run(1, "verify", path, "--public-key", public, "--require-verified")
+	var result receipt.VerifyResult
+	out := run(0, "verify", path, "--public-key", filepath.Dir(public), "--require-signature", "--repo", repo, "--require-verified", "--json")
+	if err := json.Unmarshal([]byte(out), &result); err != nil || !result.ChangeAccepted || result.TrustedProducer != receipt.ProducerVerified || result.Replay != receipt.ReplayNotPerformed {
+		t.Fatalf("signed acceptance: %s", out)
+	}
+	mapArgs := []string{"map", "--receipt", path, "--framework", "soc2", "--public-key", public, "--json"}
+	report := run(0, mapArgs...)
+	if report != run(0, mapArgs...) || !strings.Contains(report, result.ReceiptID) || !strings.Contains(report, `"satisfied"`) || strings.Contains(report, `"dora"`) {
+		t.Fatalf("unexpected mapping: %s", report)
+	}
+	run(2, append(mapArgs, "--framework", "soc2,unknown")...)
+	run(2, append(mapArgs, "--audit-state", private)...)
+	run(2, "sign", "--receipt", path, "--key", private, "--out", private)
+	audit := policy.NewAuditStateLedger()
+	audit.Policy = result.Policy
+	audit.Findings["nginx"] = policy.AuditFindingRecord{
+		RuleID: "LATIS-HARD-001", Status: model.AuditConfirmed, EvidenceSource: model.EvidenceStatic, CommitSHA: result.HeadCommitSHA,
+	}
+	if err := audit.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	table := run(0, append(mapArgs, "--audit-state", policy.AuditStatePath(dir), "--json=false")...)
+	if !strings.Contains(table, "| soc2 | CC6.6 | unsatisfied |") || !strings.Contains(table, "LATIS-HARD-001 (active)") || !strings.Contains(table, "| CC8.1-attestation | satisfied |") {
+		t.Fatalf("unexpected audit mapping: %s", table)
+	}
+	data, err := os.ReadFile(copyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := receipt.ParseReceipt(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Signature = nil
+	r.Repo = ""
+	base, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Repo = strings.Repeat("x", receipt.MaxReceiptBytes-len(base)-60)
+	if sealErr := receipt.NormalizeAndSeal(r); sealErr != nil {
+		t.Fatal(sealErr)
+	}
+	large, err := json.MarshalIndent(r, "", "  ")
+	if err != nil || len(large) > receipt.MaxReceiptBytes || len(large) < receipt.MaxReceiptBytes-400 {
+		t.Fatalf("bad size fixture: %d, %v", len(large), err)
+	}
+	largePath := writeTestFile(t, dir, "large.json", string(large))
+	run(2, "sign", "--receipt", largePath, "--key", private)
+	if got, err := os.ReadFile(largePath); err != nil || !bytes.Equal(got, large) {
+		t.Fatal("oversized output replaced the original")
+	}
+	tampered := strings.Replace(string(data), result.ReceiptID, "sha256:"+strings.Repeat("0", 64), 1)
+	writeTestFile(t, dir, "copy.json", tampered)
+	run(2, "sign", "--receipt", copyPath, "--key", private)
+	if got, err := os.ReadFile(copyPath); err != nil || string(got) != tampered {
+		t.Fatal("failed signing changed the input")
+	}
+	run(1, "verify", copyPath, "--public-key", public)
+	if strings.Contains(run(0, "map", "--receipt", copyPath, "--public-key", public, "--json"), `"satisfied"`) {
+		t.Fatal("tampered receipt satisfied a control")
+	}
+}
+
+func TestCLIReceiptMapReplayedTargets(t *testing.T) {
+	t.Parallel()
+	repo := t.TempDir()
+	git := initTestGitRepo(t, repo)
+	writeTestFile(t, repo, "nginx.conf", cliReceiptBadNginx)
+	writeTestFile(t, repo, "legacy/nginx.conf", cliReceiptGoodNginx)
+	git("add", ".")
+	git("commit", "-m", "add nginx configs")
+	git("checkout", "-b", "fix")
+	writeTestFile(t, repo, "nginx.conf", cliReceiptGoodNginx)
+	git("commit", "-am", "add rate limit")
+	git("checkout", "-b", "route")
+	writeTestFile(t, repo, "app/[id]/route.ts", "export const GET = () => new Response()\n")
+	git("add", ".")
+	git("commit", "-m", "add dynamic route")
+
+	for _, tc := range []struct {
+		head   string
+		target string
+		source model.EvidenceSource
+		exit   int
+		status receipt.ComplianceStatus
+	}{
+		{"route", "app/[id]/route.ts", model.EvidenceStatic, 0, receipt.CompliancePartial},
+		{"fix", "legacy/*", model.EvidenceStatic, 1, ""},
+		{"fix", "legacy/nginx.conf", model.EvidenceStatic, 0, receipt.ComplianceSatisfied},
+		{"fix", "nope", model.EvidenceWire, 0, receipt.CompliancePartial},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			dir := t.TempDir()
+			data, err := json.Marshal(plan.Plan{Pack: model.PackHardening, Steps: []plan.Step{{
+				ID:    "waf",
+				Files: []string{"nginx.conf", tc.target},
+				Rules: []model.RuleID{policy.RuleHardeningWAF},
+				Findings: []model.Finding{
+					{File: "nginx.conf", RuleID: policy.RuleHardeningWAF},
+					{File: tc.target, RuleID: policy.RuleHardeningWAF, EvidenceSource: tc.source},
+				},
+			}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			planPath := writeTestFile(t, dir, "plan.json", string(data))
+			path := filepath.Join(dir, "receipt.json")
+			step := runLatis(t, repo, "verify-step", ".", "--plan", planPath, "--base", "main", "--head", tc.head, "--no-exec", "--receipt", path)
+			assertExitCode(t, step, tc.exit)
+			if tc.exit != 0 {
+				if !strings.Contains(step.stdout, "target_integrity") {
+					t.Fatalf("expected target integrity failure: %s", step.stdout)
+				}
+				return
+			}
+			res := runLatis(t, repo, "receipt", "map", "--receipt", path, "--replay", "--framework", "soc2")
+			assertExitCode(t, res, 0)
+			if !strings.Contains(res.stdout, "Change accepted: true") || !strings.Contains(res.stdout, "| CC6.6 | "+string(tc.status)+" |") {
+				t.Fatalf("expected accepted replay with CC6.6 %s: %s", tc.status, res.stdout)
+			}
+		})
+	}
+}
+
+func TestCLIReceiptMapReportsPartialTargetCoverage(t *testing.T) {
+	t.Parallel()
+	repo, dir := t.TempDir(), t.TempDir()
+	git := initTestGitRepo(t, repo)
+	writeTestFile(t, repo, "Dockerfile", "FROM node:18\n")
+	writeTestFile(t, repo, "legacy/Dockerfile", "FROM node:18\n")
+	git("add", ".")
+	git("commit", "-m", "two old runtimes")
+	git("checkout", "-b", "update")
+	writeTestFile(t, repo, "Dockerfile", "FROM node:24\n")
+	git("commit", "-am", "upgrade one runtime")
+
+	scan := runLatis(t, repo, "scan", ".", "--json=false")
+	assertExitCode(t, scan, 0)
+	if !strings.Contains(scan.stdout, "[WARNING] LATIS-DEP-001") || !strings.Contains(scan.stdout, "legacy/Dockerfile") {
+		t.Fatalf("expected an active warning on the legacy runtime: %s", scan.stdout)
+	}
+
+	plan := writeTestFile(t, dir, "plan.json", `{
+  "steps": [{
+    "id": "runtime", "files": ["Dockerfile", "legacy/Dockerfile"], "rules": ["LATIS-COMPAT-001", "LATIS-DEP-001"],
+    "findings": [
+      {"file": "Dockerfile", "rule_id": "LATIS-COMPAT-001"},
+      {"file": "Dockerfile", "rule_id": "LATIS-DEP-001"}
+    ]
+  }]
+}`)
+	path := filepath.Join(dir, "change.json")
+	assertExitCode(t, runLatis(t, repo, "verify-step", ".", "--plan", plan, "--step", "runtime",
+		"--base", "main", "--head", "HEAD", "--no-exec", "--receipt", path), 0)
+	res := runLatis(t, repo, "receipt", "map", "--receipt", path, "--replay", "--framework", "nist-ir-8547")
+	assertExitCode(t, res, 0)
+	if !strings.Contains(res.stdout, "Change accepted: true") || !strings.Contains(res.stdout, "| transition-readiness | partial |") {
+		t.Fatalf("expected partial coverage with legacy/Dockerfile unchecked: %s", res.stdout)
+	}
+}
+
+func TestCLIReceiptMapRequiresEvidenceBeyondSelectedRules(t *testing.T) {
+	t.Parallel()
+	repo := t.TempDir()
+	git := initTestGitRepo(t, repo)
+	writeTestFile(t, repo, "Dockerfile", "FROM node:18\n")
+	git("add", "Dockerfile")
+	git("commit", "-m", "initial runtime")
+	git("checkout", "-b", "update")
+	writeTestFile(t, repo, "Dockerfile", "FROM node:18\nWORKDIR /app\n")
+	git("commit", "-am", "set working directory")
+
+	scan := runLatis(t, repo, "scan", ".", "--json=false")
+	assertExitCode(t, scan, 0)
+	if !strings.Contains(scan.stdout, "[WARNING] LATIS-DEP-001") {
+		t.Fatalf("fixture lacks active runtime warning: %s", scan.stdout)
+	}
+	path := filepath.Join(t.TempDir(), "change.json")
+	assertExitCode(t, runLatis(t, repo, "verify-step", ".", "--base", "main", "--head", "HEAD", "--targets", "Dockerfile",
+		"--rules", "LATIS-COMPAT-001,LATIS-DEP-001", "--no-exec", "--receipt", path), 0)
+	res := runLatis(t, repo, "receipt", "map", "--receipt", path, "--replay", "--framework", "nist-ir-8547")
+	assertExitCode(t, res, 0)
+	if !strings.Contains(res.stdout, "Change accepted: true") || !strings.Contains(res.stdout, "| transition-readiness | partial |") {
+		t.Fatalf("selecting rules does not establish a warning-free target: %s", res.stdout)
 	}
 }

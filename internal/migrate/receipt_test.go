@@ -347,6 +347,179 @@ func TestReceiptTamperGitBindingProvenanceAndFailedReplay(t *testing.T) {
 	})
 }
 
+func TestSignedReceiptAcceptance(t *testing.T) {
+	t.Parallel()
+
+	repo := initGitRepo(t, map[string]string{
+		"nginx.conf":        receiptBadNginx,
+		"legacy/nginx.conf": receiptGoodNginx,
+		"legacy/Dockerfile": "FROM node:24\n",
+	})
+	if err := os.Symlink("nginx.conf", filepath.Join(repo, "link")); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, repo, "add", "link")
+	mustGit(t, repo, "commit", "-m", "add symlink")
+	commitFile(t, repo, "fix-waf", "nginx.conf", receiptGoodNginx, "add nginx rate limit")
+	dir := t.TempDir()
+	receiptPath := filepath.Join(dir, "receipt.json")
+	pol := hardeningPolicy(t, model.PackHardening)
+	rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:    repo,
+		Policy:      pol,
+		BaseRef:     "main",
+		HeadRef:     "fix-waf",
+		Targets:     []string{"nginx.conf"},
+		Rules:       []model.RuleID{policy.RuleHardeningWAF},
+		NoExec:      true,
+		ReceiptPath: receiptPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	privatePEM, publicPEM, _, err := receipt.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateKey, err := receipt.ParsePrivateKey(privatePEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicKeyPath := filepath.Join(dir, "producer.pem")
+	if err := os.WriteFile(publicKeyPath, publicPEM, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{"legacy/nginx.conf", "./legacy/Dockerfile", "legacy/*", "nope", "legacy", "link", ":(top)nginx.conf"} {
+		t.Run("target_"+path, func(t *testing.T) {
+			// Rebuild the step digest with a producer's claim that both targets passed.
+			claim := *rep
+			claim.EffectiveTargets = []string{"nginx.conf", path}
+			claim.StepFindings = []receipt.FindingRef{
+				{File: "nginx.conf", RuleID: policy.RuleHardeningWAF},
+				{File: path, RuleID: policy.RuleHardeningWAF},
+			}
+			r, err := migrate.BuildReceiptFromVerifyStep(&claim, pol, "test", time.Time{}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if signErr := receipt.SignReceipt(r, privateKey); signErr != nil {
+				t.Fatal(signErr)
+			}
+			opts := migrate.ReceiptVerifyOptions{
+				RepoRoot:      repo,
+				ReceiptPath:   filepath.Join(t.TempDir(), "signed.json"),
+				PublicKeyPath: publicKeyPath,
+			}
+			if writeErr := migrate.WriteReceiptAtomic(opts.ReceiptPath, r); writeErr != nil {
+				t.Fatal(writeErr)
+			}
+			res, err := migrate.VerifyReceipt(t.Context(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			report, err := receipt.MapCompliance(r, *res, nil, "soc2")
+			if err != nil {
+				t.Fatal(err)
+			}
+			valid := path == "legacy/nginx.conf"
+			want := receipt.CompliancePartial
+			if valid {
+				want = receipt.ComplianceSatisfied
+			}
+			if !report.ChangeAccepted || !slices.ContainsFunc(report.Controls, func(c receipt.ComplianceControl) bool {
+				return c.ID == "CC6.6" && c.Status == want
+			}) {
+				t.Errorf("signed target %q: accepted=%t, want CC6.6 %s", path, report.ChangeAccepted, want)
+			}
+			opts.Replay = true
+			res, err = migrate.VerifyReceipt(t.Context(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if valid {
+				if !res.ChangeAccepted || res.Replay != receipt.ReplayMatched {
+					t.Errorf("valid target %q rejected: %v", path, res.Reasons)
+				}
+			} else if res.ChangeAccepted || res.Replay != receipt.ReplayMismatch || !strings.Contains(strings.Join(res.Reasons, " "), "target-findings") {
+				t.Errorf("replay of %q: accepted=%t, replay=%s, reasons=%v", path, res.ChangeAccepted, res.Replay, res.Reasons)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name       string
+		sign       bool
+		badSig     bool
+		noRepo     bool
+		noKeys     bool
+		badStep    bool
+		want       receipt.SignatureStatus
+		wantReplay receipt.ReplayStatus
+		accepted   bool
+	}{
+		{name: "trusted_signature", sign: true, want: receipt.SignatureVerified, wantReplay: receipt.ReplayNotPerformed, accepted: true},
+		{name: "missing_git_binding", sign: true, noRepo: true, want: receipt.SignatureVerified, wantReplay: receipt.ReplayNotPerformed},
+		{name: "untrusted_signature", sign: true, noKeys: true, want: receipt.SignatureRejected, wantReplay: receipt.ReplayMatched},
+		{name: "invalid_signature", sign: true, badSig: true, want: receipt.SignatureRejected, wantReplay: receipt.ReplayMatched},
+		{name: "missing_required_signature", want: receipt.SignatureRequired, wantReplay: receipt.ReplayMatched},
+		{name: "replay_mismatch", sign: true, badStep: true, want: receipt.SignatureVerified, wantReplay: receipt.ReplayMismatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := loadReceiptFromDisk(t, receiptPath)
+			if tc.badStep {
+				r.StepDigest = receipt.SHA256Digest([]byte("another step"))
+				if err := receipt.NormalizeAndSeal(r); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.sign {
+				if err := receipt.SignReceipt(r, privateKey); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.badSig {
+				other := loadReceiptFromDisk(t, receiptPath)
+				other.CreatedAt = "2025-01-01T00:00:00Z"
+				other.Signature = nil
+				if err := receipt.NormalizeAndSeal(other); err != nil {
+					t.Fatal(err)
+				}
+				if err := receipt.SignReceipt(other, privateKey); err != nil {
+					t.Fatal(err)
+				}
+				r.Signature = other.Signature
+			}
+
+			opts := migrate.ReceiptVerifyOptions{
+				ReceiptPath:      filepath.Join(t.TempDir(), "receipt.json"),
+				RepoRoot:         repo,
+				PublicKeyPath:    publicKeyPath,
+				RequireSignature: !tc.badSig && !tc.noKeys,
+				Replay:           tc.wantReplay != receipt.ReplayNotPerformed,
+			}
+			if err := migrate.WriteReceiptAtomic(opts.ReceiptPath, r); err != nil {
+				t.Fatal(err)
+			}
+			if tc.noRepo {
+				opts.RepoRoot = ""
+			}
+			if tc.noKeys {
+				opts.PublicKeyPath = ""
+			}
+			res, err := migrate.VerifyReceipt(t.Context(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Integrity != receipt.IntegrityValid || res.SignatureStatus != tc.want ||
+				res.Replay != tc.wantReplay || res.ChangeAccepted != tc.accepted {
+				t.Fatalf("unexpected verification result: %+v", res)
+			}
+		})
+	}
+}
+
 func TestReceiptScopeNarrowingAndEnvironmentalSkip(t *testing.T) {
 	t.Parallel()
 

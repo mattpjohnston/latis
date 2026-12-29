@@ -647,6 +647,12 @@ func ValidateConfinedRelPath(relPath string) (string, error) {
 	return clean, nil
 }
 
+// IsCanonicalTargetPath reports whether p names one literal repository path.
+func IsCanonicalTargetPath(p string) bool {
+	clean, err := ValidateConfinedRelPath(p)
+	return err == nil && p == clean && !strings.ContainsAny(p, "*?[")
+}
+
 // SHA256Digest returns the lowercase SHA-256 digest of data prefixed with "sha256:".
 func SHA256Digest(data []byte) string {
 	sum := sha256.Sum256(data)

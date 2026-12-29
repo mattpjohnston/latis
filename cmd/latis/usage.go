@@ -23,7 +23,7 @@ var topLevelCommands = []commandHelp{
 	{"latis plan [path] [flags]", "Build a dependency-ordered remediation plan"},
 	{"latis migrate [path] [flags]", "Run bounded, verified migration steps"},
 	{"latis verify-step [path] [flags]", "Verify a base..head change against git objects"},
-	{"latis receipt verify <path> [flags]", "Verify a latis-receipt/v1 receipt"},
+	{"latis receipt verify <path> [flags]", "Verify a receipt (see also receipt keygen, sign, map)"},
 	{"latis proof <subcommand>", "Check SAT, SMT, Lean 4, Quint, Verus, Kani, sshd, Tofu, and policy proofs"},
 	{"latis verify [flags]", "Check live TLS, loopback, and sshd -T posture"},
 	{"latis probe [targets...] [flags]", "Discover or probe TLS, SSH, and JWKS endpoints"},
@@ -56,7 +56,10 @@ var (
 		{"latis feedback set [flags]", "Record triage or a dated waiver in .latis/feedback.json"},
 	}
 	receiptCommands = []commandHelp{
-		{"latis receipt verify <path> [flags]", "Check integrity, git binding, drift, and replay"},
+		{"latis receipt keygen [flags]", "Generate an Ed25519 key pair"},
+		{"latis receipt sign [flags]", "Sign an intact receipt"},
+		{"latis receipt verify <path> [flags]", "Check integrity, signature, git binding, drift, and replay"},
+		{"latis receipt map [flags]", "Map verified evidence to framework controls"},
 	}
 )
 
@@ -101,7 +104,7 @@ var (
 		"fleet":    {"run": true, "status": true, "prs": true, "verify-rollout": true, "claim": true, "renew": true, "complete": true, "release": true},
 		"audit":    {"status": true, "set": true},
 		"feedback": {"set": true},
-		"receipt":  {"verify": true},
+		"receipt":  {"keygen": true, "sign": true, "verify": true, "map": true},
 		"proof":    {"lrat": true, "lean": true, "sshd-diff": true, "tofu-diff": true, "smt-cert": true, "quint": true, "verus": true, "kani": true, "policy-diff": true},
 	}
 )

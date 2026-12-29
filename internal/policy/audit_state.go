@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	auditStateVersion  = "1"
-	maxAuditStateBytes = 16 * 1024 * 1024
+	auditStateVersion = "1"
+	// MaxAuditStateBytes bounds ledger reads and writes.
+	MaxAuditStateBytes = 16 * 1024 * 1024
 	auditStateRelPath  = ".latis/audit-state.json"
 	ledgerLockRelPath  = ".latis/.ledger.lock"
 )
@@ -348,7 +349,8 @@ func withLedgerLock(repoRoot string, fn func(root *os.Root) error) error {
 	return fn(root)
 }
 
-func parseAuditState(data []byte) (*AuditStateLedger, error) {
+// ParseAuditState validates a serialized coverage ledger using the repository ledger schema.
+func ParseAuditState(data []byte) (*AuditStateLedger, error) {
 	topFields, err := decodeStrictObjectKeys(data, auditStateTopKeys)
 	if err != nil {
 		return nil, err
@@ -445,14 +447,14 @@ func parseAuditState(data []byte) (*AuditStateLedger, error) {
 }
 
 func loadAuditStateFromRoot(root *os.Root, repoRoot string) (*AuditStateLedger, error) {
-	data, exists, err := readConfinedLatisFileFromRoot(root, auditStateRelPath, maxAuditStateBytes)
+	data, exists, err := readConfinedLatisFileFromRoot(root, auditStateRelPath, MaxAuditStateBytes)
 	if err != nil {
 		return nil, err
 	}
 	if !exists {
 		return NewAuditStateLedger(), nil
 	}
-	ledger, err := parseAuditState(data)
+	ledger, err := ParseAuditState(data)
 	if err != nil {
 		return nil, fmt.Errorf("parse audit state ledger %s: %w", AuditStatePath(repoRoot), err)
 	}
@@ -462,14 +464,14 @@ func loadAuditStateFromRoot(root *os.Root, repoRoot string) (*AuditStateLedger, 
 // LoadAuditState reads and validates .latis/audit-state.json confined within repoRoot.
 // Missing files return an empty initialized ledger. Symlinks and oversized files are rejected.
 func LoadAuditState(repoRoot string) (*AuditStateLedger, error) {
-	data, exists, err := readConfinedLatisFile(repoRoot, auditStateRelPath, maxAuditStateBytes)
+	data, exists, err := readConfinedLatisFile(repoRoot, auditStateRelPath, MaxAuditStateBytes)
 	if err != nil {
 		return nil, err
 	}
 	if !exists {
 		return NewAuditStateLedger(), nil
 	}
-	ledger, err := parseAuditState(data)
+	ledger, err := ParseAuditState(data)
 	if err != nil {
 		return nil, fmt.Errorf("parse audit state ledger %s: %w", AuditStatePath(repoRoot), err)
 	}
@@ -482,20 +484,20 @@ func marshalAuditStateLedger(l *AuditStateLedger) ([]byte, error) {
 		return nil, err
 	}
 	b = append(b, '\n')
-	if len(b) <= maxAuditStateBytes {
+	if len(b) <= MaxAuditStateBytes {
 		return b, nil
 	}
 	compact, err := json.Marshal(l)
 	if err != nil {
 		return nil, err
 	}
-	if len(compact)+1 <= maxAuditStateBytes {
+	if len(compact)+1 <= MaxAuditStateBytes {
 		return append(compact, '\n'), nil
 	}
-	if len(compact) <= maxAuditStateBytes {
+	if len(compact) <= MaxAuditStateBytes {
 		return compact, nil
 	}
-	return nil, fmt.Errorf("audit state ledger exceeds maximum allowed size (%d bytes)", maxAuditStateBytes)
+	return nil, fmt.Errorf("audit state ledger exceeds maximum allowed size (%d bytes)", MaxAuditStateBytes)
 }
 
 func prepareAuditStateSave(l *AuditStateLedger) ([]byte, string, AuditStateLedger, error) {

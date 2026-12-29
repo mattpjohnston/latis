@@ -15,6 +15,7 @@ go test ./internal/fleet -run='^$' -fuzz='^FuzzLoadCheckpointLeases$' -fuzztime=
 go test ./internal/fleet -run='^$' -fuzz='^FuzzLoadManifest$' -fuzztime="$FUZZTIME"
 go test ./internal/mcp -run='^$' -fuzz='^FuzzMCPJSONRPCRequest$' -fuzztime="$FUZZTIME"
 go test ./internal/receipt -run='^$' -fuzz='^FuzzParseReceipt$' -fuzztime="$FUZZTIME"
+go test ./internal/receipt -run='^$' -fuzz='^FuzzVerifySignedReceipt$' -fuzztime="$FUZZTIME"
 go test ./internal/agentpolicy -run='^$' -fuzz='^FuzzParseAgentPolicy$' -fuzztime="$FUZZTIME"
 go test ./internal/agentpolicy -run='^$' -fuzz='^FuzzAgentPolicyDiff$' -fuzztime="$FUZZTIME"
 go test ./internal/lrat -run='^$' -fuzz='^FuzzVerifyLRAT$' -fuzztime="$FUZZTIME"

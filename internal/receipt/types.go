@@ -368,6 +368,19 @@ func (r *Receipt) ValidateInvariants() error {
 	if r.AgentActions != nil && (r.AgentActions.Count < 0 || r.AgentActions.DeniedCount < 0) {
 		return errors.New("receipt invariant violated: agent_actions counts must be non-negative")
 	}
+	if r.Signature != nil {
+		for _, field := range [...]struct{ name, value string }{
+			{"algorithm", r.Signature.Algorithm},
+			{"key_id", r.Signature.KeyID},
+			{"value", r.Signature.Value},
+		} {
+			if field.value == "" || strings.ContainsFunc(field.value, func(c rune) bool {
+				return c == 0 || unicode.IsSpace(c)
+			}) {
+				return fmt.Errorf("receipt invariant violated: signature %s must be non-empty and contain no NUL or whitespace", field.name)
+			}
+		}
+	}
 	if r.ProofConfig != nil {
 		if err := r.ProofConfig.validateInvariants(); err != nil {
 			return fmt.Errorf("receipt invariant violated: proof_config: %w", err)

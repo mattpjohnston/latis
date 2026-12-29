@@ -189,6 +189,10 @@ func TestMCPHandshakeToolsConfinementAndPassiveExec(t *testing.T) {
 		name := toolMap["name"].(string)
 		if name == "latis_receipt_verify" {
 			sawReceiptVerify = true
+			props := toolMap["inputSchema"].(map[string]any)["properties"].(map[string]any)
+			if props["public_key"] == nil || props["require_signature"] == nil {
+				t.Fatalf("receipt verify schema is missing signature options: %+v", props)
+			}
 		}
 		if name == "latis_verify_step" {
 			schema := toolMap["inputSchema"].(map[string]any)
@@ -1038,6 +1042,89 @@ func TestMCPReceiptVerifyValidAndSatisfiedSemantics(t *testing.T) {
 	pStrict := check(4, "valid-unreplayed-strict", true, false)
 	if pStrict["change_accepted"] != false {
 		t.Fatalf("expected change_accepted=false without replay, got %+v", pStrict)
+	}
+}
+
+func TestMCPReceiptSignatureAndKeyConfinement(t *testing.T) {
+	repoDir, outsideDir := initMCPRepo(t)
+	pol, policyErr := policy.Default("")
+	if policyErr != nil {
+		t.Fatal(policyErr)
+	}
+	pol.Pack = model.PackHardening
+	receiptPath := filepath.Join(repoDir, "receipt.json")
+	if _, runErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:    repoDir,
+		Policy:      pol,
+		BaseRef:     "main",
+		HeadRef:     "fix",
+		Targets:     []string{"nginx.conf"},
+		Rules:       []model.RuleID{policy.RuleHardeningWAF},
+		NoExec:      true,
+		ReceiptPath: receiptPath,
+	}); runErr != nil {
+		t.Fatal(runErr)
+	}
+	raw, err := os.ReadFile(receiptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := receipt.ParseReceipt(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privatePEM, publicPEM, _, err := receipt.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateKey, err := receipt.ParsePrivateKey(privatePEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if signErr := receipt.SignReceipt(r, privateKey); signErr != nil {
+		t.Fatal(signErr)
+	}
+	if writeErr := migrate.WriteReceiptAtomic(filepath.Join(repoDir, "signed.json"), r); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	if writeErr := os.WriteFile(filepath.Join(repoDir, "trusted.pem"), publicPEM, 0o644); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	outsideKey := filepath.Join(outsideDir, "outside.pem")
+	if writeErr := os.WriteFile(outsideKey, publicPEM, 0o644); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	keysDir := filepath.Join(repoDir, "keys")
+	if mkdirErr := os.Mkdir(keysDir, 0o750); mkdirErr != nil {
+		t.Fatal(mkdirErr)
+	}
+	if linkErr := os.Symlink(outsideKey, filepath.Join(keysDir, "escape.pem")); linkErr != nil {
+		t.Fatal(linkErr)
+	}
+
+	srv, err := mcp.NewServer(mcp.Config{RepoRoot: repoDir, Pack: model.PackHardening})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replies := sendRPC(t, srv,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"latis_receipt_verify","arguments":{"receipt_path":"signed.json","public_key":"trusted.pem","require_signature":true,"require_verified":true}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"latis_receipt_verify","arguments":{"receipt_path":"signed.json","replay":true}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"latis_receipt_verify","arguments":{"receipt_path":"receipt.json","require_signature":true,"replay":true}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"latis_receipt_verify","arguments":{"receipt_path":"signed.json","public_key":"keys/escape.pem"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"latis_receipt_verify","arguments":{"receipt_path":"signed.json","public_key":"keys"}}}`,
+	)
+	for i, status := range []string{"verified", "rejected", "required"} {
+		payload, isErr := toolJSON(t, replies[i])
+		accepted := status == "verified"
+		if isErr || payload["signature_status"] != status || payload["valid"] != accepted ||
+			payload["satisfied"] != accepted || payload["change_accepted"] != accepted {
+			t.Errorf("signature %s: isError=%v, payload=%+v", status, isErr, payload)
+		}
+	}
+	for _, response := range replies[3:] {
+		if payload, isErr := toolJSON(t, response); !isErr {
+			t.Errorf("escaped public key was accessible: %+v", payload)
+		}
 	}
 }
 

@@ -2,6 +2,7 @@ package receipt_test
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"strings"
 	"testing"
 
@@ -69,6 +70,46 @@ func FuzzParseReceipt(f *testing.F) {
 		status2, _ := receipt.VerifyIntegrity(reparsed)
 		if status1 != status2 {
 			t.Fatalf("VerifyIntegrity changed across canonical round-trip: %q != %q", status1, status2)
+		}
+	})
+}
+
+func FuzzVerifySignedReceipt(f *testing.F) {
+	priv := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
+	pub := priv.Public().(ed25519.PublicKey)
+	trusted := map[string]ed25519.PublicKey{receipt.SHA256Digest(pub): pub}
+	f.Add(uint8(0), "ed25519")
+	f.Add(uint8(1), "sha256:unexpected")
+	f.Add(uint8(2), "aGVsbG8=")
+	f.Add(uint8(3), "different-receipt")
+	f.Add(uint8(4), "sha256:unexpected")
+	f.Fuzz(func(t *testing.T, field uint8, value string) {
+		r := makeValidSealedReceipt(t)
+		if err := receipt.SignReceipt(r, priv); err != nil {
+			t.Fatal(err)
+		}
+		var target *string
+		switch field % 5 {
+		case 0:
+			target = &r.Signature.Algorithm
+		case 1:
+			target = &r.Signature.KeyID
+		case 2:
+			target = &r.Signature.Value
+		case 3:
+			target = &r.Repo
+		case 4:
+			target = &r.ReceiptID
+		}
+		unchanged := *target == value
+		*target = value
+		status, reasons := receipt.VerifySignature(r, trusted)
+		if unchanged {
+			if status != receipt.ProducerVerified || len(reasons) != 0 {
+				t.Fatalf("unmodified signed receipt was rejected: %s, %v", status, reasons)
+			}
+		} else if status != receipt.ProducerNotEstablished || len(reasons) == 0 {
+			t.Fatalf("modified signed receipt passed without rejection: %s, %v", status, reasons)
 		}
 	})
 }

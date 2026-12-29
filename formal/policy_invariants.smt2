@@ -2637,6 +2637,7 @@
 ;             Anti-Drift Specification Monotonicity
 ; Source: internal/receipt/verify.go (EvaluateAcceptance, EvaluateScopeCompleteness,
 ;                                     VerifyIntegrity),
+;         internal/receipt/sign.go (VerifySignature),
 ;         internal/receipt/antidrift.go (CompareRequiredManifests,
 ;                                        CompareFormalObligationsTSV,
 ;                                        CheckProtectedSpecPaths)
@@ -2730,6 +2731,8 @@
    (det_replay_matched Bool)
    (allow_env_skip Bool)
    (producer ReceiptProducer)
+   (signature_present Bool)
+   (require_signature Bool)
    (has_smt_cert Bool)) Bool
   (and
     (= integrity ri_valid)
@@ -2741,9 +2744,25 @@
     (= scope rs_complete)
     no_spec_drift
     challenger_ok
+    (=> signature_present (= producer rprod_verified))
+    (=> require_signature (and signature_present (= producer rprod_verified)))
+    (=> signature_present (= git_binding rgb_valid))
     (or (= replay rr_matched)
         (and (not has_smt_cert) (= replay rr_env_skipped) allow_env_skip det_replay_matched)
-        (= producer rprod_verified))))
+        (and signature_present (= producer rprod_verified)))))
+
+; Verification binds the signature to the canonical receipt ID and the configured key.
+; Ed25519 verification for that exact pair is an input to this model.
+(define-fun receipt_signature_producer
+  ((integrity ReceiptIntegrity)
+   (signature_present Bool)
+   (format_valid Bool)
+   (trusted_key_matches Bool)
+   (signature_valid_for_receipt Bool)) ReceiptProducer
+  (ite (and (= integrity ri_valid) signature_present format_valid
+            trusted_key_matches signature_valid_for_receipt)
+       rprod_verified
+       rprod_not_established))
 
 ; Models internal/receipt/antidrift.go:CompareRequiredManifests + CompareFormalObligationsTSV
 (define-fun spec_antidrift_ok
@@ -2803,25 +2822,26 @@
 (assert (and
   (receipt_change_accepted
     ri_valid rp_verified rv_passed true rgb_valid rs_complete true true
-    rr_matched true false rprod_not_established false)
+    rr_matched true false rprod_not_established false false false)
   (receipt_change_accepted
     ri_valid rp_verified rv_passed true rgb_not_checked rs_complete true true
-    rr_env_skipped true true rprod_not_established false)
+    rr_env_skipped true true rprod_not_established false false false)
   (not (receipt_change_accepted
     ri_valid rp_verified rv_passed true rgb_valid rs_complete true true
-    rr_env_skipped true true rprod_not_established true))
+    rr_env_skipped true true rprod_not_established false false true))
   (receipt_change_accepted
     ri_valid rp_verified rv_passed true rgb_valid rs_complete true true
-    rr_not_performed false false rprod_verified false)
+    rr_not_performed false false
+    (receipt_signature_producer ri_valid true true true true) true true false)
   (not (receipt_change_accepted
     ri_valid rp_verified rv_passed true rgb_valid rs_complete true true
-    rr_mismatch false false rprod_verified false))
+    rr_mismatch false false rprod_verified true false false))
   (not (receipt_change_accepted
     ri_valid rp_verified rv_passed true rgb_valid rs_overridden true true
-    rr_matched true false rprod_verified false))
+    rr_matched true false rprod_verified true false false))
   (not (receipt_change_accepted
     ri_valid rp_verified rv_passed true rgb_valid rs_manifest_unmet true true
-    rr_matched true false rprod_verified false))
+    rr_matched true false rprod_verified true false false))
   (spec_antidrift_ok
     true true true true true true true
     rpol_nsa_hybrid_2026 rpol_cnsa_2_0
@@ -2861,12 +2881,15 @@
 (declare-const det_replay_matched Bool)
 (declare-const allow_env_skip Bool)
 (declare-const producer ReceiptProducer)
+(declare-const signature_present Bool)
+(declare-const require_signature Bool)
 (declare-const has_smt_cert Bool)
 
 (define-fun accepted () Bool
   (receipt_change_accepted integrity provenance verdict all_checks_satisfied
                            git_binding scope no_spec_drift challenger_ok
-                           replay det_replay_matched allow_env_skip producer has_smt_cert))
+                           replay det_replay_matched allow_env_skip producer signature_present
+                           require_signature has_smt_cert))
 
 (assert (not
   (and
@@ -2881,9 +2904,12 @@
              (= scope rs_complete)
              no_spec_drift
              challenger_ok
+             (=> signature_present (= producer rprod_verified))
+             (=> require_signature (and signature_present (= producer rprod_verified)))
+             (=> signature_present (= git_binding rgb_valid))
              (or (= replay rr_matched)
                  (and (not has_smt_cert) (= replay rr_env_skipped) allow_env_skip det_replay_matched)
-                 (= producer rprod_verified))))
+                 (and signature_present (= producer rprod_verified)))))
     ; 2. Epistemic separation: asserted or observed provenance NEVER yields acceptance.
     (=> (or (= provenance rp_asserted) (= provenance rp_observed))
         (not accepted))
@@ -2917,6 +2943,35 @@
     (=> (and has_smt_cert (= replay rr_env_skipped) (= producer rprod_not_established))
         (not accepted)))))
 (echo "OBLIGATION:proof_8b_receipt_acceptance")
+(check-sat)
+(pop)
+
+; Proof 8b signature fail-closed: matching a trusted key, or verifying a signature
+; for any other receipt, cannot substitute for verification of the current receipt.
+; No replay outcome can rescue an invalid, untrusted or required-but-missing signature.
+(push)
+(declare-const signature_present Bool)
+(declare-const format_valid Bool)
+(declare-const trusted_key_matches Bool)
+(declare-const signature_valid_for_receipt Bool)
+(declare-const require_signature Bool)
+(declare-const replay ReceiptReplay)
+(declare-const det_replay_matched Bool)
+(declare-const allow_env_skip Bool)
+
+(define-fun producer () ReceiptProducer
+  (receipt_signature_producer ri_valid signature_present format_valid
+                              trusted_key_matches signature_valid_for_receipt))
+
+(assert (or
+  (and signature_present
+       (not (and format_valid trusted_key_matches signature_valid_for_receipt)))
+  (and require_signature (not signature_present))))
+(assert (receipt_change_accepted
+          ri_valid rp_verified rv_passed true rgb_valid rs_complete true true
+          replay det_replay_matched allow_env_skip producer signature_present
+          require_signature false))
+(echo "OBLIGATION:proof_8b_signature_fail_closed")
 (check-sat)
 (pop)
 

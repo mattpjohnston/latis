@@ -2147,6 +2147,18 @@ func scanTreeAtEvalNow(ctx context.Context, repoRoot, headCommitSHA string, pol 
 	return res, nil
 }
 
+func validateStaticTarget(ctx context.Context, repoRoot, baseSHA, headCommitSHA, file string) error {
+	if clean, err := receipt.ValidateConfinedRelPath(file); err != nil || clean != file {
+		return fmt.Errorf("target %q must be a canonical repository-relative path", file)
+	}
+	for _, ref := range []string{headCommitSHA, baseSHA} {
+		if mode, ok := gitTreeEntryMode(ctx, repoRoot, ref, file); ok && (mode == "100644" || mode == "100755") {
+			return nil
+		}
+	}
+	return fmt.Errorf("target %q is not a regular file at either the base or head commit", file)
+}
+
 func checkTargetFindingsResolvedAtCommit(ctx context.Context, repoRoot string, step plan.Step, runPol, verifyPol policy.Policy, baseSHA, headCommitSHA string, hardeningOnly bool, preExistingCompat map[model.Fingerprint]bool, evalNow time.Time) CheckResult {
 	if !gitWorkingTreeMatchesCommit(ctx, repoRoot, headCommitSHA) {
 		return CheckResult{
@@ -2212,7 +2224,21 @@ func checkTargetFindingsResolvedAtCommit(ctx context.Context, repoRoot string, s
 	}
 	targetPairs := map[fileRule]bool{}
 	targetFPs := map[model.Fingerprint]bool{}
+	validated := map[string]bool{}
 	for _, f := range step.Findings {
+		if !validated[f.File] && f.EvidenceSource != model.EvidenceWire && !strings.Contains(f.File, "://") {
+			if err := validateStaticTarget(ctx, repoRoot, baseSHA, headCommitSHA, f.File); err != nil {
+				return CheckResult{
+					Name:           "target-findings",
+					Passed:         false,
+					Outcome:        model.OutcomeFailed,
+					FailureCode:    model.FailureTargetIntegrity,
+					EvidenceMethod: model.MethodDeterministicGitTree,
+					Error:          err.Error(),
+				}
+			}
+			validated[f.File] = true
+		}
 		targetPairs[fileRule{file: filepath.ToSlash(f.File), rule: f.RuleID}] = true
 		if f.Fingerprint != "" {
 			targetFPs[f.Fingerprint] = true
