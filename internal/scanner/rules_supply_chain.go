@@ -18,12 +18,17 @@ var (
 )
 
 type supplyChainScan struct {
-	fp      *model.FilePosture
-	exempts *fileExemptionCache
+	fp         *model.FilePosture
+	exempts    *fileExemptionCache
+	dockerLine int
 }
 
 func (s supplyChainScan) emit(rule model.RuleID, line int, key, msg, remedy string) {
 	exempt, note := s.exempts.lookup(line)
+	// Docker treats a trailing comment on FROM as part of the instruction.
+	if !exempt && line > 1 && line == s.dockerLine && strings.HasPrefix(strings.TrimSpace(s.exempts.lines[line-2]), "#") {
+		exempt, note = s.exempts.lookup(line - 1)
+	}
 	// Never include source lines, URLs or literal credentials in reports.
 	s.fp.Findings = append(s.fp.Findings, model.Finding{
 		RuleID: rule, File: s.fp.File, Line: line, Fingerprint: policy.Fingerprint(rule, s.fp.File, key),
@@ -45,7 +50,7 @@ func scanSupplyChain(data []byte, lines []string, fp *model.FilePosture) {
 	base := path.Base(file)
 	s := supplyChainScan{fp: fp, exempts: newFileExemptionCache(lines)}
 	switch {
-	case isSupplyDockerfile(base):
+	case isSupplyDockerfile(base) && !isCIWorkflowPath(file):
 		s.dockerfile(lines)
 		return
 	case isRegistryConfig(base):
@@ -245,9 +250,15 @@ func (s supplyChainScan) gitlab(root *yaml.Node) {
 			s.imageNode(key, n)
 		case "services":
 			s.gitlabServices("", n)
+		case "variables", "stages", "types", "workflow", "cache", "artifacts", "before_script", "after_script", "spec":
+			continue
 		default:
-			s.imageNode(key, yamlMappingValue(n, "image"))
-			s.gitlabServices(key, yamlMappingValue(n, "services"))
+			for _, image := range yamlMappingValuesExact(n, "image") {
+				s.imageNode(key, image)
+			}
+			for _, services := range yamlMappingValuesExact(n, "services") {
+				s.gitlabServices(key, services)
+			}
 		}
 	}
 }
@@ -298,11 +309,19 @@ func (s supplyChainScan) include(n *yaml.Node) {
 	}
 }
 
+const (
+	// Quoted arguments and file descriptor redirections can contain shell separators.
+	scDownload    = `\b(?:curl|wget)\s+(?:[^;|&'"]|'[^']*'|"[^"]*"|[<>]&|&>)*?`
+	scShell       = `(?:/(?:usr/)?bin/)?(?:ba)?sh\b`
+	scShellPrefix = `(?:(?:sudo|env|-u\s+\S+|-[^\s;|&]+|[a-zA-Z_]\w*=[^\s;|&]*)\s+)*`
+)
+
 var (
 	scToken      = regexp.MustCompile(`(?i)^(NPM_TOKEN|PYPI_API_TOKEN|CARGO_REGISTRY_TOKEN|DOCKER_PASSWORD|GH_TOKEN|GITHUB_TOKEN|_authToken|_auth)$`)
 	scAssignment = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_${])([a-z_][a-z0-9_]*)\s*[:=]\s*["']?([^\s"']+)`)
 	scInsecure   = regexp.MustCompile(`(?i)\bstrict-ssl\s*[:=]\s*false\b|--(?:insecure-registry|trusted-host)\b`)
-	scPipe       = regexp.MustCompile(`\b(?:curl|wget)\s+[^;|&]*\|\s*(?:sudo\s+)?(?:/(?:usr/)?bin/)?(?:ba)?sh\b`)
+	scPipe       = regexp.MustCompile(scDownload + `\|\s*` + scShellPrefix + scShell)
+	scShellSub   = regexp.MustCompile(`\b` + scShell + `\s+(?:-c\s+"?\$|<)\(\s*` + scDownload + `\)`)
 	scInstall    = regexp.MustCompile(`\b(?:pip[0-9.]*|npm)\s+(?:install|i)\s+([^;&|\n]+)`)
 	scRemote     = regexp.MustCompile(`(?:git\+)?(?:https?|git|ssh)://[^\s'"]+`)
 	scURLPin     = regexp.MustCompile(`(?:[@#/][0-9a-f]{40}(?:$|[/#])|#sha256=[0-9a-fA-F]{64}$)`)
@@ -397,6 +416,9 @@ func (s supplyChainScan) command(cmd string, line int) {
 	for _, pipe := range scPipe.FindAllString(cmd, -1) {
 		s.emit(policy.RuleSupplyChainUnsafeRemoteExec, line, pipe, "A downloaded script is piped directly to a shell.", remedy)
 	}
+	for _, sub := range scShellSub.FindAllString(cmd, -1) {
+		s.emit(policy.RuleSupplyChainUnsafeRemoteExec, line, sub, "A shell executes a downloaded script directly.", remedy)
+	}
 	for _, install := range scInstall.FindAllStringSubmatch(cmd, -1) {
 		npm := strings.HasPrefix(install[0], "npm")
 		skipValue := false
@@ -431,7 +453,6 @@ func (s supplyChainScan) dockerfile(lines []string) {
 	args := map[string]string{}
 	stages := map[string]bool{}
 	var buf strings.Builder
-	var line int
 	var heredocs []string
 	var bodyStart int
 	var runScript bool
@@ -451,13 +472,14 @@ func (s supplyChainScan) dockerfile(lines []string) {
 			continue
 		}
 		if buf.Len() == 0 {
-			line = i + 1
+			s.dockerLine = i + 1
 		}
 		if prefix, ok := strings.CutSuffix(part, "\\"); ok {
 			buf.WriteString(prefix)
 			continue
 		}
 		buf.WriteString(part)
+		line := s.dockerLine
 		instruction := buf.String()
 		buf.Reset()
 		fields := strings.Fields(instruction)

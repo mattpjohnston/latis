@@ -111,7 +111,7 @@ func runSimOnce(t *testing.T, sc simScenario) (string, *migrate.Report) {
 				case simFixRepeatingBad:
 					writeRepoFile(t, req.RepoRoot, "deploy/Dockerfile.legacy", "FROM alpine:3.19\nRUN apk add openssl=3.0.13-r0\n# unchanged legacy pin\n")
 				case simFixMaskingExemption:
-					writeRepoFile(t, req.RepoRoot, "deploy/Dockerfile.legacy", "FROM alpine:3.19 # pqc-exempt: masking bypass\nRUN apk add openssl=3.0.13-r0 # latis-exempt: masking bypass\n")
+					writeRepoFile(t, req.RepoRoot, "deploy/Dockerfile.legacy", "# latis-exempt: masking bypass\nFROM alpine:3.19\nRUN apk add openssl=3.0.13-r0\n")
 				default:
 					t.Fatalf("unknown fixer mode %d", mode)
 				}

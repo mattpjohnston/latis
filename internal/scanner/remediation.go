@@ -236,7 +236,7 @@ func VerifyFileRemediationWithTrees(
 		if headPosture.HasParseError {
 			return fmt.Sprintf("%s cannot be parsed for supply-chain verification", rel)
 		}
-		if isSupplyDockerfile(strings.ToLower(path.Base(rel))) && !reDockerFromLine.Match(headBytes) {
+		if isSupplyDockerfile(strings.ToLower(path.Base(rel))) && !isCIWorkflowPath(rel) && !reDockerFromLine.Match(headBytes) {
 			return fmt.Sprintf("%s lacks a FROM instruction after remediation", rel)
 		}
 		for _, f := range headPosture.Findings {

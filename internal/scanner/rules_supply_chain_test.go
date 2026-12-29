@@ -18,6 +18,7 @@ const scWorkflow = ".github/workflows/build.yml"
 func TestSupplyChainInputs(t *testing.T) {
 	sha, digest := strings.Repeat("ab", 20), "@sha256:"+strings.Repeat("ac", 32)
 	const (
+		run    = "FROM scratch\nRUN "
 		action = policy.RuleSupplyChainUnpinnedAction
 		image  = policy.RuleSupplyChainUnpinnedImage
 		scope  = policy.RuleSupplyChainExcessiveTokenScope
@@ -35,6 +36,7 @@ func TestSupplyChainInputs(t *testing.T) {
 		{"separate implicit jobs", scWorkflow, "jobs: {one: {uses: org/repo/job@" + sha + "}, two: {uses: org/repo/job@" + sha + "}}", []model.RuleID{scope, scope}},
 		{"job restriction", scWorkflow, "jobs: {test: {permissions: {contents: read}, steps: [{uses: actions/checkout@" + sha + "}]}}", nil},
 		{"workflow writes", scWorkflow, "permissions: {actions: write, packages: write, contents: write, id-token: write, security-events: write}", []model.RuleID{scope, scope, scope, scope, scope}},
+		{"dockerfile workflow", ".github/workflows/dockerfile-build.yml", "permissions: write-all\njobs: {ci: {steps: [{uses: a/b@main}, {run: 'curl https://host/i | bash'}]}}", []model.RuleID{scope, action, exec}},
 		{"job unrestricted", scWorkflow, "permissions: read-all\njobs: {publish: {permissions: write-all}}", []model.RuleID{scope}},
 		{"services", scWorkflow, "jobs:\n  test:\n    container: ubuntu:latest\n    services:\n      cache: {image: redis:7}\n      db: postgres" + digest, []model.RuleID{image, image}},
 		{"gitlab refs", ".gitlab-ci.yml", "include:\n- local: build.yml\n- remote: https://host/org/raw/" + sha + "/job.yml\n- component: host/org/job@v1\n- project: tools/jobs\n  ref: " + sha + "\n- project: tools/dev\n  file: dev.yml\n- remote: https://host/raw/main/job.yml\nimage: {name: alpine}", []model.RuleID{action, action, action, image}},
@@ -50,12 +52,26 @@ func TestSupplyChainInputs(t *testing.T) {
 		{"python credentials", ".pypirc", "[pypi]\npassword = literal-value\n", []model.RuleID{token}},
 		{"local build", "compose.yml", "services: {app: {build: ., pull_policy: build, image: myapp:dev}}", nil},
 		{"gitlab services", ".gitlab-ci.yml", "services: [postgres:16]", []model.RuleID{image}},
+		{"gitlab variables", ".gitlab-ci.yml", "variables: {IMAGE: $CI_REGISTRY_IMAGE/app}", nil},
+		{"gitlab non-job keys", ".gitlab-ci.yml", "variables: {image: alpine}\nworkflow: {services: [redis]}", nil},
+		{"gitlab job keys", ".gitlab-ci.yml", "default: {IMAGE: alpine, SERVICES: [redis]}\njob: {IMAGE: ubuntu, SERVICES: [db]}", nil},
+		{"gitlab images", ".gitlab-ci.yml", "default: {image: alpine}\njob: {image: ubuntu, services: [db]}", []model.RuleID{image, image, image}},
 		{"package sources", scWorkflow, "jobs:\n  test:\n    steps:\n      - run: |\n          pip install --index-url https://host/pypi foo\n          npm install --registry=https://host/ bar\n          GH_TOKEN=$(gh auth token) ./release.sh\n          pip install --extra-index-url https://host/index https://host/file.tar.gz", []model.RuleID{exec}},
 		{"runtime token checks", scWorkflow, "jobs:\n  test:\n    steps:\n      - run: |\n          if [ -z \"${GH_TOKEN:-}\" ]; then exit 1; fi\n          : \"${GITHUB_TOKEN:?required}\"\n          GH_TOKEN=`gh auth token`", nil},
 		{"forced install", "Dockerfile", "FROM scratch\nRUN npm install -f https://host/unpinned.tgz\nRUN pip install -f https://host/index bar", []model.RuleID{exec}},
 		{"multiple heredocs", "Dockerfile", "FROM scratch\nCOPY <<A <<B /app/\nfrom pathlib import Path\nA\nfrom pathlib import Path\nB\nRUN <<EOF\ncurl https://host/file \\\n  | sh\nEOF", []model.RuleID{exec}},
 		{"inline source", "Dockerfile", "FROM scratch\nRUN python3 - <<EOF\nfrom pathlib import Path\nEOF\nRUN <<'END'\ncurl https://host/install | sh\nEND\n", []model.RuleID{exec}},
 		{"bindings", scWorkflow, "env: {GH_TOKEN: '${{ secrets.GH_TOKEN }}', NPM_TOKEN: '${NPM_TOKEN}'}", nil},
+		{"sudo flags", "Dockerfile", run + "curl https://host/i | sudo -E bash -", []model.RuleID{exec}},
+		{"env prefix", "Dockerfile", run + "wget -O- https://host/i | sudo -E env MODE=test /bin/sh", []model.RuleID{exec}},
+		{"command substitution", "Dockerfile", run + `sh -c "$(curl -fsSL https://host/i)"`, []model.RuleID{exec}},
+		{"process substitution", "Dockerfile", run + "bash <(curl https://host/i)", []model.RuleID{exec}},
+		{"quoted query", "Dockerfile", run + `curl "https://host/i?a=1&b=2" | bash`, []model.RuleID{exec}},
+		{"redirect stderr", "Dockerfile", run + "curl https://host/i 2>&1 | sh", []model.RuleID{exec}},
+		{"local commands", "Dockerfile", run + `sh -c "$(cat local)" && bash <(printf true) && curl https://host/i && cat local | sh`, nil},
+		{"separate download", "Dockerfile", run + `curl https://host/i | sha256sum && echo "$(curl https://host/i)"`, nil},
+		{"instruction exemption", "Dockerfile", "FROM scratch\n# latis-exempt: trusted source\nRUN curl https://host/i | sh\nFROM alpine", []model.RuleID{image}},
+		{"separated exemption", "Dockerfile", "# latis-exempt: unrelated\n\nFROM alpine", []model.RuleID{image}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res := EvaluateFiles("project", map[string][]byte{tc.path: []byte(tc.body)}, policy.Policy{Pack: model.PackSupplyChain}, nil, time.Time{})
@@ -79,7 +95,7 @@ func TestSupplyChainInputs(t *testing.T) {
 
 func TestSupplyChainCoverage(t *testing.T) {
 	root := t.TempDir()
-	for name, body := range map[string]string{".npmrc": "strict-ssl=false", "pypirc": "password=literal-value", "Dockerfile": "FROM alpine # latis-exempt: mirror enforces immutable tags", "deploy.yml": "kind: Pod\nspec: " + strings.Repeat("[", 100) + "x" + strings.Repeat("]", 100)} {
+	for name, body := range map[string]string{".npmrc": "strict-ssl=false", "pypirc": "password=literal-value", "Dockerfile": "# latis-exempt: mirror enforces immutable tags\nFROM alpine", "deploy.yml": "kind: Pod\nspec: " + strings.Repeat("[", 100) + "x" + strings.Repeat("]", 100)} {
 		if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -132,9 +148,17 @@ func TestSupplyChainRescansOlderCombinedScope(t *testing.T) {
 	}
 }
 
+func TestSupplyChainWorkflowRemediation(t *testing.T) {
+	const file = ".github/workflows/dockerfile-build.yml"
+	base, head := []byte("permissions: write-all"), []byte("permissions: read-all")
+	if msg := VerifyFileRemediation(file, base, head, []model.RuleID{policy.RuleSupplyChainExcessiveTokenScope}, policy.Policy{Pack: model.PackSupplyChain}); msg != "" {
+		t.Fatal(msg)
+	}
+}
+
 func TestSupplyChainRemediationKeepsExistingExemption(t *testing.T) {
 	const reason = "build service pins the base image"
-	const base = "FROM alpine AS base # latis-exempt: " + reason + "\nFROM busybox"
+	const base = "# latis-exempt: " + reason + "\nFROM alpine AS base\nFROM busybox"
 	pol := policy.Policy{Pack: model.PackSupplyChain}
 	fp, _ := ScanFileBytes("Dockerfile", []byte(base), pol, nil)
 	if len(fp.Findings) != 2 || !fp.Findings[0].Exempted || fp.Findings[0].ExemptNote != reason || fp.Findings[1].Exempted {

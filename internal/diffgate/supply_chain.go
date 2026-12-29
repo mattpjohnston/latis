@@ -7,6 +7,7 @@ import (
 
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/scanner"
 )
 
 type supplyChainIdentity struct {
@@ -17,6 +18,16 @@ type supplyChainIdentity struct {
 func evaluateSupplyChainDelta(rel string, base, mappedBase, head model.FilePosture, ledger *policy.FeedbackLedger, now time.Time, flagTests bool) []model.Finding {
 	var regressions []model.Finding
 	available := supplyChainBaseline(rel, base, mappedBase, flagTests)
+	// A narrower workflow grant changes the fingerprint. Credit only the
+	// specific workflow writes, leaving job grants and new exemptions visible.
+	if base.WorkflowPermissions[""].Writes["*"] != 0 && (flagTests || !scanner.IsTestPath(base.File)) {
+		for permission := range head.WorkflowPermissions[""].Writes {
+			if permission != "*" {
+				fp := policy.Fingerprint(policy.RuleSupplyChainExcessiveTokenScope, rel, ":"+permission)
+				available[supplyChainIdentity{fingerprint: fp}]++
+			}
+		}
+	}
 	for _, f := range head.Findings {
 		if !isSupplyChainViolation(f, flagTests) {
 			continue
@@ -91,10 +102,10 @@ func evaluateSupplyChainPermissionWidening(rel string, base, head map[string]mod
 	regressions := supplyChainReadWidening(rel, "", baseWorkflow, headWorkflow)
 	for _, job := range slices.Sorted(maps.Keys(head)) {
 		baseJob, existing := base[job]
-		if job == "" || !existing {
+		headJob := head[job]
+		if job == "" || (!existing && len(headJob.Writes) == 0) {
 			continue
 		}
-		headJob := head[job]
 		if !baseJob.Explicit {
 			baseJob = baseWorkflow
 		}
@@ -125,7 +136,9 @@ func evaluateSupplyChainPermissionWidening(rel string, base, head map[string]mod
 					regressions = append(regressions, newSupplyChainPermissionRegression(rel, job+":"+permission, "write", headJob.Writes[permission]))
 				}
 			}
-			regressions = append(regressions, supplyChainReadWidening(rel, job, baseJob, headJob)...)
+			if existing {
+				regressions = append(regressions, supplyChainReadWidening(rel, job, baseJob, headJob)...)
+			}
 			continue
 		}
 		if base[job].Explicit {
@@ -154,7 +167,7 @@ func supplyChainReadWidening(rel, job string, base, head model.TokenPermissions)
 func supplyChainInheritanceWidening(rel, job string, restricted model.TokenPermissions, line int, base, head model.TokenPermissions) []model.Finding {
 	var regressions []model.Finding
 	for permission := range head.Writes {
-		if base.Writes[permission] != 0 && !hasTokenPermission(restricted.Writes, permission) {
+		if hasTokenPermission(base.Writes, permission) && !hasTokenPermission(restricted.Writes, permission) {
 			regressions = append(regressions, newSupplyChainPermissionRegression(rel, job+":inherited", "write", line))
 			break
 		}
