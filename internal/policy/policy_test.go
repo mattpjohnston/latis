@@ -476,8 +476,8 @@ func TestParsePackAndScopeKeys(t *testing.T) {
 
 	pol.Profile = policy.ProfileCNSA20
 	pol.Pack = model.PackAll
-	if got := pol.AuditScopeKey(); got != "cnsa-2.0+all-v2" {
-		t.Fatalf("all AuditScopeKey() = %q, want %q", got, "cnsa-2.0+all-v2")
+	if got := pol.AuditScopeKey(); got != "cnsa-2.0+all-v3" {
+		t.Fatalf("all AuditScopeKey() = %q, want %q", got, "cnsa-2.0+all-v3")
 	}
 }
 
@@ -498,6 +498,8 @@ func TestRuleCatalogPackAssignments(t *testing.T) {
 			hardeningRules[r.ID] = r
 		case model.PackAgentSec:
 			agentSecRules[r.ID] = r
+		case model.PackSupplyChain:
+			// Exact supply-chain assignments are checked separately.
 		case model.PackAll:
 			t.Errorf("rule %s must belong to a concrete pack, not %q", r.ID, r.Pack)
 		default:

@@ -130,10 +130,12 @@ func ParsePack(raw string) (model.PackID, error) {
 		return model.PackHardening, nil
 	case model.PackAgentSec:
 		return model.PackAgentSec, nil
+	case model.PackSupplyChain:
+		return model.PackSupplyChain, nil
 	case model.PackAll:
 		return model.PackAll, nil
 	default:
-		return "", fmt.Errorf("unknown rule pack %q (valid: %s, %s, %s, %s)", raw, model.PackPQC, model.PackHardening, model.PackAgentSec, model.PackAll)
+		return "", fmt.Errorf("unknown rule pack %q (valid: %s, %s, %s, %s, %s)", raw, model.PackPQC, model.PackHardening, model.PackAgentSec, model.PackSupplyChain, model.PackAll)
 	}
 }
 
@@ -190,25 +192,20 @@ func (p Policy) CanonicalDigest() string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
-// AuditScopeKey returns the audit-state scope key for this policy and pack.
-// Default PQC scans use the bare profile name for backwards compatibility,
-// PackAll uses "+all-v2" so pre-agent-sec "+all" entries never mask new rules,
-// other non-default packs qualify with "+<pack>", any extra packs append
-// sorted "+<extra>" segments, and non-default hardening thresholds append a
-// canonical config digest so clean-file skips never collide across overrides.
+// AuditScopeKey identifies clean audit records for a policy and its active packs.
+// Default PQC scans keep the bare profile name for backwards compatibility.
+// PackAll uses "+all-v3" to invalidate scans that predate supply-chain rules.
+// Extra packs append sorted scope segments. Threshold overrides for hardening
+// append a config digest to scope clean records to the selected thresholds.
 func (p Policy) AuditScopeKey() string {
 	pack := p.EffectivePack()
 	extras := p.normalizedExtraPacks()
 	if pack == model.PackPQC && len(extras) == 0 {
 		return string(p.Profile)
 	}
-	packLabel := string(pack)
-	if pack == model.PackAll {
-		packLabel = "all-v2"
-	}
-	base := string(p.Profile) + "+" + packLabel
+	base := string(p.Profile) + "+" + auditPackLabel(pack)
 	for _, extra := range extras {
-		base += "+" + string(extra)
+		base += "+" + auditPackLabel(extra)
 	}
 	if p.IncludesPack(model.PackHardening) {
 		if cfgDigest := p.hardeningAuditConfigDigest(); cfgDigest != "" {
@@ -216,6 +213,17 @@ func (p Policy) AuditScopeKey() string {
 		}
 	}
 	return base
+}
+
+func auditPackLabel(pack model.PackID) string {
+	switch pack {
+	case model.PackAll:
+		return "all-v3"
+	case model.PackSupplyChain:
+		return "supply-chain-v1"
+	default:
+		return string(pack)
+	}
 }
 
 // Decision captures a pure cryptographic policy evaluation result.

@@ -932,7 +932,7 @@ func TestAgentSecPackAllAuditScopeInvalidatesLegacyPlusAll(t *testing.T) {
 		t.Fatalf("ScanRepoWithOptions(PackAll, UseAuditState): %v", err)
 	}
 	if res.AuditSkipped != 0 {
-		t.Fatalf("expected legacy +all audit-state entry not to skip .mcp.json under PackAll (+all-v2); AuditSkipped=%d", res.AuditSkipped)
+		t.Fatalf("expected legacy +all audit-state entry not to skip .mcp.json under PackAll; AuditSkipped=%d", res.AuditSkipped)
 	}
 	if len(matchingAgentSecFindings(res.ActiveFindings, policy.RuleAgentSecRemoteTransport)) != 1 {
 		t.Fatalf("expected LATIS-AGENT-001 finding on .mcp.json despite legacy +all audit-state, got %+v", res.ActiveFindings)

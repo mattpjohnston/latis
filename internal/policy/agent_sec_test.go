@@ -56,7 +56,7 @@ func TestAgentSecPackSemilatticeAndParsing(t *testing.T) {
 
 	if _, err := policy.ParsePack("agentsec"); err == nil {
 		t.Fatal("expected ParsePack(\"agentsec\") to fail")
-	} else if !strings.Contains(err.Error(), "(valid: pqc, hardening, agent-sec, all)") {
+	} else if !strings.Contains(err.Error(), "(valid: pqc, hardening, agent-sec, supply-chain, all)") {
 		t.Fatalf("ParsePack error %q missing updated valid packs list", err.Error())
 	}
 }
@@ -89,8 +89,8 @@ func TestAgentSecAuditScopeKeyAndDiffSummaryOmitEmpty(t *testing.T) {
 	allPol := pol
 	allPol.Pack = model.PackAll
 	allPol.HardeningSensitivePaths = nil
-	if got := allPol.AuditScopeKey(); got != "cnsa-2.0+all-v2" {
-		t.Fatalf("cnsa-2.0 PackAll AuditScopeKey() = %q, want %q", got, "cnsa-2.0+all-v2")
+	if got := allPol.AuditScopeKey(); got != "cnsa-2.0+all-v3" {
+		t.Fatalf("cnsa-2.0 PackAll AuditScopeKey() = %q, want %q", got, "cnsa-2.0+all-v3")
 	}
 
 	// IncludesPack and ExtraPacks normalize deterministically without changing nil-ExtraPacks digest.

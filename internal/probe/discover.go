@@ -116,7 +116,7 @@ func Discover(rootDir string) ([]DiscoveredTarget, error) {
 // normalized, validated, deterministically deduplicated targets sorted by (Kind, Addr).
 func (opts DiscoverOptions) Discover(rootDir string) ([]DiscoveredTarget, error) {
 	if opts.Pack != "" && !opts.Pack.IsValid() {
-		return nil, fmt.Errorf("invalid discovery pack %q (valid: pqc, hardening, all)", opts.Pack)
+		return nil, fmt.Errorf("invalid discovery pack %q (valid: pqc, hardening, agent-sec, supply-chain, all)", opts.Pack)
 	}
 	includeCleartext := opts.IncludeCleartextHTTP || opts.Pack.Includes(model.PackHardening)
 

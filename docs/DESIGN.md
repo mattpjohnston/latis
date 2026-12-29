@@ -4,6 +4,8 @@ Latis serves humans reading CLI/PR/Markdown reports and software agents consumin
 
 ## Reporting and output rules
 
+- Identify supply-chain violations by file, line and rule. Keep literal credentials and raw commands out of messages and remediation text. Show a missing pin separately from a token permission issue on the same line.
+
 - Lead human reports with the decision and count. Keep rule IDs, file locations, and next actions together.
 - Use native Markdown tables and code spans; let the terminal or review host choose the font.
 - Keep narrow reports legible without relying on color, padding, ligatures, or alternate spacing (compare in Paper Mono and host default fonts).

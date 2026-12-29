@@ -75,7 +75,7 @@ func RenderScanText(res *model.ScanResult) string {
 	if len(exclusions) > 0 {
 		scope += ", " + strings.Join(exclusions, ", ")
 	}
-	if (res.Pack != model.PackHardening && res.Pack != model.PackAgentSec) || res.CertsInspected > 0 || len(res.Assets) > 0 {
+	if (res.Pack != model.PackHardening && res.Pack != model.PackAgentSec && res.Pack != model.PackSupplyChain) || res.CertsInspected > 0 || len(res.Assets) > 0 {
 		scope += fmt.Sprintf(", %d %s, %d CBOM %s",
 			res.CertsInspected, pluralize(res.CertsInspected, "cert", "certs"),
 			len(res.Assets), pluralize(len(res.Assets), "asset", "assets"))
@@ -192,7 +192,7 @@ func RenderDiffText(res *model.DiffResult) string {
 	decision := effectiveDiffDecision(res)
 	switch {
 	case decision == model.GatePass && len(res.CompatIssues) == 0:
-		if res.Pack == model.PackHardening || res.Pack == model.PackAgentSec {
+		if res.Pack == model.PackHardening || res.Pack == model.PackAgentSec || res.Pack == model.PackSupplyChain {
 			fmt.Fprintf(&b, "%s: PASS (0 regressions)\n", title)
 		} else {
 			fmt.Fprintf(&b, "%s: PASS (0 regressions, 0 compatibility warnings)\n", title)
@@ -282,7 +282,7 @@ func RenderDiffText(res *model.DiffResult) string {
 		b.WriteString("\nNext (run from a checkout of the compared head revision):\n")
 		writeTextCommand(&b, planCommandForContext(res.Repo, res.Policy, res.Pack, res.Range, false))
 		if fp := waivableFingerprint(res); fp != "" {
-			writeWrappedText(&b, "Waivers: ", "eligible waivers require the underlying scan finding fingerprint (not a LATIS-GATE-* regression fingerprint) in base .latis/feedback.json, for example:")
+			writeWrappedText(&b, "Waivers: ", "eligible waivers for scan findings require the underlying scan finding fingerprint (not a LATIS-GATE-* regression fingerprint) in base .latis/feedback.json, for example:")
 			writeTextCommand(&b, waiverCommand(res.Repo, fp))
 		}
 	}
@@ -306,7 +306,7 @@ func compatWarningsNonBlocking(res *model.DiffResult) bool {
 }
 
 func isInlineExemptionFinding(f model.Finding) bool {
-	return strings.Contains(f.Message, "inline hardening exemption") || strings.Contains(f.Message, "inline agent-security exemption")
+	return strings.Contains(f.Message, "inline hardening exemption") || strings.Contains(f.Message, "inline agent-security exemption") || strings.Contains(f.Message, "inline supply-chain exemption")
 }
 
 // waivableFingerprint returns the scan fingerprint to show in the waiver example, preferring
@@ -430,6 +430,8 @@ func gateTitleForPack(pack model.PackID) string {
 		return "Latis hardening gate"
 	case model.PackAgentSec:
 		return "Latis agent-sec gate"
+	case model.PackSupplyChain:
+		return "Latis supply-chain gate"
 	case model.PackAll:
 		return "Latis Security gate"
 	default:
@@ -512,7 +514,7 @@ func diffCommandForContext(repo, pol string, pack model.PackID, gitRange string)
 	if pol != "" && pol != string(policy.ProfileNSAHybrid2026) {
 		parts = append(parts, "--policy", shellQuoteIfNeeded(pol))
 	}
-	if pack == model.PackHardening || pack == model.PackAgentSec || pack == model.PackAll {
+	if pack == model.PackHardening || pack == model.PackAgentSec || pack == model.PackSupplyChain || pack == model.PackAll {
 		parts = append(parts, "--pack", string(pack))
 	}
 	return strings.Join(parts, " ")
@@ -545,7 +547,7 @@ func planCommandForContext(repo, pol string, pack model.PackID, gitRange string,
 	if pol != "" && pol != string(policy.ProfileNSAHybrid2026) {
 		parts = append(parts, "--policy", shellQuoteIfNeeded(pol))
 	}
-	if pack == model.PackHardening || pack == model.PackAgentSec || pack == model.PackAll {
+	if pack == model.PackHardening || pack == model.PackAgentSec || pack == model.PackSupplyChain || pack == model.PackAll {
 		parts = append(parts, "--pack", string(pack))
 	}
 	if includeTests {

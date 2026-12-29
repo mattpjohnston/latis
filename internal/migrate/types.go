@@ -321,6 +321,8 @@ func RenderMarkdown(r *Report) string {
 	switch r.Pack {
 	case model.PackHardening:
 		title = "Latis Security Hardening Migration Report"
+	case model.PackSupplyChain:
+		title = "Latis Supply Chain Migration Report"
 	case model.PackAgentSec:
 		title = "Latis Agent Security Migration Report"
 	case model.PackAll:
@@ -336,7 +338,7 @@ func RenderMarkdown(r *Report) string {
 		r.Summary.Verified, r.Summary.Failed, r.Summary.Plateau, r.Summary.DryRun, r.Summary.Skipped, rolloutSummary, r.Summary.Total)
 	fmt.Fprintf(&b, "- Repository: %s\n", mdCodeSpan(r.Repo))
 	fmt.Fprintf(&b, "- Policy: %s\n", mdCodeSpan(r.Policy))
-	if r.Pack == model.PackHardening || r.Pack == model.PackAgentSec || r.Pack == model.PackAll {
+	if isNonPQCAtomicPack(r.Pack) || r.Pack == model.PackAll {
 		fmt.Fprintf(&b, "- Pack: %s\n", mdCodeSpan(string(r.Pack)))
 	}
 	fmt.Fprintf(&b, "- Base branch: %s\n", mdCodeSpan(r.BaseBranch))

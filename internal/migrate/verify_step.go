@@ -349,6 +349,10 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 			if loadedPlan == nil {
 				step.Scope = plan.ScopeRepoAgentSec
 			}
+		case model.PackSupplyChain:
+			if loadedPlan == nil {
+				step.Scope = plan.ScopeRepoSupplyChain
+			}
 		case model.PackPQC:
 			step.Scope = plan.ScopeRepoRuntime
 		default:

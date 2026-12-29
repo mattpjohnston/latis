@@ -19,13 +19,14 @@ const repoPromptRelPath = ".latis/prompts/remediate.md"
 
 // PromptLayers holds the resolved prose skill and optional user prompt overrides.
 type PromptLayers struct {
-	EmbeddedSkill  string
-	HardeningSkill string
-	AgentSecSkill  string
-	RepoOverride   string
-	RepoPath       string
-	FileOverride   string
-	FilePath       string
+	EmbeddedSkill    string
+	HardeningSkill   string
+	AgentSecSkill    string
+	SupplyChainSkill string
+	RepoOverride     string
+	RepoPath         string
+	FileOverride     string
+	FilePath         string
 }
 
 // LoadPromptLayers reads the embedded pqc-remediate skill, auto-layers .latis/prompts/remediate.md
@@ -67,6 +68,13 @@ func loadPromptLayersForPack(repoRoot, promptFile string, pack model.PackID) (Pr
 			return PromptLayers{}, fmt.Errorf("read embedded agent-sec-remediate skill: %w", err)
 		}
 		layers.AgentSecSkill = strings.TrimSpace(string(skillBytes))
+	}
+	if pack.Includes(model.PackSupplyChain) {
+		skillBytes, err := skills.FS.ReadFile("supply-chain-remediate/SKILL.md")
+		if err != nil {
+			return PromptLayers{}, fmt.Errorf("read embedded supply-chain-remediate skill: %w", err)
+		}
+		layers.SupplyChainSkill = strings.TrimSpace(string(skillBytes))
 	}
 	return loadPromptOverrides(repoRoot, promptFile, layers)
 }
@@ -134,7 +142,7 @@ func BuildStepBrief(in BriefInput) string {
 	if in.PolicyName != "" {
 		fmt.Fprintf(&b, "- Policy: `%s`\n", sanitizePromptCodeSpan(in.PolicyName))
 	}
-	if in.Pack == model.PackHardening || in.Pack == model.PackAgentSec || in.Pack == model.PackAll {
+	if isNonPQCAtomicPack(in.Pack) || in.Pack == model.PackAll {
 		fmt.Fprintf(&b, "- Pack: `%s`\n", in.Pack)
 	}
 	if in.PolicyEnforcement != "" {
@@ -200,6 +208,8 @@ func BuildStepBrief(in BriefInput) string {
 			fmt.Fprintf(&b, "- `latis diff . --range %s..HEAD --pack hardening` must return `PASS` with 0 regressions.\n", safeBase)
 		case model.PackAgentSec:
 			fmt.Fprintf(&b, "- `latis diff . --range %s..HEAD --pack agent-sec` must return `PASS` with 0 regressions and no `.latis/agent-policy.json` permission expansion.\n", safeBase)
+		case model.PackSupplyChain:
+			fmt.Fprintf(&b, "- `latis diff . --range %s..HEAD --pack supply-chain` must return `PASS` with 0 regressions.\n", safeBase)
 		case model.PackAll:
 			fmt.Fprintf(&b, "- `latis diff . --range %s..HEAD --pack all --fail-on-compat` must return `PASS` with 0 regressions and 0 cross-file runtime compatibility issues.\n", safeBase)
 		default:
@@ -212,6 +222,8 @@ func BuildStepBrief(in BriefInput) string {
 		b.WriteString("- Target files must remain present, regular, non-empty files with positive hardening posture; deleting, blanking, renaming, or symlinking targets is rejected.\n")
 	case model.PackAgentSec:
 		b.WriteString("- Target files must remain present, regular, non-empty files with least-privilege agent security posture; deleting, blanking, renaming, symlinking targets, or expanding `.latis/agent-policy.json` is rejected.\n")
+	case model.PackSupplyChain:
+		b.WriteString("- Target files must remain present, regular, non-empty files. Preserve the CI or build behavior and verify each new immutable reference.\n")
 	case model.PackAll:
 		b.WriteString("- Target files must remain present, regular, non-empty files with positive post-quantum and hardening posture; deleting, blanking, renaming, or symlinking targets is rejected.\n")
 	default:
@@ -281,6 +293,11 @@ func BuildStepBrief(in BriefInput) string {
 		b.WriteString("\n")
 	}
 
+	if in.Prompts.SupplyChainSkill != "" {
+		writeSection("Embedded supply-chain remediation skill (`skills/supply-chain-remediate/SKILL.md`)")
+		b.WriteString(in.Prompts.SupplyChainSkill)
+		b.WriteString("\n")
+	}
 	if in.Prompts.RepoOverride != "" {
 		writeSection(fmt.Sprintf("Repository prompt override (`%s`)", sanitizePromptCodeSpan(in.Prompts.RepoPath)))
 		b.WriteString(in.Prompts.RepoOverride)
@@ -379,7 +396,7 @@ func extractControlCasesForPack(scan *model.ScanResult, stepFiles []string, pack
 	switch pack {
 	case model.PackHardening:
 		return collectHardening(), "Passing hardening control-case files already present in this repository for direct comparison:"
-	case model.PackAgentSec:
+	case model.PackAgentSec, model.PackSupplyChain:
 		return nil, ""
 	case model.PackAll:
 		combined := append(collectPQC(), collectHardening()...)
@@ -453,13 +470,14 @@ func sanitizePromptMultiline(s string) string {
 
 func isNonPQCRuleID(id model.RuleID) bool {
 	if pack, ok := canonicalRulePacks[id]; ok {
-		return pack == model.PackHardening || pack == model.PackAgentSec
+		return isNonPQCAtomicPack(pack)
 	}
 	s := string(id)
 	return strings.HasPrefix(s, "LATIS-HARD-") ||
 		strings.HasPrefix(s, "LATIS-AGENT-") ||
+		strings.HasPrefix(s, "LATIS-SC-") ||
 		id == policy.RuleGateHardeningRegression ||
-		id == policy.RuleGateAgentSecRegression
+		id == policy.RuleGateAgentSecRegression || id == policy.RuleGateSupplyChainRegression
 }
 
 func formatBriefFindingPosture(f model.Finding, pack model.PackID) string {
@@ -467,7 +485,7 @@ func formatBriefFindingPosture(f model.Finding, pack model.PackID) string {
 		return ""
 	}
 	if f.Posture == model.PostureQuantumVulnerable &&
-		(isNonPQCRuleID(f.RuleID) || pack == model.PackHardening || pack == model.PackAgentSec) {
+		(isNonPQCRuleID(f.RuleID) || isNonPQCAtomicPack(pack)) {
 		return ""
 	}
 	return string(f.Posture)

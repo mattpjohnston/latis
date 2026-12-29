@@ -43,7 +43,7 @@ func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Po
 
 func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.Policy, now time.Time) (*model.DiffResult, error) {
 	if pol.Pack != "" && !pol.Pack.IsValid() {
-		return nil, fmt.Errorf("unknown rule pack %q (valid: %s, %s, %s, %s)", pol.Pack, model.PackPQC, model.PackHardening, model.PackAgentSec, model.PackAll)
+		return nil, fmt.Errorf("unknown rule pack %q (valid: %s, %s, %s, %s, %s)", pol.Pack, model.PackPQC, model.PackHardening, model.PackAgentSec, model.PackSupplyChain, model.PackAll)
 	}
 	start := time.Now()
 	absRoot, err := filepath.Abs(repoRoot)
@@ -79,6 +79,7 @@ func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.
 	runPQC := pol.IncludesPack(model.PackPQC)
 	runHardening := pol.IncludesPack(model.PackHardening)
 	runAgentSec := pol.IncludesPack(model.PackAgentSec)
+	runSupplyChain := pol.IncludesPack(model.PackSupplyChain)
 
 	changed, renamedTo, renamedFrom, err := gitChangedFilesWithRenames(ctx, absRoot, baseTreeID, headTreeID)
 	if err != nil {
@@ -178,10 +179,10 @@ func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.
 		baseTestSuppressed := !pol.FlagTestFiles && scanner.IsTestPath(basePath)
 		headTestSuppressed := !pol.FlagTestFiles && scanner.IsTestPath(rel)
 
-		headOversized := headExists && !headIgnored && !headTestSuppressed &&
-			isScannableDiffPath(rel, runAgentSec) && len(headBytes) > scanner.MaxFileBytes
-		baseOversized := baseExists && !baseIgnored && !baseTestSuppressed &&
-			isScannableDiffPath(basePath, runAgentSec) && len(baseBytes) > scanner.MaxFileBytes
+		headOversized := headExists && !headIgnored && !headTestSuppressed && len(headBytes) > scanner.MaxFileBytes &&
+			isScannableDiffPath(rel, pol)
+		baseOversized := baseExists && !baseIgnored && !baseTestSuppressed && len(baseBytes) > scanner.MaxFileBytes &&
+			isScannableDiffPath(basePath, pol)
 		if headOversized || baseOversized {
 			sizeSkippedPaths = append(sizeSkippedPaths, rel)
 			continue
@@ -375,10 +376,16 @@ func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.
 				baseFPs[f.Fingerprint] = true
 			}
 		}
+		if runSupplyChain && !headTestSuppressed {
+			regressions = append(regressions, evaluateSupplyChainDelta(rel, baseP, basePForFPs, headP, baseLedger, now, pol.FlagTestFiles)...)
+			if !baseTestSuppressed {
+				regressions = append(regressions, evaluateSupplyChainPermissionWidening(rel, baseP.WorkflowPermissions, headP.WorkflowPermissions, baseLedger, now)...)
+			}
+		}
 		alreadyGatedTLSOrSSH := runPQC && ((baseP.TLS.HasHybridKEX && !headP.TLS.HasHybridKEX) || (baseP.SSH.HasMLKEMKEX && !headP.SSH.HasMLKEMKEX))
 
 		for _, f := range headP.Findings {
-			if (f.IsTest && !pol.FlagTestFiles) || f.Severity == model.SeverityNote {
+			if (f.IsTest && !pol.FlagTestFiles) || f.Severity == model.SeverityNote || policy.IsSupplyChainRule(f.RuleID) {
 				continue
 			}
 			if f.Exempted {
@@ -615,9 +622,9 @@ func isHardeningRule(rule model.RuleID) bool {
 	}
 }
 
-func isScannableDiffPath(rel string, runAgentSec bool) bool {
+func isScannableDiffPath(rel string, pol policy.Policy) bool {
 	cleaned := path.Clean(strings.TrimPrefix(filepath.ToSlash(rel), "./"))
-	return scanner.ShouldScanPath(cleaned) || (runAgentSec && cleaned == agentpolicy.DefaultRelPath)
+	return scanner.ShouldScanPathForPolicy(cleaned, pol) || (pol.IncludesPack(model.PackAgentSec) && cleaned == agentpolicy.DefaultRelPath)
 }
 
 func isTerraformHardeningPath(rel string) bool {

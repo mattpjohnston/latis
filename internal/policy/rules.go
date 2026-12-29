@@ -4,30 +4,36 @@ import "github.com/mattpjohnston/latis/internal/model"
 
 // Canonical RuleID constants shared across scanners, diff-gate, and SARIF output.
 const (
-	RuleTLSVersion              model.RuleID = "LATIS-TLS-001"
-	RuleTLSKEX                  model.RuleID = "LATIS-TLS-002"
-	RuleSSHKEX                  model.RuleID = "LATIS-SSH-001"
-	RuleSSHAuth                 model.RuleID = "LATIS-SSH-002"
-	RuleAsymWeak                model.RuleID = "LATIS-ASYM-001"
-	RuleCertWeak                model.RuleID = "LATIS-CERT-001"
-	RuleDepFloor                model.RuleID = "LATIS-DEP-001"
-	RuleIaCWeak                 model.RuleID = "LATIS-IAC-001"
-	RuleCompatMismatch          model.RuleID = "LATIS-COMPAT-001"
-	RuleGateTLSDowngrade        model.RuleID = "LATIS-GATE-001"
-	RuleGateSSHDowngrade        model.RuleID = "LATIS-GATE-002"
-	RuleGateNewClassical        model.RuleID = "LATIS-GATE-003"
-	RuleHardeningWAF            model.RuleID = "LATIS-HARD-001"
-	RuleHardeningAccess         model.RuleID = "LATIS-HARD-002"
-	RuleHardeningAPISchema      model.RuleID = "LATIS-HARD-003"
-	RuleHardeningExposureDrift  model.RuleID = "LATIS-HARD-004"
-	RuleGateHardeningRegression model.RuleID = "LATIS-GATE-004"
-	RuleAgentSecRemoteTransport model.RuleID = "LATIS-AGENT-001"
-	RuleAgentSecSecretInConfig  model.RuleID = "LATIS-AGENT-002" //nolint:gosec // 2026-12-26: G101 false positive on canonical rule ID constant name, not a credential
-	RuleAgentSecUnsafeSandbox   model.RuleID = "LATIS-AGENT-003"
-	RuleAgentSecPathScope       model.RuleID = "LATIS-AGENT-004"
-	RuleAgentSecCITrigger       model.RuleID = "LATIS-AGENT-005"
-	RuleAgentSecPolicyInvalid   model.RuleID = "LATIS-AGENT-006"
-	RuleGateAgentSecRegression  model.RuleID = "LATIS-GATE-005"
+	RuleTLSVersion                     model.RuleID = "LATIS-TLS-001"
+	RuleTLSKEX                         model.RuleID = "LATIS-TLS-002"
+	RuleSSHKEX                         model.RuleID = "LATIS-SSH-001"
+	RuleSSHAuth                        model.RuleID = "LATIS-SSH-002"
+	RuleAsymWeak                       model.RuleID = "LATIS-ASYM-001"
+	RuleCertWeak                       model.RuleID = "LATIS-CERT-001"
+	RuleDepFloor                       model.RuleID = "LATIS-DEP-001"
+	RuleIaCWeak                        model.RuleID = "LATIS-IAC-001"
+	RuleCompatMismatch                 model.RuleID = "LATIS-COMPAT-001"
+	RuleGateTLSDowngrade               model.RuleID = "LATIS-GATE-001"
+	RuleGateSSHDowngrade               model.RuleID = "LATIS-GATE-002"
+	RuleGateNewClassical               model.RuleID = "LATIS-GATE-003"
+	RuleHardeningWAF                   model.RuleID = "LATIS-HARD-001"
+	RuleHardeningAccess                model.RuleID = "LATIS-HARD-002"
+	RuleHardeningAPISchema             model.RuleID = "LATIS-HARD-003"
+	RuleHardeningExposureDrift         model.RuleID = "LATIS-HARD-004"
+	RuleGateHardeningRegression        model.RuleID = "LATIS-GATE-004"
+	RuleAgentSecRemoteTransport        model.RuleID = "LATIS-AGENT-001"
+	RuleAgentSecSecretInConfig         model.RuleID = "LATIS-AGENT-002" //nolint:gosec // 2026-12-26: G101 false positive on canonical rule ID constant name, not a credential
+	RuleAgentSecUnsafeSandbox          model.RuleID = "LATIS-AGENT-003"
+	RuleAgentSecPathScope              model.RuleID = "LATIS-AGENT-004"
+	RuleAgentSecCITrigger              model.RuleID = "LATIS-AGENT-005"
+	RuleAgentSecPolicyInvalid          model.RuleID = "LATIS-AGENT-006"
+	RuleGateAgentSecRegression         model.RuleID = "LATIS-GATE-005"
+	RuleSupplyChainUnpinnedAction      model.RuleID = "LATIS-SC-001"
+	RuleSupplyChainUnpinnedImage       model.RuleID = "LATIS-SC-002"
+	RuleSupplyChainExcessiveTokenScope model.RuleID = "LATIS-SC-003" //nolint:gosec // 2026-09-30: G101 matches the rule name. The literal is a canonical rule ID.
+	RuleSupplyChainUnsafeRemoteExec    model.RuleID = "LATIS-SC-004"
+	RuleSupplyChainTokenExposure       model.RuleID = "LATIS-SC-005" //nolint:gosec // 2026-09-30: G101 matches the rule name. The literal is a canonical rule ID.
+	RuleGateSupplyChainRegression      model.RuleID = "LATIS-GATE-006"
 )
 
 var canonicalRules = []model.RuleMeta{
@@ -223,6 +229,54 @@ var canonicalRules = []model.RuleMeta{
 		FullDescription:  "Comparing base vs head posture shows a new coding-agent, MCP, or CI security violation was introduced, an inline exemption was added without base approval, or .latis/agent-policy.json expanded permitted agent actions.",
 		DefaultSeverity:  model.SeverityError,
 	},
+	{
+		ID:               RuleSupplyChainUnpinnedAction,
+		Pack:             model.PackSupplyChain,
+		Name:             "UnpinnedCIReference",
+		ShortDescription: "External CI action, reusable workflow, or include uses a mutable reference",
+		FullDescription:  "Pin external GitHub Actions and GitLab CI includes to full lowercase commit SHAs to prevent upstream changes from altering builds.",
+		DefaultSeverity:  model.SeverityError,
+	},
+	{
+		ID:               RuleSupplyChainUnpinnedImage,
+		Pack:             model.PackSupplyChain,
+		Name:             "UnpinnedContainerImage",
+		ShortDescription: "Container image reference lacks an immutable SHA-256 digest",
+		FullDescription:  "Pin external container images to verified SHA-256 digests in CI and build or deployment manifests.",
+		DefaultSeverity:  model.SeverityError,
+	},
+	{
+		ID:               RuleSupplyChainExcessiveTokenScope,
+		Pack:             model.PackSupplyChain,
+		Name:             "ExcessiveCITokenPermissions",
+		ShortDescription: "CI workflow lacks an explicit least-privilege token scope",
+		FullDescription:  "Set explicit least-privilege workflow permissions and grant write access only to the jobs that need it.",
+		DefaultSeverity:  model.SeverityError,
+	},
+	{
+		ID:               RuleSupplyChainUnsafeRemoteExec,
+		Pack:             model.PackSupplyChain,
+		Name:             "UnverifiedRemoteExecution",
+		ShortDescription: "Build or CI runs a remote download without an integrity check",
+		FullDescription:  "Verify downloaded executables against a trusted checksum or signature, and pin remote package installs to verified commits or hashes.",
+		DefaultSeverity:  model.SeverityError,
+	},
+	{
+		ID:               RuleSupplyChainTokenExposure,
+		Pack:             model.PackSupplyChain,
+		Name:             "UnsafeRegistryCredentialsOrVerification",
+		ShortDescription: "Build or CI embeds registry credentials or disables registry verification",
+		FullDescription:  "Bind credentials through the CI secret store and keep registry transport and integrity verification enabled.",
+		DefaultSeverity:  model.SeverityError,
+	},
+	{
+		ID:               RuleGateSupplyChainRegression,
+		Pack:             model.PackSupplyChain,
+		Name:             "SupplyChainPostureRegression",
+		ShortDescription: "Pull request introduces a supply-chain security regression",
+		FullDescription:  "Comparing base and head shows a new supply-chain violation, lost immutable pin, widened CI token permission, or unapproved inline exemption.",
+		DefaultSeverity:  model.SeverityError,
+	},
 }
 
 // Rules returns a copy of the canonical rule registry used by SARIF output and docs.
@@ -242,6 +296,21 @@ func IsAgentSecRule(id model.RuleID) bool {
 		RuleAgentSecCITrigger,
 		RuleAgentSecPolicyInvalid,
 		RuleGateAgentSecRegression:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsSupplyChainRule reports whether id belongs to the supply-chain rule pack.
+func IsSupplyChainRule(id model.RuleID) bool {
+	switch id {
+	case RuleSupplyChainUnpinnedAction,
+		RuleSupplyChainUnpinnedImage,
+		RuleSupplyChainExcessiveTokenScope,
+		RuleSupplyChainUnsafeRemoteExec,
+		RuleSupplyChainTokenExposure,
+		RuleGateSupplyChainRegression:
 		return true
 	default:
 		return false

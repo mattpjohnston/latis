@@ -87,7 +87,7 @@ func (k FindingSubkind) IsValid() bool {
 // IsValid reports whether p is a defined PackID enum value.
 func (p PackID) IsValid() bool {
 	switch p {
-	case PackPQC, PackHardening, PackAgentSec, PackAll:
+	case PackPQC, PackHardening, PackAgentSec, PackSupplyChain, PackAll:
 		return true
 	default:
 		return false

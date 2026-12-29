@@ -321,6 +321,12 @@ def seed_fixtures(scratch: Path) -> dict[str, str]:
     ]:
         run_git(repo_app, "checkout", "-b", name, base); write_tree(repo_app, updates); run_git(repo_app, "add", "."); run_git(repo_app, "commit", "-m", msg)
     run_git(repo_app, "checkout", "main")
+    supply = fixtures / "repo-supply"
+    workflow = ".github/workflows/ci.yml"
+    job = "on: push\npermissions: {contents: read}\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@"
+    init_fixture_repo(supply, {workflow: job + "a" * 40 + "\n", "Dockerfile": "FROM alpine@sha256:" + "b" * 64 + "\n"}, "pin CI inputs")
+    write_tree(supply, {workflow: job + "v4\n", "Dockerfile": "FROM alpine:latest\n"})
+    run_git(supply, "commit", "-am", "use mutable references")
     repo_waiver, repo_edge = fixtures / "repo-waiver", fixtures / "repo-edge"
     init_fixture_repo(repo_waiver, app_base, "initial waiver fixture")
     init_fixture_repo(repo_edge, {".gitignore": ".latis/\n", "go.mod": "module example.com/latisedge\n\ngo 1.24\n", "server.go": tls_pqc.replace("latisapp", "latisedge"), "nginx/portal.conf": nginx_rl.replace("api.example.com", "portal.example.com")}, "initial pqc-ready edge fixture")

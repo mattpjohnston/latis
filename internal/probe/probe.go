@@ -163,7 +163,7 @@ func Run(ctx context.Context, targets []Target, opts Options, pol policy.Policy)
 		return nil, errors.New("at least one probe target is required")
 	}
 	if pol.Pack != "" && !pol.Pack.IsValid() {
-		return nil, fmt.Errorf("invalid probe pack %q (valid: pqc, hardening, all)", pol.Pack)
+		return nil, fmt.Errorf("invalid probe pack %q (valid: pqc, hardening, agent-sec, supply-chain, all)", pol.Pack)
 	}
 	if opts.Vantage != "" && !opts.Vantage.IsValid() {
 		return nil, fmt.Errorf("invalid probe vantage %q (valid: external, internal)", opts.Vantage)

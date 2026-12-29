@@ -18,6 +18,8 @@ func RenderPRMarkdown(res *model.DiffResult) string {
 		marker = "<!-- latis-hardening-gate -->"
 	case model.PackAgentSec:
 		marker = "<!-- latis-agent-sec-gate -->"
+	case model.PackSupplyChain:
+		marker = "<!-- latis-supply-chain-gate -->"
 	case model.PackPQC, model.PackAll:
 	default:
 	}
@@ -26,7 +28,7 @@ func RenderPRMarkdown(res *model.DiffResult) string {
 	b.WriteString(marker + "\n")
 
 	if decision == model.GatePass && len(res.CompatIssues) == 0 {
-		if res.Pack == model.PackHardening || res.Pack == model.PackAgentSec {
+		if res.Pack == model.PackHardening || res.Pack == model.PackAgentSec || res.Pack == model.PackSupplyChain {
 			fmt.Fprintf(&b, "### %s: PASS (0 regressions)\n\n", title)
 		} else {
 			fmt.Fprintf(&b, "### %s: PASS (0 regressions, 0 compatibility warnings)\n\n", title)
@@ -47,8 +49,11 @@ func RenderPRMarkdown(res *model.DiffResult) string {
 		case model.PackAgentSec:
 			fmt.Fprintf(&b, "No agent security regressions found across %d changed %s (%.1f ms).\n",
 				len(res.ChangedFiles), pluralize(len(res.ChangedFiles), "file", "files"), res.ElapsedMS)
+		case model.PackSupplyChain:
+			fmt.Fprintf(&b, "No supply-chain regressions found across %d changed %s (%.1f ms).\n",
+				len(res.ChangedFiles), pluralize(len(res.ChangedFiles), "file", "files"), res.ElapsedMS)
 		case model.PackAll:
-			fmt.Fprintf(&b, "No PQC, security hardening, or agent security regressions or runtime compatibility warnings found across %d changed %s (%.1f ms).\n",
+			fmt.Fprintf(&b, "No PQC, security hardening, agent security, or supply-chain regressions or runtime compatibility warnings found across %d changed %s (%.1f ms).\n",
 				len(res.ChangedFiles), pluralize(len(res.ChangedFiles), "file", "files"), res.ElapsedMS)
 		default:
 			fmt.Fprintf(&b, "No post-quantum cryptography downgrades or runtime compatibility regressions found across %d changed %s (%.1f ms).\n",
@@ -143,7 +148,7 @@ func writePRRemediationFooter(b *strings.Builder, res *model.DiffResult) {
 	planCmd := planCommandForContext(".", res.Policy, res.Pack, res.Range, false)
 	fmt.Fprintf(b, "_Plan remediation (run from a checkout of the compared head revision): %s._\n", safePRSpan(planCmd))
 	if fp := waivableFingerprint(res); fp != "" {
-		fmt.Fprintf(b, "_Eligible waivers require the underlying scan finding fingerprint (not a `LATIS-GATE-*` regression fingerprint) in the base-branch `.latis/feedback.json` ledger, for example %s._\n",
+		fmt.Fprintf(b, "_Eligible waivers for scan findings require the underlying scan finding fingerprint (not a `LATIS-GATE-*` regression fingerprint) in the base-branch `.latis/feedback.json` ledger, for example %s._\n",
 			safePRSpan(waiverCommand(".", fp)))
 	}
 }
@@ -210,7 +215,7 @@ func writeDiffMarkdownMeta(b *strings.Builder, res *model.DiffResult) {
 	if res.Policy != "" {
 		fmt.Fprintf(b, "- Policy: %s\n", safePRSpan(res.Policy))
 	}
-	if res.Pack == model.PackHardening || res.Pack == model.PackAgentSec || res.Pack == model.PackAll {
+	if res.Pack == model.PackHardening || res.Pack == model.PackAgentSec || res.Pack == model.PackSupplyChain || res.Pack == model.PackAll {
 		fmt.Fprintf(b, "- Pack: %s\n", safePRSpan(string(res.Pack)))
 	}
 	if len(res.ChangedFiles) > 0 {

@@ -186,7 +186,7 @@ func emitCLIErrorEvent(emitter *migrate.EventEmitter, scope string, err error) {
 func runVerifyStep(ctx context.Context, args []string) (int, error) {
 	fs := newFlagSet("verify-step", "latis verify-step [path] [flags]")
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
-	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | agent-sec | all)")
+	packName := fs.String("pack", string(model.PackPQC), "rule pack (pqc | hardening | agent-sec | supply-chain | all)")
 	planPath := fs.String("plan", "", "optional JSON plan from 'latis plan'")
 	stepID := fs.String("step", "", "step ID in --plan (or live plan)")
 	baseRef := fs.String("base", "", "base git ref or commit SHA (default: step.BaseBranch or main)")
@@ -401,7 +401,7 @@ func runMCP(args []string) (int, error) {
 	fs := newFlagSet("mcp", "latis mcp [flags]")
 	repo := fs.String("repo", ".", "repository root to confine MCP tool calls")
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "default policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
-	packName := fs.String("pack", string(model.PackPQC), "default rule pack (pqc | hardening | agent-sec | all)")
+	packName := fs.String("pack", string(model.PackPQC), "default rule pack (pqc | hardening | agent-sec | supply-chain | all)")
 	allowExec := fs.Bool("allow-exec", false, "permit callers to opt into executing repository verify commands in latis_verify_step")
 	allowProbe := fs.Bool("allow-probe", false, "permit live network probing in latis_probe (default false refuses live probes with error_code network_disabled; enabled by --allow-probe=true or --allow-exec=true; lets callers request vantage=internal for loopback/RFC 1918 targets while default vantage=external blocks loopback/RFC 1918/CGNAT/DNS64 and cloud IMDS/link-local/multicast/unspecified stay unconditionally blocked)")
 	maxReqBytes := fs.Int("max-request-bytes", mcp.DefaultMaxRequestBytes, "maximum incoming JSON-RPC request line size in bytes")
