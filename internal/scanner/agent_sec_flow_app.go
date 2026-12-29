@@ -12,8 +12,9 @@ var rePythonOpenSlice = regexp.MustCompile(`^\s*(\d+)\s*:\s*$`)
 
 type appFlowLowerer struct {
 	*flowFile
-	lang *gotreesitter.Language
-	src  []byte
+	lang             *gotreesitter.Language
+	src              []byte
+	staticBlockDepth int // class static blocks around the node being lowered
 }
 
 // lowerAppFlow lowers Python, JavaScript, and TypeScript, whose tree-sitter node kinds rarely
@@ -234,18 +235,14 @@ func (l *appFlowLowerer) node(n *gotreesitter.Node) *flowNode {
 		}
 		return out
 	case "class_static_block":
+		l.staticBlockDepth++
+		defer func() { l.staticBlockDepth-- }()
 		return l.block(func() *flowNode {
 			body := l.field(n, "body")
 			return scoped(flowOf(flowSeq, line, append(l.hoistBlockVars(body), l.node(body))...))
 		})
 	case "field_definition", "public_field_definition":
-		for i := 0; i < n.ChildCount(); i++ {
-			if n.Child(i).Type(l.lang) == "static" {
-				return l.seq(n)
-			}
-		}
-		// An instance initializer runs per object, like a method, so its assignments stay inside.
-		return l.function(line, "", nil, func() *flowNode { return l.seq(n) })
+		return l.classField(n, line)
 	case "if_statement", "elif_clause":
 		return l.ifNode(n, line)
 	case "for_statement", "for_in_statement", "while_statement":
@@ -454,7 +451,7 @@ func (l *appFlowLowerer) noteRequire(target, value *flowNode, local bool) bool {
 		return false
 	}
 	bind := l.importRef
-	if l.nested > 0 || (local && l.declared != nil) {
+	if l.nested > 0 || l.staticBlockDepth > 0 || (local && l.declared != nil) {
 		l.importRef("", module)
 		bind = func(name, ref string) {
 			l.noteOrigin(flowNamed(flowName, 0, name), canonicalFlowRef(ref), local)
@@ -473,6 +470,28 @@ func (l *appFlowLowerer) noteRequire(target, value *flowNode, local bool) bool {
 		return false
 	}
 	return true
+}
+
+// classField lowers a field, whose computed name runs once with the class. An instance value runs per
+// object, like a method body, so its assignments stay inside.
+func (l *appFlowLowerer) classField(n *gotreesitter.Node, line int) *flowNode {
+	for i := 0; i < n.ChildCount(); i++ {
+		if n.Child(i).Type(l.lang) == "static" {
+			return l.seq(n)
+		}
+	}
+	var kids []*flowNode
+	for i := 0; i < n.ChildCount(); i++ {
+		c := n.Child(i)
+		switch {
+		case !c.IsNamed() || c.Type(l.lang) == "comment":
+		case n.FieldNameForChild(i, l.lang) == "value":
+			kids = append(kids, l.function(line, "", nil, func() *flowNode { return l.node(c) }))
+		default:
+			kids = append(kids, l.node(c))
+		}
+	}
+	return flowOf(flowSeq, line, kids...)
 }
 
 // hoistBlockVars declares every var of a class static block up front, because the whole block is its
