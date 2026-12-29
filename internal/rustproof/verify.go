@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -116,6 +117,22 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		execCmd = execBoundedCombined
 	}
 
+	hasRepo := strings.TrimSpace(opts.RepoRoot) != ""
+	hasBase := strings.TrimSpace(opts.BaseSHA) != ""
+	hasHead := strings.TrimSpace(opts.HeadSHA) != ""
+	gitMode := hasRepo && hasBase && hasHead
+	resBaseSHA, resHeadSHA, resCratePath := "", "", ""
+	if gitMode {
+		resBaseSHA = strings.TrimSpace(opts.BaseSHA)
+		resHeadSHA = strings.TrimSpace(opts.HeadSHA)
+		rawRel := strings.TrimSpace(opts.RelDir)
+		if rawRel == "" || rawRel == "." {
+			resCratePath = "."
+		} else if cleanRel, relErr := receipt.ValidateConfinedRelPath(rawRel); relErr == nil {
+			resCratePath = cleanRel
+		}
+	}
+
 	buildResult := func(
 		outcome model.CheckOutcome,
 		reason model.ReasonCode,
@@ -133,7 +150,10 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		unsupported []string,
 		digest string,
 	) Result {
-		assumptions := []string{"checker:" + engineName}
+		assumptions := []string{
+			"checker:" + engineName,
+			"external_crate_macro_trait_deps_untracked",
+		}
 		if mode == ModeVerus {
 			assumptions = append(assumptions, "mode:verus_verify")
 		} else {
@@ -168,6 +188,9 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		return Result{
 			Schema:          SchemaVersion,
 			Mode:            mode,
+			BaseSHA:         resBaseSHA,
+			HeadSHA:         resHeadSHA,
+			CratePath:       resCratePath,
 			Outcome:         outcome,
 			ReasonCode:      reason,
 			Summary:         summary,
@@ -195,10 +218,6 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 			harErr.Error(), 0, 0, 0, nil, nil, nil, "", false, nil, "")
 	}
 
-	hasRepo := strings.TrimSpace(opts.RepoRoot) != ""
-	hasBase := strings.TrimSpace(opts.BaseSHA) != ""
-	hasHead := strings.TrimSpace(opts.HeadSHA) != ""
-	gitMode := hasRepo && hasBase && hasHead
 	if (hasBase || hasHead) && !gitMode {
 		return buildResult(model.OutcomeError, model.ReasonIncompleteInputs, model.MethodDeterministicGitTree, model.EvidenceReplayableObligation,
 			"git anti-drift requires repo_root, base_sha, and head_sha together", 0, 0, 0, nil, nil, nil, "", false, nil, "")
@@ -257,7 +276,13 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 
 	// Step 1: Base-ref anti-drift runs FIRST before trust-hole checks, --no-exec, or binary lookup.
 	if gitMode {
-		drift := CompareSpecs(mode, baseCrate.parsed, headCrate.parsed)
+		baseRoots := computeCargoTargetRootsFromMeta(baseCrate.metaFiles, baseCrate.parsed)
+		headRoots := computeCargoTargetRootsFromMeta(headCrate.metaFiles, headCrate.parsed)
+		drift := compareSpecsWithOptions(mode, baseCrate.parsed, headCrate.parsed, entries, mode == ModeKani && !headCrate.hasCargoTOML(), baseRoots, headRoots)
+		if mode == ModeKani {
+			drift = append(drift, compareKaniCargoMeta(baseCrate, headCrate)...)
+		}
+		drift = append(drift, compareCargoConfigDrift(baseCrate, headCrate)...)
 		if len(drift) > 0 {
 			ce := newDriftCounterexample(drift)
 			return buildResult(model.OutcomeDisproven, model.ReasonSpecWeakened, model.MethodDeterministicGitTree, model.EvidenceReplayableObligation,
@@ -268,6 +293,9 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 
 	// Step 2: Static trust-hole and vacuity checks run even under --no-exec.
 	holes := FilterTrustHoles(headCrate.parsed, mode)
+	if mode == ModeKani {
+		holes = append(holes, inspectKaniCargoMeta(headCrate)...)
+	}
 	if len(holes) > 0 {
 		first := holes[0]
 		summary := fmt.Sprintf("%s static trust-hole/vacuity check failed (%d finding(s)): %s at %s:%d",
@@ -393,18 +421,15 @@ type checkerInvocation struct {
 func (iv checkerInvocation) args(mode Mode, standaloneKani bool) []string {
 	if mode == ModeVerus {
 		if !iv.hasMainFn {
-			return []string{"--crate-type=lib", filepath.FromSlash(iv.relFile)}
+			return []string{"--no-cheating", "--crate-type=lib", filepath.FromSlash(iv.relFile)}
 		}
-		return []string{filepath.FromSlash(iv.relFile)}
+		return []string{"--no-cheating", filepath.FromSlash(iv.relFile)}
 	}
 	args := make([]string, 0, 4)
 	if standaloneKani && iv.relFile != "" {
 		args = append(args, filepath.FromSlash(iv.relFile))
 	}
-	args = append(args, "--harness", iv.target)
-	if strings.Contains(iv.target, "::") {
-		args = append(args, "--exact")
-	}
+	args = append(args, "--harness", iv.target, "--exact")
 	return args
 }
 
@@ -458,14 +483,51 @@ func planInvocations(mode Mode, crate loadedCrate, entries, harnesses []string) 
 		return nil, errors.New("multiple .rs files found; specify --verus-entries explicitly")
 	}
 
-	// Kani mode: resolve requested or discovered #[kani::proof] harnesses by FullName.
+	// Kani mode: resolve requested or discovered #[kani::proof] harnesses using
+	// logical module paths derived from the Cargo target graph (or standalone file root).
 	standalone := !crate.hasCargoTOML()
-	harnessFiles := make(map[string][]string)
+	logicalModPaths := map[string][]string{}
+	if !standalone {
+		cargoRoots := computeCargoTargetRootsFromMeta(crate.metaFiles, crate.parsed)
+		var modErr error
+		logicalModPaths, modErr = computeCargoKaniLogicalModPaths(crate.parsed, cargoRoots)
+		if modErr != nil {
+			return nil, modErr
+		}
+	}
+	invokeTargets := func(h KaniHarness) []string {
+		local := h.Name
+		if h.Scope != "" {
+			local = h.Scope + "::" + h.Name
+		}
+		if standalone {
+			return []string{local}
+		}
+		if modPaths, ok := logicalModPaths[h.File]; ok && len(modPaths) > 0 {
+			out := make([]string, 0, len(modPaths))
+			for _, mp := range modPaths {
+				if mp != "" {
+					out = append(out, mp+"::"+local)
+				} else {
+					out = append(out, local)
+				}
+			}
+			return out
+		}
+		return []string{h.FullName}
+	}
+	logicalLookup := make(map[string][]KaniHarness)
+	aliasLookup := make(map[string][]KaniHarness)
 	harnessShort := make(map[string][]KaniHarness)
 	for _, pf := range crate.parsed {
 		for _, h := range pf.KaniHarnesses {
-			if !slices.Contains(harnessFiles[h.FullName], h.File) {
-				harnessFiles[h.FullName] = append(harnessFiles[h.FullName], h.File)
+			aliasAdded := false
+			for _, tgt := range invokeTargets(h) {
+				logicalLookup[tgt] = append(logicalLookup[tgt], h)
+				if h.FullName != tgt && !aliasAdded {
+					aliasLookup[h.FullName] = append(aliasLookup[h.FullName], h)
+					aliasAdded = true
+				}
 			}
 			harnessShort[h.Name] = append(harnessShort[h.Name], h)
 		}
@@ -475,21 +537,69 @@ func planInvocations(mode Mode, crate loadedCrate, entries, harnesses []string) 
 		out := make([]checkerInvocation, 0, len(harnesses))
 		seen := make(map[string]bool, len(harnesses))
 		for _, req := range harnesses {
-			if files, ok := harnessFiles[req]; ok {
-				if standalone && len(files) > 1 {
-					return nil, fmt.Errorf("ambiguous Kani harness name %q found in multiple standalone files: %s", req, strings.Join(files, ", "))
+			if hs, ok := logicalLookup[req]; ok {
+				files := make([]string, 0, len(hs))
+				for _, h := range hs {
+					if !slices.Contains(files, h.File) {
+						files = append(files, h.File)
+					}
 				}
-				if !seen[req] {
-					seen[req] = true
-					out = append(out, checkerInvocation{target: req, relFile: files[0]})
+				if len(files) > 1 {
+					return nil, fmt.Errorf("ambiguous Kani harness name %q found in multiple files: %s", req, strings.Join(files, ", "))
+				}
+				if !standalone && len(hs) > 1 {
+					return nil, fmt.Errorf("ambiguous Kani harness name %q in %s", req, files[0])
+				}
+				tgt := req
+				key := tgt
+				if standalone {
+					key = files[0] + "::" + tgt
+				}
+				if !seen[key] {
+					seen[key] = true
+					out = append(out, checkerInvocation{target: tgt, relFile: files[0]})
+				}
+				continue
+			}
+			if hs, ok := aliasLookup[req]; ok {
+				if len(hs) > 1 {
+					return nil, fmt.Errorf("ambiguous Kani harness alias %q; qualify with logical target module path", req)
+				}
+				h := hs[0]
+				for _, tgt := range invokeTargets(h) {
+					if lMatches := logicalLookup[tgt]; len(lMatches) > 1 {
+						files := make([]string, 0, len(lMatches))
+						for _, lm := range lMatches {
+							if !slices.Contains(files, lm.File) {
+								files = append(files, lm.File)
+							}
+						}
+						if len(files) > 1 || !standalone {
+							return nil, fmt.Errorf("ambiguous Kani harness alias %q resolves to shared target %q across %s", req, tgt, strings.Join(files, ", "))
+						}
+					}
+					key := tgt
+					if standalone {
+						key = h.File + "::" + tgt
+					}
+					if !seen[key] {
+						seen[key] = true
+						out = append(out, checkerInvocation{target: tgt, relFile: h.File})
+					}
 				}
 				continue
 			}
 			if !strings.Contains(req, "::") && len(harnessShort[req]) == 1 {
-				full := harnessShort[req][0].FullName
-				if !seen[full] {
-					seen[full] = true
-					out = append(out, checkerInvocation{target: full, relFile: harnessShort[req][0].File})
+				h := harnessShort[req][0]
+				for _, tgt := range invokeTargets(h) {
+					key := tgt
+					if standalone {
+						key = h.File + "::" + tgt
+					}
+					if !seen[key] {
+						seen[key] = true
+						out = append(out, checkerInvocation{target: tgt, relFile: h.File})
+					}
 				}
 				continue
 			}
@@ -506,18 +616,29 @@ func planInvocations(mode Mode, crate loadedCrate, entries, harnesses []string) 
 		target string
 	}
 	seen := make(map[invKey]bool)
+	cargoTargetFiles := make(map[string][]string)
 	var out []checkerInvocation
 	for _, pf := range crate.parsed {
 		for _, h := range pf.KaniHarnesses {
-			k := invKey{target: h.FullName}
-			if standalone {
-				k.file = h.File
+			for _, tgt := range invokeTargets(h) {
+				if !standalone {
+					if !slices.Contains(cargoTargetFiles[tgt], h.File) {
+						cargoTargetFiles[tgt] = append(cargoTargetFiles[tgt], h.File)
+					}
+					if len(cargoTargetFiles[tgt]) > 1 {
+						return nil, fmt.Errorf("ambiguous Kani harness target %q across multiple Cargo files: %s", tgt, strings.Join(cargoTargetFiles[tgt], ", "))
+					}
+				}
+				k := invKey{target: tgt}
+				if standalone {
+					k.file = h.File
+				}
+				if seen[k] {
+					continue
+				}
+				seen[k] = true
+				out = append(out, checkerInvocation{target: tgt, relFile: h.File})
 			}
-			if seen[k] {
-				continue
-			}
-			seen[k] = true
-			out = append(out, checkerInvocation{target: h.FullName, relFile: h.File})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -663,7 +784,7 @@ func countItems(files []ParsedFile, mode Mode) int {
 	total := 0
 	for _, f := range files {
 		if mode == ModeKani {
-			total += len(f.KaniHarnesses)
+			total += len(f.KaniHarnesses) + len(f.KaniContracts)
 		} else {
 			for _, d := range f.VerusDecls {
 				if isTrackedVerusDecl(d) {
@@ -720,13 +841,73 @@ func validateHarnesses(raw []string) ([]string, error) {
 	return out, nil
 }
 
+func isCargoConfigPath(rel string) bool {
+	return rel == ".cargo/config.toml" || rel == ".cargo/config" ||
+		strings.HasSuffix(rel, "/.cargo/config.toml") || strings.HasSuffix(rel, "/.cargo/config")
+}
+
+func compareCargoConfigDrift(baseCrate, headCrate loadedCrate) []DriftViolation {
+	collect := func(c loadedCrate) map[string]string {
+		m := make(map[string]string)
+		for _, mf := range c.metaFiles {
+			if isCargoConfigPath(mf.relPath) {
+				m[mf.relPath] = receipt.SHA256Digest(mf.raw)
+			}
+		}
+		return m
+	}
+	baseCfg := collect(baseCrate)
+	headCfg := collect(headCrate)
+	pathSet := make(map[string]bool, len(baseCfg)+len(headCfg))
+	for p := range baseCfg {
+		pathSet[p] = true
+	}
+	for p := range headCfg {
+		pathSet[p] = true
+	}
+	paths := make([]string, 0, len(pathSet))
+	for p := range pathSet {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+
+	var out []DriftViolation
+	for _, p := range paths {
+		bd, inBase := baseCfg[p]
+		hd, inHead := headCfg[p]
+		if inBase && inHead && bd == hd {
+			continue
+		}
+		bSig, hSig := bd, hd
+		if !inBase {
+			bSig = "<none>"
+		}
+		if !inHead {
+			hSig = "<deleted>"
+		}
+		out = append(out, DriftViolation{
+			Kind:          "cargo_config_changed",
+			Name:          p,
+			DeclKind:      "cargo_config",
+			BaseFile:      p,
+			HeadFile:      p,
+			BaseSignature: bSig,
+			HeadSignature: hSig,
+			Detail:        fmt.Sprintf("Cargo config %s changed between base and head", p),
+		})
+	}
+	return out
+}
+
 func isCrateMetaFile(rel string) bool {
 	switch rel {
-	case "Cargo.toml", "Cargo.lock", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml":
+	case "Cargo.toml", "Cargo.lock", ".cargo/config.toml", ".cargo/config", "rust-toolchain", "rust-toolchain.toml":
 		return true
-	default:
-		return false
 	}
+	base := path.Base(rel)
+	return base == "Cargo.toml" || base == "Cargo.lock" ||
+		strings.HasSuffix(rel, "/.cargo/config.toml") || strings.HasSuffix(rel, "/.cargo/config") ||
+		base == "rust-toolchain" || base == "rust-toolchain.toml"
 }
 
 func loadCrateFromGit(ctx context.Context, repoRoot, treeRef, relDir string) (loadedCrate, error) {
@@ -787,6 +968,7 @@ func loadCrateFromGit(ctx context.Context, repoRoot, treeRef, relDir string) (lo
 		crate.parsed = append(crate.parsed, parsed)
 	}
 	sort.Slice(crate.files, func(i, j int) bool { return crate.files[i].relPath < crate.files[j].relPath })
+	sort.Slice(crate.metaFiles, func(i, j int) bool { return crate.metaFiles[i].relPath < crate.metaFiles[j].relPath })
 	sort.Slice(crate.parsed, func(i, j int) bool { return crate.parsed[i].RelPath < crate.parsed[j].RelPath })
 	return crate, nil
 }
@@ -823,6 +1005,7 @@ func loadCrateFromDir(projectDir string) (loadedCrate, error) {
 		return loadedCrate{}, walkErr
 	}
 	sort.Slice(crate.files, func(i, j int) bool { return crate.files[i].relPath < crate.files[j].relPath })
+	sort.Slice(crate.metaFiles, func(i, j int) bool { return crate.metaFiles[i].relPath < crate.metaFiles[j].relPath })
 	sort.Slice(crate.parsed, func(i, j int) bool { return crate.parsed[i].RelPath < crate.parsed[j].RelPath })
 	return crate, nil
 }
@@ -1021,14 +1204,21 @@ func digestCrate(mode Mode, crate loadedCrate, entries, harnesses []string) stri
 		hashes[i] = fileHash{Path: f.relPath, Digest: f.digest}
 	}
 	sort.Slice(hashes, func(i, j int) bool { return hashes[i].Path < hashes[j].Path })
+	var metaHashes []fileHash
+	for _, m := range crate.metaFiles {
+		metaHashes = append(metaHashes, fileHash{Path: m.relPath, Digest: receipt.SHA256Digest(m.raw)})
+	}
+	sort.Slice(metaHashes, func(i, j int) bool { return metaHashes[i].Path < metaHashes[j].Path })
 	payload := struct {
 		Mode      Mode       `json:"mode"`
 		Files     []fileHash `json:"files"`
+		MetaFiles []fileHash `json:"meta_files,omitempty"`
 		Entries   []string   `json:"entries,omitempty"`
 		Harnesses []string   `json:"harnesses,omitempty"`
 	}{
 		Mode:      mode,
 		Files:     hashes,
+		MetaFiles: metaHashes,
 		Entries:   slices.Clone(entries),
 		Harnesses: slices.Clone(harnesses),
 	}
