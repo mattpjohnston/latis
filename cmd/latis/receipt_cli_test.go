@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/plan"
 	"github.com/mattpjohnston/latis/internal/policy"
 	"github.com/mattpjohnston/latis/internal/receipt"
 	"github.com/mattpjohnston/latis/internal/testutil"
@@ -649,6 +650,67 @@ func TestCLIReceiptSignatureAndMapping(t *testing.T) {
 	run(1, "verify", copyPath, "--public-key", public)
 	if strings.Contains(run(0, "map", "--receipt", copyPath, "--public-key", public, "--json"), `"satisfied"`) {
 		t.Fatal("tampered receipt satisfied a control")
+	}
+}
+
+func TestCLIReceiptMapReplayedTargets(t *testing.T) {
+	t.Parallel()
+	repo := t.TempDir()
+	git := initTestGitRepo(t, repo)
+	writeTestFile(t, repo, "nginx.conf", cliReceiptBadNginx)
+	writeTestFile(t, repo, "legacy/nginx.conf", cliReceiptGoodNginx)
+	git("add", ".")
+	git("commit", "-m", "add nginx configs")
+	git("checkout", "-b", "fix")
+	writeTestFile(t, repo, "nginx.conf", cliReceiptGoodNginx)
+	git("commit", "-am", "add rate limit")
+	git("checkout", "-b", "route")
+	writeTestFile(t, repo, "app/[id]/route.ts", "export const GET = () => new Response()\n")
+	git("add", ".")
+	git("commit", "-m", "add dynamic route")
+
+	for _, tc := range []struct {
+		head   string
+		target string
+		source model.EvidenceSource
+		exit   int
+		status receipt.ComplianceStatus
+	}{
+		{"route", "app/[id]/route.ts", model.EvidenceStatic, 0, receipt.CompliancePartial},
+		{"fix", "legacy/*", model.EvidenceStatic, 1, ""},
+		{"fix", "legacy/nginx.conf", model.EvidenceStatic, 0, receipt.ComplianceSatisfied},
+		{"fix", "nope", model.EvidenceWire, 0, receipt.CompliancePartial},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			dir := t.TempDir()
+			data, err := json.Marshal(plan.Plan{Pack: model.PackHardening, Steps: []plan.Step{{
+				ID:    "waf",
+				Files: []string{"nginx.conf", tc.target},
+				Rules: []model.RuleID{policy.RuleHardeningWAF},
+				Findings: []model.Finding{
+					{File: "nginx.conf", RuleID: policy.RuleHardeningWAF},
+					{File: tc.target, RuleID: policy.RuleHardeningWAF, EvidenceSource: tc.source},
+				},
+			}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			planPath := writeTestFile(t, dir, "plan.json", string(data))
+			path := filepath.Join(dir, "receipt.json")
+			step := runLatis(t, repo, "verify-step", ".", "--plan", planPath, "--base", "main", "--head", tc.head, "--no-exec", "--receipt", path)
+			assertExitCode(t, step, tc.exit)
+			if tc.exit != 0 {
+				if !strings.Contains(step.stdout, "target_integrity") {
+					t.Fatalf("expected target integrity failure: %s", step.stdout)
+				}
+				return
+			}
+			res := runLatis(t, repo, "receipt", "map", "--receipt", path, "--replay", "--framework", "soc2")
+			assertExitCode(t, res, 0)
+			if !strings.Contains(res.stdout, "Change accepted: true") || !strings.Contains(res.stdout, "| CC6.6 | "+string(tc.status)+" |") {
+				t.Fatalf("expected accepted replay with CC6.6 %s: %s", tc.status, res.stdout)
+			}
+		})
 	}
 }
 

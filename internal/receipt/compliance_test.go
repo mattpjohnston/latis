@@ -17,7 +17,9 @@ func resealComplianceReceipt(t *testing.T, in receipt.AcceptanceInput) receipt.V
 	if err := receipt.NormalizeAndSeal(in.Receipt); err != nil {
 		t.Fatal(err)
 	}
-	return receipt.EvaluateAcceptance(in)
+	result := receipt.EvaluateAcceptance(in)
+	result.TargetFilesBound = true
+	return result
 }
 
 func complianceControl(t *testing.T, report receipt.ComplianceReport, framework, id string) receipt.ComplianceControl {

@@ -2148,8 +2148,8 @@ func scanTreeAtEvalNow(ctx context.Context, repoRoot, headCommitSHA string, pol 
 }
 
 func validateStaticTarget(ctx context.Context, repoRoot, baseSHA, headCommitSHA, file string) error {
-	if !receipt.IsCanonicalTargetPath(file) {
-		return fmt.Errorf("target %q must be a canonical repository-relative path without glob characters", file)
+	if clean, err := receipt.ValidateConfinedRelPath(file); err != nil || clean != file {
+		return fmt.Errorf("target %q must be a canonical repository-relative path", file)
 	}
 	for _, ref := range []string{headCommitSHA, baseSHA} {
 		if mode, ok := gitTreeEntryMode(ctx, repoRoot, ref, file); ok && (mode == "100644" || mode == "100755") {

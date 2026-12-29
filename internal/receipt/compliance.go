@@ -216,7 +216,7 @@ func MapCompliance(r *Receipt, verify VerifyResult, audit *AuditControlInput, fr
 		evidence.TrustedProducer = verify.TrustedProducer
 		evidence.KeyID = verify.verifiedSignature.KeyID
 	}
-	coveredRules, activeRules := complianceRuleEvidence(r, audit, verify.Replay == ReplayMatched || verify.TargetFilesBound)
+	coveredRules, activeRules := complianceRuleEvidence(r, audit, verify.TargetFilesBound)
 	hasLiveProbe := report.ChangeAccepted && checkedComplianceProbe(r, verify.SkippedChecks)
 
 	for _, m := range complianceMappings {
