@@ -671,8 +671,12 @@ func (e *flowEngine) access(base *flowVal, key string) *flowVal {
 		return nil
 	case isHostComponent(key) && e.isURL(base):
 		return base.with(hazardAll, traitHost, traitExact|traitContainer|traitObject)
-	case base.has(traitRequest) && strings.EqualFold(key, "url"):
-		return base.with(hazardAll, traitURL, traitRequest)
+	case base.has(traitRequest):
+		out := base.with(hazardAll, 0, traitRequest)
+		if out.leak = ""; strings.EqualFold(key, "url") {
+			out.traits |= traitURL
+		}
+		return out
 	case base.has(traitContainer) && len(base.srcs) == 1:
 		v := e.source(base.srcs[0], key)
 		v.hazard = base.hazard
@@ -680,6 +684,33 @@ func (e *flowEngine) access(base *flowVal, key string) *flowVal {
 	default:
 		return base.with(hazardAll, 0, traitExact|traitResolved|traitRelative|traitObject)
 	}
+}
+
+// request builds the value of an unsent request. It carries the hazards of its URL and any credential
+// among its arguments. Fields of an options object, or of a request it copies, become its own.
+func (e *flowEngine) request(args []flowItem, at int) *flowVal {
+	url := flowItemArg(args, at, "url")
+	leak := ""
+	items := make([]flowItem, 0, len(args)+1)
+	for _, it := range args {
+		if l := it.val.leaked(); l != "" && leak != fullEnvironment {
+			leak = l
+		}
+		if it.name == "" && it.val != nil && it.val.items != nil {
+			items = spreadFlowItems(items, it.val)
+		} else {
+			items = addFlowItem(items, it.name, it.val)
+		}
+	}
+	key := "url"
+	if e.file.isGo {
+		key = "URL"
+	}
+	items = addFlowItem(items, key, url.with(hazardAll, traitURL, traitExact|traitContainer|traitRelative|traitRequest))
+	out := url.withItems(items)
+	out.traits |= traitRequest
+	out.leak = leak
+	return out
 }
 
 // isURL reports whether a host member of v is a component of the URL v holds, rather than a separate
@@ -812,10 +843,10 @@ func (e *flowEngine) result(n *flowNode, ref string, recv *flowVal, args []*flow
 		return nil // a response, not the request
 	}
 	if at, ok := flowRequests[ref]; ok {
-		items := flowItems(args)
-		out := flowItemArg(items, at, "url").withItems(items)
-		out.traits |= traitRequest
-		return out
+		return e.request(flowItems(args), at)
+	}
+	if recv.has(traitRequest) && (name == "WithContext" || name == "Clone" || lower == "clone" || lower == "copy" || lower == "prepare") {
+		return recv
 	}
 
 	var in *flowVal // union of arguments
@@ -946,8 +977,6 @@ func (e *flowEngine) methodResult(n *flowNode, recv, in *flowVal, args []*flowNo
 		return e.access(recv, args[0].literal())
 	case isHostComponent(name):
 		return e.access(recv, name)
-	case recv.has(traitRequest) && (name == "WithContext" || name == "Clone" || lower == "copy" || lower == "prepare"):
-		return recv
 	case len(args) == 0 && reFlowAccessor.MatchString(name), flowIdentity[lower]:
 		return recv.with(hazardAll, 0, 0)
 	case flowNormalizer[lower]:
@@ -1268,9 +1297,15 @@ func (e *flowEngine) checkRequest(n *flowNode, sink string, target *flowVal, ite
 	verb := strings.ToLower(n.kids[0].name)
 	hasBody := verb == "post" || verb == "put" || verb == "patch"
 	for i, it := range items {
-		if leak := requestLeak(it, tainted, i != 1 || !hasBody || strings.HasPrefix(sink, "got.")); leak != "" {
-			e.reportLeak(n.line, "an outbound request via "+sink, leak)
-			return
+		parts, options := []flowItem{it}, i != 1 || !hasBody || strings.HasPrefix(sink, "got.")
+		if it.val.has(traitRequest) && it.val.items != nil {
+			parts, options = it.val.items, false // its own fields, see request
+		}
+		for _, part := range parts {
+			if leak := requestLeak(part, tainted, options); leak != "" {
+				e.reportLeak(n.line, "an outbound request via "+sink, leak)
+				return
+			}
 		}
 	}
 }
@@ -1380,6 +1415,9 @@ func (h *flowHandler) label() string {
 // flowSinkFor classifies a canonical callee and the argument positions that reach the sink. Path
 // joins return no positions because they only matter when nothing later confines the result.
 func flowSinkFor(ref string) (model.RuleID, []int) {
+	if _, unsent := flowRequests[ref]; unsent {
+		return "", nil
+	}
 	dot := strings.LastIndex(ref, ".")
 	mod, fn := ref[:max(dot, 0)], ref[dot+1:]
 	switch mod {

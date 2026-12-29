@@ -71,25 +71,36 @@ type flowNode struct {
 }
 
 type flowParam struct {
-	target *flowNode
-	typ    string
+	target   *flowNode
+	typ      string
+	receiver bool // self or cls of a Python method, or a TypeScript this parameter
+}
+
+type originUndo struct {
+	name, origin string
+	had          bool
 }
 
 type flowFile struct {
-	root        *flowNode
-	imports     map[string]*flowVal
-	isGo        bool
-	isPython    bool
-	agentImport bool
-	hasHandler  bool
-	funcs       []*flowNode
-	registered  map[string]*flowNode // handler name to the marking registration
-	dispatched  map[string]*flowNode // callee given the decoded tool arguments, to its caller
-	origins     map[string]string    // variable name to the import its value was built from
-	rooted      map[string]bool      // struct fields that hold an *os.Root
-	exempt      map[int]string       // line to the reason in its exemption comment
-	current     *flowNode            // function being lowered
-	depth       int
+	root         *flowNode
+	imports      map[string]*flowVal
+	isGo         bool
+	isPython     bool
+	agentImport  bool
+	hasHandler   bool
+	funcs        []*flowNode
+	registered   map[string]*flowNode  // handler name to the marking registration
+	dispatched   map[string]*flowNode  // callee given the decoded tool arguments, to its caller
+	origins      map[string]string     // visible variable to the import its value was built from, "" when unknown
+	originLog    []originUndo          // writes to origins since the outermost function or class began
+	declared     map[string]originUndo // origins the current JS/TS block shadows
+	nested       int                   // functions and classes around the node being lowered
+	inClass      bool                  // lowering a Python class body, whose functions take a receiver
+	localImports []*flowNode           // bindings of imports made inside a function or class
+	rooted       map[string]bool       // struct fields that hold an *os.Root
+	exempt       map[int]string        // line to the reason in its exemption comment
+	current      *flowNode             // function being lowered
+	depth        int
 }
 
 var (
@@ -99,8 +110,7 @@ var (
 	reFlowServerName  = regexp.MustCompile("(?i)mcp|^(?:server|srv)$")
 	reFlowInjected    = regexp.MustCompile(`^[*&]?(?:(?:Optional|Annotated)\[)?(?:\w+\.)*\w*(?:Context|ContextWrapper|Session|Writer|Runtime|RunnableConfig|CallbackManager|CallbackManagerForToolRun|Callbacks|RequestHandlerExtra)\b|\bInjected[A-Z]`)
 	reFlowStringType  = regexp.MustCompile(`(?i)str|\bany\b|interface|rawmessage|byte`)
-	reFlowExempt      = regexp.MustCompile(`(?i)(?:^|[\s#/*])latis-exempt\s*:(.*)`)
-	flowReceivers     = flowSet("self cls this")
+	reFlowExempt      = regexp.MustCompile(`(?:^|[\s#/*])latis-exempt:(.*)`)
 	flowInjectedNames = flowSet("ctx context extra session runtime run_manager callbacks config")
 	flowPythonContext = flowSet("ctx run_manager callbacks")
 	flowScalarTypes   = flowSet("int float bool number boolean int32 int64 uint uint32 uint64 float64")
@@ -132,9 +142,56 @@ func (f *flowFile) finish(body *flowNode) *flowFile {
 
 func (f *flowFile) importRef(local, ref string) {
 	f.agentImport = f.agentImport || reFlowAgentModule.MatchString(ref)
-	if local != "" && local != "_" {
+	switch {
+	case local == "" || local == "_":
+	case f.nested > 0:
+		f.setOrigin(local, canonicalFlowRef(ref))
+		n := flowOf(flowAssign, 0, flowNamed(flowName, 0, local), flowOf(flowCall, 0, flowNamed(flowName, 0, "require"), flowNamed(flowStr, 0, ref)))
+		n.local = true
+		f.localImports = append(f.localImports, n)
+	default:
+		delete(f.origins, local)
 		f.imports[local] = &flowVal{ref: canonicalFlowRef(ref)}
 	}
+}
+
+func (f *flowFile) setOrigin(name, origin string) {
+	if f.nested > 0 {
+		old, had := f.origins[name]
+		f.originLog = append(f.originLog, originUndo{name, old, had})
+	}
+	f.origins[name] = origin
+}
+
+// enclose lowers a function or class body, whose bindings are not visible after it.
+func (f *flowFile) enclose(class bool, lower func() *flowNode) *flowNode {
+	mark, declared, inClass := len(f.originLog), f.declared, f.inClass
+	f.declared, f.inClass = nil, class
+	f.nested++
+	out := lower()
+	for i := len(f.originLog) - 1; i >= mark; i-- {
+		u := f.originLog[i]
+		if f.origins[u.name] = u.origin; !u.had {
+			delete(f.origins, u.name)
+		}
+	}
+	f.nested--
+	f.originLog, f.declared, f.inClass = f.originLog[:mark], declared, inClass
+	return out
+}
+
+// block lowers a JS/TS block, after which the names it declared mean what they did before.
+func (f *flowFile) block(lower func() *flowNode) *flowNode {
+	outer := f.declared
+	f.declared = map[string]originUndo{}
+	out := lower()
+	for name, u := range f.declared {
+		if f.setOrigin(name, u.origin); !u.had {
+			delete(f.origins, name)
+		}
+	}
+	f.declared = outer
+	return out
 }
 
 func flowOf(op flowOp, line int, kids ...*flowNode) *flowNode {
@@ -191,7 +248,12 @@ func (f *flowFile) function(line int, name string, params []flowParam, lowerBody
 	f.funcs = append(f.funcs, fn)
 	outer := f.current
 	f.current = fn
-	fn.body = lowerBody()
+	fn.body = f.enclose(false, func() *flowNode {
+		for _, p := range params {
+			f.noteOrigin(p.target, "", false)
+		}
+		return lowerBody()
+	})
 	f.current = outer
 	return fn
 }
@@ -246,15 +308,24 @@ func (f *flowFile) provenance(n *flowNode) string {
 	return ""
 }
 
-// noteOrigin remembers which import a variable was built from, as in server = FastMCP("notes").
-func (f *flowFile) noteOrigin(target, value *flowNode) {
-	if target == nil || target.op != flowName || value == nil {
+// noteOrigin remembers which import a variable was built from, as in server = FastMCP("notes"). A
+// local declaration only does so until its block ends.
+func (f *flowFile) noteOrigin(target *flowNode, origin string, local bool) {
+	if target == nil {
 		return
 	}
-	if origin := f.provenance(value); origin != "" {
-		f.origins[target.name] = origin
-	} else {
-		delete(f.origins, target.name)
+	switch target.op {
+	case flowName:
+		if _, seen := f.declared[target.name]; local && f.declared != nil && !seen {
+			old, had := f.origins[target.name]
+			f.declared[target.name] = originUndo{target.name, old, had}
+		}
+		f.setOrigin(target.name, origin)
+	case flowPattern, flowKeyword, flowSplat, flowPass:
+		for _, k := range target.kids {
+			f.noteOrigin(k, origin, local)
+		}
+	default:
 	}
 }
 
@@ -450,7 +521,7 @@ func (n *flowNode) terminates() bool {
 func (f *flowFile) injected(p flowParam, position int) bool {
 	name := strings.ToLower(strings.TrimLeft(p.target.name, "_"))
 	switch {
-	case flowReceivers[name] && position == 0, flowScalarTypes[p.typ], strings.HasPrefix(p.typ, "Literal["), reFlowInjected.MatchString(p.typ):
+	case p.receiver, flowScalarTypes[p.typ], strings.HasPrefix(p.typ, "Literal["), reFlowInjected.MatchString(p.typ):
 		return true
 	case !flowInjectedNames[name]:
 		return false

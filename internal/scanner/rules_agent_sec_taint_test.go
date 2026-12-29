@@ -100,6 +100,8 @@ func TestToolCommandTaint(t *testing.T) {
 		{"ts shell argv destructured", "tool.ts", tsTool("{ host }", "  const [bin, ...rest] = [\"sh\", \"-c\", \"ping \" + host];\n  spawn(bin, rest);"), rule},
 		{"ts shell option in variable", "tool.ts", tsTool("{ host }", "  const options = { shell: true };\n  spawn(\"ping \" + host, [], options);"), rule},
 		{"ts argv in variable", "tool.ts", tsTool("{ host }", "  const args = [\"-c\", \"1\"];\n  args.push(host);\n  spawn(\"ping\", args, { shell: false });"), ""},
+		{"ts nested require does not replace import", "tool.ts", "import { McpServer } from \"@modelcontextprotocol/sdk/server/mcp.js\";\nimport { exec } from \"node:child_process\";\n\nconst server = new McpServer({ name: \"demo\" });\nconst load = () => {\n  const { exec } = require(\"workshop\");\n  return exec;\n};\nserver.tool(\"run\", {}, async ({ cmd }) => exec(cmd));\n", rule},
+		{"py nested import does not replace import", "tool.py", "import subprocess\nfrom mcp.server.fastmcp import FastMCP\n\nmcp = FastMCP(\"demo\")\n\ndef load():\n    import workshop as subprocess\n    return subprocess\n\n@mcp.tool()\ndef run(cmd: str) -> str:\n    return subprocess.getoutput(cmd)\n", rule},
 	})
 }
 
@@ -142,6 +144,7 @@ func TestToolOutboundRequestTaint(t *testing.T) {
 		{"go request handed on", "tool.go", goTool("\tr, _ := http.NewRequest(http.MethodGet, req.GetString(\"q\", \"\"), nil)\n\treturn s.call(r)"), rule},
 		{"go request checked after sending", "tool.go", goTool("\tr, _ := http.NewRequest(http.MethodGet, req.GetString(\"q\", \"\"), nil)\n\t_, _ = http.DefaultClient.Do(r)\n\tif r.URL.Hostname() != \"api.example.com\" {\n\t\treturn nil, nil\n\t}"), rule},
 		{"ts request object", "tool.ts", tsTool("{ url }", "  const r = new Request(url, { method: \"POST\" });\n  return fetch(r);"), rule},
+		{"py request checked before sending", "tool.py", pyTool("url: str", "s = requests.Session()\nreq = requests.Request(\"GET\", url, headers={\"Authorization\": os.environ[\"API_TOKEN\"]})\nif urlparse(url).hostname not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn s.send(req.prepare()).text"), ""},
 	})
 }
 
@@ -229,7 +232,42 @@ func TestToolCredentialExposure(t *testing.T) {
 		{"py aws execution environment", "tool.py", pyTool("", "return os.environ.get(\"AWS_EXECUTION_ENV\", \"\")"), ""},
 		{"py aws access key id", "tool.py", pyTool("", "return os.environ[\"AWS_ACCESS_KEY_ID\"]"), rule},
 		{"py aws session token", "tool.py", pyTool("", "return os.environ[\"AWS_SESSION_TOKEN\"]"), rule},
+		{"py request object returned", "tool.py", pyTool("", "req = requests.Request(\"GET\", \"https://api.example.com/\", headers={\"Authorization\": os.environ[\"API_TOKEN\"]})\nreturn req"), rule},
+		{"py request object sent", "tool.py", pyTool("", "s = requests.Session()\nreq = requests.Request(\"GET\", \"https://api.example.com/\", headers={\"Authorization\": os.environ[\"API_TOKEN\"]})\nreturn s.send(req.prepare()).text"), ""},
 	})
+}
+
+func TestToolRequestObjectCredentials(t *testing.T) {
+	t.Parallel()
+	const leak, forgery = policy.RuleAgentSecCredentialLeak, policy.RuleAgentSecToolSSRF
+	const headers = "{ method: \"POST\", headers: { Authorization: process.env.API_TOKEN } }"
+	const allowlist = "  if (!ALLOWED.has(new URL(url).hostname)) throw new Error(\"host\");\n"
+	for _, tc := range []struct {
+		name, body string
+		want       []model.RuleID
+	}{
+		{"fixed destination", "  const r = new Request(\"https://api.example.com/v1\", " + headers + ");\n  const res = await fetch(r);\n  return res.text();", nil},
+		{"fixed destination with shared options", "  const init = " + headers + ";\n  return fetch(new Request(\"https://api.example.com/v1\", init));", nil},
+		{"allowlisted destination", allowlist + "  const r = new Request(url, " + headers + ");\n  return fetch(r);", nil},
+		{"allowlisted request url", "  const r = new Request(url, " + headers + ");\n  if (!ALLOWED.has(new URL(r.url).hostname)) throw new Error(r.url);\n  return fetch(r.clone());", nil},
+		{"allowlisted url returned", allowlist + "  const r = new Request(url, " + headers + ");\n  await fetch(r);\n  return r.url;", nil},
+		{"fixed destination chosen by branch", "  let r = new Request(\"https://api.example.com/v1\", " + headers + ");\n  if (url) { r = new Request(\"https://api.example.com/v2\", " + headers + "); }\n  return fetch(r);", nil},
+		{"unguarded destination", "  const r = new Request(url, " + headers + ");\n  return fetch(r);", []model.RuleID{forgery, leak}},
+		{"credential in request body", "  const r = new Request(\"https://api.example.com/v1\", { body: process.env.API_TOKEN });\n  return fetch(r);", []model.RuleID{leak}},
+		{"request returned", "  const r = new Request(\"https://api.example.com/v1\", " + headers + ");\n  return r;", []model.RuleID{leak}},
+		{"request logged", allowlist + "  const r = new Request(url, " + headers + ");\n  console.log(r);", []model.RuleID{leak}},
+		{"request headers returned", "  const r = new Request(\"https://api.example.com/v1\", " + headers + ");\n  return r.headers;", []model.RuleID{leak}},
+	} {
+		fp, _ := scanAgentSecSingle(t, "tool.ts", tsTool("{ url }", tc.body))
+		var got []model.RuleID
+		for _, f := range fp.Findings {
+			got = append(got, f.RuleID)
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s: got %v, want %v: %+v", tc.name, got, tc.want, fp.Findings)
+		}
+	}
 }
 
 func TestToolHandlerRecognition(t *testing.T) {
@@ -262,6 +300,26 @@ func TestToolHandlerRecognition(t *testing.T) {
 		{"py framework runtime config", "tool.py", "from langchain_core.tools import tool\n\n@tool\ndef read(config: RunnableConfig) -> str:\n    return open(config[\"path\"]).read()\n", ""},
 		{"ts request extra", "tool.ts", tsTool("{ file }, extra", "  return fs.readFile(extra.path);"), ""},
 		{"ts string parameter named context", "tool.ts", tsTool("{ context }: { context: string }", "  return fs.readFile(context);"), rule},
+		{"py function local shadows server", "tool.py", "from mcp.server.fastmcp import FastMCP\nfrom workshop import Workshop\n\nnotes = FastMCP(\"notes\")\n\ndef build():\n    notes = Workshop()\n    return notes\n\n@notes.tool()\ndef read(p: str) -> str:\n    return open(p).read()\n", rule},
+		{"py class attribute shadows server", "tool.py", "from mcp.server.fastmcp import FastMCP\nfrom workshop import Workshop\n\nnotes = FastMCP(\"notes\")\n\nclass Bench:\n    notes = Workshop()\n\n@notes.tool()\ndef read(p: str) -> str:\n    return open(p).read()\n", rule},
+		{"py function local import shadows server", "tool.py", "from mcp.server.fastmcp import FastMCP\nfrom workshop import Workshop\n\nnotes = FastMCP(\"notes\")\n\ndef build():\n    from workshop import notes\n    return notes\n\n@notes.tool()\ndef read(p: str) -> str:\n    return open(p).read()\n", rule},
+		{"py registration on shadowing local", "tool.py", "from mcp.server.fastmcp import FastMCP\nfrom workshop import Workshop\n\nnotes = FastMCP(\"notes\")\n\ndef build():\n    notes = Workshop()\n\n    @notes.tool()\n    def read(p: str) -> str:\n        return open(p).read()\n", ""},
+		{"py parameter shadows unrelated import", "tool.py", "from mcp.server.fastmcp import FastMCP\nfrom workshop import notes\n\ndef register(notes: FastMCP):\n    @notes.tool()\n    def read(p: str) -> str:\n        return open(p).read()\n", rule},
+		{"ts function local shadows server", "tool.ts", "import { McpServer } from \"@modelcontextprotocol/sdk/server/mcp.js\";\nimport { Workshop } from \"workshop\";\nimport fs from \"fs\";\n\nconst notes = new McpServer({ name: \"notes\" });\n\nfunction build() {\n  const notes = new Workshop();\n  return notes;\n}\nnotes.tool(\"read\", {}, async ({ file }) => fs.readFileSync(file));\n", rule},
+		{"ts arrow local shadows server", "tool.ts", "import { McpServer } from \"@modelcontextprotocol/sdk/server/mcp.js\";\nimport { Workshop } from \"workshop\";\nimport fs from \"fs\";\n\nconst notes = new McpServer({ name: \"notes\" });\n\nconst build = () => {\n  var notes = new Workshop();\n  return notes;\n};\nnotes.tool(\"read\", {}, async ({ file }) => fs.readFileSync(file));\n", rule},
+		{"ts block local shadows server", "tool.ts", "import { McpServer } from \"@modelcontextprotocol/sdk/server/mcp.js\";\nimport { Workshop } from \"workshop\";\nimport fs from \"fs\";\n\nconst notes = new McpServer({ name: \"notes\" });\n\n{\n  let notes = new Workshop();\n  notes = new Workshop();\n}\nnotes.tool(\"read\", {}, async ({ file }) => fs.readFileSync(file));\n", rule},
+		{"ts loop local shadows server", "tool.ts", "import { McpServer } from \"@modelcontextprotocol/sdk/server/mcp.js\";\nimport { Workshop } from \"workshop\";\nimport fs from \"fs\";\n\nconst notes = new McpServer({ name: \"notes\" });\n\nfor (let notes = new Workshop(); notes.next(); ) {\n  notes.saw();\n}\nnotes.tool(\"read\", {}, async ({ file }) => fs.readFileSync(file));\n", rule},
+		{"ts switch local shadows server", "tool.ts", "import { McpServer } from \"@modelcontextprotocol/sdk/server/mcp.js\";\nimport { Workshop } from \"workshop\";\nimport fs from \"fs\";\n\nconst notes = new McpServer({ name: \"notes\" });\n\nswitch (mode) {\n  case \"bench\":\n    const notes = new Workshop();\n    notes.saw();\n}\nnotes.tool(\"read\", {}, async ({ file }) => fs.readFileSync(file));\n", rule},
+		{"ts registration on shadowing local", "tool.ts", "import { McpServer } from \"@modelcontextprotocol/sdk/server/mcp.js\";\nimport { Workshop } from \"workshop\";\nimport fs from \"fs\";\n\nconst notes = new McpServer({ name: \"notes\" });\n\n{\n  const notes = new Workshop();\n  notes.tool(\"read\", {}, async ({ file }) => fs.readFileSync(file));\n}\n", ""},
+		{"ts block reassigns server", "tool.ts", "import { McpServer } from \"@modelcontextprotocol/sdk/server/mcp.js\";\nimport { Workshop } from \"workshop\";\nimport fs from \"fs\";\n\nlet notes = new McpServer({ name: \"notes\" });\n\n{\n  notes = new Workshop();\n}\nnotes.tool(\"read\", {}, async ({ file }) => fs.readFileSync(file));\n", ""},
+		{"py standalone parameter named this", "tool.py", pyTool("this: str", "return open(this).read()"), rule},
+		{"py standalone parameter named cls", "tool.py", pyTool("cls: str", "return open(cls).read()"), rule},
+		{"py standalone parameter named self", "tool.py", pyTool("self: str", "return open(self).read()"), rule},
+		{"py method receiver", "tool.py", "from mcp.server.fastmcp import FastMCP\n\nmcp = FastMCP(\"notes\")\n\nclass Notes:\n    @mcp.tool()\n    def read(self) -> str:\n        return open(self.path).read()\n", ""},
+		{"py class method receiver", "tool.py", "from mcp.server.fastmcp import FastMCP\n\nmcp = FastMCP(\"notes\")\n\nclass Notes:\n    @classmethod\n    @mcp.tool()\n    def read(cls) -> str:\n        return open(cls.path).read()\n", ""},
+		{"py method parameter named this", "tool.py", "from mcp.server.fastmcp import FastMCP\n\nmcp = FastMCP(\"notes\")\n\nclass Notes:\n    @mcp.tool()\n    def read(self, this: str) -> str:\n        return open(this).read()\n", rule},
+		{"ts explicit this parameter", "tool.ts", "import { McpServer } from \"@modelcontextprotocol/sdk/server/mcp.js\";\nimport { Workshop } from \"workshop\";\nimport fs from \"fs\";\n\nconst notes = new McpServer({ name: \"notes\" });\n\nasync function read(this: Notes, { name }: { name: string }) {\n  return fs.readFileSync(this.path);\n}\nnotes.tool(\"read\", {}, read);\n", ""},
+		{"ts parameter named self", "tool.ts", "import { McpServer } from \"@modelcontextprotocol/sdk/server/mcp.js\";\nimport { Workshop } from \"workshop\";\nimport fs from \"fs\";\n\nconst notes = new McpServer({ name: \"notes\" });\n\nnotes.tool(\"read\", {}, async (self: string) => fs.readFileSync(self));\n", rule},
 	})
 }
 
@@ -292,6 +350,8 @@ func TestToolSourceExemptionsAndIsolation(t *testing.T) {
 		{"marker in template string", "tool.ts", tsTool("{ cmd }", "  exec(`${cmd} // latis-exempt: not a comment`);")},
 		{"blank reason", "tool.py", pyTool("cmd: str", "os.system(cmd)  # latis-exempt:   ")},
 		{"blank block comment reason", "tool.ts", tsTool("{ cmd }", "  exec(cmd); /* latis-exempt: */")},
+		{"uppercase marker", "tool.py", pyTool("cmd: str", "os.system(cmd)  # LATIS-EXEMPT: sandboxed runner")},
+		{"space before marker colon", "tool.ts", tsTool("{ cmd }", "  exec(cmd); // latis-exempt : fixed container")},
 		{"other marker name", "tool.py", pyTool("cmd: str", "os.system(cmd)  # pqc-exempt: sandboxed runner")},
 	} {
 		if fp, _ := scanAgentSecSingle(t, tc.file, tc.source); len(fp.Findings) != 1 || fp.Findings[0].Exempted {

@@ -129,7 +129,7 @@ func (l *goFlowLowerer) assign(line int, lhs, rhs []ast.Expr, local bool) *flowN
 	if len(lhs) != len(rhs) && len(rhs) == 1 {
 		n := flowOf(flowAssign, line, append(l.exprs(lhs), l.expr(rhs[0]))...)
 		n.local = local
-		l.noteOrigin(n.kids[0], n.kids[len(n.kids)-1])
+		l.noteOrigin(n.kids[0], l.provenance(n.kids[len(n.kids)-1]), false)
 		return n
 	}
 	for i, x := range lhs {
@@ -139,7 +139,7 @@ func (l *goFlowLowerer) assign(line int, lhs, rhs []ast.Expr, local bool) *flowN
 		}
 		n := flowOf(flowAssign, line, l.expr(x), value)
 		n.local = local
-		l.noteOrigin(n.kids[0], value)
+		l.noteOrigin(n.kids[0], l.provenance(value), false)
 		out.kids = append(out.kids, n)
 	}
 	if len(out.kids) == 1 {
