@@ -949,7 +949,7 @@ func verifyNextHint(res *VerifyResult) string {
 		}
 		return "re-run with --allow-exec in an authorized environment to replay skipped environmental checks"
 	case ReplayNotPerformed:
-		if res.GitBinding == GitBindingInvalid {
+		if res.GitBinding == GitBindingInvalid || res.TrustedProducer == ProducerVerified {
 			return ""
 		}
 		return "re-run with --repo <dir> --replay --require-verified to independently verify this receipt"

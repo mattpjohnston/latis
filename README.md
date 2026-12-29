@@ -127,7 +127,9 @@ latis receipt map --receipt signed.json --public-key "$HOME/.latis/producer.pem"
 
 Omit `--out` to sign in place. On the verifier, supply an independently trusted public PEM file or directory of `.pem` files. A verified producer can replace replay for an otherwise acceptable, Git-bound change. An untrusted or invalid signature and a replay mismatch each fail verification. Use `--require-signature` to reject unsigned receipts too.
 
-`receipt map` evaluates the change in `--repo` (default `.`) and supports passive `--replay` and optional `--audit-state <file>`. Omit `--framework` to include `cnsa-2.0`, `nist-ir-8547`, `soc2`, `iso-27001`, `dora`, and `eu-cra`. A successful report can contain unsatisfied checks. Rule-based checks need verified file and rule pairs from a plan step because selecting `--rules` alone can leave warnings unresolved. Each status describes technical evidence within the evaluated change. It cannot certify an organization or product.
+`receipt map` evaluates the change in `--repo` (default `.`) and supports passive `--replay` and optional `--audit-state <file>`. Pass the same `--required-manifest <path>` to `receipt map` and `receipt verify` to enforce the same checks. Both text and JSON reports list skipped checks even when the manifest allows them.
+
+Omit `--framework` to include `cnsa-2.0`, `nist-ir-8547`, `soc2`, `iso-27001`, `dora`, and `eu-cra`. A successful report can contain unsatisfied checks. Rule-based checks need verified file and rule pairs from a plan step because selecting `--rules` alone can leave warnings unresolved. Each status describes technical evidence within the evaluated change. It cannot certify an organization or product.
 
 ### Passive verification over MCP
 

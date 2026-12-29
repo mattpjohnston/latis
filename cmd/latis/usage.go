@@ -59,7 +59,7 @@ var (
 		{"latis receipt keygen [flags]", "Generate an Ed25519 key pair"},
 		{"latis receipt sign [flags]", "Sign an intact receipt"},
 		{"latis receipt verify <path> [flags]", "Check integrity, signature, git binding, drift, and replay"},
-		{"latis receipt map [flags]", "Map verified evidence to framework controls"},
+		{"latis receipt map [flags]", "Map evidence to framework controls with optional --required-manifest <path>"},
 	}
 )
 
