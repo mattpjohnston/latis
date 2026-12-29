@@ -80,6 +80,7 @@ const (
 // VerifyResult aggregates all receipt verification dimensions and the final acceptance decision.
 type VerifyResult struct {
 	Receipt           *Receipt              `json:"-"`
+	TargetFilesBound  bool                  `json:"-"`
 	ReceiptID         string                `json:"receipt_id"`
 	ProvenanceClass   model.ProvenanceClass `json:"provenance_class"`
 	Verdict           model.VerifyVerdict   `json:"verdict"`

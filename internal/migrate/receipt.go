@@ -1432,5 +1432,12 @@ func VerifyReceipt(ctx context.Context, opts ReceiptVerifyOptions) (*receipt.Ver
 		FreshnessWarning:           freshnessWarning,
 		Reasons:                    reasons,
 	})
+	// A trusted signature can replace replay, but cannot establish that a
+	// target used for rule coverage exists in the bound commits.
+	if res.ChangeAccepted && res.Replay != receipt.ReplayMatched && len(r.StepFindings) > 0 {
+		res.TargetFilesBound = !slices.ContainsFunc(r.TargetFiles, func(file string) bool {
+			return validateStaticTarget(ctx, opts.RepoRoot, r.BaseSHA, r.HeadCommitSHA, file) != nil
+		})
+	}
 	return &res, nil
 }

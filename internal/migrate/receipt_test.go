@@ -350,20 +350,31 @@ func TestReceiptTamperGitBindingProvenanceAndFailedReplay(t *testing.T) {
 func TestSignedReceiptAcceptance(t *testing.T) {
 	t.Parallel()
 
-	repo := initGitRepo(t, map[string]string{"nginx.conf": receiptBadNginx})
+	repo := initGitRepo(t, map[string]string{
+		"nginx.conf":        receiptBadNginx,
+		"legacy/nginx.conf": receiptGoodNginx,
+		"legacy/Dockerfile": "FROM node:24\n",
+	})
+	if err := os.Symlink("nginx.conf", filepath.Join(repo, "link")); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, repo, "add", "link")
+	mustGit(t, repo, "commit", "-m", "add symlink")
 	commitFile(t, repo, "fix-waf", "nginx.conf", receiptGoodNginx, "add nginx rate limit")
 	dir := t.TempDir()
 	receiptPath := filepath.Join(dir, "receipt.json")
-	if _, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+	pol := hardeningPolicy(t, model.PackHardening)
+	rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
 		RepoRoot:    repo,
-		Policy:      hardeningPolicy(t, model.PackHardening),
+		Policy:      pol,
 		BaseRef:     "main",
 		HeadRef:     "fix-waf",
 		Targets:     []string{"nginx.conf"},
 		Rules:       []model.RuleID{policy.RuleHardeningWAF},
 		NoExec:      true,
 		ReceiptPath: receiptPath,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	privatePEM, publicPEM, _, err := receipt.GenerateKeyPair()
@@ -377,6 +388,63 @@ func TestSignedReceiptAcceptance(t *testing.T) {
 	publicKeyPath := filepath.Join(dir, "producer.pem")
 	if err := os.WriteFile(publicKeyPath, publicPEM, 0o644); err != nil {
 		t.Fatal(err)
+	}
+
+	for _, path := range []string{"legacy/nginx.conf", "./legacy/Dockerfile", "legacy/*", "nope", "legacy", "link", ":(top)nginx.conf"} {
+		t.Run("target_"+path, func(t *testing.T) {
+			// Rebuild the step digest with a producer's claim that both targets passed.
+			claim := *rep
+			claim.EffectiveTargets = []string{"nginx.conf", path}
+			claim.StepFindings = []receipt.FindingRef{
+				{File: "nginx.conf", RuleID: policy.RuleHardeningWAF},
+				{File: path, RuleID: policy.RuleHardeningWAF},
+			}
+			r, err := migrate.BuildReceiptFromVerifyStep(&claim, pol, "test", time.Time{}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if signErr := receipt.SignReceipt(r, privateKey); signErr != nil {
+				t.Fatal(signErr)
+			}
+			opts := migrate.ReceiptVerifyOptions{
+				RepoRoot:      repo,
+				ReceiptPath:   filepath.Join(t.TempDir(), "signed.json"),
+				PublicKeyPath: publicKeyPath,
+			}
+			if writeErr := migrate.WriteReceiptAtomic(opts.ReceiptPath, r); writeErr != nil {
+				t.Fatal(writeErr)
+			}
+			res, err := migrate.VerifyReceipt(t.Context(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			report, err := receipt.MapCompliance(r, *res, nil, "soc2")
+			if err != nil {
+				t.Fatal(err)
+			}
+			valid := path == "legacy/nginx.conf"
+			want := receipt.CompliancePartial
+			if valid {
+				want = receipt.ComplianceSatisfied
+			}
+			if !report.ChangeAccepted || !slices.ContainsFunc(report.Controls, func(c receipt.ComplianceControl) bool {
+				return c.ID == "CC6.6" && c.Status == want
+			}) {
+				t.Errorf("signed target %q: accepted=%t, want CC6.6 %s", path, report.ChangeAccepted, want)
+			}
+			opts.Replay = true
+			res, err = migrate.VerifyReceipt(t.Context(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if valid {
+				if !res.ChangeAccepted || res.Replay != receipt.ReplayMatched {
+					t.Errorf("valid target %q rejected: %v", path, res.Reasons)
+				}
+			} else if res.ChangeAccepted || res.Replay != receipt.ReplayMismatch || !strings.Contains(strings.Join(res.Reasons, " "), "target-findings") {
+				t.Errorf("replay of %q: accepted=%t, replay=%s, reasons=%v", path, res.ChangeAccepted, res.Replay, res.Reasons)
+			}
+		})
 	}
 
 	for _, tc := range []struct {

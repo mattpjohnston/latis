@@ -216,7 +216,7 @@ func MapCompliance(r *Receipt, verify VerifyResult, audit *AuditControlInput, fr
 		evidence.TrustedProducer = verify.TrustedProducer
 		evidence.KeyID = verify.verifiedSignature.KeyID
 	}
-	coveredRules, activeRules := complianceRuleEvidence(r, audit)
+	coveredRules, activeRules := complianceRuleEvidence(r, audit, verify.Replay == ReplayMatched || verify.TargetFilesBound)
 	hasLiveProbe := report.ChangeAccepted && checkedComplianceProbe(r, verify.SkippedChecks)
 
 	for _, m := range complianceMappings {
@@ -257,17 +257,18 @@ func complianceSignatureMatches(sig *SignatureEntry, verify VerifyResult) bool {
 		*sig == verify.verifiedSignature
 }
 
-func complianceRuleEvidence(r *Receipt, audit *AuditControlInput) (covered, active map[model.RuleID]bool) {
+func complianceRuleEvidence(r *Receipt, audit *AuditControlInput, targetsBound bool) (covered, active map[model.RuleID]bool) {
 	covered, active = make(map[model.RuleID]bool), make(map[model.RuleID]bool)
 	if r == nil {
 		return covered, active
 	}
 
 	// Rule-only target checks filter out warnings. Only explicit file/rule
-	// pairs are checked for remaining warnings as well as errors.
+	// pairs are checked for remaining warnings as well as errors. Exact
+	// membership below requires every target to match a canonical path.
 	filesByRule := make(map[model.RuleID]map[string]bool)
 	for _, f := range r.StepFindings {
-		if f.File == "" {
+		if !targetsBound || !IsCanonicalTargetPath(f.File) {
 			continue
 		}
 		if filesByRule[f.RuleID] == nil {

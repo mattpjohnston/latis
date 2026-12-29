@@ -281,10 +281,12 @@ func TestMapComplianceRequiresMatchingPolicyAndLiveEvidence(t *testing.T) {
 	}
 }
 
-func TestMapComplianceBindsVerifiedSignature(t *testing.T) {
-	t.Parallel()
-	in := makePassingAcceptanceInput(t)
+func signedComplianceResult(t *testing.T, in receipt.AcceptanceInput) receipt.VerifyResult {
+	t.Helper()
 	r := in.Receipt
+	if err := receipt.NormalizeAndSeal(r); err != nil {
+		t.Fatal(err)
+	}
 	pub, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -294,7 +296,42 @@ func TestMapComplianceBindsVerifiedSignature(t *testing.T) {
 	}
 	in.TrustedProducer, _ = receipt.VerifySignature(r, map[string]ed25519.PublicKey{receipt.SHA256Digest(pub): pub})
 	in.Replay = receipt.ReplayNotPerformed
-	result := receipt.EvaluateAcceptance(in)
+	in.DeterministicReplayMatched = false
+	return receipt.EvaluateAcceptance(in)
+}
+
+func TestMapComplianceRequiresCanonicalGitTargets(t *testing.T) {
+	t.Parallel()
+	for _, path := range []string{"./legacy/Dockerfile", "legacy/*", "legacy/?", "legacy/[ab]", "nope"} {
+		t.Run(path, func(t *testing.T) {
+			in := tlsStepEvidence(t)
+			r := in.Receipt
+			r.TargetFiles = []string{"cmd/app.go", path}
+			for i := range r.StepFindings {
+				if r.StepFindings[i].File == "tls/server.go" {
+					r.StepFindings[i].File = path
+				}
+			}
+			result := signedComplianceResult(t, in)
+			// Even a positive Git lookup cannot make an alias or glob canonical.
+			result.TargetFilesBound = path != "nope"
+			report, err := receipt.MapCompliance(r, result, nil, "nist-ir-8547")
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := complianceControl(t, report, "nist-ir-8547", "key-establishment")
+			if !report.ChangeAccepted || c.Status != receipt.CompliancePartial {
+				t.Fatalf("target %q: accepted=%t, status=%s", path, report.ChangeAccepted, c.Status)
+			}
+		})
+	}
+}
+
+func TestMapComplianceBindsVerifiedSignature(t *testing.T) {
+	t.Parallel()
+	in := makePassingAcceptanceInput(t)
+	r := in.Receipt
+	result := signedComplianceResult(t, in)
 
 	report, err := receipt.MapCompliance(r, result, nil, "soc2")
 	if err != nil {
