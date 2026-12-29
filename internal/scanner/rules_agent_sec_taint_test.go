@@ -3,6 +3,7 @@ package scanner
 import (
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -131,6 +132,27 @@ func TestToolOutboundRequestTaint(t *testing.T) {
 		{"py netloc before port or hostname", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nhost = (parsed.netloc if parsed.port else parsed.hostname).split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
 		{"py url rebuilt from checked netloc before port", "tool.py", pyTool("url: str", "host = urlparse(url).netloc.split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(f\"https://{host}/status\").text"), ""},
 		{"py netloc without userinfo before port", "tool.py", pyTool("url: str", "if urlparse(url).netloc.split(\"@\")[-1].split(\":\")[0] not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc before keyword port separator", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = parsed.netloc.split(sep=\":\", maxsplit=1)[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc before default port", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority.split(\":443\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc cut at slash before port", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = parsed.netloc.split(\"/\")[0].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc userinfo before port", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = parsed.netloc.split(\"@\")[0].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc userinfo", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority.split(\"@\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc middle piece", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority.split(\"@\")[1].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc after first at sign", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority.split(\"@\", 1)[-1].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc partitioned at first at sign", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority.partition(\"@\")[2].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc before last at sign", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority.rpartition(\"@\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc sliced from at sign", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority[authority.find(\"@\"):].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc sliced after first at sign", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority[authority.find(\"@\") + 1:].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc sliced up to at sign", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority[:authority.find(\"@\")]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc sliced up to port", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority[:authority.find(\":\")]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc sliced after at sign of other text", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority[url.rfind(\"@\") + 1:].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc after last at sign", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority.rsplit(\"@\", 1)[-1].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc second piece after last at sign", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority.rsplit(\"@\", maxsplit=1)[1].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc keyword at sign separator", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority.split(sep=\"@\")[-1].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc partitioned at last at sign", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority.rpartition(\"@\")[2].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc unpacked at last at sign", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\n_, _, address = authority.rpartition(\"@\")\nhost = address.partition(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc sliced after last at sign", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority[authority.rfind(\"@\") + 1:].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc attribute sliced after last at sign", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = parsed.netloc[parsed.netloc.rindex('@')+1:].lower().split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
 		{"py hostname without www", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nhost = parsed.hostname.removeprefix(\"www.\")\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
 		{"py hostname with www replaced", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nif parsed.hostname.lower().replace(\"www.\", \"\") not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
 		{"py scheme allowlist only", "tool.py", pyTool("url: str", "if urlparse(url).scheme not in (\"http\", \"https\"):\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
@@ -393,6 +415,19 @@ func TestToolHandlersAfterConditionalReassignment(t *testing.T) {
 		{"catch", "try { bench.start(); } catch (err) { notes = new Workshop(); }\n" + jsRead, rule},
 		{"inside function", "function register() {\n  if (bench) { notes = new Workshop(); }\n  " + jsRead + "}\n", rule},
 		{"after block in branch", "if (bench) { { let notes = new Workshop(); notes.saw(); } notes = new Workshop(); }\n" + jsRead, rule},
+		{"exhaustive if with one kept", "if (bench) { notes = new Workshop(); } else if (saw) { saw.start(); } else { notes = new Workshop(); }\n" + jsRead, rule},
+		{"else if without else", "if (bench) { notes = new Workshop(); } else if (saw) { notes = new Workshop(); }\n" + jsRead, rule},
+		{"else if condition", "if (bench) { bench.start(); } else if ((notes = new Workshop())) { saw.start(); }\n" + jsRead, rule},
+		{"switch with early break", "switch (bench) { case 1: if (saw) break; notes = new Workshop(); break; default: notes = new Workshop(); }\n" + jsRead, rule},
+		{"switch falling through", "switch (bench) { case 1: notes = new Workshop(); case 2: " + jsRead + "}\n", rule},
+		{"rethrowing one of two paths", "try { notes = new Workshop(); } catch (err) { if (bench) throw err; }\n" + jsRead, rule},
+		{"exhaustive if", "if (bench) { notes = new Workshop(); } else { notes = new Workshop(); }\n" + jsRead, ""},
+		{"exhaustive else if", "if (bench) notes = new Workshop(); else if (saw) notes = new Workshop(); else notes = new Workshop();\n" + jsRead, ""},
+		{"kept only where control leaves", "function register() {\n  if (bench) { notes = new Workshop(); } else { return; }\n  " + jsRead + "}\n", ""},
+		{"exhaustive switch", "switch (bench) { case 1: case 2: notes = new Workshop(); break; default: notes = new Workshop(); }\n" + jsRead, ""},
+		{"try with unrelated finally", "try { notes = new Workshop(); } finally { bench.stop(); }\n" + jsRead, ""},
+		{"try with rethrowing catch", "try { notes = new Workshop(); } catch (err) { throw err; }\n" + jsRead, ""},
+		{"try and catch", "try { notes = new Workshop(); } catch (err) { notes = new Workshop(); }\n" + jsRead, ""},
 		{"handler in reassigning branch", "if (bench) { notes = new Workshop(); " + jsRead + "}\n", ""},
 		{"unconditional", "notes = new Workshop();\n" + jsRead, ""},
 		{"unconditional after if", "if (bench) { notes = new Workshop(); }\nnotes = new Workshop();\n" + jsRead, ""},
@@ -406,6 +441,7 @@ func TestToolHandlersAfterConditionalReassignment(t *testing.T) {
 		}
 	}
 	const pyRead = "\n@notes.tool()\ndef read(p: str) -> str:\n    return open(p).read()\n"
+	const pyRegister = "    @notes.tool()\n    def read(p: str) -> str:\n        return open(p).read()\n"
 	for _, tc := range []struct {
 		name, body string
 		want       model.RuleID
@@ -417,6 +453,14 @@ func TestToolHandlersAfterConditionalReassignment(t *testing.T) {
 		{"try", "try:\n    notes = Workshop()\nexcept OSError:\n    pass\n" + pyRead, rule},
 		{"except", "try:\n    bench()\nexcept OSError:\n    notes = Workshop()\n" + pyRead, rule},
 		{"try else", "try:\n    bench()\nexcept OSError:\n    pass\nelse:\n    notes = Workshop()\n" + pyRead, rule},
+		{"elif without else", "if bench:\n    notes = Workshop()\nelif saw:\n    notes = Workshop()\n" + pyRead, rule},
+		{"handler in except", "try:\n    notes = Workshop()\nexcept OSError:\n" + pyRegister + "    raise\n", rule},
+		{"after try else", "try:\n    notes = Workshop()\nexcept OSError:\n    pass\nelse:\n    bench()\n" + pyRead, rule},
+		{"exhaustive if", "if bench:\n    notes = Workshop()\nelse:\n    notes = Workshop()\n" + pyRead, ""},
+		{"exhaustive elif", "if bench:\n    notes = Workshop()\nelif saw:\n    notes = Workshop()\nelse:\n    raise ValueError(bench)\n" + pyRead, ""},
+		{"exhaustive match", "match bench:\n    case 1:\n        notes = Workshop()\n    case _:\n        notes = Workshop()\n" + pyRead, ""},
+		{"try with unrelated finally", "try:\n    notes = Workshop()\nfinally:\n    bench()\n" + pyRead, ""},
+		{"handler in try else", "try:\n    notes = Workshop()\nexcept OSError:\n    pass\nelse:\n" + pyRegister, ""},
 		{"import fallback", "try:\n    import agents as notes\nexcept ImportError:\n    import workshop as notes\n" + pyRead, rule},
 		{"unconditional", "notes = Workshop()\n" + pyRead, ""},
 		{"unconditional after if", "if bench:\n    notes = Workshop()\nnotes = Workshop()\n" + pyRead, ""},
@@ -558,19 +602,32 @@ func TestToolSourceScanScalesLinearly(t *testing.T) {
 	nested := func(open, inner, end string) func(n int) string {
 		return func(n int) string { return tsTool("{ a }", strings.Repeat(open, n)+inner+strings.Repeat(end, n)) }
 	}
+	numbered := func(arm, end string) func(n int) string {
+		return func(n int) string {
+			var chain strings.Builder
+			for i := range n {
+				chain.WriteString(strings.ReplaceAll(arm, "#", strconv.Itoa(i)))
+			}
+			return tsTool("{ a }", chain.String()+"{ a = 1; }"+strings.Repeat(end, n))
+		}
+	}
 	for _, shape := range []struct {
 		name  string
 		size  int // the 8x input must nest less than maxFlowDepth, beyond which lowering stops
 		build func(n int) string
+		lower bool // measure lowering only: evaluation joins variables that outlive the chain at every level
 	}{
-		{"statements", 250, nested("let x = a + \"b\"; if (x) { x = a; }", "", "")},
-		{"concatenation", 200, nested("", "return a", " + a")},
+		{"statements", 250, nested("let x = a + \"b\"; if (x) { x = a; }", "", ""), false},
+		{"concatenation", 200, nested("", "return a", " + a"), false},
 		{"boolean chain", 200, func(n int) string {
 			return tsTool("{ a }", "if (a"+strings.Repeat(" || a.startsWith(\"/\")", n)+") { return 1; }")
-		}},
-		{"nested objects", 50, nested("({ k: ", "a", " })")},
-		{"else-if chain", 100, nested("if (a) { a = a.b; } else ", "{ a = 1; }", "")},
-		{"reassigned servers", 250, nested("if (a) { server = new Workshop(); } else { server = a; }", "", "")},
+		}, false},
+		{"nested objects", 50, nested("({ k: ", "a", " })"), false},
+		{"else-if chain", 100, nested("if (a) { a = a.b; } else ", "{ a = 1; }", ""), false},
+		{"else-if chain of distinct constants", 100, numbered("if (a) { const v# = a.b; let w# = v#; } else ", ""), false},
+		{"else-if chain of distinct variables", 100, numbered("if (a) { v# = a.b; } else ", ""), true},
+		{"nested ifs of distinct constants", 100, numbered("if (a) { const v# = a.b; ", "}"), false},
+		{"reassigned servers", 250, nested("if (a) { server = new Workshop(); } else { server = a; }", "", ""), false},
 	} {
 		scan := func(n int) (steps int, elapsed time.Duration) {
 			src := []byte(shape.build(n))
@@ -580,7 +637,9 @@ func TestToolSourceScanScalesLinearly(t *testing.T) {
 				t.Fatalf("%s: lowering failed", shape.name)
 			}
 			e := &flowEngine{em: &agentSecEmitter{fp: &model.FilePosture{}, relPath: "x.ts"}, file: file, env: file.imports, interned: map[flowSourceKey]int{}, seen: map[string]int{}}
-			e.eval(file.root)
+			if !shape.lower {
+				e.eval(file.root)
+			}
 			return file.steps, time.Since(start)
 		}
 		small, smallTime := scan(shape.size)

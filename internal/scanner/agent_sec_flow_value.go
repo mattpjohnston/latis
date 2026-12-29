@@ -141,14 +141,18 @@ func (v *flowVal) field(name string) (*flowVal, bool) {
 	return fieldOf(v.items, name)
 }
 
-// element returns the i-th list element when the list contents are known.
+// element returns the i-th list element when the list contents are known. A negative index counts from
+// the end.
 func (v *flowVal) element(index string) (*flowVal, bool) {
 	i, err := strconv.Atoi(index)
-	if err != nil || i < 0 || v == nil || v.items == nil {
+	if err != nil || v == nil || v.items == nil {
 		return nil, false
 	}
 	positional := positionalFlowItems(v.items)
-	if i >= len(positional) {
+	if i < 0 {
+		i += len(positional)
+	}
+	if i < 0 || i >= len(positional) {
 		return nil, false
 	}
 	return positional[i], true

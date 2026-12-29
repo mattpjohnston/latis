@@ -136,6 +136,7 @@ var (
 	flowNormalizer = flowSet("abs abspath realpath normpath normalize clean evalsymlinks resolve join")
 	flowLeakMethod = flowSet("copy items values tostring strip trim encode decode replace join format")
 	flowURLParsers = flowSet("url urlparse urlsplit parserequesturi")
+	flowCutMethod  = flowSet("split rsplit partition rpartition")
 	flowPathMethod = flowSet("open read_text read_bytes write_text write_bytes unlink iterdir mkdir rmdir touch")
 	// flowClients maps constructors to the canonical name whose methods act on the result.
 	flowClients = map[string]string{
@@ -372,6 +373,11 @@ func (e *flowEngine) evalNode(n *flowNode) *flowVal {
 		return e.eval(n.kids[0])
 	case flowSlice:
 		v := e.eval(n.kids[0])
+		if v.has(traitUserinfo) && n.name == ":" {
+			return e.netlocText(v)
+		} else if v.has(traitUserinfo) && n.name == "@" {
+			return v.with(hazardAll, 0, traitUserinfo)
+		}
 		if from, err := strconv.Atoi(n.name); err == nil && v != nil && v.items != nil {
 			return v.tail(from)
 		}
@@ -985,22 +991,71 @@ func (e *flowEngine) methodResult(n *flowNode, recv, in *flowVal, args []*flowNo
 		return e.access(recv, name)
 	case len(args) == 0 && reFlowAccessor.MatchString(name), flowIdentity[lower]:
 		return recv.with(hazardAll, 0, 0)
-	case recv.has(traitUserinfo) && (strings.HasSuffix(lower, "split") || strings.HasSuffix(lower, "partition")):
-		if len(args) == 0 || args[0].literal() != ":" {
-			return recv.with(hazardAll, 0, traitUserinfo)
-		}
-		// In http://api.example.com:x@evil.com/ the text before the colon is a user name, so checking
-		// it vouches for that text and not for the URL.
-		var out *flowVal
-		for _, s := range recv.srcs {
-			out = joinFlowVals(out, e.source(s, "netloc"))
-		}
-		return out.with(recv.hazard, traitHost, traitExact|traitContainer)
+	case recv.has(traitUserinfo) && flowCutMethod[lower]:
+		return e.cutNetloc(lower, recv, args)
 	case flowNormalizer[lower]:
 		return joinFlowVals(recv, in).with(hazardAll, traitResolved, traitExact)
 	default:
 		return joinFlowVals(recv, in).with(hazardAll, 0, traitExact|traitContainer|traitResolved|traitRelative|traitRequest)
 	}
+}
+
+// netlocText is part of a netloc that may be userinfo. In http://api.example.com:x@evil.com/ the text
+// before the colon is a user name, so checking it vouches for that text and not for the URL.
+func (e *flowEngine) netlocText(netloc *flowVal) *flowVal {
+	var out *flowVal
+	for _, s := range netloc.srcs {
+		out = joinFlowVals(out, e.source(s, "netloc"))
+	}
+	return out.with(netloc.hazard, traitHost, traitExact|traitContainer)
+}
+
+// cutNetloc models splitting a netloc. Only the text after its last "@" is sure to hold no userinfo,
+// because a password may contain another one: http://x@api.example.com:y@evil.com/.
+func (e *flowEngine) cutNetloc(method string, netloc *flowVal, args []*flowNode) *flowVal {
+	sep := flowArgNode(args, 0, "sep").literal()
+	switch {
+	case strings.HasPrefix(sep, ":"):
+		return e.netlocText(netloc)
+	case sep != "@":
+		return netloc.with(hazardAll, 0, 0)
+	}
+	// Without a limit the number of pieces is unknown, so only [-1] is taken for the last one.
+	before, last := maxFlowItems-1, netloc
+	fromRight, limit := method[0] == 'r', flowArgNode(args, 1, "maxsplit")
+	switch {
+	case strings.HasSuffix(method, "partition"):
+		before = 2
+	case limit == nil:
+		fromRight = true
+	default:
+		n, err := strconv.Atoi(limit.name)
+		fromRight = (fromRight && err == nil && n != 0) || n < 0
+		if n > 0 {
+			before = min(n, before)
+		}
+	}
+	if fromRight {
+		last = netloc.with(hazardAll, 0, traitUserinfo)
+	}
+	pieces := make([]flowItem, before, maxFlowItems)
+	for i := range pieces {
+		pieces[i].val = e.netlocText(netloc)
+	}
+	return netloc.withItems(append(pieces, flowItem{val: last}))
+}
+
+// flowArgNode returns the argument passed by keyword or at a position, or nil.
+func flowArgNode(args []*flowNode, at int, keyword string) *flowNode {
+	for i, a := range args {
+		if a.op == flowKeyword && a.name == keyword {
+			return a.kids[0]
+		}
+		if i == at && a.op != flowKeyword && a.op != flowSplat {
+			return a
+		}
+	}
+	return nil
 }
 
 func (e *flowEngine) transparentResult(ref, lower string, in, first *flowVal) *flowVal {
